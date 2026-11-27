@@ -1,0 +1,421 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package ioriclient
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"unicode/utf8"
+
+	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/PRO-Robotech/corelib/ids"
+	"github.com/gowebpki/jcs"
+	"google.golang.org/protobuf/encoding/protojson"
+
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+const (
+	environmentsPath       = "/iori/v1/environments/"
+	replaceSpecReceiptType = "type.googleapis.com/kacho.cloud.iori.v1.ReplaceSpecReceipt"
+)
+
+var (
+	wireJSON         = protojson.UnmarshalOptions{RecursionLimit: 32}
+	specDigest       = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	operationTimeUTC = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$`)
+)
+
+func tokenValid(token string) bool {
+	return len(token) >= 16 && len(token) <= 2048 && opaqueToken.MatchString(token)
+}
+
+func completeAddress(address *ioriv1.EnvironmentAddress) bool {
+	return environmentID.MatchString(address.GetEnvironmentId()) && applicationID.MatchString(address.GetApplicationId()) &&
+		kanameID.MatchString(address.GetAccountId()) && kanameID.MatchString(address.GetProjectId())
+}
+
+func expectedAddress(address *ioriv1.EnvironmentAddress) bool {
+	return environmentID.MatchString(address.GetEnvironmentId()) &&
+		(address.GetApplicationId() == "" || applicationID.MatchString(address.GetApplicationId())) &&
+		(address.GetAccountId() == "" || kanameID.MatchString(address.GetAccountId())) &&
+		(address.GetProjectId() == "" || kanameID.MatchString(address.GetProjectId()))
+}
+
+func (c *Client) GetEnvironment(ctx context.Context, id string) (*ioriv1.EnvironmentView, ResponseMeta, error) {
+	if !environmentID.MatchString(id) {
+		return nil, ResponseMeta{}, inputError("invalid Iori environment ID")
+	}
+	raw, meta, err := c.do(ctx, http.MethodGet, environmentsPath+id, nil, nil, "")
+	if err != nil {
+		return nil, meta, err
+	}
+	result := new(ioriv1.EnvironmentView)
+	if wireJSON.Unmarshal(raw, result) != nil || !validView(id, result) {
+		return nil, meta, protocolError("invalid Iori environment response")
+	}
+	return result, meta, nil
+}
+
+func validView(id string, view *ioriv1.EnvironmentView) bool {
+	env := view.GetEnvironment()
+	if env.GetId() != id || !kanameID.MatchString(env.GetAccountId()) ||
+		!kanameID.MatchString(env.GetProjectId()) || !applicationID.MatchString(env.GetApplicationId()) {
+		return false
+	}
+	switch env.GetRegistration() {
+	case "pending":
+		return view.SpecState == nil && view.WritePrecondition == nil && view.Current == nil
+	case "confirmed":
+		if !tokenValid(view.GetWritePrecondition()) {
+			return false
+		}
+		switch view.GetSpecState() {
+		case "absent":
+			return view.Current == nil
+		case "present":
+			return validSnapshot(view.GetCurrent())
+		}
+	}
+	return false
+}
+
+func encodeSpec(spec *ioriv1.ApplicationSpec) ([]byte, error) {
+	if spec == nil {
+		return nil, inputError("Iori application spec is required")
+	}
+	raw, err := protojson.Marshal(spec)
+	if err != nil {
+		return nil, inputError("cannot encode Iori application spec")
+	}
+	var document struct {
+		SchemaVersion string                       `json:"schemaVersion"`
+		Components    []map[string]json.RawMessage `json:"components"`
+	}
+	if err := json.Unmarshal(raw, &document); err != nil {
+		return nil, inputError("cannot encode Iori application spec")
+	}
+	if document.Components == nil {
+		document.Components = make([]map[string]json.RawMessage, 0)
+	}
+	for i, component := range spec.GetComponents() {
+		if component.GetArgs() != nil && len(component.GetArgs().GetValues()) == 0 {
+			document.Components[i]["args"] = json.RawMessage(`{"values":[]}`)
+		}
+	}
+	raw, err = json.Marshal(document)
+	if err != nil || len(raw) > maxRequestBytes {
+		return nil, inputError("invalid Iori application spec size or encoding")
+	}
+	return raw, nil
+}
+
+// EncodeReplaceSpec возвращает стабильные байты запроса для хеша намерения и отправки.
+func EncodeReplaceSpec(input *ioriv1.ReplaceSpecInput) ([]byte, error) {
+	if !tokenValid(input.GetWritePrecondition()) {
+		return nil, inputError("invalid Iori write precondition")
+	}
+	spec, err := encodeSpec(input.GetSpec())
+	if err != nil {
+		return nil, err
+	}
+	body := struct {
+		WritePrecondition string          `json:"writePrecondition"`
+		Spec              json.RawMessage `json:"spec"`
+	}{WritePrecondition: input.GetWritePrecondition(), Spec: spec}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return nil, inputError("cannot encode Iori replace request")
+	}
+	canonical, err := jcs.Transform(raw)
+	if err != nil || len(canonical) > maxRequestBytes {
+		return nil, inputError("invalid Iori replace request size or encoding")
+	}
+	return canonical, nil
+}
+
+func (c *Client) ValidateSpec(ctx context.Context, id string, spec *ioriv1.ApplicationSpec) (*ioriv1.ValidateSpecReply, ResponseMeta, error) {
+	if !environmentID.MatchString(id) {
+		return nil, ResponseMeta{}, inputError("invalid Iori environment ID")
+	}
+	body, err := encodeSpec(spec)
+	if err != nil {
+		return nil, ResponseMeta{}, err
+	}
+	raw, meta, err := c.do(ctx, http.MethodPost, environmentsPath+id+":validateSpec", nil, body, "")
+	if err != nil {
+		return nil, meta, err
+	}
+	result := new(ioriv1.ValidateSpecReply)
+	if wireJSON.Unmarshal(raw, result) != nil || !result.GetValid() || result.GetSpec() == nil ||
+		result.GetNormalizationVersion() <= 0 {
+		return nil, meta, protocolError("invalid Iori spec validation response")
+	}
+	return result, meta, nil
+}
+
+func (c *Client) ReplaceSpec(
+	ctx context.Context, target *ioriv1.EnvironmentAddress, input *ioriv1.ReplaceSpecInput, idempotencyKey string,
+) (*operation.Operation, ResponseMeta, error) {
+	if !expectedAddress(target) {
+		return nil, ResponseMeta{}, inputError("invalid Iori environment address")
+	}
+	if !idempotency.MatchString(idempotencyKey) {
+		return nil, ResponseMeta{}, inputError("invalid Iori idempotency key")
+	}
+	body, err := EncodeReplaceSpec(input)
+	if err != nil {
+		return nil, ResponseMeta{}, err
+	}
+	raw, meta, err := c.do(ctx, http.MethodPost, environmentsPath+target.GetEnvironmentId()+":replaceSpec", nil, body, idempotencyKey)
+	if err != nil {
+		return nil, meta, err
+	}
+	result, err := readOperation(raw)
+	if err != nil {
+		return nil, meta, ambiguousMutation()
+	}
+	if _, err := DecodeReplaceSpecReceipt(result, target); err != nil {
+		return nil, meta, ambiguousMutation()
+	}
+	return result, meta, nil
+}
+
+func (c *Client) GetOperation(ctx context.Context, id string) (*operation.Operation, ResponseMeta, error) {
+	if !ids.IsValid(id, "ior") {
+		return nil, ResponseMeta{}, inputError("invalid Iori operation ID")
+	}
+	raw, meta, err := c.do(ctx, http.MethodGet, "/operations/"+id, nil, nil, "")
+	if err != nil {
+		return nil, meta, err
+	}
+	result, err := readOperation(raw)
+	if err != nil {
+		return nil, meta, err
+	}
+	if result.GetId() != id {
+		return nil, meta, protocolError("Iori returned a different operation")
+	}
+	return result, meta, nil
+}
+
+func readOperation(raw []byte) (*operation.Operation, error) {
+	result := new(operation.Operation)
+	var shape struct {
+		CreatedAt            string          `json:"createdAt"`
+		ModifiedAt           string          `json:"modifiedAt"`
+		Metadata             json.RawMessage `json:"metadata"`
+		Error                json.RawMessage `json:"error"`
+		PrincipalDisplayName json.RawMessage `json:"principalDisplayName"`
+		Response             struct {
+			Revision json.RawMessage `json:"revision"`
+		} `json:"response"`
+	}
+	if wireJSON.Unmarshal(raw, result) != nil || !validOperationEnvelope(result) || json.Unmarshal(raw, &shape) != nil ||
+		!operationTimeUTC.MatchString(shape.CreatedAt) || !operationTimeUTC.MatchString(shape.ModifiedAt) ||
+		shape.Metadata != nil || shape.Error != nil || (shape.PrincipalDisplayName != nil && string(shape.PrincipalDisplayName) != `""`) {
+		return nil, protocolError("invalid Iori operation receipt")
+	}
+	if result.GetResponse().GetTypeUrl() == replaceSpecReceiptType {
+		receipt := new(ioriv1.ReplaceSpecReceipt)
+		if result.GetResponse().UnmarshalTo(receipt) != nil ||
+			!canonicalNumber(shape.Response.Revision, receipt.GetRevision()) ||
+			!validReplaceSpecReceipt(receipt) {
+			return nil, protocolError("invalid Iori replace receipt")
+		}
+	}
+	return result, nil
+}
+
+func validOperationEnvelope(op *operation.Operation) bool {
+	if !ids.IsValid(op.GetId(), "ior") || !op.GetDone() || op.GetResponse() == nil || op.GetMetadata() != nil ||
+		op.GetCreatedAt().CheckValid() != nil || op.GetModifiedAt().CheckValid() != nil || op.GetPrincipalDisplayName() != "" ||
+		utf8.RuneCountInString(op.GetDescription()) > 256 || utf8.RuneCountInString(op.GetCreatedBy()) > 128 ||
+		utf8.RuneCountInString(op.GetPrincipalId()) > 128 {
+		return false
+	}
+	switch op.GetPrincipalType() {
+	case "", "user", "service_account", "system":
+		return true
+	default:
+		return false
+	}
+}
+
+func validReplaceSpecReceipt(receipt *ioriv1.ReplaceSpecReceipt) bool {
+	return completeAddress(receipt.GetAddress()) && receipt.GetCommittedAt().CheckValid() == nil &&
+		receipt.GetRevision() > 0 && (receipt.GetResult() == "saved" || receipt.GetResult() == "already_current")
+}
+
+// DecodeReplaceSpecReceipt проверяет тип квитанции и совпадение с закреплённой целью.
+// ID окружения обязателен. Заданные идентификаторы родительских ресурсов также сверяются.
+func DecodeReplaceSpecReceipt(
+	op *operation.Operation, expected *ioriv1.EnvironmentAddress,
+) (*ioriv1.ReplaceSpecReceipt, error) {
+	if !expectedAddress(expected) {
+		return nil, inputError("invalid Iori environment address")
+	}
+	receipt := new(ioriv1.ReplaceSpecReceipt)
+	response := op.GetResponse()
+	if !validOperationEnvelope(op) || response.GetTypeUrl() != replaceSpecReceiptType ||
+		response.UnmarshalTo(receipt) != nil || !validReplaceSpecReceipt(receipt) {
+		return nil, protocolError("invalid Iori replace receipt")
+	}
+	actual := receipt.GetAddress()
+	if actual.GetEnvironmentId() != expected.GetEnvironmentId() ||
+		(expected.GetAccountId() != "" && actual.GetAccountId() != expected.GetAccountId()) ||
+		(expected.GetProjectId() != "" && actual.GetProjectId() != expected.GetProjectId()) ||
+		(expected.GetApplicationId() != "" && actual.GetApplicationId() != expected.GetApplicationId()) {
+		return nil, protocolError("Iori replace receipt belongs to a different environment address")
+	}
+	return receipt, nil
+}
+
+func (c *Client) GetRevisionStatus(ctx context.Context, id string, revision *int64) (*ioriv1.RevisionStatus, ResponseMeta, error) {
+	if !environmentID.MatchString(id) {
+		return nil, ResponseMeta{}, inputError("invalid Iori environment ID")
+	}
+	query := url.Values{}
+	if revision != nil {
+		if *revision <= 0 {
+			return nil, ResponseMeta{}, inputError("Iori revision must be positive")
+		}
+		query.Set("revision", strconv.FormatInt(*revision, 10))
+	}
+	raw, meta, err := c.do(ctx, http.MethodGet, environmentsPath+id+"/status", query, nil, "")
+	if err != nil {
+		return nil, meta, err
+	}
+	result := new(ioriv1.RevisionStatus)
+	var shape struct {
+		Revision        json.RawMessage   `json:"revision"`
+		DesiredRevision json.RawMessage   `json:"desiredRevision"`
+		Diagnostics     []json.RawMessage `json:"diagnostics"`
+	}
+	if wireJSON.Unmarshal(raw, result) != nil || json.Unmarshal(raw, &shape) != nil || shape.Diagnostics == nil ||
+		!canonicalNumber(shape.Revision, result.GetRevision()) || !canonicalNumber(shape.DesiredRevision, result.GetDesiredRevision()) ||
+		!validStatus(id, revision, result) {
+		return nil, meta, protocolError("invalid Iori revision status")
+	}
+	return result, meta, nil
+}
+
+func validStatus(id string, requested *int64, status *ioriv1.RevisionStatus) bool {
+	revision, desired := status.GetRevision(), status.GetDesiredRevision()
+	if !completeAddress(status.GetAddress()) || status.GetAddress().GetEnvironmentId() != id ||
+		status.EvaluatedAt.CheckValid() != nil || status.PendingRouteRetirements == nil ||
+		status.GetPendingRouteRetirements() < 0 || status.GetPendingRouteRetirements() > 128 ||
+		(requested != nil && revision != *requested) || (requested == nil && revision != desired) {
+		return false
+	}
+	switch status.GetNextAction() {
+	case "wait", "contact_platform_operator", "fix_spec", "contact_dependency_owner", "inspect_desired_revision", "none":
+	default:
+		return false
+	}
+	if status.GetState() == "spec_absent" {
+		return revision == 0 && desired == 0 && status.GetResult() == "wait" && len(status.GetDiagnostics()) == 0 &&
+			status.GetPendingRouteRetirements() == 0 && status.GetRecordedOutcome() == nil
+	}
+	if revision <= 0 || desired < revision || (status.GetState() == "superseded") != (desired > revision) {
+		return false
+	}
+	if (status.GetResult() == "attempt_failed") != (status.GetRecordedOutcome() != nil) {
+		return false
+	}
+	switch status.GetState() {
+	case "unassigned", "handoff", "fence_plan_changed", "waiting_first_report", "first_report_overdue", "reconciling", "partial":
+		return status.GetResult() == "wait"
+	case "ready":
+		generation := status.GetCurrentAssignmentGeneration()
+		last := status.GetLastObservation()
+		verified := status.GetLastVerified()
+		return status.GetResult() == "ready" && status.GetPendingRouteRetirements() == 0 && generation > 0 &&
+			status.GetFreshUntil().CheckValid() == nil &&
+			last.GetSpecRevision() == revision && last.GetAssignmentGeneration() == generation &&
+			verified.GetSpecRevision() == revision && verified.GetAssignmentGeneration() == generation
+	case "stale":
+		return status.GetResult() == "wait" || status.GetResult() == "attempt_failed" && status.GetLastObservation() != nil
+	case "needs_intervention":
+		return status.GetResult() == "attempt_failed" && status.GetLastObservation() != nil
+	case "superseded":
+		return status.GetResult() == "superseded"
+	default:
+		return false
+	}
+}
+
+func canonicalNumber(raw json.RawMessage, value int64) bool {
+	return string(raw) == strconv.Quote(strconv.FormatInt(value, 10))
+}
+
+func (c *Client) ListSpecRevisions(
+	ctx context.Context, id string, pageSize int32, pageToken string,
+) (*ioriv1.ListSpecRevisionsResponse, ResponseMeta, error) {
+	if !environmentID.MatchString(id) {
+		return nil, ResponseMeta{}, inputError("invalid Iori environment ID")
+	}
+	if pageSize < 0 || pageSize > 100 || (pageToken != "" && !tokenValid(pageToken)) {
+		return nil, ResponseMeta{}, inputError("invalid Iori revision pagination")
+	}
+	query := url.Values{}
+	if pageSize > 0 {
+		query.Set("pageSize", strconv.FormatInt(int64(pageSize), 10))
+	}
+	if pageToken != "" {
+		query.Set("pageToken", pageToken)
+	}
+	raw, meta, err := c.do(ctx, http.MethodGet, environmentsPath+id+"/specRevisions", query, nil, "")
+	if err != nil {
+		return nil, meta, err
+	}
+	result := new(ioriv1.ListSpecRevisionsResponse)
+	var shape struct {
+		Entries []struct {
+			Revision json.RawMessage `json:"revision"`
+		} `json:"specRevisions"`
+	}
+	if wireJSON.Unmarshal(raw, result) != nil || json.Unmarshal(raw, &shape) != nil || shape.Entries == nil ||
+		len(shape.Entries) != len(result.GetSpecRevisions()) || len(shape.Entries) > 100 ||
+		(result.NextPageToken != nil && !tokenValid(result.GetNextPageToken())) {
+		return nil, meta, protocolError("invalid Iori revision history")
+	}
+	for i, entry := range result.GetSpecRevisions() {
+		number := entry.GetRevision()
+		if number <= 0 || !canonicalNumber(shape.Entries[i].Revision, number) ||
+			entry.GetCreatedAt().CheckValid() != nil || !specDigest.MatchString(entry.GetSpecDigest()) ||
+			(i > 0 && number >= result.GetSpecRevisions()[i-1].GetRevision()) {
+			return nil, meta, protocolError("invalid Iori revision history entry")
+		}
+	}
+	return result, meta, nil
+}
+
+func (c *Client) GetSpecRevision(ctx context.Context, id string, revision int64) (*ioriv1.SpecSnapshot, ResponseMeta, error) {
+	if !environmentID.MatchString(id) || revision <= 0 {
+		return nil, ResponseMeta{}, inputError("invalid Iori environment ID or revision")
+	}
+	raw, meta, err := c.do(ctx, http.MethodGet, environmentsPath+id+"/specRevisions/"+strconv.FormatInt(revision, 10), nil, nil, "")
+	if err != nil {
+		return nil, meta, err
+	}
+	result := new(ioriv1.SpecSnapshot)
+	var shape struct {
+		Revision json.RawMessage `json:"revision"`
+	}
+	if wireJSON.Unmarshal(raw, result) != nil || json.Unmarshal(raw, &shape) != nil ||
+		!canonicalNumber(shape.Revision, revision) || result.GetRevision() != revision || !validSnapshot(result) {
+		return nil, meta, protocolError("invalid Iori revision snapshot")
+	}
+	return result, meta, nil
+}
+
+func validSnapshot(snapshot *ioriv1.SpecSnapshot) bool {
+	return snapshot.GetRevision() > 0 && snapshot.GetNormalizationVersion() > 0 &&
+		specDigest.MatchString(snapshot.GetSpecDigest()) && snapshot.GetCreatedAt().CheckValid() == nil && snapshot.GetSpec() != nil
+}
