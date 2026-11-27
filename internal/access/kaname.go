@@ -1,0 +1,272 @@
+package access
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+)
+
+const (
+	introspectionPath = "/internal/tokens/introspect"
+	maxAuthorityReply = 4 << 10
+)
+
+// KanameConfig is the trusted configuration of the installed Kaname authority.
+type KanameConfig struct {
+	IntrospectionURL string
+	IAMAddress       string
+	Issuer           string
+	Audience         string
+	PortalClientID   string
+	TLSConfig        *tls.Config
+	Timeout          time.Duration
+
+	// ServiceAccountClients maps an allowed key ID to its raw Kaname service account ID.
+	ServiceAccountClients map[string]string
+}
+
+// Kaname asks the pinned Kaname issuer and IAM authority for fresh decisions.
+type Kaname struct {
+	introspectionURL      string
+	issuer                string
+	audience              string
+	portalClientID        string
+	serviceAccountClients map[string]string
+	timeout               time.Duration
+	introspection         *http.Client
+	connection            *grpc.ClientConn
+	iam                   iamv1.InternalIAMServiceClient
+	revocations           iamv1.InternalSessionRevocationsServiceClient
+}
+
+type actorVerification struct {
+	authority  *Kaname
+	actor      Actor
+	revalidate func(context.Context) error
+}
+
+var _ Authority = (*Kaname)(nil)
+
+// NewKaname configures direct mTLS clients. The calls themselves determine
+// whether the installed caller certificates and profiles have been admitted.
+func NewKaname(cfg KanameConfig) (*Kaname, error) {
+	endpoint, err := url.Parse(cfg.IntrospectionURL)
+	if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" ||
+		endpoint.User != nil || endpoint.EscapedPath() != introspectionPath ||
+		endpoint.RawQuery != "" || endpoint.ForceQuery || endpoint.Fragment != "" {
+		return nil, errors.New("Kaname introspection requires its HTTPS endpoint")
+	}
+	host, port, splitErr := net.SplitHostPort(cfg.IAMAddress)
+	portNumber, portErr := strconv.ParseUint(port, 10, 16)
+	if splitErr != nil || portErr != nil || portNumber == 0 || host == "" ||
+		strings.ContainsAny(host, "/?#@ \t\r\n") {
+		return nil, errors.New("Kaname IAM requires a host and port")
+	}
+	if cfg.Issuer == "" || cfg.Audience == "" || cfg.Timeout <= 0 ||
+		(cfg.PortalClientID == "" && len(cfg.ServiceAccountClients) == 0) {
+		return nil, errors.New("Kaname requires an issuer, audience, allowed client and positive timeout")
+	}
+	if cfg.TLSConfig == nil || cfg.TLSConfig.InsecureSkipVerify ||
+		(len(cfg.TLSConfig.Certificates) == 0 && cfg.TLSConfig.GetClientCertificate == nil) {
+		return nil, errors.New("Kaname requires a client certificate and verified server TLS")
+	}
+	clients := make(map[string]string, len(cfg.ServiceAccountClients))
+	for clientID, subjectID := range cfg.ServiceAccountClients {
+		if !canonicalID.MatchString(clientID) || !canonicalID.MatchString(subjectID) {
+			return nil, errors.New("Kaname service account allowlist requires exact client and subject IDs")
+		}
+		clients[clientID] = subjectID
+	}
+	clientTLS := cfg.TLSConfig.Clone()
+	clientTLS.MinVersion = max(clientTLS.MinVersion, tls.VersionTLS12)
+	connection, err := grpc.NewClient("passthrough:///"+cfg.IAMAddress,
+		grpc.WithTransportCredentials(credentials.NewTLS(clientTLS)), grpc.WithNoProxy(),
+		grpc.WithDisableRetry(), grpc.WithDisableServiceConfig(),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxAuthorityReply)),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("configure Kaname IAM connection: %w", err)
+	}
+	return &Kaname{
+		introspectionURL:      endpoint.String(),
+		issuer:                cfg.Issuer,
+		audience:              cfg.Audience,
+		portalClientID:        cfg.PortalClientID,
+		serviceAccountClients: clients,
+		timeout:               cfg.Timeout,
+		introspection: &http.Client{
+			Transport: &http.Transport{
+				TLSClientConfig:   clientTLS.Clone(),
+				ForceAttemptHTTP2: true,
+				IdleConnTimeout:   90 * time.Second,
+			},
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		connection:  connection,
+		iam:         iamv1.NewInternalIAMServiceClient(connection),
+		revocations: iamv1.NewInternalSessionRevocationsServiceClient(connection),
+	}, nil
+}
+
+func (k *Kaname) Close() error {
+	k.introspection.CloseIdleConnections()
+	return k.connection.Close()
+}
+
+func (k *Kaname) Authenticate(ctx context.Context, bearer string) (Actor, error) {
+	// Compact JWTs and the form prefix contain only unescaped ASCII bytes.
+	if len(bearer) == 0 || len(bearer)+len("token=") > maxIntrospectionForm {
+		return Actor{}, ErrUnauthenticated
+	}
+	actor, jti, err := k.candidate(bearer)
+	if err != nil {
+		return Actor{}, err
+	}
+	requestContext := ctx
+	// Keep the exact credential confined to a request-bound capability. The
+	// application receives only verified claims and cannot read the bearer.
+	revalidate := func(ctx context.Context) error {
+		if requestContext.Err() != nil {
+			return fmt.Errorf("%w: Kaname authentication attempt ended", ErrUnavailable)
+		}
+		return k.revalidate(ctx, bearer, jti)
+	}
+	ctx, cancel := context.WithTimeout(ctx, k.timeout)
+	defer cancel()
+	if err := revalidate(ctx); err != nil {
+		return Actor{}, err
+	}
+	if !time.Now().Before(actor.ExpiresAt) {
+		return Actor{}, ErrUnauthenticated
+	}
+	actor.verification = &actorVerification{authority: k, actor: actor, revalidate: revalidate}
+	return actor, nil
+}
+
+func (k *Kaname) revalidate(ctx context.Context, bearer, jti string) error {
+	if err := k.introspect(ctx, bearer); err != nil {
+		return err
+	}
+	if jti != "" {
+		if err := k.checkSessionRevocation(ctx, jti); err != nil {
+			return err
+		}
+	}
+	if ctx.Err() != nil {
+		return fmt.Errorf("%w: Kaname authentication call ended", ErrUnavailable)
+	}
+	return nil
+}
+
+func (k *Kaname) introspect(ctx context.Context, bearer string) error {
+	form := url.Values{"token": {bearer}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, k.introspectionURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return fmt.Errorf("%w: prepare Kaname token introspection", ErrUnavailable)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Cache-Control", "no-store")
+	resp, err := k.introspection.Do(req)
+	if err != nil {
+		return fmt.Errorf("%w: call Kaname token introspection", ErrUnavailable)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%w: Kaname token introspection HTTP %d", ErrUnavailable, resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAuthorityReply+1))
+	if err != nil || len(body) > maxAuthorityReply || ctx.Err() != nil {
+		return fmt.Errorf("%w: read Kaname token introspection reply", ErrUnavailable)
+	}
+	fields, err := decodeObject(body)
+	var active *bool
+	if err != nil || len(fields) != 1 || json.Unmarshal(fields["active"], &active) != nil || active == nil {
+		return fmt.Errorf("%w: invalid Kaname token introspection reply", ErrUnavailable)
+	}
+	if !*active {
+		return ErrUnauthenticated
+	}
+	return nil
+}
+
+func (k *Kaname) checkSessionRevocation(ctx context.Context, jti string) error {
+	reply, err := k.revocations.IsRevoked(metadata.NewOutgoingContext(ctx, nil), &iamv1.IsRevokedRequest{TokenJti: jti})
+	if err != nil || reply == nil || ctx.Err() != nil {
+		return fmt.Errorf("%w: Kaname session revocation check (%s)", ErrUnavailable, status.Code(err))
+	}
+	if reply.GetRevoked() {
+		return ErrUnauthenticated
+	}
+	return nil
+}
+
+var ioriRelation = regexp.MustCompile(`^v_[a-z][a-z0-9_]*$`)
+
+func (k *Kaname) Check(ctx context.Context, actor Actor, object, relation string) (bool, error) {
+	verification := actor.verification
+	actor.verification = nil
+	if verification == nil || verification.authority != k || verification.actor != actor || !time.Now().Before(actor.ExpiresAt) {
+		return false, ErrUnauthenticated
+	}
+	if !allowedQuestion(object, relation) {
+		return false, fmt.Errorf("%w: invalid Kaname permission question", ErrUnavailable)
+	}
+	traceID, _ := ctx.Value(traceIDKey{}).(string)
+	if !canonicalID.MatchString(traceID) {
+		traceID = rand.Text()
+	}
+	ctx, cancel := context.WithTimeout(ctx, k.timeout)
+	defer cancel()
+	if err := verification.revalidate(ctx); err != nil {
+		return false, err
+	}
+	if !time.Now().Before(actor.ExpiresAt) {
+		return false, ErrUnauthenticated
+	}
+	reply, err := k.iam.Check(metadata.NewOutgoingContext(ctx, nil), &iamv1.CheckRequest{
+		SubjectId:   actor.SubjectID,
+		Object:      object,
+		Relation:    relation,
+		TraceId:     traceID,
+		Consistency: iamv1.CheckRequest_HIGHER_CONSISTENCY,
+	})
+	if err != nil || reply == nil || ctx.Err() != nil {
+		return false, fmt.Errorf("%w: Kaname permission check (%s)", ErrUnavailable, status.Code(err))
+	}
+	if !time.Now().Before(actor.ExpiresAt) {
+		return false, ErrUnauthenticated
+	}
+	return reply.GetAllowed(), nil
+}
+
+func allowedQuestion(object, relation string) bool {
+	kind, id, hasID := strings.Cut(object, ":")
+	if !hasID || !canonicalID.MatchString(id) {
+		return false
+	}
+	switch kind {
+	case "project":
+		return relation == "viewer" || relation == "editor" || relation == "v_get" || relation == "admin"
+	case "iori_application", "iori_environment", "iori_secret", "iori_config":
+		return ioriRelation.MatchString(relation)
+	default:
+		return false
+	}
+}

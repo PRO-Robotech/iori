@@ -1,0 +1,371 @@
+package access
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+)
+
+func TestKanameExactAndFresh(t *testing.T) {
+	ctx := WithTraceID(context.Background(), "request-123")
+	ctx = metadata.AppendToOutgoingContext(ctx, "x-presented-principal", "user:fake")
+	authority, fixture := newAuthority(t)
+	actor, err := authority.Authenticate(ctx, fixture.bearer)
+	if err != nil || actor.SubjectID != "user:usr1" || actor.ClientID != "portal" || actor.Level != 2 || !actor.ExpiresAt.After(time.Now()) {
+		t.Fatalf("Authenticate returned actor %+v, error %v", actor, err)
+	}
+	fixture.allowed.Store(true)
+	allowed, err := authority.Check(ctx, actor, "iori_environment:env1", "v_writespec")
+	if err != nil || !allowed {
+		t.Fatalf("first permission = %v, %v", allowed, err)
+	}
+	fixture.allowed.Store(false)
+	allowed, err = authority.Check(ctx, actor, "iori_environment:env1", "v_writespec")
+	if err != nil || allowed || fixture.checks.Load() != 2 {
+		t.Fatalf("second permission = %v, %v, %d calls", allowed, err, fixture.checks.Load())
+	}
+	fixture.permissionFailure.Store(true)
+	allowed, err = authority.Check(ctx, actor, "iori_environment:env1", "v_writespec")
+	if !errors.Is(err, ErrUnavailable) || allowed {
+		t.Fatalf("peer permission refusal = %v, %v", allowed, err)
+	}
+	actor.SubjectID = "user:other"
+	if _, err := authority.Check(ctx, actor, "iori_environment:env1", "v_writespec"); !errors.Is(err, ErrUnauthenticated) || fixture.checks.Load() != 3 {
+		t.Fatalf("modified actor reached authority, error %v", err)
+	}
+	fixture.revoked.Store(true)
+	actor.SubjectID = "user:usr1"
+	if allowed, err := authority.Check(ctx, actor, "iori_environment:env1", "v_writespec"); allowed ||
+		!errors.Is(err, ErrUnauthenticated) || fixture.checks.Load() != 3 {
+		t.Fatalf("late individual revocation reached permission authority: %v, %v", allowed, err)
+	}
+	if _, err := authority.Authenticate(ctx, fixture.bearer); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("individual revocation = %v", err)
+	}
+	if got := fixture.introspections.Load(); got != 6 {
+		t.Fatalf("introspection calls = %d, want 6", got)
+	}
+	if got := fixture.sessionChecks.Load(); got != 6 {
+		t.Fatalf("individual revocation calls = %d, want 6", got)
+	}
+}
+
+func TestKanameLateTokenCutoffAndAttemptExpiry(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		claims     map[string]any
+		jtiLookups int32
+	}{
+		{"human subject cutoff", testClaims(), 1},
+		{"service-account key cutoff", serviceAccountClaims(), 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			authority, fixture := newAuthorityFor(t, testJWT(t, test.claims))
+			authority.serviceAccountClients["sack1"] = "sva1"
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			actor, err := authority.Authenticate(ctx, fixture.bearer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixture.introspectionReply.Store(&testReply{code: 200, body: `{"active":false}`})
+			allowed, err := authority.Check(ctx, actor, "iori_environment:env1", "v_writespec")
+			if allowed || !errors.Is(err, ErrUnauthenticated) || fixture.checks.Load() != 0 ||
+				fixture.introspections.Load() != 2 || fixture.sessionChecks.Load() != test.jtiLookups {
+				t.Fatalf("late inactive credential did not stop authorization: %v, %v", allowed, err)
+			}
+			cancel()
+			allowed, err = authority.Check(context.Background(), actor, "iori_environment:env1", "v_writespec")
+			if allowed || !errors.Is(err, ErrUnavailable) || fixture.introspections.Load() != 2 {
+				t.Fatalf("ended origin request allowed credential reuse: %v, %v", allowed, err)
+			}
+		})
+	}
+}
+
+func TestKanameIntrospectionFailures(t *testing.T) {
+	authority, fixture := newAuthority(t)
+	for _, test := range []struct {
+		name   string
+		code   int
+		body   string
+		expect error
+	}{
+		{"inactive", 200, `{"active":false}`, ErrUnauthenticated},
+		{"unavailable", 503, `{"error":"introspection_unavailable"}`, ErrUnavailable},
+		{"client certificate rejected", 401, `{"error":"client_certificate_required"}`, ErrUnavailable},
+		{"redirect", 307, "", ErrUnavailable},
+		{"no decision", 200, `{}`, ErrUnavailable},
+		{"null decision", 200, `{"active":null}`, ErrUnavailable},
+		{"duplicate decision", 200, `{"active":false,"active":true}`, ErrUnavailable},
+		{"trailing data", 200, `{"active":true} {}`, ErrUnavailable},
+		{"oversized reply", 200, strings.Repeat(" ", maxAuthorityReply) + `{"active":true}`, ErrUnavailable},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture.introspectionReply.Store(&testReply{code: test.code, body: test.body})
+			if _, err := authority.Authenticate(context.Background(), fixture.bearer); !errors.Is(err, test.expect) {
+				t.Fatalf("authentication error = %v, want %v", err, test.expect)
+			}
+		})
+	}
+	if fixture.sessionChecks.Load() != 0 || fixture.redirects.Load() != 0 {
+		t.Fatal("authentication consulted another endpoint after an unusable introspection reply")
+	}
+	fixture.introspectionReply.Store(&testReply{code: 200, body: `{"active":true}`})
+	fixture.sessionFailure.Store(true)
+	if _, err := authority.Authenticate(context.Background(), fixture.bearer); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("unavailable session lookup = %v", err)
+	}
+}
+
+func TestKanameRejectsUnusableProfiles(t *testing.T) {
+	authority, fixture := newAuthority(t)
+	for _, test := range []struct {
+		name  string
+		claim string
+		value any
+	}{
+		{"issuer", "iss", "https://different.example"},
+		{"audience", "aud", []string{"https://otherproduct.example"}},
+		{"client", "client_id", "another-client"},
+		{"principal", "kaname_principal_type", "group"},
+		{"subject mismatch", "sub", "usr2"},
+		{"wildcard subject", "kaname_principal_id", "*"},
+		{"ACR", "acr", "99"},
+		{"auth time", "auth_time", nil},
+		{"JTI", "jti", nil},
+		{"expiry", "exp", time.Now().Add(-time.Minute).Unix()},
+		{"sender constraint", "cnf", map[string]string{"jkt": "proof"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			claims := testClaims()
+			claims[test.claim] = test.value
+			if _, err := authority.Authenticate(context.Background(), testJWT(t, claims)); !errors.Is(err, ErrUnauthenticated) {
+				t.Fatalf("authentication error = %v, want unauthenticated", err)
+			}
+		})
+	}
+	if fixture.introspections.Load() != 0 {
+		t.Fatal("invalid profile reached Kaname")
+	}
+}
+
+func TestKanameServiceAccountRequiresExactClientBinding(t *testing.T) {
+	jwt := testJWT(t, serviceAccountClaims())
+	authority := &Kaname{issuer: testIssuer, audience: testAudience, portalClientID: "portal"}
+	if _, _, err := authority.candidate(jwt); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("unconfigured service account = %v", err)
+	}
+	authority.serviceAccountClients = map[string]string{"sack1": "sva2"}
+	if _, _, err := authority.candidate(jwt); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("mismatched service account = %v", err)
+	}
+	authority.serviceAccountClients["sack1"] = "sva1"
+	actor, jti, err := authority.candidate(jwt)
+	if err != nil || jti != "" || actor.SubjectID != "service_account:sva1" || actor.ClientID != "sack1" || actor.Level != 0 {
+		t.Fatalf("service account profile = %+v, JTI %q, error %v", actor, jti, err)
+	}
+}
+
+type testReply struct {
+	code int
+	body string
+}
+
+type testKaname struct {
+	iamv1.UnimplementedInternalIAMServiceServer
+	iamv1.UnimplementedInternalSessionRevocationsServiceServer
+
+	t                  *testing.T
+	bearer             string
+	introspectionReply atomic.Pointer[testReply]
+	allowed            atomic.Bool
+	revoked            atomic.Bool
+	permissionFailure  atomic.Bool
+	sessionFailure     atomic.Bool
+	introspections     atomic.Int32
+	sessionChecks      atomic.Int32
+	checks             atomic.Int32
+	redirects          atomic.Int32
+}
+
+func (k *testKaname) Check(ctx context.Context, req *iamv1.CheckRequest) (*iamv1.CheckResponse, error) {
+	k.checks.Add(1)
+	if req.SubjectId != "user:usr1" || req.Object != "iori_environment:env1" || req.Relation != "v_writespec" ||
+		req.Consistency != iamv1.CheckRequest_HIGHER_CONSISTENCY || req.TraceId != "request-123" ||
+		len(metadata.ValueFromIncomingContext(ctx, "x-presented-principal")) != 0 {
+		k.t.Error("permission question did not preserve its exact subject, object, relation, trace and consistency")
+		return nil, status.Error(codes.InvalidArgument, "unexpected check")
+	}
+	if k.permissionFailure.Load() {
+		return nil, status.Error(codes.PermissionDenied, "peer has no profile for this call")
+	}
+	return &iamv1.CheckResponse{Allowed: k.allowed.Load()}, nil
+}
+
+func (k *testKaname) IsRevoked(ctx context.Context, req *iamv1.IsRevokedRequest) (*iamv1.IsRevokedResponse, error) {
+	k.sessionChecks.Add(1)
+	if req.TokenJti != "tok1" || len(metadata.ValueFromIncomingContext(ctx, "x-presented-principal")) != 0 {
+		k.t.Error("session revocation question used the wrong JTI")
+		return nil, status.Error(codes.InvalidArgument, "unexpected JTI")
+	}
+	if k.sessionFailure.Load() {
+		return nil, status.Error(codes.Internal, "store unavailable")
+	}
+	return &iamv1.IsRevokedResponse{Revoked: k.revoked.Load()}, nil
+}
+
+func (k *testKaname) serveIntrospection(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/redirect-target" {
+		k.redirects.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	k.introspections.Add(1)
+	if r.URL.Path != introspectionPath || r.Method != http.MethodPost ||
+		len(r.TLS.VerifiedChains) == 0 || r.Header.Get("Content-Type") != "application/x-www-form-urlencoded" ||
+		r.ParseForm() != nil || r.PostFormValue("token") != k.bearer {
+		k.t.Error("introspection did not receive the exact bearer over mTLS as a form post")
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	reply := k.introspectionReply.Load()
+	if reply.code == http.StatusTemporaryRedirect {
+		w.Header().Set("Location", "/redirect-target")
+	}
+	w.WriteHeader(reply.code)
+	_, _ = io.WriteString(w, reply.body)
+}
+
+const testAudience = "https://iori.example"
+const testIssuer = "https://kaname.example"
+
+func newAuthority(t *testing.T) (*Kaname, *testKaname) {
+	t.Helper()
+	return newAuthorityFor(t, testJWT(t, testClaims()))
+}
+
+func newAuthorityFor(t *testing.T, bearer string) (*Kaname, *testKaname) {
+	t.Helper()
+	fixture := &testKaname{t: t, bearer: bearer}
+	fixture.introspectionReply.Store(&testReply{code: 200, body: `{"active":true}`})
+	grpcServer := grpc.NewServer()
+	iamv1.RegisterInternalIAMServiceServer(grpcServer, fixture)
+	iamv1.RegisterInternalSessionRevocationsServiceServer(grpcServer, fixture)
+	t.Cleanup(grpcServer.Stop)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc") {
+			grpcServer.ServeHTTP(w, r)
+			return
+		}
+		fixture.serveIntrospection(w, r)
+	}))
+	clientCertificate, clientCA := testCertificate(t)
+	clientRoots := x509.NewCertPool()
+	clientRoots.AddCert(clientCA)
+	server.EnableHTTP2 = true
+	server.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: clientRoots, MinVersion: tls.VersionTLS12}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	serverRoots := x509.NewCertPool()
+	serverRoots.AddCert(server.Certificate())
+	authority, err := NewKaname(KanameConfig{
+		IntrospectionURL: server.URL + introspectionPath,
+		IAMAddress:       server.Listener.Addr().String(),
+		Issuer:           testIssuer,
+		Audience:         testAudience,
+		PortalClientID:   "portal",
+		TLSConfig:        &tls.Config{RootCAs: serverRoots, Certificates: []tls.Certificate{clientCertificate}},
+		Timeout:          2 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = authority.Close() })
+	return authority, fixture
+}
+
+func testCertificate(t *testing.T) (tls.Certificate, *x509.Certificate) {
+	t.Helper()
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		NotBefore:             time.Now().Add(-time.Minute),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	raw, err := x509.CreateCertificate(rand.Reader, cert, cert, public, private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := x509.ParseCertificate(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{raw}, PrivateKey: private}, ca
+}
+
+func testClaims() map[string]any {
+	now := time.Now()
+	return map[string]any{
+		"iss":                   testIssuer,
+		"aud":                   []string{testAudience},
+		"sub":                   "usr1",
+		"client_id":             "portal",
+		"kaname_principal_type": "user",
+		"kaname_principal_id":   "usr1",
+		"jti":                   "tok1",
+		"acr":                   "2",
+		"auth_time":             now.Add(-time.Minute).Unix(),
+		"exp":                   now.Add(time.Minute).Unix(),
+	}
+}
+
+func serviceAccountClaims() map[string]any {
+	claims := testClaims()
+	claims["sub"] = "sva1"
+	claims["kaname_principal_type"] = "service_account"
+	claims["kaname_principal_id"] = "sva1"
+	claims["kaname_sa_key_id"] = "sack1"
+	claims["kaname_external_id"] = "sack1"
+	delete(claims, "client_id")
+	delete(claims, "acr")
+	delete(claims, "auth_time")
+	return claims
+}
+
+func testJWT(t *testing.T, claims map[string]any) string {
+	t.Helper()
+	body, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encode := base64.RawURLEncoding.EncodeToString
+	return encode([]byte(`{"alg":"EdDSA","typ":"at+jwt","kid":"test"}`)) + "." +
+		encode(body) + "." + encode([]byte("placeholder signature for test authority"))
+}
