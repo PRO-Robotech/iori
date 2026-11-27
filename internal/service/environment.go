@@ -128,11 +128,11 @@ func (s *Service) checkEnvironmentAccess(ctx context.Context, caller attempt, id
 	return apierror.NotFound()
 }
 
-func (s *Service) authorizedEnvironment(ctx context.Context, caller attempt, id, relation string, explainDeny bool) (store.Environment, error) {
+func (s *Service) authorizedEnvironment(ctx context.Context, caller attempt, id, relation string, reportWriteProblems bool) (store.Environment, error) {
 	if !environmentIDPattern.MatchString(id) {
 		return store.Environment{}, apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/environmentId", "FORMAT", "invalid environment ID")
 	}
-	decision := s.checkEnvironmentAccess(ctx, caller, id, relation, explainDeny)
+	decision := s.checkEnvironmentAccess(ctx, caller, id, relation, reportWriteProblems)
 	if decision != nil && status.Code(decision) != codes.PermissionDenied {
 		return store.Environment{}, decision
 	}
@@ -140,7 +140,7 @@ func (s *Service) authorizedEnvironment(ctx context.Context, caller attempt, id,
 	if err != nil {
 		return store.Environment{}, storageError(err)
 	}
-	if !env.Confirmed {
+	if !env.Confirmed && (!reportWriteProblems || decision != nil) {
 		return store.Environment{}, apierror.NotFound()
 	}
 	registered, err := s.registration.Confirmed(ctx, env.Address)
@@ -149,6 +149,10 @@ func (s *Service) authorizedEnvironment(ctx context.Context, caller attempt, id,
 	}
 	if !registered {
 		return store.Environment{}, apierror.NotFound()
+	}
+	if !env.Confirmed {
+		return store.Environment{}, apierror.Detail(codes.FailedPrecondition, "PROVISIONING_INCOMPLETE",
+			"environment registration is incomplete", "complete_registration", false)
 	}
 	return env, decision
 }

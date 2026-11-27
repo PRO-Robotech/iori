@@ -39,20 +39,30 @@ const (
 	fixtureProject     = "prj-00000000000000001"
 	fixtureApplication = "iap-00000000000000001"
 	fixtureEnvironment = "ien-00000000000000001"
+	secondEnvironment  = "ien-00000000000000002"
+	unknownEnvironment = "ien-00000000000000003"
 	fixtureToken       = "dl01-test-token"
+	ciToken            = "dl01-ci-test-token"
+	ciSubject          = "service_account:dl01-ci"
 	environmentPath    = "/iori/v1/environments/" + fixtureEnvironment
+	secondPath         = "/iori/v1/environments/" + secondEnvironment
 	specKey            = "dl01-first-write-key"
 )
 
 type testAuthorities struct {
 	unavailableIdentity atomic.Bool
 	unavailableDecision atomic.Bool
+	unavailableRegister atomic.Bool
+	lateIdentityRefusal atomic.Bool
+	ciRead              atomic.Bool
 	denyWrite           atomic.Bool
 	unconfirmed         atomic.Bool
 	insufficientACR     atomic.Bool
 	unavailableManifest atomic.Bool
 	unavailableWAL      atomic.Bool
 	manifestCalls       atomic.Int32
+	permissionCalls     atomic.Int32
+	registrationCalls   atomic.Int32
 	manifestGate        atomic.Pointer[manifestGate]
 	walGate             atomic.Pointer[walGate]
 }
@@ -71,6 +81,9 @@ func (a *testAuthorities) Authenticate(_ context.Context, bearer string) (access
 	if a.unavailableIdentity.Load() {
 		return access.Actor{}, access.ErrUnavailable
 	}
+	if bearer == ciToken {
+		return access.Actor{SubjectID: ciSubject, ClientID: "dl01-ci", ExpiresAt: time.Now().Add(time.Minute)}, nil
+	}
 	if bearer != fixtureToken {
 		return access.Actor{}, access.ErrUnauthenticated
 	}
@@ -82,15 +95,20 @@ func (a *testAuthorities) Authenticate(_ context.Context, bearer string) (access
 }
 
 func (a *testAuthorities) Check(_ context.Context, actor access.Actor, object, relation string) (bool, error) {
+	a.permissionCalls.Add(1)
+	if a.lateIdentityRefusal.Load() {
+		return false, access.ErrUnauthenticated
+	}
 	if a.unavailableDecision.Load() {
 		return false, access.ErrUnavailable
 	}
-	if actor.SubjectID != "user:dl01" || object != "iori_environment:"+fixtureEnvironment {
+	if (actor.SubjectID != "user:dl01" && actor.SubjectID != ciSubject) ||
+		(object != "iori_environment:"+fixtureEnvironment && object != "iori_environment:"+secondEnvironment) {
 		return false, nil
 	}
 	switch relation {
 	case "v_readenvironment":
-		return true, nil
+		return actor.SubjectID != ciSubject || a.ciRead.Load(), nil
 	case "v_writespec":
 		return !a.denyWrite.Load(), nil
 	default:
@@ -99,10 +117,12 @@ func (a *testAuthorities) Check(_ context.Context, actor access.Actor, object, r
 }
 
 func (a *testAuthorities) Confirmed(_ context.Context, address store.Address) (bool, error) {
-	return !a.unconfirmed.Load() && address == (store.Address{
-		AccountID: fixtureAccount, ProjectID: fixtureProject,
-		ApplicationID: fixtureApplication, EnvironmentID: fixtureEnvironment,
-	}), nil
+	a.registrationCalls.Add(1)
+	if a.unavailableRegister.Load() {
+		return false, access.ErrUnavailable
+	}
+	return !a.unconfirmed.Load() && address.AccountID == fixtureAccount && address.ProjectID == fixtureProject &&
+		address.ApplicationID == fixtureApplication && (address.EnvironmentID == fixtureEnvironment || address.EnvironmentID == secondEnvironment), nil
 }
 
 type testManifest struct{ authorities *testAuthorities }
@@ -113,7 +133,8 @@ func (m testManifest) Check(ctx context.Context, target store.Environment, spec 
 	if a.unavailableManifest.Load() {
 		return "", errors.New("test registry unavailable")
 	}
-	if target.Address.EnvironmentID != fixtureEnvironment || len(target.Platforms) != 1 || target.Platforms[0] != "linux/amd64" ||
+	if (target.Address.EnvironmentID != fixtureEnvironment && target.Address.EnvironmentID != secondEnvironment) ||
+		len(target.Platforms) != 1 || target.Platforms[0] != "linux/amd64" ||
 		len(spec.GetComponents()) != 1 || spec.GetComponents()[0].GetComponentId() != "catalog" ||
 		spec.GetComponents()[0].GetImage() != "registry.example.com/shop/catalog@sha256:"+strings.Repeat("a", 64) {
 		return "", errors.New("image check was not bound to the expected target and OCI digest")
@@ -176,6 +197,8 @@ func TestDL01(t *testing.T) {
 		fixtureAccount, fixtureProject, fixtureApplication)
 	mustExec(t, admin, `INSERT INTO iori.environments (account_id, project_id, application_id, environment_id, name, confirmed)
 		VALUES ($1,$2,$3,$4,'staging',true)`, fixtureAccount, fixtureProject, fixtureApplication, fixtureEnvironment)
+	mustExec(t, admin, `INSERT INTO iori.environments (account_id, project_id, application_id, environment_id, name, confirmed)
+		VALUES ($1,$2,$3,$4,'preview',false)`, fixtureAccount, fixtureProject, fixtureApplication, secondEnvironment)
 
 	authorities := new(testAuthorities)
 	repo, err := store.New(testPool(t, socket, "iori_dl01_runtime"), authorities)
@@ -560,6 +583,280 @@ func TestDL01(t *testing.T) {
 		}
 		assertCounts(t, admin, 5, 10, 10)
 	})
+
+	t.Run("G02_writer_only_uses_transferred_base", func(t *testing.T) {
+		reader := get(t)
+		base := reader.GetWritePrecondition()
+		path := "/iori/v1/environments/" + reader.GetEnvironment().GetId()
+		if path != environmentPath || base == "" || reader.GetCurrent().GetRevision() != 5 {
+			t.Fatalf("reader did not obtain the exact target and current base: %v", reader)
+		}
+		readAsCI := func(path string) httpResult {
+			return request(t.Context(), http.MethodGet, path, "", "", ciToken)
+		}
+		writeAsCI := func(path, document, base, key string) httpResult {
+			return request(t.Context(), http.MethodPost, path+":replaceSpec", replaceBody(document, base), key, ciToken)
+		}
+		hidden := readAsCI(path)
+		hidden.fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+		missing := readAsCI("/iori/v1/environments/" + unknownEnvironment)
+		missing.fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+		if !bytes.Equal(hidden.body, missing.body) {
+			t.Fatal("writer-only read reveals whether the target exists")
+		}
+
+		const key = "dl01-g02-transferred-key"
+		document := webSpec(8084)
+		pending := writeAsCI(secondPath, document, base, key).fail(t, 400, codes.FailedPrecondition, "PROVISIONING_INCOMPLETE")
+		info := new(errdetails.ErrorInfo)
+		if pending.GetDetails()[0].UnmarshalTo(info) != nil || info.GetMetadata()["nextAction"] != "complete_registration" {
+			t.Fatalf("pending registration did not explain the next action: %v", pending)
+		}
+		assertCounts(t, admin, 5, 10, 10)
+		mustExec(t, admin, `UPDATE iori.environments SET confirmed = true WHERE environment_id = $1`, secondEnvironment)
+		wrong := writeAsCI(secondPath, document, base, key).fail(t, 400, codes.InvalidArgument, "INVALID_PRECONDITION")
+		violation := new(errdetails.BadRequest)
+		if len(wrong.GetDetails()) != 2 || wrong.GetDetails()[1].UnmarshalTo(violation) != nil || len(violation.GetFieldViolations()) != 1 ||
+			violation.GetFieldViolations()[0].GetField() != "/writePrecondition" {
+			t.Fatalf("wrong-target base lacked a typed field violation: %v", wrong)
+		}
+		assertCounts(t, admin, 5, 10, 10)
+
+		saved := new(operation.Operation)
+		writeAsCI(path, document, base, key).decode(t, saved)
+		assertReceipt(t, saved, "saved", 6)
+		if saved.GetPrincipalType() != "service_account" || saved.GetPrincipalId() != "dl01-ci" {
+			t.Fatalf("write was attributed to the reader instead of CI: %v", saved)
+		}
+		known := new(operation.Operation)
+		request(t.Context(), http.MethodGet, "/operations/"+saved.GetId(), "", "", ciToken).decode(t, known)
+		if !proto.Equal(saved, known) {
+			t.Fatalf("writer-only operation Get returned a different receipt: %v", known)
+		}
+		readDenied := readAsCI(path)
+		readDenied.fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+		if !bytes.Equal(readDenied.body, missing.body) {
+			t.Fatal("successful write or operation Get leaked the resulting declaration to CI")
+		}
+		assertCounts(t, admin, 6, 11, 11)
+
+		nextDocument := webSpec(8085)
+		writeAsCI(path, nextDocument, base, "dl01-g02-stale-base").fail(t, 409, codes.Aborted, "SPEC_CONFLICT")
+		assertCounts(t, admin, 6, 11, 11)
+		refreshed := get(t)
+		if refreshed.GetWritePrecondition() == base || refreshed.GetCurrent().GetRevision() != 6 {
+			t.Fatalf("reader did not refresh the original target after CAS conflict: %v", refreshed)
+		}
+		fresh := new(operation.Operation)
+		writeAsCI(path, nextDocument, refreshed.GetWritePrecondition(), "dl01-g02-fresh-base").decode(t, fresh)
+		assertReceipt(t, fresh, "saved", 7)
+		readAsCI(path).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+		defer authorities.ciRead.Store(false)
+		authorities.ciRead.Store(true)
+		visible := new(ioriv1.EnvironmentView)
+		readAsCI(path).decode(t, visible)
+		if visible.GetCurrent().GetRevision() != 7 || !proto.Equal(visible, get(t)) {
+			t.Fatalf("adding only read permission did not reveal the saved target: %v", visible)
+		}
+		assertCounts(t, admin, 7, 12, 12)
+	})
+
+	t.Run("W01_late_revocation_and_hidden_registration_outage", func(t *testing.T) {
+		base := get(t).GetWritePrecondition()
+		if base == "" {
+			t.Fatal("fresh write requires a current, readable base")
+		}
+		attempts := func() []httpResult {
+			return []httpResult{
+				request(t.Context(), http.MethodGet, environmentPath, "", "", fixtureToken),
+				post(t, webSpec(8086), base, "dl01-late-check-new-write"),
+				post(t, web, absentBase, specKey),
+				request(t.Context(), http.MethodGet, "/operations/"+first.GetId(), "", "", fixtureToken),
+			}
+		}
+		early := request(t.Context(), http.MethodGet, environmentPath, "", "", "")
+		early.fail(t, 401, codes.Unauthenticated, "AUTHN_REQUIRED")
+		permissions := authorities.permissionCalls.Load()
+		registrations := authorities.registrationCalls.Load()
+		defer authorities.lateIdentityRefusal.Store(false)
+		authorities.lateIdentityRefusal.Store(true)
+		for _, response := range attempts() {
+			response.fail(t, 401, codes.Unauthenticated, "AUTHN_REQUIRED")
+			if !bytes.Equal(response.body, early.body) || response.header.Get("WWW-Authenticate") != early.header.Get("WWW-Authenticate") {
+				t.Fatalf("late revocation did not use the neutral authentication refusal: %s", response.body)
+			}
+		}
+		if authorities.permissionCalls.Load() != permissions+4 || authorities.registrationCalls.Load() != registrations {
+			t.Fatal("late revocation did not stop all four admitted credentials at the permission authority")
+		}
+		authorities.lateIdentityRefusal.Store(false)
+		assertCounts(t, admin, 7, 12, 12)
+
+		defer authorities.unavailableDecision.Store(false)
+		authorities.unavailableDecision.Store(true)
+		for _, response := range attempts() {
+			response.fail(t, 503, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+			if response.header.Get("WWW-Authenticate") != "" {
+				t.Fatal("late authority outage sent an authentication challenge")
+			}
+		}
+		if authorities.permissionCalls.Load() != permissions+8 || authorities.registrationCalls.Load() != registrations {
+			t.Fatal("late authority outage did not stop all four admitted credentials at the permission authority")
+		}
+		authorities.unavailableDecision.Store(false)
+
+		hidden := request(t.Context(), http.MethodGet, environmentPath, "", "", ciToken)
+		hidden.fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+		defer authorities.unavailableRegister.Store(false)
+		authorities.unavailableRegister.Store(true)
+		outage := request(t.Context(), http.MethodGet, environmentPath, "", "", ciToken)
+		outage.fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+		if !bytes.Equal(hidden.body, outage.body) || authorities.registrationCalls.Load() != registrations {
+			t.Fatal("hidden reads exposed the registration outage or reached its authority")
+		}
+		allowed := request(t.Context(), http.MethodGet, environmentPath, "", "", fixtureToken)
+		allowed.fail(t, 503, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+		if allowed.header.Get("WWW-Authenticate") != "" || authorities.registrationCalls.Load() != registrations+1 {
+			t.Fatal("registration outage control did not reach its authority or exposed an authentication challenge")
+		}
+		assertCounts(t, admin, 7, 12, 12)
+	})
+
+	t.Run("two_concurrent_keys_on_absent_base", func(t *testing.T) {
+		read := func() *ioriv1.EnvironmentView {
+			view := new(ioriv1.EnvironmentView)
+			request(t.Context(), http.MethodGet, secondPath, "", "", fixtureToken).decode(t, view)
+			return view
+		}
+		before := read()
+		base := before.GetWritePrecondition()
+		if before.GetEnvironment().GetId() != secondEnvironment || before.GetSpecState() != "absent" || before.GetCurrent() != nil || base == "" {
+			t.Fatalf("expected no declaration before the two first writers: %v", before)
+		}
+		gate := &manifestGate{arrived: make(chan struct{}, 2), release: make(chan struct{})}
+		authorities.manifestGate.Store(gate)
+		defer authorities.manifestGate.Store(nil)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		ports := [2]int{8090, 8091}
+		results := [2]chan httpResult{make(chan httpResult, 1), make(chan httpResult, 1)}
+		for i, port := range ports {
+			go func() {
+				results[i] <- request(ctx, http.MethodPost, secondPath+":replaceSpec", replaceBody(webSpec(port), base),
+					fmt.Sprintf("dl01-absent-base-%d", i), fixtureToken)
+			}()
+		}
+		for range ports {
+			select {
+			case <-gate.arrived:
+			case <-ctx.Done():
+				t.Fatal("both writers did not reach D4 on the absent base")
+			}
+		}
+		close(gate.release)
+		winnerPort := 0
+		for i, result := range results {
+			response := <-result
+			if response.status != http.StatusOK {
+				response.fail(t, 409, codes.Aborted, "SPEC_CONFLICT")
+				continue
+			}
+			if winnerPort != 0 {
+				t.Fatal("both absent-base writers created a first revision")
+			}
+			winnerPort = ports[i]
+			receipt := new(operation.Operation)
+			response.decode(t, receipt)
+			assertTargetReceipt(t, receipt, secondEnvironment, "saved", 1)
+		}
+		authorities.manifestGate.Store(nil)
+		current := read().GetCurrent()
+		components := current.GetSpec().GetComponents()
+		if winnerPort == 0 || current.GetRevision() != 1 || len(components) != 1 || components[0].GetContainerPort() != int32(winnerPort) {
+			t.Fatalf("first revision does not match the winning writer: %v", current)
+		}
+		assertCounts(t, admin, 8, 13, 13)
+	})
+
+	t.Run("rollback_after_revision_and_head_before_receipt", func(t *testing.T) {
+		const key = "dl01-after-head-rollback"
+		before := get(t)
+		if before.GetCurrent().GetRevision() != 7 || before.GetWritePrecondition() == "" {
+			t.Fatalf("unexpected base before rollback injection: %v", before)
+		}
+		mustExec(t, admin, `CREATE FUNCTION iori.dl01_fail_receipt() RETURNS trigger LANGUAGE plpgsql AS $test$
+			BEGIN
+				IF EXISTS (SELECT 1 FROM iori.spec_heads AS h JOIN iori.spec_revisions AS r
+					USING (account_id, project_id, application_id, environment_id, revision)
+					WHERE (h.account_id, h.project_id, h.application_id, h.environment_id, h.revision) =
+						(NEW.account_id, NEW.project_id, NEW.application_id, NEW.environment_id, NEW.revision)) THEN
+					RAISE check_violation USING MESSAGE = 'DL01 forced failure after the new revision and head';
+				END IF;
+				RETURN NEW;
+			END;
+			$test$`)
+		removeTrigger := func() {
+			mustExec(t, admin, `DROP TRIGGER IF EXISTS dl01_fail_receipt ON iori.operation_receipts`)
+			mustExec(t, admin, `DROP FUNCTION IF EXISTS iori.dl01_fail_receipt()`)
+		}
+		defer removeTrigger()
+		mustExec(t, admin, `CREATE TRIGGER dl01_fail_receipt BEFORE INSERT ON iori.operation_receipts
+			FOR EACH ROW WHEN (NEW.idempotency_key = 'dl01-after-head-rollback') EXECUTE FUNCTION iori.dl01_fail_receipt()`)
+
+		document, base := webSpec(8086), before.GetWritePrecondition()
+		post(t, document, base, key).fail(t, 503, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+		assertCounts(t, admin, 8, 13, 13)
+		if after := get(t); !proto.Equal(before, after) {
+			t.Fatalf("failed transaction changed the previously readable head: %v", after)
+		}
+		removeTrigger()
+		recovered := new(operation.Operation)
+		post(t, document, base, key).decode(t, recovered)
+		assertReceipt(t, recovered, "saved", 8)
+		if saved := get(t); saved.GetCurrent().GetRevision() != 8 || saved.GetWritePrecondition() == base {
+			t.Fatalf("same key did not advance the head after removing the trigger: %v", saved)
+		}
+		assertCounts(t, admin, 9, 14, 14)
+	})
+
+	t.Run("A44_same_intent_after_local_registration_confirmation", func(t *testing.T) {
+		read := func() httpResult {
+			return request(t.Context(), http.MethodGet, secondPath, "", "", fixtureToken)
+		}
+		before := new(ioriv1.EnvironmentView)
+		read().decode(t, before)
+		base := before.GetWritePrecondition()
+		if before.GetEnvironment().GetId() != secondEnvironment || before.GetCurrent().GetRevision() != 1 || base == "" {
+			t.Fatalf("expected a valid base for the exact, already saved environment: %v", before)
+		}
+		const key = "dl01-a44-same-intent"
+		body := replaceBody(webSpec(8092), base)
+		write := func() httpResult {
+			return request(t.Context(), http.MethodPost, secondPath+":replaceSpec", body, key, ciToken)
+		}
+		mustExec(t, admin, `UPDATE iori.environments SET confirmed = false WHERE environment_id = $1`, secondEnvironment)
+		write().fail(t, 400, codes.FailedPrecondition, "PROVISIONING_INCOMPLETE")
+		registrations := authorities.registrationCalls.Load()
+		defer authorities.unavailableRegister.Store(false)
+		authorities.unavailableRegister.Store(true)
+		read().fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+		if authorities.registrationCalls.Load() != registrations {
+			t.Fatal("read of a locally pending target reached the unavailable registration authority")
+		}
+		authorities.unavailableRegister.Store(false)
+		assertCounts(t, admin, 9, 14, 14)
+
+		mustExec(t, admin, `UPDATE iori.environments SET confirmed = true WHERE environment_id = $1`, secondEnvironment)
+		saved := new(operation.Operation)
+		write().decode(t, saved)
+		assertTargetReceipt(t, saved, secondEnvironment, "saved", 2)
+		after := new(ioriv1.EnvironmentView)
+		read().decode(t, after)
+		if after.GetCurrent().GetRevision() != 2 || after.GetWritePrecondition() == base {
+			t.Fatalf("same intent did not become readable after registration was confirmed: %v", after)
+		}
+		assertCounts(t, admin, 10, 15, 15)
+	})
 }
 
 func serveDL01(t *testing.T, repo *store.Store, authorities *testAuthorities, keys *service.PreconditionKeys,
@@ -616,10 +913,15 @@ func assertCounts(t *testing.T, pool *pgxpool.Pool, revision, receipt, audit int
 
 func assertReceipt(t *testing.T, response *operation.Operation, result string, revision int64) {
 	t.Helper()
+	assertTargetReceipt(t, response, fixtureEnvironment, result, revision)
+}
+
+func assertTargetReceipt(t *testing.T, response *operation.Operation, environment, result string, revision int64) {
+	t.Helper()
 	receipt := new(ioriv1.ReplaceSpecReceipt)
 	if !response.GetDone() || !ids.IsValid(response.GetId(), "ior") || response.GetResponse() == nil ||
 		response.GetResponse().UnmarshalTo(receipt) != nil || receipt.GetResult() != result || receipt.GetRevision() != revision ||
-		receipt.GetAddress().GetEnvironmentId() != fixtureEnvironment || receipt.GetCommittedAt() == nil || !receipt.GetCommittedAt().IsValid() {
+		receipt.GetAddress().GetEnvironmentId() != environment || receipt.GetCommittedAt() == nil || !receipt.GetCommittedAt().IsValid() {
 		t.Fatalf("unexpected operation, wanted %q revision %d: %v", result, revision, response)
 	}
 }
