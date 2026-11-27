@@ -105,6 +105,20 @@ func (o *Operations) authorizeReceipt(ctx context.Context, caller attempt, scope
 		if app == expected {
 			return nil
 		}
+	case store.ConfirmApplicationRPC, store.ConfirmEnvironmentRPC:
+		id := expected.ApplicationID
+		if scope.RPC == store.ConfirmEnvironmentRPC {
+			id = expected.EnvironmentID
+		}
+		row, _, err := s.authorizeConfirmation(ctx, caller, scope.RPC, id)
+		if err != nil {
+			return err
+		}
+		if row.Address == expected && row.Confirmed && (scope.RPC == store.ConfirmApplicationRPC || row.ParentConfirmed) {
+			cfg := s.confirmation
+			query, _ := registrationQuery(scope.RPC, row, cfg.config.ModelRevision, cfg.config.ModelDigest, caller.requestID)
+			return registrationReadError(cfg.checkRegistry(ctx, query), true)
+		}
 	}
 	return apierror.NotFound()
 }
@@ -138,6 +152,15 @@ func operationMessage(receipt *store.Receipt) (*operation.Operation, error) {
 	case store.CreateEnvironmentRPC:
 		description = "Reserve environment"
 		result = &ioriv1.EnvironmentReservationReceipt{CommittedAt: at, Environment: environment}
+	case store.ConfirmApplicationRPC, store.ConfirmEnvironmentRPC:
+		description = "Confirm resource registration"
+		registrationAddress := &ioriv1.RegistrationAddress{
+			AccountId: address.AccountID, ProjectId: address.ProjectID, ApplicationId: address.ApplicationID,
+		}
+		if receipt.RPC == store.ConfirmEnvironmentRPC {
+			registrationAddress.EnvironmentId = proto.String(address.EnvironmentID)
+		}
+		result = &ioriv1.RegistrationReceipt{CommittedAt: at, Address: registrationAddress, Result: receipt.Result}
 	default:
 		return nil, apierror.Internal()
 	}

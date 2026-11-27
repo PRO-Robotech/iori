@@ -68,6 +68,7 @@ type Verified struct {
 	KeyID        string
 	JTI          string
 	ClaimsDigest [sha256.Size]byte
+	ExpiresAt    time.Time
 }
 
 var (
@@ -186,6 +187,7 @@ func (v *Verifier) Verify(raw string, now time.Time, attempt Attempt) (Verified,
 		KeyID:        proof.header.KeyID,
 		JTI:          p.JTI,
 		ClaimsDigest: sha256.Sum256(proof.payload),
+		ExpiresAt:    time.Unix(p.ExpiresAt, 0).UTC(),
 	}, nil
 }
 

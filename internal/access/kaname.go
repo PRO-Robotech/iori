@@ -220,6 +220,20 @@ func (k *Kaname) checkSessionRevocation(ctx context.Context, jti string) error {
 var ioriRelation = regexp.MustCompile(`^v_[a-z][a-z0-9_]*$`)
 
 func (k *Kaname) Check(ctx context.Context, actor Actor, object, relation string) (bool, error) {
+	return k.checkSubject(ctx, actor, actor.SubjectID, object, relation)
+}
+
+// CheckProjectEditor checks the persisted initiator of an application reservation.
+// The current provisioner still supplies the verified credential for this attempt.
+func (k *Kaname) CheckProjectEditor(ctx context.Context, provisioner Actor, creatorSubjectID, projectID string) (bool, error) {
+	kind, id, ok := strings.Cut(creatorSubjectID, ":")
+	if !ok || !canonicalID.MatchString(id) || (kind != "user" && kind != "service_account") {
+		return false, ErrUnavailable
+	}
+	return k.checkSubject(ctx, provisioner, creatorSubjectID, "project:"+projectID, "editor")
+}
+
+func (k *Kaname) checkSubject(ctx context.Context, actor Actor, subjectID, object, relation string) (bool, error) {
 	verification := actor.verification
 	actor.verification = nil
 	if verification == nil || verification.authority != k || verification.actor != actor || !time.Now().Before(actor.ExpiresAt) {
@@ -241,7 +255,7 @@ func (k *Kaname) Check(ctx context.Context, actor Actor, object, relation string
 		return false, ErrUnauthenticated
 	}
 	reply, err := k.iam.Check(metadata.NewOutgoingContext(ctx, nil), &iamv1.CheckRequest{
-		SubjectId:   actor.SubjectID,
+		SubjectId:   subjectID,
 		Object:      object,
 		Relation:    relation,
 		TraceId:     traceID,

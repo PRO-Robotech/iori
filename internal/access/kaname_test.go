@@ -102,6 +102,26 @@ func TestKanameLateTokenCutoffAndAttemptExpiry(t *testing.T) {
 	}
 }
 
+func TestKanameChecksStoredInitiatorWithCurrentCredential(t *testing.T) {
+	ctx := WithTraceID(t.Context(), "request-123")
+	authority, fixture := newAuthority(t)
+	fixture.initiatorQuestion.Store(true)
+	fixture.allowed.Store(true)
+	actor, err := authority.Authenticate(ctx, fixture.bearer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed, err := authority.CheckProjectEditor(ctx, actor, "user:creator-1", "project-1")
+	if err != nil || !allowed || fixture.checks.Load() != 1 {
+		t.Fatalf("stored initiator decision = %v, %v", allowed, err)
+	}
+	fixture.revoked.Store(true)
+	allowed, err = authority.CheckProjectEditor(ctx, actor, "user:creator-1", "project-1")
+	if !errors.Is(err, ErrUnauthenticated) || allowed || fixture.checks.Load() != 1 {
+		t.Fatalf("revoked provisioner attempted stored-subject access: %v, %v", allowed, err)
+	}
+}
+
 func TestKanameIntrospectionFailures(t *testing.T) {
 	authority, fixture := newAuthority(t)
 	for _, test := range []struct {
@@ -208,6 +228,7 @@ type testKaname struct {
 	allowed            atomic.Bool
 	revoked            atomic.Bool
 	permissionFailure  atomic.Bool
+	initiatorQuestion  atomic.Bool
 	sessionFailure     atomic.Bool
 	introspections     atomic.Int32
 	sessionChecks      atomic.Int32
@@ -217,7 +238,11 @@ type testKaname struct {
 
 func (k *testKaname) Check(ctx context.Context, req *iamv1.CheckRequest) (*iamv1.CheckResponse, error) {
 	k.checks.Add(1)
-	if req.SubjectId != "user:usr1" || req.Object != "iori_environment:env1" || req.Relation != "v_writespec" ||
+	wantSubject, wantObject, wantRelation := "user:usr1", "iori_environment:env1", "v_writespec"
+	if k.initiatorQuestion.Load() {
+		wantSubject, wantObject, wantRelation = "user:creator-1", "project:project-1", "editor"
+	}
+	if req.SubjectId != wantSubject || req.Object != wantObject || req.Relation != wantRelation ||
 		req.Consistency != iamv1.CheckRequest_HIGHER_CONSISTENCY || req.TraceId != "request-123" ||
 		len(metadata.ValueFromIncomingContext(ctx, "x-presented-principal")) != 0 {
 		k.t.Error("permission question did not preserve its exact subject, object, relation, trace and consistency")

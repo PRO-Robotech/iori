@@ -43,7 +43,7 @@ func (s *Store) Replace(ctx context.Context, request ReplaceRequest, decide func
 			return false, fmt.Errorf("lock environment: %w", err)
 		}
 
-		existing, err := findReceipt(ctx, tx, request.Address, request.SubjectID, request.Key, request.OwnerAccountID)
+		existing, err := findReceipt(ctx, tx, request.Address, request.SubjectID, request.Key, request.OwnerAccountID, ReplaceSpecRPC)
 		if err != nil {
 			return false, err
 		}
@@ -108,7 +108,7 @@ func save(ctx context.Context, tx pgx.Tx, request ReplaceRequest, current *Snaps
 		ClientID: request.ClientID, RPC: ReplaceSpecRPC, Result: result, Address: request.Address, RequestHash: decision.RequestHash,
 		RuleVersion: decision.RuleVersion, Revision: revision, CommittedAt: committedAt, OwnerAccountID: request.OwnerAccountID,
 	}
-	if err := writeReceipt(ctx, tx, *receipt, request.RequestID); err != nil {
+	if err := writeReceipt(ctx, tx, *receipt, request.RequestID, nil); err != nil {
 		return nil, err
 	}
 	return receipt, nil

@@ -227,7 +227,7 @@ func (s *Store) FindReceipt(ctx context.Context, address Address, subject, key, 
 	var receipt *Receipt
 	err := s.protected(ctx, address, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
 		var err error
-		receipt, err = findReceipt(ctx, tx, address, subject, key, ownerAccountID)
+		receipt, err = findReceipt(ctx, tx, address, subject, key, ownerAccountID, ReplaceSpecRPC)
 		return receipt != nil, err
 	})
 	if err != nil {
@@ -236,11 +236,11 @@ func (s *Store) FindReceipt(ctx context.Context, address Address, subject, key, 
 	return receipt, nil
 }
 
-func findReceipt(ctx context.Context, tx pgx.Tx, address Address, subject, key, ownerAccountID string) (*Receipt, error) {
+func findReceipt(ctx context.Context, tx pgx.Tx, address Address, subject, key, ownerAccountID, rpc string) (*Receipt, error) {
 	const query = `SELECT ` + receiptColumns + ` FROM iori.operation_receipts
 		WHERE (account_id, project_id, application_id, environment_id) = ($1, $2, $3, $4)
 		AND subject_id = $5 AND idempotency_key = $6 AND rpc = $7`
-	receipt, err := scanReceipt(tx.QueryRow(ctx, query, append(address.args(), subject, key, ReplaceSpecRPC)...))
+	receipt, err := scanReceipt(tx.QueryRow(ctx, query, append(address.args(), subject, key, rpc)...))
 	if err == nil && receipt != nil && receipt.OwnerAccountID != ownerAccountID {
 		return nil, ErrNotFound
 	}
@@ -314,15 +314,22 @@ func databaseCommitTime(ctx context.Context, tx pgx.Tx) (time.Time, error) {
 	return committedAt.UTC(), nil
 }
 
-func writeReceipt(ctx context.Context, tx pgx.Tx, receipt Receipt, requestID string) error {
+func writeReceipt(ctx context.Context, tx pgx.Tx, receipt Receipt, requestID string, proof *ProofBinding) error {
 	const insertReceipt = `INSERT INTO iori.operation_receipts
 		(account_id, project_id, application_id, environment_id, operation_id, idempotency_key,
 		subject_id, subject_kind, client_id, rpc, audience, request_hash, rule_version, committed_at, result, revision,
-		owner_account_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NULLIF($16::bigint, 0), $17)`
-	_, err := tx.Exec(ctx, insertReceipt, append(receipt.Address.args(), receipt.ID, receipt.Key,
+		owner_account_id, proof_issuer, proof_type, proof_jti, proof_digest)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NULLIF($16::bigint, 0), $17,
+			$18, $19, $20, $21)`
+	args := append(receipt.Address.args(), receipt.ID, receipt.Key,
 		receipt.SubjectID, receipt.SubjectKind, receipt.ClientID, receipt.RPC, PublicAudience,
-		receipt.RequestHash, receipt.RuleVersion, receipt.CommittedAt, receipt.Result, receipt.Revision, receipt.OwnerAccountID)...)
+		receipt.RequestHash, receipt.RuleVersion, receipt.CommittedAt, receipt.Result, receipt.Revision, receipt.OwnerAccountID)
+	if proof == nil {
+		args = append(args, nil, nil, nil, nil)
+	} else {
+		args = append(args, proof.Issuer, proof.Type, proof.JTI, proof.PayloadDigest[:])
+	}
+	_, err := tx.Exec(ctx, insertReceipt, args...)
 	if err != nil {
 		return fmt.Errorf("write operation receipt: %w", err)
 	}

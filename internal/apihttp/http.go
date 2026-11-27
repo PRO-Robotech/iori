@@ -10,7 +10,9 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -34,7 +36,8 @@ const (
 )
 
 var (
-	envPath = regexp.MustCompile(`^/iori/v1/environments/[^/:]+(?::(validateSpec|replaceSpec))?$`)
+	envPath = regexp.MustCompile(`^/iori/v1/environments/[^/:]+(?::(validateSpec|replaceSpec|confirmRegistration))?$`)
+	appPath = regexp.MustCompile(`^/iori/v1/applications/[^/:]+(?::(confirmRegistration))?$`)
 	opPath  = regexp.MustCompile(`^/operations/[^/:]+(?::(cancel))?$`)
 )
 
@@ -60,7 +63,10 @@ func New(svc *service.Service, authority access.Authority, ceremonyAvailable boo
 			return nil, err
 		}
 	}
-	return &edge{next: mux, authority: authority, ceremonyAvailable: ceremonyAvailable, reservationsEnabled: applications != nil}, nil
+	return &edge{
+		next: mux, authority: authority, ceremonyAvailable: ceremonyAvailable,
+		reservationsEnabled: applications != nil, confirmationEnabled: svc.ConfirmationEnabled(), catalogEnabled: svc.CatalogEnabled(),
+	}, nil
 }
 
 type edge struct {
@@ -68,6 +74,8 @@ type edge struct {
 	authority           access.Authority
 	ceremonyAvailable   bool
 	reservationsEnabled bool
+	confirmationEnabled bool
+	catalogEnabled      bool
 }
 
 func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -75,12 +83,12 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Request-Id", requestID)
 	w.Header().Set("Cache-Control", "no-store")
 	deadline := time.Now().Add(attemptBudget)
-	shape, match := route(r.Method, r.URL.Path, e.reservationsEnabled)
+	shape, match := e.route(r.Method, r.URL.Path)
 	if !match {
 		writeError(w, apierror.NotFound())
 		return
 	}
-	if r.URL.RawPath != "" || r.URL.RawQuery != "" || r.URL.ForceQuery || len(r.Header.Values("X-HTTP-Method-Override")) != 0 {
+	if r.URL.RawPath != "" || r.URL.ForceQuery || len(r.Header.Values("X-HTTP-Method-Override")) != 0 {
 		writeError(w, apierror.Detail(codes.InvalidArgument, "BAD_REQUEST", "ambiguous request address", "fix_input", false))
 		return
 	}
@@ -118,6 +126,10 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status.Error(codes.Unauthenticated, "authentication level is insufficient"))
 		return
 	}
+	if err := e.validateQuery(r); err != nil {
+		writeError(w, err)
+		return
+	}
 	authorized, cancelAuthorization := context.WithDeadline(ctx, actor.ExpiresAt)
 	defer cancelAuthorization()
 	raw, err := readBody(w, r, shape)
@@ -126,7 +138,8 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var key string
-	if r.URL.Path == "/iori/v1/applications" || r.URL.Path == "/iori/v1/environments" || strings.HasSuffix(r.URL.Path, ":replaceSpec") {
+	if r.Method == http.MethodPost && (r.URL.Path == "/iori/v1/applications" || r.URL.Path == "/iori/v1/environments" ||
+		strings.HasSuffix(r.URL.Path, ":replaceSpec") || strings.HasSuffix(r.URL.Path, ":confirmRegistration")) {
 		values := r.Header.Values("Idempotency-Key")
 		if len(values) == 1 {
 			key = values[0]
@@ -138,8 +151,8 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	e.next.ServeHTTP(w, req)
 }
 
-func route(method, path string, reservationsEnabled bool) (protoreflect.MessageDescriptor, bool) {
-	if reservationsEnabled && method == http.MethodPost {
+func (e *edge) route(method, path string) (protoreflect.MessageDescriptor, bool) {
+	if e.reservationsEnabled && method == http.MethodPost {
 		switch path {
 		case "/iori/v1/applications":
 			return (*ioriv1.CreateApplicationRequest)(nil).ProtoReflect().Descriptor(), true
@@ -147,12 +160,23 @@ func route(method, path string, reservationsEnabled bool) (protoreflect.MessageD
 			return (*ioriv1.CreateEnvironmentRequest)(nil).ProtoReflect().Descriptor(), true
 		}
 	}
+	if e.catalogEnabled && method == http.MethodGet && (path == "/iori/v1/applications" || path == "/iori/v1/environments") {
+		return nil, true
+	}
+	if match := appPath.FindStringSubmatch(path); match != nil {
+		if match[1] == "confirmRegistration" {
+			return (*ioriv1.ConfirmRegistrationInput)(nil).ProtoReflect().Descriptor(), e.confirmationEnabled && method == http.MethodPost
+		}
+		return nil, e.catalogEnabled && method == http.MethodGet
+	}
 	if match := envPath.FindStringSubmatch(path); match != nil {
 		switch match[1] {
 		case "validateSpec":
 			return (*ioriv1.ApplicationSpec)(nil).ProtoReflect().Descriptor(), method == http.MethodPost
 		case "replaceSpec":
 			return (*ioriv1.ReplaceSpecInput)(nil).ProtoReflect().Descriptor(), method == http.MethodPost
+		case "confirmRegistration":
+			return (*ioriv1.ConfirmRegistrationInput)(nil).ProtoReflect().Descriptor(), e.confirmationEnabled && method == http.MethodPost
 		default:
 			return nil, method == http.MethodGet
 		}
@@ -164,6 +188,43 @@ func route(method, path string, reservationsEnabled bool) (protoreflect.MessageD
 		return nil, method == http.MethodGet
 	}
 	return nil, false
+}
+
+func (e *edge) validateQuery(r *http.Request) error {
+	if r.URL.RawQuery == "" {
+		return nil
+	}
+	var parent string
+	if e.catalogEnabled && r.Method == http.MethodGet {
+		switch r.URL.Path {
+		case "/iori/v1/applications":
+			parent = "projectId"
+		case "/iori/v1/environments":
+			parent = "applicationId"
+		}
+	}
+	invalid := func() error {
+		return apierror.Detail(codes.InvalidArgument, "BAD_REQUEST", "invalid query parameters", "fix_input", false)
+	}
+	if parent == "" {
+		return invalid()
+	}
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return invalid()
+	}
+	for key, values := range query {
+		if len(values) != 1 || (key != parent && key != "pageSize" && key != "pageToken" && key != "filter") {
+			return invalid()
+		}
+		if key == "pageSize" {
+			value, err := strconv.ParseInt(values[0], 10, 32)
+			if err != nil || strconv.FormatInt(value, 10) != values[0] {
+				return invalid()
+			}
+		}
+	}
+	return nil
 }
 
 func readBody(w http.ResponseWriter, r *http.Request, shape protoreflect.MessageDescriptor) ([]byte, error) {

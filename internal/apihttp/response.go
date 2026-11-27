@@ -40,6 +40,8 @@ func (j gatewayJSON) Marshal(v any) ([]byte, error) {
 		argsEmpty = hasEmptyArgs(msg.Spec)
 	case *ioriv1.EnvironmentView:
 		argsEmpty = hasEmptyArgs(msg.GetCurrent().GetSpec())
+	case *ioriv1.ListApplicationsResponse, *ioriv1.ListEnvironmentsResponse:
+		return (protojson.MarshalOptions{EmitDefaultValues: true}).Marshal(v.(proto.Message))
 	}
 	raw, err := j.JSONPb.Marshal(v)
 	if err != nil || !argsEmpty {

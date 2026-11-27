@@ -1,0 +1,350 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package service
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/PRO-Robotech/corelib/ids"
+	"google.golang.org/grpc/codes"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/regproof"
+	"github.com/PRO-Robotech/iori/internal/store"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+const confirmationRuleVersion = 1
+
+var modelDigestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+
+var errRegistrationMismatch = errors.New("authoritative registration differs from the reservation")
+
+// RegistrationQuery names exactly the resource and version to read from Kaname.
+type RegistrationQuery struct {
+	Object        string
+	Address       store.Address
+	Ancestors     []string
+	SourceVersion string
+	ModelRevision string
+	ModelDigest   string
+	TraceID       string
+}
+
+type RegistrationSnapshot struct {
+	RegistrationQuery
+	Outcome    RegistrationOutcome
+	ObservedAt time.Time
+}
+
+type RegistrationOutcome string
+
+const (
+	RegistrationConfirmed RegistrationOutcome = "CONFIRMED"
+	RegistrationMismatch  RegistrationOutcome = "MISSING_OR_MISMATCH"
+)
+
+type RegistrationReader interface {
+	CheckRegistration(context.Context, RegistrationQuery) (RegistrationSnapshot, error)
+}
+
+type ProjectEditorReader interface {
+	CheckProjectEditor(ctx context.Context, provisioner access.Actor, creatorSubjectID, projectID string) (bool, error)
+}
+
+type ProvisionerProfile struct {
+	SubjectID string
+	ClientID  string
+	Name      string
+}
+
+type ConfirmationConfig struct {
+	Registry        RegistrationReader
+	Initiators      ProjectEditorReader
+	Proofs          *regproof.Verifier
+	Provisioners    []ProvisionerProfile
+	CatalogRevision string
+	ModelRevision   string
+	ModelDigest     string
+	Now             func() time.Time
+}
+
+type confirmationRepository interface {
+	GetRegistration(context.Context, string, string) (store.Registration, error)
+	FindConfirmationReceipt(context.Context, store.ConfirmationRequest) (*store.Receipt, error)
+	ConfirmRegistration(context.Context, store.ConfirmationRequest, func(store.Registration, *store.Receipt) (store.ProofBinding, error)) (*store.Receipt, error)
+}
+
+type provisionerIdentity struct{ subjectID, clientID string }
+
+type confirmation struct {
+	config   ConfirmationConfig
+	repo     confirmationRepository
+	profiles map[provisionerIdentity]string
+}
+
+// WithConfirmation enables confirmation from an explicitly installed provisioner
+// profile and the read-only registration authority.
+func (s *Service) WithConfirmation(config ConfirmationConfig) (*Service, error) {
+	repo, ok := s.repo.(confirmationRepository)
+	if !ok || s.reservations == nil || config.Registry == nil || config.Initiators == nil || config.Proofs == nil ||
+		!kanameIDPattern.MatchString(config.CatalogRevision) || !kanameIDPattern.MatchString(config.ModelRevision) ||
+		!modelDigestPattern.MatchString(config.ModelDigest) || len(config.Provisioners) == 0 {
+		return nil, errors.New("registration confirmation requires a repository, pinned model, verifier and authorities")
+	}
+	profiles := make(map[provisionerIdentity]string, len(config.Provisioners))
+	for _, profile := range config.Provisioners {
+		identity := provisionerIdentity{profile.SubjectID, profile.ClientID}
+		kind, id, ok := strings.Cut(identity.subjectID, ":")
+		if !ok || (kind != "service_account" && kind != "user") || !kanameIDPattern.MatchString(id) ||
+			!kanameIDPattern.MatchString(identity.clientID) || !kanameIDPattern.MatchString(profile.Name) || profiles[identity] != "" {
+			return nil, errors.New("invalid registration provisioner profile")
+		}
+		profiles[identity] = profile.Name
+	}
+	config.Provisioners = nil
+	if config.Now == nil {
+		config.Now = time.Now
+	}
+	enabled := *s
+	enabled.confirmation = &confirmation{config: config, repo: repo, profiles: profiles}
+	return &enabled, nil
+}
+
+func (s *Service) ConfirmationEnabled() bool { return s.confirmation != nil }
+
+func (a *Applications) ConfirmRegistration(ctx context.Context, request *ioriv1.ConfirmApplicationRegistrationRequest) (*operation.Operation, error) {
+	return a.service.confirmRegistration(ctx, store.ConfirmApplicationRPC, request.GetApplicationId(), request.GetInput())
+}
+
+func (s *Service) ConfirmRegistration(ctx context.Context, request *ioriv1.ConfirmEnvironmentRegistrationRequest) (*operation.Operation, error) {
+	return s.confirmRegistration(ctx, store.ConfirmEnvironmentRPC, request.GetEnvironmentId(), request.GetInput())
+}
+
+func (s *Service) confirmRegistration(ctx context.Context, rpc, id string, input *ioriv1.ConfirmRegistrationInput) (*operation.Operation, error) {
+	caller, err := publicMutationAttempt(ctx)
+	if err != nil {
+		return nil, err
+	}
+	row, profile, err := s.authorizeConfirmation(ctx, caller, rpc, id)
+	if err != nil {
+		return nil, err
+	}
+	if !row.ParentConfirmed && rpc == store.ConfirmEnvironmentRPC {
+		return nil, provisioningIncomplete()
+	}
+	cfg := s.confirmation
+	mutation := newConfirmation(caller, rpc, row.Address, input)
+	query, kind := registrationQuery(rpc, row, cfg.config.ModelRevision, cfg.config.ModelDigest, caller.requestID)
+	receipt, err := cfg.repo.FindConfirmationReceipt(ctx, mutation)
+	if err != nil {
+		if errors.Is(err, store.ErrIdempotencyConflict) {
+			if current := registrationReadError(cfg.checkRegistry(ctx, query), true); current != nil {
+				return nil, current
+			}
+		}
+		return nil, confirmationError(err)
+	}
+	if receipt != nil {
+		if err := cfg.checkRegistry(ctx, query); err != nil {
+			return nil, registrationReadError(err, true)
+		}
+		return operationMessage(receipt)
+	}
+	proof, proofErr := cfg.config.Proofs.Verify(input.GetRegistrationProof(), cfg.config.Now(), regproof.Attempt{
+		Kind: kind, ResourceID: id, CatalogRevision: input.GetCatalogRevision(), Reservation: regproof.Address(row.Address),
+		CreatedAt: row.CreatedAt, ActiveCatalogRevision: cfg.config.CatalogRevision, ProvisionerProfile: profile,
+	})
+	registryErr := cfg.checkRegistry(ctx, query)
+	receipt, err = cfg.repo.ConfirmRegistration(ctx, mutation,
+		func(locked store.Registration, existing *store.Receipt) (store.ProofBinding, error) {
+			if !sameReservation(row, locked) {
+				return store.ProofBinding{}, provisioningIncomplete()
+			}
+			if existing != nil {
+				return store.ProofBinding{}, registrationReadError(registryErr, true)
+			}
+			if proofErr != nil {
+				return store.ProofBinding{}, confirmationError(proofErr)
+			}
+			if !cfg.config.Now().Before(proof.ExpiresAt) {
+				return store.ProofBinding{}, confirmationError(regproof.ErrEvidenceInvalid)
+			}
+			return store.ProofBinding{Issuer: proof.Issuer, Type: regproof.Type, JTI: proof.JTI, PayloadDigest: proof.ClaimsDigest}, registrationReadError(registryErr, false)
+		})
+	if err != nil {
+		if errors.Is(err, store.ErrIdempotencyConflict) && registryErr != nil {
+			return nil, registrationReadError(registryErr, true)
+		}
+		return nil, confirmationError(err)
+	}
+	return operationMessage(receipt)
+}
+
+func (s *Service) authorizeConfirmation(ctx context.Context, caller attempt, rpc, id string) (store.Registration, string, error) {
+	cfg := s.confirmation
+	if cfg == nil {
+		return store.Registration{}, "", apierror.NotFound()
+	}
+	profile := cfg.profiles[provisionerIdentity{caller.actor.SubjectID, caller.actor.ClientID}]
+	if profile == "" {
+		return store.Registration{}, "", apierror.NotFound()
+	}
+	if rpc == store.ConfirmApplicationRPC {
+		if !applicationIDPattern.MatchString(id) {
+			return store.Registration{}, "", apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/applicationId", "FORMAT", "invalid application ID")
+		}
+		if err := s.checkAccess(ctx, caller, "iori_application:"+id, "v_confirmapplicationregistration", ""); err != nil {
+			return store.Registration{}, "", err
+		}
+	} else if !environmentIDPattern.MatchString(id) {
+		return store.Registration{}, "", apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/environmentId", "FORMAT", "invalid environment ID")
+	}
+	row, err := cfg.repo.GetRegistration(ctx, rpc, id)
+	if err != nil {
+		return store.Registration{}, "", storageError(err)
+	}
+	if rpc == store.ConfirmEnvironmentRPC {
+		if err := s.checkAccess(ctx, caller, "iori_application:"+row.Address.ApplicationID, "v_confirmenvironmentregistration", ""); err != nil {
+			return store.Registration{}, "", err
+		}
+		return row, profile, nil
+	}
+	if row.Creator == nil {
+		return store.Registration{}, "", apierror.NotFound()
+	}
+	allowed, err := cfg.config.Initiators.CheckProjectEditor(ctx, caller.actor, row.Creator.SubjectID, row.Address.ProjectID)
+	if err != nil {
+		return store.Registration{}, "", authorityError(err)
+	}
+	if !allowed {
+		return store.Registration{}, "", apierror.NotFound()
+	}
+	return row, profile, nil
+}
+
+func newConfirmation(caller attempt, rpc string, address store.Address, input *ioriv1.ConfirmRegistrationInput) store.ConfirmationRequest {
+	catalogRevision := input.GetCatalogRevision()
+	hash := sha256.New()
+	_, _ = hash.Write(binary.BigEndian.AppendUint64(nil, uint64(len(catalogRevision))))
+	_, _ = hash.Write([]byte(catalogRevision))
+	_, _ = hash.Write([]byte(input.GetRegistrationProof()))
+	kind, _, _ := strings.Cut(caller.actor.SubjectID, ":")
+	return store.ConfirmationRequest{
+		Address: address, RPC: rpc, SubjectID: caller.actor.SubjectID, SubjectKind: kind, ClientID: caller.actor.ClientID,
+		OwnerAccountID: caller.ownerAccount(address.AccountID), Key: caller.idempotencyKey,
+		OperationID: ids.NewID("ior"), RequestID: caller.requestID, RequestHash: hash.Sum(nil), RuleVersion: confirmationRuleVersion,
+	}
+}
+
+func registrationQuery(rpc string, row store.Registration, modelRevision, modelDigest, traceID string) (RegistrationQuery, regproof.Kind) {
+	address := row.Address
+	query := RegistrationQuery{
+		Address: address, Ancestors: []string{"project:" + address.ProjectID, "account:" + address.AccountID},
+		SourceVersion: row.CreatedAt.UTC().Truncate(time.Second).Format(time.RFC3339),
+		ModelRevision: modelRevision, ModelDigest: modelDigest, TraceID: traceID,
+	}
+	if rpc == store.ConfirmEnvironmentRPC {
+		query.Object = "iori_environment:" + address.EnvironmentID
+		query.Ancestors = append([]string{"iori_application:" + address.ApplicationID}, query.Ancestors...)
+		return query, regproof.Environment
+	}
+	query.Object = "iori_application:" + address.ApplicationID
+	return query, regproof.Application
+}
+
+func (c *confirmation) checkRegistry(ctx context.Context, query RegistrationQuery) error {
+	started := c.config.Now()
+	outbound := query
+	outbound.Ancestors = slices.Clone(query.Ancestors)
+	response, err := c.config.Registry.CheckRegistration(ctx, outbound)
+	if err != nil || ctx.Err() != nil {
+		return apierror.Dependency()
+	}
+	if response.Outcome == RegistrationMismatch {
+		return errRegistrationMismatch
+	}
+	if response.Outcome != RegistrationConfirmed || response.ModelRevision != query.ModelRevision || response.ModelDigest != query.ModelDigest ||
+		response.ObservedAt.IsZero() || response.ObservedAt.Before(started) || response.ObservedAt.After(c.config.Now()) ||
+		!completeRegistrationSnapshot(response.RegistrationQuery, query.Address.EnvironmentID != "") {
+		return apierror.Dependency()
+	}
+	if response.Address != query.Address || response.Object != query.Object ||
+		response.SourceVersion != query.SourceVersion || !slices.Equal(response.Ancestors, query.Ancestors) {
+		return errRegistrationMismatch
+	}
+	return nil
+}
+
+func completeRegistrationSnapshot(query RegistrationQuery, environment bool) bool {
+	address := query.Address
+	version, err := time.Parse(time.RFC3339, query.SourceVersion)
+	if err != nil || version.IsZero() || version.UTC().Format(time.RFC3339) != query.SourceVersion ||
+		!kanameIDPattern.MatchString(address.AccountID) || !kanameIDPattern.MatchString(address.ProjectID) ||
+		!applicationIDPattern.MatchString(address.ApplicationID) {
+		return false
+	}
+	ancestors := query.Ancestors
+	if environment {
+		if len(ancestors) != 3 || !environmentIDPattern.MatchString(address.EnvironmentID) ||
+			!registrationObject(query.Object, "iori_environment:", environmentIDPattern) ||
+			!registrationObject(ancestors[0], "iori_application:", applicationIDPattern) {
+			return false
+		}
+		ancestors = ancestors[1:]
+	} else if len(ancestors) != 2 || address.EnvironmentID != "" ||
+		!registrationObject(query.Object, "iori_application:", applicationIDPattern) {
+		return false
+	}
+	return registrationObject(ancestors[0], "project:", kanameIDPattern) && registrationObject(ancestors[1], "account:", kanameIDPattern)
+}
+
+func registrationObject(value, prefix string, idPattern *regexp.Regexp) bool {
+	id, ok := strings.CutPrefix(value, prefix)
+	return ok && idPattern.MatchString(id)
+}
+
+func registrationReadError(err error, replay bool) error {
+	if !errors.Is(err, errRegistrationMismatch) {
+		return err
+	}
+	if replay {
+		return apierror.NotFound()
+	}
+	return provisioningIncomplete()
+}
+
+func sameReservation(a, b store.Registration) bool {
+	if a.Address != b.Address || !a.CreatedAt.Equal(b.CreatedAt) || a.ParentConfirmed != b.ParentConfirmed {
+		return false
+	}
+	if a.Creator == nil || b.Creator == nil {
+		return a.Creator == nil && b.Creator == nil
+	}
+	return *a.Creator == *b.Creator
+}
+
+func provisioningIncomplete() error {
+	return apierror.Detail(codes.FailedPrecondition, "PROVISIONING_INCOMPLETE", "registration is incomplete", "complete_registration", false)
+}
+
+func confirmationError(err error) error {
+	switch {
+	case errors.Is(err, regproof.ErrEvidenceInvalid), errors.Is(err, store.ErrProofConflict):
+		return apierror.Field(codes.InvalidArgument, "EVIDENCE_INVALID", "/registrationProof", "FORMAT", "registration evidence is invalid")
+	case errors.Is(err, regproof.ErrProvisioningIncomplete), errors.Is(err, store.ErrRegistrationParentUnconfirmed):
+		return provisioningIncomplete()
+	default:
+		return reservationError(err)
+	}
+}

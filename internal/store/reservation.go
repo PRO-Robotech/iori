@@ -86,7 +86,7 @@ func (s *Store) reserve(ctx context.Context, request ReservationRequest, rpc str
 			RequestHash: request.RequestHash, RuleVersion: request.RuleVersion, CommittedAt: committedAt,
 			OwnerAccountID: request.OwnerAccountID,
 		}
-		if err := writeReceipt(ctx, tx, *receipt, request.RequestID); err != nil {
+		if err := writeReceipt(ctx, tx, *receipt, request.RequestID, nil); err != nil {
 			return false, err
 		}
 		return true, nil

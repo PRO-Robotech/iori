@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	"github.com/PRO-Robotech/corelib/ids"
@@ -74,6 +75,8 @@ type Service struct {
 	preconditions *PreconditionKeys
 	rules         SpecRules
 	reservations  *reservations
+	confirmation  *confirmation
+	catalog       *catalog
 }
 
 func New(repo Repository, authority access.Authority, registration Registration, manifests ManifestChecker, keys *PreconditionKeys, rules SpecRules) (*Service, error) {
@@ -185,6 +188,9 @@ func (s *Service) Get(ctx context.Context, request *ioriv1.GetEnvironmentRequest
 	}
 	env, err := s.authorizedEnvironment(ctx, caller, request.GetEnvironmentId(), readEnvironment, false)
 	if err != nil {
+		if s.catalog != nil && status.Code(err) == codes.NotFound {
+			return s.readEnvironmentDraft(ctx, caller, request.GetEnvironmentId())
+		}
 		return nil, err
 	}
 	env, current, err := s.repo.ReadEnvironment(ctx, env.Address)
@@ -213,6 +219,31 @@ func (s *Service) Get(ctx context.Context, request *ioriv1.GetEnvironmentRequest
 	}
 	result.WritePrecondition = proto.String(key)
 	return result, nil
+}
+
+func (s *Service) readEnvironmentDraft(ctx context.Context, caller attempt, id string) (*ioriv1.EnvironmentView, error) {
+	env, err := s.repo.GetEnvironment(ctx, id)
+	if err != nil {
+		return nil, storageError(err)
+	}
+	if env.Confirmed {
+		return nil, apierror.NotFound()
+	}
+	allowed, err := s.authorizedApplicationDraftEnvironment(ctx, caller, env)
+	if err != nil {
+		return nil, err
+	}
+	if !allowed {
+		return nil, apierror.NotFound()
+	}
+	env, _, err = s.repo.ReadEnvironment(ctx, env.Address)
+	if err != nil {
+		return nil, storageError(err)
+	}
+	if env.Confirmed {
+		return nil, apierror.NotFound()
+	}
+	return &ioriv1.EnvironmentView{Environment: environmentMessage(env)}, nil
 }
 
 func (s *Service) ValidateSpec(ctx context.Context, request *ioriv1.ValidateSpecRequest) (*ioriv1.ValidateSpecReply, error) {
@@ -335,10 +366,14 @@ func (s *Service) checkImages(ctx context.Context, env store.Environment, origin
 }
 
 func environmentMessage(env store.Environment) *ioriv1.Environment {
+	registration := "pending"
+	if env.Confirmed {
+		registration = "confirmed"
+	}
 	return &ioriv1.Environment{
 		Id: env.Address.EnvironmentID, AccountId: env.Address.AccountID, ProjectId: env.Address.ProjectID,
-		ApplicationId: env.Address.ApplicationID, Name: env.Name, Registration: "confirmed",
-		CreatedAt: timestamppb.New(env.CreatedAt),
+		ApplicationId: env.Address.ApplicationID, Name: env.Name, Registration: registration,
+		CreatedAt: timestamppb.New(env.CreatedAt.Truncate(time.Second)),
 	}
 }
 

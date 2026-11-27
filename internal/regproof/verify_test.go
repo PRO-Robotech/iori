@@ -110,6 +110,7 @@ func TestPublishedRegistrationVector(t *testing.T) {
 	want := regproof.Verified{
 		Issuer: "provisioner-fixture", KeyID: "prov-fixture-1", JTI: "160d2972-9cc1-4cb8-a2cf-167b24ef4b3f",
 		ClaimsDigest: sha256.Sum256(canonicalPayload),
+		ExpiresAt:    time.Date(2026, time.November, 27, 11, 3, 0, 0, time.UTC),
 	}
 	if got != want {
 		t.Fatalf("verified identity = %+v, want %+v", got, want)
