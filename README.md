@@ -13,4 +13,4 @@ Iori — API управления приложениями и их окруже�
 | Проверить готовность к написанию кода и выпуску | [Готовность Iori](docs/product/production/readiness.md) |
 | Запустить реализацию по согласованному контракту | [Промпт цели](docs/prompts/implementation.md) |
 
-Первый исполняемый срез проводит `Get → ValidateSpec → ReplaceSpec → Get` через HTTPS и PostgreSQL. Для выкладки нужны установленные API Iori, Kaname, Vault и внешний контроллер. Пользовательский CLI пока описан в контракте. [Локальная проверка DL01](docs/deployment/platform.md#локальная-проверка-dl01)
+Первый исполняемый срез проводит `Get → ValidateSpec → ReplaceSpec → Get` через HTTPS и PostgreSQL. CLI работает с файловым удостоверением Kaname. Для выкладки нужны установленные API Iori, Kaname, Vault и внешний контроллер. [Локальная проверка DL01](docs/deployment/platform.md#локальная-проверка-dl01) · [Сборка и настройка CLI](docs/deployment/cli.md#локальная-сборка-и-профиль-оператора)

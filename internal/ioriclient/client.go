@@ -16,11 +16,12 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
 
 const (
@@ -170,13 +171,8 @@ func loadRoots(path string) (*x509.CertPool, error) {
 	if path == "" {
 		return nil, nil
 	}
-	file, err := os.Open(path)
+	raw, err := trustedfile.Read(path, maxCABundleBytes, false)
 	if err != nil {
-		return nil, inputError("cannot open Iori CA file")
-	}
-	defer file.Close()
-	raw, err := io.ReadAll(io.LimitReader(file, maxCABundleBytes+1))
-	if err != nil || len(raw) > maxCABundleBytes {
 		return nil, inputError("cannot read Iori CA bundle")
 	}
 	roots := x509.NewCertPool()

@@ -1,8 +1,42 @@
 # CLI Iori
 
-Проект CLI и портала перед реализацией. Имя исполняемого файла — `iori`. Команды в примерах задают публичный интерфейс будущего клиента. Формы серверных запросов взяты из согласованных [Protobuf](../../proto/kacho/cloud/iori/v1/iori_service.proto), [OpenAPI](../product/production/openapi-v1.yaml) и [контракта API](../product/production/api-contract.md).
+Имя исполняемого файла — `iori`. Локальная сборка поддерживает файловое удостоверение Kaname. Таблица команд задаёт полный интерфейс production v1. Формы запросов определены в согласованных [Protobuf](../../proto/kacho/cloud/iori/v1/iori_service.proto), [OpenAPI](../product/production/openapi-v1.yaml) и [контракте API](../product/production/api-contract.md).
 
 ## Профиль и вход
+
+### Локальная сборка и профиль оператора
+
+Соберите `iori` из корня репозитория. Для вызовов CLI нужен доступный HTTPS API Iori и действующее удостоверение Kaname для этой установки. В сборке доступны `spec validate`, `deploy`, `resume`, `operation get`, `spec history`, `spec show` и `status`. Чтение истории и статуса пока проверяется через тестовый HTTPS API.
+
+```sh
+GOWORK=off go build -mod=readonly -trimpath -o ./iori ./cmd/iori
+```
+
+Оператор предоставляет профиль `${XDG_CONFIG_HOME:-$HOME/.config}/iori/profiles/demo.json`. Замените значения в примере на согласованные для своей установки. Относительные `pemFile` и `caFile` разрешаются от каталога профиля. При отсутствии `caFile` используются системные корневые сертификаты.
+
+```json
+{
+  "apiUrl": "https://iori.example.org",
+  "issuer": "https://kaname.example.org",
+  "audience": "https://iori.example.org",
+  "portalClientId": "uoc_iori_portal",
+  "serviceAccountClients": {"sak_iori_ci": "sva_iori_ci"},
+  "keys": [{"id": "kaname-signing-key", "algorithm": "EdDSA", "pemFile": "kaname-signing.pub"}]
+}
+```
+
+Для профиля CI достаточно согласованной пары `serviceAccountClients`. Укажите `portalClientId` для файлового удостоверения пользователя. Храните профиль и ключи в каталогах, которые не могут изменять другие пользователи. Передайте CLI путь к файлу уже выданного access token с правами `0600` или `0400`.
+
+```sh
+export IORI_PROFILE=demo
+export IORI_TOKEN_FILE=/path/to/kaname-access-token
+./iori spec validate --env "$ENVIRONMENT_ID" --spec spec.json
+./iori deploy --env "$ENVIRONMENT_ID" --spec spec.json
+```
+
+Используйте подтверждённое окружение и разрешённую неизменяемую ссылку на OCI-образ в `spec.json`. `deploy` выводит квитанцию записи Iori и сообщает путь журнала в stderr. Если ответ потерялся, передайте этот путь в `./iori resume --intent-file PATH`. Для раннего локального среза ожидание готовности проверяется с тестовым источником статуса. [Проверка локального API](platform.md#локальная-проверка-dl01)
+
+### Целевые команды профиля и браузерного входа
 
 ```sh
 iori profile set demo --api-url https://iori.example.org --portal-url https://portal.example.org

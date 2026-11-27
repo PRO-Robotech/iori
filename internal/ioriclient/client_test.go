@@ -45,7 +45,7 @@ func testCredential(context.Context) (Credential, error) {
 
 func testConfig(t *testing.T, server *httptest.Server) Config {
 	t.Helper()
-	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	caFile := filepath.Join(protectedFixtureDir(t), "ca.pem")
 	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
 	if err := os.WriteFile(caFile, cert, 0600); err != nil {
 		t.Fatal(err)
@@ -156,6 +156,22 @@ func TestStrictOrigin(t *testing.T) {
 		if got, err := NormalizeOrigin(raw); err != nil || got != want {
 			t.Errorf("origin %q = %q, %v", raw, got, err)
 		}
+	}
+}
+
+func TestConfiguredCARejectsLinkedAncestor(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("untrusted CA path originated an HTTP request")
+	}))
+	t.Cleanup(server.Close)
+	cfg := testConfig(t, server)
+	linked := filepath.Join(protectedFixtureDir(t), "linked")
+	if err := os.Symlink(filepath.Dir(cfg.CAFile), linked); err != nil {
+		t.Fatal(err)
+	}
+	cfg.CAFile = filepath.Join(linked, filepath.Base(cfg.CAFile))
+	if client, err := New(cfg); err == nil || client != nil {
+		t.Fatal("linked CA parent was accepted")
 	}
 }
 
@@ -312,4 +328,17 @@ func TestTypedErrorsAndSafeHeaders(t *testing.T) {
 			t.Fatal("diagnostic contains response data")
 		}
 	}
+}
+
+func protectedFixtureDir(t *testing.T) string {
+	t.Helper()
+	path := t.TempDir()
+	if err := os.Chmod(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	physical, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return physical
 }

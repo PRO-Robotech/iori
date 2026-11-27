@@ -27,6 +27,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apierror"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/wirejson"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -250,14 +251,14 @@ func readBody(w http.ResponseWriter, r *http.Request, shape protoreflect.Message
 		return nil, apierror.Detail(codes.InvalidArgument, "PAYLOAD_TOO_LARGE", "request body exceeds 256 KiB", "fix_input", false)
 	}
 	if err != nil {
-		return nil, inputError("", "FORMAT", "request body is unreadable")
+		return nil, wirejson.BadBody("", "FORMAT", "request body is unreadable")
 	}
 	if shape == nil {
 		raw = bytes.TrimSpace(raw)
 		if len(raw) == 0 || (r.Method == http.MethodPost && bytes.Equal(raw, []byte("{}"))) {
 			return raw, nil
 		}
-		return nil, inputError("", "UNKNOWN", "request body is not allowed")
+		return nil, wirejson.BadBody("", "UNKNOWN", "request body is not allowed")
 	}
-	return raw, strictJSON(raw, shape)
+	return raw, wirejson.Validate(raw, shape)
 }

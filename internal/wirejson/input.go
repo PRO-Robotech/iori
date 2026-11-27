@@ -1,7 +1,7 @@
 // Copyright (c) PRO-Robotech
 // SPDX-License-Identifier: Apache-2.0
 
-package apihttp
+package wirejson
 
 import (
 	"bytes"
@@ -18,9 +18,9 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apierror"
 )
 
-func strictJSON(raw []byte, shape protoreflect.MessageDescriptor) error {
+func Validate(raw []byte, shape protoreflect.MessageDescriptor) error {
 	if !utf8.Valid(raw) {
-		return inputError("", "FORMAT", "body must be UTF-8")
+		return BadBody("", "FORMAT", "body must be UTF-8")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
@@ -28,33 +28,33 @@ func strictJSON(raw []byte, shape protoreflect.MessageDescriptor) error {
 		return err
 	}
 	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
-		return inputError("", "FORMAT", "body must contain one JSON object")
+		return BadBody("", "FORMAT", "body must contain one JSON object")
 	}
 	return nil
 }
 
 func readObject(decoder *json.Decoder, shape protoreflect.MessageDescriptor, path string, depth int) error {
 	if depth > 32 {
-		return inputError(path, "LIMIT", "JSON nesting exceeds 32 levels")
+		return BadBody(path, "LIMIT", "JSON nesting exceeds 32 levels")
 	}
 	start, err := decoder.Token()
 	if err != nil || start != json.Delim('{') {
-		return inputError(path, "FORMAT", "expected a JSON object")
+		return BadBody(path, "FORMAT", "expected a JSON object")
 	}
 	seen := make(map[protoreflect.FieldNumber]struct{})
 	for decoder.More() {
 		token, err := decoder.Token()
 		name, stringName := token.(string)
 		if err != nil || !stringName {
-			return inputError(path, "FORMAT", "invalid JSON property")
+			return BadBody(path, "FORMAT", "invalid JSON property")
 		}
 		field := shape.Fields().ByJSONName(name)
 		if field == nil {
-			return inputError(path, "UNKNOWN", "unknown JSON property")
+			return BadBody(path, "UNKNOWN", "unknown JSON property")
 		}
 		fieldPath := path + "/" + name
 		if _, found := seen[field.Number()]; found {
-			return inputError(fieldPath, "DUPLICATE", "duplicate JSON property")
+			return BadBody(fieldPath, "DUPLICATE", "duplicate JSON property")
 		}
 		seen[field.Number()] = struct{}{}
 		if err := readField(decoder, field, fieldPath, depth+1); err != nil {
@@ -62,11 +62,11 @@ func readObject(decoder *json.Decoder, shape protoreflect.MessageDescriptor, pat
 		}
 	}
 	if token, err := decoder.Token(); err != nil || token != json.Delim('}') {
-		return inputError(path, "FORMAT", "invalid JSON object")
+		return BadBody(path, "FORMAT", "invalid JSON object")
 	}
 	if shape.FullName() == "kacho.cloud.iori.v1.StringValues" {
 		if _, present := seen[1]; !present {
-			return inputError(path+"/values", "REQUIRED", "values is required")
+			return BadBody(path+"/values", "REQUIRED", "values is required")
 		}
 	}
 	return nil
@@ -77,10 +77,10 @@ func readField(decoder *json.Decoder, field protoreflect.FieldDescriptor, path s
 		return readValue(decoder, field, path, depth)
 	}
 	if depth > 32 {
-		return inputError(path, "LIMIT", "JSON nesting exceeds 32 levels")
+		return BadBody(path, "LIMIT", "JSON nesting exceeds 32 levels")
 	}
 	if token, err := decoder.Token(); err != nil || token != json.Delim('[') {
-		return inputError(path, "FORMAT", "expected a JSON array")
+		return BadBody(path, "FORMAT", "expected a JSON array")
 	}
 	for i := 0; decoder.More(); i++ {
 		if err := readValue(decoder, field, path+"/"+strconv.Itoa(i), depth+1); err != nil {
@@ -88,7 +88,7 @@ func readField(decoder *json.Decoder, field protoreflect.FieldDescriptor, path s
 		}
 	}
 	if token, err := decoder.Token(); err != nil || token != json.Delim(']') {
-		return inputError(path, "FORMAT", "invalid JSON array")
+		return BadBody(path, "FORMAT", "invalid JSON array")
 	}
 	return nil
 }
@@ -99,7 +99,7 @@ func readValue(decoder *json.Decoder, field protoreflect.FieldDescriptor, path s
 	}
 	token, err := decoder.Token()
 	if err != nil {
-		return inputError(path, "FORMAT", "invalid JSON value")
+		return BadBody(path, "FORMAT", "invalid JSON value")
 	}
 	var valid bool
 	switch field.Kind() {
@@ -117,11 +117,11 @@ func readValue(decoder *json.Decoder, field protoreflect.FieldDescriptor, path s
 		return fmt.Errorf("unsupported request descriptor field %s", field.FullName())
 	}
 	if !valid {
-		return inputError(path, "FORMAT", "value has an invalid JSON type or range")
+		return BadBody(path, "FORMAT", "value has an invalid JSON type or range")
 	}
 	return nil
 }
 
-func inputError(path, violation, message string) error {
+func BadBody(path, violation, message string) error {
 	return apierror.Field(codes.InvalidArgument, "INVALID_BODY", path, violation, message)
 }

@@ -1,0 +1,302 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strconv"
+	"time"
+
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/PRO-Robotech/iori/internal/cliwait"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/wirejson"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+const usage = `Usage:
+  iori spec validate --env ID --spec FILE
+  iori spec history --env ID [--page-size N] [--page-token TOKEN]
+  iori spec show --env ID --revision N
+  iori operation get --id ID
+  iori status --env ID [--revision N] [--watch --timeout 10m]
+  iori deploy --env ID --spec FILE [--intent-file PATH] [--write-precondition-file PATH] [--wait --timeout 10m]
+  iori resume --intent-file PATH [--wait --timeout 10m]
+
+Commands accept --profile NAME and --output json.`
+
+type command struct {
+	name, profile, output, envID, specFile, revision, operationID, pageToken string
+	intentFile, preconditionFile                                             string
+	pageSize                                                                 int
+	watch, wait                                                              bool
+	timeout                                                                  time.Duration
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	cmd, err := parseCommand(args)
+	if errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintln(stdout, usage)
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	if cmd.name == "deploy" || cmd.name == "resume" {
+		return runMutation(ctx, cmd, stdout, stderr)
+	}
+	var revision *int64
+	if cmd.revision != "" {
+		number, err := strconv.ParseInt(cmd.revision, 10, 64)
+		if err != nil || number < 1 || strconv.FormatInt(number, 10) != cmd.revision {
+			fmt.Fprintln(stderr, "invalid Iori revision")
+			return 2
+		}
+		revision = &number
+	}
+	var spec *ioriv1.ApplicationSpec
+	if cmd.name == "spec validate" {
+		spec, err = readSpec(cmd.specFile)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+	}
+	session, code, err := profileClient(ctx, cmd.profile, cmd.watch)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return code
+	}
+	client := session.client
+	defer client.CloseIdleConnections()
+	var result proto.Message
+	var metadata ioriclient.ResponseMeta
+	code = 0
+	switch cmd.name {
+	case "spec validate":
+		result, metadata, err = client.ValidateSpec(ctx, cmd.envID, spec)
+	case "spec history":
+		result, metadata, err = client.ListSpecRevisions(ctx, cmd.envID, int32(cmd.pageSize), cmd.pageToken)
+	case "spec show":
+		result, metadata, err = client.GetSpecRevision(ctx, cmd.envID, *revision)
+	case "operation get":
+		result, metadata, err = client.GetOperation(ctx, cmd.operationID)
+	case "status":
+		if !cmd.watch {
+			result, metadata, err = client.GetRevisionStatus(ctx, cmd.envID, revision)
+			break
+		}
+		var previous string
+		watched, watchErr := cliwait.Wait(ctx, client, cmd.envID, revision, cliwait.Options{Timeout: cmd.timeout, OnStatus: func(current cliwait.Result) {
+			status := current.Status.GetState()
+			if status != previous {
+				fmt.Fprintf(stderr, "Revision %d is %s\n", current.Revision, status)
+				previous = status
+			}
+		}})
+		metadata, err, code = watched.Meta, watchErr, cliwait.ExitCode(watchErr)
+		if watched.Status != nil {
+			result = watched.Status
+		}
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		if metadata.RequestID != "" {
+			fmt.Fprintln(stderr, "Iori request ID", metadata.RequestID)
+		}
+		if code == 0 {
+			return ioriclient.ExitCode(err)
+		}
+	}
+	if result != nil {
+		if err := writeResult(stdout, cmd.name, result); err != nil {
+			fmt.Fprintln(stderr, "cannot write the Iori response")
+			return 1
+		}
+	}
+	return code
+}
+
+func parseCommand(args []string) (command, error) {
+	var cmd command
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
+		return cmd, flag.ErrHelp
+	}
+	cmd.name = args[0]
+	args = args[1:]
+	if cmd.name == "spec" || cmd.name == "operation" {
+		if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
+			return cmd, flag.ErrHelp
+		}
+		cmd.name += " " + args[0]
+		args = args[1:]
+	}
+	profile := os.Getenv("IORI_PROFILE")
+	if profile == "" {
+		profile = "default"
+	}
+	flags := flag.NewFlagSet(cmd.name, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.StringVar(&cmd.profile, "profile", profile, "Iori profile")
+	flags.StringVar(&cmd.output, "output", "json", "output format")
+	requiresEnv := cmd.name != "operation get" && cmd.name != "resume"
+	if requiresEnv {
+		flags.StringVar(&cmd.envID, "env", "", "environment ID")
+	}
+	switch cmd.name {
+	case "spec validate":
+		flags.StringVar(&cmd.specFile, "spec", "", "declaration file")
+	case "spec history":
+		flags.IntVar(&cmd.pageSize, "page-size", 0, "page size")
+		flags.StringVar(&cmd.pageToken, "page-token", "", "page cursor")
+	case "spec show":
+		flags.StringVar(&cmd.revision, "revision", "", "revision number")
+	case "operation get":
+		flags.StringVar(&cmd.operationID, "id", "", "operation ID")
+	case "status":
+		flags.StringVar(&cmd.revision, "revision", "", "revision number")
+		flags.BoolVar(&cmd.watch, "watch", false, "wait for the exact revision")
+		flags.DurationVar(&cmd.timeout, "timeout", 10*time.Minute, "watch timeout")
+	case "deploy", "resume":
+		flags.StringVar(&cmd.intentFile, "intent-file", "", "mutation recovery file")
+		flags.BoolVar(&cmd.wait, "wait", false, "wait for the committed revision")
+		flags.DurationVar(&cmd.timeout, "timeout", cliwait.DefaultTimeout, "wait timeout")
+		if cmd.name == "deploy" {
+			flags.StringVar(&cmd.specFile, "spec", "", "declaration file")
+			flags.StringVar(&cmd.preconditionFile, "write-precondition-file", "", "trusted write precondition file")
+		}
+	default:
+		return cmd, errors.New("unknown Iori command")
+	}
+	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+		return cmd, err
+	} else if err != nil || flags.NArg() != 0 || cmd.output != "json" || cmd.pageSize < 0 || cmd.pageSize > 100 || cmd.timeout < 0 ||
+		(cmd.name == "operation get" && cmd.operationID == "") || (requiresEnv && cmd.envID == "") ||
+		((cmd.name == "spec validate" || cmd.name == "deploy") && cmd.specFile == "") ||
+		(cmd.name == "spec show" && cmd.revision == "") || (cmd.name == "resume" && cmd.intentFile == "") {
+		return cmd, errors.New("invalid arguments for the Iori command")
+	}
+	var emptyPathFlag bool
+	flags.Visit(func(f *flag.Flag) {
+		if (f.Name == "intent-file" || f.Name == "write-precondition-file") && f.Value.String() == "" {
+			emptyPathFlag = true
+		}
+	})
+	if emptyPathFlag {
+		return cmd, errors.New("an explicit Iori file flag requires a path")
+	}
+	return cmd, nil
+}
+
+func readSpec(path string) (*ioriv1.ApplicationSpec, error) {
+	const limit = 256 << 10
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, errors.New("cannot read the Iori declaration")
+	}
+	if !info.Mode().IsRegular() || info.Size() > limit {
+		return nil, errors.New("invalid Iori declaration file")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, errors.New("cannot read the Iori declaration")
+	}
+	defer file.Close()
+	info, err = file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
+		return nil, errors.New("invalid Iori declaration file")
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil || len(raw) > limit {
+		return nil, errors.New("invalid Iori declaration file")
+	}
+	value := new(ioriv1.ApplicationSpec)
+	if wirejson.Validate(raw, value.ProtoReflect().Descriptor()) != nil || (protojson.UnmarshalOptions{RecursionLimit: 32}).Unmarshal(raw, value) != nil {
+		return nil, errors.New("invalid Iori declaration JSON")
+	}
+	return value, nil
+}
+
+func writeResult(out io.Writer, commandName string, result proto.Message) error {
+	data, err := commandJSON(result)
+	if err != nil {
+		return err
+	}
+	if commandName == "operation get" {
+		return json.NewEncoder(out).Encode(struct {
+			Operation json.RawMessage `json:"operation"`
+		}{Operation: data})
+	}
+	_, err = out.Write(append(data, '\n'))
+	return err
+}
+
+func commandJSON(result proto.Message) ([]byte, error) {
+	if status, ok := result.(*ioriv1.RevisionStatus); ok {
+		return revisionStatusJSON(status)
+	}
+	data, err := protojson.Marshal(result)
+	if err != nil {
+		return nil, err
+	}
+	var requiredArray string
+	switch result.(type) {
+	case *ioriv1.ListSpecRevisionsResponse:
+		requiredArray = "specRevisions"
+	case *ioriv1.SpecSnapshot:
+		requiredArray = "componentFingerprints"
+	}
+	withSpec, hasSpec := result.(interface {
+		GetSpec() *ioriv1.ApplicationSpec
+	})
+	if !hasSpec && requiredArray == "" {
+		return data, nil
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(data, &object); err != nil {
+		return nil, err
+	}
+	if requiredArray != "" && object[requiredArray] == nil {
+		object[requiredArray] = json.RawMessage(`[]`)
+	}
+	if hasSpec {
+		encoded, err := ioriclient.EncodeSpec(withSpec.GetSpec())
+		if err != nil {
+			return nil, err
+		}
+		object["spec"] = encoded
+	}
+	return json.Marshal(object)
+}
+
+func revisionStatusJSON(status *ioriv1.RevisionStatus) ([]byte, error) {
+	// Diagnostics and arrays nested in present observations are required by
+	// the wire contract, even when the protobuf lists are empty.
+	data, err := (protojson.MarshalOptions{EmitDefaultValues: true}).Marshal(status)
+	if err != nil || len(status.GetLatestServingObservations()) != 0 {
+		return data, err
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(data, &object); err != nil {
+		return nil, err
+	}
+	delete(object, "latestServingObservations")
+	return json.Marshal(object)
+}

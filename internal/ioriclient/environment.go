@@ -85,7 +85,7 @@ func validView(id string, view *ioriv1.EnvironmentView) bool {
 	return false
 }
 
-func encodeSpec(spec *ioriv1.ApplicationSpec) ([]byte, error) {
+func EncodeSpec(spec *ioriv1.ApplicationSpec) ([]byte, error) {
 	if spec == nil {
 		return nil, inputError("Iori application spec is required")
 	}
@@ -120,7 +120,7 @@ func EncodeReplaceSpec(input *ioriv1.ReplaceSpecInput) ([]byte, error) {
 	if !tokenValid(input.GetWritePrecondition()) {
 		return nil, inputError("invalid Iori write precondition")
 	}
-	spec, err := encodeSpec(input.GetSpec())
+	spec, err := EncodeSpec(input.GetSpec())
 	if err != nil {
 		return nil, err
 	}
@@ -143,7 +143,7 @@ func (c *Client) ValidateSpec(ctx context.Context, id string, spec *ioriv1.Appli
 	if !environmentID.MatchString(id) {
 		return nil, ResponseMeta{}, inputError("invalid Iori environment ID")
 	}
-	body, err := encodeSpec(spec)
+	body, err := EncodeSpec(spec)
 	if err != nil {
 		return nil, ResponseMeta{}, err
 	}

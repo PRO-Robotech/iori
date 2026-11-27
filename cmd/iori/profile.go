@@ -1,0 +1,137 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"regexp"
+
+	"github.com/gowebpki/jcs"
+
+	"github.com/PRO-Robotech/iori/internal/cliintent"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/ioricred"
+)
+
+var profileName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+type profile struct {
+	APIURL                string               `json:"apiUrl"`
+	PortalURL             string               `json:"portalUrl"`
+	CAFile                string               `json:"caFile,omitempty"`
+	Issuer                string               `json:"issuer"`
+	Audience              string               `json:"audience"`
+	PortalClientID        string               `json:"portalClientId,omitempty"`
+	ServiceAccountClients map[string]string    `json:"serviceAccountClients,omitempty"`
+	Keys                  []ioricred.KeyConfig `json:"keys"`
+}
+
+type profileSession struct {
+	client *ioriclient.Client
+	actor  cliintent.Actor
+}
+
+func profileClient(ctx context.Context, name string, bindActor bool) (profileSession, int, error) {
+	var session profileSession
+	if !profileName.MatchString(name) {
+		return session, 2, errors.New("invalid Iori profile name")
+	}
+	configDir, err := os.UserConfigDir()
+	if err != nil {
+		return session, 2, errors.New("Iori configuration directory is unavailable")
+	}
+	profileDir := filepath.Join(configDir, "iori", "profiles")
+	raw, err := ioricred.ReadProfile(filepath.Join(profileDir, name+".json"))
+	if err != nil {
+		return session, 2, err
+	}
+	data, err := jcs.Transform(raw)
+	if err != nil {
+		return session, 2, errors.New("invalid Iori profile JSON")
+	}
+	var configured profile
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&configured); err != nil {
+		return session, 2, errors.New("invalid Iori profile JSON")
+	}
+	configured.CAFile = profileFile(profileDir, configured.CAFile)
+	for index := range configured.Keys {
+		configured.Keys[index].PEMFile = profileFile(profileDir, configured.Keys[index].PEMFile)
+	}
+	verification, err := ioricred.New(ioricred.Config{
+		Issuer: configured.Issuer, Audience: configured.Audience, PortalClientID: configured.PortalClientID,
+		ServiceAccountClients: configured.ServiceAccountClients, Keys: configured.Keys,
+	})
+	if err != nil {
+		return session, 3, errors.New("Iori credential verification profile is invalid")
+	}
+	tokenPath, provided := os.LookupEnv("IORI_TOKEN_FILE")
+	if !provided {
+		stateDir, err := ioriStateDir()
+		if err != nil {
+			return session, 3, err
+		}
+		tokenPath = filepath.Join(stateDir, "credentials", name+".token")
+	}
+	provider := verification.FileProvider(tokenPath)
+	if bindActor {
+		credential, err := provider(ctx)
+		if ctx.Err() != nil {
+			return session, ioriclient.ExitCode(ctx.Err()), ctx.Err()
+		}
+		if err != nil {
+			return session, 3, errors.New("Iori credential verification failed")
+		}
+		session.actor = credentialActor(credential)
+		provider = actorProvider(provider, session.actor)
+	}
+	session.client, err = ioriclient.New(ioriclient.Config{
+		Origin: configured.APIURL, CAFile: configured.CAFile, Credentials: provider,
+	})
+	if err != nil {
+		return session, ioriclient.ExitCode(err), err
+	}
+	return session, 0, nil
+}
+
+func credentialActor(credential ioriclient.Credential) cliintent.Actor {
+	return cliintent.Actor{SubjectID: credential.SubjectID, ClientID: credential.ClientID}
+}
+
+func actorProvider(provider ioriclient.CredentialProvider, actor cliintent.Actor) ioriclient.CredentialProvider {
+	return func(ctx context.Context) (ioriclient.Credential, error) {
+		credential, err := provider(ctx)
+		if err != nil {
+			return ioriclient.Credential{}, err
+		}
+		if credentialActor(credential) != actor {
+			return ioriclient.Credential{}, cliintent.ErrIdentityMismatch
+		}
+		return credential, nil
+	}
+}
+
+func profileFile(directory, path string) string {
+	if path == "" || filepath.IsAbs(path) {
+		return path
+	}
+	return filepath.Join(directory, path)
+}
+
+func ioriStateDir() (string, error) {
+	if state := os.Getenv("XDG_STATE_HOME"); state != "" && filepath.IsAbs(state) {
+		return filepath.Join(state, "iori"), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		return "", errors.New("Iori credential directory is unavailable")
+	}
+	return filepath.Join(home, ".local", "state", "iori"), nil
+}

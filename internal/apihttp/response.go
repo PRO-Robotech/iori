@@ -17,6 +17,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/wirejson"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -115,7 +116,7 @@ func writeError(w http.ResponseWriter, err error) {
 	if reason == "" && st.Code() != codes.Unauthenticated {
 		switch st.Code() {
 		case codes.InvalidArgument:
-			st = status.Convert(inputError("", "FORMAT", "invalid request body"))
+			st = status.Convert(wirejson.BadBody("", "FORMAT", "invalid request body"))
 		case codes.NotFound, codes.Unimplemented:
 			st = status.Convert(apierror.NotFound())
 		case codes.Canceled, codes.DeadlineExceeded, codes.Unavailable:
