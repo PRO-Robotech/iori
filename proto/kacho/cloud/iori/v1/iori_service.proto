@@ -1,0 +1,497 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package kacho.cloud.iori.v1;
+
+import "corelib/api/v1/operation.proto";
+import "corelib/authz/v1/authz_options.proto";
+import "corelib/operation/operation.proto";
+import "google/api/annotations.proto";
+import "kacho/cloud/iori/v1/resources.proto";
+
+option go_package = "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1;ioriv1";
+
+// Заглушки общих расширений и Operation берутся из corelib v1.16.1
+// (3fb1dbcc275a2e2f71bdb8330ff432a26142fdef). Дескрипторы сверены с Kachō
+// 41d7edad9b9f5a65e8a77135b13d0d986999ce22 и Kaname 979a77fc8f713938e019e0b34ee5e5b16e853ab3.
+// HTTP и gRPC привязки регистрирует собственный транспорт Iori.
+// Владелец разрешает каноническую область и проверяет решение Kaname после допуска удостоверения.
+// Родитель Application — нативный project:<projectId> в Kaname. V01 и V02 сняты.
+// Успех мутации возвращает уже завершённую Operation. Точный повтор проверяет свежий
+// допуск и возвращает прежнюю квитанцию. При известном ID тот же результат выдаёт
+// общий corelib.operation.OperationService/Get с текущей проверкой исходного действия.
+// Idempotency-Key передаётся в метаданных.
+
+service ApplicationService {
+  // V03 · После viewer на нативном Project владелец проверяет видимость каждого приложения.
+  rpc List(ListApplicationsRequest) returns (ListApplicationsResponse) {
+    option (google.api.http) = {get: "/iori/v1/applications"};
+    option (corelib.authz.v1.permission) = "iori.applications.list";
+    option (corelib.authz.v1.required_relation) = "viewer";
+    option (corelib.authz.v1.scope_extractor) = {
+      object_type: "project"
+      from_request_field: "project_id"
+    };
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V04 · Зарезервировать приложение и первое окружение по editor на нативном Project.
+  rpc Create(CreateApplicationRequest) returns (corelib.operation.Operation) {
+    option (google.api.http) = {
+      post: "/iori/v1/applications"
+      body: "*"
+    };
+    option (corelib.api.v1.operation) = {response: "ApplicationReservationReceipt"};
+    option (corelib.authz.v1.permission) = "iori.applications.create";
+    option (corelib.authz.v1.required_relation) = "editor";
+    option (corelib.authz.v1.scope_extractor) = {
+      object_type: "project"
+      from_request_field: "project_id"
+    };
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V05 · Прочитать приложение по точному адресу.
+  rpc Get(GetApplicationRequest) returns (Application) {
+    option (google.api.http) = {get: "/iori/v1/applications/{application_id}"};
+    option (corelib.authz.v1.permission) = "iori.applications.get";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V06 · На новом подтверждении владелец сверяет точный зарегистрированный
+  // Application и свидетельство. Действие confirmApplicationRegistration проверяется
+  // на этом Application, а повтор сохраняет свежую проверку права.
+  rpc ConfirmRegistration(ConfirmApplicationRegistrationRequest) returns (corelib.operation.Operation) {
+    option (google.api.http) = {
+      post: "/iori/v1/applications/{application_id}:confirmRegistration"
+      body: "input"
+    };
+    option (corelib.api.v1.operation) = {response: "RegistrationReceipt"};
+    option (corelib.authz.v1.permission) = "iori.applications.confirmRegistration";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+}
+
+service EnvironmentService {
+  // V07 · Прочитать доступные окружения приложения.
+  rpc List(ListEnvironmentsRequest) returns (ListEnvironmentsResponse) {
+    option (google.api.http) = {get: "/iori/v1/environments"};
+    option (corelib.authz.v1.permission) = "iori.environments.list";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V08 · Зарезервировать дополнительное окружение.
+  rpc Create(CreateEnvironmentRequest) returns (corelib.operation.Operation) {
+    option (google.api.http) = {
+      post: "/iori/v1/environments"
+      body: "*"
+    };
+    option (corelib.api.v1.operation) = {response: "EnvironmentReservationReceipt"};
+    option (corelib.authz.v1.permission) = "iori.environments.create";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V09 · Прочитать окружение и состояние записи из одного снимка.
+  rpc Get(GetEnvironmentRequest) returns (EnvironmentView) {
+    option (google.api.http) = {get: "/iori/v1/environments/{environment_id}"};
+    option (corelib.authz.v1.permission) = "iori.environments.get";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V10 · Подтвердить регистрацию окружения в Kaname по отдельному праву на Application.
+  rpc ConfirmRegistration(ConfirmEnvironmentRegistrationRequest) returns (corelib.operation.Operation) {
+    option (google.api.http) = {
+      post: "/iori/v1/environments/{environment_id}:confirmRegistration"
+      body: "input"
+    };
+    option (corelib.api.v1.operation) = {response: "RegistrationReceipt"};
+    option (corelib.authz.v1.permission) = "iori.environments.confirmRegistration";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V11 · Проверить декларацию без сохранения.
+  rpc ValidateSpec(ValidateSpecRequest) returns (ValidateSpecReply) {
+    option (google.api.http) = {
+      post: "/iori/v1/environments/{environment_id}:validateSpec"
+      body: "spec"
+    };
+    option (corelib.authz.v1.permission) = "iori.environments.validateSpec";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V12 · Условно сохранить декларацию и квитанцию.
+  rpc ReplaceSpec(ReplaceSpecRequest) returns (corelib.operation.Operation) {
+    option (google.api.http) = {
+      post: "/iori/v1/environments/{environment_id}:replaceSpec"
+      body: "input"
+    };
+    option (corelib.api.v1.operation) = {response: "ReplaceSpecReceipt"};
+    option (corelib.authz.v1.permission) = "iori.environments.replaceSpec";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V13 · Прочитать историю деклараций окружения.
+  rpc ListSpecRevisions(ListSpecRevisionsRequest) returns (ListSpecRevisionsResponse) {
+    option (google.api.http) = {get: "/iori/v1/environments/{environment_id}/specRevisions"};
+    option (corelib.authz.v1.permission) = "iori.environments.listSpecRevisions";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V14 · Прочитать неизменяемую декларацию указанной ревизии.
+  rpc GetSpecRevision(GetSpecRevisionRequest) returns (SpecSnapshot) {
+    option (google.api.http) = {get: "/iori/v1/environments/{environment_id}/specRevisions/{revision}"};
+    option (corelib.authz.v1.permission) = "iori.environments.getSpecRevision";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V15 · Прочитать наблюдение и результат указанной ревизии.
+  rpc GetRevisionStatus(GetRevisionStatusRequest) returns (RevisionStatus) {
+    option (google.api.http) = {get: "/iori/v1/environments/{environment_id}/status"};
+    option (corelib.authz.v1.permission) = "iori.environments.getRevisionStatus";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V16 · Прочитать аудит точного окружения.
+  rpc ListAuditEvents(ListAuditEventsRequest) returns (ListAuditEventsResponse) {
+    option (google.api.http) = {get: "/iori/v1/environments/{environment_id}/auditEvents"};
+    option (corelib.authz.v1.permission) = "iori.environments.listAuditEvents";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V17 · Прочитать назначение контроллера.
+  rpc GetControllerAssignment(GetControllerAssignmentRequest) returns (AssignmentView) {
+    option (google.api.http) = {get: "/iori/v1/environments/{environment_id}/controllerAssignment"};
+    option (corelib.authz.v1.permission) = "iori.environments.getControllerAssignment";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V18 · Условно запросить назначение контроллера.
+  rpc AssignController(AssignControllerRequest) returns (corelib.operation.Operation) {
+    option (google.api.http) = {
+      post: "/iori/v1/environments/{environment_id}:assignController"
+      body: "input"
+    };
+    option (corelib.api.v1.operation) = {response: "AssignmentReceipt"};
+    option (corelib.authz.v1.permission) = "iori.environments.assignController";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+}
+
+// Закрытый gRPC-профиль с mTLS, удостоверением Kaname и проверкой назначения.
+// Эти методы не регистрируются в HTTP-шлюзе, включая unbound methods.
+service InternalControllerService {
+  // V19 · v_get на нативном Project. Для каждой цели нужны точное readControllerTarget
+  // на Environment и собственное актуальное назначение.
+  rpc ListTargets(ListTargetsRequest) returns (ListTargetsResponse) {
+    option (corelib.authz.v1.permission) = "iori.controller_targets.list";
+    option (corelib.authz.v1.required_relation) = "v_get";
+    option (corelib.authz.v1.scope_extractor) = {
+      object_type: "project"
+      from_request_field: "project_id"
+    };
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V20 · Прочитать собственное назначение и декларацию контроллера.
+  rpc GetTarget(GetTargetRequest) returns (ControllerTarget) {
+    option (corelib.authz.v1.permission) = "iori.controller_targets.get";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V21 · Предъявить проверяемый барьер назначения.
+  rpc ReportAssignmentBarrier(ReportAssignmentBarrierRequest) returns (corelib.operation.Operation) {
+    option (corelib.api.v1.operation) = {response: "BarrierReceipt"};
+    option (corelib.authz.v1.permission) = "iori.controller_targets.reportAssignmentBarrier";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V22 · Сообщить наблюдение окружения для ревизии.
+  rpc ReportStatus(ReportStatusRequest) returns (corelib.operation.Operation) {
+    option (corelib.api.v1.operation) = {response: "StatusReceipt"};
+    option (corelib.authz.v1.permission) = "iori.controller_targets.reportStatus";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+}
+
+// Секреты окружения. List и Create проверяют родительский Environment.
+// Для точечных методов владелец проверяет зарегистрированный iori_secret.
+// Вызов Vault использует краткоживущее полномочие инициатора на точное действие,
+// объект и версию. Служебная идентичность Iori полномочий на данные не даёт.
+service SecretService {
+  // V23 · Вернуть разрешённые метаданные секретов окружения.
+  rpc List(ListVaultItemsRequest) returns (ListSecretsResponse) {
+    option (google.api.http) = {get: "/iori/v1/secrets"};
+    option (corelib.authz.v1.permission) = "iori.secrets.list";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V24 · Сохранить первую версию секрета в Vault.
+  rpc Create(CreateVaultItemRequest) returns (corelib.operation.Operation) {
+    option (google.api.http) = {
+      post: "/iori/v1/secrets"
+      body: "*"
+    };
+    option (corelib.api.v1.operation) = {response: "VaultItemMutationReceipt"};
+    option (corelib.authz.v1.permission) = "iori.secrets.create";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V25 · Вернуть метаданные и имена ключей точного секрета.
+  rpc Get(GetSecretRequest) returns (VaultItemMetadata) {
+    option (google.api.http) = {get: "/iori/v1/secrets/{secret_id}"};
+    option (corelib.authz.v1.permission) = "iori.secrets.get";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V26 · Условно записать новую полную версию секрета.
+  rpc Update(UpdateSecretRequest) returns (corelib.operation.Operation) {
+    option (google.api.http) = {
+      patch: "/iori/v1/secrets/{secret_id}"
+      body: "input"
+    };
+    option (corelib.api.v1.operation) = {response: "VaultItemMutationReceipt"};
+    option (corelib.authz.v1.permission) = "iori.secrets.update";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V27 · Условно удалить секрет из активного каталога окружения.
+  rpc Delete(DeleteSecretRequest) returns (corelib.operation.Operation) {
+    option (google.api.http) = {delete: "/iori/v1/secrets/{secret_id}"};
+    option (corelib.api.v1.operation) = {response: "VaultItemMutationReceipt"};
+    option (corelib.authz.v1.permission) = "iori.secrets.delete";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V33 · Прочитать значения точной версии по отдельному readSecretValue.
+  // Операция чтения требует полномочия инициатора на ту же версию в Vault.
+  rpc ReadValue(ReadSecretValueRequest) returns (ReadSecretValueResponse) {
+    option (google.api.http) = {
+      post: "/iori/v1/secrets/{secret_id}:readValue"
+      body: "input"
+    };
+    option (corelib.authz.v1.permission) = "iori.secrets.readValue";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+}
+
+// Конфигурации окружения. Доступ к значениям требует отдельного readConfigValues
+// на том же зарегистрированном iori_config, что и обычное чтение метаданных.
+// Вызов Vault использует краткоживущее полномочие инициатора на точное действие,
+// объект и версию.
+service ConfigService {
+  // V28 · Вернуть разрешённые метаданные конфигураций окружения.
+  rpc List(ListVaultItemsRequest) returns (ListConfigsResponse) {
+    option (google.api.http) = {get: "/iori/v1/configs"};
+    option (corelib.authz.v1.permission) = "iori.configs.list";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V29 · Сохранить первую версию конфигурации в Vault.
+  rpc Create(CreateVaultItemRequest) returns (corelib.operation.Operation) {
+    option (google.api.http) = {
+      post: "/iori/v1/configs"
+      body: "*"
+    };
+    option (corelib.api.v1.operation) = {response: "VaultItemMutationReceipt"};
+    option (corelib.authz.v1.permission) = "iori.configs.create";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V30 · Вернуть метаданные конфигурации или её значения после отдельной проверки.
+  rpc Get(GetConfigRequest) returns (GetConfigResponse) {
+    option (google.api.http) = {get: "/iori/v1/configs/{config_id}"};
+    option (corelib.authz.v1.permission) = "iori.configs.get";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V31 · Условно записать новую полную версию конфигурации.
+  rpc Update(UpdateConfigRequest) returns (corelib.operation.Operation) {
+    option (google.api.http) = {
+      patch: "/iori/v1/configs/{config_id}"
+      body: "input"
+    };
+    option (corelib.api.v1.operation) = {response: "VaultItemMutationReceipt"};
+    option (corelib.authz.v1.permission) = "iori.configs.update";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
+  // V32 · Условно удалить конфигурацию из активного каталога окружения.
+  rpc Delete(DeleteConfigRequest) returns (corelib.operation.Operation) {
+    option (google.api.http) = {delete: "/iori/v1/configs/{config_id}"};
+    option (corelib.api.v1.operation) = {response: "VaultItemMutationReceipt"};
+    option (corelib.authz.v1.permission) = "iori.configs.delete";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+}
+
+message ListVaultItemsRequest {
+  string environment_id = 1;
+  optional string filter = 2;
+  optional int32 page_size = 3;
+  optional string page_token = 4;
+}
+
+message CreateVaultItemRequest {
+  string environment_id = 1;
+  optional string name = 2;
+  // Полный непустой документ. Значения передаются в Vault и исключены из журналов и аудита.
+  map<string, string> values = 3;
+}
+
+message GetSecretRequest {
+  string secret_id = 1;
+}
+
+message ReadSecretValueRequest {
+  string secret_id = 1;
+  ReadSecretValueInput input = 2;
+}
+
+message GetConfigRequest {
+  string config_id = 1;
+  optional bool include_values = 2;
+}
+
+message UpdateSecretRequest {
+  string secret_id = 1;
+  UpdateVaultItemInput input = 2;
+}
+
+message UpdateConfigRequest {
+  string config_id = 1;
+  UpdateVaultItemInput input = 2;
+}
+
+message DeleteSecretRequest {
+  string secret_id = 1;
+  int64 expected_version = 2;
+}
+
+message DeleteConfigRequest {
+  string config_id = 1;
+  int64 expected_version = 2;
+}
+
+message ListApplicationsRequest {
+  string project_id = 1;
+  optional string filter = 2;
+  optional int32 page_size = 3;
+  optional string page_token = 4;
+}
+
+message GetApplicationRequest {
+  string application_id = 1;
+}
+
+message ConfirmApplicationRegistrationRequest {
+  string application_id = 1;
+  ConfirmRegistrationInput input = 2;
+}
+
+message ListEnvironmentsRequest {
+  string application_id = 1;
+  optional string filter = 2;
+  optional int32 page_size = 3;
+  optional string page_token = 4;
+}
+
+message GetEnvironmentRequest {
+  string environment_id = 1;
+}
+
+message ConfirmEnvironmentRegistrationRequest {
+  string environment_id = 1;
+  ConfirmRegistrationInput input = 2;
+}
+
+message ValidateSpecRequest {
+  string environment_id = 1;
+  ApplicationSpec spec = 2;
+}
+
+message ReplaceSpecRequest {
+  string environment_id = 1;
+  ReplaceSpecInput input = 2;
+}
+
+message ListSpecRevisionsRequest {
+  string environment_id = 1;
+  optional int32 page_size = 2;
+  optional string page_token = 3;
+}
+
+message GetSpecRevisionRequest {
+  string environment_id = 1;
+  int64 revision = 2;
+}
+
+// Отсутствие revision выбирает текущую ревизию. Переданное число обязано быть положительным.
+message GetRevisionStatusRequest {
+  string environment_id = 1;
+  optional int64 revision = 2;
+}
+
+message ListAuditEventsRequest {
+  string environment_id = 1;
+  optional int32 page_size = 2;
+  optional string page_token = 3;
+}
+
+message GetControllerAssignmentRequest {
+  string environment_id = 1;
+}
+
+message AssignControllerRequest {
+  string environment_id = 1;
+  AssignmentInput input = 2;
+}
+
+message ListTargetsRequest {
+  string project_id = 1;
+  optional int32 page_size = 2;
+  optional string page_token = 3;
+}
+
+message GetTargetRequest {
+  string environment_id = 1;
+}
+
+message ReportAssignmentBarrierRequest {
+  string environment_id = 1;
+  BarrierRequest barrier = 2;
+}
+
+message ReportStatusRequest {
+  string environment_id = 1;
+  StatusReport report = 2;
+}

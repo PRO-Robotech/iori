@@ -1,0 +1,97 @@
+{
+  "purpose": "Public test fixtures only. Never resolve these issuers or keys in a deployment.",
+  "verificationTime": 1795777200,
+  "protectedTargets": [
+    {
+      "kind": "routes",
+      "targetId": "edge-test"
+    },
+    {
+      "kind": "workloads",
+      "targetId": "cluster-test"
+    }
+  ],
+  "protectedTargetsDigest": "sha256:2cd19ecc20b0af0538437f22354390ca1e88bf3a38c225bea68b1a3f635d8260",
+  "vectors": [
+    {
+      "kind": "registration",
+      "publicJwk": {
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "alg": "Ed25519",
+        "kid": "prov-fixture-1",
+        "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+      },
+      "header": {
+        "alg": "Ed25519",
+        "kid": "prov-fixture-1",
+        "typ": "iori-registration+jwt"
+      },
+      "payload": {
+        "sv": 1,
+        "aud": "iori-fixture",
+        "iat": 1795777195,
+        "exp": 1795777380,
+        "address": {
+          "accountId": "acc_example",
+          "projectId": "prj_example",
+          "applicationId": "iap-0123456789abcdefg",
+          "environmentId": "ien-123456789abcdefgh"
+        },
+        "iss": "provisioner-fixture",
+        "jti": "160d2972-9cc1-4cb8-a2cf-167b24ef4b3f",
+        "kind": "environment",
+        "object": "iori_environment:ien-123456789abcdefgh",
+        "ancestors": [
+          "iori_application:iap-0123456789abcdefg",
+          "project:prj_example",
+          "account:acc_example"
+        ],
+        "catalogRevision": "catalog-fixture-1",
+        "sourceVersion": "2026-11-27T10:50:00Z",
+        "registerResult": "ok"
+      },
+      "compactJws": "eyJhbGciOiJFZDI1NTE5Iiwia2lkIjoicHJvdi1maXh0dXJlLTEiLCJ0eXAiOiJpb3JpLXJlZ2lzdHJhdGlvbitqd3QifQ.eyJhZGRyZXNzIjp7ImFjY291bnRJZCI6ImFjY19leGFtcGxlIiwiYXBwbGljYXRpb25JZCI6ImlhcC0wMTIzNDU2Nzg5YWJjZGVmZyIsImVudmlyb25tZW50SWQiOiJpZW4tMTIzNDU2Nzg5YWJjZGVmZ2giLCJwcm9qZWN0SWQiOiJwcmpfZXhhbXBsZSJ9LCJhbmNlc3RvcnMiOlsiaW9yaV9hcHBsaWNhdGlvbjppYXAtMDEyMzQ1Njc4OWFiY2RlZmciLCJwcm9qZWN0OnByal9leGFtcGxlIiwiYWNjb3VudDphY2NfZXhhbXBsZSJdLCJhdWQiOiJpb3JpLWZpeHR1cmUiLCJjYXRhbG9nUmV2aXNpb24iOiJjYXRhbG9nLWZpeHR1cmUtMSIsImV4cCI6MTc5NTc3NzM4MCwiaWF0IjoxNzk1Nzc3MTk1LCJpc3MiOiJwcm92aXNpb25lci1maXh0dXJlIiwianRpIjoiMTYwZDI5NzItOWNjMS00Y2I4LWEyY2YtMTY3YjI0ZWY0YjNmIiwia2luZCI6ImVudmlyb25tZW50Iiwib2JqZWN0IjoiaW9yaV9lbnZpcm9ubWVudDppZW4tMTIzNDU2Nzg5YWJjZGVmZ2giLCJyZWdpc3RlclJlc3VsdCI6Im9rIiwic291cmNlVmVyc2lvbiI6IjIwMjYtMTEtMjdUMTA6NTA6MDBaIiwic3YiOjF9.PFGuDEr0jfUAWSllCi0I6ry9GZnu2GXV-O3lHEjZ44Z34NfvjHfncxYXT8bFJjH4LmFchoo5uE3kVBR2j1lFAg"
+    },
+    {
+      "kind": "fence",
+      "publicJwk": {
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "alg": "Ed25519",
+        "kid": "edge-fixture-1",
+        "x": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw"
+      },
+      "header": {
+        "alg": "Ed25519",
+        "kid": "edge-fixture-1",
+        "typ": "iori-fence+jwt"
+      },
+      "payload": {
+        "sv": 1,
+        "aud": "iori-fixture",
+        "iat": 1795777195,
+        "exp": 1795777380,
+        "address": {
+          "accountId": "acc_example",
+          "projectId": "prj_example",
+          "applicationId": "iap-0123456789abcdefg",
+          "environmentId": "ien-123456789abcdefgh"
+        },
+        "iss": "route-owner-fixture",
+        "jti": "eb5c480b-8987-4a5b-99f5-e07c79c41233",
+        "assignmentGeneration": "3",
+        "desiredRevision": "7",
+        "protectedTargetsDigest": "sha256:2cd19ecc20b0af0538437f22354390ca1e88bf3a38c225bea68b1a3f635d8260",
+        "target": {
+          "kind": "routes",
+          "targetId": "edge-test"
+        },
+        "mechanism": "fenced_at_owner",
+        "evidenceRef": "scope-drained-18",
+        "observedAt": "2026-11-27T10:59:54Z"
+      },
+      "compactJws": "eyJhbGciOiJFZDI1NTE5Iiwia2lkIjoiZWRnZS1maXh0dXJlLTEiLCJ0eXAiOiJpb3JpLWZlbmNlK2p3dCJ9.eyJhZGRyZXNzIjp7ImFjY291bnRJZCI6ImFjY19leGFtcGxlIiwiYXBwbGljYXRpb25JZCI6ImlhcC0wMTIzNDU2Nzg5YWJjZGVmZyIsImVudmlyb25tZW50SWQiOiJpZW4tMTIzNDU2Nzg5YWJjZGVmZ2giLCJwcm9qZWN0SWQiOiJwcmpfZXhhbXBsZSJ9LCJhc3NpZ25tZW50R2VuZXJhdGlvbiI6IjMiLCJhdWQiOiJpb3JpLWZpeHR1cmUiLCJkZXNpcmVkUmV2aXNpb24iOiI3IiwiZXZpZGVuY2VSZWYiOiJzY29wZS1kcmFpbmVkLTE4IiwiZXhwIjoxNzk1Nzc3MzgwLCJpYXQiOjE3OTU3NzcxOTUsImlzcyI6InJvdXRlLW93bmVyLWZpeHR1cmUiLCJqdGkiOiJlYjVjNDgwYi04OTg3LTRhNWItOTlmNS1lMDdjNzljNDEyMzMiLCJtZWNoYW5pc20iOiJmZW5jZWRfYXRfb3duZXIiLCJvYnNlcnZlZEF0IjoiMjAyNi0xMS0yN1QxMDo1OTo1NFoiLCJwcm90ZWN0ZWRUYXJnZXRzRGlnZXN0Ijoic2hhMjU2OjJjZDE5ZWNjMjBiMGFmMDUzODQzN2YyMjM1NDM5MGNhMWU4OGJmM2EzOGMyMjViZWE2OGIxYTNmNjM1ZDgyNjAiLCJzdiI6MSwidGFyZ2V0Ijp7ImtpbmQiOiJyb3V0ZXMiLCJ0YXJnZXRJZCI6ImVkZ2UtdGVzdCJ9fQ.9uKuFjv-pA3tme1FvCzedZ8VcFx10m4ToSIaCVvMN9fbnqoP2Ce5Mq3wiE3Mxs9eb7fd9DByRCYyyJDhhztyCQ"
+    }
+  ]
+}

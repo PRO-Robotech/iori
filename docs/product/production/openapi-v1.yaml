@@ -1,0 +1,4634 @@
+openapi: 3.1.1
+info:
+  title: Iori Public API
+  version: 1.0.0
+  description: 27 публичных HTTP/JSON операций Iori по protobuf-привязкам. Четыре внутренних RPC и общий OperationService
+    перечислены отдельно. Приложения принадлежат нативным Project Kaname. Каждый вызов Vault для секрета или конфигурации
+    использует краткоживущее полномочие проверенного инициатора на точное действие, объект и версию.
+servers:
+- url: /iori/v1
+security:
+- KanameBearer: []
+x-private-grpc:
+- operationId: InternalControllerService_ListTargets
+  summary: Прочитать список собственных назначений контроллера
+  x-proto-rpc: kacho.cloud.iori.v1.InternalControllerService/ListTargets
+  x-kaname-action: v_get
+  x-kaname-permission: iori.controller_targets.list
+  x-authz-lane: project_then_owner
+  x-kaname-project-relation: v_get
+  x-kaname-project-field: project_id
+  x-kaname-item-action: readControllerTarget
+  description: Требуются v_get на нативном Project, readControllerTarget на каждом окружении и собственное актуальное назначение.
+  x-user-journey:
+  - F08
+  x-acceptance-case: V19
+  request: kacho.cloud.iori.v1.ListTargetsRequest
+  response: kacho.cloud.iori.v1.ListTargetsResponse
+  metadata: []
+- operationId: InternalControllerService_GetTarget
+  summary: Прочитать собственное назначение и декларацию контроллера
+  x-proto-rpc: kacho.cloud.iori.v1.InternalControllerService/GetTarget
+  x-kaname-action: readControllerTarget
+  x-kaname-permission: iori.controller_targets.get
+  x-authz-lane: scope_filtered
+  x-user-journey:
+  - F08
+  - F09
+  - F10
+  - F11
+  x-acceptance-case: V20
+  request: kacho.cloud.iori.v1.GetTargetRequest
+  response: kacho.cloud.iori.v1.ControllerTarget
+  metadata: []
+- operationId: InternalControllerService_ReportAssignmentBarrier
+  summary: Предъявить проверяемый барьер назначения
+  x-proto-rpc: kacho.cloud.iori.v1.InternalControllerService/ReportAssignmentBarrier
+  x-kaname-action: reportAssignmentBarrier
+  x-kaname-permission: iori.controller_targets.reportAssignmentBarrier
+  x-authz-lane: scope_filtered
+  x-user-journey:
+  - F08
+  - F09
+  x-acceptance-case: V21
+  x-operation-response: kacho.cloud.iori.v1.BarrierReceipt
+  request: kacho.cloud.iori.v1.ReportAssignmentBarrierRequest
+  response: corelib.operation.Operation
+  metadata:
+  - idempotency-key
+- operationId: InternalControllerService_ReportStatus
+  summary: Сообщить наблюдение окружения для ревизии
+  x-proto-rpc: kacho.cloud.iori.v1.InternalControllerService/ReportStatus
+  x-kaname-action: reportStatus
+  x-kaname-permission: iori.controller_targets.reportStatus
+  x-authz-lane: scope_filtered
+  x-user-journey:
+  - F08
+  - F09
+  - F10
+  - F11
+  x-acceptance-case: V22
+  x-operation-response: kacho.cloud.iori.v1.StatusReceipt
+  request: kacho.cloud.iori.v1.ReportStatusRequest
+  response: corelib.operation.Operation
+  metadata:
+  - idempotency-key
+paths:
+  /applications:
+    get:
+      operationId: ApplicationService_List
+      summary: Прочитать доступные приложения проекта
+      x-proto-rpc: kacho.cloud.iori.v1.ApplicationService/List
+      x-kaname-action: viewer
+      x-kaname-permission: iori.applications.list
+      x-authz-lane: project_then_owner
+      x-kaname-project-relation: viewer
+      x-kaname-project-field: project_id
+      x-kaname-item-action: readApplication
+      x-kaname-draft-owner-relation: editor
+      x-kaname-draft-support-relation: admin
+      x-user-journey:
+      - F04
+      - F05
+      x-acceptance-case: V03
+      parameters:
+      - $ref: '#/components/parameters/projectId'
+      - $ref: '#/components/parameters/filter'
+      - $ref: '#/components/parameters/pageSize'
+      - $ref: '#/components/parameters/pageToken'
+      responses:
+        '200':
+          description: Прочитать доступные приложения проекта
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListApplicationsResponse'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+    post:
+      operationId: ApplicationService_Create
+      summary: Зарезервировать приложение и первое окружение
+      x-proto-rpc: kacho.cloud.iori.v1.ApplicationService/Create
+      x-kaname-action: editor
+      x-kaname-permission: iori.applications.create
+      x-authz-lane: project
+      x-kaname-project-relation: editor
+      x-kaname-project-field: project_id
+      x-user-journey:
+      - F05
+      x-acceptance-case: V04
+      x-operation-response: kacho.cloud.iori.v1.ApplicationReservationReceipt
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateApplicationRequest'
+      responses:
+        '200':
+          description: Операция принята, зафиксирована и завершена.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApplicationReservationReceiptOperation'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '409':
+          $ref: '#/components/responses/Status409'
+        '413':
+          $ref: '#/components/responses/Status413'
+        '415':
+          $ref: '#/components/responses/Status415'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /applications/{application_id}:
+    get:
+      operationId: ApplicationService_Get
+      summary: Прочитать приложение по точному адресу
+      x-proto-rpc: kacho.cloud.iori.v1.ApplicationService/Get
+      x-kaname-action: readApplication
+      x-kaname-permission: iori.applications.get
+      x-authz-lane: scope_filtered
+      x-kaname-draft-owner-relation: editor
+      x-kaname-draft-support-relation: admin
+      x-user-journey:
+      - F04
+      - F05
+      x-acceptance-case: V05
+      parameters:
+      - $ref: '#/components/parameters/application_id'
+      responses:
+        '200':
+          description: Прочитать приложение по точному адресу
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Application'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /applications/{application_id}:confirmRegistration:
+    post:
+      operationId: ApplicationService_ConfirmRegistration
+      summary: Подтвердить регистрацию приложения в Kaname
+      x-proto-rpc: kacho.cloud.iori.v1.ApplicationService/ConfirmRegistration
+      x-kaname-action: confirmApplicationRegistration
+      x-kaname-permission: iori.applications.confirmRegistration
+      x-authz-lane: scope_filtered
+      x-kaname-resource: iori_application
+      description: Проверяемое действие относится к точному уже зарегистрированному Application. Свидетельство относится к тому же объекту.
+      x-user-journey:
+      - F05
+      x-acceptance-case: V06
+      x-operation-response: kacho.cloud.iori.v1.RegistrationReceipt
+      parameters:
+      - $ref: '#/components/parameters/application_id'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfirmRegistrationInput'
+      responses:
+        '200':
+          description: Операция принята, зафиксирована и завершена.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegistrationReceiptOperation'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '409':
+          $ref: '#/components/responses/Status409'
+        '413':
+          $ref: '#/components/responses/Status413'
+        '415':
+          $ref: '#/components/responses/Status415'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /environments:
+    get:
+      operationId: EnvironmentService_List
+      summary: Прочитать доступные окружения приложения
+      x-proto-rpc: kacho.cloud.iori.v1.EnvironmentService/List
+      x-kaname-action: listEnvironments
+      x-kaname-permission: iori.environments.list
+      x-authz-lane: scope_filtered
+      x-user-journey:
+      - F04
+      - F05
+      - F07
+      x-acceptance-case: V07
+      parameters:
+      - $ref: '#/components/parameters/applicationId'
+      - $ref: '#/components/parameters/filter'
+      - $ref: '#/components/parameters/pageSize'
+      - $ref: '#/components/parameters/pageToken'
+      responses:
+        '200':
+          description: Прочитать доступные окружения приложения
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListEnvironmentsResponse'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+    post:
+      operationId: EnvironmentService_Create
+      summary: Зарезервировать дополнительное окружение
+      x-proto-rpc: kacho.cloud.iori.v1.EnvironmentService/Create
+      x-kaname-action: reserveEnvironment
+      x-kaname-permission: iori.environments.create
+      x-authz-lane: scope_filtered
+      x-user-journey:
+      - F05
+      - F07
+      x-acceptance-case: V08
+      x-operation-response: kacho.cloud.iori.v1.EnvironmentReservationReceipt
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateEnvironmentRequest'
+      responses:
+        '200':
+          description: Операция принята, зафиксирована и завершена.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EnvironmentReservationReceiptOperation'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '409':
+          $ref: '#/components/responses/Status409'
+        '413':
+          $ref: '#/components/responses/Status413'
+        '415':
+          $ref: '#/components/responses/Status415'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /environments/{environment_id}:
+    get:
+      operationId: EnvironmentService_Get
+      summary: Прочитать окружение и состояние записи из одного снимка
+      x-proto-rpc: kacho.cloud.iori.v1.EnvironmentService/Get
+      x-kaname-action: readEnvironment
+      x-kaname-permission: iori.environments.get
+      x-authz-lane: scope_filtered
+      x-user-journey:
+      - F04
+      - F05
+      - F06
+      - F07
+      - F08
+      - F10
+      - F11
+      x-acceptance-case: V09
+      parameters:
+      - $ref: '#/components/parameters/environment_id'
+      responses:
+        '200':
+          description: Прочитать окружение и состояние записи из одного снимка
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EnvironmentView'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /environments/{environment_id}:confirmRegistration:
+    post:
+      operationId: EnvironmentService_ConfirmRegistration
+      summary: Подтвердить регистрацию окружения в Kaname
+      x-proto-rpc: kacho.cloud.iori.v1.EnvironmentService/ConfirmRegistration
+      x-kaname-action: confirmEnvironmentRegistration
+      x-kaname-permission: iori.environments.confirmRegistration
+      x-authz-lane: scope_filtered
+      x-kaname-resource: iori_application
+      description: Право подтверждения относится к Application. Свидетельство относится к точному зарегистрированному Environment.
+      x-user-journey:
+      - F05
+      x-acceptance-case: V10
+      x-operation-response: kacho.cloud.iori.v1.RegistrationReceipt
+      parameters:
+      - $ref: '#/components/parameters/environment_id'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfirmRegistrationInput'
+      responses:
+        '200':
+          description: Операция принята, зафиксирована и завершена.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegistrationReceiptOperation'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '409':
+          $ref: '#/components/responses/Status409'
+        '413':
+          $ref: '#/components/responses/Status413'
+        '415':
+          $ref: '#/components/responses/Status415'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /environments/{environment_id}:validateSpec:
+    post:
+      operationId: EnvironmentService_ValidateSpec
+      summary: Проверить декларацию без сохранения
+      x-proto-rpc: kacho.cloud.iori.v1.EnvironmentService/ValidateSpec
+      x-kaname-action: writeSpec
+      x-kaname-permission: iori.environments.validateSpec
+      x-authz-lane: scope_filtered
+      x-user-journey:
+      - F06
+      - F10
+      - F11
+      x-acceptance-case: V11
+      parameters:
+      - $ref: '#/components/parameters/environment_id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApplicationSpec'
+      responses:
+        '200':
+          description: Проверить декларацию без сохранения
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidateSpecReply'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '413':
+          $ref: '#/components/responses/Status413'
+        '415':
+          $ref: '#/components/responses/Status415'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /environments/{environment_id}:replaceSpec:
+    post:
+      operationId: EnvironmentService_ReplaceSpec
+      summary: Условно сохранить декларацию и квитанцию
+      x-proto-rpc: kacho.cloud.iori.v1.EnvironmentService/ReplaceSpec
+      x-kaname-action: writeSpec
+      x-kaname-permission: iori.environments.replaceSpec
+      x-authz-lane: scope_filtered
+      x-user-journey:
+      - F06
+      - F07
+      - F10
+      - F11
+      x-acceptance-case: V12
+      x-operation-response: kacho.cloud.iori.v1.ReplaceSpecReceipt
+      parameters:
+      - $ref: '#/components/parameters/environment_id'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReplaceSpecInput'
+      responses:
+        '200':
+          description: Операция принята, зафиксирована и завершена.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReplaceSpecReceiptOperation'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '409':
+          $ref: '#/components/responses/Status409'
+        '413':
+          $ref: '#/components/responses/Status413'
+        '415':
+          $ref: '#/components/responses/Status415'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /environments/{environment_id}/specRevisions:
+    get:
+      operationId: EnvironmentService_ListSpecRevisions
+      summary: Прочитать историю деклараций окружения
+      x-proto-rpc: kacho.cloud.iori.v1.EnvironmentService/ListSpecRevisions
+      x-kaname-action: readSpecHistory
+      x-kaname-permission: iori.environments.listSpecRevisions
+      x-authz-lane: scope_filtered
+      x-user-journey:
+      - F07
+      - F09
+      - F10
+      - F11
+      x-acceptance-case: V13
+      parameters:
+      - $ref: '#/components/parameters/environment_id'
+      - $ref: '#/components/parameters/pageSize'
+      - $ref: '#/components/parameters/pageToken'
+      responses:
+        '200':
+          description: Прочитать историю деклараций окружения
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListSpecRevisionsResponse'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /environments/{environment_id}/specRevisions/{revision}:
+    get:
+      operationId: EnvironmentService_GetSpecRevision
+      summary: Прочитать неизменяемую декларацию указанной ревизии
+      x-proto-rpc: kacho.cloud.iori.v1.EnvironmentService/GetSpecRevision
+      x-kaname-action: readSpecHistory
+      x-kaname-permission: iori.environments.getSpecRevision
+      x-authz-lane: scope_filtered
+      x-user-journey:
+      - F09
+      - F10
+      - F11
+      x-acceptance-case: V14
+      parameters:
+      - $ref: '#/components/parameters/environment_id'
+      - $ref: '#/components/parameters/revision'
+      responses:
+        '200':
+          description: Прочитать неизменяемую декларацию указанной ревизии
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpecSnapshot'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /environments/{environment_id}/status:
+    get:
+      operationId: EnvironmentService_GetRevisionStatus
+      summary: Прочитать наблюдение и результат указанной ревизии
+      x-proto-rpc: kacho.cloud.iori.v1.EnvironmentService/GetRevisionStatus
+      x-kaname-action: readRevisionStatus
+      x-kaname-permission: iori.environments.getRevisionStatus
+      x-authz-lane: scope_filtered
+      x-user-journey:
+      - F08
+      - F09
+      - F10
+      - F11
+      x-acceptance-case: V15
+      parameters:
+      - $ref: '#/components/parameters/environment_id'
+      - $ref: '#/components/parameters/revisionQuery'
+      responses:
+        '200':
+          description: Прочитать наблюдение и результат указанной ревизии
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RevisionStatus'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /environments/{environment_id}/auditEvents:
+    get:
+      operationId: EnvironmentService_ListAuditEvents
+      summary: Прочитать аудит точного окружения
+      x-proto-rpc: kacho.cloud.iori.v1.EnvironmentService/ListAuditEvents
+      x-kaname-action: readAudit
+      x-kaname-permission: iori.environments.listAuditEvents
+      x-authz-lane: scope_filtered
+      x-user-journey:
+      - F07
+      - F10
+      - F11
+      x-acceptance-case: V16
+      parameters:
+      - $ref: '#/components/parameters/environment_id'
+      - $ref: '#/components/parameters/pageSize'
+      - $ref: '#/components/parameters/pageToken'
+      responses:
+        '200':
+          description: Прочитать аудит точного окружения
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListAuditEventsResponse'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /environments/{environment_id}/controllerAssignment:
+    get:
+      operationId: EnvironmentService_GetControllerAssignment
+      summary: Прочитать назначение контроллера
+      x-proto-rpc: kacho.cloud.iori.v1.EnvironmentService/GetControllerAssignment
+      x-kaname-action: readAssignment
+      x-kaname-permission: iori.environments.getControllerAssignment
+      x-authz-lane: scope_filtered
+      x-user-journey:
+      - F05
+      - F08
+      - F10
+      x-acceptance-case: V17
+      parameters:
+      - $ref: '#/components/parameters/environment_id'
+      responses:
+        '200':
+          description: Прочитать назначение контроллера
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssignmentView'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /environments/{environment_id}:assignController:
+    post:
+      operationId: EnvironmentService_AssignController
+      summary: Условно запросить назначение контроллера
+      x-proto-rpc: kacho.cloud.iori.v1.EnvironmentService/AssignController
+      x-kaname-action: assignController
+      x-kaname-permission: iori.environments.assignController
+      x-authz-lane: scope_filtered
+      x-user-journey:
+      - F05
+      - F08
+      - F10
+      x-acceptance-case: V18
+      x-operation-response: kacho.cloud.iori.v1.AssignmentReceipt
+      parameters:
+      - $ref: '#/components/parameters/environment_id'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AssignmentInput'
+      responses:
+        '200':
+          description: Операция принята, зафиксирована и завершена.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssignmentReceiptOperation'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '409':
+          $ref: '#/components/responses/Status409'
+        '413':
+          $ref: '#/components/responses/Status413'
+        '415':
+          $ref: '#/components/responses/Status415'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /secrets:
+    get:
+      operationId: SecretService_List
+      summary: Прочитать метаданные секретов окружения
+      x-proto-rpc: kacho.cloud.iori.v1.SecretService/List
+      x-kaname-action: listSecrets
+      x-kaname-permission: iori.secrets.list
+      x-authz-lane: scope_filtered
+      x-kaname-resource: iori_environment
+      x-user-journey:
+      - F06
+      - F10
+      x-acceptance-case: V23
+      x-kaname-item-action: readSecret
+      description: Проверяет точный подтверждённый Environment и отдельно каждый объект. Чтение pending ограничено
+        разрешённым создателем или поддержкой. Выдача содержит только метаданные.
+      parameters:
+      - $ref: '#/components/parameters/environmentId'
+      - $ref: '#/components/parameters/filter'
+      - $ref: '#/components/parameters/pageSize'
+      - $ref: '#/components/parameters/pageToken'
+      responses:
+        '200':
+          description: Прочитать метаданные секретов окружения
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListSecretsResponse'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+    post:
+      operationId: SecretService_Create
+      summary: Сохранить первую версию секрета в Vault
+      x-proto-rpc: kacho.cloud.iori.v1.SecretService/Create
+      x-kaname-action: createSecret
+      x-kaname-permission: iori.secrets.create
+      x-authz-lane: scope_filtered
+      x-kaname-resource: iori_environment
+      x-user-journey:
+      - F05
+      - F06
+      x-acceptance-case: V24
+      description: Записывает полную версию 1 в Vault. Квитанция выдаёт постоянный ID и метаданные pending. Регистрация
+        в Kaname подтверждается отдельно.
+      x-operation-response: kacho.cloud.iori.v1.VaultItemMutationReceipt
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-sensitive-request-fields:
+      - values
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateVaultItemRequest'
+      responses:
+        '200':
+          description: Операция принята, зафиксирована и завершена.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                allOf:
+                - $ref: '#/components/schemas/VaultItemMutationReceiptOperation'
+                - properties:
+                    response:
+                      properties:
+                        result:
+                          const: created
+                        item:
+                          properties:
+                            kind:
+                              const: secret
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '409':
+          $ref: '#/components/responses/Status409'
+        '413':
+          $ref: '#/components/responses/Status413'
+        '415':
+          $ref: '#/components/responses/Status415'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /secrets/{secret_id}:
+    get:
+      operationId: SecretService_Get
+      summary: Прочитать метаданные секрета
+      x-proto-rpc: kacho.cloud.iori.v1.SecretService/Get
+      x-kaname-action: readSecret
+      x-kaname-permission: iori.secrets.get
+      x-authz-lane: scope_filtered
+      x-kaname-resource: iori_secret
+      x-user-journey:
+      - F06
+      - F10
+      x-acceptance-case: V25
+      description: Возвращает разрешённые метаданные и отсортированные имена ключей. Значения секрета хранятся в Vault.
+      parameters:
+      - $ref: '#/components/parameters/secret_id'
+      responses:
+        '200':
+          description: Прочитать метаданные секрета
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SecretMetadata'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+    patch:
+      operationId: SecretService_Update
+      summary: Условно записать новую версию секрета в Vault
+      x-proto-rpc: kacho.cloud.iori.v1.SecretService/Update
+      x-kaname-action: updateSecret
+      x-kaname-permission: iori.secrets.update
+      x-authz-lane: scope_filtered
+      x-kaname-resource: iori_secret
+      x-user-journey:
+      - F06
+      - F10
+      x-acceptance-case: V26
+      description: По точной предпосылке expectedVersion атомарно фиксирует новую полную версию. Версии Vault, на
+        которые уже ссылаются декларации, сохраняют свою идентичность.
+      x-operation-response: kacho.cloud.iori.v1.VaultItemMutationReceipt
+      parameters:
+      - $ref: '#/components/parameters/secret_id'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-sensitive-request-fields:
+      - values
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateVaultItemInput'
+      responses:
+        '200':
+          description: Операция принята, зафиксирована и завершена.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                allOf:
+                - $ref: '#/components/schemas/VaultItemMutationReceiptOperation'
+                - properties:
+                    response:
+                      properties:
+                        result:
+                          const: updated
+                        item:
+                          properties:
+                            kind:
+                              const: secret
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '409':
+          $ref: '#/components/responses/Status409'
+        '413':
+          $ref: '#/components/responses/Status413'
+        '415':
+          $ref: '#/components/responses/Status415'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+    delete:
+      operationId: SecretService_Delete
+      summary: Условно удалить секрет из активного каталога
+      x-proto-rpc: kacho.cloud.iori.v1.SecretService/Delete
+      x-kaname-action: deleteSecret
+      x-kaname-permission: iori.secrets.delete
+      x-authz-lane: scope_filtered
+      x-kaname-resource: iori_secret
+      x-user-journey:
+      - F06
+      - F10
+      x-acceptance-case: V27
+      description: Сравнивает expectedVersion, отмечает удаление и возвращает последние метаданные с deletedAt.
+        Ссылка в желаемой декларации, обслуживающий rollout или недоказанное прекращение использования дают
+        VAULT_ITEM_IN_USE. Хранение исторических версий следует политике Vault.
+      x-operation-response: kacho.cloud.iori.v1.VaultItemMutationReceipt
+      parameters:
+      - $ref: '#/components/parameters/secret_id'
+      - $ref: '#/components/parameters/expectedVersionQuery'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Операция принята, зафиксирована и завершена.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                allOf:
+                - $ref: '#/components/schemas/VaultItemMutationReceiptOperation'
+                - properties:
+                    response:
+                      properties:
+                        result:
+                          const: deleted
+                        item:
+                          properties:
+                            kind:
+                              const: secret
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '409':
+          $ref: '#/components/responses/Status409'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /secrets/{secret_id}:readValue:
+    post:
+      operationId: SecretService_ReadValue
+      summary: Прочитать значения точной версии секрета
+      x-proto-rpc: kacho.cloud.iori.v1.SecretService/ReadValue
+      x-kaname-action: readSecretValue
+      x-kaname-permission: iori.secrets.readValue
+      x-authz-lane: scope_filtered
+      x-kaname-resource: iori_secret
+      x-user-journey:
+      - F06
+      - F10
+      x-acceptance-case: V33
+      x-sensitive-response-fields:
+      - values
+      description: Проверяет отдельное readSecretValue на точном зарегистрированном секрете. Для вызова Vault
+        используется краткоживущее полномочие того же субъекта на чтение этой версии. Возвращает метаданные и значения
+        указанной версии. Решение и доступ к версии проверяются заново при каждом чтении. Значения исключены из
+        журналов, аудита и квитанций.
+      parameters:
+      - $ref: '#/components/parameters/secret_id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReadSecretValueInput'
+      responses:
+        '200':
+          description: Указанная версия секрета прочитана с полномочием инициатора.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadSecretValueResponse'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '413':
+          $ref: '#/components/responses/Status413'
+        '415':
+          $ref: '#/components/responses/Status415'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /configs:
+    get:
+      operationId: ConfigService_List
+      summary: Прочитать метаданные конфигураций окружения
+      x-proto-rpc: kacho.cloud.iori.v1.ConfigService/List
+      x-kaname-action: listConfigs
+      x-kaname-permission: iori.configs.list
+      x-authz-lane: scope_filtered
+      x-kaname-resource: iori_environment
+      x-user-journey:
+      - F06
+      - F10
+      x-acceptance-case: V28
+      x-kaname-item-action: readConfig
+      description: Проверяет точный подтверждённый Environment и отдельно каждый объект. Чтение pending ограничено
+        разрешённым создателем или поддержкой. Выдача содержит только метаданные.
+      parameters:
+      - $ref: '#/components/parameters/environmentId'
+      - $ref: '#/components/parameters/filter'
+      - $ref: '#/components/parameters/pageSize'
+      - $ref: '#/components/parameters/pageToken'
+      responses:
+        '200':
+          description: Прочитать метаданные конфигураций окружения
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListConfigsResponse'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+    post:
+      operationId: ConfigService_Create
+      summary: Сохранить первую версию конфигурации в Vault
+      x-proto-rpc: kacho.cloud.iori.v1.ConfigService/Create
+      x-kaname-action: createConfig
+      x-kaname-permission: iori.configs.create
+      x-authz-lane: scope_filtered
+      x-kaname-resource: iori_environment
+      x-user-journey:
+      - F05
+      - F06
+      x-acceptance-case: V29
+      description: Записывает полную версию 1 в Vault. Квитанция выдаёт постоянный ID и метаданные pending. Регистрация
+        в Kaname подтверждается отдельно.
+      x-operation-response: kacho.cloud.iori.v1.VaultItemMutationReceipt
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-sensitive-request-fields:
+      - values
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateVaultItemRequest'
+      responses:
+        '200':
+          description: Операция принята, зафиксирована и завершена.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                allOf:
+                - $ref: '#/components/schemas/VaultItemMutationReceiptOperation'
+                - properties:
+                    response:
+                      properties:
+                        result:
+                          const: created
+                        item:
+                          properties:
+                            kind:
+                              const: config
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '409':
+          $ref: '#/components/responses/Status409'
+        '413':
+          $ref: '#/components/responses/Status413'
+        '415':
+          $ref: '#/components/responses/Status415'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /configs/{config_id}:
+    get:
+      operationId: ConfigService_Get
+      summary: Прочитать метаданные конфигурации
+      x-proto-rpc: kacho.cloud.iori.v1.ConfigService/Get
+      x-kaname-action: readConfig
+      x-kaname-permission: iori.configs.get
+      x-authz-lane: scope_filtered
+      x-kaname-resource: iori_config
+      x-user-journey:
+      - F06
+      - F10
+      x-acceptance-case: V30
+      x-kaname-include-values-action: readConfigValues
+      x-kaname-include-values-permission: iori.configs.readValues
+      x-sensitive-response-fields:
+      - values
+      description: Обычное чтение возвращает метаданные. includeValues=true дополнительно требует readConfigValues
+        на том же зарегистрированном объекте и ограниченное полномочие инициатора на чтение его версии в Vault.
+        При отказе одной из проверок ответ закрыт целиком.
+      parameters:
+      - $ref: '#/components/parameters/config_id'
+      - $ref: '#/components/parameters/includeValues'
+      responses:
+        '200':
+          description: Прочитать метаданные конфигурации
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GetConfigResponse'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+    patch:
+      operationId: ConfigService_Update
+      summary: Условно записать новую версию конфигурации в Vault
+      x-proto-rpc: kacho.cloud.iori.v1.ConfigService/Update
+      x-kaname-action: updateConfig
+      x-kaname-permission: iori.configs.update
+      x-authz-lane: scope_filtered
+      x-kaname-resource: iori_config
+      x-user-journey:
+      - F06
+      - F10
+      x-acceptance-case: V31
+      description: По точной предпосылке expectedVersion атомарно фиксирует новую полную версию. Версии Vault, на
+        которые уже ссылаются декларации, сохраняют свою идентичность.
+      x-operation-response: kacho.cloud.iori.v1.VaultItemMutationReceipt
+      parameters:
+      - $ref: '#/components/parameters/config_id'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-sensitive-request-fields:
+      - values
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateVaultItemInput'
+      responses:
+        '200':
+          description: Операция принята, зафиксирована и завершена.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                allOf:
+                - $ref: '#/components/schemas/VaultItemMutationReceiptOperation'
+                - properties:
+                    response:
+                      properties:
+                        result:
+                          const: updated
+                        item:
+                          properties:
+                            kind:
+                              const: config
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '409':
+          $ref: '#/components/responses/Status409'
+        '413':
+          $ref: '#/components/responses/Status413'
+        '415':
+          $ref: '#/components/responses/Status415'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+    delete:
+      operationId: ConfigService_Delete
+      summary: Условно удалить конфигурацию из активного каталога
+      x-proto-rpc: kacho.cloud.iori.v1.ConfigService/Delete
+      x-kaname-action: deleteConfig
+      x-kaname-permission: iori.configs.delete
+      x-authz-lane: scope_filtered
+      x-kaname-resource: iori_config
+      x-user-journey:
+      - F06
+      - F10
+      x-acceptance-case: V32
+      description: Сравнивает expectedVersion, отмечает удаление и возвращает последние метаданные с deletedAt.
+        Ссылка в желаемой декларации, обслуживающий rollout или недоказанное прекращение использования дают
+        VAULT_ITEM_IN_USE. Хранение исторических версий следует политике Vault.
+      x-operation-response: kacho.cloud.iori.v1.VaultItemMutationReceipt
+      parameters:
+      - $ref: '#/components/parameters/config_id'
+      - $ref: '#/components/parameters/expectedVersionQuery'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Операция принята, зафиксирована и завершена.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                allOf:
+                - $ref: '#/components/schemas/VaultItemMutationReceiptOperation'
+                - properties:
+                    response:
+                      properties:
+                        result:
+                          const: deleted
+                        item:
+                          properties:
+                            kind:
+                              const: config
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '409':
+          $ref: '#/components/responses/Status409'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+components:
+  securitySchemes:
+    KanameBearer:
+      type: http
+      scheme: bearer
+      description: Удостоверение Kaname с проверяемой актуальной действительностью и назначением токена. HTTPS обязателен.
+  parameters:
+    application_id:
+      in: path
+      name: application_id
+      required: true
+      schema:
+        $ref: '#/components/schemas/ApplicationId'
+    environment_id:
+      in: path
+      name: environment_id
+      required: true
+      schema:
+        $ref: '#/components/schemas/EnvironmentId'
+    revision:
+      in: path
+      name: revision
+      required: true
+      schema:
+        $ref: '#/components/schemas/PositiveNumber'
+    revisionQuery:
+      in: query
+      name: revision
+      schema:
+        $ref: '#/components/schemas/PositiveNumber'
+      description: Если параметр отсутствует, выбрать текущую ревизию. Числовой параметр фиксирует одну положительную
+        ревизию.
+    projectId:
+      in: query
+      name: projectId
+      required: true
+      schema:
+        $ref: '#/components/schemas/KanameId'
+    applicationId:
+      in: query
+      name: applicationId
+      required: true
+      schema:
+        $ref: '#/components/schemas/ApplicationId'
+    pageSize:
+      in: query
+      name: pageSize
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 100
+        default: 0
+      description: Отсутствие или ноль даёт 50. Допустимый явный размер 1–100.
+    pageToken:
+      in: query
+      name: pageToken
+      schema:
+        $ref: '#/components/schemas/OpaqueToken'
+      description: Токен ограничен проверенными субъектом и клиентом, методом, канонической областью и фильтром.
+    filter:
+      in: query
+      name: filter
+      schema:
+        type: string
+        pattern: ^name="[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"$
+      description: Только точное равенство имени внутри канонического родителя.
+    IdempotencyKey:
+      in: header
+      name: Idempotency-Key
+      required: true
+      schema:
+        type: string
+        pattern: ^[A-Za-z0-9][A-Za-z0-9._~-]{15,127}$
+      description: Один высокоэнтропийный ключ на одно намерение. Для повтора HTTP-вызова сохраняются путь, ключ и тело.
+    secret_id:
+      in: path
+      name: secret_id
+      required: true
+      schema:
+        $ref: '#/components/schemas/SecretId'
+    config_id:
+      in: path
+      name: config_id
+      required: true
+      schema:
+        $ref: '#/components/schemas/ConfigId'
+    environmentId:
+      in: query
+      name: environmentId
+      required: true
+      schema:
+        $ref: '#/components/schemas/EnvironmentId'
+    includeValues:
+      in: query
+      name: includeValues
+      schema:
+        type: boolean
+        default: false
+      description: При true требуется отдельное readConfigValues на точной зарегистрированной конфигурации.
+    expectedVersionQuery:
+      in: query
+      name: expectedVersion
+      required: true
+      schema:
+        $ref: '#/components/schemas/PositiveNumber'
+      description: Точная текущая версия, разрешённая для удаления.
+  headers:
+    RequestId:
+      schema:
+        $ref: '#/components/schemas/CorrelationId'
+      description: Новый корреляционный идентификатор попытки.
+    NoStore:
+      schema:
+        type: string
+        const: no-store
+      description: Применяется ко всем ответам контракта.
+    Challenge:
+      schema:
+        oneOf:
+        - const: Bearer realm="iori", error="invalid_token"
+        - type: string
+          pattern: ^Bearer error="insufficient_user_authentication"(?:, [^\r\n]+)*$
+      description: Единый отказ удостоверения на входе Iori либо challenge RFC 9470 для годного удостоверения при доступной
+        церемонии повышения.
+    RetryAfter:
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 300
+      description: Число секунд до рекомендуемого повтора, когда источник его предоставил.
+  responses:
+    Status400:
+      description: Ошибка формата запроса, предпосылки или курсора.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Status400'
+    Status401:
+      description: Единый отказ удостоверения либо шаг RFC 9470 для годного удостоверения с недостаточным ACR.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        WWW-Authenticate:
+          $ref: '#/components/headers/Challenge'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Status401'
+    Status403:
+      description: Известная доступная цель, действие запрещено.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Status403'
+    Status404:
+      description: Цель скрыта, отсутствует или не содержит указанной ревизии.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Status404'
+    Status409:
+      description: Регистрация, CAS, ключ, порядок, назначение или иной инвариант конфликтует.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Status409'
+    Status413:
+      description: Отказ HTTP-края до декодирования и вызова RPC. Тело имеет форму google.rpc.Status с code=3.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Status413'
+      x-response-producer: iori-http-edge
+    Status415:
+      description: Отказ HTTP-края до декодирования и вызова RPC. Тело имеет форму google.rpc.Status с code=3.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Status415'
+      x-response-producer: iori-http-edge
+    Status429:
+      description: Превышена входная частота запросов.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Status429'
+    Status500:
+      description: Неожиданная внутренняя ошибка без диагностических данных.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Status500'
+    Status503:
+      description: Обязательная проверка удостоверения, права, зависимости или фиксации не ответила. DEPENDENCY_UNAVAILABLE
+        без WWW-Authenticate.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Status503'
+  schemas:
+    KanameId:
+      type: string
+      pattern: ^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$
+    CorrelationId:
+      type: string
+      pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$
+    Name:
+      type: string
+      pattern: ^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$
+    PositiveNumber:
+      type: string
+      pattern: ^(?:[1-9][0-9]{0,17}|[1-8][0-9]{18}|9[0-1][0-9]{17}|92[0-1][0-9]{16}|922[0-2][0-9]{15}|9223[0-2][0-9]{14}|92233[0-6][0-9]{13}|922337[0-1][0-9]{12}|92233720[0-2][0-9]{10}|922337203[0-5][0-9]{9}|9223372036[0-7][0-9]{8}|92233720368[0-4][0-9]{7}|922337203685[0-3][0-9]{6}|9223372036854[0-6][0-9]{5}|92233720368547[0-6][0-9]{4}|922337203685477[0-4][0-9]{3}|9223372036854775[0-7][0-9]{2}|922337203685477580[0-6]|9223372036854775807)$
+      description: Строка ProtoJSON для int64 от 1 до 9223372036854775807, без знака и ведущих нулей.
+    AssignmentBase:
+      oneOf:
+      - type: string
+        const: '0'
+      - $ref: '#/components/schemas/PositiveNumber'
+    OpaqueToken:
+      type: string
+      minLength: 16
+      maxLength: 2048
+      pattern: ^[A-Za-z0-9._~-]+$
+    ApplicationAddress:
+      type: object
+      additionalProperties: false
+      required:
+      - accountId
+      - projectId
+      - applicationId
+      properties:
+        accountId:
+          $ref: '#/components/schemas/KanameId'
+        projectId:
+          $ref: '#/components/schemas/KanameId'
+        applicationId:
+          $ref: '#/components/schemas/ApplicationId'
+    EnvironmentAddress:
+      type: object
+      additionalProperties: false
+      required:
+      - accountId
+      - projectId
+      - applicationId
+      - environmentId
+      properties:
+        accountId:
+          $ref: '#/components/schemas/KanameId'
+        projectId:
+          $ref: '#/components/schemas/KanameId'
+        applicationId:
+          $ref: '#/components/schemas/ApplicationId'
+        environmentId:
+          $ref: '#/components/schemas/EnvironmentId'
+    Application:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - accountId
+      - projectId
+      - name
+      - registration
+      - createdAt
+      properties:
+        id:
+          $ref: '#/components/schemas/ApplicationId'
+        accountId:
+          $ref: '#/components/schemas/KanameId'
+        projectId:
+          $ref: '#/components/schemas/KanameId'
+        name:
+          $ref: '#/components/schemas/Name'
+        registration:
+          type: string
+          enum:
+          - pending
+          - confirmed
+        createdAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+    Environment:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - accountId
+      - projectId
+      - applicationId
+      - name
+      - registration
+      - createdAt
+      properties:
+        id:
+          $ref: '#/components/schemas/EnvironmentId'
+        accountId:
+          $ref: '#/components/schemas/KanameId'
+        projectId:
+          $ref: '#/components/schemas/KanameId'
+        applicationId:
+          $ref: '#/components/schemas/ApplicationId'
+        name:
+          $ref: '#/components/schemas/Name'
+        registration:
+          type: string
+          enum:
+          - pending
+          - confirmed
+        createdAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+    EnvironmentView:
+      type: object
+      additionalProperties: false
+      required:
+      - environment
+      properties:
+        environment:
+          $ref: '#/components/schemas/Environment'
+        specState:
+          type: string
+          enum:
+          - absent
+          - present
+        writePrecondition:
+          $ref: '#/components/schemas/OpaqueToken'
+        current:
+          $ref: '#/components/schemas/SpecSnapshot'
+      allOf:
+      - if:
+          properties:
+            environment:
+              properties:
+                registration:
+                  const: pending
+        then:
+          not:
+            anyOf:
+            - required:
+              - specState
+            - required:
+              - writePrecondition
+            - required:
+              - current
+        else:
+          required:
+          - specState
+          - writePrecondition
+      - if:
+          required:
+          - specState
+          properties:
+            specState:
+              const: present
+        then:
+          required:
+          - current
+        else:
+          not:
+            required:
+            - current
+    ListApplicationsResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - applications
+      properties:
+        applications:
+          type: array
+          items:
+            $ref: '#/components/schemas/Application'
+          minItems: 0
+          maxItems: 100
+        nextPageToken:
+          $ref: '#/components/schemas/OpaqueToken'
+          description: Присутствует только при наличии следующей разрешённой страницы.
+    ListEnvironmentsResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - environments
+      properties:
+        environments:
+          type: array
+          items:
+            $ref: '#/components/schemas/Environment'
+          minItems: 0
+          maxItems: 100
+        nextPageToken:
+          $ref: '#/components/schemas/OpaqueToken'
+          description: Присутствует только при наличии следующей разрешённой страницы.
+    CreateApplicationRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - projectId
+      properties:
+        projectId:
+          $ref: '#/components/schemas/KanameId'
+        name:
+          $ref: '#/components/schemas/CreateName'
+        initialEnvironmentName:
+          $ref: '#/components/schemas/CreateName'
+    CreateEnvironmentRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - applicationId
+      properties:
+        applicationId:
+          $ref: '#/components/schemas/ApplicationId'
+        name:
+          $ref: '#/components/schemas/CreateName'
+    ConfirmRegistrationInput:
+      type: object
+      additionalProperties: false
+      required:
+      - catalogRevision
+      - registrationProof
+      properties:
+        catalogRevision:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: ^[A-Za-z0-9._~-]+$
+        registrationProof:
+          $ref: '#/components/schemas/Attestation'
+    ApplicationReservationReceipt:
+      type: object
+      additionalProperties: false
+      required:
+      - committedAt
+      - application
+      - initialEnvironment
+      properties:
+        committedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        application:
+          $ref: '#/components/schemas/ApplicationAddress'
+        initialEnvironment:
+          $ref: '#/components/schemas/EnvironmentAddress'
+    EnvironmentReservationReceipt:
+      type: object
+      additionalProperties: false
+      required:
+      - committedAt
+      - environment
+      properties:
+        committedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        environment:
+          $ref: '#/components/schemas/EnvironmentAddress'
+    RegistrationReceipt:
+      type: object
+      additionalProperties: false
+      required:
+      - committedAt
+      - address
+      - result
+      properties:
+        committedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        address:
+          oneOf:
+          - $ref: '#/components/schemas/ApplicationAddress'
+          - $ref: '#/components/schemas/EnvironmentAddress'
+        result:
+          type: string
+          enum:
+          - confirmed
+          - already_confirmed
+    ContainerImage:
+      type: string
+      maxLength: 512
+      pattern: ^[a-z0-9][a-z0-9.:-]*/[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}$
+      description: Полностью определённая OCI-ссылка source registry/repository@sha256 с явным реестром.
+    Probe:
+      type: object
+      additionalProperties: false
+      required:
+      - port
+      - path
+      properties:
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        path:
+          type: string
+          minLength: 1
+          maxLength: 256
+          pattern: ^/[A-Za-z0-9._~/-]*$
+        periodSeconds:
+          type: integer
+          minimum: 2
+          maximum: 60
+          default: 5
+        timeoutSeconds:
+          type: integer
+          minimum: 1
+          maximum: 30
+          default: 2
+        failureThreshold:
+          type: integer
+          minimum: 1
+          maximum: 10
+          default: 3
+    ExternalRef:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - version
+      properties:
+        id:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$
+        version:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$
+    EnvName:
+      type: string
+      pattern: ^[A-Z_][A-Z0-9_]{0,63}$
+    EnvBinding:
+      type: object
+      additionalProperties: false
+      required:
+      - kind
+      - envName
+      - ref
+      - key
+      properties:
+        kind:
+          type: string
+          enum:
+          - secret
+          - config
+          - database
+        envName:
+          $ref: '#/components/schemas/EnvName'
+        ref:
+          $ref: '#/components/schemas/ExternalRef'
+        key:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$
+      allOf:
+      - if:
+          properties:
+            kind:
+              const: secret
+        then:
+          properties:
+            ref:
+              $ref: '#/components/schemas/SecretVersionRef'
+      - if:
+          properties:
+            kind:
+              const: config
+        then:
+          properties:
+            ref:
+              $ref: '#/components/schemas/ConfigVersionRef'
+      description: Ссылки secret и config используют ID и точную зафиксированную версию объекта Iori в Vault. database
+        сохраняет ссылку своего провайдера.
+    RunKey:
+      type: string
+      pattern: ^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$
+    WebComponent:
+      type: object
+      additionalProperties: false
+      required:
+      - componentId
+      - image
+      - kind
+      - containerPort
+      - readinessProbe
+      properties:
+        componentId:
+          $ref: '#/components/schemas/Name'
+        image:
+          $ref: '#/components/schemas/ContainerImage'
+        command:
+          $ref: '#/components/schemas/CommandValues'
+        args:
+          $ref: '#/components/schemas/StringValues'
+        bindings:
+          type: array
+          items:
+            $ref: '#/components/schemas/EnvBinding'
+          minItems: 0
+          maxItems: 32
+        kind:
+          type: string
+          const: web
+        replicas:
+          type: integer
+          minimum: 1
+          maximum: 50
+          default: 1
+        containerPort:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        readinessProbe:
+          $ref: '#/components/schemas/Probe'
+        route:
+          $ref: '#/components/schemas/ExternalRef'
+    WorkerComponent:
+      type: object
+      additionalProperties: false
+      required:
+      - componentId
+      - image
+      - kind
+      properties:
+        componentId:
+          $ref: '#/components/schemas/Name'
+        image:
+          $ref: '#/components/schemas/ContainerImage'
+        command:
+          $ref: '#/components/schemas/CommandValues'
+        args:
+          $ref: '#/components/schemas/StringValues'
+        bindings:
+          type: array
+          items:
+            $ref: '#/components/schemas/EnvBinding'
+          minItems: 0
+          maxItems: 32
+        kind:
+          type: string
+          const: worker
+        replicas:
+          type: integer
+          minimum: 1
+          maximum: 50
+          default: 1
+        readinessProbe:
+          $ref: '#/components/schemas/Probe'
+    JobComponent:
+      type: object
+      additionalProperties: false
+      required:
+      - componentId
+      - image
+      - kind
+      - runKey
+      properties:
+        componentId:
+          $ref: '#/components/schemas/Name'
+        image:
+          $ref: '#/components/schemas/ContainerImage'
+        command:
+          $ref: '#/components/schemas/CommandValues'
+        args:
+          $ref: '#/components/schemas/StringValues'
+        bindings:
+          type: array
+          items:
+            $ref: '#/components/schemas/EnvBinding'
+          minItems: 0
+          maxItems: 32
+        kind:
+          type: string
+          const: job
+        runKey:
+          $ref: '#/components/schemas/RunKey'
+    ApplicationSpec:
+      type: object
+      additionalProperties: false
+      required:
+      - schemaVersion
+      - components
+      properties:
+        schemaVersion:
+          type: string
+          const: '1'
+        components:
+          type: array
+          items:
+            oneOf:
+            - $ref: '#/components/schemas/WebComponent'
+            - $ref: '#/components/schemas/WorkerComponent'
+            - $ref: '#/components/schemas/JobComponent'
+          minItems: 1
+          maxItems: 32
+    ReplaceSpecInput:
+      type: object
+      additionalProperties: false
+      required:
+      - writePrecondition
+      - spec
+      properties:
+        writePrecondition:
+          $ref: '#/components/schemas/OpaqueToken'
+        spec:
+          $ref: '#/components/schemas/ApplicationSpec'
+    ValidateSpecReply:
+      type: object
+      additionalProperties: false
+      required:
+      - valid
+      - normalizationVersion
+      - spec
+      properties:
+        valid:
+          type: boolean
+          const: true
+        normalizationVersion:
+          $ref: '#/components/schemas/PositiveNumber'
+        spec:
+          $ref: '#/components/schemas/ApplicationSpec'
+    ReplaceSpecReceipt:
+      type: object
+      additionalProperties: false
+      required:
+      - address
+      - committedAt
+      - revision
+      - result
+      properties:
+        address:
+          $ref: '#/components/schemas/EnvironmentAddress'
+        committedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        revision:
+          $ref: '#/components/schemas/PositiveNumber'
+        result:
+          type: string
+          enum:
+          - saved
+          - already_current
+    SpecRevisionSummary:
+      type: object
+      additionalProperties: false
+      required:
+      - revision
+      - createdAt
+      - specDigest
+      properties:
+        revision:
+          $ref: '#/components/schemas/PositiveNumber'
+        createdAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        specDigest:
+          type: string
+          pattern: ^sha256:[0-9a-f]{64}$
+    ListSpecRevisionsResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - specRevisions
+      properties:
+        specRevisions:
+          type: array
+          items:
+            $ref: '#/components/schemas/SpecRevisionSummary'
+          minItems: 0
+          maxItems: 100
+        nextPageToken:
+          $ref: '#/components/schemas/OpaqueToken'
+          description: Присутствует только при наличии следующей разрешённой страницы.
+    ComponentFingerprint:
+      type: object
+      additionalProperties: false
+      required:
+      - componentId
+      - fingerprint
+      properties:
+        componentId:
+          $ref: '#/components/schemas/Name'
+        fingerprint:
+          type: string
+          pattern: ^sha256:[0-9a-f]{64}$
+    SpecSnapshot:
+      type: object
+      additionalProperties: false
+      required:
+      - revision
+      - createdAt
+      - specDigest
+      - normalizationVersion
+      - spec
+      - componentFingerprints
+      properties:
+        revision:
+          $ref: '#/components/schemas/PositiveNumber'
+        createdAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        specDigest:
+          type: string
+          pattern: ^sha256:[0-9a-f]{64}$
+        normalizationVersion:
+          $ref: '#/components/schemas/PositiveNumber'
+        spec:
+          $ref: '#/components/schemas/ApplicationSpec'
+        componentFingerprints:
+          type: array
+          items:
+            $ref: '#/components/schemas/ComponentFingerprint'
+          minItems: 1
+          maxItems: 32
+    AssignmentInput:
+      type: object
+      additionalProperties: false
+      required:
+      - controllerSubjectId
+      - expectedGeneration
+      properties:
+        controllerSubjectId:
+          $ref: '#/components/schemas/KanameId'
+        expectedGeneration:
+          $ref: '#/components/schemas/AssignmentBase'
+    AssignmentEntry:
+      type: object
+      additionalProperties: false
+      required:
+      - generation
+      - controllerSubjectId
+      - requestedAt
+      properties:
+        generation:
+          $ref: '#/components/schemas/PositiveNumber'
+        controllerSubjectId:
+          $ref: '#/components/schemas/KanameId'
+        requestedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        activatedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+    AssignmentReceipt:
+      type: object
+      additionalProperties: false
+      required:
+      - address
+      - committedAt
+      - generation
+      - result
+      properties:
+        address:
+          $ref: '#/components/schemas/EnvironmentAddress'
+        committedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        generation:
+          $ref: '#/components/schemas/PositiveNumber'
+        result:
+          type: string
+          const: requested
+    AssignmentView:
+      type: object
+      additionalProperties: false
+      required:
+      - address
+      - state
+      - lastGeneration
+      properties:
+        address:
+          $ref: '#/components/schemas/EnvironmentAddress'
+        state:
+          type: string
+          enum:
+          - not_requested
+          - pending_barrier
+          - active
+        lastGeneration:
+          $ref: '#/components/schemas/AssignmentBase'
+        pending:
+          $ref: '#/components/schemas/AssignmentEntry'
+        active:
+          $ref: '#/components/schemas/AssignmentEntry'
+        planState:
+          type: string
+          enum:
+          - usable
+          - outdated
+        protectedTargetsDigest:
+          type: string
+          pattern: ^sha256:[0-9a-f]{64}$
+      allOf:
+      - if:
+          properties:
+            state:
+              const: not_requested
+        then:
+          properties:
+            lastGeneration:
+              const: '0'
+          not:
+            anyOf:
+            - required:
+              - active
+            - required:
+              - pending
+            - required:
+              - planState
+            - required:
+              - protectedTargetsDigest
+        else:
+          properties:
+            lastGeneration:
+              $ref: '#/components/schemas/PositiveNumber'
+          required:
+          - planState
+          - protectedTargetsDigest
+      - if:
+          properties:
+            state:
+              const: pending_barrier
+        then:
+          required:
+          - pending
+        else:
+          not:
+            required:
+            - pending
+      - if:
+          properties:
+            state:
+              const: active
+        then:
+          required:
+          - active
+      - properties:
+          active:
+            required:
+            - activatedAt
+          pending:
+            not:
+              required:
+              - activatedAt
+    ControllerTargetSummary:
+      type: object
+      additionalProperties: false
+      required:
+      - address
+      - generation
+      - mode
+      properties:
+        address:
+          $ref: '#/components/schemas/EnvironmentAddress'
+        generation:
+          $ref: '#/components/schemas/PositiveNumber'
+        mode:
+          type: string
+          enum:
+          - pending_barrier
+          - active
+        revision:
+          $ref: '#/components/schemas/PositiveNumber'
+    ListTargetsResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - targets
+      properties:
+        targets:
+          type: array
+          items:
+            $ref: '#/components/schemas/ControllerTargetSummary'
+          minItems: 0
+          maxItems: 100
+        nextPageToken:
+          $ref: '#/components/schemas/OpaqueToken'
+          description: Присутствует только при наличии следующей разрешённой страницы.
+    FenceTarget:
+      type: object
+      additionalProperties: false
+      required:
+      - kind
+      - targetId
+      properties:
+        kind:
+          type: string
+          enum:
+          - workloads
+          - routes
+          - jobs
+        targetId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$
+    RouteRetirement:
+      type: object
+      additionalProperties: false
+      required:
+      - ref
+      - removedAtRevision
+      properties:
+        ref:
+          $ref: '#/components/schemas/ExternalRef'
+        removedAtRevision:
+          $ref: '#/components/schemas/PositiveNumber'
+    ControllerTarget:
+      type: object
+      additionalProperties: false
+      required:
+      - target
+      - planState
+      - routeRetirements
+      - protectedTargets
+      - protectedTargetsDigest
+      properties:
+        target:
+          $ref: '#/components/schemas/ControllerTargetSummary'
+        planState:
+          type: string
+          enum:
+          - usable
+          - outdated
+        routeRetirements:
+          type: array
+          items:
+            $ref: '#/components/schemas/RouteRetirement'
+          minItems: 0
+          maxItems: 128
+        protectedTargets:
+          type: array
+          items:
+            $ref: '#/components/schemas/FenceTarget'
+          minItems: 1
+          maxItems: 256
+        protectedTargetsDigest:
+          type: string
+          pattern: ^sha256:[0-9a-f]{64}$
+        current:
+          $ref: '#/components/schemas/SpecSnapshot'
+      allOf:
+      - if:
+          properties:
+            target:
+              required:
+              - revision
+        then:
+          required:
+          - current
+        else:
+          not:
+            required:
+            - current
+    Attestation:
+      type: string
+      minLength: 64
+      maxLength: 4096
+      pattern: ^[A-Za-z0-9_-]+[.][A-Za-z0-9_-]+[.][A-Za-z0-9_-]+$
+    FenceProof:
+      type: object
+      additionalProperties: false
+      required:
+      - target
+      - mechanism
+      - evidenceRef
+      - attestation
+      properties:
+        target:
+          $ref: '#/components/schemas/FenceTarget'
+        mechanism:
+          type: string
+          enum:
+          - fenced_at_owner
+          - previous_writer_stopped
+        evidenceRef:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._~-]*$
+        attestation:
+          $ref: '#/components/schemas/Attestation'
+    BarrierRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - assignmentGeneration
+      - desiredRevision
+      - protectedTargetsDigest
+      - observedAt
+      - proofs
+      properties:
+        assignmentGeneration:
+          $ref: '#/components/schemas/PositiveNumber'
+        desiredRevision:
+          $ref: '#/components/schemas/AssignmentBase'
+        protectedTargetsDigest:
+          type: string
+          pattern: ^sha256:[0-9a-f]{64}$
+        observedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        proofs:
+          type: array
+          items:
+            $ref: '#/components/schemas/FenceProof'
+          minItems: 1
+          maxItems: 256
+    BarrierReceipt:
+      type: object
+      additionalProperties: false
+      required:
+      - address
+      - committedAt
+      - assignmentGeneration
+      - result
+      properties:
+        address:
+          $ref: '#/components/schemas/EnvironmentAddress'
+        committedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        assignmentGeneration:
+          $ref: '#/components/schemas/PositiveNumber'
+        result:
+          type: string
+          const: activated
+    InstanceEvidence:
+      type: object
+      additionalProperties: false
+      required:
+      - instanceId
+      - revision
+      - imageDigest
+      - runtimeImageDigest
+      - appliedFingerprint
+      properties:
+        instanceId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$
+        revision:
+          $ref: '#/components/schemas/PositiveNumber'
+        imageDigest:
+          type: string
+          pattern: ^sha256:[0-9a-f]{64}$
+        runtimeImageDigest:
+          type: string
+          pattern: ^sha256:[0-9a-f]{64}$
+        appliedFingerprint:
+          type: string
+          pattern: ^sha256:[0-9a-f]{64}$
+    RouteEvidence:
+      type: object
+      additionalProperties: false
+      required:
+      - ref
+      - endpoint
+      - destinationSnapshotId
+      - activeDestinations
+      properties:
+        ref:
+          $ref: '#/components/schemas/ExternalRef'
+        endpoint:
+          type: string
+          format: uri
+          pattern: ^https://
+          maxLength: 512
+        destinationSnapshotId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$
+        activeDestinations:
+          type: array
+          items:
+            $ref: '#/components/schemas/InstanceEvidence'
+          minItems: 0
+          maxItems: 100
+        probeHttpStatus:
+          type: integer
+          minimum: 100
+          maximum: 599
+        probeVerifiedRevision:
+          $ref: '#/components/schemas/PositiveNumber'
+    DiagnosticBinding:
+      type: object
+      additionalProperties: false
+      required:
+      - kind
+      - slot
+      properties:
+        kind:
+          type: string
+          enum:
+          - route
+          - secret
+          - config
+          - database
+        slot:
+          type: string
+          pattern: ^(?:route|[A-Z_][A-Z0-9_]{0,63})$
+    Diagnostic:
+      type: object
+      additionalProperties: false
+      required:
+      - code
+      - stage
+      - source
+      - nextAction
+      properties:
+        code:
+          type: string
+          enum:
+          - IMAGE_UNAVAILABLE
+          - BINDING_NOT_AVAILABLE
+          - BINDING_VERSION_MISMATCH
+          - SCHEDULING_BLOCKED
+          - PROBE_FAILED
+          - INSUFFICIENT_READY_INSTANCES
+          - MIXED_TRAFFIC
+          - ROUTE_UNVERIFIED
+          - APPLIED_CONFIG_MISMATCH
+          - UNVERIFIED_FENCE
+          - JOB_FAILED
+          - JOB_OUTCOME_UNKNOWN
+          - ROUTE_RETIREMENT_PENDING
+          - CONTROLLER_FAILURE
+          - CAUSE_UNKNOWN
+        componentId:
+          $ref: '#/components/schemas/Name'
+        stage:
+          type: string
+          enum:
+          - resolve_artifact
+          - resolve_binding
+          - apply
+          - verify_instances
+          - verify_route
+          - verify_job
+          - reconcile
+        source:
+          type: string
+          enum:
+          - registry
+          - binding_provider
+          - controller
+          - kubernetes
+          - route_provider
+          - job_ledger
+        binding:
+          $ref: '#/components/schemas/DiagnosticBinding'
+        nextAction:
+          type: string
+          enum:
+          - fix_spec
+          - contact_platform_operator
+          - contact_registry_owner
+          - contact_binding_owner
+          - investigate_job_outcome
+          - wait_for_reconciliation
+      allOf:
+      - if:
+          properties:
+            code:
+              enum:
+              - BINDING_NOT_AVAILABLE
+              - BINDING_VERSION_MISMATCH
+        then:
+          required:
+          - binding
+          - componentId
+    WebObservation:
+      type: object
+      additionalProperties: false
+      required:
+      - componentId
+      - kind
+      - state
+      - readyInstances
+      properties:
+        componentId:
+          $ref: '#/components/schemas/Name'
+        kind:
+          type: string
+          const: web
+        state:
+          type: string
+          enum:
+          - pending
+          - ready
+          - retrying
+          - failed
+        readyInstances:
+          type: array
+          items:
+            $ref: '#/components/schemas/InstanceEvidence'
+          minItems: 0
+          maxItems: 50
+        route:
+          $ref: '#/components/schemas/RouteEvidence'
+    WorkerObservation:
+      type: object
+      additionalProperties: false
+      required:
+      - componentId
+      - kind
+      - state
+      - readyInstances
+      properties:
+        componentId:
+          $ref: '#/components/schemas/Name'
+        kind:
+          type: string
+          const: worker
+        state:
+          type: string
+          enum:
+          - pending
+          - ready
+          - retrying
+          - failed
+        readyInstances:
+          type: array
+          items:
+            $ref: '#/components/schemas/InstanceEvidence'
+          minItems: 0
+          maxItems: 50
+    PreviousJobResult:
+      type: object
+      additionalProperties: false
+      required:
+      - sourceRevision
+      - runKey
+      - runDefinitionDigest
+      - state
+      - completedAt
+      - imageDigest
+      - runtimeImageDigest
+      - executionEvidenceRef
+      properties:
+        sourceRevision:
+          $ref: '#/components/schemas/PositiveNumber'
+        runKey:
+          $ref: '#/components/schemas/RunKey'
+        runDefinitionDigest:
+          type: string
+          pattern: ^sha256:[0-9a-f]{64}$
+        state:
+          type: string
+          enum:
+          - succeeded
+          - failed
+        completedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        imageDigest:
+          type: string
+          pattern: ^sha256:[0-9a-f]{64}$
+        runtimeImageDigest:
+          type: string
+          pattern: ^sha256:[0-9a-f]{64}$
+        executionEvidenceRef:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$
+    JobObservation:
+      type: object
+      additionalProperties: false
+      required:
+      - componentId
+      - kind
+      - state
+      - runKey
+      - runDefinitionDigest
+      properties:
+        componentId:
+          $ref: '#/components/schemas/Name'
+        kind:
+          type: string
+          const: job
+        state:
+          type: string
+          enum:
+          - pending
+          - running
+          - succeeded
+          - failed
+          - unknown
+        runKey:
+          $ref: '#/components/schemas/RunKey'
+        runDefinitionDigest:
+          type: string
+          pattern: ^sha256:[0-9a-f]{64}$
+        completedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        imageDigest:
+          type: string
+          pattern: ^sha256:[0-9a-f]{64}$
+        runtimeImageDigest:
+          type: string
+          pattern: ^sha256:[0-9a-f]{64}$
+        executionEvidenceRef:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._~-]*$
+        previousResult:
+          $ref: '#/components/schemas/PreviousJobResult'
+      allOf:
+      - if:
+          properties:
+            state:
+              enum:
+              - succeeded
+              - failed
+        then:
+          required:
+          - completedAt
+          - executionEvidenceRef
+          - imageDigest
+          - runtimeImageDigest
+        else:
+          not:
+            anyOf:
+            - required:
+              - completedAt
+            - required:
+              - executionEvidenceRef
+            - required:
+              - imageDigest
+            - required:
+              - runtimeImageDigest
+    RouteRetirementObservation:
+      type: object
+      additionalProperties: false
+      required:
+      - ref
+      - removedAtRevision
+      - activeDestinationsForEnvironment
+      - servingRevisions
+      - unattributedDestinationCount
+      - destinationSnapshotId
+      properties:
+        ref:
+          $ref: '#/components/schemas/ExternalRef'
+        removedAtRevision:
+          $ref: '#/components/schemas/PositiveNumber'
+        installedFenceRevision:
+          $ref: '#/components/schemas/PositiveNumber'
+        activeDestinationsForEnvironment:
+          type: integer
+          minimum: 0
+          maximum: 100
+        servingRevisions:
+          type: array
+          items:
+            $ref: '#/components/schemas/PositiveNumber'
+          minItems: 0
+          maxItems: 100
+          uniqueItems: true
+        unattributedDestinationCount:
+          type: integer
+          minimum: 0
+          maximum: 100
+        destinationSnapshotId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$
+      allOf:
+      - if:
+          properties:
+            activeDestinationsForEnvironment:
+              const: 0
+        then:
+          properties:
+            servingRevisions:
+              maxItems: 0
+            unattributedDestinationCount:
+              const: 0
+    StatusReport:
+      type: object
+      additionalProperties: false
+      required:
+      - assignmentGeneration
+      - specRevision
+      - sequence
+      - observedAt
+      - components
+      - diagnostics
+      - routeRetirements
+      properties:
+        assignmentGeneration:
+          $ref: '#/components/schemas/PositiveNumber'
+        specRevision:
+          $ref: '#/components/schemas/PositiveNumber'
+        sequence:
+          $ref: '#/components/schemas/PositiveNumber'
+        observedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        components:
+          type: array
+          items:
+            oneOf:
+            - $ref: '#/components/schemas/WebObservation'
+            - $ref: '#/components/schemas/WorkerObservation'
+            - $ref: '#/components/schemas/JobObservation'
+          minItems: 1
+          maxItems: 32
+        diagnostics:
+          type: array
+          items:
+            $ref: '#/components/schemas/Diagnostic'
+          minItems: 0
+          maxItems: 32
+        routeRetirements:
+          type: array
+          items:
+            $ref: '#/components/schemas/RouteRetirementObservation'
+          minItems: 0
+          maxItems: 128
+    StatusReceipt:
+      type: object
+      additionalProperties: false
+      required:
+      - address
+      - committedAt
+      - assignmentGeneration
+      - specRevision
+      - sequence
+      - result
+      properties:
+        address:
+          $ref: '#/components/schemas/EnvironmentAddress'
+        committedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        assignmentGeneration:
+          $ref: '#/components/schemas/PositiveNumber'
+        specRevision:
+          $ref: '#/components/schemas/PositiveNumber'
+        sequence:
+          $ref: '#/components/schemas/PositiveNumber'
+        result:
+          type: string
+          enum:
+          - accepted
+          - accepted_history
+    UserObservation:
+      type: object
+      additionalProperties: false
+      required:
+      - assignmentGeneration
+      - reportOperationId
+      - reportRequestId
+      - observedAt
+      - receivedAt
+      - specRevision
+      - readyComponents
+      - components
+      properties:
+        assignmentGeneration:
+          $ref: '#/components/schemas/PositiveNumber'
+        reportOperationId:
+          $ref: '#/components/schemas/OperationId'
+        reportRequestId:
+          $ref: '#/components/schemas/CorrelationId'
+        observedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        receivedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        specRevision:
+          $ref: '#/components/schemas/PositiveNumber'
+        readyComponents:
+          type: array
+          items:
+            $ref: '#/components/schemas/Name'
+          minItems: 0
+          maxItems: 32
+        components:
+          type: array
+          items:
+            $ref: '#/components/schemas/ComponentStatus'
+          minItems: 1
+          maxItems: 32
+    RouteStatus:
+      type: object
+      additionalProperties: false
+      required:
+      - state
+      - servingRevisions
+      properties:
+        state:
+          type: string
+          enum:
+          - unverified
+          - previous_revision
+          - mixed
+          - current
+        servingRevisions:
+          type: array
+          items:
+            $ref: '#/components/schemas/PositiveNumber'
+          minItems: 0
+          maxItems: 100
+    ObservedImage:
+      type: object
+      additionalProperties: false
+      required:
+      - imageDigest
+      - runtimeImageDigest
+      properties:
+        imageDigest:
+          type: string
+          pattern: ^sha256:[0-9a-f]{64}$
+        runtimeImageDigest:
+          type: string
+          pattern: ^sha256:[0-9a-f]{64}$
+    ComponentStatus:
+      type: object
+      additionalProperties: false
+      required:
+      - componentId
+      - kind
+      - state
+      - expectedImageDigest
+      - observedImages
+      properties:
+        componentId:
+          $ref: '#/components/schemas/Name'
+        kind:
+          type: string
+          enum:
+          - web
+          - worker
+          - job
+        state:
+          type: string
+          enum:
+          - pending
+          - ready
+          - retrying
+          - failed
+          - running
+          - succeeded
+          - unknown
+        requestedReplicas:
+          type: integer
+          minimum: 1
+          maximum: 50
+        matchingReadyReplicas:
+          type: integer
+          minimum: 0
+          maximum: 50
+        expectedImageDigest:
+          type: string
+          pattern: ^sha256:[0-9a-f]{64}$
+        observedImages:
+          type: array
+          items:
+            $ref: '#/components/schemas/ObservedImage'
+          minItems: 0
+          maxItems: 150
+        route:
+          $ref: '#/components/schemas/RouteStatus'
+        verifiedEndpoint:
+          type: string
+          format: uri
+          pattern: ^https://
+          maxLength: 512
+        runKey:
+          $ref: '#/components/schemas/RunKey'
+        jobCompletedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        previousJobRunKey:
+          $ref: '#/components/schemas/RunKey'
+    RouteServingObservation:
+      type: object
+      additionalProperties: false
+      required:
+      - ref
+      - reportedRevision
+      - assignmentGeneration
+      - sequence
+      - observedAt
+      - receivedAt
+      - reportOperationId
+      - reportRequestId
+      - activeDestinationCount
+      - unattributedDestinationCount
+      - servingRevisions
+      - fresh
+      properties:
+        ref:
+          $ref: '#/components/schemas/ExternalRef'
+        reportedRevision:
+          $ref: '#/components/schemas/PositiveNumber'
+        assignmentGeneration:
+          $ref: '#/components/schemas/PositiveNumber'
+        sequence:
+          $ref: '#/components/schemas/PositiveNumber'
+        observedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        receivedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        reportOperationId:
+          $ref: '#/components/schemas/OperationId'
+        reportRequestId:
+          $ref: '#/components/schemas/CorrelationId'
+        activeDestinationCount:
+          type: integer
+          minimum: 0
+          maximum: 100
+        unattributedDestinationCount:
+          type: integer
+          minimum: 0
+          maximum: 100
+        servingRevisions:
+          type: array
+          items:
+            $ref: '#/components/schemas/PositiveNumber'
+          minItems: 0
+          maxItems: 100
+          uniqueItems: true
+        fresh:
+          type: boolean
+    RecordedFailure:
+      type: object
+      additionalProperties: false
+      required:
+      - result
+      - reportOperationId
+      - assignmentGeneration
+      - observedAt
+      properties:
+        result:
+          type: string
+          const: attempt_failed
+        reportOperationId:
+          $ref: '#/components/schemas/OperationId'
+        assignmentGeneration:
+          $ref: '#/components/schemas/PositiveNumber'
+        observedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+    RevisionStatus:
+      type: object
+      additionalProperties: false
+      required:
+      - address
+      - revision
+      - desiredRevision
+      - evaluatedAt
+      - state
+      - result
+      - nextAction
+      - diagnostics
+      - pendingRouteRetirements
+      properties:
+        address:
+          $ref: '#/components/schemas/EnvironmentAddress'
+        revision:
+          $ref: '#/components/schemas/AssignmentBase'
+        desiredRevision:
+          $ref: '#/components/schemas/AssignmentBase'
+        currentAssignmentGeneration:
+          $ref: '#/components/schemas/PositiveNumber'
+        evaluatedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        state:
+          type: string
+          enum:
+          - spec_absent
+          - unassigned
+          - handoff
+          - fence_plan_changed
+          - waiting_first_report
+          - first_report_overdue
+          - reconciling
+          - partial
+          - ready
+          - stale
+          - needs_intervention
+          - superseded
+        result:
+          type: string
+          enum:
+          - wait
+          - ready
+          - attempt_failed
+          - superseded
+        nextAction:
+          type: string
+          enum:
+          - wait
+          - contact_platform_operator
+          - fix_spec
+          - contact_dependency_owner
+          - inspect_desired_revision
+          - none
+        diagnostics:
+          type: array
+          items:
+            $ref: '#/components/schemas/Diagnostic'
+          minItems: 0
+          maxItems: 32
+        pendingRouteRetirements:
+          type: integer
+          minimum: 0
+          maximum: 128
+        recordedOutcome:
+          $ref: '#/components/schemas/RecordedFailure'
+        assignmentRequestedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        firstObservationStartedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        firstObservationDueAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        freshUntil:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        lastObservation:
+          $ref: '#/components/schemas/UserObservation'
+        contradictingObservation:
+          $ref: '#/components/schemas/UserObservation'
+        latestServingObservations:
+          type: array
+          items:
+            $ref: '#/components/schemas/RouteServingObservation'
+          minItems: 0
+          maxItems: 160
+        lastVerified:
+          $ref: '#/components/schemas/UserObservation'
+      allOf:
+      - if:
+          properties:
+            state:
+              enum:
+              - spec_absent
+              - unassigned
+              - reconciling
+              - partial
+        then:
+          properties:
+            result:
+              const: wait
+          required: []
+      - if:
+          properties:
+            state:
+              enum:
+              - handoff
+              - fence_plan_changed
+        then:
+          properties:
+            result:
+              const: wait
+          required:
+          - currentAssignmentGeneration
+          - assignmentRequestedAt
+      - if:
+          properties:
+            state:
+              enum:
+              - waiting_first_report
+              - first_report_overdue
+        then:
+          properties:
+            result:
+              const: wait
+          required:
+          - currentAssignmentGeneration
+          - firstObservationStartedAt
+          - firstObservationDueAt
+      - if:
+          properties:
+            state:
+              enum:
+              - ready
+        then:
+          properties:
+            result:
+              const: ready
+          required:
+          - currentAssignmentGeneration
+          - freshUntil
+          - lastObservation
+          - lastVerified
+      - if:
+          properties:
+            state:
+              enum:
+              - needs_intervention
+        then:
+          properties:
+            result:
+              const: attempt_failed
+          required:
+          - lastObservation
+          - recordedOutcome
+      - if:
+          properties:
+            state:
+              enum:
+              - superseded
+        then:
+          properties:
+            result:
+              const: superseded
+          required: []
+      - if:
+          properties:
+            state:
+              const: stale
+        then:
+          properties:
+            result:
+              enum:
+              - wait
+              - attempt_failed
+      - if:
+          properties:
+            result:
+              const: attempt_failed
+        then:
+          required:
+          - recordedOutcome
+          - lastObservation
+        else:
+          not:
+            required:
+            - recordedOutcome
+      - if:
+          properties:
+            state:
+              const: ready
+        then:
+          properties:
+            pendingRouteRetirements:
+              const: 0
+      - if:
+          properties:
+            state:
+              const: spec_absent
+        then:
+          properties:
+            revision:
+              const: '0'
+            desiredRevision:
+              const: '0'
+            diagnostics:
+              maxItems: 0
+            pendingRouteRetirements:
+              const: 0
+          not:
+            anyOf:
+            - required:
+              - lastObservation
+            - required:
+              - lastVerified
+            - required:
+              - contradictingObservation
+            - required:
+              - latestServingObservations
+            - required:
+              - firstObservationStartedAt
+            - required:
+              - firstObservationDueAt
+            - required:
+              - freshUntil
+        else:
+          properties:
+            revision:
+              $ref: '#/components/schemas/PositiveNumber'
+            desiredRevision:
+              $ref: '#/components/schemas/PositiveNumber'
+    AuditEvent:
+      type: object
+      additionalProperties: false
+      required:
+      - eventId
+      - operationId
+      - requestId
+      - eventAt
+      - subjectId
+      - clientId
+      - action
+      - outcome
+      - address
+      properties:
+        eventId:
+          $ref: '#/components/schemas/CorrelationId'
+        operationId:
+          $ref: '#/components/schemas/OperationId'
+        requestId:
+          $ref: '#/components/schemas/CorrelationId'
+        eventAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        subjectId:
+          $ref: '#/components/schemas/KanameId'
+        clientId:
+          $ref: '#/components/schemas/KanameId'
+        action:
+          type: string
+          enum:
+          - CreateApplication
+          - CreateEnvironment
+          - ConfirmEnvironmentRegistration
+          - ReplaceSpec
+          - AssignController
+          - ReportAssignmentBarrier
+          - ReportStatus
+          - ReadDraftAsSupport
+          - CreateSecret
+          - UpdateSecret
+          - DeleteSecret
+          - CreateConfig
+          - UpdateConfig
+          - DeleteConfig
+        outcome:
+          type: string
+          enum:
+          - reserved
+          - confirmed
+          - already_confirmed
+          - saved
+          - already_current
+          - requested
+          - activated
+          - accepted
+          - accepted_history
+          - read
+          - created
+          - updated
+          - deleted
+        address:
+          $ref: '#/components/schemas/EnvironmentAddress'
+        revision:
+          $ref: '#/components/schemas/PositiveNumber'
+        assignmentGeneration:
+          $ref: '#/components/schemas/PositiveNumber'
+    ListAuditEventsResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - auditEvents
+      properties:
+        auditEvents:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditEvent'
+          minItems: 0
+          maxItems: 100
+        nextPageToken:
+          $ref: '#/components/schemas/OpaqueToken'
+          description: Присутствует только при наличии следующей разрешённой страницы.
+    ApplicationId:
+      type: string
+      pattern: ^iap-[0-9a-hjkmnp-tv-z]{17}$
+    EnvironmentId:
+      type: string
+      pattern: ^ien-[0-9a-hjkmnp-tv-z]{17}$
+    OperationId:
+      type: string
+      pattern: ^ior[0-9a-hjkmnp-tv-z]{17}$
+    CreateName:
+      oneOf:
+      - const: ''
+      - $ref: '#/components/schemas/Name'
+      description: Пустое или опущенное имя сервер вычисляет из закреплённого ID в точке записи.
+    StringValues:
+      type: object
+      additionalProperties: false
+      required:
+      - values
+      properties:
+        values:
+          type: array
+          items:
+            type: string
+            maxLength: 1024
+          minItems: 0
+          maxItems: 32
+    CommandValues:
+      allOf:
+      - $ref: '#/components/schemas/StringValues'
+      - properties:
+          values:
+            minItems: 1
+    TerminalOperation:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - createdAt
+      - modifiedAt
+      - done
+      - response
+      properties:
+        id:
+          $ref: '#/components/schemas/OperationId'
+        description:
+          type: string
+          maxLength: 256
+        createdAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        createdBy:
+          type: string
+          maxLength: 128
+        modifiedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        done:
+          const: true
+        principalType:
+          type: string
+          enum:
+          - ''
+          - user
+          - service_account
+          - system
+        principalId:
+          type: string
+          maxLength: 128
+        principalDisplayName:
+          const: ''
+        response:
+          type: object
+          required:
+          - '@type'
+      description: Успешная corelib.operation.Operation. Операция уже зафиксирована и завершена. Полей error и metadata
+        нет. Ответ содержит точный тип квитанции. Доступ к прежнему результату проверяет общий OperationService.
+    RegistrationReceiptOperation:
+      allOf:
+      - $ref: '#/components/schemas/TerminalOperation'
+      - properties:
+          response:
+            type: object
+            additionalProperties: false
+            required:
+            - '@type'
+            - committedAt
+            - address
+            - result
+            properties:
+              '@type':
+                const: type.googleapis.com/kacho.cloud.iori.v1.RegistrationReceipt
+              committedAt:
+                type: string
+                format: date-time
+                pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+              address:
+                oneOf:
+                - $ref: '#/components/schemas/ApplicationAddress'
+                - $ref: '#/components/schemas/EnvironmentAddress'
+              result:
+                type: string
+                enum:
+                - confirmed
+                - already_confirmed
+    ApplicationReservationReceiptOperation:
+      allOf:
+      - $ref: '#/components/schemas/TerminalOperation'
+      - properties:
+          response:
+            type: object
+            additionalProperties: false
+            required:
+            - '@type'
+            - committedAt
+            - application
+            - initialEnvironment
+            properties:
+              '@type':
+                const: type.googleapis.com/kacho.cloud.iori.v1.ApplicationReservationReceipt
+              committedAt:
+                type: string
+                format: date-time
+                pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+              application:
+                $ref: '#/components/schemas/ApplicationAddress'
+              initialEnvironment:
+                $ref: '#/components/schemas/EnvironmentAddress'
+    EnvironmentReservationReceiptOperation:
+      allOf:
+      - $ref: '#/components/schemas/TerminalOperation'
+      - properties:
+          response:
+            type: object
+            additionalProperties: false
+            required:
+            - '@type'
+            - committedAt
+            - environment
+            properties:
+              '@type':
+                const: type.googleapis.com/kacho.cloud.iori.v1.EnvironmentReservationReceipt
+              committedAt:
+                type: string
+                format: date-time
+                pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+              environment:
+                $ref: '#/components/schemas/EnvironmentAddress'
+    ReplaceSpecReceiptOperation:
+      allOf:
+      - $ref: '#/components/schemas/TerminalOperation'
+      - properties:
+          response:
+            type: object
+            additionalProperties: false
+            required:
+            - '@type'
+            - address
+            - committedAt
+            - revision
+            - result
+            properties:
+              '@type':
+                const: type.googleapis.com/kacho.cloud.iori.v1.ReplaceSpecReceipt
+              address:
+                $ref: '#/components/schemas/EnvironmentAddress'
+              committedAt:
+                type: string
+                format: date-time
+                pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+              revision:
+                $ref: '#/components/schemas/PositiveNumber'
+              result:
+                type: string
+                enum:
+                - saved
+                - already_current
+    AssignmentReceiptOperation:
+      allOf:
+      - $ref: '#/components/schemas/TerminalOperation'
+      - properties:
+          response:
+            type: object
+            additionalProperties: false
+            required:
+            - '@type'
+            - address
+            - committedAt
+            - generation
+            - result
+            properties:
+              '@type':
+                const: type.googleapis.com/kacho.cloud.iori.v1.AssignmentReceipt
+              address:
+                $ref: '#/components/schemas/EnvironmentAddress'
+              committedAt:
+                type: string
+                format: date-time
+                pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+              generation:
+                $ref: '#/components/schemas/PositiveNumber'
+              result:
+                type: string
+                const: requested
+    BarrierReceiptOperation:
+      allOf:
+      - $ref: '#/components/schemas/TerminalOperation'
+      - properties:
+          response:
+            type: object
+            additionalProperties: false
+            required:
+            - '@type'
+            - address
+            - committedAt
+            - assignmentGeneration
+            - result
+            properties:
+              '@type':
+                const: type.googleapis.com/kacho.cloud.iori.v1.BarrierReceipt
+              address:
+                $ref: '#/components/schemas/EnvironmentAddress'
+              committedAt:
+                type: string
+                format: date-time
+                pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+              assignmentGeneration:
+                $ref: '#/components/schemas/PositiveNumber'
+              result:
+                type: string
+                const: activated
+    StatusReceiptOperation:
+      allOf:
+      - $ref: '#/components/schemas/TerminalOperation'
+      - properties:
+          response:
+            type: object
+            additionalProperties: false
+            required:
+            - '@type'
+            - address
+            - committedAt
+            - assignmentGeneration
+            - specRevision
+            - sequence
+            - result
+            properties:
+              '@type':
+                const: type.googleapis.com/kacho.cloud.iori.v1.StatusReceipt
+              address:
+                $ref: '#/components/schemas/EnvironmentAddress'
+              committedAt:
+                type: string
+                format: date-time
+                pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+              assignmentGeneration:
+                $ref: '#/components/schemas/PositiveNumber'
+              specRevision:
+                $ref: '#/components/schemas/PositiveNumber'
+              sequence:
+                $ref: '#/components/schemas/PositiveNumber'
+              result:
+                type: string
+                enum:
+                - accepted
+                - accepted_history
+    ErrorInfo:
+      type: object
+      additionalProperties: false
+      required:
+      - '@type'
+      - reason
+      - domain
+      - metadata
+      properties:
+        '@type':
+          const: type.googleapis.com/google.rpc.ErrorInfo
+        reason:
+          type: string
+          enum:
+          - BAD_REQUEST
+          - INVALID_PRECONDITION
+          - INVALID_CURSOR
+          - INVALID_BODY
+          - SPEC_INVALID
+          - EVIDENCE_INVALID
+          - PROVISIONING_INCOMPLETE
+          - BARRIER_REQUIRED
+          - BARRIER_MISMATCH
+          - RUN_KEY_CONFLICT
+          - IMAGE_UNAVAILABLE_TO_TARGET
+          - REFERENCE_UNAVAILABLE_TO_TARGET
+          - OPERATION_TERMINAL
+          - FORBIDDEN_ACTION
+          - TARGET_NOT_FOUND
+          - REVISION_NOT_FOUND
+          - NAME_CONFLICT
+          - IDEMPOTENCY_CONFLICT
+          - SPEC_CONFLICT
+          - ASSIGNMENT_CONFLICT
+          - OBSERVATION_CONFLICT
+          - OBSERVATION_OUT_OF_ORDER
+          - PAYLOAD_TOO_LARGE
+          - UNSUPPORTED_MEDIA_TYPE
+          - RESOURCE_LIMIT
+          - RATE_LIMITED
+          - INTERNAL
+          - DEPENDENCY_UNAVAILABLE
+          - VAULT_VERSION_CONFLICT
+          - VAULT_ITEM_IN_USE
+        domain:
+          const: iori.kacho.cloud
+        metadata:
+          type: object
+          additionalProperties: false
+          required:
+          - nextAction
+          - retryable
+          properties:
+            nextAction:
+              type: string
+              enum:
+              - reauthenticate
+              - choose_context
+              - request_access
+              - complete_registration
+              - fix_input
+              - reread_target
+              - use_new_key
+              - retry_same_request
+              - contact_operator
+              - contact_dependency_owner
+            retryable:
+              type: string
+              enum:
+              - 'true'
+              - 'false'
+      allOf:
+      - if:
+          properties:
+            reason:
+              const: RESOURCE_LIMIT
+        then:
+          properties:
+            metadata:
+              properties:
+                retryable:
+                  const: 'false'
+    BadRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - '@type'
+      - fieldViolations
+      properties:
+        '@type':
+          const: type.googleapis.com/google.rpc.BadRequest
+        fieldViolations:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required:
+            - field
+            - description
+            - reason
+            properties:
+              field:
+                type: string
+                maxLength: 256
+                pattern: ^(?:/[^\r\n]*)?$
+                description: JSON Pointer в теле запроса.
+              description:
+                type: string
+                maxLength: 512
+              reason:
+                type: string
+                enum:
+                - REQUIRED
+                - FORMAT
+                - LIMIT
+                - DUPLICATE
+                - UNKNOWN
+                - UNSUPPORTED
+                - INCOMPATIBLE
+                - NOT_AVAILABLE
+          minItems: 1
+          maxItems: 16
+    GoogleRpcStatus:
+      type: object
+      additionalProperties: false
+      required:
+      - code
+      - message
+      - details
+      properties:
+        code:
+          type: integer
+          enum:
+          - 3
+          - 5
+          - 6
+          - 7
+          - 8
+          - 9
+          - 10
+          - 13
+          - 14
+          - 16
+        message:
+          type: string
+          maxLength: 512
+        details:
+          type: array
+          minItems: 1
+          maxItems: 2
+          items:
+            oneOf:
+            - $ref: '#/components/schemas/ErrorInfo'
+            - $ref: '#/components/schemas/BadRequest'
+          contains:
+            $ref: '#/components/schemas/ErrorInfo'
+          minContains: 1
+          maxContains: 1
+    Status400:
+      allOf:
+      - $ref: '#/components/schemas/GoogleRpcStatus'
+      - oneOf:
+        - properties:
+            code:
+              const: 3
+            details:
+              contains:
+                allOf:
+                - $ref: '#/components/schemas/ErrorInfo'
+                - properties:
+                    reason:
+                      type: string
+                      enum:
+                      - BAD_REQUEST
+                      - INVALID_PRECONDITION
+                      - INVALID_CURSOR
+                      - INVALID_BODY
+                      - SPEC_INVALID
+                      - EVIDENCE_INVALID
+        - properties:
+            code:
+              const: 9
+            details:
+              contains:
+                allOf:
+                - $ref: '#/components/schemas/ErrorInfo'
+                - properties:
+                    reason:
+                      type: string
+                      enum:
+                      - PROVISIONING_INCOMPLETE
+                      - BARRIER_REQUIRED
+                      - BARRIER_MISMATCH
+                      - RUN_KEY_CONFLICT
+                      - IMAGE_UNAVAILABLE_TO_TARGET
+                      - REFERENCE_UNAVAILABLE_TO_TARGET
+                      - OPERATION_TERMINAL
+                      - VAULT_ITEM_IN_USE
+    Status401:
+      oneOf:
+      - $ref: '#/components/schemas/AuthenticationRefusal'
+      - $ref: '#/components/schemas/AuthenticationStepUp'
+    Status403:
+      allOf:
+      - $ref: '#/components/schemas/GoogleRpcStatus'
+      - oneOf:
+        - properties:
+            code:
+              const: 7
+            details:
+              contains:
+                allOf:
+                - $ref: '#/components/schemas/ErrorInfo'
+                - properties:
+                    reason:
+                      type: string
+                      enum:
+                      - FORBIDDEN_ACTION
+    Status404:
+      allOf:
+      - $ref: '#/components/schemas/GoogleRpcStatus'
+      - oneOf:
+        - properties:
+            code:
+              const: 5
+            details:
+              contains:
+                allOf:
+                - $ref: '#/components/schemas/ErrorInfo'
+                - properties:
+                    reason:
+                      type: string
+                      enum:
+                      - TARGET_NOT_FOUND
+                      - REVISION_NOT_FOUND
+    Status409:
+      allOf:
+      - $ref: '#/components/schemas/GoogleRpcStatus'
+      - oneOf:
+        - properties:
+            code:
+              const: 6
+            details:
+              contains:
+                allOf:
+                - $ref: '#/components/schemas/ErrorInfo'
+                - properties:
+                    reason:
+                      type: string
+                      enum:
+                      - NAME_CONFLICT
+        - properties:
+            code:
+              const: 10
+            details:
+              contains:
+                allOf:
+                - $ref: '#/components/schemas/ErrorInfo'
+                - properties:
+                    reason:
+                      type: string
+                      enum:
+                      - IDEMPOTENCY_CONFLICT
+                      - SPEC_CONFLICT
+                      - ASSIGNMENT_CONFLICT
+                      - OBSERVATION_CONFLICT
+                      - OBSERVATION_OUT_OF_ORDER
+                      - VAULT_VERSION_CONFLICT
+    Status413:
+      allOf:
+      - $ref: '#/components/schemas/GoogleRpcStatus'
+      - oneOf:
+        - properties:
+            code:
+              const: 3
+            details:
+              contains:
+                allOf:
+                - $ref: '#/components/schemas/ErrorInfo'
+                - properties:
+                    reason:
+                      type: string
+                      enum:
+                      - PAYLOAD_TOO_LARGE
+    Status415:
+      allOf:
+      - $ref: '#/components/schemas/GoogleRpcStatus'
+      - oneOf:
+        - properties:
+            code:
+              const: 3
+            details:
+              contains:
+                allOf:
+                - $ref: '#/components/schemas/ErrorInfo'
+                - properties:
+                    reason:
+                      type: string
+                      enum:
+                      - UNSUPPORTED_MEDIA_TYPE
+    Status429:
+      allOf:
+      - $ref: '#/components/schemas/GoogleRpcStatus'
+      - oneOf:
+        - properties:
+            code:
+              const: 8
+            details:
+              contains:
+                allOf:
+                - $ref: '#/components/schemas/ErrorInfo'
+                - properties:
+                    reason:
+                      type: string
+                      enum:
+                      - RESOURCE_LIMIT
+                      - RATE_LIMITED
+    Status500:
+      allOf:
+      - $ref: '#/components/schemas/GoogleRpcStatus'
+      - oneOf:
+        - properties:
+            code:
+              const: 13
+            details:
+              contains:
+                allOf:
+                - $ref: '#/components/schemas/ErrorInfo'
+                - properties:
+                    reason:
+                      type: string
+                      enum:
+                      - INTERNAL
+    Status503:
+      allOf:
+      - $ref: '#/components/schemas/GoogleRpcStatus'
+      - oneOf:
+        - properties:
+            code:
+              const: 14
+            details:
+              contains:
+                allOf:
+                - $ref: '#/components/schemas/ErrorInfo'
+                - properties:
+                    reason:
+                      type: string
+                      enum:
+                      - DEPENDENCY_UNAVAILABLE
+    AuthenticationRefusal:
+      type: object
+      required:
+      - code
+      - message
+      - details
+      additionalProperties: false
+      properties:
+        code:
+          const: 16
+        message:
+          const: authentication failed
+        details:
+          type: array
+          minItems: 1
+          maxItems: 1
+          items:
+            type: object
+            required:
+            - '@type'
+            - reason
+            - domain
+            additionalProperties: false
+            properties:
+              '@type':
+                const: type.googleapis.com/google.rpc.ErrorInfo
+              reason:
+                const: AUTHN_REQUIRED
+              domain:
+                const: iori.kacho.cloud
+    AuthenticationStepUp:
+      type: object
+      required:
+      - code
+      - message
+      - details
+      additionalProperties: false
+      properties:
+        code:
+          const: 16
+        message:
+          const: authentication level is insufficient
+        details:
+          type: array
+          maxItems: 0
+    SecretId:
+      type: string
+      pattern: ^ise-[0-9a-hjkmnp-tv-z]{17}$
+    ConfigId:
+      type: string
+      pattern: ^icf-[0-9a-hjkmnp-tv-z]{17}$
+    SecretVersionRef:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - version
+      properties:
+        id:
+          $ref: '#/components/schemas/SecretId'
+        version:
+          $ref: '#/components/schemas/PositiveNumber'
+    ConfigVersionRef:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - version
+      properties:
+        id:
+          $ref: '#/components/schemas/ConfigId'
+        version:
+          $ref: '#/components/schemas/PositiveNumber'
+    VaultItemKey:
+      type: string
+      pattern: ^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$
+      not:
+        pattern: ^__iori_
+      description: Имя пользовательского ключа. Префикс __iori_ зарезервирован для служебных маркеров.
+    VaultItemValues:
+      type: object
+      minProperties: 1
+      propertyNames:
+        $ref: '#/components/schemas/VaultItemKey'
+      additionalProperties:
+        type: string
+      description: Полный непустой документ значений Vault. Для привязки имя ключа указывается отдельно.
+        Карта исключена из аудита, логов и квитанций.
+    CreateVaultItemRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - environmentId
+      - values
+      properties:
+        environmentId:
+          $ref: '#/components/schemas/EnvironmentId'
+        name:
+          $ref: '#/components/schemas/CreateName'
+        values:
+          $ref: '#/components/schemas/VaultItemValues'
+          writeOnly: true
+          x-sensitive: true
+    UpdateVaultItemInput:
+      type: object
+      additionalProperties: false
+      required:
+      - expectedVersion
+      - values
+      properties:
+        expectedVersion:
+          $ref: '#/components/schemas/PositiveNumber'
+        values:
+          $ref: '#/components/schemas/VaultItemValues'
+          writeOnly: true
+          x-sensitive: true
+      description: Условная запись новой неизменяемой версии. values заменяет документ целиком. Пропущенные ключи
+        отсутствуют в новой версии.
+    VaultItemMetadata:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - kind
+      - address
+      - name
+      - version
+      - registration
+      - createdAt
+      - updatedAt
+      - keys
+      properties:
+        id:
+          oneOf:
+          - $ref: '#/components/schemas/SecretId'
+          - $ref: '#/components/schemas/ConfigId'
+        kind:
+          type: string
+          enum:
+          - secret
+          - config
+        address:
+          $ref: '#/components/schemas/EnvironmentAddress'
+        name:
+          $ref: '#/components/schemas/Name'
+        version:
+          $ref: '#/components/schemas/PositiveNumber'
+        registration:
+          type: string
+          enum:
+          - pending
+          - registered
+        createdAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        updatedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        deletedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        keys:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/VaultItemKey'
+          description: Отсортированные имена ключей текущей версии.
+      description: Метаданные объекта. Значения и физический путь находятся у Vault. pending виден только разрешённому
+        создателю или поддержке.
+      allOf:
+      - if:
+          properties:
+            kind:
+              const: secret
+        then:
+          properties:
+            id:
+              $ref: '#/components/schemas/SecretId'
+      - if:
+          properties:
+            kind:
+              const: config
+        then:
+          properties:
+            id:
+              $ref: '#/components/schemas/ConfigId'
+    SecretMetadata:
+      allOf:
+      - $ref: '#/components/schemas/VaultItemMetadata'
+      - properties:
+          kind:
+            const: secret
+        not:
+          required:
+          - deletedAt
+    ListSecretsResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - secrets
+      properties:
+        secrets:
+          type: array
+          items:
+            $ref: '#/components/schemas/SecretMetadata'
+          minItems: 0
+          maxItems: 100
+        nextPageToken:
+          $ref: '#/components/schemas/OpaqueToken'
+          description: Присутствует только при наличии следующей разрешённой страницы.
+    ConfigMetadata:
+      allOf:
+      - $ref: '#/components/schemas/VaultItemMetadata'
+      - properties:
+          kind:
+            const: config
+        not:
+          required:
+          - deletedAt
+    ListConfigsResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - configs
+      properties:
+        configs:
+          type: array
+          items:
+            $ref: '#/components/schemas/ConfigMetadata'
+          minItems: 0
+          maxItems: 100
+        nextPageToken:
+          $ref: '#/components/schemas/OpaqueToken'
+          description: Присутствует только при наличии следующей разрешённой страницы.
+    ReadSecretValueInput:
+      type: object
+      additionalProperties: false
+      required:
+      - version
+      properties:
+        version:
+          $ref: '#/components/schemas/PositiveNumber'
+          description: Точная версия секрета в канонической десятичной строке ProtoJSON.
+    ReadSecretValueResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - secret
+      - values
+      properties:
+        secret:
+          allOf:
+          - $ref: '#/components/schemas/SecretMetadata'
+          - properties:
+              registration:
+                const: registered
+          description: Метаданные прочитанной версии. version совпадает с версией запроса.
+        values:
+          $ref: '#/components/schemas/VaultItemValues'
+          readOnly: true
+          x-sensitive: true
+    GetConfigResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - config
+      properties:
+        config:
+          $ref: '#/components/schemas/ConfigMetadata'
+        values:
+          $ref: '#/components/schemas/VaultItemValues'
+          readOnly: true
+          x-sensitive: true
+      description: По умолчанию только метаданные. values присутствует только при includeValues=true, зарегистрированном
+        объекте и отдельном readConfigValues. При отказе проверки значений ответ закрыт целиком.
+      allOf:
+      - if:
+          required:
+          - values
+        then:
+          properties:
+            config:
+              properties:
+                registration:
+                  const: registered
+    VaultItemMutationReceipt:
+      type: object
+      additionalProperties: false
+      required:
+      - item
+      - result
+      - committedAt
+      properties:
+        item:
+          $ref: '#/components/schemas/VaultItemMetadata'
+        result:
+          type: string
+          enum:
+          - created
+          - updated
+          - deleted
+        committedAt:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+      description: Успешная квитанция с именами ключей и метаданными. Значения и путь Vault в неё не входят.
+        При удалении содержит последнюю зафиксированную версию и deletedAt.
+      allOf:
+      - if:
+          properties:
+            result:
+              const: deleted
+        then:
+          properties:
+            item:
+              required:
+              - deletedAt
+        else:
+          properties:
+            item:
+              not:
+                required:
+                - deletedAt
+    VaultItemMutationReceiptOperation:
+      allOf:
+      - $ref: '#/components/schemas/TerminalOperation'
+      - properties:
+          response:
+            type: object
+            additionalProperties: false
+            required:
+            - '@type'
+            - item
+            - result
+            - committedAt
+            properties:
+              '@type':
+                const: type.googleapis.com/kacho.cloud.iori.v1.VaultItemMutationReceipt
+              item:
+                $ref: '#/components/schemas/VaultItemMetadata'
+              result:
+                type: string
+                enum:
+                - created
+                - updated
+                - deleted
+              committedAt:
+                type: string
+                format: date-time
+                pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+            description: Успешная квитанция с именами ключей и метаданными. Значения и путь Vault в неё не входят.
+              При удалении содержит последнюю зафиксированную версию и deletedAt.
+            allOf:
+            - if:
+                properties:
+                  result:
+                    const: deleted
+              then:
+                properties:
+                  item:
+                    required:
+                    - deletedAt
+              else:
+                properties:
+                  item:
+                    not:
+                      required:
+                      - deletedAt
+x-shared-operation-service:
+  service: corelib.operation.OperationService
+  descriptor: corelib/operation/operation_service.proto
+  transport: Самостоятельный Iori HTTP/JSON и отдельный приватный gRPC
+  idPrefix: ior
+  publicBasePath: /
+  public:
+  - method: GET
+    path: /operations/{operation_id}
+    rpc: Get
+    result: corelib.operation.Operation
+    errors:
+      '401': {$ref: '#/components/responses/Status401'}
+      '404': {$ref: '#/components/responses/Status404', reason: TARGET_NOT_FOUND}
+      '503': {$ref: '#/components/responses/Status503', reason: DEPENDENCY_UNAVAILABLE}
+  - method: POST
+    path: /operations/{operation_id}:cancel
+    rpc: Cancel
+    errors:
+      '400': {$ref: '#/components/responses/Status400', reason: OPERATION_TERMINAL}
+      '401': {$ref: '#/components/responses/Status401'}
+      '404': {$ref: '#/components/responses/Status404', reason: TARGET_NOT_FOUND}
+      '503': {$ref: '#/components/responses/Status503', reason: DEPENDENCY_UNAVAILABLE}
+  outcomes:
+    OPERATION_TERMINAL:
+      grpcCode: 9
+      message: operation is already complete
+      metadata: {nextAction: reread_target, retryable: 'false'}
+    TARGET_NOT_FOUND:
+      grpcCode: 5
+      message: target not found
+      metadata: {nextAction: choose_context, retryable: 'false'}
+  privateRpc:
+  - Get
+  - Cancel
+  scope: Владелец, каноническая цель исходного действия и актуальный допуск. Доступ с той же поверхности, которая приняла
+    операцию.

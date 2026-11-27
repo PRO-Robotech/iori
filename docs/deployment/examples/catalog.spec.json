@@ -1,0 +1,30 @@
+{
+  "schemaVersion": "1",
+  "components": [
+    {
+      "componentId": "catalog",
+      "kind": "web",
+      "image": "registry.example.com/shop/catalog@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "replicas": 1,
+      "containerPort": 8080,
+      "readinessProbe": {
+        "port": 8080,
+        "path": "/healthz"
+      },
+      "bindings": [
+        {
+          "kind": "config",
+          "envName": "LOG_LEVEL",
+          "ref": {"id": "icf-0123456789abcdefg", "version": "1"},
+          "key": "LOG_LEVEL"
+        },
+        {
+          "kind": "secret",
+          "envName": "CATALOG_API_KEY",
+          "ref": {"id": "ise-0123456789abcdefg", "version": "1"},
+          "key": "CATALOG_API_KEY"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,569 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package kacho.cloud.iori.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1;ioriv1";
+
+// Скалярные ограничения, закрытые JSON-формы и зависимые условия определены
+// в docs/product/production/openapi-v1.yaml и api-contract.md. Номера полей
+// и присутствие сообщений задают машинный контракт Proto.
+
+message ApplicationAddress {
+  string account_id = 1;
+  // Родитель приложения в Kaname.
+  string project_id = 2;
+  string application_id = 3;
+}
+
+message EnvironmentAddress {
+  string account_id = 1;
+  string project_id = 2;
+  string application_id = 3;
+  string environment_id = 4;
+}
+
+// Постоянный ID приложения имеет префикс iap- и 17 строчных символов Crockford.
+message Application {
+  string id = 1;
+  string account_id = 2;
+  string project_id = 3;
+  string name = 4;
+  // pending, confirmed.
+  string registration = 5;
+  google.protobuf.Timestamp created_at = 6;
+}
+
+// Постоянный ID окружения имеет префикс ien- и 17 строчных символов Crockford.
+message Environment {
+  string id = 1;
+  string account_id = 2;
+  string project_id = 3;
+  string application_id = 4;
+  string name = 5;
+  // pending, confirmed.
+  string registration = 6;
+  google.protobuf.Timestamp created_at = 7;
+}
+
+// Черновик содержит только метаданные. Для подтверждённой цели база и spec читаются из одного снимка.
+message EnvironmentView {
+  Environment environment = 1;
+  // absent, present.
+  optional string spec_state = 2;
+  optional string write_precondition = 3;
+  SpecSnapshot current = 4;
+}
+
+message ListApplicationsResponse {
+  repeated Application applications = 1;
+  optional string next_page_token = 2;
+}
+
+message ListEnvironmentsResponse {
+  repeated Environment environments = 1;
+  optional string next_page_token = 2;
+}
+
+message CreateApplicationRequest {
+  string project_id = 1;
+  optional string name = 2;
+  optional string initial_environment_name = 3;
+}
+
+message CreateEnvironmentRequest {
+  string application_id = 1;
+  optional string name = 2;
+}
+
+// Компактное свидетельство сверяется с канонической целью и живой регистрацией Kaname.
+message ConfirmRegistrationInput {
+  string catalog_revision = 1;
+  string registration_proof = 2;
+}
+
+message ApplicationReservationReceipt {
+  google.protobuf.Timestamp committed_at = 1;
+  ApplicationAddress application = 2;
+  EnvironmentAddress initial_environment = 3;
+}
+
+message EnvironmentReservationReceipt {
+  google.protobuf.Timestamp committed_at = 1;
+  EnvironmentAddress environment = 2;
+}
+
+message RegistrationReceipt {
+  google.protobuf.Timestamp committed_at = 1;
+  RegistrationAddress address = 2;
+  // confirmed, already_confirmed.
+  string result = 3;
+}
+
+message Probe {
+  int32 port = 1;
+  string path = 2;
+  optional int32 period_seconds = 3;
+  optional int32 timeout_seconds = 4;
+  optional int32 failure_threshold = 5;
+}
+
+message ExternalRef {
+  string id = 1;
+  string version = 2;
+}
+
+message EnvBinding {
+  // secret, config, database. secret и config используют ID Iori и точную версию Vault.
+  string kind = 1;
+  string env_name = 2;
+  ExternalRef ref = 3;
+  string key = 4;
+}
+
+// Полная нормализованная декларация окружения. Допустимость полей зависит от kind компонента.
+message ApplicationSpec {
+  string schema_version = 1;
+  repeated ComponentSpec components = 2;
+}
+
+message ReplaceSpecInput {
+  string write_precondition = 1;
+  ApplicationSpec spec = 2;
+}
+
+message ValidateSpecReply {
+  optional bool valid = 1;
+  int64 normalization_version = 2;
+  ApplicationSpec spec = 3;
+}
+
+message ReplaceSpecReceipt {
+  EnvironmentAddress address = 1;
+  google.protobuf.Timestamp committed_at = 2;
+  int64 revision = 3;
+  // saved, already_current.
+  string result = 4;
+}
+
+message SpecRevisionSummary {
+  int64 revision = 1;
+  google.protobuf.Timestamp created_at = 2;
+  string spec_digest = 3;
+}
+
+message ListSpecRevisionsResponse {
+  repeated SpecRevisionSummary spec_revisions = 1;
+  optional string next_page_token = 2;
+}
+
+message ComponentFingerprint {
+  string component_id = 1;
+  string fingerprint = 2;
+}
+
+message SpecSnapshot {
+  int64 revision = 1;
+  google.protobuf.Timestamp created_at = 2;
+  string spec_digest = 3;
+  int64 normalization_version = 4;
+  ApplicationSpec spec = 5;
+  repeated ComponentFingerprint component_fingerprints = 6;
+}
+
+message AssignmentInput {
+  string controller_subject_id = 1;
+  optional int64 expected_generation = 2;
+}
+
+message AssignmentEntry {
+  int64 generation = 1;
+  string controller_subject_id = 2;
+  google.protobuf.Timestamp requested_at = 3;
+  google.protobuf.Timestamp activated_at = 4;
+}
+
+message AssignmentReceipt {
+  EnvironmentAddress address = 1;
+  google.protobuf.Timestamp committed_at = 2;
+  int64 generation = 3;
+  string result = 4;
+}
+
+message AssignmentView {
+  EnvironmentAddress address = 1;
+  // not_requested, pending_barrier, active.
+  string state = 2;
+  optional int64 last_generation = 3;
+  AssignmentEntry pending = 4;
+  AssignmentEntry active = 5;
+  // usable, outdated.
+  optional string plan_state = 6;
+  optional string protected_targets_digest = 7;
+}
+
+message ControllerTargetSummary {
+  EnvironmentAddress address = 1;
+  int64 generation = 2;
+  // pending_barrier, active.
+  string mode = 3;
+  optional int64 revision = 4;
+}
+
+message ListTargetsResponse {
+  repeated ControllerTargetSummary targets = 1;
+  optional string next_page_token = 2;
+}
+
+message FenceTarget {
+  // workloads, routes, jobs.
+  string kind = 1;
+  string target_id = 2;
+}
+
+message RouteRetirement {
+  ExternalRef ref = 1;
+  int64 removed_at_revision = 2;
+}
+
+message ControllerTarget {
+  ControllerTargetSummary target = 1;
+  // usable, outdated.
+  string plan_state = 2;
+  repeated RouteRetirement route_retirements = 3;
+  repeated FenceTarget protected_targets = 4;
+  string protected_targets_digest = 5;
+  SpecSnapshot current = 6;
+}
+
+message FenceProof {
+  FenceTarget target = 1;
+  // fenced_at_owner, previous_writer_stopped.
+  string mechanism = 2;
+  string evidence_ref = 3;
+  string attestation = 4;
+}
+
+message BarrierRequest {
+  int64 assignment_generation = 1;
+  optional int64 desired_revision = 2;
+  string protected_targets_digest = 3;
+  google.protobuf.Timestamp observed_at = 4;
+  repeated FenceProof proofs = 5;
+}
+
+message BarrierReceipt {
+  EnvironmentAddress address = 1;
+  google.protobuf.Timestamp committed_at = 2;
+  int64 assignment_generation = 3;
+  string result = 4;
+}
+
+message InstanceEvidence {
+  string instance_id = 1;
+  int64 revision = 2;
+  string image_digest = 3;
+  string runtime_image_digest = 4;
+  string applied_fingerprint = 5;
+}
+
+message RouteEvidence {
+  ExternalRef ref = 1;
+  string endpoint = 2;
+  string destination_snapshot_id = 3;
+  repeated InstanceEvidence active_destinations = 4;
+  optional int32 probe_http_status = 5;
+  optional int64 probe_verified_revision = 6;
+}
+
+message DiagnosticBinding {
+  // route, secret, config, database.
+  string kind = 1;
+  string slot = 2;
+}
+
+message Diagnostic {
+  // IMAGE_UNAVAILABLE, BINDING_NOT_AVAILABLE, BINDING_VERSION_MISMATCH, SCHEDULING_BLOCKED, PROBE_FAILED, INSUFFICIENT_READY_INSTANCES, MIXED_TRAFFIC, ROUTE_UNVERIFIED, APPLIED_CONFIG_MISMATCH, UNVERIFIED_FENCE, JOB_FAILED, JOB_OUTCOME_UNKNOWN, ROUTE_RETIREMENT_PENDING, CONTROLLER_FAILURE, CAUSE_UNKNOWN.
+  string code = 1;
+  optional string component_id = 2;
+  // resolve_artifact, resolve_binding, apply, verify_instances, verify_route, verify_job, reconcile.
+  string stage = 3;
+  // registry, binding_provider, controller, kubernetes, route_provider, job_ledger.
+  string source = 4;
+  DiagnosticBinding binding = 5;
+  // fix_spec, contact_platform_operator, contact_registry_owner, contact_binding_owner, investigate_job_outcome, wait_for_reconciliation.
+  string next_action = 6;
+}
+
+message PreviousJobResult {
+  int64 source_revision = 1;
+  string run_key = 2;
+  string run_definition_digest = 3;
+  // succeeded, failed.
+  string state = 4;
+  google.protobuf.Timestamp completed_at = 5;
+  string image_digest = 6;
+  string runtime_image_digest = 7;
+  string execution_evidence_ref = 8;
+}
+
+// Полный снимок снятого маршрута. Ноль с текущим ограждением может погасить требование.
+message RouteRetirementObservation {
+  ExternalRef ref = 1;
+  int64 removed_at_revision = 2;
+  // Отсутствие доказательства не подтверждает снятие маршрута.
+  optional int64 installed_fence_revision = 3;
+  optional int32 active_destinations_for_environment = 4;
+  repeated int64 serving_revisions = 5;
+  optional int32 unattributed_destination_count = 6;
+  string destination_snapshot_id = 7;
+}
+
+message StatusReport {
+  int64 assignment_generation = 1;
+  int64 spec_revision = 2;
+  int64 sequence = 3;
+  google.protobuf.Timestamp observed_at = 4;
+  repeated ComponentObservation components = 5;
+  repeated Diagnostic diagnostics = 6;
+  repeated RouteRetirementObservation route_retirements = 7;
+}
+
+message StatusReceipt {
+  EnvironmentAddress address = 1;
+  google.protobuf.Timestamp committed_at = 2;
+  int64 assignment_generation = 3;
+  int64 spec_revision = 4;
+  int64 sequence = 5;
+  // accepted, accepted_history.
+  string result = 6;
+}
+
+message UserObservation {
+  int64 assignment_generation = 1;
+  // ID принятой операции отделён от UUID корреляции отдельных попыток.
+  string report_operation_id = 2;
+  string report_request_id = 3;
+  google.protobuf.Timestamp observed_at = 4;
+  google.protobuf.Timestamp received_at = 5;
+  int64 spec_revision = 6;
+  repeated string ready_components = 7;
+  repeated ComponentStatus components = 8;
+}
+
+message RouteStatus {
+  // unverified, previous_revision, mixed, current.
+  string state = 1;
+  repeated int64 serving_revisions = 2;
+}
+
+message ObservedImage {
+  string image_digest = 1;
+  string runtime_image_digest = 2;
+}
+
+message ComponentStatus {
+  string component_id = 1;
+  // web, worker, job.
+  string kind = 2;
+  // pending, ready, retrying, failed, running, succeeded, unknown.
+  string state = 3;
+  optional int32 requested_replicas = 4;
+  optional int32 matching_ready_replicas = 5;
+  string expected_image_digest = 6;
+  repeated ObservedImage observed_images = 7;
+  RouteStatus route = 8;
+  optional string verified_endpoint = 9;
+  optional string run_key = 10;
+  google.protobuf.Timestamp job_completed_at = 11;
+  optional string previous_job_run_key = 12;
+}
+
+// Независимый полный факт для точной версии маршрута в действующем назначении.
+message RouteServingObservation {
+  ExternalRef ref = 1;
+  int64 reported_revision = 2;
+  int64 assignment_generation = 3;
+  int64 sequence = 4;
+  google.protobuf.Timestamp observed_at = 5;
+  google.protobuf.Timestamp received_at = 6;
+  // ID принятой операции отделён от UUID корреляции отдельных попыток.
+  string report_operation_id = 7;
+  string report_request_id = 8;
+  optional int32 active_destination_count = 9;
+  optional int32 unattributed_destination_count = 10;
+  repeated int64 serving_revisions = 11;
+  optional bool fresh = 12;
+}
+
+message RecordedFailure {
+  string result = 1;
+  // ID принятой операции отделён от UUID корреляции отдельных попыток.
+  string report_operation_id = 2;
+  int64 assignment_generation = 3;
+  google.protobuf.Timestamp observed_at = 4;
+}
+
+// Серверная проекция для одной ревизии. Готовность требует одного полного актуального отчёта.
+message RevisionStatus {
+  EnvironmentAddress address = 1;
+  optional int64 revision = 2;
+  optional int64 desired_revision = 3;
+  optional int64 current_assignment_generation = 4;
+  google.protobuf.Timestamp evaluated_at = 5;
+  // spec_absent, unassigned, handoff, fence_plan_changed, waiting_first_report, first_report_overdue, reconciling, partial, ready, stale, needs_intervention, superseded.
+  string state = 6;
+  // wait, ready, attempt_failed, superseded.
+  string result = 7;
+  // wait, contact_platform_operator, fix_spec, contact_dependency_owner, inspect_desired_revision, none.
+  string next_action = 8;
+  repeated Diagnostic diagnostics = 9;
+  optional int32 pending_route_retirements = 10;
+  RecordedFailure recorded_outcome = 11;
+  google.protobuf.Timestamp assignment_requested_at = 12;
+  google.protobuf.Timestamp first_observation_started_at = 13;
+  google.protobuf.Timestamp first_observation_due_at = 14;
+  google.protobuf.Timestamp fresh_until = 15;
+  UserObservation last_observation = 16;
+  UserObservation contradicting_observation = 17;
+  repeated RouteServingObservation latest_serving_observations = 18;
+  UserObservation last_verified = 19;
+}
+
+message AuditEvent {
+  string event_id = 1;
+  // ID принятой операции отделён от UUID корреляции отдельных попыток.
+  string operation_id = 2;
+  string request_id = 3;
+  google.protobuf.Timestamp event_at = 4;
+  string subject_id = 5;
+  string client_id = 6;
+  // CreateApplication, CreateEnvironment, ConfirmEnvironmentRegistration, ReplaceSpec, AssignController,
+  // ReportAssignmentBarrier, ReportStatus, ReadDraftAsSupport, CreateSecret, UpdateSecret, DeleteSecret,
+  // CreateConfig, UpdateConfig, DeleteConfig.
+  string action = 7;
+  // reserved, confirmed, already_confirmed, saved, already_current, requested, activated,
+  // accepted, accepted_history, read, created, updated, deleted.
+  string outcome = 8;
+  EnvironmentAddress address = 9;
+  optional int64 revision = 10;
+  optional int64 assignment_generation = 11;
+}
+
+message ListAuditEventsResponse {
+  repeated AuditEvent audit_events = 1;
+  optional string next_page_token = 2;
+}
+
+// Присутствие сообщения сохраняет различие между значением образа и явно пустым списком.
+message StringValues {
+  repeated string values = 1;
+}
+
+// Плоская форма компонента. Допустимые сочетания полей для web, worker и job проверяет Iori.
+message ComponentSpec {
+  reserved 5;
+  reserved "parameters";
+
+  string component_id = 1;
+  string image = 2;
+  // При отсутствии используется значение образа.
+  StringValues command = 3;
+  // При отсутствии используется значение образа.
+  StringValues args = 4;
+  repeated EnvBinding bindings = 6;
+  string kind = 7;
+  optional int32 replicas = 8;
+  optional int32 container_port = 9;
+  Probe readiness_probe = 10;
+  ExternalRef route = 11;
+  optional string run_key = 12;
+}
+
+// Плоская форма компонента отчёта. Допустимые поля и свидетельства зависят от kind и state.
+message ComponentObservation {
+  string component_id = 1;
+  string kind = 2;
+  // web/worker: pending, ready, retrying, failed. job: pending, running, succeeded, failed, unknown.
+  string state = 3;
+  repeated InstanceEvidence ready_instances = 4;
+  RouteEvidence route = 5;
+  optional string run_key = 6;
+  optional string run_definition_digest = 7;
+  google.protobuf.Timestamp completed_at = 8;
+  optional string image_digest = 9;
+  optional string runtime_image_digest = 10;
+  optional string execution_evidence_ref = 11;
+  PreviousJobResult previous_result = 12;
+}
+
+message RegistrationAddress {
+  string account_id = 1;
+  string project_id = 2;
+  string application_id = 3;
+  optional string environment_id = 4;
+}
+
+// Метаданные версионированного объекта. Значения хранятся в Vault.
+message VaultItemMetadata {
+  // ise- или icf- и 17 строчных символов Crockford.
+  string id = 1;
+  // secret, config.
+  string kind = 2;
+  EnvironmentAddress address = 3;
+  string name = 4;
+  int64 version = 5;
+  // pending, registered.
+  string registration = 6;
+  google.protobuf.Timestamp created_at = 7;
+  google.protobuf.Timestamp updated_at = 8;
+  // Только результат удаления.
+  google.protobuf.Timestamp deleted_at = 9;
+  // Имена пользовательских ключей в устойчивом порядке. Значения остаются в Vault.
+  repeated string keys = 10;
+}
+
+message ListSecretsResponse {
+  repeated VaultItemMetadata secrets = 1;
+  optional string next_page_token = 2;
+}
+
+message ListConfigsResponse {
+  repeated VaultItemMetadata configs = 1;
+  optional string next_page_token = 2;
+}
+
+message ReadSecretValueInput {
+  // Положительная точная версия. Отсутствие не выбирает текущую версию.
+  int64 version = 1;
+}
+
+message ReadSecretValueResponse {
+  // Метаданные именно прочитанной версии.
+  VaultItemMetadata secret = 1;
+  // Значения исключены из журналов, аудита, квитанций и общих проекций.
+  map<string, string> values = 2;
+}
+
+message GetConfigResponse {
+  VaultItemMetadata config = 1;
+  // Непустой документ выдаётся только при include_values и отдельном readConfigValues.
+  map<string, string> values = 2;
+}
+
+message UpdateVaultItemInput {
+  int64 expected_version = 1;
+  // Непустой документ полностью заменяет значения. Поле исключено из журналов и аудита.
+  map<string, string> values = 2;
+}
+
+message VaultItemMutationReceipt {
+  VaultItemMetadata item = 1;
+  // created, updated, deleted.
+  string result = 2;
+  google.protobuf.Timestamp committed_at = 3;
+}
