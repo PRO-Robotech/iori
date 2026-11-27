@@ -181,8 +181,15 @@ func TestKanameServiceAccountRequiresExactClientBinding(t *testing.T) {
 	}
 	authority.serviceAccountClients["sack1"] = "sva1"
 	actor, jti, err := authority.candidate(jwt)
-	if err != nil || jti != "" || actor.SubjectID != "service_account:sva1" || actor.ClientID != "sack1" || actor.Level != 0 {
+	if err != nil || jti != "" || actor.SubjectID != "service_account:sva1" || actor.ClientID != "sack1" || actor.AccountID != "acc1" || actor.Level != 0 {
 		t.Fatalf("service account profile = %+v, JTI %q, error %v", actor, jti, err)
+	}
+	for _, account := range []string{"", "acc2", " account"} {
+		claims := serviceAccountClaims()
+		claims["kaname_active_account"] = account
+		if _, _, err := authority.candidate(testJWT(t, claims)); !errors.Is(err, ErrUnauthenticated) {
+			t.Fatalf("mismatched service account scope accepted: %v", err)
+		}
 	}
 }
 
@@ -353,6 +360,8 @@ func serviceAccountClaims() map[string]any {
 	claims["kaname_principal_id"] = "sva1"
 	claims["kaname_sa_key_id"] = "sack1"
 	claims["kaname_external_id"] = "sack1"
+	claims["kaname_account_id"] = "acc1"
+	claims["kaname_active_account"] = "acc1"
 	delete(claims, "client_id")
 	delete(claims, "acr")
 	delete(claims, "auth_time")

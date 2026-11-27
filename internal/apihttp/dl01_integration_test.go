@@ -866,6 +866,11 @@ func serveDL01(t *testing.T, repo *store.Store, authorities *testAuthorities, ke
 	if err != nil {
 		t.Fatal(err)
 	}
+	return serveHTTP(t, svc, authorities)
+}
+
+func serveHTTP(t *testing.T, svc *service.Service, authorities access.Authority) func(context.Context, string, string, string, string, string) httpResult {
+	t.Helper()
 	handler, err := apihttp.New(svc, authorities, true)
 	if err != nil {
 		t.Fatal(err)

@@ -3,6 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 
+if [[ $# -gt 1 ]]; then
+    echo "Usage: $0 [test pattern]" >&2
+    exit 2
+fi
+pattern=${1:-^TestDL01$}
+
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 pg_bindir=${PG_BINDIR:-/usr/lib/postgresql/18/bin}
 for program in initdb pg_ctl postgres; do
@@ -34,4 +40,4 @@ cd "$repo"
 export GOWORK=off
 printf 'host=%s user=iori_dl01_admin dbname=postgres\n' "$scratch" > "$scratch/migration.dsn"
 go run -mod=readonly ./cmd/iori-migrate --dsn-file "$scratch/migration.dsn"
-IORI_DL01_SOCKET="$scratch" go test -mod=readonly -count=1 -v ./internal/apihttp -run '^TestDL01$'
+IORI_DL01_SOCKET="$scratch" go test -mod=readonly -count=1 -v ./internal/apihttp ./internal/store -run "$pattern"

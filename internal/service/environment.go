@@ -42,7 +42,7 @@ var (
 type Repository interface {
 	GetEnvironment(context.Context, string) (store.Environment, error)
 	ReadEnvironment(context.Context, store.Address) (store.Environment, *store.Snapshot, error)
-	FindReceipt(context.Context, store.Address, string, string) (*store.Receipt, error)
+	FindReceipt(context.Context, store.Address, string, string, string) (*store.Receipt, error)
 	LocateReceipt(context.Context, string) (*store.ReceiptScope, error)
 	GetReceipt(context.Context, string) (*store.Receipt, error)
 	Replace(context.Context, store.ReplaceRequest, func(*store.Snapshot, *store.Receipt) (store.Decision, error)) (*store.Receipt, error)
@@ -73,6 +73,7 @@ type Service struct {
 	manifests     ManifestChecker
 	preconditions *PreconditionKeys
 	rules         SpecRules
+	reservations  *reservations
 }
 
 func New(repo Repository, authority access.Authority, registration Registration, manifests ManifestChecker, keys *PreconditionKeys, rules SpecRules) (*Service, error) {
@@ -107,8 +108,24 @@ func publicAttempt(ctx context.Context) (attempt, error) {
 	return caller, nil
 }
 
-func (s *Service) checkEnvironmentAccess(ctx context.Context, caller attempt, id, relation string, explainDeny bool) error {
-	object := "iori_environment:" + id
+func publicMutationAttempt(ctx context.Context) (attempt, error) {
+	caller, err := publicAttempt(ctx)
+	if err == nil && !idempotencyPattern.MatchString(caller.idempotencyKey) {
+		err = apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/idempotencyKey", "FORMAT", "provide a valid idempotency key")
+	}
+	return caller, err
+}
+
+func (a attempt) ownerAccount(targetAccount string) string {
+	if a.actor.AccountID != "" {
+		return a.actor.AccountID
+	}
+	// The pinned interactive profile binds the user but omits an active
+	// Account claim. Its effective scope is the authoritatively resolved target.
+	return targetAccount
+}
+
+func (s *Service) checkAccess(ctx context.Context, caller attempt, object, relation, visibleRelation string) error {
 	allowed, err := s.authority.Check(ctx, caller.actor, object, relation)
 	if err != nil {
 		return authorityError(err)
@@ -116,8 +133,8 @@ func (s *Service) checkEnvironmentAccess(ctx context.Context, caller attempt, id
 	if allowed {
 		return nil
 	}
-	if explainDeny && relation != readEnvironment {
-		visible, err := s.authority.Check(ctx, caller.actor, object, readEnvironment)
+	if visibleRelation != "" {
+		visible, err := s.authority.Check(ctx, caller.actor, object, visibleRelation)
 		if err != nil {
 			return authorityError(err)
 		}
@@ -132,7 +149,11 @@ func (s *Service) authorizedEnvironment(ctx context.Context, caller attempt, id,
 	if !environmentIDPattern.MatchString(id) {
 		return store.Environment{}, apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/environmentId", "FORMAT", "invalid environment ID")
 	}
-	decision := s.checkEnvironmentAccess(ctx, caller, id, relation, reportWriteProblems)
+	var visibleRelation string
+	if reportWriteProblems {
+		visibleRelation = readEnvironment
+	}
+	decision := s.checkAccess(ctx, caller, "iori_environment:"+id, relation, visibleRelation)
 	if decision != nil && status.Code(decision) != codes.PermissionDenied {
 		return store.Environment{}, decision
 	}
@@ -214,19 +235,17 @@ func (s *Service) ValidateSpec(ctx context.Context, request *ioriv1.ValidateSpec
 }
 
 func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRequest) (*operation.Operation, error) {
-	caller, err := publicAttempt(ctx)
+	caller, err := publicMutationAttempt(ctx)
 	if err != nil {
 		return nil, err
-	}
-	if !idempotencyPattern.MatchString(caller.idempotencyKey) {
-		return nil, apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/idempotencyKey", "FORMAT", "provide a valid idempotency key")
 	}
 	env, err := s.authorizedEnvironment(ctx, caller, request.GetEnvironmentId(), writeSpec, true)
 	if err != nil {
 		return nil, err
 	}
 	input := request.GetInput()
-	existing, err := s.repo.FindReceipt(ctx, env.Address, caller.actor.SubjectID, caller.idempotencyKey)
+	ownerAccount := caller.ownerAccount(env.Address.AccountID)
+	existing, err := s.repo.FindReceipt(ctx, env.Address, caller.actor.SubjectID, caller.idempotencyKey, ownerAccount)
 	if err != nil {
 		return nil, storageError(err)
 	}
@@ -241,7 +260,8 @@ func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRe
 	kind, _, _ := strings.Cut(caller.actor.SubjectID, ":")
 	receipt, err := s.repo.Replace(ctx, store.ReplaceRequest{
 		Address: env.Address, SubjectID: caller.actor.SubjectID, ClientID: caller.actor.ClientID, SubjectKind: kind,
-		Key: caller.idempotencyKey, OperationID: ids.NewID("ior"), RequestID: caller.requestID,
+		OwnerAccountID: ownerAccount,
+		Key:            caller.idempotencyKey, OperationID: ids.NewID("ior"), RequestID: caller.requestID,
 		ExpectedPlatforms: env.Platforms,
 	}, func(_ *store.Snapshot, currentReceipt *store.Receipt) (store.Decision, error) {
 		if currentReceipt != nil {

@@ -54,13 +54,20 @@ func New(svc *service.Service, authority access.Authority, ceremonyAvailable boo
 	if err := operation.RegisterOperationServiceHandlerServer(context.Background(), mux, svc.Operations()); err != nil {
 		return nil, err
 	}
-	return &edge{next: mux, authority: authority, ceremonyAvailable: ceremonyAvailable}, nil
+	applications := svc.Applications()
+	if applications != nil {
+		if err := ioriv1.RegisterApplicationServiceHandlerServer(context.Background(), mux, applications); err != nil {
+			return nil, err
+		}
+	}
+	return &edge{next: mux, authority: authority, ceremonyAvailable: ceremonyAvailable, reservationsEnabled: applications != nil}, nil
 }
 
 type edge struct {
-	next              http.Handler
-	authority         access.Authority
-	ceremonyAvailable bool
+	next                http.Handler
+	authority           access.Authority
+	ceremonyAvailable   bool
+	reservationsEnabled bool
 }
 
 func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -68,7 +75,7 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Request-Id", requestID)
 	w.Header().Set("Cache-Control", "no-store")
 	deadline := time.Now().Add(attemptBudget)
-	shape, match := route(r.Method, r.URL.Path)
+	shape, match := route(r.Method, r.URL.Path, e.reservationsEnabled)
 	if !match {
 		writeError(w, apierror.NotFound())
 		return
@@ -119,7 +126,7 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var key string
-	if strings.HasSuffix(r.URL.Path, ":replaceSpec") {
+	if r.URL.Path == "/iori/v1/applications" || r.URL.Path == "/iori/v1/environments" || strings.HasSuffix(r.URL.Path, ":replaceSpec") {
 		values := r.Header.Values("Idempotency-Key")
 		if len(values) == 1 {
 			key = values[0]
@@ -131,7 +138,15 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	e.next.ServeHTTP(w, req)
 }
 
-func route(method, path string) (protoreflect.MessageDescriptor, bool) {
+func route(method, path string, reservationsEnabled bool) (protoreflect.MessageDescriptor, bool) {
+	if reservationsEnabled && method == http.MethodPost {
+		switch path {
+		case "/iori/v1/applications":
+			return (*ioriv1.CreateApplicationRequest)(nil).ProtoReflect().Descriptor(), true
+		case "/iori/v1/environments":
+			return (*ioriv1.CreateEnvironmentRequest)(nil).ProtoReflect().Descriptor(), true
+		}
+	}
 	if match := envPath.FindStringSubmatch(path); match != nil {
 		switch match[1] {
 		case "validateSpec":

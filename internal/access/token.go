@@ -56,6 +56,12 @@ func (k *Kaname) candidate(raw string) (Actor, string, error) {
 		return Actor{}, "", ErrUnauthenticated
 	}
 	actor := Actor{SubjectID: principalType + ":" + subjectID, ExpiresAt: expiresAt}
+	if _, hasAccount := claims["kaname_active_account"]; hasAccount {
+		actor.AccountID = claims.string("kaname_active_account")
+		if !canonicalID.MatchString(actor.AccountID) {
+			return Actor{}, "", ErrUnauthenticated
+		}
+	}
 	switch principalType {
 	case "user":
 		actor.ClientID = claims.string("client_id")
@@ -68,7 +74,8 @@ func (k *Kaname) candidate(raw string) (Actor, string, error) {
 	case "service_account":
 		actor.ClientID = claims.string("kaname_sa_key_id")
 		if k.serviceAccountClients[actor.ClientID] != subjectID ||
-			claims.string("kaname_external_id") != actor.ClientID {
+			claims.string("kaname_external_id") != actor.ClientID ||
+			actor.AccountID == "" || claims.string("kaname_account_id") != actor.AccountID {
 			return Actor{}, "", ErrUnauthenticated
 		}
 		return actor, "", nil

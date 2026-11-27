@@ -16,6 +16,7 @@ var (
 type Actor struct {
 	SubjectID string
 	ClientID  string
+	AccountID string
 	Level     int
 	ExpiresAt time.Time
 

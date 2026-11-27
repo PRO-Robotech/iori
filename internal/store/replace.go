@@ -15,6 +15,7 @@ type ReplaceRequest struct {
 	Address                                                       Address
 	ExpectedPlatforms                                             []string
 	SubjectID, SubjectKind, ClientID, Key, OperationID, RequestID string
+	OwnerAccountID                                                string
 }
 
 type Decision struct {
@@ -28,6 +29,7 @@ type Decision struct {
 // existing receipt or supplies the candidate and CAS base for a new receipt.
 // It runs with the Environment locked and must do only local computation.
 func (s *Store) Replace(ctx context.Context, request ReplaceRequest, decide func(current *Snapshot, receipt *Receipt) (Decision, error)) (*Receipt, error) {
+	request.OwnerAccountID = receiptOwnerAccount(request.Address, request.OwnerAccountID)
 	var receipt *Receipt
 	err := s.protected(ctx, request.Address, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
 		const lock = `SELECT confirmed, required_platforms FROM iori.lock_environment($1, $2, $3, $4)`
@@ -41,7 +43,7 @@ func (s *Store) Replace(ctx context.Context, request ReplaceRequest, decide func
 			return false, fmt.Errorf("lock environment: %w", err)
 		}
 
-		existing, err := findReceipt(ctx, tx, request.Address, request.SubjectID, request.Key)
+		existing, err := findReceipt(ctx, tx, request.Address, request.SubjectID, request.Key, request.OwnerAccountID)
 		if err != nil {
 			return false, err
 		}
@@ -86,9 +88,9 @@ func save(ctx context.Context, tx pgx.Tx, request ReplaceRequest, current *Snaps
 		return nil, errors.New("new receipt requires a normalized declaration and comparison version")
 	}
 
-	var committedAt time.Time
-	if err := tx.QueryRow(ctx, `SELECT date_trunc('second', clock_timestamp())`).Scan(&committedAt); err != nil {
-		return nil, fmt.Errorf("read database time: %w", err)
+	committedAt, err := databaseCommitTime(ctx, tx)
+	if err != nil {
+		return nil, err
 	}
 	result, revision := ResultAlreadyCurrent, base
 	if current == nil || current.Digest != decision.Snapshot.Digest {
@@ -101,28 +103,15 @@ func save(ctx context.Context, tx pgx.Tx, request ReplaceRequest, current *Snaps
 		}
 	}
 
-	const insertReceipt = `INSERT INTO iori.operation_receipts
-		(account_id, project_id, application_id, environment_id, operation_id, idempotency_key,
-		subject_id, subject_kind, client_id, rpc, audience, request_hash, rule_version, committed_at, result, revision)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`
-	_, err := tx.Exec(ctx, insertReceipt, append(request.Address.args(), request.OperationID, request.Key,
-		request.SubjectID, request.SubjectKind, request.ClientID, ReplaceSpecRPC, PublicAudience,
-		decision.RequestHash, decision.RuleVersion, committedAt, result, revision)...)
-	if err != nil {
-		return nil, fmt.Errorf("write operation receipt: %w", err)
-	}
-
-	const insertAudit = `INSERT INTO iori.audit_events
-		(account_id, project_id, application_id, environment_id, operation_id, request_id)
-		VALUES ($1, $2, $3, $4, $5, $6)`
-	if _, err := tx.Exec(ctx, insertAudit, append(request.Address.args(), request.OperationID, request.RequestID)...); err != nil {
-		return nil, fmt.Errorf("write operation audit: %w", err)
-	}
-	return &Receipt{
+	receipt := &Receipt{
 		ID: request.OperationID, Key: request.Key, SubjectID: request.SubjectID, SubjectKind: request.SubjectKind,
-		ClientID: request.ClientID, Result: result, Address: request.Address, RequestHash: decision.RequestHash,
-		RuleVersion: decision.RuleVersion, Revision: revision, CommittedAt: committedAt.UTC(),
-	}, nil
+		ClientID: request.ClientID, RPC: ReplaceSpecRPC, Result: result, Address: request.Address, RequestHash: decision.RequestHash,
+		RuleVersion: decision.RuleVersion, Revision: revision, CommittedAt: committedAt, OwnerAccountID: request.OwnerAccountID,
+	}
+	if err := writeReceipt(ctx, tx, *receipt, request.RequestID); err != nil {
+		return nil, err
+	}
+	return receipt, nil
 }
 
 func saveRevision(ctx context.Context, tx pgx.Tx, address Address, base, revision int64, createdAt time.Time, snapshot *Snapshot) error {

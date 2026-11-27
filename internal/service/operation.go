@@ -10,6 +10,7 @@ import (
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	"github.com/PRO-Robotech/corelib/ids"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -54,25 +55,58 @@ func (o *Operations) receipt(ctx context.Context, id string) (*store.Receipt, er
 	if err != nil {
 		return nil, storageError(err)
 	}
-	if scope == nil || scope.SubjectID != caller.actor.SubjectID ||
-		scope.Audience != caller.surface || scope.RPC != store.ReplaceSpecRPC {
+	if scope == nil || scope.SubjectID != caller.actor.SubjectID || scope.Audience != caller.surface ||
+		scope.OwnerAccountID != caller.ownerAccount(scope.Address.AccountID) {
 		return nil, apierror.NotFound()
 	}
-	env, err := o.deployment.authorizedEnvironment(ctx, caller, scope.Address.EnvironmentID, writeSpec, false)
-	if err != nil {
+	if err := o.authorizeReceipt(ctx, caller, scope); err != nil {
 		return nil, err
-	}
-	if env.Address != scope.Address {
-		return nil, apierror.NotFound()
 	}
 	receipt, err := repo.GetReceipt(ctx, id)
 	if err != nil {
 		return nil, storageError(err)
 	}
-	if receipt == nil || receipt.SubjectID != scope.SubjectID || receipt.Address != scope.Address {
+	if receipt == nil || receipt.SubjectID != scope.SubjectID || receipt.Address != scope.Address ||
+		receipt.RPC != scope.RPC || receipt.OwnerAccountID != scope.OwnerAccountID {
 		return nil, apierror.NotFound()
 	}
 	return receipt, nil
+}
+
+func (o *Operations) authorizeReceipt(ctx context.Context, caller attempt, scope *store.ReceiptScope) error {
+	s := o.deployment
+	expected := scope.Address
+	if scope.RPC != store.ReplaceSpecRPC && s.reservations == nil {
+		return apierror.NotFound()
+	}
+	switch scope.RPC {
+	case store.ReplaceSpecRPC:
+		env, err := s.authorizedEnvironment(ctx, caller, expected.EnvironmentID, writeSpec, false)
+		if err != nil {
+			return err
+		}
+		if env.Address == expected {
+			return nil
+		}
+	case store.CreateApplicationRPC:
+		project, err := s.authorizedProjectReservation(ctx, caller, expected.ProjectID, "")
+		if err != nil {
+			return err
+		}
+		if project.AccountID == expected.AccountID {
+			return nil
+		}
+	case store.CreateEnvironmentRPC:
+		app, err := s.authorizedEnvironmentReservation(ctx, caller, expected.ApplicationID, "")
+		if err != nil {
+			return err
+		}
+		expected.EnvironmentID = ""
+		if app == expected {
+			return nil
+		}
+	}
+	return apierror.NotFound()
 }
 
 func operationMessage(receipt *store.Receipt) (*operation.Operation, error) {
@@ -81,19 +115,39 @@ func operationMessage(receipt *store.Receipt) (*operation.Operation, error) {
 	}
 	at := timestamppb.New(receipt.CommittedAt)
 	address := receipt.Address
-	response, err := anypb.New(&ioriv1.ReplaceSpecReceipt{
-		Address: &ioriv1.EnvironmentAddress{
-			AccountId: address.AccountID, ProjectId: address.ProjectID,
-			ApplicationId: address.ApplicationID, EnvironmentId: address.EnvironmentID,
-		},
-		CommittedAt: at, Revision: receipt.Revision, Result: receipt.Result,
-	})
+	environment := &ioriv1.EnvironmentAddress{
+		AccountId: address.AccountID, ProjectId: address.ProjectID,
+		ApplicationId: address.ApplicationID, EnvironmentId: address.EnvironmentID,
+	}
+	var result proto.Message
+	var description string
+	switch receipt.RPC {
+	case store.ReplaceSpecRPC:
+		description = "Replace environment specification"
+		result = &ioriv1.ReplaceSpecReceipt{
+			Address: environment, CommittedAt: at, Revision: receipt.Revision, Result: receipt.Result,
+		}
+	case store.CreateApplicationRPC:
+		description = "Reserve application"
+		result = &ioriv1.ApplicationReservationReceipt{
+			CommittedAt: at, InitialEnvironment: environment,
+			Application: &ioriv1.ApplicationAddress{
+				AccountId: address.AccountID, ProjectId: address.ProjectID, ApplicationId: address.ApplicationID,
+			},
+		}
+	case store.CreateEnvironmentRPC:
+		description = "Reserve environment"
+		result = &ioriv1.EnvironmentReservationReceipt{CommittedAt: at, Environment: environment}
+	default:
+		return nil, apierror.Internal()
+	}
+	response, err := anypb.New(result)
 	if err != nil {
 		return nil, apierror.Internal()
 	}
 	kind, principalID, _ := strings.Cut(receipt.SubjectID, ":")
 	return &operation.Operation{
-		Id: receipt.ID, Description: "Replace environment specification", Done: true,
+		Id: receipt.ID, Description: description, Done: true,
 		CreatedAt: at, ModifiedAt: at, CreatedBy: principalID, PrincipalType: kind, PrincipalId: principalID,
 		Result: &operation.Operation_Response{Response: response},
 	}, nil

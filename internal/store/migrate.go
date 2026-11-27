@@ -17,28 +17,33 @@ import (
 //go:embed migrations/20261128010000_dl01.sql
 var dl01SQL string
 
-const (
-	dl01Version   int64 = 20261128010000
-	migrationLock int64 = 0x694f52494d494752
-)
+//go:embed migrations/20261128020000_registration_reservations.sql
+var reservationSQL string
 
-// Migrate applies the embedded DL01 schema atomically with an administrative connection.
+const migrationLock int64 = 0x694f52494d494752
+
+type migration struct {
+	version int64
+	sql     string
+}
+
+var migrations = []migration{
+	{20261128010000, dl01SQL},
+	{20261128020000, reservationSQL},
+}
+
+// Migrate applies pending embedded schema migrations using an administrative connection.
 func Migrate(ctx context.Context, db *pgxpool.Pool) error {
 	return runMigration(ctx, db, false)
 }
 
-// Rollback removes the DL01 schema and its data. Shared NOLOGIN group roles are
+// Rollback removes the Iori schema and its data. Shared NOLOGIN group roles are
 // retained because they can be in use by another database in the same cluster.
 func Rollback(ctx context.Context, db *pgxpool.Pool) error {
 	return runMigration(ctx, db, true)
 }
 
 func runMigration(ctx context.Context, db *pgxpool.Pool, rollback bool) error {
-	up, down, ok := strings.Cut(dl01SQL, "-- +goose Down\n")
-	if !ok {
-		return errors.New("DL01 migration has no down section")
-	}
-	checksum := sha256.Sum256([]byte(dl01SQL))
 	tx, err := db.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin schema migration: %w", err)
@@ -52,21 +57,32 @@ func runMigration(ctx context.Context, db *pgxpool.Pool, rollback bool) error {
 	if _, err := tx.Exec(ctx, `SELECT pg_catalog.pg_advisory_xact_lock($1)`, migrationLock); err != nil {
 		return fmt.Errorf("lock schema migration: %w", err)
 	}
-	applied, err := migrationApplied(ctx, tx, checksum[:])
+	applied, err := appliedMigrations(ctx, tx)
 	if err != nil {
 		return err
 	}
-	switch {
-	case !applied && !rollback:
-		if _, err := tx.Exec(ctx, up); err != nil {
-			return fmt.Errorf("apply DL01 migration: %w", err)
+	if rollback {
+		for i := applied - 1; i >= 0; i-- {
+			m := migrations[i]
+			if err := m.run(ctx, tx, true); err != nil {
+				return err
+			}
+			if i > 0 {
+				if _, err := tx.Exec(ctx, `DELETE FROM iori.schema_migrations WHERE version = $1`, m.version); err != nil {
+					return fmt.Errorf("remove migration %d from ledger: %w", m.version, err)
+				}
+			}
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO iori.schema_migrations (version, checksum) VALUES ($1, $2)`, dl01Version, checksum[:]); err != nil {
-			return fmt.Errorf("record DL01 migration: %w", err)
-		}
-	case applied && rollback:
-		if _, err := tx.Exec(ctx, down); err != nil {
-			return fmt.Errorf("roll back DL01 migration: %w", err)
+	} else {
+		for _, m := range migrations[applied:] {
+			if err := m.run(ctx, tx, false); err != nil {
+				return err
+			}
+			checksum := sha256.Sum256([]byte(m.sql))
+			if _, err := tx.Exec(ctx, `INSERT INTO iori.schema_migrations (version, checksum) VALUES ($1, $2)`,
+				m.version, checksum[:]); err != nil {
+				return fmt.Errorf("record migration %d: %w", m.version, err)
+			}
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -75,20 +91,55 @@ func runMigration(ctx context.Context, db *pgxpool.Pool, rollback bool) error {
 	return nil
 }
 
-func migrationApplied(ctx context.Context, tx pgx.Tx, checksum []byte) (bool, error) {
+func (m migration) run(ctx context.Context, tx pgx.Tx, rollback bool) error {
+	up, down, ok := strings.Cut(m.sql, "-- +goose Down\n")
+	if !ok {
+		return fmt.Errorf("migration %d has no down section", m.version)
+	}
+	sql, action := up, "apply"
+	if rollback {
+		sql, action = down, "roll back"
+	}
+	if _, err := tx.Exec(ctx, sql); err != nil {
+		return fmt.Errorf("%s migration %d: %w", action, m.version, err)
+	}
+	return nil
+}
+
+func appliedMigrations(ctx context.Context, tx pgx.Tx) (int, error) {
 	var exists bool
 	if err := tx.QueryRow(ctx, `SELECT pg_catalog.to_regclass('iori.schema_migrations') IS NOT NULL`).Scan(&exists); err != nil {
-		return false, fmt.Errorf("inspect schema version: %w", err)
+		return 0, fmt.Errorf("inspect schema version: %w", err)
 	}
 	if !exists {
-		return false, nil
+		return 0, nil
 	}
-	var stored []byte
-	if err := tx.QueryRow(ctx, `SELECT checksum FROM iori.schema_migrations WHERE version = $1`, dl01Version).Scan(&stored); err != nil {
-		return false, fmt.Errorf("read applied DL01 migration: %w", err)
+	rows, err := tx.Query(ctx, `SELECT version, checksum FROM iori.schema_migrations ORDER BY version`)
+	if err != nil {
+		return 0, fmt.Errorf("query applied migrations: %w", err)
 	}
-	if !bytes.Equal(stored, checksum) {
-		return false, errors.New("applied DL01 migration checksum differs")
+	defer rows.Close()
+	applied := 0
+	for rows.Next() {
+		var version int64
+		var stored []byte
+		if err := rows.Scan(&version, &stored); err != nil {
+			return 0, fmt.Errorf("read applied migration: %w", err)
+		}
+		if applied >= len(migrations) || version != migrations[applied].version {
+			return 0, fmt.Errorf("unexpected applied migration %d", version)
+		}
+		checksum := sha256.Sum256([]byte(migrations[applied].sql))
+		if !bytes.Equal(stored, checksum[:]) {
+			return 0, fmt.Errorf("applied migration %d checksum differs", version)
+		}
+		applied++
 	}
-	return true, nil
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("read applied migrations: %w", err)
+	}
+	if applied == 0 {
+		return 0, errors.New("Iori migration ledger is empty")
+	}
+	return applied, nil
 }

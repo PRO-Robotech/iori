@@ -40,6 +40,19 @@ type Environment struct {
 	CreatedAt time.Time
 	Confirmed bool
 	Platforms []string
+	Creator   *Creator
+}
+
+type Application struct {
+	Address   Address
+	Name      string
+	CreatedAt time.Time
+	Confirmed bool
+	Creator   *Creator
+}
+
+type Creator struct {
+	SubjectID, SubjectKind, ClientID string
 }
 
 type Snapshot struct {
@@ -51,16 +64,18 @@ type Snapshot struct {
 }
 
 type Receipt struct {
-	ID, Key, SubjectID, SubjectKind, ClientID, Result string
-	Address                                           Address
-	RequestHash                                       []byte
-	RuleVersion, Revision                             int64
-	CommittedAt                                       time.Time
+	ID, Key, SubjectID, SubjectKind, ClientID, RPC, Result string
+	OwnerAccountID                                         string
+	Address                                                Address
+	RequestHash                                            []byte
+	RuleVersion, Revision                                  int64
+	CommittedAt                                            time.Time
 }
 
 // ReceiptScope is the metadata used to authorize retrieval of an operation.
 type ReceiptScope struct {
 	ID, SubjectID, SubjectKind, ClientID, RPC, Audience string
+	OwnerAccountID                                      string
 	Address                                             Address
 }
 
@@ -96,10 +111,31 @@ func (s *Store) CheckRuntime(ctx context.Context) error {
 	return nil
 }
 
+// GetApplication resolves metadata for authorization of the exact application address.
+func (s *Store) GetApplication(ctx context.Context, applicationID string) (Application, error) {
+	const query = `SELECT account_id, project_id, application_id, name, created_at, confirmed,
+		creator_id, creator_kind, creator_client_id FROM iori.locate_application($1)`
+	var app Application
+	var creator creatorColumns
+	err := s.pool.QueryRow(ctx, query, applicationID).Scan(&app.Address.AccountID, &app.Address.ProjectID,
+		&app.Address.ApplicationID, &app.Name, &app.CreatedAt, &app.Confirmed,
+		&creator.id, &creator.kind, &creator.clientID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Application{}, ErrNotFound
+	}
+	if err != nil {
+		return Application{}, fmt.Errorf("locate application: %w", err)
+	}
+	app.CreatedAt = app.CreatedAt.UTC()
+	app.Creator = creator.value()
+	return app, nil
+}
+
 // GetEnvironment resolves metadata for authorization. Use ReadEnvironment for a response.
 func (s *Store) GetEnvironment(ctx context.Context, environmentID string) (Environment, error) {
 	const query = `SELECT account_id, project_id, application_id, environment_id,
-		name, created_at, confirmed, required_platforms FROM iori.locate_environment($1)`
+		name, created_at, confirmed, required_platforms, creator_id, creator_kind, creator_client_id
+		FROM iori.locate_environment($1)`
 	env, err := scanEnvironment(s.pool.QueryRow(ctx, query, environmentID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Environment{}, ErrNotFound
@@ -116,7 +152,8 @@ func (s *Store) ReadEnvironment(ctx context.Context, address Address) (Environme
 	var snapshot *Snapshot
 	err := s.protected(ctx, address, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
 		const query = `SELECT e.account_id, e.project_id, e.application_id, e.environment_id,
-			e.name, e.created_at, e.confirmed AND a.confirmed, e.required_platforms
+			e.name, e.created_at, e.confirmed AND a.confirmed, e.required_platforms,
+			e.creator_id, e.creator_kind, e.creator_client_id
 			FROM iori.environments AS e JOIN iori.applications AS a USING (account_id, project_id, application_id)
 			WHERE (e.account_id, e.project_id, e.application_id, e.environment_id) = ($1, $2, $3, $4)`
 		var err error
@@ -143,10 +180,24 @@ func (s *Store) GetCurrent(ctx context.Context, address Address) (*Snapshot, err
 
 func scanEnvironment(row pgx.Row) (Environment, error) {
 	var env Environment
+	var creator creatorColumns
 	err := row.Scan(&env.Address.AccountID, &env.Address.ProjectID, &env.Address.ApplicationID,
-		&env.Address.EnvironmentID, &env.Name, &env.CreatedAt, &env.Confirmed, &env.Platforms)
+		&env.Address.EnvironmentID, &env.Name, &env.CreatedAt, &env.Confirmed, &env.Platforms,
+		&creator.id, &creator.kind, &creator.clientID)
 	env.CreatedAt = env.CreatedAt.UTC()
+	env.Creator = creator.value()
 	return env, err
+}
+
+type creatorColumns struct {
+	id, kind, clientID *string
+}
+
+func (c creatorColumns) value() *Creator {
+	if c.id == nil || c.kind == nil || c.clientID == nil {
+		return nil
+	}
+	return &Creator{SubjectID: *c.id, SubjectKind: *c.kind, ClientID: *c.clientID}
 }
 
 func readCurrent(ctx context.Context, tx pgx.Tx, address Address) (*Snapshot, error) {
@@ -167,14 +218,16 @@ func readCurrent(ctx context.Context, tx pgx.Tx, address Address) (*Snapshot, er
 	return &current, nil
 }
 
-const receiptColumns = `operation_id, idempotency_key, subject_id, subject_kind, client_id, result,
-	account_id, project_id, application_id, environment_id, request_hash, rule_version, revision, committed_at`
+const receiptColumns = `operation_id, idempotency_key, subject_id, subject_kind, client_id, rpc, result,
+	account_id, project_id, application_id, environment_id, request_hash, rule_version, COALESCE(revision, 0), committed_at,
+	owner_account_id`
 
-func (s *Store) FindReceipt(ctx context.Context, address Address, subject, key string) (*Receipt, error) {
+func (s *Store) FindReceipt(ctx context.Context, address Address, subject, key, ownerAccountID string) (*Receipt, error) {
+	ownerAccountID = receiptOwnerAccount(address, ownerAccountID)
 	var receipt *Receipt
 	err := s.protected(ctx, address, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
 		var err error
-		receipt, err = findReceipt(ctx, tx, address, subject, key)
+		receipt, err = findReceipt(ctx, tx, address, subject, key, ownerAccountID)
 		return receipt != nil, err
 	})
 	if err != nil {
@@ -183,20 +236,24 @@ func (s *Store) FindReceipt(ctx context.Context, address Address, subject, key s
 	return receipt, nil
 }
 
-func findReceipt(ctx context.Context, tx pgx.Tx, address Address, subject, key string) (*Receipt, error) {
+func findReceipt(ctx context.Context, tx pgx.Tx, address Address, subject, key, ownerAccountID string) (*Receipt, error) {
 	const query = `SELECT ` + receiptColumns + ` FROM iori.operation_receipts
 		WHERE (account_id, project_id, application_id, environment_id) = ($1, $2, $3, $4)
 		AND subject_id = $5 AND idempotency_key = $6 AND rpc = $7`
-	return scanReceipt(tx.QueryRow(ctx, query, append(address.args(), subject, key, ReplaceSpecRPC)...))
+	receipt, err := scanReceipt(tx.QueryRow(ctx, query, append(address.args(), subject, key, ReplaceSpecRPC)...))
+	if err == nil && receipt != nil && receipt.OwnerAccountID != ownerAccountID {
+		return nil, ErrNotFound
+	}
+	return receipt, err
 }
 
 func (s *Store) LocateReceipt(ctx context.Context, operationID string) (*ReceiptScope, error) {
 	const query = `SELECT operation_id, subject_id, subject_kind, client_id, rpc, audience,
-		account_id, project_id, application_id, environment_id FROM iori.locate_receipt($1)`
+		account_id, project_id, application_id, environment_id, owner_account_id FROM iori.locate_receipt($1)`
 	var scope ReceiptScope
 	err := s.pool.QueryRow(ctx, query, operationID).Scan(&scope.ID, &scope.SubjectID, &scope.SubjectKind,
 		&scope.ClientID, &scope.RPC, &scope.Audience, &scope.Address.AccountID, &scope.Address.ProjectID,
-		&scope.Address.ApplicationID, &scope.Address.EnvironmentID)
+		&scope.Address.ApplicationID, &scope.Address.EnvironmentID, &scope.OwnerAccountID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -229,8 +286,9 @@ func (s *Store) GetReceipt(ctx context.Context, operationID string) (*Receipt, e
 func scanReceipt(row pgx.Row) (*Receipt, error) {
 	var receipt Receipt
 	err := row.Scan(&receipt.ID, &receipt.Key, &receipt.SubjectID, &receipt.SubjectKind, &receipt.ClientID,
-		&receipt.Result, &receipt.Address.AccountID, &receipt.Address.ProjectID, &receipt.Address.ApplicationID,
-		&receipt.Address.EnvironmentID, &receipt.RequestHash, &receipt.RuleVersion, &receipt.Revision, &receipt.CommittedAt)
+		&receipt.RPC, &receipt.Result, &receipt.Address.AccountID, &receipt.Address.ProjectID, &receipt.Address.ApplicationID,
+		&receipt.Address.EnvironmentID, &receipt.RequestHash, &receipt.RuleVersion, &receipt.Revision, &receipt.CommittedAt,
+		&receipt.OwnerAccountID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -239,4 +297,41 @@ func scanReceipt(row pgx.Row) (*Receipt, error) {
 	}
 	receipt.CommittedAt = receipt.CommittedAt.UTC()
 	return &receipt, nil
+}
+
+func receiptOwnerAccount(address Address, ownerAccountID string) string {
+	if ownerAccountID == "" {
+		return address.AccountID
+	}
+	return ownerAccountID
+}
+
+func databaseCommitTime(ctx context.Context, tx pgx.Tx) (time.Time, error) {
+	var committedAt time.Time
+	if err := tx.QueryRow(ctx, `SELECT date_trunc('second', clock_timestamp())`).Scan(&committedAt); err != nil {
+		return time.Time{}, fmt.Errorf("read database time: %w", err)
+	}
+	return committedAt.UTC(), nil
+}
+
+func writeReceipt(ctx context.Context, tx pgx.Tx, receipt Receipt, requestID string) error {
+	const insertReceipt = `INSERT INTO iori.operation_receipts
+		(account_id, project_id, application_id, environment_id, operation_id, idempotency_key,
+		subject_id, subject_kind, client_id, rpc, audience, request_hash, rule_version, committed_at, result, revision,
+		owner_account_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NULLIF($16::bigint, 0), $17)`
+	_, err := tx.Exec(ctx, insertReceipt, append(receipt.Address.args(), receipt.ID, receipt.Key,
+		receipt.SubjectID, receipt.SubjectKind, receipt.ClientID, receipt.RPC, PublicAudience,
+		receipt.RequestHash, receipt.RuleVersion, receipt.CommittedAt, receipt.Result, receipt.Revision, receipt.OwnerAccountID)...)
+	if err != nil {
+		return fmt.Errorf("write operation receipt: %w", err)
+	}
+
+	const insertAudit = `INSERT INTO iori.audit_events
+		(account_id, project_id, application_id, environment_id, operation_id, request_id)
+		VALUES ($1, $2, $3, $4, $5, $6)`
+	if _, err := tx.Exec(ctx, insertAudit, append(receipt.Address.args(), receipt.ID, requestID)...); err != nil {
+		return fmt.Errorf("write operation audit: %w", err)
+	}
+	return nil
 }
