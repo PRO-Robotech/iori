@@ -37,10 +37,11 @@ const (
 )
 
 var (
-	envPath        = regexp.MustCompile(`^/iori/v1/environments/[^/:]+(?::(validateSpec|replaceSpec|confirmRegistration))?$`)
-	envRecordsPath = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/(specRevisions|auditEvents)(?:/([^/:]+))?$`)
-	appPath        = regexp.MustCompile(`^/iori/v1/applications/[^/:]+(?::(confirmRegistration))?$`)
-	opPath         = regexp.MustCompile(`^/operations/[^/:]+(?::(cancel))?$`)
+	envPath           = regexp.MustCompile(`^/iori/v1/environments/[^/:]+(?::(validateSpec|replaceSpec|confirmRegistration|assignController))?$`)
+	envRecordsPath    = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/(specRevisions|auditEvents)(?:/([^/:]+))?$`)
+	envAssignmentPath = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/controllerAssignment$`)
+	appPath           = regexp.MustCompile(`^/iori/v1/applications/[^/:]+(?::(confirmRegistration))?$`)
+	opPath            = regexp.MustCompile(`^/operations/[^/:]+(?::(cancel))?$`)
 )
 
 // New registers the generated handlers through the same edge used by the server.
@@ -68,7 +69,7 @@ func New(svc *service.Service, authority access.Authority, ceremonyAvailable boo
 	return &edge{
 		next: mux, authority: authority, ceremonyAvailable: ceremonyAvailable,
 		reservationsEnabled: applications != nil, confirmationEnabled: svc.ConfirmationEnabled(), catalogEnabled: svc.CatalogEnabled(),
-		historyEnabled: svc.HistoryEnabled(), auditEnabled: svc.AuditEnabled(),
+		historyEnabled: svc.HistoryEnabled(), auditEnabled: svc.AuditEnabled(), assignmentsEnabled: svc.AssignmentsEnabled(),
 	}, nil
 }
 
@@ -81,6 +82,7 @@ type edge struct {
 	catalogEnabled      bool
 	historyEnabled      bool
 	auditEnabled        bool
+	assignmentsEnabled  bool
 }
 
 func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -144,7 +146,8 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var key string
 	if r.Method == http.MethodPost && (r.URL.Path == "/iori/v1/applications" || r.URL.Path == "/iori/v1/environments" ||
-		strings.HasSuffix(r.URL.Path, ":replaceSpec") || strings.HasSuffix(r.URL.Path, ":confirmRegistration")) {
+		strings.HasSuffix(r.URL.Path, ":replaceSpec") || strings.HasSuffix(r.URL.Path, ":confirmRegistration") ||
+		strings.HasSuffix(r.URL.Path, ":assignController")) {
 		values := r.Header.Values("Idempotency-Key")
 		if len(values) == 1 {
 			key = values[0]
@@ -182,11 +185,16 @@ func (e *edge) route(method, path string) (protoreflect.MessageDescriptor, bool)
 			return (*ioriv1.ReplaceSpecInput)(nil).ProtoReflect().Descriptor(), method == http.MethodPost
 		case "confirmRegistration":
 			return (*ioriv1.ConfirmRegistrationInput)(nil).ProtoReflect().Descriptor(), e.confirmationEnabled && method == http.MethodPost
+		case "assignController":
+			return (*ioriv1.AssignmentInput)(nil).ProtoReflect().Descriptor(), e.assignmentsEnabled && method == http.MethodPost
 		default:
 			return nil, method == http.MethodGet
 		}
 	}
 	if method == http.MethodGet {
+		if e.assignmentsEnabled && envAssignmentPath.MatchString(path) {
+			return nil, true
+		}
 		if match := envRecordsPath.FindStringSubmatch(path); match != nil {
 			if match[1] == "specRevisions" {
 				return nil, e.historyEnabled

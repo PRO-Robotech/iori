@@ -111,6 +111,12 @@ func readValue(decoder *json.Decoder, field protoreflect.FieldDescriptor, path s
 			_, err := strconv.ParseInt(string(number), 10, 32)
 			valid = err == nil
 		}
+	case protoreflect.Int64Kind:
+		text, ok := token.(string)
+		if ok {
+			number, err := strconv.ParseInt(text, 10, 64)
+			valid = err == nil && strconv.FormatInt(number, 10) == text
+		}
 	case protoreflect.BoolKind:
 		_, valid = token.(bool)
 	default:

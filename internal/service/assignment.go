@@ -1,0 +1,410 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package service
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+
+	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/PRO-Robotech/corelib/ids"
+	"github.com/gowebpki/jcs"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/store"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+const (
+	assignController      = "v_assigncontroller"
+	readAssignment        = "v_readassignment"
+	assignmentRuleVersion = 1
+	maxFenceTargets       = 256
+)
+
+type AssignmentRepository interface {
+	ReadAssignment(context.Context, store.Address) (store.AssignmentState, error)
+	FindAssignmentReceipt(context.Context, store.Address, string, string, string) (*store.Receipt, error)
+	RequestAssignment(context.Context, store.AssignmentRequest) (*store.Receipt, error)
+	ListControllerTargets(context.Context, store.Address, string) ([]store.AssignmentState, error)
+}
+
+// AssignmentPlanAuthority attests the exact controller's eligibility and the
+// complete required effect-owner inventory for the supplied snapshot. The
+// inventory includes both topologies, open retirements and previously admitted
+// actions or channels without authoritative closure, even before any status
+// report. A successful answer is bound to the query and gives the complete set
+// for that scope. An unavailable or incomplete inventory must return an error.
+type AssignmentPlanAuthority interface {
+	PlanAssignment(context.Context, AssignmentPlanQuery) (AssignmentPlan, error)
+}
+
+type AssignmentPlanQuery struct {
+	Address             store.Address
+	ControllerSubjectID string
+	Generation          int64
+	Revision            int64
+	Current             *store.Snapshot
+	Latest              *store.AssignmentRecord
+	Active              *store.AssignmentRecord
+	// A digest is supplied only when assessing the existing latest generation.
+	PinnedTargetsDigest string
+}
+
+type AssignmentPlan struct {
+	Address             store.Address
+	ControllerSubjectID string
+	Generation          int64
+	Revision            int64
+	Targets             []store.FenceTarget
+	// Outdated indicates a trusted topology change that invalidates an existing
+	// plan even when the required areas still fit within the original set.
+	Outdated bool
+}
+
+type assignments struct {
+	repo    AssignmentRepository
+	plans   AssignmentPlanAuthority
+	cursors *CursorKeys
+}
+
+// WithAssignments enables assignments with an explicit trusted owner inventory.
+func (s *Service) WithAssignments(repo AssignmentRepository, plans AssignmentPlanAuthority, cursors *CursorKeys) (*Service, error) {
+	if s.reservations == nil || repo == nil || plans == nil || cursors == nil {
+		return nil, errors.New("controller assignments require registration authorities, a repository, plan authority, and cursor keys")
+	}
+	enabled := *s
+	enabled.assignments = &assignments{repo: repo, plans: plans, cursors: cursors}
+	return &enabled, nil
+}
+
+func (s *Service) AssignmentsEnabled() bool { return s.assignments != nil }
+
+func (s *Service) AssignController(ctx context.Context, request *ioriv1.AssignControllerRequest) (*operation.Operation, error) {
+	if !s.AssignmentsEnabled() {
+		return nil, apierror.NotFound()
+	}
+	caller, err := publicMutationAttempt(ctx)
+	if err != nil {
+		return nil, err
+	}
+	address, err := s.authorizedReadEnvironment(ctx, caller, request.GetEnvironmentId(), assignController)
+	if err != nil {
+		return nil, err
+	}
+	input := request.GetInput()
+	if input == nil || !kanameIDPattern.MatchString(input.GetControllerSubjectId()) {
+		return nil, apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/controllerSubjectId", "FORMAT", "invalid controller subject ID")
+	}
+	if input.ExpectedGeneration == nil {
+		return nil, apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/expectedGeneration", "REQUIRED", "provide the expected assignment generation")
+	}
+	expected := input.GetExpectedGeneration()
+	if expected < 0 {
+		return nil, apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/expectedGeneration", "RANGE", "use a nonnegative assignment generation")
+	}
+	subject := input.GetControllerSubjectId()
+	kind, _, _ := strings.Cut(caller.actor.SubjectID, ":")
+	fingerprint := sha256.Sum256([]byte("iori/assign-controller/v1\x00" + strconv.FormatInt(expected, 10) + "\x00" + subject))
+	intent := store.Receipt{
+		Key: caller.idempotencyKey, Address: address, SubjectID: caller.actor.SubjectID, SubjectKind: kind, ClientID: caller.actor.ClientID,
+		OwnerAccountID: caller.ownerAccount(address.AccountID), RPC: store.AssignControllerRPC,
+		RequestHash: fingerprint[:], RuleVersion: assignmentRuleVersion,
+	}
+	existing, err := s.findAssignmentReceipt(ctx, intent)
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil {
+		return operationMessage(existing)
+	}
+
+	mutation, err := s.prepareAssignment(ctx, intent, caller.requestID, subject, expected)
+	if err != nil {
+		// A concurrent identical request may have committed after the first read.
+		existing, lookupErr := s.findAssignmentReceipt(ctx, intent)
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		if existing != nil {
+			return operationMessage(existing)
+		}
+		return nil, err
+	}
+	receipt, err := s.assignments.repo.RequestAssignment(ctx, mutation)
+	if err != nil {
+		return nil, assignmentError(err)
+	}
+	return operationMessage(receipt)
+}
+
+func (s *Service) findAssignmentReceipt(ctx context.Context, intent store.Receipt) (*store.Receipt, error) {
+	receipt, err := s.assignments.repo.FindAssignmentReceipt(ctx, intent.Address, intent.SubjectID, intent.Key, intent.OwnerAccountID)
+	if err != nil {
+		return nil, assignmentError(err)
+	}
+	if receipt == nil {
+		return nil, nil
+	}
+	if receipt.Address != intent.Address || receipt.SubjectID != intent.SubjectID || receipt.OwnerAccountID != intent.OwnerAccountID || receipt.RPC != intent.RPC {
+		return nil, apierror.Dependency()
+	}
+	if receipt.RuleVersion != intent.RuleVersion || !bytes.Equal(receipt.RequestHash, intent.RequestHash) {
+		return nil, assignmentError(store.ErrIdempotencyConflict)
+	}
+	return receipt, nil
+}
+
+func (s *Service) prepareAssignment(ctx context.Context, intent store.Receipt, requestID, subject string, expected int64) (store.AssignmentRequest, error) {
+	state, err := s.assignments.repo.ReadAssignment(ctx, intent.Address)
+	if err != nil {
+		return store.AssignmentRequest{}, assignmentError(err)
+	}
+	if state.Address != intent.Address {
+		return store.AssignmentRequest{}, apierror.Dependency()
+	}
+	var generation int64
+	if state.Latest != nil {
+		generation = state.Latest.Generation
+	}
+	if expected != generation {
+		return store.AssignmentRequest{}, assignmentError(store.ErrAssignmentConflict)
+	}
+	if generation == math.MaxInt64 {
+		return store.AssignmentRequest{}, assignmentError(store.ErrAssignmentLimit)
+	}
+	query := assignmentPlanQuery(state, subject, generation+1, "")
+	plan, err := s.assignmentPlan(ctx, query)
+	if err != nil {
+		return store.AssignmentRequest{}, err
+	}
+	targets, digest, ok := canonicalFenceTargets(plan.Targets)
+	if !ok || plan.Outdated {
+		return store.AssignmentRequest{}, apierror.Dependency()
+	}
+	intent.ID = ids.NewID("ior")
+	return store.AssignmentRequest{
+		Receipt: intent, RequestID: requestID, ControllerSubjectID: subject, ExpectedGeneration: expected,
+		ExpectedRevision: query.Revision, Targets: targets, TargetsDigest: digest,
+	}, nil
+}
+
+func (s *Service) GetControllerAssignment(ctx context.Context, request *ioriv1.GetControllerAssignmentRequest) (*ioriv1.AssignmentView, error) {
+	if !s.AssignmentsEnabled() {
+		return nil, apierror.NotFound()
+	}
+	caller, err := publicAttempt(ctx)
+	if err != nil {
+		return nil, err
+	}
+	address, err := s.authorizedReadEnvironment(ctx, caller, request.GetEnvironmentId(), readAssignment)
+	if err != nil {
+		return nil, err
+	}
+	state, err := s.assignments.repo.ReadAssignment(ctx, address)
+	if err != nil {
+		return nil, assignmentError(err)
+	}
+	if state.Address != address {
+		return nil, apierror.Dependency()
+	}
+	view, err := s.assignmentView(ctx, state)
+	if err != nil {
+		return nil, err
+	}
+	if ctx.Err() != nil {
+		return nil, apierror.Dependency()
+	}
+	return view, nil
+}
+
+func (s *Service) assignmentView(ctx context.Context, state store.AssignmentState) (*ioriv1.AssignmentView, error) {
+	view := &ioriv1.AssignmentView{
+		Address: &ioriv1.EnvironmentAddress{
+			AccountId: state.Address.AccountID, ProjectId: state.Address.ProjectID,
+			ApplicationId: state.Address.ApplicationID, EnvironmentId: state.Address.EnvironmentID,
+		},
+		State: "not_requested", LastGeneration: proto.Int64(0),
+	}
+	latest := state.Latest
+	if latest == nil {
+		if state.Active != nil {
+			return nil, apierror.Dependency()
+		}
+		return view, nil
+	}
+	latestEntry, err := assignmentEntry(latest)
+	if err != nil {
+		return nil, err
+	}
+	if state.Active != nil {
+		view.Active, err = assignmentEntry(state.Active)
+		if err != nil || view.Active.ActivatedAt == nil || view.Active.Generation > latestEntry.Generation {
+			return nil, apierror.Dependency()
+		}
+	}
+	view.LastGeneration = proto.Int64(latestEntry.Generation)
+	view.State = "pending_barrier"
+	view.Pending = latestEntry
+	if latestEntry.ActivatedAt != nil {
+		if !proto.Equal(latestEntry, view.Active) {
+			return nil, apierror.Dependency()
+		}
+		view.State = "active"
+		view.Pending = nil
+	} else if view.Active.GetGeneration() == latestEntry.Generation {
+		return nil, apierror.Dependency()
+	}
+	planState, err := s.assignmentPlanState(ctx, state)
+	if err != nil {
+		return nil, err
+	}
+	view.PlanState = proto.String(planState)
+	view.ProtectedTargetsDigest = proto.String(latest.TargetsDigest)
+	return view, nil
+}
+
+func assignmentEntry(row *store.AssignmentRecord) (*ioriv1.AssignmentEntry, error) {
+	at := timestamppb.New(row.RequestedAt)
+	if row.Generation <= 0 || !kanameIDPattern.MatchString(row.ControllerSubjectID) || row.RequestedAt.IsZero() || at.CheckValid() != nil {
+		return nil, apierror.Dependency()
+	}
+	entry := &ioriv1.AssignmentEntry{Generation: row.Generation, ControllerSubjectId: row.ControllerSubjectID, RequestedAt: at}
+	if row.ActivatedAt != nil {
+		entry.ActivatedAt = timestamppb.New(*row.ActivatedAt)
+		if row.ActivatedAt.Before(row.RequestedAt) || entry.ActivatedAt.CheckValid() != nil {
+			return nil, apierror.Dependency()
+		}
+	}
+	return entry, nil
+}
+
+func assignmentRevision(state store.AssignmentState) int64 {
+	if state.Current == nil {
+		return 0
+	}
+	return state.Current.Revision
+}
+
+func assignmentPlanQuery(state store.AssignmentState, subject string, generation int64, digest string) AssignmentPlanQuery {
+	return AssignmentPlanQuery{
+		Address: state.Address, ControllerSubjectID: subject, Generation: generation, Revision: assignmentRevision(state),
+		Current: state.Current, Latest: state.Latest, Active: state.Active, PinnedTargetsDigest: digest,
+	}
+}
+
+func (s *Service) assignmentPlan(ctx context.Context, query AssignmentPlanQuery) (AssignmentPlan, error) {
+	plan, err := s.assignments.plans.PlanAssignment(ctx, query)
+	if err != nil || ctx.Err() != nil || plan.Address != query.Address || plan.ControllerSubjectID != query.ControllerSubjectID ||
+		plan.Generation != query.Generation || plan.Revision != query.Revision {
+		return AssignmentPlan{}, apierror.Dependency()
+	}
+	return plan, nil
+}
+
+func (s *Service) assignmentPlanState(ctx context.Context, state store.AssignmentState) (string, error) {
+	latest := state.Latest
+	if latest == nil {
+		return "", apierror.Dependency()
+	}
+	pinned, digest, ok := canonicalFenceTargets(latest.Targets)
+	if !ok || digest != latest.TargetsDigest || !slices.Equal(pinned, latest.Targets) {
+		return "", apierror.Dependency()
+	}
+	plan, err := s.assignmentPlan(ctx, assignmentPlanQuery(state, latest.ControllerSubjectID, latest.Generation, digest))
+	if err != nil {
+		return "", err
+	}
+	required, ok := sortedFenceTargets(plan.Targets)
+	if !ok {
+		return "", apierror.Dependency()
+	}
+	if plan.Outdated {
+		return "outdated", nil
+	}
+	for _, target := range required {
+		if _, ok := slices.BinarySearchFunc(pinned, target, compareFenceTargets); !ok {
+			return "outdated", nil
+		}
+	}
+	return "usable", nil
+}
+
+func compareFenceTargets(a, b store.FenceTarget) int {
+	if order := strings.Compare(a.Kind, b.Kind); order != 0 {
+		return order
+	}
+	return strings.Compare(a.TargetID, b.TargetID)
+}
+
+func canonicalFenceTargets(input []store.FenceTarget) ([]store.FenceTarget, string, bool) {
+	if len(input) == 0 || len(input) > maxFenceTargets {
+		return nil, "", false
+	}
+	targets, ok := sortedFenceTargets(input)
+	if !ok {
+		return nil, "", false
+	}
+	type wireTarget struct {
+		Kind     string `json:"kind"`
+		TargetID string `json:"targetId"`
+	}
+	wire := make([]wireTarget, len(targets))
+	for i, target := range targets {
+		wire[i] = wireTarget{Kind: target.Kind, TargetID: target.TargetID}
+	}
+	raw, err := json.Marshal(wire)
+	if err != nil {
+		return nil, "", false
+	}
+	canonical, err := jcs.Transform(raw)
+	if err != nil {
+		return nil, "", false
+	}
+	digest := sha256.Sum256(canonical)
+	return targets, "sha256:" + hex.EncodeToString(digest[:]), true
+}
+
+func sortedFenceTargets(input []store.FenceTarget) ([]store.FenceTarget, bool) {
+	if input == nil {
+		return nil, false
+	}
+	targets := slices.Clone(input)
+	slices.SortFunc(targets, compareFenceTargets)
+	for i, target := range targets {
+		switch target.Kind {
+		case "workloads", "routes", "jobs":
+		default:
+			return nil, false
+		}
+		if !kanameIDPattern.MatchString(target.TargetID) || (i > 0 && targets[i-1] == target) {
+			return nil, false
+		}
+	}
+	return targets, true
+}
+
+func assignmentError(err error) error {
+	switch {
+	case errors.Is(err, store.ErrAssignmentConflict), errors.Is(err, store.ErrRevisionConflict):
+		return apierror.Detail(codes.Aborted, "ASSIGNMENT_CONFLICT", "environment assignment base changed", "reread_target", false)
+	case errors.Is(err, store.ErrAssignmentLimit):
+		return apierror.Detail(codes.ResourceExhausted, "RESOURCE_LIMIT", "controller assignment limit reached", "contact_operator", false)
+	case errors.Is(err, store.ErrIdempotencyConflict):
+		return apierror.Detail(codes.Aborted, "IDEMPOTENCY_CONFLICT", "idempotency key refers to another request", "use_new_key", false)
+	default:
+		return storageError(err)
+	}
+}

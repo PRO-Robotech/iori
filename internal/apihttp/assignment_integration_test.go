@@ -1,0 +1,574 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apihttp_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/apigrpc"
+	"github.com/PRO-Robotech/iori/internal/apihttp"
+	"github.com/PRO-Robotech/iori/internal/service"
+	"github.com/PRO-Robotech/iori/internal/spec"
+	"github.com/PRO-Robotech/iori/internal/store"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+const (
+	controllerA            = "controller-a"
+	controllerB            = "controller-b"
+	publicAudience         = "fixture-iori-public"
+	privateAudience        = "fixture-iori-controller"
+	publicControllerBearer = "public-controller-a"
+	peerA                  = "spiffe://fixture.iori/controller/a"
+	peerB                  = "spiffe://fixture.iori/controller/b"
+	assignPath             = environmentPath + ":assignController"
+	assignView             = environmentPath + "/controllerAssignment"
+)
+
+type assignmentAuthorities struct {
+	*testAuthorities
+	denyAssign, denyTarget, denyProject atomic.Bool
+	profileDown, planDown, planChanged  atomic.Bool
+	targetCheck, planCheck              atomic.Pointer[assignmentGate]
+}
+
+type assignmentCredentials struct {
+	*assignmentAuthorities
+	audience string
+}
+
+func (a assignmentCredentials) Audience() string { return a.audience }
+
+func (a assignmentCredentials) Authenticate(ctx context.Context, bearer string) (access.Actor, error) {
+	if bearer == publicControllerBearer {
+		if a.audience != publicAudience {
+			return access.Actor{}, access.ErrUnauthenticated
+		}
+		bearer = controllerA
+	}
+	return a.assignmentAuthorities.Authenticate(ctx, bearer)
+}
+
+type assignmentGate struct {
+	entered, release chan struct{}
+}
+
+func newAssignmentGate(t *testing.T, slot *atomic.Pointer[assignmentGate]) *assignmentGate {
+	t.Helper()
+	gate := &assignmentGate{entered: make(chan struct{}), release: make(chan struct{})}
+	slot.Store(gate)
+	return gate
+}
+
+func (g *assignmentGate) waitForCall(t *testing.T) {
+	t.Helper()
+	select {
+	case <-g.entered:
+	case <-time.After(4 * time.Second):
+		t.Fatal("controller read did not reach the authority")
+	}
+}
+
+func (g *assignmentGate) block(ctx context.Context) error {
+	if g == nil {
+		return nil
+	}
+	close(g.entered)
+	select {
+	case <-g.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (a *assignmentAuthorities) Authenticate(ctx context.Context, bearer string) (access.Actor, error) {
+	switch bearer {
+	case controllerA, controllerB, "rotated-client":
+		subject, client := bearer, "client-"+bearer
+		if bearer == "rotated-client" {
+			subject = controllerA
+		}
+		return access.Actor{SubjectID: "service_account:" + subject, ClientID: client, AccountID: fixtureAccount,
+			ExpiresAt: time.Now().Add(time.Minute)}, nil
+	default:
+		return a.testAuthorities.Authenticate(ctx, bearer)
+	}
+}
+
+func (a *assignmentAuthorities) Check(ctx context.Context, actor access.Actor, object, relation string) (bool, error) {
+	if a.unavailableDecision.Load() {
+		return false, access.ErrUnavailable
+	}
+	controller := actor.SubjectID == "service_account:"+controllerA || actor.SubjectID == "service_account:"+controllerB
+	if controller && object == "project:"+fixtureProject && relation == "v_get" {
+		return !a.denyProject.Load(), nil
+	}
+	if object == "iori_environment:"+fixtureEnvironment || object == "iori_environment:"+secondEnvironment {
+		switch relation {
+		case "v_assigncontroller":
+			return actor.SubjectID == "user:dl01" && !a.denyAssign.Load(), nil
+		case "v_readassignment", "v_readaudit":
+			return actor.SubjectID == "user:dl01", nil
+		case "v_readcontrollertarget":
+			if err := a.targetCheck.Swap(nil).block(ctx); err != nil {
+				return false, err
+			}
+			return controller && !a.denyTarget.Load(), nil
+		}
+	}
+	return a.testAuthorities.Check(ctx, actor, object, relation)
+}
+
+func (*assignmentAuthorities) ResolveProject(_ context.Context, id string) (service.ProjectReference, bool, error) {
+	if id != fixtureProject {
+		return service.ProjectReference{}, false, nil
+	}
+	return service.ProjectReference{AccountID: fixtureAccount, ProjectID: fixtureProject}, true, nil
+}
+
+func (*assignmentAuthorities) ApplicationConfirmed(_ context.Context, address store.Address) (bool, error) {
+	return address == (store.Address{AccountID: fixtureAccount, ProjectID: fixtureProject, ApplicationID: fixtureApplication}), nil
+}
+
+func (a *assignmentAuthorities) ReadControllerProfile(_ context.Context, peer string) (apigrpc.ControllerProfile, bool, error) {
+	if a.profileDown.Load() {
+		return apigrpc.ControllerProfile{}, false, access.ErrUnavailable
+	}
+	var subject string
+	switch peer {
+	case peerA:
+		subject = controllerA
+	case peerB:
+		subject = controllerB
+	default:
+		return apigrpc.ControllerProfile{}, false, nil
+	}
+	return apigrpc.ControllerProfile{PeerURI: peer, AccountID: fixtureAccount,
+		SubjectID: "service_account:" + subject, ClientID: "client-" + subject}, true, nil
+}
+
+func (a *assignmentAuthorities) PlanAssignment(ctx context.Context, query service.AssignmentPlanQuery) (service.AssignmentPlan, error) {
+	if query.PinnedTargetsDigest != "" {
+		if err := a.planCheck.Swap(nil).block(ctx); err != nil {
+			return service.AssignmentPlan{}, err
+		}
+	}
+	if a.planDown.Load() {
+		return service.AssignmentPlan{}, access.ErrUnavailable
+	}
+	targets := []store.FenceTarget{{Kind: "workloads", TargetID: "fixture-owner-a"}}
+	if query.ControllerSubjectID == controllerB || a.planChanged.Load() {
+		targets = append(targets, store.FenceTarget{Kind: "workloads", TargetID: "fixture-owner-b"})
+	}
+	return service.AssignmentPlan{Address: query.Address, ControllerSubjectID: query.ControllerSubjectID,
+		Generation: query.Generation, Revision: query.Revision, Targets: targets}, nil
+}
+
+func TestW4Assignments(t *testing.T) {
+	socket := os.Getenv("IORI_DL01_SOCKET")
+	if socket == "" {
+		t.Skip("run scripts/test-dl01.sh '^TestW4Assignments$' with isolated PostgreSQL")
+	}
+	ctx := t.Context()
+	admin := testPool(t, socket, "iori_dl01_admin")
+	var isolated bool
+	if err := admin.QueryRow(ctx, `SELECT current_setting('cluster_name') = 'iori-dl01'
+		AND inet_server_addr() IS NULL AND current_user = 'iori_dl01_admin'`).Scan(&isolated); err != nil || !isolated {
+		t.Fatalf("isolated PostgreSQL fixture required: %v", err)
+	}
+	mustExec(t, admin, `CREATE ROLE iori_assignment_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`)
+	mustExec(t, admin, `GRANT iori_runtime TO iori_assignment_runtime`)
+	mustExec(t, admin, `INSERT INTO iori.applications (account_id, project_id, application_id, name, confirmed)
+		VALUES ($1,$2,$3,'assignment',true)`, fixtureAccount, fixtureProject, fixtureApplication)
+	mustExec(t, admin, `INSERT INTO iori.environments (account_id, project_id, application_id, environment_id, name, confirmed)
+		VALUES ($1,$2,$3,$4,'staging',true),($1,$2,$3,$5,'production',true)`, fixtureAccount, fixtureProject, fixtureApplication, fixtureEnvironment, secondEnvironment)
+	authorities := &assignmentAuthorities{testAuthorities: new(testAuthorities)}
+	repo, err := store.New(testPool(t, socket, "iori_assignment_runtime"), authorities)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preconditions, err := service.NewPreconditionKeys("assign", map[string][]byte{"assign": bytes.Repeat([]byte{0x71}, 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cursors, err := service.NewCursorKeys("cursor", map[string][]byte{"cursor": bytes.Repeat([]byte{0x72}, 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := service.New(repo, authorities, authorities, testManifest{authorities.testAuthorities}, preconditions,
+		service.SpecRules{CurrentVersion: spec.Version1, Normalize: spec.NormalizeDL01})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err = svc.WithReservations(repo, authorities)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err = svc.WithAssignments(repo, authorities, cursors)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err = svc.WithAudit(repo, cursors)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpHandler, err := apihttp.New(svc, authorities, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	public := httptest.NewTLSServer(httpHandler)
+	t.Cleanup(public.Close)
+	get := func(path string) httpResult {
+		return callHTTP(ctx, public.Client(), public.URL, http.MethodGet, path, "", "", fixtureToken)
+	}
+	post := func(path, body, key string) httpResult {
+		return callHTTP(ctx, public.Client(), public.URL, http.MethodPost, path, body, key, fixtureToken)
+	}
+	privateA, privateB := serveAssignmentControllers(t, svc, authorities)
+	a := ioriv1.NewInternalControllerServiceClient(privateA)
+	b := ioriv1.NewInternalControllerServiceClient(privateB)
+	actor := func(bearer string) context.Context {
+		return metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+bearer, "x-subject-id", "forged-operator"))
+	}
+	desired := &ioriv1.GetTargetRequest{EnvironmentId: fixtureEnvironment}
+	project := &ioriv1.ListTargetsRequest{ProjectId: fixtureProject}
+	checkCode := func(want codes.Code, err error) {
+		t.Helper()
+		if status.Code(err) != want {
+			t.Fatalf("wanted gRPC %s, got %v", want, err)
+		}
+	}
+	readAssignment := func() *ioriv1.AssignmentView {
+		t.Helper()
+		view := new(ioriv1.AssignmentView)
+		get(assignView).decode(t, view)
+		return view
+	}
+	newOperation := func(result httpResult, generation int64) *operation.Operation {
+		t.Helper()
+		op := new(operation.Operation)
+		result.decode(t, op)
+		receipt := new(ioriv1.AssignmentReceipt)
+		if !op.GetDone() || op.GetResponse().UnmarshalTo(receipt) != nil || receipt.GetGeneration() != generation ||
+			receipt.GetAddress().GetProjectId() != fixtureProject || receipt.GetResult() != "requested" {
+			t.Fatalf("wrong assignment receipt: %v", op)
+		}
+		return op
+	}
+	body := func(subject string, base int64) string {
+		return fmt.Sprintf(`{"controllerSubjectId":%q,"expectedGeneration":"%d"}`, subject, base)
+	}
+
+	if empty := readAssignment(); empty.GetState() != "not_requested" || empty.LastGeneration == nil || empty.GetLastGeneration() != 0 || empty.Pending != nil || empty.Active != nil {
+		t.Fatalf("wrong empty assignment projection: %v", empty)
+	}
+	_, err = a.GetTarget(actor(controllerA), desired)
+	checkCode(codes.NotFound, err)
+	for _, bad := range []string{`"0"`, `{"controllerSubjectId":"controller-a","expectedGeneration":0}`, `{"controllerSubjectId":"controller-a","expectedGeneration":"00"}`} {
+		post(assignPath, bad, "w4-invalid-wire-shape").fail(t, http.StatusBadRequest, codes.InvalidArgument, "INVALID_BODY")
+	}
+	post(assignPath, body(controllerA, 1), "w4-conflict-initial-generation").fail(t, http.StatusConflict, codes.Aborted, "ASSIGNMENT_CONFLICT")
+	authorities.denyAssign.Store(true)
+	post(assignPath, body(controllerA, 0), "w4-forbidden-assignment").fail(t, http.StatusForbidden, codes.PermissionDenied, "FORBIDDEN_ACTION")
+	authorities.denyAssign.Store(false)
+	first := newOperation(post(assignPath, body(controllerA, 0), "w4-first-assignment"), 1)
+	if pending := readAssignment(); pending.GetState() != "pending_barrier" || pending.GetLastGeneration() != 1 ||
+		pending.GetPending().GetControllerSubjectId() != controllerA || pending.GetPending().ActivatedAt != nil || pending.Active != nil || pending.GetPlanState() != "usable" {
+		t.Fatalf("wrong pending projection: %v", pending)
+	}
+
+	target, err := a.GetTarget(actor(controllerA), desired)
+	if err != nil || target.GetTarget().GetMode() != "pending_barrier" || target.GetTarget().GetGeneration() != 1 || target.Current != nil ||
+		target.GetPlanState() != "usable" || len(target.ProtectedTargets) != 1 || target.ProtectedTargets[0].GetTargetId() != "fixture-owner-a" {
+		t.Fatalf("own mTLS target without a declaration: %v, %v", target, err)
+	}
+	_, err = b.GetTarget(actor(controllerB), desired)
+	checkCode(codes.NotFound, err)
+	_, err = a.GetTarget(actor(controllerB), desired)
+	checkCode(codes.Unauthenticated, err)
+	_, err = a.GetTarget(actor(publicControllerBearer), desired)
+	checkCode(codes.Unauthenticated, err)
+	_, err = a.GetTarget(actor("rotated-client"), desired)
+	checkCode(codes.Unauthenticated, err)
+	authorities.profileDown.Store(true)
+	_, err = a.GetTarget(actor(controllerA), desired)
+	checkCode(codes.Unavailable, err)
+	authorities.profileDown.Store(false)
+	privateOps := operation.NewOperationServiceClient(privateA)
+	_, err = privateOps.Get(actor(controllerA), &operation.GetOperationRequest{OperationId: first.GetId()})
+	checkCode(codes.NotFound, err)
+	get("/kacho.cloud.iori.v1.InternalControllerService/GetTarget").fail(t, http.StatusNotFound, codes.NotFound, "TARGET_NOT_FOUND")
+
+	view := new(ioriv1.EnvironmentView)
+	get(environmentPath).decode(t, view)
+	acceptedSpec := new(operation.Operation)
+	post(environmentPath+":replaceSpec", replaceBody(webSpec(8080), view.GetWritePrecondition()), "w4-spec-at-generation-one").decode(t, acceptedSpec)
+	target, err = a.GetTarget(actor(controllerA), desired)
+	if err != nil || target.GetCurrent().GetRevision() != 1 || target.GetTarget().GetRevision() != 1 || target.GetTarget().GetMode() != "pending_barrier" {
+		t.Fatalf("pending target does not match stored declaration: %v, %v", target, err)
+	}
+	authorities.planChanged.Store(true)
+	target, err = a.GetTarget(actor(controllerA), desired)
+	if err != nil || target.GetPlanState() != "outdated" || len(target.GetProtectedTargets()) != 1 || readAssignment().GetPlanState() != "outdated" {
+		t.Fatalf("new uncovered area altered the old plan: %v, %v", target, err)
+	}
+	authorities.planChanged.Store(false)
+
+	// Seed the result of a future barrier transaction to exercise active reads.
+	mustExec(t, admin, `INSERT INTO iori.assignment_activations
+		(account_id, project_id, application_id, environment_id, generation, activated_at, base_revision, evidence)
+		SELECT account_id, project_id, application_id, environment_id, generation, requested_at, 1, '{"fixture":true}'::jsonb
+		FROM iori.assignment_generations WHERE environment_id = $1 AND generation = 1`, fixtureEnvironment)
+	mustExec(t, admin, `UPDATE iori.assignment_heads SET active_generation = latest_generation WHERE environment_id = $1`, fixtureEnvironment)
+	if active := readAssignment(); active.GetState() != "active" || active.GetActive().GetGeneration() != 1 || active.Pending != nil {
+		t.Fatalf("wrong active projection: %v", active)
+	}
+	target, err = a.GetTarget(actor(controllerA), desired)
+	if err != nil || target.GetTarget().GetMode() != "active" || target.GetTarget().GetGeneration() != 1 || target.GetCurrent().GetRevision() != 1 {
+		t.Fatalf("wrong active controller target: %v, %v", target, err)
+	}
+
+	results := make(chan httpResult, 2)
+	for _, key := range []string{"w4-race-assignment-first", "w4-race-assignment-second"} {
+		go func() { results <- post(secondPath+":assignController", body(controllerA, 0), key) }()
+	}
+	race := []httpResult{<-results, <-results}
+	if race[1].status == http.StatusOK {
+		race[0], race[1] = race[1], race[0]
+	}
+	newOperation(race[0], 1)
+	race[1].fail(t, http.StatusConflict, codes.Aborted, "ASSIGNMENT_CONFLICT")
+
+	page, err := a.ListTargets(actor(controllerA), &ioriv1.ListTargetsRequest{ProjectId: fixtureProject, PageSize: proto.Int32(1)})
+	if err != nil || len(page.GetTargets()) != 1 || page.GetNextPageToken() == "" {
+		t.Fatalf("first controller page: %v, %v", page, err)
+	}
+	next := &ioriv1.ListTargetsRequest{ProjectId: fixtureProject, PageSize: proto.Int32(1), PageToken: page.NextPageToken}
+	continued, err := a.ListTargets(actor(controllerA), next)
+	if err != nil || len(continued.GetTargets()) != 1 || continued.NextPageToken != nil ||
+		page.GetTargets()[0].GetAddress().GetEnvironmentId() == continued.GetTargets()[0].GetAddress().GetEnvironmentId() {
+		t.Fatalf("controller page repeated or leaked a cursor: %v, %v", continued, err)
+	}
+	_, err = b.ListTargets(actor(controllerB), next)
+	checkCode(codes.InvalidArgument, err)
+	authorities.denyProject.Store(true)
+	_, err = a.ListTargets(actor(controllerA), project)
+	checkCode(codes.NotFound, err)
+	authorities.denyProject.Store(false)
+	authorities.denyTarget.Store(true)
+	empty, err := a.ListTargets(actor(controllerA), project)
+	if err != nil || len(empty.GetTargets()) != 0 || empty.NextPageToken != nil {
+		t.Fatalf("denied target leaked a row or continuation: %v, %v", empty, err)
+	}
+	_, err = a.GetTarget(actor(controllerA), desired)
+	checkCode(codes.NotFound, err)
+	authorities.denyTarget.Store(false)
+
+	newOperation(post(assignPath, body(controllerB, 1), "w4-transfer-controller"), 2)
+	if view := readAssignment(); view.GetState() != "pending_barrier" || view.GetPending().GetGeneration() != 2 ||
+		view.GetActive().GetGeneration() != 1 || view.GetActive().GetControllerSubjectId() != controllerA {
+		t.Fatalf("pending transfer did not preserve the last activation as history: %v", view)
+	}
+	_, err = a.GetTarget(actor(controllerA), desired)
+	checkCode(codes.NotFound, err)
+	page, err = a.ListTargets(actor(controllerA), project)
+	if err != nil || len(page.GetTargets()) != 1 || page.GetTargets()[0].GetAddress().GetEnvironmentId() != secondEnvironment || page.NextPageToken != nil {
+		t.Fatalf("superseded target leaked to the old owner: %v, %v", page, err)
+	}
+	target, err = b.GetTarget(actor(controllerB), desired)
+	if err != nil || target.GetTarget().GetGeneration() != 2 || target.GetTarget().GetMode() != "pending_barrier" || len(target.GetProtectedTargets()) != 2 {
+		t.Fatalf("new owner did not get the complete pending plan: %v, %v", target, err)
+	}
+	newOperation(post(assignPath, body(controllerB, 2), "w4-same-controller-new-generation"), 3)
+	authorities.planDown.Store(true)
+	replay := newOperation(post(assignPath, body(controllerA, 0), "w4-first-assignment"), 1)
+	if !proto.Equal(replay, first) {
+		t.Fatal("historical replay replaced the original assignment receipt")
+	}
+	post(assignPath, body(controllerB, 0), "w4-first-assignment").fail(t, http.StatusConflict, codes.Aborted, "IDEMPOTENCY_CONFLICT")
+	post(assignPath, body(controllerB, 3), "w4-plan-dependency-down").fail(t, http.StatusServiceUnavailable, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+	authorities.planDown.Store(false)
+	read := new(operation.Operation)
+	get("/operations/"+first.GetId()).decode(t, read)
+	if !proto.Equal(first, read) || readAssignment().GetLastGeneration() != 3 {
+		t.Fatalf("Operation.Get or replay advanced the assignment: %v", read)
+	}
+	authorities.denyAssign.Store(true)
+	get("/operations/"+first.GetId()).fail(t, http.StatusNotFound, codes.NotFound, "TARGET_NOT_FOUND")
+	authorities.denyAssign.Store(false)
+	audit := new(ioriv1.ListAuditEventsResponse)
+	get(environmentPath+"/auditEvents").decode(t, audit)
+	var generations []int64
+	for _, event := range audit.GetAuditEvents() {
+		if event.GetAction() == "AssignController" && event.GetOutcome() == "requested" && event.Revision == nil {
+			generations = append(generations, event.GetAssignmentGeneration())
+		}
+	}
+	slices.Sort(generations)
+	if !slices.Equal(generations, []int64{1, 2, 3}) {
+		t.Fatalf("assignment audit is incomplete or duplicated: %v", audit)
+	}
+
+	t.Run("assignment_changes_while_controller_reads", func(t *testing.T) {
+		secondAssignment := secondPath + ":assignController"
+		gate := newAssignmentGate(t, &authorities.targetCheck)
+		type pageResult struct {
+			page *ioriv1.ListTargetsResponse
+			err  error
+		}
+		pages := make(chan pageResult, 1)
+		list := func() {
+			page, err := a.ListTargets(actor(controllerA), project)
+			pages <- pageResult{page, err}
+		}
+		go list()
+		gate.waitForCall(t)
+		newOperation(post(secondAssignment, body(controllerA, 1), "w4-list-race-same-owner"), 2)
+		close(gate.release)
+		result := <-pages
+		if result.err != nil || len(result.page.GetTargets()) != 1 ||
+			result.page.GetTargets()[0].GetGeneration() != 2 || result.page.NextPageToken != nil {
+			t.Fatalf("same owner lost the current target during pagination: %v (%v)", result.page, result.err)
+		}
+
+		plan := newAssignmentGate(t, &authorities.planCheck)
+		results := make(chan error, 1)
+		second := &ioriv1.GetTargetRequest{EnvironmentId: secondEnvironment}
+		go func() {
+			_, err := a.GetTarget(actor(controllerA), second)
+			results <- err
+		}()
+		plan.waitForCall(t)
+		newOperation(post(secondAssignment, body(controllerA, 2), "w4-get-race-same-owner"), 3)
+		close(plan.release)
+		checkCode(codes.Unavailable, <-results)
+		current, err := a.GetTarget(actor(controllerA), second)
+		if err != nil || current.GetTarget().GetGeneration() != 3 {
+			t.Fatalf("reread could not see the current plan: %v (%v)", current, err)
+		}
+
+		gate = newAssignmentGate(t, &authorities.targetCheck)
+		go list()
+		gate.waitForCall(t)
+		newOperation(post(assignPath, body(controllerA, 3), "w4-list-race-unchecked-target"), 4)
+		close(gate.release)
+		checkCode(codes.Unavailable, (<-pages).err)
+	})
+}
+
+func serveAssignmentControllers(t *testing.T, svc *service.Service, authorities *assignmentAuthorities) (*grpc.ClientConn, *grpc.ClientConn) {
+	t.Helper()
+	ca := assignmentCertificate(t, 1, nil, "")
+	serverTLS := assignmentCertificate(t, 2, &ca, "")
+	certA := assignmentCertificate(t, 3, &ca, peerA)
+	certB := assignmentCertificate(t, 4, &ca, peerB)
+	roots := x509.NewCertPool()
+	roots.AddCert(ca.Leaf)
+	audiences := apigrpc.ControllerAudiences{Public: publicAudience, Private: privateAudience}
+	public := assignmentCredentials{authorities, publicAudience}
+	actor, err := public.Authenticate(t.Context(), publicControllerBearer)
+	if err != nil || actor.SubjectID != "service_account:"+controllerA {
+		t.Fatalf("fixture public credential must authenticate to the same controller identity: %v", err)
+	}
+	if _, err := apigrpc.NewBoundControllerVerifier(public, authorities, audiences); err == nil {
+		t.Fatal("private verifier accepted a public authenticator")
+	}
+	private := assignmentCredentials{authorities, privateAudience}
+	verifier, err := apigrpc.NewBoundControllerVerifier(private, authorities, audiences)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := apigrpc.New(serverTLS, roots, verifier, svc.Controller(private), svc.Operations())
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		if err := <-done; err != nil && err != grpc.ErrServerStopped {
+			t.Error(err)
+		}
+	})
+	client := func(cert tls.Certificate) *grpc.ClientConn {
+		t.Helper()
+		cc, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
+			RootCAs: roots, ServerName: "localhost", MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert},
+		})))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cc.Close() })
+		return cc
+	}
+	return client(certA), client(certB)
+}
+
+func assignmentCertificate(t *testing.T, serial int64, signer *tls.Certificate, peer string) tls.Certificate {
+	t.Helper()
+	key, secret, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	template := x509.Certificate{SerialNumber: big.NewInt(serial), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, BasicConstraintsValid: true}
+	issuer, signingKey := &template, secret
+	if signer == nil {
+		template.IsCA = true
+		template.KeyUsage |= x509.KeyUsageCertSign
+	} else {
+		issuer, signingKey = signer.Leaf, signer.PrivateKey.(ed25519.PrivateKey)
+		if peer == "" {
+			template.DNSNames = []string{"localhost"}
+			template.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+		} else {
+			uri, err := url.Parse(peer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			template.URIs = []*url.URL{uri}
+			template.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+		}
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &template, issuer, key, signingKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: secret, Leaf: cert}
+}

@@ -20,20 +20,24 @@ type AuditEvent struct {
 	Result                     string
 	EventAt                    time.Time
 	Revision                   *int64
+	AssignmentGeneration       *int64
 }
 
 // ListAuditEvents reads exact, locally confirmed Environment events in a scoped snapshot.
 func (s *Store) ListAuditEvents(ctx context.Context, address Address, after *pagetoken.Cursor, limit int) ([]AuditEvent, error) {
 	const selectEvents = `SELECT a.event_id::text, a.operation_id, a.request_id, r.committed_at,
-		r.subject_id, r.client_id, r.rpc, r.result, r.revision, a.account_id, a.project_id, a.application_id, a.environment_id
+		r.subject_id, r.client_id, r.rpc, r.result, r.revision,
+		CASE WHEN r.rpc = '` + AssignControllerRPC + `' THEN (pg_catalog.to_jsonb(r)->>'assignment_generation')::bigint END,
+		a.account_id, a.project_id, a.application_id, a.environment_id
 		FROM iori.operation_receipts AS r JOIN iori.audit_events AS a
 		USING (account_id, project_id, application_id, environment_id, operation_id)
 		WHERE (r.account_id, r.project_id, r.application_id, r.environment_id) = ($1, $2, $3, $4)
-		AND r.audience = $5 AND r.rpc IN ($6, $7, $8, $9)`
-	const afterEvent = ` AND r.committed_at <= $11 AND (r.committed_at, a.event_id) < ($11, $12::text::uuid)`
-	const order = ` ORDER BY r.committed_at DESC, a.event_id DESC LIMIT $10`
+		AND r.audience = $5 AND r.rpc = ANY($6)`
+	const afterEvent = ` AND r.committed_at <= $8 AND (r.committed_at, a.event_id) < ($8, $9::text::uuid)`
+	const order = ` ORDER BY r.committed_at DESC, a.event_id DESC LIMIT $7`
 	query := selectEvents
-	args := append(address.args(), PublicAudience, CreateApplicationRPC, CreateEnvironmentRPC, ConfirmEnvironmentRPC, ReplaceSpecRPC, limit)
+	rpcs := []string{CreateApplicationRPC, CreateEnvironmentRPC, ConfirmEnvironmentRPC, ReplaceSpecRPC, AssignControllerRPC}
+	args := append(address.args(), PublicAudience, rpcs, limit)
 	if after != nil {
 		query += afterEvent
 		args = append(args, after.CreatedAt, after.ID)
@@ -64,7 +68,7 @@ func (s *Store) ListAuditEvents(ctx context.Context, address Address, after *pag
 func scanAuditEvent(row pgx.CollectableRow) (AuditEvent, error) {
 	var event AuditEvent
 	err := row.Scan(&event.ID, &event.OperationID, &event.RequestID, &event.EventAt,
-		&event.SubjectID, &event.ClientID, &event.RPC, &event.Result, &event.Revision,
+		&event.SubjectID, &event.ClientID, &event.RPC, &event.Result, &event.Revision, &event.AssignmentGeneration,
 		&event.Address.AccountID, &event.Address.ProjectID, &event.Address.ApplicationID, &event.Address.EnvironmentID)
 	return event, err
 }

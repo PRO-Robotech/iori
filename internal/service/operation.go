@@ -76,12 +76,23 @@ func (o *Operations) receipt(ctx context.Context, id string) (*store.Receipt, er
 func (o *Operations) authorizeReceipt(ctx context.Context, caller attempt, scope *store.ReceiptScope) error {
 	s := o.deployment
 	expected := scope.Address
-	if scope.RPC != store.ReplaceSpecRPC && s.reservations == nil {
+	if scope.RPC != store.ReplaceSpecRPC && scope.RPC != store.AssignControllerRPC && s.reservations == nil {
 		return apierror.NotFound()
 	}
 	switch scope.RPC {
 	case store.ReplaceSpecRPC:
 		env, err := s.authorizedEnvironment(ctx, caller, expected.EnvironmentID, writeSpec, false)
+		if err != nil {
+			return err
+		}
+		if env.Address == expected {
+			return nil
+		}
+	case store.AssignControllerRPC:
+		if !s.AssignmentsEnabled() {
+			return apierror.NotFound()
+		}
+		env, err := s.authorizedEnvironment(ctx, caller, expected.EnvironmentID, assignController, false)
 		if err != nil {
 			return err
 		}
@@ -140,6 +151,14 @@ func operationMessage(receipt *store.Receipt) (*operation.Operation, error) {
 		description = "Replace environment specification"
 		result = &ioriv1.ReplaceSpecReceipt{
 			Address: environment, CommittedAt: at, Revision: receipt.Revision, Result: receipt.Result,
+		}
+	case store.AssignControllerRPC:
+		if receipt.AssignmentGeneration <= 0 || receipt.Result != store.ResultRequested {
+			return nil, apierror.Dependency()
+		}
+		description = "Request controller assignment"
+		result = &ioriv1.AssignmentReceipt{
+			Address: environment, CommittedAt: at, Generation: receipt.AssignmentGeneration, Result: receipt.Result,
 		}
 	case store.CreateApplicationRPC:
 		description = "Reserve application"

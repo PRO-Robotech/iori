@@ -69,6 +69,7 @@ type Receipt struct {
 	Address                                                Address
 	RequestHash                                            []byte
 	RuleVersion, Revision                                  int64
+	AssignmentGeneration                                   int64
 	CommittedAt                                            time.Time
 }
 
@@ -237,10 +238,10 @@ func (s *Store) FindReceipt(ctx context.Context, address Address, subject, key, 
 }
 
 func findReceipt(ctx context.Context, tx pgx.Tx, address Address, subject, key, ownerAccountID, rpc string) (*Receipt, error) {
-	const query = `SELECT ` + receiptColumns + ` FROM iori.operation_receipts
+	query := `SELECT ` + receiptProjection(rpc) + ` FROM iori.operation_receipts
 		WHERE (account_id, project_id, application_id, environment_id) = ($1, $2, $3, $4)
 		AND subject_id = $5 AND idempotency_key = $6 AND rpc = $7`
-	receipt, err := scanReceipt(tx.QueryRow(ctx, query, append(address.args(), subject, key, rpc)...))
+	receipt, err := scanReceiptForRPC(tx.QueryRow(ctx, query, append(address.args(), subject, key, rpc)...), rpc)
 	if err == nil && receipt != nil && receipt.OwnerAccountID != ownerAccountID {
 		return nil, ErrNotFound
 	}
@@ -270,11 +271,11 @@ func (s *Store) GetReceipt(ctx context.Context, operationID string) (*Receipt, e
 	}
 	var receipt *Receipt
 	err = s.protected(ctx, scope.Address, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
-		const query = `SELECT ` + receiptColumns + ` FROM iori.operation_receipts
+		query := `SELECT ` + receiptProjection(scope.RPC) + ` FROM iori.operation_receipts
 			WHERE (account_id, project_id, application_id, environment_id) = ($1, $2, $3, $4)
-			AND operation_id = $5`
+			AND operation_id = $5 AND rpc = $6`
 		var err error
-		receipt, err = scanReceipt(tx.QueryRow(ctx, query, append(scope.Address.args(), operationID)...))
+		receipt, err = scanReceiptForRPC(tx.QueryRow(ctx, query, append(scope.Address.args(), operationID, scope.RPC)...), scope.RPC)
 		return true, err
 	})
 	if err != nil {
@@ -283,12 +284,27 @@ func (s *Store) GetReceipt(ctx context.Context, operationID string) (*Receipt, e
 	return receipt, nil
 }
 
+func receiptProjection(rpc string) string {
+	if rpc == AssignControllerRPC {
+		return receiptColumns + `, assignment_generation`
+	}
+	return receiptColumns
+}
+
 func scanReceipt(row pgx.Row) (*Receipt, error) {
+	return scanReceiptForRPC(row, "")
+}
+
+func scanReceiptForRPC(row pgx.Row, rpc string) (*Receipt, error) {
 	var receipt Receipt
-	err := row.Scan(&receipt.ID, &receipt.Key, &receipt.SubjectID, &receipt.SubjectKind, &receipt.ClientID,
+	fields := []any{&receipt.ID, &receipt.Key, &receipt.SubjectID, &receipt.SubjectKind, &receipt.ClientID,
 		&receipt.RPC, &receipt.Result, &receipt.Address.AccountID, &receipt.Address.ProjectID, &receipt.Address.ApplicationID,
 		&receipt.Address.EnvironmentID, &receipt.RequestHash, &receipt.RuleVersion, &receipt.Revision, &receipt.CommittedAt,
-		&receipt.OwnerAccountID)
+		&receipt.OwnerAccountID}
+	if rpc == AssignControllerRPC {
+		fields = append(fields, &receipt.AssignmentGeneration)
+	}
+	err := row.Scan(fields...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -315,12 +331,11 @@ func databaseCommitTime(ctx context.Context, tx pgx.Tx) (time.Time, error) {
 }
 
 func writeReceipt(ctx context.Context, tx pgx.Tx, receipt Receipt, requestID string, proof *ProofBinding) error {
-	const insertReceipt = `INSERT INTO iori.operation_receipts
-		(account_id, project_id, application_id, environment_id, operation_id, idempotency_key,
+	columns := `account_id, project_id, application_id, environment_id, operation_id, idempotency_key,
 		subject_id, subject_kind, client_id, rpc, audience, request_hash, rule_version, committed_at, result, revision,
-		owner_account_id, proof_issuer, proof_type, proof_jti, proof_digest)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NULLIF($16::bigint, 0), $17,
-			$18, $19, $20, $21)`
+		owner_account_id, proof_issuer, proof_type, proof_jti, proof_digest`
+	values := `$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NULLIF($16::bigint, 0), $17,
+		$18, $19, $20, $21`
 	args := append(receipt.Address.args(), receipt.ID, receipt.Key,
 		receipt.SubjectID, receipt.SubjectKind, receipt.ClientID, receipt.RPC, PublicAudience,
 		receipt.RequestHash, receipt.RuleVersion, receipt.CommittedAt, receipt.Result, receipt.Revision, receipt.OwnerAccountID)
@@ -329,6 +344,12 @@ func writeReceipt(ctx context.Context, tx pgx.Tx, receipt Receipt, requestID str
 	} else {
 		args = append(args, proof.Issuer, proof.Type, proof.JTI, proof.PayloadDigest[:])
 	}
+	if receipt.RPC == AssignControllerRPC {
+		columns += ", assignment_generation"
+		values += ", $22"
+		args = append(args, receipt.AssignmentGeneration)
+	}
+	insertReceipt := `INSERT INTO iori.operation_receipts (` + columns + `) VALUES (` + values + `)`
 	_, err := tx.Exec(ctx, insertReceipt, args...)
 	if err != nil {
 		return fmt.Errorf("write operation receipt: %w", err)
