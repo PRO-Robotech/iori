@@ -6,7 +6,7 @@
 
 ### Локальная сборка и профиль оператора
 
-Соберите `iori` из корня репозитория. Для вызовов CLI нужен доступный HTTPS API Iori и действующее удостоверение Kaname для этой установки. В сборке доступны `spec validate`, `deploy`, `resume`, `operation get`, `spec history`, `spec show` и `status`. Чтение истории и статуса пока проверяется через тестовый HTTPS API.
+Соберите `iori` из корня репозитория. Для вызовов CLI нужен доступный HTTPS API Iori и действующее удостоверение Kaname для этой установки. В сборке доступны `spec validate`, `deploy`, `resume`, `operation get`, `spec history`, `spec show` и `status`. Серверное чтение истории проверено через HTTPS и PostgreSQL. Для проверки `status` пока используется тестовый HTTPS API.
 
 ```sh
 GOWORK=off go build -mod=readonly -trimpath -o ./iori ./cmd/iori
@@ -32,6 +32,7 @@ export IORI_PROFILE=demo
 export IORI_TOKEN_FILE=/path/to/kaname-access-token
 ./iori spec validate --env "$ENVIRONMENT_ID" --spec spec.json
 ./iori deploy --env "$ENVIRONMENT_ID" --spec spec.json
+./iori spec history --env "$ENVIRONMENT_ID"
 ```
 
 Используйте подтверждённое окружение и разрешённую неизменяемую ссылку на OCI-образ в `spec.json`. `deploy` выводит квитанцию записи Iori и сообщает путь журнала в stderr. Если ответ потерялся, передайте этот путь в `./iori resume --intent-file PATH`. Для раннего локального среза ожидание готовности проверяется с тестовым источником статуса. [Проверка локального API](platform.md#локальная-проверка-dl01)
