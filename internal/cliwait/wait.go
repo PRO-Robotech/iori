@@ -128,17 +128,13 @@ func Wait(ctx context.Context, reader StatusReader, environmentID string, revisi
 		}
 		result.Revision = status.GetRevision()
 		if status.GetResult() == "ready" {
-			window := status.GetFreshUntil().AsTime().Sub(status.GetEvaluatedAt().AsTime())
-			elapsed := received.Sub(started)
-			if window > elapsed {
-				freshUntil := received.Add(window - elapsed)
-				now := time.Now()
-				if err := deadlineError(ctx, now); err != nil {
-					return result, err
-				}
-				if now.Before(freshUntil) {
-					return Result{Revision: result.Revision, Status: status, Meta: meta, FreshUntil: freshUntil}, nil
-				}
+			freshUntil := readinessDeadline(status, started, received)
+			now := time.Now()
+			if err := deadlineError(ctx, now); err != nil {
+				return result, err
+			}
+			if now.Before(freshUntil) {
+				return Result{Revision: result.Revision, Status: status, Meta: meta, FreshUntil: freshUntil}, nil
 			}
 		} else {
 			result.Status, result.Meta = status, meta

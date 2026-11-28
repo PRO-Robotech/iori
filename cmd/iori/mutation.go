@@ -36,7 +36,7 @@ type mutationResult struct {
 
 func runMutation(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
 	var spec *ioriv1.ApplicationSpec
-	if cmd.name == "deploy" {
+	if cmd.name == "deploy" || cmd.name == "promote" {
 		var err error
 		spec, err = readSpec(cmd.specFile)
 		if err != nil {
@@ -52,9 +52,14 @@ func runMutation(ctx context.Context, cmd command, stdout, stderr io.Writer) int
 	defer session.client.CloseIdleConnections()
 
 	var result mutationResult
-	if cmd.name == "deploy" {
+	switch cmd.name {
+	case "deploy":
 		result, err = deploy(ctx, session, cmd, spec, stderr)
-	} else {
+	case "rollback":
+		result, err = rollback(ctx, session, cmd, stderr)
+	case "promote":
+		result, err = promote(ctx, session, cmd, spec, stderr)
+	case "resume":
 		result, err = resume(ctx, session, cmd.intentFile, stderr)
 	}
 	code = mutationExitCode(err)
@@ -121,20 +126,26 @@ func deploy(ctx context.Context, session profileSession, cmd command, spec *iori
 		precondition = view.GetWritePrecondition()
 	}
 	input := &ioriv1.ReplaceSpecInput{WritePrecondition: precondition, Spec: spec}
-	body, err := ioriclient.EncodeReplaceSpec(input)
-	if err != nil {
-		return result, err
-	}
-	intent, err := cliintent.New(cliintent.Deploy, session.client.Origin(), session.actor, address, precondition, body, source)
-	if err != nil {
-		return result, err
-	}
-	journal, err := cliintent.Create(ctx, cmd.intentFile, intent)
+	journal, err := createSpecIntent(ctx, session, cmd.intentFile, cliintent.Deploy, address, input, source)
 	if err != nil {
 		return result, err
 	}
 	defer journal.Close()
-	return applyIntent(ctx, session.client, journal, intent, input, stderr)
+	return applyIntent(ctx, session.client, journal, input, stderr)
+}
+
+func createSpecIntent(ctx context.Context, session profileSession, path string, kind cliintent.Kind,
+	address *ioriv1.EnvironmentAddress, input *ioriv1.ReplaceSpecInput, source cliintent.Source,
+) (*cliintent.Journal, error) {
+	body, err := ioriclient.EncodeReplaceSpec(input)
+	if err != nil {
+		return nil, err
+	}
+	intent, err := cliintent.New(kind, session.client.Origin(), session.actor, address, input.GetWritePrecondition(), body, source)
+	if err != nil {
+		return nil, err
+	}
+	return cliintent.Create(ctx, path, intent)
 }
 
 func resume(ctx context.Context, session profileSession, path string, stderr io.Writer) (mutationResult, error) {
@@ -148,7 +159,7 @@ func resume(ctx context.Context, session profileSession, path string, stderr io.
 	if err := record.CheckIdentity(session.client.Origin(), session.actor); err != nil {
 		return result, err
 	}
-	if record.Kind != cliintent.Deploy {
+	if record.Kind != cliintent.Deploy && record.Kind != cliintent.Rollback && record.Kind != cliintent.Promote {
 		return result, errUnsupportedKind
 	}
 	if record.Receipt != nil {
@@ -170,9 +181,18 @@ func resume(ctx context.Context, session profileSession, path string, stderr io.
 		result.meta.RequestID = record.Attempt.RequestID
 		return result, fmt.Errorf("%w (%s)", errSavedConflict, record.Attempt.Conflict)
 	}
-	spec, err := readSpec(record.Source.SpecPath)
+	var spec *ioriv1.ApplicationSpec
+	switch record.Kind {
+	case cliintent.Deploy, cliintent.Promote:
+		spec, err = readSpec(record.Source.SpecPath)
+		if err != nil {
+			return result, errResumeSource
+		}
+	case cliintent.Rollback:
+		spec, result.meta, err = resumeRollback(ctx, session.client, record)
+	}
 	if err != nil {
-		return result, errResumeSource
+		return result, err
 	}
 	input := &ioriv1.ReplaceSpecInput{WritePrecondition: record.WritePrecondition, Spec: spec}
 	body, err := ioriclient.EncodeReplaceSpec(input)
@@ -182,15 +202,16 @@ func resume(ctx context.Context, session profileSession, path string, stderr io.
 	if err := record.CheckBody(record.Target, body); err != nil {
 		return result, err
 	}
-	return applyIntent(ctx, session.client, journal, record.Intent, input, stderr)
+	return applyIntent(ctx, session.client, journal, input, stderr)
 }
 
-func applyIntent(ctx context.Context, client *ioriclient.Client, journal *cliintent.Journal, intent cliintent.Intent,
+func applyIntent(ctx context.Context, client *ioriclient.Client, journal *cliintent.Journal,
 	input *ioriv1.ReplaceSpecInput, stderr io.Writer,
 ) (mutationResult, error) {
 	if _, err := fmt.Fprintln(stderr, "Iori intent file", journal.Path()); err != nil {
 		return mutationResult{}, errors.New("cannot report the Iori intent path")
 	}
+	intent := journal.Record().Intent
 	address := intent.Target.Address()
 	op, meta, err := client.ReplaceSpec(ctx, address, input, intent.IdempotencyKey)
 	if err != nil {
@@ -251,11 +272,12 @@ func mutationExitCode(err error) int {
 	case errors.Is(err, errSavedConflict):
 		return 6
 	case errors.Is(err, errPrecondition), errors.Is(err, errResumeSource), errors.Is(err, errUnsupportedKind),
+		errors.Is(err, errRollbackPlan), errors.Is(err, errPromotionPlan),
 		errors.Is(err, cliintent.ErrExists), errors.Is(err, cliintent.ErrNotFound), errors.Is(err, cliintent.ErrUnsafeFile),
 		errors.Is(err, cliintent.ErrInvalidRecord), errors.Is(err, cliintent.ErrBodyMismatch):
 		return 2
 	default:
-		return ioriclient.ExitCode(err)
+		return cliwait.ExitCode(err)
 	}
 }
 

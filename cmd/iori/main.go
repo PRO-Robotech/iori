@@ -31,13 +31,16 @@ const usage = `Usage:
   iori operation get --id ID
   iori status --env ID [--revision N] [--watch --timeout 10m]
   iori deploy --env ID --spec FILE [--intent-file PATH] [--write-precondition-file PATH] [--wait --timeout 10m]
+  iori rollback --env ID --to N [--intent-file PATH] [--wait --timeout 10m]
+  iori promote --from-env SRC --revision R --env DST --spec FILE [--intent-file PATH] [--wait --timeout 10m]
   iori resume --intent-file PATH [--wait --timeout 10m]
 
 Commands accept --profile NAME and --output json.`
 
 type command struct {
 	name, profile, output, envID, specFile, revision, operationID, pageToken string
-	intentFile, preconditionFile                                             string
+	intentFile, preconditionFile, fromEnv                                    string
+	rollbackTo, sourceRevision                                               int64
 	pageSize                                                                 int
 	watch, wait                                                              bool
 	timeout                                                                  time.Duration
@@ -59,7 +62,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
-	if cmd.name == "deploy" || cmd.name == "resume" {
+	switch cmd.name {
+	case "deploy", "rollback", "promote", "resume":
 		return runMutation(ctx, cmd, stdout, stderr)
 	}
 	var revision *int64
@@ -156,6 +160,7 @@ func parseCommand(args []string) (command, error) {
 	flags.SetOutput(io.Discard)
 	flags.StringVar(&cmd.profile, "profile", profile, "Iori profile")
 	flags.StringVar(&cmd.output, "output", "json", "output format")
+	var rollbackTo string
 	requiresEnv := cmd.name != "operation get" && cmd.name != "resume"
 	if requiresEnv {
 		flags.StringVar(&cmd.envID, "env", "", "environment ID")
@@ -174,13 +179,20 @@ func parseCommand(args []string) (command, error) {
 		flags.StringVar(&cmd.revision, "revision", "", "revision number")
 		flags.BoolVar(&cmd.watch, "watch", false, "wait for the exact revision")
 		flags.DurationVar(&cmd.timeout, "timeout", 10*time.Minute, "watch timeout")
-	case "deploy", "resume":
+	case "deploy", "rollback", "promote", "resume":
 		flags.StringVar(&cmd.intentFile, "intent-file", "", "mutation recovery file")
 		flags.BoolVar(&cmd.wait, "wait", false, "wait for the committed revision")
 		flags.DurationVar(&cmd.timeout, "timeout", cliwait.DefaultTimeout, "wait timeout")
-		if cmd.name == "deploy" {
+		switch cmd.name {
+		case "deploy":
 			flags.StringVar(&cmd.specFile, "spec", "", "declaration file")
 			flags.StringVar(&cmd.preconditionFile, "write-precondition-file", "", "trusted write precondition file")
+		case "rollback":
+			flags.StringVar(&rollbackTo, "to", "", "historical revision number")
+		case "promote":
+			flags.StringVar(&cmd.fromEnv, "from-env", "", "source environment ID")
+			flags.StringVar(&cmd.revision, "revision", "", "source revision number")
+			flags.StringVar(&cmd.specFile, "spec", "", "target declaration file")
 		}
 	default:
 		return cmd, errors.New("unknown Iori command")
@@ -189,7 +201,7 @@ func parseCommand(args []string) (command, error) {
 		return cmd, err
 	} else if err != nil || flags.NArg() != 0 || cmd.output != "json" || cmd.pageSize < 0 || cmd.pageSize > 100 || cmd.timeout < 0 ||
 		(cmd.name == "operation get" && cmd.operationID == "") || (requiresEnv && cmd.envID == "") ||
-		((cmd.name == "spec validate" || cmd.name == "deploy") && cmd.specFile == "") ||
+		((cmd.name == "spec validate" || cmd.name == "deploy" || cmd.name == "promote") && cmd.specFile == "") ||
 		(cmd.name == "spec show" && cmd.revision == "") || (cmd.name == "resume" && cmd.intentFile == "") {
 		return cmd, errors.New("invalid arguments for the Iori command")
 	}
@@ -201,6 +213,23 @@ func parseCommand(args []string) (command, error) {
 	})
 	if emptyPathFlag {
 		return cmd, errors.New("an explicit Iori file flag requires a path")
+	}
+	if cmd.name == "rollback" {
+		number, err := strconv.ParseInt(rollbackTo, 10, 64)
+		if err != nil || number < 1 || strconv.FormatInt(number, 10) != rollbackTo {
+			return cmd, errors.New("invalid Iori rollback revision")
+		}
+		cmd.rollbackTo = number
+	}
+	if cmd.name == "promote" {
+		if !validPromotionEnvironmentID(cmd.fromEnv) || !validPromotionEnvironmentID(cmd.envID) || cmd.fromEnv == cmd.envID {
+			return cmd, errors.New("Iori promotion requires two different environment IDs")
+		}
+		number, err := strconv.ParseInt(cmd.revision, 10, 64)
+		if err != nil || number < 1 || strconv.FormatInt(number, 10) != cmd.revision {
+			return cmd, errors.New("invalid Iori promotion source revision")
+		}
+		cmd.sourceRevision = number
 	}
 	return cmd, nil
 }

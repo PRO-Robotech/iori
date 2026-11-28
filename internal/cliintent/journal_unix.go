@@ -232,6 +232,9 @@ func (f *journalFile) put(ctx context.Context, raw, previous []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
 	if previous == nil {
 		// A hard link publishes a complete, synced file without replacing an
 		// existing path, even when another program races with the CLI.
