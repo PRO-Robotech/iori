@@ -35,6 +35,7 @@ import (
 
 const (
 	confirmationToken        = "w2-test-provisioner"
+	confirmationSecondToken  = "w2-test-provisioner-second-session"
 	confirmationSubject      = "service_account:w2-provisioner"
 	confirmationClient       = "w2-provisioner-client"
 	confirmationCreator      = "user:dl01"
@@ -69,6 +70,8 @@ type confirmationAuthority struct {
 	appRegistration atomic.Int32
 	envRegistration atomic.Int32
 	revokeEditor    atomic.Bool
+	revokeReserver  atomic.Bool
+	reserverGate    atomic.Pointer[confirmationReserverGate]
 	revokeAppAction atomic.Bool
 	revokeEnvAction atomic.Bool
 }
@@ -78,12 +81,17 @@ type confirmationTarget struct {
 	createdAt time.Time
 }
 
+type confirmationReserverGate struct {
+	entered, release chan struct{}
+	err              error
+}
+
 func (a *confirmationAuthority) now() time.Time {
 	return time.Unix(a.epoch.Load(), 0).UTC()
 }
 
 func (a *confirmationAuthority) Authenticate(ctx context.Context, bearer string) (access.Actor, error) {
-	if bearer == confirmationToken {
+	if bearer == confirmationToken || bearer == confirmationSecondToken {
 		return access.Actor{
 			SubjectID: confirmationSubject, ClientID: confirmationClient, AccountID: fixtureAccount,
 			ExpiresAt: time.Now().Add(time.Minute),
@@ -99,6 +107,9 @@ func (a *confirmationAuthority) Check(_ context.Context, actor access.Actor, obj
 	target := a.target.Load()
 	if target != nil && actor.SubjectID == confirmationCreator && object == "iori_environment:"+target.env.EnvironmentID {
 		return relation == "v_readaudit", nil
+	}
+	if target != nil && actor.SubjectID == confirmationCreator && object == "iori_application:"+target.app.ApplicationID {
+		return relation == "v_readapplication" || (relation == "v_reserveenvironment" && !a.revokeReserver.Load()), nil
 	}
 	if actor.SubjectID != confirmationSubject || actor.ClientID != confirmationClient ||
 		target == nil || object != "iori_application:"+target.app.ApplicationID {
@@ -152,6 +163,24 @@ func (a *confirmationAuthority) ApplicationConfirmed(_ context.Context, address 
 func (a *confirmationAuthority) CheckProjectEditor(_ context.Context, provisioner access.Actor, creatorSubjectID, projectID string) (bool, error) {
 	return provisioner.SubjectID == confirmationSubject && provisioner.ClientID == confirmationClient &&
 		creatorSubjectID == confirmationCreator && projectID == fixtureProject && !a.revokeEditor.Load(), nil
+}
+
+func (a *confirmationAuthority) CheckEnvironmentReserver(ctx context.Context, provisioner access.Actor, creatorSubjectID, applicationID string) (bool, error) {
+	target := a.target.Load()
+	if target == nil || applicationID != target.app.ApplicationID || creatorSubjectID != confirmationCreator ||
+		provisioner.SubjectID != confirmationSubject || provisioner.ClientID != confirmationClient {
+		return false, nil
+	}
+	if gate := a.reserverGate.Swap(nil); gate != nil {
+		close(gate.entered)
+		select {
+		case <-gate.release:
+			return false, gate.err
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
+	return !a.revokeReserver.Load(), nil
 }
 
 func (a *confirmationAuthority) CheckRegistration(_ context.Context, query service.RegistrationQuery) (service.RegistrationSnapshot, error) {
@@ -308,10 +337,13 @@ func TestW2ConfirmRegistration(t *testing.T) {
 	crossProject := target.app
 	crossProject.ProjectID = confirmationOtherProject
 	crossProjectProof := signRegistration(t, signing, crossProject, target.createdAt, proofTime, appJTI)
+	sendConfirmation := func(ctx context.Context, path, proof, key, token string) httpResult {
+		return request(ctx, http.MethodPost, path,
+			fmt.Sprintf(`{"catalogRevision":%q,"registrationProof":%q}`, confirmationCatalog, proof), key, token)
+	}
 	confirm := func(t *testing.T, path, proof, key string) httpResult {
 		t.Helper()
-		return request(t.Context(), http.MethodPost, path,
-			fmt.Sprintf(`{"catalogRevision":%q,"registrationProof":%q}`, confirmationCatalog, proof), key, confirmationToken)
+		return sendConfirmation(t.Context(), path, proof, key, confirmationToken)
 	}
 
 	t.Run("pending_application_blocks_environment", func(t *testing.T) {
@@ -360,6 +392,12 @@ func TestW2ConfirmRegistration(t *testing.T) {
 	}
 	assertConfirmationState(t, admin, target, true, false, 2)
 
+	t.Run("initial_environment_requires_original_project_editor", func(t *testing.T) {
+		authorities.revokeEditor.Store(true)
+		defer authorities.revokeEditor.Store(false)
+		confirm(t, envPath, envProof, envKey).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+		assertConfirmationState(t, admin, target, true, false, 2)
+	})
 	t.Run("current_environment_registration_required", func(t *testing.T) {
 		defer authorities.envRegistration.Store(int32(registrationPresent))
 		authorities.envRegistration.Store(int32(registrationMissing))
@@ -419,6 +457,10 @@ func TestW2ConfirmRegistration(t *testing.T) {
 			{"environment", envPath, envKey, envProof, firstEnv, envOp, &authorities.revokeEnvAction, &authorities.envRegistration},
 		} {
 			t.Run(confirmation.kind, func(t *testing.T) {
+				if confirmation.kind == "environment" {
+					authorities.revokeEditor.Store(true)
+					defer authorities.revokeEditor.Store(false)
+				}
 				defer confirmation.revoke.Store(false)
 				defer confirmation.registration.Store(int32(registrationPresent))
 				path := "/operations/" + confirmation.op.GetId()
@@ -456,6 +498,108 @@ func TestW2ConfirmRegistration(t *testing.T) {
 			confirm(t, envPath, envProof, envKey).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
 		})
 		assertConfirmationState(t, admin, target, true, true, 3)
+	})
+
+	reserveAdditional := func(t *testing.T, name string) (store.Address, time.Time, string) {
+		t.Helper()
+		reserved := new(operation.Operation)
+		request(t.Context(), http.MethodPost, "/iori/v1/environments",
+			fmt.Sprintf(`{"applicationId":%q,"name":%q}`, target.app.ApplicationID, name),
+			"w2-confirm-reserve-"+name, fixtureToken).decode(t, reserved)
+		reservation := new(ioriv1.EnvironmentReservationReceipt)
+		if !reserved.GetDone() || reserved.GetResponse().UnmarshalTo(reservation) != nil {
+			t.Fatalf("invalid Environment reservation: %v", reserved)
+		}
+		address := target.env
+		address.EnvironmentID = reservation.GetEnvironment().GetEnvironmentId()
+		createdAt := reservation.GetCommittedAt().AsTime()
+		authorities.target.Store(&confirmationTarget{app: target.app, env: address, createdAt: createdAt})
+		t.Cleanup(func() { authorities.target.Store(target) })
+		return address, createdAt, reserved.GetId()
+	}
+
+	t.Run("additional_environment_requires_reserver_on_its_application", func(t *testing.T) {
+		authorities.revokeEditor.Store(true)
+		defer authorities.revokeEditor.Store(false)
+		defer authorities.revokeReserver.Store(false)
+		address, createdAt, reserveID := reserveAdditional(t, "additional")
+		path := "/iori/v1/environments/" + address.EnvironmentID + ":confirmRegistration"
+		const key = "w2-confirm-additional-env"
+		proof := signRegistration(t, signing, address, createdAt, authorities.now(), uuid.NewString())
+		t.Run("reservation_provenance_must_match_exact_timestamp", func(t *testing.T) {
+			const update = `UPDATE iori.operation_receipts SET committed_at = $2 WHERE operation_id = $1`
+			mustExec(t, admin, update, reserveID, createdAt.Add(time.Microsecond))
+			defer mustExec(t, admin, update, reserveID, createdAt)
+			failure := confirm(t, path, proof, key)
+			failure.fail(t, 503, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+			if bytes.Contains(failure.body, []byte(reserveID)) || bytes.Contains(failure.body, []byte(confirmationCreator)) {
+				t.Fatal("confirmation error exposed reservation provenance")
+			}
+			assertEnvironmentConfirmationState(t, admin, address, false, 1)
+		})
+		authorities.revokeReserver.Store(true)
+		confirm(t, path, proof, key).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+		assertEnvironmentConfirmationState(t, admin, address, false, 1)
+		authorities.revokeReserver.Store(false)
+		decodeConfirmation(t, confirm(t, path, proof, key), address)
+		assertEnvironmentConfirmationState(t, admin, address, true, 2)
+
+		authorities.revokeReserver.Store(true)
+		already := new(operation.Operation)
+		confirm(t, path, proof, key+"-already").decode(t, already)
+		receipt := new(ioriv1.RegistrationReceipt)
+		if !already.GetDone() || already.GetResponse().UnmarshalTo(receipt) != nil || receipt.GetResult() != "already_confirmed" {
+			t.Fatalf("expected a receipt for an already confirmed Environment: %v", already)
+		}
+		assertEnvironmentConfirmationState(t, admin, address, true, 3)
+	})
+
+	t.Run("late_initiator_check_failure_survives_concurrent_confirmation", func(t *testing.T) {
+		for _, test := range []struct {
+			name      string
+			err       error
+			status    int
+			code      codes.Code
+			reason    string
+			challenge string
+		}{
+			{"revoked", access.ErrUnauthenticated, http.StatusUnauthorized, codes.Unauthenticated, "AUTHN_REQUIRED", `Bearer realm="iori", error="invalid_token"`},
+			{"unavailable", access.ErrUnavailable, http.StatusServiceUnavailable, codes.Unavailable, "DEPENDENCY_UNAVAILABLE", ""},
+		} {
+			for _, keys := range []string{"same", "distinct"} {
+				t.Run(test.name+"/"+keys, func(t *testing.T) {
+					address, createdAt, _ := reserveAdditional(t, "race-"+test.name+"-"+keys)
+					assertEnvironmentConfirmationState(t, admin, address, false, 1)
+					path := "/iori/v1/environments/" + address.EnvironmentID + ":confirmRegistration"
+					proof := signRegistration(t, signing, address, createdAt, authorities.now(), uuid.NewString())
+					ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+					defer cancel()
+					gate := &confirmationReserverGate{entered: make(chan struct{}), release: make(chan struct{}), err: test.err}
+					authorities.reserverGate.Store(gate)
+					defer authorities.reserverGate.Store(nil)
+					const firstKey = "w2-confirm-race-first"
+					winnerKey := firstKey
+					if keys == "distinct" {
+						winnerKey = "w2-confirm-race-winner"
+					}
+					waiting := make(chan httpResult, 1)
+					go func() { waiting <- sendConfirmation(ctx, path, proof, firstKey, confirmationToken) }()
+					select {
+					case <-gate.entered:
+					case <-ctx.Done():
+						t.Fatal("pending confirmation did not reach the initiator check")
+					}
+					winner := decodeConfirmation(t, sendConfirmation(ctx, path, proof, winnerKey, confirmationSecondToken), address)
+					close(gate.release)
+					failed := <-waiting
+					failed.fail(t, test.status, test.code, test.reason)
+					if failed.header.Get("WWW-Authenticate") != test.challenge || bytes.Contains(failed.body, []byte(winner.GetId())) {
+						t.Fatal("late initiator check failure exposed the winning operation or returned an unexpected challenge")
+					}
+					assertEnvironmentConfirmationState(t, admin, address, true, 2)
+				})
+			}
+		}
 	})
 }
 
@@ -530,5 +674,20 @@ func assertConfirmationState(t *testing.T, db *pgxpool.Pool, target *confirmatio
 		environments != 1 || proofs != wantProofs {
 		t.Fatalf("confirmation state app=%t env=%t receipts=%d audits=%d environments=%d proofs=%d err=%v; want app=%t env=%t receipts=%d audits=%d environments=1 proofs=%d",
 			app, env, receipts, audits, environments, proofs, err, wantApp, wantEnv, wantMutations, wantMutations, wantProofs)
+	}
+}
+
+func assertEnvironmentConfirmationState(t *testing.T, db *pgxpool.Pool, address store.Address, wantConfirmed bool, wantMutations int) {
+	t.Helper()
+	var confirmed bool
+	var receipts, audits int
+	err := db.QueryRow(t.Context(), `SELECT confirmed,
+		(SELECT count(*) FROM iori.operation_receipts WHERE (account_id, project_id, application_id, environment_id) = ($1, $2, $3, $4)),
+		(SELECT count(*) FROM iori.audit_events WHERE (account_id, project_id, application_id, environment_id) = ($1, $2, $3, $4))
+		FROM iori.environments WHERE (account_id, project_id, application_id, environment_id) = ($1, $2, $3, $4)`,
+		address.AccountID, address.ProjectID, address.ApplicationID, address.EnvironmentID).Scan(&confirmed, &receipts, &audits)
+	if err != nil || confirmed != wantConfirmed || receipts != wantMutations || audits != wantMutations {
+		t.Fatalf("Environment confirmed=%t receipts=%d audits=%d err=%v; want confirmed=%t receipts and audits=%d",
+			confirmed, receipts, audits, err, wantConfirmed, wantMutations)
 	}
 }

@@ -105,7 +105,7 @@ func TestKanameLateTokenCutoffAndAttemptExpiry(t *testing.T) {
 func TestKanameChecksStoredInitiatorWithCurrentCredential(t *testing.T) {
 	ctx := WithTraceID(t.Context(), "request-123")
 	authority, fixture := newAuthority(t)
-	fixture.initiatorQuestion.Store(true)
+	fixture.initiatorQuestion.Store(projectInitiatorQuestion)
 	fixture.allowed.Store(true)
 	actor, err := authority.Authenticate(ctx, fixture.bearer)
 	if err != nil {
@@ -119,6 +119,32 @@ func TestKanameChecksStoredInitiatorWithCurrentCredential(t *testing.T) {
 	allowed, err = authority.CheckProjectEditor(ctx, actor, "user:creator-1", "project-1")
 	if !errors.Is(err, ErrUnauthenticated) || allowed || fixture.checks.Load() != 1 {
 		t.Fatalf("revoked provisioner attempted stored-subject access: %v, %v", allowed, err)
+	}
+}
+
+const (
+	projectInitiatorQuestion int32 = iota + 1
+	environmentInitiatorQuestion
+	initiatorApplicationID = "iap-00000000000000001"
+)
+
+func TestKanameChecksEnvironmentReserverWithCurrentCredential(t *testing.T) {
+	ctx := WithTraceID(t.Context(), "request-123")
+	authority, fixture := newAuthority(t)
+	fixture.initiatorQuestion.Store(environmentInitiatorQuestion)
+	fixture.allowed.Store(true)
+	actor, err := authority.Authenticate(ctx, fixture.bearer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed, err := authority.CheckEnvironmentReserver(ctx, actor, "user:creator-1", initiatorApplicationID)
+	if err != nil || !allowed || fixture.checks.Load() != 1 {
+		t.Fatalf("stored Environment reserver decision = %v, %v", allowed, err)
+	}
+	fixture.revoked.Store(true)
+	allowed, err = authority.CheckEnvironmentReserver(ctx, actor, "user:creator-1", initiatorApplicationID)
+	if !errors.Is(err, ErrUnauthenticated) || allowed || fixture.checks.Load() != 1 {
+		t.Fatalf("revoked provisioner attempted Environment reserver check: %v, %v", allowed, err)
 	}
 }
 
@@ -228,7 +254,7 @@ type testKaname struct {
 	allowed            atomic.Bool
 	revoked            atomic.Bool
 	permissionFailure  atomic.Bool
-	initiatorQuestion  atomic.Bool
+	initiatorQuestion  atomic.Int32
 	sessionFailure     atomic.Bool
 	introspections     atomic.Int32
 	sessionChecks      atomic.Int32
@@ -239,8 +265,11 @@ type testKaname struct {
 func (k *testKaname) Check(ctx context.Context, req *iamv1.CheckRequest) (*iamv1.CheckResponse, error) {
 	k.checks.Add(1)
 	wantSubject, wantObject, wantRelation := "user:usr1", "iori_environment:env1", "v_writespec"
-	if k.initiatorQuestion.Load() {
+	switch k.initiatorQuestion.Load() {
+	case projectInitiatorQuestion:
 		wantSubject, wantObject, wantRelation = "user:creator-1", "project:project-1", "editor"
+	case environmentInitiatorQuestion:
+		wantSubject, wantObject, wantRelation = "user:creator-1", "iori_application:"+initiatorApplicationID, "v_reserveenvironment"
 	}
 	if req.SubjectId != wantSubject || req.Object != wantObject || req.Relation != wantRelation ||
 		req.Consistency != iamv1.CheckRequest_HIGHER_CONSISTENCY || req.TraceId != "request-123" ||

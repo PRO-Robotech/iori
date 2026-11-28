@@ -24,6 +24,7 @@ const (
 var (
 	ErrProofConflict                 = errors.New("registration proof ID is already bound to different claims")
 	ErrRegistrationParentUnconfirmed = errors.New("registration parent is not confirmed")
+	errEnvironmentReservationSource  = errors.New("invalid environment reservation provenance")
 )
 
 // Registration contains immutable reservation metadata and the local confirmation flags.
@@ -33,6 +34,13 @@ type Registration struct {
 	Creator         *Creator
 	Confirmed       bool
 	ParentConfirmed bool
+}
+
+// EnvironmentReservation identifies the immutable origin of an Environment reservation.
+type EnvironmentReservation struct {
+	RPC         string
+	Creator     Creator
+	CommittedAt time.Time
 }
 
 type ConfirmationRequest struct {
@@ -86,6 +94,41 @@ func (s *Store) FindConfirmationReceipt(ctx context.Context, request Confirmatio
 		return nil, err
 	}
 	return receipt, nil
+}
+
+// ReadEnvironmentReservation retrieves the sole public reserve receipt for the exact Environment.
+func (s *Store) ReadEnvironmentReservation(ctx context.Context, address Address) (EnvironmentReservation, error) {
+	const query = `SELECT rpc, result, audience, subject_id, subject_kind, client_id, committed_at
+		FROM iori.operation_receipts
+		WHERE (account_id, project_id, application_id, environment_id) = ($1, $2, $3, $4)
+		AND rpc IN ($5, $6) LIMIT 2`
+	var origin EnvironmentReservation
+	err := s.protected(ctx, address, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+		rows, err := tx.Query(ctx, query, append(address.args(), CreateApplicationRPC, CreateEnvironmentRPC)...)
+		if err != nil {
+			return false, fmt.Errorf("query environment reservation provenance: %w", err)
+		}
+		defer rows.Close()
+		if !rows.Next() {
+			if err := rows.Err(); err != nil {
+				return false, err
+			}
+			return false, errEnvironmentReservationSource
+		}
+		var result, audience string
+		if err := rows.Scan(&origin.RPC, &result, &audience, &origin.Creator.SubjectID, &origin.Creator.SubjectKind,
+			&origin.Creator.ClientID, &origin.CommittedAt); err != nil {
+			return false, fmt.Errorf("read environment reservation provenance: %w", err)
+		}
+		if rows.Next() || result != ResultReserved || audience != PublicAudience {
+			return false, errEnvironmentReservationSource
+		}
+		return true, rows.Err()
+	})
+	if err != nil {
+		return EnvironmentReservation{}, err
+	}
+	return origin, nil
 }
 
 // ConfirmRegistration serializes confirmation for the exact reservation. The caller must

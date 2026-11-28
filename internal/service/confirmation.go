@@ -62,6 +62,10 @@ type ProjectEditorReader interface {
 	CheckProjectEditor(ctx context.Context, provisioner access.Actor, creatorSubjectID, projectID string) (bool, error)
 }
 
+type EnvironmentReserverReader interface {
+	CheckEnvironmentReserver(ctx context.Context, provisioner access.Actor, creatorSubjectID, applicationID string) (bool, error)
+}
+
 type ProvisionerProfile struct {
 	SubjectID string
 	ClientID  string
@@ -82,6 +86,7 @@ type ConfirmationConfig struct {
 type confirmationRepository interface {
 	GetRegistration(context.Context, string, string) (store.Registration, error)
 	FindConfirmationReceipt(context.Context, store.ConfirmationRequest) (*store.Receipt, error)
+	ReadEnvironmentReservation(context.Context, store.Address) (store.EnvironmentReservation, error)
 	ConfirmRegistration(context.Context, store.ConfirmationRequest, func(store.Registration, *store.Receipt) (store.ProofBinding, error)) (*store.Receipt, error)
 }
 
@@ -166,6 +171,13 @@ func (s *Service) confirmRegistration(ctx context.Context, rpc, id string, input
 		CreatedAt: row.CreatedAt, ActiveCatalogRevision: cfg.config.CatalogRevision, ProvisionerProfile: profile,
 	})
 	registryErr := cfg.checkRegistry(ctx, query)
+	var initiatorAllowed bool
+	if rpc == store.ConfirmEnvironmentRPC && !row.Confirmed {
+		initiatorAllowed, err = cfg.environmentInitiatorAllowed(ctx, caller.actor, row)
+		if err != nil {
+			return nil, err
+		}
+	}
 	receipt, err = cfg.repo.ConfirmRegistration(ctx, mutation,
 		func(locked store.Registration, existing *store.Receipt) (store.ProofBinding, error) {
 			if !sameReservation(row, locked) {
@@ -173,6 +185,14 @@ func (s *Service) confirmRegistration(ctx context.Context, rpc, id string, input
 			}
 			if existing != nil {
 				return store.ProofBinding{}, registrationReadError(registryErr, true)
+			}
+			if rpc == store.ConfirmEnvironmentRPC && !locked.Confirmed {
+				if row.Confirmed {
+					return store.ProofBinding{}, apierror.Dependency()
+				}
+				if !initiatorAllowed {
+					return store.ProofBinding{}, apierror.NotFound()
+				}
 			}
 			if proofErr != nil {
 				return store.ProofBinding{}, confirmationError(proofErr)
@@ -189,6 +209,36 @@ func (s *Service) confirmRegistration(ctx context.Context, rpc, id string, input
 		return nil, confirmationError(err)
 	}
 	return operationMessage(receipt)
+}
+
+func (c *confirmation) environmentInitiatorAllowed(ctx context.Context, provisioner access.Actor, row store.Registration) (bool, error) {
+	origin, err := c.repo.ReadEnvironmentReservation(ctx, row.Address)
+	if err != nil {
+		return false, storageError(err)
+	}
+	kind, subject, ok := strings.Cut(origin.Creator.SubjectID, ":")
+	if row.Creator == nil || *row.Creator != origin.Creator || !row.CreatedAt.Equal(origin.CommittedAt) || row.CreatedAt.IsZero() ||
+		!ok || (kind != "service_account" && kind != "user") || origin.Creator.SubjectKind != kind ||
+		!kanameIDPattern.MatchString(subject) || !kanameIDPattern.MatchString(origin.Creator.ClientID) {
+		return false, apierror.Dependency()
+	}
+	var allowed bool
+	switch origin.RPC {
+	case store.CreateApplicationRPC:
+		allowed, err = c.config.Initiators.CheckProjectEditor(ctx, provisioner, origin.Creator.SubjectID, row.Address.ProjectID)
+	case store.CreateEnvironmentRPC:
+		reservers, ok := c.config.Initiators.(EnvironmentReserverReader)
+		if !ok {
+			return false, apierror.Dependency()
+		}
+		allowed, err = reservers.CheckEnvironmentReserver(ctx, provisioner, origin.Creator.SubjectID, row.Address.ApplicationID)
+	default:
+		return false, apierror.Dependency()
+	}
+	if err != nil {
+		return false, authorityError(err)
+	}
+	return allowed, nil
 }
 
 func (s *Service) authorizeConfirmation(ctx context.Context, caller attempt, rpc, id string) (store.Registration, string, error) {
@@ -215,6 +265,10 @@ func (s *Service) authorizeConfirmation(ctx context.Context, caller attempt, rpc
 		return store.Registration{}, "", storageError(err)
 	}
 	if rpc == store.ConfirmEnvironmentRPC {
+		address := row.Address
+		if address.EnvironmentID != id || !validApplicationAddress(applicationAddress(address), address.ApplicationID) {
+			return store.Registration{}, "", apierror.NotFound()
+		}
 		if err := s.checkAccess(ctx, caller, "iori_application:"+row.Address.ApplicationID, "v_confirmenvironmentregistration", ""); err != nil {
 			return store.Registration{}, "", err
 		}

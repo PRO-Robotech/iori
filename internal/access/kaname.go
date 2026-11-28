@@ -226,11 +226,20 @@ func (k *Kaname) Check(ctx context.Context, actor Actor, object, relation string
 // CheckProjectEditor checks the persisted initiator of an application reservation.
 // The current provisioner still supplies the verified credential for this attempt.
 func (k *Kaname) CheckProjectEditor(ctx context.Context, provisioner Actor, creatorSubjectID, projectID string) (bool, error) {
+	return k.checkStoredInitiator(ctx, provisioner, creatorSubjectID, "project:"+projectID, "editor")
+}
+
+// CheckEnvironmentReserver checks the stored initiator on the exact parent Application.
+func (k *Kaname) CheckEnvironmentReserver(ctx context.Context, provisioner Actor, creatorSubjectID, applicationID string) (bool, error) {
+	return k.checkStoredInitiator(ctx, provisioner, creatorSubjectID, "iori_application:"+applicationID, "v_reserveenvironment")
+}
+
+func (k *Kaname) checkStoredInitiator(ctx context.Context, provisioner Actor, creatorSubjectID, object, relation string) (bool, error) {
 	kind, id, ok := strings.Cut(creatorSubjectID, ":")
 	if !ok || !canonicalID.MatchString(id) || (kind != "user" && kind != "service_account") {
 		return false, ErrUnavailable
 	}
-	return k.checkSubject(ctx, provisioner, creatorSubjectID, "project:"+projectID, "editor")
+	return k.checkSubject(ctx, provisioner, creatorSubjectID, object, relation)
 }
 
 func (k *Kaname) checkSubject(ctx context.Context, actor Actor, subjectID, object, relation string) (bool, error) {
