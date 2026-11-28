@@ -23,6 +23,9 @@ var reservationSQL string
 //go:embed migrations/20261128030000_registration_confirmations.sql
 var confirmationSQL string
 
+//go:embed migrations/20261128040000_audit_reads.sql
+var auditSQL string
+
 const migrationLock int64 = 0x694f52494d494752
 
 type migration struct {
@@ -34,6 +37,7 @@ var migrations = []migration{
 	{20261128010000, dl01SQL},
 	{20261128020000, reservationSQL},
 	{20261128030000, confirmationSQL},
+	{20261128040000, auditSQL},
 }
 
 // Migrate applies pending embedded schema migrations using an administrative connection.

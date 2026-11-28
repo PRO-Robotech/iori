@@ -97,6 +97,9 @@ func (a *confirmationAuthority) Check(_ context.Context, actor access.Actor, obj
 		return relation == "viewer" || (relation == "editor" && !a.revokeEditor.Load()), nil
 	}
 	target := a.target.Load()
+	if target != nil && actor.SubjectID == confirmationCreator && object == "iori_environment:"+target.env.EnvironmentID {
+		return relation == "v_readaudit", nil
+	}
 	if actor.SubjectID != confirmationSubject || actor.ClientID != confirmationClient ||
 		target == nil || object != "iori_application:"+target.app.ApplicationID {
 		return false, nil
@@ -109,6 +112,19 @@ func (a *confirmationAuthority) Check(_ context.Context, actor access.Actor, obj
 	default:
 		return false, nil
 	}
+}
+
+func (a *confirmationAuthority) Confirmed(ctx context.Context, address store.Address) (bool, error) {
+	target := a.target.Load()
+	if target == nil || address != target.env {
+		return a.testAuthorities.Confirmed(ctx, address)
+	}
+	app := fixtureRegistrationState(a.appRegistration.Load())
+	env := fixtureRegistrationState(a.envRegistration.Load())
+	if app == registrationUnavailable || env == registrationUnavailable {
+		return false, access.ErrUnavailable
+	}
+	return app == registrationPresent && env == registrationPresent, nil
 }
 
 func (a *confirmationAuthority) ResolveProject(_ context.Context, id string) (service.ProjectReference, bool, error) {
@@ -220,7 +236,7 @@ func TestW2ConfirmRegistration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc, err := service.New(repo, authorities, base, testManifest{base}, keys,
+	svc, err := service.New(repo, authorities, authorities, testManifest{base}, keys,
 		service.SpecRules{CurrentVersion: spec.Version1, Normalize: spec.NormalizeDL01})
 	if err != nil {
 		t.Fatal(err)
@@ -250,10 +266,18 @@ func TestW2ConfirmRegistration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	auditCursors, err := service.NewCursorKeys("audit", map[string][]byte{"audit": bytes.Repeat([]byte{0x44}, 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err = svc.WithAudit(repo, auditCursors)
+	if err != nil {
+		t.Fatal(err)
+	}
 	request := serveHTTP(t, svc, authorities)
 
 	applicationOp := new(operation.Operation)
-	request(ctx, http.MethodPost, "/iori/v1/applications",
+	reserveRequestID := request(ctx, http.MethodPost, "/iori/v1/applications",
 		fmt.Sprintf(`{"projectId":%q,"name":"w2-confirm","initialEnvironmentName":"staging"}`, fixtureProject),
 		"w2-confirm-reserve", fixtureToken).decode(t, applicationOp)
 	reservation := new(ioriv1.ApplicationReservationReceipt)
@@ -270,6 +294,8 @@ func TestW2ConfirmRegistration(t *testing.T) {
 	}
 	authorities.target.Store(target)
 	assertConfirmationState(t, admin, target, false, false, 1)
+	auditPath := "/iori/v1/environments/" + target.env.EnvironmentID + "/auditEvents"
+	request(ctx, http.MethodGet, auditPath, "", "", fixtureToken).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
 
 	appPath := "/iori/v1/applications/" + target.app.ApplicationID + ":confirmRegistration"
 	envPath := "/iori/v1/environments/" + target.env.EnvironmentID + ":confirmRegistration"
@@ -357,6 +383,27 @@ func TestW2ConfirmRegistration(t *testing.T) {
 		t.Fatalf("fresh Operation.Get did not return distinct Env confirmation receipt: %v", freshEnv)
 	}
 	assertConfirmationState(t, admin, target, true, true, 3)
+	t.Run("environment_audit_keeps_reservation_and_environment_confirmation", func(t *testing.T) {
+		page := new(ioriv1.ListAuditEventsResponse)
+		raw := request(t.Context(), http.MethodGet, auditPath, "", "", fixtureToken)
+		raw.decode(t, page)
+		want := map[string]struct{ request, action, outcome, actor string }{
+			applicationOp.GetId(): {reserveRequestID, "CreateApplication", "reserved", "dl01"},
+			envOp.GetId():         {firstEnv.header.Get("X-Request-Id"), "ConfirmEnvironmentRegistration", "confirmed", "w2-provisioner"},
+		}
+		for _, event := range page.GetAuditEvents() {
+			predicted, ok := want[event.GetOperationId()]
+			if !ok || event.GetRequestId() != predicted.request || event.GetAction() != predicted.action || event.GetOutcome() != predicted.outcome ||
+				event.GetSubjectId() != predicted.actor || event.GetAddress().GetEnvironmentId() != target.env.EnvironmentID ||
+				event.Revision != nil || event.AssignmentGeneration != nil {
+				t.Fatalf("unexpected reservation or confirmation audit projection: %v", event)
+			}
+			delete(want, event.GetOperationId())
+		}
+		if len(want) != 0 || page.NextPageToken != nil || bytes.Contains(raw.body, []byte(envProof)) {
+			t.Fatalf("environment audit is incomplete or contains private proof: %v", page)
+		}
+	})
 
 	t.Run("expired_proof_recovers_original_receipt_with_current_access", func(t *testing.T) {
 		authorities.epoch.Store(proofTime.Add(time.Minute).Unix())
@@ -403,6 +450,8 @@ func TestW2ConfirmRegistration(t *testing.T) {
 			authorities.appRegistration.Store(int32(registrationMissing))
 			defer authorities.appRegistration.Store(int32(registrationPresent))
 			request(t.Context(), http.MethodGet, "/operations/"+envOp.GetId(), "", "", confirmationToken).
+				fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+			request(t.Context(), http.MethodGet, auditPath, "", "", fixtureToken).
 				fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
 			confirm(t, envPath, envProof, envKey).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
 		})

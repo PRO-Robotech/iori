@@ -37,9 +37,10 @@ const (
 )
 
 var (
-	envPath = regexp.MustCompile(`^/iori/v1/environments/[^/:]+(?::(validateSpec|replaceSpec|confirmRegistration))?$`)
-	appPath = regexp.MustCompile(`^/iori/v1/applications/[^/:]+(?::(confirmRegistration))?$`)
-	opPath  = regexp.MustCompile(`^/operations/[^/:]+(?::(cancel))?$`)
+	envPath        = regexp.MustCompile(`^/iori/v1/environments/[^/:]+(?::(validateSpec|replaceSpec|confirmRegistration))?$`)
+	envRecordsPath = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/(specRevisions|auditEvents)(?:/([^/:]+))?$`)
+	appPath        = regexp.MustCompile(`^/iori/v1/applications/[^/:]+(?::(confirmRegistration))?$`)
+	opPath         = regexp.MustCompile(`^/operations/[^/:]+(?::(cancel))?$`)
 )
 
 // New registers the generated handlers through the same edge used by the server.
@@ -67,6 +68,7 @@ func New(svc *service.Service, authority access.Authority, ceremonyAvailable boo
 	return &edge{
 		next: mux, authority: authority, ceremonyAvailable: ceremonyAvailable,
 		reservationsEnabled: applications != nil, confirmationEnabled: svc.ConfirmationEnabled(), catalogEnabled: svc.CatalogEnabled(),
+		historyEnabled: svc.HistoryEnabled(), auditEnabled: svc.AuditEnabled(),
 	}, nil
 }
 
@@ -77,6 +79,8 @@ type edge struct {
 	reservationsEnabled bool
 	confirmationEnabled bool
 	catalogEnabled      bool
+	historyEnabled      bool
+	auditEnabled        bool
 }
 
 func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -182,6 +186,14 @@ func (e *edge) route(method, path string) (protoreflect.MessageDescriptor, bool)
 			return nil, method == http.MethodGet
 		}
 	}
+	if method == http.MethodGet {
+		if match := envRecordsPath.FindStringSubmatch(path); match != nil {
+			if match[1] == "specRevisions" {
+				return nil, e.historyEnabled
+			}
+			return nil, match[2] == "" && e.auditEnabled
+		}
+	}
 	if match := opPath.FindStringSubmatch(path); match != nil {
 		if match[1] == "cancel" {
 			return nil, method == http.MethodPost
@@ -192,6 +204,13 @@ func (e *edge) route(method, path string) (protoreflect.MessageDescriptor, bool)
 }
 
 func (e *edge) validateQuery(r *http.Request) error {
+	record := envRecordsPath.FindStringSubmatch(r.URL.Path)
+	if record != nil && record[2] != "" {
+		value, err := strconv.ParseInt(record[2], 10, 64)
+		if err != nil || value < 1 || strconv.FormatInt(value, 10) != record[2] {
+			return apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/revision", "FORMAT", "use a positive decimal revision")
+		}
+	}
 	if r.URL.RawQuery == "" {
 		return nil
 	}
@@ -207,7 +226,7 @@ func (e *edge) validateQuery(r *http.Request) error {
 	invalid := func() error {
 		return apierror.Detail(codes.InvalidArgument, "BAD_REQUEST", "invalid query parameters", "fix_input", false)
 	}
-	if parent == "" {
+	if parent == "" && (record == nil || record[2] != "") {
 		return invalid()
 	}
 	query, err := url.ParseQuery(r.URL.RawQuery)
@@ -215,7 +234,7 @@ func (e *edge) validateQuery(r *http.Request) error {
 		return invalid()
 	}
 	for key, values := range query {
-		if len(values) != 1 || (key != parent && key != "pageSize" && key != "pageToken" && key != "filter") {
+		if len(values) != 1 || (key != "pageSize" && key != "pageToken" && (parent == "" || key != parent && key != "filter")) {
 			return invalid()
 		}
 		if key == "pageSize" {

@@ -10,6 +10,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 func TestW2StoreConfirmationBoundaries(t *testing.T) {
@@ -44,7 +46,24 @@ func TestW2StoreConfirmationBoundaries(t *testing.T) {
 	})
 	reservationFixtureExec(t, cluster, `GRANT iori_runtime TO iori_w2_confirm_runtime`)
 	admin := reservationFixturePool(t, socket, adminRole, database)
-	if err := Migrate(ctx, admin); err != nil {
+	beforeAudit, err := admin.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = beforeAudit.Rollback(ctx) }()
+	for _, migration := range migrations {
+		if migration.version >= 20261128040000 {
+			break
+		}
+		if err := migration.run(ctx, beforeAudit, false); err != nil {
+			t.Fatal(err)
+		}
+		checksum := sha256.Sum256([]byte(migration.sql))
+		if _, err := beforeAudit.Exec(ctx, `INSERT INTO iori.schema_migrations (version, checksum) VALUES ($1,$2)`, migration.version, checksum[:]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := beforeAudit.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
 	runtime := reservationFixturePool(t, socket, runtimeRole, database)
@@ -184,6 +203,35 @@ func TestW2StoreConfirmationBoundaries(t *testing.T) {
 		assertReservationSQLState(t, err, "42501")
 		_, err = runtime.Exec(t.Context(), `DELETE FROM iori.registration_proofs`)
 		assertReservationSQLState(t, err, "42501")
+	})
+	t.Run("audit_migration_backfills_preexisting_reservation_and_confirmation", func(t *testing.T) {
+		if err := Migrate(t.Context(), admin); err != nil {
+			t.Fatal(err)
+		}
+		read := func() []AuditEvent {
+			t.Helper()
+			events, err := repo.ListAuditEvents(t.Context(), env.Address, nil, 10)
+			if err != nil || len(events) != 3 {
+				t.Fatalf("audit upgrade did not preserve three environment events: %+v (%v)", events, err)
+			}
+			return events
+		}
+		first, second := read(), read()
+		results := make(map[string]int)
+		for i, event := range first {
+			id, err := uuid.Parse(event.ID)
+			receipt, receiptErr := repo.GetReceipt(t.Context(), event.OperationID)
+			if err != nil || id.Version() != 4 || event.ID != second[i].ID || event.Address != env.Address || event.Revision != nil ||
+				receiptErr != nil || receipt == nil || !receipt.CommittedAt.Equal(event.EventAt) || receipt.Result != event.Result ||
+				event.OperationID == app.OperationID || (event.RPC != CreateApplicationRPC && event.RPC != ConfirmEnvironmentRPC) {
+				t.Fatalf("upgraded audit row changed or exposed an unrelated operation: %+v (%v, %v)", event, err, receiptErr)
+			}
+			results[event.Result]++
+		}
+		if results[ResultReserved] != 1 || results[ResultConfirmed] != 1 || results[ResultAlreadyConfirmed] != 1 {
+			t.Fatalf("upgraded audit changed outcomes: %v", results)
+		}
+		assertReservationCount(t, runtime, 0, `SELECT count(event_id) FROM iori.audit_events`)
 	})
 
 	if err := Rollback(ctx, admin); err != nil {

@@ -77,6 +77,8 @@ type Service struct {
 	reservations  *reservations
 	confirmation  *confirmation
 	catalog       *catalog
+	history       *history
+	audit         *audit
 }
 
 func New(repo Repository, authority access.Authority, registration Registration, manifests ManifestChecker, keys *PreconditionKeys, rules SpecRules) (*Service, error) {
