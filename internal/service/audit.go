@@ -106,6 +106,9 @@ func auditEventMessage(event store.AuditEvent, address store.Address) (*ioriv1.A
 	if event.RPC == store.AssignControllerRPC && (event.AssignmentGeneration == nil || *event.AssignmentGeneration <= 0 || event.Result != store.ResultRequested) {
 		return nil, apierror.Dependency()
 	}
+	if event.RPC == store.ReportAssignmentBarrierRPC && (event.AssignmentGeneration == nil || *event.AssignmentGeneration <= 0 || event.Result != store.ResultActivated) {
+		return nil, apierror.Dependency()
+	}
 	return &ioriv1.AuditEvent{
 		EventId: event.ID, OperationId: event.OperationID, RequestId: event.RequestID, EventAt: at,
 		SubjectId: subject, ClientId: event.ClientID, Action: action, Outcome: event.Result, Revision: event.Revision,
@@ -129,6 +132,8 @@ func auditAction(rpc string) string {
 		return "ReplaceSpec"
 	case store.AssignControllerRPC:
 		return "AssignController"
+	case store.ReportAssignmentBarrierRPC:
+		return "ReportAssignmentBarrier"
 	default:
 		return ""
 	}

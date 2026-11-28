@@ -22,9 +22,15 @@ import (
 type Operations struct {
 	operation.UnimplementedOperationServiceServer
 	deployment *Service
+	private    bool
 }
 
 func (s *Service) Operations() *Operations { return &Operations{deployment: s} }
+
+// Operations shares the exact authenticator's authority with controller calls.
+func (c *Controller) Operations() *Operations {
+	return &Operations{deployment: c.service, private: true}
+}
 
 func (o *Operations) Get(ctx context.Context, request *operation.GetOperationRequest) (*operation.Operation, error) {
 	receipt, err := o.receipt(ctx, request.GetOperationId())
@@ -43,7 +49,14 @@ func (o *Operations) Cancel(ctx context.Context, request *operation.CancelOperat
 }
 
 func (o *Operations) receipt(ctx context.Context, id string) (*store.Receipt, error) {
-	caller, err := publicAttempt(ctx)
+	var caller attempt
+	var subject string
+	var err error
+	if o.private {
+		caller, subject, err = privateControllerAttempt(ctx)
+	} else {
+		caller, err = publicAttempt(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -59,6 +72,9 @@ func (o *Operations) receipt(ctx context.Context, id string) (*store.Receipt, er
 		scope.OwnerAccountID != caller.ownerAccount(scope.Address.AccountID) {
 		return nil, apierror.NotFound()
 	}
+	if o.private {
+		return o.privateReceipt(ctx, caller, subject, scope)
+	}
 	if err := o.authorizeReceipt(ctx, caller, scope); err != nil {
 		return nil, err
 	}
@@ -68,6 +84,29 @@ func (o *Operations) receipt(ctx context.Context, id string) (*store.Receipt, er
 	}
 	if receipt == nil || receipt.SubjectID != scope.SubjectID || receipt.Address != scope.Address ||
 		receipt.RPC != scope.RPC || receipt.OwnerAccountID != scope.OwnerAccountID {
+		return nil, apierror.NotFound()
+	}
+	return receipt, nil
+}
+
+func (o *Operations) privateReceipt(ctx context.Context, caller attempt, subject string, scope *store.ReceiptScope) (*store.Receipt, error) {
+	s := o.deployment
+	if s.barriers == nil || scope.RPC != store.ReportAssignmentBarrierRPC {
+		return nil, apierror.NotFound()
+	}
+	address, err := s.authorizedBarrierAddress(ctx, caller, scope.Address.EnvironmentID)
+	if err != nil {
+		return nil, err
+	}
+	if address != scope.Address {
+		return nil, apierror.NotFound()
+	}
+	receipt, err := s.barriers.repo.GetBarrierReceipt(ctx, address, scope.ID, subject, scope.OwnerAccountID)
+	if err != nil {
+		return nil, storageError(err)
+	}
+	if receipt == nil || receipt.Address != address || receipt.ID != scope.ID || receipt.RPC != scope.RPC ||
+		receipt.SubjectID != caller.actor.SubjectID || receipt.OwnerAccountID != scope.OwnerAccountID {
 		return nil, apierror.NotFound()
 	}
 	return receipt, nil
@@ -159,6 +198,14 @@ func operationMessage(receipt *store.Receipt) (*operation.Operation, error) {
 		description = "Request controller assignment"
 		result = &ioriv1.AssignmentReceipt{
 			Address: environment, CommittedAt: at, Generation: receipt.AssignmentGeneration, Result: receipt.Result,
+		}
+	case store.ReportAssignmentBarrierRPC:
+		if receipt.AssignmentGeneration <= 0 || receipt.Result != store.ResultActivated {
+			return nil, apierror.Dependency()
+		}
+		description = "Activate controller assignment"
+		result = &ioriv1.BarrierReceipt{
+			Address: environment, CommittedAt: at, AssignmentGeneration: receipt.AssignmentGeneration, Result: receipt.Result,
 		}
 	case store.CreateApplicationRPC:
 		description = "Reserve application"

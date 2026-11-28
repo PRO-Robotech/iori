@@ -35,6 +35,8 @@ type AssignmentRecord struct {
 	ControllerSubjectID string
 	RequestedAt         time.Time
 	ActivatedAt         *time.Time
+	RequestedBoundary   time.Time
+	ActivatedBoundary   *time.Time
 	Targets             []FenceTarget
 	TargetsDigest       string
 }
@@ -135,7 +137,9 @@ func (s *Store) FindAssignmentReceipt(ctx context.Context, address Address, subj
 	return receipt, nil
 }
 
-const assignmentRecordColumns = `g.generation, g.controller_subject_id, g.requested_at, a.activated_at, g.targets, g.targets_digest`
+const assignmentRecordColumns = `g.generation, g.controller_subject_id, g.requested_at, a.activated_at,
+	COALESCE(g.requested_boundary, g.requested_at + interval '1 second'),
+	COALESCE(a.activated_boundary, a.activated_at + interval '1 second'), g.targets, g.targets_digest`
 
 // ReadAssignment returns the latest request, last activation, and complete current declaration
 // together. An activation is historical whenever its generation differs from the latest request.
@@ -244,14 +248,19 @@ func (s *Store) ListControllerTargets(ctx context.Context, project Address, subj
 
 func scanAssignmentRecord(row pgx.Row, record *AssignmentRecord, trailing ...any) error {
 	fields := []any{&record.Generation, &record.ControllerSubjectID, &record.RequestedAt, &record.ActivatedAt,
-		&record.Targets, &record.TargetsDigest}
+		&record.RequestedBoundary, &record.ActivatedBoundary, &record.Targets, &record.TargetsDigest}
 	if err := row.Scan(append(fields, trailing...)...); err != nil {
 		return err
 	}
 	record.RequestedAt = record.RequestedAt.UTC()
+	record.RequestedBoundary = record.RequestedBoundary.UTC()
 	if record.ActivatedAt != nil {
 		activatedAt := record.ActivatedAt.UTC()
 		record.ActivatedAt = &activatedAt
+	}
+	if record.ActivatedBoundary != nil {
+		boundary := record.ActivatedBoundary.UTC()
+		record.ActivatedBoundary = &boundary
 	}
 	return nil
 }

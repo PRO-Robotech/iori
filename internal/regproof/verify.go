@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"slices"
 	"time"
+
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
 // Type identifies the registration JWS profile and its replay namespace.
@@ -112,12 +114,12 @@ type Verifier struct {
 // NewVerifier snapshots trusted configuration. A caller installs a replacement
 // verifier to update or rotate its registration keys.
 func NewVerifier(audience string, keys []TrustedKey) (*Verifier, error) {
-	if !canonicalID.MatchString(audience) || len(keys) == 0 {
+	if !jwsv1.ValidID(audience) || len(keys) == 0 {
 		return nil, errors.New("registration verifier requires an exact audience and pinned keys")
 	}
 	pins := make(map[keyID]pinnedKey, len(keys))
 	for i, key := range keys {
-		if !canonicalID.MatchString(key.Issuer) || !canonicalID.MatchString(key.KeyID) ||
+		if !jwsv1.ValidID(key.Issuer) || !jwsv1.ValidID(key.KeyID) ||
 			len(key.PublicKey) != ed25519.PublicKeySize || len(key.Scopes) == 0 {
 			return nil, fmt.Errorf("invalid registration key configuration at index %d", i)
 		}
@@ -127,8 +129,8 @@ func NewVerifier(audience string, keys []TrustedKey) (*Verifier, error) {
 		}
 		scopes := make(map[Scope]struct{}, len(key.Scopes))
 		for j, scope := range key.Scopes {
-			if !scope.Kind.valid() || !canonicalID.MatchString(scope.AccountID) ||
-				!canonicalID.MatchString(scope.ProjectID) || scope.ProvisionerProfile == "" {
+			if !scope.Kind.valid() || !jwsv1.ValidID(scope.AccountID) ||
+				!jwsv1.ValidID(scope.ProjectID) || scope.ProvisionerProfile == "" {
 				return nil, fmt.Errorf("invalid registration key scope at key index %d, scope index %d", i, j)
 			}
 			scopes[scope] = struct{}{}
@@ -141,13 +143,12 @@ func NewVerifier(audience string, keys []TrustedKey) (*Verifier, error) {
 // Verify checks a proof for a new confirmation attempt. The caller separately
 // checks current authorization and live registration before committing.
 func (v *Verifier) Verify(raw string, now time.Time, attempt Attempt) (Verified, error) {
-	proof, ok := decodeProof(raw)
-	if !ok || proof.claims.Audience != v.audience {
+	proof, p, ok := decodeProof(raw)
+	if !ok || p.Audience != v.audience {
 		return Verified{}, invalid("registrationProof")
 	}
-	p := proof.claims
-	key, ok := v.keys[keyID{issuer: p.Issuer, id: proof.header.KeyID}]
-	if !ok || !ed25519.Verify(key.public, proof.signingInput, proof.signature) {
+	key, ok := v.keys[keyID{issuer: p.Issuer, id: proof.KeyID}]
+	if !ok || !ed25519.Verify(key.public, proof.SigningInput, proof.Signature) {
 		return Verified{}, invalid("registrationProof")
 	}
 	address, err := p.validate(now)
@@ -184,9 +185,9 @@ func (v *Verifier) Verify(raw string, now time.Time, attempt Attempt) (Verified,
 	}
 	return Verified{
 		Issuer:       p.Issuer,
-		KeyID:        proof.header.KeyID,
+		KeyID:        proof.KeyID,
 		JTI:          p.JTI,
-		ClaimsDigest: sha256.Sum256(proof.payload),
+		ClaimsDigest: sha256.Sum256(proof.Payload),
 		ExpiresAt:    time.Unix(p.ExpiresAt, 0).UTC(),
 	}, nil
 }

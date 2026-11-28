@@ -15,6 +15,7 @@ import (
 const (
 	ReplaceSpecRPC       = "kacho.cloud.iori.v1.EnvironmentService.ReplaceSpec"
 	PublicAudience       = "public"
+	PrivateAudience      = "private"
 	ResultSaved          = "saved"
 	ResultAlreadyCurrent = "already_current"
 )
@@ -266,7 +267,7 @@ func (s *Store) LocateReceipt(ctx context.Context, operationID string) (*Receipt
 
 func (s *Store) GetReceipt(ctx context.Context, operationID string) (*Receipt, error) {
 	scope, err := s.LocateReceipt(ctx, operationID)
-	if scope == nil || err != nil {
+	if scope == nil || err != nil || scope.Audience != PublicAudience {
 		return nil, err
 	}
 	var receipt *Receipt
@@ -285,8 +286,11 @@ func (s *Store) GetReceipt(ctx context.Context, operationID string) (*Receipt, e
 }
 
 func receiptProjection(rpc string) string {
-	if rpc == AssignControllerRPC {
+	switch rpc {
+	case AssignControllerRPC:
 		return receiptColumns + `, assignment_generation`
+	case ReportAssignmentBarrierRPC:
+		return receiptColumns + `, barrier_generation`
 	}
 	return receiptColumns
 }
@@ -301,7 +305,7 @@ func scanReceiptForRPC(row pgx.Row, rpc string) (*Receipt, error) {
 		&receipt.RPC, &receipt.Result, &receipt.Address.AccountID, &receipt.Address.ProjectID, &receipt.Address.ApplicationID,
 		&receipt.Address.EnvironmentID, &receipt.RequestHash, &receipt.RuleVersion, &receipt.Revision, &receipt.CommittedAt,
 		&receipt.OwnerAccountID}
-	if rpc == AssignControllerRPC {
+	if rpc == AssignControllerRPC || rpc == ReportAssignmentBarrierRPC {
 		fields = append(fields, &receipt.AssignmentGeneration)
 	}
 	err := row.Scan(fields...)

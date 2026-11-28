@@ -40,22 +40,23 @@ import (
 )
 
 const (
-	controllerA            = "controller-a"
-	controllerB            = "controller-b"
-	publicAudience         = "fixture-iori-public"
-	privateAudience        = "fixture-iori-controller"
-	publicControllerBearer = "public-controller-a"
-	peerA                  = "spiffe://fixture.iori/controller/a"
-	peerB                  = "spiffe://fixture.iori/controller/b"
-	assignPath             = environmentPath + ":assignController"
-	assignView             = environmentPath + "/controllerAssignment"
+	controllerA             = "controller-a"
+	controllerB             = "controller-b"
+	publicAudience          = "fixture-iori-public"
+	privateAudience         = "fixture-iori-controller"
+	publicControllerBearer  = "public-controller-a"
+	publicControllerBBearer = "public-controller-b"
+	peerA                   = "spiffe://fixture.iori/controller/a"
+	peerB                   = "spiffe://fixture.iori/controller/b"
+	assignPath              = environmentPath + ":assignController"
+	assignView              = environmentPath + "/controllerAssignment"
 )
 
 type assignmentAuthorities struct {
 	*testAuthorities
-	denyAssign, denyTarget, denyProject atomic.Bool
-	profileDown, planDown, planChanged  atomic.Bool
-	targetCheck, planCheck              atomic.Pointer[assignmentGate]
+	denyAssign, denyTarget, denyProject, denyBarrier atomic.Bool
+	profileDown, planDown, planChanged, planOutdated atomic.Bool
+	targetCheck, planCheck                           atomic.Pointer[assignmentGate]
 }
 
 type assignmentCredentials struct {
@@ -66,11 +67,20 @@ type assignmentCredentials struct {
 func (a assignmentCredentials) Audience() string { return a.audience }
 
 func (a assignmentCredentials) Authenticate(ctx context.Context, bearer string) (access.Actor, error) {
-	if bearer == publicControllerBearer {
+	switch bearer {
+	case publicControllerBearer, publicControllerBBearer:
 		if a.audience != publicAudience {
 			return access.Actor{}, access.ErrUnauthenticated
 		}
-		bearer = controllerA
+		if bearer == publicControllerBearer {
+			bearer = controllerA
+		} else {
+			bearer = controllerB
+		}
+	case controllerA, controllerB, "rotated-client":
+		if a.audience != privateAudience {
+			return access.Actor{}, access.ErrUnauthenticated
+		}
 	}
 	return a.assignmentAuthorities.Authenticate(ctx, bearer)
 }
@@ -141,6 +151,8 @@ func (a *assignmentAuthorities) Check(ctx context.Context, actor access.Actor, o
 				return false, err
 			}
 			return controller && !a.denyTarget.Load(), nil
+		case "v_reportassignmentbarrier":
+			return controller && !a.denyBarrier.Load(), nil
 		}
 	}
 	return a.testAuthorities.Check(ctx, actor, object, relation)
@@ -188,7 +200,7 @@ func (a *assignmentAuthorities) PlanAssignment(ctx context.Context, query servic
 		targets = append(targets, store.FenceTarget{Kind: "workloads", TargetID: "fixture-owner-b"})
 	}
 	return service.AssignmentPlan{Address: query.Address, ControllerSubjectID: query.ControllerSubjectID,
-		Generation: query.Generation, Revision: query.Revision, Targets: targets}, nil
+		Generation: query.Generation, Revision: query.Revision, Targets: targets, Outdated: a.planOutdated.Load()}, nil
 }
 
 func TestW4Assignments(t *testing.T) {
@@ -235,11 +247,16 @@ func TestW4Assignments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	fences := newBarrierFixture(t)
+	svc, err = svc.WithAssignmentBarriers(repo, fences.verifier)
+	if err != nil {
+		t.Fatal(err)
+	}
 	svc, err = svc.WithAudit(repo, cursors)
 	if err != nil {
 		t.Fatal(err)
 	}
-	httpHandler, err := apihttp.New(svc, authorities, false)
+	httpHandler, err := apihttp.New(svc, assignmentCredentials{authorities, publicAudience}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -341,12 +358,9 @@ func TestW4Assignments(t *testing.T) {
 	}
 	authorities.planChanged.Store(false)
 
-	// Seed the result of a future barrier transaction to exercise active reads.
-	mustExec(t, admin, `INSERT INTO iori.assignment_activations
-		(account_id, project_id, application_id, environment_id, generation, activated_at, base_revision, evidence)
-		SELECT account_id, project_id, application_id, environment_id, generation, requested_at, 1, '{"fixture":true}'::jsonb
-		FROM iori.assignment_generations WHERE environment_id = $1 AND generation = 1`, fixtureEnvironment)
-	mustExec(t, admin, `UPDATE iori.assignment_heads SET active_generation = latest_generation WHERE environment_id = $1`, fixtureEnvironment)
+	activation := fences.report(t, target, 1, time.Minute)
+	activated, err := a.ReportAssignmentBarrier(barrierActor(ctx, controllerA, "w4-first-activation"), activation)
+	checkBarrierReceipt(t, activated, err, 1)
 	if active := readAssignment(); active.GetState() != "active" || active.GetActive().GetGeneration() != 1 || active.Pending != nil {
 		t.Fatalf("wrong active projection: %v", active)
 	}
@@ -481,6 +495,13 @@ func TestW4Assignments(t *testing.T) {
 		close(gate.release)
 		checkCode(codes.Unavailable, (<-pages).err)
 	})
+
+	t.Run("signed_fence_transition_and_recovery", func(t *testing.T) {
+		sameControllerHTTP := func(method, path string) httpResult {
+			return callHTTP(t.Context(), public.Client(), public.URL, method, path, "", "", publicControllerBBearer)
+		}
+		testSignedBarriers(t, admin, authorities, fences, privateA, privateB, get, post, sameControllerHTTP)
+	})
 }
 
 func serveAssignmentControllers(t *testing.T, svc *service.Service, authorities *assignmentAuthorities) (*grpc.ClientConn, *grpc.ClientConn) {
@@ -505,7 +526,8 @@ func serveAssignmentControllers(t *testing.T, svc *service.Service, authorities 
 	if err != nil {
 		t.Fatal(err)
 	}
-	server, err := apigrpc.New(serverTLS, roots, verifier, svc.Controller(private), svc.Operations())
+	controller := svc.Controller(private)
+	server, err := apigrpc.New(serverTLS, roots, verifier, controller, controller.Operations())
 	if err != nil {
 		t.Fatal(err)
 	}

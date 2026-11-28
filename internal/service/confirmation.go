@@ -26,7 +26,7 @@ import (
 
 const confirmationRuleVersion = 1
 
-var modelDigestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+var sha256DigestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 
 var errRegistrationMismatch = errors.New("authoritative registration differs from the reservation")
 
@@ -104,7 +104,7 @@ func (s *Service) WithConfirmation(config ConfirmationConfig) (*Service, error) 
 	repo, ok := s.repo.(confirmationRepository)
 	if !ok || s.reservations == nil || config.Registry == nil || config.Initiators == nil || config.Proofs == nil ||
 		!kanameIDPattern.MatchString(config.CatalogRevision) || !kanameIDPattern.MatchString(config.ModelRevision) ||
-		!modelDigestPattern.MatchString(config.ModelDigest) || len(config.Provisioners) == 0 {
+		!sha256DigestPattern.MatchString(config.ModelDigest) || len(config.Provisioners) == 0 {
 		return nil, errors.New("registration confirmation requires a repository, pinned model, verifier and authorities")
 	}
 	profiles := make(map[provisionerIdentity]string, len(config.Provisioners))

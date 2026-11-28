@@ -27,17 +27,20 @@ type AuditEvent struct {
 func (s *Store) ListAuditEvents(ctx context.Context, address Address, after *pagetoken.Cursor, limit int) ([]AuditEvent, error) {
 	const selectEvents = `SELECT a.event_id::text, a.operation_id, a.request_id, r.committed_at,
 		r.subject_id, r.client_id, r.rpc, r.result, r.revision,
-		CASE WHEN r.rpc = '` + AssignControllerRPC + `' THEN (pg_catalog.to_jsonb(r)->>'assignment_generation')::bigint END,
+		CASE r.rpc
+			WHEN '` + AssignControllerRPC + `' THEN (pg_catalog.to_jsonb(r)->>'assignment_generation')::bigint
+			WHEN '` + ReportAssignmentBarrierRPC + `' THEN (pg_catalog.to_jsonb(r)->>'barrier_generation')::bigint
+		END,
 		a.account_id, a.project_id, a.application_id, a.environment_id
 		FROM iori.operation_receipts AS r JOIN iori.audit_events AS a
 		USING (account_id, project_id, application_id, environment_id, operation_id)
 		WHERE (r.account_id, r.project_id, r.application_id, r.environment_id) = ($1, $2, $3, $4)
-		AND r.audience = $5 AND r.rpc = ANY($6)`
-	const afterEvent = ` AND r.committed_at <= $8 AND (r.committed_at, a.event_id) < ($8, $9::text::uuid)`
-	const order = ` ORDER BY r.committed_at DESC, a.event_id DESC LIMIT $7`
+		AND ((r.audience = $5 AND r.rpc = ANY($6)) OR (r.audience = $7 AND r.rpc = $8))`
+	const afterEvent = ` AND r.committed_at <= $10 AND (r.committed_at, a.event_id) < ($10, $11::text::uuid)`
+	const order = ` ORDER BY r.committed_at DESC, a.event_id DESC LIMIT $9`
 	query := selectEvents
 	rpcs := []string{CreateApplicationRPC, CreateEnvironmentRPC, ConfirmEnvironmentRPC, ReplaceSpecRPC, AssignControllerRPC}
-	args := append(address.args(), PublicAudience, rpcs, limit)
+	args := append(address.args(), PublicAudience, rpcs, PrivateAudience, ReportAssignmentBarrierRPC, limit)
 	if after != nil {
 		query += afterEvent
 		args = append(args, after.CreatedAt, after.ID)

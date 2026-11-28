@@ -123,10 +123,11 @@ func TestW4StoreAssignmentBoundaries(t *testing.T) {
 		misaddressed.Receipt.Address.ProjectID = project.ProjectID
 		assertRejected(t, misaddressed, ErrNotFound)
 
-		// A privileged fixture represents a committed prior barrier. The runtime cannot write one.
+		// A privileged fixture represents prior data with second-precision times.
 		reservationFixtureExec(t, admin, `
+			UPDATE iori.assignment_generations SET requested_boundary = NULL WHERE environment_id = 'legacy-environment';
 			INSERT INTO iori.assignment_activations (account_id, project_id, application_id, environment_id, generation, activated_at, base_revision, evidence)
-			VALUES ('fixture-account','legacy-project','legacy-app','legacy-environment',1,clock_timestamp(),1,'{"fixture":true}');
+			VALUES ('fixture-account','legacy-project','legacy-app','legacy-environment',1,date_trunc('second',clock_timestamp()),1,'{"fixture":true}');
 			UPDATE iori.assignment_heads SET active_generation = 1 WHERE environment_id = 'legacy-environment';`)
 		checkCount(t, legacy, "controller-a", 1)
 		transfer := assignmentFixtureRequest(legacy, "controller-b", "legacy-transfer", 1)
@@ -134,6 +135,8 @@ func TestW4StoreAssignmentBoundaries(t *testing.T) {
 		assign(t, transfer, 2)
 		state, err := repo.ReadAssignment(t.Context(), legacy)
 		if err != nil || state.Active == nil || state.Active.Generation != 1 || state.Active.ActivatedAt == nil ||
+			!state.Active.RequestedBoundary.Equal(state.Active.RequestedAt.Add(time.Second)) ||
+			state.Active.ActivatedBoundary == nil || !state.Active.ActivatedBoundary.Equal(state.Active.ActivatedAt.Add(time.Second)) ||
 			state.Latest == nil || state.Latest.Generation != 2 || state.Latest.ActivatedAt != nil ||
 			state.Current == nil || state.Current.Revision != 1 || string(state.Current.Spec) != "{}" {
 			t.Fatalf("historical active and latest pending diverged: %+v (%v)", state, err)
@@ -261,12 +264,13 @@ func TestW4StoreAssignmentBoundaries(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = tx.Rollback(t.Context()) }()
-		const version = 20261128050000
-		if err := (migration{version, assignmentSQL}).run(t.Context(), tx, true); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := tx.Exec(t.Context(), `DELETE FROM iori.schema_migrations WHERE version = $1`, int64(version)); err != nil {
-			t.Fatal(err)
+		for _, migration := range []migration{{20261128060000, barrierSQL}, {20261128050000, assignmentSQL}} {
+			if err := migration.run(t.Context(), tx, true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.Exec(t.Context(), `DELETE FROM iori.schema_migrations WHERE version = $1`, migration.version); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if err := tx.Commit(t.Context()); err != nil {
 			t.Fatal(err)
@@ -286,6 +290,142 @@ func TestW4StoreAssignmentBoundaries(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+	t.Run("signed_barrier_activation_and_replay", func(t *testing.T) {
+		if err := Migrate(t.Context(), admin); err != nil {
+			t.Fatal(err)
+		}
+		reservationFixtureExec(t, admin, `
+			INSERT INTO iori.applications (account_id, project_id, application_id, name, confirmed)
+			VALUES ('fixture-account','assignment-project','assignment-app','assignment-app',true);
+			INSERT INTO iori.environments (account_id, project_id, application_id, environment_id, name, confirmed)
+			VALUES ('fixture-account','assignment-project','assignment-app','assignment-env-43','assignment-env-43',true);`)
+		address := target(43)
+		firstAssignment := assignmentFixtureRequest(address, "controller-b", "barrier-assignment", 0)
+		pending := assign(t, firstAssignment, 1)
+		before, err := repo.ReadAssignment(t.Context(), address)
+		if err != nil || before.Latest == nil || before.Latest.RequestedBoundary.Before(pending.CommittedAt) ||
+			!before.Latest.RequestedBoundary.Equal(before.Latest.RequestedBoundary.Truncate(time.Millisecond)) {
+			t.Fatalf("request boundary was not captured at millisecond precision: %+v (%v)", before, err)
+		}
+		assertReservationCount(t, admin, 1, `SELECT count(*) FROM iori.assignment_generations
+			WHERE environment_id = 'assignment-env-43' AND generation = 1 AND requested_boundary IS NOT NULL`)
+		reservationFixtureExec(t, admin, `UPDATE iori.assignment_generations
+			SET requested_boundary = requested_at + interval '123 milliseconds' WHERE environment_id = 'assignment-env-43'`)
+		request := barrierFixtureRequest(firstAssignment, pending)
+		reject := func(input BarrierRequest, want error) {
+			t.Helper()
+			if got, err := repo.ActivateAssignment(t.Context(), input); got != nil || !errors.Is(err, want) {
+				t.Fatalf("want %v, got %+v (%v)", want, got, err)
+			}
+		}
+		if got, err := repo.FindBarrierReceipt(t.Context(), request); got != nil || err != nil {
+			t.Fatalf("pending generation unexpectedly has a receipt: %+v (%v)", got, err)
+		}
+		incomplete := request
+		incomplete.Evidence = incomplete.Evidence[:1]
+		reject(incomplete, ErrBarrierMismatch)
+		stale := request
+		stale.ExpectedRevision++
+		reject(stale, ErrBarrierMismatch)
+		wrongOwner := request
+		wrongOwner.ControllerSubjectID = "controller-a"
+		wrongOwner.Receipt.SubjectID = "service_account:controller-a"
+		reject(wrongOwner, ErrNotFound)
+		beforeRequested := request
+		beforeRequested.ObservedAt = pending.CommittedAt.Add(122 * time.Millisecond)
+		reject(beforeRequested, ErrBarrierEvidenceInvalid)
+		subMillisecond := request
+		subMillisecond.ObservedAt = request.ObservedAt.Add(time.Nanosecond)
+		reject(subMillisecond, ErrBarrierEvidenceInvalid)
+
+		badAudit := request
+		badAudit.RequestID = ""
+		_, err = repo.ActivateAssignment(t.Context(), badAudit)
+		assertReservationSQLState(t, err, "23514")
+		assertReservationCount(t, admin, 0, `SELECT count(*) FROM iori.assignment_activations WHERE environment_id = 'assignment-env-43'`)
+		assertReservationCount(t, admin, 0, `SELECT count(*) FROM iori.fence_proofs`)
+
+		accepted, err := repo.ActivateAssignment(t.Context(), request)
+		if err != nil || accepted == nil || accepted.ID != request.Receipt.ID || accepted.AssignmentGeneration != 1 ||
+			accepted.RPC != ReportAssignmentBarrierRPC || accepted.Result != ResultActivated {
+			t.Fatalf("barrier activation failed: %+v (%v)", accepted, err)
+		}
+		state, err := repo.ReadAssignment(t.Context(), address)
+		if err != nil || state.Active == nil || state.Active.Generation != 1 || state.Active.ActivatedAt == nil ||
+			!state.Active.ActivatedAt.Equal(accepted.CommittedAt) || state.Active.ActivatedBoundary == nil ||
+			!state.Active.ActivatedBoundary.Truncate(time.Second).Equal(accepted.CommittedAt) ||
+			!state.Active.ActivatedBoundary.Equal(state.Active.ActivatedBoundary.Truncate(time.Millisecond)) {
+			t.Fatalf("activation and receipt disagree: %+v (%v)", state, err)
+		}
+		scope, err := repo.LocateReceipt(t.Context(), accepted.ID)
+		if err != nil || scope == nil || scope.Audience != PrivateAudience {
+			t.Fatalf("wrong receipt audience: %+v (%v)", scope, err)
+		}
+		if got, err := repo.GetReceipt(t.Context(), accepted.ID); got != nil || err != nil {
+			t.Fatalf("public receipt lookup disclosed the barrier: %+v (%v)", got, err)
+		}
+		if got, err := repo.GetBarrierReceipt(t.Context(), address, accepted.ID, "controller-b", address.AccountID); err != nil || got == nil ||
+			got.ID != accepted.ID || !got.CommittedAt.Equal(accepted.CommittedAt) {
+			t.Fatalf("private receipt lookup failed: %+v (%v)", got, err)
+		}
+		alias := request
+		alias.Receipt.Key = "barrier-alias"
+		alias.Receipt.ID = "ignored-id-on-replay"
+		alias.Evidence = nil
+		replayed, err := repo.FindBarrierReceipt(t.Context(), alias)
+		if err != nil || replayed == nil || replayed.ID != accepted.ID || !replayed.CommittedAt.Equal(accepted.CommittedAt) {
+			t.Fatalf("alias did not recover the original receipt: %+v (%v)", replayed, err)
+		}
+		alias.Receipt.RequestHash = make([]byte, sha256.Size)
+		alias.Generation++
+		if got, err := repo.FindBarrierReceipt(t.Context(), alias); got != nil || !errors.Is(err, ErrIdempotencyConflict) {
+			t.Fatalf("changed alias did not conflict: %+v (%v)", got, err)
+		}
+		assertReservationCount(t, admin, 1, `SELECT count(*) FROM iori.barrier_receipt_keys`)
+		assertReservationCount(t, admin, 2, `SELECT count(*) FROM iori.fence_proofs`)
+		var observedNanos int
+		if err := admin.QueryRow(t.Context(), `SELECT (evidence->>'observedNanos')::integer
+			FROM iori.assignment_activations WHERE operation_id = $1`, accepted.ID).Scan(&observedNanos); err != nil ||
+			observedNanos != request.ObservedAt.Nanosecond() {
+			t.Fatalf("archived observation precision changed: %d (%v)", observedNanos, err)
+		}
+		events, err := repo.ListAuditEvents(t.Context(), address, nil, 10)
+		if err != nil || len(events) != 2 {
+			t.Fatalf("expected only the assignment and activation audit events: %+v (%v)", events, err)
+		}
+		index := slices.IndexFunc(events, func(event AuditEvent) bool { return event.OperationID == accepted.ID })
+		if index < 0 || events[index].AssignmentGeneration == nil || *events[index].AssignmentGeneration != 1 ||
+			events[index].Result != ResultActivated || events[index].RequestID != request.RequestID {
+			t.Fatalf("private activation audit event is missing or incorrect: %+v", events)
+		}
+
+		assertReservationSQLState(t, Rollback(t.Context(), admin), "0A000")
+		if got, err := repo.GetBarrierReceipt(t.Context(), address, accepted.ID, "controller-b", address.AccountID); err != nil ||
+			got == nil || got.ID != accepted.ID || !got.CommittedAt.Equal(accepted.CommittedAt) {
+			t.Fatalf("rollback refusal changed the accepted receipt: %+v (%v)", got, err)
+		}
+		assertReservationCount(t, admin, 1, `SELECT count(*) FROM iori.barrier_receipt_keys`)
+		assertReservationCount(t, admin, 2, `SELECT count(*) FROM iori.fence_proofs`)
+
+		nextAssignment := assignmentFixtureRequest(address, "controller-b", "next-barrier-assignment", 1)
+		next := barrierFixtureRequest(nextAssignment, assign(t, nextAssignment, 2))
+		if got, err := repo.GetBarrierReceipt(t.Context(), address, accepted.ID, "controller-b", address.AccountID); got != nil || err != nil {
+			t.Fatalf("superseded generation disclosed a receipt: %+v (%v)", got, err)
+		}
+		if got, err := repo.FindBarrierReceipt(t.Context(), request); got != nil || !errors.Is(err, ErrBarrierMismatch) {
+			t.Fatalf("superseded generation replay returned %+v (%v)", got, err)
+		}
+		reject(next, ErrBarrierEvidenceInvalid)
+		for index := range next.Evidence {
+			next.Evidence[index].ClaimsDigest = request.Evidence[index].ClaimsDigest
+		}
+		reject(next, ErrBarrierEvidenceInvalid)
+		state, err = repo.ReadAssignment(t.Context(), address)
+		if err != nil || state.Latest == nil || state.Latest.Generation != 2 || state.Latest.ActivatedAt != nil ||
+			state.Active == nil || state.Active.Generation != 1 {
+			t.Fatalf("reused proof activated the next generation: %+v (%v)", state, err)
+		}
+	})
 }
 
 func assignmentFixtureRequest(address Address, subject, key string, base int64) AssignmentRequest {
@@ -298,5 +438,27 @@ func assignmentFixtureRequest(address Address, subject, key string, base int64) 
 			Address: address, RequestHash: requestHash[:], RuleVersion: 1},
 		RequestID: "request-" + key, ControllerSubjectID: subject, ExpectedGeneration: base, Targets: targets,
 		TargetsDigest: fmt.Sprintf("sha256:%x", planHash),
+	}
+}
+
+func barrierFixtureRequest(assignment AssignmentRequest, pending *Receipt) BarrierRequest {
+	key := assignment.Receipt.Key + "-report"
+	requestHash := sha256.Sum256([]byte(key))
+	observed := time.Now().UTC().Add(time.Second).Truncate(time.Millisecond)
+	issued := observed.Truncate(time.Second)
+	proofs := make([]BarrierEvidence, len(assignment.Targets))
+	for index, target := range assignment.Targets {
+		proofs[index] = BarrierEvidence{
+			Kind: target.Kind, TargetID: target.TargetID, Mechanism: "fenced_at_owner", EvidenceRef: "fixture-readback",
+			Issuer: "fixture-issuer", KeyID: "fixture-owner-key", JTI: fmt.Sprintf("00000000-0000-4000-8000-%012d", index),
+			ClaimsDigest: sha256.Sum256([]byte(key + target.TargetID)), Attestation: "fixture-attestation-verified-by-service",
+			IssuedAt: issued, ExpiresAt: issued.Add(time.Minute),
+		}
+	}
+	return BarrierRequest{
+		Receipt: Receipt{ID: "operation-" + key, Key: key, SubjectID: "service_account:" + assignment.ControllerSubjectID,
+			SubjectKind: "service_account", ClientID: "fixture-client", Address: pending.Address, RequestHash: requestHash[:], RuleVersion: 1},
+		RequestID: "request-" + key, ControllerSubjectID: assignment.ControllerSubjectID, Generation: pending.AssignmentGeneration,
+		TargetsDigest: assignment.TargetsDigest, ObservedAt: observed, Evidence: proofs,
 	}
 }
