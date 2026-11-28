@@ -1,0 +1,435 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+// This test runs in a scratch tree of the pinned Kaname Git revision.
+package publication
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/PRO-Robotech/kaname/internal/apps/kaname/modulecatalog"
+	"github.com/PRO-Robotech/kaname/internal/authzmodel"
+	"github.com/PRO-Robotech/kaname/internal/authzplan"
+	"github.com/PRO-Robotech/kaname/internal/manifest"
+	"gopkg.in/yaml.v3"
+)
+
+type target struct {
+	Context string `json:"context"`
+	Target  string `json:"target"`
+	Action  string `json:"action"`
+}
+
+type rpcPolicy struct {
+	RPC           string   `json:"rpc"`
+	Endpoint      string   `json:"endpoint"`
+	Permission    string   `json:"permission"`
+	Lane          string   `json:"lane"`
+	Target        string   `json:"target"`
+	Action        string   `json:"action"`
+	OpenAPITarget bool     `json:"openapiTarget"`
+	Contextual    []target `json:"contextual"`
+}
+
+type policyDocument struct {
+	RPCs         []rpcPolicy `json:"rpcs"`
+	Supplemental []target    `json:"supplemental"`
+}
+
+type openAPIOperation struct {
+	RPC           string `yaml:"x-proto-rpc"`
+	Permission    string `yaml:"x-kaname-permission"`
+	Lane          string `yaml:"x-authz-lane"`
+	Target        string `yaml:"x-kaname-resource"`
+	Action        string `yaml:"x-kaname-action"`
+	Project       string `yaml:"x-kaname-project-relation"`
+	ProjectField  string `yaml:"x-kaname-project-field"`
+	Item          string `yaml:"x-kaname-item-action"`
+	DraftCreator  string `yaml:"x-kaname-draft-owner-relation"`
+	DraftSupport  string `yaml:"x-kaname-draft-support-relation"`
+	IncludeValues string `yaml:"x-kaname-include-values-action"`
+}
+
+type openAPIDocument struct {
+	Paths   map[string]map[string]openAPIOperation `yaml:"paths"`
+	Private []openAPIOperation                     `yaml:"x-private-grpc"`
+}
+
+type resourcePolicy struct {
+	name    string
+	pointer string
+	parent  string
+}
+
+var resources = map[string]resourcePolicy{
+	"iori_application": {"application", "project", "project"},
+	"iori_environment": {"environment", "parent", "iori_application"},
+	"iori_secret":      {"secret", "parent", "iori_environment"},
+	"iori_config":      {"config", "parent", "iori_environment"},
+}
+
+type verbKey struct {
+	objectType string
+	action     string
+}
+
+func TestIoriPublication(t *testing.T) {
+	var policy policyDocument
+	if err := json.Unmarshal(readIoriFile(t, "deploy/kaname/policy-targets.json"), &policy); err != nil {
+		t.Fatal(err)
+	}
+	var api openAPIDocument
+	if err := yaml.Unmarshal(readIoriFile(t, "docs/product/production/openapi-v1.yaml"), &api); err != nil {
+		t.Fatal(err)
+	}
+	checkOpenAPI(t, policy, api)
+	checkContextualTargets(t, policy)
+
+	data := readIoriFile(t, "deploy/kaname/iori.iam.yaml")
+	module, err := modulecatalog.ParseCatalogPublicationDocument("iori", data, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowset, err := modulecatalog.RowsOf(module)
+	if err != nil {
+		t.Fatal(err)
+	}
+	part, err := modulecatalog.NewBaselinePublishedPart("iori", data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	model, terms, err := modulecatalog.ReconstructPublishedModel([]modulecatalog.LatestPart{{PublishedPart: part}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admission, err := authzmodel.Admit(model, terms...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !admission.Admitted() {
+		t.Fatalf("Kaname rejected the composed model: %+v", admission.Findings)
+	}
+	plans, err := authzmodel.New(model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := expectedVerbs(t, policy, plans)
+	checkCatalog(t, module, rowset, expected, plans)
+	t.Logf("compared %d HTTP paths, %d private RPCs, %d catalog types and %d exact actor grants", len(api.Paths), len(api.Private), len(rowset.Resources), len(expected))
+}
+
+func readIoriFile(t *testing.T, path string) []byte {
+	t.Helper()
+	root := os.Getenv("IORI_REPO")
+	if root == "" {
+		t.Fatal("IORI_REPO is required")
+	}
+	data, err := os.ReadFile(filepath.Join(root, path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func checkOpenAPI(t *testing.T, policy policyDocument, api openAPIDocument) {
+	t.Helper()
+	operations := make(map[string]struct {
+		openAPIOperation
+		endpoint string
+	})
+	add := func(op openAPIOperation, endpoint string) {
+		if op.RPC == "" {
+			t.Errorf("%s is missing x-proto-rpc", endpoint)
+		}
+		if _, exists := operations[op.RPC]; exists {
+			t.Errorf("duplicate OpenAPI RPC %s", op.RPC)
+		}
+		operations[op.RPC] = struct {
+			openAPIOperation
+			endpoint string
+		}{op, endpoint}
+	}
+	for path, methods := range api.Paths {
+		for method, op := range methods {
+			add(op, strings.ToUpper(method)+" "+path)
+		}
+	}
+	for _, op := range api.Private {
+		add(op, "private-grpc")
+	}
+	if len(api.Paths) == 0 || len(api.Private) == 0 {
+		t.Fatal("must compare both HTTP and private gRPC surfaces")
+	}
+	for _, row := range policy.RPCs {
+		op, ok := operations[row.RPC]
+		if !ok {
+			t.Errorf("%s is missing from OpenAPI or repeated in the policy", row.RPC)
+			continue
+		}
+		delete(operations, row.RPC)
+		if op.endpoint != row.Endpoint || op.Permission != row.Permission || op.Lane != row.Lane || op.Action != row.Action {
+			t.Errorf("%s OpenAPI route, permission, lane or action differs: %+v", row.RPC, op)
+		}
+		if row.OpenAPITarget != (op.Target != "") || (op.Target != "" && op.Target != row.Target) {
+			t.Errorf("%s OpenAPI target = %q, policy target = %q", row.RPC, op.Target, row.Target)
+		}
+		if row.Lane == "project" || row.Lane == "project_then_owner" {
+			if row.Target != "project" || op.Project != row.Action || op.ProjectField != "project_id" {
+				t.Errorf("%s is missing its exact native Project fence", row.RPC)
+			}
+		} else if op.Project != "" || op.ProjectField != "" {
+			t.Errorf("%s declares an unexpected native Project fence", row.RPC)
+		}
+		contexts := make(map[string]target, len(row.Contextual))
+		for _, entry := range row.Contextual {
+			if _, exists := contexts[entry.Context]; exists || entry.Context == "" {
+				t.Errorf("%s empty or duplicated context %q", row.RPC, entry.Context)
+			}
+			contexts[entry.Context] = entry
+		}
+		if contexts["item"].Action != "" && row.RPC != "kacho.cloud.iori.v1.EnvironmentService/List" && op.Item == "" {
+			t.Errorf("%s OpenAPI is missing the per-item action", row.RPC)
+		}
+		for _, ext := range []struct{ action, context string }{
+			{op.Item, "item"}, {op.DraftCreator, "draft_creator"}, {op.DraftSupport, "draft_support"},
+			{op.IncludeValues, "include_values"},
+		} {
+			if ext.action != "" && contexts[ext.context].Action != ext.action {
+				t.Errorf("%s OpenAPI %s action = %q, policy = %q", row.RPC, ext.context, ext.action, contexts[ext.context].Action)
+			}
+		}
+	}
+	for rpc := range operations {
+		t.Errorf("%s OpenAPI RPC missing from the policy", rpc)
+	}
+}
+
+// These checks describe branches owned by Iori or an external profile. Several
+// have no separate RPC annotation and no OpenAPI extension of their own.
+func checkContextualTargets(t *testing.T, policy policyDocument) {
+	t.Helper()
+	exactContexts := map[string][]target{
+		"ApplicationService/List": {
+			{"item", "iori_application", "readApplication"},
+			{"draft_creator", "project", "editor"},
+			{"draft_support", "project", "admin"},
+		},
+		"ApplicationService/Get": {
+			{"draft_creator", "project", "editor"}, {"draft_support", "project", "admin"},
+		},
+		"ApplicationService/ConfirmRegistration": {{"reservation_initiator", "project", "editor"}},
+		"EnvironmentService/List": {
+			{"item", "iori_environment", "readEnvironment"},
+			{"draft_creator", "iori_application", "readDraft"},
+			{"draft_support", "iori_application", "supportDraft"},
+		},
+		"EnvironmentService/Get": {
+			{"draft_creator", "iori_application", "readDraft"},
+			{"draft_support", "iori_application", "supportDraft"},
+		},
+		"EnvironmentService/ConfirmRegistration": {
+			{"first_environment_initiator", "project", "editor"},
+			{"additional_environment_initiator", "iori_application", "reserveEnvironment"},
+		},
+		"EnvironmentService/ValidateSpec": {
+			{"secret_reference", "iori_secret", "useSecret"}, {"config_reference", "iori_config", "useConfig"},
+		},
+		"EnvironmentService/ReplaceSpec": {
+			{"secret_reference", "iori_secret", "useSecret"}, {"config_reference", "iori_config", "useConfig"},
+		},
+		"SecretService/List":                    {{"item", "iori_secret", "readSecret"}},
+		"ConfigService/List":                    {{"item", "iori_config", "readConfig"}},
+		"ConfigService/Get":                     {{"include_values", "iori_config", "readConfigValues"}},
+		"InternalControllerService/ListTargets": {{"item", "iori_environment", "readControllerTarget"}},
+	}
+	for _, row := range policy.RPCs {
+		name := strings.TrimPrefix(row.RPC, "kacho.cloud.iori.v1.")
+		if want := exactContexts[name]; !slices.Equal(row.Contextual, want) {
+			t.Errorf("%s contextual coordinates = %v, want %v", row.RPC, row.Contextual, want)
+		}
+		delete(exactContexts, name)
+
+		if row.Lane == "scope_filtered" && !row.OpenAPITarget {
+			want := "iori_environment"
+			switch name {
+			case "ApplicationService/Get", "EnvironmentService/List", "EnvironmentService/Create":
+				want = "iori_application"
+			}
+			if row.Target != want {
+				t.Errorf("%s target = %q, want %q", row.RPC, row.Target, want)
+			}
+		}
+	}
+	for name := range exactContexts {
+		t.Errorf("%s missing contextual authorization", name)
+	}
+	supplemental := []target{
+		{"vault_intent_maintenance", "iori_environment", "closeVaultIntent"},
+		{"register_module_footprints", "account", "fga_writer"},
+	}
+	if !slices.Equal(policy.Supplemental, supplemental) {
+		t.Errorf("supplemental coordinates = %v, want %v", policy.Supplemental, supplemental)
+	}
+}
+
+func expectedVerbs(t *testing.T, policy policyDocument, plans *authzmodel.Plans) map[verbKey]bool {
+	t.Helper()
+	expected := make(map[verbKey]bool)
+	add := func(objectType, action string) {
+		switch objectType {
+		case "project", "account":
+			switch (verbKey{objectType, action}) {
+			case verbKey{"project", "viewer"}, verbKey{"project", "editor"}, verbKey{"project", "admin"},
+				verbKey{"project", "v_get"}, verbKey{"account", "fga_writer"}:
+				if _, err := plans.Plan(objectType, action); err != nil {
+					t.Errorf("native relation %s.%s: %v", objectType, action, err)
+				}
+			default:
+				t.Errorf("unexpected native relation %s.%s", objectType, action)
+			}
+		default:
+			if _, ok := resources[objectType]; !ok || action == "" {
+				t.Errorf("unknown catalog coordinate %s.%s", objectType, action)
+				return
+			}
+			expected[verbKey{objectType, action}] = true
+		}
+	}
+	for _, row := range policy.RPCs {
+		add(row.Target, row.Action)
+		for _, entry := range row.Contextual {
+			add(entry.Target, entry.Action)
+		}
+	}
+	for _, entry := range policy.Supplemental {
+		add(entry.Target, entry.Action)
+	}
+	return expected
+}
+
+func checkCatalog(t *testing.T, module *manifest.Manifest, rows modulecatalog.Declared, expected map[verbKey]bool, plans *authzmodel.Plans) {
+	t.Helper()
+	if len(module.Resources) != len(resources) || len(rows.Resources) != len(resources) || rows.InternalExcluded != 0 {
+		t.Errorf("expected exactly %d registered types and zero excluded verbs, got %d parsed, %d catalog and %d excluded",
+			len(resources), len(module.Resources), len(rows.Resources), rows.InternalExcluded)
+	}
+
+	actual := make(map[verbKey]bool)
+	expectedRows := make(map[string]bool)
+	for _, resource := range module.Resources {
+		spec, ok := resources[resource.ObjectType]
+		if !ok || resource.Name != spec.name || resource.Producer != "authored" || !resource.HoldsPermanentProject() ||
+			len(resource.Parents) != 1 || resource.Parents[0].Name != spec.pointer || resource.Parents[0].Type != spec.parent {
+			t.Errorf("unexpected module resource or registration hierarchy: %s (%s)", resource.Name, resource.ObjectType)
+			continue
+		}
+		if resource.BaseRoles || resource.PassesPublicRead() || resource.ChildRegistration != nil || len(resource.Writes) != 0 ||
+			len(resource.Relations) != 0 || len(resource.Cascade) != 0 || len(resource.Tiers) != 0 ||
+			len(resource.ContainerVerbs) != 0 || len(resource.GrantVerbs) != 0 || len(resource.Subjects) != 0 {
+			t.Errorf("%s has unexpected additional grant, inheritance, or registration policy", resource.ObjectType)
+		}
+		for _, verb := range resource.Verbs {
+			key := verbKey{resource.ObjectType, verb.Name}
+			if !expected[key] || actual[key] {
+				t.Errorf("unexpected or duplicated catalog action %s.%s", key.objectType, key.action)
+			}
+			actual[key] = true
+			token := strings.ToLower(verb.Name)
+			expectedRows[resource.Name+"."+token] = true
+			subjects := []string{"user", "service_account", "group#member"}
+			switch verb.Name {
+			case "confirmApplicationRegistration", "confirmEnvironmentRegistration":
+				subjects = []string{"user", "service_account"}
+			case "readControllerTarget", "reportAssignmentBarrier", "reportStatus":
+				subjects = []string{"service_account"}
+			}
+			declaredSubjects := verb.Subjects
+			if len(declaredSubjects) == 0 {
+				declaredSubjects = manifest.DefaultSubjects()
+			}
+			if verb.Internal || verb.Class != token || !slices.Equal(verb.From, []string{spec.pointer}) || !slices.Equal(declaredSubjects, subjects) {
+				t.Errorf("%s.%s must be a grantable exact class with explicit pointer source and approved subject types", key.objectType, key.action)
+			}
+			checkPermissionPlan(t, plans, resource.ObjectType, manifest.VerbRelationName(verb.Name), spec, subjects)
+		}
+	}
+	for key := range expected {
+		if !actual[key] {
+			t.Errorf("missing catalog action %s.%s", key.objectType, key.action)
+		}
+	}
+	for _, row := range rows.Verbs {
+		key := row.Resource + "." + row.Verb
+		if !row.PerObject {
+			if row.Verb != "create" || row.ContainerParent != "" || row.ContainerRelation != "" {
+				t.Errorf("unexpected auxiliary catalog row %s", key)
+			}
+			continue
+		}
+		if !expectedRows[key] {
+			t.Errorf("unexpected or repeated exact catalog row %s", key)
+		}
+		delete(expectedRows, key)
+	}
+	for key := range expectedRows {
+		t.Errorf("ungrantable exact catalog action %s", key)
+	}
+}
+
+func checkPermissionPlan(t *testing.T, plans *authzmodel.Plans, objectType, relation string, spec resourcePolicy, subjects []string) {
+	t.Helper()
+	context := objectType + "." + relation
+	typ := plans.Model().Type(objectType)
+	verb := typ.Rel(relation)
+	pointer := typ.Rel(spec.pointer)
+	if verb == nil || pointer == nil {
+		t.Errorf("%s or its parent pointer is missing from the compiled model", context)
+		return
+	}
+	if len(pointer.Terms) != 1 || !directSubjectsEqual(pointer.Terms[0], []string{spec.parent}) {
+		t.Errorf("%s parent pointer can carry unexpected subject types: %v", context, pointer.Terms)
+	}
+	if len(verb.Terms) != 2 || !directSubjectsEqual(verb.Terms[0], subjects) || verb.Terms[1].Kind != authzplan.TermComputed || verb.Terms[1].Computed != spec.pointer {
+		t.Errorf("%s has an unexpected compiled source: %v", context, verb.Terms)
+	}
+
+	plan, err := plans.Plan(objectType, relation)
+	if err != nil {
+		t.Errorf("%s: %v", context, err)
+		return
+	}
+	want := []string{
+		fmt.Sprintf("%d:%s", authzplan.AtomBinding, relation),
+		fmt.Sprintf("%d:%s", authzplan.AtomFact, relation),
+		fmt.Sprintf("%d:%s", authzplan.AtomFact, spec.pointer),
+	}
+	var atoms []string
+	for _, atom := range plan.Atoms {
+		if atom.ParentType != "" {
+			t.Errorf("%s inherits actor authority from %s", context, atom.ParentType)
+		}
+		atoms = append(atoms, fmt.Sprintf("%d:%s", atom.Kind, atom.Relation))
+	}
+	slices.Sort(want)
+	slices.Sort(atoms)
+	if !plan.Expressible() || len(plan.Conditioned) != 0 || !slices.Equal(atoms, want) {
+		t.Errorf("%s plan atoms = %+v, expected an exact actor grant and a typed parent fact", context, plan)
+	}
+}
+
+func directSubjectsEqual(term authzplan.Term, expected []string) bool {
+	if term.Kind != authzplan.TermDirect {
+		return false
+	}
+	var subjects []string
+	for _, subject := range term.Direct {
+		subjects = append(subjects, subject.String())
+	}
+	return slices.Equal(subjects, expected)
+}

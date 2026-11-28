@@ -31,38 +31,9 @@
 
 Iori фиксирует в поставке соответствие `полное имя RPC → permission из proto → x-kaname-action → вид цели и отношение`. Карта `catalogderive.Derive` из corelib проверяет дескрипторы. `scope_filtered` оставляет пообъектный выбор прикладному обработчику. `v_` плюс строчное имя действия даёт отношение каталога. Например, `EnvironmentService.ReplaceSpec` аннотирован `iori.environments.replaceSpec`, спрашивает `v_writespec` на `iori_environment:ENV`, а тип выдачи в AccessBinding — `iori.environment`. Нативные отношения Project проверяются отдельно. Условные `readConfigValues`, `useSecret`, `useConfig` и `closeVaultIntent` получают самостоятельные строки. Каталожные verbs для приватных контроллерских действий доступны к назначению точным SA, а сами RPC закрыты mTLS Iori. [Публичный контракт](openapi-v1.yaml) · [Контракт API](api-contract.md) · [Генерация `v_*` Kaname](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/internal/manifest/resources.go#L1659-L1741)
 
-Фрагмент синтаксиса для статической проверки четырёх типов. Действия ниже покрывают часть матрицы. Для `PlanPublication` оператор готовит полный набор после сверки с контрактом, без `roles` и `seed` в документе публикации. Родительские указатели задаёт `parents`. `writes` в Kaname описывает дополнительные отношения, поэтому для регистрации только указателей ключ опущен. [Парсер публикации](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/internal/apps/kaname/modulecatalog/catalog_publication_document.go#L20-L67) · [Правила `writes`](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/internal/manifest/resources.go#L508-L527) · [`permanentProject`](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/internal/manifest/permanent_project.go#L24-L78)
+Для локальной проверки поставляются манифест `iam/v1`, точная карта RPC и дополнительных действий и команда проверки. Манифест объявляет четыре типа, неизменяемый Project и структурные указатели регистрации. Каждый глагол имеет отдельный класс. План отношения содержит точечную выдачу и типизированный указатель на родителя. При проверке модели отдельно сверяются прямые выдачи и вывод по родительскому указателю. [Манифест `iam/v1`](../../../deploy/kaname/iori.iam.yaml) · [Карта целей](../../../deploy/kaname/policy-targets.json) · [Команда проверки](../../../deploy/kaname/README.md) · [Правила вывода Kaname](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/internal/modelrender/render.go#L173-L208)
 
-```yaml
-apiVersion: iam/v1
-module: iori
-revision: 1
-resources:
-  - name: application
-    objectType: iori_application
-    parents: [project]
-    producer: authored
-    permanentProject: true
-    verbs: [{name: readApplication, class: get}]
-  - name: environment
-    objectType: iori_environment
-    parents: [{name: parent, type: iori_application}]
-    producer: authored
-    permanentProject: true
-    verbs: [{name: readEnvironment, class: get}, {name: writeSpec, class: update}]
-  - name: secret
-    objectType: iori_secret
-    parents: [{name: parent, type: iori_environment}]
-    producer: authored
-    permanentProject: true
-    verbs: [{name: useSecret, class: get}, {name: readSecretValue, class: get}]
-  - name: config
-    objectType: iori_config
-    parents: [{name: parent, type: iori_environment}]
-    producer: authored
-    permanentProject: true
-    verbs: [{name: useConfig, class: get}, {name: readConfigValues, class: get}]
-```
+Манифест указывает тип ServiceAccount для приватных контроллерских глаголов. Живая проверка сравнивает фактическую материализацию и `Check` для ServiceAccount, пользователя и группы на одной цели. Отдельно сверяются административные выдачи. Контракт каждой попытки Iori требует проверки типа ServiceAccount, точного mTLS-профиля и текущего назначения. [Пары допуска оператора](../../../deploy/kaname/README.md#выдачи)
 
 Распорядитель Kaname проходит `PlanPublication` с `system_admin` и ACR1, `ApplyPublication` с тем же документом и токеном плана с ACR2, затем проверяет терминальную операцию и активные `model_revision`/`model_digest`. `revision` YAML задаёт редакцию модуля. Роли создаются и перечитываются отдельно. Для `Role.rules[]` форма точечного действия — `module: iori`, `resources: [environment]`, `verbs: [writespec]`. Отдельный AccessBinding использует `scopeType=iam.project`, `scopeId=P` и `target.resources.resources=[{type: iori.environment, id: ENV}]`. Выдачу признаёт только живой `Check` после материализации. Приёмка сравнивает сгенерированные отношения и эффективные grants с матрицей, включая наследование, штатные обходы административных профилей, классы глаголов и те же действия на соседней цели. [Публикация и ответ операции](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/proto/kaname/cloud/iam/v1/catalog_publication_service.proto#L15-L105) · [Форма `Rule`](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/proto/kaname/cloud/iam/v1/role.proto#L683-L729) · [Точная цель AccessBinding](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/docs/content/api/access-binding.mdx#L103-L118)
 
