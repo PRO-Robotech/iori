@@ -44,7 +44,7 @@ Project используются для просмотра списка прил
 
 | Кому | Точные права и предикаты |
 |---|---|
-| Провижионер | На Application выдаются `confirmapplicationregistration` и `confirmenvironmentregistration` по требуемой команде, конкретному пользователю или ServiceAccount из проверенного профиля. Для исходного инициатора первого Environment провижионер проверяет `editor` на Project, для дополнительного — `reserveenvironment` на Application. При подтверждении Application Iori независимо проверяет `editor` сохранённого инициатора. |
+| Провижионер | На Application выдаются `confirmapplicationregistration` и `confirmenvironmentregistration` по требуемой команде, конкретному пользователю или ServiceAccount из проверенного профиля. Для исходного инициатора первого Environment провижионер проверяет `editor` на Project, для дополнительного — `reserveenvironment` на Application. Iori независимо проверяет исходное право при первой активации Environment и `editor` при подтверждении Application. |
 | Писатель Kaname | Профиль `module-writer` Iori и `fga_writer` на точном Account. Регистрация использует только структурный указатель из каталога. |
 | Создатель и поддержка | Для точных черновиков Application действуют `editor` сохранённого создателя и `admin` допущенной поддержки на Project. Для черновика Environment действуют `readdraft` сохранённого создателя и `supportdraft` допущенной поддержки на исходном Application. Поддержка проходит отдельные условия точечного доступа и аудита. |
 | Контроллер | Отдельные `readcontrollertarget`, `reportassignmentbarrier` и `reportstatus` на конкретном Environment для ServiceAccount. Приватный список требует также `v_get` на Project. Каждый вызов проходит профиль mTLS и подходящее текущее назначение. |
