@@ -1,0 +1,420 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiruntime
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/apigrpc"
+	"github.com/PRO-Robotech/iori/internal/apiserver"
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/regproof"
+	"github.com/PRO-Robotech/iori/internal/service"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/vaultinput"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+const (
+	runtimeAccount    = "runtime-account"
+	runtimeProject    = "runtime-project"
+	runtimeApp        = "iap-00000000000000001"
+	runtimeEnv        = "ien-00000000000000001"
+	runtimeIssuer     = "https://issuer.runtime.test"
+	runtimePublic     = "iori-runtime-public"
+	runtimePrivate    = "iori-runtime-private"
+	runtimeController = "spiffe://runtime.test/controller"
+)
+
+func TestAPIRuntime(t *testing.T) {
+	ctx := t.Context()
+	admin, database := runtimeDatabase(t)
+	serverCert := newRuntimeCert(t, x509.ExtKeyUsageServerAuth, "")
+	clientCert := newRuntimeCert(t, x509.ExtKeyUsageClientAuth, runtimeController)
+	serverRoots, clientRoots := runtimeRoots(serverCert), runtimeRoots(clientCert)
+	peerTLS := &tls.Config{RootCAs: serverRoots, Certificates: []tls.Certificate{clientCert}, MinVersion: tls.VersionTLS12}
+	serveTLS := &tls.Config{Certificates: []tls.Certificate{serverCert}, ClientCAs: clientRoots,
+		ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS12}
+
+	publicToken := runtimeToken(t, runtimePublic)
+	privateToken := runtimeToken(t, runtimePrivate)
+	introspection := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/internal/tokens/introspect" || r.ParseForm() != nil {
+			http.NotFound(w, r)
+			return
+		}
+		token := r.PostForm.Get("token")
+		_ = json.NewEncoder(w).Encode(map[string]bool{"active": token == publicToken || token == privateToken})
+	}))
+	introspection.TLS = serveTLS.Clone()
+	introspection.StartTLS()
+	t.Cleanup(introspection.Close)
+	iamListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	iam := grpc.NewServer(grpc.Creds(credentials.NewTLS(serveTLS)))
+	iamv1.RegisterInternalIAMServiceServer(iam, runtimeIAM{})
+	go func() { _ = iam.Serve(iamListener) }()
+	t.Cleanup(iam.Stop)
+
+	base := access.KanameConfig{Issuer: runtimeIssuer, Audience: runtimePublic, IAMAddress: iamListener.Addr().String(),
+		IntrospectionURL: introspection.URL + "/internal/tokens/introspect", TLSConfig: peerTLS,
+		ServiceAccountClients: map[string]string{"runtime-key": "runtime-caller"}, Timeout: time.Second}
+	private := base
+	private.Audience = runtimePrivate
+	ports := runtimePorts(t)
+	preconditions, cursors, vaultKeys, policy, fence := runtimeKeys(t)
+	cfg := Config{
+		Database: database, PublicKaname: base, PrivateKaname: private, Controllers: runtimeProfiles{},
+		Preconditions: preconditions, Cursors: cursors, VaultKeys: vaultKeys, Registration: policy, AssignmentProof: fence,
+		Listeners: apiserver.Config{
+			PublicAddress: ports[0], PrivateAddress: ports[1], OpsAddress: ports[2], ControllerRoots: clientRoots,
+			PublicCertificate: serverCert, PrivateCertificate: serverCert, ShutdownTimeout: 2 * time.Second,
+		},
+	}
+	owners := runtimeOwners{}
+	dependencies := Authorities{
+		WAL: runtimeWAL{}, Registration: owners, Reservations: owners, RegistrationFacts: owners,
+		VaultRegistration: owners, Manifests: owners, Routes: owners, Bindings: owners, Assignments: owners,
+		StatusEvidence: owners, Vault: owners,
+	}
+
+	wrongAudience := cfg
+	wrongAudience.PrivateKaname.Audience = wrongAudience.PublicKaname.Audience
+	if ignored, err := New(ctx, wrongAudience, dependencies); err == nil {
+		_ = ignored.Close()
+		t.Fatal("allowed a shared controller and public audience")
+	}
+	elevated := cfg
+	elevated.Database = admin
+	if ignored, err := New(ctx, elevated, dependencies); err == nil {
+		_ = ignored.Close()
+		t.Fatal("allowed the migration login in the running API")
+	}
+	missingOwner := dependencies
+	missingOwner.StatusEvidence = nil
+	if ignored, err := New(ctx, cfg, missingOwner); err == nil {
+		_ = ignored.Close()
+		t.Fatal("allowed startup without the effect owner reader")
+	}
+
+	runtime, err := New(ctx, cfg, dependencies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close()
+	run, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan error, 1)
+	go func() { done <- runtime.Run(run) }()
+	waitRuntime(t, done, ports[2])
+
+	public := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: serverRoots}}, Timeout: 2 * time.Second}
+	defer public.CloseIdleConnections()
+	path := "https://" + ports[0] + "/iori/v1/environments/" + runtimeEnv
+	request := func(token string, expected int) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := public.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != expected {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			t.Fatalf("public HTTP status %d, wanted %d (%s)", resp.StatusCode, expected, body)
+		}
+	}
+	request(publicToken, http.StatusOK)
+	request(privateToken, http.StatusUnauthorized)
+
+	peer, err := grpc.NewClient(ports[1], grpc.WithTransportCredentials(credentials.NewTLS(peerTLS)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	controller := ioriv1.NewInternalControllerServiceClient(peer)
+	list := func(token string, want codes.Code) {
+		t.Helper()
+		call, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		call = metadata.AppendToOutgoingContext(call, "authorization", "Bearer "+token)
+		if _, err := controller.ListTargets(call, &ioriv1.ListTargetsRequest{ProjectId: runtimeProject}); status.Code(err) != want {
+			t.Fatalf("controller list code %s, wanted %s (%v)", status.Code(err), want, err)
+		}
+	}
+	list(privateToken, codes.OK)
+	list(publicToken, codes.Unauthenticated)
+
+	stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("runtime did not stop within its drain budget")
+	}
+}
+
+type runtimeOwners struct {
+	service.RegistrationReader
+	service.VaultRegistrationReader
+	service.ManifestChecker
+	service.RouteAuthority
+	service.BindingAuthority
+	service.AssignmentPlanAuthority
+	statusevidence.Authority
+	service.VaultTransport
+}
+
+func (runtimeOwners) Confirmed(_ context.Context, address store.Address) (bool, error) {
+	return address == (store.Address{AccountID: runtimeAccount, ProjectID: runtimeProject, ApplicationID: runtimeApp, EnvironmentID: runtimeEnv}), nil
+}
+
+func (runtimeOwners) ResolveProject(_ context.Context, id string) (service.ProjectReference, bool, error) {
+	return service.ProjectReference{AccountID: runtimeAccount, ProjectID: runtimeProject}, id == runtimeProject, nil
+}
+
+func (runtimeOwners) ApplicationConfirmed(context.Context, store.Address) (bool, error) {
+	return false, errors.New("unexpected application lookup")
+}
+
+type runtimeWAL struct{}
+
+func (runtimeWAL) Open(_ context.Context, primary store.Primary) (store.WALApproval, error) {
+	return store.WALApproval{Generation: 1, Primary: primary, Standby: "controlled"}, nil
+}
+
+func (runtimeWAL) Confirm(context.Context, store.WALApproval, store.WALBoundary) error { return nil }
+
+type runtimeIAM struct {
+	iamv1.UnimplementedInternalIAMServiceServer
+}
+
+func (runtimeIAM) Check(_ context.Context, req *iamv1.CheckRequest) (*iamv1.CheckResponse, error) {
+	allowed := req.GetConsistency() == iamv1.CheckRequest_HIGHER_CONSISTENCY && req.GetSubjectId() == "service_account:runtime-caller" &&
+		((req.GetObject() == "iori_environment:"+runtimeEnv && req.GetRelation() == "v_readenvironment") ||
+			(req.GetObject() == "project:"+runtimeProject && req.GetRelation() == "v_get"))
+	return &iamv1.CheckResponse{Allowed: allowed}, nil
+}
+
+type runtimeProfiles struct{}
+
+func (runtimeProfiles) ReadControllerProfile(_ context.Context, peer string) (apigrpc.ControllerProfile, bool, error) {
+	profile := apigrpc.ControllerProfile{PeerURI: runtimeController, SubjectID: "service_account:runtime-caller", ClientID: "runtime-key", AccountID: runtimeAccount}
+	return profile, peer == runtimeController, nil
+}
+
+func runtimeToken(t *testing.T, audience string) string {
+	t.Helper()
+	header := []byte(`{"typ":"at+jwt","alg":"EdDSA","kid":"runtime-issuer-key"}`)
+	claims, err := json.Marshal(map[string]any{
+		"iss": runtimeIssuer, "aud": audience, "sub": "runtime-caller", "jti": "runtime-attempt",
+		"exp": time.Now().Add(time.Minute).Unix(), "kaname_principal_type": "service_account",
+		"kaname_principal_id": "runtime-caller", "kaname_sa_key_id": "runtime-key",
+		"kaname_external_id": "runtime-key", "kaname_active_account": runtimeAccount, "kaname_account_id": runtimeAccount,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encode := base64.RawURLEncoding.EncodeToString
+	message := encode(header) + "." + encode(claims)
+	return message + "." + encode(ed25519.Sign(key, []byte(message)))
+}
+
+func newRuntimeCert(t *testing.T, usage x509.ExtKeyUsage, uri string) tls.Certificate {
+	t.Helper()
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{usage}}
+	if uri != "" {
+		value, err := url.Parse(uri)
+		if err != nil {
+			t.Fatal(err)
+		}
+		template.URIs = []*url.URL{value}
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, public, private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: private, Leaf: leaf}
+}
+
+func runtimeRoots(cert tls.Certificate) *x509.CertPool {
+	roots := x509.NewCertPool()
+	roots.AddCert(cert.Leaf)
+	return roots
+}
+
+func runtimePorts(t *testing.T) [3]string {
+	t.Helper()
+	var ports [3]string
+	for i := range ports {
+		socket, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer socket.Close()
+		ports[i] = socket.Addr().String()
+	}
+	return ports
+}
+
+func waitRuntime(t *testing.T, done <-chan error, port string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	client := &http.Client{Timeout: 400 * time.Millisecond}
+	defer client.CloseIdleConnections()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+port+"/readyz", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return
+			}
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("API stopped before becoming ready: %v", err)
+		case <-ctx.Done():
+			t.Fatal("API did not become ready")
+		case <-tick.C:
+		}
+	}
+}
+
+func runtimeDatabase(t *testing.T) (*pgxpool.Config, *pgxpool.Config) {
+	t.Helper()
+	socket := os.Getenv("IORI_DL01_SOCKET")
+	if socket == "" {
+		t.Skip("requires the isolated PostgreSQL fixture")
+	}
+	admin, err := pgxpool.ParseConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin.ConnConfig.Host, admin.ConnConfig.Port = socket, 5432
+	admin.ConnConfig.User, admin.ConnConfig.Database = "iori_dl01_admin", "postgres"
+	admin.ConnConfig.TLSConfig, admin.ConnConfig.Fallbacks, admin.ConnConfig.Password = nil, nil, ""
+	ctx := t.Context()
+	seed, err := pgxpool.NewWithConfig(ctx, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(seed.Close)
+	var isolated bool
+	err = seed.QueryRow(ctx, `SELECT current_setting('cluster_name') = 'iori-dl01'
+		AND current_setting('server_version_num')::int BETWEEN 180000 AND 189999
+		AND inet_server_addr() IS NULL AND current_user = 'iori_dl01_admin'`).Scan(&isolated)
+	if err != nil || !isolated {
+		t.Fatalf("isolated PostgreSQL fixture required: %v", err)
+	}
+	for _, command := range []string{
+		`CREATE ROLE iori_runtime_fixture LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`,
+		`GRANT iori_runtime TO iori_runtime_fixture`,
+		`INSERT INTO iori.applications (account_id, project_id, application_id, name, confirmed)
+		  VALUES ('runtime-account', 'runtime-project', 'iap-00000000000000001', 'runtime-app', true)`,
+		`INSERT INTO iori.environments (account_id, project_id, application_id, environment_id, name, confirmed)
+		  VALUES ('runtime-account', 'runtime-project', 'iap-00000000000000001', 'ien-00000000000000001', 'runtime-env', true)`,
+	} {
+		if _, err := seed.Exec(ctx, command); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runtime := admin.Copy()
+	runtime.ConnConfig.User = "iori_runtime_fixture"
+	return admin, runtime
+}
+
+func runtimeKeys(t *testing.T) (*service.PreconditionKeys, *service.CursorKeys, *vaultinput.KeyRing, RegistrationPolicy, *fenceproof.Verifier) {
+	t.Helper()
+	preconditions, err := service.NewPreconditionKeys("current", map[string][]byte{"current": []byte(strings.Repeat("p", 32))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cursors, err := service.NewCursorKeys("current", map[string][]byte{"current": []byte(strings.Repeat("c", 32))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault, err := vaultinput.NewKeyRing("current", map[string][]byte{"current": []byte(strings.Repeat("v", 32))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proofs, err := regproof.NewVerifier("runtime-registration", []regproof.TrustedKey{{
+		Issuer: "runtime-provisioner", KeyID: "runtime-proof", PublicKey: public,
+		Scopes: []regproof.Scope{{Kind: regproof.Application, AccountID: runtimeAccount, ProjectID: runtimeProject, ProvisionerProfile: "installed"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fence, err := fenceproof.NewVerifier("runtime-fence", []fenceproof.TrustedKey{{
+		Issuer: "runtime-owner", KeyID: "runtime-proof", PublicKey: public,
+		Scopes: []fenceproof.Scope{{Kind: "workloads", TargetID: "runtime-target", Mechanism: "previous_writer_stopped"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := RegistrationPolicy{
+		CatalogRevision: "runtime-catalog", ModelRevision: "runtime-model", ModelDigest: "sha256:" + strings.Repeat("0", 64),
+		Provisioners: []service.ProvisionerProfile{{SubjectID: "service_account:runtime-provisioner", ClientID: "runtime-provisioner-key", Name: "installed"}},
+		Proofs:       proofs,
+	}
+	return preconditions, cursors, vault, policy, fence
+}

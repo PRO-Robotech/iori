@@ -1,0 +1,172 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+// Package apiruntime assembles Iori's transports and production services.
+package apiruntime
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/PRO-Robotech/corelib/db"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/apigrpc"
+	"github.com/PRO-Robotech/iori/internal/apiserver"
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/regproof"
+	"github.com/PRO-Robotech/iori/internal/service"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/vaultinput"
+)
+
+type RegistrationPolicy struct {
+	CatalogRevision string
+	ModelRevision   string
+	ModelDigest     string
+	Provisioners    []service.ProvisionerProfile
+	Proofs          *regproof.Verifier
+}
+
+// Config carries the installed process credentials and signature verifiers.
+type Config struct {
+	Listeners       apiserver.Config
+	Database        *pgxpool.Config
+	PublicKaname    access.KanameConfig
+	PrivateKaname   access.KanameConfig
+	Controllers     apigrpc.ControllerProfileReader
+	Registration    RegistrationPolicy
+	AssignmentProof *fenceproof.Verifier
+	Preconditions   *service.PreconditionKeys
+	Cursors         *service.CursorKeys
+	VaultKeys       *vaultinput.KeyRing
+}
+
+// Authorities supplies the scoped clients for each independent owner. The
+// runtime requires all of them before it can serve the API.
+type Authorities struct {
+	WAL               store.WALAuthority
+	Registration      service.Registration
+	Reservations      service.ReservationAuthority
+	RegistrationFacts service.RegistrationReader
+	VaultRegistration service.VaultRegistrationReader
+	Manifests         service.ManifestChecker
+	Routes            service.RouteAuthority
+	Bindings          service.BindingAuthority
+	Assignments       service.AssignmentPlanAuthority
+	StatusEvidence    statusevidence.Authority
+	Vault             service.VaultTransport
+}
+
+type Runtime struct {
+	server *apiserver.Server
+	pool   *pgxpool.Pool
+	public *access.Kaname
+	worker *access.Kaname
+}
+
+// New validates and assembles the dependency graph before binding any port.
+// The caller closes the returned Runtime after Run returns.
+func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, err error) {
+	if err := validate(cfg, authorities); err != nil {
+		return nil, err
+	}
+	public, err := access.NewKaname(cfg.PublicKaname)
+	if err != nil {
+		return nil, errors.New("could not configure public Kaname admission")
+	}
+	defer func() {
+		if err != nil {
+			_ = public.Close()
+		}
+	}()
+	worker, err := access.NewKaname(cfg.PrivateKaname)
+	if err != nil {
+		return nil, errors.New("could not configure controller Kaname admission")
+	}
+	defer func() {
+		if err != nil {
+			_ = worker.Close()
+		}
+	}()
+	controller, err := apigrpc.NewBoundControllerVerifier(worker, cfg.Controllers, apigrpc.ControllerAudiences{
+		Public: public.Audience(), Private: worker.Audience(),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("configure controller admission: %w", err)
+	}
+
+	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	pool, err := store.OpenRuntimePool(startup, cfg.Database)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			pool.Close()
+		}
+	}()
+	repository, err := store.New(pool, authorities.WAL)
+	if err != nil {
+		return nil, err
+	}
+	svc, err := assembleService(repository, public, cfg, authorities)
+	if err != nil {
+		return nil, err
+	}
+	metrics := prometheus.NewRegistry()
+	if err := metrics.Register(db.NewPoolStatsCollector("iori", "runtime", pool)); err != nil {
+		return nil, errors.New("could not configure PostgreSQL metrics")
+	}
+	host, err := apiserver.New(cfg.Listeners, apiserver.Dependencies{
+		Service: svc, PublicAuthority: public, PrivateAuthority: worker, ControllerVerifier: controller,
+		CheckDatabase: repository.CheckDatabase, CheckMutationDurability: repository.CheckMutationDurability,
+		Metrics: promhttp.HandlerFor(metrics, promhttp.HandlerOpts{}),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &Runtime{server: host, pool: pool, public: public, worker: worker}, nil
+}
+
+func (r *Runtime) Run(ctx context.Context) error { return r.server.Run(ctx) }
+
+func (r *Runtime) Close() error {
+	r.pool.Close()
+	return errors.Join(r.public.Close(), r.worker.Close())
+}
+
+func validate(cfg Config, authorities Authorities) error {
+	switch {
+	case cfg.Database == nil:
+		return errors.New("API requires a PostgreSQL runtime configuration")
+	case cfg.PublicKaname.Issuer == "" || cfg.PublicKaname.Issuer != cfg.PrivateKaname.Issuer ||
+		cfg.PublicKaname.Audience == "" || cfg.PrivateKaname.Audience == "" ||
+		cfg.PublicKaname.Audience == cfg.PrivateKaname.Audience:
+		return errors.New("API requires one Kaname issuer and distinct public and controller audiences")
+	case cfg.PrivateKaname.PortalClientID != "" || len(cfg.PrivateKaname.ServiceAccountClients) == 0 || cfg.Controllers == nil:
+		return errors.New("API requires installed service accounts and profiles for controller admission")
+	case cfg.Preconditions == nil || cfg.Cursors == nil || cfg.VaultKeys == nil:
+		return errors.New("API requires dedicated precondition, cursor and Vault keyrings")
+	case cfg.Registration.Proofs == nil || cfg.AssignmentProof == nil:
+		return errors.New("API requires registration and assignment proof verifiers")
+	case authorities.WAL == nil:
+		return errors.New("API requires an independent WAL authority")
+	case authorities.Registration == nil || authorities.Reservations == nil || authorities.RegistrationFacts == nil || authorities.VaultRegistration == nil:
+		return errors.New("API requires the exact Kaname registration and Project readers")
+	case authorities.Manifests == nil || authorities.Routes == nil || authorities.Bindings == nil:
+		return errors.New("API requires the manifest, route and binding readers")
+	case authorities.Assignments == nil || authorities.StatusEvidence == nil:
+		return errors.New("API requires placement and effect evidence authorities")
+	case authorities.Vault == nil:
+		return errors.New("API requires a Vault client with scoped grants")
+	}
+	return nil
+}
