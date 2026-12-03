@@ -72,6 +72,7 @@ type Service struct {
 	authority     access.Authority
 	registration  Registration
 	manifests     ManifestChecker
+	routes        RouteAuthority
 	preconditions *PreconditionKeys
 	rules         SpecRules
 	reservations  *reservations
@@ -259,11 +260,8 @@ func (s *Service) ValidateSpec(ctx context.Context, request *ioriv1.ValidateSpec
 	if err != nil {
 		return nil, err
 	}
-	normalized, err := s.rules.Normalize(request.GetSpec(), s.rules.CurrentVersion)
+	normalized, err := s.validateSpec(ctx, caller.actor, env, request.GetSpec(), "")
 	if err != nil {
-		return nil, specError(err, "")
-	}
-	if err := s.checkImages(ctx, env, request.GetSpec(), normalized.Spec, ""); err != nil {
 		return nil, err
 	}
 	return &ioriv1.ValidateSpecReply{Valid: proto.Bool(true), NormalizationVersion: s.rules.CurrentVersion, Spec: normalized.Spec}, nil
@@ -291,7 +289,12 @@ func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRe
 		return operationMessage(existing)
 	}
 
-	proposed, prepareErr := s.prepare(ctx, env, input)
+	proposed, prepareErr := s.prepare(ctx, caller.actor, env, input)
+	// A dependency can reject the caller after initial authorization. A
+	// receipt committed by another attempt cannot override that rejection.
+	if status.Code(prepareErr) == codes.Unauthenticated {
+		return nil, prepareErr
+	}
 	kind, _, _ := strings.Cut(caller.actor.SubjectID, ":")
 	receipt, err := s.repo.Replace(ctx, store.ReplaceRequest{
 		Address: env.Address, SubjectID: caller.actor.SubjectID, ClientID: caller.actor.ClientID, SubjectKind: kind,
@@ -310,16 +313,13 @@ func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRe
 	return operationMessage(receipt)
 }
 
-func (s *Service) prepare(ctx context.Context, env store.Environment, input *ioriv1.ReplaceSpecInput) (store.Decision, error) {
+func (s *Service) prepare(ctx context.Context, actor access.Actor, env store.Environment, input *ioriv1.ReplaceSpecInput) (store.Decision, error) {
 	base, valid := s.preconditions.open(input.GetWritePrecondition(), env.Address)
 	if !valid {
 		return store.Decision{}, apierror.Field(codes.InvalidArgument, "INVALID_PRECONDITION", "/writePrecondition", "FORMAT", "invalid write precondition")
 	}
-	normalized, err := s.rules.Normalize(input.GetSpec(), s.rules.CurrentVersion)
+	normalized, err := s.validateSpec(ctx, actor, env, input.GetSpec(), "/spec")
 	if err != nil {
-		return store.Decision{}, specError(err, "/spec")
-	}
-	if err := s.checkImages(ctx, env, input.GetSpec(), normalized.Spec, "/spec"); err != nil {
 		return store.Decision{}, err
 	}
 	return store.Decision{
@@ -330,6 +330,20 @@ func (s *Service) prepare(ctx context.Context, env store.Environment, input *ior
 		},
 		RequestHash: comparisonHash(base, normalized.JSON), RuleVersion: s.rules.CurrentVersion,
 	}, nil
+}
+
+func (s *Service) validateSpec(ctx context.Context, actor access.Actor, env store.Environment, input *ioriv1.ApplicationSpec, prefix string) (spec.Normalized, error) {
+	normalized, err := s.rules.Normalize(input, s.rules.CurrentVersion)
+	if err != nil {
+		return spec.Normalized{}, specError(err, prefix)
+	}
+	if err := s.checkImages(ctx, env, input, normalized.Spec, prefix); err != nil {
+		return spec.Normalized{}, err
+	}
+	if err := s.checkRouteReferences(ctx, actor, env.Address, input, normalized.Spec, prefix); err != nil {
+		return spec.Normalized{}, err
+	}
+	return normalized, nil
 }
 
 func (s *Service) compareReceipt(address store.Address, input *ioriv1.ReplaceSpecInput, receipt *store.Receipt) error {
@@ -414,6 +428,8 @@ func storageError(err error) error {
 		return apierror.NotFound()
 	case errors.Is(err, store.ErrRevisionConflict):
 		return apierror.Detail(codes.Aborted, "SPEC_CONFLICT", "environment revision changed", "reread_target", false)
+	case errors.Is(err, store.ErrRouteRetirementLimit):
+		return apierror.Detail(codes.ResourceExhausted, "RESOURCE_LIMIT", "route retirement limit reached", "contact_operator", false)
 	case errors.Is(err, store.ErrProfileChanged), errors.Is(err, store.ErrWALUnavailable), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return apierror.Dependency()
 	default:

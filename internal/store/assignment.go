@@ -42,9 +42,10 @@ type AssignmentRecord struct {
 }
 
 type AssignmentState struct {
-	Address        Address
-	Latest, Active *AssignmentRecord
-	Current        *Snapshot
+	Address          Address
+	Latest, Active   *AssignmentRecord
+	Current          *Snapshot
+	RouteRetirements []RouteRetirement
 }
 
 type AssignmentRequest struct {
@@ -141,8 +142,8 @@ const assignmentRecordColumns = `g.generation, g.controller_subject_id, g.reques
 	COALESCE(g.requested_boundary, g.requested_at + interval '1 second'),
 	COALESCE(a.activated_boundary, a.activated_at + interval '1 second'), g.targets, g.targets_digest`
 
-// ReadAssignment returns the latest request, last activation, and complete current declaration
-// together. An activation is historical whenever its generation differs from the latest request.
+// ReadAssignment returns the assignment, current declaration, and open route retirements in one snapshot.
+// An activation is historical whenever its generation differs from the latest request.
 func (s *Store) ReadAssignment(ctx context.Context, address Address) (AssignmentState, error) {
 	const query = `SELECT ` + assignmentRecordColumns + `, g.generation = h.latest_generation
 		FROM iori.assignment_heads AS h JOIN iori.assignment_generations AS g
@@ -183,6 +184,10 @@ func (s *Store) ReadAssignment(ctx context.Context, address Address) (Assignment
 			}
 		}
 		state.Current, err = readCurrent(ctx, tx, address)
+		if err != nil {
+			return false, err
+		}
+		state.RouteRetirements, err = readRouteRetirements(ctx, tx, address)
 		return true, err
 	})
 	if err != nil {

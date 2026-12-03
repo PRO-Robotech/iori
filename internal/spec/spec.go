@@ -25,10 +25,14 @@ import (
 // Version1 remains available while receipts created with these rules are readable.
 const Version1 int64 = 1
 
+// Version2 adds exact web route references to the version 1 wire schema.
+const Version2 int64 = 2
+
 var (
-	namePattern  = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
-	imagePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9.:-]*/[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}$`)
-	probePattern = regexp.MustCompile(`^/[A-Za-z0-9._~/-]*$`)
+	namePattern     = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+	imagePattern    = regexp.MustCompile(`^[a-z0-9][a-z0-9.:-]*/[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}$`)
+	probePattern    = regexp.MustCompile(`^/[A-Za-z0-9._~/-]*$`)
+	routeRefPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
 )
 
 type Violation struct {
@@ -51,6 +55,18 @@ func NormalizeDL01(request *ioriv1.ApplicationSpec, version int64) (Normalized, 
 	if version != Version1 {
 		return Normalized{}, fmt.Errorf("normalization version %d is unavailable", version)
 	}
+	return normalize(request, version)
+}
+
+// NormalizeV1 normalizes the version 1 wire schema with the requested rules.
+func NormalizeV1(request *ioriv1.ApplicationSpec, version int64) (Normalized, error) {
+	if version == Version2 {
+		return normalize(request, version)
+	}
+	return NormalizeDL01(request, version)
+}
+
+func normalize(request *ioriv1.ApplicationSpec, version int64) (Normalized, error) {
 	if request.GetSchemaVersion() != "1" {
 		return Normalized{}, invalid("/schemaVersion", "use schema version 1")
 	}
@@ -59,6 +75,7 @@ func NormalizeDL01(request *ioriv1.ApplicationSpec, version int64) (Normalized, 
 	}
 	normalized := proto.CloneOf(request)
 	seen := make(map[string]struct{}, len(normalized.Components))
+	seenRoutes := make(map[string]struct{})
 	for i, c := range normalized.Components {
 		field := fmt.Sprintf("/components/%d", i)
 		if c == nil || !namePattern.MatchString(c.GetComponentId()) {
@@ -68,7 +85,7 @@ func NormalizeDL01(request *ioriv1.ApplicationSpec, version int64) (Normalized, 
 			return Normalized{}, invalid(field+"/componentId", "use a unique component ID")
 		}
 		seen[c.ComponentId] = struct{}{}
-		if err := normalizeWeb(c, field); err != nil {
+		if err := normalizeWeb(c, field, version, seenRoutes); err != nil {
 			return Normalized{}, err
 		}
 	}
@@ -78,7 +95,7 @@ func NormalizeDL01(request *ioriv1.ApplicationSpec, version int64) (Normalized, 
 	return encode(normalized)
 }
 
-func normalizeWeb(c *ioriv1.ComponentSpec, field string) error {
+func normalizeWeb(c *ioriv1.ComponentSpec, field string, version int64, seenRoutes map[string]struct{}) error {
 	switch c.Kind {
 	case "web":
 	case "worker", "job":
@@ -89,8 +106,24 @@ func normalizeWeb(c *ioriv1.ComponentSpec, field string) error {
 	if _, err := ParseImage(c.Image); err != nil {
 		return invalid(field+"/image", "use registry/repository@sha256:<digest>")
 	}
-	if c.Route != nil {
-		return unsupported(field + "/route")
+	if route := c.Route; route != nil {
+		if version == Version1 {
+			return unsupported(field + "/route")
+		}
+		if !routeRefPattern.MatchString(route.Id) {
+			return invalid(field+"/route/id", "use a valid route ID")
+		}
+		if !routeRefPattern.MatchString(route.Version) {
+			return invalid(field+"/route/version", "use a valid route version")
+		}
+		if _, found := seenRoutes[route.Id]; found {
+			return &Violation{
+				Field:       field + "/route/id",
+				Reason:      "DUPLICATE",
+				Description: "assign the route ID to only one component",
+			}
+		}
+		seenRoutes[route.Id] = struct{}{}
 	}
 	if len(c.Bindings) != 0 {
 		return unsupported(field + "/bindings/0")

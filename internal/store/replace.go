@@ -9,7 +9,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
+
+var ErrRouteRetirementLimit = errors.New("environment route retirement limit reached")
 
 type ReplaceRequest struct {
 	Address                                                       Address
@@ -130,6 +133,10 @@ func saveRevision(ctx context.Context, tx pgx.Tx, address Address, base, revisio
 		DO UPDATE SET revision = EXCLUDED.revision WHERE h.revision = $6`
 	tag, err := tx.Exec(ctx, advance, append(address.args(), revision, base)...)
 	if err != nil {
+		var dbErr *pgconn.PgError
+		if errors.As(err, &dbErr) && dbErr.Code == "23514" && dbErr.ConstraintName == "route_retirement_limit" {
+			return ErrRouteRetirementLimit
+		}
 		return fmt.Errorf("advance declaration pointer: %w", err)
 	}
 	if tag.RowsAffected() != 1 {

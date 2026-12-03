@@ -28,6 +28,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/access"
@@ -199,6 +200,26 @@ func (a *assignmentAuthorities) PlanAssignment(ctx context.Context, query servic
 	if query.ControllerSubjectID == controllerB || a.planChanged.Load() {
 		targets = append(targets, store.FenceTarget{Kind: "workloads", TargetID: "fixture-owner-b"})
 	}
+	owners := make(map[string]bool)
+	if query.Current != nil {
+		desired := new(ioriv1.ApplicationSpec)
+		if err := protojson.Unmarshal(query.Current.Spec, desired); err != nil {
+			return service.AssignmentPlan{}, err
+		}
+		for _, component := range desired.Components {
+			if route := component.GetRoute(); route != nil {
+				owners[route.GetId()] = true
+			}
+		}
+	}
+	for _, retirement := range query.RouteRetirements {
+		owners[retirement.RouteID] = true
+	}
+	for _, route := range []string{fixtureRouteA, fixtureRouteB} {
+		if owners[route] {
+			targets = append(targets, store.FenceTarget{Kind: "routes", TargetID: route})
+		}
+	}
 	return service.AssignmentPlan{Address: query.Address, ControllerSubjectID: query.ControllerSubjectID,
 		Generation: query.Generation, Revision: query.Revision, Targets: targets, Outdated: a.planOutdated.Load()}, nil
 }
@@ -226,42 +247,9 @@ func TestW4Assignments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	preconditions, err := service.NewPreconditionKeys("assign", map[string][]byte{"assign": bytes.Repeat([]byte{0x71}, 32)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cursors, err := service.NewCursorKeys("cursor", map[string][]byte{"cursor": bytes.Repeat([]byte{0x72}, 32)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	svc, err := service.New(repo, authorities, authorities, testManifest{authorities.testAuthorities}, preconditions,
-		service.SpecRules{CurrentVersion: spec.Version1, Normalize: spec.NormalizeDL01})
-	if err != nil {
-		t.Fatal(err)
-	}
-	svc, err = svc.WithReservations(repo, authorities)
-	if err != nil {
-		t.Fatal(err)
-	}
-	svc, err = svc.WithAssignments(repo, authorities, cursors)
-	if err != nil {
-		t.Fatal(err)
-	}
 	fences := newBarrierFixture(t)
-	svc, err = svc.WithAssignmentBarriers(repo, fences.verifier)
-	if err != nil {
-		t.Fatal(err)
-	}
-	svc, err = svc.WithAudit(repo, cursors)
-	if err != nil {
-		t.Fatal(err)
-	}
-	httpHandler, err := apihttp.New(svc, assignmentCredentials{authorities, publicAudience}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	public := httptest.NewTLSServer(httpHandler)
-	t.Cleanup(public.Close)
+	svc := assignmentService(t, repo, authorities, fences, service.SpecRules{CurrentVersion: spec.Version1, Normalize: spec.NormalizeDL01})
+	public := serveAssignmentHTTPS(t, svc, authorities)
 	get := func(path string) httpResult {
 		return callHTTP(ctx, public.Client(), public.URL, http.MethodGet, path, "", "", fixtureToken)
 	}
@@ -346,7 +334,8 @@ func TestW4Assignments(t *testing.T) {
 	view := new(ioriv1.EnvironmentView)
 	get(environmentPath).decode(t, view)
 	acceptedSpec := new(operation.Operation)
-	post(environmentPath+":replaceSpec", replaceBody(webSpec(8080), view.GetWritePrecondition()), "w4-spec-at-generation-one").decode(t, acceptedSpec)
+	originalSpecBody := replaceBody(webSpec(8080), view.GetWritePrecondition())
+	post(environmentPath+":replaceSpec", originalSpecBody, "w4-spec-at-generation-one").decode(t, acceptedSpec)
 	target, err = a.GetTarget(actor(controllerA), desired)
 	if err != nil || target.GetCurrent().GetRevision() != 1 || target.GetTarget().GetRevision() != 1 || target.GetTarget().GetMode() != "pending_barrier" {
 		t.Fatalf("pending target does not match stored declaration: %v, %v", target, err)
@@ -502,6 +491,53 @@ func TestW4Assignments(t *testing.T) {
 		}
 		testSignedBarriers(t, admin, authorities, fences, privateA, privateB, get, post, sameControllerHTTP)
 	})
+	t.Run("route_retirement_survives_handoff", func(t *testing.T) {
+		testRouteRetirements(t, admin, repo, authorities, fences, originalSpecBody, acceptedSpec)
+	})
+}
+
+func assignmentService(t *testing.T, repo *store.Store, authorities *assignmentAuthorities, fences barrierFixture, rules service.SpecRules) *service.Service {
+	t.Helper()
+	preconditions, err := service.NewPreconditionKeys("assign", map[string][]byte{"assign": bytes.Repeat([]byte{0x71}, 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cursors, err := service.NewCursorKeys("cursor", map[string][]byte{"cursor": bytes.Repeat([]byte{0x72}, 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := service.New(repo, authorities, authorities, testManifest{authorities.testAuthorities}, preconditions, rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err = svc.WithReservations(repo, authorities)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err = svc.WithAssignments(repo, authorities, cursors)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err = svc.WithAssignmentBarriers(repo, fences.verifier)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err = svc.WithAudit(repo, cursors)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return svc
+}
+
+func serveAssignmentHTTPS(t *testing.T, svc *service.Service, authorities *assignmentAuthorities) *httptest.Server {
+	t.Helper()
+	handler, err := apihttp.New(svc, assignmentCredentials{authorities, publicAudience}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	public := httptest.NewTLSServer(handler)
+	t.Cleanup(public.Close)
+	return public
 }
 
 func serveAssignmentControllers(t *testing.T, svc *service.Service, authorities *assignmentAuthorities) (*grpc.ClientConn, *grpc.ClientConn) {

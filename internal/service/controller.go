@@ -5,6 +5,7 @@ package service
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/PRO-Robotech/corelib/pagetoken"
@@ -257,7 +258,7 @@ func (c *Controller) GetTarget(ctx context.Context, request *ioriv1.GetTargetReq
 		return nil, apierror.NotFound()
 	}
 	if latest.Generation != record.Generation || latestMode != mode || assignmentRevision(current) != assignmentRevision(state) ||
-		latest.TargetsDigest != record.TargetsDigest {
+		latest.TargetsDigest != record.TargetsDigest || !slices.Equal(current.RouteRetirements, state.RouteRetirements) {
 		return nil, apierror.Dependency()
 	}
 	return controllerTargetMessage(current, latest, latestMode, planState)
@@ -294,6 +295,9 @@ func controllerTargetSummary(state store.AssignmentState, record *store.Assignme
 }
 
 func controllerTargetMessage(state store.AssignmentState, record *store.AssignmentRecord, mode, planState string) (*ioriv1.ControllerTarget, error) {
+	if len(state.RouteRetirements) > store.MaxRouteRetirements {
+		return nil, apierror.Dependency()
+	}
 	result := &ioriv1.ControllerTarget{
 		Target:                 controllerTargetSummary(state, record, mode),
 		PlanState:              planState,
@@ -302,6 +306,15 @@ func controllerTargetMessage(state store.AssignmentState, record *store.Assignme
 	}
 	for _, target := range record.Targets {
 		result.ProtectedTargets = append(result.ProtectedTargets, &ioriv1.FenceTarget{Kind: target.Kind, TargetId: target.TargetID})
+	}
+	for _, retirement := range state.RouteRetirements {
+		if !kanameIDPattern.MatchString(retirement.RouteID) || !kanameIDPattern.MatchString(retirement.RouteVersion) ||
+			retirement.RemovedAtRevision <= 0 || retirement.RemovedAtRevision > assignmentRevision(state) {
+			return nil, apierror.Dependency()
+		}
+		result.RouteRetirements = append(result.RouteRetirements, &ioriv1.RouteRetirement{
+			Ref: &ioriv1.ExternalRef{Id: retirement.RouteID, Version: retirement.RouteVersion}, RemovedAtRevision: retirement.RemovedAtRevision,
+		})
 	}
 	if state.Current != nil {
 		var err error

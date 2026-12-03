@@ -47,15 +47,18 @@ func newBarrierFixture(t *testing.T) barrierFixture {
 	t.Helper()
 	fixture := barrierFixture{signers: map[string]ed25519.PrivateKey{}}
 	var keys []fenceproof.TrustedKey
-	for _, owner := range []string{"fixture-owner-a", "fixture-owner-b"} {
+	for _, target := range []struct{ kind, owner string }{
+		{"workloads", "fixture-owner-a"}, {"workloads", "fixture-owner-b"},
+		{"routes", fixtureRouteA}, {"routes", fixtureRouteB},
+	} {
 		public, private, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
 			t.Fatal(err)
 		}
-		fixture.signers[owner] = private
+		fixture.signers[target.owner] = private
 		keys = append(keys, fenceproof.TrustedKey{
-			Issuer: owner, KeyID: fenceKeyID, PublicKey: public,
-			Scopes: []fenceproof.Scope{{Kind: "workloads", TargetID: owner, Mechanism: fenceMechanism}},
+			Issuer: target.owner, KeyID: fenceKeyID, PublicKey: public,
+			Scopes: []fenceproof.Scope{{Kind: target.kind, TargetID: target.owner, Mechanism: fenceMechanism}},
 		})
 	}
 	var err error
