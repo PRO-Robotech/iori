@@ -7,8 +7,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"math"
 	"slices"
@@ -17,7 +15,6 @@ import (
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	"github.com/PRO-Robotech/corelib/ids"
-	"github.com/gowebpki/jcs"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -31,7 +28,6 @@ const (
 	assignController      = "v_assigncontroller"
 	readAssignment        = "v_readassignment"
 	assignmentRuleVersion = 1
-	maxFenceTargets       = 256
 )
 
 type AssignmentRepository interface {
@@ -193,7 +189,7 @@ func (s *Service) prepareAssignment(ctx context.Context, intent store.Receipt, r
 	if err != nil {
 		return store.AssignmentRequest{}, err
 	}
-	targets, digest, ok := canonicalFenceTargets(plan.Targets)
+	targets, digest, ok := store.CanonicalFenceTargets(plan.Targets)
 	if !ok || plan.Outdated {
 		return store.AssignmentRequest{}, apierror.Dependency()
 	}
@@ -323,7 +319,7 @@ func (s *Service) assignmentPlanState(ctx context.Context, state store.Assignmen
 	if latest == nil {
 		return "", apierror.Dependency()
 	}
-	pinned, digest, ok := canonicalFenceTargets(latest.Targets)
+	pinned, digest, ok := store.CanonicalFenceTargets(latest.Targets)
 	if !ok || digest != latest.TargetsDigest || !slices.Equal(pinned, latest.Targets) {
 		return "", apierror.Dependency()
 	}
@@ -331,7 +327,7 @@ func (s *Service) assignmentPlanState(ctx context.Context, state store.Assignmen
 	if err != nil {
 		return "", err
 	}
-	required, ok := sortedFenceTargets(plan.Targets)
+	required, ok := store.SortedFenceTargets(plan.Targets)
 	if !ok {
 		return "", apierror.Dependency()
 	}
@@ -339,65 +335,11 @@ func (s *Service) assignmentPlanState(ctx context.Context, state store.Assignmen
 		return "outdated", nil
 	}
 	for _, target := range required {
-		if _, ok := slices.BinarySearchFunc(pinned, target, compareFenceTargets); !ok {
+		if _, ok := slices.BinarySearchFunc(pinned, target, store.CompareFenceTargets); !ok {
 			return "outdated", nil
 		}
 	}
 	return "usable", nil
-}
-
-func compareFenceTargets(a, b store.FenceTarget) int {
-	if order := strings.Compare(a.Kind, b.Kind); order != 0 {
-		return order
-	}
-	return strings.Compare(a.TargetID, b.TargetID)
-}
-
-func canonicalFenceTargets(input []store.FenceTarget) ([]store.FenceTarget, string, bool) {
-	if len(input) == 0 || len(input) > maxFenceTargets {
-		return nil, "", false
-	}
-	targets, ok := sortedFenceTargets(input)
-	if !ok {
-		return nil, "", false
-	}
-	type wireTarget struct {
-		Kind     string `json:"kind"`
-		TargetID string `json:"targetId"`
-	}
-	wire := make([]wireTarget, len(targets))
-	for i, target := range targets {
-		wire[i] = wireTarget{Kind: target.Kind, TargetID: target.TargetID}
-	}
-	raw, err := json.Marshal(wire)
-	if err != nil {
-		return nil, "", false
-	}
-	canonical, err := jcs.Transform(raw)
-	if err != nil {
-		return nil, "", false
-	}
-	digest := sha256.Sum256(canonical)
-	return targets, "sha256:" + hex.EncodeToString(digest[:]), true
-}
-
-func sortedFenceTargets(input []store.FenceTarget) ([]store.FenceTarget, bool) {
-	if input == nil {
-		return nil, false
-	}
-	targets := slices.Clone(input)
-	slices.SortFunc(targets, compareFenceTargets)
-	for i, target := range targets {
-		switch target.Kind {
-		case "workloads", "routes", "jobs":
-		default:
-			return nil, false
-		}
-		if !kanameIDPattern.MatchString(target.TargetID) || (i > 0 && targets[i-1] == target) {
-			return nil, false
-		}
-	}
-	return targets, true
 }
 
 func assignmentError(err error) error {

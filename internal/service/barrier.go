@@ -146,7 +146,7 @@ type barrierProof struct {
 func barrierIntent(barrier *ioriv1.BarrierRequest) ([]barrierProof, [sha256.Size]byte, error) {
 	if barrier == nil || barrier.GetAssignmentGeneration() <= 0 || barrier.DesiredRevision == nil || barrier.GetDesiredRevision() < 0 ||
 		barrier.GetObservedAt() == nil || barrier.GetObservedAt().CheckValid() != nil || !sha256DigestPattern.MatchString(barrier.GetProtectedTargetsDigest()) ||
-		len(barrier.GetProofs()) > maxFenceTargets {
+		len(barrier.GetProofs()) > store.MaxFenceTargets {
 		return nil, [sha256.Size]byte{}, badFenceEvidence("/barrier")
 	}
 	if barrier.GetObservedAt().GetNanos()%int32(time.Millisecond) != 0 {
@@ -161,7 +161,7 @@ func barrierIntent(barrier *ioriv1.BarrierRequest) ([]barrierProof, [sha256.Size
 		proofs = append(proofs, barrierProof{input: proof, field: field})
 	}
 	slices.SortFunc(proofs, func(a, b barrierProof) int {
-		return compareFenceTargets(fenceTarget(a.input), fenceTarget(b.input))
+		return store.CompareFenceTargets(fenceTarget(a.input), fenceTarget(b.input))
 	})
 	normalized := &ioriv1.BarrierRequest{
 		AssignmentGeneration: barrier.AssignmentGeneration, DesiredRevision: barrier.DesiredRevision,
