@@ -42,6 +42,18 @@ func (a *Configs) Update(ctx context.Context, request *ioriv1.UpdateConfigReques
 	return a.service.updateVaultItem(ctx, configKind, ioriv1.ConfigService_Update_FullMethodName, request.GetConfigId(), request.GetInput())
 }
 
+func (a *Secrets) Delete(ctx context.Context, request *ioriv1.DeleteSecretRequest) (*operation.Operation, error) {
+	return a.service.mutateExistingVaultItem(ctx, secretKind, ioriv1.SecretService_Delete_FullMethodName, vaultinput.Input{
+		Operation: "delete", TargetID: request.GetSecretId(), ExpectedVersion: request.GetExpectedVersion(),
+	})
+}
+
+func (a *Configs) Delete(ctx context.Context, request *ioriv1.DeleteConfigRequest) (*operation.Operation, error) {
+	return a.service.mutateExistingVaultItem(ctx, configKind, ioriv1.ConfigService_Delete_FullMethodName, vaultinput.Input{
+		Operation: "delete", TargetID: request.GetConfigId(), ExpectedVersion: request.GetExpectedVersion(),
+	})
+}
+
 func (s *Service) createVaultItem(ctx context.Context, kind vaultKind, rpc string, request *ioriv1.CreateVaultItemRequest) (*operation.Operation, error) {
 	caller, err := publicMutationAttempt(ctx)
 	if err != nil {
@@ -62,22 +74,38 @@ func (s *Service) createVaultItem(ctx context.Context, kind vaultKind, rpc strin
 }
 
 func (s *Service) updateVaultItem(ctx context.Context, kind vaultKind, rpc, id string, request *ioriv1.UpdateVaultItemInput) (*operation.Operation, error) {
+	return s.mutateExistingVaultItem(ctx, kind, rpc, vaultinput.Input{
+		Operation: "update", TargetID: id, ExpectedVersion: request.GetExpectedVersion(), Values: request.GetValues(),
+	})
+}
+
+func (s *Service) mutateExistingVaultItem(ctx context.Context, kind vaultKind, rpc string, input vaultinput.Input) (*operation.Operation, error) {
 	caller, err := publicMutationAttempt(ctx)
 	if err != nil {
 		return nil, err
 	}
 	// An exact previously accepted retry still needs authorization after an
 	// item has been retired. The store closes new writes to a tombstone.
-	item, err := s.locateVaultItem(ctx, caller, kind, id, true)
+	item, err := s.locateVaultItem(ctx, caller, kind, input.TargetID, true)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.admitVaultItem(ctx, caller, kind, *item, kind.update); err != nil {
+	if err := s.admitVaultItemMutation(ctx, caller, kind, *item, input.Operation); err != nil {
 		return nil, err
 	}
-	input := vaultinput.Input{Kind: kind.name, Operation: "update", TargetID: id,
-		ExpectedVersion: request.GetExpectedVersion(), Values: request.GetValues()}
-	return s.writeVaultItem(ctx, caller, kind, item.Address, id, item.Name, rpc, item.SourceVersion, input)
+	input.Kind = kind.name
+	return s.writeVaultItem(ctx, caller, kind, item.Address, item.ID, item.Name, rpc, item.SourceVersion, input)
+}
+
+func (s *Service) admitVaultItemMutation(ctx context.Context, caller attempt, kind vaultKind, item store.VaultItem, action string) error {
+	switch action {
+	case "update":
+		return s.admitVaultItem(ctx, caller, kind, item, kind.update)
+	case "delete":
+		return s.admitVaultItem(ctx, caller, kind, item, kind.delete)
+	default:
+		return apierror.Dependency()
+	}
 }
 
 func (s *Service) writeVaultItem(ctx context.Context, caller attempt, kind vaultKind, address store.Address,
@@ -95,6 +123,13 @@ func (s *Service) writeVaultItem(ctx context.Context, caller attempt, kind vault
 	actor := store.Creator{SubjectID: caller.actor.SubjectID, SubjectKind: actorKind, ClientID: caller.actor.ClientID}
 	var nonce [32]byte
 	rand.Read(nonce[:])
+	targetAt := func(id string, version int64, operationID string) vaultkv.Target {
+		target := vaultTarget(address, kind.name, id, version)
+		if input.Operation == "delete" {
+			target.RetireOperationID = operationID
+		}
+		return target
+	}
 	request := store.VaultIntentRequest{
 		Address: address, Kind: kind.name, Action: input.Operation, ItemID: itemID, Name: name,
 		OperationID: ids.NewID("ior"), Nonce: base64.RawURLEncoding.EncodeToString(nonce[:]), RequestID: caller.requestID,
@@ -103,8 +138,8 @@ func (s *Service) writeVaultItem(ctx context.Context, caller attempt, kind vault
 		MatchFingerprint: func(ruleVersion int64, keyID string) ([32]byte, error) {
 			return vault.keys.MAC(input, ruleVersion, keyID)
 		},
-		Path: func(id string, version int64, _ string) (string, error) {
-			return vault.transport.Path(vaultTarget(address, kind.name, id, version))
+		Path: func(id string, version int64, operationID string) (string, error) {
+			return vault.transport.Path(targetAt(id, version, operationID))
 		},
 	}
 	intent, err := vault.repo.ReserveVaultIntent(ctx, request)
@@ -129,7 +164,7 @@ func (s *Service) writeVaultItem(ctx context.Context, caller attempt, kind vault
 	if err != nil {
 		return nil, err
 	}
-	target := vaultTarget(address, kind.name, intent.ItemID, intent.Version)
+	target := targetAt(intent.ItemID, intent.Version, intent.ID)
 	path, err := vault.transport.Path(target)
 	if err != nil || path == "" || path != intent.Path {
 		return nil, apierror.Dependency()
@@ -169,7 +204,7 @@ func (s *Service) readmitVaultIntent(ctx context.Context, caller attempt, kind v
 	if item.Address != intent.Address || item.SourceVersion != intent.SourceVersion || item.SourceVersion != registrationVersion {
 		return apierror.NotFound()
 	}
-	return s.admitVaultItem(ctx, caller, kind, *item, kind.update)
+	return s.admitVaultItemMutation(ctx, caller, kind, *item, intent.Action)
 }
 
 func (v *vaultResources) resumeWrite(ctx context.Context, scope vaultkv.Access, target vaultkv.Target,

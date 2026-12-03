@@ -47,6 +47,7 @@ type w3VaultAuthority struct {
 	mu            sync.Mutex
 	registrations map[string]service.VaultRegistrationQuery
 	readValues    bool
+	deleteItems   bool
 }
 
 func (a *w3VaultAuthority) Check(ctx context.Context, actor access.Actor, object, relation string) (bool, error) {
@@ -54,7 +55,8 @@ func (a *w3VaultAuthority) Check(ctx context.Context, actor access.Actor, object
 		switch relation {
 		case "v_createsecret", "v_listsecrets", "v_createconfig":
 			return object == "iori_environment:"+fixtureEnvironment, nil
-		case "v_readsecret", "v_readsecretvalue", "v_readconfig", "v_readconfigvalues", "v_updateconfig":
+		case "v_readsecret", "v_readsecretvalue", "v_readconfig", "v_readconfigvalues", "v_updatesecret", "v_updateconfig",
+			"v_usesecret", "v_useconfig", "v_deletesecret", "v_deleteconfig":
 			a.mu.Lock()
 			defer a.mu.Unlock()
 			kind, id, _ := strings.Cut(object, ":")
@@ -64,6 +66,9 @@ func (a *w3VaultAuthority) Check(ctx context.Context, actor access.Actor, object
 			}
 			if relation == "v_readsecretvalue" || relation == "v_readconfigvalues" {
 				return a.readValues, nil
+			}
+			if relation == "v_deletesecret" || relation == "v_deleteconfig" {
+				return a.deleteItems && relation == "v_delete"+registration.Kind, nil
 			}
 			return true, nil
 		}
@@ -92,6 +97,7 @@ type w3VaultOwner struct {
 	loseSecretReply bool
 	failSubkeys     bool
 	denyWriteGrant  bool
+	afterRetireCAS  func()
 }
 
 var w3VaultPolicyDigest = strings.Repeat("a", 64)
@@ -100,8 +106,11 @@ func (o *w3VaultOwner) Issue(_ context.Context, request vaultkv.GrantRequest) (v
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	target, actor := request.Target, request.Access.Actor
-	path := fmt.Sprintf("%s/%s/%s/%s/%s/%d", fixtureAccount, fixtureProject, fixtureEnvironment,
-		target.Kind, target.ResourceID, target.Version)
+	base := fmt.Sprintf("%s/%s/%s/%s/%s", fixtureAccount, fixtureProject, fixtureEnvironment, target.Kind, target.ResourceID)
+	path := fmt.Sprintf("%s/%d", base, target.Version)
+	if target.RetireOperationID != "" {
+		path = fmt.Sprintf("%s/retire/%d/%s", base, target.Version, target.RetireOperationID)
+	}
 	if target.AccountID != fixtureAccount || target.ProjectID != fixtureProject ||
 		target.ApplicationID != fixtureApplication || target.EnvironmentID != fixtureEnvironment ||
 		request.Path != path || actor.SubjectID != "user:dl01" || actor.ClientID != "dl01" ||
@@ -166,7 +175,7 @@ func (o *w3VaultOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Data    map[string]string
 		}
 		if json.NewDecoder(r.Body).Decode(&input) != nil || !maps.Equal(input.Options, map[string]int{"cas": 0}) ||
-			!w3VaultMarkerMatches(input.Data, grant.MarkerDigest) {
+			!w3VaultMarkerMatches(input.Data, grant.MarkerDigest) || (grant.Target.RetireOperationID != "" && len(input.Data) != 1) {
 			o.t.Error("Vault write lacked CAS=0 or the marker attested by the grant")
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -177,6 +186,11 @@ func (o *w3VaultOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		o.data[grant.Path] = input.Data
+		if grant.Target.RetireOperationID != "" && o.afterRetireCAS != nil {
+			afterWrite := o.afterRetireCAS
+			o.afterRetireCAS = nil
+			afterWrite()
+		}
 		if grant.Target.Kind == vaultkv.KindSecret && o.loseSecretReply {
 			conn, _, err := http.NewResponseController(w).Hijack()
 			if err != nil {
@@ -189,12 +203,13 @@ func (o *w3VaultOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		fmt.Fprintf(w, `{"data":{%s}}`, metadata)
 	case grant.Operation == vaultkv.OperationSubkeysRead && r.Method == http.MethodGet && r.URL.Path == "/v1/kv/subkeys/"+grant.Path:
-		if r.Header.Get("X-Vault-Forward") != "active-node" || !w3VaultMarkerMatches(data, grant.MarkerDigest) {
+		recovering := grant.Purpose == vaultkv.PurposeRecover
+		if r.Header.Get("X-Vault-Forward") != "active-node" || !exists || (recovering && !w3VaultMarkerMatches(data, grant.MarkerDigest)) {
 			o.t.Error("recovery did not prove the reserved marker against the active owner")
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if o.failSubkeys {
+		if recovering && o.failSubkeys {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -290,7 +305,7 @@ func TestW3VaultHTTPS(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc, err := service.New(repo, authorities, authorities, testManifest{base}, preconditions,
-		service.SpecRules{CurrentVersion: spec.Version1, Normalize: spec.NormalizeDL01})
+		service.SpecRules{CurrentVersion: spec.Version3, Normalize: spec.NormalizeV1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -515,6 +530,162 @@ func TestW3VaultHTTPS(t *testing.T) {
 		t.Fatal("unexpected config value response, version or cache policy")
 	}
 	assertAudit("config", cfg.GetId(), configReadID, 2)
+	assertValuesAbsent()
+
+	const deleteKey = "w3-vault-secret-delete"
+	secretDelete := secretPath + "?expectedVersion=1"
+	beforeDelete := len(owner.snapshot())
+	for _, query := range []string{
+		"", "?expected_version=1", "?expectedVersion=01", "?expectedVersion=0", "?expectedVersion=%31",
+		"?expectedVersion=9223372036854775808", "?expectedVersion=1&expectedVersion=1", "?expectedVersion=1&includeValues=true",
+	} {
+		call(http.MethodDelete, secretPath+query, "", deleteKey).fail(t, http.StatusBadRequest, codes.InvalidArgument, "BAD_REQUEST")
+	}
+	for _, body := range []string{`{"expectedVersion":"1"}`, " "} {
+		call(http.MethodDelete, secretDelete, body, deleteKey).fail(t, http.StatusBadRequest, codes.InvalidArgument, "INVALID_BODY")
+	}
+	call(http.MethodDelete, secretDelete, "", "").fail(t, http.StatusBadRequest, codes.InvalidArgument, "BAD_REQUEST")
+	call(http.MethodDelete, secretDelete, "", deleteKey).fail(t, http.StatusNotFound, codes.NotFound, "TARGET_NOT_FOUND")
+	authorities.mu.Lock()
+	authorities.deleteItems = true
+	authorities.mu.Unlock()
+	call(http.MethodDelete, configPath+"?expectedVersion=1", "", "w3-vault-config-delete").
+		fail(t, http.StatusConflict, codes.Aborted, "VAULT_VERSION_CONFLICT")
+	if len(owner.snapshot()) != beforeDelete {
+		t.Fatal("invalid, denied or stale Delete reached Vault")
+	}
+
+	owner.mu.Lock()
+	owner.failSubkeys = true
+	owner.mu.Unlock()
+	call(http.MethodDelete, secretDelete, "", deleteKey).fail(t, http.StatusServiceUnavailable, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+	var deletionID, retirePath string
+	if err := admin.QueryRow(ctx, `SELECT operation_id, path FROM iori.vault_intents
+		WHERE idempotency_key = $1 AND action = 'delete' AND state = 'PENDING'`, deleteKey).Scan(&deletionID, &retirePath); err != nil {
+		t.Fatal(err)
+	}
+	firstDelete := owner.snapshot()[beforeDelete:]
+	if len(firstDelete) != 2 || firstDelete[0].Purpose != vaultkv.PurposeWrite || firstDelete[1].Purpose != vaultkv.PurposeRecover ||
+		firstDelete[0].Access.RPC != ioriv1.SecretService_Delete_FullMethodName || firstDelete[0].Access.IntentID != deletionID ||
+		firstDelete[0].Target.RetireOperationID != deletionID || firstDelete[0].Target.Version != 1 ||
+		firstDelete[0].Path != retirePath || firstDelete[1].Path != retirePath || firstDelete[0].MarkerDigest != firstDelete[1].MarkerDigest ||
+		!firstDelete[0].Access.RegistrationSourceVersion.Equal(secretSource) || firstDelete[0].AttemptID == firstDelete[1].AttemptID {
+		t.Fatal("unresolved Delete did not use a durable retire path and independent confirmation grant")
+	}
+	deleteOperationPath := "/operations/" + deletionID
+	call(http.MethodGet, deleteOperationPath, "", "").fail(t, http.StatusNotFound, codes.NotFound, "TARGET_NOT_FOUND")
+	call(http.MethodGet, secretPath, "", "").decode(t, new(ioriv1.VaultItemMetadata))
+	call(http.MethodPatch, secretPath, patch, "w3-update-pending-delete").fail(t, http.StatusServiceUnavailable, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+	call(http.MethodDelete, secretPath+"?expectedVersion=2", "", deleteKey).fail(t, http.StatusConflict, codes.Aborted, "IDEMPOTENCY_CONFLICT")
+	if len(owner.snapshot()) != beforeDelete+2 {
+		t.Fatal("competing mutation or changed replay reached Vault")
+	}
+
+	boundSpec := func(kind, id string) string {
+		return strings.Replace(webSpec(8080), `"containerPort":8080`, fmt.Sprintf(`"containerPort":8080,"bindings":[
+			{"kind":%q,"envName":"TOKEN","ref":{"id":%q,"version":"1"},"key":"TOKEN"}]`, kind, id), 1)
+	}
+	replace := func(declaration, key string) httpResult {
+		view := new(ioriv1.EnvironmentView)
+		call(http.MethodGet, environmentPath, "", "").decode(t, view)
+		return call(http.MethodPost, environmentPath+":replaceSpec", replaceBody(declaration, view.GetWritePrecondition()), key)
+	}
+	replace(boundSpec("secret", secretID), "w3-attach-pending-delete").
+		fail(t, http.StatusBadRequest, codes.FailedPrecondition, "REFERENCE_UNAVAILABLE_TO_TARGET")
+	owner.mu.Lock()
+	owner.failSubkeys = false
+	owner.mu.Unlock()
+	beforeRecovery := len(owner.snapshot())
+	deleted := call(http.MethodDelete, secretDelete, "", deleteKey)
+	deleteReceipt, deletedItem := readMutation(deleted, "deleted", 1)
+	deleteReplay, _ := readMutation(call(http.MethodDelete, secretDelete, "", deleteKey), "deleted", 1)
+	deleteRead := new(operation.Operation)
+	call(http.MethodGet, deleteOperationPath, "", "").decode(t, deleteRead)
+	if deleteReceipt.GetId() != deletionID || deletedItem.GetId() != secretID || deletedItem.GetDeletedAt() == nil ||
+		deleted.header.Get("Cache-Control") != "no-store" || !proto.Equal(deleteReceipt, deleteReplay) || !proto.Equal(deleteReceipt, deleteRead) {
+		t.Fatal("Delete recovery and Operation.Get did not return the original tombstone receipt")
+	}
+	deleteRecovery := owner.snapshot()[beforeRecovery:]
+	if len(deleteRecovery) != 1 || deleteRecovery[0].Purpose != vaultkv.PurposeRecover || deleteRecovery[0].Path != retirePath ||
+		deleteRecovery[0].MarkerDigest != firstDelete[0].MarkerDigest || deleteRecovery[0].AttemptID == firstDelete[1].AttemptID {
+		t.Fatal("exact Delete replay did not recover the marker with one fresh subkeys grant")
+	}
+	owner.mu.Lock()
+	retained := owner.data[initial[0].Path]["TOKEN"] == secretValue && len(owner.data[retirePath]) == 1
+	owner.mu.Unlock()
+	if !retained {
+		t.Fatal("Delete changed the original Vault version or its retire marker included values")
+	}
+	call(http.MethodGet, secretPath, "", "").fail(t, http.StatusNotFound, codes.NotFound, "TARGET_NOT_FOUND")
+	readSecret().fail(t, http.StatusNotFound, codes.NotFound, "TARGET_NOT_FOUND")
+	call(http.MethodDelete, secretDelete, "", "w3-new-delete-after-tombstone").fail(t, http.StatusNotFound, codes.NotFound, "TARGET_NOT_FOUND")
+	call(http.MethodPost, deleteOperationPath+":cancel", "", "").fail(t, http.StatusBadRequest, codes.FailedPrecondition, "OPERATION_TERMINAL")
+	authorities.mu.Lock()
+	authorities.deleteItems = false
+	authorities.mu.Unlock()
+	call(http.MethodDelete, secretDelete, "", deleteKey).fail(t, http.StatusNotFound, codes.NotFound, "TARGET_NOT_FOUND")
+	call(http.MethodGet, deleteOperationPath, "", "").fail(t, http.StatusNotFound, codes.NotFound, "TARGET_NOT_FOUND")
+	authorities.mu.Lock()
+	authorities.deleteItems = true
+	authorities.mu.Unlock()
+	if len(owner.snapshot()) != beforeRecovery+1 {
+		t.Fatal("tombstone access or revoked replay reached Vault")
+	}
+
+	beforeConfigDelete := len(owner.snapshot())
+	configDeletePath := configPath + "?expectedVersion=2"
+	const configDeleteKey = "w3-vault-config-delete"
+	owner.mu.Lock()
+	owner.afterRetireCAS = func() {
+		authorities.mu.Lock()
+		defer authorities.mu.Unlock()
+		authorities.deleteItems = false
+	}
+	owner.mu.Unlock()
+	call(http.MethodDelete, configDeletePath, "", configDeleteKey).fail(t, http.StatusNotFound, codes.NotFound, "TARGET_NOT_FOUND")
+	var pendingConfigDelete int
+	if err := admin.QueryRow(ctx, `SELECT count(*) FROM iori.vault_intents
+		WHERE item_id = $1 AND action = 'delete' AND state = 'PENDING'`, cfg.GetId()).Scan(&pendingConfigDelete); err != nil || pendingConfigDelete != 1 {
+		t.Fatalf("revocation during Vault write must leave one pending intent: %d (%v)", pendingConfigDelete, err)
+	}
+	authorities.mu.Lock()
+	authorities.deleteItems = true
+	authorities.mu.Unlock()
+	_, deletedConfig := readMutation(call(http.MethodDelete, configDeletePath, "", configDeleteKey), "deleted", 2)
+	configDelete := owner.snapshot()[beforeConfigDelete:]
+	if deletedConfig.GetId() != cfg.GetId() || deletedConfig.GetDeletedAt() == nil || len(configDelete) != 2 ||
+		configDelete[0].Purpose != vaultkv.PurposeWrite || configDelete[0].Access.RPC != ioriv1.ConfigService_Delete_FullMethodName ||
+		configDelete[0].Access.ExpectedVersion != 2 || configDelete[0].Target.RetireOperationID == "" ||
+		!configDelete[0].Access.RegistrationSourceVersion.Equal(configSource) || configDelete[1].Purpose != vaultkv.PurposeRecover ||
+		configDelete[1].Target != configDelete[0].Target || configDelete[1].Path != configDelete[0].Path {
+		t.Fatal("Config Delete did not apply its exact version and authority")
+	}
+	call(http.MethodGet, configPath+"?includeValues=true", "", "").fail(t, http.StatusNotFound, codes.NotFound, "TARGET_NOT_FOUND")
+
+	_, held := readMutation(create(w3Configs, "held-config", configValue, "w3-held-config-create"), "created", 1)
+	register("config", held.GetId())
+	heldPath := w3Configs + "/" + held.GetId()
+	declaration := new(operation.Operation)
+	replace(boundSpec("config", held.GetId()), "w3-attach-held-config").decode(t, declaration)
+	assertReceipt(t, declaration, "saved", 1)
+	readMutation(call(http.MethodPatch, heldPath, patch, "w3-update-with-old-binding"), "updated", 2)
+	heldDelete := func() {
+		t.Helper()
+		before := len(owner.snapshot())
+		call(http.MethodDelete, heldPath+"?expectedVersion=2", "", "w3-held-config-delete").
+			fail(t, http.StatusBadRequest, codes.FailedPrecondition, "VAULT_ITEM_IN_USE")
+		if len(owner.snapshot()) != before {
+			t.Fatal("Delete issued a Vault grant for a held object")
+		}
+	}
+	heldDelete()
+	replace(webSpec(8080), "w3-unbind-config").decode(t, declaration)
+	assertReceipt(t, declaration, "saved", 2)
+	heldDelete()
+	var deleteCount int
+	if err := admin.QueryRow(ctx, `SELECT count(*) FROM iori.vault_intents WHERE action = 'delete'`).Scan(&deleteCount); err != nil || deleteCount != 2 {
+		t.Fatalf("Delete intent count = %d, want the two completed deletions (%v)", deleteCount, err)
+	}
 	assertValuesAbsent()
 
 	beforeDeny := len(owner.snapshot())

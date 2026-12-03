@@ -66,13 +66,14 @@ func TestAPIRuntime(t *testing.T) {
 
 	publicToken := runtimeToken(t, runtimePublic)
 	privateToken := runtimeToken(t, runtimePrivate)
+	dualToken := runtimeToken(t, []string{runtimePublic, runtimePrivate})
 	introspection := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/internal/tokens/introspect" || r.ParseForm() != nil {
 			http.NotFound(w, r)
 			return
 		}
 		token := r.PostForm.Get("token")
-		_ = json.NewEncoder(w).Encode(map[string]bool{"active": token == publicToken || token == privateToken})
+		_ = json.NewEncoder(w).Encode(map[string]bool{"active": token == publicToken || token == privateToken || token == dualToken})
 	}))
 	introspection.TLS = serveTLS.Clone()
 	introspection.StartTLS()
@@ -160,6 +161,7 @@ func TestAPIRuntime(t *testing.T) {
 	}
 	request(publicToken, http.StatusOK)
 	request(privateToken, http.StatusUnauthorized)
+	request(dualToken, http.StatusUnauthorized)
 
 	peer, err := grpc.NewClient(ports[1], grpc.WithTransportCredentials(credentials.NewTLS(peerTLS)))
 	if err != nil {
@@ -178,6 +180,7 @@ func TestAPIRuntime(t *testing.T) {
 	}
 	list(privateToken, codes.OK)
 	list(publicToken, codes.Unauthenticated)
+	list(dualToken, codes.Unauthenticated)
 
 	stop()
 	select {
@@ -239,7 +242,7 @@ func (runtimeProfiles) ReadControllerProfile(_ context.Context, peer string) (ap
 	return profile, peer == runtimeController, nil
 }
 
-func runtimeToken(t *testing.T, audience string) string {
+func runtimeToken(t *testing.T, audience any) string {
 	t.Helper()
 	header := []byte(`{"typ":"at+jwt","alg":"EdDSA","kid":"runtime-issuer-key"}`)
 	claims, err := json.Marshal(map[string]any{

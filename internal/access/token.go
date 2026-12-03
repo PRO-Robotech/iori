@@ -39,7 +39,8 @@ func (k *Kaname) candidate(raw string) (Actor, string, error) {
 		return Actor{}, "", ErrUnauthenticated
 	}
 	claims, err := decodeObject(claimBytes)
-	if err != nil || claims.string("iss") != k.issuer || !claims.hasAudience(k.audience) {
+	if err != nil || claims.string("iss") != k.issuer || !claims.hasAudience(k.audience) ||
+		(k.excludedAudience != "" && claims.hasAudience(k.excludedAudience)) {
 		return Actor{}, "", ErrUnauthenticated
 	}
 	if _, senderConstrained := claims["cnf"]; senderConstrained {

@@ -1,0 +1,232 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package walauthority
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/netip"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+)
+
+const (
+	wireVersion  = 1
+	openPhase    = "open"
+	confirmPhase = "confirm"
+)
+
+var (
+	wireID        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	walTimeline   = regexp.MustCompile(`^[0-9A-F]{8}$`)
+	standbyGroup  = regexp.MustCompile(`^(?:(?i:FIRST|ANY)[[:space:]\x0b]+)?0*1[[:space:]\x0b]*\(([\s\S]*)\)$`)
+	bareStandby   = regexp.MustCompile(`^(?:[A-Za-z_][A-Za-z0-9_$]*|[0-9]+)$`)
+	quotedStandby = regexp.MustCompile(`^"((?:[^"]|"")*)"$`)
+)
+
+type wirePrimary struct {
+	NodeName                string `json:"nodeName"`
+	SystemIdentifier        string `json:"systemIdentifier"`
+	Timeline                string `json:"timeline"`
+	ServerAddress           string `json:"serverAddress"`
+	Recovery                bool   `json:"recovery"`
+	SynchronousStandbyNames string `json:"synchronousStandbyNames"`
+	FSYNC                   bool   `json:"fsync"`
+	FullPageWrites          bool   `json:"fullPageWrites"`
+}
+
+type wireStandby struct {
+	ApplicationName string `json:"applicationName"`
+	Channel         string `json:"channel"`
+	Remote          bool   `json:"remote"`
+}
+
+type wireApproval struct {
+	Generation string      `json:"generation"`
+	Primary    wirePrimary `json:"primary"`
+	Standby    wireStandby `json:"standby"`
+}
+
+type wireFlush struct {
+	Channel          string `json:"channel"`
+	SystemIdentifier string `json:"systemIdentifier"`
+	Timeline         string `json:"timeline"`
+	FlushLSN         string `json:"flushLsn"`
+	Authenticated    bool   `json:"authenticated"`
+}
+
+type wireRequest struct {
+	Version        int         `json:"version"`
+	RequestID      string      `json:"requestId"`
+	InstallationID string      `json:"installationId"`
+	Phase          string      `json:"phase"`
+	Primary        wirePrimary `json:"primary"`
+	Generation     string      `json:"generation,omitempty"`
+	StandbyChannel string      `json:"standbyChannel,omitempty"`
+	InsertLSN      string      `json:"insertLsn,omitempty"`
+}
+
+type wireResponse struct {
+	Version        int          `json:"version"`
+	RequestID      string       `json:"requestId"`
+	InstallationID string       `json:"installationId"`
+	Phase          string       `json:"phase"`
+	ObservedAt     string       `json:"observedAt"`
+	Approval       wireApproval `json:"approval"`
+	Flush          *wireFlush   `json:"flush,omitempty"`
+}
+
+// The closed wire format requires every field, including booleans with value false.
+func decodeResponse(raw []byte, phase string) (wireResponse, error) {
+	var response wireResponse
+	keys := []string{"version", "requestId", "installationId", "phase", "observedAt", "approval"}
+	if phase == confirmPhase {
+		keys = append(keys, "flush")
+	}
+	if !utf8.Valid(raw) || decodeObject(raw, &response, keys...) != nil {
+		return wireResponse{}, errInvalidResponse
+	}
+	return response, nil
+}
+
+func (p *wirePrimary) UnmarshalJSON(raw []byte) error {
+	type fields wirePrimary
+	return decodeObject(raw, (*fields)(p), "nodeName", "systemIdentifier", "timeline",
+		"serverAddress", "recovery", "synchronousStandbyNames", "fsync", "fullPageWrites")
+}
+
+func (s *wireStandby) UnmarshalJSON(raw []byte) error {
+	type fields wireStandby
+	return decodeObject(raw, (*fields)(s), "applicationName", "channel", "remote")
+}
+
+func (a *wireApproval) UnmarshalJSON(raw []byte) error {
+	type fields wireApproval
+	return decodeObject(raw, (*fields)(a), "generation", "primary", "standby")
+}
+
+func (f *wireFlush) UnmarshalJSON(raw []byte) error {
+	type fields wireFlush
+	return decodeObject(raw, (*fields)(f), "channel", "systemIdentifier", "timeline", "flushLsn", "authenticated")
+}
+
+func decodeObject(raw []byte, dst any, keys ...string) error {
+	reader := json.NewDecoder(bytes.NewReader(raw))
+	if token, err := reader.Token(); err != nil || token != json.Delim('{') {
+		return errInvalidResponse
+	}
+	seen := make(map[string]bool, len(keys))
+	for reader.More() {
+		token, err := reader.Token()
+		key, ok := token.(string)
+		if err != nil || !ok || seen[key] || !slices.Contains(keys, key) {
+			return errInvalidResponse
+		}
+		seen[key] = true
+		var value json.RawMessage
+		if err := reader.Decode(&value); err != nil || bytes.Equal(value, []byte("null")) {
+			return errInvalidResponse
+		}
+	}
+	if token, err := reader.Token(); err != nil || token != json.Delim('}') || len(seen) != len(keys) {
+		return errInvalidResponse
+	}
+	if _, err := reader.Token(); err != io.EOF {
+		return errInvalidResponse
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return errInvalidResponse
+	}
+	return nil
+}
+
+func (p wirePrimary) standbyName() string {
+	address, err := netip.ParseAddr(p.ServerAddress)
+	if err != nil || address.Zone() != "" || address.IsUnspecified() || address.IsMulticast() ||
+		!pgName(p.NodeName) || decimalID(p.SystemIdentifier) == 0 || !walTimeline.MatchString(p.Timeline) ||
+		p.Timeline == "00000000" || p.Recovery || !p.FSYNC || !p.FullPageWrites {
+		return ""
+	}
+	return singleStandbyName(p.SynchronousStandbyNames)
+}
+
+func (a wireApproval) generation() uint64 {
+	name := a.Primary.standbyName()
+	if name == "" || !pgName(a.Standby.ApplicationName) || !strings.EqualFold(name, a.Standby.ApplicationName) ||
+		!wireID.MatchString(a.Standby.Channel) || !a.Standby.Remote {
+		return 0
+	}
+	return decimalID(a.Generation)
+}
+
+func (f *wireFlush) proves(a wireApproval, boundary uint64) bool {
+	return f != nil && f.Authenticated && f.Channel == a.Standby.Channel &&
+		f.SystemIdentifier == a.Primary.SystemIdentifier && f.Timeline == a.Primary.Timeline &&
+		parseLSN(f.FlushLSN) >= boundary
+}
+
+func pgName(name string) bool {
+	if len(name) == 0 || len(name) > 63 || name == "*" || strings.TrimSpace(name) == "" {
+		return false
+	}
+	for _, char := range name {
+		if char < ' ' || char > '~' {
+			return false
+		}
+	}
+	return true
+}
+
+// PostgreSQL admits a bare or double-quoted name and a one-member FIRST/ANY
+// group. The special wildcard and any set with alternatives are insufficient.
+func singleStandbyName(setting string) string {
+	if len(setting) > 1024 {
+		return ""
+	}
+	const pgSpace = " \t\n\r\f\v"
+	name := strings.Trim(setting, pgSpace)
+	if group := standbyGroup.FindStringSubmatch(name); group != nil {
+		name = strings.Trim(group[1], pgSpace)
+	}
+	switch {
+	case bareStandby.MatchString(name) && !strings.EqualFold(name, "FIRST") && !strings.EqualFold(name, "ANY"):
+	case strings.HasPrefix(name, `"`):
+		parts := quotedStandby.FindStringSubmatch(name)
+		if parts == nil {
+			return ""
+		}
+		name = strings.ReplaceAll(parts[1], `""`, `"`)
+	default:
+		return ""
+	}
+	if !pgName(name) {
+		return ""
+	}
+	return name
+}
+
+func decimalID(raw string) uint64 {
+	value, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || strconv.FormatUint(value, 10) != raw {
+		return 0
+	}
+	return value
+}
+
+func parseLSN(raw string) uint64 {
+	high, low, ok := strings.Cut(raw, "/")
+	if !ok || len(high) > 8 || len(low) > 8 {
+		return 0
+	}
+	a, highErr := strconv.ParseUint(high, 16, 32)
+	b, lowErr := strconv.ParseUint(low, 16, 32)
+	if highErr != nil || lowErr != nil {
+		return 0
+	}
+	return a<<32 | b
+}

@@ -245,6 +245,13 @@ func (e *edge) route(method, path string) (protoreflect.MessageDescriptor, bool)
 }
 
 func (e *edge) validateQuery(r *http.Request) error {
+	if e.vaultEnabled && r.Method == http.MethodDelete && vaultItemPath.MatchString(r.URL.Path) {
+		value, found := strings.CutPrefix(r.URL.RawQuery, "expectedVersion=")
+		if !found || !positiveDecimal(value) {
+			return apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/expectedVersion", "FORMAT", "use a positive decimal version")
+		}
+		return nil
+	}
 	record := envRecordsPath.FindStringSubmatch(r.URL.Path)
 	if record != nil && record[2] != "" {
 		if err := validateRevision(record[2]); err != nil {
@@ -312,7 +319,7 @@ func vaultCollection(path string) bool {
 
 func (e *edge) vaultMutation(method, path string) bool {
 	return e.vaultEnabled && ((method == http.MethodPost && vaultCollection(path)) ||
-		(method == http.MethodPatch && vaultItemPath.MatchString(path)))
+		((method == http.MethodPatch || method == http.MethodDelete) && vaultItemPath.MatchString(path)))
 }
 
 func vaultRoute(method, path string) (protoreflect.MessageDescriptor, bool) {
@@ -332,15 +339,19 @@ func vaultRoute(method, path string) (protoreflect.MessageDescriptor, bool) {
 	if method == http.MethodPatch {
 		return (*ioriv1.UpdateVaultItemInput)(nil).ProtoReflect().Descriptor(), true
 	}
-	return nil, method == http.MethodGet
+	return nil, method == http.MethodGet || method == http.MethodDelete
 }
 
 func validateRevision(value string) error {
-	number, err := strconv.ParseInt(value, 10, 64)
-	if err != nil || number < 1 || strconv.FormatInt(number, 10) != value {
+	if !positiveDecimal(value) {
 		return apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/revision", "FORMAT", "use a positive decimal revision")
 	}
 	return nil
+}
+
+func positiveDecimal(value string) bool {
+	number, err := strconv.ParseInt(value, 10, 64)
+	return err == nil && number > 0 && strconv.FormatInt(number, 10) == value
 }
 
 func readBody(w http.ResponseWriter, r *http.Request, shape protoreflect.MessageDescriptor) ([]byte, error) {
@@ -369,7 +380,9 @@ func readBody(w http.ResponseWriter, r *http.Request, shape protoreflect.Message
 		return nil, wirejson.BadBody("", "FORMAT", "request body is unreadable")
 	}
 	if shape == nil {
-		raw = bytes.TrimSpace(raw)
+		if r.Method != http.MethodDelete {
+			raw = bytes.TrimSpace(raw)
+		}
 		if len(raw) == 0 || (r.Method == http.MethodPost && bytes.Equal(raw, []byte("{}"))) {
 			return raw, nil
 		}

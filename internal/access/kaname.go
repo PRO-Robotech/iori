@@ -34,6 +34,7 @@ type KanameConfig struct {
 	IAMAddress       string
 	Issuer           string
 	Audience         string
+	ExcludedAudience string
 	PortalClientID   string
 	TLSConfig        *tls.Config
 	Timeout          time.Duration
@@ -47,6 +48,7 @@ type Kaname struct {
 	introspectionURL      string
 	issuer                string
 	audience              string
+	excludedAudience      string
 	portalClientID        string
 	serviceAccountClients map[string]string
 	timeout               time.Duration
@@ -80,7 +82,7 @@ func NewKaname(cfg KanameConfig) (*Kaname, error) {
 		return nil, errors.New("Kaname IAM requires a host and port")
 	}
 	if cfg.Issuer == "" || cfg.Audience == "" || cfg.Timeout <= 0 ||
-		(cfg.PortalClientID == "" && len(cfg.ServiceAccountClients) == 0) {
+		cfg.Audience == cfg.ExcludedAudience || (cfg.PortalClientID == "" && len(cfg.ServiceAccountClients) == 0) {
 		return nil, errors.New("Kaname requires an issuer, audience, allowed client and positive timeout")
 	}
 	if cfg.TLSConfig == nil || cfg.TLSConfig.InsecureSkipVerify ||
@@ -108,6 +110,7 @@ func NewKaname(cfg KanameConfig) (*Kaname, error) {
 		introspectionURL:      endpoint.String(),
 		issuer:                cfg.Issuer,
 		audience:              cfg.Audience,
+		excludedAudience:      cfg.ExcludedAudience,
 		portalClientID:        cfg.PortalClientID,
 		serviceAccountClients: clients,
 		timeout:               cfg.Timeout,
