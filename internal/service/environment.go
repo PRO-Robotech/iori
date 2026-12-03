@@ -82,6 +82,7 @@ type Service struct {
 	audit         *audit
 	assignments   *assignments
 	barriers      *assignmentBarriers
+	statuses      *statusReports
 }
 
 func New(repo Repository, authority access.Authority, registration Registration, manifests ManifestChecker, keys *PreconditionKeys, rules SpecRules) (*Service, error) {

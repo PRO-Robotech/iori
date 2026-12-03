@@ -40,6 +40,7 @@ var (
 	envPath           = regexp.MustCompile(`^/iori/v1/environments/[^/:]+(?::(validateSpec|replaceSpec|confirmRegistration|assignController))?$`)
 	envRecordsPath    = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/(specRevisions|auditEvents)(?:/([^/:]+))?$`)
 	envAssignmentPath = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/controllerAssignment$`)
+	envStatusPath     = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/status$`)
 	appPath           = regexp.MustCompile(`^/iori/v1/applications/[^/:]+(?::(confirmRegistration))?$`)
 	opPath            = regexp.MustCompile(`^/operations/[^/:]+(?::(cancel))?$`)
 )
@@ -70,6 +71,7 @@ func New(svc *service.Service, authority access.Authority, ceremonyAvailable boo
 		next: mux, authority: authority, ceremonyAvailable: ceremonyAvailable,
 		reservationsEnabled: applications != nil, confirmationEnabled: svc.ConfirmationEnabled(), catalogEnabled: svc.CatalogEnabled(),
 		historyEnabled: svc.HistoryEnabled(), auditEnabled: svc.AuditEnabled(), assignmentsEnabled: svc.AssignmentsEnabled(),
+		statusEnabled: svc.StatusEnabled(),
 	}, nil
 }
 
@@ -83,6 +85,7 @@ type edge struct {
 	historyEnabled      bool
 	auditEnabled        bool
 	assignmentsEnabled  bool
+	statusEnabled       bool
 }
 
 func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -195,6 +198,9 @@ func (e *edge) route(method, path string) (protoreflect.MessageDescriptor, bool)
 		if e.assignmentsEnabled && envAssignmentPath.MatchString(path) {
 			return nil, true
 		}
+		if e.statusEnabled && envStatusPath.MatchString(path) {
+			return nil, true
+		}
 		if match := envRecordsPath.FindStringSubmatch(path); match != nil {
 			if match[1] == "specRevisions" {
 				return nil, e.historyEnabled
@@ -214,13 +220,22 @@ func (e *edge) route(method, path string) (protoreflect.MessageDescriptor, bool)
 func (e *edge) validateQuery(r *http.Request) error {
 	record := envRecordsPath.FindStringSubmatch(r.URL.Path)
 	if record != nil && record[2] != "" {
-		value, err := strconv.ParseInt(record[2], 10, 64)
-		if err != nil || value < 1 || strconv.FormatInt(value, 10) != record[2] {
-			return apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/revision", "FORMAT", "use a positive decimal revision")
+		if err := validateRevision(record[2]); err != nil {
+			return err
 		}
 	}
 	if r.URL.RawQuery == "" {
 		return nil
+	}
+	invalid := func() error {
+		return apierror.Detail(codes.InvalidArgument, "BAD_REQUEST", "invalid query parameters", "fix_input", false)
+	}
+	if e.statusEnabled && envStatusPath.MatchString(r.URL.Path) {
+		value, found := strings.CutPrefix(r.URL.RawQuery, "revision=")
+		if !found || strings.ContainsAny(value, "&;=") {
+			return invalid()
+		}
+		return validateRevision(value)
 	}
 	var parent string
 	if e.catalogEnabled && r.Method == http.MethodGet {
@@ -230,9 +245,6 @@ func (e *edge) validateQuery(r *http.Request) error {
 		case "/iori/v1/environments":
 			parent = "applicationId"
 		}
-	}
-	invalid := func() error {
-		return apierror.Detail(codes.InvalidArgument, "BAD_REQUEST", "invalid query parameters", "fix_input", false)
 	}
 	if parent == "" && (record == nil || record[2] != "") {
 		return invalid()
@@ -251,6 +263,14 @@ func (e *edge) validateQuery(r *http.Request) error {
 				return invalid()
 			}
 		}
+	}
+	return nil
+}
+
+func validateRevision(value string) error {
+	number, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || number < 1 || strconv.FormatInt(number, 10) != value {
+		return apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/revision", "FORMAT", "use a positive decimal revision")
 	}
 	return nil
 }

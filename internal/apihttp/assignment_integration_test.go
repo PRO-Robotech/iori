@@ -55,9 +55,9 @@ const (
 
 type assignmentAuthorities struct {
 	*testAuthorities
-	denyAssign, denyTarget, denyProject, denyBarrier atomic.Bool
-	profileDown, planDown, planChanged, planOutdated atomic.Bool
-	targetCheck, planCheck                           atomic.Pointer[assignmentGate]
+	denyAssign, denyTarget, denyProject, denyBarrier, denyStatus atomic.Bool
+	profileDown, planDown, planChanged, planOutdated             atomic.Bool
+	targetCheck, planCheck                                       atomic.Pointer[assignmentGate]
 }
 
 type assignmentCredentials struct {
@@ -154,6 +154,10 @@ func (a *assignmentAuthorities) Check(ctx context.Context, actor access.Actor, o
 			return controller && !a.denyTarget.Load(), nil
 		case "v_reportassignmentbarrier":
 			return controller && !a.denyBarrier.Load(), nil
+		case "v_readrevisionstatus":
+			return actor.SubjectID == "user:dl01", nil
+		case "v_reportstatus":
+			return controller && !a.denyStatus.Load(), nil
 		}
 	}
 	return a.testAuthorities.Check(ctx, actor, object, relation)

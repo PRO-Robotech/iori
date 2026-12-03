@@ -145,6 +145,22 @@ const assignmentRecordColumns = `g.generation, g.controller_subject_id, g.reques
 // ReadAssignment returns the assignment, current declaration, and open route retirements in one snapshot.
 // An activation is historical whenever its generation differs from the latest request.
 func (s *Store) ReadAssignment(ctx context.Context, address Address) (AssignmentState, error) {
+	var state AssignmentState
+	err := s.protected(ctx, address, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+		if err := requireConfirmedReadEnvironment(ctx, tx, address); err != nil {
+			return false, err
+		}
+		var err error
+		state, err = readAssignmentState(ctx, tx, address)
+		return true, err
+	})
+	if err != nil {
+		return AssignmentState{}, err
+	}
+	return state, nil
+}
+
+func readAssignmentState(ctx context.Context, tx pgx.Tx, address Address) (AssignmentState, error) {
 	const query = `SELECT ` + assignmentRecordColumns + `, g.generation = h.latest_generation
 		FROM iori.assignment_heads AS h JOIN iori.assignment_generations AS g
 		USING (account_id, project_id, application_id, environment_id)
@@ -155,45 +171,36 @@ func (s *Store) ReadAssignment(ctx context.Context, address Address) (Assignment
 		WHERE (h.account_id, h.project_id, h.application_id, h.environment_id) = ($1, $2, $3, $4)
 		AND g.generation IN (h.latest_generation, h.active_generation)`
 	state := AssignmentState{Address: address}
-	err := s.protected(ctx, address, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
-		if err := requireConfirmedReadEnvironment(ctx, tx, address); err != nil {
-			return false, err
-		}
-		rows, err := tx.Query(ctx, query, address.args()...)
-		if err != nil {
-			return false, fmt.Errorf("query environment assignment: %w", err)
-		}
-		type generationRow struct {
-			record AssignmentRecord
-			latest bool
-		}
-		generations, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (generationRow, error) {
-			var generation generationRow
-			err := scanAssignmentRecord(row, &generation.record, &generation.latest)
-			return generation, err
-		})
-		if err != nil {
-			return false, fmt.Errorf("read environment assignment: %w", err)
-		}
-		for _, generation := range generations {
-			if generation.latest {
-				state.Latest = &generation.record
-			}
-			if generation.record.ActivatedAt != nil {
-				state.Active = &generation.record
-			}
-		}
-		state.Current, err = readCurrent(ctx, tx, address)
-		if err != nil {
-			return false, err
-		}
-		state.RouteRetirements, err = readRouteRetirements(ctx, tx, address)
-		return true, err
+	rows, err := tx.Query(ctx, query, address.args()...)
+	if err != nil {
+		return AssignmentState{}, fmt.Errorf("query environment assignment: %w", err)
+	}
+	type generationRow struct {
+		record AssignmentRecord
+		latest bool
+	}
+	generations, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (generationRow, error) {
+		var generation generationRow
+		err := scanAssignmentRecord(row, &generation.record, &generation.latest)
+		return generation, err
 	})
+	if err != nil {
+		return AssignmentState{}, fmt.Errorf("read environment assignment: %w", err)
+	}
+	for _, generation := range generations {
+		if generation.latest {
+			state.Latest = &generation.record
+		}
+		if generation.record.ActivatedAt != nil {
+			state.Active = &generation.record
+		}
+	}
+	state.Current, err = readCurrent(ctx, tx, address)
 	if err != nil {
 		return AssignmentState{}, err
 	}
-	return state, nil
+	state.RouteRetirements, err = readRouteRetirements(ctx, tx, address)
+	return state, err
 }
 
 // ListControllerTargets returns current targets in canonical environment-ID order.

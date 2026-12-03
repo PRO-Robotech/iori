@@ -69,12 +69,13 @@ func TestRouteRetirementStore(t *testing.T) {
 			return err
 		}
 		defer func() { _ = tx.Rollback(t.Context()) }()
-		migration := migration{20261128070000, routeRetirementSQL}
-		if err := migration.run(t.Context(), tx, true); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(t.Context(), `DELETE FROM iori.schema_migrations WHERE version = $1`, migration.version); err != nil {
-			return err
+		for _, migration := range []migration{{20261128080000, statusObservationSQL}, {20261128070000, routeRetirementSQL}} {
+			if err := migration.run(t.Context(), tx, true); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(t.Context(), `DELETE FROM iori.schema_migrations WHERE version = $1`, migration.version); err != nil {
+				return err
+			}
 		}
 		return tx.Commit(t.Context())
 	}
@@ -189,6 +190,125 @@ func TestRouteRetirementStore(t *testing.T) {
 				t.Fatalf("foreign ledger visible: %d rows (%v)", visible, err)
 			}
 		}
+	})
+
+	t.Run("status_snapshot_order_replay_and_contradiction", func(t *testing.T) {
+		address := Address{legacy.AccountID, legacy.ProjectID, legacy.ApplicationID, "status-snapshot-env"}
+		reservationFixtureExec(t, admin, `INSERT INTO iori.environments
+			(account_id, project_id, application_id, environment_id, name, confirmed)
+			VALUES ('fixture-account', 'legacy-project', 'legacy-app', 'status-snapshot-env', 'status-snapshot-env', true)`)
+		writeRetirementFixtureHead(t, runtime, address, 1, retirementFixtureSpec(t, a))
+		assignment := assignmentFixtureRequest(address, "status-controller", "status-assign", 0)
+		assignment.ExpectedRevision = 1
+		pending, err := repo.RequestAssignment(t.Context(), assignment)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now().UTC().Truncate(time.Millisecond)
+		newReport := func(revision, sequence int64) StatusRequest {
+			key := fmt.Sprintf("store-report-%d", sequence)
+			digest := sha256.Sum256([]byte(key))
+			return StatusRequest{
+				Receipt: Receipt{Address: address, ID: "operation-" + key, Key: key, SubjectID: "service_account:status-controller",
+					ClientID: "fixture-client", RequestHash: digest[:], RuleVersion: 1},
+				ControllerSubjectID: "status-controller", RequestID: "request-" + key,
+				Generation: 1, Revision: revision, Sequence: sequence, ObservedAt: start.Add(time.Duration(sequence) * time.Millisecond),
+				View: json.RawMessage(`{}`), Complete: true,
+			}
+		}
+		if got, err := repo.FindStatusReceipt(t.Context(), newReport(1, 1)); got != nil || !errors.Is(err, ErrBarrierRequired) {
+			t.Fatalf("pending status must require the barrier: %+v (%v)", got, err)
+		}
+		barrier := barrierFixtureRequest(assignment, pending)
+		barrier.ExpectedRevision = 1
+		if _, err := repo.ActivateAssignment(t.Context(), barrier); err != nil {
+			t.Fatal(err)
+		}
+		state, err := repo.ReadAssignment(t.Context(), address)
+		if err != nil || state.Active == nil || state.Active.ActivatedBoundary == nil {
+			t.Fatalf("missing active assignment: %+v (%v)", state, err)
+		}
+		start = *state.Active.ActivatedBoundary
+		route := func(ref retirementRef, snapshot string, measured time.Time, serving int64) StatusRouteEvidence {
+			return StatusRouteEvidence{RouteID: ref.ID, RouteVersion: ref.Version, SnapshotID: snapshot, MeasuredAt: measured,
+				ActiveDestinationCount: 1, ServingRevisions: []int64{serving}}
+		}
+		reject := func(report StatusRequest, want error) {
+			t.Helper()
+			if got, err := repo.AcceptStatus(t.Context(), report); got != nil || !errors.Is(err, want) {
+				t.Fatalf("want %v, got %+v (%v)", want, got, err)
+			}
+		}
+		accept := func(report StatusRequest, result string) *Receipt {
+			t.Helper()
+			got, err := repo.AcceptStatus(t.Context(), report)
+			if err != nil || got == nil || got.Result != result || got.Revision != report.Revision ||
+				got.StatusSequence != report.Sequence || got.AssignmentGeneration != report.Generation ||
+				!got.CommittedAt.Equal(got.CommittedAt.Truncate(time.Second)) {
+				t.Fatalf("wrong status receipt: %+v (%v)", got, err)
+			}
+			return got
+		}
+		for _, at := range []time.Time{start.Add(-time.Millisecond), start.Add(time.Nanosecond), time.Now().UTC().Add(time.Minute).Truncate(time.Millisecond)} {
+			report := newReport(1, 1)
+			report.ObservedAt = at
+			reject(report, ErrStatusEvidenceInvalid)
+		}
+		first := newReport(1, 2)
+		first.Routes = []StatusRouteEvidence{route(a, "first", first.ObservedAt, 1)}
+		original := accept(first, ResultAccepted)
+		reject(newReport(1, 1), ErrObservationOutOfOrder)
+		alias := first
+		alias.Receipt.Key = "status-semantic-alias"
+		alias.View = nil
+		if got, err := repo.FindStatusReceipt(t.Context(), alias); err != nil || got == nil || got.ID != original.ID || got.CommittedAt != original.CommittedAt {
+			t.Fatalf("alias lost original receipt: %+v (%v)", got, err)
+		}
+		changed := sha256.Sum256([]byte("changed body"))
+		alias.Receipt.RequestHash = changed[:]
+		reject(alias, ErrIdempotencyConflict)
+		alias.Receipt.Key = "different-semantic-key"
+		reject(alias, ErrObservationConflict)
+		wrongOwner, err := repo.GetStatusReceipt(t.Context(), address, original.ID, assignment.ControllerSubjectID, "foreign-owner")
+		if err != nil || wrongOwner != nil {
+			t.Fatalf("status receipt visible to a different account: %+v (%v)", wrongOwner, err)
+		}
+
+		writeRetirementFixtureHead(t, runtime, address, 2, retirementFixtureSpec(t, a, z))
+		current := newReport(2, 3)
+		measuredZ := current.ObservedAt.Add(100 * time.Millisecond)
+		current.Routes = []StatusRouteEvidence{route(a, "current-a", current.ObservedAt, 2), route(z, "current-z", measuredZ, 2)}
+		ready := accept(current, ResultAccepted)
+		old := newReport(1, 4)
+		old.Routes = []StatusRouteEvidence{route(a, "historical-a", old.ObservedAt, 1)}
+		disputed := accept(old, ResultAcceptedHistory)
+		newServing := newReport(1, 5)
+		newServing.Routes = []StatusRouteEvidence{route(a, "new-serving-a", newServing.ObservedAt, 2)}
+		latest := accept(newServing, ResultAcceptedHistory)
+		stale := newReport(2, 6)
+		stale.Routes = []StatusRouteEvidence{route(a, "new-serving-a", stale.ObservedAt, 2), route(z, "other-id-same-time", measuredZ, 2)}
+		acceptedStale := accept(stale, ResultAccepted)
+		view, err := repo.ReadRevisionStatus(t.Context(), address, 0, old.ObservedAt.Add(120*time.Second-time.Millisecond))
+		if err != nil || view.Last == nil || view.Last.OperationID != acceptedStale.ID || view.Last.Complete ||
+			view.LastVerified == nil || view.LastVerified.OperationID != ready.ID || view.Contradiction == nil ||
+			view.Contradiction.OperationID != disputed.ID || len(view.Routes) != 2 || view.Routes[0].OperationID != latest.ID ||
+			view.Routes[1].OperationID != ready.ID {
+			t.Fatalf("latest routes, verified report and contradiction must remain independent: %+v (%v)", view, err)
+		}
+		expired, err := repo.ReadRevisionStatus(t.Context(), address, 0, old.ObservedAt.Add(120*time.Second))
+		if err != nil || expired.Contradiction != nil || len(expired.Routes) != 2 {
+			t.Fatalf("expected the contradiction window to expire independently of route pointers: %+v (%v)", expired, err)
+		}
+		if received := view.Last.ReceivedAt; !received.Equal(received.Truncate(time.Millisecond)) ||
+			!received.Truncate(time.Second).Equal(acceptedStale.CommittedAt) {
+			t.Fatalf("unexpected observation and receipt times: received %s, committed %s", received, acceptedStale.CommittedAt)
+		}
+		assertReservationCount(t, admin, 5, `SELECT count(*) FROM iori.status_observations`)
+		assertReservationCount(t, admin, 1, `SELECT count(*) FROM iori.status_receipt_keys`)
+		assertReservationCount(t, runtime, 0, `SELECT count(*) FROM iori.status_observations`)
+		_, err = runtime.Exec(t.Context(), `UPDATE iori.status_observations SET complete = true`)
+		assertReservationSQLState(t, err, "42501")
+		assertReservationSQLState(t, Rollback(t.Context(), admin), "0A000")
 	})
 }
 

@@ -1,0 +1,516 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apihttp_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/service"
+	"github.com/PRO-Robotech/iori/internal/spec"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/store"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+const statusPath = environmentPath + "/status"
+
+type statusOwnerFixture struct {
+	expected atomic.Pointer[statusOwnerSnapshot]
+	offline  atomic.Bool
+	calls    atomic.Int64
+}
+
+type statusOwnerSnapshot struct {
+	scope     statusevidence.Scope
+	observed  time.Time
+	instance  statusevidence.Instance
+	route     statusevidence.Route
+	routeID   string
+	retired   *statusevidence.Route
+	retiredID string
+}
+
+func (a *statusOwnerFixture) ReadStatusEvidence(_ context.Context, request statusevidence.ReadRequest) (statusevidence.ReadResult, error) {
+	a.calls.Add(1)
+	expected := a.expected.Load()
+	if a.offline.Load() || expected == nil || expected.scope != request.Scope {
+		return statusevidence.ReadResult{}, access.ErrUnavailable
+	}
+	response := statusevidence.ReadResult{Scope: expected.scope}
+	for _, item := range request.Items {
+		evidence := statusevidence.ReadEvidence{
+			ID: item.ID, Kind: item.Kind, Result: statusevidence.Confirmed,
+			MeasuredAt: expected.observed, ReadAt: expected.observed,
+			ValidFrom: expected.observed.Add(-time.Second), ValidThrough: expected.observed,
+		}
+		switch item.Kind {
+		case statusevidence.KindInstances:
+			evidence.Target = store.FenceTarget{Kind: "workloads", TargetID: "fixture-owner-a"}
+			evidence.SnapshotID = "fixture-workload-batch"
+			evidence.Instances = []statusevidence.Instance{expected.instance}
+		case statusevidence.KindRoute:
+			evidence.Target = store.FenceTarget{Kind: "routes", TargetID: expected.route.RouteID}
+			evidence.SnapshotID, evidence.Route = expected.routeID, &expected.route
+		case statusevidence.KindRetiredRoute:
+			if expected.retired == nil {
+				return statusevidence.ReadResult{}, access.ErrUnavailable
+			}
+			evidence.Target = store.FenceTarget{Kind: "routes", TargetID: expected.retired.RouteID}
+			evidence.SnapshotID, evidence.Route = expected.retiredID, expected.retired
+		default:
+			return statusevidence.ReadResult{}, access.ErrUnavailable
+		}
+		response.Items = append(response.Items, evidence)
+	}
+	return response, nil
+}
+
+func statusSnapshot(t *testing.T, target *ioriv1.ControllerTarget, sequence int64, observed time.Time) (*statusOwnerSnapshot, *ioriv1.StatusReport) {
+	t.Helper()
+	current := target.GetCurrent()
+	address := target.GetTarget().GetAddress()
+	cfg := current.GetSpec().GetComponents()[0]
+	_, digest, _ := strings.Cut(cfg.GetImage(), "@")
+	backend := statusevidence.Backend{ClusterID: "test-cluster", NamespaceUID: "fixture-namespace-uid", PodUID: "fixture-pod-uid"}
+	instance := statusevidence.Instance{
+		InstanceID: backend.PodUID, ImageDigest: digest, RuntimeImageDigest: digest,
+		AppliedFingerprint: current.GetComponentFingerprints()[0].GetFingerprint(),
+		Generation:         target.GetTarget().GetGeneration(), Revision: current.GetRevision(),
+		Ready: true, RuntimeImageVerified: true, Backend: backend,
+	}
+	evidence := &ioriv1.InstanceEvidence{
+		InstanceId: instance.InstanceID, Revision: instance.Revision, ImageDigest: instance.ImageDigest,
+		RuntimeImageDigest: instance.RuntimeImageDigest, AppliedFingerprint: instance.AppliedFingerprint,
+	}
+	snapshotID := fmt.Sprintf("fixture-route-snapshot-%d-%d", instance.Generation, sequence)
+	scope := statusevidence.Scope{
+		Address: store.Address{AccountID: address.GetAccountId(), ProjectID: address.GetProjectId(),
+			ApplicationID: address.GetApplicationId(), EnvironmentID: address.GetEnvironmentId()},
+		AssignmentGeneration: instance.Generation, SpecRevision: instance.Revision,
+		ProtectedTargetsDigest: target.GetProtectedTargetsDigest(),
+	}
+	ref := cfg.GetRoute()
+	route := statusevidence.Route{
+		RouteID: ref.GetId(), RouteVersion: ref.GetVersion(), ComponentID: cfg.GetComponentId(),
+		Endpoint: "https://catalog.example.test/", EdgeConfigVersion: "fixture-edge-configuration",
+		InstalledFence: &statusevidence.Fence{Generation: instance.Generation, Revision: instance.Revision},
+		Destinations:   []statusevidence.Destination{{ID: "fixture-destination", Accepting: true, Backend: backend, Instance: &instance}},
+		Probe: &statusevidence.Probe{
+			ID: "fixture-probe", SnapshotID: snapshotID, EdgeConfigVersion: "fixture-edge-configuration",
+			Backend: backend, StartedAt: observed.Add(-time.Millisecond), CompletedAt: observed, TLSVerified: true, HTTPStatus: 200,
+		},
+	}
+	report := &ioriv1.StatusReport{
+		AssignmentGeneration: instance.Generation, SpecRevision: instance.Revision, Sequence: sequence,
+		ObservedAt: timestamppb.New(observed), Components: []*ioriv1.ComponentObservation{{
+			ComponentId: cfg.GetComponentId(), Kind: "web", State: "ready", ReadyInstances: []*ioriv1.InstanceEvidence{evidence},
+			Route: &ioriv1.RouteEvidence{
+				Ref: proto.CloneOf(ref), Endpoint: route.Endpoint, DestinationSnapshotId: snapshotID,
+				ActiveDestinations: []*ioriv1.InstanceEvidence{proto.CloneOf(evidence)},
+				ProbeHttpStatus:    proto.Int32(200), ProbeVerifiedRevision: proto.Int64(instance.Revision),
+			},
+		}},
+	}
+	return &statusOwnerSnapshot{scope: scope, observed: observed, instance: instance, route: route, routeID: snapshotID}, report
+}
+
+func (snapshot *statusOwnerSnapshot) addRetirement(report *ioriv1.StatusReport, requirement *ioriv1.RouteRetirement,
+	snapshotID string, fence int64, serving *statusevidence.Instance) {
+	ref := requirement.GetRef()
+	snapshot.retiredID = snapshotID
+	snapshot.retired = &statusevidence.Route{
+		RouteID: ref.GetId(), RouteVersion: ref.GetVersion(), RemovedAtRevision: requirement.GetRemovedAtRevision(),
+		EdgeConfigVersion: "fixture-retired-edge",
+	}
+	claim := &ioriv1.RouteRetirementObservation{
+		Ref: proto.CloneOf(ref), RemovedAtRevision: requirement.GetRemovedAtRevision(),
+		DestinationSnapshotId: snapshotID, ActiveDestinationsForEnvironment: proto.Int32(0),
+		UnattributedDestinationCount: proto.Int32(0),
+	}
+	if fence > 0 {
+		snapshot.retired.InstalledFence = &statusevidence.Fence{Generation: report.GetAssignmentGeneration(), Revision: fence}
+		claim.InstalledFenceRevision = proto.Int64(fence)
+	}
+	if serving != nil {
+		snapshot.retired.Destinations = []statusevidence.Destination{{
+			ID: "fixture-retired-destination", Accepting: true, Backend: serving.Backend, Instance: serving,
+		}}
+		claim.ActiveDestinationsForEnvironment = proto.Int32(1)
+		claim.ServingRevisions = []int64{serving.Revision}
+	}
+	report.RouteRetirements = []*ioriv1.RouteRetirementObservation{claim}
+}
+
+func TestW5StatusLifecycle(t *testing.T) {
+	socket := os.Getenv("IORI_DL01_SOCKET")
+	if socket == "" {
+		t.Skip("requires the isolated PostgreSQL fixture (IORI_DL01_SOCKET)")
+	}
+	ctx := t.Context()
+	cluster := testPool(t, socket, "iori_dl01_admin")
+	var isolated bool
+	if err := cluster.QueryRow(ctx, `SELECT current_setting('cluster_name') = 'iori-dl01'
+		AND inet_server_addr() IS NULL AND current_user = 'iori_dl01_admin'`).Scan(&isolated); err != nil || !isolated {
+		t.Fatalf("isolated PostgreSQL fixture required: %v", err)
+	}
+	const database, runtime = "iori_status_test", "iori_status_runtime"
+	mustExec(t, cluster, `CREATE DATABASE iori_status_test`)
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := cluster.Exec(cleanup, `DROP DATABASE iori_status_test`); err != nil {
+			t.Errorf("drop status fixture database: %v", err)
+		}
+		if _, err := cluster.Exec(cleanup, `DROP ROLE iori_status_runtime`); err != nil {
+			t.Errorf("drop status fixture role: %v", err)
+		}
+	})
+	admin := testPoolInDB(t, socket, "iori_dl01_admin", database)
+	if err := store.Migrate(ctx, admin); err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, cluster, `CREATE ROLE iori_status_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`)
+	mustExec(t, cluster, `GRANT iori_runtime TO iori_status_runtime`)
+	mustExec(t, admin, `INSERT INTO iori.applications (account_id, project_id, application_id, name, confirmed)
+		VALUES ($1,$2,$3,'status',true)`, fixtureAccount, fixtureProject, fixtureApplication)
+	mustExec(t, admin, `INSERT INTO iori.environments (account_id, project_id, application_id, environment_id, name, confirmed)
+		VALUES ($1,$2,$3,$4,'staging',true)`, fixtureAccount, fixtureProject, fixtureApplication, fixtureEnvironment)
+
+	auth := &assignmentAuthorities{testAuthorities: new(testAuthorities)}
+	repo, err := store.New(testPoolInDB(t, socket, runtime, database), auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fences := newBarrierFixture(t)
+	svc := assignmentService(t, repo, auth, fences, service.SpecRules{CurrentVersion: spec.Version2, Normalize: spec.NormalizeV1})
+	svc, err = svc.WithRouteReferences(new(routeAuthorityFixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	owners := new(statusOwnerFixture)
+	svc, err = svc.WithStatusReports(repo, owners)
+	if err != nil {
+		t.Fatal(err)
+	}
+	public := serveAssignmentHTTPS(t, svc, auth)
+	request := func(method, path, body, key string) httpResult {
+		return callHTTP(ctx, public.Client(), public.URL, method, path, body, key, fixtureToken)
+	}
+	privateA, privateB := serveAssignmentControllers(t, svc, auth)
+	a := ioriv1.NewInternalControllerServiceClient(privateA)
+	b := ioriv1.NewInternalControllerServiceClient(privateB)
+	desired := &ioriv1.GetTargetRequest{EnvironmentId: fixtureEnvironment}
+	getTarget := func(client ioriv1.InternalControllerServiceClient, bearer string) *ioriv1.ControllerTarget {
+		t.Helper()
+		target, err := client.GetTarget(barrierActor(ctx, bearer, ""), desired)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return target
+	}
+	readStatus := func(path, state, result string) *ioriv1.RevisionStatus {
+		t.Helper()
+		view := new(ioriv1.RevisionStatus)
+		request(http.MethodGet, path, "", "").decode(t, view)
+		if view.GetState() != state || view.GetResult() != result {
+			t.Fatalf("wanted %s/%s, got %v", state, result, view)
+		}
+		return view
+	}
+	saveRoute := func(id string, port int, revision int64) {
+		t.Helper()
+		env := new(ioriv1.EnvironmentView)
+		request(http.MethodGet, environmentPath, "", "").decode(t, env)
+		op := new(operation.Operation)
+		request(http.MethodPost, environmentPath+":replaceSpec", replaceBody(routeWebSpec(port, id, "v1"), env.GetWritePrecondition()),
+			fmt.Sprintf("w5-replace-spec-%d", revision)).decode(t, op)
+		assertReceipt(t, op, "saved", revision)
+	}
+	assign := func(bearer string, expected int64) {
+		t.Helper()
+		body := fmt.Sprintf(`{"controllerSubjectId":%q,"expectedGeneration":"%d"}`, bearer, expected)
+		request(http.MethodPost, assignPath, body, fmt.Sprintf("w5-assign-target-%d", expected+1)).decode(t, new(operation.Operation))
+	}
+	activate := func(client ioriv1.InternalControllerServiceClient, bearer string) *ioriv1.ControllerTarget {
+		t.Helper()
+		target := getTarget(client, bearer)
+		op, err := client.ReportAssignmentBarrier(barrierActor(ctx, bearer, fmt.Sprintf("w5-activate-generation-%d", target.GetTarget().GetGeneration())),
+			fences.report(t, target, target.GetCurrent().GetRevision(), time.Minute))
+		checkBarrierReceipt(t, op, err, target.GetTarget().GetGeneration())
+		return getTarget(client, bearer)
+	}
+	submit := func(client ioriv1.InternalControllerServiceClient, bearer, key string, report *ioriv1.StatusReport) (*operation.Operation, error) {
+		return client.ReportStatus(barrierActor(ctx, bearer, key), &ioriv1.ReportStatusRequest{EnvironmentId: fixtureEnvironment, Report: report})
+	}
+	checkReceipt := func(op *operation.Operation, err error, expected string, generation, revision, sequence int64) {
+		t.Helper()
+		body := new(ioriv1.StatusReceipt)
+		if err != nil || !op.GetDone() || op.GetResponse().UnmarshalTo(body) != nil ||
+			body.GetResult() != expected || body.GetAssignmentGeneration() != generation ||
+			body.GetSpecRevision() != revision || body.GetSequence() != sequence {
+			t.Fatalf("wrong status receipt for g%d/r%d/s%d: %v (%v)", generation, revision, sequence, op, err)
+		}
+	}
+
+	for _, query := range []string{"?revision=0", "?revision=01", "?revision=1&revision=1", "?pageSize=1"} {
+		result := request(http.MethodGet, statusPath+query, "", "")
+		if result.status != http.StatusBadRequest {
+			t.Fatalf("invalid status query %q returned %d: %s", query, result.status, result.body)
+		}
+	}
+	absent := readStatus(statusPath, "spec_absent", "wait")
+	wire := request(http.MethodGet, statusPath, "", "")
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(wire.body, &payload); err != nil || absent.Revision == nil || absent.DesiredRevision == nil ||
+		string(payload["revision"]) != `"0"` || string(payload["desiredRevision"]) != `"0"` ||
+		string(payload["diagnostics"]) != "[]" || payload["lastObservation"] != nil {
+		t.Fatalf("invalid wire projection without a spec: %s (%v)", wire.body, err)
+	}
+	saveRoute(fixtureRouteA, 8080, 1)
+	readStatus(statusPath, "unassigned", "wait")
+	request(http.MethodGet, statusPath+"?revision=99", "", "").fail(t, http.StatusNotFound, codes.NotFound, "REVISION_NOT_FOUND")
+	assign(controllerA, 0)
+	readStatus(statusPath, "handoff", "wait")
+	var observed time.Time
+	nextTime := func() time.Time {
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		if !now.After(observed) {
+			now = observed.Add(time.Millisecond)
+		}
+		observed = now
+		return observed
+	}
+	_, early := statusSnapshot(t, getTarget(a, controllerA), 1, nextTime())
+	_, err = submit(a, controllerA, "w5-report-before-barrier", early)
+	checkBarrierFailure(t, err, codes.FailedPrecondition, "BARRIER_REQUIRED")
+	if owners.calls.Load() != 0 {
+		t.Fatal("pending assignment reached the owner read")
+	}
+	firstTarget := activate(a, controllerA)
+	wait := readStatus(statusPath, "waiting_first_report", "wait")
+	if due, start := wait.GetFirstObservationDueAt(), wait.GetFirstObservationStartedAt(); due == nil || start == nil ||
+		due.AsTime().Sub(start.AsTime()) != 120*time.Second {
+		t.Fatalf("invalid first observation window: %v", wait)
+	}
+	firstOwner, initial := statusSnapshot(t, firstTarget, 1, nextTime())
+	owners.expected.Store(firstOwner)
+	wrong := proto.CloneOf(initial)
+	wrong.Components[0].Route.Endpoint = "https://other.example.test/"
+	_, err = submit(a, controllerA, "w5-report-first-ready", wrong)
+	checkBarrierFailure(t, err, codes.InvalidArgument, "EVIDENCE_INVALID")
+	first, err := submit(a, controllerA, "w5-report-first-ready", initial)
+	checkReceipt(first, err, "accepted", 1, 1, 1)
+	ready := readStatus(statusPath, "ready", "ready")
+	if ready.GetLastVerified().GetReportOperationId() != first.GetId() ||
+		ready.GetLastObservation().GetComponents()[0].GetVerifiedEndpoint() != firstOwner.route.Endpoint {
+		t.Fatalf("wrong first ready projection: %v", ready)
+	}
+
+	saveRoute(fixtureRouteB, 8081, 2)
+	readStatus(statusPath, "fence_plan_changed", "wait")
+	assign(controllerB, 1)
+	readStatus(statusPath, "handoff", "wait")
+	secondTarget := activate(b, controllerB)
+	if len(secondTarget.GetRouteRetirements()) != 1 {
+		t.Fatalf("handoff did not publish the old exact route: %v", secondTarget)
+	}
+	requirement := secondTarget.GetRouteRetirements()[0]
+	readStatus(statusPath, "waiting_first_report", "wait")
+	_, err = submit(a, controllerA, "w5-old-controller-retry", initial)
+	checkBarrierFailure(t, err, codes.NotFound, "TARGET_NOT_FOUND")
+
+	owner, measured := statusSnapshot(t, secondTarget, 1, nextTime())
+	owner.addRetirement(measured, requirement, "fixture-retired-still-serving", 0, &firstOwner.instance)
+	owners.expected.Store(owner)
+	activeRetirement, err := submit(b, controllerB, "w5-retirement-still-serving", measured)
+	checkReceipt(activeRetirement, err, "accepted", 2, 2, 1)
+	partial := readStatus(statusPath, "partial", "wait")
+	if partial.GetPendingRouteRetirements() != 1 || len(partial.GetLatestServingObservations()) != 2 ||
+		partial.GetLatestServingObservations()[0].GetRef().GetId() != fixtureRouteA ||
+		partial.GetLatestServingObservations()[0].GetActiveDestinationCount() != 1 ||
+		partial.GetLatestServingObservations()[0].GetServingRevisions()[0] != 1 ||
+		partial.GetLastObservation().GetComponents()[0].VerifiedEndpoint != nil {
+		t.Fatalf("old traffic or pending retirement missing from a partial view: %v", partial)
+	}
+
+	owner, measured = statusSnapshot(t, secondTarget, 2, nextTime())
+	owner.addRetirement(measured, requirement, "fixture-retired-zero-before-current-fence", 1, nil)
+	owners.expected.Store(owner)
+	zeroOldFence, err := submit(b, controllerB, "w5-zero-under-old-fence", measured)
+	checkReceipt(zeroOldFence, err, "accepted", 2, 2, 2)
+	partial = readStatus(statusPath, "partial", "wait")
+	if partial.GetPendingRouteRetirements() != 1 || partial.GetLatestServingObservations()[0].GetActiveDestinationCount() != 0 ||
+		partial.GetLatestServingObservations()[0].GetReportOperationId() != zeroOldFence.GetId() {
+		t.Fatalf("a measured zero under an old fence paid the retirement or was lost: %v", partial)
+	}
+
+	owner, measured = statusSnapshot(t, secondTarget, 3, nextTime())
+	owner.addRetirement(measured, requirement, "fixture-retired-zero-current-fence", 2, nil)
+	owners.expected.Store(owner)
+	const finalKey = "w5-zero-under-current-fence"
+	settled, err := submit(b, controllerB, finalKey, measured)
+	checkReceipt(settled, err, "accepted", 2, 2, 3)
+	ready = readStatus(statusPath+"?revision=2", "ready", "ready")
+	if ready.GetPendingRouteRetirements() != 0 || len(ready.GetLatestServingObservations()) != 1 ||
+		ready.GetLatestServingObservations()[0].GetRef().GetId() != fixtureRouteB ||
+		ready.GetLastVerified().GetReportOperationId() != settled.GetId() ||
+		len(getTarget(b, controllerB).GetRouteRetirements()) != 0 {
+		t.Fatalf("ready did not use the committed retirement settlement: %v", ready)
+	}
+
+	ops := operation.NewOperationServiceClient(privateB)
+	id := &operation.GetOperationRequest{OperationId: settled.GetId()}
+	got, err := ops.Get(barrierActor(ctx, controllerB, ""), id)
+	if err != nil || !proto.Equal(settled, got) {
+		t.Fatalf("private Operation.Get did not preserve the status receipt: %v (%v)", got, err)
+	}
+	_, err = ops.Cancel(barrierActor(ctx, controllerB, ""), &operation.CancelOperationRequest{OperationId: settled.GetId()})
+	checkBarrierFailure(t, err, codes.FailedPrecondition, "OPERATION_TERMINAL")
+	callHTTP(ctx, public.Client(), public.URL, http.MethodGet, "/operations/"+settled.GetId(), "", "", publicControllerBBearer).
+		fail(t, http.StatusNotFound, codes.NotFound, "TARGET_NOT_FOUND")
+	owners.offline.Store(true)
+	calls := owners.calls.Load()
+	for _, key := range []string{finalKey, "w5-status-replay-alias"} {
+		replayed, err := submit(b, controllerB, key, measured)
+		if err != nil || !proto.Equal(settled, replayed) {
+			t.Fatalf("status replay with key %q lost the receipt: %v (%v)", key, replayed, err)
+		}
+	}
+	if owners.calls.Load() != calls {
+		t.Fatal("accepted replay rechecked an owner")
+	}
+	conflict := proto.CloneOf(measured)
+	conflict.Components[0].State = "pending"
+	_, err = submit(b, controllerB, finalKey, conflict)
+	checkBarrierFailure(t, err, codes.Aborted, "IDEMPOTENCY_CONFLICT")
+	_, err = submit(b, controllerB, "w5-conflicting-sequence", conflict)
+	checkBarrierFailure(t, err, codes.Aborted, "OBSERVATION_CONFLICT")
+
+	auth.denyStatus.Store(true)
+	_, err = submit(b, controllerB, finalKey, measured)
+	checkBarrierFailure(t, err, codes.NotFound, "TARGET_NOT_FOUND")
+	_, err = ops.Get(barrierActor(ctx, controllerB, ""), id)
+	checkBarrierFailure(t, err, codes.NotFound, "TARGET_NOT_FOUND")
+	auth.denyStatus.Store(false)
+	owners.offline.Store(false)
+
+	tooEarly := proto.CloneOf(measured)
+	tooEarly.Sequence++
+	tooEarly.RouteRetirements = nil
+	_, err = submit(b, controllerB, "w5-repeated-observed-time", tooEarly)
+	checkBarrierFailure(t, err, codes.Aborted, "OBSERVATION_OUT_OF_ORDER")
+	saveRoute(fixtureRouteB, 8082, 3)
+	readStatus(statusPath+"?revision=2", "superseded", "superseded")
+	readStatus(statusPath, "waiting_first_report", "wait")
+	replayed, err := submit(b, controllerB, finalKey, measured)
+	if err != nil || !proto.Equal(settled, replayed) {
+		t.Fatalf("new spec in the same active generation lost the old receipt: %v (%v)", replayed, err)
+	}
+
+	thirdOwner, currentReport := statusSnapshot(t, getTarget(b, controllerB), 4, nextTime())
+	owners.expected.Store(thirdOwner)
+	third, err := submit(b, controllerB, "w5-current-revision-three", currentReport)
+	checkReceipt(third, err, "accepted", 2, 3, 4)
+	readStatus(statusPath, "ready", "ready")
+
+	oldOwner, historicalReport := statusSnapshot(t, secondTarget, 5, nextTime())
+	owners.expected.Store(oldOwner)
+	contradiction, err := submit(b, controllerB, "w5-historical-contradiction", historicalReport)
+	checkReceipt(contradiction, err, "accepted_history", 2, 2, 5)
+	disputed := readStatus(statusPath, "partial", "wait")
+	if disputed.GetLastVerified().GetReportOperationId() != third.GetId() ||
+		disputed.GetContradictingObservation().GetReportOperationId() != contradiction.GetId() ||
+		disputed.GetLatestServingObservations()[0].GetServingRevisions()[0] != 2 {
+		t.Fatalf("the later historical route fact did not contradict current ready: %v", disputed)
+	}
+
+	recoveryOwner, recovery := statusSnapshot(t, getTarget(b, controllerB), 6, nextTime())
+	owners.expected.Store(recoveryOwner)
+	recovered, err := submit(b, controllerB, "w5-current-revision-recovery", recovery)
+	checkReceipt(recovered, err, "accepted", 2, 3, 6)
+	readStatus(statusPath, "ready", "ready")
+
+	emptyOwner, emptyHistorical := statusSnapshot(t, secondTarget, 7, nextTime())
+	emptyOwner.route.Destinations, emptyOwner.route.Probe = nil, nil
+	claimedRoute := emptyHistorical.Components[0].Route
+	claimedRoute.ActiveDestinations, claimedRoute.ProbeHttpStatus, claimedRoute.ProbeVerifiedRevision = nil, nil, nil
+	owners.expected.Store(emptyOwner)
+	emptyRoute, err := submit(b, controllerB, "w5-historical-authoritative-zero", emptyHistorical)
+	checkReceipt(emptyRoute, err, "accepted_history", 2, 2, 7)
+	disputed = readStatus(statusPath, "partial", "wait")
+	if disputed.GetLastVerified().GetReportOperationId() != recovered.GetId() ||
+		disputed.GetContradictingObservation().GetReportOperationId() != emptyRoute.GetId() ||
+		disputed.GetLatestServingObservations()[0].GetActiveDestinationCount() != 0 ||
+		disputed.GetLastObservation().GetComponents()[0].VerifiedEndpoint != nil {
+		t.Fatalf("an authoritative empty current route left a ready result: %v", disputed)
+	}
+	recoveryOwner, recovery = statusSnapshot(t, getTarget(b, controllerB), 8, nextTime())
+	owners.expected.Store(recoveryOwner)
+	recovered, err = submit(b, controllerB, "w5-current-recovery-after-zero", recovery)
+	checkReceipt(recovered, err, "accepted", 2, 3, 8)
+	readStatus(statusPath, "ready", "ready")
+
+	predecessorOwner, predecessorReport := statusSnapshot(t, secondTarget, 9, nextTime())
+	predecessor := recoveryOwner.instance
+	predecessor.Generation = 1
+	predecessor.InstanceID = "fixture-predecessor-pod"
+	predecessor.Backend.PodUID = predecessor.InstanceID
+	predecessorOwner.route.Destinations[0].Backend = predecessor.Backend
+	predecessorOwner.route.Destinations[0].Instance = &predecessor
+	predecessorOwner.route.Probe = nil
+	active := predecessorReport.Components[0].Route
+	active.ActiveDestinations = []*ioriv1.InstanceEvidence{{
+		InstanceId: predecessor.InstanceID, Revision: predecessor.Revision, ImageDigest: predecessor.ImageDigest,
+		RuntimeImageDigest: predecessor.RuntimeImageDigest, AppliedFingerprint: predecessor.AppliedFingerprint,
+	}}
+	active.ProbeHttpStatus, active.ProbeVerifiedRevision = nil, nil
+	owners.expected.Store(predecessorOwner)
+	previousGeneration, err := submit(b, controllerB, "w5-historical-previous-generation-destination", predecessorReport)
+	checkReceipt(previousGeneration, err, "accepted_history", 2, 2, 9)
+	disputed = readStatus(statusPath, "partial", "wait")
+	if disputed.GetLastVerified().GetReportOperationId() != recovered.GetId() ||
+		disputed.GetContradictingObservation().GetReportOperationId() != previousGeneration.GetId() ||
+		disputed.GetLatestServingObservations()[0].GetServingRevisions()[0] != 3 {
+		t.Fatalf("the current revision served from a previous generation left a ready result: %v", disputed)
+	}
+	recoveryOwner, recovery = statusSnapshot(t, getTarget(b, controllerB), 10, nextTime())
+	owners.expected.Store(recoveryOwner)
+	recovered, err = submit(b, controllerB, "w5-current-recovery-after-previous-generation", recovery)
+	checkReceipt(recovered, err, "accepted", 2, 3, 10)
+	readStatus(statusPath, "ready", "ready")
+
+	saveRoute(fixtureRouteA, 8080, 4)
+	restored := readStatus(statusPath, "waiting_first_report", "wait")
+	traffic := restored.GetLatestServingObservations()
+	if len(traffic) != 2 || traffic[0].GetRef().GetId() != fixtureRouteA ||
+		traffic[0].GetReportOperationId() != settled.GetId() || traffic[0].GetActiveDestinationCount() != 0 {
+		t.Fatalf("a reintroduced route lost its latest authoritative zero: %v", restored)
+	}
+
+	audit := new(ioriv1.ListAuditEventsResponse)
+	request(http.MethodGet, environmentPath+"/auditEvents", "", "").decode(t, audit)
+	persisted := 0
+	for _, event := range audit.GetAuditEvents() {
+		if event.GetAction() == "ReportStatus" {
+			persisted++
+		}
+	}
+	if persisted != 11 {
+		t.Fatalf("wanted one audit event per accepted status fact, got %d", persisted)
+	}
+}

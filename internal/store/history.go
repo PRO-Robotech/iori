@@ -62,32 +62,37 @@ func (s *Store) ListSpecRevisions(ctx context.Context, address Address, before *
 // ReadSpecRevision returns an exact saved declaration. A nil snapshot with no
 // error represents a missing revision of an already confirmed Environment.
 func (s *Store) ReadSpecRevision(ctx context.Context, address Address, revision int64) (*Snapshot, error) {
-	const query = `SELECT revision, normalization_version, created_at, digest, spec, component_fingerprints
-		FROM iori.spec_revisions
-		WHERE (account_id, project_id, application_id, environment_id) = ($1, $2, $3, $4)
-		AND revision = $5 AND revision <= ` + committedSpecHead
 	var snapshot *Snapshot
 	err := s.protected(ctx, address, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
 		if err := requireConfirmedReadEnvironment(ctx, tx, address); err != nil {
 			return false, err
 		}
-		var saved Snapshot
-		err := tx.QueryRow(ctx, query, append(address.args(), revision)...).Scan(&saved.Revision, &saved.NormalizationVersion,
-			&saved.CreatedAt, &saved.Digest, &saved.Spec, &saved.ComponentFingerprints)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return true, nil
-		}
-		if err != nil {
-			return false, fmt.Errorf("read declaration revision: %w", err)
-		}
-		saved.CreatedAt = saved.CreatedAt.UTC()
-		snapshot = &saved
-		return true, nil
+		var err error
+		snapshot, err = readSpecRevision(ctx, tx, address, revision)
+		return true, err
 	})
 	if err != nil {
 		return nil, err
 	}
 	return snapshot, nil
+}
+
+func readSpecRevision(ctx context.Context, tx pgx.Tx, address Address, revision int64) (*Snapshot, error) {
+	const query = `SELECT revision, normalization_version, created_at, digest, spec, component_fingerprints
+		FROM iori.spec_revisions
+		WHERE (account_id, project_id, application_id, environment_id) = ($1, $2, $3, $4)
+		AND revision = $5 AND revision <= ` + committedSpecHead
+	var saved Snapshot
+	err := tx.QueryRow(ctx, query, append(address.args(), revision)...).Scan(&saved.Revision, &saved.NormalizationVersion,
+		&saved.CreatedAt, &saved.Digest, &saved.Spec, &saved.ComponentFingerprints)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read declaration revision: %w", err)
+	}
+	saved.CreatedAt = saved.CreatedAt.UTC()
+	return &saved, nil
 }
 
 func requireConfirmedReadEnvironment(ctx context.Context, tx pgx.Tx, address Address) error {

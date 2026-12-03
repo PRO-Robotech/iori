@@ -91,17 +91,24 @@ func (o *Operations) receipt(ctx context.Context, id string) (*store.Receipt, er
 
 func (o *Operations) privateReceipt(ctx context.Context, caller attempt, subject string, scope *store.ReceiptScope) (*store.Receipt, error) {
 	s := o.deployment
-	if s.barriers == nil || scope.RPC != store.ReportAssignmentBarrierRPC {
+	var authorize func(context.Context, attempt, string) (store.Address, error)
+	var read func(context.Context, store.Address, string, string, string) (*store.Receipt, error)
+	switch {
+	case scope.RPC == store.ReportAssignmentBarrierRPC && s.barriers != nil:
+		authorize, read = s.authorizedBarrierAddress, s.barriers.repo.GetBarrierReceipt
+	case scope.RPC == store.ReportStatusRPC && s.statuses != nil:
+		authorize, read = s.authorizedStatusAddress, s.statuses.repo.GetStatusReceipt
+	default:
 		return nil, apierror.NotFound()
 	}
-	address, err := s.authorizedBarrierAddress(ctx, caller, scope.Address.EnvironmentID)
+	address, err := authorize(ctx, caller, scope.Address.EnvironmentID)
 	if err != nil {
 		return nil, err
 	}
 	if address != scope.Address {
 		return nil, apierror.NotFound()
 	}
-	receipt, err := s.barriers.repo.GetBarrierReceipt(ctx, address, scope.ID, subject, scope.OwnerAccountID)
+	receipt, err := read(ctx, address, scope.ID, subject, scope.OwnerAccountID)
 	if err != nil {
 		return nil, storageError(err)
 	}
@@ -206,6 +213,16 @@ func operationMessage(receipt *store.Receipt) (*operation.Operation, error) {
 		description = "Activate controller assignment"
 		result = &ioriv1.BarrierReceipt{
 			Address: environment, CommittedAt: at, AssignmentGeneration: receipt.AssignmentGeneration, Result: receipt.Result,
+		}
+	case store.ReportStatusRPC:
+		if receipt.AssignmentGeneration <= 0 || receipt.Revision <= 0 || receipt.StatusSequence <= 0 ||
+			(receipt.Result != store.ResultAccepted && receipt.Result != store.ResultAcceptedHistory) {
+			return nil, apierror.Dependency()
+		}
+		description = "Record controller status observation"
+		result = &ioriv1.StatusReceipt{
+			Address: environment, CommittedAt: at, AssignmentGeneration: receipt.AssignmentGeneration,
+			SpecRevision: receipt.Revision, Sequence: receipt.StatusSequence, Result: receipt.Result,
 		}
 	case store.CreateApplicationRPC:
 		description = "Reserve application"

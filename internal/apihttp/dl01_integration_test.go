@@ -886,7 +886,12 @@ func serveHTTP(t *testing.T, svc *service.Service, authorities access.Authority)
 
 func testPool(t *testing.T, socket, user string) *pgxpool.Pool {
 	t.Helper()
-	config, err := pgxpool.ParseConfig("user=" + user + " dbname=postgres host=" + socket + " port=5432 sslmode=disable connect_timeout=5")
+	return testPoolInDB(t, socket, user, "postgres")
+}
+
+func testPoolInDB(t *testing.T, socket, user, database string) *pgxpool.Pool {
+	t.Helper()
+	config, err := pgxpool.ParseConfig("user=" + user + " dbname=" + database + " host=" + socket + " port=5432 sslmode=disable connect_timeout=5")
 	if err != nil {
 		t.Fatal(err)
 	}

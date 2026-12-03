@@ -35,6 +35,9 @@ var barrierSQL string
 //go:embed migrations/20261128070000_route_retirements.sql
 var routeRetirementSQL string
 
+//go:embed migrations/20261128080000_status_observations.sql
+var statusObservationSQL string
+
 const migrationLock int64 = 0x694f52494d494752
 
 type migration struct {
@@ -50,6 +53,7 @@ var migrations = []migration{
 	{20261128050000, assignmentSQL},
 	{20261128060000, barrierSQL},
 	{20261128070000, routeRetirementSQL},
+	{20261128080000, statusObservationSQL},
 }
 
 // Migrate applies pending embedded schema migrations using an administrative connection.

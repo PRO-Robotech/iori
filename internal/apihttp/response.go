@@ -43,6 +43,8 @@ func (j gatewayJSON) Marshal(v any) ([]byte, error) {
 		argsEmpty = hasEmptyArgs(msg.GetCurrent().GetSpec())
 	case *ioriv1.SpecSnapshot:
 		argsEmpty = hasEmptyArgs(msg.GetSpec())
+	case *ioriv1.RevisionStatus:
+		return marshalRevisionStatus(msg)
 	case *ioriv1.ListApplicationsResponse, *ioriv1.ListEnvironmentsResponse, *ioriv1.ListSpecRevisionsResponse, *ioriv1.ListAuditEventsResponse:
 		return (protojson.MarshalOptions{EmitDefaultValues: true}).Marshal(v.(proto.Message))
 	}
@@ -70,6 +72,19 @@ func (j gatewayJSON) Marshal(v any) ([]byte, error) {
 		return nil, err
 	}
 	return json.Marshal(root)
+}
+
+func marshalRevisionStatus(view *ioriv1.RevisionStatus) ([]byte, error) {
+	raw, err := (protojson.MarshalOptions{EmitDefaultValues: true}).Marshal(view)
+	if err != nil || view.GetState() != "spec_absent" {
+		return raw, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	delete(fields, "latestServingObservations")
+	return json.Marshal(fields)
 }
 
 func hasEmptyArgs(spec *ioriv1.ApplicationSpec) bool {

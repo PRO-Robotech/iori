@@ -71,6 +71,7 @@ type Receipt struct {
 	RequestHash                                            []byte
 	RuleVersion, Revision                                  int64
 	AssignmentGeneration                                   int64
+	StatusSequence                                         int64
 	CommittedAt                                            time.Time
 }
 
@@ -291,6 +292,8 @@ func receiptProjection(rpc string) string {
 		return receiptColumns + `, assignment_generation`
 	case ReportAssignmentBarrierRPC:
 		return receiptColumns + `, barrier_generation`
+	case ReportStatusRPC:
+		return receiptColumns + `, status_generation, status_sequence`
 	}
 	return receiptColumns
 }
@@ -305,8 +308,11 @@ func scanReceiptForRPC(row pgx.Row, rpc string) (*Receipt, error) {
 		&receipt.RPC, &receipt.Result, &receipt.Address.AccountID, &receipt.Address.ProjectID, &receipt.Address.ApplicationID,
 		&receipt.Address.EnvironmentID, &receipt.RequestHash, &receipt.RuleVersion, &receipt.Revision, &receipt.CommittedAt,
 		&receipt.OwnerAccountID}
-	if rpc == AssignControllerRPC || rpc == ReportAssignmentBarrierRPC {
+	switch rpc {
+	case AssignControllerRPC, ReportAssignmentBarrierRPC:
 		fields = append(fields, &receipt.AssignmentGeneration)
+	case ReportStatusRPC:
+		fields = append(fields, &receipt.AssignmentGeneration, &receipt.StatusSequence)
 	}
 	err := row.Scan(fields...)
 	if errors.Is(err, pgx.ErrNoRows) {
