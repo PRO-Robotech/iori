@@ -25,6 +25,8 @@ import (
 )
 
 const usage = `Usage:
+  iori app list --project ID [--page-size N] [--page-token TOKEN] [--output json]
+  iori env list --app ID [--page-size N] [--page-token TOKEN] [--output json]
   iori spec validate --env ID --spec FILE
   iori spec history --env ID [--page-size N] [--page-token TOKEN]
   iori spec show --env ID --revision N
@@ -39,7 +41,8 @@ Commands accept --profile NAME and --output json.`
 
 type command struct {
 	name, profile, output, envID, specFile, revision, operationID, pageToken string
-	intentFile, preconditionFile, fromEnv                                    string
+	intentFile, preconditionFile, fromEnv, parentID                          string
+	catalogPage                                                              ioriclient.CatalogPage
 	rollbackTo, sourceRevision                                               int64
 	pageSize                                                                 int
 	watch, wait                                                              bool
@@ -94,6 +97,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	var metadata ioriclient.ResponseMeta
 	code = 0
 	switch cmd.name {
+	case "app list":
+		result, metadata, err = client.ListApplications(ctx, cmd.parentID, cmd.catalogPage)
+	case "env list":
+		result, metadata, err = client.ListEnvironments(ctx, cmd.parentID, cmd.catalogPage)
 	case "spec validate":
 		result, metadata, err = client.ValidateSpec(ctx, cmd.envID, spec)
 	case "spec history":
@@ -145,7 +152,8 @@ func parseCommand(args []string) (command, error) {
 	}
 	cmd.name = args[0]
 	args = args[1:]
-	if cmd.name == "spec" || cmd.name == "operation" {
+	switch cmd.name {
+	case "app", "env", "spec", "operation":
 		if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 			return cmd, flag.ErrHelp
 		}
@@ -161,11 +169,31 @@ func parseCommand(args []string) (command, error) {
 	flags.StringVar(&cmd.profile, "profile", profile, "Iori profile")
 	flags.StringVar(&cmd.output, "output", "json", "output format")
 	var rollbackTo string
-	requiresEnv := cmd.name != "operation get" && cmd.name != "resume"
+	catalogList := cmd.name == "app list" || cmd.name == "env list"
+	requiresEnv := !catalogList && cmd.name != "operation get" && cmd.name != "resume"
 	if requiresEnv {
 		flags.StringVar(&cmd.envID, "env", "", "environment ID")
 	}
 	switch cmd.name {
+	case "app list", "env list":
+		if cmd.name == "app list" {
+			flags.StringVar(&cmd.parentID, "project", "", "project ID")
+		} else {
+			flags.StringVar(&cmd.parentID, "app", "", "application ID")
+		}
+		flags.Func("page-size", "page size", func(raw string) error {
+			number, err := strconv.ParseInt(raw, 10, 32)
+			if err != nil || number < 0 || number > 100 || strconv.FormatInt(number, 10) != raw {
+				return errors.New("invalid Iori catalog page size")
+			}
+			size := int32(number)
+			cmd.catalogPage.Size = &size
+			return nil
+		})
+		flags.Func("page-token", "page cursor", func(token string) error {
+			cmd.catalogPage.Token = &token
+			return nil
+		})
 	case "spec validate":
 		flags.StringVar(&cmd.specFile, "spec", "", "declaration file")
 	case "spec history":
@@ -199,7 +227,8 @@ func parseCommand(args []string) (command, error) {
 	}
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		return cmd, err
-	} else if err != nil || flags.NArg() != 0 || cmd.output != "json" || cmd.pageSize < 0 || cmd.pageSize > 100 || cmd.timeout < 0 ||
+	} else if err != nil || flags.NArg() != 0 || cmd.output != "json" ||
+		(catalogList && cmd.parentID == "") || cmd.pageSize < 0 || cmd.pageSize > 100 || cmd.timeout < 0 ||
 		(cmd.name == "operation get" && cmd.operationID == "") || (requiresEnv && cmd.envID == "") ||
 		((cmd.name == "spec validate" || cmd.name == "deploy" || cmd.name == "promote") && cmd.specFile == "") ||
 		(cmd.name == "spec show" && cmd.revision == "") || (cmd.name == "resume" && cmd.intentFile == "") {
@@ -280,6 +309,10 @@ func writeResult(out io.Writer, commandName string, result proto.Message) error 
 func commandJSON(result proto.Message) ([]byte, error) {
 	if status, ok := result.(*ioriv1.RevisionStatus); ok {
 		return revisionStatusJSON(status)
+	}
+	switch result.(type) {
+	case *ioriv1.ListApplicationsResponse, *ioriv1.ListEnvironmentsResponse:
+		return (protojson.MarshalOptions{EmitDefaultValues: true}).Marshal(result)
 	}
 	data, err := protojson.Marshal(result)
 	if err != nil {

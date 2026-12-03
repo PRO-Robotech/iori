@@ -48,6 +48,8 @@ func TestCommandsUseSignedFileCredential(t *testing.T) {
 	writeFixture(t, tokenPath, []byte(token))
 	t.Setenv("IORI_TOKEN_FILE", tokenPath)
 	const environmentID = "ien-0123456789abcdefg"
+	const applicationID = "iap-0123456789abcdefg"
+	const cursor = "v1.key.fixture-page-token"
 	const declaration = `{"schemaVersion":"1","components":[{"componentId":"web","kind":"web"}]}`
 	operationID := ids.NewID("ior")
 	var calls atomic.Int32
@@ -68,6 +70,23 @@ func TestCommandsUseSignedFileCredential(t *testing.T) {
 				t.Error("validation was sent as a mutation")
 			}
 			fmt.Fprint(w, `{"valid":true,"normalizationVersion":"1","spec":`+declaration+`}`)
+		case "/iori/v1/applications", "/iori/v1/environments":
+			if r.Method != http.MethodGet || r.Header.Get("Idempotency-Key") != "" {
+				t.Error("catalog list was not sent as a read")
+			}
+			switch r.URL.RequestURI() {
+			case "/iori/v1/applications?pageSize=1&projectId=fixture.project":
+				fmt.Fprintf(w, `{"applications":[{"id":%q,"accountId":"account","projectId":"fixture.project",`+
+					`"name":"example-app","registration":"confirmed","createdAt":"2026-11-28T00:00:00Z"}],"nextPageToken":%q}`, applicationID, cursor)
+			case "/iori/v1/applications?pageSize=1&pageToken=" + cursor + "&projectId=fixture.project":
+				fmt.Fprint(w, `{"applications":[]}`)
+			case "/iori/v1/environments?applicationId=" + applicationID + "&pageSize=0":
+				fmt.Fprintf(w, `{"environments":[{"id":%q,"accountId":"account","projectId":"fixture.project","applicationId":%q,`+
+					`"name":"staging","registration":"pending","createdAt":"2026-11-28T00:00:00Z"}],"nextPageToken":%q}`, environmentID, applicationID, cursor)
+			default:
+				t.Error("unexpected catalog list target or query")
+				w.WriteHeader(http.StatusBadRequest)
+			}
 		default:
 			t.Error("unexpected command request")
 			w.WriteHeader(http.StatusNotFound)
@@ -102,10 +121,49 @@ func TestCommandsUseSignedFileCredential(t *testing.T) {
 		out.Len() != 0 || calls.Load() != 2 {
 		t.Fatalf("invalid local declaration reached HTTPS, code %d", code)
 	}
+	t.Run("catalog", func(t *testing.T) {
+		var output, diagnostics bytes.Buffer
+		appList := []string{"app", "list", "--project", "fixture.project", "--page-size", "1"}
+		if code := run(t.Context(), appList, &output, &diagnostics); code != 0 || diagnostics.Len() != 0 {
+			t.Fatalf("app list exited %d, diagnostics %s", code, &diagnostics)
+		}
+		var firstPage struct {
+			Applications  []struct{ ID string }
+			NextPageToken string
+		}
+		if err := json.Unmarshal(output.Bytes(), &firstPage); err != nil || len(firstPage.Applications) != 1 ||
+			firstPage.Applications[0].ID != applicationID || firstPage.NextPageToken != cursor {
+			t.Fatalf("unexpected first app page: %s", &output)
+		}
+		output.Reset()
+		var lastPage map[string]json.RawMessage
+		if code := run(t.Context(), append(appList, "--page-token", firstPage.NextPageToken), &output, &diagnostics); code != 0 ||
+			json.Unmarshal(output.Bytes(), &lastPage) != nil || len(lastPage) != 1 || string(lastPage["applications"]) != `[]` || diagnostics.Len() != 0 {
+			t.Fatalf("app continuation exited %d, output %s, diagnostics %s", code, &output, &diagnostics)
+		}
+		output.Reset()
+		var envPage struct {
+			Environments  []struct{ ID, Registration string }
+			NextPageToken string
+		}
+		if code := run(t.Context(), []string{"env", "list", "--app", applicationID, "--page-size", "0", "--output", "json"}, &output, &diagnostics); code != 0 ||
+			json.Unmarshal(output.Bytes(), &envPage) != nil || len(envPage.Environments) != 1 ||
+			envPage.Environments[0].ID != environmentID || envPage.Environments[0].Registration != "pending" || envPage.NextPageToken != cursor || diagnostics.Len() != 0 {
+			t.Fatalf("env list exited %d, output %s, diagnostics %s", code, &output, &diagnostics)
+		}
+		for _, badCursor := range []string{"", "v1.key.fixture&scope=injected"} {
+			output.Reset()
+			diagnostics.Reset()
+			if code := run(t.Context(), append(appList, "--page-token", badCursor), &output, &diagnostics); code != 2 ||
+				output.Len() != 0 || calls.Load() != 5 {
+				t.Fatalf("invalid page token exited %d, output %s, diagnostics %s", code, &output, &diagnostics)
+			}
+		}
+	})
 	t.Setenv("IORI_TOKEN_FILE", filepath.Join(directory, "missing-token"))
 	diagnostics.Reset()
 	if code := run(t.Context(), []string{"operation", "get", "--id", operationID}, &out, &diagnostics); code != 3 ||
-		out.Len() != 0 || calls.Load() != 2 || strings.Contains(diagnostics.String(), "missing-token") {
+		out.Len() != 0 || calls.Load() != 5 || strings.Contains(diagnostics.String(), "missing-token") {
 		t.Fatalf("file credential failure did not stop the call, code %d", code)
 	}
 }

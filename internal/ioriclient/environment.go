@@ -21,7 +21,8 @@ import (
 )
 
 const (
-	environmentsPath       = "/iori/v1/environments/"
+	environmentListPath    = "/iori/v1/environments"
+	environmentsPath       = environmentListPath + "/"
 	replaceSpecReceiptType = "type.googleapis.com/kacho.cloud.iori.v1.ReplaceSpecReceipt"
 )
 
