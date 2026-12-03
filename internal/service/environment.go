@@ -73,6 +73,7 @@ type Service struct {
 	registration  Registration
 	manifests     ManifestChecker
 	routes        RouteAuthority
+	bindings      BindingAuthority
 	preconditions *PreconditionKeys
 	rules         SpecRules
 	reservations  *reservations
@@ -261,7 +262,7 @@ func (s *Service) ValidateSpec(ctx context.Context, request *ioriv1.ValidateSpec
 	if err != nil {
 		return nil, err
 	}
-	normalized, err := s.validateSpec(ctx, caller.actor, env, request.GetSpec(), "")
+	normalized, err := s.validateSpec(ctx, caller.actor, env, request.GetSpec(), ioriv1.EnvironmentService_ValidateSpec_FullMethodName, "")
 	if err != nil {
 		return nil, err
 	}
@@ -309,6 +310,16 @@ func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRe
 		return proposed, prepareErr
 	})
 	if err != nil {
+		var conflict *store.RunKeyConflictError
+		if errors.As(err, &conflict) {
+			for index, component := range input.GetSpec().GetComponents() {
+				if component.GetComponentId() == conflict.ComponentID {
+					return nil, apierror.Field(codes.FailedPrecondition, "RUN_KEY_CONFLICT",
+						fmt.Sprintf("/spec/components/%d/runKey", index), "CONFLICT", "job run key has a different definition or has been replaced")
+				}
+			}
+			return nil, apierror.Dependency()
+		}
 		return nil, storageError(err)
 	}
 	return operationMessage(receipt)
@@ -319,7 +330,7 @@ func (s *Service) prepare(ctx context.Context, actor access.Actor, env store.Env
 	if !valid {
 		return store.Decision{}, apierror.Field(codes.InvalidArgument, "INVALID_PRECONDITION", "/writePrecondition", "FORMAT", "invalid write precondition")
 	}
-	normalized, err := s.validateSpec(ctx, actor, env, input.GetSpec(), "/spec")
+	normalized, err := s.validateSpec(ctx, actor, env, input.GetSpec(), ioriv1.EnvironmentService_ReplaceSpec_FullMethodName, "/spec")
 	if err != nil {
 		return store.Decision{}, err
 	}
@@ -333,7 +344,7 @@ func (s *Service) prepare(ctx context.Context, actor access.Actor, env store.Env
 	}, nil
 }
 
-func (s *Service) validateSpec(ctx context.Context, actor access.Actor, env store.Environment, input *ioriv1.ApplicationSpec, prefix string) (spec.Normalized, error) {
+func (s *Service) validateSpec(ctx context.Context, actor access.Actor, env store.Environment, input *ioriv1.ApplicationSpec, rpc, prefix string) (spec.Normalized, error) {
 	normalized, err := s.rules.Normalize(input, s.rules.CurrentVersion)
 	if err != nil {
 		return spec.Normalized{}, specError(err, prefix)
@@ -342,6 +353,9 @@ func (s *Service) validateSpec(ctx context.Context, actor access.Actor, env stor
 		return spec.Normalized{}, err
 	}
 	if err := s.checkRouteReferences(ctx, actor, env.Address, input, normalized.Spec, prefix); err != nil {
+		return spec.Normalized{}, err
+	}
+	if err := s.checkBindingReferences(ctx, actor, env.Address, input, rpc, prefix); err != nil {
 		return spec.Normalized{}, err
 	}
 	return normalized, nil

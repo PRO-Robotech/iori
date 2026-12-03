@@ -2092,6 +2092,9 @@ components:
           properties:
             ref:
               $ref: '#/components/schemas/ConfigVersionRef'
+            envName:
+              not:
+                const: DATABASE_URL
       description: Ссылки secret и config используют ID и точную зафиксированную версию объекта Iori в Vault. database
         сохраняет ссылку своего провайдера.
     RunKey:

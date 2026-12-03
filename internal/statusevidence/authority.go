@@ -142,4 +142,5 @@ type Job struct {
 	JobUID                                                         string
 	CompletedAt                                                    time.Time
 	RuntimeImageVerified                                           bool
+	Bindings                                                       []Binding
 }

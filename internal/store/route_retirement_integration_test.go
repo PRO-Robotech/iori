@@ -69,7 +69,9 @@ func TestRouteRetirementStore(t *testing.T) {
 			return err
 		}
 		defer func() { _ = tx.Rollback(t.Context()) }()
-		for _, migration := range []migration{{20261128080000, statusObservationSQL}, {20261128070000, routeRetirementSQL}} {
+		for _, migration := range []migration{
+			{20261128090000, jobRunsSQL}, {20261128080000, statusObservationSQL}, {20261128070000, routeRetirementSQL},
+		} {
 			if err := migration.run(t.Context(), tx, true); err != nil {
 				return err
 			}

@@ -42,6 +42,7 @@ func TestNormalizeV1LegacyCompatibility(t *testing.T) {
 		{"DL01", func() (Normalized, error) { return NormalizeDL01(request, Version1) }},
 		{"V1", func() (Normalized, error) { return NormalizeV1(request, Version1) }},
 		{"V2", func() (Normalized, error) { return NormalizeV1(request, Version2) }},
+		{"V3", func() (Normalized, error) { return NormalizeV1(request, Version3) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := tc.normalize()
@@ -65,8 +66,8 @@ func TestNormalizeV1LegacyCompatibility(t *testing.T) {
 	if _, err := NormalizeDL01(request, Version2); err == nil || err.Error() != "normalization version 2 is unavailable" {
 		t.Fatalf("DL01 accepted version 2: %v", err)
 	}
-	if _, err := NormalizeV1(request, 3); err == nil || err.Error() != "normalization version 3 is unavailable" {
-		t.Fatalf("NormalizeV1 accepted version 3: %v", err)
+	if _, err := NormalizeV1(request, 4); err == nil || err.Error() != "normalization version 4 is unavailable" {
+		t.Fatalf("NormalizeV1 accepted version 4: %v", err)
 	}
 }
 
@@ -86,6 +87,14 @@ func TestNormalizeV1RouteFingerprint(t *testing.T) {
 	wantRoute := []byte(`"route":{"id":"Public.Example_~-1","version":"V-0001"}`)
 	if !bytes.Contains(normalized.JSON, wantRoute) || !proto.Equal(normalized.Spec.Components[1].Route, route) {
 		t.Fatalf("normalized route changed: %s", normalized.JSON)
+	}
+	production, err := NormalizeV1(request, Version3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(production.JSON, normalized.JSON) || production.Digest != normalized.Digest ||
+		!maps.Equal(production.ComponentFingerprints, normalized.ComponentFingerprints) {
+		t.Fatal("version 3 changed the bytes or hashes of a version 2 route-bearing declaration")
 	}
 
 	request.Components = []*ioriv1.ComponentSpec{api, web}
@@ -140,10 +149,12 @@ func TestNormalizeV1RouteValidation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			request.Components[1].Route = &ioriv1.ExternalRef{Id: tc.id, Version: tc.version}
-			_, err := NormalizeV1(request, Version2)
-			var violation *Violation
-			if !errors.As(err, &violation) || violation.Field != tc.field || violation.Reason != tc.reason {
-				t.Fatalf("got %v, want %s at %s", err, tc.reason, tc.field)
+			for _, version := range []int64{Version2, Version3} {
+				_, err := NormalizeV1(request, version)
+				var violation *Violation
+				if !errors.As(err, &violation) || violation.Field != tc.field || violation.Reason != tc.reason {
+					t.Fatalf("rule version %d got %v, want %s at %s", version, err, tc.reason, tc.field)
+				}
 			}
 		})
 	}

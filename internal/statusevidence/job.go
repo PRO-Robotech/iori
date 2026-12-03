@@ -147,5 +147,8 @@ func (e *evaluator) verifyJob(ctx context.Context, item work, key string, claim 
 		component.fingerprint != record.RunDefinitionDigest || component.imageDigest != record.ImageDigest {
 		return nil, invalid(field, "job key, definition and image must match its original saved declaration")
 	}
+	if record.State == "succeeded" && !validBindings(component.spec.GetBindings(), record.Bindings) {
+		return nil, invalid(field, "effect owner did not confirm the original job binding versions")
+	}
 	return record, nil
 }

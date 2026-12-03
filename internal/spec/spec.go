@@ -28,11 +28,14 @@ const Version1 int64 = 1
 // Version2 adds exact web route references to the version 1 wire schema.
 const Version2 int64 = 2
 
+// Version3 adds workers, jobs, and env bindings to the version 1 wire schema.
+const Version3 int64 = 3
+
 var (
-	namePattern     = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
-	imagePattern    = regexp.MustCompile(`^[a-z0-9][a-z0-9.:-]*/[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}$`)
-	probePattern    = regexp.MustCompile(`^/[A-Za-z0-9._~/-]*$`)
-	routeRefPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
+	namePattern   = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+	imagePattern  = regexp.MustCompile(`^[a-z0-9][a-z0-9.:-]*/[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}$`)
+	probePattern  = regexp.MustCompile(`^/[A-Za-z0-9._~/-]*$`)
+	opaquePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
 )
 
 type Violation struct {
@@ -60,10 +63,12 @@ func NormalizeDL01(request *ioriv1.ApplicationSpec, version int64) (Normalized, 
 
 // NormalizeV1 normalizes the version 1 wire schema with the requested rules.
 func NormalizeV1(request *ioriv1.ApplicationSpec, version int64) (Normalized, error) {
-	if version == Version2 {
+	switch version {
+	case Version1, Version2, Version3:
 		return normalize(request, version)
+	default:
+		return Normalized{}, fmt.Errorf("normalization version %d is unavailable", version)
 	}
-	return NormalizeDL01(request, version)
 }
 
 func normalize(request *ioriv1.ApplicationSpec, version int64) (Normalized, error) {
@@ -85,7 +90,7 @@ func normalize(request *ioriv1.ApplicationSpec, version int64) (Normalized, erro
 			return Normalized{}, invalid(field+"/componentId", "use a unique component ID")
 		}
 		seen[c.ComponentId] = struct{}{}
-		if err := normalizeWeb(c, field, version, seenRoutes); err != nil {
+		if err := normalizeComponent(c, field, version, seenRoutes); err != nil {
 			return Normalized{}, err
 		}
 	}
@@ -95,40 +100,23 @@ func normalize(request *ioriv1.ApplicationSpec, version int64) (Normalized, erro
 	return encode(normalized)
 }
 
-func normalizeWeb(c *ioriv1.ComponentSpec, field string, version int64, seenRoutes map[string]struct{}) error {
+func normalizeComponent(c *ioriv1.ComponentSpec, field string, version int64, seenRoutes map[string]struct{}) error {
 	switch c.Kind {
 	case "web":
 	case "worker", "job":
-		return unsupported(field + "/kind")
+		if version != Version3 {
+			return unsupported(field + "/kind")
+		}
 	default:
 		return invalid(field+"/kind", "use a supported component kind")
 	}
 	if _, err := ParseImage(c.Image); err != nil {
 		return invalid(field+"/image", "use registry/repository@sha256:<digest>")
 	}
-	if route := c.Route; route != nil {
-		if version == Version1 {
-			return unsupported(field + "/route")
-		}
-		if !routeRefPattern.MatchString(route.Id) {
-			return invalid(field+"/route/id", "use a valid route ID")
-		}
-		if !routeRefPattern.MatchString(route.Version) {
-			return invalid(field+"/route/version", "use a valid route version")
-		}
-		if _, found := seenRoutes[route.Id]; found {
-			return &Violation{
-				Field:       field + "/route/id",
-				Reason:      "DUPLICATE",
-				Description: "assign the route ID to only one component",
-			}
-		}
-		seenRoutes[route.Id] = struct{}{}
+	if err := normalizeReferences(c, field, version, seenRoutes); err != nil {
+		return err
 	}
-	if len(c.Bindings) != 0 {
-		return unsupported(field + "/bindings/0")
-	}
-	if c.RunKey != nil {
+	if c.Kind != "job" && c.RunKey != nil {
 		return invalid(field+"/runKey", "runKey is reserved for job components")
 	}
 	if err := validateValues(c.Command, field+"/command", false); err != nil {
@@ -137,26 +125,103 @@ func normalizeWeb(c *ioriv1.ComponentSpec, field string, version int64, seenRout
 	if err := validateValues(c.Args, field+"/args", true); err != nil {
 		return err
 	}
+	if c.Kind == "job" {
+		return validateJob(c, field)
+	}
+	return normalizeReplicatedComponent(c, field)
+}
+
+func normalizeReferences(c *ioriv1.ComponentSpec, field string, version int64, seenRoutes map[string]struct{}) error {
+	if c.Route != nil {
+		if version == Version1 {
+			return unsupported(field + "/route")
+		}
+		if c.Kind != "web" {
+			return invalid(field+"/route", "route is reserved for web components")
+		}
+		if err := validateRoute(c.Route, field+"/route", seenRoutes); err != nil {
+			return err
+		}
+	}
+	if len(c.Bindings) == 0 {
+		return nil
+	}
+	if version != Version3 {
+		return unsupported(field + "/bindings/0")
+	}
+	return normalizeBindings(c.Bindings, field+"/bindings")
+}
+
+func normalizeReplicatedComponent(c *ioriv1.ComponentSpec, field string) error {
 	if c.Replicas == nil {
 		c.Replicas = proto.Int32(1)
 	}
 	if c.GetReplicas() < 1 || c.GetReplicas() > 50 {
 		return invalid(field+"/replicas", "use a value between 1 and 50")
 	}
+	if c.Kind == "worker" {
+		return normalizeWorker(c, field)
+	}
 	port := c.GetContainerPort()
 	if port < 1 || port > 65535 {
 		return invalid(field+"/containerPort", "use a port between 1 and 65535")
 	}
-	return normalizeProbe(c.ReadinessProbe, port, field+"/readinessProbe")
+	if c.ReadinessProbe == nil {
+		return invalid(field+"/readinessProbe", "provide an HTTP readiness probe")
+	}
+	if c.ReadinessProbe.Port != port {
+		return invalid(field+"/readinessProbe/port", "match the container port")
+	}
+	return normalizeProbe(c.ReadinessProbe, field+"/readinessProbe")
 }
 
-func normalizeProbe(probe *ioriv1.Probe, port int32, field string) error {
-	if probe == nil {
-		return invalid(field, "provide an HTTP readiness probe")
+func validateRoute(route *ioriv1.ExternalRef, field string, seen map[string]struct{}) error {
+	if !opaquePattern.MatchString(route.Id) {
+		return invalid(field+"/id", "use a valid route ID")
 	}
-	if probe.Port != port {
-		return invalid(field+"/port", "match the container port")
+	if !opaquePattern.MatchString(route.Version) {
+		return invalid(field+"/version", "use a valid route version")
 	}
+	if _, found := seen[route.Id]; found {
+		return &Violation{
+			Field:       field + "/id",
+			Reason:      "DUPLICATE",
+			Description: "assign the route ID to only one component",
+		}
+	}
+	seen[route.Id] = struct{}{}
+	return nil
+}
+
+func normalizeWorker(c *ioriv1.ComponentSpec, field string) error {
+	if c.ContainerPort != nil {
+		return invalid(field+"/containerPort", "containerPort is reserved for web components")
+	}
+	if c.ReadinessProbe == nil {
+		return nil
+	}
+	if port := c.ReadinessProbe.Port; port < 1 || port > 65535 {
+		return invalid(field+"/readinessProbe/port", "use a port between 1 and 65535")
+	}
+	return normalizeProbe(c.ReadinessProbe, field+"/readinessProbe")
+}
+
+func validateJob(c *ioriv1.ComponentSpec, field string) error {
+	switch {
+	case !opaquePattern.MatchString(c.GetRunKey()):
+		return invalid(field+"/runKey", "provide a valid run key")
+	case c.Replicas != nil:
+		return invalid(field+"/replicas", "replicas are reserved for web and worker components")
+	case c.ContainerPort != nil:
+		return invalid(field+"/containerPort", "containerPort is reserved for web components")
+	case c.ReadinessProbe != nil:
+		return invalid(field+"/readinessProbe", "readinessProbe is reserved for web and worker components")
+	default:
+		return nil
+	}
+}
+
+func normalizeProbe(probe *ioriv1.Probe, field string) error {
 	if len(probe.Path) > 256 || !probePattern.MatchString(probe.Path) {
 		return invalid(field+"/path", "use an absolute HTTP path of at most 256 characters")
 	}

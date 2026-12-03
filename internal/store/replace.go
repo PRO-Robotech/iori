@@ -14,6 +14,16 @@ import (
 
 var ErrRouteRetirementLimit = errors.New("environment route retirement limit reached")
 
+// RunKeyConflictError identifies the Job component whose key is retired or
+// already bound to a different definition.
+type RunKeyConflictError struct {
+	ComponentID string
+}
+
+func (*RunKeyConflictError) Error() string { return "job run key conflict" }
+
+const jobRunRulesVersion = 3
+
 type ReplaceRequest struct {
 	Address                                                       Address
 	ExpectedPlatforms                                             []string
@@ -90,6 +100,20 @@ func save(ctx context.Context, tx pgx.Tx, request ReplaceRequest, current *Snaps
 	if decision.Snapshot == nil || decision.RuleVersion <= 0 || decision.Snapshot.NormalizationVersion <= 0 {
 		return nil, errors.New("new receipt requires a normalized declaration and comparison version")
 	}
+	if decision.RuleVersion >= jobRunRulesVersion || decision.Snapshot.NormalizationVersion >= jobRunRulesVersion {
+		// readCurrent has already pinned the head relation for this transaction.
+		// Retain the migration requirement until this declaration or receipt commits.
+		const query = `SELECT EXISTS (SELECT FROM pg_catalog.pg_trigger
+			WHERE tgrelid = 'iori.spec_heads'::pg_catalog.regclass
+				AND tgname = 'track_job_runs' AND tgenabled IN ('O', 'A'))`
+		var installed bool
+		if err := tx.QueryRow(ctx, query).Scan(&installed); err != nil {
+			return nil, fmt.Errorf("check job run migration: %w", err)
+		}
+		if !installed {
+			return nil, errors.New("job run migration is required")
+		}
+	}
 
 	committedAt, err := databaseCommitTime(ctx, tx)
 	if err != nil {
@@ -134,8 +158,13 @@ func saveRevision(ctx context.Context, tx pgx.Tx, address Address, base, revisio
 	tag, err := tx.Exec(ctx, advance, append(address.args(), revision, base)...)
 	if err != nil {
 		var dbErr *pgconn.PgError
-		if errors.As(err, &dbErr) && dbErr.Code == "23514" && dbErr.ConstraintName == "route_retirement_limit" {
-			return ErrRouteRetirementLimit
+		if errors.As(err, &dbErr) && dbErr.Code == "23514" {
+			switch dbErr.ConstraintName {
+			case "route_retirement_limit":
+				return ErrRouteRetirementLimit
+			case "job_run_key_conflict":
+				return &RunKeyConflictError{ComponentID: dbErr.Detail}
+			}
 		}
 		return fmt.Errorf("advance declaration pointer: %w", err)
 	}
