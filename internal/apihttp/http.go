@@ -42,6 +42,7 @@ var (
 	envAssignmentPath = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/controllerAssignment$`)
 	envStatusPath     = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/status$`)
 	appPath           = regexp.MustCompile(`^/iori/v1/applications/[^/:]+(?::(confirmRegistration))?$`)
+	vaultItemPath     = regexp.MustCompile(`^/iori/v1/(secrets|configs)/[^/:]+(?::(readValue))?$`)
 	opPath            = regexp.MustCompile(`^/operations/[^/:]+(?::(cancel))?$`)
 )
 
@@ -67,11 +68,20 @@ func New(svc *service.Service, authority access.Authority, ceremonyAvailable boo
 			return nil, err
 		}
 	}
+	secrets, configs := svc.Secrets(), svc.Configs()
+	if secrets != nil && configs != nil {
+		if err := ioriv1.RegisterSecretServiceHandlerServer(context.Background(), mux, secrets); err != nil {
+			return nil, err
+		}
+		if err := ioriv1.RegisterConfigServiceHandlerServer(context.Background(), mux, configs); err != nil {
+			return nil, err
+		}
+	}
 	return &edge{
 		next: mux, authority: authority, ceremonyAvailable: ceremonyAvailable,
 		reservationsEnabled: applications != nil, confirmationEnabled: svc.ConfirmationEnabled(), catalogEnabled: svc.CatalogEnabled(),
 		historyEnabled: svc.HistoryEnabled(), auditEnabled: svc.AuditEnabled(), assignmentsEnabled: svc.AssignmentsEnabled(),
-		statusEnabled: svc.StatusEnabled(),
+		statusEnabled: svc.StatusEnabled(), vaultEnabled: secrets != nil && configs != nil,
 	}, nil
 }
 
@@ -86,6 +96,7 @@ type edge struct {
 	auditEnabled        bool
 	assignmentsEnabled  bool
 	statusEnabled       bool
+	vaultEnabled        bool
 }
 
 func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -148,9 +159,9 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var key string
-	if r.Method == http.MethodPost && (r.URL.Path == "/iori/v1/applications" || r.URL.Path == "/iori/v1/environments" ||
+	if (r.Method == http.MethodPost && (r.URL.Path == "/iori/v1/applications" || r.URL.Path == "/iori/v1/environments" ||
 		strings.HasSuffix(r.URL.Path, ":replaceSpec") || strings.HasSuffix(r.URL.Path, ":confirmRegistration") ||
-		strings.HasSuffix(r.URL.Path, ":assignController")) {
+		strings.HasSuffix(r.URL.Path, ":assignController"))) || e.vaultMutation(r.Method, r.URL.Path) {
 		values := r.Header.Values("Idempotency-Key")
 		if len(values) == 1 {
 			key = values[0]
@@ -163,6 +174,11 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *edge) route(method, path string) (protoreflect.MessageDescriptor, bool) {
+	if e.vaultEnabled {
+		if shape, matched := vaultRoute(method, path); matched {
+			return shape, true
+		}
+	}
 	if e.reservationsEnabled && method == http.MethodPost {
 		switch path {
 		case "/iori/v1/applications":
@@ -238,6 +254,18 @@ func (e *edge) validateQuery(r *http.Request) error {
 		return validateRevision(value)
 	}
 	var parent string
+	if e.vaultEnabled && r.Method == http.MethodGet {
+		if vaultCollection(r.URL.Path) {
+			parent = "environmentId"
+		}
+		if match := vaultItemPath.FindStringSubmatch(r.URL.Path); match != nil && match[1] == "configs" && match[2] == "" {
+			value, found := strings.CutPrefix(r.URL.RawQuery, "includeValues=")
+			if !found || (value != "true" && value != "false") {
+				return invalid()
+			}
+			return nil
+		}
+	}
 	if e.catalogEnabled && r.Method == http.MethodGet {
 		switch r.URL.Path {
 		case "/iori/v1/applications":
@@ -265,6 +293,35 @@ func (e *edge) validateQuery(r *http.Request) error {
 		}
 	}
 	return nil
+}
+
+func vaultCollection(path string) bool {
+	return path == "/iori/v1/secrets" || path == "/iori/v1/configs"
+}
+
+func (e *edge) vaultMutation(method, path string) bool {
+	return e.vaultEnabled && ((method == http.MethodPost && vaultCollection(path)) ||
+		(method == http.MethodPatch && vaultItemPath.MatchString(path)))
+}
+
+func vaultRoute(method, path string) (protoreflect.MessageDescriptor, bool) {
+	if vaultCollection(path) {
+		if method == http.MethodPost {
+			return (*ioriv1.CreateVaultItemRequest)(nil).ProtoReflect().Descriptor(), true
+		}
+		return nil, method == http.MethodGet
+	}
+	match := vaultItemPath.FindStringSubmatch(path)
+	if match == nil {
+		return nil, false
+	}
+	if match[2] != "" {
+		return (*ioriv1.ReadSecretValueInput)(nil).ProtoReflect().Descriptor(), match[1] == "secrets" && method == http.MethodPost
+	}
+	if method == http.MethodPatch {
+		return (*ioriv1.UpdateVaultItemInput)(nil).ProtoReflect().Descriptor(), true
+	}
+	return nil, method == http.MethodGet
 }
 
 func validateRevision(value string) error {

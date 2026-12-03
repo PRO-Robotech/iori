@@ -45,7 +45,13 @@ func (j gatewayJSON) Marshal(v any) ([]byte, error) {
 		argsEmpty = hasEmptyArgs(msg.GetSpec())
 	case *ioriv1.RevisionStatus:
 		return marshalRevisionStatus(msg)
-	case *ioriv1.ListApplicationsResponse, *ioriv1.ListEnvironmentsResponse, *ioriv1.ListSpecRevisionsResponse, *ioriv1.ListAuditEventsResponse:
+	case *ioriv1.ListAuditEventsResponse:
+		if len(msg.GetAuditEvents()) > 0 {
+			return protojson.Marshal(msg)
+		}
+		return (protojson.MarshalOptions{EmitDefaultValues: true}).Marshal(msg)
+	case *ioriv1.ListApplicationsResponse, *ioriv1.ListEnvironmentsResponse, *ioriv1.ListSpecRevisionsResponse,
+		*ioriv1.ListSecretsResponse, *ioriv1.ListConfigsResponse:
 		return (protojson.MarshalOptions{EmitDefaultValues: true}).Marshal(v.(proto.Message))
 	}
 	raw, err := j.JSONPb.Marshal(v)

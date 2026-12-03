@@ -98,8 +98,10 @@ func auditEventMessage(event store.AuditEvent, address store.Address) (*ioriv1.A
 	_, subject, _ := strings.Cut(event.SubjectID, ":")
 	action := auditAction(event.RPC)
 	at := timestamppb.New(event.EventAt)
+	read := action == "ReadSecretValue" || action == "ReadConfigValues"
+	validOperation := read && event.OperationID == "" && event.Result == "read" || !read && ids.IsValid(event.OperationID, "ior")
 	if event.Address != address || action == "" || !auditUUID(event.ID) || !auditUUID(event.RequestID) ||
-		!ids.IsValid(event.OperationID, "ior") || !kanameIDPattern.MatchString(subject) ||
+		!validOperation || !kanameIDPattern.MatchString(subject) ||
 		!kanameIDPattern.MatchString(event.ClientID) || at.CheckValid() != nil {
 		return nil, apierror.Dependency()
 	}
@@ -140,6 +142,24 @@ func auditAction(rpc string) string {
 		return "ReportAssignmentBarrier"
 	case store.ReportStatusRPC:
 		return "ReportStatus"
+	case store.VaultRPC("secret", "create"):
+		return "CreateSecret"
+	case store.VaultRPC("secret", "update"):
+		return "UpdateSecret"
+	case store.VaultRPC("secret", "delete"):
+		return "DeleteSecret"
+	case store.VaultRPC("config", "create"):
+		return "CreateConfig"
+	case store.VaultRPC("config", "update"):
+		return "UpdateConfig"
+	case store.VaultRPC("config", "delete"):
+		return "DeleteConfig"
+	case store.VaultRPC("secret", "read"):
+		return "ReadSecretValue"
+	case store.VaultRPC("config", "read"):
+		return "ReadConfigValues"
+	case store.CloseVaultIntentRPC:
+		return "CloseVaultIntent"
 	default:
 		return ""
 	}

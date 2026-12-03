@@ -3532,7 +3532,6 @@ components:
       additionalProperties: false
       required:
       - eventId
-      - operationId
       - requestId
       - eventAt
       - subjectId
@@ -3572,6 +3571,9 @@ components:
           - CreateConfig
           - UpdateConfig
           - DeleteConfig
+          - ReadSecretValue
+          - ReadConfigValues
+          - CloseVaultIntent
         outcome:
           type: string
           enum:
@@ -3588,12 +3590,22 @@ components:
           - created
           - updated
           - deleted
+          - closed
         address:
           $ref: '#/components/schemas/EnvironmentAddress'
         revision:
           $ref: '#/components/schemas/PositiveNumber'
         assignmentGeneration:
           $ref: '#/components/schemas/PositiveNumber'
+      if:
+        properties:
+          action:
+            enum: [ReadSecretValue, ReadConfigValues]
+      then:
+        not:
+          required: [operationId]
+      else:
+        required: [operationId]
     ListAuditEventsResponse:
       type: object
       additionalProperties: false
@@ -4302,9 +4314,7 @@ components:
     VaultItemKey:
       type: string
       pattern: ^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$
-      not:
-        pattern: ^__iori_
-      description: Имя пользовательского ключа. Префикс __iori_ зарезервирован для служебных маркеров.
+      description: Имя пользовательского ключа. Служебные маркеры Vault используют префикс _iori_operation_, недопустимый в имени пользовательского ключа.
     VaultItemValues:
       type: object
       minProperties: 1

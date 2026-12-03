@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 
 	"google.golang.org/grpc/codes"
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apierror"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -55,9 +57,6 @@ func (s *Service) checkBindingReferences(ctx context.Context, actor access.Actor
 	// fields. Use the original order to report the exact input index.
 	for i, component := range input.GetComponents() {
 		for j, binding := range component.GetBindings() {
-			if s.bindings == nil {
-				return apierror.Dependency()
-			}
 			query := BindingQuery{
 				Address: address, RPC: rpc, ComponentID: component.GetComponentId(),
 				Kind: binding.GetKind(), EnvName: binding.GetEnvName(), SourceID: binding.GetRef().GetId(),
@@ -70,6 +69,19 @@ func (s *Service) checkBindingReferences(ctx context.Context, actor access.Actor
 			}
 			if !available {
 				return bindingUnavailable(field)
+			}
+			if s.vault != nil && (query.Kind == "secret" || query.Kind == "config") {
+				available, err := s.checkStoredVaultBinding(ctx, actor, query)
+				if err != nil {
+					return err
+				}
+				if !available {
+					return bindingUnavailable(field)
+				}
+				continue
+			}
+			if s.bindings == nil {
+				return apierror.Dependency()
 			}
 			queries = append(queries, query)
 			fields[query] = field
@@ -100,6 +112,44 @@ func (s *Service) checkBindingReferences(ctx context.Context, actor access.Actor
 		}
 	}
 	return nil
+}
+
+func (s *Service) checkStoredVaultBinding(ctx context.Context, actor access.Actor, query BindingQuery) (bool, error) {
+	version, err := strconv.ParseInt(query.Version, 10, 64)
+	if err != nil || version < 1 || strconv.FormatInt(version, 10) != query.Version {
+		return false, apierror.Dependency()
+	}
+	item, err := s.vault.repo.ReadVaultItem(ctx, query.Address, query.Kind, query.SourceID, version)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, storageError(err)
+	}
+	if item == nil || item.DeletedAt != nil || !slices.Contains(item.Keys, query.Key) {
+		return false, nil
+	}
+	if item.Address != query.Address || item.Kind != query.Kind || item.ID != query.SourceID || item.Version != version {
+		return false, apierror.Dependency()
+	}
+	registration, err := s.vaultRegistration(ctx, *item)
+	if err != nil || registration != VaultRegistered {
+		return false, err
+	}
+	source, err := parseVaultSourceVersion(item.SourceVersion)
+	if err != nil {
+		return false, err
+	}
+	target := vaultTarget(item.Address, item.Kind, item.ID, item.Version)
+	path, err := s.vault.transport.Path(target)
+	if err != nil || path == "" || path != item.Path {
+		return false, apierror.Dependency()
+	}
+	available, err := s.vault.transport.HasKey(ctx, vaultkv.Access{Actor: actor, RPC: query.RPC, RegistrationSourceVersion: source}, target, query.Key)
+	if errors.Is(err, vaultkv.ErrPermissionDenied) || errors.Is(err, vaultkv.ErrNotFound) {
+		return false, nil
+	}
+	return available, vaultOperationError(err)
 }
 
 func (s *Service) authorizeBinding(ctx context.Context, actor access.Actor, query BindingQuery, checked map[string]struct{}) (bool, error) {

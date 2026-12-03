@@ -1,0 +1,291 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package store
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+type vaultFixtureWAL struct {
+	reject atomic.Bool
+}
+
+func (*vaultFixtureWAL) Open(ctx context.Context, primary Primary) (WALApproval, error) {
+	return reservationFixtureWAL{}.Open(ctx, primary)
+}
+
+func (w *vaultFixtureWAL) Confirm(context.Context, WALApproval, WALBoundary) error {
+	if w.reject.Load() {
+		return errors.New("fixture standby did not confirm")
+	}
+	return nil
+}
+
+func TestW3StoreVaultIntent(t *testing.T) {
+	socket := os.Getenv("IORI_DL01_SOCKET")
+	if socket == "" {
+		t.Skip("requires the isolated PostgreSQL fixture (IORI_DL01_SOCKET)")
+	}
+	ctx := t.Context()
+	const adminRole, runtimeRole, database = "iori_dl01_admin", "iori_vault_runtime", "iori_vault_test"
+	cluster := reservationFixturePool(t, socket, adminRole, "postgres")
+	var isolated bool
+	if err := cluster.QueryRow(ctx, `SELECT current_setting('cluster_name') = 'iori-dl01'
+		AND current_setting('server_version_num')::integer BETWEEN 180000 AND 189999
+		AND inet_server_addr() IS NULL AND current_user = 'iori_dl01_admin'`).Scan(&isolated); err != nil || !isolated {
+		t.Fatalf("isolated PostgreSQL 18 fixture required: %v", err)
+	}
+	reservationFixtureExec(t, cluster, `CREATE DATABASE iori_vault_test`)
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := cluster.Exec(cleanup, `DROP DATABASE iori_vault_test`); err != nil {
+			t.Errorf("remove Vault fixture database: %v", err)
+		}
+	})
+	admin := reservationFixturePool(t, socket, adminRole, database)
+	seedDL01ReservationFixture(t, admin)
+	if err := Migrate(ctx, admin); err != nil {
+		t.Fatal(err)
+	}
+	reservationFixtureExec(t, cluster, `CREATE ROLE iori_vault_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION;
+		GRANT iori_runtime TO iori_vault_runtime`)
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := cluster.Exec(cleanup, `DROP ROLE iori_vault_runtime`); err != nil {
+			t.Errorf("remove Vault fixture role: %v", err)
+		}
+	})
+	runtime := reservationFixturePool(t, socket, runtimeRole, database)
+	wal := new(vaultFixtureWAL)
+	repo, err := New(runtime, wal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := Address{"fixture-account", "legacy-project", "legacy-app", "legacy-environment"}
+	actor := Creator{SubjectID: "user:initiator", SubjectKind: "user", ClientID: "client-a"}
+	fingerprint := func(text string) VaultFingerprint {
+		mac := hmac.New(sha256.New, []byte("test-only-hmac-key"))
+		_, _ = mac.Write([]byte(text))
+		return VaultFingerprint{RuleVersion: 1, KeyID: "fixture-hmac", MAC: [32]byte(mac.Sum(nil))}
+	}
+	request := func(action, operation string, version int64) VaultIntentRequest {
+		return VaultIntentRequest{
+			Address: target, Kind: "secret", Action: action, ItemID: "ise-00000000000000001",
+			OperationID: operation, Nonce: "nonce-" + operation, RequestID: "request-" + operation,
+			ExpectedVersion: version, Actor: actor, Key: "key-" + operation,
+			Keys: []string{"password"}, Fingerprint: fingerprint(operation),
+			Path: func(itemID string, version int64, operationID string) (string, error) {
+				return fmt.Sprintf("test/%s/%d/%s", itemID, version, operationID), nil
+			},
+		}
+	}
+	reserve := func(input VaultIntentRequest) *VaultIntent {
+		t.Helper()
+		intent, err := repo.ReserveVaultIntent(ctx, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return intent
+	}
+	commit := func(intent *VaultIntent) *VaultIntent {
+		t.Helper()
+		result, err := repo.CommitVaultIntent(ctx, *intent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+
+	create := request("create", "vault-op-create", 0)
+	create.Name = "db-password"
+	wal.reject.Store(true)
+	if intent, err := repo.ReserveVaultIntent(ctx, create); intent != nil || !errors.Is(err, ErrWALUnavailable) {
+		t.Fatalf("unconfirmed reservation became usable: %v", err)
+	}
+	wal.reject.Store(false)
+	retry := create
+	retry.OperationID, retry.ItemID, retry.Nonce = "retry-op", "ise-00000000000000002", "retry-nonce"
+	pending := reserve(retry)
+	if pending.ID != create.OperationID || pending.ItemID != create.ItemID || pending.Nonce != create.Nonce || pending.State != "PENDING" {
+		t.Fatal("retry lost reservation identity")
+	}
+	if item, err := repo.ReadVaultItem(ctx, target, "secret", create.ItemID, 0); item != nil || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("pending create was readable: %v", err)
+	}
+	competing := retry
+	competing.Actor.ClientID = "client-b"
+	if other, err := repo.ReserveVaultIntent(ctx, competing); other != nil || !errors.Is(err, ErrNameConflict) {
+		t.Fatalf("other client's key unexpectedly shared a reservation: %v", err)
+	}
+	changed := retry
+	changed.Fingerprint = fingerprint("changed-original-input")
+	if other, err := repo.ReserveVaultIntent(ctx, changed); other != nil || !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("different input reused an intent: %v", err)
+	}
+	rotated := retry
+	rotated.Fingerprint.KeyID = "new-key"
+	rotated.Fingerprint.RuleVersion = 2
+	rotated.MatchFingerprint = func(version int64, keyID string) ([32]byte, error) {
+		if version != create.Fingerprint.RuleVersion || keyID != create.Fingerprint.KeyID {
+			return [32]byte{}, errors.New("unexpected retained Vault rule or key")
+		}
+		return create.Fingerprint.MAC, nil
+	}
+	if replay := reserve(rotated); replay.ID != pending.ID || replay.ReservedNow {
+		t.Fatal("key rotation changed the pending intent")
+	}
+	otherActor := *pending
+	otherActor.Actor.ClientID = "client-b"
+	if other, err := repo.CommitVaultIntent(ctx, otherActor); other != nil || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("another client could publish the reservation: %v", err)
+	}
+	// Exercise a publication second distinct from the durable registration source.
+	reservationFixtureExec(t, admin, `SELECT pg_sleep(1)`)
+	wal.reject.Store(true)
+	if other, err := repo.CommitVaultIntent(ctx, *pending); other != nil || !errors.Is(err, ErrWALUnavailable) {
+		t.Fatalf("unconfirmed commit returned a receipt: %v", err)
+	}
+	wal.reject.Store(false)
+
+	created := commit(pending)
+	if created.Item == nil || created.Item.Version != 1 || created.Item.SourceVersion != pending.SourceVersion {
+		t.Fatal("create did not persist first version")
+	}
+	if created.Item.CreatedAt.Format(time.RFC3339) != pending.SourceVersion ||
+		!created.CommittedAt.After(created.Item.CreatedAt) || !created.Item.UpdatedAt.Equal(created.CommittedAt) {
+		t.Fatal("create receipt did not preserve the reservation time and the distinct publication time")
+	}
+
+	update := reserve(request("update", "vault-op-update", 1))
+	abort := errors.New("roll back unpublished fixture version")
+	err = repo.protected(ctx, target, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
+		const insert = `INSERT INTO iori.vault_versions (account_id, project_id, application_id, environment_id,
+			kind, item_id, version, operation_id, path, keys, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())`
+		if _, err := tx.Exec(ctx, insert, append(target.args(), update.Kind, update.ItemID, update.Version, update.ID, update.Path, update.Keys)...); err != nil {
+			return false, err
+		}
+		item, err := readVaultVersion(ctx, tx, target, update.Kind, update.ItemID, update.Version, false)
+		if item != nil || !errors.Is(err, ErrNotFound) {
+			return false, fmt.Errorf("unpublished version became readable: %v", err)
+		}
+		return false, abort
+	})
+	if !errors.Is(err, abort) {
+		t.Fatal(err)
+	}
+	contender := request("update", "vault-op-contender", 1)
+	if got, err := repo.ReserveVaultIntent(ctx, contender); got != nil || !errors.Is(err, ErrVaultIntentPending) {
+		t.Fatalf("second update reserved the same object: %v", err)
+	}
+	closeRequest := VaultCloseRequest{
+		Address: target, IntentID: update.ID, OperationID: "vault-op-close", RequestID: "request-close",
+		Actor: Creator{SubjectID: "user:operator", SubjectKind: "user", ClientID: "admin-client"},
+		Key:   "close-key", Reason: "incident_stop", TicketID: "incident-123", Fingerprint: fingerprint("close"),
+	}
+	closed, err := repo.CloseVaultIntent(ctx, closeRequest)
+	if err != nil || closed == nil || closed.Intent.State != "CLOSED" {
+		t.Fatalf("close active update: %v", err)
+	}
+	repeatedClose := closeRequest
+	repeatedClose.OperationID = "another-close"
+	replayClose, err := repo.CloseVaultIntent(ctx, repeatedClose)
+	if err != nil || replayClose == nil || replayClose.ID != closed.ID || replayClose.AuditID != closed.AuditID {
+		t.Fatalf("close did not replay its original receipt: %v", err)
+	}
+	if got, err := repo.ReserveVaultIntent(ctx, request("update", "vault-op-update", 1)); got != nil || !errors.Is(err, ErrVaultIntentTerminal) {
+		t.Fatalf("closed original key was released: %v", err)
+	}
+
+	if got, err := repo.CommitVaultIntent(ctx, *update); got != nil || !errors.Is(err, ErrVaultIntentTerminal) {
+		t.Fatalf("late publication accepted: %v", err)
+	}
+	if next := reserve(contender); next.Version != update.Version+1 || commit(next).Item.Version != 3 {
+		t.Fatal("closed version was reused")
+	}
+	if old, err := repo.ReadVaultItem(ctx, target, "secret", create.ItemID, 1); err != nil || old.Path != created.Item.Path {
+		t.Fatalf("previous published version no longer resolves: %v", err)
+	}
+	receipt, err := repo.ReadVaultReceipt(ctx, target, created.ID)
+	if err != nil || receipt == nil || receipt.Item == nil || receipt.Item.Version != 1 || receipt.AuditID == "" {
+		t.Fatalf("receipt did not preserve original metadata: %v", err)
+	}
+	scope, err := repo.LocateReceipt(ctx, created.ID)
+	if err != nil || scope == nil || scope.VaultKind != "secret" || scope.VaultItemID != created.ItemID ||
+		scope.ClientID != actor.ClientID || scope.RPC != VaultRPC("secret", "create") {
+		t.Fatalf("operation locator lost Vault authorization scope: %v", err)
+	}
+	readAudit := VaultReadAudit{Address: target, Actor: actor, Kind: "secret", ItemID: created.ItemID, Version: 1, RequestID: "value-read"}
+	if err := repo.AuditVaultRead(ctx, readAudit); err != nil {
+		t.Fatal(err)
+	}
+	events, err := repo.ListAuditEvents(ctx, target, nil, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rpcCounts := map[string]int{}
+	for _, event := range events {
+		rpcCounts[event.RPC]++
+	}
+	for _, rpc := range []string{ReplaceSpecRPC, VaultRPC("secret", "create"), VaultRPC("secret", "update"), CloseVaultIntentRPC, VaultRPC("secret", "read")} {
+		if rpcCounts[rpc] != 1 {
+			t.Fatalf("unexpected audit count for %s: %d", rpc, rpcCounts[rpc])
+		}
+	}
+
+	anotherCreate := request("create", "vault-op-create-second-item", 0)
+	anotherCreate.ItemID, anotherCreate.Name = "ise-00000000000000003", "backup-password"
+	another := commit(reserve(anotherCreate))
+	anotherUpdate := request("update", "vault-op-update-second-item", 1)
+	anotherUpdate.ItemID, anotherUpdate.Key = another.ItemID, contender.Key
+	anotherPending := reserve(anotherUpdate)
+	if anotherPending.ID != anotherUpdate.OperationID || anotherPending.Version != 2 ||
+		anotherPending.State != VaultIntentPending || !anotherPending.ReservedNow {
+		t.Fatal("same key on another item failed to reserve its own update")
+	}
+	if original := reserve(contender); original.ID != contender.OperationID || original.ItemID != create.ItemID ||
+		original.State != VaultIntentCommitted || original.ReservedNow {
+		t.Fatal("another item's same key changed the original update receipt")
+	}
+	commit(anotherPending)
+	anotherUpdate.OperationID = "retry-second-update"
+	if original := reserve(anotherUpdate); original.ID != anotherPending.ID || original.ItemID != another.ItemID ||
+		original.State != VaultIntentCommitted || original.ReservedNow {
+		t.Fatal("same key on the second item did not replay its own receipt")
+	}
+
+	remove := request("delete", "vault-op-delete", 3)
+	deletion := reserve(remove)
+	if got, err := repo.ReserveVaultIntent(ctx, request("update", "vault-op-blocked", 3)); got != nil || !errors.Is(err, ErrVaultIntentPending) {
+		t.Fatalf("Delete did not occupy the common write slot: %v", err)
+	}
+	removed := commit(deletion)
+	if removed.Item == nil || removed.Item.DeletedAt == nil || removed.Item.Version != 3 {
+		t.Fatal("Delete did not publish its tombstone")
+	}
+	if old, err := repo.ReadVaultItem(ctx, target, "secret", create.ItemID, 1); old != nil || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("retired historical version remained readable: %v", err)
+	}
+	if err := repo.AuditVaultRead(ctx, readAudit); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("retired values could still be audited for disclosure: %v", err)
+	}
+	exact := reserve(remove)
+	if exact.AuditID != removed.AuditID || exact.Item == nil || exact.Item.DeletedAt == nil {
+		t.Fatal("Delete replay lost its original receipt")
+	}
+	assertReservationSQLState(t, Rollback(ctx, admin), "0A000")
+
+}

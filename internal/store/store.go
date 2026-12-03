@@ -80,6 +80,7 @@ type ReceiptScope struct {
 	ID, SubjectID, SubjectKind, ClientID, RPC, Audience string
 	OwnerAccountID                                      string
 	Address                                             Address
+	VaultItemID, VaultKind                              string
 }
 
 type Store struct {
@@ -258,7 +259,7 @@ func (s *Store) LocateReceipt(ctx context.Context, operationID string) (*Receipt
 		&scope.ClientID, &scope.RPC, &scope.Audience, &scope.Address.AccountID, &scope.Address.ProjectID,
 		&scope.Address.ApplicationID, &scope.Address.EnvironmentID, &scope.OwnerAccountID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
+		return s.locateVaultReceipt(ctx, operationID)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("locate operation: %w", err)

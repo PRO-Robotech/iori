@@ -73,6 +73,9 @@ func readObject(decoder *json.Decoder, shape protoreflect.MessageDescriptor, pat
 }
 
 func readField(decoder *json.Decoder, field protoreflect.FieldDescriptor, path string, depth int) error {
+	if field.IsMap() {
+		return readMap(decoder, field, path, depth)
+	}
 	if !field.IsList() {
 		return readValue(decoder, field, path, depth)
 	}
@@ -89,6 +92,37 @@ func readField(decoder *json.Decoder, field protoreflect.FieldDescriptor, path s
 	}
 	if token, err := decoder.Token(); err != nil || token != json.Delim(']') {
 		return BadBody(path, "FORMAT", "invalid JSON array")
+	}
+	return nil
+}
+
+func readMap(decoder *json.Decoder, field protoreflect.FieldDescriptor, path string, depth int) error {
+	if field.MapKey().Kind() != protoreflect.StringKind {
+		return fmt.Errorf("unsupported request map key type for %s", field.FullName())
+	}
+	if depth > 32 {
+		return BadBody(path, "LIMIT", "JSON nesting exceeds 32 levels")
+	}
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return BadBody(path, "FORMAT", "expected a JSON object")
+	}
+	seen := make(map[string]struct{})
+	for decoder.More() {
+		token, err := decoder.Token()
+		name, ok := token.(string)
+		if err != nil || !ok {
+			return BadBody(path, "FORMAT", "invalid JSON map key")
+		}
+		if _, duplicate := seen[name]; duplicate {
+			return BadBody(path, "DUPLICATE", "duplicate JSON map key")
+		}
+		seen[name] = struct{}{}
+		if err := readValue(decoder, field.MapValue(), path, depth+1); err != nil {
+			return err
+		}
+	}
+	if token, err := decoder.Token(); err != nil || token != json.Delim('}') {
+		return BadBody(path, "FORMAT", "invalid JSON object")
 	}
 	return nil
 }

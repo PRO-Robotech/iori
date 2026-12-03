@@ -41,6 +41,9 @@ var statusObservationSQL string
 //go:embed migrations/20261128090000_job_runs.sql
 var jobRunsSQL string
 
+//go:embed migrations/20261128100000_vault_intents.sql
+var vaultIntentsSQL string
+
 const migrationLock int64 = 0x694f52494d494752
 
 type migration struct {
@@ -58,6 +61,7 @@ var migrations = []migration{
 	{20261128070000, routeRetirementSQL},
 	{20261128080000, statusObservationSQL},
 	{20261128090000, jobRunsSQL},
+	{20261128100000, vaultIntentsSQL},
 }
 
 // Migrate applies pending embedded schema migrations using an administrative connection.

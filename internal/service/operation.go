@@ -33,22 +33,18 @@ func (c *Controller) Operations() *Operations {
 }
 
 func (o *Operations) Get(ctx context.Context, request *operation.GetOperationRequest) (*operation.Operation, error) {
-	receipt, err := o.receipt(ctx, request.GetOperationId())
-	if err != nil {
-		return nil, err
-	}
-	return operationMessage(receipt)
+	return o.get(ctx, request.GetOperationId())
 }
 
 func (o *Operations) Cancel(ctx context.Context, request *operation.CancelOperationRequest) (*operation.Operation, error) {
-	if _, err := o.receipt(ctx, request.GetOperationId()); err != nil {
+	if _, err := o.get(ctx, request.GetOperationId()); err != nil {
 		return nil, err
 	}
 	return nil, apierror.Detail(codes.FailedPrecondition, "OPERATION_TERMINAL",
 		"operation is already complete", "reread_target", false)
 }
 
-func (o *Operations) receipt(ctx context.Context, id string) (*store.Receipt, error) {
+func (o *Operations) get(ctx context.Context, id string) (*operation.Operation, error) {
 	var caller attempt
 	var subject string
 	var err error
@@ -73,7 +69,14 @@ func (o *Operations) receipt(ctx context.Context, id string) (*store.Receipt, er
 		return nil, apierror.NotFound()
 	}
 	if o.private {
-		return o.privateReceipt(ctx, caller, subject, scope)
+		receipt, err := o.privateReceipt(ctx, caller, subject, scope)
+		if err != nil {
+			return nil, err
+		}
+		return operationMessage(receipt)
+	}
+	if scope.VaultKind != "" {
+		return o.deployment.getVaultOperation(ctx, caller, scope)
 	}
 	if err := o.authorizeReceipt(ctx, caller, scope); err != nil {
 		return nil, err
@@ -86,7 +89,7 @@ func (o *Operations) receipt(ctx context.Context, id string) (*store.Receipt, er
 		receipt.RPC != scope.RPC || receipt.OwnerAccountID != scope.OwnerAccountID {
 		return nil, apierror.NotFound()
 	}
-	return receipt, nil
+	return operationMessage(receipt)
 }
 
 func (o *Operations) privateReceipt(ctx context.Context, caller attempt, subject string, scope *store.ReceiptScope) (*store.Receipt, error) {

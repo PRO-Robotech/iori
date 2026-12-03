@@ -82,12 +82,13 @@ func TestW3StoreJobRuns(t *testing.T) {
 			return err
 		}
 		defer func() { _ = tx.Rollback(t.Context()) }()
-		m := migration{20261128090000, jobRunsSQL}
-		if err := m.run(ctx, tx, true); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `DELETE FROM iori.schema_migrations WHERE version = $1`, m.version); err != nil {
-			return err
+		for _, m := range []migration{{20261128100000, vaultIntentsSQL}, {20261128090000, jobRunsSQL}} {
+			if err := m.run(ctx, tx, true); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `DELETE FROM iori.schema_migrations WHERE version = $1`, m.version); err != nil {
+				return err
+			}
 		}
 		return tx.Commit(ctx)
 	}

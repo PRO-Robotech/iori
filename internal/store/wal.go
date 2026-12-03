@@ -97,8 +97,10 @@ func (s *Store) protected(ctx context.Context, address Address, isolation pgx.Tx
 	}
 
 	const scope = `SELECT pg_catalog.set_config('iori.account_id', $1, true),
-		pg_catalog.set_config('iori.project_id', $2, true)`
-	if _, err := tx.Exec(ctx, scope, address.AccountID, address.ProjectID); err != nil {
+		pg_catalog.set_config('iori.project_id', $2, true),
+		pg_catalog.set_config('iori.application_id', $3, true),
+		pg_catalog.set_config('iori.environment_id', $4, true)`
+	if _, err := tx.Exec(ctx, scope, address.args()...); err != nil {
 		return fmt.Errorf("scope PostgreSQL transaction: %w", err)
 	}
 	if access == pgx.ReadWrite {

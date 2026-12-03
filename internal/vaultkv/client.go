@@ -1,0 +1,349 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package vaultkv
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/vaultinput"
+)
+
+const (
+	maxOperationTime = 3 * time.Second
+	maxRequestBytes  = 4 << 20
+	maxResponseBytes = maxRequestBytes + (64 << 10)
+	maxLoginBytes    = 16 << 10
+	maxErrorBytes    = 8 << 10
+	markerValue      = "1"
+)
+
+// Config names the authoritative Vault HTTPS origin for the installed profile.
+// The origin must serve reads from the primary, including when standby nodes
+// are present. Mounts and a nonempty namespace are relative Vault paths.
+type Config struct {
+	Origin    string
+	JWTMount  string
+	KVMount   string
+	Namespace string
+	RootCAs   *x509.CertPool
+	Timeout   time.Duration
+}
+
+type Client struct {
+	origin    url.URL
+	jwtMount  string
+	kvMount   string
+	namespace string
+	timeout   time.Duration
+	issuer    GrantIssuer
+	http      *http.Client
+}
+
+var (
+	dnsLabel     = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
+	mountSegment = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	roleDigest   = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	tokenFormat  = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+)
+
+func New(cfg Config, issuer GrantIssuer) (*Client, error) {
+	origin, err := url.Parse(cfg.Origin)
+	if err != nil || !validOrigin(origin) || strings.Contains(cfg.Origin, "#") {
+		return nil, errors.New("Vault requires a valid HTTPS origin")
+	}
+	if !validMount(cfg.JWTMount) || !validMount(cfg.KVMount) || cfg.KVMount == "auth" ||
+		strings.HasPrefix(cfg.KVMount, "auth/") || cfg.KVMount == "sys" || strings.HasPrefix(cfg.KVMount, "sys/") ||
+		(cfg.Namespace != "" && !validMount(cfg.Namespace)) {
+		return nil, errors.New("Vault requires valid relative mount and namespace paths")
+	}
+	if issuer == nil || cfg.Timeout <= 0 {
+		return nil, errors.New("Vault requires a request grant issuer and positive timeout")
+	}
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	if cfg.RootCAs != nil {
+		tlsConfig.RootCAs = cfg.RootCAs.Clone()
+	}
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	timeout := min(cfg.Timeout, maxOperationTime)
+	client := &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			DialContext:            (&net.Dialer{Timeout: timeout}).DialContext,
+			TLSClientConfig:        tlsConfig,
+			TLSHandshakeTimeout:    timeout,
+			ResponseHeaderTimeout:  timeout,
+			MaxResponseHeaderBytes: 64 << 10,
+			// Each request uses a new HTTP/1 connection, removing transparent
+			// retries on reused connections and TLS/HTTP2 retries of one-use tokens.
+			DisableKeepAlives:  true,
+			DisableCompression: true,
+			Protocols:          protocols,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return &Client{
+		origin: *origin, jwtMount: cfg.JWTMount, kvMount: cfg.KVMount, namespace: cfg.Namespace,
+		timeout: timeout, issuer: issuer, http: client,
+	}, nil
+}
+
+func validOrigin(origin *url.URL) bool {
+	if origin.Scheme != "https" || origin.Hostname() == "" || origin.User != nil ||
+		(origin.Path != "" && origin.Path != "/") || origin.RawPath != "" ||
+		origin.RawQuery != "" || origin.ForceQuery || origin.Fragment != "" || origin.Opaque != "" ||
+		strings.HasSuffix(origin.Host, ":") {
+		return false
+	}
+	if port := origin.Port(); port != "" {
+		number, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || number == 0 {
+			return false
+		}
+	}
+	host := origin.Hostname()
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.Zone() == "" && (strings.HasPrefix(origin.Host, "[") == ip.Is6())
+	}
+	if len(host) > 253 || strings.HasPrefix(origin.Host, "[") {
+		return false
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if !dnsLabel.MatchString(label) {
+			return false
+		}
+	}
+	return true
+}
+
+func validMount(value string) bool {
+	if len(value) > 255 {
+		return false
+	}
+	for segment := range strings.SplitSeq(value, "/") {
+		if !mountSegment.MatchString(segment) || strings.HasSuffix(segment, ".") {
+			return false
+		}
+	}
+	return true
+}
+
+// Write creates physical version 1 using CAS=0. A retire target accepts only
+// the marker and any other target accepts the submitted complete value map.
+func (c *Client) Write(ctx context.Context, actor Access, target Target, nonce string, values map[string]string) error {
+	marker, err := MarkerName(nonce)
+	if err != nil {
+		return err
+	}
+	if (target.RetireOperationID == "") != (len(values) > 0) || len(values) > maxRequestBytes/8 {
+		return ErrInvalid
+	}
+	doc := make(map[string]string, len(values)+1)
+	total := len(marker) + len(markerValue)
+	for key, value := range values {
+		if !vaultinput.ValidKey(key) || !utf8.ValidString(value) {
+			return ErrInvalid
+		}
+		total += len(key) + len(value)
+		if total > maxRequestBytes {
+			return ErrInvalid
+		}
+		doc[key] = value
+	}
+	doc[marker] = markerValue
+	var payload struct {
+		Options struct {
+			CAS int `json:"cas"`
+		} `json:"options"`
+		Data map[string]string `json:"data"`
+	}
+	payload.Data = doc
+	body, err := json.Marshal(payload)
+	if err != nil || len(body) > maxRequestBytes {
+		return ErrInvalid
+	}
+	reply, err := c.execute(ctx, actor, target, PurposeWrite, markerDigest(marker), body)
+	if err != nil {
+		return err
+	}
+	if !validMetadata(reply["data"]) {
+		return ErrUnavailable
+	}
+	return nil
+}
+
+// Confirm verifies the exact marker and keys of an unresolved mutation through
+// subkeys. ErrNotFound only describes the observation made by this attempt.
+func (c *Client) Confirm(ctx context.Context, actor Access, target Target, nonce string, expectedKeys []string) error {
+	marker, err := MarkerName(nonce)
+	if err != nil {
+		return err
+	}
+	if (target.RetireOperationID == "") != (len(expectedKeys) > 0) || len(expectedKeys) > maxRequestBytes/8 {
+		return ErrInvalid
+	}
+	expected := make(map[string]struct{}, len(expectedKeys))
+	for _, key := range expectedKeys {
+		if _, found := expected[key]; found || !vaultinput.ValidKey(key) {
+			return ErrInvalid
+		}
+		expected[key] = struct{}{}
+	}
+	reply, err := c.execute(ctx, actor, target, PurposeRecover, markerDigest(marker), nil)
+	if err != nil {
+		return err
+	}
+	keys, actualMarker, err := readSubkeys(reply)
+	if err != nil {
+		return err
+	}
+	if actualMarker != marker || len(keys) != len(expected) {
+		return ErrMarkerMismatch
+	}
+	for key := range expected {
+		if _, found := keys[key]; !found {
+			return ErrMarkerMismatch
+		}
+	}
+	return nil
+}
+
+// HasKey tests a published version's field using only the subkeys route.
+func (c *Client) HasKey(ctx context.Context, actor Access, target Target, key string) (bool, error) {
+	if !vaultinput.ValidKey(key) {
+		return false, ErrInvalid
+	}
+	reply, err := c.execute(ctx, actor, target, PurposeReference, "", nil)
+	if err != nil {
+		return false, err
+	}
+	keys, _, err := readSubkeys(reply)
+	if err != nil {
+		return false, err
+	}
+	_, found := keys[key]
+	return found, nil
+}
+
+// Read returns a published version's values with its reserved marker removed.
+func (c *Client) Read(ctx context.Context, actor Access, target Target) (map[string]string, error) {
+	reply, err := c.execute(ctx, actor, target, PurposeRead, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	return readValues(reply)
+}
+
+func (c *Client) execute(ctx context.Context, actor Access, target Target, purpose Purpose, digest string,
+	body []byte,
+) (jsonObject, error) {
+	relativePath, err := c.Path(target)
+	if err != nil || !validAccess(actor, target, purpose) {
+		return nil, ErrInvalid
+	}
+	method, endpoint, op := http.MethodGet, "data", OperationDataRead
+	switch purpose {
+	case PurposeWrite:
+		method, op = http.MethodPost, OperationCASCreate
+	case PurposeRecover, PurposeReference:
+		endpoint, op = "subkeys", OperationSubkeysRead
+	}
+	operationContext, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	if operationContext.Err() != nil {
+		return nil, ErrUnavailable
+	}
+	attempt, err := uuid.NewRandom()
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	actor.RegistrationSourceVersion = actor.RegistrationSourceVersion.UTC().Truncate(time.Second)
+	request := GrantRequest{
+		Access: actor, Target: target, Path: relativePath, AttemptID: attempt.String(),
+		MarkerDigest: digest, Purpose: purpose, Operation: op,
+	}
+	grant, err := c.issuer.Issue(operationContext, request)
+	if operationContext.Err() != nil {
+		return nil, ErrUnavailable
+	}
+	switch {
+	case errors.Is(err, access.ErrUnauthenticated):
+		return nil, access.ErrUnauthenticated
+	case errors.Is(err, ErrPermissionDenied):
+		return nil, ErrPermissionDenied
+	case err != nil:
+		return nil, ErrUnavailable
+	}
+	if grant.Request != request || !validGrant(grant) {
+		return nil, ErrUnavailable
+	}
+	token, err := c.login(operationContext, grant)
+	if err != nil {
+		return nil, err
+	}
+	return c.request(operationContext, method, "/v1/"+c.kvMount+"/"+endpoint+"/"+relativePath, token, body, op)
+}
+
+func validGrant(grant Grant) bool {
+	digest, found := strings.CutPrefix(grant.Role, "iori-r1-")
+	if !found || !roleDigest.MatchString(digest) || grant.Policy != "iori-p1-"+digest ||
+		len(grant.JWT) == 0 || len(grant.JWT) > maxLoginBytes || !tokenFormat.MatchString(grant.JWT) {
+		return false
+	}
+	parts := strings.SplitN(grant.JWT, ".", 4)
+	return len(parts) == 3 && parts[0] != "" && parts[1] != "" && parts[2] != ""
+}
+
+func (c *Client) login(ctx context.Context, grant Grant) (string, error) {
+	payload := struct {
+		Role string `json:"role"`
+		JWT  string `json:"jwt"`
+	}{Role: grant.Role, JWT: grant.JWT}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "", ErrUnavailable
+	}
+	reply, err := c.request(ctx, http.MethodPost, "/v1/auth/"+c.jwtMount+"/login", "", body, "")
+	if err != nil {
+		return "", err
+	}
+	auth, ok := decodeObject(reply["auth"])
+	if !ok {
+		return "", ErrUnavailable
+	}
+	var token string
+	var leaseSeconds int
+	var policies, tokenPolicies, identityPolicies []string
+	wantPolicy := []string{grant.Policy}
+	if json.Unmarshal(auth["client_token"], &token) != nil ||
+		len(token) > maxLoginBytes || !tokenFormat.MatchString(token) ||
+		json.Unmarshal(auth["lease_duration"], &leaseSeconds) != nil || leaseSeconds <= 0 ||
+		string(auth["token_type"]) != `"service"` ||
+		json.Unmarshal(auth["policies"], &policies) != nil || !slices.Equal(policies, wantPolicy) ||
+		(auth["token_policies"] != nil &&
+			(json.Unmarshal(auth["token_policies"], &tokenPolicies) != nil || !slices.Equal(tokenPolicies, wantPolicy))) ||
+		(auth["identity_policies"] != nil &&
+			(json.Unmarshal(auth["identity_policies"], &identityPolicies) != nil || len(identityPolicies) != 0)) ||
+		(auth["num_uses"] != nil && string(auth["num_uses"]) != "1") {
+		return "", ErrUnavailable
+	}
+	return token, nil
+}

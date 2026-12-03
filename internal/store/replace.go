@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -148,6 +149,14 @@ func saveRevision(ctx context.Context, tx pgx.Tx, address Address, base, revisio
 	_, err := tx.Exec(ctx, insertRevision, append(address.args(), revision, snapshot.NormalizationVersion,
 		createdAt, snapshot.Digest, snapshot.Spec, snapshot.ComponentFingerprints)...)
 	if err != nil {
+		var dbErr *pgconn.PgError
+		if errors.As(err, &dbErr) && dbErr.Code == "23514" && dbErr.ConstraintName == "vault_binding_available" {
+			var fields []string
+			if err := json.Unmarshal([]byte(dbErr.Detail), &fields); err == nil && len(fields) == 4 {
+				return &VaultBindingUnavailableError{Kind: fields[0], ItemID: fields[1], Version: fields[2], Key: fields[3]}
+			}
+			return ErrVaultBindingUnavailable
+		}
 		return fmt.Errorf("write declaration revision: %w", err)
 	}
 

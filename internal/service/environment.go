@@ -84,6 +84,7 @@ type Service struct {
 	assignments   *assignments
 	barriers      *assignmentBarriers
 	statuses      *statusReports
+	vault         *vaultResources
 }
 
 func New(repo Repository, authority access.Authority, registration Registration, manifests ManifestChecker, keys *PreconditionKeys, rules SpecRules) (*Service, error) {
@@ -310,6 +311,18 @@ func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRe
 		return proposed, prepareErr
 	})
 	if err != nil {
+		var binding *store.VaultBindingUnavailableError
+		if errors.As(err, &binding) {
+			for i, component := range input.GetSpec().GetComponents() {
+				for j, ref := range component.GetBindings() {
+					if ref.GetKind() == binding.Kind && ref.GetRef().GetId() == binding.ItemID &&
+						ref.GetRef().GetVersion() == binding.Version && ref.GetKey() == binding.Key {
+						return nil, bindingUnavailable(fmt.Sprintf("/spec/components/%d/bindings/%d", i, j))
+					}
+				}
+			}
+			return nil, apierror.Dependency()
+		}
 		var conflict *store.RunKeyConflictError
 		if errors.As(err, &conflict) {
 			for index, component := range input.GetSpec().GetComponents() {
