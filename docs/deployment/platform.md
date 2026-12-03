@@ -68,6 +68,15 @@ PG_BINDIR=/usr/lib/postgresql/18/bin GOFLAGS=-race ./scripts/test-dl01.sh \
   '^Test(W3VaultHTTPS|W3StoreVaultIntent)$'
 ```
 
+Чтобы проверить тот же обработчик через исполняемый CLI, соберите бинарь из проверяемой редакции и передайте его абсолютный путь. Сценарий проверяет потерю ответа после коммита, два способа восстановления квитанции, точное раскрытие версии в защищённый файл и удаление Secret.
+
+```bash
+cli_test_dir=$(mktemp -d)
+GOWORK=off go build -buildvcs=false -mod=readonly -trimpath -o "$cli_test_dir/iori" ./cmd/iori
+IORI_CLI_BIN="$cli_test_dir/iori" PG_BINDIR=/usr/lib/postgresql/18/bin GOFLAGS=-race \
+  ./scripts/test-dl01.sh '^TestW3VaultHTTPS$'
+```
+
 Локальный сценарий W5 проводит назначенного контроллера через приватный gRPC с mTLS, публикует `ReportStatus` и проверяет статус той же ревизии через HTTPS. Он проверяет восстановление квитанции, свежесть наблюдения и снятие маршрута под действующим ограждением. В сценарии используются реальный PostgreSQL и управляемые авторитеты владельцев эффектов.
 
 ```bash
