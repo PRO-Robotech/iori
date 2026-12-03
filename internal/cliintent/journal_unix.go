@@ -8,6 +8,7 @@ package cliintent
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -23,7 +24,10 @@ import (
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
 
-const privatePrefix = ".iori-intent-"
+const (
+	privatePrefix = ".iori-intent-"
+	vaultKeyName  = privatePrefix + "vault-key-v1"
+)
 
 type journalFile struct {
 	dir   *os.File
@@ -333,27 +337,7 @@ func fileError(err error) error {
 }
 
 func defaultLocation() (*os.File, string, error) {
-	state := os.Getenv("XDG_STATE_HOME")
-	if state == "" {
-		home, err := os.UserHomeDir()
-		if err != nil || !filepath.IsAbs(home) {
-			return nil, "", ErrStorage
-		}
-		state = filepath.Join(home, ".local", "state")
-	}
-	state = filepath.Clean(state)
-	if !validAbsolutePath(state) {
-		return nil, "", ErrUnsafeFile
-	}
-	base, err := ensureStateHome(state)
-	if err != nil {
-		return nil, "", err
-	}
-	defer base.Close()
-	if !trustedDirectory(base, false) {
-		return nil, "", ErrUnsafeFile
-	}
-	ioriDir, err := ensurePrivateSubdir(base, "iori")
+	ioriDir, path, err := ioriStateDirectory(true)
 	if err != nil {
 		return nil, "", err
 	}
@@ -366,7 +350,80 @@ func defaultLocation() (*os.File, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	return intents, filepath.Join(state, "iori", "intents", name.String()+".json"), nil
+	return intents, filepath.Join(path, "intents", name.String()+".json"), nil
+}
+
+func ioriStateDirectory(create bool) (*os.File, string, error) {
+	state := os.Getenv("XDG_STATE_HOME")
+	if state == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || !filepath.IsAbs(home) {
+			return nil, "", ErrStorage
+		}
+		state = filepath.Join(home, ".local", "state")
+	}
+	state = filepath.Clean(state)
+	if !validAbsolutePath(state) {
+		return nil, "", ErrUnsafeFile
+	}
+	path := filepath.Join(state, "iori")
+	if !create {
+		dir, err := trustedfile.OpenDirectory(path)
+		if err != nil {
+			return nil, "", ErrIntegrity
+		}
+		if !trustedDirectory(dir, true) {
+			_ = dir.Close()
+			return nil, "", ErrUnsafeFile
+		}
+		return dir, path, nil
+	}
+	base, err := ensureStateHome(state)
+	if err != nil {
+		return nil, "", err
+	}
+	defer base.Close()
+	if !trustedDirectory(base, false) {
+		return nil, "", ErrUnsafeFile
+	}
+	dir, err := ensurePrivateSubdir(base, "iori")
+	if err != nil {
+		return nil, "", err
+	}
+	return dir, path, nil
+}
+
+func loadVaultKey(ctx context.Context, create bool) ([vaultKeySize]byte, error) {
+	var key [vaultKeySize]byte
+	if err := ctx.Err(); err != nil {
+		return key, err
+	}
+	dir, _, err := ioriStateDirectory(create)
+	if err != nil {
+		return key, err
+	}
+	defer dir.Close()
+	lock, err := acquireLock(ctx, dir, vaultKeyName+".lock")
+	if err != nil {
+		return key, err
+	}
+	defer lock.Close()
+	file := journalFile{dir: dir, name: vaultKeyName, stage: vaultKeyName + ".stage"}
+	raw, err := file.read()
+	defer clear(raw)
+	if errors.Is(err, ErrNotFound) && create {
+		rand.Read(key[:])
+		if err := file.put(ctx, key[:], nil); err != nil {
+			clear(key[:])
+			return key, err
+		}
+		return key, nil
+	}
+	if err != nil || len(raw) != len(key) {
+		return key, ErrIntegrity
+	}
+	copy(key[:], raw)
+	return key, nil
 }
 
 func ensureStateHome(path string) (*os.File, error) {

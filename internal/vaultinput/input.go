@@ -178,6 +178,9 @@ func ValidKey(key string) bool {
 	return !strings.HasPrefix(key, "_iori_operation_") && !strings.HasPrefix(key, "__iori_") && keyPattern.MatchString(key)
 }
 
+// Validate checks a new mutation using the current input rules.
+func Validate(input Input) error { return validateV1(input) }
+
 func validateV1(input Input) error {
 	if input.Kind != "secret" && input.Kind != "config" {
 		return &Violation{Field: "/kind", Reason: "FORMAT", Description: "use secret or config"}

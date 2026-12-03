@@ -18,3 +18,7 @@ func (*journalFile) read() ([]byte, error) { return nil, ErrUnsupported }
 func (*journalFile) put(context.Context, []byte, []byte) error { return ErrUnsupported }
 
 func (*journalFile) close() error { return ErrUnsupported }
+
+func loadVaultKey(context.Context, bool) ([vaultKeySize]byte, error) {
+	return [vaultKeySize]byte{}, ErrUnsupported
+}

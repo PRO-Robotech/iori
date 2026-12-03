@@ -5,7 +5,10 @@ package cliintent
 
 import (
 	"context"
+	"crypto/hmac"
 	"sync"
+
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 // Journal holds the sibling lock across a load, its authorized operation and
@@ -16,12 +19,23 @@ type Journal struct {
 	file     *journalFile
 	record   Record
 	original []byte
+	vaultKey [vaultKeySize]byte
 }
 
 // Create publishes a new private journal exclusively. An empty path selects a
 // new filename in the Iori state directory. The caller owns the returned lock.
 func Create(ctx context.Context, path string, intent Intent) (*Journal, error) {
+	if intent.Version != formatVersion {
+		return nil, ErrInvalidRecord
+	}
+	return create(ctx, path, intent, [vaultKeySize]byte{})
+}
+
+func create(ctx context.Context, path string, intent Intent, vaultKey [vaultKeySize]byte) (*Journal, error) {
 	record := Record{Intent: intent}.clone()
+	if err := record.sign(vaultKey); err != nil {
+		return nil, err
+	}
 	raw, err := encode(record)
 	if err != nil {
 		return nil, err
@@ -34,7 +48,7 @@ func Create(ctx context.Context, path string, intent Intent) (*Journal, error) {
 		_ = file.close()
 		return nil, err
 	}
-	return &Journal{path: resolved, file: file, record: record, original: raw}, nil
+	return &Journal{path: resolved, file: file, record: record, original: raw, vaultKey: vaultKey}, nil
 }
 
 // Open validates the saved record while holding its sibling lock. The caller
@@ -58,7 +72,24 @@ func Open(ctx context.Context, path string) (*Journal, error) {
 		_ = file.close()
 		return nil, ErrStorage
 	}
-	return &Journal{path: resolved, file: file, record: record, original: raw}, nil
+	var key [vaultKeySize]byte
+	if record.Version == vaultVersion {
+		key, err = loadVaultKey(ctx, false)
+		if err == nil {
+			var mac string
+			mac, err = record.vaultMAC(key)
+			if err == nil && !hmac.Equal([]byte(mac), []byte(record.RecordHMAC)) {
+				err = ErrIntegrity
+			}
+		}
+		if err != nil {
+			clear(key[:])
+			_ = file.close()
+			return nil, err
+		}
+	}
+	defer clear(key[:])
+	return &Journal{path: resolved, file: file, record: record, original: raw, vaultKey: key}, nil
 }
 
 func (j *Journal) Path() string { return j.path }
@@ -70,19 +101,49 @@ func (j *Journal) Record() Record {
 	return j.record.clone()
 }
 
-// SaveReceipt persists the validated operation ID, revision and correlation
-// supplied by the caller. A known outcome may only be confirmed again.
-func (j *Journal) SaveReceipt(receipt Receipt) error {
-	if !receipt.valid() {
-		return ErrInvalidReceipt
-	}
+// CheckVaultBody compares the reconstructed bytes to the original encoded request.
+func (j *Journal) CheckVaultBody(body []byte) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.file == nil {
 		return ErrClosed
 	}
+	intent := j.record.Intent
+	if intent.Vault == nil || !intent.Vault.acceptsBody(body) ||
+		!hmac.Equal([]byte(intent.vaultBodyMAC(j.vaultKey, body)), []byte(intent.BodyHMAC)) {
+		return ErrBodyMismatch
+	}
+	return nil
+}
+
+// SaveReceipt persists the validated operation ID, revision and correlation
+// supplied by the caller. A known outcome may only be confirmed again.
+func (j *Journal) SaveReceipt(receipt Receipt) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.record.Version != formatVersion || !receipt.valid(j.record.Intent) {
+		return ErrInvalidReceipt
+	}
+	return j.saveReceipt(receipt)
+}
+
+// SaveVaultReceipt validates and persists the immutable Vault operation outcome.
+func (j *Journal) SaveVaultReceipt(operationID string, value *ioriv1.VaultItemMutationReceipt, requestID string) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	receipt, err := j.record.vaultReceipt(operationID, value, requestID)
+	if err != nil {
+		return err
+	}
+	return j.saveReceipt(receipt)
+}
+
+func (j *Journal) saveReceipt(receipt Receipt) error {
+	if j.file == nil {
+		return ErrClosed
+	}
 	if prior := j.record.Receipt; prior != nil {
-		if prior.OperationID != receipt.OperationID || prior.Revision != receipt.Revision {
+		if !prior.sameOutcome(receipt) {
 			return ErrInvalidReceipt
 		}
 		if prior.RequestID != "" || receipt.RequestID == "" {
@@ -97,11 +158,11 @@ func (j *Journal) SaveReceipt(receipt Receipt) error {
 // SaveAttempt persists only a validated correlation and the allowlisted
 // conflict from an unconfirmed attempt. An established receipt takes priority.
 func (j *Journal) SaveAttempt(attempt Attempt) error {
-	if !attempt.valid() {
-		return ErrInvalidAttempt
-	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if !attempt.valid(j.record.Intent) {
+		return ErrInvalidAttempt
+	}
 	if j.file == nil {
 		return ErrClosed
 	}
@@ -117,6 +178,9 @@ func (j *Journal) SaveAttempt(attempt Attempt) error {
 }
 
 func (j *Journal) save(next Record) error {
+	if err := next.sign(j.vaultKey); err != nil {
+		return err
+	}
 	raw, err := encode(next)
 	if err != nil {
 		return err
@@ -139,5 +203,15 @@ func (j *Journal) Close() error {
 	}
 	err := j.file.close()
 	j.file = nil
+	clear(j.vaultKey[:])
+	return err
+}
+
+func (r *Record) sign(key [vaultKeySize]byte) error {
+	if r.Version != vaultVersion {
+		return nil
+	}
+	var err error
+	r.RecordHMAC, err = r.vaultMAC(key)
 	return err
 }

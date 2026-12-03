@@ -29,6 +29,7 @@ import (
 const (
 	formatVersion   = 1
 	EncodingVersion = 1
+	vaultVersion    = 2
 	maxRecordBytes  = 32 << 10
 	maxBodyBytes    = 256 << 10
 	maxPathBytes    = 4096
@@ -43,6 +44,7 @@ var (
 	ErrBodyMismatch     = errors.New("Iori intent target or stable request body does not match")
 	ErrInvalidReceipt   = errors.New("invalid or inconsistent Iori intent receipt")
 	ErrInvalidAttempt   = errors.New("invalid Iori intent attempt metadata")
+	ErrIntegrity        = errors.New("Iori Vault intent or its local integrity key cannot be verified")
 	ErrStorage          = errors.New("cannot access or durably update the Iori intent file")
 	ErrClosed           = errors.New("Iori intent journal is closed")
 	ErrUnsupported      = errors.New("protected Iori intent files are unsupported on this platform")
@@ -63,6 +65,8 @@ const (
 	Deploy   Kind = "deploy"
 	Rollback Kind = "rollback"
 	Promote  Kind = "promote"
+	Secret   Kind = "secret"
+	Config   Kind = "config"
 )
 
 type Actor struct {
@@ -130,24 +134,27 @@ type PromotionComponent struct {
 }
 
 type Intent struct {
-	Version           int    `json:"version"`
-	EncodingVersion   int    `json:"encodingVersion"`
-	Kind              Kind   `json:"kind"`
-	Origin            string `json:"origin"`
-	Actor             Actor  `json:"actor"`
-	Target            Target `json:"target"`
-	Method            string `json:"method"`
-	Path              string `json:"path"`
-	IdempotencyKey    string `json:"idempotencyKey"`
-	WritePrecondition string `json:"writePrecondition"`
-	BodySHA256        string `json:"bodySha256"`
-	Source            Source `json:"source"`
+	Version           int            `json:"version"`
+	EncodingVersion   int            `json:"encodingVersion"`
+	Kind              Kind           `json:"kind"`
+	Origin            string         `json:"origin"`
+	Actor             Actor          `json:"actor"`
+	Target            Target         `json:"target,omitzero"`
+	Method            string         `json:"method"`
+	Path              string         `json:"path"`
+	IdempotencyKey    string         `json:"idempotencyKey"`
+	WritePrecondition string         `json:"writePrecondition,omitempty"`
+	BodySHA256        string         `json:"bodySha256,omitempty"`
+	Source            Source         `json:"source,omitzero"`
+	Vault             *VaultMutation `json:"vault,omitempty"`
+	BodyHMAC          string         `json:"bodyHmac,omitempty"`
 }
 
 type Receipt struct {
-	OperationID string `json:"operationId"`
-	Revision    int64  `json:"revision"`
-	RequestID   string `json:"requestId,omitempty"`
+	OperationID string        `json:"operationId"`
+	Revision    int64         `json:"revision,omitempty"`
+	RequestID   string        `json:"requestId,omitempty"`
+	Vault       *VaultReceipt `json:"vault,omitempty"`
 }
 
 type Attempt struct {
@@ -157,8 +164,9 @@ type Attempt struct {
 
 type Record struct {
 	Intent
-	Receipt *Receipt `json:"receipt,omitempty"`
-	Attempt *Attempt `json:"attempt,omitempty"`
+	Receipt    *Receipt `json:"receipt,omitempty"`
+	Attempt    *Attempt `json:"attempt,omitempty"`
+	RecordHMAC string   `json:"recordHmac,omitempty"`
 }
 
 // New prepares the immutable metadata from the verified identity and the exact
@@ -217,15 +225,21 @@ func (i Intent) CheckBody(target Target, body []byte) error {
 
 func (i Intent) valid() bool {
 	kind, subject, _ := strings.Cut(i.Actor.SubjectID, ":")
-	if i.Version != formatVersion || i.EncodingVersion != EncodingVersion ||
-		(kind != "user" && kind != "service_account") || !kanameID.MatchString(subject) || !kanameID.MatchString(i.Actor.ClientID) ||
-		i.Method != http.MethodPost || i.Path != replacePath(i.Target) || !idempotencyKey.MatchString(i.IdempotencyKey) ||
-		len(i.WritePrecondition) < 16 || len(i.WritePrecondition) > 2048 || !preconditionKey.MatchString(i.WritePrecondition) ||
-		!sha256Digest.MatchString(i.BodySHA256) {
+	if i.EncodingVersion != EncodingVersion || (kind != "user" && kind != "service_account") ||
+		!kanameID.MatchString(subject) || !kanameID.MatchString(i.Actor.ClientID) || !idempotencyKey.MatchString(i.IdempotencyKey) {
 		return false
 	}
 	origin, err := ioriclient.NormalizeOrigin(i.Origin)
 	if err != nil || origin != i.Origin {
+		return false
+	}
+	if i.Version == vaultVersion {
+		return i.validVault()
+	}
+	if i.Version != formatVersion || i.Vault != nil || i.BodyHMAC != "" ||
+		i.Method != http.MethodPost || i.Path != replacePath(i.Target) ||
+		len(i.WritePrecondition) < 16 || len(i.WritePrecondition) > 2048 || !preconditionKey.MatchString(i.WritePrecondition) ||
+		!sha256Digest.MatchString(i.BodySHA256) {
 		return false
 	}
 	source := i.Source
@@ -278,8 +292,14 @@ func (s Source) clone() Source {
 
 func (r Record) clone() Record {
 	r.Source = r.Source.clone()
+	if r.Vault != nil {
+		r.Vault = new(*r.Vault)
+	}
 	if r.Receipt != nil {
 		r.Receipt = new(*r.Receipt)
+		if r.Receipt.Vault != nil {
+			r.Receipt.Vault = new(*r.Receipt.Vault)
+		}
 	}
 	if r.Attempt != nil {
 		r.Attempt = new(*r.Attempt)
@@ -287,19 +307,37 @@ func (r Record) clone() Record {
 	return r
 }
 
-func (r Receipt) valid() bool {
-	return ids.IsValid(r.OperationID, "ior") && r.Revision > 0 && validCorrelation(r.RequestID)
+func (r Receipt) valid(intent Intent) bool {
+	if !ids.IsValid(r.OperationID, "ior") || !validCorrelation(r.RequestID) {
+		return false
+	}
+	if intent.Version == vaultVersion {
+		return r.Revision == 0 && intent.Vault.matchesReceipt(intent.Kind, r.Vault)
+	}
+	return r.Revision > 0 && r.Vault == nil
 }
 
-func (a Attempt) valid() bool {
+func (a Attempt) valid(intent Intent) bool {
 	if !validCorrelation(a.RequestID) {
 		return false
 	}
-	switch a.Conflict {
-	case "":
+	if a.Conflict == "" {
 		return a.RequestID != ""
-	case "IDEMPOTENCY_CONFLICT", "SPEC_CONFLICT":
+	}
+	return intent.AllowsConflict(a.Conflict)
+}
+
+// AllowsConflict reports whether a reason is an established conflict for this intent.
+func (i Intent) AllowsConflict(reason string) bool {
+	switch reason {
+	case "IDEMPOTENCY_CONFLICT":
 		return true
+	case "SPEC_CONFLICT":
+		return i.Kind == Deploy || i.Kind == Rollback || i.Kind == Promote
+	case "VAULT_VERSION_CONFLICT", "NAME_CONFLICT":
+		return i.Kind == Secret || i.Kind == Config
+	case "":
+		return false
 	default:
 		return false
 	}
@@ -324,8 +362,10 @@ func fingerprint(body []byte) string {
 }
 
 func encode(record Record) ([]byte, error) {
-	if !record.Intent.valid() || (record.Receipt != nil && !record.Receipt.valid()) ||
-		(record.Attempt != nil && !record.Attempt.valid()) {
+	if !record.Intent.valid() || (record.Receipt != nil && !record.Receipt.valid(record.Intent)) ||
+		(record.Attempt != nil && !record.Attempt.valid(record.Intent)) ||
+		(record.Version == vaultVersion && !vaultDigest.MatchString(record.RecordHMAC)) ||
+		(record.Version != vaultVersion && record.RecordHMAC != "") {
 		return nil, ErrInvalidRecord
 	}
 	raw, err := json.Marshal(record)
@@ -344,7 +384,7 @@ func decode(raw []byte) (Record, error) {
 	if err != nil {
 		return Record{}, err
 	}
-	// Version 1 has one encoding apart from whitespace. This rejects unknown,
+	// Each format has one encoding apart from whitespace. This rejects unknown,
 	// duplicate and case-alias keys, omitted mandatory data and trailing values.
 	var compact bytes.Buffer
 	if json.Compact(&compact, raw) != nil || !bytes.Equal(compact.Bytes(), canonical[:len(canonical)-1]) {

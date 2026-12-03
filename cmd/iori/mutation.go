@@ -29,9 +29,10 @@ var (
 )
 
 type mutationResult struct {
-	operation *operation.Operation
-	receipt   *ioriv1.ReplaceSpecReceipt
-	meta      ioriclient.ResponseMeta
+	operation    *operation.Operation
+	receipt      *ioriv1.ReplaceSpecReceipt
+	vaultReceipt *ioriv1.VaultItemMutationReceipt
+	meta         ioriclient.ResponseMeta
 }
 
 func runMutation(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
@@ -60,11 +61,14 @@ func runMutation(ctx context.Context, cmd command, stdout, stderr io.Writer) int
 	case "promote":
 		result, err = promote(ctx, session, cmd, spec, stderr)
 	case "resume":
-		result, err = resume(ctx, session, cmd.intentFile, stderr)
+		result, err = resume(ctx, session, cmd.intentFile, cmd.wait, stderr)
 	}
 	code = mutationExitCode(err)
 	if err != nil {
 		writeMutationError(stderr, result.meta, err)
+	}
+	if result.vaultReceipt != nil {
+		return writeVaultResult(stdout, stderr, result, code)
 	}
 	if result.receipt == nil {
 		return code
@@ -148,7 +152,7 @@ func createSpecIntent(ctx context.Context, session profileSession, path string, 
 	return cliintent.Create(ctx, path, intent)
 }
 
-func resume(ctx context.Context, session profileSession, path string, stderr io.Writer) (mutationResult, error) {
+func resume(ctx context.Context, session profileSession, path string, wait bool, stderr io.Writer) (mutationResult, error) {
 	var result mutationResult
 	journal, err := cliintent.Open(ctx, path)
 	if err != nil {
@@ -158,6 +162,12 @@ func resume(ctx context.Context, session profileSession, path string, stderr io.
 	record := journal.Record()
 	if err := record.CheckIdentity(session.client.Origin(), session.actor); err != nil {
 		return result, err
+	}
+	if record.Vault != nil {
+		if wait {
+			return result, errVaultWait
+		}
+		return resumeVault(ctx, session, journal, record, stderr)
 	}
 	if record.Kind != cliintent.Deploy && record.Kind != cliintent.Rollback && record.Kind != cliintent.Promote {
 		return result, errUnsupportedKind
@@ -230,7 +240,7 @@ func applyIntent(ctx context.Context, client *ioriclient.Client, journal *cliint
 func observeFailedAttempt(journal *cliintent.Journal, meta ioriclient.ResponseMeta, requestErr error, stderr io.Writer) {
 	var remote *ioriclient.APIError
 	attempt := cliintent.Attempt{RequestID: meta.RequestID}
-	if errors.As(requestErr, &remote) && (remote.Reason == "IDEMPOTENCY_CONFLICT" || remote.Reason == "SPEC_CONFLICT") {
+	if errors.As(requestErr, &remote) && journal.Record().AllowsConflict(remote.Reason) {
 		attempt.Conflict = remote.Reason
 	}
 	if attempt.Conflict != "" || (attempt.RequestID != "" && errors.Is(requestErr, ioriclient.ErrAmbiguous)) {
@@ -274,7 +284,8 @@ func mutationExitCode(err error) int {
 	case errors.Is(err, errPrecondition), errors.Is(err, errResumeSource), errors.Is(err, errUnsupportedKind),
 		errors.Is(err, errRollbackPlan), errors.Is(err, errPromotionPlan),
 		errors.Is(err, cliintent.ErrExists), errors.Is(err, cliintent.ErrNotFound), errors.Is(err, cliintent.ErrUnsafeFile),
-		errors.Is(err, cliintent.ErrInvalidRecord), errors.Is(err, cliintent.ErrBodyMismatch):
+		errors.Is(err, cliintent.ErrInvalidRecord), errors.Is(err, cliintent.ErrBodyMismatch),
+		errors.Is(err, cliintent.ErrIntegrity), errors.Is(err, errVaultValues), errors.Is(err, errVaultWait):
 		return 2
 	default:
 		return cliwait.ExitCode(err)

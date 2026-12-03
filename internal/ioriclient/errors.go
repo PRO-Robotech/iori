@@ -248,7 +248,8 @@ func (e *APIError) readInfo(info *errdetails.ErrorInfo) bool {
 	e.Reason = info.GetReason()
 	switch action := info.GetMetadata()["nextAction"]; action {
 	case "reauthenticate", "choose_context", "request_access", "complete_registration",
-		"fix_input", "reread_target", "use_new_key", "retry_same_request", "contact_operator", "contact_dependency_owner":
+		"fix_input", "reread_target", "use_new_key", "retry_same_request", "contact_operator", "contact_dependency_owner",
+		"inspect_bindings", "choose_name":
 		e.NextAction = action
 	}
 	e.Retryable = e.Reason != "RESOURCE_LIMIT" && info.GetMetadata()["retryable"] == "true"

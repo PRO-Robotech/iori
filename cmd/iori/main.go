@@ -36,16 +36,28 @@ const usage = `Usage:
   iori rollback --env ID --to N [--intent-file PATH] [--wait --timeout 10m]
   iori promote --from-env SRC --revision R --env DST --spec FILE [--intent-file PATH] [--wait --timeout 10m]
   iori resume --intent-file PATH [--wait --timeout 10m]
+  iori secret list --env ID [--page-size N] [--page-token TOKEN]
+  iori secret get --secret ID
+  iori secret read --secret ID --version N --out-file PATH
+  iori config list --env ID [--page-size N] [--page-token TOKEN]
+  iori config get --config ID [--include-values --out-file PATH]
+  iori secret create --env ID [--name NAME] --values-file FILE [--intent-file PATH]
+  iori config create --env ID [--name NAME] --values-file FILE [--intent-file PATH]
+  iori secret update --secret ID --expected-version N --values-file FILE [--intent-file PATH]
+  iori config update --config ID --expected-version N --values-file FILE [--intent-file PATH]
+  iori secret delete --secret ID --expected-version N [--intent-file PATH]
+  iori config delete --config ID --expected-version N [--intent-file PATH]
 
 Commands accept --profile NAME and --output json.`
 
 type command struct {
 	name, profile, output, envID, specFile, revision, operationID, pageToken string
 	intentFile, preconditionFile, fromEnv, parentID                          string
+	vaultID, vaultName, valuesFile, outFile                                  string
 	catalogPage                                                              ioriclient.CatalogPage
-	rollbackTo, sourceRevision                                               int64
+	rollbackTo, sourceRevision, vaultVersion                                 int64
 	pageSize                                                                 int
-	watch, wait                                                              bool
+	watch, wait, includeValues                                               bool
 	timeout                                                                  time.Duration
 }
 
@@ -68,6 +80,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	switch cmd.name {
 	case "deploy", "rollback", "promote", "resume":
 		return runMutation(ctx, cmd, stdout, stderr)
+	case "secret list", "config list", "secret get", "config get", "secret read":
+		return runVaultRead(ctx, cmd, stdout, stderr)
+	case "secret create", "config create", "secret update", "config update", "secret delete", "config delete":
+		return runVaultWrite(ctx, cmd, stdout, stderr)
 	}
 	var revision *int64
 	if cmd.revision != "" {
@@ -153,7 +169,7 @@ func parseCommand(args []string) (command, error) {
 	cmd.name = args[0]
 	args = args[1:]
 	switch cmd.name {
-	case "app", "env", "spec", "operation":
+	case "app", "env", "spec", "operation", "secret", "config":
 		if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 			return cmd, flag.ErrHelp
 		}
@@ -168,6 +184,9 @@ func parseCommand(args []string) (command, error) {
 	flags.SetOutput(io.Discard)
 	flags.StringVar(&cmd.profile, "profile", profile, "Iori profile")
 	flags.StringVar(&cmd.output, "output", "json", "output format")
+	if kind, action, ok := vaultCommand(cmd.name); ok {
+		return parseVaultCommand(cmd, flags, args, kind, action)
+	}
 	var rollbackTo string
 	catalogList := cmd.name == "app list" || cmd.name == "env list"
 	requiresEnv := !catalogList && cmd.name != "operation get" && cmd.name != "resume"
@@ -181,19 +200,7 @@ func parseCommand(args []string) (command, error) {
 		} else {
 			flags.StringVar(&cmd.parentID, "app", "", "application ID")
 		}
-		flags.Func("page-size", "page size", func(raw string) error {
-			number, err := strconv.ParseInt(raw, 10, 32)
-			if err != nil || number < 0 || number > 100 || strconv.FormatInt(number, 10) != raw {
-				return errors.New("invalid Iori catalog page size")
-			}
-			size := int32(number)
-			cmd.catalogPage.Size = &size
-			return nil
-		})
-		flags.Func("page-token", "page cursor", func(token string) error {
-			cmd.catalogPage.Token = &token
-			return nil
-		})
+		catalogFlags(flags, &cmd.catalogPage)
 	case "spec validate":
 		flags.StringVar(&cmd.specFile, "spec", "", "declaration file")
 	case "spec history":
@@ -311,7 +318,7 @@ func commandJSON(result proto.Message) ([]byte, error) {
 		return revisionStatusJSON(status)
 	}
 	switch result.(type) {
-	case *ioriv1.ListApplicationsResponse, *ioriv1.ListEnvironmentsResponse:
+	case *ioriv1.ListApplicationsResponse, *ioriv1.ListEnvironmentsResponse, *ioriv1.ListSecretsResponse, *ioriv1.ListConfigsResponse:
 		return (protojson.MarshalOptions{EmitDefaultValues: true}).Marshal(result)
 	}
 	data, err := protojson.Marshal(result)

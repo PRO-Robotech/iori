@@ -215,6 +215,9 @@ func readOperation(raw []byte) (*operation.Operation, error) {
 		PrincipalDisplayName json.RawMessage `json:"principalDisplayName"`
 		Response             struct {
 			Revision json.RawMessage `json:"revision"`
+			Item     struct {
+				Version json.RawMessage `json:"version"`
+			} `json:"item"`
 		} `json:"response"`
 	}
 	if wireJSON.Unmarshal(raw, result) != nil || !validOperationEnvelope(result) || json.Unmarshal(raw, &shape) != nil ||
@@ -222,13 +225,27 @@ func readOperation(raw []byte) (*operation.Operation, error) {
 		shape.Metadata != nil || shape.Error != nil || (shape.PrincipalDisplayName != nil && string(shape.PrincipalDisplayName) != `""`) {
 		return nil, protocolError("invalid Iori operation receipt")
 	}
-	if result.GetResponse().GetTypeUrl() == replaceSpecReceiptType {
+	switch result.GetResponse().GetTypeUrl() {
+	case replaceSpecReceiptType:
 		receipt := new(ioriv1.ReplaceSpecReceipt)
 		if result.GetResponse().UnmarshalTo(receipt) != nil ||
 			!canonicalNumber(shape.Response.Revision, receipt.GetRevision()) ||
 			!validReplaceSpecReceipt(receipt) {
 			return nil, protocolError("invalid Iori replace receipt")
 		}
+	case vaultReceiptType:
+		receipt, err := parseVaultReceipt(result)
+		if err != nil || !canonicalNumber(shape.Response.Item.Version, receipt.GetItem().GetVersion()) {
+			return nil, protocolError("invalid Iori Vault operation receipt")
+		}
+		// Vault output contains the documented receipt and fixed description.
+		result.Description = "Write Vault item"
+	case "type.googleapis.com/kacho.cloud.iori.v1.AssignmentReceipt",
+		"type.googleapis.com/kacho.cloud.iori.v1.ApplicationReservationReceipt",
+		"type.googleapis.com/kacho.cloud.iori.v1.EnvironmentReservationReceipt",
+		"type.googleapis.com/kacho.cloud.iori.v1.RegistrationReceipt":
+	default:
+		return nil, protocolError("unsupported Iori operation receipt")
 	}
 	return result, nil
 }

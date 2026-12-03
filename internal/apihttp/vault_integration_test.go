@@ -698,4 +698,7 @@ func TestW3VaultHTTPS(t *testing.T) {
 	if len(grants) != beforeDeny+1 || grants[beforeDeny].Purpose != vaultkv.PurposeWrite {
 		t.Fatal("explicit grant denial triggered a recovery attempt")
 	}
+	t.Run("cli", func(t *testing.T) {
+		testW3VaultCLIHTTPS(t, svc, authorities, owner, admin)
+	})
 }
