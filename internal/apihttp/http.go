@@ -48,6 +48,12 @@ var (
 
 // New registers the generated handlers through the same edge used by the server.
 func New(svc *service.Service, authority access.Authority, ceremonyAvailable bool) (http.Handler, error) {
+	return NewWithAdmission(svc, authority, ceremonyAvailable, nil)
+}
+
+// NewWithAdmission allows the serving process to stop admitting new requests
+// while completing requests that have already entered the public API.
+func NewWithAdmission(svc *service.Service, authority access.Authority, ceremonyAvailable bool, accepting func() bool) (http.Handler, error) {
 	if svc == nil || authority == nil {
 		return nil, errors.New("HTTP edge requires its service and credential authority")
 	}
@@ -78,7 +84,7 @@ func New(svc *service.Service, authority access.Authority, ceremonyAvailable boo
 		}
 	}
 	return &edge{
-		next: mux, authority: authority, ceremonyAvailable: ceremonyAvailable,
+		next: mux, authority: authority, ceremonyAvailable: ceremonyAvailable, accepting: accepting,
 		reservationsEnabled: applications != nil, confirmationEnabled: svc.ConfirmationEnabled(), catalogEnabled: svc.CatalogEnabled(),
 		historyEnabled: svc.HistoryEnabled(), auditEnabled: svc.AuditEnabled(), assignmentsEnabled: svc.AssignmentsEnabled(),
 		statusEnabled: svc.StatusEnabled(), vaultEnabled: secrets != nil && configs != nil,
@@ -88,6 +94,7 @@ func New(svc *service.Service, authority access.Authority, ceremonyAvailable boo
 type edge struct {
 	next                http.Handler
 	authority           access.Authority
+	accepting           func() bool
 	ceremonyAvailable   bool
 	reservationsEnabled bool
 	confirmationEnabled bool
@@ -107,6 +114,10 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	shape, match := e.route(r.Method, r.URL.Path)
 	if !match {
 		writeError(w, apierror.NotFound())
+		return
+	}
+	if e.accepting != nil && !e.accepting() {
+		writeError(w, apierror.Dependency())
 		return
 	}
 	if r.URL.RawPath != "" || r.URL.ForceQuery || len(r.Header.Values("X-HTTP-Method-Override")) != 0 {

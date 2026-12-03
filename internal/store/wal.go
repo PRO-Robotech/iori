@@ -68,6 +68,17 @@ func sampleSession(ctx context.Context, db dbQueryRower) (databaseSession, error
 	return session, nil
 }
 
+func (s *Store) openWAL(ctx context.Context, primary Primary) (WALApproval, error) {
+	approval, err := s.authority.Open(ctx, primary)
+	if err != nil {
+		return WALApproval{}, fmt.Errorf("%w: open: %w", ErrWALUnavailable, err)
+	}
+	if approval.Generation == 0 || approval.Primary != primary || approval.Standby == "" {
+		return WALApproval{}, fmt.Errorf("%w: authorization did not match serving primary", ErrWALUnavailable)
+	}
+	return approval, nil
+}
+
 func (s *Store) protected(ctx context.Context, address Address, isolation pgx.TxIsoLevel, access pgx.TxAccessMode, apply func(pgx.Tx) (bool, error)) error {
 	conn, err := s.pool.Acquire(ctx)
 	if err != nil {
@@ -88,12 +99,9 @@ func (s *Store) protected(ctx context.Context, address Address, isolation pgx.Tx
 	if err != nil {
 		return err
 	}
-	approval, err := s.authority.Open(ctx, initial.Primary)
+	approval, err := s.openWAL(ctx, initial.Primary)
 	if err != nil {
-		return fmt.Errorf("%w: open: %w", ErrWALUnavailable, err)
-	}
-	if approval.Generation == 0 || approval.Primary != initial.Primary || approval.Standby == "" {
-		return fmt.Errorf("%w: authorization did not match serving primary", ErrWALUnavailable)
+		return err
 	}
 
 	const scope = `SELECT pg_catalog.set_config('iori.account_id', $1, true),

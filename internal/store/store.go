@@ -97,16 +97,24 @@ func New(pool *pgxpool.Pool, authority WALAuthority) (*Store, error) {
 
 // CheckRuntime verifies that the connection login can use only the runtime path.
 func (s *Store) CheckRuntime(ctx context.Context) error {
+	return checkRuntime(ctx, s.pool)
+}
+
+func checkRuntime(ctx context.Context, db dbQueryRower) error {
 	const query = `SELECT current_user = session_user
+		AND r.rolcanlogin
 		AND NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication)
-		AND pg_has_role(session_user, 'iori_runtime', 'USAGE')
-		AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles AS extra
-		    WHERE extra.rolname IN ('iori_owner', 'iori_resolver', 'pg_read_all_data', 'pg_write_all_data',
-		        'pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program')
-		    AND pg_has_role(session_user, extra.oid, 'MEMBER'))
+		AND pg_catalog.pg_has_role(session_user, 'iori_runtime', 'USAGE')
+		AND NOT EXISTS (
+		    SELECT 1 FROM pg_catalog.pg_roles AS extra
+		    WHERE (extra.rolname IN ('iori_owner', 'iori_resolver', 'pg_database_owner', 'pg_read_all_data',
+		         'pg_write_all_data', 'pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program')
+		         AND pg_catalog.pg_has_role(session_user, extra.oid, 'MEMBER'))
+		       OR ((extra.rolsuper OR extra.rolbypassrls OR extra.rolcreaterole OR extra.rolcreatedb OR extra.rolreplication)
+		         AND pg_catalog.pg_has_role(session_user, extra.oid, 'SET')))
 		FROM pg_catalog.pg_roles AS r WHERE r.rolname = session_user`
 	var allowed bool
-	if err := s.pool.QueryRow(ctx, query).Scan(&allowed); err != nil {
+	if err := db.QueryRow(ctx, query).Scan(&allowed); err != nil {
 		return fmt.Errorf("check PostgreSQL runtime role: %w", err)
 	}
 	if !allowed {

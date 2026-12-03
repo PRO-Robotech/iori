@@ -51,6 +51,12 @@ type Server struct{ grpc *grpc.Server }
 // New configures the private mTLS server. The handlers own exact permission,
 // assignment and operation scope checks under the verified request context.
 func New(cert tls.Certificate, clientRoots *x509.CertPool, verifier ControllerVerifier, controller ioriv1.InternalControllerServiceServer, operations operation.OperationServiceServer) (*Server, error) {
+	return NewWithAdmission(cert, clientRoots, verifier, controller, operations, nil)
+}
+
+// NewWithAdmission allows the serving process to stop admitting new RPCs on
+// established connections without interrupting RPCs already admitted.
+func NewWithAdmission(cert tls.Certificate, clientRoots *x509.CertPool, verifier ControllerVerifier, controller ioriv1.InternalControllerServiceServer, operations operation.OperationServiceServer, accepting func() bool) (*Server, error) {
 	if len(cert.Certificate) == 0 || cert.PrivateKey == nil || clientRoots == nil || clientRoots.Equal(x509.NewCertPool()) {
 		return nil, errors.New("private gRPC requires a server certificate and trusted client roots")
 	}
@@ -65,7 +71,7 @@ func New(cert tls.Certificate, clientRoots *x509.CertPool, verifier ControllerVe
 			MinVersion:   tls.VersionTLS12,
 		})),
 		grpc.MaxRecvMsgSize(maxReceiveSize),
-		grpc.UnaryInterceptor(admit(verifier)),
+		grpc.UnaryInterceptor(admit(verifier, accepting)),
 	)
 	ioriv1.RegisterInternalControllerServiceServer(server, controller)
 	operation.RegisterOperationServiceServer(server, operations)
@@ -81,11 +87,14 @@ func (s *Server) GracefulStop() { s.grpc.GracefulStop() }
 // Stop terminates the private server.
 func (s *Server) Stop() { s.grpc.Stop() }
 
-func admit(verifier ControllerVerifier) grpc.UnaryServerInterceptor {
+func admit(verifier ControllerVerifier, accepting func() bool) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		requestID := uuid.NewString()
 		if err := grpc.SetHeader(ctx, metadata.Pairs("x-request-id", requestID)); err != nil {
 			return nil, apierror.Internal()
+		}
+		if accepting != nil && !accepting() {
+			return nil, apierror.Dependency()
 		}
 		ctx, cancel := context.WithTimeout(ctx, attemptBudget)
 		defer cancel()

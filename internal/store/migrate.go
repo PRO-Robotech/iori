@@ -44,6 +44,9 @@ var jobRunsSQL string
 //go:embed migrations/20261128100000_vault_intents.sql
 var vaultIntentsSQL string
 
+//go:embed migrations/20261128110000_runtime_readiness.sql
+var runtimeReadinessSQL string
+
 const migrationLock int64 = 0x694f52494d494752
 
 type migration struct {
@@ -62,6 +65,7 @@ var migrations = []migration{
 	{20261128080000, statusObservationSQL},
 	{20261128090000, jobRunsSQL},
 	{20261128100000, vaultIntentsSQL},
+	{20261128110000, runtimeReadinessSQL},
 }
 
 // Migrate applies pending embedded schema migrations using an administrative connection.
@@ -89,7 +93,7 @@ func runMigration(ctx context.Context, db *pgxpool.Pool, rollback bool) error {
 	if _, err := tx.Exec(ctx, `SELECT pg_catalog.pg_advisory_xact_lock($1)`, migrationLock); err != nil {
 		return fmt.Errorf("lock schema migration: %w", err)
 	}
-	applied, err := appliedMigrations(ctx, tx)
+	applied, err := appliedMigrations(ctx, tx, nil)
 	if err != nil {
 		return err
 	}
@@ -138,7 +142,9 @@ func (m migration) run(ctx context.Context, tx pgx.Tx, rollback bool) error {
 	return nil
 }
 
-func appliedMigrations(ctx context.Context, tx pgx.Tx) (int, error) {
+// A nil cap checks the entire ledger for migration. Runtime checks its required
+// prefix so an additive upgrade can serve both revisions during rollout.
+func appliedMigrations(ctx context.Context, tx pgx.Tx, maxVersion *int64) (int, error) {
 	var exists bool
 	if err := tx.QueryRow(ctx, `SELECT pg_catalog.to_regclass('iori.schema_migrations') IS NOT NULL`).Scan(&exists); err != nil {
 		return 0, fmt.Errorf("inspect schema version: %w", err)
@@ -146,7 +152,8 @@ func appliedMigrations(ctx context.Context, tx pgx.Tx) (int, error) {
 	if !exists {
 		return 0, nil
 	}
-	rows, err := tx.Query(ctx, `SELECT version, checksum FROM iori.schema_migrations ORDER BY version`)
+	rows, err := tx.Query(ctx, `SELECT version, checksum FROM iori.schema_migrations
+		WHERE $1::bigint IS NULL OR version <= $1 ORDER BY version`, maxVersion)
 	if err != nil {
 		return 0, fmt.Errorf("query applied migrations: %w", err)
 	}

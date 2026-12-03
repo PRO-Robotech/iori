@@ -1,0 +1,405 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiserver
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/apigrpc"
+	"github.com/PRO-Robotech/iori/internal/apihttp"
+	"github.com/PRO-Robotech/iori/internal/service"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+func TestSurfacesDrainAcceptedRequest(t *testing.T) {
+	var databaseDown, mutationsDown atomic.Bool
+	check := func(down *atomic.Bool) func(context.Context) error {
+		return func(context.Context) error {
+			if down.Load() {
+				return errors.New("credentials used by the probe")
+			}
+			return nil
+		}
+	}
+	authority := &drainAuthority{entered: make(chan struct{}), release: make(chan struct{})}
+	s, listeners, public, privateTLS := testServer(t, authority, check(&databaseDown), check(&mutationsDown))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.serve(ctx, listeners) }()
+	publicURL := "https://" + listeners[0].Addr().String()
+	opsURL := "http://" + listeners[2].Addr().String()
+	ops := &http.Client{Timeout: time.Second}
+	waitReadinessCode(t, ops, opsURL, http.StatusOK)
+
+	for _, path := range []string{"/livez", "/readyz", "/metrics", ioriv1.InternalControllerService_ListTargets_FullMethodName} {
+		if code, _ := get(t, public, publicURL+path); code != http.StatusNotFound {
+			t.Fatalf("public %s status = %d", path, code)
+		}
+	}
+	if code, _ := get(t, ops, opsURL+"/operations/id"); code != http.StatusNotFound {
+		t.Fatalf("operations listener exposed API: %d", code)
+	}
+	if code, body := get(t, ops, opsURL+"/metrics"); code != http.StatusOK || body != "iori_test 1\n" {
+		t.Fatalf("operations metrics = %d %s", code, body)
+	}
+
+	mutationsDown.Store(true)
+	requireReadiness(t, ops, opsURL, http.StatusOK, readinessResponse{Status: "ready"})
+	mutationsDown.Store(false)
+	databaseDown.Store(true)
+	requireReadiness(t, ops, opsURL, http.StatusServiceUnavailable, readinessResponse{Status: "not_ready"})
+	if code, _ := get(t, ops, opsURL+"/livez"); code != http.StatusOK {
+		t.Fatalf("database failure changed liveness: %d", code)
+	}
+	databaseDown.Store(false)
+
+	noClientCert := privateTLS.Clone()
+	noClientCert.Certificates = nil
+	requirePrivateCode(t, listeners[1].Addr().String(), noClientCert, codes.Unavailable)
+	requirePrivateCode(t, listeners[1].Addr().String(), privateTLS, codes.Unimplemented)
+
+	response := make(chan struct {
+		code int
+		err  error
+	}, 1)
+	go func() {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, publicURL+"/operations/id", nil)
+		if err == nil {
+			request.Header.Set("Authorization", "Bearer fixture")
+			// The caller stays connected when the server receives its stop signal.
+			resp, requestErr := public.Do(request.WithContext(context.WithoutCancel(ctx)))
+			if requestErr == nil {
+				_ = resp.Body.Close()
+				response <- struct {
+					code int
+					err  error
+				}{resp.StatusCode, nil}
+				return
+			}
+			err = requestErr
+		}
+		response <- struct {
+			code int
+			err  error
+		}{err: err}
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-authority.release:
+		default:
+			close(authority.release)
+		}
+	})
+	select {
+	case <-authority.entered:
+	case <-time.After(time.Second):
+		t.Fatal("request did not reach public admission")
+	}
+	cancel()
+	waitReadinessCode(t, ops, opsURL, http.StatusServiceUnavailable)
+	requireReadiness(t, ops, opsURL, http.StatusServiceUnavailable, readinessResponse{Status: "shutting_down"})
+	close(authority.release)
+	reply := <-response
+	if reply.err != nil || reply.code != http.StatusUnauthorized {
+		t.Fatalf("accepted request did not drain: %+v", reply)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("graceful shutdown: %v", err)
+	}
+}
+
+func TestListenerFailureClosesOtherSurfaces(t *testing.T) {
+	s, listeners, _, _ := testServer(t, &drainAuthority{}, healthy, healthy)
+	done := make(chan error, 1)
+	go func() { done <- s.serve(t.Context(), listeners) }()
+	waitReadinessCode(t, &http.Client{Timeout: time.Second}, "http://"+listeners[2].Addr().String(), http.StatusOK)
+	if err := listeners[2].Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err == nil || err.Error() != "operations HTTP listener stopped unexpectedly" {
+			t.Fatalf("unexpected listener failure result: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("server did not observe lost operations listener")
+	}
+	for _, listener := range listeners[:2] {
+		conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+		if err == nil {
+			_ = conn.Close()
+			t.Fatalf("listener %s remained open", listener.Addr())
+		}
+	}
+}
+
+func TestPrivateHandshakeCannotHoldShutdown(t *testing.T) {
+	s, listeners, _, privateTLS := testServer(t, &drainAuthority{}, healthy, healthy)
+	s.config.ShutdownTimeout = time.Second
+	handshake := make(chan struct{}, 2)
+	listeners[1] = handshakeListener{listeners[1], handshake}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.serve(ctx, listeners) }()
+	ops, opsURL := &http.Client{Timeout: time.Second}, "http://"+listeners[2].Addr().String()
+	waitReadinessCode(t, ops, opsURL, http.StatusOK)
+
+	privateAddress := listeners[1].Addr().String()
+	controllerConn, err := grpc.NewClient(privateAddress, grpc.WithTransportCredentials(credentials.NewTLS(privateTLS)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer controllerConn.Close()
+	controller := ioriv1.NewInternalControllerServiceClient(controllerConn)
+	report := func() error {
+		callCtx, release := context.WithTimeout(t.Context(), time.Second)
+		defer release()
+		callCtx = metadata.AppendToOutgoingContext(callCtx, "authorization", "Bearer fixture")
+		_, err := controller.ReportStatus(callCtx, &ioriv1.ReportStatusRequest{})
+		return err
+	}
+	if err := report(); status.Code(err) != codes.Unimplemented {
+		t.Fatalf("established transport did not reach test handler: %v", err)
+	}
+	select {
+	case <-handshake:
+	default:
+		t.Fatal("control RPC did not establish the first handshake")
+	}
+
+	conn, err := net.DialTimeout("tcp", privateAddress, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	select {
+	case <-handshake:
+	case <-time.After(time.Second):
+		t.Fatal("private handshake did not start")
+	}
+	cancel()
+	waitReadinessCode(t, ops, opsURL, http.StatusServiceUnavailable)
+	rejected := status.Convert(report())
+	details := rejected.Details()
+	if rejected.Code() != codes.Unavailable || len(details) != 1 {
+		t.Fatalf("draining private API did not return a canonical refusal: %v", rejected)
+	}
+	info, ok := details[0].(*errdetails.ErrorInfo)
+	if !ok || info.Domain != apierror.Domain || info.Reason != "DEPENDENCY_UNAVAILABLE" ||
+		info.Metadata["nextAction"] != "retry_same_request" || info.Metadata["retryable"] != "true" {
+		t.Fatalf("draining private API returned unexpected error details: %v", details)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrShutdownTimeout) {
+			t.Fatalf("shutdown result = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("private handshake held shutdown past its deadline")
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("private handshake socket remained open: %v", err)
+	}
+}
+
+type drainAuthority struct {
+	entered, release chan struct{}
+}
+
+func (a *drainAuthority) Authenticate(ctx context.Context, _ string) (access.Actor, error) {
+	close(a.entered)
+	select {
+	case <-a.release:
+		return access.Actor{}, access.ErrUnauthenticated
+	case <-ctx.Done():
+		return access.Actor{}, ctx.Err()
+	}
+}
+
+func (*drainAuthority) Check(context.Context, access.Actor, string, string) (bool, error) {
+	return false, access.ErrUnavailable
+}
+
+type verifiedController struct{}
+
+func (verifiedController) VerifyController(context.Context, *x509.Certificate, string) (access.Actor, error) {
+	return access.Actor{SubjectID: "service_account:controller", ClientID: "client", ExpiresAt: time.Now().Add(time.Minute)}, nil
+}
+
+type handshakeListener struct {
+	net.Listener
+	started chan struct{}
+}
+
+func (l handshakeListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &handshakeConn{Conn: conn, started: l.started}, nil
+}
+
+type handshakeConn struct {
+	net.Conn
+	started chan struct{}
+	once    sync.Once
+}
+
+func (c *handshakeConn) SetDeadline(deadline time.Time) error {
+	if !deadline.IsZero() {
+		c.once.Do(func() { c.started <- struct{}{} })
+	}
+	return c.Conn.SetDeadline(deadline)
+}
+
+func healthy(context.Context) error { return nil }
+
+func testServer(t *testing.T, authority access.Authority, database, mutation func(context.Context) error) (*Server, [3]net.Listener, *http.Client, *tls.Config) {
+	t.Helper()
+	var listeners [3]net.Listener
+	for i := range listeners {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		listeners[i] = listener
+		t.Cleanup(func() { _ = listener.Close() })
+	}
+	publicCert := testCert(t, x509.ExtKeyUsageServerAuth)
+	privateCert := testCert(t, x509.ExtKeyUsageServerAuth)
+	clientCert := testCert(t, x509.ExtKeyUsageClientAuth)
+	roots := func(cert tls.Certificate) *x509.CertPool {
+		result := x509.NewCertPool()
+		result.AddCert(cert.Leaf)
+		return result
+	}
+	probes := newProbes(database, mutation, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "iori_test 1\n")
+	}))
+	public, err := apihttp.NewWithAdmission(&service.Service{}, authority, false, probes.accepting.Load)
+	if err != nil {
+		t.Fatal(err)
+	}
+	private, err := apigrpc.NewWithAdmission(privateCert, roots(clientCert), verifiedController{}, &ioriv1.UnimplementedInternalControllerServiceServer{}, &operation.UnimplementedOperationServiceServer{}, probes.accepting.Load)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{PublicAddress: listeners[0].Addr().String(), PrivateAddress: listeners[1].Addr().String(), OpsAddress: listeners[2].Addr().String(), ShutdownTimeout: 3 * time.Second}
+	server := &Server{config: cfg, public: newHTTPServer(public), private: private, ops: newHTTPServer(probes), probes: probes}
+	server.public.TLSConfig = &tls.Config{Certificates: []tls.Certificate{publicCert}}
+	publicClient := &http.Client{
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots(publicCert)}},
+		Timeout:   4 * time.Second,
+	}
+	t.Cleanup(publicClient.CloseIdleConnections)
+	return server, listeners, publicClient, &tls.Config{RootCAs: roots(privateCert), Certificates: []tls.Certificate{clientCert}}
+}
+
+func testCert(t *testing.T, usage x509.ExtKeyUsage) tls.Certificate {
+	t.Helper()
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{usage},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, public, private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: private, Leaf: leaf}
+}
+
+func requirePrivateCode(t *testing.T, address string, tlsConfig *tls.Config, code codes.Code) {
+	t.Helper()
+	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer fixture")
+	_, err = ioriv1.NewInternalControllerServiceClient(conn).ListTargets(ctx, &ioriv1.ListTargetsRequest{})
+	if status.Code(err) != code {
+		t.Fatalf("private response = %v, want %s", err, code)
+	}
+}
+
+func waitReadinessCode(t *testing.T, client *http.Client, address string, code int) {
+	t.Helper()
+	deadline := time.After(time.Second)
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		res, err := client.Get(address + "/readyz")
+		if err == nil {
+			_ = res.Body.Close()
+			if res.StatusCode == code {
+				return
+			}
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("operations listener did not return %d", code)
+		case <-tick.C:
+		}
+	}
+}
+
+func get(t *testing.T, client *http.Client, url string) (int, string) {
+	t.Helper()
+	res, err := client.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res.StatusCode, string(body)
+}
+
+func requireReadiness(t *testing.T, client *http.Client, address string, code int, want readinessResponse) {
+	t.Helper()
+	gotCode, body := get(t, client, address+"/readyz")
+	var got readinessResponse
+	if gotCode != code || json.Unmarshal([]byte(body), &got) != nil || got != want {
+		t.Fatalf("readiness status = %d %s, want %d %+v", gotCode, body, code, want)
+	}
+}

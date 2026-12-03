@@ -24,6 +24,23 @@ func (reservationFixtureWAL) Open(_ context.Context, primary Primary) (WALApprov
 
 func (reservationFixtureWAL) Confirm(context.Context, WALApproval, WALBoundary) error { return nil }
 
+type readinessFixtureWAL struct {
+	reservationFixtureWAL
+	wrongPrimary bool
+}
+
+func (w readinessFixtureWAL) Open(ctx context.Context, primary Primary) (WALApproval, error) {
+	approval, err := w.reservationFixtureWAL.Open(ctx, primary)
+	if w.wrongPrimary {
+		approval.Primary.NodeName = "other-primary"
+	}
+	return approval, err
+}
+
+func (readinessFixtureWAL) Confirm(context.Context, WALApproval, WALBoundary) error {
+	return errors.New("standby flush unavailable")
+}
+
 func TestW2StoreMigrationAndReservationBoundaries(t *testing.T) {
 	socket := os.Getenv("IORI_DL01_SOCKET")
 	if socket == "" {
@@ -73,6 +90,87 @@ func TestW2StoreMigrationAndReservationBoundaries(t *testing.T) {
 	if err := repo.CheckRuntime(ctx); err != nil {
 		t.Fatal(err)
 	}
+
+	t.Run("readiness_checks_the_runtime_database_without_confirming_a_write", func(t *testing.T) {
+		ctx := t.Context()
+		if err := repo.CheckDatabase(ctx); err != nil {
+			t.Fatalf("serving migrated database failed check: %v", err)
+		}
+		if err := repo.CheckMutationDurability(ctx); err != nil {
+			t.Fatalf("confirmed WAL boundary failed check: %v", err)
+		}
+		unconfirmed := &Store{pool: runtime, authority: readinessFixtureWAL{}}
+		if err := unconfirmed.CheckDatabase(ctx); err != nil {
+			t.Fatalf("database readiness depended on remote flush: %v", err)
+		}
+		if err := unconfirmed.CheckMutationDurability(ctx); !errors.Is(err, ErrWALUnavailable) {
+			t.Fatalf("unconfirmed mutation readiness passed: %v", err)
+		}
+		if err := (&Store{pool: admin, authority: reservationFixtureWAL{}}).CheckDatabase(ctx); err == nil {
+			t.Fatal("database readiness accepted the migration login")
+		}
+		t.Run("rejects_a_runtime_login_that_can_assume_an_rls_bypass_role", func(t *testing.T) {
+			reservationFixtureExec(t, cluster, `CREATE ROLE iori_w2_rls_bypass NOLOGIN BYPASSRLS`)
+			t.Cleanup(func() {
+				cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if _, err := cluster.Exec(cleanup, `DROP ROLE iori_w2_rls_bypass`); err != nil {
+					t.Errorf("remove elevated test role: %v", err)
+				}
+			})
+			reservationFixtureExec(t, cluster, `GRANT iori_w2_rls_bypass TO iori_w2_store_runtime WITH INHERIT FALSE, SET TRUE`)
+			if err := repo.CheckDatabase(t.Context()); err == nil {
+				t.Fatal("database readiness accepted an assumable RLS bypass role")
+			}
+		})
+		fenced := &Store{pool: runtime, authority: readinessFixtureWAL{wrongPrimary: true}}
+		if err := fenced.CheckDatabase(ctx); !errors.Is(err, ErrWALUnavailable) {
+			t.Fatalf("database readiness accepted a different primary: %v", err)
+		}
+		_, err := runtime.Exec(ctx, `UPDATE iori.schema_migrations SET checksum = checksum`)
+		assertReservationSQLState(t, err, "42501")
+
+		latest := migrations[len(migrations)-1]
+		checksum := sha256.Sum256([]byte(latest.sql))
+		_, err = admin.Exec(ctx, `UPDATE iori.schema_migrations SET checksum = $2 WHERE version = $1`, latest.version, make([]byte, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.CheckDatabase(ctx); err == nil {
+			t.Fatal("database readiness accepted a mismatched checksum")
+		}
+		_, err = admin.Exec(ctx, `UPDATE iori.schema_migrations SET checksum = $2 WHERE version = $1`, latest.version, checksum[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = admin.Exec(ctx, `DELETE FROM iori.schema_migrations WHERE version = $1`, latest.version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.CheckDatabase(ctx); err == nil {
+			t.Fatal("database readiness accepted an incomplete migration history")
+		}
+		if err := Migrate(ctx, admin); err != nil {
+			t.Fatalf("restore test migration: %v", err)
+		}
+		if err := repo.CheckDatabase(ctx); err != nil {
+			t.Fatalf("database readiness stayed closed after migration: %v", err)
+		}
+		next := latest.version + 1
+		_, err = admin.Exec(ctx, `INSERT INTO iori.schema_migrations (version, checksum) VALUES ($1, $2)`, next, checksum[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.CheckDatabase(ctx); err != nil {
+			t.Fatalf("database readiness interrupted rollout with its required schema present: %v", err)
+		}
+		if err := Migrate(ctx, admin); err == nil {
+			t.Fatal("migrator accepted an unknown migration")
+		}
+		if _, err := admin.Exec(ctx, `DELETE FROM iori.schema_migrations WHERE version = $1`, next); err != nil {
+			t.Fatal(err)
+		}
+	})
 
 	t.Run("legacy_environment_and_receipt_survive_upgrade", func(t *testing.T) {
 		env, err := repo.GetEnvironment(t.Context(), "legacy-environment")

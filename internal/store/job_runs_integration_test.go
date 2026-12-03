@@ -82,7 +82,11 @@ func TestW3StoreJobRuns(t *testing.T) {
 			return err
 		}
 		defer func() { _ = tx.Rollback(t.Context()) }()
-		for _, m := range []migration{{20261128100000, vaultIntentsSQL}, {20261128090000, jobRunsSQL}} {
+		for _, m := range []migration{
+			{20261128110000, runtimeReadinessSQL},
+			{20261128100000, vaultIntentsSQL},
+			{20261128090000, jobRunsSQL},
+		} {
 			if err := m.run(ctx, tx, true); err != nil {
 				return err
 			}

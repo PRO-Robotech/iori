@@ -1,0 +1,223 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+// Package apiserver runs the public, controller, and operations listeners.
+package apiserver
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"google.golang.org/grpc"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/apigrpc"
+	"github.com/PRO-Robotech/iori/internal/apihttp"
+	"github.com/PRO-Robotech/iori/internal/service"
+)
+
+// Config explicitly assigns each listener and its transport credentials.
+type Config struct {
+	PublicAddress, PrivateAddress, OpsAddress string
+	PublicCertificate, PrivateCertificate     tls.Certificate
+	ControllerRoots                           *x509.CertPool
+	ShutdownTimeout                           time.Duration
+	CeremonyAvailable                         bool
+}
+
+// Dependencies supplies the assembled API and ownership of each admission path.
+// PublicAuthority must be the authority used to construct Service.
+// ControllerVerifier must authenticate with PrivateAuthority.
+type Dependencies struct {
+	Service                 *service.Service
+	PublicAuthority         access.Authority
+	PrivateAuthority        access.Authority
+	ControllerVerifier      apigrpc.ControllerVerifier
+	CheckDatabase           func(context.Context) error
+	CheckMutationDurability func(context.Context) error
+	Metrics                 http.Handler
+}
+
+// ErrShutdownTimeout reports expiry of the shared listener drain budget.
+var ErrShutdownTimeout = errors.New("API listener shutdown budget expired")
+
+// Server owns a single use of the configured listeners.
+type Server struct {
+	config  Config
+	public  *http.Server
+	private *apigrpc.Server
+	ops     *http.Server
+	probes  *probes
+	started atomic.Bool
+}
+
+// New validates listener and dependency configuration before binding any ports.
+func New(cfg Config, deps Dependencies) (*Server, error) {
+	if err := validateConfig(cfg); err != nil {
+		return nil, err
+	}
+	if deps.Service == nil || deps.PublicAuthority == nil || deps.PrivateAuthority == nil || deps.ControllerVerifier == nil {
+		return nil, errors.New("API requires a service and both admission authorities")
+	}
+	if deps.CheckDatabase == nil || deps.CheckMutationDurability == nil || deps.Metrics == nil {
+		return nil, errors.New("API requires database and mutation probes and a metrics handler")
+	}
+	controller := deps.Service.Controller(deps.PrivateAuthority)
+	if controller == nil {
+		return nil, errors.New("API requires an enabled controller service")
+	}
+	probes := newProbes(deps.CheckDatabase, deps.CheckMutationDurability, deps.Metrics)
+	public, err := apihttp.NewWithAdmission(deps.Service, deps.PublicAuthority, cfg.CeremonyAvailable, probes.accepting.Load)
+	if err != nil {
+		return nil, errors.New("could not register public API")
+	}
+	private, err := apigrpc.NewWithAdmission(cfg.PrivateCertificate, cfg.ControllerRoots, deps.ControllerVerifier, controller, controller.Operations(), probes.accepting.Load)
+	if err != nil {
+		return nil, errors.New("could not register private API")
+	}
+	server := &Server{config: cfg, public: newHTTPServer(public), private: private, ops: newHTTPServer(probes), probes: probes}
+	server.public.TLSConfig = &tls.Config{
+		Certificates: []tls.Certificate{cfg.PublicCertificate},
+		MinVersion:   tls.VersionTLS12,
+	}
+	return server, nil
+}
+
+func validateConfig(cfg Config) error {
+	for _, listener := range cfg.listeners() {
+		host, port, err := net.SplitHostPort(listener.address)
+		portNumber, portErr := strconv.ParseUint(port, 10, 16)
+		if err != nil || portErr != nil || portNumber == 0 || strings.ContainsAny(host, " \t\r\n/?#@") {
+			return fmt.Errorf("%s listener requires an explicit TCP address and port", listener.name)
+		}
+	}
+	if cfg.PublicAddress == cfg.PrivateAddress || cfg.PublicAddress == cfg.OpsAddress || cfg.PrivateAddress == cfg.OpsAddress {
+		return errors.New("API listeners require distinct addresses")
+	}
+	if cfg.ShutdownTimeout <= 0 {
+		return errors.New("API listeners require a positive shutdown timeout")
+	}
+	if !validServerCertificate(cfg.PublicCertificate) || !validServerCertificate(cfg.PrivateCertificate) {
+		return errors.New("API requires valid public and private server certificates and keys")
+	}
+	if cfg.ControllerRoots == nil || cfg.ControllerRoots.Equal(x509.NewCertPool()) {
+		return errors.New("private API requires explicit controller client trust roots")
+	}
+	return nil
+}
+
+func newHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 2 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      7 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    32 << 10,
+		// net/http can log unconstrained TLS and panic details.
+		ErrorLog: log.New(io.Discard, "", 0),
+	}
+}
+
+type listenerAddress struct {
+	name, address string
+}
+
+func (cfg Config) listeners() [3]listenerAddress {
+	return [3]listenerAddress{{"public HTTPS", cfg.PublicAddress}, {"private gRPC", cfg.PrivateAddress}, {"operations HTTP", cfg.OpsAddress}}
+}
+
+// Run binds all three surfaces before serving any. Cancellation first withdraws
+// readiness, then drains both APIs and finally closes the operations listener.
+func (s *Server) Run(ctx context.Context) error {
+	if !s.started.CompareAndSwap(false, true) {
+		return errors.New("API server has already run")
+	}
+	var listeners [3]net.Listener
+	binder := net.ListenConfig{}
+	for i, surface := range s.config.listeners() {
+		listener, err := binder.Listen(ctx, "tcp", surface.address)
+		if err != nil {
+			s.private.Stop()
+			if ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("could not bind %s listener", surface.name)
+		}
+		listeners[i] = listener
+		defer listener.Close()
+	}
+	if ctx.Err() != nil {
+		s.private.Stop()
+		return nil
+	}
+	return s.serve(ctx, listeners)
+}
+
+type listenerResult struct {
+	name string
+	err  error
+}
+
+func (s *Server) serve(ctx context.Context, listeners [3]net.Listener) error {
+	private := &privateListener{Listener: listeners[1], conns: make(map[*privateConn]struct{})}
+	results := make(chan listenerResult, len(listeners))
+	surfaces := s.config.listeners()
+	s.probes.accepting.Store(true)
+	go func() { results <- listenerResult{surfaces[0].name, s.public.ServeTLS(listeners[0], "", "")} }()
+	go func() { results <- listenerResult{surfaces[1].name, s.private.Serve(private)} }()
+	// ServeSurface v1.16.1 waits for context cancellation before returning
+	// Serve errors. This process must treat failure of any listener as terminal.
+	go func() { results <- listenerResult{surfaces[2].name, s.ops.Serve(listeners[2])} }()
+	var failure error
+	remaining := len(listeners)
+	select {
+	case <-ctx.Done():
+	case result := <-results:
+		failure = fmt.Errorf("%s listener stopped unexpectedly", result.name)
+		remaining--
+	}
+	s.probes.accepting.Store(false)
+
+	drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.config.ShutdownTimeout)
+	defer cancel()
+	s.public.SetKeepAlivesEnabled(false)
+	apiDone := make(chan struct{})
+	go func() {
+		var group sync.WaitGroup
+		group.Go(func() { _ = s.public.Shutdown(drain) })
+		group.Go(s.private.GracefulStop)
+		group.Wait()
+		close(apiDone)
+	}()
+	select {
+	case <-apiDone:
+		_ = s.ops.Shutdown(drain)
+	case <-drain.Done():
+	}
+	if drain.Err() != nil {
+		_ = s.public.Close()
+		private.forceClose()
+		_ = s.ops.Close()
+		return errors.Join(failure, ErrShutdownTimeout)
+	}
+	for range remaining {
+		result := <-results
+		if result.err != nil && !errors.Is(result.err, http.ErrServerClosed) && !errors.Is(result.err, grpc.ErrServerStopped) {
+			failure = errors.Join(failure, fmt.Errorf("%s listener stopped unexpectedly", result.name))
+		}
+	}
+	return failure
+}
