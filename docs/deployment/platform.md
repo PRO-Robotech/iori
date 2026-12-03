@@ -61,6 +61,13 @@ PG_BINDIR=/usr/lib/postgresql/18/bin GOFLAGS=-race ./scripts/test-dl01.sh \
   '^Test(W3SpecDeclarations|W3StoreJobRuns)$'
 ```
 
+Намерения Secret и Config проверяются с временным PostgreSQL и HTTPS-ответами управляемого Vault. Сценарий проводит запрос через публичный API и штатный клиент KV v2. После потери ответа на `CAS=0` новый запрос восстанавливает квитанцию по `subkeys`, а чтение значений проходит отдельный допуск и аудит.
+
+```bash
+PG_BINDIR=/usr/lib/postgresql/18/bin GOFLAGS=-race ./scripts/test-dl01.sh \
+  '^Test(W3VaultHTTPS|W3StoreVaultIntent)$'
+```
+
 Локальный сценарий W5 проводит назначенного контроллера через приватный gRPC с mTLS, публикует `ReportStatus` и проверяет статус той же ревизии через HTTPS. Он проверяет восстановление квитанции, свежесть наблюдения и снятие маршрута под действующим ограждением. В сценарии используются реальный PostgreSQL и управляемые авторитеты владельцев эффектов.
 
 ```bash
