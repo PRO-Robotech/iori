@@ -16,12 +16,16 @@ DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 DNS_SUBDOMAIN = rf"{DNS_LABEL}(?:\.{DNS_LABEL})*"
 REPOSITORY_PATH = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
 PLATFORM = {"os": "linux", "architecture": "amd64"}
+V5_IMAGES = {
+    "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
+}
 RELEASE_IMAGES = {
     1: {"iori-portal", "iori-migrate"},
     2: {"iori-portal", "iori-migrate", "iori-registry-owner"},
     3: {"iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner"},
     4: {"iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner"},
-    5: {"iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback"},
+    5: V5_IMAGES,
+    6: V5_IMAGES,
 }
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"
@@ -102,7 +106,8 @@ def release_image(path, component):
         raise ValueError("unsupported component release metadata")
     images = RELEASE_IMAGES[version]
     components = release["components"]
-    if not isinstance(components, dict) or set(components) != {"iori", *images}:
+    executables = {"iori", "iori-admin"} if version >= 6 else {"iori"}
+    if not isinstance(components, dict) or set(components) != executables | images:
         raise ValueError("unexpected release components")
     if component not in images:
         raise ValueError(f"{component} is absent from component release metadata version {version}")

@@ -21,9 +21,12 @@ SCRIPTS = Path(__file__).resolve().parent
 REVISION = "a" * 40
 OWNER = "iori-vault-role-owner"
 WORKLOAD = "iori-workload-readback"
+ADMIN = "iori-admin"
+ADMIN_PATH = "bin/iori-admin"
 WORKLOAD_CONTRACT = "contracts/workload-readback.sql"
 V4_COMPONENTS = ("iori", "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", OWNER)
-COMPONENTS = (*V4_COMPONENTS, WORKLOAD)
+V5_COMPONENTS = (*V4_COMPONENTS, WORKLOAD)
+COMPONENTS = (*V5_COMPONENTS, ADMIN)
 
 
 class ReleaseComponentsTest(unittest.TestCase):
@@ -69,25 +72,120 @@ class ReleaseComponentsTest(unittest.TestCase):
         checksums.write_text("".join(entries), encoding="ascii")
 
     def remove_component(self, name):
-        del self.metadata["components"][name]
-        shutil.rmtree(self.bundle / "oci" / name)
-        (self.bundle / "evidence" / f"{name}.go-version-m.txt").unlink()
+        component = self.metadata["components"].pop(name)
+        artifact = self.bundle / component["path"]
+        if "digest" in component:
+            shutil.rmtree(artifact)
+        else:
+            artifact.unlink()
+        (self.bundle / component["buildInfo"]["path"]).unlink()
 
     def remove_kaname_contracts(self):
         for name in ("kanameCatalog", "kanameInstallation"):
             contract = self.metadata["contracts"].pop(name)
             (self.bundle / contract["path"]).unlink()
 
+    def downgrade_to_v5(self):
+        self.remove_component(ADMIN)
+        self.metadata["version"] = 5
+        self.update_bundle()
+
     def downgrade_to_v4(self):
+        self.downgrade_to_v5()
         self.remove_component(WORKLOAD)
         del self.metadata["contracts"]["workloadReadback"]
         (self.bundle / WORKLOAD_CONTRACT).unlink()
         self.metadata["version"] = 4
         self.update_bundle()
 
-    def test_v5_includes_verified_workload_reader_and_database_contract(self):
-        self.assertEqual(self.metadata["version"], 5)
+    def test_v6_includes_verified_native_admin(self):
+        self.assertEqual(self.metadata["version"], 6)
         self.assertEqual(set(self.metadata["components"]), set(COMPONENTS))
+        self.assertEqual({path.name for path in (self.bundle / "bin").iterdir()}, {"iori", ADMIN})
+        admin = self.bundle / ADMIN_PATH
+        self.assertEqual(admin.stat().st_mode & 0o777, 0o755)
+        self.assertFalse((self.bundle / "oci" / ADMIN).exists())
+        build_info = self.bundle / "evidence/iori-admin.go-version-m.txt"
+        digest = hashlib.sha256(admin.read_bytes()).hexdigest()
+        self.assertEqual(self.metadata["components"][ADMIN], {
+            "path": ADMIN_PATH, "sha256": digest,
+            "buildInfo": {
+                "path": "evidence/iori-admin.go-version-m.txt", "sha256": hashlib.sha256(build_info.read_bytes()).hexdigest(),
+            },
+        })
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{ADMIN} sha256:{digest}", result.stdout)
+        self.assertEqual(self.render("workload-readback").returncode, 0)
+
+    def test_v6_rejects_missing_native_admin(self):
+        self.assertEqual(self.metadata["version"], 6)
+        self.remove_component(ADMIN)
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected release components", result.stderr)
+        self.assertEqual(self.render().returncode, 1)
+
+    def test_v6_rejects_tampered_native_admin_even_if_checksums_are_updated(self):
+        self.assertEqual(self.metadata["version"], 6)
+        admin = self.bundle / ADMIN_PATH
+        admin.write_bytes(b"different native admin\n")
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("checksum mismatch: bin/iori-admin", result.stderr)
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("release evidence does not match bundle: bin/iori-admin", result.stderr)
+
+    def test_v6_requires_the_exact_native_binary_inventory(self):
+        admin = self.bundle / ADMIN_PATH
+        original = self.root / ADMIN
+        admin.rename(original)
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected native binary inventory", result.stderr)
+        original.rename(admin)
+        (admin.parent / "other-cli").write_bytes(b"undeclared executable\n")
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected native binary inventory", result.stderr)
+
+    def test_v6_rejects_native_admin_without_executable_mode(self):
+        self.assertEqual(self.metadata["version"], 6)
+        (self.bundle / ADMIN_PATH).chmod(0o644)
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("invalid CLI mode: iori-admin", result.stderr)
+
+    def test_v6_rejects_mismatched_native_admin_metadata(self):
+        self.assertEqual(self.metadata["version"], 6)
+        exact = self.metadata["components"][ADMIN]
+        for entry in ({**exact, "path": "bin/iori"}, {**exact, "sha256": "b" * 64},
+                      {**exact, "digest": "sha256:" + exact["sha256"]},
+                      {**exact, "buildInfo": self.metadata["components"]["iori"]["buildInfo"]}):
+            with self.subTest(entry=entry):
+                self.metadata["components"][ADMIN] = entry
+                self.update_bundle()
+                result = self.verify()
+                self.assertEqual(result.returncode, 1)
+                self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
+
+    def test_v6_rejects_unknown_or_noninteger_versions(self):
+        self.assertEqual(self.metadata["version"], 6)
+        for version in (7, "6", 6.0, True):
+            with self.subTest(version=version):
+                self.metadata["version"] = version
+                self.update_bundle()
+                self.assertIn("release metadata does not match requested component profile", self.verify().stderr)
+                self.assertIn("unsupported component release metadata", self.render().stderr)
+
+    def test_v5_includes_verified_workload_reader_and_database_contract(self):
+        self.downgrade_to_v5()
+        self.assertEqual(set(self.metadata["components"]), set(V5_COMPONENTS))
         data = (self.bundle / WORKLOAD_CONTRACT).read_bytes()
         source = SCRIPTS.parent / "deploy/postgresql/20261204090000_workload_readback.sql"
         self.assertEqual(data, source.read_bytes())
@@ -99,6 +197,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn(f"{WORKLOAD} {self.metadata['components'][WORKLOAD]['digest']}", result.stdout)
 
     def test_v5_requires_exact_workload_reader_inventory(self):
+        self.downgrade_to_v5()
         self.remove_component(WORKLOAD)
         self.update_bundle()
         result = self.verify()
@@ -107,6 +206,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(self.render("workload-readback").returncode, 1)
 
     def test_v5_rejects_invalid_database_contract_metadata(self):
+        self.downgrade_to_v5()
         contracts = self.metadata["contracts"]
         exact = contracts["workloadReadback"]
         for entry in (None, {**exact, "path": "contracts/other.sql"}, {**exact, "sha256": "b" * 64},
@@ -122,6 +222,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "unexpected release contract|release evidence does not match bundle")
 
     def test_v5_rejects_unlisted_contract_and_changed_database_contract_contents(self):
+        self.downgrade_to_v5()
         unexpected = self.bundle / "contracts/unlisted.sql"
         unexpected.write_text("unlisted\n", encoding="ascii")
         self.update_bundle()
@@ -148,6 +249,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn(f"{WORKLOAD} is absent from component release metadata version 4", result.stderr)
 
     def test_v4_rejects_v5_database_contract(self):
+        self.downgrade_to_v5()
         self.remove_component(WORKLOAD)
         self.metadata["version"] = 4
         self.update_bundle()
@@ -271,9 +373,13 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component(V4_COMPONENTS)
 
     def test_v5_signed_evidence_requires_workload_reader_sbom_and_provenance(self):
+        self.downgrade_to_v5()
+        self.assert_signed_evidence_requires_component(V5_COMPONENTS)
+
+    def test_v6_signed_evidence_requires_admin_sbom_and_provenance(self):
         self.assert_signed_evidence_requires_component(COMPONENTS)
 
-    def test_v5_sbom_build_scans_every_component(self):
+    def assert_sbom_build_scans_every_component(self, components):
         build = runpy.run_path(str(SCRIPTS / "build-release-sbom.py"))["build"]
         output = self.root / "sbom-output"
         scanned = []
@@ -287,8 +393,15 @@ class ReleaseComponentsTest(unittest.TestCase):
 
         with patch.dict(build.__globals__, {"install_scanner": lambda *_: (None, None, None), "generate": generate}):
             self.assertEqual(build(self.bundle, REVISION, None, output), output)
-        self.assertEqual(scanned, sorted(COMPONENTS))
-        self.assertEqual({path.name for path in output.iterdir()}, {f"{name}.spdx.json" for name in COMPONENTS})
+        self.assertEqual(scanned, sorted(components))
+        self.assertEqual({path.name for path in output.iterdir()}, {f"{name}.spdx.json" for name in components})
+
+    def test_v5_sbom_build_scans_every_component(self):
+        self.downgrade_to_v5()
+        self.assert_sbom_build_scans_every_component(V5_COMPONENTS)
+
+    def test_v6_sbom_build_scans_every_component(self):
+        self.assert_sbom_build_scans_every_component(COMPONENTS)
 
 
 if __name__ == "__main__":

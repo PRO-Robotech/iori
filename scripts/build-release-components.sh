@@ -66,7 +66,7 @@ fi
 
 (
     cd -- "$source_dir"
-    for component in iori iori-portal iori-migrate iori-registry-owner iori-wal-owner iori-vault-role-owner iori-workload-readback; do
+    for component in iori iori-admin iori-portal iori-migrate iori-registry-owner iori-wal-owner iori-vault-role-owner iori-workload-readback; do
         GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -buildvcs=false -mod=readonly -trimpath -ldflags=-buildid= \
             -o "$binaries/$component" "./cmd/$component"
         go version -m "$binaries/$component" | sed '1d' > "$bundle/evidence/$component.go-version-m.txt"

@@ -19,6 +19,7 @@ CONFIG_TYPE = "application/vnd.oci.image.config.v1+json"
 MANIFEST_TYPE = "application/vnd.oci.image.manifest.v1+json"
 INDEX_TYPE = "application/vnd.oci.image.index.v1+json"
 LAYER_TYPE = "application/vnd.oci.image.layer.v1.tar"
+NATIVE_COMPONENTS = ("iori", "iori-admin")
 IMAGE_COMPONENTS = (
     "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
 )
@@ -139,8 +140,9 @@ def write_checksums(bundle, epoch):
         if path.is_file()
     ]
     checksums.write_bytes("".join(lines).encode("utf-8"))
+    executables = {bundle / "bin" / name for name in NATIVE_COMPONENTS}
     for path in [bundle, *bundle.rglob("*")]:
-        path.chmod(0o755 if path.is_dir() or path == bundle / "bin/iori" else 0o644)
+        path.chmod(0o755 if path.is_dir() or path in executables else 0o644)
         os.utime(path, (epoch, epoch))
 
 
@@ -152,10 +154,10 @@ def main():
     epoch = int(source_epoch)
     created = datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 
-    cli = bundle / "bin/iori"
-    cli.parent.mkdir()
-    shutil.copyfile(binaries / "iori", cli)
-    components = {"iori": evidence(bundle, cli)}
+    (bundle / "bin").mkdir()
+    components = {
+        name: copy_evidence(binaries, bundle, name, f"bin/{name}") for name in NATIVE_COMPONENTS
+    }
     for name in IMAGE_COMPONENTS:
         components[name] = write_image(bundle, binaries / name, revision, epoch, created)
     for name, component in components.items():
@@ -165,7 +167,7 @@ def main():
     if not protobuf.is_file() or protobuf.stat().st_size == 0:
         raise ValueError("Expected the generated Iori protobuf descriptor")
     write_json(bundle / "release.json", {
-        "version": 5,
+        "version": 6,
         "artifact": "iori-release-components",
         "sourceRevision": revision,
         "goVersion": go_version,

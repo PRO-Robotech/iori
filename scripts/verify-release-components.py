@@ -19,12 +19,16 @@ IMAGE_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 IMAGE_CONFIG = "application/vnd.oci.image.config.v1+json"
 IMAGE_LAYER = "application/vnd.oci.image.layer.v1.tar"
 PLATFORM = {"os": "linux", "architecture": "amd64"}
+V5_IMAGES = (
+    "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
+)
 IMAGES = {
     1: ("iori-portal", "iori-migrate"),
     2: ("iori-portal", "iori-migrate", "iori-registry-owner"),
     3: ("iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner"),
     4: ("iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner"),
-    5: ("iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback"),
+    5: V5_IMAGES,
+    6: V5_IMAGES,
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -139,7 +143,7 @@ def verify_kaname_contracts(contracts, checksums, version):
 
 
 def verify_contracts(contracts, checksums, version):
-    if version == 5:
+    if version >= 5:
         expected = {**API_CONTRACTS, **KANAME_CONTRACTS, "workloadReadback": WORKLOAD_CONTRACT}
         actual = {name for name in checksums if name.startswith("contracts/")}
         require(isinstance(contracts, dict) and set(contracts) == set(expected) and actual == set(expected.values()),
@@ -175,23 +179,34 @@ def verify(root, revision):
     require(root.is_dir() and not root.is_symlink(), "bundle must be a directory")
     checksums = verify_checksums(root)
     release = read_json(root / "release.json")
-    require(type(release["version"]) is int and release["version"] in IMAGES and release["artifact"] == "iori-release-components" and
+    version = release["version"]
+    require(type(version) is int and version in IMAGES and release["artifact"] == "iori-release-components" and
             release["sourceRevision"] == revision and release["goVersion"] == "go1.26.8" and
             release["platform"] == PLATFORM, "release metadata does not match requested component profile")
     components = release["components"]
-    images = IMAGES[release["version"]]
-    require(isinstance(components, dict) and set(components) == {"iori", *images}, "unexpected release components")
+    images = IMAGES[version]
+    executables = ("iori", "iori-admin") if version >= 6 else ("iori",)
+    require(isinstance(components, dict) and set(components) == {*executables, *images}, "unexpected release components")
+    if version >= 6:
+        require({path.name for path in (root / "bin").iterdir()} == set(executables), "unexpected native binary inventory")
     require({path.name for path in (root / "oci").iterdir()} == set(images), "unexpected OCI layout inventory")
     build_info_files = {path.name for path in (root / "evidence").glob("*.go-version-m.txt")}
     require(build_info_files == {f"{name}.go-version-m.txt" for name in components},
             "unexpected Go build information inventory")
-    verify_evidence(components["iori"], "bin/iori", checksums)
-    require(stat.S_IMODE((root / "bin/iori").stat().st_mode) == 0o755, "invalid CLI mode")
+    for name in executables:
+        component = components[name]
+        if version >= 6:
+            require(isinstance(component, dict) and set(component) == {"path", "sha256", "buildInfo"} and
+                    isinstance(component["buildInfo"], dict) and set(component["buildInfo"]) == {"path", "sha256"},
+                    f"invalid native component metadata: {name}")
+        path = f"bin/{name}"
+        verify_evidence(component, path, checksums)
+        require(stat.S_IMODE((root / path).stat().st_mode) == 0o755, f"invalid CLI mode: {name}")
     for name, component in components.items():
         verify_evidence(component["buildInfo"], f"evidence/{name}.go-version-m.txt", checksums)
     for name in images:
         verify_image(root, name, components[name], revision, checksums)
-    verify_contracts(release["contracts"], checksums, release["version"])
+    verify_contracts(release["contracts"], checksums, version)
     verify_evidence(release["dependencies"]["goMod"], "evidence/go.mod", checksums)
     verify_evidence(release["dependencies"]["goSum"], "evidence/go.sum", checksums)
     verify_migrations(root, release["migrations"], checksums)
