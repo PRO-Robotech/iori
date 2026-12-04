@@ -26,7 +26,9 @@ RELEASE_IMAGES = {
     4: {"iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner"},
     5: V5_IMAGES,
     6: V5_IMAGES,
+    7: V5_IMAGES,
 }
+NATIVE_COMPONENTS = {6: {"iori", "iori-admin"}, 7: {"iori", "iori-admin", "iori-launch"}}
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"
 MIGRATION_MOUNT = "/var/run/iori/migrate"
@@ -106,7 +108,7 @@ def release_image(path, component):
         raise ValueError("unsupported component release metadata")
     images = RELEASE_IMAGES[version]
     components = release["components"]
-    executables = {"iori", "iori-admin"} if version >= 6 else {"iori"}
+    executables = NATIVE_COMPONENTS.get(version, {"iori"})
     if not isinstance(components, dict) or set(components) != executables | images:
         raise ValueError("unexpected release components")
     if component not in images:

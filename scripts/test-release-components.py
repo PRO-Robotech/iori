@@ -23,10 +23,13 @@ OWNER = "iori-vault-role-owner"
 WORKLOAD = "iori-workload-readback"
 ADMIN = "iori-admin"
 ADMIN_PATH = "bin/iori-admin"
+LAUNCH = "iori-launch"
+LAUNCH_PATH = "bin/iori-launch"
 WORKLOAD_CONTRACT = "contracts/workload-readback.sql"
 V4_COMPONENTS = ("iori", "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", OWNER)
 V5_COMPONENTS = (*V4_COMPONENTS, WORKLOAD)
-COMPONENTS = (*V5_COMPONENTS, ADMIN)
+V6_COMPONENTS = (*V5_COMPONENTS, ADMIN)
+COMPONENTS = (*V6_COMPONENTS, LAUNCH)
 
 
 class ReleaseComponentsTest(unittest.TestCase):
@@ -85,7 +88,13 @@ class ReleaseComponentsTest(unittest.TestCase):
             contract = self.metadata["contracts"].pop(name)
             (self.bundle / contract["path"]).unlink()
 
+    def downgrade_to_v6(self):
+        self.remove_component(LAUNCH)
+        self.metadata["version"] = 6
+        self.update_bundle()
+
     def downgrade_to_v5(self):
+        self.downgrade_to_v6()
         self.remove_component(ADMIN)
         self.metadata["version"] = 5
         self.update_bundle()
@@ -98,9 +107,71 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.metadata["version"] = 4
         self.update_bundle()
 
-    def test_v6_includes_verified_native_admin(self):
-        self.assertEqual(self.metadata["version"], 6)
+    def test_v7_includes_verified_native_launcher(self):
+        self.assertEqual(self.metadata["version"], 7)
         self.assertEqual(set(self.metadata["components"]), set(COMPONENTS))
+        self.assertEqual({path.name for path in (self.bundle / "bin").iterdir()}, {"iori", ADMIN, LAUNCH})
+        self.assertEqual({path.name for path in (self.bundle / "oci").iterdir()}, set(V5_COMPONENTS) - {"iori"})
+        launcher = self.bundle / LAUNCH_PATH
+        self.assertEqual(launcher.stat().st_mode & 0o777, 0o755)
+        digest = hashlib.sha256(launcher.read_bytes()).hexdigest()
+        build_info_path = f"evidence/{LAUNCH}.go-version-m.txt"
+        build_info = (self.bundle / build_info_path).read_bytes()
+        self.assertEqual(self.metadata["components"][LAUNCH], {
+            "path": LAUNCH_PATH, "sha256": digest,
+            "buildInfo": {"path": build_info_path, "sha256": hashlib.sha256(build_info).hexdigest()},
+        })
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{LAUNCH} sha256:{digest}", result.stdout)
+
+        workload = self.render("workload-readback")
+        self.assertEqual(workload.returncode, 0, workload.stderr)
+        self.downgrade_to_v6()
+        self.assertEqual(workload.stdout, self.render("workload-readback").stdout)
+
+    def test_v7_requires_launcher_in_component_and_binary_inventories(self):
+        launcher = self.bundle / LAUNCH_PATH
+        original = self.root / LAUNCH
+        launcher.rename(original)
+        self.update_bundle()
+        self.assertIn("unexpected native binary inventory", self.verify().stderr)
+        original.rename(launcher)
+        self.remove_component(LAUNCH)
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+
+    def test_v7_rejects_launcher_without_executable_mode(self):
+        (self.bundle / LAUNCH_PATH).chmod(0o644)
+        self.assertIn(f"invalid CLI mode: {LAUNCH}", self.verify().stderr)
+
+    def test_v7_rejects_changed_native_launcher_and_build_info(self):
+        build_info_path = self.metadata["components"][LAUNCH]["buildInfo"]["path"]
+        for name in (LAUNCH_PATH, build_info_path):
+            with self.subTest(name=name):
+                path = self.bundle / name
+                original = path.read_bytes()
+                path.write_bytes(b"different content\n")
+                self.assertIn(f"checksum mismatch: {name}", self.verify().stderr)
+                self.update_bundle()
+                self.assertIn(f"release evidence does not match bundle: {name}", self.verify().stderr)
+                path.write_bytes(original)
+                self.update_bundle()
+
+    def test_v7_rejects_mismatched_native_launcher_metadata(self):
+        entry = self.metadata["components"][LAUNCH]
+        for changed in ({**entry, "path": ADMIN_PATH},
+                        {**entry, "buildInfo": self.metadata["components"][ADMIN]["buildInfo"]}):
+            with self.subTest(changed=changed):
+                self.metadata["components"][LAUNCH] = changed
+                self.update_bundle()
+                self.assertIn("release evidence does not match bundle", self.verify().stderr)
+
+    def test_v6_includes_verified_native_admin(self):
+        self.downgrade_to_v6()
+        self.assertEqual(self.metadata["version"], 6)
+        self.assertEqual(set(self.metadata["components"]), set(V6_COMPONENTS))
         self.assertEqual({path.name for path in (self.bundle / "bin").iterdir()}, {"iori", ADMIN})
         admin = self.bundle / ADMIN_PATH
         self.assertEqual(admin.stat().st_mode & 0o777, 0o755)
@@ -119,6 +190,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(self.render("workload-readback").returncode, 0)
 
     def test_v6_rejects_missing_native_admin(self):
+        self.downgrade_to_v6()
         self.assertEqual(self.metadata["version"], 6)
         self.remove_component(ADMIN)
         self.update_bundle()
@@ -128,6 +200,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(self.render().returncode, 1)
 
     def test_v6_rejects_tampered_native_admin_even_if_checksums_are_updated(self):
+        self.downgrade_to_v6()
         self.assertEqual(self.metadata["version"], 6)
         admin = self.bundle / ADMIN_PATH
         admin.write_bytes(b"different native admin\n")
@@ -140,6 +213,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("release evidence does not match bundle: bin/iori-admin", result.stderr)
 
     def test_v6_requires_the_exact_native_binary_inventory(self):
+        self.downgrade_to_v6()
         admin = self.bundle / ADMIN_PATH
         original = self.root / ADMIN
         admin.rename(original)
@@ -155,6 +229,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected native binary inventory", result.stderr)
 
     def test_v6_rejects_native_admin_without_executable_mode(self):
+        self.downgrade_to_v6()
         self.assertEqual(self.metadata["version"], 6)
         (self.bundle / ADMIN_PATH).chmod(0o644)
         result = self.verify()
@@ -162,6 +237,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("invalid CLI mode: iori-admin", result.stderr)
 
     def test_v6_rejects_mismatched_native_admin_metadata(self):
+        self.downgrade_to_v6()
         self.assertEqual(self.metadata["version"], 6)
         exact = self.metadata["components"][ADMIN]
         for entry in ({**exact, "path": "bin/iori"}, {**exact, "sha256": "b" * 64},
@@ -174,9 +250,8 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
-    def test_v6_rejects_unknown_or_noninteger_versions(self):
-        self.assertEqual(self.metadata["version"], 6)
-        for version in (7, "6", 6.0, True):
+    def test_rejects_unknown_or_noninteger_versions(self):
+        for version in (8, "7", 7.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -377,6 +452,10 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component(V5_COMPONENTS)
 
     def test_v6_signed_evidence_requires_admin_sbom_and_provenance(self):
+        self.downgrade_to_v6()
+        self.assert_signed_evidence_requires_component(V6_COMPONENTS)
+
+    def test_v7_signed_evidence_requires_launcher_sbom_and_provenance(self):
         self.assert_signed_evidence_requires_component(COMPONENTS)
 
     def assert_sbom_build_scans_every_component(self, components):
@@ -401,6 +480,10 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_build_scans_every_component(V5_COMPONENTS)
 
     def test_v6_sbom_build_scans_every_component(self):
+        self.downgrade_to_v6()
+        self.assert_sbom_build_scans_every_component(V6_COMPONENTS)
+
+    def test_v7_sbom_build_scans_every_component(self):
         self.assert_sbom_build_scans_every_component(COMPONENTS)
 
 

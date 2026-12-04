@@ -28,7 +28,12 @@ V2_COMPONENTS = {"iori", "iori-migrate", "iori-portal", "iori-registry-owner"}
 V3_COMPONENTS = V2_COMPONENTS | {"iori-wal-owner"}
 V4_COMPONENTS = V3_COMPONENTS | {"iori-vault-role-owner"}
 V5_COMPONENTS = V4_COMPONENTS | {"iori-workload-readback"}
-COMPONENTS = {2: V2_COMPONENTS, 3: V3_COMPONENTS, 4: V4_COMPONENTS, 5: V5_COMPONENTS, 6: V5_COMPONENTS | {"iori-admin"}}
+V6_COMPONENTS = V5_COMPONENTS | {"iori-admin"}
+COMPONENTS = {
+    2: V2_COMPONENTS, 3: V3_COMPONENTS, 4: V4_COMPONENTS, 5: V5_COMPONENTS,
+    6: V6_COMPONENTS, 7: V6_COMPONENTS | {"iori-launch"},
+}
+NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
 POLICY_FIELDS = {
     "version", "sourceUri", "builderId", "buildType", "externalParameters",
     "buildKeyFile", "releaseKeyFile", "signatureLog",
@@ -174,7 +179,7 @@ def prepare_index(args, policy, build_key, cosign_flags, stage):
     version = release["version"]
     components = release["components"]
     require(type(version) is int and version in COMPONENTS and isinstance(components, dict)
-            and set(components) == COMPONENTS[version], "signed evidence requires a version 2 through 6 component inventory")
+            and set(components) == COMPONENTS[version], "signed evidence requires a version 2 through 7 component inventory")
     for directory, suffix in (("sbom", ".spdx.json"), ("provenance", ".sigstore.json")):
         expected = {name + suffix for name in components}
         actual = {path.name for path in (args.evidence / directory).glob("*" + suffix)}
@@ -185,7 +190,7 @@ def prepare_index(args, policy, build_key, cosign_flags, stage):
         "checksumsSha256": hashlib.sha256(checksums).hexdigest(), "components": {},
     }
     for name, component in sorted(components.items()):
-        subject = component["sha256"] if name in ("iori", "iori-admin") else component["digest"].removeprefix("sha256:")
+        subject = component["sha256"] if name in NATIVE_COMPONENTS else component["digest"].removeprefix("sha256:")
         raw_sbom = read_regular(args.evidence / "sbom" / (name + ".spdx.json"), 8 << 20)
         raw_bundle = read_regular(args.evidence / "provenance" / (name + ".sigstore.json"), 2 << 20)
         envelope = bundle_content(raw_bundle, name, "dsseEnvelope")

@@ -29,7 +29,9 @@ IMAGES = {
     4: ("iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner"),
     5: V5_IMAGES,
     6: V5_IMAGES,
+    7: V5_IMAGES,
 }
+NATIVE_COMPONENTS = {6: ("iori", "iori-admin"), 7: ("iori", "iori-admin", "iori-launch")}
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
     "kanameInstallation": "contracts/kaname-installation.iam.yaml",
@@ -185,7 +187,7 @@ def verify(root, revision):
             release["platform"] == PLATFORM, "release metadata does not match requested component profile")
     components = release["components"]
     images = IMAGES[version]
-    executables = ("iori", "iori-admin") if version >= 6 else ("iori",)
+    executables = NATIVE_COMPONENTS.get(version, ("iori",))
     require(isinstance(components, dict) and set(components) == {*executables, *images}, "unexpected release components")
     if version >= 6:
         require({path.name for path in (root / "bin").iterdir()} == set(executables), "unexpected native binary inventory")
