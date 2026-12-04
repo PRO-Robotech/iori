@@ -77,6 +77,7 @@ type RegistryConfig struct {
 type RegistryOwner struct {
 	ID       string `json:"id"`
 	Endpoint string `json:"endpoint"`
+	PeerURI  string `json:"peerUri,omitempty"`
 	TLS      MTLS   `json:"tls"`
 }
 
@@ -143,7 +144,7 @@ func (c Config) LoadRegistry() (*registry.Client, error) {
 		if err != nil {
 			return nil, fmt.Errorf("load registry owner TLS: %w", err)
 		}
-		config.Registries[host] = registry.RegistryConfig{ID: owner.ID, Endpoint: owner.Endpoint, TLSConfig: trust}
+		config.Registries[host] = registry.RegistryConfig{ID: owner.ID, Endpoint: owner.Endpoint, PeerURI: owner.PeerURI, TLSConfig: trust}
 	}
 	for id, profile := range r.Profiles {
 		configured := registry.PlatformProfile{Platforms: profile.Platforms}

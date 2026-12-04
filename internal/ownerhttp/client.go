@@ -64,7 +64,7 @@ func New(config Config) (*Client, error) {
 	origin, err := ioriclient.NormalizeOrigin(config.Origin)
 	certificate := config.ClientCertificate
 	if err != nil || !endpointPath.MatchString(config.Path) || path.Clean(config.Path) != config.Path ||
-		!validPeerURI(config.PeerURI) || config.RootCAs == nil || config.RootCAs.Equal(x509.NewCertPool()) ||
+		!ValidPeerURI(config.PeerURI) || config.RootCAs == nil || config.RootCAs.Equal(x509.NewCertPool()) ||
 		len(certificate.Certificate) == 0 || certificate.PrivateKey == nil || config.Timeout <= 0 ||
 		config.RequestLimit <= 0 || config.ResponseLimit <= 0 || int64(config.ResponseLimit) == math.MaxInt64 {
 		return nil, ErrInvalidConfig
@@ -90,7 +90,7 @@ func New(config Config) (*Client, error) {
 		MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"},
 		VerifyConnection: func(state tls.ConnectionState) error {
 			if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 ||
-				!matchesPeerURI(state.PeerCertificates[0], config.PeerURI) {
+				!MatchesPeerURI(state.PeerCertificates[0], config.PeerURI) {
 				return ErrUnavailable
 			}
 			return nil
@@ -137,7 +137,8 @@ func New(config Config) (*Client, error) {
 	}, nil
 }
 
-func validPeerURI(raw string) bool {
+// ValidPeerURI reports whether raw is a canonical owner SPIFFE URI.
+func ValidPeerURI(raw string) bool {
 	if len(raw) > 2048 {
 		return false
 	}
@@ -145,8 +146,9 @@ func validPeerURI(raw string) bool {
 	return len(match) != 0 && path.Clean(match[1]) == match[1]
 }
 
-func matchesPeerURI(cert *x509.Certificate, want string) bool {
-	if cert.IsCA || cert.KeyUsage&(x509.KeyUsageCertSign|x509.KeyUsageCRLSign) != 0 || len(cert.URIs) != 1 {
+// MatchesPeerURI checks an already verified peer leaf for the single exact URI SAN.
+func MatchesPeerURI(cert *x509.Certificate, want string) bool {
+	if cert == nil || cert.IsCA || cert.KeyUsage&(x509.KeyUsageCertSign|x509.KeyUsageCRLSign) != 0 || len(cert.URIs) != 1 {
 		return false
 	}
 	// Compare the encoded SAN to preserve URI spelling, including empty fragments.

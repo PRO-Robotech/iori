@@ -159,7 +159,7 @@ Job привязан к digest мигратора. Повторное приме
 | `runtime.registration` | `catalogRevision`, `modelRevision`, `modelDigest`, аудитория свидетельств регистрации и список `provisioners` с `subjectId`, `clientId`, `name`. Укажите активный `modelRevision` Kaname как положительную десятичную строку без ведущих нулей. Этот пин модели используется также при делегировании Vault. Каждый ключ привязан к точному виду ресурса, Account, Project и профилю провижионера. |
 | `runtime.assignmentProof` | Аудитория свидетельств барьера и ключи с точными областями `kind`, `targetId`, `mechanism`. В обоих списках `keys` укажите `issuer`, `keyId`, `publicKey` и `scopes`. `publicKey` содержит 32 исходных байта открытого Ed25519-ключа в base64url без padding. |
 | `platform.wal` | `owner` с `origin`, точным `peerUri` и `tls`. Настраиваемый `timeout` по умолчанию равен `2s`. |
-| `platform.registry` | `registries` по имени OCI-реестра, каждая запись с `id`, `endpoint` (`/v1/check-manifest`) и `tls`. Укажите `timeout` и `profiles` с платформами и, где требуется, `trustedBuild` (`id`, `revision`). Целевой профиль задаётся через `defaultProfileId` или точное сопоставление в `environmentProfiles` по четырём ID и `profileId`. |
+| `platform.registry` | `registries` по имени OCI-реестра, каждая запись с `id`, `endpoint` (`/v1/check-manifest`), `tls` и закреплённым `peerUri` владельца. Укажите `timeout` и `profiles` с платформами и, где требуется, `trustedBuild` (`id`, `revision`). Целевой профиль задаётся через `defaultProfileId` или точное сопоставление в `environmentProfiles` по четырём ID и `profileId`. |
 | `platform.evidence` | `owners` по ID с `origin`, точным `peerUri` и `tls`. Свяжите их с эффектами в `targets` (`kind`, `targetId`, `ownerId`). При необходимости задайте `timeout` и `parallelOwners`. |
 | `platform.placement` | `owner` с `origin`, точным `peerUri` и `tls` для `/v1/resolve-read-targets` и `/v1/plan-assignment`. Укажите отдельный peer относительно `platform.evidence.owners`. `timeout` по умолчанию равен `2s` и ограничен `3s` и оставшимся общим временем API. [Контракт планирования](../product/production/platform-adapters.md#планирование-назначения) · [Контракт размещения](../product/production/platform-adapters.md#размещение-селекторов) |
 | `platform.references` | `routes` и `databases` с отдельными `owner` (`origin`, `peerUri`, `tls`) и необязательным `timeout`. По умолчанию 3 секунды на одну проверку владельца с перепроверкой исходного актора. [Протокол метаданных D5](../product/production/platform-adapters.md#d5-проверка-версии-маршрута-и-привязки-бд) |
@@ -183,6 +183,53 @@ Job привязан к digest мигратора. Повторное приме
 | Краткое делегирование Vault · Kaname и владелец Vault | Согласуйте выпуск короткой JWT-делегации Kaname от исходного пользователя. Разведите выделенный JWT auth mount пользовательской полосы и кластерные Kubernetes auth mount. Для каждого пользовательского запроса задайте точные issuer/audience и claims, Environment, предмет, действие и физический путь/версию. Сверьте буквальные ACL и `service` token с `token_num_uses=1`, коротким `token_explicit_max_ttl` и без лишних policy. Для подтверждения записи используйте отдельное делегирование `subkeys`. | На закреплённой ревизии Kaname выпуск такой делегации пока не подтверждён. Живые D2/D5 требуют согласованного issuer и тестов чужого субъекта, пути, версии, отзыва и сроков JWT/Vault token. До их закрытия вызовы, которым нужен Vault, остаются закрыты при недоступной выдаче. Широких Vault reader/writer credentials у Iori нет. [Контракт Vault](../product/production/vault-contract.md) · [B09](../product/production/quality.md#vault-и-выдача-приложению-b01b09) |
 | Доступ OCI и внешние привязки · реестр, вычислительная площадка, владельцы маршрутов и БД | Настройте read-only `CheckManifest` для точного Environment и поддерживаемых платформ. Начальный профиль — `linux/amd64` до назначения контроллера. Реестр подтверждает digest manifest или нужные дочерние manifest index. Установите отдельный runtime-допуск для pull. Включите авторитетные проверки версии, ключа и области привязок `secret`, `config`, `database` и маршрутов. | На одном артефакте независимо доказаны предварительная проверка и реальный pull. Авторитетно отсутствующая версия или ключ дают предметный отказ. Недоступная обязательная проверка даёт временный отказ. [D4/D5](../product/production/integration-contracts.md) |
 | PostgreSQL, WAL и архив · SRE / владелец базы | Настройте авторитетный primary, `fsync`, `full_page_writes`, `synchronous_commit=on` и ровно назначенный синхронный поток в другой регион. Обеспечьте операционный кворум допуска primary, отслеживание номера конфигурации, `system identifier` и timeline, проверку `flush_lsn` для аутентифицированного потока и независимое ограждение прежнего писателя. Подготовьте неизменяемые резервные копии, архив WAL, восстановление ключей и отдельное восстановление Vault. | На той же физической сессии фиксируется граница WAL после снимка или `COMMIT`. Нужный удалённый standby подтвердил её, конфигурация primary действительна. При неизвестной линии WAL, отставшей копии или невозможности оградить прежнего писателя защищённый успех закрыт. Пройдены O01/O02 и B08. Целевой RPO 0 для подтверждённых результатов при потере одного узла, зоны или региона проверяется на выбранной схеме. [HA и восстановление](../product/production/implementation.md#3-доступность-резервирование-и-возврат-записи) |
+
+### Владелец метаданных OCI
+
+Для базового профиля D4 оператор реестра может запустить `iori-registry-owner`. Сервис отвечает на входящий `/v1/check-manifest` по mTLS. Он сверяет URI сертификата Iori, `installationId`, `registryId`, точные Environment, профиль платформ и разрешённые пути репозиториев. Upstream задаётся одним доверенным HTTPS origin. Сервис запрашивает у него манифесты и связанные image config по SHA-256. За загрузку слоёв и допуск к запуску отвечает отдельный runtime-профиль. [Договор D4](../product/production/platform-adapters.md#d4-checkmanifest-и-runtime)
+
+Соберите бинарь из закреплённой редакции вместе с остальными компонентами. `oci-owner.json` хранится в доверенном каталоге. При Kubernetes-установке положите конфигурацию и защищённые монтируемые файлы в Secret профиля владельца. Используйте собственный CA либо ограниченную цепочку к проверенному реестру. Для приватного upstream укажите `username` и `passwordFile` учётной записи чтения точных репозиториев. Публичный upstream допускает отсутствие этих двух полей. `timeout` ограничивает запрос целиком и задаётся положительным значением до `5s`.
+
+```bash
+GOWORK=off CGO_ENABLED=0 go build -buildvcs=false -mod=readonly -trimpath \
+  -o iori-registry-owner ./cmd/iori-registry-owner
+./iori-registry-owner --config /etc/iori/oci-owner.json
+```
+
+```json
+{
+  "version": 1,
+  "listen": {
+    "address": "0.0.0.0:8443",
+    "certificateFile": "/etc/iori/owner.pem",
+    "keyFile": "/run/iori/owner.key",
+    "clientCAFile": "/etc/iori/iori-client-ca.pem"
+  },
+  "installationId": "iori-production",
+  "registryId": "artifacts",
+  "callerUri": "spiffe://platform.example/iori/api",
+  "timeout": "3s",
+  "upstream": {
+    "origin": "https://registry.example.org",
+    "caFile": "/etc/iori/registry-ca.pem",
+    "username": "iori-metadata-reader",
+    "passwordFile": "/run/iori/registry-password"
+  },
+  "profiles": {"linux-amd64": {"platforms": ["linux/amd64"]}},
+  "scopes": [{
+    "environment": {
+      "accountId": "acc-1",
+      "projectId": "prj-1",
+      "applicationId": "iap-1",
+      "environmentId": "ien-1",
+      "profileId": "linux-amd64"
+    },
+    "repositories": ["team/catalog"]
+  }]
+}
+```
+
+В `platform.registry.registries` привяжите `registry.example.org` к этому `registryId` и HTTPS endpoint владельца. В `peerUri` укажите единственный точный URI SAN серверного сертификата. Совместимость соединения проверяется по имени сервера, утверждённому CA и этому URI. Сверьте целевой профиль Environment в обеих конфигурациях. Для `trustedBuild` нужна точка проверки, которая возвращает действующее доказательство provenance для текущей эпохи политики. Базовый владелец закрывает запрос такого профиля как `unavailable`.
 
 ### Портал браузерного входа
 

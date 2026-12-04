@@ -3,6 +3,7 @@ package registry
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net/http"
 	"net/url"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
@@ -37,6 +39,7 @@ type Config struct {
 type RegistryConfig struct {
 	ID        string
 	Endpoint  string
+	PeerURI   string
 	TLSConfig *tls.Config
 }
 
@@ -131,6 +134,23 @@ func newRegistryOwner(host string, cfg RegistryConfig) (registryOwner, error) {
 	}
 	clientTLS := cfg.TLSConfig.Clone()
 	clientTLS.MinVersion = max(clientTLS.MinVersion, tls.VersionTLS12)
+	if cfg.PeerURI != "" {
+		if !ownerhttp.ValidPeerURI(cfg.PeerURI) || clientTLS.RootCAs == nil || clientTLS.RootCAs.Equal(x509.NewCertPool()) {
+			return registryOwner{}, errors.New("manifest authority peer URI requires canonical identity and explicit server trust")
+		}
+		clientTLS.RootCAs = clientTLS.RootCAs.Clone()
+		verify := clientTLS.VerifyConnection
+		clientTLS.VerifyConnection = func(state tls.ConnectionState) error {
+			if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 ||
+				!ownerhttp.MatchesPeerURI(state.PeerCertificates[0], cfg.PeerURI) {
+				return errors.New("manifest authority peer identity mismatch")
+			}
+			if verify != nil {
+				return verify(state)
+			}
+			return nil
+		}
+	}
 	return registryOwner{
 		id:       cfg.ID,
 		endpoint: endpoint.String(),

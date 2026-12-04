@@ -1,0 +1,305 @@
+package registry
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestOCIBackendResolvesIndexedPlatformsAndLaunch(t *testing.T) {
+	f := newOCIFixture(t)
+	amdConfig, amdManifest := f.image("amd64", "", map[string]any{
+		"Entrypoint": nil, "Cmd": []string{"/bin/amd64", "--port=8080"},
+	})
+	armConfig, armManifest := f.image("arm64", "", map[string]any{
+		"Entrypoint": []string{"/bin/arm64"}, "Cmd": []string{},
+	})
+	index := f.index(
+		f.platform(armManifest, "arm64", "v8"),
+		f.platform(amdManifest, "amd64", ""),
+		map[string]any{"mediaType": "application/unsupported", "digest": strings.Repeat("x", 64), "size": 42,
+			"platform": map[string]string{"os": "unknown", "architecture": "unknown"}},
+	)
+	item := manifestItem{ItemID: "one", Repository: testOCIRepo, Digest: index}
+	profile := PlatformProfile{Platforms: []string{"linux/amd64", "linux/arm64/v8"}}
+	requested := time.Now()
+	result := f.backend.Check(t.Context(), item, profile)
+	if _, err := result.verify(index, profile, requested, time.Now()); err != nil {
+		t.Fatalf("index response is not usable by the Iori client: %+v: %v", result, err)
+	}
+	if result.ItemID != item.ItemID || *result.MediaType != imageIndexType ||
+		result.Platforms[0].ConfigDigest != amdConfig || result.Platforms[0].ManifestDigest != amdManifest ||
+		result.Platforms[1].ConfigDigest != armConfig || result.Platforms[1].ManifestDigest != armManifest {
+		t.Fatalf("wrong OCI platform evidence: %+v", result.Platforms)
+	}
+	f.checkPaths(t, ociTestPath("manifests", index), ociTestPath("manifests", amdManifest),
+		ociTestPath("blobs", amdConfig), ociTestPath("manifests", armManifest), ociTestPath("blobs", armConfig))
+}
+
+func TestOCIBackendLaunchOverridesAreIndependent(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		config        map[string]any
+		command, args *stringValues
+		want          string
+	}{
+		{"omitted entrypoint uses Cmd", map[string]any{"Cmd": []string{"/bin/app"}}, nil, nil, ociConfirmed},
+		{"explicit empty args removes Cmd", map[string]any{"Cmd": []string{"/bin/app"}}, nil, &stringValues{[]string{}}, ociMismatch},
+		{"entrypoint survives explicit empty args", map[string]any{"Entrypoint": []string{"/bin/app"}, "Cmd": []string{"--flag"}}, nil, &stringValues{[]string{}}, ociConfirmed},
+		{"explicit command replaces image entrypoint", map[string]any{"Entrypoint": []string{""}}, &stringValues{[]string{"/bin/explicit"}}, nil, ociConfirmed},
+		{"explicit args become argv when entrypoint absent", nil, nil, &stringValues{[]string{"/bin/explicit"}}, ociConfirmed},
+		{"empty first element cannot fall through", map[string]any{"Entrypoint": []string{""}, "Cmd": []string{"/bin/app"}}, nil, nil, ociMismatch},
+		{"malformed unoverridden Cmd cannot be used", map[string]any{"Entrypoint": []string{"/bin/app"}, "Cmd": []any{nil}}, nil, nil, ociMismatch},
+		{"NUL in args cannot be passed", map[string]any{"Entrypoint": []string{"/bin/app"}}, nil, &stringValues{[]string{"bad\x00arg"}}, ociMismatch},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newOCIFixture(t)
+			config, manifest := f.image("amd64", "", tt.config)
+			item := manifestItem{ItemID: "check", Repository: testOCIRepo, Digest: manifest, Command: tt.command, Args: tt.args}
+			result := f.backend.Check(t.Context(), item, PlatformProfile{Platforms: []string{"linux/amd64"}})
+			assertOCIOutcome(t, result, tt.want)
+			f.checkPaths(t, ociTestPath("manifests", manifest), ociTestPath("blobs", config))
+		})
+	}
+}
+
+func TestOCIBackendRefusesUnconfirmedMetadata(t *testing.T) {
+	for _, tt := range []struct {
+		name, want string
+		setup      func(f *ociFixture, manifest, config string) string
+		requests   int
+	}{
+		{"ambiguous index", ociMismatch, func(f *ociFixture, manifest, _ string) string {
+			child := f.platform(manifest, "amd64", "")
+			return f.index(child, child)
+		}, 1},
+		{"child length differs from index", ociUnavailable, func(f *ociFixture, manifest, _ string) string {
+			child := f.platform(manifest, "amd64", "")
+			child["size"] = child["size"].(int) + 1
+			return f.index(child)
+		}, 2},
+		{"wrong child platform", ociMismatch, func(f *ociFixture, _, _ string) string {
+			_, child := f.image("arm64", "", map[string]any{"Cmd": []string{"/bin/app"}})
+			return f.index(f.platform(child, "amd64", ""))
+		}, 3},
+		{"wrong child content type", ociUnavailable, func(f *ociFixture, manifest, _ string) string {
+			path := ociTestPath("manifests", manifest)
+			wrong := f.objects[path]
+			wrong.mediaType = imageIndexType
+			f.objects[path] = wrong
+			return f.index(f.platform(manifest, "amd64", ""))
+		}, 2},
+		{"root response digest mismatch", ociUnavailable, func(f *ociFixture, manifest, _ string) string {
+			path := ociTestPath("manifests", manifest)
+			f.objects[path] = ociTestResponse{mediaType: imageManifestType, raw: []byte("{}")}
+			return manifest
+		}, 1},
+		{"config body sha mismatch", ociUnavailable, func(f *ociFixture, manifest, config string) string {
+			path := ociTestPath("blobs", config)
+			item := f.objects[path]
+			item.raw = slices.Clone(item.raw)
+			item.raw[len(item.raw)-1] = ' '
+			f.objects[path] = item
+			return manifest
+		}, 2},
+		{"missing exact manifest", ociMismatch, func(f *ociFixture, manifest, _ string) string {
+			delete(f.objects, ociTestPath("manifests", manifest))
+			return manifest
+		}, 1},
+		{"401 authentication problem", ociUnavailable, func(f *ociFixture, manifest, _ string) string {
+			f.objects[ociTestPath("manifests", manifest)] = ociTestResponse{status: http.StatusUnauthorized}
+			return manifest
+		}, 1},
+		{"404 hides permission problem", ociUnavailable, func(f *ociFixture, manifest, _ string) string {
+			f.objects[ociTestPath("manifests", manifest)] = ociTestResponse{status: http.StatusNotFound, raw: []byte(`{"errors":[{"code":"DENIED"}]}`)}
+			return manifest
+		}, 1},
+		{"redirect refused", ociUnavailable, func(f *ociFixture, manifest, _ string) string {
+			f.objects[ociTestPath("manifests", manifest)] = ociTestResponse{status: http.StatusFound, location: "/unexpected"}
+			return manifest
+		}, 1},
+		{"duplicate critical field", ociMismatch, func(f *ociFixture, _, _ string) string {
+			return f.add("manifests", imageManifestType, []byte(`{"schemaVersion":2,"schemaVersion":2,"layers":[]}`))
+		}, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newOCIFixture(t)
+			config, manifest := f.image("amd64", "", map[string]any{"Cmd": []string{"/bin/app"}})
+			item := manifestItem{ItemID: "check", Repository: testOCIRepo, Digest: tt.setup(f, manifest, config)}
+			result := f.backend.Check(t.Context(), item, PlatformProfile{Platforms: []string{"linux/amd64"}})
+			assertOCIOutcome(t, result, tt.want)
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if len(f.paths) != tt.requests {
+				t.Fatalf("requested paths %v, want %d calls", f.paths, tt.requests)
+			}
+		})
+	}
+}
+
+func TestOCIBackendRejectsOutOfScopeInputsBeforeIO(t *testing.T) {
+	f := newOCIFixture(t)
+	_, manifest := f.image("amd64", "", nil)
+	profile := PlatformProfile{Platforms: []string{"linux/amd64"}}
+	for _, repo := range []string{"../other", "tenant/../other", "tenant/image%2fother", "https://other.test/repo", "tenant/image:tag"} {
+		assertOCIOutcome(t, f.backend.Check(t.Context(), manifestItem{Repository: repo, Digest: manifest}, profile), ociUnavailable)
+	}
+	profile.TrustedBuild = &TrustedBuildPolicy{ID: "trusted", Revision: "1"}
+	item := manifestItem{Repository: testOCIRepo, Digest: manifest}
+	assertOCIOutcome(t, f.backend.Check(t.Context(), item, profile), ociUnavailable)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	assertOCIOutcome(t, f.backend.Check(ctx, item, PlatformProfile{Platforms: []string{"linux/amd64"}}), ociUnavailable)
+	f.checkPaths(t)
+}
+
+const testOCIRepo = "tenant/verified"
+
+type ociTestResponse struct {
+	mediaType, location string
+	status              int
+	raw                 []byte
+}
+
+type ociFixture struct {
+	t       *testing.T
+	backend *OCIBackend
+	objects map[string]ociTestResponse
+	mu      sync.Mutex
+	paths   []string
+}
+
+func newOCIFixture(t *testing.T) *ociFixture {
+	t.Helper()
+	f := &ociFixture{t: t, objects: make(map[string]ociTestResponse)}
+	server := httptest.NewTLSServer(http.HandlerFunc(f.serve))
+	t.Cleanup(server.Close)
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	backend, err := NewOCIBackend(OCIConfig{
+		Origin: server.URL, RootCAs: roots, Timeout: 2 * time.Second, Username: "restricted", Password: "fixture-read-only",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(backend.Close)
+	f.backend = backend
+	return f
+}
+
+func (f *ociFixture) serve(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.paths = append(f.paths, r.URL.Path)
+	response, known := f.objects[r.URL.Path]
+	f.mu.Unlock()
+	username, password, basic := r.BasicAuth()
+	if r.Method != http.MethodGet || r.URL.RawQuery != "" || !strings.HasPrefix(r.URL.Path, "/v2/"+testOCIRepo+"/") ||
+		username != "restricted" || password != "fixture-read-only" || !basic {
+		f.t.Error("unexpected OCI request")
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if strings.Contains(r.URL.Path, "/manifests/") && r.Header.Get("Accept") != imageManifestType+", "+imageIndexType {
+		f.t.Error("OCI manifest request omitted required media types")
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if !known {
+		response = ociTestResponse{status: http.StatusNotFound, mediaType: "application/json",
+			raw: []byte(`{"errors":[{"code":"MANIFEST_UNKNOWN"}]}`)}
+	}
+	if response.status == 0 {
+		response.status = http.StatusOK
+	}
+	if response.mediaType != "" {
+		w.Header().Set("Content-Type", response.mediaType)
+	}
+	if response.location != "" {
+		w.Header().Set("Location", response.location)
+	}
+	w.WriteHeader(response.status)
+	_, _ = w.Write(response.raw)
+}
+
+func (f *ociFixture) checkPaths(t *testing.T, expected ...string) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !slices.Equal(f.paths, expected) {
+		t.Fatalf("requested paths %v, want %v", f.paths, expected)
+	}
+}
+
+func (f *ociFixture) image(architecture, variant string, launch map[string]any) (configDigest, manifestDigest string) {
+	image := map[string]any{"os": "linux", "architecture": architecture}
+	if variant != "" {
+		image["variant"] = variant
+	}
+	if launch != nil {
+		image["config"] = launch
+	}
+	raw := f.encode(image)
+	configDigest = f.add("blobs", "application/octet-stream", raw)
+	manifestDigest = f.add("manifests", imageManifestType, f.encode(map[string]any{
+		"schemaVersion": 2, "mediaType": imageManifestType,
+		"config": map[string]any{"mediaType": ociConfigType, "digest": configDigest, "size": len(raw)},
+		"layers": []map[string]any{{
+			"mediaType": "application/vnd.oci.image.layer.v1.tar", "digest": "sha256:" + strings.Repeat("f", 64), "size": 1,
+		}},
+	}))
+	return configDigest, manifestDigest
+}
+
+func (f *ociFixture) index(manifests ...map[string]any) string {
+	return f.add("manifests", imageIndexType, f.encode(map[string]any{
+		"schemaVersion": 2, "mediaType": imageIndexType, "manifests": manifests,
+	}))
+}
+
+func (f *ociFixture) platform(digest, architecture, variant string) map[string]any {
+	platform := map[string]string{"os": "linux", "architecture": architecture}
+	if variant != "" {
+		platform["variant"] = variant
+	}
+	return map[string]any{
+		"mediaType": imageManifestType, "digest": digest, "platform": platform,
+		"size": len(f.objects[ociTestPath("manifests", digest)].raw),
+	}
+}
+
+func (f *ociFixture) encode(value map[string]any) []byte {
+	f.t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return raw
+}
+
+func (f *ociFixture) add(kind, mediaType string, raw []byte) string {
+	digest := fmt.Sprintf("sha256:%x", sha256.Sum256(raw))
+	f.objects[ociTestPath(kind, digest)] = ociTestResponse{mediaType: mediaType, raw: raw}
+	return digest
+}
+
+func ociTestPath(kind, digest string) string { return "/v2/" + testOCIRepo + "/" + kind + "/" + digest }
+
+func assertOCIOutcome(t *testing.T, result manifestResult, wanted string) {
+	t.Helper()
+	if result.Result != wanted {
+		t.Fatalf("result = %+v, want %s", result, wanted)
+	}
+	if wanted != ociConfirmed && (result.Digest != nil || result.MediaType != nil || result.MeasuredAt != nil ||
+		result.Platforms != nil || result.Provenance != nil) {
+		t.Fatalf("negative OCI result included metadata: %+v", result)
+	}
+}
