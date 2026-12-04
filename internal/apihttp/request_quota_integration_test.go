@@ -148,9 +148,10 @@ func TestO06RequestQuotaSurfaces(t *testing.T) {
 	missing := request(http.MethodGet, "/operations/"+ids.NewID("ior"), "", "")
 	hiddenStatus := hidden.fail(t, http.StatusNotFound, codes.NotFound, "TARGET_NOT_FOUND")
 	missingStatus := missing.fail(t, http.StatusNotFound, codes.NotFound, "TARGET_NOT_FOUND")
-	if hidden.header.Get("Retry-After") != "" || !proto.Equal(hiddenStatus, missingStatus) {
-		t.Fatalf("hidden public operation differs from missing operation: %s", hidden.body)
+	if hidden.header.Get("Retry-After") != "" || missing.header.Get("Retry-After") != "" {
+		t.Fatal("public operation lookup exposed quota timing on a 404")
 	}
+	checkHiddenQuotaOperation(t, status.FromProto(hiddenStatus).Err(), status.FromProto(missingStatus).Err())
 	expectCharges()
 	authorities.denyAssign.Store(false)
 	exhausted.Store(false)
@@ -279,8 +280,15 @@ func checkHiddenQuotaOperation(t *testing.T, hidden, missing error) {
 	t.Helper()
 	checkBarrierFailure(t, hidden, codes.NotFound, "TARGET_NOT_FOUND")
 	checkBarrierFailure(t, missing, codes.NotFound, "TARGET_NOT_FOUND")
-	if !proto.Equal(status.Convert(hidden).Proto(), status.Convert(missing).Proto()) {
-		t.Fatalf("hidden private operation differs from missing operation: %v", hidden)
+	hiddenStatus, missingStatus := status.Convert(hidden), status.Convert(missing)
+	hiddenDetails, missingDetails := hiddenStatus.Details(), missingStatus.Details()
+	if hiddenStatus.Message() != missingStatus.Message() || len(hiddenDetails) != 1 || len(missingDetails) != 1 {
+		t.Fatalf("hidden operation differs from missing operation: %v (%v) vs %v (%v)", hidden, hiddenDetails, missing, missingDetails)
+	}
+	hiddenInfo, hiddenOK := hiddenDetails[0].(*errdetails.ErrorInfo)
+	missingInfo, missingOK := missingDetails[0].(*errdetails.ErrorInfo)
+	if !hiddenOK || !missingOK || !proto.Equal(hiddenInfo, missingInfo) {
+		t.Fatalf("hidden operation details differ from missing operation: %v vs %v", hiddenDetails, missingDetails)
 	}
 }
 
