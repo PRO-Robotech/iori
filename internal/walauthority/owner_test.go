@@ -318,6 +318,56 @@ func TestWALOwnerRequiresExactPhysicalStream(t *testing.T) {
 	}
 }
 
+func TestWALOwnerRejectsExpiredTLSOnAnEstablishedConnection(t *testing.T) {
+	body := testOwnerBody(t, testOwnerPacket(openPhase))
+	t.Run("before contacting the quorum", func(t *testing.T) {
+		state := testOwnerTLS(t, newAuthorityTestCA(t))
+		state.PeerCertificates[0].NotAfter = time.Now().Add(-time.Second)
+		handler := mustTestOwner(t, testOwnerConfig(),
+			admissionReaderFunc(func(context.Context, string) (Admission, error) {
+				t.Error("expired peer reached the quorum reader")
+				return Admission{}, errors.New("unexpected read")
+			}), streamObserverFunc(stableTestStream),
+		)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, testOwnerRequest(t.Context(), state, body))
+		if response.Code != http.StatusForbidden {
+			t.Fatalf("expired established TLS peer returned %d", response.Code)
+		}
+	})
+	t.Run("before returning a successful observation", func(t *testing.T) {
+		state := testOwnerTLS(t, newAuthorityTestCA(t))
+		handler := mustTestOwner(t, testOwnerConfig(), admissionReaderFunc(stableTestAdmission),
+			streamObserverFunc(func(ctx context.Context, a Admission) ([]StreamObservation, error) {
+				state.PeerCertificates[0].NotAfter = time.Now().Add(-time.Second)
+				return stableTestStream(ctx, a)
+			}),
+		)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, testOwnerRequest(t.Context(), state, body))
+		if response.Code != http.StatusForbidden {
+			t.Fatalf("TLS peer expired during observation and returned %d", response.Code)
+		}
+	})
+}
+
+func TestPostgresObserverRechecksBothTLSPeers(t *testing.T) {
+	state := testOwnerTLS(t, newAuthorityTestCA(t))
+	now := time.Now()
+	local := &x509.Certificate{NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Minute)}
+	peer := postgresPeer{clientChain: []*x509.Certificate{local}}
+	if !peer.validSession(*state, now) {
+		t.Fatal("refused an established connection with current certificates")
+	}
+	if peer.validSession(*state, local.NotAfter.Add(time.Nanosecond)) {
+		t.Fatal("accepted an established connection after the local client certificate expired")
+	}
+	peer.clientChain = nil
+	if peer.validSession(*state, state.PeerCertificates[0].NotAfter.Add(time.Nanosecond)) {
+		t.Fatal("accepted an established connection after the server certificate expired")
+	}
+}
+
 func mutateOwnerObservation(fn func(*StreamObservation)) func(StreamObservation) ([]StreamObservation, error) {
 	return func(observation StreamObservation) ([]StreamObservation, error) {
 		fn(&observation)

@@ -109,6 +109,10 @@ func (o *walOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "WAL authority unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if !authorizedWALCaller(r.TLS, o.callerURI) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(body)
 }
@@ -119,12 +123,10 @@ func verificationExpired(ctx context.Context) bool {
 }
 
 func authorizedWALCaller(state *tls.ConnectionState, want string) bool {
-	if state == nil || !state.HandshakeComplete || len(state.VerifiedChains) == 0 ||
-		len(state.VerifiedChains[0]) == 0 || len(state.PeerCertificates) == 0 {
+	if state == nil || !ownerhttp.PeerValidAt(*state, time.Now()) {
 		return false
 	}
-	leaf := state.VerifiedChains[0][0]
-	return leaf != nil && leaf.Equal(state.PeerCertificates[0]) && ownerhttp.MatchesPeerURI(leaf, want)
+	return ownerhttp.MatchesPeerURI(state.PeerCertificates[0], want)
 }
 
 func walJSONRequest(headers http.Header) bool {

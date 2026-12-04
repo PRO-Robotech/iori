@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
@@ -33,10 +34,11 @@ type ReplicationClient struct {
 }
 
 type postgresPeer struct {
-	pool      *pgxpool.Pool
-	host      string
-	port      uint16
-	walClient ReplicationClient
+	pool        *pgxpool.Pool
+	host        string
+	port        uint16
+	walClient   ReplicationClient
+	clientChain []*x509.Certificate
 }
 
 // PostgresObserver reads a pinned primary and a separately pinned physical
@@ -79,6 +81,11 @@ func NewPostgresObserver(ctx context.Context, peers map[PeerIdentity]PostgresPee
 		tlsConfig := database.ConnConfig.TLSConfig.Clone()
 		tlsConfig.RootCAs = tlsConfig.RootCAs.Clone()
 		tlsConfig.MinVersion = max(tlsConfig.MinVersion, tls.VersionTLS12)
+		clientChain, valid := postgresClientChain(tlsConfig)
+		if !valid {
+			observer.Close()
+			return nil, errInvalidConfig
+		}
 		prior := tlsConfig.VerifyConnection
 		fingerprint := peer.CertificateSHA256
 		tlsConfig.VerifyConnection = func(state tls.ConnectionState) error {
@@ -99,6 +106,7 @@ func NewPostgresObserver(ctx context.Context, peers map[PeerIdentity]PostgresPee
 		}
 		observer.peers[identity] = postgresPeer{
 			pool: pool, host: database.ConnConfig.Host, port: database.ConnConfig.Port, walClient: peer.ReplicationClient,
+			clientChain: clientChain,
 		}
 	}
 	return observer, nil
@@ -125,6 +133,24 @@ func (i ReplicationClient) valid() bool {
 		len(i.IssuerDN) > 0 && len(i.IssuerDN) < 63
 }
 
+func postgresClientChain(config *tls.Config) ([]*x509.Certificate, bool) {
+	if len(config.Certificates) == 0 && config.GetClientCertificate == nil {
+		return nil, true
+	}
+	if len(config.Certificates) != 1 || config.GetClientCertificate != nil || len(config.Certificates[0].Certificate) == 0 {
+		return nil, false
+	}
+	var result []*x509.Certificate
+	for _, raw := range config.Certificates[0].Certificate {
+		cert, err := x509.ParseCertificate(raw)
+		if err != nil {
+			return nil, false
+		}
+		result = append(result, cert)
+	}
+	return result, true
+}
+
 func (o *PostgresObserver) Close() {
 	for _, peer := range o.peers {
 		peer.pool.Close()
@@ -148,7 +174,7 @@ func (p postgresPeer) readSender(ctx context.Context, channel string) (streamSam
 		FROM iori_wal_observation.primary_stream($1)`
 	var sample streamSample
 	s, c := &sample.primary, &sample.client
-	err := readProjection(ctx, p.pool, query, channel, &s.NodeName, &s.SystemIdentifier, &s.Timeline, &s.ServerAddress,
+	err := p.readProjection(ctx, query, channel, &s.NodeName, &s.SystemIdentifier, &s.Timeline, &s.ServerAddress,
 		&s.Recovery, &s.SynchronousStandbyNames, &s.FSYNC, &s.FullPageWrites, &sample.pid, &sample.backendStart,
 		&sample.application, &c.Role, &c.SubjectDN, &c.IssuerDN, &c.Serial, &sample.flush, &sample.replyTime)
 	return sample, err
@@ -169,7 +195,7 @@ func (o *PostgresObserver) ObserveStreams(ctx context.Context, a Admission) ([]S
 	var systemID, timeline, sourceHost, receiverFlush string
 	var sourcePort int32
 	var lastMessage time.Time
-	if err := readProjection(ctx, standby.pool, receiver, a.Standby.Channel,
+	if err := standby.readProjection(ctx, receiver, a.Standby.Channel,
 		&systemID, &timeline, &sourceHost, &sourcePort, &receiverFlush, &lastMessage,
 	); err != nil || systemID != a.Primary.SystemIdentifier || timeline != a.Primary.Timeline ||
 		sourceHost != primary.host || sourcePort != int32(primary.port) {
@@ -201,13 +227,30 @@ func (o *PostgresObserver) fresh(now, sampled time.Time) bool {
 	return !sampled.After(now.Add(clockSkew)) && !sampled.Before(now.Add(-o.maxReplyAge))
 }
 
-func readProjection(ctx context.Context, pool *pgxpool.Pool, query, channel string, destinations ...any) error {
-	rows, err := pool.Query(ctx, query, channel)
+func (p postgresPeer) readProjection(ctx context.Context, query, channel string, destinations ...any) error {
+	conn, err := p.pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Release()
+	tlsConn, ok := conn.Conn().PgConn().Conn().(*tls.Conn)
+	if !ok || !p.validSession(tlsConn.ConnectionState(), time.Now()) {
+		return errPostgresUnproven
+	}
+	rows, err := conn.Query(ctx, query, channel)
 	if err != nil {
 		return err
 	}
 	_, err = pgx.CollectExactlyOneRow(rows, func(row pgx.CollectableRow) (struct{}, error) {
 		return struct{}{}, row.Scan(destinations...)
 	})
+	if err == nil && !p.validSession(tlsConn.ConnectionState(), time.Now()) {
+		return errPostgresUnproven
+	}
 	return err
+}
+
+func (p postgresPeer) validSession(state tls.ConnectionState, now time.Time) bool {
+	return ownerhttp.PeerValidAt(state, now) &&
+		(len(p.clientChain) == 0 || ownerhttp.CertificateChainValidAt(p.clientChain, now))
 }
