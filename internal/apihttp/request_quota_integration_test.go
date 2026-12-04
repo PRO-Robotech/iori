@@ -5,6 +5,7 @@ package apihttp_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"slices"
@@ -47,7 +48,16 @@ func TestO06RequestQuotaSurfaces(t *testing.T) {
 		t.Fatal(err)
 	}
 	fences := newBarrierFixture(t)
-	svc := assignmentService(t, repo, authorities, fences, service.SpecRules{CurrentVersion: spec.Version1, Normalize: spec.NormalizeDL01})
+	svc := assignmentService(t, repo, authorities, fences, service.SpecRules{CurrentVersion: spec.Version2, Normalize: spec.NormalizeV1})
+	svc, err = svc.WithRouteReferences(new(routeAuthorityFixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	owners := new(statusOwnerFixture)
+	svc, err = svc.WithStatusReports(repo, owners)
+	if err != nil {
+		t.Fatal(err)
+	}
 	type charge struct {
 		subject  string
 		address  store.Address
@@ -83,15 +93,21 @@ func TestO06RequestQuotaSurfaces(t *testing.T) {
 	controllerRead := charge{"service_account:" + controllerA, project, false}
 	controllerMutation := charge{"service_account:" + controllerA, project, true}
 
-	type effects struct{ receipts, audits, generations, activations, proofs, aliases int }
+	type effects struct {
+		receipts, audits, generations, activations, proofs, barrierAliases int
+		observations, routeObservations, statusAliases                     int
+	}
 	expectEffects := func(want effects) {
 		t.Helper()
 		var got effects
 		err := admin.QueryRow(ctx, `SELECT
 			(SELECT count(*) FROM iori.operation_receipts), (SELECT count(*) FROM iori.audit_events),
 			(SELECT count(*) FROM iori.assignment_generations), (SELECT count(*) FROM iori.assignment_activations),
-			(SELECT count(*) FROM iori.fence_proofs), (SELECT count(*) FROM iori.barrier_receipt_keys)`).
-			Scan(&got.receipts, &got.audits, &got.generations, &got.activations, &got.proofs, &got.aliases)
+			(SELECT count(*) FROM iori.fence_proofs), (SELECT count(*) FROM iori.barrier_receipt_keys),
+			(SELECT count(*) FROM iori.status_observations), (SELECT count(*) FROM iori.status_route_observations),
+			(SELECT count(*) FROM iori.status_receipt_keys)`).
+			Scan(&got.receipts, &got.audits, &got.generations, &got.activations, &got.proofs, &got.barrierAliases,
+				&got.observations, &got.routeObservations, &got.statusAliases)
 		if err != nil || got != want {
 			t.Fatalf("stored effects = %+v, want %+v (err=%v)", got, want, err)
 		}
@@ -106,20 +122,21 @@ func TestO06RequestQuotaSurfaces(t *testing.T) {
 
 	env := new(ioriv1.EnvironmentView)
 	request(http.MethodGet, environmentPath, "", "").decode(t, env)
-	request(http.MethodPost, environmentPath+":replaceSpec", replaceBody(webSpec(8080), env.GetWritePrecondition()),
+	request(http.MethodPost, environmentPath+":replaceSpec", replaceBody(routeWebSpec(8080, fixtureRouteA, "v1"), env.GetWritePrecondition()),
 		"o06-quota-seed-spec").decode(t, new(operation.Operation))
 	expectCharges(publicRead, publicMutation)
 
-	assign := func() httpResult {
-		return request(http.MethodPost, assignPath, `{"controllerSubjectId":"controller-a","expectedGeneration":"0"}`, "o06-quota-assignment")
+	assign := func(subject string, generation int64, key string) httpResult {
+		body := fmt.Sprintf(`{"controllerSubjectId":%q,"expectedGeneration":"%d"}`, subject, generation)
+		return request(http.MethodPost, assignPath, body, key)
 	}
 	exhausted.Store(true)
-	checkQuotaHTTP(t, assign())
+	checkQuotaHTTP(t, assign(controllerA, 0, "o06-quota-assignment"))
 	expectCharges(publicMutation)
 	expectEffects(effects{receipts: 1, audits: 1})
 	exhausted.Store(false)
 	assignment := new(operation.Operation)
-	assign().decode(t, assignment)
+	assign(controllerA, 0, "o06-quota-assignment").decode(t, assignment)
 	expectCharges(publicMutation)
 
 	publicOpPath := "/operations/" + assignment.GetId()
@@ -135,14 +152,20 @@ func TestO06RequestQuotaSurfaces(t *testing.T) {
 		t.Fatalf("hidden public operation differs from missing operation: %s", hidden.body)
 	}
 	expectCharges()
+	authorities.denyAssign.Store(false)
 	exhausted.Store(false)
 
 	privateRead := barrierActor(ctx, controllerA, "")
-	target, err := controller.GetTarget(privateRead, &ioriv1.GetTargetRequest{EnvironmentId: fixtureEnvironment})
-	if err != nil {
-		t.Fatal(err)
+	readTarget := func() *ioriv1.ControllerTarget {
+		t.Helper()
+		target, err := controller.GetTarget(privateRead, &ioriv1.GetTargetRequest{EnvironmentId: fixtureEnvironment})
+		if err != nil {
+			t.Fatal(err)
+		}
+		expectCharges(controllerRead)
+		return target
 	}
-	expectCharges(controllerRead)
+	target := readTarget()
 	report := fences.report(t, target, target.GetCurrent().GetRevision(), time.Minute)
 	submit := func(key string) (*operation.Operation, error) {
 		return controller.ReportAssignmentBarrier(barrierActor(ctx, controllerA, key), report)
@@ -172,11 +195,7 @@ func TestO06RequestQuotaSurfaces(t *testing.T) {
 	authorities.denyBarrier.Store(true)
 	_, hiddenErr := ops.Get(privateRead, &operation.GetOperationRequest{OperationId: barrier.GetId()})
 	_, missingErr := ops.Get(privateRead, &operation.GetOperationRequest{OperationId: ids.NewID("ior")})
-	checkBarrierFailure(t, hiddenErr, codes.NotFound, "TARGET_NOT_FOUND")
-	checkBarrierFailure(t, missingErr, codes.NotFound, "TARGET_NOT_FOUND")
-	if !proto.Equal(status.Convert(hiddenErr).Proto(), status.Convert(missingErr).Proto()) {
-		t.Fatalf("hidden private operation differs from missing operation: %v", hiddenErr)
-	}
+	checkHiddenQuotaOperation(t, hiddenErr, missingErr)
 	expectCharges()
 
 	authorities.denyBarrier.Store(false)
@@ -186,8 +205,80 @@ func TestO06RequestQuotaSurfaces(t *testing.T) {
 		t.Fatalf("retry of throttled alias did not return the original receipt: %v (%v)", replay, err)
 	}
 	expectCharges(controllerMutation)
-	activated.aliases = 1
+	activated.barrierAliases = 1
 	expectEffects(activated)
+
+	snapshot, measured := statusSnapshot(t, readTarget(), 1, time.Now().UTC().Truncate(time.Millisecond))
+	owners.expected.Store(snapshot)
+	statusReport := &ioriv1.ReportStatusRequest{EnvironmentId: fixtureEnvironment, Report: measured}
+	submitStatus := func(key string) (*operation.Operation, error) {
+		return controller.ReportStatus(barrierActor(ctx, controllerA, key), statusReport)
+	}
+	const statusKey, statusAlias = "o06-quota-status-report", "o06-quota-status-alias"
+	exhausted.Store(true)
+	_, err = submitStatus(statusKey)
+	checkQuotaGRPC(t, err)
+	expectCharges(controllerMutation)
+	expectEffects(activated)
+	if owners.calls.Load() != 0 {
+		t.Fatal("throttled report reached the status evidence authority")
+	}
+
+	exhausted.Store(false)
+	accepted, err := submitStatus(statusKey)
+	statusReceipt := new(ioriv1.StatusReceipt)
+	if err != nil || !accepted.GetDone() || accepted.GetResponse().UnmarshalTo(statusReceipt) != nil || statusReceipt.GetResult() != "accepted" {
+		t.Fatalf("report throttled earlier did not produce a receipt: %v (%v)", accepted, err)
+	}
+	expectCharges(controllerMutation)
+	activated.receipts++
+	activated.audits++
+	activated.observations, activated.routeObservations = 1, 1
+	expectEffects(activated)
+	verifiedCalls := owners.calls.Load()
+
+	exhausted.Store(true)
+	_, err = submitStatus(statusAlias)
+	checkQuotaGRPC(t, err)
+	expectCharges(controllerMutation)
+	expectEffects(activated)
+	if verifiedCalls == 0 || owners.calls.Load() != verifiedCalls {
+		t.Fatal("only the admitted status report should have read owner evidence")
+	}
+
+	exhausted.Store(false)
+	recovered, err := submitStatus(statusAlias)
+	if err != nil || !proto.Equal(recovered, accepted) || owners.calls.Load() != verifiedCalls {
+		t.Fatalf("retry of throttled status alias did not recover the receipt: %v (%v)", recovered, err)
+	}
+	expectCharges(controllerMutation)
+	activated.statusAliases = 1
+	assign(controllerB, 1, "o06-quota-handoff").decode(t, new(operation.Operation))
+	expectCharges(publicMutation)
+	activated.receipts++
+	activated.audits++
+	activated.generations++
+	exhausted.Store(true)
+	missingID := ids.NewID("ior")
+	_, missingGet := ops.Get(privateRead, &operation.GetOperationRequest{OperationId: missingID})
+	_, missingCancel := ops.Cancel(privateRead, &operation.CancelOperationRequest{OperationId: missingID})
+	for _, old := range []*operation.Operation{barrier, accepted} {
+		_, hiddenGet := ops.Get(privateRead, &operation.GetOperationRequest{OperationId: old.GetId()})
+		checkHiddenQuotaOperation(t, hiddenGet, missingGet)
+		_, hiddenCancel := ops.Cancel(privateRead, &operation.CancelOperationRequest{OperationId: old.GetId()})
+		checkHiddenQuotaOperation(t, hiddenCancel, missingCancel)
+	}
+	expectCharges()
+	expectEffects(activated)
+}
+
+func checkHiddenQuotaOperation(t *testing.T, hidden, missing error) {
+	t.Helper()
+	checkBarrierFailure(t, hidden, codes.NotFound, "TARGET_NOT_FOUND")
+	checkBarrierFailure(t, missing, codes.NotFound, "TARGET_NOT_FOUND")
+	if !proto.Equal(status.Convert(hidden).Proto(), status.Convert(missing).Proto()) {
+		t.Fatalf("hidden private operation differs from missing operation: %v", hidden)
+	}
 }
 
 func checkQuotaHTTP(t *testing.T, response httpResult) {
