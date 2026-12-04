@@ -87,37 +87,49 @@ func (c *Controller) ReportAssignmentBarrier(ctx context.Context, request *ioriv
 		TargetsDigest: barrier.GetProtectedTargetsDigest(), ObservedAt: barrier.GetObservedAt().AsTime(),
 	}
 	repo := s.barriers.repo
-	receipt, err := repo.FindBarrierReceipt(ctx, mutation)
-	if err != nil && !errors.Is(err, store.ErrBarrierMismatch) {
-		return nil, barrierError(err)
-	}
-	if receipt != nil {
-		return operationMessage(receipt)
-	}
-
-	prepareErr := s.prepareBarrier(ctx, state, record, mode, &mutation, proofs)
-	// Planning may involve external reads. Recheck permission and registration
-	// before committing or recovering a concurrently accepted activation.
-	if ctx.Err() != nil {
-		return nil, apierror.Dependency()
-	}
-	currentAddress, err := s.authorizedBarrierAddress(ctx, caller, address.EnvironmentID)
-	if err != nil {
+	// A replay lookup can bind a new key. Refresh permission after the
+	// initial registration read before entering that transaction.
+	if err := s.checkAccess(ctx, caller, "iori_environment:"+address.EnvironmentID, reportAssignmentBarrier, ""); err != nil {
 		return nil, err
 	}
-	if currentAddress != address {
-		return nil, apierror.NotFound()
+	receipt, lookupErr := repo.FindBarrierReceipt(ctx, mutation)
+	var outcomeErr error
+	switch {
+	case lookupErr != nil && !errors.Is(lookupErr, store.ErrBarrierMismatch):
+		outcomeErr = barrierError(lookupErr)
+	case receipt == nil:
+		outcomeErr = s.prepareBarrier(ctx, state, record, mode, &mutation, proofs)
+		if outcomeErr != nil {
+			// A matching request could have activated while the planner ran.
+			// The retry can also bind a key, so admit it before the lookup.
+			if err := s.recheckPlannedEnvironment(ctx, caller, address, reportAssignmentBarrier, ""); err != nil {
+				return nil, err
+			}
+			existing, err := repo.FindBarrierReceipt(ctx, mutation)
+			if err != nil && !errors.Is(err, store.ErrBarrierMismatch) {
+				outcomeErr = barrierError(err)
+			} else if existing != nil {
+				receipt, outcomeErr = existing, nil
+			}
+		}
 	}
-	if prepareErr != nil {
-		// An identical attempt can finish while another verifies the proof or plan.
-		receipt, err := repo.FindBarrierReceipt(ctx, mutation)
-		if err != nil && !errors.Is(err, store.ErrBarrierMismatch) {
+
+	if err := s.recheckPlannedEnvironment(ctx, caller, address, reportAssignmentBarrier, ""); err != nil {
+		return nil, err
+	}
+	if outcomeErr != nil {
+		return nil, outcomeErr
+	}
+	if receipt != nil {
+		// The current generation can change while Registry and IAM respond.
+		receipt, err := repo.GetBarrierReceipt(ctx, address, receipt.ID, subject, mutation.Receipt.OwnerAccountID)
+		if err != nil {
 			return nil, barrierError(err)
 		}
-		if receipt != nil {
-			return operationMessage(receipt)
+		if receipt == nil {
+			return nil, apierror.NotFound()
 		}
-		return nil, prepareErr
+		return operationMessage(receipt)
 	}
 	receipt, err = repo.ActivateAssignment(ctx, mutation)
 	if err != nil {

@@ -137,17 +137,7 @@ func (s *Service) AssignController(ctx context.Context, request *ioriv1.AssignCo
 
 	// Check the original credential after the planner, receipt lookup and
 	// registration. A conflict or a replay also discloses assignment state.
-	if ctx.Err() != nil {
-		return nil, apierror.Dependency()
-	}
-	currentAddress, err := s.confirmedReadEnvironment(ctx, address.EnvironmentID)
-	if err != nil {
-		return nil, err
-	}
-	if currentAddress != address {
-		return nil, apierror.NotFound()
-	}
-	if err := s.checkAccess(ctx, caller, "iori_environment:"+address.EnvironmentID, assignController, readEnvironment); err != nil {
+	if err := s.recheckPlannedEnvironment(ctx, caller, address, assignController, readEnvironment); err != nil {
 		return nil, err
 	}
 	if outcomeErr != nil {
@@ -233,14 +223,37 @@ func (s *Service) GetControllerAssignment(ctx context.Context, request *ioriv1.G
 	if state.Address != address {
 		return nil, apierror.Dependency()
 	}
-	view, err := s.assignmentView(ctx, state)
-	if err != nil {
+	view, planErr := s.assignmentView(ctx, state)
+	if err := s.recheckPlannedEnvironment(ctx, caller, address, readAssignment, readEnvironment); err != nil {
 		return nil, err
+	}
+	if planErr == nil {
+		current, err := s.assignments.repo.ReadAssignment(ctx, address)
+		if err != nil {
+			return nil, assignmentError(err)
+		}
+		if !sameAssignmentPlanBasis(state, current) {
+			return nil, apierror.Dependency()
+		}
 	}
 	if ctx.Err() != nil {
 		return nil, apierror.Dependency()
 	}
-	return view, nil
+	return view, planErr
+}
+
+func (s *Service) recheckPlannedEnvironment(ctx context.Context, caller attempt, address store.Address, relation, visible string) error {
+	if ctx.Err() != nil {
+		return apierror.Dependency()
+	}
+	current, err := s.confirmedReadEnvironment(ctx, address.EnvironmentID)
+	if err != nil {
+		return err
+	}
+	if current != address {
+		return apierror.NotFound()
+	}
+	return s.checkAccess(ctx, caller, "iori_environment:"+address.EnvironmentID, relation, visible)
 }
 
 func (s *Service) assignmentView(ctx context.Context, state store.AssignmentState) (*ioriv1.AssignmentView, error) {

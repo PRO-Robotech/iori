@@ -164,25 +164,27 @@ func (c Config) LoadRegistry() (*registry.Client, error) {
 	return registry.New(config)
 }
 
-// LoadStatusEvidence pins independent placement and effect read-back owners.
-func (c Config) LoadStatusEvidence() (*effectreadback.Client, error) {
+// LoadEffectAuthorities pins placement and planning separately from the
+// catalogue of owners that attest individual effects.
+func (c Config) LoadEffectAuthorities() (*effectreadback.Client, *effectreadback.AssignmentPlanner, error) {
 	e := c.Platform.Evidence
 	p := c.Platform.Placement
 	for _, owner := range e.Owners {
 		if owner.PeerURI == p.Owner.PeerURI {
-			return nil, errors.New("placement and effect read-back require distinct owner identities")
+			return nil, nil, errors.New("placement and effect read-back require distinct owner identities")
 		}
 	}
 	placementTLS, err := p.Owner.TLS.Load()
 	if err != nil {
-		return nil, fmt.Errorf("load placement owner TLS: %w", err)
+		return nil, nil, fmt.Errorf("load placement owner TLS: %w", err)
 	}
-	resolver, err := effectreadback.NewPlacement(c.InstallationID, ownerhttp.Config{
+	placement := ownerhttp.Config{
 		Origin: p.Owner.Origin, PeerURI: p.Owner.PeerURI, Timeout: p.Timeout.Value(),
 		ClientCertificate: placementTLS.Certificates[0], RootCAs: placementTLS.RootCAs,
-	})
+	}
+	resolver, err := effectreadback.NewPlacement(c.InstallationID, placement)
 	if err != nil {
-		return nil, fmt.Errorf("configure placement owner: %w", err)
+		return nil, nil, fmt.Errorf("configure placement owner: %w", err)
 	}
 	config := effectreadback.Config{
 		InstallationID: c.InstallationID, Timeout: e.Timeout.Value(), ParallelOwners: e.ParallelOwners,
@@ -192,17 +194,36 @@ func (c Config) LoadStatusEvidence() (*effectreadback.Client, error) {
 	for id, owner := range e.Owners {
 		trust, err := owner.TLS.Load()
 		if err != nil {
-			return nil, fmt.Errorf("load effect owner TLS: %w", err)
+			return nil, nil, fmt.Errorf("load effect owner TLS: %w", err)
 		}
 		config.Owners = append(config.Owners, effectreadback.OwnerConfig{
 			ID: id, Origin: owner.Origin, PeerURI: owner.PeerURI,
 			ClientCertificate: trust.Certificates[0], RootCAs: trust.RootCAs,
 		})
 	}
-	for _, route := range e.Targets {
-		config.Targets = append(config.Targets, effectreadback.TargetBinding{
-			Target: store.FenceTarget{Kind: route.Kind, TargetID: route.TargetID}, OwnerID: route.OwnerID,
-		})
+	proofTargets := make(map[store.FenceTarget]struct{})
+	for _, key := range c.Runtime.AssignmentProof.Keys {
+		for _, scope := range key.Scopes {
+			proofTargets[store.FenceTarget{Kind: scope.Kind, TargetID: scope.TargetID}] = struct{}{}
+		}
 	}
-	return effectreadback.New(config, resolver)
+	catalogue := make([]store.FenceTarget, 0, len(e.Targets))
+	for _, entry := range e.Targets {
+		target := store.FenceTarget{Kind: entry.Kind, TargetID: entry.TargetID}
+		config.Targets = append(config.Targets, effectreadback.TargetBinding{
+			Target: target, OwnerID: entry.OwnerID,
+		})
+		if _, hasProof := proofTargets[target]; hasProof {
+			catalogue = append(catalogue, target)
+		}
+	}
+	reader, err := effectreadback.New(config, resolver)
+	if err != nil {
+		return nil, nil, err
+	}
+	planner, err := effectreadback.NewAssignmentPlanner(c.InstallationID, placement, catalogue)
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure assignment planner: %w", err)
+	}
+	return reader, planner, nil
 }

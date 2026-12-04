@@ -47,24 +47,26 @@ func (s *Service) GetRevisionStatus(ctx context.Context, request *ioriv1.GetRevi
 		return nil, err
 	}
 	evaluatedAt := time.Now()
-	state, err := s.readRevisionStatus(ctx, address, revision, evaluatedAt)
-	if err != nil {
+	state, outcomeErr := s.readRevisionStatus(ctx, address, revision, evaluatedAt)
+	var planState string
+	checkPlan := outcomeErr == nil && state.Target != nil && state.Target.Revision == assignmentRevision(state.Assignment) && state.Assignment.Latest != nil
+	if checkPlan {
+		planState, outcomeErr = s.assignmentPlanState(ctx, state.Assignment)
+	}
+	if err := s.recheckPlannedEnvironment(ctx, caller, address, readRevisionStatus, readEnvironment); err != nil {
 		return nil, err
 	}
-	var planState string
-	if state.Target != nil && state.Target.Revision == assignmentRevision(state.Assignment) && state.Assignment.Latest != nil {
-		planState, err = s.assignmentPlanState(ctx, state.Assignment)
-		if err != nil {
-			return nil, err
-		}
-		// Evaluation uses the latest complete snapshot after the plan check. A
-		// concurrent report can change observations while keeping its plan valid.
+	if outcomeErr != nil {
+		return nil, outcomeErr
+	}
+	if checkPlan {
+		// A concurrent report can change observations while keeping its plan valid.
 		evaluatedAt = time.Now()
 		current, err := s.readRevisionStatus(ctx, address, revision, evaluatedAt)
 		if err != nil {
 			return nil, err
 		}
-		if !sameStatusPlanBasis(state.Assignment, current.Assignment) {
+		if !sameAssignmentPlanBasis(state.Assignment, current.Assignment) {
 			return nil, apierror.Dependency()
 		}
 		state = current
@@ -106,7 +108,7 @@ func (s *Service) readRevisionStatus(ctx context.Context, address store.Address,
 	return state, nil
 }
 
-func sameStatusPlanBasis(before, after store.AssignmentState) bool {
+func sameAssignmentPlanBasis(before, after store.AssignmentState) bool {
 	return before.Address == after.Address && assignmentRevision(before) == assignmentRevision(after) &&
 		sameStatusAssignment(before.Latest, after.Latest) && sameStatusAssignment(before.Active, after.Active) &&
 		slices.Equal(before.RouteRetirements, after.RouteRetirements)

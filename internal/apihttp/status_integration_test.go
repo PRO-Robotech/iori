@@ -266,6 +266,20 @@ func TestW5StatusLifecycle(t *testing.T) {
 			t.Fatalf("wrong status receipt for g%d/r%d/s%d: %v (%v)", generation, revision, sequence, op, err)
 		}
 	}
+	revokeDuringConfirmation := func(t *testing.T, denied *atomic.Bool, report func() error) {
+		t.Helper()
+		plan := newAssignmentGate(t, &auth.planCheck)
+		result := make(chan error, 1)
+		go func() { result <- report() }()
+		plan.waitForCall(t)
+		confirmation := newAssignmentGate(t, &auth.confirmationCheck)
+		close(plan.release)
+		confirmation.waitForCall(t)
+		denied.Store(true)
+		defer denied.Store(false)
+		close(confirmation.release)
+		checkBarrierFailure(t, <-result, codes.NotFound, "TARGET_NOT_FOUND")
+	}
 
 	for _, query := range []string{"?revision=0", "?revision=01", "?revision=1&revision=1", "?pageSize=1"} {
 		result := request(http.MethodGet, statusPath+query, "", "")
@@ -301,6 +315,22 @@ func TestW5StatusLifecycle(t *testing.T) {
 	if owners.calls.Load() != 0 {
 		t.Fatal("pending assignment reached the owner read")
 	}
+	if !t.Run("barrier_permission_revoked_during_confirmation", func(t *testing.T) {
+		target := getTarget(a, controllerA)
+		barrier := fences.report(t, target, target.GetCurrent().GetRevision(), time.Minute)
+		revokeDuringConfirmation(t, &auth.denyBarrier, func() error {
+			_, err := a.ReportAssignmentBarrier(barrierActor(ctx, controllerA, "w5-activate-generation-1"), barrier)
+			return err
+		})
+		var activations, receipts int
+		err := admin.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM iori.assignment_activations),
+			(SELECT count(*) FROM iori.operation_receipts WHERE rpc = $1)`, store.ReportAssignmentBarrierRPC).Scan(&activations, &receipts)
+		if err != nil || activations != 0 || receipts != 0 {
+			t.Fatalf("revoked barrier left %d activations and %d receipts (%v)", activations, receipts, err)
+		}
+	}) {
+		return
+	}
 	firstTarget := activate(a, controllerA)
 	wait := readStatus(statusPath, "waiting_first_report", "wait")
 	if due, start := wait.GetFirstObservationDueAt(), wait.GetFirstObservationStartedAt(); due == nil || start == nil ||
@@ -313,12 +343,50 @@ func TestW5StatusLifecycle(t *testing.T) {
 	wrong.Components[0].Route.Endpoint = "https://other.example.test/"
 	_, err = submit(a, controllerA, "w5-report-first-ready", wrong)
 	checkBarrierFailure(t, err, codes.InvalidArgument, "EVIDENCE_INVALID")
+	if !t.Run("status_permission_revoked_during_confirmation", func(t *testing.T) {
+		before := owners.calls.Load()
+		revokeDuringConfirmation(t, &auth.denyStatus, func() error {
+			_, err := submit(a, controllerA, "w5-report-first-ready", initial)
+			return err
+		})
+		var observations, receipts int
+		err := admin.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM iori.status_observations),
+			(SELECT count(*) FROM iori.operation_receipts WHERE rpc = $1)`, store.ReportStatusRPC).Scan(&observations, &receipts)
+		if err != nil || observations != 0 || receipts != 0 || owners.calls.Load() != before+1 {
+			t.Fatalf("revoked status left %d observations and %d receipts after %d evidence reads (%v)",
+				observations, receipts, owners.calls.Load()-before, err)
+		}
+	}) {
+		return
+	}
 	first, err := submit(a, controllerA, "w5-report-first-ready", initial)
 	checkReceipt(first, err, "accepted", 1, 1, 1)
 	ready := readStatus(statusPath, "ready", "ready")
 	if ready.GetLastVerified().GetReportOperationId() != first.GetId() ||
 		ready.GetLastObservation().GetComponents()[0].GetVerifiedEndpoint() != firstOwner.route.Endpoint {
 		t.Fatalf("wrong first ready projection: %v", ready)
+	}
+	if !t.Run("status_replay_alias_permission_revoked_during_confirmation", func(t *testing.T) {
+		const key = "w5-replay-after-revocation"
+		before := owners.calls.Load()
+		confirmation := newAssignmentGate(t, &auth.confirmationCheck)
+		result := make(chan error, 1)
+		go func() {
+			_, err := submit(a, controllerA, key, initial)
+			result <- err
+		}()
+		confirmation.waitForCall(t)
+		auth.denyStatus.Store(true)
+		defer auth.denyStatus.Store(false)
+		close(confirmation.release)
+		checkBarrierFailure(t, <-result, codes.NotFound, "TARGET_NOT_FOUND")
+		var bound bool
+		err := admin.QueryRow(t.Context(), `SELECT EXISTS (SELECT 1 FROM iori.status_receipt_keys WHERE idempotency_key = $1)`, key).Scan(&bound)
+		if err != nil || bound || owners.calls.Load() != before {
+			t.Fatalf("revoked replay bound an alias or reached evidence: bound=%v (%v)", bound, err)
+		}
+	}) {
+		return
 	}
 
 	saveRoute(fixtureRouteB, 8081, 2)
@@ -379,6 +447,19 @@ func TestW5StatusLifecycle(t *testing.T) {
 	if err != nil || !proto.Equal(settled, got) {
 		t.Fatalf("private Operation.Get did not preserve the status receipt: %v (%v)", got, err)
 	}
+	t.Run("private_receipt_permission_revoked_during_registration", func(t *testing.T) {
+		gate := newAssignmentGate(t, &auth.confirmationCheck)
+		result := make(chan error, 1)
+		go func() {
+			_, err := ops.Get(barrierActor(ctx, controllerB, ""), id)
+			result <- err
+		}()
+		gate.waitForCall(t)
+		auth.denyStatus.Store(true)
+		defer auth.denyStatus.Store(false)
+		close(gate.release)
+		checkBarrierFailure(t, <-result, codes.NotFound, "TARGET_NOT_FOUND")
+	})
 	_, err = ops.Cancel(barrierActor(ctx, controllerB, ""), &operation.CancelOperationRequest{OperationId: settled.GetId()})
 	checkBarrierFailure(t, err, codes.FailedPrecondition, "OPERATION_TERMINAL")
 	callHTTP(ctx, public.Client(), public.URL, http.MethodGet, "/operations/"+settled.GetId(), "", "", publicControllerBBearer).
@@ -416,6 +497,16 @@ func TestW5StatusLifecycle(t *testing.T) {
 	checkBarrierFailure(t, err, codes.Aborted, "OBSERVATION_OUT_OF_ORDER")
 	saveRoute(fixtureRouteB, 8082, 3)
 	readStatus(statusPath+"?revision=2", "superseded", "superseded")
+	t.Run("historical_status_credential_revoked_during_registration", func(t *testing.T) {
+		gate := newAssignmentGate(t, &auth.confirmationCheck)
+		result := make(chan httpResult, 1)
+		go func() { result <- request(http.MethodGet, statusPath+"?revision=2", "", "") }()
+		gate.waitForCall(t)
+		auth.lateIdentityRefusal.Store(true)
+		defer auth.lateIdentityRefusal.Store(false)
+		close(gate.release)
+		(<-result).fail(t, http.StatusUnauthorized, codes.Unauthenticated, "AUTHN_REQUIRED")
+	})
 	readStatus(statusPath, "waiting_first_report", "wait")
 	replayed, err := submit(b, controllerB, finalKey, measured)
 	if err != nil || !proto.Equal(settled, replayed) {
@@ -513,4 +604,19 @@ func TestW5StatusLifecycle(t *testing.T) {
 	if persisted != 11 {
 		t.Fatalf("wanted one audit event per accepted status fact, got %d", persisted)
 	}
+	t.Run("status_replay_rechecks_generation_after_registration", func(t *testing.T) {
+		firstConfirmation := newAssignmentGate(t, &auth.confirmationCheck)
+		result := make(chan error, 1)
+		go func() {
+			_, err := submit(b, controllerB, finalKey, measured)
+			result <- err
+		}()
+		firstConfirmation.waitForCall(t)
+		lastConfirmation := newAssignmentGate(t, &auth.confirmationCheck)
+		close(firstConfirmation.release)
+		lastConfirmation.waitForCall(t)
+		assign(controllerA, 2)
+		close(lastConfirmation.release)
+		checkBarrierFailure(t, <-result, codes.NotFound, "TARGET_NOT_FOUND")
+	})
 }

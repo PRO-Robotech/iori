@@ -5,7 +5,6 @@ package service
 
 import (
 	"context"
-	"slices"
 	"strings"
 
 	"github.com/PRO-Robotech/corelib/pagetoken"
@@ -242,9 +241,12 @@ func (c *Controller) GetTarget(ctx context.Context, request *ioriv1.GetTargetReq
 	if !registered {
 		return nil, apierror.NotFound()
 	}
-	planState, err := s.assignmentPlanState(ctx, state)
-	if err != nil {
+	planState, planErr := s.assignmentPlanState(ctx, state)
+	if err := s.recheckPlannedEnvironment(ctx, caller, address, readControllerTarget, ""); err != nil {
 		return nil, err
+	}
+	if planErr != nil {
+		return nil, planErr
 	}
 	current, err := s.assignments.repo.ReadAssignment(ctx, address)
 	if err != nil {
@@ -257,8 +259,7 @@ func (c *Controller) GetTarget(ctx context.Context, request *ioriv1.GetTargetReq
 	if current.Address != address || latest == nil {
 		return nil, apierror.NotFound()
 	}
-	if latest.Generation != record.Generation || latestMode != mode || assignmentRevision(current) != assignmentRevision(state) ||
-		latest.TargetsDigest != record.TargetsDigest || !slices.Equal(current.RouteRetirements, state.RouteRetirements) {
+	if latestMode != mode || !sameAssignmentPlanBasis(state, current) {
 		return nil, apierror.Dependency()
 	}
 	return controllerTargetMessage(current, latest, latestMode, planState)

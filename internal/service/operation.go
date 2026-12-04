@@ -96,11 +96,12 @@ func (o *Operations) privateReceipt(ctx context.Context, caller attempt, subject
 	s := o.deployment
 	var authorize func(context.Context, attempt, string) (store.Address, error)
 	var read func(context.Context, store.Address, string, string, string) (*store.Receipt, error)
+	var relation string
 	switch {
 	case scope.RPC == store.ReportAssignmentBarrierRPC && s.barriers != nil:
-		authorize, read = s.authorizedBarrierAddress, s.barriers.repo.GetBarrierReceipt
+		authorize, read, relation = s.authorizedBarrierAddress, s.barriers.repo.GetBarrierReceipt, reportAssignmentBarrier
 	case scope.RPC == store.ReportStatusRPC && s.statuses != nil:
-		authorize, read = s.authorizedStatusAddress, s.statuses.repo.GetStatusReceipt
+		authorize, read, relation = s.authorizedStatusAddress, s.statuses.repo.GetStatusReceipt, reportStatusRelation
 	default:
 		return nil, apierror.NotFound()
 	}
@@ -110,6 +111,9 @@ func (o *Operations) privateReceipt(ctx context.Context, caller attempt, subject
 	}
 	if address != scope.Address {
 		return nil, apierror.NotFound()
+	}
+	if err := s.checkAccess(ctx, caller, "iori_environment:"+address.EnvironmentID, relation, ""); err != nil {
+		return nil, err
 	}
 	receipt, err := read(ctx, address, scope.ID, subject, scope.OwnerAccountID)
 	if err != nil {

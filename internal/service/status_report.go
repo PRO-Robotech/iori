@@ -82,38 +82,52 @@ func (c *Controller) ReportStatus(ctx context.Context, request *ioriv1.ReportSta
 		Revision: report.GetSpecRevision(), Sequence: report.GetSequence(), ObservedAt: report.GetObservedAt().AsTime(),
 	}
 	repo := s.statuses.repo
-	receipt, err := repo.FindStatusReceipt(ctx, mutation)
-	if err != nil {
-		return nil, statusStoreError(err)
-	}
-	if receipt != nil {
-		return operationMessage(receipt)
-	}
-
-	prepareErr := s.prepareStatus(ctx, &mutation, report)
-	if status.Code(prepareErr) == codes.Unauthenticated {
-		return nil, prepareErr
-	}
-	if ctx.Err() != nil {
-		return nil, apierror.Dependency()
-	}
-	currentAddress, err := s.authorizedStatusAddress(ctx, caller, address.EnvironmentID)
-	if err != nil {
+	// A replay lookup can bind a new key. Refresh permission after the
+	// initial registration read before entering that transaction.
+	if err := s.checkAccess(ctx, caller, "iori_environment:"+address.EnvironmentID, reportStatusRelation, ""); err != nil {
 		return nil, err
 	}
-	if currentAddress != address {
-		return nil, apierror.NotFound()
+	receipt, lookupErr := repo.FindStatusReceipt(ctx, mutation)
+	var outcomeErr error
+	switch {
+	case lookupErr != nil:
+		outcomeErr = statusStoreError(lookupErr)
+	case receipt == nil:
+		outcomeErr = s.prepareStatus(ctx, &mutation, report)
+		if status.Code(outcomeErr) == codes.Unauthenticated {
+			return nil, outcomeErr
+		}
+		if outcomeErr != nil {
+			// A matching report could have been accepted while verifying
+			// evidence. Admit the retry before it can bind a replay key.
+			if err := s.recheckPlannedEnvironment(ctx, caller, address, reportStatusRelation, ""); err != nil {
+				return nil, err
+			}
+			existing, err := repo.FindStatusReceipt(ctx, mutation)
+			if err != nil {
+				outcomeErr = statusStoreError(err)
+			} else if existing != nil {
+				receipt, outcomeErr = existing, nil
+			}
+		}
 	}
-	if prepareErr != nil {
-		// A concurrently accepted report may already have its original receipt.
-		receipt, err := repo.FindStatusReceipt(ctx, mutation)
+
+	if err := s.recheckPlannedEnvironment(ctx, caller, address, reportStatusRelation, ""); err != nil {
+		return nil, err
+	}
+	if outcomeErr != nil {
+		return nil, outcomeErr
+	}
+	if receipt != nil {
+		// The current generation can change while Registry and IAM respond.
+		receipt, err := repo.GetStatusReceipt(ctx, address, receipt.ID, subject, mutation.Receipt.OwnerAccountID)
 		if err != nil {
 			return nil, statusStoreError(err)
 		}
-		if receipt != nil {
-			return operationMessage(receipt)
+		if receipt == nil {
+			return nil, apierror.NotFound()
 		}
-		return nil, prepareErr
+		return operationMessage(receipt)
 	}
 	receipt, err = repo.AcceptStatus(ctx, mutation)
 	if err != nil {

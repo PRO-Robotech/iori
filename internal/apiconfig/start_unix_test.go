@@ -64,12 +64,17 @@ func TestInstalledRuntimeConfiguration(t *testing.T) {
 	if err := decodeStrictJSON([]byte(`{"platforms":["linux/amd64"],"trustedBuild":null}`), &profile, "registry profile"); err == nil {
 		t.Fatal("trustedBuild accepted null")
 	}
-	if _, err := config.LoadStatusEvidence(); err != nil {
-		t.Fatal(err)
+	if evidence, planner, err := config.LoadEffectAuthorities(); err != nil || evidence == nil || planner == nil {
+		t.Fatalf("installed effect authorities = %v", err)
+	}
+	withoutProof := config
+	withoutProof.Runtime.AssignmentProof.Keys = nil
+	if _, _, err := withoutProof.LoadEffectAuthorities(); err == nil || !strings.Contains(err.Error(), "configure assignment planner") {
+		t.Fatalf("startup with no provable planner targets = %v", err)
 	}
 	sharedOwner := config
 	sharedOwner.Platform.Placement.Owner.PeerURI = config.Platform.Evidence.Owners["workloads"].PeerURI
-	if _, err := sharedOwner.LoadStatusEvidence(); err == nil || !strings.Contains(err.Error(), "distinct owner identities") {
+	if _, _, err := sharedOwner.LoadEffectAuthorities(); err == nil || !strings.Contains(err.Error(), "distinct owner identities") {
 		t.Fatalf("startup with overlapping placement and effect peers = %v", err)
 	}
 	if _, _, err := OpenRuntime(t.Context(), withoutPlatformField(t, path, "placement"), InstalledAuthorities{}); err == nil || !strings.Contains(err.Error(), "placement owner") {

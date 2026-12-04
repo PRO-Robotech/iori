@@ -11,14 +11,13 @@ import (
 	"github.com/PRO-Robotech/iori/internal/service"
 )
 
-// InstalledAuthorities are the externally supplied registration, assignment
-// planning and Vault grant authorities.
+// InstalledAuthorities are the externally supplied registration and Vault
+// grant authorities.
 type InstalledAuthorities struct {
 	Registration      service.Registration
 	Reservations      service.ReservationAuthority
 	RegistrationFacts service.RegistrationReader
 	VaultRegistration service.VaultRegistrationReader
-	Assignments       service.AssignmentPlanAuthority
 	Vault             apiruntime.VaultAuthorities
 }
 
@@ -37,7 +36,7 @@ func OpenRuntime(ctx context.Context, path string, owners InstalledAuthorities) 
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure WAL authority: %w", err)
 	}
-	evidence, err := config.LoadStatusEvidence()
+	evidence, planner, err := config.LoadEffectAuthorities()
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure effect evidence: %w", err)
 	}
@@ -58,7 +57,7 @@ func OpenRuntime(ctx context.Context, path string, owners InstalledAuthorities) 
 		WAL: wal, Manifests: manifests, StatusEvidence: evidence,
 		Registration: owners.Registration, Reservations: owners.Reservations,
 		RegistrationFacts: owners.RegistrationFacts, VaultRegistration: owners.VaultRegistration,
-		Assignments: owners.Assignments, Vault: owners.Vault,
+		Assignments: planner, Vault: owners.Vault,
 	})
 	if err != nil {
 		manifests.Close()

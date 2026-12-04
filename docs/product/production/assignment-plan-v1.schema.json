@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Iori D6 assignment planning v1 packets",
+  "description": "Closed packets for POST /v1/plan-assignment. The owner authenticates Iori, authorizes the installation and full scope, independently checks controller eligibility and establishes the complete inventory including non-terminal effects and previous channels. The response echoes requestId, scope and stateDigest exactly. Receivers separately verify canonical digests, generation arithmetic, uniqueness and catalogue membership.",
+  "oneOf": [{"$ref": "#/$defs/request"}, {"$ref": "#/$defs/response"}],
+  "$defs": {
+    "installationId": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+    "reference": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$"},
+    "componentId": {"type": "string", "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"},
+    "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "requestId": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},
+    "positive": {"type": "string", "pattern": "^[1-9][0-9]{0,18}$", "description": "A positive canonical int64 decimal. Receivers additionally enforce the int64 maximum."},
+    "address": {
+      "type": "object",
+      "required": ["accountId", "projectId", "applicationId", "environmentId"],
+      "additionalProperties": false,
+      "properties": {
+        "accountId": {"$ref": "#/$defs/reference"},
+        "projectId": {"$ref": "#/$defs/reference"},
+        "applicationId": {"type": "string", "pattern": "^iap-[0-9a-hjkmnp-tv-z]{17}$"},
+        "environmentId": {"type": "string", "pattern": "^ien-[0-9a-hjkmnp-tv-z]{17}$"}
+      }
+    },
+    "scope": {
+      "type": "object",
+      "required": ["installationId", "address", "controllerSubjectId", "generation", "specRevision"],
+      "additionalProperties": false,
+      "properties": {
+        "installationId": {"$ref": "#/$defs/installationId"},
+        "address": {"$ref": "#/$defs/address"},
+        "controllerSubjectId": {"$ref": "#/$defs/reference"},
+        "generation": {"$ref": "#/$defs/positive"},
+        "specRevision": {"oneOf": [{"const": "0"}, {"$ref": "#/$defs/positive"}]},
+        "pinnedTargetsDigest": {"$ref": "#/$defs/digest"}
+      }
+    },
+    "target": {
+      "type": "object",
+      "required": ["kind", "targetId"],
+      "additionalProperties": false,
+      "properties": {"kind": {"enum": ["workloads", "routes", "jobs"]}, "targetId": {"$ref": "#/$defs/reference"}}
+    },
+    "targets": {"type": "array", "maxItems": 256, "uniqueItems": true, "items": {"$ref": "#/$defs/target"}},
+    "assignment": {
+      "type": "object",
+      "required": ["generation", "controllerSubjectId", "targets", "targetsDigest"],
+      "additionalProperties": false,
+      "properties": {
+        "generation": {"$ref": "#/$defs/positive"},
+        "controllerSubjectId": {"$ref": "#/$defs/reference"},
+        "targets": {"$ref": "#/$defs/targets", "minItems": 1},
+        "targetsDigest": {"$ref": "#/$defs/digest"}
+      }
+    },
+    "route": {
+      "type": "object",
+      "required": ["id", "version"],
+      "additionalProperties": false,
+      "properties": {"id": {"$ref": "#/$defs/reference"}, "version": {"$ref": "#/$defs/reference"}}
+    },
+    "component": {
+      "type": "object",
+      "required": ["componentId", "kind"],
+      "additionalProperties": false,
+      "properties": {
+        "componentId": {"$ref": "#/$defs/componentId"},
+        "kind": {"enum": ["web", "worker", "job"]},
+        "route": {"$ref": "#/$defs/route"},
+        "runKey": {"$ref": "#/$defs/reference"}
+      },
+      "allOf": [
+        {"if": {"properties": {"kind": {"const": "job"}}}, "then": {"required": ["runKey"]}, "else": {"not": {"required": ["runKey"]}}},
+        {"if": {"required": ["route"]}, "then": {"properties": {"kind": {"const": "web"}}}}
+      ]
+    },
+    "desired": {
+      "type": "object",
+      "required": ["digest", "components"],
+      "additionalProperties": false,
+      "properties": {
+        "digest": {"$ref": "#/$defs/digest"},
+        "components": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"$ref": "#/$defs/component"}}
+      }
+    },
+    "retirement": {
+      "type": "object",
+      "required": ["routeId", "routeVersion", "removedAtRevision"],
+      "additionalProperties": false,
+      "properties": {
+        "routeId": {"$ref": "#/$defs/reference"},
+        "routeVersion": {"$ref": "#/$defs/reference"},
+        "removedAtRevision": {"$ref": "#/$defs/positive"}
+      }
+    },
+    "state": {
+      "type": "object",
+      "required": ["routeRetirements"],
+      "dependentRequired": {"active": ["latest"]},
+      "additionalProperties": false,
+      "properties": {
+        "desired": {"$ref": "#/$defs/desired"},
+        "latest": {"$ref": "#/$defs/assignment"},
+        "active": {"$ref": "#/$defs/assignment"},
+        "routeRetirements": {"type": "array", "maxItems": 128, "uniqueItems": true, "items": {"$ref": "#/$defs/retirement"}}
+      }
+    },
+    "request": {
+      "type": "object",
+      "required": ["version", "requestId", "scope", "state", "stateDigest"],
+      "additionalProperties": false,
+      "properties": {
+        "version": {"const": 1},
+        "requestId": {"$ref": "#/$defs/requestId"},
+        "scope": {"$ref": "#/$defs/scope"},
+        "state": {"$ref": "#/$defs/state"},
+        "stateDigest": {"$ref": "#/$defs/digest", "description": "SHA-256 of the RFC 8785 canonical state object."}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"scope": {"properties": {"specRevision": {"const": "0"}}}}},
+          "then": {"properties": {"state": {"not": {"required": ["desired"]}, "properties": {"routeRetirements": {"maxItems": 0}}}}},
+          "else": {"properties": {"state": {"required": ["desired"]}}}
+        },
+        {
+          "if": {"properties": {"scope": {"required": ["pinnedTargetsDigest"]}}},
+          "then": {"properties": {"state": {"required": ["latest"]}}}
+        }
+      ]
+    },
+    "response": {
+      "type": "object",
+      "required": ["version", "requestId", "scope", "stateDigest", "outcome", "targets"],
+      "additionalProperties": false,
+      "properties": {
+        "version": {"const": 1},
+        "requestId": {"$ref": "#/$defs/requestId"},
+        "scope": {"$ref": "#/$defs/scope"},
+        "stateDigest": {"$ref": "#/$defs/digest"},
+        "outcome": {"enum": ["complete", "outdated"]},
+        "targets": {"$ref": "#/$defs/targets"}
+      },
+      "if": {"properties": {"scope": {"not": {"required": ["pinnedTargetsDigest"]}}}},
+      "then": {"properties": {"outcome": {"const": "complete"}, "targets": {"minItems": 1}}}
+    }
+  }
+}

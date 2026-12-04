@@ -55,6 +55,7 @@ const (
 
 type assignmentAuthorities struct {
 	*testAuthorities
+	planner                                                      service.AssignmentPlanAuthority
 	denyAssign, denyTarget, denyProject, denyBarrier, denyStatus atomic.Bool
 	profileDown, planDown, planChanged, planOutdated             atomic.Bool
 	targetCheck, planCheck, mutationPlanCheck, confirmationCheck atomic.Pointer[assignmentGate]
@@ -206,20 +207,8 @@ func (a *assignmentAuthorities) ReadControllerProfile(_ context.Context, peer st
 }
 
 func (a *assignmentAuthorities) PlanAssignment(ctx context.Context, query service.AssignmentPlanQuery) (service.AssignmentPlan, error) {
-	gate := &a.planCheck
-	if query.PinnedTargetsDigest == "" {
-		a.mutationPlanCalls.Add(1)
-		gate = &a.mutationPlanCheck
-	}
-	if err := gate.Swap(nil).block(ctx); err != nil {
-		return service.AssignmentPlan{}, err
-	}
-	if a.planDown.Load() {
-		return service.AssignmentPlan{}, access.ErrUnavailable
-	}
-	targets := []store.FenceTarget{{Kind: "workloads", TargetID: "fixture-owner-a"}}
-	if query.ControllerSubjectID == controllerB || a.planChanged.Load() {
-		targets = append(targets, store.FenceTarget{Kind: "workloads", TargetID: "fixture-owner-b"})
+	if a.planner != nil {
+		return a.planner.PlanAssignment(ctx, query)
 	}
 	owners := make(map[string]bool)
 	if query.Current != nil {
@@ -236,13 +225,36 @@ func (a *assignmentAuthorities) PlanAssignment(ctx context.Context, query servic
 	for _, retirement := range query.RouteRetirements {
 		owners[retirement.RouteID] = true
 	}
+	targets, err := a.planTargets(ctx, query.ControllerSubjectID, query.PinnedTargetsDigest, owners)
+	if err != nil {
+		return service.AssignmentPlan{}, err
+	}
+	return service.AssignmentPlan{Address: query.Address, ControllerSubjectID: query.ControllerSubjectID,
+		Generation: query.Generation, Revision: query.Revision, Targets: targets, Outdated: a.planOutdated.Load()}, nil
+}
+
+func (a *assignmentAuthorities) planTargets(ctx context.Context, subject, pinnedTargetsDigest string, owners map[string]bool) ([]store.FenceTarget, error) {
+	gate := &a.planCheck
+	if pinnedTargetsDigest == "" {
+		a.mutationPlanCalls.Add(1)
+		gate = &a.mutationPlanCheck
+	}
+	if err := gate.Swap(nil).block(ctx); err != nil {
+		return nil, err
+	}
+	if a.planDown.Load() {
+		return nil, access.ErrUnavailable
+	}
+	targets := []store.FenceTarget{{Kind: "workloads", TargetID: "fixture-owner-a"}}
+	if subject == controllerB || a.planChanged.Load() {
+		targets = append(targets, store.FenceTarget{Kind: "workloads", TargetID: "fixture-owner-b"})
+	}
 	for _, route := range []string{fixtureRouteA, fixtureRouteB} {
 		if owners[route] {
 			targets = append(targets, store.FenceTarget{Kind: "routes", TargetID: route})
 		}
 	}
-	return service.AssignmentPlan{Address: query.Address, ControllerSubjectID: query.ControllerSubjectID,
-		Generation: query.Generation, Revision: query.Revision, Targets: targets, Outdated: a.planOutdated.Load()}, nil
+	return targets, nil
 }
 
 type gatedAssignmentRepository struct {
@@ -276,6 +288,8 @@ func TestW4Assignments(t *testing.T) {
 	mustExec(t, admin, `INSERT INTO iori.environments (account_id, project_id, application_id, environment_id, name, confirmed)
 		VALUES ($1,$2,$3,$4,'staging',true),($1,$2,$3,$5,'production',true)`, fixtureAccount, fixtureProject, fixtureApplication, fixtureEnvironment, secondEnvironment)
 	authorities := &assignmentAuthorities{testAuthorities: new(testAuthorities)}
+	planner := newAssignmentPlannerFixture(t, authorities)
+	authorities.planner = planner.client
 	repo, err := store.New(testPool(t, socket, "iori_assignment_runtime"), authorities)
 	if err != nil {
 		t.Fatal(err)
@@ -539,7 +553,38 @@ func TestW4Assignments(t *testing.T) {
 	checkCode(codes.NotFound, err)
 	authorities.denyTarget.Store(false)
 
-	newOperation(post(assignPath, body(controllerB, 1), "w4-transfer-controller"), 2)
+	const transferKey = "w4-transfer-controller"
+	transferBody := body(controllerB, 1)
+	var rejectedPlan *assignmentPlannerRequest
+	if !t.Run("planner_response_binds_assignment_state", func(t *testing.T) {
+		planner.wrongDigest.Store(true)
+		defer planner.wrongDigest.Store(false)
+		post(assignPath, transferBody, transferKey).fail(t, http.StatusServiceUnavailable, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+		requireAssignmentWrites(t, 1)
+		rejectedPlan = planner.lastMutation.Load()
+		if rejectedPlan == nil || rejectedPlan.Scope.Address.EnvironmentID != fixtureEnvironment ||
+			rejectedPlan.Scope.ControllerSubjectID != controllerB || rejectedPlan.Scope.Generation != "2" ||
+			rejectedPlan.Scope.SpecRevision != "1" || rejectedPlan.Scope.PinnedTargetsDigest != "" ||
+			rejectedPlan.State.Desired == nil || rejectedPlan.State.Desired.Digest != target.GetCurrent().GetSpecDigest() ||
+			len(rejectedPlan.State.Desired.Components) != 1 || rejectedPlan.State.Desired.Components[0].ComponentID != "catalog" ||
+			rejectedPlan.State.Desired.Components[0].Kind != "web" || rejectedPlan.State.Latest == nil ||
+			rejectedPlan.State.Active == nil || rejectedPlan.State.Active.Generation != rejectedPlan.State.Latest.Generation ||
+			rejectedPlan.State.Active.ControllerSubjectID != rejectedPlan.State.Latest.ControllerSubjectID ||
+			rejectedPlan.State.Active.TargetsDigest != rejectedPlan.State.Latest.TargetsDigest ||
+			!slices.Equal(rejectedPlan.State.Active.Targets, rejectedPlan.State.Latest.Targets) ||
+			rejectedPlan.State.Latest.Generation != "1" || rejectedPlan.State.Latest.ControllerSubjectID != controllerA ||
+			rejectedPlan.State.Latest.TargetsDigest != target.GetProtectedTargetsDigest() || len(rejectedPlan.State.RouteRetirements) != 0 {
+			t.Fatal("planner did not receive the exact proposed generation and protected state")
+		}
+	}) {
+		return
+	}
+	newOperation(post(assignPath, transferBody, transferKey), 2)
+	requireAssignmentWrites(t, 2)
+	if retry := planner.lastMutation.Load(); rejectedPlan != nil &&
+		(retry == nil || retry.RequestID == rejectedPlan.RequestID || retry.Scope != rejectedPlan.Scope || retry.StateDigest != rejectedPlan.StateDigest) {
+		t.Fatal("retry did not request a fresh plan for the same assignment state")
+	}
 	if view := readAssignment(); view.GetState() != "pending_barrier" || view.GetPending().GetGeneration() != 2 ||
 		view.GetActive().GetGeneration() != 1 || view.GetActive().GetControllerSubjectId() != controllerA {
 		t.Fatalf("pending transfer did not preserve the last activation as history: %v", view)
@@ -630,6 +675,32 @@ func TestW4Assignments(t *testing.T) {
 		checkCode(codes.Unavailable, (<-pages).err)
 	})
 
+	t.Run("get_target_rechecks_permission_after_planning", func(t *testing.T) {
+		gate := newAssignmentGate(t, &authorities.planCheck)
+		request := &ioriv1.GetTargetRequest{EnvironmentId: secondEnvironment}
+		type targetResult struct {
+			target *ioriv1.ControllerTarget
+			err    error
+		}
+		results := make(chan targetResult, 1)
+		go func() {
+			target, err := a.GetTarget(actor(controllerA), request)
+			results <- targetResult{target, err}
+		}()
+		gate.waitForCall(t)
+		authorities.denyTarget.Store(true)
+		close(gate.release)
+		result := <-results
+		authorities.denyTarget.Store(false)
+		if result.target != nil || status.Code(result.err) != codes.NotFound {
+			t.Fatalf("revoked controller received target or wrong status: %v (%v)", result.target, result.err)
+		}
+		target, err := a.GetTarget(actor(controllerA), request)
+		if err != nil || target.GetTarget().GetAddress().GetEnvironmentId() != secondEnvironment {
+			t.Fatalf("controller could not reread target after restoring access: %v (%v)", target, err)
+		}
+	})
+
 	t.Run("signed_fence_transition_and_recovery", func(t *testing.T) {
 		sameControllerHTTP := func(method, path string) httpResult {
 			return callHTTP(t.Context(), public.Client(), public.URL, method, path, "", "", publicControllerBBearer)
@@ -638,6 +709,31 @@ func TestW4Assignments(t *testing.T) {
 	})
 	t.Run("route_retirement_survives_handoff", func(t *testing.T) {
 		testRouteRetirements(t, admin, repo, authorities, fences, originalSpecBody, acceptedSpec)
+	})
+	t.Run("get_target_rechecks_generation_after_registration", func(t *testing.T) {
+		request := &ioriv1.GetTargetRequest{EnvironmentId: secondEnvironment}
+		current, err := a.GetTarget(actor(controllerA), request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		generation := current.GetTarget().GetGeneration()
+		plan := newAssignmentGate(t, &authorities.planCheck)
+		result := make(chan error, 1)
+		go func() {
+			_, err := a.GetTarget(actor(controllerA), request)
+			result <- err
+		}()
+		plan.waitForCall(t)
+		confirmation := newAssignmentGate(t, &authorities.confirmationCheck)
+		close(plan.release)
+		confirmation.waitForCall(t)
+		newOperation(post(secondPath+":assignController", body(controllerA, generation), "w4-generation-during-target-confirmation"), generation+1)
+		close(confirmation.release)
+		checkCode(codes.Unavailable, <-result)
+		current, err = a.GetTarget(actor(controllerA), request)
+		if err != nil || current.GetTarget().GetGeneration() != generation+1 {
+			t.Fatalf("fresh target after generation change: %v (%v)", current, err)
+		}
 	})
 }
 
