@@ -134,7 +134,8 @@ func TestImmutableOperations(t *testing.T) {
 			expectedPath = testVersionsPath + "/retire/1/" + testIntentID
 		}
 		if grant.Access.Actor.SubjectID != "user:original" || grant.Path != expectedPath ||
-			r.Header.Get("X-Vault-Namespace") != "installation/iori" || r.URL.RawQuery != "" {
+			r.Header.Get("X-Vault-Namespace") != "installation/iori" || r.URL.RawQuery != "" ||
+			r.Header.Get("X-Vault-Forward") != "" {
 			t.Error("unexpected operation identity or path")
 		}
 		switch grant.Operation {
@@ -158,8 +159,7 @@ func TestImmutableOperations(t *testing.T) {
 			}
 			fmt.Fprint(w, `{"data":{"version":1,"destroyed":false,"deletion_time":""}}`)
 		case OperationSubkeysRead:
-			if r.Method != http.MethodGet || r.URL.Path != "/v1/kv/subkeys/"+expectedPath ||
-				r.Header.Get("X-Vault-Forward") != "active-node" {
+			if r.Method != http.MethodGet || r.URL.Path != "/v1/kv/subkeys/"+expectedPath {
 				t.Error("unexpected subkeys request")
 			}
 			if grant.Purpose == PurposeRecover && grant.MarkerDigest != markerDigest(marker) {

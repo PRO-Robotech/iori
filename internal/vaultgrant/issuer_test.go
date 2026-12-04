@@ -394,8 +394,8 @@ func (f *issuerFixture) expectVaultData(w http.ResponseWriter, r *http.Request, 
 		_, _ = io.WriteString(w, `{"data":`+issuerTestMeta+`}`)
 		return
 	}
-	if r.Method != http.MethodGet || r.Header.Get("X-Vault-Forward") != "active-node" {
-		f.t.Error("Vault value read did not target the active node")
+	if r.Method != http.MethodGet || r.Header.Get("X-Vault-Forward") != "" {
+		f.t.Error("Vault value read used an unexpected method or forwarding header")
 	}
 	_, _ = io.WriteString(w, `{"data":{"metadata":`+issuerTestMeta+`,"data":{"value":"`+issuerTestValue+`","`+f.marker+`":"1"}}}`)
 }

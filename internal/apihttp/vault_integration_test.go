@@ -205,7 +205,7 @@ func (o *w3VaultOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"data":{%s}}`, metadata)
 	case grant.Operation == vaultkv.OperationSubkeysRead && r.Method == http.MethodGet && r.URL.Path == "/v1/kv/subkeys/"+grant.Path:
 		recovering := grant.Purpose == vaultkv.PurposeRecover
-		if r.Header.Get("X-Vault-Forward") != "active-node" || !exists || (recovering && !w3VaultMarkerMatches(data, grant.MarkerDigest)) {
+		if r.Header.Get("X-Vault-Forward") != "" || !exists || (recovering && !w3VaultMarkerMatches(data, grant.MarkerDigest)) {
 			o.t.Error("recovery did not prove the reserved marker against the active owner")
 			w.WriteHeader(http.StatusBadRequest)
 			return

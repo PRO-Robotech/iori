@@ -43,9 +43,6 @@ func (c *Client) request(ctx context.Context, method, path, token string, body [
 	if token != "" {
 		req.Header.Set("X-Vault-Token", token)
 	}
-	if method == http.MethodGet {
-		req.Header.Set("X-Vault-Forward", "active-node")
-	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, ErrUnavailable

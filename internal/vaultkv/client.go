@@ -37,8 +37,9 @@ const (
 )
 
 // Endpoint names the authoritative Vault HTTPS origin for the installed profile.
-// The origin must serve reads from the primary, including when standby nodes
-// are present. Mounts and a nonempty namespace are relative Vault paths.
+// The installation must route the origin to the active node so reads cannot be
+// served by a performance standby. Mounts and a nonempty namespace are relative
+// Vault paths.
 type Endpoint struct {
 	Origin    string
 	JWTMount  string

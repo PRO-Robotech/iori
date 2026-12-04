@@ -439,7 +439,7 @@ func (f *runtimeVault) serveVault(w http.ResponseWriter, r *http.Request) {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/"+runtimeVaultKV+"/data/"+f.item.Path:
 			hits := f.readCalls.Add(1)
 			if hits == 1 && f.loginCalls.Load() == 1 && r.Header.Get("X-Vault-Token") == runtimeVaultToken &&
-				r.Header.Get("X-Vault-Forward") == "active-node" {
+				r.Header.Get("X-Vault-Forward") == "" {
 				_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
 					"data":     map[string]string{"SETTING": runtimeVaultValue, f.marker: "1"},
 					"metadata": map[string]any{"version": 1, "destroyed": false, "deletion_time": ""},
