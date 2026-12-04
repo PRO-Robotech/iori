@@ -46,6 +46,7 @@ func (f issuerFunc) Issue(ctx context.Context, request GrantRequest) (Grant, err
 func grantFor(request GrantRequest) Grant {
 	return Grant{
 		Request: request, Role: "iori-r1-" + testDigest, Policy: testPolicy, JWT: "jwt." + request.AttemptID + ".sig",
+		ExpiresAt: request.Deadline, MaxTokenTTL: MaxTokenTTLSeconds,
 	}
 }
 
@@ -55,8 +56,8 @@ func testClient(t *testing.T, handler http.HandlerFunc, issuer GrantIssuer) *Cli
 	t.Cleanup(server.Close)
 	pool := x509.NewCertPool()
 	pool.AddCert(server.Certificate())
-	client, err := New(Config{Origin: server.URL, JWTMount: "jwt/iori", KVMount: "kv",
-		Namespace: "installation/iori", Timeout: 3 * time.Second, RootCAs: pool}, issuer)
+	client, err := New(Config{Endpoint: Endpoint{Origin: server.URL, JWTMount: "jwt/iori", KVMount: "kv",
+		Namespace: "installation/iori"}, Timeout: 3 * time.Second, RootCAs: pool}, issuer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +304,7 @@ func TestVaultRedirectGrantBindingAndTLS(t *testing.T) {
 	if _, err := mismatched.Read(ctx, actor, versionTarget()); err != ErrUnavailable {
 		t.Fatalf("mismatched grant: %v", err)
 	}
-	untrusted, err := New(Config{Origin: foreign.URL, KVMount: "kv", JWTMount: "jwt",
+	untrusted, err := New(Config{Endpoint: Endpoint{Origin: foreign.URL, KVMount: "kv", JWTMount: "jwt"},
 		Timeout: time.Second, RootCAs: x509.NewCertPool()},
 		issuerFunc(func(_ context.Context, request GrantRequest) (Grant, error) { return grantFor(request), nil }))
 	if err != nil {
@@ -327,10 +328,12 @@ func TestVaultRejectsBroaderLoginTokens(t *testing.T) {
 		name     string
 		policies string
 		extra    string
+		lease    int
 	}{
-		{"default policy", fmt.Sprintf(`[%q,"default"]`, testPolicy), `"num_uses":1`},
-		{"identity policy", fmt.Sprintf(`[%q]`, testPolicy), `"identity_policies":["additional"],"num_uses":1`},
-		{"multiple uses", fmt.Sprintf(`[%q]`, testPolicy), `"num_uses":2`},
+		{"default policy", fmt.Sprintf(`[%q,"default"]`, testPolicy), `"num_uses":1`, 5},
+		{"identity policy", fmt.Sprintf(`[%q]`, testPolicy), `"identity_policies":["additional"],"num_uses":1`, 5},
+		{"multiple uses", fmt.Sprintf(`[%q]`, testPolicy), `"num_uses":2`, 5},
+		{"overlong lease", fmt.Sprintf(`[%q]`, testPolicy), `"num_uses":1`, 6},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -341,8 +344,8 @@ func TestVaultRejectsBroaderLoginTokens(t *testing.T) {
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
-				fmt.Fprintf(w, `{"auth":{"client_token":"test-token","policies":%s,"token_type":"service","lease_duration":5,%s}}`,
-					tc.policies, tc.extra)
+				fmt.Fprintf(w, `{"auth":{"client_token":"test-token","policies":%s,"token_type":"service","lease_duration":%d,%s}}`,
+					tc.policies, tc.lease, tc.extra)
 			}, issuerFunc(func(_ context.Context, request GrantRequest) (Grant, error) { return grantFor(request), nil }))
 			actor := requestAccess(ioriv1.SecretService_ReadValue_FullMethodName, 0, "")
 			if _, err := client.Read(context.Background(), actor, versionTarget()); err != ErrUnavailable {

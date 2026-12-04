@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -110,8 +111,9 @@ func TestKanameRevalidateOriginalActor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := authority.Revalidate(request, actor); err != nil || fixture.introspections.Load() != 2 || fixture.checks.Load() != 0 {
-		t.Fatalf("original actor verification = %v", err)
+	if digest, err := authority.CredentialDigest(request, actor); err != nil || digest != sha256.Sum256([]byte(fixture.bearer)) ||
+		fixture.introspections.Load() != 2 || fixture.checks.Load() != 0 {
+		t.Fatalf("original actor digest verification = %v", err)
 	}
 	other, otherFixture := newAuthority(t)
 	changed := actor
@@ -123,7 +125,8 @@ func TestKanameRevalidateOriginalActor(t *testing.T) {
 		t.Fatalf("actor was accepted by an unbound admission: %v", err)
 	}
 	fixture.revoked.Store(true)
-	if err := authority.Revalidate(request, actor); !errors.Is(err, ErrUnauthenticated) || fixture.sessionChecks.Load() != 3 {
+	if digest, err := authority.CredentialDigest(request, actor); !errors.Is(err, ErrUnauthenticated) ||
+		digest != ([sha256.Size]byte{}) || fixture.sessionChecks.Load() != 3 {
 		t.Fatalf("late Kaname revocation was ignored: %v", err)
 	}
 	cancel()

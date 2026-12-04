@@ -37,8 +37,8 @@ func (c *Client) request(ctx context.Context, method, path, token string, body [
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if c.namespace != "" {
-		req.Header.Set("X-Vault-Namespace", c.namespace)
+	if c.endpoint.Namespace != "" {
+		req.Header.Set("X-Vault-Namespace", c.endpoint.Namespace)
 	}
 	if token != "" {
 		req.Header.Set("X-Vault-Token", token)

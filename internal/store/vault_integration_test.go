@@ -56,6 +56,11 @@ func TestW3StoreVaultIntent(t *testing.T) {
 	})
 	admin := reservationFixturePool(t, socket, adminRole, database)
 	seedDL01ReservationFixture(t, admin)
+	// The environment and its first Vault item must have distinct source versions.
+	reservationFixtureExec(t, admin, `UPDATE iori.applications SET created_at = created_at - interval '1 hour'
+		WHERE application_id = 'legacy-app';
+		UPDATE iori.environments SET created_at = created_at - interval '1 hour'
+		WHERE environment_id = 'legacy-environment'`)
 	if err := Migrate(ctx, admin); err != nil {
 		t.Fatal(err)
 	}
@@ -122,6 +127,36 @@ func TestW3StoreVaultIntent(t *testing.T) {
 	if pending.ID != create.OperationID || pending.ItemID != create.ItemID || pending.Nonce != create.Nonce || pending.State != "PENDING" {
 		t.Fatal("retry lost reservation identity")
 	}
+	environment, err := repo.GetEnvironment(ctx, target.EnvironmentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	environmentSource := environment.CreatedAt.UTC().Format(time.RFC3339)
+	if environmentSource == pending.SourceVersion {
+		t.Fatal("fixture does not distinguish the Environment and Vault item source versions")
+	}
+	assertPendingVaultGrant(t, repo, pending, environmentSource)
+	otherTenant := target
+	otherTenant.AccountID = "other-account"
+	for _, lookup := range []struct {
+		address                   Address
+		kind, itemID, operationID string
+	}{
+		{otherTenant, pending.Kind, pending.ItemID, pending.ID},
+		{target, "config", pending.ItemID, pending.ID},
+		{target, pending.Kind, retry.ItemID, pending.ID},
+		{target, pending.Kind, pending.ItemID, retry.OperationID},
+	} {
+		grant, err := repo.ReadVaultGrantIntent(ctx, lookup.address, lookup.kind, lookup.itemID, lookup.operationID)
+		if grant != (VaultGrantIntent{}) || !errors.Is(err, ErrNotFound) {
+			t.Fatalf("nonmatching Vault grant scope returned an intent: %v", err)
+		}
+	}
+	wal.reject.Store(true)
+	if grant, err := repo.ReadVaultGrantIntent(ctx, target, pending.Kind, pending.ItemID, pending.ID); grant != (VaultGrantIntent{}) || !errors.Is(err, ErrWALUnavailable) {
+		t.Fatalf("unconfirmed Vault grant read returned an intent: %v", err)
+	}
+	wal.reject.Store(false)
 	if item, err := repo.ReadVaultItem(ctx, target, "secret", create.ItemID, 0); item != nil || !errors.Is(err, ErrNotFound) {
 		t.Fatalf("pending create was readable: %v", err)
 	}
@@ -161,6 +196,10 @@ func TestW3StoreVaultIntent(t *testing.T) {
 	wal.reject.Store(false)
 
 	created := commit(pending)
+	grant, err := repo.ReadVaultGrantIntent(ctx, target, pending.Kind, pending.ItemID, pending.ID)
+	if err != nil || grant != (VaultGrantIntent{State: VaultIntentCommitted}) {
+		t.Fatalf("committed intent did not return its terminal state alone: %v", err)
+	}
 	if created.Item == nil || created.Item.Version != 1 || created.Item.SourceVersion != pending.SourceVersion {
 		t.Fatal("create did not persist first version")
 	}
@@ -170,6 +209,7 @@ func TestW3StoreVaultIntent(t *testing.T) {
 	}
 
 	update := reserve(request("update", "vault-op-update", 1))
+	assertPendingVaultGrant(t, repo, update, created.Item.SourceVersion)
 	abort := errors.New("roll back unpublished fixture version")
 	err = repo.protected(ctx, target, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
 		const insert = `INSERT INTO iori.vault_versions (account_id, project_id, application_id, environment_id,
@@ -196,9 +236,15 @@ func TestW3StoreVaultIntent(t *testing.T) {
 		Actor: Creator{SubjectID: "user:operator", SubjectKind: "user", ClientID: "admin-client"},
 		Key:   "close-key", Reason: "incident_stop", TicketID: "incident-123", Fingerprint: fingerprint("close"),
 	}
+	resumeGrantRead := pauseVaultGrantRead(t, repo, func(ctx context.Context, reader *Store) (VaultGrantIntent, error) {
+		return reader.ReadVaultGrantIntent(ctx, update.Address, update.Kind, update.ItemID, update.ID)
+	})
 	closed, err := repo.CloseVaultIntent(ctx, closeRequest)
 	if err != nil || closed == nil || closed.Intent.State != "CLOSED" {
 		t.Fatalf("close active update: %v", err)
+	}
+	if grant, err := resumeGrantRead(); err != nil || grant != (VaultGrantIntent{State: VaultIntentClosed}) {
+		t.Fatalf("grant read kept a PENDING snapshot across the committed close: %v", err)
 	}
 	repeatedClose := closeRequest
 	repeatedClose.OperationID = "another-close"
@@ -269,6 +315,7 @@ func TestW3StoreVaultIntent(t *testing.T) {
 
 	remove := request("delete", "vault-op-delete", 3)
 	deletion := reserve(remove)
+	assertPendingVaultGrant(t, repo, deletion, created.Item.SourceVersion)
 	if got, err := repo.ReserveVaultIntent(ctx, request("update", "vault-op-blocked", 3)); got != nil || !errors.Is(err, ErrVaultIntentPending) {
 		t.Fatalf("Delete did not occupy the common write slot: %v", err)
 	}
@@ -285,6 +332,52 @@ func TestW3StoreVaultIntent(t *testing.T) {
 	exact := reserve(remove)
 	if exact.AuditID != removed.AuditID || exact.Item == nil || exact.Item.DeletedAt == nil {
 		t.Fatal("Delete replay lost its original receipt")
+	}
+	const configID = "icf-00000000000000001"
+	configRequest := func(action string, expected int64) VaultIntentRequest {
+		input := request(action, "vault-op-grant-config-"+action, expected)
+		input.Kind, input.ItemID = "config", configID
+		return input
+	}
+	createConfig := configRequest("create", 0)
+	createConfig.Name = "grant-config"
+	configPending := reserve(createConfig)
+	if item, err := repo.ReadVaultGrantItem(ctx, target, "config", configID, 0); item != nil || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("grant read accepted an unpublished Config: %v", err)
+	}
+	configV1 := commit(configPending).Item
+	if configV1 == nil || configV1.Version != 1 {
+		t.Fatal("fixture did not publish Config version 1")
+	}
+	resumeHeadRead := pauseVaultGrantRead(t, repo, func(ctx context.Context, reader *Store) (*VaultItem, error) {
+		return reader.ReadVaultGrantItem(ctx, target, "config", configID, 0)
+	})
+	configV2 := commit(reserve(configRequest("update", 1))).Item
+	if configV2 == nil || configV2.Version != 2 {
+		t.Fatal("fixture did not advance the Config head")
+	}
+	if head, err := resumeHeadRead(); err != nil || head == nil || head.Version != 2 || head.Path != configV2.Path ||
+		head.Address != target || head.ID != configID || head.SourceVersion != configV1.SourceVersion {
+		t.Fatalf("grant read kept the former Config head after a committed update: %v", err)
+	}
+	if old, err := repo.ReadVaultGrantItem(ctx, target, "config", configID, 1); err != nil || old == nil || old.Version != 1 ||
+		old.Path != configV1.Path || old.SourceVersion != configV1.SourceVersion {
+		t.Fatalf("grant read could not select a live historical Config version: %v", err)
+	}
+	wal.reject.Store(true)
+	if item, err := repo.ReadVaultGrantItem(ctx, target, "config", configID, 0); item != nil || !errors.Is(err, ErrWALUnavailable) {
+		t.Fatalf("unconfirmed grant read returned a published Config: %v", err)
+	}
+	wal.reject.Store(false)
+	resumeVersionRead := pauseVaultGrantRead(t, repo, func(ctx context.Context, reader *Store) (*VaultItem, error) {
+		return reader.ReadVaultGrantItem(ctx, target, "config", configID, 1)
+	})
+	deletedConfig := commit(reserve(configRequest("delete", 2))).Item
+	if deletedConfig == nil || deletedConfig.DeletedAt == nil {
+		t.Fatal("fixture did not commit the Config tombstone")
+	}
+	if old, err := resumeVersionRead(); old != nil || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("grant read accepted a historical Config version after its tombstone: %v", err)
 	}
 	assertReservationSQLState(t, Rollback(ctx, admin), "0A000")
 

@@ -3,6 +3,7 @@ module github.com/PRO-Robotech/iori
 go 1.26.0
 
 require (
+	filippo.io/edwards25519 v1.2.0
 	github.com/PRO-Robotech/corelib v1.16.1
 	github.com/PRO-Robotech/kaname v0.7.1-0.20261125005545-979a77fc8f71
 	github.com/bufbuild/protocompile v0.14.1

@@ -51,7 +51,12 @@ type Compact struct {
 
 // Decode parses a compact proof with an exact type and a closed claims struct.
 func Decode(raw, expectedType string, claims any) (Compact, bool) {
-	if len(raw) > MaxProofBytes || strings.ContainsAny(raw, "\r\n") {
+	return DecodeBounded(raw, expectedType, MaxProofBytes, claims)
+}
+
+// DecodeBounded enforces the same Ed25519/JCS wire with a profile-specific cap.
+func DecodeBounded(raw, expectedType string, limit int, claims any) (Compact, bool) {
+	if len(raw) > limit || strings.ContainsAny(raw, "\r\n") {
 		return Compact{}, false
 	}
 	parts := strings.SplitN(raw, ".", 4)

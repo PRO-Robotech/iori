@@ -34,6 +34,9 @@ var (
 
 const MarkerPrefix = "_iori_operation_"
 
+// MaxTokenTTLSeconds is the v1 ceiling for the attested one-use Vault token.
+const MaxTokenTTLSeconds = 5
+
 type Kind string
 
 const (
@@ -87,7 +90,10 @@ type GrantRequest struct {
 	Access       Access
 	Target       Target
 	Path         string
+	Endpoint     Endpoint
 	AttemptID    string
+	StartedAt    time.Time
+	Deadline     time.Time
 	MarkerDigest string
 	Purpose      Purpose
 	Operation    Operation
@@ -95,10 +101,12 @@ type GrantRequest struct {
 
 // Grant contains the verified exchange result and its attested role and policy.
 type Grant struct {
-	Request GrantRequest
-	Role    string
-	Policy  string
-	JWT     string
+	Request     GrantRequest
+	Role        string
+	Policy      string
+	JWT         string
+	ExpiresAt   time.Time
+	MaxTokenTTL int
 }
 
 // GrantIssuer must use the original actor capability, verify the exact role

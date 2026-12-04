@@ -35,26 +35,28 @@ const (
 	markerValue      = "1"
 )
 
-// Config names the authoritative Vault HTTPS origin for the installed profile.
+// Endpoint names the authoritative Vault HTTPS origin for the installed profile.
 // The origin must serve reads from the primary, including when standby nodes
 // are present. Mounts and a nonempty namespace are relative Vault paths.
-type Config struct {
+type Endpoint struct {
 	Origin    string
 	JWTMount  string
 	KVMount   string
 	Namespace string
-	RootCAs   *x509.CertPool
-	Timeout   time.Duration
+}
+
+type Config struct {
+	Endpoint
+	RootCAs *x509.CertPool
+	Timeout time.Duration
 }
 
 type Client struct {
-	origin    url.URL
-	jwtMount  string
-	kvMount   string
-	namespace string
-	timeout   time.Duration
-	issuer    GrantIssuer
-	http      *http.Client
+	origin   url.URL
+	endpoint Endpoint
+	timeout  time.Duration
+	issuer   GrantIssuer
+	http     *http.Client
 }
 
 var (
@@ -65,14 +67,9 @@ var (
 )
 
 func New(cfg Config, issuer GrantIssuer) (*Client, error) {
-	origin, err := url.Parse(cfg.Origin)
-	if err != nil || !validOrigin(origin) || strings.Contains(cfg.Origin, "#") {
-		return nil, errors.New("Vault requires a valid HTTPS origin")
-	}
-	if !validMount(cfg.JWTMount) || !validMount(cfg.KVMount) || cfg.KVMount == "auth" ||
-		strings.HasPrefix(cfg.KVMount, "auth/") || cfg.KVMount == "sys" || strings.HasPrefix(cfg.KVMount, "sys/") ||
-		(cfg.Namespace != "" && !validMount(cfg.Namespace)) {
-		return nil, errors.New("Vault requires valid relative mount and namespace paths")
+	origin, err := cfg.Endpoint.parse()
+	if err != nil {
+		return nil, err
 	}
 	if issuer == nil || cfg.Timeout <= 0 {
 		return nil, errors.New("Vault requires a request grant issuer and positive timeout")
@@ -101,9 +98,27 @@ func New(cfg Config, issuer GrantIssuer) (*Client, error) {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	return &Client{
-		origin: *origin, jwtMount: cfg.JWTMount, kvMount: cfg.KVMount, namespace: cfg.Namespace,
+		origin: *origin, endpoint: cfg.Endpoint,
 		timeout: timeout, issuer: issuer, http: client,
 	}, nil
+}
+
+func (e Endpoint) Validate() error {
+	_, err := e.parse()
+	return err
+}
+
+func (e Endpoint) parse() (*url.URL, error) {
+	origin, err := url.Parse(e.Origin)
+	if err != nil || !validOrigin(origin) || strings.Contains(e.Origin, "#") {
+		return nil, errors.New("Vault requires a valid HTTPS origin")
+	}
+	if !validMount(e.JWTMount) || !validMount(e.KVMount) || e.KVMount == "auth" ||
+		strings.HasPrefix(e.KVMount, "auth/") || e.KVMount == "sys" || strings.HasPrefix(e.KVMount, "sys/") ||
+		(e.Namespace != "" && !validMount(e.Namespace)) {
+		return nil, errors.New("Vault requires valid relative mount and namespace paths")
+	}
+	return origin, nil
 }
 
 func validOrigin(origin *url.URL) bool {
@@ -266,7 +281,18 @@ func (c *Client) execute(ctx context.Context, actor Access, target Target, purpo
 	case PurposeRecover, PurposeReference:
 		endpoint, op = "subkeys", OperationSubkeysRead
 	}
-	operationContext, cancel := context.WithTimeout(ctx, c.timeout)
+	started := time.Now().UTC().Truncate(time.Millisecond)
+	deadline := started.Add(c.timeout).Truncate(time.Millisecond)
+	if parentDeadline, ok := ctx.Deadline(); ok && parentDeadline.Before(deadline) {
+		deadline = parentDeadline.UTC().Truncate(time.Millisecond)
+	}
+	if !actor.Actor.ExpiresAt.IsZero() && !started.Before(actor.Actor.ExpiresAt) {
+		return nil, access.ErrUnauthenticated
+	}
+	if !actor.Actor.ExpiresAt.IsZero() && actor.Actor.ExpiresAt.Before(deadline) {
+		deadline = actor.Actor.ExpiresAt.UTC().Truncate(time.Millisecond)
+	}
+	operationContext, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	if operationContext.Err() != nil {
 		return nil, ErrUnavailable
@@ -277,7 +303,8 @@ func (c *Client) execute(ctx context.Context, actor Access, target Target, purpo
 	}
 	actor.RegistrationSourceVersion = actor.RegistrationSourceVersion.UTC().Truncate(time.Second)
 	request := GrantRequest{
-		Access: actor, Target: target, Path: relativePath, AttemptID: attempt.String(),
+		Access: actor, Target: target, Path: relativePath, Endpoint: c.endpoint, AttemptID: attempt.String(),
+		StartedAt: started, Deadline: deadline,
 		MarkerDigest: digest, Purpose: purpose, Operation: op,
 	}
 	grant, err := c.issuer.Issue(operationContext, request)
@@ -295,16 +322,20 @@ func (c *Client) execute(ctx context.Context, actor Access, target Target, purpo
 	if grant.Request != request || !validGrant(grant) {
 		return nil, ErrUnavailable
 	}
-	token, err := c.login(operationContext, grant)
+	loginContext, cancelLogin := context.WithDeadline(operationContext, grant.ExpiresAt)
+	token, err := c.login(loginContext, grant)
+	cancelLogin()
 	if err != nil {
 		return nil, err
 	}
-	return c.request(operationContext, method, "/v1/"+c.kvMount+"/"+endpoint+"/"+relativePath, token, body, op)
+	return c.request(operationContext, method, "/v1/"+c.endpoint.KVMount+"/"+endpoint+"/"+relativePath, token, body, op)
 }
 
 func validGrant(grant Grant) bool {
 	digest, found := strings.CutPrefix(grant.Role, "iori-r1-")
 	if !found || !roleDigest.MatchString(digest) || grant.Policy != "iori-p1-"+digest ||
+		grant.MaxTokenTTL <= 0 || grant.MaxTokenTTL > MaxTokenTTLSeconds ||
+		!time.Now().Before(grant.ExpiresAt) || grant.ExpiresAt.After(grant.Request.Deadline) ||
 		len(grant.JWT) == 0 || len(grant.JWT) > maxLoginBytes || !tokenFormat.MatchString(grant.JWT) {
 		return false
 	}
@@ -321,7 +352,7 @@ func (c *Client) login(ctx context.Context, grant Grant) (string, error) {
 	if err != nil {
 		return "", ErrUnavailable
 	}
-	reply, err := c.request(ctx, http.MethodPost, "/v1/auth/"+c.jwtMount+"/login", "", body, "")
+	reply, err := c.request(ctx, http.MethodPost, "/v1/auth/"+c.endpoint.JWTMount+"/login", "", body, "")
 	if err != nil {
 		return "", err
 	}
@@ -335,7 +366,7 @@ func (c *Client) login(ctx context.Context, grant Grant) (string, error) {
 	wantPolicy := []string{grant.Policy}
 	if json.Unmarshal(auth["client_token"], &token) != nil ||
 		len(token) > maxLoginBytes || !tokenFormat.MatchString(token) ||
-		json.Unmarshal(auth["lease_duration"], &leaseSeconds) != nil || leaseSeconds <= 0 ||
+		json.Unmarshal(auth["lease_duration"], &leaseSeconds) != nil || leaseSeconds <= 0 || leaseSeconds > grant.MaxTokenTTL ||
 		string(auth["token_type"]) != `"service"` ||
 		json.Unmarshal(auth["policies"], &policies) != nil || !slices.Equal(policies, wantPolicy) ||
 		(auth["token_policies"] != nil &&

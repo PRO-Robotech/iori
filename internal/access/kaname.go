@@ -3,6 +3,7 @@ package access
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -62,6 +63,7 @@ type actorVerification struct {
 	authority  *Kaname
 	actor      Actor
 	revalidate func(context.Context) error
+	digest     [sha256.Size]byte
 }
 
 var _ Authority = (*Kaname)(nil)
@@ -167,7 +169,7 @@ func (k *Kaname) Authenticate(ctx context.Context, bearer string) (Actor, error)
 	if !time.Now().Before(actor.ExpiresAt) {
 		return Actor{}, ErrUnauthenticated
 	}
-	actor.verification = &actorVerification{authority: k, actor: actor, revalidate: revalidate}
+	actor.verification = &actorVerification{authority: k, actor: actor, revalidate: revalidate, digest: sha256.Sum256([]byte(bearer))}
 	return actor, nil
 }
 
@@ -244,6 +246,21 @@ func (k *Kaname) Revalidate(ctx context.Context, actor Actor) error {
 	ctx, cancel := context.WithTimeout(ctx, k.timeout)
 	defer cancel()
 	return verification.check(ctx)
+}
+
+// CredentialDigest returns the hash of the exact original bearer after fresh
+// admission. It binds a proof to the bearer without exporting the credential.
+func (k *Kaname) CredentialDigest(ctx context.Context, actor Actor) ([sha256.Size]byte, error) {
+	verification, err := k.verificationFor(actor)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, k.timeout)
+	defer cancel()
+	if err := verification.check(ctx); err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return verification.digest, nil
 }
 
 // CheckProjectEditor checks the persisted initiator of an application reservation.

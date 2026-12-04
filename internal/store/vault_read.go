@@ -74,6 +74,9 @@ const vaultItemFrom = ` FROM iori.vault_items AS i JOIN iori.vault_versions AS v
 	JOIN iori.vault_intents AS w USING (account_id, project_id, application_id, environment_id, kind, item_id, operation_id)`
 const vaultItemScoped = ` (i.account_id, i.project_id, i.application_id, i.environment_id) = ($1, $2, $3, $4)
 	AND i.kind = $5 AND w.state = 'COMMITTED'`
+const vaultVersionScoped = vaultItemScoped + `
+	AND i.item_id = $6 AND v.version = COALESCE(NULLIF($7::bigint, 0), i.current_version)
+	AND i.current_version IS NOT NULL`
 
 func scanVaultItem(row pgx.Row) (VaultItem, error) {
 	item := VaultItem{Creator: new(Creator)}
@@ -92,10 +95,12 @@ func scanVaultItem(row pgx.Row) (VaultItem, error) {
 }
 
 func readVaultVersion(ctx context.Context, tx pgx.Tx, address Address, kind, itemID string, version int64, allowDeleted bool) (*VaultItem, error) {
-	const query = `SELECT ` + vaultItemColumns + vaultItemFrom + ` WHERE ` + vaultItemScoped +
-		` AND i.item_id = $6 AND v.version = COALESCE(NULLIF($7::bigint, 0), i.current_version)
-		AND i.current_version IS NOT NULL AND ($8 OR i.deleted_at IS NULL)`
-	item, err := scanVaultItem(tx.QueryRow(ctx, query, append(address.args(), kind, itemID, version, allowDeleted)...))
+	const query = `SELECT ` + vaultItemColumns + vaultItemFrom + ` WHERE ` + vaultVersionScoped + ` AND ($8 OR i.deleted_at IS NULL)`
+	return scanVaultVersion(tx.QueryRow(ctx, query, append(address.args(), kind, itemID, version, allowDeleted)...))
+}
+
+func scanVaultVersion(row pgx.Row) (*VaultItem, error) {
+	item, err := scanVaultItem(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

@@ -1,3 +1,5 @@
+filippo.io/edwards25519 v1.2.0 h1:crnVqOiS4jqYleHd9vaKZ+HKtHfllngJIiOpNpoJsjo=
+filippo.io/edwards25519 v1.2.0/go.mod h1:xzAOLCNug/yB62zG1bQ8uziwrIqIuxhctzJT18Q77mc=
 github.com/PRO-Robotech/corelib v1.16.1 h1:mRhsPyn64h0e7J+CXuI16MYWJ0b0rCMKLnOsBCFkD64=
 github.com/PRO-Robotech/corelib v1.16.1/go.mod h1:x1oeTSjMQthPvFJIneDJOLjWJpXMEbvAt0AHgkMPJSQ=
 github.com/PRO-Robotech/kaname v0.7.1-0.20261125005545-979a77fc8f71 h1:B+FLOu3Rdi7sCGAyV2BCLwRUtdkDI4l8nmylhrziuNk=

@@ -129,7 +129,8 @@ func (o *w3VaultOwner) Issue(_ context.Context, request vaultkv.GrantRequest) (v
 	}
 	o.pending[jwt] = request
 	return vaultkv.Grant{Request: request, JWT: jwt,
-		Role: "iori-r1-" + w3VaultPolicyDigest, Policy: "iori-p1-" + w3VaultPolicyDigest}, nil
+		Role: "iori-r1-" + w3VaultPolicyDigest, Policy: "iori-p1-" + w3VaultPolicyDigest,
+		ExpiresAt: request.Deadline, MaxTokenTTL: vaultkv.MaxTokenTTLSeconds}, nil
 }
 
 func (o *w3VaultOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -325,7 +326,7 @@ func TestW3VaultHTTPS(t *testing.T) {
 	roots := x509.NewCertPool()
 	roots.AddCert(ownerHTTP.Certificate())
 	client, err := vaultkv.New(vaultkv.Config{
-		Origin: ownerHTTP.URL, JWTMount: "jwt", KVMount: "kv", RootCAs: roots, Timeout: 3 * time.Second,
+		Endpoint: vaultkv.Endpoint{Origin: ownerHTTP.URL, JWTMount: "jwt", KVMount: "kv"}, RootCAs: roots, Timeout: 3 * time.Second,
 	}, owner)
 	if err != nil {
 		t.Fatal(err)
