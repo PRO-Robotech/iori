@@ -114,6 +114,9 @@ func (s *Service) AssignController(ctx context.Context, request *ioriv1.AssignCo
 	if expected < 0 {
 		return nil, apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/expectedGeneration", "RANGE", "use a nonnegative assignment generation")
 	}
+	if err := s.chargeRequest(ctx, caller, address, true); err != nil {
+		return nil, err
+	}
 	subject := input.GetControllerSubjectId()
 	kind, _, _ := strings.Cut(caller.actor.SubjectID, ":")
 	fingerprint := sha256.Sum256([]byte("iori/assign-controller/v1\x00" + strconv.FormatInt(expected, 10) + "\x00" + subject))
@@ -214,6 +217,9 @@ func (s *Service) GetControllerAssignment(ctx context.Context, request *ioriv1.G
 	}
 	address, err := s.authorizedReadEnvironment(ctx, caller, request.GetEnvironmentId(), readAssignment)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.chargeRequest(ctx, caller, address, false); err != nil {
 		return nil, err
 	}
 	state, err := s.assignments.repo.ReadAssignment(ctx, address)

@@ -81,6 +81,9 @@ func (a *Applications) Get(ctx context.Context, request *ioriv1.GetApplicationRe
 	if err := s.admitApplicationRead(ctx, caller, app); err != nil {
 		return nil, err
 	}
+	if err := s.chargeRequest(ctx, caller, app.Address, false); err != nil {
+		return nil, err
+	}
 	current, err := s.catalog.repo.ReadApplication(ctx, app.Address)
 	if err != nil {
 		return nil, storageError(err)
@@ -138,7 +141,7 @@ func (a *Applications) List(ctx context.Context, request *ioriv1.ListApplication
 	}
 	parent := store.Address{AccountID: project.AccountID, ProjectID: project.ProjectID}
 	scope := newCursorScope(caller, ioriv1.ApplicationService_List_FullMethodName, parent, page.name)
-	applications, next, err := readCatalogPage(ctx, s.catalog.cursors, scope, page, s.catalog.repo.ScanApplications,
+	applications, next, err := readCatalogPage(ctx, s, caller, s.catalog.cursors, scope, page, s.catalog.repo.ScanApplications,
 		func(checkCtx context.Context, app store.Application) (*ioriv1.Application, pagetoken.Cursor, error) {
 			if app.Address.AccountID != parent.AccountID || app.Address.ProjectID != parent.ProjectID ||
 				!validApplicationAddress(app.Address, app.Address.ApplicationID) {
@@ -184,7 +187,7 @@ func (s *Service) List(ctx context.Context, request *ioriv1.ListEnvironmentsRequ
 		return nil, decision
 	}
 	scope := newCursorScope(caller, ioriv1.EnvironmentService_List_FullMethodName, parent, page.name)
-	environments, next, err := readCatalogPage(ctx, s.catalog.cursors, scope, page, s.catalog.repo.ScanEnvironments,
+	environments, next, err := readCatalogPage(ctx, s, caller, s.catalog.cursors, scope, page, s.catalog.repo.ScanEnvironments,
 		func(checkCtx context.Context, env store.Environment) (*ioriv1.Environment, pagetoken.Cursor, error) {
 			if applicationAddress(env.Address) != parent || !environmentIDPattern.MatchString(env.Address.EnvironmentID) {
 				return nil, pagetoken.Cursor{}, apierror.Dependency()
@@ -364,11 +367,14 @@ func parseCatalogPage(size int32, expression, token *string) (catalogPage, error
 	return page, nil
 }
 
-func readCatalogPage[Row, View any](ctx context.Context, keys *CursorKeys, scope cursorScope, page catalogPage,
+func readCatalogPage[Row, View any](ctx context.Context, s *Service, caller attempt, keys *CursorKeys, scope cursorScope, page catalogPage,
 	scan func(context.Context, store.Address, store.CatalogQuery, func([]Row) (bool, error)) error,
 	projectRow func(context.Context, Row) (*View, pagetoken.Cursor, error)) ([]*View, *string, error) {
 	after, err := keys.open(page.token, scope)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := s.chargeRequest(ctx, caller, scope.Parent, false); err != nil {
 		return nil, nil, err
 	}
 	views := make([]*View, 0, page.size)

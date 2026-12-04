@@ -76,6 +76,9 @@ func (s *Service) ListSpecRevisions(ctx context.Context, request *ioriv1.ListSpe
 		}
 		before = &revision
 	}
+	if err := s.chargeRequest(ctx, caller, address, false); err != nil {
+		return nil, err
+	}
 	rows, err := s.history.repo.ListSpecRevisions(ctx, address, before, page.size+1)
 	if err != nil {
 		return nil, storageError(err)
@@ -115,6 +118,9 @@ func (s *Service) GetSpecRevision(ctx context.Context, request *ioriv1.GetSpecRe
 	}
 	address, err := s.authorizedReadEnvironment(ctx, caller, request.GetEnvironmentId(), readSpecHistory)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.chargeRequest(ctx, caller, address, false); err != nil {
 		return nil, err
 	}
 	snapshot, err := s.history.repo.ReadSpecRevision(ctx, address, revision)

@@ -148,6 +148,9 @@ func (s *Service) confirmRegistration(ctx context.Context, rpc, id string, input
 	if !row.ParentConfirmed && rpc == store.ConfirmEnvironmentRPC {
 		return nil, provisioningIncomplete()
 	}
+	if err := s.chargeRequest(ctx, caller, row.Address, true); err != nil {
+		return nil, err
+	}
 	cfg := s.confirmation
 	mutation := newConfirmation(caller, rpc, row.Address, input)
 	query, kind := registrationQuery(rpc, row, cfg.config.ModelRevision, cfg.config.ModelDigest, caller.requestID)

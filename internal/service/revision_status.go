@@ -46,6 +46,9 @@ func (s *Service) GetRevisionStatus(ctx context.Context, request *ioriv1.GetRevi
 	if err != nil {
 		return nil, err
 	}
+	if err := s.chargeRequest(ctx, caller, address, false); err != nil {
+		return nil, err
+	}
 	evaluatedAt := time.Now()
 	state, outcomeErr := s.readRevisionStatus(ctx, address, revision, evaluatedAt)
 	var planState string

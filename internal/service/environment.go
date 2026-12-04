@@ -202,6 +202,9 @@ func (s *Service) Get(ctx context.Context, request *ioriv1.GetEnvironmentRequest
 		}
 		return nil, err
 	}
+	if err := s.chargeRequest(ctx, caller, env.Address, false); err != nil {
+		return nil, err
+	}
 	env, current, err := s.repo.ReadEnvironment(ctx, env.Address)
 	if err != nil {
 		return nil, storageError(err)
@@ -245,6 +248,9 @@ func (s *Service) readEnvironmentDraft(ctx context.Context, caller attempt, id s
 	if !allowed {
 		return nil, apierror.NotFound()
 	}
+	if err := s.chargeRequest(ctx, caller, env.Address, false); err != nil {
+		return nil, err
+	}
 	env, _, err = s.repo.ReadEnvironment(ctx, env.Address)
 	if err != nil {
 		return nil, storageError(err)
@@ -262,6 +268,9 @@ func (s *Service) ValidateSpec(ctx context.Context, request *ioriv1.ValidateSpec
 	}
 	env, err := s.authorizedEnvironment(ctx, caller, request.GetEnvironmentId(), writeSpec, true)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.chargeRequest(ctx, caller, env.Address, false); err != nil {
 		return nil, err
 	}
 	normalized, usableUntil, validationErr := s.validateSpec(ctx, caller.actor, env, request.GetSpec(), ioriv1.EnvironmentService_ValidateSpec_FullMethodName, "")
@@ -290,6 +299,9 @@ func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRe
 	}
 	env, err := s.authorizedEnvironment(ctx, caller, request.GetEnvironmentId(), writeSpec, true)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.chargeRequest(ctx, caller, env.Address, true); err != nil {
 		return nil, err
 	}
 	input := request.GetInput()

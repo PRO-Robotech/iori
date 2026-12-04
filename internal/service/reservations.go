@@ -94,6 +94,9 @@ func (a *Applications) Create(ctx context.Context, request *ioriv1.CreateApplica
 	if err != nil {
 		return nil, err
 	}
+	if err := s.chargeRequest(ctx, caller, store.Address{AccountID: project.AccountID, ProjectID: project.ProjectID}, true); err != nil {
+		return nil, err
+	}
 	mutation := newReservation(caller, store.Address{
 		AccountID: project.AccountID, ProjectID: project.ProjectID,
 		ApplicationID: appID, EnvironmentID: environmentID,
@@ -121,6 +124,9 @@ func (s *Service) Create(ctx context.Context, request *ioriv1.CreateEnvironmentR
 	address.EnvironmentID = ids.NewHyphenID("ien")
 	name, err := reservationName(request.Name, address.EnvironmentID, "/name")
 	if err != nil {
+		return nil, err
+	}
+	if err := s.chargeRequest(ctx, caller, address, true); err != nil {
 		return nil, err
 	}
 	mutation := newReservation(caller, address, request.Name)

@@ -70,6 +70,9 @@ func (s *Service) ListAuditEvents(ctx context.Context, request *ioriv1.ListAudit
 	if after != nil && !auditUUID(after.ID) {
 		return nil, invalidCursor()
 	}
+	if err := s.chargeRequest(ctx, caller, address, false); err != nil {
+		return nil, err
+	}
 	events, err := s.audit.repo.ListAuditEvents(ctx, address, after, page.size+1)
 	if err != nil {
 		return nil, storageError(err)

@@ -119,6 +119,9 @@ func (s *Service) writeVaultItem(ctx context.Context, caller attempt, kind vault
 		}
 		return nil, apierror.Dependency()
 	}
+	if err := s.chargeRequest(ctx, caller, address, true); err != nil {
+		return nil, err
+	}
 	actorKind, _, _ := strings.Cut(caller.actor.SubjectID, ":")
 	actor := store.Creator{SubjectID: caller.actor.SubjectID, SubjectKind: actorKind, ClientID: caller.actor.ClientID}
 	var nonce [32]byte
@@ -326,6 +329,9 @@ func (s *Service) getVaultOperation(ctx context.Context, caller attempt, scope *
 		intent.ItemID != scope.VaultItemID || store.VaultRPC(kind.name, intent.Action) != scope.RPC || intent.Actor.SubjectID != scope.SubjectID ||
 		intent.Actor.ClientID != scope.ClientID || intent.OwnerAccountID != scope.OwnerAccountID {
 		return nil, apierror.NotFound()
+	}
+	if err := s.chargeRequest(ctx, caller, scope.Address, false); err != nil {
+		return nil, err
 	}
 	return vaultMutationOperation(intent)
 }

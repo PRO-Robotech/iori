@@ -24,7 +24,7 @@ func (a *Secrets) Get(ctx context.Context, request *ioriv1.GetSecretRequest) (*i
 	if err != nil {
 		return nil, err
 	}
-	item, registration, err := a.service.readVaultMetadata(ctx, caller, secretKind, request.GetSecretId())
+	item, registration, err := a.service.readVaultMetadata(ctx, caller, secretKind, request.GetSecretId(), false)
 	if err != nil {
 		return nil, err
 	}
@@ -36,12 +36,13 @@ func (a *Configs) Get(ctx context.Context, request *ioriv1.GetConfigRequest) (*i
 	if err != nil {
 		return nil, err
 	}
-	item, registration, err := a.service.readVaultMetadata(ctx, caller, configKind, request.GetConfigId())
+	includeValues := request.GetIncludeValues()
+	item, registration, err := a.service.readVaultMetadata(ctx, caller, configKind, request.GetConfigId(), includeValues)
 	if err != nil {
 		return nil, err
 	}
 	result := &ioriv1.GetConfigResponse{Config: vaultMetadata(*item, registration)}
-	if request.GetIncludeValues() {
+	if includeValues {
 		if registration != "registered" {
 			return nil, apierror.NotFound()
 		}
@@ -119,7 +120,7 @@ func (s *Service) listVaultItems(ctx context.Context, kind vaultKind, rpc string
 		return nil, nil, apierror.NotFound()
 	}
 	scope := newCursorScope(caller, rpc, env.Address, page.name)
-	return readCatalogPage(ctx, s.vault.cursors, scope, page,
+	return readCatalogPage(ctx, s, caller, s.vault.cursors, scope, page,
 		func(ctx context.Context, address store.Address, query store.CatalogQuery, next func([]store.VaultItem) (bool, error)) error {
 			return s.vault.repo.ScanVaultItems(ctx, address, kind.name, query, func(item store.VaultItem) (bool, error) {
 				return next([]store.VaultItem{item})
@@ -136,7 +137,7 @@ func (s *Service) listVaultItems(ctx context.Context, kind vaultKind, rpc string
 		})
 }
 
-func (s *Service) readVaultMetadata(ctx context.Context, caller attempt, kind vaultKind, id string) (*store.VaultItem, string, error) {
+func (s *Service) readVaultMetadata(ctx context.Context, caller attempt, kind vaultKind, id string, includeValues bool) (*store.VaultItem, string, error) {
 	item, err := s.locateVaultItem(ctx, caller, kind, id, false)
 	if err != nil {
 		return nil, "", err
@@ -147,6 +148,12 @@ func (s *Service) readVaultMetadata(ctx context.Context, caller attempt, kind va
 	}
 	if registration == "" {
 		return nil, "", apierror.NotFound()
+	}
+	// Value reads are charged after the additional value-access check.
+	if !includeValues {
+		if err := s.chargeRequest(ctx, caller, item.Address, false); err != nil {
+			return nil, "", err
+		}
 	}
 	current, err := s.readScopedVaultItem(ctx, *item, 0)
 	if err != nil {
@@ -212,6 +219,9 @@ func (s *Service) readVaultValues(ctx context.Context, caller attempt, kind vaul
 		return s.admitVaultItem(ctx, caller, kind, item, kind.readVal)
 	}
 	if err := admit(); err != nil {
+		return nil, err
+	}
+	if err := s.chargeRequest(ctx, caller, item.Address, false); err != nil {
 		return nil, err
 	}
 	sourceVersion, err := parseVaultSourceVersion(item.SourceVersion)
