@@ -14,10 +14,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-type requestQuotaStore interface {
-	SpendRequestQuota(context.Context, string, Address, bool, bool) (time.Duration, error)
-}
-
 type quotaFixtureWAL struct {
 	generation uint64
 	confirmErr error
@@ -71,7 +67,7 @@ func TestRequestQuotaPostgreSQL(t *testing.T) {
 	reservationFixtureExec(t, cluster, `GRANT iori_runtime TO iori_quota_runtime`)
 	firstPool := reservationFixturePool(t, socket, runtimeRole, database)
 	secondPool := reservationFixturePool(t, socket, runtimeRole, database)
-	newStore := func(t *testing.T, pool *pgxpool.Pool, wal WALAuthority) requestQuotaStore {
+	newStore := func(t *testing.T, pool *pgxpool.Pool, wal WALAuthority) *Store {
 		t.Helper()
 		repo, err := New(pool, wal)
 		if err != nil {
@@ -80,17 +76,13 @@ func TestRequestQuotaPostgreSQL(t *testing.T) {
 		if err := repo.CheckRuntime(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		quota, ok := any(repo).(requestQuotaStore)
-		if !ok {
-			t.Fatal("restricted PostgreSQL store does not implement shared request quota")
-		}
-		return quota
+		return repo
 	}
 	first := newStore(t, firstPool, quotaFixtureWAL{generation: 1})
 	second := newStore(t, secondPool, quotaFixtureWAL{generation: 1})
 	const subject = "service_account:fixture-actor"
 	address := Address{AccountID: "fixture-account", ProjectID: "fixture-project", ApplicationID: "app", EnvironmentID: "env"}
-	assertSpend := func(t *testing.T, store requestQuotaStore, subject string, address Address, mutation, controller bool, want time.Duration) {
+	assertSpend := func(t *testing.T, store *Store, subject string, address Address, mutation, controller bool, want time.Duration) {
 		t.Helper()
 		if retry, err := store.SpendRequestQuota(t.Context(), subject, address, mutation, controller); err != nil || retry != want {
 			t.Fatalf("quota retry %v (%v); want %v", retry, err, want)
@@ -112,17 +104,23 @@ func TestRequestQuotaPostgreSQL(t *testing.T) {
 			mutation, controller bool
 			burst                int
 			wait                 time.Duration
+			cold                 bool
 		}{
-			{"normal-read", false, false, 20, time.Second},
-			{"normal-write", true, false, 10, 3 * time.Second},
-			{"controller-read", false, true, 30, 333334 * time.Microsecond},
-			{"controller-write", true, true, 20, 500 * time.Millisecond},
+			{"normal-read", false, false, 20, time.Second, false},
+			{"normal-write", true, false, 10, 3 * time.Second, false},
+			{"controller-read", false, true, 30, 333334 * time.Microsecond, false},
+			{"controller-write", true, true, 20, 500 * time.Millisecond, false},
+			{"cold-normal-write", true, false, 10, 3 * time.Second, true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				scope := address
 				scope.ProjectID = tc.name
-				assertSpend(t, first, subject, scope, tc.mutation, tc.controller, 0)
-				setAnchor(t, scope.ProjectID, tc.mutation, -time.Hour)
+				seeded := 0
+				if !tc.cold {
+					assertSpend(t, first, subject, scope, tc.mutation, tc.controller, 0)
+					setAnchor(t, scope.ProjectID, tc.mutation, -time.Hour)
+					seeded = 1
+				}
 				const attempts = 36
 				type result struct {
 					retry time.Duration
@@ -136,6 +134,7 @@ func TestRequestQuotaPostgreSQL(t *testing.T) {
 						store = second
 					}
 					target := scope
+					target.ApplicationID = fmt.Sprint("app-", n%4)
 					target.EnvironmentID = fmt.Sprint("env-", n)
 					go func() {
 						<-start
@@ -152,18 +151,40 @@ func TestRequestQuotaPostgreSQL(t *testing.T) {
 						t.Errorf("quota spend failed: %v", outcome.err)
 					case outcome.retry == 0:
 						allowed++
-					case outcome.retry == tc.wait:
+					case outcome.retry == tc.wait || (tc.cold && 0 < outcome.retry && outcome.retry < tc.wait):
 						limited++
 					default:
 						t.Errorf("retry %v; want %v", outcome.retry, tc.wait)
 					}
 				}
-				if allowed != tc.burst-1 || limited != attempts-allowed {
-					t.Fatalf("pooled attempts allowed=%d limited=%d; want %d and %d", allowed, limited, tc.burst-1, attempts-tc.burst+1)
+				wantAllowed := tc.burst - seeded
+				if allowed != wantAllowed || limited != attempts-wantAllowed {
+					t.Fatalf("pooled attempts allowed=%d limited=%d; want %d and %d", allowed, limited, wantAllowed, attempts-wantAllowed)
 				}
-				t.Logf("two pools allowed %d requests and denied %d plus one initial spend", allowed, limited)
+				t.Logf("two pools allowed %d requests and denied %d, with %d initial spends", allowed, limited, seeded)
 			})
 		}
+	})
+
+	t.Run("policy_change_clamps_credit_and_discards_prior_time", func(t *testing.T) {
+		scope := address
+		scope.ProjectID = "policy-change"
+		assertSpend(t, first, subject, scope, true, true, 0)
+		assertBalance := func(wantTokens int64) {
+			t.Helper()
+			var credit int64
+			err := admin.QueryRow(t.Context(), `SELECT credit FROM iori.request_quotas
+				WHERE account_id = $1 AND project_id = $2 AND subject_id = $3 AND mutation`, scope.AccountID, scope.ProjectID, subject).Scan(&credit)
+			if err != nil || credit != wantTokens*60000000 {
+				t.Fatalf("want %d tokens, got %d credit units (%v)", wantTokens, credit, err)
+			}
+		}
+		setAnchor(t, scope.ProjectID, true, time.Hour)
+		assertSpend(t, second, subject, scope, true, false, 0)
+		assertBalance(9)
+		setAnchor(t, scope.ProjectID, true, time.Hour)
+		assertSpend(t, first, subject, scope, true, true, 0)
+		assertBalance(8)
 	})
 
 	t.Run("unrelated_keys_and_profile_transition", func(t *testing.T) {
@@ -188,8 +209,10 @@ func TestRequestQuotaPostgreSQL(t *testing.T) {
 		const successorGeneration = ^uint64(0)
 		successor := newStore(t, secondPool, quotaFixtureWAL{generation: successorGeneration})
 		assertSpend(t, successor, subject, scope, true, false, 3*time.Second)
-		if retry, err := first.SpendRequestQuota(t.Context(), subject, scope, true, false); retry != 0 || err == nil {
-			t.Fatalf("stale WAL generation was accepted: %v (%v)", retry, err)
+		if retry, err := first.SpendRequestQuota(t.Context(), subject, scope, true, false); retry != 0 {
+			t.Fatalf("stale WAL generation returned a quota decision: %v (%v)", retry, err)
+		} else {
+			assertReservationSQLState(t, err, "55000")
 		}
 		setAnchor(t, scope.ProjectID, true, -time.Hour)
 		freshPool := reservationFixturePool(t, socket, runtimeRole, database)
