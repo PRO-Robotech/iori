@@ -567,3 +567,17 @@ message VaultItemMutationReceipt {
   string result = 2;
   google.protobuf.Timestamp committed_at = 3;
 }
+
+// Квитанция отдельного контура обслуживания. Содержит только метаданные.
+message VaultIntentCloseReceipt {
+  EnvironmentAddress address = 1;
+  string intent_id = 2;
+  string kind = 3;
+  string item_id = 4;
+  string action = 5;
+  int64 version = 6;
+  string result = 7;
+  string audit_id = 8;
+  string reason = 9;
+  string ticket_id = 10;
+}

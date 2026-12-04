@@ -6,23 +6,20 @@ package service
 import (
 	"context"
 	"errors"
-	"strconv"
 	"strings"
 	"time"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	"github.com/PRO-Robotech/corelib/ids"
-	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
-	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apierror"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 const vaultMaintenanceAttemptBudget = 3 * time.Second
@@ -63,9 +60,7 @@ func NewVaultMaintenance(repo VaultMaintenanceRepository, authority access.Autho
 }
 
 // CloseIntent takes the original bearer and server-assigned request ID from the
-// dedicated ingress. The terminal Operation response is a Struct with address,
-// intentId, kind, itemId, action, version (decimal string), result, auditId,
-// reason and ticketId.
+// dedicated ingress and returns an Operation carrying a VaultIntentCloseReceipt.
 func (s *VaultMaintenance) CloseIntent(ctx context.Context, bearer, requestID string, input VaultIntentCloseInput) (*operation.Operation, error) {
 	ctx, endAttempt := context.WithTimeout(ctx, vaultMaintenanceAttemptBudget)
 	defer endAttempt()
@@ -75,7 +70,7 @@ func (s *VaultMaintenance) CloseIntent(ctx context.Context, bearer, requestID st
 	if bearer == "" {
 		return nil, apierror.Authentication()
 	}
-	if !kanameIDPattern.MatchString(requestID) {
+	if !auditUUID(requestID) {
 		return nil, apierror.Internal()
 	}
 	ctx = access.WithTraceID(ctx, requestID)
@@ -176,7 +171,7 @@ func (input VaultIntentCloseInput) validate() error {
 
 func vaultCloseOperation(receipt *store.VaultCloseReceipt, request store.VaultCloseRequest, principalID string) (*operation.Operation, error) {
 	if receipt == nil || !ids.IsValid(receipt.ID, "ior") || receipt.ID == request.IntentID ||
-		uuid.Validate(receipt.AuditID) != nil || receipt.ClosedAt.IsZero() ||
+		!auditUUID(receipt.AuditID) || receipt.ClosedAt.IsZero() ||
 		receipt.Reason != request.Reason || receipt.TicketID != request.TicketID {
 		return nil, apierror.Dependency()
 	}
@@ -191,24 +186,20 @@ func vaultCloseOperation(receipt *store.VaultCloseReceipt, request store.VaultCl
 	default:
 		return nil, apierror.Dependency()
 	}
-	fields, err := structpb.NewStruct(map[string]any{
-		"address": map[string]any{"accountId": intent.Address.AccountID, "projectId": intent.Address.ProjectID,
-			"applicationId": intent.Address.ApplicationID, "environmentId": intent.Address.EnvironmentID},
-		"intentId": intent.ID, "kind": intent.Kind, "itemId": intent.ItemID, "action": intent.Action,
-		"version": strconv.FormatInt(intent.Version, 10), "result": "closed", "auditId": receipt.AuditID,
-		"reason": receipt.Reason, "ticketId": receipt.TicketID,
+	response, err := anypb.New(&ioriv1.VaultIntentCloseReceipt{
+		Address: &ioriv1.EnvironmentAddress{AccountId: intent.Address.AccountID, ProjectId: intent.Address.ProjectID,
+			ApplicationId: intent.Address.ApplicationID, EnvironmentId: intent.Address.EnvironmentID},
+		IntentId: intent.ID, Kind: intent.Kind, ItemId: intent.ItemID, Action: intent.Action,
+		Version: intent.Version, Result: "closed", AuditId: receipt.AuditID,
+		Reason: receipt.Reason, TicketId: receipt.TicketID,
 	})
 	if err != nil {
-		return nil, apierror.Internal()
-	}
-	var response anypb.Any
-	if err := anypb.MarshalFrom(&response, fields, proto.MarshalOptions{Deterministic: true}); err != nil {
 		return nil, apierror.Internal()
 	}
 	at := timestamppb.New(receipt.ClosedAt)
 	return &operation.Operation{
 		Id: receipt.ID, Description: "Close Vault intent", Done: true, CreatedAt: at, ModifiedAt: at,
 		CreatedBy: principalID, PrincipalId: principalID, PrincipalType: request.Actor.SubjectKind,
-		Result: &operation.Operation_Response{Response: &response},
+		Result: &operation.Operation_Response{Response: response},
 	}, nil
 }

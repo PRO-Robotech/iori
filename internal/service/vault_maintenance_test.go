@@ -13,17 +13,18 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 const (
 	maintenanceTestBearer = "original-operator-token"
-	maintenanceTestID     = "request-a"
+	maintenanceTestID     = "d52b1878-28cc-45ed-8ada-92fc6e27728b"
 )
 
 var maintenanceTestInput = VaultIntentCloseInput{
@@ -156,6 +157,13 @@ func (f *maintenanceFixture) service(t *testing.T, active string) *VaultMaintena
 }
 
 func TestVaultMaintenanceAdmission(t *testing.T) {
+	t.Run("invalid server request ID", func(t *testing.T) {
+		f := newMaintenanceFixture(t)
+		got, err := f.service(t, "old").CloseIntent(t.Context(), maintenanceTestBearer, "request-a", maintenanceTestInput)
+		if got != nil || status.Code(err) != codes.Internal || len(f.calls) != 0 {
+			t.Fatalf("calls %v and response %v / %v", f.calls, got, err)
+		}
+	})
 	down := errors.New("dependency unavailable")
 	for _, scenario := range []struct {
 		name      string
@@ -204,15 +212,18 @@ func TestVaultMaintenanceTerminalReceiptReplay(t *testing.T) {
 		!first.GetCreatedAt().AsTime().Equal(f.saved.ClosedAt) || first.GetResponse() == nil {
 		t.Fatalf("unexpected operation: %v", first)
 	}
-	var result structpb.Struct
+	var result ioriv1.VaultIntentCloseReceipt
 	if err := first.GetResponse().UnmarshalTo(&result); err != nil {
 		t.Fatal(err)
 	}
-	fields := result.GetFields()
-	if fields["intentId"].GetStringValue() != maintenanceTestInput.IntentID || fields["auditId"].GetStringValue() != f.saved.AuditID ||
-		fields["version"].GetStringValue() != "9007199254740993" || fields["result"].GetStringValue() != "closed" ||
-		fields["address"].GetStructValue().GetFields()["environmentId"].GetStringValue() != maintenanceTestInput.EnvironmentID {
+	if result.GetIntentId() != maintenanceTestInput.IntentID || result.GetAuditId() != f.saved.AuditID ||
+		result.GetVersion() != 9007199254740993 || result.GetResult() != "closed" ||
+		result.GetAddress().GetEnvironmentId() != maintenanceTestInput.EnvironmentID {
 		t.Fatalf("unexpected close result: %v", &result)
+	}
+	jsonReceipt, err := protojson.Marshal(first)
+	if err != nil || !bytes.Contains(jsonReceipt, []byte(`"version":"9007199254740993"`)) {
+		t.Fatalf("JSON receipt lost the exact version: %s, %v", jsonReceipt, err)
 	}
 	wire, err := proto.Marshal(first)
 	if err != nil || bytes.Contains(wire, []byte("sensitive-")) || bytes.Contains(wire, []byte("original-actor")) {
@@ -220,7 +231,7 @@ func TestVaultMaintenanceTerminalReceiptReplay(t *testing.T) {
 	}
 
 	rotated := f.service(t, "new")
-	f.requestID = "request-replay"
+	f.requestID = "105addc6-ceaf-4749-9198-c619110e5d3d"
 	retry, err := rotated.CloseIntent(t.Context(), maintenanceTestBearer, f.requestID, maintenanceTestInput)
 	if err != nil || !proto.Equal(first, retry) {
 		t.Fatalf("changed receipt on replay: %v, %v", retry, err)

@@ -21,7 +21,9 @@ import (
 	"time"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/access"
@@ -48,6 +50,7 @@ type w3VaultAuthority struct {
 	registrations map[string]service.VaultRegistrationQuery
 	readValues    bool
 	deleteItems   bool
+	maintenance   bool
 }
 
 func (a *w3VaultAuthority) Check(ctx context.Context, actor access.Actor, object, relation string) (bool, error) {
@@ -55,6 +58,10 @@ func (a *w3VaultAuthority) Check(ctx context.Context, actor access.Actor, object
 		switch relation {
 		case "v_createsecret", "v_listsecrets", "v_createconfig":
 			return object == "iori_environment:"+fixtureEnvironment, nil
+		case "v_closevaultintent", "v_readaudit":
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			return a.maintenance && object == "iori_environment:"+fixtureEnvironment, nil
 		case "v_readsecret", "v_readsecretvalue", "v_readconfig", "v_readconfigvalues", "v_updatesecret", "v_updateconfig",
 			"v_usesecret", "v_useconfig", "v_deletesecret", "v_deleteconfig":
 			a.mu.Lock()
@@ -74,6 +81,15 @@ func (a *w3VaultAuthority) Check(ctx context.Context, actor access.Actor, object
 		}
 	}
 	return a.testAuthorities.Check(ctx, actor, object, relation)
+}
+
+type w3VaultMaintenanceAdmission struct{ intentID string }
+
+func (a w3VaultMaintenanceAdmission) AdmitVaultIntentClose(_ context.Context, actor access.Actor, environmentID, intentID string) (time.Time, error) {
+	if actor.SubjectID != "user:dl01" || actor.ClientID != "dl01" || environmentID != fixtureEnvironment || intentID != a.intentID {
+		return time.Time{}, access.ErrUnauthenticated
+	}
+	return time.Now().Add(time.Minute), nil
 }
 
 func (a *w3VaultAuthority) CheckVaultRegistration(_ context.Context, query service.VaultRegistrationQuery) (service.VaultRegistrationQuery, service.VaultRegistrationState, error) {
@@ -332,6 +348,10 @@ func TestW3VaultHTTPS(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc, err = svc.WithVaultResources(repo, client, authorities, fingerprints, cursors)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err = svc.WithAudit(repo, cursors)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -699,6 +719,60 @@ func TestW3VaultHTTPS(t *testing.T) {
 	if len(grants) != beforeDeny+1 || grants[beforeDeny].Purpose != vaultkv.PurposeWrite {
 		t.Fatal("explicit grant denial triggered a recovery attempt")
 	}
+	t.Run("close_pending_intent_and_read_audit", func(t *testing.T) {
+		var intentID string
+		if err := admin.QueryRow(ctx, `SELECT operation_id FROM iori.vault_intents
+			WHERE idempotency_key = 'w3-vault-denied-create' AND state = 'PENDING'`).Scan(&intentID); err != nil {
+			t.Fatal(err)
+		}
+		authorities.mu.Lock()
+		authorities.maintenance = true
+		authorities.mu.Unlock()
+		defer func() {
+			authorities.mu.Lock()
+			authorities.maintenance = false
+			authorities.mu.Unlock()
+		}()
+		maintenance, err := service.NewVaultMaintenance(repo, authorities, authorities, w3VaultMaintenanceAdmission{intentID}, fingerprints)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input := service.VaultIntentCloseInput{EnvironmentID: fixtureEnvironment, IntentID: intentID,
+			Reason: "incident_stop", TicketID: "INC-243", IdempotencyKey: "w3-vault-maintenance-close"}
+		closeRequestID := uuid.NewString()
+		closed, err := maintenance.CloseIntent(t.Context(), fixtureToken, closeRequestID, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var receipt ioriv1.VaultIntentCloseReceipt
+		if !closed.GetDone() || closed.GetResponse().UnmarshalTo(&receipt) != nil || receipt.GetIntentId() != intentID {
+			t.Fatalf("invalid close receipt: %v", closed)
+		}
+		replayed, err := maintenance.CloseIntent(t.Context(), fixtureToken, uuid.NewString(), input)
+		if err != nil || !proto.Equal(closed, replayed) {
+			t.Fatalf("changed close receipt on replay: %v (%v)", replayed, err)
+		}
+		conflict := input
+		conflict.TicketID = "INC-244"
+		if _, err := maintenance.CloseIntent(t.Context(), fixtureToken, uuid.NewString(), conflict); status.Code(err) != codes.Aborted {
+			t.Fatalf("reuse of close key with another ticket: %v", err)
+		}
+		var audit ioriv1.ListAuditEventsResponse
+		call(http.MethodGet, "/iori/v1/environments/"+fixtureEnvironment+"/auditEvents", "", "").decode(t, &audit)
+		eventCount := 0
+		for _, event := range audit.GetAuditEvents() {
+			if event.GetAction() == "CloseVaultIntent" {
+				eventCount++
+				if event.GetEventId() != receipt.GetAuditId() || event.GetOperationId() != closed.GetId() ||
+					event.GetRequestId() != closeRequestID || event.GetOutcome() != "closed" {
+					t.Fatalf("unexpected persisted maintenance audit: %v", event)
+				}
+			}
+		}
+		if eventCount != 1 || len(owner.snapshot()) != len(grants) {
+			t.Fatal("closure and replay must save one audit event without contacting Vault")
+		}
+	})
 	t.Run("cli", func(t *testing.T) {
 		testW3VaultCLIHTTPS(t, svc, authorities, owner, admin)
 	})
