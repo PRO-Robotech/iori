@@ -97,6 +97,12 @@ func (s *Store) protected(ctx context.Context, address Address, isolation pgx.Tx
 // transactions, including exact replays, require remote WAL confirmation.
 // A read-only transaction requires confirmation when apply returns true.
 func WithWAL(ctx context.Context, pool *pgxpool.Pool, authority WALAuthority, isolation pgx.TxIsoLevel, access pgx.TxAccessMode, apply func(pgx.Tx) (bool, error)) error {
+	return withWALApproval(ctx, pool, authority, isolation, access, func(tx pgx.Tx, _ WALApproval) (bool, error) {
+		return apply(tx)
+	})
+}
+
+func withWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAuthority, isolation pgx.TxIsoLevel, access pgx.TxAccessMode, apply func(pgx.Tx, WALApproval) (bool, error)) error {
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire PostgreSQL session: %w", err)
@@ -126,7 +132,7 @@ func WithWAL(ctx context.Context, pool *pgxpool.Pool, authority WALAuthority, is
 			return fmt.Errorf("enable synchronous PostgreSQL commit: %w", err)
 		}
 	}
-	confirm, err := apply(tx)
+	confirm, err := apply(tx, approval)
 	if err != nil {
 		return err
 	}
