@@ -120,9 +120,11 @@ func (s *Service) listVaultItems(ctx context.Context, kind vaultKind, rpc string
 	}
 	scope := newCursorScope(caller, rpc, env.Address, page.name)
 	return readCatalogPage(ctx, s.vault.cursors, scope, page,
-		func(ctx context.Context, address store.Address, query store.CatalogQuery, next func(store.VaultItem) (bool, error)) error {
-			return s.vault.repo.ScanVaultItems(ctx, address, kind.name, query, next)
-		}, func(item store.VaultItem) (*ioriv1.VaultItemMetadata, pagetoken.Cursor, error) {
+		func(ctx context.Context, address store.Address, query store.CatalogQuery, next func([]store.VaultItem) (bool, error)) error {
+			return s.vault.repo.ScanVaultItems(ctx, address, kind.name, query, func(item store.VaultItem) (bool, error) {
+				return next([]store.VaultItem{item})
+			})
+		}, func(ctx context.Context, item store.VaultItem) (*ioriv1.VaultItemMetadata, pagetoken.Cursor, error) {
 			if item.Address != env.Address || item.Kind != kind.name || !vaultinput.ValidItemID(kind.name, item.ID) {
 				return nil, pagetoken.Cursor{}, apierror.Dependency()
 			}

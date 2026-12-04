@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/PRO-Robotech/corelib/filter"
@@ -36,8 +37,8 @@ const (
 
 type CatalogRepository interface {
 	ReadApplication(context.Context, store.Address) (store.Application, error)
-	ScanApplications(context.Context, store.Address, store.CatalogQuery, func(store.Application) (bool, error)) error
-	ScanEnvironments(context.Context, store.Address, store.CatalogQuery, func(store.Environment) (bool, error)) error
+	ScanApplications(context.Context, store.Address, store.CatalogQuery, func([]store.Application) (bool, error)) error
+	ScanEnvironments(context.Context, store.Address, store.CatalogQuery, func([]store.Environment) (bool, error)) error
 }
 
 type catalog struct {
@@ -138,12 +139,12 @@ func (a *Applications) List(ctx context.Context, request *ioriv1.ListApplication
 	parent := store.Address{AccountID: project.AccountID, ProjectID: project.ProjectID}
 	scope := newCursorScope(caller, ioriv1.ApplicationService_List_FullMethodName, parent, page.name)
 	applications, next, err := readCatalogPage(ctx, s.catalog.cursors, scope, page, s.catalog.repo.ScanApplications,
-		func(app store.Application) (*ioriv1.Application, pagetoken.Cursor, error) {
+		func(checkCtx context.Context, app store.Application) (*ioriv1.Application, pagetoken.Cursor, error) {
 			if app.Address.AccountID != parent.AccountID || app.Address.ProjectID != parent.ProjectID ||
 				!validApplicationAddress(app.Address, app.Address.ApplicationID) {
 				return nil, pagetoken.Cursor{}, apierror.Dependency()
 			}
-			allowed, err := s.canReadApplication(ctx, caller, app, page.name != "")
+			allowed, err := s.canReadApplication(checkCtx, caller, app, page.name != "")
 			if !allowed || err != nil {
 				return nil, pagetoken.Cursor{}, err
 			}
@@ -184,11 +185,11 @@ func (s *Service) List(ctx context.Context, request *ioriv1.ListEnvironmentsRequ
 	}
 	scope := newCursorScope(caller, ioriv1.EnvironmentService_List_FullMethodName, parent, page.name)
 	environments, next, err := readCatalogPage(ctx, s.catalog.cursors, scope, page, s.catalog.repo.ScanEnvironments,
-		func(env store.Environment) (*ioriv1.Environment, pagetoken.Cursor, error) {
+		func(checkCtx context.Context, env store.Environment) (*ioriv1.Environment, pagetoken.Cursor, error) {
 			if applicationAddress(env.Address) != parent || !environmentIDPattern.MatchString(env.Address.EnvironmentID) {
 				return nil, pagetoken.Cursor{}, apierror.Dependency()
 			}
-			allowed, err := s.canReadListedEnvironment(ctx, caller, env, page.name != "")
+			allowed, err := s.canReadListedEnvironment(checkCtx, caller, env, page.name != "")
 			if !allowed || err != nil {
 				return nil, pagetoken.Cursor{}, err
 			}
@@ -364,8 +365,8 @@ func parseCatalogPage(size int32, expression, token *string) (catalogPage, error
 }
 
 func readCatalogPage[Row, View any](ctx context.Context, keys *CursorKeys, scope cursorScope, page catalogPage,
-	scan func(context.Context, store.Address, store.CatalogQuery, func(Row) (bool, error)) error,
-	projectRow func(Row) (*View, pagetoken.Cursor, error)) ([]*View, *string, error) {
+	scan func(context.Context, store.Address, store.CatalogQuery, func([]Row) (bool, error)) error,
+	projectRow func(context.Context, Row) (*View, pagetoken.Cursor, error)) ([]*View, *string, error) {
 	after, err := keys.open(page.token, scope)
 	if err != nil {
 		return nil, nil, err
@@ -375,25 +376,31 @@ func readCatalogPage[Row, View any](ctx context.Context, keys *CursorKeys, scope
 	var more bool
 	var examined int
 	query := store.CatalogQuery{Name: page.name, After: after, Limit: catalogScanLimit + 1}
-	err = scan(ctx, scope.Parent, query, func(row Row) (bool, error) {
-		examined++
-		if examined > catalogScanLimit || ctx.Err() != nil {
+	err = scan(ctx, scope.Parent, query, func(rows []Row) (bool, error) {
+		if len(rows) > store.CatalogBatchSize || ctx.Err() != nil {
 			return false, apierror.Dependency()
 		}
-		view, position, err := projectRow(row)
-		if view == nil || err != nil {
-			return false, err
+		eligible := min(len(rows), catalogScanLimit-examined)
+		examined += eligible
+		stop, err := projectCatalogBatch(ctx, rows[:eligible], projectRow, func(view *View, position pagetoken.Cursor) bool {
+			if len(views) == page.size {
+				more = true
+				return true
+			}
+			views = append(views, view)
+			last = position
+			return false
+		})
+		if err == nil && !stop && eligible < len(rows) {
+			return false, apierror.Dependency()
 		}
-		if len(views) == page.size {
-			more = true
-			return true, nil
-		}
-		views = append(views, view)
-		last = position
-		return false, nil
+		return stop, err
 	})
 	if err != nil {
 		return nil, nil, storageError(err)
+	}
+	if ctx.Err() != nil {
+		return nil, nil, apierror.Dependency()
 	}
 	if !more {
 		return views, nil, nil
@@ -403,6 +410,62 @@ func readCatalogPage[Row, View any](ctx context.Context, keys *CursorKeys, scope
 		return nil, nil, apierror.Dependency()
 	}
 	return views, &token, nil
+}
+
+func projectCatalogBatch[Row, View any](ctx context.Context, rows []Row,
+	projectRow func(context.Context, Row) (*View, pagetoken.Cursor, error),
+	visit func(*View, pagetoken.Cursor) bool,
+) (stop bool, err error) {
+	if len(rows) == 1 {
+		view, position, err := projectRow(ctx, rows[0])
+		return err == nil && view != nil && visit(view, position), err
+	}
+	type decision struct {
+		view     *View
+		position pagetoken.Cursor
+		err      error
+	}
+	checkCtx, cancel := context.WithCancel(ctx)
+	var checks sync.WaitGroup
+	ordered := make([]chan decision, len(rows))
+	defer func() {
+		cancel()
+		checks.Wait()
+		// An observed credential rejection applies to the entire request.
+		for _, ready := range ordered {
+			select {
+			case result := <-ready:
+				if status.Code(result.err) == codes.Unauthenticated {
+					stop, err = false, result.err
+					return
+				}
+			default:
+			}
+		}
+	}()
+	for i, row := range rows {
+		ordered[i] = make(chan decision, 1)
+		checks.Go(func() {
+			view, position, err := projectRow(checkCtx, row)
+			ordered[i] <- decision{view: view, position: position, err: err}
+		})
+	}
+	// Consume decisions in SQL order even when checks finish out of order.
+	// Only the ordered prefix through the next permitted row determines completeness.
+	for _, ready := range ordered {
+		select {
+		case <-ctx.Done():
+			return false, apierror.Dependency()
+		case result := <-ready:
+			if result.err != nil {
+				return false, result.err
+			}
+			if result.view != nil && visit(result.view, result.position) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // CursorKeys encrypts and authenticates positions with keys dedicated to pagination.

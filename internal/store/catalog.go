@@ -13,6 +13,9 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// CatalogBatchSize bounds the candidates held for one authorization window.
+const CatalogBatchSize = 16
+
 // CatalogQuery restricts a scan to the requested name and keyset position.
 type CatalogQuery struct {
 	Name  string
@@ -47,8 +50,9 @@ func (s *Store) ReadApplication(ctx context.Context, address Address) (Applicati
 	return app, nil
 }
 
-// ScanApplications visits canonical Project candidates from a single snapshot.
-func (s *Store) ScanApplications(ctx context.Context, project Address, q CatalogQuery, visit func(Application) (bool, error)) error {
+// ScanApplications visits ordered batches of canonical Project candidates
+// before confirming the WAL boundary of a single snapshot.
+func (s *Store) ScanApplications(ctx context.Context, project Address, q CatalogQuery, visit func([]Application) (bool, error)) error {
 	const query = `SELECT account_id, project_id, application_id, name, created_at, confirmed,
 		creator_id, creator_kind, creator_client_id FROM iori.applications
 		WHERE (account_id, project_id) = ($1, $2)
@@ -61,13 +65,13 @@ func (s *Store) ScanApplications(ctx context.Context, project Address, q Catalog
 		if err != nil {
 			return false, fmt.Errorf("query project applications: %w", err)
 		}
-		return true, scanCatalogRows(rows, scanApplication, visit)
+		return true, scanCatalogBatches(rows, scanApplication, visit)
 	})
 }
 
 // ScanEnvironments visits canonical Application candidates and rechecks its local
 // confirmation in the same snapshot. A withdrawn parent is distinct from an empty list.
-func (s *Store) ScanEnvironments(ctx context.Context, app Address, q CatalogQuery, visit func(Environment) (bool, error)) error {
+func (s *Store) ScanEnvironments(ctx context.Context, app Address, q CatalogQuery, visit func([]Environment) (bool, error)) error {
 	const parent = `SELECT confirmed FROM iori.applications
 		WHERE (account_id, project_id, application_id) = ($1, $2, $3)`
 	const query = `SELECT account_id, project_id, application_id, environment_id, name, created_at, confirmed,
@@ -90,7 +94,7 @@ func (s *Store) ScanEnvironments(ctx context.Context, app Address, q CatalogQuer
 		if err != nil {
 			return false, fmt.Errorf("query application environments: %w", err)
 		}
-		return true, scanCatalogRows(rows, scanEnvironment, visit)
+		return true, scanCatalogBatches(rows, scanEnvironment, visit)
 	})
 }
 
@@ -120,4 +124,22 @@ func scanCatalogRows[T any](rows pgx.Rows, scan func(pgx.Row) (T, error), visit 
 		}
 	}
 	return rows.Err()
+}
+
+func scanCatalogBatches[T any](rows pgx.Rows, scan func(pgx.Row) (T, error), visit func([]T) (bool, error)) error {
+	batch := make([]T, 0, CatalogBatchSize)
+	err := scanCatalogRows(rows, scan, func(candidate T) (bool, error) {
+		batch = append(batch, candidate)
+		if len(batch) < CatalogBatchSize {
+			return false, nil
+		}
+		stop, err := visit(batch)
+		batch = batch[:0]
+		return stop, err
+	})
+	if err != nil || len(batch) == 0 {
+		return err
+	}
+	_, err = visit(batch)
+	return err
 }
