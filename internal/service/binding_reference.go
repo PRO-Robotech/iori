@@ -81,7 +81,7 @@ func (s *Service) checkBindingReferences(ctx context.Context, actor access.Actor
 				continue
 			}
 			if s.bindings == nil {
-				return apierror.Dependency()
+				return apierror.DependencyFor(apierror.SourceDatabaseResolver, nil)
 			}
 			queries = append(queries, query)
 			fields[query] = field
@@ -92,17 +92,17 @@ func (s *Service) checkBindingReferences(ctx context.Context, actor access.Actor
 	}
 	results, err := s.bindings.CheckBindings(ctx, actor, slices.Clone(queries))
 	if err != nil {
-		return authorityError(err)
+		return authorityErrorFrom(err, apierror.SourceDatabaseResolver)
 	}
 	if ctx.Err() != nil || len(results) != len(fields) {
-		return apierror.Dependency()
+		return apierror.DependencyFor(apierror.SourceDatabaseResolver, nil)
 	}
 	availability := make(map[BindingQuery]bool, len(results))
 	for _, result := range results {
 		_, known := fields[result.Query]
 		_, repeated := availability[result.Query]
 		if !known || repeated {
-			return apierror.Dependency()
+			return apierror.DependencyFor(apierror.SourceDatabaseResolver, nil)
 		}
 		availability[result.Query] = result.Available
 	}

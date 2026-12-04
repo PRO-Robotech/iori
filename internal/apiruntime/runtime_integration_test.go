@@ -68,10 +68,14 @@ func TestAPIRuntime(t *testing.T) {
 	publicToken := runtimeToken(t, runtimePublic)
 	privateToken := runtimeToken(t, runtimePrivate)
 	dualToken := runtimeToken(t, []string{runtimePublic, runtimePrivate})
-	var publicRevoked atomic.Bool
+	var publicRevoked, kanameOffline, walOffline atomic.Bool
 	introspection := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/internal/tokens/introspect" || r.ParseForm() != nil {
 			http.NotFound(w, r)
+			return
+		}
+		if kanameOffline.Load() {
+			http.Error(w, "synthetic-kaname-outage", http.StatusServiceUnavailable)
 			return
 		}
 		token := r.PostForm.Get("token")
@@ -109,7 +113,7 @@ func TestAPIRuntime(t *testing.T) {
 	}
 	owners := runtimeOwners{}
 	dependencies := Authorities{
-		WAL: runtimeWAL{}, Registration: owners, Reservations: owners, RegistrationFacts: owners,
+		WAL: runtimeWAL{offline: &walOffline}, Registration: owners, Reservations: owners, RegistrationFacts: owners,
 		VaultRegistration: vault, Manifests: owners, Assignments: owners,
 		StatusEvidence: owners, Vault: VaultAuthorities{Model: vault, Roles: vault.roleOwner, Exchange: vault},
 	}
@@ -245,6 +249,12 @@ func TestAPIRuntime(t *testing.T) {
 	list(dualToken, codes.Unauthenticated)
 
 	t.Run("operations_metrics", func(t *testing.T) {
+		kanameOffline.Store(true)
+		request(publicToken, http.StatusServiceUnavailable)
+		kanameOffline.Store(false)
+		walOffline.Store(true)
+		request(publicToken, http.StatusServiceUnavailable)
+		walOffline.Store(false)
 		const unknownPath = "/unmatched/synthetic-metric-leak"
 		code, _ := runtimeRefRequest(t, public, http.MethodGet, "https://"+ports[0]+unknownPath, publicToken, "", "")
 		if code != http.StatusNotFound {
@@ -275,6 +285,10 @@ func TestAPIRuntime(t *testing.T) {
 			`iori_http_server_handled_total{http_status="503",rpc="/kacho.cloud.iori.v1.ConfigService/Get",variant="values"} 3`,
 			`iori_http_server_handled_total{http_status="404",rpc="unmatched",variant="default"} 2`,
 			`iori_http_server_handling_seconds_count{outcome="ok",rpc="/kacho.cloud.iori.v1.ConfigService/Get",variant="values"} 1`,
+			`iori_http_dependency_unavailable_total{dependency="kaname",rpc="/kacho.cloud.iori.v1.EnvironmentService/Get"} 1`,
+			`iori_http_dependency_unavailable_total{dependency="wal_authority",rpc="/kacho.cloud.iori.v1.EnvironmentService/Get"} 1`,
+			`iori_http_dependency_unavailable_total{dependency="route_resolver",rpc="/kacho.cloud.iori.v1.EnvironmentService/ValidateSpec"} 1`,
+			`iori_http_dependency_unavailable_total{dependency="database_resolver",rpc="/kacho.cloud.iori.v1.EnvironmentService/ValidateSpec"} 1`,
 			`kacho_grpc_server_handled_total{grpc_code="OK",grpc_method="ListTargets",grpc_service="kacho.cloud.iori.v1.InternalControllerService",listener="internal"} 1`,
 			`kacho_grpc_server_handled_total{grpc_code="Unauthenticated",grpc_method="ListTargets",grpc_service="kacho.cloud.iori.v1.InternalControllerService",listener="internal"} 2`,
 			`kacho_grpc_server_handling_seconds_count{grpc_method="ListTargets",grpc_service="kacho.cloud.iori.v1.InternalControllerService",listener="internal",outcome="ok"} 1`,
@@ -328,9 +342,12 @@ func (runtimeOwners) ApplicationConfirmed(context.Context, store.Address) (bool,
 	return false, errors.New("unexpected application lookup")
 }
 
-type runtimeWAL struct{}
+type runtimeWAL struct{ offline *atomic.Bool }
 
-func (runtimeWAL) Open(_ context.Context, primary store.Primary) (store.WALApproval, error) {
+func (w runtimeWAL) Open(_ context.Context, primary store.Primary) (store.WALApproval, error) {
+	if w.offline != nil && w.offline.Load() {
+		return store.WALApproval{}, errors.New("synthetic WAL owner outage")
+	}
 	return store.WALApproval{Generation: 1, Primary: primary, Standby: "controlled"}, nil
 }
 

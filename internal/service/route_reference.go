@@ -58,28 +58,34 @@ func (s *Service) checkRouteReferences(ctx context.Context, actor access.Actor, 
 		return nil
 	}
 	if s.routes == nil {
-		return apierror.Dependency()
+		return apierror.DependencyFor(apierror.SourceRouteResolver, nil)
 	}
 	results, err := s.routes.CheckRoutes(ctx, actor, slices.Clone(queries))
 	if ctx.Err() != nil {
-		return apierror.Dependency()
+		// Preserve a diagnosed outage without turning an expired attempt into
+		// a definitive rejection of the caller's credential.
+		source := apierror.SourceOf(err)
+		if source == "" {
+			source = apierror.SourceRouteResolver
+		}
+		return apierror.DependencyFor(source, nil)
 	}
 	if err != nil {
-		return authorityError(err)
+		return authorityErrorFrom(err, apierror.SourceRouteResolver)
 	}
 	if len(results) != len(queries) {
-		return apierror.Dependency()
+		return apierror.DependencyFor(apierror.SourceRouteResolver, nil)
 	}
 	byQuery := make(map[RouteQuery]RouteResult, len(results))
 	for _, result := range results {
 		if _, duplicate := byQuery[result.Query]; duplicate {
-			return apierror.Dependency()
+			return apierror.DependencyFor(apierror.SourceRouteResolver, nil)
 		}
 		byQuery[result.Query] = result
 	}
 	for _, query := range queries {
 		if _, found := byQuery[query]; !found {
-			return apierror.Dependency()
+			return apierror.DependencyFor(apierror.SourceRouteResolver, nil)
 		}
 	}
 	for _, query := range queries {

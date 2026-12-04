@@ -30,6 +30,7 @@ const (
 	refWrongScope
 	refActorRevoked
 	refMaxRoutes
+	refRouteUnavailable
 )
 
 const runtimeReferenceDeclaration = `{"schemaVersion":"1","components":[{"componentId":"web","kind":"web",` +
@@ -126,6 +127,10 @@ func (f *runtimeReferences) ownerReply(t *testing.T, w http.ResponseWriter, r *h
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	if route && mode == refRouteUnavailable {
+		http.Error(w, "synthetic-owner-outage", http.StatusServiceUnavailable)
+		return
+	}
 	results := make([]map[string]any, 0, len(packet.Items))
 	for i, item := range packet.Items {
 		expected := wantSelector
@@ -172,6 +177,7 @@ func (f *runtimeReferences) requireValidation(t *testing.T, public *http.Client,
 		{"route_denied", refRouteDenied, http.StatusBadRequest, "REFERENCE_UNAVAILABLE_TO_TARGET", 0},
 		{"database_denied", refDatabaseDenied, http.StatusBadRequest, "REFERENCE_UNAVAILABLE_TO_TARGET", 1},
 		{"forged_scope", refWrongScope, http.StatusServiceUnavailable, "DEPENDENCY_UNAVAILABLE", 1},
+		{"route_outage", refRouteUnavailable, http.StatusServiceUnavailable, "DEPENDENCY_UNAVAILABLE", 0},
 		{"late_actor_revocation", refActorRevoked, http.StatusUnauthorized, "AUTHN_REQUIRED", 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -182,6 +188,10 @@ func (f *runtimeReferences) requireValidation(t *testing.T, public *http.Client,
 			if code != test.code || !strings.Contains(string(body), test.outcome) ||
 				f.routeCalls.Load() != previousRoute+1 || f.databaseCalls.Load() != previousDatabase+test.dbCalls {
 				t.Fatalf("metadata validation HTTP %d, want %d (%s)", code, test.code, body)
+			}
+			if bytes.Contains(body, []byte("synthetic-owner-outage")) || bytes.Contains(body, []byte("route_resolver")) ||
+				bytes.Contains(body, []byte("database_resolver")) {
+				t.Fatal("metadata response exposed an operator diagnosis")
 			}
 		})
 	}

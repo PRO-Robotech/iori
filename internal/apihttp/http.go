@@ -132,7 +132,12 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		measured := &responseStatus{ResponseWriter: w}
 		w = measured
-		defer func() { e.metrics.observe(rpc, variant, measured.code, time.Since(started)) }()
+		defer func() {
+			e.metrics.observe(rpc, variant, measured.code, time.Since(started))
+			if measured.code == http.StatusServiceUnavailable && measured.dependency != "" {
+				e.metrics.observeOutage(rpc, requestID, measured.dependency)
+			}
+		}()
 	}
 	if !match {
 		writeError(w, apierror.NotFound())
@@ -164,7 +169,7 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeError(w, apierror.Dependency())
+		writeError(w, apierror.DependencyFor(apierror.SourceKaname, err))
 		return
 	}
 	if actor.SubjectID == "" || actor.ClientID == "" || !actor.ExpiresAt.After(time.Now()) {

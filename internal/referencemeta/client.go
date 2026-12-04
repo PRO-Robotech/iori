@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/apierror"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -267,11 +268,11 @@ func (c owner) revalidate(ctx context.Context, actor access.Actor) error {
 	err := c.verifier.Revalidate(ctx, actor)
 	switch {
 	case ctx.Err() != nil:
-		return access.ErrUnavailable
+		return apierror.DependencyFor(apierror.SourceKaname, access.ErrUnavailable)
 	case errors.Is(err, access.ErrUnauthenticated), !time.Now().Before(actor.ExpiresAt):
 		return access.ErrUnauthenticated
 	case err != nil:
-		return access.ErrUnavailable
+		return apierror.DependencyFor(apierror.SourceKaname, access.ErrUnavailable)
 	default:
 		return nil
 	}

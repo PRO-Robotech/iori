@@ -17,6 +17,7 @@ import (
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	"github.com/PRO-Robotech/corelib/ids"
+	"github.com/jackc/pgx/v5/pgconn"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -140,7 +141,7 @@ func (a attempt) ownerAccount(targetAccount string) string {
 func (s *Service) checkAccess(ctx context.Context, caller attempt, object, relation, visibleRelation string) error {
 	allowed, err := s.authority.Check(ctx, caller.actor, object, relation)
 	if err != nil {
-		return authorityError(err)
+		return authorityErrorFrom(err, apierror.SourceKaname)
 	}
 	if allowed {
 		return nil
@@ -148,7 +149,7 @@ func (s *Service) checkAccess(ctx context.Context, caller attempt, object, relat
 	if visibleRelation != "" {
 		visible, err := s.authority.Check(ctx, caller.actor, object, visibleRelation)
 		if err != nil {
-			return authorityError(err)
+			return authorityErrorFrom(err, apierror.SourceKaname)
 		}
 		if visible {
 			return apierror.Forbidden()
@@ -492,27 +493,48 @@ func specError(err error, prefix string) error {
 
 func storageError(err error) error {
 	switch {
+	case apierror.SourceOf(err) != "":
+		return apierror.DependencyFor("", err)
 	case errors.Is(err, store.ErrNotFound):
 		return apierror.NotFound()
 	case errors.Is(err, store.ErrRevisionConflict):
 		return apierror.Detail(codes.Aborted, "SPEC_CONFLICT", "environment revision changed", "reread_target", false)
 	case errors.Is(err, store.ErrRouteRetirementLimit):
 		return apierror.Detail(codes.ResourceExhausted, "RESOURCE_LIMIT", "route retirement limit reached", "contact_operator", false)
-	case errors.Is(err, store.ErrProfileChanged), errors.Is(err, store.ErrManifestEvidenceExpired),
-		errors.Is(err, store.ErrWALUnavailable), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+	case errors.Is(err, store.ErrProfileChanged), errors.Is(err, store.ErrManifestEvidenceExpired):
 		return apierror.Dependency()
+	case errors.Is(err, store.ErrWALUnavailable), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return postgresDependency(err)
 	default:
 		var transport interface{ GRPCStatus() *status.Status }
 		if errors.As(err, &transport) {
 			return transport.GRPCStatus().Err()
 		}
-		return apierror.Dependency()
+		return postgresDependency(err)
 	}
 }
 
+func postgresDependency(err error) error {
+	if errors.Is(err, store.ErrWALAuthorityUnavailable) {
+		return apierror.DependencyFor(apierror.SourceWALAuthority, err)
+	}
+	var pgError *pgconn.PgError
+	if errors.As(err, &pgError) && pgError.Code == "53100" {
+		return apierror.DependencyFor(apierror.SourceStorageCapacity, err)
+	}
+	return apierror.DependencyFor(apierror.SourcePostgreSQL, err)
+}
+
 func authorityError(err error) error {
+	return authorityErrorFrom(err, "")
+}
+
+func authorityErrorFrom(err error, source apierror.DependencySource) error {
 	if errors.Is(err, access.ErrUnauthenticated) {
 		return apierror.Authentication()
 	}
-	return apierror.Dependency()
+	if source == "" && apierror.SourceOf(err) == "" {
+		return apierror.Dependency()
+	}
+	return apierror.DependencyFor(source, err)
 }

@@ -38,7 +38,10 @@ func (s *Service) chargeRequest(ctx context.Context, caller attempt, address sto
 	}
 	delay, err := s.requestQuota(ctx, caller.actor.SubjectID,
 		store.Address{AccountID: address.AccountID, ProjectID: address.ProjectID}, mutation)
-	if err != nil || ctx.Err() != nil || delay < 0 {
+	if err != nil {
+		return postgresDependency(err)
+	}
+	if ctx.Err() != nil || delay < 0 {
 		return apierror.Dependency()
 	}
 	if delay > 0 {

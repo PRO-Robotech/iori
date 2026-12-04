@@ -133,6 +133,13 @@ func gatewayError(_ context.Context, _ *runtime.ServeMux, _ runtime.Marshaler, w
 
 func writeError(w http.ResponseWriter, err error) {
 	st := status.Convert(err)
+	if source := apierror.SourceOf(err); source != "" {
+		if measured, ok := w.(*responseStatus); ok {
+			measured.dependency = source
+		}
+		// A local wrapper must not change the canonical dependency message.
+		st = status.Convert(apierror.Dependency())
+	}
 	var reason string
 	for _, detail := range st.Details() {
 		if info, ok := detail.(*errdetails.ErrorInfo); ok && info.Domain == apierror.Domain {

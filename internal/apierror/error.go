@@ -56,7 +56,7 @@ func Authentication() error {
 }
 
 func Dependency() error {
-	return Detail(codes.Unavailable, "DEPENDENCY_UNAVAILABLE", "required dependency is unavailable", "retry_same_request", true)
+	return dependencyStatus.Err()
 }
 
 func RateLimited(delay time.Duration) error {

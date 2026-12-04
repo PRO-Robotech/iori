@@ -4,17 +4,21 @@
 package apihttp
 
 import (
+	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/PRO-Robotech/iori/internal/apierror"
 )
 
 // Metrics measures the HTTP edge through the final response using fixed RPC names.
 type Metrics struct {
 	duration *prometheus.HistogramVec
 	handled  *prometheus.CounterVec
+	outages  *prometheus.CounterVec
 }
 
 func NewMetrics(reg prometheus.Registerer) (*Metrics, error) {
@@ -28,6 +32,10 @@ func NewMetrics(reg prometheus.Registerer) (*Metrics, error) {
 		Name: "iori_http_server_handled_total",
 		Help: "Number of Iori HTTP responses by RPC and status.",
 	}, []string{"rpc", "variant", "http_status"})
+	outages := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "iori_http_dependency_unavailable_total",
+		Help: "Number of Iori HTTP 503 responses attributed to a known dependency.",
+	}, []string{"rpc", "dependency"})
 	if err := reg.Register(duration); err != nil {
 		return nil, err
 	}
@@ -35,7 +43,12 @@ func NewMetrics(reg prometheus.Registerer) (*Metrics, error) {
 		reg.Unregister(duration)
 		return nil, err
 	}
-	return &Metrics{duration: duration, handled: handled}, nil
+	if err := reg.Register(outages); err != nil {
+		reg.Unregister(handled)
+		reg.Unregister(duration)
+		return nil, err
+	}
+	return &Metrics{duration: duration, handled: handled, outages: outages}, nil
 }
 
 func (m *Metrics) observe(rpc, variant string, status int, elapsed time.Duration) {
@@ -51,9 +64,15 @@ func (m *Metrics) observe(rpc, variant string, status int, elapsed time.Duration
 	m.handled.WithLabelValues(rpc, variant, code).Inc()
 }
 
+func (m *Metrics) observeOutage(rpc, requestID string, source apierror.DependencySource) {
+	m.outages.WithLabelValues(rpc, string(source)).Inc()
+	slog.Warn("Iori HTTP dependency unavailable", "rpc", rpc, "request_id", requestID, "dependency", string(source))
+}
+
 type responseStatus struct {
 	http.ResponseWriter
-	code int
+	code       int
+	dependency apierror.DependencySource
 }
 
 func (w *responseStatus) WriteHeader(code int) {
