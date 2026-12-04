@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+# Copyright (c) PRO-Robotech
+# SPDX-License-Identifier: Apache-2.0
+
+"""Prepare or verify the signed evidence for an Iori component bundle."""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+COSIGN_SHA256 = "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6"
+HEX_SHA = r"[a-f0-9]{40}"
+STATEMENT_TYPE = "https://in-toto.io/Statement/v1"
+PROVENANCE_TYPE = "https://slsa.dev/provenance/v1"
+DSSE_TYPE = "application/vnd.in-toto+json"
+BUNDLE_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
+COMPONENTS = ("iori", "iori-migrate", "iori-portal", "iori-registry-owner")
+POLICY_FIELDS = {
+    "version", "sourceUri", "builderId", "buildType", "externalParameters",
+    "buildKeyFile", "releaseKeyFile", "signatureLog",
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, "duplicate JSON member")
+        result[key] = value
+    return result
+
+
+def invalid_number(_value):
+    raise ValueError("invalid JSON number")
+
+
+def decode(raw):
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=invalid_number)
+
+
+def encode(document):
+    return (json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False) + "\n").encode()
+
+
+def read_regular(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), "expected a regular file")
+        raw = stream.read(limit + 1)
+    require(0 < len(raw) <= limit, "invalid evidence file size")
+    return raw
+
+
+def checked_output(arguments, reason, *, input_data=None):
+    try:
+        result = subprocess.run(arguments, input=input_data, capture_output=True, timeout=35, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(reason) from exc
+    require(result.returncode == 0, reason)
+    return result.stdout
+
+
+def load_policy(path, stage):
+    policy = decode(read_regular(path, 64 << 10))
+    require(isinstance(policy, dict) and (set(policy) - {"trustedRootFile"}) == POLICY_FIELDS,
+            "invalid release policy fields")
+    require(type(policy["version"]) is int and policy["version"] == 1
+            and isinstance(policy["externalParameters"], dict), "invalid release policy version or parameters")
+    for field in ("sourceUri", "builderId", "buildType", "buildKeyFile", "releaseKeyFile"):
+        value = policy[field]
+        require(isinstance(value, str) and value.strip() == value and value and len(value) <= 4096,
+                "invalid release policy value")
+
+    def material(field, limit):
+        path = Path(policy[field])
+        require(path.is_absolute(), "trust material paths must be absolute")
+        return read_regular(path, limit)
+
+    keys = {}
+    for key in ("build", "release"):
+        public_key = material(key + "KeyFile", 64 << 10)
+        spki = checked_output(["openssl", "pkey", "-pubin", "-outform", "DER"],
+                              "invalid release trust key", input_data=public_key)
+        keys[key] = (stage / (key + ".pub"), spki)
+        # Use the same canonical key for comparison and verification.
+        pem = checked_output(["openssl", "pkey", "-pubin", "-inform", "DER"],
+                             "could not encode release trust key", input_data=spki)
+        keys[key][0].write_bytes(pem)
+    require(keys["build"][1] != keys["release"][1], "build and release trust keys must be distinct")
+
+    match policy["signatureLog"]:
+        case "required":
+            require(isinstance(policy.get("trustedRootFile"), str), "signature log requires pinned Sigstore roots")
+            root = stage / "trusted-root.json"
+            root.write_bytes(material("trustedRootFile", 2 << 20))
+            flags = ["--trusted-root", str(root)]
+        case "private":
+            require("trustedRootFile" not in policy, "private key-only policy does not accept log roots")
+            flags = ["--insecure-ignore-tlog=true"]
+        case _:
+            raise ValueError("unknown signature log policy")
+    return policy, keys["build"][0], keys["release"][0], flags
+
+
+def verify_sbom(raw, name, digest):
+    data = decode(raw)
+    require(data["spdxVersion"] == "SPDX-2.3" and data["SPDXID"] == "SPDXRef-DOCUMENT"
+            and data["dataLicense"] == "CC0-1.0", f"unexpected SPDX version or document identity: {name}")
+    packages = data["packages"]
+    identifiers = [package["SPDXID"] for package in packages]
+    described = data["documentDescribes"]
+    require(isinstance(described, list) and len(described) == 1 and len(identifiers) == len(set(identifiers)),
+            f"ambiguous SPDX subject: {name}")
+    relationships = {item["relatedSpdxElement"] for item in data["relationships"]
+                     if item["spdxElementId"] == "SPDXRef-DOCUMENT" and item["relationshipType"] == "DESCRIBES"}
+    require(relationships == set(described), f"conflicting SPDX subject relationship: {name}")
+    subject = next((package for package in packages if package["SPDXID"] == described[0]), {})
+    checksum = [entry["checksumValue"] for entry in subject.get("checksums", []) if entry["algorithm"] == "SHA256"]
+    require(subject.get("name") == name and checksum == [digest], f"SPDX subject digest mismatch: {name}")
+
+
+def bundle_content(raw, name, kind):
+    bundle = decode(raw)
+    require(set(bundle) == {"mediaType", "verificationMaterial", kind} and bundle["mediaType"] == BUNDLE_TYPE,
+            f"unexpected Sigstore bundle format: {name}")
+    material = bundle["verificationMaterial"]
+    require(isinstance(material.get("publicKey"), dict)
+            and set(material) <= {"publicKey", "tlogEntries", "timestampVerificationData"},
+            f"Sigstore bundle must use key-based verification: {name}")
+    return bundle[kind]
+
+
+def verify_statement(envelope, name, digest, revision, policy):
+    require(envelope["payloadType"] == DSSE_TYPE and len(envelope["signatures"]) == 1,
+            f"unexpected provenance envelope: {name}")
+    statement = decode(base64.b64decode(envelope["payload"], validate=True))
+    require(statement["_type"] == STATEMENT_TYPE and statement["predicateType"] == PROVENANCE_TYPE
+            and statement["subject"] == [{"name": name, "digest": {"sha256": digest}}],
+            f"provenance subject mismatch: {name}")
+    definition = statement["predicate"]["buildDefinition"]
+    builder = statement["predicate"]["runDetails"]["builder"]["id"]
+    require(builder == policy["builderId"] and definition["buildType"] == policy["buildType"]
+            and encode(definition["externalParameters"]) == encode(policy["externalParameters"]),
+            f"provenance builder or parameters mismatch: {name}")
+    source = [dependency for dependency in definition["resolvedDependencies"] if dependency["uri"] == policy["sourceUri"]]
+    require(len(source) == 1 and source[0]["digest"].get("gitCommit") == revision,
+            f"provenance source revision mismatch: {name}")
+
+
+def prepare_index(args, policy, build_key, cosign_flags, stage):
+    verifier = Path(__file__).with_name("verify-release-components.py")
+    checked_output([sys.executable, "-I", str(verifier), str(args.bundle), "--revision", args.revision],
+                   "component bundle verification failed")
+    release_raw = read_regular(args.bundle / "release.json", 1 << 20)
+    release = decode(release_raw)
+    require(release["version"] == 2 and set(release["components"]) == set(COMPONENTS),
+            "signed evidence requires the version 2 component inventory")
+    checksums = read_regular(args.bundle / "SHA256SUMS", 1 << 20)
+    index = {
+        "version": 1, "sourceRevision": args.revision, "releaseSha256": hashlib.sha256(release_raw).hexdigest(),
+        "checksumsSha256": hashlib.sha256(checksums).hexdigest(), "components": {},
+    }
+    for name in COMPONENTS:
+        component = release["components"][name]
+        subject = component["sha256"] if name == "iori" else component["digest"].removeprefix("sha256:")
+        raw_sbom = read_regular(args.evidence / "sbom" / (name + ".spdx.json"), 8 << 20)
+        raw_bundle = read_regular(args.evidence / "provenance" / (name + ".sigstore.json"), 2 << 20)
+        envelope = bundle_content(raw_bundle, name, "dsseEnvelope")
+        saved_bundle = stage / (name + ".sigstore.json")
+        saved_bundle.write_bytes(raw_bundle)
+        checked_output([
+            str(args.cosign), "verify-blob-attestation", "--key", str(build_key),
+            "--bundle", str(saved_bundle), "--type", PROVENANCE_TYPE,
+            "--digest", subject, "--digestAlg", "sha256", "--check-claims=true", *cosign_flags,
+        ], f"provenance signature or artifact digest rejected: {name}")
+        verify_statement(envelope, name, subject, args.revision, policy)
+        verify_sbom(raw_sbom, name, subject)
+        index["components"][name] = {
+            "sha256": subject, "sbomSha256": hashlib.sha256(raw_sbom).hexdigest(),
+            "provenanceSha256": hashlib.sha256(raw_bundle).hexdigest(),
+        }
+    return index
+
+
+def run(args):
+    require(re.fullmatch(HEX_SHA, args.revision), "expected a full Git commit SHA")
+    args.cosign = args.cosign.resolve(strict=True)
+    require(args.cosign.is_file(), "Cosign must be a regular file")
+    require(not args.evidence.resolve().is_relative_to(args.bundle.resolve()), "evidence must be outside the component bundle")
+    for directory in (args.evidence, args.evidence / "sbom", args.evidence / "provenance"):
+        require(directory.is_dir() and not directory.is_symlink(), "invalid evidence directory")
+    destination = args.evidence / "release-evidence.json"
+    with tempfile.TemporaryDirectory(prefix="iori-evidence-") as tmp:
+        stage = Path(tmp)
+        cosign = stage / "cosign"
+        shutil.copyfile(args.cosign, cosign)
+        with cosign.open("rb") as tool:
+            require(hashlib.file_digest(tool, "sha256").hexdigest() == COSIGN_SHA256, "untrusted Cosign binary")
+        cosign.chmod(0o500)
+        args.cosign = cosign
+        policy, build_key, release_key, flags = load_policy(args.policy, stage)
+        index = prepare_index(args, policy, build_key, flags, stage)
+        index_file = stage / "release-evidence.json"
+        if args.operation == "prepare":
+            with tempfile.NamedTemporaryFile(prefix=".iori-index-", dir=args.evidence) as output:
+                output.write(encode(index))
+                output.flush()
+                os.link(output.name, destination)
+            print(destination)
+            return
+
+        raw_index = read_regular(destination, 64 << 10)
+        require(encode(decode(raw_index)) == encode(index), "signed release index differs from verified evidence")
+        index_file.write_bytes(raw_index)
+        signature = stage / "release.sigstore.json"
+        raw_signature = read_regular(args.evidence / "release.sigstore.json", 2 << 20)
+        bundle_content(raw_signature, "release index", "messageSignature")
+        signature.write_bytes(raw_signature)
+        checked_output([
+            str(args.cosign), "verify-blob", "--key", str(release_key), "--bundle", str(signature),
+            *flags, str(index_file),
+        ], "release index signature rejected")
+    print(f"Verified signed evidence for Iori {args.revision}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("prepare", "verify"))
+    parser.add_argument("bundle", type=Path)
+    parser.add_argument("evidence", type=Path)
+    parser.add_argument("--revision", required=True)
+    parser.add_argument("--cosign", type=Path, required=True)
+    parser.add_argument("--policy", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        run(args)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
+        parser.exit(1, f"release evidence rejected: {error}\n")
+
+
+if __name__ == "__main__":
+    main()
