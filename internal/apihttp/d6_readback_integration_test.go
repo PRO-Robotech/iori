@@ -4,7 +4,6 @@
 package apihttp_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -159,11 +158,16 @@ func TestD6OwnerReadBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publisherServer, publisherRoots, publisherCert := serveD6MTLSOwner(t, "spiffe://fixture.iori/owners/workload-snapshots", publisherURI,
+	const publisherPeer = "spiffe://fixture.iori/owners/workload-snapshots"
+	publisherServer, publisherRoots, publisherCert := serveD6MTLSOwner(t, publisherPeer, publisherURI,
 		standardPublisher.ServeHTTP)
-	publicationTransport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: publisherRoots, Certificates: []tls.Certificate{publisherCert}}}
-	t.Cleanup(publicationTransport.CloseIdleConnections)
-	publicationClient := &http.Client{Transport: publicationTransport, Timeout: 3 * time.Second}
+	publicationClient, err := effectreadback.NewWorkloadPublishClient(effectreadback.WorkloadPublishClientConfig{
+		InstallationID: fenceAudience, Origin: publisherServer.URL, PeerURI: publisherPeer,
+		RootCAs: publisherRoots, ClientCertificate: publisherCert, Timeout: 3 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	const ownerPeer = "spiffe://fixture.iori/owners/workloads"
 	owner, ownerRoots, ownerCert := serveD6MTLSOwner(t, ownerPeer, readerURI,
 		func(w http.ResponseWriter, req *http.Request) {
@@ -291,8 +295,8 @@ func TestD6OwnerReadBack(t *testing.T) {
 	checkBarrierFailure(t, err, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
 	assertStored(0)
 	assertStatus("waiting_first_report", "wait")
-	publishD6Snapshot(t, publicationClient, publisherServer.URL, expectedPlacement.Load(), facts, http.StatusNoContent)
-	publishD6Snapshot(t, publicationClient, publisherServer.URL, expectedPlacement.Load(), facts, http.StatusNoContent)
+	publishD6Snapshot(t, publicationClient, expectedPlacement.Load(), facts)
+	publishD6Snapshot(t, publicationClient, expectedPlacement.Load(), facts)
 	beforePlacement, beforeOwner := placementCalls.Load(), ownerCalls.Load()
 	accepted, err := submit()
 	receipt := new(ioriv1.StatusReceipt)
@@ -357,35 +361,21 @@ func d6SnapshotDatabase(t *testing.T, socket string) *workloadreadback.PostgresS
 	return store
 }
 
-func publishD6Snapshot(t *testing.T, client *http.Client, origin string, placement *d6Placement, facts *statusOwnerSnapshot, wantStatus int) {
+func publishD6Snapshot(t *testing.T, client *effectreadback.WorkloadPublishClient, placement *d6Placement, facts *statusOwnerSnapshot) {
 	t.Helper()
-	scope := placement.scope
-	address := scope.Address
-	payload, err := json.Marshal(map[string]any{
-		"version": 1, "target": placement.target, "componentId": placement.component, "instanceIds": []string{facts.instance.InstanceID},
-		"scope": map[string]any{
-			"installationId": fenceAudience, "assignmentGeneration": strconv.FormatInt(scope.AssignmentGeneration, 10),
-			"specRevision": strconv.FormatInt(scope.SpecRevision, 10), "protectedTargetsDigest": scope.ProtectedTargetsDigest,
-			"address": map[string]string{"accountId": address.AccountID, "projectId": address.ProjectID, "applicationId": address.ApplicationID, "environmentId": address.EnvironmentID},
+	payload, err := json.Marshal(d6InstancesPayload(facts.instance))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.PublishWorkloadSnapshot(t.Context(), effectreadback.WorkloadSnapshot{
+		WorkloadSelection: effectreadback.WorkloadSelection{
+			InstallationID: fenceAudience, Scope: placement.scope, TargetID: placement.target.TargetID,
+			ComponentID: placement.component, InstanceIDs: []string{facts.instance.InstanceID},
 		},
-		"snapshotId": "d6-workload-snapshot", "measuredAt": facts.observed.Format(d6WireTime), "validFrom": facts.observed.Add(-time.Second).Format(d6WireTime),
-		"validThrough": facts.observed.Format(d6WireTime), "data": d6InstancesPayload(facts.instance),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, origin+"/v1/workload-snapshots", bytes.NewReader(payload))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	response, err := client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != wantStatus {
-		t.Fatalf("workload snapshot publication status = %d, want %d", response.StatusCode, wantStatus)
+		SnapshotID: "d6-workload-snapshot", MeasuredAt: facts.observed, ValidFrom: facts.observed.Add(-time.Second),
+		ValidThrough: facts.observed, Data: payload,
+	}); err != nil {
+		t.Fatalf("workload snapshot publication: %v", err)
 	}
 }
 
