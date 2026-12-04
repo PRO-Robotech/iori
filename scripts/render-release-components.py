@@ -21,6 +21,7 @@ RELEASE_IMAGES = {
     2: {"iori-portal", "iori-migrate", "iori-registry-owner"},
     3: {"iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner"},
     4: {"iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner"},
+    5: {"iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback"},
 }
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"
@@ -28,6 +29,7 @@ MIGRATION_MOUNT = "/var/run/iori/migrate"
 REGISTRY_OWNER_MOUNT = "/var/run/iori/registry-owner"
 WAL_OWNER_MOUNT = "/var/run/iori/wal-owner"
 VAULT_ROLE_OWNER_MOUNT = "/var/run/iori/vault-role-owner"
+WORKLOAD_READBACK_MOUNT = "/var/run/iori/workload-readback"
 
 
 def checked_name(value, pattern, maximum, description):
@@ -44,8 +46,8 @@ def secret_name(value):
     return checked_name(value, DNS_SUBDOMAIN, 253, "a DNS subdomain for the Secret name")
 
 
-def service_name(value):
-    return checked_name(value, rf"(?=[a-z]){DNS_LABEL}", 63, "a DNS label beginning with a letter")
+def service_name(value, maximum=63):
+    return checked_name(value, rf"(?=[a-z]){DNS_LABEL}", maximum, "a DNS label beginning with a letter")
 
 
 def attempt_name(value):
@@ -152,17 +154,18 @@ def pod_spec(args, component, digest, mount, command_args, secret_keys=()):
     return pod
 
 
-def https_service(args, revision, digest):
+def https_service(args, revision, digest, *, ports=(("https", 8443, 443),)):
     labels = {"app.kubernetes.io/name": args.component, "app.kubernetes.io/instance": args.name}
     metadata = {"name": args.name, "namespace": args.namespace, "labels": labels}
     # The configuration can refer to additional files within the Secret.
     pod = pod_spec(
         args, args.component, digest, args.mount, ["--config", f"{args.mount}/{args.config_file}"],
     )
+    primary_port = ports[0][0]
     pod["containers"][0].update({
-        "ports": [{"name": "https", "containerPort": 8443, "protocol": "TCP"}],
-        "readinessProbe": {"tcpSocket": {"port": "https"}, "periodSeconds": 5},
-        "livenessProbe": {"tcpSocket": {"port": "https"}, "periodSeconds": 10},
+        "ports": [{"name": name, "containerPort": container_port, "protocol": "TCP"} for name, container_port, _ in ports],
+        "readinessProbe": {"tcpSocket": {"port": primary_port}, "periodSeconds": 5},
+        "livenessProbe": {"tcpSocket": {"port": primary_port}, "periodSeconds": 10},
     })
     deployment = {
         "apiVersion": "apps/v1",
@@ -178,17 +181,21 @@ def https_service(args, revision, digest):
             },
         },
     }
-    service = {
+    services = [{
         "apiVersion": "v1",
         "kind": "Service",
-        "metadata": metadata,
+        "metadata": metadata if name == primary_port else {**metadata, "name": f"{args.name}-{name}"},
         "spec": {
             "type": args.service_type,
             "selector": labels,
-            "ports": [{"name": "https", "port": 443, "targetPort": "https", "protocol": "TCP"}],
+            "ports": [{"name": name, "port": service_port, "targetPort": name, "protocol": "TCP"}],
         },
-    }
-    return {"apiVersion": "v1", "kind": "List", "items": [deployment, service]}
+    } for name, _, service_port in ports]
+    return {"apiVersion": "v1", "kind": "List", "items": [deployment, *services]}
+
+
+def workload_readback(args, revision, digest):
+    return https_service(args, revision, digest, ports=(("reader", 8443, 8443), ("publisher", 9443, 9443)))
 
 
 def wal_owner(args, revision, digest):
@@ -265,6 +272,10 @@ def main():
     vault_parser = subparsers.add_parser("vault-role-owner", help="render the private Vault role proof owner")
     vault_parser.add_argument("--name", type=service_name, default="iori-vault-role-owner")
     vault_parser.set_defaults(service_type="ClusterIP", mount=VAULT_ROLE_OWNER_MOUNT, config_file="vault-role-owner.json")
+    workload_parser = subparsers.add_parser("workload-readback", help="render the private workload reader and snapshot publisher")
+    workload_parser.add_argument("--name", type=lambda value: service_name(value, 63 - len("-publisher")),
+                                 default="iori-workload-readback", help="reader Service and Deployment name, up to 53 characters")
+    workload_parser.set_defaults(service_type="ClusterIP", mount=WORKLOAD_READBACK_MOUNT, config_file="config.json")
     migrate_parser = subparsers.add_parser("migrate", help="render the database migration Job")
     migrate_parser.add_argument("--attempt", type=attempt_name, help="name a separate Job for this migration attempt")
     for subparser, component, render in (
@@ -272,6 +283,7 @@ def main():
         (registry_parser, "iori-registry-owner", https_service),
         (wal_parser, "iori-wal-owner", wal_owner),
         (vault_parser, "iori-vault-role-owner", https_service),
+        (workload_parser, "iori-workload-readback", workload_readback),
         (migrate_parser, "iori-migrate", migrate),
     ):
         subparser.add_argument("--release", type=Path, required=True)

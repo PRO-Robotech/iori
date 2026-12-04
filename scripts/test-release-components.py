@@ -14,12 +14,16 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 SCRIPTS = Path(__file__).resolve().parent
 REVISION = "a" * 40
 OWNER = "iori-vault-role-owner"
-COMPONENTS = ("iori", "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", OWNER)
+WORKLOAD = "iori-workload-readback"
+WORKLOAD_CONTRACT = "contracts/workload-readback.sql"
+V4_COMPONENTS = ("iori", "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", OWNER)
+COMPONENTS = (*V4_COMPONENTS, WORKLOAD)
 
 
 class ReleaseComponentsTest(unittest.TestCase):
@@ -48,7 +52,7 @@ class ReleaseComponentsTest(unittest.TestCase):
 
     def render(self, operation="vault-role-owner", *options):
         return self.run_script("render-release-components.py", operation, "--release", self.release,
-                               "--namespace", "platform", "--image-repository", f"registry.example/{OWNER}", *options)
+                               "--namespace", "platform", "--image-repository", f"registry.example/iori-{operation}", *options)
 
     def verify(self):
         return self.run_script("verify-release-components.py", self.bundle, "--revision", REVISION)
@@ -74,14 +78,85 @@ class ReleaseComponentsTest(unittest.TestCase):
             contract = self.metadata["contracts"].pop(name)
             (self.bundle / contract["path"]).unlink()
 
-    def test_v4_includes_verified_vault_role_owner(self):
-        self.assertEqual(self.metadata["version"], 4)
+    def downgrade_to_v4(self):
+        self.remove_component(WORKLOAD)
+        del self.metadata["contracts"]["workloadReadback"]
+        (self.bundle / WORKLOAD_CONTRACT).unlink()
+        self.metadata["version"] = 4
+        self.update_bundle()
+
+    def test_v5_includes_verified_workload_reader_and_database_contract(self):
+        self.assertEqual(self.metadata["version"], 5)
         self.assertEqual(set(self.metadata["components"]), set(COMPONENTS))
+        data = (self.bundle / WORKLOAD_CONTRACT).read_bytes()
+        source = SCRIPTS.parent / "deploy/postgresql/20261204090000_workload_readback.sql"
+        self.assertEqual(data, source.read_bytes())
+        self.assertEqual(self.metadata["contracts"]["workloadReadback"], {
+            "path": WORKLOAD_CONTRACT, "sha256": hashlib.sha256(data).hexdigest(),
+        })
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{WORKLOAD} {self.metadata['components'][WORKLOAD]['digest']}", result.stdout)
+
+    def test_v5_requires_exact_workload_reader_inventory(self):
+        self.remove_component(WORKLOAD)
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected release components", result.stderr)
+        self.assertEqual(self.render("workload-readback").returncode, 1)
+
+    def test_v5_rejects_invalid_database_contract_metadata(self):
+        contracts = self.metadata["contracts"]
+        exact = contracts["workloadReadback"]
+        for entry in (None, {**exact, "path": "contracts/other.sql"}, {**exact, "sha256": "b" * 64},
+                      {**exact, "unrecognized": True}):
+            with self.subTest(entry=entry):
+                if entry is None:
+                    del contracts["workloadReadback"]
+                else:
+                    contracts["workloadReadback"] = entry
+                self.update_bundle()
+                result = self.verify()
+                self.assertEqual(result.returncode, 1)
+                self.assertRegex(result.stderr, "unexpected release contract|release evidence does not match bundle")
+
+    def test_v5_rejects_unlisted_contract_and_changed_database_contract_contents(self):
+        unexpected = self.bundle / "contracts/unlisted.sql"
+        unexpected.write_text("unlisted\n", encoding="ascii")
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected release contract inventory", result.stderr)
+        unexpected.unlink()
+        with (self.bundle / WORKLOAD_CONTRACT).open("ab") as contract:
+            contract.write(b"-- changed after release evidence was generated\n")
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("release evidence does not match bundle", result.stderr)
+
+    def test_v4_includes_verified_vault_role_owner(self):
+        self.downgrade_to_v4()
+        self.assertEqual(self.metadata["version"], 4)
+        self.assertEqual(set(self.metadata["components"]), set(V4_COMPONENTS))
         result = self.verify()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"{OWNER} {self.metadata['components'][OWNER]['digest']}", result.stdout)
+        result = self.render("workload-readback")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{WORKLOAD} is absent from component release metadata version 4", result.stderr)
+
+    def test_v4_rejects_v5_database_contract(self):
+        self.remove_component(WORKLOAD)
+        self.metadata["version"] = 4
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected release contract inventory", result.stderr)
 
     def test_v4_rejects_absent_owner(self):
+        self.downgrade_to_v4()
         self.remove_component(OWNER)
         self.update_bundle()
         result = self.verify()
@@ -90,6 +165,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(self.render().returncode, 1)
 
     def test_v4_requires_both_kaname_contracts(self):
+        self.downgrade_to_v4()
         self.remove_kaname_contracts()
         self.update_bundle()
         result = self.verify()
@@ -98,6 +174,7 @@ class ReleaseComponentsTest(unittest.TestCase):
 
     def test_v1_to_v3_keep_their_component_inventories(self):
         # Early v3 packages and their predecessors did not contain the Kaname contracts.
+        self.downgrade_to_v4()
         self.remove_kaname_contracts()
         for version, absent in ((3, OWNER), (2, "iori-wal-owner"), (1, "iori-registry-owner")):
             with self.subTest(version=version):
@@ -136,7 +213,46 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(container["volumeMounts"], [{"name": "material", "mountPath": mount, "readOnly": True}])
         self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
 
-    def test_v4_signed_evidence_requires_owner_sbom_and_provenance(self):
+    def test_workload_reader_renders_two_private_services_and_protected_material(self):
+        result = self.render("workload-readback")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deployment, reader, publisher = json.loads(result.stdout)["items"]
+        self.assertEqual((deployment["kind"], reader["kind"], publisher["kind"]), ("Deployment", "Service", "Service"))
+        self.assertEqual(deployment["metadata"]["name"], WORKLOAD)
+        for service, name, port_name, port in ((reader, WORKLOAD, "reader", 8443),
+                                                (publisher, f"{WORKLOAD}-publisher", "publisher", 9443)):
+            self.assertEqual(service["metadata"]["name"], name)
+            self.assertEqual(service["spec"]["type"], "ClusterIP")
+            self.assertEqual(service["spec"]["selector"], deployment["spec"]["selector"]["matchLabels"])
+            self.assertEqual(service["spec"]["ports"], [{"name": port_name, "port": port, "targetPort": port_name, "protocol": "TCP"}])
+        pod = deployment["spec"]["template"]["spec"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertTrue(pod["securityContext"]["runAsNonRoot"])
+        self.assertEqual(pod["securityContext"]["fsGroup"], 65532)
+        self.assertEqual(pod["volumes"], [{"name": "material", "secret": {
+            "secretName": f"{WORKLOAD}-material", "defaultMode": 0o440,
+        }}])
+        container, = pod["containers"]
+        digest = self.metadata["components"][WORKLOAD]["digest"]
+        self.assertEqual(container["image"], f"registry.example/{WORKLOAD}@{digest}")
+        self.assertEqual(container["ports"], [{"name": "reader", "containerPort": 8443, "protocol": "TCP"},
+                                              {"name": "publisher", "containerPort": 9443, "protocol": "TCP"}])
+        mount = "/var/run/iori/workload-readback"
+        self.assertEqual(container["args"], ["--config", f"{mount}/config.json"])
+        self.assertEqual(container["volumeMounts"], [{"name": "material", "mountPath": mount, "readOnly": True}])
+        self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
+
+    def test_workload_reader_names_have_space_for_publisher_service(self):
+        result = self.render("workload-readback", "--name", "a" * 53, "--secret", "owner-tls")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deployment, reader, publisher = json.loads(result.stdout)["items"]
+        self.assertEqual(reader["metadata"]["name"], "a" * 53)
+        self.assertEqual(publisher["metadata"]["name"], "a" * 53 + "-publisher")
+        pod = deployment["spec"]["template"]["spec"]
+        self.assertEqual(pod["volumes"][0]["secret"]["secretName"], "owner-tls")
+        self.assertEqual(self.render("workload-readback", "--name", "a" * 54).returncode, 2)
+
+    def assert_signed_evidence_requires_component(self, components):
         prepare_index = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["prepare_index"]
         evidence = self.root / "release-evidence"
         (evidence / "sbom").mkdir(parents=True)
@@ -144,11 +260,35 @@ class ReleaseComponentsTest(unittest.TestCase):
         args = argparse.Namespace(bundle=self.bundle, evidence=evidence, revision=REVISION)
         for directory, suffix in (("sbom", ".spdx.json"), ("provenance", ".sigstore.json")):
             with self.subTest(directory=directory):
-                for name in COMPONENTS[:-1]:
+                for name in components[:-1]:
                     (evidence / directory / (name + suffix)).touch()
                 with self.assertRaisesRegex(ValueError, f"unexpected {directory} inventory"):
                     prepare_index(args, None, None, [], self.root)
-                (evidence / directory / (OWNER + suffix)).touch()
+                (evidence / directory / (components[-1] + suffix)).touch()
+
+    def test_v4_signed_evidence_requires_owner_sbom_and_provenance(self):
+        self.downgrade_to_v4()
+        self.assert_signed_evidence_requires_component(V4_COMPONENTS)
+
+    def test_v5_signed_evidence_requires_workload_reader_sbom_and_provenance(self):
+        self.assert_signed_evidence_requires_component(COMPONENTS)
+
+    def test_v5_sbom_build_scans_every_component(self):
+        build = runpy.run_path(str(SCRIPTS / "build-release-sbom.py"))["build"]
+        output = self.root / "sbom-output"
+        scanned = []
+
+        def generate(_scanner, _config, _environment, _bundle, name, entry, revision, go_version, _timestamp):
+            self.assertEqual(entry, self.metadata["components"][name])
+            self.assertEqual(revision, REVISION)
+            self.assertEqual(go_version, "go1.26.8")
+            scanned.append(name)
+            return json.dumps({"fixture": name})
+
+        with patch.dict(build.__globals__, {"install_scanner": lambda *_: (None, None, None), "generate": generate}):
+            self.assertEqual(build(self.bundle, REVISION, None, output), output)
+        self.assertEqual(scanned, sorted(COMPONENTS))
+        self.assertEqual({path.name for path in output.iterdir()}, {f"{name}.spdx.json" for name in COMPONENTS})
 
 
 if __name__ == "__main__":

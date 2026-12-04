@@ -66,7 +66,7 @@ type instanceData struct {
 	AppliedFingerprint  string        `json:"appliedFingerprint"`
 	LaunchPlanDigest    string        `json:"launchPlanDigest"`
 	Bindings            []bindingData `json:"bindings"`
-	ProfileID           *string       `json:"profileId"`
+	ProfileID           *string       `json:"profileId,omitempty"`
 }
 
 type platformData struct {
@@ -83,14 +83,23 @@ type bindingData struct {
 }
 
 func decodeInstances(raw json.RawMessage, item statusevidence.ReadItem, out *statusevidence.ReadEvidence) error {
+	_, instances, err := validateInstances(raw, item)
+	if err != nil {
+		return err
+	}
+	out.Instances = instances
+	return nil
+}
+
+func validateInstances(raw json.RawMessage, item statusevidence.ReadItem) (instancesData, []statusevidence.Instance, error) {
 	var data instancesData
 	if err := decodeObject(raw, &data); err != nil {
-		return err
+		return instancesData{}, nil, err
 	}
 	if !componentIDPattern.MatchString(item.ComponentID) || !validProviderStrings(data.ResourceVersion) ||
 		!referencePattern.MatchString(data.ClusterID) || !referencePattern.MatchString(data.NamespaceUID) ||
 		data.Instances == nil || len(data.Instances) != len(item.InstanceIDs) || len(data.Instances) > maxPayloadInstances {
-		return errors.New("invalid instances readback metadata or count")
+		return instancesData{}, nil, errors.New("invalid instances readback metadata or count")
 	}
 	requested := make(map[string]bool, len(item.InstanceIDs))
 	for _, id := range item.InstanceIDs {
@@ -99,18 +108,17 @@ func decodeInstances(raw json.RawMessage, item statusevidence.ReadItem, out *sta
 	instances := make([]statusevidence.Instance, 0, len(data.Instances))
 	for _, entry := range data.Instances {
 		if !requested[entry.InstanceID] {
-			return errors.New("unexpected or duplicate instance in readback")
+			return instancesData{}, nil, errors.New("unexpected or duplicate instance in readback")
 		}
 		delete(requested, entry.InstanceID)
 		backend := statusevidence.Backend{ClusterID: data.ClusterID, NamespaceUID: data.NamespaceUID, PodUID: entry.PodUID}
 		instance, err := entry.evidence(backend)
 		if err != nil {
-			return err
+			return instancesData{}, nil, err
 		}
 		instances = append(instances, instance)
 	}
-	out.Instances = instances
-	return nil
+	return data, instances, nil
 }
 
 func (d instanceData) evidence(backend statusevidence.Backend) (statusevidence.Instance, error) {

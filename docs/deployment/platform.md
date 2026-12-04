@@ -108,7 +108,7 @@ GOWORK=off go test -race -mod=readonly -count=1 ./internal/apiconfig ./internal/
 
 ### Собрать и проверить пакет компонентов
 
-На Linux с Go `1.26.8` возьмите полный SHA исходной ревизии из записи сборки и откройте checkout этой ревизии. Нужны Git, Bash, GNU coreutils, tar и Python 3.11 или новее, а также доступ к тем же закреплённым зависимостям, что и при сборке контракта. Сборщик берёт файлы из Git-объекта и выдаёт Linux amd64 CLI и OCI layout для `iori-migrate`, `iori-portal`, `iori-registry-owner`, `iori-wal-owner` и `iori-vault-role-owner`. Укажите ещё не существующий каталог назначения. [Сборка контракта](#1-собрать-и-проверить-контракт-локально)
+На Linux с Go `1.26.8` возьмите полный SHA исходной ревизии из записи сборки и откройте checkout этой ревизии. Нужны Git, Bash, GNU coreutils, tar и Python 3.11 или новее, а также доступ к тем же закреплённым зависимостям, что и при сборке контракта. Сборщик берёт файлы из Git-объекта и выдаёт Linux amd64 CLI и OCI layout для `iori-migrate`, `iori-portal`, `iori-registry-owner`, `iori-wal-owner`, `iori-vault-role-owner` и `iori-workload-readback`. Укажите ещё не существующий каталог назначения. [Сборка контракта](#1-собрать-и-проверить-контракт-локально)
 
 ```bash
 ./scripts/build-release-components.sh "$IORI_REVISION" "$IORI_BUNDLE"
@@ -117,11 +117,11 @@ python3 scripts/verify-release-components.py "$IORI_BUNDLE" --revision "$IORI_RE
 
 В `release.json` записаны ревизия, digest образов, SHA-256 CLI и материалов сборки. `SHA256SUMS` охватывает файлы пакета. Перед использованием пакета с внешнего носителя сверьте подписанное происхождение из доверенного канала выпуска и исходный SHA. Проверка содержимого сверяет байты с паспортом, включая OCI-граф каждого образа. Инвентарь Go-модулей помогает собрать SBOM полного кандидата.
 
-Пакет v4 включает `contracts/kaname-installation.iam.yaml` для начальной доставки и `contracts/kaname-catalog.iam.yaml` для Plan/Apply. Проверяющий сверяет оба пути и обе контрольные суммы с подписанным паспортом. Для ранее собранного пакета без этой пары возьмите манифесты из его точной исходной редакции и проверьте их по паспорту установки. [Манифесты Kaname](../../deploy/kaname/README.md)
+Пакеты v4 и v5 включают `contracts/kaname-installation.iam.yaml` для начальной доставки и `contracts/kaname-catalog.iam.yaml` для Plan/Apply. Пакет v5 добавляет `contracts/workload-readback.sql` для отдельной базы истории workload. Проверяющий сверяет пути и контрольные суммы с паспортом. Для ранее собранного пакета без манифестов Kaname возьмите их из точной исходной редакции и проверьте по паспорту установки. [Манифесты Kaname](../../deploy/kaname/README.md)
 
 ### Проверить подписанные материалы выпуска
 
-Для пакетов форматов v2–v4 храните отдельный каталог доказательств. Сканер собирает SPDX 2.3 для CLI и каждого образа. Доверенная среда сборки выпускает SLSA Build Provenance для каждого из этих файлов. Для OCI subject — SHA-256 байтов манифеста из пакета, для CLI — SHA-256 исполняемого файла. Используйте имя компонента из `release.json` и один subject в каждом in-toto Statement v1. [SLSA Build Provenance](https://slsa.dev/spec/v1.2/build-provenance)
+Для пакетов форматов v2–v5 храните отдельный каталог доказательств. Сканер собирает SPDX 2.3 для CLI и каждого образа. Доверенная среда сборки выпускает SLSA Build Provenance для каждого из этих файлов. Для OCI subject — SHA-256 байтов манифеста из пакета, для CLI — SHA-256 исполняемого файла. Используйте имя компонента из `release.json` и один subject в каждом in-toto Statement v1. [SLSA Build Provenance](https://slsa.dev/spec/v1.2/build-provenance)
 
 Сборщик формирует `buildDefinition` и `runDetails` по фактической CI-сборке. В `resolvedDependencies` фиксируется исходный репозиторий с `digest.gitCommit`. Для Linux/amd64 используйте Syft `v1.57.2` и Cosign `v3.1.6` с проверенными контрольными суммами. Проверяющему также нужен OpenSSL для разбора открытых ключей. В `IORI_SIGNING_CONFIG` задайте утверждённый файл сервисов подписи. Для профиля `private` создайте файл без удалённых сервисов командой `"$COSIGN" signing-config create --out "$IORI_SIGNING_CONFIG"`. [Выпуск Syft](https://github.com/anchore/syft/releases/tag/v1.57.2) · [Выпуск Cosign](https://github.com/sigstore/cosign/releases/tag/v3.1.6)
 
@@ -388,6 +388,21 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-vault-role-owner --t
 ```
 
 Отсутствующую пару готовит отдельный уполномоченный провижионер. После её чтения можно повторить исходное намерение Iori с тем же ключом. Новая попытка получает отдельное свидетельство и свежий обмен Kaname. [Контракт восстановления](../product/production/kaname-adapter.md#границы-времени-и-восстановление)
+
+### Владелец истории workload D6
+
+Разверните `iori-workload-readback` с отдельной базой владельца площадки. Оператор базы создаёт группу `iori_workload_readback_runtime` с `NOLOGIN` и узкую login-роль сервиса в этой группе. Примените `contracts/workload-readback.sql` из проверенного пакета от владельца схемы. Runtime получает доступ к чтению и добавлению снимков. Для очистки оператор выполняет `SELECT iori_workload_readback.prune_expired_snapshots(1000)` от владельца схемы. Хранилище удерживает факты как минимум 128 секунд и сохраняет границу очистки. Укажите авторитетный PostgreSQL primary с `sslmode=verify-full`. После восстановления или смены primary подтверждение возобновляется после сверки полноты истории в окне чтения. [Протокол публикации](../product/production/platform-adapters.md#публикация-снимка-workload)
+
+Поместите `config.json` и защищённые файлы для путей из него в `iori-workload-readback-material`. `reader` и `publisher` имеют поля `listen` (`address`, `certificateFile`, `keyFile`, `clientCAFile`) и `callerUri`. В `reader` укажите удостоверение Iori и порт `8443`, в `publisher` — отдельное удостоверение доверенного наблюдателя и порт `9443`. В `scopes` перечислите точные объекты `{accountId,projectId,targetIds}`. Остальные поля задают `version=1`, `installationId`, `timeout`, `database.dsnFile` и `database.caFile`. Используйте абсолютные пути под `/var/run/iori/workload-readback`.
+
+```bash
+python3 scripts/render-release-components.py workload-readback --release "$IORI_BUNDLE/release.json" \
+  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_WORKLOAD_READBACK_REPOSITORY" > workload-readback-k8s.json
+kubectl apply -f workload-readback-k8s.json
+kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-readback --timeout=2m
+```
+
+Привяжите `workloads/targetId` в каталоге Iori к Service `iori-workload-readback` на `8443`. В `platform` укажите точный URI TLS владельца и клиентскую пару чтения. Service `iori-workload-readback-publisher` на `9443` принимает только наблюдателя. До приёмки площадка предъявляет независимые привязки допущенного шаблона, Kubernetes UID, фактического запуска, профиля инъекции и границ неизменности. [Договор подтверждения экземпляров](../product/production/platform-adapters.md#формат-закрытого-интерфейса)
 
 ### Портал браузерного входа
 

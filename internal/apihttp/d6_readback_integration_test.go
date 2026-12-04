@@ -4,6 +4,7 @@
 package apihttp_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -27,6 +28,7 @@ import (
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	"github.com/gowebpki/jcs"
+	"github.com/jackc/pgx/v5"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 
@@ -36,6 +38,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/workloadreadback"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -139,11 +142,38 @@ func TestD6OwnerReadBack(t *testing.T) {
 	var snapshot atomic.Pointer[statusOwnerSnapshot]
 	var ownerMode atomic.Int32
 	var ownerCalls atomic.Int64
+	snapshots := d6SnapshotDatabase(t, socket)
+	observerConfig := effectreadback.WorkloadOwnerConfig{
+		InstallationID: fenceAudience, Timeout: time.Second,
+		Scopes: []effectreadback.WorkloadOwnerScope{{AccountID: fixtureAccount, ProjectID: fixtureProject, TargetIDs: []string{targetBinding.TargetID}}},
+	}
+	const readerURI = "spiffe://fixture.iori/services/iori-readback"
+	const publisherURI = "spiffe://fixture.iori/owners/native-publisher"
+	observerConfig.CallerURI = readerURI
+	standardReadback, err := effectreadback.NewWorkloadOwner(observerConfig, snapshots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observerConfig.CallerURI = publisherURI
+	standardPublisher, err := effectreadback.NewWorkloadSnapshotPublisher(observerConfig, snapshots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisherServer, publisherRoots, publisherCert := serveD6MTLSOwner(t, "spiffe://fixture.iori/owners/workload-snapshots", publisherURI,
+		standardPublisher.ServeHTTP)
+	publicationTransport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: publisherRoots, Certificates: []tls.Certificate{publisherCert}}}
+	t.Cleanup(publicationTransport.CloseIdleConnections)
+	publicationClient := &http.Client{Transport: publicationTransport, Timeout: 3 * time.Second}
 	const ownerPeer = "spiffe://fixture.iori/owners/workloads"
-	owner, ownerRoots, ownerCert := serveD6MTLSOwner(t, ownerPeer, "spiffe://fixture.iori/services/iori-readback",
+	owner, ownerRoots, ownerCert := serveD6MTLSOwner(t, ownerPeer, readerURI,
 		func(w http.ResponseWriter, req *http.Request) {
 			ownerCalls.Add(1)
-			serveD6Workload(w, req, expectedPlacement.Load(), snapshot.Load(), ownerMode.Load())
+			mode := ownerMode.Load()
+			if mode == d6Confirmed {
+				standardReadback.ServeHTTP(w, req)
+				return
+			}
+			serveD6Workload(w, req, expectedPlacement.Load(), snapshot.Load(), mode)
 		})
 	ownerConfig := effectreadback.OwnerConfig{
 		ID: "workload-owner", Origin: owner.URL, PeerURI: ownerPeer, RootCAs: ownerRoots, ClientCertificate: ownerCert,
@@ -257,6 +287,12 @@ func TestD6OwnerReadBack(t *testing.T) {
 	}
 	placementMode.Store(d6PlacementConfirmed)
 	ownerMode.Store(d6Confirmed)
+	_, err = submit()
+	checkBarrierFailure(t, err, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+	assertStored(0)
+	assertStatus("waiting_first_report", "wait")
+	publishD6Snapshot(t, publicationClient, publisherServer.URL, expectedPlacement.Load(), facts, http.StatusNoContent)
+	publishD6Snapshot(t, publicationClient, publisherServer.URL, expectedPlacement.Load(), facts, http.StatusNoContent)
 	beforePlacement, beforeOwner := placementCalls.Load(), ownerCalls.Load()
 	accepted, err := submit()
 	receipt := new(ioriv1.StatusReceipt)
@@ -280,6 +316,76 @@ func TestD6OwnerReadBack(t *testing.T) {
 	}
 	assertStored(1)
 	assertStatus("ready", "ready")
+}
+
+func d6SnapshotDatabase(t *testing.T, socket string) *workloadreadback.PostgresStore {
+	t.Helper()
+	cluster := testPool(t, socket, "iori_dl01_admin")
+	const provisionGroup = `DO $group$ BEGIN
+		PERFORM pg_advisory_xact_lock(20261204090000);
+		IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'iori_workload_readback_runtime') THEN
+			CREATE ROLE iori_workload_readback_runtime NOLOGIN;
+		END IF;
+	END $group$`
+	mustExec(t, cluster, provisionGroup)
+	mustExec(t, cluster, `CREATE DATABASE iori_d6_observer_store_test`)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for _, cleanup := range []string{`DROP DATABASE iori_d6_observer_store_test`, `DROP ROLE IF EXISTS iori_d6_snapshot_fixture_runtime`} {
+			if _, err := cluster.Exec(ctx, cleanup); err != nil {
+				t.Errorf("cleanup workload snapshot fixture: %v", err)
+			}
+		}
+	})
+	mustExec(t, cluster, `CREATE ROLE iori_d6_snapshot_fixture_runtime LOGIN IN ROLE iori_workload_readback_runtime`)
+	admin := testPoolInDB(t, socket, "iori_dl01_admin", "iori_d6_observer_store_test")
+	schema, err := os.ReadFile("../../deploy/postgresql/20261204090000_workload_readback.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.Exec(t.Context(), string(schema), pgx.QueryExecModeSimpleProtocol); err != nil {
+		t.Fatal(err)
+	}
+	config := testPoolInDB(t, socket, "iori_d6_snapshot_fixture_runtime", "iori_d6_observer_store_test").Config()
+	store, err := workloadreadback.OpenPostgresStore(t.Context(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	return store
+}
+
+func publishD6Snapshot(t *testing.T, client *http.Client, origin string, placement *d6Placement, facts *statusOwnerSnapshot, wantStatus int) {
+	t.Helper()
+	scope := placement.scope
+	address := scope.Address
+	payload, err := json.Marshal(map[string]any{
+		"version": 1, "target": placement.target, "componentId": placement.component, "instanceIds": []string{facts.instance.InstanceID},
+		"scope": map[string]any{
+			"installationId": fenceAudience, "assignmentGeneration": strconv.FormatInt(scope.AssignmentGeneration, 10),
+			"specRevision": strconv.FormatInt(scope.SpecRevision, 10), "protectedTargetsDigest": scope.ProtectedTargetsDigest,
+			"address": map[string]string{"accountId": address.AccountID, "projectId": address.ProjectID, "applicationId": address.ApplicationID, "environmentId": address.EnvironmentID},
+		},
+		"snapshotId": "d6-workload-snapshot", "measuredAt": facts.observed.Format(d6WireTime), "validFrom": facts.observed.Add(-time.Second).Format(d6WireTime),
+		"validThrough": facts.observed.Format(d6WireTime), "data": d6InstancesPayload(facts.instance),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, origin+"/v1/workload-snapshots", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	response, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != wantStatus {
+		t.Fatalf("workload snapshot publication status = %d, want %d", response.StatusCode, wantStatus)
+	}
 }
 
 func serveD6Placement(t *testing.T, w http.ResponseWriter, req *http.Request, placement *d6Placement, mode int32) {
@@ -371,25 +477,29 @@ func serveD6Workload(w http.ResponseWriter, req *http.Request, placement *d6Plac
 		result["value"] = map[string]any{
 			"snapshotId": "d6-workload-snapshot", "measuredAt": measured.Format(d6WireTime), "readAt": measured.Format(d6WireTime),
 			"validFrom": measured.Add(-time.Second).Format(d6WireTime), "validThrough": measured.Format(d6WireTime),
-			"data": map[string]any{
-				"clusterId": instance.Backend.ClusterID, "namespaceUid": instance.Backend.NamespaceUID, "resourceVersion": "list-version",
-				"instances": []map[string]any{{
-					"instanceId": instance.InstanceID, "podUid": instance.Backend.PodUID, "podResourceVersion": "pod-version",
-					"workloadUid": "deployment-1", "nodeUid": "node-1", "containerId": "containerd://container-1",
-					"runtimeStateVersion": "runtime-version", "generation": strconv.FormatInt(instance.Generation, 10),
-					"revision": strconv.FormatInt(instance.Revision, 10), "ready": true,
-					"imageDigest": instance.ImageDigest, "runtimeImageDigest": instance.RuntimeImageDigest,
-					"platform":           map[string]string{"os": "linux", "architecture": "amd64", "variant": ""},
-					"appliedFingerprint": instance.AppliedFingerprint, "launchPlanDigest": instance.AppliedFingerprint,
-					"bindings": []any{},
-				}},
-			},
+			"data": d6InstancesPayload(instance),
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"version": packet.Version, "requestId": packet.RequestID, "scope": packet.Scope, "results": []any{result},
 	})
+}
+
+func d6InstancesPayload(instance statusevidence.Instance) map[string]any {
+	return map[string]any{
+		"clusterId": instance.Backend.ClusterID, "namespaceUid": instance.Backend.NamespaceUID, "resourceVersion": "list-version",
+		"instances": []map[string]any{{
+			"instanceId": instance.InstanceID, "podUid": instance.Backend.PodUID, "podResourceVersion": "pod-version",
+			"workloadUid": "deployment-1", "nodeUid": "node-1", "containerId": "containerd://container-1",
+			"runtimeStateVersion": "runtime-version", "generation": strconv.FormatInt(instance.Generation, 10),
+			"revision": strconv.FormatInt(instance.Revision, 10), "ready": true,
+			"imageDigest": instance.ImageDigest, "runtimeImageDigest": instance.RuntimeImageDigest,
+			"platform":           map[string]string{"os": "linux", "architecture": "amd64", "variant": ""},
+			"appliedFingerprint": instance.AppliedFingerprint, "launchPlanDigest": instance.AppliedFingerprint,
+			"bindings": []any{},
+		}},
+	}
 }
 
 func serveD6MTLSOwner(t *testing.T, ownerURI, readerURI string, handler http.HandlerFunc) (*httptest.Server, *x509.CertPool, tls.Certificate) {

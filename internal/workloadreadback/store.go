@@ -1,0 +1,231 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+// Package workloadreadback persists the independent workload owner's snapshots.
+package workloadreadback
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"math/big"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+)
+
+var (
+	ErrSnapshotConflict = errors.New("conflicting workload snapshots")
+	ErrSnapshotTooOld   = errors.New("workload snapshot expired")
+	errSnapshotStore    = errors.New("workload snapshot store unavailable")
+)
+
+// PostgresStore is the workload owner's durable interval history.
+type PostgresStore struct {
+	pool *pgxpool.Pool
+}
+
+// OpenPostgresStore admits connections to the independent workload owner's
+// primary from a restricted login. The deployment installs its schema first.
+func OpenPostgresStore(ctx context.Context, config *pgxpool.Config) (*PostgresStore, error) {
+	if config == nil {
+		return nil, errSnapshotStore
+	}
+	config = config.Copy()
+	if config.ConnConfig.RuntimeParams == nil {
+		config.ConnConfig.RuntimeParams = make(map[string]string)
+	}
+	config.ConnConfig.RuntimeParams["search_path"] = "pg_catalog, pg_temp"
+	validateConnect := config.ConnConfig.ValidateConnect
+	config.ConnConfig.ValidateConnect = func(ctx context.Context, conn *pgconn.PgConn) error {
+		if err := pgconn.ValidateConnectTargetSessionAttrsPrimary(ctx, conn); err != nil {
+			return errSnapshotStore
+		}
+		if validateConnect != nil {
+			return validateConnect(ctx, conn)
+		}
+		return nil
+	}
+	afterConnect := config.AfterConnect
+	config.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		if afterConnect != nil {
+			if err := afterConnect(ctx, conn); err != nil {
+				return err
+			}
+		}
+		return checkStoreAdmission(ctx, conn)
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		return nil, errSnapshotStore
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, errSnapshotStore
+	}
+	return &PostgresStore{pool: pool}, nil
+}
+
+func (s *PostgresStore) Close() { s.pool.Close() }
+
+func checkStoreAdmission(ctx context.Context, conn *pgx.Conn) error {
+	const query = `SELECT current_user = session_user AND login.rolcanlogin
+		AND NOT (login.rolsuper OR login.rolbypassrls OR login.rolcreaterole OR login.rolcreatedb OR login.rolreplication)
+		AND pg_catalog.pg_has_role(session_user, 'iori_workload_readback_runtime', 'USAGE')
+		AND NOT EXISTS (
+			SELECT 1 FROM pg_catalog.pg_roles AS extra
+			WHERE (extra.rolsuper OR extra.rolbypassrls OR extra.rolcreaterole OR extra.rolcreatedb OR extra.rolreplication
+				OR extra.rolname IN ('pg_database_owner', 'pg_read_all_data', 'pg_write_all_data',
+					'pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program'))
+				AND pg_catalog.pg_has_role(session_user, extra.oid, 'MEMBER')
+		)
+		AND pg_catalog.has_table_privilege(session_user, 'iori_workload_readback.snapshots', 'SELECT')
+		AND pg_catalog.has_table_privilege(session_user, 'iori_workload_readback.snapshots', 'INSERT')
+		AND NOT pg_catalog.has_table_privilege(session_user, 'iori_workload_readback.snapshots', 'UPDATE, DELETE, TRUNCATE, TRIGGER')
+		AND NOT pg_catalog.has_any_column_privilege(session_user, 'iori_workload_readback.snapshots', 'UPDATE')
+		AND NOT pg_catalog.has_table_privilege(session_user, 'iori_workload_readback.retention', 'INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER')
+		AND NOT pg_catalog.has_any_column_privilege(session_user, 'iori_workload_readback.retention', 'INSERT, UPDATE')
+		AND NOT pg_catalog.has_schema_privilege(session_user, 'iori_workload_readback', 'CREATE')
+		AND NOT EXISTS (
+			SELECT 1 FROM pg_catalog.pg_namespace AS schema
+			WHERE schema.nspname = 'iori_workload_readback' AND pg_catalog.pg_has_role(session_user, schema.nspowner, 'MEMBER')
+		)
+		AND NOT pg_catalog.has_function_privilege(session_user, 'iori_workload_readback.prune_expired_snapshots(integer)', 'EXECUTE')
+		AND pg_catalog.current_setting('fsync') = 'on'
+		AND pg_catalog.current_setting('synchronous_commit') IN ('on', 'remote_apply')
+		AND policy.minimum_ns >= $1
+	FROM pg_catalog.pg_roles AS login CROSS JOIN iori_workload_readback.retention AS policy
+	WHERE login.rolname = session_user AND policy.version = 1`
+	var allowed bool
+	if err := conn.QueryRow(ctx, query, effectreadback.MinWorkloadSnapshotRetention.Nanoseconds()).Scan(&allowed); err != nil || !allowed {
+		return errSnapshotStore
+	}
+	return nil
+}
+
+const scopePredicate = `installation_id = $1 AND account_id = $2 AND project_id = $3 AND application_id = $4
+	AND environment_id = $5 AND assignment_generation = $6 AND spec_revision = $7 AND protected_targets_digest = $8`
+
+const selectionPredicate = ` AND target_id = $9 AND component_id = $10 AND instance_key = $11 AND instance_ids = $12`
+
+func selectionArgs(selection effectreadback.WorkloadSelection) []any {
+	address := selection.Scope.Address
+	// The validated UID alphabet excludes commas. The exact array comparison
+	// still rejects a different set in the event of a digest collision.
+	key := sha256.Sum256([]byte(strings.Join(selection.InstanceIDs, ",")))
+	return []any{selection.InstallationID, address.AccountID, address.ProjectID, address.ApplicationID,
+		address.EnvironmentID, selection.Scope.AssignmentGeneration, selection.Scope.SpecRevision,
+		selection.Scope.ProtectedTargetsDigest, selection.TargetID, selection.ComponentID, key[:], selection.InstanceIDs}
+}
+
+// PutWorkloadSnapshot commits an immutable record before returning. A retry of
+// the same record succeeds, while a new meaning for its scoped ID conflicts.
+func (s *PostgresStore) PutWorkloadSnapshot(ctx context.Context, input effectreadback.WorkloadSnapshot) error {
+	snapshot, err := effectreadback.CanonicalWorkloadSnapshot(input)
+	if err != nil {
+		return err
+	}
+	args := append(selectionArgs(snapshot.WorkloadSelection), snapshot.SnapshotID, unixNanoseconds(snapshot.MeasuredAt),
+		unixNanoseconds(snapshot.ValidFrom), unixNanoseconds(snapshot.ValidThrough), snapshot.Data)
+	const insert = `INSERT INTO iori_workload_readback.snapshots (
+		installation_id, account_id, project_id, application_id, environment_id, assignment_generation, spec_revision,
+		protected_targets_digest, target_id, component_id, instance_key, instance_ids, snapshot_id,
+		measured_at_ns, valid_from_ns, valid_through_ns, data)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
+			$14::text::numeric, $15::text::numeric, $16::text::numeric, $17)
+		ON CONFLICT (installation_id, account_id, project_id, application_id, environment_id,
+			assignment_generation, spec_revision, protected_targets_digest, snapshot_id) DO NOTHING`
+	tag, err := s.pool.Exec(ctx, insert, args...)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23514" && pgErr.ConstraintName == "workload_snapshot_retained" {
+			return ErrSnapshotTooOld
+		}
+		return errSnapshotStore
+	}
+	if tag.RowsAffected() == 1 {
+		return nil
+	}
+	// A second statement sees a concurrent insertion that the unique index
+	// waited for during INSERT, even when the INSERT's own view predates it.
+	const replay = `SELECT EXISTS(SELECT 1 FROM iori_workload_readback.snapshots
+		WHERE ` + scopePredicate + selectionPredicate + ` AND snapshot_id = $13
+		AND measured_at_ns = $14::text::numeric AND valid_from_ns = $15::text::numeric
+		AND valid_through_ns = $16::text::numeric AND data = $17)`
+	var exact bool
+	if err := s.pool.QueryRow(ctx, replay, args...).Scan(&exact); err != nil {
+		return errSnapshotStore
+	}
+	if !exact {
+		return ErrSnapshotConflict
+	}
+	return nil
+}
+
+// FindWorkloadSnapshot reads one closed interval from the exact historical
+// selection. All competing records are evaluated in a single SQL snapshot.
+func (s *PostgresStore) FindWorkloadSnapshot(ctx context.Context, query effectreadback.WorkloadSnapshotQuery) (effectreadback.WorkloadSnapshot, bool, error) {
+	selection, err := effectreadback.CanonicalWorkloadSelection(query.WorkloadSelection)
+	if err != nil {
+		return effectreadback.WorkloadSnapshot{}, false, err
+	}
+	if query.ObservedAt.IsZero() || query.ObservedAt.UTC().Year() < 1 || query.ObservedAt.UTC().Year() > 9999 {
+		return effectreadback.WorkloadSnapshot{}, false, errSnapshotStore
+	}
+	const lookup = `WITH matching AS NOT MATERIALIZED (
+		SELECT snapshot_id, measured_at_ns, valid_from_ns, valid_through_ns, data
+		FROM iori_workload_readback.snapshots
+		WHERE ` + scopePredicate + selectionPredicate + `
+			AND valid_from_ns <= $13::text::numeric AND valid_through_ns >= $13::text::numeric
+			AND $13::text::numeric >= iori_workload_readback.available_since_ns()
+	), chosen AS (
+		SELECT * FROM matching ORDER BY valid_through_ns - valid_from_ns, snapshot_id LIMIT 1
+	)
+	SELECT snapshot_id, measured_at_ns::text, valid_from_ns::text, valid_through_ns::text, data,
+		EXISTS (SELECT 1 FROM matching WHERE matching.data <> chosen.data)
+	FROM chosen
+	WHERE NOT pg_catalog.pg_is_in_recovery() AND pg_catalog.current_setting('fsync') = 'on'`
+	var measured, from, through string
+	var divergent bool
+	snapshot := effectreadback.WorkloadSnapshot{WorkloadSelection: selection}
+	err = s.pool.QueryRow(ctx, lookup, append(selectionArgs(selection), unixNanoseconds(query.ObservedAt))...).Scan(
+		&snapshot.SnapshotID, &measured, &from, &through, &snapshot.Data, &divergent)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return effectreadback.WorkloadSnapshot{}, false, nil
+	case err != nil:
+		return effectreadback.WorkloadSnapshot{}, false, errSnapshotStore
+	case divergent:
+		return effectreadback.WorkloadSnapshot{}, false, ErrSnapshotConflict
+	}
+	snapshot.MeasuredAt = instantFromNanoseconds(measured)
+	snapshot.ValidFrom = instantFromNanoseconds(from)
+	snapshot.ValidThrough = instantFromNanoseconds(through)
+	canonical, err := effectreadback.CanonicalWorkloadSnapshot(snapshot)
+	if err != nil {
+		return effectreadback.WorkloadSnapshot{}, false, errSnapshotStore
+	}
+	return canonical, true, nil
+}
+
+// UnixNano spans about 584 years. The protocol's UTC calendar accepts years
+// 1–9999, so use a PostgreSQL numeric(21,0) epoch count through round-trip.
+func unixNanoseconds(instant time.Time) string {
+	seconds := big.NewInt(instant.Unix())
+	seconds.Mul(seconds, big.NewInt(int64(time.Second)))
+	return seconds.Add(seconds, big.NewInt(int64(instant.Nanosecond()))).String()
+}
+
+func instantFromNanoseconds(text string) time.Time {
+	ns, ok := new(big.Int).SetString(text, 10)
+	if !ok {
+		return time.Time{}
+	}
+	seconds, remainder := ns.QuoRem(ns, big.NewInt(int64(time.Second)), new(big.Int))
+	return time.Unix(seconds.Int64(), remainder.Int64()).UTC()
+}

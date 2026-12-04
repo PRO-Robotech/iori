@@ -24,11 +24,14 @@ IMAGES = {
     2: ("iori-portal", "iori-migrate", "iori-registry-owner"),
     3: ("iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner"),
     4: ("iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner"),
+    5: ("iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
     "kanameInstallation": "contracts/kaname-installation.iam.yaml",
 }
+API_CONTRACTS = {"protobuf": "contracts/iori.pb", "openapi": "contracts/openapi-v1.yaml"}
+WORKLOAD_CONTRACT = "contracts/workload-readback.sql"
 MIGRATION = r"([0-9]{14})_[a-z0-9_]+\.sql"
 
 
@@ -135,6 +138,24 @@ def verify_kaname_contracts(contracts, checksums, version):
         verify_evidence(contracts[key], path, checksums)
 
 
+def verify_contracts(contracts, checksums, version):
+    if version == 5:
+        expected = {**API_CONTRACTS, **KANAME_CONTRACTS, "workloadReadback": WORKLOAD_CONTRACT}
+        actual = {name for name in checksums if name.startswith("contracts/")}
+        require(isinstance(contracts, dict) and set(contracts) == set(expected) and actual == set(expected.values()),
+                "unexpected release contract inventory")
+        for key, path in expected.items():
+            entry = contracts[key]
+            require(isinstance(entry, dict) and set(entry) == {"path", "sha256"}, f"unexpected release contract metadata: {key}")
+            verify_evidence(entry, path, checksums)
+        return
+
+    require("workloadReadback" not in contracts and WORKLOAD_CONTRACT not in checksums, "unexpected release contract inventory")
+    for key, path in API_CONTRACTS.items():
+        verify_evidence(contracts[key], path, checksums)
+    verify_kaname_contracts(contracts, checksums, version)
+
+
 def verify_migrations(root, migrations, checksums):
     registry = "evidence/store-migrate.go"
     verify_evidence(migrations["registry"], registry, checksums)
@@ -170,9 +191,7 @@ def verify(root, revision):
         verify_evidence(component["buildInfo"], f"evidence/{name}.go-version-m.txt", checksums)
     for name in images:
         verify_image(root, name, components[name], revision, checksums)
-    verify_evidence(release["contracts"]["protobuf"], "contracts/iori.pb", checksums)
-    verify_evidence(release["contracts"]["openapi"], "contracts/openapi-v1.yaml", checksums)
-    verify_kaname_contracts(release["contracts"], checksums, release["version"])
+    verify_contracts(release["contracts"], checksums, release["version"])
     verify_evidence(release["dependencies"]["goMod"], "evidence/go.mod", checksums)
     verify_evidence(release["dependencies"]["goSum"], "evidence/go.sum", checksums)
     verify_migrations(root, release["migrations"], checksums)

@@ -19,7 +19,9 @@ CONFIG_TYPE = "application/vnd.oci.image.config.v1+json"
 MANIFEST_TYPE = "application/vnd.oci.image.manifest.v1+json"
 INDEX_TYPE = "application/vnd.oci.image.index.v1+json"
 LAYER_TYPE = "application/vnd.oci.image.layer.v1.tar"
-IMAGE_COMPONENTS = ("iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner")
+IMAGE_COMPONENTS = (
+    "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
+)
 
 
 def sha256(path):
@@ -163,7 +165,7 @@ def main():
     if not protobuf.is_file() or protobuf.stat().st_size == 0:
         raise ValueError("Expected the generated Iori protobuf descriptor")
     write_json(bundle / "release.json", {
-        "version": 4,
+        "version": 5,
         "artifact": "iori-release-components",
         "sourceRevision": revision,
         "goVersion": go_version,
@@ -178,6 +180,9 @@ def main():
             ),
             "openapi": copy_evidence(source, bundle, "docs/product/production/openapi-v1.yaml", "contracts/openapi-v1.yaml"),
             "protobuf": evidence(bundle, protobuf),
+            "workloadReadback": copy_evidence(
+                source, bundle, "deploy/postgresql/20261204090000_workload_readback.sql", "contracts/workload-readback.sql",
+            ),
         },
         "dependencies": {
             "goMod": copy_evidence(source, bundle, "go.mod", "evidence/go.mod"),

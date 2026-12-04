@@ -177,6 +177,7 @@ func TestOwnerTransportBoundsResponseAndFollowsNoRedirect(t *testing.T) {
 		{name: "not UTF8", contentType: "application/json", body: []byte{0xff}, want: errOwnerUnavailable},
 		{name: "content encoding", contentType: "application/json", contentEncoding: "gzip", body: []byte(`{}`), want: errOwnerUnavailable},
 		{name: "redirect", status: http.StatusTemporaryRedirect, want: errOwnerUnavailable},
+		{name: "bounded owner packet refused", status: http.StatusRequestEntityTooLarge, want: errOwnerResponseLimit},
 		{name: "unexpected success status", status: http.StatusCreated, contentType: "application/json", body: []byte(`{}`), want: errOwnerUnavailable},
 	}
 	for _, test := range tests {

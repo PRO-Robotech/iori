@@ -177,6 +177,9 @@ func (owner *ownerConnection) read(ctx context.Context, payload []byte) ([]byte,
 		return nil, errOwnerUnavailable
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusRequestEntityTooLarge {
+		return nil, errOwnerResponseLimit
+	}
 	if resp.StatusCode != http.StatusOK || len(resp.Header.Values("Content-Type")) != 1 ||
 		len(resp.Header.Values("Content-Encoding")) != 0 {
 		return nil, errOwnerUnavailable

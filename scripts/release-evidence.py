@@ -26,7 +26,8 @@ DSSE_TYPE = "application/vnd.in-toto+json"
 BUNDLE_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
 V2_COMPONENTS = {"iori", "iori-migrate", "iori-portal", "iori-registry-owner"}
 V3_COMPONENTS = V2_COMPONENTS | {"iori-wal-owner"}
-COMPONENTS = {2: V2_COMPONENTS, 3: V3_COMPONENTS, 4: V3_COMPONENTS | {"iori-vault-role-owner"}}
+V4_COMPONENTS = V3_COMPONENTS | {"iori-vault-role-owner"}
+COMPONENTS = {2: V2_COMPONENTS, 3: V3_COMPONENTS, 4: V4_COMPONENTS, 5: V4_COMPONENTS | {"iori-workload-readback"}}
 POLICY_FIELDS = {
     "version", "sourceUri", "builderId", "buildType", "externalParameters",
     "buildKeyFile", "releaseKeyFile", "signatureLog",
@@ -172,7 +173,7 @@ def prepare_index(args, policy, build_key, cosign_flags, stage):
     version = release["version"]
     components = release["components"]
     require(type(version) is int and version in COMPONENTS and isinstance(components, dict)
-            and set(components) == COMPONENTS[version], "signed evidence requires the version 2, 3 or 4 component inventory")
+            and set(components) == COMPONENTS[version], "signed evidence requires the version 2, 3, 4 or 5 component inventory")
     for directory, suffix in (("sbom", ".spdx.json"), ("provenance", ".sigstore.json")):
         expected = {name + suffix for name in components}
         actual = {path.name for path in (args.evidence / directory).glob("*" + suffix)}
