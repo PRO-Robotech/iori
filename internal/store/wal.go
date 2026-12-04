@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Primary is the identity and durability configuration observed on the serving database connection.
@@ -68,8 +69,8 @@ func sampleSession(ctx context.Context, db dbQueryRower) (databaseSession, error
 	return session, nil
 }
 
-func (s *Store) openWAL(ctx context.Context, primary Primary) (WALApproval, error) {
-	approval, err := s.authority.Open(ctx, primary)
+func openWAL(ctx context.Context, authority WALAuthority, primary Primary) (WALApproval, error) {
+	approval, err := authority.Open(ctx, primary)
 	if err != nil {
 		return WALApproval{}, fmt.Errorf("%w: open: %w", ErrWALUnavailable, err)
 	}
@@ -80,7 +81,23 @@ func (s *Store) openWAL(ctx context.Context, primary Primary) (WALApproval, erro
 }
 
 func (s *Store) protected(ctx context.Context, address Address, isolation pgx.TxIsoLevel, access pgx.TxAccessMode, apply func(pgx.Tx) (bool, error)) error {
-	conn, err := s.pool.Acquire(ctx)
+	return WithWAL(ctx, s.pool, s.authority, isolation, access, func(tx pgx.Tx) (bool, error) {
+		const scope = `SELECT pg_catalog.set_config('iori.account_id', $1, true),
+			pg_catalog.set_config('iori.project_id', $2, true),
+			pg_catalog.set_config('iori.application_id', $3, true),
+			pg_catalog.set_config('iori.environment_id', $4, true)`
+		if _, err := tx.Exec(ctx, scope, address.args()...); err != nil {
+			return false, fmt.Errorf("scope PostgreSQL transaction: %w", err)
+		}
+		return apply(tx)
+	})
+}
+
+// WithWAL binds a transaction to an approved primary. All committed write
+// transactions, including exact replays, require remote WAL confirmation.
+// A read-only transaction requires confirmation when apply returns true.
+func WithWAL(ctx context.Context, pool *pgxpool.Pool, authority WALAuthority, isolation pgx.TxIsoLevel, access pgx.TxAccessMode, apply func(pgx.Tx) (bool, error)) error {
+	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire PostgreSQL session: %w", err)
 	}
@@ -99,18 +116,11 @@ func (s *Store) protected(ctx context.Context, address Address, isolation pgx.Tx
 	if err != nil {
 		return err
 	}
-	approval, err := s.openWAL(ctx, initial.Primary)
+	approval, err := openWAL(ctx, authority, initial.Primary)
 	if err != nil {
 		return err
 	}
 
-	const scope = `SELECT pg_catalog.set_config('iori.account_id', $1, true),
-		pg_catalog.set_config('iori.project_id', $2, true),
-		pg_catalog.set_config('iori.application_id', $3, true),
-		pg_catalog.set_config('iori.environment_id', $4, true)`
-	if _, err := tx.Exec(ctx, scope, address.args()...); err != nil {
-		return fmt.Errorf("scope PostgreSQL transaction: %w", err)
-	}
 	if access == pgx.ReadWrite {
 		if _, err := tx.Exec(ctx, `SET LOCAL synchronous_commit = 'on'`); err != nil {
 			return fmt.Errorf("enable synchronous PostgreSQL commit: %w", err)
@@ -138,7 +148,7 @@ func (s *Store) protected(ctx context.Context, address Address, isolation pgx.Tx
 	if final.backendPID != initial.backendPID || final.Primary != initial.Primary {
 		return fmt.Errorf("%w: database session or primary changed", ErrWALUnavailable)
 	}
-	if err := s.authority.Confirm(ctx, approval, final.WALBoundary); err != nil {
+	if err := authority.Confirm(ctx, approval, final.WALBoundary); err != nil {
 		return fmt.Errorf("%w: confirm: %w", ErrWALUnavailable, err)
 	}
 	if err := ctx.Err(); err != nil {

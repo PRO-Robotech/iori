@@ -11,6 +11,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,12 +40,13 @@ func TestWorkloadSnapshotNanosecondRoundTrip(t *testing.T) {
 func TestD6WorkloadSnapshotStore(t *testing.T) {
 	admin, config := workloadStoreFixture(t)
 	ctx := t.Context()
-	writer, err := OpenPostgresStore(ctx, config)
+	authority := &workloadFixtureAuthority{}
+	writer, err := OpenPostgresStore(ctx, config, authority)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer writer.Close()
-	reader, err := OpenPostgresStore(ctx, config)
+	reader, err := OpenPostgresStore(ctx, config, authority)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,6 +131,31 @@ func TestD6WorkloadSnapshotStore(t *testing.T) {
 		if err := writer.PutWorkloadSnapshot(t.Context(), snapshot); !errors.Is(err, ErrSnapshotConflict) {
 			t.Fatalf("same ID must stay immutable: %v", err)
 		}
+	})
+
+	t.Run("local_commit_and_exact_retry_require_remote_confirmation", func(t *testing.T) {
+		at := point.Add(10 * time.Nanosecond)
+		snapshot := workloadSnapshotFixture(selection, "locally-committed", at, at, true)
+		q := effectreadback.WorkloadSnapshotQuery{WorkloadSelection: selection, ObservedAt: at}
+		authority.unavailable.Store(true)
+		defer authority.unavailable.Store(false)
+		for _, attempt := range []string{"initial write", "exact replay"} {
+			if err := writer.PutWorkloadSnapshot(t.Context(), snapshot); !errors.Is(err, errSnapshotStore) {
+				t.Fatalf("%s with unavailable remote WAL: %v", attempt, err)
+			}
+		}
+		var count int
+		if err := admin.QueryRow(t.Context(), "SELECT count(*) FROM iori_workload_readback.snapshots WHERE snapshot_id = $1", snapshot.SnapshotID).
+			Scan(&count); err != nil || count != 1 {
+			t.Fatalf("expected one locally committed row, count=%d: %v", count, err)
+		}
+		unverified, found, err := reader.FindWorkloadSnapshot(t.Context(), q)
+		if !errors.Is(err, errSnapshotStore) || found || unverified.SnapshotID != "" {
+			t.Fatalf("local row exposed before remote WAL: %q, found=%t, err=%v", unverified.SnapshotID, found, err)
+		}
+		authority.unavailable.Store(false)
+		put(t, snapshot)
+		find(t, q, snapshot.SnapshotID)
 	})
 
 	t.Run("overlap_consensus_and_stable_choice", func(t *testing.T) {
@@ -221,12 +248,30 @@ func TestD6WorkloadSnapshotStore(t *testing.T) {
 			}
 		}
 		execWorkloadStoreSQL(t, admin, "GRANT UPDATE (data) ON "+table+" TO "+config.ConnConfig.User)
-		unsafe, err := OpenPostgresStore(t.Context(), config)
+		unsafe, err := OpenPostgresStore(t.Context(), config, authority)
 		if err == nil {
 			unsafe.Close()
 			t.Fatal("admitted a runtime role with an immutable-column update grant")
 		}
 	})
+}
+
+type workloadFixtureAuthority struct {
+	unavailable atomic.Bool
+}
+
+func (a *workloadFixtureAuthority) Open(_ context.Context, primary store.Primary) (store.WALApproval, error) {
+	if primary.NodeName != "iori-dl01" || primary.ServerAddress != "" || primary.SystemIdentifier == "" {
+		return store.WALApproval{}, errors.New("unexpected PostgreSQL fixture")
+	}
+	return store.WALApproval{Generation: 1, Primary: primary, Standby: "managed-workload-fixture"}, nil
+}
+
+func (a *workloadFixtureAuthority) Confirm(_ context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
+	if a.unavailable.Load() || approval.Primary != boundary.Primary || boundary.InsertLSN == "" {
+		return errors.New("fixture WAL confirmation unavailable")
+	}
+	return nil
 }
 
 func workloadSnapshotFixture(selection effectreadback.WorkloadSelection, snapshotID string, from, through time.Time, ready bool) effectreadback.WorkloadSnapshot {
@@ -304,6 +349,7 @@ func workloadStoreFixture(t *testing.T) (*pgxpool.Pool, *pgxpool.Config) {
 	}
 	execWorkloadStoreSQL(t, owner, string(migration), pgx.QueryExecModeSimpleProtocol)
 	execWorkloadStoreSQL(t, owner, string(migration), pgx.QueryExecModeSimpleProtocol)
+	execWorkloadStoreSQL(t, owner, "GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_workload_readback_runtime")
 	return owner, parse(runtime, database)
 }
 

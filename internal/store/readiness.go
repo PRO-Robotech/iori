@@ -42,7 +42,7 @@ func (s *Store) CheckDatabase(ctx context.Context) error {
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("finish database readiness check: %w", err)
 	}
-	_, err = s.openWAL(ctx, session.Primary)
+	_, err = openWAL(ctx, s.authority, session.Primary)
 	if err != nil {
 		return err
 	}
@@ -57,7 +57,7 @@ func (s *Store) CheckMutationDurability(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	approval, err := s.openWAL(ctx, session.Primary)
+	approval, err := openWAL(ctx, s.authority, session.Primary)
 	if err != nil {
 		return err
 	}

@@ -119,13 +119,16 @@ type EvidenceTarget struct {
 
 // LoadWAL constructs the independent WAL authority for this installation.
 func (c Config) LoadWAL() (*walauthority.Client, error) {
-	w := c.Platform.WAL
+	return c.Platform.WAL.load(c.InstallationID)
+}
+
+func (w WALConfig) load(installationID string) (*walauthority.Client, error) {
 	trust, err := w.Owner.TLS.Load()
 	if err != nil {
 		return nil, fmt.Errorf("load WAL authority TLS: %w", err)
 	}
 	return walauthority.New(walauthority.Config{
-		InstallationID: c.InstallationID, Origin: w.Owner.Origin, PeerURI: w.Owner.PeerURI,
+		InstallationID: installationID, Origin: w.Owner.Origin, PeerURI: w.Owner.PeerURI,
 		ClientCertificate: trust.Certificates[0], RootCAs: trust.RootCAs, Timeout: w.Timeout.Value(),
 	})
 }

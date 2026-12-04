@@ -391,9 +391,11 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-vault-role-owner --t
 
 ### Владелец истории workload D6
 
-Разверните `iori-workload-readback` с отдельной базой владельца площадки. Оператор базы создаёт группу `iori_workload_readback_runtime` с `NOLOGIN` и узкую login-роль сервиса в этой группе. Примените `contracts/workload-readback.sql` из проверенного пакета от владельца схемы. Runtime получает доступ к чтению и добавлению снимков. Для очистки оператор выполняет `SELECT iori_workload_readback.prune_expired_snapshots(1000)` от владельца схемы. Хранилище удерживает факты как минимум 128 секунд и сохраняет границу очистки. Укажите авторитетный PostgreSQL primary с `sslmode=verify-full`. После восстановления или смены primary подтверждение возобновляется после сверки полноты истории в окне чтения. [Протокол публикации](../product/production/platform-adapters.md#публикация-снимка-workload)
+Разверните `iori-workload-readback` с отдельной базой владельца площадки. Оператор базы создаёт группу `iori_workload_readback_runtime` с `NOLOGIN` и узкую login-роль сервиса в этой группе. Примените `contracts/workload-readback.sql` из проверенного пакета от владельца схемы. Для чтения идентификатора PostgreSQL оператор выполняет `GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_workload_readback_runtime` в этой же базе. Для очистки владелец схемы выполняет `SELECT iori_workload_readback.prune_expired_snapshots(1000)`. Хранилище удерживает факты как минимум 128 секунд и сохраняет границу очистки. [Протокол публикации](../product/production/platform-adapters.md#публикация-снимка-workload)
 
-Поместите `config.json` и защищённые файлы для путей из него в `iori-workload-readback-material`. `reader` и `publisher` имеют поля `listen` (`address`, `certificateFile`, `keyFile`, `clientCAFile`) и `callerUri`. В `reader` укажите удостоверение Iori и порт `8443`, в `publisher` — отдельное удостоверение доверенного наблюдателя и порт `9443`. В `scopes` перечислите точные объекты `{accountId,projectId,targetIds}`. Остальные поля задают `version=1`, `installationId`, `timeout`, `database.dsnFile` и `database.caFile`. Используйте абсолютные пути под `/var/run/iori/workload-readback`.
+Поместите `config.json` и защищённые файлы для путей из него в `iori-workload-readback-material`. `reader` и `publisher` имеют поля `listen` (`address`, `certificateFile`, `keyFile`, `clientCAFile`) и `callerUri`. В `reader` укажите удостоверение Iori и порт `8443`, в `publisher` — отдельное удостоверение доверенного наблюдателя и порт `9443`. В `scopes` перечислите точные объекты `{accountId,projectId,targetIds}`. Задайте `version=1`, `installationId`, `timeout`, `database.dsnFile` и `database.caFile`. В DSN укажите авторитетный PostgreSQL primary с `sslmode=verify-full`. Используйте абсолютные пути под `/var/run/iori/workload-readback`.
+
+В обязательном блоке `wal` задайте `owner.origin`, `owner.peerUri`, `owner.tls` и `timeout` по схеме `platform.wal`. Подключите отдельный профиль WAL-владельца с текущим допуском и аутентифицированной удалённой копией базы истории. Укажите тот же `installationId` и выдайте владельцу точное клиентское удостоверение workload-сервиса. Уложите оба вызова владельца и SQL в общий бюджет запроса. После восстановления или смены primary откройте новый допуск после ограждения прежнего primary и сверки полноты истории в окне чтения. [Договор допуска PostgreSQL](../product/production/postgresql-authority.md)
 
 ```bash
 python3 scripts/render-release-components.py workload-readback --release "$IORI_BUNDLE/release.json" \
@@ -403,6 +405,8 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-readback --
 ```
 
 Привяжите `workloads/targetId` в каталоге Iori к Service `iori-workload-readback` на `8443`. В `platform` укажите точный URI TLS владельца и клиентскую пару чтения. Service `iori-workload-readback-publisher` на `9443` принимает только наблюдателя. До приёмки площадка предъявляет независимые привязки допущенного шаблона, Kubernetes UID, фактического запуска, профиля инъекции и границ неизменности. [Договор подтверждения экземпляров](../product/production/platform-adapters.md#формат-закрытого-интерфейса)
+
+Проверка `rollout status` подтверждает запуск слушателей. Для проверки готовности истории опубликуйте известный снимок в изолированной области и прочитайте его с удостоверением Iori. При закрытом допуске WAL уже запущенный сервис отдаёт недоступность и восстанавливает подтверждение после открытия нового допуска.
 
 ### Портал браузерного входа
 

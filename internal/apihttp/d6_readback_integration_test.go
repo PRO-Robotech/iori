@@ -347,8 +347,9 @@ func d6SnapshotDatabase(t *testing.T, socket string) *workloadreadback.PostgresS
 	if _, err := admin.Exec(t.Context(), string(schema), pgx.QueryExecModeSimpleProtocol); err != nil {
 		t.Fatal(err)
 	}
+	mustExec(t, admin, "GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_workload_readback_runtime")
 	config := testPoolInDB(t, socket, "iori_d6_snapshot_fixture_runtime", "iori_d6_observer_store_test").Config()
-	store, err := workloadreadback.OpenPostgresStore(t.Context(), config)
+	store, err := workloadreadback.OpenPostgresStore(t.Context(), config, &testAuthorities{})
 	if err != nil {
 		t.Fatal(err)
 	}

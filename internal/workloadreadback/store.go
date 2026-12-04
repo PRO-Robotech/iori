@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 var (
@@ -27,13 +28,14 @@ var (
 
 // PostgresStore is the workload owner's durable interval history.
 type PostgresStore struct {
-	pool *pgxpool.Pool
+	pool      *pgxpool.Pool
+	authority store.WALAuthority
 }
 
 // OpenPostgresStore admits connections to the independent workload owner's
 // primary from a restricted login. The deployment installs its schema first.
-func OpenPostgresStore(ctx context.Context, config *pgxpool.Config) (*PostgresStore, error) {
-	if config == nil {
+func OpenPostgresStore(ctx context.Context, config *pgxpool.Config, authority store.WALAuthority) (*PostgresStore, error) {
+	if config == nil || authority == nil {
 		return nil, errSnapshotStore
 	}
 	config = config.Copy()
@@ -68,7 +70,7 @@ func OpenPostgresStore(ctx context.Context, config *pgxpool.Config) (*PostgresSt
 		pool.Close()
 		return nil, errSnapshotStore
 	}
-	return &PostgresStore{pool: pool}, nil
+	return &PostgresStore{pool: pool, authority: authority}, nil
 }
 
 func (s *PostgresStore) Close() { s.pool.Close() }
@@ -96,7 +98,9 @@ func checkStoreAdmission(ctx context.Context, conn *pgx.Conn) error {
 			WHERE schema.nspname = 'iori_workload_readback' AND pg_catalog.pg_has_role(session_user, schema.nspowner, 'MEMBER')
 		)
 		AND NOT pg_catalog.has_function_privilege(session_user, 'iori_workload_readback.prune_expired_snapshots(integer)', 'EXECUTE')
+		AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
 		AND pg_catalog.current_setting('fsync') = 'on'
+		AND pg_catalog.current_setting('full_page_writes') = 'on'
 		AND pg_catalog.current_setting('synchronous_commit') IN ('on', 'remote_apply')
 		AND policy.minimum_ns >= $1
 	FROM pg_catalog.pg_roles AS login CROSS JOIN iori_workload_readback.retention AS policy
@@ -130,6 +134,16 @@ func (s *PostgresStore) PutWorkloadSnapshot(ctx context.Context, input effectrea
 	if err != nil {
 		return err
 	}
+	err = store.WithWAL(ctx, s.pool, s.authority, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
+		return true, putSnapshot(ctx, tx, snapshot)
+	})
+	if err != nil && !errors.Is(err, ErrSnapshotTooOld) && !errors.Is(err, ErrSnapshotConflict) {
+		return errSnapshotStore
+	}
+	return err
+}
+
+func putSnapshot(ctx context.Context, tx pgx.Tx, snapshot effectreadback.WorkloadSnapshot) error {
 	args := append(selectionArgs(snapshot.WorkloadSelection), snapshot.SnapshotID, unixNanoseconds(snapshot.MeasuredAt),
 		unixNanoseconds(snapshot.ValidFrom), unixNanoseconds(snapshot.ValidThrough), snapshot.Data)
 	const insert = `INSERT INTO iori_workload_readback.snapshots (
@@ -140,7 +154,7 @@ func (s *PostgresStore) PutWorkloadSnapshot(ctx context.Context, input effectrea
 			$14::text::numeric, $15::text::numeric, $16::text::numeric, $17)
 		ON CONFLICT (installation_id, account_id, project_id, application_id, environment_id,
 			assignment_generation, spec_revision, protected_targets_digest, snapshot_id) DO NOTHING`
-	tag, err := s.pool.Exec(ctx, insert, args...)
+	tag, err := tx.Exec(ctx, insert, args...)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23514" && pgErr.ConstraintName == "workload_snapshot_retained" {
@@ -158,7 +172,7 @@ func (s *PostgresStore) PutWorkloadSnapshot(ctx context.Context, input effectrea
 		AND measured_at_ns = $14::text::numeric AND valid_from_ns = $15::text::numeric
 		AND valid_through_ns = $16::text::numeric AND data = $17)`
 	var exact bool
-	if err := s.pool.QueryRow(ctx, replay, args...).Scan(&exact); err != nil {
+	if err := tx.QueryRow(ctx, replay, args...).Scan(&exact); err != nil {
 		return errSnapshotStore
 	}
 	if !exact {
@@ -177,6 +191,23 @@ func (s *PostgresStore) FindWorkloadSnapshot(ctx context.Context, query effectre
 	if query.ObservedAt.IsZero() || query.ObservedAt.UTC().Year() < 1 || query.ObservedAt.UTC().Year() > 9999 {
 		return effectreadback.WorkloadSnapshot{}, false, errSnapshotStore
 	}
+	var snapshot effectreadback.WorkloadSnapshot
+	var found bool
+	err = store.WithWAL(ctx, s.pool, s.authority, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+		var readErr error
+		snapshot, found, readErr = findSnapshot(ctx, tx, selection, query.ObservedAt)
+		return found, readErr
+	})
+	if errors.Is(err, ErrSnapshotConflict) {
+		return effectreadback.WorkloadSnapshot{}, false, ErrSnapshotConflict
+	}
+	if err != nil {
+		return effectreadback.WorkloadSnapshot{}, false, errSnapshotStore
+	}
+	return snapshot, found, nil
+}
+
+func findSnapshot(ctx context.Context, tx pgx.Tx, selection effectreadback.WorkloadSelection, observedAt time.Time) (effectreadback.WorkloadSnapshot, bool, error) {
 	const lookup = `WITH matching AS NOT MATERIALIZED (
 		SELECT snapshot_id, measured_at_ns, valid_from_ns, valid_through_ns, data
 		FROM iori_workload_readback.snapshots
@@ -193,7 +224,7 @@ func (s *PostgresStore) FindWorkloadSnapshot(ctx context.Context, query effectre
 	var measured, from, through string
 	var divergent bool
 	snapshot := effectreadback.WorkloadSnapshot{WorkloadSelection: selection}
-	err = s.pool.QueryRow(ctx, lookup, append(selectionArgs(selection), unixNanoseconds(query.ObservedAt))...).Scan(
+	err := tx.QueryRow(ctx, lookup, append(selectionArgs(selection), unixNanoseconds(observedAt))...).Scan(
 		&snapshot.SnapshotID, &measured, &from, &through, &snapshot.Data, &divergent)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):

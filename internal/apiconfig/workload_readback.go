@@ -21,6 +21,7 @@ type workloadReadbackConfiguration struct {
 	Publisher      workloadReadbackListener            `json:"publisher"`
 	Scopes         []effectreadback.WorkloadOwnerScope `json:"scopes"`
 	Database       Database                            `json:"database"`
+	WAL            WALConfig                           `json:"wal"`
 }
 
 type workloadReadbackListener struct {
@@ -57,9 +58,13 @@ func OpenWorkloadReadback(ctx context.Context, path string) (reader, publisher *
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	authority, err := cfg.WAL.load(cfg.InstallationID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	snapshots, err := workloadreadback.OpenPostgresStore(startup, database)
+	snapshots, err := workloadreadback.OpenPostgresStore(startup, database, authority)
 	if err != nil {
 		return nil, nil, nil, err
 	}
