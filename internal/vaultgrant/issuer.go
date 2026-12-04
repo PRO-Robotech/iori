@@ -33,6 +33,8 @@ type RegistrationQuery struct {
 	Address       store.Address
 	Object        string
 	SourceVersion string
+	ModelRevision string
+	ModelDigest   string
 }
 
 type RegistrationFact struct {

@@ -27,7 +27,8 @@ import (
 )
 
 const (
-	maxOperationTime = 3 * time.Second
+	// MaxOperationTime bounds a single operation including grant and Vault calls.
+	MaxOperationTime = 3 * time.Second
 	maxRequestBytes  = 4 << 20
 	maxResponseBytes = maxRequestBytes + (64 << 10)
 	maxLoginBytes    = 16 << 10
@@ -80,7 +81,7 @@ func New(cfg Config, issuer GrantIssuer) (*Client, error) {
 	}
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
-	timeout := min(cfg.Timeout, maxOperationTime)
+	timeout := min(cfg.Timeout, MaxOperationTime)
 	client := &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{

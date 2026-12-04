@@ -21,7 +21,7 @@ type InstalledAuthorities struct {
 	VaultRegistration service.VaultRegistrationReader
 	Assignments       service.AssignmentPlanAuthority
 	Placement         effectreadback.TargetResolver
-	Vault             service.VaultTransport
+	Vault             apiruntime.VaultAuthorities
 }
 
 // OpenRuntime assembles the installation without accepting traffic. Call close
@@ -47,6 +47,11 @@ func OpenRuntime(ctx context.Context, path string, owners InstalledAuthorities) 
 	if err != nil {
 		return nil, nil, err
 	}
+	loaded.Vault, err = config.LoadVaultRuntime()
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure Vault profile: %w", err)
+	}
+	defer clear(loaded.Vault.MetadataKey.Key)
 	manifests, err := config.LoadRegistry()
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure manifest authority: %w", err)

@@ -97,10 +97,11 @@ func TestAPIRuntime(t *testing.T) {
 	ports := runtimePorts(t)
 	preconditions, cursors, vaultKeys, policy, fence := runtimeKeys(t)
 	references := newRuntimeReferences(t, &publicRevoked)
+	vault := newRuntimeVault(t, database, policy, references.owners.InstallationID, publicToken, &publicRevoked)
 	cfg := Config{
 		Database: database, PublicKaname: base, PrivateKaname: private, Controllers: runtimeProfiles{},
 		Preconditions: preconditions, Cursors: cursors, VaultKeys: vaultKeys, Registration: policy, AssignmentProof: fence,
-		ReferenceOwners: references.owners,
+		ReferenceOwners: references.owners, Vault: vault.config,
 		Listeners: apiserver.Config{
 			PublicAddress: ports[0], PrivateAddress: ports[1], OpsAddress: ports[2], ControllerRoots: clientRoots,
 			PublicCertificate: serverCert, PrivateCertificate: serverCert, ShutdownTimeout: 2 * time.Second,
@@ -109,8 +110,8 @@ func TestAPIRuntime(t *testing.T) {
 	owners := runtimeOwners{}
 	dependencies := Authorities{
 		WAL: runtimeWAL{}, Registration: owners, Reservations: owners, RegistrationFacts: owners,
-		VaultRegistration: owners, Manifests: owners, Assignments: owners,
-		StatusEvidence: owners, Vault: owners,
+		VaultRegistration: vault, Manifests: owners, Assignments: owners,
+		StatusEvidence: owners, Vault: VaultAuthorities{Model: vault, Roles: vault, Exchange: vault},
 	}
 
 	wrongAudience := cfg
@@ -140,6 +141,12 @@ func TestAPIRuntime(t *testing.T) {
 	if ignored, err := New(ctx, cfg, missingOwner); err == nil {
 		_ = ignored.Close()
 		t.Fatal("allowed startup without the effect owner reader")
+	}
+	missingExchange := dependencies
+	missingExchange.Vault.Exchange = nil
+	if ignored, err := New(ctx, cfg, missingExchange); err == nil {
+		_ = ignored.Close()
+		t.Fatal("allowed startup without the Vault grant exchanger")
 	}
 
 	runtime, err := New(ctx, cfg, dependencies)
@@ -176,6 +183,9 @@ func TestAPIRuntime(t *testing.T) {
 	request(publicToken, http.StatusOK)
 	request(privateToken, http.StatusUnauthorized)
 	request(dualToken, http.StatusUnauthorized)
+	t.Run("vault_config_values", func(t *testing.T) {
+		vault.requireConfigValues(t, public, "https://"+ports[0])
+	})
 	t.Run("reference_readers", func(t *testing.T) {
 		references.requireValidation(t, public, path, publicToken)
 		references.requireMaxRoutes(t, public, path, publicToken)
@@ -214,10 +224,8 @@ func TestAPIRuntime(t *testing.T) {
 
 type runtimeOwners struct {
 	service.RegistrationReader
-	service.VaultRegistrationReader
 	service.AssignmentPlanAuthority
 	statusevidence.Authority
-	service.VaultTransport
 }
 
 func (runtimeOwners) Check(context.Context, store.Environment, *ioriv1.ApplicationSpec) (string, error) {
@@ -251,6 +259,7 @@ type runtimeIAM struct {
 func (runtimeIAM) Check(_ context.Context, req *iamv1.CheckRequest) (*iamv1.CheckResponse, error) {
 	allowed := req.GetConsistency() == iamv1.CheckRequest_HIGHER_CONSISTENCY && req.GetSubjectId() == "service_account:runtime-caller" &&
 		((req.GetObject() == "iori_environment:"+runtimeEnv && (req.GetRelation() == "v_readenvironment" || req.GetRelation() == "v_writespec")) ||
+			(req.GetObject() == runtimeVaultObject && (req.GetRelation() == "v_readconfig" || req.GetRelation() == "v_readconfigvalues")) ||
 			(req.GetObject() == "project:"+runtimeProject && req.GetRelation() == "v_get"))
 	return &iamv1.CheckResponse{Allowed: allowed}, nil
 }
@@ -435,7 +444,7 @@ func runtimeKeys(t *testing.T) (*service.PreconditionKeys, *service.CursorKeys, 
 		t.Fatal(err)
 	}
 	policy := RegistrationPolicy{
-		CatalogRevision: "runtime-catalog", ModelRevision: "runtime-model", ModelDigest: "sha256:" + strings.Repeat("0", 64),
+		CatalogRevision: "runtime-catalog", ModelRevision: "42", ModelDigest: "sha256:" + strings.Repeat("0", 64),
 		Provisioners: []service.ProvisionerProfile{{SubjectID: "service_account:runtime-provisioner", ClientID: "runtime-provisioner-key", Name: "installed"}},
 		Proofs:       proofs,
 	}

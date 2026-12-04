@@ -55,6 +55,7 @@ type Config struct {
 	Cursors         *service.CursorKeys
 	VaultKeys       *vaultinput.KeyRing
 	ReferenceOwners *ReferenceOwners
+	Vault           VaultConfig
 }
 
 // Authorities supplies the scoped clients for each independent owner. The
@@ -70,7 +71,7 @@ type Authorities struct {
 	Bindings          service.BindingAuthority
 	Assignments       service.AssignmentPlanAuthority
 	StatusEvidence    statusevidence.Authority
-	Vault             service.VaultTransport
+	Vault             VaultAuthorities
 }
 
 type Runtime struct {
@@ -140,7 +141,11 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 	if err != nil {
 		return nil, err
 	}
-	svc, err := assembleService(repository, public, cfg, authorities)
+	vault, err := cfg.Vault.open(cfg.Registration, authorities.Vault, public, repository)
+	if err != nil {
+		return nil, err
+	}
+	svc, err := assembleService(repository, public, cfg, authorities, vault)
 	if err != nil {
 		return nil, err
 	}
@@ -192,8 +197,6 @@ func validate(cfg Config, authorities Authorities) error {
 		return errors.New("API requires the manifest, route and binding readers")
 	case authorities.Assignments == nil || authorities.StatusEvidence == nil:
 		return errors.New("API requires placement and effect evidence authorities")
-	case authorities.Vault == nil:
-		return errors.New("API requires a Vault client with scoped grants")
 	}
-	return nil
+	return checkVaultConfig(cfg, authorities.Vault)
 }

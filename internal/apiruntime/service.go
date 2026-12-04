@@ -10,9 +10,10 @@ import (
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
 
-func assembleService(repo *store.Store, public *access.Kaname, cfg Config, owners Authorities) (*service.Service, error) {
+func assembleService(repo *store.Store, public *access.Kaname, cfg Config, owners Authorities, vault *vaultkv.Client) (*service.Service, error) {
 	svc, err := service.New(repo, public, owners.Registration, owners.Manifests, cfg.Preconditions,
 		service.SpecRules{CurrentVersion: spec.Version3, Normalize: spec.NormalizeV1})
 	if err != nil {
@@ -49,7 +50,7 @@ func assembleService(repo *store.Store, public *access.Kaname, cfg Config, owner
 			return s.WithStatusReports(repo, owners.StatusEvidence)
 		}},
 		{"Vault resources", func(s *service.Service) (*service.Service, error) {
-			return s.WithVaultResources(repo, owners.Vault, owners.VaultRegistration, cfg.VaultKeys, cfg.Cursors)
+			return s.WithVaultResources(repo, vault, owners.VaultRegistration, cfg.VaultKeys, cfg.Cursors)
 		}},
 	}
 	for _, stage := range configuration {

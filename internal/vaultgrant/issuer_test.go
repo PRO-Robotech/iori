@@ -144,7 +144,8 @@ func (f *issuerFixture) CredentialDigest(_ context.Context, actor access.Actor) 
 
 func (f *issuerFixture) CheckRegistration(_ context.Context, query RegistrationQuery) (RegistrationFact, error) {
 	f.calls = append(f.calls, "model")
-	want := RegistrationQuery{Address: f.address, Object: f.scope.AuthzObject, SourceVersion: f.scope.RegistrationSourceVersion}
+	want := RegistrationQuery{Address: f.address, Object: f.scope.AuthzObject, SourceVersion: f.scope.RegistrationSourceVersion,
+		ModelRevision: f.config.ModelRevision, ModelDigest: f.config.ModelDigest}
 	if query != want {
 		f.t.Fatal("registration lookup used a different object or source version")
 	}

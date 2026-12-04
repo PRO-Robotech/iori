@@ -10,11 +10,13 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"math/big"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -81,6 +83,34 @@ func TestInstalledRuntimeConfiguration(t *testing.T) {
 	if _, _, err := OpenRuntime(t.Context(), path, InstalledAuthorities{Placement: unreadPlacement{}}); err == nil || !strings.Contains(err.Error(), "exact Kaname registration") {
 		t.Fatalf("startup without exact Kaname registration = %v", err)
 	}
+	if _, err := config.LoadVaultRuntime(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var withoutVault map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &withoutVault); err != nil {
+		t.Fatal(err)
+	}
+	var platform map[string]json.RawMessage
+	if err := json.Unmarshal(withoutVault["platform"], &platform); err != nil {
+		t.Fatal(err)
+	}
+	delete(platform, "vault")
+	withoutVault["platform"], err = json.Marshal(platform)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err = json.Marshal(withoutVault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	missingVault := writeFile(t, protectedFixtureDir(t), "without-vault.json", raw, 0600)
+	if _, _, err := OpenRuntime(t.Context(), missingVault, InstalledAuthorities{Placement: unreadPlacement{}}); err == nil || !strings.Contains(err.Error(), "configure Vault profile") {
+		t.Fatalf("startup without installed Vault profile = %v", err)
+	}
 }
 
 func writeInstalledFixture(t *testing.T) string {
@@ -95,6 +125,24 @@ func writeInstalledFixture(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, metadataKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadataSeed := writeFile(t, directory, "vault-metadata.seed", metadataKey.Seed(), 0600)
+	roleKey, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grantKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grantDER, err := x509.MarshalPKIXPublicKey(&grantKey.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grantPublic := writeFile(t, directory, "vault-grant.pem", pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: grantDER}), 0600)
 	tls := MTLS{CertificateFile: cert, KeyFile: key, CAFile: cert}
 	profiles := writeFile(t, directory, "controllers.json", []byte(`{"version":1,"installationId":"test","profiles":[
 		{"peerUri":"spiffe://test/controller-1","subjectId":"service_account:controller-1","clientId":"cont-key","accountId":"acct"}]}`), 0600)
@@ -122,7 +170,7 @@ func writeInstalledFixture(t *testing.T) string {
 			"controllerProfilesFile": profiles, "kanameIssuer": "https://issuer.test",
 			"publicKaname": admission("public"), "privateKaname": admission("controller"),
 			"registration": RegistrationConfig{
-				CatalogRevision: "catalog-v1", ModelRevision: "model-v1", ModelDigest: "sha256:" + strings.Repeat("f", 64),
+				CatalogRevision: "catalog-v1", ModelRevision: "42", ModelDigest: "sha256:" + strings.Repeat("f", 64),
 				Audience: "registration", Provisioners: []Provisioner{{SubjectID: "service_account:provisioner", ClientID: "prov-key", Name: "prov"}},
 				Keys: []ProofKey[RegistrationScope]{{Issuer: "prov", KeyID: "v1", PublicKey: base64.RawURLEncoding.EncodeToString(registrationKey),
 					Scopes: []RegistrationScope{{Kind: "application", AccountID: "acct", ProjectID: "proj", ProvisionerProfile: "prov"}}}},
@@ -144,6 +192,14 @@ func writeInstalledFixture(t *testing.T) string {
 			"references": map[string]any{
 				"routes":    map[string]any{"owner": owner("routes"), "timeout": "1s"},
 				"databases": map[string]any{"owner": owner("databases"), "timeout": "1s"},
+			},
+			"vault": map[string]any{
+				"origin": "https://vault.test", "namespace": "installation/test", "jwtMount": "jwt-user", "kvMount": "iori",
+				"caFile": cert, "timeout": "2s", "profileDigest": "sha256:" + strings.Repeat("d", 64),
+				"tokenTtlSeconds": 5, "tokenExplicitMaxTtlSeconds": 5, "caller": "spiffe://test/iori", "exchangeAudience": "exchange",
+				"metadataKey": map[string]any{"issuer": "iori", "keyId": "metadata-v1", "seedFile": metadataSeed},
+				"roleKey":     map[string]any{"issuer": "vault-role", "keyId": "role-v1", "publicKey": base64.RawURLEncoding.EncodeToString(roleKey)},
+				"grant":       map[string]any{"issuer": "https://grant.test", "audience": "vault", "keyId": "grant-v1", "publicKeyFile": grantPublic},
 			},
 		},
 	})

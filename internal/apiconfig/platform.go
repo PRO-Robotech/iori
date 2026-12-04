@@ -19,6 +19,7 @@ type PlatformConfig struct {
 	Registry   RegistryConfig  `json:"registry"`
 	Evidence   EvidenceConfig  `json:"evidence"`
 	References ReferenceConfig `json:"references"`
+	Vault      VaultConfig     `json:"vault"`
 }
 
 type ReadOwner struct {

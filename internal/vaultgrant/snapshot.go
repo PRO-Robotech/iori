@@ -19,10 +19,10 @@ func scopeAddress(scope Scope) store.Address {
 
 func (c *Issuer) checkModel(ctx context.Context, scope Scope) error {
 	query := RegistrationQuery{Address: scopeAddress(scope), Object: scope.AuthzObject,
-		SourceVersion: scope.RegistrationSourceVersion}
+		SourceVersion: scope.RegistrationSourceVersion, ModelRevision: c.config.ModelRevision, ModelDigest: c.config.ModelDigest}
 	fact, err := c.model.CheckRegistration(ctx, query)
 	if err != nil || ctx.Err() != nil || fact.Query != query ||
-		fact.ModelRevision != c.config.ModelRevision || fact.ModelDigest != c.config.ModelDigest {
+		fact.ModelRevision != query.ModelRevision || fact.ModelDigest != query.ModelDigest {
 		return vaultkv.ErrUnavailable
 	}
 	if !fact.Registered {
