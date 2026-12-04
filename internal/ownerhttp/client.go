@@ -1,7 +1,7 @@
 // Copyright (c) PRO-Robotech
 // SPDX-License-Identifier: Apache-2.0
 
-// Package ownerhttp sends bounded JSON requests to a pinned read-only authority.
+// Package ownerhttp sends bounded JSON requests to a pinned mTLS endpoint.
 package ownerhttp
 
 import (
@@ -37,7 +37,7 @@ var (
 	ErrUnavailable     = errors.New("owner transport unavailable")
 
 	peerPattern       = regexp.MustCompile(`^spiffe://[a-z0-9._-]{1,255}((/[A-Za-z0-9._-]+)+)$`)
-	endpointPath      = regexp.MustCompile(`^(/[A-Za-z0-9._~-]+)+$`)
+	endpointPath      = regexp.MustCompile(`^(/[A-Za-z0-9._~-]+)+(:[A-Za-z][A-Za-z0-9]*)?$`)
 	subjectAltNameOID = asn1.ObjectIdentifier{2, 5, 29, 17}
 )
 
@@ -173,44 +173,64 @@ func MatchesPeerURI(cert *x509.Certificate, want string) bool {
 // Post sends one request to the configured endpoint. The caller validates the
 // authority-specific response schema and meaning.
 func (c *Client) Post(ctx context.Context, payload []byte) ([]byte, error) {
+	raw, _, err := c.post(ctx, payload, "", "")
+	return raw, err
+}
+
+// PostMutation sends the original bearer and idempotency key in one exchange
+// with the pinned mTLS endpoint. It also returns a bounded JSON error response
+// and its status so the caller can validate the application error contract.
+func (c *Client) PostMutation(ctx context.Context, payload []byte, bearer, key string) ([]byte, int, error) {
+	if !ioriclient.ValidMutationCredentials(bearer, key) {
+		return nil, 0, ErrInvalidRequest
+	}
+	return c.post(ctx, payload, bearer, key)
+}
+
+func (c *Client) post(ctx context.Context, payload []byte, bearer, key string) ([]byte, int, error) {
 	if c == nil || c.http == nil {
-		return nil, ErrUnavailable
+		return nil, 0, ErrUnavailable
 	}
 	if len(payload) > c.requestLimit || !utf8.Valid(payload) || !json.Valid(payload) {
-		return nil, ErrInvalidRequest
+		return nil, 0, ErrInvalidRequest
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return nil, ErrUnavailable
+		return nil, 0, ErrUnavailable
 	}
 	req.GetBody = nil
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Cache-Control", "no-store")
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		req.Header.Set("Idempotency-Key", key)
+	}
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, ErrUnavailable
+		return nil, 0, ErrUnavailable
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || ctx.Err() != nil {
-		return nil, ErrUnavailable
+	status := resp.StatusCode
+	if ctx.Err() != nil || (status != http.StatusOK && (bearer == "" || status < 400 || status >= 600)) {
+		return nil, 0, ErrUnavailable
 	}
 	if len(resp.Header.Values("Content-Type")) != 1 || len(resp.Header.Values("Content-Encoding")) != 0 ||
 		resp.ContentLength > int64(c.responseLimit) {
-		return nil, ErrInvalidResponse
+		return nil, 0, ErrInvalidResponse
 	}
 	mediaType, parameters, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if charset, present := parameters["charset"]; err != nil || mediaType != "application/json" ||
 		(present && !strings.EqualFold(charset, "utf-8")) {
-		return nil, ErrInvalidResponse
+		return nil, 0, ErrInvalidResponse
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(c.responseLimit)+1))
 	if err != nil || ctx.Err() != nil {
-		return nil, ErrUnavailable
+		return nil, 0, ErrUnavailable
 	}
 	if len(raw) > c.responseLimit || !utf8.Valid(raw) || !json.Valid(raw) {
-		return nil, ErrInvalidResponse
+		return nil, 0, ErrInvalidResponse
 	}
-	return raw, nil
+	return raw, status, nil
 }
