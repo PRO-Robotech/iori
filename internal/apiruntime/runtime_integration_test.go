@@ -211,6 +211,57 @@ func TestAPIRuntime(t *testing.T) {
 	list(publicToken, codes.Unauthenticated)
 	list(dualToken, codes.Unauthenticated)
 
+	t.Run("operations_metrics", func(t *testing.T) {
+		const unknownPath = "/unmatched/synthetic-metric-leak"
+		code, _ := runtimeRefRequest(t, public, http.MethodGet, "https://"+ports[0]+unknownPath, publicToken, "", "")
+		if code != http.StatusNotFound {
+			t.Fatalf("unknown public path: HTTP %d", code)
+		}
+		code, _ = runtimeRefRequest(t, public, http.MethodGet, "https://"+ports[0]+"/metrics", publicToken, "", "")
+		if code != http.StatusNotFound {
+			t.Fatalf("metrics exposed on the public surface: HTTP %d", code)
+		}
+		ops := &http.Client{Timeout: time.Second}
+		scrape, err := ops.Get("http://" + ports[2] + "/metrics")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer scrape.Body.Close()
+		if scrape.StatusCode != http.StatusOK {
+			t.Fatalf("operations metrics: HTTP %d", scrape.StatusCode)
+		}
+		const scrapeLimit = 512 << 10
+		body, err := io.ReadAll(io.LimitReader(scrape.Body, scrapeLimit+1))
+		if err != nil || len(body) > scrapeLimit {
+			t.Fatalf("operations metrics exceeded the fixture scrape limit or failed to read: %v", err)
+		}
+		metrics := string(body)
+		for _, series := range []string{
+			`iori_http_server_handled_total{http_status="200",rpc="/kacho.cloud.iori.v1.EnvironmentService/Get",variant="default"} `,
+			`iori_http_server_handled_total{http_status="401",rpc="/kacho.cloud.iori.v1.EnvironmentService/Get",variant="default"} 2`,
+			`iori_http_server_handled_total{http_status="503",rpc="/kacho.cloud.iori.v1.ConfigService/Get",variant="values"} 3`,
+			`iori_http_server_handled_total{http_status="404",rpc="unmatched",variant="default"} 2`,
+			`iori_http_server_handling_seconds_count{outcome="ok",rpc="/kacho.cloud.iori.v1.ConfigService/Get",variant="values"} 1`,
+			`kacho_grpc_server_handled_total{grpc_code="OK",grpc_method="ListTargets",grpc_service="kacho.cloud.iori.v1.InternalControllerService",listener="internal"} 1`,
+			`kacho_grpc_server_handled_total{grpc_code="Unauthenticated",grpc_method="ListTargets",grpc_service="kacho.cloud.iori.v1.InternalControllerService",listener="internal"} 2`,
+			`kacho_grpc_server_handling_seconds_count{grpc_method="ListTargets",grpc_service="kacho.cloud.iori.v1.InternalControllerService",listener="internal",outcome="ok"} 1`,
+		} {
+			check := series
+			if !strings.HasSuffix(series, " ") {
+				check += "\n"
+			}
+			if !strings.Contains(metrics, check) {
+				t.Errorf("metrics are missing %s", series)
+			}
+		}
+		for _, sensitive := range []string{runtimeAccount, runtimeProject, runtimeEnv, runtimeVaultItemID,
+			runtimeVaultValue, publicToken, privateToken, "synthetic-metric-leak"} {
+			if strings.Contains(metrics, sensitive) {
+				t.Fatal("metrics contain a request-specific value")
+			}
+		}
+	})
+
 	stop()
 	select {
 	case err := <-done:

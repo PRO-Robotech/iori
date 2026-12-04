@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/grpcsrv"
 	"google.golang.org/grpc"
 
 	"github.com/PRO-Robotech/iori/internal/access"
@@ -48,6 +49,8 @@ type Dependencies struct {
 	CheckDatabase           func(context.Context) error
 	CheckMutationDurability func(context.Context) error
 	Metrics                 http.Handler
+	PublicMetrics           *apihttp.Metrics
+	PrivateMetrics          *grpcsrv.ServerLatency
 }
 
 // ErrShutdownTimeout reports expiry of the shared listener drain budget.
@@ -79,11 +82,11 @@ func New(cfg Config, deps Dependencies) (*Server, error) {
 		return nil, errors.New("API requires an enabled controller service")
 	}
 	probes := newProbes(deps.CheckDatabase, deps.CheckMutationDurability, deps.Metrics)
-	public, err := apihttp.NewWithAdmission(deps.Service, deps.PublicAuthority, cfg.CeremonyAvailable, probes.accepting.Load)
+	public, err := apihttp.NewObserved(deps.Service, deps.PublicAuthority, cfg.CeremonyAvailable, probes.accepting.Load, deps.PublicMetrics)
 	if err != nil {
 		return nil, errors.New("could not register public API")
 	}
-	private, err := apigrpc.NewWithAdmission(cfg.PrivateCertificate, cfg.ControllerRoots, deps.ControllerVerifier, controller, controller.Operations(), probes.accepting.Load)
+	private, err := apigrpc.NewObserved(cfg.PrivateCertificate, cfg.ControllerRoots, deps.ControllerVerifier, controller, controller.Operations(), probes.accepting.Load, deps.PrivateMetrics)
 	if err != nil {
 		return nil, errors.New("could not register private API")
 	}

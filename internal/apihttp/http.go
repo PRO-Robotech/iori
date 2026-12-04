@@ -54,6 +54,11 @@ func New(svc *service.Service, authority access.Authority, ceremonyAvailable boo
 // NewWithAdmission allows the serving process to stop admitting new requests
 // while completing requests that have already entered the public API.
 func NewWithAdmission(svc *service.Service, authority access.Authority, ceremonyAvailable bool, accepting func() bool) (http.Handler, error) {
+	return NewObserved(svc, authority, ceremonyAvailable, accepting, nil)
+}
+
+// NewObserved includes the whole HTTP request in the installed server's metrics.
+func NewObserved(svc *service.Service, authority access.Authority, ceremonyAvailable bool, accepting func() bool, metrics *Metrics) (http.Handler, error) {
 	if svc == nil || authority == nil {
 		return nil, errors.New("HTTP edge requires its service and credential authority")
 	}
@@ -84,7 +89,7 @@ func NewWithAdmission(svc *service.Service, authority access.Authority, ceremony
 		}
 	}
 	return &edge{
-		next: mux, authority: authority, ceremonyAvailable: ceremonyAvailable, accepting: accepting,
+		next: mux, authority: authority, ceremonyAvailable: ceremonyAvailable, accepting: accepting, metrics: metrics,
 		reservationsEnabled: applications != nil, confirmationEnabled: svc.ConfirmationEnabled(), catalogEnabled: svc.CatalogEnabled(),
 		historyEnabled: svc.HistoryEnabled(), auditEnabled: svc.AuditEnabled(), assignmentsEnabled: svc.AssignmentsEnabled(),
 		statusEnabled: svc.StatusEnabled(), vaultEnabled: secrets != nil && configs != nil,
@@ -95,6 +100,7 @@ type edge struct {
 	next                http.Handler
 	authority           access.Authority
 	accepting           func() bool
+	metrics             *Metrics
 	ceremonyAvailable   bool
 	reservationsEnabled bool
 	confirmationEnabled bool
@@ -107,11 +113,27 @@ type edge struct {
 }
 
 func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	requestID := uuid.NewString()
 	w.Header().Set("X-Request-Id", requestID)
 	w.Header().Set("Cache-Control", "no-store")
-	deadline := time.Now().Add(attemptBudget)
-	shape, match := e.route(r.Method, r.URL.Path)
+	deadline := started.Add(attemptBudget)
+	shape, rpc, match := e.route(r.Method, r.URL.Path)
+	if !match {
+		rpc = "unmatched"
+	}
+	// MaxBytesReader needs the underlying net/http writer to close an oversized
+	// request correctly. Only response writes go through the status recorder.
+	bodyWriter := w
+	if e.metrics != nil {
+		variant := "default"
+		if rpc == ioriv1.ConfigService_Get_FullMethodName && r.URL.RawQuery == "includeValues=true" {
+			variant = "values"
+		}
+		measured := &responseStatus{ResponseWriter: w}
+		w = measured
+		defer func() { e.metrics.observe(rpc, variant, measured.code, time.Since(started)) }()
+	}
 	if !match {
 		writeError(w, apierror.NotFound())
 		return
@@ -164,7 +186,7 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	authorized, cancelAuthorization := context.WithDeadline(ctx, actor.ExpiresAt)
 	defer cancelAuthorization()
-	raw, err := readBody(w, r, shape)
+	raw, err := readBody(bodyWriter, r, shape)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -184,64 +206,72 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	e.next.ServeHTTP(w, req)
 }
 
-func (e *edge) route(method, path string) (protoreflect.MessageDescriptor, bool) {
+func (e *edge) route(method, path string) (protoreflect.MessageDescriptor, string, bool) {
 	if e.vaultEnabled {
-		if shape, matched := vaultRoute(method, path); matched {
-			return shape, true
+		if shape, rpc, matched := vaultRoute(method, path); matched {
+			return shape, rpc, true
 		}
 	}
 	if e.reservationsEnabled && method == http.MethodPost {
 		switch path {
 		case "/iori/v1/applications":
-			return (*ioriv1.CreateApplicationRequest)(nil).ProtoReflect().Descriptor(), true
+			return (*ioriv1.CreateApplicationRequest)(nil).ProtoReflect().Descriptor(), ioriv1.ApplicationService_Create_FullMethodName, true
 		case "/iori/v1/environments":
-			return (*ioriv1.CreateEnvironmentRequest)(nil).ProtoReflect().Descriptor(), true
+			return (*ioriv1.CreateEnvironmentRequest)(nil).ProtoReflect().Descriptor(), ioriv1.EnvironmentService_Create_FullMethodName, true
 		}
 	}
-	if e.catalogEnabled && method == http.MethodGet && (path == "/iori/v1/applications" || path == "/iori/v1/environments") {
-		return nil, true
+	if e.catalogEnabled && method == http.MethodGet {
+		switch path {
+		case "/iori/v1/applications":
+			return nil, ioriv1.ApplicationService_List_FullMethodName, true
+		case "/iori/v1/environments":
+			return nil, ioriv1.EnvironmentService_List_FullMethodName, true
+		}
 	}
 	if match := appPath.FindStringSubmatch(path); match != nil {
 		if match[1] == "confirmRegistration" {
-			return (*ioriv1.ConfirmRegistrationInput)(nil).ProtoReflect().Descriptor(), e.confirmationEnabled && method == http.MethodPost
+			return (*ioriv1.ConfirmRegistrationInput)(nil).ProtoReflect().Descriptor(), ioriv1.ApplicationService_ConfirmRegistration_FullMethodName, e.confirmationEnabled && method == http.MethodPost
 		}
-		return nil, e.catalogEnabled && method == http.MethodGet
+		return nil, ioriv1.ApplicationService_Get_FullMethodName, e.catalogEnabled && method == http.MethodGet
 	}
 	if match := envPath.FindStringSubmatch(path); match != nil {
 		switch match[1] {
 		case "validateSpec":
-			return (*ioriv1.ApplicationSpec)(nil).ProtoReflect().Descriptor(), method == http.MethodPost
+			return (*ioriv1.ApplicationSpec)(nil).ProtoReflect().Descriptor(), ioriv1.EnvironmentService_ValidateSpec_FullMethodName, method == http.MethodPost
 		case "replaceSpec":
-			return (*ioriv1.ReplaceSpecInput)(nil).ProtoReflect().Descriptor(), method == http.MethodPost
+			return (*ioriv1.ReplaceSpecInput)(nil).ProtoReflect().Descriptor(), ioriv1.EnvironmentService_ReplaceSpec_FullMethodName, method == http.MethodPost
 		case "confirmRegistration":
-			return (*ioriv1.ConfirmRegistrationInput)(nil).ProtoReflect().Descriptor(), e.confirmationEnabled && method == http.MethodPost
+			return (*ioriv1.ConfirmRegistrationInput)(nil).ProtoReflect().Descriptor(), ioriv1.EnvironmentService_ConfirmRegistration_FullMethodName, e.confirmationEnabled && method == http.MethodPost
 		case "assignController":
-			return (*ioriv1.AssignmentInput)(nil).ProtoReflect().Descriptor(), e.assignmentsEnabled && method == http.MethodPost
+			return (*ioriv1.AssignmentInput)(nil).ProtoReflect().Descriptor(), ioriv1.EnvironmentService_AssignController_FullMethodName, e.assignmentsEnabled && method == http.MethodPost
 		default:
-			return nil, method == http.MethodGet
+			return nil, ioriv1.EnvironmentService_Get_FullMethodName, method == http.MethodGet
 		}
 	}
 	if method == http.MethodGet {
 		if e.assignmentsEnabled && envAssignmentPath.MatchString(path) {
-			return nil, true
+			return nil, ioriv1.EnvironmentService_GetControllerAssignment_FullMethodName, true
 		}
 		if e.statusEnabled && envStatusPath.MatchString(path) {
-			return nil, true
+			return nil, ioriv1.EnvironmentService_GetRevisionStatus_FullMethodName, true
 		}
 		if match := envRecordsPath.FindStringSubmatch(path); match != nil {
 			if match[1] == "specRevisions" {
-				return nil, e.historyEnabled
+				if match[2] == "" {
+					return nil, ioriv1.EnvironmentService_ListSpecRevisions_FullMethodName, e.historyEnabled
+				}
+				return nil, ioriv1.EnvironmentService_GetSpecRevision_FullMethodName, e.historyEnabled
 			}
-			return nil, match[2] == "" && e.auditEnabled
+			return nil, ioriv1.EnvironmentService_ListAuditEvents_FullMethodName, match[2] == "" && e.auditEnabled
 		}
 	}
 	if match := opPath.FindStringSubmatch(path); match != nil {
 		if match[1] == "cancel" {
-			return nil, method == http.MethodPost
+			return nil, operation.OperationService_Cancel_FullMethodName, method == http.MethodPost
 		}
-		return nil, method == http.MethodGet
+		return nil, operation.OperationService_Get_FullMethodName, method == http.MethodGet
 	}
-	return nil, false
+	return nil, "", false
 }
 
 func (e *edge) validateQuery(r *http.Request) error {
@@ -322,24 +352,40 @@ func (e *edge) vaultMutation(method, path string) bool {
 		((method == http.MethodPatch || method == http.MethodDelete) && vaultItemPath.MatchString(path)))
 }
 
-func vaultRoute(method, path string) (protoreflect.MessageDescriptor, bool) {
+type vaultRPCs struct{ list, create, get, update, delete string }
+
+var vaultMethods = map[string]vaultRPCs{
+	"secrets": {ioriv1.SecretService_List_FullMethodName, ioriv1.SecretService_Create_FullMethodName,
+		ioriv1.SecretService_Get_FullMethodName, ioriv1.SecretService_Update_FullMethodName, ioriv1.SecretService_Delete_FullMethodName},
+	"configs": {ioriv1.ConfigService_List_FullMethodName, ioriv1.ConfigService_Create_FullMethodName,
+		ioriv1.ConfigService_Get_FullMethodName, ioriv1.ConfigService_Update_FullMethodName, ioriv1.ConfigService_Delete_FullMethodName},
+}
+
+func vaultRoute(method, path string) (protoreflect.MessageDescriptor, string, bool) {
 	if vaultCollection(path) {
+		rpcs := vaultMethods[strings.TrimPrefix(path, "/iori/v1/")]
 		if method == http.MethodPost {
-			return (*ioriv1.CreateVaultItemRequest)(nil).ProtoReflect().Descriptor(), true
+			return (*ioriv1.CreateVaultItemRequest)(nil).ProtoReflect().Descriptor(), rpcs.create, true
 		}
-		return nil, method == http.MethodGet
+		return nil, rpcs.list, method == http.MethodGet
 	}
 	match := vaultItemPath.FindStringSubmatch(path)
 	if match == nil {
-		return nil, false
+		return nil, "", false
 	}
 	if match[2] != "" {
-		return (*ioriv1.ReadSecretValueInput)(nil).ProtoReflect().Descriptor(), match[1] == "secrets" && method == http.MethodPost
+		return (*ioriv1.ReadSecretValueInput)(nil).ProtoReflect().Descriptor(), ioriv1.SecretService_ReadValue_FullMethodName,
+			match[1] == "secrets" && method == http.MethodPost
 	}
-	if method == http.MethodPatch {
-		return (*ioriv1.UpdateVaultItemInput)(nil).ProtoReflect().Descriptor(), true
+	rpcs := vaultMethods[match[1]]
+	switch method {
+	case http.MethodPatch:
+		return (*ioriv1.UpdateVaultItemInput)(nil).ProtoReflect().Descriptor(), rpcs.update, true
+	case http.MethodDelete:
+		return nil, rpcs.delete, true
+	default:
+		return nil, rpcs.get, method == http.MethodGet
 	}
-	return nil, method == http.MethodGet || method == http.MethodDelete
 }
 
 func validateRevision(value string) error {

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/PRO-Robotech/corelib/grpcsrv"
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -57,6 +58,11 @@ func New(cert tls.Certificate, clientRoots *x509.CertPool, verifier ControllerVe
 // NewWithAdmission allows the serving process to stop admitting new RPCs on
 // established connections without interrupting RPCs already admitted.
 func NewWithAdmission(cert tls.Certificate, clientRoots *x509.CertPool, verifier ControllerVerifier, controller ioriv1.InternalControllerServiceServer, operations operation.OperationServiceServer, accepting func() bool) (*Server, error) {
+	return NewObserved(cert, clientRoots, verifier, controller, operations, accepting, nil)
+}
+
+// NewObserved also measures private RPCs with corelib's server latency metrics.
+func NewObserved(cert tls.Certificate, clientRoots *x509.CertPool, verifier ControllerVerifier, controller ioriv1.InternalControllerServiceServer, operations operation.OperationServiceServer, accepting func() bool, metrics *grpcsrv.ServerLatency) (*Server, error) {
 	if len(cert.Certificate) == 0 || cert.PrivateKey == nil || clientRoots == nil || clientRoots.Equal(x509.NewCertPool()) {
 		return nil, errors.New("private gRPC requires a server certificate and trusted client roots")
 	}
@@ -71,7 +77,7 @@ func NewWithAdmission(cert tls.Certificate, clientRoots *x509.CertPool, verifier
 			MinVersion:   tls.VersionTLS12,
 		})),
 		grpc.MaxRecvMsgSize(maxReceiveSize),
-		grpc.UnaryInterceptor(admit(verifier, accepting)),
+		grpc.ChainUnaryInterceptor(metrics.UnaryServerInterceptor(grpcsrv.ListenerInternal), admit(verifier, accepting)),
 	)
 	ioriv1.RegisterInternalControllerServiceServer(server, controller)
 	operation.RegisterOperationServiceServer(server, operations)

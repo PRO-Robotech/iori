@@ -11,12 +11,14 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/corelib/db"
+	"github.com/PRO-Robotech/corelib/grpcsrv"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apigrpc"
+	"github.com/PRO-Robotech/iori/internal/apihttp"
 	"github.com/PRO-Robotech/iori/internal/apiserver"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
@@ -153,10 +155,18 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 	if err := metrics.Register(db.NewPoolStatsCollector("iori", "runtime", pool)); err != nil {
 		return nil, errors.New("could not configure PostgreSQL metrics")
 	}
+	publicMetrics, err := apihttp.NewMetrics(metrics)
+	if err != nil {
+		return nil, errors.New("could not configure public HTTP metrics")
+	}
+	privateMetrics, err := grpcsrv.NewServerLatency(metrics)
+	if err != nil {
+		return nil, errors.New("could not configure private gRPC metrics")
+	}
 	host, err := apiserver.New(cfg.Listeners, apiserver.Dependencies{
 		Service: svc, PublicAuthority: public, PrivateAuthority: worker, ControllerVerifier: controller,
 		CheckDatabase: repository.CheckDatabase, CheckMutationDurability: repository.CheckMutationDurability,
-		Metrics: promhttp.HandlerFor(metrics, promhttp.HandlerOpts{}),
+		Metrics: promhttp.HandlerFor(metrics, promhttp.HandlerOpts{}), PublicMetrics: publicMetrics, PrivateMetrics: privateMetrics,
 	})
 	if err != nil {
 		return nil, err
