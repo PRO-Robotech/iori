@@ -88,7 +88,11 @@ BEGIN
     IF bucket.credit >= token_credit THEN
         bucket.credit := bucket.credit - token_credit;
     ELSE
-        retry_microseconds := (token_credit - bucket.credit + rate - 1) / rate;
+        -- A backward clock holds the refill anchor ahead of the current time.
+        -- Include that lag in the hint, bounded by the transport's 300 s cap.
+        retry_microseconds := LEAST(300000000,
+            (token_credit - bucket.credit + rate - 1) / rate
+                + GREATEST(0, EXTRACT(EPOCH FROM (bucket.refilled_at - observed_at)) * 1000000))::bigint;
     END IF;
 
     UPDATE iori.request_quotas AS q

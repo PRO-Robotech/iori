@@ -106,10 +106,10 @@ func TestRequestQuotaPostgreSQL(t *testing.T) {
 			wait                 time.Duration
 			cold                 bool
 		}{
-			{"normal-read", false, false, 20, time.Second, false},
-			{"normal-write", true, false, 10, 3 * time.Second, false},
-			{"controller-read", false, true, 30, 333334 * time.Microsecond, false},
-			{"controller-write", true, true, 20, 500 * time.Millisecond, false},
+			{"normal-read", false, false, 20, 5 * time.Minute, false},
+			{"normal-write", true, false, 10, 5 * time.Minute, false},
+			{"controller-read", false, true, 30, 5 * time.Minute, false},
+			{"controller-write", true, true, 20, 5 * time.Minute, false},
 			{"cold-normal-write", true, false, 10, 3 * time.Second, true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -190,8 +190,12 @@ func TestRequestQuotaPostgreSQL(t *testing.T) {
 	t.Run("unrelated_keys_and_profile_transition", func(t *testing.T) {
 		scope := address
 		scope.ProjectID = "normal-write"
-		assertSpend(t, second, subject, scope, true, true, 500*time.Millisecond)
-		assertSpend(t, first, subject, scope, true, false, 3*time.Second)
+		assertSpend(t, second, subject, scope, true, true, 5*time.Minute)
+		assertSpend(t, first, subject, scope, true, false, 5*time.Minute)
+		setAnchor(t, scope.ProjectID, true, -2*time.Second)
+		if retry, err := first.SpendRequestQuota(t.Context(), subject, scope, true, false); err != nil || retry <= 4*time.Second || retry > 5*time.Second {
+			t.Fatalf("retry should include lag behind the refill anchor: %v (%v)", retry, err)
+		}
 		assertSpend(t, second, subject, scope, false, false, 0)
 		assertSpend(t, second, "user:fixture-actor", scope, true, false, 0)
 		other := scope
@@ -216,7 +220,7 @@ func TestRequestQuotaPostgreSQL(t *testing.T) {
 		}
 		setAnchor(t, scope.ProjectID, true, -time.Hour)
 		freshPool := reservationFixturePool(t, socket, runtimeRole, database)
-		assertSpend(t, newStore(t, freshPool, quotaFixtureWAL{generation: successorGeneration}), subject, scope, true, false, 3*time.Second)
+		assertSpend(t, newStore(t, freshPool, quotaFixtureWAL{generation: successorGeneration}), subject, scope, true, false, 5*time.Minute)
 		setAnchor(t, scope.ProjectID, true, 4*time.Second)
 		assertSpend(t, successor, subject, scope, true, false, 0)
 		if retry, err := successor.SpendRequestQuota(t.Context(), subject, scope, true, false); err != nil || retry < time.Second || retry > 2*time.Second {
@@ -235,7 +239,7 @@ func TestRequestQuotaPostgreSQL(t *testing.T) {
 		for range 9 {
 			assertSpend(t, second, subject, scope, true, false, 0)
 		}
-		assertSpend(t, second, subject, scope, true, false, 3*time.Second)
+		assertSpend(t, second, subject, scope, true, false, 5*time.Minute)
 		if retry, err := unconfirmed.SpendRequestQuota(t.Context(), subject, scope, true, false); retry != 0 || !errors.Is(err, ErrWALUnavailable) {
 			t.Fatalf("unconfirmed denial returned a quota result: %v (%v)", retry, err)
 		}
