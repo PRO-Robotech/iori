@@ -167,6 +167,8 @@ Job привязан к digest мигратора. Повторное приме
 
 Каждый `tls` содержит абсолютные пути `certificateFile`, `keyFile` и `caFile`. Используйте отдельные удостоверения с полномочиями соответствующего владельца. Сборка запуска создаёт клиентов маршрутов, БД и Vault из конфигурации установки. Проверка исходного удостоверения в этих клиентах использует тот же экземпляр допуска Kaname, что и публичный API. Для выдачи Vault используется тот же защищённый WAL репозиторий PostgreSQL, что и для обработчиков API. Планирование и размещение используют один закреплённый профиль. Настройте для каждой планируемой цели владельца read-back и доверенный ключ барьера с той же парой `kind,targetId`. Для запуска также обязательны точная регистрация и отдельные авторитеты модели, read-back роли и обмена Vault. [Сборка запуска](../../internal/apiconfig/start.go)
 
+Для отдельного канала проверки точечного отзыва задайте `runtime.publicKaname.sessionRevocation` с `address` в формате `host:port` и собственным `tls`. На этот адрес Iori направляет только `InternalSessionRevocationsService.IsRevoked`. По `iamAddress` продолжают идти проверки прав. Профиль базового соединения используется для `IsRevoked` при конфигурации без отдельного канала. При ошибке отдельного канала запрос завершается с `DEPENDENCY_UNAVAILABLE`.
+
 В `platform.vault.metadataKey` укажите `issuer`, `keyId` и абсолютный `seedFile` с 32 сырыми байтами Ed25519 seed. Файл seed доступен для чтения только процессу. В `roleKey` укажите `issuer`, `keyId` и `publicKey` владельца read-back как 32 исходных байта Ed25519 в base64url без padding. В `roleOwner.owner` укажите `origin`, `peerUri` и `tls` для закрытого `/v1/read-back-role`. `roleOwner.timeout` по умолчанию равен `3s` и ограничен оставшимся сроком делегирования. В `grant` укажите отдельный `issuer`, `audience`, `keyId` и абсолютный `publicKeyFile` с одним RSA-ключом в формате PKIX `PUBLIC KEY` PEM. Для публичного API, контроллера, обмена и grant нужны разные аудитории. Для метаданных, роли, подтверждения регистрации и барьера назначения нужны разные ключи подписи. [Интерфейс владельца роли](../product/production/kaname-adapter.md#интерфейс-владельца-роли-vault)
 
 Возьмите `profileDigest` из утверждённого профиля фактического Vault. Перед установкой сверьте origin, namespace, auth mount и его accessor, KV mount, issuer и audience выдачи и конфигурацию Vault Identity. Пустой `namespace` задаёт корневой namespace. Сроки токена задаются целыми секундами и должны соблюдать `1 ≤ tokenTtlSeconds ≤ tokenExplicitMaxTtlSeconds ≤ 5`. `caller` — точный SPIFFE URI клиентского mTLS-профиля обмена. [Контракт выпуска и read-back](../product/production/kaname-adapter.md#d2d5-односторонний-exchangevaultgrant)
@@ -184,7 +186,7 @@ Job привязан к digest мигратора. Повторное приме
 
 ### Портал браузерного входа
 
-`iori-portal` обслуживает одну пару origin портала и Iori API. Закрепите его версию вместе с API и CLI. Создайте confidential-клиент Kaname с точным callback `https://portal.example.org/cli/v1/oauth/callback`, проверьте опубликованные `client_id`, issuer и аудиторию Iori. Для первого входа на origin издателя должен работать штатный вход Kaname или консоли Kachō по `/login?returnTo=…`, возвращающий браузер на `/iam/v1/authorize` того же origin. Настройте отдельный read-only профиль mTLS интроспекции и проверки отзыва. Держите секрет OAuth-клиента в защищённом файле портала. [Каналы Kaname](../product/production/integration-contracts.md#d1d2-kaname-доверенный-край-и-регистрация) · [Договор CLI](cli.md#http-контракт-портального-моста)
+`iori-portal` обслуживает одну пару origin портала и Iori API. Закрепите его версию вместе с API и CLI. До создания confidential-клиента настройте на стороне Kaname единственную аудиторию Iori. Создайте клиент с точным callback `https://portal.example.org/cli/v1/oauth/callback`, проверьте опубликованные `client_id`, issuer и аудиторию Iori. Для первого входа на origin издателя должен работать штатный вход Kaname или консоли Kachō по `/login?returnTo=…`, возвращающий браузер на `/iam/v1/authorize` того же origin. Настройте защищённый путь к интроспекции и отдельный read-only путь к `IsRevoked`. Держите секрет OAuth-клиента в защищённом файле портала. [Каналы Kaname](../product/production/integration-contracts.md#d1d2-kaname-доверенный-край-и-регистрация) · [Договор CLI](cli.md#http-контракт-портального-моста)
 
 ```json
 {
@@ -211,6 +213,14 @@ Job привязан к digest мигратора. Повторное приме
       "certificateFile": "/etc/iori/inspection.pem",
       "keyFile": "/run/iori/inspection.key",
       "caFile": "/etc/iori/kaname-internal-ca.pem"
+    },
+    "sessionRevocation": {
+      "address": "kaname-revocation.example.org:9443",
+      "tls": {
+        "certificateFile": "/etc/iori/revocation-client.pem",
+        "keyFile": "/run/iori/revocation-client.key",
+        "caFile": "/etc/iori/revocation-ca.pem"
+      }
     },
     "timeout": "5s"
   }

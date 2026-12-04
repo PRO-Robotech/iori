@@ -32,17 +32,18 @@ type PortalConfig struct {
 }
 
 type PortalKaname struct {
-	Origin           string               `json:"origin"`
-	Issuer           string               `json:"issuer"`
-	Audience         string               `json:"audience"`
-	ClientID         string               `json:"clientId"`
-	ClientSecretFile string               `json:"clientSecretFile"`
-	OAuthCAFile      string               `json:"oauthCaFile"`
-	Keys             []ioricred.KeyConfig `json:"keys"`
-	IntrospectionURL string               `json:"introspectionUrl"`
-	IAMAddress       string               `json:"iamAddress"`
-	InspectionTLS    MTLS                 `json:"inspectionTls"`
-	Timeout          Duration             `json:"timeout"`
+	Origin            string                   `json:"origin"`
+	Issuer            string                   `json:"issuer"`
+	Audience          string                   `json:"audience"`
+	ClientID          string                   `json:"clientId"`
+	ClientSecretFile  string                   `json:"clientSecretFile"`
+	OAuthCAFile       string                   `json:"oauthCaFile"`
+	Keys              []ioricred.KeyConfig     `json:"keys"`
+	IntrospectionURL  string                   `json:"introspectionUrl"`
+	IAMAddress        string                   `json:"iamAddress"`
+	InspectionTLS     MTLS                     `json:"inspectionTls"`
+	SessionRevocation *KanameSessionRevocation `json:"sessionRevocation,omitempty"`
+	Timeout           Duration                 `json:"timeout"`
 }
 
 // OpenPortal prepares a standalone HTTPS bridge. It opens no ports until the
@@ -111,6 +112,13 @@ func (c PortalKaname) open(redirectURI string) (*cliportal.Kaname, error) {
 	if err != nil {
 		return nil, err
 	}
+	admission := access.KanameConfig{
+		IntrospectionURL: c.IntrospectionURL, IAMAddress: c.IAMAddress, Issuer: c.Issuer, Audience: c.Audience,
+		PortalClientID: c.ClientID, Timeout: c.Timeout.Value(), TLSConfig: inspectionTLS,
+	}
+	if err := c.SessionRevocation.configure(&admission); err != nil {
+		return nil, err
+	}
 	return cliportal.NewKaname(cliportal.KanameConfig{
 		Origin: c.Origin, RedirectURI: redirectURI, ClientID: c.ClientID, ClientSecret: string(value),
 		TLSConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}, Timeout: c.Timeout.Value(),
@@ -118,10 +126,7 @@ func (c PortalKaname) open(redirectURI string) (*cliportal.Kaname, error) {
 			Issuer: c.Issuer, Audience: c.Audience, PortalClientID: c.ClientID, Keys: c.Keys,
 			ReadKeyPEM: func(path string, limit int) ([]byte, error) { return readMaterial(path, limit, false) },
 		},
-		LiveAdmission: access.KanameConfig{
-			IntrospectionURL: c.IntrospectionURL, IAMAddress: c.IAMAddress, Issuer: c.Issuer, Audience: c.Audience,
-			PortalClientID: c.ClientID, Timeout: c.Timeout.Value(), TLSConfig: inspectionTLS,
-		},
+		LiveAdmission: admission,
 	})
 }
 

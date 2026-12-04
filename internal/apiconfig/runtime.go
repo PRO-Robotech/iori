@@ -27,13 +27,37 @@ type RuntimeConfig struct {
 }
 
 type KanameAdmission struct {
-	IntrospectionURL      string            `json:"introspectionUrl"`
-	IAMAddress            string            `json:"iamAddress"`
-	Audience              string            `json:"audience"`
-	PortalClientID        string            `json:"portalClientId"`
-	ServiceAccountClients map[string]string `json:"serviceAccountClients"`
-	TLS                   MTLS              `json:"tls"`
-	Timeout               Duration          `json:"timeout"`
+	IntrospectionURL      string                   `json:"introspectionUrl"`
+	IAMAddress            string                   `json:"iamAddress"`
+	Audience              string                   `json:"audience"`
+	PortalClientID        string                   `json:"portalClientId"`
+	ServiceAccountClients map[string]string        `json:"serviceAccountClients"`
+	TLS                   MTLS                     `json:"tls"`
+	SessionRevocation     *KanameSessionRevocation `json:"sessionRevocation,omitempty"`
+	Timeout               Duration                 `json:"timeout"`
+}
+
+// KanameSessionRevocation names the owner endpoint and client identity for
+// session revocation checks.
+type KanameSessionRevocation struct {
+	Address string `json:"address"`
+	TLS     MTLS   `json:"tls"`
+}
+
+func (c *KanameSessionRevocation) configure(admission *access.KanameConfig) error {
+	if c == nil {
+		return nil
+	}
+	if c.Address == "" {
+		return errors.New("sessionRevocation requires an explicit gRPC address")
+	}
+	credentials, err := c.TLS.Load()
+	if err != nil {
+		return fmt.Errorf("load sessionRevocation TLS: %w", err)
+	}
+	admission.RevocationAddress = c.Address
+	admission.RevocationTLSConfig = credentials
+	return nil
 }
 
 func (c KanameAdmission) load(issuer string) (access.KanameConfig, error) {
@@ -41,11 +65,15 @@ func (c KanameAdmission) load(issuer string) (access.KanameConfig, error) {
 	if err != nil {
 		return access.KanameConfig{}, err
 	}
-	return access.KanameConfig{
+	admission := access.KanameConfig{
 		IntrospectionURL: c.IntrospectionURL, IAMAddress: c.IAMAddress,
 		Issuer: issuer, Audience: c.Audience, PortalClientID: c.PortalClientID,
 		ServiceAccountClients: c.ServiceAccountClients, TLSConfig: credentials, Timeout: c.Timeout.Value(),
-	}, nil
+	}
+	if err := c.SessionRevocation.configure(&admission); err != nil {
+		return access.KanameConfig{}, err
+	}
+	return admission, nil
 }
 
 type RegistrationConfig struct {

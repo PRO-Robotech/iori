@@ -70,6 +70,79 @@ func TestKanameExactAndFresh(t *testing.T) {
 	}
 }
 
+func TestKanameSeparateRevocationChannel(t *testing.T) {
+	config, iam := testAuthorityConfig(t, testJWT(t, testClaims()))
+	revocation := &testKaname{t: t}
+	revocationServer := grpc.NewServer()
+	iamv1.RegisterInternalSessionRevocationsServiceServer(revocationServer, revocation)
+	t.Cleanup(revocationServer.Stop)
+	endpoint, clientTLS := startAuthorityServer(t, revocationServer)
+	config.RevocationAddress = endpoint.Listener.Addr().String()
+	config.RevocationTLSConfig = clientTLS
+	authority := openTestAuthority(t, config)
+
+	ctx := WithTraceID(t.Context(), "request-123")
+	ctx = metadata.AppendToOutgoingContext(ctx, "x-presented-principal", "user:fake")
+	actor, err := authority.Authenticate(ctx, iam.bearer)
+	if err != nil {
+		t.Fatalf("authenticate through separate revocation channel: %v", err)
+	}
+	iam.allowed.Store(true)
+	allowed, err := authority.Check(ctx, actor, "iori_environment:env1", "v_writespec")
+	if err != nil || !allowed || iam.checks.Load() != 1 || iam.introspections.Load() != 2 ||
+		revocation.sessionChecks.Load() != 2 || iam.sessionChecks.Load() != 0 || revocation.checks.Load() != 0 {
+		t.Fatalf("authorities did not receive their separate calls: %v, %v", allowed, err)
+	}
+
+	revocation.revoked.Store(true)
+	if err := authority.Revalidate(ctx, actor); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("independent revocation result = %v", err)
+	}
+	revocation.sessionFailure.Store(true)
+	allowed, err = authority.Check(ctx, actor, "iori_environment:env1", "v_writespec")
+	if allowed || !errors.Is(err, ErrUnavailable) || iam.checks.Load() != 1 ||
+		revocation.sessionChecks.Load() != 4 || iam.sessionChecks.Load() != 0 {
+		t.Fatalf("failed revocation endpoint did not stop permission check: %v, %v", allowed, err)
+	}
+
+	config.RevocationTLSConfig = clientTLS.Clone()
+	config.RevocationTLSConfig.ServerName = "wrong-authority.example"
+	mismatched := openTestAuthority(t, config)
+	if _, err := mismatched.Authenticate(ctx, iam.bearer); !errors.Is(err, ErrUnavailable) ||
+		revocation.sessionChecks.Load() != 4 || iam.sessionChecks.Load() != 0 {
+		t.Fatalf("unverified revocation host reached authority or fallback: %v", err)
+	}
+}
+
+func TestKanameRejectsIncompleteRevocationChannel(t *testing.T) {
+	config, _ := testAuthorityConfig(t, testJWT(t, testClaims()))
+	config.RevocationAddress = "revocation.example:443"
+	config.RevocationTLSConfig = config.TLSConfig.Clone()
+	for _, test := range []struct {
+		name   string
+		change func(*KanameConfig)
+	}{
+		{"missing address", func(c *KanameConfig) { c.RevocationAddress = "" }},
+		{"URL", func(c *KanameConfig) { c.RevocationAddress = "https://revocation.example:443" }},
+		{"zero port", func(c *KanameConfig) { c.RevocationAddress = "revocation.example:0" }},
+		{"missing TLS", func(c *KanameConfig) { c.RevocationTLSConfig = nil }},
+		{"unverified TLS", func(c *KanameConfig) { c.RevocationTLSConfig.InsecureSkipVerify = true }},
+		{"missing explicit roots", func(c *KanameConfig) { c.RevocationTLSConfig.RootCAs = nil }},
+		{"empty roots", func(c *KanameConfig) { c.RevocationTLSConfig.RootCAs = x509.NewCertPool() }},
+		{"missing certificate", func(c *KanameConfig) { c.RevocationTLSConfig.Certificates = nil }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			bad := config
+			bad.RevocationTLSConfig = config.RevocationTLSConfig.Clone()
+			test.change(&bad)
+			if authority, err := NewKaname(bad); err == nil {
+				_ = authority.Close()
+				t.Fatal("invalid separate revocation configuration passed")
+			}
+		})
+	}
+}
+
 func TestKanameLateTokenCutoffAndAttemptExpiry(t *testing.T) {
 	for _, test := range []struct {
 		name       string
@@ -360,19 +433,39 @@ func newAuthority(t *testing.T) (*Kaname, *testKaname) {
 
 func newAuthorityFor(t *testing.T, bearer string) (*Kaname, *testKaname) {
 	t.Helper()
+	config, fixture := testAuthorityConfig(t, bearer)
+	return openTestAuthority(t, config), fixture
+}
+
+func testAuthorityConfig(t *testing.T, bearer string) (KanameConfig, *testKaname) {
+	t.Helper()
 	fixture := &testKaname{t: t, bearer: bearer}
 	fixture.introspectionReply.Store(&testReply{code: 200, body: `{"active":true}`})
 	grpcServer := grpc.NewServer()
 	iamv1.RegisterInternalIAMServiceServer(grpcServer, fixture)
 	iamv1.RegisterInternalSessionRevocationsServiceServer(grpcServer, fixture)
 	t.Cleanup(grpcServer.Stop)
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server, clientTLS := startAuthorityServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc") {
 			grpcServer.ServeHTTP(w, r)
 			return
 		}
 		fixture.serveIntrospection(w, r)
 	}))
+	return KanameConfig{
+		IntrospectionURL: server.URL + introspectionPath,
+		IAMAddress:       server.Listener.Addr().String(),
+		Issuer:           testIssuer,
+		Audience:         testAudience,
+		PortalClientID:   "portal",
+		TLSConfig:        clientTLS,
+		Timeout:          2 * time.Second,
+	}, fixture
+}
+
+func startAuthorityServer(t *testing.T, handler http.Handler) (*httptest.Server, *tls.Config) {
+	t.Helper()
+	server := httptest.NewUnstartedServer(handler)
 	clientCertificate, clientCA := testCertificate(t)
 	clientRoots := x509.NewCertPool()
 	clientRoots.AddCert(clientCA)
@@ -382,20 +475,17 @@ func newAuthorityFor(t *testing.T, bearer string) (*Kaname, *testKaname) {
 	t.Cleanup(server.Close)
 	serverRoots := x509.NewCertPool()
 	serverRoots.AddCert(server.Certificate())
-	authority, err := NewKaname(KanameConfig{
-		IntrospectionURL: server.URL + introspectionPath,
-		IAMAddress:       server.Listener.Addr().String(),
-		Issuer:           testIssuer,
-		Audience:         testAudience,
-		PortalClientID:   "portal",
-		TLSConfig:        &tls.Config{RootCAs: serverRoots, Certificates: []tls.Certificate{clientCertificate}},
-		Timeout:          2 * time.Second,
-	})
+	return server, &tls.Config{RootCAs: serverRoots, Certificates: []tls.Certificate{clientCertificate}}
+}
+
+func openTestAuthority(t *testing.T, config KanameConfig) *Kaname {
+	t.Helper()
+	authority, err := NewKaname(config)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = authority.Close() })
-	return authority, fixture
+	return authority
 }
 
 func testCertificate(t *testing.T) (tls.Certificate, *x509.Certificate) {

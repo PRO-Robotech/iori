@@ -127,4 +127,35 @@ func TestOpenPortalRequiresProtectedInstallation(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("dedicated session revocation", func(t *testing.T) {
+		revocationCert, revocationKey := writeInstallationCertificate(t, protectedFixtureDir(t))
+		profile := KanameSessionRevocation{
+			Address: "session-owner.test:9443",
+			TLS:     MTLS{CertificateFile: revocationCert, KeyFile: revocationKey, CAFile: revocationCert},
+		}
+		config["kaname"].(map[string]any)["sessionRevocation"] = &profile
+		encoded, err := json.Marshal(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, closePortal, err := OpenPortal(writeFile(t, dir, "portal-revocation.json", encoded, 0600))
+		if err != nil || closePortal == nil {
+			t.Fatalf("valid dedicated revocation profile did not open the portal: %v", err)
+		}
+		defer closePortal()
+
+		profile.TLS.KeyFile = ""
+		encoded, err = json.Marshal(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, closeInvalid, err := OpenPortal(writeFile(t, dir, "portal-revocation-invalid.json", encoded, 0600))
+		if closeInvalid != nil {
+			defer closeInvalid()
+		}
+		if err == nil || !strings.Contains(err.Error(), "load sessionRevocation TLS") {
+			t.Fatalf("portal accepted a dedicated revocation profile without a private key: %v", err)
+		}
+	})
 }

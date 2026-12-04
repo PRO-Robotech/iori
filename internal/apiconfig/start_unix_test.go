@@ -36,6 +36,10 @@ func TestInstalledRuntimeConfiguration(t *testing.T) {
 		loaded.Preconditions == nil || loaded.Cursors == nil || loaded.VaultKeys == nil {
 		t.Fatal("installation trust or keys were lost")
 	}
+	if loaded.PublicKaname.RevocationAddress != "" || loaded.PublicKaname.RevocationTLSConfig != nil ||
+		loaded.PrivateKaname.RevocationAddress != "" || loaded.PrivateKaname.RevocationTLSConfig != nil {
+		t.Fatal("legacy installation configured a dedicated revocation transport")
+	}
 	peer := "spiffe://test/controller-1"
 	if profile, found, err := loaded.Controllers.ReadControllerProfile(t.Context(), peer); err != nil || !found ||
 		profile.SubjectID != "service_account:controller-1" {
@@ -96,6 +100,57 @@ func TestInstalledRuntimeConfiguration(t *testing.T) {
 	}
 	if _, _, err := OpenRuntime(t.Context(), withoutPlatformField(t, path, "vault"), InstalledAuthorities{}); err == nil || !strings.Contains(err.Error(), "configure Vault profile") {
 		t.Fatalf("startup without installed Vault profile = %v", err)
+	}
+}
+
+func TestKanameAdmissionLoadsSessionRevocation(t *testing.T) {
+	baseCert, baseKey := writeInstallationCertificate(t, protectedFixtureDir(t))
+	revocationCert, revocationKey := writeInstallationCertificate(t, protectedFixtureDir(t))
+	const address = "session-owner.test:9443"
+	profile := KanameSessionRevocation{
+		Address: address,
+		TLS:     MTLS{CertificateFile: revocationCert, KeyFile: revocationKey, CAFile: revocationCert},
+	}
+	document, err := json.Marshal(map[string]any{
+		"iamAddress":        "iam.test:9091",
+		"tls":               MTLS{CertificateFile: baseCert, KeyFile: baseKey, CAFile: baseCert},
+		"sessionRevocation": profile,
+		"timeout":           "1s",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var installed KanameAdmission
+	if err := decodeStrictJSON(document, &installed, "Kaname admission"); err != nil {
+		t.Fatal(err)
+	}
+	admission, err := installed.load("https://issuer.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected, err := profile.TLS.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	revocation := admission.RevocationTLSConfig
+	if admission.RevocationAddress != address || revocation == nil || !revocation.RootCAs.Equal(expected.RootCAs) ||
+		!bytes.Equal(revocation.Certificates[0].Certificate[0], expected.Certificates[0].Certificate[0]) ||
+		bytes.Equal(revocation.Certificates[0].Certificate[0], admission.TLSConfig.Certificates[0].Certificate[0]) {
+		t.Fatal("session revocation did not receive its configured endpoint, certificate and trust roots")
+	}
+	for _, input := range []string{
+		`{"sessionRevocation":null}`,
+		`{"sessionRevocation":{"address":"owner.test:9443","ignored":true}}`,
+		`{"sessionRevocation":{"address":"owner.test:9443","address":"other.test:9443"}}`,
+	} {
+		var invalid KanameAdmission
+		if err := decodeStrictJSON([]byte(input), &invalid, "Kaname admission"); err == nil {
+			t.Fatalf("invalid session revocation JSON was accepted: %s", input)
+		}
+	}
+	installed.SessionRevocation.TLS.CAFile = ""
+	if _, err := installed.load("https://issuer.test"); err == nil || !strings.Contains(err.Error(), "load sessionRevocation TLS") {
+		t.Fatalf("session revocation with absent trust roots: %v", err)
 	}
 }
 

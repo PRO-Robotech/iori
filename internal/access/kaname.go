@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,6 +41,10 @@ type KanameConfig struct {
 	TLSConfig        *tls.Config
 	Timeout          time.Duration
 
+	// When set, both fields select a separate mTLS channel for IsRevoked only.
+	RevocationAddress   string
+	RevocationTLSConfig *tls.Config
+
 	// ServiceAccountClients maps an allowed key ID to its raw Kaname service account ID.
 	ServiceAccountClients map[string]string
 }
@@ -55,6 +60,7 @@ type Kaname struct {
 	timeout               time.Duration
 	introspection         *http.Client
 	connection            *grpc.ClientConn
+	revocationConnection  *grpc.ClientConn
 	iam                   iamv1.InternalIAMServiceClient
 	revocations           iamv1.InternalSessionRevocationsServiceClient
 }
@@ -77,19 +83,21 @@ func NewKaname(cfg KanameConfig) (*Kaname, error) {
 		endpoint.RawQuery != "" || endpoint.ForceQuery || endpoint.Fragment != "" {
 		return nil, errors.New("Kaname introspection requires its HTTPS endpoint")
 	}
-	host, port, splitErr := net.SplitHostPort(cfg.IAMAddress)
-	portNumber, portErr := strconv.ParseUint(port, 10, 16)
-	if splitErr != nil || portErr != nil || portNumber == 0 || host == "" ||
-		strings.ContainsAny(host, "/?#@ \t\r\n") {
+	if !validAuthorityAddress(cfg.IAMAddress) {
 		return nil, errors.New("Kaname IAM requires a host and port")
 	}
 	if cfg.Issuer == "" || cfg.Audience == "" || cfg.Timeout <= 0 ||
 		cfg.Audience == cfg.ExcludedAudience || (cfg.PortalClientID == "" && len(cfg.ServiceAccountClients) == 0) {
 		return nil, errors.New("Kaname requires an issuer, audience, allowed client and positive timeout")
 	}
-	if cfg.TLSConfig == nil || cfg.TLSConfig.InsecureSkipVerify ||
-		(len(cfg.TLSConfig.Certificates) == 0 && cfg.TLSConfig.GetClientCertificate == nil) {
+	if !verifiedClientTLS(cfg.TLSConfig) {
 		return nil, errors.New("Kaname requires a client certificate and verified server TLS")
+	}
+	separateRevocation := cfg.RevocationAddress != "" || cfg.RevocationTLSConfig != nil
+	if separateRevocation && (!validAuthorityAddress(cfg.RevocationAddress) ||
+		!verifiedClientTLS(cfg.RevocationTLSConfig) || cfg.RevocationTLSConfig.RootCAs == nil ||
+		cfg.RevocationTLSConfig.RootCAs.Equal(x509.NewCertPool())) {
+		return nil, errors.New("Kaname session revocation requires a host and port, a client certificate and explicit server trust")
 	}
 	clients := make(map[string]string, len(cfg.ServiceAccountClients))
 	for clientID, subjectID := range cfg.ServiceAccountClients {
@@ -100,13 +108,23 @@ func NewKaname(cfg KanameConfig) (*Kaname, error) {
 	}
 	clientTLS := cfg.TLSConfig.Clone()
 	clientTLS.MinVersion = max(clientTLS.MinVersion, tls.VersionTLS12)
-	connection, err := grpc.NewClient("passthrough:///"+cfg.IAMAddress,
-		grpc.WithTransportCredentials(credentials.NewTLS(clientTLS)), grpc.WithNoProxy(),
-		grpc.WithDisableRetry(), grpc.WithDisableServiceConfig(),
-		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxAuthorityReply)),
-	)
+	connection, err := dialAuthority(cfg.IAMAddress, clientTLS)
 	if err != nil {
 		return nil, fmt.Errorf("configure Kaname IAM connection: %w", err)
+	}
+
+	var revocationConnection *grpc.ClientConn
+	revocationClient := iamv1.NewInternalSessionRevocationsServiceClient(connection)
+	if separateRevocation {
+		revocationTLS := cfg.RevocationTLSConfig.Clone()
+		revocationTLS.RootCAs = revocationTLS.RootCAs.Clone()
+		revocationTLS.MinVersion = max(revocationTLS.MinVersion, tls.VersionTLS12)
+		revocationConnection, err = dialAuthority(cfg.RevocationAddress, revocationTLS)
+		if err != nil {
+			_ = connection.Close()
+			return nil, fmt.Errorf("configure Kaname session revocation connection: %w", err)
+		}
+		revocationClient = iamv1.NewInternalSessionRevocationsServiceClient(revocationConnection)
 	}
 	return &Kaname{
 		introspectionURL:      endpoint.String(),
@@ -124,14 +142,38 @@ func NewKaname(cfg KanameConfig) (*Kaname, error) {
 			},
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		connection:  connection,
-		iam:         iamv1.NewInternalIAMServiceClient(connection),
-		revocations: iamv1.NewInternalSessionRevocationsServiceClient(connection),
+		connection:           connection,
+		revocationConnection: revocationConnection,
+		iam:                  iamv1.NewInternalIAMServiceClient(connection),
+		revocations:          revocationClient,
 	}, nil
+}
+
+func validAuthorityAddress(address string) bool {
+	host, port, splitErr := net.SplitHostPort(address)
+	portNumber, portErr := strconv.ParseUint(port, 10, 16)
+	return splitErr == nil && portErr == nil && portNumber != 0 && host != "" &&
+		!strings.ContainsAny(host, "/?#@ \t\r\n")
+}
+
+func verifiedClientTLS(config *tls.Config) bool {
+	return config != nil && !config.InsecureSkipVerify &&
+		(len(config.Certificates) != 0 || config.GetClientCertificate != nil)
+}
+
+func dialAuthority(address string, config *tls.Config) (*grpc.ClientConn, error) {
+	return grpc.NewClient("passthrough:///"+address,
+		grpc.WithTransportCredentials(credentials.NewTLS(config)), grpc.WithNoProxy(),
+		grpc.WithDisableRetry(), grpc.WithDisableServiceConfig(),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxAuthorityReply)),
+	)
 }
 
 func (k *Kaname) Close() error {
 	k.introspection.CloseIdleConnections()
+	if k.revocationConnection != nil {
+		return errors.Join(k.connection.Close(), k.revocationConnection.Close())
+	}
 	return k.connection.Close()
 }
 
