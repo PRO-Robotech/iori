@@ -45,3 +45,17 @@ func TestResolveOCIArgv(t *testing.T) {
 		t.Fatalf("explicit override hid malformed config: %q (%v)", argv, err)
 	}
 }
+
+func TestResolveOCIArgvPreservesUnicode(t *testing.T) {
+	for _, malformed := range []string{`\ud800`, `\udfff`} {
+		blob := []byte(`{"config":{"Entrypoint":["app"],"Cmd":["` + malformed + `"]}}`)
+		if argv, err := ResolveOCIArgv(blob, ociDigest(blob), nil, nil); argv != nil || !errors.Is(err, ErrInvalidLaunch) {
+			t.Fatalf("accepted lone surrogate %q: %q (%v)", malformed, argv, err)
+		}
+	}
+	blob := []byte(`{"config":{"Entrypoint":["app"],"Cmd":["\ufffd","\ud83d\udca1"]}}`)
+	argv, err := ResolveOCIArgv(blob, ociDigest(blob), nil, nil)
+	if err != nil || !slices.Equal(argv, []string{"app", "\uFFFD", "\U0001F4A1"}) {
+		t.Fatalf("valid Unicode changed: %q (%v)", argv, err)
+	}
+}

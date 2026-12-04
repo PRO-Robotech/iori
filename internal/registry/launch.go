@@ -9,6 +9,9 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/gowebpki/jcs"
 
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -68,6 +71,13 @@ func ociLaunchPart(raw json.RawMessage, override *stringValues) ([]string, bool)
 		for i, element := range elements {
 			if bytes.Equal(element, []byte("null")) || json.Unmarshal(element, &values[i]) != nil || strings.ContainsRune(values[i], 0) {
 				return nil, false
+			}
+			// encoding/json replaces a lone escaped surrogate with U+FFFD.
+			// Reject that replacement while preserving a literal U+FFFD.
+			if strings.ContainsRune(values[i], utf8.RuneError) {
+				if _, err := jcs.Transform(element); err != nil {
+					return nil, false
+				}
 			}
 		}
 	}
