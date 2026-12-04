@@ -91,6 +91,11 @@ func (c *Controller) ListTargets(ctx context.Context, request *ioriv1.ListTarget
 		}
 		after = position.ID
 	}
+	if s.requestQuota != nil {
+		if err := s.checkAccess(ctx, caller, "project:"+parent.ProjectID, "v_get", ""); err != nil {
+			return nil, err
+		}
+	}
 	if err := s.chargeRequest(ctx, caller, parent, false); err != nil {
 		return nil, err
 	}
@@ -243,6 +248,11 @@ func (c *Controller) GetTarget(ctx context.Context, request *ioriv1.GetTargetReq
 	}
 	if !registered {
 		return nil, apierror.NotFound()
+	}
+	if s.requestQuota != nil {
+		if err := s.checkAccess(ctx, caller, "iori_environment:"+address.EnvironmentID, readControllerTarget, ""); err != nil {
+			return nil, err
+		}
 	}
 	if err := s.chargeRequest(ctx, caller, address, false); err != nil {
 		return nil, err

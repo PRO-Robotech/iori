@@ -1684,7 +1684,7 @@ components:
             $ref: '#/components/schemas/Status415'
       x-response-producer: iori-http-edge
     Status429:
-      description: Превышена входная частота запросов.
+      description: RATE_LIMITED для исчерпанного бюджета частоты или RESOURCE_LIMIT для фиксированного предела ресурса.
       headers:
         X-Request-Id:
           $ref: '#/components/headers/RequestId'
@@ -4622,6 +4622,7 @@ x-shared-operation-service:
     errors:
       '401': {$ref: '#/components/responses/Status401'}
       '404': {$ref: '#/components/responses/Status404', reason: TARGET_NOT_FOUND}
+      '429': {$ref: '#/components/responses/Status429', reason: RATE_LIMITED}
       '503': {$ref: '#/components/responses/Status503', reason: DEPENDENCY_UNAVAILABLE}
   - method: POST
     path: /operations/{operation_id}:cancel
@@ -4630,6 +4631,7 @@ x-shared-operation-service:
       '400': {$ref: '#/components/responses/Status400', reason: OPERATION_TERMINAL}
       '401': {$ref: '#/components/responses/Status401'}
       '404': {$ref: '#/components/responses/Status404', reason: TARGET_NOT_FOUND}
+      '429': {$ref: '#/components/responses/Status429', reason: RATE_LIMITED}
       '503': {$ref: '#/components/responses/Status503', reason: DEPENDENCY_UNAVAILABLE}
   outcomes:
     OPERATION_TERMINAL:
@@ -4640,6 +4642,11 @@ x-shared-operation-service:
       grpcCode: 5
       message: target not found
       metadata: {nextAction: choose_context, retryable: 'false'}
+    RATE_LIMITED:
+      grpcCode: 8
+      message: request rate limit exceeded
+      metadata: {nextAction: retry_same_request, retryable: 'true'}
+      retry: HTTP передаёт Retry-After в секундах, приватный gRPC передаёт google.rpc.RetryInfo.
   privateRpc:
   - Get
   - Cancel

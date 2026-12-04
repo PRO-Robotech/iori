@@ -85,8 +85,11 @@ func (c *Controller) ReportStatus(ctx context.Context, request *ioriv1.ReportSta
 	if s.requestQuota != nil {
 		// Preserve the terminal ownership and barrier checks before emitting
 		// quota information. The replay and commit still check under SQL locks.
-		if _, _, err := s.reportingAssignment(ctx, &mutation); err != nil {
-			return nil, err
+		if _, _, outcome := s.reportingAssignment(ctx, &mutation); outcome != nil {
+			if err := s.checkAccess(ctx, caller, "iori_environment:"+address.EnvironmentID, reportStatusRelation, ""); err != nil {
+				return nil, err
+			}
+			return nil, outcome
 		}
 	}
 	if err := s.admitPrivateReport(ctx, caller, address, reportStatusRelation); err != nil {
