@@ -253,8 +253,11 @@ func TestO06RequestQuotaSurfaces(t *testing.T) {
 	}
 	expectCharges(controllerMutation)
 	activated.statusAliases = 1
-	assign(controllerB, 1, "o06-quota-handoff").decode(t, new(operation.Operation))
+	assign(controllerA, 1, "o06-quota-handoff").decode(t, new(operation.Operation))
 	expectCharges(publicMutation)
+	if pending := readTarget().GetTarget(); pending.GetGeneration() != 2 || pending.GetMode() != "pending_barrier" {
+		t.Fatalf("same controller did not receive the new generation: %v", pending)
+	}
 	activated.receipts++
 	activated.audits++
 	activated.generations++
