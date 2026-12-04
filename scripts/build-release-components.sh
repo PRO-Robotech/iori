@@ -37,7 +37,7 @@ if [[ ! $source_epoch =~ ^[0-9]+$ ]]; then
     exit 2
 fi
 
-export GOWORK=off GOTOOLCHAIN=local GOENV=off GOFLAGS= GOEXPERIMENT= CGO_ENABLED=0
+export GOWORK=off GOTOOLCHAIN=local GOENV=off GOFLAGS= GOEXPERIMENT= GOFIPS140=off CGO_ENABLED=0
 export SOURCE_DATE_EPOCH="$source_epoch" LC_ALL=C TZ=UTC
 unset GOOS GOARCH GOAMD64 TAR_OPTIONS
 go_version=$(go env GOVERSION)
@@ -53,7 +53,11 @@ bundle="$stage/bundle"
 binaries="$stage/binaries"
 mkdir -p -- "$source_dir" "$binaries" "$bundle/contracts" "$bundle/evidence" "$stage/tmp"
 export TMPDIR="$stage/tmp"
-GIT_ATTR_NOSYSTEM=1 git --no-replace-objects -C "$repo" -c core.attributesFile=/dev/null archive --format=tar "$revision" |
+# Read pinned objects without the checkout's local archive attributes.
+objects=$(git --no-replace-objects -C "$repo" rev-parse --path-format=absolute --git-path objects)
+git init --quiet --bare --template= --object-format=sha1 "$stage/archive.git"
+GIT_ATTR_NOSYSTEM=1 GIT_OBJECT_DIRECTORY="$objects" git --no-replace-objects \
+    --git-dir="$stage/archive.git" -c core.attributesFile=/dev/null archive --format=tar "$revision" |
     tar -x --no-same-owner -f - -C "$source_dir"
 if ! cmp -s -- "${BASH_SOURCE[0]}" "$source_dir/scripts/build-release-components.sh"; then
     echo "Use the build-release-components.sh committed at the requested revision" >&2

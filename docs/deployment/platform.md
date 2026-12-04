@@ -117,7 +117,7 @@ python3 scripts/verify-release-components.py "$IORI_BUNDLE" --revision "$IORI_RE
 
 ### Подготовить образы и объекты установки
 
-Скопируйте образы из проверенных OCI layout в свои репозитории с сохранением digest. Импортирующей стороне нужны права на чтение обоих образов. `$IORI_PORTAL_REPOSITORY` и `$IORI_MIGRATION_REPOSITORY` содержат `registry/path` целевого образа.
+Скопируйте образы из проверенных OCI layout в свои репозитории с сохранением digest. Учётной записи загрузки нужны права push в оба репозитория. Узлам Kubernetes нужны права pull. `$IORI_PORTAL_REPOSITORY` и `$IORI_MIGRATION_REPOSITORY` содержат `registry/path` целевого образа.
 
 ```bash
 skopeo copy --preserve-digests \
@@ -130,21 +130,24 @@ skopeo copy --preserve-digests \
 python3 scripts/render-release-components.py migrate --release "$IORI_BUNDLE/release.json" \
   --namespace "$IORI_NAMESPACE" --image-repository "$IORI_MIGRATION_REPOSITORY" > migration.json
 python3 scripts/render-release-components.py portal --release "$IORI_BUNDLE/release.json" \
-  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_PORTAL_REPOSITORY" > portal.json
+  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_PORTAL_REPOSITORY" > portal-k8s.json
 ```
 
 Подготовьте namespace и секреты установки до применения объектов. Для миграции создайте Secret `iori-migrate-material` с DSN отдельной административной PostgreSQL-роли в ключе `dsn` и доверенным CA в `ca.crt`. Bootstrap схемы требует права управления владельцами объектов и выдачи доступа к `pg_control_system()`. Используйте `sslmode=verify-full` и DNS-имя PostgreSQL из SAN серверного сертификата. Параметры Job передают путь к смонтированным файлам.
 
-Для портала создайте Secret `iori-portal-material`. В профиль `portal.json` подставьте адрес `0.0.0.0:8443` и абсолютные пути к плоским файлам в `/var/run/iori/portal`. Например, ключи Secret `tls.crt`, `tls.key`, `oauth-client-secret`, `kaname-public-ca.pem`, `kaname-signing.pub`, `inspection.crt`, `inspection.key` и `kaname-internal-ca.pem` соответствуют одноимённым файлам. Дополнительные PEM-пины указывайте в массиве `kaname.keys`. Храните материалы в защищённом контуре площадки. [Пример конфигурации портала](#портал-браузерного-входа)
+Для портала создайте Secret `iori-portal-material`. Поместите конфигурацию приложения в ключ `portal.json` этого Secret. В конфигурации задайте адрес `0.0.0.0:8443` и абсолютные пути к плоским файлам в `/var/run/iori/portal`. Например, ключи Secret `tls.crt`, `tls.key`, `oauth-client-secret`, `kaname-public-ca.pem`, `kaname-signing.pub`, `inspection.crt`, `inspection.key` и `kaname-internal-ca.pem` соответствуют одноимённым файлам. Дополнительные PEM-пины указывайте в массиве `kaname.keys`. Храните материалы в защищённом контуре площадки. [Пример конфигурации портала](#портал-браузерного-входа)
 
 ```bash
-kubectl apply -f migration.json
-kubectl wait --for=condition=complete --timeout=5m -f migration.json
-kubectl apply -f portal.json
-kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-portal --timeout=2m
+(
+  set -e
+  kubectl apply -f migration.json
+  kubectl wait --for=condition=complete --timeout=5m -f migration.json
+  kubectl apply -f portal-k8s.json
+  kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-portal --timeout=2m
+)
 ```
 
-Job привязан к digest мигратора. Повторное применение уже завершённого Job сохраняет его результат. Для нового прогона того же образа после устранения причины ошибки передайте короткий идентификатор `--attempt retry-1` при рендеринге Job. Внешний L4 вход направляет TLS на Service портала. Проверьте сертификат и `Host`, а затем проведите вход из CLI через действующий Kaname. Для ротации файлов доверия и ключей выполните rollout портала. Перед допуском полного кандидата добавьте образы API и внешнего контроллера, подписанное происхождение и SBOM, затем выполните разделы 3–5 на одном стенде.
+Job привязан к digest мигратора. Повторное применение уже завершённого Job сохраняет его результат. Если ожидание завершилось ошибкой, проверьте `kubectl describe -f migration.json` и журнал Job. Для нового прогона того же образа после устранения причины передайте короткий идентификатор `--attempt retry-1` при рендеринге Job. Внешний L4 вход направляет TLS на Service портала. Проверьте сертификат и `Host`, а затем проведите вход из CLI через действующий Kaname. Для ротации файлов доверия и ключей выполните rollout портала. Перед допуском полного кандидата добавьте образы API и внешнего контроллера, подписанное происхождение и SBOM, затем выполните разделы 3–5 на одном стенде.
 
 Версионированная конфигурация транспорта и базы использует `version: 1`, `installationId`, три адреса `public`, `private`, `ops` и `shutdownTimeout`. Укажите абсолютные файловые пути к серверным цепочкам и ключам, CA клиентских сертификатов контроллера, `database.dsnFile` и `database.caFile`. Настройте DSN с `sslmode=verify-full` на каждом адресе. Пул проверяет роль PostgreSQL и исключает узлы в recovery при подключении. Доказательство допуска primary приходит отдельным запросом к операционному владельцу. [Операционный интерфейс допуска](../product/production/postgresql-authority.md)
 

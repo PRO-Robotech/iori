@@ -93,7 +93,11 @@ func TestLoadMigrationDatabaseWithoutCAIsSocketOnly(t *testing.T) {
 
 func migrationFixtureDirectory(t *testing.T) string {
 	t.Helper()
-	directory, err := filepath.EvalSymlinks(t.TempDir())
+	path := t.TempDir()
+	if err := os.Chmod(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	directory, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -128,7 +128,7 @@ def verify(root, revision):
     require(root.is_dir() and not root.is_symlink(), "bundle must be a directory")
     checksums = verify_checksums(root)
     release = read_json(root / "release.json")
-    require(release["version"] == 1 and release["artifact"] == "iori-release-components" and
+    require(type(release["version"]) is int and release["version"] == 1 and release["artifact"] == "iori-release-components" and
             release["sourceRevision"] == revision and release["goVersion"] == "go1.26.8" and
             release["platform"] == PLATFORM, "release metadata does not match requested component profile")
     components = release["components"]
