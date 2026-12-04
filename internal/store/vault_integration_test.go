@@ -10,11 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type vaultFixtureWAL struct {
@@ -236,31 +239,98 @@ func TestW3StoreVaultIntent(t *testing.T) {
 		Actor: Creator{SubjectID: "user:operator", SubjectKind: "user", ClientID: "admin-client"},
 		Key:   "close-key", Reason: "incident_stop", TicketID: "incident-123", Fingerprint: fingerprint("close"),
 	}
-	resumeGrantRead := pauseVaultGrantRead(t, repo, func(ctx context.Context, reader *Store) (VaultGrantIntent, error) {
-		return reader.ReadVaultGrantIntent(ctx, update.Address, update.Kind, update.ItemID, update.ID)
-	})
-	closed, err := repo.CloseVaultIntent(ctx, closeRequest)
-	if err != nil || closed == nil || closed.Intent.State != "CLOSED" {
-		t.Fatalf("close active update: %v", err)
-	}
-	if grant, err := resumeGrantRead(); err != nil || grant != (VaultGrantIntent{State: VaultIntentClosed}) {
-		t.Fatalf("grant read kept a PENDING snapshot across the committed close: %v", err)
-	}
-	repeatedClose := closeRequest
-	repeatedClose.OperationID = "another-close"
-	replayClose, err := repo.CloseVaultIntent(ctx, repeatedClose)
-	if err != nil || replayClose == nil || replayClose.ID != closed.ID || replayClose.AuditID != closed.AuditID {
-		t.Fatalf("close did not replay its original receipt: %v", err)
-	}
-	if got, err := repo.ReserveVaultIntent(ctx, request("update", "vault-op-update", 1)); got != nil || !errors.Is(err, ErrVaultIntentTerminal) {
-		t.Fatalf("closed original key was released: %v", err)
+	var closeAuditID string
+	if !t.Run("close_wins_over_concurrent_commit", func(t *testing.T) {
+		ctx := t.Context()
+		resumeGrantRead := pauseVaultGrantRead(t, repo, func(ctx context.Context, reader *Store) (VaultGrantIntent, error) {
+			return reader.ReadVaultGrantIntent(ctx, update.Address, update.Kind, update.ItemID, update.ID)
+		})
+		var closed *VaultCloseReceipt
+		var published *VaultIntent
+		var closeErr, commitErr error
+		raceVaultIntent(t, admin, runtimeRole, update,
+			func(ctx context.Context) { closed, closeErr = repo.CloseVaultIntent(ctx, closeRequest) },
+			func(ctx context.Context) { published, commitErr = repo.CommitVaultIntent(ctx, *update) },
+		)
+		if closeErr != nil || closed == nil || closed.Intent.State != VaultIntentClosed || closed.AuditID == "" {
+			t.Fatalf("close active update: %v", closeErr)
+		}
+		closeAuditID = closed.AuditID
+		if published != nil || !errors.Is(commitErr, ErrVaultIntentTerminal) {
+			t.Fatalf("late publication accepted: %v", commitErr)
+		}
+		var persisted bool
+		if err := admin.QueryRow(ctx, `SELECT EXISTS (SELECT FROM iori.vault_versions WHERE operation_id = $1)`,
+			update.ID).Scan(&persisted); err != nil || persisted {
+			t.Fatalf("late publication wrote a version: persisted=%t, err=%v", persisted, err)
+		}
+		if item, err := repo.ReadVaultItem(ctx, target, update.Kind, update.ItemID, update.Version); item != nil || !errors.Is(err, ErrNotFound) {
+			t.Fatalf("closed version became readable: %v", err)
+		}
+		if receipt, err := repo.ReadVaultReceipt(ctx, target, update.ID); receipt != nil || err != nil {
+			t.Fatalf("closed intent acquired a publication receipt: %v", err)
+		}
+		if grant, err := resumeGrantRead(); err != nil || grant != (VaultGrantIntent{State: VaultIntentClosed}) {
+			t.Fatalf("grant read kept a PENDING snapshot across the committed close: %v", err)
+		}
+		repeatedClose := closeRequest
+		repeatedClose.OperationID, repeatedClose.RequestID = "another-close", "another-close-request"
+		replayClose, err := repo.CloseVaultIntent(ctx, repeatedClose)
+		if err != nil || !reflect.DeepEqual(replayClose, closed) {
+			t.Fatalf("close did not replay its original receipt: %v", err)
+		}
+		for _, changedClose := range []struct {
+			intentID, ticketID string
+		}{
+			{created.ID, closeRequest.TicketID},
+			{closeRequest.IntentID, "incident-456"},
+		} {
+			conflict := repeatedClose
+			conflict.IntentID, conflict.TicketID = changedClose.intentID, changedClose.ticketID
+			if receipt, err := repo.CloseVaultIntent(ctx, conflict); receipt != nil || !errors.Is(err, ErrIdempotencyConflict) {
+				t.Fatalf("changed intent or ticket reused a close receipt: %v", err)
+			}
+		}
+		if got, err := repo.ReserveVaultIntent(ctx, request("update", "vault-op-update", 1)); got != nil || !errors.Is(err, ErrVaultIntentTerminal) {
+			t.Fatalf("closed original key was released: %v", err)
+		}
+	}) {
+		return
 	}
 
-	if got, err := repo.CommitVaultIntent(ctx, *update); got != nil || !errors.Is(err, ErrVaultIntentTerminal) {
-		t.Fatalf("late publication accepted: %v", err)
-	}
-	if next := reserve(contender); next.Version != update.Version+1 || commit(next).Item.Version != 3 {
+	next := reserve(contender)
+	if next.Version != update.Version+1 {
 		t.Fatal("closed version was reused")
+	}
+	var publicationAuditID string
+	if !t.Run("commit_wins_over_concurrent_close", func(t *testing.T) {
+		ctx := t.Context()
+		losingClose := closeRequest
+		losingClose.IntentID, losingClose.OperationID = next.ID, "vault-op-close-after-commit"
+		losingClose.Key, losingClose.RequestID = "close-after-commit", "request-close-after-commit"
+		var published *VaultIntent
+		var closed *VaultCloseReceipt
+		var commitErr, closeErr error
+		raceVaultIntent(t, admin, runtimeRole, next,
+			func(ctx context.Context) { published, commitErr = repo.CommitVaultIntent(ctx, *next) },
+			func(ctx context.Context) { closed, closeErr = repo.CloseVaultIntent(ctx, losingClose) },
+		)
+		if commitErr != nil || published == nil || published.State != VaultIntentCommitted || published.AuditID == "" ||
+			published.Item == nil || published.Item.Version != 3 {
+			t.Fatalf("commit did not publish the successor version: %v", commitErr)
+		}
+		publicationAuditID = published.AuditID
+		if closed != nil || !errors.Is(closeErr, ErrVaultIntentTerminal) {
+			t.Fatalf("close changed a committed intent: %v", closeErr)
+		}
+		if receipt, err := repo.ReadVaultReceipt(ctx, target, next.ID); err != nil || !reflect.DeepEqual(receipt, published) {
+			t.Fatalf("losing close changed the original publication receipt: %v", err)
+		}
+		if head, err := repo.ReadVaultItem(ctx, target, next.Kind, next.ItemID, 0); err != nil || !reflect.DeepEqual(head, published.Item) {
+			t.Fatalf("losing close changed the published head: %v", err)
+		}
+	}) {
+		return
 	}
 	if old, err := repo.ReadVaultItem(ctx, target, "secret", create.ItemID, 1); err != nil || old.Path != created.Item.Path {
 		t.Fatalf("previous published version no longer resolves: %v", err)
@@ -285,6 +355,16 @@ func TestW3StoreVaultIntent(t *testing.T) {
 	rpcCounts := map[string]int{}
 	for _, event := range events {
 		rpcCounts[event.RPC]++
+		switch event.RPC {
+		case CloseVaultIntentRPC:
+			if event.OperationID != closeRequest.OperationID || event.ID != closeAuditID {
+				t.Fatalf("unexpected close audit: operation %s, event %s", event.OperationID, event.ID)
+			}
+		case VaultRPC("secret", "update"):
+			if event.OperationID != next.ID || event.ID != publicationAuditID {
+				t.Fatalf("unexpected publication audit: operation %s, event %s", event.OperationID, event.ID)
+			}
+		}
 	}
 	for _, rpc := range []string{ReplaceSpecRPC, VaultRPC("secret", "create"), VaultRPC("secret", "update"), CloseVaultIntentRPC, VaultRPC("secret", "read")} {
 		if rpcCounts[rpc] != 1 {
@@ -380,5 +460,57 @@ func TestW3StoreVaultIntent(t *testing.T) {
 		t.Fatalf("grant read accepted a historical Config version after its tombstone: %v", err)
 	}
 	assertReservationSQLState(t, Rollback(ctx, admin), "0A000")
+}
 
+// raceVaultIntent holds the intent row while the first operation takes the Environment lock.
+// PostgreSQL must observe the second operation queued behind the first before the row is released.
+func raceVaultIntent(t *testing.T, admin *pgxpool.Pool, runtimeRole string, intent *VaultIntent, first, second func(context.Context)) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	var workers sync.WaitGroup
+	defer func() {
+		cancel()
+		workers.Wait()
+	}()
+	tx, err := admin.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(t.Context()) }()
+	var holder int32
+	if err := tx.QueryRow(ctx, `SELECT pg_catalog.pg_backend_pid() FROM iori.vault_intents AS w WHERE `+vaultIntentScope+
+		` AND w.operation_id = $5 AND w.state = 'PENDING' FOR NO KEY UPDATE`, append(intent.Address.args(), intent.ID)...).Scan(&holder); err != nil {
+		t.Fatalf("hold pending Vault intent: %v", err)
+	}
+	workers.Go(func() { first(ctx) })
+	winner := waitForVaultBlocker(t, ctx, admin, runtimeRole, holder)
+	workers.Go(func() { second(ctx) })
+	waitForVaultBlocker(t, ctx, admin, runtimeRole, winner)
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatalf("release pending Vault intent: %v", err)
+	}
+	workers.Wait()
+}
+
+func waitForVaultBlocker(t *testing.T, ctx context.Context, admin *pgxpool.Pool, runtimeRole string, blocker int32) int32 {
+	t.Helper()
+	const query = `SELECT pid FROM pg_catalog.pg_stat_activity
+		WHERE datname = current_database() AND usename = $1 AND $2 = ANY(pg_catalog.pg_blocking_pids(pid))`
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var waiting int32
+		err := admin.QueryRow(ctx, query, runtimeRole, blocker).Scan(&waiting)
+		if err == nil {
+			return waiting
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("observe PostgreSQL sessions waiting on backend %d: %v", blocker, err)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("no Vault transaction waited on PostgreSQL backend %d: %v", blocker, ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }
