@@ -38,6 +38,9 @@ fi
 
 cd "$repo"
 export GOWORK=off
-printf 'host=%s user=iori_dl01_admin dbname=postgres\n' "$scratch" > "$scratch/migration.dsn"
+(
+    umask 077
+    printf 'host=%s user=iori_dl01_admin dbname=postgres\n' "$scratch" > "$scratch/migration.dsn"
+)
 go run -mod=readonly ./cmd/iori-migrate --dsn-file "$scratch/migration.dsn"
 IORI_DL01_SOCKET="$scratch" go test -mod=readonly -count=1 -v ./internal/apihttp ./internal/apiruntime ./internal/store -run "$pattern"
