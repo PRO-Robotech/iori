@@ -51,7 +51,7 @@ func TestSurfacesDrainAcceptedRequest(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- s.serve(ctx, listeners) }()
+	go func() { done <- s.serve(ctx, listeners[:]) }()
 	publicURL := "https://" + listeners[0].Addr().String()
 	opsURL := "http://" + listeners[2].Addr().String()
 	ops := &http.Client{Timeout: time.Second}
@@ -137,7 +137,7 @@ func TestSurfacesDrainAcceptedRequest(t *testing.T) {
 func TestListenerFailureClosesOtherSurfaces(t *testing.T) {
 	s, listeners, _, _ := testServer(t, &drainAuthority{}, healthy, healthy)
 	done := make(chan error, 1)
-	go func() { done <- s.serve(t.Context(), listeners) }()
+	go func() { done <- s.serve(t.Context(), listeners[:]) }()
 	waitReadinessCode(t, &http.Client{Timeout: time.Second}, "http://"+listeners[2].Addr().String(), http.StatusOK)
 	if err := listeners[2].Close(); err != nil {
 		t.Fatal(err)
@@ -159,6 +159,58 @@ func TestListenerFailureClosesOtherSurfaces(t *testing.T) {
 	}
 }
 
+func TestMaintenanceListenerJoinsPrivateTLSAndShutdown(t *testing.T) {
+	server, listeners, _, clientTLS := testServer(t, &drainAuthority{}, healthy, healthy)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	maintenance := newHTTPServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	maintenance.Addr = listener.Addr().String()
+	maintenance.TLSConfig = &tls.Config{
+		Certificates: []tls.Certificate{server.config.PrivateCertificate}, ClientCAs: server.config.ControllerRoots,
+		MinVersion: tls.VersionTLS12,
+	}
+	server.config.Maintenance = maintenance
+	if err := validateConfig(server.config); err == nil {
+		t.Fatal("maintenance listener admitted without client verification")
+	}
+	maintenance.TLSConfig.ClientAuth = tls.RequireAndVerifyClientCert
+	if err := validateConfig(server.config); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- server.serve(ctx, append(listeners[:], listener)) }()
+	transport := &http.Transport{TLSClientConfig: clientTLS}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: time.Second}
+	address := "https://" + maintenance.Addr
+	if code, _ := get(t, client, address); code != http.StatusNoContent {
+		t.Fatalf("maintenance listener returned %d", code)
+	}
+	anonymous := clientTLS.Clone()
+	anonymous.Certificates = nil
+	rejected := &http.Client{Transport: &http.Transport{TLSClientConfig: anonymous}, Timeout: time.Second}
+	defer rejected.CloseIdleConnections()
+	if response, err := rejected.Get(address); err == nil {
+		_ = response.Body.Close()
+		t.Fatal("maintenance listener accepted a connection without a certificate")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("shut down maintenance listener: %v", err)
+	}
+	if response, err := client.Get(address); err == nil {
+		_ = response.Body.Close()
+		t.Fatal("maintenance listener remained open after shutdown")
+	}
+}
+
 func TestPrivateHandshakeCannotHoldShutdown(t *testing.T) {
 	s, listeners, _, privateTLS := testServer(t, &drainAuthority{}, healthy, healthy)
 	s.config.ShutdownTimeout = time.Second
@@ -167,7 +219,7 @@ func TestPrivateHandshakeCannotHoldShutdown(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- s.serve(ctx, listeners) }()
+	go func() { done <- s.serve(ctx, listeners[:]) }()
 	ops, opsURL := &http.Client{Timeout: time.Second}, "http://"+listeners[2].Addr().String()
 	waitReadinessCode(t, ops, opsURL, http.StatusOK)
 
@@ -312,7 +364,10 @@ func testServer(t *testing.T, authority access.Authority, database, mutation fun
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := Config{PublicAddress: listeners[0].Addr().String(), PrivateAddress: listeners[1].Addr().String(), OpsAddress: listeners[2].Addr().String(), ShutdownTimeout: 3 * time.Second}
+	cfg := Config{
+		PublicAddress: listeners[0].Addr().String(), PrivateAddress: listeners[1].Addr().String(), OpsAddress: listeners[2].Addr().String(),
+		PublicCertificate: publicCert, PrivateCertificate: privateCert, ControllerRoots: roots(clientCert), ShutdownTimeout: 3 * time.Second,
+	}
 	server := &Server{config: cfg, public: newHTTPServer(public), private: private, ops: newHTTPServer(probes), probes: probes}
 	server.public.TLSConfig = &tls.Config{Certificates: []tls.Certificate{publicCert}}
 	publicClient := &http.Client{

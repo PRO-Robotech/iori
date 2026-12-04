@@ -20,9 +20,9 @@ import (
 // Binding associates one pinned maintenance SPIFFE URI with the exact Kaname
 // subject and client that may use it. Kaname still authorizes each Environment.
 type Binding struct {
-	CallerURI string
-	SubjectID string
-	ClientID  string
+	CallerURI string `json:"callerUri"`
+	SubjectID string `json:"subjectId"`
+	ClientID  string `json:"clientId"`
 }
 
 // Contour binds verified connections to original operators for Vault intent closure.

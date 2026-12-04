@@ -458,6 +458,41 @@ GOWORK=off go build -buildvcs=false -mod=readonly -trimpath -o iori-portal ./cmd
 
 Трафик до процесса идёт по TLS с исходным `Host`. Исключите OAuth callback query, cookie, authorization-заголовки и тела обмена из журналов ingress и трассировок. Первый профиль запускает одну реплику с временными сессиями в памяти. Перезапуск завершает незаконченные церемонии, пользователь начинает вход заново. Лимиты создания сессий учитывают IP прямого соединения, поэтому на установке с общим прокси проверьте суммарную квоту. Сроки и границы хранилища проверяйте вместе с задержками и нагрузкой на выбранной схеме. [Загрузчик портала](../../internal/apiconfig/portal.go)
 
+### Закрыть зависшее намерение Vault
+
+В конфигурации API задайте блок `maintenance` с отдельным адресом, серверной TLS-парой и CA операторских сертификатов. Слушатель требует mTLS и обслуживает только `POST /v1/vault-intents:close`. Публикуйте этот адрес в сети обслуживания. В `bindings` укажите точный URI операторского сертификата и пару субъекта и клиента Kaname. Для действия требуется действующий access token Iori этого субъекта с правом `v_closevaultintent` на целевом Environment. [Контракт закрытия](../product/production/vault-contract.md#закрытие-неопределённой-записи)
+
+```json
+{
+  "maintenance": {
+    "listen": {
+      "address": "0.0.0.0:9444",
+      "certificateFile": "/run/iori/maintenance/server.pem",
+      "keyFile": "/run/iori/maintenance/server.key",
+      "clientCAFile": "/run/iori/maintenance/operators-ca.pem"
+    },
+    "bindings": [{
+      "callerUri": "spiffe://platform.example/operators/vault-maintenance/alice",
+      "subjectId": "user:operator-id",
+      "clientId": "operator-client-id"
+    }]
+  }
+}
+```
+
+Запустите команду из закрытого контура. Передайте путь к актуальному access token исходного оператора и защищённый файл его закрытого ключа. `--peer-uri` содержит точный URI из сертификата отдельного слушателя.
+
+```bash
+"$IORI_BUNDLE/bin/iori-admin" vault-intent close \
+  --env "$ENVIRONMENT_ID" --intent "$INTENT_ID" --reason incident_stop \
+  --ticket "$INCIDENT_ID" --idempotency-key "$CLOSE_KEY" \
+  --api-url "$MAINTENANCE_ORIGIN" --peer-uri "$MAINTENANCE_PEER_URI" \
+  --ca-file "$MAINTENANCE_CA" --client-cert-file "$OPERATOR_CERT" \
+  --client-key-file "$OPERATOR_KEY" --token-file "$OPERATOR_TOKEN_FILE"
+```
+
+Сохраните команду с тем же ключом и квитанцию для расследования. При неопределённом исходе выполните точный повтор с теми же аргументами под действующим допуском. Проверьте `auditId` в `EnvironmentService.ListAuditEvents`.
+
 ## 3. Развернуть API и подключить исполнителей
 
 1. **Миграции.** Выполните миграционный job из пакета кандидата отдельной ролью и под единственной блокировкой миграций. Сначала проверьте пустую базу, затем переход со схемы предыдущего поддерживаемого бинаря. Приложение использует runtime-роль без владения таблицами и `BYPASSRLS`. Проба готовности сверяет необходимые версии и контрольные суммы журнала миграций, доступного роли для чтения, и допуск обслуживающего primary. `mutationsReady` отдельно показывает доступность подтверждения на удалённой копии. Каждая защищённая операция выполняет собственную проверку WAL. [Группы миграций](../product/production/implementation.md#2-миграции-и-фиксация)

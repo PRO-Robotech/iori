@@ -124,6 +124,11 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 	if result.Listeners, err = c.LoadServer(); err != nil {
 		return apiruntime.Config{}, err
 	}
+	if c.Maintenance != nil {
+		if result.Maintenance, err = c.Maintenance.load(); err != nil {
+			return apiruntime.Config{}, fmt.Errorf("configure maintenance API: %w", err)
+		}
+	}
 	if result.Database, err = c.LoadDatabase(); err != nil {
 		return apiruntime.Config{}, err
 	}

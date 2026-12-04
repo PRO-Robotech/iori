@@ -26,6 +26,7 @@ type Config struct {
 	Public           HTTPSListener      `json:"public"`
 	Private          ControllerListener `json:"private"`
 	Ops              OpsListener        `json:"ops"`
+	Maintenance      *MaintenanceConfig `json:"maintenance,omitempty"`
 	ShutdownTimeout  Duration           `json:"shutdownTimeout"`
 	Database         Database           `json:"database"`
 	PreconditionKeys KeyRing            `json:"preconditionKeys"`

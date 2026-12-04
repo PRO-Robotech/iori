@@ -7,13 +7,17 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -21,12 +25,12 @@ import (
 	"time"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
-	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/maintenancehttp"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -81,15 +85,6 @@ func (a *w3VaultAuthority) Check(ctx context.Context, actor access.Actor, object
 		}
 	}
 	return a.testAuthorities.Check(ctx, actor, object, relation)
-}
-
-type w3VaultMaintenanceAdmission struct{ intentID string }
-
-func (a w3VaultMaintenanceAdmission) AdmitVaultIntentClose(_ context.Context, actor access.Actor, environmentID, intentID string) (time.Time, error) {
-	if actor.SubjectID != "user:dl01" || actor.ClientID != "dl01" || environmentID != fixtureEnvironment || intentID != a.intentID {
-		return time.Time{}, access.ErrUnauthenticated
-	}
-	return time.Now().Add(time.Minute), nil
 }
 
 func (a *w3VaultAuthority) CheckVaultRegistration(_ context.Context, query service.VaultRegistrationQuery) (service.VaultRegistrationQuery, service.VaultRegistrationState, error) {
@@ -733,30 +728,86 @@ func TestW3VaultHTTPS(t *testing.T) {
 			authorities.maintenance = false
 			authorities.mu.Unlock()
 		}()
-		maintenance, err := service.NewVaultMaintenance(repo, authorities, authorities, w3VaultMaintenanceAdmission{intentID}, fingerprints)
+		const operatorURI = "spiffe://fixture.iori/operators/maintenance"
+		contour, err := maintenancehttp.NewContour([]maintenancehttp.Binding{{
+			CallerURI: operatorURI, SubjectID: "user:dl01", ClientID: "dl01",
+		}})
 		if err != nil {
 			t.Fatal(err)
 		}
-		input := service.VaultIntentCloseInput{EnvironmentID: fixtureEnvironment, IntentID: intentID,
-			Reason: "incident_stop", TicketID: "INC-243", IdempotencyKey: "w3-vault-maintenance-close"}
-		closeRequestID := uuid.NewString()
-		closed, err := maintenance.CloseIntent(t.Context(), fixtureToken, closeRequestID, input)
+		maintenance, err := service.NewVaultMaintenance(repo, authorities, authorities, contour, fingerprints)
 		if err != nil {
 			t.Fatal(err)
 		}
+		handler, err := contour.Handler(maintenance)
+		if err != nil {
+			t.Fatal(err)
+		}
+		server, roots, clientCert := serveD6MTLSOwner(t, "spiffe://fixture.iori/services/maintenance", operatorURI, handler.ServeHTTP)
+		transport := &http.Transport{TLSClientConfig: &tls.Config{
+			RootCAs: roots, Certificates: []tls.Certificate{clientCert}, MinVersion: tls.VersionTLS12,
+		}}
+		defer transport.CloseIdleConnections()
+		client := &http.Client{Transport: transport, Timeout: 3 * time.Second}
+		callClose := func(ticket string) httpResult {
+			payload := fmt.Sprintf(`{"environmentId":%q,"intentId":%q,"reason":"incident_stop","ticketId":%q}`, fixtureEnvironment, intentID, ticket)
+			return callHTTP(t.Context(), client, server.URL, http.MethodPost, maintenancehttp.ClosePath, payload, "w3-vault-maintenance-close", fixtureToken)
+		}
+		if got := call(http.MethodPost, maintenancehttp.ClosePath, "{}", "w3-vault-maintenance-close"); got.status != http.StatusNotFound {
+			t.Fatalf("public API exposed the maintenance path: %d", got.status)
+		}
+		closed := new(operation.Operation)
+		closeRequestID := callClose("INC-243").decode(t, closed)
 		var receipt ioriv1.VaultIntentCloseReceipt
 		if !closed.GetDone() || closed.GetResponse().UnmarshalTo(&receipt) != nil || receipt.GetIntentId() != intentID {
 			t.Fatalf("invalid close receipt: %v", closed)
 		}
-		replayed, err := maintenance.CloseIntent(t.Context(), fixtureToken, uuid.NewString(), input)
-		if err != nil || !proto.Equal(closed, replayed) {
-			t.Fatalf("changed close receipt on replay: %v (%v)", replayed, err)
+		replayed := new(operation.Operation)
+		replayRequestID := callClose("INC-243").decode(t, replayed)
+		if replayRequestID == closeRequestID || !proto.Equal(closed, replayed) {
+			t.Fatalf("changed close receipt on replay: %v", replayed)
 		}
-		conflict := input
-		conflict.TicketID = "INC-244"
-		if _, err := maintenance.CloseIntent(t.Context(), fixtureToken, uuid.NewString(), conflict); status.Code(err) != codes.Aborted {
-			t.Fatalf("reuse of close key with another ticket: %v", err)
-		}
+		callClose("INC-244").fail(t, http.StatusConflict, codes.Aborted, "IDEMPOTENCY_CONFLICT")
+		t.Run("admin_cli_replay", func(t *testing.T) {
+			binary := os.Getenv("IORI_ADMIN_BIN")
+			if binary == "" {
+				t.Skip("set IORI_ADMIN_BIN to the built operator CLI")
+			}
+			dir, err := os.MkdirTemp("/tmp", "iori-d5-admin-test.")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			write := func(name string, content []byte) string {
+				t.Helper()
+				path := filepath.Join(dir, name)
+				if err := os.WriteFile(path, content, 0600); err != nil {
+					t.Fatal(err)
+				}
+				return path
+			}
+			key, err := x509.MarshalPKCS8PrivateKey(clientCert.PrivateKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ca := write("server.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))
+			cert := write("operator.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: clientCert.Certificate[0]}))
+			private := write("operator.key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}))
+			token := write("access-token", []byte(fixtureToken+"\n"))
+			command := exec.CommandContext(t.Context(), binary, "vault-intent", "close",
+				"--env", fixtureEnvironment, "--intent", intentID, "--reason", "incident_stop", "--ticket", "INC-243",
+				"--idempotency-key", "w3-vault-maintenance-close", "--api-url", server.URL,
+				"--peer-uri", "spiffe://fixture.iori/services/maintenance", "--ca-file", ca,
+				"--client-cert-file", cert, "--client-key-file", private, "--token-file", token)
+			output, err := command.CombinedOutput()
+			if err != nil {
+				t.Fatalf("operator CLI exact replay: %v (%s)", err, output)
+			}
+			var cliReceipt operation.Operation
+			if err := protojson.Unmarshal(output, &cliReceipt); err != nil || !proto.Equal(closed, &cliReceipt) {
+				t.Fatalf("operator CLI changed the receipt: %v (%v)", &cliReceipt, err)
+			}
+		})
 		var audit ioriv1.ListAuditEventsResponse
 		call(http.MethodGet, "/iori/v1/environments/"+fixtureEnvironment+"/auditEvents", "", "").decode(t, &audit)
 		eventCount := 0

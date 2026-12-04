@@ -93,7 +93,7 @@ func TestCloseRejectsUnpinnedPeerAndUnprotectedInputs(t *testing.T) {
 	keyFile := args[slices.Index(args, "--client-key-file")+1]
 	write := func(name string, raw []byte, mode os.FileMode) string {
 		t.Helper()
-		path := filepath.Join(t.TempDir(), name)
+		path := filepath.Join(protectedTestDirectory(t), name)
 		if err := os.WriteFile(path, raw, mode); err != nil {
 			t.Fatal(err)
 		}
@@ -103,7 +103,7 @@ func TestCloseRejectsUnpinnedPeerAndUnprotectedInputs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	symlink := filepath.Join(t.TempDir(), "token-link")
+	symlink := filepath.Join(protectedTestDirectory(t), "token-link")
 	if err := os.Symlink(tokenFile, symlink); err != nil {
 		t.Fatal(err)
 	}
@@ -143,6 +143,11 @@ func TestCloseHasBoundedStatusAndReceiptExchange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	terminal, err := protojson.Marshal(status.Convert(apierror.Detail(codes.FailedPrecondition, "OPERATION_TERMINAL",
+		"untrusted server message", "reread_target", false)).Proto())
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, test := range []struct {
 		name, contentType, hint string
 		status, exitCode        int
@@ -154,6 +159,7 @@ func TestCloseHasBoundedStatusAndReceiptExchange(t *testing.T) {
 		{"wrong target", "application/json", "same idempotency key", http.StatusOK, 10, wrongTarget},
 		{"oversized", "application/json", "same idempotency key", http.StatusOK, 10, bytes.Repeat([]byte{' '}, maxResponseSize+1)},
 		{"conflict", "application/json", "IDEMPOTENCY_CONFLICT", http.StatusConflict, 6, conflict},
+		{"terminal", "application/json", "OPERATION_TERMINAL", http.StatusBadRequest, 1, terminal},
 		{"wrong conflict status", "application/json", "same idempotency key", http.StatusForbidden, 10, conflict},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -234,7 +240,7 @@ func closeCommand(t *testing.T, handler http.HandlerFunc) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := t.TempDir()
+	dir := protectedTestDirectory(t)
 	write := func(name string, raw []byte) string {
 		t.Helper()
 		path := filepath.Join(dir, name)
@@ -251,6 +257,25 @@ func closeCommand(t *testing.T, handler http.HandlerFunc) []string {
 		"--client-key-file", write("key.pem", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key})),
 		"--token-file", write("token", []byte(testToken+"\r\n")),
 	}
+}
+
+func protectedTestDirectory(t *testing.T) string {
+	t.Helper()
+	// The build slot may use a writable shared TMPDIR for Go build data.
+	parent, err := filepath.EvalSymlinks("/tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.MkdirTemp(parent, "iori-admin-test.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	return dir
 }
 
 func closeCertificate(t *testing.T, template, parent *x509.Certificate, issuer any) tls.Certificate {

@@ -1,7 +1,7 @@
 // Copyright (c) PRO-Robotech
 // SPDX-License-Identifier: Apache-2.0
 
-// Package apiserver runs the public, controller, and operations listeners.
+// Package apiserver runs the public, controller, operations, and maintenance listeners.
 package apiserver
 
 import (
@@ -34,6 +34,7 @@ type Config struct {
 	PublicAddress, PrivateAddress, OpsAddress string
 	PublicCertificate, PrivateCertificate     tls.Certificate
 	ControllerRoots                           *x509.CertPool
+	Maintenance                               *http.Server
 	ShutdownTimeout                           time.Duration
 	CeremonyAvailable                         bool
 }
@@ -99,15 +100,25 @@ func New(cfg Config, deps Dependencies) (*Server, error) {
 }
 
 func validateConfig(cfg Config) error {
+	addresses := make(map[string]struct{})
 	for _, listener := range cfg.listeners() {
 		host, port, err := net.SplitHostPort(listener.address)
 		portNumber, portErr := strconv.ParseUint(port, 10, 16)
 		if err != nil || portErr != nil || portNumber == 0 || strings.ContainsAny(host, " \t\r\n/?#@") {
 			return fmt.Errorf("%s listener requires an explicit TCP address and port", listener.name)
 		}
+		if _, found := addresses[listener.address]; found {
+			return errors.New("API listeners require distinct addresses")
+		}
+		addresses[listener.address] = struct{}{}
 	}
-	if cfg.PublicAddress == cfg.PrivateAddress || cfg.PublicAddress == cfg.OpsAddress || cfg.PrivateAddress == cfg.OpsAddress {
-		return errors.New("API listeners require distinct addresses")
+	if maintenance := cfg.Maintenance; maintenance != nil {
+		trust := maintenance.TLSConfig
+		if maintenance.Handler == nil || trust == nil || trust.ClientAuth != tls.RequireAndVerifyClientCert ||
+			trust.ClientCAs == nil || trust.ClientCAs.Equal(x509.NewCertPool()) || len(trust.Certificates) != 1 ||
+			!validServerCertificate(trust.Certificates[0]) {
+			return errors.New("maintenance API requires a handler and verified mTLS")
+		}
 	}
 	if cfg.ShutdownTimeout <= 0 {
 		return errors.New("API listeners require a positive shutdown timeout")
@@ -138,19 +149,24 @@ type listenerAddress struct {
 	name, address string
 }
 
-func (cfg Config) listeners() [3]listenerAddress {
-	return [3]listenerAddress{{"public HTTPS", cfg.PublicAddress}, {"private gRPC", cfg.PrivateAddress}, {"operations HTTP", cfg.OpsAddress}}
+func (cfg Config) listeners() []listenerAddress {
+	surfaces := []listenerAddress{{"public HTTPS", cfg.PublicAddress}, {"private gRPC", cfg.PrivateAddress}, {"operations HTTP", cfg.OpsAddress}}
+	if cfg.Maintenance != nil {
+		surfaces = append(surfaces, listenerAddress{"maintenance HTTPS", cfg.Maintenance.Addr})
+	}
+	return surfaces
 }
 
-// Run binds all three surfaces before serving any. Cancellation first withdraws
-// readiness, then drains both APIs and finally closes the operations listener.
+// Run binds all configured surfaces before serving any. Cancellation first withdraws
+// readiness, then drains the APIs and finally closes the operations listener.
 func (s *Server) Run(ctx context.Context) error {
 	if !s.started.CompareAndSwap(false, true) {
 		return errors.New("API server has already run")
 	}
-	var listeners [3]net.Listener
+	surfaces := s.config.listeners()
+	listeners := make([]net.Listener, len(surfaces))
 	binder := net.ListenConfig{}
-	for i, surface := range s.config.listeners() {
+	for i, surface := range surfaces {
 		listener, err := binder.Listen(ctx, "tcp", surface.address)
 		if err != nil {
 			s.private.Stop()
@@ -174,7 +190,7 @@ type listenerResult struct {
 	err  error
 }
 
-func (s *Server) serve(ctx context.Context, listeners [3]net.Listener) error {
+func (s *Server) serve(ctx context.Context, listeners []net.Listener) error {
 	private := &privateListener{Listener: listeners[1], conns: make(map[*privateConn]struct{})}
 	results := make(chan listenerResult, len(listeners))
 	surfaces := s.config.listeners()
@@ -184,6 +200,10 @@ func (s *Server) serve(ctx context.Context, listeners [3]net.Listener) error {
 	// ServeSurface v1.16.1 waits for context cancellation before returning
 	// Serve errors. This process must treat failure of any listener as terminal.
 	go func() { results <- listenerResult{surfaces[2].name, s.ops.Serve(listeners[2])} }()
+	maintenance := s.config.Maintenance
+	if maintenance != nil {
+		go func() { results <- listenerResult{surfaces[3].name, maintenance.ServeTLS(listeners[3], "", "")} }()
+	}
 	var failure error
 	remaining := len(listeners)
 	select {
@@ -202,6 +222,9 @@ func (s *Server) serve(ctx context.Context, listeners [3]net.Listener) error {
 		var group sync.WaitGroup
 		group.Go(func() { _ = s.public.Shutdown(drain) })
 		group.Go(s.private.GracefulStop)
+		if maintenance != nil {
+			group.Go(func() { _ = maintenance.Shutdown(drain) })
+		}
 		group.Wait()
 		close(apiDone)
 	}()
@@ -214,6 +237,9 @@ func (s *Server) serve(ctx context.Context, listeners [3]net.Listener) error {
 		_ = s.public.Close()
 		private.forceClose()
 		_ = s.ops.Close()
+		if maintenance != nil {
+			_ = maintenance.Close()
+		}
 		return errors.Join(failure, ErrShutdownTimeout)
 	}
 	for range remaining {

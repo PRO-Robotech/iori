@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"reflect"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apihttp"
 	"github.com/PRO-Robotech/iori/internal/apiserver"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/maintenancehttp"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
 	"github.com/PRO-Robotech/iori/internal/regproof"
@@ -45,6 +47,12 @@ type ReferenceOwners struct {
 	Databases      ownerhttp.Config
 }
 
+// MaintenanceConfig supplies a dedicated mTLS listener and its operator bindings.
+type MaintenanceConfig struct {
+	Listener *http.Server
+	Contour  *maintenancehttp.Contour
+}
+
 // Config carries the installed process credentials and signature verifiers.
 type Config struct {
 	Listeners       apiserver.Config
@@ -59,6 +67,7 @@ type Config struct {
 	VaultKeys       *vaultinput.KeyRing
 	ReferenceOwners *ReferenceOwners
 	Vault           VaultConfig
+	Maintenance     *MaintenanceConfig
 }
 
 // Authorities supplies the scoped clients for each independent owner. The
@@ -151,6 +160,21 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 	svc, err := assembleService(repository, public, cfg, authorities, vault)
 	if err != nil {
 		return nil, err
+	}
+	if maintenance := cfg.Maintenance; maintenance != nil {
+		if maintenance.Listener == nil || maintenance.Contour == nil || maintenance.Listener.Handler != nil {
+			return nil, errors.New("maintenance API requires a separate listener and operator contour")
+		}
+		closer, err := service.NewVaultMaintenance(repository, public, authorities.Registration, maintenance.Contour, cfg.VaultKeys)
+		if err != nil {
+			return nil, err
+		}
+		handler, err := maintenance.Contour.Handler(closer)
+		if err != nil {
+			return nil, err
+		}
+		maintenance.Listener.Handler = handler
+		cfg.Listeners.Maintenance = maintenance.Listener
 	}
 	metrics := prometheus.NewRegistry()
 	if err := metrics.Register(db.NewPoolStatsCollector("iori", "runtime", pool)); err != nil {
