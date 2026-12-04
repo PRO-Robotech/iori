@@ -170,6 +170,12 @@ def main():
         "platform": PLATFORM,
         "components": components,
         "contracts": {
+            "kanameCatalog": copy_evidence(
+                source, bundle, "deploy/kaname/iori.iam.yaml", "contracts/kaname-catalog.iam.yaml",
+            ),
+            "kanameInstallation": copy_evidence(
+                source, bundle, "deploy/kaname/iori-installation.iam.yaml", "contracts/kaname-installation.iam.yaml",
+            ),
             "openapi": copy_evidence(source, bundle, "docs/product/production/openapi-v1.yaml", "contracts/openapi-v1.yaml"),
             "protobuf": evidence(bundle, protobuf),
         },

@@ -24,6 +24,10 @@ IMAGES = {
     2: ("iori-portal", "iori-migrate", "iori-registry-owner"),
     3: ("iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner"),
 }
+KANAME_CONTRACTS = {
+    "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
+    "kanameInstallation": "contracts/kaname-installation.iam.yaml",
+}
 MIGRATION = r"([0-9]{14})_[a-z0-9_]+\.sql"
 
 
@@ -118,6 +122,18 @@ def verify_evidence(entry, name, checksums):
             f"release evidence does not match bundle: {name}")
 
 
+def verify_kaname_contracts(contracts, checksums, version):
+    declared = KANAME_CONTRACTS.keys() & contracts.keys()
+    present = checksums.keys() & KANAME_CONTRACTS.values()
+    # Previously published bundles may omit both Kaname contracts.
+    if not (declared or present):
+        return
+    require(version == 3 and declared == KANAME_CONTRACTS.keys(),
+            "Kaname installation and catalog contracts must be present together in a v3 bundle")
+    for key, path in KANAME_CONTRACTS.items():
+        verify_evidence(contracts[key], path, checksums)
+
+
 def verify_migrations(root, migrations, checksums):
     registry = "evidence/store-migrate.go"
     verify_evidence(migrations["registry"], registry, checksums)
@@ -155,6 +171,7 @@ def verify(root, revision):
         verify_image(root, name, components[name], revision, checksums)
     verify_evidence(release["contracts"]["protobuf"], "contracts/iori.pb", checksums)
     verify_evidence(release["contracts"]["openapi"], "contracts/openapi-v1.yaml", checksums)
+    verify_kaname_contracts(release["contracts"], checksums, release["version"])
     verify_evidence(release["dependencies"]["goMod"], "evidence/go.mod", checksums)
     verify_evidence(release["dependencies"]["goSum"], "evidence/go.sum", checksums)
     verify_migrations(root, release["migrations"], checksums)
