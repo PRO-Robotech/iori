@@ -67,7 +67,7 @@ func runMutation(ctx context.Context, cmd command, stdout, stderr io.Writer) int
 	}
 	code = mutationExitCode(err)
 	if err != nil {
-		writeMutationError(stderr, result.meta, err)
+		writeRequestError(stderr, result.meta, err)
 	}
 	if result.vaultReceipt != nil {
 		return writeVaultResult(stdout, stderr, result, code)
@@ -99,7 +99,7 @@ func runMutation(ctx context.Context, cmd command, stdout, stderr io.Writer) int
 		})
 		status, code = waited.Status, cliwait.ExitCode(waitErr)
 		if waitErr != nil {
-			writeMutationError(stderr, waited.Meta, waitErr)
+			writeRequestError(stderr, waited.Meta, waitErr)
 		}
 	}
 	if err := writeMutationResult(stdout, result, status); err != nil {
@@ -303,13 +303,6 @@ func mutationExitCode(err error) int {
 		return 2
 	default:
 		return cliwait.ExitCode(err)
-	}
-}
-
-func writeMutationError(stderr io.Writer, meta ioriclient.ResponseMeta, err error) {
-	fmt.Fprintln(stderr, err)
-	if meta.RequestID != "" {
-		fmt.Fprintln(stderr, "Iori request ID", meta.RequestID)
 	}
 }
 

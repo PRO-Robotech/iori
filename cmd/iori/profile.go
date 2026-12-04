@@ -39,48 +39,27 @@ type profileSession struct {
 
 func profileClient(ctx context.Context, name string, bindActor bool) (profileSession, int, error) {
 	var session profileSession
-	if !profileName.MatchString(name) {
-		return session, 2, errors.New("invalid Iori profile name")
-	}
-	configDir, err := os.UserConfigDir()
-	if err != nil {
-		return session, 2, errors.New("Iori configuration directory is unavailable")
-	}
-	profileDir := filepath.Join(configDir, "iori", "profiles")
-	raw, err := ioricred.ReadProfile(filepath.Join(profileDir, name+".json"))
+	path, err := profilePath(name)
 	if err != nil {
 		return session, 2, err
 	}
-	data, err := jcs.Transform(raw)
+	configured, err := loadProfile(path)
 	if err != nil {
-		return session, 2, errors.New("invalid Iori profile JSON")
+		return session, 2, err
 	}
-	var configured profile
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&configured); err != nil {
-		return session, 2, errors.New("invalid Iori profile JSON")
-	}
-	configured.CAFile = profileFile(profileDir, configured.CAFile)
-	for index := range configured.Keys {
-		configured.Keys[index].PEMFile = profileFile(profileDir, configured.Keys[index].PEMFile)
-	}
-	verification, err := ioricred.New(ioricred.Config{
-		Issuer: configured.Issuer, Audience: configured.Audience, PortalClientID: configured.PortalClientID,
-		ServiceAccountClients: configured.ServiceAccountClients, Keys: configured.Keys,
-	})
+	verification, err := configured.verifier()
 	if err != nil {
-		return session, 3, errors.New("Iori credential verification profile is invalid")
+		return session, 3, err
 	}
 	tokenPath, provided := os.LookupEnv("IORI_TOKEN_FILE")
+	provider := verification.FileProvider(tokenPath)
 	if !provided {
-		stateDir, err := ioriStateDir()
+		tokenPath, err := credentialPath(name)
 		if err != nil {
 			return session, 3, err
 		}
-		tokenPath = filepath.Join(stateDir, "credentials", name+".token")
+		provider = storedCredentialProvider(verification, configured, tokenPath)
 	}
-	provider := verification.FileProvider(tokenPath)
 	if bindActor {
 		credential, err := provider(ctx)
 		if ctx.Err() != nil {
@@ -99,6 +78,59 @@ func profileClient(ctx context.Context, name string, bindActor bool) (profileSes
 		return session, ioriclient.ExitCode(err), err
 	}
 	return session, 0, nil
+}
+
+func profilePath(name string) (string, error) {
+	if !profileName.MatchString(name) {
+		return "", errors.New("invalid Iori profile name")
+	}
+	configDir, err := os.UserConfigDir()
+	if err != nil || !filepath.IsAbs(configDir) {
+		return "", errors.New("Iori configuration directory is unavailable")
+	}
+	return filepath.Join(configDir, "iori", "profiles", name+".json"), nil
+}
+
+func loadProfile(path string) (profile, error) {
+	var configured profile
+	raw, err := ioricred.ReadProfile(path)
+	if err != nil {
+		return configured, err
+	}
+	data, err := jcs.Transform(raw)
+	if err != nil {
+		return configured, errors.New("invalid Iori profile JSON")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&configured); err != nil {
+		return profile{}, errors.New("invalid Iori profile JSON")
+	}
+	directory := filepath.Dir(path)
+	configured.CAFile = profileFile(directory, configured.CAFile)
+	for index := range configured.Keys {
+		configured.Keys[index].PEMFile = profileFile(directory, configured.Keys[index].PEMFile)
+	}
+	return configured, nil
+}
+
+func (p profile) verifier() (*ioricred.Verifier, error) {
+	verification, err := ioricred.New(ioricred.Config{
+		Issuer: p.Issuer, Audience: p.Audience, PortalClientID: p.PortalClientID,
+		ServiceAccountClients: p.ServiceAccountClients, Keys: p.Keys,
+	})
+	if err != nil {
+		return nil, errors.New("Iori credential verification profile is invalid")
+	}
+	return verification, nil
+}
+
+func credentialPath(name string) (string, error) {
+	stateDir, err := ioriStateDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(stateDir, "credentials", name+".token"), nil
 }
 
 func credentialActor(credential ioriclient.Credential) cliintent.Actor {

@@ -1,0 +1,250 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/PRO-Robotech/corelib/acrlevel"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/ioricred"
+	"github.com/PRO-Robotech/iori/internal/trustedfile"
+)
+
+type loginOptions struct {
+	acr       string
+	noBrowser bool
+}
+
+type profileOptions struct {
+	apiURL, portalURL, caFile, trustFile string
+}
+
+type storedCredential struct {
+	APIOrigin    string    `json:"apiOrigin"`
+	PortalOrigin string    `json:"portalOrigin"`
+	AccessToken  string    `json:"accessToken"`
+	SubjectID    string    `json:"subjectId"`
+	ClientID     string    `json:"clientId"`
+	ExpiresAt    time.Time `json:"expiresAt"`
+}
+
+func parseProfileCommand(cmd *command, flags *flag.FlagSet, args []string) (command, error) {
+	if cmd.name == "auth login" {
+		flags.StringVar(&cmd.login.acr, "acr", "", "minimum Kaname authentication level")
+		flags.BoolVar(&cmd.login.noBrowser, "no-browser", false, "display the login URL without opening a browser")
+	} else {
+		if len(args) == 0 {
+			return *cmd, errors.New("Iori profile set requires a profile name")
+		}
+		if args[0] == "--help" || args[0] == "-h" {
+			return *cmd, flag.ErrHelp
+		}
+		cmd.profile, args = args[0], args[1:]
+		flags.StringVar(&cmd.profileUpdate.apiURL, "api-url", "", "Iori API HTTPS origin")
+		flags.StringVar(&cmd.profileUpdate.portalURL, "portal-url", "", "Iori portal HTTPS origin")
+		flags.StringVar(&cmd.profileUpdate.caFile, "ca-file", "", "trusted TLS CA PEM")
+		flags.StringVar(&cmd.profileUpdate.trustFile, "trust-file", "", "operator-supplied Kaname trust profile JSON")
+	}
+	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+		return *cmd, err
+	} else if err != nil || flags.NArg() != 0 || cmd.output != "json" || !profileName.MatchString(cmd.profile) {
+		return *cmd, errors.New("invalid arguments for the Iori command")
+	}
+	var invalid bool
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "acr":
+			invalid = invalid || acrlevel.Rank(cmd.login.acr) == 0
+		case "ca-file", "trust-file":
+			invalid = invalid || f.Value.String() == ""
+		case "profile":
+			invalid = invalid || cmd.name == "profile set"
+		}
+	})
+	if invalid || (cmd.name == "profile set" && (cmd.profileUpdate.apiURL == "" || cmd.profileUpdate.portalURL == "")) {
+		return *cmd, errors.New("invalid arguments for the Iori command")
+	}
+	return *cmd, nil
+}
+
+func runProfileSet(cmd command, stdout, stderr io.Writer) int {
+	if err := saveProfile(cmd.profile, cmd.profileUpdate); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	return writeProfileSuccess(stdout, stderr, cmd.profile, time.Time{})
+}
+
+func saveProfile(name string, options profileOptions) error {
+	path, err := profilePath(name)
+	if err != nil {
+		return err
+	}
+	source := path
+	if options.trustFile != "" {
+		source, err = filepath.Abs(options.trustFile)
+		if err != nil {
+			return errors.New("invalid Iori operator trust file path")
+		}
+	}
+	configured, err := loadProfile(source)
+	if err != nil {
+		return errors.New("Iori profile set requires an operator trust profile in --trust-file or the existing profile")
+	}
+	configured.APIURL, configured.PortalURL, err = profileOrigins(options.apiURL, options.portalURL)
+	if err != nil {
+		return err
+	}
+	if options.caFile != "" {
+		configured.CAFile, err = filepath.Abs(options.caFile)
+		if err != nil {
+			return errors.New("invalid Iori CA file path")
+		}
+	}
+	raw, err := json.Marshal(configured)
+	if err != nil || len(raw) > ioricred.MaxProfileBytes {
+		return errors.New("Iori profile exceeds the supported size limit after resolving trust paths")
+	}
+	if _, err := configured.verifier(); err != nil {
+		return err
+	}
+	transport, err := ioriclient.NewSingleExchangeTransport(configured.CAFile)
+	if err != nil {
+		return err
+	}
+	transport.CloseIdleConnections()
+	if trustedfile.WritePrivate(path, raw) != nil {
+		return errors.New("cannot save the trusted Iori profile")
+	}
+	return nil
+}
+
+func runAuthLogin(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
+	if _, automatic := os.LookupEnv("IORI_TOKEN_FILE"); automatic {
+		fmt.Fprintln(stderr, "Iori interactive login is unavailable while IORI_TOKEN_FILE selects a credential")
+		return 2
+	}
+	path, err := profilePath(cmd.profile)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	configured, err := loadProfile(path)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	credentialPath, err := credentialPath(cmd.profile)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	credential, err := browserLogin(ctx, configured, cmd.login, stderr)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return ioriclient.ExitCode(err)
+	}
+	raw, err := json.Marshal(credential)
+	defer clear(raw)
+	if err != nil || trustedfile.WritePrivate(credentialPath, raw) != nil {
+		fmt.Fprintln(stderr, "cannot save the protected Iori credential")
+		return 1
+	}
+	return writeProfileSuccess(stdout, stderr, cmd.profile, credential.ExpiresAt)
+}
+
+func storedCredentialProvider(v *ioricred.Verifier, configured profile, path string) ioriclient.CredentialProvider {
+	apiOrigin, portalOrigin, originErr := profileOrigins(configured.APIURL, configured.PortalURL)
+	return func(ctx context.Context) (ioriclient.Credential, error) {
+		if err := ctx.Err(); err != nil {
+			return ioriclient.Credential{}, err
+		}
+		raw, err := trustedfile.Read(path, 20<<10, true)
+		if err != nil {
+			return ioriclient.Credential{}, ioricred.ErrTokenFile
+		}
+		defer clear(raw)
+		if err := ctx.Err(); err != nil {
+			return ioriclient.Credential{}, err
+		}
+		if len(raw) == 0 || raw[0] != '{' {
+			token, newline := bytes.CutSuffix(raw, []byte("\n"))
+			if newline {
+				token = bytes.TrimSuffix(token, []byte("\r"))
+			}
+			verified, err := v.Verify(string(token))
+			return verified.Credential, err
+		}
+		var saved storedCredential
+		if originErr != nil || !decodePortalJSON(raw, &saved, "apiOrigin", "portalOrigin", "accessToken", "subjectId", "clientId", "expiresAt") ||
+			saved.APIOrigin != apiOrigin || saved.PortalOrigin != portalOrigin {
+			return ioriclient.Credential{}, ioricred.ErrCredential
+		}
+		verified, err := v.Verify(saved.AccessToken)
+		if err != nil || verified.Credential.SubjectID != saved.SubjectID || verified.Credential.ClientID != saved.ClientID ||
+			verified.Credential.ClientID != configured.PortalClientID || !verified.ExpiresAt.Equal(saved.ExpiresAt) {
+			return ioriclient.Credential{}, ioricred.ErrCredential
+		}
+		return verified.Credential, nil
+	}
+}
+
+func profileOrigins(apiURL, portalURL string) (string, string, error) {
+	apiOrigin, err := ioriclient.NormalizeOrigin(apiURL)
+	if err != nil {
+		return "", "", err
+	}
+	portalOrigin, err := ioriclient.NormalizeOrigin(portalURL)
+	if err != nil {
+		return "", "", errors.New("Iori portal requires an HTTPS origin")
+	}
+	return apiOrigin, portalOrigin, nil
+}
+
+func writeProfileSuccess(stdout, stderr io.Writer, name string, expires time.Time) int {
+	var expiry *time.Time
+	if !expires.IsZero() {
+		expiry = &expires
+	}
+	if err := json.NewEncoder(stdout).Encode(struct {
+		Profile   string     `json:"profile"`
+		ExpiresAt *time.Time `json:"expiresAt,omitempty"`
+	}{Profile: name, ExpiresAt: expiry}); err != nil {
+		fmt.Fprintln(stderr, "cannot write the Iori response")
+		return 1
+	}
+	return 0
+}
+
+func writeRequestError(stderr io.Writer, meta ioriclient.ResponseMeta, err error) {
+	fmt.Fprintln(stderr, err)
+	if meta.RequestID != "" {
+		fmt.Fprintln(stderr, "Iori request ID", meta.RequestID)
+	}
+	if meta.Challenge.Kind == ioriclient.ChallengeInsufficientACR {
+		var levels []string
+		for _, level := range meta.Challenge.ACRValues {
+			if acrlevel.Rank(level) > 0 {
+				levels = append(levels, level)
+			}
+		}
+		if len(levels) != 0 {
+			fmt.Fprintf(stderr, "Use iori auth login --acr ACR with one of these ACR values: %s\n", strings.Join(levels, ", "))
+		}
+	}
+}

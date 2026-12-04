@@ -167,6 +167,15 @@ func newTransport(roots *x509.CertPool, mutation bool) *http.Transport {
 	}
 }
 
+// NewSingleExchangeTransport использует доверие профиля и отдельное соединение для каждого запроса.
+func NewSingleExchangeTransport(caFile string) (*http.Transport, error) {
+	roots, err := loadRoots(caFile)
+	if err != nil {
+		return nil, err
+	}
+	return newTransport(roots, true), nil
+}
+
 func loadRoots(path string) (*x509.CertPool, error) {
 	if path == "" {
 		return nil, nil

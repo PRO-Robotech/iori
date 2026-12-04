@@ -6,7 +6,7 @@
 
 ### Локальная сборка и профиль оператора
 
-Соберите `iori` из корня репозитория. Для вызовов CLI нужен доступный HTTPS API Iori и действующее удостоверение Kaname для этой установки. В сборке доступны `app create`, `app list`, `env create`, `env list`, `spec validate`, `spec history`, `spec show`, `deploy`, `resume`, `rollback`, `promote`, `operation get`, `status` и команды Secret и Config из раздела Vault. Серверное чтение истории проверено через HTTPS и PostgreSQL. Для проверки `status` и готовности источника в `promote` пока используется тестовый HTTPS API.
+Соберите `iori` из корня репозитория. Для вызовов CLI нужен доступный HTTPS API Iori и действующее удостоверение Kaname для этой установки. В сборке доступны `profile set`, `auth login`, `app create`, `app list`, `env create`, `env list`, `spec validate`, `spec history`, `spec show`, `deploy`, `resume`, `rollback`, `promote`, `operation get`, `status` и команды Secret и Config из раздела Vault. Серверное чтение истории проверено через HTTPS и PostgreSQL. Для проверки `status` и готовности источника в `promote` пока используется тестовый HTTPS API.
 
 ```sh
 GOWORK=off go build -mod=readonly -trimpath -o ./iori ./cmd/iori
@@ -17,6 +17,7 @@ GOWORK=off go build -mod=readonly -trimpath -o ./iori ./cmd/iori
 ```json
 {
   "apiUrl": "https://iori.example.org",
+  "portalUrl": "https://portal.example.org",
   "issuer": "https://kaname.example.org",
   "audience": "https://iori.example.org",
   "portalClientId": "uoc_iori_portal",
@@ -39,10 +40,12 @@ export IORI_TOKEN_FILE=/path/to/kaname-access-token
 
 Команда `./iori app create --project "$KANAME_PROJECT_ID" --name web --env-name staging` резервирует Application и его первое Environment. `./iori env create --app "$APPLICATION_ID" --name production` резервирует ещё одно Environment у подтверждённого Application. Имя ресурса можно опустить и получить имя, выведенное из выделенного ID. Обе команды сохраняют намерение до отправки и возвращают квитанцию с выделенными ID. Регистрацию и подтверждение этих ID выполняет внешний провижионер. [Резервирование и продолжение](#намерение-и-восстановление-квитанции)
 
-### Целевые команды профиля и браузерного входа
+### Профиль и браузерный вход
 
 ```sh
-iori profile set demo --api-url https://iori.example.org --portal-url https://portal.example.org
+unset IORI_TOKEN_FILE
+iori profile set demo --api-url https://iori.example.org \
+  --portal-url https://portal.example.org --trust-file /path/to/operator-profile.json
 iori auth login --profile demo
 export IORI_PROFILE=demo
 ```
@@ -51,9 +54,11 @@ export IORI_PROFILE=demo
 
 Проверка TLS включает имя сервера и цепочку системных CA либо утверждённый PEM из профиля `--ca-file PATH`. Корневые сертификаты и привязку доверенного issuer Kaname к профилю предоставляет оператор. CLI передаёт удостоверение только настроенному origin и не переносит его при перенаправлении. Профиль хранит адреса и параметры доверия. Секрет confidential-клиента принадлежит серверу портала.
 
+Для нового профиля `--trust-file` указывает на защищённый операторский JSON с теми же полями доверия, что в примере выше. Относительные пути к CA и открытым ключам разрешаются от каталога этого файла. При обновлении профиля команда может взять параметры из имеющегося файла. `--no-browser` выводит URL портала и код подтверждения для открытия вручную на том же компьютере, где работает CLI. Явный `IORI_TOKEN_FILE` продолжает выбирать файловый режим.
+
 ### Интерактивный вход
 
-`iori auth login` открывает браузерный вход через предложенный мост портала. Портал использует зарегистрированный confidential-клиент Kaname, `authorization_code`, отдельный PKCE S256 и точно утверждённый HTTPS callback. У закреплённого Kaname закрытый перечень видов выдачи, в нём отсутствует device grant. Новый мост реализуется на стороне портала и CLI. [OAuth-церемония Kaname](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/docs/content/api/oauth-ceremony.mdx#L14-L44) · [Поддерживаемые виды выдачи](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/docs/content/api/tokens.mdx#L607-L618)
+`iori auth login` открывает браузерный вход через `iori-portal`. Портал использует зарегистрированный confidential-клиент Kaname, `authorization_code`, отдельный PKCE S256 и точно утверждённый HTTPS callback. При первом `login_required` портал переводит браузер на `/login` издателя Kaname и строит новый запрос авторизации для той же CLI-сессии. Для указанного `--acr` Kaname выдаёт удостоверение требуемого или более высокого уровня. Если текущий уровень ниже, завершите повышение уровня у Kaname и запустите новую церемонию. [Установка портала](platform.md#портал-браузерного-входа) · [OAuth-церемония Kaname](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/docs/content/api/oauth-ceremony.mdx#L14-L44)
 
 1. CLI заранее открывает временный listener на `127.0.0.1`, создаёт случайный путь и генерирует одноразовые `state` и PKCE verifier. Он передаёт порталу по HTTPS challenge S256, state и точный callback `http://127.0.0.1:<порт>/<путь>`. Портал принимает только литеральный loopback с одним явным портом и допустимым случайным путём. Удалённый хост, userinfo, query, fragment и расширение пути отклоняются. Проверенный адрес сохраняется в транзакции без возможности подмены при возврате.
 2. Браузер открывает HTTPS URL доверенного портала. Портал защищает собственную церемонию с Kaname отдельными OAuth state, PKCE и защитой подтверждения от CSRF. После входа и при необходимости повышения ACR он проверяет канонического субъекта, согласованную аудиторию Iori и актуальность сессии. Пользователь явно подтверждает CLI-сессию в браузере по показанным аккаунту, назначению и коду сеанса, совпадающему с выведенным в терминале. Сам факт входа в Kaname завершает только аутентификацию.

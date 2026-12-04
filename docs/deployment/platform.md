@@ -130,6 +130,48 @@ GOWORK=off go test -race -mod=readonly -count=1 ./internal/apiconfig ./internal/
 | Доступ OCI и внешние привязки · реестр, вычислительная площадка, владельцы маршрутов и БД | Настройте read-only `CheckManifest` для точного Environment и поддерживаемых платформ. Начальный профиль — `linux/amd64` до назначения контроллера. Реестр подтверждает digest manifest или нужные дочерние manifest index. Установите отдельный runtime-допуск для pull. Включите авторитетные проверки версии, ключа и области привязок `secret`, `config`, `database` и маршрутов. | На одном артефакте независимо доказаны предварительная проверка и реальный pull. Авторитетно отсутствующая версия или ключ дают предметный отказ. Недоступная обязательная проверка даёт временный отказ. [D4/D5](../product/production/integration-contracts.md) |
 | PostgreSQL, WAL и архив · SRE / владелец базы | Настройте авторитетный primary, `fsync`, `full_page_writes`, `synchronous_commit=on` и ровно назначенный синхронный поток в другой регион. Обеспечьте операционный кворум допуска primary, отслеживание номера конфигурации, `system identifier` и timeline, проверку `flush_lsn` для аутентифицированного потока и независимое ограждение прежнего писателя. Подготовьте неизменяемые резервные копии, архив WAL, восстановление ключей и отдельное восстановление Vault. | На той же физической сессии фиксируется граница WAL после снимка или `COMMIT`. Нужный удалённый standby подтвердил её, конфигурация primary действительна. При неизвестной линии WAL, отставшей копии или невозможности оградить прежнего писателя защищённый успех закрыт. Пройдены O01/O02 и B08. Целевой RPO 0 для подтверждённых результатов при потере одного узла, зоны или региона проверяется на выбранной схеме. [HA и восстановление](../product/production/implementation.md#3-доступность-резервирование-и-возврат-записи) |
 
+### Портал браузерного входа
+
+`iori-portal` обслуживает одну пару origin портала и Iori API. Закрепите его версию вместе с API и CLI. Создайте confidential-клиент Kaname с точным callback `https://portal.example.org/cli/v1/oauth/callback`, проверьте опубликованные `client_id`, issuer и аудиторию Iori. Для первого входа на origin издателя должен работать штатный вход Kaname или консоли Kachō по `/login?returnTo=…`, возвращающий браузер на `/iam/v1/authorize` того же origin. Настройте отдельный read-only профиль mTLS интроспекции и проверки отзыва. Держите секрет OAuth-клиента в защищённом файле портала. [Каналы Kaname](../product/production/integration-contracts.md#d1d2-kaname-доверенный-край-и-регистрация) · [Договор CLI](cli.md#http-контракт-портального-моста)
+
+```json
+{
+  "version": 1,
+  "origin": "https://portal.example.org",
+  "apiOrigin": "https://iori.example.org",
+  "allowedAcrs": ["1", "2", "3"],
+  "https": {
+    "address": "0.0.0.0:8443",
+    "certificateFile": "/etc/iori/portal.pem",
+    "keyFile": "/run/iori/portal.key"
+  },
+  "kaname": {
+    "origin": "https://kaname.example.org",
+    "issuer": "https://kaname.example.org",
+    "audience": "https://iori.example.org",
+    "clientId": "uoc_iori_portal",
+    "clientSecretFile": "/run/iori/oauth-client-secret",
+    "oauthCaFile": "/etc/iori/kaname-public-ca.pem",
+    "keys": [{"id": "kaname-signing-key", "algorithm": "EdDSA", "pemFile": "/etc/iori/kaname-signing.pub"}],
+    "introspectionUrl": "https://kaname-internal.example.org/internal/tokens/introspect",
+    "iamAddress": "kaname-internal.example.org:9443",
+    "inspectionTls": {
+      "certificateFile": "/etc/iori/inspection.pem",
+      "keyFile": "/run/iori/inspection.key",
+      "caFile": "/etc/iori/kaname-internal-ca.pem"
+    },
+    "timeout": "5s"
+  }
+}
+```
+
+```bash
+GOWORK=off go build -buildvcs=false -mod=readonly -trimpath -o iori-portal ./cmd/iori-portal
+./iori-portal --config /etc/iori/portal.json
+```
+
+Трафик до процесса идёт по TLS с исходным `Host`. Исключите OAuth callback query, cookie, authorization-заголовки и тела обмена из журналов ingress и трассировок. Первый профиль запускает одну реплику с временными сессиями в памяти. Перезапуск завершает незаконченные церемонии, пользователь начинает вход заново. Лимиты создания сессий учитывают IP прямого соединения, поэтому на установке с общим прокси проверьте суммарную квоту. Сроки и границы хранилища проверяйте вместе с задержками и нагрузкой на выбранной схеме. [Загрузчик портала](../../internal/apiconfig/portal.go)
+
 ## 3. Развернуть API и подключить исполнителей
 
 1. **Миграции.** Выполните миграционный job из пакета кандидата отдельной ролью и под единственной блокировкой миграций. Сначала проверьте пустую базу, затем переход со схемы предыдущего поддерживаемого бинаря. Приложение использует runtime-роль без владения таблицами и `BYPASSRLS`. Проба готовности сверяет необходимые версии и контрольные суммы журнала миграций, доступного роли для чтения, и допуск обслуживающего primary. `mutationsReady` отдельно показывает доступность подтверждения на удалённой копии. Каждая защищённая операция выполняет собственную проверку WAL. [Группы миграций](../product/production/implementation.md#2-миграции-и-фиксация)

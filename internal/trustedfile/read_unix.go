@@ -6,6 +6,9 @@
 package trustedfile
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -52,6 +55,10 @@ func Read(path string, limit int, secret bool) ([]byte, error) {
 // OpenDirectory returns a pinned descriptor without following links or traversing
 // directories that can be replaced by an untrusted local user.
 func OpenDirectory(path string) (*os.File, error) {
+	return openDirectory(path, false)
+}
+
+func openDirectory(path string, create bool) (*os.File, error) {
 	absolute, err := filepath.Abs(path)
 	if err != nil || len(absolute) > 4096 {
 		return nil, ErrUnsafe
@@ -67,6 +74,17 @@ func OpenDirectory(path string) (*os.File, error) {
 			break
 		}
 		next, err := unix.Openat(dir, part, directoryFlags, 0)
+		if create && errors.Is(err, unix.ENOENT) {
+			if err := unix.Mkdirat(dir, part, 0700); err != nil && !errors.Is(err, unix.EEXIST) {
+				_ = unix.Close(dir)
+				return nil, ErrUnsafe
+			}
+			next, err = unix.Openat(dir, part, directoryFlags, 0)
+			if err == nil && unix.Fsync(dir) != nil {
+				_ = unix.Close(next)
+				err = ErrUnsafe
+			}
+		}
 		_ = unix.Close(dir)
 		if err != nil {
 			return nil, ErrUnsafe
@@ -81,6 +99,54 @@ func OpenDirectory(path string) (*os.File, error) {
 		}
 	}
 	return os.NewFile(uintptr(dir), "iori-trusted-directory"), nil
+}
+
+// WritePrivate атомарно публикует файл с правами 0600 в доверенном каталоге.
+func WritePrivate(path string, raw []byte) error {
+	if !filepath.IsAbs(path) || path == "/" || filepath.Clean(path) != path || len(path) > 4096 {
+		return ErrUnsafe
+	}
+	directory, err := openDirectory(filepath.Dir(path), true)
+	if err != nil {
+		return ErrUnsafe
+	}
+	defer directory.Close()
+	dirFD := int(directory.Fd())
+	euid := os.Geteuid()
+	var stat unix.Stat_t
+	if unix.Fstat(dirFD, &stat) != nil || int(stat.Uid) != euid || stat.Mode&0022 != 0 {
+		return ErrUnsafe
+	}
+	name := filepath.Base(path)
+	err = unix.Fstatat(dirFD, name, &stat, unix.AT_SYMLINK_NOFOLLOW)
+	if err == nil {
+		if stat.Mode&unix.S_IFMT != unix.S_IFREG || int(stat.Uid) != euid || stat.Mode&0022 != 0 || stat.Nlink != 1 {
+			return ErrUnsafe
+		}
+	} else if !errors.Is(err, unix.ENOENT) {
+		return ErrUnsafe
+	}
+	var nonce [16]byte
+	rand.Read(nonce[:])
+	stage := ".iori-" + hex.EncodeToString(nonce[:])
+	fd, err := unix.Openat(dirFD, stage, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
+	if err != nil {
+		return ErrUnsafe
+	}
+	defer unix.Unlinkat(dirFD, stage, 0)
+	file := os.NewFile(uintptr(fd), "iori-private-file")
+	writeErr := file.Chmod(0600)
+	if writeErr == nil {
+		_, writeErr = file.Write(raw)
+	}
+	if writeErr == nil {
+		writeErr = file.Sync()
+	}
+	closeErr := file.Close()
+	if writeErr != nil || closeErr != nil || unix.Renameat(dirFD, stage, dirFD, name) != nil || directory.Sync() != nil {
+		return ErrUnsafe
+	}
+	return nil
 }
 
 func trustedMode(mode os.FileMode, owner, euid int, secret bool) bool {

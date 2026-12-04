@@ -25,6 +25,8 @@ import (
 )
 
 const usage = `Usage:
+  iori profile set NAME --api-url HTTPS_ORIGIN --portal-url HTTPS_ORIGIN [--ca-file PATH] [--trust-file PATH]
+  iori auth login [--profile NAME] [--acr ACR] [--no-browser]
   iori app list --project ID [--page-size N] [--page-token TOKEN] [--output json]
   iori env list --app ID [--page-size N] [--page-token TOKEN] [--output json]
   iori app create --project ID [--name NAME] [--env-name NAME] [--intent-file PATH]
@@ -62,6 +64,8 @@ type command struct {
 	pageSize                                                                 int
 	watch, wait, includeValues                                               bool
 	timeout                                                                  time.Duration
+	login                                                                    loginOptions
+	profileUpdate                                                            profileOptions
 }
 
 func main() {
@@ -81,6 +85,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	switch cmd.name {
+	case "auth login":
+		return runAuthLogin(ctx, cmd, stdout, stderr)
+	case "profile set":
+		return runProfileSet(cmd, stdout, stderr)
 	case "deploy", "rollback", "promote", "resume", "app create", "env create":
 		return runMutation(ctx, cmd, stdout, stderr)
 	case "secret list", "config list", "secret get", "config get", "secret read":
@@ -147,10 +155,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if err != nil {
-		fmt.Fprintln(stderr, err)
-		if metadata.RequestID != "" {
-			fmt.Fprintln(stderr, "Iori request ID", metadata.RequestID)
-		}
+		writeRequestError(stderr, metadata, err)
 		if code == 0 {
 			return ioriclient.ExitCode(err)
 		}
@@ -172,7 +177,7 @@ func parseCommand(args []string) (command, error) {
 	cmd.name = args[0]
 	args = args[1:]
 	switch cmd.name {
-	case "app", "env", "spec", "operation", "secret", "config":
+	case "app", "env", "spec", "operation", "secret", "config", "auth", "profile":
 		if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 			return cmd, flag.ErrHelp
 		}
@@ -187,6 +192,9 @@ func parseCommand(args []string) (command, error) {
 	flags.SetOutput(io.Discard)
 	flags.StringVar(&cmd.profile, "profile", profile, "Iori profile")
 	flags.StringVar(&cmd.output, "output", "json", "output format")
+	if cmd.name == "auth login" || cmd.name == "profile set" {
+		return parseProfileCommand(&cmd, flags, args)
+	}
 	if kind, action, ok := vaultCommand(cmd.name); ok {
 		return parseVaultCommand(cmd, flags, args, kind, action)
 	}

@@ -61,7 +61,7 @@ func runVaultWrite(ctx context.Context, cmd command, stdout, stderr io.Writer) i
 	defer journal.Close()
 	result, err := applyVaultIntent(ctx, session, journal, write, stderr)
 	if err != nil {
-		writeMutationError(stderr, result.meta, err)
+		writeRequestError(stderr, result.meta, err)
 	}
 	return writeVaultResult(stdout, stderr, result, mutationExitCode(err))
 }

@@ -14,12 +14,15 @@ import (
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
 
+// MaxProfileBytes задаёт общий предел чтения и сохранения профиля.
+const MaxProfileBytes = 64 << 10
+
 // ErrTokenFile означает недоступный или незащищённый источник удостоверения.
 var ErrTokenFile = errors.New("cannot read the protected Iori token file")
 
 // ReadProfile reads a bounded operator configuration from a trusted path.
 func ReadProfile(path string) ([]byte, error) {
-	raw, err := trustedfile.Read(path, 64<<10, false)
+	raw, err := trustedfile.Read(path, MaxProfileBytes, false)
 	if err != nil {
 		return nil, errors.New("cannot read the trusted Iori profile")
 	}

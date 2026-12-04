@@ -57,10 +57,7 @@ func runVaultRead(ctx context.Context, cmd command, stdout, stderr io.Writer) in
 		result = &ioriv1.ReadSecretValueResponse{Secret: item}
 	}
 	if err != nil {
-		fmt.Fprintln(stderr, err)
-		if metadata.RequestID != "" {
-			fmt.Fprintln(stderr, "Iori request ID", metadata.RequestID)
-		}
+		writeRequestError(stderr, metadata, err)
 		return ioriclient.ExitCode(err)
 	}
 	if output != nil {

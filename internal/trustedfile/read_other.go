@@ -14,3 +14,7 @@ func Read(string, int, bool) ([]byte, error) {
 func OpenDirectory(string) (*os.File, error) {
 	return nil, ErrUnsafe
 }
+
+func WritePrivate(string, []byte) error {
+	return ErrUnsafe
+}

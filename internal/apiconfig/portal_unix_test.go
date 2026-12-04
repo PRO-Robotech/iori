@@ -1,0 +1,73 @@
+//go:build unix
+
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestOpenPortalRequiresProtectedInstallation(t *testing.T) {
+	dir := protectedFixtureDir(t)
+	cert, key := writeInstallationCertificate(t, dir)
+	public, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := x509.MarshalPKIXPublicKey(public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicKey := writeFile(t, dir, "signer.pem", pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: encoded}), 0644)
+	secret := writeFile(t, dir, "client.secret", []byte("fixture-secret-for-cli-login\n"), 0600)
+	const origin = "https://portal.test"
+	const issuer = "https://kaname.test"
+	config := map[string]any{
+		"version": 1, "origin": origin, "apiOrigin": "https://iori.test", "allowedAcrs": []string{"1", "2"},
+		"https": HTTPSListener{Address: ":8443", CertificateFile: cert, KeyFile: key},
+		"kaname": map[string]any{
+			"origin": issuer, "issuer": issuer, "audience": "iori-dev", "clientId": "console-iori", "clientSecretFile": secret,
+			"oauthCaFile": cert, "keys": []map[string]string{{"id": "verify", "algorithm": "EdDSA", "pemFile": publicKey}},
+			"introspectionUrl": "https://kaname-internal.test/internal/tokens/introspect", "iamAddress": "kaname-internal.test:9443",
+			"inspectionTls": MTLS{CertificateFile: cert, KeyFile: key, CAFile: cert}, "timeout": "1s",
+		},
+	}
+	data, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, closeServer, err := OpenPortal(writeFile(t, dir, "portal.json", data, 0600))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeServer()
+	if server.Addr != ":8443" || server.TLSConfig == nil || len(server.TLSConfig.Certificates) != 1 || server.ReadHeaderTimeout <= 0 {
+		t.Fatal("installation lost the configured HTTPS listener or its bounds")
+	}
+	for _, req := range []struct {
+		url  string
+		want int
+	}{{origin + "/cli/v1/sessions", http.StatusBadRequest}, {"http://portal.test/cli/v1/sessions", http.StatusNotFound},
+		{"https://other.test/cli/v1/sessions", http.StatusNotFound}} {
+		reply := httptest.NewRecorder()
+		server.Handler.ServeHTTP(reply, httptest.NewRequest(http.MethodPost, req.url, nil))
+		if reply.Code != req.want {
+			t.Fatalf("portal install response = %d, want %d", reply.Code, req.want)
+		}
+	}
+	unsafePath := writeFile(t, dir, "unsafe.secret", []byte("unprotected-oauth-client-secret"), 0644)
+	unsafeConfig := []byte(strings.Replace(string(data), secret, unsafePath, 1))
+	if _, _, err := OpenPortal(writeFile(t, dir, "unsafe.json", unsafeConfig, 0600)); err == nil || !strings.Contains(err.Error(), "trusted Kaname OAuth client secret") {
+		t.Fatalf("portal accepted an unsafe OAuth credential file: %v", err)
+	}
+}
