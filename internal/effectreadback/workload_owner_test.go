@@ -31,8 +31,28 @@ const (
 
 type workloadReaderFunc func(context.Context, WorkloadSnapshotQuery) (WorkloadSnapshot, bool, error)
 
-func (f workloadReaderFunc) FindWorkloadSnapshot(ctx context.Context, query WorkloadSnapshotQuery) (WorkloadSnapshot, bool, error) {
-	return f(ctx, query)
+type workloadBatchReaderFunc func(context.Context, []WorkloadSnapshotQuery, int) ([]WorkloadSnapshot, error)
+
+func (f workloadBatchReaderFunc) FindWorkloadSnapshots(ctx context.Context, queries []WorkloadSnapshotQuery, maxDataBytes int) ([]WorkloadSnapshot, error) {
+	return f(ctx, queries, maxDataBytes)
+}
+
+func (f workloadReaderFunc) FindWorkloadSnapshots(ctx context.Context, queries []WorkloadSnapshotQuery, maxDataBytes int) ([]WorkloadSnapshot, error) {
+	snapshots := make([]WorkloadSnapshot, len(queries))
+	dataBytes := 0
+	for i, query := range queries {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if snapshot, found, err := f(ctx, query); err == nil && found {
+			dataBytes += len(snapshot.Data)
+			if dataBytes > maxDataBytes {
+				return nil, ErrWorkloadSnapshotBatchTooLarge
+			}
+			snapshots[i] = snapshot
+		}
+	}
+	return snapshots, nil
 }
 
 func workloadTestConfig() WorkloadOwnerConfig {
@@ -108,10 +128,17 @@ func TestWorkloadOwnerServesExactHistoricalPointOverMTLS(t *testing.T) {
 	second := packet.Items[0]
 	second.ItemID, second.Target.TargetID = "item-2", "cluster-west"
 	packet.Items = append(packet.Items, second)
-	queries := make(chan WorkloadSnapshotQuery, len(packet.Items))
-	owner, err := NewWorkloadOwner(workloadTestConfig(), workloadReaderFunc(func(_ context.Context, query WorkloadSnapshotQuery) (WorkloadSnapshot, bool, error) {
-		queries <- query
-		return workloadTestSnapshot(t, query), true, nil
+	batches := make(chan []WorkloadSnapshotQuery, len(packet.Items))
+	owner, err := NewWorkloadOwner(workloadTestConfig(), workloadBatchReaderFunc(func(_ context.Context, queries []WorkloadSnapshotQuery, maxDataBytes int) ([]WorkloadSnapshot, error) {
+		batches <- queries
+		if maxDataBytes != maxOwnerBodyBytes {
+			return nil, fmt.Errorf("unexpected data budget %d", maxDataBytes)
+		}
+		result := make([]WorkloadSnapshot, len(queries))
+		for i, query := range queries {
+			result[i] = workloadTestSnapshot(t, query)
+		}
+		return result, nil
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -138,11 +165,12 @@ func TestWorkloadOwnerServesExactHistoricalPointOverMTLS(t *testing.T) {
 		response.Scope != packet.Scope || len(response.Results) != len(packet.Items) {
 		t.Fatalf("response = %s, error = %v", raw, err)
 	}
-	if len(queries) != len(packet.Items) {
-		t.Fatalf("received %d lookup calls for %d items", len(queries), len(packet.Items))
+	if len(batches) != 1 {
+		t.Fatalf("received %d lookup calls for %d items", len(batches), len(packet.Items))
 	}
+	queries := <-batches
 	for i, row := range response.Results {
-		query := <-queries
+		query := queries[i]
 		if query.InstallationID != packet.Scope.InstallationID || query.Scope.Address != (store.Address{
 			AccountID: "account-1", ProjectID: "project-1", ApplicationID: "iap-0123456789abcdefg", EnvironmentID: "ien-0123456789abcdefg",
 		}) || query.Scope.AssignmentGeneration != 3 || query.Scope.SpecRevision != 4 || query.Scope.ProtectedTargetsDigest != payloadTestPlan ||
@@ -154,7 +182,8 @@ func TestWorkloadOwnerServesExactHistoricalPointOverMTLS(t *testing.T) {
 			row.Result != statusevidence.Confirmed || row.Value == nil || row.Value.SnapshotID != "stored-snapshot-"+query.TargetID ||
 			row.Value.ValidFrom == nil || !row.Value.ValidFrom.Equal(point.Add(-time.Second)) ||
 			row.Value.ValidThrough == nil || !row.Value.ValidThrough.Equal(point) ||
-			!row.Value.MeasuredAt.Equal(point.Add(time.Second)) || row.Value.ReadAt.Before(started) || row.Value.ReadAt.After(time.Now()) {
+			!row.Value.MeasuredAt.Equal(point.Add(time.Second)) || row.Value.ReadAt.Before(started) || row.Value.ReadAt.After(time.Now()) ||
+			!row.Value.ReadAt.Equal(response.Results[0].Value.ReadAt.Time) {
 			t.Fatalf("result %d = %+v, value = %+v", i, row, row.Value)
 		}
 		var out statusevidence.ReadEvidence

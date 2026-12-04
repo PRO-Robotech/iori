@@ -74,11 +74,18 @@ func TestD6WorkloadSnapshotStore(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	findOne := func(ctx context.Context, q effectreadback.WorkloadSnapshotQuery) (effectreadback.WorkloadSnapshot, error) {
+		result, err := reader.FindWorkloadSnapshots(ctx, []effectreadback.WorkloadSnapshotQuery{q}, 4<<20)
+		if err != nil {
+			return effectreadback.WorkloadSnapshot{}, err
+		}
+		return result[0], nil
+	}
 	find := func(t *testing.T, q effectreadback.WorkloadSnapshotQuery, expected string) effectreadback.WorkloadSnapshot {
 		t.Helper()
-		snapshot, ok, err := reader.FindWorkloadSnapshot(t.Context(), q)
-		if err != nil || ok != (expected != "") || snapshot.SnapshotID != expected {
-			t.Fatalf("find snapshot %q: got %q, found=%t, error=%v", expected, snapshot.SnapshotID, ok, err)
+		snapshot, err := findOne(t.Context(), q)
+		if err != nil || snapshot.SnapshotID != expected {
+			t.Fatalf("find snapshot %q: got %q, error=%v", expected, snapshot.SnapshotID, err)
 		}
 		return snapshot
 	}
@@ -149,9 +156,9 @@ func TestD6WorkloadSnapshotStore(t *testing.T) {
 			Scan(&count); err != nil || count != 1 {
 			t.Fatalf("expected one locally committed row, count=%d: %v", count, err)
 		}
-		unverified, found, err := reader.FindWorkloadSnapshot(t.Context(), q)
-		if !errors.Is(err, errSnapshotStore) || found || unverified.SnapshotID != "" {
-			t.Fatalf("local row exposed before remote WAL: %q, found=%t, err=%v", unverified.SnapshotID, found, err)
+		unverified, err := findOne(t.Context(), q)
+		if !errors.Is(err, errSnapshotStore) || unverified.SnapshotID != "" {
+			t.Fatalf("local row exposed before remote WAL: %q, err=%v", unverified.SnapshotID, err)
 		}
 		authority.unavailable.Store(false)
 		put(t, snapshot)
@@ -171,11 +178,83 @@ func TestD6WorkloadSnapshotStore(t *testing.T) {
 		put(t, b)
 		find(t, q, b.SnapshotID)
 		put(t, workloadSnapshotFixture(q.WorkloadSelection, "divergent", point.Add(-time.Nanosecond), point.Add(time.Nanosecond), false))
-		if snapshot, found, err := reader.FindWorkloadSnapshot(t.Context(), q); found || snapshot.SnapshotID != "" || !errors.Is(err, ErrSnapshotConflict) {
-			t.Fatalf("contradictory history escaped: found=%t, error=%v, snapshot=%+v", found, err, snapshot)
-		}
+		find(t, q, "")
 		q.ObservedAt = point.Add(2 * time.Nanosecond)
 		find(t, q, wide.SnapshotID)
+	})
+
+	t.Run("batch_preserves_order_conflicts_and_wal_boundary", func(t *testing.T) {
+		const count = 32
+		queries := make([]effectreadback.WorkloadSnapshotQuery, count)
+		for i := range queries {
+			q := query
+			q.ComponentID = fmt.Sprintf("batch-%02d", i)
+			q.ObservedAt = point.Add(time.Millisecond)
+			queries[i] = q
+			if i != 9 {
+				put(t, workloadSnapshotFixture(q.WorkloadSelection, q.ComponentID, q.ObservedAt, q.ObservedAt, true))
+			}
+			if i == 18 {
+				put(t, workloadSnapshotFixture(q.WorkloadSelection, "batch-conflict", q.ObservedAt, q.ObservedAt, false))
+			}
+		}
+		opened, confirmed := authority.opens.Load(), authority.confirms.Load()
+		batch, err := reader.FindWorkloadSnapshots(t.Context(), queries, 4<<20)
+		if err != nil || len(batch) != count {
+			t.Fatalf("batch returned %d results: %v", len(batch), err)
+		}
+		if authority.opens.Load()-opened != 1 || authority.confirms.Load()-confirmed != 1 {
+			t.Fatal("batch must have one primary approval and one remote confirmation")
+		}
+		for i, snapshot := range batch {
+			want := queries[i].ComponentID
+			if i == 9 || i == 18 {
+				want = ""
+			}
+			if snapshot.SnapshotID != want {
+				t.Fatalf("selector %d: snapshot %q, want %q", i, snapshot.SnapshotID, want)
+			}
+		}
+		budget := len(batch[0].Data)
+		if found, err := reader.FindWorkloadSnapshots(t.Context(), queries, budget); found != nil ||
+			!errors.Is(err, effectreadback.ErrWorkloadSnapshotBatchTooLarge) {
+			t.Fatalf("over-budget batch returned %d snapshots: %v", len(found), err)
+		}
+		foreign := slices.Clone(queries)
+		foreign[1].Scope.Address.ProjectID = "elsewhere"
+		if found, err := reader.FindWorkloadSnapshots(t.Context(), foreign, 4<<20); found != nil || err == nil {
+			t.Fatalf("mixed-project batch returned %d snapshots: %v", len(found), err)
+		}
+		authority.unavailable.Store(true)
+		defer authority.unavailable.Store(false)
+		if found, err := reader.FindWorkloadSnapshots(t.Context(), queries, 4<<20); found != nil || !errors.Is(err, errSnapshotStore) {
+			t.Fatalf("unconfirmed whole batch returned %d snapshots: %v", len(found), err)
+		}
+	})
+
+	t.Run("batch_reads_one_mvcc_snapshot", func(t *testing.T) {
+		before := query
+		before.ComponentID = "visible-before-admission"
+		after := query
+		after.ComponentID = "written-after-admission"
+		put(t, workloadSnapshotFixture(before.WorkloadSelection, "before", point, point, true))
+		hook := &workloadOpenHook{WALAuthority: authority}
+		batchReader, err := OpenPostgresStore(t.Context(), config, hook)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer batchReader.Close()
+		hook.afterOpen = func() error {
+			// A separate connection commits after the batch first sampled its
+			// PostgreSQL session but before either selector could be queried.
+			return writer.PutWorkloadSnapshot(t.Context(),
+				workloadSnapshotFixture(after.WorkloadSelection, "after", point, point, true))
+		}
+		got, err := batchReader.FindWorkloadSnapshots(t.Context(), []effectreadback.WorkloadSnapshotQuery{before, after}, 4<<20)
+		if err != nil || len(got) != 2 || got[0].SnapshotID != "before" || got[1].SnapshotID != "" {
+			t.Fatalf("batch mixed database snapshots: %+v (%v)", got, err)
+		}
+		find(t, after, "after")
 	})
 
 	t.Run("concurrent_commit_different_meaning", func(t *testing.T) {
@@ -258,9 +337,12 @@ func TestD6WorkloadSnapshotStore(t *testing.T) {
 
 type workloadFixtureAuthority struct {
 	unavailable atomic.Bool
+	opens       atomic.Uint64
+	confirms    atomic.Uint64
 }
 
 func (a *workloadFixtureAuthority) Open(_ context.Context, primary store.Primary) (store.WALApproval, error) {
+	a.opens.Add(1)
 	if primary.NodeName != "iori-dl01" || primary.ServerAddress != "" || primary.SystemIdentifier == "" {
 		return store.WALApproval{}, errors.New("unexpected PostgreSQL fixture")
 	}
@@ -268,10 +350,24 @@ func (a *workloadFixtureAuthority) Open(_ context.Context, primary store.Primary
 }
 
 func (a *workloadFixtureAuthority) Confirm(_ context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
+	a.confirms.Add(1)
 	if a.unavailable.Load() || approval.Primary != boundary.Primary || boundary.InsertLSN == "" {
 		return errors.New("fixture WAL confirmation unavailable")
 	}
 	return nil
+}
+
+type workloadOpenHook struct {
+	store.WALAuthority
+	afterOpen func() error
+}
+
+func (a *workloadOpenHook) Open(ctx context.Context, primary store.Primary) (store.WALApproval, error) {
+	approval, err := a.WALAuthority.Open(ctx, primary)
+	if err != nil {
+		return store.WALApproval{}, err
+	}
+	return approval, a.afterOpen()
 }
 
 func workloadSnapshotFixture(selection effectreadback.WorkloadSelection, snapshotID string, from, through time.Time, ready bool) effectreadback.WorkloadSnapshot {

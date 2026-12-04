@@ -33,11 +33,15 @@ type WorkloadOwnerConfig struct {
 	Timeout        time.Duration
 }
 
-// WorkloadSnapshotReader reads a retained immutable observation covering the
-// exact point. Missing or ambiguous history must fail closed.
+// WorkloadSnapshotReader returns one result per selector from the same
+// authorized read. A zero snapshot means the selector lacks a unique result.
 type WorkloadSnapshotReader interface {
-	FindWorkloadSnapshot(context.Context, WorkloadSnapshotQuery) (WorkloadSnapshot, bool, error)
+	FindWorkloadSnapshots(ctx context.Context, queries []WorkloadSnapshotQuery, maxDataBytes int) ([]WorkloadSnapshot, error)
 }
+
+// ErrWorkloadSnapshotBatchTooLarge lets the caller split a read without
+// receiving partial results from an oversized packet.
+var ErrWorkloadSnapshotBatchTooLarge = errors.New("workload snapshot batch exceeds the data budget")
 
 type workloadOwner struct {
 	access  *workloadAccess
@@ -170,6 +174,20 @@ func decodeWorkloadReadRequest(body []byte) (workloadReadRequest, []WorkloadSnap
 }
 
 func (o *workloadOwner) read(ctx context.Context, request workloadReadRequest, queries []WorkloadSnapshotQuery) ([]byte, error) {
+	lookups := slices.Clone(queries)
+	for i := range lookups {
+		lookups[i].InstanceIDs = slices.Clone(lookups[i].InstanceIDs)
+	}
+	snapshots, err := o.reader.FindWorkloadSnapshots(ctx, lookups, maxOwnerBodyBytes)
+	switch {
+	case errors.Is(err, ErrWorkloadSnapshotBatchTooLarge):
+		return nil, errOwnerResponseLimit
+	case err != nil:
+		snapshots = make([]WorkloadSnapshot, len(queries))
+	case len(snapshots) != len(queries):
+		return nil, errMalformedEvidence
+	}
+	readAt := time.Now().UTC()
 	response := wireResponse{Version: request.Version, RequestID: request.RequestID, Scope: request.Scope,
 		Results: make([]wireResult, 0, len(request.Items))}
 	empty, err := json.Marshal(response)
@@ -182,7 +200,7 @@ func (o *workloadOwner) read(ctx context.Context, request workloadReadRequest, q
 			return nil, ctx.Err()
 		}
 		result := wireResult{ItemID: item.ItemID, Target: item.Target, Kind: item.Kind, Result: statusevidence.Unavailable}
-		if value := o.readValue(ctx, queries[i]); value != nil {
+		if value := snapshotValue(snapshots[i], queries[i], readAt); value != nil {
 			result.Result, result.Value = statusevidence.Confirmed, value
 		}
 		encoded, err := json.Marshal(result)
@@ -201,12 +219,8 @@ func (o *workloadOwner) read(ctx context.Context, request workloadReadRequest, q
 	return json.Marshal(response)
 }
 
-func (o *workloadOwner) readValue(ctx context.Context, query WorkloadSnapshotQuery) *wireValue {
-	lookup := query
-	lookup.InstanceIDs = slices.Clone(query.InstanceIDs)
-	snapshot, found, err := o.reader.FindWorkloadSnapshot(ctx, lookup)
-	readAt := time.Now().UTC()
-	if err != nil || !found || snapshot.InstallationID != query.InstallationID || snapshot.Scope != query.Scope ||
+func snapshotValue(snapshot WorkloadSnapshot, query WorkloadSnapshotQuery, readAt time.Time) *wireValue {
+	if !wireIDPattern.MatchString(snapshot.SnapshotID) || snapshot.InstallationID != query.InstallationID || snapshot.Scope != query.Scope ||
 		snapshot.TargetID != query.TargetID || snapshot.ComponentID != query.ComponentID ||
 		!slices.Equal(snapshot.InstanceIDs, query.InstanceIDs) || !validSnapshotTime(snapshot.MeasuredAt) ||
 		!validSnapshotTime(snapshot.ValidFrom) || !validSnapshotTime(snapshot.ValidThrough) ||

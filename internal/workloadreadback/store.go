@@ -181,33 +181,49 @@ func putSnapshot(ctx context.Context, tx pgx.Tx, snapshot effectreadback.Workloa
 	return nil
 }
 
-// FindWorkloadSnapshot reads one closed interval from the exact historical
-// selection. All competing records are evaluated in a single SQL snapshot.
-func (s *PostgresStore) FindWorkloadSnapshot(ctx context.Context, query effectreadback.WorkloadSnapshotQuery) (effectreadback.WorkloadSnapshot, bool, error) {
-	selection, err := effectreadback.CanonicalWorkloadSelection(query.WorkloadSelection)
-	if err != nil {
-		return effectreadback.WorkloadSnapshot{}, false, err
+// FindWorkloadSnapshots reads closed intervals from a single SQL snapshot
+// with one primary approval and one remote WAL boundary for positive results.
+// Missing and conflicting selections are left empty at their original indexes.
+func (s *PostgresStore) FindWorkloadSnapshots(ctx context.Context, queries []effectreadback.WorkloadSnapshotQuery, maxDataBytes int) ([]effectreadback.WorkloadSnapshot, error) {
+	if len(queries) == 0 || maxDataBytes <= 0 {
+		return nil, errSnapshotStore
 	}
-	if query.ObservedAt.IsZero() || query.ObservedAt.UTC().Year() < 1 || query.ObservedAt.UTC().Year() > 9999 {
-		return effectreadback.WorkloadSnapshot{}, false, errSnapshotStore
+	selections := make([]effectreadback.WorkloadSelection, len(queries))
+	for i, query := range queries {
+		selection, err := effectreadback.CanonicalWorkloadSelection(query.WorkloadSelection)
+		if err != nil || selection.InstallationID != queries[0].InstallationID || selection.Scope != queries[0].Scope ||
+			query.ObservedAt.IsZero() || query.ObservedAt.UTC().Year() < 1 || query.ObservedAt.UTC().Year() > 9999 {
+			return nil, errSnapshotStore
+		}
+		selections[i] = selection
 	}
-	var snapshot effectreadback.WorkloadSnapshot
-	var found bool
-	err = store.WithWAL(ctx, s.pool, s.authority, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
-		var readErr error
-		snapshot, found, readErr = findSnapshot(ctx, tx, selection, query.ObservedAt)
-		return found, readErr
+
+	snapshots := make([]effectreadback.WorkloadSnapshot, len(selections))
+	err := store.WithWAL(ctx, s.pool, s.authority, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+		dataBytes := 0
+		for i, selection := range selections {
+			snapshot, err := findSnapshot(ctx, tx, selection, queries[i].ObservedAt)
+			if err != nil {
+				return false, err
+			}
+			dataBytes += len(snapshot.Data)
+			if dataBytes > maxDataBytes {
+				return false, effectreadback.ErrWorkloadSnapshotBatchTooLarge
+			}
+			snapshots[i] = snapshot
+		}
+		return dataBytes > 0, nil
 	})
-	if errors.Is(err, ErrSnapshotConflict) {
-		return effectreadback.WorkloadSnapshot{}, false, ErrSnapshotConflict
+	if errors.Is(err, effectreadback.ErrWorkloadSnapshotBatchTooLarge) {
+		return nil, err
 	}
 	if err != nil {
-		return effectreadback.WorkloadSnapshot{}, false, errSnapshotStore
+		return nil, errSnapshotStore
 	}
-	return snapshot, found, nil
+	return snapshots, nil
 }
 
-func findSnapshot(ctx context.Context, tx pgx.Tx, selection effectreadback.WorkloadSelection, observedAt time.Time) (effectreadback.WorkloadSnapshot, bool, error) {
+func findSnapshot(ctx context.Context, tx pgx.Tx, selection effectreadback.WorkloadSelection, observedAt time.Time) (effectreadback.WorkloadSnapshot, error) {
 	const lookup = `WITH matching AS NOT MATERIALIZED (
 		SELECT snapshot_id, measured_at_ns, valid_from_ns, valid_through_ns, data
 		FROM iori_workload_readback.snapshots
@@ -227,21 +243,19 @@ func findSnapshot(ctx context.Context, tx pgx.Tx, selection effectreadback.Workl
 	err := tx.QueryRow(ctx, lookup, append(selectionArgs(selection), unixNanoseconds(observedAt))...).Scan(
 		&snapshot.SnapshotID, &measured, &from, &through, &snapshot.Data, &divergent)
 	switch {
-	case errors.Is(err, pgx.ErrNoRows):
-		return effectreadback.WorkloadSnapshot{}, false, nil
+	case errors.Is(err, pgx.ErrNoRows), err == nil && divergent:
+		return effectreadback.WorkloadSnapshot{}, nil
 	case err != nil:
-		return effectreadback.WorkloadSnapshot{}, false, errSnapshotStore
-	case divergent:
-		return effectreadback.WorkloadSnapshot{}, false, ErrSnapshotConflict
+		return effectreadback.WorkloadSnapshot{}, errSnapshotStore
 	}
 	snapshot.MeasuredAt = instantFromNanoseconds(measured)
 	snapshot.ValidFrom = instantFromNanoseconds(from)
 	snapshot.ValidThrough = instantFromNanoseconds(through)
 	canonical, err := effectreadback.CanonicalWorkloadSnapshot(snapshot)
 	if err != nil {
-		return effectreadback.WorkloadSnapshot{}, false, errSnapshotStore
+		return effectreadback.WorkloadSnapshot{}, errSnapshotStore
 	}
-	return canonical, true, nil
+	return canonical, nil
 }
 
 // UnixNano spans about 584 years. The protocol's UTC calendar accepts years
