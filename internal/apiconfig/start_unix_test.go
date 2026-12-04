@@ -86,6 +86,14 @@ func TestInstalledRuntimeConfiguration(t *testing.T) {
 	if _, err := config.LoadVaultRuntime(); err != nil {
 		t.Fatal(err)
 	}
+	if roleOwner, err := config.loadVaultRoleOwner(); err != nil || roleOwner == nil {
+		t.Fatalf("installed Vault role owner = %v", err)
+	}
+	withoutRoleOwner := config
+	withoutRoleOwner.Platform.Vault.RoleOwner = ReferenceOwner{}
+	if _, err := withoutRoleOwner.loadVaultRoleOwner(); err == nil {
+		t.Fatal("accepted startup without a Vault role owner trust profile")
+	}
 	if _, _, err := OpenRuntime(t.Context(), withoutPlatformField(t, path, "vault"), InstalledAuthorities{}); err == nil || !strings.Contains(err.Error(), "configure Vault profile") {
 		t.Fatalf("startup without installed Vault profile = %v", err)
 	}
@@ -204,6 +212,7 @@ func writeInstalledFixture(t *testing.T) string {
 				"tokenTtlSeconds": 5, "tokenExplicitMaxTtlSeconds": 5, "caller": "spiffe://test/iori", "exchangeAudience": "exchange",
 				"metadataKey": map[string]any{"issuer": "iori", "keyId": "metadata-v1", "seedFile": metadataSeed},
 				"roleKey":     map[string]any{"issuer": "vault-role", "keyId": "role-v1", "publicKey": base64.RawURLEncoding.EncodeToString(roleKey)},
+				"roleOwner":   map[string]any{"owner": owner("vault-role"), "timeout": "2s"},
 				"grant":       map[string]any{"issuer": "https://grant.test", "audience": "vault", "keyId": "grant-v1", "publicKeyFile": grantPublic},
 			},
 		},

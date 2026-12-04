@@ -34,6 +34,7 @@ type VaultConfig struct {
 	ExchangeAudience           string           `json:"exchangeAudience"`
 	MetadataKey                VaultMetadataKey `json:"metadataKey"`
 	RoleKey                    VaultRoleKey     `json:"roleKey"`
+	RoleOwner                  ReferenceOwner   `json:"roleOwner"`
 	Grant                      VaultGrantKey    `json:"grant"`
 }
 
@@ -107,6 +108,15 @@ func (c Config) LoadVaultRuntime() (apiruntime.VaultConfig, error) {
 		RoleKey:     vaultgrant.RoleKey{Issuer: v.RoleKey.Issuer, KeyID: v.RoleKey.KeyID, Key: roleKey},
 		Grant:       vaultgrant.GrantVerifierConfig{Issuer: v.Grant.Issuer, Audience: v.Grant.Audience, KeyID: v.Grant.KeyID, PublicKey: grantKey},
 	}, nil
+}
+
+func (c Config) loadVaultRoleOwner() (*vaultgrant.RoleOwner, error) {
+	v := c.Platform.Vault
+	transport, err := v.RoleOwner.load()
+	if err != nil {
+		return nil, err
+	}
+	return vaultgrant.NewRoleOwner(c.InstallationID, v.Caller, v.ProfileDigest, transport)
 }
 
 func (c RuntimeConfig) vaultProofKeyReuse(metadata, role string) bool {

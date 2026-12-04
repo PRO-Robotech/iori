@@ -111,7 +111,7 @@ func TestAPIRuntime(t *testing.T) {
 	dependencies := Authorities{
 		WAL: runtimeWAL{}, Registration: owners, Reservations: owners, RegistrationFacts: owners,
 		VaultRegistration: vault, Manifests: owners, Assignments: owners,
-		StatusEvidence: owners, Vault: VaultAuthorities{Model: vault, Roles: vault, Exchange: vault},
+		StatusEvidence: owners, Vault: VaultAuthorities{Model: vault, Roles: vault.roleOwner, Exchange: vault},
 	}
 
 	wrongAudience := cfg

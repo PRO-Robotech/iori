@@ -11,15 +11,16 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -32,7 +33,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/protobuf/encoding/protojson"
 
+	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
@@ -48,6 +51,8 @@ const (
 	runtimeVaultValue   = "runtime-config-value"
 	runtimeVaultToken   = "fixture-single-use-vault-token"
 	runtimeVaultLogin   = "/v1/auth/jwt/runtime/login"
+	runtimeVaultRole    = "/v1/read-back-role"
+	runtimeVaultPeer    = "spiffe://runtime.test/vault-role-owner"
 	runtimeVaultKV      = "runtime-kv"
 	runtimeVaultNS      = "installation/runtime"
 )
@@ -59,10 +64,13 @@ type runtimeVault struct {
 	repository                      *store.Store
 	item                            store.VaultItem
 	marker, publicToken             string
+	roleOwner                       *vaultgrant.RoleOwner
 	roleKey                         ed25519.PrivateKey
 	grantKey                        *rsa.PrivateKey
 	revoked                         *atomic.Bool
 	revokeOnExchange, advanceOnRole atomic.Bool
+	wrongRoleContext                atomic.Bool
+	wrongRoleSignature              atomic.Bool
 	roleCalls, exchangeCalls        atomic.Int32
 	loginCalls, readCalls           atomic.Int32
 	role                            atomic.Pointer[vaultgrant.RoleRequest]
@@ -70,6 +78,34 @@ type runtimeVault struct {
 }
 
 type runtimeVaultGrant struct{ JWT, role, policy string }
+
+type runtimeVaultRolePacket struct {
+	Version        int                       `json:"version"`
+	InstallationID string                    `json:"installationId"`
+	AttemptID      string                    `json:"attemptId"`
+	Caller         string                    `json:"caller"`
+	MetadataHash   string                    `json:"metadataHash"`
+	StartedAtMS    string                    `json:"startedAtMs"`
+	DeadlineMS     string                    `json:"deadlineMs"`
+	ProfileDigest  string                    `json:"profileDigest"`
+	Scope          runtimeVaultRoleSelection `json:"scope"`
+}
+
+type runtimeVaultRoleSelection struct {
+	AccountID       string            `json:"accountId"`
+	ProjectID       string            `json:"projectId"`
+	ApplicationID   string            `json:"applicationId"`
+	EnvironmentID   string            `json:"environmentId"`
+	Kind            string            `json:"kind"`
+	ResourceID      string            `json:"resourceId"`
+	ResourceVersion string            `json:"resourceVersion"`
+	RPC             string            `json:"rpc"`
+	Purpose         vaultkv.Purpose   `json:"purpose"`
+	Operation       vaultkv.Operation `json:"operation"`
+	SubjectID       string            `json:"subjectId,omitempty"`
+	ClientID        string            `json:"clientId,omitempty"`
+	IntentID        string            `json:"intentId,omitempty"`
+}
 
 func newRuntimeVault(t *testing.T, database *pgxpool.Config, policy RegistrationPolicy, installation, token string, revoked *atomic.Bool) *runtimeVault {
 	t.Helper()
@@ -124,6 +160,22 @@ func newRuntimeVault(t *testing.T, database *pgxpool.Config, policy Registration
 		Endpoint: vaultkv.Endpoint{Origin: server.URL, JWTMount: "jwt/runtime", KVMount: runtimeVaultKV, Namespace: runtimeVaultNS},
 		RootCAs:  roots, Timeout: 3 * time.Second,
 	}
+	roleCertificate := newRuntimeCert(t, x509.ExtKeyUsageServerAuth, runtimeVaultPeer)
+	roleCaller := newRuntimeCert(t, x509.ExtKeyUsageClientAuth, f.config.Caller)
+	roleServer := httptest.NewUnstartedServer(http.HandlerFunc(f.serveRoleOwner))
+	roleServer.TLS = &tls.Config{
+		Certificates: []tls.Certificate{roleCertificate}, MinVersion: tls.VersionTLS12,
+		ClientCAs: runtimeRoots(roleCaller), ClientAuth: tls.RequireAndVerifyClientCert,
+	}
+	roleServer.StartTLS()
+	t.Cleanup(roleServer.Close)
+	f.roleOwner, err = vaultgrant.NewRoleOwner(installation, f.config.Caller, f.config.ProfileDigest, ownerhttp.Config{
+		Origin: roleServer.URL, PeerURI: runtimeVaultPeer, ClientCertificate: roleCaller,
+		RootCAs: runtimeRoots(roleCertificate), Timeout: 3 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	return f
 }
 
@@ -169,30 +221,103 @@ func (f *runtimeVault) CheckRegistration(_ context.Context, query vaultgrant.Reg
 		ModelRevision: f.policy.ModelRevision, ModelDigest: f.policy.ModelDigest}, nil
 }
 
-func (f *runtimeVault) ReadBackRole(ctx context.Context, request vaultgrant.RoleRequest) (string, error) {
+func (f *runtimeVault) serveRoleOwner(w http.ResponseWriter, r *http.Request) {
 	f.roleCalls.Add(1)
-	scope := request.Scope
-	wantAuth := []vaultgrant.Authorization{
-		{Object: runtimeVaultObject, Relation: "v_readconfig"},
-		{Object: runtimeVaultObject, Relation: "v_readconfigvalues"},
+	if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.PeerCertificates) != 1 ||
+		len(r.TLS.PeerCertificates[0].URIs) != 1 || r.TLS.PeerCertificates[0].URIs[0].String() != f.config.Caller ||
+		r.Method != http.MethodPost || r.URL.Path != runtimeVaultRole || r.URL.RawQuery != "" ||
+		r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" || r.Header.Get("X-Vault-Token") != "" ||
+		r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Cache-Control") != "no-store" {
+		f.t.Error("role owner received an unexpected transport or credential")
+		w.WriteHeader(http.StatusBadRequest)
+		return
 	}
-	if request.Caller != f.config.Caller || scope.InstallationID != f.config.InstallationID ||
-		scope.SubjectID != runtimeVaultSubject || scope.ClientID != runtimeVaultClient ||
-		scope.AccountID != runtimeAccount || scope.ProjectID != runtimeProject || scope.ApplicationID != runtimeApp ||
-		scope.EnvironmentID != runtimeEnv || scope.Kind != "config" || scope.ResourceID != runtimeVaultItemID ||
-		scope.Version != "1" || scope.ExpectedVersion != "0" || scope.RegistrationSourceVersion != f.item.SourceVersion ||
-		scope.VaultPath != f.item.Path || scope.RPC != ioriv1.ConfigService_Get_FullMethodName ||
-		scope.Purpose != vaultkv.PurposeRead || scope.Operation != vaultkv.OperationDataRead ||
-		!slices.Equal(scope.Authorizations, wantAuth) || !jwsv1.ValidJTI(scope.AttemptID) {
-		f.t.Error("role owner received a different original actor or Config scope")
-		return "", errors.New("unexpected role scope")
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
+	var packet runtimeVaultRolePacket
+	want := runtimeVaultRoleSelection{
+		AccountID: runtimeAccount, ProjectID: runtimeProject, ApplicationID: runtimeApp, EnvironmentID: runtimeEnv,
+		Kind: "config", ResourceID: runtimeVaultItemID, ResourceVersion: "1", RPC: ioriv1.ConfigService_Get_FullMethodName,
+		Purpose: vaultkv.PurposeRead, Operation: vaultkv.OperationDataRead,
+	}
+	if err != nil || bytes.Contains(raw, []byte(f.publicToken)) || !jwsv1.DecodeCanonical(raw, &packet) ||
+		packet.Version != 1 || packet.InstallationID != f.config.InstallationID || packet.Caller != f.config.Caller ||
+		packet.ProfileDigest != f.config.ProfileDigest || !jwsv1.ValidJTI(packet.AttemptID) ||
+		!strings.HasPrefix(packet.MetadataHash, "sha256:") || len(packet.MetadataHash) != len(runtimeVaultHash("")) || packet.Scope != want {
+		f.t.Error("role owner received a different installation, attempt or Config selector")
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	startedMS, startedErr := strconv.ParseInt(packet.StartedAtMS, 10, 64)
+	deadlineMS, deadlineErr := strconv.ParseInt(packet.DeadlineMS, 10, 64)
+	started, deadline := time.UnixMilli(startedMS), time.UnixMilli(deadlineMS)
+	if startedErr != nil || deadlineErr != nil || strconv.FormatInt(startedMS, 10) != packet.StartedAtMS ||
+		strconv.FormatInt(deadlineMS, 10) != packet.DeadlineMS || startedMS <= 0 || deadlineMS <= startedMS ||
+		deadline.Sub(started) > 3*time.Second {
+		f.t.Error("role owner received an invalid attempt window")
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	scope, err := f.configRoleScope(packet.AttemptID, started, deadline)
+	if err != nil {
+		f.t.Error("could not derive the fixture role for the known Config")
+		w.WriteHeader(http.StatusInternalServerError)
+		return
 	}
 	if f.advanceOnRole.Load() {
-		if _, err := f.publish(ctx, "update", 1); err != nil {
+		if _, err := f.publish(r.Context(), "update", 1); err != nil {
 			f.t.Errorf("advance Config while the role owner answers: %v", err)
-			return "", err
+			w.WriteHeader(http.StatusInternalServerError)
+			return
 		}
 	}
+	request := vaultgrant.RoleRequest{Scope: scope, MetadataHash: packet.MetadataHash, Caller: packet.Caller, StartedAt: started, Deadline: deadline}
+	proof, err := f.signRole(request)
+	if err != nil {
+		f.t.Error("could not sign the fixture role proof")
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	f.role.Store(&request)
+	replyHash := packet.MetadataHash
+	if f.wrongRoleContext.Load() {
+		replyHash = runtimeVaultHash("different attempt's metadata")
+	}
+	reply, err := runtimeVaultCanonical(map[string]any{
+		"version": 1, "attemptId": packet.AttemptID, "metadataHash": replyHash, "roleJws": proof,
+	})
+	if err != nil {
+		f.t.Error("could not encode the fixture role reply")
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(reply)
+}
+
+func (f *runtimeVault) configRoleScope(attemptID string, started, deadline time.Time) (vaultgrant.Scope, error) {
+	sourceVersion, err := time.Parse(time.RFC3339, f.item.SourceVersion)
+	if err != nil {
+		return vaultgrant.Scope{}, err
+	}
+	return vaultgrant.Derive(vaultkv.GrantRequest{
+		Access: vaultkv.Access{
+			Actor: access.Actor{SubjectID: runtimeVaultSubject, ClientID: runtimeVaultClient, AccountID: runtimeAccount,
+				ExpiresAt: deadline.UTC().Truncate(time.Second).Add(time.Minute)},
+			RPC: ioriv1.ConfigService_Get_FullMethodName, RegistrationSourceVersion: sourceVersion,
+		},
+		Target: vaultkv.Target{AccountID: runtimeAccount, ProjectID: runtimeProject, ApplicationID: runtimeApp, EnvironmentID: runtimeEnv,
+			Kind: vaultkv.KindConfig, ResourceID: runtimeVaultItemID, Version: 1},
+		Path: f.item.Path, Endpoint: f.config.Transport.Endpoint, AttemptID: attemptID, StartedAt: started, Deadline: deadline,
+		Purpose: vaultkv.PurposeRead, Operation: vaultkv.OperationDataRead,
+	}, vaultgrant.Profile{
+		InstallationID: f.config.InstallationID, VaultProfileDigest: f.config.ProfileDigest,
+		KVMount: f.config.Transport.KVMount, VaultAudience: f.config.Grant.Audience,
+		TokenTTL: f.config.TokenTTLSeconds, TokenExplicitMaxTTL: f.config.TokenExplicitMaxTTLSeconds,
+	})
+}
+
+func (f *runtimeVault) signRole(request vaultgrant.RoleRequest) (string, error) {
+	scope := request.Scope
 	now := time.Now()
 	claims := map[string]any{
 		"sv": 1, "iss": f.config.RoleKey.Issuer, "aud": f.config.ExchangeAudience, "jti": uuid.NewString(),
@@ -205,9 +330,12 @@ func (f *runtimeVault) ReadBackRole(ctx context.Context, request vaultgrant.Role
 		"role_digest": scope.RoleDigest, "acl_digest": scope.ACLDigest, "vault_profile_digest": scope.VaultProfileDigest,
 		"vault_path": scope.VaultPath,
 	}
-	f.role.Store(&request)
+	key := f.roleKey
+	if f.wrongRoleSignature.Load() {
+		key = f.config.MetadataKey.Key
+	}
 	return runtimeVaultJWS("Ed25519", f.config.RoleKey.KeyID, "iori-vault-role+jwt", claims, func(input []byte) ([]byte, error) {
-		return ed25519.Sign(f.roleKey, input), nil
+		return ed25519.Sign(key, input), nil
 	})
 }
 
@@ -225,6 +353,8 @@ func (f *runtimeVault) ExchangeVaultGrant(_ context.Context, request vaultgrant.
 		metadata["attempt_id"] != roleRequest.Scope.AttemptID ||
 		metadata["access_token_hash"] != runtimeVaultHash(f.publicToken) ||
 		metadata["sub"] != runtimeVaultSubject || metadata["client_id"] != runtimeVaultClient ||
+		metadata["authz_object"] != runtimeVaultObject || metadata["relation"] != "v_readconfigvalues" ||
+		metadata["rpc"] != ioriv1.ConfigService_Get_FullMethodName ||
 		metadata["model_revision"] != f.policy.ModelRevision || metadata["model_digest"] != f.policy.ModelDigest ||
 		metadata["registration_source_version"] != f.item.SourceVersion || metadata["version"] != "1" ||
 		request.Actor.SubjectID != runtimeVaultSubject || request.Actor.ClientID != runtimeVaultClient ||
@@ -258,24 +388,24 @@ func (f *runtimeVault) ExchangeVaultGrant(_ context.Context, request vaultgrant.
 	return vaultgrant.ExchangeResponse{JWT: raw, ExpiresAt: time.Unix(expires, 0)}, nil
 }
 
+func runtimeVaultCanonical(value map[string]any) ([]byte, error) {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	return jcs.Transform(data)
+}
+
 func runtimeVaultJWS(algorithm, kid, proofType string, claims map[string]any, sign func([]byte) ([]byte, error)) (string, error) {
-	segment := func(value map[string]any) (string, error) {
-		data, err := json.Marshal(value)
-		if err != nil {
-			return "", err
-		}
-		canonical, err := jcs.Transform(data)
-		return base64.RawURLEncoding.EncodeToString(canonical), err
-	}
-	header, err := segment(map[string]any{"alg": algorithm, "kid": kid, "typ": proofType})
+	header, err := runtimeVaultCanonical(map[string]any{"alg": algorithm, "kid": kid, "typ": proofType})
 	if err != nil {
 		return "", err
 	}
-	body, err := segment(claims)
+	body, err := runtimeVaultCanonical(claims)
 	if err != nil {
 		return "", err
 	}
-	input := header + "." + body
+	input := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(body)
 	signature, err := sign([]byte(input))
 	if err != nil {
 		return "", err
@@ -345,11 +475,27 @@ func (f *runtimeVault) requireConfigValues(t *testing.T, public *http.Client, or
 			t.Fatalf("expected %s without a Vault request or values, got HTTP %d", reason, code)
 		}
 	}
+	f.wrongRoleContext.Store(true)
+	code, body = read()
+	f.wrongRoleContext.Store(false)
+	requireDenied(code, http.StatusServiceUnavailable, body, "DEPENDENCY_UNAVAILABLE")
+	if f.roleCalls.Load() != 2 || f.exchangeCalls.Load() != 1 {
+		t.Fatal("reply from a different role context did not stop the exchange")
+	}
+
+	f.wrongRoleSignature.Store(true)
+	code, body = read()
+	f.wrongRoleSignature.Store(false)
+	requireDenied(code, http.StatusServiceUnavailable, body, "DEPENDENCY_UNAVAILABLE")
+	if f.roleCalls.Load() != 3 || f.exchangeCalls.Load() != 1 {
+		t.Fatal("role proof signed by a different key did not stop the exchange")
+	}
+
 	defer f.revoked.Store(false)
 	f.revokeOnExchange.Store(true)
 	code, body = read()
 	requireDenied(code, http.StatusUnauthorized, body, "AUTHN_REQUIRED")
-	if f.roleCalls.Load() != 2 || f.exchangeCalls.Load() != 2 || !f.revoked.Load() {
+	if f.roleCalls.Load() != 4 || f.exchangeCalls.Load() != 2 || !f.revoked.Load() {
 		t.Fatal("credential was not revoked after the second grant exchange")
 	}
 	f.revokeOnExchange.Store(false)
@@ -359,7 +505,7 @@ func (f *runtimeVault) requireConfigValues(t *testing.T, public *http.Client, or
 	code, body = read()
 	requireDenied(code, http.StatusServiceUnavailable, body, "DEPENDENCY_UNAVAILABLE")
 	head, err := f.repository.ReadVaultGrantItem(t.Context(), f.item.Address, f.item.Kind, f.item.ID, 0)
-	if err != nil || head == nil || head.Version != 2 || f.roleCalls.Load() != 3 || f.exchangeCalls.Load() != 2 {
+	if err != nil || head == nil || head.Version != 2 || f.roleCalls.Load() != 5 || f.exchangeCalls.Load() != 2 {
 		t.Fatalf("Config head did not change during role read-back, or the stale scope reached exchange: %v", err)
 	}
 }

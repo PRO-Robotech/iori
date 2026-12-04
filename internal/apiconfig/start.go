@@ -9,6 +9,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
 	"github.com/PRO-Robotech/iori/internal/service"
+	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 )
 
 // InstalledAuthorities are the externally supplied registration and Vault
@@ -18,7 +19,12 @@ type InstalledAuthorities struct {
 	Reservations      service.ReservationAuthority
 	RegistrationFacts service.RegistrationReader
 	VaultRegistration service.VaultRegistrationReader
-	Vault             apiruntime.VaultAuthorities
+	Vault             VaultKanameAuthorities
+}
+
+type VaultKanameAuthorities struct {
+	Model    vaultgrant.ModelReader
+	Exchange vaultgrant.Exchanger
 }
 
 // OpenRuntime assembles the installation without accepting traffic. Call close
@@ -49,6 +55,10 @@ func OpenRuntime(ctx context.Context, path string, owners InstalledAuthorities) 
 		return nil, nil, fmt.Errorf("configure Vault profile: %w", err)
 	}
 	defer clear(loaded.Vault.MetadataKey.Key)
+	roleOwner, err := config.loadVaultRoleOwner()
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure Vault role owner: %w", err)
+	}
 	manifests, err := config.LoadRegistry()
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure manifest authority: %w", err)
@@ -57,7 +67,7 @@ func OpenRuntime(ctx context.Context, path string, owners InstalledAuthorities) 
 		WAL: wal, Manifests: manifests, StatusEvidence: evidence,
 		Registration: owners.Registration, Reservations: owners.Reservations,
 		RegistrationFacts: owners.RegistrationFacts, VaultRegistration: owners.VaultRegistration,
-		Assignments: planner, Vault: owners.Vault,
+		Assignments: planner, Vault: apiruntime.VaultAuthorities{Model: owners.Vault.Model, Roles: roleOwner, Exchange: owners.Vault.Exchange},
 	})
 	if err != nil {
 		manifests.Close()
