@@ -20,6 +20,32 @@ OpenAPI, разбирает публикацию парсером Kaname, стр
 решения по модели Kaname из временной копии закреплённого коммита. Проверка
 читает локальные файлы и не требует запущенного Kaname, Vault или базы данных.
 
+## Подготовить писателя регистрации
+
+На новой установке владелец Kaname добавляет
+[`iori-installation.iam.yaml`](iori-installation.iam.yaml) в каталог доставки
+первого запуска. Для нативной установки это `manifests.dir` при
+`manifests.required: true`. В Helm это `moduleManifests.dir` и
+`moduleManifests.configMaps[].keys`. Штатный посев создаёт системный
+ServiceAccount `kacho-iori` с детерминированным ID. После применения каталога
+доставки оператор выполняет `kaname-migrate authority-bundle bootstrap-publication
+--manifest-dir <каталог-доставки>`. Для последующих Plan/Apply используется
+отдельный [`iori.iam.yaml`](iori.iam.yaml).
+
+На закреплённой ревизии участник с активной опубликованной моделью пропускает
+применение доставленных посевов. Для уже работающей установки владелец Kaname
+предъявляет поддерживаемый путь добавления идентичности и сверяет её наличие до
+настройки писателя. [Загрузка посева в Kaname](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/cmd/kaname/serve.go#L592-L642)
+
+Для выпуска после применения посева владелец Kaname включает проверенную
+SPIFFE-идентичность процесса регистрации в реестр с профилем `module-writer`
+для `iori`. В `registration-account-writers.assignments` он указывает отдельное
+назначение с `assignment_id`, фактическим `account_id` и `module: iori` для каждого
+допущенного Account. На новом изолированном стенде для проверки области задайте
+`retire-cluster-writer: true`. Живой прогон сверяет `fga_writer` на указанном
+Account и отказ на соседнем Account. Каналы чтения API и исходные удостоверения
+пользователей имеют собственные профили. [Матрица профилей](../../docs/product/production/kaname-adapter.md)
+
 ## Выдачи
 
 Перечисляйте точные строчные токены действий в `Role.rules` и регистрируйте

@@ -90,6 +90,7 @@ func TestIoriPublication(t *testing.T) {
 	}
 	checkOpenAPI(t, policy, api)
 	checkContextualTargets(t, policy)
+	t.Run("installation writer identity", checkInstallationWriter)
 
 	data := readIoriFile(t, "deploy/kaname/iori.iam.yaml")
 	module, err := modulecatalog.ParseCatalogPublicationDocument("iori", data, 1<<20)
@@ -122,6 +123,31 @@ func TestIoriPublication(t *testing.T) {
 	expected := expectedVerbs(t, policy, plans)
 	checkCatalog(t, module, rowset, expected, plans)
 	t.Logf("compared %d HTTP paths, %d private RPCs, %d catalog types and %d exact actor grants", len(api.Paths), len(api.Private), len(rowset.Resources), len(expected))
+}
+
+func checkInstallationWriter(t *testing.T) {
+	data := readIoriFile(t, "deploy/kaname/iori-installation.iam.yaml")
+	installation, err := manifest.Load(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision, declared := installation.Revision()
+	if installation.Module != "iori-installation" || !declared || revision != 1 ||
+		len(installation.Resources)+len(installation.Roles)+len(installation.DeprecatedVerbs) != 0 {
+		t.Fatal("installation manifest must contain only the writer identity seed")
+	}
+	seed := installation.Seed
+	if seed == nil || len(seed.ServiceAccounts) != 1 ||
+		len(seed.GrantDelegations)+len(seed.Groups)+len(seed.AccessBindings)+len(seed.Joins) != 0 {
+		t.Fatal("installation seed must declare one ServiceAccount without access grants")
+	}
+	writer := seed.ServiceAccounts[0]
+	if writer.Account != "system" || writer.Name != "kacho-iori" {
+		t.Fatal("installation seed must use the deterministic Kaname registration writer identity")
+	}
+	if _, err := modulecatalog.ParseCatalogPublicationDocument(installation.Module, data, 1<<20); err == nil {
+		t.Fatal("publication must refuse installation identity seeds")
+	}
 }
 
 func readIoriFile(t *testing.T, path string) []byte {
