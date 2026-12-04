@@ -187,29 +187,37 @@ func (c *Client) PostMutation(ctx context.Context, payload []byte, bearer, key s
 	return c.post(ctx, payload, bearer, key)
 }
 
-func (c *Client) post(ctx context.Context, payload []byte, bearer, key string) ([]byte, int, error) {
-	if c == nil || c.http == nil {
-		return nil, 0, ErrUnavailable
-	}
-	if len(payload) > c.requestLimit || !utf8.Valid(payload) || !json.Valid(payload) {
-		return nil, 0, ErrInvalidRequest
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
+// PostNoContent sends a JSON request and requires an unframed HTTP 204.
+func (c *Client) PostNoContent(ctx context.Context, payload []byte) error {
+	resp, err := c.send(ctx, payload, "", "")
 	if err != nil {
-		return nil, 0, ErrUnavailable
+		return err
 	}
-	req.GetBody = nil
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Cache-Control", "no-store")
-	if bearer != "" {
-		req.Header.Set("Authorization", "Bearer "+bearer)
-		req.Header.Set("Idempotency-Key", key)
+	defer resp.Body.Close()
+	if ctx.Err() != nil || resp.StatusCode != http.StatusNoContent {
+		return ErrUnavailable
 	}
+	// net/http reports zero body length for a 204 even when the peer sent a
+	// Content-Length header. Check the headers and normalized transfer coding.
+	if resp.ContentLength != 0 || len(resp.TransferEncoding) != 0 || len(resp.Trailer) != 0 ||
+		len(resp.Header.Values("Content-Length")) != 0 || len(resp.Header.Values("Content-Encoding")) != 0 ||
+		len(resp.Header.Values("Trailer")) != 0 {
+		return ErrInvalidResponse
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1))
+	if err != nil || ctx.Err() != nil {
+		return ErrUnavailable
+	}
+	if len(raw) != 0 {
+		return ErrInvalidResponse
+	}
+	return nil
+}
 
-	resp, err := c.http.Do(req)
+func (c *Client) post(ctx context.Context, payload []byte, bearer, key string) ([]byte, int, error) {
+	resp, err := c.send(ctx, payload, bearer, key)
 	if err != nil {
-		return nil, 0, ErrUnavailable
+		return nil, 0, err
 	}
 	defer resp.Body.Close()
 	status := resp.StatusCode
@@ -233,4 +241,31 @@ func (c *Client) post(ctx context.Context, payload []byte, bearer, key string) (
 		return nil, 0, ErrInvalidResponse
 	}
 	return raw, status, nil
+}
+
+func (c *Client) send(ctx context.Context, payload []byte, bearer, key string) (*http.Response, error) {
+	if c == nil || c.http == nil {
+		return nil, ErrUnavailable
+	}
+	if len(payload) > c.requestLimit || !utf8.Valid(payload) || !json.Valid(payload) {
+		return nil, ErrInvalidRequest
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	req.GetBody = nil
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Cache-Control", "no-store")
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		req.Header.Set("Idempotency-Key", key)
+	}
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	return resp, nil
 }
