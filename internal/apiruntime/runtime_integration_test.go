@@ -149,6 +149,39 @@ func TestAPIRuntime(t *testing.T) {
 		t.Fatal("allowed startup without the Vault grant exchanger")
 	}
 
+	t.Run("refuses_incompatible_schema_at_startup", func(t *testing.T) {
+		pool, err := pgxpool.NewWithConfig(t.Context(), admin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pool.Close()
+		var version int64
+		var checksum []byte
+		if err := pool.QueryRow(t.Context(),
+			"SELECT version, checksum FROM iori.schema_migrations ORDER BY version DESC LIMIT 1",
+		).Scan(&version, &checksum); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(t.Context(), "UPDATE iori.schema_migrations SET checksum = $2 WHERE version = $1",
+			version, make([]byte, 32)); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			restore, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if _, err := pool.Exec(restore, "UPDATE iori.schema_migrations SET checksum = $2 WHERE version = $1",
+				version, checksum); err != nil {
+				t.Errorf("restore migration checksum: %v", err)
+			}
+		}()
+		if unexpected, err := New(t.Context(), cfg, dependencies); err == nil {
+			_ = unexpected.Close()
+			t.Fatal("assembled an API runtime with an incompatible required migration")
+		} else if !strings.Contains(err.Error(), "verify PostgreSQL startup schema") {
+			t.Fatalf("unexpected startup refusal: %v", err)
+		}
+	})
+
 	runtime, err := New(ctx, cfg, dependencies)
 	if err != nil {
 		t.Fatal(err)

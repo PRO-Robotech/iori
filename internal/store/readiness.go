@@ -12,6 +12,13 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// CheckSchema verifies the binary's required migration prefix before startup.
+// Compatible newer migrations remain available to other serving versions.
+func (s *Store) CheckSchema(ctx context.Context) error {
+	return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
+		func(tx pgx.Tx) error { return checkRequiredSchema(ctx, tx) })
+}
+
 // CheckDatabase verifies the restricted login, serving database and installed
 // schema from one read-only snapshot. It never applies migrations.
 func (s *Store) CheckDatabase(ctx context.Context) error {
@@ -31,13 +38,8 @@ func (s *Store) CheckDatabase(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	latest := migrations[len(migrations)-1].version
-	applied, err := appliedMigrations(ctx, tx, &latest)
-	if err != nil {
+	if err := checkRequiredSchema(ctx, tx); err != nil {
 		return err
-	}
-	if applied != len(migrations) {
-		return errors.New("Iori PostgreSQL schema is incomplete")
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("finish database readiness check: %w", err)
@@ -47,6 +49,18 @@ func (s *Store) CheckDatabase(ctx context.Context) error {
 		return err
 	}
 	return ctx.Err()
+}
+
+func checkRequiredSchema(ctx context.Context, tx pgx.Tx) error {
+	latest := migrations[len(migrations)-1].version
+	applied, err := appliedMigrations(ctx, tx, &latest)
+	if err != nil {
+		return err
+	}
+	if applied != len(migrations) {
+		return errors.New("Iori PostgreSQL schema is incomplete")
+	}
+	return nil
 }
 
 // CheckMutationDurability reports whether a new sampled WAL boundary can be

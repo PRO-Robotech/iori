@@ -153,6 +153,9 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 	if err != nil {
 		return nil, err
 	}
+	if err := repository.CheckSchema(startup); err != nil {
+		return nil, fmt.Errorf("verify PostgreSQL startup schema: %w", err)
+	}
 	vault, err := cfg.Vault.open(cfg.Registration, authorities.Vault, public, repository)
 	if err != nil {
 		return nil, err
