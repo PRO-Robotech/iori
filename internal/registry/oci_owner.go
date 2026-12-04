@@ -183,7 +183,7 @@ func (o *OCIBackend) read(ctx context.Context, repo, kind string, descriptor oci
 	raw, err := io.ReadAll(io.LimitReader(response.Body, maxOCIBody+1))
 	if err != nil || ctx.Err() != nil || len(raw) == 0 || len(raw) > maxOCIBody ||
 		(descriptor.size != 0 && descriptor.size != int64(len(raw))) ||
-		descriptor.digest != fmt.Sprintf("sha256:%x", sha256.Sum256(raw)) {
+		descriptor.digest != ociDigest(raw) {
 		return nil, "", ociUnavailable
 	}
 	types := response.Header.Values("Content-Type")
@@ -325,7 +325,7 @@ func (o *OCIBackend) checkImage(ctx context.Context, repo, digest, platform stri
 	if (explicitVariant || !indexed) && strings.Join(identity[2:], "/") != variant {
 		return platformResult{}, ociMismatch
 	}
-	if !ociLaunchValid(image["config"], item) {
+	if _, ok := ociLaunchArgv(image["config"], item.Command, item.Args); !ok {
 		return platformResult{}, ociMismatch
 	}
 	return platformResult{
@@ -396,45 +396,8 @@ func readOCIPlatform(object map[string]json.RawMessage) (parts []string, explici
 	return []string{os, arch, variant}, true
 }
 
-func ociLaunchValid(raw json.RawMessage, item manifestItem) bool {
-	var config map[string]json.RawMessage
-	if len(raw) != 0 && (json.Unmarshal(raw, &config) != nil || config == nil) {
-		return false
-	}
-	command, ok := ociLaunchPart(config["Entrypoint"], item.Command)
-	args, argsOK := ociLaunchPart(config["Cmd"], item.Args)
-	if !ok || !argsOK {
-		return false
-	}
-	if len(command) == 0 {
-		command = args
-	}
-	return len(command) != 0 && command[0] != ""
-}
-
-func ociLaunchPart(raw json.RawMessage, override *stringValues) ([]string, bool) {
-	var values []string
-	if len(raw) != 0 && !bytes.Equal(raw, []byte("null")) {
-		var elements []json.RawMessage
-		if err := json.Unmarshal(raw, &elements); err != nil {
-			return nil, false
-		}
-		values = make([]string, len(elements))
-		for i, element := range elements {
-			if bytes.Equal(element, []byte("null")) || json.Unmarshal(element, &values[i]) != nil || strings.ContainsRune(values[i], 0) {
-				return nil, false
-			}
-		}
-	}
-	if override != nil {
-		for _, value := range override.Values {
-			if strings.ContainsRune(value, 0) {
-				return nil, false
-			}
-		}
-		return override.Values, true
-	}
-	return values, true
+func ociDigest(raw []byte) string {
+	return fmt.Sprintf("sha256:%x", sha256.Sum256(raw))
 }
 
 func ociField[T any](document map[string]json.RawMessage, field string) (T, bool) {
