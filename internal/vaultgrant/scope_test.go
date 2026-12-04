@@ -28,6 +28,7 @@ func TestDeriveVaultGrantMatchesVaultACLAndRoleGoldens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	assertProjectedRole(t, profile, scope)
 	const path = "acc0123456789abcdefg/prj0123456789abcdefg/ien-123456789abcdefgh/config/icf-0123456789abcdefg/5"
 	wantACL := ACLProfile{Capability: "read", Path: "iori/data/" + path}
 	if scope.ACL != wantACL || scope.VaultPath != path || scope.ACLDigest != scopeTestACL ||
@@ -125,6 +126,7 @@ func TestDeriveVaultGrantRoutesEveryMutationPurpose(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%s: %v", phase.purpose, err)
 				}
+				assertProjectedRole(t, profile, scope)
 				wantPath := profile.KVMount + "/" + phase.endpoint + "/" + request.Path
 				if scope.AuthzObject != wantObject || scope.Relation != wantRelation ||
 					!slices.Equal(scope.Authorizations, []Authorization{{wantObject, wantRelation}}) ||
@@ -158,6 +160,7 @@ func TestDeriveVaultGrantSeparatesReferenceFromValues(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		assertProjectedRole(t, profile, scope)
 		wantAuth := []Authorization{{"iori_environment:" + request.Target.EnvironmentID, "v_writespec"}, {read.AuthzObject, "v_useconfig"}}
 		if scope.ACL.Path != "iori/subkeys/"+request.Path || scope.ACL.Capability != "read" ||
 			scope.ACLDigest == read.ACLDigest || scope.Role == read.Role || scope.Relation != "v_useconfig" ||
@@ -173,6 +176,16 @@ func TestDeriveVaultGrantSeparatesReferenceFromValues(t *testing.T) {
 	secret, err := Derive(request, profile)
 	if err != nil || secret.Relation != "v_readsecretvalue" || len(secret.Authorizations) != 1 {
 		t.Fatalf("Secret ReadValue omitted its exact value right: %v", err)
+	}
+	assertProjectedRole(t, profile, secret)
+	for _, rpc := range []string{ioriv1.EnvironmentService_ValidateSpec_FullMethodName, ioriv1.EnvironmentService_ReplaceSpec_FullMethodName} {
+		request.Access.RPC = rpc
+		request.Purpose, request.Operation = vaultkv.PurposeReference, vaultkv.OperationSubkeysRead
+		scope, err := Derive(request, profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertProjectedRole(t, profile, scope)
 	}
 }
 

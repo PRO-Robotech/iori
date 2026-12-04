@@ -23,6 +23,7 @@ IMAGES = {
     1: ("iori-portal", "iori-migrate"),
     2: ("iori-portal", "iori-migrate", "iori-registry-owner"),
     3: ("iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner"),
+    4: ("iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -126,10 +127,10 @@ def verify_kaname_contracts(contracts, checksums, version):
     declared = KANAME_CONTRACTS.keys() & contracts.keys()
     present = checksums.keys() & KANAME_CONTRACTS.values()
     # Previously published bundles may omit both Kaname contracts.
-    if not (declared or present):
+    if version < 4 and not (declared or present):
         return
-    require(version == 3 and declared == KANAME_CONTRACTS.keys(),
-            "Kaname installation and catalog contracts must be present together in a v3 bundle")
+    require(version >= 3 and declared == KANAME_CONTRACTS.keys(),
+            "Kaname installation and catalog contracts must be present together in a v3 or v4 bundle")
     for key, path in KANAME_CONTRACTS.items():
         verify_evidence(contracts[key], path, checksums)
 

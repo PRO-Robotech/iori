@@ -20,12 +20,14 @@ RELEASE_IMAGES = {
     1: {"iori-portal", "iori-migrate"},
     2: {"iori-portal", "iori-migrate", "iori-registry-owner"},
     3: {"iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner"},
+    4: {"iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner"},
 }
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"
 MIGRATION_MOUNT = "/var/run/iori/migrate"
 REGISTRY_OWNER_MOUNT = "/var/run/iori/registry-owner"
 WAL_OWNER_MOUNT = "/var/run/iori/wal-owner"
+VAULT_ROLE_OWNER_MOUNT = "/var/run/iori/vault-role-owner"
 
 
 def checked_name(value, pattern, maximum, description):
@@ -260,12 +262,16 @@ def main():
     wal_parser.add_argument("--name", type=service_name, default="iori-wal-owner")
     wal_parser.add_argument("--replicas", type=replica_count, default=2, help="number of replicas (default: 2)")
     wal_parser.set_defaults(service_type="ClusterIP", mount=WAL_OWNER_MOUNT, config_file="wal-owner.json")
+    vault_parser = subparsers.add_parser("vault-role-owner", help="render the private Vault role proof owner")
+    vault_parser.add_argument("--name", type=service_name, default="iori-vault-role-owner")
+    vault_parser.set_defaults(service_type="ClusterIP", mount=VAULT_ROLE_OWNER_MOUNT, config_file="vault-role-owner.json")
     migrate_parser = subparsers.add_parser("migrate", help="render the database migration Job")
     migrate_parser.add_argument("--attempt", type=attempt_name, help="name a separate Job for this migration attempt")
     for subparser, component, render in (
         (portal_parser, "iori-portal", https_service),
         (registry_parser, "iori-registry-owner", https_service),
         (wal_parser, "iori-wal-owner", wal_owner),
+        (vault_parser, "iori-vault-role-owner", https_service),
         (migrate_parser, "iori-migrate", migrate),
     ):
         subparser.add_argument("--release", type=Path, required=True)

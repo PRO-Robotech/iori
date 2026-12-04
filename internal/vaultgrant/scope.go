@@ -102,10 +102,6 @@ func Derive(req vaultkv.GrantRequest, profile Profile) (Scope, error) {
 	if !ok {
 		return Scope{}, ErrScope
 	}
-	aclDigest, err := digestScopeObject(acl)
-	if err != nil {
-		return Scope{}, ErrScope
-	}
 	primary := authorizations[len(authorizations)-1]
 	scope := Scope{
 		InstallationID: profile.InstallationID, SubjectID: req.Access.Actor.SubjectID, ClientID: req.Access.Actor.ClientID,
@@ -115,11 +111,20 @@ func Derive(req vaultkv.GrantRequest, profile Profile) (Scope, error) {
 		EnvironmentID: req.Target.EnvironmentID, Kind: string(req.Target.Kind), ResourceID: req.Target.ResourceID,
 		RegistrationSourceVersion: req.Access.RegistrationSourceVersion.UTC().Format(time.RFC3339),
 		ExpectedVersion:           strconv.FormatInt(req.Access.ExpectedVersion, 10), Version: strconv.FormatInt(req.Target.Version, 10),
-		Purpose: req.Purpose, Operation: req.Operation, VaultPath: vaultPath, ACL: acl, ACLDigest: aclDigest,
+		Purpose: req.Purpose, Operation: req.Operation, VaultPath: vaultPath, ACL: acl,
 		VaultProfileDigest: profile.VaultProfileDigest, VaultAudience: profile.VaultAudience,
 	}
 	if isScopeMutation(req.Purpose) {
 		scope.IntentID, scope.OperationID, scope.MarkerDigest = req.Access.IntentID, req.Access.IntentID, req.MarkerDigest
+	}
+	return completeRoleScope(scope, profile)
+}
+
+func completeRoleScope(scope Scope, profile Profile) (Scope, error) {
+	var err error
+	scope.ACLDigest, err = digestScopeObject(scope.ACL)
+	if err != nil {
+		return Scope{}, ErrScope
 	}
 	scope.RoleProfile = deriveScopeRole(scope, profile)
 	scope.RoleDigest, err = digestScopeObject(scope.RoleProfile)
@@ -233,13 +238,12 @@ func scopeMutationAuthorization(req vaultkv.GrantRequest, item, environment stri
 		return Authorization{}, false
 	}
 	expected, version := req.Access.ExpectedVersion, req.Target.Version
-	target, retire := item, req.Target.RetireOperationID
+	retire := req.Target.RetireOperationID
 	switch mutation.Action {
 	case "create":
 		if expected != 0 || version != 1 || retire != "" {
 			return Authorization{}, false
 		}
-		target = environment
 	case "update":
 		if expected <= 0 || version <= expected || retire != "" {
 			return Authorization{}, false
@@ -251,7 +255,15 @@ func scopeMutationAuthorization(req vaultkv.GrantRequest, item, environment stri
 	default:
 		return Authorization{}, false
 	}
-	return Authorization{Object: target, Relation: "v_" + mutation.Action + string(mutation.Kind)}, true
+	return mutation.authorization(item, environment), true
+}
+
+func (m scopeMutation) authorization(item, environment string) Authorization {
+	target := item
+	if m.Action == "create" {
+		target = environment
+	}
+	return Authorization{Object: target, Relation: "v_" + m.Action + string(m.Kind)}
 }
 
 func deriveScopeRole(scope Scope, profile Profile) RoleProfile {

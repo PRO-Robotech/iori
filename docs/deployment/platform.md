@@ -108,7 +108,7 @@ GOWORK=off go test -race -mod=readonly -count=1 ./internal/apiconfig ./internal/
 
 ### Собрать и проверить пакет компонентов
 
-На Linux с Go `1.26.8` возьмите полный SHA исходной ревизии из записи сборки и откройте checkout этой ревизии. Нужны Git, Bash, GNU coreutils, tar и Python 3.11 или новее, а также доступ к тем же закреплённым зависимостям, что и при сборке контракта. Сборщик берёт файлы из Git-объекта и выдаёт Linux amd64 CLI и OCI layout для `iori-migrate`, `iori-portal`, `iori-registry-owner` и `iori-wal-owner`. Укажите ещё не существующий каталог назначения. [Сборка контракта](#1-собрать-и-проверить-контракт-локально)
+На Linux с Go `1.26.8` возьмите полный SHA исходной ревизии из записи сборки и откройте checkout этой ревизии. Нужны Git, Bash, GNU coreutils, tar и Python 3.11 или новее, а также доступ к тем же закреплённым зависимостям, что и при сборке контракта. Сборщик берёт файлы из Git-объекта и выдаёт Linux amd64 CLI и OCI layout для `iori-migrate`, `iori-portal`, `iori-registry-owner`, `iori-wal-owner` и `iori-vault-role-owner`. Укажите ещё не существующий каталог назначения. [Сборка контракта](#1-собрать-и-проверить-контракт-локально)
 
 ```bash
 ./scripts/build-release-components.sh "$IORI_REVISION" "$IORI_BUNDLE"
@@ -117,11 +117,11 @@ python3 scripts/verify-release-components.py "$IORI_BUNDLE" --revision "$IORI_RE
 
 В `release.json` записаны ревизия, digest образов, SHA-256 CLI и материалов сборки. `SHA256SUMS` охватывает файлы пакета. Перед использованием пакета с внешнего носителя сверьте подписанное происхождение из доверенного канала выпуска и исходный SHA. Проверка содержимого сверяет байты с паспортом, включая OCI-граф каждого образа. Инвентарь Go-модулей помогает собрать SBOM полного кандидата.
 
-Новая сборка v3 включает `contracts/kaname-installation.iam.yaml` для начальной доставки и `contracts/kaname-catalog.iam.yaml` для Plan/Apply. Проверяющий сверяет оба пути и обе контрольные суммы с подписанным паспортом. Для ранее собранного пакета без этой пары возьмите манифесты из его точной исходной редакции и проверьте их по паспорту установки. [Манифесты Kaname](../../deploy/kaname/README.md)
+Пакет v4 включает `contracts/kaname-installation.iam.yaml` для начальной доставки и `contracts/kaname-catalog.iam.yaml` для Plan/Apply. Проверяющий сверяет оба пути и обе контрольные суммы с подписанным паспортом. Для ранее собранного пакета без этой пары возьмите манифесты из его точной исходной редакции и проверьте их по паспорту установки. [Манифесты Kaname](../../deploy/kaname/README.md)
 
 ### Проверить подписанные материалы выпуска
 
-Для пакетов форматов v2 и v3 храните отдельный каталог доказательств. Сканер собирает SPDX 2.3 для CLI и каждого образа. Доверенная среда сборки выпускает SLSA Build Provenance для каждого из этих файлов. Для OCI subject — SHA-256 байтов манифеста из пакета, для CLI — SHA-256 исполняемого файла. Используйте имя компонента из `release.json` и один subject в каждом in-toto Statement v1. [SLSA Build Provenance](https://slsa.dev/spec/v1.2/build-provenance)
+Для пакетов форматов v2–v4 храните отдельный каталог доказательств. Сканер собирает SPDX 2.3 для CLI и каждого образа. Доверенная среда сборки выпускает SLSA Build Provenance для каждого из этих файлов. Для OCI subject — SHA-256 байтов манифеста из пакета, для CLI — SHA-256 исполняемого файла. Используйте имя компонента из `release.json` и один subject в каждом in-toto Statement v1. [SLSA Build Provenance](https://slsa.dev/spec/v1.2/build-provenance)
 
 Сборщик формирует `buildDefinition` и `runDetails` по фактической CI-сборке. В `resolvedDependencies` фиксируется исходный репозиторий с `digest.gitCommit`. Для Linux/amd64 используйте Syft `v1.57.2` и Cosign `v3.1.6` с проверенными контрольными суммами. Проверяющему также нужен OpenSSL для разбора открытых ключей. В `IORI_SIGNING_CONFIG` задайте утверждённый файл сервисов подписи. Для профиля `private` создайте файл без удалённых сервисов командой `"$COSIGN" signing-config create --out "$IORI_SIGNING_CONFIG"`. [Выпуск Syft](https://github.com/anchore/syft/releases/tag/v1.57.2) · [Выпуск Cosign](https://github.com/sigstore/cosign/releases/tag/v3.1.6)
 
@@ -336,6 +336,58 @@ WHERE (account_id, project_id, application_id, environment_id) =
 ```
 
 Iori сверяет пару из PostgreSQL с локальным профилем и ответом владельца. При раскатке с разными версиями новые попытки ждут совпадения трёх настроек. При каждой смене пары PostgreSQL увеличивает номер активации. При записи он повторно сверяет номер и срок годности доказательства, в том числе при возврате к прежней редакции. Точный повтор уже принятой операции использует сохранённую квитанцию и текущие права. [Протокол CheckManifest](../product/production/platform-adapters.md#d4-checkmanifest-и-runtime)
+
+### Владелец подтверждения роли Vault
+
+`iori-vault-role-owner` принимает `/v1/read-back-role` по mTLS. Он вычисляет роль и ACL из координат запроса и сверяет существующую пару в Vault. Настройте исходящий HTTPS origin именно на авторитетный активный Vault и закрепите CA, namespace и JWT mount. Для отдельного кластера Vault Community укажите пустой `namespace`. Материалы установки должны связать `profileDigest` с подтверждённым кластером, mount accessor, issuer/JWKS, KV mount и изоляцией Identity. Эти статические свойства проверяются при установке. [Контракт владельца](../product/production/kaname-adapter.md#интерфейс-владельца-роли-vault)
+
+Выдайте отдельное Vault-удостоверение с `read` на `auth/<jwt-mount>/role/iori-r1-*` и `sys/policies/acl/iori-p1-*` в согласованной области установки. Уберите default policy. Профиль полномочий удостоверения ограничивается двумя путями метаданных. Поместите токен и отдельный 32-байтовый seed Ed25519 в защищённые файлы. Для `projects` перечислите точные пары Account и Project Kaname. Укажите URI сертификата клиента в `callerUri`, URI для обмена Kaname в `exchangeCaller` и отдельные аудитории в `exchangeAudience` и `vault.audience`. Публичный ключ владельца закрепите в настройке Iori `platform.vault.roleKey` и у владельца обмена Kaname. [ACL API Vault](https://developer.hashicorp.com/vault/api-docs/system/policies#read-acl-policy)
+
+```json
+{
+  "version": 1,
+  "listen": {
+    "address": "0.0.0.0:8443",
+    "certificateFile": "/var/run/iori/vault-role-owner/server.pem",
+    "keyFile": "/var/run/iori/vault-role-owner/server.key",
+    "clientCAFile": "/var/run/iori/vault-role-owner/iori-client-ca.pem"
+  },
+  "installationId": "iori-production",
+  "callerUri": "spiffe://platform.example.org/iori/vault-role-reader",
+  "exchangeCaller": "spiffe://platform.example.org/iori/vault-exchange-client",
+  "exchangeAudience": "kaname:iori-vault-exchange",
+  "projects": [{"accountId": "acc-example", "projectId": "prj-example"}],
+  "signingKey": {
+    "issuer": "iori-vault-role-owner",
+    "keyId": "role-1",
+    "seedFile": "/var/run/iori/vault-role-owner/role.seed"
+  },
+  "timeout": "2s",
+  "vault": {
+    "origin": "https://vault-active.example.org",
+    "namespace": "iori",
+    "jwtMount": "jwt-iori",
+    "kvMount": "kv-iori",
+    "caFile": "/var/run/iori/vault-role-owner/vault-ca.pem",
+    "readTokenFile": "/var/run/iori/vault-role-owner/role-reader.token",
+    "profileDigest": "<sha256:отпечаток установленного профиля>",
+    "audience": "vault:iori-login",
+    "tokenTtlSeconds": 5,
+    "tokenExplicitMaxTtlSeconds": 5
+  }
+}
+```
+
+Создайте Secret `iori-vault-role-owner-material` с перечисленными файлами и `vault-role-owner.json`. Опубликуйте образ из проверенного пакета с сохранением digest и установите внутренний Service.
+
+```bash
+python3 scripts/render-release-components.py vault-role-owner --release "$IORI_BUNDLE/release.json" \
+  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_VAULT_ROLE_OWNER_REPOSITORY" > vault-role-owner-k8s.json
+kubectl apply -f vault-role-owner-k8s.json
+kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-vault-role-owner --timeout=2m
+```
+
+Отсутствующую пару готовит отдельный уполномоченный провижионер. После её чтения можно повторить исходное намерение Iori с тем же ключом. Новая попытка получает отдельное свидетельство и свежий обмен Kaname. [Контракт восстановления](../product/production/kaname-adapter.md#границы-времени-и-восстановление)
 
 ### Портал браузерного входа
 
