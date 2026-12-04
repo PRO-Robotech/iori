@@ -29,6 +29,8 @@ import (
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
 const (
@@ -59,19 +61,110 @@ func testEtcdConfig(t *testing.T, ca authorityTestCA, endpoints ...EtcdEndpoint)
 
 func testEtcdClientCertificate(t *testing.T, ca authorityTestCA) tls.Certificate {
 	t.Helper()
+	return testEtcdCertificate(t, ca, testEtcdReaderCN, x509.ExtKeyUsageClientAuth, time.Now().Add(time.Hour))
+}
+
+func testEtcdCertificate(t *testing.T, ca authorityTestCA, name string, usage x509.ExtKeyUsage, expiry time.Time) tls.Certificate {
+	t.Helper()
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	template := &x509.Certificate{
-		Subject: pkix.Name{CommonName: testEtcdReaderCN}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		Subject: pkix.Name{CommonName: name}, NotBefore: time.Now().Add(-time.Hour), NotAfter: expiry,
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{usage},
+	}
+	if usage == x509.ExtKeyUsageServerAuth {
+		template.IPAddresses = []net.IP{net.ParseIP("127.0.0.1")}
 	}
 	der, err := x509.CreateCertificate(rand.Reader, template, ca.cert, public, ca.key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return tls.Certificate{Certificate: [][]byte{der, ca.cert.Raw}, PrivateKey: private}
+}
+
+func TestEtcdAdmissionReaderChecksExpiryOnWarmConnection(t *testing.T) {
+	for _, withBackup := range []bool{false, true} {
+		name := "single member"
+		if withBackup {
+			name = "with valid fallback"
+		}
+		t.Run(name, func(t *testing.T) {
+			ca := newAuthorityTestCA(t)
+			want := testAdmission()
+			record := testEtcdRecord(t, want)
+			clock := time.Now().Truncate(time.Second)
+			firstExpiry := clock.Add(5 * time.Minute)
+			firstCert := testEtcdCertificate(t, ca, "etcd-first", x509.ExtKeyUsageServerAuth, firstExpiry)
+			firstConnections := make(chan string, 3)
+			first := startTestEtcd(t, testEtcdMemberID, ca, firstCert,
+				func(ctx context.Context, _ *etcdserverpb.RangeRequest) (*etcdserverpb.RangeResponse, error) {
+					p, _ := peer.FromContext(ctx)
+					firstConnections <- p.Addr.String()
+					return testEtcdReply(testEtcdMemberID, record), nil
+				},
+			)
+			endpoints := []EtcdEndpoint{first}
+			var backupCalls atomic.Int32
+			if withBackup {
+				backupCert := testEtcdCertificate(t, ca, "etcd-backup", x509.ExtKeyUsageServerAuth, clock.Add(time.Hour))
+				endpoints = append(endpoints, startTestEtcd(t, testEtcdMemberID+1, ca, backupCert,
+					func(context.Context, *etcdserverpb.RangeRequest) (*etcdserverpb.RangeResponse, error) {
+						backupCalls.Add(1)
+						return testEtcdReply(testEtcdMemberID+1, record), nil
+					},
+				))
+			}
+			config := testEtcdConfig(t, ca, endpoints...)
+			clientExpiry := clock.Add(30 * time.Minute)
+			config.ClientCertificate = testEtcdCertificate(t, ca, testEtcdReaderCN, x509.ExtKeyUsageClientAuth, clientExpiry)
+			reader := mustTestEtcdReader(t, config)
+			reader.now = func() time.Time { return clock }
+			if got, err := reader.CurrentAdmission(t.Context(), testInstallation); err != nil || got != want {
+				t.Fatalf("warm read = %+v, %v; want %+v", got, err, want)
+			}
+			clock = firstExpiry.Add(time.Second)
+			got, err := reader.CurrentAdmission(t.Context(), testInstallation)
+			if withBackup {
+				if err != nil || got != want || backupCalls.Load() != 1 {
+					t.Fatalf("expired peer should use live fallback, got %+v, %v (%d fallback calls)", got, err, backupCalls.Load())
+				}
+			} else if !errors.Is(err, errUnavailable) || got != (Admission{}) {
+				t.Fatalf("expired peer should deny approval, got %+v, %v", got, err)
+			}
+			if len(firstConnections) != 2 {
+				t.Fatalf("expected two requests on the initial member, got %d", len(firstConnections))
+			}
+			if before, after := <-firstConnections, <-firstConnections; before != after {
+				t.Fatal("expiry check did not exercise reuse of the same TLS connection")
+			}
+			clock = clientExpiry.Add(time.Second)
+			if got, err := reader.CurrentAdmission(t.Context(), testInstallation); !errors.Is(err, errUnavailable) || got != (Admission{}) {
+				t.Fatalf("expired client credential should deny approval, got %+v, %v", got, err)
+			}
+			if len(firstConnections) != 0 || (withBackup && backupCalls.Load() != 1) {
+				t.Fatal("expired client credential reached an etcd member")
+			}
+		})
+	}
+}
+
+func TestTLSPeerRequiresCurrentChainForPresentedLeaf(t *testing.T) {
+	now := time.Now()
+	leaf := &x509.Certificate{Raw: []byte("leaf"), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour)}
+	other := &x509.Certificate{Raw: []byte("other leaf"), NotBefore: leaf.NotBefore, NotAfter: leaf.NotAfter}
+	valid := &x509.Certificate{NotBefore: leaf.NotBefore, NotAfter: leaf.NotAfter}
+	expired := &x509.Certificate{NotBefore: leaf.NotBefore, NotAfter: now.Add(-time.Minute)}
+	state := tls.ConnectionState{HandshakeComplete: true, PeerCertificates: []*x509.Certificate{leaf},
+		VerifiedChains: [][]*x509.Certificate{{leaf, expired}, {other, valid}, {leaf, nil}}}
+	if ownerhttp.PeerValidAt(state, now) {
+		t.Fatal("only chains for another leaf or with invalid certificates were accepted")
+	}
+	state.VerifiedChains = append(state.VerifiedChains, []*x509.Certificate{leaf, valid})
+	if !ownerhttp.PeerValidAt(state, now) {
+		t.Fatal("current verified chain for the actual leaf was rejected")
+	}
 }
 
 func startTestEtcd(t *testing.T, memberID uint64, ca authorityTestCA, certificate tls.Certificate, read testEtcdRange, auth ...tls.ClientAuthType) EtcdEndpoint {

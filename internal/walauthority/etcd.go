@@ -24,9 +24,11 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
 const (
@@ -70,6 +72,8 @@ type EtcdAdmissionReader struct {
 	clusterID      uint64
 	timeout        time.Duration
 	members        []etcdMember
+	clientChain    []*x509.Certificate
+	now            func() time.Time
 	preferred      atomic.Uint32
 
 	mu       sync.Mutex
@@ -98,12 +102,13 @@ func NewEtcdAdmissionReader(config EtcdConfig) (*EtcdAdmissionReader, error) {
 		config.RootCAs == nil || config.RootCAs.Equal(x509.NewCertPool()) {
 		return nil, errInvalidConfig
 	}
-	certificate, err := etcdClientCertificate(config.ClientCertificate)
+	certificate, chain, err := etcdClientCertificate(config.ClientCertificate)
 	if err != nil {
 		return nil, err
 	}
 	reader := &EtcdAdmissionReader{
 		installationID: config.InstallationID, key: config.Key, clusterID: clusterID, timeout: config.Timeout,
+		clientChain: chain, now: time.Now,
 	}
 	addresses := make(map[string]bool, len(config.Endpoints))
 	members := make(map[uint64]bool, len(config.Endpoints))
@@ -193,21 +198,26 @@ func (c *etcdCredentials) OverrideServerName(serverName string) error {
 	return nil
 }
 
-func etcdClientCertificate(certificate tls.Certificate) (tls.Certificate, error) {
+func etcdClientCertificate(certificate tls.Certificate) (tls.Certificate, []*x509.Certificate, error) {
 	if len(certificate.Certificate) == 0 || certificate.PrivateKey == nil {
-		return tls.Certificate{}, errInvalidConfig
+		return tls.Certificate{}, nil, errInvalidConfig
 	}
 	certificate.Certificate = slices.Clone(certificate.Certificate)
+	chain := make([]*x509.Certificate, len(certificate.Certificate))
 	for i, der := range certificate.Certificate {
 		certificate.Certificate[i] = bytes.Clone(der)
+		cert, err := x509.ParseCertificate(certificate.Certificate[i])
+		if err != nil {
+			return tls.Certificate{}, nil, errInvalidConfig
+		}
+		chain[i] = cert
 	}
 	certificate.SupportedSignatureAlgorithms = slices.Clone(certificate.SupportedSignatureAlgorithms)
-	leaf, err := x509.ParseCertificate(certificate.Certificate[0])
-	if err != nil || leaf.IsCA || leaf.Subject.CommonName == "" {
-		return tls.Certificate{}, errInvalidConfig
+	certificate.Leaf = chain[0]
+	if certificate.Leaf.IsCA || certificate.Leaf.Subject.CommonName == "" {
+		return tls.Certificate{}, nil, errInvalidConfig
 	}
-	certificate.Leaf = leaf
-	return certificate, nil
+	return certificate, chain, nil
 }
 
 func etcdID(raw string) uint64 {
@@ -253,7 +263,7 @@ func (r *EtcdAdmissionReader) CurrentAdmission(ctx context.Context, installation
 	deadline, _ := ctx.Deadline()
 	start := int(r.preferred.Load())
 	for offset := range r.members {
-		if verificationExpired(ctx) {
+		if verificationExpired(ctx) || !ownerhttp.CertificateChainValidAt(r.clientChain, r.now()) {
 			break
 		}
 		index := (start + offset) % len(r.members)
@@ -262,7 +272,8 @@ func (r *EtcdAdmissionReader) CurrentAdmission(ctx context.Context, installation
 		attempt, stop := context.WithTimeout(ctx, budget)
 		// An exact key with no serializable flag or historical revision reads
 		// the current value after reaching consensus.
-		response, err := member.read(attempt, &etcdserverpb.RangeRequest{Key: []byte(r.key), Limit: 1})
+		var remote peer.Peer
+		response, err := member.read(attempt, &etcdserverpb.RangeRequest{Key: []byte(r.key), Limit: 1}, grpc.Peer(&remote))
 		expired := verificationExpired(attempt)
 		stop()
 		if err != nil || expired {
@@ -272,6 +283,14 @@ func (r *EtcdAdmissionReader) CurrentAdmission(ctx context.Context, installation
 			default:
 				return Admission{}, errUnavailable
 			}
+		}
+		now := r.now()
+		if !ownerhttp.CertificateChainValidAt(r.clientChain, now) {
+			return Admission{}, errUnavailable
+		}
+		tlsInfo, ok := remote.AuthInfo.(credentials.TLSInfo)
+		if !ok || !ownerhttp.PeerValidAt(tlsInfo.State, now) {
+			continue
 		}
 		admission, revision, valid := r.decodeResponse(member.id, response)
 		if !valid || !r.observeRevision(ctx, revision) {
