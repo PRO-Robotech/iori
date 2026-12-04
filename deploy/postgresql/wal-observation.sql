@@ -20,6 +20,7 @@ BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_catalog.pg_roles AS reader
         WHERE reader.rolname = pg_catalog.current_setting('iori_wal_observation.reader')
+          AND reader.rolname <> current_user
           AND reader.rolcanlogin AND NOT reader.rolsuper AND NOT reader.rolreplication
           AND NOT reader.rolcreatedb AND NOT reader.rolcreaterole AND NOT reader.rolbypassrls
           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members AS m WHERE m.member = reader.oid)
@@ -36,7 +37,7 @@ SET search_path = pg_catalog, pg_temp
 AS $reader$
     SELECT EXISTS (
         SELECT 1 FROM pg_catalog.pg_roles AS reader
-        WHERE reader.rolname = login_name AND reader.rolcanlogin
+        WHERE reader.rolname = login_name AND reader.rolname <> current_user AND reader.rolcanlogin
           AND NOT reader.rolsuper AND NOT reader.rolreplication AND NOT reader.rolcreatedb
           AND NOT reader.rolcreaterole AND NOT reader.rolbypassrls
           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members AS m WHERE m.member = reader.oid)
@@ -69,7 +70,7 @@ AS $stream$
     JOIN pg_catalog.pg_stat_ssl AS tls ON tls.pid = r.pid
     CROSS JOIN pg_catalog.pg_control_system() AS ctl
     CROSS JOIN line
-    WHERE slot.slot_name = channel AND slot.slot_type = 'physical' AND slot.active AND line.lsn IS NOT NULL
+    WHERE slot.slot_name = channel AND slot.slot_type = 'physical' AND NOT slot.temporary AND slot.active AND line.lsn IS NOT NULL
       AND r.state = 'streaming' AND r.sync_state IN ('sync', 'quorum') AND tls.ssl
       AND tls.client_dn IS NOT NULL AND tls.issuer_dn IS NOT NULL AND tls.client_serial IS NOT NULL
       AND iori_wal_observation.is_observer_login(session_user)
