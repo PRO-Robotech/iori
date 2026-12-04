@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
 
 	"github.com/PRO-Robotech/corelib/db"
@@ -182,6 +183,8 @@ func (r *Runtime) Close() error {
 }
 
 func validate(cfg Config, authorities Authorities) error {
+	hasRoutes := configuredAuthority(authorities.Routes)
+	hasBindings := configuredAuthority(authorities.Bindings)
 	switch {
 	case cfg.Database == nil:
 		return errors.New("API requires a PostgreSQL runtime configuration")
@@ -189,24 +192,38 @@ func validate(cfg Config, authorities Authorities) error {
 		cfg.PublicKaname.Audience == "" || cfg.PrivateKaname.Audience == "" ||
 		cfg.PublicKaname.Audience == cfg.PrivateKaname.Audience:
 		return errors.New("API requires one Kaname issuer and distinct public and controller audiences")
-	case cfg.PrivateKaname.PortalClientID != "" || len(cfg.PrivateKaname.ServiceAccountClients) == 0 || cfg.Controllers == nil:
+	case cfg.PrivateKaname.PortalClientID != "" || len(cfg.PrivateKaname.ServiceAccountClients) == 0 || !configuredAuthority(cfg.Controllers):
 		return errors.New("API requires installed service accounts and profiles for controller admission")
 	case cfg.Preconditions == nil || cfg.Cursors == nil || cfg.VaultKeys == nil:
 		return errors.New("API requires dedicated precondition, cursor and Vault keyrings")
 	case cfg.Registration.Proofs == nil || cfg.AssignmentProof == nil:
 		return errors.New("API requires registration and assignment proof verifiers")
-	case authorities.WAL == nil:
+	case !configuredAuthority(authorities.WAL):
 		return errors.New("API requires an independent WAL authority")
-	case authorities.Registration == nil || authorities.Reservations == nil || authorities.RegistrationFacts == nil || authorities.VaultRegistration == nil:
+	case !configuredAuthority(authorities.Registration) || !configuredAuthority(authorities.Reservations) ||
+		!configuredAuthority(authorities.RegistrationFacts) || !configuredAuthority(authorities.VaultRegistration):
 		return errors.New("API requires the exact Kaname registration and Project readers")
-	case cfg.ReferenceOwners != nil && (authorities.Routes != nil || authorities.Bindings != nil):
+	case cfg.ReferenceOwners != nil && (hasRoutes || hasBindings):
 		return errors.New("API requires one source of route and binding readers")
 	case cfg.ReferenceOwners != nil && cfg.ReferenceOwners.Routes.PeerURI == cfg.ReferenceOwners.Databases.PeerURI:
 		return errors.New("API requires independent route and database metadata owner identities")
-	case authorities.Manifests == nil || (cfg.ReferenceOwners == nil && (authorities.Routes == nil || authorities.Bindings == nil)):
+	case !configuredAuthority(authorities.Manifests) || (cfg.ReferenceOwners == nil && (!hasRoutes || !hasBindings)):
 		return errors.New("API requires the manifest, route and binding readers")
-	case authorities.Assignments == nil || authorities.StatusEvidence == nil:
+	case !configuredAuthority(authorities.Assignments) || !configuredAuthority(authorities.StatusEvidence):
 		return errors.New("API requires placement and effect evidence authorities")
 	}
 	return checkVaultConfig(cfg, authorities.Vault)
+}
+
+// An interface can contain a typed nil without providing an authority.
+func configuredAuthority(authority any) bool {
+	value := reflect.ValueOf(authority)
+	switch value.Kind() {
+	case reflect.Invalid:
+		return false
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
+		return !value.IsNil()
+	default:
+		return true
+	}
 }

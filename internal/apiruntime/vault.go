@@ -7,7 +7,6 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"reflect"
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -38,7 +37,7 @@ type VaultAuthorities struct {
 }
 
 func checkVaultConfig(cfg Config, owners VaultAuthorities) error {
-	if !configuredVaultOwner(owners.Model) || !configuredVaultOwner(owners.Roles) || !configuredVaultOwner(owners.Exchange) {
+	if !configuredAuthority(owners.Model) || !configuredAuthority(owners.Roles) || !configuredAuthority(owners.Exchange) {
 		return errors.New("API requires Vault model, role read-back and exchange authorities")
 	}
 	vault := cfg.Vault
@@ -58,18 +57,6 @@ func checkVaultConfig(cfg Config, owners VaultAuthorities) error {
 		return errors.New("Vault delegation requires a dedicated grant issuer and dedicated exchange and grant audiences")
 	}
 	return nil
-}
-
-func configuredVaultOwner(owner any) bool {
-	value := reflect.ValueOf(owner)
-	switch value.Kind() {
-	case reflect.Invalid:
-		return false
-	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
-		return !value.IsNil()
-	default:
-		return true
-	}
 }
 
 func (c VaultConfig) open(registration RegistrationPolicy, owners VaultAuthorities,

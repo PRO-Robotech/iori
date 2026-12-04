@@ -20,9 +20,10 @@ type vaultStartupOwner struct {
 	vaultgrant.Exchanger
 }
 
-func TestVaultStartupRequiresSeparateTrustedAuthorities(t *testing.T) {
+func vaultStartupConfig(t *testing.T) Config {
+	t.Helper()
 	certificate := newRuntimeCert(t, x509.ExtKeyUsageServerAuth, "")
-	base := Config{
+	return Config{
 		PublicKaname:    access.KanameConfig{Issuer: "https://kaname.test", Audience: "public"},
 		PrivateKaname:   access.KanameConfig{Issuer: "https://kaname.test", Audience: "private"},
 		ReferenceOwners: &ReferenceOwners{InstallationID: "test-installation"},
@@ -35,6 +36,10 @@ func TestVaultStartupRequiresSeparateTrustedAuthorities(t *testing.T) {
 			Grant: vaultgrant.GrantVerifierConfig{Issuer: "https://issuer.vault.test", Audience: "vault"},
 		},
 	}
+}
+
+func TestVaultStartupRequiresSeparateTrustedAuthorities(t *testing.T) {
+	base := vaultStartupConfig(t)
 	owner := vaultStartupOwner{}
 	installed := VaultAuthorities{Model: owner, Roles: owner, Exchange: owner}
 	if err := checkVaultConfig(base, installed); err != nil {
@@ -47,7 +52,9 @@ func TestVaultStartupRequiresSeparateTrustedAuthorities(t *testing.T) {
 		want   string
 	}{
 		{"missing model", func(_ *Config, a *VaultAuthorities) { a.Model = nil }, "authorities"},
+		{"nil model reader pointer", func(_ *Config, a *VaultAuthorities) { a.Model = missing }, "authorities"},
 		{"missing role reader", func(_ *Config, a *VaultAuthorities) { a.Roles = nil }, "authorities"},
+		{"nil role reader pointer", func(_ *Config, a *VaultAuthorities) { a.Roles = missing }, "authorities"},
 		{"nil exchanger pointer", func(_ *Config, a *VaultAuthorities) { a.Exchange = missing }, "authorities"},
 		{"missing Vault CA", func(c *Config, _ *VaultAuthorities) { c.Vault.Transport.RootCAs = nil }, "HTTPS trust"},
 		{"empty Vault CA", func(c *Config, _ *VaultAuthorities) { c.Vault.Transport.RootCAs = x509.NewCertPool() }, "HTTPS trust"},
