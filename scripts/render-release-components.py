@@ -50,6 +50,13 @@ def attempt_name(value):
     return checked_name(value, DNS_LABEL, 12, "a DNS label of up to 12 characters for the attempt")
 
 
+def replica_count(value):
+    count = int(value)
+    if not 1 <= count <= 2**31 - 1:
+        raise argparse.ArgumentTypeError("expected a positive Kubernetes replica count")
+    return count
+
+
 def image_repository(value):
     registry, slash, path = value.partition("/")
     error = argparse.ArgumentTypeError("expected a registry and repository path without a tag or digest")
@@ -182,6 +189,35 @@ def https_service(args, revision, digest):
     return {"apiVersion": "v1", "kind": "List", "items": [deployment, service]}
 
 
+def wal_owner(args, revision, digest):
+    resources = https_service(args, revision, digest)
+    deployment = resources["items"][0]
+    spec = deployment["spec"]
+    spec["replicas"] = args.replicas
+    spec["strategy"] = {
+        "type": "RollingUpdate",
+        "rollingUpdate": {"maxUnavailable": 0, "maxSurge": 1},
+    }
+    if args.replicas > 1:
+        spec["template"]["spec"]["topologySpreadConstraints"] = [{
+            "maxSkew": 1,
+            "minDomains": 2,
+            "topologyKey": "kubernetes.io/hostname",
+            "whenUnsatisfiable": "DoNotSchedule",
+            "nodeTaintsPolicy": "Honor",
+            "labelSelector": spec["selector"],
+            # Count each ReplicaSet separately so replacement Pods stay spread after a rollout.
+            "matchLabelKeys": ["pod-template-hash"],
+        }]
+    resources["items"].append({
+        "apiVersion": "policy/v1",
+        "kind": "PodDisruptionBudget",
+        "metadata": deployment["metadata"],
+        "spec": {"minAvailable": 1 if args.replicas > 1 else 0, "selector": spec["selector"]},
+    })
+    return resources
+
+
 def migrate(args, revision, digest):
     component = "iori-migrate"
     name = f"{component}-{digest.removeprefix('sha256:')[:32]}"
@@ -222,13 +258,14 @@ def main():
     registry_parser.set_defaults(service_type="ClusterIP", mount=REGISTRY_OWNER_MOUNT, config_file="oci-owner.json")
     wal_parser = subparsers.add_parser("wal-owner", help="render the private WAL admission owner")
     wal_parser.add_argument("--name", type=service_name, default="iori-wal-owner")
+    wal_parser.add_argument("--replicas", type=replica_count, default=2, help="number of replicas (default: 2)")
     wal_parser.set_defaults(service_type="ClusterIP", mount=WAL_OWNER_MOUNT, config_file="wal-owner.json")
     migrate_parser = subparsers.add_parser("migrate", help="render the database migration Job")
     migrate_parser.add_argument("--attempt", type=attempt_name, help="name a separate Job for this migration attempt")
     for subparser, component, render in (
         (portal_parser, "iori-portal", https_service),
         (registry_parser, "iori-registry-owner", https_service),
-        (wal_parser, "iori-wal-owner", https_service),
+        (wal_parser, "iori-wal-owner", wal_owner),
         (migrate_parser, "iori-migrate", migrate),
     ):
         subparser.add_argument("--release", type=Path, required=True)
