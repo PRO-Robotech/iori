@@ -19,6 +19,7 @@ PLATFORM = {"os": "linux", "architecture": "amd64"}
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"
 MIGRATION_MOUNT = "/var/run/iori/migrate"
+REGISTRY_OWNER_MOUNT = "/var/run/iori/registry-owner"
 
 
 def checked_name(value, pattern, maximum, description):
@@ -72,9 +73,11 @@ def image_repository(value):
 
 def release_image(path, component):
     release = json.loads(path.read_text(encoding="utf-8"))
-    if (type(release["version"]) is not int or release["version"] != 1
+    if (type(release["version"]) is not int or release["version"] not in (1, 2)
             or release["artifact"] != "iori-release-components" or release["platform"] != PLATFORM):
         raise ValueError("unsupported component release metadata")
+    if component == "iori-registry-owner" and release["version"] != 2:
+        raise ValueError("registry owner requires component release metadata version 2")
 
     revision = release["sourceRevision"]
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
@@ -90,7 +93,7 @@ def pod_spec(args, component, digest, mount, command_args, secret_keys=()):
     secret = {"secretName": args.secret, "defaultMode": 0o440}
     if secret_keys:
         secret["items"] = [{"key": key, "path": key} for key in secret_keys]
-    return {
+    pod = {
         "automountServiceAccountToken": False,
         "nodeSelector": {"kubernetes.io/os": "linux", "kubernetes.io/arch": "amd64"},
         "securityContext": {
@@ -118,14 +121,17 @@ def pod_spec(args, component, digest, mount, command_args, secret_keys=()):
         }],
         "volumes": [{"name": "material", "secret": secret}],
     }
+    if args.pull_secret:
+        pod["imagePullSecrets"] = [{"name": args.pull_secret}]
+    return pod
 
 
-def portal(args, revision, digest):
-    labels = {"app.kubernetes.io/name": "iori-portal", "app.kubernetes.io/instance": args.name}
+def https_service(args, revision, digest):
+    labels = {"app.kubernetes.io/name": args.component, "app.kubernetes.io/instance": args.name}
     metadata = {"name": args.name, "namespace": args.namespace, "labels": labels}
-    # Mount the entire Secret so the configuration can refer to additional signing pins.
+    # The configuration can refer to additional files within the Secret.
     pod = pod_spec(
-        args, "iori-portal", digest, PORTAL_MOUNT, ["--config", f"{PORTAL_MOUNT}/portal.json"],
+        args, args.component, digest, args.mount, ["--config", f"{args.mount}/{args.config_file}"],
     )
     pod["containers"][0].update({
         "ports": [{"name": "https", "containerPort": 8443, "protocol": "TCP"}],
@@ -193,16 +199,22 @@ def main():
     portal_parser = subparsers.add_parser("portal", help="render the portal Deployment and Service")
     portal_parser.add_argument("--name", type=service_name, default="iori-portal")
     portal_parser.add_argument("--service-type", choices=("ClusterIP", "LoadBalancer"), default="ClusterIP")
+    portal_parser.set_defaults(mount=PORTAL_MOUNT, config_file="portal.json")
+    registry_parser = subparsers.add_parser("registry-owner", help="render the private OCI metadata owner")
+    registry_parser.add_argument("--name", type=service_name, default="iori-registry-owner")
+    registry_parser.set_defaults(service_type="ClusterIP", mount=REGISTRY_OWNER_MOUNT, config_file="oci-owner.json")
     migrate_parser = subparsers.add_parser("migrate", help="render the database migration Job")
     migrate_parser.add_argument("--attempt", type=attempt_name, help="name a separate Job for this migration attempt")
     for subparser, component, render in (
-        (portal_parser, "iori-portal", portal),
+        (portal_parser, "iori-portal", https_service),
+        (registry_parser, "iori-registry-owner", https_service),
         (migrate_parser, "iori-migrate", migrate),
     ):
         subparser.add_argument("--release", type=Path, required=True)
         subparser.add_argument("--namespace", type=namespace_name, required=True)
         subparser.add_argument("--image-repository", type=image_repository, required=True, metavar="REGISTRY/PATH")
         subparser.add_argument("--secret", type=secret_name, default=f"{component}-material")
+        subparser.add_argument("--pull-secret", type=secret_name, help="Secret for private registry image pulls")
         subparser.set_defaults(component=component, render=render)
     args = parser.parse_args()
     try:

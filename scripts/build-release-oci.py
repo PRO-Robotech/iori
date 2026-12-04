@@ -19,7 +19,7 @@ CONFIG_TYPE = "application/vnd.oci.image.config.v1+json"
 MANIFEST_TYPE = "application/vnd.oci.image.manifest.v1+json"
 INDEX_TYPE = "application/vnd.oci.image.index.v1+json"
 LAYER_TYPE = "application/vnd.oci.image.layer.v1.tar"
-IMAGE_COMPONENTS = ("iori-portal", "iori-migrate")
+IMAGE_COMPONENTS = ("iori-portal", "iori-migrate", "iori-registry-owner")
 
 
 def sha256(path):
@@ -163,7 +163,7 @@ def main():
     if not protobuf.is_file() or protobuf.stat().st_size == 0:
         raise ValueError("Expected the generated Iori protobuf descriptor")
     write_json(bundle / "release.json", {
-        "version": 1,
+        "version": 2,
         "artifact": "iori-release-components",
         "sourceRevision": revision,
         "goVersion": go_version,

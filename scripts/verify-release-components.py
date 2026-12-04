@@ -19,7 +19,10 @@ IMAGE_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 IMAGE_CONFIG = "application/vnd.oci.image.config.v1+json"
 IMAGE_LAYER = "application/vnd.oci.image.layer.v1.tar"
 PLATFORM = {"os": "linux", "architecture": "amd64"}
-IMAGES = ("iori-portal", "iori-migrate")
+IMAGES = {
+    1: ("iori-portal", "iori-migrate"),
+    2: ("iori-portal", "iori-migrate", "iori-registry-owner"),
+}
 MIGRATION = r"([0-9]{14})_[a-z0-9_]+\.sql"
 
 
@@ -128,16 +131,17 @@ def verify(root, revision):
     require(root.is_dir() and not root.is_symlink(), "bundle must be a directory")
     checksums = verify_checksums(root)
     release = read_json(root / "release.json")
-    require(type(release["version"]) is int and release["version"] == 1 and release["artifact"] == "iori-release-components" and
+    require(type(release["version"]) is int and release["version"] in IMAGES and release["artifact"] == "iori-release-components" and
             release["sourceRevision"] == revision and release["goVersion"] == "go1.26.8" and
             release["platform"] == PLATFORM, "release metadata does not match requested component profile")
     components = release["components"]
-    require(set(components) == {"iori", *IMAGES}, "unexpected release components")
+    images = IMAGES[release["version"]]
+    require(set(components) == {"iori", *images}, "unexpected release components")
     verify_evidence(components["iori"], "bin/iori", checksums)
     require(stat.S_IMODE((root / "bin/iori").stat().st_mode) == 0o755, "invalid CLI mode")
     for name, component in components.items():
         verify_evidence(component["buildInfo"], f"evidence/{name}.go-version-m.txt", checksums)
-    for name in IMAGES:
+    for name in images:
         verify_image(root, name, components[name], revision, checksums)
     verify_evidence(release["contracts"]["protobuf"], "contracts/iori.pb", checksums)
     verify_evidence(release["contracts"]["openapi"], "contracts/openapi-v1.yaml", checksums)

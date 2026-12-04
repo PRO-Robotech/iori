@@ -106,7 +106,7 @@ GOWORK=off go test -race -mod=readonly -count=1 ./internal/apiconfig ./internal/
 
 ### Собрать и проверить пакет компонентов
 
-На Linux с Go `1.26.8` возьмите полный SHA исходной ревизии из записи сборки и откройте checkout этой ревизии. Нужны Git, Bash, GNU coreutils, tar и Python 3.11 или новее, а также доступ к тем же закреплённым зависимостям, что и при [сборке контракта](#1-собрать-и-проверить-контракт-локально). Сборщик берёт файлы из Git-объекта и выдаёт Linux amd64 CLI и два OCI layout для `iori-portal` и `iori-migrate`. Укажите ещё не существующий каталог назначения.
+На Linux с Go `1.26.8` возьмите полный SHA исходной ревизии из записи сборки и откройте checkout этой ревизии. Нужны Git, Bash, GNU coreutils, tar и Python 3.11 или новее, а также доступ к тем же закреплённым зависимостям, что и при сборке контракта. Сборщик берёт файлы из Git-объекта и выдаёт Linux amd64 CLI и OCI layout для `iori-migrate`, `iori-portal` и `iori-registry-owner`. Укажите ещё не существующий каталог назначения. [Сборка контракта](#1-собрать-и-проверить-контракт-локально)
 
 ```bash
 ./scripts/build-release-components.sh "$IORI_REVISION" "$IORI_BUNDLE"
@@ -133,7 +133,7 @@ python3 scripts/render-release-components.py portal --release "$IORI_BUNDLE/rele
   --namespace "$IORI_NAMESPACE" --image-repository "$IORI_PORTAL_REPOSITORY" > portal-k8s.json
 ```
 
-Подготовьте namespace и секреты установки до применения объектов. Для миграции создайте Secret `iori-migrate-material` с DSN отдельной административной PostgreSQL-роли в ключе `dsn` и доверенным CA в `ca.crt`. Bootstrap схемы требует права управления владельцами объектов и выдачи доступа к `pg_control_system()`. Используйте `sslmode=verify-full` и DNS-имя PostgreSQL из SAN серверного сертификата. Параметры Job передают путь к смонтированным файлам.
+Подготовьте namespace и секреты установки до применения объектов. Для приватного реестра передайте рендереру `--pull-secret` с именем Secret типа `kubernetes.io/dockerconfigjson` в том же namespace. Для миграции создайте Secret `iori-migrate-material` с DSN отдельной административной PostgreSQL-роли в ключе `dsn` и доверенным CA в `ca.crt`. Bootstrap схемы требует права управления владельцами объектов и выдачи доступа к `pg_control_system()`. Используйте `sslmode=verify-full` и DNS-имя PostgreSQL из SAN серверного сертификата. Параметры Job передают путь к смонтированным файлам.
 
 Для портала создайте Secret `iori-portal-material`. Поместите конфигурацию приложения в ключ `portal.json` этого Secret. В конфигурации задайте адрес `0.0.0.0:8443` и абсолютные пути к плоским файлам в `/var/run/iori/portal`. Например, ключи Secret `tls.crt`, `tls.key`, `oauth-client-secret`, `kaname-public-ca.pem`, `kaname-signing.pub`, `inspection.crt`, `inspection.key` и `kaname-internal-ca.pem` соответствуют одноимённым файлам. Дополнительные PEM-пины указывайте в массиве `kaname.keys`. Храните материалы в защищённом контуре площадки. [Пример конфигурации портала](#портал-браузерного-входа)
 
@@ -188,7 +188,19 @@ Job привязан к digest мигратора. Повторное приме
 
 Для базового профиля D4 оператор реестра может запустить `iori-registry-owner`. Сервис отвечает на входящий `/v1/check-manifest` по mTLS. Он сверяет URI сертификата Iori, `installationId`, `registryId`, точные Environment, профиль платформ и разрешённые пути репозиториев. Upstream задаётся одним доверенным HTTPS origin. Сервис запрашивает у него манифесты и связанные image config по SHA-256. За загрузку слоёв и допуск к запуску отвечает отдельный runtime-профиль. [Договор D4](../product/production/platform-adapters.md#d4-checkmanifest-и-runtime)
 
-Соберите бинарь из закреплённой редакции вместе с остальными компонентами. `oci-owner.json` хранится в доверенном каталоге. При Kubernetes-установке положите конфигурацию и защищённые монтируемые файлы в Secret профиля владельца. Базовый upstream раздаёт OCI manifest, index и image config напрямую с настроенного HTTPS origin. Для Basic-аутентификации укажите `username` и `passwordFile` учётной записи чтения точных репозиториев. Публичный upstream допускает отсутствие этих двух полей. Для отдельной токен-выдачи или redirect к хранилищу оператор предоставляет доверенный endpoint метаданных. `timeout` ограничивает запрос целиком и задаётся положительным значением до `5s`.
+Для Kubernetes возьмите образ из проверенного пакета, запишите целевой репозиторий в `IORI_REGISTRY_OWNER_REPOSITORY` и опубликуйте образ с сохранением digest. Создайте Secret `iori-registry-owner-material` с ключом `oci-owner.json` и плоскими PEM-файлами, ключом и при необходимости файлом пароля upstream. В `oci-owner.json` задайте адрес `0.0.0.0:8443` и абсолютные пути к файлам под `/var/run/iori/registry-owner`. Сертификат сервера должен покрывать DNS-имя Service, по которому подключается Iori, и точный URI, закреплённый в профиле клиента. Рендерер создаёт Deployment и внутренний Service.
+
+```bash
+skopeo copy --preserve-digests \
+  "oci:$IORI_BUNDLE/oci/iori-registry-owner:iori-registry-owner" \
+  "docker://$IORI_REGISTRY_OWNER_REPOSITORY:$IORI_REVISION"
+python3 scripts/render-release-components.py registry-owner --release "$IORI_BUNDLE/release.json" \
+  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_REGISTRY_OWNER_REPOSITORY" > registry-owner-k8s.json
+kubectl apply -f registry-owner-k8s.json
+kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-registry-owner --timeout=2m
+```
+
+Базовый upstream раздаёт OCI manifest, index и image config напрямую с настроенного HTTPS origin. Для Basic-аутентификации укажите `username` и `passwordFile` учётной записи чтения точных репозиториев. Публичный upstream допускает отсутствие этих двух полей. Для отдельной токен-выдачи или redirect к хранилищу оператор предоставляет доверенный endpoint метаданных. `timeout` ограничивает запрос целиком и задаётся положительным значением до `5s`. Для установки вне Kubernetes соберите бинарь из закреплённой редакции и поместите конфигурацию в доверенный каталог.
 
 ```bash
 GOWORK=off CGO_ENABLED=0 go build -buildvcs=false -mod=readonly -trimpath \
