@@ -10,7 +10,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
-	"net/http"
 	"regexp"
 	"strconv"
 	"sync"
@@ -18,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
@@ -50,9 +50,8 @@ type Config struct {
 
 type Client struct {
 	installationID string
-	endpoint       string
 	timeout        time.Duration
-	http           *http.Client
+	transport      *ownerhttp.Client
 
 	mu         sync.Mutex
 	generation uint64
@@ -69,11 +68,11 @@ func New(config Config) (*Client, error) {
 	if !wireID.MatchString(config.InstallationID) || config.Timeout < 0 || config.Timeout > maxTimeout {
 		return nil, errInvalidConfig
 	}
-	endpoint, client, err := newTransport(config)
+	transport, err := newTransport(config)
 	if err != nil {
 		return nil, err
 	}
-	return &Client{installationID: config.InstallationID, endpoint: endpoint, timeout: config.Timeout, http: client}, nil
+	return &Client{installationID: config.InstallationID, timeout: config.Timeout, transport: transport}, nil
 }
 
 func (c *Client) Open(ctx context.Context, primary store.Primary) (store.WALApproval, error) {
@@ -93,7 +92,7 @@ func (c *Client) Confirm(ctx context.Context, approval store.WALApproval, bounda
 }
 
 func (c *Client) verify(ctx context.Context, packet wireRequest, insert uint64) (store.WALApproval, error) {
-	if c == nil || c.http == nil {
+	if c == nil || c.transport == nil {
 		return store.WALApproval{}, errUnavailable
 	}
 	if packet.Primary.standbyName() == "" {

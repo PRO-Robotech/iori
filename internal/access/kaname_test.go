@@ -102,6 +102,36 @@ func TestKanameLateTokenCutoffAndAttemptExpiry(t *testing.T) {
 	}
 }
 
+func TestKanameRevalidateOriginalActor(t *testing.T) {
+	authority, fixture := newAuthority(t)
+	request, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	actor, err := authority.Authenticate(request, fixture.bearer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := authority.Revalidate(request, actor); err != nil || fixture.introspections.Load() != 2 || fixture.checks.Load() != 0 {
+		t.Fatalf("original actor verification = %v", err)
+	}
+	other, otherFixture := newAuthority(t)
+	changed := actor
+	changed.ClientID = "another-client"
+	if err := authority.Revalidate(request, changed); !errors.Is(err, ErrUnauthenticated) || fixture.introspections.Load() != 2 {
+		t.Fatalf("changed actor reached credential authority: %v", err)
+	}
+	if err := other.Revalidate(request, actor); !errors.Is(err, ErrUnauthenticated) || otherFixture.introspections.Load() != 0 {
+		t.Fatalf("actor was accepted by an unbound admission: %v", err)
+	}
+	fixture.revoked.Store(true)
+	if err := authority.Revalidate(request, actor); !errors.Is(err, ErrUnauthenticated) || fixture.sessionChecks.Load() != 3 {
+		t.Fatalf("late Kaname revocation was ignored: %v", err)
+	}
+	cancel()
+	if err := authority.Revalidate(t.Context(), actor); !errors.Is(err, ErrUnavailable) || fixture.introspections.Load() != 3 {
+		t.Fatalf("ended attempt reached credential authority: %v", err)
+	}
+}
+
 func TestKanameChecksStoredInitiatorWithCurrentCredential(t *testing.T) {
 	ctx := WithTraceID(t.Context(), "request-123")
 	authority, fixture := newAuthority(t)

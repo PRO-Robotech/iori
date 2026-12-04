@@ -365,7 +365,7 @@ func (s *Service) validateSpec(ctx context.Context, actor access.Actor, env stor
 	if err := s.checkImages(ctx, env, input, normalized.Spec, prefix); err != nil {
 		return spec.Normalized{}, err
 	}
-	if err := s.checkRouteReferences(ctx, actor, env.Address, input, normalized.Spec, prefix); err != nil {
+	if err := s.checkRouteReferences(ctx, actor, env.Address, input, normalized.Spec, rpc, prefix); err != nil {
 		return spec.Normalized{}, err
 	}
 	if err := s.checkBindingReferences(ctx, actor, env.Address, input, rpc, prefix); err != nil {

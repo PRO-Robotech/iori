@@ -19,8 +19,6 @@ type InstalledAuthorities struct {
 	Reservations      service.ReservationAuthority
 	RegistrationFacts service.RegistrationReader
 	VaultRegistration service.VaultRegistrationReader
-	Routes            service.RouteAuthority
-	Bindings          service.BindingAuthority
 	Assignments       service.AssignmentPlanAuthority
 	Placement         effectreadback.TargetResolver
 	Vault             service.VaultTransport
@@ -45,6 +43,10 @@ func OpenRuntime(ctx context.Context, path string, owners InstalledAuthorities) 
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure effect evidence: %w", err)
 	}
+	loaded.ReferenceOwners, err = config.loadReferenceOwners()
+	if err != nil {
+		return nil, nil, err
+	}
 	manifests, err := config.LoadRegistry()
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure manifest authority: %w", err)
@@ -53,7 +55,7 @@ func OpenRuntime(ctx context.Context, path string, owners InstalledAuthorities) 
 		WAL: wal, Manifests: manifests, StatusEvidence: evidence,
 		Registration: owners.Registration, Reservations: owners.Reservations,
 		RegistrationFacts: owners.RegistrationFacts, VaultRegistration: owners.VaultRegistration,
-		Routes: owners.Routes, Bindings: owners.Bindings, Assignments: owners.Assignments, Vault: owners.Vault,
+		Assignments: owners.Assignments, Vault: owners.Vault,
 	})
 	if err != nil {
 		manifests.Close()

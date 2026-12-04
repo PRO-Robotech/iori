@@ -19,6 +19,8 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apigrpc"
 	"github.com/PRO-Robotech/iori/internal/apiserver"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/referencemeta"
 	"github.com/PRO-Robotech/iori/internal/regproof"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
@@ -34,6 +36,12 @@ type RegistrationPolicy struct {
 	Proofs          *regproof.Verifier
 }
 
+type ReferenceOwners struct {
+	InstallationID string
+	Routes         ownerhttp.Config
+	Databases      ownerhttp.Config
+}
+
 // Config carries the installed process credentials and signature verifiers.
 type Config struct {
 	Listeners       apiserver.Config
@@ -46,6 +54,7 @@ type Config struct {
 	Preconditions   *service.PreconditionKeys
 	Cursors         *service.CursorKeys
 	VaultKeys       *vaultinput.KeyRing
+	ReferenceOwners *ReferenceOwners
 }
 
 // Authorities supplies the scoped clients for each independent owner. The
@@ -89,6 +98,17 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 			_ = public.Close()
 		}
 	}()
+	if references := cfg.ReferenceOwners; references != nil {
+		routes, err := referencemeta.NewRoutes(references.InstallationID, references.Routes, public)
+		if err != nil {
+			return nil, fmt.Errorf("configure route metadata owner: %w", err)
+		}
+		databases, err := referencemeta.NewDatabases(references.InstallationID, references.Databases, public)
+		if err != nil {
+			return nil, fmt.Errorf("configure database metadata owner: %w", err)
+		}
+		authorities.Routes, authorities.Bindings = routes, databases
+	}
 	worker, err := access.NewKaname(cfg.PrivateKaname)
 	if err != nil {
 		return nil, errors.New("could not configure controller Kaname admission")
@@ -164,7 +184,11 @@ func validate(cfg Config, authorities Authorities) error {
 		return errors.New("API requires an independent WAL authority")
 	case authorities.Registration == nil || authorities.Reservations == nil || authorities.RegistrationFacts == nil || authorities.VaultRegistration == nil:
 		return errors.New("API requires the exact Kaname registration and Project readers")
-	case authorities.Manifests == nil || authorities.Routes == nil || authorities.Bindings == nil:
+	case cfg.ReferenceOwners != nil && (authorities.Routes != nil || authorities.Bindings != nil):
+		return errors.New("API requires one source of route and binding readers")
+	case cfg.ReferenceOwners != nil && cfg.ReferenceOwners.Routes.PeerURI == cfg.ReferenceOwners.Databases.PeerURI:
+		return errors.New("API requires independent route and database metadata owner identities")
+	case authorities.Manifests == nil || (cfg.ReferenceOwners == nil && (authorities.Routes == nil || authorities.Bindings == nil)):
 		return errors.New("API requires the manifest, route and binding readers")
 	case authorities.Assignments == nil || authorities.StatusEvidence == nil:
 		return errors.New("API requires placement and effect evidence authorities")

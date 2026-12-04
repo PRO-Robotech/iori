@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"google.golang.org/grpc/codes"
 
@@ -16,24 +17,22 @@ import (
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
-// RouteAuthority checks the verified actor's use of the exact route version in
-// the requested environment using metadata only. A true result must include a
-// snapshot matching the query. A false result with nil error is a definitive
-// denial or absence. ErrUnauthenticated reports a rejected original actor.
-// An unavailable or uncertain decision returns a dependency error.
+// RouteAuthority checks the verified actor's use of exact route versions in
+// the requested environment using metadata only. An available result must
+// match its query. An unavailable result is a definitive denial or absence.
+// A rejected original actor or an uncertain decision returns an error.
 type RouteAuthority interface {
-	CheckRoute(context.Context, access.Actor, RouteQuery) (RouteSnapshot, bool, error)
+	CheckRoutes(context.Context, access.Actor, []RouteQuery) ([]RouteResult, error)
 }
 
 type RouteQuery struct {
-	Address                            store.Address
-	ComponentID, RouteID, RouteVersion string
+	Address                                 store.Address
+	RPC, ComponentID, RouteID, RouteVersion string
 }
 
-type RouteSnapshot struct {
-	Address                            store.Address
-	ComponentID, RouteID, RouteVersion string
-	HTTPS, WebCompatible               bool
+type RouteResult struct {
+	Query                           RouteQuery
+	Available, HTTPS, WebCompatible bool
 }
 
 // WithRouteReferences attaches the route metadata authority to a service copy.
@@ -47,28 +46,45 @@ func (s *Service) WithRouteReferences(authority RouteAuthority) (*Service, error
 	return &enabled, nil
 }
 
-func (s *Service) checkRouteReferences(ctx context.Context, actor access.Actor, address store.Address, input, normalized *ioriv1.ApplicationSpec, prefix string) error {
+func (s *Service) checkRouteReferences(ctx context.Context, actor access.Actor, address store.Address, input, normalized *ioriv1.ApplicationSpec, rpc, prefix string) error {
+	var queries []RouteQuery
 	for _, component := range normalized.GetComponents() {
-		route := component.GetRoute()
-		if route == nil {
-			continue
+		if route := component.GetRoute(); route != nil {
+			queries = append(queries, RouteQuery{Address: address, RPC: rpc, ComponentID: component.GetComponentId(),
+				RouteID: route.GetId(), RouteVersion: route.GetVersion()})
 		}
-		if s.routes == nil {
+	}
+	if len(queries) == 0 {
+		return nil
+	}
+	if s.routes == nil {
+		return apierror.Dependency()
+	}
+	results, err := s.routes.CheckRoutes(ctx, actor, slices.Clone(queries))
+	if ctx.Err() != nil {
+		return apierror.Dependency()
+	}
+	if err != nil {
+		return authorityError(err)
+	}
+	if len(results) != len(queries) {
+		return apierror.Dependency()
+	}
+	byQuery := make(map[RouteQuery]RouteResult, len(results))
+	for _, result := range results {
+		if _, duplicate := byQuery[result.Query]; duplicate {
 			return apierror.Dependency()
 		}
-		query := RouteQuery{Address: address, ComponentID: component.GetComponentId(), RouteID: route.GetId(), RouteVersion: route.GetVersion()}
-		snapshot, available, err := s.routes.CheckRoute(ctx, actor, query)
-		if ctx.Err() != nil {
+		byQuery[result.Query] = result
+	}
+	for _, query := range queries {
+		if _, found := byQuery[query]; !found {
 			return apierror.Dependency()
 		}
-		if err != nil {
-			return authorityError(err)
-		}
-		if available && (snapshot.Address != query.Address || snapshot.ComponentID != query.ComponentID ||
-			snapshot.RouteID != query.RouteID || snapshot.RouteVersion != query.RouteVersion) {
-			return apierror.Dependency()
-		}
-		if !available || !snapshot.HTTPS || !snapshot.WebCompatible {
+	}
+	for _, query := range queries {
+		result := byQuery[query]
+		if !result.Available || !result.HTTPS || !result.WebCompatible {
 			for index, original := range input.GetComponents() {
 				if original.GetComponentId() == query.ComponentID {
 					return apierror.Field(codes.FailedPrecondition, "REFERENCE_UNAVAILABLE_TO_TARGET",

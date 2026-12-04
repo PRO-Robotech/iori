@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -67,13 +68,14 @@ func TestAPIRuntime(t *testing.T) {
 	publicToken := runtimeToken(t, runtimePublic)
 	privateToken := runtimeToken(t, runtimePrivate)
 	dualToken := runtimeToken(t, []string{runtimePublic, runtimePrivate})
+	var publicRevoked atomic.Bool
 	introspection := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/internal/tokens/introspect" || r.ParseForm() != nil {
 			http.NotFound(w, r)
 			return
 		}
 		token := r.PostForm.Get("token")
-		_ = json.NewEncoder(w).Encode(map[string]bool{"active": token == publicToken || token == privateToken || token == dualToken})
+		_ = json.NewEncoder(w).Encode(map[string]bool{"active": (token == publicToken && !publicRevoked.Load()) || token == privateToken || token == dualToken})
 	}))
 	introspection.TLS = serveTLS.Clone()
 	introspection.StartTLS()
@@ -94,9 +96,11 @@ func TestAPIRuntime(t *testing.T) {
 	private.Audience = runtimePrivate
 	ports := runtimePorts(t)
 	preconditions, cursors, vaultKeys, policy, fence := runtimeKeys(t)
+	references := newRuntimeReferences(t, &publicRevoked)
 	cfg := Config{
 		Database: database, PublicKaname: base, PrivateKaname: private, Controllers: runtimeProfiles{},
 		Preconditions: preconditions, Cursors: cursors, VaultKeys: vaultKeys, Registration: policy, AssignmentProof: fence,
+		ReferenceOwners: references.owners,
 		Listeners: apiserver.Config{
 			PublicAddress: ports[0], PrivateAddress: ports[1], OpsAddress: ports[2], ControllerRoots: clientRoots,
 			PublicCertificate: serverCert, PrivateCertificate: serverCert, ShutdownTimeout: 2 * time.Second,
@@ -105,7 +109,7 @@ func TestAPIRuntime(t *testing.T) {
 	owners := runtimeOwners{}
 	dependencies := Authorities{
 		WAL: runtimeWAL{}, Registration: owners, Reservations: owners, RegistrationFacts: owners,
-		VaultRegistration: owners, Manifests: owners, Routes: owners, Bindings: owners, Assignments: owners,
+		VaultRegistration: owners, Manifests: owners, Assignments: owners,
 		StatusEvidence: owners, Vault: owners,
 	}
 
@@ -114,6 +118,16 @@ func TestAPIRuntime(t *testing.T) {
 	if ignored, err := New(ctx, wrongAudience, dependencies); err == nil {
 		_ = ignored.Close()
 		t.Fatal("allowed a shared controller and public audience")
+	}
+	samePeer := cfg
+	referenceCopy := *cfg.ReferenceOwners
+	referenceCopy.Databases.PeerURI = referenceCopy.Routes.PeerURI
+	samePeer.ReferenceOwners = &referenceCopy
+	if ignored, err := New(ctx, samePeer, dependencies); err == nil {
+		_ = ignored.Close()
+		t.Fatal("allowed a shared route and database metadata owner identity")
+	} else if !strings.Contains(err.Error(), "independent route and database") {
+		t.Fatalf("unexpected shared owner refusal: %v", err)
 	}
 	elevated := cfg
 	elevated.Database = admin
@@ -162,6 +176,11 @@ func TestAPIRuntime(t *testing.T) {
 	request(publicToken, http.StatusOK)
 	request(privateToken, http.StatusUnauthorized)
 	request(dualToken, http.StatusUnauthorized)
+	t.Run("reference_readers", func(t *testing.T) {
+		references.requireValidation(t, public, path, publicToken)
+		references.requireMaxRoutes(t, public, path, publicToken)
+		references.requireReplaceAndReplay(t, public, path, publicToken)
+	})
 
 	peer, err := grpc.NewClient(ports[1], grpc.WithTransportCredentials(credentials.NewTLS(peerTLS)))
 	if err != nil {
@@ -196,12 +215,13 @@ func TestAPIRuntime(t *testing.T) {
 type runtimeOwners struct {
 	service.RegistrationReader
 	service.VaultRegistrationReader
-	service.ManifestChecker
-	service.RouteAuthority
-	service.BindingAuthority
 	service.AssignmentPlanAuthority
 	statusevidence.Authority
 	service.VaultTransport
+}
+
+func (runtimeOwners) Check(context.Context, store.Environment, *ioriv1.ApplicationSpec) (string, error) {
+	return "", nil
 }
 
 func (runtimeOwners) Confirmed(_ context.Context, address store.Address) (bool, error) {
@@ -230,7 +250,7 @@ type runtimeIAM struct {
 
 func (runtimeIAM) Check(_ context.Context, req *iamv1.CheckRequest) (*iamv1.CheckResponse, error) {
 	allowed := req.GetConsistency() == iamv1.CheckRequest_HIGHER_CONSISTENCY && req.GetSubjectId() == "service_account:runtime-caller" &&
-		((req.GetObject() == "iori_environment:"+runtimeEnv && req.GetRelation() == "v_readenvironment") ||
+		((req.GetObject() == "iori_environment:"+runtimeEnv && (req.GetRelation() == "v_readenvironment" || req.GetRelation() == "v_writespec")) ||
 			(req.GetObject() == "project:"+runtimeProject && req.GetRelation() == "v_get"))
 	return &iamv1.CheckResponse{Allowed: allowed}, nil
 }

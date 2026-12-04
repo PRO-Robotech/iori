@@ -6,16 +6,19 @@ package apiconfig
 import (
 	"fmt"
 
+	"github.com/PRO-Robotech/iori/internal/apiruntime"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/registry"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
 
 type PlatformConfig struct {
-	WAL      WALConfig      `json:"wal"`
-	Registry RegistryConfig `json:"registry"`
-	Evidence EvidenceConfig `json:"evidence"`
+	WAL        WALConfig       `json:"wal"`
+	Registry   RegistryConfig  `json:"registry"`
+	Evidence   EvidenceConfig  `json:"evidence"`
+	References ReferenceConfig `json:"references"`
 }
 
 type ReadOwner struct {
@@ -27,6 +30,37 @@ type ReadOwner struct {
 type WALConfig struct {
 	Owner   ReadOwner `json:"owner"`
 	Timeout Duration  `json:"timeout"`
+}
+
+type ReferenceConfig struct {
+	Routes    ReferenceOwner `json:"routes"`
+	Databases ReferenceOwner `json:"databases"`
+}
+
+type ReferenceOwner struct {
+	Owner   ReadOwner `json:"owner"`
+	Timeout Duration  `json:"timeout"`
+}
+
+func (c Config) loadReferenceOwners() (*apiruntime.ReferenceOwners, error) {
+	routes, err := c.Platform.References.Routes.load()
+	if err != nil {
+		return nil, fmt.Errorf("load route metadata owner TLS: %w", err)
+	}
+	databases, err := c.Platform.References.Databases.load()
+	if err != nil {
+		return nil, fmt.Errorf("load database metadata owner TLS: %w", err)
+	}
+	return &apiruntime.ReferenceOwners{InstallationID: c.InstallationID, Routes: routes, Databases: databases}, nil
+}
+
+func (o ReferenceOwner) load() (ownerhttp.Config, error) {
+	trust, err := o.Owner.TLS.Load()
+	if err != nil {
+		return ownerhttp.Config{}, err
+	}
+	return ownerhttp.Config{Origin: o.Owner.Origin, PeerURI: o.Owner.PeerURI,
+		ClientCertificate: trust.Certificates[0], RootCAs: trust.RootCAs, Timeout: o.Timeout.Value()}, nil
 }
 
 type RegistryConfig struct {

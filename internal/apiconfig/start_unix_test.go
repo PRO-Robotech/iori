@@ -141,6 +141,10 @@ func writeInstalledFixture(t *testing.T) string {
 				"owners":  map[string]ReadOwner{"workloads": owner("workloads")},
 				"targets": []EvidenceTarget{{Kind: "workloads", TargetID: "primary", OwnerID: "workloads"}},
 			},
+			"references": map[string]any{
+				"routes":    map[string]any{"owner": owner("routes"), "timeout": "1s"},
+				"databases": map[string]any{"owner": owner("databases"), "timeout": "1s"},
+			},
 		},
 	})
 	if err != nil {

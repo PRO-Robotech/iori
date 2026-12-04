@@ -234,6 +234,18 @@ func (k *Kaname) Check(ctx context.Context, actor Actor, object, relation string
 	return k.checkSubject(ctx, actor, actor.SubjectID, object, relation)
 }
 
+// Revalidate confirms the original credential for this attempt. It exposes no
+// token and confers no permission on a resource owned by another authority.
+func (k *Kaname) Revalidate(ctx context.Context, actor Actor) error {
+	verification, err := k.verificationFor(actor)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, k.timeout)
+	defer cancel()
+	return verification.check(ctx)
+}
+
 // CheckProjectEditor checks the persisted initiator of an application reservation.
 // The current provisioner still supplies the verified credential for this attempt.
 func (k *Kaname) CheckProjectEditor(ctx context.Context, provisioner Actor, creatorSubjectID, projectID string) (bool, error) {
@@ -254,10 +266,9 @@ func (k *Kaname) checkStoredInitiator(ctx context.Context, provisioner Actor, cr
 }
 
 func (k *Kaname) checkSubject(ctx context.Context, actor Actor, subjectID, object, relation string) (bool, error) {
-	verification := actor.verification
-	actor.verification = nil
-	if verification == nil || verification.authority != k || verification.actor != actor || !time.Now().Before(actor.ExpiresAt) {
-		return false, ErrUnauthenticated
+	verification, err := k.verificationFor(actor)
+	if err != nil {
+		return false, err
 	}
 	if !allowedQuestion(object, relation) {
 		return false, fmt.Errorf("%w: invalid Kaname permission question", ErrUnavailable)
@@ -268,11 +279,8 @@ func (k *Kaname) checkSubject(ctx context.Context, actor Actor, subjectID, objec
 	}
 	ctx, cancel := context.WithTimeout(ctx, k.timeout)
 	defer cancel()
-	if err := verification.revalidate(ctx); err != nil {
+	if err := verification.check(ctx); err != nil {
 		return false, err
-	}
-	if !time.Now().Before(actor.ExpiresAt) {
-		return false, ErrUnauthenticated
 	}
 	reply, err := k.iam.Check(metadata.NewOutgoingContext(ctx, nil), &iamv1.CheckRequest{
 		SubjectId:   subjectID,
@@ -288,6 +296,25 @@ func (k *Kaname) checkSubject(ctx context.Context, actor Actor, subjectID, objec
 		return false, ErrUnauthenticated
 	}
 	return reply.GetAllowed(), nil
+}
+
+func (k *Kaname) verificationFor(actor Actor) (*actorVerification, error) {
+	verification := actor.verification
+	actor.verification = nil
+	if k == nil || verification == nil || verification.authority != k || verification.actor != actor || !time.Now().Before(actor.ExpiresAt) {
+		return nil, ErrUnauthenticated
+	}
+	return verification, nil
+}
+
+func (v *actorVerification) check(ctx context.Context) error {
+	if err := v.revalidate(ctx); err != nil {
+		return err
+	}
+	if !time.Now().Before(v.actor.ExpiresAt) {
+		return ErrUnauthenticated
+	}
+	return nil
 }
 
 func allowedQuestion(object, relation string) bool {

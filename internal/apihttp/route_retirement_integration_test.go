@@ -38,34 +38,45 @@ type routeAuthorityFixture struct {
 	calls                                           atomic.Int64
 }
 
-func (r *routeAuthorityFixture) CheckRoute(ctx context.Context, actor access.Actor, query service.RouteQuery) (service.RouteSnapshot, bool, error) {
+func (r *routeAuthorityFixture) CheckRoutes(ctx context.Context, actor access.Actor, queries []service.RouteQuery) ([]service.RouteResult, error) {
+	results := make([]service.RouteResult, 0, len(queries))
+	for _, query := range queries {
+		result, err := r.checkRoute(ctx, actor, query)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, result)
+	}
+	return results, nil
+}
+
+func (r *routeAuthorityFixture) checkRoute(ctx context.Context, actor access.Actor, query service.RouteQuery) (service.RouteResult, error) {
 	if actor.SubjectID != "user:dl01" || actor.ClientID != "dl01" || query.ComponentID != "catalog" ||
 		query.Address != (store.Address{AccountID: fixtureAccount, ProjectID: fixtureProject, ApplicationID: fixtureApplication, EnvironmentID: fixtureEnvironment}) {
-		return service.RouteSnapshot{}, false, access.ErrUnavailable
+		return service.RouteResult{}, access.ErrUnavailable
 	}
 	r.last.Store(&query)
 	r.calls.Add(1)
 	if gate := r.revocationGate.Swap(nil); gate != nil {
 		if err := gate.block(ctx); err != nil {
-			return service.RouteSnapshot{}, false, err
+			return service.RouteResult{}, err
 		}
-		return service.RouteSnapshot{}, false, access.ErrUnauthenticated
+		return service.RouteResult{}, access.ErrUnauthenticated
 	}
 	if r.unavailable.Load() {
-		return service.RouteSnapshot{}, false, access.ErrUnavailable
+		return service.RouteResult{}, access.ErrUnavailable
 	}
 	if r.revokedCredential.Load() {
-		return service.RouteSnapshot{}, false, access.ErrUnauthenticated
+		return service.RouteResult{}, access.ErrUnauthenticated
 	}
 	if query.RouteID == fixtureRouteA && r.denyOldRoute.Load() {
-		return service.RouteSnapshot{}, false, nil
+		return service.RouteResult{Query: query}, nil
 	}
-	snapshot := service.RouteSnapshot{Address: query.Address, ComponentID: query.ComponentID,
-		RouteID: query.RouteID, RouteVersion: query.RouteVersion, HTTPS: !r.insecureProtocol.Load(), WebCompatible: true}
+	result := service.RouteResult{Query: query, Available: true, HTTPS: !r.insecureProtocol.Load(), WebCompatible: true}
 	if r.differentEnvironment.Load() {
-		snapshot.Address.EnvironmentID = secondEnvironment
+		result.Query.Address.EnvironmentID = secondEnvironment
 	}
-	return snapshot, true, nil
+	return result, nil
 }
 
 func routeWebSpec(port int, ref, version string) string {
