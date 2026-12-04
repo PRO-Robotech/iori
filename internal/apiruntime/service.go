@@ -4,7 +4,9 @@
 package apiruntime
 
 import (
+	"context"
 	"fmt"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/service"
@@ -19,10 +21,22 @@ func assembleService(repo *store.Store, public *access.Kaname, cfg Config, owner
 	if err != nil {
 		return nil, err
 	}
+	// A controller admitted separately on the public listener still uses the
+	// same bucket and policy as its private calls.
+	controllers := make(map[string]struct{}, len(cfg.PrivateKaname.ServiceAccountClients))
+	for _, subject := range cfg.PrivateKaname.ServiceAccountClients {
+		controllers["service_account:"+subject] = struct{}{}
+	}
 	configuration := []struct {
 		name  string
 		apply func(*service.Service) (*service.Service, error)
 	}{
+		{"shared request quota", func(s *service.Service) (*service.Service, error) {
+			return s.WithRequestQuota(func(ctx context.Context, subject string, address store.Address, mutation bool) (time.Duration, error) {
+				_, controller := controllers[subject]
+				return repo.SpendRequestQuota(ctx, subject, address, mutation, controller)
+			})
+		}},
 		{"reservations", func(s *service.Service) (*service.Service, error) {
 			return s.WithReservations(repo, owners.Reservations)
 		}},

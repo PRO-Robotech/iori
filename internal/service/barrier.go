@@ -87,9 +87,7 @@ func (c *Controller) ReportAssignmentBarrier(ctx context.Context, request *ioriv
 		TargetsDigest: barrier.GetProtectedTargetsDigest(), ObservedAt: barrier.GetObservedAt().AsTime(),
 	}
 	repo := s.barriers.repo
-	// A replay lookup can bind a new key. Refresh permission after the
-	// initial registration read before entering that transaction.
-	if err := s.checkAccess(ctx, caller, "iori_environment:"+address.EnvironmentID, reportAssignmentBarrier, ""); err != nil {
+	if err := s.admitPrivateReport(ctx, caller, address, reportAssignmentBarrier); err != nil {
 		return nil, err
 	}
 	receipt, lookupErr := repo.FindBarrierReceipt(ctx, mutation)

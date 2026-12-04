@@ -5,13 +5,17 @@ package apierror
 
 import (
 	"strconv"
+	"time"
 
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 const Domain = "iori.kacho.cloud"
+
+const MaxRetryDelay = 300 * time.Second
 
 func Detail(code codes.Code, reason, message, next string, retryable bool) error {
 	result, err := status.New(code, message).WithDetails(&errdetails.ErrorInfo{
@@ -53,6 +57,15 @@ func Authentication() error {
 
 func Dependency() error {
 	return Detail(codes.Unavailable, "DEPENDENCY_UNAVAILABLE", "required dependency is unavailable", "retry_same_request", true)
+}
+
+func RateLimited(delay time.Duration) error {
+	base := status.Convert(Detail(codes.ResourceExhausted, "RATE_LIMITED", "request rate limit exceeded", "retry_same_request", true))
+	st, err := base.WithDetails(&errdetails.RetryInfo{RetryDelay: durationpb.New(min(delay, MaxRetryDelay))})
+	if err != nil {
+		return Internal()
+	}
+	return st.Err()
 }
 
 func NotFound() error {

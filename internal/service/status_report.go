@@ -82,9 +82,14 @@ func (c *Controller) ReportStatus(ctx context.Context, request *ioriv1.ReportSta
 		Revision: report.GetSpecRevision(), Sequence: report.GetSequence(), ObservedAt: report.GetObservedAt().AsTime(),
 	}
 	repo := s.statuses.repo
-	// A replay lookup can bind a new key. Refresh permission after the
-	// initial registration read before entering that transaction.
-	if err := s.checkAccess(ctx, caller, "iori_environment:"+address.EnvironmentID, reportStatusRelation, ""); err != nil {
+	if s.requestQuota != nil {
+		// Preserve the terminal ownership and barrier checks before emitting
+		// quota information. The replay and commit still check under SQL locks.
+		if _, _, err := s.reportingAssignment(ctx, &mutation); err != nil {
+			return nil, err
+		}
+	}
+	if err := s.admitPrivateReport(ctx, caller, address, reportStatusRelation); err != nil {
 		return nil, err
 	}
 	receipt, lookupErr := repo.FindStatusReceipt(ctx, mutation)
@@ -185,18 +190,27 @@ func statusIntent(report *ioriv1.StatusReport) ([sha256.Size]byte, error) {
 	return sha256.Sum256(raw), nil
 }
 
-func (s *Service) prepareStatus(ctx context.Context, request *store.StatusRequest, report *ioriv1.StatusReport) error {
+func (s *Service) reportingAssignment(ctx context.Context, request *store.StatusRequest) (store.AssignmentState, *store.AssignmentRecord, error) {
 	address := request.Receipt.Address
 	state, err := s.assignments.repo.ReadAssignment(ctx, address)
 	if err != nil {
-		return storageError(err)
+		return store.AssignmentState{}, nil, storageError(err)
 	}
 	record, mode := currentControllerAssignment(state, request.ControllerSubjectID)
 	if state.Address != address || record == nil || record.Generation != request.Generation {
-		return apierror.NotFound()
+		return store.AssignmentState{}, nil, apierror.NotFound()
 	}
 	if mode != "active" {
-		return statusStoreError(store.ErrBarrierRequired)
+		return store.AssignmentState{}, nil, statusStoreError(store.ErrBarrierRequired)
+	}
+	return state, record, nil
+}
+
+func (s *Service) prepareStatus(ctx context.Context, request *store.StatusRequest, report *ioriv1.StatusReport) error {
+	address := request.Receipt.Address
+	state, record, err := s.reportingAssignment(ctx, request)
+	if err != nil {
+		return err
 	}
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	if record.ActivatedBoundary == nil {

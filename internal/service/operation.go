@@ -73,12 +73,26 @@ func (o *Operations) get(ctx context.Context, id string) (*operation.Operation, 
 		if err != nil {
 			return nil, err
 		}
+		if o.deployment.requestQuota != nil {
+			if err := o.deployment.chargeRequest(ctx, caller, scope.Address, false); err != nil {
+				return nil, err
+			}
+			// Quota confirmation is an independent roundtrip. Verify that the
+			// controller still owns the private receipt after it completes.
+			receipt, err = o.privateReceipt(ctx, caller, subject, scope)
+			if err != nil {
+				return nil, err
+			}
+		}
 		return operationMessage(receipt)
 	}
 	if scope.VaultKind != "" {
 		return o.deployment.getVaultOperation(ctx, caller, scope)
 	}
 	if err := o.authorizeReceipt(ctx, caller, scope); err != nil {
+		return nil, err
+	}
+	if err := o.deployment.chargeRequest(ctx, caller, scope.Address, false); err != nil {
 		return nil, err
 	}
 	receipt, err := repo.GetReceipt(ctx, id)

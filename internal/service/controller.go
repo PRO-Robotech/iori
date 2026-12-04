@@ -91,6 +91,9 @@ func (c *Controller) ListTargets(ctx context.Context, request *ioriv1.ListTarget
 		}
 		after = position.ID
 	}
+	if err := s.chargeRequest(ctx, caller, parent, false); err != nil {
+		return nil, err
+	}
 	candidates, err := c.listCandidates(ctx, parent, subject)
 	if err != nil {
 		return nil, err
@@ -240,6 +243,9 @@ func (c *Controller) GetTarget(ctx context.Context, request *ioriv1.GetTargetReq
 	}
 	if !registered {
 		return nil, apierror.NotFound()
+	}
+	if err := s.chargeRequest(ctx, caller, address, false); err != nil {
+		return nil, err
 	}
 	planState, planErr := s.assignmentPlanState(ctx, state)
 	if err := s.recheckPlannedEnvironment(ctx, caller, address, readControllerTarget, ""); err != nil {

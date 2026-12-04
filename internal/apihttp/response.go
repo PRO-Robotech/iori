@@ -8,6 +8,9 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
+	"strconv"
+	"time"
 
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -15,6 +18,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/PRO-Robotech/iori/internal/apierror"
 	"github.com/PRO-Robotech/iori/internal/wirejson"
@@ -159,8 +163,23 @@ func writeError(w http.ResponseWriter, err error) {
 		httpCode = http.StatusUnsupportedMediaType
 	}
 	w.Header().Set("Content-Type", "application/json")
+	body := st.Proto()
+	if reason == "RATE_LIMITED" && st.Code() == codes.ResourceExhausted {
+		// The public JSON schema carries timing in the HTTP header. Private
+		// gRPC keeps the RetryInfo detail intact.
+		for _, detail := range st.Details() {
+			if retry, ok := detail.(*errdetails.RetryInfo); ok && retry.RetryDelay != nil && retry.RetryDelay.CheckValid() == nil {
+				wait := min(retry.RetryDelay.AsDuration(), apierror.MaxRetryDelay)
+				if wait > 0 {
+					w.Header().Set("Retry-After", strconv.FormatInt(int64((wait+time.Second-1)/time.Second), 10))
+					break
+				}
+			}
+		}
+		body.Details = slices.DeleteFunc(body.Details, func(detail *anypb.Any) bool { return detail.MessageIs(&errdetails.RetryInfo{}) })
+	}
 	w.WriteHeader(httpCode)
-	if len(st.Proto().Details) == 0 {
+	if len(body.Details) == 0 {
 		_ = json.NewEncoder(w).Encode(struct {
 			Code    int32             `json:"code"`
 			Message string            `json:"message"`
@@ -168,7 +187,7 @@ func writeError(w http.ResponseWriter, err error) {
 		}{int32(st.Code()), st.Message(), []json.RawMessage{}})
 		return
 	}
-	if raw, err := protojson.Marshal(proto.CloneOf(st.Proto())); err == nil {
+	if raw, err := protojson.Marshal(body); err == nil {
 		_, _ = w.Write(append(raw, '\n'))
 	}
 }
