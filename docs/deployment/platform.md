@@ -108,7 +108,7 @@ GOWORK=off go test -race -mod=readonly -count=1 ./internal/apiconfig ./internal/
 
 ### Собрать и проверить пакет компонентов
 
-На Linux с Go `1.26.8` возьмите полный SHA исходной ревизии из записи сборки и откройте checkout этой ревизии. Нужны Git, Bash, GNU coreutils, tar и Python 3.11 или новее, а также доступ к тем же закреплённым зависимостям, что и при сборке контракта. Сборщик берёт файлы из Git-объекта и выдаёт Linux amd64 CLI и OCI layout для `iori-migrate`, `iori-portal`, `iori-registry-owner`, `iori-wal-owner`, `iori-vault-role-owner` и `iori-workload-readback`. Укажите ещё не существующий каталог назначения. [Сборка контракта](#1-собрать-и-проверить-контракт-локально)
+На Linux с Go `1.26.8` возьмите полный SHA исходной ревизии из записи сборки и откройте checkout этой ревизии. Нужны Git, Bash, GNU coreutils, tar и Python 3.11 или новее, а также доступ к тем же закреплённым зависимостям, что и при сборке контракта. Сборщик берёт файлы из Git-объекта и выдаёт исполняемые файлы `bin/iori` и `bin/iori-admin` для Linux amd64 и OCI layout для `iori-migrate`, `iori-portal`, `iori-registry-owner`, `iori-wal-owner`, `iori-vault-role-owner` и `iori-workload-readback`. Укажите ещё не существующий каталог назначения. [Сборка контракта](#1-собрать-и-проверить-контракт-локально)
 
 ```bash
 ./scripts/build-release-components.sh "$IORI_REVISION" "$IORI_BUNDLE"
@@ -117,15 +117,15 @@ python3 scripts/verify-release-components.py "$IORI_BUNDLE" --revision "$IORI_RE
 
 В `release.json` записаны ревизия, digest образов, SHA-256 CLI и материалов сборки. `SHA256SUMS` охватывает файлы пакета. Перед использованием пакета с внешнего носителя сверьте подписанное происхождение из доверенного канала выпуска и исходный SHA. Проверка содержимого сверяет байты с паспортом, включая OCI-граф каждого образа. Инвентарь Go-модулей помогает собрать SBOM полного кандидата.
 
-Пакеты v4 и v5 включают `contracts/kaname-installation.iam.yaml` для начальной доставки и `contracts/kaname-catalog.iam.yaml` для Plan/Apply. Пакет v5 добавляет `contracts/workload-readback.sql` для отдельной базы истории workload. Проверяющий сверяет пути и контрольные суммы с паспортом. Для ранее собранного пакета без манифестов Kaname возьмите их из точной исходной редакции и проверьте по паспорту установки. [Манифесты Kaname](../../deploy/kaname/README.md)
+Пакеты v4–v6 включают `contracts/kaname-installation.iam.yaml` для начальной доставки и `contracts/kaname-catalog.iam.yaml` для Plan/Apply. Пакеты v5–v6 включают `contracts/workload-readback.sql` для отдельной базы истории workload. Проверяющий сверяет пути и контрольные суммы с паспортом. Для ранее собранного пакета без манифестов Kaname возьмите их из точной исходной редакции и проверьте по паспорту установки. [Манифесты Kaname](../../deploy/kaname/README.md)
 
 ### Проверить подписанные материалы выпуска
 
-Для пакетов форматов v2–v5 храните отдельный каталог доказательств. Сканер собирает SPDX 2.3 для CLI и каждого образа. Доверенная среда сборки выпускает SLSA Build Provenance для каждого из этих файлов. Для OCI subject — SHA-256 байтов манифеста из пакета, для CLI — SHA-256 исполняемого файла. Используйте имя компонента из `release.json` и один subject в каждом in-toto Statement v1. [SLSA Build Provenance](https://slsa.dev/spec/v1.2/build-provenance)
+Для пакетов форматов v2–v6 храните отдельный каталог доказательств. Сканер собирает SPDX 2.3 для CLI и каждого образа. Доверенная среда сборки выпускает SLSA Build Provenance для каждого из этих файлов. Для OCI subject — SHA-256 байтов манифеста из пакета, для CLI — SHA-256 исполняемого файла. Используйте имя компонента из `release.json` и один subject в каждом in-toto Statement v1. [SLSA Build Provenance](https://slsa.dev/spec/v1.2/build-provenance)
 
 Сборщик формирует `buildDefinition` и `runDetails` по фактической CI-сборке. В `resolvedDependencies` фиксируется исходный репозиторий с `digest.gitCommit`. Для Linux/amd64 используйте Syft `v1.57.2` и Cosign `v3.1.6` с проверенными контрольными суммами. Проверяющему также нужен OpenSSL для разбора открытых ключей. В `IORI_SIGNING_CONFIG` задайте утверждённый файл сервисов подписи. Для профиля `private` создайте файл без удалённых сервисов командой `"$COSIGN" signing-config create --out "$IORI_SIGNING_CONFIG"`. [Выпуск Syft](https://github.com/anchore/syft/releases/tag/v1.57.2) · [Выпуск Cosign](https://github.com/sigstore/cosign/releases/tag/v3.1.6)
 
-Повторите команду для каждого имени компонента в `IORI_COMPONENT`. `IORI_SUBJECT_FILE` указывает на `bin/iori` или файл OCI manifest из `oci/<компонент>/blobs/sha256/` по digest из паспорта. В `IORI_STATEMENT` передайте готовый Statement для этого файла. `IORI_BUILD_SIGNER` и `IORI_RELEASE_SIGNER` — ссылки на разные ключи в доверенном контуре.
+Повторите команду для каждого имени компонента в `IORI_COMPONENT`. `IORI_SUBJECT_FILE` указывает на `bin/iori`, `bin/iori-admin` или файл OCI manifest из `oci/<компонент>/blobs/sha256/` по digest из паспорта. В `IORI_STATEMENT` передайте готовый Statement для этого файла. `IORI_BUILD_SIGNER` и `IORI_RELEASE_SIGNER` — ссылки на разные ключи в доверенном контуре.
 
 ```bash
 mkdir -p "$IORI_EVIDENCE/provenance"
