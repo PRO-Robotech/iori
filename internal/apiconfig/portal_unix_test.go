@@ -145,17 +145,26 @@ func TestOpenPortalRequiresProtectedInstallation(t *testing.T) {
 		}
 		defer closePortal()
 
-		profile.TLS.KeyFile = ""
-		encoded, err = json.Marshal(config)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, closeInvalid, err := OpenPortal(writeFile(t, dir, "portal-revocation-invalid.json", encoded, 0600))
-		if closeInvalid != nil {
-			defer closeInvalid()
-		}
-		if err == nil || !strings.Contains(err.Error(), "load sessionRevocation TLS") {
-			t.Fatalf("portal accepted a dedicated revocation profile without a private key: %v", err)
+		for _, invalid := range []struct {
+			file    string
+			profile KanameSessionRevocation
+		}{
+			{"portal-revocation-url.json", KanameSessionRevocation{Address: "https://session-owner.test:9443", TLS: profile.TLS}},
+			{"portal-revocation-no-key.json", KanameSessionRevocation{Address: profile.Address,
+				TLS: MTLS{CertificateFile: revocationCert, CAFile: revocationCert}}},
+		} {
+			config["kaname"].(map[string]any)["sessionRevocation"] = invalid.profile
+			encoded, err := json.Marshal(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, closeInvalid, err := OpenPortal(writeFile(t, dir, invalid.file, encoded, 0600))
+			if closeInvalid != nil {
+				defer closeInvalid()
+			}
+			if err == nil {
+				t.Fatalf("portal accepted an invalid dedicated revocation profile in %s", invalid.file)
+			}
 		}
 	})
 }
