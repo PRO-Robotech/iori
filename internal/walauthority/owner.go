@@ -1,0 +1,206 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package walauthority
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+)
+
+// OwnerConfig scopes the read-only verification handler to one installation and
+// one exact Iori client SPIFFE URI.
+type OwnerConfig struct {
+	InstallationID string
+	CallerURI      string
+	Timeout        time.Duration
+}
+
+type walOwner struct {
+	installationID string
+	callerURI      string
+	timeout        time.Duration
+	reader         AdmissionReader
+	observer       StreamObserver
+
+	mu         sync.Mutex
+	latest     Admission
+	generation uint64
+	usable     bool
+}
+
+// NewOwner constructs the read-only WAL verification handler. The server must
+// require and verify client certificates against the installation's trusted
+// client CA and bound HTTP header and body read times.
+func NewOwner(config OwnerConfig, reader AdmissionReader, observer StreamObserver) (http.Handler, error) {
+	if config.Timeout == 0 {
+		config.Timeout = defaultTimeout
+	}
+	if !wireID.MatchString(config.InstallationID) || !ownerhttp.ValidPeerURI(config.CallerURI) ||
+		config.Timeout < 0 || config.Timeout > maxTimeout || reader == nil || observer == nil {
+		return nil, errInvalidConfig
+	}
+	return &walOwner{
+		installationID: config.InstallationID, callerURI: config.CallerURI,
+		timeout: config.Timeout, reader: reader, observer: observer,
+	}, nil
+}
+
+func (o *walOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.URL.EscapedPath() != verifyPath || r.URL.ForceQuery || r.URL.RawQuery != "" {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !authorizedWALCaller(r.TLS, o.callerURI) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if !walJSONRequest(r.Header) {
+		http.Error(w, "unsupported media type", http.StatusUnsupportedMediaType)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), o.timeout)
+	defer cancel()
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBytes))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "invalid WAL request", http.StatusBadRequest)
+		return
+	}
+	packet, valid := decodeWALRequest(raw)
+	if !valid {
+		http.Error(w, "invalid WAL request", http.StatusBadRequest)
+		return
+	}
+	if packet.InstallationID != o.installationID {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	reply, ok := o.verify(ctx, packet)
+	if !ok {
+		http.Error(w, "WAL authority unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	body, err := json.Marshal(reply)
+	if err != nil || len(body) > maxResponseBytes || verificationExpired(ctx) {
+		http.Error(w, "WAL authority unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(body)
+}
+
+func verificationExpired(ctx context.Context) bool {
+	deadline, bounded := ctx.Deadline()
+	return ctx.Err() != nil || bounded && !time.Now().Before(deadline)
+}
+
+func authorizedWALCaller(state *tls.ConnectionState, want string) bool {
+	if state == nil || !state.HandshakeComplete || len(state.VerifiedChains) == 0 ||
+		len(state.VerifiedChains[0]) == 0 || len(state.PeerCertificates) == 0 {
+		return false
+	}
+	leaf := state.VerifiedChains[0][0]
+	return leaf != nil && leaf.Equal(state.PeerCertificates[0]) && ownerhttp.MatchesPeerURI(leaf, want)
+}
+
+func walJSONRequest(headers http.Header) bool {
+	values := headers.Values("Content-Type")
+	if len(values) != 1 || len(headers.Values("Content-Encoding")) != 0 {
+		return false
+	}
+	media, params, err := mime.ParseMediaType(values[0])
+	return err == nil && media == "application/json" &&
+		(len(params) == 0 || len(params) == 1 && strings.EqualFold(params["charset"], "utf-8"))
+}
+
+func decodeWALRequest(raw []byte) (wireRequest, bool) {
+	var packet wireRequest
+	var envelope struct {
+		Phase string `json:"phase"`
+	}
+	if !utf8.Valid(raw) || json.Unmarshal(raw, &envelope) != nil {
+		return packet, false
+	}
+	keys := []string{"version", "requestId", "installationId", "phase", "primary"}
+	switch envelope.Phase {
+	case openPhase:
+	case confirmPhase:
+		keys = append(keys, "generation", "standbyChannel", "insertLsn")
+	default:
+		return packet, false
+	}
+	if decodeObject(raw, &packet, keys...) != nil || packet.Version != wireVersion ||
+		!wireID.MatchString(packet.InstallationID) || packet.Primary.standbyName() == "" {
+		return wireRequest{}, false
+	}
+	id, err := uuid.Parse(packet.RequestID)
+	if err != nil || id.String() != packet.RequestID || id.Variant() != uuid.RFC4122 {
+		return wireRequest{}, false
+	}
+	if packet.Phase == confirmPhase && (decimalID(packet.Generation) == 0 ||
+		!wireID.MatchString(packet.StandbyChannel) || parseLSN(packet.InsertLSN) == 0) {
+		return wireRequest{}, false
+	}
+	return packet, true
+}
+
+func (o *walOwner) verify(ctx context.Context, packet wireRequest) (wireResponse, bool) {
+	admission, ok := o.readAdmission(ctx)
+	if !ok {
+		return wireResponse{}, false
+	}
+	approval := admission.approval()
+	if approval.Primary != packet.Primary || (packet.Phase == confirmPhase &&
+		(approval.Generation != packet.Generation || approval.Standby.Channel != packet.StandbyChannel)) {
+		return wireResponse{}, false
+	}
+	started := time.Now()
+	observations, err := o.observer.ObserveStreams(ctx, admission)
+	if err != nil || verificationExpired(ctx) || len(observations) != 1 ||
+		!observations[0].proves(admission, started, time.Now()) {
+		return wireResponse{}, false
+	}
+	observed := observations[0]
+	reply := wireResponse{
+		Version: packet.Version, RequestID: packet.RequestID, InstallationID: packet.InstallationID,
+		Phase: packet.Phase, Approval: approval, ObservedAt: observed.ObservedAt.UTC().Format(time.RFC3339Nano),
+	}
+	if packet.Phase == confirmPhase {
+		reply.Flush = &wireFlush{
+			Channel: observed.Channel, SystemIdentifier: observed.SystemIdentifier,
+			Timeline: observed.Timeline, FlushLSN: observed.FlushLSN, Authenticated: true,
+		}
+		if !reply.Flush.proves(approval, parseLSN(packet.InsertLSN)) {
+			return wireResponse{}, false
+		}
+	}
+	current, ok := o.readAdmission(ctx)
+	if !ok || current != admission {
+		return wireResponse{}, false
+	}
+	return reply, true
+}
