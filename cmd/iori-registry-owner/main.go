@@ -5,16 +5,14 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
-	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/PRO-Robotech/iori/internal/apiconfig"
+	"github.com/PRO-Robotech/iori/internal/apiserver"
 )
 
 func main() {
@@ -38,24 +36,5 @@ func run(ctx context.Context, path string) error {
 		return err
 	}
 	defer closeUpstream()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	done := make(chan error, 1)
-	go func() { done <- server.ListenAndServeTLS("", "") }()
-	select {
-	case err := <-done:
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
-		}
-		return errors.New("could not serve the registry owner mTLS listener")
-	case <-ctx.Done():
-		grace, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := server.Shutdown(grace); err != nil {
-			_ = server.Close()
-			return errors.New("registry owner shutdown timed out")
-		}
-		return nil
-	}
+	return apiserver.ServeOwner(ctx, server, "registry owner")
 }

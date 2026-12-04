@@ -34,3 +34,60 @@ psql "service=iori-wal-install" --set wal_observer=iori_wal_reader \
 Профиль владельца закрепляет отдельные прямые SQL-адреса, CA, имя сервера и SHA-256 конечного сертификата каждого узла. Укажите в `primary_conninfo` те же host и port, которые владелец использует для чтения primary. `channel` соответствует имени физического слота. Для WAL-клиента standby закрепите роль PostgreSQL и полные issuer DN, subject DN и уникальный серийный номер сертификата. Настройте `hostssl` с проверкой клиентского сертификата для репликации. Формат DN сверяйте с фактическим `pg_stat_ssl`. Используйте короткие DN, которые PostgreSQL отображает целиком. [Проверки адаптера](../../../internal/walauthority/postgres_observer.go)
 
 Проверка сопоставляет назначенный physical slot, живой PID отправителя, удостоверение WAL-клиента и статус приёмника. Второй поток с тем же `application_name` закрывает подтверждение. Совпадают идентификатор системы, timeline и адрес источника. Подтверждённая граница — меньший из показанных отправителем и получателем flush LSN. Обе позиции наблюдаются при включённом `fsync`. Синхронизируйте часы. Настройте heartbeat репликации ниже выбранного предела свежести наблюдения, максимум одна минута. Перед отключением `fsync` или изменением доверия закройте допуск. Перед открытием нового поколения оператор подтверждает устойчивость сохранённого WAL на утверждённой конфигурации.
+
+## Установка владельца WAL
+
+`iori-wal-owner --config /etc/iori/wal-owner.json` обслуживает закрытый mTLS endpoint. Подготовьте сертификат listener с URI из профиля `platform.wal.owner.peerUri` в Iori. `callerUri` задаёт точный URI сертификата, который Iori предъявляет владельцу. CA и ключи входа, etcd и SQL задаются раздельно. Используйте закрытые файлы или read-only проекцию Kubernetes Secret.
+
+Для кворума создайте отдельное mTLS-удостоверение с CN пользователя etcd, у которого есть право `read` на единственный точный ключ установки. Установите адрес, member ID и SHA-256 DER сертификата каждого разрешённого участника. `clusterId` и `memberId` передаются строчными шестнадцатеричными строками без префикса и ведущих нулей. Владелец использует нативный gRPC и линейризуемое чтение текущего значения по точному ключу. [Сертификатный CN и RBAC etcd](https://etcd.io/docs/v3.7/op-guide/authentication/rbac/#using-tls-common-name)
+
+Пример структуры профиля с условными значениями для сертификатов и ID
+
+```json
+{
+  "version": 1,
+  "installationId": "iori-production",
+  "callerUri": "spiffe://platform.example/iori/api",
+  "timeout": "3s",
+  "listen": {
+    "address": "0.0.0.0:8443",
+    "certificateFile": "/etc/iori/wal-owner.pem",
+    "keyFile": "/etc/iori/wal-owner.key",
+    "clientCAFile": "/etc/iori/iori-client-ca.pem"
+  },
+  "quorum": {
+    "key": "/iori-wal/iori-production/admission",
+    "clusterId": "7cd9",
+    "timeout": "1s",
+    "endpoints": [
+      {"address": "etcd-0.ops.example:2379", "memberId": "1a", "certificateSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+      {"address": "etcd-1.ops.example:2379", "memberId": "1b", "certificateSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+      {"address": "etcd-2.ops.example:2379", "memberId": "1c", "certificateSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
+    ],
+    "tls": {
+      "certificateFile": "/etc/iori/etcd-reader.pem",
+      "keyFile": "/etc/iori/etcd-reader.key",
+      "caFile": "/etc/iori/etcd-ca.pem"
+    }
+  },
+  "postgres": {
+    "maxReplyAge": "30s",
+    "peers": {
+      "pg-a": {
+        "dsnFile": "/etc/iori/pg-a.dsn",
+        "caFile": "/etc/iori/postgres-ca.pem",
+        "certificateSha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "replicationClient": {"role": "wal_a", "subjectDn": "/CN=pg-a-wal", "issuerDn": "/CN=wal-ca", "serial": "101"}
+      },
+      "pg-b": {
+        "dsnFile": "/etc/iori/pg-b.dsn",
+        "caFile": "/etc/iori/postgres-ca.pem",
+        "certificateSha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "replicationClient": {"role": "wal_b", "subjectDn": "/CN=pg-b-wal", "issuerDn": "/CN=wal-ca", "serial": "102"}
+      }
+    }
+  }
+}
+```
+
+При физическом переключении нового писателя допускает отдельный оператор. Он обновляет постоянную запись на том же ключе, сначала закрывая текущее поколение и ограждая прежний primary. Закрытая запись содержит `version`, `installationId`, `generation` и `active: false`. Для открытого поколения добавляются `primary`, `primaryPeerIdentity` и `standby` с `applicationName`, `channel`, `peerIdentity`, `remote: true`. Поля `primary` совпадают с запросом владельца. `generation` — десятичная строка. Порядок изменений наблюдается по `mod_revision` etcd. Пропажа ключа, неизвестная актуальная конфигурация и потеря кворума закрывают результат.

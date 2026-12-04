@@ -5,14 +5,8 @@ package apiconfig
 
 import (
 	"bytes"
-	"crypto/tls"
 	"errors"
-	"io"
-	"log"
-	"net"
 	"net/http"
-	"strconv"
-	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -62,16 +56,7 @@ func OpenRegistryOwner(path string) (*http.Server, func(), error) {
 	if cfg.Timeout.Value() <= 0 {
 		return nil, nil, errors.New("registry owner configuration requires a positive timeout")
 	}
-	host, port, splitErr := net.SplitHostPort(cfg.Listen.Address)
-	number, portErr := strconv.ParseUint(port, 10, 16)
-	if splitErr != nil || portErr != nil || number == 0 || strings.ContainsAny(host, " \t\r\n/?#@") {
-		return nil, nil, errors.New("registry owner requires an explicit TCP address and port")
-	}
-	cert, err := loadKeyPair(cfg.Listen.CertificateFile, cfg.Listen.KeyFile)
-	if err != nil {
-		return nil, nil, err
-	}
-	trustedCallers, err := LoadRoots(cfg.Listen.ClientCAFile)
+	server, err := ownerListener(cfg.Listen, "registry owner", cfg.Timeout.Value())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -105,15 +90,8 @@ func OpenRegistryOwner(path string) (*http.Server, func(), error) {
 		backend.Close()
 		return nil, nil, err
 	}
-	return &http.Server{
-		Addr: cfg.Listen.Address, Handler: handler,
-		TLSConfig: &tls.Config{
-			Certificates: []tls.Certificate{cert}, ClientCAs: trustedCallers, ClientAuth: tls.RequireAndVerifyClientCert,
-			MinVersion: tls.VersionTLS12,
-		},
-		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10*time.Second + cfg.Timeout.Value(),
-		IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10, ErrorLog: log.New(io.Discard, "", 0),
-	}, backend.Close, nil
+	server.Handler = handler
+	return server, backend.Close, nil
 }
 
 func (upstream registryOwnerUpstream) open(timeout time.Duration) (*registry.OCIBackend, error) {

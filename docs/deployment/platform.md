@@ -106,7 +106,7 @@ GOWORK=off go test -race -mod=readonly -count=1 ./internal/apiconfig ./internal/
 
 ### Собрать и проверить пакет компонентов
 
-На Linux с Go `1.26.8` возьмите полный SHA исходной ревизии из записи сборки и откройте checkout этой ревизии. Нужны Git, Bash, GNU coreutils, tar и Python 3.11 или новее, а также доступ к тем же закреплённым зависимостям, что и при сборке контракта. Сборщик берёт файлы из Git-объекта и выдаёт Linux amd64 CLI и OCI layout для `iori-migrate`, `iori-portal` и `iori-registry-owner`. Укажите ещё не существующий каталог назначения. [Сборка контракта](#1-собрать-и-проверить-контракт-локально)
+На Linux с Go `1.26.8` возьмите полный SHA исходной ревизии из записи сборки и откройте checkout этой ревизии. Нужны Git, Bash, GNU coreutils, tar и Python 3.11 или новее, а также доступ к тем же закреплённым зависимостям, что и при сборке контракта. Сборщик берёт файлы из Git-объекта и выдаёт Linux amd64 CLI и OCI layout для `iori-migrate`, `iori-portal`, `iori-registry-owner` и `iori-wal-owner`. Укажите ещё не существующий каталог назначения. [Сборка контракта](#1-собрать-и-проверить-контракт-локально)
 
 ```bash
 ./scripts/build-release-components.sh "$IORI_REVISION" "$IORI_BUNDLE"
@@ -117,7 +117,7 @@ python3 scripts/verify-release-components.py "$IORI_BUNDLE" --revision "$IORI_RE
 
 ### Проверить подписанные материалы выпуска
 
-Для пакета формата v2 храните отдельный каталог доказательств. Сканер собирает SPDX 2.3 для CLI и каждого образа. Доверенная среда сборки выпускает SLSA Build Provenance для каждого из этих файлов. Для OCI subject — SHA-256 байтов манифеста из пакета, для CLI — SHA-256 исполняемого файла. Используйте имя компонента из `release.json` и один subject в каждом in-toto Statement v1. [SLSA Build Provenance](https://slsa.dev/spec/v1.2/build-provenance)
+Для пакетов форматов v2 и v3 храните отдельный каталог доказательств. Сканер собирает SPDX 2.3 для CLI и каждого образа. Доверенная среда сборки выпускает SLSA Build Provenance для каждого из этих файлов. Для OCI subject — SHA-256 байтов манифеста из пакета, для CLI — SHA-256 исполняемого файла. Используйте имя компонента из `release.json` и один subject в каждом in-toto Statement v1. [SLSA Build Provenance](https://slsa.dev/spec/v1.2/build-provenance)
 
 Сборщик формирует `buildDefinition` и `runDetails` по фактической CI-сборке. В `resolvedDependencies` фиксируется исходный репозиторий с `digest.gitCommit`. Для Linux/amd64 используйте Syft `v1.57.2` и Cosign `v3.1.6` с проверенными контрольными суммами. Проверяющему также нужен OpenSSL для разбора открытых ключей. В `IORI_SIGNING_CONFIG` задайте утверждённый файл сервисов подписи. Для профиля `private` создайте файл без удалённых сервисов командой `"$COSIGN" signing-config create --out "$IORI_SIGNING_CONFIG"`. [Выпуск Syft](https://github.com/anchore/syft/releases/tag/v1.57.2) · [Выпуск Cosign](https://github.com/sigstore/cosign/releases/tag/v3.1.6)
 
@@ -137,7 +137,7 @@ python3 scripts/release-evidence.py prepare "$IORI_BUNDLE" "$IORI_EVIDENCE" \
   --revision "$IORI_REVISION" --cosign "$COSIGN" --policy "$IORI_RELEASE_POLICY"
 ```
 
-Владелец выпуска подписывает проверенный `release-evidence.json` своим отдельным ключом и сохраняет подпись в `release.sigstore.json`. Этот индекс связывает паспорт, контрольные суммы пакета, четыре SPDX-документа и четыре attestations. При развёртывании возьмите ожидаемый SHA и политику из доверенного канала. До публикации образов или использования CLI проверьте неизменяемые локальные копии. [Подпись и проверка Cosign](https://github.com/sigstore/cosign/blob/v3.1.6/doc/cosign_verify-blob.md)
+Владелец выпуска подписывает проверенный `release-evidence.json` своим отдельным ключом и сохраняет подпись в `release.sigstore.json`. Этот индекс связывает паспорт, контрольные суммы пакета и SPDX и attestations каждого компонента. При развёртывании возьмите ожидаемый SHA и политику из доверенного канала. До публикации образов или использования CLI проверьте неизменяемые локальные копии. [Подпись и проверка Cosign](https://github.com/sigstore/cosign/blob/v3.1.6/doc/cosign_verify-blob.md)
 
 ```bash
 "$COSIGN" sign-blob --yes --key "$IORI_RELEASE_SIGNER" --signing-config "$IORI_SIGNING_CONFIG" \
@@ -216,6 +216,22 @@ Job привязан к digest мигратора. Повторное приме
 | Краткое делегирование Vault · Kaname и владелец Vault | Согласуйте выпуск короткой JWT-делегации Kaname от исходного пользователя. Разведите выделенный JWT auth mount пользовательской полосы и кластерные Kubernetes auth mount. Для каждого пользовательского запроса задайте точные issuer/audience и claims, Environment, предмет, действие и физический путь/версию. Сверьте буквальные ACL и `service` token с `token_num_uses=1`, коротким `token_explicit_max_ttl` и без лишних policy. Для подтверждения записи используйте отдельное делегирование `subkeys`. | На закреплённой ревизии Kaname выпуск такой делегации пока не подтверждён. Живые D2/D5 требуют согласованного issuer и тестов чужого субъекта, пути, версии, отзыва и сроков JWT/Vault token. До их закрытия вызовы, которым нужен Vault, остаются закрыты при недоступной выдаче. Широких Vault reader/writer credentials у Iori нет. [Контракт Vault](../product/production/vault-contract.md) · [B09](../product/production/quality.md#vault-и-выдача-приложению-b01b09) |
 | Доступ OCI и внешние привязки · реестр, вычислительная площадка, владельцы маршрутов и БД | Настройте read-only `CheckManifest` для точного Environment и поддерживаемых платформ. Начальный профиль — `linux/amd64` до назначения контроллера. Реестр подтверждает digest manifest или нужные дочерние manifest index. Установите отдельный runtime-допуск для pull. Включите авторитетные проверки версии, ключа и области привязок `secret`, `config`, `database` и маршрутов. | На одном артефакте независимо доказаны предварительная проверка и реальный pull. Авторитетно отсутствующая версия или ключ дают предметный отказ. Недоступная обязательная проверка даёт временный отказ. [D4/D5](../product/production/integration-contracts.md) |
 | PostgreSQL, WAL и архив · SRE / владелец базы | Настройте авторитетный primary, `fsync`, `full_page_writes`, `synchronous_commit=on` и ровно назначенный синхронный поток в другой регион. Обеспечьте операционный кворум допуска primary, отслеживание номера конфигурации, `system identifier` и timeline, проверку `flush_lsn` для аутентифицированного потока и независимое ограждение прежнего писателя. Подготовьте неизменяемые резервные копии, архив WAL, восстановление ключей и отдельное восстановление Vault. | На той же физической сессии фиксируется граница WAL после снимка или `COMMIT`. Нужный удалённый standby подтвердил её, конфигурация primary действительна. При неизвестной линии WAL, отставшей копии или невозможности оградить прежнего писателя защищённый успех закрыт. Пройдены O01/O02 и B08. Целевой RPO 0 для подтверждённых результатов при потере одного узла, зоны или региона проверяется на выбранной схеме. [HA и восстановление](../product/production/implementation.md#3-доступность-резервирование-и-возврат-записи) |
+
+### Владелец допуска WAL
+
+Сначала подготовьте считываемый ключ допуска в etcd, узкие SQL-проекции и сертификаты PostgreSQL. Образ `iori-wal-owner` входит в пакет v3. Оператор передаёт целевой OCI repository в `IORI_WAL_OWNER_REPOSITORY` и сохраняет digest при публикации. Защищённый Secret `iori-wal-owner-material` содержит `wal-owner.json`, CA, ключи и файлы DSN. В профиле задайте адрес `0.0.0.0:8443` и абсолютные пути под `/var/run/iori/wal-owner`. Сертификат listener покрывает DNS-имя Service и закреплённый URI. [Профиль владельца, SQL и etcd](../product/production/postgresql-authority.md#установка-владельца-wal)
+
+```bash
+skopeo copy --preserve-digests \
+  "oci:$IORI_BUNDLE/oci/iori-wal-owner:iori-wal-owner" \
+  "docker://$IORI_WAL_OWNER_REPOSITORY:$IORI_REVISION"
+python3 scripts/render-release-components.py wal-owner --release "$IORI_BUNDLE/release.json" \
+  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_WAL_OWNER_REPOSITORY" > wal-owner-k8s.json
+kubectl apply -f wal-owner-k8s.json
+kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-wal-owner --timeout=2m
+```
+
+В `platform.wal.owner` задайте origin внутреннего Service, закреплённый URI и отдельный клиентский профиль Iori. После запуска проверьте подтверждение защищённой операции с её WAL-границей. Готовность Pod подтверждает запуск listener. Операционная приёмка проверяет доступ к кворуму и обеим сторонам физической репликации.
 
 ### Владелец метаданных OCI
 

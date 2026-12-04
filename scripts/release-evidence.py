@@ -24,7 +24,8 @@ STATEMENT_TYPE = "https://in-toto.io/Statement/v1"
 PROVENANCE_TYPE = "https://slsa.dev/provenance/v1"
 DSSE_TYPE = "application/vnd.in-toto+json"
 BUNDLE_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
-COMPONENTS = ("iori", "iori-migrate", "iori-portal", "iori-registry-owner")
+V2_COMPONENTS = {"iori", "iori-migrate", "iori-portal", "iori-registry-owner"}
+COMPONENTS = {2: V2_COMPONENTS, 3: V2_COMPONENTS | {"iori-wal-owner"}}
 POLICY_FIELDS = {
     "version", "sourceUri", "builderId", "buildType", "externalParameters",
     "buildKeyFile", "releaseKeyFile", "signatureLog",
@@ -167,15 +168,20 @@ def prepare_index(args, policy, build_key, cosign_flags, stage):
                    "component bundle verification failed")
     release_raw = read_regular(args.bundle / "release.json", 1 << 20)
     release = decode(release_raw)
-    require(release["version"] == 2 and set(release["components"]) == set(COMPONENTS),
-            "signed evidence requires the version 2 component inventory")
+    version = release["version"]
+    components = release["components"]
+    require(type(version) is int and version in COMPONENTS and isinstance(components, dict)
+            and set(components) == COMPONENTS[version], "signed evidence requires the version 2 or 3 component inventory")
+    for directory, suffix in (("sbom", ".spdx.json"), ("provenance", ".sigstore.json")):
+        expected = {name + suffix for name in components}
+        actual = {path.name for path in (args.evidence / directory).glob("*" + suffix)}
+        require(actual == expected, f"unexpected {directory} inventory")
     checksums = read_regular(args.bundle / "SHA256SUMS", 1 << 20)
     index = {
         "version": 1, "sourceRevision": args.revision, "releaseSha256": hashlib.sha256(release_raw).hexdigest(),
         "checksumsSha256": hashlib.sha256(checksums).hexdigest(), "components": {},
     }
-    for name in COMPONENTS:
-        component = release["components"][name]
+    for name, component in sorted(components.items()):
         subject = component["sha256"] if name == "iori" else component["digest"].removeprefix("sha256:")
         raw_sbom = read_regular(args.evidence / "sbom" / (name + ".spdx.json"), 8 << 20)
         raw_bundle = read_regular(args.evidence / "provenance" / (name + ".sigstore.json"), 2 << 20)

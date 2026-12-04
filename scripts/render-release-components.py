@@ -16,10 +16,16 @@ DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 DNS_SUBDOMAIN = rf"{DNS_LABEL}(?:\.{DNS_LABEL})*"
 REPOSITORY_PATH = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
 PLATFORM = {"os": "linux", "architecture": "amd64"}
+RELEASE_IMAGES = {
+    1: {"iori-portal", "iori-migrate"},
+    2: {"iori-portal", "iori-migrate", "iori-registry-owner"},
+    3: {"iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner"},
+}
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"
 MIGRATION_MOUNT = "/var/run/iori/migrate"
 REGISTRY_OWNER_MOUNT = "/var/run/iori/registry-owner"
+WAL_OWNER_MOUNT = "/var/run/iori/wal-owner"
 
 
 def checked_name(value, pattern, maximum, description):
@@ -72,18 +78,29 @@ def image_repository(value):
 
 
 def release_image(path, component):
-    release = json.loads(path.read_text(encoding="utf-8"))
-    if (type(release["version"]) is not int or release["version"] not in (1, 2)
+    def unique_object(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate JSON member")
+        return result
+
+    release = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+    version = release["version"]
+    if (type(version) is not int or version not in RELEASE_IMAGES
             or release["artifact"] != "iori-release-components" or release["platform"] != PLATFORM):
         raise ValueError("unsupported component release metadata")
-    if component == "iori-registry-owner" and release["version"] != 2:
-        raise ValueError("registry owner requires component release metadata version 2")
+    images = RELEASE_IMAGES[version]
+    components = release["components"]
+    if not isinstance(components, dict) or set(components) != {"iori", *images}:
+        raise ValueError("unexpected release components")
+    if component not in images:
+        raise ValueError(f"{component} is absent from component release metadata version {version}")
 
     revision = release["sourceRevision"]
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("expected a complete lowercase Git commit ID")
 
-    digest = release["components"][component]["digest"]
+    digest = components[component]["digest"]
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         raise ValueError(f"invalid image digest for {component}")
     return revision, digest
@@ -203,11 +220,15 @@ def main():
     registry_parser = subparsers.add_parser("registry-owner", help="render the private OCI metadata owner")
     registry_parser.add_argument("--name", type=service_name, default="iori-registry-owner")
     registry_parser.set_defaults(service_type="ClusterIP", mount=REGISTRY_OWNER_MOUNT, config_file="oci-owner.json")
+    wal_parser = subparsers.add_parser("wal-owner", help="render the private WAL admission owner")
+    wal_parser.add_argument("--name", type=service_name, default="iori-wal-owner")
+    wal_parser.set_defaults(service_type="ClusterIP", mount=WAL_OWNER_MOUNT, config_file="wal-owner.json")
     migrate_parser = subparsers.add_parser("migrate", help="render the database migration Job")
     migrate_parser.add_argument("--attempt", type=attempt_name, help="name a separate Job for this migration attempt")
     for subparser, component, render in (
         (portal_parser, "iori-portal", https_service),
         (registry_parser, "iori-registry-owner", https_service),
+        (wal_parser, "iori-wal-owner", https_service),
         (migrate_parser, "iori-migrate", migrate),
     ):
         subparser.add_argument("--release", type=Path, required=True)

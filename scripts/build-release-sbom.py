@@ -198,7 +198,7 @@ def build(bundle, revision, syft, output):
         subprocess.run([sys.executable, "-I", verifier, snapshot, "--revision", revision],
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
         release = read_json(snapshot / "release.json")
-        require(release["version"] == 2, "SBOM generation requires release component bundle v2")
+        require(release["version"] in (2, 3), "SBOM generation requires release component bundle v2 or v3")
         scanner, config, environment = install_scanner(syft, stage)
         components = release["components"]
         timestamp = bundle_timestamp(snapshot, components)

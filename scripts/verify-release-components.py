@@ -22,6 +22,7 @@ PLATFORM = {"os": "linux", "architecture": "amd64"}
 IMAGES = {
     1: ("iori-portal", "iori-migrate"),
     2: ("iori-portal", "iori-migrate", "iori-registry-owner"),
+    3: ("iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner"),
 }
 MIGRATION = r"([0-9]{14})_[a-z0-9_]+\.sql"
 
@@ -37,7 +38,12 @@ def sha256(path):
 
 
 def read_json(path):
-    return json.loads(path.read_bytes())
+    def unique_object(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs), f"duplicate JSON member: {path.name}")
+        return result
+
+    return json.loads(path.read_bytes(), object_pairs_hook=unique_object)
 
 
 def verify_checksums(root):
@@ -136,7 +142,11 @@ def verify(root, revision):
             release["platform"] == PLATFORM, "release metadata does not match requested component profile")
     components = release["components"]
     images = IMAGES[release["version"]]
-    require(set(components) == {"iori", *images}, "unexpected release components")
+    require(isinstance(components, dict) and set(components) == {"iori", *images}, "unexpected release components")
+    require({path.name for path in (root / "oci").iterdir()} == set(images), "unexpected OCI layout inventory")
+    build_info_files = {path.name for path in (root / "evidence").glob("*.go-version-m.txt")}
+    require(build_info_files == {f"{name}.go-version-m.txt" for name in components},
+            "unexpected Go build information inventory")
     verify_evidence(components["iori"], "bin/iori", checksums)
     require(stat.S_IMODE((root / "bin/iori").stat().st_mode) == 0o755, "invalid CLI mode")
     for name, component in components.items():
