@@ -1,0 +1,178 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package effectreadback
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/gowebpki/jcs"
+
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/store"
+)
+
+const placementPath = "/v1/resolve-read-targets"
+
+// PlacementClient resolves exact status selectors through the installed owner.
+type PlacementClient struct {
+	installation string
+	owner        *ownerhttp.Client
+}
+
+var _ TargetResolver = (*PlacementClient)(nil)
+
+type placementRequest struct {
+	Version   int               `json:"version"`
+	RequestID string            `json:"requestId"`
+	Scope     wireScope         `json:"scope"`
+	Items     []json.RawMessage `json:"items"`
+}
+
+type placementItem struct {
+	ItemID         string `json:"itemId"`
+	Kind           string `json:"kind"`
+	Selector       any    `json:"selector"`
+	SelectorDigest string `json:"selectorDigest,omitempty"`
+}
+
+type placementResponse struct {
+	Version   int                  `json:"version"`
+	RequestID string               `json:"requestId"`
+	Scope     wireScope            `json:"scope"`
+	Results   []placementSelection `json:"results"`
+}
+
+type placementSelection struct {
+	ItemID         string            `json:"itemId"`
+	SelectorDigest string            `json:"selectorDigest"`
+	Target         store.FenceTarget `json:"target"`
+}
+
+type expectedPlacement struct {
+	index  int
+	class  string
+	digest string
+}
+
+// NewPlacement pins the resolver endpoint and its request limits.
+func NewPlacement(installation string, config ownerhttp.Config) (*PlacementClient, error) {
+	if config.Timeout == 0 {
+		config.Timeout = 2 * time.Second
+	}
+	if !wireIDPattern.MatchString(installation) || config.Timeout < 0 || config.Timeout > 3*time.Second {
+		return nil, errors.New("invalid effect placement configuration")
+	}
+	config.Path = placementPath
+	config.RequestLimit, config.ResponseLimit = maxOwnerBodyBytes, maxOwnerBodyBytes
+	owner, err := ownerhttp.New(config)
+	if err != nil {
+		return nil, err
+	}
+	return &PlacementClient{installation: installation, owner: owner}, nil
+}
+
+func (c *PlacementClient) ResolveReadTargets(ctx context.Context, request statusevidence.ReadRequest) ([]TargetSelection, error) {
+	if c == nil || c.owner == nil || ctx.Err() != nil {
+		return nil, errUnresolvedTarget
+	}
+	scope, err := newWireScope(c.installation, request.Scope)
+	if err != nil || len(request.Items) > maxBatchItems {
+		return nil, errMalformedEvidence
+	}
+	targets, digest, ok := store.CanonicalFenceTargets(request.ProtectedTargets)
+	if !ok || digest != scope.ProtectedTargetsDigest {
+		return nil, errUnresolvedTarget
+	}
+	if len(request.Items) == 0 {
+		return []TargetSelection{}, nil
+	}
+
+	requestID, err := uuid.NewRandom()
+	if err != nil {
+		return nil, errUnresolvedTarget
+	}
+	packet := placementRequest{
+		Version: 1, RequestID: requestID.String(), Scope: scope,
+		Items: make([]json.RawMessage, 0, len(request.Items)),
+	}
+	envelope, err := json.Marshal(packet)
+	if err != nil {
+		return nil, errMalformedEvidence
+	}
+	remaining := maxOwnerBodyBytes - len(envelope)
+	expected := make(map[string]expectedPlacement, len(request.Items))
+	for i, item := range request.Items {
+		if ctx.Err() != nil {
+			return nil, errUnresolvedTarget
+		}
+		if _, duplicate := expected[item.ID]; duplicate {
+			return nil, errMalformedEvidence
+		}
+		selector, err := selectorFor(item, request.Scope.SpecRevision)
+		if err != nil {
+			return nil, err
+		}
+		raw, digest, err := marshalPlacementItem(selector)
+		if err != nil || len(raw)+1 > remaining {
+			return nil, errMalformedEvidence
+		}
+		remaining -= len(raw) + 1
+		expected[item.ID] = expectedPlacement{index: i, class: targetClass(selector.Kind), digest: digest}
+		packet.Items = append(packet.Items, raw)
+	}
+	payload, err := json.Marshal(packet)
+	if err != nil {
+		return nil, errMalformedEvidence
+	}
+	raw, err := c.owner.Post(ctx, payload)
+	if err != nil {
+		return nil, errUnresolvedTarget
+	}
+
+	var reply placementResponse
+	if decodeObject(raw, &reply) != nil || reply.Version != packet.Version || reply.RequestID != packet.RequestID ||
+		reply.Scope != packet.Scope || len(reply.Results) != len(expected) {
+		return nil, errUnresolvedTarget
+	}
+	selections := make([]TargetSelection, len(expected))
+	for _, row := range reply.Results {
+		item, known := expected[row.ItemID]
+		if !known || row.SelectorDigest != item.digest || row.Target.Kind != item.class {
+			return nil, errUnresolvedTarget
+		}
+		if _, found := slices.BinarySearchFunc(targets, row.Target, store.CompareFenceTargets); !found {
+			return nil, errUnresolvedTarget
+		}
+		selections[item.index] = TargetSelection{ItemID: row.ItemID, Target: row.Target}
+		delete(expected, row.ItemID)
+	}
+	if ctx.Err() != nil {
+		return nil, errUnresolvedTarget
+	}
+	return selections, nil
+}
+
+func marshalPlacementItem(selector wireItem) ([]byte, string, error) {
+	item := placementItem{ItemID: selector.ItemID, Kind: selector.Kind, Selector: selector.Selector}
+	raw, err := json.Marshal(item)
+	if err != nil {
+		return nil, "", err
+	}
+	canonical, err := jcs.Transform(raw)
+	if err != nil {
+		return nil, "", err
+	}
+	digest := sha256.Sum256(canonical)
+	item.SelectorDigest = "sha256:" + hex.EncodeToString(digest[:])
+	result, err := json.Marshal(item)
+	return result, item.SelectorDigest, err
+}

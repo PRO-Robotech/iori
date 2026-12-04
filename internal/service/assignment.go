@@ -122,25 +122,39 @@ func (s *Service) AssignController(ctx context.Context, request *ioriv1.AssignCo
 		OwnerAccountID: caller.ownerAccount(address.AccountID), RPC: store.AssignControllerRPC,
 		RequestHash: fingerprint[:], RuleVersion: assignmentRuleVersion,
 	}
-	existing, err := s.findAssignmentReceipt(ctx, intent)
+	existing, outcomeErr := s.findAssignmentReceipt(ctx, intent)
+	var mutation store.AssignmentRequest
+	if outcomeErr == nil && existing == nil {
+		mutation, outcomeErr = s.prepareAssignment(ctx, intent, caller.requestID, subject, expected)
+		if outcomeErr != nil {
+			// A concurrent request may have committed after the first read.
+			receipt, lookupErr := s.findAssignmentReceipt(ctx, intent)
+			if receipt != nil || lookupErr != nil {
+				existing, outcomeErr = receipt, lookupErr
+			}
+		}
+	}
+
+	// Check the original credential after the planner, receipt lookup and
+	// registration. A conflict or a replay also discloses assignment state.
+	if ctx.Err() != nil {
+		return nil, apierror.Dependency()
+	}
+	currentAddress, err := s.confirmedReadEnvironment(ctx, address.EnvironmentID)
 	if err != nil {
 		return nil, err
+	}
+	if currentAddress != address {
+		return nil, apierror.NotFound()
+	}
+	if err := s.checkAccess(ctx, caller, "iori_environment:"+address.EnvironmentID, assignController, readEnvironment); err != nil {
+		return nil, err
+	}
+	if outcomeErr != nil {
+		return nil, outcomeErr
 	}
 	if existing != nil {
 		return operationMessage(existing)
-	}
-
-	mutation, err := s.prepareAssignment(ctx, intent, caller.requestID, subject, expected)
-	if err != nil {
-		// A concurrent identical request may have committed after the first read.
-		existing, lookupErr := s.findAssignmentReceipt(ctx, intent)
-		if lookupErr != nil {
-			return nil, lookupErr
-		}
-		if existing != nil {
-			return operationMessage(existing)
-		}
-		return nil, err
 	}
 	receipt, err := s.assignments.repo.RequestAssignment(ctx, mutation)
 	if err != nil {

@@ -4,6 +4,7 @@
 package apiconfig
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
@@ -20,6 +21,7 @@ type PlatformConfig struct {
 	Evidence   EvidenceConfig  `json:"evidence"`
 	References ReferenceConfig `json:"references"`
 	Vault      VaultConfig     `json:"vault"`
+	Placement  PlacementConfig `json:"placement"`
 }
 
 type ReadOwner struct {
@@ -103,6 +105,11 @@ type EvidenceConfig struct {
 	ParallelOwners int                  `json:"parallelOwners"`
 }
 
+type PlacementConfig struct {
+	Owner   ReadOwner `json:"owner"`
+	Timeout Duration  `json:"timeout"`
+}
+
 type EvidenceTarget struct {
 	Kind     string `json:"kind"`
 	TargetID string `json:"targetId"`
@@ -157,10 +164,26 @@ func (c Config) LoadRegistry() (*registry.Client, error) {
 	return registry.New(config)
 }
 
-// LoadStatusEvidence pins the directory of effect owners. The resolver must
-// obtain exact selector ownership from the installation's placement authority.
-func (c Config) LoadStatusEvidence(resolver effectreadback.TargetResolver) (*effectreadback.Client, error) {
+// LoadStatusEvidence pins independent placement and effect read-back owners.
+func (c Config) LoadStatusEvidence() (*effectreadback.Client, error) {
 	e := c.Platform.Evidence
+	p := c.Platform.Placement
+	for _, owner := range e.Owners {
+		if owner.PeerURI == p.Owner.PeerURI {
+			return nil, errors.New("placement and effect read-back require distinct owner identities")
+		}
+	}
+	placementTLS, err := p.Owner.TLS.Load()
+	if err != nil {
+		return nil, fmt.Errorf("load placement owner TLS: %w", err)
+	}
+	resolver, err := effectreadback.NewPlacement(c.InstallationID, ownerhttp.Config{
+		Origin: p.Owner.Origin, PeerURI: p.Owner.PeerURI, Timeout: p.Timeout.Value(),
+		ClientCertificate: placementTLS.Certificates[0], RootCAs: placementTLS.RootCAs,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("configure placement owner: %w", err)
+	}
 	config := effectreadback.Config{
 		InstallationID: c.InstallationID, Timeout: e.Timeout.Value(), ParallelOwners: e.ParallelOwners,
 		Owners:  make([]effectreadback.OwnerConfig, 0, len(e.Owners)),

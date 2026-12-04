@@ -8,19 +8,17 @@ import (
 	"fmt"
 
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
-	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/service"
 )
 
-// InstalledAuthorities are the clients supplied by owners beyond the WAL,
-// registry and effect-reader directory in the server configuration.
+// InstalledAuthorities are the externally supplied registration, assignment
+// planning and Vault grant authorities.
 type InstalledAuthorities struct {
 	Registration      service.Registration
 	Reservations      service.ReservationAuthority
 	RegistrationFacts service.RegistrationReader
 	VaultRegistration service.VaultRegistrationReader
 	Assignments       service.AssignmentPlanAuthority
-	Placement         effectreadback.TargetResolver
 	Vault             apiruntime.VaultAuthorities
 }
 
@@ -39,7 +37,7 @@ func OpenRuntime(ctx context.Context, path string, owners InstalledAuthorities) 
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure WAL authority: %w", err)
 	}
-	evidence, err := config.LoadStatusEvidence(owners.Placement)
+	evidence, err := config.LoadStatusEvidence()
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure effect evidence: %w", err)
 	}

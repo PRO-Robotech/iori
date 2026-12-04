@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -25,10 +26,12 @@ import (
 	"time"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/gowebpki/jcs"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
@@ -44,6 +47,8 @@ type d6Placement struct {
 	observed  time.Time
 }
 
+const d6WireTime = "2006-01-02T15:04:05.000000000Z"
+
 const (
 	d6Confirmed int32 = iota
 	d6WrongScope
@@ -51,23 +56,33 @@ const (
 	d6Missing
 )
 
-type d6Resolver struct {
-	placement atomic.Pointer[d6Placement]
-	calls     atomic.Int64
+const (
+	d6PlacementConfirmed int32 = iota
+	d6PlacementWrongScope
+	d6PlacementWrongSelector
+)
+
+type d6ReadItem struct {
+	ItemID   string `json:"itemId"`
+	Kind     string `json:"kind"`
+	Selector struct {
+		ComponentID string   `json:"componentId"`
+		InstanceIDs []string `json:"instanceIds"`
+		ObservedAt  string   `json:"observedAt"`
+	} `json:"selector"`
 }
 
-func (r *d6Resolver) ResolveReadTargets(_ context.Context, req statusevidence.ReadRequest) ([]effectreadback.TargetSelection, error) {
-	r.calls.Add(1)
-	p := r.placement.Load()
-	if p == nil || req.Scope != p.scope || !slices.Equal(req.ProtectedTargets, []store.FenceTarget{p.target}) || len(req.Items) != 1 {
-		return nil, errors.New("unexpected readback scope")
+func (p *d6Placement) matches(scope map[string]any, item d6ReadItem) bool {
+	if p == nil {
+		return false
 	}
-	item := req.Items[0]
-	if item.Kind != statusevidence.KindInstances || item.ComponentID != p.component ||
-		!slices.Equal(item.InstanceIDs, []string{p.instance}) || !item.ObservedAt.Equal(p.observed) {
-		return nil, errors.New("unexpected workload selector")
-	}
-	return []effectreadback.TargetSelection{{ItemID: item.ID, Target: p.target}}, nil
+	address, _ := scope["address"].(map[string]any)
+	return item.ItemID != "" && item.Kind == statusevidence.KindInstances && item.Selector.ComponentID == p.component &&
+		slices.Equal(item.Selector.InstanceIDs, []string{p.instance}) && item.Selector.ObservedAt == p.observed.Format(d6WireTime) &&
+		scope["installationId"] == fenceAudience && scope["assignmentGeneration"] == strconv.FormatInt(p.scope.AssignmentGeneration, 10) &&
+		scope["specRevision"] == strconv.FormatInt(p.scope.SpecRevision, 10) && scope["protectedTargetsDigest"] == p.scope.ProtectedTargetsDigest &&
+		address["accountId"] == p.scope.Address.AccountID && address["projectId"] == p.scope.Address.ProjectID &&
+		address["applicationId"] == p.scope.Address.ApplicationID && address["environmentId"] == p.scope.Address.EnvironmentID
 }
 
 func TestD6OwnerReadBack(t *testing.T) {
@@ -106,14 +121,33 @@ func TestD6OwnerReadBack(t *testing.T) {
 		VALUES ($1,$2,$3,$4,'staging',true)`, fixtureAccount, fixtureProject, fixtureApplication, fixtureEnvironment)
 
 	targetBinding := store.FenceTarget{Kind: "workloads", TargetID: "fixture-owner-a"}
-	resolver := new(d6Resolver)
-	var snapshot atomic.Pointer[statusOwnerSnapshot]
-	var responseMode atomic.Int32
-	var calls atomic.Int64
-	owner, ownerConfig := d6ReadbackOwner(t, func(w http.ResponseWriter, req *http.Request) {
-		calls.Add(1)
-		serveD6Workload(w, req, resolver.placement.Load(), snapshot.Load(), responseMode.Load())
+	var expectedPlacement atomic.Pointer[d6Placement]
+	var placementMode atomic.Int32
+	var placementCalls atomic.Int64
+	const placementPeer = "spiffe://fixture.iori/owners/placement"
+	placementServer, placementRoots, placementCert := serveD6MTLSOwner(t, placementPeer, "spiffe://fixture.iori/services/iori-placement",
+		func(w http.ResponseWriter, req *http.Request) {
+			placementCalls.Add(1)
+			serveD6Placement(t, w, req, expectedPlacement.Load(), placementMode.Load())
+		})
+	resolver, err := effectreadback.NewPlacement(fenceAudience, ownerhttp.Config{
+		Origin: placementServer.URL, PeerURI: placementPeer, RootCAs: placementRoots, ClientCertificate: placementCert, Timeout: time.Second,
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapshot atomic.Pointer[statusOwnerSnapshot]
+	var ownerMode atomic.Int32
+	var ownerCalls atomic.Int64
+	const ownerPeer = "spiffe://fixture.iori/owners/workloads"
+	owner, ownerRoots, ownerCert := serveD6MTLSOwner(t, ownerPeer, "spiffe://fixture.iori/services/iori-readback",
+		func(w http.ResponseWriter, req *http.Request) {
+			ownerCalls.Add(1)
+			serveD6Workload(w, req, expectedPlacement.Load(), snapshot.Load(), ownerMode.Load())
+		})
+	ownerConfig := effectreadback.OwnerConfig{
+		ID: "workload-owner", Origin: owner.URL, PeerURI: ownerPeer, RootCAs: ownerRoots, ClientCertificate: ownerCert,
+	}
 	authority, err := effectreadback.New(effectreadback.Config{
 		InstallationID: fenceAudience, Owners: []effectreadback.OwnerConfig{ownerConfig},
 		Targets: []effectreadback.TargetBinding{{Target: targetBinding, OwnerID: ownerConfig.ID}},
@@ -163,7 +197,7 @@ func TestD6OwnerReadBack(t *testing.T) {
 	observed := time.Now().UTC().Truncate(time.Millisecond)
 	facts, report := statusSnapshot(t, target, 1, observed)
 	report.Components[0].Route = nil
-	resolver.placement.Store(&d6Placement{scope: facts.scope, target: targetBinding,
+	expectedPlacement.Store(&d6Placement{scope: facts.scope, target: targetBinding,
 		component: report.Components[0].GetComponentId(), instance: facts.instance.InstanceID, observed: observed})
 	snapshot.Store(facts)
 
@@ -192,22 +226,27 @@ func TestD6OwnerReadBack(t *testing.T) {
 		}
 	}
 	for _, negative := range []struct {
-		name   string
-		mode   int32
-		code   codes.Code
-		reason string
+		name           string
+		placementMode  int32
+		ownerMode      int32
+		code           codes.Code
+		reason         string
+		wantOwnerCalls int64
 	}{
-		{"wrong echoed scope", d6WrongScope, codes.Unavailable, "DEPENDENCY_UNAVAILABLE"},
-		{"owner measured before reported time", d6OldMeasurement, codes.InvalidArgument, "EVIDENCE_INVALID"},
-		{"owner reports missing or mismatch", d6Missing, codes.InvalidArgument, "EVIDENCE_INVALID"},
+		{"placement echoes a different scope", d6PlacementWrongScope, d6Confirmed, codes.Unavailable, "DEPENDENCY_UNAVAILABLE", 0},
+		{"placement echoes a different selector digest", d6PlacementWrongSelector, d6Confirmed, codes.Unavailable, "DEPENDENCY_UNAVAILABLE", 0},
+		{"wrong echoed scope", d6PlacementConfirmed, d6WrongScope, codes.Unavailable, "DEPENDENCY_UNAVAILABLE", 1},
+		{"owner measured before reported time", d6PlacementConfirmed, d6OldMeasurement, codes.InvalidArgument, "EVIDENCE_INVALID", 1},
+		{"owner reports missing or mismatch", d6PlacementConfirmed, d6Missing, codes.InvalidArgument, "EVIDENCE_INVALID", 1},
 	} {
 		t.Run(negative.name, func(t *testing.T) {
-			responseMode.Store(negative.mode)
-			before := calls.Load()
+			placementMode.Store(negative.placementMode)
+			ownerMode.Store(negative.ownerMode)
+			beforePlacement, beforeOwner := placementCalls.Load(), ownerCalls.Load()
 			_, err := submit()
 			checkBarrierFailure(t, err, negative.code, negative.reason)
-			if calls.Load() != before+1 {
-				t.Fatal("rejected report did not execute exactly one owner read")
+			if placements, reads := placementCalls.Load()-beforePlacement, ownerCalls.Load()-beforeOwner; placements != 1 || reads != negative.wantOwnerCalls {
+				t.Fatalf("rejected report called placement %d times and owner %d times, want 1/%d", placements, reads, negative.wantOwnerCalls)
 			}
 			assertStored(0)
 			view := assertStatus("waiting_first_report", "wait")
@@ -216,7 +255,9 @@ func TestD6OwnerReadBack(t *testing.T) {
 			}
 		})
 	}
-	responseMode.Store(d6Confirmed)
+	placementMode.Store(d6PlacementConfirmed)
+	ownerMode.Store(d6Confirmed)
+	beforePlacement, beforeOwner := placementCalls.Load(), ownerCalls.Load()
 	accepted, err := submit()
 	receipt := new(ioriv1.StatusReceipt)
 	if err != nil || !accepted.GetDone() || accepted.GetResponse().UnmarshalTo(receipt) != nil ||
@@ -228,51 +269,88 @@ func TestD6OwnerReadBack(t *testing.T) {
 	if ready.GetLastVerified().GetReportOperationId() != accepted.GetId() || ready.GetLastObservation() == nil {
 		t.Fatalf("ready projection missing accepted observation: %v", ready)
 	}
-	if calls.Load() != 4 || resolver.calls.Load() != 4 {
-		t.Fatalf("owner and resolver calls = %d/%d, want 4/4", calls.Load(), resolver.calls.Load())
+	if placementCalls.Load() != beforePlacement+1 || ownerCalls.Load() != beforeOwner+1 {
+		t.Fatal("accepted report did not call placement and owner once each")
 	}
 	owner.Close()
+	placementServer.Close()
 	replayed, err := submit()
-	if err != nil || !proto.Equal(accepted, replayed) || resolver.calls.Load() != 4 {
-		t.Fatalf("offline replay = %v (%v), resolver calls = %d", replayed, err, resolver.calls.Load())
+	if err != nil || !proto.Equal(accepted, replayed) || placementCalls.Load() != beforePlacement+1 || ownerCalls.Load() != beforeOwner+1 {
+		t.Fatalf("offline replay = %v (%v), placement calls = %d, owner calls = %d", replayed, err, placementCalls.Load(), ownerCalls.Load())
 	}
 	assertStored(1)
 	assertStatus("ready", "ready")
 }
 
-func serveD6Workload(w http.ResponseWriter, req *http.Request, placement *d6Placement, facts *statusOwnerSnapshot, mode int32) {
-	const wireTime = "2006-01-02T15:04:05.000000000Z"
+func serveD6Placement(t *testing.T, w http.ResponseWriter, req *http.Request, placement *d6Placement, mode int32) {
 	var packet struct {
 		Version   int            `json:"version"`
 		RequestID string         `json:"requestId"`
 		Scope     map[string]any `json:"scope"`
 		Items     []struct {
-			ItemID   string            `json:"itemId"`
-			Target   store.FenceTarget `json:"target"`
-			Kind     string            `json:"kind"`
-			Selector struct {
-				ComponentID string   `json:"componentId"`
-				InstanceIDs []string `json:"instanceIds"`
-				ObservedAt  string   `json:"observedAt"`
-			} `json:"selector"`
+			d6ReadItem
+			SelectorDigest string `json:"selectorDigest"`
 		} `json:"items"`
 	}
-	if placement == nil || facts == nil || req.Method != http.MethodPost || req.URL.Path != "/v1/readback" ||
+	invalid := func(message string) {
+		t.Error(message)
+		http.Error(w, message, http.StatusBadRequest)
+	}
+	decoder := json.NewDecoder(req.Body)
+	decoder.DisallowUnknownFields()
+	if req.Method != http.MethodPost || req.URL.Path != "/v1/resolve-read-targets" || req.URL.RawQuery != "" ||
+		req.Header.Get("Authorization") != "" || req.Header.Get("Cache-Control") != "no-store" || decoder.Decode(&packet) != nil ||
+		packet.Version != 1 || packet.RequestID == "" || len(packet.Items) != 1 {
+		invalid("unexpected placement request")
+		return
+	}
+	item := packet.Items[0]
+	if !placement.matches(packet.Scope, item.d6ReadItem) {
+		invalid("unexpected placement scope or selector")
+		return
+	}
+	selector, err := json.Marshal(item.d6ReadItem)
+	if err != nil {
+		invalid("could not encode placement selector")
+		return
+	}
+	canonical, err := jcs.Transform(selector)
+	digest := fmt.Sprintf("sha256:%x", sha256.Sum256(canonical))
+	if err != nil || item.SelectorDigest != digest {
+		invalid("unexpected placement selector digest")
+		return
+	}
+	switch mode {
+	case d6PlacementWrongScope:
+		packet.Scope["assignmentGeneration"] = strconv.FormatInt(placement.scope.AssignmentGeneration+1, 10)
+	case d6PlacementWrongSelector:
+		digest = fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("different selector")))
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"version": packet.Version, "requestId": packet.RequestID, "scope": packet.Scope,
+		"results": []map[string]any{{"itemId": item.ItemID, "selectorDigest": digest, "target": placement.target}},
+	})
+}
+
+func serveD6Workload(w http.ResponseWriter, req *http.Request, placement *d6Placement, facts *statusOwnerSnapshot, mode int32) {
+	var packet struct {
+		Version   int            `json:"version"`
+		RequestID string         `json:"requestId"`
+		Scope     map[string]any `json:"scope"`
+		Items     []struct {
+			d6ReadItem
+			Target store.FenceTarget `json:"target"`
+		} `json:"items"`
+	}
+	if facts == nil || req.Method != http.MethodPost || req.URL.Path != "/v1/readback" ||
 		req.Header.Get("Authorization") != "" || json.NewDecoder(req.Body).Decode(&packet) != nil ||
 		packet.Version != 1 || packet.RequestID == "" || len(packet.Items) != 1 {
 		http.Error(w, "unexpected owner request", http.StatusBadRequest)
 		return
 	}
 	item := packet.Items[0]
-	address, _ := packet.Scope["address"].(map[string]any)
-	if item.ItemID == "" || item.Target != placement.target || item.Kind != statusevidence.KindInstances ||
-		item.Selector.ComponentID != placement.component || !slices.Equal(item.Selector.InstanceIDs, []string{placement.instance}) ||
-		item.Selector.ObservedAt != placement.observed.Format(wireTime) || packet.Scope["installationId"] != fenceAudience ||
-		packet.Scope["assignmentGeneration"] != strconv.FormatInt(facts.scope.AssignmentGeneration, 10) ||
-		packet.Scope["specRevision"] != strconv.FormatInt(facts.scope.SpecRevision, 10) ||
-		packet.Scope["protectedTargetsDigest"] != facts.scope.ProtectedTargetsDigest ||
-		address["accountId"] != fixtureAccount || address["projectId"] != fixtureProject ||
-		address["applicationId"] != fixtureApplication || address["environmentId"] != fixtureEnvironment {
+	if !placement.matches(packet.Scope, item.d6ReadItem) || item.Target != placement.target {
 		http.Error(w, "unexpected owner scope or selector", http.StatusBadRequest)
 		return
 	}
@@ -280,6 +358,7 @@ func serveD6Workload(w http.ResponseWriter, req *http.Request, placement *d6Plac
 	instance := facts.instance
 	measured := facts.observed
 	if mode == d6WrongScope {
+		address := packet.Scope["address"].(map[string]any)
 		address["environmentId"] = secondEnvironment
 	}
 	if mode == d6OldMeasurement {
@@ -290,8 +369,8 @@ func serveD6Workload(w http.ResponseWriter, req *http.Request, placement *d6Plac
 		result["result"] = statusevidence.MissingOrMismatch
 	} else {
 		result["value"] = map[string]any{
-			"snapshotId": "d6-workload-snapshot", "measuredAt": measured.Format(wireTime), "readAt": measured.Format(wireTime),
-			"validFrom": measured.Add(-time.Second).Format(wireTime), "validThrough": measured.Format(wireTime),
+			"snapshotId": "d6-workload-snapshot", "measuredAt": measured.Format(d6WireTime), "readAt": measured.Format(d6WireTime),
+			"validFrom": measured.Add(-time.Second).Format(d6WireTime), "validThrough": measured.Format(d6WireTime),
 			"data": map[string]any{
 				"clusterId": instance.Backend.ClusterID, "namespaceUid": instance.Backend.NamespaceUID, "resourceVersion": "list-version",
 				"instances": []map[string]any{{
@@ -313,10 +392,8 @@ func serveD6Workload(w http.ResponseWriter, req *http.Request, placement *d6Plac
 	})
 }
 
-func d6ReadbackOwner(t *testing.T, handler http.HandlerFunc) (*httptest.Server, effectreadback.OwnerConfig) {
+func serveD6MTLSOwner(t *testing.T, ownerURI, readerURI string, handler http.HandlerFunc) (*httptest.Server, *x509.CertPool, tls.Certificate) {
 	t.Helper()
-	const ownerURI = "spiffe://fixture.iori/owners/workloads"
-	const readerURI = "spiffe://fixture.iori/services/iori-readback"
 	ownerID, err := url.Parse(ownerURI)
 	if err != nil {
 		t.Fatal(err)
@@ -353,7 +430,5 @@ func d6ReadbackOwner(t *testing.T, handler http.HandlerFunc) (*httptest.Server, 
 		},
 	}
 	server.StartTLS()
-	return server, effectreadback.OwnerConfig{
-		ID: "workload-owner", Origin: server.URL, PeerURI: ownerURI, RootCAs: roots, ClientCertificate: client,
-	}
+	return server, roots, client
 }

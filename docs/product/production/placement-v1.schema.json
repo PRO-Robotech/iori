@@ -1,0 +1,144 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Iori D6 placement v1 packets",
+  "description": "Closed packets for POST /v1/resolve-read-targets. The owner authorizes the installation and full scope and resolves the exact snapshot. The reply repeats requestId and scope, covers each unique itemId once, and selects one target of the required class from the pinned plan. Receivers verify the digest and these cross-packet constraints separately.",
+  "oneOf": [{"$ref": "#/$defs/request"}, {"$ref": "#/$defs/response"}],
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+    "reference": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$"},
+    "componentId": {"type": "string", "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"},
+    "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "selectorDigest": {"$ref": "#/$defs/digest", "description": "SHA-256 of the RFC 8785 canonical JSON object containing exactly itemId, kind and selector."},
+    "requestId": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},
+    "counter": {"type": "string", "pattern": "^[1-9][0-9]{0,18}$", "description": "A positive canonical int64 decimal. Receivers additionally enforce the int64 maximum."},
+    "timestamp": {"type": "string", "format": "date-time", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{9}Z$"},
+    "address": {
+      "type": "object",
+      "required": ["accountId", "projectId", "applicationId", "environmentId"],
+      "additionalProperties": false,
+      "properties": {
+        "accountId": {"$ref": "#/$defs/reference"},
+        "projectId": {"$ref": "#/$defs/reference"},
+        "applicationId": {"type": "string", "pattern": "^iap-[0-9a-hjkmnp-tv-z]{17}$"},
+        "environmentId": {"type": "string", "pattern": "^ien-[0-9a-hjkmnp-tv-z]{17}$"}
+      }
+    },
+    "scope": {
+      "type": "object",
+      "required": ["installationId", "address", "assignmentGeneration", "specRevision", "protectedTargetsDigest"],
+      "additionalProperties": false,
+      "properties": {
+        "installationId": {"$ref": "#/$defs/id"},
+        "address": {"$ref": "#/$defs/address"},
+        "assignmentGeneration": {"$ref": "#/$defs/counter"},
+        "specRevision": {"$ref": "#/$defs/counter"},
+        "protectedTargetsDigest": {"$ref": "#/$defs/digest"}
+      }
+    },
+    "routeRef": {
+      "type": "object",
+      "required": ["id", "version"],
+      "additionalProperties": false,
+      "properties": {"id": {"$ref": "#/$defs/reference"}, "version": {"$ref": "#/$defs/reference"}}
+    },
+    "instances": {
+      "type": "object",
+      "required": ["componentId", "instanceIds", "observedAt"],
+      "additionalProperties": false,
+      "properties": {
+        "componentId": {"$ref": "#/$defs/componentId"},
+        "instanceIds": {"type": "array", "minItems": 1, "maxItems": 50, "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
+        "observedAt": {"$ref": "#/$defs/timestamp"}
+      }
+    },
+    "route": {
+      "type": "object",
+      "required": ["componentId", "ref", "destinationSnapshotId"],
+      "additionalProperties": false,
+      "properties": {
+        "componentId": {"$ref": "#/$defs/componentId"},
+        "ref": {"$ref": "#/$defs/routeRef"},
+        "destinationSnapshotId": {"$ref": "#/$defs/id"}
+      }
+    },
+    "retiredRoute": {
+      "type": "object",
+      "required": ["ref", "removedAtRevision", "destinationSnapshotId"],
+      "additionalProperties": false,
+      "properties": {
+        "ref": {"$ref": "#/$defs/routeRef"},
+        "removedAtRevision": {"$ref": "#/$defs/counter", "description": "The exact retirement episode, at most specRevision."},
+        "destinationSnapshotId": {"$ref": "#/$defs/id"}
+      }
+    },
+    "job": {
+      "type": "object",
+      "required": ["componentId", "runKey", "runDefinitionDigest", "executionEvidenceRef"],
+      "additionalProperties": false,
+      "properties": {
+        "componentId": {"$ref": "#/$defs/componentId"},
+        "runKey": {"$ref": "#/$defs/reference"},
+        "runDefinitionDigest": {"$ref": "#/$defs/digest"},
+        "executionEvidenceRef": {"$ref": "#/$defs/id"}
+      }
+    },
+    "requestItem": {
+      "type": "object",
+      "required": ["itemId", "kind", "selector", "selectorDigest"],
+      "additionalProperties": false,
+      "properties": {
+        "itemId": {"$ref": "#/$defs/id"},
+        "kind": {"enum": ["instances", "route", "retired_route", "job"]},
+        "selector": {"type": "object"},
+        "selectorDigest": {"$ref": "#/$defs/selectorDigest"}
+      },
+      "oneOf": [
+        {"properties": {"kind": {"const": "instances"}, "selector": {"$ref": "#/$defs/instances"}}},
+        {"properties": {"kind": {"const": "route"}, "selector": {"$ref": "#/$defs/route"}}},
+        {"properties": {"kind": {"const": "retired_route"}, "selector": {"$ref": "#/$defs/retiredRoute"}}},
+        {"properties": {"kind": {"const": "job"}, "selector": {"$ref": "#/$defs/job"}}}
+      ]
+    },
+    "target": {
+      "type": "object",
+      "required": ["kind", "targetId"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"enum": ["workloads", "routes", "jobs"]},
+        "targetId": {"$ref": "#/$defs/reference"}
+      }
+    },
+    "responseItem": {
+      "type": "object",
+      "required": ["itemId", "selectorDigest", "target"],
+      "additionalProperties": false,
+      "properties": {
+        "itemId": {"$ref": "#/$defs/id"},
+        "selectorDigest": {"$ref": "#/$defs/selectorDigest"},
+        "target": {"$ref": "#/$defs/target"}
+      }
+    },
+    "request": {
+      "type": "object",
+      "required": ["version", "requestId", "scope", "items"],
+      "additionalProperties": false,
+      "properties": {
+        "version": {"const": 1},
+        "requestId": {"$ref": "#/$defs/requestId"},
+        "scope": {"$ref": "#/$defs/scope"},
+        "items": {"type": "array", "minItems": 1, "maxItems": 256, "items": {"$ref": "#/$defs/requestItem"}}
+      }
+    },
+    "response": {
+      "type": "object",
+      "required": ["version", "requestId", "scope", "results"],
+      "additionalProperties": false,
+      "properties": {
+        "version": {"const": 1},
+        "requestId": {"$ref": "#/$defs/requestId"},
+        "scope": {"$ref": "#/$defs/scope"},
+        "results": {"type": "array", "minItems": 1, "maxItems": 256, "items": {"$ref": "#/$defs/responseItem"}}
+      }
+    }
+  }
+}

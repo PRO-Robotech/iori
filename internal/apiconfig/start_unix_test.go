@@ -7,7 +7,6 @@ package apiconfig
 
 import (
 	"bytes"
-	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
@@ -20,16 +19,7 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/PRO-Robotech/iori/internal/effectreadback"
-	"github.com/PRO-Robotech/iori/internal/statusevidence"
 )
-
-type unreadPlacement struct{}
-
-func (unreadPlacement) ResolveReadTargets(context.Context, statusevidence.ReadRequest) ([]effectreadback.TargetSelection, error) {
-	panic("startup must not guess any target placement")
-}
 
 func TestInstalledRuntimeConfiguration(t *testing.T) {
 	path := writeInstalledFixture(t)
@@ -74,43 +64,52 @@ func TestInstalledRuntimeConfiguration(t *testing.T) {
 	if err := decodeStrictJSON([]byte(`{"platforms":["linux/amd64"],"trustedBuild":null}`), &profile, "registry profile"); err == nil {
 		t.Fatal("trustedBuild accepted null")
 	}
-	if _, err := config.LoadStatusEvidence(unreadPlacement{}); err != nil {
+	if _, err := config.LoadStatusEvidence(); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := OpenRuntime(t.Context(), path, InstalledAuthorities{}); err == nil || !strings.Contains(err.Error(), "configure effect evidence") {
+	sharedOwner := config
+	sharedOwner.Platform.Placement.Owner.PeerURI = config.Platform.Evidence.Owners["workloads"].PeerURI
+	if _, err := sharedOwner.LoadStatusEvidence(); err == nil || !strings.Contains(err.Error(), "distinct owner identities") {
+		t.Fatalf("startup with overlapping placement and effect peers = %v", err)
+	}
+	if _, _, err := OpenRuntime(t.Context(), withoutPlatformField(t, path, "placement"), InstalledAuthorities{}); err == nil || !strings.Contains(err.Error(), "placement owner") {
 		t.Fatalf("startup without a placement authority = %v", err)
 	}
-	if _, _, err := OpenRuntime(t.Context(), path, InstalledAuthorities{Placement: unreadPlacement{}}); err == nil || !strings.Contains(err.Error(), "exact Kaname registration") {
+	if _, _, err := OpenRuntime(t.Context(), path, InstalledAuthorities{}); err == nil || !strings.Contains(err.Error(), "exact Kaname registration") {
 		t.Fatalf("startup without exact Kaname registration = %v", err)
 	}
 	if _, err := config.LoadVaultRuntime(); err != nil {
 		t.Fatal(err)
 	}
+	if _, _, err := OpenRuntime(t.Context(), withoutPlatformField(t, path, "vault"), InstalledAuthorities{}); err == nil || !strings.Contains(err.Error(), "configure Vault profile") {
+		t.Fatalf("startup without installed Vault profile = %v", err)
+	}
+}
+
+func withoutPlatformField(t *testing.T, path, field string) string {
+	t.Helper()
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var withoutVault map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &withoutVault); err != nil {
+	var fixture map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fixture); err != nil {
 		t.Fatal(err)
 	}
 	var platform map[string]json.RawMessage
-	if err := json.Unmarshal(withoutVault["platform"], &platform); err != nil {
+	if err := json.Unmarshal(fixture["platform"], &platform); err != nil {
 		t.Fatal(err)
 	}
-	delete(platform, "vault")
-	withoutVault["platform"], err = json.Marshal(platform)
+	delete(platform, field)
+	fixture["platform"], err = json.Marshal(platform)
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err = json.Marshal(withoutVault)
+	raw, err = json.Marshal(fixture)
 	if err != nil {
 		t.Fatal(err)
 	}
-	missingVault := writeFile(t, protectedFixtureDir(t), "without-vault.json", raw, 0600)
-	if _, _, err := OpenRuntime(t.Context(), missingVault, InstalledAuthorities{Placement: unreadPlacement{}}); err == nil || !strings.Contains(err.Error(), "configure Vault profile") {
-		t.Fatalf("startup without installed Vault profile = %v", err)
-	}
+	return writeFile(t, protectedFixtureDir(t), "without-"+field+".json", raw, 0600)
 }
 
 func writeInstalledFixture(t *testing.T) string {
@@ -189,6 +188,7 @@ func writeInstalledFixture(t *testing.T) string {
 				"owners":  map[string]ReadOwner{"workloads": owner("workloads")},
 				"targets": []EvidenceTarget{{Kind: "workloads", TargetID: "primary", OwnerID: "workloads"}},
 			},
+			"placement": map[string]any{"owner": owner("placement"), "timeout": "2s"},
 			"references": map[string]any{
 				"routes":    map[string]any{"owner": owner("routes"), "timeout": "1s"},
 				"databases": map[string]any{"owner": owner("databases"), "timeout": "1s"},

@@ -139,6 +139,14 @@ func (s *Service) authorizedReadEnvironment(ctx context.Context, caller attempt,
 	if decision != nil && status.Code(decision) != codes.PermissionDenied {
 		return store.Address{}, decision
 	}
+	address, err := s.confirmedReadEnvironment(ctx, id)
+	if err != nil {
+		return store.Address{}, err
+	}
+	return address, decision
+}
+
+func (s *Service) confirmedReadEnvironment(ctx context.Context, id string) (store.Address, error) {
 	env, err := s.repo.GetEnvironment(ctx, id)
 	if err != nil {
 		return store.Address{}, storageError(err)
@@ -154,5 +162,5 @@ func (s *Service) authorizedReadEnvironment(ctx context.Context, caller attempt,
 	if !registered {
 		return store.Address{}, apierror.NotFound()
 	}
-	return address, decision
+	return address, nil
 }

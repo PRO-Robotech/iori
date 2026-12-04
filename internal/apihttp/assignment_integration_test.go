@@ -57,7 +57,8 @@ type assignmentAuthorities struct {
 	*testAuthorities
 	denyAssign, denyTarget, denyProject, denyBarrier, denyStatus atomic.Bool
 	profileDown, planDown, planChanged, planOutdated             atomic.Bool
-	targetCheck, planCheck                                       atomic.Pointer[assignmentGate]
+	targetCheck, planCheck, mutationPlanCheck, confirmationCheck atomic.Pointer[assignmentGate]
+	mutationPlanCalls                                            atomic.Int32
 }
 
 type assignmentCredentials struct {
@@ -102,7 +103,7 @@ func (g *assignmentGate) waitForCall(t *testing.T) {
 	select {
 	case <-g.entered:
 	case <-time.After(4 * time.Second):
-		t.Fatal("controller read did not reach the authority")
+		t.Fatal("request did not reach the controlled authority")
 	}
 }
 
@@ -120,6 +121,9 @@ func (g *assignmentGate) block(ctx context.Context) error {
 }
 
 func (a *assignmentAuthorities) Authenticate(ctx context.Context, bearer string) (access.Actor, error) {
+	if bearer == fixtureToken && a.lateIdentityRefusal.Load() {
+		return access.Actor{}, access.ErrUnauthenticated
+	}
 	switch bearer {
 	case controllerA, controllerB, "rotated-client":
 		subject, client := bearer, "client-"+bearer
@@ -134,6 +138,9 @@ func (a *assignmentAuthorities) Authenticate(ctx context.Context, bearer string)
 }
 
 func (a *assignmentAuthorities) Check(ctx context.Context, actor access.Actor, object, relation string) (bool, error) {
+	if actor.SubjectID == "user:dl01" && a.lateIdentityRefusal.Load() {
+		return false, access.ErrUnauthenticated
+	}
 	if a.unavailableDecision.Load() {
 		return false, access.ErrUnavailable
 	}
@@ -161,6 +168,13 @@ func (a *assignmentAuthorities) Check(ctx context.Context, actor access.Actor, o
 		}
 	}
 	return a.testAuthorities.Check(ctx, actor, object, relation)
+}
+
+func (a *assignmentAuthorities) Confirmed(ctx context.Context, address store.Address) (bool, error) {
+	if err := a.confirmationCheck.Swap(nil).block(ctx); err != nil {
+		return false, err
+	}
+	return a.testAuthorities.Confirmed(ctx, address)
 }
 
 func (*assignmentAuthorities) ResolveProject(_ context.Context, id string) (service.ProjectReference, bool, error) {
@@ -192,10 +206,13 @@ func (a *assignmentAuthorities) ReadControllerProfile(_ context.Context, peer st
 }
 
 func (a *assignmentAuthorities) PlanAssignment(ctx context.Context, query service.AssignmentPlanQuery) (service.AssignmentPlan, error) {
-	if query.PinnedTargetsDigest != "" {
-		if err := a.planCheck.Swap(nil).block(ctx); err != nil {
-			return service.AssignmentPlan{}, err
-		}
+	gate := &a.planCheck
+	if query.PinnedTargetsDigest == "" {
+		a.mutationPlanCalls.Add(1)
+		gate = &a.mutationPlanCheck
+	}
+	if err := gate.Swap(nil).block(ctx); err != nil {
+		return service.AssignmentPlan{}, err
 	}
 	if a.planDown.Load() {
 		return service.AssignmentPlan{}, access.ErrUnavailable
@@ -228,6 +245,18 @@ func (a *assignmentAuthorities) PlanAssignment(ctx context.Context, query servic
 		Generation: query.Generation, Revision: query.Revision, Targets: targets, Outdated: a.planOutdated.Load()}, nil
 }
 
+type gatedAssignmentRepository struct {
+	*store.Store
+	readGate atomic.Pointer[assignmentGate]
+}
+
+func (r *gatedAssignmentRepository) ReadAssignment(ctx context.Context, address store.Address) (store.AssignmentState, error) {
+	if err := r.readGate.Swap(nil).block(ctx); err != nil {
+		return store.AssignmentState{}, err
+	}
+	return r.Store.ReadAssignment(ctx, address)
+}
+
 func TestW4Assignments(t *testing.T) {
 	socket := os.Getenv("IORI_DL01_SOCKET")
 	if socket == "" {
@@ -252,7 +281,8 @@ func TestW4Assignments(t *testing.T) {
 		t.Fatal(err)
 	}
 	fences := newBarrierFixture(t)
-	svc := assignmentService(t, repo, authorities, fences, service.SpecRules{CurrentVersion: spec.Version1, Normalize: spec.NormalizeDL01})
+	gatedRepo := &gatedAssignmentRepository{Store: repo}
+	svc := assignmentService(t, gatedRepo, authorities, fences, service.SpecRules{CurrentVersion: spec.Version1, Normalize: spec.NormalizeDL01})
 	public := serveAssignmentHTTPS(t, svc, authorities)
 	get := func(path string) httpResult {
 		return callHTTP(ctx, public.Client(), public.URL, http.MethodGet, path, "", "", fixtureToken)
@@ -307,7 +337,118 @@ func TestW4Assignments(t *testing.T) {
 	authorities.denyAssign.Store(true)
 	post(assignPath, body(controllerA, 0), "w4-forbidden-assignment").fail(t, http.StatusForbidden, codes.PermissionDenied, "FORBIDDEN_ACTION")
 	authorities.denyAssign.Store(false)
-	first := newOperation(post(assignPath, body(controllerA, 0), "w4-first-assignment"), 1)
+	if authorities.mutationPlanCalls.Load() != 0 {
+		t.Fatal("a rejected assignment reached the planner")
+	}
+
+	const firstKey = "w4-first-assignment"
+	firstBody := body(controllerA, 0)
+	blockedAssignment := func(t *testing.T, slot *atomic.Pointer[assignmentGate], input string) (*assignmentGate, <-chan httpResult) {
+		t.Helper()
+		gate := newAssignmentGate(t, slot)
+		result := make(chan httpResult, 1)
+		go func() { result <- post(assignPath, input, firstKey) }()
+		gate.waitForCall(t)
+		return gate, result
+	}
+	requireAssignmentWrites := func(t *testing.T, want int) {
+		t.Helper()
+		var generations, receipts int
+		err := admin.QueryRow(t.Context(), `SELECT
+			(SELECT count(*) FROM iori.assignment_generations WHERE environment_id = $1),
+			(SELECT count(*) FROM iori.operation_receipts WHERE environment_id = $1 AND rpc = $2)`,
+			fixtureEnvironment, store.AssignControllerRPC).Scan(&generations, &receipts)
+		if err != nil || generations != want || receipts != want {
+			t.Fatalf("wanted %d generations and receipts, got %d generations and %d receipts (%v)", want, generations, receipts, err)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		fault  *atomic.Bool
+		status int
+		code   codes.Code
+		reason string
+	}{
+		{"late_permission_revocation", &authorities.denyAssign, http.StatusForbidden, codes.PermissionDenied, "FORBIDDEN_ACTION"},
+		{"late_credential_revocation", &authorities.lateIdentityRefusal, http.StatusUnauthorized, codes.Unauthenticated, "AUTHN_REQUIRED"},
+		{"late_registration_removal", &authorities.unconfirmed, http.StatusNotFound, codes.NotFound, "TARGET_NOT_FOUND"},
+	} {
+		if !t.Run(tc.name, func(t *testing.T) {
+			gate, result := blockedAssignment(t, &authorities.mutationPlanCheck, firstBody)
+			tc.fault.Store(true)
+			defer tc.fault.Store(false)
+			close(gate.release)
+			(<-result).fail(t, tc.status, tc.code, tc.reason)
+			requireAssignmentWrites(t, 0)
+		}) {
+			return
+		}
+	}
+	if !t.Run("permission_revoked_during_confirmation", func(t *testing.T) {
+		plan, result := blockedAssignment(t, &authorities.mutationPlanCheck, firstBody)
+		confirmation := newAssignmentGate(t, &authorities.confirmationCheck)
+		close(plan.release)
+		confirmation.waitForCall(t)
+		authorities.denyAssign.Store(true)
+		defer authorities.denyAssign.Store(false)
+		close(confirmation.release)
+		(<-result).fail(t, http.StatusForbidden, codes.PermissionDenied, "FORBIDDEN_ACTION")
+		requireAssignmentWrites(t, 0)
+	}) {
+		return
+	}
+	if !t.Run("credential_revoked_when_planner_fails", func(t *testing.T) {
+		plan, result := blockedAssignment(t, &authorities.mutationPlanCheck, firstBody)
+		authorities.planDown.Store(true)
+		authorities.lateIdentityRefusal.Store(true)
+		defer authorities.planDown.Store(false)
+		defer authorities.lateIdentityRefusal.Store(false)
+		close(plan.release)
+		(<-result).fail(t, http.StatusUnauthorized, codes.Unauthenticated, "AUTHN_REQUIRED")
+		requireAssignmentWrites(t, 0)
+	}) {
+		return
+	}
+
+	// Each paused attempt missed the receipt before the winning request commits.
+	// One still needs to read the generation and two are waiting for plans.
+	readGate, waitingForState := blockedAssignment(t, &gatedRepo.readGate, firstBody)
+	planGate, waitingForPlan := blockedAssignment(t, &authorities.mutationPlanCheck, firstBody)
+	conflictGate, waitingForConflictingPlan := blockedAssignment(t, &authorities.mutationPlanCheck, body(controllerB, 0))
+	first := newOperation(post(assignPath, firstBody, firstKey), 1)
+	authorities.denyAssign.Store(true)
+	authorities.planDown.Store(true)
+	calls := authorities.mutationPlanCalls.Load()
+	close(readGate.release)
+	close(planGate.release)
+	(<-waitingForState).fail(t, http.StatusForbidden, codes.PermissionDenied, "FORBIDDEN_ACTION")
+	(<-waitingForPlan).fail(t, http.StatusForbidden, codes.PermissionDenied, "FORBIDDEN_ACTION")
+	authorities.denyAssign.Store(false)
+	authorities.lateIdentityRefusal.Store(true)
+	close(conflictGate.release)
+	(<-waitingForConflictingPlan).fail(t, http.StatusUnauthorized, codes.Unauthenticated, "AUTHN_REQUIRED")
+	authorities.lateIdentityRefusal.Store(false)
+	requireAssignmentWrites(t, 1)
+
+	if !t.Run("credential_revoked_during_known_replay", func(t *testing.T) {
+		confirmation, result := blockedAssignment(t, &authorities.confirmationCheck, firstBody)
+		authorities.lateIdentityRefusal.Store(true)
+		defer authorities.lateIdentityRefusal.Store(false)
+		close(confirmation.release)
+		(<-result).fail(t, http.StatusUnauthorized, codes.Unauthenticated, "AUTHN_REQUIRED")
+		if authorities.mutationPlanCalls.Load() != calls {
+			t.Fatal("known receipt replay reached the planner")
+		}
+		requireAssignmentWrites(t, 1)
+	}) {
+		return
+	}
+	recovered := newOperation(post(assignPath, firstBody, firstKey), 1)
+	authorities.planDown.Store(false)
+	if !proto.Equal(first, recovered) || authorities.mutationPlanCalls.Load() != calls {
+		t.Fatal("authorized replay did not recover the identical receipt without calling the planner")
+	}
+
 	if pending := readAssignment(); pending.GetState() != "pending_barrier" || pending.GetLastGeneration() != 1 ||
 		pending.GetPending().GetControllerSubjectId() != controllerA || pending.GetPending().ActivatedAt != nil || pending.Active != nil || pending.GetPlanState() != "usable" {
 		t.Fatalf("wrong pending projection: %v", pending)
@@ -415,11 +556,11 @@ func TestW4Assignments(t *testing.T) {
 	}
 	newOperation(post(assignPath, body(controllerB, 2), "w4-same-controller-new-generation"), 3)
 	authorities.planDown.Store(true)
-	replay := newOperation(post(assignPath, body(controllerA, 0), "w4-first-assignment"), 1)
+	replay := newOperation(post(assignPath, body(controllerA, 0), firstKey), 1)
 	if !proto.Equal(replay, first) {
 		t.Fatal("historical replay replaced the original assignment receipt")
 	}
-	post(assignPath, body(controllerB, 0), "w4-first-assignment").fail(t, http.StatusConflict, codes.Aborted, "IDEMPOTENCY_CONFLICT")
+	post(assignPath, body(controllerB, 0), firstKey).fail(t, http.StatusConflict, codes.Aborted, "IDEMPOTENCY_CONFLICT")
 	post(assignPath, body(controllerB, 3), "w4-plan-dependency-down").fail(t, http.StatusServiceUnavailable, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
 	authorities.planDown.Store(false)
 	read := new(operation.Operation)
@@ -500,7 +641,15 @@ func TestW4Assignments(t *testing.T) {
 	})
 }
 
-func assignmentService(t *testing.T, repo *store.Store, authorities *assignmentAuthorities, fences barrierFixture, rules service.SpecRules) *service.Service {
+type assignmentFixtureRepository interface {
+	service.Repository
+	service.ReservationRepository
+	service.AssignmentRepository
+	service.BarrierRepository
+	service.AuditRepository
+}
+
+func assignmentService(t *testing.T, repo assignmentFixtureRepository, authorities *assignmentAuthorities, fences barrierFixture, rules service.SpecRules) *service.Service {
 	t.Helper()
 	preconditions, err := service.NewPreconditionKeys("assign", map[string][]byte{"assign": bytes.Repeat([]byte{0x71}, 32)})
 	if err != nil {
