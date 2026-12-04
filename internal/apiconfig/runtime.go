@@ -1,0 +1,215 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"crypto/ed25519"
+	"encoding/base64"
+	"errors"
+	"fmt"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/apiruntime"
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/regproof"
+	"github.com/PRO-Robotech/iori/internal/service"
+	"github.com/PRO-Robotech/iori/internal/vaultinput"
+)
+
+type RuntimeConfig struct {
+	ControllerProfilesFile string             `json:"controllerProfilesFile"`
+	KanameIssuer           string             `json:"kanameIssuer"`
+	PublicKaname           KanameAdmission    `json:"publicKaname"`
+	PrivateKaname          KanameAdmission    `json:"privateKaname"`
+	Registration           RegistrationConfig `json:"registration"`
+	AssignmentProof        AssignmentProof    `json:"assignmentProof"`
+}
+
+type KanameAdmission struct {
+	IntrospectionURL      string            `json:"introspectionUrl"`
+	IAMAddress            string            `json:"iamAddress"`
+	Audience              string            `json:"audience"`
+	PortalClientID        string            `json:"portalClientId"`
+	ServiceAccountClients map[string]string `json:"serviceAccountClients"`
+	TLS                   MTLS              `json:"tls"`
+	Timeout               Duration          `json:"timeout"`
+}
+
+func (c KanameAdmission) load(issuer string) (access.KanameConfig, error) {
+	credentials, err := c.TLS.Load()
+	if err != nil {
+		return access.KanameConfig{}, err
+	}
+	return access.KanameConfig{
+		IntrospectionURL: c.IntrospectionURL, IAMAddress: c.IAMAddress,
+		Issuer: issuer, Audience: c.Audience, PortalClientID: c.PortalClientID,
+		ServiceAccountClients: c.ServiceAccountClients, TLSConfig: credentials, Timeout: c.Timeout.Value(),
+	}, nil
+}
+
+type RegistrationConfig struct {
+	CatalogRevision string                        `json:"catalogRevision"`
+	ModelRevision   string                        `json:"modelRevision"`
+	ModelDigest     string                        `json:"modelDigest"`
+	Audience        string                        `json:"audience"`
+	Provisioners    []Provisioner                 `json:"provisioners"`
+	Keys            []ProofKey[RegistrationScope] `json:"keys"`
+}
+
+type AssignmentProof struct {
+	Audience string                 `json:"audience"`
+	Keys     []ProofKey[FenceScope] `json:"keys"`
+}
+
+type ProofKey[Scope any] struct {
+	Issuer    string  `json:"issuer"`
+	KeyID     string  `json:"keyId"`
+	PublicKey string  `json:"publicKey"`
+	Scopes    []Scope `json:"scopes"`
+}
+
+type RegistrationScope struct {
+	Kind               regproof.Kind `json:"kind"`
+	AccountID          string        `json:"accountId"`
+	ProjectID          string        `json:"projectId"`
+	ProvisionerProfile string        `json:"provisionerProfile"`
+}
+
+type FenceScope struct {
+	Kind      string `json:"kind"`
+	TargetID  string `json:"targetId"`
+	Mechanism string `json:"mechanism"`
+}
+
+type Provisioner struct {
+	SubjectID string `json:"subjectId"`
+	ClientID  string `json:"clientId"`
+	Name      string `json:"name"`
+}
+
+// LoadRuntime loads the server's file-backed inputs. The authority clients and
+// the database's runtime privileges are checked during runtime construction.
+func (c Config) LoadRuntime() (apiruntime.Config, error) {
+	var result apiruntime.Config
+	var err error
+	if result.Listeners, err = c.LoadServer(); err != nil {
+		return apiruntime.Config{}, err
+	}
+	if result.Database, err = c.LoadDatabase(); err != nil {
+		return apiruntime.Config{}, err
+	}
+	runtime := c.Runtime
+	if runtime.KanameIssuer == "" || runtime.PublicKaname.Audience == "" || runtime.PrivateKaname.Audience == "" ||
+		runtime.PublicKaname.Audience == runtime.PrivateKaname.Audience || runtime.PrivateKaname.PortalClientID != "" ||
+		len(runtime.PrivateKaname.ServiceAccountClients) == 0 {
+		return apiruntime.Config{}, errors.New("runtime requires one Kaname issuer and distinct public and controller admissions")
+	}
+	if result.PublicKaname, err = runtime.PublicKaname.load(runtime.KanameIssuer); err != nil {
+		return apiruntime.Config{}, fmt.Errorf("load runtime.publicKaname: %w", err)
+	}
+	if result.PrivateKaname, err = runtime.PrivateKaname.load(runtime.KanameIssuer); err != nil {
+		return apiruntime.Config{}, fmt.Errorf("load runtime.privateKaname: %w", err)
+	}
+	if result.Controllers, err = LoadControllerProfiles(c.InstallationID, runtime.ControllerProfilesFile); err != nil {
+		return apiruntime.Config{}, err
+	}
+	if err := runtime.checkProofKeySeparation(); err != nil {
+		return apiruntime.Config{}, err
+	}
+	if result.Registration, err = runtime.Registration.load(); err != nil {
+		return apiruntime.Config{}, fmt.Errorf("configure registration proofs: %w", err)
+	}
+	if result.AssignmentProof, err = runtime.AssignmentProof.load(); err != nil {
+		return apiruntime.Config{}, fmt.Errorf("configure assignment proofs: %w", err)
+	}
+	if result.Preconditions, err = loadRing(c.PreconditionKeys, service.NewPreconditionKeys); err != nil {
+		return apiruntime.Config{}, fmt.Errorf("configure preconditionKeys: %w", err)
+	}
+	if result.Cursors, err = loadRing(c.CursorKeys, service.NewCursorKeys); err != nil {
+		return apiruntime.Config{}, fmt.Errorf("configure cursorKeys: %w", err)
+	}
+	if result.VaultKeys, err = loadRing(c.VaultDigestKeys, vaultinput.NewKeyRing); err != nil {
+		return apiruntime.Config{}, fmt.Errorf("configure vaultDigestKeys: %w", err)
+	}
+	return result, nil
+}
+
+func (c RuntimeConfig) checkProofKeySeparation() error {
+	registrationKeys := make(map[string]struct{}, len(c.Registration.Keys))
+	// The proof loaders accept only the canonical encoding of each public key.
+	for _, key := range c.Registration.Keys {
+		registrationKeys[key.PublicKey] = struct{}{}
+	}
+	for _, key := range c.AssignmentProof.Keys {
+		if _, reused := registrationKeys[key.PublicKey]; reused {
+			return errors.New("registration and assignment proofs require separate Ed25519 keys")
+		}
+	}
+	return nil
+}
+
+func loadRing[T any](c KeyRing, newRing func(string, map[string][]byte) (T, error)) (T, error) {
+	keys, err := c.Load()
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	defer func() {
+		for _, material := range keys {
+			clear(material)
+		}
+	}()
+	return newRing(c.Active, keys)
+}
+
+func (c RegistrationConfig) load() (apiruntime.RegistrationPolicy, error) {
+	keys := make([]regproof.TrustedKey, 0, len(c.Keys))
+	for _, key := range c.Keys {
+		public, err := decodeProofKey(key.PublicKey)
+		if err != nil {
+			return apiruntime.RegistrationPolicy{}, err
+		}
+		scopes := make([]regproof.Scope, 0, len(key.Scopes))
+		for _, scope := range key.Scopes {
+			scopes = append(scopes, regproof.Scope(scope))
+		}
+		keys = append(keys, regproof.TrustedKey{Issuer: key.Issuer, KeyID: key.KeyID, PublicKey: public, Scopes: scopes})
+	}
+	proofs, err := regproof.NewVerifier(c.Audience, keys)
+	if err != nil {
+		return apiruntime.RegistrationPolicy{}, err
+	}
+	provisioners := make([]service.ProvisionerProfile, 0, len(c.Provisioners))
+	for _, provisioner := range c.Provisioners {
+		provisioners = append(provisioners, service.ProvisionerProfile(provisioner))
+	}
+	return apiruntime.RegistrationPolicy{
+		CatalogRevision: c.CatalogRevision, ModelRevision: c.ModelRevision,
+		ModelDigest: c.ModelDigest, Provisioners: provisioners, Proofs: proofs,
+	}, nil
+}
+
+func (c AssignmentProof) load() (*fenceproof.Verifier, error) {
+	keys := make([]fenceproof.TrustedKey, 0, len(c.Keys))
+	for _, key := range c.Keys {
+		public, err := decodeProofKey(key.PublicKey)
+		if err != nil {
+			return nil, err
+		}
+		scopes := make([]fenceproof.Scope, 0, len(key.Scopes))
+		for _, scope := range key.Scopes {
+			scopes = append(scopes, fenceproof.Scope(scope))
+		}
+		keys = append(keys, fenceproof.TrustedKey{Issuer: key.Issuer, KeyID: key.KeyID, PublicKey: public, Scopes: scopes})
+	}
+	return fenceproof.NewVerifier(c.Audience, keys)
+}
+
+func decodeProofKey(encoded string) (ed25519.PublicKey, error) {
+	key, err := base64.RawURLEncoding.Strict().DecodeString(encoded)
+	if err != nil || len(key) != ed25519.PublicKeySize || base64.RawURLEncoding.EncodeToString(key) != encoded {
+		return nil, errors.New("proof keys require a canonical base64url Ed25519 public key")
+	}
+	return ed25519.PublicKey(key), nil
+}

@@ -6,19 +6,13 @@ package apihttp_test
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/x509"
-	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -44,72 +38,18 @@ type w3VaultCLIAuthority struct {
 }
 
 func (a w3VaultCLIAuthority) Authenticate(_ context.Context, bearer string) (access.Actor, error) {
-	verified, err := a.verifier.Verify(bearer)
-	if err != nil || verified.Credential.SubjectID != "user:dl01" || verified.Credential.ClientID != "dl01" || verified.ACR != "2" {
-		return access.Actor{}, access.ErrUnauthenticated
-	}
-	return access.Actor{SubjectID: verified.Credential.SubjectID, ClientID: verified.Credential.ClientID,
-		ExpiresAt: verified.ExpiresAt, Level: 2}, nil
+	return authenticateCLIUser(a.verifier, bearer)
 }
 
 func testW3VaultCLIHTTPS(t *testing.T, svc *service.Service, authorities *w3VaultAuthority, owner *w3VaultOwner, admin *pgxpool.Pool) {
 	t.Helper()
-	binary := os.Getenv("IORI_CLI_BIN")
-	if binary == "" {
-		t.Skip("set IORI_CLI_BIN to the absolute path of the compiled Iori CLI")
-	}
-	if !filepath.IsAbs(binary) {
-		t.Fatal("IORI_CLI_BIN must be absolute")
-	}
-	directory, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(directory, 0700); err != nil {
-		t.Fatal(err)
-	}
-	profileDir := filepath.Join(directory, "iori", "profiles")
-	if err := os.MkdirAll(profileDir, 0700); err != nil {
-		t.Fatal(err)
-	}
+	fixture := newCLIHTTPSFixture(t, "cli-vault-fixture")
+	directory, token := fixture.directory, fixture.token
 	write := func(path string, raw []byte) {
 		t.Helper()
-		if err := os.WriteFile(path, raw, 0600); err != nil {
-			t.Fatal(err)
-		}
+		writeCLIFixture(t, path, raw)
 	}
-	public, private, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	publicDER, err := x509.MarshalPKIXPublicKey(public)
-	if err != nil {
-		t.Fatal(err)
-	}
-	const issuer, audience, keyID = "https://kaname.invalid", "iori-fixture", "fixture-ed25519"
-	publicKey := filepath.Join(profileDir, "kaname.pem")
-	write(publicKey, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: publicDER}))
-	trust := ioricred.Config{Issuer: issuer, Audience: audience, PortalClientID: "dl01",
-		Keys: []ioricred.KeyConfig{{ID: keyID, Algorithm: "EdDSA", PEMFile: publicKey}}}
-	verifier, err := ioricred.New(trust)
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().Unix()
-	claims, err := json.Marshal(map[string]any{
-		"iss": issuer, "aud": []string{audience}, "sub": "dl01", "jti": "cli-vault-fixture",
-		"iat": now - 5, "nbf": now - 5, "exp": now + 180,
-		"kaname_principal_type": "user", "kaname_principal_id": "dl01", "client_id": "dl01", "acr": "2", "auth_time": now - 5,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	encode := base64.RawURLEncoding.EncodeToString
-	signed := encode(fmt.Appendf(nil, `{"typ":"at+jwt","alg":"EdDSA","kid":%q}`, keyID)) + "." + encode(claims)
-	token := signed + "." + encode(ed25519.Sign(private, []byte(signed)))
-	tokenPath := filepath.Join(directory, "token")
-	write(tokenPath, []byte(token))
-	handler, err := apihttp.New(svc, w3VaultCLIAuthority{authorities, verifier}, true)
+	handler, err := apihttp.New(svc, w3VaultCLIAuthority{authorities, fixture.verifier}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +58,7 @@ func testW3VaultCLIHTTPS(t *testing.T, svc *service.Service, authorities *w3Vaul
 		sync.Mutex
 		calls []request
 	}
-	publicAPI := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	fixture.serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		history.Lock()
 		history.calls = append(history.calls, request{r.Method, r.URL.RequestURI(), r.Header.Get("Idempotency-Key")})
 		first := len(history.calls) == 1
@@ -140,11 +80,6 @@ func testW3VaultCLIHTTPS(t *testing.T, svc *service.Service, authorities *w3Vaul
 		}
 		_ = conn.Close()
 	}))
-	t.Cleanup(publicAPI.Close)
-	write(filepath.Join(profileDir, "api.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: publicAPI.Certificate().Raw}))
-	profile := fmt.Appendf(nil, `{"apiUrl":%q,"caFile":"api.pem","issuer":%q,"audience":%q,"portalClientId":"dl01",`+
-		`"keys":[{"id":%q,"algorithm":"EdDSA","pemFile":"kaname.pem"}]}`, publicAPI.URL, issuer, audience, keyID)
-	write(filepath.Join(profileDir, "fixture.json"), profile)
 	owner.mu.Lock()
 	owner.denyWriteGrant, owner.loseSecretReply = false, false
 	owner.mu.Unlock()
@@ -175,10 +110,7 @@ func testW3VaultCLIHTTPS(t *testing.T, svc *service.Service, authorities *w3Vaul
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 		defer cancel()
-		command := exec.CommandContext(ctx, binary, args...)
-		command.Dir = directory
-		command.Env = []string{"XDG_CONFIG_HOME=" + directory, "XDG_STATE_HOME=" + directory,
-			"IORI_PROFILE=fixture", "IORI_TOKEN_FILE=" + tokenPath}
+		command := fixture.command(ctx, args...)
 		var stdout, stderr bytes.Buffer
 		command.Stdout, command.Stderr = &stdout, &stderr
 		err := command.Run()

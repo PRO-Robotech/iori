@@ -10,30 +10,38 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"strings"
 	"unicode/utf8"
 )
 
 func decodeConfig(raw []byte, cfg *Config) error {
+	return decodeStrictJSON(raw, cfg, "API configuration")
+}
+
+func decodeStrictJSON[T any](raw []byte, result *T, label string) error {
 	if !utf8.Valid(raw) {
-		return errors.New("API configuration must be UTF-8")
+		return fmt.Errorf("%s must be UTF-8", label)
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	// encoding/json permits case variants and repeated properties when
 	// decoding a struct. Check the exact schema at the token boundary.
-	if err := checkValue(decoder, reflect.TypeFor[Config](), "API configuration"); err != nil {
+	if err := checkValue(decoder, reflect.TypeFor[T](), label); err != nil {
 		return err
 	}
 	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
-		return errors.New("API configuration must contain one JSON object")
+		return fmt.Errorf("%s must contain one JSON object", label)
 	}
-	if err := json.Unmarshal(raw, cfg); err != nil {
-		return errors.New("API configuration has an invalid value")
+	if err := json.Unmarshal(raw, result); err != nil {
+		return fmt.Errorf("%s has an invalid value", label)
 	}
 	return nil
 }
 
 func checkValue(decoder *json.Decoder, shape reflect.Type, field string) error {
+	if shape.Kind() == reflect.Pointer {
+		shape = shape.Elem()
+	}
 	token, err := decoder.Token()
 	if err != nil {
 		return fmt.Errorf("%s has invalid JSON", field)
@@ -51,6 +59,10 @@ func checkValue(decoder *json.Decoder, shape reflect.Type, field string) error {
 		if token == json.Delim('{') {
 			return checkObject(decoder, shape, field)
 		}
+	case reflect.Slice:
+		if token == json.Delim('[') {
+			return checkArray(decoder, shape.Elem(), field)
+		}
 	case reflect.String:
 		if _, ok := token.(string); ok {
 			return nil
@@ -63,6 +75,18 @@ func checkValue(decoder *json.Decoder, shape reflect.Type, field string) error {
 		}
 	}
 	return fmt.Errorf("%s has an invalid JSON type or range", field)
+}
+
+func checkArray(decoder *json.Decoder, element reflect.Type, field string) error {
+	for decoder.More() {
+		if err := checkValue(decoder, element, field+"[]"); err != nil {
+			return err
+		}
+	}
+	if token, err := decoder.Token(); err != nil || token != json.Delim(']') {
+		return fmt.Errorf("%s has an invalid JSON array", field)
+	}
+	return nil
 }
 
 func checkObject(decoder *json.Decoder, shape reflect.Type, field string) error {
@@ -88,7 +112,7 @@ func checkObject(decoder *json.Decoder, shape reflect.Type, field string) error 
 		if !known {
 			return fmt.Errorf("%s has an unknown JSON property", field)
 		}
-		if err := checkValue(decoder, property.Type, field+"."+property.Tag.Get("json")); err != nil {
+		if err := checkValue(decoder, property.Type, field+"."+name); err != nil {
 			return err
 		}
 	}
@@ -101,7 +125,8 @@ func checkObject(decoder *json.Decoder, shape reflect.Type, field string) error 
 func jsonProperty(shape reflect.Type, name string) (reflect.StructField, bool) {
 	for index := range shape.NumField() {
 		property := shape.Field(index)
-		if property.Tag.Get("json") == name {
+		tag, _, _ := strings.Cut(property.Tag.Get("json"), ",")
+		if tag != "" && tag == name {
 			return property, true
 		}
 	}

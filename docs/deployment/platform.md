@@ -108,6 +108,19 @@ GOWORK=off go test -race -mod=readonly -count=1 ./internal/apiconfig ./internal/
 
 Задайте непересекающиеся профили токенов Kaname для публичного входа и контроллера. Сборка API закрепляет обе аудитории и отклоняет один токен, содержащий их одновременно. Приватный вход дополнительно сверяет URI сертификата с установленной парой субъекта и клиента для Account.
 
+| Раздел конфигурации | Настройки |
+|---|---|
+| `runtime` | `kanameIssuer`, `publicKaname`, `privateKaname` и `controllerProfilesFile`. Для каждого входа укажите `introspectionUrl`, `iamAddress`, `audience`, `timeout`, `tls` и `serviceAccountClients` в виде `ID ключа → ID сервисного аккаунта Kaname`. Для входа пользователя на публичной стороне задайте `portalClientId`. |
+| `runtime.registration` | `catalogRevision`, `modelRevision`, `modelDigest`, аудитория свидетельств регистрации и список `provisioners` с `subjectId`, `clientId`, `name`. Каждый ключ привязан к точному виду ресурса, Account, Project и профилю провижионера. |
+| `runtime.assignmentProof` | Аудитория свидетельств барьера и ключи с точными областями `kind`, `targetId`, `mechanism`. В обоих списках `keys` укажите `issuer`, `keyId`, `publicKey` и `scopes`. `publicKey` содержит 32 исходных байта открытого Ed25519-ключа в base64url без padding. |
+| `platform.wal` | `owner` с `origin`, точным `peerUri` и `tls`. Настраиваемый `timeout` по умолчанию равен `2s`. |
+| `platform.registry` | `registries` по имени OCI-реестра, каждая запись с `id`, `endpoint` (`/v1/check-manifest`) и `tls`. Укажите `timeout` и `profiles` с платформами и, где требуется, `trustedBuild` (`id`, `revision`). Целевой профиль задаётся через `defaultProfileId` или точное сопоставление в `environmentProfiles` по четырём ID и `profileId`. |
+| `platform.evidence` | `owners` по ID с `origin`, точным `peerUri` и `tls`. Свяжите их с эффектами в `targets` (`kind`, `targetId`, `ownerId`). При необходимости задайте `timeout` и `parallelOwners`. Точный выбор владельца конкретного экземпляра, маршрута или запуска по-прежнему подтверждает авторитет размещения. |
+
+Каждый `tls` содержит абсолютные пути `certificateFile`, `keyFile` и `caFile`. Используйте отдельные удостоверения с полномочиями соответствующего владельца. Сборка запуска принимает зарегистрированные клиенты Kaname, владельцев маршрутов и БД, авторитет размещения и Vault с узкими делегированиями как обязательные зависимости. [Сборка запуска](../../internal/apiconfig/start.go)
+
+В `controllerProfilesFile` хранится отдельный защищённый JSON с `version: 1`, тем же `installationId` и `profiles`. Каждая запись содержит точный `peerUri` из URI SAN, `subjectId` вида `service_account:<ID>`, `clientId` и `accountId`. При каждом допуске gRPC Iori перечитывает текущий файл. Чтобы отозвать профиль, опубликуйте новое поколение проекции или атомарно замените файл на каждой реплике. Отсутствие записи в действительном файле отзывает допуск, а недоступный или недостоверный снимок закрывает его целиком. [Чтение профилей](../../internal/apiconfig/controller_profiles.go)
+
 В `preconditionKeys`, `cursorKeys` и `vaultDigestKeys` задайте текущую версию и пути к файлам с исходными байтами ключей. Сохраняйте предыдущие версии на время жизни предпосылок, курсоров и квитанций. Закрытые обычные файлы монтируйте с правами `0400` или `0600` владельцу процесса. Для Kubernetes Secret загрузчик также поддерживает плоскую read-only проекцию и файлы с ограниченным чтением через заданный `fsGroup`. Смена содержимого применяется при новом запуске реплики. [Форма конфигурации](../../internal/apiconfig/config.go)
 
 | Этап и владелец | Действие оператора | Свидетельство для допуска production |

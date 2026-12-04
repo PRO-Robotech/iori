@@ -27,6 +27,8 @@ import (
 const usage = `Usage:
   iori app list --project ID [--page-size N] [--page-token TOKEN] [--output json]
   iori env list --app ID [--page-size N] [--page-token TOKEN] [--output json]
+  iori app create --project ID [--name NAME] [--env-name NAME] [--intent-file PATH]
+  iori env create --app ID [--name NAME] [--intent-file PATH]
   iori spec validate --env ID --spec FILE
   iori spec history --env ID [--page-size N] [--page-token TOKEN]
   iori spec show --env ID --revision N
@@ -54,6 +56,7 @@ type command struct {
 	name, profile, output, envID, specFile, revision, operationID, pageToken string
 	intentFile, preconditionFile, fromEnv, parentID                          string
 	vaultID, vaultName, valuesFile, outFile                                  string
+	reservation                                                              ioriclient.ReservationWrite
 	catalogPage                                                              ioriclient.CatalogPage
 	rollbackTo, sourceRevision, vaultVersion                                 int64
 	pageSize                                                                 int
@@ -78,7 +81,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	switch cmd.name {
-	case "deploy", "rollback", "promote", "resume":
+	case "deploy", "rollback", "promote", "resume", "app create", "env create":
 		return runMutation(ctx, cmd, stdout, stderr)
 	case "secret list", "config list", "secret get", "config get", "secret read":
 		return runVaultRead(ctx, cmd, stdout, stderr)
@@ -186,6 +189,9 @@ func parseCommand(args []string) (command, error) {
 	flags.StringVar(&cmd.output, "output", "json", "output format")
 	if kind, action, ok := vaultCommand(cmd.name); ok {
 		return parseVaultCommand(cmd, flags, args, kind, action)
+	}
+	if cmd.name == "app create" || cmd.name == "env create" {
+		return parseRegistrationCommand(cmd, flags, args)
 	}
 	var rollbackTo string
 	catalogList := cmd.name == "app list" || cmd.name == "env list"

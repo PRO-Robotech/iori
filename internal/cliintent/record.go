@@ -134,27 +134,29 @@ type PromotionComponent struct {
 }
 
 type Intent struct {
-	Version           int            `json:"version"`
-	EncodingVersion   int            `json:"encodingVersion"`
-	Kind              Kind           `json:"kind"`
-	Origin            string         `json:"origin"`
-	Actor             Actor          `json:"actor"`
-	Target            Target         `json:"target,omitzero"`
-	Method            string         `json:"method"`
-	Path              string         `json:"path"`
-	IdempotencyKey    string         `json:"idempotencyKey"`
-	WritePrecondition string         `json:"writePrecondition,omitempty"`
-	BodySHA256        string         `json:"bodySha256,omitempty"`
-	Source            Source         `json:"source,omitzero"`
-	Vault             *VaultMutation `json:"vault,omitempty"`
-	BodyHMAC          string         `json:"bodyHmac,omitempty"`
+	Version           int                          `json:"version"`
+	EncodingVersion   int                          `json:"encodingVersion"`
+	Kind              Kind                         `json:"kind"`
+	Origin            string                       `json:"origin"`
+	Actor             Actor                        `json:"actor"`
+	Target            Target                       `json:"target,omitzero"`
+	Method            string                       `json:"method"`
+	Path              string                       `json:"path"`
+	IdempotencyKey    string                       `json:"idempotencyKey"`
+	WritePrecondition string                       `json:"writePrecondition,omitempty"`
+	BodySHA256        string                       `json:"bodySha256,omitempty"`
+	Source            Source                       `json:"source,omitzero"`
+	Vault             *VaultMutation               `json:"vault,omitempty"`
+	Reservation       *ioriclient.ReservationInput `json:"reservation,omitempty"`
+	BodyHMAC          string                       `json:"bodyHmac,omitempty"`
 }
 
 type Receipt struct {
-	OperationID string        `json:"operationId"`
-	Revision    int64         `json:"revision,omitempty"`
-	RequestID   string        `json:"requestId,omitempty"`
-	Vault       *VaultReceipt `json:"vault,omitempty"`
+	OperationID       string        `json:"operationId"`
+	Revision          int64         `json:"revision,omitempty"`
+	RequestID         string        `json:"requestId,omitempty"`
+	Vault             *VaultReceipt `json:"vault,omitempty"`
+	ReservationTarget Target        `json:"reservationTarget,omitzero"`
 }
 
 type Attempt struct {
@@ -236,7 +238,13 @@ func (i Intent) valid() bool {
 	if i.Version == vaultVersion {
 		return i.validVault()
 	}
-	if i.Version != formatVersion || i.Vault != nil || i.BodyHMAC != "" ||
+	if i.Version != formatVersion {
+		return false
+	}
+	if i.Kind == ReserveApplication || i.Kind == ReserveEnvironment {
+		return i.validReservation()
+	}
+	if i.Reservation != nil || i.Vault != nil || i.BodyHMAC != "" ||
 		i.Method != http.MethodPost || i.Path != replacePath(i.Target) ||
 		len(i.WritePrecondition) < 16 || len(i.WritePrecondition) > 2048 || !preconditionKey.MatchString(i.WritePrecondition) ||
 		!sha256Digest.MatchString(i.BodySHA256) {
@@ -295,6 +303,9 @@ func (r Record) clone() Record {
 	if r.Vault != nil {
 		r.Vault = new(*r.Vault)
 	}
+	if r.Reservation != nil {
+		r.Reservation = new(*r.Reservation)
+	}
 	if r.Receipt != nil {
 		r.Receipt = new(*r.Receipt)
 		if r.Receipt.Vault != nil {
@@ -309,6 +320,12 @@ func (r Record) clone() Record {
 
 func (r Receipt) valid(intent Intent) bool {
 	if !ids.IsValid(r.OperationID, "ior") || !validCorrelation(r.RequestID) {
+		return false
+	}
+	if intent.Reservation != nil {
+		return r.Revision == 0 && r.Vault == nil && intent.matchesReservation(r.ReservationTarget)
+	}
+	if r.ReservationTarget != (Target{}) {
 		return false
 	}
 	if intent.Version == vaultVersion {
@@ -334,8 +351,10 @@ func (i Intent) AllowsConflict(reason string) bool {
 		return true
 	case "SPEC_CONFLICT":
 		return i.Kind == Deploy || i.Kind == Rollback || i.Kind == Promote
-	case "VAULT_VERSION_CONFLICT", "NAME_CONFLICT":
+	case "VAULT_VERSION_CONFLICT":
 		return i.Kind == Secret || i.Kind == Config
+	case "NAME_CONFLICT":
+		return i.Kind == Secret || i.Kind == Config || i.Kind == ReserveApplication || i.Kind == ReserveEnvironment
 	case "":
 		return false
 	default:

@@ -211,4 +211,8 @@ func TestW2Reservations(t *testing.T) {
 		generatedAppName != generatedIDs.GetApplication().GetApplicationId() || generatedEnvName != generatedIDs.GetInitialEnvironment().GetEnvironmentId() {
 		t.Fatalf("omitted names did not use the persisted IDs: %v", err)
 	}
+	authorities.denyEnvironment.Store(false)
+	t.Run("CLIHTTPS", func(t *testing.T) {
+		testW2ReservationsCLIHTTPS(t, svc, authorities, admin, app.GetApplicationId())
+	})
 }

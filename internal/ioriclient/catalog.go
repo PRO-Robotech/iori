@@ -27,7 +27,7 @@ func (c *Client) ListApplications(ctx context.Context, projectID string, page Ca
 	if err != nil {
 		return nil, ResponseMeta{}, err
 	}
-	raw, meta, err := c.do(ctx, http.MethodGet, "/iori/v1/applications", query, nil, "")
+	raw, meta, err := c.do(ctx, http.MethodGet, applicationListPath, query, nil, "")
 	if err != nil {
 		return nil, meta, err
 	}

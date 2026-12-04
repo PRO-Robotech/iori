@@ -116,8 +116,8 @@ func (j *Journal) CheckVaultBody(body []byte) error {
 	return nil
 }
 
-// SaveReceipt persists the validated operation ID, revision and correlation
-// supplied by the caller. A known outcome may only be confirmed again.
+// SaveReceipt persists the operation ID, validated outcome and correlation.
+// A known outcome may only be confirmed again.
 func (j *Journal) SaveReceipt(receipt Receipt) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()

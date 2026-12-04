@@ -1,0 +1,150 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"fmt"
+
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/registry"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/walauthority"
+)
+
+type PlatformConfig struct {
+	WAL      WALConfig      `json:"wal"`
+	Registry RegistryConfig `json:"registry"`
+	Evidence EvidenceConfig `json:"evidence"`
+}
+
+type ReadOwner struct {
+	Origin  string `json:"origin"`
+	PeerURI string `json:"peerUri"`
+	TLS     MTLS   `json:"tls"`
+}
+
+type WALConfig struct {
+	Owner   ReadOwner `json:"owner"`
+	Timeout Duration  `json:"timeout"`
+}
+
+type RegistryConfig struct {
+	Timeout             Duration                   `json:"timeout"`
+	Registries          map[string]RegistryOwner   `json:"registries"`
+	Profiles            map[string]PlatformProfile `json:"profiles"`
+	DefaultProfileID    string                     `json:"defaultProfileId"`
+	EnvironmentProfiles []EnvironmentProfile       `json:"environmentProfiles"`
+}
+
+type RegistryOwner struct {
+	ID       string `json:"id"`
+	Endpoint string `json:"endpoint"`
+	TLS      MTLS   `json:"tls"`
+}
+
+type PlatformProfile struct {
+	Platforms    []string            `json:"platforms"`
+	TrustedBuild *TrustedBuildPolicy `json:"trustedBuild,omitempty"`
+}
+
+type TrustedBuildPolicy struct {
+	ID       string `json:"id"`
+	Revision string `json:"revision"`
+}
+
+type EnvironmentProfile struct {
+	AccountID     string `json:"accountId"`
+	ProjectID     string `json:"projectId"`
+	ApplicationID string `json:"applicationId"`
+	EnvironmentID string `json:"environmentId"`
+	ProfileID     string `json:"profileId"`
+}
+
+type EvidenceConfig struct {
+	Owners         map[string]ReadOwner `json:"owners"`
+	Targets        []EvidenceTarget     `json:"targets"`
+	Timeout        Duration             `json:"timeout"`
+	ParallelOwners int                  `json:"parallelOwners"`
+}
+
+type EvidenceTarget struct {
+	Kind     string `json:"kind"`
+	TargetID string `json:"targetId"`
+	OwnerID  string `json:"ownerId"`
+}
+
+// LoadWAL constructs the independent WAL authority for this installation.
+func (c Config) LoadWAL() (*walauthority.Client, error) {
+	w := c.Platform.WAL
+	trust, err := w.Owner.TLS.Load()
+	if err != nil {
+		return nil, fmt.Errorf("load WAL authority TLS: %w", err)
+	}
+	return walauthority.New(walauthority.Config{
+		InstallationID: c.InstallationID, Origin: w.Owner.Origin, PeerURI: w.Owner.PeerURI,
+		ClientCertificate: trust.Certificates[0], RootCAs: trust.RootCAs, Timeout: w.Timeout.Value(),
+	})
+}
+
+// LoadRegistry builds the metadata client with the installed environment profiles.
+func (c Config) LoadRegistry() (*registry.Client, error) {
+	r := c.Platform.Registry
+	config := registry.Config{
+		InstallationID: c.InstallationID, Timeout: r.Timeout.Value(), DefaultProfileID: r.DefaultProfileID,
+		Registries:          make(map[string]registry.RegistryConfig, len(r.Registries)),
+		Profiles:            make(map[string]registry.PlatformProfile, len(r.Profiles)),
+		EnvironmentProfiles: make(map[store.Address]string, len(r.EnvironmentProfiles)),
+	}
+	for host, owner := range r.Registries {
+		trust, err := owner.TLS.Load()
+		if err != nil {
+			return nil, fmt.Errorf("load registry owner TLS: %w", err)
+		}
+		config.Registries[host] = registry.RegistryConfig{ID: owner.ID, Endpoint: owner.Endpoint, TLSConfig: trust}
+	}
+	for id, profile := range r.Profiles {
+		configured := registry.PlatformProfile{Platforms: profile.Platforms}
+		if profile.TrustedBuild != nil {
+			policy := registry.TrustedBuildPolicy(*profile.TrustedBuild)
+			configured.TrustedBuild = &policy
+		}
+		config.Profiles[id] = configured
+	}
+	for _, env := range r.EnvironmentProfiles {
+		address := store.Address{AccountID: env.AccountID, ProjectID: env.ProjectID,
+			ApplicationID: env.ApplicationID, EnvironmentID: env.EnvironmentID}
+		if _, exists := config.EnvironmentProfiles[address]; exists {
+			return nil, fmt.Errorf("registry profiles contain a duplicate environment address")
+		}
+		config.EnvironmentProfiles[address] = env.ProfileID
+	}
+	return registry.New(config)
+}
+
+// LoadStatusEvidence pins the directory of effect owners. The resolver must
+// obtain exact selector ownership from the installation's placement authority.
+func (c Config) LoadStatusEvidence(resolver effectreadback.TargetResolver) (*effectreadback.Client, error) {
+	e := c.Platform.Evidence
+	config := effectreadback.Config{
+		InstallationID: c.InstallationID, Timeout: e.Timeout.Value(), ParallelOwners: e.ParallelOwners,
+		Owners:  make([]effectreadback.OwnerConfig, 0, len(e.Owners)),
+		Targets: make([]effectreadback.TargetBinding, 0, len(e.Targets)),
+	}
+	for id, owner := range e.Owners {
+		trust, err := owner.TLS.Load()
+		if err != nil {
+			return nil, fmt.Errorf("load effect owner TLS: %w", err)
+		}
+		config.Owners = append(config.Owners, effectreadback.OwnerConfig{
+			ID: id, Origin: owner.Origin, PeerURI: owner.PeerURI,
+			ClientCertificate: trust.Certificates[0], RootCAs: trust.RootCAs,
+		})
+	}
+	for _, route := range e.Targets {
+		config.Targets = append(config.Targets, effectreadback.TargetBinding{
+			Target: store.FenceTarget{Kind: route.Kind, TargetID: route.TargetID}, OwnerID: route.OwnerID,
+		})
+	}
+	return effectreadback.New(config, resolver)
+}

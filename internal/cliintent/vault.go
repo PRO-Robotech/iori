@@ -86,7 +86,7 @@ func CreateVault(ctx context.Context, path string, kind Kind, origin string, act
 }
 
 func (i Intent) validVault() bool {
-	if i.Vault == nil || i.Target != (Target{}) || i.Source != (Source{}) ||
+	if i.Vault == nil || i.Reservation != nil || i.Target != (Target{}) || i.Source != (Source{}) ||
 		i.WritePrecondition != "" || i.BodySHA256 != "" || !vaultDigest.MatchString(i.BodyHMAC) {
 		return false
 	}
@@ -198,7 +198,7 @@ func vaultReceiptKeyDigest(keys []string) (string, error) {
 }
 
 func (r Receipt) sameOutcome(other Receipt) bool {
-	if r.OperationID != other.OperationID || r.Revision != other.Revision {
+	if r.OperationID != other.OperationID || r.Revision != other.Revision || r.ReservationTarget != other.ReservationTarget {
 		return false
 	}
 	if r.Vault == nil || other.Vault == nil {

@@ -54,6 +54,8 @@ func runMutation(ctx context.Context, cmd command, stdout, stderr io.Writer) int
 
 	var result mutationResult
 	switch cmd.name {
+	case "app create", "env create":
+		result, err = reserve(ctx, session, cmd, stderr)
 	case "deploy":
 		result, err = deploy(ctx, session, cmd, spec, stderr)
 	case "rollback":
@@ -71,6 +73,12 @@ func runMutation(ctx context.Context, cmd command, stdout, stderr io.Writer) int
 		return writeVaultResult(stdout, stderr, result, code)
 	}
 	if result.receipt == nil {
+		if result.operation != nil {
+			if err := writeResult(stdout, "operation get", result.operation); err != nil {
+				fmt.Fprintln(stderr, "cannot write the Iori response")
+				return 1
+			}
+		}
 		return code
 	}
 
@@ -168,6 +176,12 @@ func resume(ctx context.Context, session profileSession, path string, wait bool,
 			return result, errVaultWait
 		}
 		return resumeVault(ctx, session, journal, record, stderr)
+	}
+	if record.Reservation != nil {
+		if wait {
+			return result, errReservationWait
+		}
+		return resumeReservation(ctx, session, journal, record, stderr)
 	}
 	if record.Kind != cliintent.Deploy && record.Kind != cliintent.Rollback && record.Kind != cliintent.Promote {
 		return result, errUnsupportedKind
@@ -285,7 +299,7 @@ func mutationExitCode(err error) int {
 		errors.Is(err, errRollbackPlan), errors.Is(err, errPromotionPlan),
 		errors.Is(err, cliintent.ErrExists), errors.Is(err, cliintent.ErrNotFound), errors.Is(err, cliintent.ErrUnsafeFile),
 		errors.Is(err, cliintent.ErrInvalidRecord), errors.Is(err, cliintent.ErrBodyMismatch),
-		errors.Is(err, cliintent.ErrIntegrity), errors.Is(err, errVaultValues), errors.Is(err, errVaultWait):
+		errors.Is(err, cliintent.ErrIntegrity), errors.Is(err, errVaultValues), errors.Is(err, errVaultWait), errors.Is(err, errReservationWait):
 		return 2
 	default:
 		return cliwait.ExitCode(err)

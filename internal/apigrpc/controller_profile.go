@@ -6,7 +6,9 @@ package apigrpc
 import (
 	"context"
 	"crypto/x509"
+	"encoding/asn1"
 	"errors"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -17,7 +19,25 @@ import (
 // ControllerProfile binds one verified TLS identity to a Kaname service account
 // and its client. It does not grant access to an Environment.
 type ControllerProfile struct {
-	PeerURI, SubjectID, ClientID, AccountID string
+	PeerURI   string `json:"peerUri"`
+	SubjectID string `json:"subjectId"`
+	ClientID  string `json:"clientId"`
+	AccountID string `json:"accountId"`
+}
+
+// Valid reports whether the profile contains a usable exact URI and a complete
+// service account, client and account binding.
+func (p ControllerProfile) Valid() bool {
+	if len(p.PeerURI) > maxControllerPeerSize {
+		return false
+	}
+	uri, err := url.Parse(p.PeerURI)
+	if err != nil || !validControllerURI(uri) || uri.String() != p.PeerURI {
+		return false
+	}
+	subject, ok := strings.CutPrefix(p.SubjectID, "service_account:")
+	return ok && controllerIdentityID.MatchString(subject) &&
+		controllerIdentityID.MatchString(p.ClientID) && controllerIdentityID.MatchString(p.AccountID)
 }
 
 // ControllerProfileReader reads the current installation profile for an exact
@@ -57,7 +77,12 @@ func NewBoundControllerVerifier(credentials controllerAuthenticator, profiles Co
 	return &boundControllerVerifier{credentials: credentials, profiles: profiles}, nil
 }
 
-var controllerIdentityID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
+const maxControllerPeerSize = 2048
+
+var (
+	controllerIdentityID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
+	controllerSANOID     = asn1.ObjectIdentifier{2, 5, 29, 17}
+)
 
 func (v *boundControllerVerifier) VerifyController(ctx context.Context, leaf *x509.Certificate, bearer string) (access.Actor, error) {
 	peer, ok := controllerPeer(leaf, time.Now())
@@ -71,9 +96,7 @@ func (v *boundControllerVerifier) VerifyController(ctx context.Context, leaf *x5
 	if !found {
 		return access.Actor{}, access.ErrUnauthenticated
 	}
-	subject, ok := strings.CutPrefix(profile.SubjectID, "service_account:")
-	if profile.PeerURI != peer || !ok || !controllerIdentityID.MatchString(subject) ||
-		!controllerIdentityID.MatchString(profile.ClientID) || !controllerIdentityID.MatchString(profile.AccountID) {
+	if profile.PeerURI != peer || !profile.Valid() {
 		return access.Actor{}, access.ErrUnavailable
 	}
 	actor, err := v.credentials.Authenticate(ctx, bearer)
@@ -90,13 +113,38 @@ func (v *boundControllerVerifier) VerifyController(ctx context.Context, leaf *x5
 }
 
 func controllerPeer(leaf *x509.Certificate, now time.Time) (string, bool) {
-	if leaf == nil || now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) || len(leaf.URIs) != 1 || leaf.URIs[0] == nil {
+	if leaf == nil || now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) ||
+		len(leaf.URIs) != 1 || !validControllerURI(leaf.URIs[0]) {
 		return "", false
 	}
-	uri := leaf.URIs[0]
-	if !uri.IsAbs() || uri.Host == "" || uri.Path == "" || uri.Opaque != "" || uri.User != nil ||
-		uri.RawQuery != "" || uri.ForceQuery || uri.Fragment != "" || uri.RawFragment != "" {
+
+	// Compare the encoded SAN because URL parsing can erase an empty fragment
+	// or normalize scheme spelling.
+	peer := leaf.URIs[0].String()
+	if len(peer) > maxControllerPeerSize {
 		return "", false
 	}
-	return uri.String(), true
+	for _, extension := range leaf.Extensions {
+		if !extension.Id.Equal(controllerSANOID) {
+			continue
+		}
+		var names []asn1.RawValue
+		remainder, err := asn1.Unmarshal(extension.Value, &names)
+		if err != nil || len(remainder) != 0 {
+			return "", false
+		}
+		for _, name := range names {
+			if name.Class == asn1.ClassContextSpecific && name.Tag == 6 && !name.IsCompound &&
+				string(name.Bytes) == peer {
+				return peer, true
+			}
+		}
+		break
+	}
+	return "", false
+}
+
+func validControllerURI(uri *url.URL) bool {
+	return uri != nil && uri.IsAbs() && uri.Host != "" && uri.Path != "" && uri.Opaque == "" && uri.User == nil &&
+		uri.RawQuery == "" && !uri.ForceQuery && uri.Fragment == "" && uri.RawFragment == ""
 }

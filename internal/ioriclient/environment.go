@@ -214,8 +214,9 @@ func readOperation(raw []byte) (*operation.Operation, error) {
 		Error                json.RawMessage `json:"error"`
 		PrincipalDisplayName json.RawMessage `json:"principalDisplayName"`
 		Response             struct {
-			Revision json.RawMessage `json:"revision"`
-			Item     struct {
+			CommittedAt string          `json:"committedAt"`
+			Revision    json.RawMessage `json:"revision"`
+			Item        struct {
 				Version json.RawMessage `json:"version"`
 			} `json:"item"`
 		} `json:"response"`
@@ -240,9 +241,16 @@ func readOperation(raw []byte) (*operation.Operation, error) {
 		}
 		// Vault output contains the documented receipt and fixed description.
 		result.Description = "Write Vault item"
+	case applicationReservationReceiptType, environmentReservationReceiptType:
+		if _, err := parseReservationReceipt(result); err != nil || !operationTimeUTC.MatchString(shape.Response.CommittedAt) {
+			return nil, protocolError("invalid Iori reservation receipt")
+		}
+		if result.GetResponse().GetTypeUrl() == applicationReservationReceiptType {
+			result.Description = "Reserve application"
+		} else {
+			result.Description = "Reserve environment"
+		}
 	case "type.googleapis.com/kacho.cloud.iori.v1.AssignmentReceipt",
-		"type.googleapis.com/kacho.cloud.iori.v1.ApplicationReservationReceipt",
-		"type.googleapis.com/kacho.cloud.iori.v1.EnvironmentReservationReceipt",
 		"type.googleapis.com/kacho.cloud.iori.v1.RegistrationReceipt":
 	default:
 		return nil, protocolError("unsupported Iori operation receipt")

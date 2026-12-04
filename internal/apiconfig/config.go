@@ -31,6 +31,8 @@ type Config struct {
 	PreconditionKeys KeyRing            `json:"preconditionKeys"`
 	CursorKeys       KeyRing            `json:"cursorKeys"`
 	VaultDigestKeys  KeyRing            `json:"vaultDigestKeys"`
+	Runtime          RuntimeConfig      `json:"runtime"`
+	Platform         PlatformConfig     `json:"platform"`
 }
 
 type HTTPSListener struct {

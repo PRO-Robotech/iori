@@ -1,0 +1,172 @@
+//go:build unix
+
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"math/big"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+)
+
+type unreadPlacement struct{}
+
+func (unreadPlacement) ResolveReadTargets(context.Context, statusevidence.ReadRequest) ([]effectreadback.TargetSelection, error) {
+	panic("startup must not guess any target placement")
+}
+
+func TestInstalledRuntimeConfiguration(t *testing.T) {
+	path := writeInstalledFixture(t)
+	config, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := config.LoadRuntime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.PrivateKaname.Issuer != loaded.PublicKaname.Issuer || loaded.PrivateKaname.Audience != "controller" ||
+		loaded.AssignmentProof == nil || loaded.Registration.Proofs == nil ||
+		loaded.Preconditions == nil || loaded.Cursors == nil || loaded.VaultKeys == nil {
+		t.Fatal("installation trust or keys were lost")
+	}
+	peer := "spiffe://test/controller-1"
+	if profile, found, err := loaded.Controllers.ReadControllerProfile(t.Context(), peer); err != nil || !found ||
+		profile.SubjectID != "service_account:controller-1" {
+		t.Fatalf("controller profile = %v %v %v", profile, found, err)
+	}
+	overlap := config
+	overlap.Runtime.AssignmentProof.Keys = append([]ProofKey[FenceScope](nil), config.Runtime.AssignmentProof.Keys...)
+	overlap.Runtime.AssignmentProof.Keys[0].PublicKey = config.Runtime.Registration.Keys[0].PublicKey
+	if _, err := overlap.LoadRuntime(); err == nil || !strings.Contains(err.Error(), "require separate Ed25519 keys") {
+		t.Fatalf("startup with the same key in both proof profiles = %v", err)
+	}
+	if _, err := config.LoadWAL(); err != nil {
+		t.Fatal(err)
+	}
+	manifests, err := config.LoadRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifests.Close()
+	profile := config.Platform.Registry.Profiles["default"]
+	profile.TrustedBuild = &TrustedBuildPolicy{}
+	config.Platform.Registry.Profiles["default"] = profile
+	if _, err := config.LoadRegistry(); err == nil || !strings.Contains(err.Error(), "invalid trusted-build policy") {
+		t.Fatalf("explicit empty trusted-build policy = %v", err)
+	}
+	if err := decodeStrictJSON([]byte(`{"platforms":["linux/amd64"],"trustedBuild":null}`), &profile, "registry profile"); err == nil {
+		t.Fatal("trustedBuild accepted null")
+	}
+	if _, err := config.LoadStatusEvidence(unreadPlacement{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := OpenRuntime(t.Context(), path, InstalledAuthorities{}); err == nil || !strings.Contains(err.Error(), "configure effect evidence") {
+		t.Fatalf("startup without a placement authority = %v", err)
+	}
+	if _, _, err := OpenRuntime(t.Context(), path, InstalledAuthorities{Placement: unreadPlacement{}}); err == nil || !strings.Contains(err.Error(), "exact Kaname registration") {
+		t.Fatalf("startup without exact Kaname registration = %v", err)
+	}
+}
+
+func writeInstalledFixture(t *testing.T) string {
+	t.Helper()
+	directory := protectedFixtureDir(t)
+	cert, key := writeInstallationCertificate(t, directory)
+	registrationKey, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fenceKey, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tls := MTLS{CertificateFile: cert, KeyFile: key, CAFile: cert}
+	profiles := writeFile(t, directory, "controllers.json", []byte(`{"version":1,"installationId":"test","profiles":[
+		{"peerUri":"spiffe://test/controller-1","subjectId":"service_account:controller-1","clientId":"cont-key","accountId":"acct"}]}`), 0600)
+	dsn := writeFile(t, directory, "pg-dsn", []byte("postgres://user@db.test/iori?sslmode=verify-full"), 0600)
+	makeRing := func(name string, marker byte) KeyRing {
+		file := writeFile(t, directory, name, bytes.Repeat([]byte{marker}, 32), 0600)
+		return KeyRing{Active: "v1", Files: map[string]string{"v1": file}}
+	}
+	owner := func(name string) ReadOwner {
+		return ReadOwner{Origin: "https://" + name + ".test", PeerURI: "spiffe://test/" + name, TLS: tls}
+	}
+	admission := func(audience string) map[string]any {
+		return map[string]any{
+			"introspectionUrl": "https://kaname.test/internal/tokens/introspect", "iamAddress": "kaname.test:9443", "timeout": "1s",
+			"audience": audience, "serviceAccountClients": map[string]string{"cont-key": "controller-1"}, "tls": tls,
+		}
+	}
+	raw, err := json.Marshal(map[string]any{
+		"version": 1, "installationId": "test", "shutdownTimeout": "4s",
+		"public":  HTTPSListener{Address: "0.0.0.0:8443", CertificateFile: cert, KeyFile: key},
+		"private": ControllerListener{Address: "0.0.0.0:9443", CertificateFile: cert, KeyFile: key, ClientCAFile: cert},
+		"ops":     OpsListener{Address: "127.0.0.1:8081"}, "database": Database{DSNFile: dsn, CAFile: cert},
+		"preconditionKeys": makeRing("preconditions", 1), "cursorKeys": makeRing("cursors", 2), "vaultDigestKeys": makeRing("vault-digest", 3),
+		"runtime": map[string]any{
+			"controllerProfilesFile": profiles, "kanameIssuer": "https://issuer.test",
+			"publicKaname": admission("public"), "privateKaname": admission("controller"),
+			"registration": RegistrationConfig{
+				CatalogRevision: "catalog-v1", ModelRevision: "model-v1", ModelDigest: "sha256:" + strings.Repeat("f", 64),
+				Audience: "registration", Provisioners: []Provisioner{{SubjectID: "service_account:provisioner", ClientID: "prov-key", Name: "prov"}},
+				Keys: []ProofKey[RegistrationScope]{{Issuer: "prov", KeyID: "v1", PublicKey: base64.RawURLEncoding.EncodeToString(registrationKey),
+					Scopes: []RegistrationScope{{Kind: "application", AccountID: "acct", ProjectID: "proj", ProvisionerProfile: "prov"}}}},
+			},
+			"assignmentProof": AssignmentProof{Audience: "assignments",
+				Keys: []ProofKey[FenceScope]{{Issuer: "workloads", KeyID: "v1", PublicKey: base64.RawURLEncoding.EncodeToString(fenceKey),
+					Scopes: []FenceScope{{Kind: "workloads", TargetID: "primary", Mechanism: "fenced_at_owner"}}}}},
+		},
+		"platform": map[string]any{
+			"wal": map[string]any{"owner": owner("wal"), "timeout": "1s"},
+			"registry": map[string]any{
+				"timeout": "1s", "defaultProfileId": "default", "profiles": map[string]PlatformProfile{"default": {Platforms: []string{"linux/amd64"}}},
+				"registries": map[string]RegistryOwner{"registry.test": {ID: "provider", Endpoint: "https://images.test/v1/check-manifest", TLS: tls}},
+			},
+			"evidence": map[string]any{
+				"owners":  map[string]ReadOwner{"workloads": owner("workloads")},
+				"targets": []EvidenceTarget{{Kind: "workloads", TargetID: "primary", OwnerID: "workloads"}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return writeFile(t, directory, "installed.json", raw, 0600)
+}
+
+func writeInstallationCertificate(t *testing.T, directory string) (cert, key string) {
+	t.Helper()
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, public, private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyBytes, err := x509.MarshalPKCS8PrivateKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return writeFile(t, directory, "leaf.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0644),
+		writeFile(t, directory, "leaf.key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyBytes}), 0600)
+}
