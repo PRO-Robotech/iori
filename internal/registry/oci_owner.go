@@ -303,7 +303,7 @@ func selectPlatforms(document map[string]json.RawMessage, platforms []string, ro
 func (o *OCIBackend) checkImage(ctx context.Context, repo, digest, platform string,
 	document map[string]json.RawMessage, indexed bool, item manifestItem) (platformResult, string) {
 	config, valid := decodeOCIDescriptor(document["config"], ociConfigType)
-	layerCount, validLayers := ociManifestLayerCount(document)
+	layers, validLayers := ociManifestLayers(document)
 	if !valid || !validLayers {
 		return platformResult{}, ociMismatch
 	}
@@ -315,7 +315,7 @@ func (o *OCIBackend) checkImage(ctx context.Context, repo, digest, platform stri
 	identity, explicitVariant := readOCIPlatform(image)
 	expected := strings.Split(platform, "/")
 	if !valid || len(identity) < 2 || identity[0] != expected[0] || identity[1] != expected[1] ||
-		!ociImageHasRootFS(image, layerCount) {
+		!ociImageHasRootFS(image, layers) {
 		return platformResult{}, ociMismatch
 	}
 	variant := ""
@@ -334,15 +334,16 @@ func (o *OCIBackend) checkImage(ctx context.Context, repo, digest, platform stri
 	}, ociConfirmed
 }
 
-func ociManifestLayerCount(document map[string]json.RawMessage) (int, bool) {
-	layers, valid := ociField[[]json.RawMessage](document, "layers")
+func ociManifestLayers(document map[string]json.RawMessage) ([]ociDescriptor, bool) {
+	raw, valid := ociField[[]json.RawMessage](document, "layers")
 	if !valid {
-		return 0, false
+		return nil, false
 	}
-	for _, layer := range layers {
+	layers := make([]ociDescriptor, 0, len(raw))
+	for _, layer := range raw {
 		descriptor, valid := readOCIDescriptor(layer)
 		if !valid {
-			return 0, false
+			return nil, false
 		}
 		switch descriptor.mediaType {
 		case "application/vnd.oci.image.layer.v1.tar",
@@ -352,21 +353,24 @@ func ociManifestLayerCount(document map[string]json.RawMessage) (int, bool) {
 			"application/vnd.oci.image.layer.nondistributable.v1.tar+gzip",
 			"application/vnd.oci.image.layer.nondistributable.v1.tar+zstd":
 		default:
-			return 0, false
+			return nil, false
 		}
+		layers = append(layers, descriptor)
 	}
-	return len(layers), true
+	return layers, true
 }
 
-func ociImageHasRootFS(image map[string]json.RawMessage, layerCount int) bool {
+func ociImageHasRootFS(image map[string]json.RawMessage, layers []ociDescriptor) bool {
 	root, valid := ociField[map[string]json.RawMessage](image, "rootfs")
 	kind, _ := ociField[string](root, "type")
 	diffs, validDiffs := ociField[[]string](root, "diff_ids")
-	if !valid || kind != "layers" || !validDiffs || len(diffs) != layerCount {
+	if !valid || kind != "layers" || !validDiffs || len(diffs) != len(layers) {
 		return false
 	}
-	for _, digest := range diffs {
-		if !digestPattern.MatchString(digest) {
+	for i, layer := range layers {
+		diffID := diffs[i]
+		// For uncompressed layers the descriptor and DiffID hash the same tar.
+		if !digestPattern.MatchString(diffID) || (strings.HasSuffix(layer.mediaType, ".tar") && layer.digest != diffID) {
 			return false
 		}
 	}

@@ -76,6 +76,7 @@ func TestOCIBackendLaunchOverridesAreIndependent(t *testing.T) {
 
 func TestOCIBackendValidatesLayerMetadataWithoutFetchingLayers(t *testing.T) {
 	digest := "sha256:" + strings.Repeat("a", 64)
+	twoLayers := append(standardOCITestLayers(), ociTestLayer("application/vnd.oci.image.layer.v1.tar", digest, 1024)...)
 	for _, tt := range []struct {
 		name, want string
 		layer      any
@@ -84,6 +85,12 @@ func TestOCIBackendValidatesLayerMetadataWithoutFetchingLayers(t *testing.T) {
 	}{
 		{"valid compressed layer", ociConfirmed, ociTestLayer("application/vnd.oci.image.layer.v1.tar+gzip", testOCILayerDigest, 1<<30),
 			ociTestRoot("layers", []string{digest}), true},
+		{"uncompressed layers match positional diff IDs", ociConfirmed, twoLayers,
+			ociTestRoot("layers", []string{testOCILayerDigest, digest}), true},
+		{"uncompressed layer digest differs", ociMismatch, standardOCITestLayers(),
+			ociTestRoot("layers", []string{digest}), true},
+		{"uncompressed layer diff IDs in reverse order", ociMismatch, twoLayers,
+			ociTestRoot("layers", []string{digest, testOCILayerDigest}), true},
 		{"valid layerless image", ociConfirmed, []any{}, ociTestRoot("layers", []string{}), true},
 		{"missing layers", ociMismatch, nil, ociTestRoot("layers", []string{digest}), false},
 		{"null layers", ociMismatch, json.RawMessage("null"), ociTestRoot("layers", []string{digest}), false},
