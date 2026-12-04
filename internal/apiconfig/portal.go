@@ -114,7 +114,10 @@ func (c PortalKaname) open(redirectURI string) (*cliportal.Kaname, error) {
 	return cliportal.NewKaname(cliportal.KanameConfig{
 		Origin: c.Origin, RedirectURI: redirectURI, ClientID: c.ClientID, ClientSecret: string(value),
 		TLSConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}, Timeout: c.Timeout.Value(),
-		TokenProfile: ioricred.Config{Issuer: c.Issuer, Audience: c.Audience, PortalClientID: c.ClientID, Keys: c.Keys},
+		TokenProfile: ioricred.Config{
+			Issuer: c.Issuer, Audience: c.Audience, PortalClientID: c.ClientID, Keys: c.Keys,
+			ReadKeyPEM: func(path string, limit int) ([]byte, error) { return readMaterial(path, limit, false) },
+		},
 		LiveAdmission: access.KanameConfig{
 			IntrospectionURL: c.IntrospectionURL, IAMAddress: c.IAMAddress, Issuer: c.Issuer, Audience: c.Audience,
 			PortalClientID: c.ClientID, Timeout: c.Timeout.Value(), TLSConfig: inspectionTLS,

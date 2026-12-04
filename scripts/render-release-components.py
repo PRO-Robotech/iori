@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+# Copyright (c) PRO-Robotech
+# SPDX-License-Identifier: Apache-2.0
+
+"""Render Kubernetes resources from the metadata of a verified component bundle."""
+
+import argparse
+import ipaddress
+import json
+from pathlib import Path
+import re
+import sys
+
+
+DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+DNS_SUBDOMAIN = rf"{DNS_LABEL}(?:\.{DNS_LABEL})*"
+REPOSITORY_PATH = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+PLATFORM = {"os": "linux", "architecture": "amd64"}
+RUN_AS = 65532
+PORTAL_MOUNT = "/var/run/iori/portal"
+MIGRATION_MOUNT = "/var/run/iori/migrate"
+
+
+def checked_name(value, pattern, maximum, description):
+    if len(value) > maximum or not re.fullmatch(pattern, value):
+        raise argparse.ArgumentTypeError(f"expected {description}")
+    return value
+
+
+def namespace_name(value):
+    return checked_name(value, DNS_LABEL, 63, "a DNS label for the namespace")
+
+
+def secret_name(value):
+    return checked_name(value, DNS_SUBDOMAIN, 253, "a DNS subdomain for the Secret name")
+
+
+def service_name(value):
+    return checked_name(value, rf"(?=[a-z]){DNS_LABEL}", 63, "a DNS label beginning with a letter")
+
+
+def attempt_name(value):
+    return checked_name(value, DNS_LABEL, 12, "a DNS label of up to 12 characters for the attempt")
+
+
+def image_repository(value):
+    registry, slash, path = value.partition("/")
+    error = argparse.ArgumentTypeError("expected a registry and repository path without a tag or digest")
+    if not slash or len(value) > 255 or not re.fullmatch(rf"{REPOSITORY_PATH}(?:/{REPOSITORY_PATH})*", path):
+        raise error
+
+    if registry.startswith("["):
+        match = re.fullmatch(r"\[([0-9a-fA-F:.]+)\](?::([0-9]+))?", registry)
+        if match is None:
+            raise error
+        host, port = match.groups()
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            raise error from None
+    else:
+        match = re.fullmatch(rf"({DNS_SUBDOMAIN})(?::([0-9]+))?", registry)
+        if match is None:
+            raise error
+        host, port = match.groups()
+        if host != "localhost" and "." not in host and port is None:
+            raise error
+    if port is not None and not 1 <= int(port) <= 65535:
+        raise error
+    return value
+
+
+def release_image(path, component):
+    release = json.loads(path.read_text(encoding="utf-8"))
+    if (type(release["version"]) is not int or release["version"] != 1
+            or release["artifact"] != "iori-release-components" or release["platform"] != PLATFORM):
+        raise ValueError("unsupported component release metadata")
+
+    revision = release["sourceRevision"]
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("expected a complete lowercase Git commit ID")
+
+    digest = release["components"][component]["digest"]
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise ValueError(f"invalid image digest for {component}")
+    return revision, digest
+
+
+def pod_spec(args, component, digest, mount, command_args, secret_keys=()):
+    secret = {"secretName": args.secret, "defaultMode": 0o440}
+    if secret_keys:
+        secret["items"] = [{"key": key, "path": key} for key in secret_keys]
+    return {
+        "automountServiceAccountToken": False,
+        "nodeSelector": {"kubernetes.io/os": "linux", "kubernetes.io/arch": "amd64"},
+        "securityContext": {
+            "runAsNonRoot": True,
+            "runAsUser": RUN_AS,
+            "runAsGroup": RUN_AS,
+            "fsGroup": RUN_AS,
+            "seccompProfile": {"type": "RuntimeDefault"},
+        },
+        "containers": [{
+            "name": component,
+            "image": f"{args.image_repository}@{digest}",
+            "imagePullPolicy": "IfNotPresent",
+            "args": command_args,
+            "securityContext": {
+                "allowPrivilegeEscalation": False,
+                "readOnlyRootFilesystem": True,
+                "capabilities": {"drop": ["ALL"]},
+            },
+            "resources": {
+                "requests": {"cpu": "50m", "memory": "32Mi"},
+                "limits": {"cpu": "500m", "memory": "128Mi"},
+            },
+            "volumeMounts": [{"name": "material", "mountPath": mount, "readOnly": True}],
+        }],
+        "volumes": [{"name": "material", "secret": secret}],
+    }
+
+
+def portal(args, revision, digest):
+    labels = {"app.kubernetes.io/name": "iori-portal", "app.kubernetes.io/instance": args.name}
+    metadata = {"name": args.name, "namespace": args.namespace, "labels": labels}
+    # Mount the entire Secret so the configuration can refer to additional signing pins.
+    pod = pod_spec(
+        args, "iori-portal", digest, PORTAL_MOUNT, ["--config", f"{PORTAL_MOUNT}/portal.json"],
+    )
+    pod["containers"][0].update({
+        "ports": [{"name": "https", "containerPort": 8443, "protocol": "TCP"}],
+        "readinessProbe": {"tcpSocket": {"port": "https"}, "periodSeconds": 5},
+        "livenessProbe": {"tcpSocket": {"port": "https"}, "periodSeconds": 10},
+    })
+    deployment = {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": metadata,
+        "spec": {
+            "replicas": 1,
+            "strategy": {"type": "Recreate"},
+            "selector": {"matchLabels": labels},
+            "template": {
+                "metadata": {"labels": {**labels, "app.kubernetes.io/version": revision}},
+                "spec": pod,
+            },
+        },
+    }
+    service = {
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": metadata,
+        "spec": {
+            "type": args.service_type,
+            "selector": labels,
+            "ports": [{"name": "https", "port": 443, "targetPort": "https", "protocol": "TCP"}],
+        },
+    }
+    return {"apiVersion": "v1", "kind": "List", "items": [deployment, service]}
+
+
+def migrate(args, revision, digest):
+    component = "iori-migrate"
+    name = f"{component}-{digest.removeprefix('sha256:')[:32]}"
+    if args.attempt is not None:
+        name = f"{name}-{args.attempt}"
+    labels = {"app.kubernetes.io/name": component, "app.kubernetes.io/version": revision}
+    pod = pod_spec(
+        args, component, digest, MIGRATION_MOUNT,
+        ["--dsn-file", f"{MIGRATION_MOUNT}/dsn", "--ca-file", f"{MIGRATION_MOUNT}/ca.crt"],
+        secret_keys=("dsn", "ca.crt"),
+    )
+    pod["restartPolicy"] = "Never"
+    return {
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {
+            "name": name,
+            "namespace": args.namespace,
+            "labels": labels,
+        },
+        "spec": {
+            "backoffLimit": 0,
+            "activeDeadlineSeconds": 300,
+            "template": {"metadata": {"labels": labels}, "spec": pod},
+        },
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="operation", required=True)
+    portal_parser = subparsers.add_parser("portal", help="render the portal Deployment and Service")
+    portal_parser.add_argument("--name", type=service_name, default="iori-portal")
+    portal_parser.add_argument("--service-type", choices=("ClusterIP", "LoadBalancer"), default="ClusterIP")
+    migrate_parser = subparsers.add_parser("migrate", help="render the database migration Job")
+    migrate_parser.add_argument("--attempt", type=attempt_name, help="name a separate Job for this migration attempt")
+    for subparser, component, render in (
+        (portal_parser, "iori-portal", portal),
+        (migrate_parser, "iori-migrate", migrate),
+    ):
+        subparser.add_argument("--release", type=Path, required=True)
+        subparser.add_argument("--namespace", type=namespace_name, required=True)
+        subparser.add_argument("--image-repository", type=image_repository, required=True, metavar="REGISTRY/PATH")
+        subparser.add_argument("--secret", type=secret_name, default=f"{component}-material")
+        subparser.set_defaults(component=component, render=render)
+    args = parser.parse_args()
+    try:
+        revision, digest = release_image(args.release, args.component)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        parser.exit(1, f"invalid release metadata: {error}\n")
+    json.dump(args.render(args, revision, digest), sys.stdout, indent=2)
+    print()
+
+
+if __name__ == "__main__":
+    main()

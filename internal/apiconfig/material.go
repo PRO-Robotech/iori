@@ -75,7 +75,12 @@ func (c Config) LoadServer() (apiserver.Config, error) {
 // database endpoint to verify its TLS identity with the explicit CA bundle.
 // The store checks server-side runtime role privileges after connecting.
 func (c Config) LoadDatabase() (*pgxpool.Config, error) {
-	raw, err := readMaterial(c.Database.DSNFile, maxDSNSize, true)
+	return c.Database.Load()
+}
+
+// Load reads an installed database profile from protected DSN and CA files.
+func (d Database) Load() (*pgxpool.Config, error) {
+	raw, err := readMaterial(d.DSNFile, maxDSNSize, true)
 	if err != nil {
 		return nil, errors.New("could not read trusted database DSN")
 	}
@@ -88,7 +93,7 @@ func (c Config) LoadDatabase() (*pgxpool.Config, error) {
 	if err != nil {
 		return nil, errors.New("database DSN is invalid")
 	}
-	roots, err := LoadRoots(c.Database.CAFile)
+	roots, err := LoadRoots(d.CAFile)
 	if err != nil {
 		return nil, fmt.Errorf("load database server trust: %w", err)
 	}

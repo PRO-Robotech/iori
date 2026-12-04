@@ -13,6 +13,8 @@ import (
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -28,7 +30,8 @@ func TestOpenPortalRequiresProtectedInstallation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publicKey := writeFile(t, dir, "signer.pem", pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: encoded}), 0644)
+	publicPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: encoded})
+	publicKey := writeFile(t, dir, "signer.pem", publicPEM, 0644)
 	secret := writeFile(t, dir, "client.secret", []byte("fixture-secret-for-cli-login\n"), 0600)
 	const origin = "https://portal.test"
 	const issuer = "https://kaname.test"
@@ -69,5 +72,59 @@ func TestOpenPortalRequiresProtectedInstallation(t *testing.T) {
 	unsafeConfig := []byte(strings.Replace(string(data), secret, unsafePath, 1))
 	if _, _, err := OpenPortal(writeFile(t, dir, "unsafe.json", unsafeConfig, 0600)); err == nil || !strings.Contains(err.Error(), "trusted Kaname OAuth client secret") {
 		t.Fatalf("portal accepted an unsafe OAuth credential file: %v", err)
+	}
+
+	for _, test := range []struct {
+		name, visible, data, payload string
+		mode                         os.FileMode
+		accepted                     bool
+	}{
+		{name: "projected signing key", mode: 0644, accepted: true},
+		{name: "group writable signing key", mode: 0664},
+		{name: "world writable signing key", mode: 0646},
+		{name: "direct signing key symlink", visible: publicKey},
+		{name: "escaping generation link", data: filepath.Dir(publicKey)},
+		{name: "symlink inside generation", payload: publicKey},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			mount := protectedFixtureDir(t)
+			generation := filepath.Join(mount, testGeneration)
+			if err := os.Mkdir(generation, 0755); err != nil {
+				t.Fatal(err)
+			}
+			dataTarget := test.data
+			if dataTarget == "" {
+				dataTarget = testGeneration
+			}
+			link(t, dataTarget, filepath.Join(mount, "..data"))
+			keyTarget := test.visible
+			if keyTarget == "" {
+				keyTarget = "..data/signer.pem"
+			}
+			projectedKey := filepath.Join(mount, "signer.pem")
+			link(t, keyTarget, projectedKey)
+			if test.payload != "" {
+				link(t, test.payload, filepath.Join(generation, "signer.pem"))
+			} else {
+				payload := writeFile(t, generation, "signer.pem", publicPEM, 0644)
+				if test.mode != 0 {
+					if err := os.Chmod(payload, test.mode); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			projectedConfig := []byte(strings.Replace(string(data), publicKey, projectedKey, 1))
+			_, closePortal, err := OpenPortal(writeFile(t, mount, "portal.json", projectedConfig, 0600))
+			if closePortal != nil {
+				defer closePortal()
+			}
+			if test.accepted {
+				if err != nil || closePortal == nil {
+					t.Fatalf("protected projected JWT key did not open the portal: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "invalid Kaname OAuth token profile") || strings.Contains(err.Error(), mount) {
+				t.Fatalf("unsafe signing-key source result: %v", err)
+			}
+		})
 	}
 }

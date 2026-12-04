@@ -1,6 +1,6 @@
 # Подготовка и развёртывание платформы Iori
 
-Эта инструкция для владельца установки. Она ведёт от проверки контракта до допуска конкретного кандидата production v1. В текущем checkout доступна воспроизводимая сборка protobuf. Для развёртывания на изолированном стенде нужны образы API и мигратора, декларации развёртывания и совместимый внешний контроллер. Допуск production требует подтверждённых D1–D6 и E1–E4 на этом кандидате. Путь автора от готового образа до работающего приложения описан отдельно. [Развёртывание приложения](README.md) · [Состав production v1](../product/production/README.md)
+Эта инструкция для владельца установки. Она ведёт от проверки контракта и установки компонентов до допуска конкретного кандидата production v1. Для развёртывания полной платформы нужны образы API, мигратора и портала, декларации развёртывания и совместимый внешний контроллер. Допуск production требует подтверждённых D1–D6 и E1–E4 на этом кандидате. [Развёртывание приложения](README.md) · [Состав production v1](../product/production/README.md)
 
 ## 1. Собрать и проверить контракт локально
 
@@ -103,6 +103,48 @@ GOWORK=off go test -race -mod=readonly -count=1 ./internal/apiconfig ./internal/
 ## 2. Зафиксировать кандидата и подготовить зависимости
 
 Для установки соберите паспорт одного кандидата. В него входят ревизия исходников, SHA-256 дескриптора и OpenAPI, digest образов Iori, мигратора, контроллера и используемых клиентов, подписанное происхождение сборки и SBOM, версия схемы, точные версии и конфигурации внешних сервисов. Пакет поставки должен содержать инсталляционный артефакт и команду установки, которую проверил его владелец. Для кода provisioner и Injector также закрепите исполняемую версию. Параметры площадки и доверия фиксируйте в паспорте по безопасным локаторам, без самих закрытых ключей и токенов. [Артефакты выпуска и совместимость](../product/production/implementation.md#4-обновление-приватное-наблюдение-и-поставка-образов)
+
+### Собрать и проверить пакет компонентов
+
+На Linux с Go `1.26.8` возьмите полный SHA исходной ревизии из записи сборки и откройте checkout этой ревизии. Нужны Git, Bash, GNU coreutils, tar и Python 3.11 или новее, а также доступ к тем же закреплённым зависимостям, что и при [сборке контракта](#1-собрать-и-проверить-контракт-локально). Сборщик берёт файлы из Git-объекта и выдаёт Linux amd64 CLI и два OCI layout для `iori-portal` и `iori-migrate`. Укажите ещё не существующий каталог назначения.
+
+```bash
+./scripts/build-release-components.sh "$IORI_REVISION" "$IORI_BUNDLE"
+python3 scripts/verify-release-components.py "$IORI_BUNDLE" --revision "$IORI_REVISION"
+```
+
+В `release.json` записаны ревизия, digest образов, SHA-256 CLI и материалов сборки. `SHA256SUMS` охватывает файлы пакета. Перед использованием пакета с внешнего носителя сверьте подписанное происхождение из доверенного канала выпуска и исходный SHA. Проверка содержимого сверяет байты с паспортом, включая OCI-граф каждого образа. Инвентарь Go-модулей помогает собрать SBOM полного кандидата.
+
+### Подготовить образы и объекты установки
+
+Скопируйте образы из проверенных OCI layout в свои репозитории с сохранением digest. Импортирующей стороне нужны права на чтение обоих образов. `$IORI_PORTAL_REPOSITORY` и `$IORI_MIGRATION_REPOSITORY` содержат `registry/path` целевого образа.
+
+```bash
+skopeo copy --preserve-digests \
+  "oci:$IORI_BUNDLE/oci/iori-portal:iori-portal" \
+  "docker://$IORI_PORTAL_REPOSITORY:$IORI_REVISION"
+skopeo copy --preserve-digests \
+  "oci:$IORI_BUNDLE/oci/iori-migrate:iori-migrate" \
+  "docker://$IORI_MIGRATION_REPOSITORY:$IORI_REVISION"
+
+python3 scripts/render-release-components.py migrate --release "$IORI_BUNDLE/release.json" \
+  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_MIGRATION_REPOSITORY" > migration.json
+python3 scripts/render-release-components.py portal --release "$IORI_BUNDLE/release.json" \
+  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_PORTAL_REPOSITORY" > portal.json
+```
+
+Подготовьте namespace и секреты установки до применения объектов. Для миграции создайте Secret `iori-migrate-material` с DSN отдельной административной PostgreSQL-роли в ключе `dsn` и доверенным CA в `ca.crt`. Bootstrap схемы требует права управления владельцами объектов и выдачи доступа к `pg_control_system()`. Используйте `sslmode=verify-full` и DNS-имя PostgreSQL из SAN серверного сертификата. Параметры Job передают путь к смонтированным файлам.
+
+Для портала создайте Secret `iori-portal-material`. В профиль `portal.json` подставьте адрес `0.0.0.0:8443` и абсолютные пути к плоским файлам в `/var/run/iori/portal`. Например, ключи Secret `tls.crt`, `tls.key`, `oauth-client-secret`, `kaname-public-ca.pem`, `kaname-signing.pub`, `inspection.crt`, `inspection.key` и `kaname-internal-ca.pem` соответствуют одноимённым файлам. Дополнительные PEM-пины указывайте в массиве `kaname.keys`. Храните материалы в защищённом контуре площадки. [Пример конфигурации портала](#портал-браузерного-входа)
+
+```bash
+kubectl apply -f migration.json
+kubectl wait --for=condition=complete --timeout=5m -f migration.json
+kubectl apply -f portal.json
+kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-portal --timeout=2m
+```
+
+Job привязан к digest мигратора. Повторное применение уже завершённого Job сохраняет его результат. Для нового прогона того же образа после устранения причины ошибки передайте короткий идентификатор `--attempt retry-1` при рендеринге Job. Внешний L4 вход направляет TLS на Service портала. Проверьте сертификат и `Host`, а затем проведите вход из CLI через действующий Kaname. Для ротации файлов доверия и ключей выполните rollout портала. Перед допуском полного кандидата добавьте образы API и внешнего контроллера, подписанное происхождение и SBOM, затем выполните разделы 3–5 на одном стенде.
 
 Версионированная конфигурация транспорта и базы использует `version: 1`, `installationId`, три адреса `public`, `private`, `ops` и `shutdownTimeout`. Укажите абсолютные файловые пути к серверным цепочкам и ключам, CA клиентских сертификатов контроллера, `database.dsnFile` и `database.caFile`. Настройте DSN с `sslmode=verify-full` на каждом адресе. Пул проверяет роль PostgreSQL и исключает узлы в recovery при подключении. Доказательство допуска primary приходит отдельным запросом к операционному владельцу. [Операционный интерфейс допуска](../product/production/postgresql-authority.md)
 

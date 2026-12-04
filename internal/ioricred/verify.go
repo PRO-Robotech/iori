@@ -58,6 +58,9 @@ type Config struct {
 	Audience       string
 	PortalClientID string
 	Keys           []KeyConfig
+	// ReadKeyPEM supplies a bounded public-key reader for installed profiles.
+	// The default reads only a trusted regular file.
+	ReadKeyPEM func(path string, limit int) ([]byte, error)
 	// ServiceAccountClients связывает идентификатор ключа клиента с ID служебной учётки.
 	ServiceAccountClients map[string]string
 }
@@ -98,6 +101,12 @@ func New(config Config) (*Verifier, error) {
 		clients[client] = subject
 	}
 
+	readKey := config.ReadKeyPEM
+	if readKey == nil {
+		readKey = func(path string, limit int) ([]byte, error) {
+			return trustedfile.Read(path, limit, false)
+		}
+	}
 	keys := make(map[string]pinnedKey, len(config.Keys))
 	for _, entry := range config.Keys {
 		if !keyIDPattern.MatchString(entry.ID) || !tokenpolicy.AlgorithmAllowed(entry.Algorithm) {
@@ -106,7 +115,7 @@ func New(config Config) (*Verifier, error) {
 		if _, duplicate := keys[entry.ID]; duplicate {
 			return nil, errors.New("duplicate pinned Kaname key ID")
 		}
-		publicKey, err := readPublicKey(entry)
+		publicKey, err := readPublicKey(entry, readKey)
 		if err != nil {
 			return nil, err
 		}
@@ -123,9 +132,9 @@ func validIdentifier(value string) bool {
 		strings.IndexFunc(value, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) == -1
 }
 
-func readPublicKey(config KeyConfig) (crypto.PublicKey, error) {
-	raw, err := trustedfile.Read(config.PEMFile, maxPEMBytes, false)
-	if err != nil {
+func readPublicKey(config KeyConfig, read func(string, int) ([]byte, error)) (crypto.PublicKey, error) {
+	raw, err := read(config.PEMFile, maxPEMBytes)
+	if err != nil || len(raw) > maxPEMBytes {
 		return nil, errors.New("cannot read pinned Kaname public key")
 	}
 	raw = bytes.TrimSpace(raw)

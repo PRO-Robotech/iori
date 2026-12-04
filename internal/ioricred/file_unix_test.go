@@ -8,6 +8,8 @@ package ioricred
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"os"
 	"path/filepath"
@@ -18,6 +20,45 @@ import (
 	"github.com/PRO-Robotech/corelib/tokenpolicy"
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
+
+func TestDefaultKeyLoaderRejectsProjectedSymlink(t *testing.T) {
+	public, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mount := protectedFixtureDir(t)
+	const generation = "..2026_12_04_05_00_00.123456789"
+	const name = "kaname.pem"
+	if err := os.Mkdir(filepath.Join(mount, generation), 0755); err != nil {
+		t.Fatal(err)
+	}
+	payload := filepath.Join(mount, generation, name)
+	if err := os.WriteFile(payload, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(generation, filepath.Join(mount, "..data")); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(mount, name)
+	if err := os.Symlink("..data/"+name, link); err != nil {
+		t.Fatal(err)
+	}
+	config := Config{
+		Issuer: fixtureIssuer, Audience: fixtureAudience, PortalClientID: fixtureClient,
+		Keys: []KeyConfig{{ID: fixtureKeyID, Algorithm: tokenpolicy.AlgEdDSA, PEMFile: payload}},
+	}
+	if _, err := New(config); err != nil {
+		t.Fatal(err)
+	}
+	config.Keys[0].PEMFile = link
+	if _, err := New(config); err == nil || err.Error() != "cannot read pinned Kaname public key" {
+		t.Fatalf("the independent key loader accepted a projected symlink: %v", err)
+	}
+}
 
 func TestFileProviderProtectsAndReloadsToken(t *testing.T) {
 	public, key, err := ed25519.GenerateKey(rand.Reader)

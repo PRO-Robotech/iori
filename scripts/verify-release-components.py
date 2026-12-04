@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+# Copyright (c) PRO-Robotech
+# SPDX-License-Identifier: Apache-2.0
+
+"""Verify a component bundle before importing its images or using its CLI."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path, PurePosixPath
+import re
+import stat
+import sys
+import tarfile
+
+
+SHA256 = r"[0-9a-f]{64}"
+IMAGE_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
+IMAGE_CONFIG = "application/vnd.oci.image.config.v1+json"
+IMAGE_LAYER = "application/vnd.oci.image.layer.v1.tar"
+PLATFORM = {"os": "linux", "architecture": "amd64"}
+IMAGES = ("iori-portal", "iori-migrate")
+MIGRATION = r"([0-9]{14})_[a-z0-9_]+\.sql"
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def sha256(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def read_json(path):
+    return json.loads(path.read_bytes())
+
+
+def verify_checksums(root):
+    actual = set()
+    for path in root.rglob("*"):
+        mode = path.lstat().st_mode
+        require(stat.S_ISREG(mode) or stat.S_ISDIR(mode), f"unexpected file type: {path.name}")
+        if stat.S_ISREG(mode):
+            actual.add(path.relative_to(root).as_posix())
+    require("SHA256SUMS" in actual, "missing SHA256SUMS")
+
+    checksums = {}
+    for line in (root / "SHA256SUMS").read_text(encoding="ascii").splitlines():
+        match = re.fullmatch(rf"({SHA256})  (?:\./)?([a-zA-Z0-9_.+/-]+)", line)
+        require(match is not None, "invalid SHA256SUMS entry")
+        digest, name = match.groups()
+        path = PurePosixPath(name)
+        require(not path.is_absolute() and ".." not in path.parts and path.as_posix() == name,
+                f"invalid bundle path: {name}")
+        require(name not in checksums, f"duplicate checksum: {name}")
+        checksums[name] = digest
+    require(set(checksums) == actual - {"SHA256SUMS"}, "checksum inventory does not match bundle files")
+    for name, digest in checksums.items():
+        require(sha256(root / name) == digest, f"checksum mismatch: {name}")
+    return checksums
+
+
+def verify_image(root, name, component, revision, checksums):
+    relative = f"oci/{name}"
+    require(component["path"] == relative, f"invalid layout path: {name}")
+    layout = root / relative
+    require(read_json(layout / "oci-layout")["imageLayoutVersion"] == "1.0.0",
+            f"invalid OCI layout: {name}")
+
+    def blob(descriptor, media_type):
+        digest = descriptor["digest"]
+        require(descriptor["mediaType"] == media_type and re.fullmatch(rf"sha256:{SHA256}", digest),
+                f"invalid OCI descriptor: {name}")
+        hex_digest = digest.removeprefix("sha256:")
+        path = f"{relative}/blobs/sha256/{hex_digest}"
+        require(checksums.get(path) == hex_digest, f"OCI blob digest mismatch: {name}")
+        result = root / path
+        require(result.stat().st_size == descriptor["size"], f"OCI blob size mismatch: {name}")
+        return result
+
+    index = read_json(layout / "index.json")
+    require(index["schemaVersion"] == 2 and len(index["manifests"]) == 1, f"invalid OCI index: {name}")
+    descriptor, = index["manifests"]
+    require(descriptor["digest"] == component["digest"] and descriptor["platform"] == PLATFORM and
+            descriptor["annotations"]["org.opencontainers.image.ref.name"] == name,
+            f"OCI index does not match release: {name}")
+    manifest = read_json(blob(descriptor, IMAGE_MANIFEST))
+    require(manifest["schemaVersion"] == 2 and len(manifest["layers"]) == 1, f"invalid OCI manifest: {name}")
+    config = read_json(blob(manifest["config"], IMAGE_CONFIG))
+    require(all(config[key] == value for key, value in PLATFORM.items()), f"invalid OCI platform: {name}")
+    runtime = config["config"]
+    require(runtime["User"] == "65532:65532" and runtime["Entrypoint"] == [f"/{name}"] and
+            runtime["Labels"]["org.opencontainers.image.revision"] == revision, f"invalid OCI runtime: {name}")
+
+    layer = blob(manifest["layers"][0], IMAGE_LAYER)
+    diff_id = manifest["layers"][0]["digest"]
+    require(config["rootfs"] == {"type": "layers", "diff_ids": [diff_id]}, f"invalid root filesystem: {name}")
+    with tarfile.open(layer, "r:") as archive:
+        executable, *extra = archive.getmembers()
+        require(not extra and executable.isfile() and executable.name.removeprefix("./") == name and
+                executable.mode == 0o755 and executable.uid == executable.gid == 0,
+                f"invalid image executable: {name}")
+
+
+def verify_evidence(entry, name, checksums):
+    require(entry["path"] == name and name in checksums and entry["sha256"] == checksums[name],
+            f"release evidence does not match bundle: {name}")
+
+
+def verify_migrations(root, migrations, checksums):
+    registry = "evidence/store-migrate.go"
+    verify_evidence(migrations["registry"], registry, checksums)
+    source = (root / registry).read_text(encoding="utf-8")
+    expected = sorted(re.findall(rf"^//go:embed migrations/({MIGRATION})$", source, re.MULTILINE))
+    require(expected and len(expected) == len({version for _, version in expected}),
+            "invalid embedded schema migration inventory")
+    files = migrations["files"]
+    require(len(files) == len(expected) and migrations["latestVersion"] == expected[-1][1],
+            "release schema version does not match the migration inventory")
+    for entry, (filename, version) in zip(files, expected, strict=True):
+        require(entry["version"] == version, f"unexpected migration version: {filename}")
+        verify_evidence(entry, f"migrations/{filename}", checksums)
+
+
+def verify(root, revision):
+    require(root.is_dir() and not root.is_symlink(), "bundle must be a directory")
+    checksums = verify_checksums(root)
+    release = read_json(root / "release.json")
+    require(release["version"] == 1 and release["artifact"] == "iori-release-components" and
+            release["sourceRevision"] == revision and release["goVersion"] == "go1.26.8" and
+            release["platform"] == PLATFORM, "release metadata does not match requested component profile")
+    components = release["components"]
+    require(set(components) == {"iori", *IMAGES}, "unexpected release components")
+    verify_evidence(components["iori"], "bin/iori", checksums)
+    require(stat.S_IMODE((root / "bin/iori").stat().st_mode) == 0o755, "invalid CLI mode")
+    for name, component in components.items():
+        verify_evidence(component["buildInfo"], f"evidence/{name}.go-version-m.txt", checksums)
+    for name in IMAGES:
+        verify_image(root, name, components[name], revision, checksums)
+    verify_evidence(release["contracts"]["protobuf"], "contracts/iori.pb", checksums)
+    verify_evidence(release["contracts"]["openapi"], "contracts/openapi-v1.yaml", checksums)
+    verify_evidence(release["dependencies"]["goMod"], "evidence/go.mod", checksums)
+    verify_evidence(release["dependencies"]["goSum"], "evidence/go.sum", checksums)
+    verify_migrations(root, release["migrations"], checksums)
+    return components
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("bundle", type=Path)
+    parser.add_argument("--revision", required=True, help="expected full source commit from a trusted channel")
+    args = parser.parse_args()
+    try:
+        require(re.fullmatch(r"[0-9a-f]{40}", args.revision), "expected a complete lowercase Git commit ID")
+        components = verify(args.bundle, args.revision)
+    except (OSError, ValueError, TypeError, KeyError, tarfile.TarError, EOFError) as error:
+        parser.exit(1, f"verification failed: {error}\n")
+    print(f"Verified Iori component bundle for {args.revision}")
+    for name, component in components.items():
+        print(f"{name} {component.get('digest') or 'sha256:' + component['sha256']}")
+
+
+if __name__ == "__main__":
+    main()
