@@ -1,0 +1,266 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+// Package kubeobserve reads consistent Kubernetes Pod collections for the
+// external workload observer.
+package kubeobserve
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"mime"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
+)
+
+const (
+	pageSize          = 64
+	maxPages          = 16
+	maxPods           = 256
+	maxPageBytes      = 4 << 20
+	maxBatchBytes     = 16 << 20
+	maxContinueBytes  = 8 << 10
+	maxCredentialSize = 16 << 10
+	maxSelectorBytes  = 2048
+	maxTimeout        = 30 * time.Second
+)
+
+var (
+	ErrInvalidConfig   = errors.New("invalid Kubernetes Pod reader configuration")
+	ErrUnavailable     = errors.New("Kubernetes Pod collection unavailable")
+	ErrExpired         = fmt.Errorf("%w: pagination expired", ErrUnavailable)
+	ErrInvalidResponse = fmt.Errorf("%w: invalid PodList or snapshot continuity", ErrUnavailable)
+	ErrLimit           = fmt.Errorf("%w: list budget exceeded", ErrUnavailable)
+
+	dnsLabel  = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	dnsName   = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
+	labelName = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9_.-]{0,61}[a-zA-Z0-9])?$`)
+	bearer    = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
+)
+
+// CredentialProvider supplies the installation's read-only Kubernetes bearer
+// credential for one collection read. Providers must honor context cancellation.
+type CredentialProvider func(context.Context) (string, error)
+
+// Config seals one installed Kubernetes API origin and namespaced Pod selector.
+// MatchLabels is a nonempty conjunction of Kubernetes equality requirements.
+type Config struct {
+	Origin      string
+	RootCAs     *x509.CertPool
+	Namespace   string
+	MatchLabels map[string]string
+	Credentials CredentialProvider
+	Timeout     time.Duration
+}
+
+type Reader struct {
+	endpoint    url.URL
+	http        *http.Client
+	matchLabels map[string]string
+	namespace   string
+	selector    string
+	credentials CredentialProvider
+	timeout     time.Duration
+}
+
+func New(cfg Config) (*Reader, error) {
+	origin, err := ioriclient.NormalizeOrigin(cfg.Origin)
+	if err != nil || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) ||
+		!dnsLabel.MatchString(cfg.Namespace) || cfg.Credentials == nil || cfg.Timeout <= 0 || cfg.Timeout > maxTimeout {
+		return nil, ErrInvalidConfig
+	}
+	selector, ok := equalitySelector(cfg.MatchLabels)
+	if !ok {
+		return nil, ErrInvalidConfig
+	}
+	endpoint, err := url.Parse(origin)
+	if err != nil {
+		return nil, ErrInvalidConfig
+	}
+	endpoint.Path = "/api/v1/namespaces/" + cfg.Namespace + "/pods"
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	return &Reader{
+		endpoint: *endpoint, matchLabels: maps.Clone(cfg.MatchLabels), namespace: cfg.Namespace,
+		selector: selector, credentials: cfg.Credentials, timeout: cfg.Timeout,
+		http: &http.Client{
+			Transport: &http.Transport{
+				DialContext: (&net.Dialer{Timeout: cfg.Timeout}).DialContext,
+				TLSClientConfig: &tls.Config{
+					RootCAs: cfg.RootCAs.Clone(), ServerName: endpoint.Hostname(), MinVersion: tls.VersionTLS12,
+				},
+				Protocols: protocols, TLSHandshakeTimeout: cfg.Timeout, DisableCompression: true, MaxConnsPerHost: 8,
+				MaxIdleConnsPerHost: 2, IdleConnTimeout: 30 * time.Second, MaxResponseHeaderBytes: 32 << 10,
+			},
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}, nil
+}
+
+func equalitySelector(labels map[string]string) (string, bool) {
+	if len(labels) == 0 || len(labels) > maxSelectorBytes/2 {
+		return "", false
+	}
+	terms := make([]string, 0, len(labels))
+	for _, key := range slices.Sorted(maps.Keys(labels)) {
+		value := labels[key]
+		prefix, name, qualified := strings.Cut(key, "/")
+		if !qualified {
+			name = prefix
+		}
+		if (qualified && !dnsSubdomain(prefix)) || !labelName.MatchString(name) || (value != "" && !labelName.MatchString(value)) {
+			return "", false
+		}
+		terms = append(terms, key+"="+value)
+	}
+	selector := strings.Join(terms, ",")
+	return selector, len(selector) <= maxSelectorBytes
+}
+
+func dnsSubdomain(name string) bool {
+	return len(name) <= 253 && dnsName.MatchString(name)
+}
+
+// List starts a Most Recent Kubernetes LIST and returns a complete snapshot at
+// its collection ResourceVersion. A failed page invalidates the entire read.
+func (r *Reader) List(ctx context.Context) (Snapshot, error) {
+	if r == nil || r.http == nil {
+		return Snapshot{}, ErrInvalidConfig
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return Snapshot{}, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	credential, err := r.credentials(ctx)
+	if err != nil || len(credential) > maxCredentialSize || !bearer.MatchString(credential) {
+		return Snapshot{}, unavailable(ctx)
+	}
+
+	result := Snapshot{Pods: []Pod{}}
+	seenUIDs := make(map[UID]struct{})
+	seenNames := make(map[string]struct{})
+	seenTokens := make(map[string]struct{})
+	var token string
+	remainingBytes := maxBatchBytes
+	for range maxPages {
+		if remainingBytes == 0 {
+			return Snapshot{}, ErrLimit
+		}
+		page, size, err := r.readPage(ctx, credential, token, min(maxPageBytes, remainingBytes))
+		if err != nil {
+			return Snapshot{}, err
+		}
+		remainingBytes -= size
+		if result.ResourceVersion == "" {
+			result.ResourceVersion = page.ResourceVersion
+		}
+		if result.ResourceVersion != page.ResourceVersion {
+			return Snapshot{}, ErrInvalidResponse
+		}
+		if len(result.Pods)+len(page.Items) > maxPods {
+			return Snapshot{}, ErrLimit
+		}
+		for _, item := range page.Items {
+			_, seenUID := seenUIDs[item.UID]
+			_, seenName := seenNames[item.Name]
+			if seenUID || seenName || !r.inScope(item) {
+				return Snapshot{}, ErrInvalidResponse
+			}
+			seenUIDs[item.UID] = struct{}{}
+			seenNames[item.Name] = struct{}{}
+			result.Pods = append(result.Pods, item.Pod)
+		}
+		if ctx.Err() != nil {
+			return Snapshot{}, unavailable(ctx)
+		}
+		token = page.Continue
+		if token == "" {
+			return result, nil
+		}
+		if _, duplicate := seenTokens[token]; duplicate {
+			return Snapshot{}, ErrInvalidResponse
+		}
+		seenTokens[token] = struct{}{}
+	}
+	return Snapshot{}, ErrLimit
+}
+
+func (r *Reader) inScope(item podJSON) bool {
+	if item.Namespace != r.namespace {
+		return false
+	}
+	for key, want := range r.matchLabels {
+		if value, exists := item.labels[key]; !exists || value != want {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Reader) readPage(ctx context.Context, credential, token string, maxBytes int) (podListJSON, int, error) {
+	query := url.Values{"labelSelector": {r.selector}, "limit": {strconv.Itoa(pageSize)}}
+	if token != "" {
+		query.Set("continue", token)
+	}
+	endpoint := r.endpoint
+	endpoint.RawQuery = query.Encode()
+	// Omit resourceVersion and resourceVersionMatch. The initial request is
+	// Most Recent, and continuation tokens carry its version to later requests.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return podListJSON{}, 0, ErrInvalidConfig
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+credential)
+	req.Header.Set("Cache-Control", "no-cache, no-store")
+	resp, err := r.http.Do(req)
+	if err != nil {
+		return podListJSON{}, 0, unavailable(ctx)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusGone {
+		return podListJSON{}, 0, ErrExpired
+	}
+	if resp.StatusCode != http.StatusOK {
+		return podListJSON{}, 0, ErrUnavailable
+	}
+	mediaType, parameters, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	charset, hasCharset := parameters["charset"]
+	if err != nil || mediaType != "application/json" || (hasCharset && !strings.EqualFold(charset, "utf-8")) ||
+		len(resp.Header.Values("Content-Type")) != 1 || len(resp.Header.Values("Content-Encoding")) != 0 {
+		return podListJSON{}, 0, ErrInvalidResponse
+	}
+	if resp.ContentLength > int64(maxBytes) {
+		return podListJSON{}, 0, ErrLimit
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxBytes)+1))
+	if err != nil || ctx.Err() != nil {
+		return podListJSON{}, 0, unavailable(ctx)
+	}
+	if len(raw) > maxBytes {
+		return podListJSON{}, 0, ErrLimit
+	}
+	page, err := decodePodList(raw)
+	return page, len(raw), err
+}
+
+func unavailable(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	return ErrUnavailable
+}
