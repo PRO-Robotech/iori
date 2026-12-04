@@ -19,6 +19,7 @@ import (
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	"github.com/PRO-Robotech/corelib/ids"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	rpcstatus "google.golang.org/genproto/googleapis/rpc/status"
@@ -127,31 +128,31 @@ func (a *testAuthorities) Confirmed(_ context.Context, address store.Address) (b
 
 type testManifest struct{ authorities *testAuthorities }
 
-func (m testManifest) Check(ctx context.Context, target store.Environment, spec *ioriv1.ApplicationSpec) (string, error) {
+func (m testManifest) CheckWithEvidence(ctx context.Context, target store.Environment, spec *ioriv1.ApplicationSpec) (string, time.Time, error) {
 	a := m.authorities
 	a.manifestCalls.Add(1)
 	if a.unavailableManifest.Load() {
-		return "", errors.New("test registry unavailable")
+		return "", time.Time{}, errors.New("test registry unavailable")
 	}
 	if (target.Address.EnvironmentID != fixtureEnvironment && target.Address.EnvironmentID != secondEnvironment) ||
 		len(target.Platforms) != 1 || target.Platforms[0] != "linux/amd64" ||
 		len(spec.GetComponents()) != 1 || spec.GetComponents()[0].GetComponentId() != "catalog" ||
 		spec.GetComponents()[0].GetImage() != "registry.example.com/shop/catalog@sha256:"+strings.Repeat("a", 64) {
-		return "", errors.New("image check was not bound to the expected target and OCI digest")
+		return "", time.Time{}, errors.New("image check was not bound to the expected target and OCI digest")
 	}
 	if gate := a.manifestGate.Load(); gate != nil {
 		select {
 		case gate.arrived <- struct{}{}:
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return "", time.Time{}, ctx.Err()
 		}
 		select {
 		case <-gate.release:
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return "", time.Time{}, ctx.Err()
 		}
 	}
-	return "", nil
+	return "", time.Time{}, nil
 }
 
 func (a *testAuthorities) Open(_ context.Context, primary store.Primary) (store.WALApproval, error) {
@@ -180,17 +181,8 @@ func TestDL01(t *testing.T) {
 		t.Skip("run scripts/test-dl01.sh to start the isolated PostgreSQL 18 fixture")
 	}
 	ctx := t.Context()
-	admin := testPool(t, socket, "iori_dl01_admin")
-	var isolated bool
-	if err := admin.QueryRow(ctx, `SELECT current_setting('cluster_name') = 'iori-dl01'
-		AND current_setting('server_version_num')::integer >= 180000
-		AND current_setting('server_version_num')::integer < 190000
-		AND inet_server_addr() IS NULL AND current_user = 'iori_dl01_admin'`).Scan(&isolated); err != nil || !isolated {
-		t.Fatalf("isolated PostgreSQL 18 fixture required: %v", err)
-	}
-	if err := store.Migrate(ctx, admin); err != nil {
-		t.Fatal(err)
-	}
+	const database = "iori_dl01_test"
+	admin := newTestDatabase(t, socket, database)
 	mustExec(t, admin, `CREATE ROLE iori_dl01_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`)
 	mustExec(t, admin, `GRANT iori_runtime TO iori_dl01_runtime`)
 	mustExec(t, admin, `INSERT INTO iori.applications (account_id, project_id, application_id, name, confirmed) VALUES ($1,$2,$3,'catalog',true)`,
@@ -201,7 +193,7 @@ func TestDL01(t *testing.T) {
 		VALUES ($1,$2,$3,$4,'preview',false)`, fixtureAccount, fixtureProject, fixtureApplication, secondEnvironment)
 
 	authorities := new(testAuthorities)
-	repo, err := store.New(testPool(t, socket, "iori_dl01_runtime"), authorities)
+	repo, err := store.New(testPoolInDB(t, socket, "iori_dl01_runtime", database), authorities)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -887,6 +879,31 @@ func serveHTTP(t *testing.T, svc *service.Service, authorities access.Authority)
 func testPool(t *testing.T, socket, user string) *pgxpool.Pool {
 	t.Helper()
 	return testPoolInDB(t, socket, user, "postgres")
+}
+
+func newTestDatabase(t *testing.T, socket, name string) *pgxpool.Pool {
+	t.Helper()
+	cluster := testPool(t, socket, "iori_dl01_admin")
+	var isolated bool
+	if err := cluster.QueryRow(t.Context(), `SELECT current_setting('cluster_name') = 'iori-dl01'
+		AND current_setting('server_version_num')::integer BETWEEN 180000 AND 189999
+		AND inet_server_addr() IS NULL AND current_user = 'iori_dl01_admin'`).Scan(&isolated); err != nil || !isolated {
+		t.Fatalf("isolated PostgreSQL 18 fixture required: %v", err)
+	}
+	quotedName := pgx.Identifier{name}.Sanitize()
+	mustExec(t, cluster, `CREATE DATABASE `+quotedName)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := cluster.Exec(ctx, `DROP DATABASE `+quotedName); err != nil {
+			t.Errorf("drop PostgreSQL fixture database: %v", err)
+		}
+	})
+	admin := testPoolInDB(t, socket, "iori_dl01_admin", name)
+	if err := store.Migrate(t.Context(), admin); err != nil {
+		t.Fatal(err)
+	}
+	return admin
 }
 
 func testPoolInDB(t *testing.T, socket, user, database string) *pgxpool.Pool {

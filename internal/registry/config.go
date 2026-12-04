@@ -49,8 +49,8 @@ type PlatformProfile struct {
 }
 
 type TrustedBuildPolicy struct {
-	ID       string
-	Revision string
+	ID       string `json:"policyId"`
+	Revision string `json:"policyRevision"`
 }
 
 type Client struct {

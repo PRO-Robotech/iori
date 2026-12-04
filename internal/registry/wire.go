@@ -36,13 +36,14 @@ func (a wireAddress) valid() bool {
 }
 
 type manifestRequest struct {
-	Version           int            `json:"version"`
-	RequestID         string         `json:"requestId"`
-	InstallationID    string         `json:"installationId"`
-	Address           wireAddress    `json:"address"`
-	RegistryID        string         `json:"registryId"`
-	PlatformProfileID string         `json:"platformProfileId"`
-	Items             []manifestItem `json:"items"`
+	Version           int                 `json:"version"`
+	RequestID         string              `json:"requestId"`
+	InstallationID    string              `json:"installationId"`
+	Address           wireAddress         `json:"address"`
+	RegistryID        string              `json:"registryId"`
+	PlatformProfileID string              `json:"platformProfileId"`
+	TrustedBuild      *TrustedBuildPolicy `json:"trustedBuild,omitempty"`
+	Items             []manifestItem      `json:"items"`
 }
 
 type manifestItem struct {
@@ -59,13 +60,14 @@ type stringValues struct {
 }
 
 type manifestReply struct {
-	Version           int              `json:"version"`
-	RequestID         string           `json:"requestId"`
-	InstallationID    string           `json:"installationId"`
-	Address           wireAddress      `json:"address"`
-	RegistryID        string           `json:"registryId"`
-	PlatformProfileID string           `json:"platformProfileId"`
-	Results           []manifestResult `json:"results"`
+	Version           int                 `json:"version"`
+	RequestID         string              `json:"requestId"`
+	InstallationID    string              `json:"installationId"`
+	Address           wireAddress         `json:"address"`
+	RegistryID        string              `json:"registryId"`
+	PlatformProfileID string              `json:"platformProfileId"`
+	TrustedBuild      *TrustedBuildPolicy `json:"trustedBuild,omitempty"`
+	Results           []manifestResult    `json:"results"`
 }
 
 type manifestResult struct {
@@ -102,6 +104,7 @@ func validateReply(request manifestRequest, response manifestReply, profile Plat
 	if response.Version != request.Version || response.RequestID != request.RequestID ||
 		response.InstallationID != request.InstallationID || response.Address != request.Address ||
 		response.RegistryID != request.RegistryID || response.PlatformProfileID != request.PlatformProfileID ||
+		!sameTrustedBuild(profile.TrustedBuild, request.TrustedBuild) || !sameTrustedBuild(request.TrustedBuild, response.TrustedBuild) ||
 		len(response.Results) != len(request.Items) {
 		return time.Time{}, unavailable("response scope or coverage")
 	}
@@ -135,6 +138,13 @@ func validateReply(request manifestRequest, response manifestReply, profile Plat
 		}
 	}
 	return usableUntil, nil
+}
+
+func sameTrustedBuild(a, b *TrustedBuildPolicy) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 func (r manifestResult) verify(requestedDigest string, profile PlatformProfile, requested, now time.Time) (time.Time, error) {
@@ -171,10 +181,10 @@ func (r manifestResult) verify(requestedDigest string, profile PlatformProfile, 
 	if profile.TrustedBuild == nil {
 		return time.Time{}, nil
 	}
-	return r.Provenance.verify(*profile.TrustedBuild, requestedDigest, measuredAt, now)
+	return r.Provenance.verify(*profile.TrustedBuild, requestedDigest, measuredAt, requested, now)
 }
 
-func (p *provenance) verify(policy TrustedBuildPolicy, requestedDigest string, measuredAt, now time.Time) (time.Time, error) {
+func (p *provenance) verify(policy TrustedBuildPolicy, requestedDigest string, measuredAt, requested, now time.Time) (time.Time, error) {
 	if p == nil || p.PolicyID != policy.ID || p.PolicyRevision != policy.Revision ||
 		p.SubjectDigest != requestedDigest || p.Outcome != "verified" || !digestPattern.MatchString(p.AttestationDigest) ||
 		(p.VerificationRef != nil && !wireID.MatchString(*p.VerificationRef)) {
@@ -182,11 +192,23 @@ func (p *provenance) verify(policy TrustedBuildPolicy, requestedDigest string, m
 	}
 	evaluatedAt, evaluationErr := time.Parse(wireTimeLayout, p.EvaluatedAt)
 	usableUntil, expiryErr := time.Parse(wireTimeLayout, p.UsableUntil)
-	if evaluationErr != nil || expiryErr != nil || evaluatedAt.IsZero() || evaluatedAt.After(measuredAt.Add(clockSkew)) ||
-		evaluatedAt.After(now.Add(clockSkew)) || !evaluatedAt.Before(usableUntil) || !now.Before(usableUntil) {
+	if evaluationErr != nil || expiryErr != nil || evaluatedAt.IsZero() || evaluatedAt.Before(requested.Add(-clockSkew)) ||
+		evaluatedAt.After(measuredAt.Add(clockSkew)) || evaluatedAt.After(now.Add(clockSkew)) {
 		return time.Time{}, unavailable("trusted-build decision time")
 	}
-	return usableUntil, nil
+	lifetime := usableUntil.Sub(evaluatedAt)
+	elapsed := now.Sub(requested)
+	// Time.Sub saturates for intervals outside the time.Duration range.
+	if elapsed < 0 || lifetime <= elapsed || !evaluatedAt.Add(lifetime).Equal(usableUntil) {
+		return time.Time{}, unavailable("trusted-build decision time")
+	}
+	// Spend the lifetime from request start so a fast owner clock cannot
+	// extend it. Project the absolute expiry onto the same monotonic clock.
+	remaining := min(lifetime-elapsed, usableUntil.Sub(now))
+	if remaining <= 0 {
+		return time.Time{}, unavailable("trusted-build decision time")
+	}
+	return now.Add(remaining), nil
 }
 
 // The lexical pass rejects nulls, duplicate keys and alternate spellings of
@@ -245,7 +267,7 @@ func scanReplyJSON(decoder *json.Decoder, depth int) bool {
 
 func recognizedReplyKey(key string) bool {
 	switch key {
-	case "version", "requestId", "installationId", "address", "registryId", "platformProfileId", "results",
+	case "version", "requestId", "installationId", "address", "registryId", "platformProfileId", "trustedBuild", "results",
 		"accountId", "projectId", "applicationId", "environmentId", "itemId", "result", "digest", "mediaType",
 		"measuredAt", "platforms", "provenance", "os", "architecture", "variant", "manifestDigest", "configDigest",
 		"argvValid", "policyId", "policyRevision", "subjectDigest", "outcome", "evaluatedAt", "attestationDigest",

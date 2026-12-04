@@ -82,11 +82,10 @@ func TestW3StoreJobRuns(t *testing.T) {
 			return err
 		}
 		defer func() { _ = tx.Rollback(t.Context()) }()
-		for _, m := range []migration{
-			{20261128110000, runtimeReadinessSQL},
-			{20261128100000, vaultIntentsSQL},
-			{20261128090000, jobRunsSQL},
-		} {
+		for _, m := range slices.Backward(migrations) {
+			if m.version < 20261128090000 {
+				break
+			}
 			if err := m.run(ctx, tx, true); err != nil {
 				return err
 			}
@@ -112,7 +111,7 @@ func TestW3StoreJobRuns(t *testing.T) {
 			return Decision{ExpectedRevision: base, Snapshot: snapshot, RequestHash: digest[:], RuleVersion: snapshot.NormalizationVersion}, nil
 		})
 	}
-	save := func(t *testing.T, address Address, base int64, key string, snapshot *Snapshot, result string) *Receipt {
+	saveFixture := func(t *testing.T, address Address, base int64, key string, snapshot *Snapshot, result string) *Receipt {
 		t.Helper()
 		receipt, err := replace(t, address, base, key, "request-"+key, snapshot)
 		if err != nil || receipt == nil || receipt.Result != result {
@@ -189,7 +188,24 @@ func TestW3StoreJobRuns(t *testing.T) {
 		if err := down(t); err != nil {
 			t.Fatalf("roll back clean migration: %v", err)
 		}
-		receipt, err := replace(t, target, 0, "before-upgrade", "request-before-upgrade", original)
+		// This fixture exercises the Job migration guard on the old schema.
+		// The full Replace path also requires the current trusted-build catalog.
+		var receipt *Receipt
+		request := ReplaceRequest{Address: target, ExpectedPlatforms: []string{"linux/amd64"},
+			SubjectID: "fixture-user", SubjectKind: "user", ClientID: "fixture-client", OwnerAccountID: target.AccountID,
+			Key: "before-upgrade", OperationID: "operation-before-upgrade", RequestID: "request-before-upgrade"}
+		err := repo.protected(t.Context(), target, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
+			if _, err := tx.Exec(t.Context(), `SELECT confirmed FROM iori.lock_environment($1, $2, $3, $4)`, target.args()...); err != nil {
+				return false, err
+			}
+			current, err := readCurrent(t.Context(), tx, target)
+			if err != nil {
+				return false, err
+			}
+			hash := sha256.Sum256(original.Spec)
+			receipt, err = save(t.Context(), tx, request, current, Decision{Snapshot: original, RequestHash: hash[:], RuleVersion: spec.Version3})
+			return true, err
+		})
 		if receipt != nil || err == nil || err.Error() != "job run migration is required" {
 			t.Fatalf("unmigrated database accepted version 3: %+v (%v)", receipt, err)
 		}
@@ -210,9 +226,9 @@ func TestW3StoreJobRuns(t *testing.T) {
 		v2 := jobRunsFixtureSnapshot(t, spec.Version2, 1)
 		v2Changed := jobRunsFixtureSnapshot(t, spec.Version2, 2)
 		v3 := jobRunsFixtureSnapshot(t, spec.Version3, 2)
-		save(t, rules, 0, "rules-v2", v2, ResultSaved)
-		save(t, rules, 1, "rules-v2-changed", v2Changed, ResultSaved)
-		receipt := save(t, rules, 2, "rules-v3", v3, ResultAlreadyCurrent)
+		saveFixture(t, rules, 0, "rules-v2", v2, ResultSaved)
+		saveFixture(t, rules, 1, "rules-v2-changed", v2Changed, ResultSaved)
+		receipt := saveFixture(t, rules, 2, "rules-v3", v3, ResultAlreadyCurrent)
 		if receipt.Revision != 2 {
 			t.Fatalf("no-op created a new revision: %+v", receipt)
 		}
@@ -229,10 +245,10 @@ func TestW3StoreJobRuns(t *testing.T) {
 		}
 		assertReservationSQLState(t, err, "23514")
 		assertState(t, 0, 0, 0, 0)
-		first := save(t, target, 0, "first", original, ResultSaved)
+		first := saveFixture(t, target, 0, "first", original, ResultSaved)
 		j1 := runRow{"J1", original.ComponentFingerprints["migrate"], 1, 0}
 		webChanged := jobRunsFixtureSnapshot(t, spec.Version3, 2, job("migrate", "J1", "upgrade"))
-		save(t, target, 1, "web", webChanged, ResultSaved)
+		saveFixture(t, target, 1, "web", webChanged, ResultSaved)
 		assertRuns(t, target, "migrate", j1)
 		reject(t, 2, "mutate", jobRunsFixtureSnapshot(t, spec.Version3, 2, job("migrate", "J1", "different")))
 		assertState(t, 2, 2, 2, 2)
@@ -245,10 +261,10 @@ func TestW3StoreJobRuns(t *testing.T) {
 		assertReservationSQLState(t, err, "23514")
 		assertState(t, 2, 2, 2, 2)
 		assertRuns(t, target, "migrate", j1)
-		save(t, target, 2, "second", next, ResultSaved)
+		saveFixture(t, target, 2, "second", next, ResultSaved)
 		j1.retired = 3
 		assertRuns(t, target, "migrate", j1, runRow{"J2", next.ComponentFingerprints["migrate"], 3, 0})
-		replayed := save(t, target, 0, "first", original, ResultSaved)
+		replayed := saveFixture(t, target, 0, "first", original, ResultSaved)
 		if first.ID != replayed.ID || first.Revision != replayed.Revision || !first.CommittedAt.Equal(replayed.CommittedAt) {
 			t.Fatalf("retired key did not replay its immutable receipt: first=%+v replay=%+v", first, replayed)
 		}
@@ -308,10 +324,10 @@ func TestW3StoreJobRuns(t *testing.T) {
 		}
 
 		kindChanged := jobRunsFixtureSnapshot(t, spec.Version3, 1, jobRunsFixtureWeb("migrate", 1))
-		save(t, target, 4, "change-kind", kindChanged, ResultSaved)
+		saveFixture(t, target, 4, "change-kind", kindChanged, ResultSaved)
 		reject(t, 5, "restore-after-kind-change", winner.snapshot)
-		save(t, target, 5, "new-after-kind-change", loser.snapshot, ResultSaved)
-		save(t, target, 6, "remove-job", jobRunsFixtureSnapshot(t, spec.Version3, 2), ResultSaved)
+		saveFixture(t, target, 5, "new-after-kind-change", loser.snapshot, ResultSaved)
+		saveFixture(t, target, 6, "remove-job", jobRunsFixtureSnapshot(t, spec.Version3, 2), ResultSaved)
 		reject(t, 7, "restore-after-removal", loser.snapshot)
 		assertState(t, 7, 7, 7, 7)
 
@@ -329,7 +345,7 @@ func TestW3StoreJobRuns(t *testing.T) {
 
 	t.Run("keys_are_scoped_and_the_ledger_is_owner_only", func(t *testing.T) {
 		candidate := jobRunsFixtureSnapshot(t, spec.Version3, 1, job("migrate", "J1", "other"), job("seed", "J1", "seed"))
-		save(t, other, 0, "other-env", candidate, ResultSaved)
+		saveFixture(t, other, 0, "other-env", candidate, ResultSaved)
 		for _, component := range []string{"migrate", "seed"} {
 			assertRuns(t, other, component, runRow{"J1", candidate.ComponentFingerprints[component], 1, 0})
 		}

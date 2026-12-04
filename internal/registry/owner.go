@@ -29,6 +29,13 @@ type OwnerConfig struct {
 	Timeout        time.Duration
 	Profiles       map[string]PlatformProfile
 	Environments   map[store.Address]OwnerScope
+	Attestations   map[TrustedBuildPolicy]OwnerAttestationPolicy
+}
+
+// OwnerAttestationPolicy binds the installed policy to its detached evidence source.
+type OwnerAttestationPolicy struct {
+	AttestationPolicy
+	ReadEnvelope func(context.Context, string, string) ([]byte, error)
 }
 
 // OwnerScope permits only the named profile and exact repository paths for an environment.
@@ -46,6 +53,14 @@ type ownerScope struct {
 	profileID    string
 	profile      PlatformProfile
 	repositories map[string]struct{}
+	attestation  *ownerAttestation
+}
+
+type ownerAttestation struct {
+	verifier                    *AttestationVerifier
+	readEnvelope                func(context.Context, string, string) ([]byte, error)
+	usableFor                   time.Duration
+	requirePlatformAttestations bool
 }
 
 type manifestOwner struct {
@@ -87,6 +102,18 @@ func newManifestOwner(cfg OwnerConfig, backend ownerBackend) (*manifestOwner, er
 		profile.Platforms = platforms
 		profiles[id] = profile
 	}
+	attestations := make(map[TrustedBuildPolicy]*ownerAttestation, len(cfg.Attestations))
+	for id, installed := range cfg.Attestations {
+		if !wireID.MatchString(id.ID) || !wireID.MatchString(id.Revision) || installed.ReadEnvelope == nil || installed.UsableFor <= 0 {
+			return nil, errors.New("manifest owner has an incomplete installed attestation policy")
+		}
+		verifier, err := NewAttestationVerifier(installed.AttestationPolicy)
+		if err != nil {
+			return nil, err
+		}
+		attestations[id] = &ownerAttestation{verifier: verifier, readEnvelope: installed.ReadEnvelope,
+			usableFor: installed.UsableFor, requirePlatformAttestations: installed.RequirePlatformAttestations}
+	}
 	owner := &manifestOwner{
 		installationID: cfg.InstallationID, callerURI: cfg.CallerURI, registryID: cfg.RegistryID,
 		timeout: cfg.Timeout, environments: make(map[wireAddress]ownerScope, len(cfg.Environments)), backend: backend,
@@ -109,7 +136,11 @@ func newManifestOwner(cfg OwnerConfig, backend ownerBackend) (*manifestOwner, er
 			}
 			repositories[repository] = struct{}{}
 		}
-		owner.environments[wire] = ownerScope{profileID: scope.PlatformProfileID, profile: profile, repositories: repositories}
+		resolved := ownerScope{profileID: scope.PlatformProfileID, profile: profile, repositories: repositories}
+		if profile.TrustedBuild != nil {
+			resolved.attestation = attestations[*profile.TrustedBuild]
+		}
+		owner.environments[wire] = resolved
 	}
 	return owner, nil
 }
@@ -157,8 +188,8 @@ func (o *manifestOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	// Trusted-build policy requires an independently verified attestation.
-	if scope.profile.TrustedBuild != nil {
+	if !sameTrustedBuild(request.TrustedBuild, scope.profile.TrustedBuild) ||
+		(scope.profile.TrustedBuild != nil && scope.attestation == nil) {
 		http.Error(w, "manifest authority unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -166,12 +197,17 @@ func (o *manifestOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	started := time.Now()
 	results := make([]manifestResult, 0, len(request.Items))
+	platforms := scope.profile
+	platforms.TrustedBuild = nil
 	for _, item := range request.Items {
 		if ctx.Err() != nil {
 			http.Error(w, "manifest authority unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		result := o.backend.Check(ctx, item, scope.profile)
+		result := o.backend.Check(ctx, item, platforms)
+		if result.Result == ociConfirmed && scope.attestation != nil {
+			result = scope.attestation.check(ctx, *scope.profile.TrustedBuild, o.backend.Host()+"/"+item.Repository, item, result)
+		}
 		if ctx.Err() != nil || result.ItemID != item.ItemID || (result.Result != ociConfirmed && result.Result != ociMismatch) {
 			http.Error(w, "manifest authority unavailable", http.StatusServiceUnavailable)
 			return
@@ -180,7 +216,8 @@ func (o *manifestOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	reply := manifestReply{
 		Version: request.Version, RequestID: request.RequestID, InstallationID: request.InstallationID,
-		Address: request.Address, RegistryID: request.RegistryID, PlatformProfileID: request.PlatformProfileID, Results: results,
+		Address: request.Address, RegistryID: request.RegistryID, PlatformProfileID: request.PlatformProfileID,
+		TrustedBuild: scope.profile.TrustedBuild, Results: results,
 	}
 	if _, err := validateReply(request, reply, scope.profile, make(map[string]bool), started, time.Now()); err != nil || ctx.Err() != nil {
 		http.Error(w, "manifest authority unavailable", http.StatusServiceUnavailable)
@@ -188,6 +225,49 @@ func (o *manifestOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(reply)
+}
+
+func (a *ownerAttestation) check(ctx context.Context, policy TrustedBuildPolicy, repository string, item manifestItem, result manifestResult) manifestResult {
+	negative := func(reason string) manifestResult { return manifestResult{ItemID: item.ItemID, Result: reason} }
+	primary, outcome := a.attestation(ctx, repository, item.Digest)
+	if outcome != ociConfirmed {
+		return negative(outcome)
+	}
+	if a.requirePlatformAttestations {
+		verified := map[string]bool{item.Digest: true}
+		for _, platform := range result.Platforms {
+			if verified[platform.ManifestDigest] {
+				continue
+			}
+			if _, outcome := a.attestation(ctx, repository, platform.ManifestDigest); outcome != ociConfirmed {
+				return negative(outcome)
+			}
+			verified[platform.ManifestDigest] = true
+		}
+	}
+	now := time.Now().UTC()
+	measuredAt := now.Format(wireTimeLayout)
+	result.MeasuredAt = &measuredAt
+	result.Provenance = &provenance{
+		PolicyID: policy.ID, PolicyRevision: policy.Revision, SubjectDigest: item.Digest, Outcome: "verified",
+		EvaluatedAt: measuredAt, AttestationDigest: primary, UsableUntil: now.Add(a.usableFor).Format(wireTimeLayout),
+	}
+	return result
+}
+
+func (a *ownerAttestation) attestation(ctx context.Context, repository, digest string) (string, string) {
+	if ctx.Err() != nil || !digestPattern.MatchString(digest) {
+		return "", ociUnavailable
+	}
+	raw, err := a.readEnvelope(ctx, repository, digest)
+	if err != nil || ctx.Err() != nil {
+		return "", ociUnavailable
+	}
+	attestation, ok := a.verifier.Verify(raw, repository, digest)
+	if !ok {
+		return "", ociMismatch
+	}
+	return attestation, ociConfirmed
 }
 
 func (s ownerScope) allows(items []manifestItem) bool {
@@ -211,6 +291,9 @@ func validOwnerRequest(request manifestRequest) bool {
 	if request.Version != 1 || !wireID.MatchString(request.RequestID) || !wireID.MatchString(request.InstallationID) ||
 		!wireID.MatchString(request.RegistryID) || !wireID.MatchString(request.PlatformProfileID) || !request.Address.valid() ||
 		len(request.Items) == 0 || len(request.Items) > maxItems {
+		return false
+	}
+	if policy := request.TrustedBuild; policy != nil && (!wireID.MatchString(policy.ID) || !wireID.MatchString(policy.Revision)) {
 		return false
 	}
 	items := make(map[string]struct{}, len(request.Items))
@@ -306,6 +389,7 @@ func scanOwnerRequestJSON(decoder *json.Decoder, depth int) bool {
 func recognizedOwnerRequestKey(key string) bool {
 	switch key {
 	case "version", "requestId", "installationId", "address", "registryId", "platformProfileId", "items",
+		"trustedBuild", "policyId", "policyRevision",
 		"accountId", "projectId", "applicationId", "environmentId", "itemId", "componentId", "repository",
 		"digest", "command", "args", "values":
 		return true

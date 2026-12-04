@@ -300,7 +300,42 @@ GOWORK=off CGO_ENABLED=0 go build -buildvcs=false -mod=readonly -trimpath \
 }
 ```
 
-В `platform.registry.registries` привяжите `registry.example.org` к этому `registryId` и HTTPS endpoint владельца. Каждый OCI-хост имеет свой `registryId`. Оператор сверяет, что host в декларации и upstream владельца ведут к одному реестру. В обязательном `peerUri` укажите единственный точный URI SAN серверного сертификата. Соединение проверяет имя сервера, утверждённый CA, этот URI и запрос клиентского сертификата. Сверьте целевой профиль Environment в обеих конфигурациях. Для `trustedBuild` нужна точка проверки, которая возвращает действующее доказательство provenance для текущей эпохи политики. Базовый владелец закрывает запрос такого профиля как `unavailable`.
+В `platform.registry.registries` привяжите `registry.example.org` к этому `registryId` и HTTPS endpoint владельца. Каждый OCI-хост имеет свой `registryId`. Оператор сверяет, что host в декларации и upstream владельца ведут к одному реестру. В обязательном `peerUri` укажите единственный точный URI SAN серверного сертификата. Соединение проверяет имя сервера, утверждённый CA, этот URI и запрос клиентского сертификата. Сверьте целевой профиль Environment в обеих конфигурациях. Для профиля `trustedBuild` укажите одинаковые `id` и `revision` в профиле API и в профиле владельца. В `oci-owner.json` определите соответствующий элемент `trustedBuildPolicies`. Пример элемента.
+
+```json
+{
+  "policyId": "catalog-builds",
+  "policyRevision": "p1",
+  "sourceUri": "git+https://git.example.org/team/catalog.git",
+  "builderId": "https://ci.example.org/builders/catalog",
+  "buildType": "https://ci.example.org/build-types/oci/v1",
+  "keyId": "catalog-ci-v1",
+  "publicKeyFile": "/var/run/iori/registry-owner/catalog-ci-v1.pub",
+  "publicKeySha256": "<sha256 hex файла ключа>",
+  "externalParametersFile": "/var/run/iori/registry-owner/catalog-parameters.json",
+  "externalParametersSha256": "<sha256 hex файла параметров>",
+  "usableFor": "3s",
+  "requirePlatformAttestations": true,
+  "attestationDir": "/var/run/iori/registry-owner"
+}
+```
+
+`publicKeyFile` содержит 32 исходных байта Ed25519. В `externalParametersFile` укажите точный разрешённый JSON-объект параметров сборки. Для пустого набора используйте `{}`. Возьмите строчные SHA-256 исходных байтов обоих файлов, например через `sha256sum`, и поместите их в поля политики. В каталог доказательств доставьте конверт DSSE с подписью, одним subject `registry.example.org/team/catalog`, digest артефакта, SLSA Provenance v1 и одной записью утверждённого Git-источника с `gitCommit`. Имя файла состоит из строчного SHA-256 UTF-8 строки `registry.example.org/team/catalog@sha256:<digest>` и суффикса `.dsse.json`. Для подписанного index при `requirePlatformAttestations: true` доставьте такие же отдельные файлы по digest выбранных платформенных manifest. Смонтируйте источник для `iori-registry-owner` в режиме чтения. Для большого набора используйте отдельный защищённый read-only том по пути `attestationDir`.
+
+Владелец каждый раз проверяет подпись, источник, параметры и digest. Доказанное несовпадение закрывает образ, недоступный файл закрывает попытку временным отказом. Закрепляйте ключ, параметры и профиль установки за одной редакцией политики во всех экземплярах. При смене любого из этих входов выпустите новую редакцию политики и согласуйте её с допуском внешнего исполнителя. Внешний исполнитель должен завершить или оградить эффекты предыдущей редакции до активации новой. [Модель защищённого допуска OCI](../product/production/release-design.md#защищённый-допуск-oci-образа)
+
+Примените миграцию `20261128120000`. До первой активации выведите из обслуживания экземпляры API без проверки каталога `trusted-build`, чтобы все ответы `ValidateSpec` учитывали профиль. Затем привяжите политику к точному Environment от оператора каталога с правами `iori_owner`. Передайте канонические идентификаторы, текущую пару политики и номер активации как переменные `psql`. Для первой активации `old_policy_id` и `old_policy_revision` пустые, `old_generation` равен `0`. Применение должно обновить одну строку. Если запрос вернул `UPDATE 0`, прочитайте действующую пару и номер активации перед следующей попыткой.
+
+```sql
+UPDATE iori.environments
+SET trusted_build_policy_id = :'policy_id', trusted_build_policy_revision = :'policy_revision'
+WHERE (account_id, project_id, application_id, environment_id) =
+      (:'account_id', :'project_id', :'application_id', :'environment_id')
+  AND (trusted_build_policy_id, trusted_build_policy_revision) = (:'old_policy_id', :'old_policy_revision')
+  AND trusted_build_generation = :'old_generation'::bigint;
+```
+
+Iori сверяет пару из PostgreSQL с локальным профилем и ответом владельца. При раскатке с разными версиями новые попытки ждут совпадения трёх настроек. При каждой смене пары PostgreSQL увеличивает номер активации. При записи он повторно сверяет номер и срок годности доказательства, в том числе при возврате к прежней редакции. Точный повтор уже принятой операции использует сохранённую квитанцию и текущие права. [Протокол CheckManifest](../product/production/platform-adapters.md#d4-checkmanifest-и-runtime)
 
 ### Портал браузерного входа
 

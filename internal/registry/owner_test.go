@@ -9,7 +9,10 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -84,18 +87,140 @@ func TestManifestOwnerCorrelatesScopedResults(t *testing.T) {
 	}
 }
 
+func TestManifestOwnerVerifiesTrustedIndexAndPlatform(t *testing.T) {
+	fixture := newOCIFixture(t)
+	_, amd := fixture.image("amd64", "", map[string]any{"Cmd": []string{"/bin/amd64"}})
+	_, arm := fixture.image("arm64", "", map[string]any{"Cmd": []string{"/bin/arm64"}})
+	index := fixture.index(fixture.platform(amd, "amd64", ""), fixture.platform(arm, "arm64", "v8"))
+	publicKey, signingKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := AttestationPolicy{
+		SourceURI: "git+https://git.example/team/source.git", BuilderID: "https://ci.example/builders/deploy",
+		BuildType: "https://ci.example/build-types/oci/v1", KeyID: "builder-key", Key: publicKey,
+		ExternalParameters: json.RawMessage(`{"target":"deploy"}`), UsableFor: 3 * time.Second,
+		RequirePlatformAttestations: true,
+	}
+	repository := fixture.backend.Host() + "/" + testOCIRepo
+	proofs := map[string][]byte{}
+	for _, digest := range []string{index, amd, arm} {
+		proofs[digest] = signedOwnerAttestation(t, policy, signingKey, repository, digest)
+	}
+	wrongSubject := signedOwnerAttestation(t, policy, signingKey, repository, amd)
+	policyID := TrustedBuildPolicy{ID: "deployment", Revision: "p1"}
+	request := ownerManifestRequest()
+	request.TrustedBuild = &policyID
+	request.Items[0].Repository, request.Items[0].Digest = testOCIRepo, index
+	for _, scenario := range []struct {
+		name           string
+		replacement    []byte
+		newRevision    bool
+		wantHTTP       int
+		wantResult     string
+		wantProofReads []string
+	}{
+		{"installed revision changed and would deny the proof", wrongSubject, true, 503, "", nil},
+		{"signed index and both children", proofs[arm], false, 200, ociConfirmed, []string{index, amd, arm}},
+		{"exact child evidence unavailable", nil, false, 503, "", []string{index, amd, arm}},
+		{"child proof for a different image", wrongSubject, false, 200, ociMismatch, []string{index, amd, arm}},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			configuration := ownerConfiguration()
+			profile := PlatformProfile{Platforms: []string{"linux/amd64", "linux/arm64/v8"}, TrustedBuild: &policyID}
+			if scenario.newRevision {
+				revised := policyID
+				revised.Revision = "p2"
+				profile.TrustedBuild = &revised
+			}
+			configuration.Profiles[request.PlatformProfileID] = profile
+			configuration.Environments[testAddress] = OwnerScope{PlatformProfileID: request.PlatformProfileID, Repositories: []string{testOCIRepo}}
+			var reads []string
+			configuration.Attestations = map[TrustedBuildPolicy]OwnerAttestationPolicy{
+				*profile.TrustedBuild: {AttestationPolicy: policy, ReadEnvelope: func(ctx context.Context, subject, digest string) ([]byte, error) {
+					if _, bounded := ctx.Deadline(); !bounded || subject != repository {
+						t.Fatal("attestation read lost the request deadline or digest repository")
+					}
+					reads = append(reads, digest)
+					if digest == arm {
+						if scenario.replacement == nil {
+							return nil, errors.New("attestation source unavailable")
+						}
+						return scenario.replacement, nil
+					}
+					return proofs[digest], nil
+				}},
+			}
+			handler, err := NewOwner(configuration, fixture.backend)
+			if err != nil {
+				t.Fatal(err)
+			}
+			started := time.Now()
+			w := serveManifestOwner(t, handler, ownerRequestJSON(t, request), ownerVerifiedTLS(t, ownerCaller))
+			if w.Code != scenario.wantHTTP || !slices.Equal(reads, scenario.wantProofReads) {
+				t.Fatalf("got HTTP %d and %d evidence reads, want HTTP %d and %d", w.Code, len(reads), scenario.wantHTTP, len(scenario.wantProofReads))
+			}
+			if scenario.newRevision {
+				fixture.checkPaths(t)
+			}
+			if scenario.wantHTTP != http.StatusOK {
+				return
+			}
+			reply, err := decodeReply(w.Body.Bytes())
+			if err != nil || len(reply.Results) != 1 || reply.Results[0].Result != scenario.wantResult {
+				t.Fatalf("unexpected manifest outcome: %v", err)
+			}
+			until, err := validateReply(request, reply, profile, make(map[string]bool), started, time.Now())
+			if err != nil || until.IsZero() != (scenario.wantResult == ociMismatch) {
+				t.Fatalf("unexpected trusted-build response validity: %v", err)
+			}
+		})
+	}
+}
+
+func signedOwnerAttestation(t *testing.T, policy AttestationPolicy, signingKey ed25519.PrivateKey, repository, digest string) []byte {
+	t.Helper()
+	statement, err := json.Marshal(map[string]any{
+		"_type": "https://in-toto.io/Statement/v1", "predicateType": "https://slsa.dev/provenance/v1",
+		"subject": []any{map[string]any{"name": repository, "digest": map[string]string{"sha256": strings.TrimPrefix(digest, "sha256:")}}},
+		"predicate": map[string]any{
+			"buildDefinition": map[string]any{
+				"buildType": policy.BuildType, "externalParameters": policy.ExternalParameters,
+				"resolvedDependencies": []any{map[string]any{"uri": policy.SourceURI, "digest": map[string]string{"gitCommit": strings.Repeat("a", 40)}}},
+			},
+			"runDetails": map[string]any{"builder": map[string]string{"id": policy.BuilderID}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const payloadType = "application/vnd.in-toto+json"
+	pae := []byte(fmt.Sprintf("DSSEv1 %d %s %d %s", len(payloadType), payloadType, len(statement), statement))
+	envelope, err := json.Marshal(map[string]any{
+		"payloadType": payloadType, "payload": base64.StdEncoding.EncodeToString(statement),
+		"signatures": []map[string]string{{"keyid": policy.KeyID, "sig": base64.StdEncoding.EncodeToString(ed25519.Sign(signingKey, pae))}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return envelope
+}
+
 func TestManifestOwnerRejectsUntrustedRequestsBeforeOCI(t *testing.T) {
 	backend := ownerBackendFixture{check: func(context.Context, manifestItem, PlatformProfile) manifestResult {
 		t.Fatal("rejected request reached the OCI reader")
 		return manifestResult{}
 	}}
 	configuration := ownerConfiguration()
-	configuration.Profiles["initial"] = PlatformProfile{Platforms: []string{"linux/amd64"}, TrustedBuild: &TrustedBuildPolicy{ID: "policy", Revision: "r1"}}
+	policy := &TrustedBuildPolicy{ID: "policy", Revision: "r1"}
+	configuration.Profiles["initial"] = PlatformProfile{Platforms: []string{"linux/amd64"}, TrustedBuild: policy}
 	handler, err := newManifestOwner(configuration, backend)
 	if err != nil {
 		t.Fatal(err)
 	}
-	valid := ownerRequestJSON(t, ownerManifestRequest())
+	request := ownerManifestRequest()
+	request.TrustedBuild = policy
+	valid := ownerRequestJSON(t, request)
 	verified := ownerVerifiedTLS(t, ownerCaller)
 	for _, test := range []struct {
 		name, body string
@@ -113,6 +238,12 @@ func TestManifestOwnerRejectsUntrustedRequestsBeforeOCI(t *testing.T) {
 		{"new repository", strings.Replace(valid, "team/image", "team/image-other", 1), verified, http.StatusForbidden},
 		{"duplicate property", strings.Replace(valid, `"version":1`, `"version":1,"version":1`, 1), verified, http.StatusBadRequest},
 		{"case alias", strings.Replace(valid, `"requestId"`, `"requestID"`, 1), verified, http.StatusBadRequest},
+		{"policy only", strings.Replace(valid, `,"policyRevision":"r1"`, "", 1), verified, http.StatusBadRequest},
+		{"revision only", strings.Replace(valid, `"policyId":"policy",`, "", 1), verified, http.StatusBadRequest},
+		{"null policy", strings.Replace(valid, `"trustedBuild":{"policyId":"policy","policyRevision":"r1"}`, `"trustedBuild":null`, 1), verified, http.StatusBadRequest},
+		{"duplicate revision", strings.Replace(valid, `"policyRevision":"r1"`, `"policyRevision":"r1","policyRevision":"r1"`, 1), verified, http.StatusBadRequest},
+		{"case alias in policy", strings.Replace(valid, `"policyId"`, `"policyID"`, 1), verified, http.StatusBadRequest},
+		{"invalid revision", strings.Replace(valid, `"policyRevision":"r1"`, `"policyRevision":" r1"`, 1), verified, http.StatusBadRequest},
 		{"null args", strings.Replace(valid, `"digest":`, `"args":null,"digest":`, 1), verified, http.StatusBadRequest},
 		{"trailing document", valid + " {}", verified, http.StatusBadRequest},
 		{"oversize", strings.Repeat(" ", maxRequestBody+1), verified, http.StatusRequestEntityTooLarge},
@@ -122,6 +253,61 @@ func TestManifestOwnerRejectsUntrustedRequestsBeforeOCI(t *testing.T) {
 			w := serveManifestOwner(t, handler, test.body, test.peer)
 			if w.Code != test.want {
 				t.Fatalf("manifest owner returned %d, want %d", w.Code, test.want)
+			}
+		})
+	}
+}
+
+func TestManifestOwnerRejectsPolicyDriftBeforeCheckingImages(t *testing.T) {
+	policy, _ := testAttestationPolicy()
+	policy.UsableFor = time.Second
+	p1 := &TrustedBuildPolicy{ID: "builder", Revision: "p1"}
+	p2 := &TrustedBuildPolicy{ID: "builder", Revision: "p2"}
+	for _, tc := range []struct {
+		name        string
+		caller      *TrustedBuildPolicy
+		installed   *TrustedBuildPolicy
+		wantStatus  int
+		wantBackend int
+	}{
+		{"old caller against new owner", p1, p2, http.StatusServiceUnavailable, 0},
+		{"base caller against trusted owner", nil, p2, http.StatusServiceUnavailable, 0},
+		{"trusted caller against base owner", p1, nil, http.StatusServiceUnavailable, 0},
+		{"same revision with different policy ID", p1, &TrustedBuildPolicy{ID: "other", Revision: "p1"}, http.StatusServiceUnavailable, 0},
+		{"same trusted epoch", p2, p2, http.StatusOK, 1},
+		{"both base", nil, nil, http.StatusOK, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := ownerConfiguration()
+			config.Profiles["initial"] = PlatformProfile{Platforms: []string{"linux/amd64"}, TrustedBuild: tc.installed}
+			if tc.installed != nil {
+				config.Attestations = map[TrustedBuildPolicy]OwnerAttestationPolicy{
+					*tc.installed: {AttestationPolicy: policy, ReadEnvelope: func(_ context.Context, _, _ string) ([]byte, error) {
+						t.Fatal("negative OCI result reached the attestation source")
+						return nil, nil
+					}},
+				}
+			}
+			calls := 0
+			backend := ownerBackendFixture{check: func(_ context.Context, item manifestItem, _ PlatformProfile) manifestResult {
+				calls++
+				return manifestResult{ItemID: item.ItemID, Result: ociMismatch}
+			}}
+			handler, err := newManifestOwner(config, backend)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := ownerManifestRequest()
+			request.TrustedBuild = tc.caller
+			response := serveManifestOwner(t, handler, ownerRequestJSON(t, request), ownerVerifiedTLS(t, ownerCaller))
+			if response.Code != tc.wantStatus || calls != tc.wantBackend {
+				t.Fatalf("status %d and %d OCI calls, want %d and %d", response.Code, calls, tc.wantStatus, tc.wantBackend)
+			}
+			if tc.wantStatus == http.StatusOK {
+				reply, err := decodeReply(response.Body.Bytes())
+				if err != nil || len(reply.Results) != 1 || reply.Results[0].Result != ociMismatch || !sameTrustedBuild(reply.TrustedBuild, tc.installed) {
+					t.Fatalf("negative result lost the installed policy: %v", err)
+				}
 			}
 		})
 	}

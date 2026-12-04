@@ -80,12 +80,8 @@ func TestW3HistoryAndAudit(t *testing.T) {
 		t.Skip("run scripts/test-dl01.sh '^TestW3HistoryAndAudit$' for isolated PostgreSQL")
 	}
 	ctx := t.Context()
-	admin := testPool(t, socket, "iori_dl01_admin")
-	var isolated bool
-	if err := admin.QueryRow(ctx, `SELECT current_setting('cluster_name') = 'iori-dl01'
-		AND inet_server_addr() IS NULL AND current_user = 'iori_dl01_admin'`).Scan(&isolated); err != nil || !isolated {
-		t.Fatalf("isolated PostgreSQL fixture required: %v", err)
-	}
+	const database = "iori_w3_history_test"
+	admin := newTestDatabase(t, socket, database)
 	mustExec(t, admin, `CREATE ROLE iori_history_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`)
 	mustExec(t, admin, `GRANT iori_runtime TO iori_history_runtime`)
 	mustExec(t, admin, `INSERT INTO iori.applications (account_id, project_id, application_id, name, confirmed) VALUES ($1,$2,$3,'catalog',true)`,
@@ -93,7 +89,7 @@ func TestW3HistoryAndAudit(t *testing.T) {
 	mustExec(t, admin, `INSERT INTO iori.environments (account_id, project_id, application_id, environment_id, name, confirmed)
 		VALUES ($1,$2,$3,$4,'staging',true),($1,$2,$3,$5,'empty',true)`, fixtureAccount, fixtureProject, fixtureApplication, fixtureEnvironment, secondEnvironment)
 	authority := &historyAuthorities{testAuthorities: new(testAuthorities)}
-	repo, err := store.New(testPool(t, socket, "iori_history_runtime"), authority)
+	repo, err := store.New(testPoolInDB(t, socket, "iori_history_runtime", database), authority)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -279,8 +279,8 @@ type runtimeOwners struct {
 	statusevidence.Authority
 }
 
-func (runtimeOwners) Check(context.Context, store.Environment, *ioriv1.ApplicationSpec) (string, error) {
-	return "", nil
+func (runtimeOwners) CheckWithEvidence(context.Context, store.Environment, *ioriv1.ApplicationSpec) (string, time.Time, error) {
+	return "", time.Time{}, nil
 }
 
 func (runtimeOwners) Confirmed(_ context.Context, address store.Address) (bool, error) {
@@ -445,6 +445,28 @@ func runtimeDatabase(t *testing.T) (*pgxpool.Config, *pgxpool.Config) {
 	if err != nil || !isolated {
 		t.Fatalf("isolated PostgreSQL fixture required: %v", err)
 	}
+	if _, err := seed.Exec(ctx, `CREATE DATABASE iori_api_runtime_test`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for _, command := range []string{`DROP DATABASE iori_api_runtime_test`, `DROP ROLE IF EXISTS iori_runtime_fixture`} {
+			if _, err := seed.Exec(cleanup, command); err != nil {
+				t.Errorf("clean API runtime fixture: %v", err)
+			}
+		}
+	})
+	admin = admin.Copy()
+	admin.ConnConfig.Database = "iori_api_runtime_test"
+	database, err := pgxpool.NewWithConfig(ctx, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := store.Migrate(ctx, database); err != nil {
+		t.Fatal(err)
+	}
 	for _, command := range []string{
 		`CREATE ROLE iori_runtime_fixture LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`,
 		`GRANT iori_runtime TO iori_runtime_fixture`,
@@ -453,7 +475,7 @@ func runtimeDatabase(t *testing.T) (*pgxpool.Config, *pgxpool.Config) {
 		`INSERT INTO iori.environments (account_id, project_id, application_id, environment_id, name, confirmed)
 		  VALUES ('runtime-account', 'runtime-project', 'iap-00000000000000001', 'ien-00000000000000001', 'runtime-env', true)`,
 	} {
-		if _, err := seed.Exec(ctx, command); err != nil {
+		if _, err := database.Exec(ctx, command); err != nil {
 			t.Fatal(err)
 		}
 	}

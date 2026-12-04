@@ -109,15 +109,8 @@ func TestW2Catalog(t *testing.T) {
 		t.Skip("run scripts/test-dl01.sh '^TestW2Catalog$' to start the isolated PostgreSQL fixture")
 	}
 	ctx := t.Context()
-	admin := testPool(t, socket, "iori_dl01_admin")
-	var isolated bool
-	if err := admin.QueryRow(ctx, `SELECT current_setting('cluster_name') = 'iori-dl01'
-		AND inet_server_addr() IS NULL AND current_user = 'iori_dl01_admin'`).Scan(&isolated); err != nil || !isolated {
-		t.Fatalf("isolated PostgreSQL fixture required: %v", err)
-	}
-	if err := store.Migrate(ctx, admin); err != nil {
-		t.Fatal(err)
-	}
+	const database = "iori_w2_catalog_test"
+	admin := newTestDatabase(t, socket, database)
 	mustExec(t, admin, `CREATE ROLE iori_catalog_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`)
 	mustExec(t, admin, `GRANT iori_runtime TO iori_catalog_runtime`)
 	mustExec(t, admin, `INSERT INTO iori.applications
@@ -134,7 +127,7 @@ func TestW2Catalog(t *testing.T) {
 		catalogAccount, catalogProject, catalogApp, catalogStaging, catalogProd, catalogPreview, "user:"+catalogOwner, catalogClient)
 	base := new(testAuthorities)
 	authorities := &catalogAuthorities{testAuthorities: base}
-	repo, err := store.New(testPool(t, socket, "iori_catalog_runtime"), base)
+	repo, err := store.New(testPoolInDB(t, socket, "iori_catalog_runtime", database), base)
 	if err != nil {
 		t.Fatal(err)
 	}

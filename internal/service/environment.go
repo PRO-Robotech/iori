@@ -54,10 +54,10 @@ type Registration interface {
 	Confirmed(context.Context, store.Address) (bool, error)
 }
 
-// ManifestChecker returns the ID of a component whose image is authoritatively
-// unavailable or incompatible. An empty ID and nil error confirms all components.
+// ManifestChecker returns the first definitively unavailable component. If all
+// components pass, a trusted profile also returns the earliest proof expiration.
 type ManifestChecker interface {
-	Check(context.Context, store.Environment, *ioriv1.ApplicationSpec) (string, error)
+	CheckWithEvidence(context.Context, store.Environment, *ioriv1.ApplicationSpec) (string, time.Time, error)
 }
 
 // SpecRules selects the rule for new writes while retaining rules used by receipts.
@@ -263,9 +263,21 @@ func (s *Service) ValidateSpec(ctx context.Context, request *ioriv1.ValidateSpec
 	if err != nil {
 		return nil, err
 	}
-	normalized, err := s.validateSpec(ctx, caller.actor, env, request.GetSpec(), ioriv1.EnvironmentService_ValidateSpec_FullMethodName, "")
+	normalized, usableUntil, validationErr := s.validateSpec(ctx, caller.actor, env, request.GetSpec(), ioriv1.EnvironmentService_ValidateSpec_FullMethodName, "")
+	if validationErr != nil && status.Code(validationErr) != codes.FailedPrecondition {
+		return nil, validationErr
+	}
+	current, err := s.repo.GetEnvironment(ctx, env.Address.EnvironmentID)
 	if err != nil {
-		return nil, err
+		return nil, storageError(err)
+	}
+	if !current.Confirmed || current.Address != env.Address || current.TrustedBuild != env.TrustedBuild ||
+		current.TrustedBuildGeneration != env.TrustedBuildGeneration ||
+		!slices.Equal(current.Platforms, env.Platforms) || proofExpired(usableUntil) {
+		return nil, apierror.Dependency()
+	}
+	if validationErr != nil {
+		return nil, validationErr
 	}
 	return &ioriv1.ValidateSpecReply{Valid: proto.Bool(true), NormalizationVersion: s.rules.CurrentVersion, Spec: normalized.Spec}, nil
 }
@@ -303,7 +315,8 @@ func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRe
 		Address: env.Address, SubjectID: caller.actor.SubjectID, ClientID: caller.actor.ClientID, SubjectKind: kind,
 		OwnerAccountID: ownerAccount,
 		Key:            caller.idempotencyKey, OperationID: ids.NewID("ior"), RequestID: caller.requestID,
-		ExpectedPlatforms: env.Platforms,
+		ExpectedPlatforms: env.Platforms, ExpectedTrustedBuild: env.TrustedBuild,
+		ExpectedTrustedBuildGeneration: env.TrustedBuildGeneration,
 	}, func(_ *store.Snapshot, currentReceipt *store.Receipt) (store.Decision, error) {
 		if currentReceipt != nil {
 			return store.Decision{}, s.compareReceipt(env.Address, input, currentReceipt)
@@ -343,7 +356,7 @@ func (s *Service) prepare(ctx context.Context, actor access.Actor, env store.Env
 	if !valid {
 		return store.Decision{}, apierror.Field(codes.InvalidArgument, "INVALID_PRECONDITION", "/writePrecondition", "FORMAT", "invalid write precondition")
 	}
-	normalized, err := s.validateSpec(ctx, actor, env, input.GetSpec(), ioriv1.EnvironmentService_ReplaceSpec_FullMethodName, "/spec")
+	normalized, usableUntil, err := s.validateSpec(ctx, actor, env, input.GetSpec(), ioriv1.EnvironmentService_ReplaceSpec_FullMethodName, "/spec")
 	if err != nil {
 		return store.Decision{}, err
 	}
@@ -354,24 +367,29 @@ func (s *Service) prepare(ctx context.Context, actor access.Actor, env store.Env
 			ComponentFingerprints: normalized.ComponentFingerprints,
 		},
 		RequestHash: comparisonHash(base, normalized.JSON), RuleVersion: s.rules.CurrentVersion,
+		TrustedBuildUsableUntil: usableUntil,
 	}, nil
 }
 
-func (s *Service) validateSpec(ctx context.Context, actor access.Actor, env store.Environment, input *ioriv1.ApplicationSpec, rpc, prefix string) (spec.Normalized, error) {
+func (s *Service) validateSpec(ctx context.Context, actor access.Actor, env store.Environment, input *ioriv1.ApplicationSpec, rpc, prefix string) (spec.Normalized, time.Time, error) {
 	normalized, err := s.rules.Normalize(input, s.rules.CurrentVersion)
 	if err != nil {
-		return spec.Normalized{}, specError(err, prefix)
+		return spec.Normalized{}, time.Time{}, specError(err, prefix)
 	}
-	if err := s.checkImages(ctx, env, input, normalized.Spec, prefix); err != nil {
-		return spec.Normalized{}, err
+	usableUntil, err := s.checkImages(ctx, env, input, normalized.Spec, prefix)
+	if err != nil {
+		return spec.Normalized{}, time.Time{}, err
 	}
 	if err := s.checkRouteReferences(ctx, actor, env.Address, input, normalized.Spec, rpc, prefix); err != nil {
-		return spec.Normalized{}, err
+		return spec.Normalized{}, time.Time{}, err
 	}
 	if err := s.checkBindingReferences(ctx, actor, env.Address, input, rpc, prefix); err != nil {
-		return spec.Normalized{}, err
+		return spec.Normalized{}, time.Time{}, err
 	}
-	return normalized, nil
+	if proofExpired(usableUntil) {
+		return spec.Normalized{}, time.Time{}, apierror.Dependency()
+	}
+	return normalized, usableUntil, nil
 }
 
 func (s *Service) compareReceipt(address store.Address, input *ioriv1.ReplaceSpecInput, receipt *store.Receipt) error {
@@ -394,21 +412,30 @@ func comparisonHash(base int64, canonical []byte) []byte {
 	return hash.Sum(nil)
 }
 
-func (s *Service) checkImages(ctx context.Context, env store.Environment, original, normalized *ioriv1.ApplicationSpec, prefix string) error {
-	component, err := s.manifests.Check(ctx, env, normalized)
+func (s *Service) checkImages(ctx context.Context, env store.Environment, original, normalized *ioriv1.ApplicationSpec, prefix string) (time.Time, error) {
+	component, usableUntil, err := s.manifests.CheckWithEvidence(ctx, env, normalized)
 	if err != nil {
-		return apierror.Dependency()
+		return time.Time{}, apierror.Dependency()
 	}
 	if component == "" {
-		return nil
+		proofRequired := env.TrustedBuild != (store.TrustedBuildPolicy{})
+		hasProof := !usableUntil.IsZero()
+		if proofRequired != hasProof || proofExpired(usableUntil) {
+			return time.Time{}, apierror.Dependency()
+		}
+		return usableUntil, nil
 	}
 	for i, candidate := range original.Components {
 		if candidate.ComponentId == component {
-			return apierror.Field(codes.FailedPrecondition, "IMAGE_UNAVAILABLE_TO_TARGET",
+			return time.Time{}, apierror.Field(codes.FailedPrecondition, "IMAGE_UNAVAILABLE_TO_TARGET",
 				fmt.Sprintf("%s/components/%d/image", prefix, i), "NOT_AVAILABLE", "image is unavailable for this environment")
 		}
 	}
-	return apierror.Dependency()
+	return time.Time{}, apierror.Dependency()
+}
+
+func proofExpired(usableUntil time.Time) bool {
+	return !usableUntil.IsZero() && !time.Now().Before(usableUntil)
 }
 
 func environmentMessage(env store.Environment) *ioriv1.Environment {
@@ -458,7 +485,8 @@ func storageError(err error) error {
 		return apierror.Detail(codes.Aborted, "SPEC_CONFLICT", "environment revision changed", "reread_target", false)
 	case errors.Is(err, store.ErrRouteRetirementLimit):
 		return apierror.Detail(codes.ResourceExhausted, "RESOURCE_LIMIT", "route retirement limit reached", "contact_operator", false)
-	case errors.Is(err, store.ErrProfileChanged), errors.Is(err, store.ErrWALUnavailable), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+	case errors.Is(err, store.ErrProfileChanged), errors.Is(err, store.ErrManifestEvidenceExpired),
+		errors.Is(err, store.ErrWALUnavailable), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return apierror.Dependency()
 	default:
 		var transport interface{ GRPCStatus() *status.Status }

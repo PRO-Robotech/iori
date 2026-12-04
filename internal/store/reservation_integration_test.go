@@ -143,8 +143,18 @@ func TestW2StoreMigrationAndReservationBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = admin.Exec(ctx, `DELETE FROM iori.schema_migrations WHERE version = $1`, latest.version)
+		tx, err := admin.Begin(ctx)
 		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if err := latest.run(ctx, tx, true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM iori.schema_migrations WHERE version = $1`, latest.version); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
 			t.Fatal(err)
 		}
 		if err := repo.CheckDatabase(ctx); err == nil {

@@ -35,7 +35,9 @@ const (
 
 type productionSpecAuthority struct {
 	*testAuthorities
-	denyUse atomic.Int32
+	denyUse    atomic.Int32
+	proofTTL   atomic.Int64
+	proofUntil atomic.Pointer[time.Time]
 }
 
 func (a *productionSpecAuthority) Check(ctx context.Context, actor access.Actor, object, relation string) (bool, error) {
@@ -50,26 +52,44 @@ func (a *productionSpecAuthority) Check(ctx context.Context, actor access.Actor,
 
 type productionManifest struct{ authority *productionSpecAuthority }
 
-func (m productionManifest) Check(_ context.Context, target store.Environment, declaration *ioriv1.ApplicationSpec) (string, error) {
+func (m productionManifest) CheckWithEvidence(_ context.Context, target store.Environment, declaration *ioriv1.ApplicationSpec) (string, time.Time, error) {
 	a := m.authority
 	a.manifestCalls.Add(1)
 	if a.unavailableManifest.Load() || target.Address.EnvironmentID != fixtureEnvironment || !slices.Equal(target.Platforms, []string{"linux/amd64"}) {
-		return "", access.ErrUnavailable
+		return "", time.Time{}, access.ErrUnavailable
 	}
 	const registryImage = "registry.example.com/shop/catalog@sha256:"
 	for _, component := range declaration.GetComponents() {
 		if component.GetImage() != registryImage+strings.Repeat("a", 64) &&
 			(component.GetKind() != "web" || component.GetImage() != registryImage+strings.Repeat("b", 64)) {
-			return component.GetComponentId(), nil
+			return component.GetComponentId(), time.Time{}, nil
 		}
 	}
-	return "", nil
+	var usableUntil time.Time
+	if ttl := time.Duration(a.proofTTL.Load()); ttl > 0 && target.TrustedBuild != (store.TrustedBuildPolicy{}) {
+		usableUntil = time.Now().Add(ttl)
+		a.proofUntil.Store(&usableUntil)
+	}
+	return "", usableUntil, nil
 }
 
 type productionBindings struct {
 	mode          atomic.Int32
 	calls         atomic.Int32
 	configVersion atomic.Int32
+}
+
+type observedProductionBindings struct {
+	*productionBindings
+	afterCheck func(context.Context) error
+}
+
+func (b observedProductionBindings) CheckBindings(ctx context.Context, actor access.Actor, queries []service.BindingQuery) ([]service.BindingResult, error) {
+	result, err := b.productionBindings.CheckBindings(ctx, actor, queries)
+	if err != nil {
+		return nil, err
+	}
+	return result, b.afterCheck(ctx)
 }
 
 func (b *productionBindings) CheckBindings(_ context.Context, actor access.Actor, queries []service.BindingQuery) ([]service.BindingResult, error) {
@@ -352,4 +372,95 @@ func TestW3SpecDeclarations(t *testing.T) {
 		t.Fatal("denied replay reached an external binding owner")
 	}
 	assertCounts(t, admin, 8, 10, 10)
+
+	t.Run("trusted_build_admission", func(t *testing.T) {
+		auth.denyWrite.Store(false)
+		auth.unavailableManifest.Store(false)
+		bindings.mode.Store(0)
+		const policy = "catalog-builds"
+		const setRevision = `UPDATE iori.environments SET trusted_build_policy_id = $1, trusted_build_policy_revision = $2
+			WHERE (account_id, project_id, application_id, environment_id) = ($3, $4, $5, $6)`
+		mustExec(t, admin, setRevision, policy, "p1", fixtureAccount, fixtureProject, fixtureApplication, fixtureEnvironment)
+		precondition := read(callV3).GetWritePrecondition()
+		const protectedKey = "w3-spec-protected-new-write"
+		const catalogImage = `"componentId":"catalog","kind":"web","image":"registry.example.com/shop/catalog@sha256:`
+		declaration := strings.Replace(detached, catalogImage+strings.Repeat("a", 64), catalogImage+strings.Repeat("b", 64), 1)
+		body := replaceBody(declaration, precondition)
+		writeProtected := func(call func(context.Context, string, string, string, string, string) httpResult) httpResult {
+			return call(ctx, http.MethodPost, replacePath, body, protectedKey, fixtureToken)
+		}
+		failDependency := func(result httpResult) {
+			result.fail(t, http.StatusServiceUnavailable, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+		}
+		serveObserved := func(afterCheck func(context.Context) error) func(context.Context, string, string, string, string, string) httpResult {
+			t.Helper()
+			svc, err := newService(spec.Version3).WithBindingReferences(observedProductionBindings{bindings, afterCheck})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return serveHTTP(t, svc, auth)
+		}
+
+		failDependency(writeProtected(callV3))
+		auth.proofTTL.Store(int64(time.Second))
+		var waited atomic.Int64
+		callExpiresDuringD5 := serveObserved(func(ctx context.Context) error {
+			deadline := auth.proofUntil.Load()
+			if deadline == nil {
+				return fmt.Errorf("D5 started without a confirmed manifest proof")
+			}
+			wait := time.NewTimer(time.Until(*deadline))
+			defer wait.Stop()
+			select {
+			case <-wait.C:
+				waited.Add(1)
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+		failDependency(callExpiresDuringD5(ctx, http.MethodPost, validatePath, declaration, "", fixtureToken))
+		failDependency(writeProtected(callExpiresDuringD5))
+		if waited.Load() != 2 {
+			t.Fatal("both manifest proofs must expire while waiting for D5")
+		}
+
+		auth.proofTTL.Store(int64(5 * time.Second))
+		rotateDuringD5 := func(revision string) func(context.Context, string, string, string, string, string) httpResult {
+			return serveObserved(func(ctx context.Context) error {
+				_, err := admin.Exec(ctx, setRevision, policy, revision, fixtureAccount, fixtureProject, fixtureApplication, fixtureEnvironment)
+				return err
+			})
+		}
+		failDependency(rotateDuringD5("p2")(ctx, http.MethodPost, validatePath, declaration, "", fixtureToken))
+		failDependency(writeProtected(rotateDuringD5("p3")))
+		callReactivatesPolicy := serveObserved(func(ctx context.Context) error {
+			for _, revision := range []string{"p4", "p3"} {
+				if _, err := admin.Exec(ctx, setRevision, policy, revision, fixtureAccount, fixtureProject, fixtureApplication, fixtureEnvironment); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		failDependency(writeProtected(callReactivatesPolicy))
+		assertCounts(t, admin, 8, 10, 10)
+
+		validated := new(ioriv1.ValidateSpecReply)
+		callV3(ctx, http.MethodPost, validatePath, declaration, "", fixtureToken).decode(t, validated)
+		if !validated.GetValid() {
+			t.Fatal("the current policy and an unexpired proof must validate")
+		}
+		saved := new(operation.Operation)
+		writeProtected(callV3).decode(t, saved)
+		assertReceipt(t, saved, "saved", 9)
+		mustExec(t, admin, setRevision, policy, "p4", fixtureAccount, fixtureProject, fixtureApplication, fixtureEnvironment)
+		auth.unavailableManifest.Store(true)
+		checked := auth.manifestCalls.Load()
+		replayed := new(operation.Operation)
+		writeProtected(callV3).decode(t, replayed)
+		if !proto.Equal(saved, replayed) || auth.manifestCalls.Load() != checked {
+			t.Fatal("exact replay must retain its original receipt without new evidence")
+		}
+		assertCounts(t, admin, 9, 11, 11)
+	})
 }

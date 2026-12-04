@@ -275,12 +275,8 @@ func TestW4Assignments(t *testing.T) {
 		t.Skip("run scripts/test-dl01.sh '^TestW4Assignments$' with isolated PostgreSQL")
 	}
 	ctx := t.Context()
-	admin := testPool(t, socket, "iori_dl01_admin")
-	var isolated bool
-	if err := admin.QueryRow(ctx, `SELECT current_setting('cluster_name') = 'iori-dl01'
-		AND inet_server_addr() IS NULL AND current_user = 'iori_dl01_admin'`).Scan(&isolated); err != nil || !isolated {
-		t.Fatalf("isolated PostgreSQL fixture required: %v", err)
-	}
+	const database = "iori_w4_assignment_test"
+	admin := newTestDatabase(t, socket, database)
 	mustExec(t, admin, `CREATE ROLE iori_assignment_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`)
 	mustExec(t, admin, `GRANT iori_runtime TO iori_assignment_runtime`)
 	mustExec(t, admin, `INSERT INTO iori.applications (account_id, project_id, application_id, name, confirmed)
@@ -290,7 +286,7 @@ func TestW4Assignments(t *testing.T) {
 	authorities := &assignmentAuthorities{testAuthorities: new(testAuthorities)}
 	planner := newAssignmentPlannerFixture(t, authorities)
 	authorities.planner = planner.client
-	repo, err := store.New(testPool(t, socket, "iori_assignment_runtime"), authorities)
+	repo, err := store.New(testPoolInDB(t, socket, "iori_assignment_runtime", database), authorities)
 	if err != nil {
 		t.Fatal(err)
 	}

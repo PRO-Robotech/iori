@@ -264,13 +264,10 @@ func TestW4StoreAssignmentBoundaries(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = tx.Rollback(t.Context()) }()
-		for _, migration := range []migration{
-			{20261128110000, runtimeReadinessSQL},
-			{20261128100000, vaultIntentsSQL},
-			{20261128090000, jobRunsSQL},
-			{20261128080000, statusObservationSQL}, {20261128070000, routeRetirementSQL},
-			{20261128060000, barrierSQL}, {20261128050000, assignmentSQL},
-		} {
+		for _, migration := range slices.Backward(migrations) {
+			if migration.version < 20261128050000 {
+				break
+			}
 			if err := migration.run(t.Context(), tx, true); err != nil {
 				t.Fatal(err)
 			}

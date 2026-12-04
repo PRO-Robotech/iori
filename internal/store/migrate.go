@@ -47,6 +47,9 @@ var vaultIntentsSQL string
 //go:embed migrations/20261128110000_runtime_readiness.sql
 var runtimeReadinessSQL string
 
+//go:embed migrations/20261128120000_trusted_build_policy.sql
+var trustedBuildPolicySQL string
+
 const migrationLock int64 = 0x694f52494d494752
 
 type migration struct {
@@ -66,6 +69,7 @@ var migrations = []migration{
 	{20261128090000, jobRunsSQL},
 	{20261128100000, vaultIntentsSQL},
 	{20261128110000, runtimeReadinessSQL},
+	{20261128120000, trustedBuildPolicySQL},
 }
 
 // Migrate applies pending embedded schema migrations using an administrative connection.

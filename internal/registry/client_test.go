@@ -39,8 +39,8 @@ func TestCheckGroupsOwnersAndPreservesLaunchPresence(t *testing.T) {
 	application.Components[2].Command = &ioriv1.StringValues{Values: []string{"/bin/worker"}}
 	application.Components[2].Args = &ioriv1.StringValues{Values: []string{"--flag", ""}}
 	ctx := context.Background()
-	if failed, err := client.Check(ctx, testEnv(), application); failed != "" || err != nil {
-		t.Fatalf("Check = %q, %v", failed, err)
+	if failed, usableUntil, err := client.CheckWithEvidence(ctx, testEnv(), application); failed != "" || !usableUntil.IsZero() || err != nil {
+		t.Fatalf("base CheckWithEvidence = %q, %s, %v", failed, usableUntil, err)
 	}
 	one, two := <-primary.requests, <-secondary.requests
 	if len(one.Items) != 2 || one.Items[0].ComponentID != "alpha" || one.Items[1].ComponentID != "gamma" ||
@@ -48,6 +48,9 @@ func TestCheckGroupsOwnersAndPreservesLaunchPresence(t *testing.T) {
 		t.Fatal("expected distinct requests grouped by configured registry")
 	}
 	for _, request := range []manifestRequest{one, two} {
+		if request.TrustedBuild != nil {
+			t.Fatal("base profile sent a trusted-build policy")
+		}
 		for _, item := range request.Items {
 			if item.Repository != "team/image" || item.Digest != requestedDigest {
 				t.Fatal("request lost canonical repository and digest")
@@ -119,6 +122,9 @@ func TestCheckRejectsIncompleteOrContradictoryResults(t *testing.T) {
 		{"address", func(reply *manifestReply) { reply.Address.ProjectID += "x" }},
 		{"registry", func(reply *manifestReply) { reply.RegistryID += "x" }},
 		{"platform profile", func(reply *manifestReply) { reply.PlatformProfileID += "x" }},
+		{"unexpected trusted-build policy", func(reply *manifestReply) {
+			reply.TrustedBuild = &TrustedBuildPolicy{ID: "build", Revision: "p1"}
+		}},
 		{"extra result", func(reply *manifestReply) { reply.Results = append(reply.Results, reply.Results[1]) }},
 		{"missing result", func(reply *manifestReply) { reply.Results = reply.Results[:1] }},
 		{"duplicate item", func(reply *manifestReply) { reply.Results[1].ItemID = reply.Results[0].ItemID }},
@@ -191,7 +197,9 @@ func TestCheckUsesPinnedEnvironmentProfileAndTrustedBuild(t *testing.T) {
 	client := newClient(t, cfg)
 	env := testEnv()
 	env.Platforms = []string{"linux/amd64", "linux/arm64/v8"}
+	env.TrustedBuild = store.TrustedBuildPolicy{ID: "builder", Revision: "p2"}
 	application := testApplication("registry1.example")
+	usableUntil := time.Now().Add(time.Minute)
 	indexAndProvenance := func(reply *manifestReply) {
 		reply.Results[0].MediaType = pointer(imageIndexType)
 		reply.Results[0].Platforms[0].ManifestDigest = childDigest
@@ -201,15 +209,16 @@ func TestCheckUsesPinnedEnvironmentProfileAndTrustedBuild(t *testing.T) {
 		reply.Results[0].Provenance = &provenance{
 			PolicyID: "builder", PolicyRevision: "p2", SubjectDigest: requestedDigest, Outcome: "verified",
 			EvaluatedAt: stamp(time.Now().Add(-time.Second)), AttestationDigest: statementDigest,
-			UsableUntil: stamp(time.Now().Add(time.Minute)), VerificationRef: pointer("ref-1"),
+			UsableUntil: stamp(usableUntil), VerificationRef: pointer("ref-1"),
 		}
 	}
 	owner.plan.Store(&responsePlan{edit: indexAndProvenance})
-	if failed, err := client.Check(context.Background(), env, application); failed != "" || err != nil {
-		t.Fatalf("valid trusted build = %q, %v", failed, err)
+	if failed, until, err := client.CheckWithEvidence(t.Context(), env, application); failed != "" || err != nil ||
+		!until.After(time.Now()) || until.UTC().After(usableUntil.UTC()) {
+		t.Fatalf("valid trusted build = %q, %s, %v", failed, until, err)
 	}
-	if request := <-owner.requests; request.PlatformProfileID != "trusted" {
-		t.Fatalf("wrong profile selected: %q", request.PlatformProfileID)
+	if request := <-owner.requests; request.PlatformProfileID != "trusted" || !sameTrustedBuild(request.TrustedBuild, cfg.Profiles["trusted"].TrustedBuild) {
+		t.Fatal("configured profile or policy was missing from the request")
 	}
 	for _, test := range []struct {
 		name string
@@ -231,6 +240,122 @@ func TestCheckUsesPinnedEnvironmentProfileAndTrustedBuild(t *testing.T) {
 			}})
 			if failed, err := client.Check(context.Background(), env, application); failed != "" || !errors.Is(err, ErrUnavailable) {
 				t.Fatalf("mismatched trusted build = %q, %v", failed, err)
+			}
+		})
+	}
+}
+
+func TestTrustedBuildDecisionExpiry(t *testing.T) {
+	requested := time.Date(2026, time.November, 28, 12, 0, 0, 0, time.UTC)
+	const lifetime = 3 * time.Second
+	const fresh = 500 * time.Millisecond
+	profile := PlatformProfile{
+		Platforms:    []string{"linux/amd64"},
+		TrustedBuild: &TrustedBuildPolicy{ID: "build", Revision: "p1"},
+	}
+	for _, tc := range []struct {
+		name            string
+		evaluatedOffset time.Duration
+		receivedOffset  time.Duration
+		ownerExpiry     time.Time
+		wantOffset      time.Duration
+	}{
+		{"owner clock ahead", 4 * time.Second, fresh, requested.Add(4*time.Second + lifetime), lifetime},
+		{"owner clock behind", -time.Second, fresh, requested.Add(-time.Second + lifetime), 2 * time.Second},
+		{"stale evaluation", -clockSkew - time.Nanosecond, fresh, requested.Add(lifetime), 0},
+		{"elapsed request lifetime", 4 * time.Second, lifetime, requested.Add(4*time.Second + lifetime), 0},
+		{"absolute expiry reached", -time.Second, 2 * time.Second, requested.Add(-time.Second + lifetime), 0},
+		{"lifetime beyond duration range", 0, fresh, requested.AddDate(300, 0, 0), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			received := requested.Add(tc.receivedOffset)
+			result := manifestResult{
+				ItemID: "item", Result: ociConfirmed, Digest: pointer(requestedDigest), MediaType: pointer(imageManifestType),
+				MeasuredAt: pointer(stamp(received)),
+				Platforms: []platformResult{{
+					OS: "linux", Architecture: "amd64", Variant: pointer(""),
+					ManifestDigest: requestedDigest, ConfigDigest: configDigest, ArgvValid: true,
+				}},
+				Provenance: &provenance{
+					PolicyID: "build", PolicyRevision: "p1", SubjectDigest: requestedDigest, Outcome: "verified",
+					EvaluatedAt: stamp(requested.Add(tc.evaluatedOffset)), AttestationDigest: statementDigest,
+					UsableUntil: stamp(tc.ownerExpiry),
+				},
+			}
+			deadline, err := result.verify(requestedDigest, profile, requested, received)
+			if tc.wantOffset == 0 {
+				if !deadline.IsZero() || !errors.Is(err, ErrUnavailable) {
+					t.Fatalf("invalid trust expiry = %s, %v", deadline, err)
+				}
+				return
+			}
+			if want := requested.Add(tc.wantOffset); err != nil || !deadline.Equal(want) {
+				t.Fatalf("trust expiry = %s, %v, want %s", deadline, err, want)
+			}
+		})
+	}
+}
+
+func TestCheckWithEvidenceRejectsDriftBeforeTransport(t *testing.T) {
+	owner := newOwner(t, "registry-one")
+	application := testApplication("registry1.example")
+	p1 := &TrustedBuildPolicy{ID: "build", Revision: "p1"}
+	owner.plan.Store(&responsePlan{edit: func(reply *manifestReply) { reply.TrustedBuild = p1 }})
+	for _, tc := range []struct {
+		name       string
+		configured *TrustedBuildPolicy
+		catalog    store.TrustedBuildPolicy
+	}{
+		{"both registry participants stale", p1, store.TrustedBuildPolicy{ID: "build", Revision: "p2"}},
+		{"client generic and catalog trusted", nil, store.TrustedBuildPolicy{ID: "build", Revision: "p1"}},
+		{"client trusted and catalog generic", p1, store.TrustedBuildPolicy{}},
+		{"different policy ID", p1, store.TrustedBuildPolicy{ID: "other", Revision: "p1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := testConfig(owner, nil)
+			profile := config.Profiles[config.DefaultProfileID]
+			profile.TrustedBuild = tc.configured
+			config.Profiles[config.DefaultProfileID] = profile
+			client := newClient(t, config)
+			environment := testEnv()
+			environment.TrustedBuild = tc.catalog
+			if failed, until, err := client.CheckWithEvidence(t.Context(), environment, application); failed != "" || !until.IsZero() || !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("catalog policy mismatch = %q, %s, %v", failed, until, err)
+			}
+			if owner.calls.Load() != 0 {
+				t.Fatal("catalog policy mismatch reached the owner")
+			}
+		})
+	}
+}
+
+func TestCheckWithEvidenceCorrelatesNegativeReply(t *testing.T) {
+	owner := newOwner(t, "registry-one")
+	config := testConfig(owner, nil)
+	profile := config.Profiles[config.DefaultProfileID]
+	profile.TrustedBuild = &TrustedBuildPolicy{ID: "build", Revision: "p1"}
+	config.Profiles[config.DefaultProfileID] = profile
+	client := newClient(t, config)
+	environment := testEnv()
+	environment.TrustedBuild = store.TrustedBuildPolicy{ID: "build", Revision: "p1"}
+	application := testApplication("registry1.example")
+	for _, tc := range []struct {
+		name string
+		ack  *TrustedBuildPolicy
+		want string
+	}{
+		{"installed epoch confirms negative", profile.TrustedBuild, "alpha"},
+		{"different epoch is unavailable", &TrustedBuildPolicy{ID: "build", Revision: "p2"}, ""},
+		{"missing epoch is unavailable", nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			owner.plan.Store(&responsePlan{edit: func(reply *manifestReply) {
+				reply.TrustedBuild = tc.ack
+				reply.Results[0] = manifestResult{ItemID: reply.Results[0].ItemID, Result: ociMismatch}
+			}})
+			failed, until, err := client.CheckWithEvidence(t.Context(), environment, application)
+			if failed != tc.want || !until.IsZero() || (tc.want == "" && !errors.Is(err, ErrUnavailable)) || (tc.want != "" && err != nil) {
+				t.Fatalf("negative result = %q, %s, %v", failed, until, err)
 			}
 		})
 	}
@@ -311,7 +436,7 @@ func (f *ownerFixture) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	reply := manifestReply{
 		Version: request.Version, RequestID: request.RequestID, InstallationID: request.InstallationID, Address: request.Address,
-		RegistryID: request.RegistryID, PlatformProfileID: request.PlatformProfileID,
+		RegistryID: request.RegistryID, PlatformProfileID: request.PlatformProfileID, TrustedBuild: request.TrustedBuild,
 	}
 	for _, item := range request.Items {
 		reply.Results = append(reply.Results, manifestResult{

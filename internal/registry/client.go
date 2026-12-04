@@ -36,6 +36,14 @@ var ErrUnavailable = errors.New("manifest authority unavailable")
 // Check returns the first component whose image is definitively unavailable or
 // incompatible. An empty result and nil error confirms every required image.
 func (c *Client) Check(ctx context.Context, env store.Environment, application *ioriv1.ApplicationSpec) (string, error) {
+	failed, _, err := c.CheckWithEvidence(ctx, env, application)
+	return failed, err
+}
+
+// CheckWithEvidence also reports the earliest trusted-build proof expiry for a
+// fully confirmed specification. The expiry is zero for a base profile or when
+// the specification could not be confirmed.
+func (c *Client) CheckWithEvidence(ctx context.Context, env store.Environment, application *ioriv1.ApplicationSpec) (string, time.Time, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	address := addressFromStore(env.Address)
@@ -46,18 +54,25 @@ func (c *Client) Check(ctx context.Context, env store.Environment, application *
 	profile, known := c.profiles[profileID]
 	platforms, valid := normalizePlatforms(env.Platforms)
 	if !address.valid() || !known || !valid || !slices.Equal(profile.Platforms, platforms) {
-		return "", unavailable("environment platform profile")
+		return "", time.Time{}, unavailable("environment platform profile")
+	}
+	var configuredPolicy store.TrustedBuildPolicy
+	if profile.TrustedBuild != nil {
+		configuredPolicy = store.TrustedBuildPolicy{ID: profile.TrustedBuild.ID, Revision: profile.TrustedBuild.Revision}
+	}
+	if env.TrustedBuild != configuredPolicy {
+		return "", time.Time{}, unavailable("environment trusted-build policy")
 	}
 	components := application.GetComponents()
 	batches, disallowed, err := c.prepare(components)
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	if ctx.Err() != nil {
-		return "", unavailable("attempt ended")
+		return "", time.Time{}, unavailable("attempt ended")
 	}
 	if disallowed != "" {
-		return disallowed, nil
+		return disallowed, time.Time{}, nil
 	}
 	missing := make(map[string]bool)
 	var usableUntil time.Time
@@ -69,30 +84,31 @@ func (c *Client) Check(ctx context.Context, env store.Environment, application *
 			Address:           address,
 			RegistryID:        batch.owner.id,
 			PlatformProfileID: profileID,
+			TrustedBuild:      profile.TrustedBuild,
 			Items:             batch.items,
 		}
 		measuredFrom := time.Now()
 		response, err := batch.owner.check(ctx, request)
 		if err != nil {
-			return "", err
+			return "", time.Time{}, err
 		}
 		validThrough, err := validateReply(request, response, profile, missing, measuredFrom, time.Now())
 		if err != nil {
-			return "", err
+			return "", time.Time{}, err
 		}
 		if !validThrough.IsZero() && (usableUntil.IsZero() || validThrough.Before(usableUntil)) {
 			usableUntil = validThrough
 		}
 	}
 	if ctx.Err() != nil || (!usableUntil.IsZero() && !time.Now().Before(usableUntil)) {
-		return "", unavailable("attempt or manifest decision expired")
+		return "", time.Time{}, unavailable("attempt or manifest decision expired")
 	}
 	for _, component := range components {
 		if missing[component.GetComponentId()] {
-			return component.GetComponentId(), nil
+			return component.GetComponentId(), time.Time{}, nil
 		}
 	}
-	return "", nil
+	return "", usableUntil, nil
 }
 
 type manifestBatch struct {

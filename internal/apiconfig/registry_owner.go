@@ -5,8 +5,13 @@ package apiconfig
 
 import (
 	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"time"
 	"unicode/utf8"
 
@@ -24,6 +29,23 @@ type registryOwnerConfiguration struct {
 	Upstream       registryOwnerUpstream      `json:"upstream"`
 	Profiles       map[string]PlatformProfile `json:"profiles"`
 	Scopes         []registryOwnerScope       `json:"scopes"`
+	Attestations   []registryOwnerAttestation `json:"trustedBuildPolicies,omitempty"`
+}
+
+type registryOwnerAttestation struct {
+	PolicyID                    string   `json:"policyId"`
+	PolicyRevision              string   `json:"policyRevision"`
+	SourceURI                   string   `json:"sourceUri"`
+	BuilderID                   string   `json:"builderId"`
+	BuildType                   string   `json:"buildType"`
+	KeyID                       string   `json:"keyId"`
+	PublicKeyFile               string   `json:"publicKeyFile"`
+	PublicKeySHA256             string   `json:"publicKeySha256"`
+	ExternalParametersFile      string   `json:"externalParametersFile"`
+	ExternalParametersSHA256    string   `json:"externalParametersSha256"`
+	UsableFor                   Duration `json:"usableFor"`
+	RequirePlatformAttestations *bool    `json:"requirePlatformAttestations"`
+	AttestationDir              string   `json:"attestationDir"`
 }
 
 type registryOwnerUpstream struct {
@@ -78,13 +100,30 @@ func OpenRegistryOwner(path string) (*http.Server, func(), error) {
 		}
 		profiles[id] = configured
 	}
+	attestations := make(map[registry.TrustedBuildPolicy]registry.OwnerAttestationPolicy, len(cfg.Attestations))
+	for _, policy := range cfg.Attestations {
+		id := registry.TrustedBuildPolicy{ID: policy.PolicyID, Revision: policy.PolicyRevision}
+		if _, exists := attestations[id]; exists {
+			return nil, nil, errors.New("registry owner has a duplicate trusted-build policy revision")
+		}
+		installed, err := policy.load()
+		if err != nil {
+			return nil, nil, err
+		}
+		attestations[id] = installed
+	}
+	for _, profile := range profiles {
+		if profile.TrustedBuild != nil && attestations[*profile.TrustedBuild].ReadEnvelope == nil {
+			return nil, nil, errors.New("registry owner requires installed attestations for each trusted-build profile")
+		}
+	}
 	backend, err := cfg.Upstream.open(cfg.Timeout.Value())
 	if err != nil {
 		return nil, nil, err
 	}
 	handler, err := registry.NewOwner(registry.OwnerConfig{
 		InstallationID: cfg.InstallationID, CallerURI: cfg.CallerURI, RegistryID: cfg.RegistryID,
-		Timeout: cfg.Timeout.Value(), Profiles: profiles, Environments: scopes,
+		Timeout: cfg.Timeout.Value(), Profiles: profiles, Environments: scopes, Attestations: attestations,
 	}, backend)
 	if err != nil {
 		backend.Close()
@@ -92,6 +131,40 @@ func OpenRegistryOwner(path string) (*http.Server, func(), error) {
 	}
 	server.Handler = handler
 	return server, backend.Close, nil
+}
+
+func (p registryOwnerAttestation) load() (registry.OwnerAttestationPolicy, error) {
+	if !validMaterialPath(p.AttestationDir) {
+		return registry.OwnerAttestationPolicy{}, errors.New("registry owner requires an absolute trusted attestation directory")
+	}
+	if p.RequirePlatformAttestations == nil {
+		return registry.OwnerAttestationPolicy{}, errors.New("registry owner requires an explicit platform attestation policy")
+	}
+	key, err := readMaterial(p.PublicKeyFile, ed25519.PublicKeySize, false)
+	if err != nil || len(key) != ed25519.PublicKeySize {
+		return registry.OwnerAttestationPolicy{}, errors.New("registry owner requires a trusted Ed25519 public key file")
+	}
+	parameters, err := readMaterial(p.ExternalParametersFile, maxConfigSize, false)
+	if err != nil {
+		return registry.OwnerAttestationPolicy{}, errors.New("registry owner requires a trusted build parameters file")
+	}
+	keyDigest, parametersDigest := sha256.Sum256(key), sha256.Sum256(parameters)
+	if hex.EncodeToString(keyDigest[:]) != p.PublicKeySHA256 || hex.EncodeToString(parametersDigest[:]) != p.ExternalParametersSHA256 {
+		return registry.OwnerAttestationPolicy{}, errors.New("registry owner trusted-build materials do not match the pinned digests")
+	}
+	return registry.OwnerAttestationPolicy{
+		AttestationPolicy: registry.AttestationPolicy{
+			SourceURI: p.SourceURI, BuilderID: p.BuilderID, BuildType: p.BuildType, KeyID: p.KeyID, Key: ed25519.PublicKey(key),
+			ExternalParameters: parameters, UsableFor: p.UsableFor.Value(), RequirePlatformAttestations: *p.RequirePlatformAttestations,
+		},
+		ReadEnvelope: func(ctx context.Context, repository, digest string) ([]byte, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			name := sha256.Sum256([]byte(repository + "@" + digest))
+			return readMaterial(filepath.Join(p.AttestationDir, hex.EncodeToString(name[:])+".dsse.json"), registry.MaxAttestationBytes, false)
+		},
+	}, nil
 }
 
 func (upstream registryOwnerUpstream) open(timeout time.Duration) (*registry.OCIBackend, error) {

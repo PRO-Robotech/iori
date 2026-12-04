@@ -13,7 +13,10 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-var ErrRouteRetirementLimit = errors.New("environment route retirement limit reached")
+var (
+	ErrRouteRetirementLimit    = errors.New("environment route retirement limit reached")
+	ErrManifestEvidenceExpired = errors.New("manifest evidence missing or expired")
+)
 
 // RunKeyConflictError identifies the Job component whose key is retired or
 // already bound to a different definition.
@@ -28,15 +31,18 @@ const jobRunRulesVersion = 3
 type ReplaceRequest struct {
 	Address                                                       Address
 	ExpectedPlatforms                                             []string
+	ExpectedTrustedBuild                                          TrustedBuildPolicy
+	ExpectedTrustedBuildGeneration                                int64
 	SubjectID, SubjectKind, ClientID, Key, OperationID, RequestID string
 	OwnerAccountID                                                string
 }
 
 type Decision struct {
-	ExpectedRevision int64
-	Snapshot         *Snapshot
-	RequestHash      []byte
-	RuleVersion      int64
+	ExpectedRevision        int64
+	Snapshot                *Snapshot
+	RequestHash             []byte
+	RuleVersion             int64
+	TrustedBuildUsableUntil time.Time
 }
 
 // Replace serializes new declarations per Environment. The callback compares an
@@ -61,6 +67,20 @@ func (s *Store) Replace(ctx context.Context, request ReplaceRequest, decide func
 		if err != nil {
 			return false, err
 		}
+		if existing == nil {
+			// Read the epoch in a separate statement after acquiring the row lock.
+			// A policy update may have committed while the lock query was waiting.
+			const query = `SELECT trusted_build_policy_id, trusted_build_policy_revision, trusted_build_generation FROM iori.environments
+				WHERE (account_id, project_id, application_id, environment_id) = ($1, $2, $3, $4)`
+			var currentPolicy TrustedBuildPolicy
+			var generation int64
+			if err := tx.QueryRow(ctx, query, request.Address.args()...).Scan(&currentPolicy.ID, &currentPolicy.Revision, &generation); err != nil {
+				return false, fmt.Errorf("read locked Environment image policy: %w", err)
+			}
+			if currentPolicy != request.ExpectedTrustedBuild || generation != request.ExpectedTrustedBuildGeneration {
+				return false, ErrProfileChanged
+			}
+		}
 		current, err := readCurrent(ctx, tx, request.Address)
 		if err != nil {
 			return false, err
@@ -70,7 +90,8 @@ func (s *Store) Replace(ctx context.Context, request ReplaceRequest, decide func
 			return false, err
 		}
 		if existing != nil {
-			if decision.Snapshot != nil || decision.ExpectedRevision != 0 || decision.RuleVersion != 0 || len(decision.RequestHash) != 0 {
+			if decision.Snapshot != nil || decision.ExpectedRevision != 0 || decision.RuleVersion != 0 ||
+				len(decision.RequestHash) != 0 || !decision.TrustedBuildUsableUntil.IsZero() {
 				return false, errors.New("decision for an existing receipt must be empty")
 			}
 			receipt = existing
@@ -80,14 +101,58 @@ func (s *Store) Replace(ctx context.Context, request ReplaceRequest, decide func
 		if !slices.Equal(request.ExpectedPlatforms, platforms) {
 			return false, ErrProfileChanged
 		}
+		if err := bindManifestEvidence(ctx, tx, request, decision.TrustedBuildUsableUntil); err != nil {
+			return false, err
+		}
 
 		receipt, err = save(ctx, tx, request, current, decision)
 		return true, err
 	})
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23514" {
+			switch pgErr.ConstraintName {
+			case "trusted_build_policy_current":
+				return nil, ErrProfileChanged
+			case "trusted_build_evidence_current":
+				return nil, ErrManifestEvidenceExpired
+			}
+		}
 		return nil, err
 	}
 	return receipt, nil
+}
+
+func bindManifestEvidence(ctx context.Context, tx pgx.Tx, request ReplaceRequest, usableUntil time.Time) error {
+	policy := request.ExpectedTrustedBuild
+	databaseDeadline := ""
+	if policy != (TrustedBuildPolicy{}) {
+		var databaseNow time.Time
+		if err := tx.QueryRow(ctx, `SELECT pg_catalog.clock_timestamp()`).Scan(&databaseNow); err != nil {
+			return fmt.Errorf("sample manifest evidence clock: %w", err)
+		}
+		// Measure the local lifetime once the sample returns. An offset or a slow
+		// round trip to the database cannot add usable time to the evidence.
+		remaining := time.Until(usableUntil)
+		if remaining <= 0 {
+			return ErrManifestEvidenceExpired
+		}
+		databaseDeadline = databaseNow.Add(remaining).UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
+	} else if !usableUntil.IsZero() {
+		return ErrProfileChanged
+	}
+	if request.ExpectedTrustedBuildGeneration == 0 {
+		return nil
+	}
+	const bind = `SELECT pg_catalog.set_config('iori.trusted_build_operation', $1, true),
+		pg_catalog.set_config('iori.trusted_build_policy_id', $2, true),
+		pg_catalog.set_config('iori.trusted_build_policy_revision', $3, true),
+		pg_catalog.set_config('iori.trusted_build_generation', $4::bigint::text, true),
+		pg_catalog.set_config('iori.trusted_build_usable_until', $5, true)`
+	if _, err := tx.Exec(ctx, bind, request.OperationID, policy.ID, policy.Revision, request.ExpectedTrustedBuildGeneration, databaseDeadline); err != nil {
+		return fmt.Errorf("bind manifest evidence to receipt: %w", err)
+	}
+	return nil
 }
 
 func save(ctx context.Context, tx pgx.Tx, request ReplaceRequest, current *Snapshot, decision Decision) (*Receipt, error) {
