@@ -50,6 +50,7 @@ type RuntimeIdentity struct {
 	SandboxID       string
 	Attempt         uint32
 	StartedAt       time.Time
+	ListedImageRef  string
 	ImageRef        string
 	ImageID         string
 }
@@ -126,7 +127,8 @@ func (r *RuntimeReader) Observe(ctx context.Context, pod Pod, name string) (Runt
 	return RuntimeIdentity{
 		PodUID: pod.UID, ResourceVersion: pod.ResourceVersion, NodeName: pod.NodeName, ContainerName: name,
 		ContainerID: containerID, SandboxID: sandboxID, Attempt: status.GetMetadata().GetAttempt(),
-		StartedAt: time.Unix(0, status.GetStartedAt()).UTC(), ImageRef: status.GetImageRef(), ImageID: status.GetImageId(),
+		StartedAt: time.Unix(0, status.GetStartedAt()).UTC(), ListedImageRef: listed.GetImageRef(),
+		ImageRef: status.GetImageRef(), ImageID: status.GetImageId(),
 	}, nil
 }
 
@@ -154,12 +156,16 @@ func selectedRuntimeContainer(pod Pod, node, name string) (string, time.Time, bo
 }
 
 func matchesRuntimeStatus(listed *cri.Container, status *cri.ContainerStatus, name string) bool {
+	// Containerd can return an internal reference in ListContainers and a
+	// repository digest in ContainerStatus. ImageId can be absent in both.
+	listedImageID, statusImageID := listed.GetImageId(), status.GetImageId()
 	return status.GetId() == listed.GetId() && status.GetMetadata().GetName() == name &&
 		status.GetMetadata().GetAttempt() == listed.GetMetadata().GetAttempt() &&
 		status.GetState() == cri.ContainerState_CONTAINER_RUNNING && status.GetFinishedAt() == 0 &&
 		status.GetCreatedAt() > 0 && status.GetCreatedAt() == listed.GetCreatedAt() && status.GetStartedAt() >= status.GetCreatedAt() &&
-		visibleASCII(status.GetImageRef(), 1024) && status.GetImageRef() == listed.GetImageRef() &&
-		visibleASCII(status.GetImageId(), 1024) && status.GetImageId() == listed.GetImageId()
+		visibleASCII(listed.GetImageRef(), 1024) && visibleASCII(status.GetImageRef(), 1024) &&
+		(listedImageID == "" || visibleASCII(listedImageID, 1024)) && (statusImageID == "" || visibleASCII(statusImageID, 1024)) &&
+		(listedImageID == "" || statusImageID == "" || listedImageID == statusImageID)
 }
 
 func dialRuntime(ctx context.Context, socket string, expectedUID uint32) (net.Conn, error) {

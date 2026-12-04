@@ -24,6 +24,7 @@ const (
 	testCRINamespace = "account-one"
 	testCRIPod       = "workload-a"
 	testCRIUID       = "pod-uid-in-test"
+	testCRIListedRef = "sha256:containerd-internal-ref"
 	testCRIImageRef  = "zot.example.test/tenant/web@sha256:6789"
 	testCRIImageID   = "sha256:config-id-in-test"
 )
@@ -48,7 +49,7 @@ func newRuntimeFixture() (*runtimeFixture, Pod) {
 	meta := &cri.ContainerMetadata{Name: testCRIName, Attempt: 3}
 	container := &cri.Container{
 		Id: testContainerID, Metadata: meta, PodSandboxId: testSandboxID,
-		CreatedAt: created, State: cri.ContainerState_CONTAINER_RUNNING, ImageRef: testCRIImageRef, ImageId: testCRIImageID,
+		CreatedAt: created, State: cri.ContainerState_CONTAINER_RUNNING, ImageRef: testCRIListedRef, ImageId: testCRIImageID,
 	}
 	fixture := &runtimeFixture{
 		list: &cri.ListContainersResponse{Containers: []*cri.Container{container}},
@@ -120,6 +121,8 @@ func serveRuntimeFixture(t *testing.T, fixture *runtimeFixture) RuntimeConfig {
 
 func TestRuntimeReaderJoinsExactIdentity(t *testing.T) {
 	fixture, pod := newRuntimeFixture()
+	fixture.list.Containers[0].ImageId = ""
+	fixture.status.Status.ImageId = ""
 	reader, err := NewRuntimeReader(serveRuntimeFixture(t, fixture))
 	if err != nil {
 		t.Fatal(err)
@@ -129,7 +132,7 @@ func TestRuntimeReaderJoinsExactIdentity(t *testing.T) {
 	want := RuntimeIdentity{
 		PodUID: testCRIUID, ResourceVersion: "42", NodeName: testCRIHost, ContainerName: testCRIName,
 		ContainerID: testContainerID, SandboxID: testSandboxID, Attempt: 3, StartedAt: testStartedAt,
-		ImageRef: testCRIImageRef, ImageID: testCRIImageID,
+		ListedImageRef: testCRIListedRef, ImageRef: testCRIImageRef,
 	}
 	if err != nil || identity != want || fixture.calls.Load() != 3 {
 		t.Fatalf("identity %+v, calls %d, error %v", identity, fixture.calls.Load(), err)
