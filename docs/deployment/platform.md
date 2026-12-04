@@ -119,7 +119,16 @@ python3 scripts/verify-release-components.py "$IORI_BUNDLE" --revision "$IORI_RE
 
 Для пакета формата v2 храните отдельный каталог доказательств. Сканер собирает SPDX 2.3 для CLI и каждого образа. Доверенная среда сборки выпускает SLSA Build Provenance для каждого из этих файлов. Для OCI subject — SHA-256 байтов манифеста из пакета, для CLI — SHA-256 исполняемого файла. Используйте имя компонента из `release.json` и один subject в каждом in-toto Statement v1. [SLSA Build Provenance](https://slsa.dev/spec/v1.2/build-provenance)
 
-Сборщик формирует `buildDefinition` и `runDetails` по фактической CI-сборке. В `resolvedDependencies` фиксируется исходный репозиторий с `digest.gitCommit`. Подписанные attestations кладутся в `provenance/<компонент>.sigstore.json`. CLI Cosign принимает готовый Statement через `attest-blob --statement`. Для Linux/amd64 используйте Syft `v1.57.2` и Cosign `v3.1.6` с проверенными контрольными суммами. [Выпуск Syft](https://github.com/anchore/syft/releases/tag/v1.57.2) · [Выпуск Cosign](https://github.com/sigstore/cosign/releases/tag/v3.1.6)
+Сборщик формирует `buildDefinition` и `runDetails` по фактической CI-сборке. В `resolvedDependencies` фиксируется исходный репозиторий с `digest.gitCommit`. Для Linux/amd64 используйте Syft `v1.57.2` и Cosign `v3.1.6` с проверенными контрольными суммами. Проверяющему также нужен OpenSSL для разбора открытых ключей. В `IORI_SIGNING_CONFIG` задайте утверждённый файл сервисов подписи. Для профиля `private` создайте файл без удалённых сервисов командой `"$COSIGN" signing-config create --out "$IORI_SIGNING_CONFIG"`. [Выпуск Syft](https://github.com/anchore/syft/releases/tag/v1.57.2) · [Выпуск Cosign](https://github.com/sigstore/cosign/releases/tag/v3.1.6)
+
+Повторите команду для каждого имени компонента в `IORI_COMPONENT`. `IORI_SUBJECT_FILE` указывает на `bin/iori` или файл OCI manifest из `oci/<компонент>/blobs/sha256/` по digest из паспорта. В `IORI_STATEMENT` передайте готовый Statement для этого файла. `IORI_BUILD_SIGNER` и `IORI_RELEASE_SIGNER` — ссылки на разные ключи в доверенном контуре.
+
+```bash
+mkdir -p "$IORI_EVIDENCE/provenance"
+"$COSIGN" attest-blob --yes --key "$IORI_BUILD_SIGNER" --signing-config "$IORI_SIGNING_CONFIG" \
+  --statement "$IORI_STATEMENT" --bundle "$IORI_EVIDENCE/provenance/$IORI_COMPONENT.sigstore.json" \
+  "$IORI_SUBJECT_FILE"
+```
 
 ```bash
 python3 scripts/build-release-sbom.py "$IORI_BUNDLE" --revision "$IORI_REVISION" \
@@ -131,7 +140,7 @@ python3 scripts/release-evidence.py prepare "$IORI_BUNDLE" "$IORI_EVIDENCE" \
 Владелец выпуска подписывает проверенный `release-evidence.json` своим отдельным ключом и сохраняет подпись в `release.sigstore.json`. Этот индекс связывает паспорт, контрольные суммы пакета, четыре SPDX-документа и четыре attestations. При развёртывании возьмите ожидаемый SHA и политику из доверенного канала. До публикации образов или использования CLI проверьте неизменяемые локальные копии. [Подпись и проверка Cosign](https://github.com/sigstore/cosign/blob/v3.1.6/doc/cosign_verify-blob.md)
 
 ```bash
-"$COSIGN" sign-blob --yes --key "$IORI_RELEASE_SIGNER" \
+"$COSIGN" sign-blob --yes --key "$IORI_RELEASE_SIGNER" --signing-config "$IORI_SIGNING_CONFIG" \
   --bundle "$IORI_EVIDENCE/release.sigstore.json" "$IORI_EVIDENCE/release-evidence.json"
 python3 scripts/release-evidence.py verify "$IORI_BUNDLE" "$IORI_EVIDENCE" \
   --revision "$IORI_REVISION" --cosign "$COSIGN" --policy "$IORI_RELEASE_POLICY"
