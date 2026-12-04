@@ -59,6 +59,8 @@ func TestOCIBackendLaunchOverridesAreIndependent(t *testing.T) {
 		{"explicit args become argv when entrypoint absent", nil, nil, &stringValues{[]string{"/bin/explicit"}}, ociConfirmed},
 		{"empty first element cannot fall through", map[string]any{"Entrypoint": []string{""}, "Cmd": []string{"/bin/app"}}, nil, nil, ociMismatch},
 		{"malformed unoverridden Cmd cannot be used", map[string]any{"Entrypoint": []string{"/bin/app"}, "Cmd": []any{nil}}, nil, nil, ociMismatch},
+		{"args override cannot hide malformed Cmd", map[string]any{"Entrypoint": []string{"/bin/app"}, "Cmd": "invalid"}, nil, &stringValues{[]string{}}, ociMismatch},
+		{"command override cannot hide malformed Entrypoint", map[string]any{"Entrypoint": "invalid"}, &stringValues{[]string{"/bin/app"}}, nil, ociMismatch},
 		{"NUL in args cannot be passed", map[string]any{"Entrypoint": []string{"/bin/app"}}, nil, &stringValues{[]string{"bad\x00arg"}}, ociMismatch},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -68,6 +70,56 @@ func TestOCIBackendLaunchOverridesAreIndependent(t *testing.T) {
 			result := f.backend.Check(t.Context(), item, PlatformProfile{Platforms: []string{"linux/amd64"}})
 			assertOCIOutcome(t, result, tt.want)
 			f.checkPaths(t, ociTestPath("manifests", manifest), ociTestPath("blobs", config))
+		})
+	}
+}
+
+func TestOCIBackendValidatesLayerMetadataWithoutFetchingLayers(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	for _, tt := range []struct {
+		name, want string
+		layer      any
+		root       any
+		readConfig bool
+	}{
+		{"valid compressed layer", ociConfirmed, ociTestLayer("application/vnd.oci.image.layer.v1.tar+gzip", testOCILayerDigest, 1<<30),
+			ociTestRoot("layers", []string{digest}), true},
+		{"valid layerless image", ociConfirmed, []any{}, ociTestRoot("layers", []string{}), true},
+		{"missing layers", ociMismatch, nil, ociTestRoot("layers", []string{digest}), false},
+		{"null layers", ociMismatch, json.RawMessage("null"), ociTestRoot("layers", []string{digest}), false},
+		{"non-descriptor layer", ociMismatch, []any{"layer"}, ociTestRoot("layers", []string{digest}), false},
+		{"unknown layer type", ociMismatch, ociTestLayer("text/plain", testOCILayerDigest, 512),
+			ociTestRoot("layers", []string{digest}), false},
+		{"layer digest malformed", ociMismatch, ociTestLayer("application/vnd.oci.image.layer.v1.tar", "sha256:invalid", 512),
+			ociTestRoot("layers", []string{digest}), false},
+		{"layer size absent", ociMismatch, []any{map[string]any{"mediaType": "application/vnd.oci.image.layer.v1.tar", "digest": testOCILayerDigest}},
+			ociTestRoot("layers", []string{digest}), false},
+		{"layer size negative", ociMismatch, ociTestLayer("application/vnd.oci.image.layer.v1.tar", testOCILayerDigest, -1),
+			ociTestRoot("layers", []string{digest}), false},
+		{"rootfs omitted", ociMismatch, standardOCITestLayers(), nil, true},
+		{"rootfs type wrong", ociMismatch, standardOCITestLayers(), ociTestRoot("archive", []string{digest}), true},
+		{"diff IDs omitted", ociMismatch, standardOCITestLayers(), map[string]any{"type": "layers"}, true},
+		{"diff IDs null", ociMismatch, standardOCITestLayers(), ociTestRoot("layers", nil), true},
+		{"diff ID null", ociMismatch, standardOCITestLayers(), ociTestRoot("layers", []any{nil}), true},
+		{"diff ID invalid", ociMismatch, standardOCITestLayers(), ociTestRoot("layers", []string{"sha256:bad"}), true},
+		{"diff ID missing", ociMismatch, standardOCITestLayers(), ociTestRoot("layers", []string{}), true},
+		{"diff ID extra", ociMismatch, standardOCITestLayers(), ociTestRoot("layers", []string{digest, testOCILayerDigest}), true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newOCIFixture(t)
+			image := map[string]any{"os": "linux", "architecture": "amd64", "config": map[string]any{"Cmd": []string{"/bin/app"}}}
+			if tt.root != nil {
+				image["rootfs"] = tt.root
+			}
+			config, manifest := f.storeImage(image, tt.layer)
+			item := manifestItem{ItemID: "check", Repository: testOCIRepo, Digest: manifest}
+			result := f.backend.Check(t.Context(), item, PlatformProfile{Platforms: []string{"linux/amd64"}})
+			assertOCIOutcome(t, result, tt.want)
+			paths := []string{ociTestPath("manifests", manifest)}
+			if tt.readConfig {
+				paths = append(paths, ociTestPath("blobs", config))
+			}
+			f.checkPaths(t, paths...)
 		})
 	}
 }
@@ -162,7 +214,10 @@ func TestOCIBackendRejectsOutOfScopeInputsBeforeIO(t *testing.T) {
 	f.checkPaths(t)
 }
 
-const testOCIRepo = "tenant/verified"
+const (
+	testOCIRepo        = "tenant/verified"
+	testOCILayerDigest = "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+)
 
 type ociTestResponse struct {
 	mediaType, location string
@@ -240,23 +295,42 @@ func (f *ociFixture) checkPaths(t *testing.T, expected ...string) {
 }
 
 func (f *ociFixture) image(architecture, variant string, launch map[string]any) (configDigest, manifestDigest string) {
-	image := map[string]any{"os": "linux", "architecture": architecture}
+	image := map[string]any{
+		"os": "linux", "architecture": architecture, "rootfs": ociTestRoot("layers", []string{testOCILayerDigest}),
+	}
 	if variant != "" {
 		image["variant"] = variant
 	}
 	if launch != nil {
 		image["config"] = launch
 	}
+	return f.storeImage(image, standardOCITestLayers())
+}
+
+func (f *ociFixture) storeImage(image map[string]any, layers any) (configDigest, manifestDigest string) {
 	raw := f.encode(image)
 	configDigest = f.add("blobs", "application/octet-stream", raw)
-	manifestDigest = f.add("manifests", imageManifestType, f.encode(map[string]any{
+	manifest := map[string]any{
 		"schemaVersion": 2, "mediaType": imageManifestType,
 		"config": map[string]any{"mediaType": ociConfigType, "digest": configDigest, "size": len(raw)},
-		"layers": []map[string]any{{
-			"mediaType": "application/vnd.oci.image.layer.v1.tar", "digest": "sha256:" + strings.Repeat("f", 64), "size": 1,
-		}},
-	}))
+	}
+	if layers != nil {
+		manifest["layers"] = layers
+	}
+	manifestDigest = f.add("manifests", imageManifestType, f.encode(manifest))
 	return configDigest, manifestDigest
+}
+
+func standardOCITestLayers() []map[string]any {
+	return ociTestLayer("application/vnd.oci.image.layer.v1.tar", testOCILayerDigest, 1024)
+}
+
+func ociTestLayer(mediaType, digest string, size int64) []map[string]any {
+	return []map[string]any{{"mediaType": mediaType, "digest": digest, "size": size}}
+}
+
+func ociTestRoot(kind string, diffIDs any) map[string]any {
+	return map[string]any{"type": kind, "diff_ids": diffIDs}
 }
 
 func (f *ociFixture) index(manifests ...map[string]any) string {

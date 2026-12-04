@@ -250,7 +250,9 @@ func writeInstalledFixture(t *testing.T) string {
 			"wal": map[string]any{"owner": owner("wal"), "timeout": "1s"},
 			"registry": map[string]any{
 				"timeout": "1s", "defaultProfileId": "default", "profiles": map[string]PlatformProfile{"default": {Platforms: []string{"linux/amd64"}}},
-				"registries": map[string]RegistryOwner{"registry.test": {ID: "provider", Endpoint: "https://images.test/v1/check-manifest", TLS: tls}},
+				"registries": map[string]RegistryOwner{"registry.test": {
+					ID: "provider", Endpoint: "https://images.test/v1/check-manifest", PeerURI: "spiffe://test/owners/registry", TLS: tls,
+				}},
 			},
 			"evidence": map[string]any{
 				"owners":  map[string]ReadOwner{"workloads": owner("workloads")},

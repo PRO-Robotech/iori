@@ -95,6 +95,16 @@ func TestCheckRejectsUnapprovedSelectionBeforeTransport(t *testing.T) {
 	}
 }
 
+func TestNewRejectsSharedRegistryIDAcrossHosts(t *testing.T) {
+	owner := newOwner(t, "registry-one")
+	config := testConfig(owner, nil)
+	config.Registries["foreign-registry.example"] = owner.config
+	if client, err := New(config); err == nil {
+		client.Close()
+		t.Fatal("two registry hosts were bound to the same registry identity")
+	}
+}
+
 func TestCheckRejectsIncompleteOrContradictoryResults(t *testing.T) {
 	owner := newOwner(t, "registry-one")
 	client := newClient(t, testConfig(owner, nil))

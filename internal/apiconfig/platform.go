@@ -77,7 +77,7 @@ type RegistryConfig struct {
 type RegistryOwner struct {
 	ID       string `json:"id"`
 	Endpoint string `json:"endpoint"`
-	PeerURI  string `json:"peerUri,omitempty"`
+	PeerURI  string `json:"peerUri"`
 	TLS      MTLS   `json:"tls"`
 }
 
@@ -140,6 +140,9 @@ func (c Config) LoadRegistry() (*registry.Client, error) {
 		EnvironmentProfiles: make(map[store.Address]string, len(r.EnvironmentProfiles)),
 	}
 	for host, owner := range r.Registries {
+		if !ownerhttp.ValidPeerURI(owner.PeerURI) {
+			return nil, errors.New("registry owner requires a canonical peerUri")
+		}
 		trust, err := owner.TLS.Load()
 		if err != nil {
 			return nil, fmt.Errorf("load registry owner TLS: %w", err)

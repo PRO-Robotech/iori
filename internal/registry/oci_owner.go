@@ -249,6 +249,11 @@ func ociDocument(raw []byte, contentType string) (map[string]json.RawMessage, st
 }
 
 func decodeOCIDescriptor(raw json.RawMessage, mediaType string) (ociDescriptor, bool) {
+	descriptor, valid := readOCIDescriptor(raw)
+	return descriptor, valid && descriptor.mediaType == mediaType && descriptor.size <= maxOCIBody
+}
+
+func readOCIDescriptor(raw json.RawMessage) (ociDescriptor, bool) {
 	var object map[string]json.RawMessage
 	if json.Unmarshal(raw, &object) != nil {
 		return ociDescriptor{}, false
@@ -257,7 +262,7 @@ func decodeOCIDescriptor(raw json.RawMessage, mediaType string) (ociDescriptor, 
 	digest, _ := ociField[string](object, "digest")
 	size, _ := ociField[int64](object, "size")
 	descriptor := ociDescriptor{digest: digest, mediaType: kind, size: size}
-	return descriptor, kind == mediaType && digestPattern.MatchString(digest) && size > 0 && size <= maxOCIBody
+	return descriptor, kind != "" && digestPattern.MatchString(digest) && size > 0
 }
 
 func selectPlatforms(document map[string]json.RawMessage, platforms []string, rootDigest string) (map[string]ociDescriptor, bool) {
@@ -298,7 +303,8 @@ func selectPlatforms(document map[string]json.RawMessage, platforms []string, ro
 func (o *OCIBackend) checkImage(ctx context.Context, repo, digest, platform string,
 	document map[string]json.RawMessage, indexed bool, item manifestItem) (platformResult, string) {
 	config, valid := decodeOCIDescriptor(document["config"], ociConfigType)
-	if _, layers := ociField[[]json.RawMessage](document, "layers"); !valid || !layers {
+	layerCount, validLayers := ociManifestLayerCount(document)
+	if !valid || !validLayers {
 		return platformResult{}, ociMismatch
 	}
 	raw, _, result := o.read(ctx, repo, "blobs", config)
@@ -308,7 +314,8 @@ func (o *OCIBackend) checkImage(ctx context.Context, repo, digest, platform stri
 	image, valid := decodeOCIObject(raw)
 	identity, explicitVariant := readOCIPlatform(image)
 	expected := strings.Split(platform, "/")
-	if !valid || len(identity) < 2 || identity[0] != expected[0] || identity[1] != expected[1] {
+	if !valid || len(identity) < 2 || identity[0] != expected[0] || identity[1] != expected[1] ||
+		!ociImageHasRootFS(image, layerCount) {
 		return platformResult{}, ociMismatch
 	}
 	variant := ""
@@ -325,6 +332,45 @@ func (o *OCIBackend) checkImage(ctx context.Context, repo, digest, platform stri
 		OS: expected[0], Architecture: expected[1], Variant: &variant, ManifestDigest: digest,
 		ConfigDigest: config.digest, ArgvValid: true,
 	}, ociConfirmed
+}
+
+func ociManifestLayerCount(document map[string]json.RawMessage) (int, bool) {
+	layers, valid := ociField[[]json.RawMessage](document, "layers")
+	if !valid {
+		return 0, false
+	}
+	for _, layer := range layers {
+		descriptor, valid := readOCIDescriptor(layer)
+		if !valid {
+			return 0, false
+		}
+		switch descriptor.mediaType {
+		case "application/vnd.oci.image.layer.v1.tar",
+			"application/vnd.oci.image.layer.v1.tar+gzip",
+			"application/vnd.oci.image.layer.v1.tar+zstd",
+			"application/vnd.oci.image.layer.nondistributable.v1.tar",
+			"application/vnd.oci.image.layer.nondistributable.v1.tar+gzip",
+			"application/vnd.oci.image.layer.nondistributable.v1.tar+zstd":
+		default:
+			return 0, false
+		}
+	}
+	return len(layers), true
+}
+
+func ociImageHasRootFS(image map[string]json.RawMessage, layerCount int) bool {
+	root, valid := ociField[map[string]json.RawMessage](image, "rootfs")
+	kind, _ := ociField[string](root, "type")
+	diffs, validDiffs := ociField[[]string](root, "diff_ids")
+	if !valid || kind != "layers" || !validDiffs || len(diffs) != layerCount {
+		return false
+	}
+	for _, digest := range diffs {
+		if !digestPattern.MatchString(digest) {
+			return false
+		}
+	}
+	return true
 }
 
 func readOCIPlatform(object map[string]json.RawMessage) (parts []string, explicitVariant bool) {
@@ -363,6 +409,19 @@ func ociLaunchValid(raw json.RawMessage, item manifestItem) bool {
 }
 
 func ociLaunchPart(raw json.RawMessage, override *stringValues) ([]string, bool) {
+	var values []string
+	if len(raw) != 0 && !bytes.Equal(raw, []byte("null")) {
+		var elements []json.RawMessage
+		if err := json.Unmarshal(raw, &elements); err != nil {
+			return nil, false
+		}
+		values = make([]string, len(elements))
+		for i, element := range elements {
+			if bytes.Equal(element, []byte("null")) || json.Unmarshal(element, &values[i]) != nil || strings.ContainsRune(values[i], 0) {
+				return nil, false
+			}
+		}
+	}
 	if override != nil {
 		for _, value := range override.Values {
 			if strings.ContainsRune(value, 0) {
@@ -370,22 +429,6 @@ func ociLaunchPart(raw json.RawMessage, override *stringValues) ([]string, bool)
 			}
 		}
 		return override.Values, true
-	}
-	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
-		return nil, true
-	}
-	var elements []json.RawMessage
-	if err := json.Unmarshal(raw, &elements); err != nil {
-		return nil, false
-	}
-	values := make([]string, len(elements))
-	for i, element := range elements {
-		if bytes.Equal(element, []byte("null")) || json.Unmarshal(element, &values[i]) != nil {
-			return nil, false
-		}
-		if strings.ContainsRune(values[i], 0) {
-			return nil, false
-		}
 	}
 	return values, true
 }

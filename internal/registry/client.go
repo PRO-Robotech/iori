@@ -166,6 +166,13 @@ func (r registryOwner) check(ctx context.Context, request manifestRequest) (mani
 	if err := encoder.Encode(request); err != nil || body.Len() > maxRequestBody {
 		return manifestReply{}, unavailable("request format or size")
 	}
+	if r.pinned != nil {
+		payload, err := r.pinned.Post(ctx, body.Bytes())
+		if err != nil {
+			return manifestReply{}, unavailable("pinned owner transport")
+		}
+		return decodeReply(payload)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.endpoint, &body)
 	if err != nil {
 		return manifestReply{}, unavailable("request initialization")

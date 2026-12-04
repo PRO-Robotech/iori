@@ -3,7 +3,6 @@ package registry
 
 import (
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"net/http"
 	"net/url"
@@ -67,6 +66,7 @@ type registryOwner struct {
 	id       string
 	endpoint string
 	http     *http.Client
+	pinned   *ownerhttp.Client
 }
 
 func New(cfg Config) (*Client, error) {
@@ -81,8 +81,13 @@ func New(cfg Config) (*Client, error) {
 		defaultProfileID:    cfg.DefaultProfileID,
 		environmentProfiles: make(map[store.Address]string, len(cfg.EnvironmentProfiles)),
 	}
+	registryIDs := make(map[string]struct{}, len(cfg.Registries))
 	for host, registry := range cfg.Registries {
-		owner, err := newRegistryOwner(host, registry)
+		if _, duplicate := registryIDs[registry.ID]; duplicate {
+			return nil, errors.New("manifest authority requires distinct registry IDs")
+		}
+		registryIDs[registry.ID] = struct{}{}
+		owner, err := newRegistryOwner(host, registry, cfg.Timeout)
 		if err != nil {
 			return nil, err
 		}
@@ -118,7 +123,7 @@ func New(cfg Config) (*Client, error) {
 	return client, nil
 }
 
-func newRegistryOwner(host string, cfg RegistryConfig) (registryOwner, error) {
+func newRegistryOwner(host string, cfg RegistryConfig, timeout time.Duration) (registryOwner, error) {
 	image, err := spec.ParseImage(host + "/repository@sha256:" + strings.Repeat("0", 64))
 	if err != nil || image.Registry != host || !wireID.MatchString(cfg.ID) {
 		return registryOwner{}, errors.New("manifest authority has an invalid registry host or ID")
@@ -132,25 +137,22 @@ func newRegistryOwner(host string, cfg RegistryConfig) (registryOwner, error) {
 		(len(cfg.TLSConfig.Certificates) == 0 && cfg.TLSConfig.GetClientCertificate == nil) {
 		return registryOwner{}, errors.New("manifest authority requires a client certificate and verified server TLS")
 	}
+	if cfg.PeerURI != "" {
+		if len(cfg.TLSConfig.Certificates) != 1 {
+			return registryOwner{}, errors.New("pinned manifest authority requires one installed client identity")
+		}
+		client, err := ownerhttp.New(ownerhttp.Config{
+			Origin: endpoint.Scheme + "://" + endpoint.Host, Path: checkManifestPath, PeerURI: cfg.PeerURI,
+			ClientCertificate: cfg.TLSConfig.Certificates[0], RootCAs: cfg.TLSConfig.RootCAs,
+			Timeout: timeout, RequestLimit: maxRequestBody, ResponseLimit: maxResponseBody,
+		})
+		if err != nil {
+			return registryOwner{}, err
+		}
+		return registryOwner{id: cfg.ID, pinned: client}, nil
+	}
 	clientTLS := cfg.TLSConfig.Clone()
 	clientTLS.MinVersion = max(clientTLS.MinVersion, tls.VersionTLS12)
-	if cfg.PeerURI != "" {
-		if !ownerhttp.ValidPeerURI(cfg.PeerURI) || clientTLS.RootCAs == nil || clientTLS.RootCAs.Equal(x509.NewCertPool()) {
-			return registryOwner{}, errors.New("manifest authority peer URI requires canonical identity and explicit server trust")
-		}
-		clientTLS.RootCAs = clientTLS.RootCAs.Clone()
-		verify := clientTLS.VerifyConnection
-		clientTLS.VerifyConnection = func(state tls.ConnectionState) error {
-			if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 ||
-				!ownerhttp.MatchesPeerURI(state.PeerCertificates[0], cfg.PeerURI) {
-				return errors.New("manifest authority peer identity mismatch")
-			}
-			if verify != nil {
-				return verify(state)
-			}
-			return nil
-		}
-	}
 	return registryOwner{
 		id:       cfg.ID,
 		endpoint: endpoint.String(),
@@ -168,7 +170,9 @@ func newRegistryOwner(host string, cfg RegistryConfig) (registryOwner, error) {
 
 func (c *Client) Close() {
 	for _, owner := range c.registries {
-		owner.http.CloseIdleConnections()
+		if owner.http != nil {
+			owner.http.CloseIdleConnections()
+		}
 	}
 }
 
