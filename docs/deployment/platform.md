@@ -562,6 +562,8 @@ GOWORK=off go build -buildvcs=false -mod=readonly -trimpath -o iori-portal ./cmd
 
 ## 3. Развернуть API и подключить исполнителей
 
+При обновлении используйте поля `retirementOwnerId`, `retirementReaders` и `retirementRuntimeOwner` в конфигурации новых бинарников. На случай возврата прежнего бинарника сохраните его конфигурацию. Расширенная схема PostgreSQL при таком возврате продолжает обслуживать прежнюю форму отчёта.
+
 До перехода на миграцию `20261205030000` обновите владельца `/v1/plan-assignment` до [текущей схемы запроса](../product/production/assignment-plan-v1.schema.json). После восстановления истории удалений Iori включает `workloadRetirements` в запрос размещения. Владелец со старой строгой схемой отклонит его, и запросы назначения и статуса для затронутого окружения вернут `503`.
 
 Перед отправкой `ReportStatus.workloadRetirements` обновите обработчик `/v1/resolve-read-targets` до [схемы с `retired_workload`](../product/production/placement-v1.schema.json) и все реплики приватного API. Авторитет размещения должен подтвердить полный снимок исторических слотов под действующим ограждением. Для одного закреплённого Deployment в слоте без управляемого маршрута на всём протяжении его истории укажите `iori-workload-effect-owner:8443` в `retirementOwnerId` и разрешите mTLS-профиль Iori в `retirementReaders`. Владельцу потребуются Kubernetes-права `list` через `retirementReadTokenFile` и доверенный mTLS-профиль `retirementRuntimeOwner={origin,peerUri,tls}` для сведений о завершении процессов. Для нескольких исторических слотов установите владельца свидетельства, который подтверждает каждый слот и возвращает полный массив за одно чтение. [Протокол подтверждения](../product/production/platform-adapters.md#формат-закрытого-интерфейса)
