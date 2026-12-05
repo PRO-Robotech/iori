@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -62,8 +64,24 @@ func (g *Guard) forward(ctx context.Context, request any, _ *grpc.UnaryServerInf
 	case *cri.ImageFsInfoRequest:
 		return g.images.ImageFsInfo(ctx, r)
 	default:
-		return g.withLifecycle(ctx, func(work context.Context) (any, error) { return g.change(work, request) })
+		budget, err := g.mutationBudget(request)
+		if err != nil {
+			return nil, err
+		}
+		return g.withLifecycle(ctx, budget, func(work context.Context) (any, error) { return g.change(work, request) })
 	}
+}
+
+func (g *Guard) mutationBudget(request any) (time.Duration, error) {
+	budget := g.cfg.MutationTimeout
+	if stop, ok := request.(*cri.StopContainerRequest); ok {
+		grace := stop.GetTimeout()
+		if grace < 0 || grace > (math.MaxInt64-int64(budget))/int64(time.Second) {
+			return 0, status.Error(codes.InvalidArgument, "invalid container stop grace period")
+		}
+		budget += time.Duration(grace) * time.Second
+	}
+	return budget, nil
 }
 
 func (g *Guard) change(ctx context.Context, request any) (any, error) {
@@ -75,24 +93,36 @@ func (g *Guard) change(ctx context.Context, request any) (any, error) {
 	case *cri.RunPodSandboxRequest:
 		return mutate(ctx, g, r, g.runtime.RunPodSandbox)
 	case *cri.StopPodSandboxRequest:
+		if !containerID.MatchString(r.GetPodSandboxId()) {
+			return nil, status.Error(codes.InvalidArgument, "StopPodSandbox requires a full sandbox ID")
+		}
 		result, err := mutate(ctx, g, r, g.runtime.StopPodSandbox)
 		if err == nil || status.Code(err) == codes.NotFound {
 			g.forgetSandbox(r.GetPodSandboxId())
 		}
 		return result, err
 	case *cri.RemovePodSandboxRequest:
+		if !containerID.MatchString(r.GetPodSandboxId()) {
+			return nil, status.Error(codes.InvalidArgument, "RemovePodSandbox requires a full sandbox ID")
+		}
 		result, err := mutate(ctx, g, r, g.runtime.RemovePodSandbox)
 		if err == nil || status.Code(err) == codes.NotFound {
 			g.forgetSandbox(r.GetPodSandboxId())
 		}
 		return result, err
 	case *cri.StopContainerRequest:
+		if !containerID.MatchString(r.GetContainerId()) {
+			return nil, status.Error(codes.InvalidArgument, "StopContainer requires a full container ID")
+		}
 		result, err := mutate(ctx, g, r, g.runtime.StopContainer)
 		if err == nil || status.Code(err) == codes.NotFound {
 			delete(g.starts, r.GetContainerId())
 		}
 		return result, err
 	case *cri.RemoveContainerRequest:
+		if !containerID.MatchString(r.GetContainerId()) {
+			return nil, status.Error(codes.InvalidArgument, "RemoveContainer requires a full container ID")
+		}
 		result, err := mutate(ctx, g, r, g.runtime.RemoveContainer)
 		if err == nil || status.Code(err) == codes.NotFound {
 			delete(g.starts, r.GetContainerId())

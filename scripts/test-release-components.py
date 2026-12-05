@@ -849,7 +849,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (17, "16", 16.0, True):
+        for version in (18, "17", 17.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()

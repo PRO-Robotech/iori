@@ -15,7 +15,11 @@ import (
 )
 
 func TestLoadProtectedRuntimeGuardConfig(t *testing.T) {
-	root := t.TempDir()
+	root, err := os.MkdirTemp("", "iori-guard-config-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
 	path := filepath.Join(root, "guard.json")
 	var rootUID uint32
 	cfg := config{Version: 1, InstallationID: "fixture-installation", ClusterID: "cluster-a", NodeUID: "node-uid-a",

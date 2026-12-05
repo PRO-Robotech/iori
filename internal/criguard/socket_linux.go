@@ -87,19 +87,23 @@ func privateDirectory(path string) (*os.File, error) {
 	return dir, nil
 }
 
-func privateBackend(path string, peerUID uint32) error {
+func lockPrivateBackend(path string, peerUID uint32) (*os.File, error) {
 	if !socketPath(path) || peerUID != uint32(os.Geteuid()) {
-		return ErrConfiguration
+		return nil, ErrConfiguration
 	}
 	dir, err := privateDirectory(filepath.Dir(path))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer dir.Close()
 	var stat unix.Stat_t
 	if unix.Fstatat(int(dir.Fd()), filepath.Base(path), &stat, unix.AT_SYMLINK_NOFOLLOW) != nil ||
 		stat.Mode&unix.S_IFMT != unix.S_IFSOCK || stat.Uid != peerUID {
-		return ErrConfiguration
+		_ = dir.Close()
+		return nil, ErrConfiguration
 	}
-	return nil
+	if err := unix.Flock(int(dir.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = dir.Close()
+		return nil, ErrEpochRetired
+	}
+	return dir, nil
 }

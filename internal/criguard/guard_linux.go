@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -51,6 +52,7 @@ type Guard struct {
 	closeErr   error
 	server     *grpc.Server
 	connection *grpc.ClientConn
+	backend    *os.File
 	runtime    cri.RuntimeServiceClient
 	images     cri.ImageServiceClient
 	metadata   *kubeobserve.ContainerdMetadataReader
@@ -64,9 +66,16 @@ func New(ctx context.Context, config Config) (*Guard, error) {
 		config.Runtime.Timeout <= 0 || config.Runtime.Timeout > 30*time.Second || config.Scope.RuntimeIncarnation == "" {
 		return nil, ErrConfiguration
 	}
-	if err := privateBackend(config.Runtime.Socket, config.Runtime.PeerUID); err != nil {
+	backend, err := lockPrivateBackend(config.Runtime.Socket, config.Runtime.PeerUID)
+	if err != nil {
 		return nil, err
 	}
+	accepted := false
+	defer func() {
+		if !accepted {
+			_ = backend.Close()
+		}
+	}()
 	if config.Runtime.Incarnation != "" && config.Runtime.Incarnation != config.Scope.RuntimeIncarnation {
 		return nil, ErrConfiguration
 	}
@@ -81,7 +90,7 @@ func New(ctx context.Context, config Config) (*Guard, error) {
 	if err != nil {
 		return nil, err
 	}
-	journal, err := openEpoch(ctx, config, incarnation)
+	journal, err := openEpoch(ctx, config, backend, incarnation)
 	if err != nil {
 		_ = metadata.Close()
 		return nil, err
@@ -95,37 +104,57 @@ func New(ctx context.Context, config Config) (*Guard, error) {
 		return nil, err
 	}
 	life, stop := context.WithCancel(context.Background())
-	g := &Guard{cfg: config, ctx: life, cancel: stop, connection: upstream, metadata: metadata, journal: journal,
+	g := &Guard{cfg: config, ctx: life, cancel: stop, connection: upstream, backend: backend, metadata: metadata, journal: journal,
 		runtime: cri.NewRuntimeServiceClient(upstream), images: cri.NewImageServiceClient(upstream),
 		lifecycle: make(chan struct{}, 1), starts: make(map[string]startGrant)}
 	g.server = grpc.NewServer(grpc.MaxRecvMsgSize(maxMessage), grpc.MaxSendMsgSize(maxMessage), grpc.UnaryInterceptor(g.forward))
 	cri.RegisterRuntimeServiceServer(g.server, g)
 	cri.RegisterImageServiceServer(g.server, &cri.UnimplementedImageServiceServer{})
+	accepted = true
 	return g, nil
 }
 
-func openEpoch(ctx context.Context, config Config, incarnation string) (*kubeobserve.ManifestBirthJournal, error) {
+func openEpoch(ctx context.Context, config Config, backend *os.File, incarnation string) (*kubeobserve.ManifestBirthJournal, error) {
 	root, err := privateDirectory(config.JournalDirectory)
 	if err != nil {
 		return nil, err
 	}
 	defer root.Close()
 	// A process lost during an upstream mutation cannot prove that containerd
-	// finished it. Consume each native incarnation once, even after a crash.
-	if err := unix.Mkdirat(int(root.Fd()), incarnation, 0700); err != nil {
-		if errors.Is(err, unix.EEXIST) {
-			return nil, ErrEpochRetired
-		}
+	// finished it. Consume the incarnation in the directory of its private
+	// socket as well as in the local journal, even if the state root changes.
+	if err := claimEpoch(backend, ".iori-guard-epoch-"+incarnation); err != nil {
 		return nil, err
 	}
-	if err := root.Sync(); err != nil {
+	if err := claimEpoch(root, incarnation); err != nil {
 		return nil, err
 	}
 	return kubeobserve.OpenManifestBirthJournal(ctx, filepath.Join(config.JournalDirectory, incarnation), config.Scope, config.Runtime)
 }
 
+func claimEpoch(dir *os.File, name string) error {
+	if err := unix.Mkdirat(int(dir.Fd()), name, 0700); err != nil {
+		if errors.Is(err, unix.EEXIST) {
+			return ErrEpochRetired
+		}
+		return err
+	}
+	return dir.Sync()
+}
+
 func (g *Guard) History() (kubeobserve.ManifestBirthScope, kubeobserve.ManifestBirthHistory) {
-	return g.cfg.Scope, g.journal
+	return g.cfg.Scope, g
+}
+
+func (g *Guard) ReadManifestBirth(ctx context.Context, key kubeobserve.ManifestBirthKey) (kubeobserve.ManifestBirth, error) {
+	if g.ctx.Err() != nil || g.failed.Load() {
+		return kubeobserve.ManifestBirth{}, kubeobserve.ErrRuntimeUnavailable
+	}
+	birth, err := g.journal.ReadManifestBirth(ctx, key)
+	if g.ctx.Err() != nil || g.failed.Load() {
+		return kubeobserve.ManifestBirth{}, kubeobserve.ErrRuntimeUnavailable
+	}
+	return birth, err
 }
 
 func (g *Guard) Serve(listener net.Listener) error {
@@ -148,7 +177,7 @@ func (g *Guard) Close() error {
 	g.closeOnce.Do(func() {
 		g.cancel()
 		g.server.Stop()
-		g.closeErr = errors.Join(g.journal.Close(), g.metadata.Close(), g.connection.Close())
+		g.closeErr = errors.Join(g.journal.Close(), g.metadata.Close(), g.connection.Close(), g.backend.Close())
 	})
 	return g.closeErr
 }
@@ -170,7 +199,7 @@ func (g *Guard) current(ctx context.Context) bool {
 	return err == nil
 }
 
-func (g *Guard) withLifecycle(ctx context.Context, op func(context.Context) (any, error)) (any, error) {
+func (g *Guard) withLifecycle(ctx context.Context, budget time.Duration, op func(context.Context) (any, error)) (any, error) {
 	select {
 	case <-g.ctx.Done():
 		return nil, status.Error(codes.Unavailable, "CRI guard epoch unavailable")
@@ -184,7 +213,7 @@ func (g *Guard) withLifecycle(ctx context.Context, op func(context.Context) (any
 	}
 	// Complete or retire a dispatched mutation even if kubelet loses its
 	// response. Its cancellation must not release this guard prematurely.
-	work, cancel := context.WithTimeout(g.ctx, g.cfg.MutationTimeout)
+	work, cancel := context.WithTimeout(g.ctx, budget)
 	defer cancel()
 	if !g.current(work) {
 		g.retire()
