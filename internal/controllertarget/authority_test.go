@@ -187,6 +187,35 @@ func TestAuthorityAllowsRetirementOnlyForTheAbsentInstalledComponent(t *testing.
 		t.Fatal(err)
 	}
 	request := workloadfence.WorkRequest{ID: "retire", ControllerIdentity: controller, ComponentID: "slot-component", Pair: pair, Retire: true}
+	t.Run("only an exact open episode authorizes readback", func(t *testing.T) {
+		episode := store.WorkloadRetirement{ComponentID: request.ComponentID, ComponentKind: "web", RemovedAtRevision: pair.Revision}
+		for _, tc := range []struct {
+			name string
+			edit func(*ioriv1.ControllerTarget)
+			want error
+		}{
+			{"open old web", func(*ioriv1.ControllerTarget) {}, nil},
+			{"episode absent", func(r *ioriv1.ControllerTarget) { r.WorkloadRetirements = nil }, workloadfence.ErrDenied},
+			{"different old kind", func(r *ioriv1.ControllerTarget) {
+				r.WorkloadRetirements[0].ComponentKind = "worker"
+			}, workloadfence.ErrDenied},
+			{"ID still present as a worker", func(r *ioriv1.ControllerTarget) { r.Current = present }, workloadfence.ErrDenied},
+			{"future removal", func(r *ioriv1.ControllerTarget) {
+				r.WorkloadRetirements[0].RemovedAtRevision++
+			}, workloadfence.ErrUnavailable},
+			{"invalid truncated list", func(r *ioriv1.ControllerTarget) { r.MoreWorkloadRetirements = true }, workloadfence.ErrUnavailable},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				source.reply = proto.CloneOf(exact)
+				source.reply.WorkloadRetirements = []*ioriv1.WorkloadRetirement{{ComponentId: episode.ComponentID,
+					ComponentKind: episode.ComponentKind, RemovedAtRevision: episode.RemovedAtRevision}}
+				tc.edit(source.reply)
+				if err := authority.AuthorizeRetirement(t.Context(), key, pair, controller, episode); !errors.Is(err, tc.want) || planCalls != 0 {
+					t.Fatalf("retirement authorization returned %v, want %v; plan calls %d", err, tc.want, planCalls)
+				}
+			})
+		}
+	})
 	for _, tc := range []struct {
 		name string
 		edit func(*ioriv1.ControllerTarget)

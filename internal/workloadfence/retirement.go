@@ -6,6 +6,8 @@ package workloadfence
 import (
 	"context"
 	"time"
+
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 // RetirementReader observes a reconciled scale-to-zero and an empty Pod
@@ -14,9 +16,16 @@ type RetirementReader interface {
 	ReadDrain(context.Context, ObjectState) (ObjectState, error)
 }
 
+// RetirementAuthority authenticates the current controller and the exact open
+// episode. It is required when a read names a retirement episode.
+type RetirementAuthority interface {
+	AuthorizeRetirement(context.Context, Key, Pair, string, store.WorkloadRetirement) error
+}
+
 type RetirementObservation struct {
 	CommandID       string
 	RetiredAt       Pair
+	Object          Object
 	ResourceVersion string
 	MeasuredAt      time.Time
 	ReadAt          time.Time
@@ -27,6 +36,10 @@ type RetirementObservation struct {
 func (o *Owner) ObserveRetirement(ctx context.Context, request WorkRequest) (RetirementObservation, error) {
 	if !request.Retire || !identityPattern.MatchString(request.ControllerIdentity) ||
 		!identityPattern.MatchString(request.ComponentID) || !request.Pair.valid() || request.Pair.Revision <= 0 {
+		return RetirementObservation{}, ErrInvalid
+	}
+	if request.Retirement != nil && (request.Retirement.ComponentID != request.ComponentID ||
+		!store.ValidWorkloadRetirements([]store.WorkloadRetirement{*request.Retirement}, false, request.Pair.Revision)) {
 		return RetirementObservation{}, ErrInvalid
 	}
 	reader, ok := o.backend.(RetirementReader)
@@ -42,18 +55,14 @@ func (o *Owner) ObserveRetirement(ctx context.Context, request WorkRequest) (Ret
 		fence.ControllerIdentity != request.ControllerIdentity || fence.Pending != nil || !fence.hasBarrier() {
 		return RetirementObservation{}, ErrStale
 	}
-	change, err := o.authority.LoadChange(ctx, o.key, request)
-	if err != nil {
+	if err := o.authorizeRetirement(ctx, request); err != nil {
 		return RetirementObservation{}, err
-	}
-	if _, _, err := NormalizeChange(change); err != nil || !change.Retire {
-		return RetirementObservation{}, ErrDenied
 	}
 	command, err := o.latestInstalledCommand(ctx, *fence, request.ComponentID)
 	if err != nil {
 		return RetirementObservation{}, err
 	}
-	if !command.Patch.Workload.Retire {
+	if !command.Patch.Workload.Retire || (request.Retirement != nil && command.Pair.Revision < request.Retirement.RemovedAtRevision) {
 		return RetirementObservation{}, ErrStale
 	}
 	expected, err := o.observeObject(ctx)
@@ -66,7 +75,11 @@ func (o *Owner) ObserveRetirement(ctx context.Context, request WorkRequest) (Ret
 		return RetirementObservation{}, ErrUnavailable
 	}
 	measured := time.Now().UTC()
-	if err := o.authority.AuthorizeGate(ctx, OpenGate, o.key, request.Pair, request.ControllerIdentity); err != nil {
+	if request.Retirement != nil {
+		if err := o.authorizeRetirement(ctx, request); err != nil {
+			return RetirementObservation{}, err
+		}
+	} else if err := o.authority.AuthorizeGate(ctx, OpenGate, o.key, request.Pair, request.ControllerIdentity); err != nil {
 		return RetirementObservation{}, err
 	}
 	last, err := o.read(ctx, "")
@@ -74,8 +87,26 @@ func (o *Owner) ObserveRetirement(ctx context.Context, request WorkRequest) (Ret
 	if err != nil || last.Fence == nil || last.Fence.Sequence != fence.Sequence || last.ReadAt.Before(first.ReadAt) || readAt.Before(measured) {
 		return RetirementObservation{}, ErrUnavailable
 	}
-	return RetirementObservation{CommandID: command.ID, RetiredAt: command.Pair, ResourceVersion: outcome.ResourceVersion,
+	return RetirementObservation{CommandID: command.ID, RetiredAt: command.Pair, Object: outcome.Object, ResourceVersion: outcome.ResourceVersion,
 		MeasuredAt: measured, ReadAt: readAt}, nil
+}
+
+func (o *Owner) authorizeRetirement(ctx context.Context, request WorkRequest) error {
+	if request.Retirement != nil {
+		authority, ok := o.authority.(RetirementAuthority)
+		if !ok {
+			return ErrUnavailable
+		}
+		return authority.AuthorizeRetirement(ctx, o.key, request.Pair, request.ControllerIdentity, *request.Retirement)
+	}
+	change, err := o.authority.LoadChange(ctx, o.key, request)
+	if err != nil {
+		return err
+	}
+	if _, _, err := NormalizeChange(change); err != nil || !change.Retire {
+		return ErrDenied
+	}
+	return nil
 }
 
 func (o *Owner) latestInstalledCommand(ctx context.Context, fence Fence, component string) (*Command, error) {

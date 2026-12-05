@@ -49,6 +49,7 @@ type AuthorityConfig struct {
 type Authority struct{ cfg AuthorityConfig }
 
 var _ workloadfence.Authority = (*Authority)(nil)
+var _ workloadfence.RetirementAuthority = (*Authority)(nil)
 
 var subjectPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
 var componentPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -73,6 +74,36 @@ func NewAuthority(cfg AuthorityConfig) (*Authority, error) {
 
 func (a *Authority) AuthorizeGate(ctx context.Context, action workloadfence.GateAction, key workloadfence.Key, pair workloadfence.Pair, controller string) error {
 	_, _, err := a.freshTarget(ctx, action, key, pair, controller)
+	return err
+}
+
+// AuthorizeRetirement requires the exact open episode from the same trusted
+// target snapshot that proves current absence of the installed component.
+func (a *Authority) AuthorizeRetirement(ctx context.Context, key workloadfence.Key, pair workloadfence.Pair, controller string,
+	episode store.WorkloadRetirement) error {
+	if a == nil || episode.ComponentID != a.cfg.ComponentID {
+		return workloadfence.ErrDenied
+	}
+	target, _, err := a.freshTarget(ctx, workloadfence.OpenGate, key, pair, controller)
+	if err != nil {
+		return err
+	}
+	rows := target.GetWorkloadRetirements()
+	if len(rows) > store.MaxWorkloadRetirements {
+		return workloadfence.ErrUnavailable
+	}
+	retirements := make([]store.WorkloadRetirement, len(rows))
+	for i, row := range rows {
+		retirements[i] = store.WorkloadRetirement{ComponentID: row.GetComponentId(), ComponentKind: row.GetComponentKind(),
+			RemovedAtRevision: row.GetRemovedAtRevision()}
+	}
+	if !store.ValidWorkloadRetirements(retirements, target.GetMoreWorkloadRetirements(), pair.Revision) {
+		return workloadfence.ErrUnavailable
+	}
+	if !slices.Contains(retirements, episode) {
+		return workloadfence.ErrDenied
+	}
+	_, err = a.retireChange(target.GetCurrent())
 	return err
 }
 

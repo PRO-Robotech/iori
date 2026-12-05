@@ -11,11 +11,15 @@ import (
 	"crypto/x509"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
 
@@ -109,6 +113,216 @@ func TestWorkloadFenceOwnerMTLS(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPinnedWorkloadRetirementReadback(t *testing.T) {
+	const installation = "test-installation"
+	const fencePeer = "spiffe://d6.test/reader/fence"
+	const retirementPeer = "spiffe://d6.test/reader/retirement"
+	const controller = "assigned-controller"
+	plan, target := workloadPlanTestQuery(t)
+	plan.Scope.SpecRevision = 9
+	scope, err := newWireScope(installation, plan.Scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := workloadfence.Key{InstallationID: installation, OwnerID: "effect-owner",
+		Address: plan.Scope.Address, TargetID: target.TargetID}
+	object := workloadfence.Object{ClusterID: "cluster", Namespace: key.Address.AccountID,
+		NamespaceUID: "namespace-uid", Name: "deployment", UID: "deployment-uid"}
+	pair := workloadfence.Pair{Generation: plan.Scope.AssignmentGeneration, Revision: plan.Scope.SpecRevision,
+		TargetsDigest: plan.Scope.ProtectedTargetsDigest}
+	physical := workloadfence.ObjectState{Object: object, ResourceVersion: "40", Gate: "signed-open", Command: "committed-drain"}
+	now := time.Now().UTC()
+	fence := workloadfence.Fence{Key: key, Pair: pair, Object: object, Sequence: 40, Epoch: 1, Gate: physical.Gate,
+		LastCommand: physical.Command, ControllerIdentity: controller, State: workloadfence.Open, InstalledAt: now.Add(-time.Minute),
+		BarrierExpiresAt: now.Add(-time.Second), BarrierDigest: plan.Scope.ProtectedTargetsDigest}
+	change, digest, err := workloadfence.NormalizeChange(workloadfence.WorkloadChange{Retire: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	committed := pair
+	committed.Revision = 8
+	episode := store.WorkloadRetirement{ComponentID: "old-web", ComponentKind: "web", RemovedAtRevision: 7}
+	mock := &retirementFenceOwnerFixture{fenceOwnerFixture: fenceOwnerFixture{fence: fence, physical: physical},
+		command: workloadfence.Command{ID: "drain", ControllerIdentity: controller, ComponentID: episode.ComponentID,
+			Pair: committed, State: workloadfence.Committed, ChangeDigest: digest, Outcome: &physical,
+			Patch: workloadfence.Patch{Before: physical, Command: physical.Command, Workload: &change}}, episode: episode}
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proofs := []fenceproof.Scope{{Kind: "workloads", TargetID: key.TargetID, Mechanism: "fenced_at_owner"}}
+	signer, err := fenceproof.NewSigner(installation, "fixture-owner", "key", private, proofs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := fenceproof.NewVerifier(installation, []fenceproof.TrustedKey{{Issuer: "fixture-owner",
+		KeyID: "key", PublicKey: public, Scopes: proofs}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := workloadfence.NewOwner(key, object, mock, retirementFenceOwnerBackend{mock}, mock,
+		workloadfence.BarrierTrust{Signer: signer, Verifier: verifier})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peers := func(uri string) []WorkloadPlanPeer {
+		return []WorkloadPlanPeer{{PeerURI: uri, Scopes: []WorkloadOwnerScope{{AccountID: key.Address.AccountID,
+			ProjectID: key.Address.ProjectID, TargetIDs: []string{key.TargetID}}}}}
+	}
+	config := &WorkloadRetirementReadConfig{Readers: peers(retirementPeer), ControllerID: controller, ComponentID: episode.ComponentID}
+	handler, err := NewWorkloadFenceOwnerWithRetirements(peers(fencePeer), owner, time.Second, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fenceOnly, err := NewWorkloadFenceOwner(peers(fencePeer), owner, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca := newTransportTestCA(t)
+	server := ownerConfigForTest(t, ca, "drain", handler.ServeHTTP)
+	client, err := NewWorkloadPlanClient(WorkloadPlanConfig{InstallationID: installation, Target: target, Owner: ownerhttp.Config{
+		Origin: server.Origin, PeerURI: server.PeerURI, RootCAs: server.RootCAs,
+		ClientCertificate: ca.issue(t, x509.ExtKeyUsageClientAuth, "", retirementPeer),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	selector := retiredWorkloadSelector{ComponentID: episode.ComponentID, ComponentKind: episode.ComponentKind,
+		RemovedAtRevision: decimal(episode.RemovedAtRevision), SnapshotID: "placement-1"}
+	read := func(selector retiredWorkloadSelector) wireResult {
+		t.Helper()
+		result, err := client.readItem(t.Context(), scope, statusevidence.KindRetiredWorkload, selector)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	result := read(selector)
+	if result.Result != statusevidence.Confirmed || result.Value == nil || result.Value.SnapshotID != selector.SnapshotID ||
+		result.Value.MeasuredAt.Before(now) || result.Value.ReadAt.Before(result.Value.MeasuredAt.Time) {
+		t.Fatalf("unconfirmed retirement over mTLS: %+v", result)
+	}
+	var data retiredWorkloadData
+	slot := retiredWorkloadSlotData{TargetID: target.TargetID, ClusterID: object.ClusterID, NamespaceUID: object.NamespaceUID,
+		DeploymentUID: object.UID, Disposition: "drained"}
+	coverage, err := workloadRetirementCoverageDigest([]retiredWorkloadSlotData{slot})
+	if err != nil || decodeObject(result.Value.Data, &data) != nil || data.ComponentID != episode.ComponentID ||
+		data.ComponentKind != episode.ComponentKind || data.RemovedAtRevision != selector.RemovedAtRevision ||
+		data.InstalledFence == nil || data.InstalledFence.Generation != scope.AssignmentGeneration || data.InstalledFence.Revision == nil ||
+		*data.InstalledFence.Revision != scope.SpecRevision || len(data.Slots) != 1 || data.Slots[0] != slot || data.CoverageDigest != coverage {
+		t.Fatalf("wrong pinned slot evidence: %s; coverage error: %v", result.Value.Data, err)
+	}
+	if mock.drainReads.Load() != 1 || mock.episodeReads.Load() != 2 {
+		t.Fatal("expected actual Kubernetes drain read bracketed by current episode checks")
+	}
+
+	for _, tc := range []struct {
+		name string
+		edit func(*retiredWorkloadSelector)
+	}{
+		{"wrong kind", func(s *retiredWorkloadSelector) { s.ComponentKind = "worker" }},
+		{"different removal", func(s *retiredWorkloadSelector) { s.RemovedAtRevision-- }},
+		{"commit predates the episode", func(s *retiredWorkloadSelector) { s.RemovedAtRevision = decimal(pair.Revision) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed := selector
+			tc.edit(&changed)
+			if result := read(changed); result.Result != statusevidence.Unavailable || result.Value != nil {
+				t.Fatalf("unexpected retirement evidence: %+v", result)
+			}
+		})
+	}
+	if mock.drainReads.Load() != 1 {
+		t.Fatal("unconfirmed retirements triggered Kubernetes inventory")
+	}
+	mock.failDrain.Store(true)
+	if result := read(selector); result.Result != statusevidence.Unavailable || result.Value != nil {
+		t.Fatalf("retirement reported despite failed native drain: %+v", result)
+	}
+
+	envelope := wireRequest{Version: 1, RequestID: "request-1", Scope: scope,
+		Items: []wireItem{{ItemID: "retirement-1", Target: target, Kind: statusevidence.KindRetiredWorkload, Selector: selector}}}
+	raw := string(workloadTestBody(t, envelope))
+	fenceEnvelope := envelope
+	fenceEnvelope.Items = []wireItem{{ItemID: "fence-1", Target: target, Kind: "fence", Selector: struct{}{}}}
+	fenceRaw := string(workloadTestBody(t, fenceEnvelope))
+	for _, tc := range []struct {
+		name    string
+		handler http.Handler
+		body    string
+		peer    string
+		want    int
+	}{
+		{"fence credential lacks retirement scope", handler, raw, fencePeer, http.StatusForbidden},
+		{"no implicit retirement authorization", fenceOnly, raw, fencePeer, http.StatusForbidden},
+		{"retirement credential lacks fence scope", handler, fenceRaw, retirementPeer, http.StatusForbidden},
+		{"other verified certificate", handler, raw, "spiffe://d6.test/reader/other", http.StatusForbidden},
+		{"foreign application", handler, strings.Replace(raw, key.Address.ApplicationID, "iap-00000000000000002", 1), retirementPeer, http.StatusForbidden},
+		{"foreign target", handler, strings.Replace(raw, target.TargetID, "other-workload-target", 1), retirementPeer, http.StatusForbidden},
+		{"foreign component", handler, strings.Replace(raw, episode.ComponentID, "other-component", 1), retirementPeer, http.StatusForbidden},
+		{"noncanonical revision", handler, strings.Replace(raw, `"removedAtRevision":"7"`, `"removedAtRevision":"07"`, 1), retirementPeer, http.StatusBadRequest},
+		{"unknown kind", handler, strings.Replace(raw, `"componentKind":"web"`, `"componentKind":"job"`, 1), retirementPeer, http.StatusBadRequest},
+		{"missing snapshot", handler, strings.Replace(raw, `,"placementSnapshotId":"placement-1"`, "", 1), retirementPeer, http.StatusBadRequest},
+		{"duplicate selector field", handler, strings.Replace(raw, `"componentKind":"web"`, `"componentKind":"web","componentKind":"worker"`, 1), retirementPeer, http.StatusBadRequest},
+		{"oversized request", handler, raw + strings.Repeat(" ", maxOwnerBodyBytes), retirementPeer, http.StatusRequestEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, workloadReadbackPath, strings.NewReader(tc.body))
+			request.Header.Set("Content-Type", "application/json")
+			request.TLS = workloadTestVerifiedPeer(t, ca, tc.peer)
+			recorder := httptest.NewRecorder()
+			tc.handler.ServeHTTP(recorder, request)
+			if recorder.Code != tc.want {
+				t.Fatalf("HTTP %d, want %d: %s", recorder.Code, tc.want, recorder.Body)
+			}
+		})
+	}
+}
+
+type retirementFenceOwnerFixture struct {
+	fenceOwnerFixture
+	command                  workloadfence.Command
+	episode                  store.WorkloadRetirement
+	drainReads, episodeReads atomic.Int32
+	failDrain                atomic.Bool
+}
+
+func (f *retirementFenceOwnerFixture) LatestCommitted(_ context.Context, key workloadfence.Key, sequence int64) (*workloadfence.Command, error) {
+	if key != f.fence.Key || sequence != f.fence.Sequence {
+		return nil, workloadfence.ErrStale
+	}
+	return &f.command, nil
+}
+
+func (f *retirementFenceOwnerFixture) AuthorizeRetirement(_ context.Context, key workloadfence.Key, pair workloadfence.Pair,
+	controller string, episode store.WorkloadRetirement) error {
+	f.episodeReads.Add(1)
+	later := f.episode
+	later.RemovedAtRevision = pair.Revision
+	if key != f.fence.Key || pair != f.fence.Pair || controller != f.fence.ControllerIdentity || (episode != f.episode && episode != later) {
+		return workloadfence.ErrDenied
+	}
+	return nil
+}
+
+type retirementFenceOwnerBackend struct{ *retirementFenceOwnerFixture }
+
+func (f retirementFenceOwnerBackend) Read(context.Context) (workloadfence.ObjectState, error) {
+	return f.physical, nil
+}
+
+func (f retirementFenceOwnerBackend) ReadDrain(_ context.Context, expected workloadfence.ObjectState) (workloadfence.ObjectState, error) {
+	f.drainReads.Add(1)
+	if expected != f.physical || f.failDrain.Load() {
+		return workloadfence.ObjectState{}, workloadfence.ErrUnavailable
+	}
+	return f.physical, nil
+}
+
+func (retirementFenceOwnerBackend) Apply(context.Context, workloadfence.Patch) error {
+	return workloadfence.ErrDenied
 }
 
 type fenceOwnerFixture struct {

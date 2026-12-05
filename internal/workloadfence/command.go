@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 
 	"github.com/gowebpki/jcs"
+
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 const maxTemplate = 512 << 10
@@ -19,6 +21,8 @@ type WorkRequest struct {
 	Pair               Pair
 	ChangeDigest       string
 	Retire             bool `json:",omitempty"`
+	// Retirement restricts a read to one exact open retirement episode.
+	Retirement *store.WorkloadRetirement `json:"-"`
 }
 
 // Execute admits one dispatch for a new command after durable reservation
@@ -208,6 +212,6 @@ func commandMarker(key Key, request WorkRequest) string {
 }
 
 func (r WorkRequest) valid() bool {
-	return identityPattern.MatchString(r.ID) && identityPattern.MatchString(r.ControllerIdentity) &&
+	return r.Retirement == nil && identityPattern.MatchString(r.ID) && identityPattern.MatchString(r.ControllerIdentity) &&
 		identityPattern.MatchString(r.ComponentID) && r.Pair.valid() && r.Pair.Revision > 0 && digestPattern.MatchString(r.ChangeDigest)
 }

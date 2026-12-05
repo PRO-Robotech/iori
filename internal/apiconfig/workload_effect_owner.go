@@ -24,24 +24,25 @@ import (
 )
 
 type workloadEffectConfiguration struct {
-	Version        int                               `json:"version"`
-	InstallationID string                            `json:"installationId"`
-	OwnerID        string                            `json:"ownerId"`
-	TargetID       string                            `json:"targetId"`
-	Timeout        Duration                          `json:"timeout"`
-	Reader         ControllerListener                `json:"reader"`
-	Readers        []effectreadback.WorkloadPlanPeer `json:"readers"`
-	Control        ControllerListener                `json:"control"`
-	Controller     effectController                  `json:"controller"`
-	Slot           effectSlot                        `json:"slot"`
-	Kubernetes     effectKubernetes                  `json:"kubernetes"`
-	Render         effectRendering                   `json:"render"`
-	PlanOwner      ReadOwner                         `json:"planOwner"`
-	Registry       registryOwnerUpstream             `json:"registry"`
-	Proofs         AssignmentProof                   `json:"proofs"`
-	Signer         effectSigner                      `json:"signer"`
-	Database       Database                          `json:"database"`
-	WAL            WALConfig                         `json:"wal"`
+	Version           int                               `json:"version"`
+	InstallationID    string                            `json:"installationId"`
+	OwnerID           string                            `json:"ownerId"`
+	TargetID          string                            `json:"targetId"`
+	Timeout           Duration                          `json:"timeout"`
+	Reader            ControllerListener                `json:"reader"`
+	Readers           []effectreadback.WorkloadPlanPeer `json:"readers"`
+	RetirementReaders []effectreadback.WorkloadPlanPeer `json:"retirementReaders,omitempty"`
+	Control           ControllerListener                `json:"control"`
+	Controller        effectController                  `json:"controller"`
+	Slot              effectSlot                        `json:"slot"`
+	Kubernetes        effectKubernetes                  `json:"kubernetes"`
+	Render            effectRendering                   `json:"render"`
+	PlanOwner         ReadOwner                         `json:"planOwner"`
+	Registry          registryOwnerUpstream             `json:"registry"`
+	Proofs            AssignmentProof                   `json:"proofs"`
+	Signer            effectSigner                      `json:"signer"`
+	Database          Database                          `json:"database"`
+	WAL               WALConfig                         `json:"wal"`
 }
 
 type effectController struct {
@@ -108,6 +109,14 @@ func OpenWorkloadEffectOwner(ctx context.Context, path string) (reader, control 
 		cfg.Controller.BearerFile == cfg.Kubernetes.TokenFile {
 		return nil, nil, nil, errors.New("workload effect owner requires version 1, separate listeners and bounded credential and request profiles")
 	}
+	var retirement *effectreadback.WorkloadRetirementReadConfig
+	if len(cfg.RetirementReaders) != 0 {
+		if cfg.Kubernetes.RetirementReadTokenFile == "" {
+			return nil, nil, nil, errors.New("workload retirement readers require a separate read-only Kubernetes credential")
+		}
+		retirement = &effectreadback.WorkloadRetirementReadConfig{Readers: cfg.RetirementReaders,
+			ControllerID: cfg.Controller.ID, ComponentID: cfg.Slot.ComponentID}
+	}
 	reader, err = ownerListener(cfg.Reader, "workload fence reader", min(budget, 3*time.Second))
 	if err != nil {
 		return nil, nil, nil, err
@@ -120,7 +129,7 @@ func OpenWorkloadEffectOwner(ctx context.Context, path string) (reader, control 
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	reader.Handler, err = effectreadback.NewWorkloadFenceOwner(cfg.Readers, owner, min(budget, 3*time.Second))
+	reader.Handler, err = effectreadback.NewWorkloadFenceOwnerWithRetirements(cfg.Readers, owner, min(budget, 3*time.Second), retirement)
 	if err == nil {
 		control.Handler, err = workloadeffectapi.New(workloadeffectapi.Config{
 			ControllerID: cfg.Controller.ID, ComponentID: cfg.Slot.ComponentID, PeerURI: cfg.Controller.ControlPeerURI, Timeout: budget,
@@ -240,11 +249,13 @@ func (cfg workloadEffectConfiguration) effectClients(budget time.Duration) (*con
 		return nil, nil, errors.New("workload controller control peer must have a pinned SPIFFE URI")
 	}
 	reserved := []string{controlPeer}
-	for _, reader := range cfg.Readers {
-		if reader.PeerURI == controlPeer {
-			return nil, nil, errors.New("workload fence readers and controller need separate identities")
+	for _, peers := range [][]effectreadback.WorkloadPlanPeer{cfg.Readers, cfg.RetirementReaders} {
+		for _, reader := range peers {
+			if reader.PeerURI == controlPeer {
+				return nil, nil, errors.New("workload effect readers and controller need separate identities")
+			}
+			reserved = append(reserved, reader.PeerURI)
 		}
-		reserved = append(reserved, reader.PeerURI)
 	}
 	grpc, err := loadWorkloadOwnerTransport(cfg.Controller.Connection, budget, reserved...)
 	if err != nil {

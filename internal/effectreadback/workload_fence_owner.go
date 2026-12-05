@@ -17,6 +17,22 @@ import (
 // NewWorkloadFenceOwner serves the protected fence for one exact installed
 // workload target. The listener must require and verify client certificates.
 func NewWorkloadFenceOwner(readers []WorkloadPlanPeer, owner *workloadfence.Owner, timeout time.Duration) (http.Handler, error) {
+	return NewWorkloadFenceOwnerWithRetirements(readers, owner, timeout, nil)
+}
+
+// WorkloadRetirementReadConfig binds explicit retirement readers to the
+// installed component and the controller identity verified by the owner.
+type WorkloadRetirementReadConfig struct {
+	Readers      []WorkloadPlanPeer
+	ControllerID string
+	ComponentID  string
+}
+
+// NewWorkloadFenceOwnerWithRetirements optionally serves retirement evidence
+// for the one pinned Deployment. The same verified mTLS listener serves both
+// kinds, with independently configured reader scopes.
+func NewWorkloadFenceOwnerWithRetirements(readers []WorkloadPlanPeer, owner *workloadfence.Owner,
+	timeout time.Duration, retirement *WorkloadRetirementReadConfig) (http.Handler, error) {
 	if owner == nil || len(readers) == 0 {
 		return nil, errOwnerConfig
 	}
@@ -24,25 +40,60 @@ func NewWorkloadFenceOwner(readers []WorkloadPlanPeer, owner *workloadfence.Owne
 		timeout = 2 * time.Second
 	}
 	key := owner.Key()
-	peers := make(map[string]*workloadAccess, len(readers))
 	scope := wireScope{InstallationID: key.InstallationID,
 		Address: wireAddress{AccountID: key.Address.AccountID, ProjectID: key.Address.ProjectID,
 			ApplicationID: key.Address.ApplicationID, EnvironmentID: key.Address.EnvironmentID}}
+	fencePeers, err := compileFenceReaders(scope, key.TargetID, timeout, readers)
+	if err != nil {
+		return nil, err
+	}
+	handler := workloadFenceOwner{owner: owner, pinned: scope, fencePeers: fencePeers}
+	peers := fencePeers
+	if retirement != nil {
+		if len(retirement.Readers) == 0 || !componentIDPattern.MatchString(retirement.ComponentID) ||
+			!referencePattern.MatchString(retirement.ControllerID) {
+			return nil, errOwnerConfig
+		}
+		retirementPeers, err := compileFenceReaders(scope, key.TargetID, timeout, retirement.Readers)
+		if err != nil {
+			return nil, err
+		}
+		peers = make(map[string]*workloadAccess, len(fencePeers)+len(retirementPeers))
+		for uri, access := range fencePeers {
+			peers[uri] = access
+		}
+		for uri, access := range retirementPeers {
+			peers[uri] = access
+		}
+		handler.retirementPeers = retirementPeers
+		handler.controllerID = retirement.ControllerID
+		handler.componentID = retirement.ComponentID
+	}
+	return workloadAuthorityHandler(workloadReadbackPath, timeout, peers, handler.read), nil
+}
+
+func compileFenceReaders(scope wireScope, target string, timeout time.Duration, readers []WorkloadPlanPeer) (map[string]*workloadAccess, error) {
+	peers := make(map[string]*workloadAccess, len(readers))
 	for _, peer := range readers {
-		access, err := compileWorkloadAccess(WorkloadOwnerConfig{InstallationID: key.InstallationID,
+		access, err := compileWorkloadAccess(WorkloadOwnerConfig{InstallationID: scope.InstallationID,
 			CallerURI: peer.PeerURI, Scopes: peer.Scopes, Timeout: timeout})
-		if err != nil || peers[peer.PeerURI] != nil || !access.allows(scope, key.TargetID) {
+		if err != nil || peers[peer.PeerURI] != nil || !access.allows(scope, target) {
 			return nil, errOwnerConfig
 		}
 		peers[peer.PeerURI] = access
 	}
-	return workloadAuthorityHandler(workloadReadbackPath, timeout, peers,
-		func(ctx context.Context, w http.ResponseWriter, _ *workloadAccess, body []byte) {
-			readWorkloadFence(ctx, w, body, scope, owner)
-		}), nil
+	return peers, nil
 }
 
-func readWorkloadFence(ctx context.Context, w http.ResponseWriter, body []byte, pinned wireScope, owner *workloadfence.Owner) {
+type workloadFenceOwner struct {
+	owner                     *workloadfence.Owner
+	pinned                    wireScope
+	fencePeers                map[string]*workloadAccess
+	retirementPeers           map[string]*workloadAccess
+	controllerID, componentID string
+}
+
+func (o workloadFenceOwner) read(ctx context.Context, w http.ResponseWriter, access *workloadAccess, body []byte) {
 	var packet struct {
 		Version   int    `json:"version"`
 		RequestID string `json:"requestId"`
@@ -64,11 +115,11 @@ func readWorkloadFence(ctx context.Context, w http.ResponseWriter, body []byte, 
 	scope := wireScope{InstallationID: input.InstallationID, Address: input.Address,
 		AssignmentGeneration: input.AssignmentGeneration, SpecRevision: *input.SpecRevision,
 		ProtectedTargetsDigest: input.ProtectedTargetsDigest}
-	if scope.InstallationID != pinned.InstallationID || scope.Address != pinned.Address {
+	if scope.InstallationID != o.pinned.InstallationID || scope.Address != o.pinned.Address {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	report := statusevidence.Scope{Address: owner.Key().Address,
+	report := statusevidence.Scope{Address: o.owner.Key().Address,
 		AssignmentGeneration: int64(scope.AssignmentGeneration), SpecRevision: int64(scope.SpecRevision),
 		ProtectedTargetsDigest: scope.ProtectedTargetsDigest}
 	if _, err := newWireFenceScope(scope.InstallationID, report); err != nil {
@@ -78,34 +129,69 @@ func readWorkloadFence(ctx context.Context, w http.ResponseWriter, body []byte, 
 	response := wireResponse{Version: 1, RequestID: packet.RequestID, Scope: scope,
 		Results: make([]wireResult, 0, len(packet.Items))}
 	ids := make(map[string]struct{}, len(packet.Items))
-	for _, item := range packet.Items {
-		if item.Target != (store.FenceTarget{Kind: "workloads", TargetID: owner.Key().TargetID}) {
+	retirements := make([]retiredWorkloadSelector, len(packet.Items))
+	pinnedTarget := store.FenceTarget{Kind: "workloads", TargetID: o.owner.Key().TargetID}
+	fenceRequested := false
+	for i, item := range packet.Items {
+		if item.Target != pinnedTarget {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
 		_, duplicate := ids[item.ItemID]
-		var selector struct{}
-		if duplicate || !wireIDPattern.MatchString(item.ItemID) || item.Kind != "fence" || decodeObject(item.Selector, &selector) != nil {
+		if duplicate || !wireIDPattern.MatchString(item.ItemID) {
 			http.Error(w, "invalid fence request", http.StatusBadRequest)
 			return
 		}
 		ids[item.ItemID] = struct{}{}
+		switch item.Kind {
+		case "fence":
+			var selector struct{}
+			if decodeObject(item.Selector, &selector) != nil {
+				http.Error(w, "invalid fence request", http.StatusBadRequest)
+				return
+			}
+			if o.fencePeers[access.callerURI] == nil {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			fenceRequested = true
+		case statusevidence.KindRetiredWorkload:
+			selector := &retirements[i]
+			if decodeObject(item.Selector, selector) != nil || !selector.valid(report.SpecRevision) {
+				http.Error(w, "invalid retirement request", http.StatusBadRequest)
+				return
+			}
+			if o.retirementPeers[access.callerURI] == nil || selector.ComponentID != o.componentID {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+		default:
+			http.Error(w, "invalid fence request", http.StatusBadRequest)
+			return
+		}
 		response.Results = append(response.Results, wireResult{ItemID: item.ItemID, Target: item.Target, Kind: item.Kind,
 			Result: statusevidence.Unavailable})
 	}
-	observation, err := owner.Observe(ctx, workloadfence.Pair{Generation: report.AssignmentGeneration,
-		Revision: report.SpecRevision, TargetsDigest: report.ProtectedTargetsDigest})
-	if err == nil {
-		revision, unresolved := scope.SpecRevision, 0
-		data, err := json.Marshal(profileFenceData{InstalledFence: fenceData{Generation: scope.AssignmentGeneration, Revision: &revision},
-			State: string(observation.State), InventoryDigest: observation.InventoryDigest, UnresolvedCount: &unresolved})
-		if err != nil {
-			planOwnerUnavailable(w)
-			return
+	pair := workloadfence.Pair{Generation: report.AssignmentGeneration, Revision: report.SpecRevision, TargetsDigest: report.ProtectedTargetsDigest}
+	var fenceValue *wireValue
+	if fenceRequested {
+		fenceValue = o.observeFence(ctx, pair)
+	}
+	results := make(map[retiredWorkloadSelector]*wireValue)
+	for i, result := range response.Results {
+		var value *wireValue
+		if result.Kind == "fence" {
+			value = fenceValue
+		} else {
+			selector := retirements[i]
+			var known bool
+			value, known = results[selector]
+			if !known {
+				value = o.observeRetirement(ctx, pair, pinnedTarget, selector)
+				results[selector] = value
+			}
 		}
-		value := &wireValue{SnapshotID: observation.SnapshotID, MeasuredAt: timestamp{observation.MeasuredAt},
-			ReadAt: timestamp{observation.ReadAt}, Data: data}
-		for i := range response.Results {
+		if value != nil {
 			response.Results[i].Result, response.Results[i].Value = statusevidence.Confirmed, value
 		}
 	}
@@ -116,4 +202,45 @@ func readWorkloadFence(ctx context.Context, w http.ResponseWriter, body []byte, 
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_, _ = w.Write(payload)
+}
+
+func (o workloadFenceOwner) observeFence(ctx context.Context, pair workloadfence.Pair) *wireValue {
+	observation, err := o.owner.Observe(ctx, pair)
+	if err != nil {
+		return nil
+	}
+	revision, unresolved := decimal(pair.Revision), 0
+	data, err := json.Marshal(profileFenceData{InstalledFence: fenceData{Generation: decimal(pair.Generation), Revision: &revision},
+		State: string(observation.State), InventoryDigest: observation.InventoryDigest, UnresolvedCount: &unresolved})
+	if err != nil {
+		return nil
+	}
+	return &wireValue{SnapshotID: observation.SnapshotID, MeasuredAt: timestamp{observation.MeasuredAt},
+		ReadAt: timestamp{observation.ReadAt}, Data: data}
+}
+
+func (o workloadFenceOwner) observeRetirement(ctx context.Context, pair workloadfence.Pair,
+	target store.FenceTarget, selector retiredWorkloadSelector) *wireValue {
+	episode := store.WorkloadRetirement{ComponentID: selector.ComponentID, ComponentKind: selector.ComponentKind,
+		RemovedAtRevision: int64(selector.RemovedAtRevision)}
+	observation, err := o.owner.ObserveRetirement(ctx, workloadfence.WorkRequest{ControllerIdentity: o.controllerID,
+		ComponentID: o.componentID, Pair: pair, Retire: true, Retirement: &episode})
+	if err != nil {
+		return nil
+	}
+	slots := []retiredWorkloadSlotData{{TargetID: target.TargetID, ClusterID: observation.Object.ClusterID,
+		NamespaceUID: observation.Object.NamespaceUID, DeploymentUID: observation.Object.UID, Disposition: "drained"}}
+	digest, err := workloadRetirementCoverageDigest(slots)
+	if err != nil {
+		return nil
+	}
+	revision := decimal(pair.Revision)
+	data, err := json.Marshal(retiredWorkloadData{ComponentID: selector.ComponentID, ComponentKind: selector.ComponentKind,
+		RemovedAtRevision: selector.RemovedAtRevision, InstalledFence: &fenceData{Generation: decimal(pair.Generation), Revision: &revision},
+		Slots: slots, CoverageDigest: digest})
+	if err != nil {
+		return nil
+	}
+	return &wireValue{SnapshotID: selector.SnapshotID, MeasuredAt: timestamp{observation.MeasuredAt},
+		ReadAt: timestamp{observation.ReadAt}, Data: data}
 }
