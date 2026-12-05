@@ -274,7 +274,8 @@ func (o *w3VaultOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if !o.concurrentWrites {
 				o.t.Error("recovery attempted a second CAS on an occupied path")
 			}
-			w.WriteHeader(http.StatusConflict)
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"errors":["check-and-set parameter did not match the current version"]}`)
 			return
 		}
 		o.data[grant.Path] = input.Data
@@ -306,6 +307,7 @@ func (o *w3VaultOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				o.t.Error("recovery did not prove the reserved marker against the active owner")
 			}
 			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"errors":[]}`)
 			return
 		}
 		if recovering && o.failSubkeys {
