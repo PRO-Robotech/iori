@@ -17,6 +17,8 @@ const (
 	MaxPoolInstances = 50
 	// PoolObservationLifetime bounds the age of readiness at publication.
 	PoolObservationLifetime = 5 * time.Second
+	// ObservationTimeLayout is the canonical UTC wire form for route effects.
+	ObservationTimeLayout = "2006-01-02T15:04:05.000000000Z"
 )
 
 type PoolSelection struct {

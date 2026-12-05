@@ -40,7 +40,7 @@ type sampleResponse struct {
 	Scope       scopeWire `json:"scope"`
 	Fence       fenceWire `json:"fence"`
 	TargetID    string    `json:"targetId"`
-	ObservedAt  time.Time `json:"observedAt"`
+	ObservedAt  string    `json:"observedAt"`
 	InstanceIDs []string  `json:"instanceIds"`
 	SnapshotID  string    `json:"snapshotId"`
 }
@@ -53,10 +53,11 @@ func (r sampleRequest) valid() bool {
 
 func (r sampleRequest) matches(reply sampleResponse) bool {
 	now := time.Now()
+	at := reply.observationTime()
 	if reply.Version != wireVersion || reply.Scope != r.Scope || reply.Fence != r.Fence || reply.TargetID != r.TargetID ||
 		!jwsv1.ValidID(reply.SnapshotID) || len(reply.InstanceIDs) != int(r.Replicas) ||
-		reply.ObservedAt.IsZero() || reply.ObservedAt.Nanosecond()%int(time.Millisecond) != 0 || reply.ObservedAt.After(now) ||
-		!now.Before(reply.ObservedAt.Add(routeledger.PoolObservationLifetime)) {
+		at.IsZero() || at.Nanosecond()%int(time.Millisecond) != 0 || at.After(now) ||
+		!now.Before(at.Add(routeledger.PoolObservationLifetime)) {
 		return false
 	}
 	for i, id := range reply.InstanceIDs {
@@ -65,6 +66,14 @@ func (r sampleRequest) matches(reply sampleResponse) bool {
 		}
 	}
 	return true
+}
+
+func (r sampleResponse) observationTime() time.Time {
+	at, err := time.Parse(routeledger.ObservationTimeLayout, r.ObservedAt)
+	if err != nil || at.Format(routeledger.ObservationTimeLayout) != r.ObservedAt {
+		return time.Time{}
+	}
+	return at
 }
 
 // NewSampleHandler lets the installed controller request and receive a
@@ -84,7 +93,8 @@ func NewSampleHandler(config HandlerConfig, sampler slotSampler) (http.Handler, 
 			return nil, routeledger.ErrInvalid
 		}
 		reply := sampleResponse{Version: wireVersion, Scope: input.Scope, Fence: input.Fence, TargetID: input.TargetID,
-			ObservedAt: result.Selection.ObservedAt, InstanceIDs: result.Selection.InstanceIDs, SnapshotID: result.SnapshotID}
+			ObservedAt:  result.Selection.ObservedAt.UTC().Format(routeledger.ObservationTimeLayout),
+			InstanceIDs: result.Selection.InstanceIDs, SnapshotID: result.SnapshotID}
 		if err != nil || !input.matches(reply) {
 			return nil, routeledger.ErrUnavailable
 		}
@@ -97,6 +107,9 @@ type SampleClient struct{ owner *ownerhttp.Client }
 func NewSampleClient(config ownerhttp.Config) (*SampleClient, error) {
 	config.Path, config.MinTLSVersion = SamplePath, tls.VersionTLS13
 	config.RequestLimit, config.ResponseLimit = maxSampleBytes, maxSampleBytes
+	if config.Timeout == 0 {
+		config.Timeout = defaultTimeout
+	}
 	owner, err := ownerhttp.New(config)
 	if err != nil {
 		return nil, err
@@ -116,5 +129,5 @@ func (c *SampleClient) Sample(ctx context.Context, scope routeledger.Scope, targ
 		return rolloutsampler.Observation{}, routeledger.ErrUnavailable
 	}
 	return rolloutsampler.Observation{SnapshotID: reply.SnapshotID,
-		Selection: routeledger.PoolSelection{ObservedAt: reply.ObservedAt, InstanceIDs: reply.InstanceIDs}}, nil
+		Selection: routeledger.PoolSelection{ObservedAt: reply.observationTime(), InstanceIDs: reply.InstanceIDs}}, nil
 }

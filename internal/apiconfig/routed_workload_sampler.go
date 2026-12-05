@@ -96,7 +96,7 @@ func OpenRoutedWorkloadSampler(path string) (*http.Server, error) {
 	publish := transports[3]
 	publisher, err := effectreadback.NewWorkloadPublishClient(effectreadback.WorkloadPublishClientConfig{
 		InstallationID: cfg.InstallationID, Origin: publish.Origin, PeerURI: publish.PeerURI,
-		ClientCertificate: publish.ClientCertificate, RootCAs: publish.RootCAs, Timeout: budget,
+		ClientCertificate: publish.ClientCertificate, RootCAs: publish.RootCAs, Timeout: budget, MinTLSVersion: publish.MinTLSVersion,
 	})
 	if err != nil {
 		return nil, err

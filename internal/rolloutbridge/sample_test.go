@@ -5,6 +5,7 @@ package rolloutbridge
 
 import (
 	"context"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -60,6 +61,18 @@ func TestSamplerTransportPinsControllerFenceAndPhysicalTarget(t *testing.T) {
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("sampler called %d times", calls.Load())
+	}
+}
+
+func TestSamplerSelectionUsesTheExactRouteObservationTime(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	reply := sampleResponse{ObservedAt: now.Format(routeledger.ObservationTimeLayout)}
+	if got := reply.observationTime(); !got.Equal(now) {
+		t.Fatalf("canonical route observation decoded as %v", got)
+	}
+	reply.ObservedAt = strings.Replace(reply.ObservedAt, ".000000000", "", 1)
+	if got := reply.observationTime(); !got.IsZero() {
+		t.Fatalf("noncanonical route observation was accepted: %v", got)
 	}
 }
 

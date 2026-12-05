@@ -553,8 +553,8 @@ kubectl -n "$IORI_OWNER_NAMESPACE" rollout status "deployment/$IORI_ROUTE_EFFECT
 Для `kubernetes.origin` и `kubernetes.caFile` закрепите API фактического кластера. Укажите `kubernetes.tokenFile` как `/var/run/iori/workload-readback/kubernetes-token`. Выдайте выделенному ServiceAccount точечный `get` на Namespace, ServiceAccount приложения и Deployment. В namespace приложения дайте `list` на ReplicaSet и Pod. Наблюдатель выбирает оба списка по закреплённому селектору. Политика записи площадки должна защищать этот селектор и ссылки владельцев от подмены.
 
 ```bash
-python3 "$IORI_BUNDLE/share/iori/render-release-components.py" routed-workload-sampler \
-  --release "$IORI_BUNDLE" --namespace "$IORI_OWNER_NAMESPACE" \
+python3 scripts/render-release-components.py routed-workload-sampler \
+  --release "$IORI_BUNDLE/release.json" --namespace "$IORI_OWNER_NAMESPACE" \
   --image-repository "$IORI_WORKLOAD_READBACK_REPOSITORY" \
   --name "$IORI_SAMPLER_NAME" --secret "$IORI_SAMPLER_SECRET" \
   --service-account "$IORI_SAMPLER_SA" --kubernetes-token-audience "$KUBERNETES_AUDIENCE" \

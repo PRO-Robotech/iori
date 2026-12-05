@@ -32,6 +32,7 @@ type WorkloadPublishClientConfig struct {
 	ClientCertificate tls.Certificate
 	RootCAs           *x509.CertPool
 	Timeout           time.Duration
+	MinTLSVersion     uint16
 }
 
 // WorkloadPublishClient sends an immutable observation to the protected
@@ -49,6 +50,7 @@ func NewWorkloadPublishClient(config WorkloadPublishClientConfig) (*WorkloadPubl
 		Origin: config.Origin, Path: workloadSnapshotPublishPath, PeerURI: config.PeerURI,
 		ClientCertificate: config.ClientCertificate, RootCAs: config.RootCAs, Timeout: config.Timeout,
 		RequestLimit: maxOwnerBodyBytes, ResponseLimit: 1,
+		MinTLSVersion: config.MinTLSVersion,
 	})
 	if err != nil {
 		return nil, err

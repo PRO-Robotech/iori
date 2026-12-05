@@ -21,7 +21,7 @@ import (
 
 const (
 	version    = 1
-	timeLayout = "2006-01-02T15:04:05.000000000Z"
+	timeLayout = routeledger.ObservationTimeLayout
 
 	closeGate     = "close-gate"
 	measureClosed = "measure-closed"
