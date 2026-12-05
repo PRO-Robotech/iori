@@ -62,7 +62,7 @@ func (r *workloadProfileReader) ReadWorkloadProfile(ctx context.Context, query W
 	if err != nil {
 		return nil, err
 	}
-	before, err := r.upstream.readProfileFence(ctx, scope)
+	before, err := r.upstream.readOpenWorkloadFence(ctx, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -79,41 +79,11 @@ func (r *workloadProfileReader) ReadWorkloadProfile(ctx context.Context, query W
 			plan = nil
 		}
 	}
-	after, err := r.upstream.readProfileFence(ctx, scope)
+	after, err := r.upstream.readOpenWorkloadFence(ctx, scope)
 	if err != nil || before != after || ctx.Err() != nil {
 		return nil, errOwnerUnavailable
 	}
 	return plan, nil
-}
-
-type profileFenceData struct {
-	InstalledFence  fenceData `json:"installedFence"`
-	State           string    `json:"state"`
-	InventoryDigest string    `json:"inventoryDigest"`
-	UnresolvedCount *int      `json:"unresolvedCount"`
-}
-
-func (c *WorkloadPlanClient) readProfileFence(ctx context.Context, scope wireScope) (string, error) {
-	const clockTolerance = 5 * time.Second
-	started := time.Now().UTC()
-	result, err := c.readItem(ctx, scope, "fence", struct{}{})
-	if err != nil {
-		return "", err
-	}
-	value := result.Value
-	if result.Result != statusevidence.Confirmed || value == nil || !wireIDPattern.MatchString(value.SnapshotID) ||
-		value.MeasuredAt.IsZero() || value.ReadAt.Before(value.MeasuredAt.Time) || value.ValidFrom != nil || value.ValidThrough != nil ||
-		value.ReadAt.Before(started.Add(-clockTolerance)) || value.ReadAt.After(time.Now().UTC().Add(clockTolerance)) {
-		return "", errOwnerUnavailable
-	}
-	var data profileFenceData
-	if decodeObject(value.Data, &data) != nil || data.State != "open" || data.UnresolvedCount == nil || *data.UnresolvedCount != 0 ||
-		data.InstalledFence.Generation != scope.AssignmentGeneration || data.InstalledFence.Revision == nil ||
-		*data.InstalledFence.Revision != scope.SpecRevision ||
-		!wireDigestPattern.MatchString(data.InventoryDigest) {
-		return "", errOwnerUnavailable
-	}
-	return data.InventoryDigest, nil
 }
 
 // profileOwnerValue deliberately projects only status metadata. The plan's
