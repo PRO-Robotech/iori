@@ -1,0 +1,300 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"net/http"
+	"slices"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/controllertarget"
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/jobadmission"
+	"github.com/PRO-Robotech/iori/internal/jobeffectapi"
+	"github.com/PRO-Robotech/iori/internal/jobledger"
+	"github.com/PRO-Robotech/iori/internal/jobplatform"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/store"
+)
+
+type jobEffectConfiguration struct {
+	Version        int                  `json:"version"`
+	InstallationID string               `json:"installationId"`
+	OwnerID        string               `json:"ownerId"`
+	TargetID       string               `json:"targetId"`
+	Timeout        Duration             `json:"timeout"`
+	Control        ControllerListener   `json:"control"`
+	Reader         jobOwnerListener     `json:"reader"`
+	Webhook        *jobAdmissionProfile `json:"webhook,omitempty"`
+	Controller     effectController     `json:"controller"`
+	Slot           jobOwnerSlot         `json:"slot"`
+	Kubernetes     jobOwnerKubernetes   `json:"kubernetes"`
+	Authority      jobAuthorityProfile  `json:"authority"`
+	Proofs         AssignmentProof      `json:"proofs"`
+	Signer         effectSigner         `json:"signer"`
+	Database       Database             `json:"database"`
+	WAL            WALConfig            `json:"wal"`
+}
+
+type jobAdmissionProfile struct {
+	jobOwnerListener
+	Writer       jobadmission.Identity `json:"writer"`
+	StatusWriter jobadmission.Identity `json:"statusWriter"`
+}
+
+type jobOwnerSlot struct {
+	AccountID      string            `json:"accountId"`
+	ProjectID      string            `json:"projectId"`
+	ApplicationID  string            `json:"applicationId"`
+	EnvironmentID  string            `json:"environmentId"`
+	ClusterID      string            `json:"clusterId"`
+	NamespaceUID   string            `json:"namespaceUid"`
+	SelectorLabels map[string]string `json:"selectorLabels"`
+}
+
+type jobOwnerKubernetes struct {
+	Origin        string `json:"origin"`
+	CAFile        string `json:"caFile"`
+	TokenFile     string `json:"tokenFile"`
+	ReadTokenFile string `json:"readTokenFile"`
+	SentinelImage string `json:"sentinelImage"`
+}
+
+type jobAuthorityProfile struct {
+	ReadOwner
+	Path string `json:"path"`
+}
+
+// OpenJobEffectOwner prepares the external Job owner and its private listeners.
+// Exactly one installation serves the shared guard for a pinned namespace.
+func OpenJobEffectOwner(ctx context.Context, path string) (control, reader, webhook *http.Server, release func(), err error) {
+	raw, err := readMaterial(path, maxConfigSize, false)
+	if err != nil {
+		return nil, nil, nil, nil, errors.New("could not read trusted Job effect owner configuration")
+	}
+	defer clear(raw)
+	var cfg jobEffectConfiguration
+	if err := decodeStrictJSON(raw, &cfg, "Job effect owner configuration"); err != nil {
+		return nil, nil, nil, nil, err
+	}
+	budget := cfg.Timeout.Value()
+	peers, err := cfg.validate()
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	control, err = (jobOwnerListener{ControllerListener: cfg.Control, PeerURI: cfg.Controller.ControlPeerURI}).open("Job effect control", budget)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	reader, err = cfg.Reader.open("Job effect readback", min(budget, 3*time.Second))
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	if cfg.Webhook != nil {
+		webhook, err = cfg.Webhook.open("Job admission webhook", jobAdmissionTimeout)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+	}
+	release, err = cfg.install(ctx, control, reader, webhook, peers)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	return control, reader, webhook, release, nil
+}
+
+func (cfg jobEffectConfiguration) validate() ([]string, error) {
+	budget := cfg.Timeout.Value()
+	if cfg.Version != 1 || budget <= 0 || budget > 15*time.Second || cfg.Control.Address == cfg.Reader.Address ||
+		(cfg.Webhook != nil && (cfg.Webhook.Address == cfg.Control.Address || cfg.Webhook.Address == cfg.Reader.Address)) {
+		return nil, errors.New("Job effect owner requires version 1, separate listener addresses and a bounded request timeout")
+	}
+	credentials := []string{cfg.Controller.BearerFile, cfg.Kubernetes.TokenFile, cfg.Kubernetes.ReadTokenFile}
+	for i, file := range credentials {
+		if !validMaterialPath(file) || slices.Contains(credentials[:i], file) {
+			return nil, errors.New("Job effect owner requires separate controller, Kubernetes writer and Kubernetes reader credential files")
+		}
+	}
+	peers := []string{cfg.Controller.ControlPeerURI, cfg.Reader.PeerURI}
+	if cfg.Webhook != nil {
+		peers = append(peers, cfg.Webhook.PeerURI)
+	}
+	peers = append(peers, cfg.Controller.Connection.PeerURI, cfg.Authority.PeerURI, cfg.WAL.Owner.PeerURI)
+	for i, peer := range peers {
+		if !ownerhttp.ValidPeerURI(peer) || slices.Contains(peers[:i], peer) {
+			return nil, errors.New("Job effect owner requires distinct pinned SPIFFE identities for its listeners and upstreams")
+		}
+	}
+	return peers, nil
+}
+
+func (cfg jobEffectConfiguration) install(ctx context.Context, control, reader, webhook *http.Server, peers []string) (_ func(), err error) {
+	slot := cfg.Slot
+	scope := jobledger.Scope{InstallationID: cfg.InstallationID, OwnerID: cfg.OwnerID, TargetID: cfg.TargetID,
+		Address: store.Address{AccountID: slot.AccountID, ProjectID: slot.ProjectID, ApplicationID: slot.ApplicationID, EnvironmentID: slot.EnvironmentID}}
+	verifier, signer, err := cfg.proofTrust()
+	if err != nil {
+		return nil, err
+	}
+	backend, jobReader, err := cfg.nativeClients()
+	if err != nil {
+		return nil, err
+	}
+	budget := cfg.Timeout.Value()
+	targets, platform, err := cfg.authorityClients(min(budget, 3*time.Second), peers)
+	if err != nil {
+		return nil, err
+	}
+	var journal *jobledger.Postgres
+	cleanup := func() {
+		if journal != nil {
+			journal.Shutdown()
+		}
+		platform.Close()
+		_ = targets.Close()
+	}
+	defer func() {
+		if err != nil {
+			cleanup()
+		}
+	}()
+	db, err := cfg.Database.Load()
+	if err != nil {
+		return nil, err
+	}
+	wal, err := cfg.WAL.load(cfg.InstallationID)
+	if err != nil {
+		return nil, err
+	}
+	startup, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	journal, err = jobledger.OpenPostgres(startup, db, wal)
+	if err != nil {
+		return nil, err
+	}
+	// VerifyNamespace only reads the pinned Namespace. Name completes the slot
+	// identity input without a Job read.
+	if err := backend.VerifyNamespace(startup, jobledger.Slot{ClusterID: slot.ClusterID,
+		Namespace: slot.AccountID, NamespaceUID: slot.NamespaceUID, Name: slot.AccountID}); err != nil {
+		return nil, errors.New("Job arbitration namespace identity could not be verified")
+	}
+	authority, err := controllertarget.NewJobAuthority(controllertarget.JobAuthorityConfig{Scope: scope,
+		ControllerID: cfg.Controller.ID, ClusterID: slot.ClusterID, NamespaceUID: slot.NamespaceUID,
+		Targets: targets, Barrier: verifier, ClosedFences: journal, Plans: platform})
+	if err != nil {
+		return nil, err
+	}
+	owner, err := jobledger.NewOwner(scope, journal, backend, authority)
+	if err != nil {
+		return nil, err
+	}
+	owner, err = owner.WithTerminal(jobReader, platform)
+	if err != nil {
+		return nil, err
+	}
+	control.Handler, err = jobeffectapi.New(jobeffectapi.Config{Scope: scope, ControllerID: cfg.Controller.ID,
+		PeerURI: cfg.Controller.ControlPeerURI, Signer: signer, Timeout: budget}, owner)
+	if err != nil {
+		return nil, err
+	}
+	reader.Handler, err = effectreadback.NewJobOwner(effectreadback.JobOwnerConfig{Scope: scope,
+		ReaderURI: cfg.Reader.PeerURI, Timeout: min(budget, 3*time.Second)}, journal)
+	if err != nil {
+		return nil, err
+	}
+	if webhook != nil {
+		profile := cfg.Webhook
+		admission, err := jobadmission.New(jobadmission.Config{ClusterID: slot.ClusterID, Namespace: slot.AccountID,
+			NamespaceUID: slot.NamespaceUID, SentinelImage: cfg.Kubernetes.SentinelImage, MatchLabels: slot.SelectorLabels,
+			Writer: profile.Writer, StatusWriter: profile.StatusWriter, Reservations: journal,
+			NamespaceVerifier: backend, RunTemplates: platform})
+		if err != nil {
+			return nil, err
+		}
+		webhook.Handler = jobWebhook(profile.PeerURI, admission)
+	}
+	return cleanup, nil
+}
+
+func (cfg jobEffectConfiguration) authorityClients(timeout time.Duration, peers []string) (*controllertarget.Client, *jobplatform.Client, error) {
+	controller, err := loadWorkloadOwnerTransport(cfg.Controller.Connection, timeout, peers...)
+	if err != nil {
+		return nil, nil, err
+	}
+	peers = append(peers, controller.ClientCertificate.Leaf.URIs[0].String())
+	transport, err := loadWorkloadOwnerTransport(cfg.Authority.ReadOwner, timeout, peers...)
+	if err != nil {
+		return nil, nil, err
+	}
+	transport.Path = cfg.Authority.Path
+	transport.RequestLimit = 4 << 20
+	transport.ResponseLimit = 1 << 20
+	platform, err := jobplatform.New(transport)
+	if err != nil {
+		return nil, nil, err
+	}
+	targets, err := controllertarget.Open(controllertarget.Config{Origin: controller.Origin, PeerURI: controller.PeerURI,
+		RootCAs: controller.RootCAs, ClientCertificate: controller.ClientCertificate, Timeout: timeout,
+		Credential: effectTokenFile(cfg.Controller.BearerFile, false), ControllerID: cfg.Controller.ID,
+		AccountID: cfg.Slot.AccountID, PrivateAudience: cfg.Controller.PrivateAudience})
+	if err != nil {
+		platform.Close()
+		return nil, nil, err
+	}
+	return targets, platform, nil
+}
+
+func (cfg jobEffectConfiguration) nativeClients() (*jobledger.KubernetesBackend, *kubeobserve.JobReader, error) {
+	roots, err := LoadRoots(cfg.Kubernetes.CAFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	native := kubeobserve.Config{Origin: cfg.Kubernetes.Origin, RootCAs: roots, Namespace: cfg.Slot.AccountID,
+		MatchLabels: cfg.Slot.SelectorLabels, Credentials: effectTokenFile(cfg.Kubernetes.TokenFile, true), Timeout: cfg.Timeout.Value()}
+	namespaceUID := kubeobserve.UID(cfg.Slot.NamespaceUID)
+	backend, err := jobledger.NewKubernetesBackend(cfg.Slot.ClusterID, kubeobserve.JobArbiterConfig{
+		Config: native, NamespaceUID: namespaceUID, SentinelImage: cfg.Kubernetes.SentinelImage})
+	if err != nil {
+		return nil, nil, err
+	}
+	native.Credentials = effectTokenFile(cfg.Kubernetes.ReadTokenFile, true)
+	native.Timeout = min(cfg.Timeout.Value(), 3*time.Second)
+	reader, err := kubeobserve.NewJobReader(kubeobserve.JobConfig{Config: native, NamespaceUID: namespaceUID,
+		CommandMarkerAnnotation: kubeobserve.JobCommandAnnotation})
+	if err != nil {
+		return nil, nil, err
+	}
+	return backend, reader, nil
+}
+
+func (cfg jobEffectConfiguration) proofTrust() (*fenceproof.Verifier, *fenceproof.Signer, error) {
+	verifier, err := cfg.Proofs.load()
+	if err != nil {
+		return nil, nil, err
+	}
+	seed, err := readMaterial(cfg.Signer.SeedFile, ed25519.SeedSize, true)
+	defer clear(seed)
+	if err != nil || len(seed) != ed25519.SeedSize {
+		return nil, nil, errors.New("could not load the dedicated Job fence Ed25519 seed")
+	}
+	private := ed25519.NewKeyFromSeed(seed)
+	defer clear(private)
+	scope := FenceScope{Kind: "jobs", TargetID: cfg.TargetID, Mechanism: jobledger.FenceMechanism}
+	matched := slices.ContainsFunc(cfg.Proofs.Keys, func(key ProofKey[FenceScope]) bool {
+		public, err := decodeProofKey(key.PublicKey)
+		return err == nil && key.Issuer == cfg.Signer.Issuer && key.KeyID == cfg.Signer.KeyID &&
+			bytes.Equal(public, private.Public().(ed25519.PublicKey)) && slices.Contains(key.Scopes, scope)
+	})
+	if !matched {
+		return nil, nil, errors.New("Job fence signer does not match its installed verification key")
+	}
+	signer, err := fenceproof.NewSigner(cfg.Proofs.Audience, cfg.Signer.Issuer, cfg.Signer.KeyID, private, []fenceproof.Scope{fenceproof.Scope(scope)})
+	return verifier, signer, err
+}
