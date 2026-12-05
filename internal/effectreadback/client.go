@@ -120,6 +120,9 @@ func (c *Client) ReadStatusEvidence(ctx context.Context, request statusevidence.
 			if err := readGroup(ctx, owner, scope, group, result.Items); err != nil {
 				return err
 			}
+			if request.Historical {
+				return nil
+			}
 			return corroborateWorkloadProfiles(ctx, owner, scope, group, result.Items)
 		})
 	}

@@ -75,8 +75,10 @@ func TestWebEvidenceRequiresOneAuthoritativeMeasurement(t *testing.T) {
 		mutate   func(*ioriv1.StatusReport, *ReadResult) error
 		complete bool
 		reason   string
+		history  bool
 	}{
 		{name: "all facts cover the reported point", replicas: 1, complete: true},
+		{name: "superseded declaration still reads historical facts", replicas: 1, complete: true, history: true},
 		{name: "healthy HTTPS with one of three replicas", replicas: 3},
 		{name: "genuine facts have no shared reported point", replicas: 1, mutate: func(_ *ioriv1.StatusReport, reply *ReadResult) error {
 			reply.Items[0].ValidThrough = now.Add(-time.Millisecond)
@@ -110,9 +112,13 @@ func TestWebEvidenceRequiresOneAuthoritativeMeasurement(t *testing.T) {
 			query := query
 			query.Spec = proto.CloneOf(declaration)
 			query.Spec.Spec.Components[0].Replicas = proto.Int32(tc.replicas)
+			if tc.history {
+				query.DesiredRevision++
+			}
 			input := proto.CloneOf(report)
 			authority := statusAuthorityFunc(func(_ context.Context, req ReadRequest) (ReadResult, error) {
-				if len(req.Items) != 2 || req.Items[0].Kind != KindInstances || req.Items[1].Kind != KindRoute ||
+				if req.Historical != tc.history || req.Scope.SpecRevision != 2 || len(req.Items) != 2 ||
+					req.Items[0].Kind != KindInstances || req.Items[1].Kind != KindRoute ||
 					req.Items[0].ComponentID != "catalog" || !req.Items[0].ObservedAt.Equal(now) ||
 					len(req.Items[0].InstanceIDs) != 1 || req.Items[0].InstanceIDs[0] != "pod" ||
 					req.Items[1].RouteID != "route" || req.Items[1].SnapshotID != "route-snapshot" {

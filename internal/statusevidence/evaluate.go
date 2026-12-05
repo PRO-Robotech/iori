@@ -84,6 +84,7 @@ func Evaluate(ctx context.Context, authority Authority, query Query, report *ior
 				SpecRevision: report.GetSpecRevision(), ProtectedTargetsDigest: query.ProtectedTargetsDigest,
 			},
 			ProtectedTargets: slices.Clone(query.ProtectedTargets),
+			Historical:       report.GetSpecRevision() < query.DesiredRevision,
 		},
 	}
 	if err := validateDiagnostics(report.GetDiagnostics(), configuration); err != nil {

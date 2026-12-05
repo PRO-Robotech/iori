@@ -61,6 +61,9 @@ type ReadRequest struct {
 	Scope            Scope
 	ProtectedTargets []store.FenceTarget
 	Items            []ReadItem
+	// Historical is set by Iori for a superseded declaration. The recorded
+	// traffic can still contradict the current route without proving readiness.
+	Historical bool
 }
 
 // ReadItem is a point selector. For workloads ObservedAt and the requested

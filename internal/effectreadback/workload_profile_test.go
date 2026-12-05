@@ -138,6 +138,22 @@ func TestReadStatusEvidenceProfileQueriesUseOnlyExactInstances(t *testing.T) {
 	}
 }
 
+func TestReadStatusEvidenceKeepsHistoricalReportAfterProfileRetirement(t *testing.T) {
+	profileID := statusProfileID
+	bindings := testStatusProfileBindings()
+	client, request, calls := statusProfileFixture(t, []instanceData{
+		testProfileInstance("pod-1", &profileID, bindings, 5, 9),
+	}, bindings, func(reply *wireResponse) {
+		reply.Results[0].Result, reply.Results[0].Value = statusevidence.Unavailable, nil
+	}, false)
+	request.Historical = true
+	result, err := client.ReadStatusEvidence(t.Context(), request)
+	if err != nil || len(result.Items) != 1 || result.Items[0].Result != statusevidence.Confirmed ||
+		len(calls) != 1 || (<-calls).Items[0].Kind != statusevidence.KindInstances {
+		t.Fatalf("historical observation did not survive profile retirement: %#v (%v)", result, err)
+	}
+}
+
 func TestReadStatusEvidenceSplitsOversizedProfileReplies(t *testing.T) {
 	profileA, profileB := statusProfileID, "profile-2"
 	bindings := testStatusProfileBindings()
