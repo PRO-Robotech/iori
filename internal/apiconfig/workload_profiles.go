@@ -7,13 +7,17 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
+	"strconv"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
 
 type workloadProfileAuthority struct {
@@ -37,6 +41,7 @@ type workloadVaultReader struct {
 	KVMounts        []string `json:"kvMounts"`
 	CAFile          string   `json:"caFile"`
 	ReadTokenFile   string   `json:"readTokenFile"`
+	MaxTokenTTL     Duration `json:"maxTokenTtl"`
 }
 
 func (cfg workloadReadbackConfiguration) loadProfileAuthorities(budget time.Duration) (map[string]effectreadback.WorkloadProfileReader, func(), error) {
@@ -70,6 +75,7 @@ func (entry workloadProfileAuthority) load(installation, statusPeer, publisherPe
 	}
 	certificate := planTLS.Certificates[0]
 	if certificate.Leaf == nil || len(certificate.Leaf.URIs) != 1 || !ownerhttp.ValidPeerURI(entry.PlanOwner.PeerURI) ||
+		!ownerhttp.ValidPeerURI(certificate.Leaf.URIs[0].String()) ||
 		!ownerhttp.MatchesPeerURI(certificate.Leaf, certificate.Leaf.URIs[0].String()) ||
 		ownerhttp.MatchesPeerURI(certificate.Leaf, statusPeer) || ownerhttp.MatchesPeerURI(certificate.Leaf, publisherPeer) {
 		return nil, nil, errors.New("workload profile plan reader requires a separate identity")
@@ -110,6 +116,7 @@ func (entry workloadProfileAuthority) load(installation, statusPeer, publisherPe
 	vault, err := vaultgrant.NewVaultWorkloadBackend(vaultgrant.VaultWorkloadBackendConfig{
 		Origin: entry.Vault.Origin, Namespace: entry.Vault.Namespace, KubernetesMount: entry.Vault.KubernetesMount,
 		KVMounts: entry.Vault.KVMounts, Token: string(bytes.TrimSpace(vaultToken)), Roots: vaultRoots,
+		MaxTokenTTL: entry.Vault.MaxTokenTTL.Value(),
 	})
 	if err != nil {
 		return nil, nil, err
@@ -122,19 +129,24 @@ func (entry workloadProfileAuthority) load(installation, statusPeer, publisherPe
 		if plan.ClusterID != entry.ClusterID || plan.VaultAuthMount != "auth/"+entry.Vault.KubernetesMount {
 			return false, nil
 		}
+		paths, valid := workloadPlanPaths(plan, entry.Vault.KVMounts)
+		if !valid {
+			return false, nil
+		}
 		address := plan.Scope.Address
-		if err := identity.Check(ctx, kubeobserve.ProfileIdentityQuery{
+		identityQuery := kubeobserve.ProfileIdentityQuery{
 			ClusterID: plan.ClusterID, AccountID: address.AccountID, ApplicationID: address.ApplicationID,
 			NamespaceUID: kubeobserve.UID(plan.NamespaceUID), ServiceAccountUID: kubeobserve.UID(plan.ServiceAccountUID),
-		}); err != nil {
+		}
+		checkIdentity := func() (bool, error) {
+			err := identity.Check(ctx, identityQuery)
 			if errors.Is(err, kubeobserve.ErrProfileIdentityMismatch) {
 				return false, nil
 			}
-			return false, err
+			return err == nil, err
 		}
-		paths := make([]string, 0, len(plan.Render))
-		for _, entry := range plan.Render {
-			paths = append(paths, entry.VaultDataPath)
+		if matches, err := checkIdentity(); !matches || err != nil {
+			return matches, err
 		}
 		matches, err := vault.VerifyWorkloadRole(ctx, vaultgrant.VaultWorkloadScope{
 			AccountID: address.AccountID, ApplicationID: address.ApplicationID, Role: plan.VaultRole,
@@ -143,11 +155,44 @@ func (entry workloadProfileAuthority) load(installation, statusPeer, publisherPe
 		if errors.Is(err, vaultgrant.ErrVaultRoleDrift) {
 			return false, nil
 		}
-		return matches, err
+		if !matches || err != nil {
+			return matches, err
+		}
+		return checkIdentity()
 	})
 	if err != nil {
 		vault.Close()
 		return nil, nil, err
 	}
 	return reader, vault.Close, nil
+}
+
+func workloadPlanPaths(plan *effectreadback.WorkloadPlan, mounts []string) ([]string, bool) {
+	address := plan.Scope.Address
+	bindings := make(map[string]statusevidence.Binding, len(plan.Bindings))
+	for _, binding := range plan.Bindings {
+		bindings[binding.Slot] = binding
+	}
+	paths := make([]string, 0, len(plan.Render))
+	var kv vaultkv.Client
+	for _, render := range plan.Render {
+		binding, found := bindings[render.Slot]
+		if !found {
+			return nil, false
+		}
+		if binding.Kind != "database" {
+			version, err := strconv.ParseInt(binding.Version, 10, 64)
+			if err != nil {
+				return nil, false
+			}
+			path, err := kv.Path(vaultkv.Target{AccountID: address.AccountID, ProjectID: address.ProjectID,
+				ApplicationID: address.ApplicationID, EnvironmentID: address.EnvironmentID,
+				Kind: vaultkv.Kind(binding.Kind), ResourceID: binding.ID, Version: version})
+			if err != nil || !slices.ContainsFunc(mounts, func(mount string) bool { return render.VaultDataPath == mount+"/data/"+path }) {
+				return nil, false
+			}
+		}
+		paths = append(paths, render.VaultDataPath)
+	}
+	return paths, true
 }

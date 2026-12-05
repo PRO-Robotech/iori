@@ -6,10 +6,13 @@ package vaultgrant
 import (
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -29,11 +32,14 @@ var (
 
 // VaultWorkloadBackendConfig pins the active Vault origin, Vault namespace,
 // cluster's Kubernetes auth mount relative to auth/, and approved KV v2 mounts.
-// Token needs read access to the workload role and dedicated ACL metadata only.
+// Token needs read access to the exact auth mount, workload role and dedicated
+// ACL metadata only.
+// MaxTokenTTL sets the installation's upper bound for workload service tokens.
 type VaultWorkloadBackendConfig struct {
 	Origin, Namespace, KubernetesMount, Token string
 	KVMounts                                  []string
 	Roots                                     *x509.CertPool
+	MaxTokenTTL                               time.Duration
 }
 
 // VaultWorkloadScope is the authoritative profile's exact role and KV data set.
@@ -48,14 +54,18 @@ type VaultWorkloadScope struct {
 // owner is responsible for TokenReview configuration, uniqueness of audience and
 // isolation of the effective Vault Identity grants and other login surfaces.
 type VaultWorkloadBackend struct {
-	metadata        nativeVaultMetadata
-	kubernetesMount string
-	kvMounts        []string
+	metadata           nativeVaultMetadata
+	kubernetesMount    string
+	kvMounts           []string
+	maxTokenTTLSeconds int64
 }
 
 func NewVaultWorkloadBackend(config VaultWorkloadBackendConfig) (*VaultWorkloadBackend, error) {
 	if len(config.KVMounts) == 0 {
 		return nil, errors.New("Vault workload metadata requires at least one approved KV mount")
+	}
+	if config.MaxTokenTTL <= 0 || config.MaxTokenTTL%time.Second != 0 {
+		return nil, errors.New("Vault workload metadata requires a positive whole-second token TTL bound")
 	}
 	endpoint := vaultkv.Endpoint{Origin: config.Origin, Namespace: config.Namespace, JWTMount: config.KubernetesMount}
 	for _, mount := range config.KVMounts {
@@ -70,6 +80,7 @@ func NewVaultWorkloadBackend(config VaultWorkloadBackendConfig) (*VaultWorkloadB
 	}
 	return &VaultWorkloadBackend{
 		metadata: metadata, kubernetesMount: config.KubernetesMount, kvMounts: slices.Clone(config.KVMounts),
+		maxTokenTTLSeconds: int64(config.MaxTokenTTL / time.Second),
 	}, nil
 }
 
@@ -94,11 +105,12 @@ func (b *VaultWorkloadBackend) VerifyWorkloadRole(ctx context.Context, scope Vau
 	ctx, cancel := context.WithTimeout(ctx, maxWindow)
 	defer cancel()
 
-	role, err := b.metadata.read(ctx, "/v1/auth/"+b.kubernetesMount+"/role/"+scope.Role)
+	rolePath := "/v1/auth/" + b.kubernetesMount + "/role/" + scope.Role
+	role, err := b.metadata.read(ctx, rolePath)
 	if err != nil || role == nil {
 		return false, err
 	}
-	policyName, err := nativeWorkloadRolePolicy(role, scope)
+	policyName, err := b.nativeWorkloadRolePolicy(role, scope)
 	if err != nil {
 		return false, err
 	}
@@ -115,10 +127,52 @@ func (b *VaultWorkloadBackend) VerifyWorkloadRole(ctx context.Context, scope Vau
 			return false, ErrVaultRoleDrift
 		}
 	}
+	mount, err := b.metadata.read(ctx, "/v1/sys/mounts/auth/"+b.kubernetesMount)
+	if err != nil || mount == nil {
+		return false, err
+	}
+	if err := verifyWorkloadAuthMount(mount); err != nil {
+		return false, err
+	}
+	// Confirm that the role still selects the ACL we just read and uses service
+	// tokens under the observed mount configuration.
+	currentRole, err := b.metadata.read(ctx, rolePath)
+	if err != nil || currentRole == nil {
+		return false, err
+	}
+	currentPolicy, err := b.nativeWorkloadRolePolicy(currentRole, scope)
+	if err != nil {
+		return false, err
+	}
+	if currentPolicy != policyName || !reflect.DeepEqual(role["data"], currentRole["data"]) {
+		return false, ErrVaultRoleDrift
+	}
 	if ctx.Err() != nil {
 		return false, vaultkv.ErrUnavailable
 	}
 	return true, nil
+}
+
+func verifyWorkloadAuthMount(reply map[string]any) error {
+	data := reply["data"].(map[string]any)
+	mountType, ok := data["type"].(string)
+	if !ok || mountType == "" {
+		return vaultkv.ErrUnavailable
+	}
+	if mountType != "kubernetes" {
+		return ErrVaultRoleDrift
+	}
+	config, _ := data["config"].(map[string]any)
+	tokenType, _ := config["token_type"].(string)
+	// Both default modes honor the explicit service token type set on the role.
+	switch tokenType {
+	case "service", "default-service", "default-batch":
+		return nil
+	case "batch":
+		return ErrVaultRoleDrift
+	default:
+		return vaultkv.ErrUnavailable
+	}
 }
 
 func (b *VaultWorkloadBackend) workloadACLPaths(scope VaultWorkloadScope) (map[string]string, error) {
@@ -145,7 +199,7 @@ func (b *VaultWorkloadBackend) workloadACLPaths(scope VaultWorkloadScope) (map[s
 	return paths, nil
 }
 
-func nativeWorkloadRolePolicy(reply map[string]any, scope VaultWorkloadScope) (string, error) {
+func (b *VaultWorkloadBackend) nativeWorkloadRolePolicy(reply map[string]any, scope VaultWorkloadScope) (string, error) {
 	mount, ok := reply["mount_type"].(string)
 	if !ok || mount == "" {
 		return "", vaultkv.ErrUnavailable
@@ -187,6 +241,9 @@ func nativeWorkloadRolePolicy(reply map[string]any, scope VaultWorkloadScope) (s
 		selector != "" || audience != scope.Audience || aliasSource != "serviceaccount_uid" || len(aliasMetadata) != 0 || !noDefault {
 		return "", ErrVaultRoleDrift
 	}
+	if err := verifyWorkloadTokenLifetime(data, b.maxTokenTTLSeconds); err != nil {
+		return "", err
+	}
 	if _, exists := data["policies"]; exists {
 		legacy, ok := roleStringList(data, "policies")
 		if !ok {
@@ -203,6 +260,54 @@ func nativeWorkloadRolePolicy(reply map[string]any, scope VaultWorkloadScope) (s
 		return "", ErrVaultRoleDrift
 	}
 	return policies[0], nil
+}
+
+func verifyWorkloadTokenLifetime(data map[string]any, boundSeconds int64) error {
+	tokenType, ok := data["token_type"].(string)
+	if !ok || tokenType == "" {
+		return vaultkv.ErrUnavailable
+	}
+	var ttl, maxTTL, explicitMaxTTL, period, numUses int64
+	for _, field := range []struct {
+		name, legacy string
+		value        *int64
+	}{
+		{"token_ttl", "ttl", &ttl},
+		{"token_max_ttl", "max_ttl", &maxTTL},
+		{"token_explicit_max_ttl", "", &explicitMaxTTL},
+		{"token_period", "period", &period},
+		{"token_num_uses", "num_uses", &numUses},
+	} {
+		value, ok := nativeRoleInt(data[field.name])
+		if !ok {
+			return vaultkv.ErrUnavailable
+		}
+		*field.value = value
+		if raw, exists := data[field.legacy]; field.legacy != "" && exists {
+			legacy, ok := nativeRoleInt(raw)
+			if !ok {
+				return vaultkv.ErrUnavailable
+			}
+			if legacy != 0 && legacy != value {
+				return ErrVaultRoleDrift
+			}
+		}
+	}
+	if tokenType != "service" || period != 0 || numUses < 0 ||
+		ttl <= 0 || explicitMaxTTL < ttl || explicitMaxTTL > boundSeconds ||
+		(maxTTL != 0 && (maxTTL < ttl || maxTTL > boundSeconds)) {
+		return ErrVaultRoleDrift
+	}
+	return nil
+}
+
+func nativeRoleInt(value any) (int64, bool) {
+	number, ok := value.(json.Number)
+	if !ok {
+		return 0, false
+	}
+	integer, err := number.Int64()
+	return integer, err == nil
 }
 
 func roleStringList(data map[string]any, field string) ([]string, bool) {

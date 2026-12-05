@@ -1,0 +1,134 @@
+//go:build unix
+
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
+	"math/big"
+	"net/url"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/store"
+)
+
+func TestLoadProfileAuthoritiesPinsDedicatedPlanReader(t *testing.T) {
+	dir := protectedFixtureDir(t)
+	ca, _ := writeInstallationCertificate(t, dir)
+	const inspector = "spiffe://fixture.test/profile/plan-read"
+	const status = "spiffe://fixture.test/iori/status"
+	const publisher = "spiffe://fixture.test/workload/publish"
+	cert, key := writeProfilePlanIdentity(t, inspector)
+	kubeRead := writeFile(t, dir, "kube-read", []byte("synthetic.kube.token"), 0600)
+	vaultRead := writeFile(t, dir, "vault-read", []byte("synthetic.vault.token"), 0600)
+	entry := workloadProfileAuthority{
+		TargetID: "target-1", ClusterID: "cluster-1",
+		PlanOwner:  ReadOwner{Origin: "https://plans.test", PeerURI: "spiffe://fixture.test/profile/owner", TLS: MTLS{CertificateFile: cert, KeyFile: key, CAFile: ca}},
+		Kubernetes: workloadKubernetesReader{Origin: "https://kubernetes.test", CAFile: ca, ReadTokenFile: kubeRead},
+		Vault: workloadVaultReader{Origin: "https://vault.test", KubernetesMount: "kubernetes-cluster1", KVMounts: []string{"iori", "db"},
+			CAFile: ca, ReadTokenFile: vaultRead, MaxTokenTTL: Duration(5 * time.Minute)},
+	}
+	config := workloadReadbackConfiguration{InstallationID: "installation", Reader: workloadReadbackListener{CallerURI: status},
+		Publisher: workloadReadbackListener{CallerURI: publisher}, ProfileAuthorities: []workloadProfileAuthority{entry}}
+	profiles, closeProfiles, err := config.loadProfileAuthorities(time.Second)
+	if err != nil || len(profiles) != 1 || profiles[entry.TargetID] == nil {
+		t.Fatalf("approved profile configuration: %v", err)
+	}
+	closeProfiles()
+
+	for _, tc := range []struct {
+		name string
+		edit func(*workloadReadbackConfiguration)
+	}{
+		{name: "status certificate", edit: func(c *workloadReadbackConfiguration) { c.Reader.CallerURI = inspector }},
+		{name: "publisher certificate", edit: func(c *workloadReadbackConfiguration) { c.Publisher.CallerURI = inspector }},
+		{name: "multiple certificate URIs", edit: func(c *workloadReadbackConfiguration) {
+			c.ProfileAuthorities[0].PlanOwner.TLS.CertificateFile, c.ProfileAuthorities[0].PlanOwner.TLS.KeyFile = writeProfilePlanIdentity(t, inspector, status)
+		}},
+		{name: "foreign client identity scheme", edit: func(c *workloadReadbackConfiguration) {
+			c.ProfileAuthorities[0].PlanOwner.TLS.CertificateFile, c.ProfileAuthorities[0].PlanOwner.TLS.KeyFile = writeProfilePlanIdentity(t, "https://fixture.test/profile/plan-read")
+		}},
+		{name: "no Vault token lifetime bound", edit: func(c *workloadReadbackConfiguration) { c.ProfileAuthorities[0].Vault.MaxTokenTTL = 0 }},
+		{name: "duplicate target", edit: func(c *workloadReadbackConfiguration) {
+			c.ProfileAuthorities = append(c.ProfileAuthorities, entry)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed := config
+			changed.ProfileAuthorities = []workloadProfileAuthority{entry}
+			tc.edit(&changed)
+			profiles, closeRejected, err := changed.loadProfileAuthorities(time.Second)
+			if closeRejected != nil {
+				defer closeRejected()
+			}
+			if err == nil || profiles != nil {
+				t.Fatalf("invalid profile authority configuration accepted: %v", err)
+			}
+		})
+	}
+}
+
+func TestWorkloadPlanPathsBindVaultLocationsToExactLogicalVersion(t *testing.T) {
+	const canonical = "iori/data/account-1/project-1/ien-00000000000000001/config/icf-00000000000000001/2"
+	const database = "db/data/native/database"
+	plan := &effectreadback.WorkloadPlan{
+		Scope: statusevidence.Scope{Address: store.Address{AccountID: "account-1", ProjectID: "project-1",
+			ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001"}},
+		Bindings: []statusevidence.Binding{{Kind: "config", ID: "icf-00000000000000001", Version: "2", Slot: "SETTINGS"},
+			{Kind: "database", ID: "provider", Version: "v1", Slot: "DATABASE_URL"}},
+		Render: []effectreadback.WorkloadRenderBinding{{Slot: "DATABASE_URL", VaultDataPath: database}, {Slot: "SETTINGS", VaultDataPath: canonical}},
+	}
+	mounts := []string{"iori", "db"}
+	if paths, ok := workloadPlanPaths(plan, mounts); !ok || !slices.Equal(paths, []string{database, canonical}) {
+		t.Fatalf("exact native paths: %v %v", paths, ok)
+	}
+	for _, path := range []string{
+		"iori/data/other-account/project-1/ien-00000000000000001/config/icf-00000000000000001/2",
+		"iori/data/account-1/project-1/ien-00000000000000002/config/icf-00000000000000001/2",
+		"iori/data/account-1/project-1/ien-00000000000000001/config/icf-00000000000000001/3",
+		"other/data/account-1/project-1/ien-00000000000000001/config/icf-00000000000000001/2",
+	} {
+		plan.Render[1].VaultDataPath = path
+		if paths, ok := workloadPlanPaths(plan, mounts); ok || paths != nil {
+			t.Fatalf("foreign KV path accepted: %s", path)
+		}
+	}
+}
+
+func writeProfilePlanIdentity(t *testing.T, uris ...string) (string, string) {
+	t.Helper()
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	cert := x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+	for _, uri := range uris {
+		parsed, err := url.Parse(uri)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert.URIs = append(cert.URIs, parsed)
+	}
+	certificate, err := x509.CreateCertificate(rand.Reader, &cert, &cert, public, private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := x509.MarshalPKCS8PrivateKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := protectedFixtureDir(t)
+	return writeFile(t, dir, "client.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate}), 0600),
+		writeFile(t, dir, "client-key.pem", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}), 0600)
+}
