@@ -262,9 +262,20 @@ BEGIN
     IF NEW.pool_command_id IS NOT DISTINCT FROM OLD.pool_command_id THEN
         NEW.pool_command_id := NULL;
     END IF;
+    IF NEW.pool <> '[]'::jsonb THEN
+        IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+            RAISE EXCEPTION 'route pool publication requires read committed isolation' USING ERRCODE = 'check_violation';
+        END IF;
+        -- Registration takes this lock exclusively after locking its route row.
+        -- A fresh snapshot after the shared lock sees any preceding registration.
+        PERFORM pg_catalog.pg_advisory_xact_lock_shared(20261205170001::bigint);
+    END IF;
     IF NOT EXISTS (
         SELECT FROM ONLY iori_route.rollout_slots AS enrolled WHERE enrolled.scope_key = NEW.scope_key
     ) THEN
+        IF NEW.pool <> '[]'::jsonb AND EXISTS (SELECT FROM ONLY iori_route.rollout_slots) THEN
+            RAISE EXCEPTION 'nonempty route publication requires registration in this rollout ledger' USING ERRCODE = 'check_violation';
+        END IF;
         RETURN NEW;
     END IF;
     IF NOT OLD.opened OR NEW.opened IS DISTINCT FROM OLD.opened

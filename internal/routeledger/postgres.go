@@ -92,7 +92,7 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 	// Hash the trigger bodies as stored in pg_proc by the route SQL contract.
 	const completionGuard = "509480e4a47aa6ef683889165c9cb8b69345e4d21a562922ec7e9924593fe415"
 	const fenceCheckpoint = "b95684c4bf673fc1198bc29acdfd5fe05e918eec50afdb385b0c1601569a1585"
-	const poolProvenanceGuard = "ca60ca600eecebd70511446f412f1b0485f267d8c43c843b489cb03ef60c3198"
+	const poolProvenanceGuard = "7594b8d6c9319e30219559d240e708b164019419362b9b73a887a6a8c24881ca"
 	const sql = `SELECT current_user = session_user AND login.rolcanlogin AND NOT runtime.rolcanlogin
 		AND pg_catalog.pg_has_role(session_user, runtime.oid, 'USAGE')
 		AND NOT EXISTS (
@@ -174,8 +174,8 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 					AND pg_catalog.pg_get_constraintdef(uniqueness.oid) = 'UNIQUE (target_key)'
 				))
 				AND (relation.relname <> 'rollout_slots' OR (
-					(SELECT count(*) = 3 FROM pg_catalog.pg_constraint AS uniqueness
-						WHERE uniqueness.conrelid = relation.oid AND uniqueness.contype = 'u' AND NOT uniqueness.condeferrable
+					(SELECT count(DISTINCT pg_catalog.pg_get_constraintdef(uniqueness.oid)) = 3 FROM pg_catalog.pg_constraint AS uniqueness
+						WHERE uniqueness.conrelid = relation.oid AND uniqueness.contype = 'u' AND NOT uniqueness.condeferrable AND uniqueness.convalidated
 						AND pg_catalog.pg_get_constraintdef(uniqueness.oid) IN ('UNIQUE (scope_key, position)',
 							'UNIQUE (cluster_id, namespace_uid, deployment_uid)', 'UNIQUE (scope_key, deployment_uid)'))
 					AND EXISTS (SELECT FROM pg_catalog.pg_constraint AS link

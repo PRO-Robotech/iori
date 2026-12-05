@@ -22,8 +22,21 @@ func TestRouteRolloutSlotsPostgres(t *testing.T) {
 	admin, config := routeLedgerTestConfig(t)
 	fixture := func(t *testing.T, name string) *rolloutSlotsFixture {
 		t.Helper()
-		return newRolloutSlotsFixture(t, admin, config, routeLedgerTestScope("rollout-"+name))
+		f := newRolloutSlotsFixture(t, admin, config, routeLedgerTestScope("rollout-"+name))
+		f.enable(t)
+		return f
 	}
+	t.Run("configured slots require enrollment before publication", func(t *testing.T) {
+		f := newRolloutSlotsFixture(t, admin, config, routeLedgerTestScope("rollout-before-enrollment"))
+		command := f.poolCommand(t, "initial-a", 1, 0)
+		f.sampled[command.Selection.ObservedAt] = 1
+		f.rejectPublication(t, command, ErrConflict)
+		checkRouteLedgerDestinations(t, routeLedgerSnapshotForTest(t, f.traffic, f.scope))
+		f.enable(t)
+		f.apply(t, 0, "install-a", 0)
+		f.publish(t, f.poolCommand(t, command.CommandID, 1, 0))
+	})
+
 	t.Run("publication wins the route lock", func(t *testing.T) {
 		f := fixture(t, "publication-wins")
 		version := f.seed(t)
@@ -153,6 +166,7 @@ func TestRouteRolloutSlotsPostgres(t *testing.T) {
 		foreignScope := f.scope
 		foreignScope.Address.EnvironmentID = "ien-00000000000000022"
 		foreign := newRolloutSlotsFixture(t, admin, config, foreignScope)
+		foreign.enable(t)
 		foreignVersion := foreign.seed(t)
 		command := foreign.poolCommand(t, "select-b", foreignVersion, 1)
 		foreign.observe = func(_ context.Context, evidence *PoolEvidence) error {
@@ -202,14 +216,19 @@ func TestRouteRolloutSlotsPostgres(t *testing.T) {
 		restore := f.poolCommand(t, "verified-restore", withdrawn, 0)
 		restore.RemovedAtRevision = removedAt
 		f.publish(t, restore)
-		legacy := f.scope
-		legacy.Address.EnvironmentID = "ien-00000000000000023"
-		activateRouteLedgerForTest(t, f.traffic, legacy, f.fence)
-		routeLedgerSwitchForTest(t, f.traffic, legacy, f.fence, "legacy-sibling-switch", []Backend{f.backends[0]})
-		if err := legacyUpdate(legacy, f.backends[1]); err != nil {
-			t.Fatalf("pre-provenance pool update on an unguarded route returned %v", err)
+		legacyScope := f.scope
+		legacyScope.Address.EnvironmentID = "ien-00000000000000023"
+		legacy := newRolloutSlotsFixture(t, admin, config, legacyScope)
+		attempt := VerifiedPoolCommand{CommandID: "legacy-sibling-switch", ExpectedEdgeVersion: 1}
+		if got, err := legacy.traffic.SwitchPool(ctx, legacy.scope, legacy.fence, attempt.ExpectedEdgeVersion,
+			attempt.CommandID, []Backend{f.backends[0]}); got != 0 || !errors.Is(err, ErrConflict) {
+			t.Fatalf("unverified switch on an unenrolled sibling returned %d, %v", got, err)
 		}
-		checkRouteLedgerDestinations(t, routeLedgerSnapshotForTest(t, f.traffic, legacy), Destination{Backend: f.backends[1], Accepting: true})
+		if err := legacyUpdate(legacy.scope, f.backends[1]); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("pre-provenance pool update on an unenrolled sibling returned %v", err)
+		}
+		legacy.assertNoPublication(t, attempt)
+		checkRouteLedgerDestinations(t, routeLedgerSnapshotForTest(t, legacy.traffic, legacy.scope))
 	})
 
 	t.Run("WAL loss leaves exact reservations, settlements and receipts recoverable", func(t *testing.T) {
@@ -262,6 +281,41 @@ func TestRouteRolloutSlotsPostgres(t *testing.T) {
 		}
 		checkRouteLedgerDestinations(t, routeLedgerSnapshotForTest(t, f.traffic, f.scope), Destination{Backend: f.backends[1], Accepting: true})
 	})
+}
+
+func TestRouteRolloutSlotAdoptionPostgres(t *testing.T) {
+	admin, config := routeLedgerTestConfig(t)
+	f := newRolloutSlotsFixture(t, admin, config, routeLedgerTestScope("rollout-adoption"))
+	ctx := t.Context()
+	legacy := routeLedgerTestScope("legacy-before-adoption")
+	legacy.Address.EnvironmentID = "ien-00000000000000022"
+	activateRouteLedgerForTest(t, f.traffic, legacy, f.fence)
+	backend := f.backends[0]
+	version := routeLedgerSwitchForTest(t, f.traffic, legacy, f.fence, "legacy-pool", []Backend{backend})
+	rejectEnrollment := func(phase string) {
+		t.Helper()
+		if err := f.owner.EnableRolloutSlots(ctx, f.fence); !errors.Is(err, ErrConflict) {
+			t.Fatalf("enrollment with %s legacy traffic returned %v", phase, err)
+		}
+		var registered bool
+		if err := admin.QueryRow(ctx, `SELECT EXISTS (SELECT FROM ONLY iori_route.rollout_slots WHERE scope_key = $1)`, f.scopeKey).Scan(&registered); err != nil || registered {
+			t.Fatalf("enrollment with %s legacy traffic left registered slots: %t, %v", phase, registered, err)
+		}
+	}
+	rejectEnrollment("accepting")
+	claim := routeLedgerAdmitForTest(t, f.traffic, legacy, f.fence, "legacy-request", backend)
+	if got, err := f.traffic.Withdraw(ctx, legacy, f.fence, f.fence.Revision, version, "legacy-withdraw"); got != version+1 || err != nil {
+		t.Fatalf("legacy withdrawal returned %d, %v", got, err)
+	}
+	checkRouteLedgerDestinations(t, routeLedgerSnapshotForTest(t, f.traffic, legacy), Destination{Backend: backend, InFlight: 1})
+	rejectEnrollment("draining")
+	if err := f.traffic.Finish(ctx, legacy, claim); err != nil {
+		t.Fatal(err)
+	}
+	checkRouteLedgerDestinations(t, routeLedgerSnapshotForTest(t, f.traffic, legacy))
+	f.enable(t)
+	f.apply(t, 0, "install-a", 0)
+	f.publish(t, f.poolCommand(t, "initial-a", 1, 0))
 }
 
 func lockRolloutTable(t *testing.T, ctx context.Context, admin *pgxpool.Pool, table string) (pgx.Tx, int32) {
@@ -395,10 +449,14 @@ func newRolloutSlotsFixture(t *testing.T, admin *pgxpool.Pool, config *pgxpool.C
 		t.Fatal(err)
 	}
 	activateRouteLedgerForTest(t, f.traffic, scope, f.fence)
-	if err := f.owner.EnableRolloutSlots(ctx, f.fence); err != nil {
+	return f
+}
+
+func (f *rolloutSlotsFixture) enable(t *testing.T) {
+	t.Helper()
+	if err := f.owner.EnableRolloutSlots(t.Context(), f.fence); err != nil {
 		t.Fatal(err)
 	}
-	return f
 }
 
 type testSlotSettlement func(context.Context, Scope, SlotEdit) (SlotEditResult, error)

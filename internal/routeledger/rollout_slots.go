@@ -42,6 +42,10 @@ const (
 	SlotStopped SlotEditResult = "stopped"
 )
 
+// This database-wide lock serializes rollout enrollment against publication by
+// any route in the same ledger. The pool trigger takes the same shared lock.
+const rolloutEnrollmentLock int64 = 20261205170001
+
 // SlotSettlementAuthority reads the authoritative terminal outcome for the
 // exact Deployment command and proves that it can no longer perform a write.
 // When the command was never issued, a stopped result requires both an
@@ -52,7 +56,7 @@ type SlotSettlementAuthority interface {
 	ConfirmSlotSettlement(context.Context, Scope, SlotEdit) (SlotEditResult, error)
 }
 
-type rolloutSlot struct {
+type SlotProgress struct {
 	DeploymentSlot
 	Epoch     int64
 	Edit      *SlotEdit
@@ -80,6 +84,9 @@ func (o *FenceOwner) EnableRolloutSlots(ctx context.Context, fence Fence) error 
 		if state.EdgeVersion != 1 || len(state.pool) != 0 || state.RemovedAtRevision != 0 {
 			return struct{}{}, ErrConflict
 		}
+		if _, err := tx.Exec(ctx, `SELECT pg_catalog.pg_advisory_xact_lock($1)`, rolloutEnrollmentLock); err != nil {
+			return struct{}{}, err
+		}
 		const hasHistory = `SELECT EXISTS (SELECT FROM ONLY iori_route.commands WHERE scope_key = $1)
 			OR EXISTS (SELECT FROM ONLY iori_route.requests WHERE scope_key = $1)`
 		var history bool
@@ -87,6 +94,20 @@ func (o *FenceOwner) EnableRolloutSlots(ctx context.Context, fence Fence) error 
 			return struct{}{}, err
 		}
 		if history {
+			return struct{}{}, ErrConflict
+		}
+		const hasLegacyTraffic = `SELECT EXISTS (
+			SELECT FROM ONLY iori_route.routes AS route WHERE route.pool <> '[]'::jsonb
+				AND NOT EXISTS (SELECT FROM ONLY iori_route.rollout_slots AS slot WHERE slot.scope_key = route.scope_key)
+		) OR EXISTS (
+			SELECT FROM ONLY iori_route.requests AS request WHERE NOT request.completed
+				AND NOT EXISTS (SELECT FROM ONLY iori_route.rollout_slots AS slot WHERE slot.scope_key = request.scope_key)
+		)`
+		var legacyTraffic bool
+		if err := tx.QueryRow(ctx, hasLegacyTraffic).Scan(&legacyTraffic); err != nil {
+			return struct{}{}, err
+		}
+		if legacyTraffic {
 			return struct{}{}, ErrConflict
 		}
 		const register = `INSERT INTO iori_route.rollout_slots
@@ -160,16 +181,16 @@ func (o *FenceOwner) SettleSlotEdit(ctx context.Context, currentFence Fence, edi
 	if !edit.valid() {
 		return ErrInvalid
 	}
-	check := func(tx pgx.Tx, key routeKey, state routeState, inventory []store.FenceTarget) (rolloutSlot, error) {
+	check := func(tx pgx.Tx, key routeKey, state routeState, inventory []store.FenceTarget) (SlotProgress, error) {
 		if !state.Open || !o.hasRolloutInventory(inventory) {
-			return rolloutSlot{}, ErrStale
+			return SlotProgress{}, ErrStale
 		}
 		slot, err := o.currentRolloutSlot(ctx, tx, key, edit.Slot.TargetID)
 		if err != nil {
-			return rolloutSlot{}, err
+			return SlotProgress{}, err
 		}
 		if slot.Edit == nil || *slot.Edit != edit {
-			return rolloutSlot{}, ErrStale
+			return SlotProgress{}, ErrStale
 		}
 		return slot, nil
 	}
@@ -201,6 +222,20 @@ func (o *FenceOwner) SettleSlotEdit(ctx context.Context, currentFence Fence, edi
 		return struct{}{}, nil
 	})
 	return err
+}
+
+// ReadSlotProgress gives the currently authorized controller the exact slot
+// head, including a predecessor's pending or settled edit after handoff.
+func (o *FenceOwner) ReadSlotProgress(ctx context.Context, fence Fence, targetID string) (SlotProgress, error) {
+	if !idPattern.MatchString(targetID) {
+		return SlotProgress{}, ErrInvalid
+	}
+	return withCurrentFence(ctx, o, fence, true, func(tx pgx.Tx, key routeKey, _ routeState, inventory []store.FenceTarget) (SlotProgress, error) {
+		if !o.hasRolloutInventory(inventory) {
+			return SlotProgress{}, ErrStale
+		}
+		return o.currentRolloutSlot(ctx, tx, key, targetID)
+	})
 }
 
 // ReadAppliedSlot supplies the workload sampler with a confirmed edit epoch.
@@ -256,28 +291,28 @@ func (o *FenceOwner) hasRolloutInventory(inventory []store.FenceTarget) bool {
 		slices.Contains(inventory, store.FenceTarget{Kind: "workloads", TargetID: o.config.RolloutSlots[1].TargetID})
 }
 
-func (o *FenceOwner) matchesRollout(slots []rolloutSlot) bool {
+func (o *FenceOwner) matchesRollout(slots []SlotProgress) bool {
 	return len(slots) == 2 && len(o.config.RolloutSlots) == len(slots) &&
 		slots[0].DeploymentSlot == o.config.RolloutSlots[0] && slots[1].DeploymentSlot == o.config.RolloutSlots[1]
 }
 
-func (o *FenceOwner) currentRolloutSlot(ctx context.Context, tx pgx.Tx, key routeKey, targetID string) (rolloutSlot, error) {
+func (o *FenceOwner) currentRolloutSlot(ctx context.Context, tx pgx.Tx, key routeKey, targetID string) (SlotProgress, error) {
 	slots, err := readRolloutSlots(ctx, tx, key)
 	if err != nil {
-		return rolloutSlot{}, err
+		return SlotProgress{}, err
 	}
 	if !o.matchesRollout(slots) {
-		return rolloutSlot{}, ErrConflict
+		return SlotProgress{}, ErrConflict
 	}
 	for _, slot := range slots {
 		if slot.TargetID == targetID {
 			return slot, nil
 		}
 	}
-	return rolloutSlot{}, ErrInvalid
+	return SlotProgress{}, ErrInvalid
 }
 
-func readRolloutSlots(ctx context.Context, tx pgx.Tx, key routeKey) ([]rolloutSlot, error) {
+func readRolloutSlots(ctx context.Context, tx pgx.Tx, key routeKey) ([]SlotProgress, error) {
 	const query = `SELECT target_id, cluster_id, namespace_uid, deployment_uid, epoch, edit, COALESCE(result, ''), settled_at
 		FROM ONLY iori_route.rollout_slots WHERE scope_key = $1 ORDER BY target_id LIMIT 3`
 	rows, err := tx.Query(ctx, query, key.id)
@@ -285,9 +320,9 @@ func readRolloutSlots(ctx context.Context, tx pgx.Tx, key routeKey) ([]rolloutSl
 		return nil, err
 	}
 	defer rows.Close()
-	var slots []rolloutSlot
+	var slots []SlotProgress
 	for rows.Next() {
-		var slot rolloutSlot
+		var slot SlotProgress
 		if err := rows.Scan(&slot.TargetID, &slot.ClusterID, &slot.NamespaceUID, &slot.DeploymentUID,
 			&slot.Epoch, &slot.Edit, &slot.Result, &slot.SettledAt); err != nil {
 			return nil, err
@@ -335,9 +370,22 @@ func checkRolloutPublication(ctx context.Context, tx pgx.Tx, key routeKey, comma
 	if command == withdrawRoute {
 		return nil
 	}
-	slots, err := readRolloutSlots(ctx, tx, key)
-	if err != nil || len(slots) == 0 {
+	if _, err := tx.Exec(ctx, `SELECT pg_catalog.pg_advisory_xact_lock_shared($1)`, rolloutEnrollmentLock); err != nil {
 		return err
+	}
+	slots, err := readRolloutSlots(ctx, tx, key)
+	if err != nil {
+		return err
+	}
+	if len(slots) == 0 {
+		var registered bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM ONLY iori_route.rollout_slots)`).Scan(&registered); err != nil {
+			return err
+		}
+		if registered && len(change.Pool) != 0 {
+			return ErrConflict
+		}
+		return nil
 	}
 	if evidence == nil || evidence.WorkloadUID == "" || evidence.SlotEpoch < 1 ||
 		evidence.ValidFrom.IsZero() || evidence.ValidFrom.After(evidence.ObservedAt) {

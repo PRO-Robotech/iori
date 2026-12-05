@@ -103,6 +103,15 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 		if err != nil {
 			return 0, err
 		}
+		if len(o.config.RolloutSlots) != 0 {
+			slots, err := readRolloutSlots(ctx, tx, key)
+			if err != nil {
+				return 0, err
+			}
+			if !o.matchesRollout(slots) {
+				return 0, ErrConflict
+			}
+		}
 		receipt, err := readPoolReceipt(ctx, tx, key, command.CommandID)
 		if err != nil {
 			return 0, err
