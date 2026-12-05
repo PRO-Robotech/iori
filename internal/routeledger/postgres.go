@@ -174,10 +174,14 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 					AND pg_catalog.pg_get_constraintdef(uniqueness.oid) = 'UNIQUE (target_key)'
 				))
 				AND (relation.relname <> 'rollout_slots' OR (
-					(SELECT count(DISTINCT pg_catalog.pg_get_constraintdef(uniqueness.oid)) = 3 FROM pg_catalog.pg_constraint AS uniqueness
+					(SELECT count(DISTINCT binding.columns) = 3 FROM pg_catalog.pg_constraint AS uniqueness
+						CROSS JOIN LATERAL (
+							SELECT pg_catalog.string_agg(col.attname::text, ',' ORDER BY member.position) AS columns
+							FROM pg_catalog.unnest(uniqueness.conkey) WITH ORDINALITY AS member(number, position)
+							JOIN pg_catalog.pg_attribute AS col ON col.attrelid = relation.oid AND col.attnum = member.number
+						) AS binding
 						WHERE uniqueness.conrelid = relation.oid AND uniqueness.contype = 'u' AND NOT uniqueness.condeferrable AND uniqueness.convalidated
-						AND pg_catalog.pg_get_constraintdef(uniqueness.oid) IN ('UNIQUE (scope_key, position)',
-							'UNIQUE (cluster_id, namespace_uid, deployment_uid)', 'UNIQUE (scope_key, deployment_uid)'))
+						AND binding.columns IN ('scope_key,position', 'cluster_id,namespace_uid,deployment_uid', 'scope_key,deployment_uid'))
 					AND EXISTS (SELECT FROM pg_catalog.pg_constraint AS link
 						WHERE link.conrelid = relation.oid AND link.contype = 'f' AND link.convalidated AND NOT link.condeferrable
 						AND link.confrelid = pg_catalog.to_regclass('iori_route.routes')
