@@ -34,7 +34,7 @@ func TestLoadProfileAuthoritiesPinsDedicatedPlanReader(t *testing.T) {
 		TargetID: "target-1", ClusterID: "cluster-1",
 		PlanOwner:  ReadOwner{Origin: "https://plans.test", PeerURI: "spiffe://fixture.test/profile/owner", TLS: MTLS{CertificateFile: cert, KeyFile: key, CAFile: ca}},
 		Kubernetes: workloadKubernetesReader{Origin: "https://kubernetes.test", CAFile: ca, ReadTokenFile: kubeRead},
-		Vault: workloadVaultReader{Origin: "https://vault.test", KubernetesMount: "kubernetes-cluster1", KVMounts: []string{"iori", "db"},
+		Vault: workloadVaultReader{Origin: "https://vault.test", KubernetesMount: "kubernetes-cluster1", KVMounts: []string{"iori", "db"}, IoriKVMount: "iori",
 			CAFile: ca, ReadTokenFile: vaultRead, MaxTokenTTL: Duration(5 * time.Minute)},
 	}
 	config := workloadReadbackConfiguration{InstallationID: "installation", Reader: workloadReadbackListener{CallerURI: status},
@@ -58,6 +58,7 @@ func TestLoadProfileAuthoritiesPinsDedicatedPlanReader(t *testing.T) {
 			c.ProfileAuthorities[0].PlanOwner.TLS.CertificateFile, c.ProfileAuthorities[0].PlanOwner.TLS.KeyFile = writeProfilePlanIdentity(t, "https://fixture.test/profile/plan-read")
 		}},
 		{name: "no Vault token lifetime bound", edit: func(c *workloadReadbackConfiguration) { c.ProfileAuthorities[0].Vault.MaxTokenTTL = 0 }},
+		{name: "Iori mount outside allowed list", edit: func(c *workloadReadbackConfiguration) { c.ProfileAuthorities[0].Vault.IoriKVMount = "other" }},
 		{name: "duplicate target", edit: func(c *workloadReadbackConfiguration) {
 			c.ProfileAuthorities = append(c.ProfileAuthorities, entry)
 		}},
@@ -87,18 +88,18 @@ func TestWorkloadPlanPathsBindVaultLocationsToExactLogicalVersion(t *testing.T) 
 			{Kind: "database", ID: "provider", Version: "v1", Slot: "DATABASE_URL"}},
 		Render: []effectreadback.WorkloadRenderBinding{{Slot: "DATABASE_URL", VaultDataPath: database}, {Slot: "SETTINGS", VaultDataPath: canonical}},
 	}
-	mounts := []string{"iori", "db"}
-	if paths, ok := workloadPlanPaths(plan, mounts); !ok || !slices.Equal(paths, []string{database, canonical}) {
+	if paths, ok := workloadPlanPaths(plan, "iori"); !ok || !slices.Equal(paths, []string{database, canonical}) {
 		t.Fatalf("exact native paths: %v %v", paths, ok)
 	}
 	for _, path := range []string{
 		"iori/data/other-account/project-1/ien-00000000000000001/config/icf-00000000000000001/2",
 		"iori/data/account-1/project-1/ien-00000000000000002/config/icf-00000000000000001/2",
 		"iori/data/account-1/project-1/ien-00000000000000001/config/icf-00000000000000001/3",
+		"db/data/account-1/project-1/ien-00000000000000001/config/icf-00000000000000001/2",
 		"other/data/account-1/project-1/ien-00000000000000001/config/icf-00000000000000001/2",
 	} {
 		plan.Render[1].VaultDataPath = path
-		if paths, ok := workloadPlanPaths(plan, mounts); ok || paths != nil {
+		if paths, ok := workloadPlanPaths(plan, "iori"); ok || paths != nil {
 			t.Fatalf("foreign KV path accepted: %s", path)
 		}
 	}

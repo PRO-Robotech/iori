@@ -39,6 +39,7 @@ type workloadVaultReader struct {
 	Namespace       string   `json:"namespace"`
 	KubernetesMount string   `json:"kubernetesMount"`
 	KVMounts        []string `json:"kvMounts"`
+	IoriKVMount     string   `json:"ioriKvMount"`
 	CAFile          string   `json:"caFile"`
 	ReadTokenFile   string   `json:"readTokenFile"`
 	MaxTokenTTL     Duration `json:"maxTokenTtl"`
@@ -69,6 +70,9 @@ func (cfg workloadReadbackConfiguration) loadProfileAuthorities(budget time.Dura
 }
 
 func (entry workloadProfileAuthority) load(installation, statusPeer, publisherPeer string, budget time.Duration) (effectreadback.WorkloadProfileReader, func(), error) {
+	if entry.Vault.IoriKVMount == "" || !slices.Contains(entry.Vault.KVMounts, entry.Vault.IoriKVMount) {
+		return nil, nil, errors.New("workload profile requires an explicit Iori KV mount in kvMounts")
+	}
 	planTLS, err := entry.PlanOwner.TLS.Load()
 	if err != nil {
 		return nil, nil, errors.New("cannot load workload profile plan reader TLS")
@@ -129,7 +133,7 @@ func (entry workloadProfileAuthority) load(installation, statusPeer, publisherPe
 		if plan.ClusterID != entry.ClusterID || plan.VaultAuthMount != "auth/"+entry.Vault.KubernetesMount {
 			return false, nil
 		}
-		paths, valid := workloadPlanPaths(plan, entry.Vault.KVMounts)
+		paths, valid := workloadPlanPaths(plan, entry.Vault.IoriKVMount)
 		if !valid {
 			return false, nil
 		}
@@ -167,7 +171,7 @@ func (entry workloadProfileAuthority) load(installation, statusPeer, publisherPe
 	return reader, vault.Close, nil
 }
 
-func workloadPlanPaths(plan *effectreadback.WorkloadPlan, mounts []string) ([]string, bool) {
+func workloadPlanPaths(plan *effectreadback.WorkloadPlan, ioriMount string) ([]string, bool) {
 	address := plan.Scope.Address
 	bindings := make(map[string]statusevidence.Binding, len(plan.Bindings))
 	for _, binding := range plan.Bindings {
@@ -188,7 +192,7 @@ func workloadPlanPaths(plan *effectreadback.WorkloadPlan, mounts []string) ([]st
 			path, err := kv.Path(vaultkv.Target{AccountID: address.AccountID, ProjectID: address.ProjectID,
 				ApplicationID: address.ApplicationID, EnvironmentID: address.EnvironmentID,
 				Kind: vaultkv.Kind(binding.Kind), ResourceID: binding.ID, Version: version})
-			if err != nil || !slices.ContainsFunc(mounts, func(mount string) bool { return render.VaultDataPath == mount+"/data/"+path }) {
+			if err != nil || render.VaultDataPath != ioriMount+"/data/"+path {
 				return nil, false
 			}
 		}
