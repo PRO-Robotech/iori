@@ -199,6 +199,7 @@ func TestHTTPSReadinessJoinsAllActiveBackends(t *testing.T) {
 		ready                                bool
 	}{
 		{name: "every backend independently verified", workloads: []Instance{second, first}, routeState: "current", ready: true},
+		{name: "verified spare without traffic is allowed", workloads: []Instance{second, spare, first}, routeState: "current", ready: true},
 		{name: "only the probed backend verified", workloads: []Instance{first}, routeState: "current", diagnostic: "ROUTE_UNVERIFIED"},
 		{name: "only an unrelated workload verified", workloads: []Instance{spare}, routeState: "current", diagnostic: "ROUTE_UNVERIFIED"},
 		{name: "workload evidence absent", routeState: "current", diagnostic: "ROUTE_UNVERIFIED"},
