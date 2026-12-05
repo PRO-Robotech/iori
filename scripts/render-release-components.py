@@ -16,6 +16,7 @@ DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 DNS_SUBDOMAIN = rf"{DNS_LABEL}(?:\.{DNS_LABEL})*"
 REPOSITORY_PATH = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
 PLATFORM = {"os": "linux", "architecture": "amd64"}
+LAUNCH_ADMISSION = "iori-launch-admission"
 V5_IMAGES = {
     "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
 }
@@ -28,9 +29,10 @@ RENDERABLE_IMAGES = {
     6: V5_IMAGES,
     7: V5_IMAGES,
     8: V5_IMAGES,
+    9: V5_IMAGES | {LAUNCH_ADMISSION},
 }
 V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
-NATIVE_COMPONENTS = {6: {"iori", "iori-admin"}, 7: V7_NATIVE_COMPONENTS, 8: V7_NATIVE_COMPONENTS}
+NATIVE_COMPONENTS = {6: {"iori", "iori-admin"}, 7: V7_NATIVE_COMPONENTS, 8: V7_NATIVE_COMPONENTS, 9: V7_NATIVE_COMPONENTS}
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"
 MIGRATION_MOUNT = "/var/run/iori/migrate"
@@ -38,6 +40,7 @@ REGISTRY_OWNER_MOUNT = "/var/run/iori/registry-owner"
 WAL_OWNER_MOUNT = "/var/run/iori/wal-owner"
 VAULT_ROLE_OWNER_MOUNT = "/var/run/iori/vault-role-owner"
 WORKLOAD_READBACK_MOUNT = "/var/run/iori/workload-readback"
+LAUNCH_ADMISSION_MOUNT = "/var/run/iori/launch-admission"
 
 
 def checked_name(value, pattern, maximum, description):
@@ -112,7 +115,7 @@ def release_image(path, component):
     components = release["components"]
     executables = NATIVE_COMPONENTS.get(version, {"iori"})
     expected = executables | images
-    if version == 8:
+    if version >= 8:
         expected.add("iori-launch-init")
     if not isinstance(components, dict) or set(components) != expected:
         raise ValueError("unexpected release components")
@@ -166,7 +169,7 @@ def pod_spec(args, component, digest, mount, command_args, secret_keys=()):
     return pod
 
 
-def https_service(args, revision, digest, *, ports=(("https", 8443, 443),)):
+def https_service(args, revision, digest, *, ports=(("https", 8443, 443),), replicas=1, rolling_update=False):
     labels = {"app.kubernetes.io/name": args.component, "app.kubernetes.io/instance": args.name}
     metadata = {"name": args.name, "namespace": args.namespace, "labels": labels}
     # The configuration can refer to additional files within the Secret.
@@ -179,13 +182,16 @@ def https_service(args, revision, digest, *, ports=(("https", 8443, 443),)):
         "readinessProbe": {"tcpSocket": {"port": primary_port}, "periodSeconds": 5},
         "livenessProbe": {"tcpSocket": {"port": primary_port}, "periodSeconds": 10},
     })
+    strategy = {"type": "Recreate"}
+    if rolling_update:
+        strategy = {"type": "RollingUpdate", "rollingUpdate": {"maxUnavailable": 0, "maxSurge": 1}}
     deployment = {
         "apiVersion": "apps/v1",
         "kind": "Deployment",
         "metadata": metadata,
         "spec": {
-            "replicas": 1,
-            "strategy": {"type": "Recreate"},
+            "replicas": replicas,
+            "strategy": strategy,
             "selector": {"matchLabels": labels},
             "template": {
                 "metadata": {"labels": {**labels, "app.kubernetes.io/version": revision}},
@@ -210,15 +216,14 @@ def workload_readback(args, revision, digest):
     return https_service(args, revision, digest, ports=(("reader", 8443, 8443), ("publisher", 9443, 9443)))
 
 
+def launch_admission(args, revision, digest):
+    return https_service(args, revision, digest, replicas=2, rolling_update=True)
+
+
 def wal_owner(args, revision, digest):
-    resources = https_service(args, revision, digest)
+    resources = https_service(args, revision, digest, replicas=args.replicas, rolling_update=True)
     deployment = resources["items"][0]
     spec = deployment["spec"]
-    spec["replicas"] = args.replicas
-    spec["strategy"] = {
-        "type": "RollingUpdate",
-        "rollingUpdate": {"maxUnavailable": 0, "maxSurge": 1},
-    }
     if args.replicas > 1:
         spec["template"]["spec"]["topologySpreadConstraints"] = [{
             "maxSkew": 1,
@@ -288,6 +293,9 @@ def main():
     workload_parser.add_argument("--name", type=lambda value: service_name(value, 63 - len("-publisher")),
                                  default="iori-workload-readback", help="reader Service and Deployment name, up to 53 characters")
     workload_parser.set_defaults(service_type="ClusterIP", mount=WORKLOAD_READBACK_MOUNT, config_file="config.json")
+    admission_parser = subparsers.add_parser("launch-admission", help="render the private launcher admission Deployment and Service")
+    admission_parser.add_argument("--name", type=service_name, default=LAUNCH_ADMISSION)
+    admission_parser.set_defaults(service_type="ClusterIP", mount=LAUNCH_ADMISSION_MOUNT, config_file="launch-admission.json")
     migrate_parser = subparsers.add_parser("migrate", help="render the database migration Job")
     migrate_parser.add_argument("--attempt", type=attempt_name, help="name a separate Job for this migration attempt")
     for subparser, component, render in (
@@ -296,6 +304,7 @@ def main():
         (wal_parser, "iori-wal-owner", wal_owner),
         (vault_parser, "iori-vault-role-owner", https_service),
         (workload_parser, "iori-workload-readback", workload_readback),
+        (admission_parser, LAUNCH_ADMISSION, launch_admission),
         (migrate_parser, "iori-migrate", migrate),
     ):
         subparser.add_argument("--release", type=Path, required=True)

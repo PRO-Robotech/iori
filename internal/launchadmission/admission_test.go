@@ -1,0 +1,337 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package launchadmission
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+const (
+	testNamespace = "acc0123456789abcdefg"
+	testCarrier   = "registry.example.com/iori/launch-init@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	testApp       = "registry.example.com/iori/app@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	testAgent     = "docker.io/hashicorp/vault@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+)
+
+func TestNormalizeAdmission(t *testing.T) {
+	h := newHandler(t)
+	before := podFixture(false, false)
+	pre := call(t, h, "/mutate?timeout=5s", testRequest(before))
+	if !pre.Allowed || len(pre.Patch) != 0 {
+		t.Fatalf("before injection: %+v", pre)
+	}
+	if out := call(t, h, "/validate", testRequest(before)); out.Allowed {
+		t.Fatal("validator accepted a Pod without injection")
+	}
+
+	injected := podFixture(true, false)
+	req := testRequest(injected)
+	if out := call(t, h, "/validate", req); out.Allowed {
+		t.Fatal("validator accepted a Pod before normalization")
+	}
+	got := call(t, h, "/mutate?timeout=5s", req)
+	want := `[{"op":"remove","path":"/spec/initContainers/1/volumeMounts/1"},{"op":"add","path":"/spec/containers/0/volumeMounts/2/readOnly","value":true}]`
+	if !got.Allowed || got.PatchType != "JSONPatch" || string(got.Patch) != want {
+		t.Fatalf("mutation = %+v, patch %s", got, got.Patch)
+	}
+
+	app := &injected.Spec.Containers[0]
+	app.Mounts[2].ReadOnly = boolValue(false)
+	req = testRequest(injected)
+	got = call(t, h, "/mutate", req)
+	want = strings.Replace(want, `"op":"add"`, `"op":"replace"`, 1)
+	if !got.Allowed || string(got.Patch) != want {
+		t.Fatalf("explicit readOnly=false patch = %s, status = %+v", got.Patch, got.Status)
+	}
+	for _, tls := range []bool{false, true} {
+		final := podFixture(true, tls)
+		normalized(&final)
+		for _, route := range []string{"/mutate", "/validate?timeout=5s"} {
+			if out := call(t, h, route, testRequest(final)); !out.Allowed || len(out.Patch) != 0 {
+				t.Fatalf("%s tls=%t: %+v", route, tls, out.Status)
+			}
+		}
+	}
+}
+
+func TestRejectUnsafeAdmission(t *testing.T) {
+	h := newHandler(t)
+	for name, change := range map[string]func(*pod){
+		"wrong carrier image": func(p *pod) { p.Spec.InitContainers[1].Image = testApp },
+		"carrier command":     func(p *pod) { p.Spec.InitContainers[1].Command = []string{"/bin/sh"} },
+		"carrier privileged":  func(p *pod) { p.Spec.InitContainers[1].SecurityContext.Privileged = true },
+		"carrier env": func(p *pod) {
+			p.Spec.InitContainers[1].Environment = []json.RawMessage{json.RawMessage(`{"name":"PRIVATE_VALUE"}`)}
+		},
+		"carrier out read-only": func(p *pod) { p.Spec.InitContainers[1].Mounts[0].ReadOnly = boolValue(true) },
+		"carrier out subpath":   func(p *pod) { p.Spec.InitContainers[1].Mounts[0].SubPath = "relative" },
+		"carrier aliases output": func(p *pod) {
+			p.Spec.InitContainers[1].Mounts = append(p.Spec.InitContainers[1].Mounts, volumeMount{Name: launcherVolume, Path: "/alternate"})
+		},
+		"carrier mounts unrelated": func(p *pod) {
+			p.Spec.InitContainers[1].Mounts = append(p.Spec.InitContainers[1].Mounts, volumeMount{Name: "settings", Path: "/other"})
+		},
+		"app mounts token": func(p *pod) {
+			p.Spec.Containers[0].Mounts = append(p.Spec.Containers[0].Mounts, volumeMount{Name: authVolume, Path: "/alternate"})
+		},
+		"app mounts Vault token home": func(p *pod) {
+			p.Spec.Containers[0].Mounts = append(p.Spec.Containers[0].Mounts, volumeMount{Name: homeVolume, Path: "/alternate"})
+		},
+		"app aliases Vault render": func(p *pod) {
+			p.Spec.Containers[0].Mounts = append(p.Spec.Containers[0].Mounts, volumeMount{Name: secretsVolume, Path: "/alternate"})
+		},
+		"app aliases protected parent": func(p *pod) {
+			p.Spec.Containers[0].Mounts[1].Path = "/opt"
+		},
+		"app patches arbitrary mount": func(p *pod) {
+			p.Spec.Containers[0].Mounts[2].Name = "settings"
+		},
+		"app substitutes arguments": func(p *pod) { p.Spec.Containers[0].Args = []string{"--install"} },
+		"Agent writes application launcher": func(p *pod) {
+			p.Spec.InitContainers[0].Mounts = append(p.Spec.InitContainers[0].Mounts, volumeMount{Name: launcherVolume, Path: carrierPath})
+		},
+		"Agent token missing":    func(p *pod) { p.Spec.InitContainers[0].Mounts = p.Spec.InitContainers[0].Mounts[1:] },
+		"Agent output read-only": func(p *pod) { p.Spec.InitContainers[0].Mounts[1].ReadOnly = boolValue(true) },
+		"Agent writes JWT":       func(p *pod) { p.Spec.InitContainers[0].Mounts[0].ReadOnly = boolValue(false) },
+		"Agent command override": func(p *pod) { p.Spec.InitContainers[0].Args = []string{"PRIVATE_VALUE"} },
+		"Agent token injection":  func(p *pod) { p.Metadata.Annotations[vaultPrefix+"agent-inject-token"] = "true" },
+		"Agent render command":   func(p *pod) { p.Metadata.Annotations[vaultPrefix+"agent-inject-command-value"] = "PRIVATE_VALUE" },
+		"Agent no status":        func(p *pod) { delete(p.Metadata.Annotations, agentStatus) },
+		"shared process":         func(p *pod) { p.Spec.ShareProcess = true },
+		"default token":          func(p *pod) { p.Spec.AutomountToken = nil },
+		"alias JWT projection": func(p *pod) {
+			p.Spec.Volumes = append(p.Spec.Volumes, volume{
+				"name":      json.RawMessage(`"another-token"`),
+				"projected": p.Spec.Volumes[1]["projected"],
+			})
+		},
+		"multisource JWT projection": func(p *pod) {
+			p.Spec.Volumes[1]["projected"] = json.RawMessage(`{"sources":[{"serviceAccountToken":{"path":"token","audience":"profile"}},{"secret":{"name":"system"}}]}`)
+		},
+		"disk Vault render": func(p *pod) { p.Spec.Volumes[3]["emptyDir"] = json.RawMessage(`{}`) },
+		"block alias": func(p *pod) {
+			p.Spec.Containers[0].Devices = []json.RawMessage{json.RawMessage(`{"name":"vault-auth","devicePath":"/dev/elsewhere"}`)}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := podFixture(true, true)
+			normalized(&p)
+			change(&p)
+			for _, route := range []string{"/mutate", "/validate"} {
+				out := call(t, h, route, testRequest(p))
+				if out.Allowed || out.Status == nil || len(out.Patch) != 0 ||
+					strings.Contains(out.Status.Message, "PRIVATE_VALUE") {
+					t.Fatalf("%s = %+v", route, out)
+				}
+			}
+		})
+	}
+
+	before := podFixture(false, false)
+	before.Spec.InitContainers[0].Mounts = append(before.Spec.InitContainers[0].Mounts,
+		volumeMount{Name: authVolume, Path: "/vault/secrets"})
+	if out := call(t, h, "/mutate", testRequest(before)); out.Allowed {
+		t.Fatal("initial mutation admitted a Pod with an unexpected carrier mount")
+	}
+}
+
+func TestAdmissionEnvelope(t *testing.T) {
+	h := newHandler(t)
+	p := podFixture(true, false)
+	normalized(&p)
+	req := testRequest(p)
+	bad := req
+	bad.Namespace = "outside"
+	if out := call(t, h, "/validate", bad); out.Allowed || out.Status.Code != http.StatusForbidden {
+		t.Fatalf("wrong namespace = %+v", out)
+	}
+	bad = req
+	bad.Object = json.RawMessage(`{"apiVersion":"v1","kind":"Secret","metadata":{"namespace":"` + testNamespace + `"}}`)
+	if out := call(t, h, "/validate", bad); out.Allowed || out.Status.Code != http.StatusBadRequest {
+		t.Fatalf("invalid object = %+v", out)
+	}
+
+	update := req
+	update.Operation = "UPDATE"
+	update.OldObject = req.Object
+	if out := call(t, h, "/validate", update); !out.Allowed {
+		t.Fatalf("validate UPDATE = %+v", out.Status)
+	}
+	if out := call(t, h, "/mutate", update); out.Allowed || out.Status.Code != http.StatusBadRequest {
+		t.Fatalf("mutate UPDATE = %+v", out)
+	}
+	delete(p.Metadata.Annotations, agentStatus)
+	update.Object = testRequest(p).Object
+	if out := call(t, h, "/validate", update); out.Allowed {
+		t.Fatalf("validate UPDATE dropping injection = %+v", out)
+	}
+	p.Metadata.Annotations[agentStatus] = "injected"
+	p.Spec.Ephemeral = []json.RawMessage{json.RawMessage(`{"name":"debug"}`)}
+	update.SubResource = "ephemeralcontainers"
+	update.RequestSub = "ephemeralcontainers"
+	update.Object = testRequest(p).Object
+	if out := call(t, h, "/validate", update); out.Allowed {
+		t.Fatalf("validate UPDATE ephemeralcontainers = %+v", out)
+	}
+
+	for _, c := range []struct {
+		name   string
+		method string
+		route  string
+		media  string
+		body   string
+		want   int
+	}{
+		{"malformed JSON", "POST", "/validate", "application/json", `{"PRIVATE_VALUE":`, http.StatusBadRequest},
+		{"wrong version", "POST", "/validate", "application/json", `{"apiVersion":"admission.k8s.io/v1beta1","kind":"AdmissionReview","request":{"uid":"1"}}`, http.StatusBadRequest},
+		{"missing UID", "POST", "/validate", "application/json", `{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{}}`, http.StatusBadRequest},
+		{"oversized body", "POST", "/mutate", "application/json", strings.Repeat("x", maxReviewSize+1), http.StatusRequestEntityTooLarge},
+		{"wrong method", "GET", "/mutate", "", "", http.StatusMethodNotAllowed},
+		{"wrong content type", "POST", "/mutate", "text/plain", "", http.StatusUnsupportedMediaType},
+		{"unknown endpoint", "POST", "/else", "application/json", "", http.StatusNotFound},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := httptest.NewRequest(c.method, c.route, strings.NewReader(c.body))
+			r.Header.Set("Content-Type", c.media)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != c.want || strings.Contains(w.Body.String(), "PRIVATE_VALUE") {
+				t.Fatalf("response: %d %s", w.Code, w.Body)
+			}
+		})
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r := httptest.NewRequestWithContext(ctx, "POST", "/validate", strings.NewReader("{}"))
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusRequestTimeout {
+		t.Fatalf("canceled request code = %d", w.Code)
+	}
+}
+
+func newHandler(t *testing.T) http.Handler {
+	t.Helper()
+	h, err := New(Config{Namespaces: []string{testNamespace}, CarrierImage: testCarrier})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func call(t *testing.T, h http.Handler, route string, req request) response {
+	t.Helper()
+	body, err := json.Marshal(review{Kind: "AdmissionReview", APIVersion: reviewVersion, Request: &req})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("POST", route, bytes.NewReader(body))
+	r.Header.Set("Content-Type", "application/json; charset=utf-8")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	var out review
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &out) != nil ||
+		out.Response == nil || out.Kind != "AdmissionReview" || out.APIVersion != reviewVersion ||
+		out.Request != nil || out.Response.UID != req.UID {
+		t.Fatalf("invalid response: %d %s", w.Code, w.Body)
+	}
+	return *out.Response
+}
+
+func testRequest(p pod) request {
+	body, err := json.Marshal(p)
+	if err != nil {
+		panic(err)
+	}
+	return request{
+		UID: "synthetic-request", Operation: "CREATE", Namespace: testNamespace,
+		Resource: groupVersionResource{Version: "v1", Resource: "pods"},
+		Kind:     groupVersionKind{Version: "v1", Kind: "Pod"},
+		Object:   body,
+	}
+}
+
+func podFixture(injected, tls bool) pod {
+	var p pod
+	if err := json.Unmarshal([]byte(`{
+		"apiVersion":"v1","kind":"Pod",
+		"metadata":{"namespace":"`+testNamespace+`","annotations":{
+			"vault.hashicorp.com/agent-inject": "true",
+			"vault.hashicorp.com/agent-pre-populate-only": "true",
+			"vault.hashicorp.com/agent-inject-token":"false",
+			"vault.hashicorp.com/agent-inject-containers":"app",
+			"vault.hashicorp.com/agent-service-account-token-volume-name":"vault-auth"
+		}},
+		"spec":{
+			"serviceAccountName":"iap-0123456789abcdefg",
+			"automountServiceAccountToken":false,
+			"securityContext":{"seccompProfile":{"type":"RuntimeDefault"}},
+			"volumes":[
+				{"name":"launcher-bin","emptyDir":{}},
+				{"name":"vault-auth","projected":{"defaultMode":420,"sources":[{"serviceAccountToken":{"path":"token","audience":"urn:iori:vault:profile:fixture","expirationSeconds":600}}]}},
+				{"name":"settings","configMap":{"name":"settings"}}
+			],
+			"containers":[{
+				"name":"app","image":"`+testApp+`",
+				"command":["/opt/iori-launch-bin/iori-launch"],
+				"args":["--value-file","DATABASE_URL=/vault/secrets/db-url.json","--","/app/catalog","--serve"],
+				"volumeMounts":[{"name":"launcher-bin","mountPath":"/opt/iori-launch-bin","readOnly":true},{"name":"settings","mountPath":"/app/settings","readOnly":true}]
+			}],
+			"initContainers":[{
+				"name":"iori-launch-init","image":"`+testCarrier+`",
+				"securityContext":{"runAsUser":10001,"runAsGroup":10001,"runAsNonRoot":true,"readOnlyRootFilesystem":true,"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}},
+				"volumeMounts":[{"name":"launcher-bin","mountPath":"/out"}]
+			}]
+		}
+	}`), &p); err != nil {
+		panic(err)
+	}
+	if !injected {
+		return p
+	}
+
+	p.Metadata.Annotations[agentStatus] = "injected"
+	p.Spec.Volumes = append(p.Spec.Volumes,
+		volume{"name": json.RawMessage(`"vault-secrets"`), "emptyDir": json.RawMessage(`{"medium":"Memory"}`)},
+		volume{"name": json.RawMessage(`"home-init"`), "emptyDir": json.RawMessage(`{"medium":"Memory"}`)},
+	)
+	m := volumeMount{Name: secretsVolume, Path: secretsPath}
+	carrier := p.Spec.InitContainers[0]
+	carrier.Mounts = append(carrier.Mounts, m)
+	p.Spec.Containers[0].Mounts = append(p.Spec.Containers[0].Mounts, m)
+	agent := container{
+		Name: agentName, Image: testAgent,
+		Command: []string{"/bin/sh", "-ec"}, Args: []string{agentCommandArg}, SecurityContext: carrier.SecurityContext,
+		Mounts: []volumeMount{
+			{Name: authVolume, Path: authPath, ReadOnly: boolValue(true)},
+			m,
+			{Name: homeVolume, Path: homePath},
+		},
+	}
+	if tls {
+		p.Metadata.Annotations[vaultPrefix+"tls-secret"] = "vault-ca"
+		p.Spec.Volumes = append(p.Spec.Volumes, volume{
+			"name":   json.RawMessage(`"vault-tls-secrets"`),
+			"secret": json.RawMessage(`{"secretName":"vault-ca"}`),
+		})
+		agent.Mounts = append(agent.Mounts, volumeMount{Name: tlsVolume, Path: tlsPath, ReadOnly: boolValue(true)})
+	}
+	p.Spec.InitContainers = []container{agent, carrier}
+	return p
+}
+
+func normalized(p *pod) {
+	p.Spec.InitContainers[1].Mounts = p.Spec.InitContainers[1].Mounts[:1]
+	p.Spec.Containers[0].Mounts[2].ReadOnly = boolValue(true)
+}
+
+func boolValue(v bool) *bool { return &v }

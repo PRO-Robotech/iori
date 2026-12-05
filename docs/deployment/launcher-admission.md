@@ -1,0 +1,98 @@
+# Допуск запуска с Vault Injector
+
+Владелец площадки может установить из пакета v9 отдельный `iori-launch-admission`. Kubernetes вызывает его по mTLS. Webhook нормализует монтирования после штатного Vault Agent Injector и проверяет итоговый Pod. Владелец допуска отдельно проверяет происхождение Pod, активное назначение, профиль ревизии, точные digest образов, роль Vault и аудиторию через авторитетные источники D6. [Контракт workload](../product/production/vault-contract.md#план-запуска-процесса)
+
+## Установить сервис
+
+Подготовьте отдельный операторский namespace `IORI_NAMESPACE` и держите его вне списка управляемых namespace приложений. Опубликуйте образ из проверенного пакета. Подготовьте сертификат сервиса с DNS SAN `iori-launch-admission.<namespace>.svc`, закрытый ключ и CA для клиентских сертификатов kube-apiserver. Клиентский сертификат должен содержать единственный URI SAN, указанный в `callerUri`. Используйте выделенную цепочку доверия площадки. [Kubernetes admission и mTLS](https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#authenticate-api-servers)
+
+В `launch-admission.json` перечислите точные namespace по `accountId`. Для `carrierImage` возьмите целевой репозиторий и digest `iori-launch-init` из проверенного `release.json`. Профиль площадки использует имена контейнеров и томов из примера Deployment. [Пример Deployment](../product/production/vault-contract.md#пример-deployment-с-vault-agent-injector)
+
+```json
+{
+  "version": 1,
+  "listen": {
+    "address": "0.0.0.0:8443",
+    "certificateFile": "/var/run/iori/launch-admission/tls.crt",
+    "keyFile": "/var/run/iori/launch-admission/tls.key",
+    "clientCAFile": "/var/run/iori/launch-admission/apiserver-ca.crt"
+  },
+  "callerUri": "spiffe://cluster01.example/kube-apiserver/admission",
+  "namespaces": ["acc0123456789abcdefg"],
+  "carrierImage": "registry.example.com/iori/iori-launch-init@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+}
+```
+
+```bash
+skopeo copy --preserve-digests \
+  "oci:$IORI_BUNDLE/oci/iori-launch-admission:iori-launch-admission" \
+  "docker://$IORI_ADMISSION_REPOSITORY:$IORI_REVISION"
+kubectl -n "$IORI_NAMESPACE" create secret generic iori-launch-admission-material \
+  --from-file=launch-admission.json --from-file=tls.crt \
+  --from-file=tls.key --from-file=apiserver-ca.crt
+python3 scripts/render-release-components.py launch-admission --release "$IORI_BUNDLE/release.json" \
+  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_ADMISSION_REPOSITORY" > launch-admission-k8s.json
+kubectl apply -f launch-admission-k8s.json
+kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-launch-admission --timeout=2m
+```
+
+При ротации сертификатов выпустите новый Secret и передайте его имя в `--secret` при повторном рендере. Новые реплики загружают материалы при старте. Держите обе реплики на доступных узлах и проверьте создание Pod во время замены одной реплики.
+
+## Зарегистрировать webhooks
+
+Настройте на каждом kube-apiserver отдельное клиентское удостоверение для `iori-launch-admission.<namespace>.svc` в kubeconfig обоих admission plugins, `MutatingAdmissionWebhook` и `ValidatingAdmissionWebhook`. Подключите конфигурацию штатным `--admission-control-config-file`. В `IORI_ADMISSION_SERVER_CA` укажите локальный путь к PEM CA серверного сертификата webhook. [Настройка клиентского удостоверения kube-apiserver](https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#authenticate-api-servers)
+
+Следующая команда берёт перечень namespace из защищённого профиля и создаёт две конфигурации webhook. Ограничение по namespace использует встроенную метку имени. Условия подбора выбирают Pod с launcher и объявленной инъекцией, включая предыдущее состояние при обновлении. Подбор при создании выполняется уже в первом проходе, до появления `agent-inject-status`. Имена объектов в примере относятся к одному профилю площадки. [Подбор и повторный вызов Kubernetes](https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#matching-requests-matchconditions)
+
+```bash
+python3 - "$IORI_NAMESPACE" launch-admission.json "$IORI_ADMISSION_SERVER_CA" <<'PY' > launch-admission-webhooks.json
+import base64
+import json
+import sys
+from pathlib import Path
+
+service_namespace, profile_path, ca_path = sys.argv[1:]
+namespaces = json.loads(Path(profile_path).read_text())["namespaces"]
+ca_bundle = base64.b64encode(Path(ca_path).read_bytes()).decode("ascii")
+items = []
+for mode in ("mutate", "validate"):
+    mutating = mode == "mutate"
+    operations = ["CREATE"] if mutating else ["CREATE", "UPDATE"]
+    resources = ["pods"] if mutating else ["pods", "pods/ephemeralcontainers"]
+    profile = (
+        "{obj} != null && has({obj}.spec.initContainers) && "
+        "{obj}.spec.initContainers.exists(c, c.name == 'iori-launch-init') && "
+        "has({obj}.metadata.annotations) && 'vault.hashicorp.com/agent-inject' in {obj}.metadata.annotations && "
+        "{obj}.metadata.annotations['vault.hashicorp.com/agent-inject'] == 'true'"
+    )
+    match = profile.format(obj="object")
+    if not mutating:
+        match = f"({match}) || ({profile.format(obj='oldObject')})"
+    webhook = {
+        "name": f"{mode}.launcher.iori.example",
+        "admissionReviewVersions": ["v1"], "sideEffects": "None",
+        "failurePolicy": "Fail", "matchPolicy": "Exact", "timeoutSeconds": 3,
+        "clientConfig": {
+            "service": {"name": "iori-launch-admission", "namespace": service_namespace, "path": "/" + mode},
+            "caBundle": ca_bundle,
+        },
+        "namespaceSelector": {"matchExpressions": [
+            {"key": "kubernetes.io/metadata.name", "operator": "In", "values": namespaces},
+        ]},
+        "matchConditions": [{"name": "launcher-with-vault", "expression": match}],
+        "rules": [{"apiGroups": [""], "apiVersions": ["v1"], "operations": operations,
+                   "resources": resources, "scope": "Namespaced"}],
+    }
+    if mutating:
+        webhook["reinvocationPolicy"] = "IfNeeded"
+    items.append({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "MutatingWebhookConfiguration" if mutating else "ValidatingWebhookConfiguration",
+        "metadata": {"name": f"iori-launcher-{mode}"}, "webhooks": [webhook],
+    })
+print(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
+PY
+kubectl apply -f launch-admission-webhooks.json
+```
+
+На пробном namespace выполните серверный dry-run, затем создайте Pod через штатного контроллера. В сохранённом Pod и CRI у `iori-launch-init` должен быть единственный том Pod `/out` с разрешённой записью. Приложение монтирует launcher и `/vault/secrets` только для чтения. Vault Agent единственный пишет в `/vault/secrets` и получает проекцию JWT. Отдельно проверьте отклонение лишнего mount, изменённого образа при создании и обновлении, дополнительного контейнера отладки и отказ при недоступности webhook. В рабочем профиле оставьте `failurePolicy: Fail` для обеих точек. [Программа приёмки](../product/production/quality.md#живые-условия-d1d6-и-сквозные-прогоны)

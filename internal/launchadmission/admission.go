@@ -1,0 +1,267 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+// Package launchadmission enforces the volume and launch structure of the
+// external Iori/Vault Pod profile. The installation independently authorizes
+// Pod provenance, placement, generation, revision and Vault identity.
+package launchadmission
+
+import (
+	"context"
+	_ "crypto/sha256" // Register SHA-256 for distribution/reference.
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/distribution/reference"
+)
+
+const (
+	reviewVersion = "admission.k8s.io/v1"
+	maxReviewSize = 3 << 20
+	reviewTimeout = 5 * time.Second
+)
+
+// Config selects the managed namespaces and their exact carrier image reference.
+type Config struct {
+	Namespaces   []string
+	CarrierImage string
+}
+
+type handler struct {
+	namespaces   map[string]struct{}
+	carrierImage string
+}
+
+var namespaceName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// New constructs the external mutating and validating admission endpoints.
+func New(cfg Config) (http.Handler, error) {
+	if !pinnedImage(cfg.CarrierImage) {
+		return nil, errors.New("carrier image must be a canonical sha256-pinned reference")
+	}
+	if len(cfg.Namespaces) == 0 {
+		return nil, errors.New("at least one managed namespace is required")
+	}
+	namespaces := make(map[string]struct{}, len(cfg.Namespaces))
+	for _, namespace := range cfg.Namespaces {
+		if !namespaceName.MatchString(namespace) {
+			return nil, errors.New("invalid managed namespace")
+		}
+		namespaces[namespace] = struct{}{}
+	}
+	return &handler{namespaces: namespaces, carrierImage: cfg.CarrierImage}, nil
+}
+
+func pinnedImage(image string) bool {
+	ref, err := reference.ParseNormalizedNamed(image)
+	if err != nil || ref.String() != image {
+		return false
+	}
+	digested, ok := ref.(reference.Digested)
+	if !ok || digested.Digest().Algorithm() != "sha256" {
+		return false
+	}
+	_, tagged := ref.(reference.Tagged)
+	return !tagged
+}
+
+type groupVersionKind struct {
+	Group   string `json:"group"`
+	Version string `json:"version"`
+	Kind    string `json:"kind"`
+}
+
+type groupVersionResource struct {
+	Group    string `json:"group"`
+	Version  string `json:"version"`
+	Resource string `json:"resource"`
+}
+
+type request struct {
+	UID         string                `json:"uid"`
+	Kind        groupVersionKind      `json:"kind"`
+	Resource    groupVersionResource  `json:"resource"`
+	SubResource string                `json:"subResource"`
+	Operation   string                `json:"operation"`
+	Namespace   string                `json:"namespace"`
+	RequestKind *groupVersionKind     `json:"requestKind"`
+	RequestRes  *groupVersionResource `json:"requestResource"`
+	RequestSub  string                `json:"requestSubResource"`
+	Object      json.RawMessage       `json:"object"`
+	OldObject   json.RawMessage       `json:"oldObject"`
+}
+
+func (r request) podOperation(mutate bool) bool {
+	kind := groupVersionKind{Version: "v1", Kind: "Pod"}
+	resource := groupVersionResource{Version: "v1", Resource: "pods"}
+	if r.Kind != kind || r.Resource != resource ||
+		(r.RequestKind != nil && *r.RequestKind != kind) ||
+		(r.RequestRes != nil && *r.RequestRes != resource) ||
+		(r.RequestSub != "" && r.RequestSub != r.SubResource) {
+		return false
+	}
+	switch r.Operation {
+	case "CREATE":
+		return r.SubResource == "" && (len(r.OldObject) == 0 || string(r.OldObject) == "null")
+	case "UPDATE":
+		return !mutate && (r.SubResource == "" || r.SubResource == "ephemeralcontainers")
+	default:
+		return false
+	}
+}
+
+type review struct {
+	APIVersion string    `json:"apiVersion"`
+	Kind       string    `json:"kind"`
+	Request    *request  `json:"request,omitempty"`
+	Response   *response `json:"response,omitempty"`
+}
+
+type response struct {
+	UID       string  `json:"uid"`
+	Allowed   bool    `json:"allowed"`
+	Status    *status `json:"status,omitempty"`
+	PatchType string  `json:"patchType,omitempty"`
+	Patch     []byte  `json:"patch,omitempty"`
+}
+
+type status struct {
+	Code    int    `json:"code"`
+	Reason  string `json:"reason"`
+	Message string `json:"message"`
+}
+
+type patchOperation struct {
+	Op    string `json:"op"`
+	Path  string `json:"path"`
+	Value *bool  `json:"value,omitempty"`
+}
+
+func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	mutate := r.URL.Path == "/mutate"
+	if !mutate && r.URL.Path != "/validate" {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "POST is required", http.StatusMethodNotAllowed)
+		return
+	}
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		http.Error(w, "application/json is required", http.StatusUnsupportedMediaType)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), reviewTimeout)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	_ = http.NewResponseController(w).SetReadDeadline(deadline)
+	if ctx.Err() != nil {
+		http.Error(w, "admission request expired", http.StatusRequestTimeout)
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxReviewSize))
+	if ctx.Err() != nil {
+		http.Error(w, "admission request expired", http.StatusRequestTimeout)
+		return
+	}
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		http.Error(w, "admission review is too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	var input review
+	if err != nil || json.Unmarshal(body, &input) != nil || input.APIVersion != reviewVersion ||
+		input.Kind != "AdmissionReview" || input.Response != nil || input.Request == nil ||
+		strings.TrimSpace(input.Request.UID) != input.Request.UID || input.Request.UID == "" {
+		http.Error(w, "invalid admission review", http.StatusBadRequest)
+		return
+	}
+
+	out := h.evaluate(*input.Request, mutate)
+	if ctx.Err() != nil {
+		http.Error(w, "admission request expired", http.StatusRequestTimeout)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(review{APIVersion: reviewVersion, Kind: "AdmissionReview", Response: &out})
+}
+
+func (h *handler) evaluate(req request, mutate bool) response {
+	out := response{UID: req.UID}
+	if !req.podOperation(mutate) {
+		out.Status = &status{Code: http.StatusBadRequest, Reason: "BadRequest", Message: "unsupported admission operation"}
+		return out
+	}
+	if _, ok := h.namespaces[req.Namespace]; !ok {
+		out.Status = denied("namespace is outside the managed profile")
+		return out
+	}
+	p, valid := decodePod(req.Object, req.Namespace)
+	if req.Operation == "UPDATE" {
+		_, oldValid := decodePod(req.OldObject, req.Namespace)
+		valid = valid && oldValid
+	}
+	if !valid {
+		out.Status = &status{Code: http.StatusBadRequest, Reason: "BadRequest", Message: "invalid Pod in admission review"}
+		return out
+	}
+	patch, err := p.check(h.carrierImage, mutate)
+	if err != nil {
+		out.Status = denied(err.Error())
+		return out
+	}
+	if len(patch) != 0 {
+		out.Patch, err = json.Marshal(patch)
+		if err != nil {
+			out.Status = &status{Code: http.StatusInternalServerError, Reason: "InternalError", Message: "could not encode Pod patch"}
+			return out
+		}
+		out.PatchType = "JSONPatch"
+	}
+	out.Allowed = true
+	return out
+}
+
+func decodePod(raw json.RawMessage, namespace string) (pod, bool) {
+	var p pod
+	ok := json.Unmarshal(raw, &p) == nil && p.APIVersion == "v1" &&
+		p.Kind == "Pod" && p.Metadata.Namespace == namespace
+	return p, ok
+}
+
+func denied(message string) *status {
+	return &status{Code: http.StatusForbidden, Reason: "Forbidden", Message: message}
+}
+
+func normalizeMounts(carrierIndex, carrierVaultIndex, appVaultIndex int, appVault volumeMount) []patchOperation {
+	var patch []patchOperation
+	if carrierVaultIndex >= 0 {
+		patch = append(patch, patchOperation{
+			Op:   "remove",
+			Path: fmt.Sprintf("/spec/initContainers/%d/volumeMounts/%d", carrierIndex, carrierVaultIndex),
+		})
+	}
+	if !isTrue(appVault.ReadOnly) {
+		op := "add"
+		if appVault.ReadOnly != nil {
+			op = "replace"
+		}
+		readOnly := true
+		patch = append(patch, patchOperation{
+			Op:    op,
+			Path:  fmt.Sprintf("/spec/containers/0/volumeMounts/%d/readOnly", appVaultIndex),
+			Value: &readOnly,
+		})
+	}
+	return patch
+}

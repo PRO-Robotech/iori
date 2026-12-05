@@ -23,6 +23,7 @@ NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 LAUNCH_INIT = "iori-launch-init"
 IMAGE_COMPONENTS = (
     "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
+    "iori-launch-admission",
 )
 
 
@@ -172,7 +173,7 @@ def main():
     if not protobuf.is_file() or protobuf.stat().st_size == 0:
         raise ValueError("Expected the generated Iori protobuf descriptor")
     write_json(bundle / "release.json", {
-        "version": 8,
+        "version": 9,
         "artifact": "iori-release-components",
         "sourceRevision": revision,
         "goVersion": go_version,
