@@ -122,8 +122,8 @@ func TestWorkloadRetirementStore(t *testing.T) {
 	assertWorkloadRetirementStatus(t, repo, address, removedAgain, first, false, []WorkloadRetirement{oldAt2, oldAt4, oldAt6})
 	assertWorkloadRetirementStatus(t, repo, neighbor, other, other, true, nil)
 
-	replaceWorkloadRetirementComponent(t, repo, address, 6, "worker")
-	replaceWorkloadRetirementComponent(t, repo, address, 7, "web")
+	replaceWorkloadRetirementComponent(t, repo, address, 6, "worker", nil)
+	replaceWorkloadRetirementComponent(t, repo, address, 7, "web", nil)
 	retypedReport := legacyWorkloadStatus(address, 8, 8)
 	retyped := acceptLegacyWorkloadStatus(t, repo, retypedReport)
 	workerAt8 := WorkloadRetirement{ComponentID: "old", ComponentKind: "worker", RemovedAtRevision: 8}
@@ -131,8 +131,7 @@ func TestWorkloadRetirementStore(t *testing.T) {
 
 	t.Run("settlement_is_atomic_with_exact_status", func(t *testing.T) {
 		const route = "fixture-route"
-		withRoute := json.RawMessage(`{"components":[{"componentId":"main","kind":"web","route":{"id":"fixture-route","version":"v1"}},{"componentId":"old","kind":"web"}]}`)
-		writeRetirementFixtureHead(t, runtime, address, 9, withRoute)
+		replaceWorkloadRetirementComponent(t, repo, address, 8, "web", &ioriv1.ExternalRef{Id: route, Version: "v1"})
 		state, err := repo.ReadAssignment(t.Context(), address)
 		if err != nil || state.Active == nil || len(state.WorkloadRetirements) != 4 {
 			t.Fatalf("read exact assignment and open episodes: %+v (%v)", state, err)
@@ -279,7 +278,7 @@ func TestWorkloadRetirementStore(t *testing.T) {
 	})
 }
 
-func replaceWorkloadRetirementComponent(t *testing.T, repo *Store, address Address, base int64, kind string) {
+func replaceWorkloadRetirementComponent(t *testing.T, repo *Store, address Address, base int64, kind string, route *ioriv1.ExternalRef) {
 	t.Helper()
 	const image = "registry.example/fixture@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	web := func(id string) *ioriv1.ComponentSpec {
@@ -290,8 +289,10 @@ func replaceWorkloadRetirementComponent(t *testing.T, repo *Store, address Addre
 	if kind == "web" {
 		component = web("old")
 	}
+	main := web("main")
+	main.Route = route
 	normalized, err := spec.NormalizeV1(&ioriv1.ApplicationSpec{SchemaVersion: "1",
-		Components: []*ioriv1.ComponentSpec{web("main"), component}}, spec.Version3)
+		Components: []*ioriv1.ComponentSpec{main, component}}, spec.Version3)
 	if err != nil {
 		t.Fatal(err)
 	}
