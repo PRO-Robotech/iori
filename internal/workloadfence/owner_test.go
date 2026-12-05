@@ -209,6 +209,169 @@ func TestPostgresWorkloadFenceOwner(t *testing.T) {
 	prepare(two, next, "controller-c")
 }
 
+func TestPostgresWorkloadRetirementOwner(t *testing.T) {
+	ctx := t.Context()
+	config := journalTestConfig(t)
+	wal := new(journalTestWAL)
+	first, err := OpenPostgresStore(ctx, config, wal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	second, err := OpenPostgresStore(ctx, config, wal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+
+	const controller, component = "controller-a", "worker"
+	key := Key{InstallationID: "installation", OwnerID: "owner", TargetID: "slot", Address: store.Address{
+		AccountID: "account", ProjectID: "project", ApplicationID: "iap-00000000000000011", EnvironmentID: "ien-00000000000000021",
+	}}
+	object := Object{ClusterID: "cluster", Namespace: "account", NamespaceUID: "namespace-uid", Name: "deployment", UID: "deployment-uid"}
+	backend := &testRetirementBackend{testFenceBackend: testFenceBackend{
+		state: ObjectState{Object: object, ResourceVersion: "1", Gate: bootstrapGate, Command: emptyCommand},
+	}}
+	apply, applyDigest, err := NormalizeChange(WorkloadChange{Replicas: 2, Template: json.RawMessage(`{"spec":{"containers":[{"name":"worker","image":"example.test/worker"}]}}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	retire, retireDigest, err := NormalizeChange(WorkloadChange{Retire: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	authority := &testFenceAuthority{change: retire}
+	targets, inventoryDigest, ok := store.CanonicalFenceTargets([]store.FenceTarget{{Kind: "workloads", TargetID: key.TargetID}})
+	if !ok {
+		t.Fatal("invalid protected target fixture")
+	}
+	proofs := testBarrierTrust(t, targets)
+	newOwner := func(journal Journal) *Owner {
+		t.Helper()
+		owner, err := NewOwner(key, object, journal, backend, authority, proofs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return owner
+	}
+	one, two := newOwner(first), newOwner(second)
+	prepare := func(pair Pair, role string) {
+		t.Helper()
+		head, err := one.Current(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := one.Prepare(ctx, head.Sequence, pair, role); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open := func(pair Pair, role string) {
+		t.Helper()
+		installed, err := two.AdvanceGate(ctx, role, pair)
+		if err != nil || installed.Fence == nil || installed.Fence.State != Installed {
+			t.Fatalf("installing fence: %+v, %v", installed, err)
+		}
+		point := installed.Fence.InstalledAt.Truncate(time.Millisecond).Add(time.Millisecond)
+		if wait := time.Until(point); wait > 0 {
+			time.Sleep(wait)
+		}
+		attestation, err := one.AttestInstalled(ctx, pair, role, point)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle := BarrierSubmission{ObservedAt: point, Targets: targets, Proofs: []fenceproof.Proof{attestation}}
+		if _, err := two.BeginOpen(ctx, installed.Fence.Sequence, role, bundle); err != nil {
+			t.Fatal(err)
+		}
+		opened, err := one.AdvanceGate(ctx, role, pair)
+		if err != nil || opened.Fence == nil || opened.Fence.State != Open {
+			t.Fatalf("opening fence: %+v, %v", opened, err)
+		}
+	}
+	pair := Pair{Generation: 1, Revision: 1, TargetsDigest: inventoryDigest}
+	prepare(pair, controller)
+	open(pair, controller)
+	request := WorkRequest{ID: "retire", ComponentID: component, ControllerIdentity: controller, Pair: pair, ChangeDigest: retireDigest, Retire: true}
+	assertStale := func(request WorkRequest, writes int) {
+		t.Helper()
+		if cmd, err := one.Execute(ctx, request); !errors.Is(err, ErrStale) || cmd.ID != "" || backend.workloadWrites != writes {
+			t.Fatalf("unexpected dispatch of stale retirement: %+v, %v, writes %d", cmd, err, backend.workloadWrites)
+		}
+	}
+	assertStale(request, 0)
+	authority.change = apply
+	initial, err := two.Execute(ctx, WorkRequest{ID: "apply", ComponentID: component, ControllerIdentity: controller, Pair: pair, ChangeDigest: applyDigest})
+	if err != nil || initial.State != Committed || backend.workloadWrites != 1 {
+		t.Fatalf("initial command: %+v, %v, writes %d", initial, err, backend.workloadWrites)
+	}
+	authority.change = retire
+	assertStale(request, 1)
+
+	request.Pair.Revision++
+	prepare(request.Pair, controller)
+	assertStale(request, 1)
+	open(request.Pair, controller)
+	if observed, err := two.ObserveRetirement(ctx, request); !errors.Is(err, ErrStale) || observed != (RetirementObservation{}) || backend.drainReads != 0 {
+		t.Fatalf("drain without a committed retirement: %+v, %v, reads %d", observed, err, backend.drainReads)
+	}
+
+	backend.loseResponse = true
+	committed, err := one.Execute(ctx, request)
+	backend.loseResponse = false
+	if err != nil || committed.State != Committed || committed.Outcome == nil || committed.Outcome.Object != object ||
+		committed.Patch.Workload == nil || !committed.Patch.Workload.Retire ||
+		committed.Patch.Workload.Replicas != 0 || len(committed.Patch.Workload.Template) != 0 || backend.workloadWrites != 2 {
+		t.Fatalf("retirement after loss of write response: %+v, %v, writes %d", committed, err, backend.workloadWrites)
+	}
+	loads := authority.loads
+	replay, err := two.Execute(ctx, request)
+	if err != nil || replay.State != Committed || replay.IntentDigest != committed.IntentDigest || replay.Patch.Command != committed.Patch.Command ||
+		backend.workloadWrites != 2 || authority.loads != loads {
+		t.Fatalf("exact replay did not preserve the committed command: %+v, %v, writes %d", replay, err, backend.workloadWrites)
+	}
+	changed := request
+	changed.Retire = false
+	if _, err := two.Execute(ctx, changed); !errors.Is(err, ErrConflict) || backend.workloadWrites != 2 {
+		t.Fatalf("replay accepted changed command kind: %v, writes %d", err, backend.workloadWrites)
+	}
+	changed = request
+	changed.ID = "duplicate-retirement"
+	assertStale(changed, 2)
+	authority.deny = true
+	if hidden, err := two.Execute(ctx, request); !errors.Is(err, ErrDenied) || hidden.ID != "" || backend.workloadWrites != 2 {
+		t.Fatalf("revoked controller received retirement replay: %+v, %v", hidden, err)
+	}
+	authority.deny = false
+
+	if observed, err := two.ObserveRetirement(ctx, request); !errors.Is(err, ErrUnavailable) || observed != (RetirementObservation{}) || backend.drainReads != 1 {
+		t.Fatalf("command receipt proved drain before convergence: %+v, %v, drain reads %d", observed, err, backend.drainReads)
+	}
+	backend.drained = true
+	assertDrained := func(request WorkRequest) {
+		t.Helper()
+		observed, err := two.ObserveRetirement(ctx, request)
+		if err != nil || observed.CommandID != committed.ID || observed.RetiredAt != committed.Pair ||
+			observed.ResourceVersion != backend.state.ResourceVersion || observed.MeasuredAt.IsZero() || observed.ReadAt.Before(observed.MeasuredAt) ||
+			backend.workloadWrites != 2 {
+			t.Fatalf("committed retirement evidence: %+v, %v, writes %d", observed, err, backend.workloadWrites)
+		}
+	}
+	assertDrained(request)
+
+	successor := request
+	successor.Pair.Generation++
+	successor.ControllerIdentity = "controller-b"
+	backend.beforeDrain = func() { prepare(successor.Pair, successor.ControllerIdentity) }
+	if observed, err := two.ObserveRetirement(ctx, request); !errors.Is(err, ErrUnavailable) || observed != (RetirementObservation{}) {
+		t.Fatalf("journal changed during drain read: %+v, %v", observed, err)
+	}
+	open(successor.Pair, successor.ControllerIdentity)
+	if _, err := one.ObserveRetirement(ctx, request); !errors.Is(err, ErrStale) {
+		t.Fatalf("previous controller's fence remained observable: %v", err)
+	}
+	assertDrained(successor)
+}
+
 func testBarrierTrust(t *testing.T, targets []store.FenceTarget) BarrierTrust {
 	t.Helper()
 	public, private, err := ed25519.GenerateKey(rand.Reader)
@@ -267,6 +430,26 @@ type testFenceBackend struct {
 	beforeWorkload func()
 	loseResponse   bool
 	workloadWrites int
+}
+
+type testRetirementBackend struct {
+	testFenceBackend
+	drained     bool
+	drainReads  int
+	beforeDrain func()
+}
+
+func (b *testRetirementBackend) ReadDrain(_ context.Context, expected ObjectState) (ObjectState, error) {
+	b.drainReads++
+	if !b.drained || b.state != expected {
+		return ObjectState{}, ErrUnavailable
+	}
+	if b.beforeDrain != nil {
+		hook := b.beforeDrain
+		b.beforeDrain = nil
+		hook()
+	}
+	return b.state, nil
 }
 
 func (b *testFenceBackend) Read(context.Context) (ObjectState, error) { return b.state, nil }
