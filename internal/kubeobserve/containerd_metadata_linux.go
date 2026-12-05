@@ -17,10 +17,14 @@ import (
 	containers "github.com/containerd/containerd/api/services/containers/v1"
 	content "github.com/containerd/containerd/api/services/content/v1"
 	images "github.com/containerd/containerd/api/services/images/v1"
+	tasks "github.com/containerd/containerd/api/services/tasks/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	cri "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
 
 const (
@@ -46,14 +50,24 @@ type ContainerdMetadataObservation struct {
 	ImageCreatedAt, ImageUpdatedAt         time.Time
 }
 
+// CreatedContainerIdentity binds the successful CRI CreateContainer reply to
+// the original attempt, sandbox and Pod from the trusted Kubernetes API.
+type CreatedContainerIdentity struct {
+	Pod                    Pod
+	ContainerID, SandboxID string
+	ContainerName          string
+	Attempt                uint32
+}
+
 // ContainerdMetadataReader reads the native containerd API on the installed
 // node. The Unix socket and its gRPC connection are private to that service.
 type ContainerdMetadataReader struct {
 	connection   *grpc.ClientConn
-	nodeName     string
-	timeout      time.Duration
+	config       RuntimeConfig
+	cri          runtimeReadAPI
 	getContainer func(context.Context, *containers.GetContainerRequest, ...grpc.CallOption) (*containers.GetContainerResponse, error)
 	getImage     func(context.Context, *images.GetImageRequest, ...grpc.CallOption) (*images.GetImageResponse, error)
+	getTask      func(context.Context, *tasks.GetRequest, ...grpc.CallOption) (*tasks.GetResponse, error)
 	readContent  func(context.Context, *content.ReadContentRequest, ...grpc.CallOption) (content.Content_ReadClient, error)
 }
 
@@ -74,9 +88,11 @@ func NewContainerdMetadataReader(cfg RuntimeConfig) (*ContainerdMetadataReader, 
 		return nil, ErrRuntimeConfig
 	}
 	return &ContainerdMetadataReader{
-		connection: connection, nodeName: cfg.NodeName, timeout: cfg.Timeout,
+		connection: connection, config: cfg,
+		cri:          cri.NewRuntimeServiceClient(connection),
 		getContainer: containers.NewContainersClient(connection).Get,
 		getImage:     images.NewImagesClient(connection).Get,
+		getTask:      tasks.NewTasksClient(connection).Get,
 		readContent:  content.NewContentClient(connection).Read,
 	}, nil
 }
@@ -93,16 +109,112 @@ func (r *ContainerdMetadataReader) Observe(ctx context.Context, runtime RuntimeI
 	if r == nil || r.connection == nil || ref == "" {
 		return ContainerdMetadataObservation{}, ErrRuntimeConfig
 	}
-	if runtime.NodeName != r.nodeName || !containerdID.MatchString(runtime.ContainerID) ||
+	if runtime.NodeName != r.config.NodeName || !containerdID.MatchString(runtime.ContainerID) ||
 		!containerdID.MatchString(runtime.SandboxID) || runtime.ContainerID == runtime.SandboxID ||
 		runtime.RequestedImage != ref || runtime.ListedImageRef != expected.ConfigDigest || runtime.StartedAt.Unix() <= 0 {
 		return ContainerdMetadataObservation{}, ErrRuntimeUnavailable
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	ctx, cancel := context.WithTimeout(ctx, r.config.Timeout)
 	defer cancel()
-	ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs(containerdNamespaceHeader, containerdKubernetesNamespace))
-	container, err := r.readContainerRecord(ctx, runtime, ref)
+	return r.observeMetadata(containerdContext(ctx), runtime.ContainerID, runtime.SandboxID, ref, expected, runtime.StartedAt)
+}
+
+// ObserveCreated checks the actual image selected for a new container before
+// its task exists. The caller must hold exclusive CREATE, image metadata and
+// container lifecycle access from before CreateContainer until the result is
+// recorded. Bracketed reads require that external guarantee to prove CREATE.
+func (r *ContainerdMetadataReader) ObserveCreated(ctx context.Context, created CreatedContainerIdentity,
+	expected ExpectedImageConfig,
+) (ContainerdMetadataObservation, error) {
+	ref := expected.reference()
+	if r == nil || r.connection == nil || r.config.Incarnation == "" || ref == "" {
+		return ContainerdMetadataObservation{}, ErrRuntimeConfig
+	}
+	pod := created.Pod
+	if pod.NodeName != r.config.NodeName || pod.DeletionTimestamp != nil || !dnsSubdomain(pod.Name) ||
+		!dnsLabel.MatchString(pod.Namespace) || !visibleASCII(string(pod.UID), 512) ||
+		!dnsLabel.MatchString(created.ContainerName) || !containerdID.MatchString(created.ContainerID) ||
+		!containerdID.MatchString(created.SandboxID) || created.ContainerID == created.SandboxID {
+		return ContainerdMetadataObservation{}, ErrRuntimeUnavailable
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, r.config.Timeout)
+	defer cancel()
+	ctx = metadata.NewOutgoingContext(ctx, nil)
+	native := containerdContext(ctx)
+	if _, err := RuntimeIncarnation(ctx, r.config); err != nil {
+		return ContainerdMetadataObservation{}, ErrRuntimeUnavailable
+	}
+	first, err := r.readCreatedState(ctx, native, created, ref, expected.ConfigDigest)
+	if err != nil {
+		return ContainerdMetadataObservation{}, err
+	}
+	result, err := r.observeMetadata(native, created.ContainerID, created.SandboxID, ref, expected, time.Unix(0, first.containerAt))
+	if err != nil {
+		return ContainerdMetadataObservation{}, err
+	}
+	last, err := r.readCreatedState(ctx, native, created, ref, expected.ConfigDigest)
+	if err != nil || last != first {
+		return ContainerdMetadataObservation{}, ErrRuntimeUnavailable
+	}
+	if _, err := RuntimeIncarnation(ctx, r.config); err != nil {
+		return ContainerdMetadataObservation{}, ErrRuntimeUnavailable
+	}
+	return result, nil
+}
+
+type createdContainerState struct {
+	containerAt, sandboxAt int64
+}
+
+func (r *ContainerdMetadataReader) readCreatedState(ctx, native context.Context, key CreatedContainerIdentity,
+	ref, configDigest string,
+) (createdContainerState, error) {
+	list, err := r.cri.ListContainers(ctx, &cri.ListContainersRequest{Filter: &cri.ContainerFilter{Id: key.ContainerID}})
+	if err != nil || len(list.GetContainers()) != 1 {
+		return createdContainerState{}, ErrRuntimeUnavailable
+	}
+	listed := list.GetContainers()[0]
+	if listed.GetId() != key.ContainerID || listed.GetPodSandboxId() != key.SandboxID ||
+		listed.GetMetadata().GetName() != key.ContainerName || listed.GetMetadata().GetAttempt() != key.Attempt ||
+		listed.GetState() != cri.ContainerState_CONTAINER_CREATED || listed.GetCreatedAt() <= 0 ||
+		listed.GetImage().GetUserSpecifiedImage() != ref || listed.GetImageRef() != configDigest ||
+		(listed.GetImageId() != "" && listed.GetImageId() != configDigest) {
+		return createdContainerState{}, ErrRuntimeUnavailable
+	}
+	sandboxes, err := r.cri.PodSandboxStatus(ctx, &cri.PodSandboxStatusRequest{PodSandboxId: key.SandboxID})
+	sandbox := sandboxes.GetStatus()
+	pod := sandbox.GetMetadata()
+	if err != nil || sandbox.GetId() != key.SandboxID || sandbox.GetState() != cri.PodSandboxState_SANDBOX_READY ||
+		sandbox.GetCreatedAt() <= 0 || sandbox.GetCreatedAt() > listed.GetCreatedAt() ||
+		pod.GetUid() != string(key.Pod.UID) || pod.GetName() != key.Pod.Name || pod.GetNamespace() != key.Pod.Namespace {
+		return createdContainerState{}, ErrRuntimeUnavailable
+	}
+	reply, err := r.cri.ContainerStatus(ctx, &cri.ContainerStatusRequest{ContainerId: key.ContainerID})
+	container := reply.GetStatus()
+	if err != nil || container.GetId() != key.ContainerID || container.GetMetadata().GetName() != key.ContainerName ||
+		container.GetMetadata().GetAttempt() != key.Attempt || container.GetState() != cri.ContainerState_CONTAINER_CREATED ||
+		container.GetCreatedAt() != listed.GetCreatedAt() || container.GetStartedAt() != 0 || container.GetFinishedAt() != 0 ||
+		(container.GetImageId() != "" && container.GetImageId() != configDigest) {
+		return createdContainerState{}, ErrRuntimeUnavailable
+	}
+	// A task already exists before containerd reports CRI Running. Require
+	// the native API to confirm its absence instead of relying on CRI alone.
+	if _, err := r.getTask(native, &tasks.GetRequest{ContainerID: key.ContainerID}); status.Code(err) != codes.NotFound {
+		return createdContainerState{}, ErrRuntimeUnavailable
+	}
+	return createdContainerState{containerAt: container.GetCreatedAt(), sandboxAt: sandbox.GetCreatedAt()}, nil
+}
+
+func containerdContext(ctx context.Context) context.Context {
+	return metadata.NewOutgoingContext(ctx, metadata.Pairs(containerdNamespaceHeader, containerdKubernetesNamespace))
+}
+
+func (r *ContainerdMetadataReader) observeMetadata(ctx context.Context, containerID, sandboxID, ref string,
+	expected ExpectedImageConfig, latestCreate time.Time,
+) (ContainerdMetadataObservation, error) {
+	container, err := r.readContainerRecord(ctx, containerID, sandboxID, ref, latestCreate)
 	if err != nil {
 		return ContainerdMetadataObservation{}, err
 	}
@@ -125,12 +237,12 @@ func (r *ContainerdMetadataReader) Observe(ctx context.Context, runtime RuntimeI
 	if err != nil || lastImage != image {
 		return ContainerdMetadataObservation{}, ErrRuntimeUnavailable
 	}
-	lastContainer, err := r.readContainerRecord(ctx, runtime, ref)
+	lastContainer, err := r.readContainerRecord(ctx, containerID, sandboxID, ref, latestCreate)
 	if err != nil || lastContainer != container || ctx.Err() != nil {
 		return ContainerdMetadataObservation{}, ErrRuntimeUnavailable
 	}
 	return ContainerdMetadataObservation{
-		ContainerID: runtime.ContainerID, SandboxID: runtime.SandboxID, ImageReference: ref,
+		ContainerID: containerID, SandboxID: sandboxID, ImageReference: ref,
 		ManifestDigest: image.descriptor.digest, ConfigDigest: config.digest, ManifestMediaType: image.descriptor.mediaType,
 		ConfigMediaType: config.mediaType, ManifestSize: image.descriptor.size,
 		ContainerCreatedAt: container.createdAt, ContainerUpdatedAt: container.updatedAt,
@@ -151,16 +263,16 @@ func containerdTimes(created, updated *timestamppb.Timestamp) (containerdRecordT
 	return times, times.createdAt.Unix() > 0 && !times.updatedAt.Before(times.createdAt)
 }
 
-func (r *ContainerdMetadataReader) readContainerRecord(ctx context.Context, runtime RuntimeIdentity,
-	ref string,
+func (r *ContainerdMetadataReader) readContainerRecord(ctx context.Context, containerID, sandboxID,
+	ref string, latestCreate time.Time,
 ) (containerdRecordTimes, error) {
-	reply, err := r.getContainer(ctx, &containers.GetContainerRequest{ID: runtime.ContainerID})
+	reply, err := r.getContainer(ctx, &containers.GetContainerRequest{ID: containerID})
 	record := reply.GetContainer()
-	if err != nil || record.GetID() != runtime.ContainerID || record.GetSandbox() != runtime.SandboxID || record.GetImage() != ref {
+	if err != nil || record.GetID() != containerID || record.GetSandbox() != sandboxID || record.GetImage() != ref {
 		return containerdRecordTimes{}, ErrRuntimeUnavailable
 	}
 	times, valid := containerdTimes(record.GetCreatedAt(), record.GetUpdatedAt())
-	if !valid || times.createdAt.After(runtime.StartedAt) {
+	if !valid || times.createdAt.After(latestCreate) {
 		return containerdRecordTimes{}, ErrRuntimeUnavailable
 	}
 	return times, nil

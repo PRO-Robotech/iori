@@ -19,11 +19,15 @@ import (
 	containers "github.com/containerd/containerd/api/services/containers/v1"
 	content "github.com/containerd/containerd/api/services/content/v1"
 	images "github.com/containerd/containerd/api/services/images/v1"
+	tasks "github.com/containerd/containerd/api/services/tasks/v1"
 	"github.com/containerd/containerd/api/types"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	cri "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
 
 func TestContainerdMetadataReadsPinnedPlatformManifestAndConfig(t *testing.T) {
@@ -163,9 +167,108 @@ func TestContainerdMetadataPinsPeerAndDeadline(t *testing.T) {
 	})
 }
 
+func TestContainerdMetadataObservesTheExactCreatedContainerBeforeTaskCreation(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		change      func(*containerdMetadataFixture, *CreatedContainerIdentity)
+		wantErr     error
+		nativeReads int32
+	}{
+		{name: "exact pending Pod and Created attempt", nativeReads: 6},
+		{name: "container ID prefix", change: func(_ *containerdMetadataFixture, key *CreatedContainerIdentity) {
+			key.ContainerID = key.ContainerID[:12]
+		}, wantErr: ErrRuntimeUnavailable},
+		{name: "another attempt", change: func(f *containerdMetadataFixture, _ *CreatedContainerIdentity) {
+			f.created.current.Metadata.Attempt++
+		}, wantErr: ErrRuntimeUnavailable},
+		{name: "foreign sandbox Pod UID", change: func(f *containerdMetadataFixture, _ *CreatedContainerIdentity) {
+			f.created.sandbox.Metadata.Uid = "previous-pod-uid"
+		}, wantErr: ErrRuntimeUnavailable},
+		{name: "CRI records a different config", change: func(f *containerdMetadataFixture, _ *CreatedContainerIdentity) {
+			f.created.listed.ImageRef = "sha256:" + strings.Repeat("5", 64)
+		}, wantErr: ErrRuntimeUnavailable},
+		{name: "CRI Created includes a start time", change: func(f *containerdMetadataFixture, _ *CreatedContainerIdentity) {
+			f.created.current.StartedAt = testStartedAt.UnixNano()
+		}, wantErr: ErrRuntimeUnavailable},
+		{name: "native task already exists", change: func(f *containerdMetadataFixture, _ *CreatedContainerIdentity) {
+			f.created.taskCodes[0] = codes.OK
+		}, wantErr: ErrRuntimeUnavailable},
+		{name: "native task query failed", change: func(f *containerdMetadataFixture, _ *CreatedContainerIdentity) {
+			f.created.taskCodes[0] = codes.Unavailable
+		}, wantErr: ErrRuntimeUnavailable},
+		{name: "runtime starts during verification", change: func(f *containerdMetadataFixture, _ *CreatedContainerIdentity) {
+			f.created.last = proto.CloneOf(f.created.current)
+			f.created.last.State = cri.ContainerState_CONTAINER_RUNNING
+		}, wantErr: ErrRuntimeUnavailable, nativeReads: 6},
+		{name: "native task appears during verification", change: func(f *containerdMetadataFixture, _ *CreatedContainerIdentity) {
+			f.created.taskCodes[1] = codes.OK
+		}, wantErr: ErrRuntimeUnavailable, nativeReads: 6},
+		{name: "native creation is after reported CRI creation", change: func(f *containerdMetadataFixture, _ *CreatedContainerIdentity) {
+			f.container.CreatedAt = timestamppb.New(time.Unix(0, f.created.current.CreatedAt).Add(time.Nanosecond))
+			f.container.UpdatedAt = f.container.CreatedAt
+		}, wantErr: ErrRuntimeUnavailable, nativeReads: 1},
+		{name: "another manifest shares the approved OCI config", change: func(f *containerdMetadataFixture, _ *CreatedContainerIdentity) {
+			requested := f.expected
+			f.setManifest(containerdOCIManifest, strings.Replace(string(f.manifest), `"layers":[]`,
+				`"layers":[],"annotations":{"org.opencontainers.image.title":"other-manifest"}`, 1))
+			f.expected = requested
+		}, wantErr: ErrRuntimeUnavailable, nativeReads: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture, key := newCreatedContainerdMetadataFixture()
+			if test.change != nil {
+				test.change(fixture, &key)
+			}
+			cfg := serveContainerdMetadataFixture(t, fixture)
+			var err error
+			cfg.Incarnation, err = RuntimeIncarnation(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader, err := NewContainerdMetadataReader(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = reader.Close() })
+			ctx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs(
+				containerdNamespaceHeader, "other", "containerd-lease", "untrusted-lease", "x-untrusted", "forwarded"))
+			got, err := reader.ObserveCreated(ctx, key, fixture.expected)
+			if !errors.Is(err, test.wantErr) || fixture.calls.Load() != test.nativeReads {
+				t.Fatalf("observation = %+v, native reads = %d, error = %v", got, fixture.calls.Load(), err)
+			}
+			if test.wantErr != nil {
+				if got != (ContainerdMetadataObservation{}) {
+					t.Fatalf("unverified observation = %+v", got)
+				}
+				return
+			}
+			if got.ContainerID != key.ContainerID || got.SandboxID != key.SandboxID || got.ImageReference != fixture.expected.reference() ||
+				got.ManifestDigest != fixture.expected.ManifestDigest || got.ConfigDigest != fixture.expected.ConfigDigest ||
+				got.ManifestMediaType != containerdOCIManifest || got.ManifestSize != int64(len(fixture.manifest)) ||
+				!got.ContainerCreatedAt.Equal(fixture.container.CreatedAt.AsTime()) || fixture.created.taskCalls.Load() != 2 {
+				t.Fatalf("observation = %+v, task reads = %d", got, fixture.created.taskCalls.Load())
+			}
+		})
+	}
+}
+
+func TestContainerdMetadataCreatedRequiresPinnedIncarnation(t *testing.T) {
+	fixture, key := newCreatedContainerdMetadataFixture()
+	reader, err := NewContainerdMetadataReader(serveContainerdMetadataFixture(t, fixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reader.Close() })
+	got, err := reader.ObserveCreated(t.Context(), key, fixture.expected)
+	if !errors.Is(err, ErrRuntimeConfig) || got != (ContainerdMetadataObservation{}) || fixture.calls.Load() != 0 {
+		t.Fatalf("unbound runtime observation = %+v, error = %v", got, err)
+	}
+}
+
 type containerdMetadataFixture struct {
 	runtime              RuntimeIdentity
 	expected             ExpectedImageConfig
+	created              *metadataFixtureCreated
 	manifest, config     []byte
 	container            *containers.Container
 	containerAgain       *containers.Container
@@ -206,6 +309,85 @@ func (f *containerdMetadataFixture) setManifest(mediaType, manifest string) {
 	f.container.Image = f.expected.reference()
 	f.image.Name = f.expected.reference()
 	f.image.Target = &types.Descriptor{Digest: f.expected.ManifestDigest, MediaType: mediaType, Size: int64(len(f.manifest))}
+}
+
+type metadataFixtureCreated struct {
+	cri.UnimplementedRuntimeServiceServer
+	listed        *cri.Container
+	sandbox       *cri.PodSandboxStatus
+	current, last *cri.ContainerStatus
+	taskCodes     [2]codes.Code
+	statusCalls   atomic.Int32
+	taskCalls     atomic.Int32
+}
+
+func newCreatedContainerdMetadataFixture() (*containerdMetadataFixture, CreatedContainerIdentity) {
+	fixture := newContainerdMetadataFixture(containerdOCIManifest)
+	runtime, pod := newRuntimeFixture()
+	pod.Phase = PodPending
+	pod.Ready = ReadyFalse
+	pod.ContainerStatuses = nil
+	listed := runtime.list.GetContainers()[0]
+	listed.State = cri.ContainerState_CONTAINER_CREATED
+	listed.Image = &cri.ImageSpec{Image: fixture.expected.ConfigDigest, UserSpecifiedImage: fixture.expected.reference()}
+	listed.ImageRef = fixture.expected.ConfigDigest
+	listed.ImageId = ""
+	// The stock backend records its CRI creation time after native Create.
+	listed.CreatedAt = fixture.container.GetCreatedAt().AsTime().Add(time.Microsecond).UnixNano()
+	current := runtime.status.GetStatus()
+	current.State = cri.ContainerState_CONTAINER_CREATED
+	current.CreatedAt = listed.CreatedAt
+	current.StartedAt = 0
+	current.ImageId = ""
+	fixture.created = &metadataFixtureCreated{
+		listed: listed, sandbox: runtime.sandbox.GetStatus(), current: current,
+		taskCodes: [2]codes.Code{codes.NotFound, codes.NotFound},
+	}
+	return fixture, CreatedContainerIdentity{
+		Pod: pod, ContainerID: testContainerID, SandboxID: testSandboxID, ContainerName: testCRIName, Attempt: current.Metadata.Attempt,
+	}
+}
+
+func (f *metadataFixtureCreated) ListContainers(ctx context.Context, req *cri.ListContainersRequest) (*cri.ListContainersResponse, error) {
+	md, _ := metadata.FromIncomingContext(ctx)
+	if req.GetFilter().GetId() != testContainerID || len(md.Get(containerdNamespaceHeader)) != 0 ||
+		len(md.Get("containerd-lease")) != 0 || len(md.Get("x-untrusted")) != 0 {
+		return nil, errors.New("unexpected created container list request")
+	}
+	return &cri.ListContainersResponse{Containers: []*cri.Container{f.listed}}, nil
+}
+
+func (f *metadataFixtureCreated) PodSandboxStatus(_ context.Context, req *cri.PodSandboxStatusRequest) (*cri.PodSandboxStatusResponse, error) {
+	if req.GetPodSandboxId() != testSandboxID || req.GetVerbose() {
+		return nil, errors.New("unexpected created sandbox status request")
+	}
+	return &cri.PodSandboxStatusResponse{Status: f.sandbox}, nil
+}
+
+func (f *metadataFixtureCreated) ContainerStatus(_ context.Context, req *cri.ContainerStatusRequest) (*cri.ContainerStatusResponse, error) {
+	if req.GetContainerId() != testContainerID || req.GetVerbose() {
+		return nil, errors.New("unexpected created container status request")
+	}
+	if f.statusCalls.Add(1) == 2 && f.last != nil {
+		return &cri.ContainerStatusResponse{Status: f.last}, nil
+	}
+	return &cri.ContainerStatusResponse{Status: f.current}, nil
+}
+
+type metadataFixtureTasks struct {
+	tasks.UnimplementedTasksServer
+	*metadataFixtureCreated
+}
+
+func (f metadataFixtureTasks) Get(ctx context.Context, req *tasks.GetRequest) (*tasks.GetResponse, error) {
+	i := f.taskCalls.Add(1) - 1
+	if req.GetContainerID() != testContainerID || !containerdMetadataFixtureScope(ctx) || int(i) >= len(f.taskCodes) {
+		return nil, errors.New("unexpected created container task request")
+	}
+	if code := f.taskCodes[i]; code != codes.OK {
+		return nil, status.Error(code, "task query result")
+	}
+	return &tasks.GetResponse{}, nil
 }
 
 func containerdMetadataFixtureScope(ctx context.Context) bool {
@@ -296,6 +478,10 @@ func serveContainerdMetadataFixture(t *testing.T, fixture *containerdMetadataFix
 	containers.RegisterContainersServer(server, metadataFixtureContainers{containerdMetadataFixture: fixture})
 	images.RegisterImagesServer(server, metadataFixtureImages{containerdMetadataFixture: fixture})
 	content.RegisterContentServer(server, metadataFixtureContent{containerdMetadataFixture: fixture})
+	if fixture.created != nil {
+		cri.RegisterRuntimeServiceServer(server, fixture.created)
+		tasks.RegisterTasksServer(server, metadataFixtureTasks{metadataFixtureCreated: fixture.created})
+	}
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
 	return RuntimeConfig{Socket: path, NodeName: testCRIHost, PeerUID: uint32(os.Geteuid()), Timeout: time.Second}
