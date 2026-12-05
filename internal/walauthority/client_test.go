@@ -76,6 +76,92 @@ func TestWALAuthorityCurrentApprovalAndBoundary(t *testing.T) {
 	}
 }
 
+func TestWALAuthorityReservesReportAndProbeTransports(t *testing.T) {
+	const ordinaryLimit = 8
+	var opened atomic.Int32
+	arrived := make(chan struct{}, ordinaryLimit)
+	release := make(chan struct{})
+	probesArrived := make(chan struct{}, 2)
+	releaseProbes := make(chan struct{})
+	client := testClient(t, func(w http.ResponseWriter, req *http.Request) {
+		packet := testRequest(t, req)
+		if packet.Phase == confirmPhase {
+			probesArrived <- struct{}{}
+			select {
+			case <-releaseProbes:
+			case <-req.Context().Done():
+				return
+			}
+		} else if opened.Add(1) <= ordinaryLimit {
+			arrived <- struct{}{}
+			select {
+			case <-release:
+			case <-req.Context().Done():
+				return
+			}
+		}
+		writeReply(t, w, testReply(packet))
+	})
+	primary := testPrimary()
+	results := make(chan error, ordinaryLimit)
+	for range ordinaryLimit {
+		go func() {
+			_, err := client.Open(t.Context(), primary)
+			results <- err
+		}()
+	}
+	defer func() {
+		close(release)
+		for range ordinaryLimit {
+			if err := <-results; err != nil {
+				t.Errorf("ordinary Open: %v", err)
+			}
+		}
+	}()
+
+	wait, cancelWait := context.WithTimeout(t.Context(), time.Second)
+	defer cancelWait()
+	for range ordinaryLimit {
+		select {
+		case <-arrived:
+		case <-wait.Done():
+			t.Fatal("ordinary requests did not occupy all eight WAL connections")
+		}
+	}
+	heavy, cancelHeavy := context.WithTimeout(store.WithHeavyQuery(t.Context()), 100*time.Millisecond)
+	defer cancelHeavy()
+	if _, err := client.Open(heavy, primary); !errors.Is(err, errUnavailable) || opened.Load() != ordinaryLimit {
+		t.Fatalf("heavy request should share the occupied general transport: %v, %d requests entered", err, opened.Load())
+	}
+	report, cancelReport := context.WithTimeout(store.WithControllerReport(t.Context()), 750*time.Millisecond)
+	defer cancelReport()
+	approval, err := client.Open(report, primary)
+	if err != nil || approval.Generation != 23 {
+		t.Fatalf("report Open while ordinary connections were busy: %+v, %v", approval, err)
+	}
+
+	probe, cancelProbes := context.WithTimeout(store.WithReadinessProbe(t.Context()), 750*time.Millisecond)
+	defer cancelProbes()
+	boundary := store.WALBoundary{Primary: primary, InsertLSN: "A/FFFFFFF0"}
+	probeResults := make(chan error, 2)
+	for range 2 {
+		go func() { probeResults <- client.Confirm(probe, approval, boundary) }()
+	}
+	for range 2 {
+		select {
+		case <-probesArrived:
+		case <-probe.Done():
+			t.Fatal("both probe requests must reach the authority while ordinary connections are busy")
+		}
+	}
+	close(releaseProbes)
+	for range 2 {
+		if err := <-probeResults; err != nil {
+			t.Fatalf("probe Confirm while ordinary connections were busy: %v", err)
+		}
+	}
+}
+
 func TestWALAuthorityRejectsInvalidOpen(t *testing.T) {
 	t.Run("local sample rejected before transport", func(t *testing.T) {
 		client := testClient(t, func(http.ResponseWriter, *http.Request) {
@@ -232,13 +318,13 @@ func TestWALAuthoritySupersedesAnInflightOlderGeneration(t *testing.T) {
 	case <-time.After(defaultTimeout):
 		t.Fatal("first request did not reach the authority")
 	}
-	approval, err := client.Open(t.Context(), primary)
+	approval, err := client.Open(store.WithControllerReport(t.Context()), primary)
 	close(release)
 	if err != nil || approval.Generation != 24 {
 		t.Fatalf("new generation did not open: %+v, %v", approval, err)
 	}
-	if err := <-firstResult; err == nil {
-		t.Fatal("accepted older generation after observing the replacement")
+	if err := <-firstResult; !errors.Is(err, errApprovalChanged) {
+		t.Fatalf("older generation after observing a replacement in the report lane: %v", err)
 	}
 }
 
@@ -258,9 +344,15 @@ func TestWALAuthorityRejectsEquivocalGeneration(t *testing.T) {
 	if _, err := client.Open(t.Context(), primary); err != nil {
 		t.Fatal(err)
 	}
-	for _, attempt := range []string{"equivocation", "previous approval after equivocation"} {
-		if _, err := client.Open(t.Context(), primary); err == nil {
-			t.Fatalf("accepted %s", attempt)
+	for _, attempt := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"equivocation", store.WithControllerReport(t.Context())},
+		{"previous approval after equivocation", store.WithReadinessProbe(t.Context())},
+	} {
+		if _, err := client.Open(attempt.ctx, primary); !errors.Is(err, errApprovalChanged) {
+			t.Fatalf("expected changed approval for %s: %v", attempt.name, err)
 		}
 	}
 	if approval, err := client.Open(t.Context(), primary); err != nil || approval.Generation != 24 {

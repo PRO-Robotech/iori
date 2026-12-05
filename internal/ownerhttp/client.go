@@ -51,6 +51,7 @@ type Config struct {
 	Timeout           time.Duration
 	RequestLimit      int
 	ResponseLimit     int
+	ConnectionLimit   int // Zero uses the default of eight connections.
 }
 
 type Client struct {
@@ -66,8 +67,12 @@ func New(config Config) (*Client, error) {
 	if err != nil || !endpointPath.MatchString(config.Path) || path.Clean(config.Path) != config.Path ||
 		!ValidPeerURI(config.PeerURI) || config.RootCAs == nil || config.RootCAs.Equal(x509.NewCertPool()) ||
 		len(certificate.Certificate) == 0 || certificate.PrivateKey == nil || config.Timeout <= 0 ||
-		config.RequestLimit <= 0 || config.ResponseLimit <= 0 || int64(config.ResponseLimit) == math.MaxInt64 {
+		config.RequestLimit <= 0 || config.ResponseLimit <= 0 || int64(config.ResponseLimit) == math.MaxInt64 ||
+		config.ConnectionLimit < 0 || config.ConnectionLimit > maxOwnerConnections {
 		return nil, ErrInvalidConfig
+	}
+	if config.ConnectionLimit == 0 {
+		config.ConnectionLimit = maxOwnerConnections
 	}
 	endpoint, err := url.Parse(origin)
 	if err != nil {
@@ -125,7 +130,7 @@ func New(config Config) (*Client, error) {
 			Protocols:              protocols,
 			DisableKeepAlives:      true, // Each request has a fresh mTLS handshake.
 			DisableCompression:     true,
-			MaxConnsPerHost:        maxOwnerConnections,
+			MaxConnsPerHost:        config.ConnectionLimit,
 			MaxResponseHeaderBytes: 32 << 10,
 		},
 		Timeout:       config.Timeout,

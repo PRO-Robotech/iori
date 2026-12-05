@@ -44,7 +44,7 @@ func (s *Store) CheckDatabase(ctx context.Context) error {
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("finish database readiness check: %w", err)
 	}
-	_, err = openWAL(ctx, s.authority, session.Primary)
+	_, err = openWAL(WithReadinessProbe(ctx), s.authority, session.Primary)
 	if err != nil {
 		return err
 	}
@@ -71,6 +71,7 @@ func (s *Store) CheckMutationDurability(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	ctx = WithReadinessProbe(ctx)
 	approval, err := openWAL(ctx, s.authority, session.Primary)
 	if err != nil {
 		return err

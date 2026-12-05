@@ -10,22 +10,36 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-type requestPoolKey struct{}
-type requestPool uint8
+type requestClassKey struct{}
+
+// RequestClass selects local connection budgets for a serving request.
+type RequestClass uint8
 
 const (
-	heavyQueryPool requestPool = iota + 1
-	controllerReportPool
+	heavyQueryRequest RequestClass = iota + 1
+	ControllerReportRequest
+	ReadinessProbeRequest
 )
 
 // WithHeavyQuery selects the pool for a recognized, expensive public method.
 func WithHeavyQuery(ctx context.Context) context.Context {
-	return context.WithValue(ctx, requestPoolKey{}, heavyQueryPool)
+	return context.WithValue(ctx, requestClassKey{}, heavyQueryRequest)
 }
 
 // WithControllerReport selects the reserved pool for a private status or barrier report.
 func WithControllerReport(ctx context.Context) context.Context {
-	return context.WithValue(ctx, requestPoolKey{}, controllerReportPool)
+	return context.WithValue(ctx, requestClassKey{}, ControllerReportRequest)
+}
+
+// WithReadinessProbe selects the reserved WAL transport for serving probes.
+func WithReadinessProbe(ctx context.Context) context.Context {
+	return context.WithValue(ctx, requestClassKey{}, ReadinessProbeRequest)
+}
+
+// RequestClassFromContext reads the server-selected connection budget.
+func RequestClassFromContext(ctx context.Context) RequestClass {
+	class, _ := ctx.Value(requestClassKey{}).(RequestClass)
+	return class
 }
 
 // NewWithRequestPools separates connections while keeping the same authoritative
@@ -39,10 +53,10 @@ func NewWithRequestPools(ordinary, heavy, reports *pgxpool.Pool, authority WALAu
 }
 
 func (s *Store) requestPool(ctx context.Context) *pgxpool.Pool {
-	switch ctx.Value(requestPoolKey{}) {
-	case heavyQueryPool:
+	switch RequestClassFromContext(ctx) {
+	case heavyQueryRequest:
 		return s.heavy
-	case controllerReportPool:
+	case ControllerReportRequest:
 		return s.reports
 	default:
 		return s.pool

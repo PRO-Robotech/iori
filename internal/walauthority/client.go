@@ -25,6 +25,11 @@ const (
 	defaultTimeout = 2 * time.Second
 	maxTimeout     = 3 * time.Second
 	clockSkew      = 250 * time.Millisecond
+
+	// Ordinary and heavy requests share the default eight connections.
+	// A WAL client can use up to thirteen connections across these budgets.
+	reportConnections = 3
+	probeConnections  = 2
 )
 
 var (
@@ -51,6 +56,8 @@ type Client struct {
 	installationID string
 	timeout        time.Duration
 	transport      *ownerhttp.Client
+	reports        *ownerhttp.Client
+	probes         *ownerhttp.Client
 
 	mu         sync.Mutex
 	generation uint64
@@ -67,11 +74,22 @@ func New(config Config) (*Client, error) {
 	if !wireID.MatchString(config.InstallationID) || config.Timeout < 0 || config.Timeout > maxTimeout {
 		return nil, errInvalidConfig
 	}
-	transport, err := newTransport(config)
+	transport, err := newTransport(config, 0)
 	if err != nil {
 		return nil, err
 	}
-	return &Client{installationID: config.InstallationID, timeout: config.Timeout, transport: transport}, nil
+	reports, err := newTransport(config, reportConnections)
+	if err != nil {
+		return nil, err
+	}
+	probes, err := newTransport(config, probeConnections)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{
+		installationID: config.InstallationID, timeout: config.Timeout,
+		transport: transport, reports: reports, probes: probes,
+	}, nil
 }
 
 func (c *Client) Open(ctx context.Context, primary store.Primary) (store.WALApproval, error) {
