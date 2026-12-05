@@ -1,0 +1,277 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package routeledger
+
+import (
+	"context"
+	"errors"
+	"slices"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/PRO-Robotech/iori/internal/store"
+)
+
+type Store struct {
+	pool *pgxpool.Pool
+	wal  store.WALAuthority
+}
+
+// Open accepts a pool profile for the dedicated route ledger login. The caller
+// supplies the same protected primary and remote WAL authority as other owners.
+func Open(ctx context.Context, cfg *pgxpool.Config, wal store.WALAuthority) (*Store, error) {
+	if cfg == nil || wal == nil {
+		return nil, ErrUnavailable
+	}
+	cfg = cfg.Copy()
+	if cfg.ConnConfig.RuntimeParams == nil {
+		cfg.ConnConfig.RuntimeParams = make(map[string]string)
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = "pg_catalog, pg_temp"
+	validate := cfg.ConnConfig.ValidateConnect
+	cfg.ConnConfig.ValidateConnect = func(ctx context.Context, conn *pgconn.PgConn) error {
+		if err := pgconn.ValidateConnectTargetSessionAttrsPrimary(ctx, conn); err != nil {
+			return err
+		}
+		if validate != nil {
+			return validate(ctx, conn)
+		}
+		return nil
+	}
+	after := cfg.AfterConnect
+	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		if after != nil {
+			if err := after(ctx, conn); err != nil {
+				return err
+			}
+		}
+		return checkAdmission(ctx, conn)
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, ErrUnavailable
+	}
+	return &Store{pool: pool, wal: wal}, nil
+}
+
+func (s *Store) Close() { s.pool.Close() }
+
+func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
+	const sql = `SELECT current_user = session_user AND login.rolcanlogin AND NOT runtime.rolcanlogin
+		AND pg_catalog.pg_has_role(session_user, runtime.oid, 'USAGE')
+		AND NOT EXISTS (
+			SELECT FROM pg_catalog.pg_roles AS role
+			WHERE pg_catalog.pg_has_role(session_user, role.oid, 'MEMBER')
+			AND (role.rolsuper OR role.rolbypassrls OR role.rolcreaterole OR role.rolcreatedb OR role.rolreplication
+				OR role.rolname IN ('iori_owner', 'iori_runtime', 'iori_resolver', 'pg_database_owner',
+					'pg_read_all_data', 'pg_write_all_data', 'pg_read_server_files', 'pg_write_server_files',
+					'pg_execute_server_program') OR role.oid = database.datdba
+				OR pg_catalog.has_database_privilege(role.oid, database.oid, 'CREATE')
+				OR pg_catalog.has_schema_privilege(role.oid, schema.oid, 'CREATE')
+				OR EXISTS (
+					SELECT FROM pg_catalog.pg_class AS relation
+					WHERE relation.relnamespace = schema.oid AND relation.relname IN ('routes', 'commands', 'requests')
+					AND (role.oid = relation.relowner
+						OR pg_catalog.has_table_privilege(role.oid, relation.oid, 'UPDATE, DELETE, TRUNCATE, TRIGGER')
+						OR EXISTS (
+							SELECT FROM pg_catalog.pg_attribute AS col
+							WHERE col.attrelid = relation.oid AND col.attnum > 0 AND NOT col.attisdropped
+							AND NOT (relation.relname = 'routes' AND col.attname NOT IN ('scope_key', 'target_key', 'scope')
+								OR relation.relname = 'requests' AND col.attname = 'completed')
+							AND pg_catalog.has_column_privilege(role.oid, relation.oid, col.attnum, 'UPDATE')
+						))
+				))
+		)
+		AND (
+			SELECT count(*) = 3 AND bool_and(relation.relkind = 'r' AND relation.relpersistence = 'p'
+				AND NOT relation.relrowsecurity AND NOT pg_catalog.pg_has_role(session_user, relation.relowner, 'MEMBER')
+				AND pg_catalog.has_table_privilege(session_user, relation.oid, 'SELECT')
+				AND pg_catalog.has_table_privilege(session_user, relation.oid, 'INSERT')
+				AND EXISTS (
+					SELECT FROM pg_catalog.pg_trigger AS guard
+					WHERE guard.tgrelid = relation.oid AND guard.tgname = 'require_durable_write' AND guard.tgenabled = 'A'
+					AND guard.tgfoid = 'iori_route.require_durable_write()'::regprocedure
+					AND guard.tgtype = CASE WHEN relation.relname = 'commands' THEN 7 ELSE 23 END
+				)
+				AND (relation.relname <> 'requests' OR EXISTS (
+					SELECT FROM pg_catalog.pg_trigger AS guard
+					WHERE guard.tgrelid = relation.oid AND guard.tgname = 'guard_request_completion' AND guard.tgenabled = 'A'
+					AND guard.tgfoid = 'iori_route.guard_request_completion()'::regprocedure AND guard.tgtype = 23
+				))
+				AND EXISTS (
+					SELECT FROM pg_catalog.pg_constraint AS pk
+					WHERE pk.conrelid = relation.oid AND pk.contype = 'p' AND NOT pk.condeferrable
+					AND pg_catalog.pg_get_constraintdef(pk.oid) = CASE relation.relname
+						WHEN 'routes' THEN 'PRIMARY KEY (scope_key)'
+						WHEN 'requests' THEN 'PRIMARY KEY (scope_key, request_id)'
+						WHEN 'commands' THEN 'PRIMARY KEY (scope_key, command_id)' END
+				)
+				AND (relation.relname <> 'routes' OR EXISTS (
+					SELECT FROM pg_catalog.pg_constraint AS uniqueness
+					WHERE uniqueness.conrelid = relation.oid AND uniqueness.contype = 'u' AND NOT uniqueness.condeferrable
+					AND pg_catalog.pg_get_constraintdef(uniqueness.oid) = 'UNIQUE (target_key)'
+				))
+				AND NOT EXISTS (
+					SELECT FROM pg_catalog.pg_attribute AS col
+					WHERE col.attrelid = relation.oid AND col.attnum > 0 AND NOT col.attisdropped
+					AND pg_catalog.has_column_privilege(session_user, relation.oid, col.attnum, 'UPDATE')
+				IS DISTINCT FROM (relation.relname = 'routes' AND col.attname NOT IN ('scope_key', 'target_key', 'scope')
+						OR relation.relname = 'requests' AND col.attname = 'completed')
+				)
+			)
+			FROM pg_catalog.pg_class AS relation
+			WHERE relation.relnamespace = schema.oid AND relation.relname IN ('routes', 'commands', 'requests')
+		)
+		AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
+		AND pg_catalog.current_setting('server_encoding') = 'UTF8'
+		AND pg_catalog.current_setting('fsync') = 'on'
+		AND pg_catalog.current_setting('full_page_writes') = 'on'
+		AND pg_catalog.current_setting('synchronous_commit') IN ('on', 'remote_apply')
+	FROM pg_catalog.pg_roles AS login
+	CROSS JOIN pg_catalog.pg_roles AS runtime
+	CROSS JOIN pg_catalog.pg_database AS database
+	CROSS JOIN pg_catalog.pg_namespace AS schema
+	WHERE login.rolname = session_user AND runtime.rolname = 'iori_route_runtime'
+		AND database.datname = pg_catalog.current_database() AND schema.nspname = 'iori_route'`
+	var allowed bool
+	if err := conn.QueryRow(ctx, sql).Scan(&allowed); err != nil || !allowed {
+		return ErrUnavailable
+	}
+	return nil
+}
+
+type routeKey struct {
+	id    string
+	scope []byte
+}
+
+func transact[T any](ctx context.Context, s *Store, scope Scope, apply func(pgx.Tx, routeKey) (T, error)) (T, error) {
+	var result, zero T
+	if !scope.valid() {
+		return zero, ErrInvalid
+	}
+	id, body, err := hashedJSON("iori/route-scope/v1", scope)
+	if err != nil {
+		return zero, ErrInvalid
+	}
+	err = store.WithWAL(ctx, s.pool, s.wal, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
+		var err error
+		result, err = apply(tx, routeKey{id: id, scope: body})
+		return err == nil, err
+	})
+	switch err {
+	case nil:
+		return result, nil
+	case ErrUnavailable, ErrConflict, ErrStale, ErrNoBackend, ErrDrainRequired:
+		return zero, err
+	default:
+		return zero, ErrUnavailable
+	}
+}
+
+type routeState struct {
+	FenceState
+	barrierDigest *string
+	pool          []Backend
+}
+
+func lockRoute(ctx context.Context, tx pgx.Tx, key routeKey) (routeState, error) {
+	const sql = `SELECT generation, revision, targets_digest, controller_id, opened, barrier_digest, edge_version, pool
+		FROM ONLY iori_route.routes WHERE scope_key = $1 AND scope = $2::jsonb FOR UPDATE`
+	var state routeState
+	err := tx.QueryRow(ctx, sql, key.id, key.scope).Scan(&state.Fence.Generation, &state.Fence.Revision,
+		&state.Fence.TargetsDigest, &state.Fence.ControllerID, &state.Open, &state.barrierDigest, &state.EdgeVersion, &state.pool)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return routeState{}, ErrUnavailable
+	}
+	if err != nil {
+		return routeState{}, err
+	}
+	canonical, ok := canonicalPool(state.pool)
+	if !ok || !slices.Equal(canonical, state.pool) || !state.Fence.valid() || state.EdgeVersion < 1 ||
+		state.Open != (state.barrierDigest != nil) || (state.barrierDigest != nil && !digestPattern.MatchString(*state.barrierDigest)) {
+		return routeState{}, ErrUnavailable
+	}
+	return state, nil
+}
+
+// CloseFence closes pool mutations for a new assignment pair while leaving the
+// previous pool serving. A replay returns the current state of the exact pair.
+func (s *Store) CloseFence(ctx context.Context, scope Scope, fence Fence) (FenceState, error) {
+	if !fence.valid() {
+		return FenceState{}, ErrInvalid
+	}
+	target, _, err := hashedJSON("iori/route-target/v1", struct {
+		InstallationID, TargetID string
+		Address                  store.Address
+	}{scope.InstallationID, scope.TargetID, scope.Address})
+	if err != nil {
+		return FenceState{}, ErrInvalid
+	}
+	return transact(ctx, s, scope, func(tx pgx.Tx, key routeKey) (FenceState, error) {
+		const insert = `INSERT INTO iori_route.routes
+			(scope_key, target_key, scope, generation, revision, targets_digest, controller_id, opened, edge_version, pool)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, false, 1, '[]'::jsonb) ON CONFLICT (scope_key) DO NOTHING`
+		if _, err := tx.Exec(ctx, insert, key.id, target, key.scope, fence.Generation, fence.Revision, fence.TargetsDigest, fence.ControllerID); err != nil {
+			var sqlErr *pgconn.PgError
+			if errors.As(err, &sqlErr) && sqlErr.Code == "23505" && sqlErr.ConstraintName == "routes_target_key_key" {
+				return FenceState{}, ErrConflict
+			}
+			return FenceState{}, err
+		}
+		state, err := lockRoute(ctx, tx, key)
+		if err != nil || state.Fence == fence {
+			return state.FenceState, err
+		}
+		current := state.Fence
+		if fence.Generation < current.Generation || fence.Revision < current.Revision ||
+			(fence.Generation == current.Generation && (fence.Revision == current.Revision ||
+				fence.TargetsDigest != current.TargetsDigest || fence.ControllerID != current.ControllerID)) {
+			return FenceState{}, ErrStale
+		}
+		const advance = `UPDATE ONLY iori_route.routes SET generation = $2, revision = $3,
+			targets_digest = $4, controller_id = $5, opened = false, barrier_digest = NULL WHERE scope_key = $1`
+		_, err = tx.Exec(ctx, advance, key.id, fence.Generation, fence.Revision, fence.TargetsDigest, fence.ControllerID)
+		return FenceState{Fence: fence, EdgeVersion: state.EdgeVersion}, err
+	})
+}
+
+func (s *Store) OpenFence(ctx context.Context, scope Scope, fence Fence, permit OpeningPermit) (FenceState, error) {
+	if !fence.valid() || permit.Scope != scope || permit.Fence != fence ||
+		permit.ExpiresAt.Unix() <= 0 || !digestPattern.MatchString(permit.BarrierDigest) {
+		return FenceState{}, ErrInvalid
+	}
+	return transact(ctx, s, scope, func(tx pgx.Tx, key routeKey) (FenceState, error) {
+		state, err := lockRoute(ctx, tx, key)
+		if err != nil {
+			return FenceState{}, err
+		}
+		if state.Fence != fence {
+			return FenceState{}, ErrStale
+		}
+		if state.Open {
+			if *state.barrierDigest != permit.BarrierDigest {
+				return FenceState{}, ErrConflict
+			}
+			return state.FenceState, nil
+		}
+		const open = `UPDATE ONLY iori_route.routes SET opened = true, barrier_digest = $2
+			WHERE scope_key = $1 AND pg_catalog.clock_timestamp() < $3`
+		changed, err := tx.Exec(ctx, open, key.id, permit.BarrierDigest, permit.ExpiresAt)
+		if err != nil {
+			return FenceState{}, err
+		}
+		if changed.RowsAffected() != 1 {
+			return FenceState{}, ErrStale
+		}
+		state.Open = true
+		return state.FenceState, nil
+	})
+}
