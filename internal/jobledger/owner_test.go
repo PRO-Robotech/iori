@@ -1,0 +1,293 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package jobledger
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/PRO-Robotech/iori/internal/store"
+)
+
+func TestOwnerSealsNameBeforeDelayedJobCreate(t *testing.T) {
+	owner, _, backend, gate, key := newJobFixture(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	backend.beforeCreate = func(ctx context.Context) error {
+		close(entered)
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, err := owner.Start(t.Context(), gate, key, fixtureDefinition)
+		result <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-result:
+		t.Fatalf("Job did not reach dispatch: %v", err)
+	case <-t.Context().Done():
+		t.Fatal(t.Context().Err())
+	}
+	next := successor(gate)
+	if _, err := owner.Close(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := owner.Seal(t.Context(), next, key)
+	if err != nil || entry.State != Fenced || entry.Object != (Physical{UID: "sentinel-uid", Kind: PhysicalFence}) {
+		t.Fatalf("expected retained sentinel: %+v, %v", entry, err)
+	}
+	opened, err := owner.Open(t.Context(), next)
+	if err != nil || !opened.Open {
+		t.Fatalf("confirmed sentinel did not clear the barrier: %+v, %v", opened, err)
+	}
+	close(release)
+	if err := <-result; !errors.Is(err, ErrStale) {
+		t.Fatalf("old caller did not lose its gate: %v", err)
+	}
+	replay, err := owner.Start(t.Context(), opened, key, fixtureDefinition)
+	if err != nil || replay != entry || backend.starts.Load() != 1 || backend.fences.Load() != 1 {
+		t.Fatalf("one confirmed sentinel expected: %+v, err %v, calls %d/%d", replay, err, backend.starts.Load(), backend.fences.Load())
+	}
+}
+
+func TestOwnerRecoversRealJobAfterLostResponse(t *testing.T) {
+	owner, _, backend, gate, key := newJobFixture(t)
+	backend.loseStartResponse = true
+	entry, err := owner.Start(t.Context(), gate, key, fixtureDefinition)
+	if err != nil || entry.State != Created || entry.Object != (Physical{UID: "original-uid", Kind: PhysicalRun}) {
+		t.Fatalf("lost response must recover the original UID: %+v, %v", entry, err)
+	}
+	replay, err := owner.Start(t.Context(), gate, key, fixtureDefinition)
+	if err != nil || replay != entry || backend.starts.Load() != 1 {
+		t.Fatalf("logical run replay dispatched again: %+v, %v", replay, err)
+	}
+	if _, err := owner.Start(t.Context(), gate, key, "sha256:"+strings.Repeat("2", 64)); !errors.Is(err, ErrConflict) {
+		t.Fatalf("another definition under the same key must conflict: %v", err)
+	}
+	next := successor(gate)
+	if _, err := owner.Close(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	result, err := owner.Seal(t.Context(), next, key)
+	if err != nil || result != entry || backend.fences.Load() != 0 {
+		t.Fatalf("closing changed the original winner: %+v, %v", result, err)
+	}
+	if _, err := owner.Open(t.Context(), next); !errors.Is(err, ErrStale) {
+		t.Fatalf("unresolved real Job must hold the barrier: %v", err)
+	}
+}
+
+func TestOwnerDoesNotRepeatUncertainJobOrFencePermission(t *testing.T) {
+	owner, ledger, backend, gate, key := newJobFixture(t)
+	ledger.loseReservation = true
+	if _, err := owner.Start(t.Context(), gate, key, fixtureDefinition); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("withheld WAL proof must fail closed: %v", err)
+	}
+	if _, err := owner.Start(t.Context(), gate, key, fixtureDefinition); !errors.Is(err, ErrSlotEmpty) {
+		t.Fatalf("repeat should observe the empty physical slot: %v", err)
+	}
+	next := successor(gate)
+	if _, err := owner.Close(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	ledger.loseFenceClaim = true
+	if _, err := owner.Seal(t.Context(), next, key); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("fence WAL proof must fail closed: %v", err)
+	}
+	if _, err := owner.Seal(t.Context(), next, key); !errors.Is(err, ErrSlotEmpty) {
+		t.Fatalf("repeat must keep awaiting the known name: %v", err)
+	}
+	if backend.starts.Load() != 0 || backend.fences.Load() != 0 {
+		t.Fatal("a missing durable confirmation dispatched a Kubernetes request")
+	}
+}
+
+var fixtureDefinition = "sha256:" + strings.Repeat("1", 64)
+
+func newJobFixture(t *testing.T) (*Owner, *fixtureJournal, *fixtureBackend, Gate, Key) {
+	t.Helper()
+	addr := store.Address{AccountID: "account", ProjectID: "project", ApplicationID: "application", EnvironmentID: "environment"}
+	scope := Scope{InstallationID: "installation", OwnerID: "owner", TargetID: "slot", Address: addr}
+	gate := Gate{Scope: scope, Pair: Pair{Generation: 1, Revision: 1, TargetsDigest: fixtureDefinition}, ControllerID: "old-controller", Open: true}
+	ledger := &fixtureJournal{gate: gate}
+	backend := new(fixtureBackend)
+	owner, err := NewOwner(scope, ledger, backend, fixtureAuthority{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return owner, ledger, backend, gate, Key{InstallationID: scope.InstallationID, Address: addr, ComponentID: "worker", RunKey: "R1"}
+}
+
+func successor(gate Gate) Gate {
+	gate.Pair.Generation++
+	gate.ControllerID = "successor"
+	gate.Open = false
+	return gate
+}
+
+type fixtureJournal struct {
+	mu                              sync.Mutex
+	gate                            Gate
+	entry                           *Entry
+	loseReservation, loseFenceClaim bool
+}
+
+func (j *fixtureJournal) Read(context.Context, Key) (*Entry, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.entry == nil {
+		return nil, nil
+	}
+	entry := *j.entry
+	return &entry, nil
+}
+
+func (j *fixtureJournal) ReadGate(context.Context, Scope) (*Gate, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	gate := j.gate
+	return &gate, nil
+}
+
+func (j *fixtureJournal) Reserve(_ context.Context, ticket Ticket) (Entry, bool, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if !j.gate.Open || j.gate.Pair != ticket.Pair {
+		return Entry{}, false, ErrStale
+	}
+	if j.entry != nil {
+		return *j.entry, false, nil
+	}
+	j.entry = &Entry{Ticket: ticket, State: Reserved}
+	if j.loseReservation {
+		return Entry{}, false, ErrUnavailable
+	}
+	return *j.entry, true, nil
+}
+
+func (j *fixtureJournal) Resolve(_ context.Context, ticket Ticket, object Physical) (Entry, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.entry.Ticket != ticket || (j.entry.State != Reserved && j.entry.Object != object) {
+		return Entry{}, ErrConflict
+	}
+	j.entry.Object = object
+	if object.Kind == PhysicalRun {
+		j.entry.State = Created
+	} else {
+		j.entry.State = Fenced
+	}
+	return *j.entry, nil
+}
+
+func (j *fixtureJournal) Close(_ context.Context, gate Gate) (Gate, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.gate = gate
+	return gate, nil
+}
+
+func (j *fixtureJournal) Open(_ context.Context, gate Gate) (Gate, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.entry != nil && j.entry.State != Fenced {
+		return Gate{}, ErrStale
+	}
+	gate.Open = true
+	j.gate = gate
+	return gate, nil
+}
+
+func (j *fixtureJournal) Pending(context.Context, Scope) ([]Entry, error) {
+	entry, err := j.Read(context.Background(), Key{})
+	if err != nil || entry == nil || entry.State == Fenced {
+		return nil, err
+	}
+	return []Entry{*entry}, nil
+}
+
+func (j *fixtureJournal) ClaimFence(_ context.Context, gate Gate, ticket Ticket) (bool, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.gate != gate || j.entry.Ticket != ticket {
+		return false, ErrStale
+	}
+	if j.entry.FenceClaimed {
+		return false, nil
+	}
+	j.entry.FenceClaimed = true
+	if j.loseFenceClaim {
+		return false, ErrUnavailable
+	}
+	return true, nil
+}
+
+type fixtureBackend struct {
+	mu                sync.Mutex
+	object            Physical
+	beforeCreate      func(context.Context) error
+	loseStartResponse bool
+	starts, fences    atomic.Int32
+}
+
+func (b *fixtureBackend) Read(context.Context, Ticket) (Physical, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.object.UID == "" {
+		return Physical{}, ErrSlotEmpty
+	}
+	return b.object, nil
+}
+
+func (b *fixtureBackend) Create(ctx context.Context, _ Ticket, _ json.RawMessage) error {
+	b.starts.Add(1)
+	if b.beforeCreate != nil {
+		if err := b.beforeCreate(ctx); err != nil {
+			return err
+		}
+	}
+	if err := b.install(Physical{UID: "original-uid", Kind: PhysicalRun}); err != nil {
+		return err
+	}
+	if b.loseStartResponse {
+		return ErrUnavailable
+	}
+	return nil
+}
+
+func (b *fixtureBackend) InstallFence(context.Context, Ticket) error {
+	b.fences.Add(1)
+	return b.install(Physical{UID: "sentinel-uid", Kind: PhysicalFence})
+}
+
+func (b *fixtureBackend) install(object Physical) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.object.UID != "" {
+		return ErrConflict
+	}
+	b.object = object
+	return nil
+}
+
+type fixtureAuthority struct{}
+
+func (fixtureAuthority) AuthorizeGate(context.Context, Action, Gate) error { return nil }
+
+func (fixtureAuthority) AuthorizeRun(context.Context, Gate, Key, string) error { return nil }
+
+func (fixtureAuthority) Plan(_ context.Context, _ Gate, key Key, _ string) (Plan, error) {
+	return Plan{Slot: Slot{ClusterID: "cluster", Namespace: key.Address.AccountID, NamespaceUID: "namespace-uid"},
+		ImageDigest: fixtureDefinition, PodTemplate: json.RawMessage(`{"spec":{"restartPolicy":"Never"}}`)}, nil
+}
