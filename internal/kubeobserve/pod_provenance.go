@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"slices"
 	"unicode/utf8"
@@ -85,6 +86,19 @@ func NewPodProvenanceReader(cfg PodProvenanceConfig) (*PodProvenanceReader, erro
 // the object versions. Otherwise the returned controller is Pod metadata.
 func (r *PodProvenanceReader) Get(ctx context.Context, query PodProvenanceQuery) (PodProvenance, error) {
 	return r.get(ctx, query, nil)
+}
+
+// SameCollection verifies that UID-specific reads and the complete inventory
+// use the same installed Kube API and exact namespace/label selector.
+func (r *PodProvenanceReader) SameCollection(list *Reader) bool {
+	if r == nil || r.http == nil || !list.Matches(r.namespace, r.matchLabels) || list.http == nil ||
+		list.endpoint.Host != r.origin.Host || list.endpoint.Scheme != r.origin.Scheme {
+		return false
+	}
+	podTransport, ok := r.http.Transport.(*http.Transport)
+	listTransport, listOK := list.http.Transport.(*http.Transport)
+	return ok && listOK && podTransport.TLSClientConfig != nil && listTransport.TLSClientConfig != nil &&
+		podTransport.TLSClientConfig.RootCAs.Equal(listTransport.TLSClientConfig.RootCAs)
 }
 
 // CheckNode binds a Pod's node name to the current Node UID at this reader's

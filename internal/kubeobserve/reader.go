@@ -151,6 +151,11 @@ func dnsSubdomain(name string) bool {
 	return len(name) <= 253 && dnsName.MatchString(name)
 }
 
+// Matches checks the installed namespace and exact matchLabels selector.
+func (r *Reader) Matches(namespace string, labels map[string]string) bool {
+	return r != nil && r.namespace == namespace && maps.Equal(r.matchLabels, labels)
+}
+
 // List starts a Most Recent Kubernetes LIST and returns a complete snapshot at
 // its collection ResourceVersion. A failed page invalidates the entire read.
 func (r *Reader) List(ctx context.Context) (Snapshot, error) {

@@ -5,6 +5,7 @@ package kubeobserve
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"reflect"
@@ -75,6 +76,32 @@ func TestGetAdmittedFromAuditJoinsPinnedDeploymentProvenance(t *testing.T) {
 	if err != nil || got.Deployment.UID != "deployment-a" || got.Pod.UID != query.UID ||
 		got.AuditID != admittedTestAuditID || !podShapeDigest.MatchString(got.TemplateDigest) || requests.Load() != 10 {
 		t.Fatalf("admitted Pod = %#v, API requests = %d, error = %v", got, requests.Load(), err)
+	}
+}
+
+func TestVerifyAdmittedDeploymentRequiresItsExactSelector(t *testing.T) {
+	for _, narrowed := range []bool{false, true} {
+		query, admitted, event := admittedPodFixture(t)
+		responses := deploymentProvenanceFixture()
+		responses[4], responses[5] = admitted[2], admitted[2]
+		selector := `{"matchLabels":{"iori.example/component":"worker"}}`
+		if narrowed {
+			selector = `{"matchLabels":{"iori.example/component":"worker","pod-template-hash":"new"}}`
+		}
+		deployment := strings.TrimSuffix(provenanceDeployment, "}") + `,"spec":{"selector":` + selector + "}}"
+		responses[2].body, responses[7].body = deployment, deployment
+		reader, _ := provenanceReaderFixture(t, responses, func(cfg *PodProvenanceConfig) {
+			pin := deploymentProvenancePin()
+			cfg.Deployment = &pin
+		})
+		got, err := reader.VerifyAdmittedLaunch(t.Context(), query, []byte(event), func(json.RawMessage) error { return nil })
+		if narrowed {
+			if !errors.Is(err, ErrPodProvenanceMismatch) || got.Pod.UID != "" {
+				t.Fatalf("accepted a narrowed selector: uid=%q err=%v", got.Pod.UID, err)
+			}
+		} else if err != nil || got.Pod.UID != query.UID {
+			t.Fatalf("exact selector: uid=%q err=%v", got.Pod.UID, err)
+		}
 	}
 }
 

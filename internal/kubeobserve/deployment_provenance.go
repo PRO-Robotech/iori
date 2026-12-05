@@ -45,7 +45,7 @@ func (r *PodProvenanceReader) readDeploymentPod(ctx context.Context, credential 
 	deployment := OwnerReference{
 		APIVersion: "apps/v1", Kind: "Deployment", Name: r.deployment.Name, UID: r.deployment.UID, Controller: true,
 	}
-	deploymentVersion, _, err := r.readAppsController(ctx, credential, "deployments", deployment)
+	deploymentVersion, _, err := r.readAppsController(ctx, credential, "deployments", deployment, verify != nil)
 	if err != nil {
 		return PodProvenance{}, err
 	}
@@ -71,7 +71,7 @@ func (r *PodProvenanceReader) readDeploymentPod(ctx context.Context, credential 
 	if seenReplicaSetVersion != replicaSetVersion {
 		return PodProvenance{}, ErrPodProvenanceMismatch
 	}
-	seenDeploymentVersion, _, err := r.readAppsController(ctx, credential, "deployments", deployment)
+	seenDeploymentVersion, _, err := r.readAppsController(ctx, credential, "deployments", deployment, verify != nil)
 	if err != nil {
 		return PodProvenance{}, err
 	}
@@ -86,7 +86,7 @@ func (r *PodProvenanceReader) readDeploymentPod(ctx context.Context, credential 
 }
 
 func (r *PodProvenanceReader) readReplicaSet(ctx context.Context, credential string, replicaSet, deployment OwnerReference) (ResourceVersion, error) {
-	version, owners, err := r.readAppsController(ctx, credential, "replicasets", replicaSet)
+	version, owners, err := r.readAppsController(ctx, credential, "replicasets", replicaSet, false)
 	if err != nil {
 		return "", err
 	}
@@ -96,7 +96,7 @@ func (r *PodProvenanceReader) readReplicaSet(ctx context.Context, credential str
 	return version, nil
 }
 
-func (r *PodProvenanceReader) readAppsController(ctx context.Context, credential, resource string, expected OwnerReference) (ResourceVersion, []OwnerReference, error) {
+func (r *PodProvenanceReader) readAppsController(ctx context.Context, credential, resource string, expected OwnerReference, verifySelector bool) (ResourceVersion, []OwnerReference, error) {
 	path := "/apis/apps/v1/namespaces/" + r.namespace + "/" + resource + "/" + expected.Name
 	raw, err := r.readJSON(ctx, credential, path)
 	if err != nil {
@@ -123,6 +123,14 @@ func (r *PodProvenanceReader) readAppsController(ctx context.Context, credential
 	}
 	if name != expected.Name || namespace != r.namespace || uid != expected.UID || deleting != nil {
 		return "", nil, ErrPodProvenanceMismatch
+	}
+	if verifySelector {
+		var spec, selector json.RawMessage
+		if readObject(raw, map[string]any{"spec": &spec}) != nil ||
+			readObject(spec, map[string]any{"selector": &selector}) != nil ||
+			!routedSelectorMatches(selector, r.matchLabels) {
+			return "", nil, ErrPodProvenanceMismatch
+		}
 	}
 	return version, owners, nil
 }

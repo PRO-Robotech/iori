@@ -56,6 +56,14 @@ func (a *ApprovedLaunch) IsDeployment(name, uid string) bool {
 	return a != nil && uid != "" && a.deploymentName == name && a.deploymentUID == uid
 }
 
+// SelectorLabels returns the exact installed Deployment matchLabels.
+func (a *ApprovedLaunch) SelectorLabels() map[string]string {
+	if a == nil {
+		return nil
+	}
+	return maps.Clone(a.expected.Metadata.Labels)
+}
+
 // VerifyPod is called on the persisted Pod from the trusted Kubernetes API,
 // after matching its UID and structural admission audit record. No raw Pod
 // data, private Vault locators or arguments are returned.
@@ -73,6 +81,7 @@ func (a *ApprovedLaunch) VerifyPod(raw json.RawMessage) error {
 type launchPod struct {
 	Metadata struct {
 		Annotations map[string]string `json:"annotations"`
+		Labels      map[string]string `json:"labels"`
 	} `json:"metadata"`
 	Spec struct {
 		ServiceAccount string            `json:"serviceAccountName"`

@@ -132,7 +132,8 @@ func (s *SnapshotSampler) read(ctx context.Context) (snapshotRead, error) {
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
 	approved, err := s.Renderer.RenderApprovedLaunch(ctx, s.Key, target, plan)
-	if err != nil || plan.ComponentID != s.ComponentID || !hasEvidenceTarget(target, s.EvidenceTarget) {
+	if err != nil || plan.ComponentID != s.ComponentID || !hasEvidenceTarget(target, s.EvidenceTarget) ||
+		!s.Kubernetes.Matches(s.Key.Address.AccountID, approved.SelectorLabels()) || !s.Pods.SameCollection(s.Kubernetes) {
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
 	component, imageDigest, fingerprint, err := launchComponent(target, s.ComponentID)
