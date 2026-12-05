@@ -11,7 +11,7 @@ import (
 
 const finalPod = `{
   "apiVersion":"v1","kind":"Pod",
-  "metadata":{"name":"worker","namespace":"account","uid":"ab0d28de-91a7-4ed6-8bf8-132ff9dc772b",
+  "metadata":{"name":"worker","namespace":"account","uid":"ab0d28de-91a7-4ed6-8bf8-132ff9dc772b","generation":1,
     "labels":{"component":"web","revision":"7"},"annotations":{"vault.hashicorp.com/role":"old-role"},
     "ownerReferences":[{"kind":"Job","uid":"job-uid","controller":true}]},
   "spec":{"serviceAccountName":"app-a","activeDeadlineSeconds":9007199254740992,
@@ -25,7 +25,7 @@ func TestPodShapeKeepsExecutionFieldsAcrossBinding(t *testing.T) {
   "spec":{"nodeName":"worker-node","activeDeadlineSeconds":9007199254740992,"serviceAccountName":"app-a",
     "containers":[{"name":"app","image":"registry.test/project:v1","args":["one","two"]}]},
   "metadata":{"resourceVersion":"500","creationTimestamp":"2026-12-05T00:00:00Z","managedFields":[],
-    "namespace":"account","name":"worker","uid":"ab0d28de-91a7-4ed6-8bf8-132ff9dc772b",
+    "namespace":"account","name":"worker","uid":"ab0d28de-91a7-4ed6-8bf8-132ff9dc772b","generation":1,
     "ownerReferences":[{"controller":true,"uid":"job-uid","kind":"Job"}],
     "annotations":{"vault.hashicorp.com/role":"old-role"},"labels":{"revision":"7","component":"web"}}}
 `
@@ -44,6 +44,7 @@ func TestPodShapeKeepsExecutionFieldsAcrossBinding(t *testing.T) {
 	for _, test := range []struct{ name, from, to string }{
 		{"different UID", "ab0d28de-91a7-4ed6-8bf8-132ff9dc772b", "86e03187-296a-444a-bd6e-134f3d79cd6f"},
 		{"different owner", `"job-uid"`, `"other-owner"`},
+		{"different Pod generation", `"generation":1`, `"generation":2`},
 		{"Vault role", `"old-role"`, `"other-role"`},
 		{"revision label", `"revision":"7"`, `"revision":"8"`},
 		{"container image", "registry.test/project:v1", "registry.test/project:v2"},

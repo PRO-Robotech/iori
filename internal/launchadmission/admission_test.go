@@ -40,6 +40,12 @@ func TestOnlyAllowedRealFinalCreateEmitsStructuralPodShape(t *testing.T) {
 	}{
 		{name: "validating create", route: "/validate", request: req, allowed: true, emit: true},
 		{name: "mutating create", route: "/mutate", request: req, allowed: true},
+		{name: "missing object identity", route: "/validate", request: testRequest(final), allowed: true},
+		{name: "prebound create", route: "/validate", request: func() request {
+			copy := req
+			copy.Object = bytes.Replace(req.Object, []byte(`"spec":{`), []byte(`"spec":{"nodeName":"node-1",`), 1)
+			return copy
+		}(), allowed: true},
 		{name: "dry run", route: "/validate", request: func() request {
 			copy := req
 			copy.DryRun = true
