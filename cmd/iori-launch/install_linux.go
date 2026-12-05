@@ -37,6 +37,13 @@ func installLauncher(directory, binary *os.File) error {
 		return errors.New("invalid launcher executable")
 	}
 	destination := int(directory.Fd())
+	installed, err := checkInstalledLauncher(destination, binary, info.Size())
+	if err != nil {
+		return err
+	}
+	if installed {
+		return directory.Sync()
+	}
 	temporary := ".iori-launch-" + rand.Text()
 	fd, err := unix.Openat(destination, temporary, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
 	if err != nil {
@@ -46,8 +53,7 @@ func installLauncher(directory, binary *os.File) error {
 	defer file.Close()
 	defer unix.Unlinkat(destination, temporary, 0)
 
-	hash := sha256.New()
-	written, err := io.Copy(io.MultiWriter(file, hash), io.NewSectionReader(binary, 0, info.Size()))
+	written, err := io.Copy(file, io.NewSectionReader(binary, 0, info.Size()))
 	if err != nil || written != info.Size() {
 		return errors.New("cannot copy the launcher executable")
 	}
@@ -59,9 +65,13 @@ func installLauncher(directory, binary *os.File) error {
 	}
 	// Publish a complete executable without overwriting an existing entry.
 	// An exact repeat is safe after an init restart.
-	if err := unix.Linkat(destination, temporary, destination, installName, 0); err != nil {
-		if !errors.Is(err, unix.EEXIST) || !sameInstalledLauncher(destination, written, hash.Sum(nil)) {
+	if err := unix.Renameat2(destination, temporary, destination, installName, unix.RENAME_NOREPLACE); err != nil {
+		if !errors.Is(err, unix.EEXIST) {
 			return errors.New("cannot publish the launcher executable")
+		}
+		installed, err := checkInstalledLauncher(destination, binary, info.Size())
+		if err != nil || !installed {
+			return errors.New("conflicting launcher executable")
 		}
 	}
 	if err := directory.Sync(); err != nil {
@@ -70,18 +80,29 @@ func installLauncher(directory, binary *os.File) error {
 	return nil
 }
 
-func sameInstalledLauncher(directory int, size int64, digest []byte) bool {
-	fd, err := unix.Openat(directory, installName, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+func checkInstalledLauncher(directory int, binary *os.File, size int64) (bool, error) {
+	fd, err := unix.Openat(directory, installName, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return false, nil
+	}
 	if err != nil {
-		return false
+		return false, errors.New("cannot inspect the installed launcher")
 	}
 	file := os.NewFile(uintptr(fd), installName)
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil || info.Mode() != 0555 || info.Size() != size {
-		return false
+		return false, errors.New("conflicting launcher executable")
 	}
-	hash := sha256.New()
-	read, err := io.Copy(hash, io.LimitReader(file, size+1))
-	return err == nil && read == size && bytes.Equal(hash.Sum(nil), digest)
+	expected := sha256.New()
+	sourceBytes, err := io.Copy(expected, io.NewSectionReader(binary, 0, size))
+	if err != nil || sourceBytes != size {
+		return false, errors.New("cannot hash the launcher executable")
+	}
+	actual := sha256.New()
+	read, err := io.Copy(actual, io.LimitReader(file, size+1))
+	if err != nil || read != size || !bytes.Equal(actual.Sum(nil), expected.Sum(nil)) {
+		return false, errors.New("conflicting launcher executable")
+	}
+	return true, nil
 }
