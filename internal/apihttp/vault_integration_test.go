@@ -21,10 +21,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/PRO-Robotech/corelib/ids"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -40,8 +43,11 @@ import (
 )
 
 const (
-	w3Secrets = "/iori/v1/secrets"
-	w3Configs = "/iori/v1/configs"
+	w3Secrets           = "/iori/v1/secrets"
+	w3Configs           = "/iori/v1/configs"
+	w3ForeignSubject    = "o08-vault-foreign-subject"
+	w3ForeignAccount    = "o08-vault-foreign-account"
+	w3FixtureAccountTwo = "acc-00000000000000002"
 )
 
 var w3VaultAddress = store.Address{
@@ -50,26 +56,63 @@ var w3VaultAddress = store.Address{
 
 type w3VaultAuthority struct {
 	*testAuthorities
-	mu            sync.Mutex
-	registrations map[string]service.VaultRegistrationQuery
-	readValues    bool
-	deleteItems   bool
-	maintenance   bool
+	mu                  sync.Mutex
+	registrations       map[string]service.VaultRegistrationQuery
+	readValues          bool
+	deleteItems         bool
+	maintenance         bool
+	deniedRelation      string
+	unavailableRelation string
+	permissionGate      atomic.Pointer[w3VaultPermissionGate]
+}
+
+type w3VaultPermissionGate struct {
+	relation string
+	arrived  chan struct{}
+	release  chan struct{}
+	started  atomic.Int32
+}
+
+func (a *w3VaultAuthority) Authenticate(ctx context.Context, bearer string) (access.Actor, error) {
+	switch bearer {
+	case w3ForeignSubject:
+		actor, err := a.testAuthorities.Authenticate(ctx, fixtureToken)
+		actor.SubjectID = "user:other"
+		return actor, err
+	case w3ForeignAccount:
+		actor, err := a.testAuthorities.Authenticate(ctx, fixtureToken)
+		actor.AccountID = w3FixtureAccountTwo
+		return actor, err
+	default:
+		return a.testAuthorities.Authenticate(ctx, bearer)
+	}
 }
 
 func (a *w3VaultAuthority) Check(ctx context.Context, actor access.Actor, object, relation string) (bool, error) {
-	if actor.SubjectID == "user:dl01" && actor.ClientID == "dl01" {
+	if actor.ClientID == "dl01" && (actor.SubjectID == "user:dl01" || actor.SubjectID == "user:other") {
+		if gate := a.permissionGate.Load(); gate != nil && relation == gate.relation && gate.started.Add(1) <= 2 {
+			gate.arrived <- struct{}{}
+			select {
+			case <-gate.release:
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if relation == a.unavailableRelation {
+			return false, access.ErrUnavailable
+		}
+		if relation == a.deniedRelation {
+			return false, nil
+		}
 		switch relation {
 		case "v_createsecret", "v_listsecrets", "v_createconfig":
 			return object == "iori_environment:"+fixtureEnvironment, nil
 		case "v_closevaultintent", "v_readaudit":
-			a.mu.Lock()
-			defer a.mu.Unlock()
 			return a.maintenance && object == "iori_environment:"+fixtureEnvironment, nil
 		case "v_readsecret", "v_readsecretvalue", "v_readconfig", "v_readconfigvalues", "v_updatesecret", "v_updateconfig",
 			"v_usesecret", "v_useconfig", "v_deletesecret", "v_deleteconfig":
-			a.mu.Lock()
-			defer a.mu.Unlock()
 			kind, id, _ := strings.Cut(object, ":")
 			registration, ok := a.registrations[id]
 			if !ok || kind != "iori_"+registration.Kind {
@@ -97,18 +140,53 @@ func (a *w3VaultAuthority) CheckVaultRegistration(_ context.Context, query servi
 	return registration, service.VaultRegistered, nil
 }
 
+func (a *w3VaultAuthority) register(kind, id string, source time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.registrations[id] = service.VaultRegistrationQuery{
+		Address: w3VaultAddress, Kind: kind, ItemID: id, SourceVersion: source.UTC().Format(time.RFC3339),
+	}
+}
+
+type w3VaultWAL struct {
+	*testAuthorities
+	admin          *pgxpool.Pool
+	unconfirmedKey atomic.Pointer[string]
+}
+
+func (w *w3VaultWAL) Confirm(ctx context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
+	if err := w.testAuthorities.Confirm(ctx, approval, boundary); err != nil {
+		return err
+	}
+	key := w.unconfirmedKey.Load()
+	if key == nil {
+		return nil
+	}
+	// The independent fixture connection sees the committed intent before denying confirmation.
+	var committed bool
+	if err := w.admin.QueryRow(ctx, `SELECT EXISTS (SELECT FROM iori.vault_intents
+		WHERE idempotency_key = $1 AND state = 'COMMITTED')`, *key).Scan(&committed); err != nil {
+		return err
+	}
+	if committed {
+		return fmt.Errorf("test WAL evidence withheld after Vault commit for %s", *key)
+	}
+	return nil
+}
+
 type w3VaultOwner struct {
 	t *testing.T
 
-	mu              sync.Mutex
-	grants          []vaultkv.GrantRequest
-	pending         map[string]vaultkv.GrantRequest
-	tokens          map[string]vaultkv.GrantRequest
-	data            map[string]map[string]string
-	loseSecretReply bool
-	failSubkeys     bool
-	denyWriteGrant  bool
-	afterRetireCAS  func()
+	mu               sync.Mutex
+	grants           []vaultkv.GrantRequest
+	pending          map[string]vaultkv.GrantRequest
+	tokens           map[string]vaultkv.GrantRequest
+	data             map[string]map[string]string
+	loseSecretReply  bool
+	failSubkeys      bool
+	denyWriteGrant   bool
+	afterRetireCAS   func()
+	concurrentWrites bool
 }
 
 var w3VaultPolicyDigest = strings.Repeat("a", 64)
@@ -193,7 +271,9 @@ func (o *w3VaultOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if exists {
-			o.t.Error("recovery attempted a second CAS on an occupied path")
+			if !o.concurrentWrites {
+				o.t.Error("recovery attempted a second CAS on an occupied path")
+			}
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
@@ -216,9 +296,16 @@ func (o *w3VaultOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"data":{%s}}`, metadata)
 	case grant.Operation == vaultkv.OperationSubkeysRead && r.Method == http.MethodGet && r.URL.Path == "/v1/kv/subkeys/"+grant.Path:
 		recovering := grant.Purpose == vaultkv.PurposeRecover
-		if r.Header.Get("X-Vault-Forward") != "" || !exists || (recovering && !w3VaultMarkerMatches(data, grant.MarkerDigest)) {
+		if r.Header.Get("X-Vault-Forward") != "" || (exists && recovering && !w3VaultMarkerMatches(data, grant.MarkerDigest)) {
 			o.t.Error("recovery did not prove the reserved marker against the active owner")
 			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if !exists {
+			if !o.concurrentWrites {
+				o.t.Error("recovery did not prove the reserved marker against the active owner")
+			}
+			w.WriteHeader(http.StatusNotFound)
 			return
 		}
 		if recovering && o.failSubkeys {
@@ -260,6 +347,12 @@ func (o *w3VaultOwner) snapshot() []vaultkv.GrantRequest {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return slices.Clone(o.grants)
+}
+
+func (o *w3VaultOwner) effects() (grants, documents int) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.grants), len(o.data)
 }
 
 func TestW3VaultHTTPS(t *testing.T) {
@@ -305,7 +398,8 @@ func TestW3VaultHTTPS(t *testing.T) {
 
 	base := new(testAuthorities)
 	authorities := &w3VaultAuthority{testAuthorities: base, registrations: make(map[string]service.VaultRegistrationQuery)}
-	repo, err := store.New(testPoolInDB(t, socket, "iori_vault_http_runtime", "iori_vault_http_test"), base)
+	wal := &w3VaultWAL{testAuthorities: base, admin: admin}
+	repo, err := store.New(testPoolInDB(t, socket, "iori_vault_http_runtime", "iori_vault_http_test"), wal)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,11 +454,7 @@ func TestW3VaultHTTPS(t *testing.T) {
 		if err := admin.QueryRow(ctx, `SELECT source_at FROM iori.vault_items WHERE item_id = $1`, id).Scan(&source); err != nil {
 			t.Fatal(err)
 		}
-		authorities.mu.Lock()
-		defer authorities.mu.Unlock()
-		authorities.registrations[id] = service.VaultRegistrationQuery{
-			Address: w3VaultAddress, Kind: kind, ItemID: id, SourceVersion: source.UTC().Format(time.RFC3339),
-		}
+		authorities.register(kind, id, source)
 		return source.UTC()
 	}
 	assertAudit := func(kind, id, requestID string, version int64) {
@@ -827,4 +917,282 @@ func TestW3VaultHTTPS(t *testing.T) {
 	t.Run("cli", func(t *testing.T) {
 		testW3VaultCLIHTTPS(t, svc, authorities, owner, admin)
 	})
+	t.Run("O08", func(t *testing.T) {
+		owner.mu.Lock()
+		owner.loseSecretReply, owner.failSubkeys, owner.denyWriteGrant = false, false, false
+		owner.mu.Unlock()
+		authorities.mu.Lock()
+		authorities.deleteItems = true
+		authorities.mu.Unlock()
+		testW3VaultOperationReceipts(t, request, authorities, owner, wal)
+	})
+}
+
+func testW3VaultOperationReceipts(t *testing.T, request func(context.Context, string, string, string, string, string) httpResult,
+	authority *w3VaultAuthority, owner *w3VaultOwner, wal *w3VaultWAL) {
+	t.Helper()
+	for _, kind := range []struct{ name, route string }{
+		{"secret", w3Secrets}, {"config", w3Configs},
+	} {
+		for _, mode := range []string{"concurrent", "unconfirmed_commit"} {
+			t.Run(kind.name+"/"+mode, func(t *testing.T) {
+				testW3VaultReceiptLifecycle(t, request, authority, owner, wal, kind.name, kind.route, mode)
+			})
+		}
+	}
+}
+
+func testW3VaultReceiptLifecycle(t *testing.T, request func(context.Context, string, string, string, string, string) httpResult,
+	authority *w3VaultAuthority, owner *w3VaultOwner, wal *w3VaultWAL, kind, route, mode string) {
+	t.Helper()
+	const initialValue, updatedValue, changedValue = "o08-original-value-x9", "o08-replaced-value-y7", "o08-conflicting-value-z5"
+	owner.mu.Lock()
+	owner.concurrentWrites = mode == "concurrent"
+	owner.mu.Unlock()
+	ctx := t.Context()
+	name := "receipt-" + kind + "-" + strings.ReplaceAll(mode, "_", "-")
+	call := func(method, path, body, key, bearer string) httpResult {
+		return request(ctx, method, path, body, key, bearer)
+	}
+	createBody := fmt.Sprintf(`{"environmentId":%q,"name":%q,"values":{"INITIAL_TOKEN":%q}}`, fixtureEnvironment, name, initialValue)
+	updateBody := fmt.Sprintf(`{"expectedVersion":"1","values":{"UPDATED_TOKEN":%q}}`, updatedValue)
+	var itemID string
+	var prior []struct {
+		op                      *operation.Operation
+		method, path, body, key string
+	}
+	var storedPaths []string
+	for _, step := range []struct {
+		action, method, body, outcome, registration, metadataKey, storedValue string
+		version                                                               int64
+	}{
+		{"create", http.MethodPost, createBody, "created", "pending", "INITIAL_TOKEN", initialValue, 1},
+		{"update", http.MethodPatch, updateBody, "updated", "registered", "UPDATED_TOKEN", updatedValue, 2},
+		{"delete", http.MethodDelete, "", "deleted", "registered", "UPDATED_TOKEN", "", 2},
+	} {
+		if !t.Run(step.action, func(t *testing.T) {
+			checked := func(result httpResult) httpResult {
+				t.Helper()
+				for _, secret := range []string{`"values"`, initialValue, updatedValue, changedValue} {
+					if bytes.Contains(result.body, []byte(secret)) {
+						t.Fatal("public Vault mutation or operation returned values")
+					}
+				}
+				if result.header.Get("Cache-Control") != "no-store" {
+					t.Fatal("public Vault mutation or operation lacked no-store")
+				}
+				return result
+			}
+			operationRequest := func(bearer string) func(string, string) httpResult {
+				return func(method, path string) httpResult {
+					return checked(call(method, path, "", "", bearer))
+				}
+			}
+			ownerOperations := operationRequest(fixtureToken)
+			path := route
+			if itemID != "" {
+				path += "/" + itemID
+			}
+			if step.action == "delete" {
+				path += "?expectedVersion=2"
+			}
+			key := "o08-" + name + "-" + step.action
+			relation := "v_" + step.action + kind
+			_, documentsBefore := owner.effects()
+			mutate := func() httpResult { return call(step.method, path, step.body, key, fixtureToken) }
+			var accepted httpResult
+			var mutationIDs []string
+			if mode == "unconfirmed_commit" {
+				wal.unconfirmedKey.Store(&key)
+				defer wal.unconfirmedKey.Store(nil)
+				blocked := checked(mutate())
+				blocked.fail(t, http.StatusServiceUnavailable, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+				mutationIDs = append(mutationIDs, blocked.header.Get("X-Request-Id"))
+				var opID, savedItemID string
+				if err := wal.admin.QueryRow(ctx, `SELECT operation_id, item_id FROM iori.vault_intents
+					WHERE idempotency_key = $1 AND state = 'COMMITTED'`, key).Scan(&opID, &savedItemID); err != nil {
+					t.Fatalf("first response failed without a locally committed receipt: %v", err)
+				}
+				if !ids.IsValid(opID, "ior") || bytes.Contains(blocked.body, []byte(opID)) || bytes.Contains(blocked.body, []byte(savedItemID)) {
+					t.Fatal("unconfirmed mutation exposed its receipt or target")
+				}
+				local := w3VaultEffectSnapshot(t, wal.admin)
+				grants, documents := owner.effects()
+				opPath := "/operations/" + opID
+				for _, blocked := range []httpResult{ownerOperations(http.MethodGet, opPath), ownerOperations(http.MethodPost, opPath+":cancel"), checked(mutate())} {
+					blocked.fail(t, http.StatusServiceUnavailable, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+				}
+				wal.unconfirmedKey.Store(nil)
+				accepted = checked(mutate())
+				afterGrants, afterDocuments := owner.effects()
+				if local != w3VaultEffectSnapshot(t, wal.admin) || grants != afterGrants || documents != afterDocuments {
+					t.Fatal("WAL recovery changed the previously committed state or contacted Vault")
+				}
+			} else {
+				first, second := w3VaultRaceMutations(t, authority, relation, mutate)
+				accepted = checked(first)
+				other, op := new(operation.Operation), new(operation.Operation)
+				secondID := checked(second).decode(t, other)
+				firstID := accepted.decode(t, op)
+				if firstID == secondID || !proto.Equal(other, op) {
+					t.Fatal("concurrent identical mutations returned different receipts")
+				}
+				mutationIDs = append(mutationIDs, firstID, secondID)
+			}
+			op := new(operation.Operation)
+			requestID := accepted.decode(t, op)
+			grants, documents := owner.effects()
+			if documents != documentsBefore+1 {
+				t.Fatalf("mutation stored %d new Vault documents, want one", documents-documentsBefore)
+			}
+			var savedID, savedItemID, savedPath, savedRequestID string
+			var committedAt, sourceAt time.Time
+			var counts [3]int
+			if err := wal.admin.QueryRow(ctx, `SELECT w.operation_id, w.item_id, w.path, w.request_id, w.committed_at, i.source_at,
+				(SELECT count(*) FROM iori.vault_items WHERE kind = w.kind AND name = i.name),
+				(SELECT count(*) FROM iori.vault_versions WHERE item_id = i.item_id),
+				(SELECT count(*) FROM iori.vault_intents WHERE item_id = i.item_id)
+				FROM iori.vault_intents w JOIN iori.vault_items i USING (item_id, kind)
+				WHERE w.idempotency_key = $1 AND w.action = $2 AND w.state = 'COMMITTED' AND w.audit_id IS NOT NULL`, key, step.action).
+				Scan(&savedID, &savedItemID, &savedPath, &savedRequestID, &committedAt, &sourceAt, &counts[0], &counts[1], &counts[2]); err != nil {
+				t.Fatal(err)
+			}
+			wantCounts := [3]int{1, int(step.version), len(prior) + 1}
+			if counts != wantCounts || savedID != op.GetId() || !slices.Contains(mutationIDs, savedRequestID) {
+				t.Fatalf("expected one receipt and audit for the mutation, item/version/intent counts = %v, want %v", counts, wantCounts)
+			}
+			receipt := new(ioriv1.VaultItemMutationReceipt)
+			if !op.GetDone() || !ids.IsValid(op.GetId(), "ior") || op.GetError() != nil || op.GetMetadata() != nil ||
+				op.GetCreatedBy() != "dl01" || op.GetPrincipalId() != "dl01" || op.GetPrincipalType() != "user" ||
+				op.GetPrincipalDisplayName() != "" || op.GetResponse().GetTypeUrl() != "type.googleapis.com/kacho.cloud.iori.v1.VaultItemMutationReceipt" ||
+				op.GetResponse().UnmarshalTo(receipt) != nil || receipt.GetResult() != step.outcome ||
+				!receipt.GetCommittedAt().IsValid() || !receipt.GetCommittedAt().AsTime().Equal(committedAt) ||
+				!proto.Equal(op.GetCreatedAt(), receipt.GetCommittedAt()) || !proto.Equal(op.GetModifiedAt(), receipt.GetCommittedAt()) {
+				t.Fatalf("unexpected typed Vault operation: %v", op)
+			}
+			item := receipt.GetItem()
+			address := &ioriv1.EnvironmentAddress{AccountId: fixtureAccount, ProjectId: fixtureProject,
+				ApplicationId: fixtureApplication, EnvironmentId: fixtureEnvironment}
+			if item.GetId() != savedItemID || !vaultinput.ValidItemID(kind, item.GetId()) || (itemID != "" && item.GetId() != itemID) ||
+				item.GetKind() != kind || item.GetName() != name || !proto.Equal(item.GetAddress(), address) ||
+				item.GetVersion() != step.version || item.GetRegistration() != step.registration || !slices.Equal(item.GetKeys(), []string{step.metadataKey}) ||
+				!item.GetCreatedAt().IsValid() || !item.GetCreatedAt().AsTime().Equal(sourceAt) || sourceAt.After(committedAt) ||
+				!proto.Equal(item.GetUpdatedAt(), receipt.GetCommittedAt()) ||
+				(step.action == "delete" && !proto.Equal(item.GetDeletedAt(), receipt.GetCommittedAt())) ||
+				(step.action != "delete" && item.GetDeletedAt() != nil) {
+				t.Fatalf("unexpected historical Vault metadata: %v", item)
+			}
+			if itemID == "" {
+				itemID = item.GetId()
+				authority.register(kind, itemID, sourceAt)
+			}
+			storedPaths = append(storedPaths, savedPath)
+			before := w3VaultEffectSnapshot(t, wal.admin)
+			assertPublicTerminalOperation(t, ownerOperations, op)
+			replay := new(operation.Operation)
+			if replayID := checked(mutate()).decode(t, replay); replayID == requestID || !proto.Equal(op, replay) {
+				t.Fatal("exact replay changed the persisted receipt or reused the request ID")
+			}
+			changedPath, changedBody := path, ""
+			if step.action == "delete" {
+				changedPath = strings.Replace(path, "expectedVersion=2", "expectedVersion=1", 1)
+			} else {
+				changedBody = strings.Replace(step.body, step.storedValue, changedValue, 1)
+			}
+			checked(call(step.method, changedPath, changedBody, key, fixtureToken)).fail(t, http.StatusConflict, codes.Aborted, "IDEMPOTENCY_CONFLICT")
+			for _, bearer := range []string{w3ForeignSubject, w3ForeignAccount} {
+				assertPublicHiddenOperation(t, operationRequest(bearer), op.GetId())
+			}
+			authority.mu.Lock()
+			authority.deniedRelation = relation
+			authority.mu.Unlock()
+			defer func() {
+				authority.mu.Lock()
+				authority.deniedRelation, authority.unavailableRelation = "", ""
+				authority.mu.Unlock()
+			}()
+			assertPublicHiddenOperation(t, ownerOperations, op.GetId())
+			if step.action == "create" {
+				checked(mutate()).fail(t, http.StatusForbidden, codes.PermissionDenied, "FORBIDDEN_ACTION")
+			} else {
+				checked(mutate()).fail(t, http.StatusNotFound, codes.NotFound, "TARGET_NOT_FOUND")
+			}
+			authority.mu.Lock()
+			authority.deniedRelation, authority.unavailableRelation = "", relation
+			authority.mu.Unlock()
+			opPath := "/operations/" + op.GetId()
+			for _, blocked := range []httpResult{ownerOperations(http.MethodGet, opPath), ownerOperations(http.MethodPost, opPath+":cancel"), checked(mutate())} {
+				blocked.fail(t, http.StatusServiceUnavailable, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+			}
+			authority.mu.Lock()
+			authority.unavailableRelation = ""
+			authority.mu.Unlock()
+			assertPublicTerminalOperation(t, ownerOperations, op)
+			for _, historical := range prior {
+				assertPublicTerminalOperation(t, ownerOperations, historical.op)
+				old := new(operation.Operation)
+				checked(call(historical.method, historical.path, historical.body, historical.key, fixtureToken)).decode(t, old)
+				if !proto.Equal(old, historical.op) {
+					t.Fatal("a later version or tombstone changed a previous mutation receipt")
+				}
+			}
+			afterGrants, afterDocuments := owner.effects()
+			if after := w3VaultEffectSnapshot(t, wal.admin); before != after || grants != afterGrants || documents != afterDocuments ||
+				strings.Contains(after, initialValue) || strings.Contains(after, updatedValue) || strings.Contains(after, changedValue) {
+				t.Fatal("receipt inspection, cancellation or replay changed durable state, contacted Vault, or persisted values in Iori")
+			}
+			prior = append(prior, struct {
+				op                      *operation.Operation
+				method, path, body, key string
+			}{op, step.method, path, step.body, key})
+		}) {
+			return
+		}
+	}
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	initial, updated, marker := owner.data[storedPaths[0]], owner.data[storedPaths[1]], owner.data[storedPaths[2]]
+	if len(initial) != 2 || initial["INITIAL_TOKEN"] != initialValue || len(updated) != 2 || updated["UPDATED_TOKEN"] != updatedValue || len(marker) != 1 {
+		t.Fatal("update or retirement changed historical Vault values or retirement stored anything besides its marker")
+	}
+}
+
+func w3VaultRaceMutations(t *testing.T, authority *w3VaultAuthority, relation string, mutate func() httpResult) (httpResult, httpResult) {
+	t.Helper()
+	gate := &w3VaultPermissionGate{relation: relation, arrived: make(chan struct{}, 2), release: make(chan struct{})}
+	authority.permissionGate.Store(gate)
+	defer authority.permissionGate.Store(nil)
+	release := sync.OnceFunc(func() { close(gate.release) })
+	defer release()
+	results := make(chan httpResult, 2)
+	for range 2 {
+		go func() { results <- mutate() }()
+	}
+	for range 2 {
+		select {
+		case <-gate.arrived:
+		case early := <-results:
+			release()
+			<-results
+			t.Fatalf("mutation ended before both requests reached authorization: HTTP %d (%v)", early.status, early.err)
+		}
+	}
+	release()
+	return <-results, <-results
+}
+
+func w3VaultEffectSnapshot(t *testing.T, admin *pgxpool.Pool) string {
+	t.Helper()
+	var state string
+	if err := admin.QueryRow(t.Context(), `SELECT jsonb_build_object(
+		'items', (SELECT jsonb_agg(x ORDER BY item_id) FROM iori.vault_items x),
+		'intents', (SELECT jsonb_agg(x ORDER BY operation_id) FROM iori.vault_intents x),
+		'versions', (SELECT jsonb_agg(x ORDER BY operation_id) FROM iori.vault_versions x),
+		'reads', (SELECT jsonb_agg(x ORDER BY audit_id) FROM iori.vault_read_audit x),
+		'receipts', (SELECT jsonb_agg(x ORDER BY operation_id) FROM iori.operation_receipts x),
+		'audit', (SELECT jsonb_agg(x ORDER BY event_id) FROM iori.audit_events x),
+		'revisions', (SELECT jsonb_agg(x ORDER BY environment_id, revision) FROM iori.spec_revisions x))::text`).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	return state
 }
