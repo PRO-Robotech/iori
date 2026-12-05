@@ -148,7 +148,7 @@ func (a *JobArbiter) validate(claim JobClaim) error {
 	if a == nil || a.scope.http == nil {
 		return ErrInvalidConfig
 	}
-	if !dnsSubdomain(claim.Name) || !visibleASCII(claim.RunMarker, 512) ||
+	if len(claim.Name) > 63 || !dnsSubdomain(claim.Name) || !visibleASCII(claim.RunMarker, 512) ||
 		!visibleASCII(claim.FenceMarker, 512) || claim.RunMarker == claim.FenceMarker {
 		return ErrInvalidJobQuery
 	}

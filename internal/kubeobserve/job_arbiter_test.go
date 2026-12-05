@@ -98,6 +98,7 @@ func TestJobArbiterRejectsInvalidInputsAndCredentials(t *testing.T) {
 	arbiter := newTestJobArbiter(t, handler, nil)
 	for _, claim := range []JobClaim{
 		{Name: "../migrate-54", RunMarker: "run", FenceMarker: "fence"},
+		{Name: strings.Repeat("a", 64), RunMarker: "run", FenceMarker: "fence"},
 		{Name: "migrate-54", RunMarker: "same", FenceMarker: "same"},
 		{Name: "migrate-54", RunMarker: "run"},
 	} {
@@ -154,6 +155,10 @@ func TestJobArbiterSameNameRace(t *testing.T) {
 					}
 					writeJSON(w, string(job))
 				case r.Method == http.MethodPost && r.URL.Path == arbiterCollection:
+					if r.URL.RawQuery != "" || r.Header.Get("Authorization") != "Bearer test-reader" ||
+						r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Idempotency-Key") != "" {
+						t.Errorf("expected a direct authenticated create: %s", r.URL)
+					}
 					raw, err := io.ReadAll(r.Body)
 					if err != nil {
 						t.Error(err)
@@ -251,8 +256,10 @@ func testStoredJob(t *testing.T, raw []byte) ([]byte, string) {
 			t.Errorf("unexpected run wire shape: %s", raw)
 		}
 	case JobKindFence:
+		wantTemplate := `{"spec":{"restartPolicy":"Never","automountServiceAccountToken":false,"enableServiceLinks":false,` +
+			`"containers":[{"name":"fence","image":"` + arbiterImage + `","command":["/bin/false"]}]}}`
 		if annotations[JobCommandAnnotation] != arbiterClaim().FenceMarker || string(job.Spec["parallelism"]) != "0" ||
-			string(job.Spec["suspend"]) != "true" || !strings.Contains(string(job.Spec["template"]), `"automountServiceAccountToken":false`) {
+			string(job.Spec["suspend"]) != "true" || string(job.Spec["template"]) != wantTemplate {
 			t.Errorf("unexpected fence wire shape: %s", raw)
 		}
 		// Project the defaults that a real API adds to the submitted sentinel.
