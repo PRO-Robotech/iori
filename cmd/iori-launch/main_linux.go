@@ -31,9 +31,12 @@ type binding struct {
 
 func main() {
 	var err error
-	if len(os.Args) == 2 && os.Args[1] == "--install" {
+	switch {
+	case len(os.Args) > 1 && os.Args[1] == "--prepare-values":
+		err = prepareValueFiles(os.Args[2:])
+	case len(os.Args) == 2 && os.Args[1] == "--install":
 		err = installSelf()
-	} else {
+	default:
 		err = launch(os.Args[1:], os.Environ(), openValueVolume)
 	}
 	if err != nil {

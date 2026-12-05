@@ -10,8 +10,11 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/gowebpki/jcs"
 
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
 )
@@ -77,7 +80,7 @@ func (c *Client) request(ctx context.Context, method, path, token string, body [
 		if reply["errors"] != nil {
 			return nil, ErrUnavailable
 		}
-		if auth := reply["auth"]; c.endpoint.AuthMode == AuthKanameJWT && auth != nil && !bytes.Equal(auth, []byte("null")) {
+		if c.endpoint.AuthMode == AuthKanameJWT && hasAuthResponse(reply) {
 			return nil, ErrUnavailable
 		}
 		return reply, nil
@@ -128,13 +131,62 @@ func decodeObject(raw []byte) (jsonObject, bool) {
 }
 
 func validMetadata(raw json.RawMessage) bool {
+	return validMetadataVersion(raw, "1")
+}
+
+func validMetadataVersion(raw json.RawMessage, version string) bool {
 	meta, ok := decodeObject(raw)
 	if !ok {
 		return false
 	}
-	return bytes.Equal(meta["version"], []byte("1")) &&
+	return bytes.Equal(meta["version"], []byte(version)) &&
 		bytes.Equal(meta["destroyed"], []byte("false")) &&
 		bytes.Equal(meta["deletion_time"], []byte(`""`))
+}
+
+func hasAuthResponse(reply jsonObject) bool {
+	auth := reply["auth"]
+	return auth != nil && !bytes.Equal(auth, []byte("null"))
+}
+
+// DecodeWorkloadValues reads selected keys from a live, pinned KV v2 version.
+// Provider-owned database documents can use other physical versions and have
+// no Iori mutation marker. The approved launch plan supplies the version and keys.
+func DecodeWorkloadValues(raw []byte, version string, keys []string) (map[string]string, error) {
+	physicalVersion, err := strconv.ParseInt(version, 10, 64)
+	if err != nil || physicalVersion <= 0 || strconv.FormatInt(physicalVersion, 10) != version || len(keys) == 0 {
+		return nil, ErrUnavailable
+	}
+	reply, ok := decodeObject(raw)
+	if !ok || hasAuthResponse(reply) || reply["errors"] != nil {
+		return nil, ErrUnavailable
+	}
+	data, ok := decodeObject(reply["data"])
+	if !ok || !validMetadataVersion(data["metadata"], version) {
+		return nil, ErrUnavailable
+	}
+	document, ok := decodeObject(data["data"])
+	if !ok {
+		return nil, ErrUnavailable
+	}
+	values := make(map[string]string, len(keys))
+	for _, key := range keys {
+		var value *string
+		encoded := document[key]
+		if !vaultinput.ValidKey(key) || json.Unmarshal(encoded, &value) != nil || value == nil ||
+			len(*value) > 256<<10 || strings.ContainsRune(*value, 0) {
+			return nil, ErrUnavailable
+		}
+		if strings.ContainsRune(*value, utf8.RuneError) {
+			canonical, err := jcs.Transform(encoded)
+			clear(canonical)
+			if err != nil {
+				return nil, ErrUnavailable
+			}
+		}
+		values[key] = *value
+	}
+	return values, nil
 }
 
 func readSubkeys(reply jsonObject) (map[string]struct{}, string, error) {

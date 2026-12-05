@@ -60,6 +60,10 @@ func isMemoryMount(parent, root int) bool {
 	if err := unix.Fstatfs(root, &fs); err != nil || fs.Type != unix.TMPFS_MAGIC {
 		return false
 	}
+	return isSeparateMount(parent, root)
+}
+
+func isSeparateMount(parent, root int) bool {
 	var parentInfo, rootInfo unix.Statx_t
 	const statFlags = unix.AT_EMPTY_PATH | unix.AT_STATX_DONT_SYNC
 	if err := unix.Statx(parent, "", statFlags, unix.STATX_MNT_ID, &parentInfo); err != nil {
