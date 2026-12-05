@@ -56,7 +56,7 @@ func (e *evidence) VerifyNamespace(_ context.Context, slot jobledger.Slot) error
 
 func (e *evidence) VerifyRunTemplate(_ context.Context, ticket jobledger.Ticket, template json.RawMessage) error {
 	e.templates++
-	if ticket != testTicket() || !strings.Contains(string(template), testRunImage) {
+	if e.reservation == nil || ticket != e.reservation.Ticket || !strings.Contains(string(template), testRunImage) {
 		return jobledger.ErrDenied
 	}
 	return e.templateErr
@@ -292,7 +292,9 @@ func TestJobAdmissionPinsInstallationWhileSharingTheNamespace(t *testing.T) {
 	objectAt(job, "metadata")["name"] = name
 	labels := objectAt(job, "spec", "template", "metadata", "labels")
 	labels["job-name"], labels["batch.kubernetes.io/job-name"] = name, name
-	checkReview(t, newTestHandler(t, cfg), jobRequest("CREATE", "", cfg.Writer, job, nil), true, 0)
+	request := jobRequest("CREATE", "", cfg.Writer, job, nil)
+	request["name"] = name
+	checkReview(t, newTestHandler(t, cfg), request, true, 0)
 }
 
 func TestFenceJobCreateAndStatus(t *testing.T) {
