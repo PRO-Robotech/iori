@@ -21,7 +21,7 @@ func testPodBookmark(rv string) string {
 }
 
 const terminalContinuityPod = `{"metadata":{"name":"old-worker","namespace":"account-a","uid":"old-pod-uid",` +
-	`"resourceVersion":"88","labels":{"iori.example/component":"worker"}},"status":{"phase":"Succeeded"}}`
+	`"resourceVersion":"88","labels":{"iori.example/component":"worker"}},"spec":{},"status":{"phase":"Succeeded"}}`
 
 func TestProvePodCollectionUnchangedReadsEverySmallRevisionExactly(t *testing.T) {
 	const continueToken = "page+two/="
