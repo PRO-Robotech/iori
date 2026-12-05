@@ -122,7 +122,7 @@ func TestPinnedWorkloadRetirementReadback(t *testing.T) {
 	const retirementPeer = "spiffe://d6.test/reader/retirement"
 	const controller = "assigned-controller"
 	plan, target := workloadPlanTestQuery(t)
-	plan.Scope.SpecRevision = 9
+	plan.Scope.SpecRevision = 4
 	scope, err := newWireScope(installation, plan.Scope)
 	if err != nil {
 		t.Fatal(err)
@@ -143,8 +143,8 @@ func TestPinnedWorkloadRetirementReadback(t *testing.T) {
 		t.Fatal(err)
 	}
 	committed := pair
-	committed.Revision = 8
-	episode := store.WorkloadRetirement{ComponentID: "old-web", ComponentKind: "web", RemovedAtRevision: 7}
+	committed.Revision = 2
+	episode := store.WorkloadRetirement{ComponentID: "old-web", ComponentKind: "web", RemovedAtRevision: 2}
 	mock := &retirementFenceOwnerFixture{fenceOwnerFixture: fenceOwnerFixture{fence: fence, physical: physical},
 		command: workloadfence.Command{ID: "drain", ControllerIdentity: controller, ComponentID: episode.ComponentID,
 			Pair: committed, State: workloadfence.Committed, ChangeDigest: digest, Outcome: &physical,
@@ -289,7 +289,7 @@ func TestPinnedWorkloadRetirementReadback(t *testing.T) {
 		edit func(*retiredWorkloadSelector)
 	}{
 		{"wrong kind", func(s *retiredWorkloadSelector) { s.ComponentKind = "worker" }},
-		{"different removal", func(s *retiredWorkloadSelector) { s.RemovedAtRevision-- }},
+		{"different removal", func(s *retiredWorkloadSelector) { s.RemovedAtRevision++ }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			changed := selector
@@ -303,6 +303,8 @@ func TestPinnedWorkloadRetirementReadback(t *testing.T) {
 		t.Fatal("unconfirmed retirements triggered Kubernetes inventory")
 	}
 	t.Run("a later removal can reuse the last committed drain", func(t *testing.T) {
+		// Revision 3 could reintroduce the component without installing it.
+		// The second removal at revision 4 then has the same command marker.
 		later := selector
 		later.RemovedAtRevision = decimal(pair.Revision)
 		if result := read(later); result.Result != statusevidence.Confirmed || result.Value == nil {
@@ -349,7 +351,7 @@ func TestPinnedWorkloadRetirementReadback(t *testing.T) {
 		{"foreign application", handler, strings.Replace(raw, key.Address.ApplicationID, "iap-00000000000000002", 1), retirementPeer, http.StatusForbidden},
 		{"foreign target", handler, strings.Replace(raw, target.TargetID, "other-workload-target", 1), retirementPeer, http.StatusForbidden},
 		{"foreign component", handler, strings.Replace(raw, episode.ComponentID, "other-component", 1), retirementPeer, http.StatusForbidden},
-		{"noncanonical revision", handler, strings.Replace(raw, `"removedAtRevision":"7"`, `"removedAtRevision":"07"`, 1), retirementPeer, http.StatusBadRequest},
+		{"noncanonical revision", handler, strings.Replace(raw, `"removedAtRevision":"2"`, `"removedAtRevision":"02"`, 1), retirementPeer, http.StatusBadRequest},
 		{"unknown kind", handler, strings.Replace(raw, `"componentKind":"web"`, `"componentKind":"job"`, 1), retirementPeer, http.StatusBadRequest},
 		{"missing snapshot", handler, strings.Replace(raw, `,"placementSnapshotId":"placement-1"`, "", 1), retirementPeer, http.StatusBadRequest},
 		{"duplicate selector field", handler, strings.Replace(raw, `"componentKind":"web"`, `"componentKind":"web","componentKind":"worker"`, 1), retirementPeer, http.StatusBadRequest},
