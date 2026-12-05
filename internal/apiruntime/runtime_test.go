@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/PRO-Robotech/iori/internal/kanameregistry"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/service"
 )
@@ -85,6 +86,24 @@ func TestRuntimeRejectsTypedNilAuthorities(t *testing.T) {
 		authorities.Routes = references
 		if err := validate(cfg, authorities); err == nil || !strings.Contains(err.Error(), "one source") {
 			t.Fatalf("validation with both configured and direct reference owners = %v", err)
+		}
+	})
+
+	t.Run("one registration source", func(t *testing.T) {
+		authorities := installed
+		authorities.KanameRegistration = &runtimeRegistrationReader{}
+		if err := validate(base, authorities); err == nil || !strings.Contains(err.Error(), "one source of Kaname registration") {
+			t.Fatalf("validation with both native and direct registration owners = %v", err)
+		}
+		authorities.Registration, authorities.Reservations, authorities.RegistrationFacts = nil, nil, nil
+		authorities.VaultRegistration, authorities.Vault.Model = nil, nil
+		if err := validate(base, authorities); err != nil {
+			t.Fatalf("validate shared native registration owner: %v", err)
+		}
+		var missing *runtimeRegistrationReader
+		authorities.KanameRegistration = missing
+		if err := validate(base, authorities); err == nil || !strings.Contains(err.Error(), "usable native Kaname registration") {
+			t.Fatalf("validation with absent native registration owner = %v", err)
 		}
 	})
 }

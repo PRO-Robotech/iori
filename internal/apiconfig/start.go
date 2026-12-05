@@ -9,6 +9,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
+	"github.com/PRO-Robotech/iori/internal/kanameregistry"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 )
@@ -16,11 +17,14 @@ import (
 // InstalledAuthorities are the externally supplied registration and Vault
 // grant authorities.
 type InstalledAuthorities struct {
-	Registration      service.Registration
-	Reservations      service.ReservationAuthority
-	RegistrationFacts service.RegistrationReader
-	VaultRegistration service.VaultRegistrationReader
-	Vault             VaultKanameAuthorities
+	// KanameRegistration supplies all registration reads via the shared adapter.
+	// Configure it without the direct readers or Vault.Model.
+	KanameRegistration kanameregistry.Reader
+	Registration       service.Registration
+	Reservations       service.ReservationAuthority
+	RegistrationFacts  service.RegistrationReader
+	VaultRegistration  service.VaultRegistrationReader
+	Vault              VaultKanameAuthorities
 }
 
 type VaultKanameAuthorities struct {
@@ -66,7 +70,8 @@ func OpenRuntime(ctx context.Context, path string, owners InstalledAuthorities) 
 	}
 	runtime, err := apiruntime.New(ctx, loaded, apiruntime.Authorities{
 		WAL: wal, Manifests: manifests, StatusEvidence: evidence,
-		Registration: owners.Registration, Reservations: owners.Reservations,
+		KanameRegistration: owners.KanameRegistration,
+		Registration:       owners.Registration, Reservations: owners.Reservations,
 		RegistrationFacts: owners.RegistrationFacts, VaultRegistration: owners.VaultRegistration,
 		Assignments: planner, Vault: apiruntime.VaultAuthorities{Model: owners.Vault.Model, Roles: roleOwner, Exchange: owners.Vault.Exchange},
 	})

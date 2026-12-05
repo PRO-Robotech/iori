@@ -23,6 +23,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apihttp"
 	"github.com/PRO-Robotech/iori/internal/apiserver"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/kanameregistry"
 	"github.com/PRO-Robotech/iori/internal/maintenancehttp"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
@@ -73,17 +74,18 @@ type Config struct {
 // Authorities supplies the scoped clients for each independent owner. The
 // runtime requires all of them before it can serve the API.
 type Authorities struct {
-	WAL               store.WALAuthority
-	Registration      service.Registration
-	Reservations      service.ReservationAuthority
-	RegistrationFacts service.RegistrationReader
-	VaultRegistration service.VaultRegistrationReader
-	Manifests         service.ManifestChecker
-	Routes            service.RouteAuthority
-	Bindings          service.BindingAuthority
-	Assignments       service.AssignmentPlanAuthority
-	StatusEvidence    statusevidence.Authority
-	Vault             VaultAuthorities
+	WAL                store.WALAuthority
+	KanameRegistration kanameregistry.Reader
+	Registration       service.Registration
+	Reservations       service.ReservationAuthority
+	RegistrationFacts  service.RegistrationReader
+	VaultRegistration  service.VaultRegistrationReader
+	Manifests          service.ManifestChecker
+	Routes             service.RouteAuthority
+	Bindings           service.BindingAuthority
+	Assignments        service.AssignmentPlanAuthority
+	StatusEvidence     statusevidence.Authority
+	Vault              VaultAuthorities
 }
 
 type Runtime struct {
@@ -155,6 +157,18 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 	if err != nil {
 		return nil, err
 	}
+	if authorities.KanameRegistration != nil {
+		pin := kanameregistry.ModelPin{Revision: cfg.Registration.ModelRevision, Digest: cfg.Registration.ModelDigest}
+		registration, err := kanameregistry.New(authorities.KanameRegistration, repository, pin, 3*time.Second)
+		if err != nil {
+			return nil, fmt.Errorf("configure Kaname registration adapter: %w", err)
+		}
+		authorities.Registration = registration
+		authorities.Reservations = registration
+		authorities.RegistrationFacts = registration
+		authorities.VaultRegistration = registration
+		authorities.Vault.Model = registration.VaultModel()
+	}
 	probeStore, err := store.New(pools.probes, authorities.WAL)
 	if err != nil {
 		return nil, err
@@ -217,6 +231,7 @@ func (r *Runtime) Close() error {
 func validate(cfg Config, authorities Authorities) error {
 	hasRoutes := configuredAuthority(authorities.Routes)
 	hasBindings := configuredAuthority(authorities.Bindings)
+	hasNativeRegistration := authorities.KanameRegistration != nil
 	switch {
 	case cfg.Database == nil:
 		return errors.New("API requires a PostgreSQL runtime configuration")
@@ -232,8 +247,13 @@ func validate(cfg Config, authorities Authorities) error {
 		return errors.New("API requires registration and assignment proof verifiers")
 	case !configuredAuthority(authorities.WAL):
 		return errors.New("API requires an independent WAL authority")
-	case !configuredAuthority(authorities.Registration) || !configuredAuthority(authorities.Reservations) ||
-		!configuredAuthority(authorities.RegistrationFacts) || !configuredAuthority(authorities.VaultRegistration):
+	case hasNativeRegistration && !configuredAuthority(authorities.KanameRegistration):
+		return errors.New("API requires a usable native Kaname registration reader")
+	case hasNativeRegistration && (authorities.Registration != nil || authorities.Reservations != nil ||
+		authorities.RegistrationFacts != nil || authorities.VaultRegistration != nil || authorities.Vault.Model != nil):
+		return errors.New("API requires one source of Kaname registration and Project readers")
+	case !hasNativeRegistration && (!configuredAuthority(authorities.Registration) || !configuredAuthority(authorities.Reservations) ||
+		!configuredAuthority(authorities.RegistrationFacts) || !configuredAuthority(authorities.VaultRegistration)):
 		return errors.New("API requires the exact Kaname registration and Project readers")
 	case cfg.ReferenceOwners != nil && (hasRoutes || hasBindings):
 		return errors.New("API requires one source of route and binding readers")
@@ -244,7 +264,7 @@ func validate(cfg Config, authorities Authorities) error {
 	case !configuredAuthority(authorities.Assignments) || !configuredAuthority(authorities.StatusEvidence):
 		return errors.New("API requires placement and effect evidence authorities")
 	}
-	return checkVaultConfig(cfg, authorities.Vault)
+	return checkVaultConfig(cfg, authorities.Vault, hasNativeRegistration)
 }
 
 // An interface can contain a typed nil without providing an authority.

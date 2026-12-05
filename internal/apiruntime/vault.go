@@ -36,8 +36,8 @@ type VaultAuthorities struct {
 	Exchange access.VaultExchangeTransport
 }
 
-func checkVaultConfig(cfg Config, owners VaultAuthorities) error {
-	if !configuredAuthority(owners.Model) || !configuredAuthority(owners.Roles) || !configuredAuthority(owners.Exchange) {
+func checkVaultConfig(cfg Config, owners VaultAuthorities, hasNativeRegistration bool) error {
+	if (!hasNativeRegistration && !configuredAuthority(owners.Model)) || !configuredAuthority(owners.Roles) || !configuredAuthority(owners.Exchange) {
 		return errors.New("API requires Vault model, role read-back and exchange authorities")
 	}
 	vault := cfg.Vault

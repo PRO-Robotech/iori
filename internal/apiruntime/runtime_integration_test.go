@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -37,6 +38,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apigrpc"
 	"github.com/PRO-Robotech/iori/internal/apiserver"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/kanameregistry"
 	"github.com/PRO-Robotech/iori/internal/regproof"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
@@ -115,10 +117,19 @@ func TestAPIRuntime(t *testing.T) {
 		},
 	}
 	owners := runtimeOwners{}
+	reservation, err := vault.repository.GetRegistration(ctx, store.ConfirmEnvironmentRPC, runtimeEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registration := runtimeRegistrationReader{
+		model:         kanameregistry.ModelPin{Revision: policy.ModelRevision, Digest: policy.ModelDigest},
+		environment:   reservation.CreatedAt.UTC().Truncate(time.Second).Format(time.RFC3339),
+		configVersion: vault.item.SourceVersion,
+	}
 	dependencies := Authorities{
-		WAL: runtimeWAL{offline: &walOffline}, Registration: owners, Reservations: owners, RegistrationFacts: owners,
-		VaultRegistration: vault, Manifests: owners, Assignments: owners,
-		StatusEvidence: owners, Vault: VaultAuthorities{Model: vault, Roles: vault.roleOwner, Exchange: vault},
+		WAL: runtimeWAL{offline: &walOffline}, KanameRegistration: &registration,
+		Manifests: owners, Assignments: owners, StatusEvidence: owners,
+		Vault: VaultAuthorities{Roles: vault.roleOwner, Exchange: vault},
 	}
 
 	wrongAudience := cfg
@@ -223,6 +234,14 @@ func TestAPIRuntime(t *testing.T) {
 	request(publicToken, http.StatusOK)
 	request(privateToken, http.StatusUnauthorized)
 	request(dualToken, http.StatusUnauthorized)
+	t.Run("registration_cannot_change_scope", func(t *testing.T) {
+		registration.foreign.Store(true)
+		defer registration.foreign.Store(false)
+		code, body := runtimeRefRequest(t, public, http.MethodGet, path, publicToken, "", "")
+		if code != http.StatusServiceUnavailable || !strings.Contains(string(body), "DEPENDENCY_UNAVAILABLE") {
+			t.Fatalf("foreign registration returned HTTP %d (%s)", code, body)
+		}
+	})
 	t.Run("vault_config_values", func(t *testing.T) {
 		vault.requireConfigValues(t, public, "https://"+ports[0])
 	})
@@ -318,7 +337,7 @@ func TestAPIRuntime(t *testing.T) {
 			`iori_http_server_handled_total{http_status="503",rpc="/kacho.cloud.iori.v1.ConfigService/Get",variant="values"} 3`,
 			`iori_http_server_handled_total{http_status="404",rpc="unmatched",variant="default"} 2`,
 			`iori_http_server_handling_seconds_count{outcome="ok",rpc="/kacho.cloud.iori.v1.ConfigService/Get",variant="values"} 1`,
-			`iori_http_dependency_unavailable_total{dependency="kaname",rpc="/kacho.cloud.iori.v1.EnvironmentService/Get"} 1`,
+			`iori_http_dependency_unavailable_total{dependency="kaname",rpc="/kacho.cloud.iori.v1.EnvironmentService/Get"} 2`,
 			`iori_http_dependency_unavailable_total{dependency="kaname",rpc="/kacho.cloud.iori.v1.EnvironmentService/ValidateSpec"} 1`,
 			`iori_http_dependency_unavailable_total{dependency="wal_authority",rpc="/kacho.cloud.iori.v1.EnvironmentService/Get"} 1`,
 			`iori_http_dependency_unavailable_total{dependency="route_resolver",rpc="/kacho.cloud.iori.v1.EnvironmentService/ValidateSpec"} 2`,
@@ -353,6 +372,44 @@ func TestAPIRuntime(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("runtime did not stop within its drain budget")
 	}
+}
+
+type runtimeRegistrationReader struct {
+	model                      kanameregistry.ModelPin
+	environment, configVersion string
+	foreign                    atomic.Bool
+}
+
+func (r *runtimeRegistrationReader) CheckRegistration(_ context.Context, query kanameregistry.Query) (kanameregistry.Result, error) {
+	project, account := "project:"+runtimeProject, "account:"+runtimeAccount
+	environment := "iori_environment:" + runtimeEnv
+	ancestry := []string{"iori_application:" + runtimeApp, project, account}
+	expectedAccount, source := runtimeAccount, r.environment
+	switch query.Object {
+	case project:
+		expectedAccount, source, ancestry = "", "", nil
+	case environment:
+	case runtimeVaultObject:
+		source = r.configVersion
+		ancestry = append([]string{environment}, ancestry...)
+	default:
+		return kanameregistry.Result{}, errors.New("unexpected runtime registration target")
+	}
+	if query.Model != r.model || query.ProjectID != runtimeProject || query.AccountID != expectedAccount ||
+		query.SourceVersion != source || query.TraceID == "" || !slices.Equal(query.Ancestors, ancestry) {
+		return kanameregistry.Result{}, errors.New("unexpected runtime registration scope")
+	}
+	if query.Object == project {
+		ancestry = []string{account}
+	}
+	accountID := runtimeAccount
+	if r.foreign.Load() {
+		accountID = "foreign-runtime-account"
+	}
+	return kanameregistry.Result{Outcome: kanameregistry.Confirmed, Snapshot: &kanameregistry.Snapshot{
+		Object: query.Object, AccountID: accountID, ProjectID: runtimeProject, Ancestors: ancestry,
+		SourceVersion: source, Model: r.model, ObservedAt: time.Now(), Active: true,
+	}}, nil
 }
 
 type runtimeOwners struct {

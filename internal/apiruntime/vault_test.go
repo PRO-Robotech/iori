@@ -42,7 +42,7 @@ func TestVaultStartupRequiresSeparateTrustedAuthorities(t *testing.T) {
 	base := vaultStartupConfig(t)
 	owner := vaultStartupOwner{}
 	installed := VaultAuthorities{Model: owner, Roles: owner, Exchange: owner}
-	if err := checkVaultConfig(base, installed); err != nil {
+	if err := checkVaultConfig(base, installed, false); err != nil {
 		t.Fatal(err)
 	}
 	var missing *vaultStartupOwner
@@ -68,7 +68,7 @@ func TestVaultStartupRequiresSeparateTrustedAuthorities(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			cfg, authorities := base, installed
 			test.change(&cfg, &authorities)
-			if err := checkVaultConfig(cfg, authorities); err == nil || !strings.Contains(err.Error(), test.want) {
+			if err := checkVaultConfig(cfg, authorities, false); err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("startup error = %v, want %s", err, test.want)
 			}
 		})
