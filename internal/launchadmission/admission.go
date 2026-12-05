@@ -245,7 +245,10 @@ func (h *handler) evaluate(req request, mutate bool) response {
 		// This webhook only attests its structural validation. The external
 		// authority binds the shape to placement and profile before using it.
 		if digest, err := podshape.FinalCreate(req.Object); err == nil {
-			out.AuditAnnotations = map[string]string{podshape.AuditAnnotationKey: digest}
+			out.AuditAnnotations = map[string]string{
+				podshape.AuditAnnotationKey:                       digest,
+				podshape.AuditAnnotationKeyForPod(p.Metadata.UID): digest,
+			}
 		}
 	}
 	return out

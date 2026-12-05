@@ -39,6 +39,7 @@ type pod struct {
 	Kind       string `json:"kind"`
 	Metadata   struct {
 		Namespace   string            `json:"namespace"`
+		UID         string            `json:"uid"`
 		Annotations map[string]string `json:"annotations"`
 	} `json:"metadata"`
 	Spec struct {

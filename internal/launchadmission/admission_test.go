@@ -23,12 +23,15 @@ const (
 )
 
 func TestOnlyAllowedRealFinalCreateEmitsStructuralPodShape(t *testing.T) {
+	const uid = "ab0d28de-91a7-4ed6-8bf8-132ff9dc772b"
 	h := newHandler(t)
 	final := podFixture(true, false)
 	normalized(&final)
+	missingUID := testRequest(final)
+	final.Metadata.UID = uid
 	req := testRequest(final)
 	req.Object = bytes.Replace(req.Object, []byte(`"metadata":{`),
-		[]byte(`"metadata":{"uid":"ab0d28de-91a7-4ed6-8bf8-132ff9dc772b","name":"worker",`), 1)
+		[]byte(`"metadata":{"name":"worker",`), 1)
 	digest, err := podshape.FinalCreate(req.Object)
 	if err != nil {
 		t.Fatal(err)
@@ -40,7 +43,7 @@ func TestOnlyAllowedRealFinalCreateEmitsStructuralPodShape(t *testing.T) {
 	}{
 		{name: "validating create", route: "/validate", request: req, allowed: true, emit: true},
 		{name: "mutating create", route: "/mutate", request: req, allowed: true},
-		{name: "missing object identity", route: "/validate", request: testRequest(final), allowed: true},
+		{name: "missing object identity", route: "/validate", request: missingUID, allowed: true},
 		{name: "prebound create", route: "/validate", request: func() request {
 			copy := req
 			copy.Object = bytes.Replace(req.Object, []byte(`"spec":{`), []byte(`"spec":{"nodeName":"node-1",`), 1)
@@ -60,11 +63,25 @@ func TestOnlyAllowedRealFinalCreateEmitsStructuralPodShape(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			out := call(t, h, test.route, test.request)
-			if out.Allowed != test.allowed || (test.emit && out.AuditAnnotations[podshape.AuditAnnotationKey] != digest) ||
+			if out.Allowed != test.allowed ||
+				(test.emit && (len(out.AuditAnnotations) != 2 || out.AuditAnnotations[podshape.AuditAnnotationKey] != digest ||
+					out.AuditAnnotations[podshape.AuditAnnotationKeyForPod(uid)] != digest)) ||
 				(!test.emit && len(out.AuditAnnotations) != 0) {
 				t.Fatalf("wrong structural audit outcome: %+v", out)
 			}
 		})
+	}
+
+	// kube-apiserver may retry a generated name under the same audit context.
+	// It keeps the first value for a repeated key, so both attempts need distinct keys.
+	const retryUID = "5dc1ac30-2f3e-49fc-bf3d-88d17aac568b"
+	req.Object = bytes.Replace(req.Object, []byte(uid), []byte(retryUID), 1)
+	retry := call(t, h, "/validate", req)
+	retryDigest, err := podshape.FinalCreate(req.Object)
+	if err != nil || !retry.Allowed || retryDigest == digest ||
+		retry.AuditAnnotations[podshape.AuditAnnotationKeyForPod(retryUID)] != retryDigest ||
+		retry.AuditAnnotations[podshape.AuditAnnotationKeyForPod(uid)] != "" {
+		t.Fatalf("retry did not use its own audit key: %+v, error %v", retry, err)
 	}
 }
 

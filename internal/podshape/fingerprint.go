@@ -27,6 +27,12 @@ var ErrInvalidPod = errors.New("invalid Pod for template fingerprint")
 // AuditAnnotationKey identifies the structural evidence in an AdmissionResponse.
 const AuditAnnotationKey = "iori-structural-pod-shape-v1"
 
+// AuditAnnotationKeyForPod identifies one CREATE attempt within a request.
+// The UID must be the canonical Pod UID used in the fingerprint.
+func AuditAnnotationKeyForPod(uid string) string {
+	return "iori-pod-shape-v1-" + uid
+}
+
 // FinalCreate fingerprints the unbound Pod seen by final validating admission.
 // An explicitly bound Pod requires a different placement profile.
 func FinalCreate(raw []byte) (string, error) {
