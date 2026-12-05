@@ -17,6 +17,8 @@ type directGrantClaims struct {
 	grantClaims
 	Audience             []string     `json:"aud"`
 	AuthorizationDetails []pathAccess `json:"authorization_details"`
+	ProjectionRevision   string       `json:"projection_revision"`
+	ProjectionDigest     string       `json:"projection_digest"`
 }
 
 type pathAccess struct {

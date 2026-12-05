@@ -52,13 +52,14 @@ type ModelReader interface {
 
 type RoleRequest struct {
 	Scope        Scope
+	AuthMode     vaultkv.AuthMode
 	MetadataHash string
 	Caller       string
 	StartedAt    time.Time
 	Deadline     time.Time
 }
 
-// RoleReader obtains the role owner's proof after read-back on the exact scope.
+// RoleReader obtains the exact role or projection proof for the configured mode.
 type RoleReader interface {
 	ReadBackRole(context.Context, RoleRequest) (string, error)
 }
@@ -109,7 +110,7 @@ func NewIssuer(config IssuerConfig, actor ActorExchange, snapshot SnapshotStore,
 	grants *GrantVerifier,
 ) (*Issuer, error) {
 	if actor == nil || snapshot == nil || model == nil || roles == nil || grants == nil ||
-		config.Endpoint.AuthMode != "" || grants.authMode != "" ||
+		config.Endpoint.AuthMode != config.Profile.AuthMode || grants.authMode != config.Profile.AuthMode ||
 		!validScopeProfile(config.Profile) || grants.audience != config.Profile.VaultAudience || config.Audience == config.Profile.VaultAudience ||
 		config.Endpoint.Validate() != nil || config.Endpoint.KVMount != config.Profile.KVMount ||
 		!validCaller(config.Caller) || !trustName.MatchString(config.Audience) || !validModelRevision(config.ModelRevision) ||
@@ -164,7 +165,7 @@ func (c *Issuer) Issue(ctx context.Context, request vaultkv.GrantRequest) (vault
 	if err != nil || ctx.Err() != nil {
 		return vaultkv.Grant{}, vaultkv.ErrUnavailable
 	}
-	roleRequest := RoleRequest{Scope: scope, MetadataHash: taggedSHA256([]byte(metadata.jws)),
+	roleRequest := RoleRequest{Scope: scope, AuthMode: c.config.Profile.AuthMode, MetadataHash: taggedSHA256([]byte(metadata.jws)),
 		Caller: c.config.Caller, StartedAt: window.started, Deadline: window.deadline}
 	role, err := c.roles.ReadBackRole(ctx, roleRequest)
 	if err != nil || ctx.Err() != nil {
@@ -188,6 +189,7 @@ func (c *Issuer) Issue(ctx context.Context, request vaultkv.GrantRequest) (vault
 		MetadataIssuedAt: time.Unix(metadata.issuedAt, 0).UTC(), MetadataExpiresAt: window.expires,
 		RoleIssuedAt: verified.issued, RoleExpiresAt: verified.expires, RoleObservedAt: verified.observed,
 		MetadataJTI: metadata.jti, RoleJTI: verified.jti,
+		ProjectionRevision: verified.projectionRevision, ProjectionDigest: verified.projectionDigest,
 	}}
 	if c.grants.Verify(result.JWT, result.ExpiresAt, expected, c.now()) != nil || ctx.Err() != nil {
 		return vaultkv.Grant{}, vaultkv.ErrUnavailable
@@ -208,7 +210,7 @@ func (c *Issuer) Issue(ctx context.Context, request vaultkv.GrantRequest) (vault
 		return vaultkv.Grant{}, vaultkv.ErrUnavailable
 	}
 	return vaultkv.Grant{Request: request, Role: scope.Role, Policy: scope.Policy, JWT: result.JWT,
-		ExpiresAt: result.ExpiresAt, MaxTokenTTL: int(scope.RoleProfile.TokenTTL)}, nil
+		Mode: c.config.Profile.AuthMode, ExpiresAt: result.ExpiresAt, MaxTokenTTL: int(scope.RoleProfile.TokenTTL)}, nil
 }
 
 func safeGrantError(ctx context.Context, err error) error {

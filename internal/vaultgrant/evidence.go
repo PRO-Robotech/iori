@@ -23,10 +23,12 @@ import (
 )
 
 const (
-	metadataType     = "iori-vault-metadata+jwt"
-	roleType         = "iori-vault-role+jwt"
-	maxWindow        = 3 * time.Second
-	maxEvidenceBytes = 8 << 10
+	metadataType       = "iori-vault-metadata+jwt"
+	directMetadataType = "iori-vault-direct-metadata+jwt"
+	roleType           = "iori-vault-role+jwt"
+	projectionType     = "iori-vault-projection+jwt"
+	maxWindow          = 3 * time.Second
+	maxEvidenceBytes   = 8 << 10
 )
 
 type evidenceWindow struct {
@@ -90,6 +92,8 @@ type roleClaims struct {
 	VaultProfileDigest string `json:"vault_profile_digest"`
 	VaultPath          string `json:"vault_path"`
 	ObservedAtMS       string `json:"observed_at_ms"`
+	ProjectionRevision string `json:"projection_revision,omitempty"`
+	ProjectionDigest   string `json:"projection_digest,omitempty"`
 }
 
 type signedMetadata struct {
@@ -98,8 +102,9 @@ type signedMetadata struct {
 }
 
 type verifiedRole struct {
-	jti                       string
-	issued, expires, observed time.Time
+	jti                                  string
+	issued, expires, observed            time.Time
+	projectionRevision, projectionDigest string
 }
 
 func attemptWindow(ctx context.Context, request vaultkv.GrantRequest, now time.Time) (evidenceWindow, bool) {
@@ -140,7 +145,11 @@ func (c *Issuer) signMetadata(scope Scope, window evidenceWindow, digest [sha256
 		ModelRevision: c.config.ModelRevision, ModelDigest: c.config.ModelDigest, Purpose: scope.Purpose, Operation: scope.Operation,
 		ExpectedVersion: scope.ExpectedVersion, Version: scope.Version, IntentID: scope.IntentID, OperationID: scope.OperationID, MarkerDigest: scope.MarkerDigest,
 	}
-	jws, err := signEd25519(c.config.MetadataKey, metadataType, claims)
+	proofType := metadataType
+	if c.config.Profile.AuthMode == vaultkv.AuthKanameJWT {
+		proofType, claims.SV = directMetadataType, 2
+	}
+	jws, err := signEd25519(c.config.MetadataKey, proofType, claims)
 	if err != nil {
 		return signedMetadata{}, err
 	}
@@ -149,8 +158,9 @@ func (c *Issuer) signMetadata(scope Scope, window evidenceWindow, digest [sha256
 
 func (c *Issuer) verifyRole(scope Scope, window evidenceWindow, metadata signedMetadata, raw string) (verifiedRole, bool) {
 	var claims roleClaims
-	proof, ok := jwsv1.DecodeBounded(raw, roleType, maxEvidenceBytes, &claims)
-	if !ok || proof.KeyID != c.config.RoleKey.KeyID || !ed25519.Verify(c.config.RoleKey.Key, proof.SigningInput, proof.Signature) {
+	proof, ok := jwsv1.DecodeBounded(raw, roleProofType(c.config.Profile.AuthMode), maxEvidenceBytes, &claims)
+	if !ok || !claims.matchesMode(c.config.Profile.AuthMode) || proof.KeyID != c.config.RoleKey.KeyID ||
+		!ed25519.Verify(c.config.RoleKey.Key, proof.SigningInput, proof.Signature) {
 		return verifiedRole{}, false
 	}
 	now := c.now().UTC()
@@ -163,7 +173,7 @@ func (c *Issuer) verifyRole(scope Scope, window evidenceWindow, metadata signedM
 		!jwsv1.ValidJTI(claims.JTI) || claims.JTI == scope.AttemptID || claims.JTI == metadata.jti {
 		return verifiedRole{}, false
 	}
-	if claims.SV != 1 || claims.Issuer != c.config.RoleKey.Issuer || claims.Audience != c.config.Audience ||
+	if claims.Issuer != c.config.RoleKey.Issuer || claims.Audience != c.config.Audience ||
 		claims.InstallationID != scope.InstallationID || claims.Caller != c.config.Caller || claims.AttemptID != scope.AttemptID ||
 		claims.StartedAtMS != decimal(window.started.UnixMilli()) || claims.DeadlineMS != decimal(window.deadline.UnixMilli()) ||
 		claims.MetadataHash != taggedSHA256([]byte(metadata.jws)) || claims.Role != scope.Role || claims.Policy != scope.Policy ||
@@ -172,7 +182,26 @@ func (c *Issuer) verifyRole(scope Scope, window evidenceWindow, metadata signedM
 		return verifiedRole{}, false
 	}
 	return verifiedRole{jti: claims.JTI, issued: time.Unix(claims.IssuedAt, 0).UTC(),
-		expires: time.Unix(claims.ExpiresAt, 0).UTC(), observed: observed}, true
+		expires: time.Unix(claims.ExpiresAt, 0).UTC(), observed: observed,
+		projectionRevision: claims.ProjectionRevision, projectionDigest: claims.ProjectionDigest}, true
+}
+
+func roleProofType(mode vaultkv.AuthMode) string {
+	if mode == vaultkv.AuthKanameJWT {
+		return projectionType
+	}
+	return roleType
+}
+
+func (claims roleClaims) matchesMode(mode vaultkv.AuthMode) bool {
+	switch mode {
+	case "":
+		return claims.SV == 1 && claims.ProjectionRevision == "" && claims.ProjectionDigest == ""
+	case vaultkv.AuthKanameJWT:
+		return claims.SV == 2 && validModelRevision(claims.ProjectionRevision) && sha256Tag.MatchString(claims.ProjectionDigest)
+	default:
+		return false
+	}
 }
 
 func signEd25519(key SigningKey, proofType string, claims any) (string, error) {

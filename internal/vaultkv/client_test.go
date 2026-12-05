@@ -384,6 +384,37 @@ func TestDirectVaultRejectsWithoutAnotherRequest(t *testing.T) {
 	}
 }
 
+func TestDirectVaultAcceptsOnlyAbsentOrNullAuth(t *testing.T) {
+	marker, err := MarkerName(testNonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name, auth string
+		want       error
+	}{
+		{"absent", "", nil},
+		{"null", `,"auth":null`, nil},
+		{"issued token", `,"auth":{"client_token":"unexpected-server-token"}`, ErrUnavailable},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests atomic.Int32
+			client := testClientWithMode(t, AuthKanameJWT, func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"data":{"data":{"key":"value",%q:%q},%s}%s}`, marker, markerValue, testMetadata, tt.auth)
+			}, issuerFunc(func(_ context.Context, request GrantRequest) (Grant, error) {
+				return grantFor(request), nil
+			}))
+			values, err := client.Read(t.Context(), requestAccess(ioriv1.SecretService_ReadValue_FullMethodName, 0, ""), versionTarget())
+			if err != tt.want || requests.Load() != 1 ||
+				(tt.want == nil && values["key"] != "value") || (tt.want != nil && len(values) != 0) {
+				t.Fatalf("value response mismatch, error %v, requests %d", err, requests.Load())
+			}
+		})
+	}
+}
+
 func TestVaultRejectsIncompatibleEndpointAuthMode(t *testing.T) {
 	for _, tt := range []struct {
 		name  string

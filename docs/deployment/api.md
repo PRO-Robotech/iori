@@ -2,7 +2,7 @@
 
 Пакет v13 включает образ `iori-api`. Подготовьте полный набор зависимостей и примените миграции кандидата отдельной ролью. Серверу выдайте PostgreSQL login с ролью `iori_runtime` и DSN с `sslmode=verify-full`. Первые соединения проверяют права роли, версии и контрольные суммы обязательных миграций. [Подготовка платформы](platform.md#2-зафиксировать-кандидата-и-подготовить-зависимости) · [Сборка и проверка пакета](platform.md#собрать-и-проверить-пакет-компонентов)
 
-Ниже описана установка текущей сборки с лабораторным JWT login. Он выдаёт `auth.client_token` и подходит для стендовой проверки. Production требует, чтобы Vault получал JWT Kaname напрямую при каждом запросе к Secret и Config. Доступ к Production Vault открывайте после подключения прямого профиля в API и прохождения D5/D6. [Контракт Vault](../product/production/vault-contract.md#роли-и-удостоверения)
+`iori-api` поддерживает прямое предъявление JWT Kaname для Secret и Config и лабораторный JWT login с `auth.client_token`. Production требует прямого профиля и прохождения D5/D6 на целевой установке. [Контракт Vault](../product/production/vault-contract.md#роли-и-удостоверения)
 
 ## Конфигурация процесса
 
@@ -13,13 +13,21 @@
 | `public`, `private`, `ops`, `shutdownTimeout` | `public.address` на `0.0.0.0:8443` с серверной TLS-парой. `private.address` на `0.0.0.0:9443` с отдельной серверной парой и CA контроллеров. `ops.address` на `0.0.0.0:8081` для проб kubelet. `shutdownTimeout` до `25s` оставляет запас в 30 секундах завершения Pod. Рендерер передаёт `--kubernetes`, чтобы процесс проверял профиль портов и время завершения перед запуском. |
 | `database`, `preconditionKeys`, `cursorKeys`, `vaultDigestKeys` | DSN и отдельный CA базы. Для каждого из трёх назначений свои ключи. При замене активного ключа учитывайте проверку уже выпущенных предпосылок, курсоров и квитанций. |
 | `runtime` | Точный issuer Kaname, разные аудитории публичного и приватного API, профили контроллеров, ключи регистрации и подписанного барьера. `runtime.kanameAuthorities` закрепляет дескриптор и два отдельных mTLS-профиля для регистрации и выдачи доступа к Vault. |
-| `platform` | Для каждой зависимости закрепите endpoint, доверенный CA и разрешённую идентичность. Нужны владельцы WAL, OCI, маршрута, привязок БД, размещения, свидетельств исполнения и ролей Vault. Для делегирования закрепите отдельные audience и issuer, пути установки Vault и ключи доказательств. |
+| `platform` | Для каждой зависимости закрепите endpoint, доверенный CA и разрешённую идентичность. Нужны владельцы WAL, OCI, маршрута, привязок БД, размещения, свидетельств исполнения и подтверждения профиля Vault. Для делегирования закрепите отдельные audience и issuer, пути установки Vault и ключи доказательств. |
 
 ### Пин нативных RPC Kaname
 
 Доставьте `kaname-api.pb` в формате protobuf `FileDescriptorSet` с зависимостями из точной ревизии сборки владельца Kaname. Сверьте исходный SHA и SHA-256 дескриптора по доверенной записи выпуска Kaname. Укажите их в `runtime.kanameAuthorities` как `sourceRevision` (40 символов) и `descriptorSha256` (64 символа). `descriptorFile` указывает на `/var/run/iori/api/kaname-api.pb`. Дескриптор должен содержать два унарных RPC `kaname.cloud.iam.v1.InternalIAMService.CheckRegistration` и `ExchangeVaultGrant` с согласованными типами полей. Несовместимость или неверный хеш останавливают процесс до открытия слушателей. [Точный контракт Kaname](../product/production/kaname-adapter.md)
 
 `registration` и `vaultExchange` получают `address` в формате `host:port`, `peerUri` с точным SPIFFE URI сервера Kaname и `tls` с `caFile`, `certificateFile`, `keyFile`. Сертификат Kaname содержит и этот URI, и SAN для DNS-имени или IP из `address`. У каждого клиента своя пара и SPIFFE URI. Выдайте им узкие полномочия в Kaname на соответствующий RPC и область установки. URI клиента `vaultExchange` совпадает с `platform.vault.caller`. Эта идентичность защищает канал. Каждую выдачу Kaname проверяет от имени исходного субъекта по переданным токену и подписанным доказательствам. [Профили полномочий и выдача Vault](../product/production/kaname-adapter.md#d2d5-односторонний-exchangevaultgrant)
+
+### Прямой профиль Vault
+
+В `platform.vault` задайте `"authMode": "kaname-jwt"`, `"jwtMount": ""`, `"tokenTtlSeconds": 0` и `"tokenExplicitMaxTtlSeconds": 0`. Укажите точные `origin`, `namespace`, `kvMount`, доверенный `caFile` и утверждённый `profileDigest`. В `grant` закрепите `issuer`, выделенную `audience`, `keyId` и `publicKeyFile` с публичным RSA-ключом Kaname. `exchangeAudience` отдельно задаёт аудиторию подписанных входов `ExchangeVaultGrant`. [Конфигурация Vault](../../internal/apiconfig/vault.go)
+
+В `roleOwner.owner` закрепите `origin`, `peerUri` и `tls` внешнего владельца проекции. Iori вызывает `POST /v1/read-back-projection`, проверяет свидетельство по `roleKey` и передаёт его Kaname вместе с метаданными, подписанными `metadataKey`. Kaname должен вернуть JWT с теми же `projection_revision` и `projection_digest` и точным ограничением KV. Для лабораторной установки оставьте `authMode` пустым, укажите JWT auth mount и допустимые положительные TTL. В этом режиме Iori вызывает `POST /v1/read-back-role`. [Интерфейс владельца проекции](../product/production/kaname-adapter.md#интерфейс-владельца-проекции-vault)
+
+До открытия production-доступа подтвердите на целевой установке выдачу от Kaname и ответ внешнего владельца проекции, отказ при отзыве и потере свежести на защищённом KV-маршруте, защиту тела записи, CAS и повторного предъявления. Доставку JWT и точной версии значения в Pod квалифицирует D6. [Живая приёмка D1–D6](../product/production/quality.md#живые-условия-d1d6-и-сквозные-прогоны)
 
 ## Манифест Kubernetes
 

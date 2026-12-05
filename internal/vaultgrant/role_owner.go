@@ -21,6 +21,7 @@ import (
 
 const (
 	roleOwnerPath        = "/v1/read-back-role"
+	projectionOwnerPath  = "/v1/read-back-projection"
 	maxRoleOwnerRequest  = 8 << 10
 	maxRoleOwnerResponse = 16 << 10
 )
@@ -31,6 +32,7 @@ type RoleOwner struct {
 	installation  string
 	caller        string
 	profileDigest string
+	authMode      vaultkv.AuthMode
 	client        *ownerhttp.Client
 }
 
@@ -62,6 +64,9 @@ type roleOwnerScope struct {
 	SubjectID       string            `json:"subjectId,omitempty"`
 	ClientID        string            `json:"clientId,omitempty"`
 	IntentID        string            `json:"intentId,omitempty"`
+	ACLPath         string            `json:"aclPath,omitempty"`
+	ACLDigest       string            `json:"aclDigest,omitempty"`
+	ScopeDigest     string            `json:"scopeDigest,omitempty"`
 }
 
 type roleOwnerResponse struct {
@@ -73,6 +78,15 @@ type roleOwnerResponse struct {
 
 // NewRoleOwner binds the installation, exchange caller, Vault profile and peer.
 func NewRoleOwner(installation, caller, profileDigest string, config ownerhttp.Config) (*RoleOwner, error) {
+	return newRoleOwner(installation, caller, profileDigest, "", roleOwnerPath, config)
+}
+
+// NewProjectionOwner binds the direct JWT flow to a separate, mTLS-protected read-back API.
+func NewProjectionOwner(installation, caller, profileDigest string, config ownerhttp.Config) (*RoleOwner, error) {
+	return newRoleOwner(installation, caller, profileDigest, vaultkv.AuthKanameJWT, projectionOwnerPath, config)
+}
+
+func newRoleOwner(installation, caller, profileDigest string, mode vaultkv.AuthMode, endpoint string, config ownerhttp.Config) (*RoleOwner, error) {
 	if config.Timeout == 0 {
 		config.Timeout = maxWindow
 	}
@@ -80,13 +94,13 @@ func NewRoleOwner(installation, caller, profileDigest string, config ownerhttp.C
 		config.Timeout < 0 || config.Timeout > maxWindow {
 		return nil, errors.New("invalid Vault role owner configuration")
 	}
-	config.Path = roleOwnerPath
+	config.Path = endpoint
 	config.RequestLimit, config.ResponseLimit = maxRoleOwnerRequest, maxRoleOwnerResponse
 	client, err := ownerhttp.New(config)
 	if err != nil {
 		return nil, err
 	}
-	return &RoleOwner{installation: installation, caller: caller, profileDigest: profileDigest, client: client}, nil
+	return &RoleOwner{installation: installation, caller: caller, profileDigest: profileDigest, authMode: mode, client: client}, nil
 }
 
 func (c *RoleOwner) ReadBackRole(ctx context.Context, request RoleRequest) (string, error) {
@@ -97,7 +111,8 @@ func (c *RoleOwner) ReadBackRole(ctx context.Context, request RoleRequest) (stri
 	expires := deadline.Truncate(time.Second)
 	now := time.Now().UTC()
 	scope := request.Scope
-	if scope.InstallationID != c.installation || scope.VaultProfileDigest != c.profileDigest || request.Caller != c.caller ||
+	if request.AuthMode != c.authMode || scope.InstallationID != c.installation ||
+		scope.VaultProfileDigest != c.profileDigest || request.Caller != c.caller ||
 		!jwsv1.ValidJTI(scope.AttemptID) || !sha256Tag.MatchString(request.MetadataHash) ||
 		!started.Equal(started.Truncate(time.Millisecond)) || !deadline.Equal(deadline.Truncate(time.Millisecond)) ||
 		started.UnixMilli() <= 0 || started.After(now) || !deadline.After(started) || deadline.Sub(started) > maxWindow ||
@@ -112,6 +127,14 @@ func (c *RoleOwner) ReadBackRole(ctx context.Context, request RoleRequest) (stri
 		Version: 1, InstallationID: c.installation, AttemptID: scope.AttemptID, Caller: c.caller,
 		MetadataHash: request.MetadataHash, StartedAtMS: decimal(started.UnixMilli()), DeadlineMS: decimal(deadline.UnixMilli()),
 		ProfileDigest: c.profileDigest, Scope: projected,
+	}
+	if c.authMode == vaultkv.AuthKanameJWT {
+		if !validRoleOwnerIdentity(scope) || !sha256Tag.MatchString(scope.ACLDigest) || scope.ACL.Path == "" {
+			return "", vaultkv.ErrUnavailable
+		}
+		packet.Version = 2
+		packet.Scope.SubjectID, packet.Scope.ClientID = scope.SubjectID, scope.ClientID
+		packet.Scope.ACLPath, packet.Scope.ACLDigest, packet.Scope.ScopeDigest = scope.ACL.Path, scope.ACLDigest, scope.RoleDigest
 	}
 	payload, err := json.Marshal(packet)
 	if err != nil {
@@ -133,7 +156,7 @@ func (c *RoleOwner) ReadBackRole(ctx context.Context, request RoleRequest) (stri
 		return "", vaultkv.ErrUnavailable
 	}
 	now = time.Now().UTC()
-	if ctx.Err() != nil || !now.Before(expires) || !roleOwnerProofMatches(reply.RoleJWS, packet, scope, started, expires, now) {
+	if ctx.Err() != nil || !now.Before(expires) || !roleOwnerProofMatches(reply.RoleJWS, packet, scope, c.authMode, started, expires, now) {
 		return "", vaultkv.ErrUnavailable
 	}
 	return reply.RoleJWS, nil
@@ -160,9 +183,7 @@ func projectRoleOwnerScope(scope Scope) (roleOwnerScope, bool) {
 		MarkerDigest: scope.MarkerDigest, Purpose: scope.Purpose, Operation: scope.Operation,
 	}
 	if isScopeMutation(scope.Purpose) {
-		kind, id, found := strings.Cut(scope.SubjectID, ":")
-		if !found || (kind != "user" && kind != "service_account") || !jwsv1.ValidID(id) || !jwsv1.ValidID(scope.ClientID) ||
-			scope.OperationID != scope.IntentID {
+		if !validRoleOwnerIdentity(scope) || scope.OperationID != scope.IntentID {
 			return roleOwnerScope{}, false
 		}
 		if scopeMutations[scope.RPC].Action == "delete" {
@@ -177,9 +198,14 @@ func projectRoleOwnerScope(scope Scope) (roleOwnerScope, bool) {
 	return projected, operationOK && rpcOK
 }
 
-func roleOwnerProofMatches(raw string, request roleOwnerRequest, scope Scope, started, expires, now time.Time) bool {
+func validRoleOwnerIdentity(scope Scope) bool {
+	kind, id, found := strings.Cut(scope.SubjectID, ":")
+	return found && (kind == "user" || kind == "service_account") && jwsv1.ValidID(id) && jwsv1.ValidID(scope.ClientID)
+}
+
+func roleOwnerProofMatches(raw string, request roleOwnerRequest, scope Scope, mode vaultkv.AuthMode, started, expires, now time.Time) bool {
 	var claims roleClaims
-	if _, ok := jwsv1.DecodeBounded(raw, roleType, maxEvidenceBytes, &claims); !ok || claims.SV != 1 ||
+	if _, ok := jwsv1.DecodeBounded(raw, roleProofType(mode), maxEvidenceBytes, &claims); !ok || !claims.matchesMode(mode) ||
 		claims.InstallationID != request.InstallationID || claims.AttemptID != request.AttemptID || claims.Caller != request.Caller ||
 		claims.MetadataHash != request.MetadataHash || claims.VaultProfileDigest != request.ProfileDigest ||
 		claims.StartedAtMS != request.StartedAtMS || claims.DeadlineMS != request.DeadlineMS || claims.VaultPath != scope.VaultPath ||

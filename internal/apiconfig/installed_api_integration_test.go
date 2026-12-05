@@ -118,11 +118,7 @@ func TestInstalledAPIBinary(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			args := append([]string{"--config", configPath(probe.name+".json", probe.edit(&copy))}, probe.args...)
-			result, err := exec.CommandContext(ctx, binary, args...).CombinedOutput()
-			exit, ok := err.(*exec.ExitError)
-			if !ok || exit.ExitCode() != 1 || !strings.Contains(string(result), probe.want) {
-				t.Fatalf("startup result = %v, %s", err, result)
-			}
+			installedAPITestRejects(t, exec.CommandContext(ctx, binary, args...), probe.want)
 		})
 	}
 	for _, listener := range []io.Closer{publicListener, privateListener, opsListener} {
@@ -130,19 +126,7 @@ func TestInstalledAPIBinary(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	var startupLog bytes.Buffer
-	process := exec.CommandContext(t.Context(), binary, "--config", configPath("iori-api.json", profile))
-	process.Stderr = &startupLog
-	if err := process.Start(); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- process.Wait(); close(done) }()
-	t.Cleanup(func() {
-		_ = process.Process.Kill()
-		<-done
-	})
-	installedAPITestWait(t, "http://"+ops+"/livez", done, &startupLog)
+	stopLogin := installedAPITestStart(t, binary, configPath("iori-api.json", profile), ops)
 
 	roots, err := LoadRoots(ca)
 	if err != nil {
@@ -188,16 +172,63 @@ func TestInstalledAPIBinary(t *testing.T) {
 			}
 		})
 	}
-	if err := process.Process.Signal(syscall.SIGTERM); err != nil {
+	stopLogin()
+
+	vault["authMode"] = "kaname-jwt"
+	delete(vault, "tokenTtlSeconds")
+	delete(vault, "tokenExplicitMaxTtlSeconds")
+	t.Run("direct-with-login-mount", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		process := exec.CommandContext(ctx, binary, "--config", configPath("direct-mixed.json", profile))
+		installedAPITestRejects(t, process, "configure Vault profile: configure Vault endpoint")
+	})
+	delete(vault, "jwtMount")
+	t.Run("direct-kaname-jwt", func(t *testing.T) {
+		stopDirect := installedAPITestStart(t, binary, configPath("direct.json", profile), ops)
+		installedAPITestGET(t, https, "https://"+public+envRoute, http.StatusUnauthorized)
+		installedAPITestGET(t, opsClient, "http://"+ops+"/readyz", http.StatusServiceUnavailable)
+		stopDirect()
+	})
+}
+
+func installedAPITestRejects(t *testing.T, process *exec.Cmd, want string) {
+	t.Helper()
+	result, err := process.CombinedOutput()
+	exit, ok := err.(*exec.ExitError)
+	if !ok || exit.ExitCode() != 1 || !strings.Contains(string(result), want) {
+		t.Fatalf("startup result = %v, %s", err, result)
+	}
+}
+
+func installedAPITestStart(t *testing.T, binary, configPath, ops string) func() {
+	t.Helper()
+	var startupLog bytes.Buffer
+	process := exec.CommandContext(t.Context(), binary, "--config", configPath)
+	process.Stderr = &startupLog
+	if err := process.Start(); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("SIGTERM exit: %v, %s", err, &startupLog)
+	done := make(chan error, 1)
+	go func() { done <- process.Wait(); close(done) }()
+	t.Cleanup(func() {
+		_ = process.Process.Kill()
+		<-done
+	})
+	installedAPITestWait(t, "http://"+ops+"/livez", done, &startupLog)
+	return func() {
+		t.Helper()
+		if err := process.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatal(err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("did not finish the installed API shutdown")
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("SIGTERM exit: %v, %s", err, &startupLog)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("did not finish the installed API shutdown")
+		}
 	}
 }
 

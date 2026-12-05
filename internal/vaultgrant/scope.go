@@ -30,10 +30,11 @@ var (
 	scopeMountSegment  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 )
 
-// Profile содержит утверждённые координаты установки и пределы роли в секундах.
+// Profile содержит утверждённые координаты установки, режим и пределы роли в секундах.
 type Profile struct {
 	InstallationID, KVMount, VaultProfileDigest, VaultAudience string
 	TokenTTL, TokenExplicitMaxTTL                              int64
+	AuthMode                                                   vaultkv.AuthMode
 }
 
 // Authorization задаёт точное отношение, которое проверяет Kaname.
@@ -68,7 +69,7 @@ type RoleProfile struct {
 	NotBeforeLeeway      int64             `json:"not_before_leeway"`
 }
 
-// Scope фиксирует вычисленные координаты допуска и ожидаемый профиль роли.
+// Scope фиксирует вычисленные координаты допуска и профиль роли для JWT login.
 type Scope struct {
 	InstallationID, SubjectID, ClientID, AttemptID, RPC, AuthzObject, Relation string
 	AccountID, ProjectID, ApplicationID, EnvironmentID, Kind, ResourceID       string
@@ -86,7 +87,8 @@ type Scope struct {
 
 // Derive сверяет исходный запрос с матрицей операций и выводит область v1.
 func Derive(req vaultkv.GrantRequest, profile Profile) (Scope, error) {
-	if !validScopeProfile(profile) || !jwsv1.ValidJTI(req.AttemptID) || !validScopeActor(req.Access) {
+	if req.Endpoint.AuthMode != profile.AuthMode || !validScopeProfile(profile) ||
+		!jwsv1.ValidJTI(req.AttemptID) || !validScopeActor(req.Access) {
 		return Scope{}, ErrScope
 	}
 	var kv vaultkv.Client
@@ -117,10 +119,16 @@ func Derive(req vaultkv.GrantRequest, profile Profile) (Scope, error) {
 	if isScopeMutation(req.Purpose) {
 		scope.IntentID, scope.OperationID, scope.MarkerDigest = req.Access.IntentID, req.Access.IntentID, req.MarkerDigest
 	}
+	if profile.AuthMode == vaultkv.AuthKanameJWT {
+		return completeDirectScope(scope)
+	}
 	return completeRoleScope(scope, profile)
 }
 
 func completeRoleScope(scope Scope, profile Profile) (Scope, error) {
+	if profile.AuthMode != "" {
+		return Scope{}, ErrScope
+	}
 	var err error
 	scope.ACLDigest, err = digestScopeObject(scope.ACL)
 	if err != nil {
@@ -136,9 +144,43 @@ func completeRoleScope(scope Scope, profile Profile) (Scope, error) {
 	return scope, nil
 }
 
+func completeDirectScope(scope Scope) (Scope, error) {
+	var err error
+	scope.ACLDigest, err = digestScopeObject(scope.ACL)
+	if err != nil {
+		return Scope{}, ErrScope
+	}
+	// The signed metadata binds each fresh attempt and its mutation intent.
+	scope.RoleDigest, err = digestScopeObject(map[string]string{
+		"auth_mode": string(vaultkv.AuthKanameJWT), "vault_profile_digest": scope.VaultProfileDigest,
+		"vault_audience": scope.VaultAudience, "acl_digest": scope.ACLDigest,
+		"subject_id": scope.SubjectID, "client_id": scope.ClientID, "installation_id": scope.InstallationID,
+		"account_id": scope.AccountID, "project_id": scope.ProjectID,
+		"application_id": scope.ApplicationID, "environment_id": scope.EnvironmentID,
+		"vault_purpose": string(scope.Purpose), "vault_op": string(scope.Operation),
+	})
+	if err != nil {
+		return Scope{}, ErrScope
+	}
+	digest := strings.TrimPrefix(scope.RoleDigest, "sha256:")
+	scope.Role, scope.Policy = "iori-direct-r1-"+digest, "iori-direct-p1-"+digest
+	return scope, nil
+}
+
 func validScopeProfile(profile Profile) bool {
+	switch profile.AuthMode {
+	case "":
+		if profile.TokenTTL <= 0 || profile.TokenTTL > profile.TokenExplicitMaxTTL || profile.TokenExplicitMaxTTL > vaultkv.MaxTokenTTLSeconds {
+			return false
+		}
+	case vaultkv.AuthKanameJWT:
+		if profile.TokenTTL != 0 || profile.TokenExplicitMaxTTL != 0 {
+			return false
+		}
+	default:
+		return false
+	}
 	if !jwsv1.ValidID(profile.InstallationID) || !scopeDigestPattern.MatchString(profile.VaultProfileDigest) ||
-		profile.TokenTTL <= 0 || profile.TokenTTL > profile.TokenExplicitMaxTTL || profile.TokenExplicitMaxTTL > vaultkv.MaxTokenTTLSeconds ||
 		profile.VaultAudience == "" || len(profile.VaultAudience) > 2048 || !utf8.ValidString(profile.VaultAudience) ||
 		strings.IndexFunc(profile.VaultAudience, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) >= 0 ||
 		len(profile.KVMount) > 255 {

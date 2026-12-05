@@ -57,7 +57,7 @@ type roleProofOwner struct {
 // and verify client certificates using the CA of this installation.
 func NewRoleProofOwner(config RoleProofOwnerConfig, backend RoleReadBack) (http.Handler, error) {
 	invalid := errors.New("invalid Vault role proof owner configuration")
-	if backend == nil || !validScopeProfile(config.Profile) || !ownerhttp.ValidPeerURI(config.CallerURI) ||
+	if backend == nil || config.Profile.AuthMode != "" || !validScopeProfile(config.Profile) || !ownerhttp.ValidPeerURI(config.CallerURI) ||
 		!validCaller(config.ExchangeCaller) || !trustName.MatchString(config.ExchangeAudience) ||
 		config.ExchangeAudience == config.Profile.VaultAudience || !validSigningKey(config.SigningKey) ||
 		config.Timeout <= 0 || config.Timeout > maxWindow || len(config.Projects) == 0 {
@@ -111,6 +111,7 @@ func (o *roleProofOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var packet roleOwnerRequest
 	if !jwsv1.DecodeCanonical(raw, &packet) || packet.Version != 1 ||
+		packet.Scope.ACLPath != "" || packet.Scope.ACLDigest != "" || packet.Scope.ScopeDigest != "" ||
 		!jwsv1.ValidJTI(packet.AttemptID) || !sha256Tag.MatchString(packet.MetadataHash) {
 		http.Error(w, "invalid role proof request", http.StatusBadRequest)
 		return

@@ -77,6 +77,9 @@ func (c *Client) request(ctx context.Context, method, path, token string, body [
 		if reply["errors"] != nil {
 			return nil, ErrUnavailable
 		}
+		if auth := reply["auth"]; c.endpoint.AuthMode == AuthKanameJWT && auth != nil && !bytes.Equal(auth, []byte("null")) {
+			return nil, ErrUnavailable
+		}
 		return reply, nil
 	}
 	var messages []string

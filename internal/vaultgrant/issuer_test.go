@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -25,6 +26,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/ids"
+
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -33,12 +36,13 @@ import (
 )
 
 const (
-	issuerTestBearer = "fixture-private-original-access-credential"
-	issuerTestValue  = "fixture-private-value"
-	issuerTestToken  = "fixture-vault-service-token"
-	issuerTestJWT    = "/v1/auth/jwt/iori/login"
-	issuerTestNS     = "installation/iori"
-	issuerTestMeta   = `{"version":1,"destroyed":false,"deletion_time":""}`
+	issuerTestBearer       = "fixture-private-original-access-credential"
+	issuerTestValue        = "fixture-private-value"
+	issuerTestToken        = "fixture-vault-service-token"
+	issuerTestJWT          = "/v1/auth/jwt/iori/login"
+	issuerTestNS           = "installation/iori"
+	issuerTestMeta         = `{"version":1,"destroyed":false,"deletion_time":""}`
+	projectionTestRevision = "71"
 )
 
 type issuerFixture struct {
@@ -75,8 +79,18 @@ type issuerFixture struct {
 
 func newIssuerFixture(t *testing.T, write bool) *issuerFixture {
 	t.Helper()
+	return newIssuerFixtureForMode(t, write, "")
+}
+
+func newIssuerFixtureForMode(t *testing.T, write bool, mode vaultkv.AuthMode) *issuerFixture {
+	t.Helper()
 	profile, req := scopeFixture(t)
 	req.Endpoint = vaultkv.Endpoint{Origin: "https://vault.example", JWTMount: "jwt/iori", KVMount: profile.KVMount, Namespace: issuerTestNS}
+	profile.AuthMode, req.Endpoint.AuthMode = mode, mode
+	if mode == vaultkv.AuthKanameJWT {
+		req.Endpoint.JWTMount = ""
+		profile.TokenTTL, profile.TokenExplicitMaxTTL = 0, 0
+	}
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	req.StartedAt, req.Deadline = now, now.Add(3*time.Second)
 	req.Access.Actor.AccountID = req.Target.AccountID
@@ -98,7 +112,7 @@ func newIssuerFixture(t *testing.T, write bool) *issuerFixture {
 	roleKey := SigningKey{Issuer: "vault-role-owner", KeyID: "role-v1", Key: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, ed25519.SeedSize))}
 	grantKey := testGrantKey(t)
 	verifier, err := NewGrantVerifier(GrantVerifierConfig{
-		Issuer: testGrantIssuer, Audience: profile.VaultAudience, KeyID: testGrantKID, PublicKey: &grantKey.PublicKey,
+		Issuer: testGrantIssuer, Audience: profile.VaultAudience, KeyID: testGrantKID, PublicKey: &grantKey.PublicKey, AuthMode: mode,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -203,7 +217,8 @@ func (f *issuerFixture) ReadBackRole(_ context.Context, request RoleRequest) (st
 	want := f.scope
 	want.AttemptID = request.Scope.AttemptID // The real Vault client generates this value per call.
 	if !reflect.DeepEqual(request.Scope, want) || !jwsv1.ValidJTI(want.AttemptID) ||
-		request.Caller != f.config.Caller || request.Deadline.Sub(request.StartedAt) > 3*time.Second {
+		request.AuthMode != f.config.Profile.AuthMode || request.Caller != f.config.Caller ||
+		request.Deadline.Sub(request.StartedAt) > 3*time.Second {
 		f.t.Fatal("role owner got a different scope or invalid attempt")
 	}
 	f.roleInput = request
@@ -222,10 +237,13 @@ func (f *issuerFixture) ReadBackRole(_ context.Context, request RoleRequest) (st
 		ACLDigest: want.ACLDigest, VaultProfileDigest: want.VaultProfileDigest,
 		VaultPath: want.VaultPath, ObservedAtMS: strconv.FormatInt(now.UnixMilli(), 10),
 	}
+	if request.AuthMode == vaultkv.AuthKanameJWT {
+		claims.SV, claims.ProjectionRevision, claims.ProjectionDigest = 2, projectionTestRevision, issuerTestDigest("applied projection")
+	}
 	if f.changeRole != nil {
 		f.changeRole(&claims)
 	}
-	raw, err := signEd25519(f.roleKey, "iori-vault-role+jwt", claims)
+	raw, err := signEd25519(f.roleKey, roleProofType(request.AuthMode), claims)
 	if err != nil || !f.breakRole {
 		return raw, err
 	}
@@ -242,20 +260,25 @@ func (f *issuerFixture) ReadBackRole(_ context.Context, request RoleRequest) (st
 func (f *issuerFixture) exchange(req access.VaultExchangeRequest) (access.VaultExchangeResponse, error) {
 	f.calls = append(f.calls, "exchange")
 	var meta metadataClaims
-	metadata, ok := jwsv1.Decode(req.MetadataJWS, "iori-vault-metadata+jwt", &meta)
+	mode := f.config.Profile.AuthMode
+	metaType, metaVersion := metadataType, 1
+	if mode == vaultkv.AuthKanameJWT {
+		metaType, metaVersion = directMetadataType, 2
+	}
+	metadata, ok := jwsv1.Decode(req.MetadataJWS, metaType, &meta)
 	if !ok || metadata.KeyID != f.config.MetadataKey.KeyID ||
 		!ed25519.Verify(f.config.MetadataKey.Key.Public().(ed25519.PublicKey), metadata.SigningInput, metadata.Signature) {
 		f.t.Fatal("exchange did not receive signed canonical Iori metadata")
 	}
 	var role roleClaims
-	proof, ok := jwsv1.Decode(req.RoleJWS, "iori-vault-role+jwt", &role)
+	proof, ok := jwsv1.Decode(req.RoleJWS, roleProofType(mode), &role)
 	if !ok || proof.KeyID != f.roleKey.KeyID || !ed25519.Verify(f.config.RoleKey.Key, proof.SigningInput, proof.Signature) {
 		f.t.Fatal("exchange did not receive the owner's signed canonical proof")
 	}
 	scope := f.roleInput.Scope
 	want := metadataClaims{
 		evidenceClaims: evidenceClaims{
-			SV: 1, Issuer: f.config.MetadataKey.Issuer, Audience: f.config.Audience, JTI: meta.JTI,
+			SV: metaVersion, Issuer: f.config.MetadataKey.Issuer, Audience: f.config.Audience, JTI: meta.JTI,
 			IssuedAt: meta.IssuedAt, NotBefore: meta.IssuedAt, ExpiresAt: f.roleInput.Deadline.Unix(),
 			InstallationID: scope.InstallationID, Caller: f.config.Caller, AttemptID: scope.AttemptID,
 			StartedAtMS: strconv.FormatInt(f.roleInput.StartedAt.UnixMilli(), 10), DeadlineMS: strconv.FormatInt(f.roleInput.Deadline.UnixMilli(), 10),
@@ -301,9 +324,21 @@ func (f *issuerFixture) exchange(req access.VaultExchangeRequest) (access.VaultE
 	if f.changeGrant != nil {
 		f.changeGrant(&claims)
 	}
-	raw := signGrantTest(f.t, f.grantKey,
-		canonicalGrantTestJSON(f.t, grantHeader{Algorithm: "RS256", KeyID: testGrantKID, Type: "iori-vault-grant+jwt"}),
-		canonicalGrantTestJSON(f.t, claims))
+	header := grantHeader{Algorithm: "RS256", KeyID: testGrantKID, Type: grantJWTType}
+	var payload any = claims
+	if mode == vaultkv.AuthKanameJWT {
+		header.Type = accessTokenType
+		claims.SchemaVersion, claims.JTI = 2, ids.NewID("tok")
+		detail, ok := directPathAccess(scope)
+		if !ok {
+			f.t.Fatal("could not derive the fixture's direct constraint")
+		}
+		payload = directGrantClaims{
+			grantClaims: claims, Audience: []string{scope.VaultAudience}, AuthorizationDetails: []pathAccess{detail},
+			ProjectionRevision: role.ProjectionRevision, ProjectionDigest: role.ProjectionDigest,
+		}
+	}
+	raw := signGrantTest(f.t, f.grantKey, canonicalGrantTestJSON(f.t, header), canonicalGrantTestJSON(f.t, payload))
 	f.issuedJWT <- raw
 	return access.VaultExchangeResponse{JWT: raw, ExpiresAt: time.Unix(claims.Expiration, 0)}, nil
 }
@@ -317,7 +352,7 @@ func (f *issuerFixture) vault(handler http.HandlerFunc, changeEndpoint func(*vau
 	server := httptest.NewTLSServer(handler)
 	f.t.Cleanup(server.Close)
 	f.config.Endpoint.Origin = server.URL
-	issuer, err := NewIssuer(f.config, f, f, f, f, f.issuer.grants)
+	issuer, err := NewIssuer(f.config, f, f, f, f.issuer.roles, f.issuer.grants)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -380,6 +415,63 @@ func TestIssuerRunsExactGrantThroughVaultTLS(t *testing.T) {
 	}
 }
 
+func TestIssuerPresentsKanameJWTDirectlyThroughVaultTLS(t *testing.T) {
+	for _, write := range []bool{false, true} {
+		name := "published read"
+		if write {
+			name = "reserved CAS write"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newIssuerFixtureForMode(t, write, vaultkv.AuthKanameJWT)
+			var calls atomic.Int32
+			client := f.vault(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				var jwt string
+				select {
+				case jwt = <-f.issuedJWT:
+				default:
+					t.Error("Vault request started before Kaname issued a grant")
+				}
+				if jwt == "" || r.Header.Get("X-Vault-Token") != jwt || r.URL.Path == issuerTestJWT ||
+					r.TLS == nil || r.TLS.Version != tls.VersionTLS13 || r.Header.Get("X-Vault-Namespace") != issuerTestNS {
+					t.Error("Vault did not receive the exact Kaname grant over the pinned direct route")
+				}
+				expectedQuery := "version=1"
+				if write {
+					expectedQuery = ""
+				}
+				if r.URL.RawQuery != expectedQuery {
+					t.Error("Vault request used a different physical version")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				f.expectVaultDataWithToken(w, r, write, jwt)
+			}, nil)
+			if write {
+				if err := client.Write(t.Context(), f.request.Access, f.request.Target, f.nonce, map[string]string{"value": issuerTestValue}); err != nil {
+					t.Fatalf("direct CAS write: %v", err)
+				}
+			} else {
+				values, err := client.Read(t.Context(), f.request.Access, f.request.Target)
+				if err != nil || len(values) != 1 || values["value"] != issuerTestValue {
+					t.Fatalf("direct read: %v", err)
+				}
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("direct mode performed %d Vault calls, want 1", calls.Load())
+			}
+		})
+	}
+}
+
+func TestDirectIssuerRejectsMissingProjectionBeforeExchange(t *testing.T) {
+	f := newIssuerFixtureForMode(t, false, vaultkv.AuthKanameJWT)
+	f.changeRole = func(claims *roleClaims) { claims.ProjectionRevision = "" }
+	_, err := f.issuer.Issue(t.Context(), f.request)
+	if err != vaultkv.ErrUnavailable || slices.Contains(f.calls, "exchange") {
+		t.Fatalf("projection-free proof reached the exchange: %v, calls %v", err, f.calls)
+	}
+}
+
 func (f *issuerFixture) expectVaultLogin(w http.ResponseWriter, r *http.Request) {
 	var form struct {
 		Role string `json:"role"`
@@ -402,7 +494,11 @@ func (f *issuerFixture) expectVaultLogin(w http.ResponseWriter, r *http.Request)
 }
 
 func (f *issuerFixture) expectVaultData(w http.ResponseWriter, r *http.Request, write bool) {
-	if r.URL.Path != "/v1/"+f.config.Profile.KVMount+"/data/"+f.request.Path || r.Header.Get("X-Vault-Token") != issuerTestToken {
+	f.expectVaultDataWithToken(w, r, write, issuerTestToken)
+}
+
+func (f *issuerFixture) expectVaultDataWithToken(w http.ResponseWriter, r *http.Request, write bool, token string) {
+	if r.URL.Path != "/v1/"+f.config.Profile.KVMount+"/data/"+f.request.Path || r.Header.Get("X-Vault-Token") != token {
 		f.t.Error("Vault data call left the exact path or omitted its granted token")
 	}
 	if write {

@@ -23,6 +23,7 @@ const maxVaultGrantKeyBytes = 16 << 10
 type VaultConfig struct {
 	Origin                     string           `json:"origin"`
 	Namespace                  string           `json:"namespace"`
+	AuthMode                   vaultkv.AuthMode `json:"authMode"`
 	JWTMount                   string           `json:"jwtMount"`
 	KVMount                    string           `json:"kvMount"`
 	CAFile                     string           `json:"caFile"`
@@ -64,8 +65,17 @@ func (c Config) LoadVaultRuntime() (apiruntime.VaultConfig, error) {
 	if !exactHTTPSOrigin(v.Origin) {
 		return apiruntime.VaultConfig{}, errors.New("Vault profile requires an exact HTTPS origin")
 	}
-	endpoint := vaultkv.Endpoint{Origin: v.Origin, Namespace: v.Namespace, JWTMount: v.JWTMount, KVMount: v.KVMount}
-	if err := endpoint.Validate(); err != nil {
+	loaded := apiruntime.VaultConfig{
+		Transport: vaultkv.Config{Endpoint: vaultkv.Endpoint{
+			Origin: v.Origin, Namespace: v.Namespace, AuthMode: v.AuthMode, JWTMount: v.JWTMount, KVMount: v.KVMount,
+		}},
+		InstallationID: c.InstallationID, ProfileDigest: v.ProfileDigest, Caller: v.Caller, ExchangeAudience: v.ExchangeAudience,
+		TokenTTLSeconds: int64(v.TokenTTLSeconds), TokenExplicitMaxTTLSeconds: int64(v.TokenExplicitMaxTTLSeconds),
+		Grant: vaultgrant.GrantVerifierConfig{
+			Issuer: v.Grant.Issuer, Audience: v.Grant.Audience, KeyID: v.Grant.KeyID, AuthMode: v.AuthMode,
+		},
+	}
+	if err := loaded.ValidateCredentialFlow(); err != nil {
 		return apiruntime.VaultConfig{}, err
 	}
 	timeout := v.Timeout.Value()
@@ -100,14 +110,12 @@ func (c Config) LoadVaultRuntime() (apiruntime.VaultConfig, error) {
 		return apiruntime.VaultConfig{}, errors.New("Vault metadata, role, registration and assignment proofs require separate Ed25519 keys")
 	}
 
-	return apiruntime.VaultConfig{
-		Transport:      vaultkv.Config{Endpoint: endpoint, RootCAs: roots, Timeout: timeout},
-		InstallationID: c.InstallationID, ProfileDigest: v.ProfileDigest, Caller: v.Caller, ExchangeAudience: v.ExchangeAudience,
-		TokenTTLSeconds: int64(v.TokenTTLSeconds), TokenExplicitMaxTTLSeconds: int64(v.TokenExplicitMaxTTLSeconds),
-		MetadataKey: vaultgrant.SigningKey{Issuer: v.MetadataKey.Issuer, KeyID: v.MetadataKey.KeyID, Key: metadataKey},
-		RoleKey:     vaultgrant.RoleKey{Issuer: v.RoleKey.Issuer, KeyID: v.RoleKey.KeyID, Key: roleKey},
-		Grant:       vaultgrant.GrantVerifierConfig{Issuer: v.Grant.Issuer, Audience: v.Grant.Audience, KeyID: v.Grant.KeyID, PublicKey: grantKey},
-	}, nil
+	loaded.Transport.RootCAs = roots
+	loaded.Transport.Timeout = timeout
+	loaded.MetadataKey = vaultgrant.SigningKey{Issuer: v.MetadataKey.Issuer, KeyID: v.MetadataKey.KeyID, Key: metadataKey}
+	loaded.RoleKey = vaultgrant.RoleKey{Issuer: v.RoleKey.Issuer, KeyID: v.RoleKey.KeyID, Key: roleKey}
+	loaded.Grant.PublicKey = grantKey
+	return loaded, nil
 }
 
 func (c Config) loadVaultRoleOwner() (*vaultgrant.RoleOwner, error) {
@@ -116,7 +124,14 @@ func (c Config) loadVaultRoleOwner() (*vaultgrant.RoleOwner, error) {
 	if err != nil {
 		return nil, err
 	}
-	return vaultgrant.NewRoleOwner(c.InstallationID, v.Caller, v.ProfileDigest, transport)
+	switch v.AuthMode {
+	case "":
+		return vaultgrant.NewRoleOwner(c.InstallationID, v.Caller, v.ProfileDigest, transport)
+	case vaultkv.AuthKanameJWT:
+		return vaultgrant.NewProjectionOwner(c.InstallationID, v.Caller, v.ProfileDigest, transport)
+	default:
+		return nil, errors.New("invalid Vault authentication mode")
+	}
 }
 
 func (c RuntimeConfig) vaultProofKeyReuse(metadata, role string) bool {

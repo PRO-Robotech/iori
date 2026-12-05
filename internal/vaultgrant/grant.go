@@ -52,15 +52,17 @@ type GrantVerifier struct {
 // GrantWindow carries the trusted times and identifiers of both verified input
 // proofs and their common attempt.
 type GrantWindow struct {
-	StartedAt         time.Time
-	Deadline          time.Time
-	MetadataIssuedAt  time.Time
-	MetadataExpiresAt time.Time
-	RoleIssuedAt      time.Time
-	RoleExpiresAt     time.Time
-	RoleObservedAt    time.Time
-	MetadataJTI       string
-	RoleJTI           string
+	StartedAt          time.Time
+	Deadline           time.Time
+	MetadataIssuedAt   time.Time
+	MetadataExpiresAt  time.Time
+	RoleIssuedAt       time.Time
+	RoleExpiresAt      time.Time
+	RoleObservedAt     time.Time
+	MetadataJTI        string
+	RoleJTI            string
+	ProjectionRevision string
+	ProjectionDigest   string
 }
 
 // GrantExpectation binds the result to the derived Vault scope and live proofs.
@@ -165,7 +167,7 @@ func (v *GrantVerifier) Verify(raw string, expiresAt time.Time, expected GrantEx
 	if err != nil {
 		return ErrInvalidGrant
 	}
-	claims, ok := v.decodeClaims(payload, expected.Scope)
+	claims, ok := v.decodeClaims(payload, expected)
 	if !ok ||
 		claims.Issuer != v.issuer || claims.Audience != v.audience ||
 		!claims.grantBinding.matches(expected.Scope) ||
@@ -175,17 +177,20 @@ func (v *GrantVerifier) Verify(raw string, expiresAt time.Time, expected GrantEx
 	return nil
 }
 
-func (v *GrantVerifier) decodeClaims(payload []byte, scope Scope) (grantClaims, bool) {
+func (v *GrantVerifier) decodeClaims(payload []byte, expected GrantExpectation) (grantClaims, bool) {
 	if v.authMode == vaultkv.AuthKanameJWT {
 		var claims directGrantClaims
-		if !jwsv1.DecodeCanonical(payload, &claims) || claims.SchemaVersion != 2 || !claims.authorizes(scope) {
+		if !jwsv1.DecodeCanonical(payload, &claims) || claims.SchemaVersion != 2 || !claims.authorizes(expected.Scope) ||
+			!validModelRevision(expected.ProjectionRevision) || !sha256Tag.MatchString(expected.ProjectionDigest) ||
+			claims.ProjectionRevision != expected.ProjectionRevision || claims.ProjectionDigest != expected.ProjectionDigest {
 			return grantClaims{}, false
 		}
 		claims.grantClaims.Audience = claims.Audience[0]
 		return claims.grantClaims, true
 	}
 	var claims grantClaims
-	if !jwsv1.DecodeCanonical(payload, &claims) || claims.SchemaVersion != 1 || !jwsv1.ValidJTI(claims.JTI) {
+	if expected.ProjectionRevision != "" || expected.ProjectionDigest != "" ||
+		!jwsv1.DecodeCanonical(payload, &claims) || claims.SchemaVersion != 1 || !jwsv1.ValidJTI(claims.JTI) {
 		return grantClaims{}, false
 	}
 	return claims, true

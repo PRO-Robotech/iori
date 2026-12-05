@@ -33,6 +33,55 @@ import (
 
 const roleOwnerTestPeerURI = "spiffe://test.example/vault/role-owner"
 
+func TestProjectionOwnerBindsReadToSubjectAndSeparateEndpoint(t *testing.T) {
+	f := newIssuerFixtureForMode(t, false, vaultkv.AuthKanameJWT)
+	var calls atomic.Int32
+	config := roleOwnerTestTLS(t, func(w http.ResponseWriter, r *http.Request) {
+		call := calls.Add(1)
+		data, err := io.ReadAll(r.Body)
+		var packet roleOwnerRequest
+		if err != nil || !jwsv1.DecodeCanonical(data, &packet) || packet.Version != 2 ||
+			r.Method != http.MethodPost || r.URL.RequestURI() != projectionOwnerPath ||
+			r.TLS == nil || len(r.TLS.VerifiedChains) == 0 {
+			t.Error("projection client did not use the canonical mTLS v2 request")
+		}
+		scope := f.scope
+		if packet.Scope.SubjectID != scope.SubjectID || packet.Scope.ClientID != scope.ClientID ||
+			packet.Scope.ACLPath != scope.ACL.Path || packet.Scope.ACLDigest != scope.ACLDigest ||
+			packet.Scope.ScopeDigest != scope.RoleDigest || packet.Scope.IntentID != "" ||
+			packet.Scope.ResourceVersion != scope.Version || packet.Scope.RPC != scope.RPC {
+			t.Error("projection request did not bind the exact read and principal")
+		}
+		if call == 2 {
+			// A legacy proof wrapped in the correct v2 response still fails.
+			packet.Version = 1
+		}
+		reply := roleOwnerTestReply(t, packet, scope, f.roleKey, nil)
+		reply.Version = 2
+		roleOwnerTestWrite(t, w, reply, nil)
+	})
+	owner, err := NewProjectionOwner(f.scope.InstallationID, f.config.Caller, f.scope.VaultProfileDigest, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := roleOwnerTestRequest(f.scope, f.config.Caller)
+	if _, err := owner.ReadBackRole(t.Context(), request); err != vaultkv.ErrUnavailable || calls.Load() != 0 {
+		t.Fatalf("wrong mode reached projection owner: %v, calls %d", err, calls.Load())
+	}
+	request.AuthMode = vaultkv.AuthKanameJWT
+	raw, err := owner.ReadBackRole(t.Context(), request)
+	var claims roleClaims
+	if _, ok := jwsv1.DecodeBounded(raw, projectionType, maxEvidenceBytes, &claims); err != nil || !ok ||
+		claims.ProjectionRevision != projectionTestRevision || claims.ProjectionDigest == "" {
+		t.Fatalf("exact projection proof was not returned: %v", err)
+	}
+	request = roleOwnerTestRequest(f.scope, f.config.Caller)
+	request.AuthMode = vaultkv.AuthKanameJWT
+	if _, err := owner.ReadBackRole(t.Context(), request); err != vaultkv.ErrUnavailable || calls.Load() != 2 {
+		t.Fatalf("legacy proof passed in direct mode: %v, calls %d", err, calls.Load())
+	}
+}
+
 func TestRoleOwnerSendsCanonicalExactProjection(t *testing.T) {
 	for _, write := range []bool{false, true} {
 		name := "published config"
@@ -231,14 +280,19 @@ func roleOwnerTestReply(t *testing.T, packet roleOwnerRequest, scope Scope, key 
 		ACLDigest: scope.ACLDigest, VaultProfileDigest: scope.VaultProfileDigest, VaultPath: scope.VaultPath,
 		ObservedAtMS: decimal(now.UnixMilli()),
 	}
+	typ := roleType
+	if packet.Version == 2 {
+		typ, claims.SV = projectionType, 2
+		claims.ProjectionRevision, claims.ProjectionDigest = projectionTestRevision, issuerTestDigest("applied projection")
+	}
 	if edit != nil {
 		edit(&claims)
 	}
-	proof, err := signEd25519(key, roleType, claims)
+	proof, err := signEd25519(key, typ, claims)
 	if err != nil {
 		t.Error("could not sign fixture role proof")
 	}
-	return roleOwnerResponse{Version: 1, AttemptID: packet.AttemptID, MetadataHash: packet.MetadataHash, RoleJWS: proof}
+	return roleOwnerResponse{Version: packet.Version, AttemptID: packet.AttemptID, MetadataHash: packet.MetadataHash, RoleJWS: proof}
 }
 
 func roleOwnerTestWrite(t *testing.T, w http.ResponseWriter, reply roleOwnerResponse, edit func([]byte) []byte) {

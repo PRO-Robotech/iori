@@ -66,7 +66,7 @@ func NewVaultRoleBackend(config VaultRoleBackendConfig) (*VaultRoleBackend, erro
 	if err := endpoint.Validate(); err != nil {
 		return nil, err
 	}
-	if !validScopeProfile(config.Profile) {
+	if config.Profile.AuthMode != "" || !validScopeProfile(config.Profile) {
 		return nil, errors.New("invalid Vault role metadata configuration")
 	}
 	metadata, err := newNativeVaultMetadata(endpoint, config.Roots, config.Token, maxNativeVaultRoleResponse)

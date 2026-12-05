@@ -17,6 +17,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
 
 const fixtureVaultOrigin = "https://vault.test"
@@ -31,6 +33,7 @@ func TestLoadVaultRuntimePinsProtectedFiles(t *testing.T) {
 	metadata := ed25519.NewKeyFromSeed(vaultConfigSeed(1))
 	role := ed25519.NewKeyFromSeed(vaultConfigSeed(2)).Public().(ed25519.PublicKey)
 	if vault.Transport.Origin != fixtureVaultOrigin || vault.Transport.RootCAs == nil || vault.Transport.RootCAs.Equal(x509.NewCertPool()) ||
+		vault.Transport.AuthMode != "" || vault.Grant.AuthMode != "" ||
 		vault.Transport.Namespace != "" || vault.Transport.JWTMount != raw.JWTMount || vault.Transport.KVMount != raw.KVMount ||
 		vault.Transport.Timeout != 3*time.Second || vault.InstallationID != config.InstallationID ||
 		vault.ProfileDigest != raw.ProfileDigest || vault.TokenTTLSeconds != 4 || vault.TokenExplicitMaxTTLSeconds != 5 ||
@@ -51,6 +54,43 @@ func TestLoadVaultRuntimePinsProtectedFiles(t *testing.T) {
 	if err != nil || changed.Transport.Timeout != 2*time.Second || changed.Transport.Namespace != "installation/iori" ||
 		bytes.Equal(changed.MetadataKey.Key, vault.MetadataKey.Key) || !bytes.Equal(vault.MetadataKey.Key, metadata) {
 		t.Fatalf("explicit profile or key pin isolation was lost: %v", err)
+	}
+}
+
+func TestLoadVaultRuntimeSelectsDirectKanameJWT(t *testing.T) {
+	config, _, _ := vaultConfigFixture(t)
+	profile := &config.Platform.Vault
+	profile.AuthMode = vaultkv.AuthKanameJWT
+	profile.JWTMount = ""
+	profile.TokenTTLSeconds, profile.TokenExplicitMaxTTLSeconds = 0, 0
+	loaded, err := config.LoadVaultRuntime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Transport.AuthMode != vaultkv.AuthKanameJWT || loaded.Grant.AuthMode != vaultkv.AuthKanameJWT ||
+		loaded.Transport.JWTMount != "" || loaded.TokenTTLSeconds != 0 || loaded.TokenExplicitMaxTTLSeconds != 0 ||
+		loaded.Grant.Issuer != profile.Grant.Issuer || loaded.Grant.Audience != profile.Grant.Audience ||
+		loaded.Grant.PublicKey == nil || loaded.Transport.RootCAs == nil {
+		t.Fatal("loader lost a direct Kaname JWT profile pin")
+	}
+	for _, test := range []struct {
+		name   string
+		mutate func(*VaultConfig)
+		want   string
+	}{
+		{"unknown mode", func(v *VaultConfig) { v.AuthMode = "unknown" }, "authentication mode"},
+		{"login mount", func(v *VaultConfig) { v.JWTMount = "jwt/iori" }, "mount"},
+		{"login TTL", func(v *VaultConfig) { v.TokenTTLSeconds = 5 }, "zero Vault token TTLs"},
+		{"login maximum TTL", func(v *VaultConfig) { v.TokenExplicitMaxTTLSeconds = 5 }, "zero Vault token TTLs"},
+		{"missing CA", func(v *VaultConfig) { v.CAFile = "" }, "CA file"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			bad := config
+			test.mutate(&bad.Platform.Vault)
+			if _, err := bad.LoadVaultRuntime(); err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("configuration error = %v, want %s", err, test.want)
+			}
+		})
 	}
 }
 
@@ -159,7 +199,15 @@ func TestVaultRuntimeJSONSchemaIsClosed(t *testing.T) {
 		vault.MetadataKey.SeedFile != "/test/seed" || vault.RoleKey.PublicKey != "key" || vault.Grant.PublicKeyFile != "/test/public.pem" {
 		t.Fatal("closed JSON did not decode all Vault fields")
 	}
+	const origin = `"origin":"https://vault.test"`
+	direct := strings.Replace(raw, origin, origin+`,"authMode":"kaname-jwt"`, 1)
+	if err := decodeConfig([]byte(direct), &config); err != nil || config.Platform.Vault.AuthMode != vaultkv.AuthKanameJWT {
+		t.Fatalf("decode direct authentication mode: %v", err)
+	}
 	for _, test := range []struct{ from, to string }{
+		{origin, origin + `,"authMode":null`},
+		{origin, origin + `,"AuthMode":"kaname-jwt"`},
+		{origin, origin + `,"authMode":"","authMode":"kaname-jwt"`},
 		{`"tokenTtlSeconds":4`, `"tokenTTLSeconds":4`},
 		{`"tokenTtlSeconds":4`, `"tokenTtlSeconds":"4"`},
 		{`"keyId":"meta"`, `"keyId":"meta","keyId":"alias"`},
