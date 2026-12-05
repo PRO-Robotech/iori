@@ -238,6 +238,30 @@ func (o *FenceOwner) ReadSlotProgress(ctx context.Context, fence Fence, targetID
 	})
 }
 
+// ReadReservedSlotEdit exposes only the pending exact edit to its workload
+// owner. The owner must still reserve its own command before the native CAS.
+func (o *FenceOwner) ReadReservedSlotEdit(ctx context.Context, scope Scope, fence Fence,
+	targetID, commandID, changeDigest string) (SlotEdit, error) {
+	if scope != o.config.Scope || !idPattern.MatchString(targetID) || !idPattern.MatchString(commandID) ||
+		!digestPattern.MatchString(changeDigest) {
+		return SlotEdit{}, ErrInvalid
+	}
+	return withCurrentFence(ctx, o, fence, false, func(tx pgx.Tx, key routeKey, state routeState, inventory []store.FenceTarget) (SlotEdit, error) {
+		if !state.Open || !o.hasRolloutInventory(inventory) {
+			return SlotEdit{}, ErrStale
+		}
+		slot, err := o.currentRolloutSlot(ctx, tx, key, targetID)
+		if err != nil {
+			return SlotEdit{}, err
+		}
+		if slot.Edit == nil || slot.Result != "" || slot.Edit.Fence != fence || slot.Edit.Change.CommandID != commandID ||
+			slot.Edit.Change.ChangeDigest != changeDigest {
+			return SlotEdit{}, ErrStale
+		}
+		return *slot.Edit, nil
+	})
+}
+
 // ReadAppliedSlot supplies the workload sampler with a confirmed edit epoch.
 // The sampler must bracket its independent Pod and Deployment observation
 // with reads of the same applied edit before publishing that epoch as evidence.

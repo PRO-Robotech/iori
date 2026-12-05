@@ -65,8 +65,8 @@ func (s *PostgresStore) Close() { s.pool.Close() }
 var _ Journal = (*PostgresStore)(nil)
 
 func checkJournalAdmission(ctx context.Context, conn *pgx.Conn) error {
-	const query = `SELECT current_user = session_user AND login.rolcanlogin
-		AND pg_catalog.pg_has_role(session_user, 'iori_workload_fence_runtime', 'USAGE')
+	const query = `SELECT current_user = session_user AND login.rolcanlogin AND NOT runtime.rolcanlogin
+		AND pg_catalog.pg_has_role(session_user, runtime.oid, 'USAGE')
 		AND pg_catalog.has_schema_privilege(session_user, schema.oid, 'USAGE')
 		AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
 		AND pg_catalog.current_setting('server_encoding') = 'UTF8'
@@ -94,12 +94,17 @@ func checkJournalAdmission(ctx context.Context, conn *pgx.Conn) error {
 			AND (role.rolsuper OR role.rolbypassrls OR role.rolcreaterole OR role.rolcreatedb OR role.rolreplication
 				OR role.rolname IN ('pg_database_owner', 'pg_read_all_data', 'pg_write_all_data',
 					'pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program')
+					OR role.oid = database.datdba OR pg_catalog.has_database_privilege(role.oid, database.oid, 'CREATE')
 				OR role.oid = schema.nspowner OR pg_catalog.has_schema_privilege(role.oid, schema.oid, 'CREATE')
+					OR EXISTS (
+						SELECT FROM pg_catalog.pg_proc AS code WHERE code.pronamespace = schema.oid
+						AND (role.oid = code.proowner OR pg_catalog.has_function_privilege(role.oid, code.oid, 'EXECUTE'))
+					)
 				OR EXISTS (
 					SELECT 1 FROM pg_catalog.pg_class AS relation
 					WHERE relation.relnamespace = schema.oid AND relation.relname IN ('heads', 'events')
 					AND (role.oid = relation.relowner
-						OR pg_catalog.has_table_privilege(role.oid, relation.oid, 'UPDATE, DELETE, TRUNCATE, TRIGGER')
+							OR pg_catalog.has_table_privilege(role.oid, relation.oid, 'UPDATE, DELETE, TRUNCATE, TRIGGER, MAINTAIN')
 						OR EXISTS (
 							SELECT 1 FROM pg_catalog.pg_attribute AS attr
 							WHERE attr.attrelid = relation.oid AND attr.attnum > 0 AND NOT attr.attisdropped
@@ -112,8 +117,10 @@ func checkJournalAdmission(ctx context.Context, conn *pgx.Conn) error {
 				)
 			)
 		)
-	FROM pg_catalog.pg_roles AS login CROSS JOIN pg_catalog.pg_namespace AS schema
-	WHERE login.rolname = session_user AND schema.nspname = 'iori_workload_fence'`
+	FROM pg_catalog.pg_roles AS login CROSS JOIN pg_catalog.pg_roles AS runtime
+	CROSS JOIN pg_catalog.pg_namespace AS schema CROSS JOIN pg_catalog.pg_database AS database
+	WHERE login.rolname = session_user AND runtime.rolname = 'iori_workload_fence_runtime'
+	AND schema.nspname = 'iori_workload_fence' AND database.datname = pg_catalog.current_database()`
 	var allowed bool
 	if err := conn.QueryRow(ctx, query).Scan(&allowed); err != nil {
 		return fmt.Errorf("%w: check journal runtime privileges: %w", ErrUnavailable, err)
@@ -125,8 +132,11 @@ func checkJournalAdmission(ctx context.Context, conn *pgx.Conn) error {
 }
 
 // checkJournalLayout checks the installed catalog objects the runtime relies
-// on, including each index's key and predicate and each trigger's timing.
+// on, including each index's key and predicate and each trigger's timing and body.
 func checkJournalLayout(ctx context.Context, conn *pgx.Conn) error {
+	// Hash the exact prosrc from the installed workload fence contract.
+	const durableWriteHash = "8439adf8860a00657675c67135d6f273034e08677e5f5a4da0a4b0debd80ec6d"
+	const nextHeadHash = "7e25e72c66da5572d8281aa4ecc917ddc49d141e7492497d42b262e2f63c133e"
 	// Trigger type bits from pg_trigger encode ROW=1, BEFORE=2, INSERT=4,
 	// and UPDATE=16. The evidence trigger is an AFTER trigger.
 	const query = `WITH relations AS (
@@ -166,10 +176,10 @@ func checkJournalLayout(ctx context.Context, conn *pgx.Conn) error {
 		AND c.confupdtype = 'a' AND c.confdeltype = 'a' AND c.confmatchtype = 's'
 		AND (SELECT count(*) = 4 FROM pg_catalog.pg_trigger AS t
 			WHERE t.tgconstraint = c.oid AND t.tgisinternal AND t.tgenabled IN ('O', 'A'))
-	), expected_triggers(relation, name, timing, deferred) AS (VALUES
-		('heads', 'require_durable_write', 23, false),
-		('heads', 'require_next_head', 21, true),
-		('events', 'require_durable_write', 7, false)
+	), expected_triggers(relation, name, timing, deferred, body_hash) AS (VALUES
+		('heads', 'require_durable_write', 23, false, $1::text),
+		('heads', 'require_next_head', 21, true, $2::text),
+		('events', 'require_durable_write', 7, false, $1::text)
 	)
 	SELECT NOT EXISTS (
 		SELECT FROM expected_indexes AS want WHERE NOT EXISTS (
@@ -186,14 +196,18 @@ func checkJournalLayout(ctx context.Context, conn *pgx.Conn) error {
 			SELECT FROM relations AS r JOIN pg_catalog.pg_trigger AS t ON t.tgrelid = r.oid
 			JOIN pg_catalog.pg_proc AS p ON p.oid = t.tgfoid
 			JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
+			JOIN pg_catalog.pg_language AS l ON l.oid = p.prolang
 			WHERE r.relname = want.relation AND t.tgname = want.name AND t.tgenabled = 'A'
 			AND t.tgtype = want.timing AND t.tgdeferrable = want.deferred AND t.tginitdeferred = want.deferred
 			AND NOT t.tgisinternal AND t.tgnargs = 0 AND t.tgqual IS NULL AND t.tgattr = ''::int2vector
-			AND n.nspname = 'iori_workload_fence' AND p.proname = want.name
+			AND n.nspname = 'iori_workload_fence' AND p.proname = want.name AND p.pronargs = 0
+			AND l.lanname = 'plpgsql' AND p.prokind = 'f' AND p.prorettype = 'pg_catalog.trigger'::regtype
+			AND NOT p.prosecdef AND p.proconfig = ARRAY['search_path=pg_catalog, pg_temp']
+			AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p.prosrc, 'UTF8')), 'hex') = want.body_hash
 		)
 	)`
 	var indexes, references, triggers bool
-	if err := conn.QueryRow(ctx, query).Scan(&indexes, &references, &triggers); err != nil {
+	if err := conn.QueryRow(ctx, query, durableWriteHash, nextHeadHash).Scan(&indexes, &references, &triggers); err != nil {
 		return fmt.Errorf("%w: check journal schema: %w", ErrUnavailable, err)
 	}
 	if !indexes || !references || !triggers {

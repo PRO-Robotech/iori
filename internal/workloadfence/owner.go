@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/routeledger"
 )
 
 const (
@@ -49,6 +50,7 @@ type Owner struct {
 	backend   Backend
 	authority Authority
 	proofs    BarrierTrust
+	routed    *RoutedSlotConfig
 }
 
 type BarrierTrust struct {
@@ -147,6 +149,9 @@ func (o *Owner) read(ctx context.Context, id string) (Snapshot, error) {
 		(result.Command != nil && (result.Command.ID != id || id == "" || result.Fence == nil)) {
 		return Snapshot{}, ErrUnavailable
 	}
+	if result.Fence != nil && !sameRouteScope(result.Fence.RouteScope, o.routeScope()) {
+		return Snapshot{}, ErrDenied
+	}
 	return result, nil
 }
 
@@ -160,10 +165,18 @@ func (o *Owner) commit(ctx context.Context, expected int64, next Fence, command 
 		return Snapshot{}, err
 	}
 	if result.ReadAt.IsZero() || result.Fence == nil || result.Fence.Key != o.key || result.Fence.Object != o.object ||
-		result.Fence.Sequence != next.Sequence || (command != nil && (result.Command == nil || result.Command.ID != command.ID)) {
+		result.Fence.Sequence != next.Sequence || !sameRouteScope(result.Fence.RouteScope, o.routeScope()) ||
+		(command != nil && !sameJournalCommand(command, result.Command)) {
 		return Snapshot{}, ErrUnavailable
 	}
 	return result, nil
+}
+
+func (o *Owner) routeScope() *routeledger.Scope {
+	if o.routed == nil {
+		return nil
+	}
+	return &o.routed.Scope
 }
 
 func (o *Owner) observeObject(ctx context.Context) (ObjectState, error) {

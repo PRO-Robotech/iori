@@ -22,6 +22,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
 	"github.com/PRO-Robotech/iori/internal/registry"
+	"github.com/PRO-Robotech/iori/internal/routeledger"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -186,6 +187,68 @@ func TestRenderWorkerEmptyArgsAndManagedRoute(t *testing.T) {
 	if err != nil || !bytes.Contains(change.Template, []byte(`"args":["--","/app"]`)) || bytes.Contains(change.Template, []byte(`"readinessProbe"`)) {
 		t.Fatalf("worker empty args returned %v with unexpected template", err)
 	}
+}
+
+func TestRenderPinnedManagedRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*ioriv1.ControllerTarget, *effectreadback.WorkloadPlan)
+		want   string
+	}{
+		{name: "matching live web"},
+		{name: "other route", want: "live web route", mutate: func(target *ioriv1.ControllerTarget, _ *effectreadback.WorkloadPlan) {
+			target.Current.Spec.Components[0].Route.Id = "route-2"
+		}},
+		{name: "other route version", want: "live web route", mutate: func(target *ioriv1.ControllerTarget, _ *effectreadback.WorkloadPlan) {
+			target.Current.Spec.Components[0].Route.Version = "2"
+		}},
+		{name: "web without route", want: "live web route", mutate: func(target *ioriv1.ControllerTarget, _ *effectreadback.WorkloadPlan) {
+			target.Current.Spec.Components[0].Route = nil
+		}},
+		{name: "worker without route", want: "live web route", mutate: func(target *ioriv1.ControllerTarget, _ *effectreadback.WorkloadPlan) {
+			component := target.Current.Spec.Components[0]
+			component.Kind, component.Route, component.ContainerPort, component.ReadinessProbe = "worker", nil, nil, nil
+		}},
+		{name: "route absent from protected inventory", want: "protected inventory", mutate: func(target *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) {
+			setRenderRouteTarget(target, plan, "foreign-target")
+		}},
+		{name: "route in open retirement", want: "open retirement", mutate: func(target *ioriv1.ControllerTarget, _ *effectreadback.WorkloadPlan) {
+			target.RouteRetirements = []*ioriv1.RouteRetirement{{Ref: &ioriv1.ExternalRef{Id: "route-1", Version: "1"}, RemovedAtRevision: 10}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, target, plan := renderFixture(t)
+			route := routeledger.Scope{InstallationID: cfg.Key.InstallationID, Address: cfg.Key.Address,
+				TargetID: "route-target", RouteID: "route-1", RouteVersion: "1"}
+			cfg.ManagedRoute = &route
+			target.Current.Spec.Components[0].Route = &ioriv1.ExternalRef{Id: route.RouteID, Version: route.RouteVersion}
+			setRenderRouteTarget(target, plan, route.TargetID)
+			if tc.mutate != nil {
+				tc.mutate(target, plan)
+			}
+			setSpecDigest(t, target)
+			renderer, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			route.RouteID = "foreign-after-construction"
+			change, err := renderer.Render(t.Context(), cfg.Key, target, plan)
+			if tc.want == "" {
+				if err != nil || len(change.Template) == 0 || change.Replicas != 3 {
+					t.Fatalf("matching route returned %+v, %v", change, err)
+				}
+			} else if !errors.Is(err, workloadfence.ErrDenied) || !strings.Contains(err.Error(), tc.want) || len(change.Template) != 0 {
+				t.Fatalf("unexpected render for %s, template size %d, error %v", tc.name, len(change.Template), err)
+			}
+		})
+	}
+}
+
+func setRenderRouteTarget(target *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan, targetID string) {
+	route := store.FenceTarget{Kind: "routes", TargetID: targetID}
+	_, digest, _ := store.CanonicalFenceTargets([]store.FenceTarget{route, plan.Target})
+	target.ProtectedTargets = []*ioriv1.FenceTarget{{Kind: route.Kind, TargetId: route.TargetID}, {Kind: plan.Target.Kind, TargetId: plan.Target.TargetID}}
+	target.ProtectedTargetsDigest, plan.Scope.ProtectedTargetsDigest = digest, digest
 }
 
 func verifyStructuralAdmission(t *testing.T, cfg Config, pod map[string]any) {

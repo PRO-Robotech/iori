@@ -16,7 +16,10 @@ import (
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/rolloutbridge"
+	"github.com/PRO-Robotech/iori/internal/routeledger"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/walauthority"
 	"github.com/PRO-Robotech/iori/internal/workloadeffectapi"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
@@ -36,12 +39,29 @@ type workloadEffectConfiguration struct {
 	Slot                   effectSlot                        `json:"slot"`
 	Kubernetes             effectKubernetes                  `json:"kubernetes"`
 	Render                 effectRendering                   `json:"render"`
+	Rollout                *effectRollout                    `json:"rollout,omitempty"`
 	PlanOwner              ReadOwner                         `json:"planOwner"`
 	Registry               registryOwnerUpstream             `json:"registry"`
 	Proofs                 AssignmentProof                   `json:"proofs"`
 	Signer                 effectSigner                      `json:"signer"`
 	Database               Database                          `json:"database"`
 	WAL                    WALConfig                         `json:"wal"`
+}
+
+type effectRollout struct {
+	TargetID          string    `json:"targetId"`
+	RouteID           string    `json:"routeId"`
+	RouteVersion      string    `json:"routeVersion"`
+	PermitOwner       ReadOwner `json:"permitOwner"`
+	SettlementPeerURI string    `json:"settlementPeerUri"`
+}
+
+type workloadEffectClients struct {
+	targets *controllertarget.Client
+	plans   *effectreadback.WorkloadPlanClient
+	runtime *effectreadback.WorkloadRetirementRuntimeClient
+	permits *rolloutbridge.PermitClient
+	wal     *walauthority.Client
 }
 
 type effectController struct {
@@ -116,6 +136,11 @@ func OpenWorkloadEffectOwner(ctx context.Context, path string) (reader, control 
 			return nil, nil, nil, errors.New("workload retirement readers require an independent runtime owner")
 		}
 	}
+	key := cfg.workloadKey()
+	managedRoute, err := cfg.rolloutScope(key)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	reader, err = ownerListener(cfg.Reader, "workload fence reader", min(budget, 3*time.Second))
 	if err != nil {
 		return nil, nil, nil, err
@@ -124,20 +149,24 @@ func OpenWorkloadEffectOwner(ctx context.Context, path string) (reader, control 
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	client, plans, runtime, err := cfg.effectClients(min(budget, 3*time.Second))
+	readBudget := min(budget, 3*time.Second)
+	clients, err := cfg.effectClients(readBudget)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	owner, authority, release, err := cfg.openOwner(ctx, client, plans)
+	owner, authority, release, err := cfg.openOwner(ctx, key, managedRoute, clients)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	var retirement *effectreadback.WorkloadRetirementReadConfig
-	if runtime != nil {
+	if clients.runtime != nil {
 		retirement = &effectreadback.WorkloadRetirementReadConfig{Readers: cfg.RetirementReaders,
-			ControllerID: cfg.Controller.ID, ComponentID: cfg.Slot.ComponentID, Runtime: runtime}
+			ControllerID: cfg.Controller.ID, ComponentID: cfg.Slot.ComponentID, Runtime: clients.runtime}
 	}
-	reader.Handler, err = effectreadback.NewWorkloadFenceOwnerWithRetirements(cfg.Readers, owner, min(budget, 3*time.Second), retirement)
+	reader.Handler, err = effectreadback.NewWorkloadFenceOwnerWithRetirements(cfg.Readers, owner, readBudget, retirement)
+	if err == nil && managedRoute != nil {
+		reader.Handler, err = cfg.rolloutReader(reader.Handler, *managedRoute, owner, readBudget)
+	}
 	if err == nil {
 		control.Handler, err = workloadeffectapi.New(workloadeffectapi.Config{
 			ControllerID: cfg.Controller.ID, ComponentID: cfg.Slot.ComponentID, PeerURI: cfg.Controller.ControlPeerURI, Timeout: budget,
@@ -150,9 +179,44 @@ func OpenWorkloadEffectOwner(ctx context.Context, path string) (reader, control 
 	return reader, control, release, nil
 }
 
-func (cfg workloadEffectConfiguration) openOwner(ctx context.Context, client *controllertarget.Client,
-	plans *effectreadback.WorkloadPlanClient) (*workloadfence.Owner, *controllertarget.Authority, func(), error) {
-	closeSteps := []func(){func() { _ = client.Close() }}
+func (cfg workloadEffectConfiguration) workloadKey() workloadfence.Key {
+	slot := cfg.Slot
+	return workloadfence.Key{InstallationID: cfg.InstallationID, OwnerID: cfg.OwnerID, TargetID: cfg.TargetID,
+		Address: store.Address{AccountID: slot.AccountID, ProjectID: slot.ProjectID, ApplicationID: slot.ApplicationID, EnvironmentID: slot.EnvironmentID}}
+}
+
+func (cfg workloadEffectConfiguration) rolloutScope(key workloadfence.Key) (*routeledger.Scope, error) {
+	rollout := cfg.Rollout
+	if rollout == nil {
+		return nil, nil
+	}
+	scope := routeledger.Scope{InstallationID: key.InstallationID, Address: key.Address,
+		TargetID: rollout.TargetID, RouteID: rollout.RouteID, RouteVersion: rollout.RouteVersion}
+	if !scope.Valid() {
+		return nil, errors.New("workload rollout requires an exact installed route scope")
+	}
+	return &scope, nil
+}
+
+func (cfg workloadEffectConfiguration) rolloutReader(reader http.Handler, scope routeledger.Scope,
+	owner *workloadfence.Owner, budget time.Duration) (http.Handler, error) {
+	settlement, err := rolloutbridge.NewSettlementHandler(rolloutbridge.HandlerConfig{Scope: scope, TargetID: cfg.TargetID,
+		PeerURI: cfg.Rollout.SettlementPeerURI, Timeout: budget}, owner)
+	if err != nil {
+		return nil, err
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.EscapedPath() == rolloutbridge.SettlementPath {
+			settlement.ServeHTTP(w, r)
+			return
+		}
+		reader.ServeHTTP(w, r)
+	}), nil
+}
+
+func (cfg workloadEffectConfiguration) openOwner(ctx context.Context, key workloadfence.Key, managedRoute *routeledger.Scope,
+	clients workloadEffectClients) (*workloadfence.Owner, *controllertarget.Authority, func(), error) {
+	closeSteps := []func(){func() { _ = clients.targets.Close() }}
 	closed := func() {
 		for i := len(closeSteps) - 1; i >= 0; i-- {
 			closeSteps[i]()
@@ -165,8 +229,6 @@ func (cfg workloadEffectConfiguration) openOwner(ctx context.Context, client *co
 		}
 	}()
 	slot, render := cfg.Slot, cfg.Render
-	key := workloadfence.Key{InstallationID: cfg.InstallationID, OwnerID: cfg.OwnerID, TargetID: cfg.TargetID,
-		Address: store.Address{AccountID: slot.AccountID, ProjectID: slot.ProjectID, ApplicationID: slot.ApplicationID, EnvironmentID: slot.EnvironmentID}}
 	object := workloadfence.Object{ClusterID: slot.ClusterID, Namespace: slot.AccountID, NamespaceUID: slot.NamespaceUID,
 		Name: slot.DeploymentName, UID: slot.DeploymentUID}
 	proofs, err := cfg.signerTrust()
@@ -212,12 +274,12 @@ func (cfg workloadEffectConfiguration) openOwner(ctx context.Context, client *co
 		ServiceAccountUID: slot.ServiceAccountUID, CarrierImage: render.CarrierImage, VaultAgentImage: render.VaultAgentImage,
 		VaultAddress: render.VaultAddress, VaultTLSSecret: render.VaultTLSSecret, VaultTLSCAFile: render.VaultTLSCAFile,
 		RuntimeClassName: render.RuntimeClassName, Labels: slot.SelectorLabels, RunAsUser: int64(render.RunAsUser), RunAsGroup: int64(render.RunAsGroup),
-		ImageSource: images})
+		ImageSource: images, ManagedRoute: managedRoute})
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	authority, err := controllertarget.NewAuthority(controllertarget.AuthorityConfig{Key: key, Object: object,
-		ControllerID: cfg.Controller.ID, ComponentID: slot.ComponentID, Targets: client, Plans: plans, Renderer: renderer})
+		ControllerID: cfg.Controller.ID, ComponentID: slot.ComponentID, Targets: clients.targets, Plans: clients.plans, Renderer: renderer})
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -225,9 +287,12 @@ func (cfg workloadEffectConfiguration) openOwner(ctx context.Context, client *co
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	wal, err := cfg.WAL.load(cfg.InstallationID)
-	if err != nil {
-		return nil, nil, nil, err
+	wal := clients.wal
+	if wal == nil {
+		wal, err = cfg.WAL.load(cfg.InstallationID)
+		if err != nil {
+			return nil, nil, nil, err
+		}
 	}
 	startup, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
@@ -239,7 +304,13 @@ func (cfg workloadEffectConfiguration) openOwner(ctx context.Context, client *co
 	if _, err := backend.Read(startup); err != nil {
 		return nil, nil, nil, errors.New("workload Deployment slot identity could not be verified")
 	}
-	owner, err := workloadfence.NewOwner(key, object, journal, effectBackend, authority, proofs)
+	var owner *workloadfence.Owner
+	if managedRoute == nil {
+		owner, err = workloadfence.NewOwner(key, object, journal, effectBackend, authority, proofs)
+	} else {
+		owner, err = workloadfence.NewRoutedOwner(key, object, journal, effectBackend, authority, proofs,
+			workloadfence.RoutedSlotConfig{Scope: *managedRoute, ComponentID: slot.ComponentID, Permits: clients.permits})
+	}
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -247,58 +318,92 @@ func (cfg workloadEffectConfiguration) openOwner(ctx context.Context, client *co
 	return owner, authority, closed, nil
 }
 
-func (cfg workloadEffectConfiguration) effectClients(budget time.Duration) (*controllertarget.Client, *effectreadback.WorkloadPlanClient,
-	*effectreadback.WorkloadRetirementRuntimeClient, error) {
+func (cfg workloadEffectConfiguration) effectClients(budget time.Duration) (workloadEffectClients, error) {
+	var clients workloadEffectClients
+	var runtimePeer string
+	if len(cfg.RetirementReaders) != 0 {
+		if cfg.RetirementRuntimeOwner == nil {
+			return clients, errors.New("workload retirement readers require an independent runtime owner")
+		}
+		runtimePeer = cfg.RetirementRuntimeOwner.PeerURI
+	}
 	controlPeer := cfg.Controller.ControlPeerURI
 	if !ownerhttp.ValidPeerURI(controlPeer) {
-		return nil, nil, nil, errors.New("workload controller control peer must have a pinned SPIFFE URI")
+		return clients, errors.New("workload controller control peer must have a pinned SPIFFE URI")
 	}
 	reserved := []string{controlPeer}
 	for _, peers := range [][]effectreadback.WorkloadPlanPeer{cfg.Readers, cfg.RetirementReaders} {
 		for _, reader := range peers {
 			if reader.PeerURI == controlPeer {
-				return nil, nil, nil, errors.New("workload effect readers and controller need separate identities")
+				return clients, errors.New("workload effect readers and controller need separate identities")
 			}
 			reserved = append(reserved, reader.PeerURI)
 		}
 	}
+	if rollout := cfg.Rollout; rollout != nil {
+		reserved = append(reserved, cfg.Controller.Connection.PeerURI, cfg.PlanOwner.PeerURI, cfg.WAL.Owner.PeerURI)
+		for _, peer := range []string{rollout.PermitOwner.PeerURI, rollout.SettlementPeerURI} {
+			if !ownerhttp.ValidPeerURI(peer) || peer == runtimePeer || slices.Contains(reserved, peer) {
+				return clients, errors.New("workload rollout requires separate pinned SPIFFE identities for permit and settlement")
+			}
+			reserved = append(reserved, peer)
+		}
+	}
 	grpc, err := loadWorkloadOwnerTransport(cfg.Controller.Connection, budget, reserved...)
 	if err != nil {
-		return nil, nil, nil, err
+		return clients, err
 	}
 	reserved = append(reserved, grpc.ClientCertificate.Leaf.URIs[0].String())
 	plan, err := loadWorkloadOwnerTransport(cfg.PlanOwner, budget, reserved...)
 	if err != nil {
-		return nil, nil, nil, err
+		return clients, err
 	}
-	plans, err := effectreadback.NewWorkloadPlanClient(effectreadback.WorkloadPlanConfig{InstallationID: cfg.InstallationID,
+	clients.plans, err = effectreadback.NewWorkloadPlanClient(effectreadback.WorkloadPlanConfig{InstallationID: cfg.InstallationID,
 		Target: store.FenceTarget{Kind: "workloads", TargetID: cfg.TargetID}, Owner: plan})
 	if err != nil {
-		return nil, nil, nil, err
+		return clients, err
 	}
-	var runtime *effectreadback.WorkloadRetirementRuntimeClient
+	reserved = append(reserved, plan.ClientCertificate.Leaf.URIs[0].String())
 	if len(cfg.RetirementReaders) != 0 {
 		owner := *cfg.RetirementRuntimeOwner
-		reserved = append(reserved, plan.ClientCertificate.Leaf.URIs[0].String(), plan.PeerURI, grpc.PeerURI, cfg.WAL.Owner.PeerURI)
-		if slices.Contains(reserved, owner.PeerURI) {
-			return nil, nil, nil, errors.New("workload retirement runtime owner requires a separate peer identity")
+		upstreams := append(slices.Clone(reserved), plan.PeerURI, grpc.PeerURI, cfg.WAL.Owner.PeerURI)
+		if slices.Contains(upstreams, owner.PeerURI) {
+			return clients, errors.New("workload retirement runtime owner requires a separate peer identity")
 		}
-		transport, err := loadWorkloadOwnerTransport(owner, budget, append(reserved, owner.PeerURI)...)
+		transport, err := loadWorkloadOwnerTransport(owner, budget, append(upstreams, owner.PeerURI)...)
 		if err != nil {
-			return nil, nil, nil, err
+			return clients, err
 		}
-		runtime, err = effectreadback.NewWorkloadRetirementRuntimeClient(transport)
+		clients.runtime, err = effectreadback.NewWorkloadRetirementRuntimeClient(transport)
 		if err != nil {
-			return nil, nil, nil, err
+			return clients, err
+		}
+		reserved = append(reserved, owner.PeerURI, transport.ClientCertificate.Leaf.URIs[0].String())
+	}
+	if rollout := cfg.Rollout; rollout != nil {
+		wal, err := loadWorkloadOwnerTransport(cfg.WAL.Owner, cfg.WAL.Timeout.Value(), reserved...)
+		if err != nil {
+			return clients, err
+		}
+		clients.wal, err = walauthority.New(walauthority.Config{InstallationID: cfg.InstallationID, Origin: wal.Origin,
+			PeerURI: wal.PeerURI, ClientCertificate: wal.ClientCertificate, RootCAs: wal.RootCAs, Timeout: wal.Timeout})
+		if err != nil {
+			return clients, err
+		}
+		reserved = append(reserved, wal.ClientCertificate.Leaf.URIs[0].String())
+		permit, err := loadWorkloadOwnerTransport(rollout.PermitOwner, budget, reserved...)
+		if err != nil {
+			return clients, err
+		}
+		clients.permits, err = rolloutbridge.NewPermitClient(permit)
+		if err != nil {
+			return clients, err
 		}
 	}
-	client, err := controllertarget.Open(controllertarget.Config{Origin: grpc.Origin, PeerURI: grpc.PeerURI, RootCAs: grpc.RootCAs,
+	clients.targets, err = controllertarget.Open(controllertarget.Config{Origin: grpc.Origin, PeerURI: grpc.PeerURI, RootCAs: grpc.RootCAs,
 		ClientCertificate: grpc.ClientCertificate, Timeout: budget, Credential: effectTokenFile(cfg.Controller.BearerFile, false),
 		ControllerID: cfg.Controller.ID, AccountID: cfg.Slot.AccountID, PrivateAudience: cfg.Controller.PrivateAudience})
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	return client, plans, runtime, nil
+	return clients, err
 }
 
 func (cfg workloadEffectConfiguration) signerTrust() (workloadfence.BarrierTrust, error) {

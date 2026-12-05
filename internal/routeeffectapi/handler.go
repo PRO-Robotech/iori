@@ -35,6 +35,7 @@ type Config struct {
 	ControllerID string
 	PeerURI      string
 	Timeout      time.Duration
+	Rollout      bool
 }
 
 // Owner проверяет актуальные полномочия контроллера для установленного маршрута.
@@ -51,8 +52,9 @@ type Owner interface {
 var _ Owner = (*routeledger.FenceOwner)(nil)
 
 type handler struct {
-	config Config
-	owner  Owner
+	config  Config
+	owner   Owner
+	rollout rolloutOwner
 }
 
 // New создаёт обработчик для отдельного TLS-сервера с RequireAndVerifyClientCert
@@ -66,7 +68,15 @@ func New(config Config, owner Owner) (http.Handler, error) {
 	if config.Timeout == 0 {
 		config.Timeout = defaultTimeout
 	}
-	return &handler{config: config, owner: owner}, nil
+	h := &handler{config: config, owner: owner}
+	if config.Rollout {
+		var ok bool
+		h.rollout, ok = owner.(rolloutOwner)
+		if !ok {
+			return nil, routeledger.ErrInvalid
+		}
+	}
+	return h, nil
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -227,6 +237,8 @@ func (h *handler) dispatch(ctx context.Context, r request) (response, error) {
 			}
 			reply.EdgeVersion = decimal(edgeVersion)
 		}
+	case enableRollout, readSlot, reserveSlot, settleSlot:
+		return h.dispatchRollout(ctx, fence, r, reply)
 	default:
 		return response{}, routeledger.ErrInvalid
 	}

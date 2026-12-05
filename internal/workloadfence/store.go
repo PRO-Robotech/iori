@@ -273,7 +273,8 @@ func encodeJournal(value any) ([]byte, error) {
 }
 
 func checkJournalTransition(current Snapshot, next Fence, command *Command) error {
-	if next.Pair.Generation <= 0 || next.Pair.Revision < 0 || next.Epoch < 0 {
+	if next.Pair.Generation <= 0 || next.Pair.Revision < 0 || next.Epoch < 0 ||
+		(next.RouteScope != nil && !routeScopeMatchesKey(*next.RouteScope, next.Key)) {
 		return ErrInvalid
 	}
 	switch next.State {
@@ -291,7 +292,7 @@ func checkJournalTransition(current Snapshot, next Fence, command *Command) erro
 		}
 		return nil
 	}
-	if next.Object != before.Object || next.Pair.Generation < before.Pair.Generation ||
+	if next.Object != before.Object || !sameRouteScope(next.RouteScope, before.RouteScope) || next.Pair.Generation < before.Pair.Generation ||
 		next.Pair.Revision < before.Pair.Revision || next.Epoch < before.Epoch {
 		return ErrConflict
 	}
@@ -320,7 +321,7 @@ func checkJournalTransition(current Snapshot, next Fence, command *Command) erro
 		}
 		return nil
 	}
-	if command.ID == "" || command.Patch.Before.Object != next.Object {
+	if command.ID == "" || command.Patch.Before.Object != next.Object || !validCommandRoute(next.Key, next.Object, next.RouteScope, *command) {
 		return ErrInvalid
 	}
 	switch command.State {

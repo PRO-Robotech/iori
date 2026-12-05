@@ -51,7 +51,8 @@ type Config struct {
 	Timeout           time.Duration
 	RequestLimit      int
 	ResponseLimit     int
-	ConnectionLimit   int // Zero uses the default of eight connections.
+	ConnectionLimit   int    // Zero uses the default of eight connections.
+	MinTLSVersion     uint16 // Zero uses TLS 1.2.
 }
 
 type Client struct {
@@ -74,6 +75,12 @@ func New(config Config) (*Client, error) {
 	if config.ConnectionLimit == 0 {
 		config.ConnectionLimit = maxOwnerConnections
 	}
+	if config.MinTLSVersion == 0 {
+		config.MinTLSVersion = tls.VersionTLS12
+	}
+	if config.MinTLSVersion != tls.VersionTLS12 && config.MinTLSVersion != tls.VersionTLS13 {
+		return nil, ErrInvalidConfig
+	}
 	endpoint, err := url.Parse(origin)
 	if err != nil {
 		return nil, ErrInvalidConfig
@@ -92,7 +99,7 @@ func New(config Config) (*Client, error) {
 
 	tlsConfig := &tls.Config{
 		ServerName: endpoint.Hostname(), RootCAs: config.RootCAs.Clone(),
-		MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"},
+		MinVersion: config.MinTLSVersion, NextProtos: []string{"http/1.1"},
 		VerifyConnection: func(state tls.ConnectionState) error {
 			if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 ||
 				!MatchesPeerURI(state.PeerCertificates[0], config.PeerURI) {

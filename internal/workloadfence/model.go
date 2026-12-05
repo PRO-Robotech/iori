@@ -10,6 +10,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/routeledger"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
@@ -99,6 +100,7 @@ type Command struct {
 	Patch              Patch
 	State              CommandState
 	Outcome            *ObjectState
+	Rollout            *RouteReservation `json:",omitempty"`
 }
 
 type SealIntent struct {
@@ -121,6 +123,7 @@ type Fence struct {
 	BarrierDigest      string
 	Pending            *Command
 	Seal               *SealIntent
+	RouteScope         *routeledger.Scope `json:",omitempty"`
 }
 
 type Snapshot struct {

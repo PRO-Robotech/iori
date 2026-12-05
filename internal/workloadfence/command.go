@@ -66,13 +66,17 @@ func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, erro
 	if err != nil || observed.Gate != fence.Gate || observed.Command != fence.LastCommand {
 		return Command{}, ErrUnavailable
 	}
-	patch := Patch{Before: observed, Gate: observed.Gate, Command: commandMarker(o.key, request), Workload: &change}
-	intentDigest, err := canonicalDigest(patch)
+	reservation, err := o.readRouteReservation(ctx, request)
+	if err != nil {
+		return Command{}, err
+	}
+	patch := Patch{Before: observed, Gate: observed.Gate, Command: commandMarker(o.key, request, reservation), Workload: &change}
+	intentDigest, err := commandIntentDigest(patch, reservation)
 	if err != nil {
 		return Command{}, ErrInvalid
 	}
 	command := Command{ID: request.ID, ControllerIdentity: request.ControllerIdentity, ComponentID: request.ComponentID,
-		Pair: request.Pair, ChangeDigest: request.ChangeDigest, IntentDigest: intentDigest, Patch: patch, State: Reserved}
+		Pair: request.Pair, ChangeDigest: request.ChangeDigest, IntentDigest: intentDigest, Patch: patch, State: Reserved, Rollout: reservation}
 	fence.Pending = &command
 	prepared, err := o.commit(ctx, fence.Sequence, fence, &command)
 	if err != nil {
@@ -101,7 +105,8 @@ func (o *Owner) replay(ctx context.Context, command Command, request WorkRequest
 		return Command{}, ErrDenied
 	}
 	if command.Pair != request.Pair || command.ComponentID != request.ComponentID || command.ChangeDigest != request.ChangeDigest ||
-		command.Patch.Workload == nil || command.Patch.Workload.Retire != request.Retire {
+		command.Patch.Workload == nil || command.Patch.Workload.Retire != request.Retire ||
+		!validCommandRoute(o.key, o.object, o.routeScope(), command) {
 		return Command{}, ErrConflict
 	}
 	if command.State != Reserved {
@@ -204,11 +209,26 @@ func canonicalDigest(value any) (string, error) {
 	return "sha256:" + hashBytes(canonical), nil
 }
 
-func commandMarker(key Key, request WorkRequest) string {
+func commandIntentDigest(patch Patch, reservation *RouteReservation) (string, error) {
+	if reservation == nil {
+		return canonicalDigest(patch)
+	}
+	raw, err := encodeJournal(struct {
+		Patch   Patch
+		Rollout RouteReservation
+	}{patch, *reservation})
+	if err != nil {
+		return "", err
+	}
+	return "sha256:" + hashBytes(raw), nil
+}
+
+func commandMarker(key Key, request WorkRequest, reservation *RouteReservation) string {
 	return "cmd-" + hashIdentity(struct {
 		Key     Key
 		Request WorkRequest
-	}{key, request})
+		Rollout *RouteReservation `json:",omitempty"`
+	}{key, request, reservation})
 }
 
 func (r WorkRequest) valid() bool {

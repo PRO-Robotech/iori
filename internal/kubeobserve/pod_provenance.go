@@ -16,17 +16,19 @@ import (
 
 var (
 	ErrInvalidPodProvenanceQuery = errors.New("invalid expected Kubernetes Pod provenance")
-	ErrPodProvenanceMismatch     = fmt.Errorf("%w: Pod, ServiceAccount or namespace identity mismatch", ErrUnavailable)
+	ErrPodProvenanceMismatch     = fmt.Errorf("%w: Kubernetes Pod or workload identity mismatch", ErrUnavailable)
 	ErrPodShapeMismatch          = fmt.Errorf("%w: persisted Pod template mismatch", ErrUnavailable)
 	podShapeDigest               = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 )
 
 // PodProvenanceConfig pins the Kubernetes API, namespace identity and workload
-// labels for point reads. The credential needs get access to the pinned
+// labels for point reads. The credential needs GET access to the pinned
 // Namespace and to the relevant Pods and ServiceAccounts in that namespace.
+// Deployment enables independent checks of the live controller chain.
 type PodProvenanceConfig struct {
 	Config
 	NamespaceUID UID
+	Deployment   *DeploymentProvenancePin
 }
 
 // PodProvenanceQuery carries the exact Pod UID and direct controller reference
@@ -45,33 +47,46 @@ type PodProvenanceQuery struct {
 
 // PodProvenance contains a persisted Pod projection, its stored controller
 // reference and the namespace and ServiceAccount identities at the point read.
+// Deployment is populated when the reader verified the pinned owner chain.
 type PodProvenance struct {
 	Pod               Pod
 	NamespaceUID      UID
 	ServiceAccountUID UID
 	Controller        OwnerReference
 	TemplateDigest    string // Populated when FinalCreateDigest matched the persisted Pod.
+	Deployment        DeploymentProvenance
 }
 
-type PodProvenanceReader struct{ namespacedReader }
+type PodProvenanceReader struct {
+	namespacedReader
+	deployment *DeploymentProvenancePin
+}
 
 func NewPodProvenanceReader(cfg PodProvenanceConfig) (*PodProvenanceReader, error) {
+	var deployment *DeploymentProvenancePin
+	if cfg.Deployment != nil {
+		pin := *cfg.Deployment
+		if !pin.valid() {
+			return nil, ErrInvalidConfig
+		}
+		deployment = &pin
+	}
 	scope, err := newNamespacedReader(cfg.Config, cfg.NamespaceUID)
 	if err != nil {
 		return nil, err
 	}
-	return &PodProvenanceReader{namespacedReader: scope}, nil
+	return &PodProvenanceReader{namespacedReader: scope, deployment: deployment}, nil
 }
 
-// Get brackets a Most Recent Pod read with exact Namespace and ServiceAccount
-// identity checks under one credential and deadline. The stored owner
-// reference is metadata, and the ServiceAccount UID anchors the observed
-// Pod's account name to the current object.
+// Get brackets Most Recent reads with exact Namespace and ServiceAccount
+// identity checks under one credential and deadline. When a Deployment is
+// pinned, the reader also verifies both live controller links and rechecks
+// the object versions. Otherwise the returned controller is Pod metadata.
 func (r *PodProvenanceReader) Get(ctx context.Context, query PodProvenanceQuery) (PodProvenance, error) {
 	if r == nil || r.http == nil {
 		return PodProvenance{}, ErrInvalidConfig
 	}
-	if !query.valid() {
+	if !r.accepts(query) {
 		return PodProvenance{}, ErrInvalidPodProvenanceQuery
 	}
 
@@ -88,6 +103,28 @@ func (r *PodProvenanceReader) Get(ctx context.Context, query PodProvenanceQuery)
 		return PodProvenance{}, err
 	}
 
+	var observation PodProvenance
+	if r.deployment == nil {
+		observation, err = r.readPod(ctx, credential, query)
+	} else {
+		observation, err = r.readDeploymentPod(ctx, credential, query)
+	}
+	if err != nil {
+		return PodProvenance{}, err
+	}
+	if err := r.verifyServiceAccount(ctx, credential, query.ServiceAccountName, query.ServiceAccountUID); err != nil {
+		return PodProvenance{}, err
+	}
+	if err := r.verifyNamespace(ctx, credential); err != nil {
+		return PodProvenance{}, err
+	}
+	if ctx.Err() != nil {
+		return PodProvenance{}, unavailable(ctx)
+	}
+	return observation, nil
+}
+
+func (r *PodProvenanceReader) readPod(ctx context.Context, credential string, query PodProvenanceQuery) (PodProvenance, error) {
 	raw, err := r.readJSON(ctx, credential, r.coreNamespacePath()+"/pods/"+query.Name)
 	if err != nil {
 		return PodProvenance{}, err
@@ -114,15 +151,6 @@ func (r *PodProvenanceReader) Get(ctx context.Context, query PodProvenanceQuery)
 		}
 	}
 
-	if err := r.verifyServiceAccount(ctx, credential, query.ServiceAccountName, query.ServiceAccountUID); err != nil {
-		return PodProvenance{}, err
-	}
-	if err := r.verifyNamespace(ctx, credential); err != nil {
-		return PodProvenance{}, err
-	}
-	if ctx.Err() != nil {
-		return PodProvenance{}, unavailable(ctx)
-	}
 	return PodProvenance{
 		Pod: pod.Pod, NamespaceUID: r.namespaceUID, ServiceAccountUID: query.ServiceAccountUID,
 		Controller: pod.OwnerReferences[ownerIndex], TemplateDigest: digest,
@@ -138,6 +166,10 @@ func (q PodProvenanceQuery) valid() bool {
 		dnsSubdomain(q.ServiceAccountName) && visibleASCII(string(q.ServiceAccountUID), 512) &&
 		knownController && owner.Controller && dnsSubdomain(owner.Name) && visibleASCII(string(owner.UID), 512) &&
 		(q.FinalCreateDigest == "" || podShapeDigest.MatchString(q.FinalCreateDigest))
+}
+
+func (r *PodProvenanceReader) accepts(query PodProvenanceQuery) bool {
+	return query.valid() && (r.deployment == nil || r.deployment.accepts(query))
 }
 
 func (r *PodProvenanceReader) verifyNamespace(ctx context.Context, credential string) error {

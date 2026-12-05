@@ -21,6 +21,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/registry"
+	"github.com/PRO-Robotech/iori/internal/routeledger"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -59,6 +60,7 @@ type Config struct {
 	RunAsUser         int64
 	RunAsGroup        int64
 	ImageSource       ImageSource
+	ManagedRoute      *routeledger.Scope
 }
 
 type Renderer struct{ config Config }
@@ -83,6 +85,13 @@ func New(cfg Config) (*Renderer, error) {
 		(cfg.VaultTLSSecret != "" && (!dnsSubdomain(cfg.VaultTLSSecret) || !identifier.MatchString(cfg.VaultTLSCAFile))) {
 		return nil, denied("invalid installed Vault Agent TLS materials")
 	}
+	if cfg.ManagedRoute != nil {
+		route := *cfg.ManagedRoute
+		if !route.Valid() || route.InstallationID != cfg.Key.InstallationID || route.Address != address {
+			return nil, denied("invalid installed managed route scope")
+		}
+		cfg.ManagedRoute = &route
+	}
 	cfg.Labels = maps.Clone(cfg.Labels)
 	return &Renderer{config: cfg}, nil
 }
@@ -101,7 +110,11 @@ func (r *Renderer) Render(ctx context.Context, key workloadfence.Key, target *io
 	if component.Kind != "web" && component.Kind != "worker" {
 		return workloadfence.WorkloadChange{}, denied("a Deployment slot requires a web or worker component")
 	}
-	if component.Route != nil {
+	if route := r.config.ManagedRoute; route != nil {
+		if ref := component.GetRoute(); component.GetKind() != "web" || ref.GetId() != route.RouteID || ref.GetVersion() != route.RouteVersion {
+			return workloadfence.WorkloadChange{}, denied("the live web route does not match the installed managed route")
+		}
+	} else if component.Route != nil {
 		return workloadfence.WorkloadChange{}, denied("a managed route requires the two-slot traffic rollout profile")
 	}
 	if !validImageReference(component.Image) {
@@ -152,6 +165,16 @@ func (r *Renderer) component(target *ioriv1.ControllerTarget, plan *effectreadba
 	expectedTarget := store.FenceTarget{Kind: "workloads", TargetID: r.config.Key.TargetID}
 	if !ok || digest != target.GetProtectedTargetsDigest() || !slices.Contains(targets, expectedTarget) {
 		return nil, denied("the protected inventory does not contain this Deployment slot")
+	}
+	if route := r.config.ManagedRoute; route != nil {
+		if !slices.Contains(targets, store.FenceTarget{Kind: "routes", TargetID: route.TargetID}) {
+			return nil, denied("the protected inventory does not contain the installed managed route")
+		}
+		for _, retired := range target.GetRouteRetirements() {
+			if ref := retired.GetRef(); ref.GetId() == route.RouteID && ref.GetVersion() == route.RouteVersion {
+				return nil, denied("the installed managed route has an open retirement")
+			}
+		}
 	}
 	scope := statusevidence.Scope{Address: address, AssignmentGeneration: summary.GetGeneration(), SpecRevision: snapshot.GetRevision(), ProtectedTargetsDigest: digest}
 	if plan == nil || plan.Scope != scope || plan.Target != expectedTarget || plan.ComponentID != r.config.ComponentID ||

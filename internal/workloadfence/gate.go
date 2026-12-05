@@ -20,7 +20,7 @@ func (o *Owner) Prepare(ctx context.Context, expected int64, pair Pair, controll
 		return Snapshot{}, err
 	}
 	next := Fence{Key: o.key, Pair: pair, Object: o.object, Epoch: 1, State: Closing,
-		Gate: bootstrapGate, LastCommand: emptyCommand, ControllerIdentity: controller}
+		Gate: bootstrapGate, LastCommand: emptyCommand, ControllerIdentity: controller, RouteScope: o.routeScope()}
 	if current.Fence != nil {
 		old := current.Fence
 		if old.Sequence != expected || old.State == Closing || old.Epoch == math.MaxInt64 || !pair.succeeds(old.Pair) {

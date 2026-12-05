@@ -1,0 +1,196 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kubeobserve
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"reflect"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+const (
+	provenanceDeploymentPath = "/apis/apps/v1/namespaces/account-a/deployments/workload-a"
+	provenanceReplicaSetPath = "/apis/apps/v1/namespaces/account-a/replicasets/owner-a"
+	provenanceDeployment     = `{"kind":"Deployment","apiVersion":"apps/v1","metadata":{
+	  "name":"workload-a","namespace":"account-a","uid":"deployment-a","resourceVersion":"30"}}`
+	provenanceReplicaSet = `{"kind":"ReplicaSet","apiVersion":"apps/v1","metadata":{
+	  "name":"owner-a","namespace":"account-a","uid":"owner-uid","resourceVersion":"32",
+	  "ownerReferences":[{"apiVersion":"apps/v1","kind":"Deployment","name":"workload-a","uid":"deployment-a","controller":true}]}}`
+)
+
+func deploymentProvenancePin() DeploymentProvenancePin {
+	return DeploymentProvenancePin{Name: "workload-a", UID: "deployment-a", ServiceAccountName: "app-a", ServiceAccountUID: "sa-a"}
+}
+
+func deploymentProvenanceFixture() []provenanceResponse {
+	return []provenanceResponse{
+		{path: provenanceNamespacePath, body: provenanceNamespace},
+		{path: provenanceAccountPath, body: provenanceAccount},
+		{path: provenanceDeploymentPath, body: provenanceDeployment},
+		{path: provenanceReplicaSetPath, body: provenanceReplicaSet},
+		{path: provenancePodPath, body: provenancePod},
+		{path: provenancePodPath, body: provenancePod},
+		{path: provenanceReplicaSetPath, body: provenanceReplicaSet},
+		{path: provenanceDeploymentPath, body: provenanceDeployment},
+		{path: provenanceAccountPath, body: provenanceAccount},
+		{path: provenanceNamespacePath, body: provenanceNamespace},
+	}
+}
+
+func TestPinnedDeploymentProvenanceReadsStableControllerChain(t *testing.T) {
+	var credentialCalls atomic.Int32
+	pin := deploymentProvenancePin()
+	reader, requests := provenanceReaderFixture(t, deploymentProvenanceFixture(), func(cfg *PodProvenanceConfig) {
+		cfg.Deployment = &pin
+		cfg.Credentials = func(context.Context) (string, error) {
+			credentialCalls.Add(1)
+			return "test-reader", nil
+		}
+	})
+	pin.UID = "foreign-deployment"
+	query := provenanceQuery()
+	got, err := reader.Get(t.Context(), query)
+	want := DeploymentProvenance{Name: "workload-a", UID: "deployment-a", ResourceVersion: "30", ReplicaSetResourceVersion: "32"}
+	if err != nil || got.Deployment != want || got.Pod.UID != query.UID || got.Pod.ResourceVersion != "40" ||
+		got.Controller != query.Owner || got.NamespaceUID != "namespace-a" || got.ServiceAccountUID != "sa-a" ||
+		requests.Load() != 10 || credentialCalls.Load() != 1 {
+		t.Fatalf("observation = %#v, requests = %d, credentials = %d, error = %v", got, requests.Load(), credentialCalls.Load(), err)
+	}
+}
+
+func TestGetAdmittedFromAuditJoinsPinnedDeploymentProvenance(t *testing.T) {
+	query, admitted, event := admittedPodFixture(t)
+	responses := deploymentProvenanceFixture()
+	responses[4], responses[5] = admitted[2], admitted[2]
+	reader, requests := provenanceReaderFixture(t, responses, func(cfg *PodProvenanceConfig) {
+		pin := deploymentProvenancePin()
+		cfg.Deployment = &pin
+	})
+	got, err := reader.GetAdmittedFromAudit(t.Context(), query, []byte(event))
+	if err != nil || got.Deployment.UID != "deployment-a" || got.Pod.UID != query.UID ||
+		got.AuditID != admittedTestAuditID || !podShapeDigest.MatchString(got.TemplateDigest) || requests.Load() != 10 {
+		t.Fatalf("admitted Pod = %#v, API requests = %d, error = %v", got, requests.Load(), err)
+	}
+}
+
+func TestPinnedDeploymentProvenanceRejectsSpoofedControllerChain(t *testing.T) {
+	const extraController = `{"apiVersion":"apps/v1","kind":"Deployment","name":"other-workload","uid":"other-deployment","controller":true}`
+	for _, test := range []struct {
+		name     string
+		index    int
+		from, to string
+		status   int
+		want     error
+	}{
+		{name: "missing Deployment", index: 2, status: http.StatusNotFound, want: ErrUnavailable},
+		{name: "recreated Deployment", index: 2, from: `"deployment-a"`, to: `"deployment-b"`, want: ErrPodProvenanceMismatch},
+		{name: "Deployment wrong kind", index: 2, from: `"Deployment"`, to: `"ReplicaSet"`, want: ErrInvalidResponse},
+		{name: "Deployment wrong group version", index: 2, from: `"apps/v1"`, to: `"apps/v1beta1"`, want: ErrInvalidResponse},
+		{name: "Deployment wrong namespace", index: 2, from: `"account-a"`, to: `"account-b"`, want: ErrPodProvenanceMismatch},
+		{name: "Deployment wrong name", index: 2, from: `"workload-a"`, to: `"workload-b"`, want: ErrPodProvenanceMismatch},
+		{name: "Deployment deleting", index: 2, from: `"resourceVersion":"30"`, to: `"resourceVersion":"30","deletionTimestamp":"2026-12-05T10:30:00Z"`, want: ErrPodProvenanceMismatch},
+		{name: "missing ReplicaSet", index: 3, status: http.StatusNotFound, want: ErrUnavailable},
+		{name: "ReplicaSet UID fails Pod controller binding", index: 3, from: `"owner-uid"`, to: `"owner-recreated"`, want: ErrPodProvenanceMismatch},
+		{name: "ReplicaSet wrong kind", index: 3, from: `"ReplicaSet"`, to: `"StatefulSet"`, want: ErrInvalidResponse},
+		{name: "ReplicaSet wrong group version", index: 3, from: `"apps/v1"`, to: `"apps/v1beta1"`, want: ErrInvalidResponse},
+		{name: "ReplicaSet wrong namespace", index: 3, from: `"account-a"`, to: `"account-b"`, want: ErrPodProvenanceMismatch},
+		{name: "ReplicaSet wrong name", index: 3, from: `"owner-a"`, to: `"owner-b"`, want: ErrPodProvenanceMismatch},
+		{name: "ReplicaSet deleting", index: 3, from: `"resourceVersion":"32"`, to: `"resourceVersion":"32","deletionTimestamp":"2026-12-05T10:30:00Z"`, want: ErrPodProvenanceMismatch},
+		{name: "ReplicaSet points to a different Deployment UID", index: 3, from: `"deployment-a"`, to: `"deployment-b"`, want: ErrPodProvenanceMismatch},
+		{name: "ReplicaSet points to a different Deployment name", index: 3, from: `"workload-a"`, to: `"workload-b"`, want: ErrPodProvenanceMismatch},
+		{name: "ReplicaSet points to owner kind other than Deployment", index: 3, from: `"Deployment"`, to: `"StatefulSet"`, want: ErrPodProvenanceMismatch},
+		{name: "ReplicaSet points to wrong Deployment group", index: 3, from: `[{"apiVersion":"apps/v1"`, to: `[{"apiVersion":"apps/v1beta1"`, want: ErrPodProvenanceMismatch},
+		{name: "ReplicaSet has noncontroller Deployment reference", index: 3, from: `"controller":true`, to: `"controller":false`, want: ErrPodProvenanceMismatch},
+		{name: "ReplicaSet has malformed controller UID", index: 3, from: `"deployment-a"`, to: `""`, want: ErrInvalidResponse},
+		{name: "ReplicaSet has multiple controllers", index: 3, from: `}]`, to: `},` + extraController + `]`, want: ErrInvalidResponse},
+		{name: "Pod has a spoofed ReplicaSet UID", index: 4, from: `"owner-uid"`, to: `"owner-recreated"`, want: ErrPodProvenanceMismatch},
+		{name: "Pod has a spoofed ReplicaSet name", index: 4, from: `"owner-a"`, to: `"owner-b"`, want: ErrPodProvenanceMismatch},
+		{name: "Pod has multiple controllers", index: 4, from: `}]`, to: `},` + extraController + `]`, want: ErrInvalidResponse},
+		{name: "Pod uses a different ServiceAccount", index: 4, from: `"app-a"`, to: `"app-b"`, want: ErrPodProvenanceMismatch},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			responses := deploymentProvenanceFixture()
+			if test.from != "" {
+				responses[test.index].body = strings.Replace(responses[test.index].body, test.from, test.to, 1)
+			}
+			responses[test.index].status = test.status
+			requireDeploymentProvenanceRejection(t, responses, test.index, test.want)
+		})
+	}
+}
+
+func TestPinnedDeploymentProvenanceRejectsInterveningChanges(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		index    int
+		from, to string
+	}{
+		{name: "Pod version", index: 5, from: `"40"`, to: `"41"`},
+		{name: "Pod owner", index: 5, from: `"owner-uid"`, to: `"owner-other"`},
+		{name: "ReplicaSet version", index: 6, from: `"32"`, to: `"33"`},
+		{name: "ReplicaSet controller", index: 6, from: `"deployment-a"`, to: `"deployment-b"`},
+		{name: "Deployment version", index: 7, from: `"30"`, to: `"31"`},
+		{name: "Deployment UID", index: 7, from: `"deployment-a"`, to: `"deployment-b"`},
+		{name: "ServiceAccount UID", index: 8, from: `"sa-a"`, to: `"sa-b"`},
+		{name: "Namespace UID", index: 9, from: `"namespace-a"`, to: `"namespace-b"`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			responses := deploymentProvenanceFixture()
+			responses[test.index].body = strings.Replace(responses[test.index].body, test.from, test.to, 1)
+			requireDeploymentProvenanceRejection(t, responses, test.index, ErrPodProvenanceMismatch)
+		})
+	}
+}
+
+func requireDeploymentProvenanceRejection(t *testing.T, responses []provenanceResponse, index int, want error) {
+	t.Helper()
+	reader, requests := provenanceReaderFixture(t, responses, func(cfg *PodProvenanceConfig) {
+		pin := deploymentProvenancePin()
+		cfg.Deployment = &pin
+	})
+	got, err := reader.Get(t.Context(), provenanceQuery())
+	if !errors.Is(err, want) || !reflect.DeepEqual(got, PodProvenance{}) || int(requests.Load()) != index+1 {
+		t.Fatalf("observation = %#v, requests = %d, error = %v", got, requests.Load(), err)
+	}
+}
+
+func TestPinnedDeploymentProvenanceRequiresPinnedServiceAccountAndReplicaSet(t *testing.T) {
+	reader, requests := provenanceReaderFixture(t, nil, func(cfg *PodProvenanceConfig) {
+		pin := deploymentProvenancePin()
+		cfg.Deployment = &pin
+	})
+	for _, change := range []func(*PodProvenanceQuery){
+		func(q *PodProvenanceQuery) { q.ServiceAccountName = "other-app" },
+		func(q *PodProvenanceQuery) { q.ServiceAccountUID = "other-account" },
+		func(q *PodProvenanceQuery) { q.Owner.APIVersion, q.Owner.Kind = "batch/v1", "Job" },
+	} {
+		query := provenanceQuery()
+		change(&query)
+		got, err := reader.Get(t.Context(), query)
+		if !errors.Is(err, ErrInvalidPodProvenanceQuery) || !reflect.DeepEqual(got, PodProvenance{}) || requests.Load() != 0 {
+			t.Fatalf("observation = %#v, requests = %d, error = %v", got, requests.Load(), err)
+		}
+	}
+}
+
+func TestPinnedDeploymentProvenanceConfigRejectsIncompletePin(t *testing.T) {
+	_, cfg := testReader(t, nil, nil)
+	for _, change := range []func(*DeploymentProvenancePin){
+		func(pin *DeploymentProvenancePin) { pin.Name = "../deployment" },
+		func(pin *DeploymentProvenancePin) { pin.UID = "" },
+		func(pin *DeploymentProvenancePin) { pin.ServiceAccountName = "" },
+		func(pin *DeploymentProvenancePin) { pin.ServiceAccountUID = "" },
+	} {
+		pin := deploymentProvenancePin()
+		change(&pin)
+		reader, err := NewPodProvenanceReader(PodProvenanceConfig{Config: cfg, NamespaceUID: "namespace-a", Deployment: &pin})
+		if !errors.Is(err, ErrInvalidConfig) || reader != nil {
+			t.Fatalf("reader = %#v, error = %v", reader, err)
+		}
+	}
+}

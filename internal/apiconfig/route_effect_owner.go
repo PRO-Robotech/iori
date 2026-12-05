@@ -22,18 +22,19 @@ import (
 )
 
 type routeEffectConfiguration struct {
-	Version        int                `json:"version"`
-	InstallationID string             `json:"installationId"`
-	TargetID       string             `json:"targetId"`
-	Timeout        Duration           `json:"timeout"`
-	Control        ControllerListener `json:"control"`
-	Controller     effectController   `json:"controller"`
-	Slot           retiredRouteSlot   `json:"slot"`
-	Proofs         AssignmentProof    `json:"proofs"`
-	Signer         effectSigner       `json:"signer"`
-	Database       Database           `json:"database"`
-	WAL            WALConfig          `json:"wal"`
-	Pool           *routePoolProfile  `json:"pool,omitempty"`
+	Version        int                  `json:"version"`
+	InstallationID string               `json:"installationId"`
+	TargetID       string               `json:"targetId"`
+	Timeout        Duration             `json:"timeout"`
+	Control        ControllerListener   `json:"control"`
+	Controller     effectController     `json:"controller"`
+	Slot           retiredRouteSlot     `json:"slot"`
+	Proofs         AssignmentProof      `json:"proofs"`
+	Signer         effectSigner         `json:"signer"`
+	Database       Database             `json:"database"`
+	WAL            WALConfig            `json:"wal"`
+	Pool           *routePoolProfile    `json:"pool,omitempty"`
+	Rollout        *routeRolloutProfile `json:"rollout,omitempty"`
 }
 
 type routePoolProfile struct {
@@ -63,6 +64,9 @@ func OpenRouteEffectOwner(ctx context.Context, path string, kubernetes bool) (*h
 	if err != nil {
 		return nil, nil, err
 	}
+	if cfg.Rollout != nil {
+		cfg.Rollout.allowPermitPeers(server)
+	}
 	release, err := cfg.install(ctx, server, scope, min(budget, 3*time.Second), peers)
 	if err != nil {
 		return nil, nil, err
@@ -87,6 +91,14 @@ func (cfg routeEffectConfiguration) validate(kubernetes bool) (routeledger.Scope
 			return routeledger.Scope{}, nil, errors.New("route pool profile requires an exact workload target ID")
 		}
 		peers = append(peers, cfg.Pool.Placement.PeerURI, cfg.Pool.Workload.PeerURI)
+	}
+	if cfg.Rollout != nil {
+		if cfg.Pool == nil || len(cfg.Rollout.Slots) != 2 {
+			return routeledger.Scope{}, nil, errors.New("route rollout requires the workload pool authority and two installed slots")
+		}
+		for _, slot := range cfg.Rollout.Slots {
+			peers = append(peers, slot.PermitPeerURI, slot.SettlementOwner.PeerURI)
+		}
 	}
 	for i, peer := range peers {
 		if !ownerhttp.ValidPeerURI(peer) || slices.Contains(peers[:i], peer) {
@@ -142,7 +154,7 @@ func (cfg routeEffectConfiguration) install(ctx context.Context, server *http.Se
 	}
 	var pool routeledger.PoolAuthority
 	if cfg.Pool != nil {
-		pool, err = cfg.Pool.open(cfg.InstallationID, authority, timeout, peers)
+		pool, peers, err = cfg.Pool.open(cfg.InstallationID, authority, timeout, peers)
 		if err != nil {
 			return nil, err
 		}
@@ -157,33 +169,46 @@ func (cfg routeEffectConfiguration) install(ctx context.Context, server *http.Se
 	if err != nil {
 		return nil, err
 	}
-	owner, err := routeledger.NewFenceOwner(ledger, routeledger.FenceOwnerConfig{Scope: scope, ControllerID: cfg.Controller.ID,
-		Authority: authority, PoolAuthority: pool, Verifier: verifier, Signer: signer})
+	profile := routeledger.FenceOwnerConfig{Scope: scope, ControllerID: cfg.Controller.ID,
+		Authority: authority, PoolAuthority: pool, Verifier: verifier, Signer: signer}
+	if cfg.Rollout != nil {
+		if err := cfg.Rollout.install(&profile, timeout, peers); err != nil {
+			return nil, err
+		}
+	}
+	owner, err := routeledger.NewFenceOwner(ledger, profile)
 	if err != nil {
 		return nil, err
 	}
 	server.Handler, err = routeeffectapi.New(routeeffectapi.Config{Scope: scope, ControllerID: cfg.Controller.ID,
-		PeerURI: cfg.Controller.ControlPeerURI, Timeout: cfg.Timeout.Value()}, owner)
+		PeerURI: cfg.Controller.ControlPeerURI, Timeout: cfg.Timeout.Value(), Rollout: cfg.Rollout != nil}, owner)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.Rollout != nil {
+		server.Handler, err = cfg.Rollout.withPermitReaders(server.Handler, owner, scope, timeout)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return release, nil
 }
 
 func (p routePoolProfile) open(installation string, authority *controllertarget.RouteAuthority, timeout time.Duration,
-	peers []string) (routeledger.PoolAuthority, error) {
+	peers []string) (routeledger.PoolAuthority, []string, error) {
 	placement, err := loadWorkloadOwnerTransport(p.Placement, timeout, peers...)
 	if err != nil {
-		return nil, fmt.Errorf("route pool placement: %w", err)
+		return nil, nil, fmt.Errorf("route pool placement: %w", err)
 	}
 	peers = append(peers, placement.ClientCertificate.Leaf.URIs[0].String())
 	workload, err := loadWorkloadOwnerTransport(p.Workload, timeout, peers...)
 	if err != nil {
-		return nil, fmt.Errorf("route pool workload readback: %w", err)
+		return nil, nil, fmt.Errorf("route pool workload readback: %w", err)
 	}
+	peers = append(peers, workload.ClientCertificate.Leaf.URIs[0].String())
 	resolver, err := effectreadback.NewPlacement(installation, placement)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	const ownerID = "route-pool-workload"
 	evidence, err := effectreadback.New(effectreadback.Config{InstallationID: installation, Timeout: timeout,
@@ -192,7 +217,8 @@ func (p routePoolProfile) open(installation string, authority *controllertarget.
 		Targets: []effectreadback.TargetBinding{{OwnerID: ownerID, Target: store.FenceTarget{Kind: "workloads", TargetID: p.WorkloadTargetID}}},
 	}, resolver)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return controllertarget.NewRoutePoolAuthority(authority, evidence, p.WorkloadTargetID)
+	pool, err := controllertarget.NewRoutePoolAuthority(authority, evidence, p.WorkloadTargetID)
+	return pool, peers, err
 }

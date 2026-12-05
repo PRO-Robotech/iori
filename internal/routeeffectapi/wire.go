@@ -31,6 +31,10 @@ const (
 	withdraw      = "withdraw"
 	publishPool   = "publish-pool"
 	restorePool   = "restore-pool"
+	enableRollout = "enable-rollout"
+	readSlot      = "read-slot"
+	reserveSlot   = "reserve-slot"
+	settleSlot    = "settle-slot"
 )
 
 var (
@@ -47,6 +51,9 @@ type request struct {
 	removedAtRevision   decimal
 	expectedEdgeVersion decimal
 	commandID           string
+	targetID            string
+	changeDigest        string
+	slotEpoch           decimal
 }
 
 func decodeRequest(raw []byte) (request, error) {
@@ -62,7 +69,7 @@ func decodeRequest(raw []byte) (request, error) {
 	}
 	var valid bool
 	switch r.action {
-	case closeGate, measureClosed, readOpen:
+	case closeGate, measureClosed, readOpen, enableRollout:
 		valid = len(fields) == 3
 	case attestClosed, openGate:
 		r.observedAt, valid = decodeObservedAt(fields)
@@ -77,11 +84,30 @@ func decodeRequest(raw []byte) (request, error) {
 		}
 	case withdraw, publishPool, restorePool:
 		valid = r.decodePoolChange(fields)
+	case readSlot, reserveSlot, settleSlot:
+		valid = r.decodeSlotChange(fields)
 	}
 	if !valid {
 		return request{}, routeledger.ErrInvalid
 	}
 	return r, nil
+}
+
+func (r *request) decodeSlotChange(fields jsonFields) bool {
+	if !fields.decode("targetId", &r.targetID) || !jwsv1.ValidID(r.targetID) {
+		return false
+	}
+	if r.action == readSlot {
+		return len(fields) == 4
+	}
+	if len(fields) != 7 || !fields.decode("commandId", &r.commandID) || !jwsv1.ValidID(r.commandID) ||
+		!fields.decode("changeDigest", &r.changeDigest) || !digestPattern.MatchString(r.changeDigest) {
+		return false
+	}
+	if r.action == reserveSlot {
+		return fields.decode("previousEpoch", &r.slotEpoch) && r.slotEpoch >= 0
+	}
+	return fields.decode("epoch", &r.slotEpoch) && r.slotEpoch > 0
 }
 
 func (r *request) decodePoolChange(fields jsonFields) bool {
@@ -291,6 +317,7 @@ type response struct {
 	Measurement *measurementWire `json:"measurement,omitempty"`
 	Proof       *proofWire       `json:"proof,omitempty"`
 	EdgeVersion decimal          `json:"edgeVersion,omitempty"`
+	Slot        *slotWire        `json:"slot,omitempty"`
 }
 
 type gateWire struct {

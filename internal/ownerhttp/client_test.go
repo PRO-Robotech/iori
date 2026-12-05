@@ -132,6 +132,7 @@ func TestOwnerPostRejectsInvalidConfigurationAndPayload(t *testing.T) {
 		{"noncanonical peer", func(c *Config) { c.PeerURI += "#" }},
 		{"empty trust roots", func(c *Config) { c.RootCAs = x509.NewCertPool() }},
 		{"missing client credential", func(c *Config) { c.ClientCertificate = tls.Certificate{} }},
+		{"obsolete TLS version", func(c *Config) { c.MinTLSVersion = tls.VersionTLS11 }},
 		{"unbounded time", func(c *Config) { c.Timeout = 0 }},
 		{"unbounded response", func(c *Config) { c.ResponseLimit = 0 }},
 	} {

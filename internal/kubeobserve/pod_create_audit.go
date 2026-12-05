@@ -46,7 +46,7 @@ func (r *PodProvenanceReader) GetAdmittedFromAudit(ctx context.Context, query Po
 	if r == nil || r.http == nil {
 		return AdmittedPodProvenance{}, ErrInvalidConfig
 	}
-	if !query.PodProvenanceQuery.valid() || query.FinalCreateDigest != "" ||
+	if !r.accepts(query.PodProvenanceQuery) || query.FinalCreateDigest != "" ||
 		!dnsSubdomain(query.WebhookName) || !visibleASCII(query.Creator, 512) {
 		return AdmittedPodProvenance{}, ErrInvalidPodProvenanceQuery
 	}

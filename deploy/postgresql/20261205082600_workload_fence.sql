@@ -116,6 +116,9 @@ DECLARE
     saved jsonb;
     prior jsonb;
     command_data jsonb;
+    route_scope jsonb;
+    workload_address jsonb;
+    edit jsonb;
 BEGIN
     IF (TG_OP = 'INSERT' AND (NEW.sequence <> 1 OR NEW.pending))
        OR (TG_OP = 'UPDATE' AND NEW.sequence <> OLD.sequence + 1) THEN
@@ -131,11 +134,47 @@ BEGIN
         RAISE EXCEPTION 'workload fence deployment binding differs from the journal head' USING ERRCODE = 'check_violation';
     END IF;
 
+    route_scope := saved -> 'RouteScope';
+    IF route_scope IS NOT NULL THEN
+        workload_address := jsonb_build_object('AccountID', NEW.account_id, 'ProjectID', NEW.project_id,
+            'ApplicationID', NEW.application_id, 'EnvironmentID', NEW.environment_id);
+        IF route_scope IS DISTINCT FROM jsonb_build_object('InstallationID', NEW.installation_id, 'Address', workload_address,
+                'TargetID', route_scope ->> 'TargetID', 'RouteID', route_scope ->> 'RouteID', 'RouteVersion', route_scope ->> 'RouteVersion')
+           OR saved -> 'Key' IS DISTINCT FROM jsonb_build_object('InstallationID', NEW.installation_id, 'OwnerID', NEW.owner_id,
+                'TargetID', NEW.target_id, 'Address', workload_address)
+           OR ((NEW.installation_id COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
+               AND (route_scope ->> 'TargetID') COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'
+               AND (route_scope ->> 'RouteID') COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'
+               AND (route_scope ->> 'RouteVersion') COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'
+               AND jsonb_typeof(saved #> '{Pair,Generation}') = 'number'
+               AND (saved #>> '{Pair,Generation}')::bigint > 0
+               AND jsonb_typeof(saved #> '{Pair,Revision}') = 'number'
+               AND (saved #>> '{Pair,Revision}')::bigint >= 0
+               AND (saved #>> '{Pair,TargetsDigest}') COLLATE "C" ~ '^sha256:[0-9a-f]{64}$'
+               AND (saved ->> 'ControllerIdentity') COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'
+               AND jsonb_typeof(saved -> 'Epoch') = 'number'
+               AND (saved ->> 'Epoch')::bigint > 0) IS NOT TRUE THEN
+            RAISE EXCEPTION 'workload fence requires the exact routed slot binding' USING ERRCODE = 'check_violation';
+        END IF;
+    END IF;
+
     IF TG_OP = 'UPDATE' THEN
         SELECT convert_from(e.fence, 'UTF8')::jsonb INTO STRICT prior
         FROM iori_workload_fence.events AS e
         WHERE (e.installation_id, e.account_id, e.project_id, e.application_id, e.environment_id, e.target_id, e.sequence) =
               (OLD.installation_id, OLD.account_id, OLD.project_id, OLD.application_id, OLD.environment_id, OLD.target_id, OLD.sequence);
+        IF route_scope IS DISTINCT FROM prior -> 'RouteScope' THEN
+            RAISE EXCEPTION 'workload fence cannot change its route binding' USING ERRCODE = 'check_violation';
+        END IF;
+        IF route_scope IS NOT NULL AND (
+            (saved #>> '{Pair,Generation}')::bigint < (prior #>> '{Pair,Generation}')::bigint
+            OR (saved #>> '{Pair,Revision}')::bigint < (prior #>> '{Pair,Revision}')::bigint
+            OR (saved ->> 'Epoch')::bigint < (prior ->> 'Epoch')::bigint
+            OR (saved #> '{Pair,Generation}' = prior #> '{Pair,Generation}' AND
+                (saved #> '{Pair,TargetsDigest}' IS DISTINCT FROM prior #> '{Pair,TargetsDigest}'
+                 OR saved -> 'ControllerIdentity' IS DISTINCT FROM prior -> 'ControllerIdentity'))) THEN
+            RAISE EXCEPTION 'workload fence cannot roll back the routed admission floor' USING ERRCODE = 'check_violation';
+        END IF;
         IF saved ->> 'State' IN ('opening', 'open') THEN
             IF (saved ->> 'State' = 'opening' AND prior ->> 'State' NOT IN ('installed', 'opening'))
                OR (saved ->> 'State' = 'open' AND prior ->> 'State' NOT IN ('opening', 'open'))
@@ -169,6 +208,34 @@ BEGIN
     ELSIF NEW.pending THEN
         IF command_data IS DISTINCT FROM saved -> 'Pending' THEN
             RAISE EXCEPTION 'workload fence requires a recorded reservation' USING ERRCODE = 'check_violation';
+        END IF;
+        IF route_scope IS NOT NULL THEN
+            edit := command_data #> '{Rollout,Edit}';
+            IF command_data #> '{Rollout,Scope}' IS DISTINCT FROM route_scope
+               OR edit -> 'Slot' IS DISTINCT FROM jsonb_build_object('TargetID', NEW.target_id,
+                    'ClusterID', NEW.cluster_id, 'NamespaceUID', NEW.namespace_uid, 'DeploymentUID', NEW.object_uid)
+               OR saved ->> 'State' IS DISTINCT FROM 'open' OR prior ->> 'State' IS DISTINCT FROM 'open'
+               OR saved -> 'Pair' IS DISTINCT FROM prior -> 'Pair'
+               OR command_data -> 'Pair' IS DISTINCT FROM saved -> 'Pair'
+               OR command_data -> 'ControllerIdentity' IS DISTINCT FROM saved -> 'ControllerIdentity'
+               OR command_data #> '{Patch,Before,Object}' IS DISTINCT FROM saved -> 'Object'
+               OR edit -> 'Fence' IS DISTINCT FROM jsonb_build_object(
+                    'Generation', command_data #> '{Pair,Generation}', 'Revision', command_data #> '{Pair,Revision}',
+                    'TargetsDigest', command_data #> '{Pair,TargetsDigest}', 'ControllerID', command_data -> 'ControllerIdentity')
+               OR edit #> '{Change,TargetID}' IS DISTINCT FROM to_jsonb(NEW.target_id)
+               OR edit #> '{Change,CommandID}' IS DISTINCT FROM command_data -> 'ID'
+               OR edit #> '{Change,ChangeDigest}' IS DISTINCT FROM command_data -> 'ChangeDigest'
+               OR ((command_data #>> '{Pair,Revision}')::bigint > 0
+                   AND jsonb_typeof(command_data -> 'ID') = 'string'
+                   AND (command_data ->> 'ChangeDigest') COLLATE "C" ~ '^sha256:[0-9a-f]{64}$'
+                   AND jsonb_typeof(edit -> 'Epoch') = 'number'
+                   AND jsonb_typeof(edit #> '{Change,PreviousEpoch}') = 'number'
+                   AND (edit #>> '{Change,PreviousEpoch}')::bigint >= 0
+                   AND (edit ->> 'Epoch')::bigint - 1 = (edit #>> '{Change,PreviousEpoch}')::bigint) IS NOT TRUE THEN
+                RAISE EXCEPTION 'workload fence requires the exact routed workload reservation' USING ERRCODE = 'check_violation';
+            END IF;
+        ELSIF command_data ? 'Rollout' THEN
+            RAISE EXCEPTION 'workload fence has no installed route binding' USING ERRCODE = 'check_violation';
         END IF;
     ELSIF command_data IS NOT NULL THEN
         RAISE EXCEPTION 'workload fence command requires a pending reservation' USING ERRCODE = 'check_violation';

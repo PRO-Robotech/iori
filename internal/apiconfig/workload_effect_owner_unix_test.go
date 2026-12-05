@@ -8,8 +8,17 @@ package apiconfig
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/rolloutbridge"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
 
 func TestWorkloadEffectSignerRequiresPinnedOwnerScope(t *testing.T) {
@@ -43,5 +52,94 @@ func TestWorkloadEffectSignerRequiresPinnedOwnerScope(t *testing.T) {
 				t.Fatal("unpinned workload signing profile was accepted")
 			}
 		})
+	}
+}
+
+func TestWorkloadEffectRolloutPinsScopeAndDistinctIdentities(t *testing.T) {
+	directory := protectedFixtureDir(t)
+	caFile, caKey := writeTLSFiles(t, directory)
+	const issuer = "spiffe://installed.test/"
+	readOwner := func(name string, serial int64) ReadOwner {
+		return ReadOwner{Origin: "https://127.0.0.1:1", PeerURI: issuer + "server/" + name,
+			TLS: effectTestCertificate(t, directory, caFile, caKey, name, issuer+"client/"+name, x509.ExtKeyUsageClientAuth, serial)}
+	}
+	cfg := workloadEffectConfiguration{
+		InstallationID: "installed", OwnerID: "effect-owner", TargetID: "slot-a",
+		Slot: effectSlot{AccountID: effectTestAccount, ProjectID: "project-a", ApplicationID: effectTestApplication,
+			EnvironmentID: effectTestEnvironment, ComponentID: "web"},
+		Controller: effectController{ID: "controller-a", ControlPeerURI: effectTestControlURI, PrivateAudience: "iori-private", Connection: readOwner("target", 2)},
+		Readers:    []effectreadback.WorkloadPlanPeer{{PeerURI: effectTestReaderURI}},
+		PlanOwner:  readOwner("plan", 3), WAL: WALConfig{Owner: readOwner("wal", 4), Timeout: Duration(time.Second)},
+		Rollout: &effectRollout{TargetID: "route-target", RouteID: "route-a", RouteVersion: "1",
+			PermitOwner: readOwner("permit", 5), SettlementPeerURI: issuer + "client/settlement"},
+	}
+	key := cfg.workloadKey()
+	scope, err := cfg.rolloutScope(key)
+	if err != nil || scope == nil || scope.Address != key.Address || scope.InstallationID != key.InstallationID ||
+		scope.TargetID != "route-target" || scope.RouteID != "route-a" || scope.RouteVersion != "1" {
+		t.Fatalf("configured route scope: %+v %v", scope, err)
+	}
+	clients, err := cfg.effectClients(time.Second)
+	if err != nil || clients.targets == nil || clients.plans == nil || clients.permits == nil || clients.wal == nil {
+		t.Fatalf("configured rollout clients: %+v %v", clients, err)
+	}
+	t.Cleanup(func() { _ = clients.targets.Close() })
+	for _, tc := range []struct {
+		name string
+		edit func(*workloadEffectConfiguration)
+	}{
+		{"settlement as controller", func(c *workloadEffectConfiguration) { c.Rollout.SettlementPeerURI = effectTestControlURI }},
+		{"settlement as ordinary reader", func(c *workloadEffectConfiguration) { c.Rollout.SettlementPeerURI = effectTestReaderURI }},
+		{"settlement as upstream permit peer", func(c *workloadEffectConfiguration) { c.Rollout.SettlementPeerURI = c.Rollout.PermitOwner.PeerURI }},
+		{"settlement as outbound plan credential", func(c *workloadEffectConfiguration) { c.Rollout.SettlementPeerURI = issuer + "client/plan" }},
+		{"permit as upstream WAL peer", func(c *workloadEffectConfiguration) { c.Rollout.PermitOwner.PeerURI = c.WAL.Owner.PeerURI }},
+		{"permit as outbound WAL credential", func(c *workloadEffectConfiguration) { c.Rollout.PermitOwner.TLS = c.WAL.Owner.TLS }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed, rollout := cfg, *cfg.Rollout
+			changed.Rollout = &rollout
+			tc.edit(&changed)
+			clients, err := changed.effectClients(time.Second)
+			if err == nil {
+				_ = clients.targets.Close()
+				t.Fatal("overlapping rollout identity was accepted")
+			}
+			if !strings.Contains(err.Error(), "separate") {
+				t.Fatalf("unexpected rejection %v", err)
+			}
+		})
+	}
+	cfg.Rollout.RouteVersion = ""
+	if scope, err := cfg.rolloutScope(key); err == nil || scope != nil {
+		t.Fatalf("incomplete route scope accepted: %+v %v", scope, err)
+	}
+}
+
+func TestWorkloadEffectRolloutMountsSettlementOnReader(t *testing.T) {
+	cfg := workloadEffectConfiguration{InstallationID: "installed", TargetID: "slot-a",
+		Slot:    effectSlot{AccountID: effectTestAccount, ProjectID: "project-a", ApplicationID: effectTestApplication, EnvironmentID: effectTestEnvironment},
+		Rollout: &effectRollout{TargetID: "route-target", RouteID: "route-a", RouteVersion: "1", SettlementPeerURI: "spiffe://installed.test/client/settlement"}}
+	scope, err := cfg.rolloutScope(cfg.workloadKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := cfg.rolloutReader(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}), *scope, &workloadfence.Owner{}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{rolloutbridge.SettlementPath, http.StatusForbidden},
+		{rolloutbridge.PermitPath, http.StatusNoContent},
+	} {
+		response := httptest.NewRecorder()
+		reader.ServeHTTP(response, httptest.NewRequest(http.MethodPost, tc.path, nil))
+		if response.Code != tc.want {
+			t.Errorf("path %s returned %d, want %d", tc.path, response.Code, tc.want)
+		}
 	}
 }
