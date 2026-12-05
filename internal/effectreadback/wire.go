@@ -5,6 +5,8 @@ package effectreadback
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,6 +17,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/gowebpki/jcs"
 )
 
 const utcLayout = "2006-01-02T15:04:05.000000000Z"
@@ -27,6 +31,15 @@ var (
 	rawMessageType       = reflect.TypeFor[json.RawMessage]()
 	jsonFields           sync.Map
 )
+
+func jcsDigest(raw []byte) (string, error) {
+	canonical, err := jcs.Transform(raw)
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(canonical)
+	return "sha256:" + hex.EncodeToString(digest[:]), nil
+}
 
 type decimal int64
 

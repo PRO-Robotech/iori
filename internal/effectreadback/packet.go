@@ -122,6 +122,9 @@ func selectorFor(item statusevidence.ReadItem, revision int64) (wireItem, error)
 	if !wireIDPattern.MatchString(item.ID) || (item.Kind != statusevidence.KindRetiredRoute && !componentIDPattern.MatchString(item.ComponentID)) {
 		return wireItem{}, errMalformedEvidence
 	}
+	if item.ComponentKind != "" && item.Kind != statusevidence.KindRetiredWorkload {
+		return wireItem{}, errMalformedEvidence
+	}
 	wire := wireItem{ItemID: item.ID, Kind: item.Kind}
 	switch item.Kind {
 	case statusevidence.KindInstances:
@@ -149,6 +152,15 @@ func selectorFor(item statusevidence.ReadItem, revision int64) (wireItem, error)
 		}
 		wire.Selector = routeSelector{Ref: selectorRef{ID: item.RouteID, Version: item.RouteVersion}, ComponentID: item.ComponentID,
 			RemovedAtRevision: decimal(item.RemovedAtRevision), SnapshotID: item.SnapshotID}
+	case statusevidence.KindRetiredWorkload:
+		selector := retiredWorkloadSelector{
+			ComponentID: item.ComponentID, ComponentKind: item.ComponentKind,
+			RemovedAtRevision: decimal(item.RemovedAtRevision), SnapshotID: item.SnapshotID,
+		}
+		if !selector.valid(revision) {
+			return wireItem{}, errMalformedEvidence
+		}
+		wire.Selector = selector
 	case statusevidence.KindJob:
 		if !referencePattern.MatchString(item.RunKey) || !wireDigestPattern.MatchString(item.RunDefinitionDigest) ||
 			!wireIDPattern.MatchString(item.ExecutionEvidenceRef) {
@@ -164,7 +176,7 @@ func selectorFor(item statusevidence.ReadItem, revision int64) (wireItem, error)
 
 func targetClass(kind string) string {
 	switch kind {
-	case statusevidence.KindInstances:
+	case statusevidence.KindInstances, statusevidence.KindRetiredWorkload:
 		return "workloads"
 	case statusevidence.KindRoute, statusevidence.KindRetiredRoute:
 		return "routes"
@@ -204,6 +216,9 @@ func applyResponse(raw []byte, request wireRequest, items []placedItem, results 
 		case statusevidence.Confirmed:
 			if err := decodeValue(wire.Value, item.input, &row); err != nil {
 				return err
+			}
+			if wire.Kind == statusevidence.KindRetiredWorkload && !item.confirmsWorkloadRetirement(request.Scope, row.WorkloadRetirement) {
+				return errMalformedEvidence
 			}
 		case statusevidence.MissingOrMismatch, statusevidence.Unavailable:
 			if wire.Value != nil {

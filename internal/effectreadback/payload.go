@@ -35,6 +35,8 @@ func decodeData(raw json.RawMessage, item statusevidence.ReadItem, out *statusev
 		return decodeRoute(raw, item, out)
 	case statusevidence.KindRetiredRoute:
 		return decodeRetiredRoute(raw, item, out)
+	case statusevidence.KindRetiredWorkload:
+		return decodeRetiredWorkload(raw, item, out)
 	case statusevidence.KindJob:
 		return decodeJob(raw, item, out)
 	default:

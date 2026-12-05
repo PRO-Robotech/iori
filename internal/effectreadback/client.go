@@ -29,8 +29,9 @@ type TargetBinding struct {
 }
 
 type TargetSelection struct {
-	ItemID string
-	Target store.FenceTarget
+	ItemID         string
+	Target         store.FenceTarget
+	CoverageDigest string // Required only for a retired workload's complete slot inventory.
 }
 
 // TargetResolver reads the authoritative placement of each exact selector.
@@ -47,15 +48,19 @@ type Config struct {
 	Targets        []TargetBinding
 	Timeout        time.Duration
 	ParallelOwners int
+
+	// RetirementTargets optionally overrides the owner for an existing workload target's retirement evidence.
+	RetirementTargets []TargetBinding
 }
 
 type Client struct {
-	installation string
-	owners       map[store.FenceTarget]*ownerConnection
-	resolver     TargetResolver
-	timeout      time.Duration
-	parallel     int
-	limit        *semaphore.Weighted
+	installation     string
+	owners           map[store.FenceTarget]*ownerConnection
+	retirementOwners map[store.FenceTarget]*ownerConnection
+	resolver         TargetResolver
+	timeout          time.Duration
+	parallel         int
+	limit            *semaphore.Weighted
 }
 
 var _ statusevidence.Authority = (*Client)(nil)
@@ -94,7 +99,15 @@ func New(config Config, resolver TargetResolver) (*Client, error) {
 		}
 		owners[binding.Target] = connection
 	}
-	return &Client{installation: config.InstallationID, owners: owners, resolver: resolver, timeout: config.Timeout,
+	retirementOwners := make(map[store.FenceTarget]*ownerConnection, len(config.RetirementTargets))
+	for _, binding := range config.RetirementTargets {
+		connection := connections[binding.OwnerID]
+		if binding.Target.Kind != "workloads" || connection == nil || owners[binding.Target] == nil || retirementOwners[binding.Target] != nil {
+			return nil, errors.New("invalid or duplicate workload retirement target binding")
+		}
+		retirementOwners[binding.Target] = connection
+	}
+	return &Client{installation: config.InstallationID, owners: owners, retirementOwners: retirementOwners, resolver: resolver, timeout: config.Timeout,
 		parallel: config.ParallelOwners, limit: semaphore.NewWeighted(int64(config.ParallelOwners))}, nil
 }
 
@@ -136,9 +149,11 @@ func (c *Client) ReadStatusEvidence(ctx context.Context, request statusevidence.
 }
 
 type placedItem struct {
-	input statusevidence.ReadItem
-	wire  wireItem
-	index int
+	input            statusevidence.ReadItem
+	wire             wireItem
+	index            int
+	coverageDigest   string
+	protectedTargets []store.FenceTarget
 }
 
 func (c *Client) place(ctx context.Context, request statusevidence.ReadRequest) (map[*ownerConnection][]placedItem, wireScope, error) {
@@ -186,9 +201,22 @@ func (c *Client) place(ctx context.Context, request statusevidence.ReadRequest) 
 		if _, found := slices.BinarySearchFunc(targets, selection.Target, store.CompareFenceTargets); !found {
 			return nil, wireScope{}, errUnresolvedTarget
 		}
+		if wireItems[i].Kind == statusevidence.KindRetiredWorkload {
+			if !wireDigestPattern.MatchString(selection.CoverageDigest) {
+				return nil, wireScope{}, errUnresolvedTarget
+			}
+			if override := c.retirementOwners[selection.Target]; override != nil {
+				owner = override
+			}
+		} else if selection.CoverageDigest != "" {
+			return nil, wireScope{}, errUnresolvedTarget
+		}
 		delete(indices, selection.ItemID)
 		wireItems[i].Target = selection.Target
-		groups[owner] = append(groups[owner], placedItem{input: request.Items[i], wire: wireItems[i], index: i})
+		groups[owner] = append(groups[owner], placedItem{
+			input: request.Items[i], wire: wireItems[i], index: i,
+			coverageDigest: selection.CoverageDigest, protectedTargets: targets,
+		})
 	}
 	return groups, scope, nil
 }

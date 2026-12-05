@@ -5,15 +5,12 @@ package effectreadback
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/gowebpki/jcs"
 
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
@@ -55,11 +52,12 @@ type placementSelection struct {
 	ItemID         string            `json:"itemId"`
 	SelectorDigest string            `json:"selectorDigest"`
 	Target         store.FenceTarget `json:"target"`
+	CoverageDigest *string           `json:"coverageDigest,omitempty"`
 }
 
 type expectedPlacement struct {
 	index  int
-	class  string
+	kind   string
 	digest string
 }
 
@@ -126,7 +124,7 @@ func (c *PlacementClient) ResolveReadTargets(ctx context.Context, request status
 			return nil, errMalformedEvidence
 		}
 		remaining -= len(raw) + 1
-		expected[item.ID] = expectedPlacement{index: i, class: targetClass(selector.Kind), digest: digest}
+		expected[item.ID] = expectedPlacement{index: i, kind: selector.Kind, digest: digest}
 		packet.Items = append(packet.Items, raw)
 	}
 	payload, err := json.Marshal(packet)
@@ -146,13 +144,21 @@ func (c *PlacementClient) ResolveReadTargets(ctx context.Context, request status
 	selections := make([]TargetSelection, len(expected))
 	for _, row := range reply.Results {
 		item, known := expected[row.ItemID]
-		if !known || row.SelectorDigest != item.digest || row.Target.Kind != item.class {
+		if !known || row.SelectorDigest != item.digest || row.Target.Kind != targetClass(item.kind) ||
+			(row.CoverageDigest != nil) != (item.kind == statusevidence.KindRetiredWorkload) {
 			return nil, errUnresolvedTarget
 		}
 		if _, found := slices.BinarySearchFunc(targets, row.Target, store.CompareFenceTargets); !found {
 			return nil, errUnresolvedTarget
 		}
-		selections[item.index] = TargetSelection{ItemID: row.ItemID, Target: row.Target}
+		selection := TargetSelection{ItemID: row.ItemID, Target: row.Target}
+		if row.CoverageDigest != nil {
+			if !wireDigestPattern.MatchString(*row.CoverageDigest) {
+				return nil, errUnresolvedTarget
+			}
+			selection.CoverageDigest = *row.CoverageDigest
+		}
+		selections[item.index] = selection
 		delete(expected, row.ItemID)
 	}
 	if ctx.Err() != nil {
@@ -167,12 +173,10 @@ func marshalPlacementItem(selector wireItem) ([]byte, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	canonical, err := jcs.Transform(raw)
+	item.SelectorDigest, err = jcsDigest(raw)
 	if err != nil {
 		return nil, "", err
 	}
-	digest := sha256.Sum256(canonical)
-	item.SelectorDigest = "sha256:" + hex.EncodeToString(digest[:])
 	result, err := json.Marshal(item)
 	return result, item.SelectorDigest, err
 }

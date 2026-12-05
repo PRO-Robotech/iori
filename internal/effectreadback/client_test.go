@@ -118,9 +118,12 @@ func TestReadBackUsesScopedSelectionAndBatchesByOwner(t *testing.T) {
 			t.Error("resolver lost exact read-back scope")
 		}
 		if invalid.Load() {
-			return []TargetSelection{{"i1", workload}, {"i2", retired}, {"i3", store.FenceTarget{Kind: "jobs", TargetID: "other"}}}, nil
+			return []TargetSelection{
+				{ItemID: "i1", Target: workload}, {ItemID: "i2", Target: retired},
+				{ItemID: "i3", Target: store.FenceTarget{Kind: "jobs", TargetID: "other"}},
+			}, nil
 		}
-		return []TargetSelection{{"i1", workload}, {"i2", retired}, {"i3", job}}, nil
+		return []TargetSelection{{ItemID: "i1", Target: workload}, {ItemID: "i2", Target: retired}, {ItemID: "i3", Target: job}}, nil
 	})
 	client, err := New(Config{InstallationID: "installation", Owners: []OwnerConfig{previousOwner, actualOwner, edgeOwner},
 		Targets: []TargetBinding{{predecessor, "previous"}, {workload, "actual"}, {job, "actual"}, {retired, "edge"}}}, resolver)
@@ -177,7 +180,7 @@ func TestReadBackRejectsWrongEchoAndSplitsOnlyOversizedBatches(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(reply)
 	})
 	resolver := testTargetResolver(func(context.Context, statusevidence.ReadRequest) ([]TargetSelection, error) {
-		return []TargetSelection{{"i1", target}, {"i2", target}}, nil
+		return []TargetSelection{{ItemID: "i1", Target: target}, {ItemID: "i2", Target: target}}, nil
 	})
 	client, err := New(Config{InstallationID: "installation", Owners: []OwnerConfig{owner},
 		Targets: []TargetBinding{{target, "owner"}, {other, "owner"}}}, resolver)
