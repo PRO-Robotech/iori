@@ -80,7 +80,7 @@ func (r *workloadProfileReader) ReadWorkloadProfile(ctx context.Context, query W
 		}
 	}
 	after, err := r.upstream.readOpenWorkloadFence(ctx, scope)
-	if err != nil || before != after || ctx.Err() != nil {
+	if err != nil || before.InventoryDigest != after.InventoryDigest || ctx.Err() != nil {
 		return nil, errOwnerUnavailable
 	}
 	return plan, nil

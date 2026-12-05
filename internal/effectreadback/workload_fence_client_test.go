@@ -57,7 +57,7 @@ func TestWorkloadFenceReadPinsOwnerAndChecksFreshEvidence(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
-			requests := make(chan string, 2)
+			observations := make(chan WorkloadFenceObservation, 2)
 			owner := ownerConfigForTest(t, ca, "workload-effect-journal", func(w http.ResponseWriter, req *http.Request) {
 				calls.Add(1)
 				packet := readTestPacket(t, req)
@@ -74,9 +74,8 @@ func TestWorkloadFenceReadPinsOwnerAndChecksFreshEvidence(t *testing.T) {
 					w.WriteHeader(http.StatusBadRequest)
 					return
 				}
-				requests <- packet.RequestID
 				now := time.Now().UTC()
-				value := &wireValue{SnapshotID: packet.RequestID, MeasuredAt: timestamp{now.Add(-time.Minute)}, ReadAt: timestamp{now}}
+				value := &wireValue{SnapshotID: "native-" + packet.RequestID, MeasuredAt: timestamp{now.Add(-time.Minute)}, ReadAt: timestamp{now.Add(-time.Second)}}
 				revision, unresolved := scope.SpecRevision, 0
 				data := profileFenceData{
 					InstalledFence: fenceData{Generation: scope.AssignmentGeneration, Revision: &revision},
@@ -86,6 +85,9 @@ func TestWorkloadFenceReadPinsOwnerAndChecksFreshEvidence(t *testing.T) {
 				reply.Results[0].Result, reply.Results[0].Value = statusevidence.Confirmed, value
 				if tc.edit != nil {
 					tc.edit(&reply, &data)
+				}
+				observations <- WorkloadFenceObservation{
+					InventoryDigest: data.InventoryDigest, SnapshotID: value.SnapshotID, MeasuredAt: value.MeasuredAt.Time, ReadAt: value.ReadAt.Time,
 				}
 				value.Data, _ = json.Marshal(data)
 				w.Header().Set("Content-Type", "application/json")
@@ -104,12 +106,13 @@ func TestWorkloadFenceReadPinsOwnerAndChecksFreshEvidence(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || observation.InventoryDigest != payloadTestPlan {
+			if err != nil || len(observations) != 1 || observation != <-observations {
 				t.Fatalf("observation=%+v err=%v", observation, err)
 			}
 			again, err := client.ReadWorkloadFence(t.Context(), query)
-			if err != nil || again != observation || len(requests) != 2 || <-requests == <-requests {
-				t.Fatalf("second read must use a fresh request and return equivalent evidence: %+v, %v", again, err)
+			if err != nil || len(observations) != 1 || again != <-observations ||
+				again.InventoryDigest != observation.InventoryDigest || again.SnapshotID == observation.SnapshotID {
+				t.Fatalf("second read must use a fresh request and preserve native metadata: %+v, %v", again, err)
 			}
 			foreign := query
 			foreign.InstallationID = "another-installation"

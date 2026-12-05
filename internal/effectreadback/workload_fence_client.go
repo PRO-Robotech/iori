@@ -19,9 +19,12 @@ type WorkloadFenceQuery struct {
 }
 
 // WorkloadFenceObservation represents an open fence for the requested scope.
-// Observations for the same query can be compared across independent reads.
+// SnapshotID, MeasuredAt, and ReadAt come from the protected effect owner.
 type WorkloadFenceObservation struct {
 	InventoryDigest string
+	SnapshotID      string
+	MeasuredAt      time.Time
+	ReadAt          time.Time
 }
 
 type WorkloadFenceClient struct {
@@ -80,5 +83,10 @@ func (c *WorkloadPlanClient) readOpenWorkloadFence(ctx context.Context, scope wi
 		*data.InstalledFence.Revision != scope.SpecRevision || !wireDigestPattern.MatchString(data.InventoryDigest) || ctx.Err() != nil {
 		return WorkloadFenceObservation{}, errOwnerUnavailable
 	}
-	return WorkloadFenceObservation{InventoryDigest: data.InventoryDigest}, nil
+	return WorkloadFenceObservation{
+		InventoryDigest: data.InventoryDigest,
+		SnapshotID:      value.SnapshotID,
+		MeasuredAt:      value.MeasuredAt.Time,
+		ReadAt:          value.ReadAt.Time,
+	}, nil
 }
