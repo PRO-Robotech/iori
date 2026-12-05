@@ -15,6 +15,10 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/PRO-Robotech/iori/internal/spec"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 const workloadRetirementMigrationVersion int64 = 20261205030000
@@ -116,6 +120,43 @@ func TestWorkloadRetirementStore(t *testing.T) {
 	oldAt6 := WorkloadRetirement{ComponentID: "old", ComponentKind: "web", RemovedAtRevision: 6}
 	assertWorkloadRetirementStatus(t, repo, address, removedAgain, first, false, []WorkloadRetirement{oldAt2, oldAt4, oldAt6})
 	assertWorkloadRetirementStatus(t, repo, neighbor, other, other, true, nil)
+
+	replaceWorkloadRetirementComponent(t, repo, address, 6, "worker")
+	replaceWorkloadRetirementComponent(t, repo, address, 7, "web")
+	retyped := acceptLegacyWorkloadStatus(t, repo, legacyWorkloadStatus(address, 8, 8))
+	workerAt8 := WorkloadRetirement{ComponentID: "old", ComponentKind: "worker", RemovedAtRevision: 8}
+	assertWorkloadRetirementStatus(t, repo, address, retyped, first, false, []WorkloadRetirement{oldAt2, oldAt4, oldAt6, workerAt8})
+}
+
+func replaceWorkloadRetirementComponent(t *testing.T, repo *Store, address Address, base int64, kind string) {
+	t.Helper()
+	const image = "registry.example/fixture@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	web := func(id string) *ioriv1.ComponentSpec {
+		return &ioriv1.ComponentSpec{ComponentId: id, Kind: "web", Image: image, ContainerPort: proto.Int32(8080),
+			ReadinessProbe: &ioriv1.Probe{Port: 8080, Path: "/ready"}}
+	}
+	component := &ioriv1.ComponentSpec{ComponentId: "old", Kind: "worker", Image: image}
+	if kind == "web" {
+		component = web("old")
+	}
+	normalized, err := spec.NormalizeV1(&ioriv1.ApplicationSpec{SchemaVersion: "1",
+		Components: []*ioriv1.ComponentSpec{web("main"), component}}, spec.Version3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := fmt.Sprintf("replace-workload-kind-%d", base+1)
+	hash := sha256.Sum256(normalized.JSON)
+	receipt, err := repo.Replace(t.Context(), ReplaceRequest{
+		Address: address, ExpectedPlatforms: []string{"linux/amd64"}, SubjectID: "fixture-user", SubjectKind: "user",
+		ClientID: "fixture-client", Key: key, OperationID: "operation-" + key, RequestID: "request-" + key,
+	}, func(*Snapshot, *Receipt) (Decision, error) {
+		return Decision{ExpectedRevision: base, RequestHash: hash[:], RuleVersion: spec.Version3,
+			Snapshot: &Snapshot{NormalizationVersion: spec.Version3, Digest: normalized.Digest, Spec: normalized.JSON,
+				ComponentFingerprints: normalized.ComponentFingerprints}}, nil
+	})
+	if err != nil || receipt == nil || receipt.Revision != base+1 || receipt.Result != ResultSaved {
+		t.Fatalf("replace component old with %s at revision %d: %+v (%v)", kind, base+1, receipt, err)
+	}
 }
 
 func migrateBeforeWorkloadRetirements(t *testing.T, admin *pgxpool.Pool) {
