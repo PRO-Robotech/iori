@@ -74,7 +74,7 @@ func (e *evaluator) evaluateWorkloadRetirements(items []ReadItem) ([]store.Statu
 			data.InstalledFence == nil || *data.InstalledFence != expectedFence || data.Slots == nil || len(data.Slots) > store.MaxFenceTargets {
 			return nil, apierror.Dependency()
 		}
-		if row.MeasuredAt.After(e.observedAt.Add(retirementObservationWindow)) {
+		if row.ReadAt.After(e.observedAt.Add(retirementObservationWindow)) {
 			return nil, invalid(e.fields[item.ID], "use a report timestamp within five seconds of the verified workload removal")
 		}
 		current := e.configs[expectedFence.Revision][item.ComponentID].spec.GetKind()
@@ -83,7 +83,7 @@ func (e *evaluator) evaluateWorkloadRetirements(items []ReadItem) ([]store.Statu
 		}
 		results = append(results, store.StatusWorkloadRetirementEvidence{
 			ComponentID: item.ComponentID, ComponentKind: item.ComponentKind, RemovedAtRevision: item.RemovedAtRevision,
-			SnapshotID: row.SnapshotID, CoverageDigest: data.CoverageDigest, MeasuredAt: row.MeasuredAt,
+			SnapshotID: row.SnapshotID, CoverageDigest: data.CoverageDigest, MeasuredAt: row.ReadAt,
 		})
 	}
 	return results, nil

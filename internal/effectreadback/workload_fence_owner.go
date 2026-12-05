@@ -250,6 +250,9 @@ func (o workloadFenceOwner) observeRetirement(ctx context.Context, scope wireSco
 		return nil
 	}
 	readAt := time.Now().UTC()
+	if readAt.Before(observation.ReadAt) {
+		readAt = observation.ReadAt
+	}
 	if readAt.Before(proof.ReadAt.Time) {
 		readAt = proof.ReadAt.Time
 	}

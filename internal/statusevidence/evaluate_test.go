@@ -368,3 +368,61 @@ func TestRetirementEvidenceNeedsTheFullSnapshotAndCurrentFence(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkloadRetirementEvidenceFitsTheWholeReadWindow(t *testing.T) {
+	observed := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	imageDigest := "sha256:" + strings.Repeat("1", 64)
+	target := store.FenceTarget{Kind: "workloads", TargetID: "slot"}
+	query := Query{
+		DesiredRevision: 2, Now: observed.Add(7 * time.Second), ProtectedTargets: []store.FenceTarget{target},
+		WorkloadRetirements: []store.WorkloadRetirement{{ComponentID: "old", ComponentKind: "worker", RemovedAtRevision: 2}},
+		Spec: &ioriv1.SpecSnapshot{
+			Revision: 2,
+			Spec: &ioriv1.ApplicationSpec{Components: []*ioriv1.ComponentSpec{{
+				ComponentId: "catalog", Kind: "web", Image: "registry.example/catalog@" + imageDigest, Replicas: proto.Int32(1),
+			}}},
+			ComponentFingerprints: []*ioriv1.ComponentFingerprint{{ComponentId: "catalog", Fingerprint: imageDigest}},
+		},
+	}
+	report := &ioriv1.StatusReport{
+		AssignmentGeneration: 2, SpecRevision: 2, Sequence: 1, ObservedAt: timestamppb.New(observed),
+		Components: []*ioriv1.ComponentObservation{{ComponentId: "catalog", Kind: "web", State: "pending"}},
+		WorkloadRetirements: []*ioriv1.WorkloadRetirementObservation{{
+			ComponentId: "old", RemovedAtRevision: 2, PlacementSnapshotId: "placement-snapshot",
+		}},
+	}
+	for _, tc := range []struct {
+		name     string
+		measured time.Time
+		read     time.Time
+		want     string
+	}{
+		{"complete at boundary", observed.Add(time.Second), observed.Add(5 * time.Second), ""},
+		{"runtime read exceeds window", observed.Add(time.Second), observed.Add(5*time.Second + time.Millisecond), "EVIDENCE_INVALID"},
+		{"earliest measurement predates report", observed.Add(-time.Millisecond), observed.Add(time.Second), "EVIDENCE_INVALID"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			authority := statusAuthorityFunc(func(_ context.Context, request ReadRequest) (ReadResult, error) {
+				if len(request.Items) != 1 || request.Items[0].Kind != KindRetiredWorkload || request.Items[0].ComponentKind != "worker" {
+					t.Fatalf("wrong retirement read-back selector: %v", request.Items)
+				}
+				return ReadResult{Scope: request.Scope, Items: []ReadEvidence{{
+					ID: request.Items[0].ID, Kind: KindRetiredWorkload, Target: target, Result: Confirmed,
+					SnapshotID: "placement-snapshot", MeasuredAt: tc.measured, ReadAt: tc.read,
+					WorkloadRetirement: &WorkloadRetirement{ComponentID: "old", ComponentKind: "worker", RemovedAtRevision: 2,
+						InstalledFence: &Fence{Generation: 2, Revision: 2}, CoverageDigest: imageDigest,
+						Slots: []WorkloadRetirementSlot{{TargetID: "slot", ClusterID: "test-cluster", NamespaceUID: "namespace-uid",
+							DeploymentUID: "deployment-uid", Disposition: "drained"}},
+					},
+				}}}, nil
+			})
+			result, err := Evaluate(t.Context(), authority, query, report)
+			if reason := evidenceReason(err); reason != tc.want {
+				t.Fatalf("wanted %q, got %q (%v)", tc.want, reason, err)
+			}
+			if tc.want == "" && (len(result.WorkloadRetirements) != 1 || !result.WorkloadRetirements[0].MeasuredAt.Equal(tc.read)) {
+				t.Fatalf("settlement must retain completed read time: %v", result.WorkloadRetirements)
+			}
+		})
+	}
+}
