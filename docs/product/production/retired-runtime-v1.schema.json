@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Iori retired workload runtime confirmation v1",
+  "description": "Request and successful response for POST /v1/confirm-retired-runtime. Verify the exact echoed request, current scope, complete former process history and both time bounds separately.",
+  "oneOf": [{"$ref": "#/$defs/request"}, {"$ref": "#/$defs/response"}],
+  "$defs": {
+    "slot": {
+      "type": "object",
+      "required": ["targetId", "clusterId", "namespaceUid", "deploymentUid"],
+      "additionalProperties": false,
+      "properties": {
+        "targetId": {"$ref": "placement-v1.schema.json#/$defs/reference"},
+        "clusterId": {"$ref": "placement-v1.schema.json#/$defs/reference"},
+        "namespaceUid": {"$ref": "placement-v1.schema.json#/$defs/reference"},
+        "deploymentUid": {"$ref": "placement-v1.schema.json#/$defs/reference"}
+      }
+    },
+    "request": {
+      "type": "object",
+      "required": ["version", "requestId", "scope", "target", "selector", "slot", "commandId"],
+      "additionalProperties": false,
+      "properties": {
+        "version": {"const": 1},
+        "requestId": {"$ref": "placement-v1.schema.json#/$defs/requestId"},
+        "scope": {"$ref": "placement-v1.schema.json#/$defs/scope"},
+        "target": {
+          "allOf": [
+            {"$ref": "placement-v1.schema.json#/$defs/target"},
+            {"properties": {"kind": {"const": "workloads"}}}
+          ]
+        },
+        "selector": {"$ref": "placement-v1.schema.json#/$defs/retiredWorkload"},
+        "slot": {"$ref": "#/$defs/slot"},
+        "commandId": {"$ref": "placement-v1.schema.json#/$defs/reference", "description": "Latest committed retirement command for the slot. It can precede the requested removal episode."}
+      }
+    },
+    "response": {
+      "type": "object",
+      "required": ["request", "result", "measuredAt", "readAt"],
+      "additionalProperties": false,
+      "properties": {
+        "request": {"$ref": "#/$defs/request"},
+        "result": {"const": "confirmed"},
+        "measuredAt": {"$ref": "placement-v1.schema.json#/$defs/timestamp"},
+        "readAt": {"$ref": "placement-v1.schema.json#/$defs/timestamp"}
+      }
+    }
+  }
+}
