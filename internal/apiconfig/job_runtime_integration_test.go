@@ -133,11 +133,11 @@ func TestOpenJobEffectOwnerIsolatesItsThreeTLSListeners(t *testing.T) {
 		status                           int
 	}{
 		{"control accepts controller", control.Addr, "/v1/control", "{}", "invalid job effect request", controlCert, 400},
-		{"control denies readback", control.Addr, "/v1/control", "{}", "", readCert, 403},
+		{"control denies readback at TLS", control.Addr, "/v1/control", "{}", "", readCert, 0},
 		{"reader accepts Iori", reader.Addr, "/v1/readback", "{}", "invalid job readback request", readCert, 400},
-		{"reader denies controller", reader.Addr, "/v1/readback", "{}", "", controlCert, 403},
+		{"reader denies controller at TLS", reader.Addr, "/v1/readback", "{}", "", controlCert, 0},
 		{"webhook protects pinned namespace", webhook.Addr, "/v1/admission", deleteNamespace, `"allowed":false`, apiServerCert, 200},
-		{"webhook denies Iori", webhook.Addr, "/v1/admission", deleteNamespace, "", readCert, 403},
+		{"webhook denies Iori at TLS", webhook.Addr, "/v1/admission", deleteNamespace, "", readCert, 0},
 		{"webhook requires kube-apiserver certificate", webhook.Addr, "/v1/admission", deleteNamespace, "", MTLS{}, 0},
 	} {
 		t.Run(probe.name, func(t *testing.T) {
