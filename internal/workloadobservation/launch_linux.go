@@ -36,6 +36,13 @@ func ObserveLaunch(ctx context.Context, renderer *deploymentrender.Renderer, pod
 	if err != nil {
 		return Launch{}, err
 	}
+	return observeApprovedLaunch(ctx, approved, pods, node, key, plan, query, trustedAuditEvent, pins)
+}
+
+func observeApprovedLaunch(ctx context.Context, approved *deploymentrender.ApprovedLaunch, pods *kubeobserve.PodProvenanceReader,
+	node *kubeobserve.RuntimeManifestReader, key workloadfence.Key, plan *effectreadback.WorkloadPlan,
+	query kubeobserve.PodCreateAuditQuery, trustedAuditEvent []byte, pins kubeobserve.ExpectedExecutableDigests,
+) (Launch, error) {
 	scope := node.RuntimeScope()
 	if pods == nil || scope.InstallationID != key.InstallationID || scope.ClusterID != plan.ClusterID ||
 		query.ServiceAccountName != key.Address.ApplicationID ||

@@ -1,0 +1,241 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package workloadobservation
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"reflect"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
+
+	"github.com/PRO-Robotech/iori/internal/deploymentrender"
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/spec"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+const snapshotWindowLifetime = 15 * time.Second
+
+// LaunchAuthority retrieves the active revision and its live, sealed workload
+// profile. The configured implementation authenticates both upstream owners
+// and checks the current fence and Vault profile.
+type LaunchAuthority interface {
+	ReadActiveLaunch(context.Context, workloadfence.Key, string) (*ioriv1.ControllerTarget, *effectreadback.WorkloadPlan, error)
+}
+
+// PodCreateAudit reads a Metadata CREATE event from the trusted audit source
+// for the exact Pod UID. The controller's own Pod report is not this source.
+type PodCreateAudit interface {
+	ReadPodCreateAudit(context.Context, kubeobserve.UID) ([]byte, error)
+}
+
+// NodeLaunch contains the installed node reader and executable pins indexed
+// by the direct platform manifest reference. The launcher hash is pinned to
+// this installation's carrier.
+type NodeLaunch struct {
+	Reader         *kubeobserve.RuntimeManifestReader
+	LauncherSHA256 string
+	Applications   map[string]string
+}
+
+type SnapshotSampler struct {
+	Key                         workloadfence.Key
+	ComponentID, EvidenceTarget string
+	Renderer                    *deploymentrender.Renderer
+	Authority                   LaunchAuthority
+	Kubernetes                  *kubeobserve.Reader
+	Pods                        *kubeobserve.PodProvenanceReader
+	Audit                       PodCreateAudit
+	AuditWebhook, PodCreator    string
+	Nodes                       map[string]NodeLaunch
+}
+
+// SnapshotWindow represents the first complete read of the admitted workload
+// and every current app attempt. The second read must follow the chosen point.
+type SnapshotWindow struct {
+	owner                *SnapshotSampler
+	first                snapshotRead
+	notBefore, expiresAt time.Time
+}
+
+func (w SnapshotWindow) NotBefore() time.Time { return w.notBefore }
+func (w SnapshotWindow) ExpiresAt() time.Time { return w.expiresAt }
+
+type snapshotRead struct {
+	selection               effectreadback.WorkloadSelection
+	clusterID, namespaceUID string
+	resourceVersion         string
+	instances               []effectreadback.NativeWorkloadInstance
+}
+
+func (s *SnapshotSampler) Begin(ctx context.Context) (SnapshotWindow, error) {
+	first, err := s.read(ctx)
+	if err != nil {
+		return SnapshotWindow{}, err
+	}
+	now := time.Now().UTC()
+	// ReportStatus represents times at millisecond precision.
+	notBefore := now.Truncate(time.Millisecond).Add(time.Millisecond)
+	expiresAt := now.Add(snapshotWindowLifetime)
+	return SnapshotWindow{owner: s, first: first, notBefore: notBefore, expiresAt: expiresAt}, nil
+}
+
+// Finish rejects points without a complete native observation on both sides.
+// The exact snapshot it returns can be retried with the ordinary publisher.
+func (s *SnapshotSampler) Finish(ctx context.Context, window SnapshotWindow, at time.Time) (effectreadback.WorkloadSnapshot, error) {
+	now := time.Now()
+	if window.owner != s || at.Before(window.notBefore) || at.After(now) ||
+		at.Nanosecond()%int(time.Millisecond) != 0 || !now.Before(window.expiresAt) {
+		return effectreadback.WorkloadSnapshot{}, ErrLaunchUnavailable
+	}
+	ctx, cancel := context.WithDeadline(ctx, window.expiresAt)
+	defer cancel()
+	last, err := s.read(ctx)
+	if err != nil || ctx.Err() != nil || !window.first.sameWorkload(last) {
+		return effectreadback.WorkloadSnapshot{}, ErrLaunchUnavailable
+	}
+	id, err := uuid.NewRandom()
+	if err != nil {
+		return effectreadback.WorkloadSnapshot{}, ErrLaunchUnavailable
+	}
+	return effectreadback.NewNativeWorkloadSnapshot(effectreadback.NativeWorkloadSnapshotInput{
+		WorkloadSelection: last.selection, SnapshotID: id.String(), ClusterID: last.clusterID, NamespaceUID: last.namespaceUID,
+		ResourceVersion: last.resourceVersion, MeasuredAt: time.Now().UTC(), ValidFrom: at.UTC(), ValidThrough: at.UTC(), Instances: last.instances,
+	})
+}
+
+func (a snapshotRead) sameWorkload(b snapshotRead) bool {
+	return a.clusterID == b.clusterID && a.namespaceUID == b.namespaceUID &&
+		reflect.DeepEqual(a.selection, b.selection) && reflect.DeepEqual(a.instances, b.instances)
+}
+
+func (s *SnapshotSampler) read(ctx context.Context) (snapshotRead, error) {
+	if s == nil || s.Renderer == nil || s.Authority == nil || s.Kubernetes == nil || s.Pods == nil || s.Audit == nil {
+		return snapshotRead{}, ErrLaunchUnavailable
+	}
+	target, plan, err := s.Authority.ReadActiveLaunch(ctx, s.Key, s.ComponentID)
+	if err != nil {
+		return snapshotRead{}, ErrLaunchUnavailable
+	}
+	approved, err := s.Renderer.RenderApprovedLaunch(ctx, s.Key, target, plan)
+	if err != nil || plan.ComponentID != s.ComponentID || !hasEvidenceTarget(target, s.EvidenceTarget) {
+		return snapshotRead{}, ErrLaunchUnavailable
+	}
+	component, imageDigest, fingerprint, err := launchComponent(target, s.ComponentID)
+	if err != nil {
+		return snapshotRead{}, err
+	}
+	list, err := s.Kubernetes.List(ctx)
+	if err != nil {
+		return snapshotRead{}, ErrLaunchUnavailable
+	}
+	running := slices.DeleteFunc(list.Pods, func(pod kubeobserve.Pod) bool {
+		return pod.Phase == kubeobserve.PodSucceeded || pod.Phase == kubeobserve.PodFailed
+	})
+	if len(running) == 0 || len(running) != int(component.GetReplicas()) {
+		return snapshotRead{}, ErrLaunchUnavailable
+	}
+	slices.SortFunc(running, func(a, b kubeobserve.Pod) int { return strings.Compare(string(a.UID), string(b.UID)) })
+	instances := make([]effectreadback.NativeWorkloadInstance, len(running))
+	ids := make([]string, len(running))
+	repository, manifest, _ := approved.OCI()
+	directRef := repository + "@" + manifest
+	group, work := errgroup.WithContext(ctx)
+	group.SetLimit(4)
+	for i, pod := range running {
+		ids[i] = string(pod.UID)
+		group.Go(func() error {
+			result, err := s.readInstance(work, pod, approved, plan, directRef, imageDigest, fingerprint)
+			if err == nil {
+				instances[i] = result
+			}
+			return err
+		})
+	}
+	if group.Wait() != nil || ctx.Err() != nil {
+		return snapshotRead{}, ErrLaunchUnavailable
+	}
+	return snapshotRead{clusterID: plan.ClusterID, namespaceUID: plan.NamespaceUID, resourceVersion: string(list.ResourceVersion), instances: instances,
+		selection: effectreadback.WorkloadSelection{InstallationID: s.Key.InstallationID, Scope: plan.Scope, TargetID: s.EvidenceTarget,
+			ComponentID: s.ComponentID, InstanceIDs: ids}}, nil
+}
+
+func (s *SnapshotSampler) readInstance(ctx context.Context, pod kubeobserve.Pod, approved *deploymentrender.ApprovedLaunch,
+	plan *effectreadback.WorkloadPlan, directRef, imageDigest, fingerprint string,
+) (effectreadback.NativeWorkloadInstance, error) {
+	node := s.Nodes[pod.NodeName]
+	appHash := node.Applications[directRef]
+	i := slices.IndexFunc(pod.OwnerReferences, func(owner kubeobserve.OwnerReference) bool { return owner.Controller })
+	if i == -1 || pod.Phase != kubeobserve.PodRunning || pod.Ready != kubeobserve.ReadyTrue || node.Reader == nil ||
+		appHash == "" || node.LauncherSHA256 == "" || pod.ServiceAccountName != s.Key.Address.ApplicationID {
+		return effectreadback.NativeWorkloadInstance{}, ErrLaunchUnavailable
+	}
+	event, err := s.Audit.ReadPodCreateAudit(ctx, pod.UID)
+	if err != nil {
+		return effectreadback.NativeWorkloadInstance{}, ErrLaunchUnavailable
+	}
+	query := kubeobserve.PodCreateAuditQuery{WebhookName: s.AuditWebhook, Creator: s.PodCreator,
+		PodProvenanceQuery: kubeobserve.PodProvenanceQuery{Name: pod.Name, UID: pod.UID, ResourceVersion: pod.ResourceVersion,
+			ServiceAccountName: pod.ServiceAccountName, ServiceAccountUID: kubeobserve.UID(plan.ServiceAccountUID), Owner: pod.OwnerReferences[i]}}
+	pins := kubeobserve.ExpectedExecutableDigests{ApplicationSHA256: appHash, LauncherSHA256: node.LauncherSHA256}
+	launch, err := observeApprovedLaunch(ctx, approved, s.Pods, node.Reader, s.Key, plan, query, event, pins)
+	if err != nil {
+		return effectreadback.NativeWorkloadInstance{}, err
+	}
+	fact := launch.Runtime.Exec
+	raw, err := json.Marshal(struct {
+		TemplateDigest string
+		Exec           kubeobserve.ContainerExec
+	}{launch.PodIdentity.TemplateDigest, fact})
+	if err != nil {
+		return effectreadback.NativeWorkloadInstance{}, ErrLaunchUnavailable
+	}
+	digest := sha256.Sum256(raw)
+	uid := string(pod.UID)
+	return effectreadback.NativeWorkloadInstance{
+		PodResourceVersion: string(pod.ResourceVersion), NodeUID: fact.Key.Scope.NodeUID,
+		ContainerID: "containerd://" + fact.Key.ContainerID, RuntimeStateVersion: "sha256:" + hex.EncodeToString(digest[:]),
+		Instance: statusevidence.Instance{InstanceID: uid, ImageDigest: imageDigest, RuntimeImageDigest: launch.Runtime.ManifestDigest,
+			AppliedFingerprint: fingerprint, ProfileID: plan.ProfileID, LaunchPlanDigest: plan.LaunchPlanDigest,
+			Generation: plan.Scope.AssignmentGeneration, Revision: plan.Scope.SpecRevision, Ready: true, RuntimeImageVerified: true,
+			Backend:  statusevidence.Backend{ClusterID: plan.ClusterID, NamespaceUID: plan.NamespaceUID, PodUID: uid},
+			Bindings: slices.Clone(plan.Bindings), WorkloadUID: string(launch.PodIdentity.Deployment.UID)},
+	}, nil
+}
+
+func launchComponent(target *ioriv1.ControllerTarget, id string) (*ioriv1.ComponentSpec, string, string, error) {
+	current := target.GetCurrent()
+	normalized, err := spec.NormalizeV1(current.GetSpec(), current.GetNormalizationVersion())
+	if err != nil || normalized.Digest != current.GetSpecDigest() {
+		return nil, "", "", ErrLaunchUnavailable
+	}
+	for _, component := range normalized.Spec.Components {
+		if component.GetComponentId() == id {
+			image, err := spec.ParseImage(component.GetImage())
+			if err == nil {
+				return component, image.Digest, normalized.ComponentFingerprints[id], nil
+			}
+		}
+	}
+	return nil, "", "", ErrLaunchUnavailable
+}
+
+func hasEvidenceTarget(target *ioriv1.ControllerTarget, id string) bool {
+	for _, item := range target.GetProtectedTargets() {
+		if item.GetKind() == "workloads" && item.GetTargetId() == id && id != "" {
+			return true
+		}
+	}
+	return false
+}
