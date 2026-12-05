@@ -87,12 +87,12 @@ func TestNativeJobFailureUsesItsTerminalConditionTime(t *testing.T) {
 	completed := time.Now().Add(-time.Minute).UTC()
 	job := kubeobserve.JobObservation{Suspend: &unsuspended, ResourceVersion: "23", Failed: 1,
 		Conditions: []kubeobserve.JobCondition{{Type: "Failed", Status: "True", LastTransitionTime: &completed}}}
-	state, observed, err := nativeOutcome(job)
+	state, observed, err := NativeOutcome(job)
 	if err != nil || state != Failed || !observed.Equal(completed) {
 		t.Fatalf("failure = %s, %v, %v", state, observed, err)
 	}
 	job.Conditions = append(job.Conditions, kubeobserve.JobCondition{Type: "Complete", Status: "True"})
-	if _, _, err := nativeOutcome(job); !errors.Is(err, ErrDenied) {
+	if _, _, err := NativeOutcome(job); !errors.Is(err, ErrDenied) {
 		t.Fatalf("contradictory terminal conditions = %v", err)
 	}
 }

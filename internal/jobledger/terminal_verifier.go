@@ -133,7 +133,7 @@ func (o *Owner) verifyTerminal(ctx context.Context, entry Entry) (TerminalOutcom
 		string(observation.NamespaceUID) != ticket.Slot.NamespaceUID || string(observation.UID) != job.UID {
 		return TerminalOutcome{}, ErrUnavailable
 	}
-	state, completedAt, err := nativeOutcome(observation)
+	state, completedAt, err := NativeOutcome(observation)
 	if err != nil {
 		return TerminalOutcome{}, err
 	}
@@ -152,7 +152,9 @@ func (o *Owner) verifyTerminal(ctx context.Context, entry Entry) (TerminalOutcom
 	return outcome, nil
 }
 
-func nativeOutcome(job kubeobserve.JobObservation) (State, time.Time, error) {
+// NativeOutcome validates the terminal condition and time. Runtime lineage,
+// manifest, applied bindings and drain still require independent proof.
+func NativeOutcome(job kubeobserve.JobObservation) (State, time.Time, error) {
 	if job.DeletionTimestamp != nil || job.Suspend == nil || *job.Suspend || job.ResourceVersion == "" {
 		return "", time.Time{}, ErrDenied
 	}
