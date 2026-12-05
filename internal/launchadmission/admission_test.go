@@ -11,6 +11,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/PRO-Robotech/iori/internal/podshape"
 )
 
 const (
@@ -19,6 +21,46 @@ const (
 	testApp       = "registry.example.com/iori/app@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	testAgent     = "docker.io/hashicorp/vault@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 )
+
+func TestOnlyAllowedRealFinalCreateEmitsStructuralPodShape(t *testing.T) {
+	h := newHandler(t)
+	final := podFixture(true, false)
+	normalized(&final)
+	req := testRequest(final)
+	req.Object = bytes.Replace(req.Object, []byte(`"metadata":{`),
+		[]byte(`"metadata":{"uid":"ab0d28de-91a7-4ed6-8bf8-132ff9dc772b","name":"worker",`), 1)
+	digest, err := podshape.FinalCreate(req.Object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name, route   string
+		request       request
+		allowed, emit bool
+	}{
+		{name: "validating create", route: "/validate", request: req, allowed: true, emit: true},
+		{name: "mutating create", route: "/mutate", request: req, allowed: true},
+		{name: "dry run", route: "/validate", request: func() request {
+			copy := req
+			copy.DryRun = true
+			return copy
+		}(), allowed: true},
+		{name: "update", route: "/validate", request: func() request {
+			copy := req
+			copy.Operation, copy.OldObject = "UPDATE", req.Object
+			return copy
+		}(), allowed: true},
+		{name: "denied create", route: "/validate", request: testRequest(podFixture(true, false))},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			out := call(t, h, test.route, test.request)
+			if out.Allowed != test.allowed || (test.emit && out.AuditAnnotations[podshape.AuditAnnotationKey] != digest) ||
+				(!test.emit && len(out.AuditAnnotations) != 0) {
+				t.Fatalf("wrong structural audit outcome: %+v", out)
+			}
+		})
+	}
+}
 
 func TestNormalizeAdmission(t *testing.T) {
 	h := newHandler(t)

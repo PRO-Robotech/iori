@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/PRO-Robotech/iori/internal/podshape"
 )
 
 const (
@@ -148,6 +150,38 @@ func TestGetPodProvenanceRequiresCompleteQueryBeforeReading(t *testing.T) {
 		if !errors.Is(err, ErrInvalidPodProvenanceQuery) || !reflect.DeepEqual(got, PodProvenance{}) || requests.Load() != 0 {
 			t.Fatalf("observation = %#v, requests = %d, error = %v", got, requests.Load(), err)
 		}
+	}
+}
+
+func TestGetPodProvenanceJoinsFinalCreateDigest(t *testing.T) {
+	const uid = "ab0d28de-91a7-4ed6-8bf8-132ff9dc772b"
+	admitted := strings.Replace(provenancePod, `"pod-a"`, `"`+uid+`"`, 1)
+	admitted = strings.Replace(admitted, `"serviceAccountName":"app-a"`,
+		`"serviceAccountName":"app-a","containers":[{"image":"registry.test/repo:v1"}]`, 1)
+	digest, err := podshape.FinalCreate([]byte(admitted))
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted := strings.Replace(admitted, `"spec":{`, `"spec":{"nodeName":"worker-node",`, 1)
+	query := provenanceQuery()
+	query.UID, query.FinalCreateDigest = uid, digest
+	for _, test := range []struct {
+		name, body string
+		want       error
+	}{
+		{name: "same admitted shape after binding", body: persisted},
+		{name: "same UID with different image", body: strings.Replace(persisted, ":v1", ":v2", 1), want: ErrPodShapeMismatch},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			responses := provenanceFixture()
+			responses[2].body = test.body
+			reader, _ := provenanceReaderFixture(t, responses, nil)
+			observation, err := reader.Get(t.Context(), query)
+			if !errors.Is(err, test.want) || (test.want == nil && (observation.TemplateDigest != digest || observation.Pod.NodeName != "worker-node")) ||
+				(test.want != nil && !reflect.DeepEqual(observation, PodProvenance{})) {
+				t.Fatalf("unexpected persisted shape evidence: %#v (%v)", observation, err)
+			}
+		})
 	}
 }
 

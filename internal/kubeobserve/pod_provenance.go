@@ -7,13 +7,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"unicode/utf8"
+
+	"github.com/PRO-Robotech/iori/internal/podshape"
 )
 
 var (
 	ErrInvalidPodProvenanceQuery = errors.New("invalid expected Kubernetes Pod provenance")
 	ErrPodProvenanceMismatch     = fmt.Errorf("%w: Pod, ServiceAccount or namespace identity mismatch", ErrUnavailable)
+	ErrPodShapeMismatch          = fmt.Errorf("%w: persisted Pod template mismatch", ErrUnavailable)
+	podShapeDigest               = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 )
 
 // PodProvenanceConfig pins the Kubernetes API, namespace identity and workload
@@ -35,6 +40,7 @@ type PodProvenanceQuery struct {
 	ServiceAccountName string
 	ServiceAccountUID  UID
 	Owner              OwnerReference
+	FinalCreateDigest  string // Optional fingerprint from the same UID's final validating CREATE.
 }
 
 // PodProvenance contains a persisted Pod projection, its stored controller
@@ -44,6 +50,7 @@ type PodProvenance struct {
 	NamespaceUID      UID
 	ServiceAccountUID UID
 	Controller        OwnerReference
+	TemplateDigest    string // Populated when FinalCreateDigest matched the persisted Pod.
 }
 
 type PodProvenanceReader struct{ namespacedReader }
@@ -96,6 +103,16 @@ func (r *PodProvenanceReader) Get(ctx context.Context, query PodProvenanceQuery)
 		ownerIndex == -1 || !matchesLabels(pod.labels, r.matchLabels) {
 		return PodProvenance{}, ErrPodProvenanceMismatch
 	}
+	var digest string
+	if query.FinalCreateDigest != "" {
+		digest, err = podshape.Persisted(raw)
+		if err != nil {
+			return PodProvenance{}, ErrInvalidResponse
+		}
+		if digest != query.FinalCreateDigest {
+			return PodProvenance{}, ErrPodShapeMismatch
+		}
+	}
 
 	if err := r.verifyServiceAccount(ctx, credential, query.ServiceAccountName, query.ServiceAccountUID); err != nil {
 		return PodProvenance{}, err
@@ -108,7 +125,7 @@ func (r *PodProvenanceReader) Get(ctx context.Context, query PodProvenanceQuery)
 	}
 	return PodProvenance{
 		Pod: pod.Pod, NamespaceUID: r.namespaceUID, ServiceAccountUID: query.ServiceAccountUID,
-		Controller: pod.OwnerReferences[ownerIndex],
+		Controller: pod.OwnerReferences[ownerIndex], TemplateDigest: digest,
 	}, nil
 }
 
@@ -119,7 +136,8 @@ func (q PodProvenanceQuery) valid() bool {
 	return dnsSubdomain(q.Name) && visibleASCII(string(q.UID), 512) &&
 		(q.ResourceVersion == "" || validVersion(q.ResourceVersion)) &&
 		dnsSubdomain(q.ServiceAccountName) && visibleASCII(string(q.ServiceAccountUID), 512) &&
-		knownController && owner.Controller && dnsSubdomain(owner.Name) && visibleASCII(string(owner.UID), 512)
+		knownController && owner.Controller && dnsSubdomain(owner.Name) && visibleASCII(string(owner.UID), 512) &&
+		(q.FinalCreateDigest == "" || podShapeDigest.MatchString(q.FinalCreateDigest))
 }
 
 func (r *PodProvenanceReader) verifyNamespace(ctx context.Context, credential string) error {

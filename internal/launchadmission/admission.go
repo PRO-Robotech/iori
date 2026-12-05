@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/distribution/reference"
+
+	"github.com/PRO-Robotech/iori/internal/podshape"
 )
 
 const (
@@ -102,6 +104,7 @@ type request struct {
 	RequestKind *groupVersionKind     `json:"requestKind"`
 	RequestRes  *groupVersionResource `json:"requestResource"`
 	RequestSub  string                `json:"requestSubResource"`
+	DryRun      bool                  `json:"dryRun"`
 	Object      json.RawMessage       `json:"object"`
 	OldObject   json.RawMessage       `json:"oldObject"`
 }
@@ -133,11 +136,12 @@ type review struct {
 }
 
 type response struct {
-	UID       string  `json:"uid"`
-	Allowed   bool    `json:"allowed"`
-	Status    *status `json:"status,omitempty"`
-	PatchType string  `json:"patchType,omitempty"`
-	Patch     []byte  `json:"patch,omitempty"`
+	UID              string            `json:"uid"`
+	Allowed          bool              `json:"allowed"`
+	Status           *status           `json:"status,omitempty"`
+	PatchType        string            `json:"patchType,omitempty"`
+	Patch            []byte            `json:"patch,omitempty"`
+	AuditAnnotations map[string]string `json:"auditAnnotations,omitempty"`
 }
 
 type status struct {
@@ -237,6 +241,13 @@ func (h *handler) evaluate(req request, mutate bool) response {
 		out.PatchType = "JSONPatch"
 	}
 	out.Allowed = true
+	if !mutate && req.Operation == "CREATE" && !req.DryRun {
+		// This webhook only attests its structural validation. The external
+		// authority binds the shape to placement and profile before using it.
+		if digest, err := podshape.FinalCreate(req.Object); err == nil {
+			out.AuditAnnotations = map[string]string{podshape.AuditAnnotationKey: digest}
+		}
+	}
 	return out
 }
 
