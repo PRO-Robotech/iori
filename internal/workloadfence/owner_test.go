@@ -60,7 +60,11 @@ func TestPostgresWorkloadFenceOwner(t *testing.T) {
 	one, two := newOwner(first), newOwner(second)
 	advance := func(owner *Owner, state FenceState) Snapshot {
 		t.Helper()
-		result, err := owner.AdvanceGate(ctx)
+		cursor, err := first.Read(ctx, key, "")
+		if err != nil || cursor.Fence == nil {
+			t.Fatalf("read gate cursor: %+v %v", cursor, err)
+		}
+		result, err := owner.AdvanceGate(ctx, cursor.Fence.ControllerIdentity, cursor.Fence.Pair)
 		if err != nil || result.Fence == nil || result.Fence.State != state {
 			t.Fatalf("advance to %s: %+v, %v", state, result, err)
 		}
@@ -186,6 +190,18 @@ func TestPostgresWorkloadFenceOwner(t *testing.T) {
 	if err != nil || terminal.State != Stopped || backend.workloadWrites != 1 {
 		t.Fatalf("unconfirmed command did not stop: %+v, %v, writes %d", terminal, err, backend.workloadWrites)
 	}
+
+	prepare(one, pair, role)
+	if _, err := one.AdvanceGate(ctx, "wrong-controller", pair); !errors.Is(err, ErrDenied) {
+		t.Fatalf("foreign controller advanced the same generation: %v", err)
+	}
+	next := pair
+	next.Generation++
+	closed, err := two.AdvanceGate(ctx, "controller-c", next)
+	if err != nil || closed.Fence.State != Installed || closed.Fence.Pair != pair || closed.Fence.BarrierDigest != "" {
+		t.Fatalf("successor did not settle the previous close without opening it: %+v, %v", closed, err)
+	}
+	prepare(two, next, "controller-c")
 }
 
 func testBarrierTrust(t *testing.T, targets []store.FenceTarget) BarrierTrust {

@@ -77,7 +77,10 @@ func (o *Owner) BeginOpen(ctx context.Context, expected int64, controller string
 
 // AdvanceGate either rediscovers an issued seal, or durably records its exact
 // preconditions. A write response alone cannot publish the new fence.
-func (o *Owner) AdvanceGate(ctx context.Context) (Snapshot, error) {
+func (o *Owner) AdvanceGate(ctx context.Context, controller string, desired Pair) (Snapshot, error) {
+	if !desired.valid() || !identityPattern.MatchString(controller) {
+		return Snapshot{}, ErrInvalid
+	}
 	current, err := o.read(ctx, "")
 	if err != nil {
 		return Snapshot{}, err
@@ -86,6 +89,19 @@ func (o *Owner) AdvanceGate(ctx context.Context) (Snapshot, error) {
 		return Snapshot{}, ErrStale
 	}
 	fence := *current.Fence
+	if fence.State == Closing {
+		// The current assignment may finish a superseded close, since a
+		// closed gate grants no workload admission. It then prepares its own
+		// pair against the durably settled state.
+		if !desired.succeeds(fence.Pair) || (desired.Generation == fence.Pair.Generation && controller != fence.ControllerIdentity) {
+			return Snapshot{}, ErrDenied
+		}
+		if err := o.authority.AuthorizeGate(ctx, PrepareGate, o.key, desired, controller); err != nil {
+			return Snapshot{}, err
+		}
+	} else if desired != fence.Pair || controller != fence.ControllerIdentity {
+		return Snapshot{}, ErrDenied
+	}
 	observed, err := o.observeObject(ctx)
 	if err != nil {
 		return Snapshot{}, err
