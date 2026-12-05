@@ -96,6 +96,9 @@ spec:
         app: iap-0123456789abcdefg
       annotations:
         vault.hashicorp.com/agent-inject: "true"
+        vault.hashicorp.com/service: "https://vault.example.com:8200"
+        vault.hashicorp.com/tls-secret: "vault-ca"
+        vault.hashicorp.com/ca-cert: "/vault/tls/ca.crt"
         vault.hashicorp.com/role: "iori-profile-0123456789abcdefg"
         vault.hashicorp.com/auth-path: "auth/kubernetes-cluster01"
         vault.hashicorp.com/agent-pre-populate-only: "true"
