@@ -18,6 +18,8 @@ const maxWireOutcomeBindings = 32
 
 var nativeToken = regexp.MustCompile(`^[!-~]{1,512}$`)
 
+var _ jobledger.TerminalAuthority = (*Client)(nil)
+
 type terminalInput struct {
 	Ticket       ticketWire      `json:"ticket"`
 	Physical     physicalWire    `json:"physical"`
@@ -76,8 +78,13 @@ func (c *Client) ConfirmOutcome(ctx context.Context, ticket jobledger.Ticket, ph
 	if !validTicket(ticket) || physical.Kind != jobledger.PhysicalRun || !jwsv1.ValidID(physical.UID) {
 		return jobledger.TerminalOutcome{}, jobledger.ErrDenied
 	}
-	wantState, wantTime, ok := terminalCandidate(ticket.Slot, physical.UID, observation)
-	if !ok {
+	if observation.Name != ticket.Slot.Name || observation.Namespace != ticket.Slot.Namespace ||
+		string(observation.NamespaceUID) != ticket.Slot.NamespaceUID || string(observation.UID) != physical.UID ||
+		observation.ResourceVersion == "0" || !nativeToken.MatchString(string(observation.ResourceVersion)) {
+		return jobledger.TerminalOutcome{}, jobledger.ErrUnavailable
+	}
+	wantState, wantTime, err := jobledger.NativeOutcome(observation)
+	if err != nil {
 		return jobledger.TerminalOutcome{}, jobledger.ErrUnavailable
 	}
 	input := terminalInput{Ticket: wireTicket(ticket), Physical: physicalWire(physical), FenceClaimed: fenceClaimed,
@@ -91,53 +98,6 @@ func (c *Client) ConfirmOutcome(ctx context.Context, ticket jobledger.Ticket, ph
 		return jobledger.TerminalOutcome{}, jobledger.ErrUnavailable
 	}
 	return outcome, nil
-}
-
-func terminalCandidate(slot jobledger.Slot, uid string, obs kubeobserve.JobObservation) (jobledger.State, time.Time, bool) {
-	if obs.Name != slot.Name || obs.Namespace != slot.Namespace || string(obs.NamespaceUID) != slot.NamespaceUID ||
-		string(obs.UID) != uid || obs.ResourceVersion == "0" || !nativeToken.MatchString(string(obs.ResourceVersion)) ||
-		obs.DeletionTimestamp != nil || (obs.Suspend != nil && *obs.Suspend) || obs.Active != 0 ||
-		obs.Succeeded < 0 || obs.Failed < 0 {
-		return "", time.Time{}, false
-	}
-	seen := make(map[string]bool, len(obs.Conditions))
-	var state jobledger.State
-	var transition *time.Time
-	for _, condition := range obs.Conditions {
-		if seen[condition.Type] || !nativeToken.MatchString(condition.Type) ||
-			(condition.Status != "True" && condition.Status != "False" && condition.Status != "Unknown") {
-			return "", time.Time{}, false
-		}
-		seen[condition.Type] = true
-		if condition.Status != "True" || (condition.Type != "Complete" && condition.Type != "Failed") {
-			continue
-		}
-		if state != "" || condition.LastTransitionTime == nil || condition.LastTransitionTime.Unix() <= 0 {
-			return "", time.Time{}, false
-		}
-		state, transition = jobledger.Failed, condition.LastTransitionTime
-		if condition.Type == "Complete" {
-			state = jobledger.Succeeded
-		}
-	}
-	completedAt := transition
-	switch state {
-	case jobledger.Succeeded:
-		if obs.Succeeded < 1 || obs.CompletionTime == nil {
-			return "", time.Time{}, false
-		}
-		completedAt = obs.CompletionTime
-	case jobledger.Failed:
-		if obs.CompletionTime != nil {
-			return "", time.Time{}, false
-		}
-	default:
-		return "", time.Time{}, false
-	}
-	if completedAt.Unix() <= 0 || (obs.StartTime != nil && (completedAt.Before(*obs.StartTime) || transition.Before(*obs.StartTime))) {
-		return "", time.Time{}, false
-	}
-	return state, completedAt.UTC(), true
 }
 
 func wireObservation(obs kubeobserve.JobObservation) observationWire {

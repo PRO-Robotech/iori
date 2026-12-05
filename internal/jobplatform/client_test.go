@@ -217,7 +217,7 @@ func TestConfirmOutcomeRequiresIndependentTerminalProof(t *testing.T) {
 	physical := jobledger.Physical{UID: "exact-job-uid", Kind: jobledger.PhysicalRun}
 	observation := kubeobserve.JobObservation{
 		Name: ticket.Slot.Name, Namespace: ticket.Slot.Namespace, NamespaceUID: kubeobserve.UID(ticket.Slot.NamespaceUID),
-		UID: kubeobserve.UID(physical.UID), ResourceVersion: "92547409931234567", Succeeded: 1,
+		UID: kubeobserve.UID(physical.UID), ResourceVersion: "92547409931234567", Succeeded: 1, Suspend: proto.Bool(false),
 		StartTime: &start, CompletionTime: &complete,
 		Conditions: []kubeobserve.JobCondition{{Type: "Complete", Status: "True", LastTransitionTime: &complete}},
 	}
@@ -298,7 +298,7 @@ func TestConfirmOutcomeRejectsMismatchedNativeObservationBeforeAuthority(t *test
 	physical := jobledger.Physical{UID: "original-uid", Kind: jobledger.PhysicalRun}
 	observation := kubeobserve.JobObservation{
 		Name: ticket.Slot.Name, Namespace: ticket.Slot.Namespace, NamespaceUID: kubeobserve.UID(ticket.Slot.NamespaceUID),
-		UID: "replacement-uid", ResourceVersion: "50", Succeeded: 1, CompletionTime: &complete,
+		UID: "replacement-uid", ResourceVersion: "50", Succeeded: 1, Suspend: proto.Bool(false), CompletionTime: &complete,
 		Conditions: []kubeobserve.JobCondition{{Type: "Complete", Status: "True", LastTransitionTime: &complete}},
 	}
 	c := authorityClient(t, ownerPeer, func([]byte) any {
@@ -316,7 +316,7 @@ func TestConfirmOutcomeUsesFailedConditionTime(t *testing.T) {
 	physical := jobledger.Physical{UID: "exact-job-uid", Kind: jobledger.PhysicalRun}
 	observation := kubeobserve.JobObservation{
 		Name: ticket.Slot.Name, Namespace: ticket.Slot.Namespace, NamespaceUID: kubeobserve.UID(ticket.Slot.NamespaceUID),
-		UID: kubeobserve.UID(physical.UID), ResourceVersion: "56", Failed: 1,
+		UID: kubeobserve.UID(physical.UID), ResourceVersion: "56", Failed: 1, Suspend: proto.Bool(false),
 		Conditions: []kubeobserve.JobCondition{{Type: "Failed", Status: "True", LastTransitionTime: &failedAt}},
 	}
 	c := authorityClient(t, ownerPeer, func(raw []byte) any {
