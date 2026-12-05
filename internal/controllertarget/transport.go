@@ -14,6 +14,8 @@ import (
 	"regexp"
 	"slices"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -35,13 +37,16 @@ var (
 	errTargetConfig   = errors.New("invalid private GetTarget transport configuration")
 	errTargetTLS      = errors.New("private GetTarget mTLS authentication failed")
 	targetEnvironment = regexp.MustCompile(`^ien-[0-9a-hjkmnp-tv-z]{17}$`)
-	targetBearer      = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
+	targetPrincipal   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
 )
 
 // Config binds the trusted executor to one private Iori gRPC origin and peer.
 type Config struct {
 	Origin            string
 	PeerURI           string
+	ControllerID      string
+	AccountID         string
+	PrivateAudience   string
 	RootCAs           *x509.CertPool
 	ClientCertificate tls.Certificate
 	// Credential reads the current short-lived original Kaname bearer for the
@@ -52,9 +57,11 @@ type Config struct {
 
 // Client reads the current target as the installed controller identity.
 type Client struct {
-	conn    *grpc.ClientConn
-	targets ioriv1.InternalControllerServiceClient
-	timeout time.Duration
+	conn         *grpc.ClientConn
+	targets      ioriv1.InternalControllerServiceClient
+	controllerID string
+	accountID    string
+	timeout      time.Duration
 }
 
 // Open configures a connection to the exact private listener. Dialing begins
@@ -62,6 +69,7 @@ type Client struct {
 func Open(cfg Config) (*Client, error) {
 	origin, err := ioriclient.NormalizeOrigin(cfg.Origin)
 	if err != nil || !ownerhttp.ValidPeerURI(cfg.PeerURI) || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) ||
+		!targetPrincipal.MatchString(cfg.ControllerID) || !targetPrincipal.MatchString(cfg.AccountID) || !validPrivateAudience(cfg.PrivateAudience) ||
 		cfg.Credential == nil || cfg.Timeout <= 0 || cfg.Timeout > maxTargetTimeout {
 		return nil, errTargetConfig
 	}
@@ -78,11 +86,12 @@ func Open(cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	peerURI := cfg.PeerURI
 	tlsConfig := &tls.Config{
 		RootCAs: cfg.RootCAs.Clone(), MinVersion: tls.VersionTLS12,
 		VerifyConnection: func(state tls.ConnectionState) error {
 			if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 ||
-				!ownerhttp.MatchesPeerURI(state.PeerCertificates[0], cfg.PeerURI) {
+				!ownerhttp.MatchesPeerURI(state.PeerCertificates[0], peerURI) {
 				return errTargetTLS
 			}
 			return nil
@@ -91,16 +100,42 @@ func Open(cfg Config) (*Client, error) {
 	transport := &controllerTLS{
 		TransportCredentials: credentials.NewTLS(tlsConfig), config: tlsConfig, client: certificate, address: address,
 	}
+	credential := controllerCredential{
+		read: cfg.Credential, leaf: certificate.Leaf,
+		controllerID: cfg.ControllerID, accountID: cfg.AccountID, audience: cfg.PrivateAudience,
+	}
 	conn, err := grpc.NewClient("passthrough:///"+address, grpc.WithAuthority(address),
-		grpc.WithTransportCredentials(transport),
-		grpc.WithPerRPCCredentials(controllerCredential{read: cfg.Credential, leaf: certificate.Leaf}),
+		grpc.WithTransportCredentials(transport), grpc.WithPerRPCCredentials(credential),
 		grpc.WithNoProxy(), grpc.WithDisableServiceConfig(), grpc.WithDisableRetry(),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxTargetReply)),
 	)
 	if err != nil {
 		return nil, errTargetConfig
 	}
-	return &Client{conn: conn, targets: ioriv1.NewInternalControllerServiceClient(conn), timeout: cfg.Timeout}, nil
+	return &Client{
+		conn: conn, targets: ioriv1.NewInternalControllerServiceClient(conn),
+		controllerID: cfg.ControllerID, accountID: cfg.AccountID, timeout: cfg.Timeout,
+	}, nil
+}
+
+// BoundController returns the installation's controller service account and Account IDs.
+func (c *Client) BoundController() (controllerID, accountID string) {
+	if c == nil {
+		return "", ""
+	}
+	return c.controllerID, c.accountID
+}
+
+func validPrivateAudience(audience string) bool {
+	if audience == "" || len(audience) > 2048 || !utf8.ValidString(audience) {
+		return false
+	}
+	for _, character := range audience {
+		if unicode.IsControl(character) || unicode.IsSpace(character) {
+			return false
+		}
+	}
+	return true
 }
 
 // GetTarget reads one Environment through the authenticated private RPC.
@@ -112,6 +147,7 @@ func (c *Client) GetTarget(ctx context.Context, environmentID string) (*ioriv1.C
 	defer cancel()
 	// An executor request may carry its own unrelated credentials and headers.
 	// The private Iori call receives only its dedicated transport credential.
+	ctx = metadata.NewIncomingContext(ctx, nil)
 	ctx = metadata.NewOutgoingContext(ctx, nil)
 	target, err := c.targets.GetTarget(ctx, &ioriv1.GetTargetRequest{EnvironmentId: environmentID})
 	if ctx.Err() != nil {
@@ -179,8 +215,11 @@ func (c *controllerTLS) Clone() credentials.TransportCredentials {
 }
 
 type controllerCredential struct {
-	read func(context.Context) (string, error)
-	leaf *x509.Certificate
+	read         func(context.Context) (string, error)
+	leaf         *x509.Certificate
+	controllerID string
+	accountID    string
+	audience     string
 }
 
 func (c controllerCredential) RequireTransportSecurity() bool { return true }
@@ -196,7 +235,7 @@ func (c controllerCredential) GetRequestMetadata(ctx context.Context, _ ...strin
 	if err != nil || ctx.Err() != nil {
 		return nil, status.Error(codes.Unavailable, "private GetTarget credential unavailable")
 	}
-	if len(token) > ioriclient.MaxOriginalBearerBytes || !targetBearer.MatchString(token) || !c.validTLS(tlsInfo.State) {
+	if !c.matchesCandidate(token) || !c.validTLS(tlsInfo.State) {
 		return nil, status.Error(codes.Unauthenticated, "private GetTarget credential rejected")
 	}
 	return map[string]string{"authorization": "Bearer " + token}, nil

@@ -9,10 +9,11 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"math/big"
 	"net"
-	"net/netip"
 	"net/url"
 	"strings"
 	"sync/atomic"
@@ -35,25 +36,38 @@ const (
 	environmentID = "ien-0123456789abcdefg"
 	serverURI     = "spiffe://iori.test/private-controller-api"
 	controllerURI = "spiffe://controller.test/executor"
-	firstToken    = "synthetic.controller.first"
-	secondToken   = "synthetic.controller.second"
+	controllerID  = "controller-installed"
+	accountID     = "account-installed"
+	audience      = "iori:private-controller"
 )
 
 func TestGetTargetUsesOnlyTheRotatingControllerCredential(t *testing.T) {
 	fixture := newTransportFixture(t, tls.RequireAndVerifyClientCert)
+	first := testJWT(t, testClaims(audience), "first")
+	second := testJWT(t, testClaims([]string{audience, "other"}), "second")
 	var issued atomic.Int32
-	fixture.config.Credential = func(context.Context) (string, error) {
-		if issued.Add(1) == 1 {
-			return firstToken, nil
+	fixture.config.Credential = func(ctx context.Context) (string, error) {
+		incoming, _ := metadata.FromIncomingContext(ctx)
+		outgoing, _ := metadata.FromOutgoingContext(ctx)
+		if len(incoming) != 0 || len(outgoing) != 0 {
+			return "", errors.New("caller metadata reached the credential source")
 		}
-		return secondToken, nil
+		if issued.Add(1) == 1 {
+			return first, nil
+		}
+		return second, nil
 	}
 	client := open(t, fixture.config)
+	claimController, claimAccount := client.BoundController()
+	if claimController != controllerID || claimAccount != accountID {
+		t.Fatal("client did not bind the configured controller and account")
+	}
 
-	ctx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs(
+	ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs("authorization", "Bearer synthetic.worker"))
+	ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs(
 		"authorization", "Bearer synthetic.user", "idempotency-key", "synthetic-key", "x-forwarded-for", "127.0.0.2",
 	))
-	for _, token := range []string{firstToken, secondToken} {
+	for _, token := range []string{first, second} {
 		response, err := client.GetTarget(ctx, environmentID)
 		if err != nil || !proto.Equal(response, validTarget()) {
 			t.Fatalf("GetTarget did not return the scoped target: %v", err)
@@ -92,10 +106,11 @@ func TestGetTargetRejectsUntrustedOrOneWayTLSBeforeReadingCredentials(t *testing
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newTransportFixture(t, test.clientAuth)
 			test.change(t, &fixture.config)
+			token := testJWT(t, testClaims(audience), "tls-bound")
 			var issued atomic.Int32
 			fixture.config.Credential = func(context.Context) (string, error) {
 				issued.Add(1)
-				return firstToken, nil
+				return token, nil
 			}
 			response, err := open(t, fixture.config).GetTarget(t.Context(), environmentID)
 			if response != nil || status.Code(err) != codes.Unavailable || issued.Load() != 0 || len(fixture.requests) != 0 {
@@ -106,33 +121,75 @@ func TestGetTargetRejectsUntrustedOrOneWayTLSBeforeReadingCredentials(t *testing
 }
 
 func TestGetTargetRejectsCredentialErrorsWithoutLeakingTokens(t *testing.T) {
+	previousToken := testJWT(t, testClaims(audience), "previous")
 	for _, test := range []struct {
 		name  string
 		token string
 		err   error
 		code  codes.Code
 	}{
-		{name: "source failed with previous token", token: firstToken, err: errors.New(firstToken), code: codes.Unavailable},
+		{name: "source failed with previous token", token: previousToken, err: errors.New(previousToken), code: codes.Unavailable},
 		{name: "empty", code: codes.Unauthenticated},
-		{name: "embedded authorization", token: "Bearer " + firstToken, code: codes.Unauthenticated},
-		{name: "header control", token: firstToken + "\r\n", code: codes.Unauthenticated},
-		{name: "overlong", token: firstToken + strings.Repeat("A", 16<<10), code: codes.Unauthenticated},
+		{name: "embedded authorization", token: "Bearer " + previousToken, code: codes.Unauthenticated},
+		{name: "header control", token: previousToken + "\r\n", code: codes.Unauthenticated},
+		{name: "overlong", token: previousToken + strings.Repeat("A", 16<<10), code: codes.Unauthenticated},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newTransportFixture(t, tls.RequireAndVerifyClientCert)
 			fixture.config.Credential = func(context.Context) (string, error) { return test.token, test.err }
 			client := open(t, fixture.config)
 			response, err := client.GetTarget(t.Context(), environmentID)
-			if response != nil || status.Code(err) != test.code || strings.Contains(err.Error(), firstToken) || len(fixture.requests) != 0 {
+			if response != nil || status.Code(err) != test.code || strings.Contains(err.Error(), previousToken) || len(fixture.requests) != 0 {
 				t.Fatal("credential failure was not contained by the transport")
 			}
 		})
 	}
 }
 
+func TestGetTargetRejectsCredentialFromAnotherControllerOrAudience(t *testing.T) {
+	for _, test := range []struct {
+		claim string
+		value any
+	}{
+		{"sub", "other-controller"},
+		{"kaname_principal_id", "other-controller"},
+		{"kaname_principal_type", "user"},
+		{"kaname_account_id", "other-account"},
+		{"kaname_active_account", "other-account"},
+		{"aud", "public"},
+		{"aud", []string{"other"}},
+		{"aud", []any{audience, 1}},
+	} {
+		t.Run(test.claim+"="+mustMarshalString(t, test.value), func(t *testing.T) {
+			fixture := newTransportFixture(t, tls.RequireAndVerifyClientCert)
+			claims := testClaims(audience)
+			claims[test.claim] = test.value
+			token := testJWT(t, claims, "wrong-scope")
+			fixture.config.Credential = func(context.Context) (string, error) { return token, nil }
+			response, err := open(t, fixture.config).GetTarget(t.Context(), environmentID)
+			if response != nil || status.Code(err) != codes.Unauthenticated || strings.Contains(err.Error(), token) || len(fixture.requests) != 0 {
+				t.Fatal("a different credential reached the private Iori RPC")
+			}
+		})
+	}
+
+	t.Run("duplicate claim", func(t *testing.T) {
+		fixture := newTransportFixture(t, tls.RequireAndVerifyClientCert)
+		claims := mustMarshalString(t, testClaims(audience))
+		payload := strings.TrimSuffix(claims, "}") + `,"sub":"controller-installed"}`
+		token := compactJWT(payload, "duplicate")
+		fixture.config.Credential = func(context.Context) (string, error) { return token, nil }
+		response, err := open(t, fixture.config).GetTarget(t.Context(), environmentID)
+		if response != nil || status.Code(err) != codes.Unauthenticated || len(fixture.requests) != 0 {
+			t.Fatal("ambiguous identity reached the private Iori RPC")
+		}
+	})
+}
+
 func TestGetTargetRejectsBadScopeAndRedactsPeerErrors(t *testing.T) {
 	fixture := newTransportFixture(t, tls.RequireAndVerifyClientCert)
 	client := open(t, fixture.config)
+	sensitiveMessage := testJWT(t, testClaims(audience), "remote-message")
 	response, err := client.GetTarget(t.Context(), "invalid")
 	if response != nil || status.Code(err) != codes.InvalidArgument || len(fixture.requests) != 0 {
 		t.Fatalf("invalid scope reached the peer: %v", err)
@@ -144,12 +201,12 @@ func TestGetTargetRejectsBadScopeAndRedactsPeerErrors(t *testing.T) {
 	if response != nil || status.Code(err) != codes.DataLoss {
 		t.Fatalf("mismatched reply was accepted: %v", err)
 	}
-	fixture.reply.Store(&testReply{err: status.Error(codes.PermissionDenied, firstToken)})
+	fixture.reply.Store(&testReply{err: status.Error(codes.PermissionDenied, sensitiveMessage)})
 	response, err = client.GetTarget(t.Context(), environmentID)
-	if response != nil || status.Code(err) != codes.PermissionDenied || strings.Contains(err.Error(), firstToken) {
+	if response != nil || status.Code(err) != codes.PermissionDenied || strings.Contains(err.Error(), sensitiveMessage) {
 		t.Fatal("peer error lost its code or disclosed raw text")
 	}
-	fixture.reply.Store(&testReply{err: status.Error(codes.Unavailable, firstToken)})
+	fixture.reply.Store(&testReply{err: status.Error(codes.Unavailable, sensitiveMessage)})
 	response, err = client.GetTarget(t.Context(), environmentID)
 	if response != nil || status.Code(err) != codes.Unavailable || len(fixture.requests) != 3 {
 		t.Fatalf("unavailable RPC was retried: %v", err)
@@ -186,11 +243,12 @@ func TestGetTargetHonorsCancellationAndCredentialDeadline(t *testing.T) {
 	t.Run("configured deadline reaches credential source", func(t *testing.T) {
 		fixture := newTransportFixture(t, tls.RequireAndVerifyClientCert)
 		fixture.config.Timeout = 500 * time.Millisecond
+		token := testJWT(t, testClaims(audience), "late")
 		var issued atomic.Int32
 		fixture.config.Credential = func(ctx context.Context) (string, error) {
 			issued.Add(1)
 			<-ctx.Done()
-			return firstToken, ctx.Err()
+			return token, ctx.Err()
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
@@ -217,8 +275,12 @@ func TestOpenRejectsUnboundConfiguration(t *testing.T) {
 		{"missing CA pin", func(cfg *controllertarget.Config) { cfg.RootCAs = nil }},
 		{"empty CA pin", func(cfg *controllertarget.Config) { cfg.RootCAs = x509.NewCertPool() }},
 		{"missing client certificate", func(cfg *controllertarget.Config) { cfg.ClientCertificate = tls.Certificate{} }},
+		{"missing controller id", func(cfg *controllertarget.Config) { cfg.ControllerID = "" }},
+		{"missing account id", func(cfg *controllertarget.Config) { cfg.AccountID = "" }},
+		{"missing private audience", func(cfg *controllertarget.Config) { cfg.PrivateAudience = "" }},
 		{"missing credential source", func(cfg *controllertarget.Config) { cfg.Credential = nil }},
 		{"unbounded timeout", func(cfg *controllertarget.Config) { cfg.Timeout = 0 }},
+		{"excessive timeout", func(cfg *controllertarget.Config) { cfg.Timeout = time.Minute }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			config := fixture.config
@@ -233,7 +295,7 @@ func TestOpenRejectsUnboundConfiguration(t *testing.T) {
 
 type requestRecord struct {
 	method        string
-	request       any
+	request       proto.Message
 	auth          []string
 	clientURI     string
 	otherMetadata bool
@@ -263,8 +325,9 @@ func (f *transportFixture) GetTarget(ctx context.Context, _ *ioriv1.GetTargetReq
 
 func (f *transportFixture) record(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
 	md, _ := metadata.FromIncomingContext(ctx)
+	message, _ := req.(proto.Message)
 	record := requestRecord{
-		method: info.FullMethod, request: req, auth: md.Get("authorization"),
+		method: info.FullMethod, request: message, auth: md.Get("authorization"),
 		otherMetadata: len(md.Get("idempotency-key")) != 0 || len(md.Get("x-forwarded-for")) != 0,
 	}
 	if caller, ok := peer.FromContext(ctx); ok {
@@ -284,12 +347,14 @@ func newTransportFixture(t *testing.T, auth tls.ClientAuthType) *transportFixtur
 	if err != nil {
 		t.Fatal(err)
 	}
+	token := testJWT(t, testClaims(audience), "default")
 	fixture := &transportFixture{
 		requests: make(chan requestRecord, 16),
 		config: controllertarget.Config{
 			Origin: "https://" + listener.Addr().String(), PeerURI: serverURI, RootCAs: certPool(serverCA.Leaf),
+			ControllerID: controllerID, AccountID: accountID, PrivateAudience: audience,
 			ClientCertificate: newLeaf(t, controllerCA, controllerURI, x509.ExtKeyUsageClientAuth),
-			Credential:        func(context.Context) (string, error) { return firstToken, nil },
+			Credential:        func(context.Context) (string, error) { return token, nil },
 			Timeout:           3 * time.Second,
 		},
 	}
@@ -322,6 +387,32 @@ func validTarget() *ioriv1.ControllerTarget {
 	}
 }
 
+func testClaims(aud any) map[string]any {
+	return map[string]any{
+		"sub": controllerID, "kaname_principal_id": controllerID, "kaname_principal_type": "service_account",
+		"kaname_account_id": accountID, "kaname_active_account": accountID, "aud": aud,
+	}
+}
+
+func mustMarshalString(t *testing.T, value any) string {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func testJWT(t *testing.T, claims map[string]any, signature string) string {
+	t.Helper()
+	return compactJWT(mustMarshalString(t, claims), signature)
+}
+
+func compactJWT(payload, signature string) string {
+	encode := base64.RawURLEncoding.EncodeToString
+	return encode([]byte(`{"alg":"EdDSA","typ":"at+jwt","kid":"test"}`)) + "." + encode([]byte(payload)) + "." + encode([]byte(signature))
+}
+
 func certPool(cert *x509.Certificate) *x509.CertPool {
 	pool := x509.NewCertPool()
 	pool.AddCert(cert)
@@ -350,7 +441,7 @@ func newLeaf(t *testing.T, parent tls.Certificate, rawURI string, usage x509.Ext
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{usage}, URIs: []*url.URL{uri},
 	}
 	if usage == x509.ExtKeyUsageServerAuth {
-		template.IPAddresses = []net.IP{netip.MustParseAddr("127.0.0.1").AsSlice()}
+		template.IPAddresses = []net.IP{net.IPv4(127, 0, 0, 1)}
 	}
 	return newTestCertificate(t, template, parent)
 }
