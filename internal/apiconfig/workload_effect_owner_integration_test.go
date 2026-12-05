@@ -45,7 +45,8 @@ const (
 
 func TestOpenWorkloadEffectOwnerTLS(t *testing.T) {
 	directory := protectedFixtureDir(t)
-	database := effectTestDatabase(t, directory)
+	database := effectTestDatabase(t, directory, "iori_workload_effect_startup_test", "iori_effect_startup_login",
+		"iori_workload_fence_runtime", "20261205082600_workload_fence.sql")
 	caFile, caKey := writeTLSFiles(t, directory)
 	server := effectTestCertificate(t, directory, caFile, caKey, "server", effectTestServerURI, x509.ExtKeyUsageServerAuth, 2)
 	reader := effectTestCertificate(t, directory, caFile, caKey, "reader", effectTestReaderURI, x509.ExtKeyUsageClientAuth, 3)
@@ -229,7 +230,7 @@ func TestOpenWorkloadEffectOwnerTLS(t *testing.T) {
 	}
 }
 
-func effectTestDatabase(t *testing.T, directory string) Database {
+func effectTestDatabase(t *testing.T, directory, dbname, login, runtimeRole string, migrations ...string) Database {
 	t.Helper()
 	// The standard DL01 fixture is socket-only. The owner runtime also needs
 	// a loopback TLS listener for its verify-full PostgreSQL connection.
@@ -237,7 +238,6 @@ func effectTestDatabase(t *testing.T, directory string) Database {
 	if socket == "" || caFile == "" || port == "" {
 		t.Skip("requires the isolated PostgreSQL 18 DL01 fixture with loopback TLS")
 	}
-	const dbname = "iori_workload_effect_startup_test"
 	adminDSN := fmt.Sprintf("host=%s port=%s user=iori_dl01_admin sslmode=disable", socket, port)
 	admin, err := pgx.Connect(t.Context(), adminDSN+" dbname=postgres")
 	if err != nil {
@@ -252,8 +252,8 @@ func effectTestDatabase(t *testing.T, directory string) Database {
 		t.Fatalf("isolated PostgreSQL 18 fixture with local TLS required: %v", err)
 	}
 	for _, entry := range []struct{ create, drop string }{
-		{`CREATE ROLE iori_workload_fence_runtime NOLOGIN`, `DROP ROLE iori_workload_fence_runtime`},
-		{`CREATE ROLE iori_effect_startup_login LOGIN IN ROLE iori_workload_fence_runtime`, `DROP ROLE iori_effect_startup_login`},
+		{`CREATE ROLE ` + runtimeRole + ` NOLOGIN`, `DROP ROLE ` + runtimeRole},
+		{`CREATE ROLE ` + login + ` LOGIN IN ROLE ` + runtimeRole, `DROP ROLE ` + login},
 		{`CREATE DATABASE ` + dbname, `DROP DATABASE ` + dbname},
 	} {
 		if _, err := admin.Exec(t.Context(), entry.create); err != nil {
@@ -270,16 +270,19 @@ func effectTestDatabase(t *testing.T, directory string) Database {
 		t.Fatal(err)
 	}
 	defer setup.Close(t.Context())
-	migration, err := os.ReadFile("../../deploy/postgresql/20261205082600_workload_fence.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, sql := range []string{string(migration), `GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_workload_fence_runtime`} {
-		if _, err := setup.Exec(t.Context(), sql, pgx.QueryExecModeSimpleProtocol); err != nil {
+	for _, name := range migrations {
+		migration, err := os.ReadFile("../../deploy/postgresql/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := setup.Exec(t.Context(), string(migration), pgx.QueryExecModeSimpleProtocol); err != nil {
 			t.Fatal(err)
 		}
 	}
-	dsn := fmt.Sprintf("host=127.0.0.1 port=%s dbname=%s user=iori_effect_startup_login sslmode=verify-full", port, dbname)
+	if _, err := setup.Exec(t.Context(), `GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO `+runtimeRole); err != nil {
+		t.Fatal(err)
+	}
+	dsn := fmt.Sprintf("host=127.0.0.1 port=%s dbname=%s user=%s sslmode=verify-full", port, dbname, login)
 	return Database{DSNFile: writeFile(t, directory, "postgres-dsn", []byte(dsn), 0400), CAFile: caFile}
 }
 

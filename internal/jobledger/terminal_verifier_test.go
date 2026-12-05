@@ -97,6 +97,61 @@ func TestNativeJobFailureUsesItsTerminalConditionTime(t *testing.T) {
 	}
 }
 
+func TestPostgresJobTerminalOwnerHandoffAndReplay(t *testing.T) {
+	config, _ := postgresJobLedgerFixture(t)
+	wal := new(postgresJobLedgerWAL)
+	first := openPostgresJobLedger(t, config, wal)
+	second := openPostgresJobLedger(t, config, wal)
+	gate, testTicket := postgresJobTestTicket("terminal-handoff")
+	backend := new(fixtureBackend)
+	old, err := NewOwner(gate.Scope, first, backend, fixtureAuthority{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	openPostgresJobGate(t, first, gate)
+	started, err := old.Start(ctx, Gate{Scope: gate.Scope, Pair: gate.Pair, ControllerID: gate.ControllerID, Open: true}, testTicket.Key, testTicket.DefinitionDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence := newTerminalFixture(&fixtureJournal{entry: &started}, started)
+	successor, err := NewOwner(gate.Scope, second, backend, fixtureAuthority{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	successor, err = successor.WithTerminal(evidence, evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := nextPostgresJobGate(gate)
+	if _, err := successor.Close(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := successor.MeasureClosed(ctx, next); !errors.Is(err, ErrDenied) {
+		t.Fatalf("unverified workload did not hold handoff: %v", err)
+	}
+	record, err := successor.Settle(ctx, next, testTicket.Key)
+	if err != nil || record.Ticket != started.Ticket || record.JobUID != started.Object.UID {
+		t.Fatalf("closed successor did not record its predecessor: %+v, %v", record, err)
+	}
+	if _, err := successor.MeasureClosed(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	open, err := successor.Open(ctx, next, BarrierSubmission{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayed, err := successor.Start(ctx, open, testTicket.Key, testTicket.DefinitionDigest)
+	if err != nil || replayed.Ticket != started.Ticket || backend.starts.Load() != 1 {
+		t.Fatalf("rollback repeated a native run: %+v, %v; starts %d", replayed, err, backend.starts.Load())
+	}
+	read, err := successor.Settle(ctx, open, testTicket.Key)
+	if err != nil || read.Ticket != record.Ticket || !read.Outcome.equal(record.Outcome) || evidence.proofs != 1 {
+		t.Fatalf("previous outcome changed on rollback: %+v, %v", read, err)
+	}
+}
+
 type terminalFixture struct {
 	*fixtureJournal
 	observation           kubeobserve.JobObservation

@@ -42,7 +42,7 @@ func TestJobReadbackReturnsOriginalExecutionThroughCurrentOpenGate(t *testing.T)
 	forged := item
 	forged.ID, forged.ExecutionEvidenceRef = "forged", "wrong-proof"
 	request := statusevidence.ReadRequest{Scope: report, ProtectedTargets: []store.FenceTarget{target}, Items: []statusevidence.ReadItem{item, forged}}
-	first, err := client.Read(t.Context(), request)
+	first, err := client.ReadStatusEvidence(t.Context(), request)
 	if err != nil || len(first.Items) != 2 {
 		t.Fatalf("job readback = %+v, %v", first, err)
 	}
@@ -54,7 +54,7 @@ func TestJobReadbackReturnsOriginalExecutionThroughCurrentOpenGate(t *testing.T)
 		first.Items[1].Result != statusevidence.MissingOrMismatch || first.Items[1].Job != nil {
 		t.Fatalf("job readback = %+v, job = %+v, forged = %+v", read, job, first.Items[1])
 	}
-	repeat, err := client.Read(t.Context(), request)
+	repeat, err := client.ReadStatusEvidence(t.Context(), request)
 	if err != nil || repeat.Items[0].SnapshotID != read.SnapshotID || !repeat.Items[0].MeasuredAt.Equal(read.MeasuredAt) {
 		t.Fatalf("immutable execution changed: %+v, %v", repeat, err)
 	}
