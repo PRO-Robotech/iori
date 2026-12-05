@@ -32,6 +32,11 @@ LAUNCH_INIT = "iori-launch-init"
 LAUNCH_ADMISSION = "iori-launch-admission"
 WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
 WORKLOAD_EFFECT_OWNER = "iori-workload-effect-owner"
+JOB_EFFECT_OWNER = "iori-job-effect-owner"
+JOB_CONTRACTS = {
+    "jobLedger": ("contracts/job-ledger.sql", "20261205130000_job_ledger.sql"),
+    "jobOutcomes": ("contracts/job-outcomes.sql", "20261205140000_job_outcomes.sql"),
+}
 WORKLOAD_CONTRACT = "contracts/workload-readback.sql"
 WORKLOAD_PLANS_CONTRACT = "contracts/workload-plans.sql"
 WORKLOAD_FENCE_CONTRACT = "contracts/workload-fence.sql"
@@ -43,6 +48,7 @@ V8_COMPONENTS = (*V7_COMPONENTS, LAUNCH_INIT)
 V9_COMPONENTS = (*V8_COMPONENTS, LAUNCH_ADMISSION)
 V10_COMPONENTS = (*V9_COMPONENTS, WORKLOAD_PLAN_OWNER)
 V11_COMPONENTS = (*V10_COMPONENTS, WORKLOAD_EFFECT_OWNER)
+V12_COMPONENTS = (*V11_COMPONENTS, JOB_EFFECT_OWNER)
 
 
 class ReleaseComponentsTest(unittest.TestCase):
@@ -57,7 +63,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         (self.bundle / "evidence").mkdir(parents=True)
         (self.bundle / "contracts").mkdir()
         (self.bundle / "contracts/iori.pb").write_bytes(b"fixture descriptor\n")
-        for name in (*V7_COMPONENTS, LAUNCH_ADMISSION, WORKLOAD_PLAN_OWNER, WORKLOAD_EFFECT_OWNER):
+        for name in (*V7_COMPONENTS, LAUNCH_ADMISSION, WORKLOAD_PLAN_OWNER, WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER):
             (binaries / name).write_text(f"fixture executable for {name}\n", encoding="ascii")
             (self.bundle / "evidence" / f"{name}.go-version-m.txt").write_text("fixture build info\n", encoding="ascii")
         result = self.run_script("build-release-oci.py", SCRIPTS.parent, binaries, self.bundle,
@@ -101,7 +107,17 @@ class ReleaseComponentsTest(unittest.TestCase):
             contract = self.metadata["contracts"].pop(name)
             (self.bundle / contract["path"]).unlink()
 
+    def downgrade_to_v11(self):
+        self.remove_component(JOB_EFFECT_OWNER)
+        for key, (path, _) in JOB_CONTRACTS.items():
+            del self.metadata["contracts"][key]
+            (self.bundle / path).unlink()
+        self.metadata["version"] = 11
+        self.update_bundle()
+
     def downgrade_to_v10(self):
+        if JOB_EFFECT_OWNER in self.metadata["components"]:
+            self.downgrade_to_v11()
         self.remove_component(WORKLOAD_EFFECT_OWNER)
         del self.metadata["contracts"]["workloadFence"]
         (self.bundle / WORKLOAD_FENCE_CONTRACT).unlink()
@@ -191,7 +207,30 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"{owner} {component['digest']}", result.stdout)
 
+    def test_v12_contains_verified_job_effect_owner_image_and_both_database_contracts(self):
+        self.assertEqual(self.metadata["version"], 12)
+        self.assertEqual(set(self.metadata["components"]), set(V12_COMPONENTS))
+        for key, (contract, source) in JOB_CONTRACTS.items():
+            with self.subTest(contract=contract):
+                self.assert_verified_image_and_database_contract(JOB_EFFECT_OWNER, contract, source, key)
+
+    def test_v12_requires_job_effect_owner_and_v11_rejects_it(self):
+        self.metadata["version"] = 11
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+        self.downgrade_to_v11()
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{JOB_EFFECT_OWNER} is absent from component release metadata version 11",
+                      self.render("job-effect-owner").stderr)
+        self.metadata["version"] = 12
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+
     def test_v11_contains_verified_workload_effect_owner_image_and_database_contract(self):
+        self.downgrade_to_v11()
         self.assertEqual(self.metadata["version"], 11)
         self.assertEqual(set(self.metadata["components"]), set(V11_COMPONENTS))
         self.assert_verified_image_and_database_contract(WORKLOAD_EFFECT_OWNER, WORKLOAD_FENCE_CONTRACT,
@@ -204,6 +243,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                                                          "20261205075400_workload_plans.sql", "workloadPlans")
 
     def test_v11_requires_workload_effect_owner_and_v10_rejects_it(self):
+        self.downgrade_to_v11()
         self.metadata["version"] = 10
         self.update_bundle()
         self.assertIn("unexpected release components", self.verify().stderr)
@@ -244,7 +284,20 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
         self.assertIn("unexpected release contract inventory", self.verify().stderr)
 
+    def test_v12_requires_and_verifies_job_ledger_contract(self):
+        self.assert_requires_and_verifies_contract(JOB_CONTRACTS["jobLedger"][0], "jobLedger")
+
+    def test_v12_requires_and_verifies_job_outcomes_contract(self):
+        self.assert_requires_and_verifies_contract(JOB_CONTRACTS["jobOutcomes"][0], "jobOutcomes")
+
+    def test_v11_rejects_v12_job_contracts(self):
+        self.remove_component(JOB_EFFECT_OWNER)
+        self.metadata["version"] = 11
+        self.update_bundle()
+        self.assertIn("unexpected release contract inventory", self.verify().stderr)
+
     def test_v11_requires_and_verifies_workload_fence_contract(self):
+        self.downgrade_to_v11()
         self.assert_requires_and_verifies_contract(WORKLOAD_FENCE_CONTRACT, "workloadFence")
 
     def test_v10_requires_and_verifies_workload_plans_contract(self):
@@ -252,6 +305,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_requires_and_verifies_contract(WORKLOAD_PLANS_CONTRACT, "workloadPlans")
 
     def test_v10_rejects_v11_workload_fence_contract(self):
+        self.downgrade_to_v11()
         self.remove_component(WORKLOAD_EFFECT_OWNER)
         self.metadata["version"] = 10
         self.update_bundle()
@@ -324,7 +378,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_rejects_changed_runtime_after_rehashing_oci_graph(WORKLOAD_PLAN_OWNER)
 
     def test_v11_rejects_changed_workload_effect_owner_runtime_after_rehashing_oci_graph(self):
+        self.downgrade_to_v11()
         self.assert_rejects_changed_runtime_after_rehashing_oci_graph(WORKLOAD_EFFECT_OWNER)
+
+    def test_v12_rejects_changed_job_effect_owner_runtime_after_rehashing_oci_graph(self):
+        self.assert_rejects_changed_runtime_after_rehashing_oci_graph(JOB_EFFECT_OWNER)
 
     def test_v8_contains_distinct_launcher_image_with_native_executable(self):
         self.downgrade_to_v8()
@@ -556,7 +614,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (12, "11", 11.0, True):
+        for version in (13, "12", 12.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -805,6 +863,45 @@ class ReleaseComponentsTest(unittest.TestCase):
         }}])
         self.assertEqual(self.render("workload-effect-owner", "--name", "a" * 53).returncode, 2)
 
+    def test_job_effect_owner_renders_private_services_and_optional_webhook(self):
+        pod = self.assert_workload_services("job-effect-owner", JOB_EFFECT_OWNER, other_port="controller")
+        self.assertNotIn("serviceAccountName", pod)
+        self.assertEqual(pod["volumes"], [{"name": "material", "projected": {
+            "defaultMode": 0o440, "sources": [{"secret": {"name": f"{JOB_EFFECT_OWNER}-material"}}],
+        }}])
+        result = self.render("job-effect-owner", "--with-webhook", "--name", "job-arbiter")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deployment, reader, controller, webhook = json.loads(result.stdout)["items"]
+        self.assertEqual([item["metadata"]["name"] for item in (deployment, reader, controller, webhook)],
+                         ["job-arbiter", "job-arbiter", "job-arbiter-controller", "job-arbiter-webhook"])
+        self.assertEqual(webhook["spec"]["type"], "ClusterIP")
+        self.assertEqual(webhook["spec"]["selector"], deployment["spec"]["selector"]["matchLabels"])
+        self.assertEqual(webhook["spec"]["ports"], [{"name": "webhook", "port": 443, "targetPort": "webhook", "protocol": "TCP"}])
+        container, = deployment["spec"]["template"]["spec"]["containers"]
+        self.assertEqual(container["ports"][-1], {"name": "webhook", "containerPort": 10443, "protocol": "TCP"})
+        for service_type in ("LoadBalancer", "NodePort"):
+            self.assertEqual(self.render("job-effect-owner", "--service-type", service_type).returncode, 2)
+
+    def test_job_effect_owner_projects_writer_token_only_for_explicit_account_and_audience(self):
+        service_account = ("--service-account", "job-writer")
+        audience = ("--kubernetes-token-audience", "https://kubernetes.default.svc")
+        for incomplete in (service_account, audience):
+            with self.subTest(incomplete=incomplete):
+                result = self.render("job-effect-owner", *incomplete)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("must be set together", result.stderr)
+        result = self.render("job-effect-owner", *service_account, *audience, "--name", "a" * 52)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deployment, _, controller = json.loads(result.stdout)["items"]
+        self.assertEqual(controller["metadata"]["name"], "a" * 52 + "-controller")
+        pod = deployment["spec"]["template"]["spec"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertEqual(pod["serviceAccountName"], service_account[1])
+        self.assertEqual(pod["volumes"][0]["projected"]["sources"][1], {"serviceAccountToken": {
+            "audience": audience[1], "expirationSeconds": 600, "path": "kubernetes-token",
+        }})
+        self.assertEqual(self.render("job-effect-owner", "--name", "a" * 53).returncode, 2)
+
     def test_workload_service_names_have_space_for_publisher_service(self):
         for operation in ("workload-readback", "workload-plan-owner"):
             with self.subTest(operation=operation):
@@ -860,7 +957,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component(V10_COMPONENTS)
 
     def test_v11_signed_evidence_requires_workload_effect_owner_sbom_and_provenance(self):
+        self.downgrade_to_v11()
         self.assert_signed_evidence_requires_component(V11_COMPONENTS)
+
+    def test_v12_signed_evidence_requires_job_effect_owner_sbom_and_provenance(self):
+        self.assert_signed_evidence_requires_component(V12_COMPONENTS)
 
     def assert_provenance_binds_image_name_and_manifest_digest(self, component, other_name, other_digest):
         verify_statement = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["verify_statement"]
@@ -905,9 +1006,16 @@ class ReleaseComponentsTest(unittest.TestCase):
         )
 
     def test_v11_provenance_binds_workload_effect_owner_image_name_and_manifest_digest(self):
+        self.downgrade_to_v11()
         plan_owner = self.metadata["components"][WORKLOAD_PLAN_OWNER]
         self.assert_provenance_binds_image_name_and_manifest_digest(
             WORKLOAD_EFFECT_OWNER, WORKLOAD_PLAN_OWNER, plan_owner["digest"].removeprefix("sha256:"),
+        )
+
+    def test_v12_provenance_binds_job_effect_owner_image_name_and_manifest_digest(self):
+        previous_owner = self.metadata["components"][WORKLOAD_EFFECT_OWNER]
+        self.assert_provenance_binds_image_name_and_manifest_digest(
+            JOB_EFFECT_OWNER, WORKLOAD_EFFECT_OWNER, previous_owner["digest"].removeprefix("sha256:"),
         )
 
     def assert_sbom_build_scans_every_component(self, components):
@@ -952,7 +1060,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_build_scans_every_component(V10_COMPONENTS)
 
     def test_v11_sbom_build_scans_every_component(self):
+        self.downgrade_to_v11()
         self.assert_sbom_build_scans_every_component(V11_COMPONENTS)
+
+    def test_v12_sbom_build_scans_every_component(self):
+        self.assert_sbom_build_scans_every_component(V12_COMPONENTS)
 
     def assert_sbom_reconciles_go_target_under_image_subject(self, component, command):
         generate = runpy.run_path(str(SCRIPTS / "build-release-sbom.py"))["generate"]
@@ -995,7 +1107,12 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_reconciles_go_target_under_image_subject(WORKLOAD_PLAN_OWNER, WORKLOAD_PLAN_OWNER)
 
     def test_v11_sbom_reconciles_workload_effect_owner_target_under_image_subject(self):
+        self.downgrade_to_v11()
         self.assert_sbom_reconciles_go_target_under_image_subject(WORKLOAD_EFFECT_OWNER, WORKLOAD_EFFECT_OWNER)
+
+
+    def test_v12_sbom_reconciles_job_effect_owner_target_under_image_subject(self):
+        self.assert_sbom_reconciles_go_target_under_image_subject(JOB_EFFECT_OWNER, JOB_EFFECT_OWNER)
 
 
 if __name__ == "__main__":

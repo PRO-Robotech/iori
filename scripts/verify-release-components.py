@@ -23,11 +23,13 @@ LAUNCH_INIT = "iori-launch-init"
 LAUNCH_ADMISSION = "iori-launch-admission"
 WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
 WORKLOAD_EFFECT_OWNER = "iori-workload-effect-owner"
+JOB_EFFECT_OWNER = "iori-job-effect-owner"
 V5_IMAGES = (
     "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
 )
 V9_IMAGES = (*V5_IMAGES, LAUNCH_INIT, LAUNCH_ADMISSION)
 V10_IMAGES = (*V9_IMAGES, WORKLOAD_PLAN_OWNER)
+V11_IMAGES = (*V10_IMAGES, WORKLOAD_EFFECT_OWNER)
 IMAGES = {
     1: ("iori-portal", "iori-migrate"),
     2: ("iori-portal", "iori-migrate", "iori-registry-owner"),
@@ -39,12 +41,13 @@ IMAGES = {
     8: (*V5_IMAGES, LAUNCH_INIT),
     9: V9_IMAGES,
     10: V10_IMAGES,
-    11: (*V10_IMAGES, WORKLOAD_EFFECT_OWNER),
+    11: V11_IMAGES,
+    12: (*V11_IMAGES, JOB_EFFECT_OWNER),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 NATIVE_COMPONENTS = {
     6: ("iori", "iori-admin"), 7: V7_NATIVE_COMPONENTS, 8: V7_NATIVE_COMPONENTS, 9: V7_NATIVE_COMPONENTS,
-    10: V7_NATIVE_COMPONENTS, 11: V7_NATIVE_COMPONENTS,
+    10: V7_NATIVE_COMPONENTS, 11: V7_NATIVE_COMPONENTS, 12: V7_NATIVE_COMPONENTS,
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -54,6 +57,7 @@ API_CONTRACTS = {"protobuf": "contracts/iori.pb", "openapi": "contracts/openapi-
 WORKLOAD_CONTRACT = "contracts/workload-readback.sql"
 WORKLOAD_PLANS_CONTRACT = "contracts/workload-plans.sql"
 WORKLOAD_FENCE_CONTRACT = "contracts/workload-fence.sql"
+JOB_CONTRACTS = {"jobLedger": "contracts/job-ledger.sql", "jobOutcomes": "contracts/job-outcomes.sql"}
 MIGRATION = r"([0-9]{14})_[a-z0-9_]+\.sql"
 
 
@@ -102,7 +106,7 @@ def verify_checksums(root):
 
 
 def verify_image(root, name, component, revision, checksums):
-    strict_image = name in (LAUNCH_INIT, LAUNCH_ADMISSION, WORKLOAD_PLAN_OWNER, WORKLOAD_EFFECT_OWNER)
+    strict_image = name in (LAUNCH_INIT, LAUNCH_ADMISSION, WORKLOAD_PLAN_OWNER, WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER)
     if strict_image:
         require(isinstance(component, dict) and set(component) == {"path", "digest", "buildInfo"} and
                 isinstance(component["buildInfo"], dict) and set(component["buildInfo"]) == {"path", "sha256"},
@@ -186,6 +190,8 @@ def verify_contracts(contracts, checksums, version):
             expected["workloadPlans"] = WORKLOAD_PLANS_CONTRACT
         if version >= 11:
             expected["workloadFence"] = WORKLOAD_FENCE_CONTRACT
+        if version >= 12:
+            expected.update(JOB_CONTRACTS)
         actual = {name for name in checksums if name.startswith("contracts/")}
         require(isinstance(contracts, dict) and set(contracts) == set(expected) and actual == set(expected.values()),
                 "unexpected release contract inventory")
@@ -197,7 +203,8 @@ def verify_contracts(contracts, checksums, version):
 
     require("workloadReadback" not in contracts and WORKLOAD_CONTRACT not in checksums
             and "workloadPlans" not in contracts and WORKLOAD_PLANS_CONTRACT not in checksums
-            and "workloadFence" not in contracts and WORKLOAD_FENCE_CONTRACT not in checksums,
+            and "workloadFence" not in contracts and WORKLOAD_FENCE_CONTRACT not in checksums
+            and not (contracts.keys() & JOB_CONTRACTS.keys() or checksums.keys() & JOB_CONTRACTS.values()),
             "unexpected release contract inventory")
     for key, path in API_CONTRACTS.items():
         verify_evidence(contracts[key], path, checksums)

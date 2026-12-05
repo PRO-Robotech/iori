@@ -23,7 +23,7 @@ NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 LAUNCH_INIT = "iori-launch-init"
 IMAGE_COMPONENTS = (
     "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
-    "iori-launch-admission", "iori-workload-plan-owner", "iori-workload-effect-owner",
+    "iori-launch-admission", "iori-workload-plan-owner", "iori-workload-effect-owner", "iori-job-effect-owner",
 )
 
 
@@ -173,7 +173,7 @@ def main():
     if not protobuf.is_file() or protobuf.stat().st_size == 0:
         raise ValueError("Expected the generated Iori protobuf descriptor")
     write_json(bundle / "release.json", {
-        "version": 11,
+        "version": 12,
         "artifact": "iori-release-components",
         "sourceRevision": revision,
         "goVersion": go_version,
@@ -196,6 +196,12 @@ def main():
             ),
             "workloadFence": copy_evidence(
                 source, bundle, "deploy/postgresql/20261205082600_workload_fence.sql", "contracts/workload-fence.sql",
+            ),
+            "jobLedger": copy_evidence(
+                source, bundle, "deploy/postgresql/20261205130000_job_ledger.sql", "contracts/job-ledger.sql",
+            ),
+            "jobOutcomes": copy_evidence(
+                source, bundle, "deploy/postgresql/20261205140000_job_outcomes.sql", "contracts/job-outcomes.sql",
             ),
         },
         "dependencies": {
