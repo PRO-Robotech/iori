@@ -28,23 +28,24 @@ import (
 )
 
 type nativeWorkloadSamplerConfig struct {
-	Version          int                      `json:"version"`
-	InstallationID   string                   `json:"installationId"`
-	WorkloadOwnerID  string                   `json:"workloadOwnerId"`
-	SlotTargetID     string                   `json:"slotTargetId"`
-	EvidenceTargetID string                   `json:"evidenceTargetId"`
-	Timeout          Duration                 `json:"timeout"`
-	Slot             effectSlot               `json:"slot"`
-	Render           effectRendering          `json:"render"`
-	Kubernetes       samplerKubernetes        `json:"kubernetes"`
-	Registry         registryOwnerUpstream    `json:"registry"`
-	Controller       effectController         `json:"controller"`
-	PlanOwner        ReadOwner                `json:"planOwner"`
-	ProfileAuthority workloadProfileAuthority `json:"profileAuthority"`
-	Publisher        ReadOwner                `json:"publisher"`
-	Runtime          nativeWorkloadRuntime    `json:"runtime"`
-	Audit            nativeWorkloadAudit      `json:"audit"`
-	ManagedRoute     *nativeWorkloadRoute     `json:"managedRoute,omitempty"`
+	Version             int                      `json:"version"`
+	InstallationID      string                   `json:"installationId"`
+	WorkloadOwnerID     string                   `json:"workloadOwnerId"`
+	SlotTargetID        string                   `json:"slotTargetId"`
+	EvidenceTargetID    string                   `json:"evidenceTargetId"`
+	Timeout             Duration                 `json:"timeout"`
+	Slot                effectSlot               `json:"slot"`
+	Render              effectRendering          `json:"render"`
+	Kubernetes          samplerKubernetes        `json:"kubernetes"`
+	PodResourceVersions string                   `json:"podResourceVersions,omitempty"`
+	Registry            registryOwnerUpstream    `json:"registry"`
+	Controller          effectController         `json:"controller"`
+	PlanOwner           ReadOwner                `json:"planOwner"`
+	ProfileAuthority    workloadProfileAuthority `json:"profileAuthority"`
+	Publisher           ReadOwner                `json:"publisher"`
+	Runtime             nativeWorkloadRuntime    `json:"runtime"`
+	Audit               nativeWorkloadAudit      `json:"audit"`
+	ManagedRoute        *nativeWorkloadRoute     `json:"managedRoute,omitempty"`
 }
 
 type nativeWorkloadRuntime struct {
@@ -72,6 +73,8 @@ type nativeWorkloadRoute struct {
 type nativeWorkloadTransports struct {
 	controller, plan, profile, birth, publisher ownerhttp.Config
 }
+
+const nativeEtcdMonotonicPodVersions = "native-etcd-monotonic"
 
 var nativeExecutableHash = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
@@ -171,6 +174,7 @@ func OpenNativeWorkloadSampler(path string) (sampler *workloadobservation.Snapsh
 		Key: key, ComponentID: slot.ComponentID, EvidenceTarget: cfg.EvidenceTargetID, Renderer: renderer,
 		Authority:  workloadobservation.VerifiedLaunchAuthority{Targets: controller, Plans: plans, Profiles: profiles},
 		Kubernetes: list, Pods: pods, Audit: audit, AuditWebhook: cfg.Audit.WebhookName, PodCreator: cfg.Audit.PodCreator,
+		ProvePodCollectionContinuity: cfg.PodResourceVersions == nativeEtcdMonotonicPodVersions,
 		Nodes: map[string]workloadobservation.NodeLaunch{cfg.Runtime.NodeName: {
 			Reader: node, LauncherSHA256: cfg.Runtime.LauncherSHA256, Applications: cfg.Runtime.Applications,
 		}},
@@ -180,6 +184,9 @@ func OpenNativeWorkloadSampler(path string) (sampler *workloadobservation.Snapsh
 func (cfg nativeWorkloadSamplerConfig) validate(budget time.Duration) error {
 	if cfg.Version != 1 || budget <= 0 || budget > 3*time.Second {
 		return errors.New("native workload sampler requires version 1 and a timeout up to 3s")
+	}
+	if cfg.PodResourceVersions != "" && cfg.PodResourceVersions != nativeEtcdMonotonicPodVersions {
+		return errors.New("native workload sampler podResourceVersions must be empty or native-etcd-monotonic")
 	}
 	if !jwsv1.ValidID(cfg.EvidenceTargetID) || !jwsv1.ValidEnvironmentID(cfg.Slot.EnvironmentID) ||
 		!validMaterialPath(cfg.Controller.BearerFile) || !validMaterialPath(cfg.Kubernetes.TokenFile) ||

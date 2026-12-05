@@ -78,7 +78,22 @@ func TestOpenNativeWorkloadSampler(t *testing.T) {
 		!sampler.Pods.SameCollection(sampler.Kubernetes) || !sampler.Kubernetes.Matches(slot.AccountID, slot.SelectorLabels) {
 		t.Fatal("native sampler is missing the exact node, slot, or evidence pins")
 	}
+	if sampler.ProvePodCollectionContinuity {
+		t.Fatal("native sampler enabled Pod continuity without an explicit installation opt-in")
+	}
 	closeSampler()
+
+	t.Run("native etcd continuity opt-in", func(t *testing.T) {
+		changed := maps.Clone(config)
+		changed["podResourceVersions"] = "native-etcd-monotonic"
+		sampler, _, release, err := OpenNativeWorkloadSampler(writeConfig(t, changed))
+		if release != nil {
+			defer release()
+		}
+		if err != nil || sampler == nil || !sampler.ProvePodCollectionContinuity {
+			t.Fatalf("open native sampler with installed etcd Pod continuity: %v", err)
+		}
+	})
 
 	withoutPeer := runtime
 	withoutPeer.PeerUID = nil
@@ -99,6 +114,7 @@ func TestOpenNativeWorkloadSampler(t *testing.T) {
 		{"reject unknown field", "nodeReport", "not installed"},
 		{"reject version", "version", 2},
 		{"reject timeout", "timeout", "4s"},
+		{"reject unknown Pod resourceVersion mode", "podResourceVersions", "native-etcd"},
 		{"reject null runtime peer UID", "runtime", withoutPeer},
 		{"reject group-readable runtime scope", "runtime", unprotectedScope},
 		{"reject incomplete managed route", "managedRoute", nativeWorkloadRoute{RouteID: "route-a"}},

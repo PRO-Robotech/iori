@@ -59,12 +59,17 @@ type SnapshotSampler struct {
 	Audit                       PodCreateAudit
 	AuditWebhook, PodCreator    string
 	Nodes                       map[string]NodeLaunch
+	// ProvePodCollectionContinuity enables a bounded exact-start Pod WATCH
+	// when LIST versions differ. Enable only for one monotonic native API.
+	ProvePodCollectionContinuity bool
 }
 
 // SnapshotWindow represents the first complete read of the admitted workload
 // and every current app attempt. The second read must follow the chosen point.
 type SnapshotWindow struct {
 	owner                *SnapshotSampler
+	kubernetes           *kubeobserve.Reader
+	watchContinuity      bool
 	first                snapshotRead
 	notBefore, expiresAt time.Time
 }
@@ -75,7 +80,7 @@ func (w SnapshotWindow) ExpiresAt() time.Time { return w.expiresAt }
 type snapshotRead struct {
 	selection               effectreadback.WorkloadSelection
 	clusterID, namespaceUID string
-	resourceVersion         string
+	resourceVersion         kubeobserve.ResourceVersion
 	instances               []effectreadback.NativeWorkloadInstance
 }
 
@@ -88,21 +93,23 @@ func (s *SnapshotSampler) Begin(ctx context.Context) (SnapshotWindow, error) {
 	// ReportStatus represents times at millisecond precision.
 	notBefore := now.Truncate(time.Millisecond).Add(time.Millisecond)
 	expiresAt := now.Add(snapshotWindowLifetime)
-	return SnapshotWindow{owner: s, first: first, notBefore: notBefore, expiresAt: expiresAt}, nil
+	return SnapshotWindow{owner: s, kubernetes: s.Kubernetes, watchContinuity: s.ProvePodCollectionContinuity,
+		first: first, notBefore: notBefore, expiresAt: expiresAt}, nil
 }
 
 // Finish rejects points without a complete native observation on both sides.
 // The exact snapshot it returns can be retried with the ordinary publisher.
 func (s *SnapshotSampler) Finish(ctx context.Context, window SnapshotWindow, at time.Time) (effectreadback.WorkloadSnapshot, error) {
 	now := time.Now()
-	if window.owner != s || at.Before(window.notBefore) || at.After(now) ||
+	if s == nil || window.owner != s || window.kubernetes != s.Kubernetes || window.watchContinuity != s.ProvePodCollectionContinuity ||
+		at.Before(window.notBefore) || at.After(now) ||
 		at.Nanosecond()%int(time.Millisecond) != 0 || !now.Before(window.expiresAt) {
 		return effectreadback.WorkloadSnapshot{}, ErrLaunchUnavailable
 	}
 	ctx, cancel := context.WithDeadline(ctx, window.expiresAt)
 	defer cancel()
 	last, err := s.read(ctx)
-	if err != nil || ctx.Err() != nil || !window.first.sameWorkload(last) {
+	if err != nil || !s.confirmsContinuity(ctx, window.first, last) || ctx.Err() != nil {
 		return effectreadback.WorkloadSnapshot{}, ErrLaunchUnavailable
 	}
 	id, err := uuid.NewRandom()
@@ -111,15 +118,22 @@ func (s *SnapshotSampler) Finish(ctx context.Context, window SnapshotWindow, at 
 	}
 	return effectreadback.NewNativeWorkloadSnapshot(effectreadback.NativeWorkloadSnapshotInput{
 		WorkloadSelection: last.selection, SnapshotID: id.String(), ClusterID: last.clusterID, NamespaceUID: last.namespaceUID,
-		ResourceVersion: last.resourceVersion, MeasuredAt: time.Now().UTC(), ValidFrom: at.UTC(), ValidThrough: at.UTC(), Instances: last.instances,
+		ResourceVersion: string(last.resourceVersion), MeasuredAt: time.Now().UTC(), ValidFrom: at.UTC(), ValidThrough: at.UTC(), Instances: last.instances,
 	})
+}
+
+func (s *SnapshotSampler) confirmsContinuity(ctx context.Context, first, last snapshotRead) bool {
+	if !first.sameWorkload(last) || first.resourceVersion == "" || last.resourceVersion == "" {
+		return false
+	}
+	// Matching instances alone cannot rule out a Pod entering and leaving the
+	// collection between the two reads. Prove the gap only on a pinned API.
+	return first.resourceVersion == last.resourceVersion ||
+		s.ProvePodCollectionContinuity && s.Kubernetes.ProvePodCollectionUnchanged(ctx, first.resourceVersion, last.resourceVersion) == nil
 }
 
 func (a snapshotRead) sameWorkload(b snapshotRead) bool {
 	return a.clusterID == b.clusterID && a.namespaceUID == b.namespaceUID &&
-		// The two LISTs must name the same collection revision. Equal item
-		// versions alone cannot rule out an extra Pod between the LISTs.
-		a.resourceVersion == b.resourceVersion &&
 		reflect.DeepEqual(a.selection, b.selection) && reflect.DeepEqual(a.instances, b.instances)
 }
 
@@ -170,7 +184,7 @@ func (s *SnapshotSampler) read(ctx context.Context) (snapshotRead, error) {
 	if group.Wait() != nil || ctx.Err() != nil {
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
-	return snapshotRead{clusterID: plan.ClusterID, namespaceUID: plan.NamespaceUID, resourceVersion: string(list.ResourceVersion), instances: instances,
+	return snapshotRead{clusterID: plan.ClusterID, namespaceUID: plan.NamespaceUID, resourceVersion: list.ResourceVersion, instances: instances,
 		selection: effectreadback.WorkloadSelection{InstallationID: s.Key.InstallationID, Scope: plan.Scope, TargetID: s.EvidenceTarget,
 			ComponentID: s.ComponentID, InstanceIDs: ids}}, nil
 }

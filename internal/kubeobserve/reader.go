@@ -267,13 +267,10 @@ func readKubernetesJSON(ctx context.Context, client *http.Client, endpoint url.U
 }
 
 func readKubernetesJSONResponse(ctx context.Context, client *http.Client, endpoint url.URL, credential string, maxBytes int, readNotFound bool) ([]byte, int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	req, err := kubernetesJSONRequest(ctx, endpoint, credential)
 	if err != nil {
-		return nil, 0, ErrInvalidConfig
+		return nil, 0, err
 	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Authorization", "Bearer "+credential)
-	req.Header.Set("Cache-Control", "no-cache, no-store")
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, unavailable(ctx)
@@ -282,10 +279,7 @@ func readKubernetesJSONResponse(ctx context.Context, client *http.Client, endpoi
 	if resp.StatusCode != http.StatusOK && !(readNotFound && resp.StatusCode == http.StatusNotFound) {
 		return nil, resp.StatusCode, ErrUnavailable
 	}
-	mediaType, parameters, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	charset, hasCharset := parameters["charset"]
-	if err != nil || mediaType != "application/json" || (hasCharset && !strings.EqualFold(charset, "utf-8")) ||
-		len(resp.Header.Values("Content-Type")) != 1 || len(resp.Header.Values("Content-Encoding")) != 0 {
+	if !kubernetesJSONContent(resp) {
 		return nil, resp.StatusCode, ErrInvalidResponse
 	}
 	if resp.ContentLength > int64(maxBytes) {
@@ -299,6 +293,24 @@ func readKubernetesJSONResponse(ctx context.Context, client *http.Client, endpoi
 		return nil, resp.StatusCode, ErrLimit
 	}
 	return raw, resp.StatusCode, nil
+}
+
+func kubernetesJSONRequest(ctx context.Context, endpoint url.URL, credential string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return nil, ErrInvalidConfig
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+credential)
+	req.Header.Set("Cache-Control", "no-cache, no-store")
+	return req, nil
+}
+
+func kubernetesJSONContent(resp *http.Response) bool {
+	mediaType, parameters, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	charset, hasCharset := parameters["charset"]
+	return err == nil && mediaType == "application/json" && (!hasCharset || strings.EqualFold(charset, "utf-8")) &&
+		len(resp.Header.Values("Content-Type")) == 1 && len(resp.Header.Values("Content-Encoding")) == 0
 }
 
 func unavailable(ctx context.Context) error {
