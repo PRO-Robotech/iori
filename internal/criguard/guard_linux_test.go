@@ -263,10 +263,10 @@ type guardTestBackend interface {
 
 func newGuardTestFixture(t *testing.T, upstream *guardTestRuntime, options ...grpc.DialOption) guardTestFixture {
 	t.Helper()
-	return newGuardTestFixtureForClass(t, upstream, "", options...)
+	return newGuardTestFixtureForClass(t, upstream, "", nil, options...)
 }
 
-func newGuardTestFixtureForClass(t *testing.T, upstream guardTestBackend, runtimeClass string, options ...grpc.DialOption) guardTestFixture {
+func newGuardTestFixtureForClass(t *testing.T, upstream guardTestBackend, runtimeClass string, taskServer tasks.TasksServer, options ...grpc.DialOption) guardTestFixture {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	t.Cleanup(cancel)
@@ -289,7 +289,7 @@ func newGuardTestFixtureForClass(t *testing.T, upstream guardTestBackend, runtim
 	server := grpc.NewServer()
 	cri.RegisterRuntimeServiceServer(server, upstream)
 	cri.RegisterImageServiceServer(server, upstream)
-	if taskServer, ok := upstream.(tasks.TasksServer); ok {
+	if taskServer != nil {
 		tasks.RegisterTasksServer(server, taskServer)
 	}
 	go func() { _ = server.Serve(backend) }()

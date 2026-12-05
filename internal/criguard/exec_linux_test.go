@@ -38,7 +38,7 @@ var (
 )
 
 func TestGuardAuthorizesOneExecHookWhileStartOwnsLifecycle(t *testing.T) {
-	f := newGuardTestFixtureForClass(t, &guardTestRuntime{}, guardExecClass)
+	f := newGuardTestFixtureForClass(t, &guardTestRuntime{}, guardExecClass, nil)
 	grant := seedExecBirth(t, f)
 	requireDenied := func(ctx context.Context, id, sandbox string, pod kubeobserve.UID) {
 		t.Helper()
@@ -77,7 +77,7 @@ func TestGuardAuthorizesOneExecHookWhileStartOwnsLifecycle(t *testing.T) {
 
 func TestGuardJoinsExecEvidenceToTheSameLiveNativeTask(t *testing.T) {
 	upstream := &guardExecRuntime{created: time.Now().Add(-2 * time.Second).UnixNano()}
-	f := newGuardTestFixtureForClass(t, upstream, guardExecClass)
+	f := newGuardTestFixtureForClass(t, upstream, guardExecClass, &guardExecTasks{runtime: upstream})
 	grant := seedExecBirth(t, f)
 	grant.createdAt = upstream.created
 	grant.sandboxAt = upstream.created - 1
@@ -164,7 +164,6 @@ func (f guardExecHistoryFunc) ReadContainerExec(ctx context.Context, key kubeobs
 
 type guardExecRuntime struct {
 	guardTestRuntime
-	tasks.UnimplementedTasksServer
 	created int64
 	started atomic.Int64
 	pid     atomic.Uint32
@@ -197,7 +196,13 @@ func (r *guardExecRuntime) ContainerStatus(_ context.Context, request *cri.Conta
 		Metadata: &cri.ContainerMetadata{Name: managedContainerName}}}, nil
 }
 
-func (r *guardExecRuntime) Get(ctx context.Context, request *tasks.GetRequest) (*tasks.GetResponse, error) {
+type guardExecTasks struct {
+	tasks.UnimplementedTasksServer
+	runtime *guardExecRuntime
+}
+
+func (s *guardExecTasks) Get(ctx context.Context, request *tasks.GetRequest) (*tasks.GetResponse, error) {
+	r := s.runtime
 	r.reads.Add(1)
 	if request.GetContainerID() != guardExecContainer || request.GetExecID() != "" ||
 		!slices.Equal(metadata.ValueFromIncomingContext(ctx, "containerd-namespace"), []string{"k8s.io"}) {
