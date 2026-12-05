@@ -15,7 +15,9 @@ import (
 	"time"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -359,8 +361,59 @@ func TestW5StatusLifecycle(t *testing.T) {
 	}) {
 		return
 	}
-	first, err := submit(a, controllerA, "w5-report-first-ready", initial)
-	checkReceipt(first, err, "accepted", 1, 1, 1)
+	var first *operation.Operation
+	if !t.Run("concurrent_status_same_key", func(t *testing.T) {
+		type result struct {
+			op     *operation.Operation
+			header metadata.MD
+			err    error
+		}
+		request := &ioriv1.ReportStatusRequest{EnvironmentId: fixtureEnvironment, Report: initial}
+		caller := barrierActor(t.Context(), controllerA, "w5-report-first-ready")
+		before := privateOperationEffects(t, admin)
+		responses := make(chan result, 2)
+		var gates [2]*assignmentGate
+		for i := range gates {
+			gate := newAssignmentGate(t, &auth.planCheck)
+			gates[i] = gate
+			go func() {
+				var response result
+				response.op, response.err = a.ReportStatus(caller, request, grpc.Header(&response.header))
+				responses <- response
+			}()
+			gate.waitForCall(t)
+		}
+		if privateOperationEffects(t, admin) != before {
+			t.Fatal("a report committed before both attempts reached evidence validation")
+		}
+		for _, gate := range gates {
+			close(gate.release)
+		}
+		left, right := <-responses, <-responses
+		checkReceipt(left.op, left.err, "accepted", 1, 1, 1)
+		checkReceipt(right.op, right.err, "accepted", 1, 1, 1)
+		leftIDs, rightIDs := left.header.Get("x-request-id"), right.header.Get("x-request-id")
+		if !proto.Equal(left.op, right.op) || len(leftIDs) != 1 || len(rightIDs) != 1 ||
+			leftIDs[0] == "" || rightIDs[0] == "" || leftIDs[0] == rightIDs[0] {
+			t.Fatalf("concurrent attempts did not return one receipt with separate request IDs: %v (%v), %v (%v)",
+				left.op, leftIDs, right.op, rightIDs)
+		}
+		var effects [6]int
+		var auditRequestID string
+		err := admin.QueryRow(t.Context(), `SELECT
+			(SELECT count(*) FROM iori.status_observations), (SELECT count(*) FROM iori.status_route_observations),
+			(SELECT count(*) FROM iori.status_receipt_keys), (SELECT count(*) FROM iori.operation_receipts),
+			(SELECT count(*) FROM iori.audit_events), (SELECT count(*) FROM iori.operation_ids), request_id
+			FROM iori.audit_events WHERE operation_id = $1`, left.op.GetId()).
+			Scan(&effects[0], &effects[1], &effects[2], &effects[3], &effects[4], &effects[5], &auditRequestID)
+		// The fixture already committed one specification, one assignment, and one barrier.
+		if err != nil || effects != [6]int{1, 1, 0, 4, 4, 4} || (auditRequestID != leftIDs[0] && auditRequestID != rightIDs[0]) {
+			t.Fatalf("concurrent status writes left effects %v with audit request ID %q (err=%v)", effects, auditRequestID, err)
+		}
+		first = left.op
+	}) {
+		return
+	}
 	ready := readStatus(statusPath, "ready", "ready")
 	if ready.GetLastVerified().GetReportOperationId() != first.GetId() ||
 		ready.GetLastObservation().GetComponents()[0].GetVerifiedEndpoint() != firstOwner.route.Endpoint {
