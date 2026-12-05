@@ -5,6 +5,8 @@ package workloadobservation
 
 import (
 	"context"
+	"reflect"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/controllertarget"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
@@ -56,9 +58,21 @@ func (a VerifiedLaunchAuthority) ReadActiveLaunch(ctx context.Context, key workl
 	live, err := a.Profiles.ReadWorkloadProfile(ctx, effectreadback.WorkloadProfileQuery{
 		InstallationID: key.InstallationID, Scope: scope, Target: slot, ComponentID: componentID, ProfileID: plan.ProfileID,
 	})
-	if err != nil || live == nil || live.Scope != scope || live.Target != slot || live.ComponentID != componentID ||
-		live.ProfileID != plan.ProfileID || live.ProfileDigest != plan.ProfileDigest || live.LaunchPlanDigest != plan.LaunchPlanDigest {
+	if err != nil || !sameApprovedPlan(plan, live) {
 		return nil, nil, ErrLaunchUnavailable
 	}
 	return target, live, nil
+}
+
+func sameApprovedPlan(approved, live *effectreadback.WorkloadPlan) bool {
+	if approved == nil || live == nil || approved.SnapshotID == "" {
+		return false
+	}
+	// The approved plan owner derives SnapshotID from the canonical approval
+	// and orders both binding lists by slot. The reader preserves that order.
+	// Compare the entire decoded approval independently of response clocks.
+	first, second := *approved, *live
+	first.MeasuredAt, first.ReadAt = time.Time{}, time.Time{}
+	second.MeasuredAt, second.ReadAt = time.Time{}, time.Time{}
+	return reflect.DeepEqual(first, second)
 }

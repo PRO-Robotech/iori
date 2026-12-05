@@ -195,6 +195,11 @@ func (cfg nativeWorkloadSamplerConfig) validate(budget time.Duration) error {
 		cfg.ProfileAuthority.TargetID != cfg.SlotTargetID || cfg.ProfileAuthority.ClusterID != cfg.Slot.ClusterID {
 		return errors.New("native workload profile authority must match the installed workload slot and Kubernetes API")
 	}
+	vaultOrigin, renderErr := ioriclient.NormalizeOrigin(cfg.Render.VaultAddress)
+	profileVaultOrigin, vaultErr := ioriclient.NormalizeOrigin(cfg.ProfileAuthority.Vault.Origin)
+	if renderErr != nil || vaultErr != nil || vaultOrigin != profileVaultOrigin || cfg.ProfileAuthority.Vault.Namespace != "" {
+		return errors.New("native workload profile authority must match the rendered Vault origin and root namespace")
+	}
 	if cfg.Runtime.PeerUID == nil || uint64(*cfg.Runtime.PeerUID) > math.MaxUint32 ||
 		!validMaterialPath(cfg.Runtime.ScopeFile) || !nativeExecutableHash.MatchString(cfg.Runtime.LauncherSHA256) {
 		return errors.New("native workload sampler requires an explicit runtime peer UID, a protected scope file and a launcher SHA-256 pin")

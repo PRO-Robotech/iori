@@ -84,6 +84,13 @@ func TestOpenNativeWorkloadSampler(t *testing.T) {
 	withoutPeer.PeerUID = nil
 	unprotectedScope := runtime
 	unprotectedScope.ScopeFile = writeFile(t, dir, "unprotected-scope.json", scopeJSON, 0640)
+	profileWithVault := func(field, value string) map[string]any {
+		changed := maps.Clone(profile)
+		vault := maps.Clone(profile["vault"].(map[string]any))
+		vault[field] = value
+		changed["vault"] = vault
+		return changed
+	}
 	for _, tc := range []struct {
 		name  string
 		field string
@@ -95,6 +102,8 @@ func TestOpenNativeWorkloadSampler(t *testing.T) {
 		{"reject null runtime peer UID", "runtime", withoutPeer},
 		{"reject group-readable runtime scope", "runtime", unprotectedScope},
 		{"reject incomplete managed route", "managedRoute", nativeWorkloadRoute{RouteID: "route-a"}},
+		{"reject mismatched Vault origin", "profileAuthority", profileWithVault("origin", "https://other-vault.test")},
+		{"reject mismatched Vault namespace", "profileAuthority", profileWithVault("namespace", "other-namespace")},
 		{"reject shared publication identity", "publisher", ReadOwner{Origin: publisher.Origin, PeerURI: publisher.PeerURI, TLS: approvedPlan.TLS}},
 		{"reject shared publication listener", "publisher", ReadOwner{Origin: approvedPlan.Origin + ":443/", PeerURI: publisher.PeerURI, TLS: publisher.TLS}},
 	} {
