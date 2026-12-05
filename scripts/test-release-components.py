@@ -252,17 +252,23 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected release components", self.verify().stderr)
         self.assertIn("unexpected release components", self.render().stderr)
 
-    def test_v9_rejects_changed_admission_runtime_after_rehashing_oci_graph(self):
-        self.downgrade_to_v9()
-        index = self.image_index(LAUNCH_ADMISSION)
-        manifest = json.loads(self.image_blob(LAUNCH_ADMISSION, index["manifests"][0]).read_bytes())
-        config = json.loads(self.image_blob(LAUNCH_ADMISSION, manifest["config"]).read_bytes())
+    def assert_rejects_changed_runtime_after_rehashing_oci_graph(self, component):
+        index = self.image_index(component)
+        manifest = json.loads(self.image_blob(component, index["manifests"][0]).read_bytes())
+        config = json.loads(self.image_blob(component, manifest["config"]).read_bytes())
         runtime = config["config"]
         for changed in ({"Entrypoint": ["/iori"]}, {"Cmd": ["--help"]}, {"User": "0:0"}):
             with self.subTest(changed=changed):
                 config["config"] = {**runtime, **changed}
-                self.update_image(LAUNCH_ADMISSION, index, manifest, config)
-                self.assertIn(f"invalid OCI runtime: {LAUNCH_ADMISSION}", self.verify().stderr)
+                self.update_image(component, index, manifest, config)
+                self.assertIn(f"invalid OCI runtime: {component}", self.verify().stderr)
+
+    def test_v9_rejects_changed_admission_runtime_after_rehashing_oci_graph(self):
+        self.downgrade_to_v9()
+        self.assert_rejects_changed_runtime_after_rehashing_oci_graph(LAUNCH_ADMISSION)
+
+    def test_v10_rejects_changed_workload_plan_owner_runtime_after_rehashing_oci_graph(self):
+        self.assert_rejects_changed_runtime_after_rehashing_oci_graph(WORKLOAD_PLAN_OWNER)
 
     def test_v8_contains_distinct_launcher_image_with_native_executable(self):
         self.downgrade_to_v8()

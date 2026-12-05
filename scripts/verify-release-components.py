@@ -98,7 +98,7 @@ def verify_checksums(root):
 
 
 def verify_image(root, name, component, revision, checksums):
-    strict_image = name in (LAUNCH_INIT, LAUNCH_ADMISSION)
+    strict_image = name in (LAUNCH_INIT, LAUNCH_ADMISSION, WORKLOAD_PLAN_OWNER)
     if strict_image:
         require(isinstance(component, dict) and set(component) == {"path", "digest", "buildInfo"} and
                 isinstance(component["buildInfo"], dict) and set(component["buildInfo"]) == {"path", "sha256"},
