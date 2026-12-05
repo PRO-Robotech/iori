@@ -1,0 +1,140 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package jobledger
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/PRO-Robotech/iori/internal/store"
+)
+
+// OpenPostgres admits restricted runtime sessions to the Job ledger primary.
+func OpenPostgres(ctx context.Context, config *pgxpool.Config, authority store.WALAuthority) (*Postgres, error) {
+	if config == nil || authority == nil {
+		return nil, ErrUnavailable
+	}
+	config = config.Copy()
+	if config.ConnConfig.RuntimeParams == nil {
+		config.ConnConfig.RuntimeParams = make(map[string]string)
+	}
+	config.ConnConfig.RuntimeParams["search_path"] = "pg_catalog, pg_temp"
+	validateConnect := config.ConnConfig.ValidateConnect
+	config.ConnConfig.ValidateConnect = func(ctx context.Context, conn *pgconn.PgConn) error {
+		if err := pgconn.ValidateConnectTargetSessionAttrsPrimary(ctx, conn); err != nil {
+			return err
+		}
+		if validateConnect != nil {
+			return validateConnect(ctx, conn)
+		}
+		return nil
+	}
+	afterConnect := config.AfterConnect
+	config.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		if afterConnect != nil {
+			if err := afterConnect(ctx, conn); err != nil {
+				return err
+			}
+		}
+		return checkPostgresAdmission(ctx, conn)
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		return nil, fmt.Errorf("%w: configure Job ledger primary: %w", ErrUnavailable, err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("%w: connect to Job ledger primary: %w", ErrUnavailable, err)
+	}
+	return &Postgres{pool: pool, authority: authority}, nil
+}
+
+// Shutdown closes the PostgreSQL session pool.
+func (s *Postgres) Shutdown() { s.pool.Close() }
+
+func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
+	const query = `WITH relations AS (
+		SELECT c.oid, c.relname, c.relowner,
+			CASE c.relname WHEN 'gates' THEN ARRAY['generation','revision','targets_digest','controller_id','is_open']
+			ELSE ARRAY['state','object_uid','fence_claimed'] END AS writable
+		FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'iori_job_ledger' AND c.relname IN ('gates', 'runs')
+		AND c.relkind = 'r' AND c.relpersistence = 'p' AND NOT c.relrowsecurity
+	), expected_keys(relation, key_type, columns) AS (VALUES
+		('gates', 'p'::"char", ARRAY['installation_id','environment_id','owner_id','target_id']),
+		('runs', 'p', ARRAY['installation_id','environment_id','component_id','run_key']),
+		('runs', 'u', ARRAY['cluster_id','namespace_uid','object_name'])
+	), actual_keys AS (
+		SELECT r.relname::text, c.contype, ARRAY(
+			SELECT a.attname::text FROM pg_catalog.unnest(c.conkey) WITH ORDINALITY AS k(attnum, position)
+			JOIN pg_catalog.pg_attribute AS a ON a.attrelid = r.oid AND a.attnum = k.attnum ORDER BY k.position
+		) AS columns
+		FROM relations AS r JOIN pg_catalog.pg_constraint AS c ON c.conrelid = r.oid
+		JOIN pg_catalog.pg_index AS i ON i.indexrelid = c.conindid
+		WHERE c.contype IN ('p', 'u') AND c.convalidated AND c.conenforced AND NOT c.condeferrable
+		AND i.indisunique AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate AND i.indpred IS NULL
+	)
+	SELECT current_user = session_user AND login.rolcanlogin
+		AND pg_catalog.pg_has_role(session_user, runtime.oid, 'USAGE') AND NOT runtime.rolcanlogin
+		AND pg_catalog.has_schema_privilege(session_user, schema.oid, 'USAGE')
+		AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
+		AND pg_catalog.current_setting('server_encoding') = 'UTF8'
+		AND pg_catalog.current_setting('session_replication_role') = 'origin'
+		AND pg_catalog.current_setting('fsync') = 'on' AND pg_catalog.current_setting('full_page_writes') = 'on'
+		AND pg_catalog.current_setting('synchronous_commit') IN ('on', 'remote_apply')
+		AND (SELECT count(*) = 2 FROM relations)
+		AND NOT EXISTS (
+			SELECT FROM relations AS r
+			WHERE NOT pg_catalog.has_table_privilege(session_user, r.oid, 'SELECT')
+			OR EXISTS (
+				SELECT FROM pg_catalog.pg_attribute AS a
+				WHERE a.attrelid = r.oid AND a.attnum > 0 AND NOT a.attisdropped
+				AND (pg_catalog.has_column_privilege(session_user, r.oid, a.attnum, 'UPDATE') <> (a.attname = ANY(r.writable))
+					OR pg_catalog.has_column_privilege(session_user, r.oid, a.attnum, 'INSERT') <>
+						(r.relname = 'gates' OR a.attname <> ALL(r.writable)))
+			)
+			OR NOT EXISTS (
+				SELECT FROM pg_catalog.pg_trigger AS t JOIN pg_catalog.pg_proc AS p ON p.oid = t.tgfoid
+				WHERE t.tgrelid = r.oid AND t.tgenabled = 'A' AND t.tgtype = 23 AND t.tgqual IS NULL
+				AND t.tgnargs = 0 AND t.tgattr = ''::int2vector AND NOT t.tgisinternal
+				AND p.pronamespace = schema.oid AND p.proname = CASE r.relname WHEN 'gates' THEN 'guard_gate' ELSE 'guard_run' END
+			)
+		)
+		AND NOT EXISTS (
+			SELECT relation, key_type, columns FROM expected_keys EXCEPT SELECT * FROM actual_keys
+		)
+		AND NOT EXISTS (
+			SELECT FROM pg_catalog.pg_roles AS role
+			WHERE pg_catalog.pg_has_role(session_user, role.oid, 'MEMBER')
+			AND (role.rolsuper OR role.rolbypassrls OR role.rolcreaterole OR role.rolcreatedb OR role.rolreplication
+				OR role.rolname IN ('pg_database_owner', 'pg_read_all_data', 'pg_write_all_data', 'pg_read_server_files',
+					'pg_write_server_files', 'pg_execute_server_program')
+				OR role.oid = schema.nspowner OR pg_catalog.has_schema_privilege(role.oid, schema.oid, 'CREATE')
+				OR pg_catalog.has_database_privilege(role.oid, current_database(), 'CREATE')
+				OR EXISTS (
+					SELECT FROM relations AS r WHERE role.oid = r.relowner
+					OR pg_catalog.has_table_privilege(role.oid, r.oid, 'UPDATE, DELETE, TRUNCATE, TRIGGER')
+					OR EXISTS (
+						SELECT FROM pg_catalog.pg_attribute AS a WHERE a.attrelid = r.oid AND a.attnum > 0 AND NOT a.attisdropped
+						AND ((a.attname <> ALL(r.writable) AND pg_catalog.has_column_privilege(role.oid, r.oid, a.attnum, 'UPDATE'))
+							OR (r.relname = 'runs' AND a.attname = ANY(r.writable) AND pg_catalog.has_column_privilege(role.oid, r.oid, a.attnum, 'INSERT')))
+					)
+				)
+			)
+		)
+	FROM pg_catalog.pg_roles AS login CROSS JOIN pg_catalog.pg_roles AS runtime CROSS JOIN pg_catalog.pg_namespace AS schema
+	WHERE login.rolname = session_user AND runtime.rolname = 'iori_job_ledger_runtime' AND schema.nspname = 'iori_job_ledger'`
+	var allowed bool
+	if err := conn.QueryRow(ctx, query).Scan(&allowed); err != nil {
+		return fmt.Errorf("%w: check Job ledger PostgreSQL admission: %w", ErrUnavailable, err)
+	}
+	if !allowed {
+		return fmt.Errorf("%w: Job ledger PostgreSQL privileges or layout differ from the runtime contract", ErrUnavailable)
+	}
+	return nil
+}
