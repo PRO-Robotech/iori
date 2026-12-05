@@ -177,7 +177,14 @@ func (o *Owner) Seal(ctx context.Context, gate Gate, key Key) (Entry, error) {
 		return Entry{}, ErrStale
 	}
 	actual, err := o.recognize(ctx, *entry)
-	if errors.Is(err, ErrSlotEmpty) {
+	if errors.Is(err, ErrSlotEmpty) && !entry.FenceClaimed {
+		send, prepareErr := o.backend.PrepareFence(ctx, entry.Ticket)
+		if prepareErr != nil {
+			return Entry{}, prepareErr
+		}
+		if send == nil {
+			return Entry{}, ErrUnavailable
+		}
 		if err := o.authority.AuthorizeGate(ctx, SealRun, gate); err != nil {
 			return Entry{}, err
 		}
@@ -188,7 +195,7 @@ func (o *Owner) Seal(ctx context.Context, gate Gate, key Key) (Entry, error) {
 			return Entry{}, claimErr
 		}
 		if claimed {
-			_ = o.backend.InstallFence(ctx, entry.Ticket)
+			_ = send(ctx)
 		}
 		actual, err = o.recognize(ctx, *entry)
 	}

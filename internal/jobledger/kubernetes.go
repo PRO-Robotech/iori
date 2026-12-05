@@ -102,12 +102,19 @@ func (b *KubernetesBackend) Create(ctx context.Context, ticket Ticket, pod json.
 	return b.arbiter.Create(ctx, claim, pod)
 }
 
-func (b *KubernetesBackend) InstallFence(ctx context.Context, ticket Ticket) error {
+func (b *KubernetesBackend) PrepareFence(ctx context.Context, ticket Ticket) (func(context.Context) error, error) {
 	claim, err := b.claim(ticket)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return b.arbiter.InstallFence(ctx, claim)
+	send, err := b.arbiter.PrepareFence(ctx, claim)
+	if errors.Is(err, kubeobserve.ErrJobIdentityMismatch) {
+		return nil, ErrDenied
+	}
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	return send, nil
 }
 
 func (b *KubernetesBackend) claim(ticket Ticket) (kubeobserve.JobClaim, error) {

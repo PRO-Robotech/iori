@@ -118,6 +118,32 @@ func TestJobArbiterChecksThePinnedNamespaceForAdmission(t *testing.T) {
 	}
 }
 
+func TestJobArbiterPreparesFenceWithoutSendingIt(t *testing.T) {
+	var reads, posts atomic.Int32
+	arbiter := newTestJobArbiter(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == jobNamespacePath:
+			reads.Add(1)
+			writeJSON(w, arbiterNamespace)
+		case r.Method == http.MethodPost && r.URL.Path == arbiterCollection:
+			posts.Add(1)
+			w.WriteHeader(http.StatusCreated)
+		default:
+			t.Errorf("unexpected Kubernetes request: %s %s", r.Method, r.URL)
+		}
+	}, nil)
+	send, err := arbiter.PrepareFence(t.Context(), arbiterClaim())
+	if err != nil || send == nil || reads.Load() != 1 || posts.Load() != 0 {
+		t.Fatalf("preparation read %d namespace(s), sent %d POST(s), error %v", reads.Load(), posts.Load(), err)
+	}
+	if err := send(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := send(t.Context()); !errors.Is(err, ErrInvalidJobQuery) || posts.Load() != 1 || reads.Load() != 2 {
+		t.Fatalf("prepared request sent %d POST(s), read %d namespace(s), error %v", posts.Load(), reads.Load(), err)
+	}
+}
+
 func TestJobArbiterRejectsInvalidInputsAndCredentials(t *testing.T) {
 	handler := func(http.ResponseWriter, *http.Request) { t.Error("invalid data reached Kubernetes") }
 	arbiter := newTestJobArbiter(t, handler, nil)

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/PRO-Robotech/iori/internal/spec"
@@ -161,10 +162,20 @@ func (a *JobArbiter) Create(ctx context.Context, claim JobClaim, template json.R
 // InstallFence competes for the exact same name with a suspended sentinel. The
 // sentinel also has zero parallelism, a fixed failing command and no token.
 func (a *JobArbiter) InstallFence(ctx context.Context, claim JobClaim) error {
-	if err := a.validate(claim); err != nil {
+	send, err := a.PrepareFence(ctx, claim)
+	if err != nil {
 		return err
 	}
-	return a.create(ctx, claim, JobKindFence, a.fenceTemplate())
+	return send(ctx)
+}
+
+// PrepareFence checks the credential and exact Namespace before the owner
+// spends its durable permit. The returned function can send at most once.
+func (a *JobArbiter) PrepareFence(ctx context.Context, claim JobClaim) (func(context.Context) error, error) {
+	if err := a.validate(claim); err != nil {
+		return nil, err
+	}
+	return a.prepareCreate(ctx, claim, JobKindFence, a.fenceTemplate())
 }
 
 func (a *JobArbiter) validate(claim JobClaim) error {
@@ -393,6 +404,16 @@ func emptyJobObject(raw json.RawMessage) bool {
 }
 
 func (a *JobArbiter) create(ctx context.Context, claim JobClaim, kind string, template json.RawMessage) error {
+	ctx, cancel := context.WithTimeout(ctx, a.scope.timeout)
+	defer cancel()
+	send, err := a.prepareCreate(ctx, claim, kind, template)
+	if err != nil {
+		return err
+	}
+	return send(ctx)
+}
+
+func (a *JobArbiter) prepareCreate(ctx context.Context, claim JobClaim, kind string, template json.RawMessage) (func(context.Context) error, error) {
 	marker, parallelism := claim.RunMarker, 1
 	if kind == JobKindFence {
 		marker, parallelism = claim.FenceMarker, 0
@@ -412,19 +433,19 @@ func (a *JobArbiter) create(ctx context.Context, claim JobClaim, kind string, te
 		},
 	})
 	if err != nil || len(body) > maxPageBytes {
-		return ErrInvalidJobQuery
+		return nil, ErrInvalidJobQuery
 	}
 	ctx, cancel := context.WithTimeout(ctx, a.scope.timeout)
 	defer cancel()
 	credential, err := a.credentialForNamespace(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	endpoint := a.scope.origin
 	endpoint.Path = a.path
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, endpoint.String(), bytes.NewReader(body))
 	if err != nil {
-		return ErrInvalidConfig
+		return nil, ErrInvalidConfig
 	}
 	// Each reserved command has one physical send. Do not offer a replayable
 	// body to the transport, use an idempotency header, or follow a redirect.
@@ -432,16 +453,24 @@ func (a *JobArbiter) create(ctx context.Context, claim JobClaim, kind string, te
 	req.Header.Set("Authorization", "Bearer "+credential)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := a.scope.http.Do(req)
-	if err != nil {
-		return unavailable(ctx)
-	}
-	resp.Body.Close()
-	if err := a.verifyNamespace(ctx, credential); err != nil {
-		return err
-	}
-	if ctx.Err() != nil || resp.StatusCode != http.StatusCreated {
-		return unavailable(ctx)
-	}
-	return nil
+	var used atomic.Bool
+	return func(ctx context.Context) error {
+		if !used.CompareAndSwap(false, true) {
+			return ErrInvalidJobQuery
+		}
+		ctx, cancel := context.WithTimeout(ctx, a.scope.timeout)
+		defer cancel()
+		resp, err := a.scope.http.Do(req.WithContext(ctx))
+		if err != nil {
+			return unavailable(ctx)
+		}
+		resp.Body.Close()
+		if err := a.verifyNamespace(ctx, credential); err != nil {
+			return err
+		}
+		if ctx.Err() != nil || resp.StatusCode != http.StatusCreated {
+			return unavailable(ctx)
+		}
+		return nil
+	}, nil
 }

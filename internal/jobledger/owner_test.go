@@ -147,6 +147,26 @@ func TestOwnerKeepsFencePermitWhenAuthorityIsUnavailable(t *testing.T) {
 	}
 }
 
+func TestOwnerKeepsFencePermitWhenPreparationFails(t *testing.T) {
+	owner, ledger, backend, gate, key := newJobFixture(t)
+	ledger.loseReservation = true
+	if _, err := owner.Start(t.Context(), gate, key, fixtureDefinition); !errors.Is(err, ErrUnavailable) {
+		t.Fatal(err)
+	}
+	next := successor(gate)
+	if _, err := owner.Close(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	backend.prepareFenceErr = ErrUnavailable
+	if _, err := owner.Seal(t.Context(), next, key); !errors.Is(err, ErrUnavailable) || ledger.entry.FenceClaimed || backend.fences.Load() != 0 {
+		t.Fatalf("failed preparation spent the permit: entry %+v, error %v", ledger.entry, err)
+	}
+	backend.prepareFenceErr = nil
+	if entry, err := owner.Seal(t.Context(), next, key); err != nil || entry.State != Fenced || backend.fences.Load() != 1 {
+		t.Fatalf("recovered preparation did not send once: %+v, %v", entry, err)
+	}
+}
+
 func TestOwnerRechecksGateBeforeReturningSealResult(t *testing.T) {
 	owner, ledger, backend, gate, key := newJobFixture(t)
 	ledger.loseReservation = true
@@ -312,6 +332,7 @@ type fixtureBackend struct {
 	object            Physical
 	beforeCreate      func(context.Context) error
 	beforeFence       func(context.Context)
+	prepareFenceErr   error
 	invalidTemplate   bool
 	loseStartResponse bool
 	starts, fences    atomic.Int32
@@ -349,12 +370,17 @@ func (b *fixtureBackend) Create(ctx context.Context, _ Ticket, _ json.RawMessage
 	return nil
 }
 
-func (b *fixtureBackend) InstallFence(ctx context.Context, _ Ticket) error {
-	b.fences.Add(1)
-	if b.beforeFence != nil {
-		b.beforeFence(ctx)
+func (b *fixtureBackend) PrepareFence(context.Context, Ticket) (func(context.Context) error, error) {
+	if b.prepareFenceErr != nil {
+		return nil, b.prepareFenceErr
 	}
-	return b.install(Physical{UID: "sentinel-uid", Kind: PhysicalFence})
+	return func(ctx context.Context) error {
+		b.fences.Add(1)
+		if b.beforeFence != nil {
+			b.beforeFence(ctx)
+		}
+		return b.install(Physical{UID: "sentinel-uid", Kind: PhysicalFence})
+	}, nil
 }
 
 func (b *fixtureBackend) install(object Physical) error {

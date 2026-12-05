@@ -139,7 +139,9 @@ type Backend interface {
 	ValidateRun(Ticket, json.RawMessage) error
 	Read(context.Context, Ticket) (Physical, error)
 	Create(context.Context, Ticket, json.RawMessage) error
-	InstallFence(context.Context, Ticket) error
+	// PrepareFence validates the destination and prepares a single request.
+	// Its send function is called only after the journal confirms a claim.
+	PrepareFence(context.Context, Ticket) (func(context.Context) error, error)
 }
 
 type Action string
