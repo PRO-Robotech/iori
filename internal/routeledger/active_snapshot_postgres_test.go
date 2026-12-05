@@ -92,11 +92,27 @@ func TestActiveRoutePostgres(t *testing.T) {
 	if !errors.Is(err, ErrUnavailable) || unconfirmed.SnapshotID != "" || listener.calls.Load() != 1 {
 		t.Fatalf("unconfirmed start yielded %+v with %d HTTPS exchanges: %v", unconfirmed, listener.calls.Load(), err)
 	}
+	var oldStart time.Time
+	if err := admin.QueryRow(ctx, `SELECT valid_from FROM ONLY iori_route.active_starts WHERE snapshot_id = 'unconfirmed'`).Scan(&oldStart); err != nil {
+		t.Fatal(err)
+	}
+	wal.newGeneration.Store(true)
+	newLine, err := owner.CaptureActive(ctx, query, "unconfirmed", second.ControllerID)
+	if err != nil || !newLine.ValidFrom.After(oldStart) || listener.calls.Load() != 2 {
+		t.Fatalf("retry on a new WAL approval inherited the earlier interval %s: %+v, %v", oldStart, newLine, err)
+	}
+	testConcurrentActiveCapture(t, owner, listener, query)
 
 	listener.behavior.Store(&activeHTTPSBehavior{recordedStatus: http.StatusAccepted})
 	assertActiveCaptureRejected(t, owner, query, "wrong-status", ErrUnavailable)
-	if listener.calls.Load() != 2 || listener.last.Load().Outcome.Status != http.StatusAccepted {
+	if listener.calls.Load() != 5 || listener.last.Load().Outcome.Status != http.StatusAccepted {
 		t.Fatal("the mismatch case did not complete an ordinary 200 response with its distinct recorded status")
+	}
+	const otherNonce = "a17bf4a4-9950-4dc1-a99d-fca9419378ec"
+	listener.behavior.Store(&activeHTTPSBehavior{recordedNonce: otherNonce})
+	assertActiveCaptureRejected(t, owner, query, "substitute-receipt", ErrUnavailable)
+	if listener.calls.Load() != 6 || listener.last.Load().Outcome.ProbeNonce != otherNonce {
+		t.Fatal("the substitution case did not attest a different same-window exchange")
 	}
 
 	listener.behavior.Store(&activeHTTPSBehavior{afterAdmit: func(ctx context.Context) error {
@@ -104,13 +120,13 @@ func TestActiveRoutePostgres(t *testing.T) {
 		return err
 	}})
 	assertActiveCaptureRejected(t, owner, query, "cutover", ErrStale)
-	if listener.calls.Load() != 3 || listener.last.Load().Claim.Backend != newBackend ||
+	if listener.calls.Load() != 7 || listener.last.Load().Claim.Backend != newBackend ||
 		routeLedgerSnapshotForTest(t, edge, scope).EdgeVersion <= version {
 		t.Fatal("the route did not change during the HTTPS exchange")
 	}
 	listener.behavior.Store(nil)
 	cutoverProof, err := owner.CaptureActive(ctx, query, "cutover", second.ControllerID)
-	if err != nil || cutoverProof.Probe.Claim.Backend != nextBackend || cutoverProof.EdgeVersion <= version || listener.calls.Load() != 4 {
+	if err != nil || cutoverProof.Probe.Claim.Backend != nextBackend || cutoverProof.EdgeVersion <= version || listener.calls.Load() != 8 {
 		t.Fatalf("retry under the new composition = %+v: %v", cutoverProof, err)
 	}
 
@@ -120,13 +136,13 @@ func TestActiveRoutePostgres(t *testing.T) {
 	legacy := Backend{ClusterID: "cluster-a", NamespaceUID: "namespace-a", PodUID: "legacy"}
 	routeLedgerSwitchForTest(t, edge, scope, second, "legacy-pool", []Backend{legacy})
 	assertActiveCaptureRejected(t, owner, query, "legacy-pool", ErrUnavailable)
-	if listener.calls.Load() != 4 {
+	if listener.calls.Load() != 8 {
 		t.Fatal("a legacy current pool reached the HTTPS probe")
 	}
 	routeLedgerAdmitForTest(t, edge, scope, second, "hold-legacy", legacy)
 	requireActivePublication(t, edge, scope, second, "publish-after-legacy", nextBackend)
 	assertActiveCaptureRejected(t, owner, query, "legacy-draining", ErrUnavailable)
-	if listener.calls.Load() != 5 || listener.last.Load().Claim.Backend != nextBackend {
+	if listener.calls.Load() != 9 || listener.last.Load().Claim.Backend != nextBackend {
 		t.Fatal("the legacy draining check did not make an ordinary successful request to the new pool")
 	}
 
@@ -156,6 +172,61 @@ func TestActiveRoutePostgres(t *testing.T) {
 	t.Run("roles and scope", func(t *testing.T) {
 		testActiveSnapshotRoles(t, owner, edgeConfig, reader, collector, wal, cfg, query)
 	})
+
+	// The pre-provenance binary updated these columns and left any new
+	// pool_command_id column untouched. It must leave an operable ledger.
+	_, err = transact(ctx, edge, scope, func(tx pgx.Tx, key routeKey) (struct{}, error) {
+		_, err := tx.Exec(ctx, `UPDATE ONLY iori_route.routes SET pool = '[]', removed_at_revision = 2,
+			withdrawn_fence_revision = 2, edge_version = edge_version + 1 WHERE scope_key = $1`, key.id)
+		return struct{}{}, err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := routeLedgerSnapshotForTest(t, edge, scope)
+	if state.RemovedAtRevision != 2 || len(state.Destinations) != 1 || state.Destinations[0].Accepting {
+		t.Fatalf("legacy withdrawal left an unusable or open ledger: %+v", state)
+	}
+}
+
+func testConcurrentActiveCapture(t *testing.T, owner *ActiveStore, listener *activeHTTPSFixture, query ActiveQuery) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	probing := make(chan struct{}, 2)
+	release := make(chan struct{})
+	listener.behavior.Store(&activeHTTPSBehavior{afterAdmit: func(ctx context.Context) error {
+		probing <- struct{}{}
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}})
+	type result struct {
+		snapshot ActiveSnapshot
+		err      error
+	}
+	results := make(chan result, 2)
+	for range 2 {
+		go func() {
+			snapshot, err := owner.CaptureActive(ctx, query, "concurrent-exact", owner.controllerID)
+			results <- result{snapshot, err}
+		}()
+	}
+	for range 2 {
+		select {
+		case <-probing:
+		case <-ctx.Done():
+			t.Fatal("did not observe both ordinary HTTPS probes")
+		}
+	}
+	close(release)
+	first, second := <-results, <-results
+	if first.err != nil || second.err != nil || !reflect.DeepEqual(first.snapshot, second.snapshot) {
+		t.Fatalf("concurrent captures did not recover one winner: %+v vs %+v", first, second)
+	}
 }
 
 func assertActiveCaptureRejected(t *testing.T, owner *ActiveStore, query ActiveQuery, id string, want error) {
@@ -242,7 +313,11 @@ func publishActiveForTest(ctx context.Context, edge *Store, scope Scope, fence F
 		if err != nil {
 			return 0, err
 		}
-		evidence := &PoolEvidence{TargetID: "workloads", ComponentID: activeTestComponent, SnapshotID: "workload-" + commandID,
+		component := activeTestComponent
+		if fence.Revision == 1 {
+			component = "old-web"
+		}
+		evidence := &PoolEvidence{TargetID: "workloads", ComponentID: component, SnapshotID: "workload-" + commandID,
 			ObservedAt: observedAt.UTC().Truncate(time.Microsecond), Instances: []RouteInstance{instance}}
 		return edge.writePoolChange(ctx, tx, key, scope, commandID, intent, switchPool, change, evidence)
 	})
@@ -257,6 +332,7 @@ type activeHTTPSFixture struct {
 
 type activeHTTPSBehavior struct {
 	recordedStatus int
+	recordedNonce  string
 	afterAdmit     func(context.Context) error
 }
 
@@ -283,13 +359,17 @@ func activeHTTPSForTest(t *testing.T, edge *Store, scope Scope) (*routeprobe.Cli
 	authority := net.JoinHostPort(host, port)
 	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		startedAt := time.Now().UTC().Truncate(time.Microsecond)
+		nonce := r.Header.Get(routeprobe.NonceHeader)
 		if r.Method != http.MethodGet || r.Host != authority || r.URL.RequestURI() != path ||
 			r.TLS.ServerName != host || r.TLS.Version != tls.VersionTLS13 ||
+			!routeprobe.ValidNonce(nonce) ||
 			r.Header.Get("Forwarded") != "" || r.Header.Get("X-Forwarded-Host") != "" {
 			t.Errorf("unexpected health probe: %s %s", r.Method, r.URL.RequestURI())
 			http.Error(w, "invalid health request", http.StatusBadRequest)
 			return
 		}
+		w.Header().Set(routeprobe.NonceHeader, nonce)
+		behavior := fixture.behavior.Load()
 		requestID := uuid.NewString()
 		claim, err := edge.Admit(r.Context(), scope, requestID)
 		if err != nil {
@@ -297,10 +377,13 @@ func activeHTTPSForTest(t *testing.T, edge *Store, scope Scope) (*routeprobe.Cli
 			http.Error(w, "admission unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		recordedStatus := http.StatusOK
-		if behavior := fixture.behavior.Load(); behavior != nil {
+		recordedStatus, recordedNonce := http.StatusOK, nonce
+		if behavior != nil {
 			if behavior.recordedStatus != 0 {
 				recordedStatus = behavior.recordedStatus
+			}
+			if behavior.recordedNonce != "" {
+				recordedNonce = behavior.recordedNonce
 			}
 			if behavior.afterAdmit != nil {
 				if err := behavior.afterAdmit(r.Context()); err != nil {
@@ -311,7 +394,8 @@ func activeHTTPSForTest(t *testing.T, edge *Store, scope Scope) (*routeprobe.Cli
 			}
 		}
 		outcome := HTTPOutcome{StartedAt: startedAt, CompletedAt: time.Now().UTC().Truncate(time.Microsecond),
-			Status: recordedStatus, SandboxID: strings.Repeat("a", 64), ContainerID: strings.Repeat("b", 64)}
+			Status: recordedStatus, SandboxID: strings.Repeat("a", 64), ContainerID: strings.Repeat("b", 64),
+			ProbeNonce: recordedNonce, ProbePath: r.URL.EscapedPath()}
 		if err := edge.CompleteHTTP(r.Context(), scope, claim, outcome); err != nil {
 			t.Errorf("complete HTTPS probe: %v", err)
 			http.Error(w, "completion unavailable", http.StatusServiceUnavailable)

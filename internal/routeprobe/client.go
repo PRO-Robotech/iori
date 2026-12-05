@@ -31,6 +31,9 @@ import (
 )
 
 const (
+	// NonceHeader carries the challenge and RouteEdge's recorded echo.
+	NonceHeader = "Iori-Probe-Nonce"
+
 	requestIDHeader = "Iori-Request-Id"
 	probeTimeout    = 5 * time.Second
 	maxHeaders      = 64 << 10
@@ -43,6 +46,7 @@ var (
 	errPeer     = errors.New("HTTPS probe peer lacks the exact DNS subject alternative name")
 	errFraming  = errors.New("invalid HTTPS probe response framing")
 	errID       = errors.New("invalid HTTPS probe request ID")
+	errNonce    = errors.New("invalid HTTPS probe nonce")
 	hostLabel   = regexp.MustCompile("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 )
 
@@ -84,9 +88,12 @@ func New(endpoint string, rootPool *x509.CertPool) (*Client, error) {
 	}, nil
 }
 
-// Probe reads one complete, successful response and returns the RouteEdge ID
-// for correlation with the completed request in the route ledger.
-func (c *Client) Probe(ctx context.Context) (requestID string, status int, err error) {
+// Probe reads one complete, successful response that echoes nonce and returns
+// the RouteEdge ID for correlation with the completed request in the ledger.
+func (c *Client) Probe(ctx context.Context, nonce string) (requestID string, status int, err error) {
+	if !ValidNonce(nonce) {
+		return "", 0, errNonce
+	}
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 
@@ -108,13 +115,18 @@ func (c *Client) Probe(ctx context.Context) (requestID string, status int, err e
 		Method: http.MethodGet,
 		URL:    c.endpoint,
 		Host:   c.endpoint.Host,
-		Header: http.Header{"User-Agent": {""}},
-		Close:  true,
+		Header: http.Header{
+			"User-Agent":    {""},
+			"Cache-Control": {"no-cache, no-store"},
+			"Pragma":        {"no-cache"},
+			NonceHeader:     {nonce},
+		},
+		Close: true,
 	}
 	if err := req.Write(conn); err != nil {
 		return "", 0, fmt.Errorf("write HTTPS probe: %w", err)
 	}
-	requestID, status, err = readResponse(conn, req)
+	requestID, status, err = readResponse(conn, req, nonce)
 	if ctx.Err() != nil {
 		return "", 0, ctx.Err()
 	}
@@ -132,11 +144,7 @@ func parseEndpoint(raw string) (*url.URL, string, error) {
 	}
 	target, err := url.Parse(raw)
 	if err != nil || target.User != nil || target.Opaque != "" || target.String() != raw ||
-		!validHostname(target.Hostname()) || target.RawPath != "" {
-		return nil, "", errEndpoint
-	}
-	if strings.ContainsAny(target.Path, "\\\x00\r\n") ||
-		(target.Path != "" && target.Path != "/" && path.Clean(target.Path) != strings.TrimSuffix(target.Path, "/")) {
+		!validHostname(target.Hostname()) || (target.Path != "" && !ValidPath(target.EscapedPath())) {
 		return nil, "", errEndpoint
 	}
 	hostname := target.Hostname()
@@ -170,7 +178,26 @@ func validHostname(hostname string) bool {
 	return true
 }
 
-func readResponse(conn io.Reader, req *http.Request) (string, int, error) {
+// ValidNonce recognizes the canonical spelling of an RFC 4122 version 4 UUID.
+func ValidNonce(value string) bool {
+	id, err := uuid.Parse(value)
+	return err == nil && id.String() == value && id.Version() == 4 && id.Variant() == uuid.RFC4122
+}
+
+// ValidPath recognizes a nonempty canonical escaped path for a probe.
+func ValidPath(escaped string) bool {
+	if len(escaped) > 512 || !strings.HasPrefix(escaped, "/") || strings.HasPrefix(escaped, "//") {
+		return false
+	}
+	decoded, err := url.PathUnescape(escaped)
+	if err != nil || strings.ContainsAny(decoded, "\\\x00\r\n") ||
+		(decoded != "/" && path.Clean(decoded) != strings.TrimSuffix(decoded, "/")) {
+		return false
+	}
+	return (&url.URL{Path: decoded}).EscapedPath() == escaped
+}
+
+func readResponse(conn io.Reader, req *http.Request, nonce string) (string, int, error) {
 	// Preserve the bounded wire headers: ReadResponse normalizes conflicting
 	// transfer fields before returning, so its Header alone cannot detect them.
 	var wire bytes.Buffer
@@ -197,12 +224,13 @@ func readResponse(conn io.Reader, req *http.Request) (string, int, error) {
 	if !validFraming(resp, headers) {
 		return "", 0, errFraming
 	}
-	ids := headers.Values(requestIDHeader)
-	if len(ids) != 1 || httpguts.HeaderValuesContainsToken(headers.Values("Connection"), requestIDHeader) {
-		return "", 0, errID
+	connection := headers.Values("Connection")
+	echo := headers.Values(NonceHeader)
+	if len(echo) != 1 || echo[0] != nonce || httpguts.HeaderValuesContainsToken(connection, NonceHeader) {
+		return "", 0, errNonce
 	}
-	id, err := uuid.Parse(ids[0])
-	if err != nil || id.String() != ids[0] || id.Version() != 4 || id.Variant() != uuid.RFC4122 {
+	ids := headers.Values(requestIDHeader)
+	if len(ids) != 1 || !ValidNonce(ids[0]) || httpguts.HeaderValuesContainsToken(connection, requestIDHeader) {
 		return "", 0, errID
 	}
 

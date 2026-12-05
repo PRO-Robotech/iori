@@ -49,14 +49,19 @@ func NewActiveRouteOwner(cfg ActiveRouteOwnerConfig, journal ActiveRouteSnapshot
 	if cfg.Timeout == 0 {
 		cfg.Timeout = 2 * time.Second
 	}
+	maxTimeout := 3 * time.Second
+	if cfg.ControllerURI != "" {
+		maxTimeout = 10 * time.Second
+	}
 	if journal == nil || !cfg.Scope.Valid() || !componentIDPattern.MatchString(cfg.ComponentID) ||
+		cfg.Timeout < 0 || cfg.Timeout > maxTimeout ||
 		!validReadbackEndpoint(cfg.Endpoint) || (cfg.ControllerURI == "") != (cfg.ControllerID == "") ||
 		(cfg.ControllerURI != "" && (cfg.ControllerURI == cfg.ReaderURI || !referencePattern.MatchString(cfg.ControllerID))) {
 		return nil, errOwnerConfig
 	}
 	scope := cfg.Scope
 	access := WorkloadOwnerConfig{
-		InstallationID: scope.InstallationID, Timeout: cfg.Timeout,
+		InstallationID: scope.InstallationID, Timeout: min(3*time.Second, cfg.Timeout),
 		Scopes: []WorkloadOwnerScope{{AccountID: scope.Address.AccountID, ProjectID: scope.Address.ProjectID, TargetIDs: []string{scope.TargetID}}},
 	}
 	peers := make(map[string]*workloadAccess, 2)

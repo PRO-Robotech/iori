@@ -27,6 +27,7 @@ const (
 	probeHost     = "edge.example.test"
 	probeEndpoint = "https://" + probeHost + "/application/health"
 	probeID       = "bcd2057f-418c-41d8-8521-9716cea4925e"
+	probeNonce    = "bfd2057f-418c-41d8-8521-9716cea4925e"
 )
 
 func TestProbeOnConfiguredHTTPSPath(t *testing.T) {
@@ -36,10 +37,15 @@ func TestProbeOnConfiguredHTTPSPath(t *testing.T) {
 	server := probeServer(t, cert, tls.VersionTLS13, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests <- r
 		w.Header().Set(requestIDHeader, probeID)
+		w.Header().Set(NonceHeader, r.Header.Get(NonceHeader))
 		_, _ = io.WriteString(w, "healthy")
 	}))
 	client := probeClient(t, roots, server)
-	id, status, err := client.Probe(t.Context())
+	if id, status, err := client.Probe(t.Context(), strings.ToUpper(probeNonce)); id != "" || status != 0 ||
+		!errors.Is(err, errNonce) || len(requests) != 0 {
+		t.Fatalf("noncanonical nonce reached HTTPS: %q, %d, %v", id, status, err)
+	}
+	id, status, err := client.Probe(t.Context(), probeNonce)
 	if err != nil || id != probeID || status != http.StatusOK {
 		t.Fatalf("Probe() = %q, %d, %v", id, status, err)
 	}
@@ -47,6 +53,10 @@ func TestProbeOnConfiguredHTTPSPath(t *testing.T) {
 	if r.Method != http.MethodGet || r.Host != probeHost || r.RequestURI != "/application/health" ||
 		r.TLS.ServerName != probeHost || r.TLS.Version != tls.VersionTLS13 {
 		t.Fatalf("unexpected request %s %s%s through %+v", r.Method, r.Host, r.RequestURI, r.TLS)
+	}
+	if nonces := r.Header.Values(NonceHeader); len(nonces) != 1 || nonces[0] != probeNonce ||
+		r.Header.Get("Cache-Control") != "no-cache, no-store" || r.Header.Get("Pragma") != "no-cache" {
+		t.Fatalf("unexpected probe request headers: %v", r.Header)
 	}
 	for _, header := range []string{"Authorization", "Proxy-Authorization", "Cookie", "Forwarded",
 		"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Accept-Encoding", requestIDHeader} {
@@ -62,13 +72,14 @@ func TestProbeDoesNotFollowRedirects(t *testing.T) {
 	server := probeServer(t, cert, tls.VersionTLS13, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		w.Header().Set(requestIDHeader, probeID)
+		w.Header().Set(NonceHeader, r.Header.Get(NonceHeader))
 		if r.URL.Path == "/application/health" {
 			http.Redirect(w, r, "/alternate", http.StatusFound)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
-	id, status, err := probeClient(t, roots, server).Probe(t.Context())
+	id, status, err := probeClient(t, roots, server).Probe(t.Context(), probeNonce)
 	if err == nil || id != "" || status != 0 || calls.Load() != 1 {
 		t.Fatalf("Probe() = %q, %d, %v with %d requests", id, status, err, calls.Load())
 	}
@@ -99,7 +110,7 @@ func TestProbeRejectsUntrustedPeersBeforeSendingHTTP(t *testing.T) {
 				w.Header().Set(requestIDHeader, probeID)
 				w.WriteHeader(http.StatusNoContent)
 			}))
-			id, status, err := probeClient(t, roots, server).Probe(t.Context())
+			id, status, err := probeClient(t, roots, server).Probe(t.Context(), probeNonce)
 			if err == nil || id != "" || status != 0 || calls.Load() != 0 {
 				t.Fatalf("Probe() = %q, %d, %v with %d requests", id, status, err, calls.Load())
 			}
@@ -112,6 +123,7 @@ func TestProbeCancellationClosesIncompleteResponse(t *testing.T) {
 	received := make(chan struct{})
 	server := probeServer(t, cert, tls.VersionTLS13, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(requestIDHeader, probeID)
+		w.Header().Set(NonceHeader, r.Header.Get(NonceHeader))
 		w.Header().Set("Content-Length", "4")
 		_, _ = io.WriteString(w, "a")
 		w.(http.Flusher).Flush()
@@ -123,7 +135,7 @@ func TestProbeCancellationClosesIncompleteResponse(t *testing.T) {
 	defer cancel()
 	finished := make(chan error, 1)
 	go func() {
-		_, _, err := client.Probe(ctx)
+		_, _, err := client.Probe(ctx, probeNonce)
 		finished <- err
 	}()
 	select {
@@ -143,7 +155,8 @@ func TestProbeCancellationClosesIncompleteResponse(t *testing.T) {
 }
 
 func TestProbeResponseFramingAndID(t *testing.T) {
-	const ok = "HTTP/1.1 200 OK\r\n"
+	const nonceHeader = "Iori-Probe-Nonce: " + probeNonce + "\r\n"
+	const ok = "HTTP/1.1 200 OK\r\n" + nonceHeader
 	const idHeader = "Iori-Request-Id: " + probeID + "\r\n"
 	const fixed = "Content-Length: 4\r\n\r\nbody"
 	const chunked = "Transfer-Encoding: chunked\r\n\r\n"
@@ -154,7 +167,12 @@ func TestProbeResponseFramingAndID(t *testing.T) {
 	}{
 		{name: "content length", wire: ok + idHeader + fixed, status: 200},
 		{name: "chunked", wire: ok + idHeader + chunked + "4\r\nbody\r\n0\r\n\r\n", status: 200},
-		{name: "no content", wire: "HTTP/1.1 204 No Content\r\n" + idHeader + "\r\n", status: 204},
+		{name: "no content", wire: "HTTP/1.1 204 No Content\r\n" + nonceHeader + idHeader + "\r\n", status: 204},
+		{name: "missing nonce", wire: "HTTP/1.1 200 OK\r\n" + idHeader + fixed},
+		{name: "earlier cached response", wire: "HTTP/1.1 200 OK\r\n" + "Iori-Probe-Nonce: " + probeID + "\r\n" + idHeader + fixed},
+		{name: "duplicate nonce", wire: ok + nonceHeader + idHeader + fixed},
+		{name: "comma-separated nonce", wire: "HTTP/1.1 200 OK\r\n" + "Iori-Probe-Nonce: " + probeNonce + "," + probeNonce + "\r\n" + idHeader + fixed},
+		{name: "connection-scoped nonce", wire: ok + "Connection: close, iori-probe-nonce\r\n" + idHeader + fixed},
 		{name: "missing ID", wire: ok + fixed},
 		{name: "duplicate ID", wire: ok + idHeader + "iori-request-id: " + probeID + "\r\n" + fixed},
 		{name: "coalesced IDs", wire: ok + "Iori-Request-Id: " + probeID + "," + probeID + "\r\n" + fixed},
@@ -175,11 +193,11 @@ func TestProbeResponseFramingAndID(t *testing.T) {
 			strings.Repeat("a", maxBody+1) + "\r\n0\r\n\r\n"},
 		{name: "trailing ID", wire: ok + chunked + "4\r\nbody\r\n0\r\n" + idHeader + "\r\n"},
 		{name: "undeclared duplicate trailer ID", wire: ok + idHeader + chunked + "4\r\nbody\r\n0\r\n" + idHeader + "\r\n"},
-		{name: "unexpected 204 content length", wire: "HTTP/1.1 204 No Content\r\n" + idHeader + fixed},
+		{name: "unexpected 204 content length", wire: "HTTP/1.1 204 No Content\r\n" + nonceHeader + idHeader + fixed},
 		{name: "unsuccessful status", wire: "HTTP/1.1 503 Service Unavailable\r\n" + idHeader + fixed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			id, status, err := readResponse(strings.NewReader(tc.wire), &http.Request{Method: http.MethodGet})
+			id, status, err := readResponse(strings.NewReader(tc.wire), &http.Request{Method: http.MethodGet}, probeNonce)
 			if tc.status == 0 {
 				if err == nil || id != "" || status != 0 {
 					t.Fatalf("readResponse() = %q, %d, %v", id, status, err)

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/PRO-Robotech/iori/internal/routeprobe"
 )
 
 var ErrHTTPOutcomeMissing = errors.New("HTTP completion was not recorded on the verified ledger")
@@ -22,6 +24,8 @@ type HTTPOutcome struct {
 	StartedAt, CompletedAt time.Time
 	Status                 int
 	SandboxID, ContainerID string
+	ProbeNonce             string `json:",omitempty"`
+	ProbePath              string `json:",omitempty"`
 }
 
 type RecordedHTTP struct {
@@ -80,6 +84,8 @@ func canonicalHTTPOutcome(outcome HTTPOutcome) (HTTPOutcome, bool) {
 	completedAt := outcome.CompletedAt.UTC()
 	if completedAt.Before(startedAt) ||
 		outcome.Status < 200 || outcome.Status > 599 ||
+		((outcome.ProbeNonce != "" || outcome.ProbePath != "") &&
+			(!routeprobe.ValidNonce(outcome.ProbeNonce) || !routeprobe.ValidPath(outcome.ProbePath))) ||
 		!containerdIDPattern.MatchString(outcome.SandboxID) || !containerdIDPattern.MatchString(outcome.ContainerID) {
 		return HTTPOutcome{}, false
 	}

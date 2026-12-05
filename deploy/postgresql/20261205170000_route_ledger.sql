@@ -153,6 +153,7 @@ CREATE TABLE IF NOT EXISTS iori_route.active_starts (
     edge_version bigint NOT NULL CHECK (edge_version > 0),
     closed_at timestamptz NOT NULL,
     barrier_digest text COLLATE "C" NOT NULL CHECK (barrier_digest ~ '^sha256:[0-9a-f]{64}$'),
+    wal_approval_digest text COLLATE "C" NOT NULL CHECK (wal_approval_digest ~ '^sha256:[0-9a-f]{64}$'),
     valid_from timestamptz NOT NULL CHECK (valid_from >= closed_at),
     PRIMARY KEY (scope_key, snapshot_id)
 );
@@ -231,6 +232,19 @@ BEGIN
     RETURN NEW;
 END
 $completion$;
+
+CREATE OR REPLACE FUNCTION iori_route.clear_legacy_pool_provenance()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $clear_legacy_pool_provenance$
+BEGIN
+    IF NEW.pool_command_id IS NOT DISTINCT FROM OLD.pool_command_id THEN
+        NEW.pool_command_id := NULL;
+    END IF;
+    RETURN NEW;
+END
+$clear_legacy_pool_provenance$;
 
 CREATE OR REPLACE FUNCTION iori_route.snapshot_profile(p_scope jsonb, p_controller_id text)
 RETURNS boolean
@@ -489,7 +503,7 @@ $read_active$;
 
 CREATE OR REPLACE FUNCTION iori_route.begin_active(
     p_scope_key text, p_scope jsonb, p_generation bigint, p_revision bigint, p_targets_digest text,
-    p_component_id text, p_snapshot_id text, p_controller_id text, p_endpoint text
+    p_component_id text, p_snapshot_id text, p_controller_id text, p_endpoint text, p_wal_approval_digest text
 )
 RETURNS jsonb
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -506,6 +520,9 @@ DECLARE
 BEGIN
     current_route := iori_route.lock_active_route(p_scope_key, p_scope, p_generation, p_revision, p_targets_digest,
         p_component_id, p_snapshot_id, p_controller_id, p_endpoint);
+    IF (p_wal_approval_digest COLLATE "C" ~ '^sha256:[0-9a-f]{64}$') IS NOT TRUE THEN
+        RAISE EXCEPTION 'invalid active route WAL approval' USING ERRCODE = 'invalid_parameter_value';
+    END IF;
     IF current_route.scope_key IS NULL THEN
         RETURN NULL;
     END IF;
@@ -534,7 +551,7 @@ BEGIN
     PERFORM FROM ONLY iori_route.commands AS publication
     WHERE publication.scope_key = p_scope_key AND publication.command_id = current_route.pool_command_id
       AND publication.edge_version <= current_route.edge_version AND current_route.pool <> '[]'::jsonb
-      AND publication.workload_provenance->>'ComponentID' = p_component_id
+      AND (publication.workload_provenance->>'ComponentID') COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'
       AND pg_catalog.jsonb_array_length(publication.workload_provenance->'Instances')
           = pg_catalog.jsonb_array_length(current_route.pool)
       AND NOT EXISTS (SELECT FROM ONLY iori_route.commands AS newer
@@ -559,9 +576,11 @@ BEGIN
         IF started.valid_from > sampled_at THEN
             RETURN NULL;
         END IF;
-        IF (started.edge_version, started.closed_at, started.barrier_digest) =
-            (current_route.edge_version, current_route.closed_at, current_route.barrier_digest) THEN
+        IF (started.edge_version, started.closed_at, started.barrier_digest, started.wal_approval_digest) =
+            (current_route.edge_version, current_route.closed_at, current_route.barrier_digest, p_wal_approval_digest) THEN
             valid_from := started.valid_from;
+        ELSIF started.valid_from = sampled_at THEN
+            RETURN NULL;
         END IF;
     END IF;
 
@@ -574,9 +593,9 @@ BEGIN
             RAISE EXCEPTION 'active route snapshot starts exhausted' USING ERRCODE = 'check_violation';
         END IF;
         INSERT INTO iori_route.active_starts (scope_key, snapshot_id, query_scope, endpoint, edge_version,
-            closed_at, barrier_digest, valid_from)
+            closed_at, barrier_digest, wal_approval_digest, valid_from)
         VALUES (p_scope_key, p_snapshot_id, query_scope, p_endpoint, current_route.edge_version,
-            current_route.closed_at, current_route.barrier_digest, sampled_at)
+            current_route.closed_at, current_route.barrier_digest, p_wal_approval_digest, sampled_at)
         RETURNING active_starts.valid_from INTO valid_from;
         IF NOT FOUND OR valid_from IS DISTINCT FROM sampled_at THEN
             RAISE EXCEPTION 'active route snapshot start was not persisted unchanged' USING ERRCODE = 'check_violation';
@@ -591,7 +610,8 @@ $begin_active$;
 CREATE OR REPLACE FUNCTION iori_route.capture_active(
     p_scope_key text, p_scope jsonb, p_generation bigint, p_revision bigint, p_targets_digest text,
     p_component_id text, p_snapshot_id text, p_controller_id text, p_endpoint text,
-    p_edge_version bigint, p_valid_from timestamptz, p_probe_request_id text, p_probe_status integer
+    p_edge_version bigint, p_valid_from timestamptz, p_probe_request_id text, p_probe_status integer,
+    p_wal_approval_digest text, p_probe_nonce text, p_probe_path text
 )
 RETURNS jsonb
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -620,6 +640,9 @@ BEGIN
     current_route := iori_route.lock_active_route(p_scope_key, p_scope, p_generation, p_revision, p_targets_digest,
         p_component_id, p_snapshot_id, p_controller_id, p_endpoint);
     IF (p_edge_version > 0 AND p_probe_request_id COLLATE "C" ~ opaque_id AND p_probe_status BETWEEN 200 AND 299
+        AND p_wal_approval_digest COLLATE "C" ~ digest
+        AND p_probe_nonce COLLATE "C" ~ '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+        AND pg_catalog.octet_length(p_probe_path) BETWEEN 1 AND 512 AND p_probe_path COLLATE "C" ~ '^/[^?#[:space:]]*$'
         AND p_valid_from >= '1970-01-01 00:00:01+00'::timestamptz
         AND p_valid_from < '10000-01-01 00:00:00+00'::timestamptz) IS NOT TRUE THEN
         RAISE EXCEPTION 'invalid active route probe selector' USING ERRCODE = 'invalid_parameter_value';
@@ -636,14 +659,13 @@ BEGIN
     FROM ONLY iori_route.active_snapshots AS existing
     WHERE existing.scope_key = p_scope_key AND existing.snapshot_id = p_snapshot_id;
     IF FOUND THEN
-        IF saved.snapshot->'Query' IS DISTINCT FROM query_scope OR saved.snapshot->>'Endpoint' IS DISTINCT FROM p_endpoint
-            OR saved.snapshot->'EdgeVersion' IS DISTINCT FROM pg_catalog.to_jsonb(p_edge_version)
-            OR saved.snapshot->>'ValidFrom' IS DISTINCT FROM interval_start OR saved.probe_request_id IS DISTINCT FROM p_probe_request_id
-            OR saved.snapshot #>> '{Probe,Outcome,Status}' IS DISTINCT FROM p_probe_status::text THEN
+        IF saved.snapshot->'Query' IS DISTINCT FROM query_scope OR saved.snapshot->>'Endpoint' IS DISTINCT FROM p_endpoint THEN
             RAISE EXCEPTION 'active route snapshot ID refers to a different report' USING ERRCODE = 'unique_violation';
         END IF;
         IF saved.closed_at IS DISTINCT FROM current_route.closed_at
-            OR saved.barrier_digest IS DISTINCT FROM current_route.barrier_digest THEN
+            OR saved.barrier_digest IS DISTINCT FROM current_route.barrier_digest
+            OR saved.snapshot->'EdgeVersion' IS DISTINCT FROM pg_catalog.to_jsonb(p_edge_version)
+            OR saved.snapshot->>'ValidFrom' IS DISTINCT FROM interval_start THEN
             RETURN NULL;
         END IF;
         RETURN saved.snapshot;
@@ -653,8 +675,8 @@ BEGIN
     FROM ONLY iori_route.active_starts AS existing
     WHERE existing.scope_key = p_scope_key AND existing.snapshot_id = p_snapshot_id;
     IF NOT FOUND OR current_route.edge_version <> p_edge_version
-        OR (started.edge_version, started.closed_at, started.barrier_digest, started.valid_from) IS DISTINCT FROM
-           (p_edge_version, current_route.closed_at, current_route.barrier_digest, p_valid_from)
+        OR (started.edge_version, started.closed_at, started.barrier_digest, started.valid_from, started.wal_approval_digest)
+           IS DISTINCT FROM (p_edge_version, current_route.closed_at, current_route.barrier_digest, p_valid_from, p_wal_approval_digest)
         OR pg_catalog.clock_timestamp() >= p_valid_from + interval '15 seconds' THEN
         RETURN NULL;
     END IF;
@@ -675,6 +697,7 @@ BEGIN
             'RequestID', p_probe_request_id, 'Backend', probe.backend)
         AND probe.http_outcome->>'Status' = p_probe_status::text
         AND pg_catalog.jsonb_typeof(probe.http_outcome->'Status') = 'number'
+        AND probe.http_outcome->>'ProbeNonce' = p_probe_nonce AND probe.http_outcome->>'ProbePath' = p_probe_path
         AND (probe.http_outcome->>'StartedAt') COLLATE "C" ~ utc_stamp
         AND (probe.http_outcome->>'CompletedAt') COLLATE "C" ~ utc_stamp
         AND (probe.http_outcome->>'SandboxID') COLLATE "C" ~ '^[0-9a-f]{64}$'
@@ -706,11 +729,12 @@ BEGIN
         FROM pending
         GROUP BY pending.backend, pending.pool_command_id
     ), facts AS (
-        SELECT source.*, publication.workload_provenance->>'TargetID' AS target_id, evidence.instance,
+        SELECT source.*, publication.workload_provenance->>'TargetID' AS target_id,
+            publication.workload_provenance->>'ComponentID' AS component_id, evidence.instance,
             (source.valid_dispatch AND source.last_edge_version <= p_edge_version
              AND publication.edge_version <= source.first_edge_version
              AND (publication.workload_provenance->>'TargetID') COLLATE "C" ~ opaque_id
-             AND publication.workload_provenance->>'ComponentID' = p_component_id
+             AND (publication.workload_provenance->>'ComponentID') COLLATE "C" ~ opaque_id
              AND (publication.workload_provenance->>'SnapshotID') COLLATE "C" ~ opaque_id
              AND CASE WHEN (publication.workload_provenance->>'ObservedAt') COLLATE "C" ~ utc_stamp
                    THEN (publication.workload_provenance->>'ObservedAt')::timestamptz <= p_valid_from
@@ -738,6 +762,8 @@ BEGIN
                        AND (evidence.instance->>'Revision') COLLATE "C" ~ positive_integer
                    THEN (evidence.instance->>'Generation')::numeric <= p_generation
                     AND (evidence.instance->>'Revision')::numeric <= p_revision
+                    AND ((evidence.instance->>'Revision')::numeric < p_revision
+                         OR publication.workload_provenance->>'ComponentID' = p_component_id)
                    ELSE false END) IS TRUE AS valid
         FROM sources AS source
         LEFT JOIN ONLY iori_route.commands AS publication
@@ -751,7 +777,7 @@ BEGIN
         SELECT backend, pg_catalog.bool_or(accepting) AS accepting, pg_catalog.sum(in_flight) AS in_flight,
             pg_catalog.min(instance::text)::jsonb AS instance,
             (pg_catalog.count(*) FILTER (WHERE accepting) <= 1 AND pg_catalog.bool_and(valid)
-             AND pg_catalog.count(DISTINCT pg_catalog.jsonb_build_array(target_id, instance)) = 1) AS valid
+             AND pg_catalog.count(DISTINCT pg_catalog.jsonb_build_array(target_id, component_id, instance)) = 1) AS valid
         FROM facts GROUP BY backend LIMIT 101
     )
     SELECT (pg_catalog.count(*) BETWEEN 1 AND 100 AND pg_catalog.bool_and(valid)
@@ -795,6 +821,8 @@ CREATE OR REPLACE TRIGGER require_durable_write BEFORE INSERT OR UPDATE ON iori_
     FOR EACH ROW EXECUTE FUNCTION iori_route.require_durable_write();
 CREATE OR REPLACE TRIGGER stamp_closed_fence BEFORE INSERT OR UPDATE ON iori_route.routes
     FOR EACH ROW EXECUTE FUNCTION iori_route.stamp_closed_fence();
+CREATE OR REPLACE TRIGGER clear_legacy_pool_provenance BEFORE UPDATE OF pool ON iori_route.routes
+    FOR EACH ROW EXECUTE FUNCTION iori_route.clear_legacy_pool_provenance();
 CREATE OR REPLACE TRIGGER require_durable_write BEFORE INSERT ON iori_route.commands
     FOR EACH ROW EXECUTE FUNCTION iori_route.require_durable_write();
 CREATE OR REPLACE TRIGGER require_durable_write BEFORE INSERT OR UPDATE ON iori_route.requests
@@ -810,6 +838,7 @@ CREATE OR REPLACE TRIGGER guard_request_completion BEFORE INSERT OR UPDATE ON io
 
 ALTER TABLE iori_route.routes ENABLE ALWAYS TRIGGER require_durable_write;
 ALTER TABLE iori_route.routes ENABLE ALWAYS TRIGGER stamp_closed_fence;
+ALTER TABLE iori_route.routes ENABLE ALWAYS TRIGGER clear_legacy_pool_provenance;
 ALTER TABLE iori_route.commands ENABLE ALWAYS TRIGGER require_durable_write;
 ALTER TABLE iori_route.requests ENABLE ALWAYS TRIGGER require_durable_write;
 ALTER TABLE iori_route.retired_snapshots ENABLE ALWAYS TRIGGER require_durable_write;
@@ -822,12 +851,13 @@ REVOKE ALL ON iori_route.routes, iori_route.commands, iori_route.requests
     FROM PUBLIC, iori_route_runtime, iori_route_snapshot_reader, iori_route_snapshot_collector CASCADE;
 REVOKE ALL ON FUNCTION iori_route.require_durable_write(), iori_route.guard_request_completion(), iori_route.stamp_closed_fence()
     FROM PUBLIC, iori_route_runtime, iori_route_snapshot_reader, iori_route_snapshot_collector CASCADE;
+REVOKE ALL ON FUNCTION iori_route.clear_legacy_pool_provenance() FROM PUBLIC CASCADE;
 REVOKE ALL ON FUNCTION iori_route.snapshot_profile(jsonb, text), iori_route.read_retired(text, jsonb, text[]),
     iori_route.capture_retired(text, jsonb, bigint, bigint, bigint, text, text, text) FROM PUBLIC CASCADE;
 REVOKE ALL ON FUNCTION iori_route.active_profile(jsonb, text), iori_route.read_active(text, jsonb, text[]),
     iori_route.lock_active_route(text, jsonb, bigint, bigint, text, text, text, text, text),
-    iori_route.begin_active(text, jsonb, bigint, bigint, text, text, text, text, text),
-    iori_route.capture_active(text, jsonb, bigint, bigint, text, text, text, text, text, bigint, timestamptz, text, integer)
+    iori_route.begin_active(text, jsonb, bigint, bigint, text, text, text, text, text, text),
+    iori_route.capture_active(text, jsonb, bigint, bigint, text, text, text, text, text, bigint, timestamptz, text, integer, text, text, text)
     FROM PUBLIC CASCADE;
 
 -- Reapplication removes earlier grants and DBA default privileges from the
@@ -844,8 +874,9 @@ DECLARE
         'iori_route.active_profile(jsonb,text)'::regprocedure,
         'iori_route.read_active(text,jsonb,text[])'::regprocedure,
         'iori_route.lock_active_route(text,jsonb,bigint,bigint,text,text,text,text,text)'::regprocedure,
-        'iori_route.begin_active(text,jsonb,bigint,bigint,text,text,text,text,text)'::regprocedure,
-        'iori_route.capture_active(text,jsonb,bigint,bigint,text,text,text,text,text,bigint,timestamptz,text,integer)'::regprocedure];
+        'iori_route.begin_active(text,jsonb,bigint,bigint,text,text,text,text,text,text)'::regprocedure,
+        'iori_route.capture_active(text,jsonb,bigint,bigint,text,text,text,text,text,bigint,timestamptz,text,integer,text,text,text)'::regprocedure,
+        'iori_route.clear_legacy_pool_provenance()'::regprocedure];
 BEGIN
     SELECT nspowner INTO STRICT ledger_owner FROM pg_catalog.pg_namespace WHERE nspname = 'iori_route';
     IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE oid = ledger_owner AND rolname = current_user)
@@ -926,8 +957,8 @@ BEGIN
         GRANT USAGE ON SCHEMA iori_route TO iori_route_active_reader, iori_route_active_collector;
         GRANT EXECUTE ON FUNCTION iori_route.active_profile(jsonb, text) TO iori_route_active_reader, iori_route_active_collector;
         GRANT EXECUTE ON FUNCTION iori_route.read_active(text, jsonb, text[]) TO iori_route_active_reader;
-        GRANT EXECUTE ON FUNCTION iori_route.begin_active(text, jsonb, bigint, bigint, text, text, text, text, text),
-            iori_route.capture_active(text, jsonb, bigint, bigint, text, text, text, text, text, bigint, timestamptz, text, integer)
+        GRANT EXECUTE ON FUNCTION iori_route.begin_active(text, jsonb, bigint, bigint, text, text, text, text, text, text),
+            iori_route.capture_active(text, jsonb, bigint, bigint, text, text, text, text, text, bigint, timestamptz, text, integer, text, text, text)
             TO iori_route_active_collector;
     END IF;
 END

@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -22,6 +23,19 @@ import (
 )
 
 const activeCollectorPeer = "spiffe://d6.test/controller/active-edge"
+
+func TestActiveRouteOwnerUsesSeparateCaptureBudget(t *testing.T) {
+	cfg, _ := activeRouteOwnerFixture(t)
+	cfg.Timeout = 10 * time.Second
+	journal := new(activeRouteJournalTest)
+	if _, err := NewActiveRouteOwner(cfg, journal); err != nil {
+		t.Fatalf("active collector's configured timeout refused: %v", err)
+	}
+	cfg.ControllerURI, cfg.ControllerID = "", ""
+	if _, err := NewActiveRouteOwner(cfg, journal); !errors.Is(err, errOwnerConfig) {
+		t.Fatalf("passive reader accepted a collector timeout: %v", err)
+	}
+}
 
 func TestActiveRouteOwnerCapturesAndPassivelyReadsExactEvidence(t *testing.T) {
 	cfg, packet := activeRouteOwnerFixture(t)

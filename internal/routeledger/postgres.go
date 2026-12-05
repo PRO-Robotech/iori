@@ -92,6 +92,7 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 	// Hash the trigger bodies as stored in pg_proc by the route SQL contract.
 	const completionGuard = "509480e4a47aa6ef683889165c9cb8b69345e4d21a562922ec7e9924593fe415"
 	const fenceCheckpoint = "b95684c4bf673fc1198bc29acdfd5fe05e918eec50afdb385b0c1601569a1585"
+	const poolProvenanceGuard = "90e1cae9aa021c3314e5de5e0f7df2bda626b376050b3789544ab1d166a49a83"
 	const sql = `SELECT current_user = session_user AND login.rolcanlogin AND NOT runtime.rolcanlogin
 		AND pg_catalog.pg_has_role(session_user, runtime.oid, 'USAGE')
 		AND NOT EXISTS (
@@ -190,6 +191,16 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 					AND code.proconfig = ARRAY['search_path=pg_catalog, pg_temp']
 					AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(code.prosrc, 'UTF8')), 'hex') = $3
 				))
+				AND (relation.relname <> 'routes' OR EXISTS (
+					SELECT FROM pg_catalog.pg_trigger AS guard JOIN pg_catalog.pg_proc AS code ON code.oid = guard.tgfoid
+					JOIN pg_catalog.pg_attribute AS pool ON pool.attrelid = relation.oid AND pool.attname = 'pool' AND NOT pool.attisdropped
+					WHERE guard.tgrelid = relation.oid AND guard.tgname = 'clear_legacy_pool_provenance' AND guard.tgenabled = 'A'
+					AND guard.tgfoid = 'iori_route.clear_legacy_pool_provenance()'::regprocedure AND guard.tgtype = 19
+					AND guard.tgqual IS NULL AND guard.tgattr::text = pool.attnum::text AND guard.tgnargs = 0
+					AND NOT code.prosecdef AND NOT pg_catalog.pg_has_role(session_user, code.proowner, 'MEMBER')
+					AND code.proconfig = ARRAY['search_path=pg_catalog, pg_temp']
+					AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(code.prosrc, 'UTF8')), 'hex') = $4
+				))
 				AND (relation.relname <> 'retired_snapshots' OR EXISTS (
 					SELECT FROM pg_catalog.pg_attribute AS col
 					WHERE col.attrelid = relation.oid AND col.attname = 'snapshot'
@@ -231,7 +242,7 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 	WHERE login.rolname = session_user AND runtime.rolname = 'iori_route_runtime'
 		AND database.datname = pg_catalog.current_database() AND schema.nspname = 'iori_route'`
 	var allowed bool
-	if err := conn.QueryRow(ctx, sql, routeDurableWriteHash, completionGuard, fenceCheckpoint).Scan(&allowed); err != nil || !allowed {
+	if err := conn.QueryRow(ctx, sql, routeDurableWriteHash, completionGuard, fenceCheckpoint, poolProvenanceGuard).Scan(&allowed); err != nil || !allowed {
 		return ErrUnavailable
 	}
 	return nil

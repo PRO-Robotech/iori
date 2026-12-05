@@ -17,7 +17,9 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
+	"github.com/PRO-Robotech/iori/internal/routeprobe"
 	"github.com/google/uuid"
+	"golang.org/x/net/http/httpguts"
 )
 
 const maxMessageBody = 16 << 20
@@ -120,6 +122,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeRequestError(w, err)
 		return
 	}
+	nonce, probePath, valid := probeRequest(r, request)
+	if !valid {
+		writeRequestError(w, errInvalidRequest)
+		return
+	}
+	request.Header.Del(routeprobe.NonceHeader)
 	request.Host = cfg.Hostname
 	request.Header.Set("X-Forwarded-Proto", "https")
 	id, err := uuid.NewRandom()
@@ -160,20 +168,49 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	outcome.StartedAt = startedAt
+	outcome.ProbeNonce, outcome.ProbePath = nonce, probePath
 	if !h.confirmOutcome(dispatch, claim, outcome) {
 		http.Error(w, "route unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	reply.headers.Del(routeprobe.NonceHeader)
 	for name, values := range reply.headers {
 		for _, value := range values {
 			w.Header().Add(name, value)
 		}
 	}
 	w.Header().Set(RequestIDHeader, claim.RequestID)
+	if nonce != "" {
+		w.Header().Set(routeprobe.NonceHeader, nonce)
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	w.WriteHeader(reply.status)
 	if len(reply.body) != 0 {
 		_, _ = w.Write(reply.body)
 	}
+}
+
+func probeRequest(incoming, prepared *http.Request) (nonce, probePath string, valid bool) {
+	// prepareRequest canonicalizes and removes connection-specific headers.
+	// Reject a nonce explicitly scoped to the incoming HTTP connection.
+	values := prepared.Header.Values(routeprobe.NonceHeader)
+	if len(values) == 0 {
+		return "", "", len(incoming.Header.Values(routeprobe.NonceHeader)) == 0
+	}
+	if len(values) != 1 || !routeprobe.ValidNonce(values[0]) ||
+		httpguts.HeaderValuesContainsToken(incoming.Header.Values("Connection"), routeprobe.NonceHeader) ||
+		prepared.Method != http.MethodGet || prepared.URL.RawQuery != "" || prepared.URL.ForceQuery ||
+		prepared.ContentLength != 0 || len(incoming.TransferEncoding) != 0 {
+		return "", "", false
+	}
+	probePath = prepared.URL.EscapedPath()
+	if probePath == "" {
+		probePath = "/"
+	}
+	if !routeprobe.ValidPath(probePath) {
+		return "", "", false
+	}
+	return values[0], probePath, true
 }
 
 func (h *Handler) confirmOutcome(ctx context.Context, claim routeledger.Claim, outcome routeledger.HTTPOutcome) bool {

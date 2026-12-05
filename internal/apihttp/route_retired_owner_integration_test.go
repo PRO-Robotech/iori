@@ -18,7 +18,9 @@ import (
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	"github.com/jackc/pgx/v5"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -46,10 +48,12 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	const apiRole, plannerRole, ledgerRole = "iori_d6_native_api", "iori_d6_native_planner", "iori_d6_native_route"
 	const readerRole, collectorRole = "iori_d6_native_reader", "iori_d6_native_collector"
 	const foreignReaderRole, foreignCollectorRole = "iori_d6_native_foreign_reader", "iori_d6_native_foreign_collector"
+	const activeReaderRole, activeCollectorRole = "iori_d6_native_active_reader", "iori_d6_native_active_collector"
 	roles := []struct{ name, group string }{
 		{apiRole, "iori_runtime"}, {plannerRole, "iori_placement_runtime"}, {ledgerRole, "iori_route_runtime"},
 		{readerRole, "iori_route_snapshot_reader"}, {collectorRole, "iori_route_snapshot_collector"},
 		{foreignReaderRole, "iori_route_snapshot_reader"}, {foreignCollectorRole, "iori_route_snapshot_collector"},
+		{activeReaderRole, "iori_route_active_reader"}, {activeCollectorRole, "iori_route_active_collector"},
 	}
 	cluster := testPool(t, socket, "iori_dl01_admin")
 	t.Cleanup(func() {
@@ -88,6 +92,12 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'iori_route_snapshot_collector') THEN
 			CREATE ROLE iori_route_snapshot_collector NOLOGIN;
 		END IF;
+		IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'iori_route_active_reader') THEN
+			CREATE ROLE iori_route_active_reader NOLOGIN;
+		END IF;
+		IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'iori_route_active_collector') THEN
+			CREATE ROLE iori_route_active_collector NOLOGIN;
+		END IF;
 	END $$`)
 	for _, role := range roles {
 		mustExec(t, cluster, "CREATE ROLE "+pgx.Identifier{role.name}.Sanitize()+" LOGIN IN ROLE "+pgx.Identifier{role.group}.Sanitize())
@@ -104,7 +114,8 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	mustExec(t, ledgerAdmin, string(ledgerSQL), pgx.QueryExecModeSimpleProtocol)
 	mustExec(t, admin, "GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_placement_runtime")
 	mustExec(t, ledgerAdmin, `GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system()
-		TO iori_route_runtime, iori_route_snapshot_reader, iori_route_snapshot_collector`)
+		TO iori_route_runtime, iori_route_snapshot_reader, iori_route_snapshot_collector,
+		iori_route_active_reader, iori_route_active_collector`)
 	mustExec(t, admin, `INSERT INTO iori.applications (account_id, project_id, application_id, name, confirmed)
 		VALUES ($1,$2,$3,'native-retirement',true)`, fixtureAccount, fixtureProject, fixtureApplication)
 	mustExec(t, admin, `INSERT INTO iori.environments (account_id, project_id, application_id, environment_id, name, confirmed)
@@ -120,10 +131,13 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	const reader = "spiffe://fixture.iori/services/iori-retired-route"
 	const placementPeer = "spiffe://fixture.iori/owners/placement"
 	const routePeer = "spiffe://fixture.iori/owners/retired-route"
+	const activeRoutePeer = "spiffe://fixture.iori/owners/active-route"
 	const poolPlacementReader = "spiffe://fixture.iori/route-effect/placement"
 	const poolWorkloadReader = "spiffe://fixture.iori/route-effect/workload"
 	const workloadPeer = "spiffe://fixture.iori/owners/workload"
 	const routeVersion = "v1"
+	const componentID = "catalog"
+	const endpoint = "https://catalog.example.test/"
 	routeA := store.FenceTarget{Kind: "routes", TargetID: fixtureRouteA}
 	routeB := store.FenceTarget{Kind: "routes", TargetID: fixtureRouteB}
 	workload := store.FenceTarget{Kind: "workloads", TargetID: "fixture-owner-a"}
@@ -134,7 +148,7 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	address := store.Address{AccountID: fixtureAccount, ProjectID: fixtureProject, ApplicationID: fixtureApplication, EnvironmentID: fixtureEnvironment}
 	scope := routeledger.Scope{InstallationID: fenceAudience, TargetID: routeA.TargetID, Address: address,
 		RouteID: fixtureRouteA, RouteVersion: routeVersion}
-	openObserver := func(binding routeledger.Scope, readerLogin, collectorLogin string) *routeledger.RetiredStore {
+	bindObserver := func(binding routeledger.Scope, readerLogin, collectorLogin string) {
 		t.Helper()
 		body, err := json.Marshal(binding)
 		if err != nil {
@@ -143,6 +157,10 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		mustExec(t, ledgerAdmin, `INSERT INTO iori_route.snapshot_access (login_oid, scope, controller_id)
 			VALUES ($1::text::regrole::oid, $3::jsonb, NULL), ($2::text::regrole::oid, $3::jsonb, $4)`,
 			readerLogin, collectorLogin, body, controllerA)
+	}
+	openObserver := func(binding routeledger.Scope, readerLogin, collectorLogin string) *routeledger.RetiredStore {
+		t.Helper()
+		bindObserver(binding, readerLogin, collectorLogin)
 		observer, err := routeledger.OpenRetired(ctx, testPoolInDB(t, socket, readerLogin, ledgerDB).Config(),
 			testPoolInDB(t, socket, collectorLogin, ledgerDB).Config(), auth, binding, controllerA)
 		if err != nil {
@@ -152,6 +170,14 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		return observer
 	}
 	observer := openObserver(scope, readerRole, collectorRole)
+	bindObserver(scope, activeReaderRole, activeCollectorRole)
+	activeReaderConfig := testPoolInDB(t, socket, activeReaderRole, ledgerDB).Config()
+	activeConfig := routeledger.ActiveStoreConfig{Scope: scope, ComponentID: componentID, Endpoint: endpoint}
+	activeReader, err := routeledger.OpenActive(ctx, activeReaderConfig, nil, auth, activeConfig)
+	if err != nil {
+		t.Fatalf("open scoped active route reader: %v", err)
+	}
+	t.Cleanup(activeReader.Close)
 	profile := effectreadback.FixedPlacementProfile{
 		Address: effectreadback.FixedPlacementAddress(address),
 		Readers: []string{reader, poolPlacementReader}, Controllers: []string{controllerA}, Targets: targets, WorkloadTargetID: workload.TargetID,
@@ -188,18 +214,21 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	workloadHistory := d6SnapshotDatabase(t, socket)
-	workloadOwner, err := effectreadback.NewWorkloadOwner(effectreadback.WorkloadOwnerConfig{InstallationID: fenceAudience, CallerURI: poolWorkloadReader,
-		Scopes: []effectreadback.WorkloadOwnerScope{{AccountID: fixtureAccount, ProjectID: fixtureProject, TargetIDs: []string{workload.TargetID}}},
-	}, workloadHistory)
-	if err != nil {
-		t.Fatal(err)
+	workloadOwnerConfig := func(id, peer string) effectreadback.OwnerConfig {
+		t.Helper()
+		workloadOwner, err := effectreadback.NewWorkloadOwner(effectreadback.WorkloadOwnerConfig{InstallationID: fenceAudience, CallerURI: peer,
+			Scopes: []effectreadback.WorkloadOwnerScope{{AccountID: fixtureAccount, ProjectID: fixtureProject, TargetIDs: []string{workload.TargetID}}},
+		}, workloadHistory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		server, roots, certificate := serveD6MTLSOwner(t, workloadPeer, peer, workloadOwner.ServeHTTP)
+		return effectreadback.OwnerConfig{ID: id, Origin: server.URL, PeerURI: workloadPeer, RootCAs: roots, ClientCertificate: certificate}
 	}
-	workloadServer, workloadRoots, workloadCert := serveD6MTLSOwner(t, workloadPeer, poolWorkloadReader, workloadOwner.ServeHTTP)
 	poolEvidence, err := effectreadback.New(effectreadback.Config{
 		InstallationID: fenceAudience,
-		Owners: []effectreadback.OwnerConfig{{ID: "pool-workload", Origin: workloadServer.URL, PeerURI: workloadPeer,
-			RootCAs: workloadRoots, ClientCertificate: workloadCert}},
-		Targets: []effectreadback.TargetBinding{{Target: workload, OwnerID: "pool-workload"}},
+		Owners:         []effectreadback.OwnerConfig{workloadOwnerConfig("pool-workload", poolWorkloadReader)},
+		Targets:        []effectreadback.TargetBinding{{Target: workload, OwnerID: "pool-workload"}},
 	}, poolResolver)
 	if err != nil {
 		t.Fatal(err)
@@ -211,12 +240,22 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	routeServer, routeRoots, routeCert := serveD6MTLSOwner(t, routePeer, reader, routeOwner.ServeHTTP)
+	activeRouteOwner, err := effectreadback.NewActiveRouteOwner(effectreadback.ActiveRouteOwnerConfig{
+		Scope: scope, ComponentID: componentID, Endpoint: endpoint, ReaderURI: reader,
+	}, activeReader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeServer, activeRoots, activeCert := serveD6MTLSOwner(t, activeRoutePeer, reader, activeRouteOwner.ServeHTTP)
 	evidence, err := effectreadback.New(effectreadback.Config{
 		InstallationID: fenceAudience,
-		Owners: []effectreadback.OwnerConfig{{
-			ID: "native-route", Origin: routeServer.URL, PeerURI: routePeer, RootCAs: routeRoots, ClientCertificate: routeCert,
-		}},
-		Targets: []effectreadback.TargetBinding{{Target: routeA, OwnerID: "native-route"}},
+		Owners: []effectreadback.OwnerConfig{
+			{ID: "native-retired-route", Origin: routeServer.URL, PeerURI: routePeer, RootCAs: routeRoots, ClientCertificate: routeCert},
+			{ID: "native-active-route", Origin: activeServer.URL, PeerURI: activeRoutePeer, RootCAs: activeRoots, ClientCertificate: activeCert},
+			workloadOwnerConfig("native-status-workload", reader),
+		},
+		Targets:           []effectreadback.TargetBinding{{Target: routeA, OwnerID: "native-active-route"}, {Target: workload, OwnerID: "native-status-workload"}},
+		RetirementTargets: []effectreadback.TargetBinding{{Target: routeA, OwnerID: "native-retired-route"}},
 	}, resolver)
 	if err != nil {
 		t.Fatal(err)
@@ -290,8 +329,7 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		}
 		return target
 	}
-	var lastPoolObservation time.Time
-	poolObservation := func(target *ioriv1.ControllerTarget, backend routeledger.Backend, ready bool) time.Time {
+	publishWorkload := func(target *ioriv1.ControllerTarget, backend routeledger.Backend, ready bool, snapshotID string, observed time.Time) {
 		t.Helper()
 		current := target.GetCurrent()
 		component := current.GetSpec().GetComponents()[0]
@@ -300,12 +338,6 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		if err != nil || fingerprint.GetComponentId() != component.GetComponentId() {
 			t.Fatalf("workload desired image or fingerprint missing: %v", err)
 		}
-		if !lastPoolObservation.IsZero() {
-			mustExec(t, ledgerAdmin, "SELECT pg_catalog.pg_sleep_until($1)", lastPoolObservation.Add(time.Millisecond))
-		}
-		measured := time.Now().UTC()
-		observed := measured.Truncate(time.Millisecond)
-		lastPoolObservation = observed
 		p := d6InstancesPayload(statusevidence.Instance{InstanceID: backend.PodUID, Generation: target.GetTarget().GetGeneration(),
 			Revision: current.GetRevision(), Backend: backend, ImageDigest: image.Digest, RuntimeImageDigest: image.Digest,
 			AppliedFingerprint: fingerprint.GetFingerprint()})
@@ -319,11 +351,21 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 				ComponentID: component.GetComponentId(), InstanceIDs: []string{backend.PodUID},
 				Scope: statusevidence.Scope{Address: address, AssignmentGeneration: target.GetTarget().GetGeneration(),
 					SpecRevision: current.GetRevision(), ProtectedTargetsDigest: target.GetProtectedTargetsDigest()}},
-			SnapshotID: fmt.Sprintf("pool-workload-%d-%t", current.GetRevision(), ready), MeasuredAt: measured,
+			SnapshotID: snapshotID, MeasuredAt: time.Now().UTC(),
 			ValidFrom: observed, ValidThrough: observed, Data: data,
 		}); err != nil {
 			t.Fatalf("persist workload observation: %v", err)
 		}
+	}
+	var lastPoolObservation time.Time
+	poolObservation := func(target *ioriv1.ControllerTarget, backend routeledger.Backend, ready bool) time.Time {
+		t.Helper()
+		if !lastPoolObservation.IsZero() {
+			mustExec(t, ledgerAdmin, "SELECT pg_catalog.pg_sleep_until($1)", lastPoolObservation.Add(time.Millisecond))
+		}
+		observed := time.Now().UTC().Truncate(time.Millisecond)
+		lastPoolObservation = observed
+		publishWorkload(target, backend, ready, fmt.Sprintf("pool-workload-%d-%t", target.GetCurrent().GetRevision(), ready), observed)
 		return observed
 	}
 	poolRequest := func(action, id string, fence routeledger.FenceState, backend routeledger.Backend, observation time.Time) retiredRouteControlRequest {
@@ -471,6 +513,86 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	if result := control.post(t, publish, http.StatusOK); result.EdgeVersion != state.EdgeVersion+1 {
 		t.Fatalf("verified pool edge version = %d, want %d", result.EdgeVersion, state.EdgeVersion+1)
 	}
+	// The fixture supplies the network probe, while the production journal
+	// admits, binds and completes the request through its scoped SQL roles.
+	activeConfig.ControllerID = controllerA
+	activeConfig.Probe = activeStatusProbeFixture(func(probeCtx context.Context, nonce string) (string, int, error) {
+		const receipt = "native-active-probe"
+		started := time.Now().UTC().Truncate(time.Microsecond)
+		claim, err := ledger.Admit(probeCtx, scope, receipt)
+		if err != nil {
+			return "", 0, err
+		}
+		completed := time.Now().UTC().Truncate(time.Millisecond).Add(time.Millisecond)
+		if _, err := ledgerAdmin.Exec(probeCtx, "SELECT pg_catalog.pg_sleep_until($1)", completed); err != nil {
+			return "", 0, err
+		}
+		err = ledger.CompleteHTTP(probeCtx, scope, claim, routeledger.HTTPOutcome{
+			StartedAt: started, CompletedAt: completed, Status: http.StatusOK,
+			SandboxID: strings.Repeat("a", 64), ContainerID: strings.Repeat("b", 64),
+			ProbeNonce: nonce, ProbePath: "/",
+		})
+		return receipt, http.StatusOK, err
+	})
+	activeCollector, err := routeledger.OpenActive(ctx, activeReaderConfig,
+		testPoolInDB(t, socket, activeCollectorRole, ledgerDB).Config(), auth, activeConfig)
+	if err != nil {
+		t.Fatalf("open scoped active route collector: %v", err)
+	}
+	t.Cleanup(activeCollector.Close)
+	activeQuery := routeledger.ActiveQuery{Scope: scope, Generation: 1, Revision: 1, TargetsDigest: digest, ComponentID: componentID}
+	activeSnapshot, err := activeCollector.CaptureActive(ctx, activeQuery, "native-active-r1", controllerA)
+	if err != nil || len(activeSnapshot.Destinations) != 1 || activeSnapshot.Probe.Claim.Backend != backend ||
+		activeSnapshot.Destinations[0].Backend != backend || activeSnapshot.EdgeVersion != state.EdgeVersion+1 {
+		t.Fatalf("capture active snapshot = %+v (%v)", activeSnapshot, err)
+	}
+	observed := activeSnapshot.Probe.Outcome.CompletedAt
+	outside := activeSnapshot.MeasuredAt.Truncate(time.Millisecond).Add(time.Millisecond)
+	mustExec(t, ledgerAdmin, "SELECT pg_catalog.pg_sleep_until($1)", outside)
+	publishWorkload(first, backend, true, "native-status-workload-outside", outside)
+	publishWorkload(first, backend, true, "native-status-workload-overlap", observed)
+	_, report := statusSnapshot(t, first, 1, observed)
+	claim := report.Components[0]
+	claim.ReadyInstances[0].InstanceId = backend.PodUID
+	claim.Route.Endpoint = endpoint
+	claim.Route.DestinationSnapshotId = activeSnapshot.SnapshotID
+	claim.Route.ActiveDestinations[0].InstanceId = backend.PodUID
+	activeReport := func(key string, observation *ioriv1.StatusReport) (*operation.Operation, error) {
+		return controller.ReportStatus(barrierActor(ctx, controllerA, key),
+			&ioriv1.ReportStatusRequest{EnvironmentId: fixtureEnvironment, Report: observation})
+	}
+	invalid := proto.CloneOf(report)
+	invalid.ObservedAt = timestamppb.New(outside)
+	denied, err := activeReport("native-active-outside-interval", invalid)
+	checkBarrierFailure(t, err, codes.InvalidArgument, "EVIDENCE_INVALID")
+	var routeTimeRejected bool
+	for _, detail := range status.Convert(err).Details() {
+		if bad, ok := detail.(*errdetails.BadRequest); ok {
+			for _, violation := range bad.GetFieldViolations() {
+				routeTimeRejected = routeTimeRejected || (violation.GetField() == "/report/components/0/route" &&
+					violation.GetDescription() == "report timestamp is later than the authoritative observation")
+			}
+		}
+	}
+	view := new(ioriv1.RevisionStatus)
+	request(http.MethodGet, statusPath, "", "").decode(t, view)
+	if !routeTimeRejected || denied != nil || view.GetLastObservation() != nil || view.GetLastVerified() != nil {
+		t.Fatalf("report outside the route interval = %v (%v), status = %v", denied, err, view)
+	}
+	op, err := activeReport("native-active-ready", report)
+	receipt := new(ioriv1.StatusReceipt)
+	if err != nil || !op.GetDone() || op.GetResponse().UnmarshalTo(receipt) != nil || receipt.GetResult() != "accepted" ||
+		receipt.GetSpecRevision() != 1 || receipt.GetSequence() != 1 {
+		t.Fatalf("ReportStatus for the active route = %v (%v)", op, err)
+	}
+	view = new(ioriv1.RevisionStatus)
+	request(http.MethodGet, statusPath, "", "").decode(t, view)
+	statusComponents := view.GetLastObservation().GetComponents()
+	if view.GetState() != "ready" || view.GetLastVerified().GetReportOperationId() != op.GetId() ||
+		!view.GetLastObservation().GetObservedAt().AsTime().Equal(observed) || len(statusComponents) != 1 ||
+		statusComponents[0].GetVerifiedEndpoint() != endpoint || statusComponents[0].GetMatchingReadyReplicas() != 1 {
+		t.Fatalf("overlapping route and workload evidence did not verify the HTTPS endpoint: %v", view)
+	}
 	held, err := ledger.Admit(ctx, scope, "native-route-pending")
 	if err != nil || held.Backend != backend {
 		t.Fatalf("admit old route traffic: %+v (%v)", held, err)
@@ -495,7 +617,7 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	if len(pending.Destinations) != 1 || pending.Destinations[0] != (routeledger.Destination{Backend: backend, InFlight: 1}) {
 		t.Fatalf("withdrawal snapshot lost the live request: %+v", pending)
 	}
-	requireReport("native-status-in-flight", pending, 2, 1, 1, "accepted")
+	requireReport("native-status-in-flight", pending, 2, 2, 1, "accepted")
 	requireSettlement(0, 0, 0)
 
 	if err := ledger.Finish(ctx, scope, held); err != nil {
@@ -511,7 +633,7 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	if _, err := ledger.Restore(ctx, scope, state.Fence, 2, state.EdgeVersion, "restore-while-absent", []routeledger.Backend{backend}); !errors.Is(err, routeledger.ErrStale) {
 		t.Fatalf("a later Iori revision without the route restored admissions: %v", err)
 	}
-	requireReport("native-status-historical-zero", historical, 2, 2, 0, "accepted_history")
+	requireReport("native-status-historical-zero", historical, 2, 3, 0, "accepted_history")
 	requireSettlement(0, 0, 0)
 
 	foreignScope := scope
@@ -543,7 +665,7 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		t.Fatalf("foreign owner could not read its own proof: %+v, %v", saved, err)
 	}
 	for _, rejected := range []routeledger.RetiredSnapshot{historical, foreign} {
-		denied, err := submit("native-status-reject-"+rejected.SnapshotID, rejected, 3, 3, 0)
+		denied, err := submit("native-status-reject-"+rejected.SnapshotID, rejected, 3, 4, 0)
 		checkBarrierFailure(t, err, codes.InvalidArgument, "EVIDENCE_INVALID")
 		if denied != nil {
 			t.Fatalf("rejected snapshot returned an operation: %v", denied)
@@ -552,17 +674,17 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	}
 
 	final := capture(observer, scope, 3, "native-retired-current", foreign.MeasuredAt)
-	requireReport("native-status-current-zero", final, 3, 3, 0, "accepted")
-	requireSettlement(3, 1, 3)
+	requireReport("native-status-current-zero", final, 3, 4, 0, "accepted")
+	requireSettlement(3, 1, 4)
 	if remaining := getTarget(3).GetRouteRetirements(); len(remaining) != 0 {
 		t.Fatalf("settled retirement remains in GetTarget: %v", remaining)
 	}
 	var observations, snapshots int
 	err = admin.QueryRow(ctx, `SELECT count(*) FROM iori.status_route_observations
 		WHERE environment_id = $1 AND route_id = $2 AND (
-		    (sequence = 1 AND active_destination_count = 1 AND unattributed_destination_count = 1 AND applicable)
-		    OR (sequence = 2 AND active_destination_count = 0 AND NOT applicable)
-		    OR (sequence = 3 AND active_destination_count = 0 AND installed_fence_revision = 3 AND applicable)
+		    (sequence = 2 AND active_destination_count = 1 AND unattributed_destination_count = 1 AND applicable)
+		    OR (sequence = 3 AND active_destination_count = 0 AND NOT applicable)
+		    OR (sequence = 4 AND active_destination_count = 0 AND installed_fence_revision = 3 AND applicable)
 		)`, fixtureEnvironment, fixtureRouteA).Scan(&observations)
 	if err != nil || observations != 3 {
 		t.Fatalf("persisted route observations = %d (%v), want three exact reports", observations, err)
@@ -595,6 +717,12 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	if active.RemovedAtRevision != 0 {
 		t.Fatalf("restored route still exposes a withdrawal episode: %+v", active)
 	}
+}
+
+type activeStatusProbeFixture func(context.Context, string) (string, int, error)
+
+func (f activeStatusProbeFixture) Probe(ctx context.Context, nonce string) (string, int, error) {
+	return f(ctx, nonce)
 }
 
 const retiredRouteControlTime = "2006-01-02T15:04:05.000000000Z"

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -56,7 +57,7 @@ func (s ActiveSnapshot) valid() bool {
 		len(s.Destinations) == 0 || len(s.Destinations) > maxDestinations || !claim.valid(s.Query.Scope) ||
 		claim.EdgeVersion != s.EdgeVersion || claim.Fence.Generation != s.Query.Generation ||
 		claim.Fence.Revision != s.Query.Revision || claim.Fence.TargetsDigest != s.Query.TargetsDigest ||
-		!valid || outcome != canonical || outcome.Status >= 300 ||
+		!valid || outcome != canonical || outcome.Status >= 300 || outcome.ProbeNonce == "" ||
 		outcome.StartedAt.Before(s.ValidFrom) || outcome.CompletedAt.After(s.MeasuredAt) {
 		return false
 	}
@@ -78,7 +79,7 @@ func (s ActiveSnapshot) valid() bool {
 // ActiveProbe makes one ordinary GET at the configured HTTPS endpoint. The
 // result contains the route edge's receipt ID, and the status of that response.
 type ActiveProbe interface {
-	Probe(context.Context) (string, int, error)
+	Probe(context.Context, string) (string, int, error)
 }
 
 type activeStart struct {
@@ -99,12 +100,17 @@ func (s *ActiveStore) CaptureActive(ctx context.Context, query ActiveQuery, id, 
 	}
 	var start activeStart
 	var approval store.WALApproval
+	var approvalDigest string
 	err := store.WithWALApproval(ctx, s.capture, s.wal, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx, wal store.WALApproval) (bool, error) {
 		const begin = `SELECT iori_route.begin_active($1::text, $2::jsonb, $3::bigint, $4::bigint, $5::text,
-			$6::text, $7::text, $8::text, $9::text)`
+			$6::text, $7::text, $8::text, $9::text, $10::text)`
+		digest, _, err := hashedJSON("iori/route-probe-wal-approval/v1", wal)
+		if err != nil {
+			return false, ErrUnavailable
+		}
 		var payload []byte
 		if err := tx.QueryRow(ctx, begin, s.key.id, s.key.scope, query.Generation, query.Revision, query.TargetsDigest,
-			query.ComponentID, id, controller, s.endpoint).Scan(&payload); err != nil {
+			query.ComponentID, id, controller, s.endpoint, digest).Scan(&payload); err != nil {
 			return false, err
 		}
 		if payload == nil {
@@ -113,7 +119,7 @@ func (s *ActiveStore) CaptureActive(ctx context.Context, query ActiveQuery, id, 
 		if json.Unmarshal(payload, &start) != nil || start.EdgeVersion <= 0 || start.ValidFrom.Unix() <= 0 {
 			return false, ErrUnavailable
 		}
-		approval = wal
+		approval, approvalDigest = wal, digest
 		return true, nil
 	})
 	if err != nil {
@@ -124,7 +130,11 @@ func (s *ActiveStore) CaptureActive(ctx context.Context, query ActiveQuery, id, 
 	}
 	probeCtx, cancel := context.WithDeadline(ctx, start.ValidFrom.Add(activeIntervalLimit))
 	defer cancel()
-	requestID, status, err := s.probe.Probe(probeCtx)
+	nonce, err := uuid.NewRandom()
+	if err != nil {
+		return ActiveSnapshot{}, ErrUnavailable
+	}
+	requestID, status, err := s.probe.Probe(probeCtx, nonce.String())
 	if err != nil || !idPattern.MatchString(requestID) || status < 200 || status > 299 {
 		return ActiveSnapshot{}, ErrUnavailable
 	}
@@ -134,10 +144,12 @@ func (s *ActiveStore) CaptureActive(ctx context.Context, query ActiveQuery, id, 
 			return false, ErrStale
 		}
 		const capture = `SELECT iori_route.capture_active($1::text, $2::jsonb, $3::bigint, $4::bigint, $5::text,
-			$6::text, $7::text, $8::text, $9::text, $10::bigint, $11::timestamptz, $12::text, $13::integer)`
+			$6::text, $7::text, $8::text, $9::text, $10::bigint, $11::timestamptz, $12::text, $13::integer, $14::text,
+			$15::text, $16::text)`
 		var payload []byte
 		if err := tx.QueryRow(probeCtx, capture, s.key.id, s.key.scope, query.Generation, query.Revision, query.TargetsDigest,
-			query.ComponentID, id, controller, s.endpoint, start.EdgeVersion, start.ValidFrom, requestID, status).Scan(&payload); err != nil {
+			query.ComponentID, id, controller, s.endpoint, start.EdgeVersion, start.ValidFrom, requestID, status, approvalDigest,
+			nonce.String(), s.probePath).Scan(&payload); err != nil {
 			return false, err
 		}
 		if payload == nil {
@@ -157,6 +169,7 @@ func (s *ActiveStore) CaptureActive(ctx context.Context, query ActiveQuery, id, 
 
 func (s *ActiveStore) validateCapture(result ActiveSnapshot, query ActiveQuery, id, controller string) (ActiveSnapshot, error) {
 	if !result.valid() || result.Query != query || result.Endpoint != s.endpoint || result.SnapshotID != id ||
+		result.Probe.Outcome.ProbePath != s.probePath ||
 		result.Probe.Claim.Fence.ControllerID != controller {
 		return ActiveSnapshot{}, ErrUnavailable
 	}
@@ -208,6 +221,7 @@ func (s *ActiveStore) ReadActive(ctx context.Context, lookups []ActiveLookup) ([
 				return false, err
 			}
 			if !snapshot.valid() || !s.allowedQuery(snapshot.Query) || snapshot.Endpoint != s.endpoint ||
+				snapshot.Probe.Outcome.ProbePath != s.probePath ||
 				snapshot.SnapshotID != id || stored[id] != nil {
 				return false, ErrUnavailable
 			}

@@ -5,9 +5,11 @@ package routeledger
 
 import (
 	"context"
+	"net/url"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/PRO-Robotech/iori/internal/routeprobe"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
@@ -25,6 +27,7 @@ type ActiveStore struct {
 	scope                               Scope
 	key                                 routeKey
 	componentID, endpoint, controllerID string
+	probePath                           string
 	probe                               ActiveProbe
 }
 
@@ -32,6 +35,18 @@ func OpenActive(ctx context.Context, readConfig, captureConfig *pgxpool.Config, 
 	if readConfig == nil || wal == nil || !cfg.Scope.Valid() || !idPattern.MatchString(cfg.ComponentID) || cfg.Endpoint == "" ||
 		(captureConfig == nil) != (cfg.ControllerID == "") || (captureConfig == nil) != (cfg.Probe == nil) ||
 		(captureConfig != nil && (!idPattern.MatchString(cfg.ControllerID) || readConfig.ConnConfig.User == captureConfig.ConnConfig.User)) {
+		return nil, ErrInvalid
+	}
+	endpoint, err := url.Parse(cfg.Endpoint)
+	if err != nil || endpoint.Scheme != "https" || endpoint.Host == "" || endpoint.User != nil ||
+		endpoint.RawQuery != "" || endpoint.ForceQuery || endpoint.Fragment != "" {
+		return nil, ErrInvalid
+	}
+	path := endpoint.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	if !routeprobe.ValidPath(path) {
 		return nil, ErrInvalid
 	}
 	id, body, err := hashedJSON("iori/route-scope/v1", cfg.Scope)
@@ -45,7 +60,7 @@ func OpenActive(ctx context.Context, readConfig, captureConfig *pgxpool.Config, 
 		return nil, err
 	}
 	result := &ActiveStore{reader: reader, wal: wal, scope: cfg.Scope, key: key, componentID: cfg.ComponentID,
-		endpoint: cfg.Endpoint, controllerID: cfg.ControllerID, probe: cfg.Probe}
+		endpoint: cfg.Endpoint, controllerID: cfg.ControllerID, probe: cfg.Probe, probePath: path}
 	if captureConfig != nil {
 		capture, err := newRoutePool(ctx, captureConfig, observerAdmission(pin, key, activeObserver(true), &cfg.ControllerID))
 		if err != nil {
@@ -68,8 +83,8 @@ func activeObserver(capture bool) observerProfile {
 	const profileHash = "d0a78f6665dd24eb3adfe78c69834dd5ab2f50548ce1c286a85862c5cefc4ccb"
 	const lockHash = "bfeb2eccec8a05255fcfad449619be682ebc68d6cdbbec4afecc8a8ee84e5307"
 	const readHash = "ee01cf241bf6ab207f6e8d19e1027c7a1475210c2a8ff6b3f5004b1ac7f214fa"
-	const beginHash = "4818d44f9aa28dd7a926912b35b3b46ab575dc73df986e742c4eca21405eab69"
-	const captureHash = "15c29d437b3e976ed21e50db5b062014292c237f9c83fb3b24ef34a1cf583eac"
+	const beginHash = "478f23a9f24f791b8f322f7bc63e32557a1d2d926b04f0d6af086ccb737f2cc5"
+	const captureHash = "d2a088878287785617b1630138ccb04d61e9b3b4fe763fa177b881a448f1fe58"
 	readSettings := []string{"search_path=pg_catalog, pg_temp"}
 	captureSettings := []string{"search_path=pg_catalog, pg_temp", "TimeZone=UTC"}
 	role := "iori_route_active_reader"
@@ -86,9 +101,9 @@ func activeObserver(capture bool) observerProfile {
 				Settings: readSettings, Language: "plpgsql", Result: "iori_route.routes"},
 			{Signature: "iori_route.read_active(text,jsonb,text[])", Hash: readHash, Volatility: "s",
 				Settings: readSettings, Language: "plpgsql", Result: "record", ReturnsSet: true, SecurityDefiner: true, Allowed: !capture},
-			{Signature: "iori_route.begin_active(text,jsonb,bigint,bigint,text,text,text,text,text)", Hash: beginHash, Volatility: "v",
+			{Signature: "iori_route.begin_active(text,jsonb,bigint,bigint,text,text,text,text,text,text)", Hash: beginHash, Volatility: "v",
 				Settings: captureSettings, Language: "plpgsql", Result: "jsonb", SecurityDefiner: true, Allowed: capture},
-			{Signature: "iori_route.capture_active(text,jsonb,bigint,bigint,text,text,text,text,text,bigint,timestamptz,text,integer)", Hash: captureHash,
+			{Signature: "iori_route.capture_active(text,jsonb,bigint,bigint,text,text,text,text,text,bigint,timestamptz,text,integer,text,text,text)", Hash: captureHash,
 				Volatility: "v", Settings: captureSettings, Language: "plpgsql", Result: "jsonb", SecurityDefiner: true, Allowed: capture},
 		}}
 }

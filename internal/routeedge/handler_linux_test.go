@@ -20,6 +20,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
+	"github.com/PRO-Robotech/iori/internal/routeprobe"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
@@ -110,13 +111,20 @@ func (s *edgeTestSandbox) Verify(context.Context, kubeobserve.PodProvenanceQuery
 }
 
 func TestIngressDispatchAndCompletion(t *testing.T) {
-	const success = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nIori-Request-Id: fake-upstream\r\nConnection: close, X-Private\r\nX-Private: internal\r\n\r\nbody"
+	const success = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nIori-Request-Id: fake-upstream\r\nIori-Probe-Nonce: fake-upstream\r\n" +
+		"Connection: close, X-Private\r\nX-Private: internal\r\nCache-Control: public, max-age=60\r\n\r\nbody"
+	const nonce = "bfd2057f-418c-41d8-8521-9716cea4925e"
+	const path = "/resource/%D1%82"
 	for _, tc := range []struct {
 		name             string
 		host             string
 		sni              string
 		body             string
 		reply            string
+		method           string
+		path             string
+		nonces           []string
+		connection       string
 		admitError       error
 		resolveError     error
 		verifyError      error
@@ -131,8 +139,21 @@ func TestIngressDispatchAndCompletion(t *testing.T) {
 		stopped          int32
 	}{
 		{name: "public HTTPS exact outcome", wantStatus: 200, admitted: 1, opened: 1, verified: 1, completed: 1},
+		{name: "probe records canonical path and nonce", method: http.MethodGet, path: path, host: edgeTestHost + ":443",
+			nonces: []string{nonce}, wantStatus: 200, admitted: 1, opened: 1, verified: 1, completed: 1},
+		{name: "uncertain probe completion exposes no echo", method: http.MethodGet, path: path, nonces: []string{nonce},
+			completionError: routeledger.ErrUnavailable, wantStatus: 503, admitted: 1, opened: 1, verified: 1, completed: 1},
+		{name: "wrong nonce version", method: http.MethodGet, path: path,
+			nonces: []string{"bfd2057f-418c-71d8-8521-9716cea4925e"}, wantStatus: 400},
+		{name: "duplicate probe nonce", method: http.MethodGet, path: path, nonces: []string{nonce, nonce}, wantStatus: 400},
+		{name: "connection-scoped nonce", method: http.MethodGet, path: path, nonces: []string{nonce}, connection: routeprobe.NonceHeader, wantStatus: 400},
+		{name: "POST with nonce", method: http.MethodPost, path: path, nonces: []string{nonce}, wantStatus: 400},
+		{name: "GET with nonce and query", method: http.MethodGet, path: path + "?key=a", nonces: []string{nonce}, wantStatus: 400},
+		{name: "GET with nonce and empty query", method: http.MethodGet, path: path + "?", nonces: []string{nonce}, wantStatus: 400},
+		{name: "GET with nonce and body", method: http.MethodGet, path: path, body: "sample", nonces: []string{nonce}, wantStatus: 400},
 		{name: "chunked ingress normalizes and closes connection", body: "sample", chunked: true, wantStatus: 200, admitted: 1, opened: 1, verified: 1, completed: 1},
 		{name: "wrong Host", host: "other.example.com", wantStatus: 421},
+		{name: "wrong Host port", host: edgeTestHost + ":8443", wantStatus: 421},
 		{name: "wrong TLS SNI", sni: "other.example.com", wantStatus: 421},
 		{name: "oversized request", body: strings.Repeat("x", 33), wantStatus: 413},
 		{name: "uncertain admission opens no stream", admitError: routeledger.ErrUnavailable, wantStatus: 503, admitted: 1},
@@ -184,7 +205,14 @@ func TestIngressDispatchAndCompletion(t *testing.T) {
 				sni = edgeTestHost
 			}
 			transport.TLSClientConfig.ServerName = sni
-			request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://"+edgeTestHost+"/resource?key=a", strings.NewReader(tc.body))
+			method, requestPath := tc.method, tc.path
+			if method == "" {
+				method = http.MethodPost
+			}
+			if requestPath == "" {
+				requestPath = "/resource?key=a"
+			}
+			request, err := http.NewRequestWithContext(t.Context(), method, "https://"+edgeTestHost+requestPath, strings.NewReader(tc.body))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -196,6 +224,12 @@ func TestIngressDispatchAndCompletion(t *testing.T) {
 				request.TransferEncoding = []string{"chunked"}
 			}
 			request.Header.Set(RequestIDHeader, "fake-client")
+			for _, nonce := range tc.nonces {
+				request.Header.Add(routeprobe.NonceHeader, nonce)
+			}
+			if tc.connection != "" {
+				request.Header.Set("Connection", tc.connection)
+			}
 			request.Header.Set("X-Forwarded-Host", "spoofed.example.com")
 			request.Header.Set("X-Forwarded-Proto", "http")
 			reply, err := client.Do(request)
@@ -220,21 +254,31 @@ func TestIngressDispatchAndCompletion(t *testing.T) {
 					t.Fatalf("physical HTTP writes = %d, want 1", relay.writes.Load())
 				}
 				upstream := <-relay.requests
-				if upstream.Host != edgeTestHost || upstream.RequestURI != "/resource?key=a" ||
+				if upstream.Host != edgeTestHost || upstream.RequestURI != requestPath ||
 					upstream.ContentLength != int64(len(tc.body)) || len(upstream.TransferEncoding) != 0 ||
-					upstream.Header.Get(RequestIDHeader) != "" || upstream.Header.Get("X-Forwarded-Host") != "" ||
+					upstream.Header.Get(RequestIDHeader) != "" || upstream.Header.Get(routeprobe.NonceHeader) != "" ||
+					upstream.Header.Get("X-Forwarded-Host") != "" ||
 					upstream.Header.Get("X-Forwarded-Proto") != "https" {
 					t.Fatalf("unexpected dispatch headers or URI: %q %v", upstream.RequestURI, upstream.Header)
 				}
 			}
 			id := reply.Header.Get(RequestIDHeader)
+			echo := reply.Header.Values(routeprobe.NonceHeader)
 			if tc.wantStatus != 200 {
-				if id != "" || string(body) == "body" {
-					t.Fatalf("failed dispatch exposed success evidence: %q, %q", id, body)
+				if id != "" || len(echo) != 0 || string(body) == "body" {
+					t.Fatalf("failed dispatch exposed success evidence: %q, %v, %q", id, echo, body)
 				}
 				return
 			}
 			record := <-ledger.records
+			if len(tc.nonces) == 0 {
+				if len(echo) != 0 || record.Outcome.ProbeNonce != "" || record.Outcome.ProbePath != "" {
+					t.Fatalf("ordinary request echoed or recorded probe metadata: %v, %+v", echo, record)
+				}
+			} else if len(echo) != 1 || echo[0] != nonce || record.Outcome.ProbeNonce != nonce ||
+				record.Outcome.ProbePath != requestPath || reply.Header.Get("Cache-Control") != "no-store" {
+				t.Fatalf("probe echo and durable metadata differ: %v, %+v", reply.Header, record)
+			}
 			if !regexp.MustCompile("^[0-9a-f-]{36}$").MatchString(id) || id != record.Claim.RequestID ||
 				record.Claim.Scope != scope || record.Claim.Backend != edgeTestBackend || record.Claim.EdgeVersion != 11 ||
 				record.Outcome.Status != 200 || record.Outcome.CompletedAt.Before(record.Outcome.StartedAt) ||

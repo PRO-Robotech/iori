@@ -570,13 +570,18 @@ func checkRouteLedgerDestinations(t *testing.T, snapshot Snapshot, destinations 
 
 type routeLedgerTestWAL struct {
 	denyOpen, denyConfirm atomic.Bool
+	newGeneration         atomic.Bool
 }
 
 func (wal *routeLedgerTestWAL) Open(_ context.Context, primary store.Primary) (store.WALApproval, error) {
 	if wal.denyOpen.Load() || primary.NodeName != "iori-dl01" || primary.ServerAddress != "" || primary.SystemIdentifier == "" {
 		return store.WALApproval{}, errors.New("route test WAL authorization unavailable")
 	}
-	return store.WALApproval{Generation: 1, Primary: primary, Standby: "route-test-standby"}, nil
+	generation := uint64(1)
+	if wal.newGeneration.Load() {
+		generation++
+	}
+	return store.WALApproval{Generation: generation, Primary: primary, Standby: "route-test-standby"}, nil
 }
 
 func (wal *routeLedgerTestWAL) Confirm(_ context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
