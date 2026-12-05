@@ -4,17 +4,12 @@
 package kubeobserve
 
 import (
-	"bufio"
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"time"
-	"unicode/utf8"
 )
 
 const (
@@ -22,9 +17,7 @@ const (
 	maxExactPodRevisionGap = 8
 	minPodWatchServerTTL   = 3 * time.Second
 	maxPodWatchServerTTL   = 4 * time.Second
-	maxPodWatchBytes       = 128 << 10
-	maxPodWatchLineBytes   = 32 << 10
-	maxPodWatchEvents      = 32
+	podMetadataWatchAccept = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
 )
 
 var ErrPodCollectionChanged = fmt.Errorf("%w: selected Pod collection changed", ErrUnavailable)
@@ -34,9 +27,9 @@ var ErrPodCollectionChanged = fmt.Errorf("%w: selected Pod collection changed", 
 // LIST. Call only for a native Pod collection with monotonically increasing
 // decimal revisions. Both inputs must come from this reader's complete LISTs.
 // Gaps of up to eight revisions use a complete Exact LIST at each revision.
-// Larger gaps use an exact-start watch. Both paths have a seven-second bound
-// and the caller's earlier deadline. The watch server timeout is three to four
-// seconds so a native cacher can send its pre-timeout bookmark.
+// Larger gaps use an exact-start namespace metadata watch. Its watermark is a
+// covering bookmark or an unrelated event with a strictly later revision. Both
+// paths have a seven-second bound and honor the caller's earlier deadline.
 func (r *Reader) ProvePodCollectionUnchanged(ctx context.Context, from, through ResourceVersion) error {
 	if r == nil || r.http == nil {
 		return ErrInvalidConfig
@@ -63,19 +56,32 @@ func (r *Reader) ProvePodCollectionUnchanged(ctx context.Context, from, through 
 		return r.proveExactPodListsUnchanged(ctx, credential, from, first, last)
 	}
 	deadline, _ := ctx.Deadline()
+	if time.Until(deadline) < minPodWatchServerTTL {
+		return unavailable(ctx)
+	}
+	baseline, err := r.list(ctx, credential, from)
+	if err != nil {
+		return err
+	}
+	selected := make(map[UID]struct{}, len(baseline.Pods))
+	for _, pod := range baseline.Pods {
+		selected[pod.UID] = struct{}{}
+	}
+
 	serverTTL := min(maxPodWatchServerTTL, time.Until(deadline)).Truncate(time.Second)
 	if serverTTL < minPodWatchServerTTL {
 		return unavailable(ctx)
 	}
 	endpoint := r.endpoint
 	endpoint.RawQuery = url.Values{
-		"watch": {"true"}, "allowWatchBookmarks": {"true"}, "labelSelector": {r.selector},
+		"watch": {"true"}, "allowWatchBookmarks": {"true"},
 		"resourceVersion": {string(from)}, "timeoutSeconds": {strconv.FormatInt(int64(serverTTL/time.Second), 10)},
 	}.Encode()
 	req, err := kubernetesJSONRequest(ctx, endpoint, credential)
 	if err != nil {
 		return err
 	}
+	req.Header.Set("Accept", podMetadataWatchAccept)
 	resp, err := r.http.Do(req)
 	if err != nil {
 		return unavailable(ctx)
@@ -87,7 +93,7 @@ func (r *Reader) ProvePodCollectionUnchanged(ctx context.Context, from, through 
 	if !kubernetesJSONContent(resp) {
 		return ErrInvalidResponse
 	}
-	return readPodWatchProof(ctx, resp.Body, first, last)
+	return readPodMetadataWatchProof(ctx, resp.Body, first, last, r.namespace, r.matchLabels, selected)
 }
 
 func (r *Reader) proveExactPodListsUnchanged(ctx context.Context, credential string, from ResourceVersion, first, last uint64) error {
@@ -124,105 +130,4 @@ func positivePodWatchRevision(raw string) (uint64, bool) {
 	}
 	value, err := strconv.ParseUint(raw, 10, 64)
 	return value, err == nil
-}
-
-func readPodWatchProof(ctx context.Context, source io.Reader, first, last uint64) error {
-	reader := bufio.NewReaderSize(io.LimitReader(source, maxPodWatchBytes+1), maxPodWatchLineBytes+1)
-	defer func() {
-		remaining, _ := reader.Peek(reader.Buffered())
-		clear(remaining)
-	}()
-	read, previous := 0, first
-	for range maxPodWatchEvents {
-		if ctx.Err() != nil {
-			return unavailable(ctx)
-		}
-		line, err := reader.ReadSlice('\n')
-		read += len(line)
-		if err == bufio.ErrBufferFull || read > maxPodWatchBytes {
-			clear(line)
-			return ErrLimit
-		}
-		if err != nil {
-			clear(line)
-			return unavailable(ctx)
-		}
-		revision, err := podWatchBookmark(line)
-		clear(line)
-		if err != nil {
-			return err
-		}
-		if revision < previous {
-			return ErrInvalidResponse
-		}
-		if revision >= last {
-			if ctx.Err() != nil {
-				return unavailable(ctx)
-			}
-			return nil
-		}
-		previous = revision
-	}
-	return ErrLimit
-}
-
-func podWatchBookmark(raw []byte) (uint64, error) {
-	var event string
-	var object json.RawMessage
-	if !utf8.Valid(raw) || readObject(raw, map[string]any{"type": &event, "object": &object}) != nil {
-		return 0, ErrInvalidResponse
-	}
-	// The exact-start watch has no initial Added events. Any object event
-	// changes the selection or one of its objects. An ERROR invalidates it.
-	switch event {
-	case "ADDED", "MODIFIED", "DELETED":
-		return 0, ErrPodCollectionChanged
-	case "ERROR":
-		return 0, ErrUnavailable
-	case "BOOKMARK":
-	default:
-		return 0, ErrInvalidResponse
-	}
-	var kind, version string
-	var metadata, spec, status json.RawMessage
-	if readObject(object, map[string]any{
-		"kind": &kind, "apiVersion": &version, "metadata": &metadata, "spec": &spec, "status": &status,
-	}) != nil || kind != "Pod" || version != "v1" || !emptyPodBookmarkFields(spec, status) {
-		return 0, ErrInvalidResponse
-	}
-	var resourceVersion string
-	if readMembers(metadata, func(key string, value json.RawMessage) error {
-		switch key {
-		case "resourceVersion":
-			if json.Unmarshal(value, &resourceVersion) == nil {
-				return nil
-			}
-		case "creationTimestamp":
-			if bytes.Equal(value, []byte("null")) {
-				return nil
-			}
-		}
-		return ErrInvalidResponse
-	}) != nil {
-		return 0, ErrInvalidResponse
-	}
-	revision, ok := positivePodWatchRevision(resourceVersion)
-	if !ok {
-		return 0, ErrInvalidResponse
-	}
-	return revision, nil
-}
-
-func emptyPodBookmarkFields(spec, status json.RawMessage) bool {
-	// The Pod serializer can include the zero-value spec and status even
-	// when only metadata.resourceVersion is populated.
-	if len(spec) != 0 && readMembers(spec, func(key string, value json.RawMessage) error {
-		if key == "containers" && bytes.Equal(value, []byte("null")) {
-			return nil
-		}
-		return ErrInvalidResponse
-	}) != nil {
-		return false
-	}
-	return len(status) == 0 || readMembers(status, func(string, json.RawMessage) error { return ErrInvalidResponse }) == nil
 }

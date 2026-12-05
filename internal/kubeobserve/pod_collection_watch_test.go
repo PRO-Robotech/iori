@@ -6,19 +6,12 @@ package kubeobserve
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
-
-func testPodBookmark(rv string) string {
-	return fmt.Sprintf(`{"type":"BOOKMARK","object":{"kind":"Pod","apiVersion":"v1",`+
-		`"metadata":{"resourceVersion":%q,"creationTimestamp":null},"spec":{"containers":null},"status":{}}}`+"\n", rv)
-}
 
 const terminalContinuityPod = `{"metadata":{"name":"old-worker","namespace":"account-a","uid":"old-pod-uid",` +
 	`"resourceVersion":"88","labels":{"iori.example/component":"worker"}},"spec":{},"status":{"phase":"Succeeded"}}`
@@ -107,71 +100,66 @@ func TestProvePodCollectionUnchangedRejectsInconsistentExactLists(t *testing.T) 
 	})
 }
 
-func TestProvePodCollectionUnchangedUsesTheExactListScope(t *testing.T) {
+func TestProvePodCollectionUnchangedUsesTheInstalledNamespaceMetadataWatch(t *testing.T) {
+	const laterUnrelatedPod = `{"type":"MODIFIED","object":{"kind":"PartialObjectMetadata","apiVersion":"meta.k8s.io/v1",` +
+		`"metadata":{"resourceVersion":"101","namespace":"account-a","name":"other","uid":"uid-other","labels":{"iori.example/component":"other"}}}}` + "\n"
 	var calls atomic.Int32
 	reader, _ := testReader(t, func(w http.ResponseWriter, req *http.Request) {
-		calls.Add(1)
+		call := calls.Add(1)
 		query := req.URL.Query()
-		ttl, err := strconv.Atoi(query.Get("timeoutSeconds"))
-		if req.Method != http.MethodGet || req.URL.Path != "/api/v1/namespaces/account-a/pods" || len(query) != 5 ||
-			query.Get("labelSelector") != selectKey+"="+selectValue || query.Get("resourceVersion") != "9" ||
-			query.Get("watch") != "true" || query.Get("allowWatchBookmarks") != "true" || err != nil || ttl != 4 ||
-			req.Header.Get("Accept") != "application/json" || req.Header.Get("Authorization") != "Bearer test-reader" ||
-			req.Header.Get("Cache-Control") != "no-cache, no-store" {
-			t.Error("watch escaped the installed scope or requested invalid watch semantics")
+		if req.Method != http.MethodGet || req.URL.Path != "/api/v1/namespaces/account-a/pods" || query.Get("resourceVersion") != "9" ||
+			req.Header.Get("Authorization") != "Bearer test-reader" || req.Header.Get("Cache-Control") != "no-cache, no-store" {
+			t.Error("continuity requests escaped the exact installed scope")
 		}
-		writeJSON(w, testPodBookmark("9")+testPodBookmark("10")+testPodBookmark("10")+testPodBookmark("101"))
+		switch call {
+		case 1:
+			if len(query) != 4 || query.Get("resourceVersionMatch") != "Exact" || query.Get("labelSelector") != selectKey+"="+selectValue ||
+				query.Get("limit") != "64" || req.Header.Get("Accept") != "application/json" {
+				t.Error("initial LIST did not obtain the exact selected collection")
+			}
+			writeJSON(w, listBody("9", "", fixturePod, terminalContinuityPod))
+		case 2:
+			if len(query) != 4 || query.Get("watch") != "true" || query.Get("allowWatchBookmarks") != "true" ||
+				query.Get("timeoutSeconds") != "4" || req.Header.Get("Accept") != podMetadataWatchAccept {
+				t.Error("WATCH did not request only the namespaced metadata stream")
+			}
+			w.Header().Set("Content-Type", "application/json;stream=watch")
+			_, _ = w.Write([]byte(laterUnrelatedPod))
+		default:
+			t.Error("unexpected continuity request")
+			w.WriteHeader(http.StatusBadRequest)
+		}
 	}, nil)
-	if err := reader.ProvePodCollectionUnchanged(t.Context(), "9", "100"); err != nil || calls.Load() != 1 {
-		t.Fatalf("scoped watch requests = %d, proof = %v", calls.Load(), err)
+	if err := reader.ProvePodCollectionUnchanged(t.Context(), "9", "100"); err != nil || calls.Load() != 2 {
+		t.Fatalf("scoped proof sent %d requests, result = %v", calls.Load(), err)
 	}
 }
 
-func TestProvePodCollectionUnchangedRejectsUncertainContinuity(t *testing.T) {
-	covering := testPodBookmark("200")
-	for _, test := range []struct {
-		name, body string
-		status     int
-		want       error
+func TestProvePodCollectionUnchangedRejectsMissingNativeHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		baseline   string
+		watchCode  int
+		wantErr    error
+		watchCalls int32
 	}{
-		{name: "empty stream", want: ErrUnavailable},
-		{name: "early bookmark then EOF", body: testPodBookmark("199"), want: ErrUnavailable},
-		{name: "truncated envelope", body: strings.TrimSuffix(covering, "\n"), want: ErrUnavailable},
-		{name: "http gone", status: http.StatusGone, body: covering, want: ErrUnavailable},
-		{name: "watch gone", body: `{"type":"ERROR","object":{"kind":"Status","apiVersion":"v1","code":410}}` + "\n" + covering, want: ErrUnavailable},
-		{name: "regressed below first", body: testPodBookmark("99") + covering, want: ErrInvalidResponse},
-		{name: "regressed after early bookmark", body: testPodBookmark("190") + testPodBookmark("150") + covering, want: ErrInvalidResponse},
-		{name: "not a bookmark event", body: strings.Replace(covering, `"BOOKMARK"`, `"UNKNOWN"`, 1), want: ErrInvalidResponse},
-		{name: "wrong resource", body: strings.Replace(covering, `"Pod"`, `"Lease"`, 1), want: ErrInvalidResponse},
-		{name: "wrong API version", body: strings.Replace(covering, `"v1"`, `"v2"`, 1), want: ErrInvalidResponse},
-		{name: "wrong Pod identity shape", body: strings.Replace(covering, `"creationTimestamp":null`, `"name":"worker"`, 1), want: ErrInvalidResponse},
-		{name: "Pod data in a bookmark", body: strings.Replace(covering, `"status":{}`, `"status":{"phase":"Running"}`, 1), want: ErrInvalidResponse},
-		{name: "duplicate type", body: strings.Replace(covering, `"type":`, `"type":"MODIFIED","type":`, 1), want: ErrInvalidResponse},
-		{name: "opaque watch revision", body: testPodBookmark("opaque-pod-revision"), want: ErrInvalidResponse},
-		{name: "event count limit", body: strings.Repeat(testPodBookmark("199"), maxPodWatchEvents) + covering, want: ErrLimit},
-		{name: "line size limit", body: strings.Repeat(" ", maxPodWatchLineBytes) + covering, want: ErrLimit},
-		{name: "total size limit", body: strings.Repeat(strings.Repeat(" ", maxPodWatchLineBytes-1024)+testPodBookmark("199"), 5) + covering, want: ErrLimit},
+		{"baseline revision mismatch", "101", 0, ErrInvalidResponse, 0},
+		{"watch history expired", "100", http.StatusGone, ErrUnavailable, 1},
+		{"metadata projection unavailable", "100", http.StatusNotAcceptable, ErrUnavailable, 1},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			reader, _ := testReader(t, func(w http.ResponseWriter, _ *http.Request) {
-				if test.status != 0 {
-					w.WriteHeader(test.status)
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			reader, _ := testReader(t, func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Query().Get("watch") != "true" {
+					writeJSON(w, listBody(tc.baseline, "", terminalContinuityPod))
+					return
 				}
-				writeJSON(w, test.body)
+				calls.Add(1)
+				w.WriteHeader(tc.watchCode)
 			}, nil)
-			if err := reader.ProvePodCollectionUnchanged(t.Context(), "100", "200"); !errors.Is(err, test.want) {
-				t.Fatalf("want %v, got %v", test.want, err)
-			}
-		})
-	}
-	for _, event := range []string{"ADDED", "MODIFIED", "DELETED"} {
-		t.Run(event, func(t *testing.T) {
-			reader, _ := testReader(t, func(w http.ResponseWriter, _ *http.Request) {
-				changed := strings.Replace(testPodBookmark("201"), `"BOOKMARK"`, strconv.Quote(event), 1)
-				writeJSON(w, testPodBookmark("199")+changed+covering)
-			}, nil)
-			if err := reader.ProvePodCollectionUnchanged(t.Context(), "100", "200"); !errors.Is(err, ErrPodCollectionChanged) {
-				t.Fatalf("scoped object event failed to invalidate proof: %v", err)
+			err := reader.ProvePodCollectionUnchanged(t.Context(), "100", "200")
+			if !errors.Is(err, tc.wantErr) || calls.Load() != tc.watchCalls {
+				t.Fatalf("watch attempts = %d, proof = %v", calls.Load(), err)
 			}
 		})
 	}
