@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -102,6 +103,7 @@ func TestAPIRuntime(t *testing.T) {
 	preconditions, cursors, vaultKeys, policy, fence := runtimeKeys(t)
 	references := newRuntimeReferences(t, &publicRevoked)
 	references.publicOffline = &kanameOffline
+	references.owners.Routes.Timeout = 3 * time.Second
 	vault := newRuntimeVault(t, database, policy, references.owners.InstallationID, publicToken, &publicRevoked)
 	cfg := Config{
 		Database: database, PublicKaname: base, PrivateKaname: private, Controllers: runtimeProfiles{},
@@ -229,6 +231,36 @@ func TestAPIRuntime(t *testing.T) {
 		references.requireMaxRoutes(t, public, path, publicToken)
 		references.requireReplaceAndReplay(t, public, path, publicToken)
 	})
+	t.Run("resolver_at_attempt_deadline", func(t *testing.T) {
+		probe := &http.Client{Transport: public.Transport, Timeout: 5 * time.Second}
+		code, before := runtimeRefRequest(t, probe, http.MethodGet, path, publicToken, "", "")
+		var current struct {
+			Precondition string `json:"writePrecondition"`
+		}
+		if code != http.StatusOK || json.Unmarshal(before, &current) != nil || current.Precondition == "" {
+			t.Fatalf("deployment base unavailable, HTTP %d (%s)", code, before)
+		}
+		references.fault.Store(refRouteAtAttemptDeadline)
+		defer references.fault.Store(refAvailable)
+		code, body := runtimeRefRequest(t, probe, http.MethodPost, path+":validateSpec", publicToken, "", runtimeReferenceDeclaration)
+		if code != http.StatusServiceUnavailable || !strings.Contains(string(body), "DEPENDENCY_UNAVAILABLE") {
+			t.Fatalf("validation at default resolver deadline: HTTP %d (%s)", code, body)
+		}
+		references.replace.Store(true)
+		defer references.replace.Store(false)
+		declaration := fmt.Sprintf(`{"writePrecondition":%q,"spec":%s}`, current.Precondition, runtimeReferenceDeclaration)
+		code, body = runtimeRefRequest(t, probe, http.MethodPost, path+":replaceSpec", publicToken, "runtime-o04-route-deadline", declaration)
+		if code != http.StatusServiceUnavailable || !strings.Contains(string(body), "DEPENDENCY_UNAVAILABLE") {
+			t.Fatalf("mutation at default resolver deadline: HTTP %d (%s)", code, body)
+		}
+		code, after := runtimeRefRequest(t, probe, http.MethodGet, path, publicToken, "", "")
+		var later struct {
+			Precondition string `json:"writePrecondition"`
+		}
+		if code != http.StatusOK || json.Unmarshal(after, &later) != nil || later.Precondition != current.Precondition {
+			t.Fatalf("resolver timeout changed current declaration, HTTP %d (%s)", code, after)
+		}
+	})
 
 	peer, err := grpc.NewClient(ports[1], grpc.WithTransportCredentials(credentials.NewTLS(peerTLS)))
 	if err != nil {
@@ -289,7 +321,8 @@ func TestAPIRuntime(t *testing.T) {
 			`iori_http_dependency_unavailable_total{dependency="kaname",rpc="/kacho.cloud.iori.v1.EnvironmentService/Get"} 1`,
 			`iori_http_dependency_unavailable_total{dependency="kaname",rpc="/kacho.cloud.iori.v1.EnvironmentService/ValidateSpec"} 1`,
 			`iori_http_dependency_unavailable_total{dependency="wal_authority",rpc="/kacho.cloud.iori.v1.EnvironmentService/Get"} 1`,
-			`iori_http_dependency_unavailable_total{dependency="route_resolver",rpc="/kacho.cloud.iori.v1.EnvironmentService/ValidateSpec"} 1`,
+			`iori_http_dependency_unavailable_total{dependency="route_resolver",rpc="/kacho.cloud.iori.v1.EnvironmentService/ValidateSpec"} 2`,
+			`iori_http_dependency_unavailable_total{dependency="route_resolver",rpc="/kacho.cloud.iori.v1.EnvironmentService/ReplaceSpec"} 1`,
 			`iori_http_dependency_unavailable_total{dependency="database_resolver",rpc="/kacho.cloud.iori.v1.EnvironmentService/ValidateSpec"} 1`,
 			`kacho_grpc_server_handled_total{grpc_code="OK",grpc_method="ListTargets",grpc_service="kacho.cloud.iori.v1.InternalControllerService",listener="internal"} 1`,
 			`kacho_grpc_server_handled_total{grpc_code="Unauthenticated",grpc_method="ListTargets",grpc_service="kacho.cloud.iori.v1.InternalControllerService",listener="internal"} 2`,

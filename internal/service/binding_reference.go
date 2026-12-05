@@ -92,6 +92,9 @@ func (s *Service) checkBindingReferences(ctx context.Context, actor access.Actor
 	}
 	results, err := s.bindings.CheckBindings(ctx, actor, slices.Clone(queries))
 	if err != nil {
+		if ctx.Err() != nil {
+			return authorityError(err)
+		}
 		return authorityErrorFrom(err, apierror.SourceDatabaseResolver)
 	}
 	if ctx.Err() != nil {

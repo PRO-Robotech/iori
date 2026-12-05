@@ -338,6 +338,11 @@ func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRe
 		return proposed, prepareErr
 	})
 	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) && apierror.SourceOf(prepareErr) != "" {
+			// The receipt lookup remains mandatory to recover a concurrent
+			// commit. A spent request budget cannot yield such a receipt.
+			return nil, prepareErr
+		}
 		var binding *store.VaultBindingUnavailableError
 		if errors.As(err, &binding) {
 			for i, component := range input.GetSpec().GetComponents() {

@@ -193,11 +193,21 @@ func check[S selector](ctx context.Context, authority owner, actor access.Actor,
 	if err := authority.revalidate(ctx, actor); err != nil {
 		return nil, err
 	}
+	if ctx.Err() != nil {
+		return nil, access.ErrUnavailable
+	}
+	source := apierror.SourceDatabaseResolver
+	if route {
+		source = apierror.SourceRouteResolver
+	}
 	raw, err := authority.transport.Post(ctx, body)
 	if errors.Is(err, ownerhttp.ErrInvalidResponse) && ctx.Err() == nil {
-		return nil, errInvalidResponse
+		return nil, apierror.DependencyFor(source, errInvalidResponse)
 	}
-	if err != nil || ctx.Err() != nil {
+	if err != nil {
+		return nil, apierror.DependencyFor(source, access.ErrUnavailable)
+	}
+	if ctx.Err() != nil {
 		return nil, access.ErrUnavailable
 	}
 	defer clear(raw)

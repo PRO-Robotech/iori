@@ -32,6 +32,7 @@ const (
 	refMaxRoutes
 	refRouteUnavailable
 	refLateKanameUnavailable
+	refRouteAtAttemptDeadline
 )
 
 const runtimeReferenceDeclaration = `{"schemaVersion":"1","components":[{"componentId":"web","kind":"web",` +
@@ -131,6 +132,10 @@ func (f *runtimeReferences) ownerReply(t *testing.T, w http.ResponseWriter, r *h
 	}
 	if route && mode == refRouteUnavailable {
 		http.Error(w, "synthetic-owner-outage", http.StatusServiceUnavailable)
+		return
+	}
+	if route && mode == refRouteAtAttemptDeadline {
+		<-r.Context().Done()
 		return
 	}
 	results := make([]map[string]any, 0, len(packet.Items))
