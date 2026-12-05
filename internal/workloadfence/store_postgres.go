@@ -70,13 +70,24 @@ func checkJournalAdmission(ctx context.Context, conn *pgx.Conn) error {
 		AND pg_catalog.has_schema_privilege(session_user, schema.oid, 'USAGE')
 		AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
 		AND pg_catalog.current_setting('server_encoding') = 'UTF8'
+		AND pg_catalog.current_setting('session_replication_role') = 'origin'
 		AND pg_catalog.current_setting('fsync') = 'on'
 		AND pg_catalog.current_setting('full_page_writes') = 'on'
 		AND pg_catalog.current_setting('synchronous_commit') IN ('on', 'remote_apply')
 		AND (SELECT count(*) = 2 FROM pg_catalog.pg_class AS relation
 			WHERE relation.relnamespace = schema.oid AND relation.relname IN ('heads', 'events')
 			AND relation.relkind = 'r' AND relation.relpersistence = 'p' AND NOT relation.relrowsecurity
-			AND pg_catalog.has_table_privilege(session_user, relation.oid, 'SELECT'))
+			AND pg_catalog.has_table_privilege(session_user, relation.oid, 'SELECT')
+			AND CASE relation.relname WHEN 'heads' THEN
+				pg_catalog.has_table_privilege(session_user, relation.oid, 'INSERT')
+				AND pg_catalog.has_column_privilege(session_user, relation.oid, 'sequence', 'UPDATE')
+				AND pg_catalog.has_column_privilege(session_user, relation.oid, 'pending', 'UPDATE')
+			ELSE NOT EXISTS (
+				SELECT 1 FROM pg_catalog.unnest(ARRAY['installation_id', 'account_id', 'project_id',
+					'application_id', 'environment_id', 'target_id', 'sequence', 'pending', 'fence',
+					'command_id', 'command_state', 'command']) AS required(column_name)
+				WHERE NOT pg_catalog.has_column_privilege(session_user, relation.oid, required.column_name, 'INSERT')
+			) END)
 		AND NOT EXISTS (
 			SELECT 1 FROM pg_catalog.pg_roles AS role
 			WHERE pg_catalog.pg_has_role(session_user, role.oid, 'MEMBER')
@@ -109,6 +120,85 @@ func checkJournalAdmission(ctx context.Context, conn *pgx.Conn) error {
 	}
 	if !allowed {
 		return ErrUnavailable
+	}
+	return checkJournalLayout(ctx, conn)
+}
+
+// checkJournalLayout checks the installed catalog objects the runtime relies
+// on, including each index's key and predicate and each trigger's timing.
+func checkJournalLayout(ctx context.Context, conn *pgx.Conn) error {
+	// Trigger type bits from pg_trigger encode ROW=1, BEFORE=2, INSERT=4,
+	// and UPDATE=16. The evidence trigger is an AFTER trigger.
+	const query = `WITH relations AS (
+		SELECT c.oid, c.relname FROM pg_catalog.pg_class AS c
+		JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'iori_workload_fence' AND c.relname IN ('heads', 'events')
+	), expected_indexes(relation, keys, predicate, expression) AS (VALUES
+		('heads', ARRAY['installation_id','account_id','project_id','application_id','environment_id','target_id'], NULL::text, NULL::text),
+		('heads', ARRAY['cluster_id','namespace_uid','object_name'], NULL, NULL),
+		('heads', ARRAY['installation_id','account_id','project_id','application_id','environment_id','owner_id'], 'pending', NULL),
+		('events', ARRAY['installation_id','account_id','project_id','application_id','environment_id','target_id','sequence'], NULL, NULL),
+		('events', ARRAY['installation_id','account_id','project_id','application_id','environment_id','target_id','sequence','pending'], NULL, NULL),
+		('events', ARRAY['installation_id','account_id','project_id','application_id','environment_id','target_id','command_id',''],
+			'command_id IS NOT NULL', 'command_state = ''reserved''::text')
+	), journal_indexes AS (
+		SELECT r.relname, ARRAY(
+			SELECT coalesce(a.attname::text, '') FROM pg_catalog.unnest(i.indkey::smallint[]) WITH ORDINALITY AS key(attnum, position)
+			LEFT JOIN pg_catalog.pg_attribute AS a ON a.attrelid = r.oid AND a.attnum = key.attnum ORDER BY key.position
+		) AS keys,
+		pg_catalog.btrim(pg_catalog.pg_get_expr(i.indpred, r.oid), '()') AS predicate,
+		pg_catalog.btrim(pg_catalog.pg_get_expr(i.indexprs, r.oid), '()') AS expression
+		FROM relations AS r JOIN pg_catalog.pg_index AS i ON i.indrelid = r.oid
+		WHERE i.indisunique AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate
+		AND i.indnatts = i.indnkeyatts
+	), expected_links(source, destination, keys, deferred) AS (VALUES
+		('heads', 'events', ARRAY['installation_id','account_id','project_id','application_id','environment_id','target_id','sequence','pending'], true),
+		('events', 'heads', ARRAY['installation_id','account_id','project_id','application_id','environment_id','target_id'], false)
+	), foreign_links AS (
+		SELECT src.relname AS source, dst.relname AS destination, c.condeferrable AS deferred,
+		ARRAY(SELECT a.attname::text FROM pg_catalog.unnest(c.conkey) WITH ORDINALITY AS key(attnum, position)
+			JOIN pg_catalog.pg_attribute AS a ON a.attrelid = src.oid AND a.attnum = key.attnum ORDER BY key.position) AS source_keys,
+		ARRAY(SELECT a.attname::text FROM pg_catalog.unnest(c.confkey) WITH ORDINALITY AS key(attnum, position)
+			JOIN pg_catalog.pg_attribute AS a ON a.attrelid = dst.oid AND a.attnum = key.attnum ORDER BY key.position) AS destination_keys
+		FROM pg_catalog.pg_constraint AS c JOIN relations AS src ON src.oid = c.conrelid
+		JOIN relations AS dst ON dst.oid = c.confrelid
+		WHERE c.contype = 'f' AND c.convalidated AND c.conenforced AND c.condeferrable = c.condeferred
+		AND c.confupdtype = 'a' AND c.confdeltype = 'a' AND c.confmatchtype = 's'
+		AND (SELECT count(*) = 4 FROM pg_catalog.pg_trigger AS t
+			WHERE t.tgconstraint = c.oid AND t.tgisinternal AND t.tgenabled IN ('O', 'A'))
+	), expected_triggers(relation, name, timing, deferred) AS (VALUES
+		('heads', 'require_durable_write', 23, false),
+		('heads', 'require_next_head', 21, true),
+		('events', 'require_durable_write', 7, false)
+	)
+	SELECT NOT EXISTS (
+		SELECT FROM expected_indexes AS want WHERE NOT EXISTS (
+			SELECT FROM journal_indexes AS actual WHERE actual.relname = want.relation AND actual.keys = want.keys
+			AND actual.predicate IS NOT DISTINCT FROM want.predicate AND actual.expression IS NOT DISTINCT FROM want.expression
+		)
+	), NOT EXISTS (
+		SELECT FROM expected_links AS want WHERE NOT EXISTS (
+			SELECT FROM foreign_links AS actual WHERE actual.source = want.source AND actual.destination = want.destination
+			AND actual.source_keys = want.keys AND actual.destination_keys = want.keys AND actual.deferred = want.deferred
+		)
+	), NOT EXISTS (
+		SELECT FROM expected_triggers AS want WHERE NOT EXISTS (
+			SELECT FROM relations AS r JOIN pg_catalog.pg_trigger AS t ON t.tgrelid = r.oid
+			JOIN pg_catalog.pg_proc AS p ON p.oid = t.tgfoid
+			JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
+			WHERE r.relname = want.relation AND t.tgname = want.name AND t.tgenabled = 'A'
+			AND t.tgtype = want.timing AND t.tgdeferrable = want.deferred AND t.tginitdeferred = want.deferred
+			AND NOT t.tgisinternal AND t.tgnargs = 0 AND t.tgqual IS NULL AND t.tgattr = ''::int2vector
+			AND n.nspname = 'iori_workload_fence' AND p.proname = want.name
+		)
+	)`
+	var indexes, references, triggers bool
+	if err := conn.QueryRow(ctx, query).Scan(&indexes, &references, &triggers); err != nil {
+		return fmt.Errorf("%w: check journal schema: %w", ErrUnavailable, err)
+	}
+	if !indexes || !references || !triggers {
+		return fmt.Errorf("%w: journal PostgreSQL schema differs from the runtime contract (indexes=%t, references=%t, triggers=%t)",
+			ErrUnavailable, indexes, references, triggers)
 	}
 	return nil
 }

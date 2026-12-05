@@ -213,6 +213,78 @@ func TestPostgresWorkloadFenceJournal(t *testing.T) {
 	}
 }
 
+func TestPostgresWorkloadFenceAdmission(t *testing.T) {
+	config, owner := journalTestConfigWithOwner(t)
+	authority := new(journalTestWAL)
+	for _, scenario := range []struct {
+		name    string
+		breakDB string
+		repair  string
+	}{
+		{
+			name:    "missing_head_insert",
+			breakDB: `REVOKE INSERT ON iori_workload_fence.heads FROM iori_workload_fence_runtime`,
+			repair:  `GRANT INSERT ON iori_workload_fence.heads TO iori_workload_fence_runtime`,
+		},
+		{
+			name:    "missing_head_update_column",
+			breakDB: `REVOKE UPDATE (pending) ON iori_workload_fence.heads FROM iori_workload_fence_runtime`,
+			repair:  `GRANT UPDATE (pending) ON iori_workload_fence.heads TO iori_workload_fence_runtime`,
+		},
+		{
+			name:    "missing_event_insert_column",
+			breakDB: `REVOKE INSERT (command) ON iori_workload_fence.events FROM iori_workload_fence_runtime`,
+			repair:  `GRANT INSERT (command) ON iori_workload_fence.events TO iori_workload_fence_runtime`,
+		},
+		{
+			name:    "disabled_evidence_trigger",
+			breakDB: `ALTER TABLE iori_workload_fence.heads DISABLE TRIGGER require_next_head`,
+			repair:  `ALTER TABLE iori_workload_fence.heads ENABLE ALWAYS TRIGGER require_next_head`,
+		},
+		{
+			name: "wrong_pending_index",
+			breakDB: `DROP INDEX iori_workload_fence.heads_pending_owner_idx;
+				CREATE UNIQUE INDEX heads_pending_owner_idx ON iori_workload_fence.heads (owner_id) WHERE pending`,
+			repair: `DROP INDEX iori_workload_fence.heads_pending_owner_idx;
+				CREATE UNIQUE INDEX heads_pending_owner_idx ON iori_workload_fence.heads
+				(installation_id, account_id, project_id, application_id, environment_id, owner_id) WHERE pending`,
+		},
+		{
+			name:    "missing_head_event_reference",
+			breakDB: `ALTER TABLE iori_workload_fence.heads DROP CONSTRAINT heads_selected_event_fk`,
+			repair: `ALTER TABLE iori_workload_fence.heads ADD CONSTRAINT heads_selected_event_fk
+				FOREIGN KEY (installation_id, account_id, project_id, application_id, environment_id, target_id, sequence, pending)
+				REFERENCES iori_workload_fence.events
+					(installation_id, account_id, project_id, application_id, environment_id, target_id, sequence, pending)
+				DEFERRABLE INITIALLY DEFERRED`,
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			if _, err := owner.Exec(t.Context(), scenario.breakDB, pgx.QueryExecModeSimpleProtocol); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if _, err := owner.Exec(context.Background(), scenario.repair, pgx.QueryExecModeSimpleProtocol); err != nil {
+					t.Fatal(err)
+				}
+				journal, err := OpenPostgresStore(context.Background(), config, authority)
+				if err != nil {
+					t.Fatalf("restored schema did not admit the login: %v", err)
+				}
+				journal.Close()
+			})
+			journal, err := OpenPostgresStore(t.Context(), config, authority)
+			if journal != nil {
+				journal.Close()
+				t.Fatal("misinstalled journal admitted a runtime connection")
+			}
+			if !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("misinstalled journal returned %v", err)
+			}
+		})
+	}
+}
+
 type journalTestWAL struct {
 	confirmed atomic.Uint32
 	reject    atomic.Bool
@@ -231,6 +303,12 @@ func (wal *journalTestWAL) Confirm(_ context.Context, approval store.WALApproval
 }
 
 func journalTestConfig(t *testing.T) *pgxpool.Config {
+	t.Helper()
+	config, _ := journalTestConfigWithOwner(t)
+	return config
+}
+
+func journalTestConfigWithOwner(t *testing.T) (*pgxpool.Config, *pgx.Conn) {
 	t.Helper()
 	socket := os.Getenv("IORI_DL01_SOCKET")
 	if socket == "" {
@@ -300,5 +378,5 @@ func journalTestConfig(t *testing.T) *pgxpool.Config {
 			t.Fatal(err)
 		}
 	}
-	return parse("iori_fence_journal_login", database)
+	return parse("iori_fence_journal_login", database), owner
 }
