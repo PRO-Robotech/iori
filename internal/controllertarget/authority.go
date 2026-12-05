@@ -1,0 +1,157 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package controllertarget
+
+import (
+	"context"
+	"regexp"
+	"slices"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+type TargetReader interface {
+	BoundController() (controllerID, accountID string)
+	GetTarget(context.Context, string) (*ioriv1.ControllerTarget, error)
+}
+
+type PlanReader interface {
+	ReadWorkloadPlan(context.Context, effectreadback.WorkloadPlanQuery) (*effectreadback.WorkloadPlan, error)
+}
+
+type Renderer interface {
+	Render(context.Context, workloadfence.Key, *ioriv1.ControllerTarget, *effectreadback.WorkloadPlan) (workloadfence.WorkloadChange, error)
+}
+
+type AuthorityConfig struct {
+	Key          workloadfence.Key
+	Object       workloadfence.Object
+	ControllerID string
+	ComponentID  string
+	Targets      TargetReader // Bound to the exact controller mTLS and Kaname credentials.
+	Plans        PlanReader   // Bound to the separate workload-plan renderer credentials.
+	Renderer     Renderer
+}
+
+// Authority is installed in the trusted part of one controller. The reader
+// authenticates as that controller on each protected Iori call.
+type Authority struct{ cfg AuthorityConfig }
+
+var _ workloadfence.Authority = (*Authority)(nil)
+
+var subjectPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
+var componentPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+var digestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+
+func NewAuthority(cfg AuthorityConfig) (*Authority, error) {
+	if cfg.Targets == nil || cfg.Plans == nil || cfg.Renderer == nil ||
+		!subjectPattern.MatchString(cfg.ControllerID) || !componentPattern.MatchString(cfg.ComponentID) ||
+		cfg.Key.InstallationID == "" || cfg.Key.OwnerID == "" || cfg.Key.TargetID == "" ||
+		cfg.Key.Address.AccountID == "" || cfg.Key.Address.ProjectID == "" ||
+		cfg.Key.Address.ApplicationID == "" || cfg.Key.Address.EnvironmentID == "" ||
+		cfg.Object.Namespace != cfg.Key.Address.AccountID || cfg.Object.NamespaceUID == "" ||
+		cfg.Object.ClusterID == "" || cfg.Object.Name == "" || cfg.Object.UID == "" {
+		return nil, workloadfence.ErrInvalid
+	}
+	controller, account := cfg.Targets.BoundController()
+	if controller != cfg.ControllerID || account != cfg.Key.Address.AccountID {
+		return nil, workloadfence.ErrInvalid
+	}
+	return &Authority{cfg: cfg}, nil
+}
+
+func (a *Authority) AuthorizeGate(ctx context.Context, action workloadfence.GateAction, key workloadfence.Key, pair workloadfence.Pair, controller string) error {
+	_, _, err := a.freshTarget(ctx, action, key, pair, controller)
+	return err
+}
+
+func (a *Authority) LoadChange(ctx context.Context, key workloadfence.Key, request workloadfence.WorkRequest) (workloadfence.WorkloadChange, error) {
+	if a == nil || request.ComponentID != a.cfg.ComponentID || request.Pair.Revision < 1 {
+		return workloadfence.WorkloadChange{}, workloadfence.ErrDenied
+	}
+	target, inventory, err := a.freshTarget(ctx, workloadfence.OpenGate, key, request.Pair, request.ControllerIdentity)
+	if err != nil {
+		return workloadfence.WorkloadChange{}, err
+	}
+
+	scope := statusevidence.Scope{Address: key.Address, AssignmentGeneration: request.Pair.Generation,
+		SpecRevision: request.Pair.Revision, ProtectedTargetsDigest: request.Pair.TargetsDigest}
+	selection := store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}
+	started := time.Now()
+	plan, err := a.cfg.Plans.ReadWorkloadPlan(ctx, effectreadback.WorkloadPlanQuery{
+		Scope: scope, ProtectedTargets: inventory, ComponentID: request.ComponentID,
+	})
+	if err != nil || ctx.Err() != nil || plan == nil || plan.Scope != scope || plan.Target != selection ||
+		plan.ComponentID != request.ComponentID || plan.ClusterID != a.cfg.Object.ClusterID ||
+		plan.NamespaceUID != a.cfg.Object.NamespaceUID || plan.MeasuredAt.IsZero() ||
+		plan.ReadAt.Before(plan.MeasuredAt) || plan.ReadAt.Before(started.Add(-5*time.Second)) ||
+		plan.ReadAt.After(time.Now().Add(5*time.Second)) {
+		return workloadfence.WorkloadChange{}, workloadfence.ErrUnavailable
+	}
+	change, err := a.cfg.Renderer.Render(ctx, key, target, plan)
+	if err != nil || ctx.Err() != nil {
+		return workloadfence.WorkloadChange{}, workloadfence.ErrUnavailable
+	}
+	return change, nil
+}
+
+func (a *Authority) freshTarget(ctx context.Context, action workloadfence.GateAction, key workloadfence.Key, pair workloadfence.Pair,
+	controller string) (*ioriv1.ControllerTarget, []store.FenceTarget, error) {
+	if a == nil || key != a.cfg.Key || controller != a.cfg.ControllerID {
+		return nil, nil, workloadfence.ErrDenied
+	}
+	if (action != workloadfence.PrepareGate && action != workloadfence.OpenGate) ||
+		pair.Generation < 1 || pair.Revision < 0 || !digestPattern.MatchString(pair.TargetsDigest) {
+		return nil, nil, workloadfence.ErrInvalid
+	}
+	target, err := a.cfg.Targets.GetTarget(ctx, key.Address.EnvironmentID)
+	if err != nil || ctx.Err() != nil {
+		switch status.Code(err) {
+		case codes.PermissionDenied, codes.NotFound, codes.Unauthenticated:
+			return nil, nil, workloadfence.ErrDenied
+		default:
+			return nil, nil, workloadfence.ErrUnavailable
+		}
+	}
+	summary := target.GetTarget()
+	address := summary.GetAddress()
+	if summary == nil || address == nil || (store.Address{AccountID: address.GetAccountId(), ProjectID: address.GetProjectId(),
+		ApplicationID: address.GetApplicationId(), EnvironmentID: address.GetEnvironmentId()}) != key.Address {
+		return nil, nil, workloadfence.ErrUnavailable
+	}
+	if summary.GetGeneration() != pair.Generation || summary.GetRevision() != pair.Revision ||
+		target.GetProtectedTargetsDigest() != pair.TargetsDigest || target.GetPlanState() != "usable" {
+		return nil, nil, workloadfence.ErrStale
+	}
+	if summary.GetMode() != "active" && !(action == workloadfence.PrepareGate && summary.GetMode() == "pending_barrier") {
+		return nil, nil, workloadfence.ErrDenied
+	}
+
+	current := target.GetCurrent()
+	if (pair.Revision == 0 && (summary.Revision != nil || current != nil)) ||
+		(pair.Revision > 0 && (summary.Revision == nil || current.GetRevision() != pair.Revision || current.GetSpec() == nil ||
+			!digestPattern.MatchString(current.GetSpecDigest()))) {
+		return nil, nil, workloadfence.ErrUnavailable
+	}
+	if len(target.GetProtectedTargets()) > store.MaxFenceTargets {
+		return nil, nil, workloadfence.ErrUnavailable
+	}
+	inventory := make([]store.FenceTarget, 0, len(target.GetProtectedTargets()))
+	for _, item := range target.GetProtectedTargets() {
+		inventory = append(inventory, store.FenceTarget{Kind: item.GetKind(), TargetID: item.GetTargetId()})
+	}
+	inventory, digest, valid := store.CanonicalFenceTargets(inventory)
+	if !valid || digest != pair.TargetsDigest || !slices.Contains(inventory, store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}) {
+		return nil, nil, workloadfence.ErrUnavailable
+	}
+	return target, inventory, nil
+}

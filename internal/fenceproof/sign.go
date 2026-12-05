@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/google/uuid"
 	"github.com/gowebpki/jcs"
 )

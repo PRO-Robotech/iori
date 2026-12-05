@@ -11,6 +11,8 @@ import (
 	"math"
 	"regexp"
 	"time"
+
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
 )
 
 const (
@@ -46,14 +48,20 @@ type Owner struct {
 	journal   Journal
 	backend   Backend
 	authority Authority
+	proofs    BarrierTrust
 }
 
-func NewOwner(key Key, object Object, journal Journal, backend Backend, authority Authority) (*Owner, error) {
+type BarrierTrust struct {
+	Verifier *fenceproof.Verifier
+	Signer   *fenceproof.Signer
+}
+
+func NewOwner(key Key, object Object, journal Journal, backend Backend, authority Authority, proofs BarrierTrust) (*Owner, error) {
 	if !validKey(key) || object.Namespace != key.Address.AccountID || !validObject(object) ||
-		journal == nil || backend == nil || authority == nil {
+		journal == nil || backend == nil || authority == nil || proofs.Verifier == nil || proofs.Signer == nil {
 		return nil, ErrInvalid
 	}
-	return &Owner{key: key, object: object, journal: journal, backend: backend, authority: authority}, nil
+	return &Owner{key: key, object: object, journal: journal, backend: backend, authority: authority, proofs: proofs}, nil
 }
 
 func (o *Owner) Key() Key { return o.key }
@@ -64,6 +72,9 @@ type Observation struct {
 	SnapshotID      string
 	MeasuredAt      time.Time
 	ReadAt          time.Time
+	InstalledAt     time.Time
+	evidenceRef     string
+	controller      string
 }
 
 type Progress struct {
@@ -92,7 +103,8 @@ func (o *Owner) Observe(ctx context.Context, pair Pair) (Observation, error) {
 		return Observation{}, err
 	}
 	fence := first.Fence
-	if fence == nil || fence.Pair != pair || (fence.State != Open && fence.State != Installed) || fence.Pending != nil || fence.Seal != nil {
+	if fence == nil || fence.Pair != pair || (fence.State != Open && fence.State != Installed) || fence.Pending != nil || fence.Seal != nil ||
+		fence.InstalledAt.IsZero() || first.ReadAt.Before(fence.InstalledAt) || (fence.State == Open && !fence.hasBarrier()) {
 		return Observation{}, ErrUnavailable
 	}
 	physical, err := o.observeObject(ctx)
@@ -117,7 +129,12 @@ func (o *Owner) Observe(ctx context.Context, pair Pair) (Observation, error) {
 		ObjectState ObjectState
 	}{digest, first.ReadAt, physical})
 	return Observation{State: fence.State, InventoryDigest: digest, SnapshotID: "fence-" + snapshot,
-		MeasuredAt: first.ReadAt, ReadAt: last.ReadAt}, nil
+		MeasuredAt: first.ReadAt, ReadAt: last.ReadAt, InstalledAt: fence.InstalledAt,
+		evidenceRef: installedEvidenceRef(*fence), controller: fence.ControllerIdentity}, nil
+}
+
+func (f Fence) hasBarrier() bool {
+	return !f.InstalledAt.IsZero() && !f.BarrierExpiresAt.IsZero() && digestPattern.MatchString(f.BarrierDigest)
 }
 
 func (o *Owner) read(ctx context.Context, id string) (Snapshot, error) {

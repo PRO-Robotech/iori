@@ -6,12 +6,15 @@ package effectreadback
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/x509"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
@@ -29,10 +32,26 @@ func TestWorkloadFenceOwnerMTLS(t *testing.T) {
 	object := workloadfence.Object{ClusterID: "cluster", Namespace: key.Address.AccountID,
 		NamespaceUID: "namespace-uid", Name: "deployment", UID: "deployment-uid"}
 	state := workloadfence.ObjectState{Object: object, ResourceVersion: "4", Gate: "test-open", Command: "none"}
+	now := time.Now().UTC()
 	fence := workloadfence.Fence{Key: key, Pair: pair, Object: object, Sequence: 4, Epoch: 1,
-		Gate: state.Gate, LastCommand: state.Command, State: workloadfence.Open}
+		Gate: state.Gate, LastCommand: state.Command, State: workloadfence.Open,
+		InstalledAt: now.Add(-time.Minute), BarrierExpiresAt: now.Add(-time.Second), BarrierDigest: report.ProtectedTargetsDigest}
 	mock := fenceOwnerFixture{fence: fence, physical: state}
-	owner, err := workloadfence.NewOwner(key, object, mock, fenceOwnerBackend{mock}, mock)
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scopes := []fenceproof.Scope{{Kind: "workloads", TargetID: key.TargetID, Mechanism: "fenced_at_owner"}}
+	signer, err := fenceproof.NewSigner(installation, "fixture-owner", "key", private, scopes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := fenceproof.NewVerifier(installation, []fenceproof.TrustedKey{{Issuer: "fixture-owner", KeyID: "key", PublicKey: public, Scopes: scopes}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := workloadfence.NewOwner(key, object, mock, fenceOwnerBackend{mock}, mock,
+		workloadfence.BarrierTrust{Signer: signer, Verifier: verifier})
 	if err != nil {
 		t.Fatal(err)
 	}

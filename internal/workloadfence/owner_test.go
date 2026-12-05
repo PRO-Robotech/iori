@@ -5,12 +5,15 @@ package workloadfence
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"strconv"
-	"strings"
 	"testing"
+	"time"
 
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
@@ -39,9 +42,16 @@ func TestPostgresWorkloadFenceOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	authority := &testFenceAuthority{change: change}
+	targets, inventoryDigest, ok := store.CanonicalFenceTargets([]store.FenceTarget{
+		{Kind: "workloads", TargetID: key.TargetID}, {Kind: "routes", TargetID: "edge"},
+	})
+	if !ok {
+		t.Fatal("invalid protected target fixture")
+	}
+	proofs := testBarrierTrust(t, targets)
 	newOwner := func(journal Journal) *Owner {
 		t.Helper()
-		owner, err := NewOwner(key, object, journal, backend, authority)
+		owner, err := NewOwner(key, object, journal, backend, authority, proofs)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -66,15 +76,39 @@ func TestPostgresWorkloadFenceOwner(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	open := func(owner *Owner, snapshot Snapshot, controller string) {
+	open := func(owner *Owner, snapshot Snapshot, controller string) BarrierSubmission {
 		t.Helper()
-		if _, err := owner.BeginOpen(ctx, snapshot.Fence.Sequence, controller); err != nil {
+		fence := snapshot.Fence
+		point := fence.InstalledAt.Truncate(time.Millisecond).Add(time.Millisecond)
+		if wait := time.Until(point); wait > 0 {
+			time.Sleep(wait)
+		}
+		workload, err := owner.AttestInstalled(ctx, fence.Pair, controller, point)
+		if err != nil {
+			t.Fatal(err)
+		}
+		route := fenceproof.Proof{Target: store.FenceTarget{Kind: "routes", TargetID: "edge"}, Mechanism: installedMechanism, EvidenceRef: "edge-install"}
+		route.Attestation, err = proofs.Signer.Sign(time.Now().UTC(), fenceproof.Attempt{Address: fenceproof.Address(key.Address),
+			Generation: fence.Pair.Generation, Revision: fence.Pair.Revision, TargetsDigest: fence.Pair.TargetsDigest,
+			ObservedAt: point, RequestedAt: fence.InstalledAt, Kind: route.Target.Kind, TargetID: route.Target.TargetID,
+			Mechanism: route.Mechanism, EvidenceRef: route.EvidenceRef})
+		if err != nil {
+			t.Fatal(err)
+		}
+		incomplete := BarrierSubmission{ObservedAt: point, Targets: targets, Proofs: []fenceproof.Proof{workload}}
+		if _, err := owner.BeginOpen(ctx, fence.Sequence, controller, incomplete); !errors.Is(err, ErrDenied) {
+			t.Fatalf("incomplete barrier opened the fence: %v", err)
+		}
+		bundle := incomplete
+		bundle.Proofs = append(bundle.Proofs, route)
+		if _, err := owner.BeginOpen(ctx, fence.Sequence, controller, bundle); err != nil {
 			t.Fatal(err)
 		}
 		advance(owner, Open)
+		return bundle
 	}
 	role := "controller-a"
-	pair := Pair{Generation: 1, Revision: 1, TargetsDigest: "sha256:" + strings.Repeat("a", 64)}
+	pair := Pair{Generation: 1, Revision: 1, TargetsDigest: inventoryDigest}
 	prepare(one, pair, role)
 	open(two, advance(one, Installed), role)
 	initial, err := one.Observe(ctx, pair)
@@ -121,7 +155,7 @@ func TestPostgresWorkloadFenceOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	open(two, current, role)
+	oldBundle := open(two, current, role)
 	beforeClose, err := one.Observe(ctx, pair)
 	if err != nil {
 		t.Fatal(err)
@@ -139,7 +173,11 @@ func TestPostgresWorkloadFenceOwner(t *testing.T) {
 		t.Fatalf("an existing reservation was dispatched: %v, writes %d", err, backend.workloadWrites)
 	}
 	prepare(one, pair, role)
-	open(two, advance(one, Installed), role)
+	newCycle := advance(one, Installed)
+	if _, err := two.BeginOpen(ctx, newCycle.Fence.Sequence, role, oldBundle); !errors.Is(err, ErrDenied) {
+		t.Fatalf("previous close/open cycle's attestations reopened the same pair: %v", err)
+	}
+	open(two, newCycle, role)
 	afterClose, err := two.Observe(ctx, pair)
 	if err != nil || afterClose.InventoryDigest == beforeClose.InventoryDigest || afterClose.SnapshotID == beforeClose.SnapshotID {
 		t.Fatalf("same-pair reopen reused evidence: %+v, %v", afterClose, err)
@@ -148,6 +186,28 @@ func TestPostgresWorkloadFenceOwner(t *testing.T) {
 	if err != nil || terminal.State != Stopped || backend.workloadWrites != 1 {
 		t.Fatalf("unconfirmed command did not stop: %+v, %v, writes %d", terminal, err, backend.workloadWrites)
 	}
+}
+
+func testBarrierTrust(t *testing.T, targets []store.FenceTarget) BarrierTrust {
+	t.Helper()
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const audience, issuer, keyID = "test-audience", "fixture-owner", "key-1"
+	scopes := make([]fenceproof.Scope, 0, len(targets))
+	for _, target := range targets {
+		scopes = append(scopes, fenceproof.Scope{Kind: target.Kind, TargetID: target.TargetID, Mechanism: installedMechanism})
+	}
+	signer, err := fenceproof.NewSigner(audience, issuer, keyID, private, scopes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := fenceproof.NewVerifier(audience, []fenceproof.TrustedKey{{Issuer: issuer, KeyID: keyID, PublicKey: public, Scopes: scopes}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return BarrierTrust{Verifier: verifier, Signer: signer}
 }
 
 type testReservationJournal struct{ Journal }

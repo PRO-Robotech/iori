@@ -34,7 +34,7 @@ func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, erro
 		return o.replay(ctx, *current.Command, request)
 	}
 	if current.Fence == nil || current.Fence.State != Open || current.Fence.Pair != request.Pair ||
-		current.Fence.ControllerIdentity != request.ControllerIdentity || current.Fence.Pending != nil {
+		current.Fence.ControllerIdentity != request.ControllerIdentity || current.Fence.Pending != nil || !current.Fence.hasBarrier() {
 		return Command{}, ErrStale
 	}
 	fence := *current.Fence

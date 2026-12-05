@@ -6,6 +6,7 @@ package workloadfence
 import (
 	"context"
 	"math"
+	"time"
 )
 
 // Prepare closes admission in the journal, even when a previously reserved
@@ -46,7 +47,7 @@ func (o *Owner) Prepare(ctx context.Context, expected int64, pair Pair, controll
 
 // BeginOpen starts a separate transition after the installed barrier was
 // verified by the authority. Opening never resumes a reserved workload write.
-func (o *Owner) BeginOpen(ctx context.Context, expected int64, controller string) (Snapshot, error) {
+func (o *Owner) BeginOpen(ctx context.Context, expected int64, controller string, barrier BarrierSubmission) (Snapshot, error) {
 	if expected <= 0 || !identityPattern.MatchString(controller) {
 		return Snapshot{}, ErrInvalid
 	}
@@ -64,7 +65,13 @@ func (o *Owner) BeginOpen(ctx context.Context, expected int64, controller string
 	if err := o.authority.AuthorizeGate(ctx, OpenGate, o.key, next.Pair, controller); err != nil {
 		return Snapshot{}, err
 	}
+	expires, digest, err := o.verifyOpeningBarrier(next, barrier, time.Now().UTC())
+	if err != nil {
+		return Snapshot{}, err
+	}
 	next.State = Opening
+	next.BarrierExpiresAt = expires
+	next.BarrierDigest = digest
 	return o.commit(ctx, expected, next, nil)
 }
 
@@ -111,6 +118,9 @@ func (o *Owner) AdvanceGate(ctx context.Context) (Snapshot, error) {
 	if verified.Fence == nil || verified.Fence.Sequence != fence.Sequence {
 		return Snapshot{}, ErrStale
 	}
+	if fence.State == Opening && !time.Now().Before(fence.BarrierExpiresAt) {
+		return Snapshot{}, ErrStale
+	}
 	// An exact gate seal can repeat. Its UID, version and both marker tests
 	// are fixed. A replacement seal requires proof the old version is stale.
 	_ = o.backend.Apply(ctx, fence.Seal.Patch)
@@ -134,7 +144,15 @@ func (o *Owner) finishGate(ctx context.Context, fence Fence, observed ObjectStat
 		return Snapshot{}, err
 	}
 	if fence.State == Closing {
+		verified, err := o.read(ctx, "")
+		if err != nil {
+			return Snapshot{}, err
+		}
+		if verified.Fence == nil || verified.Fence.Sequence != fence.Sequence {
+			return Snapshot{}, ErrStale
+		}
 		fence.State = Installed
+		fence.InstalledAt = verified.ReadAt
 	} else {
 		fence.State = Open
 	}
@@ -145,7 +163,15 @@ func (o *Owner) finishGate(ctx context.Context, fence Fence, observed ObjectStat
 
 func (o *Owner) authorizeOpening(ctx context.Context, fence Fence) error {
 	if fence.State == Opening {
-		return o.authority.AuthorizeGate(ctx, OpenGate, o.key, fence.Pair, fence.ControllerIdentity)
+		if !fence.hasBarrier() || !time.Now().Before(fence.BarrierExpiresAt) {
+			return ErrStale
+		}
+		if err := o.authority.AuthorizeGate(ctx, OpenGate, o.key, fence.Pair, fence.ControllerIdentity); err != nil {
+			return err
+		}
+		if !time.Now().Before(fence.BarrierExpiresAt) {
+			return ErrStale
+		}
 	}
 	return nil
 }

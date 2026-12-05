@@ -115,6 +115,9 @@ type Fence struct {
 	PriorOpen          string
 	LastCommand        string
 	ControllerIdentity string
+	InstalledAt        time.Time
+	BarrierExpiresAt   time.Time
+	BarrierDigest      string
 	Pending            *Command
 	Seal               *SealIntent
 }
