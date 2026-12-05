@@ -47,18 +47,23 @@ func readWorkloadFence(ctx context.Context, w http.ResponseWriter, body []byte, 
 		Version   int    `json:"version"`
 		RequestID string `json:"requestId"`
 		Scope     struct {
-			wireScope
-			Revision *decimal `json:"specRevision"`
+			InstallationID         string      `json:"installationId"`
+			Address                wireAddress `json:"address"`
+			AssignmentGeneration   decimal     `json:"assignmentGeneration"`
+			SpecRevision           *decimal    `json:"specRevision"`
+			ProtectedTargetsDigest string      `json:"protectedTargetsDigest"`
 		} `json:"scope"`
 		Items []workloadReadItem `json:"items"`
 	}
 	if decodeObject(body, &packet) != nil || packet.Version != 1 || !wireIDPattern.MatchString(packet.RequestID) ||
-		packet.Scope.Revision == nil || len(packet.Items) == 0 || len(packet.Items) > maxBatchItems {
+		packet.Scope.SpecRevision == nil || len(packet.Items) == 0 || len(packet.Items) > maxBatchItems {
 		http.Error(w, "invalid fence request", http.StatusBadRequest)
 		return
 	}
-	scope := packet.Scope.wireScope
-	scope.SpecRevision = *packet.Scope.Revision
+	input := packet.Scope
+	scope := wireScope{InstallationID: input.InstallationID, Address: input.Address,
+		AssignmentGeneration: input.AssignmentGeneration, SpecRevision: *input.SpecRevision,
+		ProtectedTargetsDigest: input.ProtectedTargetsDigest}
 	if scope.InstallationID != pinned.InstallationID || scope.Address != pinned.Address {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return

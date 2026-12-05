@@ -50,7 +50,7 @@ func (c *WorkloadFenceClient) ReadWorkloadFence(ctx context.Context, query Workl
 	if query.InstallationID != c.upstream.installation || query.Target != c.upstream.target {
 		return WorkloadFenceObservation{}, errUnresolvedTarget
 	}
-	scope, err := newWireScope(query.InstallationID, query.Scope)
+	scope, err := newWireFenceScope(query.InstallationID, query.Scope)
 	if err != nil {
 		return WorkloadFenceObservation{}, err
 	}
