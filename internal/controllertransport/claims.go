@@ -1,7 +1,7 @@
 // Copyright (c) PRO-Robotech
 // SPDX-License-Identifier: Apache-2.0
 
-package controllertarget
+package controllertransport
 
 import (
 	"bytes"
