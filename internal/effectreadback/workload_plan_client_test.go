@@ -4,6 +4,7 @@
 package effectreadback
 
 import (
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
@@ -146,7 +148,9 @@ func workloadPlanTestConfig(t *testing.T, query WorkloadPlanQuery, target store.
 	edit func(*wireResponse, *workloadPlanData), calls *atomic.Int32) WorkloadPlanConfig {
 	t.Helper()
 	const installation = "test-installation"
-	owner := placementOwnerConfig(t, newTransportTestCA(t), func(w http.ResponseWriter, req *http.Request) {
+	const renderer = "spiffe://d6.test/renderer/workload-plans"
+	ca := newTransportTestCA(t)
+	owner := ownerConfigForTest(t, ca, "workload-plan", func(w http.ResponseWriter, req *http.Request) {
 		if calls != nil {
 			calls.Add(1)
 		}
@@ -154,7 +158,9 @@ func workloadPlanTestConfig(t *testing.T, query WorkloadPlanQuery, target store.
 		wantScope, _ := newWireScope(installation, query.Scope)
 		if json.NewDecoder(req.Body).Decode(&request) != nil || request.Version != 1 || !jwsv1.ValidJTI(request.RequestID) ||
 			request.Scope != wantScope || req.Method != http.MethodPost || req.URL.RequestURI() != "/v1/readback" ||
-			req.Header.Get("Authorization") != "" || req.TLS == nil || len(req.TLS.VerifiedChains) != 1 || len(request.Items) != 1 {
+			req.Header.Get("Authorization") != "" || req.Header.Get("Cache-Control") != "no-store" || req.TLS == nil ||
+			len(req.TLS.VerifiedChains) != 1 || len(req.TLS.PeerCertificates) == 0 ||
+			!ownerhttp.MatchesPeerURI(req.TLS.PeerCertificates[0], renderer) || len(request.Items) != 1 {
 			t.Error("unexpected workload plan packet or transport")
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -202,5 +208,8 @@ func workloadPlanTestConfig(t *testing.T, query WorkloadPlanQuery, target store.
 			t.Error(err)
 		}
 	})
-	return WorkloadPlanConfig{InstallationID: installation, Target: target, Owner: owner}
+	return WorkloadPlanConfig{InstallationID: installation, Target: target, Owner: ownerhttp.Config{
+		Origin: owner.Origin, PeerURI: owner.PeerURI, RootCAs: owner.RootCAs,
+		ClientCertificate: ca.issue(t, x509.ExtKeyUsageClientAuth, "", renderer),
+	}}
 }
