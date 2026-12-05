@@ -1,0 +1,195 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package workloadfence
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"math"
+	"regexp"
+	"time"
+)
+
+const (
+	bootstrapGate = "bootstrap"
+	emptyCommand  = "none"
+)
+
+var (
+	identityPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
+	digestPattern   = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+)
+
+type GateAction string
+
+const (
+	PrepareGate GateAction = "prepare"
+	OpenGate    GateAction = "open"
+)
+
+// Authority verifies the current assignment and complete plan for the
+// authenticated controller. LoadChange derives the exact approved template
+// and verifies that the controller may write under the requested fence.
+type Authority interface {
+	AuthorizeGate(ctx context.Context, action GateAction, key Key, pair Pair, controller string) error
+	LoadChange(ctx context.Context, key Key, request WorkRequest) (WorkloadChange, error)
+}
+
+// Owner coordinates one pre-provisioned slot. Every replica shares the same
+// journal and backend pin. Its caller authenticates the controller identity.
+type Owner struct {
+	key       Key
+	object    Object
+	journal   Journal
+	backend   Backend
+	authority Authority
+}
+
+func NewOwner(key Key, object Object, journal Journal, backend Backend, authority Authority) (*Owner, error) {
+	if !validKey(key) || object.Namespace != key.Address.AccountID || !validObject(object) ||
+		journal == nil || backend == nil || authority == nil {
+		return nil, ErrInvalid
+	}
+	return &Owner{key: key, object: object, journal: journal, backend: backend, authority: authority}, nil
+}
+
+func (o *Owner) Key() Key { return o.key }
+
+type Observation struct {
+	State           FenceState
+	InventoryDigest string
+	SnapshotID      string
+	MeasuredAt      time.Time
+	ReadAt          time.Time
+}
+
+type Progress struct {
+	Pair     Pair
+	State    FenceState
+	Sequence int64
+}
+
+// Current retrieves the transition cursor without exposing command payloads.
+func (o *Owner) Current(ctx context.Context) (Progress, error) {
+	current, err := o.read(ctx, "")
+	if err != nil || current.Fence == nil {
+		return Progress{}, err
+	}
+	return Progress{Pair: current.Fence.Pair, State: current.Fence.State, Sequence: current.Fence.Sequence}, nil
+}
+
+// Observe returns a physically verified fence with zero unresolved commands.
+// Both durable snapshots must agree around the authoritative Kubernetes GET.
+func (o *Owner) Observe(ctx context.Context, pair Pair) (Observation, error) {
+	if !pair.valid() {
+		return Observation{}, ErrInvalid
+	}
+	first, err := o.read(ctx, "")
+	if err != nil {
+		return Observation{}, err
+	}
+	fence := first.Fence
+	if fence == nil || fence.Pair != pair || (fence.State != Open && fence.State != Installed) || fence.Pending != nil || fence.Seal != nil {
+		return Observation{}, ErrUnavailable
+	}
+	physical, err := o.observeObject(ctx)
+	if err != nil || physical.Gate != fence.Gate || physical.Command != fence.LastCommand {
+		return Observation{}, ErrUnavailable
+	}
+	action := PrepareGate
+	if fence.State == Open {
+		action = OpenGate
+	}
+	if err := o.authority.AuthorizeGate(ctx, action, o.key, pair, fence.ControllerIdentity); err != nil {
+		return Observation{}, ErrUnavailable
+	}
+	last, err := o.read(ctx, "")
+	if err != nil || last.Fence == nil || last.Fence.Sequence != fence.Sequence || last.ReadAt.Before(first.ReadAt) {
+		return Observation{}, ErrUnavailable
+	}
+	digest := "sha256:" + hashIdentity(fence)
+	snapshot := hashIdentity(struct {
+		Digest      string
+		MeasuredAt  time.Time
+		ObjectState ObjectState
+	}{digest, first.ReadAt, physical})
+	return Observation{State: fence.State, InventoryDigest: digest, SnapshotID: "fence-" + snapshot,
+		MeasuredAt: first.ReadAt, ReadAt: last.ReadAt}, nil
+}
+
+func (o *Owner) read(ctx context.Context, id string) (Snapshot, error) {
+	result, err := o.journal.Read(ctx, o.key, id)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if result.ReadAt.IsZero() ||
+		(result.Fence != nil && (result.Fence.Key != o.key || result.Fence.Object != o.object || result.Fence.Sequence <= 0)) ||
+		(result.Command != nil && (result.Command.ID != id || id == "" || result.Fence == nil)) {
+		return Snapshot{}, ErrUnavailable
+	}
+	return result, nil
+}
+
+func (o *Owner) commit(ctx context.Context, expected int64, next Fence, command *Command) (Snapshot, error) {
+	if expected == math.MaxInt64 {
+		return Snapshot{}, ErrUnavailable
+	}
+	next.Sequence = expected + 1
+	result, err := o.journal.CompareAndSwap(ctx, expected, next, command)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if result.ReadAt.IsZero() || result.Fence == nil || result.Fence.Key != o.key || result.Fence.Object != o.object ||
+		result.Fence.Sequence != next.Sequence || (command != nil && (result.Command == nil || result.Command.ID != command.ID)) {
+		return Snapshot{}, ErrUnavailable
+	}
+	return result, nil
+}
+
+func (o *Owner) observeObject(ctx context.Context) (ObjectState, error) {
+	result, err := o.backend.Read(ctx)
+	if err != nil || result.Object != o.object || result.ResourceVersion == "" || len(result.ResourceVersion) > 128 ||
+		!identityPattern.MatchString(result.Gate) || !identityPattern.MatchString(result.Command) {
+		return ObjectState{}, ErrUnavailable
+	}
+	return result, nil
+}
+
+func (p Pair) valid() bool {
+	return p.Generation > 0 && p.Revision >= 0 && digestPattern.MatchString(p.TargetsDigest)
+}
+
+func (p Pair) succeeds(previous Pair) bool {
+	return p.Generation >= previous.Generation && p.Revision >= previous.Revision &&
+		(p.Generation != previous.Generation || p.TargetsDigest == previous.TargetsDigest)
+}
+
+func validKey(key Key) bool {
+	return identityPattern.MatchString(key.InstallationID) && identityPattern.MatchString(key.OwnerID) &&
+		identityPattern.MatchString(key.TargetID) && identityPattern.MatchString(key.Address.AccountID) &&
+		identityPattern.MatchString(key.Address.ProjectID) && identityPattern.MatchString(key.Address.ApplicationID) &&
+		identityPattern.MatchString(key.Address.EnvironmentID)
+}
+
+func validObject(obj Object) bool {
+	return identityPattern.MatchString(obj.ClusterID) && identityPattern.MatchString(obj.Namespace) &&
+		identityPattern.MatchString(obj.NamespaceUID) && identityPattern.MatchString(obj.Name) && identityPattern.MatchString(obj.UID)
+}
+
+// Internal identities contain only typed fields. In particular the int64
+// coordinates and sequence retain their full precision in this encoding.
+func hashIdentity(value any) string {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		panic("invalid workload fence identity")
+	}
+	return hashBytes(raw)
+}
+
+func hashBytes(value []byte) string {
+	digest := sha256.Sum256(value)
+	return hex.EncodeToString(digest[:])
+}

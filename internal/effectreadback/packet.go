@@ -33,8 +33,15 @@ type wireScope struct {
 }
 
 func newWireScope(installation string, scope statusevidence.Scope) (wireScope, error) {
+	if scope.SpecRevision < 1 {
+		return wireScope{}, errMalformedEvidence
+	}
+	return newWireFenceScope(installation, scope)
+}
+
+func newWireFenceScope(installation string, scope statusevidence.Scope) (wireScope, error) {
 	address := scope.Address
-	if scope.AssignmentGeneration < 1 || scope.SpecRevision < 1 || !wireDigestPattern.MatchString(scope.ProtectedTargetsDigest) ||
+	if scope.AssignmentGeneration < 1 || scope.SpecRevision < 0 || !wireDigestPattern.MatchString(scope.ProtectedTargetsDigest) ||
 		!referencePattern.MatchString(address.AccountID) || !referencePattern.MatchString(address.ProjectID) ||
 		!applicationIDPattern.MatchString(address.ApplicationID) || !environmentIDPattern.MatchString(address.EnvironmentID) {
 		return wireScope{}, errMalformedEvidence

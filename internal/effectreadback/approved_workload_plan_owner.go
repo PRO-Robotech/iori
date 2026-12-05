@@ -87,11 +87,11 @@ func NewWorkloadPlanOwner(config WorkloadPlanOwnerConfig, storage ApprovedWorklo
 		}
 	}
 	owner := &approvedWorkloadPlanOwner{store: storage, fences: fences}
-	return approvedPlanHandler(workloadReadbackPath, config.Timeout, readers, owner.read),
-		approvedPlanHandler(approvedPlanPublishPath, config.Timeout, provisioners, owner.publish), nil
+	return workloadAuthorityHandler(workloadReadbackPath, config.Timeout, readers, owner.read),
+		workloadAuthorityHandler(approvedPlanPublishPath, config.Timeout, provisioners, owner.publish), nil
 }
 
-func approvedPlanHandler(path string, budget time.Duration, peers map[string]*workloadAccess,
+func workloadAuthorityHandler(path string, budget time.Duration, peers map[string]*workloadAccess,
 	handle func(context.Context, http.ResponseWriter, *workloadAccess, []byte)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -122,7 +122,7 @@ func approvedPlanHandler(path string, budget time.Duration, peers map[string]*wo
 			if errors.As(err, &limit) {
 				http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
 			} else {
-				http.Error(w, "invalid plan request", http.StatusBadRequest)
+				http.Error(w, "invalid workload authority request", http.StatusBadRequest)
 			}
 			return
 		}
