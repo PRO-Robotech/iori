@@ -33,7 +33,7 @@ type VaultConfig struct {
 type VaultAuthorities struct {
 	Model    vaultgrant.ModelReader
 	Roles    vaultgrant.RoleReader
-	Exchange vaultgrant.Exchanger
+	Exchange access.VaultExchangeTransport
 }
 
 func checkVaultConfig(cfg Config, owners VaultAuthorities) error {
@@ -74,7 +74,7 @@ func (c VaultConfig) open(registration RegistrationPolicy, owners VaultAuthoriti
 		Endpoint: c.Transport.Endpoint, Caller: c.Caller, Audience: c.ExchangeAudience,
 		ModelRevision: registration.ModelRevision, ModelDigest: registration.ModelDigest,
 		MetadataKey: c.MetadataKey, RoleKey: c.RoleKey,
-	}, public, repository, owners.Model, owners.Roles, owners.Exchange, grants)
+	}, public, repository, owners.Model, owners.Roles, grants)
 	if err != nil {
 		return nil, fmt.Errorf("configure Vault grant issuer: %w", err)
 	}

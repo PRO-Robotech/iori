@@ -68,6 +68,7 @@ type runtimeVault struct {
 	roleKey                         ed25519.PrivateKey
 	grantKey                        *rsa.PrivateKey
 	revoked                         *atomic.Bool
+	revokeOnRole                    atomic.Bool
 	revokeOnExchange, advanceOnRole atomic.Bool
 	wrongRoleContext                atomic.Bool
 	wrongRoleSignature              atomic.Bool
@@ -290,6 +291,9 @@ func (f *runtimeVault) serveRoleOwner(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
+	if f.revokeOnRole.Load() {
+		f.revoked.Store(true)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(reply)
 }
@@ -339,7 +343,7 @@ func (f *runtimeVault) signRole(request vaultgrant.RoleRequest) (string, error) 
 	})
 }
 
-func (f *runtimeVault) ExchangeVaultGrant(_ context.Context, request vaultgrant.ExchangeRequest) (vaultgrant.ExchangeResponse, error) {
+func (f *runtimeVault) ExchangeVaultGrant(_ context.Context, original []byte, request access.VaultExchangeRequest) (access.VaultExchangeResponse, error) {
 	f.exchangeCalls.Add(1)
 	var metadata, role map[string]any
 	meta, metaOK := jwsv1.Decode(request.MetadataJWS, "iori-vault-metadata+jwt", &metadata)
@@ -357,10 +361,9 @@ func (f *runtimeVault) ExchangeVaultGrant(_ context.Context, request vaultgrant.
 		metadata["rpc"] != ioriv1.ConfigService_Get_FullMethodName ||
 		metadata["model_revision"] != f.policy.ModelRevision || metadata["model_digest"] != f.policy.ModelDigest ||
 		metadata["registration_source_version"] != f.item.SourceVersion || metadata["version"] != "1" ||
-		request.Actor.SubjectID != runtimeVaultSubject || request.Actor.ClientID != runtimeVaultClient ||
-		request.Actor.AccountID != runtimeAccount || bytes.Contains(meta.Payload, []byte(f.publicToken)) {
+		!bytes.Equal(original, []byte(f.publicToken)) || bytes.Contains(meta.Payload, []byte(f.publicToken)) {
 		f.t.Error("exchange received a different actor, signed snapshot or role proof")
-		return vaultgrant.ExchangeResponse{}, errors.New("unexpected exchange proof")
+		return access.VaultExchangeResponse{}, errors.New("unexpected exchange proof")
 	}
 	scope := roleRequest.Scope
 	issued, expires := time.Now().Unix(), roleRequest.Deadline.Unix()
@@ -379,13 +382,13 @@ func (f *runtimeVault) ExchangeVaultGrant(_ context.Context, request vaultgrant.
 		return rsa.SignPKCS1v15(rand.Reader, f.grantKey, crypto.SHA256, digest[:])
 	})
 	if err != nil {
-		return vaultgrant.ExchangeResponse{}, err
+		return access.VaultExchangeResponse{}, err
 	}
 	f.grant.Store(&runtimeVaultGrant{JWT: raw, role: scope.Role, policy: scope.Policy})
 	if f.revokeOnExchange.Load() {
 		f.revoked.Store(true)
 	}
-	return vaultgrant.ExchangeResponse{JWT: raw, ExpiresAt: time.Unix(expires, 0)}, nil
+	return access.VaultExchangeResponse{JWT: raw, ExpiresAt: time.Unix(expires, 0)}, nil
 }
 
 func runtimeVaultCanonical(value map[string]any) ([]byte, error) {
@@ -492,10 +495,19 @@ func (f *runtimeVault) requireConfigValues(t *testing.T, public *http.Client, or
 	}
 
 	defer f.revoked.Store(false)
+	f.revokeOnRole.Store(true)
+	code, body = read()
+	requireDenied(code, http.StatusUnauthorized, body, "AUTHN_REQUIRED")
+	if f.roleCalls.Load() != 4 || f.exchangeCalls.Load() != 1 || !f.revoked.Load() {
+		t.Fatal("credential revoked during role read-back reached exchange")
+	}
+	f.revokeOnRole.Store(false)
+	f.revoked.Store(false)
+
 	f.revokeOnExchange.Store(true)
 	code, body = read()
 	requireDenied(code, http.StatusUnauthorized, body, "AUTHN_REQUIRED")
-	if f.roleCalls.Load() != 4 || f.exchangeCalls.Load() != 2 || !f.revoked.Load() {
+	if f.roleCalls.Load() != 5 || f.exchangeCalls.Load() != 2 || !f.revoked.Load() {
 		t.Fatal("credential was not revoked after the second grant exchange")
 	}
 	f.revokeOnExchange.Store(false)
@@ -505,7 +517,7 @@ func (f *runtimeVault) requireConfigValues(t *testing.T, public *http.Client, or
 	code, body = read()
 	requireDenied(code, http.StatusServiceUnavailable, body, "DEPENDENCY_UNAVAILABLE")
 	head, err := f.repository.ReadVaultGrantItem(t.Context(), f.item.Address, f.item.Kind, f.item.ID, 0)
-	if err != nil || head == nil || head.Version != 2 || f.roleCalls.Load() != 5 || f.exchangeCalls.Load() != 2 {
+	if err != nil || head == nil || head.Version != 2 || f.roleCalls.Load() != 6 || f.exchangeCalls.Load() != 2 {
 		t.Fatalf("Config head did not change during role read-back, or the stale scope reached exchange: %v", err)
 	}
 }

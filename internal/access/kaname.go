@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -32,6 +33,24 @@ const (
 	maxAuthorityReply = 4 << 10
 )
 
+var ErrVaultExchangeDenied = errors.New("Vault exchange denied")
+
+type VaultExchangeRequest struct {
+	MetadataJWS string `json:"-"`
+	RoleJWS     string `json:"-"`
+}
+
+type VaultExchangeResponse struct {
+	JWT       string `json:"-"`
+	ExpiresAt time.Time
+}
+
+// VaultExchangeTransport uses the original token only for the duration of the
+// synchronous call to the installed Kaname endpoint.
+type VaultExchangeTransport interface {
+	ExchangeVaultGrant(ctx context.Context, accessToken []byte, proofs VaultExchangeRequest) (VaultExchangeResponse, error)
+}
+
 // KanameConfig is the trusted configuration of the installed Kaname authority.
 type KanameConfig struct {
 	IntrospectionURL string
@@ -49,6 +68,7 @@ type KanameConfig struct {
 
 	// ServiceAccountClients maps an allowed key ID to its raw Kaname service account ID.
 	ServiceAccountClients map[string]string
+	VaultExchange         VaultExchangeTransport
 }
 
 // Kaname asks the pinned Kaname issuer and IAM authority for fresh decisions.
@@ -65,13 +85,16 @@ type Kaname struct {
 	revocationConnection  *grpc.ClientConn
 	iam                   iamv1.InternalIAMServiceClient
 	revocations           iamv1.InternalSessionRevocationsServiceClient
+	vaultExchange         VaultExchangeTransport
 }
 
 type actorVerification struct {
-	authority  *Kaname
-	actor      Actor
-	revalidate func(context.Context) error
-	digest     [sha256.Size]byte
+	authority      *Kaname
+	actor          Actor
+	request        context.Context
+	revalidate     func(context.Context) error
+	credentialCopy func() []byte
+	digest         [sha256.Size]byte
 }
 
 var _ Authority = (*Kaname)(nil)
@@ -100,6 +123,13 @@ func NewKaname(cfg KanameConfig) (*Kaname, error) {
 		!verifiedClientTLS(cfg.RevocationTLSConfig) || cfg.RevocationTLSConfig.RootCAs == nil ||
 		cfg.RevocationTLSConfig.RootCAs.Equal(x509.NewCertPool())) {
 		return nil, errors.New("Kaname session revocation requires a host and port, a client certificate and explicit server trust")
+	}
+	transport := reflect.ValueOf(cfg.VaultExchange)
+	switch transport.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
+		if transport.IsNil() {
+			return nil, errors.New("Kaname Vault exchange requires a concrete transport")
+		}
 	}
 	clients := make(map[string]string, len(cfg.ServiceAccountClients))
 	for clientID, subjectID := range cfg.ServiceAccountClients {
@@ -148,6 +178,7 @@ func NewKaname(cfg KanameConfig) (*Kaname, error) {
 		revocationConnection: revocationConnection,
 		iam:                  iamv1.NewInternalIAMServiceClient(connection),
 		revocations:          revocationClient,
+		vaultExchange:        cfg.VaultExchange,
 	}, nil
 }
 
@@ -217,7 +248,10 @@ func (k *Kaname) Authenticate(ctx context.Context, bearer string) (Actor, error)
 	if !time.Now().Before(actor.ExpiresAt) {
 		return Actor{}, ErrUnauthenticated
 	}
-	actor.verification = &actorVerification{authority: k, actor: actor, revalidate: revalidate, digest: sha256.Sum256([]byte(bearer))}
+	actor.verification = &actorVerification{
+		authority: k, actor: actor, request: requestContext, revalidate: revalidate,
+		credentialCopy: func() []byte { return []byte(bearer) }, digest: sha256.Sum256([]byte(bearer)),
+	}
 	return actor, nil
 }
 
@@ -309,6 +343,98 @@ func (k *Kaname) CredentialDigest(ctx context.Context, actor Actor) ([sha256.Siz
 		return [sha256.Size]byte{}, err
 	}
 	return verification.digest, nil
+}
+
+// ExchangeVaultGrant sends the freshly verified original credential only to the
+// installed transport. The preflight receives the exchange context for its
+// final check of mutable state.
+func (k *Kaname) ExchangeVaultGrant(ctx context.Context, actor Actor, digest [sha256.Size]byte, proofs VaultExchangeRequest, preflight func(context.Context) error) (VaultExchangeResponse, error) {
+	if k == nil || k.vaultExchange == nil || preflight == nil {
+		return VaultExchangeResponse{}, ErrUnavailable
+	}
+	var response VaultExchangeResponse
+	err := k.withOriginalCredential(ctx, actor, digest, preflight, func(ctx context.Context, credential []byte) error {
+		var err error
+		response, err = k.vaultExchange.ExchangeVaultGrant(metadata.NewOutgoingContext(ctx, nil), credential, proofs)
+		switch {
+		case err == nil:
+			return nil
+		case errors.Is(err, ErrUnauthenticated):
+			return ErrUnauthenticated
+		case errors.Is(err, ErrVaultExchangeDenied):
+			return ErrVaultExchangeDenied
+		default:
+			return ErrUnavailable
+		}
+	})
+	if err != nil {
+		return VaultExchangeResponse{}, err
+	}
+	return response, nil
+}
+
+// withOriginalCredential lends a temporary copy only after the last read in
+// preflight. The synchronous transport must finish using the bytes before
+// returning.
+func (k *Kaname) withOriginalCredential(ctx context.Context, actor Actor, digest [sha256.Size]byte,
+	preflight func(context.Context) error, use func(context.Context, []byte) error) error {
+	verification, err := k.verificationFor(actor)
+	if err != nil {
+		return err
+	}
+	if preflight == nil || use == nil {
+		return ErrUnavailable
+	}
+	if verification.digest != digest {
+		return ErrUnauthenticated
+	}
+	deadline := actor.ExpiresAt
+	if sourceDeadline, ok := verification.request.Deadline(); ok && sourceDeadline.Before(deadline) {
+		deadline = sourceDeadline
+	}
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	stop := context.AfterFunc(verification.request, cancel)
+	defer stop()
+	admission, finishAdmission := context.WithTimeout(ctx, k.timeout)
+	err = verification.check(admission)
+	finishAdmission()
+	if err != nil {
+		return err
+	}
+	if err := verification.exchangeContextError(ctx); err != nil {
+		return err
+	}
+	if err := preflight(ctx); err != nil {
+		return err
+	}
+	if err := verification.exchangeContextError(ctx); err != nil {
+		return err
+	}
+
+	credential := verification.credentialCopy()
+	defer clear(credential)
+	if sha256.Sum256(credential) != digest {
+		return ErrUnauthenticated
+	}
+	if err := verification.exchangeContextError(ctx); err != nil {
+		return err
+	}
+	err = use(ctx, credential)
+	if lifetimeErr := verification.exchangeContextError(ctx); lifetimeErr != nil {
+		return lifetimeErr
+	}
+	return err
+}
+
+func (v *actorVerification) exchangeContextError(ctx context.Context) error {
+	if !time.Now().Before(v.actor.ExpiresAt) {
+		return ErrUnauthenticated
+	}
+	if v.request.Err() != nil || ctx.Err() != nil {
+		return ErrUnavailable
+	}
+	return nil
 }
 
 // CheckProjectEditor checks the persisted initiator of an application reservation.

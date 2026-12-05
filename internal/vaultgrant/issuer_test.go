@@ -60,10 +60,14 @@ type issuerFixture struct {
 	actorErr  error
 	itemErr   error
 
+	exchangeErr error
+	original    string
+
 	changeModel    func(*RegistrationFact)
 	changeRole     func(*roleClaims)
 	changeGrant    func(*grantClaims)
 	onRole         func()
+	onOriginal     func()
 	onExchange     func()
 	onActorRecheck func()
 	breakRole      bool
@@ -103,7 +107,7 @@ func newIssuerFixture(t *testing.T, write bool) *issuerFixture {
 		ApplicationID: req.Target.ApplicationID, EnvironmentID: req.Target.EnvironmentID}
 	f := &issuerFixture{
 		t: t, request: req, scope: scope, address: address, roleKey: roleKey, grantKey: grantKey,
-		nonce: nonce, marker: marker, issuedJWT: make(chan string, 1),
+		nonce: nonce, marker: marker, issuedJWT: make(chan string, 1), original: issuerTestBearer,
 		config: IssuerConfig{
 			Profile: profile, Endpoint: req.Endpoint, Caller: "spiffe://test.example/iori", Audience: "kaname:exchange-vault-grant",
 			ModelRevision: "42", ModelDigest: "sha256:" + strings.Repeat("a", 64),
@@ -123,7 +127,7 @@ func newIssuerFixture(t *testing.T, write bool) *issuerFixture {
 			},
 		}
 	}
-	f.issuer, err = NewIssuer(f.config, f, f, f, f, f, verifier)
+	f.issuer, err = NewIssuer(f.config, f, f, f, f, verifier)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,6 +144,28 @@ func (f *issuerFixture) CredentialDigest(_ context.Context, actor access.Actor) 
 		f.onActorRecheck()
 	}
 	return sha256.Sum256([]byte(issuerTestBearer)), f.actorErr
+}
+
+func (f *issuerFixture) ExchangeVaultGrant(ctx context.Context, actor access.Actor, digest [sha256.Size]byte,
+	req access.VaultExchangeRequest, preflight func(context.Context) error,
+) (access.VaultExchangeResponse, error) {
+	f.calls = append(f.calls, "original")
+	if actor != f.request.Access.Actor {
+		f.t.Fatal("original credential requested for a different actor")
+	}
+	if f.actorErr != nil {
+		return access.VaultExchangeResponse{}, f.actorErr
+	}
+	if sha256.Sum256([]byte(f.original)) != digest {
+		return access.VaultExchangeResponse{}, access.ErrUnauthenticated
+	}
+	if f.onOriginal != nil {
+		f.onOriginal()
+	}
+	if err := preflight(ctx); err != nil {
+		return access.VaultExchangeResponse{}, err
+	}
+	return f.exchange(req)
 }
 
 func (f *issuerFixture) CheckRegistration(_ context.Context, query RegistrationQuery) (RegistrationFact, error) {
@@ -213,11 +239,8 @@ func (f *issuerFixture) ReadBackRole(_ context.Context, request RoleRequest) (st
 	return strings.Join(parts, "."), nil
 }
 
-func (f *issuerFixture) ExchangeVaultGrant(_ context.Context, req ExchangeRequest) (ExchangeResponse, error) {
+func (f *issuerFixture) exchange(req access.VaultExchangeRequest) (access.VaultExchangeResponse, error) {
 	f.calls = append(f.calls, "exchange")
-	if req.Actor != f.request.Access.Actor {
-		f.t.Fatal("exchange didn't receive the original actor capability")
-	}
 	var meta metadataClaims
 	metadata, ok := jwsv1.Decode(req.MetadataJWS, "iori-vault-metadata+jwt", &meta)
 	if !ok || metadata.KeyID != f.config.MetadataKey.KeyID ||
@@ -259,6 +282,9 @@ func (f *issuerFixture) ExchangeVaultGrant(_ context.Context, req ExchangeReques
 	if f.onExchange != nil {
 		f.onExchange()
 	}
+	if f.exchangeErr != nil {
+		return access.VaultExchangeResponse{}, f.exchangeErr
+	}
 	issued := f.issuer.now().Unix()
 	claims := grantClaims{
 		SchemaVersion: 1, Issuer: testGrantIssuer, Audience: scope.VaultAudience, JTI: testGrantJTI,
@@ -279,7 +305,7 @@ func (f *issuerFixture) ExchangeVaultGrant(_ context.Context, req ExchangeReques
 		canonicalGrantTestJSON(f.t, grantHeader{Algorithm: "RS256", KeyID: testGrantKID, Type: "iori-vault-grant+jwt"}),
 		canonicalGrantTestJSON(f.t, claims))
 	f.issuedJWT <- raw
-	return ExchangeResponse{JWT: raw, ExpiresAt: time.Unix(claims.Expiration, 0)}, nil
+	return access.VaultExchangeResponse{JWT: raw, ExpiresAt: time.Unix(claims.Expiration, 0)}, nil
 }
 
 func issuerTestDigest(value string) string {
@@ -291,7 +317,7 @@ func (f *issuerFixture) vault(handler http.HandlerFunc, changeEndpoint func(*vau
 	server := httptest.NewTLSServer(handler)
 	f.t.Cleanup(server.Close)
 	f.config.Endpoint.Origin = server.URL
-	issuer, err := NewIssuer(f.config, f, f, f, f, f, f.issuer.grants)
+	issuer, err := NewIssuer(f.config, f, f, f, f, f.issuer.grants)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -346,7 +372,7 @@ func TestIssuerRunsExactGrantThroughVaultTLS(t *testing.T) {
 					t.Fatalf("read through the verified grant: %v", err)
 				}
 			}
-			want := []string{"actor", "model", snapshot, "role", snapshot, "exchange", "actor", snapshot}
+			want := []string{"actor", "model", snapshot, "role", "original", snapshot, "exchange", "actor", snapshot}
 			if !slices.Equal(f.calls, want) || vaultCalls.Load() != 2 {
 				t.Fatalf("unexpected boundary call sequence: %v, Vault calls %d", f.calls, vaultCalls.Load())
 			}
@@ -471,19 +497,43 @@ func TestIssuerStopsAtFirstRejectedBoundary(t *testing.T) {
 			name: "Config head changed during role read-back", setup: func(f *issuerFixture) {
 				f.onRole = func() { f.item.Version++ }
 			},
-			calls: []string{"actor", "model", "item", "role", "item"},
+			calls: []string{"actor", "model", "item", "role", "original", "item"},
 		},
 		{
 			name: "intent closed during role read-back", write: true, setup: func(f *issuerFixture) {
 				f.onRole = func() { f.pending.State = store.VaultIntentClosed }
 			},
-			calls: []string{"actor", "model", "intent", "role", "intent"},
+			calls: []string{"actor", "model", "intent", "role", "original", "intent"},
+		},
+		{
+			name: "original revoked during role read-back", setup: func(f *issuerFixture) {
+				f.onRole = func() { f.actorErr = access.ErrUnauthenticated }
+			},
+			calls: []string{"actor", "model", "item", "role", "original"}, err: access.ErrUnauthenticated,
+		},
+		{
+			name: "original bytes do not match signed proof", setup: func(f *issuerFixture) {
+				f.original = "different-access-credential"
+			},
+			calls: []string{"actor", "model", "item", "role", "original"}, err: access.ErrUnauthenticated,
+		},
+		{
+			name: "Config head changed while revalidating the original", setup: func(f *issuerFixture) {
+				f.onOriginal = func() { f.item.Version++ }
+			},
+			calls: []string{"actor", "model", "item", "role", "original", "item"},
+		},
+		{
+			name: "exchange denied with sensitive upstream details", setup: func(f *issuerFixture) {
+				f.exchangeErr = fmt.Errorf("exchange for %s: %w", issuerTestBearer, vaultkv.ErrPermissionDenied)
+			},
+			calls: []string{"actor", "model", "item", "role", "original", "item", "exchange"}, err: vaultkv.ErrPermissionDenied,
 		},
 		{
 			name: "wrong signed final grant", setup: func(f *issuerFixture) {
 				f.changeGrant = func(c *grantClaims) { c.VaultPath += "/different" }
 			},
-			calls: []string{"actor", "model", "item", "role", "item", "exchange"},
+			calls: []string{"actor", "model", "item", "role", "original", "item", "exchange"},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -493,6 +543,9 @@ func TestIssuerStopsAtFirstRejectedBoundary(t *testing.T) {
 			wantErr := test.err
 			if wantErr == nil {
 				wantErr = vaultkv.ErrUnavailable
+			}
+			if err != nil && strings.Contains(err.Error(), issuerTestBearer) {
+				t.Fatal("issuer exposed the original credential in an error")
 			}
 			if !errors.Is(err, wantErr) || grant != (vaultkv.Grant{}) || !slices.Equal(f.calls, test.calls) {
 				t.Fatalf("issuer returned %v, calls %v; want %v, calls %v", err, f.calls, wantErr, test.calls)
@@ -523,28 +576,28 @@ func TestIssuerLateInvalidationPreventsVaultLogin(t *testing.T) {
 			name: "intent closed during exchange", write: true, setup: func(f *issuerFixture) {
 				f.onExchange = func() { f.pending.State = store.VaultIntentClosed }
 			},
-			calls: []string{"actor", "model", "intent", "role", "intent", "exchange", "actor", "intent"},
+			calls: []string{"actor", "model", "intent", "role", "original", "intent", "exchange", "actor", "intent"},
 			err:   vaultkv.ErrUnavailable,
 		},
 		{
 			name: "original revoked during exchange", write: true, setup: func(f *issuerFixture) {
 				f.onExchange = func() { f.actorErr = access.ErrUnauthenticated }
 			},
-			calls: []string{"actor", "model", "intent", "role", "intent", "exchange", "actor"},
+			calls: []string{"actor", "model", "intent", "role", "original", "intent", "exchange", "actor"},
 			err:   access.ErrUnauthenticated,
 		},
 		{
 			name: "intent closed during credential recheck", write: true, setup: func(f *issuerFixture) {
 				f.onActorRecheck = func() { f.pending.State = store.VaultIntentClosed }
 			},
-			calls: []string{"actor", "model", "intent", "role", "intent", "exchange", "actor", "intent"},
+			calls: []string{"actor", "model", "intent", "role", "original", "intent", "exchange", "actor", "intent"},
 			err:   vaultkv.ErrUnavailable,
 		},
 		{
 			name: "Config head changed during credential recheck", setup: func(f *issuerFixture) {
 				f.onActorRecheck = func() { f.item.Version++ }
 			},
-			calls: []string{"actor", "model", "item", "role", "item", "exchange", "actor", "item"},
+			calls: []string{"actor", "model", "item", "role", "original", "item", "exchange", "actor", "item"},
 			err:   vaultkv.ErrUnavailable,
 		},
 	} {

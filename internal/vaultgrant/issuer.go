@@ -20,8 +20,10 @@ import (
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
 
-type ActorDigest interface {
+type ActorExchange interface {
 	CredentialDigest(context.Context, access.Actor) ([sha256.Size]byte, error)
+	ExchangeVaultGrant(context.Context, access.Actor, [sha256.Size]byte, access.VaultExchangeRequest,
+		func(context.Context) error) (access.VaultExchangeResponse, error)
 }
 
 type SnapshotStore interface {
@@ -61,23 +63,6 @@ type RoleReader interface {
 	ReadBackRole(context.Context, RoleRequest) (string, error)
 }
 
-type ExchangeRequest struct {
-	Actor       access.Actor
-	MetadataJWS string `json:"-"`
-	RoleJWS     string `json:"-"`
-}
-
-type ExchangeResponse struct {
-	JWT       string `json:"-"`
-	ExpiresAt time.Time
-}
-
-// Exchanger is the typed boundary for the future pinned Kaname method. It
-// receives the actor capability, never a generic getter for the raw bearer.
-type Exchanger interface {
-	ExchangeVaultGrant(context.Context, ExchangeRequest) (ExchangeResponse, error)
-}
-
 type SigningKey struct {
 	Issuer string
 	KeyID  string
@@ -102,14 +87,13 @@ type IssuerConfig struct {
 }
 
 type Issuer struct {
-	config   IssuerConfig
-	actor    ActorDigest
-	store    SnapshotStore
-	model    ModelReader
-	roles    RoleReader
-	exchange Exchanger
-	grants   *GrantVerifier
-	now      func() time.Time
+	config IssuerConfig
+	actor  ActorExchange
+	store  SnapshotStore
+	model  ModelReader
+	roles  RoleReader
+	grants *GrantVerifier
+	now    func() time.Time
 }
 
 var _ vaultkv.GrantIssuer = (*Issuer)(nil)
@@ -121,10 +105,10 @@ var (
 	sha256Tag       = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 )
 
-func NewIssuer(config IssuerConfig, actor ActorDigest, snapshot SnapshotStore, model ModelReader, roles RoleReader,
-	exchange Exchanger, grants *GrantVerifier,
+func NewIssuer(config IssuerConfig, actor ActorExchange, snapshot SnapshotStore, model ModelReader, roles RoleReader,
+	grants *GrantVerifier,
 ) (*Issuer, error) {
-	if actor == nil || snapshot == nil || model == nil || roles == nil || exchange == nil || grants == nil ||
+	if actor == nil || snapshot == nil || model == nil || roles == nil || grants == nil ||
 		!validScopeProfile(config.Profile) || grants.audience != config.Profile.VaultAudience || config.Audience == config.Profile.VaultAudience ||
 		config.Endpoint.Validate() != nil || config.Endpoint.KVMount != config.Profile.KVMount ||
 		!validCaller(config.Caller) || !trustName.MatchString(config.Audience) || !validModelRevision(config.ModelRevision) ||
@@ -134,8 +118,7 @@ func NewIssuer(config IssuerConfig, actor ActorDigest, snapshot SnapshotStore, m
 	}
 	config.MetadataKey.Key = slices.Clone(config.MetadataKey.Key)
 	config.RoleKey.Key = slices.Clone(config.RoleKey.Key)
-	return &Issuer{config: config, actor: actor, store: snapshot, model: model, roles: roles,
-		exchange: exchange, grants: grants, now: time.Now}, nil
+	return &Issuer{config: config, actor: actor, store: snapshot, model: model, roles: roles, grants: grants, now: time.Now}, nil
 }
 
 func validSigningKey(key SigningKey) bool {
@@ -192,10 +175,10 @@ func (c *Issuer) Issue(ctx context.Context, request vaultkv.GrantRequest) (vault
 	}
 	ctx, stop := context.WithDeadline(ctx, verified.expires)
 	defer stop()
-	if err := c.checkSnapshot(ctx, request, scope); err != nil {
-		return vaultkv.Grant{}, err
-	}
-	result, err := c.exchange.ExchangeVaultGrant(ctx, ExchangeRequest{Actor: request.Access.Actor, MetadataJWS: metadata.jws, RoleJWS: role})
+	proofs := access.VaultExchangeRequest{MetadataJWS: metadata.jws, RoleJWS: role}
+	result, err := c.actor.ExchangeVaultGrant(ctx, request.Access.Actor, digest, proofs, func(ctx context.Context) error {
+		return c.checkSnapshot(ctx, request, scope)
+	})
 	if err != nil || ctx.Err() != nil {
 		return vaultkv.Grant{}, safeGrantError(ctx, err)
 	}
@@ -233,7 +216,7 @@ func safeGrantError(ctx context.Context, err error) error {
 		return vaultkv.ErrUnavailable
 	case errors.Is(err, access.ErrUnauthenticated):
 		return access.ErrUnauthenticated
-	case errors.Is(err, vaultkv.ErrPermissionDenied):
+	case errors.Is(err, access.ErrVaultExchangeDenied), errors.Is(err, vaultkv.ErrPermissionDenied):
 		return vaultkv.ErrPermissionDenied
 	default:
 		return vaultkv.ErrUnavailable

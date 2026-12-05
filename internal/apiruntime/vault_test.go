@@ -17,7 +17,7 @@ import (
 type vaultStartupOwner struct {
 	vaultgrant.ModelReader
 	vaultgrant.RoleReader
-	vaultgrant.Exchanger
+	access.VaultExchangeTransport
 }
 
 func vaultStartupConfig(t *testing.T) Config {

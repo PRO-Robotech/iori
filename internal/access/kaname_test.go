@@ -1,6 +1,7 @@
 package access
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -14,6 +15,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -207,6 +209,335 @@ func TestKanameRevalidateOriginalActor(t *testing.T) {
 	cancel()
 	if err := authority.Revalidate(t.Context(), actor); !errors.Is(err, ErrUnavailable) || fixture.introspections.Load() != 3 {
 		t.Fatalf("ended attempt reached credential authority: %v", err)
+	}
+}
+
+func vaultPreflightOK(context.Context) error { return nil }
+
+func TestKanameWithOriginalCredential(t *testing.T) {
+	authority, fixture := newAuthority(t)
+	deadline := time.Now().Add(30 * time.Second)
+	request, cancel := context.WithDeadline(t.Context(), deadline)
+	defer cancel()
+	actor, err := authority.Authenticate(request, fixture.bearer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256([]byte(fixture.bearer))
+	shorter := deadline.Add(-10 * time.Second)
+	operation, endOperation := context.WithDeadline(t.Context(), shorter)
+	defer endOperation()
+	for _, test := range []struct {
+		ctx      context.Context
+		deadline time.Time
+	}{
+		{context.Background(), deadline},
+		{operation, shorter},
+	} {
+		var borrowed []byte
+		calls := 0
+		err := authority.withOriginalCredential(test.ctx, actor, digest, vaultPreflightOK, func(ctx context.Context, credential []byte) error {
+			calls++
+			if got, ok := ctx.Deadline(); !ok || !got.Equal(test.deadline) || string(credential) != fixture.bearer {
+				t.Error("exchange did not receive the original credential with the exact deadline")
+			}
+			borrowed = credential
+			credential[0] = 0
+			return nil
+		})
+		if err != nil || calls != 1 || len(borrowed) == 0 || !bytes.Equal(borrowed, make([]byte, len(borrowed))) {
+			t.Fatalf("original credential was not borrowed once and cleared: %v", err)
+		}
+	}
+	if fixture.introspections.Load() != 3 || fixture.sessionChecks.Load() != 3 || fixture.checks.Load() != 0 {
+		t.Fatal("credential handoff did not revalidate on each exchange")
+	}
+}
+
+func TestKanameOriginalCredentialRejectsUnboundActors(t *testing.T) {
+	config, fixture := testAuthorityConfig(t, testJWT(t, testClaims()))
+	authority := openTestAuthority(t, config)
+	other := openTestAuthority(t, config)
+	actor, err := authority.Authenticate(t.Context(), fixture.bearer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256([]byte(fixture.bearer))
+	changed := actor
+	changed.ClientID = "another-client"
+	unbound := actor
+	unbound.verification = nil
+	expired := actor
+	expired.ExpiresAt = time.Now().Add(-time.Second)
+	expiredVerification := *actor.verification
+	expiredVerification.actor.ExpiresAt = expired.ExpiresAt
+	expired.verification = &expiredVerification
+	for _, test := range []struct {
+		name      string
+		authority *Kaname
+		actor     Actor
+	}{
+		{"changed actor", authority, changed},
+		{"unverified actor", authority, unbound},
+		{"expired actor", authority, expired},
+		{"different authority instance", other, actor},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := test.authority.withOriginalCredential(t.Context(), test.actor, digest, vaultPreflightOK, func(context.Context, []byte) error {
+				t.Error("credential was lent for an invalid actor")
+				return nil
+			})
+			if !errors.Is(err, ErrUnauthenticated) {
+				t.Fatalf("invalid actor outcome = %v", err)
+			}
+		})
+	}
+	if err := authority.withOriginalCredential(t.Context(), actor, digest, vaultPreflightOK, nil); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("absent exchange callback outcome = %v", err)
+	}
+	if fixture.introspections.Load() != 1 || fixture.sessionChecks.Load() != 1 {
+		t.Fatal("invalid exchange reached credential authority")
+	}
+}
+
+func TestKanameOriginalCredentialRejectsLateRevocation(t *testing.T) {
+	authority, fixture := newAuthority(t)
+	actor, err := authority.Authenticate(t.Context(), fixture.bearer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256([]byte(fixture.bearer))
+	use := func(context.Context, []byte) error {
+		t.Error("credential reached the exchange after revocation")
+		return nil
+	}
+	fixture.revoked.Store(true)
+	if err := authority.withOriginalCredential(t.Context(), actor, digest, vaultPreflightOK, use); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("late revocation outcome = %v", err)
+	}
+	fixture.sessionFailure.Store(true)
+	if err := authority.withOriginalCredential(t.Context(), actor, digest, vaultPreflightOK, use); !errors.Is(err, ErrUnavailable) ||
+		apierror.SourceOf(err) != apierror.SourceKaname {
+		t.Fatalf("revocation dependency outcome = %v", err)
+	}
+	if fixture.introspections.Load() != 3 || fixture.sessionChecks.Load() != 3 || fixture.checks.Load() != 0 {
+		t.Fatal("fresh authority was not consulted before both rejections")
+	}
+}
+
+func TestKanameOriginalCredentialHonorsSourceCancellation(t *testing.T) {
+	for _, stage := range []string{"before admission", "after admission", "in exchange"} {
+		t.Run(stage, func(t *testing.T) {
+			authority, fixture := newAuthority(t)
+			request, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			actor, err := authority.Authenticate(request, fixture.bearer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			digest := sha256.Sum256([]byte(fixture.bearer))
+			switch stage {
+			case "before admission":
+				cancel()
+			case "after admission":
+				revalidate := actor.verification.revalidate
+				actor.verification.revalidate = func(ctx context.Context) error {
+					err := revalidate(ctx)
+					cancel()
+					return err
+				}
+			}
+			var borrowed []byte
+			err = authority.withOriginalCredential(context.Background(), actor, digest, vaultPreflightOK, func(ctx context.Context, credential []byte) error {
+				if stage != "in exchange" {
+					t.Error("credential was lent after source cancellation")
+					return nil
+				}
+				borrowed = credential
+				cancel()
+				select {
+				case <-ctx.Done():
+				case <-time.After(time.Second):
+					t.Error("source cancellation did not cancel the exchange context")
+				}
+				return nil
+			})
+			if !errors.Is(err, ErrUnavailable) || strings.Contains(err.Error(), fixture.bearer) {
+				t.Fatal("ended source attempt did not return a neutral dependency failure")
+			}
+			if stage == "in exchange" && (len(borrowed) == 0 || !bytes.Equal(borrowed, make([]byte, len(borrowed)))) {
+				t.Fatal("cancelled exchange did not clear its credential buffer")
+			}
+		})
+	}
+}
+
+type testVaultExchange func(context.Context, []byte, VaultExchangeRequest) (VaultExchangeResponse, error)
+
+func (f testVaultExchange) ExchangeVaultGrant(ctx context.Context, credential []byte, proofs VaultExchangeRequest) (VaultExchangeResponse, error) {
+	return f(ctx, credential, proofs)
+}
+
+func TestKanameVaultExchangeUsesOnlyInstalledTransport(t *testing.T) {
+	config, fixture := testAuthorityConfig(t, testJWT(t, testClaims()))
+	proofs := VaultExchangeRequest{MetadataJWS: "metadata-proof", RoleJWS: "role-proof"}
+	want := VaultExchangeResponse{JWT: "issued-grant", ExpiresAt: time.Now().Add(time.Second)}
+	var borrowed []byte
+	preflights, calls := 0, 0
+	config.VaultExchange = testVaultExchange(func(ctx context.Context, credential []byte, got VaultExchangeRequest) (VaultExchangeResponse, error) {
+		calls++
+		outgoing, _ := metadata.FromOutgoingContext(ctx)
+		if preflights != 1 || string(credential) != fixture.bearer || got != proofs || len(outgoing) != 0 {
+			t.Error("transport did not receive the original credential and its exact proofs after preflight")
+		}
+		borrowed = credential
+		return want, nil
+	})
+	authority := openTestAuthority(t, config)
+	if _, exposed := reflect.TypeOf(authority).MethodByName("WithOriginalCredential"); exposed {
+		t.Fatal("ordinary access authority exposes a raw credential callback")
+	}
+	actor, err := authority.Authenticate(t.Context(), fixture.bearer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyCredential := actor.verification.credentialCopy
+	actor.verification.credentialCopy = func() []byte {
+		if preflights != 1 {
+			t.Error("credential buffer was created before preflight")
+		}
+		return copyCredential()
+	}
+	ctx := metadata.AppendToOutgoingContext(t.Context(), "x-presented-principal", "user:fake")
+	response, err := authority.ExchangeVaultGrant(ctx, actor, actor.verification.digest, proofs, func(context.Context) error {
+		preflights++
+		return nil
+	})
+	if err != nil || response != want || calls != 1 || preflights != 1 {
+		t.Fatalf("Vault exchange did not return the installed transport result: %v", err)
+	}
+	if len(borrowed) == 0 || !bytes.Equal(borrowed, make([]byte, len(borrowed))) {
+		t.Fatal("transport credential buffer was not cleared")
+	}
+	for _, material := range []any{proofs, response} {
+		encoded, err := json.Marshal(material)
+		if err != nil || bytes.Contains(encoded, []byte(proofs.MetadataJWS)) || bytes.Contains(encoded, []byte(proofs.RoleJWS)) ||
+			bytes.Contains(encoded, []byte(response.JWT)) {
+			t.Fatal("exchange material was exposed through JSON")
+		}
+	}
+}
+
+func TestKanameVaultExchangeStopsBeforeTransport(t *testing.T) {
+	config, fixture := testAuthorityConfig(t, testJWT(t, testClaims()))
+	config.VaultExchange = testVaultExchange(func(context.Context, []byte, VaultExchangeRequest) (VaultExchangeResponse, error) {
+		t.Error("transport reached before valid admission and preflight")
+		return VaultExchangeResponse{}, nil
+	})
+	authority := openTestAuthority(t, config)
+	actor, err := authority.Authenticate(t.Context(), fixture.bearer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := actor.verification.digest
+	wrongDigest := digest
+	wrongDigest[0] ^= 1
+	preflightErr := errors.New("intent changed before exchange")
+	for _, test := range []struct {
+		name      string
+		digest    [sha256.Size]byte
+		preflight func(context.Context) error
+		want      error
+	}{
+		{"wrong digest", wrongDigest, func(context.Context) error {
+			t.Error("wrong digest reached preflight")
+			return nil
+		}, ErrUnauthenticated},
+		{"missing preflight", digest, nil, ErrUnavailable},
+		{"preflight rejection", digest, func(context.Context) error { return preflightErr }, preflightErr},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			response, err := authority.ExchangeVaultGrant(t.Context(), actor, test.digest, VaultExchangeRequest{}, test.preflight)
+			if err != test.want || response != (VaultExchangeResponse{}) {
+				t.Fatalf("exchange was not rejected at the expected boundary: %v", err)
+			}
+		})
+	}
+	var changed []byte
+	actor.verification.credentialCopy = func() []byte {
+		changed = []byte(fixture.bearer)
+		changed[0] ^= 1
+		return changed
+	}
+	response, err := authority.ExchangeVaultGrant(t.Context(), actor, digest, VaultExchangeRequest{}, vaultPreflightOK)
+	if err != ErrUnauthenticated || response != (VaultExchangeResponse{}) || len(changed) == 0 ||
+		!bytes.Equal(changed, make([]byte, len(changed))) {
+		t.Fatal("digest mismatch in the actual credential buffer did not close exchange and clear the bytes")
+	}
+	config.VaultExchange = nil
+	withoutTransport := openTestAuthority(t, config)
+	if _, err := withoutTransport.ExchangeVaultGrant(t.Context(), actor, digest, VaultExchangeRequest{}, vaultPreflightOK); err != ErrUnavailable {
+		t.Fatal("exchange without an installed transport did not fail closed")
+	}
+	config.VaultExchange = testVaultExchange(nil)
+	if _, err := NewKaname(config); err == nil {
+		t.Fatal("typed nil transport was accepted")
+	}
+}
+
+func TestKanameVaultExchangeDoesNotReturnSensitiveTransportErrors(t *testing.T) {
+	config, fixture := testAuthorityConfig(t, testJWT(t, testClaims()))
+	var transportErr error
+	var borrowed []byte
+	config.VaultExchange = testVaultExchange(func(_ context.Context, credential []byte, _ VaultExchangeRequest) (VaultExchangeResponse, error) {
+		borrowed = credential
+		return VaultExchangeResponse{JWT: "unexpected-token"}, errors.Join(transportErr, errors.New(string(credential)))
+	})
+	authority := openTestAuthority(t, config)
+	actor, err := authority.Authenticate(t.Context(), fixture.bearer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []error{ErrUnauthenticated, ErrVaultExchangeDenied, ErrUnavailable} {
+		transportErr = want
+		if want == ErrUnavailable {
+			transportErr = errors.New("failed exchange")
+		}
+		response, err := authority.ExchangeVaultGrant(t.Context(), actor, actor.verification.digest, VaultExchangeRequest{}, vaultPreflightOK)
+		if err != want || response != (VaultExchangeResponse{}) || len(borrowed) == 0 ||
+			!bytes.Equal(borrowed, make([]byte, len(borrowed))) {
+			t.Fatal("transport failure did not produce a neutral result and clear the token")
+		}
+	}
+}
+
+func TestKanameVaultExchangeChecksCancellationAroundTransport(t *testing.T) {
+	for _, stage := range []string{"preflight", "transport"} {
+		t.Run(stage, func(t *testing.T) {
+			config, fixture := testAuthorityConfig(t, testJWT(t, testClaims()))
+			request, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			calls := 0
+			config.VaultExchange = testVaultExchange(func(context.Context, []byte, VaultExchangeRequest) (VaultExchangeResponse, error) {
+				calls++
+				cancel()
+				return VaultExchangeResponse{JWT: "late-result"}, nil
+			})
+			authority := openTestAuthority(t, config)
+			actor, err := authority.Authenticate(request, fixture.bearer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, err := authority.ExchangeVaultGrant(context.Background(), actor, actor.verification.digest, VaultExchangeRequest{}, func(context.Context) error {
+				if stage == "preflight" {
+					cancel()
+				}
+				return nil
+			})
+			if err != ErrUnavailable || response != (VaultExchangeResponse{}) || (calls == 1) != (stage == "transport") {
+				t.Fatal("cancelled source was allowed through the exchange boundary")
+			}
+		})
 	}
 }
 

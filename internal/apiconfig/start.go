@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
@@ -24,7 +25,7 @@ type InstalledAuthorities struct {
 
 type VaultKanameAuthorities struct {
 	Model    vaultgrant.ModelReader
-	Exchange vaultgrant.Exchanger
+	Exchange access.VaultExchangeTransport
 }
 
 // OpenRuntime assembles the installation without accepting traffic. Call close

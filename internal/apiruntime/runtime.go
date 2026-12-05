@@ -102,6 +102,8 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 	// A token presented on one listener cannot also be issued for the other.
 	cfg.PublicKaname.ExcludedAudience = cfg.PrivateKaname.Audience
 	cfg.PrivateKaname.ExcludedAudience = cfg.PublicKaname.Audience
+	cfg.PublicKaname.VaultExchange = authorities.Vault.Exchange
+	cfg.PrivateKaname.VaultExchange = nil
 	public, err := access.NewKaname(cfg.PublicKaname)
 	if err != nil {
 		return nil, errors.New("could not configure public Kaname admission")
