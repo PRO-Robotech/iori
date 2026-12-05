@@ -1,0 +1,58 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package effectreadback
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"time"
+)
+
+// ApprovedWorkloadPlan is an immutable plan and the approval time assigned by
+// its durable store. Data uses the closed workload_plan value schema.
+type ApprovedWorkloadPlan struct {
+	Selection            WorkloadProfileQuery
+	FenceInventoryDigest string
+	Data                 json.RawMessage
+	ApprovedAt           time.Time
+}
+
+// ErrWorkloadPlanConflict means a different plan already occupies the exact
+// scope and component. Retry can only recover the identical approval.
+var ErrWorkloadPlanConflict = errors.New("approved workload plan conflicts with the saved scope")
+
+type ApprovedWorkloadPlanStore interface {
+	PutApprovedWorkloadPlan(context.Context, ApprovedWorkloadPlan) (ApprovedWorkloadPlan, error)
+	FindApprovedWorkloadPlan(context.Context, WorkloadProfileQuery) (*ApprovedWorkloadPlan, error)
+}
+
+// ValidateWorkloadPlanSelection accepts an optional profile ID for a lookup.
+func ValidateWorkloadPlanSelection(query WorkloadProfileQuery) error {
+	if _, err := newWireScope(query.InstallationID, query.Scope); err != nil || !wireIDPattern.MatchString(query.InstallationID) ||
+		query.Target.Kind != "workloads" || !referencePattern.MatchString(query.Target.TargetID) ||
+		!componentIDPattern.MatchString(query.ComponentID) || (query.ProfileID != "" && !wireIDPattern.MatchString(query.ProfileID)) {
+		return errMalformedEvidence
+	}
+	return nil
+}
+
+// CanonicalApprovedWorkloadPlan compares plans by their exact logical data.
+// The binding and render arrays are sets keyed by slot. The store's timestamp
+// is separate from the caller's immutable publication intent.
+func CanonicalApprovedWorkloadPlan(record ApprovedWorkloadPlan) ([]byte, error) {
+	if err := ValidateWorkloadPlanSelection(record.Selection); err != nil || record.Selection.ProfileID == "" ||
+		!wireDigestPattern.MatchString(record.FenceInventoryDigest) || len(record.Data) == 0 || len(record.Data) > maxOwnerBodyBytes {
+		return nil, errMalformedEvidence
+	}
+	data, _, err := decodeWorkloadPlanData(record.Data, record.Selection.ProfileID)
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(data.Bindings, func(left, right bindingData) int { return cmp.Compare(left.Slot, right.Slot) })
+	slices.SortFunc(data.Render, func(left, right WorkloadRenderBinding) int { return cmp.Compare(left.Slot, right.Slot) })
+	return json.Marshal(data)
+}

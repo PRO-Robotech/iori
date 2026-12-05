@@ -178,18 +178,9 @@ func decodeWorkloadPlan(value *wireValue, query WorkloadPlanQuery, target store.
 		value.ValidFrom != nil || value.ValidThrough != nil {
 		return nil, errMalformedEvidence
 	}
-	var data workloadPlanData
-	if decodeObject(value.Data, &data) != nil || !wireIDPattern.MatchString(data.ProfileID) ||
-		(query.ProfileID != "" && query.ProfileID != data.ProfileID) || !referencePattern.MatchString(data.ClusterID) ||
-		!referencePattern.MatchString(data.NamespaceUID) || !referencePattern.MatchString(data.ServiceAccountUID) ||
-		!literalVaultPath(data.VaultAuthMount, 255) || !referencePattern.MatchString(data.VaultRole) || !validProviderStrings(data.VaultAudience) ||
-		!wireDigestPattern.MatchString(data.ACLDigest) || !wireDigestPattern.MatchString(data.LaunchPlanDigest) ||
-		!wireDigestPattern.MatchString(data.ProfileDigest) || data.Bindings == nil || data.Render == nil || len(data.Bindings) != len(data.Render) {
-		return nil, errMalformedEvidence
-	}
-	bindings, err := bindingEvidence(data.Bindings)
-	if err != nil || !matchingWorkloadRender(bindings, data.Render) {
-		return nil, errMalformedEvidence
+	data, bindings, err := decodeWorkloadPlanData(value.Data, query.ProfileID)
+	if err != nil {
+		return nil, err
 	}
 	return &WorkloadPlan{
 		Scope: query.Scope, Target: target, ComponentID: query.ComponentID, ProfileID: data.ProfileID,
@@ -199,6 +190,23 @@ func decodeWorkloadPlan(value *wireValue, query WorkloadPlanQuery, target store.
 		SnapshotID: value.SnapshotID, MeasuredAt: value.MeasuredAt.Time, ReadAt: value.ReadAt.Time,
 		Bindings: bindings, Render: data.Render,
 	}, nil
+}
+
+func decodeWorkloadPlanData(raw []byte, profileID string) (workloadPlanData, []statusevidence.Binding, error) {
+	var data workloadPlanData
+	if decodeObject(raw, &data) != nil || !wireIDPattern.MatchString(data.ProfileID) ||
+		(profileID != "" && profileID != data.ProfileID) || !referencePattern.MatchString(data.ClusterID) ||
+		!referencePattern.MatchString(data.NamespaceUID) || !referencePattern.MatchString(data.ServiceAccountUID) ||
+		!literalVaultPath(data.VaultAuthMount, 255) || !referencePattern.MatchString(data.VaultRole) || !validProviderStrings(data.VaultAudience) ||
+		!wireDigestPattern.MatchString(data.ACLDigest) || !wireDigestPattern.MatchString(data.LaunchPlanDigest) ||
+		!wireDigestPattern.MatchString(data.ProfileDigest) || data.Bindings == nil || data.Render == nil || len(data.Bindings) != len(data.Render) {
+		return workloadPlanData{}, nil, errMalformedEvidence
+	}
+	bindings, err := bindingEvidence(data.Bindings)
+	if err != nil || !matchingWorkloadRender(bindings, data.Render) {
+		return workloadPlanData{}, nil, errMalformedEvidence
+	}
+	return data, bindings, nil
 }
 
 func matchingWorkloadRender(bindings []statusevidence.Binding, render []WorkloadRenderBinding) bool {
