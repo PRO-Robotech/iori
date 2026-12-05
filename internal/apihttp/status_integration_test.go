@@ -431,8 +431,39 @@ func TestW5StatusLifecycle(t *testing.T) {
 	owner.addRetirement(measured, requirement, "fixture-retired-zero-current-fence", 2, nil)
 	owners.expected.Store(owner)
 	const finalKey = "w5-zero-under-current-fence"
+	ops := operation.NewOperationServiceClient(privateB)
+	var committedID string
+	if !t.Run("status_commit_waits_for_wal_confirmation", func(t *testing.T) {
+		gate := newAssignmentGate(t, &auth.planCheck)
+		result := make(chan error, 1)
+		go func() {
+			_, err := submit(b, controllerB, finalKey, measured)
+			result <- err
+		}()
+		gate.waitForCall(t)
+		auth.unavailableWAL.Store(true)
+		defer auth.unavailableWAL.Store(false)
+		close(gate.release)
+		checkBarrierFailure(t, <-result, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+		if err := admin.QueryRow(t.Context(), `SELECT operation_id FROM iori.status_observations
+			WHERE environment_id = $1 AND generation = 2 AND revision = 2 AND sequence = 3`, fixtureEnvironment).
+			Scan(&committedID); err != nil {
+			t.Fatalf("status did not commit before its confirmation failed: %v", err)
+		}
+		_, err := ops.Get(barrierActor(ctx, controllerB, ""), &operation.GetOperationRequest{OperationId: committedID})
+		checkBarrierFailure(t, err, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+		_, err = ops.Cancel(barrierActor(ctx, controllerB, ""), &operation.CancelOperationRequest{OperationId: committedID})
+		checkBarrierFailure(t, err, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+		_, err = submit(b, controllerB, finalKey, measured)
+		checkBarrierFailure(t, err, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+	}) {
+		return
+	}
 	settled, err := submit(b, controllerB, finalKey, measured)
 	checkReceipt(settled, err, "accepted", 2, 2, 3)
+	if settled.GetId() != committedID {
+		t.Fatalf("recovery returned a different status operation: %q, want %q", settled.GetId(), committedID)
+	}
 	ready = readStatus(statusPath+"?revision=2", "ready", "ready")
 	if ready.GetPendingRouteRetirements() != 0 || len(ready.GetLatestServingObservations()) != 1 ||
 		ready.GetLatestServingObservations()[0].GetRef().GetId() != fixtureRouteB ||
@@ -441,7 +472,6 @@ func TestW5StatusLifecycle(t *testing.T) {
 		t.Fatalf("ready did not use the committed retirement settlement: %v", ready)
 	}
 
-	ops := operation.NewOperationServiceClient(privateB)
 	id := &operation.GetOperationRequest{OperationId: settled.GetId()}
 	got, err := ops.Get(barrierActor(ctx, controllerB, ""), id)
 	if err != nil || !proto.Equal(settled, got) {

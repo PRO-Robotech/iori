@@ -613,6 +613,7 @@ func TestW4Assignments(t *testing.T) {
 	}
 	authorities.denyAssign.Store(true)
 	assertPublicHiddenOperation(t, publicOperation, first.GetId())
+	post(assignPath, body(controllerA, 0), firstKey).fail(t, http.StatusForbidden, codes.PermissionDenied, "FORBIDDEN_ACTION")
 	authorities.denyAssign.Store(false)
 	audit := new(ioriv1.ListAuditEventsResponse)
 	get(environmentPath+"/auditEvents").decode(t, audit)

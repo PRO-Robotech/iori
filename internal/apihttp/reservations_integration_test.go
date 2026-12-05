@@ -29,6 +29,7 @@ import (
 type reservationAuthorities struct {
 	*testAuthorities
 	denyEnvironment atomic.Bool
+	denyApplication atomic.Bool
 	noProjectRead   atomic.Bool
 }
 
@@ -48,7 +49,7 @@ func (a *reservationAuthorities) Check(_ context.Context, actor access.Actor, ob
 		return false, nil
 	}
 	if object == "project:"+fixtureProject {
-		return relation == "editor" || relation == "viewer", nil
+		return relation == "viewer" || (relation == "editor" && !a.denyApplication.Load()), nil
 	}
 	kind, _, _ := strings.Cut(object, ":")
 	if kind == "iori_application" {
@@ -149,8 +150,18 @@ func TestW2Reservations(t *testing.T) {
 	assertPublicHiddenOperation(t, as(ciToken), applicationOp.GetId())
 	assertPublicHiddenOperation(t, as(differentAccountToken), applicationOp.GetId())
 	request(ctx, http.MethodPost, applications, body, key, differentAccountToken).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+	t.Run("application_receipt_after_project_editor_revocation", func(t *testing.T) {
+		authorities.denyApplication.Store(true)
+		defer authorities.denyApplication.Store(false)
+		assertPublicHiddenOperation(t, as(fixtureToken), applicationOp.GetId())
+		post(applications, body, key).fail(t, http.StatusForbidden, codes.PermissionDenied, "FORBIDDEN_ACTION")
+	})
 	authorities.noProjectRead.Store(true)
 	post(applications, body, key).fail(t, 503, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+	for _, route := range []struct{ method, suffix string }{{http.MethodGet, ""}, {http.MethodPost, ":cancel"}} {
+		as(fixtureToken)(route.method, "/operations/"+applicationOp.GetId()+route.suffix).
+			fail(t, http.StatusServiceUnavailable, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+	}
 	authorities.noProjectRead.Store(false)
 
 	environmentBody := fmt.Sprintf(`{"applicationId":%q,"name":"production"}`, app.GetApplicationId())

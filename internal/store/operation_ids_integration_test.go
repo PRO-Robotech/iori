@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -152,7 +153,7 @@ func TestO08StoreOperationIDs(t *testing.T) {
 	})
 
 	t.Run("vault_first_rolls_back_environment_receipt_and_audit", func(t *testing.T) {
-		request := vaultRequest(3, "vault-first", "vault-first")
+		request := vaultRequest(3, "vault-first", ids.NewID("ior"))
 		intent, err := repo.ReserveVaultIntent(ctx, request)
 		if err != nil {
 			t.Fatal(err)
@@ -164,8 +165,13 @@ func TestO08StoreOperationIDs(t *testing.T) {
 		_, err = repo.ReserveEnvironment(ctx, ordinary)
 		assertOperationIDConflict(t, err)
 		assertReservationCount(t, admin, 0, `SELECT count(*) FROM iori.environments WHERE environment_id = 'o08-env-vault-first'`)
-		assertReservationCount(t, admin, 0, `SELECT count(*) FROM iori.operation_receipts WHERE operation_id = 'vault-first'`)
-		assertReservationCount(t, admin, 0, `SELECT count(*) FROM iori.audit_events WHERE operation_id = 'vault-first'`)
+		var receipts, auditEvents int
+		if err := admin.QueryRow(ctx, `SELECT
+			(SELECT count(*) FROM iori.operation_receipts WHERE operation_id = $1),
+			(SELECT count(*) FROM iori.audit_events WHERE operation_id = $1)`, request.OperationID).
+			Scan(&receipts, &auditEvents); err != nil || receipts != 0 || auditEvents != 0 {
+			t.Fatalf("losing reservation left %d receipts and %d audit events: %v", receipts, auditEvents, err)
+		}
 		scope, err := repo.LocateReceipt(ctx, intent.ID)
 		if err != nil || scope == nil || scope.VaultItemID != intent.ItemID {
 			t.Fatalf("Vault receipt changed: %+v (%v)", scope, err)
