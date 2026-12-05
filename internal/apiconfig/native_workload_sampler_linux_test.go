@@ -1,0 +1,113 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"encoding/json"
+	"maps"
+	"strings"
+	"testing"
+
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+)
+
+func TestOpenNativeWorkloadSampler(t *testing.T) {
+	dir := protectedFixtureDir(t)
+	ca, _ := writeInstallationCertificate(t, dir)
+	owner := func(role, endpoint, peer string) ReadOwner {
+		cert, key := writeProfilePlanIdentity(t, "spiffe://installed.test/client/"+role)
+		return ReadOwner{Origin: "https://" + endpoint + ".test", PeerURI: "spiffe://installed.test/server/" + peer,
+			TLS: MTLS{CertificateFile: cert, KeyFile: key, CAFile: ca}}
+	}
+	slot := effectSlot{AccountID: "account-a", ProjectID: "project-a", ApplicationID: "iap-00000000000000001",
+		EnvironmentID: "ien-00000000000000001", ComponentID: "worker", ClusterID: "cluster-a", NamespaceUID: "namespace-a",
+		ServiceAccountUID: "service-account-a", DeploymentName: "worker", DeploymentUID: "deployment-a", SelectorLabels: map[string]string{"slot": "a"}}
+	scope := kubeobserve.ManifestBirthScope{InstallationID: "installed", ClusterID: slot.ClusterID, NodeUID: "node-uid",
+		RuntimeEpoch: "f1248d6e-61c4-4f11-a2db-d86994af6c08", RuntimeIncarnation: "9ecd94e5-79a2-4a0a-8786-e123154dddeb.1.1"}
+	scopeJSON, err := json.Marshal(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := 0
+	hash := strings.Repeat("a", 64)
+	application := "registry.test/images/app@sha256:" + hash
+	runtime := nativeWorkloadRuntime{Socket: "/run/containerd/containerd.sock", NodeName: "worker-node", PeerUID: &peer,
+		ScopeFile: writeFile(t, dir, "scope.json", scopeJSON, 0600), BirthOwner: owner("manifest-exec", "runtime", "runtime"),
+		LauncherSHA256: hash, Applications: map[string]string{application: hash}}
+	controller := effectController{ID: "controller-a", PrivateAudience: "iori-private", Connection: owner("target", "iori", "iori"),
+		BearerFile: writeFile(t, dir, "kaname", []byte("synthetic.kaname.token"), 0600)}
+	kubernetes := samplerKubernetes{Origin: "https://kube.test", CAFile: ca,
+		TokenFile: writeFile(t, dir, "kube", []byte("synthetic.kube.token"), 0600)}
+	approvedPlan := owner("approved-plan", "plan", "plan")
+	publisher := owner("publish", "publisher", "publisher")
+	profile := map[string]any{
+		"clusterId": slot.ClusterID, "targetId": "slot-a", "planOwner": owner("live-profile", "plan", "plan"),
+		"kubernetes": workloadKubernetesReader{Origin: kubernetes.Origin, CAFile: ca, ReadTokenFile: kubernetes.TokenFile},
+		"vault": map[string]any{"origin": "https://vault.test", "kubernetesMount": "kubernetes-cluster1", "kvMounts": []string{"iori"},
+			"ioriKvMount": "iori", "caFile": ca, "maxTokenTtl": "5m",
+			"readTokenFile": writeFile(t, dir, "vault", []byte("synthetic.vault.token"), 0600)},
+	}
+	config := map[string]any{
+		"version": 1, "installationId": scope.InstallationID, "workloadOwnerId": "workload-owner", "slotTargetId": "slot-a",
+		"evidenceTargetId": "evidence-a", "timeout": "2s", "slot": slot,
+		"render": effectRendering{CarrierImage: "registry.test/images/launcher@sha256:" + hash, VaultAgentImage: "registry.test/images/vault@sha256:" + hash,
+			VaultAddress: "https://vault.test", RuntimeClassName: "observed", ReadOnlyRootFilesystem: true, RunAsUser: 1000, RunAsGroup: 1000},
+		"kubernetes": kubernetes, "registry": registryOwnerUpstream{Origin: "https://registry.test", CAFile: ca},
+		"controller": controller, "planOwner": approvedPlan, "profileAuthority": profile, "publisher": publisher, "runtime": runtime,
+		"audit": nativeWorkloadAudit{Path: writeFile(t, dir, "audit.jsonl", nil, 0600), WebhookName: "launch.iori.test",
+			PodCreator: "system:serviceaccount:kube-system:replicaset-controller"},
+	}
+	writeConfig := func(t *testing.T, config map[string]any) string {
+		t.Helper()
+		raw, err := json.Marshal(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return writeFile(t, protectedFixtureDir(t), "native-sampler.json", raw, 0600)
+	}
+
+	sampler, client, closeSampler, err := OpenNativeWorkloadSampler(writeConfig(t, config))
+	if err != nil || sampler == nil || client == nil || closeSampler == nil {
+		t.Fatalf("open native sampler: %v", err)
+	}
+	defer closeSampler()
+	node := sampler.Nodes[runtime.NodeName]
+	if len(sampler.Nodes) != 1 || node.Reader == nil || node.Reader.RuntimeScope() != scope || node.Applications[application] != hash ||
+		sampler.Key.TargetID != "slot-a" || sampler.EvidenceTarget != "evidence-a" || sampler.ComponentID != slot.ComponentID ||
+		!sampler.Pods.SameCollection(sampler.Kubernetes) || !sampler.Kubernetes.Matches(slot.AccountID, slot.SelectorLabels) {
+		t.Fatal("native sampler is missing the exact node, slot, or evidence pins")
+	}
+	closeSampler()
+
+	withoutPeer := runtime
+	withoutPeer.PeerUID = nil
+	unprotectedScope := runtime
+	unprotectedScope.ScopeFile = writeFile(t, dir, "unprotected-scope.json", scopeJSON, 0640)
+	for _, tc := range []struct {
+		name  string
+		field string
+		value any
+	}{
+		{"reject unknown field", "nodeReport", "not installed"},
+		{"reject version", "version", 2},
+		{"reject timeout", "timeout", "4s"},
+		{"reject null runtime peer UID", "runtime", withoutPeer},
+		{"reject group-readable runtime scope", "runtime", unprotectedScope},
+		{"reject incomplete managed route", "managedRoute", nativeWorkloadRoute{RouteID: "route-a"}},
+		{"reject shared publication identity", "publisher", ReadOwner{Origin: publisher.Origin, PeerURI: publisher.PeerURI, TLS: approvedPlan.TLS}},
+		{"reject shared publication listener", "publisher", ReadOwner{Origin: approvedPlan.Origin + ":443/", PeerURI: publisher.PeerURI, TLS: publisher.TLS}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed := maps.Clone(config)
+			changed[tc.field] = tc.value
+			sampler, client, release, err := OpenNativeWorkloadSampler(writeConfig(t, changed))
+			if release != nil {
+				defer release()
+			}
+			if err == nil || sampler != nil || client != nil || release != nil {
+				t.Fatalf("invalid native sampler configuration accepted: %v", err)
+			}
+		})
+	}
+}

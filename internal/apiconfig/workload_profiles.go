@@ -13,6 +13,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
@@ -69,12 +70,16 @@ func (cfg workloadReadbackConfiguration) loadProfileAuthorities(budget time.Dura
 }
 
 func (entry workloadProfileAuthority) load(installation, statusPeer, publisherPeer string, budget time.Duration) (effectreadback.WorkloadProfileReader, func(), error) {
-	if entry.Vault.IoriKVMount == "" || !slices.Contains(entry.Vault.KVMounts, entry.Vault.IoriKVMount) {
-		return nil, nil, errors.New("workload profile requires an explicit Iori KV mount in kvMounts")
-	}
 	planRead, err := loadWorkloadOwnerTransport(entry.PlanOwner, budget, statusPeer, publisherPeer)
 	if err != nil {
 		return nil, nil, err
+	}
+	return entry.loadWithTransport(installation, budget, planRead)
+}
+
+func (entry workloadProfileAuthority) loadWithTransport(installation string, budget time.Duration, planRead ownerhttp.Config) (effectreadback.WorkloadProfileReader, func(), error) {
+	if entry.Vault.IoriKVMount == "" || !slices.Contains(entry.Vault.KVMounts, entry.Vault.IoriKVMount) {
+		return nil, nil, errors.New("workload profile requires an explicit Iori KV mount in kvMounts")
 	}
 	if !validMaterialPath(entry.Kubernetes.ReadTokenFile) {
 		return nil, nil, errors.New("invalid Kubernetes workload identity reader credential path")

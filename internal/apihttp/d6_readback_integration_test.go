@@ -87,6 +87,19 @@ func (p *d6Placement) matches(scope map[string]any, item d6ReadItem) bool {
 		address["applicationId"] == p.scope.Address.ApplicationID && address["environmentId"] == p.scope.Address.EnvironmentID
 }
 
+type d6WorkloadProfile struct {
+	plan atomic.Pointer[effectreadback.WorkloadPlan]
+}
+
+func (p *d6WorkloadProfile) ReadWorkloadProfile(_ context.Context, query effectreadback.WorkloadProfileQuery) (*effectreadback.WorkloadPlan, error) {
+	plan := p.plan.Load()
+	if plan == nil || query.InstallationID != fenceAudience || query.Scope != plan.Scope || query.Target != plan.Target ||
+		query.ComponentID != plan.ComponentID || query.ProfileID != plan.ProfileID {
+		return nil, nil
+	}
+	return plan, nil
+}
+
 func TestD6OwnerReadBack(t *testing.T) {
 	socket := os.Getenv("IORI_DL01_SOCKET")
 	if socket == "" {
@@ -142,9 +155,11 @@ func TestD6OwnerReadBack(t *testing.T) {
 	var ownerMode atomic.Int32
 	var ownerCalls atomic.Int64
 	snapshots := d6SnapshotDatabase(t, socket)
+	profileReader := new(d6WorkloadProfile)
 	observerConfig := effectreadback.WorkloadOwnerConfig{
 		InstallationID: fenceAudience, Timeout: time.Second,
-		Scopes: []effectreadback.WorkloadOwnerScope{{AccountID: fixtureAccount, ProjectID: fixtureProject, TargetIDs: []string{targetBinding.TargetID}}},
+		Scopes:   []effectreadback.WorkloadOwnerScope{{AccountID: fixtureAccount, ProjectID: fixtureProject, TargetIDs: []string{targetBinding.TargetID}}},
+		Profiles: map[string]effectreadback.WorkloadProfileReader{targetBinding.TargetID: profileReader},
 	}
 	const readerURI = "spiffe://fixture.iori/services/iori-readback"
 	const publisherURI = "spiffe://fixture.iori/owners/native-publisher"
@@ -297,6 +312,17 @@ func TestD6OwnerReadBack(t *testing.T) {
 	assertStatus("waiting_first_report", "wait")
 	publishD6Snapshot(t, publicationClient, expectedPlacement.Load(), facts)
 	publishD6Snapshot(t, publicationClient, expectedPlacement.Load(), facts)
+	_, err = submit()
+	checkBarrierFailure(t, err, codes.InvalidArgument, "EVIDENCE_INVALID")
+	assertStored(0)
+	assertStatus("waiting_first_report", "wait")
+	instance := facts.instance
+	profileReader.plan.Store(&effectreadback.WorkloadPlan{
+		Scope: facts.scope, Target: targetBinding, ComponentID: expectedPlacement.Load().component, ProfileID: "d6-profile",
+		ClusterID: instance.Backend.ClusterID, NamespaceUID: instance.Backend.NamespaceUID, ServiceAccountUID: "service-account-1",
+		VaultAuthMount: "auth/kubernetes", VaultRole: "d6-vault-profile", VaultAudience: "vault:d6-profile",
+		ACLDigest: instance.AppliedFingerprint, LaunchPlanDigest: instance.AppliedFingerprint, ProfileDigest: instance.AppliedFingerprint,
+	})
 	beforePlacement, beforeOwner := placementCalls.Load(), ownerCalls.Load()
 	accepted, err := submit()
 	receipt := new(ioriv1.StatusReceipt)
@@ -309,13 +335,13 @@ func TestD6OwnerReadBack(t *testing.T) {
 	if ready.GetLastVerified().GetReportOperationId() != accepted.GetId() || ready.GetLastObservation() == nil {
 		t.Fatalf("ready projection missing accepted observation: %v", ready)
 	}
-	if placementCalls.Load() != beforePlacement+1 || ownerCalls.Load() != beforeOwner+1 {
-		t.Fatal("accepted report did not call placement and owner once each")
+	if placementCalls.Load() != beforePlacement+1 || ownerCalls.Load() != beforeOwner+2 {
+		t.Fatal("accepted report did not read placement, snapshot and workload profile once each")
 	}
 	owner.Close()
 	placementServer.Close()
 	replayed, err := submit()
-	if err != nil || !proto.Equal(accepted, replayed) || placementCalls.Load() != beforePlacement+1 || ownerCalls.Load() != beforeOwner+1 {
+	if err != nil || !proto.Equal(accepted, replayed) || placementCalls.Load() != beforePlacement+1 || ownerCalls.Load() != beforeOwner+2 {
 		t.Fatalf("offline replay = %v (%v), placement calls = %d, owner calls = %d", replayed, err, placementCalls.Load(), ownerCalls.Load())
 	}
 	assertStored(1)
@@ -363,18 +389,24 @@ func d6SnapshotDatabase(t *testing.T, socket string) *workloadreadback.PostgresS
 
 func publishD6Snapshot(t *testing.T, client *effectreadback.WorkloadPublishClient, placement *d6Placement, facts *statusOwnerSnapshot) {
 	t.Helper()
-	payload, err := json.Marshal(d6InstancesPayload(facts.instance))
+	instance := facts.instance
+	instance.ProfileID = "d6-profile"
+	instance.WorkloadUID = "deployment-1"
+	instance.LaunchPlanDigest = instance.AppliedFingerprint
+	snapshot, err := effectreadback.NewNativeWorkloadSnapshot(effectreadback.NativeWorkloadSnapshotInput{
+		WorkloadSelection: effectreadback.WorkloadSelection{
+			InstallationID: fenceAudience, Scope: placement.scope, TargetID: placement.target.TargetID,
+			ComponentID: placement.component, InstanceIDs: []string{instance.InstanceID},
+		},
+		SnapshotID: "d6-workload-snapshot", MeasuredAt: facts.observed, ValidFrom: facts.observed,
+		ValidThrough: facts.observed, ClusterID: instance.Backend.ClusterID, NamespaceUID: instance.Backend.NamespaceUID, ResourceVersion: "list-version",
+		Instances: []effectreadback.NativeWorkloadInstance{{Instance: instance, PodResourceVersion: "pod-version", NodeUID: "node-1",
+			ContainerID: "containerd://container-1", RuntimeStateVersion: "runtime-version"}},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := client.PublishWorkloadSnapshot(t.Context(), effectreadback.WorkloadSnapshot{
-		WorkloadSelection: effectreadback.WorkloadSelection{
-			InstallationID: fenceAudience, Scope: placement.scope, TargetID: placement.target.TargetID,
-			ComponentID: placement.component, InstanceIDs: []string{facts.instance.InstanceID},
-		},
-		SnapshotID: "d6-workload-snapshot", MeasuredAt: facts.observed, ValidFrom: facts.observed.Add(-time.Second),
-		ValidThrough: facts.observed, Data: payload,
-	}); err != nil {
+	if err := client.PublishWorkloadSnapshot(t.Context(), snapshot); err != nil {
 		t.Fatalf("workload snapshot publication: %v", err)
 	}
 }
