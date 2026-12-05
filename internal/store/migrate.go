@@ -56,6 +56,9 @@ var requestQuotasSQL string
 //go:embed migrations/20261205020000_operation_ids.sql
 var operationIDsSQL string
 
+//go:embed migrations/20261205030000_workload_retirements.sql
+var workloadRetirementsSQL string
+
 const migrationLock int64 = 0x694f52494d494752
 
 type migration struct {
@@ -78,6 +81,7 @@ var migrations = []migration{
 	{20261128120000, trustedBuildPolicySQL},
 	{20261205010000, requestQuotasSQL},
 	{20261205020000, operationIDsSQL},
+	{20261205030000, workloadRetirementsSQL},
 }
 
 // Migrate applies pending embedded schema migrations using an administrative connection.

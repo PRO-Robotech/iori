@@ -42,10 +42,12 @@ type AssignmentRecord struct {
 }
 
 type AssignmentState struct {
-	Address          Address
-	Latest, Active   *AssignmentRecord
-	Current          *Snapshot
-	RouteRetirements []RouteRetirement
+	Address                 Address
+	Latest, Active          *AssignmentRecord
+	Current                 *Snapshot
+	RouteRetirements        []RouteRetirement
+	WorkloadRetirements     []WorkloadRetirement
+	MoreWorkloadRetirements bool
 }
 
 type AssignmentRequest struct {
@@ -200,6 +202,10 @@ func readAssignmentState(ctx context.Context, tx pgx.Tx, address Address) (Assig
 		return AssignmentState{}, err
 	}
 	state.RouteRetirements, err = readRouteRetirements(ctx, tx, address)
+	if err != nil {
+		return AssignmentState{}, err
+	}
+	state.WorkloadRetirements, state.MoreWorkloadRetirements, err = readWorkloadRetirements(ctx, tx, address)
 	return state, err
 }
 
