@@ -53,6 +53,12 @@ type WorkloadFence struct {
 	slot   *WorkloadSlotIdentity
 }
 
+type ownedDeployment struct {
+	state    workloadfence.ObjectState
+	replicas int32
+	raw      []byte
+}
+
 var _ workloadfence.Backend = (*WorkloadFence)(nil)
 
 func NewWorkloadFence(cfg WorkloadFenceConfig) (*WorkloadFence, error) {
@@ -91,7 +97,39 @@ func (r *WorkloadFence) Read(ctx context.Context) (workloadfence.ObjectState, er
 	if err != nil {
 		return workloadfence.ObjectState{}, workloadFenceUnavailable(err)
 	}
-	return r.readOwnedDeployment(ctx, credential)
+	deployment, err := r.readOwnedDeployment(ctx, credential)
+	return deployment.state, err
+}
+
+// ReadRetirement checks that the Deployment controller observed the current
+// zero-scale generation. The caller must verify native Pod and ReplicaSet
+// drain separately. Only the identity and owner markers are pinned by expected;
+// Kubernetes status updates may advance the object's resource version.
+func (r *WorkloadFence) ReadRetirement(ctx context.Context, expected workloadfence.ObjectState) (workloadfence.ObjectState, error) {
+	if r == nil || r.scope.http == nil || r.slot == nil {
+		return workloadfence.ObjectState{}, ErrInvalidConfig
+	}
+	if expected.Object != r.object || !validWorkloadGate(expected.Gate) ||
+		expected.Command == "none" || !validWorkloadCommand(expected.Command) {
+		return workloadfence.ObjectState{}, workloadfence.ErrInvalid
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.scope.timeout)
+	defer cancel()
+	credential, err := readCredential(ctx, r.scope.credentials)
+	if err != nil {
+		return workloadfence.ObjectState{}, workloadFenceUnavailable(err)
+	}
+	deployment, err := r.readOwnedDeployment(ctx, credential)
+	if err != nil {
+		return workloadfence.ObjectState{}, err
+	}
+	if deployment.state.Gate != expected.Gate || deployment.state.Command != expected.Command {
+		return workloadfence.ObjectState{}, workloadfence.ErrStale
+	}
+	if deployment.replicas != 0 || !deploymentObservedAtZero(deployment.raw) {
+		return workloadfence.ObjectState{}, workloadFenceUnavailable(ErrInvalidResponse)
+	}
+	return deployment.state, nil
 }
 
 // Apply sends one immutable CAS against the reserved resourceVersion. The
@@ -103,8 +141,11 @@ func (r *WorkloadFence) Apply(ctx context.Context, plan workloadfence.Patch) err
 	if plan.Before.Object != r.object {
 		return workloadfence.ErrInvalid
 	}
-	if r.slot != nil && plan.Workload != nil && !r.slot.matchesTemplate(plan.Workload.Template, false) {
-		return workloadfence.ErrInvalid
+	if plan.Workload != nil {
+		if plan.Workload.Retire && r.slot == nil ||
+			!plan.Workload.Retire && r.slot != nil && !r.slot.matchesTemplate(plan.Workload.Template, false) {
+			return workloadfence.ErrInvalid
+		}
 	}
 	body, err := encodeWorkloadFencePatch(plan)
 	if err != nil {
@@ -121,10 +162,10 @@ func (r *WorkloadFence) Apply(ctx context.Context, plan workloadfence.Patch) err
 	if err != nil {
 		return err
 	}
-	if current.ResourceVersion != plan.Before.ResourceVersion {
+	if current.state.ResourceVersion != plan.Before.ResourceVersion {
 		return workloadfence.ErrStale
 	}
-	if current != plan.Before {
+	if current.state != plan.Before {
 		return workloadFenceUnavailable(ErrInvalidResponse)
 	}
 	raw, err := r.patch(ctx, credential, body)
@@ -132,12 +173,12 @@ func (r *WorkloadFence) Apply(ctx context.Context, plan workloadfence.Patch) err
 		return err
 	}
 
-	applied, replicas, err := r.decodeDeployment(raw)
+	applied, err := r.decodeDeployment(raw)
 	if err != nil {
 		return err
 	}
-	if applied.ResourceVersion == plan.Before.ResourceVersion || applied.Gate != plan.Gate ||
-		applied.Command != plan.Command || (plan.Workload != nil && replicas != plan.Workload.Replicas) {
+	if applied.state.ResourceVersion == plan.Before.ResourceVersion || applied.state.Gate != plan.Gate ||
+		applied.state.Command != plan.Command || (plan.Workload != nil && applied.replicas != plan.Workload.Replicas) {
 		return workloadFenceUnavailable(ErrInvalidResponse)
 	}
 	if err := r.verifyServiceAccount(ctx, credential); err != nil {
@@ -146,28 +187,28 @@ func (r *WorkloadFence) Apply(ctx context.Context, plan workloadfence.Patch) err
 	return r.verifyNamespace(ctx, credential)
 }
 
-func (r *WorkloadFence) readOwnedDeployment(ctx context.Context, credential string) (workloadfence.ObjectState, error) {
+func (r *WorkloadFence) readOwnedDeployment(ctx context.Context, credential string) (ownedDeployment, error) {
 	if err := r.verifyNamespace(ctx, credential); err != nil {
-		return workloadfence.ObjectState{}, err
+		return ownedDeployment{}, err
 	}
 	if err := r.verifyServiceAccount(ctx, credential); err != nil {
-		return workloadfence.ObjectState{}, err
+		return ownedDeployment{}, err
 	}
 	raw, err := r.scope.readJSON(ctx, credential, r.path)
 	if err != nil {
-		return workloadfence.ObjectState{}, workloadFenceUnavailable(err)
+		return ownedDeployment{}, workloadFenceUnavailable(err)
 	}
-	state, _, err := r.decodeDeployment(raw)
+	deployment, err := r.decodeDeployment(raw)
 	if err != nil {
-		return workloadfence.ObjectState{}, err
+		return ownedDeployment{}, err
 	}
 	if err := r.verifyServiceAccount(ctx, credential); err != nil {
-		return workloadfence.ObjectState{}, err
+		return ownedDeployment{}, err
 	}
 	if err := r.verifyNamespace(ctx, credential); err != nil {
-		return workloadfence.ObjectState{}, err
+		return ownedDeployment{}, err
 	}
-	return state, nil
+	return deployment, nil
 }
 
 func (r *WorkloadFence) verifyNamespace(ctx context.Context, credential string) error {
@@ -197,7 +238,7 @@ func (r *WorkloadFence) verifyServiceAccount(ctx context.Context, credential str
 	return nil
 }
 
-func (r *WorkloadFence) decodeDeployment(raw []byte) (workloadfence.ObjectState, int32, error) {
+func (r *WorkloadFence) decodeDeployment(raw []byte) (ownedDeployment, error) {
 	var kind, version, name, namespace, uid string
 	var metadata, spec, selector, template json.RawMessage
 	var labels, annotations podLabels
@@ -220,18 +261,32 @@ func (r *WorkloadFence) decodeDeployment(raw []byte) (workloadfence.ObjectState,
 		}) != nil || name != r.object.Name || namespace != r.object.Namespace || uid != r.object.UID ||
 		deletionTimestamp != nil || !matchesLabels(labels, r.scope.matchLabels) || !validVersion(resourceVersion) ||
 		readObject(spec, specFields) != nil || replicas == nil || *replicas < 0 {
-		return workloadfence.ObjectState{}, 0, workloadFenceUnavailable(ErrInvalidResponse)
+		return ownedDeployment{}, workloadFenceUnavailable(ErrInvalidResponse)
 	}
 	state.ResourceVersion = string(resourceVersion)
 	state.Gate = annotations[WorkloadGateAnnotation]
 	state.Command = annotations[WorkloadCommandAnnotation]
 	if !validWorkloadGate(state.Gate) || !validWorkloadCommand(state.Command) {
-		return workloadfence.ObjectState{}, 0, workloadFenceUnavailable(ErrInvalidResponse)
+		return ownedDeployment{}, workloadFenceUnavailable(ErrInvalidResponse)
 	}
 	if r.slot != nil && (!r.slot.matchesSelector(selector) || !r.slot.matchesTemplate(template, *replicas == 0 && state.Command == "none")) {
-		return workloadfence.ObjectState{}, 0, workloadFenceUnavailable(ErrInvalidResponse)
+		return ownedDeployment{}, workloadFenceUnavailable(ErrInvalidResponse)
 	}
-	return state, *replicas, nil
+	return ownedDeployment{state: state, replicas: *replicas, raw: raw}, nil
+}
+
+func deploymentObservedAtZero(raw []byte) bool {
+	var metadata, status json.RawMessage
+	var generation, observedGeneration int64
+	var replicas, updated, ready, available, unavailable, terminating int32
+	return readObject(raw, map[string]any{"metadata": &metadata, "status": &status}) == nil &&
+		readObject(metadata, map[string]any{"generation": &generation}) == nil && generation > 0 &&
+		readObject(status, map[string]any{
+			"observedGeneration": &observedGeneration, "replicas": &replicas, "updatedReplicas": &updated,
+			"readyReplicas": &ready, "availableReplicas": &available, "unavailableReplicas": &unavailable,
+			"terminatingReplicas": &terminating,
+		}) == nil && observedGeneration == generation && replicas == 0 && updated == 0 && ready == 0 &&
+		available == 0 && unavailable == 0 && terminating == 0
 }
 
 func (s *WorkloadSlotIdentity) matchesSelector(raw json.RawMessage) bool {
@@ -283,14 +338,21 @@ func encodeWorkloadFencePatch(plan workloadfence.Patch) ([]byte, error) {
 		operations = append(operations, deploymentPatchOperation{Op: "replace", Path: workloadGatePath, Value: plan.Gate})
 	} else {
 		if before.Gate != plan.Gate || !strings.HasPrefix(plan.Gate, "open-") || before.Command == plan.Command ||
-			plan.Command == "none" || plan.Workload.Replicas < 0 || !validWorkloadFenceTemplate(plan.Workload.Template) {
+			plan.Command == "none" || plan.Workload.Replicas < 0 {
 			return nil, workloadfence.ErrInvalid
 		}
-		operations = append(operations,
-			deploymentPatchOperation{Op: "replace", Path: "/spec/replicas", Value: plan.Workload.Replicas},
-			deploymentPatchOperation{Op: "replace", Path: "/spec/template", Value: plan.Workload.Template},
-			deploymentPatchOperation{Op: "replace", Path: workloadCommandPath, Value: plan.Command},
-		)
+		operations = append(operations, deploymentPatchOperation{Op: "replace", Path: "/spec/replicas", Value: plan.Workload.Replicas})
+		if plan.Workload.Retire {
+			if before.Command == "none" || plan.Workload.Replicas != 0 || len(plan.Workload.Template) != 0 {
+				return nil, workloadfence.ErrInvalid
+			}
+		} else {
+			if !validWorkloadFenceTemplate(plan.Workload.Template) {
+				return nil, workloadfence.ErrInvalid
+			}
+			operations = append(operations, deploymentPatchOperation{Op: "replace", Path: "/spec/template", Value: plan.Workload.Template})
+		}
+		operations = append(operations, deploymentPatchOperation{Op: "replace", Path: workloadCommandPath, Value: plan.Command})
 	}
 	body, err := json.Marshal(operations)
 	if err != nil || len(body) > maxPageBytes {
