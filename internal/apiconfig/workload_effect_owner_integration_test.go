@@ -39,6 +39,7 @@ const (
 	effectTestEnvironment = "ien-0123456789abcdefg"
 	effectTestControlURI  = "spiffe://installed.test/controller/control"
 	effectTestReaderURI   = "spiffe://installed.test/owner/readback"
+	effectTestRetireURI   = "spiffe://installed.test/owner/retirement"
 	effectTestServerURI   = "spiffe://installed.test/owner/server"
 )
 
@@ -51,6 +52,7 @@ func TestOpenWorkloadEffectOwnerTLS(t *testing.T) {
 	controller := effectTestCertificate(t, directory, caFile, caKey, "control", effectTestControlURI, x509.ExtKeyUsageClientAuth, 4)
 	target := effectTestCertificate(t, directory, caFile, caKey, "target", "spiffe://installed.test/controller/target", x509.ExtKeyUsageClientAuth, 5)
 	renderer := effectTestCertificate(t, directory, caFile, caKey, "render", "spiffe://installed.test/owner/render", x509.ExtKeyUsageClientAuth, 6)
+	retirement := effectTestCertificate(t, directory, caFile, caKey, "retirement", effectTestRetireURI, x509.ExtKeyUsageClientAuth, 7)
 	roots, err := LoadRoots(caFile)
 	if err != nil {
 		t.Fatal(err)
@@ -87,6 +89,8 @@ func TestOpenWorkloadEffectOwnerTLS(t *testing.T) {
 		"reader": listen(readerListener), "control": listen(controllerListener),
 		"readers": []effectreadback.WorkloadPlanPeer{{PeerURI: effectTestReaderURI,
 			Scopes: []effectreadback.WorkloadOwnerScope{{AccountID: effectTestAccount, ProjectID: "project-a", TargetIDs: []string{"slot-a"}}}}},
+		"retirementReaders": []effectreadback.WorkloadPlanPeer{{PeerURI: effectTestRetireURI,
+			Scopes: []effectreadback.WorkloadOwnerScope{{AccountID: effectTestAccount, ProjectID: "project-a", TargetIDs: []string{"slot-a"}}}}},
 		"controller": effectController{ID: "controller-a", ControlPeerURI: effectTestControlURI,
 			Connection: ReadOwner{Origin: dependency.Origin, PeerURI: dependency.PeerURI, TLS: target}, PrivateAudience: "iori-private",
 			BearerFile: writeFile(t, directory, "controller-token", []byte("unused-fixture-token"), 0400)},
@@ -111,6 +115,16 @@ func TestOpenWorkloadEffectOwnerTLS(t *testing.T) {
 		}
 		return writeFile(t, directory, name, raw, 0600)
 	}
+	if _, _, cleanup, err := OpenWorkloadEffectOwner(t.Context(), profile("missing-retirement-token.json")); err == nil ||
+		!strings.Contains(err.Error(), "read-only Kubernetes credential") || cleanup != nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		t.Fatalf("retirement reader without a distinct Kubernetes token: %v", err)
+	}
+	kube := config["kubernetes"].(effectKubernetes)
+	kube.RetirementReadTokenFile = writeFile(t, directory, "retirement-token", []byte("fixture-inventory-token\n"), 0400)
+	config["kubernetes"] = kube
 	readServer, controlServer, release, err := OpenWorkloadEffectOwner(t.Context(), profile("effect-owner.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -126,12 +140,18 @@ func TestOpenWorkloadEffectOwnerTLS(t *testing.T) {
 	const controlPath = "/v1/control"
 	readBody := fmt.Sprintf(`{"version":1,"requestId":"operation","scope":{"installationId":"installed","address":{"accountId":%q,"projectId":"project-a","applicationId":%q,"environmentId":%q},"assignmentGeneration":"1","specRevision":"0","protectedTargetsDigest":%q},"items":[{"itemId":"fence","target":{"kind":"workloads","targetId":"slot-a"},"kind":"fence","selector":{}}]}`,
 		effectTestAccount, effectTestApplication, effectTestEnvironment, digest)
+	retirementBody := strings.NewReplacer(`"specRevision":"0"`, `"specRevision":"2"`, `"kind":"fence","selector":{}`,
+		`"kind":"retired_workload","selector":{"componentId":"worker","componentKind":"worker","removedAtRevision":"2","placementSnapshotId":"placement-1"}`).Replace(readBody)
 	for _, probe := range []struct {
 		name, address, path, body, match string
 		client                           MTLS
 		status                           int
 	}{
 		{"reader accepts its own reader identity", readServer.Addr, readPath, readBody, `"result":"unavailable"`, reader, 200},
+		{"retirement accepts its own reader identity", readServer.Addr, readPath, retirementBody, `"result":"unavailable"`, retirement, 200},
+		{"fence reader has no retirement scope", readServer.Addr, readPath, retirementBody, "", reader, 403},
+		{"retirement reader has no fence scope", readServer.Addr, readPath, readBody, "", retirement, 403},
+		{"retirement reader cannot manage effect", controlServer.Addr, controlPath, "{}", "", retirement, 403},
 		{"reader refuses the controller identity", readServer.Addr, readPath, readBody, "", controller, 403},
 		{"reader has no management route", readServer.Addr, controlPath, "{}", "", reader, 404},
 		{"management accepts its own controller identity", controlServer.Addr, controlPath, "{}", "invalid workload effect request", controller, 400},
