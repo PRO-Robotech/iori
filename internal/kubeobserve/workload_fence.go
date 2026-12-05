@@ -96,8 +96,11 @@ func (r *WorkloadFence) Apply(ctx context.Context, plan workloadfence.Patch) err
 	if err != nil {
 		return err
 	}
-	if current != plan.Before {
+	if current.ResourceVersion != plan.Before.ResourceVersion {
 		return workloadfence.ErrStale
+	}
+	if current != plan.Before {
+		return workloadFenceUnavailable(ErrInvalidResponse)
 	}
 	raw, err := r.patch(ctx, credential, body)
 	if err != nil {

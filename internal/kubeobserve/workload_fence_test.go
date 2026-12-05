@@ -104,6 +104,7 @@ func TestWorkloadFenceRejectsUnboundObjectBeforeMutation(t *testing.T) {
 		namespace string
 		object    string
 		mutate    func(*workloadfence.Patch)
+		want      error
 	}{
 		{name: "namespace replaced", namespace: strings.Replace(workloadFenceNamespace, "namespace-a", "namespace-b", 1)},
 		{name: "Deployment replaced", object: strings.Replace(workloadFenceInitial, "deployment-a", "deployment-b", 1)},
@@ -114,7 +115,8 @@ func TestWorkloadFenceRejectsUnboundObjectBeforeMutation(t *testing.T) {
 		{name: "changes outside installed target", mutate: func(plan *workloadfence.Patch) { plan.Before.Object.Name = "neighbor" }},
 		{name: "changes both gate and workload", mutate: func(plan *workloadfence.Patch) { plan.Gate = testFenceGateClosed }},
 		{name: "malformed pod template", mutate: func(plan *workloadfence.Patch) { plan.Workload.Template = json.RawMessage(`{"spec":null}`) }},
-		{name: "stale version", object: strings.Replace(workloadFenceInitial, `"31"`, `"32"`, 1)},
+		{name: "same version with inconsistent marker", object: strings.Replace(workloadFenceInitial, testFenceGateOpen, testFenceGateClosed, 1), want: workloadfence.ErrUnavailable},
+		{name: "stale version", object: strings.Replace(workloadFenceInitial, `"31"`, `"32"`, 1), want: workloadfence.ErrStale},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			backend := newTestWorkloadFence(t, func(w http.ResponseWriter, r *http.Request) {
@@ -135,8 +137,8 @@ func TestWorkloadFenceRejectsUnboundObjectBeforeMutation(t *testing.T) {
 			if tc.mutate != nil {
 				tc.mutate(&plan)
 			}
-			if err := backend.Apply(t.Context(), plan); err == nil {
-				t.Fatal("unbound or stale deployment admitted a mutation")
+			if err := backend.Apply(t.Context(), plan); err == nil || (tc.want != nil && !errors.Is(err, tc.want)) {
+				t.Fatalf("Apply() = %v, expected refusal %v", err, tc.want)
 			}
 		})
 	}
