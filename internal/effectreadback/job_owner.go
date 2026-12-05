@@ -23,7 +23,7 @@ type JobOwnerConfig struct {
 }
 
 type JobOutcomeReader interface {
-	ReadOutcome(context.Context, jobledger.Key) (*jobledger.OutcomeRecord, error)
+	ReadOutcomes(context.Context, []jobledger.Key) ([]*jobledger.OutcomeRecord, error)
 	ReadGate(context.Context, jobledger.Scope) (*jobledger.Gate, error)
 }
 
@@ -78,6 +78,7 @@ func (o jobReadOwner) read(ctx context.Context, w http.ResponseWriter, access *w
 	}
 	ids := make(map[string]struct{}, len(packet.Items))
 	selectors := make([]jobSelector, len(packet.Items))
+	keys := make([]jobledger.Key, len(packet.Items))
 	for i, item := range packet.Items {
 		if item.Target != (store.FenceTarget{Kind: "jobs", TargetID: o.scope.TargetID}) {
 			http.Error(w, "forbidden", http.StatusForbidden)
@@ -92,18 +93,24 @@ func (o jobReadOwner) read(ctx context.Context, w http.ResponseWriter, access *w
 			return
 		}
 		ids[item.ItemID] = struct{}{}
+		keys[i] = jobledger.Key{InstallationID: o.scope.InstallationID, Address: address, ComponentID: sel.ComponentID, RunKey: sel.RunKey}
 	}
 	gate, err := o.reader.ReadGate(ctx, o.scope)
+	pair := jobledger.Pair{Generation: report.AssignmentGeneration, Revision: report.SpecRevision, TargetsDigest: report.ProtectedTargetsDigest}
 	if err != nil || gate == nil || !gate.Open || gate.Scope != o.scope ||
-		gate.Pair != (jobledger.Pair{Generation: report.AssignmentGeneration, Revision: report.SpecRevision,
-			TargetsDigest: report.ProtectedTargetsDigest}) {
+		gate.Pair.Generation != pair.Generation || gate.Pair.TargetsDigest != pair.TargetsDigest || gate.Pair.Revision < pair.Revision {
+		planOwnerUnavailable(w)
+		return
+	}
+	records, err := o.reader.ReadOutcomes(ctx, keys)
+	if err != nil || len(records) != len(keys) {
 		planOwnerUnavailable(w)
 		return
 	}
 	response := wireResponse{Version: packet.Version, RequestID: packet.RequestID, Scope: scope,
 		Results: make([]wireResult, len(packet.Items))}
 	for i, item := range packet.Items {
-		response.Results[i] = o.readItem(ctx, item, selectors[i], gate.Pair)
+		response.Results[i] = o.readItem(item, selectors[i], pair, keys[i], records[i])
 	}
 	current, err := o.reader.ReadGate(ctx, o.scope)
 	if err != nil || current == nil || *current != *gate || ctx.Err() != nil {
@@ -133,14 +140,8 @@ func (o jobReadOwner) read(ctx context.Context, w http.ResponseWriter, access *w
 	_, _ = w.Write(payload)
 }
 
-func (o jobReadOwner) readItem(ctx context.Context, item workloadReadItem, selector jobSelector, current jobledger.Pair) wireResult {
+func (o jobReadOwner) readItem(item workloadReadItem, selector jobSelector, current jobledger.Pair, key jobledger.Key, record *jobledger.OutcomeRecord) wireResult {
 	result := wireResult{ItemID: item.ItemID, Target: item.Target, Kind: item.Kind, Result: statusevidence.Unavailable}
-	key := jobledger.Key{InstallationID: o.scope.InstallationID, Address: o.scope.Address,
-		ComponentID: selector.ComponentID, RunKey: selector.RunKey}
-	record, err := o.reader.ReadOutcome(ctx, key)
-	if err != nil {
-		return result
-	}
 	if record == nil || record.Ticket.Key != key || record.Ticket.Scope != o.scope ||
 		record.Ticket.DefinitionDigest != selector.RunDefinitionDigest || record.Outcome.ExecutionEvidenceRef != selector.ExecutionRef ||
 		record.Ticket.Pair.Generation > current.Generation || record.Ticket.Pair.Revision > current.Revision {

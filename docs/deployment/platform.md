@@ -121,7 +121,7 @@ python3 scripts/verify-release-components.py "$IORI_BUNDLE" --revision "$IORI_RE
 
 ### Проверить подписанные материалы выпуска
 
-Для пакетов форматов v2–v10 храните отдельный каталог доказательств. Сканер собирает SPDX 2.3 для каждого исполняемого файла и образа. Доверенная среда сборки выпускает SLSA Build Provenance для каждого из этих компонентов. Для OCI subject — SHA-256 байтов манифеста из пакета, для двоичного компонента — SHA-256 исполняемого файла. Используйте имя компонента из `release.json` и один subject в каждом in-toto Statement v1. [SLSA Build Provenance](https://slsa.dev/spec/v1.2/build-provenance)
+Для пакетов форматов v2–v12 храните отдельный каталог доказательств. Сканер собирает SPDX 2.3 для каждого исполняемого файла и образа. Доверенная среда сборки выпускает SLSA Build Provenance для каждого из этих компонентов. Для OCI subject — SHA-256 байтов манифеста из пакета, для двоичного компонента — SHA-256 исполняемого файла. Используйте имя компонента из `release.json` и один subject в каждом in-toto Statement v1. [SLSA Build Provenance](https://slsa.dev/spec/v1.2/build-provenance)
 
 Сборщик формирует `buildDefinition` и `runDetails` по фактической CI-сборке. В `resolvedDependencies` фиксируется исходный репозиторий с `digest.gitCommit`. Для Linux/amd64 используйте Syft `v1.57.2` и Cosign `v3.1.6` с проверенными контрольными суммами. Проверяющему также нужен OpenSSL для разбора открытых ключей. В `IORI_SIGNING_CONFIG` задайте утверждённый файл сервисов подписи. Для профиля `private` создайте файл без удалённых сервисов командой `"$COSIGN" signing-config create --out "$IORI_SIGNING_CONFIG"`. [Выпуск Syft](https://github.com/anchore/syft/releases/tag/v1.57.2) · [Выпуск Cosign](https://github.com/sigstore/cosign/releases/tag/v3.1.6)
 
@@ -561,6 +561,8 @@ GOWORK=off go build -buildvcs=false -mod=readonly -trimpath -o iori-portal ./cmd
 Сохраните команду с тем же ключом и квитанцию для расследования. При неопределённом исходе выполните точный повтор с теми же аргументами под действующим допуском. Проверьте `auditId` в `EnvironmentService.ListAuditEvents`.
 
 ### Подготовить внешний журнал Job
+
+Пакет v12 включает `iori-job-effect-owner`, `contracts/job-ledger.sql` и `contracts/job-outcomes.sql`. Порядок применения контрактов, конфигурация mTLS и регистрация webhook описаны в инструкции. [Установка владельца Job](job-effect-owner.md)
 
 Для изолированной проверки журнала создайте отдельную PostgreSQL-базу UTF-8 с тем же типом подтверждения WAL, который применяет владелец эффектов. Администратор создаёт `iori_job_ledger_runtime` как ограниченную `NOLOGIN`-роль, выдаёт её отдельному login и разрешает вызов `pg_catalog.pg_control_system()` для снятия границы WAL. От имени владельца схемы примените [контракт журнала](../../deploy/postgresql/20261205130000_job_ledger.sql) в этой базе. Исполнитель подключается к primary под runtime-ролью с проверкой TLS. Резерв и закрытие имени между контроллерами должны использовать один этот журнал, включая предыдущие поколения.
 

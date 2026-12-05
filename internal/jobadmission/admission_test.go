@@ -80,7 +80,7 @@ func startEvidence() *evidence {
 
 func testConfig(e *evidence) Config {
 	return Config{
-		ClusterID: "cluster-a", Namespace: testNamespace, NamespaceUID: testUID,
+		InstallationID: "installation", ClusterID: "cluster-a", Namespace: testNamespace, NamespaceUID: testUID,
 		SentinelImage: testImage, MatchLabels: map[string]string{"scope": "migration"},
 		Writer:       Identity{Username: "system:serviceaccount:owner:jobs", UID: "writer-uid"},
 		StatusWriter: Identity{Username: "system:serviceaccount:kube-system:job-controller", UID: "executor-uid"},
@@ -272,6 +272,27 @@ func TestReservedJobCreate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestJobAdmissionPinsInstallationWhileSharingTheNamespace(t *testing.T) {
+	e := startEvidence()
+	cfg := testConfig(e)
+	for _, fence := range []bool{false, true} {
+		e.reservation.FenceClaimed = fence
+		foreign := cfg
+		foreign.InstallationID = "other-installation"
+		checkReview(t, newTestHandler(t, foreign), jobRequest("CREATE", "", cfg.Writer, nativeJob(fence), nil), false, 403)
+	}
+	job := nativeJob(false)
+	address := e.reservation.Ticket.Key.Address
+	address.EnvironmentID = "staging"
+	e.reservation.Ticket.Key.Address, e.reservation.Ticket.Scope.Address = address, address
+	name := jobledger.JobName(e.reservation.Ticket.Key)
+	e.reservation.Ticket.Slot.Name = name
+	objectAt(job, "metadata")["name"] = name
+	labels := objectAt(job, "spec", "template", "metadata", "labels")
+	labels["job-name"], labels["batch.kubernetes.io/job-name"] = name, name
+	checkReview(t, newTestHandler(t, cfg), jobRequest("CREATE", "", cfg.Writer, job, nil), true, 0)
 }
 
 func TestFenceJobCreateAndStatus(t *testing.T) {

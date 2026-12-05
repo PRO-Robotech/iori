@@ -58,6 +58,17 @@ func TestJobReadbackReturnsOriginalExecutionThroughCurrentOpenGate(t *testing.T)
 	if err != nil || repeat.Items[0].SnapshotID != read.SnapshotID || !repeat.Items[0].MeasuredAt.Equal(read.MeasuredAt) {
 		t.Fatalf("immutable execution changed: %+v, %v", repeat, err)
 	}
+	request.Historical = true
+	request.Scope.SpecRevision = 2
+	historical, err := client.ReadStatusEvidence(t.Context(), request)
+	if err != nil || historical.Items[0].Result != statusevidence.Confirmed || historical.Items[0].SnapshotID != read.SnapshotID {
+		t.Fatalf("historical report in the active generation: %+v, %v", historical, err)
+	}
+	request.Scope.SpecRevision = 1
+	beforeExecution, err := client.ReadStatusEvidence(t.Context(), request)
+	if err != nil || beforeExecution.Items[0].Result != statusevidence.MissingOrMismatch || beforeExecution.Items[0].Job != nil {
+		t.Fatalf("historical report before the execution revision: %+v, %v", beforeExecution, err)
+	}
 }
 
 func TestJobReadbackRejectsForeignScopeAndChangingGate(t *testing.T) {
@@ -121,12 +132,15 @@ func (f *jobReadFixture) ReadGate(context.Context, jobledger.Scope) (*jobledger.
 	return &gate, nil
 }
 
-func (f *jobReadFixture) ReadOutcome(_ context.Context, key jobledger.Key) (*jobledger.OutcomeRecord, error) {
+func (f *jobReadFixture) ReadOutcomes(_ context.Context, keys []jobledger.Key) ([]*jobledger.OutcomeRecord, error) {
 	f.reads.Add(1)
-	if key != f.record.Ticket.Key {
-		return nil, nil
+	records := make([]*jobledger.OutcomeRecord, len(keys))
+	for i, key := range keys {
+		if key == f.record.Ticket.Key {
+			records[i] = &f.record
+		}
 	}
-	return &f.record, nil
+	return records, nil
 }
 
 func jobReadbackFixture(t *testing.T) (statusevidence.Scope, store.FenceTarget, *jobReadFixture, statusevidence.ReadItem) {

@@ -22,6 +22,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
 
 type jobEffectConfiguration struct {
@@ -159,7 +160,7 @@ func (cfg jobEffectConfiguration) install(ctx context.Context, control, reader, 
 		return nil, err
 	}
 	budget := cfg.Timeout.Value()
-	targets, platform, err := cfg.authorityClients(min(budget, 3*time.Second), peers)
+	targets, platform, wal, err := cfg.authorityClients(min(budget, 3*time.Second), peers)
 	if err != nil {
 		return nil, err
 	}
@@ -177,10 +178,6 @@ func (cfg jobEffectConfiguration) install(ctx context.Context, control, reader, 
 		}
 	}()
 	db, err := cfg.Database.Load()
-	if err != nil {
-		return nil, err
-	}
-	wal, err := cfg.WAL.load(cfg.InstallationID)
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +219,7 @@ func (cfg jobEffectConfiguration) install(ctx context.Context, control, reader, 
 	}
 	if webhook != nil {
 		profile := cfg.Webhook
-		admission, err := jobadmission.New(jobadmission.Config{ClusterID: slot.ClusterID, Namespace: slot.AccountID,
+		admission, err := jobadmission.New(jobadmission.Config{InstallationID: cfg.InstallationID, ClusterID: slot.ClusterID, Namespace: slot.AccountID,
 			NamespaceUID: slot.NamespaceUID, SentinelImage: cfg.Kubernetes.SentinelImage, MatchLabels: slot.SelectorLabels,
 			Writer: profile.Writer, StatusWriter: profile.StatusWriter, Reservations: journal,
 			NamespaceVerifier: backend, RunTemplates: platform})
@@ -234,23 +231,33 @@ func (cfg jobEffectConfiguration) install(ctx context.Context, control, reader, 
 	return cleanup, nil
 }
 
-func (cfg jobEffectConfiguration) authorityClients(timeout time.Duration, peers []string) (*controllertarget.Client, *jobplatform.Client, error) {
+func (cfg jobEffectConfiguration) authorityClients(timeout time.Duration, peers []string) (*controllertarget.Client, *jobplatform.Client, *walauthority.Client, error) {
 	controller, err := loadWorkloadOwnerTransport(cfg.Controller.Connection, timeout, peers...)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	peers = append(peers, controller.ClientCertificate.Leaf.URIs[0].String())
 	transport, err := loadWorkloadOwnerTransport(ReadOwner{Origin: cfg.Authority.Origin, PeerURI: cfg.Authority.PeerURI,
 		TLS: cfg.Authority.TLS}, timeout, peers...)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
+	}
+	peers = append(peers, transport.ClientCertificate.Leaf.URIs[0].String())
+	walTransport, err := loadWorkloadOwnerTransport(cfg.WAL.Owner, cfg.WAL.Timeout.Value(), peers...)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("Job WAL client: %w", err)
+	}
+	wal, err := walauthority.New(walauthority.Config{InstallationID: cfg.InstallationID, Origin: walTransport.Origin, PeerURI: walTransport.PeerURI,
+		RootCAs: walTransport.RootCAs, ClientCertificate: walTransport.ClientCertificate, Timeout: walTransport.Timeout})
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	transport.Path = cfg.Authority.Path
 	transport.RequestLimit = 4 << 20
 	transport.ResponseLimit = 1 << 20
 	platform, err := jobplatform.New(transport)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	targets, err := controllertarget.Open(controllertarget.Config{Origin: controller.Origin, PeerURI: controller.PeerURI,
 		RootCAs: controller.RootCAs, ClientCertificate: controller.ClientCertificate, Timeout: timeout,
@@ -258,9 +265,9 @@ func (cfg jobEffectConfiguration) authorityClients(timeout time.Duration, peers 
 		AccountID: cfg.Slot.AccountID, PrivateAudience: cfg.Controller.PrivateAudience})
 	if err != nil {
 		platform.Close()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return targets, platform, nil
+	return targets, platform, wal, nil
 }
 
 func (cfg jobEffectConfiguration) nativeClients() (*jobledger.KubernetesBackend, *kubeobserve.JobReader, error) {

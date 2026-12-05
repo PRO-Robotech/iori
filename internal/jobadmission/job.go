@@ -57,6 +57,7 @@ func (h *handler) validateCreate(ctx context.Context, job object) *status {
 	}
 	if entry == nil || entry.State != jobledger.Reserved || entry.Object != (jobledger.Physical{}) ||
 		entry.Ticket.Slot != slot || jobledger.JobName(entry.Ticket.Key) != slot.Name ||
+		entry.Ticket.Key.InstallationID != h.cfg.InstallationID || entry.Ticket.Scope.InstallationID != h.cfg.InstallationID ||
 		entry.Ticket.Key.Address != entry.Ticket.Scope.Address || entry.Ticket.Key.Address.AccountID != slot.Namespace {
 		return forbidden("no exact pending Job reservation")
 	}

@@ -110,6 +110,16 @@ func TestOpenJobEffectOwnerIsolatesItsThreeTLSListeners(t *testing.T) {
 		}
 		return writeFile(t, directory, name, raw, 0600)
 	}
+	validWAL := config["wal"]
+	config["wal"] = map[string]any{"owner": dependency("job-wal", controlCert), "timeout": "2s"}
+	if _, _, _, release, err := OpenJobEffectOwner(t.Context(), profile("job-owner-shared-wal-identity.json")); err == nil ||
+		release != nil || !strings.Contains(err.Error(), "Job WAL client") {
+		if release != nil {
+			release()
+		}
+		t.Fatalf("Job owner accepted a reused control identity for WAL: %v", err)
+	}
+	config["wal"] = validWAL
 	control, reader, webhook, release, err := OpenJobEffectOwner(t.Context(), profile("job-owner.json"))
 	if err != nil {
 		t.Fatal(err)

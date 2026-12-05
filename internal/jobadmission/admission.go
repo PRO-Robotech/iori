@@ -70,23 +70,23 @@ type Identity struct {
 	UID      string `json:"uid,omitempty"`
 }
 
-// Config binds one cluster, one namespace lifetime, and the exact native
+// Config binds one installation and namespace lifetime, and the exact native
 // principals allowed to create reserved Jobs and write their status.
 type Config struct {
-	ClusterID, Namespace, NamespaceUID string
-	SentinelImage                      string
-	MatchLabels                        map[string]string
-	Writer, StatusWriter               Identity
-	Reservations                       ReservationReader
-	NamespaceVerifier                  NamespaceVerifier
-	RunTemplates                       RunTemplateVerifier
+	InstallationID, ClusterID, Namespace, NamespaceUID string
+	SentinelImage                                      string
+	MatchLabels                                        map[string]string
+	Writer, StatusWriter                               Identity
+	Reservations                                       ReservationReader
+	NamespaceVerifier                                  NamespaceVerifier
+	RunTemplates                                       RunTemplateVerifier
 }
 
 type handler struct{ cfg Config }
 
 // New constructs a validating AdmissionReview v1 HTTP handler.
 func New(cfg Config) (http.Handler, error) {
-	if !identityToken.MatchString(cfg.ClusterID) || !namespaceName.MatchString(cfg.Namespace) ||
+	if !identityToken.MatchString(cfg.InstallationID) || !identityToken.MatchString(cfg.ClusterID) || !namespaceName.MatchString(cfg.Namespace) ||
 		!identityToken.MatchString(cfg.NamespaceUID) || !validIdentity(cfg.Writer) || !validIdentity(cfg.StatusWriter) ||
 		cfg.Writer.Username == cfg.StatusWriter.Username || cfg.Reservations == nil || cfg.NamespaceVerifier == nil ||
 		cfg.RunTemplates == nil || len(cfg.MatchLabels) == 0 {

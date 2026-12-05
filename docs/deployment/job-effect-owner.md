@@ -1,0 +1,84 @@
+# Установка владельца Job
+
+Пакет v12 содержит OCI-образ `iori-job-effect-owner` и два SQL-контракта журнала. Контроллер вызывает этот отдельный процесс для допуска, запуска и подтверждения исхода Job. Iori читает проверенный исход из журнала для `ReportStatus`. Один процесс обслуживает точную цель одного Environment, а общий admission обслуживает закреплённый namespace аккаунта. [Контракт D6](../product/production/platform-adapters.md#долговечная-запись-job)
+
+## Подготовить хранение и удостоверения
+
+1. Проверьте подписанный пакет и закрепите его ревизию и digest образа. Создайте выделенную PostgreSQL-базу UTF-8 и ограниченную `NOLOGIN`-роль `iori_job_ledger_runtime`. Выдайте её отдельному login службы. Администратор БД выдаёт этой роли `EXECUTE` на `pg_catalog.pg_control_system()`. Владелец схемы применяет `contracts/job-ledger.sql`, затем `contracts/job-outcomes.sql`. Подключите утверждённый primary и удалённую границу WAL. При обновлении журнала с прежнего формата остановите процессы владельца и его webhook, примените новый контракт и запустите их из одной редакции до открытия записи. Сохраняйте строки прежних запусков и UID.
+2. Закрепите `clusterId` и живой UID namespace `accountId`. Настройте одному общему удостоверению автора Job чтение этого namespace по имени и `get,create` для Job в нём. Проверка admission ограничивает `create` точным резервом. Удостоверение независимого наблюдателя имеет только чтение этого namespace и Job. Укажите короткоживущие раздельно ротируемые файлы токенов. Автор статуса соответствует фактическому Job controller kube-apiserver.
+3. Для control, readback и webhook настройте серверные сертификаты с DNS SAN соответствующего Service. У каждого входа свой точный URI SAN клиента. Исходящие соединения с Iori, владельцем WAL и владельцем фактов Job используют собственные mTLS-профили. Подключите действующий Kaname-токен исходного контроллера для аудитории приватного Iori. Храните выделенный seed Ed25519 рядом с закреплённым открытым ключом полного набора `proofs`.
+4. В одном namespace используйте общий fail-closed webhook и один общий журнал физических имён для предшественников, преемников и остальных окружений аккаунта. Согласуйте у всех процессов этого namespace удостоверение автора Job, точные одинаковые `selectorLabels` и digest служебного образа. Только профиль webhook требует допуск `verifyRunTemplate` для всех точных резервов этого namespace. Право построения плана и подтверждения результата остаётся ограничено точной областью соответствующего процесса.
+
+## Настроить `config.json`
+
+Пути к защищённым материалам в Kubernetes абсолютные под `/var/run/iori/job-effect-owner`. TLS-профиль клиента содержит `caFile`, `certificateFile` и `keyFile`. Профиль слушателя содержит `address`, `certificateFile`, `keyFile` и `clientCAFile`.
+
+| Поле | Что заполнить |
+|---|---|
+| `version`, `timeout` | `1` и бюджет control, например `"10s"`. |
+| `installationId`, `ownerId`, `targetId` | Закреплённые установка, владелец и точная цель `jobs` из утверждённого плана размещения. |
+| `slot` | `accountId`, `projectId`, `applicationId`, `environmentId`, `clusterId`, `namespaceUid`, `selectorLabels`. ServiceAccount приложения совпадает с `applicationId`. |
+| `control`, `controller` | Слушатель `:9443`. Контроллер задаёт `id`, `controlPeerUri`, `privateAudience`, `bearerFile` и `connection={origin,peerUri,tls}` для приватного Iori. |
+| `reader` | Слушатель `:8443` и `peerUri` Iori. Зарегистрируйте Service как владельца readback точной цели `jobs` в профиле Iori. |
+| `webhook` | Слушатель `:10443`, `peerUri` kube-apiserver и поля `writer` и `statusWriter` с точными Kubernetes `username` и выданным аутентификатором `uid` при его наличии. У остальных процессов в том же namespace применяется уже установленный webhook. |
+| `kubernetes` | `origin`, `caFile`, `tokenFile` автора, `readTokenFile` читателя и `sentinelImage` по digest. |
+| `authority` | `origin`, `peerUri`, `tls`, `path` сервиса утверждённого рендера и фактов исполнения. [Протокол владельца фактов](../product/production/platform-adapters.md#авторитет-плана-и-исхода-job) |
+| `proofs`, `signer` | Установочная аудитория и набор открытых ключей всех защищённых целей. `signer={issuer,keyId,seedFile}` совпадает с ключом для `jobs`, точного `targetId` и `fenced_at_owner`. |
+| `database`, `wal` | `database={dsnFile,caFile}` для TLS с проверкой имени. `wal={owner:{origin,peerUri,tls},timeout}` закрепляет владельца WAL. |
+
+## Установить Service и webhook
+
+Загрузите образ в доверенный реестр с сохранением digest. Подготовьте Secret с `config.json` и файлами материалов. Для первого процесса namespace добавьте `--with-webhook`. Если writer использует проекцию ServiceAccount, передайте пару `--service-account` и `--kubernetes-token-audience` и укажите `kubernetes.tokenFile` как `/var/run/iori/job-effect-owner/kubernetes-token`. Отдельный `readTokenFile` поставляет провижионер удостоверений.
+
+```bash
+skopeo copy --preserve-digests \
+  "oci:$IORI_BUNDLE/oci/iori-job-effect-owner:iori-job-effect-owner" \
+  "docker://$IORI_JOB_REPOSITORY:$IORI_REVISION"
+python3 scripts/render-release-components.py job-effect-owner --release "$IORI_BUNDLE/release.json" \
+  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_JOB_REPOSITORY" \
+  --name "$IORI_JOB_OWNER" --secret "$IORI_JOB_MATERIAL" --with-webhook > job-effect-owner-k8s.json
+kubectl apply -f job-effect-owner-k8s.json
+kubectl -n "$IORI_NAMESPACE" rollout status "deployment/$IORI_JOB_OWNER" --timeout=2m
+```
+
+Настройте mTLS-клиента каждого kube-apiserver для `$IORI_JOB_OWNER-webhook.$IORI_NAMESPACE.svc` в `ValidatingAdmissionWebhook` через `--admission-control-config-file`. Сертификат клиента должен соответствовать `webhook.peerUri`. Зарегистрируйте `ValidatingWebhookConfiguration` до допуска любых Job. Используйте точное имя аккаунта в условиях запроса и предыдущего объекта. Это охватывает групповое удаление Job и запросы `namespace/finalize`. [Настройка удостоверения kube-apiserver](launcher-admission.md#зарегистрировать-webhooks)
+
+```bash
+python3 - "$IORI_NAMESPACE" "$IORI_JOB_OWNER" "$ACCOUNT_ID" "$IORI_JOB_WEBHOOK_CA" <<'PY' > job-admission-k8s.json
+import base64
+import json
+import sys
+from pathlib import Path
+
+namespace, name, account, ca = sys.argv[1:]
+account_literal = json.dumps(account)
+print(json.dumps({
+    "apiVersion": "admissionregistration.k8s.io/v1",
+    "kind": "ValidatingWebhookConfiguration",
+    "metadata": {"name": f"iori-job-{account}"},
+    "webhooks": [{
+        "name": f"{account}.jobs.iori.example",
+        "admissionReviewVersions": ["v1"],
+        "failurePolicy": "Fail", "sideEffects": "None", "matchPolicy": "Exact", "timeoutSeconds": 5,
+        "clientConfig": {
+            "service": {"name": f"{name}-webhook", "namespace": namespace, "port": 443, "path": "/v1/admission"},
+            "caBundle": base64.b64encode(Path(ca).read_bytes()).decode("ascii"),
+        },
+        "matchConditions": [{"name": "pinned-account", "expression": (
+            f"(request.resource.group == 'batch' && request.namespace == {account_literal}) || "
+            f"(request.resource.group == '' && (request.name == {account_literal} || "
+            f"(oldObject != null && oldObject.metadata.name == {account_literal})))"
+        )}],
+        "rules": [
+            {"apiGroups": ["batch"], "apiVersions": ["v1"], "scope": "Namespaced",
+             "operations": ["CREATE", "UPDATE", "DELETE"], "resources": ["jobs", "jobs/status"]},
+            {"apiGroups": [""], "apiVersions": ["v1"], "scope": "Cluster",
+             "operations": ["UPDATE", "DELETE"], "resources": ["namespaces", "namespaces/status", "namespaces/finalize"]},
+        ],
+    }],
+}))
+PY
+kubectl apply -f job-admission-k8s.json
+```
+
+Подтвердите вызов webhook через kube-apiserver и отказ защищённого изменения или удаления. Привяжите контроллер к `$IORI_JOB_OWNER-controller:9443` и Iori к `$IORI_JOB_OWNER:8443`. При передаче поколения `settle` принимает текущую пару, `componentId`, `runKey` и `open: false` для закрытого преемника. При завершении в открытой паре используйте `open: true`. Доказательства Job получает владелец из своих источников. Сохранённый `executionEvidenceRef` передаётся в `ReportStatus`. [Парная приёмка](../product/production/quality.md#живые-условия-d1d6-и-сквозные-прогоны)
