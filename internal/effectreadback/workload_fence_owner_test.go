@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -172,6 +173,74 @@ func TestPinnedWorkloadRetirementReadback(t *testing.T) {
 			ProjectID: key.Address.ProjectID, TargetIDs: []string{key.TargetID}}}}}
 	}
 	config := &WorkloadRetirementReadConfig{Readers: peers(retirementPeer), ControllerID: controller, ComponentID: episode.ComponentID}
+	if _, err := NewWorkloadFenceOwnerWithRetirements(peers(fencePeer), owner, time.Second, config); err == nil {
+		t.Fatal("retirement enabled without an independent runtime authority")
+	}
+	selector := retiredWorkloadSelector{ComponentID: episode.ComponentID, ComponentKind: episode.ComponentKind,
+		RemovedAtRevision: decimal(episode.RemovedAtRevision), SnapshotID: "placement-1"}
+	ca := newTransportTestCA(t)
+	const runtimeClientURI = "spiffe://d6.test/reader/retirement-runtime"
+	var runtimeFault atomic.Value
+	var runtimeReads atomic.Int32
+	runtimeFault.Store("")
+	runtime := ownerConfigForTest(t, ca, "retirement-runtime", func(w http.ResponseWriter, r *http.Request) {
+		runtimeReads.Add(1)
+		var request retirementRuntimeRequest
+		if r.Method != http.MethodPost || r.URL.RequestURI() != retirementRuntimePath ||
+			!ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], runtimeClientURI) || json.NewDecoder(r.Body).Decode(&request) != nil {
+			t.Error("invalid retirement runtime transport or request")
+			http.Error(w, "invalid", http.StatusBadRequest)
+			return
+		}
+		want := retirementRuntimeRequest{Version: 1, RequestID: request.RequestID, Scope: scope, Target: target,
+			Selector: selector, Slot: retiredWorkloadSlotIdentity{TargetID: target.TargetID,
+				ClusterID: object.ClusterID, NamespaceUID: object.NamespaceUID, DeploymentUID: object.UID}, CommandID: mock.command.ID}
+		if request.Selector.RemovedAtRevision == decimal(pair.Revision) {
+			want.Selector.RemovedAtRevision = decimal(pair.Revision)
+		}
+		if request != want || !wireIDPattern.MatchString(request.RequestID) {
+			t.Errorf("runtime request %+v, want %+v", request, want)
+			http.Error(w, "invalid", http.StatusBadRequest)
+			return
+		}
+		measured := time.Now().UTC()
+		proof := retirementRuntimeProof{Request: request, Result: statusevidence.Confirmed,
+			MeasuredAt: timestamp{measured}, ReadAt: timestamp{measured}}
+		switch runtimeFault.Load().(string) {
+		case "unreachable":
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		case "uncertain":
+			proof.Result = statusevidence.Unavailable
+		case "different command":
+			proof.Request.CommandID = "other"
+		case "different deployment":
+			proof.Request.Slot.DeploymentUID = "different"
+		case "different snapshot":
+			proof.Request.Selector.SnapshotID = "different"
+		case "different generation":
+			proof.Request.Scope.AssignmentGeneration++
+		case "different request":
+			proof.Request.RequestID = "other"
+		case "stale measurement":
+			proof.MeasuredAt.Time = measured.Add(-10 * time.Second)
+		case "clock in the future":
+			proof.ReadAt.Time = measured.Add(10 * time.Second)
+		case "fence changed during runtime read":
+			mock.sequenceDelta.Store(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(proof); err != nil {
+			t.Errorf("runtime proof: %v", err)
+		}
+	})
+	config.Runtime, err = NewWorkloadRetirementRuntimeClient(ownerhttp.Config{
+		Origin: runtime.Origin, PeerURI: runtime.PeerURI, RootCAs: runtime.RootCAs,
+		ClientCertificate: ca.issue(t, x509.ExtKeyUsageClientAuth, "", runtimeClientURI),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	handler, err := NewWorkloadFenceOwnerWithRetirements(peers(fencePeer), owner, time.Second, config)
 	if err != nil {
 		t.Fatal(err)
@@ -180,7 +249,6 @@ func TestPinnedWorkloadRetirementReadback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ca := newTransportTestCA(t)
 	server := ownerConfigForTest(t, ca, "drain", handler.ServeHTTP)
 	client, err := NewWorkloadPlanClient(WorkloadPlanConfig{InstallationID: installation, Target: target, Owner: ownerhttp.Config{
 		Origin: server.Origin, PeerURI: server.PeerURI, RootCAs: server.RootCAs,
@@ -189,8 +257,6 @@ func TestPinnedWorkloadRetirementReadback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	selector := retiredWorkloadSelector{ComponentID: episode.ComponentID, ComponentKind: episode.ComponentKind,
-		RemovedAtRevision: decimal(episode.RemovedAtRevision), SnapshotID: "placement-1"}
 	read := func(selector retiredWorkloadSelector) wireResult {
 		t.Helper()
 		result, err := client.readItem(t.Context(), scope, statusevidence.KindRetiredWorkload, selector)
@@ -214,8 +280,8 @@ func TestPinnedWorkloadRetirementReadback(t *testing.T) {
 		*data.InstalledFence.Revision != scope.SpecRevision || len(data.Slots) != 1 || data.Slots[0] != slot || data.CoverageDigest != coverage {
 		t.Fatalf("wrong pinned slot evidence: %s; coverage error: %v", result.Value.Data, err)
 	}
-	if mock.drainReads.Load() != 1 || mock.episodeReads.Load() != 2 {
-		t.Fatal("expected actual Kubernetes drain read bracketed by current episode checks")
+	if mock.drainReads.Load() != 1 || mock.episodeReads.Load() != 2 || runtimeReads.Load() != 1 {
+		t.Fatal("expected Kubernetes drain and independent runtime confirmation for the current episode")
 	}
 
 	for _, tc := range []struct {
@@ -224,7 +290,6 @@ func TestPinnedWorkloadRetirementReadback(t *testing.T) {
 	}{
 		{"wrong kind", func(s *retiredWorkloadSelector) { s.ComponentKind = "worker" }},
 		{"different removal", func(s *retiredWorkloadSelector) { s.RemovedAtRevision-- }},
-		{"commit predates the episode", func(s *retiredWorkloadSelector) { s.RemovedAtRevision = decimal(pair.Revision) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			changed := selector
@@ -237,9 +302,31 @@ func TestPinnedWorkloadRetirementReadback(t *testing.T) {
 	if mock.drainReads.Load() != 1 {
 		t.Fatal("unconfirmed retirements triggered Kubernetes inventory")
 	}
+	t.Run("a later removal can reuse the last committed drain", func(t *testing.T) {
+		later := selector
+		later.RemovedAtRevision = decimal(pair.Revision)
+		if result := read(later); result.Result != statusevidence.Confirmed || result.Value == nil {
+			t.Fatalf("fresh two-source proof could not confirm the later removal: %+v", result)
+		}
+	})
+	for _, fault := range []string{"unreachable", "uncertain", "different command", "different deployment", "different snapshot",
+		"different generation", "different request", "stale measurement", "clock in the future", "fence changed during runtime read"} {
+		t.Run(fault, func(t *testing.T) {
+			runtimeFault.Store(fault)
+			if result := read(selector); result.Result != statusevidence.Unavailable || result.Value != nil {
+				t.Fatalf("retirement reported without a fresh, exact runtime proof: %+v", result)
+			}
+		})
+	}
+	runtimeFault.Store("")
+	mock.sequenceDelta.Store(0)
 	mock.failDrain.Store(true)
+	before := runtimeReads.Load()
 	if result := read(selector); result.Result != statusevidence.Unavailable || result.Value != nil {
 		t.Fatalf("retirement reported despite failed native drain: %+v", result)
+	}
+	if runtimeReads.Load() != before {
+		t.Fatal("unexpected runtime verification without a Kubernetes drain")
 	}
 
 	envelope := wireRequest{Version: 1, RequestID: "request-1", Scope: scope,
@@ -287,6 +374,13 @@ type retirementFenceOwnerFixture struct {
 	episode                  store.WorkloadRetirement
 	drainReads, episodeReads atomic.Int32
 	failDrain                atomic.Bool
+	sequenceDelta            atomic.Int64
+}
+
+func (f *retirementFenceOwnerFixture) Read(_ context.Context, _ workloadfence.Key, _ string) (workloadfence.Snapshot, error) {
+	fence := f.fence
+	fence.Sequence += f.sequenceDelta.Load()
+	return workloadfence.Snapshot{Fence: &fence, ReadAt: time.Now().UTC()}, nil
 }
 
 func (f *retirementFenceOwnerFixture) LatestCommitted(_ context.Context, key workloadfence.Key, sequence int64) (*workloadfence.Command, error) {

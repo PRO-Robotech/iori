@@ -62,7 +62,7 @@ func (o *Owner) ObserveRetirement(ctx context.Context, request WorkRequest) (Ret
 	if err != nil {
 		return RetirementObservation{}, err
 	}
-	if !command.Patch.Workload.Retire || (request.Retirement != nil && command.Pair.Revision < request.Retirement.RemovedAtRevision) {
+	if !command.Patch.Workload.Retire {
 		return RetirementObservation{}, ErrStale
 	}
 	expected, err := o.observeObject(ctx)

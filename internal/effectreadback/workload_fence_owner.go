@@ -26,6 +26,7 @@ type WorkloadRetirementReadConfig struct {
 	Readers      []WorkloadPlanPeer
 	ControllerID string
 	ComponentID  string
+	Runtime      *WorkloadRetirementRuntimeClient
 }
 
 // NewWorkloadFenceOwnerWithRetirements optionally serves retirement evidence
@@ -50,7 +51,8 @@ func NewWorkloadFenceOwnerWithRetirements(readers []WorkloadPlanPeer, owner *wor
 	handler := workloadFenceOwner{owner: owner, pinned: scope, fencePeers: fencePeers}
 	peers := fencePeers
 	if retirement != nil {
-		if len(retirement.Readers) == 0 || !componentIDPattern.MatchString(retirement.ComponentID) ||
+		if len(retirement.Readers) == 0 || retirement.Runtime == nil || retirement.Runtime.owner == nil ||
+			!componentIDPattern.MatchString(retirement.ComponentID) ||
 			!referencePattern.MatchString(retirement.ControllerID) {
 			return nil, errOwnerConfig
 		}
@@ -68,6 +70,7 @@ func NewWorkloadFenceOwnerWithRetirements(readers []WorkloadPlanPeer, owner *wor
 		handler.retirementPeers = retirementPeers
 		handler.controllerID = retirement.ControllerID
 		handler.componentID = retirement.ComponentID
+		handler.runtime = retirement.Runtime
 	}
 	return workloadAuthorityHandler(workloadReadbackPath, timeout, peers, handler.read), nil
 }
@@ -91,6 +94,7 @@ type workloadFenceOwner struct {
 	fencePeers                map[string]*workloadAccess
 	retirementPeers           map[string]*workloadAccess
 	controllerID, componentID string
+	runtime                   *WorkloadRetirementRuntimeClient
 }
 
 func (o workloadFenceOwner) read(ctx context.Context, w http.ResponseWriter, access *workloadAccess, body []byte) {
@@ -187,7 +191,7 @@ func (o workloadFenceOwner) read(ctx context.Context, w http.ResponseWriter, acc
 			var known bool
 			value, known = results[selector]
 			if !known {
-				value = o.observeRetirement(ctx, pair, pinnedTarget, selector)
+				value = o.observeRetirement(ctx, scope, pair, pinnedTarget, selector)
 				results[selector] = value
 			}
 		}
@@ -219,8 +223,12 @@ func (o workloadFenceOwner) observeFence(ctx context.Context, pair workloadfence
 		ReadAt: timestamp{observation.ReadAt}, Data: data}
 }
 
-func (o workloadFenceOwner) observeRetirement(ctx context.Context, pair workloadfence.Pair,
+func (o workloadFenceOwner) observeRetirement(ctx context.Context, scope wireScope, pair workloadfence.Pair,
 	target store.FenceTarget, selector retiredWorkloadSelector) *wireValue {
+	first, err := o.owner.Current(ctx)
+	if err != nil || first.Pair != pair || first.State != workloadfence.Open {
+		return nil
+	}
 	episode := store.WorkloadRetirement{ComponentID: selector.ComponentID, ComponentKind: selector.ComponentKind,
 		RemovedAtRevision: int64(selector.RemovedAtRevision)}
 	observation, err := o.owner.ObserveRetirement(ctx, workloadfence.WorkRequest{ControllerIdentity: o.controllerID,
@@ -230,6 +238,25 @@ func (o workloadFenceOwner) observeRetirement(ctx context.Context, pair workload
 	}
 	slots := []retiredWorkloadSlotData{{TargetID: target.TargetID, ClusterID: observation.Object.ClusterID,
 		NamespaceUID: observation.Object.NamespaceUID, DeploymentUID: observation.Object.UID, Disposition: "drained"}}
+	proof, err := o.runtime.confirm(ctx, retirementRuntimeRequest{Scope: scope, Target: target, Selector: selector,
+		Slot: retiredWorkloadSlotIdentity{TargetID: target.TargetID, ClusterID: observation.Object.ClusterID,
+			NamespaceUID: observation.Object.NamespaceUID, DeploymentUID: observation.Object.UID},
+		CommandID: observation.CommandID})
+	if err != nil {
+		return nil
+	}
+	last, err := o.owner.Current(ctx)
+	if err != nil || last != first || ctx.Err() != nil {
+		return nil
+	}
+	readAt := time.Now().UTC()
+	if readAt.Before(proof.ReadAt.Time) {
+		readAt = proof.ReadAt.Time
+	}
+	measuredAt := observation.MeasuredAt
+	if proof.MeasuredAt.Before(measuredAt) {
+		measuredAt = proof.MeasuredAt.Time
+	}
 	digest, err := workloadRetirementCoverageDigest(slots)
 	if err != nil {
 		return nil
@@ -241,6 +268,6 @@ func (o workloadFenceOwner) observeRetirement(ctx context.Context, pair workload
 	if err != nil {
 		return nil
 	}
-	return &wireValue{SnapshotID: selector.SnapshotID, MeasuredAt: timestamp{observation.MeasuredAt},
-		ReadAt: timestamp{observation.ReadAt}, Data: data}
+	return &wireValue{SnapshotID: selector.SnapshotID, MeasuredAt: timestamp{measuredAt},
+		ReadAt: timestamp{readAt}, Data: data}
 }

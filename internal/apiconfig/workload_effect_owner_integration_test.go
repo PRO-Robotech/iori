@@ -53,6 +53,9 @@ func TestOpenWorkloadEffectOwnerTLS(t *testing.T) {
 	target := effectTestCertificate(t, directory, caFile, caKey, "target", "spiffe://installed.test/controller/target", x509.ExtKeyUsageClientAuth, 5)
 	renderer := effectTestCertificate(t, directory, caFile, caKey, "render", "spiffe://installed.test/owner/render", x509.ExtKeyUsageClientAuth, 6)
 	retirement := effectTestCertificate(t, directory, caFile, caKey, "retirement", effectTestRetireURI, x509.ExtKeyUsageClientAuth, 7)
+	const runtimeURI = "spiffe://installed.test/owner/retirement-runtime"
+	runtimeOwner := effectTestCertificate(t, directory, caFile, caKey, "runtime-owner", runtimeURI, x509.ExtKeyUsageServerAuth, 8)
+	runtimeClient := effectTestCertificate(t, directory, caFile, caKey, "runtime-client", "spiffe://installed.test/client/retirement-runtime", x509.ExtKeyUsageClientAuth, 9)
 	roots, err := LoadRoots(caFile)
 	if err != nil {
 		t.Fatal(err)
@@ -74,6 +77,18 @@ func TestOpenWorkloadEffectOwnerTLS(t *testing.T) {
 	kubernetes.TLS = serverTLS
 	kubernetes.StartTLS()
 	t.Cleanup(kubernetes.Close)
+	runtimeTLS, err := runtimeOwner.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimeTLS.ClientAuth, runtimeTLS.ClientCAs = tls.RequireAndVerifyClientCert, roots
+	runtime := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("runtime authority called without a committed Kubernetes retirement")
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	runtime.TLS = runtimeTLS
+	runtime.StartTLS()
+	t.Cleanup(runtime.Close)
 
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -125,6 +140,22 @@ func TestOpenWorkloadEffectOwnerTLS(t *testing.T) {
 	kube := config["kubernetes"].(effectKubernetes)
 	kube.RetirementReadTokenFile = writeFile(t, directory, "retirement-token", []byte("fixture-inventory-token\n"), 0400)
 	config["kubernetes"] = kube
+	if _, _, cleanup, err := OpenWorkloadEffectOwner(t.Context(), profile("missing-runtime-owner.json")); err == nil ||
+		!strings.Contains(err.Error(), "independent runtime owner") || cleanup != nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		t.Fatalf("retirement reader without a separate runtime owner: %v", err)
+	}
+	config["retirementRuntimeOwner"] = ReadOwner{Origin: runtime.URL, PeerURI: runtimeURI, TLS: reader}
+	if _, _, cleanup, err := OpenWorkloadEffectOwner(t.Context(), profile("reused-runtime-client.json")); err == nil ||
+		!strings.Contains(err.Error(), "separate identity") || cleanup != nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		t.Fatalf("runtime owner with reused client certificate: %v", err)
+	}
+	config["retirementRuntimeOwner"] = ReadOwner{Origin: runtime.URL, PeerURI: runtimeURI, TLS: runtimeClient}
 	readServer, controlServer, release, err := OpenWorkloadEffectOwner(t.Context(), profile("effect-owner.json"))
 	if err != nil {
 		t.Fatal(err)
