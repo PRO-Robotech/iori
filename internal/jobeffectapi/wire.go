@@ -27,6 +27,7 @@ const (
 	pending       = "pending"
 	seal          = "seal"
 	start         = "start"
+	settle        = "settle"
 	measureClosed = "measure_closed"
 	attestClosed  = "attest_closed"
 	openGate      = "open"
@@ -45,6 +46,7 @@ type request struct {
 	componentID      string
 	runKey           string
 	definitionDigest string
+	open             bool
 	observedAt       time.Time
 	proofs           []fenceproof.Proof
 }
@@ -64,12 +66,15 @@ func decodeRequest(raw []byte) (request, error) {
 	switch r.action {
 	case closeGate, pending, measureClosed, readOpen:
 		valid = len(fields) == 3
-	case seal, start:
+	case seal, start, settle:
 		valid = fields.decode("componentId", &r.componentID) && namePattern.MatchString(r.componentID) &&
 			fields.decode("runKey", &r.runKey) && jwsv1.ValidID(r.runKey)
-		if r.action == seal {
+		switch r.action {
+		case seal:
 			valid = valid && len(fields) == 5
-		} else {
+		case settle:
+			valid = valid && len(fields) == 6 && fields.decode("open", &r.open)
+		case start:
 			valid = valid && len(fields) == 6 && r.pair.Revision > 0 &&
 				fields.decode("definitionDigest", &r.definitionDigest) && digestPattern.MatchString(r.definitionDigest)
 		}
@@ -240,6 +245,7 @@ type response struct {
 	Gate        *gateWire        `json:"gate,omitempty"`
 	Pending     *[]entryWire     `json:"pending,omitempty"`
 	Entry       *entryWire       `json:"entry,omitempty"`
+	Outcome     *outcomeWire     `json:"outcome,omitempty"`
 	Measurement *measurementWire `json:"measurement,omitempty"`
 	Proof       *proofWire       `json:"proof,omitempty"`
 }
@@ -263,6 +269,37 @@ type entryWire struct {
 	ComponentID string          `json:"componentId"`
 	RunKey      string          `json:"runKey"`
 	State       jobledger.State `json:"state"`
+}
+
+type outcomeWire struct {
+	ComponentID          string          `json:"componentId"`
+	RunKey               string          `json:"runKey"`
+	RunDefinitionDigest  string          `json:"runDefinitionDigest"`
+	ExecutionEvidenceRef string          `json:"executionEvidenceRef"`
+	SourceGeneration     decimal         `json:"sourceGeneration"`
+	SourceRevision       decimal         `json:"sourceRevision"`
+	State                jobledger.State `json:"state"`
+	ImageDigest          string          `json:"imageDigest"`
+	RuntimeImageDigest   string          `json:"runtimeImageDigest"`
+	CompletedAt          string          `json:"completedAt"`
+}
+
+func outcomeResult(gate jobledger.Gate, key jobledger.Key, record jobledger.OutcomeRecord) (*outcomeWire, error) {
+	ticket, outcome := record.Ticket, record.Outcome
+	if ticket.Key != key || ticket.Scope != gate.Scope || ticket.Pair.Generation < 1 ||
+		ticket.Pair.Generation > gate.Pair.Generation || ticket.Pair.Revision < 1 || ticket.Pair.Revision > gate.Pair.Revision ||
+		(outcome.State != jobledger.Succeeded && outcome.State != jobledger.Failed) ||
+		!digestPattern.MatchString(ticket.DefinitionDigest) || !digestPattern.MatchString(ticket.ImageDigest) ||
+		!digestPattern.MatchString(outcome.RuntimeImageDigest) || !jwsv1.ValidID(outcome.ExecutionEvidenceRef) ||
+		outcome.CompletedAt.Unix() <= 0 || outcome.CompletedAt.UTC().Year() > 9999 {
+		return nil, jobledger.ErrUnavailable
+	}
+	return &outcomeWire{
+		ComponentID: key.ComponentID, RunKey: key.RunKey, RunDefinitionDigest: ticket.DefinitionDigest,
+		ExecutionEvidenceRef: outcome.ExecutionEvidenceRef, SourceGeneration: decimal(ticket.Pair.Generation),
+		SourceRevision: decimal(ticket.Pair.Revision), State: outcome.State, ImageDigest: ticket.ImageDigest,
+		RuntimeImageDigest: outcome.RuntimeImageDigest, CompletedAt: outcome.CompletedAt.UTC().Format(timeLayout),
+	}, nil
 }
 
 func entryResult(scope jobledger.Scope, entry jobledger.Entry) (*entryWire, error) {

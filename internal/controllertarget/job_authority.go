@@ -5,6 +5,7 @@ package controllertarget
 
 import (
 	"context"
+	"errors"
 	"slices"
 
 	"google.golang.org/grpc/codes"
@@ -103,6 +104,9 @@ func (a *JobAuthority) Plan(ctx context.Context, gate jobledger.Gate, key jobled
 	current := query.Current
 	query.Current = proto.CloneOf(current)
 	approved, err := a.cfg.Plans.ReadJobPlan(ctx, query)
+	if errors.Is(err, jobledger.ErrDenied) && ctx.Err() == nil {
+		return jobledger.Plan{}, jobledger.ErrDenied
+	}
 	if err != nil || ctx.Err() != nil || approved == nil ||
 		approved.Gate != gate || approved.Key != key || approved.DefinitionDigest != definition {
 		return jobledger.Plan{}, jobledger.ErrUnavailable

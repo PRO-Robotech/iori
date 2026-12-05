@@ -531,7 +531,7 @@ func TestPostgresJobLedgerRejectsTrialLayout(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	migration := readPostgresJobMigration(t)
+	migration := readPostgresJobMigration(t, "20261205130000_job_ledger.sql")
 	var rejected *pgconn.PgError
 	if _, err := admin.Exec(ctx, migration, pgx.QueryExecModeSimpleProtocol); !errors.As(err, &rejected) || rejected.Code != "55000" {
 		t.Fatalf("earlier trial layout did not fail the migration preflight: %v", err)
@@ -726,11 +726,14 @@ func postgresJobLedgerFixture(t *testing.T) (*pgxpool.Config, *pgx.Conn) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = admin.Close(context.Background()) })
-	migration := readPostgresJobMigration(t)
+	migration := readPostgresJobMigration(t, "20261205130000_job_ledger.sql")
+	outcomes := readPostgresJobMigration(t, "20261205140000_job_outcomes.sql")
 	for _, query := range []string{
 		`SET ROLE iori_job_ledger_test_owner`,
 		migration,
 		migration,
+		outcomes,
+		outcomes,
 		`RESET ROLE`,
 		`GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_job_ledger_runtime`,
 	} {
@@ -741,9 +744,9 @@ func postgresJobLedgerFixture(t *testing.T) (*pgxpool.Config, *pgx.Conn) {
 	return parse("iori_job_ledger_test_login", database), admin
 }
 
-func readPostgresJobMigration(t *testing.T) string {
+func readPostgresJobMigration(t *testing.T, name string) string {
 	t.Helper()
-	migration, err := os.ReadFile("../../deploy/postgresql/20261205130000_job_ledger.sql")
+	migration, err := os.ReadFile("../../deploy/postgresql/" + name)
 	if err != nil {
 		t.Fatal(err)
 	}

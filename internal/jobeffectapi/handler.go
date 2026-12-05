@@ -44,6 +44,7 @@ type Owner interface {
 	Pending(context.Context, jobledger.Gate) ([]jobledger.Entry, error)
 	Seal(context.Context, jobledger.Gate, jobledger.Key) (jobledger.Entry, error)
 	Start(context.Context, jobledger.Gate, jobledger.Key, string) (jobledger.Entry, error)
+	Settle(context.Context, jobledger.Gate, jobledger.Key) (jobledger.OutcomeRecord, error)
 	MeasureClosed(context.Context, jobledger.Gate) (jobledger.ClosedFence, error)
 	AttestClosed(context.Context, jobledger.Gate, time.Time, *fenceproof.Signer) (fenceproof.Proof, error)
 	Open(context.Context, jobledger.Gate, jobledger.BarrierSubmission) (jobledger.Gate, error)
@@ -187,6 +188,8 @@ func fail(w http.ResponseWriter, err error) {
 		http.Error(w, "stale job effect state", http.StatusConflict)
 	case errors.Is(err, jobledger.ErrConflict):
 		http.Error(w, "job effect command conflict", http.StatusConflict)
+	case errors.Is(err, jobledger.ErrOutcomePending):
+		http.Error(w, "job outcome pending", http.StatusConflict)
 	default:
 		http.Error(w, "job effect unavailable", http.StatusServiceUnavailable)
 	}
@@ -195,7 +198,7 @@ func fail(w http.ResponseWriter, err error) {
 func (h *handler) dispatch(ctx context.Context, r request) (response, error) {
 	reply := response{Version: version, Action: r.action}
 	gate := jobledger.Gate{Scope: h.config.Scope, Pair: r.pair.domain(),
-		ControllerID: h.config.ControllerID, Open: r.action == start}
+		ControllerID: h.config.ControllerID, Open: r.action == start || (r.action == settle && r.open)}
 	key := jobledger.Key{InstallationID: gate.Scope.InstallationID, Address: gate.Scope.Address,
 		ComponentID: r.componentID, RunKey: r.runKey}
 	var err error
@@ -234,6 +237,12 @@ func (h *handler) dispatch(ctx context.Context, r request) (response, error) {
 				return response{}, jobledger.ErrUnavailable
 			}
 			reply.Entry, err = entryResult(gate.Scope, entry)
+		}
+	case settle:
+		var record jobledger.OutcomeRecord
+		record, err = h.owner.Settle(ctx, gate, key)
+		if err == nil {
+			reply.Outcome, err = outcomeResult(gate, key, record)
 		}
 	case measureClosed:
 		var measured jobledger.ClosedFence

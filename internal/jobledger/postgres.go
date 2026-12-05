@@ -44,6 +44,11 @@ const scopedRunPredicate = gateKeyPredicate + ` AND owner_id = $4 AND account_id
 const gateEpochPredicate = scopedRunPredicate + ` AND generation = $8 AND revision = $9 AND targets_digest = $10 AND controller_id = $11`
 const gateColumns = gateKeyColumns + `, owner_id, account_id, project_id, application_id,
 	generation, revision, targets_digest, controller_id, is_open`
+const pendingRunPredicate = `state IN ('reserved', 'created') AND NOT EXISTS (
+	SELECT FROM iori_job_ledger.outcomes AS outcome
+	WHERE (outcome.installation_id, outcome.environment_id, outcome.component_id, outcome.run_key) =
+	      (runs.installation_id, runs.environment_id, runs.component_id, runs.run_key)
+)`
 
 const maxPostgresPending = 1024
 
@@ -359,8 +364,8 @@ func (s *Postgres) Pending(ctx context.Context, scope Scope) ([]Entry, error) {
 		if _, err := readPostgresGate(ctx, tx, scope); err != nil {
 			return err
 		}
-		const query = `SELECT ` + entryColumns + ` FROM iori_job_ledger.runs WHERE ` + scopedRunPredicate + `
-			AND state IN ('reserved', 'created') ORDER BY component_id, run_key LIMIT $8`
+		const query = `SELECT ` + entryColumns + ` FROM iori_job_ledger.runs WHERE ` + scopedRunPredicate +
+			` AND ` + pendingRunPredicate + ` ORDER BY component_id, run_key LIMIT $8`
 		rows, err := tx.Query(ctx, query, append(postgresScopeArgs(scope), maxPostgresPending+1)...)
 		if err != nil {
 			return err

@@ -57,18 +57,23 @@ func OpenPostgres(ctx context.Context, config *pgxpool.Config, authority store.W
 // Shutdown closes the PostgreSQL session pool.
 func (s *Postgres) Shutdown() { s.pool.Close() }
 
-// Hash of the guard_gate function body installed by the component schema.
-// A trigger with the old body cannot enforce an opening deadline.
-const postgresGateGuardSHA256 = "90c7eb47c5b7af386236bb32650c62a6679c797f31bf88bd018883a3d6045735"
+// The installed triggers preserve the exact ticket, require durable terminal
+// evidence, and protect the opening checkpoint and deadline.
+const (
+	postgresGateGuardSHA256    = "2ab48514d226ef7e6066db267155c9112d11fdad008f99872cd9ebf09e8b6b7d"
+	postgresRunGuardSHA256     = "e4079f7bd72fdc56ca448337a76a1e5b7898c7ab84ebb9d066ba32b23bd6f852"
+	postgresOutcomeGuardSHA256 = "39afab5b45c72037bacdb837566f089ff897510eaf0ddb02afabfa3bdfefa862"
+)
 
 func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
 	const query = `WITH relations AS (
 		SELECT c.oid, c.relname, c.relowner,
 			CASE c.relname WHEN 'gates' THEN ARRAY['generation','revision','targets_digest','controller_id','is_open',
 				'fence_ready_at','barrier_expires_at','barrier_digest']
-			ELSE ARRAY['state','object_uid','fence_claimed'] END AS writable
+			WHEN 'runs' THEN ARRAY['state','object_uid','fence_claimed']
+			ELSE ARRAY[]::text[] END AS writable
 		FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-		WHERE n.nspname = 'iori_job_ledger' AND c.relname IN ('gates', 'runs')
+		WHERE n.nspname = 'iori_job_ledger' AND c.relname IN ('gates', 'runs', 'outcomes')
 		AND c.relkind = 'r' AND c.relpersistence = 'p' AND NOT c.relrowsecurity
 	), expected_gate_columns(name, datatype, collation_id) AS (VALUES
 		('fence_ready_at', 'timestamptz'::regtype, 0::oid),
@@ -77,7 +82,8 @@ func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
 	), expected_keys(relation, key_type, columns) AS (VALUES
 		('gates', 'p'::"char", ARRAY['installation_id','environment_id','target_id']),
 		('runs', 'p', ARRAY['installation_id','environment_id','component_id','run_key']),
-		('runs', 'u', ARRAY['cluster_id','namespace_uid','object_name'])
+		('runs', 'u', ARRAY['cluster_id','namespace_uid','object_name']),
+		('outcomes', 'p', ARRAY['installation_id','environment_id','component_id','run_key'])
 	), actual_keys AS (
 		SELECT r.relname::text, c.contype, ARRAY(
 			SELECT a.attname::text FROM pg_catalog.unnest(c.conkey) WITH ORDINALITY AS k(attnum, position)
@@ -96,7 +102,7 @@ func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
 		AND pg_catalog.current_setting('session_replication_role') = 'origin'
 		AND pg_catalog.current_setting('fsync') = 'on' AND pg_catalog.current_setting('full_page_writes') = 'on'
 		AND pg_catalog.current_setting('synchronous_commit') IN ('on', 'remote_apply')
-		AND (SELECT count(*) = 2 FROM relations)
+		AND (SELECT count(*) = 3 FROM relations)
 		AND NOT EXISTS (
 			SELECT FROM relations AS r
 			WHERE NOT pg_catalog.has_table_privilege(session_user, r.oid, 'SELECT')
@@ -109,10 +115,13 @@ func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
 			)
 			OR NOT EXISTS (
 				SELECT FROM pg_catalog.pg_trigger AS t JOIN pg_catalog.pg_proc AS p ON p.oid = t.tgfoid
-				WHERE t.tgrelid = r.oid AND t.tgenabled = 'A' AND t.tgtype = 23 AND t.tgqual IS NULL
+				WHERE t.tgrelid = r.oid AND t.tgenabled = 'A'
+				AND t.tgtype = CASE r.relname WHEN 'outcomes' THEN 31 ELSE 23 END AND t.tgqual IS NULL
 				AND t.tgnargs = 0 AND t.tgattr = ''::int2vector AND NOT t.tgisinternal
-				AND p.pronamespace = schema.oid AND p.proname = CASE r.relname WHEN 'gates' THEN 'guard_gate' ELSE 'guard_run' END
-				AND (r.relname <> 'gates' OR pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p.prosrc, 'UTF8')), 'hex') = $1)
+				AND p.pronamespace = schema.oid AND p.proname =
+					CASE r.relname WHEN 'gates' THEN 'guard_gate' WHEN 'runs' THEN 'guard_run' ELSE 'guard_outcome' END
+				AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p.prosrc, 'UTF8')), 'hex') =
+					CASE r.relname WHEN 'gates' THEN $1 WHEN 'runs' THEN $2 ELSE $3 END
 			)
 		)
 		AND NOT EXISTS (
@@ -129,6 +138,19 @@ func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
 		)
 		AND NOT EXISTS (
 			SELECT relation, key_type, columns FROM expected_keys EXCEPT SELECT * FROM actual_keys
+		)
+		AND EXISTS (
+			SELECT FROM relations AS r JOIN pg_catalog.pg_constraint AS c ON c.conrelid = r.oid
+			WHERE r.relname = 'outcomes' AND c.contype = 'f' AND c.convalidated AND c.conenforced AND NOT c.condeferrable
+			AND pg_catalog.pg_get_constraintdef(c.oid) = 'FOREIGN KEY (installation_id, environment_id, component_id, run_key) ' ||
+				'REFERENCES iori_job_ledger.runs(installation_id, environment_id, component_id, run_key)'
+		)
+		AND (
+			SELECT count(*) = 8 FROM relations AS r JOIN pg_catalog.pg_constraint AS c ON c.conrelid = r.oid
+			WHERE r.relname = 'outcomes' AND c.contype = 'c' AND c.convalidated AND c.conenforced
+			AND c.conname IN ('outcomes_job_uid_check', 'outcomes_state_check', 'outcomes_runtime_image_digest_check',
+				'outcomes_execution_evidence_ref_check', 'outcomes_outcome_ref_check', 'outcomes_completed_at_check',
+				'outcomes_completed_at_submicrosecond_check', 'outcomes_bindings_check')
 		)
 		AND EXISTS (
 			SELECT FROM relations AS r JOIN pg_catalog.pg_index AS i ON i.indrelid = r.oid
@@ -159,7 +181,7 @@ func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
 	FROM pg_catalog.pg_roles AS login CROSS JOIN pg_catalog.pg_roles AS runtime CROSS JOIN pg_catalog.pg_namespace AS schema
 	WHERE login.rolname = session_user AND runtime.rolname = 'iori_job_ledger_runtime' AND schema.nspname = 'iori_job_ledger'`
 	var allowed bool
-	if err := conn.QueryRow(ctx, query, postgresGateGuardSHA256).Scan(&allowed); err != nil {
+	if err := conn.QueryRow(ctx, query, postgresGateGuardSHA256, postgresRunGuardSHA256, postgresOutcomeGuardSHA256).Scan(&allowed); err != nil {
 		return fmt.Errorf("%w: check Job ledger PostgreSQL admission: %w", ErrUnavailable, err)
 	}
 	if !allowed {

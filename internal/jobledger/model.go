@@ -106,9 +106,11 @@ type Physical struct {
 type State string
 
 const (
-	Reserved State = "reserved"
-	Created  State = "created"
-	Fenced   State = "fenced"
+	Reserved  State = "reserved"
+	Created   State = "created"
+	Fenced    State = "fenced"
+	Succeeded State = "succeeded"
+	Failed    State = "failed"
 )
 
 type Entry struct {

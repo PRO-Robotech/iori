@@ -83,7 +83,7 @@ func (s *Postgres) ReadClosedFence(ctx context.Context, gate Gate) (ClosedFence,
 			return ErrStale
 		}
 		const pendingQuery = `SELECT EXISTS (
-			SELECT FROM iori_job_ledger.runs WHERE ` + scopedRunPredicate + ` AND state IN ('reserved', 'created'))`
+			SELECT FROM iori_job_ledger.runs WHERE ` + scopedRunPredicate + ` AND ` + pendingRunPredicate + `)`
 		var pending bool
 		if err := tx.QueryRow(ctx, pendingQuery, postgresScopeArgs(gate.Scope)...).Scan(&pending); err != nil {
 			return err

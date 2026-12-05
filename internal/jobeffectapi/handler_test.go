@@ -62,6 +62,9 @@ func TestOwnerControlRoutesExactScopeAndProjectsResults(t *testing.T) {
 		{"pending", "", `"pending":[{"componentId":"once","runKey":"run_42","state":"reserved"}]`},
 		{"seal", keyFields, `"entry":{"componentId":"once","runKey":"run_42","state":"fenced"}`},
 		{"start", keyFields + `,"definitionDigest":"` + testDigest + `"`, `"entry":{"componentId":"once","runKey":"run_42","state":"created"}`},
+		{"settle", keyFields + `,"open":true`, `"outcome":{"componentId":"once","runKey":"run_42","runDefinitionDigest":"` +
+			testDigest + `","executionEvidenceRef":"job-result","sourceGeneration":"7","sourceRevision":"11","state":"succeeded","imageDigest":"` +
+			testDigest + `","runtimeImageDigest":"` + testDigest + `","completedAt":` + testTimeJSON + `}`},
 		{"measure_closed", "", `"measurement":{"readyAt":"2026-12-05T07:08:09.029000000Z","measuredAt":"2026-12-05T07:08:09.030000000Z","evidenceRef":"` + testEvidence + `"}`},
 		{"attest_closed", `,"observedAt":` + testTimeJSON, `"proof":` + proof},
 		{"open", `,"observedAt":` + testTimeJSON + `,"proofs":[` + proof + `]`, `"gate":{"pair":` + pairJSON() + `,"open":true}`},
@@ -77,9 +80,9 @@ func TestOwnerControlRoutesExactScopeAndProjectsResults(t *testing.T) {
 				t.Fatal(got)
 			}
 			want := dispatched{action: tc.action, gate: jobledger.Gate{Scope: testScope, Pair: testPair,
-				ControllerID: cfg.ControllerID, Open: tc.action == "start"}}
+				ControllerID: cfg.ControllerID, Open: tc.action == "start" || tc.action == "settle"}}
 			switch tc.action {
-			case "seal", "start":
+			case "seal", "start", "settle":
 				want.key = testKey
 				if tc.action == "start" {
 					want.definition = testDigest
@@ -165,6 +168,8 @@ func TestOwnerControlRejectsMalformedOrUnboundRequests(t *testing.T) {
 		{"start render", peer, packet("start", `,"componentId":"once","runKey":"run_42","definitionDigest":"`+testDigest+`","podTemplate":{}`), nil, bad},
 		{"start placement", peer, packet("start", `,"componentId":"once","runKey":"run_42","definitionDigest":"`+testDigest+`","namespace":"ignored"`), nil, bad},
 		{"start needs definition", peer, packet("start", `,"componentId":"once","runKey":"run_42"`), nil, bad},
+		{"settle requires gate state", peer, packet("settle", `,"componentId":"once","runKey":"run_42"`), nil, bad},
+		{"settle denies outcome input", peer, packet("settle", `,"componentId":"once","runKey":"run_42","open":false,"outcome":{}`), nil, bad},
 		{"seal requires valid run key", peer, packet("seal", `,"componentId":"once","runKey":"bad/key"`), nil, bad},
 		{"seal rejects definition", peer, packet("seal", `,"componentId":"once","runKey":"run_42","definitionDigest":"`+testDigest+`"`), nil, bad},
 		{"short timestamp", peer, packet("attest_closed", `,"observedAt":"2026-12-05T07:08:09.030Z"`), nil, bad},
@@ -288,6 +293,7 @@ func TestOwnerControlMapsFailuresAndRejectsForeignOwnerOutput(t *testing.T) {
 		{jobledger.ErrDenied, http.StatusForbidden},
 		{jobledger.ErrStale, http.StatusConflict},
 		{jobledger.ErrConflict, http.StatusConflict},
+		{jobledger.ErrOutcomePending, http.StatusConflict},
 		{jobledger.ErrUnavailable, http.StatusServiceUnavailable},
 		{jobledger.ErrSlotEmpty, http.StatusServiceUnavailable},
 		{context.DeadlineExceeded, http.StatusServiceUnavailable},
@@ -491,6 +497,15 @@ func (f *fakeOwner) Seal(_ context.Context, gate jobledger.Gate, key jobledger.K
 
 func (f *fakeOwner) Start(_ context.Context, gate jobledger.Gate, key jobledger.Key, definition string) (jobledger.Entry, error) {
 	return f.entry(jobledger.Created), f.received(dispatched{action: "start", gate: gate, key: key, definition: definition})
+}
+
+func (f *fakeOwner) Settle(_ context.Context, gate jobledger.Gate, key jobledger.Key) (jobledger.OutcomeRecord, error) {
+	ticket := f.entry(jobledger.Created).Ticket
+	ticket.Pair, ticket.ImageDigest = testPair, testDigest
+	return jobledger.OutcomeRecord{Ticket: ticket, JobUID: "private-job-uid", Outcome: jobledger.TerminalOutcome{
+		State: jobledger.Succeeded, CompletedAt: testTime, ExecutionEvidenceRef: "job-result",
+		OutcomeRef: "private-outcome-reference", RuntimeImageDigest: testDigest,
+	}}, f.received(dispatched{action: "settle", gate: gate, key: key})
 }
 
 func (f *fakeOwner) MeasureClosed(_ context.Context, gate jobledger.Gate) (jobledger.ClosedFence, error) {

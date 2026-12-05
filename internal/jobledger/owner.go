@@ -21,6 +21,7 @@ type Owner struct {
 	journal   Journal
 	backend   Backend
 	authority Authority
+	terminal  *terminalVerifier
 }
 
 func NewOwner(scope Scope, journal Journal, backend Backend, authority Authority) (*Owner, error) {
