@@ -7,8 +7,11 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
@@ -20,16 +23,17 @@ import (
 const retiredRouteOwnerName = "retired route owner"
 
 type retiredRouteOwnerConfiguration struct {
-	Version        int                     `json:"version"`
-	InstallationID string                  `json:"installationId"`
-	TargetID       string                  `json:"targetId"`
-	Timeout        Duration                `json:"timeout"`
-	Listener       ControllerListener      `json:"listener"`
-	ReaderPeerURI  string                  `json:"readerPeerUri"`
-	Controller     *retiredRouteController `json:"controller,omitempty"`
-	Slot           retiredRouteSlot        `json:"slot"`
-	Database       Database                `json:"database"`
-	WAL            WALConfig               `json:"wal"`
+	Version         int                     `json:"version"`
+	InstallationID  string                  `json:"installationId"`
+	TargetID        string                  `json:"targetId"`
+	Timeout         Duration                `json:"timeout"`
+	Listener        ControllerListener      `json:"listener"`
+	ReaderPeerURI   string                  `json:"readerPeerUri"`
+	Controller      *retiredRouteController `json:"controller,omitempty"`
+	Slot            retiredRouteSlot        `json:"slot"`
+	Database        Database                `json:"database"`
+	CaptureDatabase *Database               `json:"captureDatabase,omitempty"`
+	WAL             WALConfig               `json:"wal"`
 }
 
 type retiredRouteController struct {
@@ -47,7 +51,7 @@ type retiredRouteSlot struct {
 }
 
 // OpenRetiredRouteOwner prepares the private mTLS listener for an exact route
-// binding. The database profile must target the route's managed edge ledger.
+// binding. Collection requires a separate database profile for the same ledger.
 func OpenRetiredRouteOwner(ctx context.Context, path string, kubernetes bool) (*http.Server, func(), error) {
 	raw, err := readMaterial(path, maxConfigSize, false)
 	if err != nil {
@@ -66,6 +70,12 @@ func OpenRetiredRouteOwner(ctx context.Context, path string, kubernetes bool) (*
 	}
 	if kubernetes && !kubernetesPodPort(cfg.Listener.Address, "8443") {
 		return nil, nil, errors.New("Kubernetes retired route owner must listen on all Pod addresses on port 8443")
+	}
+	if (cfg.Controller != nil) != (cfg.CaptureDatabase != nil) {
+		return nil, nil, errors.New("retired route owner requires controller and captureDatabase together")
+	}
+	if cfg.CaptureDatabase != nil && cfg.CaptureDatabase.DSNFile == cfg.Database.DSNFile {
+		return nil, nil, errors.New("retired route owner requires separate database and captureDatabase DSN files")
 	}
 	server, err := cfg.openListener()
 	if err != nil {
@@ -89,11 +99,18 @@ func OpenRetiredRouteOwner(ctx context.Context, path string, kubernetes bool) (*
 	}
 	database, err := cfg.Database.Load()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("load retired route owner database: %w", err)
+	}
+	var captureDatabase *pgxpool.Config
+	if cfg.CaptureDatabase != nil {
+		captureDatabase, err = cfg.CaptureDatabase.Load()
+		if err != nil {
+			return nil, nil, fmt.Errorf("load retired route owner captureDatabase: %w", err)
+		}
 	}
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	ledger, err := routeledger.Open(startup, database, wal)
+	ledger, err := routeledger.OpenRetired(startup, database, captureDatabase, wal, scope, owner.ControllerID)
 	if err != nil {
 		return nil, nil, err
 	}

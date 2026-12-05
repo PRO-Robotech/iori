@@ -5,6 +5,7 @@ package routeledger
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -632,6 +633,12 @@ func routeLedgerTestConfig(t *testing.T) (*pgxpool.Pool, *pgxpool.Config) {
 			IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'iori_route_runtime') THEN
 				CREATE ROLE iori_route_runtime NOLOGIN;
 			END IF;
+			IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'iori_route_snapshot_reader') THEN
+				CREATE ROLE iori_route_snapshot_reader NOLOGIN;
+			END IF;
+			IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'iori_route_snapshot_collector') THEN
+				CREATE ROLE iori_route_snapshot_collector NOLOGIN;
+			END IF;
 		END
 	$group$`)
 	cleanup := func(query string) {
@@ -654,8 +661,36 @@ func routeLedgerTestConfig(t *testing.T) (*pgxpool.Pool, *pgxpool.Config) {
 		t.Fatal(err)
 	}
 	routeLedgerTestExec(t, owner, string(migration), pgx.QueryExecModeSimpleProtocol)
-	routeLedgerTestExec(t, owner, "GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_route_runtime")
+	routeLedgerTestExec(t, owner, `GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system()
+		TO iori_route_runtime, iori_route_snapshot_reader, iori_route_snapshot_collector`)
 	return owner, parse(login, database)
+}
+
+func routeLedgerSnapshotLoginForTest(t *testing.T, admin *pgxpool.Pool, edge *pgxpool.Config, suffix string, scope Scope, controllerID *string) *pgxpool.Config {
+	t.Helper()
+	group := "iori_route_snapshot_reader"
+	if controllerID != nil {
+		group = "iori_route_snapshot_collector"
+	}
+	login := "iori_route_go_" + suffix
+	quoted := pgx.Identifier{login}.Sanitize()
+	routeLedgerTestExec(t, admin, "CREATE ROLE "+quoted+" LOGIN IN ROLE "+group)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := admin.Exec(ctx, "DROP ROLE "+quoted); err != nil {
+			t.Errorf("drop snapshot fixture login %s: %v", login, err)
+		}
+	})
+	body, err := json.Marshal(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routeLedgerTestExec(t, admin, `INSERT INTO iori_route.snapshot_access (login_oid, scope, controller_id)
+		VALUES ($1::text::regrole::oid, $2::jsonb, $3)`, login, body, controllerID)
+	config := edge.Copy()
+	config.ConnConfig.User = login
+	return config
 }
 
 func routeLedgerTestExec(t *testing.T, pool *pgxpool.Pool, query string, args ...any) {

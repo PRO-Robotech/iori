@@ -91,3 +91,35 @@ func TestRetiredRouteOwnerRejectsOverlappingClientIdentity(t *testing.T) {
 		t.Fatalf("expected rejection of overlapping peer identities, got %v", err)
 	}
 }
+
+func TestRetiredRouteOwnerRejectsInvalidDatabaseModes(t *testing.T) {
+	const profile = `{
+		"version":1,"installationId":"test","targetId":"route-slot-a","timeout":"2s",
+		"readerPeerUri":"spiffe://installed.test/iori/retired-route",
+		"slot":{"accountId":"account-a","projectId":"project-a","applicationId":"iap-00000000000000001",
+		"environmentId":"ien-00000000000000001","routeId":"route-a","routeVersion":"v1"},
+		"database":{"dsnFile":"/material/postgres-dsn","caFile":"/material/postgres-ca.crt"}`
+	const controller = `,"controller":{"id":"controller-a","peerUri":"spiffe://installed.test/controller/retired-route"}`
+	for _, tc := range []struct {
+		name   string
+		fields string
+		want   string
+	}{
+		{"controller requires capture database", controller, "retired route owner requires controller and captureDatabase together"},
+		{"reader only rejects capture database", `,"captureDatabase":{"dsnFile":"/material/capture-postgres-dsn","caFile":"/material/postgres-ca.crt"}`,
+			"retired route owner requires controller and captureDatabase together"},
+		{"capture database requires separate DSN", controller + `,"captureDatabase":{"dsnFile":"/material/postgres-dsn","caFile":"/material/postgres-ca.crt"}`,
+			"retired route owner requires separate database and captureDatabase DSN files"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeFile(t, protectedFixtureDir(t), "retired-route-owner.json", []byte(profile+tc.fields+`}`), 0600)
+			server, closeLedger, err := OpenRetiredRouteOwner(t.Context(), path, false)
+			if closeLedger != nil {
+				defer closeLedger()
+			}
+			if err == nil || err.Error() != tc.want || server != nil || closeLedger != nil {
+				t.Fatalf("expected startup rejection %q, got %v", tc.want, err)
+			}
+		})
+	}
+}

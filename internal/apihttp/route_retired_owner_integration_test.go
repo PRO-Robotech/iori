@@ -6,10 +6,12 @@ package apihttp_test
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,11 +41,22 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	ctx := t.Context()
 	const database, ledgerDB = "iori_d6_native_retirement", "iori_d6_native_route_ledger"
 	const apiRole, plannerRole, ledgerRole = "iori_d6_native_api", "iori_d6_native_planner", "iori_d6_native_route"
+	const readerRole, collectorRole = "iori_d6_native_reader", "iori_d6_native_collector"
+	const foreignReaderRole, foreignCollectorRole = "iori_d6_native_foreign_reader", "iori_d6_native_foreign_collector"
+	roles := []struct{ name, group string }{
+		{apiRole, "iori_runtime"}, {plannerRole, "iori_placement_runtime"}, {ledgerRole, "iori_route_runtime"},
+		{readerRole, "iori_route_snapshot_reader"}, {collectorRole, "iori_route_snapshot_collector"},
+		{foreignReaderRole, "iori_route_snapshot_reader"}, {foreignCollectorRole, "iori_route_snapshot_collector"},
+	}
 	cluster := testPool(t, socket, "iori_dl01_admin")
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if _, err := cluster.Exec(cleanup, "DROP ROLE IF EXISTS "+apiRole+", "+plannerRole+", "+ledgerRole); err != nil {
+		names := make([]string, 0, len(roles))
+		for _, role := range roles {
+			names = append(names, pgx.Identifier{role.name}.Sanitize())
+		}
+		if _, err := cluster.Exec(cleanup, "DROP ROLE IF EXISTS "+strings.Join(names, ", ")); err != nil {
 			t.Errorf("drop retirement fixture roles: %v", err)
 		}
 	})
@@ -66,10 +79,16 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'iori_route_runtime') THEN
 			CREATE ROLE iori_route_runtime NOLOGIN;
 		END IF;
+		IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'iori_route_snapshot_reader') THEN
+			CREATE ROLE iori_route_snapshot_reader NOLOGIN;
+		END IF;
+		IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'iori_route_snapshot_collector') THEN
+			CREATE ROLE iori_route_snapshot_collector NOLOGIN;
+		END IF;
 	END $$`)
-	mustExec(t, cluster, "CREATE ROLE "+apiRole+" LOGIN IN ROLE iori_runtime")
-	mustExec(t, cluster, "CREATE ROLE "+plannerRole+" LOGIN IN ROLE iori_placement_runtime")
-	mustExec(t, cluster, "CREATE ROLE "+ledgerRole+" LOGIN IN ROLE iori_route_runtime")
+	for _, role := range roles {
+		mustExec(t, cluster, "CREATE ROLE "+pgx.Identifier{role.name}.Sanitize()+" LOGIN IN ROLE "+pgx.Identifier{role.group}.Sanitize())
+	}
 	placementSQL, err := os.ReadFile("../../deploy/postgresql/20261205160000_placement_bindings.sql")
 	if err != nil {
 		t.Fatal(err)
@@ -81,7 +100,8 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	mustExec(t, admin, string(placementSQL), pgx.QueryExecModeSimpleProtocol)
 	mustExec(t, ledgerAdmin, string(ledgerSQL), pgx.QueryExecModeSimpleProtocol)
 	mustExec(t, admin, "GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_placement_runtime")
-	mustExec(t, ledgerAdmin, "GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_route_runtime")
+	mustExec(t, ledgerAdmin, `GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system()
+		TO iori_route_runtime, iori_route_snapshot_reader, iori_route_snapshot_collector`)
 	mustExec(t, admin, `INSERT INTO iori.applications (account_id, project_id, application_id, name, confirmed)
 		VALUES ($1,$2,$3,'native-retirement',true)`, fixtureAccount, fixtureProject, fixtureApplication)
 	mustExec(t, admin, `INSERT INTO iori.environments (account_id, project_id, application_id, environment_id, name, confirmed)
@@ -89,11 +109,6 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 
 	auth := &assignmentAuthorities{testAuthorities: new(testAuthorities)}
 	ledgerConfig := testPoolInDB(t, socket, ledgerRole, ledgerDB).Config()
-	readerLedger, err := routeledger.Open(ctx, ledgerConfig, auth)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(readerLedger.Close)
 	seals, err := placementseal.Open(ctx, testPoolInDB(t, socket, plannerRole, database).Config(), auth)
 	if err != nil {
 		t.Fatal(err)
@@ -113,6 +128,24 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	address := store.Address{AccountID: fixtureAccount, ProjectID: fixtureProject, ApplicationID: fixtureApplication, EnvironmentID: fixtureEnvironment}
 	scope := routeledger.Scope{InstallationID: fenceAudience, TargetID: routeA.TargetID, Address: address,
 		RouteID: fixtureRouteA, RouteVersion: routeVersion}
+	openObserver := func(binding routeledger.Scope, readerLogin, collectorLogin string) *routeledger.RetiredStore {
+		t.Helper()
+		body, err := json.Marshal(binding)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustExec(t, ledgerAdmin, `INSERT INTO iori_route.snapshot_access (login_oid, scope, controller_id)
+			VALUES ($1::text::regrole::oid, $3::jsonb, NULL), ($2::text::regrole::oid, $3::jsonb, $4)`,
+			readerLogin, collectorLogin, body, controllerA)
+		observer, err := routeledger.OpenRetired(ctx, testPoolInDB(t, socket, readerLogin, ledgerDB).Config(),
+			testPoolInDB(t, socket, collectorLogin, ledgerDB).Config(), auth, binding, controllerA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(observer.Close)
+		return observer
+	}
+	observer := openObserver(scope, readerRole, collectorRole)
 	profile := effectreadback.FixedPlacementProfile{
 		Address: effectreadback.FixedPlacementAddress(address),
 		Readers: []string{reader}, Controllers: []string{controllerA}, Targets: targets, WorkloadTargetID: workload.TargetID,
@@ -144,7 +177,7 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	}
 	routeOwner, err := effectreadback.NewRetiredRouteOwner(effectreadback.RetiredRouteOwnerConfig{
 		Scope: scope, ReaderURI: reader, Timeout: time.Second,
-	}, readerLedger)
+	}, observer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,13 +252,13 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		}
 		return state
 	}
-	capture := func(binding routeledger.Scope, revision int64, snapshotID string, after time.Time) routeledger.RetiredSnapshot {
+	capture := func(source *routeledger.RetiredStore, binding routeledger.Scope, revision int64, snapshotID string, after time.Time) routeledger.RetiredSnapshot {
 		t.Helper()
 		if !after.IsZero() {
 			mustExec(t, ledgerAdmin, "SELECT pg_catalog.pg_sleep_until($1)", after.Truncate(time.Millisecond).Add(time.Millisecond))
 		}
 		query := routeledger.RetiredQuery{Scope: binding, Generation: 1, Revision: revision, RemovedAtRevision: 2, TargetsDigest: digest}
-		snapshot, err := ledger.CaptureRetired(ctx, query, snapshotID, controllerA)
+		snapshot, err := source.CaptureRetired(ctx, query, snapshotID, controllerA)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -292,7 +325,7 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	if _, err := ledger.Withdraw(ctx, scope, state.Fence, 2, state.EdgeVersion, "native-route-withdraw"); err != nil {
 		t.Fatal(err)
 	}
-	pending := capture(scope, 2, "native-retired-in-flight", time.Time{})
+	pending := capture(observer, scope, 2, "native-retired-in-flight", time.Time{})
 	if len(pending.Destinations) != 1 || pending.Destinations[0] != (routeledger.Destination{Backend: backend, InFlight: 1}) {
 		t.Fatalf("withdrawal snapshot lost the live request: %+v", pending)
 	}
@@ -302,7 +335,7 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	if err := ledger.Finish(ctx, scope, held); err != nil {
 		t.Fatal(err)
 	}
-	historical := capture(scope, 2, "native-retired-historical", pending.MeasuredAt)
+	historical := capture(observer, scope, 2, "native-retired-historical", pending.MeasuredAt)
 	if len(historical.Destinations) != 0 {
 		t.Fatalf("finished request stayed in the retirement snapshot: %+v", historical)
 	}
@@ -317,6 +350,7 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 
 	foreignScope := scope
 	foreignScope.Address.EnvironmentID = secondEnvironment
+	foreignObserver := openObserver(foreignScope, foreignReaderRole, foreignCollectorRole)
 	foreignTarget := proto.CloneOf(current)
 	foreignTarget.Target.Address.EnvironmentId = secondEnvironment
 	foreignWriter, err := routeledger.OpenWithDeclarations(ctx, ledgerConfig, auth, foreignRetirementFixture{foreignScope})
@@ -328,7 +362,12 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	if _, err := foreignWriter.Withdraw(ctx, foreignScope, foreignState.Fence, 2, foreignState.EdgeVersion, "native-foreign-withdraw"); err != nil {
 		t.Fatal(err)
 	}
-	foreign := capture(foreignScope, 3, "native-retired-foreign", historical.MeasuredAt)
+	foreign := capture(foreignObserver, foreignScope, 3, "native-retired-foreign", historical.MeasuredAt)
+	lookups := []routeledger.RetiredLookup{{Query: foreign.Query, SnapshotID: foreign.SnapshotID}}
+	if saved, err := foreignObserver.ReadRetired(ctx, lookups); err != nil || len(saved) != 1 || saved[0] == nil ||
+		saved[0].Query != foreign.Query || !saved[0].MeasuredAt.Equal(foreign.MeasuredAt) {
+		t.Fatalf("foreign owner could not read its own proof: %+v, %v", saved, err)
+	}
 	for _, rejected := range []routeledger.RetiredSnapshot{historical, foreign} {
 		denied, err := submit("native-status-reject-"+rejected.SnapshotID, rejected, 3, 3, 0)
 		checkBarrierFailure(t, err, codes.InvalidArgument, "EVIDENCE_INVALID")
@@ -338,7 +377,7 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		requireSettlement(0, 0, 0)
 	}
 
-	final := capture(scope, 3, "native-retired-current", foreign.MeasuredAt)
+	final := capture(observer, scope, 3, "native-retired-current", foreign.MeasuredAt)
 	requireReport("native-status-current-zero", final, 3, 3, 0, "accepted")
 	requireSettlement(3, 1, 3)
 	if remaining := getTarget(3).GetRouteRetirements(); len(remaining) != 0 {

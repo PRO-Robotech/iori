@@ -5,10 +5,14 @@ package routeledger
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 const maxRetiredLookups = 256
@@ -59,97 +63,89 @@ func (s RetiredSnapshot) valid() bool {
 // under the same lock as publication, assignment and traffic admission. An
 // exact retry returns the original measurement while the caller still owns
 // the same fence and retirement episode.
-func (s *Store) CaptureRetired(ctx context.Context, query RetiredQuery, snapshotID, controllerID string) (RetiredSnapshot, error) {
-	if !query.Valid() || !idPattern.MatchString(snapshotID) || !idPattern.MatchString(controllerID) {
+func (s *RetiredStore) CaptureRetired(ctx context.Context, query RetiredQuery, snapshotID, controllerID string) (RetiredSnapshot, error) {
+	if query.Scope != s.scope || !query.Valid() || !idPattern.MatchString(snapshotID) || !idPattern.MatchString(controllerID) {
 		return RetiredSnapshot{}, ErrInvalid
 	}
-	return transact(ctx, s, query.Scope, func(tx pgx.Tx, key routeKey) (RetiredSnapshot, error) {
-		state, err := lockRoute(ctx, tx, key)
-		if err != nil {
-			return RetiredSnapshot{}, err
-		}
-		if !state.Open || state.Fence != (Fence{Generation: query.Generation, Revision: query.Revision,
-			TargetsDigest: query.TargetsDigest, ControllerID: controllerID}) ||
-			state.removedAtRevision == nil || *state.removedAtRevision != query.RemovedAtRevision {
-			return RetiredSnapshot{}, ErrStale
-		}
-		const lookup = "SELECT snapshot FROM ONLY iori_route.retired_snapshots WHERE scope_key = $1 AND snapshot_id = $2"
-		var snapshot RetiredSnapshot
-		err = tx.QueryRow(ctx, lookup, key.id, snapshotID).Scan(&snapshot)
-		if err == nil {
-			if !snapshot.valid() || snapshot.SnapshotID != snapshotID {
-				return RetiredSnapshot{}, ErrUnavailable
+	if s.capture == nil || controllerID != s.controllerID {
+		return RetiredSnapshot{}, ErrStale
+	}
+	var snapshot RetiredSnapshot
+	err := store.WithWAL(ctx, s.capture, s.wal, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
+		const capture = `SELECT iori_route.capture_retired($1::text, $2::jsonb, $3::bigint, $4::bigint, $5::bigint, $6::text, $7::text, $8::text)`
+		var payload []byte
+		if err := tx.QueryRow(ctx, capture, s.key.id, s.key.scope, query.Generation, query.Revision, query.RemovedAtRevision,
+			query.TargetsDigest, snapshotID, controllerID).Scan(&payload); err != nil {
+			var databaseError *pgconn.PgError
+			if errors.As(err, &databaseError) && databaseError.Code == "23505" {
+				return false, ErrConflict
 			}
-			if snapshot.Query != query {
-				return RetiredSnapshot{}, ErrConflict
-			}
-			return snapshot, nil
+			return false, err
 		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return RetiredSnapshot{}, err
+		if payload == nil {
+			return false, ErrStale
 		}
-
-		destinations, err := readDestinations(ctx, tx, key, state.pool)
-		if err != nil {
-			return RetiredSnapshot{}, err
+		if json.Unmarshal(payload, &snapshot) != nil || !snapshot.valid() || snapshot.SnapshotID != snapshotID || snapshot.Query.Scope != s.scope {
+			return false, ErrUnavailable
 		}
-		snapshot = RetiredSnapshot{Query: query, SnapshotID: snapshotID, EdgeVersion: state.EdgeVersion, Destinations: destinations}
-		if err := tx.QueryRow(ctx, "SELECT pg_catalog.clock_timestamp()").Scan(&snapshot.MeasuredAt); err != nil {
-			return RetiredSnapshot{}, err
+		if snapshot.Query != query {
+			return false, ErrConflict
 		}
-		snapshot.MeasuredAt = snapshot.MeasuredAt.UTC()
-		if !snapshot.valid() {
-			return RetiredSnapshot{}, ErrUnavailable
-		}
-		const insert = "INSERT INTO iori_route.retired_snapshots (scope_key, snapshot_id, snapshot) VALUES ($1, $2, $3)"
-		_, err = tx.Exec(ctx, insert, key.id, snapshotID, snapshot)
-		return snapshot, err
+		return true, nil
 	})
+	switch err {
+	case nil:
+		return snapshot, nil
+	case ErrStale, ErrConflict:
+		return RetiredSnapshot{}, err
+	default:
+		return RetiredSnapshot{}, ErrUnavailable
+	}
 }
 
 // ReadRetired confirms one bounded batch of historical lookups against WAL.
 // Absent selectors and selectors referring to another episode return nil.
 // A malformed stored snapshot closes the entire batch.
-func (s *Store) ReadRetired(ctx context.Context, lookups []RetiredLookup) ([]*RetiredSnapshot, error) {
+func (s *RetiredStore) ReadRetired(ctx context.Context, lookups []RetiredLookup) ([]*RetiredSnapshot, error) {
 	if len(lookups) == 0 || len(lookups) > maxRetiredLookups {
 		return nil, ErrInvalid
 	}
-	scope := lookups[0].Query.Scope
 	ids := make([]string, len(lookups))
 	for i, lookup := range lookups {
-		if lookup.Query.Scope != scope || !lookup.Query.Valid() || !idPattern.MatchString(lookup.SnapshotID) {
+		if lookup.Query.Scope != s.scope || !lookup.Query.Valid() || !idPattern.MatchString(lookup.SnapshotID) {
 			return nil, ErrInvalid
 		}
 		ids[i] = lookup.SnapshotID
 	}
-	return transact(ctx, s, scope, func(tx pgx.Tx, key routeKey) ([]*RetiredSnapshot, error) {
-		const query = "SELECT snapshot_id, snapshot FROM ONLY iori_route.retired_snapshots WHERE scope_key = $1 AND snapshot_id = ANY($2)"
-		rows, err := tx.Query(ctx, query, key.id, ids)
+	stored := make(map[string]*RetiredSnapshot, len(lookups))
+	err := store.WithWAL(ctx, s.reader, s.wal, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+		const query = "SELECT snapshot_id, snapshot FROM iori_route.read_retired($1::text, $2::jsonb, $3::text[])"
+		rows, err := tx.Query(ctx, query, s.key.id, s.key.scope, ids)
 		if err != nil {
-			return nil, err
+			return false, err
 		}
 		defer rows.Close()
-		stored := make(map[string]*RetiredSnapshot, len(lookups))
 		for rows.Next() {
 			var id string
 			var snapshot RetiredSnapshot
 			if err := rows.Scan(&id, &snapshot); err != nil {
-				return nil, err
+				return false, err
 			}
-			if !snapshot.valid() || snapshot.SnapshotID != id || snapshot.Query.Scope != scope {
-				return nil, ErrUnavailable
+			if !snapshot.valid() || snapshot.SnapshotID != id || snapshot.Query.Scope != s.scope || stored[id] != nil {
+				return false, ErrUnavailable
 			}
 			stored[id] = &snapshot
 		}
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
-		results := make([]*RetiredSnapshot, len(lookups))
-		for i, lookup := range lookups {
-			if snapshot := stored[lookup.SnapshotID]; snapshot != nil && snapshot.Query == lookup.Query {
-				results[i] = snapshot
-			}
-		}
-		return results, nil
+		return true, rows.Err()
 	})
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	results := make([]*RetiredSnapshot, len(lookups))
+	for i, lookup := range lookups {
+		if snapshot := stored[lookup.SnapshotID]; snapshot != nil && snapshot.Query == lookup.Query {
+			results[i] = snapshot
+		}
+	}
+	return results, nil
 }

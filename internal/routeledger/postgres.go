@@ -40,6 +40,14 @@ func open(ctx context.Context, cfg *pgxpool.Config, wal store.WALAuthority, decl
 	if cfg == nil || wal == nil {
 		return nil, ErrUnavailable
 	}
+	pool, err := newRoutePool(ctx, cfg, checkAdmission)
+	if err != nil {
+		return nil, err
+	}
+	return &Store{pool: pool, wal: wal, declarations: declarations}, nil
+}
+
+func newRoutePool(ctx context.Context, cfg *pgxpool.Config, admit func(context.Context, *pgx.Conn) error) (*pgxpool.Pool, error) {
 	cfg = cfg.Copy()
 	if cfg.ConnConfig.RuntimeParams == nil {
 		cfg.ConnConfig.RuntimeParams = make(map[string]string)
@@ -62,7 +70,7 @@ func open(ctx context.Context, cfg *pgxpool.Config, wal store.WALAuthority, decl
 				return err
 			}
 		}
-		return checkAdmission(ctx, conn)
+		return admit(ctx, conn)
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -72,14 +80,15 @@ func open(ctx context.Context, cfg *pgxpool.Config, wal store.WALAuthority, decl
 		pool.Close()
 		return nil, ErrUnavailable
 	}
-	return &Store{pool: pool, wal: wal, declarations: declarations}, nil
+	return pool, nil
 }
 
 func (s *Store) Close() { s.pool.Close() }
 
+const routeDurableWriteHash = "2fa0f21b18e5b2d7a1b85ba7cb94d346a9f957dee189fef7c4d7b2c6727f8109"
+
 func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 	// Hash the trigger bodies as stored in pg_proc by the route SQL contract.
-	const durableGuard = "2fa0f21b18e5b2d7a1b85ba7cb94d346a9f957dee189fef7c4d7b2c6727f8109"
 	const completionGuard = "509480e4a47aa6ef683889165c9cb8b69345e4d21a562922ec7e9924593fe415"
 	const sql = `SELECT current_user = session_user AND login.rolcanlogin AND NOT runtime.rolcanlogin
 		AND pg_catalog.pg_has_role(session_user, runtime.oid, 'USAGE')
@@ -89,14 +98,20 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 			AND (role.rolsuper OR role.rolbypassrls OR role.rolcreaterole OR role.rolcreatedb OR role.rolreplication
 				OR role.rolname IN ('iori_owner', 'iori_runtime', 'iori_resolver', 'pg_database_owner',
 					'pg_read_all_data', 'pg_write_all_data', 'pg_read_server_files', 'pg_write_server_files',
-					'pg_execute_server_program') OR role.oid = database.datdba
+					'pg_execute_server_program', 'iori_route_snapshot_reader', 'iori_route_snapshot_collector') OR role.oid = database.datdba
 				OR pg_catalog.has_database_privilege(role.oid, database.oid, 'CREATE')
 				OR pg_catalog.has_schema_privilege(role.oid, schema.oid, 'CREATE')
 				OR EXISTS (
+					SELECT FROM pg_catalog.pg_proc AS code WHERE code.pronamespace = schema.oid
+					AND pg_catalog.has_function_privilege(role.oid, code.oid, 'EXECUTE')
+				)
+				OR EXISTS (
 					SELECT FROM pg_catalog.pg_class AS relation
-					WHERE relation.relnamespace = schema.oid AND relation.relname IN ('routes', 'commands', 'requests', 'retired_snapshots')
+					WHERE relation.relnamespace = schema.oid AND relation.relname IN ('routes', 'commands', 'requests', 'retired_snapshots', 'snapshot_access')
 					AND (role.oid = relation.relowner
-						OR pg_catalog.has_table_privilege(role.oid, relation.oid, 'UPDATE, DELETE, TRUNCATE, TRIGGER')
+						OR pg_catalog.has_table_privilege(role.oid, relation.oid, 'UPDATE, DELETE, TRUNCATE, TRIGGER, MAINTAIN')
+						OR (relation.relname IN ('retired_snapshots', 'snapshot_access')
+							AND pg_catalog.has_any_column_privilege(role.oid, relation.oid, 'SELECT, INSERT, UPDATE, REFERENCES'))
 						OR EXISTS (
 							SELECT FROM pg_catalog.pg_attribute AS col
 							WHERE col.attrelid = relation.oid AND col.attnum > 0 AND NOT col.attisdropped
@@ -107,18 +122,20 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 				))
 		)
 		AND (
-			SELECT count(*) = 4 AND bool_and(relation.relkind = 'r' AND relation.relpersistence = 'p'
+			SELECT count(*) = 5 AND bool_and(relation.relkind = 'r' AND relation.relpersistence = 'p'
 				AND NOT relation.relrowsecurity AND NOT pg_catalog.pg_has_role(session_user, relation.relowner, 'MEMBER')
 				AND pg_catalog.has_table_privilege(session_user, relation.oid, 'SELECT')
+					IS NOT DISTINCT FROM (relation.relname IN ('routes', 'commands', 'requests'))
 				AND pg_catalog.has_table_privilege(session_user, relation.oid, 'INSERT')
-				AND EXISTS (
+					IS NOT DISTINCT FROM (relation.relname IN ('routes', 'commands', 'requests'))
+				AND (relation.relname = 'snapshot_access' OR EXISTS (
 					SELECT FROM pg_catalog.pg_trigger AS guard JOIN pg_catalog.pg_proc AS code ON code.oid = guard.tgfoid
 					WHERE guard.tgrelid = relation.oid AND guard.tgname = 'require_durable_write' AND guard.tgenabled = 'A'
 					AND guard.tgfoid = 'iori_route.require_durable_write()'::regprocedure
 					AND guard.tgtype = CASE WHEN relation.relname IN ('commands', 'retired_snapshots') THEN 7 ELSE 23 END
 					AND guard.tgqual IS NULL AND NOT code.prosecdef AND NOT pg_catalog.pg_has_role(session_user, code.proowner, 'MEMBER')
 					AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(code.prosrc, 'UTF8')), 'hex') = $1
-				)
+				))
 				AND (relation.relname <> 'requests' OR EXISTS (
 					SELECT FROM pg_catalog.pg_trigger AS guard JOIN pg_catalog.pg_proc AS code ON code.oid = guard.tgfoid
 					WHERE guard.tgrelid = relation.oid AND guard.tgname = 'guard_request_completion' AND guard.tgenabled = 'A'
@@ -138,7 +155,8 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 						WHEN 'routes' THEN 'PRIMARY KEY (scope_key)'
 						WHEN 'requests' THEN 'PRIMARY KEY (scope_key, request_id)'
 						WHEN 'commands' THEN 'PRIMARY KEY (scope_key, command_id)'
-						WHEN 'retired_snapshots' THEN 'PRIMARY KEY (scope_key, snapshot_id)' END
+						WHEN 'retired_snapshots' THEN 'PRIMARY KEY (scope_key, snapshot_id)'
+						WHEN 'snapshot_access' THEN 'PRIMARY KEY (login_oid)' END
 				)
 				AND (relation.relname <> 'routes' OR EXISTS (
 					SELECT FROM pg_catalog.pg_constraint AS uniqueness
@@ -164,7 +182,7 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 				)
 			)
 			FROM pg_catalog.pg_class AS relation
-			WHERE relation.relnamespace = schema.oid AND relation.relname IN ('routes', 'commands', 'requests', 'retired_snapshots')
+			WHERE relation.relnamespace = schema.oid AND relation.relname IN ('routes', 'commands', 'requests', 'retired_snapshots', 'snapshot_access')
 		)
 		AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
 		AND pg_catalog.current_setting('server_encoding') = 'UTF8'
@@ -178,7 +196,7 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 	WHERE login.rolname = session_user AND runtime.rolname = 'iori_route_runtime'
 		AND database.datname = pg_catalog.current_database() AND schema.nspname = 'iori_route'`
 	var allowed bool
-	if err := conn.QueryRow(ctx, sql, durableGuard, completionGuard).Scan(&allowed); err != nil || !allowed {
+	if err := conn.QueryRow(ctx, sql, routeDurableWriteHash, completionGuard).Scan(&allowed); err != nil || !allowed {
 		return ErrUnavailable
 	}
 	return nil

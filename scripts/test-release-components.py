@@ -1011,13 +1011,19 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(container["args"], ["--config", f"{RETIRED_ROUTE_MOUNT}/config.json", "--kubernetes"])
         self.assertEqual(container["volumeMounts"], [{"name": "material", "mountPath": RETIRED_ROUTE_MOUNT, "readOnly": True}])
         self.assertEqual(pod["volumes"], [{
-            "name": "material", "projected": {"defaultMode": 0o440, "sources": [{"secret": {
-                "name": "route-a-material-v1",
-                "items": [{"key": key, "path": key} for key in (
-                    "config.json", "tls.crt", "tls.key", "ca.crt", "postgres-dsn", "postgres-ca.crt",
-                    "wal-ca.crt", "wal-client.crt", "wal-client.key",
-                )],
-            }}]},
+            "name": "material", "projected": {"defaultMode": 0o440, "sources": [
+                {"secret": {
+                    "name": "route-a-material-v1",
+                    "items": [{"key": key, "path": key} for key in (
+                        "config.json", "tls.crt", "tls.key", "ca.crt", "postgres-dsn", "postgres-ca.crt",
+                        "wal-ca.crt", "wal-client.crt", "wal-client.key",
+                    )],
+                }},
+                {"secret": {
+                    "name": "route-a-material-v1", "optional": True,
+                    "items": [{"key": "capture-postgres-dsn", "path": "capture-postgres-dsn"}],
+                }},
+            ]},
         }])
         self.assertEqual(container["ports"], [{"name": "https", "containerPort": 8443, "protocol": "TCP"}])
         self.assertEqual(service["spec"], {

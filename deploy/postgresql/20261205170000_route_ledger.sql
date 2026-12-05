@@ -1,23 +1,37 @@
 -- Copyright (c) PRO-Robotech
 -- SPDX-License-Identifier: Apache-2.0
 
--- Apply as the ledger schema owner in a dedicated UTF-8 database. Provision
--- the restricted NOLOGIN group and a separate inheriting login first. The
--- database administrator also grants EXECUTE on pg_catalog.pg_control_system()
--- to the group for WAL sampling on the serving session.
+-- Apply as the database and ledger schema owner in a dedicated UTF-8 database.
+-- Provision the restricted NOLOGIN groups and their separate inheriting logins
+-- first. The database administrator grants EXECUTE on pg_catalog.pg_control_system()
+-- to each group for WAL sampling and binds each observer login in snapshot_access.
 BEGIN;
 SET LOCAL search_path = pg_catalog, pg_temp;
 
 DO $roles$
+DECLARE
+    group_name name;
 BEGIN
     IF NOT EXISTS (
-        SELECT FROM pg_catalog.pg_roles
-        WHERE rolname = 'iori_route_runtime'
-          AND NOT (rolcanlogin OR rolsuper OR rolbypassrls
-                   OR rolcreaterole OR rolcreatedb OR rolreplication)
+        SELECT FROM pg_catalog.pg_database AS db
+        JOIN pg_catalog.pg_roles AS owner ON owner.oid = db.datdba
+        WHERE db.datname = pg_catalog.current_database() AND owner.rolname = current_user
     ) THEN
-        RAISE EXCEPTION 'a restricted iori_route_runtime group is required';
+        RAISE EXCEPTION 'the route ledger must be installed by its database owner';
     END IF;
+
+    FOREACH group_name IN ARRAY ARRAY[
+        'iori_route_runtime', 'iori_route_snapshot_reader', 'iori_route_snapshot_collector'
+    ] LOOP
+        IF NOT EXISTS (
+            SELECT FROM pg_catalog.pg_roles
+            WHERE rolname = group_name
+              AND NOT (rolcanlogin OR rolsuper OR rolbypassrls
+                       OR rolcreaterole OR rolcreatedb OR rolreplication)
+        ) THEN
+            RAISE EXCEPTION 'a restricted % group is required', group_name;
+        END IF;
+    END LOOP;
 END
 $roles$;
 
@@ -88,6 +102,12 @@ CREATE TABLE IF NOT EXISTS iori_route.retired_snapshots (
     PRIMARY KEY (scope_key, snapshot_id)
 );
 
+CREATE TABLE IF NOT EXISTS iori_route.snapshot_access (
+    login_oid oid PRIMARY KEY,
+    scope jsonb NOT NULL CHECK (jsonb_typeof(scope) = 'object'),
+    controller_id text COLLATE "C" CHECK (controller_id ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$')
+);
+
 CREATE INDEX IF NOT EXISTS requests_pending_backend ON iori_route.requests (scope_key, backend)
     WHERE NOT completed;
 
@@ -123,6 +143,168 @@ BEGIN
 END
 $completion$;
 
+CREATE OR REPLACE FUNCTION iori_route.snapshot_profile(p_scope jsonb, p_controller_id text)
+RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $snapshot_profile$
+    SELECT EXISTS (
+        SELECT FROM ONLY iori_route.snapshot_access AS binding
+        JOIN pg_catalog.pg_roles AS login ON login.oid = binding.login_oid
+        WHERE login.rolname = session_user AND login.rolcanlogin
+          AND binding.scope = p_scope AND binding.controller_id IS NOT DISTINCT FROM p_controller_id
+          AND pg_catalog.pg_has_role(login.oid, CASE WHEN p_controller_id IS NULL
+              THEN 'iori_route_snapshot_reader'::name ELSE 'iori_route_snapshot_collector'::name END, 'USAGE')
+    );
+$snapshot_profile$;
+
+CREATE OR REPLACE FUNCTION iori_route.read_retired(p_scope_key text, p_scope jsonb, p_snapshot_ids text[])
+RETURNS TABLE (snapshot_id text, snapshot jsonb)
+LANGUAGE plpgsql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $read_retired$
+BEGIN
+    IF NOT iori_route.snapshot_profile(p_scope, NULL::text) THEN
+        RAISE EXCEPTION 'retired route snapshot scope denied' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    IF (p_scope_key COLLATE "C" ~ '^sha256:[0-9a-f]{64}$'
+        AND pg_catalog.cardinality(p_snapshot_ids) BETWEEN 1 AND 256
+        AND pg_catalog.array_ndims(p_snapshot_ids) = 1) IS NOT TRUE
+        OR EXISTS (
+            SELECT FROM pg_catalog.unnest(p_snapshot_ids) AS ids(id)
+            WHERE (ids.id COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$') IS NOT TRUE
+        ) THEN
+        RAISE EXCEPTION 'invalid retired route snapshot selector' USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+
+    FOR snapshot_id, snapshot IN
+        SELECT saved.snapshot_id, saved.snapshot
+        FROM ONLY iori_route.retired_snapshots AS saved
+        JOIN ONLY iori_route.routes AS route USING (scope_key)
+        WHERE saved.scope_key = p_scope_key AND route.scope = p_scope AND saved.snapshot_id = ANY (p_snapshot_ids)
+    LOOP
+        IF snapshot->'Query'->'Scope' IS DISTINCT FROM p_scope
+            OR snapshot->'SnapshotID' IS DISTINCT FROM pg_catalog.to_jsonb(snapshot_id) THEN
+            RAISE EXCEPTION 'invalid stored retired route snapshot' USING ERRCODE = 'check_violation';
+        END IF;
+        RETURN NEXT;
+    END LOOP;
+END
+$read_retired$;
+
+CREATE OR REPLACE FUNCTION iori_route.capture_retired(
+    p_scope_key text, p_scope jsonb, p_generation bigint, p_revision bigint,
+    p_removed_at_revision bigint, p_targets_digest text, p_snapshot_id text, p_controller_id text
+)
+RETURNS jsonb
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+SET TimeZone = 'UTC'
+AS $capture_retired$
+DECLARE
+    current_edge_version bigint;
+    query_scope jsonb;
+    stored_snapshot jsonb;
+    persisted_snapshot jsonb;
+    destination_count bigint;
+    valid_destinations boolean;
+    destinations jsonb;
+    measured_at timestamptz;
+BEGIN
+    IF p_controller_id IS NULL OR NOT iori_route.snapshot_profile(p_scope, p_controller_id) THEN
+        RAISE EXCEPTION 'retired route snapshot scope denied' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    IF (p_scope_key COLLATE "C" ~ '^sha256:[0-9a-f]{64}$'
+        AND p_generation > 0 AND p_removed_at_revision BETWEEN 2 AND p_revision
+        AND p_targets_digest COLLATE "C" ~ '^sha256:[0-9a-f]{64}$'
+        AND p_snapshot_id COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$') IS NOT TRUE
+        OR pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'invalid retired route snapshot capture' USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+
+    SELECT route.edge_version INTO current_edge_version
+    FROM ONLY iori_route.routes AS route
+    WHERE route.scope_key = p_scope_key AND route.scope = p_scope
+      AND route.generation = p_generation AND route.revision = p_revision
+      AND route.targets_digest = p_targets_digest AND route.controller_id = p_controller_id
+      AND route.opened AND route.removed_at_revision = p_removed_at_revision
+      AND route.withdrawn_fence_revision BETWEEN p_removed_at_revision AND p_revision
+      AND route.pool = '[]'::jsonb
+    FOR UPDATE;
+    IF NOT FOUND THEN
+        RETURN NULL;
+    END IF;
+
+    IF NOT iori_route.snapshot_profile(p_scope, p_controller_id) THEN
+        RAISE EXCEPTION 'retired route snapshot scope denied' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    query_scope := pg_catalog.jsonb_build_object('Scope', p_scope, 'Generation', p_generation, 'Revision', p_revision,
+        'RemovedAtRevision', p_removed_at_revision, 'TargetsDigest', p_targets_digest);
+
+    SELECT saved.snapshot INTO stored_snapshot
+    FROM ONLY iori_route.retired_snapshots AS saved
+    WHERE saved.scope_key = p_scope_key AND saved.snapshot_id = p_snapshot_id;
+    IF FOUND THEN
+        IF stored_snapshot->'Query'->'Scope' IS DISTINCT FROM p_scope
+            OR stored_snapshot->'SnapshotID' IS DISTINCT FROM pg_catalog.to_jsonb(p_snapshot_id) THEN
+            RAISE EXCEPTION 'invalid stored retired route snapshot' USING ERRCODE = 'check_violation';
+        END IF;
+        IF stored_snapshot->'Query' IS DISTINCT FROM query_scope THEN
+            RAISE EXCEPTION 'retired route snapshot ID refers to a different report' USING ERRCODE = 'unique_violation';
+        END IF;
+        RETURN stored_snapshot;
+    END IF;
+
+    -- A separate statement at READ COMMITTED sees completions committed by
+    -- the previous route-lock holder even if this function waited for it.
+    WITH pending AS (
+        SELECT request.backend, pg_catalog.count(*) AS in_flight
+        FROM ONLY iori_route.requests AS request
+        WHERE request.scope_key = p_scope_key AND NOT request.completed
+        GROUP BY request.backend
+        LIMIT 101
+    ), backends AS (
+        SELECT backend, in_flight, backend->>'ClusterID' AS cluster_id,
+            backend->>'NamespaceUID' AS namespace_uid, backend->>'PodUID' AS pod_uid
+        FROM pending
+    )
+    SELECT pg_catalog.count(*), COALESCE(pg_catalog.bool_and((
+            cluster_id COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'
+            AND namespace_uid COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'
+            AND pod_uid COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'
+            AND backend = pg_catalog.jsonb_build_object('ClusterID', cluster_id, 'NamespaceUID', namespace_uid, 'PodUID', pod_uid)
+        ) IS TRUE), true),
+        COALESCE(pg_catalog.jsonb_agg(
+            pg_catalog.jsonb_build_object('Backend', backend, 'Accepting', false, 'InFlight', in_flight)
+            ORDER BY cluster_id COLLATE "C", namespace_uid COLLATE "C", pod_uid COLLATE "C"
+        ), '[]'::jsonb)
+    INTO destination_count, valid_destinations, destinations
+    FROM backends;
+    IF NOT valid_destinations OR destination_count > 100 THEN
+        RAISE EXCEPTION 'invalid retired route snapshot destinations' USING ERRCODE = 'check_violation';
+    END IF;
+
+    measured_at := pg_catalog.clock_timestamp();
+    IF measured_at < '1970-01-01 00:00:01+00'::timestamptz OR measured_at >= '10000-01-01 00:00:00+00'::timestamptz THEN
+        RAISE EXCEPTION 'invalid retired route snapshot measurement time' USING ERRCODE = 'check_violation';
+    END IF;
+    stored_snapshot := pg_catalog.jsonb_build_object(
+        'Query', query_scope,
+        'SnapshotID', p_snapshot_id, 'EdgeVersion', current_edge_version,
+        'MeasuredAt', pg_catalog.rtrim(pg_catalog.rtrim(pg_catalog.to_char(measured_at, 'YYYY-MM-DD"T"HH24:MI:SS.US'), '0'), '.') || 'Z',
+        'Destinations', destinations
+    );
+
+    INSERT INTO iori_route.retired_snapshots (scope_key, snapshot_id, snapshot)
+    VALUES (p_scope_key, p_snapshot_id, stored_snapshot)
+    RETURNING snapshot INTO persisted_snapshot;
+    IF NOT FOUND OR persisted_snapshot IS DISTINCT FROM stored_snapshot THEN
+        RAISE EXCEPTION 'retired route snapshot was not persisted unchanged' USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN persisted_snapshot;
+END
+$capture_retired$;
+
 CREATE OR REPLACE TRIGGER require_durable_write BEFORE INSERT OR UPDATE ON iori_route.routes
     FOR EACH ROW EXECUTE FUNCTION iori_route.require_durable_write();
 CREATE OR REPLACE TRIGGER require_durable_write BEFORE INSERT ON iori_route.commands
@@ -140,17 +322,86 @@ ALTER TABLE iori_route.requests ENABLE ALWAYS TRIGGER require_durable_write;
 ALTER TABLE iori_route.retired_snapshots ENABLE ALWAYS TRIGGER require_durable_write;
 ALTER TABLE iori_route.requests ENABLE ALWAYS TRIGGER guard_request_completion;
 
-REVOKE ALL ON SCHEMA iori_route FROM PUBLIC, iori_route_runtime;
-REVOKE ALL ON iori_route.routes, iori_route.commands, iori_route.requests, iori_route.retired_snapshots
-    FROM PUBLIC, iori_route_runtime;
+REVOKE ALL ON SCHEMA iori_route FROM PUBLIC, iori_route_runtime, iori_route_snapshot_reader, iori_route_snapshot_collector CASCADE;
+REVOKE ALL ON iori_route.routes, iori_route.commands, iori_route.requests
+    FROM PUBLIC, iori_route_runtime, iori_route_snapshot_reader, iori_route_snapshot_collector CASCADE;
 REVOKE ALL ON FUNCTION iori_route.require_durable_write(), iori_route.guard_request_completion()
-    FROM PUBLIC, iori_route_runtime;
-GRANT USAGE ON SCHEMA iori_route TO iori_route_runtime;
-GRANT SELECT, INSERT ON iori_route.routes, iori_route.commands, iori_route.requests, iori_route.retired_snapshots
+    FROM PUBLIC, iori_route_runtime, iori_route_snapshot_reader, iori_route_snapshot_collector CASCADE;
+REVOKE ALL ON FUNCTION iori_route.snapshot_profile(jsonb, text), iori_route.read_retired(text, jsonb, text[]),
+    iori_route.capture_retired(text, jsonb, bigint, bigint, bigint, text, text, text) FROM PUBLIC CASCADE;
+
+-- Reapplication removes earlier grants and DBA default privileges from the
+-- protected objects, including column grants which survive a table-level revoke.
+DO $snapshot_acl$
+DECLARE
+    ledger_owner oid;
+    grant_entry record;
+BEGIN
+    SELECT nspowner INTO STRICT ledger_owner FROM pg_catalog.pg_namespace WHERE nspname = 'iori_route';
+    IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE oid = ledger_owner AND rolname = current_user)
+        OR EXISTS (
+            SELECT FROM pg_catalog.pg_class AS relation
+            WHERE relation.oid IN ('iori_route.retired_snapshots'::regclass, 'iori_route.snapshot_access'::regclass)
+              AND relation.relowner <> ledger_owner
+        ) OR EXISTS (
+            SELECT FROM pg_catalog.pg_proc AS routine
+            WHERE routine.oid IN ('iori_route.snapshot_profile(jsonb,text)'::regprocedure,
+                'iori_route.read_retired(text,jsonb,text[])'::regprocedure,
+                'iori_route.capture_retired(text,jsonb,bigint,bigint,bigint,text,text,text)'::regprocedure)
+              AND routine.proowner <> ledger_owner
+        ) THEN
+        RAISE EXCEPTION 'the route snapshot objects must belong to the ledger schema owner';
+    END IF;
+
+    FOR grant_entry IN
+        WITH relations AS (
+            SELECT oid, relacl FROM pg_catalog.pg_class
+            WHERE oid IN ('iori_route.retired_snapshots'::regclass, 'iori_route.snapshot_access'::regclass)
+        )
+        SELECT 'TABLE' AS object_type, relation.oid::regclass::text AS object_name,
+            '' AS columns, acl.grantee
+        FROM relations AS relation CROSS JOIN LATERAL pg_catalog.aclexplode(relation.relacl) AS acl
+        WHERE acl.grantee <> ledger_owner
+        UNION
+        SELECT 'TABLE', relation.oid::regclass::text, pg_catalog.format(' (%I)', col.attname), acl.grantee
+        FROM relations AS relation JOIN pg_catalog.pg_attribute AS col ON col.attrelid = relation.oid
+        CROSS JOIN LATERAL pg_catalog.aclexplode(col.attacl) AS acl
+        WHERE col.attnum > 0 AND NOT col.attisdropped AND acl.grantee <> ledger_owner
+        UNION
+        SELECT 'FUNCTION', routine.oid::regprocedure::text, '', acl.grantee
+        FROM pg_catalog.pg_proc AS routine CROSS JOIN LATERAL pg_catalog.aclexplode(routine.proacl) AS acl
+        WHERE routine.oid IN ('iori_route.snapshot_profile(jsonb,text)'::regprocedure,
+            'iori_route.read_retired(text,jsonb,text[])'::regprocedure,
+            'iori_route.capture_retired(text,jsonb,bigint,bigint,bigint,text,text,text)'::regprocedure)
+          AND acl.grantee <> ledger_owner
+    LOOP
+        EXECUTE pg_catalog.format('REVOKE ALL%s ON %s %s FROM %s CASCADE', grant_entry.columns,
+            grant_entry.object_type, grant_entry.object_name,
+            CASE WHEN grant_entry.grantee = 0 THEN 'PUBLIC'
+                ELSE pg_catalog.format('%I', pg_catalog.pg_get_userbyid(grant_entry.grantee)) END);
+    END LOOP;
+END
+$snapshot_acl$;
+
+REVOKE ALL (scope_key, target_key, scope, generation, revision, targets_digest, controller_id, opened,
+    barrier_digest, edge_version, pool, removed_at_revision, withdrawn_fence_revision) ON iori_route.routes
+    FROM iori_route_snapshot_reader, iori_route_snapshot_collector CASCADE;
+REVOKE ALL (scope_key, command_id, intent_digest, edge_version) ON iori_route.commands
+    FROM iori_route_snapshot_reader, iori_route_snapshot_collector CASCADE;
+REVOKE ALL (scope_key, request_id, backend, dispatch, completed, http_outcome) ON iori_route.requests
+    FROM iori_route_snapshot_reader, iori_route_snapshot_collector CASCADE;
+
+GRANT USAGE ON SCHEMA iori_route TO iori_route_runtime, iori_route_snapshot_reader, iori_route_snapshot_collector;
+GRANT SELECT, INSERT ON iori_route.routes, iori_route.commands, iori_route.requests
     TO iori_route_runtime;
 GRANT UPDATE (generation, revision, targets_digest, controller_id, opened, barrier_digest, edge_version, pool,
     removed_at_revision, withdrawn_fence_revision)
     ON iori_route.routes TO iori_route_runtime;
 GRANT UPDATE (completed, http_outcome) ON iori_route.requests TO iori_route_runtime;
+GRANT EXECUTE ON FUNCTION iori_route.snapshot_profile(jsonb, text)
+    TO iori_route_snapshot_reader, iori_route_snapshot_collector;
+GRANT EXECUTE ON FUNCTION iori_route.read_retired(text, jsonb, text[]) TO iori_route_snapshot_reader;
+GRANT EXECUTE ON FUNCTION iori_route.capture_retired(text, jsonb, bigint, bigint, bigint, text, text, text)
+    TO iori_route_snapshot_collector;
 
 COMMIT;

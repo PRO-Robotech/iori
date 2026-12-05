@@ -317,18 +317,23 @@ def api_service(args, revision, digest):
     return resources
 
 
-def postgres_owner(args, revision, digest, material):
+def postgres_owner(args, revision, digest, material, optional_material=()):
     resources = https_service(args, revision, digest, ports=(("https", POSTGRES_OWNER_PORT, 443),))
     deployment = resources["items"][0]
     pod = deployment["spec"]["template"]["spec"]
     pod["enableServiceLinks"] = False
     pod["containers"][0]["args"].append("--kubernetes")
-    secret = {
+    sources = [{"secret": {
         "name": args.secret,
         "items": [{"key": key, "path": key} for key in material],
-    }
+    }}]
+    if optional_material:
+        sources.append({"secret": {
+            "name": args.secret, "optional": True,
+            "items": [{"key": key, "path": key} for key in optional_material],
+        }})
     pod["volumes"] = [{
-        "name": "material", "projected": {"defaultMode": 0o440, "sources": [{"secret": secret}]},
+        "name": "material", "projected": {"defaultMode": 0o440, "sources": sources},
     }]
     ingress = [{"ports": [{"port": POSTGRES_OWNER_PORT, "protocol": "TCP"}], "from": args.peer}] if args.peer else []
     resources["items"].insert(0, {
@@ -350,7 +355,8 @@ def placement_owner(args, revision, digest):
 
 
 def retired_route_owner(args, revision, digest):
-    return postgres_owner(args, revision, digest, ("config.json", *POSTGRES_OWNER_MATERIAL))
+    return postgres_owner(args, revision, digest, ("config.json", *POSTGRES_OWNER_MATERIAL),
+                          optional_material=("capture-postgres-dsn",))
 
 
 def effect_owner_services(args, revision, digest, ports):
