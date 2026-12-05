@@ -6,6 +6,7 @@ package apihttp_test
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/placementseal"
+	"github.com/PRO-Robotech/iori/internal/routeeffectapi"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/spec"
@@ -218,6 +220,23 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(ledger.Close)
+	signers := make(map[store.FenceTarget]*fenceproof.Signer, len(targets))
+	for _, target := range targets {
+		signer, err := fenceproof.NewSigner(fenceAudience, target.TargetID, fenceKeyID, fences.signers[target.TargetID],
+			[]fenceproof.Scope{{Kind: target.Kind, TargetID: target.TargetID, Mechanism: routeledger.FenceMechanism}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		signers[target] = signer
+	}
+	fenceOwner, err := routeledger.NewFenceOwner(ledger, routeledger.FenceOwnerConfig{
+		Scope: scope, ControllerID: controllerA, Authority: declared, Verifier: fences.verifier, Signer: signers[routeA],
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	control := serveRetiredRouteControl(t, scope, fenceOwner)
+
 	request := func(method, path, body, key string) httpResult {
 		return callHTTP(ctx, public.Client(), public.URL, method, path, body, key, fixtureToken)
 	}
@@ -239,18 +258,83 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		}
 		return target
 	}
-	openLedger := func(writer *routeledger.Store, binding routeledger.Scope, target *ioriv1.ControllerTarget, revision int64) routeledger.FenceState {
+	var previousProofs []retiredRouteControlProof
+	openRouteFence := func(target *ioriv1.ControllerTarget) routeledger.FenceState {
 		t.Helper()
-		fence := routeledger.Fence{Generation: 1, Revision: revision, TargetsDigest: digest, ControllerID: controllerA}
-		if _, err := writer.CloseFence(ctx, binding, fence); err != nil {
+		pair := retiredRouteControlPair{Generation: target.GetTarget().GetGeneration(),
+			Revision: target.GetTarget().GetRevision(), TargetsDigest: target.GetProtectedTargetsDigest()}
+		control.post(t, retiredRouteControlRequest{Action: "close-gate", Pair: pair}, http.StatusOK).requireGate(t, pair, false)
+		measured := control.post(t, retiredRouteControlRequest{Action: "measure-closed", Pair: pair}, http.StatusOK).Measurement
+		if measured == nil || measured.EvidenceRef == "" {
+			t.Fatalf("missing closed checkpoint at revision %d: %+v", pair.Revision, measured)
+		}
+		closedAt, err := time.Parse(retiredRouteControlTime, measured.ClosedAt)
+		if err != nil {
 			t.Fatal(err)
 		}
-		permit := signedRetiredRouteFixturePermit(t, fences, target, binding, fence, targets)
-		state, err := writer.OpenFence(ctx, binding, fence, permit)
-		if err != nil || !state.Open {
-			t.Fatalf("open owner fence: %+v (%v)", state, err)
+		observedAt := closedAt.Truncate(time.Millisecond).Add(time.Millisecond)
+		mustExec(t, ledgerAdmin, "SELECT pg_catalog.pg_sleep_until($1)", observedAt)
+		observedWire := observedAt.Format(retiredRouteControlTime)
+		attested := control.post(t, retiredRouteControlRequest{
+			Action: "attest-closed", Pair: pair, ObservedAt: observedWire,
+		}, http.StatusOK).Proof
+		if attested == nil || attested.Target != routeA || attested.Mechanism != routeledger.FenceMechanism ||
+			attested.EvidenceRef != measured.EvidenceRef || attested.Attestation == "" {
+			t.Fatalf("attestation did not match the closed checkpoint: %+v", attested)
 		}
-		return state
+		proofs := []retiredRouteControlProof{*attested}
+		for _, other := range targets {
+			if other == routeA {
+				continue
+			}
+			ref := "fixture-closed-" + other.TargetID
+			signed, err := signers[other].Sign(observedAt, fenceproof.Attempt{
+				Address: fenceproof.Address(address), Generation: pair.Generation, Revision: pair.Revision,
+				TargetsDigest: pair.TargetsDigest, RequestedAt: closedAt, ObservedAt: observedAt,
+				Kind: other.Kind, TargetID: other.TargetID, Mechanism: routeledger.FenceMechanism, EvidenceRef: ref,
+			})
+			if err != nil {
+				t.Fatalf("sign fixture proof for %v: %v", other, err)
+			}
+			proofs = append(proofs, retiredRouteControlProof{
+				Target: other, Mechanism: routeledger.FenceMechanism, EvidenceRef: ref, Attestation: signed,
+			})
+		}
+
+		open := retiredRouteControlRequest{Action: "open-gate", Pair: pair, ObservedAt: observedWire, Proofs: proofs}
+		if pair.Revision == 1 {
+			if target.GetTarget().GetMode() != "pending_barrier" {
+				t.Fatalf("first assignment was not pending: %v", target.GetTarget())
+			}
+			control.post(t, open, http.StatusConflict)
+			barrier := &ioriv1.BarrierRequest{
+				AssignmentGeneration: pair.Generation, DesiredRevision: proto.Int64(pair.Revision),
+				ProtectedTargetsDigest: pair.TargetsDigest, ObservedAt: timestamppb.New(observedAt),
+			}
+			for _, proof := range proofs {
+				barrier.Proofs = append(barrier.Proofs, &ioriv1.FenceProof{
+					Target:    &ioriv1.FenceTarget{Kind: proof.Target.Kind, TargetId: proof.Target.TargetID},
+					Mechanism: proof.Mechanism, EvidenceRef: proof.EvidenceRef, Attestation: proof.Attestation,
+				})
+			}
+			op, err := controller.ReportAssignmentBarrier(barrierActor(ctx, controllerA, "native-route-barrier"),
+				&ioriv1.ReportAssignmentBarrierRequest{EnvironmentId: fixtureEnvironment, Barrier: barrier})
+			checkBarrierReceipt(t, op, err, pair.Generation)
+			if activated := getTarget(pair.Revision).GetTarget(); activated.GetMode() != "active" {
+				t.Fatalf("barrier receipt did not activate assignment: %v", activated)
+			}
+		} else {
+			stale := open
+			stale.Proofs = previousProofs
+			control.post(t, stale, http.StatusBadRequest)
+		}
+		opened := control.post(t, open, http.StatusOK).requireGate(t, pair, true)
+		read := control.post(t, retiredRouteControlRequest{Action: "read-open", Pair: pair}, http.StatusOK).requireGate(t, pair, true)
+		if read != opened {
+			t.Fatalf("read-open = %+v, want %+v", read, opened)
+		}
+		previousProofs = proofs
+		return read
 	}
 	capture := func(source *routeledger.RetiredStore, binding routeledger.Scope, revision int64, snapshotID string, after time.Time) routeledger.RetiredSnapshot {
 		t.Helper()
@@ -301,11 +385,7 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	save(fixtureRouteA, 8080, 1)
 	request(http.MethodPost, assignPath, fmt.Sprintf(`{"controllerSubjectId":%q,"expectedGeneration":"0"}`, controllerA),
 		"native-route-assignment").decode(t, new(operation.Operation))
-	first := getTarget(1)
-	op, err := controller.ReportAssignmentBarrier(barrierActor(ctx, controllerA, "native-route-barrier"),
-		fences.report(t, first, 1, time.Minute))
-	checkBarrierReceipt(t, op, err, 1)
-	state := openLedger(ledger, scope, first, 1)
+	state := openRouteFence(getTarget(1))
 	backend := routeledger.Backend{ClusterID: "cluster-a", NamespaceUID: "namespace-a", PodUID: "pod-a"}
 	if _, err := ledger.SwitchPool(ctx, scope, state.Fence, state.EdgeVersion, "native-route-pool", []routeledger.Backend{backend}); err != nil {
 		t.Fatal(err)
@@ -321,9 +401,14 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		items[0].GetRef().GetVersion() != routeVersion || items[0].GetRemovedAtRevision() != 2 {
 		t.Fatalf("expected the exact A/v1 removal after ReplaceSpec: %v", items)
 	}
-	state = openLedger(ledger, scope, second, 2)
-	if _, err := ledger.Withdraw(ctx, scope, state.Fence, 2, state.EdgeVersion, "native-route-withdraw"); err != nil {
-		t.Fatal(err)
+	state = openRouteFence(second)
+	withdrawn := control.post(t, retiredRouteControlRequest{
+		Action: "withdraw", Pair: retiredRouteControlPair{Generation: state.Fence.Generation,
+			Revision: state.Fence.Revision, TargetsDigest: state.Fence.TargetsDigest},
+		RemovedAtRevision: 2, ExpectedEdgeVersion: state.EdgeVersion, CommandID: "native-route-withdraw",
+	}, http.StatusOK)
+	if withdrawn.EdgeVersion != state.EdgeVersion+1 {
+		t.Fatalf("withdrawal edge version = %d, want %d", withdrawn.EdgeVersion, state.EdgeVersion+1)
 	}
 	pending := capture(observer, scope, 2, "native-retired-in-flight", time.Time{})
 	if len(pending.Destinations) != 1 || pending.Destinations[0] != (routeledger.Destination{Backend: backend, InFlight: 1}) {
@@ -341,7 +426,7 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	}
 	save(fixtureRouteB, 8081, 3)
 	current := getTarget(3)
-	state = openLedger(ledger, scope, current, 3)
+	state = openRouteFence(current)
 	if _, err := ledger.Restore(ctx, scope, state.Fence, 2, state.EdgeVersion, "restore-while-absent", []routeledger.Backend{backend}); !errors.Is(err, routeledger.ErrStale) {
 		t.Fatalf("a later Iori revision without the route restored admissions: %v", err)
 	}
@@ -358,7 +443,15 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(foreignWriter.Close)
-	foreignState := openLedger(foreignWriter, foreignScope, foreignTarget, 3)
+	foreignFence := routeledger.Fence{Generation: 1, Revision: 3, TargetsDigest: digest, ControllerID: controllerA}
+	if _, err := foreignWriter.CloseFence(ctx, foreignScope, foreignFence); err != nil {
+		t.Fatal(err)
+	}
+	foreignPermit := signedRetiredRouteFixturePermit(t, fences, foreignTarget, foreignScope, foreignFence, targets)
+	foreignState, err := foreignWriter.OpenFence(ctx, foreignScope, foreignFence, foreignPermit)
+	if err != nil || !foreignState.Open {
+		t.Fatalf("open foreign fixture fence: %+v (%v)", foreignState, err)
+	}
 	if _, err := foreignWriter.Withdraw(ctx, foreignScope, foreignState.Fence, 2, foreignState.EdgeVersion, "native-foreign-withdraw"); err != nil {
 		t.Fatal(err)
 	}
@@ -398,13 +491,113 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		t.Fatalf("durable route owner snapshots = %d (%v), want four", snapshots, err)
 	}
 	save(fixtureRouteA, 8080, 4)
-	state = openLedger(ledger, scope, getTarget(4), 4)
+	state = openRouteFence(getTarget(4))
 	if _, err := ledger.Restore(ctx, scope, state.Fence, 2, state.EdgeVersion, "authorized-restore", []routeledger.Backend{backend}); err != nil {
 		t.Fatalf("reintroduced route could not restore: %v", err)
 	}
 	if claim, err := ledger.Admit(ctx, scope, "restored-route"); err != nil || claim.Fence != state.Fence || claim.Backend != backend {
 		t.Fatalf("reintroduced route did not admit traffic: %+v, %v", claim, err)
 	}
+}
+
+const retiredRouteControlTime = "2006-01-02T15:04:05.000000000Z"
+
+type retiredRouteControlPair struct {
+	Generation    int64  `json:"assignmentGeneration,string"`
+	Revision      int64  `json:"specRevision,string"`
+	TargetsDigest string `json:"protectedTargetsDigest"`
+}
+
+type retiredRouteControlProof struct {
+	Target      store.FenceTarget `json:"target"`
+	Mechanism   string            `json:"mechanism"`
+	EvidenceRef string            `json:"evidenceRef"`
+	Attestation string            `json:"attestation"`
+}
+
+type retiredRouteControlRequest struct {
+	Version             int                        `json:"version"`
+	Action              string                     `json:"action"`
+	Pair                retiredRouteControlPair    `json:"pair"`
+	ObservedAt          string                     `json:"observedAt,omitempty"`
+	Proofs              []retiredRouteControlProof `json:"proofs,omitempty"`
+	RemovedAtRevision   int64                      `json:"removedAtRevision,string,omitempty"`
+	ExpectedEdgeVersion int64                      `json:"expectedEdgeVersion,string,omitempty"`
+	CommandID           string                     `json:"commandId,omitempty"`
+}
+
+type retiredRouteControlResponse struct {
+	Version int    `json:"version"`
+	Action  string `json:"action"`
+	Gate    *struct {
+		Pair        retiredRouteControlPair `json:"pair"`
+		Open        bool                    `json:"open"`
+		EdgeVersion int64                   `json:"edgeVersion,string"`
+	} `json:"gate"`
+	Measurement *struct {
+		ClosedAt    string `json:"closedAt"`
+		EvidenceRef string `json:"evidenceRef"`
+	} `json:"measurement"`
+	Proof       *retiredRouteControlProof `json:"proof"`
+	EdgeVersion int64                     `json:"edgeVersion,string"`
+}
+
+func (r retiredRouteControlResponse) requireGate(t *testing.T, pair retiredRouteControlPair, open bool) routeledger.FenceState {
+	t.Helper()
+	if r.Gate == nil || r.Gate.Pair != pair || r.Gate.Open != open || r.Gate.EdgeVersion < 1 {
+		t.Fatalf("%s gate = %+v, want pair %+v open=%t", r.Action, r.Gate, pair, open)
+	}
+	return routeledger.FenceState{
+		Fence: routeledger.Fence{Generation: pair.Generation, Revision: pair.Revision, TargetsDigest: pair.TargetsDigest, ControllerID: controllerA},
+		Open:  open, EdgeVersion: r.Gate.EdgeVersion,
+	}
+}
+
+type retiredRouteControl struct {
+	origin string
+	client *http.Client
+}
+
+func serveRetiredRouteControl(t *testing.T, scope routeledger.Scope, owner *routeledger.FenceOwner) retiredRouteControl {
+	t.Helper()
+	const peerURI = "spiffe://fixture.iori/owners/route-effect"
+	handler, err := routeeffectapi.New(routeeffectapi.Config{Scope: scope, ControllerID: controllerA, PeerURI: peerA}, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, roots, cert := serveD6MTLSOwner(t, peerURI, peerA, handler.ServeHTTP)
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{
+		MinVersion: tls.VersionTLS12, RootCAs: roots, Certificates: []tls.Certificate{cert},
+		VerifyConnection: func(state tls.ConnectionState) error {
+			if len(state.PeerCertificates) == 0 || !ownerhttp.MatchesPeerURI(state.PeerCertificates[0], peerURI) {
+				return errors.New("unexpected route effect owner identity")
+			}
+			return nil
+		},
+	}}}
+	t.Cleanup(client.CloseIdleConnections)
+	return retiredRouteControl{origin: server.URL, client: client}
+}
+
+func (c retiredRouteControl) post(t *testing.T, request retiredRouteControlRequest, wantStatus int) retiredRouteControlResponse {
+	t.Helper()
+	request.Version = 1
+	body, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := callHTTP(t.Context(), c.client, c.origin, http.MethodPost, routeeffectapi.Path, string(body), "", "")
+	if result.err != nil || result.status != wantStatus {
+		t.Fatalf("%s at revision %d returned %d %s (%v), want %d",
+			request.Action, request.Pair.Revision, result.status, result.body, result.err, wantStatus)
+	}
+	var response retiredRouteControlResponse
+	if wantStatus == http.StatusOK {
+		if err := json.Unmarshal(result.body, &response); err != nil || response.Version != 1 || response.Action != request.Action {
+			t.Fatalf("invalid %s response: %s (%v)", request.Action, result.body, err)
+		}
+	}
+	return response
 }
 
 type retiredRouteTargetReader struct {

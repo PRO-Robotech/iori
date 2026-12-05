@@ -29,6 +29,10 @@ func TestRouteLedgerPostgres(t *testing.T) {
 	oldBackend := Backend{ClusterID: "cluster-a", NamespaceUID: "namespace-a", PodUID: "pod-a"}
 	newBackend := Backend{ClusterID: "cluster-a", NamespaceUID: "namespace-a", PodUID: "pod-b"}
 
+	t.Run("trusted fence owner", func(t *testing.T) {
+		testTrustedFenceOwner(t, admin, first, second, wal, oldBackend)
+	})
+
 	t.Run("bootstrap r0 fences one route per target without serving", func(t *testing.T) {
 		ctx := t.Context()
 		scope := routeLedgerTestScope("bootstrap")

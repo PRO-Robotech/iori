@@ -4,9 +4,7 @@
 package apiconfig
 
 import (
-	"bytes"
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"net/http"
@@ -295,26 +293,6 @@ func (cfg jobEffectConfiguration) nativeClients() (*jobledger.KubernetesBackend,
 }
 
 func (cfg jobEffectConfiguration) proofTrust() (*fenceproof.Verifier, *fenceproof.Signer, error) {
-	verifier, err := cfg.Proofs.load()
-	if err != nil {
-		return nil, nil, err
-	}
-	seed, err := readMaterial(cfg.Signer.SeedFile, ed25519.SeedSize, true)
-	defer clear(seed)
-	if err != nil || len(seed) != ed25519.SeedSize {
-		return nil, nil, errors.New("could not load the dedicated Job fence Ed25519 seed")
-	}
-	private := ed25519.NewKeyFromSeed(seed)
-	defer clear(private)
 	scope := FenceScope{Kind: "jobs", TargetID: cfg.TargetID, Mechanism: jobledger.FenceMechanism}
-	matched := slices.ContainsFunc(cfg.Proofs.Keys, func(key ProofKey[FenceScope]) bool {
-		public, err := decodeProofKey(key.PublicKey)
-		return err == nil && key.Issuer == cfg.Signer.Issuer && key.KeyID == cfg.Signer.KeyID &&
-			bytes.Equal(public, private.Public().(ed25519.PublicKey)) && slices.Contains(key.Scopes, scope)
-	})
-	if !matched {
-		return nil, nil, errors.New("Job fence signer does not match its installed verification key")
-	}
-	signer, err := fenceproof.NewSigner(cfg.Proofs.Audience, cfg.Signer.Issuer, cfg.Signer.KeyID, private, []fenceproof.Scope{fenceproof.Scope(scope)})
-	return verifier, signer, err
+	return loadEffectProofTrust(cfg.Proofs, cfg.Signer, scope, "Job")
 }

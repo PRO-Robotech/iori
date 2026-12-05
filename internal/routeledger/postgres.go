@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -90,6 +91,7 @@ const routeDurableWriteHash = "2fa0f21b18e5b2d7a1b85ba7cb94d346a9f957dee189fef7c
 func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 	// Hash the trigger bodies as stored in pg_proc by the route SQL contract.
 	const completionGuard = "509480e4a47aa6ef683889165c9cb8b69345e4d21a562922ec7e9924593fe415"
+	const fenceCheckpoint = "b95684c4bf673fc1198bc29acdfd5fe05e918eec50afdb385b0c1601569a1585"
 	const sql = `SELECT current_user = session_user AND login.rolcanlogin AND NOT runtime.rolcanlogin
 		AND pg_catalog.pg_has_role(session_user, runtime.oid, 'USAGE')
 		AND NOT EXISTS (
@@ -168,6 +170,21 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 					WHERE col.attrelid = relation.oid AND col.attname IN ('removed_at_revision', 'withdrawn_fence_revision')
 					AND col.attnum > 0 AND NOT col.attisdropped AND NOT col.attnotnull AND col.atttypid = 'bigint'::regtype
 				))
+				AND (relation.relname <> 'routes' OR EXISTS (
+					SELECT FROM pg_catalog.pg_attribute AS col
+					WHERE col.attrelid = relation.oid AND col.attname = 'closed_at'
+					AND col.attnum > 0 AND NOT col.attisdropped AND NOT col.attnotnull AND NOT col.atthasdef
+					AND col.atttypid = 'timestamptz'::regtype AND col.atttypmod = -1
+				))
+				AND (relation.relname <> 'routes' OR EXISTS (
+					SELECT FROM pg_catalog.pg_trigger AS guard JOIN pg_catalog.pg_proc AS code ON code.oid = guard.tgfoid
+					WHERE guard.tgrelid = relation.oid AND guard.tgname = 'stamp_closed_fence' AND guard.tgenabled = 'A'
+					AND guard.tgfoid = 'iori_route.stamp_closed_fence()'::regprocedure AND guard.tgtype = 23
+					AND guard.tgqual IS NULL AND guard.tgattr = ''::int2vector AND guard.tgnargs = 0
+					AND NOT code.prosecdef AND NOT pg_catalog.pg_has_role(session_user, code.proowner, 'MEMBER')
+					AND code.proconfig = ARRAY['search_path=pg_catalog, pg_temp']
+					AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(code.prosrc, 'UTF8')), 'hex') = $3
+				))
 				AND (relation.relname <> 'retired_snapshots' OR EXISTS (
 					SELECT FROM pg_catalog.pg_attribute AS col
 					WHERE col.attrelid = relation.oid AND col.attname = 'snapshot'
@@ -196,7 +213,7 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 	WHERE login.rolname = session_user AND runtime.rolname = 'iori_route_runtime'
 		AND database.datname = pg_catalog.current_database() AND schema.nspname = 'iori_route'`
 	var allowed bool
-	if err := conn.QueryRow(ctx, sql, routeDurableWriteHash, completionGuard).Scan(&allowed); err != nil || !allowed {
+	if err := conn.QueryRow(ctx, sql, routeDurableWriteHash, completionGuard, fenceCheckpoint).Scan(&allowed); err != nil || !allowed {
 		return ErrUnavailable
 	}
 	return nil
@@ -224,7 +241,7 @@ func transact[T any](ctx context.Context, s *Store, scope Scope, apply func(pgx.
 	switch err {
 	case nil:
 		return result, nil
-	case ErrUnavailable, ErrConflict, ErrStale, ErrNoBackend, ErrDrainRequired:
+	case ErrInvalid, ErrUnavailable, ErrConflict, ErrStale, ErrNoBackend, ErrDrainRequired:
 		return zero, err
 	default:
 		return zero, ErrUnavailable
@@ -234,6 +251,7 @@ func transact[T any](ctx context.Context, s *Store, scope Scope, apply func(pgx.
 type routeState struct {
 	FenceState
 	barrierDigest          *string
+	closedAt               *time.Time
 	pool                   []Backend
 	removedAtRevision      *int64
 	withdrawnFenceRevision *int64
@@ -241,21 +259,19 @@ type routeState struct {
 
 func lockRoute(ctx context.Context, tx pgx.Tx, key routeKey) (routeState, error) {
 	const sql = `SELECT generation, revision, targets_digest, controller_id, opened, barrier_digest, edge_version, pool,
-		removed_at_revision, withdrawn_fence_revision
+		removed_at_revision, withdrawn_fence_revision, closed_at
 		FROM ONLY iori_route.routes WHERE scope_key = $1 AND scope = $2::jsonb FOR UPDATE`
 	var state routeState
 	err := tx.QueryRow(ctx, sql, key.id, key.scope).Scan(&state.Fence.Generation, &state.Fence.Revision,
 		&state.Fence.TargetsDigest, &state.Fence.ControllerID, &state.Open, &state.barrierDigest, &state.EdgeVersion, &state.pool,
-		&state.removedAtRevision, &state.withdrawnFenceRevision)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return routeState{}, ErrUnavailable
-	}
+		&state.removedAtRevision, &state.withdrawnFenceRevision, &state.closedAt)
 	if err != nil {
 		return routeState{}, err
 	}
 	canonical, ok := canonicalPool(state.pool)
 	if !ok || !slices.Equal(canonical, state.pool) || !state.Fence.valid() || state.EdgeVersion < 1 ||
 		state.Open != (state.barrierDigest != nil) || (state.barrierDigest != nil && !digestPattern.MatchString(*state.barrierDigest)) ||
+		(state.closedAt != nil && state.closedAt.Unix() <= 0) ||
 		(state.removedAtRevision == nil) != (state.withdrawnFenceRevision == nil) {
 		return routeState{}, ErrUnavailable
 	}
@@ -269,6 +285,10 @@ func lockRoute(ctx context.Context, tx pgx.Tx, key routeKey) (routeState, error)
 // CloseFence closes pool mutations for a new assignment pair while leaving the
 // previous pool serving. A replay returns the current state of the exact pair.
 func (s *Store) CloseFence(ctx context.Context, scope Scope, fence Fence) (FenceState, error) {
+	return s.closeFence(ctx, scope, fence, nil)
+}
+
+func (s *Store) closeFence(ctx context.Context, scope Scope, fence Fence, authorize func() error) (FenceState, error) {
 	if !fence.valid() {
 		return FenceState{}, ErrInvalid
 	}
@@ -280,18 +300,43 @@ func (s *Store) CloseFence(ctx context.Context, scope Scope, fence Fence) (Fence
 		return FenceState{}, ErrInvalid
 	}
 	return transact(ctx, s, scope, func(tx pgx.Tx, key routeKey) (FenceState, error) {
-		const insert = `INSERT INTO iori_route.routes
-			(scope_key, target_key, scope, generation, revision, targets_digest, controller_id, opened, edge_version, pool)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, false, 1, '[]'::jsonb) ON CONFLICT (scope_key) DO NOTHING`
-		if _, err := tx.Exec(ctx, insert, key.id, target, key.scope, fence.Generation, fence.Revision, fence.TargetsDigest, fence.ControllerID); err != nil {
+		state, err := lockRoute(ctx, tx, key)
+		if errors.Is(err, pgx.ErrNoRows) {
+			// A first close has no row to lock. Serialize creation and recheck
+			// under the row lock if another close installed it while we waited.
+			const serializeCreation = `SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('iori_route:' || $1, 0))`
+			if _, err := tx.Exec(ctx, serializeCreation, key.id); err != nil {
+				return FenceState{}, err
+			}
+			state, err = lockRoute(ctx, tx, key)
+		}
+		creating := errors.Is(err, pgx.ErrNoRows)
+		if err != nil && !creating {
+			return FenceState{}, err
+		}
+		if authorize != nil {
+			if err := authorize(); err != nil {
+				return FenceState{}, err
+			}
+		}
+		if creating {
+			const insert = `INSERT INTO iori_route.routes
+				(scope_key, target_key, scope, generation, revision, targets_digest, controller_id, opened, edge_version, pool)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, false, 1, '[]'::jsonb)`
+			_, err := tx.Exec(ctx, insert, key.id, target, key.scope, fence.Generation, fence.Revision, fence.TargetsDigest, fence.ControllerID)
 			var sqlErr *pgconn.PgError
 			if errors.As(err, &sqlErr) && sqlErr.Code == "23505" && sqlErr.ConstraintName == "routes_target_key_key" {
 				return FenceState{}, ErrConflict
 			}
-			return FenceState{}, err
+			return FenceState{Fence: fence, EdgeVersion: 1}, err
 		}
-		state, err := lockRoute(ctx, tx, key)
-		if err != nil || state.Fence == fence {
+		if state.Fence == fence {
+			if !state.Open && state.closedAt == nil {
+				// A pre-migration close has no trustworthy timestamp. Start its
+				// observation interval at this confirmed, still-closed state.
+				const checkpoint = `UPDATE ONLY iori_route.routes SET closed_at = pg_catalog.clock_timestamp() WHERE scope_key = $1`
+				_, err = tx.Exec(ctx, checkpoint, key.id)
+			}
 			return state.FenceState, err
 		}
 		current := state.Fence
@@ -301,7 +346,8 @@ func (s *Store) CloseFence(ctx context.Context, scope Scope, fence Fence) (Fence
 			return FenceState{}, ErrStale
 		}
 		const advance = `UPDATE ONLY iori_route.routes SET generation = $2, revision = $3,
-			targets_digest = $4, controller_id = $5, opened = false, barrier_digest = NULL WHERE scope_key = $1`
+			targets_digest = $4, controller_id = $5, opened = false, barrier_digest = NULL
+			WHERE scope_key = $1`
 		_, err = tx.Exec(ctx, advance, key.id, fence.Generation, fence.Revision, fence.TargetsDigest, fence.ControllerID)
 		return FenceState{Fence: fence, EdgeVersion: state.EdgeVersion}, err
 	})
@@ -326,16 +372,20 @@ func (s *Store) OpenFence(ctx context.Context, scope Scope, fence Fence, permit 
 			}
 			return state.FenceState, nil
 		}
-		const open = `UPDATE ONLY iori_route.routes SET opened = true, barrier_digest = $2
-			WHERE scope_key = $1 AND pg_catalog.clock_timestamp() < $3`
-		changed, err := tx.Exec(ctx, open, key.id, permit.BarrierDigest, permit.ExpiresAt)
-		if err != nil {
-			return FenceState{}, err
-		}
-		if changed.RowsAffected() != 1 {
-			return FenceState{}, ErrStale
-		}
-		state.Open = true
-		return state.FenceState, nil
+		return writeOpenFence(ctx, tx, key, state.FenceState, permit.BarrierDigest, permit.ExpiresAt)
 	})
+}
+
+func writeOpenFence(ctx context.Context, tx pgx.Tx, key routeKey, state FenceState, digest string, expires time.Time) (FenceState, error) {
+	const open = `UPDATE ONLY iori_route.routes SET opened = true, barrier_digest = $2
+		WHERE scope_key = $1 AND pg_catalog.clock_timestamp() < $3`
+	changed, err := tx.Exec(ctx, open, key.id, digest, expires)
+	if err != nil {
+		return FenceState{}, err
+	}
+	if changed.RowsAffected() != 1 {
+		return FenceState{}, ErrStale
+	}
+	state.Open = true
+	return state, nil
 }

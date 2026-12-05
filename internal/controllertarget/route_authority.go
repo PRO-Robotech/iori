@@ -40,10 +40,7 @@ func NewRouteAuthority(scope routeledger.Scope, targets TargetReader) (*RouteAut
 
 func (a *RouteAuthority) AuthorizeRoute(ctx context.Context, command routeledger.DeclarationIntent) error {
 	fence := command.Fence
-	if a == nil || command.Scope != a.scope || fence.ControllerID != a.controller {
-		return routeledger.ErrStale
-	}
-	if fence.Generation < 1 || fence.Revision < 1 || !digestPattern.MatchString(fence.TargetsDigest) {
+	if fence.Revision < 1 {
 		return routeledger.ErrInvalid
 	}
 	switch command.Action {
@@ -58,31 +55,72 @@ func (a *RouteAuthority) AuthorizeRoute(ctx context.Context, command routeledger
 	default:
 		return routeledger.ErrInvalid
 	}
-	target, err := a.targets.GetTarget(ctx, a.scope.Address.EnvironmentID)
+	_, references, err := a.freshRouteTarget(ctx, command.Scope, fence, false)
+	if err != nil {
+		return err
+	}
+	removedAt, found := references[[2]string{command.Scope.RouteID, command.Scope.RouteVersion}]
+	if found && (command.Action == routeledger.RetireRoute && removedAt == command.RemovedAtRevision ||
+		command.Action != routeledger.RetireRoute && removedAt == 0) {
+		return nil
+	}
+	return routeledger.ErrStale
+}
+
+// AuthorizeRouteFence verifies the assigned controller and returns the pinned
+// inventory for the exact fence. Preparing allows the owner to close admission.
+func (a *RouteAuthority) AuthorizeRouteFence(ctx context.Context, scope routeledger.Scope, fence routeledger.Fence, preparing bool) ([]store.FenceTarget, error) {
+	inventory, _, err := a.freshRouteTarget(ctx, scope, fence, preparing)
+	return inventory, err
+}
+
+func (a *RouteAuthority) freshRouteTarget(ctx context.Context, scope routeledger.Scope, fence routeledger.Fence, preparing bool) ([]store.FenceTarget, map[[2]string]int64, error) {
+	if a == nil || a.targets == nil || scope != a.scope || fence.ControllerID != a.controller {
+		return nil, nil, routeledger.ErrStale
+	}
+	if fence.Generation < 1 || fence.Revision < 0 || !digestPattern.MatchString(fence.TargetsDigest) {
+		return nil, nil, routeledger.ErrInvalid
+	}
+	controller, account := a.targets.BoundController()
+	if controller != fence.ControllerID || account != scope.Address.AccountID {
+		return nil, nil, routeledger.ErrStale
+	}
+	target, err := a.targets.GetTarget(ctx, scope.Address.EnvironmentID)
 	if ctx.Err() != nil {
-		return routeledger.ErrUnavailable
+		return nil, nil, routeledger.ErrUnavailable
 	}
 	if err != nil {
 		switch status.Code(err) {
 		case codes.PermissionDenied, codes.NotFound, codes.Unauthenticated:
-			return routeledger.ErrStale
+			return nil, nil, routeledger.ErrStale
 		default:
-			return routeledger.ErrUnavailable
+			return nil, nil, routeledger.ErrUnavailable
 		}
 	}
 	summary := target.GetTarget()
 	address := summary.GetAddress()
 	if address == nil || (store.Address{AccountID: address.GetAccountId(), ProjectID: address.GetProjectId(),
-		ApplicationID: address.GetApplicationId(), EnvironmentID: address.GetEnvironmentId()}) != a.scope.Address {
-		return routeledger.ErrUnavailable
+		ApplicationID: address.GetApplicationId(), EnvironmentID: address.GetEnvironmentId()}) != scope.Address {
+		return nil, nil, routeledger.ErrUnavailable
 	}
-	if summary.GetMode() != "active" || target.GetPlanState() != "usable" || summary.GetGeneration() != fence.Generation ||
+	if (summary.GetMode() != "active" && !(preparing && summary.GetMode() == "pending_barrier")) ||
+		summary.GetGeneration() != fence.Generation ||
 		summary.GetRevision() != fence.Revision || target.GetProtectedTargetsDigest() != fence.TargetsDigest {
-		return routeledger.ErrStale
+		return nil, nil, routeledger.ErrStale
+	}
+	switch target.GetPlanState() {
+	case "usable":
+	case "outdated":
+		// The pinned owner can close admission while a replacement plan is pending.
+		if !preparing {
+			return nil, nil, routeledger.ErrStale
+		}
+	default:
+		return nil, nil, routeledger.ErrUnavailable
 	}
 	items := target.GetProtectedTargets()
 	if len(items) > store.MaxFenceTargets {
-		return routeledger.ErrUnavailable
+		return nil, nil, routeledger.ErrUnavailable
 	}
 	inventory := make([]store.FenceTarget, len(items))
 	for i, item := range items {
@@ -90,42 +128,52 @@ func (a *RouteAuthority) AuthorizeRoute(ctx context.Context, command routeledger
 	}
 	canonical, digest, ok := store.CanonicalFenceTargets(inventory)
 	if !ok || digest != fence.TargetsDigest || !slices.Equal(canonical, inventory) ||
-		!slices.Contains(canonical, store.FenceTarget{Kind: "routes", TargetID: a.scope.TargetID}) {
-		return routeledger.ErrUnavailable
+		!slices.Contains(canonical, store.FenceTarget{Kind: "routes", TargetID: scope.TargetID}) {
+		return nil, nil, routeledger.ErrUnavailable
 	}
-	current := target.GetCurrent()
-	if current.GetRevision() != fence.Revision {
-		return routeledger.ErrUnavailable
+	references, err := routeSnapshotReferences(target, fence.Revision)
+	if err != nil {
+		return nil, nil, err
 	}
+	return canonical, references, nil
+}
+
+// routeSnapshotReferences associates current route references with zero and
+// open retirement episodes with their removal revisions.
+func routeSnapshotReferences(target *ioriv1.ControllerTarget, revision int64) (map[[2]string]int64, error) {
+	current, rows := target.GetCurrent(), target.GetRouteRetirements()
+	if revision == 0 {
+		if target.GetTarget().Revision != nil || current != nil || len(rows) != 0 {
+			return nil, routeledger.ErrUnavailable
+		}
+		return nil, nil
+	}
+	if current.GetRevision() != revision || len(rows) > store.MaxRouteRetirements {
+		return nil, routeledger.ErrUnavailable
+	}
+
 	normalized, err := spec.NormalizeV1(current.GetSpec(), current.GetNormalizationVersion())
 	if err != nil || normalized.Digest != current.GetSpecDigest() || !proto.Equal(normalized.Spec, current.GetSpec()) {
-		return routeledger.ErrUnavailable
+		return nil, routeledger.ErrUnavailable
 	}
-	present := slices.ContainsFunc(normalized.Spec.GetComponents(), func(component *ioriv1.ComponentSpec) bool {
-		ref := component.GetRoute()
-		return ref.GetId() == a.scope.RouteID && ref.GetVersion() == a.scope.RouteVersion
-	})
-	rows := target.GetRouteRetirements()
-	if len(rows) > store.MaxRouteRetirements {
-		return routeledger.ErrUnavailable
+	references := make(map[[2]string]int64, len(normalized.Spec.GetComponents())+len(rows))
+	for _, component := range normalized.Spec.GetComponents() {
+		if ref := component.GetRoute(); ref != nil {
+			references[[2]string{ref.GetId(), ref.GetVersion()}] = 0
+		}
 	}
-	var removedAt int64
 	for _, row := range rows {
 		ref := row.GetRef()
-		revision := row.GetRemovedAtRevision()
-		if !subjectPattern.MatchString(ref.GetId()) || !subjectPattern.MatchString(ref.GetVersion()) || revision < 2 || revision > fence.Revision {
-			return routeledger.ErrUnavailable
+		id, version := ref.GetId(), ref.GetVersion()
+		removedAt := row.GetRemovedAtRevision()
+		if !subjectPattern.MatchString(id) || !subjectPattern.MatchString(version) || removedAt < 2 || removedAt > revision {
+			return nil, routeledger.ErrUnavailable
 		}
-		if ref.GetId() == a.scope.RouteID && ref.GetVersion() == a.scope.RouteVersion {
-			if removedAt != 0 || present {
-				return routeledger.ErrUnavailable
-			}
-			removedAt = revision
+		key := [2]string{id, version}
+		if _, found := references[key]; found {
+			return nil, routeledger.ErrUnavailable
 		}
+		references[key] = removedAt
 	}
-	if command.Action == routeledger.RetireRoute && removedAt == command.RemovedAtRevision ||
-		command.Action != routeledger.RetireRoute && present {
-		return nil
-	}
-	return routeledger.ErrStale
+	return references, nil
 }

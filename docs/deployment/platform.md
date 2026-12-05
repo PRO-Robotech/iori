@@ -121,7 +121,7 @@ python3 scripts/verify-release-components.py "$IORI_BUNDLE" --revision "$IORI_RE
 
 ### Проверить подписанные материалы выпуска
 
-Для пакетов форматов v2–v15 храните отдельный каталог доказательств. Сканер собирает SPDX 2.3 для каждого исполняемого файла и образа. Доверенная среда сборки выпускает SLSA Build Provenance для каждого из этих компонентов. Для OCI subject — SHA-256 байтов манифеста из пакета, для двоичного компонента — SHA-256 исполняемого файла. Используйте имя компонента из `release.json` и один subject в каждом in-toto Statement v1. [SLSA Build Provenance](https://slsa.dev/spec/v1.2/build-provenance)
+Для пакетов форматов v2–v16 храните отдельный каталог доказательств. Сканер собирает SPDX 2.3 для каждого исполняемого файла и образа. Доверенная среда сборки выпускает SLSA Build Provenance для каждого из этих компонентов. Для OCI subject — SHA-256 байтов манифеста из пакета, для двоичного компонента — SHA-256 исполняемого файла. Используйте имя компонента из `release.json` и один subject в каждом in-toto Statement v1. [SLSA Build Provenance](https://slsa.dev/spec/v1.2/build-provenance)
 
 Сборщик формирует `buildDefinition` и `runDetails` по фактической CI-сборке. В `resolvedDependencies` фиксируется исходный репозиторий с `digest.gitCommit`. Для Linux/amd64 используйте Syft `v1.57.2` и Cosign `v3.1.6` с проверенными контрольными суммами. Проверяющему также нужен OpenSSL для разбора открытых ключей. В `IORI_SIGNING_CONFIG` задайте утверждённый файл сервисов подписи. Для профиля `private` создайте файл без удалённых сервисов командой `"$COSIGN" signing-config create --out "$IORI_SIGNING_CONFIG"`. [Выпуск Syft](https://github.com/anchore/syft/releases/tag/v1.57.2) · [Выпуск Cosign](https://github.com/sigstore/cosign/releases/tag/v3.1.6)
 
@@ -509,6 +509,28 @@ kubectl -n "$IORI_OWNER_NAMESPACE" rollout status "deployment/$IORI_RETIRED_ROUT
 ```
 
 Выберите фактические метки доверенных клиентов для `--peer`. Отдельная egress NetworkPolicy должна разрешить доступ к PostgreSQL, владельцу WAL и DNS при использовании имён. Закрепите SAN DNS сервиса и SPIFFE URI владельца в клиентском профиле Iori. В `platform.evidence.targets` сохраните `ownerId` действующего маршрута и укажите `retirementOwnerId` для нового Service. Закрепите единый `targetId` за одной областью и парой ID и версии маршрута. При снятии внешний контроллер получает назначение и эпизод через `GetTarget`, выполняет защищённый `Withdraw` у владельца, собирает снимок и передаёт его ID в `ReportStatus`. Сверьте отказ новых допусков, непустой снимок со старым запросом и затем текущий нулевой снимок после подтверждённого завершения. [Размещение снятого маршрута](placement-owner.md#публикация-размещения-снятого-маршрута) · [Протокол read-back](../product/production/platform-adapters.md#маршрут-и-доказательство-пробы)
+
+### Управляющий владелец маршрута D6
+
+Пакет v16 добавляет `iori-route-effect-owner` для одной пары маршрута и контроллера. Используйте общую логическую БД `contracts/route-ledger.sql` с владельцем HTTPS и владельцем снимков. Выделите управляющему процессу собственный логин группы `iori_route_runtime`. При смене контроллера запустите отдельный профиль для его ID и SPIFFE URI с той же областью журнала. Старый профиль проверяет назначение при каждом вызове. Обновляйте PostgreSQL-контракт и процессы журнала согласованной группой. [Роли журнала](#владелец-снимков-снятого-маршрута-d6)
+
+В `config.json` укажите `version: 1`, `installationId`, `targetId`, `timeout` до `15s`, точный `slot` маршрута, `database` и `wal`. В `control` укажите `address: "0.0.0.0:8443"`, `certificateFile`, `keyFile` и `clientCAFile`. Профиль `controller` содержит `id`, `controlPeerUri`, `privateAudience`, `bearerFile` и `connection` с адресом и закреплённым SPIFFE URI приватного gRPC Iori. Ротация файла bearer используется при следующем `GetTarget`. В `proofs` установите аудиторию и открытые ключи всего барьера. Объект `signer` с `issuer`, `keyId`, `seedFile` указывает на 32-байтовый Ed25519 seed своего `routes/targetId/fenced_at_owner` из этого набора. [Загрузчик профиля](../../internal/apiconfig/route_effect_owner.go)
+
+Secret `route-effect-material` содержит `config.json`, `tls.crt`, `tls.key`, `ca.crt`, `postgres-dsn`, `postgres-ca.crt`, `wal-ca.crt`, `wal-client.crt`, `wal-client.key`, `iori-target-ca.crt`, `iori-target-client.crt`, `iori-target-client.key`, `controller-bearer`, `fence-signing-seed`. В `config.json` используйте абсолютные пути под `/var/run/iori/route-effect-owner`. Для `--peer` укажите закреплённые метки внешнего контроллера. Отдельной egress NetworkPolicy разрешите подключения к приватному gRPC Iori, владельцу WAL и PostgreSQL, а при использовании имён также к DNS. Сверьте DNS SAN сервиса и SPIFFE URI с профилем клиента.
+
+```bash
+skopeo copy --preserve-digests \
+  "oci:$IORI_BUNDLE/oci/iori-route-effect-owner:iori-route-effect-owner" \
+  "docker://$IORI_ROUTE_EFFECT_REPOSITORY:$IORI_RELEASE_TAG"
+python3 scripts/render-release-components.py route-effect-owner --release "$IORI_BUNDLE/release.json" \
+  --namespace "$IORI_OWNER_NAMESPACE" --image-repository "$IORI_ROUTE_EFFECT_REPOSITORY" \
+  --name "$IORI_ROUTE_EFFECT_NAME" --secret route-effect-material \
+  --peer "$IORI_CONTROLLER_NAMESPACE:app=iori-controller" > route-effect-owner-k8s.json
+kubectl apply -f route-effect-owner-k8s.json
+kubectl -n "$IORI_OWNER_NAMESPACE" rollout status "deployment/$IORI_ROUTE_EFFECT_NAME" --timeout=2m
+```
+
+Контроллер вызывает `close-gate`, читает `measure-closed` у владельцев и выбирает общую точку целым числом миллисекунд. Точка должна быть не раньше последнего точного `closedAt` и уже наступить на часах владельца. `attest-closed` подписывает измеренный checkpoint. При новом назначении передайте полный барьер в Iori, затем тот же набор доказательств в `open-gate`. Для следующей ревизии действующего назначения используйте свежий полный набор для её пары. После потери ответа `read-open` восстанавливает состояние точной открытой пары. Для снятия маршрута после открытия вызовите `withdraw` с эпизодом, CAS-версией и стабильным ID команды, затем соберите снимок владельца и отправьте `ReportStatus`. [Контракт управления](../product/production/platform-adapters.md#управляющий-владелец-маршрута)
 
 ### Портал браузерного входа
 

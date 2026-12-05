@@ -38,6 +38,7 @@ PLACEMENT_OWNER = "iori-placement-owner"
 PLACEMENT_MOUNT = "/var/run/iori/placement-owner"
 RETIRED_ROUTE_OWNER = "iori-retired-route-owner"
 RETIRED_ROUTE_MOUNT = "/var/run/iori/retired-route-owner"
+ROUTE_EFFECT_OWNER = "iori-route-effect-owner"
 JOB_CONTRACTS = {
     "jobLedger": ("contracts/job-ledger.sql", "20261205130000_job_ledger.sql"),
     "jobOutcomes": ("contracts/job-outcomes.sql", "20261205140000_job_outcomes.sql"),
@@ -59,6 +60,7 @@ V12_COMPONENTS = (*V11_COMPONENTS, JOB_EFFECT_OWNER)
 V13_COMPONENTS = (*V12_COMPONENTS, API)
 V14_COMPONENTS = (*V13_COMPONENTS, PLACEMENT_OWNER)
 V15_COMPONENTS = (*V14_COMPONENTS, RETIRED_ROUTE_OWNER)
+V16_COMPONENTS = (*V15_COMPONENTS, ROUTE_EFFECT_OWNER)
 
 
 class ReleaseComponentsTest(unittest.TestCase):
@@ -74,7 +76,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         (self.bundle / "contracts").mkdir()
         (self.bundle / "contracts/iori.pb").write_bytes(b"fixture descriptor\n")
         for name in (*V7_COMPONENTS, LAUNCH_ADMISSION, WORKLOAD_PLAN_OWNER, WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER,
-                     API, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER):
+                     API, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER):
             (binaries / name).write_text(f"fixture executable for {name}\n", encoding="ascii")
             (self.bundle / "evidence" / f"{name}.go-version-m.txt").write_text("fixture build info\n", encoding="ascii")
         result = self.run_script("build-release-oci.py", SCRIPTS.parent, binaries, self.bundle,
@@ -118,7 +120,14 @@ class ReleaseComponentsTest(unittest.TestCase):
             contract = self.metadata["contracts"].pop(name)
             (self.bundle / contract["path"]).unlink()
 
+    def downgrade_to_v15(self):
+        self.remove_component(ROUTE_EFFECT_OWNER)
+        self.metadata["version"] = 15
+        self.update_bundle()
+
     def downgrade_to_v14(self):
+        if ROUTE_EFFECT_OWNER in self.metadata["components"]:
+            self.downgrade_to_v15()
         self.remove_component(RETIRED_ROUTE_OWNER)
         del self.metadata["contracts"]["routeLedger"]
         (self.bundle / ROUTE_LEDGER_CONTRACT).unlink()
@@ -262,6 +271,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn(f"{name} {entry['digest']}", result.stdout)
 
     def test_v15_contains_verified_retired_route_owner_image_and_ledger_contract(self):
+        self.downgrade_to_v15()
         self.assert_verified_image_without_native_install(RETIRED_ROUTE_OWNER, 15, V15_COMPONENTS)
         self.assert_verified_image_and_database_contract(RETIRED_ROUTE_OWNER, ROUTE_LEDGER_CONTRACT,
                                                          "20261205170000_route_ledger.sql", "routeLedger")
@@ -270,12 +280,14 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_requires_and_verifies_contract(ROUTE_LEDGER_CONTRACT, "routeLedger")
 
     def test_v14_rejects_v15_route_ledger_contract(self):
+        self.downgrade_to_v15()
         self.remove_component(RETIRED_ROUTE_OWNER)
         self.metadata["version"] = 14
         self.update_bundle()
         self.assertIn("unexpected release contract inventory", self.verify().stderr)
 
     def test_v15_requires_retired_route_owner_and_v14_rejects_it(self):
+        self.downgrade_to_v15()
         self.metadata["version"] = 14
         self.update_bundle()
         self.assertIn("unexpected release components", self.verify().stderr)
@@ -286,6 +298,24 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn(f"{RETIRED_ROUTE_OWNER} is absent from component release metadata version 14",
                       self.render("retired-route-owner", "--secret", "route-a-material-v1").stderr)
         self.metadata["version"] = 15
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+
+    def test_v16_contains_verified_route_effect_owner_and_ledger_contract(self):
+        self.assert_verified_image_without_native_install(ROUTE_EFFECT_OWNER, 16, V16_COMPONENTS)
+        self.assert_verified_image_and_database_contract(ROUTE_EFFECT_OWNER, ROUTE_LEDGER_CONTRACT,
+                                                         "20261205170000_route_ledger.sql", "routeLedger")
+
+    def test_v16_requires_route_effect_owner_and_v15_rejects_it(self):
+        self.metadata["version"] = 15
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+        self.downgrade_to_v15()
+        self.assertEqual(self.verify().returncode, 0)
+        self.assertIn(f"{ROUTE_EFFECT_OWNER} is absent from component release metadata version 15",
+                      self.render("route-effect-owner", "--secret", "route-a-material-v1").stderr)
+        self.metadata["version"] = 16
         self.update_bundle()
         self.assertIn("unexpected release components", self.verify().stderr)
         self.assertIn("unexpected release components", self.render().stderr)
@@ -513,7 +543,7 @@ class ReleaseComponentsTest(unittest.TestCase):
             with self.subTest(changed=changed):
                 config["config"] = {**runtime, **changed}
                 self.update_image(component, index, manifest, config)
-                help_images = (API, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER)
+                help_images = (API, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER)
                 field = "default command" if component in help_images and "Cmd" in changed else "runtime"
                 self.assertIn(f"invalid OCI {field}: {component}", self.verify().stderr)
 
@@ -543,6 +573,9 @@ class ReleaseComponentsTest(unittest.TestCase):
 
     def test_v15_rejects_changed_retired_route_owner_runtime_after_rehashing_oci_graph(self):
         self.assert_rejects_changed_runtime_after_rehashing_oci_graph(RETIRED_ROUTE_OWNER, invalid_arg="--config")
+
+    def test_v16_rejects_changed_route_effect_owner_runtime_after_rehashing_oci_graph(self):
+        self.assert_rejects_changed_runtime_after_rehashing_oci_graph(ROUTE_EFFECT_OWNER, invalid_arg="--config")
 
     def test_v8_contains_distinct_launcher_image_with_native_executable(self):
         self.downgrade_to_v8()
@@ -774,7 +807,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (16, "15", 15.0, True):
+        for version in (17, "16", 16.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -1037,6 +1070,39 @@ class ReleaseComponentsTest(unittest.TestCase):
                           "podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-api"}}}],
             }],
         })
+
+    def test_route_effect_owner_renders_private_control_with_exact_material(self):
+        options = ("route-effect-owner", "--name", "route-a-control", "--secret", "route-a-control-v1")
+        self.assertEqual(self.render(*options, "--service-type", "LoadBalancer").returncode, 2)
+        default = self.render(*options)
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertEqual(json.loads(default.stdout)["items"][0]["spec"]["ingress"], [])
+        rendered = self.render(*options, "--peer", "control:role=controller")
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        policy, deployment, service = json.loads(rendered.stdout)["items"]
+        self.assertEqual([item["kind"] for item in (policy, deployment, service)], ["NetworkPolicy", "Deployment", "Service"])
+        pod = deployment["spec"]["template"]["spec"]
+        container, = pod["containers"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertFalse(pod["enableServiceLinks"])
+        self.assertEqual(container["image"], f"registry.example/{ROUTE_EFFECT_OWNER}@{self.metadata['components'][ROUTE_EFFECT_OWNER]['digest']}")
+        self.assertEqual(container["args"], ["--config", "/var/run/iori/route-effect-owner/config.json", "--kubernetes"])
+        volume, = pod["volumes"]
+        projection, = volume["projected"]["sources"]
+        self.assertEqual(projection["secret"]["name"], "route-a-control-v1")
+        self.assertEqual({item["key"] for item in projection["secret"]["items"]}, {
+            "config.json", "tls.crt", "tls.key", "ca.crt", "postgres-dsn", "postgres-ca.crt",
+            "wal-ca.crt", "wal-client.crt", "wal-client.key", "iori-target-ca.crt",
+            "iori-target-client.crt", "iori-target-client.key", "controller-bearer", "fence-signing-seed",
+        })
+        self.assertEqual(policy["spec"]["egress"], [])
+        self.assertEqual(policy["spec"]["ingress"], [{
+            "ports": [{"port": 8443, "protocol": "TCP"}],
+            "from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "control"}},
+                      "podSelector": {"matchLabels": {"role": "controller"}}}],
+        }])
+        self.assertEqual(service["spec"]["type"], "ClusterIP")
+        self.assertEqual(service["spec"]["ports"], [{"name": "https", "port": 443, "targetPort": "https", "protocol": "TCP"}])
 
     def test_placement_owner_renders_single_private_service_and_immutable_profile_rollout(self):
         result = self.render("placement-owner", "--secret", "placement-material-v1", "--pull-secret", "registry-auth")
@@ -1357,7 +1423,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component(V14_COMPONENTS)
 
     def test_v15_signed_evidence_requires_retired_route_owner_sbom_and_provenance(self):
+        self.downgrade_to_v15()
         self.assert_signed_evidence_requires_component(V15_COMPONENTS)
+
+    def test_v16_signed_evidence_requires_route_effect_owner_sbom_and_provenance(self):
+        self.assert_signed_evidence_requires_component(V16_COMPONENTS)
 
     def assert_provenance_binds_image_name_and_manifest_digest(self, component, other_name, other_digest):
         verify_statement = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["verify_statement"]
@@ -1484,7 +1554,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_build_scans_every_component(V14_COMPONENTS)
 
     def test_v15_sbom_build_scans_every_component(self):
+        self.downgrade_to_v15()
         self.assert_sbom_build_scans_every_component(V15_COMPONENTS)
+
+    def test_v16_sbom_build_scans_every_component(self):
+        self.assert_sbom_build_scans_every_component(V16_COMPONENTS)
 
     def assert_sbom_reconciles_go_target_under_image_subject(self, component, command):
         generate = runpy.run_path(str(SCRIPTS / "build-release-sbom.py"))["generate"]
@@ -1544,6 +1618,9 @@ class ReleaseComponentsTest(unittest.TestCase):
 
     def test_v15_sbom_reconciles_retired_route_owner_target_under_image_subject(self):
         self.assert_sbom_reconciles_go_target_under_image_subject(RETIRED_ROUTE_OWNER, RETIRED_ROUTE_OWNER)
+
+    def test_v16_sbom_reconciles_route_effect_owner_target_under_image_subject(self):
+        self.assert_sbom_reconciles_go_target_under_image_subject(ROUTE_EFFECT_OWNER, ROUTE_EFFECT_OWNER)
 
 
 if __name__ == "__main__":

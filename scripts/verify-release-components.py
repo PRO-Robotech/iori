@@ -27,6 +27,7 @@ JOB_EFFECT_OWNER = "iori-job-effect-owner"
 API_COMPONENT = "iori-api"
 PLACEMENT_OWNER = "iori-placement-owner"
 RETIRED_ROUTE_OWNER = "iori-retired-route-owner"
+ROUTE_EFFECT_OWNER = "iori-route-effect-owner"
 V5_IMAGES = (
     "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
 )
@@ -36,6 +37,7 @@ V11_IMAGES = (*V10_IMAGES, WORKLOAD_EFFECT_OWNER)
 V12_IMAGES = (*V11_IMAGES, JOB_EFFECT_OWNER)
 V13_IMAGES = (*V12_IMAGES, API_COMPONENT)
 V14_IMAGES = (*V13_IMAGES, PLACEMENT_OWNER)
+V15_IMAGES = (*V14_IMAGES, RETIRED_ROUTE_OWNER)
 IMAGES = {
     1: ("iori-portal", "iori-migrate"),
     2: ("iori-portal", "iori-migrate", "iori-registry-owner"),
@@ -51,13 +53,14 @@ IMAGES = {
     12: V12_IMAGES,
     13: V13_IMAGES,
     14: V14_IMAGES,
-    15: (*V14_IMAGES, RETIRED_ROUTE_OWNER),
+    15: V15_IMAGES,
+    16: (*V15_IMAGES, ROUTE_EFFECT_OWNER),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 NATIVE_COMPONENTS = {
     6: ("iori", "iori-admin"), 7: V7_NATIVE_COMPONENTS, 8: V7_NATIVE_COMPONENTS, 9: V7_NATIVE_COMPONENTS,
     10: V7_NATIVE_COMPONENTS, 11: V7_NATIVE_COMPONENTS, 12: V7_NATIVE_COMPONENTS, 13: V7_NATIVE_COMPONENTS,
-    14: V7_NATIVE_COMPONENTS, 15: V7_NATIVE_COMPONENTS,
+    14: V7_NATIVE_COMPONENTS, 15: V7_NATIVE_COMPONENTS, 16: V7_NATIVE_COMPONENTS,
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -120,7 +123,7 @@ def verify_checksums(root):
 def verify_image(root, name, component, revision, checksums):
     strict_image = name in (
         LAUNCH_INIT, LAUNCH_ADMISSION, WORKLOAD_PLAN_OWNER, WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER, API_COMPONENT,
-        PLACEMENT_OWNER, RETIRED_ROUTE_OWNER,
+        PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER,
     )
     if strict_image:
         require(isinstance(component, dict) and set(component) == {"path", "digest", "buildInfo"} and
@@ -163,7 +166,7 @@ def verify_image(root, name, component, revision, checksums):
             runtime["Labels"]["org.opencontainers.image.revision"] == revision, f"invalid OCI runtime: {name}")
     if strict_image:
         runtime_fields = {"User", "Entrypoint", "Labels"}
-        if name in (API_COMPONENT, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER):
+        if name in (API_COMPONENT, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER):
             runtime_fields.add("Cmd")
             require(runtime.get("Cmd") == ["--help"], f"invalid OCI default command: {name}")
         require(set(runtime) == runtime_fields and

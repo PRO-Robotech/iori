@@ -70,6 +70,10 @@ func (s *Store) Restore(ctx context.Context, scope Scope, fence Fence, removedAt
 }
 
 func (s *Store) changePool(ctx context.Context, scope Scope, commandID string, command poolCommand, change poolChange) (int64, error) {
+	return s.changePoolAuthorized(ctx, scope, commandID, command, change, nil)
+}
+
+func (s *Store) changePoolAuthorized(ctx context.Context, scope Scope, commandID string, command poolCommand, change poolChange, authorize func() error) (int64, error) {
 	if s.declarations == nil {
 		return 0, ErrUnavailable
 	}
@@ -94,6 +98,11 @@ func (s *Store) changePool(ctx context.Context, scope Scope, commandID string, c
 		}
 		if state.Fence != fence || !state.Open {
 			return 0, ErrStale
+		}
+		if authorize != nil {
+			if err := authorize(); err != nil {
+				return 0, err
+			}
 		}
 		const lookup = `SELECT intent_digest, edge_version FROM ONLY iori_route.commands WHERE scope_key = $1 AND command_id = $2`
 		var previous string

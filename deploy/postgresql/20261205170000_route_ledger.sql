@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS iori_route.routes (
 );
 
 ALTER TABLE iori_route.routes
+    ADD COLUMN IF NOT EXISTS closed_at timestamptz,
     ADD COLUMN IF NOT EXISTS removed_at_revision bigint,
     ADD COLUMN IF NOT EXISTS withdrawn_fence_revision bigint
         CONSTRAINT routes_withdrawal_evidence CHECK (
@@ -125,6 +126,27 @@ BEGIN
     RETURN NEW;
 END
 $durable$;
+
+CREATE OR REPLACE FUNCTION iori_route.stamp_closed_fence()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $checkpoint$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        NEW.closed_at := CASE WHEN NOT NEW.opened THEN pg_catalog.clock_timestamp() END;
+    ELSIF (NEW.generation, NEW.revision, NEW.targets_digest, NEW.controller_id) IS DISTINCT FROM
+          (OLD.generation, OLD.revision, OLD.targets_digest, OLD.controller_id)
+          OR (OLD.opened AND NOT NEW.opened) THEN
+        NEW.closed_at := CASE WHEN NOT NEW.opened THEN pg_catalog.clock_timestamp() END;
+    ELSIF NOT NEW.opened AND OLD.closed_at IS NULL AND NEW.closed_at IS NOT NULL THEN
+        NEW.closed_at := pg_catalog.clock_timestamp();
+    ELSE
+        NEW.closed_at := OLD.closed_at;
+    END IF;
+    RETURN NEW;
+END
+$checkpoint$;
 
 CREATE OR REPLACE FUNCTION iori_route.guard_request_completion()
 RETURNS trigger
@@ -307,6 +329,8 @@ $capture_retired$;
 
 CREATE OR REPLACE TRIGGER require_durable_write BEFORE INSERT OR UPDATE ON iori_route.routes
     FOR EACH ROW EXECUTE FUNCTION iori_route.require_durable_write();
+CREATE OR REPLACE TRIGGER stamp_closed_fence BEFORE INSERT OR UPDATE ON iori_route.routes
+    FOR EACH ROW EXECUTE FUNCTION iori_route.stamp_closed_fence();
 CREATE OR REPLACE TRIGGER require_durable_write BEFORE INSERT ON iori_route.commands
     FOR EACH ROW EXECUTE FUNCTION iori_route.require_durable_write();
 CREATE OR REPLACE TRIGGER require_durable_write BEFORE INSERT OR UPDATE ON iori_route.requests
@@ -317,6 +341,7 @@ CREATE OR REPLACE TRIGGER guard_request_completion BEFORE INSERT OR UPDATE ON io
     FOR EACH ROW EXECUTE FUNCTION iori_route.guard_request_completion();
 
 ALTER TABLE iori_route.routes ENABLE ALWAYS TRIGGER require_durable_write;
+ALTER TABLE iori_route.routes ENABLE ALWAYS TRIGGER stamp_closed_fence;
 ALTER TABLE iori_route.commands ENABLE ALWAYS TRIGGER require_durable_write;
 ALTER TABLE iori_route.requests ENABLE ALWAYS TRIGGER require_durable_write;
 ALTER TABLE iori_route.retired_snapshots ENABLE ALWAYS TRIGGER require_durable_write;
@@ -325,7 +350,7 @@ ALTER TABLE iori_route.requests ENABLE ALWAYS TRIGGER guard_request_completion;
 REVOKE ALL ON SCHEMA iori_route FROM PUBLIC, iori_route_runtime, iori_route_snapshot_reader, iori_route_snapshot_collector CASCADE;
 REVOKE ALL ON iori_route.routes, iori_route.commands, iori_route.requests
     FROM PUBLIC, iori_route_runtime, iori_route_snapshot_reader, iori_route_snapshot_collector CASCADE;
-REVOKE ALL ON FUNCTION iori_route.require_durable_write(), iori_route.guard_request_completion()
+REVOKE ALL ON FUNCTION iori_route.require_durable_write(), iori_route.guard_request_completion(), iori_route.stamp_closed_fence()
     FROM PUBLIC, iori_route_runtime, iori_route_snapshot_reader, iori_route_snapshot_collector CASCADE;
 REVOKE ALL ON FUNCTION iori_route.snapshot_profile(jsonb, text), iori_route.read_retired(text, jsonb, text[]),
     iori_route.capture_retired(text, jsonb, bigint, bigint, bigint, text, text, text) FROM PUBLIC CASCADE;
@@ -384,8 +409,9 @@ END
 $snapshot_acl$;
 
 REVOKE ALL (scope_key, target_key, scope, generation, revision, targets_digest, controller_id, opened,
-    barrier_digest, edge_version, pool, removed_at_revision, withdrawn_fence_revision) ON iori_route.routes
+    barrier_digest, edge_version, pool, removed_at_revision, withdrawn_fence_revision, closed_at) ON iori_route.routes
     FROM iori_route_snapshot_reader, iori_route_snapshot_collector CASCADE;
+REVOKE ALL (closed_at) ON iori_route.routes FROM PUBLIC, iori_route_runtime CASCADE;
 REVOKE ALL (scope_key, command_id, intent_digest, edge_version) ON iori_route.commands
     FROM iori_route_snapshot_reader, iori_route_snapshot_collector CASCADE;
 REVOKE ALL (scope_key, request_id, backend, dispatch, completed, http_outcome) ON iori_route.requests
@@ -395,7 +421,7 @@ GRANT USAGE ON SCHEMA iori_route TO iori_route_runtime, iori_route_snapshot_read
 GRANT SELECT, INSERT ON iori_route.routes, iori_route.commands, iori_route.requests
     TO iori_route_runtime;
 GRANT UPDATE (generation, revision, targets_digest, controller_id, opened, barrier_digest, edge_version, pool,
-    removed_at_revision, withdrawn_fence_revision)
+    removed_at_revision, withdrawn_fence_revision, closed_at)
     ON iori_route.routes TO iori_route_runtime;
 GRANT UPDATE (completed, http_outcome) ON iori_route.requests TO iori_route_runtime;
 GRANT EXECUTE ON FUNCTION iori_route.snapshot_profile(jsonb, text)

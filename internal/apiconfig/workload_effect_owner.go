@@ -6,7 +6,6 @@ package apiconfig
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"net/http"
 	"slices"
@@ -15,7 +14,6 @@ import (
 	"github.com/PRO-Robotech/iori/internal/controllertarget"
 	"github.com/PRO-Robotech/iori/internal/deploymentrender"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
-	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -304,27 +302,8 @@ func (cfg workloadEffectConfiguration) effectClients(budget time.Duration) (*con
 }
 
 func (cfg workloadEffectConfiguration) signerTrust() (workloadfence.BarrierTrust, error) {
-	verifier, err := cfg.Proofs.load()
-	if err != nil {
-		return workloadfence.BarrierTrust{}, err
-	}
-	seed, err := readMaterial(cfg.Signer.SeedFile, ed25519.SeedSize, true)
-	defer clear(seed)
-	if err != nil || len(seed) != ed25519.SeedSize {
-		return workloadfence.BarrierTrust{}, errors.New("could not load the dedicated workload fence Ed25519 seed")
-	}
-	private := ed25519.NewKeyFromSeed(seed)
-	defer clear(private)
 	scope := FenceScope{Kind: "workloads", TargetID: cfg.TargetID, Mechanism: "fenced_at_owner"}
-	matched := slices.ContainsFunc(cfg.Proofs.Keys, func(key ProofKey[FenceScope]) bool {
-		public, err := decodeProofKey(key.PublicKey)
-		return err == nil && key.Issuer == cfg.Signer.Issuer && key.KeyID == cfg.Signer.KeyID &&
-			bytes.Equal(public, private.Public().(ed25519.PublicKey)) && slices.Contains(key.Scopes, scope)
-	})
-	if !matched {
-		return workloadfence.BarrierTrust{}, errors.New("workload fence signer does not match its installed verification key")
-	}
-	signer, err := fenceproof.NewSigner(cfg.Proofs.Audience, cfg.Signer.Issuer, cfg.Signer.KeyID, private, []fenceproof.Scope{fenceproof.Scope(scope)})
+	verifier, signer, err := loadEffectProofTrust(cfg.Proofs, cfg.Signer, scope, "workload")
 	return workloadfence.BarrierTrust{Verifier: verifier, Signer: signer}, err
 }
 

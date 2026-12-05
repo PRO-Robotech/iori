@@ -20,6 +20,7 @@ PLATFORM = {"os": "linux", "architecture": "amd64"}
 API = "iori-api"
 PLACEMENT_OWNER = "iori-placement-owner"
 RETIRED_ROUTE_OWNER = "iori-retired-route-owner"
+ROUTE_EFFECT_OWNER = "iori-route-effect-owner"
 LAUNCH_ADMISSION = "iori-launch-admission"
 WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
 WORKLOAD_EFFECT_OWNER = "iori-workload-effect-owner"
@@ -33,6 +34,7 @@ V11_IMAGES = V10_IMAGES | {WORKLOAD_EFFECT_OWNER}
 V12_IMAGES = V11_IMAGES | {JOB_EFFECT_OWNER}
 V13_IMAGES = V12_IMAGES | {API}
 V14_IMAGES = V13_IMAGES | {PLACEMENT_OWNER}
+V15_IMAGES = V14_IMAGES | {RETIRED_ROUTE_OWNER}
 RENDERABLE_IMAGES = {
     1: {"iori-portal", "iori-migrate"},
     2: {"iori-portal", "iori-migrate", "iori-registry-owner"},
@@ -48,13 +50,14 @@ RENDERABLE_IMAGES = {
     12: V12_IMAGES,
     13: V13_IMAGES,
     14: V14_IMAGES,
-    15: V14_IMAGES | {RETIRED_ROUTE_OWNER},
+    15: V15_IMAGES,
+    16: V15_IMAGES | {ROUTE_EFFECT_OWNER},
 }
 V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
 NATIVE_COMPONENTS = {
     6: {"iori", "iori-admin"}, 7: V7_NATIVE_COMPONENTS, 8: V7_NATIVE_COMPONENTS, 9: V7_NATIVE_COMPONENTS,
     10: V7_NATIVE_COMPONENTS, 11: V7_NATIVE_COMPONENTS, 12: V7_NATIVE_COMPONENTS, 13: V7_NATIVE_COMPONENTS,
-    14: V7_NATIVE_COMPONENTS, 15: V7_NATIVE_COMPONENTS,
+    14: V7_NATIVE_COMPONENTS, 15: V7_NATIVE_COMPONENTS, 16: V7_NATIVE_COMPONENTS,
 }
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"
@@ -62,6 +65,7 @@ API_MOUNT = "/var/run/iori/api"
 API_SERVICE_PORTS = (("public", 8443, 443), ("private", 9443, 9443))
 PLACEMENT_OWNER_MOUNT = "/var/run/iori/placement-owner"
 RETIRED_ROUTE_OWNER_MOUNT = "/var/run/iori/retired-route-owner"
+ROUTE_EFFECT_OWNER_MOUNT = "/var/run/iori/route-effect-owner"
 POSTGRES_OWNER_PORT = 8443
 POSTGRES_OWNER_MATERIAL = (
     "tls.crt", "tls.key", "ca.crt", "postgres-dsn", "postgres-ca.crt",
@@ -359,6 +363,13 @@ def retired_route_owner(args, revision, digest):
                           optional_material=("capture-postgres-dsn",))
 
 
+def route_effect_owner(args, revision, digest):
+    return postgres_owner(args, revision, digest, (
+        "config.json", *POSTGRES_OWNER_MATERIAL, "iori-target-ca.crt", "iori-target-client.crt",
+        "iori-target-client.key", "controller-bearer", "fence-signing-seed",
+    ))
+
+
 def effect_owner_services(args, revision, digest, ports):
     resources = https_service(args, revision, digest, ports=ports)
     pod = resources["items"][0]["spec"]["template"]["spec"]
@@ -463,9 +474,14 @@ def main():
         "retired-route-owner", help="render the private retired route evidence Deployment, Service and NetworkPolicy",
     )
     retired_route_parser.add_argument("--name", type=service_name, default=RETIRED_ROUTE_OWNER)
+    route_effect_parser = subparsers.add_parser(
+        "route-effect-owner", help="render the private route fence control Deployment, Service and NetworkPolicy",
+    )
+    route_effect_parser.add_argument("--name", type=service_name, default=ROUTE_EFFECT_OWNER)
     for owner_parser, name, mount in (
         (placement_parser, PLACEMENT_OWNER, PLACEMENT_OWNER_MOUNT),
         (retired_route_parser, RETIRED_ROUTE_OWNER, RETIRED_ROUTE_OWNER_MOUNT),
+        (route_effect_parser, ROUTE_EFFECT_OWNER, ROUTE_EFFECT_OWNER_MOUNT),
     ):
         owner_parser.add_argument("--peer", type=network_peer, action="append", default=[],
                                   metavar="NAMESPACE:LABEL=VALUE", help="allow selected pods to reach the mTLS listener")
@@ -530,6 +546,7 @@ def main():
         (api_parser, API, api_service),
         (placement_parser, PLACEMENT_OWNER, placement_owner),
         (retired_route_parser, RETIRED_ROUTE_OWNER, retired_route_owner),
+        (route_effect_parser, ROUTE_EFFECT_OWNER, route_effect_owner),
         (portal_parser, "iori-portal", https_service),
         (registry_parser, "iori-registry-owner", https_service),
         (wal_parser, "iori-wal-owner", wal_owner),
