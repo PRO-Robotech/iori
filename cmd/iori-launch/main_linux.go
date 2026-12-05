@@ -28,7 +28,13 @@ type binding struct {
 }
 
 func main() {
-	if err := launch(os.Args[1:], os.Environ(), openValueVolume); err != nil {
+	var err error
+	if len(os.Args) == 2 && os.Args[1] == "--install" {
+		err = installSelf()
+	} else {
+		err = launch(os.Args[1:], os.Environ(), openValueVolume)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "iori-launch:", err)
 		os.Exit(1)
 	}
