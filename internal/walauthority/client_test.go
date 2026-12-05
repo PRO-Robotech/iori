@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -76,6 +77,16 @@ func TestWALAuthorityCurrentApprovalAndBoundary(t *testing.T) {
 }
 
 func TestWALAuthorityRejectsInvalidOpen(t *testing.T) {
+	t.Run("local sample rejected before transport", func(t *testing.T) {
+		client := testClient(t, func(http.ResponseWriter, *http.Request) {
+			t.Error("local eligibility failure sent a request to the WAL owner")
+		})
+		primary := testPrimary()
+		primary.SynchronousStandbyNames = ""
+		if _, err := client.Open(t.Context(), primary); !errors.Is(err, store.ErrWALSampleIneligible) {
+			t.Fatalf("invalid local eligibility error: %v", err)
+		}
+	})
 	tests := []struct {
 		name   string
 		change func(*wireResponse)

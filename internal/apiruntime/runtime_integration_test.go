@@ -101,6 +101,7 @@ func TestAPIRuntime(t *testing.T) {
 	ports := runtimePorts(t)
 	preconditions, cursors, vaultKeys, policy, fence := runtimeKeys(t)
 	references := newRuntimeReferences(t, &publicRevoked)
+	references.publicOffline = &kanameOffline
 	vault := newRuntimeVault(t, database, policy, references.owners.InstallationID, publicToken, &publicRevoked)
 	cfg := Config{
 		Database: database, PublicKaname: base, PrivateKaname: private, Controllers: runtimeProfiles{},
@@ -286,6 +287,7 @@ func TestAPIRuntime(t *testing.T) {
 			`iori_http_server_handled_total{http_status="404",rpc="unmatched",variant="default"} 2`,
 			`iori_http_server_handling_seconds_count{outcome="ok",rpc="/kacho.cloud.iori.v1.ConfigService/Get",variant="values"} 1`,
 			`iori_http_dependency_unavailable_total{dependency="kaname",rpc="/kacho.cloud.iori.v1.EnvironmentService/Get"} 1`,
+			`iori_http_dependency_unavailable_total{dependency="kaname",rpc="/kacho.cloud.iori.v1.EnvironmentService/ValidateSpec"} 1`,
 			`iori_http_dependency_unavailable_total{dependency="wal_authority",rpc="/kacho.cloud.iori.v1.EnvironmentService/Get"} 1`,
 			`iori_http_dependency_unavailable_total{dependency="route_resolver",rpc="/kacho.cloud.iori.v1.EnvironmentService/ValidateSpec"} 1`,
 			`iori_http_dependency_unavailable_total{dependency="database_resolver",rpc="/kacho.cloud.iori.v1.EnvironmentService/ValidateSpec"} 1`,

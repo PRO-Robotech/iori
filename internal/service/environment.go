@@ -530,10 +530,13 @@ func authorityError(err error) error {
 }
 
 func authorityErrorFrom(err error, source apierror.DependencySource) error {
+	if apierror.SourceOf(err) != "" {
+		return apierror.DependencyFor(source, err)
+	}
 	if errors.Is(err, access.ErrUnauthenticated) {
 		return apierror.Authentication()
 	}
-	if source == "" && apierror.SourceOf(err) == "" {
+	if source == "" {
 		return apierror.Dependency()
 	}
 	return apierror.DependencyFor(source, err)

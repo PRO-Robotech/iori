@@ -31,6 +31,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/apierror"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -162,6 +163,17 @@ func TestPrivateListener(t *testing.T) {
 		if delta == 0 && err != nil || delta == 1 && status.Code(err) != codes.ResourceExhausted {
 			t.Errorf("gRPC limit delta %d: %v", delta, err)
 		}
+	}
+}
+
+func TestPrivateListenerKeepsBackendCredentialFailureUnavailable(t *testing.T) {
+	err := apierror.DependencyFor(apierror.SourceWALAuthority, access.ErrUnauthenticated)
+	got := status.Convert(handlerError(err))
+	if !proto.Equal(got.Proto(), status.Convert(apierror.Dependency()).Proto()) {
+		t.Fatalf("backend credential failure returned %s, want canonical dependency failure", got.Code())
+	}
+	if code := status.Code(handlerError(access.ErrUnauthenticated)); code != codes.Unauthenticated {
+		t.Fatalf("ordinary caller credential rejection returned %s", code)
 	}
 }
 

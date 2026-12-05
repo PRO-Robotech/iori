@@ -268,7 +268,10 @@ func (c owner) revalidate(ctx context.Context, actor access.Actor) error {
 	err := c.verifier.Revalidate(ctx, actor)
 	switch {
 	case ctx.Err() != nil:
-		return apierror.DependencyFor(apierror.SourceKaname, access.ErrUnavailable)
+		if source := apierror.SourceOf(err); source != "" {
+			return apierror.DependencyFor(source, access.ErrUnavailable)
+		}
+		return access.ErrUnavailable
 	case errors.Is(err, access.ErrUnauthenticated), !time.Now().Before(actor.ExpiresAt):
 		return access.ErrUnauthenticated
 	case err != nil:

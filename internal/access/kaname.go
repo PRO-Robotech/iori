@@ -23,6 +23,8 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+
+	"github.com/PRO-Robotech/iori/internal/apierror"
 )
 
 const (
@@ -201,7 +203,11 @@ func (k *Kaname) Authenticate(ctx context.Context, bearer string) (Actor, error)
 		if requestContext.Err() != nil {
 			return fmt.Errorf("%w: Kaname authentication attempt ended", ErrUnavailable)
 		}
-		return k.revalidate(ctx, bearer, jti)
+		err := k.revalidate(ctx, bearer, jti)
+		if errors.Is(err, ErrUnavailable) {
+			return apierror.DependencyFor(apierror.SourceKaname, err)
+		}
+		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, k.timeout)
 	defer cancel()
@@ -349,7 +355,8 @@ func (k *Kaname) checkSubject(ctx context.Context, actor Actor, subjectID, objec
 		Consistency: iamv1.CheckRequest_HIGHER_CONSISTENCY,
 	})
 	if err != nil || reply == nil || ctx.Err() != nil {
-		return false, fmt.Errorf("%w: Kaname permission check (%s)", ErrUnavailable, status.Code(err))
+		return false, apierror.DependencyFor(apierror.SourceKaname,
+			fmt.Errorf("%w: Kaname permission check (%s)", ErrUnavailable, status.Code(err)))
 	}
 	if !time.Now().Before(actor.ExpiresAt) {
 		return false, ErrUnauthenticated

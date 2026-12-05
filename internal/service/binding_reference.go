@@ -94,7 +94,10 @@ func (s *Service) checkBindingReferences(ctx context.Context, actor access.Actor
 	if err != nil {
 		return authorityErrorFrom(err, apierror.SourceDatabaseResolver)
 	}
-	if ctx.Err() != nil || len(results) != len(fields) {
+	if ctx.Err() != nil {
+		return apierror.Dependency()
+	}
+	if len(results) != len(fields) {
 		return apierror.DependencyFor(apierror.SourceDatabaseResolver, nil)
 	}
 	availability := make(map[BindingQuery]bool, len(results))

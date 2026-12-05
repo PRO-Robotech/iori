@@ -24,6 +24,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+
+	"github.com/PRO-Robotech/iori/internal/apierror"
 )
 
 func TestKanameExactAndFresh(t *testing.T) {
@@ -46,7 +48,7 @@ func TestKanameExactAndFresh(t *testing.T) {
 	}
 	fixture.permissionFailure.Store(true)
 	allowed, err = authority.Check(ctx, actor, "iori_environment:env1", "v_writespec")
-	if !errors.Is(err, ErrUnavailable) || allowed {
+	if !errors.Is(err, ErrUnavailable) || allowed || apierror.SourceOf(err) != apierror.SourceKaname {
 		t.Fatalf("peer permission refusal = %v, %v", allowed, err)
 	}
 	actor.SubjectID = "user:other"
@@ -274,8 +276,12 @@ func TestKanameIntrospectionFailures(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			fixture.introspectionReply.Store(&testReply{code: test.code, body: test.body})
-			if _, err := authority.Authenticate(context.Background(), fixture.bearer); !errors.Is(err, test.expect) {
+			_, err := authority.Authenticate(t.Context(), fixture.bearer)
+			if !errors.Is(err, test.expect) {
 				t.Fatalf("authentication error = %v, want %v", err, test.expect)
+			}
+			if test.expect == ErrUnavailable && apierror.SourceOf(err) != apierror.SourceKaname {
+				t.Fatal("unavailable introspection lost its dependency source")
 			}
 		})
 	}

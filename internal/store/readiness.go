@@ -76,7 +76,7 @@ func (s *Store) CheckMutationDurability(ctx context.Context) error {
 		return err
 	}
 	if err := s.authority.Confirm(ctx, approval, session.WALBoundary); err != nil {
-		return fmt.Errorf("%w: confirm readiness boundary: %w", ErrWALUnavailable, err)
+		return walAuthorityFailure("confirm readiness boundary", err)
 	}
 	return ctx.Err()
 }

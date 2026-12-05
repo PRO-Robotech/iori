@@ -31,6 +31,7 @@ const (
 	refActorRevoked
 	refMaxRoutes
 	refRouteUnavailable
+	refLateKanameUnavailable
 )
 
 const runtimeReferenceDeclaration = `{"schemaVersion":"1","components":[{"componentId":"web","kind":"web",` +
@@ -45,6 +46,7 @@ type runtimeReferences struct {
 	routeCalls    atomic.Int32
 	databaseCalls atomic.Int32
 	publicRevoked *atomic.Bool
+	publicOffline *atomic.Bool
 	replace       atomic.Bool
 }
 
@@ -154,6 +156,8 @@ func (f *runtimeReferences) ownerReply(t *testing.T, w http.ResponseWriter, r *h
 		packet.Scope.Address["environmentId"] = "ien-00000000000000002"
 	} else if !route && mode == refActorRevoked {
 		f.publicRevoked.Store(true)
+	} else if !route && mode == refLateKanameUnavailable {
+		f.publicOffline.Store(true)
 	}
 	if mode == refMaxRoutes && route {
 		// 32 serial round trips at this latency exceed the public API budget.
@@ -179,9 +183,11 @@ func (f *runtimeReferences) requireValidation(t *testing.T, public *http.Client,
 		{"forged_scope", refWrongScope, http.StatusServiceUnavailable, "DEPENDENCY_UNAVAILABLE", 1},
 		{"route_outage", refRouteUnavailable, http.StatusServiceUnavailable, "DEPENDENCY_UNAVAILABLE", 0},
 		{"late_actor_revocation", refActorRevoked, http.StatusUnauthorized, "AUTHN_REQUIRED", 1},
+		{"late_kaname_outage", refLateKanameUnavailable, http.StatusServiceUnavailable, "DEPENDENCY_UNAVAILABLE", 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f.publicRevoked.Store(false)
+			f.publicOffline.Store(false)
 			f.fault.Store(test.mode)
 			previousRoute, previousDatabase := f.routeCalls.Load(), f.databaseCalls.Load()
 			code, body := runtimeRefRequest(t, public, http.MethodPost, environmentPath+":validateSpec", token, "", runtimeReferenceDeclaration)
@@ -196,6 +202,7 @@ func (f *runtimeReferences) requireValidation(t *testing.T, public *http.Client,
 		})
 	}
 	f.publicRevoked.Store(false)
+	f.publicOffline.Store(false)
 }
 
 func (f *runtimeReferences) requireMaxRoutes(t *testing.T, public *http.Client, environmentPath, token string) {

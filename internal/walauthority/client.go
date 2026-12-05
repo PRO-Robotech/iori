@@ -31,7 +31,6 @@ var (
 	errInvalidConfig   = errors.New("invalid WAL authority configuration")
 	errUnavailable     = errors.New("WAL authority unavailable")
 	errInvalidResponse = errors.New("invalid WAL authority response")
-	errIneligible      = errors.New("serving primary or WAL boundary is outside the durability requirements")
 	errApprovalChanged = errors.New("WAL authority approval is absent or changed")
 	errFlushUnproven   = errors.New("designated standby flush is unproven")
 	utcInstant         = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?Z$`)
@@ -82,7 +81,7 @@ func (c *Client) Open(ctx context.Context, primary store.Primary) (store.WALAppr
 func (c *Client) Confirm(ctx context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
 	insert := parseLSN(boundary.InsertLSN)
 	if approval.Generation == 0 || !wireID.MatchString(approval.Standby) || approval.Primary != boundary.Primary || insert == 0 {
-		return errIneligible
+		return store.ErrWALSampleIneligible
 	}
 	_, err := c.verify(ctx, wireRequest{
 		Phase: confirmPhase, Primary: wirePrimary(boundary.Primary),
@@ -96,7 +95,7 @@ func (c *Client) verify(ctx context.Context, packet wireRequest, insert uint64) 
 		return store.WALApproval{}, errUnavailable
 	}
 	if packet.Primary.standbyName() == "" {
-		return store.WALApproval{}, errIneligible
+		return store.WALApproval{}, store.ErrWALSampleIneligible
 	}
 	call, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()

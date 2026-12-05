@@ -27,9 +27,13 @@ func (reservationFixtureWAL) Confirm(context.Context, WALApproval, WALBoundary) 
 type readinessFixtureWAL struct {
 	reservationFixtureWAL
 	wrongPrimary bool
+	rejectSample bool
 }
 
 func (w readinessFixtureWAL) Open(ctx context.Context, primary Primary) (WALApproval, error) {
+	if w.rejectSample {
+		return WALApproval{}, ErrWALSampleIneligible
+	}
 	approval, err := w.reservationFixtureWAL.Open(ctx, primary)
 	if w.wrongPrimary {
 		approval.Primary.NodeName = "other-primary"
@@ -103,7 +107,7 @@ func TestW2StoreMigrationAndReservationBoundaries(t *testing.T) {
 		if err := unconfirmed.CheckDatabase(ctx); err != nil {
 			t.Fatalf("database readiness depended on remote flush: %v", err)
 		}
-		if err := unconfirmed.CheckMutationDurability(ctx); !errors.Is(err, ErrWALUnavailable) {
+		if err := unconfirmed.CheckMutationDurability(ctx); !errors.Is(err, ErrWALAuthorityUnavailable) {
 			t.Fatalf("unconfirmed mutation readiness passed: %v", err)
 		}
 		if err := (&Store{pool: admin, authority: reservationFixtureWAL{}}).CheckDatabase(ctx); err == nil {
@@ -124,8 +128,13 @@ func TestW2StoreMigrationAndReservationBoundaries(t *testing.T) {
 			}
 		})
 		fenced := &Store{pool: runtime, authority: readinessFixtureWAL{wrongPrimary: true}}
-		if err := fenced.CheckDatabase(ctx); !errors.Is(err, ErrWALUnavailable) {
+		if err := fenced.CheckDatabase(ctx); !errors.Is(err, ErrWALAuthorityUnavailable) {
 			t.Fatalf("database readiness accepted a different primary: %v", err)
+		}
+		ineligible := &Store{pool: runtime, authority: readinessFixtureWAL{rejectSample: true}}
+		if err := ineligible.CheckDatabase(ctx); !errors.Is(err, ErrWALSampleIneligible) ||
+			!errors.Is(err, ErrWALUnavailable) || errors.Is(err, ErrWALAuthorityUnavailable) {
+			t.Fatalf("readiness misclassified an ineligible local sample: %v", err)
 		}
 		_, err := runtime.Exec(ctx, `UPDATE iori.schema_migrations SET checksum = checksum`)
 		assertReservationSQLState(t, err, "42501")

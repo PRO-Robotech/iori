@@ -190,6 +190,8 @@ func bearerToken(values []string) string {
 
 func handlerError(err error) error {
 	switch {
+	case apierror.SourceOf(err) != "":
+		return apierror.Dependency()
 	case errors.Is(err, access.ErrUnauthenticated), status.Code(err) == codes.Unauthenticated:
 		return apierror.Authentication()
 	case errors.Is(err, access.ErrUnavailable), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), status.Code(err) == codes.Unavailable:

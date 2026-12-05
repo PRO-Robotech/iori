@@ -66,7 +66,7 @@ func (s *Service) checkRouteReferences(ctx context.Context, actor access.Actor, 
 		// a definitive rejection of the caller's credential.
 		source := apierror.SourceOf(err)
 		if source == "" {
-			source = apierror.SourceRouteResolver
+			return apierror.Dependency()
 		}
 		return apierror.DependencyFor(source, nil)
 	}

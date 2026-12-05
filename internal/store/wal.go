@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -37,9 +38,12 @@ type WALAuthority interface {
 	Confirm(context.Context, WALApproval, WALBoundary) error
 }
 
-// ErrWALAuthorityUnavailable distinguishes the external owner from the
-// PostgreSQL connection and local durability checks.
-var ErrWALAuthorityUnavailable = fmt.Errorf("%w: external WAL authority", ErrWALUnavailable)
+var (
+	// ErrWALAuthorityUnavailable identifies failure at the external WAL owner.
+	ErrWALAuthorityUnavailable = fmt.Errorf("%w: external WAL authority", ErrWALUnavailable)
+	// ErrWALSampleIneligible identifies a local sample rejected before a WAL call.
+	ErrWALSampleIneligible = fmt.Errorf("%w: serving primary or WAL boundary is outside the durability requirements", ErrWALUnavailable)
+)
 
 type databaseSession struct {
 	WALBoundary
@@ -68,7 +72,7 @@ func sampleSession(ctx context.Context, db dbQueryRower) (databaseSession, error
 		return databaseSession{}, fmt.Errorf("%w: sample serving session: %w", ErrWALUnavailable, err)
 	}
 	if p.Recovery || !p.FSYNC || !p.FullPageWrites || session.InsertLSN == "" {
-		return databaseSession{}, fmt.Errorf("%w: serving session is outside durability requirements", ErrWALUnavailable)
+		return databaseSession{}, ErrWALSampleIneligible
 	}
 	return session, nil
 }
@@ -76,12 +80,19 @@ func sampleSession(ctx context.Context, db dbQueryRower) (databaseSession, error
 func openWAL(ctx context.Context, authority WALAuthority, primary Primary) (WALApproval, error) {
 	approval, err := authority.Open(ctx, primary)
 	if err != nil {
-		return WALApproval{}, fmt.Errorf("%w: open: %w", ErrWALAuthorityUnavailable, err)
+		return WALApproval{}, walAuthorityFailure("open", err)
 	}
 	if approval.Generation == 0 || approval.Primary != primary || approval.Standby == "" {
 		return WALApproval{}, fmt.Errorf("%w: authorization did not match serving primary", ErrWALAuthorityUnavailable)
 	}
 	return approval, nil
+}
+
+func walAuthorityFailure(phase string, err error) error {
+	if errors.Is(err, ErrWALSampleIneligible) {
+		return fmt.Errorf("%s: %w", phase, err)
+	}
+	return fmt.Errorf("%w: %s: %w", ErrWALAuthorityUnavailable, phase, err)
 }
 
 func (s *Store) protected(ctx context.Context, address Address, isolation pgx.TxIsoLevel, access pgx.TxAccessMode, apply func(pgx.Tx) (bool, error)) error {
@@ -159,7 +170,7 @@ func withWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAutho
 		return fmt.Errorf("%w: database session or primary changed", ErrWALUnavailable)
 	}
 	if err := authority.Confirm(ctx, approval, final.WALBoundary); err != nil {
-		return fmt.Errorf("%w: confirm: %w", ErrWALAuthorityUnavailable, err)
+		return walAuthorityFailure("confirm", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("%w: attempt expired before response: %w", ErrWALUnavailable, err)
