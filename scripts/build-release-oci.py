@@ -22,6 +22,7 @@ LAYER_TYPE = "application/vnd.oci.image.layer.v1.tar"
 NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 LAUNCH_INIT = "iori-launch-init"
 API_COMPONENT = "iori-api"
+PLACEMENT_OWNER = "iori-placement-owner"
 IMAGE_COMPONENTS = (
     "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
     "iori-launch-admission", "iori-workload-plan-owner", "iori-workload-effect-owner", "iori-job-effect-owner",
@@ -165,9 +166,8 @@ def main():
     }
     for name in IMAGE_COMPONENTS:
         components[name] = write_image(bundle, name, binaries / name, revision, epoch, created)
-    components[API_COMPONENT] = write_image(
-        bundle, API_COMPONENT, binaries / API_COMPONENT, revision, epoch, created, cmd=("--help",),
-    )
+    for name in (API_COMPONENT, PLACEMENT_OWNER):
+        components[name] = write_image(bundle, name, binaries / name, revision, epoch, created, cmd=("--help",))
     # The init image packages the same launcher executable and Go build information.
     components[LAUNCH_INIT] = write_image(
         bundle, LAUNCH_INIT, bundle / "bin/iori-launch", revision, epoch, created, entrypoint_args=("--install",),
@@ -180,7 +180,7 @@ def main():
     if not protobuf.is_file() or protobuf.stat().st_size == 0:
         raise ValueError("Expected the generated Iori protobuf descriptor")
     write_json(bundle / "release.json", {
-        "version": 13,
+        "version": 14,
         "artifact": "iori-release-components",
         "sourceRevision": revision,
         "goVersion": go_version,

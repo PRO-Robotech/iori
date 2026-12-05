@@ -1,0 +1,268 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package effectreadback
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/service"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/store"
+)
+
+const (
+	fixedOwnerReader     = "spiffe://d6.test/reader/iori"
+	fixedOtherReader     = "spiffe://d6.test/reader/other"
+	fixedOwnerController = "fixed-controller"
+	fixedOwnerRequestID  = "00000000-0000-4000-8000-000000000001"
+)
+
+func fixedOwnerFixture(t *testing.T) (ownerhttp.Config, transportTestCA, statusevidence.ReadRequest) {
+	t.Helper()
+	targets := []store.FenceTarget{{Kind: "workloads", TargetID: "workloads-a"}, {Kind: "workloads", TargetID: "workloads-b"}}
+	scope := testReadScope(t, targets)
+	scope.AssignmentGeneration = 1
+	scope.SpecRevision = 2
+	address := FixedPlacementAddress{AccountID: scope.Address.AccountID, ProjectID: scope.Address.ProjectID,
+		ApplicationID: scope.Address.ApplicationID, EnvironmentID: scope.Address.EnvironmentID}
+	otherAddress := address
+	otherAddress.EnvironmentID = "ien-00000000000000002"
+	handler, err := NewPlacementOwner(placementTestInstallation, 0, []FixedPlacementProfile{
+		{Address: address, Readers: []string{fixedOwnerReader}, Controllers: []string{fixedOwnerController},
+			Targets: targets, WorkloadTargetID: "workloads-a", RetiredWorkloads: []FixedPlacementRetiredWorkload{{
+				ComponentID: "worker", ComponentKind: "worker", RemovedAtRevision: "2", SnapshotID: "removed-worker",
+				Generation: "1", SpecRevision: "2", TargetID: "workloads-b", Slots: []FixedPlacementRetiredSlot{{
+					TargetID: "workloads-b", ClusterID: "cluster", NamespaceUID: "ns", DeploymentUID: "worker-deployment",
+				}},
+			}}},
+		{Address: otherAddress, Readers: []string{fixedOtherReader}, Controllers: []string{fixedOwnerController},
+			Targets: targets, WorkloadTargetID: "workloads-a"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca := newTransportTestCA(t)
+	config := placementOwnerConfig(t, ca, handler.ServeHTTP)
+	items := []statusevidence.ReadItem{
+		{ID: "item-a", Kind: statusevidence.KindInstances, ComponentID: "web", InstanceIDs: []string{"pod-a"},
+			ObservedAt: time.Date(2026, time.December, 5, 10, 0, 0, 0, time.UTC)},
+	}
+	return config, ca, statusevidence.ReadRequest{Scope: scope, ProtectedTargets: targets, Items: items}
+}
+
+func TestFixedPlacementOwnerInteroperatesWithGoClients(t *testing.T) {
+	config, ca, request := fixedOwnerFixture(t)
+	planner, err := NewAssignmentPlanner(placementTestInstallation, config, request.ProtectedTargets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := service.AssignmentPlanQuery{Address: request.Scope.Address, ControllerSubjectID: fixedOwnerController, Generation: 1}
+	plan, err := planner.PlanAssignment(t.Context(), query)
+	if err != nil || plan.Generation != 1 || plan.Revision != 0 || plan.Outdated || !slices.Equal(plan.Targets, request.ProtectedTargets) {
+		t.Fatalf("initial assignment failed: %+v, %v", plan, err)
+	}
+	pinned := query
+	pinned.Latest = &store.AssignmentRecord{ControllerSubjectID: query.ControllerSubjectID, Generation: query.Generation,
+		Targets: plan.Targets, TargetsDigest: request.Scope.ProtectedTargetsDigest}
+	pinned.Active = pinned.Latest
+	pinned.PinnedTargetsDigest = pinned.Latest.TargetsDigest
+	rechecked, err := planner.PlanAssignment(t.Context(), pinned)
+	if err != nil || rechecked.Outdated || !slices.Equal(rechecked.Targets, plan.Targets) {
+		t.Fatalf("pinned assignment failed: %+v, %v", rechecked, err)
+	}
+	client, err := NewPlacement(placementTestInstallation, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := client.ResolveReadTargets(t.Context(), request)
+	if err != nil || !slices.Equal(rows, []TargetSelection{{ItemID: request.Items[0].ID, Target: plan.Targets[0]}}) {
+		t.Fatalf("read target resolution failed: %+v, %v", rows, err)
+	}
+	historical := request
+	historical.Items = []statusevidence.ReadItem{{ID: "retired", Kind: statusevidence.KindRetiredWorkload,
+		ComponentID: "worker", ComponentKind: "worker", SnapshotID: "removed-worker", RemovedAtRevision: 2}}
+	coverage, err := jcsDigest([]byte(`[{"clusterId":"cluster","deploymentUid":"worker-deployment","namespaceUid":"ns","targetId":"workloads-b"}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err = client.ResolveReadTargets(t.Context(), historical)
+	if err != nil || !slices.Equal(rows, []TargetSelection{{ItemID: "retired", Target: plan.Targets[1], CoverageDigest: coverage}}) {
+		t.Fatalf("historical workload resolution failed: %+v, %v", rows, err)
+	}
+	historical.Scope.SpecRevision++
+	if rows, err := client.ResolveReadTargets(t.Context(), historical); err == nil || len(rows) != 0 {
+		t.Fatalf("history resolved under a different revision: %+v, %v", rows, err)
+	}
+	config.ClientCertificate = ca.issue(t, x509.ExtKeyUsageClientAuth, "", fixedOtherReader)
+	wrongPeer, err := NewPlacement(placementTestInstallation, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := wrongPeer.ResolveReadTargets(t.Context(), request); err == nil || len(rows) != 0 {
+		t.Fatalf("peer for the other environment resolved targets: %+v, %v", rows, err)
+	}
+	request.Scope.Address.EnvironmentID = "ien-00000000000000002"
+	if rows, err := wrongPeer.ResolveReadTargets(t.Context(), request); err != nil || len(rows) != 1 {
+		t.Fatalf("other peer failed in its own environment: %+v, %v", rows, err)
+	}
+	if rows, err := client.ResolveReadTargets(t.Context(), request); err == nil || len(rows) != 0 {
+		t.Fatalf("first peer resolved targets across environments: %+v, %v", rows, err)
+	}
+}
+
+func TestFixedPlacementOwnerRejectsMalformedPlan(t *testing.T) {
+	config, ca, request := fixedOwnerFixture(t)
+	scope, ok := assignmentScope(placementTestInstallation, service.AssignmentPlanQuery{
+		Address: request.Scope.Address, ControllerSubjectID: fixedOwnerController, Generation: 1,
+	})
+	if !ok {
+		t.Fatal("invalid assignment scope fixture")
+	}
+	raw := func(state string) string {
+		digest, err := jcsDigest([]byte(state))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fixedOwnerMarshal(t, assignmentPlannerObservedRequest{Version: 1, RequestID: fixedOwnerRequestID,
+			Scope: scope, State: json.RawMessage(state), StateDigest: digest})
+	}
+	valid := raw(`{"routeRetirements":[]}`)
+	scope.SpecRevision = 2
+	const declaration = `{"digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","components":[{"componentId":"front","kind":"web"}]}`
+	declared := raw(`{"routeRetirements":[],"desired":` + declaration + `}`)
+	scope.SpecRevision = 0
+	for _, tc := range []struct {
+		name, body string
+		status     int
+	}{
+		{"valid", valid, http.StatusOK},
+		{"valid declaration", declared, http.StatusOK},
+		{"reordered state with original digest", strings.Replace(declared, `{"routeRetirements":[],"desired":`+declaration+`}`, `{"desired":`+declaration+`,"routeRetirements":[]}`, 1), http.StatusOK},
+		{"missing zero revision", strings.Replace(valid, `,"specRevision":"0"`, "", 1), http.StatusBadRequest},
+		{"noncanonical revision", strings.Replace(valid, `"specRevision":"0"`, `"specRevision":"00"`, 1), http.StatusBadRequest},
+		{"explicit empty pin", strings.Replace(valid, `"specRevision":"0"`, `"specRevision":"0","pinnedTargetsDigest":""`, 1), http.StatusBadRequest},
+		{"duplicate nested field", strings.Replace(valid, `"routeRetirements":[]`, `"routeRetirements":[],"routeRetirements":[]`, 1), http.StatusBadRequest},
+		{"missing required state array", raw(`{}`), http.StatusBadRequest},
+		{"explicit false overflow marker", raw(`{"routeRetirements":[],"moreWorkloadRetirements":false}`), http.StatusBadRequest},
+		{"explicit empty optional array", raw(`{"routeRetirements":[],"workloadRetirements":[]}`), http.StatusBadRequest},
+		{"altered state with original digest", strings.Replace(declared, `"componentId":"front"`, `"componentId":"other"`, 1), http.StatusBadRequest},
+		{"skipped first generation", strings.Replace(valid, `"generation":"1"`, `"generation":"2"`, 1), http.StatusBadRequest},
+		{"unapproved controller", strings.Replace(valid, fixedOwnerController, "other-controller", 1), http.StatusServiceUnavailable},
+		{"wrong installation", strings.Replace(valid, `"installationId":"`+placementTestInstallation+`"`, `"installationId":"other-installation"`, 1), http.StatusForbidden},
+		{"mismatched UUID variant", strings.Replace(valid, fixedOwnerRequestID, "00000000-0000-4000-7000-000000000001", 1), http.StatusBadRequest},
+		{"body exceeds limit", valid + strings.Repeat(" ", maxOwnerBodyBytes), http.StatusRequestEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixedOwnerPost(t, config, assignmentPlanPath, tc.body, tc.status)
+		})
+	}
+	for _, uris := range [][]string{{fixedOwnerReader, fixedOtherReader}, {fixedOwnerReader + "#"}} {
+		config.ClientCertificate = ca.issue(t, x509.ExtKeyUsageClientAuth, "", uris...)
+		fixedOwnerPost(t, config, assignmentPlanPath, valid, http.StatusForbidden)
+	}
+}
+
+func TestFixedPlacementOwnerRejectsEntireResolutionBatch(t *testing.T) {
+	config, _, request := fixedOwnerFixture(t)
+	scope, err := newWireScope(placementTestInstallation, request.Scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selector, err := selectorFor(request.Items[0], request.Scope.SpecRevision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := marshalPlacementItem(selector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const selectorJSON = `{"componentId":"web","instanceIds":["pod-a"],"observedAt":"2026-12-05T10:00:00.000000000Z"}`
+	newItem := func(id, kind, data string) json.RawMessage {
+		item := placementItem{ItemID: id, Kind: kind, Selector: json.RawMessage(data)}
+		digest, err := jcsDigest([]byte(fixedOwnerMarshal(t, item)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		item.SelectorDigest = digest
+		return json.RawMessage(fixedOwnerMarshal(t, item))
+	}
+	packet := placementRequest{Version: 1, RequestID: fixedOwnerRequestID, Scope: scope, Items: []json.RawMessage{raw}}
+	fixedOwnerPost(t, config, placementPath, fixedOwnerMarshal(t, packet), http.StatusOK)
+	for _, tc := range []struct {
+		name, body string
+		status     int
+	}{
+		{"duplicate item", string(raw), http.StatusBadRequest},
+		{"altered selector with original digest", strings.Replace(string(newItem("item-b", "instances", selectorJSON)), "pod-a", "pod-b", 1), http.StatusBadRequest},
+		{"correct digest but invalid calendar date", string(newItem("item-b", "instances", strings.Replace(selectorJSON, "12-05", "02-31", 1))), http.StatusBadRequest},
+		{"correct digest but repeated instance id", string(newItem("item-b", "instances", strings.Replace(selectorJSON, `"pod-a"`, `"pod-a","pod-a"`, 1))), http.StatusBadRequest},
+		{"correct digest but invalid retired route revision", string(newItem("item-b", "retired_route", `{"ref":{"id":"front","version":"v1"},"removedAtRevision":"3","destinationSnapshotId":"snapshot"}`)), http.StatusBadRequest},
+		{"legal selector with no configured owner", string(newItem("item-b", "route", `{"componentId":"web","ref":{"id":"front","version":"v1"},"destinationSnapshotId":"snapshot"}`)), http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := packet
+			bad.Items = []json.RawMessage{raw, json.RawMessage(tc.body)}
+			fixedOwnerPost(t, config, placementPath, fixedOwnerMarshal(t, bad), tc.status)
+		})
+	}
+	wrongPin := packet
+	wrongPin.Scope.ProtectedTargetsDigest = "sha256:" + strings.Repeat("0", 64)
+	fixedOwnerPost(t, config, placementPath, fixedOwnerMarshal(t, wrongPin), http.StatusServiceUnavailable)
+	empty := packet
+	empty.Items = []json.RawMessage{}
+	fixedOwnerPost(t, config, placementPath, fixedOwnerMarshal(t, empty), http.StatusBadRequest)
+	overLimit := packet
+	overLimit.Items = make([]json.RawMessage, maxBatchItems+1)
+	for index := range overLimit.Items {
+		overLimit.Items[index] = newItem(fmt.Sprintf("item-%d", index), "instances", selectorJSON)
+	}
+	fixedOwnerPost(t, config, placementPath, fixedOwnerMarshal(t, overLimit), http.StatusBadRequest)
+	overLimit.Items = overLimit.Items[:maxBatchItems]
+	fixedOwnerPost(t, config, placementPath, fixedOwnerMarshal(t, overLimit), http.StatusOK)
+}
+
+func fixedOwnerMarshal(t *testing.T, value any) string {
+	t.Helper()
+	data, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func fixedOwnerPost(t *testing.T, config ownerhttp.Config, path, body string, status int) {
+	t.Helper()
+	transport := &http.Transport{TLSClientConfig: &tls.Config{
+		MinVersion: tls.VersionTLS12, RootCAs: config.RootCAs, Certificates: []tls.Certificate{config.ClientCertificate},
+	}}
+	t.Cleanup(transport.CloseIdleConnections)
+	client := &http.Client{Transport: transport, Timeout: 3 * time.Second}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, config.Origin+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != status || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("HTTP %d, want %d: %s (%v)", resp.StatusCode, status, data, err)
+	}
+	if status != http.StatusOK && (json.Valid(data) || strings.Contains(string(data), "item-a")) {
+		t.Fatalf("failed packet returned partial results: %s", data)
+	}
+}

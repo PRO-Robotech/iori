@@ -165,8 +165,7 @@ func (c Config) validateKubernetesProfile() error {
 		{"private", c.Private.Address, "9443"},
 		{"ops", c.Ops.Address, "8081"},
 	} {
-		host, port, err := net.SplitHostPort(listener.address)
-		if err != nil || port != listener.port || (host != "" && host != "0.0.0.0" && host != "::") {
+		if !kubernetesPodPort(listener.address, listener.port) {
 			return fmt.Errorf("Kubernetes API %s must listen on all Pod addresses on port %s", listener.name, listener.port)
 		}
 	}
@@ -177,4 +176,9 @@ func (c Config) validateKubernetesProfile() error {
 		return errors.New("Kubernetes API shutdownTimeout must be at most 25s")
 	}
 	return nil
+}
+
+func kubernetesPodPort(address, expectedPort string) bool {
+	host, port, err := net.SplitHostPort(address)
+	return err == nil && port == expectedPort && (host == "" || host == "0.0.0.0" || host == "::")
 }

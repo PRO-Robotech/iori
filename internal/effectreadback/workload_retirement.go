@@ -69,22 +69,27 @@ func workloadRetirementCoverageDigest(slots []retiredWorkloadSlotData) (string, 
 	}
 	identities := make([]retiredWorkloadSlotIdentity, len(slots))
 	for i, slot := range slots {
-		if !referencePattern.MatchString(slot.TargetID) || !referencePattern.MatchString(slot.ClusterID) ||
-			!referencePattern.MatchString(slot.NamespaceUID) || !referencePattern.MatchString(slot.DeploymentUID) {
-			return "", errMalformedEvidence
-		}
 		switch slot.Disposition {
 		case "drained", "never_applied", "adopted":
 		default:
 			return "", errMalformedEvidence
 		}
-		identity := retiredWorkloadSlotIdentity{
+		identities[i] = retiredWorkloadSlotIdentity{
 			TargetID: slot.TargetID, ClusterID: slot.ClusterID, NamespaceUID: slot.NamespaceUID, DeploymentUID: slot.DeploymentUID,
+		}
+	}
+	return retiredWorkloadIdentitiesDigest(identities)
+}
+
+func retiredWorkloadIdentitiesDigest(identities []retiredWorkloadSlotIdentity) (string, error) {
+	for i, identity := range identities {
+		if !referencePattern.MatchString(identity.TargetID) || !referencePattern.MatchString(identity.ClusterID) ||
+			!referencePattern.MatchString(identity.NamespaceUID) || !referencePattern.MatchString(identity.DeploymentUID) {
+			return "", errMalformedEvidence
 		}
 		if i > 0 && compareRetiredWorkloadSlotIdentities(identities[i-1], identity) >= 0 {
 			return "", errMalformedEvidence
 		}
-		identities[i] = identity
 	}
 	raw, err := json.Marshal(identities)
 	if err != nil {
