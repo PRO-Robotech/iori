@@ -92,7 +92,7 @@ func workloadProfileKeyFor(scope wireScope, item placedItem, instance statusevid
 	// An instance with bindings already needs a profile ID at wire decode.
 	// Historical instances keep their owner's recorded facts. The report's
 	// inventory and placement only select the profile for this exact scope.
-	if instance.ProfileID == "" || instance.Generation != int64(scope.AssignmentGeneration) || instance.Revision != int64(scope.SpecRevision) {
+	if !instance.Ready || instance.ProfileID == "" || instance.Generation != int64(scope.AssignmentGeneration) || instance.Revision != int64(scope.SpecRevision) {
 		return workloadProfileKey{}, false
 	}
 	return workloadProfileKey{

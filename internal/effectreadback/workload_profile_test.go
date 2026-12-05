@@ -100,6 +100,8 @@ func TestReadStatusEvidenceProfileQueriesUseOnlyExactInstances(t *testing.T) {
 	profileID, previous := statusProfileID, "previous-profile"
 	withoutBindings := []bindingData{}
 	withBindings := testStatusProfileBindings()
+	notReady := testProfileInstance("pod-1", &profileID, withBindings, 5, 9)
+	notReady.Ready = new(bool)
 	for _, test := range []struct {
 		name        string
 		instances   []instanceData
@@ -107,6 +109,7 @@ func TestReadStatusEvidenceProfileQueriesUseOnlyExactInstances(t *testing.T) {
 	}{
 		{"unbound without profile", []instanceData{testProfileInstance("pod-1", nil, withoutBindings, 5, 9)}, false},
 		{"unbound with profile", []instanceData{testProfileInstance("pod-1", &profileID, withoutBindings, 5, 9)}, true},
+		{"owner already disproved readiness", []instanceData{notReady}, false},
 		{"old generation is historical", []instanceData{testProfileInstance("pod-1", &previous, withBindings, 4, 9)}, false},
 		{"old revision is historical", []instanceData{testProfileInstance("pod-1", &previous, withBindings, 5, 8)}, false},
 		{"mixed generations and revisions", []instanceData{
