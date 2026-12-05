@@ -198,9 +198,15 @@ func testVerifiedPoolOwner(t *testing.T, admin *pgxpool.Pool, config *pgxpool.Co
 		_, err := owner.ChangeVerifiedPool(ctx, fence, expiring)
 		attempt <- err
 	}()
-	awaitRouteLedgerLockWait(t, ctx, admin, blocker, expiring.Selection.ObservedAt.Add(PoolObservationLifetime))
-	if err := <-attempt; !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("command waiting for its receipt past the deadline returned %v", err)
+	deadline := expiring.Selection.ObservedAt.Add(PoolObservationLifetime)
+	awaitRouteLedgerLockWait(t, ctx, admin, blocker, deadline)
+	select {
+	case err := <-attempt:
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("command waiting for its receipt past the deadline returned %v", err)
+		}
+	case <-time.After(time.Until(deadline) + 2*time.Second):
+		t.Fatal("expired command kept waiting on the locked receipt table")
 	}
 	if err := receiptLock.Rollback(ctx); err != nil {
 		t.Fatal(err)

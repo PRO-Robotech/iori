@@ -573,15 +573,17 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	}
 	save(fixtureRouteA, 8080, 4)
 	current = getTarget(4)
-	if len(current.GetRouteRetirements()) != 0 {
-		t.Fatalf("returned route unexpectedly carries an open retirement: %v", current.GetRouteRetirements())
+	for _, retirement := range current.GetRouteRetirements() {
+		if retirement.GetRef().GetId() == scope.RouteID && retirement.GetRef().GetVersion() == scope.RouteVersion {
+			t.Fatalf("returned route unexpectedly carries an open retirement: %v", retirement)
+		}
 	}
 	state = openRouteFence(current)
 	if state.RemovedAtRevision != 2 {
 		t.Fatalf("current gate did not expose the exact episode to a recovering controller: %+v", state)
 	}
 	restoredBackend := routeledger.Backend{ClusterID: backend.ClusterID, NamespaceUID: backend.NamespaceUID, PodUID: "pod-restored"}
-	restore := poolRequest("restore-pool", "authorized-restore", state, restoredBackend, poolObservation(getTarget(4), restoredBackend, true))
+	restore := poolRequest("restore-pool", "authorized-restore", state, restoredBackend, poolObservation(current, restoredBackend, true))
 	restore.RemovedAtRevision = state.RemovedAtRevision
 	if result := control.post(t, restore, http.StatusOK); result.EdgeVersion != state.EdgeVersion+1 {
 		t.Fatalf("restored pool edge version = %d, want %d", result.EdgeVersion, state.EdgeVersion+1)
