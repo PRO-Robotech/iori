@@ -189,6 +189,9 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	if usesHeavyQueryPool(rpc, r.URL.RawQuery) {
+		ctx = store.WithHeavyQuery(ctx)
+	}
 	authorized, cancelAuthorization := context.WithDeadline(ctx, actor.ExpiresAt)
 	defer cancelAuthorization()
 	raw, err := readBody(bodyWriter, r, shape)
@@ -209,6 +212,23 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	req.Body = io.NopCloser(bytes.NewReader(raw))
 	req.Header = http.Header{"Content-Type": {"application/json"}}
 	e.next.ServeHTTP(w, req)
+}
+
+func usesHeavyQueryPool(rpc, query string) bool {
+	switch rpc {
+	case ioriv1.ApplicationService_List_FullMethodName, ioriv1.EnvironmentService_List_FullMethodName,
+		ioriv1.EnvironmentService_ValidateSpec_FullMethodName, ioriv1.EnvironmentService_ReplaceSpec_FullMethodName,
+		ioriv1.EnvironmentService_ListSpecRevisions_FullMethodName, ioriv1.EnvironmentService_ListAuditEvents_FullMethodName,
+		ioriv1.SecretService_List_FullMethodName, ioriv1.SecretService_Create_FullMethodName,
+		ioriv1.SecretService_ReadValue_FullMethodName, ioriv1.SecretService_Update_FullMethodName, ioriv1.SecretService_Delete_FullMethodName,
+		ioriv1.ConfigService_List_FullMethodName, ioriv1.ConfigService_Create_FullMethodName,
+		ioriv1.ConfigService_Update_FullMethodName, ioriv1.ConfigService_Delete_FullMethodName:
+		return true
+	case ioriv1.ConfigService_Get_FullMethodName:
+		return query == "includeValues=true"
+	default:
+		return false
+	}
 }
 
 func (e *edge) route(method, path string) (protoreflect.MessageDescriptor, string, bool) {

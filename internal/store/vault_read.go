@@ -53,7 +53,7 @@ func (s *Store) LocateVaultItem(ctx context.Context, kind, itemID string) (*Vaul
 		creator_id, creator_kind, creator_client_id FROM iori.locate_vault_item($1, $2)`
 	item := VaultItem{ID: itemID, Kind: kind, Creator: new(Creator)}
 	var source time.Time
-	err := s.pool.QueryRow(ctx, query, kind, itemID).Scan(&item.Address.AccountID, &item.Address.ProjectID,
+	err := s.requestPool(ctx).QueryRow(ctx, query, kind, itemID).Scan(&item.Address.AccountID, &item.Address.ProjectID,
 		&item.Address.ApplicationID, &item.Address.EnvironmentID, &source, &item.DeletedAt, &item.Creator.SubjectID,
 		&item.Creator.SubjectKind, &item.Creator.ClientID)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -186,7 +186,7 @@ func (s *Store) locateVaultReceipt(ctx context.Context, operationID string) (*Re
 		subject_id, subject_kind, client_id, kind, item_id, action FROM iori.locate_vault_receipt($1)`
 	scope := ReceiptScope{ID: operationID, Audience: PublicAudience}
 	var action string
-	err := s.pool.QueryRow(ctx, query, operationID).Scan(&scope.Address.AccountID, &scope.Address.ProjectID,
+	err := s.requestPool(ctx).QueryRow(ctx, query, operationID).Scan(&scope.Address.AccountID, &scope.Address.ProjectID,
 		&scope.Address.ApplicationID, &scope.Address.EnvironmentID, &scope.OwnerAccountID, &scope.SubjectID,
 		&scope.SubjectKind, &scope.ClientID, &scope.VaultKind, &scope.VaultItemID, &action)
 	var postgres *pgconn.PgError

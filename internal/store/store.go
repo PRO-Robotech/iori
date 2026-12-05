@@ -93,6 +93,8 @@ type ReceiptScope struct {
 
 type Store struct {
 	pool      *pgxpool.Pool
+	heavy     *pgxpool.Pool
+	reports   *pgxpool.Pool
 	authority WALAuthority
 }
 
@@ -100,7 +102,7 @@ func New(pool *pgxpool.Pool, authority WALAuthority) (*Store, error) {
 	if pool == nil || authority == nil {
 		return nil, errors.New("store requires a PostgreSQL pool and WAL authority")
 	}
-	return &Store{pool: pool, authority: authority}, nil
+	return &Store{pool: pool, heavy: pool, reports: pool, authority: authority}, nil
 }
 
 // CheckRuntime verifies that the connection login can use only the runtime path.
@@ -137,7 +139,7 @@ func (s *Store) GetApplication(ctx context.Context, applicationID string) (Appli
 		creator_id, creator_kind, creator_client_id FROM iori.locate_application($1)`
 	var app Application
 	var creator creatorColumns
-	err := s.pool.QueryRow(ctx, query, applicationID).Scan(&app.Address.AccountID, &app.Address.ProjectID,
+	err := s.requestPool(ctx).QueryRow(ctx, query, applicationID).Scan(&app.Address.AccountID, &app.Address.ProjectID,
 		&app.Address.ApplicationID, &app.Name, &app.CreatedAt, &app.Confirmed,
 		&creator.id, &creator.kind, &creator.clientID)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -157,7 +159,7 @@ func (s *Store) GetEnvironment(ctx context.Context, environmentID string) (Envir
 		name, created_at, confirmed, required_platforms, creator_id, creator_kind, creator_client_id,
 		trusted_build_policy_id, trusted_build_policy_revision, trusted_build_generation
 		FROM iori.locate_environment($1) CROSS JOIN iori.locate_environment_trusted_build($1)`
-	env, err := scanEnvironment(s.pool.QueryRow(ctx, query, environmentID))
+	env, err := scanEnvironment(s.requestPool(ctx).QueryRow(ctx, query, environmentID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Environment{}, ErrNotFound
 	}
@@ -273,7 +275,7 @@ func (s *Store) LocateReceipt(ctx context.Context, operationID string) (*Receipt
 	const query = `SELECT operation_id, subject_id, subject_kind, client_id, rpc, audience,
 		account_id, project_id, application_id, environment_id, owner_account_id FROM iori.locate_receipt($1)`
 	var scope ReceiptScope
-	err := s.pool.QueryRow(ctx, query, operationID).Scan(&scope.ID, &scope.SubjectID, &scope.SubjectKind,
+	err := s.requestPool(ctx).QueryRow(ctx, query, operationID).Scan(&scope.ID, &scope.SubjectID, &scope.SubjectKind,
 		&scope.ClientID, &scope.RPC, &scope.Audience, &scope.Address.AccountID, &scope.Address.ProjectID,
 		&scope.Address.ApplicationID, &scope.Address.EnvironmentID, &scope.OwnerAccountID)
 	if errors.Is(err, pgx.ErrNoRows) {

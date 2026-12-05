@@ -72,7 +72,7 @@ func (s *Store) GetRegistration(ctx context.Context, rpc, resourceID string) (Re
 		const query = `SELECT account_id, project_id, application_id, environment_id, created_at,
 			confirmed, parent_confirmed, creator_id, creator_kind, creator_client_id
 			FROM iori.locate_environment_registration($1)`
-		return scanRegistration(s.pool.QueryRow(ctx, query, resourceID))
+		return scanRegistration(s.requestPool(ctx).QueryRow(ctx, query, resourceID))
 	default:
 		return Registration{}, ErrNotFound
 	}

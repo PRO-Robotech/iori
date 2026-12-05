@@ -63,6 +63,7 @@ func (c *Controller) ReportStatus(ctx context.Context, request *ioriv1.ReportSta
 	if !idempotencyPattern.MatchString(caller.idempotencyKey) {
 		return nil, apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/idempotencyKey", "FORMAT", "provide a valid idempotency key")
 	}
+	ctx = store.WithControllerReport(ctx)
 	address, err := s.authorizedStatusAddress(ctx, caller, request.GetEnvironmentId())
 	if err != nil {
 		return nil, err

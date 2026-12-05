@@ -96,7 +96,7 @@ func walAuthorityFailure(phase string, err error) error {
 }
 
 func (s *Store) protected(ctx context.Context, address Address, isolation pgx.TxIsoLevel, access pgx.TxAccessMode, apply func(pgx.Tx) (bool, error)) error {
-	return WithWAL(ctx, s.pool, s.authority, isolation, access, func(tx pgx.Tx) (bool, error) {
+	return WithWAL(ctx, s.requestPool(ctx), s.authority, isolation, access, func(tx pgx.Tx) (bool, error) {
 		const scope = `SELECT pg_catalog.set_config('iori.account_id', $1, true),
 			pg_catalog.set_config('iori.project_id', $2, true),
 			pg_catalog.set_config('iori.application_id', $3, true),

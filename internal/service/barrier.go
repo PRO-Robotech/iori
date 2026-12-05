@@ -59,6 +59,7 @@ func (c *Controller) ReportAssignmentBarrier(ctx context.Context, request *ioriv
 	if !idempotencyPattern.MatchString(caller.idempotencyKey) {
 		return nil, apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/idempotencyKey", "FORMAT", "provide a valid idempotency key")
 	}
+	ctx = store.WithControllerReport(ctx)
 	address, err := s.authorizedBarrierAddress(ctx, caller, request.GetEnvironmentId())
 	if err != nil {
 		return nil, err

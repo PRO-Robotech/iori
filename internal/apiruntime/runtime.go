@@ -88,7 +88,7 @@ type Authorities struct {
 
 type Runtime struct {
 	server *apiserver.Server
-	pool   *pgxpool.Pool
+	pools  *runtimePools
 	public *access.Kaname
 	worker *access.Kaname
 }
@@ -140,21 +140,22 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	pool, err := store.OpenRuntimePool(startup, cfg.Database)
+	pools, err := openRuntimePools(startup, cfg.Database, authorities.WAL)
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
 		if err != nil {
-			pool.Close()
+			pools.close()
 		}
 	}()
-	repository, err := store.New(pool, authorities.WAL)
+	repository, err := store.NewWithRequestPools(pools.ordinary, pools.heavy, pools.reports, authorities.WAL)
 	if err != nil {
 		return nil, err
 	}
-	if err := repository.CheckSchema(startup); err != nil {
-		return nil, fmt.Errorf("verify PostgreSQL startup schema: %w", err)
+	probeStore, err := store.New(pools.probes, authorities.WAL)
+	if err != nil {
+		return nil, err
 	}
 	vault, err := cfg.Vault.open(cfg.Registration, authorities.Vault, public, repository)
 	if err != nil {
@@ -180,8 +181,10 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 		cfg.Listeners.Maintenance = maintenance.Listener
 	}
 	metrics := prometheus.NewRegistry()
-	if err := metrics.Register(db.NewPoolStatsCollector("iori", "runtime", pool)); err != nil {
-		return nil, errors.New("could not configure PostgreSQL metrics")
+	for _, entry := range pools.entries() {
+		if err := metrics.Register(db.NewPoolStatsCollector("iori", entry.name, *entry.pool)); err != nil {
+			return nil, errors.New("could not configure PostgreSQL metrics")
+		}
 	}
 	publicMetrics, err := apihttp.NewMetrics(metrics)
 	if err != nil {
@@ -193,19 +196,19 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 	}
 	host, err := apiserver.New(cfg.Listeners, apiserver.Dependencies{
 		Service: svc, PublicAuthority: public, PrivateAuthority: worker, ControllerVerifier: controller,
-		CheckDatabase: repository.CheckDatabase, CheckMutationDurability: repository.CheckMutationDurability,
+		CheckDatabase: probeStore.CheckDatabase, CheckMutationDurability: probeStore.CheckMutationDurability,
 		Metrics: promhttp.HandlerFor(metrics, promhttp.HandlerOpts{}), PublicMetrics: publicMetrics, PrivateMetrics: privateMetrics,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &Runtime{server: host, pool: pool, public: public, worker: worker}, nil
+	return &Runtime{server: host, pools: pools, public: public, worker: worker}, nil
 }
 
 func (r *Runtime) Run(ctx context.Context) error { return r.server.Run(ctx) }
 
 func (r *Runtime) Close() error {
-	r.pool.Close()
+	r.pools.close()
 	return errors.Join(r.public.Close(), r.worker.Close())
 }
 
