@@ -230,9 +230,10 @@ func birthJournalFixture(t *testing.T) (string, RuntimeConfig, ManifestBirth, ne
 
 func privateBirthJournalDir(t *testing.T) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "journal")
-	if err := os.Mkdir(path, 0700); err != nil {
+	path, err := os.MkdirTemp("", "iori-birth-journal-")
+	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = os.RemoveAll(path) })
 	return path
 }

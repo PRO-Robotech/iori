@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -37,22 +38,27 @@ type ManifestBirthJournal struct {
 // must have been provisioned on the node. Existing epochs remain closed even
 // when the containerd process survived the loss of the CREATE authority.
 func OpenManifestBirthJournal(ctx context.Context, path string, scope ManifestBirthScope, runtime RuntimeConfig) (*ManifestBirthJournal, error) {
-	if !scope.valid() || !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" ||
-		!filepath.IsAbs(runtime.Socket) || filepath.Clean(runtime.Socket) != runtime.Socket || runtime.Socket == "/" ||
+	if !scope.valid() {
+		return nil, fmt.Errorf("%w: invalid CREATE journal scope", ErrRuntimeConfig)
+	}
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
+		return nil, fmt.Errorf("%w: invalid CREATE journal directory path", ErrRuntimeConfig)
+	}
+	if !filepath.IsAbs(runtime.Socket) || filepath.Clean(runtime.Socket) != runtime.Socket || runtime.Socket == "/" ||
 		!visibleASCII(runtime.Socket, 107) || runtime.Timeout <= 0 || runtime.Timeout > maxTimeout ||
 		(runtime.Incarnation != "" && runtime.Incarnation != scope.RuntimeIncarnation) {
-		return nil, ErrRuntimeConfig
+		return nil, fmt.Errorf("%w: invalid CREATE journal runtime pin", ErrRuntimeConfig)
 	}
 	dir, err := trustedfile.OpenDirectory(path)
 	if err != nil {
-		return nil, ErrRuntimeConfig
+		return nil, fmt.Errorf("%w: untrusted CREATE journal directory", ErrRuntimeConfig)
 	}
 	journal := &ManifestBirthJournal{dir: dir, scope: scope, runtime: runtime}
 	journal.runtime.Incarnation = scope.RuntimeIncarnation
 	var stat unix.Stat_t
 	if unix.Fstat(int(dir.Fd()), &stat) != nil || stat.Mode != unix.S_IFDIR|0700 || int(stat.Uid) != os.Geteuid() {
 		_ = dir.Close()
-		return nil, ErrRuntimeConfig
+		return nil, fmt.Errorf("%w: CREATE journal directory must be owned by its process with mode 0700", ErrRuntimeConfig)
 	}
 	if entries, err := dir.Readdirnames(1); len(entries) != 0 || !errors.Is(err, io.EOF) {
 		_ = dir.Close()
