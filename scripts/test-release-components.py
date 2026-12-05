@@ -39,6 +39,8 @@ PLACEMENT_MOUNT = "/var/run/iori/placement-owner"
 RETIRED_ROUTE_OWNER = "iori-retired-route-owner"
 RETIRED_ROUTE_MOUNT = "/var/run/iori/retired-route-owner"
 ROUTE_EFFECT_OWNER = "iori-route-effect-owner"
+RUNTIME_GUARD = "iori-runtime-guard"
+RUNTIME_GUARD_PATH = "bin/iori-runtime-guard"
 JOB_CONTRACTS = {
     "jobLedger": ("contracts/job-ledger.sql", "20261205130000_job_ledger.sql"),
     "jobOutcomes": ("contracts/job-outcomes.sql", "20261205140000_job_outcomes.sql"),
@@ -61,6 +63,7 @@ V13_COMPONENTS = (*V12_COMPONENTS, API)
 V14_COMPONENTS = (*V13_COMPONENTS, PLACEMENT_OWNER)
 V15_COMPONENTS = (*V14_COMPONENTS, RETIRED_ROUTE_OWNER)
 V16_COMPONENTS = (*V15_COMPONENTS, ROUTE_EFFECT_OWNER)
+V17_COMPONENTS = (*V16_COMPONENTS, RUNTIME_GUARD)
 
 
 class ReleaseComponentsTest(unittest.TestCase):
@@ -76,7 +79,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         (self.bundle / "contracts").mkdir()
         (self.bundle / "contracts/iori.pb").write_bytes(b"fixture descriptor\n")
         for name in (*V7_COMPONENTS, LAUNCH_ADMISSION, WORKLOAD_PLAN_OWNER, WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER,
-                     API, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER):
+                     API, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER, RUNTIME_GUARD):
             (binaries / name).write_text(f"fixture executable for {name}\n", encoding="ascii")
             (self.bundle / "evidence" / f"{name}.go-version-m.txt").write_text("fixture build info\n", encoding="ascii")
         result = self.run_script("build-release-oci.py", SCRIPTS.parent, binaries, self.bundle,
@@ -120,7 +123,14 @@ class ReleaseComponentsTest(unittest.TestCase):
             contract = self.metadata["contracts"].pop(name)
             (self.bundle / contract["path"]).unlink()
 
+    def downgrade_to_v16(self):
+        self.remove_component(RUNTIME_GUARD)
+        self.metadata["version"] = 16
+        self.update_bundle()
+
     def downgrade_to_v15(self):
+        if RUNTIME_GUARD in self.metadata["components"]:
+            self.downgrade_to_v16()
         self.remove_component(ROUTE_EFFECT_OWNER)
         self.metadata["version"] = 15
         self.update_bundle()
@@ -302,11 +312,13 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected release components", self.verify().stderr)
 
     def test_v16_contains_verified_route_effect_owner_and_ledger_contract(self):
+        self.downgrade_to_v16()
         self.assert_verified_image_without_native_install(ROUTE_EFFECT_OWNER, 16, V16_COMPONENTS)
         self.assert_verified_image_and_database_contract(ROUTE_EFFECT_OWNER, ROUTE_LEDGER_CONTRACT,
                                                          "20261205170000_route_ledger.sql", "routeLedger")
 
     def test_v16_requires_route_effect_owner_and_v15_rejects_it(self):
+        self.downgrade_to_v16()
         self.metadata["version"] = 15
         self.update_bundle()
         self.assertIn("unexpected release components", self.verify().stderr)
@@ -316,6 +328,35 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn(f"{ROUTE_EFFECT_OWNER} is absent from component release metadata version 15",
                       self.render("route-effect-owner", "--secret", "route-a-material-v1").stderr)
         self.metadata["version"] = 16
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+
+    def test_v17_contains_verified_native_runtime_guard(self):
+        self.assertEqual(self.metadata["version"], 17)
+        self.assertEqual(set(self.metadata["components"]), set(V17_COMPONENTS))
+        entry = self.metadata["components"][RUNTIME_GUARD]
+        executable = self.bundle / RUNTIME_GUARD_PATH
+        self.assertEqual(entry["path"], RUNTIME_GUARD_PATH)
+        self.assertEqual(entry["sha256"], hashlib.sha256(executable.read_bytes()).hexdigest())
+        self.assertEqual(executable.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(entry["buildInfo"]["path"], f"evidence/{RUNTIME_GUARD}.go-version-m.txt")
+        self.assertFalse((self.bundle / "oci" / RUNTIME_GUARD).exists())
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{RUNTIME_GUARD} sha256:{entry['sha256']}", result.stdout)
+        rendered = self.render("route-effect-owner", "--secret", "route-a-material-v1")
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+
+    def test_v17_requires_runtime_guard_and_v16_rejects_it(self):
+        self.metadata["version"] = 16
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+        self.downgrade_to_v16()
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.metadata["version"] = 17
         self.update_bundle()
         self.assertIn("unexpected release components", self.verify().stderr)
         self.assertIn("unexpected release components", self.render().stderr)
@@ -575,6 +616,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_rejects_changed_runtime_after_rehashing_oci_graph(RETIRED_ROUTE_OWNER, invalid_arg="--config")
 
     def test_v16_rejects_changed_route_effect_owner_runtime_after_rehashing_oci_graph(self):
+        self.downgrade_to_v16()
         self.assert_rejects_changed_runtime_after_rehashing_oci_graph(ROUTE_EFFECT_OWNER, invalid_arg="--config")
 
     def test_v8_contains_distinct_launcher_image_with_native_executable(self):
@@ -1459,7 +1501,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component(V15_COMPONENTS)
 
     def test_v16_signed_evidence_requires_route_effect_owner_sbom_and_provenance(self):
+        self.downgrade_to_v16()
         self.assert_signed_evidence_requires_component(V16_COMPONENTS)
+
+    def test_v17_signed_evidence_requires_runtime_guard_sbom_and_provenance(self):
+        self.assert_signed_evidence_requires_component(V17_COMPONENTS)
 
     def assert_provenance_binds_image_name_and_manifest_digest(self, component, other_name, other_digest):
         verify_statement = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["verify_statement"]
@@ -1590,7 +1636,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_build_scans_every_component(V15_COMPONENTS)
 
     def test_v16_sbom_build_scans_every_component(self):
+        self.downgrade_to_v16()
         self.assert_sbom_build_scans_every_component(V16_COMPONENTS)
+
+    def test_v17_sbom_build_scans_every_component(self):
+        self.assert_sbom_build_scans_every_component(V17_COMPONENTS)
 
     def assert_sbom_reconciles_go_target_under_image_subject(self, component, command):
         generate = runpy.run_path(str(SCRIPTS / "build-release-sbom.py"))["generate"]

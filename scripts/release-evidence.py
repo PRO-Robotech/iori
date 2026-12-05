@@ -38,13 +38,15 @@ V12_COMPONENTS = V11_COMPONENTS | {"iori-job-effect-owner"}
 V13_COMPONENTS = V12_COMPONENTS | {"iori-api"}
 V14_COMPONENTS = V13_COMPONENTS | {"iori-placement-owner"}
 V15_COMPONENTS = V14_COMPONENTS | {"iori-retired-route-owner"}
+V16_COMPONENTS = V15_COMPONENTS | {"iori-route-effect-owner"}
 COMPONENTS = {
     2: V2_COMPONENTS, 3: V3_COMPONENTS, 4: V4_COMPONENTS, 5: V5_COMPONENTS,
     6: V6_COMPONENTS, 7: V7_COMPONENTS, 8: V8_COMPONENTS, 9: V9_COMPONENTS,
     10: V10_COMPONENTS, 11: V11_COMPONENTS, 12: V12_COMPONENTS, 13: V13_COMPONENTS,
-    14: V14_COMPONENTS, 15: V15_COMPONENTS, 16: V15_COMPONENTS | {"iori-route-effect-owner"},
+    14: V14_COMPONENTS, 15: V15_COMPONENTS, 16: V16_COMPONENTS,
+    17: V16_COMPONENTS | {"iori-runtime-guard"},
 }
-NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
+NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch", "iori-runtime-guard"}
 POLICY_FIELDS = {
     "version", "sourceUri", "builderId", "buildType", "externalParameters",
     "buildKeyFile", "releaseKeyFile", "signatureLog",
@@ -190,7 +192,7 @@ def prepare_index(args, policy, build_key, cosign_flags, stage):
     version = release["version"]
     components = release["components"]
     require(type(version) is int and version in COMPONENTS and isinstance(components, dict)
-            and set(components) == COMPONENTS[version], "signed evidence requires a version 2 through 16 component inventory")
+            and set(components) == COMPONENTS[version], "signed evidence requires a version 2 through 17 component inventory")
     for directory, suffix in (("sbom", ".spdx.json"), ("provenance", ".sigstore.json")):
         expected = {name + suffix for name in components}
         actual = {path.name for path in (args.evidence / directory).glob("*" + suffix)}

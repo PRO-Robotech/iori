@@ -172,6 +172,14 @@ func (j *ManifestBirthJournal) Close() error {
 	return j.closeLocked()
 }
 
+// Active reports whether the writer still owns the epoch. Closing the journal
+// on ambiguous persistence permanently retires it.
+func (j *ManifestBirthJournal) Active() bool {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	return j.dir != nil
+}
+
 func (j *ManifestBirthJournal) closeLocked() error {
 	if j.dir == nil {
 		return nil

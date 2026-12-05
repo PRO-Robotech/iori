@@ -33,6 +33,15 @@ func (cfg RuntimeConfig) dial(ctx context.Context) (net.Conn, error) {
 	return conn, nil
 }
 
+// DialPinnedRuntime opens a connection to the installed runtime incarnation.
+// The caller supplies an already validated private Unix socket configuration.
+func DialPinnedRuntime(ctx context.Context, config RuntimeConfig) (net.Conn, error) {
+	if !validRuntimeIncarnation(config.Incarnation) {
+		return nil, ErrRuntimeConfig
+	}
+	return config.dial(ctx)
+}
+
 // RuntimeIncarnation reads the kernel identity of the installed peer.
 // Run on the node with the runtime's PID namespace and the host procfs.
 func RuntimeIncarnation(ctx context.Context, config RuntimeConfig) (string, error) {
