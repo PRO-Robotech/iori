@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/gowebpki/jcs"
 )
@@ -41,14 +42,41 @@ func (o *Owner) Close(ctx context.Context, gate Gate) (Gate, error) {
 	return o.journal.Close(ctx, gate)
 }
 
-func (o *Owner) Open(ctx context.Context, gate Gate) (Gate, error) {
+func (o *Owner) Open(ctx context.Context, gate Gate, barrier BarrierSubmission) (Gate, error) {
 	if !o.validGate(gate, false) {
 		return Gate{}, ErrInvalid
 	}
-	if err := o.authority.AuthorizeGate(ctx, OpenGate, gate); err != nil {
+	permit, err := o.authority.AuthorizeOpen(ctx, gate, barrier)
+	if err != nil {
 		return Gate{}, err
 	}
-	return o.journal.Open(ctx, gate)
+	if !permit.valid() {
+		return Gate{}, ErrUnavailable
+	}
+	if !time.Now().Before(permit.ExpiresAt) {
+		return Gate{}, ErrStale
+	}
+	return o.journal.Open(ctx, gate, permit)
+}
+
+// ReadOpen recovers an accepted opening after the caller lost its response,
+// including when the evidence used for that transition has since expired.
+func (o *Owner) ReadOpen(ctx context.Context, gate Gate) (Gate, error) {
+	if !o.validGate(gate, false) {
+		return Gate{}, ErrInvalid
+	}
+	if err := o.authority.AuthorizeGate(ctx, ReadOpenGate, gate); err != nil {
+		return Gate{}, err
+	}
+	accepted := gate
+	accepted.Open = true
+	if err := o.checkGate(ctx, accepted); err != nil {
+		return Gate{}, err
+	}
+	if err := o.authority.AuthorizeGate(ctx, ReadOpenGate, gate); err != nil {
+		return Gate{}, err
+	}
+	return accepted, nil
 }
 
 // Pending returns the unresolved physical reservations after closing. A

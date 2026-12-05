@@ -5,8 +5,13 @@ package jobledger
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"testing"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
 )
 
 func TestPostgresJobOwnerClosesDelayedLaunchAcrossPools(t *testing.T) {
@@ -38,7 +43,10 @@ func TestPostgresJobOwnerClosesDelayedLaunchAcrossPools(t *testing.T) {
 	if _, err := old.Close(ctx, gate); err != nil {
 		t.Fatal(err)
 	}
-	opened, err := old.Open(ctx, gate)
+	if _, err := old.MeasureClosed(ctx, gate); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := old.Open(ctx, gate, BarrierSubmission{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,18 +62,33 @@ func TestPostgresJobOwnerClosesDelayedLaunchAcrossPools(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	entry, err := second.ReadSlot(ctx, fixture.Slot)
+	if err != nil || entry == nil || entry.Ticket.Key != fixture.Key || entry.State != Reserved {
+		t.Fatalf("admission could not read the reserved physical slot: %+v, %v", entry, err)
+	}
+	wrongNamespace := fixture.Slot
+	wrongNamespace.Namespace = "different-account"
+	if entry, err := second.ReadSlot(ctx, wrongNamespace); entry != nil || !errors.Is(err, ErrDenied) {
+		t.Fatalf("mismatched namespace name returned a reserved slot: %+v, %v", entry, err)
+	}
 	next := nextPostgresJobGate(gate)
 	if _, err := newOwner.Close(ctx, next); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := newOwner.Open(ctx, next); !errors.Is(err, ErrDenied) {
+	if _, err := newOwner.MeasureClosed(ctx, next); !errors.Is(err, ErrDenied) {
+		t.Fatalf("unresolved reservation acquired a closed checkpoint: %v", err)
+	}
+	if _, err := newOwner.Open(ctx, next, BarrierSubmission{}); !errors.Is(err, ErrDenied) {
 		t.Fatalf("unresolved reservation opened the successor: %v", err)
 	}
 	sealed, err := newOwner.Seal(ctx, next, fixture.Key)
 	if err != nil || sealed.State != Fenced || !sealed.FenceClaimed {
 		t.Fatalf("expected durable suspended witness: %+v %v", sealed, err)
 	}
-	opened, err = newOwner.Open(ctx, next)
+	if _, err := newOwner.MeasureClosed(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	opened, err = newOwner.Open(ctx, next, BarrierSubmission{})
 	if err != nil || !opened.Open {
 		t.Fatalf("confirmed suspended witness did not permit opening: %+v %v", opened, err)
 	}
@@ -76,5 +99,95 @@ func TestPostgresJobOwnerClosesDelayedLaunchAcrossPools(t *testing.T) {
 	replay, err := newOwner.Start(ctx, opened, fixture.Key, fixture.DefinitionDigest)
 	if err != nil || replay != sealed || backend.fences.Load() != 1 || backend.starts.Load() != 1 || wal.confirmed.Load() == 0 {
 		t.Fatalf("successor did not recover the single durable result: %+v %v", replay, err)
+	}
+}
+
+func TestPostgresJobClosedCheckpointAndSignedEvidence(t *testing.T) {
+	config, admin := postgresJobLedgerFixture(t)
+	wal := new(postgresJobLedgerWAL)
+	first := openPostgresJobLedger(t, config, wal)
+	second := openPostgresJobLedger(t, config, wal)
+	gate, _ := postgresJobTestTicket("checkpoint")
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := first.Close(ctx, gate); err != nil {
+		t.Fatal(err)
+	}
+	wal.reject.Store(true)
+	if _, err := first.ReadClosedFence(ctx, gate); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("unconfirmed checkpoint gave an observation: %v", err)
+	}
+	wal.reject.Store(false)
+	var original time.Time
+	if err := admin.QueryRow(ctx, `SELECT fence_ready_at FROM iori_job_ledger.gates WHERE `+gateKeyPredicate,
+		postgresGateKeyArgs(gate.Scope)...).Scan(&original); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, err := second.ReadClosedFence(ctx, gate)
+	if err != nil || !original.Equal(checkpoint.ReadyAt) {
+		t.Fatalf("second pool did not recover the WAL-visible checkpoint: %+v, %v", checkpoint, err)
+	}
+	if wait := time.Until(checkpoint.ReadyAt); wait > 0 {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	owner, err := NewOwner(gate.Scope, second, new(fixtureBackend), fixtureAuthority{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.ReadOpen(ctx, gate); !errors.Is(err, ErrStale) {
+		t.Fatalf("closed checkpoint was reported open: %v", err)
+	}
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trusted := fenceproof.Scope{Kind: "jobs", TargetID: gate.Scope.TargetID, Mechanism: FenceMechanism}
+	signer, err := fenceproof.NewSigner("job-checkpoint", "jobs", "v1", private, []fenceproof.Scope{trusted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.AttestClosed(ctx, gate, checkpoint.ReadyAt.Add(-time.Millisecond), signer); !errors.Is(err, ErrStale) {
+		t.Fatalf("point before checkpoint was attested: %v", err)
+	}
+	proof, err := owner.AttestClosed(ctx, gate, checkpoint.ReadyAt, signer)
+	if err != nil || proof.EvidenceRef != checkpoint.EvidenceRef {
+		t.Fatalf("closed evidence = %+v, %v", proof, err)
+	}
+	verifier, err := fenceproof.NewVerifier("job-checkpoint", []fenceproof.TrustedKey{{
+		Issuer: "jobs", KeyID: "v1", PublicKey: public, Scopes: []fenceproof.Scope{trusted},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verifier.Verify(proof.Attestation, time.Now(), fenceproof.Attempt{
+		Address: fenceproof.Address(gate.Scope.Address), Generation: gate.Pair.Generation, Revision: gate.Pair.Revision,
+		TargetsDigest: gate.Pair.TargetsDigest, ObservedAt: checkpoint.ReadyAt, RequestedAt: checkpoint.ReadyAt,
+		Kind: trusted.Kind, TargetID: trusted.TargetID, Mechanism: trusted.Mechanism, EvidenceRef: checkpoint.EvidenceRef,
+	}); err != nil {
+		t.Fatalf("local signed evidence did not verify: %v", err)
+	}
+	opened, err := owner.Open(ctx, gate, BarrierSubmission{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current, err := owner.ReadOpen(ctx, gate); err != nil || current != opened {
+		t.Fatalf("accepted opening could not be recovered: %+v, %v", current, err)
+	}
+	next := nextPostgresJobGate(gate)
+	if _, err := first.Close(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.ReadOpen(ctx, gate); !errors.Is(err, ErrStale) {
+		t.Fatalf("previous opening was returned after a new epoch: %v", err)
+	}
+	updated, err := second.ReadClosedFence(ctx, next)
+	if err != nil || updated.EvidenceRef == checkpoint.EvidenceRef || updated.ReadyAt.Before(checkpoint.ReadyAt) {
+		t.Fatalf("successor reused a closed checkpoint: %+v, %v", updated, err)
 	}
 }

@@ -29,6 +29,22 @@ func NewKubernetesBackend(clusterID string, config kubeobserve.JobArbiterConfig)
 		arbiter: arbiter}, nil
 }
 
+// VerifyNamespace checks the live namespace lifetime pinned for this writer.
+func (b *KubernetesBackend) VerifyNamespace(ctx context.Context, slot Slot) error {
+	if !slot.valid() || slot.ClusterID != b.slot.ClusterID || slot.Namespace != b.slot.Namespace ||
+		slot.NamespaceUID != b.slot.NamespaceUID {
+		return ErrDenied
+	}
+	err := b.arbiter.CheckNamespace(ctx)
+	if errors.Is(err, kubeobserve.ErrJobIdentityMismatch) {
+		return ErrDenied
+	}
+	if err != nil {
+		return ErrUnavailable
+	}
+	return nil
+}
+
 func (b *KubernetesBackend) Read(ctx context.Context, ticket Ticket) (Physical, error) {
 	claim, err := b.claim(ticket)
 	if err != nil {

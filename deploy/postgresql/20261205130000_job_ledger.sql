@@ -35,8 +35,34 @@ CREATE TABLE IF NOT EXISTS iori_job_ledger.gates (
     targets_digest text COLLATE "C" NOT NULL CHECK (octet_length(targets_digest) BETWEEN 1 AND 128),
     controller_id text COLLATE "C" NOT NULL CHECK (octet_length(controller_id) BETWEEN 1 AND 1024),
     is_open boolean NOT NULL,
+    fence_ready_at timestamptz CHECK (pg_catalog.isfinite(fence_ready_at)),
+    barrier_expires_at timestamptz,
+    barrier_digest text COLLATE "C",
+    CONSTRAINT gates_opening_evidence CHECK (
+        (NOT is_open AND barrier_expires_at IS NULL AND barrier_digest IS NULL)
+        OR (is_open AND fence_ready_at IS NOT NULL
+            AND barrier_expires_at IS NOT NULL AND pg_catalog.isfinite(barrier_expires_at)
+            AND barrier_expires_at > 'epoch'::timestamptz
+            AND barrier_expires_at = pg_catalog.date_trunc('second', barrier_expires_at)
+            AND barrier_digest IS NOT NULL AND barrier_digest ~ '^sha256:[0-9a-f]{64}$')
+    ),
     PRIMARY KEY (installation_id, environment_id, target_id)
 );
+
+-- Earlier trial schemas could open a gate without recording barrier evidence.
+-- Stop before changing their journal or granting runtime access.
+DO $layout$
+BEGIN
+    IF NOT EXISTS (
+        SELECT FROM pg_catalog.pg_constraint
+        WHERE conrelid = 'iori_job_ledger.gates'::regclass AND conname = 'gates_opening_evidence'
+          AND contype = 'c' AND convalidated AND conenforced
+    ) THEN
+        RAISE EXCEPTION 'existing Job ledger schema lacks opening evidence; provision a new ledger database or migrate the trial journal separately'
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
+END
+$layout$;
 
 CREATE TABLE IF NOT EXISTS iori_job_ledger.runs (
     installation_id text COLLATE "C" NOT NULL CHECK (octet_length(installation_id) BETWEEN 1 AND 128),
@@ -101,8 +127,8 @@ AS $gate$
 BEGIN
     PERFORM iori_job_ledger.require_durable_write();
     IF TG_OP = 'INSERT' THEN
-        IF NEW.is_open THEN
-            RAISE EXCEPTION 'Job gate must start closed' USING ERRCODE = 'check_violation';
+        IF NEW.is_open OR NEW.fence_ready_at IS NOT NULL THEN
+            RAISE EXCEPTION 'Job gate must start closed without a fence checkpoint' USING ERRCODE = 'check_violation';
         END IF;
         RETURN NEW;
     END IF;
@@ -117,16 +143,31 @@ BEGIN
     END IF;
 
     IF (NEW.generation, NEW.revision) = (OLD.generation, OLD.revision) THEN
-        IF OLD.is_open OR NOT NEW.is_open OR EXISTS (
+        IF OLD.is_open OR EXISTS (
             SELECT FROM iori_job_ledger.runs AS run
             WHERE (run.installation_id, run.environment_id, run.owner_id, run.target_id) =
                   (OLD.installation_id, OLD.environment_id, OLD.owner_id, OLD.target_id)
               AND run.state IN ('reserved', 'created')
         ) THEN
-            RAISE EXCEPTION 'Job gate opening requires a closed epoch and resolved predecessors' USING ERRCODE = 'check_violation';
+            RAISE EXCEPTION 'Job gate checkpoint or opening requires a closed epoch and resolved predecessors' USING ERRCODE = 'check_violation';
         END IF;
-    ELSIF NEW.is_open THEN
-        RAISE EXCEPTION 'a new Job gate epoch must start closed' USING ERRCODE = 'check_violation';
+        IF NEW.is_open THEN
+            IF OLD.fence_ready_at IS NULL OR NEW.fence_ready_at IS DISTINCT FROM OLD.fence_ready_at THEN
+                RAISE EXCEPTION 'Job gate opening requires its recorded fence checkpoint' USING ERRCODE = 'check_violation';
+            END IF;
+            -- Sample the primary clock at the row write, after any wait for
+            -- locks and checks. An expired update affects no row. Commit and
+            -- remote WAL confirmation may complete after this deadline.
+            IF NEW.barrier_expires_at <= pg_catalog.clock_timestamp() THEN
+                RETURN NULL;
+            END IF;
+        ELSIF OLD.fence_ready_at IS NULL AND NEW.fence_ready_at IS NOT NULL THEN
+            NEW.fence_ready_at := pg_catalog.date_trunc('milliseconds', pg_catalog.clock_timestamp()) + interval '1 millisecond';
+        ELSE
+            RAISE EXCEPTION 'Job gate fence checkpoint can be recorded only once' USING ERRCODE = 'check_violation';
+        END IF;
+    ELSIF NEW.is_open OR NEW.fence_ready_at IS NOT NULL THEN
+        RAISE EXCEPTION 'a new Job gate epoch must start closed without a fence checkpoint' USING ERRCODE = 'check_violation';
     END IF;
     RETURN NEW;
 END
@@ -190,7 +231,8 @@ REVOKE ALL ON FUNCTION iori_job_ledger.require_durable_write(), iori_job_ledger.
 GRANT USAGE ON SCHEMA iori_job_ledger TO iori_job_ledger_runtime;
 GRANT EXECUTE ON FUNCTION iori_job_ledger.require_durable_write() TO iori_job_ledger_runtime;
 GRANT SELECT, INSERT ON iori_job_ledger.gates TO iori_job_ledger_runtime;
-GRANT UPDATE (generation, revision, targets_digest, controller_id, is_open) ON iori_job_ledger.gates TO iori_job_ledger_runtime;
+GRANT UPDATE (generation, revision, targets_digest, controller_id, is_open, fence_ready_at, barrier_expires_at, barrier_digest)
+    ON iori_job_ledger.gates TO iori_job_ledger_runtime;
 GRANT SELECT ON iori_job_ledger.runs TO iori_job_ledger_runtime;
 GRANT INSERT (installation_id, environment_id, component_id, run_key, account_id, project_id, application_id,
     owner_id, target_id, generation, revision, targets_digest, controller_id, definition_digest, change_digest, image_digest,

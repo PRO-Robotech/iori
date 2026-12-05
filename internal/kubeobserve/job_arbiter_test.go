@@ -93,6 +93,31 @@ func TestJobArbiterAuthoritativeEmpty(t *testing.T) {
 	}
 }
 
+func TestJobArbiterChecksThePinnedNamespaceForAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name, response string
+		want           error
+	}{
+		{name: "active", response: arbiterNamespace},
+		{name: "recreated", response: strings.Replace(arbiterNamespace, "namespace-a", "namespace-b", 1), want: ErrJobIdentityMismatch},
+		{name: "terminating", response: strings.Replace(arbiterNamespace, "Active", "Terminating", 1), want: ErrJobIdentityMismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads atomic.Int32
+			arbiter := newTestJobArbiter(t, func(w http.ResponseWriter, r *http.Request) {
+				reads.Add(1)
+				if r.Method != http.MethodGet || r.URL.Path != jobNamespacePath || r.URL.RawQuery != "" {
+					t.Errorf("namespace check accessed %s %s", r.Method, r.URL)
+				}
+				writeJSON(w, tc.response)
+			}, nil)
+			if err := arbiter.CheckNamespace(t.Context()); !errors.Is(err, tc.want) || reads.Load() != 1 {
+				t.Fatalf("namespace read = %v, calls %d", err, reads.Load())
+			}
+		})
+	}
+}
+
 func TestJobArbiterRejectsInvalidInputsAndCredentials(t *testing.T) {
 	handler := func(http.ResponseWriter, *http.Request) { t.Error("invalid data reached Kubernetes") }
 	arbiter := newTestJobArbiter(t, handler, nil)

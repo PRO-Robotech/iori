@@ -50,7 +50,7 @@ func TestOwnerSealsNameBeforeDelayedJobCreate(t *testing.T) {
 	if err != nil || entry.State != Fenced || entry.Object != (Physical{UID: "sentinel-uid", Kind: PhysicalFence}) {
 		t.Fatalf("expected retained sentinel: %+v, %v", entry, err)
 	}
-	opened, err := owner.Open(t.Context(), next)
+	opened, err := owner.Open(t.Context(), next, BarrierSubmission{})
 	if err != nil || !opened.Open {
 		t.Fatalf("confirmed sentinel did not clear the barrier: %+v, %v", opened, err)
 	}
@@ -86,7 +86,7 @@ func TestOwnerRecoversRealJobAfterLostResponse(t *testing.T) {
 	if err != nil || result != entry || backend.fences.Load() != 0 {
 		t.Fatalf("closing changed the original winner: %+v, %v", result, err)
 	}
-	if _, err := owner.Open(t.Context(), next); !errors.Is(err, ErrStale) {
+	if _, err := owner.Open(t.Context(), next, BarrierSubmission{}); !errors.Is(err, ErrStale) {
 		t.Fatalf("unresolved real Job must hold the barrier: %v", err)
 	}
 }
@@ -218,6 +218,19 @@ func (j *fixtureJournal) ReadGate(context.Context, Scope) (*Gate, error) {
 	return &gate, nil
 }
 
+func (j *fixtureJournal) ReadClosedFence(_ context.Context, gate Gate) (ClosedFence, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.gate != gate || j.gate.Open {
+		return ClosedFence{}, ErrStale
+	}
+	if j.entry != nil && j.entry.State != Fenced {
+		return ClosedFence{}, ErrDenied
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	return ClosedFence{Gate: gate, ReadyAt: now.Add(-time.Second), MeasuredAt: now, EvidenceRef: "fence-" + strings.Repeat("1", 64)}, nil
+}
+
 func (j *fixtureJournal) Reserve(_ context.Context, ticket Ticket) (Entry, bool, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -256,9 +269,12 @@ func (j *fixtureJournal) Close(_ context.Context, gate Gate) (Gate, error) {
 	return gate, nil
 }
 
-func (j *fixtureJournal) Open(_ context.Context, gate Gate) (Gate, error) {
+func (j *fixtureJournal) Open(_ context.Context, gate Gate, permit OpeningPermit) (Gate, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if !permit.valid() {
+		return Gate{}, ErrInvalid
+	}
 	if j.entry != nil && j.entry.State != Fenced {
 		return Gate{}, ErrStale
 	}
@@ -369,6 +385,10 @@ func (a *failingSealAuthority) AuthorizeGate(_ context.Context, action Action, _
 }
 
 func (fixtureAuthority) AuthorizeGate(context.Context, Action, Gate) error { return nil }
+
+func (fixtureAuthority) AuthorizeOpen(context.Context, Gate, BarrierSubmission) (OpeningPermit, error) {
+	return OpeningPermit{ExpiresAt: time.Now().UTC().Add(time.Minute).Truncate(time.Second), BarrierDigest: fixtureDefinition}, nil
+}
 
 func (fixtureAuthority) AuthorizeRun(context.Context, Gate, Key, string) error { return nil }
 

@@ -5,16 +5,20 @@ package controllertarget
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -24,18 +28,18 @@ import (
 func TestJobAuthorityGateNeedsExactAssignmentAndCompleteBarrier(t *testing.T) {
 	cfg, target, gate, _, _ := jobAuthorityFixture(t)
 	source := cfg.Targets.(*targetFixture)
+	barrier, checkpoint, expectedExpiry := jobBarrierFixture(t, &cfg, gate)
 	calls := 0
-	barrierErr := jobledger.ErrDenied
 	var changeDuringVerification func()
-	cfg.Barrier = jobBarrierFunc(func(_ context.Context, got jobledger.Gate) error {
+	cfg.ClosedFences = jobFenceFunc(func(_ context.Context, got jobledger.Gate) (jobledger.ClosedFence, error) {
 		calls++
 		if got != gate {
-			t.Fatalf("verifier bounds = %+v, want %+v", got, gate)
+			t.Fatalf("checkpoint bounds = %+v, want %+v", got, gate)
 		}
 		if changeDuringVerification != nil {
 			changeDuringVerification()
 		}
-		return barrierErr
+		return checkpoint, nil
 	})
 	authority := installedJobAuthority(t, cfg)
 	for _, mode := range []string{"pending_barrier", "active"} {
@@ -50,7 +54,7 @@ func TestJobAuthorityGateNeedsExactAssignmentAndCompleteBarrier(t *testing.T) {
 	if err := authority.AuthorizeGate(t.Context(), jobledger.CloseGate, gate); err != nil {
 		t.Fatalf("outdated plan could not close its pinned gate: %v", err)
 	}
-	if err := authority.AuthorizeGate(t.Context(), jobledger.OpenGate, gate); !errors.Is(err, jobledger.ErrStale) || calls != 0 {
+	if _, err := authority.AuthorizeOpen(t.Context(), gate, barrier); !errors.Is(err, jobledger.ErrStale) || calls != 0 {
 		t.Fatalf("outdated open = %v, barrier calls = %d", err, calls)
 	}
 	target.PlanState = ""
@@ -59,24 +63,68 @@ func TestJobAuthorityGateNeedsExactAssignmentAndCompleteBarrier(t *testing.T) {
 	}
 	target.PlanState = "usable"
 	target.Target.Mode = "pending_barrier"
-	if err := authority.AuthorizeGate(t.Context(), jobledger.OpenGate, gate); !errors.Is(err, jobledger.ErrDenied) || calls != 0 {
+	if _, err := authority.AuthorizeOpen(t.Context(), gate, barrier); !errors.Is(err, jobledger.ErrDenied) || calls != 0 {
 		t.Fatalf("pending open = %v, barrier calls = %d", err, calls)
+	}
+	if err := authority.AuthorizeGate(t.Context(), jobledger.ReadOpenGate, gate); !errors.Is(err, jobledger.ErrDenied) {
+		t.Fatalf("pending assignment could read an accepted opening: %v", err)
 	}
 	target.Target.Mode = "active"
 	withoutBarrier := cfg
 	withoutBarrier.Barrier = nil
-	if err := installedJobAuthority(t, withoutBarrier).AuthorizeGate(t.Context(), jobledger.OpenGate, gate); !errors.Is(err, jobledger.ErrUnavailable) {
+	if _, err := installedJobAuthority(t, withoutBarrier).AuthorizeOpen(t.Context(), gate, barrier); !errors.Is(err, jobledger.ErrUnavailable) {
 		t.Fatalf("open with no verifier = %v", err)
 	}
-	if err := authority.AuthorizeGate(t.Context(), jobledger.OpenGate, gate); !errors.Is(err, jobledger.ErrDenied) || calls != 1 {
-		t.Fatalf("open with rejected proof = %v, barrier calls = %d", err, calls)
+	withMissing := barrier
+	withMissing.Proofs = barrier.Proofs[:1]
+	if _, err := authority.AuthorizeOpen(t.Context(), gate, withMissing); !errors.Is(err, jobledger.ErrDenied) || calls != 0 {
+		t.Fatalf("open with missing target proof = %v, checkpoint calls = %d", err, calls)
 	}
-	barrierErr = nil
-	if err := authority.AuthorizeGate(t.Context(), jobledger.OpenGate, gate); err != nil || calls != 2 {
-		t.Fatalf("open with valid proof = %v, barrier calls = %d", err, calls)
+	for _, tc := range []struct {
+		name   string
+		change func(*jobledger.BarrierSubmission, *jobledger.ClosedFence)
+	}{
+		{"changed signed signature", func(b *jobledger.BarrierSubmission, _ *jobledger.ClosedFence) {
+			b.Proofs[0].Attestation = "forged"
+		}},
+		{"same proof used for both targets", func(b *jobledger.BarrierSubmission, _ *jobledger.ClosedFence) {
+			b.Proofs[1] = b.Proofs[0]
+		}},
+		{"wrong local evidence reference", func(_ *jobledger.BarrierSubmission, c *jobledger.ClosedFence) {
+			c.EvidenceRef = "fence-" + strings.Repeat("2", 64)
+		}},
+		{"stale local epoch", func(_ *jobledger.BarrierSubmission, c *jobledger.ClosedFence) {
+			c.Gate.Pair.Generation++
+		}},
+		{"observation before drain", func(b *jobledger.BarrierSubmission, c *jobledger.ClosedFence) {
+			c.ReadyAt = b.ObservedAt.Add(time.Millisecond)
+		}},
+		{"observation after measured window", func(b *jobledger.BarrierSubmission, c *jobledger.ClosedFence) {
+			c.MeasuredAt = b.ObservedAt.Add(-time.Millisecond)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := checkpoint
+			t.Cleanup(func() { checkpoint = original })
+			changed := barrier
+			changed.Proofs = slices.Clone(barrier.Proofs)
+			tc.change(&changed, &checkpoint)
+			if _, err := authority.AuthorizeOpen(t.Context(), gate, changed); !errors.Is(err, jobledger.ErrDenied) {
+				t.Fatalf("changed barrier was authorized: %v", err)
+			}
+		})
+	}
+	permit, err := authority.AuthorizeOpen(t.Context(), gate, barrier)
+	if err != nil || !permit.ExpiresAt.Equal(expectedExpiry) || !digestPattern.MatchString(permit.BarrierDigest) {
+		t.Fatalf("complete barrier permit = %+v, %v", permit, err)
+	}
+	slices.Reverse(barrier.Proofs)
+	reordered, err := authority.AuthorizeOpen(t.Context(), gate, barrier)
+	if err != nil || reordered != permit {
+		t.Fatalf("proof order changed permit: %+v, %v", reordered, err)
 	}
 	changeDuringVerification = func() { target.Target.Generation++ }
-	if err := authority.AuthorizeGate(t.Context(), jobledger.OpenGate, gate); !errors.Is(err, jobledger.ErrStale) {
+	if _, err := authority.AuthorizeOpen(t.Context(), gate, barrier); !errors.Is(err, jobledger.ErrStale) {
 		t.Fatalf("open after supersession during verification = %v", err)
 	}
 	target.Target.Generation--
@@ -290,10 +338,59 @@ func installedJobAuthority(t *testing.T, cfg JobAuthorityConfig) *JobAuthority {
 	return authority
 }
 
-type jobBarrierFunc func(context.Context, jobledger.Gate) error
+type jobFenceFunc func(context.Context, jobledger.Gate) (jobledger.ClosedFence, error)
 
-func (f jobBarrierFunc) VerifyJobBarrier(ctx context.Context, gate jobledger.Gate) error {
+func (f jobFenceFunc) ReadClosedFence(ctx context.Context, gate jobledger.Gate) (jobledger.ClosedFence, error) {
 	return f(ctx, gate)
+}
+
+func jobBarrierFixture(t *testing.T, cfg *JobAuthorityConfig, gate jobledger.Gate) (jobledger.BarrierSubmission, jobledger.ClosedFence, time.Time) {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Second)
+	observed := now.Add(-3 * time.Second)
+	ref := "fence-" + strings.Repeat("1", 64)
+	checkpoint := jobledger.ClosedFence{Gate: gate, ReadyAt: observed.Add(-time.Second), MeasuredAt: now, EvidenceRef: ref}
+	var keys []fenceproof.TrustedKey
+	submission := jobledger.BarrierSubmission{ObservedAt: observed}
+	for _, scope := range []fenceproof.Scope{
+		{Kind: "jobs", TargetID: cfg.Scope.TargetID, Mechanism: jobledger.FenceMechanism},
+		{Kind: "workloads", TargetID: "pods", Mechanism: jobledger.FenceMechanism},
+	} {
+		public, private, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signer, err := fenceproof.NewSigner("job-barrier-test", scope.Kind, "v1", private, []fenceproof.Scope{scope})
+		if err != nil {
+			t.Fatal(err)
+		}
+		issued := now
+		evidence := "deployment-fence"
+		if scope.Kind == "jobs" {
+			issued = observed
+			evidence = ref
+		}
+		attempt := fenceproof.Attempt{
+			Address: fenceproof.Address(gate.Scope.Address), Generation: gate.Pair.Generation, Revision: gate.Pair.Revision,
+			TargetsDigest: gate.Pair.TargetsDigest, RequestedAt: checkpoint.ReadyAt, ObservedAt: observed,
+			Kind: scope.Kind, TargetID: scope.TargetID, Mechanism: scope.Mechanism, EvidenceRef: evidence,
+		}
+		encoded, err := signer.Sign(issued, attempt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		submission.Proofs = append(submission.Proofs, fenceproof.Proof{
+			Target:    store.FenceTarget{Kind: scope.Kind, TargetID: scope.TargetID},
+			Mechanism: scope.Mechanism, EvidenceRef: evidence, Attestation: encoded,
+		})
+		keys = append(keys, fenceproof.TrustedKey{Issuer: scope.Kind, KeyID: "v1", PublicKey: public, Scopes: []fenceproof.Scope{scope}})
+	}
+	verifier, err := fenceproof.NewVerifier("job-barrier-test", keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Barrier = verifier
+	return submission, checkpoint, observed.Add(5 * time.Minute)
 }
 
 type jobPlanFunc func(context.Context, JobPlanQuery) (*ApprovedJobPlan, error)

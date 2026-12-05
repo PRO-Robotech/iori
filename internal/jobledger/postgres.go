@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -23,6 +24,12 @@ type Postgres struct {
 
 var _ Journal = (*Postgres)(nil)
 
+type postgresGate struct {
+	Gate
+	fenceReadyAt *time.Time
+	permit       OpeningPermit
+}
+
 const runKeyColumns = `installation_id, environment_id, component_id, run_key`
 const runKeyPredicate = `installation_id = $1 AND environment_id = $2 AND component_id = $3 AND run_key = $4`
 const ticketColumns = runKeyColumns + `, account_id, project_id, application_id, owner_id, target_id,
@@ -34,6 +41,7 @@ const entryColumns = ticketColumns + `, state, object_uid, fence_claimed`
 const gateKeyColumns = `installation_id, environment_id, target_id`
 const gateKeyPredicate = `installation_id = $1 AND environment_id = $2 AND target_id = $3`
 const scopedRunPredicate = gateKeyPredicate + ` AND owner_id = $4 AND account_id = $5 AND project_id = $6 AND application_id = $7`
+const gateEpochPredicate = scopedRunPredicate + ` AND generation = $8 AND revision = $9 AND targets_digest = $10 AND controller_id = $11`
 const gateColumns = gateKeyColumns + `, owner_id, account_id, project_id, application_id,
 	generation, revision, targets_digest, controller_id, is_open`
 
@@ -262,7 +270,8 @@ func (s *Postgres) Close(ctx context.Context, gate Gate) (Gate, error) {
 				return nil
 			}
 			const query = `UPDATE iori_job_ledger.gates
-				SET generation = $4, revision = $5, targets_digest = $6, controller_id = $7, is_open = false
+				SET generation = $4, revision = $5, targets_digest = $6, controller_id = $7, is_open = false,
+					fence_ready_at = NULL, barrier_expires_at = NULL, barrier_digest = NULL
 				WHERE ` + gateKeyPredicate
 			row, err := tx.Exec(ctx, query, append(postgresGateKeyArgs(gate.Scope), gate.Pair.Generation,
 				gate.Pair.Revision, gate.Pair.TargetsDigest, gate.ControllerID)...)
@@ -283,17 +292,19 @@ func (s *Postgres) Close(ctx context.Context, gate Gate) (Gate, error) {
 	return gate, nil
 }
 
-// Open activates the exact closed epoch after every prior reservation in its
-// scope has been fenced. A created Job still blocks a successor.
-func (s *Postgres) Open(ctx context.Context, gate Gate) (Gate, error) {
-	if !gate.valid() {
+// Open activates the exact closed and checkpointed epoch before the barrier
+// deadline on the PostgreSQL primary. Once its row has been written, the
+// transaction can commit and receive WAL confirmation after the deadline.
+// An accepted epoch retains its evidence and exact replay remains available.
+func (s *Postgres) Open(ctx context.Context, gate Gate, permit OpeningPermit) (Gate, error) {
+	if !gate.valid() || !permit.valid() {
 		return Gate{}, ErrInvalid
 	}
 	err := s.transaction(ctx, pgx.ReadWrite, func(tx pgx.Tx) error {
 		if err := lockPostgresScope(ctx, tx, gate.Scope); err != nil {
 			return err
 		}
-		current, err := readPostgresGate(ctx, tx, gate.Scope)
+		current, err := readPostgresGateRecord(ctx, tx, gate.Scope)
 		if err != nil {
 			return err
 		}
@@ -301,22 +312,35 @@ func (s *Postgres) Open(ctx context.Context, gate Gate) (Gate, error) {
 			return ErrStale
 		}
 		if current.Open {
+			if current.permit.BarrierDigest != permit.BarrierDigest || !current.permit.ExpiresAt.Equal(permit.ExpiresAt) {
+				return ErrConflict
+			}
 			return nil
 		}
-		const pendingQuery = `SELECT EXISTS (SELECT FROM iori_job_ledger.runs WHERE ` + scopedRunPredicate + ` AND state IN ('reserved', 'created'))`
-		var pending bool
-		if err := tx.QueryRow(ctx, pendingQuery, postgresScopeArgs(gate.Scope)...).Scan(&pending); err != nil {
+		var fresh bool
+		if err := tx.QueryRow(ctx, `SELECT $1::timestamptz > pg_catalog.clock_timestamp()`, permit.ExpiresAt).Scan(&fresh); err != nil {
 			return err
 		}
-		if pending {
+		if !fresh {
+			return ErrStale
+		}
+		if current.fenceReadyAt == nil {
 			return ErrDenied
 		}
-		const query = `UPDATE iori_job_ledger.gates SET is_open = true WHERE ` + gateKeyPredicate + ` AND NOT is_open`
-		row, err := tx.Exec(ctx, query, postgresGateKeyArgs(gate.Scope)...)
-		if err == nil && row.RowsAffected() != 1 {
+		const query = `UPDATE iori_job_ledger.gates SET is_open = true, barrier_expires_at = $12, barrier_digest = $13
+			WHERE ` + gateEpochPredicate + ` AND NOT is_open AND fence_ready_at IS NOT NULL
+			AND $12::timestamptz > pg_catalog.clock_timestamp()`
+		row, err := tx.Exec(ctx, query, append(postgresGateEpochArgs(gate), permit.ExpiresAt, permit.BarrierDigest)...)
+		if err != nil {
+			return err
+		}
+		if row.RowsAffected() == 0 {
+			return ErrStale
+		}
+		if row.RowsAffected() != 1 {
 			return ErrUnavailable
 		}
-		return err
+		return nil
 	})
 	if err != nil {
 		return Gate{}, err
@@ -372,6 +396,10 @@ func postgresScopeArgs(scope Scope) []any {
 	return append(postgresGateKeyArgs(scope), scope.OwnerID, scope.Address.AccountID, scope.Address.ProjectID, scope.Address.ApplicationID)
 }
 
+func postgresGateEpochArgs(gate Gate) []any {
+	return append(postgresScopeArgs(gate.Scope), gate.Pair.Generation, gate.Pair.Revision, gate.Pair.TargetsDigest, gate.ControllerID)
+}
+
 func postgresTicketArgs(ticket Ticket) []any {
 	address, slot := ticket.Key.Address, ticket.Slot
 	return append(postgresRunKeyArgs(ticket.Key), address.AccountID, address.ProjectID, address.ApplicationID,
@@ -411,12 +439,24 @@ func readPostgresEntry(ctx context.Context, tx pgx.Tx, key Key, lock bool) (*Ent
 }
 
 func readPostgresGate(ctx context.Context, tx pgx.Tx, scope Scope) (*Gate, error) {
-	const query = `SELECT ` + gateColumns + ` FROM iori_job_ledger.gates WHERE ` + gateKeyPredicate
-	var gate Gate
+	current, err := readPostgresGateRecord(ctx, tx, scope)
+	if current == nil || err != nil {
+		return nil, err
+	}
+	return &current.Gate, nil
+}
+
+func readPostgresGateRecord(ctx context.Context, tx pgx.Tx, scope Scope) (*postgresGate, error) {
+	const query = `SELECT ` + gateColumns + `, fence_ready_at, barrier_expires_at, barrier_digest
+		FROM iori_job_ledger.gates WHERE ` + gateKeyPredicate
+	var gate postgresGate
+	var expiresAt *time.Time
+	var digest *string
 	address := &gate.Scope.Address
 	err := tx.QueryRow(ctx, query, postgresGateKeyArgs(scope)...).Scan(&gate.Scope.InstallationID, &address.EnvironmentID,
 		&gate.Scope.TargetID, &gate.Scope.OwnerID, &address.AccountID, &address.ProjectID, &address.ApplicationID,
-		&gate.Pair.Generation, &gate.Pair.Revision, &gate.Pair.TargetsDigest, &gate.ControllerID, &gate.Open)
+		&gate.Pair.Generation, &gate.Pair.Revision, &gate.Pair.TargetsDigest, &gate.ControllerID, &gate.Open,
+		&gate.fenceReadyAt, &expiresAt, &digest)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -428,6 +468,17 @@ func readPostgresGate(ctx context.Context, tx pgx.Tx, scope Scope) (*Gate, error
 	}
 	if gate.Scope != scope {
 		return nil, ErrConflict
+	}
+	if gate.Open {
+		if gate.fenceReadyAt == nil || expiresAt == nil || digest == nil {
+			return nil, ErrUnavailable
+		}
+		gate.permit = OpeningPermit{ExpiresAt: *expiresAt, BarrierDigest: *digest}
+		if !gate.permit.valid() {
+			return nil, ErrUnavailable
+		}
+	} else if expiresAt != nil || digest != nil {
+		return nil, ErrUnavailable
 	}
 	return &gate, nil
 }

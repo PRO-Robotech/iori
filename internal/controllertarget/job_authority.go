@@ -5,24 +5,22 @@ package controllertarget
 
 import (
 	"context"
-	"errors"
 	"slices"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
-// JobBarrierVerifier verifies complete signed barrier evidence for the exact
-// gate using the owner profile's installed trust. GetTarget does not provide
-// this evidence.
-type JobBarrierVerifier interface {
-	VerifyJobBarrier(context.Context, jobledger.Gate) error
+// JobFenceReader reads the exact owner's WAL-confirmed interval of closure.
+type JobFenceReader interface {
+	ReadClosedFence(context.Context, jobledger.Gate) (jobledger.ClosedFence, error)
 }
 
 // JobPlanReader loads the approved render using the installed renderer's
@@ -51,9 +49,10 @@ type JobAuthorityConfig struct {
 	ControllerID string
 	ClusterID    string
 	NamespaceUID string
-	Targets      TargetReader       // Bound to the controller's mTLS and Kaname credentials.
-	Barrier      JobBarrierVerifier // Required for opening the gate.
-	Plans        JobPlanReader      // Required for rendering a Job.
+	Targets      TargetReader         // Bound to the controller's mTLS and Kaname credentials.
+	Barrier      *fenceproof.Verifier // Required for opening the gate.
+	ClosedFences JobFenceReader       // The installed Job journal for this target.
+	Plans        JobPlanReader        // Required for rendering a Job.
 }
 
 // JobAuthority binds Job effect authorization to one installed owner scope,
@@ -81,30 +80,10 @@ func NewJobAuthority(cfg JobAuthorityConfig) (*JobAuthority, error) {
 
 func (a *JobAuthority) AuthorizeGate(ctx context.Context, action jobledger.Action, gate jobledger.Gate) error {
 	preparing := action == jobledger.CloseGate || action == jobledger.SealRun
-	if gate.Open || (!preparing && action != jobledger.OpenGate) {
+	if gate.Open || (!preparing && action != jobledger.ReadOpenGate) {
 		return jobledger.ErrInvalid
 	}
-	if _, _, err := a.freshJobTarget(ctx, gate, preparing); err != nil {
-		return err
-	}
-	if preparing {
-		return nil
-	}
-	if a.cfg.Barrier == nil {
-		return jobledger.ErrUnavailable
-	}
-	err := a.cfg.Barrier.VerifyJobBarrier(ctx, gate)
-	switch {
-	case ctx.Err() != nil:
-		return jobledger.ErrUnavailable
-	case errors.Is(err, jobledger.ErrDenied):
-		return jobledger.ErrDenied
-	case errors.Is(err, jobledger.ErrStale):
-		return jobledger.ErrStale
-	case err != nil:
-		return jobledger.ErrUnavailable
-	}
-	_, _, err = a.freshJobTarget(ctx, gate, false)
+	_, _, err := a.freshJobTarget(ctx, gate, preparing)
 	return err
 }
 

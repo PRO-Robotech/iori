@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -69,7 +70,7 @@ func TestPostgresJobLedger(t *testing.T) {
 		if _, err := second.Close(ctx, reassignedGate); !errors.Is(err, ErrConflict) {
 			t.Fatalf("owner change bypassed an unresolved reservation for the same target: %v", err)
 		}
-		if _, err := second.Open(ctx, reassignedGate); !errors.Is(err, ErrConflict) {
+		if _, err := second.Open(ctx, reassignedGate, postgresJobTestOpeningPermit()); !errors.Is(err, ErrConflict) {
 			t.Fatalf("different owner opened a gate for an existing target: %v", err)
 		}
 		if pending, err := second.Pending(ctx, reassignedGate.Scope); pending != nil || !errors.Is(err, ErrConflict) {
@@ -113,7 +114,7 @@ func TestPostgresJobLedger(t *testing.T) {
 		if pending, err := second.Pending(ctx, gate.Scope); err != nil || len(pending) != 1 || pending[0] != entry {
 			t.Fatalf("created predecessor disappeared from pending: %+v %v", pending, err)
 		}
-		if _, err := second.Open(ctx, successor); !errors.Is(err, ErrDenied) {
+		if _, err := second.Open(ctx, successor, postgresJobTestOpeningPermit()); !errors.Is(err, ErrDenied) {
 			t.Fatalf("successor opened despite created predecessor: %v", err)
 		}
 	})
@@ -223,10 +224,10 @@ func TestPostgresJobLedger(t *testing.T) {
 		if _, err := second.Close(ctx, gate); !errors.Is(err, ErrStale) {
 			t.Fatalf("old gate close replay rewound floor: %v", err)
 		}
-		if _, err := second.Open(ctx, gate); !errors.Is(err, ErrStale) {
+		if _, err := second.Open(ctx, gate, postgresJobTestOpeningPermit()); !errors.Is(err, ErrStale) {
 			t.Fatalf("old gate opened again: %v", err)
 		}
-		if _, err := second.Open(ctx, successor); !errors.Is(err, ErrDenied) {
+		if _, err := second.Open(ctx, successor, postgresJobTestOpeningPermit()); !errors.Is(err, ErrDenied) {
 			t.Fatalf("unresolved reservation failed to block opening: %v", err)
 		}
 		requireOnePostgresJobPermit(t, racePostgresJobPermits(first, second, func(s *Postgres) (bool, error) {
@@ -239,7 +240,8 @@ func TestPostgresJobLedger(t *testing.T) {
 		if entry, err := second.Resolve(ctx, ticket, fence); err != nil || entry.State != Fenced || entry.Object != fence {
 			t.Fatalf("durable fence observation: %+v %v", entry, err)
 		}
-		if opened, err := second.Open(ctx, successor); err != nil || !opened.Open {
+		checkpointPostgresJobGate(t, second, successor)
+		if opened, err := second.Open(ctx, successor, postgresJobTestOpeningPermit()); err != nil || !opened.Open {
 			t.Fatalf("settled successor: %+v %v", opened, err)
 		}
 	})
@@ -271,7 +273,7 @@ func TestPostgresJobLedger(t *testing.T) {
 		if permit, err := second.ClaimFence(ctx, successor, ticket); permit || err != nil {
 			t.Fatalf("release after uncertain claim: permit=%t %v", permit, err)
 		}
-		if _, err := second.Open(ctx, successor); !errors.Is(err, ErrDenied) {
+		if _, err := second.Open(ctx, successor, postgresJobTestOpeningPermit()); !errors.Is(err, ErrDenied) {
 			t.Fatalf("claimed permission bypassed physical uncertainty: %v", err)
 		}
 	})
@@ -293,6 +295,160 @@ func TestPostgresJobLedger(t *testing.T) {
 		}
 		if got, err := second.Pending(ctx, gate.Scope); got != nil || !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("overflow returned a potentially actionable partial result: rows=%d %v", len(got), err)
+		}
+	})
+
+	t.Run("database requires opening evidence", func(t *testing.T) {
+		gate, _ := postgresJobTestTicket("no-opening-evidence")
+		if closed, err := first.Close(ctx, gate); err != nil || closed != gate {
+			t.Fatalf("install closed gate: %+v %v", closed, err)
+		}
+		if _, err := first.Open(ctx, gate, postgresJobTestOpeningPermit()); !errors.Is(err, ErrDenied) {
+			t.Fatalf("opening before the fence checkpoint: %v", err)
+		}
+		checkpointPostgresJobGate(t, first, gate)
+		if _, err := first.Open(ctx, gate, OpeningPermit{}); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("opening with absent permit: %v", err)
+		}
+		const query = `UPDATE iori_job_ledger.gates SET is_open = true WHERE ` + gateKeyPredicate
+		var rejected *pgconn.PgError
+		if row, err := first.pool.Exec(ctx, query, postgresGateKeyArgs(gate.Scope)...); !errors.As(err, &rejected) || rejected.Code != "23514" {
+			t.Fatalf("database opened without a permit: %s, %v", row, err)
+		}
+	})
+
+	t.Run("database clock follows scope and row lock waits", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		scopeGate, _ := postgresJobTestTicket("scope-deadline")
+		rowGate, _ := postgresJobTestTicket("row-deadline")
+		otherGate, otherTicket := postgresJobTestTicket("independent-deadline")
+		for _, gate := range []Gate{scopeGate, rowGate, otherGate} {
+			if _, err := first.Close(ctx, gate); err != nil {
+				t.Fatal(err)
+			}
+			checkpointPostgresJobGate(t, first, gate)
+		}
+
+		scopeBlocker, err := first.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer scopeBlocker.Rollback(context.Background())
+		if err := lockPostgresScope(ctx, scopeBlocker, scopeGate.Scope); err != nil {
+			t.Fatal(err)
+		}
+		rowBlocker, err := first.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rowBlocker.Rollback(context.Background())
+		const lockRow = `SELECT 1 FROM iori_job_ledger.gates WHERE ` + gateKeyPredicate + ` FOR NO KEY UPDATE`
+		if _, err := rowBlocker.Exec(ctx, lockRow, postgresGateKeyArgs(rowGate.Scope)...); err != nil {
+			t.Fatal(err)
+		}
+
+		permit := postgresJobTestOpeningPermit()
+		const deadline = `SELECT pg_catalog.date_trunc('second', pg_catalog.clock_timestamp()) + interval '5 seconds'`
+		if err := admin.QueryRow(ctx, deadline).Scan(&permit.ExpiresAt); err != nil {
+			t.Fatal(err)
+		}
+		scopeResult := make(chan error, 1)
+		go func() {
+			_, err := second.Open(ctx, scopeGate, permit)
+			scopeResult <- err
+		}()
+		rowResult := make(chan error, 1)
+		go func() {
+			// This SQL intentionally leaves the clock check to the row trigger.
+			const open = `UPDATE iori_job_ledger.gates SET is_open = true, barrier_expires_at = $4, barrier_digest = $5
+				WHERE ` + gateKeyPredicate
+			row, err := second.pool.Exec(ctx, open, append(postgresGateKeyArgs(rowGate.Scope), permit.ExpiresAt, permit.BarrierDigest)...)
+			if err == nil && row.RowsAffected() != 0 {
+				err = fmt.Errorf("database opened after the row lock wait: %s", row)
+			}
+			rowResult <- err
+		}()
+		awaitPostgresJobLock(t, ctx, admin, scopeBlocker.Conn().PgConn().PID(), permit.ExpiresAt)
+		awaitPostgresJobLock(t, ctx, admin, rowBlocker.Conn().PgConn().PID(), permit.ExpiresAt)
+		otherPermit := permit
+		otherPermit.BarrierDigest = postgresJobTestDigest("9")
+		opened, err := first.Open(ctx, otherGate, otherPermit)
+		if err != nil || !opened.Open {
+			t.Fatalf("a different scope was blocked while a fresh permit was available: %+v %v", opened, err)
+		}
+		if _, err := admin.Exec(ctx, `SELECT pg_catalog.pg_sleep_until($1)`, permit.ExpiresAt); err != nil {
+			t.Fatal(err)
+		}
+		if err := scopeBlocker.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := rowBlocker.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-scopeResult; !errors.Is(err, ErrStale) {
+			t.Fatalf("expired while waiting for the scope lock: %v", err)
+		}
+		if err := <-rowResult; err != nil {
+			t.Fatal(err)
+		}
+		for _, gate := range []Gate{scopeGate, rowGate} {
+			if current, err := first.ReadGate(ctx, gate.Scope); err != nil || current == nil || *current != gate {
+				t.Fatalf("expired opening changed the checkpointed epoch: %+v %v", current, err)
+			}
+			if current, err := second.Open(ctx, gate, postgresJobTestOpeningPermit()); err != nil || !current.Open {
+				t.Fatalf("fresh permit failed after expired opening: %+v %v", current, err)
+			}
+		}
+
+		if replay, err := second.Open(ctx, otherGate, otherPermit); err != nil || replay != opened {
+			t.Fatalf("replay lost the accepted epoch after its deadline: %+v %v", replay, err)
+		}
+		for _, altered := range []OpeningPermit{permit, {ExpiresAt: otherPermit.ExpiresAt.Add(time.Second), BarrierDigest: otherPermit.BarrierDigest}} {
+			if _, err := second.Open(ctx, otherGate, altered); !errors.Is(err, ErrConflict) {
+				t.Fatalf("altered permit replay reached the accepted epoch: %v", err)
+			}
+		}
+		if _, err := second.Open(ctx, otherGate, OpeningPermit{}); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("accepted epoch replay did not require evidence: %v", err)
+		}
+		if _, allowed, err := second.Reserve(ctx, otherTicket); err != nil || !allowed {
+			t.Fatalf("deadline revoked an accepted epoch: allowed=%t %v", allowed, err)
+		}
+		const readEvidence = `SELECT fence_ready_at, barrier_expires_at, barrier_digest FROM iori_job_ledger.gates WHERE ` + gateKeyPredicate
+		var checkpoint, expiresAt *time.Time
+		var digest *string
+		if err := admin.QueryRow(ctx, readEvidence, postgresGateKeyArgs(otherGate.Scope)...).Scan(&checkpoint, &expiresAt, &digest); err != nil ||
+			checkpoint == nil || expiresAt == nil || !expiresAt.Equal(otherPermit.ExpiresAt) || digest == nil || *digest != otherPermit.BarrierDigest {
+			t.Fatalf("stored evidence differs from the accepted permit: %v %v %v %v", checkpoint, expiresAt, digest, err)
+		}
+		if _, err := second.Close(ctx, nextPostgresJobGate(otherGate)); err != nil {
+			t.Fatal(err)
+		}
+		if err := admin.QueryRow(ctx, readEvidence, postgresGateKeyArgs(otherGate.Scope)...).Scan(&checkpoint, &expiresAt, &digest); err != nil ||
+			checkpoint != nil || expiresAt != nil || digest != nil {
+			t.Fatalf("advancing close retained previous evidence: %v %v %v %v", checkpoint, expiresAt, digest, err)
+		}
+	})
+
+	t.Run("runtime requires the opening deadline trigger body", func(t *testing.T) {
+		var original string
+		if err := admin.QueryRow(ctx, `SELECT pg_catalog.pg_get_functiondef('iori_job_ledger.guard_gate()'::regprocedure)`).Scan(&original); err != nil {
+			t.Fatal(err)
+		}
+		const substitute = `CREATE OR REPLACE FUNCTION iori_job_ledger.guard_gate()
+			RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+			AS $$ BEGIN RETURN NEW; END $$`
+		if _, err := admin.Exec(ctx, substitute); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if _, err := admin.Exec(ctx, original); err != nil {
+				t.Error(err)
+			}
+		})
+		if ledger, err := OpenPostgres(ctx, config, wal); ledger != nil || !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("trigger with no deadline check passed PostgreSQL admission: %v", err)
 		}
 	})
 
@@ -357,7 +513,40 @@ func TestPostgresJobLedger(t *testing.T) {
 	})
 }
 
+func TestPostgresJobLedgerRejectsTrialLayout(t *testing.T) {
+	ctx := t.Context()
+	_, admin := postgresJobLedgerFixture(t)
+	for _, query := range []string{
+		`DROP SCHEMA iori_job_ledger CASCADE`,
+		`SET ROLE iori_job_ledger_test_owner`,
+		`CREATE SCHEMA iori_job_ledger`,
+		`CREATE TABLE iori_job_ledger.gates (is_open boolean NOT NULL)`,
+		`INSERT INTO iori_job_ledger.gates (is_open) VALUES (true)`,
+	} {
+		if _, err := admin.Exec(ctx, query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	migration := readPostgresJobMigration(t)
+	var rejected *pgconn.PgError
+	if _, err := admin.Exec(ctx, migration, pgx.QueryExecModeSimpleProtocol); !errors.As(err, &rejected) || rejected.Code != "55000" {
+		t.Fatalf("earlier trial layout did not fail the migration preflight: %v", err)
+	}
+	if _, err := admin.Exec(ctx, `ROLLBACK`); err != nil {
+		t.Fatal(err)
+	}
+	var unchanged bool
+	const probe = `SELECT is_open AND pg_catalog.to_regclass('iori_job_ledger.runs') IS NULL FROM iori_job_ledger.gates`
+	if err := admin.QueryRow(ctx, probe).Scan(&unchanged); err != nil || !unchanged {
+		t.Fatalf("migration preflight modified the prior journal: unchanged=%t, %v", unchanged, err)
+	}
+}
+
 func postgresJobTestDigest(hex string) string { return "sha256:" + strings.Repeat(hex, 64) }
+
+func postgresJobTestOpeningPermit() OpeningPermit {
+	return OpeningPermit{ExpiresAt: time.Now().UTC().Truncate(time.Second).Add(time.Hour), BarrierDigest: postgresJobTestDigest("8")}
+}
 
 func postgresJobTestTicket(suffix string) (Gate, Ticket) {
 	address := store.Address{AccountID: "account", ProjectID: "project", ApplicationID: "application", EnvironmentID: "environment-" + suffix}
@@ -384,8 +573,42 @@ func openPostgresJobGate(t *testing.T, ledger *Postgres, gate Gate) {
 	if closed, err := ledger.Close(t.Context(), gate); err != nil || closed != gate {
 		t.Fatalf("install closed gate: %+v %v", closed, err)
 	}
-	if open, err := ledger.Open(t.Context(), gate); err != nil || !open.Open || open.Pair != gate.Pair {
+	checkpointPostgresJobGate(t, ledger, gate)
+	if open, err := ledger.Open(t.Context(), gate, postgresJobTestOpeningPermit()); err != nil || !open.Open || open.Pair != gate.Pair {
 		t.Fatalf("activate Job gate: %+v %v", open, err)
+	}
+}
+
+func checkpointPostgresJobGate(t *testing.T, ledger *Postgres, gate Gate) {
+	t.Helper()
+	if checkpoint, err := ledger.ReadClosedFence(t.Context(), gate); err != nil || checkpoint.ReadyAt.IsZero() {
+		t.Fatalf("record closed Job fence: %+v %v", checkpoint, err)
+	}
+}
+
+func awaitPostgresJobLock(t *testing.T, ctx context.Context, admin *pgx.Conn, blocker uint32, deadline time.Time) {
+	t.Helper()
+	const query = `SELECT EXISTS (SELECT FROM pg_catalog.pg_stat_activity AS activity
+		WHERE activity.wait_event_type = 'Lock' AND $1::integer = ANY(pg_catalog.pg_blocking_pids(activity.pid))),
+		$2::timestamptz > pg_catalog.clock_timestamp()`
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var waiting, fresh bool
+		if err := admin.QueryRow(ctx, query, int32(blocker), deadline).Scan(&waiting, &fresh); err != nil {
+			t.Fatal(err)
+		}
+		if !fresh {
+			t.Fatal("opening permit expired before the database reported the lock wait")
+		}
+		if waiting {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-ticker.C:
+		}
 	}
 }
 
@@ -499,14 +722,11 @@ func postgresJobLedgerFixture(t *testing.T) (*pgxpool.Config, *pgx.Conn) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = admin.Close(context.Background()) })
-	migration, err := os.ReadFile("../../deploy/postgresql/20261205130000_job_ledger.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
+	migration := readPostgresJobMigration(t)
 	for _, query := range []string{
 		`SET ROLE iori_job_ledger_test_owner`,
-		string(migration),
-		string(migration),
+		migration,
+		migration,
 		`RESET ROLE`,
 		`GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_job_ledger_runtime`,
 	} {
@@ -515,4 +735,13 @@ func postgresJobLedgerFixture(t *testing.T) (*pgxpool.Config, *pgx.Conn) {
 		}
 	}
 	return parse("iori_job_ledger_test_login", database), admin
+}
+
+func readPostgresJobMigration(t *testing.T) string {
+	t.Helper()
+	migration, err := os.ReadFile("../../deploy/postgresql/20261205130000_job_ledger.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(migration)
 }

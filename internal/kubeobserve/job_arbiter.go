@@ -80,6 +80,21 @@ func NewJobArbiter(cfg JobArbiterConfig) (*JobArbiter, error) {
 	}, nil
 }
 
+// CheckNamespace performs the same pinned active Namespace read used on the
+// native effect path. Admission uses it without reading or writing a Job.
+func (a *JobArbiter) CheckNamespace(ctx context.Context) error {
+	if a == nil || a.scope.http == nil {
+		return ErrInvalidConfig
+	}
+	ctx, cancel := context.WithTimeout(ctx, a.scope.timeout)
+	defer cancel()
+	_, err := a.credentialForNamespace(ctx)
+	if err == nil && ctx.Err() != nil {
+		return unavailable(ctx)
+	}
+	return err
+}
+
 // Read performs a Most Recent GET of the exact batch/v1 Job and checks the
 // pinned active Namespace on both sides of the read, including before
 // accepting an exact not-found response.

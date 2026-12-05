@@ -10,7 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"strings"
+	"time"
 
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
@@ -38,6 +41,36 @@ type Gate struct {
 	Pair         Pair
 	ControllerID string
 	Open         bool
+}
+
+type BarrierSubmission struct {
+	ObservedAt time.Time
+	Proofs     []fenceproof.Proof
+}
+
+// ClosedFence records the interval over which the exact gate and all its
+// predecessor effects are known to have been closed.
+type ClosedFence struct {
+	Gate                Gate
+	ReadyAt, MeasuredAt time.Time
+	EvidenceRef         string
+}
+
+func (f ClosedFence) Covers(gate Gate, observedAt time.Time) bool {
+	digest, ok := strings.CutPrefix(f.EvidenceRef, "fence-")
+	return f.Gate == gate && gate.valid() && !gate.Open && ok && digestPattern.MatchString("sha256:"+digest) &&
+		f.ReadyAt.Unix() > 0 && !observedAt.Before(f.ReadyAt) && !observedAt.After(f.MeasuredAt)
+}
+
+// OpeningPermit binds the opening transition to verified, complete evidence.
+// Its deadline governs the transition into an open epoch.
+type OpeningPermit struct {
+	ExpiresAt     time.Time
+	BarrierDigest string
+}
+
+func (p OpeningPermit) valid() bool {
+	return p.ExpiresAt.Unix() > 0 && p.ExpiresAt.Nanosecond() == 0 && digestPattern.MatchString(p.BarrierDigest)
 }
 
 type Key struct {
@@ -90,10 +123,11 @@ type Entry struct {
 type Journal interface {
 	Read(context.Context, Key) (*Entry, error)
 	ReadGate(context.Context, Scope) (*Gate, error)
+	ReadClosedFence(context.Context, Gate) (ClosedFence, error)
 	Reserve(context.Context, Ticket) (Entry, bool, error)
 	Resolve(context.Context, Ticket, Physical) (Entry, error)
 	Close(context.Context, Gate) (Gate, error)
-	Open(context.Context, Gate) (Gate, error)
+	Open(context.Context, Gate, OpeningPermit) (Gate, error)
 	Pending(context.Context, Scope) ([]Entry, error)
 	ClaimFence(context.Context, Gate, Ticket) (bool, error)
 }
@@ -111,9 +145,9 @@ type Backend interface {
 type Action string
 
 const (
-	CloseGate Action = "close"
-	OpenGate  Action = "open"
-	SealRun   Action = "seal_run"
+	CloseGate    Action = "close"
+	SealRun      Action = "seal_run"
+	ReadOpenGate Action = "read_open"
 )
 
 type Plan struct {
@@ -123,11 +157,12 @@ type Plan struct {
 }
 
 // Authority authenticates the exact controller and signed target inventory.
-// OpenGate requires the complete signed barrier for the exact current pair.
+// AuthorizeOpen verifies the complete signed barrier for the exact current pair.
 // SealRun additionally requires authority to close the predecessor's slots.
 // Plan returns the approved render of the exact normalized Job definition.
 type Authority interface {
 	AuthorizeGate(context.Context, Action, Gate) error
+	AuthorizeOpen(context.Context, Gate, BarrierSubmission) (OpeningPermit, error)
 	AuthorizeRun(context.Context, Gate, Key, string) error
 	Plan(context.Context, Gate, Key, string) (Plan, error)
 }
