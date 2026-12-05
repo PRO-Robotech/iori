@@ -39,6 +39,46 @@ func (s *PostgresStore) Read(ctx context.Context, key Key, commandID string) (Sn
 	return result, nil
 }
 
+// LatestCommitted reads the previously installed command at an exact head.
+// This also works for journals created before retirement commands supported
+// scale-to-zero, since the original command marker is retained in every event.
+func (s *PostgresStore) LatestCommitted(ctx context.Context, key Key, sequence int64) (*Command, error) {
+	var result *Command
+	var stale bool
+	err := store.WithWAL(ctx, s.pool, s.authority, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+		current, err := readJournal(ctx, tx, key, "")
+		if err != nil {
+			return false, err
+		}
+		if current.Fence == nil || current.Fence.Sequence != sequence {
+			stale = true
+			return true, nil
+		}
+		if current.Fence.LastCommand == emptyCommand {
+			return true, nil
+		}
+		const query = `SELECT command FROM iori_workload_fence.events WHERE ` + journalPredicate + `
+			AND command_state = 'committed' AND sequence <= $7 ORDER BY sequence DESC LIMIT 1`
+		var raw []byte
+		if err := tx.QueryRow(ctx, query, append(journalArgs(key)[:6:6], sequence)...).Scan(&raw); err != nil {
+			return false, err
+		}
+		var command Command
+		if json.Unmarshal(raw, &command) != nil || command.State != Committed || command.Patch.Command != current.Fence.LastCommand {
+			return false, ErrUnavailable
+		}
+		result = &command
+		return true, nil
+	})
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	if stale {
+		return nil, ErrStale
+	}
+	return result, nil
+}
+
 // CompareAndSwap appends one event and advances its head atomically. The owner
 // lock spans all of the Environment's workload targets. Only the successful
 // caller receives the newly WAL-confirmed state.

@@ -18,6 +18,7 @@ type WorkRequest struct {
 	ComponentID        string
 	Pair               Pair
 	ChangeDigest       string
+	Retire             bool `json:",omitempty"`
 }
 
 // Execute admits one dispatch for a new command after durable reservation
@@ -47,6 +48,15 @@ func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, erro
 	change, err := o.loadChange(ctx, request)
 	if err != nil {
 		return Command{}, err
+	}
+	if request.Retire {
+		previous, err := o.latestInstalledCommand(ctx, fence, request.ComponentID)
+		if err != nil {
+			return Command{}, err
+		}
+		if previous.Patch.Workload.Retire || previous.Pair.Revision >= request.Pair.Revision {
+			return Command{}, ErrStale
+		}
 	}
 	observed, err := o.observeObject(ctx)
 	if err != nil || observed.Gate != fence.Gate || observed.Command != fence.LastCommand {
@@ -86,7 +96,8 @@ func (o *Owner) replay(ctx context.Context, command Command, request WorkRequest
 	if command.ControllerIdentity != request.ControllerIdentity {
 		return Command{}, ErrDenied
 	}
-	if command.Pair != request.Pair || command.ComponentID != request.ComponentID || command.ChangeDigest != request.ChangeDigest {
+	if command.Pair != request.Pair || command.ComponentID != request.ComponentID || command.ChangeDigest != request.ChangeDigest ||
+		command.Patch.Workload == nil || command.Patch.Workload.Retire != request.Retire {
 		return Command{}, ErrConflict
 	}
 	if command.State != Reserved {
@@ -148,7 +159,7 @@ func (o *Owner) loadChange(ctx context.Context, request WorkRequest) (WorkloadCh
 		return WorkloadChange{}, err
 	}
 	canonical, digest, err := NormalizeChange(change)
-	if err != nil || digest != request.ChangeDigest {
+	if err != nil || canonical.Retire != request.Retire || digest != request.ChangeDigest {
 		return WorkloadChange{}, ErrDenied
 	}
 	return canonical, nil
@@ -156,6 +167,14 @@ func (o *Owner) loadChange(ctx context.Context, request WorkRequest) (WorkloadCh
 
 // NormalizeChange gives trusted render and dispatch the same intent digest.
 func NormalizeChange(change WorkloadChange) (WorkloadChange, string, error) {
+	if change.Retire {
+		if change.Replicas != 0 || len(change.Template) != 0 {
+			return WorkloadChange{}, "", ErrInvalid
+		}
+		change.Template = nil
+		digest, err := canonicalDigest(change)
+		return change, digest, err
+	}
 	if change.Replicas < 0 || len(change.Template) < 2 || len(change.Template) > maxTemplate {
 		return WorkloadChange{}, "", ErrInvalid
 	}

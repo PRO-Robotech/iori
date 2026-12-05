@@ -124,6 +124,10 @@ func (fenceOwnerFixture) CompareAndSwap(context.Context, int64, workloadfence.Fe
 	return workloadfence.Snapshot{}, workloadfence.ErrDenied
 }
 
+func (fenceOwnerFixture) LatestCommitted(context.Context, workloadfence.Key, int64) (*workloadfence.Command, error) {
+	return nil, workloadfence.ErrUnavailable
+}
+
 func (fenceOwnerFixture) AuthorizeGate(context.Context, workloadfence.GateAction, workloadfence.Key, workloadfence.Pair, string) error {
 	return nil
 }

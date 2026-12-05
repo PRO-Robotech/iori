@@ -43,6 +43,7 @@ type Owner interface {
 	Prepare(context.Context, int64, workloadfence.Pair, string) (workloadfence.Snapshot, error)
 	AdvanceGate(context.Context, string, workloadfence.Pair) (workloadfence.Snapshot, error)
 	Observe(context.Context, workloadfence.Pair) (workloadfence.Observation, error)
+	ObserveRetirement(context.Context, workloadfence.WorkRequest) (workloadfence.RetirementObservation, error)
 	AttestInstalled(context.Context, workloadfence.Pair, string, time.Time) (fenceproof.Proof, error)
 	BeginOpen(context.Context, int64, string, workloadfence.BarrierSubmission) (workloadfence.Snapshot, error)
 	Execute(context.Context, workloadfence.WorkRequest) (workloadfence.Command, error)
@@ -222,12 +223,15 @@ func (h *handler) dispatch(ctx context.Context, r request) (response, error) {
 		}
 	case "open":
 		reply.Progress, err = snapshotProgress(h.owner.BeginOpen(ctx, int64(r.sequence), controller, r.barrier()))
-	case "preview", "execute":
+	case "preview", "execute", "preview-retirement", "retire", "measure-retirement":
 		work := workloadfence.WorkRequest{ID: r.commandID, ControllerIdentity: controller, ComponentID: h.config.ComponentID,
-			Pair: pair, ChangeDigest: r.changeDigest}
-		if r.action == "preview" {
+			Pair: pair, ChangeDigest: r.changeDigest, Retire: r.isRetirement()}
+		switch r.action {
+		case "preview", "preview-retirement":
 			reply.ChangeDigest, err = preview(h.renderer.LoadChange(ctx, h.key, work))
-		} else {
+		case "measure-retirement":
+			reply.Retirement, err = retirement(h.owner.ObserveRetirement(ctx, work))
+		default:
 			var result workloadfence.Command
 			result, err = h.owner.Execute(ctx, work)
 			if err == nil {
@@ -246,6 +250,30 @@ type response struct {
 	Proof        *proofWire       `json:"proof,omitempty"`
 	ChangeDigest string           `json:"changeDigest,omitempty"`
 	Command      *commandWire     `json:"command,omitempty"`
+	Retirement   *retirementWire  `json:"retirement,omitempty"`
+}
+
+type retirementWire struct {
+	CommandID                 string   `json:"commandId"`
+	RetiredAt                 pairWire `json:"retiredAt"`
+	DeploymentResourceVersion string   `json:"deploymentResourceVersion"`
+	MeasuredAt                string   `json:"measuredAt"`
+	ReadAt                    string   `json:"readAt"`
+}
+
+func retirement(value workloadfence.RetirementObservation, err error) (*retirementWire, error) {
+	if err != nil {
+		return nil, err
+	}
+	pair := value.RetiredAt
+	if !identityPattern.MatchString(value.CommandID) || pair.Generation <= 0 || pair.Revision <= 0 ||
+		!digestPattern.MatchString(pair.TargetsDigest) || value.ResourceVersion == "" || len(value.ResourceVersion) > 128 ||
+		value.MeasuredAt.IsZero() || value.ReadAt.Before(value.MeasuredAt) || value.ReadAt.UTC().Year() > 9999 {
+		return nil, workloadfence.ErrUnavailable
+	}
+	return &retirementWire{CommandID: value.CommandID, RetiredAt: pairWire{Generation: decimal(pair.Generation),
+		Revision: decimal(pair.Revision), TargetsDigest: pair.TargetsDigest}, DeploymentResourceVersion: value.ResourceVersion,
+		MeasuredAt: value.MeasuredAt.UTC().Format(timeLayout), ReadAt: value.ReadAt.UTC().Format(timeLayout)}, nil
 }
 
 type progressWire struct {

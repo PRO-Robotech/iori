@@ -57,6 +57,9 @@ func TestControlActionsAndResponseScope(t *testing.T) {
 		{"open", `,"expectedSequence":"3","observedAt":` + timeJSON + `,"targets":[{"kind":"workloads","targetId":"slot"}],"proofs":[` + proofJSON + `]`, "progress", "open"},
 		{"preview", `,"pair":` + pairJSON, "changeDigest", "preview"},
 		{"execute", `,"pair":` + pairJSON + `,"commandId":"exact-1","changeDigest":"` + digest + `"`, "command", "execute"},
+		{"preview-retirement", `,"pair":` + pairJSON, "changeDigest", "preview-retirement"},
+		{"retire", `,"pair":` + pairJSON + `,"commandId":"exact-1","changeDigest":"` + digest + `"`, "command", "retire"},
+		{"measure-retirement", `,"pair":` + pairJSON, "retirement", "measure-retirement"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.action, func(t *testing.T) {
@@ -78,7 +81,12 @@ func TestControlActionsAndResponseScope(t *testing.T) {
 				if err != nil || string(reply["changeDigest"]) != `"`+want+`"` {
 					t.Fatalf("wrong canonical render digest: %s (%v)", response.Body, err)
 				}
-			case "execute":
+			case "preview-retirement":
+				_, want, err := workloadfence.NormalizeChange(workloadfence.WorkloadChange{Retire: true})
+				if err != nil || string(reply["changeDigest"]) != `"`+want+`"` {
+					t.Fatalf("wrong retirement digest: %s (%v)", response.Body, err)
+				}
+			case "execute", "retire":
 				if got := string(reply["command"]); got != `{"commandId":"exact-1","changeDigest":"`+digest+`","state":"committed"}` {
 					t.Fatalf("wrong command metadata: %s", got)
 				}
@@ -87,6 +95,11 @@ func TestControlActionsAndResponseScope(t *testing.T) {
 					if !strings.Contains(string(reply["measurement"]), `"`+field+`":`+timeJSON) {
 						t.Fatalf("measurement omits %s: %s", field, response.Body)
 					}
+				}
+			case "measure-retirement":
+				want := `{"commandId":"exact-1","retiredAt":` + pairJSON + `,"deploymentResourceVersion":"987","measuredAt":` + timeJSON + `,"readAt":` + timeJSON + `}`
+				if got := string(reply["retirement"]); got != want {
+					t.Fatalf("wrong retirement evidence: %s", got)
 				}
 			}
 		})
@@ -130,6 +143,9 @@ func TestControlRejectsUnboundPeersAndInvalidWire(t *testing.T) {
 		{"numeric sequence", strings.Replace(valid, `"expectedSequence":"0"`, `"expectedSequence":0`, 1), allowed, nil, 400},
 		{"leading zero", strings.Replace(valid, `"expectedSequence":"0"`, `"expectedSequence":"00"`, 1), allowed, nil, 400},
 		{"wrong action field", packet("measure", `,"pair":`+pairJSON+`,"expectedSequence":"4"`), allowed, nil, 400},
+		{"retire without digest", packet("retire", `,"pair":`+pairJSON+`,"commandId":"exact-1"`), allowed, nil, 400},
+		{"retirement at bootstrap revision", packet("preview-retirement", `,"pair":`+strings.Replace(pairJSON, `"specRevision":"7"`, `"specRevision":"0"`, 1)), allowed, nil, 400},
+		{"untrusted retirement command ID", packet("measure-retirement", `,"pair":`+pairJSON+`,"commandId":"exact-1"`), allowed, nil, 400},
 		{"missing barrier", packet("open", `,"expectedSequence":"3","observedAt":`+timeJSON), allowed, nil, 400},
 		{"null proof entry", packet("open", `,"expectedSequence":"3","observedAt":`+timeJSON+`,"targets":[{"kind":"workloads","targetId":"slot"}],"proofs":[null]`), allowed, nil, 400},
 		{"unknown proof property", packet("open", `,"expectedSequence":"3","observedAt":`+timeJSON+`,"targets":[{"kind":"workloads","targetId":"slot"}],"proofs":[`+proofJSON[:len(proofJSON)-1]+`,"ownerIdentity":"other"}]`), allowed, nil, 400},
@@ -362,6 +378,16 @@ func (f *fakeOwner) Observe(_ context.Context, requested workloadfence.Pair) (wo
 		InstalledAt: observationTime, MeasuredAt: observationTime, ReadAt: observationTime}, nil
 }
 
+func (f *fakeOwner) ObserveRetirement(_ context.Context, request workloadfence.WorkRequest) (workloadfence.RetirementObservation, error) {
+	f.calls = append(f.calls, "measure-retirement")
+	f.binding(request.Pair, request.ControllerIdentity)
+	if !request.Retire || request.ID != "" || request.ChangeDigest != "" || request.ComponentID != "bound-component" {
+		f.t.Fatalf("wrong measure retirement scope: %+v", request)
+	}
+	return workloadfence.RetirementObservation{CommandID: "exact-1", RetiredAt: pair, ResourceVersion: "987",
+		MeasuredAt: observationTime, ReadAt: observationTime}, nil
+}
+
 func (f *fakeOwner) AttestInstalled(_ context.Context, requested workloadfence.Pair, controller string, observedAt time.Time) (fenceproof.Proof, error) {
 	f.calls = append(f.calls, "attest")
 	f.binding(requested, controller)
@@ -382,7 +408,11 @@ func (f *fakeOwner) BeginOpen(_ context.Context, expected int64, controller stri
 }
 
 func (f *fakeOwner) Execute(_ context.Context, command workloadfence.WorkRequest) (workloadfence.Command, error) {
-	f.calls = append(f.calls, "execute")
+	if command.Retire {
+		f.calls = append(f.calls, "retire")
+	} else {
+		f.calls = append(f.calls, "execute")
+	}
 	f.binding(command.Pair, command.ControllerIdentity)
 	if command.ID != "exact-1" || command.ComponentID != "bound-component" {
 		f.t.Fatalf("wrong command: %+v", command)
@@ -404,11 +434,15 @@ func (f *fakeOwner) AuthorizeGate(_ context.Context, action workloadfence.GateAc
 }
 
 func (f *fakeOwner) LoadChange(_ context.Context, scope workloadfence.Key, request workloadfence.WorkRequest) (workloadfence.WorkloadChange, error) {
-	f.calls = append(f.calls, "preview")
 	f.binding(request.Pair, request.ControllerIdentity)
 	if scope != key || request.ComponentID != "bound-component" || request.ID != "" || request.ChangeDigest != "" {
 		f.t.Fatalf("wrong preview scope: %+v %+v", scope, request)
 	}
+	if request.Retire {
+		f.calls = append(f.calls, "preview-retirement")
+		return workloadfence.WorkloadChange{Retire: true}, nil
+	}
+	f.calls = append(f.calls, "preview")
 	return f.rendered(), nil
 }
 

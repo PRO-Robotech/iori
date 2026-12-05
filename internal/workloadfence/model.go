@@ -55,6 +55,7 @@ type ObjectState struct {
 type WorkloadChange struct {
 	Replicas int32
 	Template json.RawMessage
+	Retire   bool `json:",omitempty"`
 }
 
 // Patch is frozen before dispatch. A nil Workload changes only the gate;
@@ -132,5 +133,6 @@ type Snapshot struct {
 // before returning, including a replay, a missing read or a stale comparison.
 type Journal interface {
 	Read(ctx context.Context, key Key, commandID string) (Snapshot, error)
+	LatestCommitted(ctx context.Context, key Key, sequence int64) (*Command, error)
 	CompareAndSwap(ctx context.Context, expected int64, next Fence, command *Command) (Snapshot, error)
 }

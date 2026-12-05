@@ -67,9 +67,10 @@ type effectSlot struct {
 }
 
 type effectKubernetes struct {
-	Origin    string `json:"origin"`
-	CAFile    string `json:"caFile"`
-	TokenFile string `json:"tokenFile"`
+	Origin                  string `json:"origin"`
+	CAFile                  string `json:"caFile"`
+	TokenFile               string `json:"tokenFile"`
+	RetirementReadTokenFile string `json:"retirementReadTokenFile,omitempty"`
 }
 
 type effectRendering struct {
@@ -156,6 +157,21 @@ func (cfg workloadEffectConfiguration) openOwner(ctx context.Context) (*workload
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	var effectBackend workloadfence.Backend = backend
+	if readTokenFile := cfg.Kubernetes.RetirementReadTokenFile; readTokenFile != "" {
+		if !validMaterialPath(readTokenFile) || readTokenFile == cfg.Kubernetes.TokenFile || readTokenFile == cfg.Controller.BearerFile {
+			return nil, nil, nil, errors.New("workload retirement requires a separate read-only Kubernetes credential")
+		}
+		inventory, err := kubeobserve.New(kubeobserve.Config{Origin: cfg.Kubernetes.Origin, RootCAs: roots, Namespace: object.Namespace,
+			MatchLabels: slot.SelectorLabels, Credentials: effectTokenFile(readTokenFile, true), Timeout: budget})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		effectBackend, err = kubeobserve.NewWorkloadRetirementBackend(backend, inventory)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
 
 	var closeSteps []func()
 	closed := func() {
@@ -210,7 +226,7 @@ func (cfg workloadEffectConfiguration) openOwner(ctx context.Context) (*workload
 	if _, err := backend.Read(startup); err != nil {
 		return nil, nil, nil, errors.New("workload Deployment slot identity could not be verified")
 	}
-	owner, err := workloadfence.NewOwner(key, object, journal, backend, authority, proofs)
+	owner, err := workloadfence.NewOwner(key, object, journal, effectBackend, authority, proofs)
 	if err != nil {
 		return nil, nil, nil, err
 	}
