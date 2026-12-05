@@ -323,6 +323,10 @@ func TestPostgresJobLedger(t *testing.T) {
 		scopeGate, _ := postgresJobTestTicket("scope-deadline")
 		rowGate, _ := postgresJobTestTicket("row-deadline")
 		otherGate, otherTicket := postgresJobTestTicket("independent-deadline")
+		otherGate.Scope.Address = scopeGate.Scope.Address
+		otherGate.Scope.TargetID = "independent-target"
+		otherTicket.Scope = otherGate.Scope
+		otherTicket.Key.Address = otherGate.Scope.Address
 		for _, gate := range []Gate{scopeGate, rowGate, otherGate} {
 			if _, err := first.Close(ctx, gate); err != nil {
 				t.Fatal(err)

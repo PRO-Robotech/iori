@@ -62,11 +62,13 @@ func TestPostgresJobOwnerClosesDelayedLaunchAcrossPools(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	entry, err := second.ReadSlot(ctx, fixture.Slot)
+	slot := fixture.Slot
+	slot.Name = JobName(fixture.Key)
+	entry, err := second.ReadSlot(ctx, slot)
 	if err != nil || entry == nil || entry.Ticket.Key != fixture.Key || entry.State != Reserved {
 		t.Fatalf("admission could not read the reserved physical slot: %+v, %v", entry, err)
 	}
-	wrongNamespace := fixture.Slot
+	wrongNamespace := slot
 	wrongNamespace.Namespace = "different-account"
 	if entry, err := second.ReadSlot(ctx, wrongNamespace); entry != nil || !errors.Is(err, ErrDenied) {
 		t.Fatalf("mismatched namespace name returned a reserved slot: %+v, %v", entry, err)
@@ -108,6 +110,8 @@ func TestPostgresJobClosedCheckpointAndSignedEvidence(t *testing.T) {
 	first := openPostgresJobLedger(t, config, wal)
 	second := openPostgresJobLedger(t, config, wal)
 	gate, _ := postgresJobTestTicket("checkpoint")
+	gate.Scope.Address.ApplicationID = "iap-0123456789abcdefg"
+	gate.Scope.Address.EnvironmentID = "ien-123456789abcdefgh"
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	if _, err := first.Close(ctx, gate); err != nil {
