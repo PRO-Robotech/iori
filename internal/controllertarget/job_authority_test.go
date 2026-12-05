@@ -1,0 +1,303 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package controllertarget
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/PRO-Robotech/iori/internal/jobledger"
+	"github.com/PRO-Robotech/iori/internal/spec"
+	"github.com/PRO-Robotech/iori/internal/store"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+func TestJobAuthorityGateNeedsExactAssignmentAndCompleteBarrier(t *testing.T) {
+	cfg, target, gate, _, _ := jobAuthorityFixture(t)
+	source := cfg.Targets.(*targetFixture)
+	calls := 0
+	barrierErr := jobledger.ErrDenied
+	var changeDuringVerification func()
+	cfg.Barrier = jobBarrierFunc(func(_ context.Context, got jobledger.Gate) error {
+		calls++
+		if got != gate {
+			t.Fatalf("verifier bounds = %+v, want %+v", got, gate)
+		}
+		if changeDuringVerification != nil {
+			changeDuringVerification()
+		}
+		return barrierErr
+	})
+	authority := installedJobAuthority(t, cfg)
+	for _, mode := range []string{"pending_barrier", "active"} {
+		target.Target.Mode = mode
+		for _, action := range []jobledger.Action{jobledger.CloseGate, jobledger.SealRun} {
+			if err := authority.AuthorizeGate(t.Context(), action, gate); err != nil {
+				t.Fatalf("%s in %s: %v", action, mode, err)
+			}
+		}
+	}
+	target.PlanState = "outdated"
+	if err := authority.AuthorizeGate(t.Context(), jobledger.CloseGate, gate); err != nil {
+		t.Fatalf("outdated plan could not close its pinned gate: %v", err)
+	}
+	if err := authority.AuthorizeGate(t.Context(), jobledger.OpenGate, gate); !errors.Is(err, jobledger.ErrStale) || calls != 0 {
+		t.Fatalf("outdated open = %v, barrier calls = %d", err, calls)
+	}
+	target.PlanState = ""
+	if err := authority.AuthorizeGate(t.Context(), jobledger.SealRun, gate); !errors.Is(err, jobledger.ErrUnavailable) {
+		t.Fatalf("seal with unknown plan state = %v", err)
+	}
+	target.PlanState = "usable"
+	target.Target.Mode = "pending_barrier"
+	if err := authority.AuthorizeGate(t.Context(), jobledger.OpenGate, gate); !errors.Is(err, jobledger.ErrDenied) || calls != 0 {
+		t.Fatalf("pending open = %v, barrier calls = %d", err, calls)
+	}
+	target.Target.Mode = "active"
+	withoutBarrier := cfg
+	withoutBarrier.Barrier = nil
+	if err := installedJobAuthority(t, withoutBarrier).AuthorizeGate(t.Context(), jobledger.OpenGate, gate); !errors.Is(err, jobledger.ErrUnavailable) {
+		t.Fatalf("open with no verifier = %v", err)
+	}
+	if err := authority.AuthorizeGate(t.Context(), jobledger.OpenGate, gate); !errors.Is(err, jobledger.ErrDenied) || calls != 1 {
+		t.Fatalf("open with rejected proof = %v, barrier calls = %d", err, calls)
+	}
+	barrierErr = nil
+	if err := authority.AuthorizeGate(t.Context(), jobledger.OpenGate, gate); err != nil || calls != 2 {
+		t.Fatalf("open with valid proof = %v, barrier calls = %d", err, calls)
+	}
+	changeDuringVerification = func() { target.Target.Generation++ }
+	if err := authority.AuthorizeGate(t.Context(), jobledger.OpenGate, gate); !errors.Is(err, jobledger.ErrStale) {
+		t.Fatalf("open after supersession during verification = %v", err)
+	}
+	target.Target.Generation--
+	source.err = status.Error(codes.PermissionDenied, "revoked")
+	if err := authority.AuthorizeGate(t.Context(), jobledger.CloseGate, gate); !errors.Is(err, jobledger.ErrDenied) {
+		t.Fatalf("close with revoked authority = %v", err)
+	}
+	source.err = nil
+	source.Account = "different-account"
+	if err := authority.AuthorizeGate(t.Context(), jobledger.SealRun, gate); !errors.Is(err, jobledger.ErrDenied) {
+		t.Fatalf("seal with mismatched credentials = %v", err)
+	}
+}
+
+func TestJobAuthorityRunChecksWholeSavedSpecAndFullJobInventory(t *testing.T) {
+	cfg, target, gate, key, definition := jobAuthorityFixture(t)
+	gate.Open = true
+	source := cfg.Targets.(*targetFixture)
+	authority := installedJobAuthority(t, cfg)
+	if err := authority.AuthorizeRun(t.Context(), gate, key, definition); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*ioriv1.ControllerTarget, *jobledger.Gate, *jobledger.Key, *string)
+		want   error
+	}{
+		{"foreign controller", func(_ *ioriv1.ControllerTarget, g *jobledger.Gate, _ *jobledger.Key, _ *string) {
+			g.ControllerID = "another-controller"
+		}, jobledger.ErrDenied},
+		{"foreign owner", func(_ *ioriv1.ControllerTarget, g *jobledger.Gate, _ *jobledger.Key, _ *string) {
+			g.Scope.OwnerID = "another-owner"
+		}, jobledger.ErrDenied},
+		{"foreign application", func(_ *ioriv1.ControllerTarget, _ *jobledger.Gate, k *jobledger.Key, _ *string) {
+			k.Address.ApplicationID = "another-app"
+		}, jobledger.ErrDenied},
+		{"closed gate", func(_ *ioriv1.ControllerTarget, g *jobledger.Gate, _ *jobledger.Key, _ *string) { g.Open = false }, jobledger.ErrDenied},
+		{"pending assignment", func(r *ioriv1.ControllerTarget, _ *jobledger.Gate, _ *jobledger.Key, _ *string) {
+			r.Target.Mode = "pending_barrier"
+		}, jobledger.ErrDenied},
+		{"outdated plan", func(r *ioriv1.ControllerTarget, _ *jobledger.Gate, _ *jobledger.Key, _ *string) {
+			r.PlanState = "outdated"
+		}, jobledger.ErrStale},
+		{"wrong generation", func(r *ioriv1.ControllerTarget, _ *jobledger.Gate, _ *jobledger.Key, _ *string) {
+			r.Target.Generation++
+		}, jobledger.ErrStale},
+		{"wrong revision", func(r *ioriv1.ControllerTarget, _ *jobledger.Gate, _ *jobledger.Key, _ *string) {
+			r.Target.Revision = proto.Int64(12)
+		}, jobledger.ErrStale},
+		{"wrong address", func(r *ioriv1.ControllerTarget, _ *jobledger.Gate, _ *jobledger.Key, _ *string) {
+			r.Target.Address.ProjectId = "foreign"
+		}, jobledger.ErrUnavailable},
+		{"missing peer owner", func(r *ioriv1.ControllerTarget, _ *jobledger.Gate, _ *jobledger.Key, _ *string) {
+			r.ProtectedTargets = r.ProtectedTargets[:1]
+		}, jobledger.ErrUnavailable},
+		{"noncanonical inventory", func(r *ioriv1.ControllerTarget, _ *jobledger.Gate, _ *jobledger.Key, _ *string) {
+			slices.Reverse(r.ProtectedTargets)
+		}, jobledger.ErrUnavailable},
+		{"wrong owner kind with valid digest", func(r *ioriv1.ControllerTarget, g *jobledger.Gate, _ *jobledger.Key, _ *string) {
+			setJobAuthorityInventory(t, r, g, []store.FenceTarget{{Kind: "workloads", TargetID: g.Scope.TargetID}})
+		}, jobledger.ErrUnavailable},
+		{"missing spec snapshot", func(r *ioriv1.ControllerTarget, _ *jobledger.Gate, _ *jobledger.Key, _ *string) { r.Current = nil }, jobledger.ErrUnavailable},
+		{"noncanonical saved spec", func(r *ioriv1.ControllerTarget, _ *jobledger.Gate, _ *jobledger.Key, _ *string) {
+			slices.Reverse(r.Current.Spec.Components)
+		}, jobledger.ErrUnavailable},
+		{"incorrect whole spec digest", func(r *ioriv1.ControllerTarget, _ *jobledger.Gate, _ *jobledger.Key, _ *string) {
+			r.Current.SpecDigest = jobAuthorityDigest
+		}, jobledger.ErrUnavailable},
+		{"incorrect peer component fingerprint", func(r *ioriv1.ControllerTarget, _ *jobledger.Gate, _ *jobledger.Key, _ *string) {
+			r.Current.ComponentFingerprints[1].Fingerprint = jobAuthorityDigest
+		}, jobledger.ErrUnavailable},
+		{"wrong run key case", func(_ *ioriv1.ControllerTarget, _ *jobledger.Gate, k *jobledger.Key, _ *string) {
+			k.RunKey = strings.ToLower(k.RunKey)
+		}, jobledger.ErrDenied},
+		{"different definition", func(_ *ioriv1.ControllerTarget, _ *jobledger.Gate, _ *jobledger.Key, d *string) {
+			*d = jobAuthorityDigest
+		}, jobledger.ErrDenied},
+		{"wrong component kind", func(r *ioriv1.ControllerTarget, _ *jobledger.Gate, k *jobledger.Key, d *string) {
+			k.ComponentID = "worker"
+			*d = r.Current.ComponentFingerprints[1].Fingerprint
+		}, jobledger.ErrDenied},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source.reply = proto.CloneOf(target)
+			g, k, d := gate, key, definition
+			tc.change(source.reply, &g, &k, &d)
+			if err := authority.AuthorizeRun(t.Context(), g, k, d); !errors.Is(err, tc.want) {
+				t.Fatalf("run authorization = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestJobAuthorityPlanChecksExactApprovedRender(t *testing.T) {
+	cfg, target, gate, key, definition := jobAuthorityFixture(t)
+	gate.Open = true
+	expected := jobledger.Plan{
+		Slot: jobledger.Slot{ClusterID: cfg.ClusterID, Namespace: cfg.Scope.Address.AccountID,
+			NamespaceUID: cfg.NamespaceUID, Name: jobledger.JobName(key)},
+		ImageDigest: jobAuthorityDigest,
+		PodTemplate: json.RawMessage(`{"spec":{}}`),
+	}
+	calls := 0
+	mutatePlan := func(*ApprovedJobPlan) {}
+	cfg.Plans = jobPlanFunc(func(_ context.Context, query JobPlanQuery) (*ApprovedJobPlan, error) {
+		calls++
+		if query.Gate != gate || query.Key != key || query.DefinitionDigest != definition ||
+			!proto.Equal(query.Current, target.Current) || !slices.Equal(query.ProtectedTargets,
+			[]store.FenceTarget{{Kind: "jobs", TargetID: cfg.Scope.TargetID}, {Kind: "workloads", TargetID: "pods"}}) {
+			t.Fatalf("incorrect approved-plan query: %+v", query)
+		}
+		approved := &ApprovedJobPlan{Gate: query.Gate, Key: query.Key, DefinitionDigest: query.DefinitionDigest, Plan: expected}
+		mutatePlan(approved)
+		return approved, nil
+	})
+	authority := installedJobAuthority(t, cfg)
+	got, err := authority.Plan(t.Context(), gate, key, definition)
+	if err != nil || got.Slot != expected.Slot || got.ImageDigest != expected.ImageDigest || !slices.Equal(got.PodTemplate, expected.PodTemplate) {
+		t.Fatalf("approved plan = %+v, %v", got, err)
+	}
+	for name, alter := range map[string]func(*ApprovedJobPlan){
+		"other generation":      func(p *ApprovedJobPlan) { p.Gate.Pair.Generation++ },
+		"other run":             func(p *ApprovedJobPlan) { p.Key.RunKey = "another-run" },
+		"other definition":      func(p *ApprovedJobPlan) { p.DefinitionDigest = jobAuthorityDigest },
+		"other cluster":         func(p *ApprovedJobPlan) { p.Plan.Slot.ClusterID = "other-cluster" },
+		"other namespace":       func(p *ApprovedJobPlan) { p.Plan.Slot.Namespace = "other-namespace" },
+		"replacement namespace": func(p *ApprovedJobPlan) { p.Plan.Slot.NamespaceUID = "other-uid" },
+		"other slot name":       func(p *ApprovedJobPlan) { p.Plan.Slot.Name = "other-name" },
+		"other image":           func(p *ApprovedJobPlan) { p.Plan.ImageDigest = definition },
+		"empty template":        func(p *ApprovedJobPlan) { p.Plan.PodTemplate = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			mutatePlan = alter
+			if _, err := authority.Plan(t.Context(), gate, key, definition); !errors.Is(err, jobledger.ErrUnavailable) {
+				t.Fatalf("inexact approved plan = %v", err)
+			}
+		})
+	}
+	mutatePlan = func(*ApprovedJobPlan) { target.Target.Revision = proto.Int64(gate.Pair.Revision + 1) }
+	if _, err := authority.Plan(t.Context(), gate, key, definition); !errors.Is(err, jobledger.ErrStale) {
+		t.Fatalf("plan after supersession during rendering = %v", err)
+	}
+	target.Target.Revision = proto.Int64(gate.Pair.Revision)
+	before := calls
+	if _, err := authority.Plan(t.Context(), gate, key, jobAuthorityDigest); !errors.Is(err, jobledger.ErrDenied) || calls != before {
+		t.Fatalf("unapproved definition reached renderer: %v, calls %d -> %d", err, before, calls)
+	}
+	cfg.Plans = nil
+	if _, err := installedJobAuthority(t, cfg).Plan(t.Context(), gate, key, definition); !errors.Is(err, jobledger.ErrUnavailable) {
+		t.Fatalf("plan with no renderer = %v", err)
+	}
+}
+
+const jobAuthorityDigest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+func jobAuthorityFixture(t *testing.T) (JobAuthorityConfig, *ioriv1.ControllerTarget, jobledger.Gate, jobledger.Key, string) {
+	t.Helper()
+	address := store.Address{AccountID: "account", ProjectID: "project",
+		ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001"}
+	cfg := JobAuthorityConfig{Scope: jobledger.Scope{InstallationID: "installation", OwnerID: "job-owner",
+		TargetID: "job-slots", Address: address}, ControllerID: "sa-controller", ClusterID: "cluster", NamespaceUID: "ns-uid"}
+	gate := jobledger.Gate{Scope: cfg.Scope, ControllerID: cfg.ControllerID, Pair: jobledger.Pair{Generation: 7, Revision: 11}}
+	key := jobledger.Key{InstallationID: cfg.Scope.InstallationID, Address: address, ComponentID: "task", RunKey: "Run-1"}
+	image := "registry.example/team/task@" + jobAuthorityDigest
+	normalized, err := spec.NormalizeV1(&ioriv1.ApplicationSpec{SchemaVersion: "1", Components: []*ioriv1.ComponentSpec{
+		{ComponentId: "worker", Kind: "worker", Image: image},
+		{ComponentId: key.ComponentID, Kind: "job", RunKey: proto.String(key.RunKey), Image: image},
+	}}, spec.Version3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := &ioriv1.ControllerTarget{Target: &ioriv1.ControllerTargetSummary{
+		Generation: gate.Pair.Generation, Revision: proto.Int64(gate.Pair.Revision), Mode: "active",
+		Address: &ioriv1.EnvironmentAddress{AccountId: address.AccountID, ProjectId: address.ProjectID,
+			ApplicationId: address.ApplicationID, EnvironmentId: address.EnvironmentID}},
+		PlanState: "usable",
+		Current: &ioriv1.SpecSnapshot{Revision: gate.Pair.Revision, SpecDigest: normalized.Digest,
+			NormalizationVersion: spec.Version3, Spec: normalized.Spec},
+	}
+	for _, component := range normalized.Spec.Components {
+		id := component.GetComponentId()
+		target.Current.ComponentFingerprints = append(target.Current.ComponentFingerprints,
+			&ioriv1.ComponentFingerprint{ComponentId: id, Fingerprint: normalized.ComponentFingerprints[id]})
+	}
+	setJobAuthorityInventory(t, target, &gate, []store.FenceTarget{
+		{Kind: "jobs", TargetID: cfg.Scope.TargetID}, {Kind: "workloads", TargetID: "pods"},
+	})
+	cfg.Targets = &targetFixture{Controller: cfg.ControllerID, Account: address.AccountID, reply: target}
+	return cfg, target, gate, key, normalized.ComponentFingerprints[key.ComponentID]
+}
+
+func setJobAuthorityInventory(t *testing.T, target *ioriv1.ControllerTarget, gate *jobledger.Gate, inventory []store.FenceTarget) {
+	t.Helper()
+	canonical, digest, ok := store.CanonicalFenceTargets(inventory)
+	if !ok {
+		t.Fatal("invalid fixture inventory")
+	}
+	target.ProtectedTargets = nil
+	for _, item := range canonical {
+		target.ProtectedTargets = append(target.ProtectedTargets, &ioriv1.FenceTarget{Kind: item.Kind, TargetId: item.TargetID})
+	}
+	target.ProtectedTargetsDigest, gate.Pair.TargetsDigest = digest, digest
+}
+
+func installedJobAuthority(t *testing.T, cfg JobAuthorityConfig) *JobAuthority {
+	t.Helper()
+	authority, err := NewJobAuthority(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return authority
+}
+
+type jobBarrierFunc func(context.Context, jobledger.Gate) error
+
+func (f jobBarrierFunc) VerifyJobBarrier(ctx context.Context, gate jobledger.Gate) error {
+	return f(ctx, gate)
+}
+
+type jobPlanFunc func(context.Context, JobPlanQuery) (*ApprovedJobPlan, error)
+
+func (f jobPlanFunc) ReadJobPlan(ctx context.Context, query JobPlanQuery) (*ApprovedJobPlan, error) {
+	return f(ctx, query)
+}

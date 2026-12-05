@@ -1,0 +1,257 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package controllertarget
+
+import (
+	"context"
+	"errors"
+	"slices"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/PRO-Robotech/iori/internal/jobledger"
+	"github.com/PRO-Robotech/iori/internal/spec"
+	"github.com/PRO-Robotech/iori/internal/store"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+// JobBarrierVerifier verifies complete signed barrier evidence for the exact
+// gate using the owner profile's installed trust. GetTarget does not provide
+// this evidence.
+type JobBarrierVerifier interface {
+	VerifyJobBarrier(context.Context, jobledger.Gate) error
+}
+
+// JobPlanReader loads the approved render using the installed renderer's
+// authority. It must have no effects in Kubernetes.
+type JobPlanReader interface {
+	ReadJobPlan(context.Context, JobPlanQuery) (*ApprovedJobPlan, error)
+}
+
+type JobPlanQuery struct {
+	Gate             jobledger.Gate
+	Key              jobledger.Key
+	DefinitionDigest string
+	ProtectedTargets []store.FenceTarget
+	Current          *ioriv1.SpecSnapshot
+}
+
+type ApprovedJobPlan struct {
+	Gate             jobledger.Gate
+	Key              jobledger.Key
+	DefinitionDigest string
+	Plan             jobledger.Plan
+}
+
+type JobAuthorityConfig struct {
+	Scope        jobledger.Scope
+	ControllerID string
+	ClusterID    string
+	NamespaceUID string
+	Targets      TargetReader       // Bound to the controller's mTLS and Kaname credentials.
+	Barrier      JobBarrierVerifier // Required for opening the gate.
+	Plans        JobPlanReader      // Required for rendering a Job.
+}
+
+// JobAuthority binds Job effect authorization to one installed owner scope,
+// one controller credential, and one physical namespace.
+type JobAuthority struct{ cfg JobAuthorityConfig }
+
+var _ jobledger.Authority = (*JobAuthority)(nil)
+
+func NewJobAuthority(cfg JobAuthorityConfig) (*JobAuthority, error) {
+	address := cfg.Scope.Address
+	if cfg.Targets == nil || !subjectPattern.MatchString(cfg.ControllerID) ||
+		!subjectPattern.MatchString(cfg.ClusterID) || !subjectPattern.MatchString(cfg.NamespaceUID) ||
+		!subjectPattern.MatchString(cfg.Scope.InstallationID) || !subjectPattern.MatchString(cfg.Scope.OwnerID) ||
+		!subjectPattern.MatchString(cfg.Scope.TargetID) || !componentPattern.MatchString(address.AccountID) ||
+		!subjectPattern.MatchString(address.ProjectID) || !subjectPattern.MatchString(address.ApplicationID) ||
+		!subjectPattern.MatchString(address.EnvironmentID) {
+		return nil, jobledger.ErrInvalid
+	}
+	controller, account := cfg.Targets.BoundController()
+	if controller != cfg.ControllerID || account != address.AccountID {
+		return nil, jobledger.ErrInvalid
+	}
+	return &JobAuthority{cfg: cfg}, nil
+}
+
+func (a *JobAuthority) AuthorizeGate(ctx context.Context, action jobledger.Action, gate jobledger.Gate) error {
+	preparing := action == jobledger.CloseGate || action == jobledger.SealRun
+	if gate.Open || (!preparing && action != jobledger.OpenGate) {
+		return jobledger.ErrInvalid
+	}
+	if _, _, err := a.freshJobTarget(ctx, gate, preparing); err != nil {
+		return err
+	}
+	if preparing {
+		return nil
+	}
+	if a.cfg.Barrier == nil {
+		return jobledger.ErrUnavailable
+	}
+	err := a.cfg.Barrier.VerifyJobBarrier(ctx, gate)
+	switch {
+	case ctx.Err() != nil:
+		return jobledger.ErrUnavailable
+	case errors.Is(err, jobledger.ErrDenied):
+		return jobledger.ErrDenied
+	case errors.Is(err, jobledger.ErrStale):
+		return jobledger.ErrStale
+	case err != nil:
+		return jobledger.ErrUnavailable
+	}
+	_, _, err = a.freshJobTarget(ctx, gate, false)
+	return err
+}
+
+func (a *JobAuthority) AuthorizeRun(ctx context.Context, gate jobledger.Gate, key jobledger.Key, definition string) error {
+	_, _, err := a.jobDefinition(ctx, gate, key, definition)
+	return err
+}
+
+func (a *JobAuthority) Plan(ctx context.Context, gate jobledger.Gate, key jobledger.Key, definition string) (jobledger.Plan, error) {
+	query, imageDigest, err := a.jobDefinition(ctx, gate, key, definition)
+	if err != nil {
+		return jobledger.Plan{}, err
+	}
+	if a.cfg.Plans == nil {
+		return jobledger.Plan{}, jobledger.ErrUnavailable
+	}
+	current := query.Current
+	query.Current = proto.CloneOf(current)
+	approved, err := a.cfg.Plans.ReadJobPlan(ctx, query)
+	if err != nil || ctx.Err() != nil || approved == nil ||
+		approved.Gate != gate || approved.Key != key || approved.DefinitionDigest != definition {
+		return jobledger.Plan{}, jobledger.ErrUnavailable
+	}
+	plan := approved.Plan
+	if plan.Slot.ClusterID != a.cfg.ClusterID || plan.Slot.Namespace != a.cfg.Scope.Address.AccountID ||
+		plan.Slot.NamespaceUID != a.cfg.NamespaceUID || (plan.Slot.Name != "" && plan.Slot.Name != jobledger.JobName(key)) ||
+		plan.ImageDigest != imageDigest || len(plan.PodTemplate) == 0 {
+		return jobledger.Plan{}, jobledger.ErrUnavailable
+	}
+	readback, _, err := a.freshJobTarget(ctx, gate, false)
+	if err != nil {
+		return jobledger.Plan{}, err
+	}
+	if !proto.Equal(readback, current) {
+		return jobledger.Plan{}, jobledger.ErrUnavailable
+	}
+	plan.PodTemplate = slices.Clone(plan.PodTemplate)
+	return plan, nil
+}
+
+func (a *JobAuthority) jobDefinition(ctx context.Context, gate jobledger.Gate, key jobledger.Key, definition string) (JobPlanQuery, string, error) {
+	if !gate.Open || key.InstallationID != gate.Scope.InstallationID || key.Address != gate.Scope.Address {
+		return JobPlanQuery{}, "", jobledger.ErrDenied
+	}
+	if gate.Pair.Revision < 1 || !componentPattern.MatchString(key.ComponentID) ||
+		!subjectPattern.MatchString(key.RunKey) || !digestPattern.MatchString(definition) {
+		return JobPlanQuery{}, "", jobledger.ErrInvalid
+	}
+	current, inventory, err := a.freshJobTarget(ctx, gate, false)
+	if err != nil {
+		return JobPlanQuery{}, "", err
+	}
+	normalized, err := spec.NormalizeV1(current.GetSpec(), current.GetNormalizationVersion())
+	if err != nil || normalized.Digest != current.GetSpecDigest() || !proto.Equal(normalized.Spec, current.GetSpec()) {
+		return JobPlanQuery{}, "", jobledger.ErrUnavailable
+	}
+	fingerprints := current.GetComponentFingerprints()
+	if len(fingerprints) != len(normalized.Spec.Components) {
+		return JobPlanQuery{}, "", jobledger.ErrUnavailable
+	}
+	var selected *ioriv1.ComponentSpec
+	for i, component := range normalized.Spec.Components {
+		id := component.GetComponentId()
+		if fingerprints[i].GetComponentId() != id || fingerprints[i].GetFingerprint() != normalized.ComponentFingerprints[id] {
+			return JobPlanQuery{}, "", jobledger.ErrUnavailable
+		}
+		if id == key.ComponentID {
+			selected = component
+		}
+	}
+	if selected.GetKind() != "job" || selected.GetRunKey() != key.RunKey ||
+		normalized.ComponentFingerprints[key.ComponentID] != definition {
+		return JobPlanQuery{}, "", jobledger.ErrDenied
+	}
+	image, err := spec.ParseImage(selected.GetImage())
+	if err != nil {
+		return JobPlanQuery{}, "", jobledger.ErrUnavailable
+	}
+	return JobPlanQuery{Gate: gate, Key: key, DefinitionDigest: definition, ProtectedTargets: inventory, Current: current}, image.Digest, nil
+}
+
+func (a *JobAuthority) freshJobTarget(ctx context.Context, gate jobledger.Gate, preparing bool) (*ioriv1.SpecSnapshot, []store.FenceTarget, error) {
+	if a == nil || a.cfg.Targets == nil || gate.Scope != a.cfg.Scope || gate.ControllerID != a.cfg.ControllerID {
+		return nil, nil, jobledger.ErrDenied
+	}
+	pair := gate.Pair
+	if pair.Generation < 1 || pair.Revision < 0 || !digestPattern.MatchString(pair.TargetsDigest) {
+		return nil, nil, jobledger.ErrInvalid
+	}
+	controller, account := a.cfg.Targets.BoundController()
+	if controller != gate.ControllerID || account != gate.Scope.Address.AccountID {
+		return nil, nil, jobledger.ErrDenied
+	}
+	target, err := a.cfg.Targets.GetTarget(ctx, gate.Scope.Address.EnvironmentID)
+	if ctx.Err() != nil {
+		return nil, nil, jobledger.ErrUnavailable
+	}
+	if err != nil {
+		switch status.Code(err) {
+		case codes.PermissionDenied, codes.NotFound, codes.Unauthenticated:
+			return nil, nil, jobledger.ErrDenied
+		default:
+			return nil, nil, jobledger.ErrUnavailable
+		}
+	}
+	summary := target.GetTarget()
+	address := summary.GetAddress()
+	if address == nil || (store.Address{AccountID: address.GetAccountId(), ProjectID: address.GetProjectId(),
+		ApplicationID: address.GetApplicationId(), EnvironmentID: address.GetEnvironmentId()}) != gate.Scope.Address {
+		return nil, nil, jobledger.ErrUnavailable
+	}
+	if summary.GetGeneration() != pair.Generation || summary.GetRevision() != pair.Revision ||
+		target.GetProtectedTargetsDigest() != pair.TargetsDigest {
+		return nil, nil, jobledger.ErrStale
+	}
+	if summary.GetMode() != "active" && !(preparing && summary.GetMode() == "pending_barrier") {
+		return nil, nil, jobledger.ErrDenied
+	}
+	switch target.GetPlanState() {
+	case "usable":
+	case "outdated":
+		// The exact pinned owner can close an old channel while a replacement
+		// inventory is still required before admitting work.
+		if !preparing {
+			return nil, nil, jobledger.ErrStale
+		}
+	default:
+		return nil, nil, jobledger.ErrUnavailable
+	}
+
+	current := target.GetCurrent()
+	if (pair.Revision == 0 && (summary.Revision != nil || current != nil)) ||
+		(pair.Revision > 0 && (summary.Revision == nil || current.GetRevision() != pair.Revision ||
+			current.GetSpec() == nil || !digestPattern.MatchString(current.GetSpecDigest()))) {
+		return nil, nil, jobledger.ErrUnavailable
+	}
+	if len(target.GetProtectedTargets()) > store.MaxFenceTargets {
+		return nil, nil, jobledger.ErrUnavailable
+	}
+	inventory := make([]store.FenceTarget, 0, len(target.GetProtectedTargets()))
+	for _, item := range target.GetProtectedTargets() {
+		inventory = append(inventory, store.FenceTarget{Kind: item.GetKind(), TargetID: item.GetTargetId()})
+	}
+	canonical, digest, valid := store.CanonicalFenceTargets(inventory)
+	if !valid || digest != pair.TargetsDigest || !slices.Equal(canonical, inventory) ||
+		!slices.Contains(canonical, store.FenceTarget{Kind: "jobs", TargetID: gate.Scope.TargetID}) {
+		return nil, nil, jobledger.ErrUnavailable
+	}
+	return current, canonical, nil
+}
