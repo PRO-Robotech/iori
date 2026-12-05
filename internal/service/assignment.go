@@ -58,6 +58,11 @@ type AssignmentPlanQuery struct {
 	// RouteRetirements comes from the same snapshot as Current. Its owners
 	// remain in the inventory while a retirement is open.
 	RouteRetirements []store.RouteRetirement
+	// WorkloadRetirements includes the oldest requirements in the same snapshot.
+	// The placement owner retains all unresolved historical slots, including
+	// episodes that fall after this bounded page.
+	WorkloadRetirements     []store.WorkloadRetirement
+	MoreWorkloadRetirements bool
 	// A digest is supplied only when assessing the existing latest generation.
 	PinnedTargetsDigest string
 }
@@ -334,7 +339,8 @@ func assignmentPlanQuery(state store.AssignmentState, subject string, generation
 	return AssignmentPlanQuery{
 		Address: state.Address, ControllerSubjectID: subject, Generation: generation, Revision: assignmentRevision(state),
 		Current: state.Current, Latest: state.Latest, Active: state.Active, PinnedTargetsDigest: digest,
-		RouteRetirements: slices.Clone(state.RouteRetirements),
+		RouteRetirements: slices.Clone(state.RouteRetirements), WorkloadRetirements: slices.Clone(state.WorkloadRetirements),
+		MoreWorkloadRetirements: state.MoreWorkloadRetirements,
 	}
 }
 

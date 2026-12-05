@@ -114,7 +114,9 @@ func (s *Service) readRevisionStatus(ctx context.Context, address store.Address,
 func sameAssignmentPlanBasis(before, after store.AssignmentState) bool {
 	return before.Address == after.Address && assignmentRevision(before) == assignmentRevision(after) &&
 		sameStatusAssignment(before.Latest, after.Latest) && sameStatusAssignment(before.Active, after.Active) &&
-		slices.Equal(before.RouteRetirements, after.RouteRetirements)
+		slices.Equal(before.RouteRetirements, after.RouteRetirements) &&
+		before.MoreWorkloadRetirements == after.MoreWorkloadRetirements &&
+		slices.Equal(before.WorkloadRetirements, after.WorkloadRetirements)
 }
 
 func sameStatusAssignment(before, after *store.AssignmentRecord) bool {
@@ -158,6 +160,7 @@ func projectRevisionStatus(state store.RevisionStatusState, planState string, no
 	}
 	view.Revision = proto.Int64(state.Target.Revision)
 	if len(assignment.RouteRetirements) > store.MaxRouteRetirements ||
+		!store.ValidWorkloadRetirements(assignment.WorkloadRetirements, assignment.MoreWorkloadRetirements, desired) ||
 		state.Last != nil && state.Last.Revision != state.Target.Revision || state.LastVerified != nil && !state.LastVerified.Complete {
 		return nil, apierror.Dependency()
 	}
@@ -236,9 +239,8 @@ func projectLatestStatus(view *ioriv1.RevisionStatus, state store.RevisionStatus
 		}
 		view.ContradictingObservation = contradiction
 	}
-	if view.GetPendingRouteRetirements() > 0 {
-		addPendingRetirementDiagnostic(view)
-	}
+	pendingWorkloads := len(state.Assignment.WorkloadRetirements) > 0 || state.Assignment.MoreWorkloadRetirements
+	addPendingRetirementDiagnostics(view, pendingWorkloads)
 	fresh := now.Before(deadline)
 	switch {
 	case last.Terminal:
@@ -253,12 +255,12 @@ func projectLatestStatus(view *ioriv1.RevisionStatus, state store.RevisionStatus
 		view.State = "partial"
 	case !fresh:
 		view.State, view.NextAction = "stale", "contact_platform_operator"
-	case last.Complete && view.GetPendingRouteRetirements() == 0:
+	case last.Complete && view.GetPendingRouteRetirements() == 0 && !pendingWorkloads:
 		if view.LastVerified.GetReportOperationId() != last.OperationID {
 			return apierror.Dependency()
 		}
 		view.State, view.Result, view.NextAction = "ready", "ready", "none"
-	case statusPartiallyReady(view):
+	case pendingWorkloads || statusPartiallyReady(view):
 		view.State = "partial"
 	default:
 		view.State = "reconciling"
@@ -352,18 +354,21 @@ func statusFailureAction(view *ioriv1.RevisionStatus) string {
 	return "contact_platform_operator"
 }
 
-func addPendingRetirementDiagnostic(view *ioriv1.RevisionStatus) {
-	if slices.ContainsFunc(view.Diagnostics, func(diagnostic *ioriv1.Diagnostic) bool {
+func addPendingRetirementDiagnostics(view *ioriv1.RevisionStatus, pendingWorkloads bool) {
+	var missing []*ioriv1.Diagnostic
+	if view.GetPendingRouteRetirements() > 0 && !slices.ContainsFunc(view.Diagnostics, func(diagnostic *ioriv1.Diagnostic) bool {
 		return diagnostic.Code == "ROUTE_RETIREMENT_PENDING"
 	}) {
-		return
+		missing = append(missing, &ioriv1.Diagnostic{
+			Code: "ROUTE_RETIREMENT_PENDING", Stage: "verify_route", Source: "route_provider", NextAction: "wait_for_reconciliation",
+		})
 	}
-	if len(view.Diagnostics) == 32 {
-		view.Diagnostics = view.Diagnostics[:31]
+	if pendingWorkloads {
+		missing = append(missing, &ioriv1.Diagnostic{
+			Code: "WORKLOAD_RETIREMENT_PENDING", Stage: "reconcile", Source: "kubernetes", NextAction: "wait_for_reconciliation",
+		})
 	}
-	view.Diagnostics = append(view.Diagnostics, &ioriv1.Diagnostic{
-		Code: "ROUTE_RETIREMENT_PENDING", Stage: "verify_route", Source: "route_provider", NextAction: "wait_for_reconciliation",
-	})
+	view.Diagnostics = append(view.Diagnostics[:min(len(view.Diagnostics), 32-len(missing))], missing...)
 }
 
 func clearStatusEndpoints(observation *ioriv1.UserObservation) {

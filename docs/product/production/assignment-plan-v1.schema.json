@@ -92,16 +92,31 @@
         "removedAtRevision": {"$ref": "#/$defs/positive"}
       }
     },
+    "workloadRetirement": {
+      "type": "object",
+      "required": ["componentId", "componentKind", "removedAtRevision"],
+      "additionalProperties": false,
+      "properties": {
+        "componentId": {"$ref": "#/$defs/componentId"},
+        "componentKind": {"enum": ["web", "worker"]},
+        "removedAtRevision": {"allOf": [{"$ref": "#/$defs/positive"}, {"not": {"const": "1"}}]}
+      }
+    },
     "state": {
       "type": "object",
       "required": ["routeRetirements"],
-      "dependentRequired": {"active": ["latest"]},
+      "dependentRequired": {"active": ["latest"], "moreWorkloadRetirements": ["workloadRetirements"]},
       "additionalProperties": false,
       "properties": {
         "desired": {"$ref": "#/$defs/desired"},
         "latest": {"$ref": "#/$defs/assignment"},
         "active": {"$ref": "#/$defs/assignment"},
-        "routeRetirements": {"type": "array", "maxItems": 128, "uniqueItems": true, "items": {"$ref": "#/$defs/retirement"}}
+        "routeRetirements": {"type": "array", "maxItems": 128, "uniqueItems": true, "items": {"$ref": "#/$defs/retirement"}},
+        "workloadRetirements": {"type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": true, "items": {"$ref": "#/$defs/workloadRetirement"}},
+        "moreWorkloadRetirements": {"const": true}
+      },
+      "dependentSchemas": {
+        "moreWorkloadRetirements": {"properties": {"workloadRetirements": {"minItems": 128}}}
       }
     },
     "request": {
@@ -118,7 +133,7 @@
       "allOf": [
         {
           "if": {"properties": {"scope": {"properties": {"specRevision": {"const": "0"}}}}},
-          "then": {"properties": {"state": {"not": {"required": ["desired"]}, "properties": {"routeRetirements": {"maxItems": 0}}}}},
+          "then": {"properties": {"state": {"not": {"anyOf": [{"required": ["desired"]}, {"required": ["workloadRetirements"]}]}, "properties": {"routeRetirements": {"maxItems": 0}}}}},
           "else": {"properties": {"state": {"required": ["desired"]}}}
         },
         {

@@ -65,7 +65,7 @@ FROM iori.spec_revisions AS successor
 JOIN iori.spec_revisions AS previous USING (account_id, project_id, application_id, environment_id)
 JOIN iori.spec_heads AS head USING (account_id, project_id, application_id, environment_id)
 CROSS JOIN LATERAL iori.removed_workloads(previous.spec, successor.spec) AS removed
-WHERE successor.revision = previous.revision + 1 AND successor.revision <= head.revision;
+WHERE previous.revision = successor.revision - 1 AND successor.revision <= head.revision;
 
 -- Preserve observations and receipts. Their derived completeness must agree
 -- with the new gate even when an API using the prior schema still serves reads.
@@ -134,6 +134,9 @@ LOCK TABLE iori.spec_heads, iori.status_observations, iori.workload_retirements 
 -- +goose StatementBegin
 DO $guard$
 BEGIN
+    IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE feature_not_supported USING MESSAGE = 'workload retirement rollback requires READ COMMITTED';
+    END IF;
     IF EXISTS (SELECT 1 FROM iori.workload_retirements) THEN
         RAISE feature_not_supported USING MESSAGE = 'workload retirement requirements exist';
     END IF;

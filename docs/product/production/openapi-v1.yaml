@@ -2535,6 +2535,23 @@ components:
           $ref: '#/components/schemas/ExternalRef'
         removedAtRevision:
           $ref: '#/components/schemas/PositiveNumber'
+    WorkloadRetirement:
+      type: object
+      additionalProperties: false
+      required:
+      - componentId
+      - componentKind
+      - removedAtRevision
+      properties:
+        componentId:
+          $ref: '#/components/schemas/Name'
+        componentKind:
+          type: string
+          enum:
+          - web
+          - worker
+        removedAtRevision:
+          $ref: '#/components/schemas/PositiveNumber'
     ControllerTarget:
       type: object
       additionalProperties: false
@@ -2569,6 +2586,13 @@ components:
           pattern: ^sha256:[0-9a-f]{64}$
         current:
           $ref: '#/components/schemas/SpecSnapshot'
+        workloadRetirements:
+          type: array
+          maxItems: 128
+          items:
+            $ref: '#/components/schemas/WorkloadRetirement'
+        moreWorkloadRetirements:
+          type: boolean
       allOf:
       - if:
           properties:
@@ -2754,6 +2778,7 @@ components:
           - JOB_FAILED
           - JOB_OUTCOME_UNKNOWN
           - ROUTE_RETIREMENT_PENDING
+          - WORKLOAD_RETIREMENT_PENDING
           - CONTROLLER_FAILURE
           - CAUSE_UNKNOWN
         componentId:

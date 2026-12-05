@@ -312,14 +312,16 @@ func controllerTargetSummary(state store.AssignmentState, record *store.Assignme
 }
 
 func controllerTargetMessage(state store.AssignmentState, record *store.AssignmentRecord, mode, planState string) (*ioriv1.ControllerTarget, error) {
-	if len(state.RouteRetirements) > store.MaxRouteRetirements {
+	if len(state.RouteRetirements) > store.MaxRouteRetirements ||
+		!store.ValidWorkloadRetirements(state.WorkloadRetirements, state.MoreWorkloadRetirements, assignmentRevision(state)) {
 		return nil, apierror.Dependency()
 	}
 	result := &ioriv1.ControllerTarget{
-		Target:                 controllerTargetSummary(state, record, mode),
-		PlanState:              planState,
-		ProtectedTargetsDigest: record.TargetsDigest,
-		ProtectedTargets:       make([]*ioriv1.FenceTarget, 0, len(record.Targets)),
+		Target:                  controllerTargetSummary(state, record, mode),
+		PlanState:               planState,
+		ProtectedTargetsDigest:  record.TargetsDigest,
+		ProtectedTargets:        make([]*ioriv1.FenceTarget, 0, len(record.Targets)),
+		MoreWorkloadRetirements: state.MoreWorkloadRetirements,
 	}
 	for _, target := range record.Targets {
 		result.ProtectedTargets = append(result.ProtectedTargets, &ioriv1.FenceTarget{Kind: target.Kind, TargetId: target.TargetID})
@@ -331,6 +333,11 @@ func controllerTargetMessage(state store.AssignmentState, record *store.Assignme
 		}
 		result.RouteRetirements = append(result.RouteRetirements, &ioriv1.RouteRetirement{
 			Ref: &ioriv1.ExternalRef{Id: retirement.RouteID, Version: retirement.RouteVersion}, RemovedAtRevision: retirement.RemovedAtRevision,
+		})
+	}
+	for _, retirement := range state.WorkloadRetirements {
+		result.WorkloadRetirements = append(result.WorkloadRetirements, &ioriv1.WorkloadRetirement{
+			ComponentId: retirement.ComponentID, ComponentKind: retirement.ComponentKind, RemovedAtRevision: retirement.RemovedAtRevision,
 		})
 	}
 	if state.Current != nil {

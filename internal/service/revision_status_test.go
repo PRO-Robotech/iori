@@ -35,10 +35,12 @@ func TestRevisionStatusFreshnessAndPrecedence(t *testing.T) {
 		last, verified, dispute *store.StatusObservation
 		state, result           string
 		endpoint, contradicting bool
+		workloadPending         bool
 	}{
 		{name: "before first deadline", now: activated.Add(statusFreshness - time.Millisecond), state: "waiting_first_report", result: "wait"},
 		{name: "at first deadline", now: activated.Add(statusFreshness), state: "first_report_overdue", result: "wait"},
 		{name: "before observation deadline", now: observed.Add(statusFreshness - time.Millisecond), last: ready, verified: ready, state: "ready", result: "ready", endpoint: true},
+		{name: "pending workload retirement overrides complete", now: observed, last: ready, verified: ready, state: "partial", result: "wait", workloadPending: true},
 		{name: "at observation deadline", now: observed.Add(statusFreshness), last: ready, verified: ready, state: "stale", result: "wait"},
 		{name: "fresh contradiction after readiness expires", now: observed.Add(statusFreshness), last: ready, verified: ready, dispute: contradiction, state: "partial", result: "wait", contradicting: true},
 		{name: "at contradiction deadline", now: contradiction.ObservedAt.Add(statusFreshness), last: ready, verified: ready, dispute: contradiction, state: "stale", result: "wait"},
@@ -46,7 +48,11 @@ func TestRevisionStatusFreshnessAndPrecedence(t *testing.T) {
 		{name: "expired terminal remains failed", now: terminal.ObservedAt.Add(statusFreshness), last: terminal, verified: ready, state: "stale", result: "attempt_failed"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			state := state
 			state.Last, state.LastVerified, state.Contradiction = test.last, test.verified, test.dispute
+			if test.workloadPending {
+				state.Assignment.WorkloadRetirements = []store.WorkloadRetirement{{ComponentID: "worker", ComponentKind: "worker", RemovedAtRevision: 18}}
+			}
 			view, err := projectRevisionStatus(state, "usable", test.now)
 			if err != nil {
 				t.Fatal(err)
@@ -61,6 +67,9 @@ func TestRevisionStatusFreshnessAndPrecedence(t *testing.T) {
 			}
 			if (view.RecordedOutcome != nil) != (test.result == "attempt_failed") {
 				t.Fatalf("unexpected recorded outcome: %v", view)
+			}
+			if test.workloadPending && (len(view.Diagnostics) != 1 || view.Diagnostics[0].GetCode() != "WORKLOAD_RETIREMENT_PENDING") {
+				t.Fatalf("missing pending workload diagnostic: %v", view.GetDiagnostics())
 			}
 			if test.last == nil && (!view.FirstObservationStartedAt.AsTime().Equal(activated) ||
 				!view.FirstObservationDueAt.AsTime().Equal(activated.Add(statusFreshness))) {
