@@ -25,6 +25,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/criguard"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
@@ -192,7 +193,7 @@ func (l birthListenerConfig) server(timeout time.Duration) (*http.Server, error)
 		ErrorLog: log.New(io.Discard, "", 0)}, nil
 }
 
-func (k kubernetesPolicyConfig) policy(ctx context.Context, nodeName string, timeout time.Duration) (*criguard.KubernetesPolicy, error) {
+func (k kubernetesPolicyConfig) policy(ctx context.Context, nodeName, nodeUID string, timeout time.Duration) (*criguard.KubernetesPolicy, error) {
 	roots, err := readRoots(k.CAFile)
 	if err != nil {
 		return nil, errors.New("could not load runtime guard Kubernetes trust roots")
@@ -216,7 +217,7 @@ func (k kubernetesPolicyConfig) policy(ctx context.Context, nodeName string, tim
 		return nil, err
 	}
 	return criguard.NewKubernetesPolicy(criguard.KubernetesPolicyConfig{Origin: k.Origin, RootCAs: roots, Credentials: credentials,
-		Timeout: timeout, NodeName: nodeName, Namespaces: k.Namespaces})
+		Timeout: timeout, NodeName: nodeName, NodeUID: kubeobserve.UID(nodeUID), Namespaces: k.Namespaces})
 }
 
 func readRoots(path string) (*x509.CertPool, error) {

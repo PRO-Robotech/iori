@@ -19,7 +19,7 @@ install -d -o root -g root -m 0700 /etc/iori/runtime-guard /var/lib/iori-runtime
 
 ## Настроить доверие и правила допуска
 
-Выделите узлу отдельное удостоверение Kubernetes. Дайте ему `get` на `namespaces` через ClusterRole и ClusterRoleBinding с `resourceNames` по списку закреплённых namespace. В каждом таком namespace дайте `get` на `pods` через Role и RoleBinding. Сохраните CA Kubernetes и ограниченный bearer token в файлах узла. Обновляйте token до истечения и сохраняйте права `0400` или `0600` для владельца процесса. [Права Kubernetes RBAC](https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources)
+Выделите узлу отдельное удостоверение Kubernetes. Через ClusterRole и ClusterRoleBinding дайте `get` на `nodes` с `resourceNames` для точного `nodeName` и `get` на `namespaces` со списком закреплённых namespace. В каждом таком namespace дайте `get` на `pods` через Role и RoleBinding. Guard сверяет UID Node по API до и после проверки области Pod. Сохраните CA Kubernetes и ограниченный bearer token в файлах узла. Обновляйте token до истечения и сохраняйте права `0400` или `0600` для владельца процесса. [Права Kubernetes RBAC](https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources)
 
 Профиль `managed: true` проверяет обычный контейнер `app`. Возьмите ссылку платформенного manifest из допущенного плана и укажите её в Pod в форме `registry/repository@sha256:…`. Guard связывает точный Pod UID, переданную kubelet ссылку, CRI config digest и манифест, выбранный containerd. Для двух init-контейнеров закрепите `containerName`, образ и OCI config digest. Сохраняйте соответствие namespace идентификатору `accountId` и имени ServiceAccount идентификатору `applicationId`.
 

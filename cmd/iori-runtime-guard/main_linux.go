@@ -47,7 +47,7 @@ func run(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	policy, err := cfg.Kubernetes.policy(ctx, cfg.Runtime.NodeName, cfg.timeout)
+	policy, err := cfg.Kubernetes.policy(ctx, cfg.Runtime.NodeName, cfg.NodeUID, cfg.timeout)
 	if err != nil {
 		return err
 	}

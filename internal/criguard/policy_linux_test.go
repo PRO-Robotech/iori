@@ -23,6 +23,7 @@ import (
 )
 
 const (
+	policyTestNodePath      = "/api/v1/nodes/node-1"
 	policyTestNamespacePath = "/api/v1/namespaces/account"
 	policyTestPodPath       = policyTestNamespacePath + "/pods/workload-pod"
 	policyTestAuxManifest   = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
@@ -43,7 +44,9 @@ func TestKubernetesPolicyResolvesManagedCreateFromPinnedLivePod(t *testing.T) {
 	if decision.Expected != want {
 		t.Fatalf("expected image = %+v, want %+v", decision.Expected, want)
 	}
-	if got := fixture.paths(); !slices.Equal(got, []string{policyTestNamespacePath, policyTestPodPath, policyTestNamespacePath}) {
+	if got := fixture.paths(); !slices.Equal(got, []string{
+		policyTestNodePath, policyTestNamespacePath, policyTestPodPath, policyTestNamespacePath, policyTestNodePath,
+	}) {
 		t.Fatalf("trusted GET paths = %v", got)
 	}
 }
@@ -65,6 +68,9 @@ func TestKubernetesPolicyRejectsMismatchedCreate(t *testing.T) {
 		{"other pod name", func(f *policyTestFixture) { f.pod.Metadata.Name = "other-pod" }},
 		{"other pod namespace", func(f *policyTestFixture) { f.pod.Metadata.Namespace = "other" }},
 		{"other node", func(f *policyTestFixture) { f.pod.Spec.NodeName = "node-2" }},
+		{"node name reused", func(f *policyTestFixture) { f.nodeUID = "replacement-node" }},
+		{"node replaced during the bracket", func(f *policyTestFixture) { f.lastNodeUID = "replacement-node" }},
+		{"deleting node", func(f *policyTestFixture) { now := time.Now(); f.nodeDeleting = &now }},
 		{"deleting pod", func(f *policyTestFixture) { now := time.Now(); f.pod.Metadata.DeletionTimestamp = &now }},
 		{"different requested repository", func(f *policyTestFixture) {
 			f.request.Config.Image.UserSpecifiedImage = "registry.example/other/workload@" + f.manifestDigest
@@ -96,6 +102,14 @@ func TestKubernetesPolicyRejectsMismatchedCreate(t *testing.T) {
 				t.Fatalf("ResolveCreate = %+v, %v", decision, err)
 			}
 		})
+	}
+}
+
+func TestKubernetesPolicyRequiresInstalledNodeUID(t *testing.T) {
+	config := newPolicyTestFixture(t).config
+	config.NodeUID = ""
+	if policy, err := NewKubernetesPolicy(config); policy != nil || !errors.Is(err, ErrInvalidPolicy) {
+		t.Fatalf("unbound node configuration accepted: %v, %v", policy, err)
 	}
 }
 
@@ -197,11 +211,15 @@ type policyTestFixture struct {
 	pod              policyPod
 	configDigest     string
 	manifestDigest   string
+	nodeUID          kubeobserve.UID
+	lastNodeUID      kubeobserve.UID
+	nodeDeleting     *time.Time
 	namespaceUID     kubeobserve.UID
 	lastNamespaceUID kubeobserve.UID
 	namespacePhase   string
 	mu               sync.Mutex
 	requests         []string
+	nodeReads        int
 	namespaceReads   int
 }
 
@@ -209,7 +227,7 @@ func newPolicyTestFixture(t *testing.T) *policyTestFixture {
 	t.Helper()
 	f := &policyTestFixture{
 		configDigest: "sha256:" + strings.Repeat("b", 64), manifestDigest: "sha256:" + strings.Repeat("a", 64),
-		namespaceUID: "namespace-uid", namespacePhase: "Active",
+		nodeUID: "node-uid", namespaceUID: "namespace-uid", namespacePhase: "Active",
 	}
 	f.sandbox = &cri.PodSandboxMetadata{Name: "workload-pod", Namespace: "account", Uid: "pod-uid", Attempt: 2}
 	appImage := "registry.example/app/workload@" + f.manifestDigest
@@ -231,7 +249,7 @@ func newPolicyTestFixture(t *testing.T) *policyTestFixture {
 	roots.AddCert(server.Certificate())
 	f.config = KubernetesPolicyConfig{
 		Origin: server.URL, RootCAs: roots, Credentials: func(context.Context) (string, error) { return "read-token", nil },
-		Timeout: 2 * time.Second, NodeName: "node-1",
+		Timeout: 2 * time.Second, NodeName: "node-1", NodeUID: "node-uid",
 		Namespaces: map[string]NamespacePolicy{"account": {
 			UID: "namespace-uid", Managed: true, Exemptions: []ContainerPin{{
 				ServiceAccountName: "workload-sa", ContainerName: "vault-agent-init", Image: policyTestAuxImage,
@@ -263,6 +281,16 @@ func (f *policyTestFixture) serve(w http.ResponseWriter, r *http.Request) {
 	f.requests = append(f.requests, r.URL.Path)
 	w.Header().Set("Content-Type", "application/json")
 	switch r.URL.Path {
+	case policyTestNodePath:
+		f.nodeReads++
+		uid := f.nodeUID
+		if f.nodeReads > 1 && f.lastNodeUID != "" {
+			uid = f.lastNodeUID
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"apiVersion": "v1", "kind": "Node",
+			"metadata": policyMetadata{Name: "node-1", UID: uid, DeletionTimestamp: f.nodeDeleting},
+		})
 	case policyTestNamespacePath:
 		f.namespaceReads++
 		uid := f.namespaceUID

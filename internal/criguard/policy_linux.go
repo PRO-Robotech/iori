@@ -50,6 +50,7 @@ type KubernetesPolicyConfig struct {
 	Credentials kubeobserve.CredentialProvider
 	Timeout     time.Duration
 	NodeName    string
+	NodeUID     kubeobserve.UID
 	Namespaces  map[string]NamespacePolicy
 }
 
@@ -90,13 +91,15 @@ type KubernetesPolicy struct {
 	credentials kubeobserve.CredentialProvider
 	timeout     time.Duration
 	nodeName    string
+	nodeUID     kubeobserve.UID
 	namespaces  map[string]NamespacePolicy
 }
 
 func NewKubernetesPolicy(cfg KubernetesPolicyConfig) (*KubernetesPolicy, error) {
 	origin, err := ioriclient.NormalizeOrigin(cfg.Origin)
 	if err != nil || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) || cfg.Credentials == nil ||
-		cfg.Timeout <= 0 || cfg.Timeout > 30*time.Second || !policyDNSName(cfg.NodeName) || len(cfg.Namespaces) == 0 {
+		cfg.Timeout <= 0 || cfg.Timeout > 30*time.Second || !policyDNSName(cfg.NodeName) ||
+		!jwsv1.ValidID(string(cfg.NodeUID)) || len(cfg.Namespaces) == 0 {
 		return nil, ErrInvalidPolicy
 	}
 	namespaces := make(map[string]NamespacePolicy, len(cfg.Namespaces))
@@ -123,7 +126,8 @@ func NewKubernetesPolicy(cfg KubernetesPolicyConfig) (*KubernetesPolicy, error) 
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	return &KubernetesPolicy{
-		origin: *endpoint, credentials: cfg.Credentials, timeout: cfg.Timeout, nodeName: cfg.NodeName, namespaces: namespaces,
+		origin: *endpoint, credentials: cfg.Credentials, timeout: cfg.Timeout, nodeName: cfg.NodeName, nodeUID: cfg.NodeUID,
+		namespaces: namespaces,
 		http: &http.Client{
 			Transport: &http.Transport{
 				DialContext:     (&net.Dialer{Timeout: cfg.Timeout}).DialContext,
@@ -178,6 +182,9 @@ func (p *KubernetesPolicy) ResolveCreate(ctx context.Context, request *cri.Creat
 	if err != nil || ctx.Err() != nil || len(token) > maxPolicyTokenBytes || !policyBearer.MatchString(token) {
 		return CreateDecision{}, ErrPolicyUnavailable
 	}
+	if err := p.checkNode(ctx, token); err != nil {
+		return CreateDecision{}, err
+	}
 	namespacePath := "/api/v1/namespaces/" + sandbox.GetNamespace()
 	if err := p.checkNamespace(ctx, namespacePath, token, sandbox.GetNamespace(), profile.UID); err != nil {
 		return CreateDecision{}, err
@@ -197,6 +204,9 @@ func (p *KubernetesPolicy) ResolveCreate(ctx context.Context, request *cri.Creat
 		return CreateDecision{}, err
 	}
 	if err := p.checkNamespace(ctx, namespacePath, token, sandbox.GetNamespace(), profile.UID); err != nil {
+		return CreateDecision{}, err
+	}
+	if err := p.checkNode(ctx, token); err != nil {
 		return CreateDecision{}, err
 	}
 	return decision, nil
@@ -278,6 +288,22 @@ type policyPod struct {
 		InitContainers      []policyContainer `json:"initContainers"`
 		EphemeralContainers []policyContainer `json:"ephemeralContainers"`
 	} `json:"spec"`
+}
+
+func (p *KubernetesPolicy) checkNode(ctx context.Context, token string) error {
+	var node struct {
+		APIVersion string         `json:"apiVersion"`
+		Kind       string         `json:"kind"`
+		Metadata   policyMetadata `json:"metadata"`
+	}
+	if err := p.read(ctx, "/api/v1/nodes/"+p.nodeName, token, &node); err != nil {
+		return err
+	}
+	if node.APIVersion != "v1" || node.Kind != "Node" || node.Metadata.Name != p.nodeName ||
+		node.Metadata.Namespace != "" || node.Metadata.UID != p.nodeUID || node.Metadata.DeletionTimestamp != nil {
+		return ErrCreateDenied
+	}
+	return nil
 }
 
 func (p *KubernetesPolicy) checkNamespace(ctx context.Context, path, token, name string, uid kubeobserve.UID) error {
