@@ -11,8 +11,10 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
@@ -82,6 +84,9 @@ func (a *Authority) LoadChange(ctx context.Context, key workloadfence.Key, reque
 	if err != nil {
 		return workloadfence.WorkloadChange{}, err
 	}
+	if request.Retire {
+		return a.retireChange(target.GetCurrent())
+	}
 
 	scope := statusevidence.Scope{Address: key.Address, AssignmentGeneration: request.Pair.Generation,
 		SpecRevision: request.Pair.Revision, ProtectedTargetsDigest: request.Pair.TargetsDigest}
@@ -102,6 +107,29 @@ func (a *Authority) LoadChange(ctx context.Context, key workloadfence.Key, reque
 		return workloadfence.WorkloadChange{}, workloadfence.ErrUnavailable
 	}
 	return change, nil
+}
+
+func (a *Authority) retireChange(snapshot *ioriv1.SpecSnapshot) (workloadfence.WorkloadChange, error) {
+	normalized, err := spec.NormalizeV1(snapshot.GetSpec(), snapshot.GetNormalizationVersion())
+	if err != nil || normalized.Digest != snapshot.GetSpecDigest() || !proto.Equal(normalized.Spec, snapshot.GetSpec()) {
+		return workloadfence.WorkloadChange{}, workloadfence.ErrUnavailable
+	}
+	// GetTarget emits a fingerprint for every component in canonical order.
+	// Both representations must agree before an absence can authorize retirement.
+	fingerprints := snapshot.GetComponentFingerprints()
+	if len(fingerprints) != len(normalized.Spec.Components) {
+		return workloadfence.WorkloadChange{}, workloadfence.ErrUnavailable
+	}
+	for i, component := range normalized.Spec.Components {
+		id := component.GetComponentId()
+		if fingerprints[i].GetComponentId() != id || fingerprints[i].GetFingerprint() != normalized.ComponentFingerprints[id] {
+			return workloadfence.WorkloadChange{}, workloadfence.ErrUnavailable
+		}
+	}
+	if _, present := normalized.ComponentFingerprints[a.cfg.ComponentID]; present {
+		return workloadfence.WorkloadChange{}, workloadfence.ErrDenied
+	}
+	return workloadfence.WorkloadChange{Retire: true, Replicas: 0}, nil
 }
 
 func (a *Authority) freshTarget(ctx context.Context, action workloadfence.GateAction, key workloadfence.Key, pair workloadfence.Pair,

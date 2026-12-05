@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
@@ -118,12 +120,134 @@ func TestAuthorityChecksFreshAssignmentAndApprovedRender(t *testing.T) {
 		}
 	}
 	changePlan = func(*effectreadback.WorkloadPlan) {}
-	if change, err := authority.LoadChange(ctx, key, request); err != nil || change.Replicas != 2 || renderCalls != 1 || planCalls != 4 {
+	if change, err := authority.LoadChange(ctx, key, request); err != nil || change.Retire || change.Replicas != 2 || renderCalls != 1 || planCalls != 4 {
 		t.Fatalf("render result %v, renders=%d plans=%d: %v", change, renderCalls, planCalls, err)
 	}
 	config.ControllerID = "unbound-controller"
 	if _, err := NewAuthority(config); !errors.Is(err, workloadfence.ErrInvalid) {
 		t.Fatalf("controller remapping without a transport identity: %v", err)
+	}
+}
+
+func TestAuthorityAllowsRetirementOnlyForTheAbsentInstalledComponent(t *testing.T) {
+	const controller = "sa-controller"
+	key := workloadfence.Key{InstallationID: "fixture", OwnerID: "owner", TargetID: "slot-owner",
+		Address: store.Address{AccountID: "account", ProjectID: "project", ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001"}}
+	object := workloadfence.Object{Namespace: key.Address.AccountID, NamespaceUID: "ns-uid", ClusterID: "cluster", Name: "slot", UID: "uid"}
+	_, digest, ok := store.CanonicalFenceTargets([]store.FenceTarget{{Kind: "workloads", TargetID: key.TargetID}})
+	if !ok {
+		t.Fatal("invalid inventory fixture")
+	}
+	pair := workloadfence.Pair{Generation: 4, Revision: 2, TargetsDigest: digest}
+	makeSnapshot := func(ids ...string) *ioriv1.SpecSnapshot {
+		declared := &ioriv1.ApplicationSpec{SchemaVersion: "1"}
+		for _, id := range ids {
+			declared.Components = append(declared.Components, &ioriv1.ComponentSpec{
+				ComponentId: id, Kind: "worker", Image: "registry.example/team/app@sha256:" + strings.Repeat("1", 64),
+			})
+		}
+		normalized, err := spec.NormalizeV1(declared, spec.Version3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot := &ioriv1.SpecSnapshot{
+			Revision: pair.Revision, SpecDigest: normalized.Digest, Spec: normalized.Spec, NormalizationVersion: spec.Version3,
+		}
+		for _, component := range normalized.Spec.Components {
+			id := component.GetComponentId()
+			snapshot.ComponentFingerprints = append(snapshot.ComponentFingerprints, &ioriv1.ComponentFingerprint{
+				ComponentId: id, Fingerprint: normalized.ComponentFingerprints[id],
+			})
+		}
+		return snapshot
+	}
+	exact := &ioriv1.ControllerTarget{
+		ProtectedTargetsDigest: digest, PlanState: "usable",
+		ProtectedTargets: []*ioriv1.FenceTarget{{Kind: "workloads", TargetId: key.TargetID}},
+		Target: &ioriv1.ControllerTargetSummary{Generation: pair.Generation, Mode: "active", Revision: proto.Int64(pair.Revision),
+			Address: &ioriv1.EnvironmentAddress{AccountId: key.Address.AccountID, ProjectId: key.Address.ProjectID,
+				ApplicationId: key.Address.ApplicationID, EnvironmentId: key.Address.EnvironmentID}},
+		Current: makeSnapshot("retained", "sibling"),
+	}
+	present := makeSnapshot("retained", "sibling", "slot-component")
+	source := &targetFixture{Controller: controller, Account: key.Address.AccountID}
+	planCalls := 0
+	authority, err := NewAuthority(AuthorityConfig{
+		Key: key, Object: object, ControllerID: controller, ComponentID: "slot-component", Targets: source,
+		Plans: fakePlanReader(func(context.Context, effectreadback.WorkloadPlanQuery) (*effectreadback.WorkloadPlan, error) {
+			planCalls++
+			return nil, workloadfence.ErrUnavailable
+		}),
+		Renderer: fakeRenderer(func(context.Context, workloadfence.Key, *ioriv1.ControllerTarget, *effectreadback.WorkloadPlan) (workloadfence.WorkloadChange, error) {
+			t.Fatal("an absent component reached rendering")
+			return workloadfence.WorkloadChange{}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := workloadfence.WorkRequest{ID: "retire", ControllerIdentity: controller, ComponentID: "slot-component", Pair: pair, Retire: true}
+	for _, tc := range []struct {
+		name string
+		edit func(*ioriv1.ControllerTarget)
+		want error
+	}{
+		{"complete active declaration excludes the installed component", func(*ioriv1.ControllerTarget) {}, nil},
+		{"component still present", func(r *ioriv1.ControllerTarget) { r.Current = present }, workloadfence.ErrDenied},
+		{"revision superseded", func(r *ioriv1.ControllerTarget) {
+			r.Target.Revision = proto.Int64(pair.Revision + 1)
+			r.Current.Revision++
+		}, workloadfence.ErrStale},
+		{"assignment generation superseded", func(r *ioriv1.ControllerTarget) { r.Target.Generation++ }, workloadfence.ErrStale},
+		{"assignment pending", func(r *ioriv1.ControllerTarget) { r.Target.Mode = "pending_barrier" }, workloadfence.ErrDenied},
+		{"placement outdated", func(r *ioriv1.ControllerTarget) { r.PlanState = "outdated" }, workloadfence.ErrStale},
+		{"foreign address", func(r *ioriv1.ControllerTarget) { r.Target.Address.AccountId = "different-account" }, workloadfence.ErrUnavailable},
+		{"unpinned owner", func(r *ioriv1.ControllerTarget) { r.ProtectedTargets[0].TargetId = "other-slot" }, workloadfence.ErrUnavailable},
+		{"unsupported normalization version", func(r *ioriv1.ControllerTarget) { r.Current.NormalizationVersion++ }, workloadfence.ErrUnavailable},
+		{"inexact digest", func(r *ioriv1.ControllerTarget) { r.Current.SpecDigest = present.SpecDigest }, workloadfence.ErrUnavailable},
+		{"invalid component", func(r *ioriv1.ControllerTarget) { r.Current.Spec.Components[0].Image = "" }, workloadfence.ErrUnavailable},
+		{"duplicate component", func(r *ioriv1.ControllerTarget) {
+			r.Current.Spec.Components = append(r.Current.Spec.Components, r.Current.Spec.Components[0])
+		}, workloadfence.ErrUnavailable},
+		{"noncanonical defaults", func(r *ioriv1.ControllerTarget) { r.Current.Spec.Components[0].Replicas = nil }, workloadfence.ErrUnavailable},
+		{"incomplete fingerprints", func(r *ioriv1.ControllerTarget) { r.Current.ComponentFingerprints = nil }, workloadfence.ErrUnavailable},
+		{"duplicate fingerprints", func(r *ioriv1.ControllerTarget) {
+			r.Current.ComponentFingerprints[1] = r.Current.ComponentFingerprints[0]
+		}, workloadfence.ErrUnavailable},
+		{"contradictory fingerprint", func(r *ioriv1.ControllerTarget) {
+			r.Current.ComponentFingerprints[0].ComponentId = request.ComponentID
+		}, workloadfence.ErrUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source.reply = proto.CloneOf(exact)
+			tc.edit(source.reply)
+			change, err := authority.LoadChange(t.Context(), key, request)
+			if !errors.Is(err, tc.want) || change.Retire != (tc.want == nil) || change.Replicas != 0 || len(change.Template) != 0 || planCalls != 0 {
+				t.Fatalf("retirement change = %+v, err = %v, plan calls = %d; want %v", change, err, planCalls, tc.want)
+			}
+		})
+	}
+	source.reply = exact
+	for _, mutate := range []func(*workloadfence.WorkRequest){
+		func(r *workloadfence.WorkRequest) { r.ComponentID = "unknown-component" },
+		func(r *workloadfence.WorkRequest) { r.ControllerIdentity = "foreign-controller" },
+		func(r *workloadfence.WorkRequest) { r.Pair.Revision = 0 },
+	} {
+		foreign := request
+		mutate(&foreign)
+		if _, err := authority.LoadChange(t.Context(), key, foreign); !errors.Is(err, workloadfence.ErrDenied) {
+			t.Fatalf("authority accepted mismatched retirement %+v: %v", foreign, err)
+		}
+	}
+	source.err = status.Error(codes.NotFound, "controller assignment superseded")
+	if _, err := authority.LoadChange(t.Context(), key, request); !errors.Is(err, workloadfence.ErrDenied) {
+		t.Fatalf("authority accepted retirement after losing access: %v", err)
+	}
+	source.err = nil
+	request.Retire = false
+	change, err := authority.LoadChange(t.Context(), key, request)
+	if !errors.Is(err, workloadfence.ErrUnavailable) || change.Retire || planCalls != 1 {
+		t.Fatalf("apply with missing profile = %+v, %v, plan calls = %d", change, err, planCalls)
 	}
 }
 
