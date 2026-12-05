@@ -13,7 +13,6 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
-	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
@@ -73,16 +72,9 @@ func (entry workloadProfileAuthority) load(installation, statusPeer, publisherPe
 	if entry.Vault.IoriKVMount == "" || !slices.Contains(entry.Vault.KVMounts, entry.Vault.IoriKVMount) {
 		return nil, nil, errors.New("workload profile requires an explicit Iori KV mount in kvMounts")
 	}
-	planTLS, err := entry.PlanOwner.TLS.Load()
+	planRead, err := loadWorkloadOwnerTransport(entry.PlanOwner, budget, statusPeer, publisherPeer)
 	if err != nil {
-		return nil, nil, errors.New("cannot load workload profile plan reader TLS")
-	}
-	certificate := planTLS.Certificates[0]
-	if certificate.Leaf == nil || len(certificate.Leaf.URIs) != 1 || !ownerhttp.ValidPeerURI(entry.PlanOwner.PeerURI) ||
-		!ownerhttp.ValidPeerURI(certificate.Leaf.URIs[0].String()) ||
-		!ownerhttp.MatchesPeerURI(certificate.Leaf, certificate.Leaf.URIs[0].String()) ||
-		ownerhttp.MatchesPeerURI(certificate.Leaf, statusPeer) || ownerhttp.MatchesPeerURI(certificate.Leaf, publisherPeer) {
-		return nil, nil, errors.New("workload profile plan reader requires a separate identity")
+		return nil, nil, err
 	}
 	if !validMaterialPath(entry.Kubernetes.ReadTokenFile) {
 		return nil, nil, errors.New("invalid Kubernetes workload identity reader credential path")
@@ -127,8 +119,7 @@ func (entry workloadProfileAuthority) load(installation, statusPeer, publisherPe
 	}
 	reader, err := effectreadback.NewWorkloadProfileReader(effectreadback.WorkloadPlanConfig{
 		InstallationID: installation, Target: store.FenceTarget{Kind: "workloads", TargetID: entry.TargetID},
-		Owner: ownerhttp.Config{Origin: entry.PlanOwner.Origin, PeerURI: entry.PlanOwner.PeerURI,
-			ClientCertificate: certificate, RootCAs: planTLS.RootCAs, Timeout: budget},
+		Owner: planRead,
 	}, func(ctx context.Context, plan *effectreadback.WorkloadPlan) (bool, error) {
 		if plan.ClusterID != entry.ClusterID || plan.VaultAuthMount != "auth/"+entry.Vault.KubernetesMount {
 			return false, nil
