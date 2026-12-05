@@ -441,6 +441,36 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-plan-owner 
 
 Провижионер публикует утверждённый план через `iori-workload-plan-owner-publisher`. Для проверки установки повторите ту же публикацию после потери ответа, прочитайте план через `iori-workload-plan-owner` и сверьте исходные `snapshotId` и `measuredAt`. При закрытии ограждения чтение и подтверждение публикации прекращаются. [Протокол утверждения плана](../product/production/platform-adapters.md#публикация-утверждённого-плана-workload)
 
+### Внешний исполнитель Deployment D6
+
+Подготовьте отдельную базу PostgreSQL с авторизованным primary, синхронной копией и владельцем границы WAL. Примените `contracts/workload-fence.sql` из проверенного пакета. Создайте login-роль в группе `iori_workload_fence_runtime` и выдайте группе `EXECUTE` на `pg_catalog.pg_control_system()` в этой базе. Исполнитель проверяет права, индексы, ссылки и триггеры при подключении.
+
+Заранее создайте Deployment с нулём реплик в Namespace с именем `accountId`. Закрепите UID Namespace, Deployment и ServiceAccount с именем `applicationId`. Метки селектора должны присутствовать в `metadata.labels` Deployment и в `spec.template.metadata.labels`. Начальные аннотации Deployment — `iori.pro-robotech.io/workload-gate=bootstrap` и `iori.pro-robotech.io/workload-command=none`. Отдельной учётной записи исполнителя выдайте `get` на точный Namespace и ServiceAccount и `get`/`patch` на точное имя Deployment. Граница площадки защищает управляемые поля, удаление объекта и отдельные пути записи вроде `/scale`.
+
+Положите `config.json` и файлы материалов в Secret `iori-workload-effect-owner-material`. Все пути укажите абсолютными под `/var/run/iori/workload-effect-owner`. В конфигурации заполните следующие группы полей.
+
+| Поля | Установка |
+|---|---|
+| `version`, `installationId`, `ownerId`, `targetId`, `timeout` | Версия `1`, точная область площадки и общий бюджет до `15s`. |
+| `reader`, `control`, `readers` | Слушатели `8443` и `9443` с отдельными сертификатами и доверенным клиентским CA. В `readers` перечислите `peerUri` и `scopes` как у владельца планов. |
+| `controller` | `id` канонического сервисного аккаунта Kaname, `controlPeerUri` доверенного координатора, `connection={origin,peerUri,tls}` на приватный gRPC Iori, `privateAudience` и `bearerFile`. Поставщик обновляет этот файл короткоживущим токеном именно указанного аккаунта. |
+| `slot` | `accountId`, `projectId`, `applicationId`, `environmentId`, `componentId`, `clusterId`, `namespaceUid`, `serviceAccountUid`, `deploymentName`, `deploymentUid`, `selectorLabels`. |
+| `kubernetes`, `render` | Первому задайте `origin`, `caFile`, `tokenFile`. Второму задайте образы по digest в `carrierImage` и `vaultAgentImage`, `vaultAddress`, `runAsUser`, `runAsGroup`. При необходимости добавьте `vaultTlsSecret`, `vaultTlsCaFile` и `runtimeClassName`. |
+| `planOwner`, `registry` | У `planOwner` отдельный mTLS-профиль `origin`, `peerUri`, `tls`. Для чтения метаданных образа у `registry` задайте `origin`, `caFile` и при необходимости пару `username`/`passwordFile`, ограниченную нужными репозиториями. |
+| `proofs`, `signer` | `proofs={audience,keys}` по тому же формату и с той же аудиторией, что `runtime.assignmentProof` Iori. `signer={issuer,keyId,seedFile}` с отдельным 32-байтовым Ed25519 seed. Публичный ключ должен быть закреплён за `workloads`, точным `targetId` и `fenced_at_owner`. |
+| `database`, `wal` | Доверенные `dsnFile` и `caFile`, параметры владельца WAL по схеме `platform.wal`. |
+
+```bash
+python3 scripts/render-release-components.py workload-effect-owner --release "$IORI_BUNDLE/release.json" \
+  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_WORKLOAD_EFFECT_OWNER_REPOSITORY" > workload-effect-owner-k8s.json
+kubectl apply -f workload-effect-owner-k8s.json
+kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-effect-owner --timeout=2m
+```
+
+При работе в том же кластере можно передать рендереру `--service-account` и `--kubernetes-token-audience`. Тогда `kubernetes.tokenFile` указывает на `/var/run/iori/workload-effect-owner/kubernetes-token`. Рендерер не выдаёт RBAC. В `fenceOwners` владельца планов закрепите Service `iori-workload-effect-owner:8443`. Координатор управляет `iori-workload-effect-owner-controller:9443` через `/v1/control`.
+
+Координатор читает цель в Iori, закрывает старое ограждение, собирает подписанные наблюдения на общем времени, передаёт их в `ReportAssignmentBarrier` при смене назначения и перечитывает `GetTarget`. После перехода в `active` он передаёт полный комплект владельцу и подтверждает физическое открытие. Затем провижионер публикует утверждённый план, координатор получает отпечаток рендера и передаёт команду. Этот профиль исполняет `worker` и `web` без управляемого маршрута в заранее подготовленном слоте `linux/amd64`. Маршрутизируемому `web` нужна двухслотовая смена трафика, а Job — собственный журнал. [Протокол исполнителя](../product/production/platform-adapters.md#управление-внешним-исполнителем-deployment)
+
 ### Портал браузерного входа
 
 `iori-portal` обслуживает одну пару origin портала и Iori API. Закрепите его версию вместе с API и CLI. До создания confidential-клиента настройте на стороне Kaname единственную аудиторию Iori. Создайте клиент с точным callback `https://portal.example.org/cli/v1/oauth/callback`, проверьте опубликованные `client_id`, issuer и аудиторию Iori. Для первого входа на origin издателя должен работать штатный вход Kaname или консоли Kachō по `/login?returnTo=…`, возвращающий браузер на `/iam/v1/authorize` того же origin. Настройте защищённый путь к интроспекции и отдельный read-only путь к `IsRevoked`. Держите секрет OAuth-клиента в защищённом файле портала. [Каналы Kaname](../product/production/integration-contracts.md#d1d2-kaname-доверенный-край-и-регистрация) · [Договор CLI](cli.md#http-контракт-портального-моста)

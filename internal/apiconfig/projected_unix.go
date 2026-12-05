@@ -23,6 +23,14 @@ var projectedGeneration = regexp.MustCompile(`^\.\.[0-9]{4}(_[0-9]{2}){5}\.[0-9]
 // its expected links and open the actual file under a pinned generation
 // descriptor. No open follows a symlink.
 func readProjected(path string, limit int, secret bool) ([]byte, error) {
+	return readProjectedMaterial(path, limit, secret, false)
+}
+
+func readProjectedKubernetesToken(path string, limit int) ([]byte, error) {
+	return readProjectedMaterial(path, limit, true, true)
+}
+
+func readProjectedMaterial(path string, limit int, secret, kubeToken bool) ([]byte, error) {
 	name := filepath.Base(path)
 	if strings.HasPrefix(name, "..") {
 		return nil, trustedfile.ErrUnsafe
@@ -71,8 +79,11 @@ func readProjected(path string, limit int, secret bool) ([]byte, error) {
 	}
 	file := os.NewFile(uintptr(fd), "iori-projected-material")
 	defer file.Close()
-	if unix.Fstat(fd, &stat) != nil || stat.Mode&unix.S_IFMT != unix.S_IFREG ||
-		stat.Size > int64(limit) || !trustedProjectedFile(stat, secret) {
+	if unix.Fstat(fd, &stat) != nil || stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Size > int64(limit) {
+		return nil, trustedfile.ErrUnsafe
+	}
+	if !trustedProjectedFile(stat, secret) && !(kubeToken && trustedProjectedTokenMode(stat, os.Geteuid(), os.Getegid()) &&
+		readOnlyProjectionMount(ancestor, parent)) {
 		return nil, trustedfile.ErrUnsafe
 	}
 	raw, err := io.ReadAll(io.LimitReader(file, int64(limit)+1))
@@ -108,4 +119,10 @@ func trustedProjectedFile(stat unix.Stat_t, secret bool) bool {
 	// Kubelet adds group-read access for an operator-configured fsGroup.
 	// Openat above still enforces that the process may read the file.
 	return mode == 0400 || mode == 0600 || (stat.Uid == 0 && (mode == 0440 || mode == 0640))
+}
+
+// Kubelet may change ownership of its projected token to the pod UID and
+// fsGroup. The caller permits this form only across a readonly mount boundary.
+func trustedProjectedTokenMode(stat unix.Stat_t, uid, gid int) bool {
+	return uid > 0 && gid > 0 && int(stat.Uid) == uid && int(stat.Gid) == gid && stat.Mode&07777 == 0640
 }

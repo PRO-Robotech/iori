@@ -9,9 +9,31 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 const testGeneration = "..2026_12_04_04_05_06.139125793"
+
+func TestProjectedWorkloadTokenMode(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stat unix.Stat_t
+		want bool
+	}{
+		{"same UID and group", unix.Stat_t{Uid: 65532, Gid: 65532, Mode: 0640}, true},
+		{"other UID", unix.Stat_t{Uid: 65533, Gid: 65532, Mode: 0640}, false},
+		{"other group", unix.Stat_t{Uid: 65532, Gid: 65533, Mode: 0640}, false},
+		{"group write", unix.Stat_t{Uid: 65532, Gid: 65532, Mode: 0660}, false},
+		{"world read", unix.Stat_t{Uid: 65532, Gid: 65532, Mode: 0644}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := trustedProjectedTokenMode(tc.stat, 65532, 65532); got != tc.want {
+				t.Fatalf("projected token mode=%v, want %v", got, tc.want)
+			}
+		})
+	}
+}
 
 func TestProjectedMountLoadsConfigurationAndCredentials(t *testing.T) {
 	mount := protectedFixtureDir(t)
