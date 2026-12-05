@@ -343,6 +343,13 @@ func (c *handshakeConn) SetDeadline(deadline time.Time) error {
 	return c.Conn.SetDeadline(deadline)
 }
 
+func (c *handshakeConn) SetReadDeadline(deadline time.Time) error {
+	if !deadline.IsZero() {
+		c.once.Do(func() { c.started <- struct{}{} })
+	}
+	return c.Conn.SetReadDeadline(deadline)
+}
+
 func healthy(context.Context) error { return nil }
 
 func testServer(t *testing.T, authority access.Authority, database, mutation func(context.Context) error) (*Server, [3]net.Listener, *http.Client, *tls.Config) {

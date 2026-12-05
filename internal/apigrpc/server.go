@@ -46,8 +46,11 @@ type ControllerVerifier interface {
 	VerifyController(context.Context, *x509.Certificate, string) (access.Actor, error)
 }
 
-// Server owns the private gRPC listener's fixed set of services.
-type Server struct{ grpc *grpc.Server }
+// Server owns the private gRPC services and their HTTP/2 transport.
+type Server struct {
+	grpc    *grpc.Server
+	ingress *privateIngress
+}
 
 // New configures the private mTLS server. The handlers own exact permission,
 // assignment and operation scope checks under the verified request context.
@@ -69,30 +72,38 @@ func NewObserved(cert tls.Certificate, clientRoots *x509.CertPool, verifier Cont
 	if verifier == nil || controller == nil || operations == nil {
 		return nil, errors.New("private gRPC requires a controller verifier and both service handlers")
 	}
+	observe := metrics.UnaryServerInterceptor(grpcsrv.ListenerInternal)
 	server := grpc.NewServer(
-		grpc.Creds(credentials.NewTLS(&tls.Config{
-			Certificates: []tls.Certificate{cert},
-			ClientCAs:    clientRoots.Clone(),
-			ClientAuth:   tls.RequireAndVerifyClientCert,
-			MinVersion:   tls.VersionTLS12,
-		})),
 		grpc.MaxRecvMsgSize(maxReceiveSize),
 		grpc.ForceServerCodecV2(newReportCodec()),
-		grpc.ChainUnaryInterceptor(metrics.UnaryServerInterceptor(grpcsrv.ListenerInternal), admit(verifier, accepting)),
+		grpc.StatsHandler(reportIngressLifecycle{}),
+		grpc.ChainUnaryInterceptor(observe, admit(verifier, accepting)),
 	)
 	ioriv1.RegisterInternalControllerServiceServer(server, controller)
 	operation.RegisterOperationServiceServer(server, operations)
-	return &Server{grpc: server}, nil
+	ingress := newReportIngress(server, cert, clientRoots, observe, accepting)
+	return &Server{grpc: server, ingress: ingress}, nil
 }
 
 // Serve accepts private gRPC connections on the supplied listener.
-func (s *Server) Serve(listener net.Listener) error { return s.grpc.Serve(listener) }
+func (s *Server) Serve(listener net.Listener) error { return s.ingress.serve(listener) }
 
 // GracefulStop waits for in-flight requests before shutting down.
-func (s *Server) GracefulStop() { s.grpc.GracefulStop() }
+func (s *Server) GracefulStop() {
+	s.ingress.stopAccepting()
+	s.ingress.handshakes.Wait()
+	// The HTTP server owns GOAWAY. grpc.ServeHTTP's per-request transport
+	// implements Drain by closing the request, so drain HTTP/2 first.
+	_ = s.ingress.Shutdown(context.Background())
+	s.grpc.GracefulStop()
+}
 
 // Stop terminates the private server.
-func (s *Server) Stop() { s.grpc.Stop() }
+func (s *Server) Stop() {
+	s.ingress.stopAccepting()
+	_ = s.ingress.Close()
+	s.grpc.Stop()
+}
 
 func admit(verifier ControllerVerifier, accepting func() bool) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
