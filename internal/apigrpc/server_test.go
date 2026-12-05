@@ -153,6 +153,26 @@ func TestPrivateListener(t *testing.T) {
 	_, err = controller.ReportStatus(active, &ioriv1.ReportStatusRequest{Report: &ioriv1.StatusReport{ObservedAt: stamp}})
 	assertStatus(t, err, codes.InvalidArgument, "INVALID_BODY")
 
+	statusReport := &ioriv1.ReportStatusRequest{Report: &ioriv1.StatusReport{}}
+	for range maxStatusMessages + 1 {
+		statusReport.Report.Components = append(statusReport.Report.Components, &ioriv1.ComponentObservation{})
+	}
+	var rejected metadata.MD
+	_, err = controller.ReportStatus(active, statusReport, grpc.Header(&rejected))
+	assertStatus(t, err, codes.InvalidArgument, "INVALID_BODY")
+	requestIDFrom(t, rejected)
+
+	revoked := metadata.AppendToOutgoingContext(t.Context(), "authorization", "Bearer revoked")
+	_, err = controller.ReportStatus(revoked, statusReport)
+	assertStatus(t, err, codes.Unauthenticated, "AUTHN_REQUIRED")
+
+	barrier := &ioriv1.ReportAssignmentBarrierRequest{Barrier: &ioriv1.BarrierRequest{}}
+	for range maxBarrierProofs + 1 {
+		barrier.Barrier.Proofs = append(barrier.Barrier.Proofs, &ioriv1.FenceProof{})
+	}
+	_, err = controller.ReportAssignmentBarrier(active, barrier)
+	assertStatus(t, err, codes.InvalidArgument, "INVALID_BODY")
+
 	for _, delta := range []int{0, 1} {
 		// At this length a string field adds one tag byte and a four-byte size.
 		request := &ioriv1.ReportStatusRequest{EnvironmentId: strings.Repeat("e", (4<<20)-5+delta)}

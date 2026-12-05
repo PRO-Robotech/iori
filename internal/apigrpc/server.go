@@ -77,6 +77,7 @@ func NewObserved(cert tls.Certificate, clientRoots *x509.CertPool, verifier Cont
 			MinVersion:   tls.VersionTLS12,
 		})),
 		grpc.MaxRecvMsgSize(maxReceiveSize),
+		grpc.ForceServerCodecV2(newReportCodec()),
 		grpc.ChainUnaryInterceptor(metrics.UnaryServerInterceptor(grpcsrv.ListenerInternal), admit(verifier, accepting)),
 	)
 	ioriv1.RegisterInternalControllerServiceServer(server, controller)
