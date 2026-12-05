@@ -123,11 +123,16 @@ type podJSON struct {
 }
 
 func (pod *podJSON) UnmarshalJSON(raw []byte) error {
+	return pod.decode(raw, false)
+}
+
+func (pod *podJSON) decode(raw []byte, requireType bool) error {
 	var kind, version string
 	var metadata, spec, status json.RawMessage
 	if err := readObject(raw, map[string]any{
 		"kind": &kind, "apiVersion": &version, "metadata": &metadata, "spec": &spec, "status": &status,
-	}); err != nil || (version != "" && version != "v1") || (kind != "" && kind != "Pod") {
+	}); err != nil || ((requireType || version != "") && version != "v1") ||
+		((requireType || kind != "") && kind != "Pod") {
 		return ErrInvalidResponse
 	}
 	if err := readObject(metadata, map[string]any{

@@ -51,10 +51,10 @@ var (
 )
 
 // CredentialProvider supplies the installation's read-only Kubernetes bearer
-// credential for one collection read. Providers must honor context cancellation.
+// credential for one observation. Providers must honor context cancellation.
 type CredentialProvider func(context.Context) (string, error)
 
-// Config seals one installed Kubernetes API origin and namespaced Pod selector.
+// Config seals one installed Kubernetes API origin and namespaced workload scope.
 // MatchLabels is a nonempty conjunction of Kubernetes equality requirements.
 type Config struct {
 	Origin      string

@@ -7,10 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
-	"net/http"
-	"net/url"
-	"time"
 	"unicode/utf8"
 )
 
@@ -37,31 +33,19 @@ type JobQuery struct {
 }
 
 type JobReader struct {
-	origin            url.URL
-	http              *http.Client
-	namespace         string
-	namespaceUID      UID
-	matchLabels       map[string]string
+	namespacedReader
 	commandAnnotation string
-	credentials       CredentialProvider
-	timeout           time.Duration
 }
 
 func NewJobReader(cfg JobConfig) (*JobReader, error) {
-	if !visibleASCII(string(cfg.NamespaceUID), 512) || !validMetadataKey(cfg.CommandMarkerAnnotation) {
+	if !validMetadataKey(cfg.CommandMarkerAnnotation) {
 		return nil, ErrInvalidConfig
 	}
-	if _, ok := equalitySelector(cfg.MatchLabels); !ok {
-		return nil, ErrInvalidConfig
-	}
-	origin, client, err := newKubernetesClient(cfg.Config)
+	scope, err := newNamespacedReader(cfg.Config, cfg.NamespaceUID)
 	if err != nil {
 		return nil, err
 	}
-	return &JobReader{
-		origin: origin, http: client, namespace: cfg.Namespace, namespaceUID: cfg.NamespaceUID, matchLabels: maps.Clone(cfg.MatchLabels),
-		commandAnnotation: cfg.CommandMarkerAnnotation, credentials: cfg.Credentials, timeout: cfg.Timeout,
-	}, nil
+	return &JobReader{namespacedReader: scope, commandAnnotation: cfg.CommandMarkerAnnotation}, nil
 }
 
 // Get reads the exact batch/v1 Job and brackets it with Most Recent reads of
@@ -85,9 +69,8 @@ func (r *JobReader) Get(ctx context.Context, query JobQuery) (JobObservation, er
 		return JobObservation{}, err
 	}
 
-	endpoint := r.origin
-	endpoint.Path = "/apis/batch/v1/namespaces/" + r.namespace + "/jobs/" + query.Name
-	raw, _, err := readKubernetesJSON(ctx, r.http, endpoint, credential, maxPageBytes)
+	path := "/apis/batch/v1/namespaces/" + r.namespace + "/jobs/" + query.Name
+	raw, err := r.readJSON(ctx, credential, path)
 	if err != nil {
 		return JobObservation{}, err
 	}
@@ -110,18 +93,9 @@ func (r *JobReader) Get(ctx context.Context, query JobQuery) (JobObservation, er
 }
 
 func (r *JobReader) verifyNamespace(ctx context.Context, credential string) error {
-	endpoint := r.origin
-	endpoint.Path = "/api/v1/namespaces/" + r.namespace
-	raw, _, err := readKubernetesJSON(ctx, r.http, endpoint, credential, maxPageBytes)
-	if err != nil {
-		return err
-	}
-	namespace, err := decodeNamespaceIdentity(raw)
-	if err != nil {
-		return err
-	}
-	if namespace.name != r.namespace || namespace.uid != r.namespaceUID {
+	_, err := r.readNamespace(ctx, credential)
+	if errors.Is(err, errNamespaceIdentityMismatch) {
 		return ErrJobIdentityMismatch
 	}
-	return nil
+	return err
 }

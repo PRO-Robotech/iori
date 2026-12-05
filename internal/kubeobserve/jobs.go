@@ -33,30 +33,6 @@ type JobCondition struct {
 	LastTransitionTime *time.Time
 }
 
-type namespaceIdentity struct {
-	name string
-	uid  UID
-}
-
-func decodeNamespaceIdentity(raw []byte) (namespaceIdentity, error) {
-	var kind, version string
-	var metadata json.RawMessage
-	if !utf8.Valid(raw) || readObject(raw, map[string]any{
-		"kind": &kind, "apiVersion": &version, "metadata": &metadata,
-	}) != nil || kind != "Namespace" || version != "v1" {
-		return namespaceIdentity{}, ErrInvalidResponse
-	}
-	var identity namespaceIdentity
-	var resourceVersion ResourceVersion
-	if err := readObject(metadata, map[string]any{
-		"name": &identity.name, "uid": &identity.uid, "resourceVersion": &resourceVersion,
-	}); err != nil || !dnsLabel.MatchString(identity.name) ||
-		!visibleASCII(string(identity.uid), 512) || !validVersion(resourceVersion) {
-		return namespaceIdentity{}, ErrInvalidResponse
-	}
-	return identity, nil
-}
-
 type jobJSON struct {
 	JobObservation
 	labels        podLabels

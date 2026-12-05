@@ -1,0 +1,142 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kubeobserve
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"unicode/utf8"
+)
+
+var (
+	ErrInvalidPodProvenanceQuery = errors.New("invalid expected Kubernetes Pod provenance")
+	ErrPodProvenanceMismatch     = fmt.Errorf("%w: Pod, ServiceAccount or namespace identity mismatch", ErrUnavailable)
+)
+
+// PodProvenanceConfig pins the Kubernetes API, namespace identity and workload
+// labels for point reads. The credential needs get access to the pinned
+// Namespace and to the relevant Pods and ServiceAccounts in that namespace.
+type PodProvenanceConfig struct {
+	Config
+	NamespaceUID UID
+}
+
+// PodProvenanceQuery carries the exact Pod UID and direct controller reference
+// from the caller's trusted observation, plus the provisioned ServiceAccount's
+// name and UID. ResourceVersion can be supplied when the caller already knows
+// the persisted Pod version it needs to observe.
+type PodProvenanceQuery struct {
+	Name               string
+	UID                UID
+	ResourceVersion    ResourceVersion
+	ServiceAccountName string
+	ServiceAccountUID  UID
+	Owner              OwnerReference
+}
+
+// PodProvenance contains a persisted Pod projection, its stored controller
+// reference and the namespace and ServiceAccount identities at the point read.
+type PodProvenance struct {
+	Pod               Pod
+	NamespaceUID      UID
+	ServiceAccountUID UID
+	Controller        OwnerReference
+}
+
+type PodProvenanceReader struct{ namespacedReader }
+
+func NewPodProvenanceReader(cfg PodProvenanceConfig) (*PodProvenanceReader, error) {
+	scope, err := newNamespacedReader(cfg.Config, cfg.NamespaceUID)
+	if err != nil {
+		return nil, err
+	}
+	return &PodProvenanceReader{namespacedReader: scope}, nil
+}
+
+// Get brackets a Most Recent Pod read with exact Namespace and ServiceAccount
+// identity checks under one credential and deadline. The stored owner
+// reference is metadata, and the ServiceAccount UID anchors the observed
+// Pod's account name to the current object.
+func (r *PodProvenanceReader) Get(ctx context.Context, query PodProvenanceQuery) (PodProvenance, error) {
+	if r == nil || r.http == nil {
+		return PodProvenance{}, ErrInvalidConfig
+	}
+	if !query.valid() {
+		return PodProvenance{}, ErrInvalidPodProvenanceQuery
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+	credential, err := readCredential(ctx, r.credentials)
+	if err != nil {
+		return PodProvenance{}, err
+	}
+	if err := r.verifyNamespace(ctx, credential); err != nil {
+		return PodProvenance{}, err
+	}
+	if err := r.verifyServiceAccount(ctx, credential, query.ServiceAccountName, query.ServiceAccountUID); err != nil {
+		return PodProvenance{}, err
+	}
+
+	raw, err := r.readJSON(ctx, credential, r.coreNamespacePath()+"/pods/"+query.Name)
+	if err != nil {
+		return PodProvenance{}, err
+	}
+	var pod podJSON
+	if !utf8.Valid(raw) || pod.decode(raw, true) != nil {
+		return PodProvenance{}, ErrInvalidResponse
+	}
+	ownerIndex := slices.Index(pod.OwnerReferences, query.Owner)
+	if pod.Name != query.Name || pod.Namespace != r.namespace || pod.UID != query.UID ||
+		(query.ResourceVersion != "" && pod.ResourceVersion != query.ResourceVersion) ||
+		pod.DeletionTimestamp != nil || pod.ServiceAccountName != query.ServiceAccountName ||
+		ownerIndex == -1 || !matchesLabels(pod.labels, r.matchLabels) {
+		return PodProvenance{}, ErrPodProvenanceMismatch
+	}
+
+	if err := r.verifyServiceAccount(ctx, credential, query.ServiceAccountName, query.ServiceAccountUID); err != nil {
+		return PodProvenance{}, err
+	}
+	if err := r.verifyNamespace(ctx, credential); err != nil {
+		return PodProvenance{}, err
+	}
+	if ctx.Err() != nil {
+		return PodProvenance{}, unavailable(ctx)
+	}
+	return PodProvenance{
+		Pod: pod.Pod, NamespaceUID: r.namespaceUID, ServiceAccountUID: query.ServiceAccountUID,
+		Controller: pod.OwnerReferences[ownerIndex],
+	}, nil
+}
+
+func (q PodProvenanceQuery) valid() bool {
+	owner := q.Owner
+	knownController := (owner.Kind == "ReplicaSet" && owner.APIVersion == "apps/v1") ||
+		(owner.Kind == "Job" && owner.APIVersion == "batch/v1")
+	return dnsSubdomain(q.Name) && visibleASCII(string(q.UID), 512) &&
+		(q.ResourceVersion == "" || validVersion(q.ResourceVersion)) &&
+		dnsSubdomain(q.ServiceAccountName) && visibleASCII(string(q.ServiceAccountUID), 512) &&
+		knownController && owner.Controller && dnsSubdomain(owner.Name) && visibleASCII(string(owner.UID), 512)
+}
+
+func (r *PodProvenanceReader) verifyNamespace(ctx context.Context, credential string) error {
+	namespace, err := r.readNamespace(ctx, credential)
+	if errors.Is(err, errNamespaceIdentityMismatch) || namespace.deletionTimestamp != nil {
+		return ErrPodProvenanceMismatch
+	}
+	return err
+}
+
+func (r *PodProvenanceReader) verifyServiceAccount(ctx context.Context, credential, name string, uid UID) error {
+	account, err := r.readCoreIdentity(ctx, credential, r.coreNamespacePath()+"/serviceaccounts/"+name, "ServiceAccount")
+	if err != nil {
+		return err
+	}
+	if account.name != name || account.namespace != r.namespace || account.uid != uid || account.deletionTimestamp != nil {
+		return ErrPodProvenanceMismatch
+	}
+	return nil
+}
