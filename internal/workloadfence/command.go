@@ -31,6 +31,12 @@ func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, erro
 		return Command{}, err
 	}
 	if current.Command != nil {
+		if current.Command.ControllerIdentity != request.ControllerIdentity {
+			return Command{}, ErrDenied
+		}
+		if err := o.authority.AuthorizeGate(ctx, OpenGate, o.key, request.Pair, request.ControllerIdentity); err != nil {
+			return Command{}, err
+		}
 		return o.replay(ctx, *current.Command, request)
 	}
 	if current.Fence == nil || current.Fence.State != Open || current.Fence.Pair != request.Pair ||

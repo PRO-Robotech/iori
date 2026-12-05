@@ -131,6 +131,11 @@ func TestPostgresWorkloadFenceOwner(t *testing.T) {
 	if err != nil || committed.State != Committed || committed.Outcome == nil || backend.workloadWrites != 1 || authority.loads != 1 {
 		t.Fatalf("lost native response: %+v, %v, writes %d", committed, err, backend.workloadWrites)
 	}
+	authority.deny = true
+	if hidden, err := two.Execute(ctx, request); !errors.Is(err, ErrDenied) || hidden.ID != "" || backend.workloadWrites != 1 {
+		t.Fatalf("revoked controller replay exposed a result or dispatched: %+v, %v", hidden, err)
+	}
+	authority.deny = false
 	replay, err := two.Execute(ctx, request)
 	if err != nil || replay.IntentDigest != committed.IntentDigest || backend.workloadWrites != 1 {
 		t.Fatalf("exact replay dispatched again: %+v, %v", replay, err)
