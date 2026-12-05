@@ -5,13 +5,16 @@
 """Exercise release inventories and rendered Kubernetes resources with synthetic binaries."""
 
 import argparse
+import base64
 import hashlib
+import io
 import json
 from pathlib import Path
 import runpy
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -25,11 +28,13 @@ ADMIN = "iori-admin"
 ADMIN_PATH = "bin/iori-admin"
 LAUNCH = "iori-launch"
 LAUNCH_PATH = "bin/iori-launch"
+LAUNCH_INIT = "iori-launch-init"
 WORKLOAD_CONTRACT = "contracts/workload-readback.sql"
 V4_COMPONENTS = ("iori", "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", OWNER)
 V5_COMPONENTS = (*V4_COMPONENTS, WORKLOAD)
 V6_COMPONENTS = (*V5_COMPONENTS, ADMIN)
-COMPONENTS = (*V6_COMPONENTS, LAUNCH)
+V7_COMPONENTS = (*V6_COMPONENTS, LAUNCH)
+COMPONENTS = (*V7_COMPONENTS, LAUNCH_INIT)
 
 
 class ReleaseComponentsTest(unittest.TestCase):
@@ -44,7 +49,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         (self.bundle / "evidence").mkdir(parents=True)
         (self.bundle / "contracts").mkdir()
         (self.bundle / "contracts/iori.pb").write_bytes(b"fixture descriptor\n")
-        for name in COMPONENTS:
+        for name in V7_COMPONENTS:
             (binaries / name).write_text(f"fixture executable for {name}\n", encoding="ascii")
             (self.bundle / "evidence" / f"{name}.go-version-m.txt").write_text("fixture build info\n", encoding="ascii")
         result = self.run_script("build-release-oci.py", SCRIPTS.parent, binaries, self.bundle,
@@ -88,7 +93,14 @@ class ReleaseComponentsTest(unittest.TestCase):
             contract = self.metadata["contracts"].pop(name)
             (self.bundle / contract["path"]).unlink()
 
+    def downgrade_to_v7(self):
+        self.remove_component(LAUNCH_INIT)
+        self.metadata["version"] = 7
+        self.update_bundle()
+
     def downgrade_to_v6(self):
+        if self.metadata["version"] == 8:
+            self.downgrade_to_v7()
         self.remove_component(LAUNCH)
         self.metadata["version"] = 6
         self.update_bundle()
@@ -107,9 +119,106 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.metadata["version"] = 4
         self.update_bundle()
 
-    def test_v7_includes_verified_native_launcher(self):
-        self.assertEqual(self.metadata["version"], 7)
+    def carrier_index(self):
+        return json.loads((self.bundle / "oci" / LAUNCH_INIT / "index.json").read_bytes())
+
+    def carrier_blob(self, descriptor):
+        return self.bundle / "oci" / LAUNCH_INIT / "blobs/sha256" / descriptor["digest"].removeprefix("sha256:")
+
+    def replace_carrier_blob(self, descriptor, content):
+        self.carrier_blob(descriptor).unlink()
+        descriptor["digest"] = "sha256:" + hashlib.sha256(content).hexdigest()
+        descriptor["size"] = len(content)
+        self.carrier_blob(descriptor).write_bytes(content)
+
+    def update_carrier_image(self, index, manifest, config):
+        self.replace_carrier_blob(manifest["config"], json.dumps(config).encode())
+        descriptor, = index["manifests"]
+        self.replace_carrier_blob(descriptor, json.dumps(manifest).encode())
+        self.metadata["components"][LAUNCH_INIT]["digest"] = descriptor["digest"]
+        (self.bundle / "oci" / LAUNCH_INIT / "index.json").write_text(json.dumps(index), encoding="utf-8")
+        self.update_bundle()
+
+    def test_v8_contains_distinct_launcher_image_with_native_executable(self):
+        self.assertEqual(self.metadata["version"], 8)
         self.assertEqual(set(self.metadata["components"]), set(COMPONENTS))
+        self.assertEqual({path.name for path in (self.bundle / "bin").iterdir()}, {"iori", ADMIN, LAUNCH})
+        expected_images = (set(V5_COMPONENTS) - {"iori"}) | {LAUNCH_INIT}
+        self.assertEqual({path.name for path in (self.bundle / "oci").iterdir()}, expected_images)
+        carrier = self.metadata["components"][LAUNCH_INIT]
+        descriptor, = self.carrier_index()["manifests"]
+        manifest = json.loads(self.carrier_blob(descriptor).read_bytes())
+        config = json.loads(self.carrier_blob(manifest["config"]).read_bytes())
+        self.assertEqual(carrier["digest"], descriptor["digest"])
+        self.assertEqual(descriptor["annotations"]["org.opencontainers.image.ref.name"], LAUNCH_INIT)
+        self.assertEqual(config["config"]["Entrypoint"], ["/iori-launch", "--install"])
+        self.assertEqual(config["config"]["User"], "65532:65532")
+        self.assertEqual(carrier["buildInfo"]["sha256"], self.metadata["components"][LAUNCH]["buildInfo"]["sha256"])
+        layer, = manifest["layers"]
+        with tarfile.open(self.carrier_blob(layer), "r:") as archive:
+            executable, = archive.getmembers()
+            self.assertEqual((executable.name, executable.mode), (LAUNCH, 0o755))
+            with archive.extractfile(executable) as stream:
+                self.assertEqual(stream.read(), (self.bundle / LAUNCH_PATH).read_bytes())
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{LAUNCH_INIT} {carrier['digest']}", result.stdout)
+        self.assertEqual(self.render("workload-readback").returncode, 0)
+        self.assertEqual(self.render("launch-init").returncode, 2)
+        release_image = runpy.run_path(str(SCRIPTS / "render-release-components.py"))["release_image"]
+        with self.assertRaisesRegex(ValueError, f"{LAUNCH_INIT} is absent"):
+            release_image(self.release, LAUNCH_INIT)
+
+    def test_v8_requires_carrier_and_v7_rejects_carrier(self):
+        self.metadata["version"] = 7
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+        self.remove_component(LAUNCH_INIT)
+        self.metadata["version"] = 8
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+
+    def test_v8_rejects_changed_launcher_layer_after_rehashing_oci_graph(self):
+        index = self.carrier_index()
+        manifest = json.loads(self.carrier_blob(index["manifests"][0]).read_bytes())
+        config = json.loads(self.carrier_blob(manifest["config"]).read_bytes())
+        layer, = manifest["layers"]
+        with tarfile.open(self.carrier_blob(layer), "r:") as archive:
+            executable, = archive.getmembers()
+        replacement = b"a" * executable.size
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+            archive.addfile(executable, io.BytesIO(replacement))
+        self.replace_carrier_blob(layer, data.getvalue())
+        config["rootfs"]["diff_ids"] = [layer["digest"]]
+        self.update_carrier_image(index, manifest, config)
+        self.assertIn("launcher image executable does not match native launcher", self.verify().stderr)
+
+    def test_v8_rejects_changed_launcher_runtime_after_rehashing_oci_graph(self):
+        index = self.carrier_index()
+        manifest = json.loads(self.carrier_blob(index["manifests"][0]).read_bytes())
+        config = json.loads(self.carrier_blob(manifest["config"]).read_bytes())
+        runtime = config["config"]
+        for changed in ({"Entrypoint": ["/iori-launch"]}, {"Cmd": ["--install"]}, {"User": "0:0"}):
+            with self.subTest(changed=changed):
+                config["config"] = {**runtime, **changed}
+                self.update_carrier_image(index, manifest, config)
+                self.assertIn(f"invalid OCI runtime: {LAUNCH_INIT}", self.verify().stderr)
+
+    def test_v8_rejects_different_launcher_build_info_after_rehashing(self):
+        carrier_info = self.metadata["components"][LAUNCH_INIT]["buildInfo"]
+        content = b"different build info\n"
+        (self.bundle / carrier_info["path"]).write_bytes(content)
+        carrier_info["sha256"] = hashlib.sha256(content).hexdigest()
+        self.update_bundle()
+        self.assertIn("launcher image build information does not match native launcher", self.verify().stderr)
+
+    def test_v7_includes_verified_native_launcher(self):
+        self.downgrade_to_v7()
+        self.assertEqual(self.metadata["version"], 7)
+        self.assertEqual(set(self.metadata["components"]), set(V7_COMPONENTS))
         self.assertEqual({path.name for path in (self.bundle / "bin").iterdir()}, {"iori", ADMIN, LAUNCH})
         self.assertEqual({path.name for path in (self.bundle / "oci").iterdir()}, set(V5_COMPONENTS) - {"iori"})
         launcher = self.bundle / LAUNCH_PATH
@@ -131,6 +240,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(workload.stdout, self.render("workload-readback").stdout)
 
     def test_v7_requires_launcher_in_component_and_binary_inventories(self):
+        self.downgrade_to_v7()
         launcher = self.bundle / LAUNCH_PATH
         original = self.root / LAUNCH
         launcher.rename(original)
@@ -143,10 +253,12 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected release components", self.render().stderr)
 
     def test_v7_rejects_launcher_without_executable_mode(self):
+        self.downgrade_to_v7()
         (self.bundle / LAUNCH_PATH).chmod(0o644)
         self.assertIn(f"invalid CLI mode: {LAUNCH}", self.verify().stderr)
 
     def test_v7_rejects_changed_native_launcher_and_build_info(self):
+        self.downgrade_to_v7()
         build_info_path = self.metadata["components"][LAUNCH]["buildInfo"]["path"]
         for name in (LAUNCH_PATH, build_info_path):
             with self.subTest(name=name):
@@ -160,6 +272,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.update_bundle()
 
     def test_v7_rejects_mismatched_native_launcher_metadata(self):
+        self.downgrade_to_v7()
         entry = self.metadata["components"][LAUNCH]
         for changed in ({**entry, "path": ADMIN_PATH},
                         {**entry, "buildInfo": self.metadata["components"][ADMIN]["buildInfo"]}):
@@ -251,7 +364,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (8, "7", 7.0, True):
+        for version in (9, "8", 8.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -456,7 +569,36 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component(V6_COMPONENTS)
 
     def test_v7_signed_evidence_requires_launcher_sbom_and_provenance(self):
+        self.downgrade_to_v7()
+        self.assert_signed_evidence_requires_component(V7_COMPONENTS)
+
+    def test_v8_signed_evidence_requires_launcher_image_sbom_and_provenance(self):
         self.assert_signed_evidence_requires_component(COMPONENTS)
+
+    def test_v8_provenance_binds_launcher_image_name_and_manifest_digest(self):
+        verify_statement = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["verify_statement"]
+        digest = self.metadata["components"][LAUNCH_INIT]["digest"].removeprefix("sha256:")
+        native_digest = self.metadata["components"][LAUNCH]["sha256"]
+        policy = {"builderId": "builder", "buildType": "build", "externalParameters": {}, "sourceUri": "source"}
+        statement = {
+            "_type": "https://in-toto.io/Statement/v1", "predicateType": "https://slsa.dev/provenance/v1",
+            "predicate": {
+                "buildDefinition": {"buildType": "build", "externalParameters": {}, "resolvedDependencies": [
+                    {"uri": "source", "digest": {"gitCommit": REVISION}},
+                ]},
+                "runDetails": {"builder": {"id": "builder"}},
+            },
+        }
+        envelope = {"payloadType": "application/vnd.in-toto+json", "signatures": [{}]}
+        for name, sha in ((LAUNCH_INIT, digest), (LAUNCH, digest), (LAUNCH_INIT, native_digest)):
+            with self.subTest(name=name, digest=sha):
+                statement["subject"] = [{"name": name, "digest": {"sha256": sha}}]
+                envelope["payload"] = base64.b64encode(json.dumps(statement).encode())
+                if (name, sha) == (LAUNCH_INIT, digest):
+                    verify_statement(envelope, LAUNCH_INIT, digest, REVISION, policy)
+                else:
+                    with self.assertRaisesRegex(ValueError, f"provenance subject mismatch: {LAUNCH_INIT}"):
+                        verify_statement(envelope, LAUNCH_INIT, digest, REVISION, policy)
 
     def assert_sbom_build_scans_every_component(self, components):
         build = runpy.run_path(str(SCRIPTS / "build-release-sbom.py"))["build"]
@@ -484,7 +626,39 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_build_scans_every_component(V6_COMPONENTS)
 
     def test_v7_sbom_build_scans_every_component(self):
+        self.downgrade_to_v7()
+        self.assert_sbom_build_scans_every_component(V7_COMPONENTS)
+
+    def test_v8_sbom_build_scans_every_component(self):
         self.assert_sbom_build_scans_every_component(COMPONENTS)
+
+    def test_v8_sbom_reconciles_launcher_target_under_image_subject(self):
+        generate = runpy.run_path(str(SCRIPTS / "build-release-sbom.py"))["generate"]
+        entry = self.metadata["components"][LAUNCH_INIT]
+        build_info = self.bundle / entry["buildInfo"]["path"]
+        build_info.write_text(
+            "\tpath\tgithub.com/PRO-Robotech/iori/cmd/iori-launch\n"
+            "\tmod\tgithub.com/PRO-Robotech/iori\t(devel)\n"
+            "\tdep\tgolang.org/x/sys\tv0.49.0\n", encoding="utf-8",
+        )
+        spdx = {"documentNamespace": "scanner namespace", "creationInfo": {}}
+        scanner_output = argparse.Namespace(stdout=json.dumps(spdx).encode())
+        manifest_digest = entry["digest"].removeprefix("sha256:")
+
+        def validate_subject(_document, name, digest, modules):
+            self.assertEqual((name, digest), (LAUNCH_INIT, manifest_digest))
+            self.assertEqual(modules, {("github.com/PRO-Robotech/iori", "UNKNOWN"),
+                                       ("stdlib", "go1.26.8"), ("golang.org/x/sys", "v0.49.0")})
+            return "SPDXRef-IMAGE"
+
+        with (patch.dict(generate.__globals__, {"validate_subject": validate_subject}),
+              patch.object(subprocess, "run", return_value=scanner_output) as scan):
+            output = generate("syft", "syft.yaml", {}, self.bundle, LAUNCH_INIT, entry, REVISION,
+                              "go1.26.8", "2026-12-04T00:00:00Z")
+            self.assertEqual(scan.call_args.args[0][:8], [
+                "syft", "scan", f"oci/{LAUNCH_INIT}", "--from", "oci-dir", "--source-name", LAUNCH_INIT, "--config",
+            ])
+        self.assertIn(f"/{LAUNCH_INIT}/{manifest_digest}/", json.loads(output)["documentNamespace"])
 
 
 if __name__ == "__main__":

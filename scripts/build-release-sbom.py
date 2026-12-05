@@ -165,7 +165,8 @@ def generate(scanner, config, environment, bundle, component, entry, revision, g
         cwd=bundle, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True, timeout=120,
     )
     document = json.loads(result.stdout)
-    modules = go_inventory(bundle / entry["buildInfo"]["path"], component, go_version)
+    executable = "iori-launch" if component == "iori-launch-init" else component
+    modules = go_inventory(bundle / entry["buildInfo"]["path"], executable, go_version)
     document["documentDescribes"] = [validate_subject(document, component, digest, modules)]
     # Order the unordered SPDX inventories without changing relationships or license assertions.
     for key in ("packages", "files", "relationships", "hasExtractedLicensingInfos"):
@@ -198,7 +199,7 @@ def build(bundle, revision, syft, output):
         subprocess.run([sys.executable, "-I", verifier, snapshot, "--revision", revision],
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
         release = read_json(snapshot / "release.json")
-        require(release["version"] in (2, 3, 4, 5, 6, 7), "SBOM generation requires release component bundle v2 through v7")
+        require(release["version"] in (2, 3, 4, 5, 6, 7, 8), "SBOM generation requires release component bundle v2 through v8")
         scanner, config, environment = install_scanner(syft, stage)
         components = release["components"]
         timestamp = bundle_timestamp(snapshot, components)

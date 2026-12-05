@@ -19,7 +19,7 @@ PLATFORM = {"os": "linux", "architecture": "amd64"}
 V5_IMAGES = {
     "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
 }
-RELEASE_IMAGES = {
+RENDERABLE_IMAGES = {
     1: {"iori-portal", "iori-migrate"},
     2: {"iori-portal", "iori-migrate", "iori-registry-owner"},
     3: {"iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner"},
@@ -27,8 +27,10 @@ RELEASE_IMAGES = {
     5: V5_IMAGES,
     6: V5_IMAGES,
     7: V5_IMAGES,
+    8: V5_IMAGES,
 }
-NATIVE_COMPONENTS = {6: {"iori", "iori-admin"}, 7: {"iori", "iori-admin", "iori-launch"}}
+V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
+NATIVE_COMPONENTS = {6: {"iori", "iori-admin"}, 7: V7_NATIVE_COMPONENTS, 8: V7_NATIVE_COMPONENTS}
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"
 MIGRATION_MOUNT = "/var/run/iori/migrate"
@@ -103,13 +105,16 @@ def release_image(path, component):
 
     release = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
     version = release["version"]
-    if (type(version) is not int or version not in RELEASE_IMAGES
+    if (type(version) is not int or version not in RENDERABLE_IMAGES
             or release["artifact"] != "iori-release-components" or release["platform"] != PLATFORM):
         raise ValueError("unsupported component release metadata")
-    images = RELEASE_IMAGES[version]
+    images = RENDERABLE_IMAGES[version]
     components = release["components"]
     executables = NATIVE_COMPONENTS.get(version, {"iori"})
-    if not isinstance(components, dict) or set(components) != executables | images:
+    expected = executables | images
+    if version == 8:
+        expected.add("iori-launch-init")
+    if not isinstance(components, dict) or set(components) != expected:
         raise ValueError("unexpected release components")
     if component not in images:
         raise ValueError(f"{component} is absent from component release metadata version {version}")

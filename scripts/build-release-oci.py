@@ -20,6 +20,7 @@ MANIFEST_TYPE = "application/vnd.oci.image.manifest.v1+json"
 INDEX_TYPE = "application/vnd.oci.image.index.v1+json"
 LAYER_TYPE = "application/vnd.oci.image.layer.v1.tar"
 NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
+LAUNCH_INIT = "iori-launch-init"
 IMAGE_COMPONENTS = (
     "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
 )
@@ -66,14 +67,13 @@ def put_json_blob(layout, blobs, media_type, value):
     return put_blob(blobs, temporary, media_type)
 
 
-def write_image(bundle, binary, revision, epoch, created):
-    name = binary.name
+def write_image(bundle, name, binary, revision, epoch, created, *, entrypoint_args=()):
     layout = bundle / "oci" / name
     blobs = layout / "blobs" / "sha256"
     blobs.mkdir(parents=True)
     layer_path = layout / ".layer.tar"
     with tarfile.open(layer_path, "w", format=tarfile.USTAR_FORMAT) as layer, binary.open("rb") as binary_file:
-        entry = tarfile.TarInfo(name)
+        entry = tarfile.TarInfo(binary.name)
         entry.size = binary.stat().st_size
         entry.mode = 0o755
         entry.uid = entry.gid = 0
@@ -88,7 +88,7 @@ def write_image(bundle, binary, revision, epoch, created):
     config = put_json_blob(layout, blobs, CONFIG_TYPE, {
         **PLATFORM,
         "created": created,
-        "config": {"Entrypoint": ["/" + name], "User": "65532:65532", "Labels": labels},
+        "config": {"Entrypoint": ["/" + binary.name, *entrypoint_args], "User": "65532:65532", "Labels": labels},
         "rootfs": {"type": "layers", "diff_ids": [layer["digest"]]},
     })
     manifest = put_json_blob(layout, blobs, MANIFEST_TYPE, {
@@ -159,7 +159,12 @@ def main():
         name: copy_evidence(binaries, bundle, name, f"bin/{name}") for name in NATIVE_COMPONENTS
     }
     for name in IMAGE_COMPONENTS:
-        components[name] = write_image(bundle, binaries / name, revision, epoch, created)
+        components[name] = write_image(bundle, name, binaries / name, revision, epoch, created)
+    # The init image packages the same launcher executable and Go build information.
+    components[LAUNCH_INIT] = write_image(
+        bundle, LAUNCH_INIT, bundle / "bin/iori-launch", revision, epoch, created, entrypoint_args=("--install",),
+    )
+    shutil.copyfile(bundle / "evidence/iori-launch.go-version-m.txt", bundle / f"evidence/{LAUNCH_INIT}.go-version-m.txt")
     for name, component in components.items():
         component["buildInfo"] = evidence(bundle, bundle / "evidence" / f"{name}.go-version-m.txt")
 
@@ -167,7 +172,7 @@ def main():
     if not protobuf.is_file() or protobuf.stat().st_size == 0:
         raise ValueError("Expected the generated Iori protobuf descriptor")
     write_json(bundle / "release.json", {
-        "version": 7,
+        "version": 8,
         "artifact": "iori-release-components",
         "sourceRevision": revision,
         "goVersion": go_version,

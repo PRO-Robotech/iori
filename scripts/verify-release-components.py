@@ -19,6 +19,7 @@ IMAGE_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 IMAGE_CONFIG = "application/vnd.oci.image.config.v1+json"
 IMAGE_LAYER = "application/vnd.oci.image.layer.v1.tar"
 PLATFORM = {"os": "linux", "architecture": "amd64"}
+LAUNCH_INIT = "iori-launch-init"
 V5_IMAGES = (
     "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
 )
@@ -30,8 +31,10 @@ IMAGES = {
     5: V5_IMAGES,
     6: V5_IMAGES,
     7: V5_IMAGES,
+    8: (*V5_IMAGES, LAUNCH_INIT),
 }
-NATIVE_COMPONENTS = {6: ("iori", "iori-admin"), 7: ("iori", "iori-admin", "iori-launch")}
+V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
+NATIVE_COMPONENTS = {6: ("iori", "iori-admin"), 7: V7_NATIVE_COMPONENTS, 8: V7_NATIVE_COMPONENTS}
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
     "kanameInstallation": "contracts/kaname-installation.iam.yaml",
@@ -114,17 +117,30 @@ def verify_image(root, name, component, revision, checksums):
     config = read_json(blob(manifest["config"], IMAGE_CONFIG))
     require(all(config[key] == value for key, value in PLATFORM.items()), f"invalid OCI platform: {name}")
     runtime = config["config"]
-    require(runtime["User"] == "65532:65532" and runtime["Entrypoint"] == [f"/{name}"] and
+    launcher_init = name == LAUNCH_INIT
+    filename = "iori-launch" if launcher_init else name
+    entrypoint = [f"/{filename}"]
+    if launcher_init:
+        entrypoint.append("--install")
+    require(runtime["User"] == "65532:65532" and runtime["Entrypoint"] == entrypoint and
             runtime["Labels"]["org.opencontainers.image.revision"] == revision, f"invalid OCI runtime: {name}")
+    if launcher_init:
+        require(set(runtime) == {"User", "Entrypoint", "Labels"} and
+                runtime["Labels"]["org.opencontainers.image.title"] == name, f"invalid OCI runtime: {name}")
 
     layer = blob(manifest["layers"][0], IMAGE_LAYER)
     diff_id = manifest["layers"][0]["digest"]
     require(config["rootfs"] == {"type": "layers", "diff_ids": [diff_id]}, f"invalid root filesystem: {name}")
     with tarfile.open(layer, "r:") as archive:
         executable, *extra = archive.getmembers()
-        require(not extra and executable.isfile() and executable.name.removeprefix("./") == name and
+        require(not extra and executable.isfile() and executable.name.removeprefix("./") == filename and
                 executable.mode == 0o755 and executable.uid == executable.gid == 0,
                 f"invalid image executable: {name}")
+        if launcher_init:
+            require(executable.name == filename, f"invalid image executable: {name}")
+            with archive.extractfile(executable) as stream:
+                require(hashlib.file_digest(stream, "sha256").hexdigest() == checksums[f"bin/{filename}"],
+                        "launcher image executable does not match native launcher")
 
 
 def verify_evidence(entry, name, checksums):
@@ -206,6 +222,12 @@ def verify(root, revision):
         require(stat.S_IMODE((root / path).stat().st_mode) == 0o755, f"invalid CLI mode: {name}")
     for name, component in components.items():
         verify_evidence(component["buildInfo"], f"evidence/{name}.go-version-m.txt", checksums)
+    if version == 8:
+        carrier = components[LAUNCH_INIT]
+        require(set(carrier) == {"path", "digest", "buildInfo"} and set(carrier["buildInfo"]) == {"path", "sha256"},
+                f"invalid OCI component metadata: {LAUNCH_INIT}")
+        require(carrier["buildInfo"]["sha256"] == components["iori-launch"]["buildInfo"]["sha256"],
+                "launcher image build information does not match native launcher")
     for name in images:
         verify_image(root, name, components[name], revision, checksums)
     verify_contracts(release["contracts"], checksums, version)
