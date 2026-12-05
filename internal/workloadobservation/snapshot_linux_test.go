@@ -70,15 +70,19 @@ func TestSnapshotContinuityWithDifferentCollectionVersions(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		mode      bool
+		first     kubeobserve.ResourceVersion
 		last      kubeobserve.ResourceVersion
 		change    bool
 		events    string
 		want      bool
 		wantCalls int32
 	}{
-		{name: "opaque equal versions", last: "101", want: true},
-		{name: "opaque different versions", last: "114"},
+		{name: "default mode accepts equal numeric versions", last: "101", want: true},
+		{name: "default mode accepts equal opaque versions", first: "list-a", last: "list-a", want: true},
+		{name: "default mode rejects different versions", last: "114"},
 		{name: "monotone equal versions", mode: true, last: "101", want: true},
+		{name: "monotone equal opaque versions", mode: true, first: "list-a", last: "list-a"},
+		{name: "monotone equal zero versions", mode: true, first: "0", last: "0"},
 		{name: "monotone proven gap", mode: true, last: "114", events: checkpoint, want: true, wantCalls: 1},
 		{name: "monotone snapshot changed", mode: true, last: "114", change: true, events: checkpoint},
 		{name: "monotone transient selected Pod", mode: true, last: "114", events: selectedEvent + "\n" + checkpoint, wantCalls: 1},
@@ -105,7 +109,11 @@ func TestSnapshotContinuityWithDifferentCollectionVersions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			last := first
+			start := first
+			if tc.first != "" {
+				start.resourceVersion = tc.first
+			}
+			last := start
 			last.resourceVersion = tc.last
 			if tc.change {
 				last.selection.InstanceIDs = []string{"other"}
@@ -113,7 +121,7 @@ func TestSnapshotContinuityWithDifferentCollectionVersions(t *testing.T) {
 			sampler := &SnapshotSampler{Kubernetes: reader, ProvePodCollectionContinuity: tc.mode}
 			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 			defer cancel()
-			if got := sampler.confirmsContinuity(ctx, first, last); got != tc.want || calls.Load() != tc.wantCalls {
+			if got := sampler.confirmsContinuity(ctx, start, last); got != tc.want || calls.Load() != tc.wantCalls {
 				t.Fatalf("confirmed=%v with %d WATCH calls, want %v with %d", got, calls.Load(), tc.want, tc.wantCalls)
 			}
 		})

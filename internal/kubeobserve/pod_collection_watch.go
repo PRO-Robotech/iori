@@ -19,6 +19,7 @@ import (
 
 const (
 	maxPodWatchTime      = 7 * time.Second
+	minPodWatchServerTTL = 3 * time.Second
 	maxPodWatchServerTTL = 4 * time.Second
 	maxPodWatchBytes     = 128 << 10
 	maxPodWatchLineBytes = 32 << 10
@@ -32,7 +33,8 @@ var ErrPodCollectionChanged = fmt.Errorf("%w: selected Pod collection changed", 
 // LIST. Call only for a native Pod collection with monotonically increasing
 // decimal revisions. Both inputs must come from this reader's complete LISTs.
 // A watch has a separate seven-second bound and the caller's earlier deadline.
-// The server gets a four-second timeout, shortened when less time remains.
+// The server timeout is three to four seconds so a native cacher can send
+// its pre-timeout bookmark. An insufficient caller budget fails closed.
 func (r *Reader) ProvePodCollectionUnchanged(ctx context.Context, from, through ResourceVersion) error {
 	if r == nil || r.http == nil {
 		return ErrInvalidConfig
@@ -57,7 +59,7 @@ func (r *Reader) ProvePodCollectionUnchanged(ctx context.Context, from, through 
 	}
 	deadline, _ := ctx.Deadline()
 	serverTTL := min(maxPodWatchServerTTL, time.Until(deadline)).Truncate(time.Second)
-	if serverTTL < time.Second {
+	if serverTTL < minPodWatchServerTTL {
 		return unavailable(ctx)
 	}
 	endpoint := r.endpoint

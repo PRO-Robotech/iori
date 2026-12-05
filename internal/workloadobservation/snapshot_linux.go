@@ -128,8 +128,10 @@ func (s *SnapshotSampler) confirmsContinuity(ctx context.Context, first, last sn
 	}
 	// Matching instances alone cannot rule out a Pod entering and leaving the
 	// collection between the two reads. Prove the gap only on a pinned API.
-	return first.resourceVersion == last.resourceVersion ||
-		s.ProvePodCollectionContinuity && s.Kubernetes.ProvePodCollectionUnchanged(ctx, first.resourceVersion, last.resourceVersion) == nil
+	if !s.ProvePodCollectionContinuity {
+		return first.resourceVersion == last.resourceVersion
+	}
+	return s.Kubernetes.ProvePodCollectionUnchanged(ctx, first.resourceVersion, last.resourceVersion) == nil
 }
 
 func (a snapshotRead) sameWorkload(b snapshotRead) bool {

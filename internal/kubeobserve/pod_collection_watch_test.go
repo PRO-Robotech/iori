@@ -116,7 +116,7 @@ func TestProvePodCollectionUnchangedValidatesRevisionsAndContextBeforeWatch(t *t
 	if err := reader.ProvePodCollectionUnchanged(ctx, "100", "200"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled proof error = %v", err)
 	}
-	ctx, cancel = context.WithTimeout(t.Context(), 100*time.Millisecond)
+	ctx, cancel = context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	if err := reader.ProvePodCollectionUnchanged(ctx, "100", "200"); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("proof without time for a server watch = %v", err)
