@@ -54,6 +54,7 @@ type RuntimeIdentity struct {
 	RequestedImage  string
 	ImageRef        string
 	ImageID         string
+	podNetwork      bool
 }
 
 type runtimeReadAPI interface {
@@ -125,6 +126,7 @@ func (r *RuntimeReader) Observe(ctx context.Context, pod Pod, name string) (Runt
 	}
 	result, err := r.client.ContainerStatus(ctx, &cri.ContainerStatusRequest{ContainerId: containerID})
 	status := result.GetStatus()
+	namespaces := sandbox.GetLinux().GetNamespaces().GetOptions()
 	requestedImage := listed.GetImage().GetUserSpecifiedImage()
 	if err != nil || ctx.Err() != nil || !matchesRuntimeStatus(listed, status, name) ||
 		(requestedImage != "" && !visibleASCII(requestedImage, 1024)) ||
@@ -136,6 +138,7 @@ func (r *RuntimeReader) Observe(ctx context.Context, pod Pod, name string) (Runt
 		ContainerID: containerID, SandboxID: sandboxID, Attempt: status.GetMetadata().GetAttempt(),
 		StartedAt: time.Unix(0, status.GetStartedAt()).UTC(), ListedImageRef: listed.GetImageRef(),
 		RequestedImage: requestedImage, ImageRef: status.GetImageRef(), ImageID: status.GetImageId(),
+		podNetwork: namespaces != nil && namespaces.GetNetwork() == cri.NamespaceMode_POD,
 	}, nil
 }
 

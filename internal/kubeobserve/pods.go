@@ -34,6 +34,7 @@ type Pod struct {
 	DeletionTimestamp     *time.Time
 	NodeName              string
 	ServiceAccountName    string
+	HostNetwork           bool
 	Phase                 PodPhase
 	Ready                 ReadyCondition
 	ContainerStatuses     []ContainerStatus
@@ -143,7 +144,7 @@ func (pod *podJSON) decode(raw []byte, requireType bool) error {
 		return ErrInvalidResponse
 	}
 	if err := readObject(spec, map[string]any{
-		"nodeName": &pod.NodeName, "serviceAccountName": &pod.ServiceAccountName,
+		"nodeName": &pod.NodeName, "serviceAccountName": &pod.ServiceAccountName, "hostNetwork": &pod.HostNetwork,
 	}); err != nil {
 		return err
 	}
