@@ -157,10 +157,9 @@ func TestW2Reservations(t *testing.T) {
 		post(applications, body, key).fail(t, http.StatusForbidden, codes.PermissionDenied, "FORBIDDEN_ACTION")
 	})
 	authorities.noProjectRead.Store(true)
-	post(applications, body, key).fail(t, 503, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+	assertPublicOperationUnavailable(t, post(applications, body, key))
 	for _, route := range []struct{ method, suffix string }{{http.MethodGet, ""}, {http.MethodPost, ":cancel"}} {
-		as(fixtureToken)(route.method, "/operations/"+applicationOp.GetId()+route.suffix).
-			fail(t, http.StatusServiceUnavailable, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+		assertPublicOperationUnavailable(t, as(fixtureToken)(route.method, "/operations/"+applicationOp.GetId()+route.suffix))
 	}
 	authorities.noProjectRead.Store(false)
 

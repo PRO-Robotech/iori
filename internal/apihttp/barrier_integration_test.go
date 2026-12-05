@@ -261,7 +261,7 @@ func testSignedBarriers(t *testing.T, admin *pgxpool.Pool, authority *assignment
 	// the activation transaction after its local commit.
 	authority.unavailableWAL.Store(true)
 	close(commitGate.release)
-	checkBarrierFailure(t, <-lost, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+	assertPrivateOperationUnavailable(t, <-lost)
 	var committedID string
 	if err := admin.QueryRow(ctx, `SELECT operation_id FROM iori.assignment_activations
 		WHERE environment_id = $1 AND generation = $2`, fixtureEnvironment, g).Scan(&committedID); err != nil {
@@ -270,11 +270,11 @@ func testSignedBarriers(t *testing.T, admin *pgxpool.Pool, authority *assignment
 	blockedGet := &operation.GetOperationRequest{OperationId: committedID}
 	blockedCancel := &operation.CancelOperationRequest{OperationId: committedID}
 	_, err = ops.Get(barrierActor(ctx, controllerB, ""), blockedGet)
-	checkBarrierFailure(t, err, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+	assertPrivateOperationUnavailable(t, err)
 	_, err = ops.Cancel(barrierActor(ctx, controllerB, ""), blockedCancel)
-	checkBarrierFailure(t, err, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+	assertPrivateOperationUnavailable(t, err)
 	_, err = submit(key, valid)
-	checkBarrierFailure(t, err, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+	assertPrivateOperationUnavailable(t, err)
 	authority.unavailableWAL.Store(false)
 
 	activated, err := submit(key, valid)

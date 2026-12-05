@@ -6,6 +6,7 @@ package apihttp_test
 import (
 	"maps"
 	"net/http"
+	"strconv"
 	"testing"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
@@ -42,7 +43,7 @@ func assertPrivateOperationFailure(t *testing.T, err error, code codes.Code, rea
 	}
 	info, ok := failure.Details()[0].(*errdetails.ErrorInfo)
 	if !ok || info.GetDomain() != "iori.kacho.cloud" || info.GetReason() != reason ||
-		!maps.Equal(info.GetMetadata(), map[string]string{"nextAction": action, "retryable": "false"}) {
+		!maps.Equal(info.GetMetadata(), map[string]string{"nextAction": action, "retryable": strconv.FormatBool(code == codes.Unavailable)}) {
 		t.Fatalf("unexpected private operation details: %v", err)
 	}
 }
@@ -58,14 +59,25 @@ func assertPublicHiddenOperation(t *testing.T, request func(method, path string)
 	}
 }
 
+func assertPrivateOperationUnavailable(t *testing.T, err error) {
+	t.Helper()
+	assertPrivateOperationFailure(t, err, codes.Unavailable, "DEPENDENCY_UNAVAILABLE", "required dependency is unavailable", "retry_same_request")
+}
+
+func assertPublicOperationUnavailable(t *testing.T, response httpResult) {
+	t.Helper()
+	assertPublicOperationFailure(t, response, http.StatusServiceUnavailable, codes.Unavailable,
+		"DEPENDENCY_UNAVAILABLE", "required dependency is unavailable", "retry_same_request")
+}
+
 func assertPublicOperationFailure(t *testing.T, response httpResult, status int, code codes.Code, reason, message, action string) {
 	t.Helper()
 	failure := response.fail(t, status, code, reason)
 	detail := new(errdetails.ErrorInfo)
 	if failure.GetMessage() != message || len(failure.GetDetails()) != 1 ||
 		failure.GetDetails()[0].UnmarshalTo(detail) != nil ||
-		!maps.Equal(detail.GetMetadata(), map[string]string{"nextAction": action, "retryable": "false"}) ||
-		response.header.Get("Cache-Control") != "no-store" {
+		!maps.Equal(detail.GetMetadata(), map[string]string{"nextAction": action, "retryable": strconv.FormatBool(code == codes.Unavailable)}) ||
+		response.header.Get("Cache-Control") != "no-store" || response.header.Get("WWW-Authenticate") != "" {
 		t.Fatalf("unexpected public operation error envelope: %s", response.body)
 	}
 }

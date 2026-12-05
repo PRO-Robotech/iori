@@ -1006,7 +1006,7 @@ func testW3VaultReceiptLifecycle(t *testing.T, request func(context.Context, str
 				wal.unconfirmedKey.Store(&key)
 				defer wal.unconfirmedKey.Store(nil)
 				blocked := checked(mutate())
-				blocked.fail(t, http.StatusServiceUnavailable, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+				assertPublicOperationUnavailable(t, blocked)
 				mutationIDs = append(mutationIDs, blocked.header.Get("X-Request-Id"))
 				var opID, savedItemID string
 				if err := wal.admin.QueryRow(ctx, `SELECT operation_id, item_id FROM iori.vault_intents
@@ -1020,7 +1020,7 @@ func testW3VaultReceiptLifecycle(t *testing.T, request func(context.Context, str
 				grants, documents := owner.effects()
 				opPath := "/operations/" + opID
 				for _, blocked := range []httpResult{ownerOperations(http.MethodGet, opPath), ownerOperations(http.MethodPost, opPath+":cancel"), checked(mutate())} {
-					blocked.fail(t, http.StatusServiceUnavailable, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+					assertPublicOperationUnavailable(t, blocked)
 				}
 				wal.unconfirmedKey.Store(nil)
 				accepted = checked(mutate())
@@ -1122,7 +1122,7 @@ func testW3VaultReceiptLifecycle(t *testing.T, request func(context.Context, str
 			authority.mu.Unlock()
 			opPath := "/operations/" + op.GetId()
 			for _, blocked := range []httpResult{ownerOperations(http.MethodGet, opPath), ownerOperations(http.MethodPost, opPath+":cancel"), checked(mutate())} {
-				blocked.fail(t, http.StatusServiceUnavailable, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+				assertPublicOperationUnavailable(t, blocked)
 			}
 			authority.mu.Lock()
 			authority.unavailableRelation = ""

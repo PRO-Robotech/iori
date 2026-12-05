@@ -444,18 +444,18 @@ func TestW5StatusLifecycle(t *testing.T) {
 		auth.unavailableWAL.Store(true)
 		defer auth.unavailableWAL.Store(false)
 		close(gate.release)
-		checkBarrierFailure(t, <-result, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+		assertPrivateOperationUnavailable(t, <-result)
 		if err := admin.QueryRow(t.Context(), `SELECT operation_id FROM iori.status_observations
 			WHERE environment_id = $1 AND generation = 2 AND revision = 2 AND sequence = 3`, fixtureEnvironment).
 			Scan(&committedID); err != nil {
 			t.Fatalf("status did not commit before its confirmation failed: %v", err)
 		}
 		_, err := ops.Get(barrierActor(ctx, controllerB, ""), &operation.GetOperationRequest{OperationId: committedID})
-		checkBarrierFailure(t, err, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+		assertPrivateOperationUnavailable(t, err)
 		_, err = ops.Cancel(barrierActor(ctx, controllerB, ""), &operation.CancelOperationRequest{OperationId: committedID})
-		checkBarrierFailure(t, err, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+		assertPrivateOperationUnavailable(t, err)
 		_, err = submit(b, controllerB, finalKey, measured)
-		checkBarrierFailure(t, err, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+		assertPrivateOperationUnavailable(t, err)
 	}) {
 		return
 	}

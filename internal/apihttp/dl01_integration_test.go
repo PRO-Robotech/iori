@@ -321,8 +321,8 @@ func TestDL01(t *testing.T) {
 		authorities.unavailableWAL.Store(true)
 		defer authorities.unavailableWAL.Store(false)
 		path := "/operations/" + first.GetId()
-		request(t.Context(), http.MethodGet, path, "", "", fixtureToken).fail(t, 503, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
-		request(t.Context(), http.MethodPost, path+":cancel", "", "", fixtureToken).fail(t, 503, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+		assertPublicOperationUnavailable(t, request(t.Context(), http.MethodGet, path, "", "", fixtureToken))
+		assertPublicOperationUnavailable(t, request(t.Context(), http.MethodPost, path+":cancel", "", "", fixtureToken))
 		post(t, web, absentBase, specKey).fail(t, 503, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
 		assertCounts(t, admin, 1, 1, 1)
 	})
@@ -568,9 +568,9 @@ func TestDL01(t *testing.T) {
 		authorities.unavailableWAL.Store(true)
 		defer authorities.unavailableWAL.Store(false)
 		path := "/operations/" + originalID
-		request(t.Context(), http.MethodGet, path, "", "", fixtureToken).fail(t, 503, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
-		request(t.Context(), http.MethodPost, path+":cancel", "", "", fixtureToken).fail(t, 503, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
-		write(t.Context()).fail(t, 503, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+		assertPublicOperationUnavailable(t, request(t.Context(), http.MethodGet, path, "", "", fixtureToken))
+		assertPublicOperationUnavailable(t, request(t.Context(), http.MethodPost, path+":cancel", "", "", fixtureToken))
+		assertPublicOperationUnavailable(t, write(t.Context()))
 		assertCounts(t, admin, 5, 10, 10)
 		authorities.unavailableWAL.Store(false)
 
