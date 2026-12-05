@@ -80,6 +80,30 @@ func testTrustedFenceOwner(t *testing.T, admin *pgxpool.Pool, first, second *Sto
 	if err != nil || closed.Fence != next || closed.Open || closed.EdgeVersion != oldVersion {
 		t.Fatalf("successor close: %+v, %v", closed, err)
 	}
+	key, _, err := hashedJSON("iori/route-scope/v1", scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := admin.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback(ctx)
+	if _, err := lock.Exec(ctx, `SELECT 1 FROM ONLY iori_route.routes WHERE scope_key = $1 FOR UPDATE`, key); err != nil {
+		t.Fatal(err)
+	}
+	probe, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	oldFuture := old
+	oldFuture.Generation, oldFuture.Revision = next.Generation+1, next.Revision+1
+	for _, attempt := range []Fence{old, oldFuture} {
+		if _, err := previous.Close(probe, attempt); !errors.Is(err, ErrStale) {
+			t.Fatalf("displaced controller waited on the traffic lock for %+v: %v", attempt, err)
+		}
+	}
+	if err := lock.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := first.SwitchPool(ctx, scope, old, oldVersion, "late-pool", []Backend{}); !errors.Is(err, ErrStale) {
 		t.Fatalf("old pool mutation crossed the close: %v", err)
 	}
@@ -156,10 +180,6 @@ func testTrustedFenceOwner(t *testing.T, admin *pgxpool.Pool, first, second *Sto
 	later := next
 	later.Revision++
 	assignment.current = later
-	key, _, err := hashedJSON("iori/route-scope/v1", scope)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var beforeAdvance time.Time
 	if err := admin.QueryRow(ctx, `SELECT pg_catalog.clock_timestamp()`).Scan(&beforeAdvance); err != nil {
 		t.Fatal(err)

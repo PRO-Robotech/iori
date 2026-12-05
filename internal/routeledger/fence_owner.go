@@ -63,6 +63,11 @@ func (o *FenceOwner) Close(ctx context.Context, fence Fence) (FenceState, error)
 	if err := o.validate(fence); err != nil {
 		return FenceState{}, err
 	}
+	// A superseded but still authenticated controller must not hold a
+	// traffic-admission lock while its requested assignment is rejected.
+	if _, err := o.authorize(ctx, fence, true); err != nil {
+		return FenceState{}, err
+	}
 	return o.ledger.closeFence(ctx, o.config.Scope, fence, func() error {
 		_, err := o.authorize(ctx, fence, true)
 		return err

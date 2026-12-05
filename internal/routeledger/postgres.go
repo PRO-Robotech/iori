@@ -314,6 +314,14 @@ func (s *Store) closeFence(ctx context.Context, scope Scope, fence Fence, author
 		if err != nil && !creating {
 			return FenceState{}, err
 		}
+		if !creating && state.Fence != fence {
+			current := state.Fence
+			if fence.Generation < current.Generation || fence.Revision < current.Revision ||
+				(fence.Generation == current.Generation && (fence.Revision == current.Revision ||
+					fence.TargetsDigest != current.TargetsDigest || fence.ControllerID != current.ControllerID)) {
+				return FenceState{}, ErrStale
+			}
+		}
 		if authorize != nil {
 			if err := authorize(); err != nil {
 				return FenceState{}, err
@@ -338,12 +346,6 @@ func (s *Store) closeFence(ctx context.Context, scope Scope, fence Fence, author
 				_, err = tx.Exec(ctx, checkpoint, key.id)
 			}
 			return state.FenceState, err
-		}
-		current := state.Fence
-		if fence.Generation < current.Generation || fence.Revision < current.Revision ||
-			(fence.Generation == current.Generation && (fence.Revision == current.Revision ||
-				fence.TargetsDigest != current.TargetsDigest || fence.ControllerID != current.ControllerID)) {
-			return FenceState{}, ErrStale
 		}
 		const advance = `UPDATE ONLY iori_route.routes SET generation = $2, revision = $3,
 			targets_digest = $4, controller_id = $5, opened = false, barrier_digest = NULL
