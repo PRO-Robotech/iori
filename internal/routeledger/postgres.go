@@ -80,7 +80,7 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 				OR pg_catalog.has_schema_privilege(role.oid, schema.oid, 'CREATE')
 				OR EXISTS (
 					SELECT FROM pg_catalog.pg_class AS relation
-					WHERE relation.relnamespace = schema.oid AND relation.relname IN ('routes', 'commands', 'requests')
+					WHERE relation.relnamespace = schema.oid AND relation.relname IN ('routes', 'commands', 'requests', 'retired_snapshots')
 					AND (role.oid = relation.relowner
 						OR pg_catalog.has_table_privilege(role.oid, relation.oid, 'UPDATE, DELETE, TRUNCATE, TRIGGER')
 						OR EXISTS (
@@ -93,7 +93,7 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 				))
 		)
 		AND (
-			SELECT count(*) = 3 AND bool_and(relation.relkind = 'r' AND relation.relpersistence = 'p'
+			SELECT count(*) = 4 AND bool_and(relation.relkind = 'r' AND relation.relpersistence = 'p'
 				AND NOT relation.relrowsecurity AND NOT pg_catalog.pg_has_role(session_user, relation.relowner, 'MEMBER')
 				AND pg_catalog.has_table_privilege(session_user, relation.oid, 'SELECT')
 				AND pg_catalog.has_table_privilege(session_user, relation.oid, 'INSERT')
@@ -101,7 +101,7 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 					SELECT FROM pg_catalog.pg_trigger AS guard JOIN pg_catalog.pg_proc AS code ON code.oid = guard.tgfoid
 					WHERE guard.tgrelid = relation.oid AND guard.tgname = 'require_durable_write' AND guard.tgenabled = 'A'
 					AND guard.tgfoid = 'iori_route.require_durable_write()'::regprocedure
-					AND guard.tgtype = CASE WHEN relation.relname = 'commands' THEN 7 ELSE 23 END
+					AND guard.tgtype = CASE WHEN relation.relname IN ('commands', 'retired_snapshots') THEN 7 ELSE 23 END
 					AND guard.tgqual IS NULL AND NOT code.prosecdef AND NOT pg_catalog.pg_has_role(session_user, code.proowner, 'MEMBER')
 					AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(code.prosrc, 'UTF8')), 'hex') = $1
 				)
@@ -123,12 +123,23 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 					AND pg_catalog.pg_get_constraintdef(pk.oid) = CASE relation.relname
 						WHEN 'routes' THEN 'PRIMARY KEY (scope_key)'
 						WHEN 'requests' THEN 'PRIMARY KEY (scope_key, request_id)'
-						WHEN 'commands' THEN 'PRIMARY KEY (scope_key, command_id)' END
+						WHEN 'commands' THEN 'PRIMARY KEY (scope_key, command_id)'
+						WHEN 'retired_snapshots' THEN 'PRIMARY KEY (scope_key, snapshot_id)' END
 				)
 				AND (relation.relname <> 'routes' OR EXISTS (
 					SELECT FROM pg_catalog.pg_constraint AS uniqueness
 					WHERE uniqueness.conrelid = relation.oid AND uniqueness.contype = 'u' AND NOT uniqueness.condeferrable
 					AND pg_catalog.pg_get_constraintdef(uniqueness.oid) = 'UNIQUE (target_key)'
+				))
+				AND (relation.relname <> 'routes' OR (
+					SELECT count(*) = 2 FROM pg_catalog.pg_attribute AS col
+					WHERE col.attrelid = relation.oid AND col.attname IN ('removed_at_revision', 'withdrawn_fence_revision')
+					AND col.attnum > 0 AND NOT col.attisdropped AND NOT col.attnotnull AND col.atttypid = 'bigint'::regtype
+				))
+				AND (relation.relname <> 'retired_snapshots' OR EXISTS (
+					SELECT FROM pg_catalog.pg_attribute AS col
+					WHERE col.attrelid = relation.oid AND col.attname = 'snapshot'
+					AND col.attnum > 0 AND NOT col.attisdropped AND col.attnotnull AND col.atttypid = 'jsonb'::regtype
 				))
 				AND NOT EXISTS (
 					SELECT FROM pg_catalog.pg_attribute AS col
@@ -139,7 +150,7 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 				)
 			)
 			FROM pg_catalog.pg_class AS relation
-			WHERE relation.relnamespace = schema.oid AND relation.relname IN ('routes', 'commands', 'requests')
+			WHERE relation.relnamespace = schema.oid AND relation.relname IN ('routes', 'commands', 'requests', 'retired_snapshots')
 		)
 		AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
 		AND pg_catalog.current_setting('server_encoding') = 'UTF8'
@@ -190,16 +201,20 @@ func transact[T any](ctx context.Context, s *Store, scope Scope, apply func(pgx.
 
 type routeState struct {
 	FenceState
-	barrierDigest *string
-	pool          []Backend
+	barrierDigest          *string
+	pool                   []Backend
+	removedAtRevision      *int64
+	withdrawnFenceRevision *int64
 }
 
 func lockRoute(ctx context.Context, tx pgx.Tx, key routeKey) (routeState, error) {
-	const sql = `SELECT generation, revision, targets_digest, controller_id, opened, barrier_digest, edge_version, pool
+	const sql = `SELECT generation, revision, targets_digest, controller_id, opened, barrier_digest, edge_version, pool,
+		removed_at_revision, withdrawn_fence_revision
 		FROM ONLY iori_route.routes WHERE scope_key = $1 AND scope = $2::jsonb FOR UPDATE`
 	var state routeState
 	err := tx.QueryRow(ctx, sql, key.id, key.scope).Scan(&state.Fence.Generation, &state.Fence.Revision,
-		&state.Fence.TargetsDigest, &state.Fence.ControllerID, &state.Open, &state.barrierDigest, &state.EdgeVersion, &state.pool)
+		&state.Fence.TargetsDigest, &state.Fence.ControllerID, &state.Open, &state.barrierDigest, &state.EdgeVersion, &state.pool,
+		&state.removedAtRevision, &state.withdrawnFenceRevision)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return routeState{}, ErrUnavailable
 	}
@@ -208,7 +223,12 @@ func lockRoute(ctx context.Context, tx pgx.Tx, key routeKey) (routeState, error)
 	}
 	canonical, ok := canonicalPool(state.pool)
 	if !ok || !slices.Equal(canonical, state.pool) || !state.Fence.valid() || state.EdgeVersion < 1 ||
-		state.Open != (state.barrierDigest != nil) || (state.barrierDigest != nil && !digestPattern.MatchString(*state.barrierDigest)) {
+		state.Open != (state.barrierDigest != nil) || (state.barrierDigest != nil && !digestPattern.MatchString(*state.barrierDigest)) ||
+		(state.removedAtRevision == nil) != (state.withdrawnFenceRevision == nil) {
+		return routeState{}, ErrUnavailable
+	}
+	if state.removedAtRevision != nil && (len(state.pool) != 0 || *state.removedAtRevision < 2 ||
+		*state.withdrawnFenceRevision < *state.removedAtRevision || *state.withdrawnFenceRevision > state.Fence.Revision) {
 		return routeState{}, ErrUnavailable
 	}
 	return state, nil

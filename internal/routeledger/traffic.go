@@ -14,59 +14,11 @@ import (
 )
 
 // SwitchPool commits an exact command against the open fence. Requests already
-// admitted to a removed destination remain part of the measured pool.
+// admitted to a removed destination remain part of the measured pool. A
+// withdrawn route requires Restore before accepting new pool changes.
 func (s *Store) SwitchPool(ctx context.Context, scope Scope, fence Fence, expectedVersion int64, commandID string, backends []Backend) (int64, error) {
-	pool, valid := canonicalPool(backends)
-	if !valid || !fence.valid() || fence.Revision == 0 || expectedVersion < 1 || !idPattern.MatchString(commandID) {
-		return 0, ErrInvalid
-	}
-	intent, _, err := hashedJSON("iori/route-pool-command/v1", struct {
-		Fence           Fence
-		ExpectedVersion int64
-		Pool            []Backend
-	}{fence, expectedVersion, pool})
-	if err != nil {
-		return 0, ErrInvalid
-	}
-	return transact(ctx, s, scope, func(tx pgx.Tx, key routeKey) (int64, error) {
-		state, err := lockRoute(ctx, tx, key)
-		if err != nil {
-			return 0, err
-		}
-		if state.Fence != fence || !state.Open {
-			return 0, ErrStale
-		}
-		const lookup = `SELECT intent_digest, edge_version FROM ONLY iori_route.commands WHERE scope_key = $1 AND command_id = $2`
-		var previous string
-		var version int64
-		err = tx.QueryRow(ctx, lookup, key.id, commandID).Scan(&previous, &version)
-		if err == nil {
-			if previous != intent {
-				return 0, ErrConflict
-			}
-			return version, nil
-		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return 0, err
-		}
-		if state.EdgeVersion != expectedVersion {
-			return 0, ErrStale
-		}
-		destinations, err := readDestinations(ctx, tx, key, pool)
-		if err != nil {
-			return 0, err
-		}
-		if len(destinations) > maxDestinations {
-			return 0, ErrDrainRequired
-		}
-		const change = `UPDATE ONLY iori_route.routes SET pool = $2, edge_version = edge_version + 1
-			WHERE scope_key = $1 RETURNING edge_version`
-		if err := tx.QueryRow(ctx, change, key.id, pool).Scan(&version); err != nil {
-			return 0, err
-		}
-		const record = `INSERT INTO iori_route.commands (scope_key, command_id, intent_digest, edge_version) VALUES ($1, $2, $3, $4)`
-		_, err = tx.Exec(ctx, record, key.id, commandID, intent, version)
-		return version, err
+	return s.changePool(ctx, scope, commandID, switchPool, poolChange{
+		Fence: fence, ExpectedVersion: expectedVersion, Pool: backends,
 	})
 }
 

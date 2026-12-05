@@ -44,6 +44,16 @@ CREATE TABLE IF NOT EXISTS iori_route.routes (
     CONSTRAINT routes_bootstrap_pool CHECK (revision > 0 OR pool = '[]'::jsonb)
 );
 
+ALTER TABLE iori_route.routes
+    ADD COLUMN IF NOT EXISTS removed_at_revision bigint,
+    ADD COLUMN IF NOT EXISTS withdrawn_fence_revision bigint
+        CONSTRAINT routes_withdrawal_evidence CHECK (
+            (removed_at_revision IS NULL AND withdrawn_fence_revision IS NULL)
+            OR (removed_at_revision IS NOT NULL AND withdrawn_fence_revision IS NOT NULL
+                AND removed_at_revision >= 2 AND removed_at_revision <= withdrawn_fence_revision
+                AND withdrawn_fence_revision <= revision AND pool = '[]'::jsonb)
+        );
+
 CREATE TABLE IF NOT EXISTS iori_route.commands (
     scope_key text COLLATE "C" NOT NULL REFERENCES iori_route.routes (scope_key),
     command_id text COLLATE "C" NOT NULL CHECK (command_id ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'),
@@ -70,6 +80,13 @@ CREATE TABLE IF NOT EXISTS iori_route.requests (
 
 ALTER TABLE iori_route.requests ADD COLUMN IF NOT EXISTS http_outcome jsonb
     CHECK (http_outcome IS NULL OR (completed AND jsonb_typeof(http_outcome) = 'object'));
+
+CREATE TABLE IF NOT EXISTS iori_route.retired_snapshots (
+    scope_key text COLLATE "C" NOT NULL REFERENCES iori_route.routes (scope_key),
+    snapshot_id text COLLATE "C" NOT NULL CHECK (snapshot_id ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'),
+    snapshot jsonb NOT NULL CHECK (jsonb_typeof(snapshot) = 'object'),
+    PRIMARY KEY (scope_key, snapshot_id)
+);
 
 CREATE INDEX IF NOT EXISTS requests_pending_backend ON iori_route.requests (scope_key, backend)
     WHERE NOT completed;
@@ -112,21 +129,27 @@ CREATE OR REPLACE TRIGGER require_durable_write BEFORE INSERT ON iori_route.comm
     FOR EACH ROW EXECUTE FUNCTION iori_route.require_durable_write();
 CREATE OR REPLACE TRIGGER require_durable_write BEFORE INSERT OR UPDATE ON iori_route.requests
     FOR EACH ROW EXECUTE FUNCTION iori_route.require_durable_write();
+CREATE OR REPLACE TRIGGER require_durable_write BEFORE INSERT ON iori_route.retired_snapshots
+    FOR EACH ROW EXECUTE FUNCTION iori_route.require_durable_write();
 CREATE OR REPLACE TRIGGER guard_request_completion BEFORE INSERT OR UPDATE ON iori_route.requests
     FOR EACH ROW EXECUTE FUNCTION iori_route.guard_request_completion();
 
 ALTER TABLE iori_route.routes ENABLE ALWAYS TRIGGER require_durable_write;
 ALTER TABLE iori_route.commands ENABLE ALWAYS TRIGGER require_durable_write;
 ALTER TABLE iori_route.requests ENABLE ALWAYS TRIGGER require_durable_write;
+ALTER TABLE iori_route.retired_snapshots ENABLE ALWAYS TRIGGER require_durable_write;
 ALTER TABLE iori_route.requests ENABLE ALWAYS TRIGGER guard_request_completion;
 
 REVOKE ALL ON SCHEMA iori_route FROM PUBLIC, iori_route_runtime;
-REVOKE ALL ON iori_route.routes, iori_route.commands, iori_route.requests FROM PUBLIC, iori_route_runtime;
+REVOKE ALL ON iori_route.routes, iori_route.commands, iori_route.requests, iori_route.retired_snapshots
+    FROM PUBLIC, iori_route_runtime;
 REVOKE ALL ON FUNCTION iori_route.require_durable_write(), iori_route.guard_request_completion()
     FROM PUBLIC, iori_route_runtime;
 GRANT USAGE ON SCHEMA iori_route TO iori_route_runtime;
-GRANT SELECT, INSERT ON iori_route.routes, iori_route.commands, iori_route.requests TO iori_route_runtime;
-GRANT UPDATE (generation, revision, targets_digest, controller_id, opened, barrier_digest, edge_version, pool)
+GRANT SELECT, INSERT ON iori_route.routes, iori_route.commands, iori_route.requests, iori_route.retired_snapshots
+    TO iori_route_runtime;
+GRANT UPDATE (generation, revision, targets_digest, controller_id, opened, barrier_digest, edge_version, pool,
+    removed_at_revision, withdrawn_fence_revision)
     ON iori_route.routes TO iori_route_runtime;
 GRANT UPDATE (completed, http_outcome) ON iori_route.requests TO iori_route_runtime;
 

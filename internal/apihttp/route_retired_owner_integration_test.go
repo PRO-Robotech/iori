@@ -1,0 +1,376 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apihttp_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"net/http"
+	"os"
+	"testing"
+	"time"
+
+	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/jackc/pgx/v5"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/placementseal"
+	"github.com/PRO-Robotech/iori/internal/routeledger"
+	"github.com/PRO-Robotech/iori/internal/service"
+	"github.com/PRO-Robotech/iori/internal/spec"
+	"github.com/PRO-Robotech/iori/internal/store"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
+	socket := os.Getenv("IORI_DL01_SOCKET")
+	if socket == "" {
+		t.Skip("requires the isolated PostgreSQL fixture (IORI_DL01_SOCKET)")
+	}
+	ctx := t.Context()
+	const database, ledgerDB = "iori_d6_native_retirement", "iori_d6_native_route_ledger"
+	const apiRole, plannerRole, ledgerRole = "iori_d6_native_api", "iori_d6_native_planner", "iori_d6_native_route"
+	cluster := testPool(t, socket, "iori_dl01_admin")
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := cluster.Exec(cleanup, "DROP ROLE IF EXISTS "+apiRole+", "+plannerRole+", "+ledgerRole); err != nil {
+			t.Errorf("drop retirement fixture roles: %v", err)
+		}
+	})
+	admin := newTestDatabase(t, socket, database)
+	mustExec(t, cluster, "CREATE DATABASE "+ledgerDB)
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := cluster.Exec(cleanup, "DROP DATABASE "+ledgerDB); err != nil {
+			t.Errorf("drop route ledger fixture database: %v", err)
+		}
+	})
+	ledgerAdmin := testPoolInDB(t, socket, "iori_dl01_admin", ledgerDB)
+	mustExec(t, cluster, `DO $$ BEGIN
+		PERFORM pg_advisory_xact_lock(20261205160000);
+		IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'iori_placement_runtime') THEN
+			CREATE ROLE iori_placement_runtime NOLOGIN;
+		END IF;
+		PERFORM pg_advisory_xact_lock(20261205170000);
+		IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'iori_route_runtime') THEN
+			CREATE ROLE iori_route_runtime NOLOGIN;
+		END IF;
+	END $$`)
+	mustExec(t, cluster, "CREATE ROLE "+apiRole+" LOGIN IN ROLE iori_runtime")
+	mustExec(t, cluster, "CREATE ROLE "+plannerRole+" LOGIN IN ROLE iori_placement_runtime")
+	mustExec(t, cluster, "CREATE ROLE "+ledgerRole+" LOGIN IN ROLE iori_route_runtime")
+	placementSQL, err := os.ReadFile("../../deploy/postgresql/20261205160000_placement_bindings.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledgerSQL, err := os.ReadFile("../../deploy/postgresql/20261205170000_route_ledger.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, admin, string(placementSQL), pgx.QueryExecModeSimpleProtocol)
+	mustExec(t, ledgerAdmin, string(ledgerSQL), pgx.QueryExecModeSimpleProtocol)
+	mustExec(t, admin, "GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_placement_runtime")
+	mustExec(t, ledgerAdmin, "GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_route_runtime")
+	mustExec(t, admin, `INSERT INTO iori.applications (account_id, project_id, application_id, name, confirmed)
+		VALUES ($1,$2,$3,'native-retirement',true)`, fixtureAccount, fixtureProject, fixtureApplication)
+	mustExec(t, admin, `INSERT INTO iori.environments (account_id, project_id, application_id, environment_id, name, confirmed)
+		VALUES ($1,$2,$3,$4,'staging',true)`, fixtureAccount, fixtureProject, fixtureApplication, fixtureEnvironment)
+
+	auth := &assignmentAuthorities{testAuthorities: new(testAuthorities)}
+	ledger, err := routeledger.Open(ctx, testPoolInDB(t, socket, ledgerRole, ledgerDB).Config(), auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ledger.Close)
+	seals, err := placementseal.Open(ctx, testPoolInDB(t, socket, plannerRole, database).Config(), auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(seals.Close)
+	const reader = "spiffe://fixture.iori/services/iori-retired-route"
+	const placementPeer = "spiffe://fixture.iori/owners/placement"
+	const routePeer = "spiffe://fixture.iori/owners/retired-route"
+	const routeVersion = "v1"
+	routeA := store.FenceTarget{Kind: "routes", TargetID: fixtureRouteA}
+	routeB := store.FenceTarget{Kind: "routes", TargetID: fixtureRouteB}
+	workload := store.FenceTarget{Kind: "workloads", TargetID: "fixture-owner-a"}
+	targets, digest, ok := store.CanonicalFenceTargets([]store.FenceTarget{routeA, routeB, workload})
+	if !ok {
+		t.Fatal("invalid native placement fixture")
+	}
+	address := store.Address{AccountID: fixtureAccount, ProjectID: fixtureProject, ApplicationID: fixtureApplication, EnvironmentID: fixtureEnvironment}
+	scope := routeledger.Scope{InstallationID: fenceAudience, TargetID: routeA.TargetID, Address: address,
+		RouteID: fixtureRouteA, RouteVersion: routeVersion}
+	profile := effectreadback.FixedPlacementProfile{
+		Address: effectreadback.FixedPlacementAddress(address),
+		Readers: []string{reader}, Controllers: []string{controllerA}, Targets: targets, WorkloadTargetID: workload.TargetID,
+		Routes: []effectreadback.FixedPlacementRoute{
+			{RouteID: fixtureRouteA, RouteVersion: routeVersion, TargetID: routeA.TargetID},
+			{RouteID: fixtureRouteB, RouteVersion: routeVersion, TargetID: routeB.TargetID},
+		},
+		RetiredRoutes: []effectreadback.FixedPlacementRetiredRoute{
+			{RouteID: fixtureRouteA, RouteVersion: routeVersion, RemovedAtRevision: "2", Generation: "1", SpecRevision: "2"},
+			{RouteID: fixtureRouteA, RouteVersion: routeVersion, RemovedAtRevision: "2", Generation: "1", SpecRevision: "3"},
+		},
+	}
+	placementOwner, err := effectreadback.NewPlacementOwner(ctx, fenceAudience, time.Second,
+		[]effectreadback.FixedPlacementProfile{profile}, seals)
+	if err != nil {
+		t.Fatal(err)
+	}
+	placement, roots, cert := serveD6MTLSOwner(t, placementPeer, reader, placementOwner.ServeHTTP)
+	connection := ownerhttp.Config{Origin: placement.URL, PeerURI: placementPeer, RootCAs: roots,
+		ClientCertificate: cert, Timeout: 2 * time.Second}
+	auth.planner, err = effectreadback.NewAssignmentPlanner(fenceAudience, connection, targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver, err := effectreadback.NewPlacement(fenceAudience, connection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routeOwner, err := effectreadback.NewRetiredRouteOwner(effectreadback.RetiredRouteOwnerConfig{
+		Scope: scope, ReaderURI: reader, Timeout: time.Second,
+	}, ledger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routeServer, routeRoots, routeCert := serveD6MTLSOwner(t, routePeer, reader, routeOwner.ServeHTTP)
+	evidence, err := effectreadback.New(effectreadback.Config{
+		InstallationID: fenceAudience,
+		Owners: []effectreadback.OwnerConfig{{
+			ID: "native-route", Origin: routeServer.URL, PeerURI: routePeer, RootCAs: routeRoots, ClientCertificate: routeCert,
+		}},
+		Targets: []effectreadback.TargetBinding{{Target: routeA, OwnerID: "native-route"}},
+	}, resolver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, err := store.New(testPoolInDB(t, socket, apiRole, database), auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fences := newBarrierFixture(t)
+	svc := assignmentService(t, repo, auth, fences, service.SpecRules{CurrentVersion: spec.Version2, Normalize: spec.NormalizeV1})
+	svc, err = svc.WithRouteReferences(new(routeAuthorityFixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err = svc.WithStatusReports(repo, evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	public := serveAssignmentHTTPS(t, svc, auth)
+	private, _ := serveAssignmentControllers(t, svc, auth)
+	controller := ioriv1.NewInternalControllerServiceClient(private)
+	request := func(method, path, body, key string) httpResult {
+		return callHTTP(ctx, public.Client(), public.URL, method, path, body, key, fixtureToken)
+	}
+	save := func(route string, port int, revision int64) {
+		t.Helper()
+		env := new(ioriv1.EnvironmentView)
+		request(http.MethodGet, environmentPath, "", "").decode(t, env)
+		body := replaceBody(routeWebSpec(port, route, routeVersion), env.GetWritePrecondition())
+		op := new(operation.Operation)
+		request(http.MethodPost, environmentPath+":replaceSpec", body, fmt.Sprintf("native-route-spec-%d", revision)).decode(t, op)
+		assertReceipt(t, op, "saved", revision)
+	}
+	getTarget := func(revision int64) *ioriv1.ControllerTarget {
+		t.Helper()
+		target, err := controller.GetTarget(barrierActor(ctx, controllerA, ""), &ioriv1.GetTargetRequest{EnvironmentId: fixtureEnvironment})
+		if err != nil || target.GetPlanState() != "usable" || target.GetTarget().GetGeneration() != 1 ||
+			target.GetTarget().GetRevision() != revision || target.GetProtectedTargetsDigest() != digest {
+			t.Fatalf("target at revision %d = %v (%v)", revision, target, err)
+		}
+		return target
+	}
+	openLedger := func(binding routeledger.Scope, target *ioriv1.ControllerTarget, revision int64) routeledger.FenceState {
+		t.Helper()
+		fence := routeledger.Fence{Generation: 1, Revision: revision, TargetsDigest: digest, ControllerID: controllerA}
+		if _, err := ledger.CloseFence(ctx, binding, fence); err != nil {
+			t.Fatal(err)
+		}
+		permit := signedRetiredRouteFixturePermit(t, fences, target, binding, fence, targets)
+		state, err := ledger.OpenFence(ctx, binding, fence, permit)
+		if err != nil || !state.Open {
+			t.Fatalf("open owner fence: %+v (%v)", state, err)
+		}
+		return state
+	}
+	capture := func(binding routeledger.Scope, revision int64, snapshotID string, after time.Time) routeledger.RetiredSnapshot {
+		t.Helper()
+		if !after.IsZero() {
+			mustExec(t, ledgerAdmin, "SELECT pg_catalog.pg_sleep_until($1)", after.Truncate(time.Millisecond).Add(time.Millisecond))
+		}
+		query := routeledger.RetiredQuery{Scope: binding, Generation: 1, Revision: revision, RemovedAtRevision: 2, TargetsDigest: digest}
+		snapshot, err := ledger.CaptureRetired(ctx, query, snapshotID, controllerA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return snapshot
+	}
+	submit := func(key string, snapshot routeledger.RetiredSnapshot, revision, sequence int64, count int32) (*operation.Operation, error) {
+		return controller.ReportStatus(barrierActor(ctx, controllerA, key),
+			&ioriv1.ReportStatusRequest{EnvironmentId: fixtureEnvironment, Report: &ioriv1.StatusReport{
+				AssignmentGeneration: 1, SpecRevision: revision, Sequence: sequence,
+				ObservedAt: timestamppb.New(snapshot.MeasuredAt.Truncate(time.Millisecond)),
+				Components: []*ioriv1.ComponentObservation{{ComponentId: "catalog", Kind: "web", State: "pending"}},
+				RouteRetirements: []*ioriv1.RouteRetirementObservation{{
+					Ref: &ioriv1.ExternalRef{Id: fixtureRouteA, Version: routeVersion}, RemovedAtRevision: 2,
+					DestinationSnapshotId: snapshot.SnapshotID, InstalledFenceRevision: proto.Int64(revision),
+					ActiveDestinationsForEnvironment: proto.Int32(count), UnattributedDestinationCount: proto.Int32(count),
+				}},
+			}})
+	}
+	requireReport := func(key string, snapshot routeledger.RetiredSnapshot, revision, sequence int64, count int32, result string) {
+		t.Helper()
+		op, err := submit(key, snapshot, revision, sequence, count)
+		receipt := new(ioriv1.StatusReceipt)
+		if err != nil || !op.GetDone() || op.GetResponse().UnmarshalTo(receipt) != nil || receipt.GetResult() != result ||
+			receipt.GetSpecRevision() != revision || receipt.GetSequence() != sequence {
+			t.Fatalf("ReportStatus(%s) = %v (%v), want %s", key, op, err, result)
+		}
+	}
+	requireSettlement := func(revision, generation, sequence int64) {
+		t.Helper()
+		var got [3]int64
+		err := admin.QueryRow(ctx, `SELECT COALESCE(settled_at_revision,0), COALESCE(settled_generation,0),
+			COALESCE(settled_sequence,0) FROM iori.route_retirements
+			WHERE environment_id = $1 AND route_id = $2 AND route_version = $3 AND removed_at_revision = 2`,
+			fixtureEnvironment, fixtureRouteA, routeVersion).Scan(&got[0], &got[1], &got[2])
+		if err != nil || got != [3]int64{revision, generation, sequence} {
+			t.Fatalf("persisted retirement = %v (%v), want [%d %d %d]", got, err, revision, generation, sequence)
+		}
+	}
+
+	save(fixtureRouteA, 8080, 1)
+	request(http.MethodPost, assignPath, fmt.Sprintf(`{"controllerSubjectId":%q,"expectedGeneration":"0"}`, controllerA),
+		"native-route-assignment").decode(t, new(operation.Operation))
+	first := getTarget(1)
+	op, err := controller.ReportAssignmentBarrier(barrierActor(ctx, controllerA, "native-route-barrier"),
+		fences.report(t, first, 1, time.Minute))
+	checkBarrierReceipt(t, op, err, 1)
+	state := openLedger(scope, first, 1)
+	backend := routeledger.Backend{ClusterID: "cluster-a", NamespaceUID: "namespace-a", PodUID: "pod-a"}
+	if _, err := ledger.SwitchPool(ctx, scope, state.Fence, state.EdgeVersion, "native-route-pool", []routeledger.Backend{backend}); err != nil {
+		t.Fatal(err)
+	}
+	held, err := ledger.Admit(ctx, scope, "native-route-pending")
+	if err != nil || held.Backend != backend {
+		t.Fatalf("admit old route traffic: %+v (%v)", held, err)
+	}
+
+	save(fixtureRouteB, 8080, 2)
+	second := getTarget(2)
+	if items := second.GetRouteRetirements(); len(items) != 1 || items[0].GetRef().GetId() != fixtureRouteA ||
+		items[0].GetRef().GetVersion() != routeVersion || items[0].GetRemovedAtRevision() != 2 {
+		t.Fatalf("expected the exact A/v1 removal after ReplaceSpec: %v", items)
+	}
+	state = openLedger(scope, second, 2)
+	if _, err := ledger.Withdraw(ctx, scope, state.Fence, 2, state.EdgeVersion, "native-route-withdraw"); err != nil {
+		t.Fatal(err)
+	}
+	pending := capture(scope, 2, "native-retired-in-flight", time.Time{})
+	if len(pending.Destinations) != 1 || pending.Destinations[0] != (routeledger.Destination{Backend: backend, InFlight: 1}) {
+		t.Fatalf("withdrawal snapshot lost the live request: %+v", pending)
+	}
+	requireReport("native-status-in-flight", pending, 2, 1, 1, "accepted")
+	requireSettlement(0, 0, 0)
+
+	if err := ledger.Finish(ctx, scope, held); err != nil {
+		t.Fatal(err)
+	}
+	historical := capture(scope, 2, "native-retired-historical", pending.MeasuredAt)
+	if len(historical.Destinations) != 0 {
+		t.Fatalf("finished request stayed in the retirement snapshot: %+v", historical)
+	}
+	save(fixtureRouteB, 8081, 3)
+	current := getTarget(3)
+	openLedger(scope, current, 3)
+	requireReport("native-status-historical-zero", historical, 2, 2, 0, "accepted_history")
+	requireSettlement(0, 0, 0)
+
+	foreignScope := scope
+	foreignScope.Address.EnvironmentID = secondEnvironment
+	foreignTarget := proto.CloneOf(current)
+	foreignTarget.Target.Address.EnvironmentId = secondEnvironment
+	foreignState := openLedger(foreignScope, foreignTarget, 3)
+	if _, err := ledger.Withdraw(ctx, foreignScope, foreignState.Fence, 2, foreignState.EdgeVersion, "native-foreign-withdraw"); err != nil {
+		t.Fatal(err)
+	}
+	foreign := capture(foreignScope, 3, "native-retired-foreign", historical.MeasuredAt)
+	for _, rejected := range []routeledger.RetiredSnapshot{historical, foreign} {
+		denied, err := submit("native-status-reject-"+rejected.SnapshotID, rejected, 3, 3, 0)
+		checkBarrierFailure(t, err, codes.InvalidArgument, "EVIDENCE_INVALID")
+		if denied != nil {
+			t.Fatalf("rejected snapshot returned an operation: %v", denied)
+		}
+		requireSettlement(0, 0, 0)
+	}
+
+	final := capture(scope, 3, "native-retired-current", foreign.MeasuredAt)
+	requireReport("native-status-current-zero", final, 3, 3, 0, "accepted")
+	requireSettlement(3, 1, 3)
+	if remaining := getTarget(3).GetRouteRetirements(); len(remaining) != 0 {
+		t.Fatalf("settled retirement remains in GetTarget: %v", remaining)
+	}
+	var observations, snapshots int
+	err = admin.QueryRow(ctx, `SELECT count(*) FROM iori.status_route_observations
+		WHERE environment_id = $1 AND route_id = $2 AND (
+		    (sequence = 1 AND active_destination_count = 1 AND unattributed_destination_count = 1 AND applicable)
+		    OR (sequence = 2 AND active_destination_count = 0 AND NOT applicable)
+		    OR (sequence = 3 AND active_destination_count = 0 AND installed_fence_revision = 3 AND applicable)
+		)`, fixtureEnvironment, fixtureRouteA).Scan(&observations)
+	if err != nil || observations != 3 {
+		t.Fatalf("persisted route observations = %d (%v), want three exact reports", observations, err)
+	}
+	err = ledgerAdmin.QueryRow(ctx, "SELECT count(*) FROM iori_route.retired_snapshots").Scan(&snapshots)
+	if err != nil || snapshots != 4 {
+		t.Fatalf("durable route owner snapshots = %d (%v), want four", snapshots, err)
+	}
+}
+
+func signedRetiredRouteFixturePermit(
+	t *testing.T, fixture barrierFixture, target *ioriv1.ControllerTarget,
+	scope routeledger.Scope, fence routeledger.Fence, targets []store.FenceTarget,
+) routeledger.OpeningPermit {
+	t.Helper()
+	request := fixture.report(t, target, fence.Revision, time.Minute)
+	barrier := request.GetBarrier()
+	proofs := make([]fenceproof.Proof, len(barrier.GetProofs()))
+	for i, proof := range barrier.GetProofs() {
+		proofs[i] = fenceproof.Proof{
+			Target:    store.FenceTarget{Kind: proof.GetTarget().GetKind(), TargetID: proof.GetTarget().GetTargetId()},
+			Mechanism: proof.GetMechanism(), EvidenceRef: proof.GetEvidenceRef(), Attestation: proof.GetAttestation(),
+		}
+	}
+	observed := barrier.GetObservedAt().AsTime()
+	verified, err := fixture.verifier.VerifyBarrier(time.Now(), fenceproof.Barrier{
+		Address: fenceproof.Address(scope.Address), Generation: fence.Generation, Revision: fence.Revision,
+		TargetsDigest: fence.TargetsDigest, RequestedAt: observed, ObservedAt: observed, Targets: targets,
+	}, proofs)
+	if err != nil || len(verified) == 0 {
+		t.Fatalf("verify fixture barrier for the local ledger: %v", err)
+	}
+	expires := verified[0].ExpiresAt
+	for _, proof := range verified[1:] {
+		if proof.ExpiresAt.Before(expires) {
+			expires = proof.ExpiresAt
+		}
+	}
+	body, err := proto.MarshalOptions{Deterministic: true}.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return routeledger.OpeningPermit{Scope: scope, Fence: fence, ExpiresAt: expires,
+		BarrierDigest: fmt.Sprintf("sha256:%x", sha256.Sum256(body))}
+}
