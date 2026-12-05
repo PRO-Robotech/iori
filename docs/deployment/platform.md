@@ -412,7 +412,9 @@ kubectl apply -f workload-readback-k8s.json
 kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-readback --timeout=2m
 ```
 
-Привяжите `workloads/targetId` в каталоге Iori к Service `iori-workload-readback` на `8443`. В `platform` укажите точный URI TLS владельца и клиентскую пару чтения. Service `iori-workload-readback-publisher` на `9443` принимает только наблюдателя. До приёмки площадка предъявляет независимые привязки допущенного шаблона, Kubernetes UID, фактического запуска, профиля инъекции и границ неизменности. [Договор подтверждения экземпляров](../product/production/platform-adapters.md#формат-закрытого-интерфейса)
+Для проверки истории `instances` привяжите `workloads/targetId` в каталоге Iori к Service `iori-workload-readback` на `8443`. Service `iori-workload-readback-publisher` на `9443` принимает только наблюдателя.
+
+Для приёмки workload с профилями Vault привяжите `workloads/targetId` к защищённому `/v1/readback` владельца, который обслуживает и `instances`, и `workload_profile`. В `platform.evidence` укажите точный URI TLS этого владельца и клиентскую пару чтения. Пакетный `iori-workload-readback` обслуживает историю `instances`. При включении профилей установите источник утверждённых профилей площадки и предъявите связь допущенного шаблона с Kubernetes UID, фактическим запуском, профилем инъекции и общей точкой наблюдения. [Договор подтверждения экземпляров](../product/production/platform-adapters.md#формат-закрытого-интерфейса)
 
 Проверка `rollout status` подтверждает запуск слушателей. Для проверки готовности истории опубликуйте известный снимок в изолированной области и прочитайте его с удостоверением Iori. При закрытом допуске WAL уже запущенный сервис отдаёт недоступность и восстанавливает подтверждение после открытия нового допуска.
 
