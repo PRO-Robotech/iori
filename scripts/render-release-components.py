@@ -19,6 +19,7 @@ REPOSITORY_PATH = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
 PLATFORM = {"os": "linux", "architecture": "amd64"}
 API = "iori-api"
 PLACEMENT_OWNER = "iori-placement-owner"
+RETIRED_ROUTE_OWNER = "iori-retired-route-owner"
 LAUNCH_ADMISSION = "iori-launch-admission"
 WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
 WORKLOAD_EFFECT_OWNER = "iori-workload-effect-owner"
@@ -31,6 +32,7 @@ V10_IMAGES = V9_IMAGES | {WORKLOAD_PLAN_OWNER}
 V11_IMAGES = V10_IMAGES | {WORKLOAD_EFFECT_OWNER}
 V12_IMAGES = V11_IMAGES | {JOB_EFFECT_OWNER}
 V13_IMAGES = V12_IMAGES | {API}
+V14_IMAGES = V13_IMAGES | {PLACEMENT_OWNER}
 RENDERABLE_IMAGES = {
     1: {"iori-portal", "iori-migrate"},
     2: {"iori-portal", "iori-migrate", "iori-registry-owner"},
@@ -45,22 +47,24 @@ RENDERABLE_IMAGES = {
     11: V11_IMAGES,
     12: V12_IMAGES,
     13: V13_IMAGES,
-    14: V13_IMAGES | {PLACEMENT_OWNER},
+    14: V14_IMAGES,
+    15: V14_IMAGES | {RETIRED_ROUTE_OWNER},
 }
 V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
 NATIVE_COMPONENTS = {
     6: {"iori", "iori-admin"}, 7: V7_NATIVE_COMPONENTS, 8: V7_NATIVE_COMPONENTS, 9: V7_NATIVE_COMPONENTS,
     10: V7_NATIVE_COMPONENTS, 11: V7_NATIVE_COMPONENTS, 12: V7_NATIVE_COMPONENTS, 13: V7_NATIVE_COMPONENTS,
-    14: V7_NATIVE_COMPONENTS,
+    14: V7_NATIVE_COMPONENTS, 15: V7_NATIVE_COMPONENTS,
 }
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"
 API_MOUNT = "/var/run/iori/api"
 API_SERVICE_PORTS = (("public", 8443, 443), ("private", 9443, 9443))
 PLACEMENT_OWNER_MOUNT = "/var/run/iori/placement-owner"
-PLACEMENT_OWNER_PORT = 8443
-PLACEMENT_OWNER_MATERIAL = (
-    "config.json", "policy.json", "tls.crt", "tls.key", "ca.crt", "postgres-dsn", "postgres-ca.crt",
+RETIRED_ROUTE_OWNER_MOUNT = "/var/run/iori/retired-route-owner"
+POSTGRES_OWNER_PORT = 8443
+POSTGRES_OWNER_MATERIAL = (
+    "tls.crt", "tls.key", "ca.crt", "postgres-dsn", "postgres-ca.crt",
     "wal-ca.crt", "wal-client.crt", "wal-client.key",
 )
 MIGRATION_MOUNT = "/var/run/iori/migrate"
@@ -313,20 +317,20 @@ def api_service(args, revision, digest):
     return resources
 
 
-def placement_owner(args, revision, digest):
-    resources = https_service(args, revision, digest, ports=(("https", PLACEMENT_OWNER_PORT, 443),))
+def postgres_owner(args, revision, digest, material):
+    resources = https_service(args, revision, digest, ports=(("https", POSTGRES_OWNER_PORT, 443),))
     deployment = resources["items"][0]
     pod = deployment["spec"]["template"]["spec"]
     pod["enableServiceLinks"] = False
     pod["containers"][0]["args"].append("--kubernetes")
     secret = {
         "name": args.secret,
-        "items": [{"key": key, "path": key} for key in PLACEMENT_OWNER_MATERIAL],
+        "items": [{"key": key, "path": key} for key in material],
     }
     pod["volumes"] = [{
         "name": "material", "projected": {"defaultMode": 0o440, "sources": [{"secret": secret}]},
     }]
-    ingress = [{"ports": [{"port": PLACEMENT_OWNER_PORT, "protocol": "TCP"}], "from": args.peer}] if args.peer else []
+    ingress = [{"ports": [{"port": POSTGRES_OWNER_PORT, "protocol": "TCP"}], "from": args.peer}] if args.peer else []
     resources["items"].insert(0, {
         "apiVersion": "networking.k8s.io/v1",
         "kind": "NetworkPolicy",
@@ -339,6 +343,14 @@ def placement_owner(args, revision, digest):
         },
     })
     return resources
+
+
+def placement_owner(args, revision, digest):
+    return postgres_owner(args, revision, digest, ("config.json", "policy.json", *POSTGRES_OWNER_MATERIAL))
+
+
+def retired_route_owner(args, revision, digest):
+    return postgres_owner(args, revision, digest, ("config.json", *POSTGRES_OWNER_MATERIAL))
 
 
 def effect_owner_services(args, revision, digest, ports):
@@ -441,12 +453,19 @@ def main():
     placement_parser = subparsers.add_parser(
         "placement-owner", help="render the private placement policy Deployment, Service and NetworkPolicy",
     )
-    placement_parser.add_argument("--peer", type=network_peer, action="append", default=[],
+    retired_route_parser = subparsers.add_parser(
+        "retired-route-owner", help="render the private retired route evidence Deployment, Service and NetworkPolicy",
+    )
+    retired_route_parser.add_argument("--name", type=service_name, default=RETIRED_ROUTE_OWNER)
+    for owner_parser, name, mount in (
+        (placement_parser, PLACEMENT_OWNER, PLACEMENT_OWNER_MOUNT),
+        (retired_route_parser, RETIRED_ROUTE_OWNER, RETIRED_ROUTE_OWNER_MOUNT),
+    ):
+        owner_parser.add_argument("--peer", type=network_peer, action="append", default=[],
                                   metavar="NAMESPACE:LABEL=VALUE", help="allow selected pods to reach the mTLS listener")
-    placement_parser.add_argument("--secret", type=secret_name, required=True,
-                                  help="operator-created immutable, versioned Secret with placement policy and mTLS files")
-    placement_parser.set_defaults(name=PLACEMENT_OWNER, service_type="ClusterIP", mount=PLACEMENT_OWNER_MOUNT,
-                                  config_file="config.json")
+        owner_parser.add_argument("--secret", type=secret_name, required=True,
+                                  help="operator-created immutable, versioned Secret with owner configuration and TLS files")
+        owner_parser.set_defaults(name=name, service_type="ClusterIP", mount=mount, config_file="config.json")
     portal_parser = subparsers.add_parser("portal", help="render the portal Deployment and Service")
     portal_parser.add_argument("--name", type=service_name, default="iori-portal")
     portal_parser.add_argument("--service-type", choices=("ClusterIP", "LoadBalancer"), default="ClusterIP")
@@ -504,6 +523,7 @@ def main():
     for subparser, component, render in (
         (api_parser, API, api_service),
         (placement_parser, PLACEMENT_OWNER, placement_owner),
+        (retired_route_parser, RETIRED_ROUTE_OWNER, retired_route_owner),
         (portal_parser, "iori-portal", https_service),
         (registry_parser, "iori-registry-owner", https_service),
         (wal_parser, "iori-wal-owner", wal_owner),
@@ -518,7 +538,7 @@ def main():
         subparser.add_argument("--release", type=Path, required=True)
         subparser.add_argument("--namespace", type=namespace_name, required=True)
         subparser.add_argument("--image-repository", type=image_repository, required=True, metavar="REGISTRY/PATH")
-        if subparser not in (api_parser, placement_parser):
+        if subparser not in (api_parser, placement_parser, retired_route_parser):
             subparser.add_argument("--secret", type=secret_name, default=f"{component}-material")
         subparser.add_argument("--pull-secret", type=secret_name, help="Secret for private registry image pulls")
         subparser.set_defaults(component=component, render=render)

@@ -18,6 +18,28 @@ const (
 	restoreRoute  poolCommand = "iori/route-restore-command/v1"
 )
 
+type DeclarationAction string
+
+const (
+	DeclareRoute DeclarationAction = "declare"
+	RetireRoute  DeclarationAction = "retire"
+	RestoreRoute DeclarationAction = "restore"
+)
+
+type DeclarationIntent struct {
+	Scope             Scope
+	Fence             Fence
+	Action            DeclarationAction
+	RemovedAtRevision int64
+}
+
+// DeclarationAuthority authorizes the exact command under its ledger lock.
+// Its independent read must confirm the same current assignment and desired
+// declaration. It must not call back into the route ledger.
+type DeclarationAuthority interface {
+	AuthorizeRoute(context.Context, DeclarationIntent) error
+}
+
 // poolChange preserves the established SwitchPool payload when the command has
 // no retirement episode. Each command type has its own digest domain.
 type poolChange struct {
@@ -31,7 +53,7 @@ type poolChange struct {
 // admissions remain visible until they are independently proved complete or
 // stopped. Advancing the fence preserves the episode and leaves admissions
 // closed. A newer removal can replace an episode whose reintroduction was
-// skipped. The caller verifies the removal against the desired declaration.
+// skipped, once the authority confirms the new episode.
 func (s *Store) Withdraw(ctx context.Context, scope Scope, fence Fence, removedAtRevision, expectedVersion int64, commandID string) (int64, error) {
 	return s.changePool(ctx, scope, commandID, withdrawRoute, poolChange{
 		Fence: fence, ExpectedVersion: expectedVersion, Pool: []Backend{}, RemovedAtRevision: removedAtRevision,
@@ -39,8 +61,8 @@ func (s *Store) Withdraw(ctx context.Context, scope Scope, fence Fence, removedA
 }
 
 // Restore accepts new traffic for the withdrawn route under a later revision.
-// The caller verifies reintroduction in the desired declaration and that the
-// selected backends may serve it. The ledger checks the episode, fence and CAS.
+// The authority verifies reintroduction in the current desired declaration.
+// The caller separately verifies that the selected backends may serve it.
 func (s *Store) Restore(ctx context.Context, scope Scope, fence Fence, removedAtRevision, expectedVersion int64, commandID string, backends []Backend) (int64, error) {
 	return s.changePool(ctx, scope, commandID, restoreRoute, poolChange{
 		Fence: fence, ExpectedVersion: expectedVersion, Pool: backends, RemovedAtRevision: removedAtRevision,
@@ -48,6 +70,9 @@ func (s *Store) Restore(ctx context.Context, scope Scope, fence Fence, removedAt
 }
 
 func (s *Store) changePool(ctx context.Context, scope Scope, commandID string, command poolCommand, change poolChange) (int64, error) {
+	if s.declarations == nil {
+		return 0, ErrUnavailable
+	}
 	pool, valid := canonicalPool(change.Pool)
 	fence, removedAtRevision := change.Fence, change.RemovedAtRevision
 	if !valid || !fence.valid() || fence.Revision == 0 || change.ExpectedVersion < 1 || !idPattern.MatchString(commandID) {
@@ -93,6 +118,17 @@ func (s *Store) changePool(ctx context.Context, scope Scope, commandID string, c
 			}
 		} else if state.removedAtRevision != nil && (command == switchPool || removedAtRevision <= *state.removedAtRevision) {
 			return 0, ErrStale
+		}
+		action := DeclareRoute
+		switch command {
+		case withdrawRoute:
+			action = RetireRoute
+		case restoreRoute:
+			action = RestoreRoute
+		}
+		if err := s.declarations.AuthorizeRoute(ctx, DeclarationIntent{Scope: scope, Fence: fence,
+			Action: action, RemovedAtRevision: removedAtRevision}); err != nil {
+			return 0, err
 		}
 		destinations, err := readDestinations(ctx, tx, key, pool)
 		if err != nil {

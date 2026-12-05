@@ -580,12 +580,18 @@ func (wal *routeLedgerTestWAL) Confirm(_ context.Context, approval store.WALAppr
 
 func openRouteLedgerForTest(t *testing.T, config *pgxpool.Config, wal store.WALAuthority) *Store {
 	t.Helper()
-	ledger, err := Open(t.Context(), config.Copy(), wal)
+	ledger, err := OpenWithDeclarations(t.Context(), config.Copy(), wal, allowRouteLedgerTestDeclaration{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(ledger.Close)
 	return ledger
+}
+
+type allowRouteLedgerTestDeclaration struct{}
+
+func (allowRouteLedgerTestDeclaration) AuthorizeRoute(context.Context, DeclarationIntent) error {
+	return nil
 }
 
 func routeLedgerTestConfig(t *testing.T) (*pgxpool.Pool, *pgxpool.Config) {

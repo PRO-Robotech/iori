@@ -6,6 +6,7 @@ package apihttp_test
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/PRO-Robotech/iori/internal/controllertarget"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
@@ -86,11 +88,12 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		VALUES ($1,$2,$3,$4,'staging',true)`, fixtureAccount, fixtureProject, fixtureApplication, fixtureEnvironment)
 
 	auth := &assignmentAuthorities{testAuthorities: new(testAuthorities)}
-	ledger, err := routeledger.Open(ctx, testPoolInDB(t, socket, ledgerRole, ledgerDB).Config(), auth)
+	ledgerConfig := testPoolInDB(t, socket, ledgerRole, ledgerDB).Config()
+	readerLedger, err := routeledger.Open(ctx, ledgerConfig, auth)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(ledger.Close)
+	t.Cleanup(readerLedger.Close)
 	seals, err := placementseal.Open(ctx, testPoolInDB(t, socket, plannerRole, database).Config(), auth)
 	if err != nil {
 		t.Fatal(err)
@@ -120,6 +123,7 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		RetiredRoutes: []effectreadback.FixedPlacementRetiredRoute{
 			{RouteID: fixtureRouteA, RouteVersion: routeVersion, RemovedAtRevision: "2", Generation: "1", SpecRevision: "2"},
 			{RouteID: fixtureRouteA, RouteVersion: routeVersion, RemovedAtRevision: "2", Generation: "1", SpecRevision: "3"},
+			{RouteID: fixtureRouteB, RouteVersion: routeVersion, RemovedAtRevision: "4", Generation: "1", SpecRevision: "4"},
 		},
 	}
 	placementOwner, err := effectreadback.NewPlacementOwner(ctx, fenceAudience, time.Second,
@@ -140,7 +144,7 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	}
 	routeOwner, err := effectreadback.NewRetiredRouteOwner(effectreadback.RetiredRouteOwnerConfig{
 		Scope: scope, ReaderURI: reader, Timeout: time.Second,
-	}, ledger)
+	}, readerLedger)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,6 +176,15 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	public := serveAssignmentHTTPS(t, svc, auth)
 	private, _ := serveAssignmentControllers(t, svc, auth)
 	controller := ioriv1.NewInternalControllerServiceClient(private)
+	declared, err := controllertarget.NewRouteAuthority(scope, retiredRouteTargetReader{controller})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger, err := routeledger.OpenWithDeclarations(ctx, ledgerConfig, auth, declared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ledger.Close)
 	request := func(method, path, body, key string) httpResult {
 		return callHTTP(ctx, public.Client(), public.URL, method, path, body, key, fixtureToken)
 	}
@@ -193,14 +206,14 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		}
 		return target
 	}
-	openLedger := func(binding routeledger.Scope, target *ioriv1.ControllerTarget, revision int64) routeledger.FenceState {
+	openLedger := func(writer *routeledger.Store, binding routeledger.Scope, target *ioriv1.ControllerTarget, revision int64) routeledger.FenceState {
 		t.Helper()
 		fence := routeledger.Fence{Generation: 1, Revision: revision, TargetsDigest: digest, ControllerID: controllerA}
-		if _, err := ledger.CloseFence(ctx, binding, fence); err != nil {
+		if _, err := writer.CloseFence(ctx, binding, fence); err != nil {
 			t.Fatal(err)
 		}
 		permit := signedRetiredRouteFixturePermit(t, fences, target, binding, fence, targets)
-		state, err := ledger.OpenFence(ctx, binding, fence, permit)
+		state, err := writer.OpenFence(ctx, binding, fence, permit)
 		if err != nil || !state.Open {
 			t.Fatalf("open owner fence: %+v (%v)", state, err)
 		}
@@ -259,7 +272,7 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	op, err := controller.ReportAssignmentBarrier(barrierActor(ctx, controllerA, "native-route-barrier"),
 		fences.report(t, first, 1, time.Minute))
 	checkBarrierReceipt(t, op, err, 1)
-	state := openLedger(scope, first, 1)
+	state := openLedger(ledger, scope, first, 1)
 	backend := routeledger.Backend{ClusterID: "cluster-a", NamespaceUID: "namespace-a", PodUID: "pod-a"}
 	if _, err := ledger.SwitchPool(ctx, scope, state.Fence, state.EdgeVersion, "native-route-pool", []routeledger.Backend{backend}); err != nil {
 		t.Fatal(err)
@@ -275,7 +288,7 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		items[0].GetRef().GetVersion() != routeVersion || items[0].GetRemovedAtRevision() != 2 {
 		t.Fatalf("expected the exact A/v1 removal after ReplaceSpec: %v", items)
 	}
-	state = openLedger(scope, second, 2)
+	state = openLedger(ledger, scope, second, 2)
 	if _, err := ledger.Withdraw(ctx, scope, state.Fence, 2, state.EdgeVersion, "native-route-withdraw"); err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +308,10 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	}
 	save(fixtureRouteB, 8081, 3)
 	current := getTarget(3)
-	openLedger(scope, current, 3)
+	state = openLedger(ledger, scope, current, 3)
+	if _, err := ledger.Restore(ctx, scope, state.Fence, 2, state.EdgeVersion, "restore-while-absent", []routeledger.Backend{backend}); !errors.Is(err, routeledger.ErrStale) {
+		t.Fatalf("a later Iori revision without the route restored admissions: %v", err)
+	}
 	requireReport("native-status-historical-zero", historical, 2, 2, 0, "accepted_history")
 	requireSettlement(0, 0, 0)
 
@@ -303,8 +319,13 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	foreignScope.Address.EnvironmentID = secondEnvironment
 	foreignTarget := proto.CloneOf(current)
 	foreignTarget.Target.Address.EnvironmentId = secondEnvironment
-	foreignState := openLedger(foreignScope, foreignTarget, 3)
-	if _, err := ledger.Withdraw(ctx, foreignScope, foreignState.Fence, 2, foreignState.EdgeVersion, "native-foreign-withdraw"); err != nil {
+	foreignWriter, err := routeledger.OpenWithDeclarations(ctx, ledgerConfig, auth, foreignRetirementFixture{foreignScope})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(foreignWriter.Close)
+	foreignState := openLedger(foreignWriter, foreignScope, foreignTarget, 3)
+	if _, err := foreignWriter.Withdraw(ctx, foreignScope, foreignState.Fence, 2, foreignState.EdgeVersion, "native-foreign-withdraw"); err != nil {
 		t.Fatal(err)
 	}
 	foreign := capture(foreignScope, 3, "native-retired-foreign", historical.MeasuredAt)
@@ -337,6 +358,35 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	if err != nil || snapshots != 4 {
 		t.Fatalf("durable route owner snapshots = %d (%v), want four", snapshots, err)
 	}
+	save(fixtureRouteA, 8080, 4)
+	state = openLedger(ledger, scope, getTarget(4), 4)
+	if _, err := ledger.Restore(ctx, scope, state.Fence, 2, state.EdgeVersion, "authorized-restore", []routeledger.Backend{backend}); err != nil {
+		t.Fatalf("reintroduced route could not restore: %v", err)
+	}
+	if claim, err := ledger.Admit(ctx, scope, "restored-route"); err != nil || claim.Fence != state.Fence || claim.Backend != backend {
+		t.Fatalf("reintroduced route did not admit traffic: %+v, %v", claim, err)
+	}
+}
+
+type retiredRouteTargetReader struct {
+	client ioriv1.InternalControllerServiceClient
+}
+
+func (retiredRouteTargetReader) BoundController() (string, string) {
+	return controllerA, fixtureAccount
+}
+
+func (r retiredRouteTargetReader) GetTarget(ctx context.Context, environment string) (*ioriv1.ControllerTarget, error) {
+	return r.client.GetTarget(barrierActor(ctx, controllerA, ""), &ioriv1.GetTargetRequest{EnvironmentId: environment})
+}
+
+type foreignRetirementFixture struct{ scope routeledger.Scope }
+
+func (f foreignRetirementFixture) AuthorizeRoute(_ context.Context, intent routeledger.DeclarationIntent) error {
+	if intent.Scope == f.scope && intent.Action == routeledger.RetireRoute && intent.RemovedAtRevision == 2 {
+		return nil
+	}
+	return routeledger.ErrStale
 }
 
 func signedRetiredRouteFixturePermit(

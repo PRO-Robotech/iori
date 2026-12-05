@@ -16,13 +16,27 @@ import (
 )
 
 type Store struct {
-	pool *pgxpool.Pool
-	wal  store.WALAuthority
+	pool         *pgxpool.Pool
+	wal          store.WALAuthority
+	declarations DeclarationAuthority
 }
 
 // Open accepts a pool profile for the dedicated route ledger login. The caller
 // supplies the same protected primary and remote WAL authority as other owners.
 func Open(ctx context.Context, cfg *pgxpool.Config, wal store.WALAuthority) (*Store, error) {
+	return open(ctx, cfg, wal, nil)
+}
+
+// OpenWithDeclarations enables commands that change the pool. The authority
+// independently reads the current approved Iori declaration for new commands.
+func OpenWithDeclarations(ctx context.Context, cfg *pgxpool.Config, wal store.WALAuthority, declarations DeclarationAuthority) (*Store, error) {
+	if declarations == nil {
+		return nil, ErrInvalid
+	}
+	return open(ctx, cfg, wal, declarations)
+}
+
+func open(ctx context.Context, cfg *pgxpool.Config, wal store.WALAuthority, declarations DeclarationAuthority) (*Store, error) {
 	if cfg == nil || wal == nil {
 		return nil, ErrUnavailable
 	}
@@ -58,7 +72,7 @@ func Open(ctx context.Context, cfg *pgxpool.Config, wal store.WALAuthority) (*St
 		pool.Close()
 		return nil, ErrUnavailable
 	}
-	return &Store{pool: pool, wal: wal}, nil
+	return &Store{pool: pool, wal: wal, declarations: declarations}, nil
 }
 
 func (s *Store) Close() { s.pool.Close() }

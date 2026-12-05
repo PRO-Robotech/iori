@@ -49,7 +49,8 @@ type Config struct {
 	Timeout        time.Duration
 	ParallelOwners int
 
-	// RetirementTargets optionally overrides the owner for an existing workload target's retirement evidence.
+	// RetirementTargets optionally overrides the owner for retirement evidence
+	// on an existing workload or route target.
 	RetirementTargets []TargetBinding
 }
 
@@ -102,8 +103,9 @@ func New(config Config, resolver TargetResolver) (*Client, error) {
 	retirementOwners := make(map[store.FenceTarget]*ownerConnection, len(config.RetirementTargets))
 	for _, binding := range config.RetirementTargets {
 		connection := connections[binding.OwnerID]
-		if binding.Target.Kind != "workloads" || connection == nil || owners[binding.Target] == nil || retirementOwners[binding.Target] != nil {
-			return nil, errors.New("invalid or duplicate workload retirement target binding")
+		if !slices.Contains([]string{"workloads", "routes"}, binding.Target.Kind) || connection == nil ||
+			owners[binding.Target] == nil || retirementOwners[binding.Target] != nil {
+			return nil, errors.New("invalid or duplicate effect retirement target binding")
 		}
 		retirementOwners[binding.Target] = connection
 	}
@@ -201,15 +203,18 @@ func (c *Client) place(ctx context.Context, request statusevidence.ReadRequest) 
 		if _, found := slices.BinarySearchFunc(targets, selection.Target, store.CompareFenceTargets); !found {
 			return nil, wireScope{}, errUnresolvedTarget
 		}
-		if wireItems[i].Kind == statusevidence.KindRetiredWorkload {
+		kind := wireItems[i].Kind
+		if kind == statusevidence.KindRetiredWorkload {
 			if !wireDigestPattern.MatchString(selection.CoverageDigest) {
 				return nil, wireScope{}, errUnresolvedTarget
 			}
+		} else if selection.CoverageDigest != "" {
+			return nil, wireScope{}, errUnresolvedTarget
+		}
+		if kind == statusevidence.KindRetiredWorkload || kind == statusevidence.KindRetiredRoute {
 			if override := c.retirementOwners[selection.Target]; override != nil {
 				owner = override
 			}
-		} else if selection.CoverageDigest != "" {
-			return nil, wireScope{}, errUnresolvedTarget
 		}
 		delete(indices, selection.ItemID)
 		wireItems[i].Target = selection.Target

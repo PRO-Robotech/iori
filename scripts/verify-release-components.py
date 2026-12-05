@@ -26,6 +26,7 @@ WORKLOAD_EFFECT_OWNER = "iori-workload-effect-owner"
 JOB_EFFECT_OWNER = "iori-job-effect-owner"
 API_COMPONENT = "iori-api"
 PLACEMENT_OWNER = "iori-placement-owner"
+RETIRED_ROUTE_OWNER = "iori-retired-route-owner"
 V5_IMAGES = (
     "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
 )
@@ -34,6 +35,7 @@ V10_IMAGES = (*V9_IMAGES, WORKLOAD_PLAN_OWNER)
 V11_IMAGES = (*V10_IMAGES, WORKLOAD_EFFECT_OWNER)
 V12_IMAGES = (*V11_IMAGES, JOB_EFFECT_OWNER)
 V13_IMAGES = (*V12_IMAGES, API_COMPONENT)
+V14_IMAGES = (*V13_IMAGES, PLACEMENT_OWNER)
 IMAGES = {
     1: ("iori-portal", "iori-migrate"),
     2: ("iori-portal", "iori-migrate", "iori-registry-owner"),
@@ -48,13 +50,14 @@ IMAGES = {
     11: V11_IMAGES,
     12: V12_IMAGES,
     13: V13_IMAGES,
-    14: (*V13_IMAGES, PLACEMENT_OWNER),
+    14: V14_IMAGES,
+    15: (*V14_IMAGES, RETIRED_ROUTE_OWNER),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 NATIVE_COMPONENTS = {
     6: ("iori", "iori-admin"), 7: V7_NATIVE_COMPONENTS, 8: V7_NATIVE_COMPONENTS, 9: V7_NATIVE_COMPONENTS,
     10: V7_NATIVE_COMPONENTS, 11: V7_NATIVE_COMPONENTS, 12: V7_NATIVE_COMPONENTS, 13: V7_NATIVE_COMPONENTS,
-    14: V7_NATIVE_COMPONENTS,
+    14: V7_NATIVE_COMPONENTS, 15: V7_NATIVE_COMPONENTS,
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -66,6 +69,7 @@ WORKLOAD_PLANS_CONTRACT = "contracts/workload-plans.sql"
 WORKLOAD_FENCE_CONTRACT = "contracts/workload-fence.sql"
 JOB_CONTRACTS = {"jobLedger": "contracts/job-ledger.sql", "jobOutcomes": "contracts/job-outcomes.sql"}
 PLACEMENT_BINDINGS_CONTRACT = "contracts/placement-bindings.sql"
+ROUTE_LEDGER_CONTRACT = "contracts/route-ledger.sql"
 MIGRATION = r"([0-9]{14})_[a-z0-9_]+\.sql"
 
 
@@ -116,7 +120,7 @@ def verify_checksums(root):
 def verify_image(root, name, component, revision, checksums):
     strict_image = name in (
         LAUNCH_INIT, LAUNCH_ADMISSION, WORKLOAD_PLAN_OWNER, WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER, API_COMPONENT,
-        PLACEMENT_OWNER,
+        PLACEMENT_OWNER, RETIRED_ROUTE_OWNER,
     )
     if strict_image:
         require(isinstance(component, dict) and set(component) == {"path", "digest", "buildInfo"} and
@@ -159,7 +163,7 @@ def verify_image(root, name, component, revision, checksums):
             runtime["Labels"]["org.opencontainers.image.revision"] == revision, f"invalid OCI runtime: {name}")
     if strict_image:
         runtime_fields = {"User", "Entrypoint", "Labels"}
-        if name in (API_COMPONENT, PLACEMENT_OWNER):
+        if name in (API_COMPONENT, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER):
             runtime_fields.add("Cmd")
             require(runtime.get("Cmd") == ["--help"], f"invalid OCI default command: {name}")
         require(set(runtime) == runtime_fields and
@@ -209,6 +213,8 @@ def verify_contracts(contracts, checksums, version):
             expected.update(JOB_CONTRACTS)
         if version >= 14:
             expected["placementBindings"] = PLACEMENT_BINDINGS_CONTRACT
+        if version >= 15:
+            expected["routeLedger"] = ROUTE_LEDGER_CONTRACT
         actual = {name for name in checksums if name.startswith("contracts/")}
         require(isinstance(contracts, dict) and set(contracts) == set(expected) and actual == set(expected.values()),
                 "unexpected release contract inventory")
@@ -222,6 +228,7 @@ def verify_contracts(contracts, checksums, version):
             and "workloadPlans" not in contracts and WORKLOAD_PLANS_CONTRACT not in checksums
             and "workloadFence" not in contracts and WORKLOAD_FENCE_CONTRACT not in checksums
             and "placementBindings" not in contracts and PLACEMENT_BINDINGS_CONTRACT not in checksums
+            and "routeLedger" not in contracts and ROUTE_LEDGER_CONTRACT not in checksums
             and not (contracts.keys() & JOB_CONTRACTS.keys() or checksums.keys() & JOB_CONTRACTS.values()),
             "unexpected release contract inventory")
     for key, path in API_CONTRACTS.items():

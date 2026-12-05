@@ -147,6 +147,48 @@ func TestReadBackUsesScopedSelectionAndBatchesByOwner(t *testing.T) {
 	}
 }
 
+func TestReadBackUsesRouteRetirementOverrideOnlyForRetiredRoute(t *testing.T) {
+	target := store.FenceTarget{Kind: "routes", TargetID: "managed-edge"}
+	targets := []store.FenceTarget{target}
+	request := statusevidence.ReadRequest{Scope: testReadScope(t, targets), ProtectedTargets: targets, Items: []statusevidence.ReadItem{
+		{ID: "active", Kind: statusevidence.KindRoute, ComponentID: "web", RouteID: "current", RouteVersion: "v1", SnapshotID: "active-snapshot"},
+		{ID: "retired", Kind: statusevidence.KindRetiredRoute, RouteID: "former", RouteVersion: "v1", RemovedAtRevision: 7, SnapshotID: "retired-snapshot"},
+	}}
+	ca := newTransportTestCA(t)
+	var activeCalls, retiredCalls atomic.Int32
+	newOwner := func(id, kind string, calls *atomic.Int32) OwnerConfig {
+		return ownerConfigForTest(t, ca, id, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			packet := readTestPacket(t, r)
+			if len(packet.Items) != 1 || packet.Items[0].Kind != kind || packet.Items[0].Target != target {
+				t.Errorf("owner %s received unexpected route evidence: %+v", id, packet.Items)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(negativeResponse(packet))
+		})
+	}
+	active := newOwner("active", statusevidence.KindRoute, &activeCalls)
+	retired := newOwner("retired", statusevidence.KindRetiredRoute, &retiredCalls)
+	resolver := testTargetResolver(func(context.Context, statusevidence.ReadRequest) ([]TargetSelection, error) {
+		return []TargetSelection{{ItemID: "active", Target: target}, {ItemID: "retired", Target: target}}, nil
+	})
+	client, err := New(Config{
+		InstallationID: "installation", Owners: []OwnerConfig{active, retired},
+		Targets: []TargetBinding{{target, active.ID}}, RetirementTargets: []TargetBinding{{target, retired.ID}},
+	}, resolver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := client.ReadStatusEvidence(t.Context(), request)
+	if err != nil || result.Scope != request.Scope || len(result.Items) != 2 || result.Items[0].ID != "active" ||
+		result.Items[1].ID != "retired" || activeCalls.Load() != 1 || retiredCalls.Load() != 1 {
+		t.Fatalf("active and retired route reads did not reach their bound owners: %+v (%v), calls %d/%d",
+			result, err, activeCalls.Load(), retiredCalls.Load())
+	}
+}
+
 func TestReadBackRejectsWrongEchoAndSplitsOnlyOversizedBatches(t *testing.T) {
 	target := store.FenceTarget{Kind: "workloads", TargetID: "owner-target"}
 	other := store.FenceTarget{Kind: "workloads", TargetID: "other-in-plan-target"}
