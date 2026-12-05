@@ -41,7 +41,7 @@ func TestPostgresWorkloadFenceJournal(t *testing.T) {
 		}},
 		Pair:   Pair{Generation: 1, Revision: 0, TargetsDigest: "sha256:" + strings.Repeat("a", 64)},
 		Object: Object{ClusterID: "cluster", Namespace: "account", NamespaceUID: "namespace-uid", Name: "deployment-a", UID: "deployment-a-uid"},
-		Epoch:  1, Sequence: 1, State: Closing, Gate: "gate-a",
+		Epoch:  1, Sequence: 1, State: Closing, Gate: "gate-a", ControllerIdentity: "controller",
 	}
 	if snapshot, err := first.Read(ctx, fence.Key, "missing"); err != nil || snapshot.Fence != nil || snapshot.ReadAt.IsZero() || authority.confirmed.Load() != 1 {
 		t.Fatalf("absent read should confirm WAL: %+v, %v", snapshot, err)
@@ -77,7 +77,7 @@ func TestPostgresWorkloadFenceJournal(t *testing.T) {
 		target.Sequence++
 		target.Pending = &Command{ID: "same-command-id", ControllerIdentity: "controller", Pair: target.Pair,
 			IntentDigest: "sha256:" + strings.Repeat("b", 64), State: Reserved,
-			Patch: Patch{Before: ObjectState{Object: target.Object, ResourceVersion: "42", Gate: target.Gate},
+			Patch: Patch{Before: ObjectState{Object: target.Object, ResourceVersion: "42", Gate: target.Gate, Command: "none"},
 				Gate: target.Gate, Command: "same-command-id", Workload: &WorkloadChange{Replicas: 1,
 					Template: json.RawMessage(`{"z":1e2,"a":"<text>"}`)}}}
 		return target
@@ -119,12 +119,44 @@ func TestPostgresWorkloadFenceJournal(t *testing.T) {
 		t.Fatalf("replacement UID admitted: %v", err)
 	}
 
+	changedBinding := winner.fence
+	changedBinding.Sequence++
+	changedBinding.Pair.Revision++
+	changedBinding.Pair.TargetsDigest = "sha256:" + strings.Repeat("d", 64)
+	if _, err := second.CompareAndSwap(ctx, changedBinding.Sequence-1, changedBinding, nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("updated inventory in the same assignment generation: %v", err)
+	}
+	changedBinding.Pair.TargetsDigest = winner.fence.Pair.TargetsDigest
+	changedBinding.ControllerIdentity = "another-controller"
+	if _, err := second.CompareAndSwap(ctx, changedBinding.Sequence-1, changedBinding, nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("updated controller in the same assignment generation: %v", err)
+	}
+
 	finalFence := winner.fence
 	finalFence.Sequence++
 	finalFence.Pending = nil
+	// Exercise the PostgreSQL constraint independently of Go validation. A
+	// runtime transaction must not clear the pending bit with an empty event.
+	tx, err := first.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if ok, err := advanceJournal(ctx, tx, finalFence.Sequence-1, finalFence, nil); err != nil || !ok {
+		t.Fatalf("stage invalid trial transition: %v", err)
+	}
+	var rejected *pgconn.PgError
+	if err := tx.Commit(ctx); !errors.As(err, &rejected) || rejected.Code != "23514" {
+		t.Fatalf("PostgreSQL allowed a command to vanish without evidence: %v", err)
+	}
 	command := *pending
 	command.State = Committed
 	command.Outcome = &ObjectState{Object: finalFence.Object, ResourceVersion: "43", Gate: finalFence.Gate, Command: command.ID}
+	stale := command
+	stale.Outcome = &command.Patch.Before
+	if _, err := second.CompareAndSwap(ctx, finalFence.Sequence-1, finalFence, &stale); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("stale object observation resolved a command: %v", err)
+	}
 	changed := command
 	changed.IntentDigest = "sha256:" + strings.Repeat("c", 64)
 	if _, err := second.CompareAndSwap(ctx, finalFence.Sequence-1, finalFence, &changed); !errors.Is(err, ErrConflict) {
@@ -147,6 +179,22 @@ func TestPostgresWorkloadFenceJournal(t *testing.T) {
 		t.Fatalf("durable outcome after lost acknowledgement: %+v, %v", recovered, err)
 	}
 	requireCAS(second, loser.fence, loser.fence.Pending)
+	closing := loser.fence
+	closing.Sequence++
+	closing.Epoch++
+	closing.State = Closing
+	closing.Pair.Generation++
+	closing.Pair.TargetsDigest = "sha256:" + strings.Repeat("e", 64)
+	closing.ControllerIdentity = "next-controller"
+	requireCAS(second, closing, nil)
+	stopped := *closing.Pending
+	closing.Sequence++
+	closing.State, closing.Gate, closing.Pending = Installed, "closed-gate", nil
+	stopped.State = Stopped
+	stopped.Outcome = &ObjectState{Object: closing.Object, ResourceVersion: "43", Gate: closing.Gate, Command: stopped.Patch.Before.Command}
+	if snapshot := requireCAS(second, closing, &stopped); !sameJournalCommand(snapshot.Command, &stopped) {
+		t.Fatalf("closing must preserve its old generation outcome: %+v", snapshot)
+	}
 	for _, statement := range []string{
 		`UPDATE iori_workload_fence.heads SET object_uid = 'replacement'`,
 		`UPDATE iori_workload_fence.events SET command = NULL`,
@@ -245,6 +293,10 @@ func journalTestConfig(t *testing.T) *pgxpool.Config {
 		`GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_workload_fence_runtime`,
 	} {
 		if _, err := owner.Exec(ctx, statement, pgx.QueryExecModeSimpleProtocol); err != nil {
+			var detail *pgconn.PgError
+			if errors.As(err, &detail) {
+				t.Fatalf("install journal schema: %v at %d, statement at %d: %s", err, detail.Position, detail.InternalPosition, detail.InternalQuery)
+			}
 			t.Fatal(err)
 		}
 	}

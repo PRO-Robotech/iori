@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS iori_workload_fence.heads (
     target_id text COLLATE "C" NOT NULL CHECK (target_id ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'),
     owner_id text COLLATE "C" NOT NULL CHECK (octet_length(owner_id) BETWEEN 1 AND 1024),
     cluster_id text COLLATE "C" NOT NULL CHECK (octet_length(cluster_id) BETWEEN 1 AND 128),
+    object_namespace text COLLATE "C" NOT NULL CHECK (object_namespace = account_id),
     namespace_uid text COLLATE "C" NOT NULL CHECK (octet_length(namespace_uid) BETWEEN 1 AND 128),
     object_name text COLLATE "C" NOT NULL CHECK (octet_length(object_name) BETWEEN 1 AND 253),
     object_uid text COLLATE "C" NOT NULL CHECK (octet_length(object_uid) BETWEEN 1 AND 128),
@@ -111,10 +112,51 @@ RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $head$
+DECLARE
+    saved jsonb;
+    prior jsonb;
+    command_data jsonb;
 BEGIN
-    IF (TG_OP = 'INSERT' AND NEW.sequence <> 1)
+    IF (TG_OP = 'INSERT' AND (NEW.sequence <> 1 OR NEW.pending))
        OR (TG_OP = 'UPDATE' AND NEW.sequence <> OLD.sequence + 1) THEN
         RAISE EXCEPTION 'workload fence head must advance by one' USING ERRCODE = 'check_violation';
+    END IF;
+
+    SELECT convert_from(e.fence, 'UTF8')::jsonb, convert_from(e.command, 'UTF8')::jsonb INTO STRICT saved, command_data
+    FROM iori_workload_fence.events AS e
+    WHERE (e.installation_id, e.account_id, e.project_id, e.application_id, e.environment_id, e.target_id, e.sequence) =
+          (NEW.installation_id, NEW.account_id, NEW.project_id, NEW.application_id, NEW.environment_id, NEW.target_id, NEW.sequence);
+    IF saved -> 'Object' IS DISTINCT FROM jsonb_build_object('ClusterID', NEW.cluster_id, 'Namespace', NEW.object_namespace,
+        'NamespaceUID', NEW.namespace_uid, 'Name', NEW.object_name, 'UID', NEW.object_uid) THEN
+        RAISE EXCEPTION 'workload fence deployment binding differs from the journal head' USING ERRCODE = 'check_violation';
+    END IF;
+
+    IF TG_OP = 'UPDATE' THEN
+        SELECT convert_from(e.fence, 'UTF8')::jsonb INTO STRICT prior
+        FROM iori_workload_fence.events AS e
+        WHERE (e.installation_id, e.account_id, e.project_id, e.application_id, e.environment_id, e.target_id, e.sequence) =
+              (OLD.installation_id, OLD.account_id, OLD.project_id, OLD.application_id, OLD.environment_id, OLD.target_id, OLD.sequence);
+    END IF;
+    IF TG_OP = 'UPDATE' AND OLD.pending AND NEW.pending THEN
+        IF command_data IS NOT NULL OR saved -> 'Pending' IS DISTINCT FROM prior -> 'Pending' THEN
+            RAISE EXCEPTION 'workload fence cannot change the pending command' USING ERRCODE = 'check_violation';
+        END IF;
+    ELSIF TG_OP = 'UPDATE' AND OLD.pending THEN
+        IF command_data IS NULL OR command_data - 'State' - 'Outcome' IS DISTINCT FROM (prior -> 'Pending') - 'State' - 'Outcome'
+           OR command_data -> 'Outcome' -> 'Object' IS DISTINCT FROM saved -> 'Object'
+           OR command_data -> 'Outcome' ->> 'Gate' IS DISTINCT FROM saved ->> 'Gate'
+           OR command_data -> 'Outcome' ->> 'Command' IS DISTINCT FROM (CASE command_data ->> 'State'
+                WHEN 'committed' THEN command_data -> 'Patch' ->> 'Command'
+                ELSE command_data -> 'Patch' -> 'Before' ->> 'Command' END)
+           OR coalesce(command_data -> 'Outcome' ->> 'ResourceVersion', '') IN ('', command_data -> 'Patch' -> 'Before' ->> 'ResourceVersion') THEN
+            RAISE EXCEPTION 'workload fence requires terminal evidence for its pending command' USING ERRCODE = 'check_violation';
+        END IF;
+    ELSIF NEW.pending THEN
+        IF command_data IS DISTINCT FROM saved -> 'Pending' THEN
+            RAISE EXCEPTION 'workload fence requires a recorded reservation' USING ERRCODE = 'check_violation';
+        END IF;
+    ELSIF command_data IS NOT NULL THEN
+        RAISE EXCEPTION 'workload fence command requires a pending reservation' USING ERRCODE = 'check_violation';
     END IF;
     RETURN NEW;
 END
@@ -122,8 +164,9 @@ $head$;
 
 CREATE OR REPLACE TRIGGER require_durable_write BEFORE INSERT OR UPDATE ON iori_workload_fence.heads
     FOR EACH ROW EXECUTE FUNCTION iori_workload_fence.require_durable_write();
-CREATE OR REPLACE TRIGGER require_next_head BEFORE INSERT OR UPDATE ON iori_workload_fence.heads
-    FOR EACH ROW EXECUTE FUNCTION iori_workload_fence.require_next_head();
+DROP TRIGGER IF EXISTS require_next_head ON iori_workload_fence.heads;
+CREATE CONSTRAINT TRIGGER require_next_head AFTER INSERT OR UPDATE ON iori_workload_fence.heads
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION iori_workload_fence.require_next_head();
 CREATE OR REPLACE TRIGGER require_durable_write BEFORE INSERT ON iori_workload_fence.events
     FOR EACH ROW EXECUTE FUNCTION iori_workload_fence.require_durable_write();
 ALTER TABLE iori_workload_fence.heads ENABLE ALWAYS TRIGGER require_durable_write;

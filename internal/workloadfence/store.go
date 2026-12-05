@@ -123,14 +123,14 @@ func readJournal(ctx context.Context, tx pgx.Tx, key Key, commandID string) (Sna
 	const query = `WITH head AS (
 		SELECT * FROM iori_workload_fence.heads WHERE ` + journalPredicate + ` AND owner_id = $7
 	), selected AS (
-		SELECT e.fence, h.sequence, h.pending, h.cluster_id, h.namespace_uid, h.object_name, h.object_uid
+		SELECT e.fence, h.sequence, h.pending, h.cluster_id, h.object_namespace, h.namespace_uid, h.object_name, h.object_uid
 		FROM head AS h JOIN iori_workload_fence.events AS e USING (` + journalKey + `, sequence, pending)
 	), evidence AS (
 		SELECT e.command, e.command_state FROM head AS h
 		JOIN iori_workload_fence.events AS e USING (` + journalKey + `)
 		WHERE e.command_id = $8 AND e.sequence <= h.sequence ORDER BY e.sequence DESC LIMIT 1
 	)
-	SELECT selected.fence, selected.sequence, selected.pending, selected.cluster_id, selected.namespace_uid,
+	SELECT selected.fence, selected.sequence, selected.pending, selected.cluster_id, selected.object_namespace, selected.namespace_uid,
 		selected.object_name, selected.object_uid, evidence.command, evidence.command_state, clk.read_at
 	FROM (SELECT pg_catalog.clock_timestamp() AS read_at) AS clk
 	LEFT JOIN selected ON true LEFT JOIN evidence ON true`
@@ -138,9 +138,9 @@ func readJournal(ctx context.Context, tx pgx.Tx, key Key, commandID string) (Sna
 	var fenceData, commandData []byte
 	var sequence *int64
 	var pending *bool
-	var cluster, namespaceUID, name, uid, commandState *string
+	var cluster, namespace, namespaceUID, name, uid, commandState *string
 	err := tx.QueryRow(ctx, query, append(journalArgs(key), commandID)...).Scan(&fenceData, &sequence, &pending,
-		&cluster, &namespaceUID, &name, &uid, &commandData, &commandState, &result.ReadAt)
+		&cluster, &namespace, &namespaceUID, &name, &uid, &commandData, &commandState, &result.ReadAt)
 	if err != nil || result.ReadAt.IsZero() || result.ReadAt.Year() < 1 || result.ReadAt.Year() > 9999 {
 		return Snapshot{}, ErrUnavailable
 	}
@@ -153,7 +153,7 @@ func readJournal(ctx context.Context, tx pgx.Tx, key Key, commandID string) (Sna
 	}
 	var fence Fence
 	if json.Unmarshal(fenceData, &fence) != nil || fence.Key != key || fence.Sequence != *sequence || (fence.Pending != nil) != *pending ||
-		fence.Object.ClusterID != *cluster || fence.Object.NamespaceUID != *namespaceUID || fence.Object.Name != *name || fence.Object.UID != *uid {
+		fence.Object.ClusterID != *cluster || fence.Object.Namespace != *namespace || fence.Object.NamespaceUID != *namespaceUID || fence.Object.Name != *name || fence.Object.UID != *uid {
 		return Snapshot{}, ErrUnavailable
 	}
 	result.Fence = &fence
@@ -179,12 +179,12 @@ func advanceJournal(ctx context.Context, tx pgx.Tx, expected int64, next Fence, 
 	args := journalArgs(next.Key)
 	pending := next.Pending != nil
 	if expected == 0 {
-		const bind = `INSERT INTO iori_workload_fence.heads (` + journalKey + `, owner_id, cluster_id, namespace_uid,
-			object_name, object_uid, sequence, pending) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		const bind = `INSERT INTO iori_workload_fence.heads (` + journalKey + `, owner_id, cluster_id, object_namespace, namespace_uid,
+			object_name, object_uid, sequence, pending) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 			ON CONFLICT DO NOTHING RETURNING sequence`
 		object := next.Object
 		var inserted int64
-		err := tx.QueryRow(ctx, bind, append(args, object.ClusterID, object.NamespaceUID, object.Name, object.UID, next.Sequence, pending)...).Scan(&inserted)
+		err := tx.QueryRow(ctx, bind, append(args, object.ClusterID, object.Namespace, object.NamespaceUID, object.Name, object.UID, next.Sequence, pending)...).Scan(&inserted)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, nil
 		}
@@ -255,6 +255,10 @@ func checkJournalTransition(current Snapshot, next Fence, command *Command) erro
 		next.Pair.Revision < before.Pair.Revision || next.Epoch < before.Epoch {
 		return ErrConflict
 	}
+	if next.Pair.Generation == before.Pair.Generation && (next.Pair.TargetsDigest != before.Pair.TargetsDigest ||
+		next.ControllerIdentity != before.ControllerIdentity) {
+		return ErrConflict
+	}
 	if command == nil {
 		if !sameJournalCommand(before.Pending, next.Pending) {
 			return ErrInvalid
@@ -269,8 +273,9 @@ func checkJournalTransition(current Snapshot, next Fence, command *Command) erro
 		if current.Command != nil || before.Pending != nil {
 			return ErrConflict
 		}
-		if command.Outcome != nil || before.State != Open || next.State != Open || next.Pair != before.Pair ||
-			command.Pair != before.Pair || !sameJournalCommand(command, next.Pending) {
+		if command.Outcome != nil || command.Patch.Before.ResourceVersion == "" || command.Patch.Command == command.Patch.Before.Command ||
+			before.State != Open || next.State != Open || next.Pair != before.Pair ||
+			command.Pair != before.Pair || command.ControllerIdentity != before.ControllerIdentity || !sameJournalCommand(command, next.Pending) {
 			return ErrInvalid
 		}
 	case Committed, Stopped:
@@ -282,6 +287,14 @@ func checkJournalTransition(current Snapshot, next Fence, command *Command) erro
 		original.State, original.Outcome = Reserved, nil
 		if !sameJournalCommand(&original, before.Pending) {
 			return ErrConflict
+		}
+		expectedMarker := command.Patch.Command
+		if command.State == Stopped {
+			expectedMarker = command.Patch.Before.Command
+		}
+		if command.Outcome.Gate != next.Gate || command.Outcome.Command != expectedMarker ||
+			command.Outcome.ResourceVersion == "" || command.Outcome.ResourceVersion == command.Patch.Before.ResourceVersion {
+			return ErrInvalid
 		}
 	default:
 		return ErrInvalid
