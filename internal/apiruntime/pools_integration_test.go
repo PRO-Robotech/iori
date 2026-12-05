@@ -53,6 +53,7 @@ const (
 
 func TestAPIRuntimePoolIsolation(t *testing.T) {
 	_, database := runtimeDatabase(t)
+	database.MaxConns = 12
 	api, ports, public, controller, publicToken, privateToken, fenceKey, wal := startRuntimePoolFixture(t, database)
 	if api.pools == nil {
 		t.Fatal("API runtime has no request pools")
