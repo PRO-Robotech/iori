@@ -58,7 +58,9 @@ func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, erro
 	if err != nil {
 		return Command{}, err
 	}
-	if _, err := o.loadChange(ctx, request); err != nil {
+	// The render is immutable by this point. Recheck the assignment without
+	// asking the plan owner for another zero-unresolved fence observation.
+	if err := o.authority.AuthorizeGate(ctx, OpenGate, o.key, request.Pair, request.ControllerIdentity); err != nil {
 		return Command{}, err
 	}
 	verified, err := o.read(ctx, "")

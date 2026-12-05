@@ -90,7 +90,7 @@ func TestPostgresWorkloadFenceOwner(t *testing.T) {
 	request := WorkRequest{ID: "first", ControllerIdentity: role, ComponentID: "web", Pair: pair, ChangeDigest: digest}
 	backend.loseResponse = true
 	committed, err := one.Execute(ctx, request)
-	if err != nil || committed.State != Committed || committed.Outcome == nil || backend.workloadWrites != 1 {
+	if err != nil || committed.State != Committed || committed.Outcome == nil || backend.workloadWrites != 1 || authority.loads != 1 {
 		t.Fatalf("lost native response: %+v, %v, writes %d", committed, err, backend.workloadWrites)
 	}
 	replay, err := two.Execute(ctx, request)
@@ -163,6 +163,7 @@ func (j testReservationJournal) CompareAndSwap(ctx context.Context, expected int
 type testFenceAuthority struct {
 	change WorkloadChange
 	deny   bool
+	loads  int
 }
 
 func (a *testFenceAuthority) AuthorizeGate(context.Context, GateAction, Key, Pair, string) error {
@@ -173,6 +174,7 @@ func (a *testFenceAuthority) AuthorizeGate(context.Context, GateAction, Key, Pai
 }
 
 func (a *testFenceAuthority) LoadChange(context.Context, Key, WorkRequest) (WorkloadChange, error) {
+	a.loads++
 	if a.deny {
 		return WorkloadChange{}, ErrDenied
 	}
