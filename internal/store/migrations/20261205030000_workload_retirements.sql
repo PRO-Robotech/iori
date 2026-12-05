@@ -128,8 +128,9 @@ RESET ROLE;
 -- +goose Down
 SET LOCAL ROLE iori_owner;
 
-LOCK TABLE iori.environments IN EXCLUSIVE MODE;
-LOCK TABLE iori.spec_heads, iori.status_observations, iori.workload_retirements IN ACCESS EXCLUSIVE MODE;
+LOCK TABLE iori.environments IN EXCLUSIVE MODE NOWAIT;
+-- Dropping the retirement table also removes its FK triggers on spec history.
+LOCK TABLE iori.spec_heads, iori.status_observations, iori.workload_retirements, iori.spec_revisions IN ACCESS EXCLUSIVE MODE NOWAIT;
 
 -- +goose StatementBegin
 DO $guard$
