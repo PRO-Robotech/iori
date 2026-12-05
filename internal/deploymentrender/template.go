@@ -94,7 +94,7 @@ func (r *Renderer) application(component *ioriv1.ComponentSpec, image registry.L
 		"image":           repository + "@" + image.ManifestDigest,
 		"command":         []string{launcherDirectory + "/iori-launch"},
 		"args":            args,
-		"securityContext": r.securityContext(false),
+		"securityContext": r.securityContext(r.config.ReadOnlyRootFilesystem),
 		"volumeMounts": []any{map[string]any{
 			"name": launcherVolume, "mountPath": launcherDirectory, "readOnly": true,
 		}},

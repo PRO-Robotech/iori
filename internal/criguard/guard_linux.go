@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	tasks "github.com/containerd/containerd/api/services/tasks/v1"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -37,6 +38,7 @@ type Config struct {
 	JournalDirectory string // Durable, private state root for this runtime installation.
 	PodPolicy        CreatePolicy
 	MutationTimeout  time.Duration
+	ExecRuntimeClass string // Optional Kubernetes RuntimeClass with the installed exec hook.
 }
 
 // Guard is the trusted node's single typed CRI v1 frontend. All backend
@@ -55,15 +57,19 @@ type Guard struct {
 	backend    *os.File
 	runtime    cri.RuntimeServiceClient
 	images     cri.ImageServiceClient
+	tasks      tasks.TasksClient
 	metadata   *kubeobserve.ContainerdMetadataReader
 	journal    *kubeobserve.ManifestBirthJournal
 	lifecycle  chan struct{}
 	starts     map[string]startGrant
+	execMu     sync.Mutex // The hook calls into this slot while the lifecycle is held by Start.
+	execStart  *pendingExecStart
 }
 
 func New(ctx context.Context, config Config) (*Guard, error) {
 	if config.PodPolicy == nil || config.MutationTimeout < config.Runtime.Timeout || config.MutationTimeout > 10*time.Minute ||
-		config.Runtime.Timeout <= 0 || config.Runtime.Timeout > 30*time.Second || config.Scope.RuntimeIncarnation == "" {
+		config.Runtime.Timeout <= 0 || config.Runtime.Timeout > 30*time.Second || config.Scope.RuntimeIncarnation == "" ||
+		(config.ExecRuntimeClass != "" && !policyDNSName(config.ExecRuntimeClass)) {
 		return nil, ErrConfiguration
 	}
 	backend, err := lockPrivateBackend(config.Runtime.Socket, config.Runtime.PeerUID)
@@ -105,7 +111,7 @@ func New(ctx context.Context, config Config) (*Guard, error) {
 	}
 	life, stop := context.WithCancel(context.Background())
 	g := &Guard{cfg: config, ctx: life, cancel: stop, connection: upstream, backend: backend, metadata: metadata, journal: journal,
-		runtime: cri.NewRuntimeServiceClient(upstream), images: cri.NewImageServiceClient(upstream),
+		runtime: cri.NewRuntimeServiceClient(upstream), images: cri.NewImageServiceClient(upstream), tasks: tasks.NewTasksClient(upstream),
 		lifecycle: make(chan struct{}, 1), starts: make(map[string]startGrant)}
 	g.server = grpc.NewServer(grpc.MaxRecvMsgSize(maxMessage), grpc.MaxSendMsgSize(maxMessage), grpc.UnaryInterceptor(g.forward))
 	cri.RegisterRuntimeServiceServer(g.server, g)

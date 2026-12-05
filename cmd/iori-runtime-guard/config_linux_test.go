@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ func TestLoadProtectedRuntimeGuardConfig(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
 	path := filepath.Join(root, "guard.json")
 	var rootUID uint32
+	image := "registry.fixture/approved@sha256:" + strings.Repeat("c", 64)
 	cfg := config{Version: 1, InstallationID: "fixture-installation", ClusterID: "cluster-a", NodeUID: "node-uid-a",
 		Runtime:          runtimeConfig{Socket: "/run/containerd/private/containerd.sock", NodeName: "node-a", PeerUID: &rootUID},
 		Frontend:         frontendConfig{Socket: "/run/iori-runtime-guard/kubelet.sock", ClientUID: &rootUID},
@@ -33,6 +35,10 @@ func TestLoadProtectedRuntimeGuardConfig(t *testing.T) {
 		},
 		Kubernetes: kubernetesPolicyConfig{Origin: "https://kubernetes.fixture", CAFile: "/etc/iori/kube/ca.pem",
 			TokenFile: "/etc/iori/kube/token", Namespaces: map[string]criguard.NamespacePolicy{"account-a": {UID: "namespace-a", Managed: true}}},
+		ExecObservation: &execObservationConfig{Socket: "/run/iori-exec/hook.sock", BundleRoot: "/run/containerd/private/io.containerd.runtime.v2.task/k8s.io",
+			RuntimeClass: "iori-exec", LauncherSHA256: strings.Repeat("a", 64),
+			Applications: map[string]execApplication{image: {Path: "/usr/bin/application", SHA256: strings.Repeat("b", 64)}},
+		},
 	}
 	raw, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
@@ -46,6 +52,10 @@ func TestLoadProtectedRuntimeGuardConfig(t *testing.T) {
 		loaded.Runtime.PeerUID == nil || *loaded.Runtime.PeerUID != 0 || loaded.Frontend.ClientUID == nil || *loaded.Frontend.ClientUID != 0 {
 		t.Fatalf("load protected configuration: %+v, %v", loaded, err)
 	}
+	if loaded.ExecObservation == nil || loaded.ExecObservation.RuntimeClass != cfg.ExecObservation.RuntimeClass ||
+		loaded.ExecObservation.observerConfig().Applications[image].SHA256 != cfg.ExecObservation.Applications[image].SHA256 {
+		t.Fatalf("load protected exec configuration: %+v", loaded.ExecObservation)
+	}
 
 	for _, test := range []struct {
 		name, old, replacement string
@@ -56,6 +66,9 @@ func TestLoadProtectedRuntimeGuardConfig(t *testing.T) {
 		{"noninteger UID", `"clientUid": 0`, `"clientUid": 0.0`},
 		{"omitted UID", ",\n    \"clientUid\": 0", ""},
 		{"same socket directory", cfg.Frontend.Socket, "/run/containerd/private/kubelet.sock"},
+		{"exec socket aliases runtime socket", cfg.ExecObservation.Socket, cfg.Runtime.Socket},
+		{"invalid exec digest", cfg.ExecObservation.LauncherSHA256, "sha256:fake"},
+		{"unpinned application", image, "registry.fixture/approved:latest"},
 		{"scope points at config", cfg.ScopeFile, path},
 		{"scope inside journal", cfg.ScopeFile, filepath.Join(cfg.JournalDirectory, "scope.json")},
 		{"scope points at credential", cfg.ScopeFile, cfg.Kubernetes.TokenFile},

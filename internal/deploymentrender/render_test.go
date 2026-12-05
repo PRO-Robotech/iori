@@ -32,6 +32,7 @@ import (
 
 func TestRenderApprovedSlot(t *testing.T) {
 	cfg, target, plan := renderFixture(t)
+	cfg.ReadOnlyRootFilesystem = true
 	renderer, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -81,6 +82,7 @@ func TestRenderApprovedSlot(t *testing.T) {
 		t.Fatalf("render did not pin the runtime and ServiceAccount: %v", spec)
 	}
 	if app["image"] != "registry.test/services/web@"+testDigest("a") || app["env"] != nil || app["envFrom"] != nil ||
+		app["securityContext"].(map[string]any)["readOnlyRootFilesystem"] != true ||
 		!reflect.DeepEqual(app["command"], []any{"/opt/iori-launch-bin/iori-launch"}) ||
 		!reflect.DeepEqual(app["args"], []any{"--value-file", "DATABASE_URL=7:/vault/secrets/database.json", "--value-file",
 			"MODE=1:/vault/secrets/mode.json", "--", "/app", "literal $$(MODE)", "$$$$", ""}) {

@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,7 +28,9 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
+	"github.com/PRO-Robotech/iori/internal/workloadexec"
 )
 
 const (
@@ -50,8 +53,33 @@ type config struct {
 	MutationTimeout  string                 `json:"mutationTimeout,omitempty"`
 	BirthListener    birthListenerConfig    `json:"birthListener"`
 	Kubernetes       kubernetesPolicyConfig `json:"kubernetes"`
+	ExecObservation  *execObservationConfig `json:"execObservation,omitempty"`
 
 	timeout, mutationTimeout time.Duration
+}
+
+type execObservationConfig struct {
+	Socket         string                     `json:"socket"`
+	BundleRoot     string                     `json:"bundleRoot"`
+	RuntimeClass   string                     `json:"runtimeClass"`
+	LauncherSHA256 string                     `json:"launcherSha256"`
+	Applications   map[string]execApplication `json:"applications"`
+}
+
+type execApplication struct {
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
+}
+
+var runtimeClassName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
+var executableSHA = regexp.MustCompile(`^[a-f0-9]{64}$`)
+
+func (e execObservationConfig) observerConfig() workloadexec.Config {
+	apps := make(map[string]workloadexec.Application, len(e.Applications))
+	for image, file := range e.Applications {
+		apps[image] = workloadexec.Application{Path: file.Path, SHA256: file.SHA256}
+	}
+	return workloadexec.Config{Socket: e.Socket, BundleRoot: e.BundleRoot, LauncherSHA256: e.LauncherSHA256, Applications: apps}
 }
 
 type runtimeConfig struct {
@@ -130,6 +158,19 @@ func (c *config) validate(path string) error {
 	}
 	if c.ScopeFile == path || slices.Contains(paths[:len(paths)-1], c.ScopeFile) || strings.HasPrefix(c.ScopeFile, c.JournalDirectory+"/") {
 		return errors.New("runtime journal scope requires a dedicated file outside the journal directory")
+	}
+	if exec := c.ExecObservation; exec != nil {
+		if !validPath(exec.Socket) || !validPath(exec.BundleRoot) || exec.Socket == path || slices.Contains(paths, exec.Socket) ||
+			filepath.Dir(exec.Socket) == filepath.Dir(c.Runtime.Socket) || strings.HasPrefix(exec.Socket, c.JournalDirectory+"/") ||
+			len(exec.RuntimeClass) > 253 || !runtimeClassName.MatchString(exec.RuntimeClass) ||
+			!executableSHA.MatchString(exec.LauncherSHA256) || len(exec.Applications) == 0 {
+			return errors.New("runtime exec observation requires a dedicated socket, bundle root, class and pinned ELF identities")
+		}
+		for image, file := range exec.Applications {
+			if _, err := spec.ParseImage(image); err != nil || !validPath(file.Path) || !executableSHA.MatchString(file.SHA256) {
+				return errors.New("runtime exec observation requires pinned images, absolute application paths and SHA-256 digests")
+			}
+		}
 	}
 	var err error
 	c.timeout, err = time.ParseDuration(c.Timeout)

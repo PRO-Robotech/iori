@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	tasks "github.com/containerd/containerd/api/services/tasks/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -255,7 +256,17 @@ type guardTestFixture struct {
 	images  cri.ImageServiceClient
 }
 
+type guardTestBackend interface {
+	cri.RuntimeServiceServer
+	cri.ImageServiceServer
+}
+
 func newGuardTestFixture(t *testing.T, upstream *guardTestRuntime, options ...grpc.DialOption) guardTestFixture {
+	t.Helper()
+	return newGuardTestFixtureForClass(t, upstream, "", options...)
+}
+
+func newGuardTestFixtureForClass(t *testing.T, upstream guardTestBackend, runtimeClass string, options ...grpc.DialOption) guardTestFixture {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	t.Cleanup(cancel)
@@ -278,6 +289,9 @@ func newGuardTestFixture(t *testing.T, upstream *guardTestRuntime, options ...gr
 	server := grpc.NewServer()
 	cri.RegisterRuntimeServiceServer(server, upstream)
 	cri.RegisterImageServiceServer(server, upstream)
+	if taskServer, ok := upstream.(tasks.TasksServer); ok {
+		tasks.RegisterTasksServer(server, taskServer)
+	}
 	go func() { _ = server.Serve(backend) }()
 	t.Cleanup(server.Stop)
 	uid := uint32(os.Geteuid())
@@ -286,7 +300,7 @@ func newGuardTestFixture(t *testing.T, upstream *guardTestRuntime, options ...gr
 	if err != nil {
 		t.Fatalf("read fake runtime kernel identity: %v", err)
 	}
-	config := Config{Runtime: runtime, PodPolicy: guardTestDenyCreate{}, MutationTimeout: 5 * time.Second,
+	config := Config{Runtime: runtime, PodPolicy: guardTestDenyCreate{}, MutationTimeout: 5 * time.Second, ExecRuntimeClass: runtimeClass,
 		JournalDirectory: filepath.Join(root, "state"), Scope: kubeobserve.ManifestBirthScope{InstallationID: "fixture-install",
 			ClusterID: "fixture-cluster", NodeUID: "fixture-node-uid", RuntimeEpoch: "fixture-epoch", RuntimeIncarnation: runtime.Incarnation}}
 	guard, err := New(ctx, config)

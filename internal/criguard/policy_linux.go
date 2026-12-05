@@ -79,10 +79,11 @@ type ContainerPin struct {
 // CreateDecision is valid for the inspected CREATE only. Exempt identifies a
 // matched explicit profile. Every decision requires durable OCI birth evidence.
 type CreateDecision struct {
-	Pod          kubeobserve.Pod
-	NamespaceUID kubeobserve.UID
-	Expected     kubeobserve.ExpectedImageConfig
-	Exempt       bool
+	Pod              kubeobserve.Pod
+	NamespaceUID     kubeobserve.UID
+	Expected         kubeobserve.ExpectedImageConfig
+	RuntimeClassName string
+	Exempt           bool
 }
 
 type KubernetesPolicy struct {
@@ -239,7 +240,8 @@ func (profile NamespacePolicy) classify(pod policyPod, name string, image *cri.I
 			ResourceVersion: pod.Metadata.ResourceVersion, NodeName: pod.Spec.NodeName,
 			ServiceAccountName: pod.Spec.ServiceAccountName, HostNetwork: pod.Spec.HostNetwork,
 		},
-		NamespaceUID: profile.UID,
+		NamespaceUID:     profile.UID,
+		RuntimeClassName: pod.Spec.RuntimeClassName,
 		// The config digest comes from the CRI request. The native reader
 		// must verify its binding to the selected manifest before Start.
 		Expected: kubeobserve.ExpectedImageConfig{
@@ -283,6 +285,7 @@ type policyPod struct {
 	Spec       struct {
 		NodeName            string            `json:"nodeName"`
 		ServiceAccountName  string            `json:"serviceAccountName"`
+		RuntimeClassName    string            `json:"runtimeClassName"`
 		HostNetwork         bool              `json:"hostNetwork"`
 		Containers          []policyContainer `json:"containers"`
 		InitContainers      []policyContainer `json:"initContainers"`

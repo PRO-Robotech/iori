@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -18,12 +19,15 @@ import (
 var containerID = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 type startGrant struct {
-	identity  kubeobserve.CreatedContainerIdentity
-	expected  kubeobserve.ExpectedImageConfig
-	birth     kubeobserve.ManifestBirth
-	createdAt int64 // CRI's creation timestamp, separate from native metadata.
-	sandboxAt int64
-	started   bool
+	identity         kubeobserve.CreatedContainerIdentity
+	expected         kubeobserve.ExpectedImageConfig
+	birth            kubeobserve.ManifestBirth
+	createdAt        int64 // CRI's creation timestamp, separate from native metadata.
+	sandboxAt        int64
+	started          bool
+	execRequired     bool
+	execAuthorizedAt int64 // Also spends the one hook authorization if Start subsequently fails.
+	execCompletedAt  int64
 }
 
 func (g *Guard) createContainer(ctx context.Context, request *cri.CreateContainerRequest) (*cri.CreateContainerResponse, error) {
@@ -77,7 +81,8 @@ func (g *Guard) createContainer(ctx context.Context, request *cri.CreateContaine
 		return nil, status.Error(codes.FailedPrecondition, "selected OCI manifest was not confirmed at CREATE")
 	}
 	g.starts[id] = startGrant{identity: identity, expected: decision.Expected, birth: birth,
-		createdAt: seen.GetCreatedAt(), sandboxAt: sandbox.GetCreatedAt()}
+		createdAt: seen.GetCreatedAt(), sandboxAt: sandbox.GetCreatedAt(), execRequired: !decision.Exempt &&
+			name == managedContainerName && g.cfg.ExecRuntimeClass != "" && decision.RuntimeClassName == g.cfg.ExecRuntimeClass}
 	return result, nil
 }
 
@@ -89,9 +94,7 @@ func (g *Guard) startContainer(ctx context.Context, request *cri.StartContainerR
 	}
 	sandbox := g.liveSandbox(ctx, grant.identity.SandboxID)
 	seen := g.liveContainer(ctx, grant.identity)
-	if sandbox == nil || sandbox.GetCreatedAt() != grant.sandboxAt ||
-		sandbox.GetMetadata().GetUid() != string(grant.identity.Pod.UID) || sandbox.GetMetadata().GetName() != grant.identity.Pod.Name ||
-		sandbox.GetMetadata().GetNamespace() != grant.identity.Pod.Namespace || seen.GetCreatedAt() != grant.createdAt {
+	if !grant.matchesAttempt(sandbox, seen) {
 		return nil, status.Error(codes.FailedPrecondition, "Start does not match the recorded runtime attempt")
 	}
 	birth, err := g.journal.ReadManifestBirth(ctx, grant.birth.Key)
@@ -99,7 +102,8 @@ func (g *Guard) startContainer(ctx context.Context, request *cri.StartContainerR
 		return nil, status.Error(codes.FailedPrecondition, "Start requires the exact durable CREATE receipt")
 	}
 	if seen.GetState() == cri.ContainerState_CONTAINER_RUNNING {
-		if grant.started && seen.GetStartedAt() >= birth.RecordedAt.UnixNano() {
+		startedAt := seen.GetStartedAt()
+		if grant.started && startedAt >= birth.RecordedAt.UnixNano() && (!grant.execRequired || grant.matchesExecStart(startedAt)) {
 			return &cri.StartContainerResponse{}, nil
 		}
 		g.retire()
@@ -108,18 +112,38 @@ func (g *Guard) startContainer(ctx context.Context, request *cri.StartContainerR
 	if grant.started || !exactCreated(seen) {
 		return nil, status.Error(codes.FailedPrecondition, "Start is no longer valid for the CREATE attempt")
 	}
+	if grant.execAuthorizedAt != 0 {
+		return nil, status.Error(codes.FailedPrecondition, "Start already spent the exec hook authorization")
+	}
 	native, err := g.metadata.ObserveCreated(ctx, grant.identity, grant.expected)
 	if err != nil || native.ManifestDigest != birth.ManifestDigest || native.ImageReference != birth.ImageReference ||
 		native.ConfigDigest != birth.ConfigDigest || native.ManifestMediaType != birth.ManifestMediaType ||
 		native.ManifestSize != birth.ManifestSize || !native.ContainerCreatedAt.Equal(birth.ContainerCreatedAt) {
 		return nil, status.Error(codes.FailedPrecondition, "runtime manifest no longer matches the durable CREATE receipt")
 	}
+	attempt := g.beginExecStart(ctx, grant)
 	result, err := mutate(ctx, g, request, g.runtime.StartContainer)
-	if err == nil {
-		grant.started = true
+	grant.execAuthorizedAt = g.finishExecStart(attempt)
+	if err != nil {
 		g.starts[id] = grant
+		return result, err
 	}
-	return result, err
+	if grant.execRequired {
+		if grant.execAuthorizedAt == 0 {
+			g.retire()
+			return nil, status.Error(codes.Unavailable, "runtime started an attempt outside the exec hook gate")
+		}
+		grant.execCompletedAt = time.Now().UnixNano()
+	}
+	grant.started = true
+	g.starts[id] = grant
+	return result, nil
+}
+
+func (grant startGrant) matchesAttempt(sandbox *cri.PodSandboxStatus, seen *cri.ContainerStatus) bool {
+	pod, metadata := grant.identity.Pod, sandbox.GetMetadata()
+	return sandbox != nil && seen != nil && sandbox.GetCreatedAt() == grant.sandboxAt && seen.GetCreatedAt() == grant.createdAt &&
+		metadata.GetUid() == string(pod.UID) && metadata.GetName() == pod.Name && metadata.GetNamespace() == pod.Namespace
 }
 
 func (g *Guard) liveSandbox(ctx context.Context, id string) *cri.PodSandboxStatus {

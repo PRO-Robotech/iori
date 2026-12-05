@@ -21,18 +21,29 @@ import (
 	"github.com/PRO-Robotech/iori/internal/criguard"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
+	"github.com/PRO-Robotech/iori/internal/workloadexec"
 )
 
 func main() {
 	path := flag.String("config", "", "path to the protected runtime guard configuration")
+	hook := flag.Bool("exec-hook", false, "enroll the exact runtime init task from OCI state on stdin")
+	socket := flag.String("exec-socket", "", "private node exec observation socket for the OCI hook")
+	bundleRoot := flag.String("exec-bundle-root", "", "absolute private containerd task bundle root for the OCI hook")
 	flag.Parse()
-	if *path == "" || flag.NArg() != 0 {
-		fmt.Fprintln(os.Stderr, "iori-runtime-guard requires --config")
+	if flag.NArg() != 0 || (*hook && (*path != "" || !validPath(*socket) || !validPath(*bundleRoot))) ||
+		(!*hook && (*path == "" || *socket != "" || *bundleRoot != "")) {
+		fmt.Fprintln(os.Stderr, "iori-runtime-guard requires --config or --exec-hook with --exec-socket and --exec-bundle-root")
 		os.Exit(2)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, *path); err != nil {
+	var err error
+	if *hook {
+		err = workloadexec.Register(ctx, *socket, *bundleRoot, os.Stdin)
+	} else {
+		err = run(ctx, *path)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "iori-runtime-guard:", err)
 		os.Exit(1)
 	}
@@ -77,8 +88,12 @@ func run(ctx context.Context, path string) error {
 		return fmt.Errorf("could not bind the kubelet CRI listener: %w", err)
 	}
 	defer frontend.Close()
-	guard, err := criguard.New(ctx, criguard.Config{Runtime: runtime, Scope: scope, JournalDirectory: cfg.JournalDirectory,
-		PodPolicy: policy, MutationTimeout: cfg.mutationTimeout})
+	guardConfig := criguard.Config{Runtime: runtime, Scope: scope, JournalDirectory: cfg.JournalDirectory,
+		PodPolicy: policy, MutationTimeout: cfg.mutationTimeout}
+	if cfg.ExecObservation != nil {
+		guardConfig.ExecRuntimeClass = cfg.ExecObservation.RuntimeClass
+	}
+	guard, err := criguard.New(ctx, guardConfig)
 	if err != nil {
 		return fmt.Errorf("could not open the guarded runtime: %w", err)
 	}
@@ -87,14 +102,44 @@ func run(ctx context.Context, path string) error {
 	if historyScope != scope {
 		return errors.New("runtime journal scope does not match the installed runtime")
 	}
-	server.Handler, err = kubeobserve.NewManifestBirthHandler(historyScope, cfg.BirthListener.CallerURI, cfg.timeout, history)
+	birthReadback, err := kubeobserve.NewManifestBirthHandler(historyScope, cfg.BirthListener.CallerURI, cfg.timeout, history)
 	if err != nil {
 		return fmt.Errorf("could not configure runtime journal readback: %w", err)
+	}
+	server.Handler = birthReadback
+	var observer *workloadexec.Observer
+	if exec := cfg.ExecObservation; exec != nil {
+		observer, err = workloadexec.Open(ctx, exec.observerConfig(), guard.AuthorizeExecStart)
+		if err != nil {
+			return fmt.Errorf("could not open the node exec observation: %w", err)
+		}
+		defer observer.Close()
+		execReadback, err := kubeobserve.NewContainerExecHandler(scope, cfg.BirthListener.CallerURI, cfg.timeout,
+			guardedExecHistory{guard: guard, observation: observer})
+		if err != nil {
+			return fmt.Errorf("could not configure container exec readback: %w", err)
+		}
+		server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.EscapedPath() == kubeobserve.ContainerExecPath {
+				execReadback.ServeHTTP(w, r)
+				return
+			}
+			birthReadback.ServeHTTP(w, r)
+		})
 	}
 	if err := publishScope(ctx, cfg.ScopeFile, historyScope); err != nil {
 		return err
 	}
-	return serve(ctx, guard, frontend, server, readback)
+	return serve(ctx, guard, frontend, server, readback, observer)
+}
+
+type guardedExecHistory struct {
+	guard       *criguard.Guard
+	observation kubeobserve.ContainerExecHistory
+}
+
+func (g guardedExecHistory) ReadContainerExec(ctx context.Context, key kubeobserve.ManifestBirthKey) (kubeobserve.ContainerExec, error) {
+	return g.guard.ReadContainerExec(ctx, key, g.observation)
 }
 
 func publishScope(ctx context.Context, path string, scope kubeobserve.ManifestBirthScope) error {
@@ -105,9 +150,21 @@ func publishScope(ctx context.Context, path string, scope kubeobserve.ManifestBi
 	return nil
 }
 
-func serve(ctx context.Context, guard *criguard.Guard, frontend net.Listener, server *http.Server, readback net.Listener) error {
+func serve(ctx context.Context, guard *criguard.Guard, frontend net.Listener, server *http.Server, readback net.Listener, observer *workloadexec.Observer) error {
 	group, lifecycle := errgroup.WithContext(ctx)
 	server.BaseContext = func(net.Listener) context.Context { return lifecycle }
+	if observer != nil {
+		group.Go(func() error {
+			err := observer.Serve(lifecycle)
+			if lifecycle.Err() != nil {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("node exec observation stopped: %w", err)
+			}
+			return errors.New("node exec observation stopped")
+		})
+	}
 	group.Go(func() error {
 		err := guard.Serve(frontend)
 		if lifecycle.Err() != nil {

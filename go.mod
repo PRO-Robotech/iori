@@ -7,6 +7,7 @@ require (
 	github.com/PRO-Robotech/corelib v1.16.1
 	github.com/PRO-Robotech/kaname v0.7.1-0.20261125005545-979a77fc8f71
 	github.com/bufbuild/protocompile v0.14.1
+	github.com/cilium/ebpf v0.20.0
 	github.com/containerd/containerd/api v1.10.0
 	github.com/distribution/reference v0.6.0
 	github.com/google/uuid v1.6.0

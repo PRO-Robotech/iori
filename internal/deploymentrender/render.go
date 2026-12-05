@@ -46,21 +46,22 @@ type ImageSource interface {
 }
 
 type Config struct {
-	Key               workloadfence.Key
-	Object            workloadfence.Object
-	ComponentID       string
-	ServiceAccountUID string
-	CarrierImage      string
-	VaultAgentImage   string
-	VaultAddress      string
-	VaultTLSSecret    string
-	VaultTLSCAFile    string // Base filename within the Injector's /vault/tls volume.
-	RuntimeClassName  string
-	Labels            map[string]string // Exact matchLabels of the installed Deployment selector.
-	RunAsUser         int64
-	RunAsGroup        int64
-	ImageSource       ImageSource
-	ManagedRoute      *routeledger.Scope
+	Key                    workloadfence.Key
+	Object                 workloadfence.Object
+	ComponentID            string
+	ServiceAccountUID      string
+	CarrierImage           string
+	VaultAgentImage        string
+	VaultAddress           string
+	VaultTLSSecret         string
+	VaultTLSCAFile         string // Base filename within the Injector's /vault/tls volume.
+	RuntimeClassName       string
+	ReadOnlyRootFilesystem bool
+	Labels                 map[string]string // Exact matchLabels of the installed Deployment selector.
+	RunAsUser              int64
+	RunAsGroup             int64
+	ImageSource            ImageSource
+	ManagedRoute           *routeledger.Scope
 }
 
 type Renderer struct{ config Config }

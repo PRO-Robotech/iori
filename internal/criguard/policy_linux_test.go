@@ -32,10 +32,14 @@ const (
 
 func TestKubernetesPolicyResolvesManagedCreateFromPinnedLivePod(t *testing.T) {
 	fixture := newPolicyTestFixture(t)
+	fixture.mu.Lock()
+	fixture.pod.Spec.RuntimeClassName = guardExecClass
+	fixture.mu.Unlock()
 	decision, err := fixture.policy.ResolveCreate(t.Context(), fixture.request, fixture.sandbox)
 	if err != nil || decision.Exempt || decision.NamespaceUID != "namespace-uid" ||
 		decision.Pod.UID != "pod-uid" || decision.Pod.NodeName != "node-1" || decision.Pod.Name != "workload-pod" ||
-		decision.Pod.Namespace != "account" || decision.Pod.ResourceVersion != "42" || decision.Pod.ServiceAccountName != "workload-sa" {
+		decision.Pod.Namespace != "account" || decision.Pod.ResourceVersion != "42" || decision.Pod.ServiceAccountName != "workload-sa" ||
+		decision.RuntimeClassName != guardExecClass {
 		t.Fatalf("ResolveCreate = %+v, %v", decision, err)
 	}
 	want := kubeobserve.ExpectedImageConfig{
