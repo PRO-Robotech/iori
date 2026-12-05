@@ -1,0 +1,110 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package deploymentrender
+
+import (
+	"cmp"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/gowebpki/jcs"
+
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/registry"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+// LaunchPlanDigest is the v1 approval digest. It hashes the RFC 8785 object
+// below, including the OCI index reference when used, the selected manifest,
+// config, carrier image, literal argv and the private render set sorted by slot.
+// The declaration coordinates and the Vault access profile are bound by the
+// approved WorkloadPlan record.
+func LaunchPlanDigest(image registry.LaunchImage, carrierImage string, render []effectreadback.WorkloadRenderBinding, argv []string) (string, error) {
+	if !validImageReference(image.Reference) ||
+		image.Platform != platform || !sha256Value.MatchString(image.ManifestDigest) ||
+		!sha256Value.MatchString(image.ConfigDigest) || len(argv) == 0 || argv[0] == "" {
+		return "", registry.ErrInvalidLaunch
+	}
+	if !validImageReference(carrierImage) {
+		return "", registry.ErrInvalidLaunch
+	}
+	for _, value := range argv {
+		if !utf8.ValidString(value) || strings.ContainsRune(value, 0) {
+			return "", registry.ErrInvalidLaunch
+		}
+	}
+	entries := append([]effectreadback.WorkloadRenderBinding{}, render...)
+	slices.SortFunc(entries, compareRenderSlot)
+	raw, err := json.Marshal(struct {
+		Version        int                                    `json:"version"`
+		ImageReference string                                 `json:"imageReference"`
+		Platform       string                                 `json:"platform"`
+		ManifestDigest string                                 `json:"manifestDigest"`
+		ConfigDigest   string                                 `json:"configDigest"`
+		CarrierImage   string                                 `json:"carrierImage"`
+		Argv           []string                               `json:"argv"`
+		Render         []effectreadback.WorkloadRenderBinding `json:"render"`
+	}{1, image.Reference, image.Platform, image.ManifestDigest, image.ConfigDigest, carrierImage, argv, entries})
+	if err != nil {
+		return "", err
+	}
+	canonical, err := jcs.Transform(raw)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("sha256:%x", sha256.Sum256(canonical)), nil
+}
+
+func renderBindings(declaration []*ioriv1.EnvBinding, plan *effectreadback.WorkloadPlan) ([]effectreadback.WorkloadRenderBinding, error) {
+	if len(plan.Bindings) != len(declaration) || len(plan.Render) != len(declaration) {
+		return nil, denied("approved binding set differs from the declared binding set")
+	}
+	approved := make(map[string]statusevidence.Binding, len(plan.Bindings))
+	for _, binding := range plan.Bindings {
+		approved[binding.Slot] = binding
+	}
+	physical := make(map[string]effectreadback.WorkloadRenderBinding, len(plan.Render))
+	files := make(map[string]bool, len(plan.Render))
+	for _, entry := range plan.Render {
+		if files[entry.FileName] || !identifier.MatchString(entry.FileName) || !validVaultPath(entry.VaultDataPath, 2048) ||
+			!strings.Contains(entry.VaultDataPath, "/data/") {
+			return nil, denied("approved Vault path or binding file is outside the supported render profile")
+		}
+		files[entry.FileName] = true
+		physical[entry.Slot] = entry
+	}
+	for _, declared := range declaration {
+		slot := declared.GetEnvName()
+		binding, approvedSlot := approved[slot]
+		entry, renderSlot := physical[slot]
+		if !approvedSlot || !renderSlot || binding.Kind != declared.GetKind() || binding.ID != declared.GetRef().GetId() ||
+			binding.Version != declared.GetRef().GetVersion() || entry.EnvName != slot || entry.Key != declared.GetKey() {
+			return nil, denied("approved kind, version, key or environment slot differs from the declaration")
+		}
+	}
+	entries := slices.Clone(plan.Render)
+	slices.SortFunc(entries, compareRenderSlot)
+	return entries, nil
+}
+
+func compareRenderSlot(left, right effectreadback.WorkloadRenderBinding) int {
+	return cmp.Compare(left.Slot, right.Slot)
+}
+
+func validVaultPath(value string, limit int) bool {
+	if len(value) > limit {
+		return false
+	}
+	for part := range strings.SplitSeq(value, "/") {
+		if !identifier.MatchString(part) {
+			return false
+		}
+	}
+	return true
+}

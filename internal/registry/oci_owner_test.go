@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -43,6 +44,41 @@ func TestOCIBackendResolvesIndexedPlatformsAndLaunch(t *testing.T) {
 	}
 	f.checkPaths(t, ociTestPath("manifests", index), ociTestPath("manifests", amdManifest),
 		ociTestPath("blobs", amdConfig), ociTestPath("manifests", armManifest), ociTestPath("blobs", armConfig))
+}
+
+func TestOCIBackendReadLaunchImage(t *testing.T) {
+	fixture := newOCIFixture(t)
+	amdConfig, amdManifest := fixture.image("amd64", "", map[string]any{"Entrypoint": []string{"/bin/amd"}})
+	_, armManifest := fixture.image("arm64", "", map[string]any{"Entrypoint": []string{"/bin/arm"}})
+	index := fixture.index(fixture.platform(armManifest, "arm64", ""), fixture.platform(amdManifest, "amd64", ""))
+	ref := fixture.backend.Host() + "/" + testOCIRepo + "@" + index
+	image, err := fixture.backend.ReadLaunchImage(t.Context(), ref, "linux/amd64")
+	if err != nil || image.Reference != ref || image.Platform != "linux/amd64" ||
+		image.ManifestDigest != amdManifest || image.ConfigDigest != amdConfig || ociDigest(image.Config) != amdConfig {
+		t.Fatalf("wrong verified image metadata: %+v: %v", image, err)
+	}
+	fixture.checkPaths(t, ociTestPath("manifests", index), ociTestPath("manifests", amdManifest), ociTestPath("blobs", amdConfig))
+	if _, err := fixture.backend.ReadLaunchImage(t.Context(), ref, "linux/386"); !errors.Is(err, ErrInvalidLaunch) {
+		t.Fatalf("missing indexed platform returned %v", err)
+	}
+	if _, err := fixture.backend.ReadLaunchImage(t.Context(), "different.test/"+testOCIRepo+"@"+index, "linux/amd64"); !errors.Is(err, ErrInvalidLaunch) {
+		t.Fatalf("different origin returned %v", err)
+	}
+	for _, path := range []string{ociTestPath("manifests", amdManifest), ociTestPath("blobs", amdConfig)} {
+		fixture.mu.Lock()
+		original := fixture.objects[path]
+		modified := original
+		modified.raw = append([]byte{}, original.raw...)
+		modified.raw[0] ^= 1
+		fixture.objects[path] = modified
+		fixture.mu.Unlock()
+		if image, err := fixture.backend.ReadLaunchImage(t.Context(), ref, "linux/amd64"); !errors.Is(err, ErrUnavailable) || len(image.Config) != 0 {
+			t.Errorf("divergent OCI bytes at %s returned %v", path, err)
+		}
+		fixture.mu.Lock()
+		fixture.objects[path] = original
+		fixture.mu.Unlock()
+	}
 }
 
 func TestOCIBackendLaunchOverridesAreIndependent(t *testing.T) {

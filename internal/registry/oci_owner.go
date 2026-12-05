@@ -87,6 +87,74 @@ type ociDescriptor struct {
 	size              int64
 }
 
+// LaunchImage identifies the verified platform manifest and its OCI config.
+// Reference is the original immutable reference, which may name an OCI index.
+type LaunchImage struct {
+	Reference, Platform          string
+	ManifestDigest, ConfigDigest string
+	Config                       []byte
+}
+
+// ReadLaunchImage resolves the exact configured registry, immutable reference
+// and platform for a renderer. Image config bytes are only returned after the
+// index, manifest and descriptor checks used by the manifest owner.
+func (o *OCIBackend) ReadLaunchImage(ctx context.Context, reference, platform string) (LaunchImage, error) {
+	if o == nil || o.http == nil {
+		return LaunchImage{}, ErrUnavailable
+	}
+	image, err := spec.ParseImage(reference)
+	platforms, valid := normalizePlatforms([]string{platform})
+	if err != nil || image.Registry != o.Host() || !valid {
+		return LaunchImage{}, ErrInvalidLaunch
+	}
+	ctx, cancel := context.WithTimeout(ctx, o.timeout)
+	defer cancel()
+	raw, mediaType, result := o.read(ctx, image.Repository, "manifests", ociDescriptor{digest: image.Digest})
+	if result != ociConfirmed {
+		return LaunchImage{}, launchImageError(result)
+	}
+	document, result := ociDocument(raw, mediaType)
+	if result != ociConfirmed {
+		return LaunchImage{}, launchImageError(result)
+	}
+	manifestDigest := image.Digest
+	indexed := mediaType == imageIndexType
+	if indexed {
+		selected, ok := selectPlatforms(document, platforms, image.Digest)
+		if !ok {
+			return LaunchImage{}, ErrInvalidLaunch
+		}
+		child := selected[platform]
+		manifestDigest = child.digest
+		raw, mediaType, result = o.read(ctx, image.Repository, "manifests", child)
+		if result != ociConfirmed {
+			return LaunchImage{}, launchImageError(result)
+		}
+		document, result = ociDocument(raw, mediaType)
+		if result != ociConfirmed {
+			return LaunchImage{}, launchImageError(result)
+		}
+	}
+	if mediaType != imageManifestType {
+		return LaunchImage{}, ErrInvalidLaunch
+	}
+	config, configDigest, _, result := o.readImageConfig(ctx, image.Repository, platform, document, indexed)
+	if result != ociConfirmed {
+		return LaunchImage{}, launchImageError(result)
+	}
+	if ctx.Err() != nil {
+		return LaunchImage{}, ErrUnavailable
+	}
+	return LaunchImage{Reference: reference, Platform: platform, ManifestDigest: manifestDigest, ConfigDigest: configDigest, Config: config}, nil
+}
+
+func launchImageError(result string) error {
+	if result == ociMismatch {
+		return ErrInvalidLaunch
+	}
+	return ErrUnavailable
+}
+
 func (o *OCIBackend) Check(ctx context.Context, item manifestItem, profile PlatformProfile) manifestResult {
 	negative := func(result string) manifestResult { return manifestResult{ItemID: item.ItemID, Result: result} }
 	platforms, valid := normalizePlatforms(profile.Platforms)
@@ -302,36 +370,44 @@ func selectPlatforms(document map[string]json.RawMessage, platforms []string, ro
 
 func (o *OCIBackend) checkImage(ctx context.Context, repo, digest, platform string,
 	document map[string]json.RawMessage, indexed bool, item manifestItem) (platformResult, string) {
+	_, configDigest, image, result := o.readImageConfig(ctx, repo, platform, document, indexed)
+	if result != ociConfirmed {
+		return platformResult{}, result
+	}
+	if _, ok := ociLaunchArgv(image["config"], item.Command, item.Args); !ok {
+		return platformResult{}, ociMismatch
+	}
+	expected := strings.Split(platform, "/")
+	variant := strings.Join(expected[2:], "/")
+	return platformResult{
+		OS: expected[0], Architecture: expected[1], Variant: &variant, ManifestDigest: digest,
+		ConfigDigest: configDigest, ArgvValid: true,
+	}, ociConfirmed
+}
+
+func (o *OCIBackend) readImageConfig(ctx context.Context, repo, platform string,
+	document map[string]json.RawMessage, indexed bool) ([]byte, string, map[string]json.RawMessage, string) {
 	config, valid := decodeOCIDescriptor(document["config"], ociConfigType)
 	layers, validLayers := ociManifestLayers(document)
 	if !valid || !validLayers {
-		return platformResult{}, ociMismatch
+		return nil, "", nil, ociMismatch
 	}
 	raw, _, result := o.read(ctx, repo, "blobs", config)
 	if result != ociConfirmed {
-		return platformResult{}, result
+		return nil, "", nil, result
 	}
 	image, valid := decodeOCIObject(raw)
 	identity, explicitVariant := readOCIPlatform(image)
 	expected := strings.Split(platform, "/")
 	if !valid || len(identity) < 2 || identity[0] != expected[0] || identity[1] != expected[1] ||
 		!ociImageHasRootFS(image, layers) {
-		return platformResult{}, ociMismatch
+		return nil, "", nil, ociMismatch
 	}
-	variant := ""
-	if len(expected) == 3 {
-		variant = expected[2]
-	}
+	variant := strings.Join(expected[2:], "/")
 	if (explicitVariant || !indexed) && strings.Join(identity[2:], "/") != variant {
-		return platformResult{}, ociMismatch
+		return nil, "", nil, ociMismatch
 	}
-	if _, ok := ociLaunchArgv(image["config"], item.Command, item.Args); !ok {
-		return platformResult{}, ociMismatch
-	}
-	return platformResult{
-		OS: expected[0], Architecture: expected[1], Variant: &variant, ManifestDigest: digest,
-		ConfigDigest: config.digest, ArgvValid: true,
-	}, ociConfirmed
+	return raw, config.digest, image, ociConfirmed
 }
 
 func ociManifestLayers(document map[string]json.RawMessage) ([]ociDescriptor, bool) {

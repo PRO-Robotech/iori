@@ -1,0 +1,300 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package deploymentrender
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/launchadmission"
+	"github.com/PRO-Robotech/iori/internal/registry"
+	"github.com/PRO-Robotech/iori/internal/spec"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+func TestRenderApprovedSlot(t *testing.T) {
+	cfg, target, plan := renderFixture(t)
+	renderer, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Labels["app"] = "untrusted-change"
+	change, err := renderer.Render(t.Context(), cfg.Key, target, plan)
+	if err != nil || change.Replicas != 3 {
+		t.Fatalf("render returned replicas %d and error %v", change.Replicas, err)
+	}
+	slices.Reverse(plan.Bindings)
+	slices.Reverse(plan.Render)
+	again, err := renderer.Render(t.Context(), cfg.Key, target, plan)
+	if err != nil || !bytes.Equal(again.Template, change.Template) {
+		t.Fatalf("render order changed the canonical template: %v", err)
+	}
+	var pod map[string]any
+	if err := json.Unmarshal(change.Template, &pod); err != nil {
+		t.Fatal(err)
+	}
+	metadata := pod["metadata"].(map[string]any)
+	labels := metadata["labels"].(map[string]any)
+	if !reflect.DeepEqual(labels, map[string]any{"app": "test-web", "slot": "blue"}) {
+		t.Fatalf("render used unexpected labels %v", labels)
+	}
+	annotations := metadata["annotations"].(map[string]any)
+	for name, value := range map[string]string{
+		ProfileAnnotation: plan.ProfileID, GenerationAnnotation: "7", RevisionAnnotation: "11",
+		LaunchPlanAnnotation: plan.LaunchPlanDigest, ProfileDigestAnnotation: plan.ProfileDigest,
+		vaultPrefix + "auth-path": "auth/kubernetes-cluster", vaultPrefix + "role": plan.VaultRole,
+		vaultPrefix + "service": cfg.VaultAddress, vaultPrefix + "agent-image": cfg.VaultAgentImage,
+		vaultPrefix + "ca-cert": "/vault/tls/vault-ca.pem", vaultPrefix + "tls-skip-verify": "false",
+		vaultPrefix + "agent-inject-perms-bind-00": "0400", vaultPrefix + "agent-inject-file-bind-00": "database.json",
+		vaultPrefix + "agent-inject-secret-bind-00":   "iori/data/database/db-example/5",
+		vaultPrefix + "agent-inject-template-bind-00": `{{- with secret "iori/data/database/db-example/5" -}}{{ index .Data.data "url" | toJSON }}{{- end -}}`,
+	} {
+		if annotations[name] != value {
+			t.Errorf("annotation %s is %q, wanted %q", name, annotations[name], value)
+		}
+	}
+	spec := pod["spec"].(map[string]any)
+	app := spec["containers"].([]any)[0].(map[string]any)
+	if spec["serviceAccountName"] != cfg.Key.Address.ApplicationID || spec["automountServiceAccountToken"] != false ||
+		spec["runtimeClassName"] != cfg.RuntimeClassName || spec["enableServiceLinks"] != false ||
+		!reflect.DeepEqual(spec["nodeSelector"], map[string]any{"kubernetes.io/os": "linux", "kubernetes.io/arch": "amd64"}) {
+		t.Fatalf("render did not pin the runtime and ServiceAccount: %v", spec)
+	}
+	if app["image"] != "registry.test/services/web@"+testDigest("a") || app["env"] != nil || app["envFrom"] != nil ||
+		!reflect.DeepEqual(app["command"], []any{"/opt/iori-launch-bin/iori-launch"}) ||
+		!reflect.DeepEqual(app["args"], []any{"--value-file", "DATABASE_URL=/vault/secrets/database.json", "--value-file",
+			"MODE=/vault/secrets/mode.json", "--", "/app", "literal $$(MODE)", "$$$$", ""}) {
+		t.Errorf("render changed application image or launch semantics: %v", app)
+	}
+	probe := app["readinessProbe"].(map[string]any)
+	if !reflect.DeepEqual(probe["httpGet"], map[string]any{"path": "/ready", "port": float64(8081), "scheme": "HTTP"}) ||
+		probe["periodSeconds"] != float64(5) || probe["timeoutSeconds"] != float64(2) || probe["failureThreshold"] != float64(3) {
+		t.Errorf("unexpected readiness probe: %v", probe)
+	}
+	volumes := spec["volumes"].([]any)
+	wantToken := map[string]any{"name": "vault-auth", "projected": map[string]any{"sources": []any{
+		map[string]any{"serviceAccountToken": map[string]any{"audience": plan.VaultAudience, "expirationSeconds": float64(600), "path": "token"}},
+	}}}
+	if len(volumes) != 2 || !reflect.DeepEqual(volumes[1], wantToken) {
+		t.Fatalf("unexpected Vault JWT projection: %v", volumes)
+	}
+	verifyStructuralAdmission(t, cfg, pod)
+}
+
+func TestRenderRejectsUnapprovedScopeAndInputs(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*Config, *ioriv1.ControllerTarget, *effectreadback.WorkloadPlan)
+		want   string
+	}{
+		{"inactive", func(_ *Config, target *ioriv1.ControllerTarget, _ *effectreadback.WorkloadPlan) {
+			target.Target.Mode = "pending_barrier"
+		}, "active revision"},
+		{"tampered spec", func(_ *Config, target *ioriv1.ControllerTarget, _ *effectreadback.WorkloadPlan) {
+			target.Current.Spec.Components[0].Replicas = proto.Int32(4)
+		}, "saved specification digest"},
+		{"other target", func(_ *Config, target *ioriv1.ControllerTarget, _ *effectreadback.WorkloadPlan) {
+			target.ProtectedTargets[0].TargetId = "wrong-target"
+		}, "protected inventory"},
+		{"stale revision", func(_ *Config, _ *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) {
+			plan.Scope.SpecRevision--
+		}, "does not match the slot"},
+		{"namespace replacement", func(_ *Config, _ *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) {
+			plan.NamespaceUID = "wrong-namespace"
+		}, "does not match the slot"},
+		{"service account replacement", func(_ *Config, _ *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) {
+			plan.ServiceAccountUID = "wrong-sa"
+		}, "does not match the slot"},
+		{"binding version", func(_ *Config, _ *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) {
+			plan.Bindings[0].Version = "6"
+		}, "differs from the declaration"},
+		{"binding key", func(_ *Config, _ *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) {
+			plan.Render[0].Key = "wrong-key"
+		}, "differs from the declaration"},
+		{"binding traversal", func(_ *Config, _ *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) {
+			plan.Render[0].FileName = "../database.json"
+		}, "outside the supported render profile"},
+		{"binding path changed", func(_ *Config, _ *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) {
+			plan.Render[0].VaultDataPath += "/wrong"
+		}, "approved digest"},
+		{"foreign image metadata", func(cfg *Config, _ *ioriv1.ControllerTarget, _ *effectreadback.WorkloadPlan) {
+			image := cfg.ImageSource.(testImageSource).image
+			image.Reference = "registry.test/foreign/app@" + image.ManifestDigest
+			cfg.ImageSource = testImageSource{image}
+		}, "verified OCI launch metadata"},
+		{"tampered config bytes", func(cfg *Config, _ *ioriv1.ControllerTarget, _ *effectreadback.WorkloadPlan) {
+			image := cfg.ImageSource.(testImageSource).image
+			image.Config = []byte(`{"config":{"Entrypoint":["/swapped"]}}`)
+			cfg.ImageSource = testImageSource{image}
+		}, "valid launcher argv"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, target, plan := renderFixture(t)
+			tc.mutate(&cfg, target, plan)
+			renderer, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			change, err := renderer.Render(t.Context(), cfg.Key, target, plan)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || len(change.Template) != 0 {
+				t.Fatalf("render returned template size %d and error %v, wanted %q", len(change.Template), err, tc.want)
+			}
+		})
+	}
+}
+
+func TestRenderWorkerEmptyArgsAndManagedRoute(t *testing.T) {
+	cfg, target, plan := renderFixture(t)
+	component := target.Current.Spec.Components[0]
+	component.Route = &ioriv1.ExternalRef{Id: "route-1", Version: "1"}
+	setSpecDigest(t, target)
+	renderer, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := renderer.Render(t.Context(), cfg.Key, target, plan); !errors.Is(err, workloadfence.ErrDenied) ||
+		!strings.Contains(err.Error(), "two-slot traffic") {
+		t.Fatalf("unsupported managed route got %v", err)
+	}
+	component.Route, component.ContainerPort, component.ReadinessProbe, component.Bindings = nil, nil, nil, nil
+	component.Kind = "worker"
+	component.Args = &ioriv1.StringValues{Values: []string{}}
+	setSpecDigest(t, target)
+	plan.Bindings, plan.Render = nil, nil
+	plan.LaunchPlanDigest, err = LaunchPlanDigest(cfg.ImageSource.(testImageSource).image, cfg.CarrierImage, nil, []string{"/app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	change, err := renderer.Render(t.Context(), cfg.Key, target, plan)
+	if err != nil || !bytes.Contains(change.Template, []byte(`"args":["--","/app"]`)) || bytes.Contains(change.Template, []byte(`"readinessProbe"`)) {
+		t.Fatalf("worker empty args returned %v with unexpected template", err)
+	}
+}
+
+func verifyStructuralAdmission(t *testing.T, cfg Config, pod map[string]any) {
+	t.Helper()
+	handler, err := launchadmission.New(launchadmission.Config{
+		Namespaces: []string{cfg.Object.Namespace}, CarrierImage: cfg.CarrierImage, VaultAgentImage: cfg.VaultAgentImage,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod["apiVersion"], pod["kind"] = "v1", "Pod"
+	pod["metadata"].(map[string]any)["namespace"] = cfg.Object.Namespace
+	data, err := json.Marshal(map[string]any{
+		"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview",
+		"request": map[string]any{
+			"uid": "fixture", "kind": map[string]any{"version": "v1", "kind": "Pod"},
+			"resource":  map[string]any{"version": "v1", "resource": "pods"},
+			"operation": "CREATE", "namespace": cfg.Object.Namespace, "object": pod,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/mutate", bytes.NewReader(data))
+	request.Header.Set("Content-Type", "application/json")
+	reply := httptest.NewRecorder()
+	handler.ServeHTTP(reply, request)
+	if reply.Code != http.StatusOK || !bytes.Contains(reply.Body.Bytes(), []byte(`"allowed":true`)) {
+		t.Fatalf("installed structural webhook rejected the pre-Injector template: %s", reply.Body.String())
+	}
+}
+
+type testImageSource struct{ image registry.LaunchImage }
+
+func (s testImageSource) ReadLaunchImage(context.Context, string, string) (registry.LaunchImage, error) {
+	return s.image, nil
+}
+
+func testDigest(fill string) string { return "sha256:" + strings.Repeat(fill, 64) }
+
+func renderFixture(t *testing.T) (Config, *ioriv1.ControllerTarget, *effectreadback.WorkloadPlan) {
+	t.Helper()
+	address := store.Address{
+		AccountID: "acc0123456789abcdefg", ProjectID: "prj0123456789abcdefg",
+		ApplicationID: "iap-0123456789abcdefg", EnvironmentID: "ien-0123456789abcdefg",
+	}
+	image := registry.LaunchImage{
+		Reference: "registry.test/services/web@" + testDigest("b"), Platform: "linux/amd64", ManifestDigest: testDigest("a"),
+		Config: []byte(`{"config":{"Entrypoint":["/app"],"Cmd":["literal $(MODE)","$$",""]}}`),
+	}
+	image.ConfigDigest = fmt.Sprintf("sha256:%x", sha256.Sum256(image.Config))
+	cfg := Config{
+		Key:         workloadfence.Key{InstallationID: "test", OwnerID: "owner", Address: address, TargetID: "slot-blue"},
+		Object:      workloadfence.Object{Namespace: address.AccountID, NamespaceUID: "namespace-uid", ClusterID: "cluster-a", Name: "test-web-blue", UID: "slot-uid"},
+		ComponentID: "test-web", ServiceAccountUID: "app-sa-uid", ImageSource: testImageSource{image},
+		CarrierImage: "registry.test/platform/launcher@" + testDigest("c"), VaultAgentImage: "registry.test/platform/vault@" + testDigest("d"),
+		VaultAddress: "https://vault.test:8200", VaultTLSSecret: "vault-ca", VaultTLSCAFile: "vault-ca.pem", RuntimeClassName: "restricted",
+		Labels: map[string]string{"app": "test-web", "slot": "blue"}, RunAsUser: 10001, RunAsGroup: 10002,
+	}
+	resolvedTarget := store.FenceTarget{Kind: "workloads", TargetID: cfg.Key.TargetID}
+	_, digest, _ := store.CanonicalFenceTargets([]store.FenceTarget{resolvedTarget})
+	target := &ioriv1.ControllerTarget{
+		Target: &ioriv1.ControllerTargetSummary{
+			Address: &ioriv1.EnvironmentAddress{
+				AccountId: address.AccountID, ProjectId: address.ProjectID, ApplicationId: address.ApplicationID, EnvironmentId: address.EnvironmentID,
+			},
+			Mode: "active", Generation: 7, Revision: proto.Int64(11),
+		},
+		PlanState: "usable", ProtectedTargetsDigest: digest,
+		ProtectedTargets: []*ioriv1.FenceTarget{{Kind: resolvedTarget.Kind, TargetId: resolvedTarget.TargetID}},
+		Current: &ioriv1.SpecSnapshot{Revision: 11, NormalizationVersion: spec.Version3, Spec: &ioriv1.ApplicationSpec{
+			SchemaVersion: "1", Components: []*ioriv1.ComponentSpec{{
+				ComponentId: cfg.ComponentID, Image: image.Reference, Kind: "web", Replicas: proto.Int32(3), ContainerPort: proto.Int32(8081),
+				ReadinessProbe: &ioriv1.Probe{Path: "/ready", Port: 8081},
+				Bindings: []*ioriv1.EnvBinding{
+					{Kind: "config", EnvName: "MODE", Ref: &ioriv1.ExternalRef{Id: "icf-0123456789abcdefg", Version: "2"}, Key: "mode"},
+					{Kind: "database", EnvName: "DATABASE_URL", Ref: &ioriv1.ExternalRef{Id: "db-example", Version: "5"}, Key: "url"},
+				},
+			}},
+		}},
+	}
+	setSpecDigest(t, target)
+	plan := &effectreadback.WorkloadPlan{
+		Scope:  statusevidence.Scope{Address: address, AssignmentGeneration: 7, SpecRevision: 11, ProtectedTargetsDigest: digest},
+		Target: resolvedTarget, ComponentID: cfg.ComponentID, ProfileID: "profile-11",
+		ClusterID: cfg.Object.ClusterID, NamespaceUID: cfg.Object.NamespaceUID, ServiceAccountUID: cfg.ServiceAccountUID,
+		VaultAuthMount: "kubernetes-cluster", VaultRole: "workload-11", VaultAudience: "urn:iori:vault:profile-11", ProfileDigest: testDigest("e"),
+		Bindings: []statusevidence.Binding{
+			{Kind: "database", ID: "db-example", Version: "5", Slot: "DATABASE_URL"},
+			{Kind: "config", ID: "icf-0123456789abcdefg", Version: "2", Slot: "MODE"},
+		},
+		Render: []effectreadback.WorkloadRenderBinding{
+			{Slot: "DATABASE_URL", EnvName: "DATABASE_URL", Key: "url", FileName: "database.json", VaultDataPath: "iori/data/database/db-example/5"},
+			{Slot: "MODE", EnvName: "MODE", Key: "mode", FileName: "mode.json", VaultDataPath: "iori/data/config/mode/2"},
+		},
+	}
+	var err error
+	plan.LaunchPlanDigest, err = LaunchPlanDigest(image, cfg.CarrierImage, plan.Render, []string{"/app", "literal $(MODE)", "$$", ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg, target, plan
+}
+
+func setSpecDigest(t *testing.T, target *ioriv1.ControllerTarget) {
+	t.Helper()
+	normalized, err := spec.NormalizeV1(target.Current.Spec, target.Current.NormalizationVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target.Current.SpecDigest = normalized.Digest
+}
