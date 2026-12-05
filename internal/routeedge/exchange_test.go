@@ -107,6 +107,9 @@ func TestExchangeFramingRejectsIncompleteOrAmbiguousResponse(t *testing.T) {
 		{"incomplete content length", "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nbody"},
 		{"incomplete chunks", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n"},
 		{"unterminated trailer block", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n"},
+		{"declared trailer", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Extra\r\n\r\n4\r\nbody\r\n0\r\nX-Extra: tail\r\n\r\n"},
+		{"undeclared trailer", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\nX-Extra: tail\r\n\r\n"},
+		{"invalid no content framing", "HTTP/1.1 204 No Content\r\nContent-Length: 8\r\n\r\nunframed"},
 		{"close delimited", "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nbody"},
 		{"ambiguous transfer", "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n"},
 		{"oversized content length", "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nlong body"},
@@ -137,7 +140,7 @@ func TestExchangeFramingReturnsCompleteResponse(t *testing.T) {
 		wantLength string
 	}{
 		{"content length", "GET", 200, "Content-Length: 4\r\n\r\nbody", "body", "4"},
-		{"chunked", "GET", 200, "Transfer-Encoding: chunked\r\nTrailer: X-Extra\r\n\r\n4\r\nbody\r\n0\r\nX-Extra: private\r\n\r\n", "body", ""},
+		{"chunked", "GET", 200, "Transfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n", "body", ""},
 		{"head", "HEAD", 200, "Content-Length: 123\r\n\r\n", "", "123"},
 		{"no content", "GET", 204, "\r\n", "", ""},
 		{"not modified", "GET", 304, "Content-Length: 123\r\n\r\n", "", "123"},

@@ -30,6 +30,8 @@ var edgeTestBackend = routeledger.Backend{ClusterID: "cluster-a", NamespaceUID: 
 type edgeTestLedger struct {
 	admitError    error
 	completeError error
+	afterAdmit    func()
+	recoverHTTP   bool
 	admitted      atomic.Int32
 	completed     atomic.Int32
 	stopped       atomic.Int32
@@ -40,6 +42,9 @@ func (l *edgeTestLedger) Admit(_ context.Context, scope routeledger.Scope, id st
 	l.admitted.Add(1)
 	if l.admitError != nil {
 		return routeledger.Claim{}, l.admitError
+	}
+	if l.afterAdmit != nil {
+		l.afterAdmit()
 	}
 	return routeledger.Claim{
 		Scope: scope, Fence: routeledger.Fence{Generation: 2, Revision: 3}, EdgeVersion: 11,
@@ -56,6 +61,15 @@ func (l *edgeTestLedger) CompleteHTTP(_ context.Context, _ routeledger.Scope, cl
 	l.completed.Add(1)
 	l.records <- routeledger.RecordedHTTP{Claim: claim, Outcome: outcome}
 	return l.completeError
+}
+
+func (l *edgeTestLedger) LookupHTTP(context.Context, routeledger.Scope, string) (routeledger.RecordedHTTP, error) {
+	if !l.recoverHTTP {
+		return routeledger.RecordedHTTP{}, routeledger.ErrUnavailable
+	}
+	record := <-l.records
+	l.records <- record
+	return record, nil
 }
 
 type edgeTestSandbox struct {
@@ -107,6 +121,9 @@ func TestIngressDispatchAndCompletion(t *testing.T) {
 		resolveError     error
 		verifyError      error
 		completionError  error
+		recoverHTTP      bool
+		cancelAdmission  bool
+		chunked          bool
 		wantStatus       int
 		admitted, opened int32
 		verified         int32
@@ -114,21 +131,30 @@ func TestIngressDispatchAndCompletion(t *testing.T) {
 		stopped          int32
 	}{
 		{name: "public HTTPS exact outcome", wantStatus: 200, admitted: 1, opened: 1, verified: 1, completed: 1},
+		{name: "chunked ingress normalizes and closes connection", body: "sample", chunked: true, wantStatus: 200, admitted: 1, opened: 1, verified: 1, completed: 1},
 		{name: "wrong Host", host: "other.example.com", wantStatus: 421},
 		{name: "wrong TLS SNI", sni: "other.example.com", wantStatus: 421},
 		{name: "oversized request", body: strings.Repeat("x", 33), wantStatus: 413},
 		{name: "uncertain admission opens no stream", admitError: routeledger.ErrUnavailable, wantStatus: 503, admitted: 1},
 		{name: "unresolved binding stops before dispatch", resolveError: errors.New("locator unavailable"), wantStatus: 503, admitted: 1, stopped: 1},
+		{name: "cancellation after admission stops without success", cancelAdmission: true, wantStatus: 503, admitted: 1, stopped: 1},
 		{name: "truncated response stays pending", reply: "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nshort", wantStatus: 502, admitted: 1, opened: 1},
 		{name: "runtime changed after body", verifyError: kubeobserve.ErrSandboxIdentity, wantStatus: 502, admitted: 1, opened: 1, verified: 1},
 		{name: "uncertain completion exposes no upstream reply", completionError: routeledger.ErrUnavailable, wantStatus: 503, admitted: 1, opened: 1, verified: 1, completed: 1},
+		{name: "exact read back recovers lost completion acknowledgement", completionError: routeledger.ErrUnavailable, recoverHTTP: true, wantStatus: 200, admitted: 1, opened: 1, verified: 1, completed: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := tc.reply
 			if raw == "" {
 				raw = success
 			}
-			ledger := &edgeTestLedger{admitError: tc.admitError, completeError: tc.completionError, records: make(chan routeledger.RecordedHTTP, 1)}
+			base, cancel := context.WithCancel(t.Context())
+			t.Cleanup(cancel)
+			ledger := &edgeTestLedger{admitError: tc.admitError, completeError: tc.completionError, recoverHTTP: tc.recoverHTTP,
+				records: make(chan routeledger.RecordedHTTP, 1)}
+			if tc.cancelAdmission {
+				ledger.afterAdmit = cancel
+			}
 			relay := &edgeTestSandbox{reply: raw, verifyError: tc.verifyError, requests: make(chan *http.Request, 1)}
 			scope := routeledger.Scope{InstallationID: "install-a", TargetID: "edge-a", RouteID: "route-a", RouteVersion: "v1",
 				Address: store.Address{AccountID: "account-a", ProjectID: "project-a", ApplicationID: "iap-00000000000000011", EnvironmentID: "ien-00000000000000021"}}
@@ -144,6 +170,7 @@ func TestIngressDispatchAndCompletion(t *testing.T) {
 			}
 
 			server := httptest.NewUnstartedServer(handler)
+			server.Config.BaseContext = func(net.Listener) context.Context { return base }
 			server.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
 			server.StartTLS()
 			t.Cleanup(server.Close)
@@ -164,6 +191,10 @@ func TestIngressDispatchAndCompletion(t *testing.T) {
 			if tc.host != "" {
 				request.Host = tc.host
 			}
+			if tc.chunked {
+				request.ContentLength = -1
+				request.TransferEncoding = []string{"chunked"}
+			}
 			request.Header.Set(RequestIDHeader, "fake-client")
 			request.Header.Set("X-Forwarded-Host", "spoofed.example.com")
 			request.Header.Set("X-Forwarded-Proto", "http")
@@ -176,6 +207,9 @@ func TestIngressDispatchAndCompletion(t *testing.T) {
 			if err != nil || reply.StatusCode != tc.wantStatus {
 				t.Fatalf("HTTP %d %q, err=%v, want %d", reply.StatusCode, body, err, tc.wantStatus)
 			}
+			if tc.chunked && !reply.Close {
+				t.Fatal("normalized chunked ingress left the connection reusable")
+			}
 			if ledger.admitted.Load() != tc.admitted || relay.opened.Load() != tc.opened ||
 				relay.verified.Load() != tc.verified || ledger.completed.Load() != tc.completed || ledger.stopped.Load() != tc.stopped {
 				t.Fatalf("admit/open/verify/complete/stop = %d/%d/%d/%d/%d", ledger.admitted.Load(),
@@ -187,6 +221,7 @@ func TestIngressDispatchAndCompletion(t *testing.T) {
 				}
 				upstream := <-relay.requests
 				if upstream.Host != edgeTestHost || upstream.RequestURI != "/resource?key=a" ||
+					upstream.ContentLength != int64(len(tc.body)) || len(upstream.TransferEncoding) != 0 ||
 					upstream.Header.Get(RequestIDHeader) != "" || upstream.Header.Get("X-Forwarded-Host") != "" ||
 					upstream.Header.Get("X-Forwarded-Proto") != "https" {
 					t.Fatalf("unexpected dispatch headers or URI: %q %v", upstream.RequestURI, upstream.Header)

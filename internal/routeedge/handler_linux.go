@@ -32,6 +32,7 @@ type Ledger interface {
 	Admit(context.Context, routeledger.Scope, string) (routeledger.Claim, error)
 	Finish(context.Context, routeledger.Scope, routeledger.Claim) error
 	CompleteHTTP(context.Context, routeledger.Scope, routeledger.Claim, routeledger.HTTPOutcome) error
+	LookupHTTP(context.Context, routeledger.Scope, string) (routeledger.RecordedHTTP, error)
 }
 
 type Sandbox interface {
@@ -89,6 +90,11 @@ func validHostname(name string) bool {
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cfg := h.config
+	if r.ProtoMajor == 1 && len(r.TransferEncoding) != 0 {
+		// net/http normalizes chunked framing before calling the handler. Do
+		// not reuse that incoming connection after the normalized request.
+		w.Header().Set("Connection", "close")
+	}
 	if r.TLS == nil || !r.TLS.HandshakeComplete || r.TLS.Version < tls.VersionTLS13 ||
 		r.TLS.ServerName != cfg.Hostname || (r.Host != cfg.Hostname && r.Host != cfg.Hostname+":443") {
 		http.Error(w, "misdirected HTTPS request", http.StatusMisdirectedRequest)
@@ -135,6 +141,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer stop()
 	if ctx.Err() != nil {
 		_ = cfg.Ledger.Finish(dispatch, cfg.Scope, claim)
+		http.Error(w, "route unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	target, err := cfg.Resolve(dispatch, claim.Backend)
@@ -153,7 +160,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	outcome.StartedAt = startedAt
-	if err := cfg.Ledger.CompleteHTTP(dispatch, cfg.Scope, claim, outcome); err != nil {
+	if !h.confirmOutcome(dispatch, claim, outcome) {
 		http.Error(w, "route unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -167,6 +174,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(reply.body) != 0 {
 		_, _ = w.Write(reply.body)
 	}
+}
+
+func (h *Handler) confirmOutcome(ctx context.Context, claim routeledger.Claim, outcome routeledger.HTTPOutcome) bool {
+	err := h.config.Ledger.CompleteHTTP(ctx, h.config.Scope, claim, outcome)
+	if err == nil {
+		return true
+	}
+	if !errors.Is(err, routeledger.ErrUnavailable) {
+		return false
+	}
+	// An uncertain write can be read back without dispatching a second request.
+	stored, err := h.config.Ledger.LookupHTTP(ctx, h.config.Scope, claim.RequestID)
+	return err == nil && stored.Claim == claim && stored.Outcome == outcome
 }
 
 func forward(ctx context.Context, target Target, request *http.Request, limit int64) (httpReply, routeledger.HTTPOutcome, error) {
