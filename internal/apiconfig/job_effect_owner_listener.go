@@ -18,15 +18,24 @@ const (
 )
 
 type jobOwnerListener struct {
-	ControllerListener
-	PeerURI string `json:"peerUri"`
+	Address         string `json:"address"`
+	CertificateFile string `json:"certificateFile"`
+	KeyFile         string `json:"keyFile"`
+	ClientCAFile    string `json:"clientCAFile"`
+	PeerURI         string `json:"peerUri"`
+}
+
+func jobListener(profile ControllerListener, peerURI string) jobOwnerListener {
+	return jobOwnerListener{Address: profile.Address, CertificateFile: profile.CertificateFile,
+		KeyFile: profile.KeyFile, ClientCAFile: profile.ClientCAFile, PeerURI: peerURI}
 }
 
 func (cfg jobOwnerListener) open(name string, timeout time.Duration) (*http.Server, error) {
 	if !ownerhttp.ValidPeerURI(cfg.PeerURI) {
 		return nil, fmt.Errorf("%s requires an exact SPIFFE peer URI", name)
 	}
-	server, err := ownerListener(cfg.ControllerListener, name, timeout)
+	server, err := ownerListener(ControllerListener{Address: cfg.Address, CertificateFile: cfg.CertificateFile,
+		KeyFile: cfg.KeyFile, ClientCAFile: cfg.ClientCAFile}, name, timeout)
 	if err != nil {
 		return nil, err
 	}

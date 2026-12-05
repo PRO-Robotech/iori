@@ -44,9 +44,18 @@ type jobEffectConfiguration struct {
 }
 
 type jobAdmissionProfile struct {
-	jobOwnerListener
-	Writer       jobadmission.Identity `json:"writer"`
-	StatusWriter jobadmission.Identity `json:"statusWriter"`
+	Address         string                `json:"address"`
+	CertificateFile string                `json:"certificateFile"`
+	KeyFile         string                `json:"keyFile"`
+	ClientCAFile    string                `json:"clientCAFile"`
+	PeerURI         string                `json:"peerUri"`
+	Writer          jobadmission.Identity `json:"writer"`
+	StatusWriter    jobadmission.Identity `json:"statusWriter"`
+}
+
+func (cfg jobAdmissionProfile) listener() jobOwnerListener {
+	return jobOwnerListener{Address: cfg.Address, CertificateFile: cfg.CertificateFile, KeyFile: cfg.KeyFile,
+		ClientCAFile: cfg.ClientCAFile, PeerURI: cfg.PeerURI}
 }
 
 type jobOwnerSlot struct {
@@ -68,8 +77,10 @@ type jobOwnerKubernetes struct {
 }
 
 type jobAuthorityProfile struct {
-	ReadOwner
-	Path string `json:"path"`
+	Origin  string `json:"origin"`
+	Path    string `json:"path"`
+	PeerURI string `json:"peerUri"`
+	TLS     MTLS   `json:"tls"`
 }
 
 // OpenJobEffectOwner prepares the external Job owner and its private listeners.
@@ -89,7 +100,7 @@ func OpenJobEffectOwner(ctx context.Context, path string) (control, reader, webh
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	control, err = (jobOwnerListener{ControllerListener: cfg.Control, PeerURI: cfg.Controller.ControlPeerURI}).open("Job effect control", budget)
+	control, err = jobListener(cfg.Control, cfg.Controller.ControlPeerURI).open("Job effect control", budget)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -98,7 +109,7 @@ func OpenJobEffectOwner(ctx context.Context, path string) (control, reader, webh
 		return nil, nil, nil, nil, err
 	}
 	if cfg.Webhook != nil {
-		webhook, err = cfg.Webhook.open("Job admission webhook", jobAdmissionTimeout)
+		webhook, err = cfg.Webhook.listener().open("Job admission webhook", jobAdmissionTimeout)
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
@@ -229,7 +240,8 @@ func (cfg jobEffectConfiguration) authorityClients(timeout time.Duration, peers 
 		return nil, nil, err
 	}
 	peers = append(peers, controller.ClientCertificate.Leaf.URIs[0].String())
-	transport, err := loadWorkloadOwnerTransport(cfg.Authority.ReadOwner, timeout, peers...)
+	transport, err := loadWorkloadOwnerTransport(ReadOwner{Origin: cfg.Authority.Origin, PeerURI: cfg.Authority.PeerURI,
+		TLS: cfg.Authority.TLS}, timeout, peers...)
 	if err != nil {
 		return nil, nil, err
 	}
