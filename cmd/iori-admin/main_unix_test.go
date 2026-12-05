@@ -94,7 +94,10 @@ func TestCloseRejectsUnpinnedPeerAndUnprotectedInputs(t *testing.T) {
 	write := func(name string, raw []byte, mode os.FileMode) string {
 		t.Helper()
 		path := filepath.Join(protectedTestDirectory(t), name)
-		if err := os.WriteFile(path, raw, mode); err != nil {
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil {
 			t.Fatal(err)
 		}
 		return path

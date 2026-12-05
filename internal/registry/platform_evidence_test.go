@@ -137,7 +137,7 @@ func TestCheckWithPlatformEvidenceUsesCurrentTrust(t *testing.T) {
 	primary.plan.Store(plan(earliest))
 	secondary.plan.Store(plan(earliest.Add(time.Minute)))
 	failed, until, evidence, err := client.CheckWithPlatformEvidence(t.Context(), env, application)
-	if failed != "" || err != nil || len(evidence) != 2 || !until.After(time.Now()) || until.After(earliest) {
+	if failed != "" || err != nil || len(evidence) != 2 || !until.After(time.Now()) || until.UTC().After(earliest.UTC()) {
 		t.Fatalf("current trust returned %q, %s, %+v, %v", failed, until, evidence, err)
 	}
 	secondary.plan.Store(plan(now.Add(-time.Second)))

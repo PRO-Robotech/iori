@@ -178,7 +178,11 @@ func writeTLSFiles(t *testing.T, directory string) (string, string) {
 func writeFile(t *testing.T, directory, name string, data []byte, mode os.FileMode) string {
 	t.Helper()
 	path := filepath.Join(directory, name)
-	if err := os.WriteFile(path, data, mode); err != nil {
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Fixtures exercise the requested mode even with a restrictive process umask.
+	if err := os.Chmod(path, mode); err != nil {
 		t.Fatal(err)
 	}
 	return path
