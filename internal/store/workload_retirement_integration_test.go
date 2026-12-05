@@ -205,6 +205,15 @@ func TestWorkloadRetirementStore(t *testing.T) {
 
 		receipt := acceptLegacyWorkloadStatus(t, repo, report)
 		assertWorkloadRetirementStatus(t, repo, address, receipt, first, false, nil)
+		var legacyCount int
+		err = repo.protected(t.Context(), address, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+			err := tx.QueryRow(t.Context(), `SELECT count(*) FROM iori.workload_retirements
+				WHERE (account_id, project_id, application_id, environment_id) = ($1,$2,$3,$4)`, address.args()...).Scan(&legacyCount)
+			return true, err
+		})
+		if err != nil || legacyCount != 0 {
+			t.Fatalf("legacy reader must only see open episodes: count=%d (%v)", legacyCount, err)
+		}
 		for _, evidence := range report.WorkloadRetirements {
 			var operation, snapshot, digest string
 			var measured time.Time

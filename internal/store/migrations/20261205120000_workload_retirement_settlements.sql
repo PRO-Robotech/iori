@@ -32,6 +32,14 @@ CREATE INDEX workload_retirements_open ON iori.workload_retirements
     (account_id, project_id, application_id, environment_id, removed_at_revision, component_id)
     WHERE settled_at_revision IS NULL;
 
+-- Runtime reads expose pending work. Older readers also see only open episodes
+-- while the schema owner retains access to the settlement provenance.
+ALTER POLICY tenant_scope ON iori.workload_retirements USING (
+    account_id = pg_catalog.current_setting('iori.account_id', true)
+    AND project_id = pg_catalog.current_setting('iori.project_id', true)
+    AND settled_at_revision IS NULL
+);
+
 -- +goose StatementBegin
 CREATE OR REPLACE FUNCTION iori.guard_workload_retirement_readiness() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog
@@ -196,6 +204,10 @@ $function$;
 -- +goose StatementEnd
 
 DROP INDEX iori.workload_retirements_open;
+ALTER POLICY tenant_scope ON iori.workload_retirements USING (
+    account_id = pg_catalog.current_setting('iori.account_id', true)
+    AND project_id = pg_catalog.current_setting('iori.project_id', true)
+);
 ALTER TABLE iori.workload_retirements
     DROP CONSTRAINT workload_retirement_settlement_observation,
     DROP CONSTRAINT workload_retirement_settlement_shape,
