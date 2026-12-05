@@ -27,11 +27,11 @@ import (
 // Start. The same process serves the read-only mTLS endpoint. The journal
 // owns one epoch until Close and cannot reopen it after a process exit.
 type ManifestBirthJournal struct {
-	mu      sync.RWMutex
-	dir     *os.File
-	scope   ManifestBirthScope
-	runtime RuntimeConfig
-	syncDir func(*os.File) error
+	mu          sync.RWMutex
+	dir         *os.File
+	scope       ManifestBirthScope
+	runtime     RuntimeConfig
+	writeRecord func(*os.File, string, []byte) error
 }
 
 // OpenManifestBirthJournal consumes a new epoch in a private directory on
@@ -54,7 +54,7 @@ func OpenManifestBirthJournal(ctx context.Context, path string, scope ManifestBi
 	if err != nil {
 		return nil, fmt.Errorf("%w: untrusted CREATE journal directory", ErrRuntimeConfig)
 	}
-	journal := &ManifestBirthJournal{dir: dir, scope: scope, runtime: runtime, syncDir: (*os.File).Sync}
+	journal := &ManifestBirthJournal{dir: dir, scope: scope, runtime: runtime, writeRecord: commitBirthJournalFile}
 	journal.runtime.Incarnation = scope.RuntimeIncarnation
 	var stat unix.Stat_t
 	if unix.Fstat(int(dir.Fd()), &stat) != nil || stat.Mode != unix.S_IFDIR|0700 || int(stat.Uid) != os.Geteuid() {
@@ -68,7 +68,7 @@ func OpenManifestBirthJournal(ctx context.Context, path string, scope ManifestBi
 	ctx, cancel := context.WithTimeout(ctx, runtime.Timeout)
 	defer cancel()
 	raw, err := encodeBirthJournalRecord(scope)
-	if err != nil || !journal.current(ctx) || writeBirthJournalFile(dir, "epoch.json", raw) != nil || dir.Sync() != nil || !journal.current(ctx) {
+	if err != nil || !journal.current(ctx) || journal.writeRecord(dir, "epoch.json", raw) != nil || !journal.current(ctx) {
 		_ = dir.Close()
 		return nil, ErrRuntimeUnavailable
 	}
@@ -127,21 +127,18 @@ func (j *ManifestBirthJournal) recordManifestBirth(ctx context.Context, birth Ma
 		return ErrRuntimeUnavailable
 	}
 	name := birth.Key.ContainerID + ".json"
-	switch err := writeBirthJournalFile(j.dir, name, raw); {
-	case err == nil:
-		if j.syncDir(j.dir) != nil {
-			// The filename is already visible. A later successful fsync
-			// cannot confirm durability after the first writeback error.
+	if err := j.writeRecord(j.dir, name, raw); err != nil {
+		if !errors.Is(err, unix.EEXIST) {
+			// A writeback or rename error may leave a visible filename even
+			// though no durable record was acknowledged. Retire the epoch
+			// before any reader can accept that file.
 			_ = j.closeLocked()
 			return ErrRuntimeUnavailable
 		}
-	case errors.Is(err, unix.EEXIST):
 		stored, readErr := readBirthJournalFile(j.dir, name)
 		if readErr != nil || !bytes.Equal(stored, raw) {
 			return ErrRuntimeUnavailable
 		}
-	default:
-		return ErrRuntimeUnavailable
 	}
 	if !j.current(ctx) {
 		return ErrRuntimeUnavailable
@@ -204,7 +201,14 @@ func encodeBirthJournalRecord(record any) ([]byte, error) {
 	return canonical, nil
 }
 
-func writeBirthJournalFile(dir *os.File, name string, raw []byte) error {
+func commitBirthJournalFile(dir *os.File, name string, raw []byte) error {
+	if err := publishBirthJournalFile(dir, name, raw); err != nil {
+		return err
+	}
+	return dir.Sync()
+}
+
+func publishBirthJournalFile(dir *os.File, name string, raw []byte) error {
 	dirFD := int(dir.Fd())
 	stage := ".create-" + uuid.NewString()
 	fd, err := unix.Openat(dirFD, stage, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)

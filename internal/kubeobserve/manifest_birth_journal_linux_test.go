@@ -190,30 +190,30 @@ func TestManifestBirthJournalClosesOnUnsafeState(t *testing.T) {
 	}
 }
 
-func TestManifestBirthJournalClosesEpochOnPostRenameSyncFailure(t *testing.T) {
+func TestManifestBirthJournalClosesEpochWhenAFailedCommitLeavesAVisibleFile(t *testing.T) {
 	path, runtime, birth, _ := birthJournalFixture(t)
 	journal, err := OpenManifestBirthJournal(t.Context(), path, birth.Key.Scope, runtime)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer journal.Close()
-	var syncCalls int
-	journal.syncDir = func(dir *os.File) error {
-		syncCalls++
-		if syncCalls == 1 {
-			return unix.EIO
+	var writes int
+	journal.writeRecord = func(dir *os.File, name string, raw []byte) error {
+		writes++
+		if err := publishBirthJournalFile(dir, name, raw); err != nil {
+			t.Fatalf("could not prepare a visible but unconfirmed commit: %v", err)
 		}
-		return dir.Sync()
+		return unix.EIO
 	}
 	if err := journal.recordManifestBirth(t.Context(), birth); !errors.Is(err, ErrRuntimeUnavailable) {
-		t.Fatalf("post-rename sync failure returned %v", err)
+		t.Fatalf("ambiguous commit failure returned %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(path, birth.Key.ContainerID+".json")); err != nil {
 		t.Fatalf("expected a visible filename after the ambiguous rename: %v", err)
 	}
 	assertNoBirth(t, journal, birth.Key)
-	if err := journal.recordManifestBirth(t.Context(), birth); !errors.Is(err, ErrRuntimeUnavailable) || syncCalls != 1 {
-		t.Fatalf("old epoch retried an ambiguous fsync: %v, sync calls %d", err, syncCalls)
+	if err := journal.recordManifestBirth(t.Context(), birth); !errors.Is(err, ErrRuntimeUnavailable) || writes != 1 {
+		t.Fatalf("old epoch retried an ambiguous commit: %v, writes %d", err, writes)
 	}
 	if reopened, err := OpenManifestBirthJournal(t.Context(), path, birth.Key.Scope, runtime); err == nil {
 		_ = reopened.Close()
