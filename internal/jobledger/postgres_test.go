@@ -64,6 +64,17 @@ func TestPostgresJobLedger(t *testing.T) {
 		if _, err := second.Close(ctx, aliasGate); !errors.Is(err, ErrConflict) {
 			t.Fatalf("noncanonical address reached existing gate: %v", err)
 		}
+		reassignedGate := nextPostgresJobGate(gate)
+		reassignedGate.Scope.OwnerID = "different-owner"
+		if _, err := second.Close(ctx, reassignedGate); !errors.Is(err, ErrConflict) {
+			t.Fatalf("owner change bypassed an unresolved reservation for the same target: %v", err)
+		}
+		if _, err := second.Open(ctx, reassignedGate); !errors.Is(err, ErrConflict) {
+			t.Fatalf("different owner opened a gate for an existing target: %v", err)
+		}
+		if pending, err := second.Pending(ctx, reassignedGate.Scope); pending != nil || !errors.Is(err, ErrConflict) {
+			t.Fatalf("aliased owner obtained a pending snapshot: %+v %v", pending, err)
+		}
 		otherGate := gate
 		otherGate.Scope.OwnerID, otherGate.Scope.TargetID = "different-owner", "different-target"
 		openPostgresJobGate(t, first, otherGate)

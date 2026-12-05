@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS iori_job_ledger.gates (
     targets_digest text COLLATE "C" NOT NULL CHECK (octet_length(targets_digest) BETWEEN 1 AND 128),
     controller_id text COLLATE "C" NOT NULL CHECK (octet_length(controller_id) BETWEEN 1 AND 1024),
     is_open boolean NOT NULL,
-    PRIMARY KEY (installation_id, environment_id, owner_id, target_id)
+    PRIMARY KEY (installation_id, environment_id, target_id)
 );
 
 CREATE TABLE IF NOT EXISTS iori_job_ledger.runs (
@@ -66,8 +66,8 @@ CREATE TABLE IF NOT EXISTS iori_job_ledger.runs (
     object_uid text COLLATE "C" CHECK (octet_length(object_uid) BETWEEN 1 AND 128),
     PRIMARY KEY (installation_id, environment_id, component_id, run_key),
     UNIQUE (cluster_id, namespace_uid, object_name),
-    FOREIGN KEY (installation_id, environment_id, owner_id, target_id)
-        REFERENCES iori_job_ledger.gates (installation_id, environment_id, owner_id, target_id),
+    FOREIGN KEY (installation_id, environment_id, target_id)
+        REFERENCES iori_job_ledger.gates (installation_id, environment_id, target_id),
     CHECK ((state = 'reserved' AND object_uid IS NULL)
         OR (state = 'created' AND object_uid IS NOT NULL)
         OR (state = 'fenced' AND object_uid IS NOT NULL AND fence_claimed))
@@ -151,11 +151,11 @@ BEGIN
     END IF;
 
     SELECT * INTO gate FROM iori_job_ledger.gates AS current
-    WHERE (current.installation_id, current.environment_id, current.owner_id, current.target_id) =
-          (NEW.installation_id, NEW.environment_id, NEW.owner_id, NEW.target_id)
+    WHERE (current.installation_id, current.environment_id, current.target_id) =
+          (NEW.installation_id, NEW.environment_id, NEW.target_id)
     FOR SHARE;
-    IF NOT FOUND OR (NEW.account_id, NEW.project_id, NEW.application_id) IS DISTINCT FROM
-                    (gate.account_id, gate.project_id, gate.application_id) THEN
+    IF NOT FOUND OR (NEW.owner_id, NEW.account_id, NEW.project_id, NEW.application_id) IS DISTINCT FROM
+                    (gate.owner_id, gate.account_id, gate.project_id, gate.application_id) THEN
         RAISE EXCEPTION 'Job reservation must use its canonical gate scope' USING ERRCODE = 'check_violation';
     END IF;
     IF TG_OP = 'INSERT' THEN

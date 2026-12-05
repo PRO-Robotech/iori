@@ -66,7 +66,7 @@ func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
 		WHERE n.nspname = 'iori_job_ledger' AND c.relname IN ('gates', 'runs')
 		AND c.relkind = 'r' AND c.relpersistence = 'p' AND NOT c.relrowsecurity
 	), expected_keys(relation, key_type, columns) AS (VALUES
-		('gates', 'p'::"char", ARRAY['installation_id','environment_id','owner_id','target_id']),
+		('gates', 'p'::"char", ARRAY['installation_id','environment_id','target_id']),
 		('runs', 'p', ARRAY['installation_id','environment_id','component_id','run_key']),
 		('runs', 'u', ARRAY['cluster_id','namespace_uid','object_name'])
 	), actual_keys AS (

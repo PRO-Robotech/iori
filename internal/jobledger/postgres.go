@@ -29,10 +29,10 @@ const ticketColumns = runKeyColumns + `, account_id, project_id, application_id,
 	generation, revision, targets_digest, controller_id, definition_digest, change_digest, image_digest,
 	cluster_id, object_namespace, namespace_uid, object_name, run_marker, fence_marker`
 const entryColumns = ticketColumns + `, state, object_uid, fence_claimed`
-const gateKeyColumns = `installation_id, environment_id, owner_id, target_id`
-const gateKeyPredicate = `installation_id = $1 AND environment_id = $2 AND owner_id = $3 AND target_id = $4`
-const scopedRunPredicate = gateKeyPredicate + ` AND account_id = $5 AND project_id = $6 AND application_id = $7`
-const gateColumns = gateKeyColumns + `, account_id, project_id, application_id,
+const gateKeyColumns = `installation_id, environment_id, target_id`
+const gateKeyPredicate = `installation_id = $1 AND environment_id = $2 AND target_id = $3`
+const scopedRunPredicate = gateKeyPredicate + ` AND owner_id = $4 AND account_id = $5 AND project_id = $6 AND application_id = $7`
+const gateColumns = gateKeyColumns + `, owner_id, account_id, project_id, application_id,
 	generation, revision, targets_digest, controller_id, is_open`
 
 const maxPostgresPending = 1024
@@ -263,7 +263,7 @@ func (s *Postgres) Close(ctx context.Context, gate Gate) (Gate, error) {
 				return nil
 			}
 			const query = `UPDATE iori_job_ledger.gates
-				SET generation = $5, revision = $6, targets_digest = $7, controller_id = $8, is_open = false
+				SET generation = $4, revision = $5, targets_digest = $6, controller_id = $7, is_open = false
 				WHERE ` + gateKeyPredicate
 			row, err := tx.Exec(ctx, query, append(postgresGateKeyArgs(gate.Scope), gate.Pair.Generation,
 				gate.Pair.Revision, gate.Pair.TargetsDigest, gate.ControllerID)...)
@@ -366,11 +366,11 @@ func postgresRunKeyArgs(key Key) []any {
 }
 
 func postgresGateKeyArgs(scope Scope) []any {
-	return []any{scope.InstallationID, scope.Address.EnvironmentID, scope.OwnerID, scope.TargetID}
+	return []any{scope.InstallationID, scope.Address.EnvironmentID, scope.TargetID}
 }
 
 func postgresScopeArgs(scope Scope) []any {
-	return append(postgresGateKeyArgs(scope), scope.Address.AccountID, scope.Address.ProjectID, scope.Address.ApplicationID)
+	return append(postgresGateKeyArgs(scope), scope.OwnerID, scope.Address.AccountID, scope.Address.ProjectID, scope.Address.ApplicationID)
 }
 
 func postgresTicketArgs(ticket Ticket) []any {
@@ -416,7 +416,7 @@ func readPostgresGate(ctx context.Context, tx pgx.Tx, scope Scope) (*Gate, error
 	var gate Gate
 	address := &gate.Scope.Address
 	err := tx.QueryRow(ctx, query, postgresGateKeyArgs(scope)...).Scan(&gate.Scope.InstallationID, &address.EnvironmentID,
-		&gate.Scope.OwnerID, &gate.Scope.TargetID, &address.AccountID, &address.ProjectID, &address.ApplicationID,
+		&gate.Scope.TargetID, &gate.Scope.OwnerID, &address.AccountID, &address.ProjectID, &address.ApplicationID,
 		&gate.Pair.Generation, &gate.Pair.Revision, &gate.Pair.TargetsDigest, &gate.ControllerID, &gate.Open)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
