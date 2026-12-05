@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +30,8 @@ import (
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/placementseal"
+	"github.com/PRO-Robotech/iori/internal/rolloutbridge"
+	"github.com/PRO-Robotech/iori/internal/rolloutsampler"
 	"github.com/PRO-Robotech/iori/internal/routeeffectapi"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
 	"github.com/PRO-Robotech/iori/internal/service"
@@ -132,6 +135,7 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	const placementPeer = "spiffe://fixture.iori/owners/placement"
 	const routePeer = "spiffe://fixture.iori/owners/retired-route"
 	const activeRoutePeer = "spiffe://fixture.iori/owners/active-route"
+	const activeCollectorPeer = "spiffe://fixture.iori/controller/active-route"
 	const poolPlacementReader = "spiffe://fixture.iori/route-effect/placement"
 	const poolWorkloadReader = "spiffe://fixture.iori/route-effect/workload"
 	const workloadPeer = "spiffe://fixture.iori/owners/workload"
@@ -515,11 +519,11 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	}
 	// The fixture supplies the network probe, while the production journal
 	// admits, binds and completes the request through its scoped SQL roles.
+	const probeReceipt = "native-active-probe"
 	activeConfig.ControllerID = controllerA
 	activeConfig.Probe = activeStatusProbeFixture(func(probeCtx context.Context, nonce string) (string, int, error) {
-		const receipt = "native-active-probe"
 		started := time.Now().UTC().Truncate(time.Microsecond)
-		claim, err := ledger.Admit(probeCtx, scope, receipt)
+		claim, err := ledger.Admit(probeCtx, scope, probeReceipt)
 		if err != nil {
 			return "", 0, err
 		}
@@ -532,7 +536,7 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 			SandboxID: strings.Repeat("a", 64), ContainerID: strings.Repeat("b", 64),
 			ProbeNonce: nonce, ProbePath: "/",
 		})
-		return receipt, http.StatusOK, err
+		return probeReceipt, http.StatusOK, err
 	})
 	activeCollector, err := routeledger.OpenActive(ctx, activeReaderConfig,
 		testPoolInDB(t, socket, activeCollectorRole, ledgerDB).Config(), auth, activeConfig)
@@ -540,23 +544,55 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		t.Fatalf("open scoped active route collector: %v", err)
 	}
 	t.Cleanup(activeCollector.Close)
-	activeQuery := routeledger.ActiveQuery{Scope: scope, Generation: 1, Revision: 1, TargetsDigest: digest, ComponentID: componentID}
-	activeSnapshot, err := activeCollector.CaptureActive(ctx, activeQuery, "native-active-r1", controllerA)
-	if err != nil || len(activeSnapshot.Destinations) != 1 || activeSnapshot.Probe.Claim.Backend != backend ||
-		activeSnapshot.Destinations[0].Backend != backend || activeSnapshot.EdgeVersion != state.EdgeVersion+1 {
-		t.Fatalf("capture active snapshot = %+v (%v)", activeSnapshot, err)
+	collectorHandler, err := effectreadback.NewActiveRouteOwner(effectreadback.ActiveRouteOwnerConfig{
+		Scope: scope, ComponentID: componentID, Endpoint: endpoint, ReaderURI: reader,
+		ControllerURI: activeCollectorPeer, ControllerID: controllerA,
+	}, activeCollector)
+	if err != nil {
+		t.Fatal(err)
 	}
-	observed := activeSnapshot.Probe.Outcome.CompletedAt
+	collectorServer, collectorRoots, collectorCert := serveD6MTLSOwner(t, activeRoutePeer, activeCollectorPeer, collectorHandler.ServeHTTP)
+	captureClient, err := effectreadback.NewActiveRouteClient(scope, endpoint, ownerhttp.Config{
+		Origin: collectorServer.URL, PeerURI: activeRoutePeer, RootCAs: collectorRoots, ClientCertificate: collectorCert, Timeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const workloadSnapshotID = "native-status-workload-overlap"
+	sampling := rolloutbridge.CoordinatedSampleRequest{Scope: scope, ComponentID: componentID, WorkloadTargetID: workload.TargetID,
+		Sampling: rolloutsampler.Request{Fence: state.Fence, ProtectedTargets: targets, Replicas: 1}}
+	sampler := &activeStatusSamplerFixture{
+		request: sampling, instanceID: backend.PodUID, snapshotID: workloadSnapshotID,
+		publish: func(at time.Time) { publishWorkload(first, backend, true, workloadSnapshotID, at) },
+	}
+	observation, err := rolloutbridge.ObserveRolloutStatus(ctx, sampler, captureClient, sampling)
+	activeSnapshot := observation.Route
+	activeRoute := activeSnapshot.Route
+	if err != nil || activeRoute == nil || activeRoute.Probe == nil || len(activeRoute.Destinations) != 1 ||
+		activeRoute.Probe.ID != probeReceipt || activeRoute.Probe.Backend != statusevidence.Backend(backend) ||
+		!activeRoute.Destinations[0].Accepting || activeRoute.Destinations[0].Backend != statusevidence.Backend(backend) ||
+		activeRoute.EdgeConfigVersion != fmt.Sprintf("edge-%d", state.EdgeVersion+1) ||
+		!observation.ObservedAt.Equal(activeRoute.Probe.CompletedAt) || observation.ObservedAt.After(activeSnapshot.MeasuredAt) ||
+		observation.Workload.SnapshotID != workloadSnapshotID {
+		t.Fatalf("coordinate active HTTPS and workload observations = %+v (%v)", observation, err)
+	}
+	var savedProbe string
+	err = ledgerAdmin.QueryRow(ctx, `SELECT probe_request_id FROM iori_route.active_snapshots WHERE snapshot_id = $1`,
+		activeSnapshot.SnapshotID).Scan(&savedProbe)
+	if err != nil || savedProbe != probeReceipt {
+		t.Fatalf("active snapshot WAL probe request = %q (%v), want %q", savedProbe, err, probeReceipt)
+	}
+	observed := observation.ObservedAt
 	outside := activeSnapshot.MeasuredAt.Truncate(time.Millisecond).Add(time.Millisecond)
 	mustExec(t, ledgerAdmin, "SELECT pg_catalog.pg_sleep_until($1)", outside)
 	publishWorkload(first, backend, true, "native-status-workload-outside", outside)
-	publishWorkload(first, backend, true, "native-status-workload-overlap", observed)
 	_, report := statusSnapshot(t, first, 1, observed)
 	claim := report.Components[0]
-	claim.ReadyInstances[0].InstanceId = backend.PodUID
-	claim.Route.Endpoint = endpoint
+	claim.ReadyInstances[0].InstanceId = observation.Workload.Selection.InstanceIDs[0]
+	claim.Route.Endpoint = activeRoute.Endpoint
 	claim.Route.DestinationSnapshotId = activeSnapshot.SnapshotID
-	claim.Route.ActiveDestinations[0].InstanceId = backend.PodUID
+	claim.Route.ActiveDestinations[0].InstanceId = activeRoute.Destinations[0].Instance.InstanceID
+	claim.Route.ProbeHttpStatus = proto.Int32(activeRoute.Probe.HTTPStatus)
 	activeReport := func(key string, observation *ioriv1.StatusReport) (*operation.Operation, error) {
 		return controller.ReportStatus(barrierActor(ctx, controllerA, key),
 			&ioriv1.ReportStatusRequest{EnvironmentId: fixtureEnvironment, Report: observation})
@@ -576,7 +612,7 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	}
 	view := new(ioriv1.RevisionStatus)
 	request(http.MethodGet, statusPath, "", "").decode(t, view)
-	if !routeTimeRejected || denied != nil || view.GetLastObservation() != nil || view.GetLastVerified() != nil {
+	if !routeTimeRejected || denied != nil || view.GetState() == "ready" || view.GetLastObservation() != nil || view.GetLastVerified() != nil {
 		t.Fatalf("report outside the route interval = %v (%v), status = %v", denied, err, view)
 	}
 	op, err := activeReport("native-active-ready", report)
@@ -723,6 +759,40 @@ type activeStatusProbeFixture func(context.Context, string) (string, int, error)
 
 func (f activeStatusProbeFixture) Probe(ctx context.Context, nonce string) (string, int, error) {
 	return f(ctx, nonce)
+}
+
+type activeStatusSamplerFixture struct {
+	request                rolloutbridge.CoordinatedSampleRequest
+	instanceID, snapshotID string
+	publish                func(time.Time)
+	window                 rolloutsampler.Window
+}
+
+func (f *activeStatusSamplerFixture) BeginSample(_ context.Context, scope routeledger.Scope, target string,
+	request rolloutsampler.Request) (rolloutsampler.Window, error) {
+	if f.window.ID != "" || !f.matches(scope, target, request) {
+		return rolloutsampler.Window{}, routeledger.ErrInvalid
+	}
+	start := time.Now().UTC().Truncate(time.Millisecond).Add(time.Millisecond)
+	f.window = rolloutsampler.Window{ID: "native-workload-window", NotBefore: start, ExpiresAt: start.Add(rolloutsampler.WindowLifetime)}
+	return f.window, nil
+}
+
+func (f *activeStatusSamplerFixture) FinishSample(_ context.Context, scope routeledger.Scope, target string,
+	request rolloutsampler.Request, window rolloutsampler.Window, at time.Time) (rolloutsampler.Observation, error) {
+	if window.ID == "" || window != f.window || !f.matches(scope, target, request) || at.Before(window.NotBefore) ||
+		!at.Before(window.ExpiresAt) || at.After(time.Now()) || !at.Equal(at.Truncate(time.Millisecond)) {
+		return rolloutsampler.Observation{}, routeledger.ErrInvalid
+	}
+	f.window = rolloutsampler.Window{}
+	f.publish(at)
+	return rolloutsampler.Observation{SnapshotID: f.snapshotID,
+		Selection: routeledger.PoolSelection{ObservedAt: at, InstanceIDs: []string{f.instanceID}}}, nil
+}
+
+func (f *activeStatusSamplerFixture) matches(scope routeledger.Scope, target string, request rolloutsampler.Request) bool {
+	return scope == f.request.Scope && target == f.request.WorkloadTargetID && request.Fence == f.request.Sampling.Fence &&
+		request.Replicas == f.request.Sampling.Replicas && slices.Equal(request.ProtectedTargets, f.request.Sampling.ProtectedTargets)
 }
 
 const retiredRouteControlTime = "2006-01-02T15:04:05.000000000Z"
