@@ -97,20 +97,18 @@ func TestW2StoreMigrationAndReservationBoundaries(t *testing.T) {
 
 	t.Run("readiness_checks_the_runtime_database_without_confirming_a_write", func(t *testing.T) {
 		ctx := t.Context()
-		if err := repo.CheckDatabase(ctx); err != nil {
-			t.Fatalf("serving migrated database failed check: %v", err)
+		checkDatabase := func(ctx context.Context, repo *Store) error {
+			database, _ := repo.CheckReadiness(ctx)
+			return database
 		}
-		if err := repo.CheckMutationDurability(ctx); err != nil {
-			t.Fatalf("confirmed WAL boundary failed check: %v", err)
+		if database, durability := repo.CheckReadiness(ctx); database != nil || durability != nil {
+			t.Fatalf("serving migrated database and confirmed WAL boundary failed check: database=%v, durability=%v", database, durability)
 		}
 		unconfirmed := &Store{pool: runtime, authority: readinessFixtureWAL{}}
-		if err := unconfirmed.CheckDatabase(ctx); err != nil {
-			t.Fatalf("database readiness depended on remote flush: %v", err)
+		if database, durability := unconfirmed.CheckReadiness(ctx); database != nil || !errors.Is(durability, ErrWALAuthorityUnavailable) {
+			t.Fatalf("readiness misclassified an unconfirmed WAL boundary: database=%v, durability=%v", database, durability)
 		}
-		if err := unconfirmed.CheckMutationDurability(ctx); !errors.Is(err, ErrWALAuthorityUnavailable) {
-			t.Fatalf("unconfirmed mutation readiness passed: %v", err)
-		}
-		if err := (&Store{pool: admin, authority: reservationFixtureWAL{}}).CheckDatabase(ctx); err == nil {
+		if err := checkDatabase(ctx, &Store{pool: admin, authority: reservationFixtureWAL{}}); err == nil {
 			t.Fatal("database readiness accepted the migration login")
 		}
 		t.Run("rejects_a_runtime_login_that_can_assume_an_rls_bypass_role", func(t *testing.T) {
@@ -123,16 +121,16 @@ func TestW2StoreMigrationAndReservationBoundaries(t *testing.T) {
 				}
 			})
 			reservationFixtureExec(t, cluster, `GRANT iori_w2_rls_bypass TO iori_w2_store_runtime WITH INHERIT FALSE, SET TRUE`)
-			if err := repo.CheckDatabase(t.Context()); err == nil {
+			if err := checkDatabase(t.Context(), repo); err == nil {
 				t.Fatal("database readiness accepted an assumable RLS bypass role")
 			}
 		})
 		fenced := &Store{pool: runtime, authority: readinessFixtureWAL{wrongPrimary: true}}
-		if err := fenced.CheckDatabase(ctx); !errors.Is(err, ErrWALAuthorityUnavailable) {
+		if err := checkDatabase(ctx, fenced); !errors.Is(err, ErrWALAuthorityUnavailable) {
 			t.Fatalf("database readiness accepted a different primary: %v", err)
 		}
 		ineligible := &Store{pool: runtime, authority: readinessFixtureWAL{rejectSample: true}}
-		if err := ineligible.CheckDatabase(ctx); !errors.Is(err, ErrWALSampleIneligible) ||
+		if err := checkDatabase(ctx, ineligible); !errors.Is(err, ErrWALSampleIneligible) ||
 			!errors.Is(err, ErrWALUnavailable) || errors.Is(err, ErrWALAuthorityUnavailable) {
 			t.Fatalf("readiness misclassified an ineligible local sample: %v", err)
 		}
@@ -145,7 +143,7 @@ func TestW2StoreMigrationAndReservationBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := repo.CheckDatabase(ctx); err == nil {
+		if err := checkDatabase(ctx, repo); err == nil {
 			t.Fatal("database readiness accepted a mismatched checksum")
 		}
 		_, err = admin.Exec(ctx, `UPDATE iori.schema_migrations SET checksum = $2 WHERE version = $1`, latest.version, checksum[:])
@@ -166,13 +164,13 @@ func TestW2StoreMigrationAndReservationBoundaries(t *testing.T) {
 		if err := tx.Commit(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if err := repo.CheckDatabase(ctx); err == nil {
+		if err := checkDatabase(ctx, repo); err == nil {
 			t.Fatal("database readiness accepted an incomplete migration history")
 		}
 		if err := Migrate(ctx, admin); err != nil {
 			t.Fatalf("restore test migration: %v", err)
 		}
-		if err := repo.CheckDatabase(ctx); err != nil {
+		if err := checkDatabase(ctx, repo); err != nil {
 			t.Fatalf("database readiness stayed closed after migration: %v", err)
 		}
 		next := latest.version + 1
@@ -180,7 +178,7 @@ func TestW2StoreMigrationAndReservationBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := repo.CheckDatabase(ctx); err != nil {
+		if err := checkDatabase(ctx, repo); err != nil {
 			t.Fatalf("database readiness interrupted rollout with its required schema present: %v", err)
 		}
 		if err := Migrate(ctx, admin); err == nil {

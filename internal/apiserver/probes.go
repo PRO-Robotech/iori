@@ -7,8 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/PRO-Robotech/corelib/observability/health"
 )
@@ -16,17 +16,14 @@ import (
 type probes struct {
 	accepting atomic.Bool
 	live      http.Handler
-	ready     *health.Aggregator
+	ready     func(context.Context) (database, durability error)
 	metrics   http.Handler
 }
 
-func newProbes(database, mutations func(context.Context) error, metrics http.Handler) *probes {
+func newProbes(ready func(context.Context) (database, durability error), metrics http.Handler) *probes {
 	return &probes{
-		live: health.New(nil).LiveHandler(),
-		ready: health.New([]health.Checker{
-			{Name: "database", Check: database},
-			{Name: "mutation_durability", Check: mutations},
-		}),
+		live:    health.New(nil).LiveHandler(),
+		ready:   ready,
 		metrics: metrics,
 	}
 }
@@ -52,13 +49,15 @@ func (p *probes) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (p *probes) serveReadiness(w http.ResponseWriter, r *http.Request) {
 	code, body := http.StatusServiceUnavailable, readinessResponse{Status: "shutting_down"}
 	if p.accepting.Load() {
-		mutationsReady, down := p.ready.Evaluate(r.Context())
+		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+		defer cancel()
+		database, durability := p.ready(ctx)
 		if p.accepting.Load() {
-			if slices.Contains(down, "database") {
+			if database != nil {
 				body.Status = "not_ready"
 			} else {
 				code = http.StatusOK
-				body = readinessResponse{Status: "ready", MutationsReady: mutationsReady}
+				body = readinessResponse{Status: "ready", MutationsReady: durability == nil}
 			}
 		}
 	}

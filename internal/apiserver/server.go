@@ -43,15 +43,14 @@ type Config struct {
 // PublicAuthority must be the authority used to construct Service.
 // ControllerVerifier must authenticate with PrivateAuthority.
 type Dependencies struct {
-	Service                 *service.Service
-	PublicAuthority         access.Authority
-	PrivateAuthority        access.Authority
-	ControllerVerifier      apigrpc.ControllerVerifier
-	CheckDatabase           func(context.Context) error
-	CheckMutationDurability func(context.Context) error
-	Metrics                 http.Handler
-	PublicMetrics           *apihttp.Metrics
-	PrivateMetrics          *grpcsrv.ServerLatency
+	Service            *service.Service
+	PublicAuthority    access.Authority
+	PrivateAuthority   access.Authority
+	ControllerVerifier apigrpc.ControllerVerifier
+	CheckReadiness     func(context.Context) (database, durability error)
+	Metrics            http.Handler
+	PublicMetrics      *apihttp.Metrics
+	PrivateMetrics     *grpcsrv.ServerLatency
 }
 
 // ErrShutdownTimeout reports expiry of the shared listener drain budget.
@@ -75,14 +74,14 @@ func New(cfg Config, deps Dependencies) (*Server, error) {
 	if deps.Service == nil || deps.PublicAuthority == nil || deps.PrivateAuthority == nil || deps.ControllerVerifier == nil {
 		return nil, errors.New("API requires a service and both admission authorities")
 	}
-	if deps.CheckDatabase == nil || deps.CheckMutationDurability == nil || deps.Metrics == nil {
-		return nil, errors.New("API requires database and mutation probes and a metrics handler")
+	if deps.CheckReadiness == nil || deps.Metrics == nil {
+		return nil, errors.New("API requires a readiness probe and a metrics handler")
 	}
 	controller := deps.Service.Controller(deps.PrivateAuthority)
 	if controller == nil {
 		return nil, errors.New("API requires an enabled controller service")
 	}
-	probes := newProbes(deps.CheckDatabase, deps.CheckMutationDurability, deps.Metrics)
+	probes := newProbes(deps.CheckReadiness, deps.Metrics)
 	public, err := apihttp.NewObserved(deps.Service, deps.PublicAuthority, cfg.CeremonyAvailable, probes.accepting.Load, deps.PublicMetrics)
 	if err != nil {
 		return nil, errors.New("could not register public API")

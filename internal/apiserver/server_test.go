@@ -37,7 +37,7 @@ import (
 )
 
 func TestSurfacesDrainAcceptedRequest(t *testing.T) {
-	var databaseDown, mutationsDown atomic.Bool
+	var databaseDown, mutationsDown, slowFlush atomic.Bool
 	check := func(down *atomic.Bool) func(context.Context) error {
 		return func(context.Context) error {
 			if down.Load() {
@@ -47,14 +47,22 @@ func TestSurfacesDrainAcceptedRequest(t *testing.T) {
 		}
 	}
 	authority := &drainAuthority{entered: make(chan struct{}), release: make(chan struct{})}
-	s, listeners, public, privateTLS := testServer(t, authority, check(&databaseDown), check(&mutationsDown))
+	checkMutation := check(&mutationsDown)
+	checkFlush := func(ctx context.Context) error {
+		if slowFlush.Load() {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return checkMutation(ctx)
+	}
+	s, listeners, public, privateTLS := testServer(t, authority, check(&databaseDown), checkFlush)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- s.serve(ctx, listeners[:]) }()
 	publicURL := "https://" + listeners[0].Addr().String()
 	opsURL := "http://" + listeners[2].Addr().String()
-	ops := &http.Client{Timeout: time.Second}
+	ops := &http.Client{Timeout: 2 * time.Second}
 	waitReadinessCode(t, ops, opsURL, http.StatusOK)
 
 	for _, path := range []string{"/livez", "/readyz", "/metrics", ioriv1.InternalControllerService_ListTargets_FullMethodName} {
@@ -72,6 +80,9 @@ func TestSurfacesDrainAcceptedRequest(t *testing.T) {
 	mutationsDown.Store(true)
 	requireReadiness(t, ops, opsURL, http.StatusOK, readinessResponse{Status: "ready"})
 	mutationsDown.Store(false)
+	slowFlush.Store(true)
+	requireReadiness(t, ops, opsURL, http.StatusOK, readinessResponse{Status: "ready"})
+	slowFlush.Store(false)
 	databaseDown.Store(true)
 	requireReadiness(t, ops, opsURL, http.StatusServiceUnavailable, readinessResponse{Status: "not_ready"})
 	if code, _ := get(t, ops, opsURL+"/livez"); code != http.StatusOK {
@@ -353,7 +364,12 @@ func testServer(t *testing.T, authority access.Authority, database, mutation fun
 		result.AddCert(cert.Leaf)
 		return result
 	}
-	probes := newProbes(database, mutation, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	probes := newProbes(func(ctx context.Context) (error, error) {
+		if err := database(ctx); err != nil {
+			return err, nil
+		}
+		return nil, mutation(ctx)
+	}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "iori_test 1\n")
 	}))
 	public, err := apihttp.NewWithAdmission(&service.Service{}, authority, false, probes.accepting.Load)

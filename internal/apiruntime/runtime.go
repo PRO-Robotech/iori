@@ -196,8 +196,8 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 	}
 	host, err := apiserver.New(cfg.Listeners, apiserver.Dependencies{
 		Service: svc, PublicAuthority: public, PrivateAuthority: worker, ControllerVerifier: controller,
-		CheckDatabase: probeStore.CheckDatabase, CheckMutationDurability: probeStore.CheckMutationDurability,
-		Metrics: promhttp.HandlerFor(metrics, promhttp.HandlerOpts{}), PublicMetrics: publicMetrics, PrivateMetrics: privateMetrics,
+		CheckReadiness: probeStore.CheckReadiness,
+		Metrics:        promhttp.HandlerFor(metrics, promhttp.HandlerOpts{}), PublicMetrics: publicMetrics, PrivateMetrics: privateMetrics,
 	})
 	if err != nil {
 		return nil, err

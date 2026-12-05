@@ -107,10 +107,12 @@ func TestAPIRuntimePoolIsolation(t *testing.T) {
 	ready := func(t *testing.T) {
 		t.Helper()
 		measureRuntimePool(t, pools, api.pools.probes, func() {
-			before := wal.confirmed.Load()
+			acquisitions := api.pools.probes.Stat().AcquireCount()
+			opened, confirmed := wal.opened.Load(), wal.confirmed.Load()
 			requireRuntimePoolReady(t, ports[2])
-			if wal.confirmed.Load() <= before {
-				t.Fatal("readiness did not verify the PostgreSQL WAL boundary")
+			if api.pools.probes.Stat().AcquireCount() != acquisitions+1 ||
+				wal.opened.Load() != opened+1 || wal.confirmed.Load() != confirmed+1 {
+				t.Fatal("readiness did not verify the WAL boundary from a single PostgreSQL snapshot")
 			}
 		})
 	}
@@ -339,7 +341,13 @@ func (a runtimePoolIAM) Check(ctx context.Context, req *iamv1.CheckRequest) (*ia
 
 type runtimePoolWAL struct {
 	runtimeWAL
+	opened    atomic.Int64
 	confirmed atomic.Int64
+}
+
+func (w *runtimePoolWAL) Open(ctx context.Context, primary store.Primary) (store.WALApproval, error) {
+	w.opened.Add(1)
+	return w.runtimeWAL.Open(ctx, primary)
 }
 
 func (w *runtimePoolWAL) Confirm(_ context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
