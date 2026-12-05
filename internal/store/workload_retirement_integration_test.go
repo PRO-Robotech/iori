@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -123,9 +124,159 @@ func TestWorkloadRetirementStore(t *testing.T) {
 
 	replaceWorkloadRetirementComponent(t, repo, address, 6, "worker")
 	replaceWorkloadRetirementComponent(t, repo, address, 7, "web")
-	retyped := acceptLegacyWorkloadStatus(t, repo, legacyWorkloadStatus(address, 8, 8))
+	retypedReport := legacyWorkloadStatus(address, 8, 8)
+	retyped := acceptLegacyWorkloadStatus(t, repo, retypedReport)
 	workerAt8 := WorkloadRetirement{ComponentID: "old", ComponentKind: "worker", RemovedAtRevision: 8}
 	assertWorkloadRetirementStatus(t, repo, address, retyped, first, false, []WorkloadRetirement{oldAt2, oldAt4, oldAt6, workerAt8})
+
+	t.Run("settlement_is_atomic_with_exact_status", func(t *testing.T) {
+		const route = "fixture-route"
+		withRoute := json.RawMessage(`{"components":[{"componentId":"main","kind":"web","route":{"id":"fixture-route","version":"v1"}},{"componentId":"old","kind":"web"}]}`)
+		writeRetirementFixtureHead(t, runtime, address, 9, withRoute)
+		state, err := repo.ReadAssignment(t.Context(), address)
+		if err != nil || state.Active == nil || len(state.WorkloadRetirements) != 4 {
+			t.Fatalf("read exact assignment and open episodes: %+v (%v)", state, err)
+		}
+		report := legacyWorkloadStatus(address, 9, 9)
+		report.ProtectedTargetsDigest = state.Active.TargetsDigest
+		digest := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("covered retained placements")))
+		for _, episode := range state.WorkloadRetirements {
+			report.WorkloadRetirements = append(report.WorkloadRetirements, StatusWorkloadRetirementEvidence{
+				ComponentID: episode.ComponentID, ComponentKind: episode.ComponentKind, RemovedAtRevision: episode.RemovedAtRevision,
+				SnapshotID: fmt.Sprintf("snapshot-%d", episode.RemovedAtRevision), CoverageDigest: digest, MeasuredAt: report.ObservedAt,
+			})
+		}
+		for _, tc := range []struct {
+			name   string
+			change func(*StatusRequest)
+			err    error
+		}{
+			{"wrong current revision", func(r *StatusRequest) { r.Revision-- }, ErrStatusEvidenceInvalid},
+			{"wrong active generation", func(r *StatusRequest) { r.Generation++ }, ErrNotFound},
+			{"wrong protected target digest", func(r *StatusRequest) { r.ProtectedTargetsDigest = digest }, ErrStatusEvidenceInvalid},
+			{"wrong component kind", func(r *StatusRequest) { r.WorkloadRetirements[1].ComponentKind = "worker" }, ErrStatusEvidenceInvalid},
+			{"wrong removal revision", func(r *StatusRequest) { r.WorkloadRetirements[1].RemovedAtRevision-- }, ErrStatusEvidenceInvalid},
+			{"duplicate episode", func(r *StatusRequest) { r.WorkloadRetirements[1] = r.WorkloadRetirements[0] }, ErrStatusEvidenceInvalid},
+			{"invalid coverage digest", func(r *StatusRequest) { r.WorkloadRetirements[1].CoverageDigest = "" }, ErrStatusEvidenceInvalid},
+			{"measurement predates report", func(r *StatusRequest) {
+				r.WorkloadRetirements[1].MeasuredAt = r.ObservedAt.Add(-time.Millisecond)
+			}, ErrStatusEvidenceInvalid},
+			{"measurement past report window", func(r *StatusRequest) {
+				r.WorkloadRetirements[1].MeasuredAt = r.ObservedAt.Add(5*time.Second + time.Millisecond)
+			}, ErrStatusEvidenceInvalid},
+			{"measurement past receiver window", func(r *StatusRequest) {
+				r.ObservedAt = r.ObservedAt.Add(3 * time.Second)
+				for i := range r.WorkloadRetirements {
+					r.WorkloadRetirements[i].MeasuredAt = r.ObservedAt
+				}
+				r.WorkloadRetirements[1].MeasuredAt = r.ObservedAt.Add(4 * time.Second)
+			}, ErrStatusEvidenceInvalid},
+			{"observation append fails", func(r *StatusRequest) { r.ObservedAt = retypedReport.ObservedAt }, ErrObservationOutOfOrder},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rejected := report
+				rejected.WorkloadRetirements = slices.Clone(report.WorkloadRetirements)
+				tc.change(&rejected)
+				if receipt, err := repo.AcceptStatus(t.Context(), rejected); receipt != nil || !errors.Is(err, tc.err) {
+					t.Fatalf("want %v, got %+v (%v)", tc.err, receipt, err)
+				}
+				if replay, err := repo.FindStatusReceipt(t.Context(), report); replay != nil || err != nil {
+					t.Fatalf("rejected report wrote a receipt: %+v (%v)", replay, err)
+				}
+				after, err := repo.ReadAssignment(t.Context(), address)
+				if err != nil || !slices.Equal(after.WorkloadRetirements, state.WorkloadRetirements) {
+					t.Fatalf("rejected report changed episodes: %+v (%v)", after.WorkloadRetirements, err)
+				}
+			})
+		}
+
+		// A legacy receipt already used the same observation sequence and hash.
+		// Its replay must return that existing receipt without storing new proof.
+		replayReport := retypedReport
+		replayReport.ProtectedTargetsDigest = report.ProtectedTargetsDigest
+		replayReport.WorkloadRetirements = report.WorkloadRetirements
+		replay := acceptLegacyWorkloadStatus(t, repo, replayReport)
+		if !replay.CommittedAt.Equal(retyped.CommittedAt) {
+			t.Fatalf("replay changed original receipt: %+v, want %+v", replay, retyped)
+		}
+		before, err := repo.ReadAssignment(t.Context(), address)
+		if err != nil || !slices.Equal(before.WorkloadRetirements, state.WorkloadRetirements) {
+			t.Fatalf("legacy receipt replay changed episodes: %+v (%v)", before.WorkloadRetirements, err)
+		}
+
+		receipt := acceptLegacyWorkloadStatus(t, repo, report)
+		assertWorkloadRetirementStatus(t, repo, address, receipt, first, false, nil)
+		for _, evidence := range report.WorkloadRetirements {
+			var operation, snapshot, digest string
+			var measured time.Time
+			err := admin.QueryRow(t.Context(), `SELECT o.operation_id, w.settled_snapshot_id,
+				w.settled_coverage_digest, w.settled_measured_at
+				FROM iori.workload_retirements AS w
+				JOIN iori.status_observations AS o USING (account_id, project_id, application_id, environment_id)
+				WHERE (w.account_id, w.project_id, w.application_id, w.environment_id) = ($1,$2,$3,$4)
+				AND (w.component_id, w.component_kind, w.removed_at_revision) = ($5,$6,$7)
+				AND (w.settled_generation, w.settled_sequence, w.settled_at_revision) = (o.generation, o.sequence, o.revision)`,
+				append(address.args(), evidence.ComponentID, evidence.ComponentKind, evidence.RemovedAtRevision)...).
+				Scan(&operation, &snapshot, &digest, &measured)
+			if err != nil || operation != receipt.ID || snapshot != evidence.SnapshotID || digest != evidence.CoverageDigest ||
+				!measured.Equal(evidence.MeasuredAt) {
+				t.Fatalf("incorrect proof provenance for %+v: %q %q %q %s (%v)", evidence, operation, snapshot, digest, measured, err)
+			}
+		}
+		if replay := acceptLegacyWorkloadStatus(t, repo, report); !replay.CommittedAt.Equal(receipt.CommittedAt) {
+			t.Fatalf("settlement replay changed original receipt: %+v, want %+v", replay, receipt)
+		}
+
+		next := legacyWorkloadStatus(address, 9, 10)
+		next.ProtectedTargetsDigest = report.ProtectedTargetsDigest
+		next.Routes = []StatusRouteEvidence{{RouteID: route, RouteVersion: "v1", SnapshotID: "route-ready",
+			MeasuredAt: next.ObservedAt, ActiveDestinationCount: 1, ServingRevisions: []int64{next.Revision}}}
+		closed := report.WorkloadRetirements[0]
+		closed.SnapshotID, closed.MeasuredAt = "new-snapshot-for-closed-episode", next.ObservedAt
+		next.WorkloadRetirements = []StatusWorkloadRetirementEvidence{closed}
+		if receipt, err := repo.AcceptStatus(t.Context(), next); receipt != nil || !errors.Is(err, ErrStatusEvidenceInvalid) {
+			t.Fatalf("new report replaced existing settlement: %+v (%v)", receipt, err)
+		}
+		next.WorkloadRetirements = nil
+		ready := acceptLegacyWorkloadStatus(t, repo, next)
+		assertWorkloadRetirementStatus(t, repo, address, ready, ready, true, nil)
+		assertWorkloadRetirementStatus(t, repo, neighbor, other, other, true, nil)
+
+		_, err = admin.Exec(t.Context(), `UPDATE iori.workload_retirements SET settled_sequence = 100
+			WHERE (account_id, project_id, application_id, environment_id) = ($1,$2,$3,$4)`, address.args()...)
+		assertReservationSQLState(t, err, "23503")
+		assertReservationSQLState(t, Rollback(t.Context(), admin), "0A000")
+	})
+
+	t.Run("stale_report_cannot_settle", func(t *testing.T) {
+		writeRetirementFixtureHead(t, runtime, neighbor, 2, withoutOld)
+		// Age the existing fixture observations and activation boundary so the
+		// report is after activation and in sequence but stale on receipt.
+		for _, query := range []string{
+			`UPDATE iori.status_observations SET observed_at = observed_at - interval '10 minutes'
+				WHERE (account_id, project_id, application_id, environment_id) = ($1,$2,$3,$4)`,
+			`UPDATE iori.assignment_activations SET activated_boundary = activated_boundary - interval '10 minutes'
+				WHERE (account_id, project_id, application_id, environment_id) = ($1,$2,$3,$4)`,
+		} {
+			if _, err := admin.Exec(t.Context(), query, neighbor.args()...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		report := legacyWorkloadStatus(neighbor, 2, 3)
+		report.ObservedAt = report.ObservedAt.Add(-121 * time.Second)
+		report.ProtectedTargetsDigest = assignmentFixtureRequest(neighbor, "retirement-controller", "unused-key", 0).TargetsDigest
+		report.WorkloadRetirements = []StatusWorkloadRetirementEvidence{{
+			ComponentID: "old", ComponentKind: "web", RemovedAtRevision: 2, SnapshotID: "stale-snapshot",
+			CoverageDigest: report.ProtectedTargetsDigest, MeasuredAt: report.ObservedAt,
+		}}
+		if receipt, err := repo.AcceptStatus(t.Context(), report); receipt != nil || !errors.Is(err, ErrStatusEvidenceInvalid) {
+			t.Fatalf("stale evidence settled an episode: %+v (%v)", receipt, err)
+		}
+		after, err := repo.ReadAssignment(t.Context(), neighbor)
+		if err != nil || !slices.Equal(after.WorkloadRetirements, []WorkloadRetirement{oldAt2}) {
+			t.Fatalf("stale evidence changed the open ledger: %+v (%v)", after.WorkloadRetirements, err)
+		}
+	})
 }
 
 func replaceWorkloadRetirementComponent(t *testing.T, repo *Store, address Address, base int64, kind string) {

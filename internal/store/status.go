@@ -37,6 +37,17 @@ type StatusRequest struct {
 	View                           json.RawMessage
 	Complete, Terminal             bool
 	Routes                         []StatusRouteEvidence
+	WorkloadRetirements            []StatusWorkloadRetirementEvidence
+	ProtectedTargetsDigest         string
+}
+
+type StatusWorkloadRetirementEvidence struct {
+	ComponentID       string    `json:"component_id"`
+	ComponentKind     string    `json:"component_kind"`
+	RemovedAtRevision int64     `json:"removed_at_revision"`
+	SnapshotID        string    `json:"snapshot_id"`
+	CoverageDigest    string    `json:"coverage_digest"`
+	MeasuredAt        time.Time `json:"measured_at"`
 }
 
 type StatusRouteEvidence struct {
@@ -84,6 +95,8 @@ func (s *Store) FindStatusReceipt(ctx context.Context, request StatusRequest) (*
 // retirements, and its original private receipt and audit event together.
 func (s *Store) AcceptStatus(ctx context.Context, request StatusRequest) (*Receipt, error) {
 	const appendStatus = `SELECT iori.accept_status($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)`
+	const appendWithRetirements = `SELECT iori.accept_status_with_workload_retirements(
+		$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)`
 	routes := request.Routes
 	if routes == nil {
 		routes = []StatusRouteEvidence{}
@@ -94,6 +107,10 @@ func (s *Store) AcceptStatus(ctx context.Context, request StatusRequest) (*Recei
 	}
 	args := append(statusReplayArgs(request), request.Revision, request.ObservedAt.Unix(), request.ObservedAt.Nanosecond(),
 		view, request.Complete, request.Terminal, routes, request.Receipt.ID, request.Receipt.ClientID, request.RequestID)
+	if len(request.WorkloadRetirements) != 0 {
+		return s.applyStatus(ctx, request.Receipt.Address, appendWithRetirements,
+			append(args, request.ProtectedTargetsDigest, request.WorkloadRetirements))
+	}
 	return s.applyStatus(ctx, request.Receipt.Address, appendStatus, args)
 }
 
@@ -174,7 +191,7 @@ func statusStoreError(err error) error {
 			return ErrObservationConflict
 		case "status_observation_order":
 			return ErrObservationOutOfOrder
-		case "status_evidence":
+		case "status_evidence", "workload_retirement_settlement_shape":
 			return ErrStatusEvidenceInvalid
 		}
 	}

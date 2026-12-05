@@ -43,6 +43,7 @@ func readWorkloadRetirements(ctx context.Context, tx pgx.Tx, address Address) ([
 	const query = `SELECT component_id, component_kind, removed_at_revision
 		FROM iori.workload_retirements
 		WHERE (account_id, project_id, application_id, environment_id) = ($1, $2, $3, $4)
+			AND settled_at_revision IS NULL
 		ORDER BY removed_at_revision, component_id LIMIT $5`
 	rows, err := tx.Query(ctx, query, append(address.args(), MaxWorkloadRetirements+1)...)
 	if err != nil {
