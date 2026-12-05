@@ -15,10 +15,9 @@ import (
 // ApprovedWorkloadPlan is an immutable plan and the approval time assigned by
 // its durable store. Data uses the closed workload_plan value schema.
 type ApprovedWorkloadPlan struct {
-	Selection            WorkloadProfileQuery
-	FenceInventoryDigest string
-	Data                 json.RawMessage
-	ApprovedAt           time.Time
+	Selection  WorkloadProfileQuery
+	Data       json.RawMessage
+	ApprovedAt time.Time
 }
 
 // ErrWorkloadPlanConflict means a different plan already occupies the exact
@@ -32,9 +31,16 @@ type ApprovedWorkloadPlanStore interface {
 
 // ValidateWorkloadPlanSelection accepts an optional profile ID for a lookup.
 func ValidateWorkloadPlanSelection(query WorkloadProfileQuery) error {
+	if validateWorkloadPlanScope(query) != nil || !componentIDPattern.MatchString(query.ComponentID) ||
+		(query.ProfileID != "" && !wireIDPattern.MatchString(query.ProfileID)) {
+		return errMalformedEvidence
+	}
+	return nil
+}
+
+func validateWorkloadPlanScope(query WorkloadProfileQuery) error {
 	if _, err := newWireScope(query.InstallationID, query.Scope); err != nil || !wireIDPattern.MatchString(query.InstallationID) ||
-		query.Target.Kind != "workloads" || !referencePattern.MatchString(query.Target.TargetID) ||
-		!componentIDPattern.MatchString(query.ComponentID) || (query.ProfileID != "" && !wireIDPattern.MatchString(query.ProfileID)) {
+		query.Target.Kind != "workloads" || !referencePattern.MatchString(query.Target.TargetID) {
 		return errMalformedEvidence
 	}
 	return nil
@@ -45,7 +51,7 @@ func ValidateWorkloadPlanSelection(query WorkloadProfileQuery) error {
 // is separate from the caller's immutable publication intent.
 func CanonicalApprovedWorkloadPlan(record ApprovedWorkloadPlan) ([]byte, error) {
 	if err := ValidateWorkloadPlanSelection(record.Selection); err != nil || record.Selection.ProfileID == "" ||
-		!wireDigestPattern.MatchString(record.FenceInventoryDigest) || len(record.Data) == 0 || len(record.Data) > maxOwnerBodyBytes {
+		len(record.Data) == 0 || len(record.Data) > maxOwnerBodyBytes {
 		return nil, errMalformedEvidence
 	}
 	data, _, err := decodeWorkloadPlanData(record.Data, record.Selection.ProfileID)
