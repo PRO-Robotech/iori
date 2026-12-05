@@ -187,6 +187,14 @@ type w3VaultOwner struct {
 	denyWriteGrant   bool
 	afterRetireCAS   func()
 	concurrentWrites bool
+	missingProbe     *w3VaultMissingProbe
+}
+
+type w3VaultMissingProbe struct {
+	path         string
+	observed     chan struct{}
+	firstCAS     bool
+	observedMiss bool
 }
 
 var w3VaultPolicyDigest = strings.Repeat("a", 64)
@@ -270,6 +278,21 @@ func (o *w3VaultOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		if probe := o.missingProbe; probe != nil && probe.path == grant.Path && !probe.firstCAS {
+			probe.firstCAS = true
+			o.mu.Unlock()
+			select {
+			case <-probe.observed:
+			case <-r.Context().Done():
+			}
+			o.mu.Lock()
+			if !probe.observedMiss {
+				o.t.Error("the first CAS was not preceded by an absent-version read from the exact replay")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_, exists = o.data[grant.Path]
+		}
 		if exists {
 			if !o.concurrentWrites {
 				o.t.Error("recovery attempted a second CAS on an occupied path")
@@ -305,6 +328,10 @@ func (o *w3VaultOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !exists {
 			if !o.concurrentWrites {
 				o.t.Error("recovery did not prove the reserved marker against the active owner")
+			}
+			if probe := o.missingProbe; probe != nil && probe.path == grant.Path && !probe.observedMiss {
+				probe.observedMiss = true
+				close(probe.observed)
 			}
 			w.WriteHeader(http.StatusNotFound)
 			fmt.Fprint(w, `{"errors":[]}`)
@@ -1031,6 +1058,17 @@ func testW3VaultReceiptLifecycle(t *testing.T, request func(context.Context, str
 					t.Fatal("WAL recovery changed the previously committed state or contacted Vault")
 				}
 			} else {
+				if kind == "secret" && step.action == "update" {
+					owner.mu.Lock()
+					owner.missingProbe = &w3VaultMissingProbe{observed: make(chan struct{}),
+						path: fmt.Sprintf("%s/%s/%s/%s/%s/%d", fixtureAccount, fixtureProject, fixtureEnvironment, kind, itemID, step.version)}
+					owner.mu.Unlock()
+					defer func() {
+						owner.mu.Lock()
+						owner.missingProbe = nil
+						owner.mu.Unlock()
+					}()
+				}
 				first, second := w3VaultRaceMutations(t, authority, relation, mutate)
 				accepted = checked(first)
 				other, op := new(operation.Operation), new(operation.Operation)
