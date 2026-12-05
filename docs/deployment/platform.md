@@ -108,7 +108,7 @@ GOWORK=off go test -race -mod=readonly -count=1 ./internal/apiconfig ./internal/
 
 ### Собрать и проверить пакет компонентов
 
-На Linux с Go `1.26.8` возьмите полный SHA исходной ревизии из записи сборки и откройте checkout этой ревизии. Нужны Git, Bash, GNU coreutils, tar и Python 3.11 или новее, а также доступ к тем же закреплённым зависимостям, что и при сборке контракта. Сборщик берёт файлы из Git-объекта и выдаёт три исполняемых файла для Linux amd64 (`bin/iori`, `bin/iori-admin`, `bin/iori-launch`) и OCI layout для `iori-migrate`, `iori-portal`, `iori-registry-owner`, `iori-wal-owner`, `iori-vault-role-owner` и `iori-workload-readback`. Укажите ещё не существующий каталог назначения. [Сборка контракта](#1-собрать-и-проверить-контракт-локально)
+На Linux с Go `1.26.8` возьмите полный SHA исходной ревизии из записи сборки и откройте checkout этой ревизии. Нужны Git, Bash, GNU coreutils, tar и Python 3.11 или новее, а также доступ к тем же закреплённым зависимостям, что и при сборке контракта. Сборщик берёт файлы из Git-объекта и выдаёт три исполняемых файла для Linux amd64 (`bin/iori`, `bin/iori-admin`, `bin/iori-launch`) и OCI layout для `iori-migrate`, `iori-portal`, `iori-registry-owner`, `iori-wal-owner`, `iori-vault-role-owner`, `iori-workload-readback` и `iori-launch-init`. Укажите ещё не существующий каталог назначения. [Сборка контракта](#1-собрать-и-проверить-контракт-локально)
 
 ```bash
 ./scripts/build-release-components.sh "$IORI_REVISION" "$IORI_BUNDLE"
@@ -117,11 +117,11 @@ python3 scripts/verify-release-components.py "$IORI_BUNDLE" --revision "$IORI_RE
 
 В `release.json` записаны ревизия, digest образов, SHA-256 исполняемых файлов и материалов сборки. `SHA256SUMS` охватывает файлы пакета. Перед использованием пакета с внешнего носителя сверьте подписанное происхождение из доверенного канала выпуска и исходный SHA. Проверка содержимого сверяет байты с паспортом, включая OCI-граф каждого образа. Инвентарь Go-модулей помогает собрать SBOM полного кандидата.
 
-Пакеты v4–v7 включают `contracts/kaname-installation.iam.yaml` для начальной доставки и `contracts/kaname-catalog.iam.yaml` для Plan/Apply. Пакеты v5–v7 включают `contracts/workload-readback.sql` для отдельной базы истории workload. Пакет v7 включает `bin/iori-launch` для компонента запуска workload. Проверяющий сверяет пути и контрольные суммы с паспортом. Для ранее собранного пакета без манифестов Kaname возьмите их из точной исходной редакции и проверьте по паспорту установки. [Манифесты Kaname](../../deploy/kaname/README.md)
+Пакеты v4–v8 включают `contracts/kaname-installation.iam.yaml` для начальной доставки и `contracts/kaname-catalog.iam.yaml` для Plan/Apply. Пакеты v5–v8 включают `contracts/workload-readback.sql` для отдельной базы истории workload. Пакеты v7 и v8 включают `bin/iori-launch` для запуска workload. Пакет v8 также содержит OCI `iori-launch-init`. Проверка v8 сверяет байты исполняемого файла внутри образа с `bin/iori-launch` и точку входа с `/iori-launch --install`. Для ранее собранного пакета без манифестов Kaname возьмите их из точной исходной редакции и проверьте по паспорту установки. [Манифесты Kaname](../../deploy/kaname/README.md)
 
 ### Проверить подписанные материалы выпуска
 
-Для пакетов форматов v2–v7 храните отдельный каталог доказательств. Сканер собирает SPDX 2.3 для каждого исполняемого файла и образа. Доверенная среда сборки выпускает SLSA Build Provenance для каждого из этих компонентов. Для OCI subject — SHA-256 байтов манифеста из пакета, для двоичного компонента — SHA-256 исполняемого файла. Используйте имя компонента из `release.json` и один subject в каждом in-toto Statement v1. [SLSA Build Provenance](https://slsa.dev/spec/v1.2/build-provenance)
+Для пакетов форматов v2–v8 храните отдельный каталог доказательств. Сканер собирает SPDX 2.3 для каждого исполняемого файла и образа. Доверенная среда сборки выпускает SLSA Build Provenance для каждого из этих компонентов. Для OCI subject — SHA-256 байтов манифеста из пакета, для двоичного компонента — SHA-256 исполняемого файла. Используйте имя компонента из `release.json` и один subject в каждом in-toto Statement v1. [SLSA Build Provenance](https://slsa.dev/spec/v1.2/build-provenance)
 
 Сборщик формирует `buildDefinition` и `runDetails` по фактической CI-сборке. В `resolvedDependencies` фиксируется исходный репозиторий с `digest.gitCommit`. Для Linux/amd64 используйте Syft `v1.57.2` и Cosign `v3.1.6` с проверенными контрольными суммами. Проверяющему также нужен OpenSSL для разбора открытых ключей. В `IORI_SIGNING_CONFIG` задайте утверждённый файл сервисов подписи. Для профиля `private` создайте файл без удалённых сервисов командой `"$COSIGN" signing-config create --out "$IORI_SIGNING_CONFIG"`. [Выпуск Syft](https://github.com/anchore/syft/releases/tag/v1.57.2) · [Выпуск Cosign](https://github.com/sigstore/cosign/releases/tag/v3.1.6)
 
@@ -154,7 +154,7 @@ python3 scripts/release-evidence.py verify "$IORI_BUNDLE" "$IORI_EVIDENCE" \
 
 ### Подготовить образы и объекты установки
 
-Скопируйте образы из проверенных OCI layout в свои репозитории с сохранением digest. Учётной записи загрузки нужны права push в оба репозитория. Узлам Kubernetes нужны права pull. `$IORI_PORTAL_REPOSITORY` и `$IORI_MIGRATION_REPOSITORY` содержат `registry/path` целевого образа.
+Скопируйте образы из проверенных OCI layout в свои репозитории с сохранением digest. Учётной записи загрузки нужны права push в целевые репозитории. Узлам Kubernetes нужны права pull. `$IORI_PORTAL_REPOSITORY` и `$IORI_MIGRATION_REPOSITORY` содержат `registry/path` целевого образа.
 
 ```bash
 skopeo copy --preserve-digests \
@@ -168,6 +168,14 @@ python3 scripts/render-release-components.py migrate --release "$IORI_BUNDLE/rel
   --namespace "$IORI_NAMESPACE" --image-repository "$IORI_MIGRATION_REPOSITORY" > migration.json
 python3 scripts/render-release-components.py portal --release "$IORI_BUNDLE/release.json" \
   --namespace "$IORI_NAMESPACE" --image-repository "$IORI_PORTAL_REPOSITORY" > portal-k8s.json
+```
+
+Для init-контейнера площадки задайте `$IORI_LAUNCHER_REPOSITORY` и опубликуйте OCI `iori-launch-init`. В Pod template укажите полученный образ по digest компонента `iori-launch-init` из проверенного паспорта. [Шаблон workload с Vault Injector](../product/production/vault-contract.md#пример-deployment-с-vault-agent-injector)
+
+```bash
+skopeo copy --preserve-digests \
+  "oci:$IORI_BUNDLE/oci/iori-launch-init:iori-launch-init" \
+  "docker://$IORI_LAUNCHER_REPOSITORY:$IORI_REVISION"
 ```
 
 Подготовьте namespace и секреты установки до применения объектов. Для приватного реестра передайте рендереру `--pull-secret` с именем Secret типа `kubernetes.io/dockerconfigjson` в том же namespace. Для миграции создайте Secret `iori-migrate-material` с DSN отдельной административной PostgreSQL-роли в ключе `dsn` и доверенным CA в `ca.crt`. Bootstrap схемы требует права управления владельцами объектов и выдачи доступа к `pg_control_system()`. Используйте `sslmode=verify-full` и DNS-имя PostgreSQL из SAN серверного сертификата. Параметры Job передают путь к смонтированным файлам.

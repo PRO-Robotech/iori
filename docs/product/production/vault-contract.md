@@ -72,11 +72,13 @@ Vault role отключает выдачу стандартной policy чер�
 
 Площадка доставляет доверенный launcher отдельным утверждённым артефактом по digest и передаёт ему результирующий массив. Пользовательскому образу подходит смонтированный read-only launcher целевой платформы, который поставляет доверенный init-контейнер. Запуск всегда переопределяет Pod `command` и передаёт непустой Pod `args` с разделителем `--` и итоговым argv. Поэтому явный пустой список аргументов приложения не возвращает OCI `Cmd`. Каждый `$`, прошедший через поля Pod, удваивается до записи для восстановления литерала kubelet. Launcher исполняет массив без shell, сохраняет границы элементов, рабочий каталог и исходные env образа с разрешёнными переопределениями. Для имени без `/` применяется поиск по итоговому `PATH`, для пути — прямой exec. Ошибка запуска остаётся диагностируемой без вывода argv и значений. Профиль и admission проверяют digest launcher, вычисленный план, фактический Pod template и UID. Владельцы эффекта подтверждают нужный manifest и применённый план работающего экземпляра. [Семантика `command` и `args` Pod](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/#container)
 
-`bin/iori-launch` из пакета v7 рассчитан на Linux amd64. Для запуска с привязками профиль узла и действующий seccomp должны разрешать `statx` с `STATX_MNT_ID` и `openat2`. Launcher сверяет отдельный tmpfs в `/vault/secrets` и открывает файлы по его дескриптору. Ошибка проверки тома или файла прерывает запуск. При квалификации площадки проверьте вызовы на её версии ядра, container runtime и профиле seccomp. Для исключения записи страниц на диск подтвердите отключённый swap либо сочетание `NoSwap` для workload и фактического `noswap` для его memory volume. [statx](https://man7.org/linux/man-pages/man2/statx.2.html) · [openat2](https://man7.org/linux/man-pages/man2/openat2.2.html) · [Memory volumes и swap в Kubernetes](https://kubernetes.io/docs/concepts/cluster-administration/swap-memory-management/#memory-backed-volumes)
+`bin/iori-launch` рассчитан на Linux amd64. Пакет v8 поставляет этот же файл в OCI-образе `iori-launch-init`. Точка входа образа запускает `/iori-launch --install`. Init-контейнер устанавливает файл в `/out/iori-launch` с режимом `0555` через атомарное создание конечного имени. После рестарта он принимает повтор при совпадении байтов и режима. Используйте отдельный `emptyDir` с единственным писателем и монтируйте тот же том в приложение только для чтения. Admission сверяет digest образа, источник и доступность точки монтирования, команду и фактический Pod после Injector. Обновление carrier выполняется обновлением Pod template и созданием новых Pod. [Проверяемый пакет установки](../../deployment/platform.md#собрать-и-проверить-пакет-компонентов) · [Init-контейнеры Kubernetes](https://v1-34.docs.kubernetes.io/docs/concepts/workloads/pods/init-containers/#detailed-behavior)
+
+Для установки launcher профиль seccomp должен разрешать `renameat2` с `RENAME_NOREPLACE`. Для запуска с привязками нужны `statx` с `STATX_MNT_ID` и `openat2`. Launcher сверяет отдельный tmpfs в `/vault/secrets` и открывает файлы по его дескриптору. Ошибка проверки тома или файла прерывает запуск. При квалификации площадки проверьте вызовы на её версии ядра, container runtime и профиле seccomp. Для исключения записи страниц на диск подтвердите отключённый swap либо сочетание `NoSwap` для workload и фактического `noswap` для его memory volume. [renameat2](https://man7.org/linux/man-pages/man2/rename.2.html) · [statx](https://man7.org/linux/man-pages/man2/statx.2.html) · [openat2](https://man7.org/linux/man-pages/man2/openat2.2.html) · [Memory volumes и swap в Kubernetes](https://kubernetes.io/docs/concepts/cluster-administration/swap-memory-management/#memory-backed-volumes)
 
 ## Пример Deployment с Vault Agent Injector
 
-Ниже фрагмент `Deployment.spec.template` для управляемого Linux-профиля. В кластере `cluster01` это приложение имеет адрес `cluster01/acc0123456789abcdefg/iap-0123456789abcdefg`. Его ServiceAccount `iap-0123456789abcdefg` находится в namespace `acc0123456789abcdefg`. Профиль данной ревизии использует отдельную роль `iori-profile-0123456789abcdefg` и связанную с ней аудиторию. Статический launcher в примере поставлен в одобренном образе. Площадка фиксирует способ доставки и проверку этого исполняемого файла для поддерживаемых образов. Launcher читает выбранный JSON-литерал строки из памяти Pod, устанавливает переменную через окружение процесса и передаёт управление приложению через `execve` с точным argv. Пустая строка допустима. Отсутствующий, неверно типизированный или непригодный для env файл прерывает запуск. Применяемая версия берётся из неизменяемого пути и проверенного профиля. При обычном использовании launch-план учитывает OCI Entrypoint/Cmd и явно заданные `command/args`. Аргументы передаются типизированно и без shell или подстановки Kubernetes, логи launcher обходятся без содержимого файлов. [Vault Injector annotations](https://developer.hashicorp.com/vault/docs/deploy/kubernetes/injector/annotations) · [Шаблоны Vault Agent](https://developer.hashicorp.com/vault/docs/agent-and-proxy/agent/template) · [Функция toJSON](https://developer.hashicorp.com/consul/docs/reference/consul-template/go#tojson)
+Ниже фрагмент Deployment для управляемого Linux-профиля. В кластере `cluster01` это приложение имеет адрес `cluster01/acc0123456789abcdefg/iap-0123456789abcdefg`. Его ServiceAccount `iap-0123456789abcdefg` находится в namespace `acc0123456789abcdefg`. Профиль ревизии использует отдельную роль `iori-profile-0123456789abcdefg` и связанную аудиторию. Подставьте digest carrier из проверенного `release.json`. Init-контейнер получает лишь том launcher, приложение монтирует этот том для чтения, Vault Agent использует отдельную проекцию токена. Launcher читает JSON-литерал строки из памяти Pod, устанавливает переменную и передаёт управление приложению через `execve` с точным argv. Пустая строка допустима. Отсутствующий, неверно типизированный или непригодный для env файл прерывает запуск. Применяемая версия берётся из неизменяемого пути и проверенного профиля. При обычном использовании launch-план учитывает OCI Entrypoint/Cmd и явно заданные `command/args`. Аргументы передаются типизированно, а логи исключают содержимое файлов. [Vault Injector annotations](https://developer.hashicorp.com/vault/docs/deploy/kubernetes/injector/annotations) · [Шаблоны Vault Agent](https://developer.hashicorp.com/vault/docs/agent-and-proxy/agent/template) · [Функция toJSON](https://developer.hashicorp.com/consul/docs/reference/consul-template/go#tojson)
 
 ~~~yaml
 metadata:
@@ -106,7 +108,13 @@ spec:
     spec:
       serviceAccountName: iap-0123456789abcdefg
       automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       volumes:
+        - name: launcher-bin
+          emptyDir: {}
         - name: vault-auth
           projected:
             sources:
@@ -114,13 +122,31 @@ spec:
                   path: token
                   audience: urn:iori:vault:profile:0123456789abcdefg
                   expirationSeconds: 600
+      initContainers:
+        - name: iori-launch-init
+          image: registry.example.com/platform/iori-launch-init@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+          securityContext:
+            runAsUser: 10001
+            runAsGroup: 10001
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: launcher-bin
+              mountPath: /out
       containers:
         - name: app
           image: registry.example.com/shop/catalog@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
           securityContext:
             runAsUser: 10001
             runAsNonRoot: true
-          command: ["/opt/iori-launch"]
+          volumeMounts:
+            - name: launcher-bin
+              mountPath: /opt/iori-launch-bin
+              readOnly: true
+          command: ["/opt/iori-launch-bin/iori-launch"]
           args: ["--value-file", "DATABASE_URL=/vault/secrets/db-url.json", "--", "/app/catalog", "--serve"]
 ~~~
 
