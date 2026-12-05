@@ -51,6 +51,7 @@ type RuntimeIdentity struct {
 	Attempt         uint32
 	StartedAt       time.Time
 	ListedImageRef  string
+	RequestedImage  string
 	ImageRef        string
 	ImageID         string
 }
@@ -66,6 +67,7 @@ type runtimeReadAPI interface {
 type RuntimeReader struct {
 	connection *grpc.ClientConn
 	client     runtimeReadAPI
+	images     cri.ImageServiceClient
 	nodeName   string
 	timeout    time.Duration
 }
@@ -86,7 +88,10 @@ func NewRuntimeReader(cfg RuntimeConfig) (*RuntimeReader, error) {
 	if err != nil {
 		return nil, ErrRuntimeConfig
 	}
-	return &RuntimeReader{connection: connection, client: cri.NewRuntimeServiceClient(connection), nodeName: cfg.NodeName, timeout: cfg.Timeout}, nil
+	return &RuntimeReader{
+		connection: connection, client: cri.NewRuntimeServiceClient(connection), images: cri.NewImageServiceClient(connection),
+		nodeName: cfg.NodeName, timeout: cfg.Timeout,
+	}, nil
 }
 
 func (r *RuntimeReader) Close() error { return r.connection.Close() }
@@ -120,7 +125,9 @@ func (r *RuntimeReader) Observe(ctx context.Context, pod Pod, name string) (Runt
 	}
 	result, err := r.client.ContainerStatus(ctx, &cri.ContainerStatusRequest{ContainerId: containerID})
 	status := result.GetStatus()
+	requestedImage := listed.GetImage().GetUserSpecifiedImage()
 	if err != nil || ctx.Err() != nil || !matchesRuntimeStatus(listed, status, name) ||
+		(requestedImage != "" && !visibleASCII(requestedImage, 1024)) ||
 		time.Unix(0, status.GetStartedAt()).Unix() != observedStart.Unix() {
 		return RuntimeIdentity{}, ErrRuntimeUnavailable
 	}
@@ -128,7 +135,7 @@ func (r *RuntimeReader) Observe(ctx context.Context, pod Pod, name string) (Runt
 		PodUID: pod.UID, ResourceVersion: pod.ResourceVersion, NodeName: pod.NodeName, ContainerName: name,
 		ContainerID: containerID, SandboxID: sandboxID, Attempt: status.GetMetadata().GetAttempt(),
 		StartedAt: time.Unix(0, status.GetStartedAt()).UTC(), ListedImageRef: listed.GetImageRef(),
-		ImageRef: status.GetImageRef(), ImageID: status.GetImageId(),
+		RequestedImage: requestedImage, ImageRef: status.GetImageRef(), ImageID: status.GetImageId(),
 	}, nil
 }
 

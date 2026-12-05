@@ -37,11 +37,16 @@ var (
 
 type runtimeFixture struct {
 	cri.UnimplementedRuntimeServiceServer
-	list    *cri.ListContainersResponse
-	sandbox *cri.PodSandboxStatusResponse
-	status  *cri.ContainerStatusResponse
-	calls   atomic.Int32
-	stalled bool
+	cri.UnimplementedImageServiceServer
+	list           *cri.ListContainersResponse
+	sandbox        *cri.PodSandboxStatusResponse
+	status         *cri.ContainerStatusResponse
+	image          *cri.ImageStatusResponse
+	lastStatus     *cri.ContainerStatusResponse
+	imageReference string
+	calls          atomic.Int32
+	stalled        bool
+	stalledImage   bool
 }
 
 func newRuntimeFixture() (*runtimeFixture, Pod) {
@@ -75,7 +80,8 @@ func newRuntimeFixture() (*runtimeFixture, Pod) {
 }
 
 func (f *runtimeFixture) ListContainers(ctx context.Context, req *cri.ListContainersRequest) (*cri.ListContainersResponse, error) {
-	if f.calls.Add(1) != 1 || req.GetFilter().GetId() != testContainerID || req.GetFilter().GetPodSandboxId() != "" ||
+	call := f.calls.Add(1)
+	if (call != 1 && (f.image == nil || call != 5)) || req.GetFilter().GetId() != testContainerID || req.GetFilter().GetPodSandboxId() != "" ||
 		len(req.GetFilter().GetLabelSelector()) != 0 {
 		return nil, errors.New("unexpected CRI list request")
 	}
@@ -87,17 +93,33 @@ func (f *runtimeFixture) ListContainers(ctx context.Context, req *cri.ListContai
 }
 
 func (f *runtimeFixture) PodSandboxStatus(_ context.Context, req *cri.PodSandboxStatusRequest) (*cri.PodSandboxStatusResponse, error) {
-	if f.calls.Add(1) != 2 || req.GetPodSandboxId() != testSandboxID || req.GetVerbose() {
+	call := f.calls.Add(1)
+	if (call != 2 && (f.image == nil || call != 6)) || req.GetPodSandboxId() != testSandboxID || req.GetVerbose() {
 		return nil, errors.New("unexpected CRI sandbox request")
 	}
 	return f.sandbox, nil
 }
 
 func (f *runtimeFixture) ContainerStatus(_ context.Context, req *cri.ContainerStatusRequest) (*cri.ContainerStatusResponse, error) {
-	if f.calls.Add(1) != 3 || req.GetContainerId() != testContainerID || req.GetVerbose() {
+	call := f.calls.Add(1)
+	if (call != 3 && (f.image == nil || call != 7)) || req.GetContainerId() != testContainerID || req.GetVerbose() {
 		return nil, errors.New("unexpected CRI container request")
 	}
+	if call == 7 && f.lastStatus != nil {
+		return f.lastStatus, nil
+	}
 	return f.status, nil
+}
+
+func (f *runtimeFixture) ImageStatus(ctx context.Context, req *cri.ImageStatusRequest) (*cri.ImageStatusResponse, error) {
+	if f.calls.Add(1) != 4 || req.GetImage().GetImage() != f.imageReference || req.GetVerbose() {
+		return nil, errors.New("unexpected CRI image request")
+	}
+	if f.stalledImage {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return f.image, nil
 }
 
 func serveRuntimeFixture(t *testing.T, fixture *runtimeFixture) RuntimeConfig {
@@ -114,6 +136,7 @@ func serveRuntimeFixture(t *testing.T, fixture *runtimeFixture) RuntimeConfig {
 	}
 	server := grpc.NewServer()
 	cri.RegisterRuntimeServiceServer(server, fixture)
+	cri.RegisterImageServiceServer(server, fixture)
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
 	return RuntimeConfig{Socket: path, NodeName: testCRIHost, PeerUID: uint32(os.Geteuid()), Timeout: time.Second}
