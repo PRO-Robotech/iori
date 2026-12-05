@@ -76,11 +76,11 @@ func Open(descriptor []byte, registration, exchange Peer) (*Clients, error) {
 	if err != nil {
 		return nil, err
 	}
-	registrationTLS, err := pinnedTLS(registration)
+	registrationTLS, registrationExpiry, err := pinnedTLS(registration)
 	if err != nil {
 		return nil, err
 	}
-	exchangeTLS, err := pinnedTLS(exchange)
+	exchangeTLS, exchangeExpiry, err := pinnedTLS(exchange)
 	if err != nil {
 		return nil, err
 	}
@@ -88,11 +88,11 @@ func Open(descriptor []byte, registration, exchange Peer) (*Clients, error) {
 	if reader.URIs[0].String() == issuer.URIs[0].String() || bytes.Equal(reader.RawSubjectPublicKeyInfo, issuer.RawSubjectPublicKeyInfo) {
 		return nil, errIdentities
 	}
-	registrationConn, err := ownerConn(registration.Address, registrationTLS)
+	registrationConn, err := ownerConn(registration.Address, newMutualTLS(registrationTLS, registrationExpiry))
 	if err != nil {
 		return nil, errPeer
 	}
-	exchangeConn, err := ownerConn(exchange.Address, exchangeTLS)
+	exchangeConn, err := ownerConn(exchange.Address, newMutualTLS(exchangeTLS, exchangeExpiry))
 	if err != nil {
 		_ = registrationConn.Close()
 		return nil, errPeer
@@ -104,27 +104,27 @@ func (c *Clients) Close() error {
 	return errors.Join(c.registration.Close(), c.exchange.Close())
 }
 
-func pinnedTLS(peer Peer) (*tls.Config, error) {
+func pinnedTLS(peer Peer) (*tls.Config, time.Time, error) {
 	host, port, addressErr := net.SplitHostPort(peer.Address)
 	portNumber, portErr := strconv.ParseUint(port, 10, 16)
 	if addressErr != nil || portErr != nil || portNumber == 0 || strconv.FormatUint(portNumber, 10) != port ||
 		(!hostname.MatchString(host) && net.ParseIP(host) == nil) || !ownerhttp.ValidPeerURI(peer.PeerURI) {
-		return nil, errPeer
+		return nil, time.Time{}, errPeer
 	}
 	source := peer.TLS
 	if source == nil || source.InsecureSkipVerify || source.RootCAs == nil || source.RootCAs.Equal(x509.NewCertPool()) ||
 		len(source.Certificates) != 1 || source.GetClientCertificate != nil || source.ServerName != "" && source.ServerName != host ||
 		source.Time != nil || source.KeyLogWriter != nil || source.ClientSessionCache != nil || source.VerifyConnection != nil ||
 		source.VerifyPeerCertificate != nil || source.EncryptedClientHelloRejectionVerify != nil {
-		return nil, errPeer
+		return nil, time.Time{}, errPeer
 	}
 	minimumTLS := max(source.MinVersion, tls.VersionTLS12)
 	if minimumTLS > tls.VersionTLS13 || source.MaxVersion != 0 && source.MaxVersion < minimumTLS {
-		return nil, errPeer
+		return nil, time.Time{}, errPeer
 	}
-	certificate, err := clientKeyPair(source.Certificates[0], peer.PeerURI)
+	certificate, expiry, err := clientKeyPair(source.Certificates[0], peer.PeerURI)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	config := source.Clone()
 	config.Certificates = []tls.Certificate{certificate}
@@ -141,17 +141,23 @@ func pinnedTLS(peer Peer) (*tls.Config, error) {
 		}
 		return nil
 	}
-	return config, nil
+	return config, expiry, nil
 }
 
-func clientKeyPair(certificate tls.Certificate, peerURI string) (tls.Certificate, error) {
+func clientKeyPair(certificate tls.Certificate, peerURI string) (tls.Certificate, time.Time, error) {
 	signer, ok := certificate.PrivateKey.(crypto.Signer)
 	if !ok || len(certificate.Certificate) == 0 {
-		return tls.Certificate{}, errPeer
+		return tls.Certificate{}, time.Time{}, errPeer
 	}
 	certificate.Certificate = slices.Clone(certificate.Certificate)
+	chain := make([]*x509.Certificate, len(certificate.Certificate))
 	for i, der := range certificate.Certificate {
 		certificate.Certificate[i] = bytes.Clone(der)
+		parsed, err := x509.ParseCertificate(certificate.Certificate[i])
+		if err != nil {
+			return tls.Certificate{}, time.Time{}, errPeer
+		}
+		chain[i] = parsed
 	}
 	certificate.SupportedSignatureAlgorithms = slices.Clone(certificate.SupportedSignatureAlgorithms)
 	certificate.OCSPStaple = bytes.Clone(certificate.OCSPStaple)
@@ -159,23 +165,23 @@ func clientKeyPair(certificate tls.Certificate, peerURI string) (tls.Certificate
 	for i, sct := range certificate.SignedCertificateTimestamps {
 		certificate.SignedCertificateTimestamps[i] = bytes.Clone(sct)
 	}
-	leaf, err := x509.ParseCertificate(certificate.Certificate[0])
-	if err != nil || len(leaf.URIs) != 1 || leaf.URIs[0].String() == peerURI ||
+	leaf := chain[0]
+	if len(leaf.URIs) != 1 || leaf.URIs[0].String() == peerURI ||
 		!ownerhttp.ValidPeerURI(leaf.URIs[0].String()) || !ownerhttp.MatchesPeerURI(leaf, leaf.URIs[0].String()) ||
-		!ownerhttp.CertificateChainValidAt([]*x509.Certificate{leaf}, time.Now()) {
-		return tls.Certificate{}, errPeer
+		!ownerhttp.CertificateChainValidAt(chain, time.Now()) {
+		return tls.Certificate{}, time.Time{}, errPeer
 	}
 	key, err := x509.MarshalPKIXPublicKey(signer.Public())
 	if err != nil || !bytes.Equal(key, leaf.RawSubjectPublicKeyInfo) {
-		return tls.Certificate{}, errPeer
+		return tls.Certificate{}, time.Time{}, errPeer
 	}
 	certificate.Leaf = leaf
-	return certificate, nil
+	return certificate, chainExpiry(chain), nil
 }
 
-func ownerConn(address string, config *tls.Config) (*grpc.ClientConn, error) {
+func ownerConn(address string, transport mutualTLS) (*grpc.ClientConn, error) {
 	return grpc.NewClient("passthrough:///"+address,
-		grpc.WithTransportCredentials(newMutualTLS(config)), grpc.WithNoProxy(),
+		grpc.WithTransportCredentials(transport), grpc.WithNoProxy(),
 		grpc.WithDisableRetry(), grpc.WithDisableServiceConfig(),
 		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(maxRequest), grpc.MaxCallRecvMsgSize(maxReply)),
 	)

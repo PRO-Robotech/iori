@@ -15,15 +15,16 @@ import (
 
 type mutualTLS struct {
 	credentials.TransportCredentials
-	config *tls.Config
+	config       *tls.Config
+	clientExpiry time.Time
 }
 
-func newMutualTLS(config *tls.Config) mutualTLS {
-	return mutualTLS{TransportCredentials: credentials.NewTLS(config), config: config}
+func newMutualTLS(config *tls.Config, clientExpiry time.Time) mutualTLS {
+	return mutualTLS{TransportCredentials: credentials.NewTLS(config), config: config, clientExpiry: clientExpiry}
 }
 
 func (m mutualTLS) Clone() credentials.TransportCredentials {
-	return newMutualTLS(m.config.Clone())
+	return newMutualTLS(m.config.Clone(), m.clientExpiry)
 }
 
 func (m mutualTLS) ClientHandshake(ctx context.Context, _ string, raw net.Conn) (net.Conn, credentials.AuthInfo, error) {
@@ -48,7 +49,7 @@ func (m mutualTLS) ClientHandshake(ctx context.Context, _ string, raw net.Conn) 
 		_ = conn.Close()
 		return nil, nil, errTLS
 	}
-	expiresAt := certificate.Leaf.NotAfter
+	expiresAt := m.clientExpiry
 	if peerExpiry := verifiedChainExpiry(verified.State.VerifiedChains); peerExpiry.Before(expiresAt) {
 		expiresAt = peerExpiry
 	}
@@ -62,17 +63,21 @@ func (m mutualTLS) ClientHandshake(ctx context.Context, _ string, raw net.Conn) 
 func verifiedChainExpiry(chains [][]*x509.Certificate) time.Time {
 	var latest time.Time
 	for _, chain := range chains {
-		var until time.Time
-		for _, cert := range chain {
-			if until.IsZero() || cert.NotAfter.Before(until) {
-				until = cert.NotAfter
-			}
-		}
-		if until.After(latest) {
+		if until := chainExpiry(chain); until.After(latest) {
 			latest = until
 		}
 	}
 	return latest
+}
+
+func chainExpiry(chain []*x509.Certificate) time.Time {
+	var until time.Time
+	for _, cert := range chain {
+		if until.IsZero() || cert.NotAfter.Before(until) {
+			until = cert.NotAfter
+		}
+	}
+	return until
 }
 
 type expiringConn struct {

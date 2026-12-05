@@ -294,6 +294,33 @@ func TestExpiredCertificateClosesEstablishedConnection(t *testing.T) {
 	}
 }
 
+func TestClientCredentialExpiresWithEarliestPresentedCertificate(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	rootTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+	}
+	root := newTestCertificate(t, rootTemplate, nil)
+	issuerTemplate := *rootTemplate
+	issuerTemplate.SerialNumber = big.NewInt(2)
+	issuerTemplate.NotAfter = now.Add(10 * time.Minute)
+	issuer := newTestCertificate(t, &issuerTemplate, &root)
+	client := newTestCertificate(t, &x509.Certificate{
+		SerialNumber: big.NewInt(3), NotBefore: rootTemplate.NotBefore, NotAfter: now.Add(30 * time.Minute),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		URIs: []*url.URL{{Scheme: "spiffe", Host: "test.invalid", Path: "/iori/vault-exchange"}},
+	}, &issuer)
+	client.Certificate = append(client.Certificate, issuer.Certificate[0], root.Certificate[0])
+	_, expires, err := clientKeyPair(client, fixtureOwnerURI)
+	if err != nil || !expires.Equal(issuer.Leaf.NotAfter) {
+		t.Fatalf("client expiry %v does not follow the presented intermediate: %v", expires, err)
+	}
+	client.Certificate[1] = []byte("invalid intermediate")
+	if _, _, err := clientKeyPair(client, fixtureOwnerURI); err != errPeer {
+		t.Fatalf("malformed intermediate was accepted: %v", err)
+	}
+}
+
 func TestRegistrationHonorsCallerDeadline(t *testing.T) {
 	query := registrationQuery()
 	client := newTestAuthority(t, "", nil, func(ctx context.Context, _, reply *dynamicpb.Message) error {
