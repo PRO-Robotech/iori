@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -38,13 +39,14 @@ type statusOwnerFixture struct {
 }
 
 type statusOwnerSnapshot struct {
-	scope     statusevidence.Scope
-	observed  time.Time
-	instance  statusevidence.Instance
-	route     statusevidence.Route
-	routeID   string
-	retired   *statusevidence.Route
-	retiredID string
+	scope               statusevidence.Scope
+	observed            time.Time
+	instance            statusevidence.Instance
+	additionalInstances []statusevidence.Instance
+	route               statusevidence.Route
+	routeID             string
+	retired             *statusevidence.Route
+	retiredID           string
 }
 
 func (a *statusOwnerFixture) ReadStatusEvidence(_ context.Context, request statusevidence.ReadRequest) (statusevidence.ReadResult, error) {
@@ -64,7 +66,7 @@ func (a *statusOwnerFixture) ReadStatusEvidence(_ context.Context, request statu
 		case statusevidence.KindInstances:
 			evidence.Target = store.FenceTarget{Kind: "workloads", TargetID: "fixture-owner-a"}
 			evidence.SnapshotID = "fixture-workload-batch"
-			evidence.Instances = []statusevidence.Instance{expected.instance}
+			evidence.Instances = append([]statusevidence.Instance{expected.instance}, expected.additionalInstances...)
 		case statusevidence.KindRoute:
 			evidence.Target = store.FenceTarget{Kind: "routes", TargetID: expected.route.RouteID}
 			evidence.SnapshotID, evidence.Route = expected.routeID, &expected.route
@@ -702,6 +704,64 @@ func TestW5StatusLifecycle(t *testing.T) {
 	checkReceipt(recovered, err, "accepted", 2, 3, 10)
 	readStatus(statusPath, "ready", "ready")
 
+	t.Run("current_route_waits_for_every_serving_pod", func(t *testing.T) {
+		check := func(sequence int64, bothObserved bool) *operation.Operation {
+			t.Helper()
+			owner, report := statusSnapshot(t, getTarget(b, controllerB), sequence, nextTime())
+			serving := owner.instance
+			serving.InstanceID = "fixture-second-serving-pod"
+			serving.Backend.PodUID = serving.InstanceID
+			owner.route.Destinations = append(owner.route.Destinations, statusevidence.Destination{
+				ID: "fixture-second-destination", Accepting: true, Backend: serving.Backend, Instance: &serving,
+			})
+			owner.route.Probe.Backend = serving.Backend
+			component := report.Components[0]
+			claim := proto.CloneOf(component.ReadyInstances[0])
+			claim.InstanceId = serving.InstanceID
+			component.Route.ActiveDestinations = append(component.Route.ActiveDestinations, claim)
+			if bothObserved {
+				owner.additionalInstances = []statusevidence.Instance{serving}
+				component.ReadyInstances = append(component.ReadyInstances, proto.CloneOf(claim))
+			}
+			owners.expected.Store(owner)
+			op, err := submit(b, controllerB, fmt.Sprintf("w5-verify-every-serving-pod-%d", sequence), report)
+			checkReceipt(op, err, "accepted", 2, 3, sequence)
+			return op
+		}
+
+		incomplete := check(11, false)
+		waiting := new(ioriv1.RevisionStatus)
+		request(http.MethodGet, statusPath+"?revision=3", "", "").decode(t, waiting)
+		if waiting.GetState() != "partial" || waiting.GetResult() != "wait" ||
+			len(waiting.GetLastObservation().GetComponents()) != 1 || len(waiting.GetLatestServingObservations()) != 1 {
+			t.Fatalf("expected one partial observation of the current route: %v", waiting)
+		}
+		component := waiting.GetLastObservation().GetComponents()[0]
+		traffic := waiting.GetLatestServingObservations()[0]
+		if waiting.GetLastObservation().GetReportOperationId() != incomplete.GetId() ||
+			waiting.GetLastVerified().GetReportOperationId() != recovered.GetId() ||
+			component.GetMatchingReadyReplicas() != 1 || component.VerifiedEndpoint != nil ||
+			component.GetRoute().GetState() != "current" || traffic.GetActiveDestinationCount() != 2 ||
+			!slices.Equal(traffic.GetServingRevisions(), []int64{3}) ||
+			!slices.ContainsFunc(waiting.GetDiagnostics(), func(d *ioriv1.Diagnostic) bool {
+				return d.GetCode() == "ROUTE_UNVERIFIED"
+			}) {
+			t.Fatalf("unjoined serving Pod should be visible without advancing ready: %v", waiting)
+		}
+
+		complete := check(12, true)
+		verified := new(ioriv1.RevisionStatus)
+		request(http.MethodGet, statusPath+"?revision=3", "", "").decode(t, verified)
+		if verified.GetState() != "ready" || verified.GetResult() != "ready" || len(verified.GetLastObservation().GetComponents()) != 1 {
+			t.Fatalf("expected one verified observation of the current route: %v", verified)
+		}
+		component = verified.GetLastObservation().GetComponents()[0]
+		if verified.GetLastVerified().GetReportOperationId() != complete.GetId() ||
+			component.GetMatchingReadyReplicas() != 2 || component.GetVerifiedEndpoint() != "https://catalog.example.test/" {
+			t.Fatalf("corroborating both live destinations should restore ready: %v", verified)
+		}
+	})
+
 	saveRoute(fixtureRouteA, 8080, 4)
 	restored := readStatus(statusPath, "waiting_first_report", "wait")
 	traffic := restored.GetLatestServingObservations()
@@ -718,7 +778,7 @@ func TestW5StatusLifecycle(t *testing.T) {
 			persisted++
 		}
 	}
-	if persisted != 11 {
+	if persisted != 13 {
 		t.Fatalf("wanted one audit event per accepted status fact, got %d", persisted)
 	}
 	t.Run("status_replay_rechecks_generation_after_registration", func(t *testing.T) {

@@ -51,7 +51,7 @@ func (e *evaluator) evaluateRoute(ctx context.Context, item work, status *ioriv1
 		byID[instance.InstanceID] = instance
 	}
 	serving := make([]int64, 0, len(destinations))
-	allCurrent := len(destinations) > 0
+	allCurrentReady := len(destinations) > 0
 	var hasPreviousGeneration bool
 	for _, submitted := range claim.GetActiveDestinations() {
 		instance, found := byID[submitted.GetInstanceId()]
@@ -65,7 +65,7 @@ func (e *evaluator) evaluateRoute(ctx context.Context, item work, status *ioriv1
 		if matched && (workload.Backend != instance.Backend || workload.Generation != instance.Generation || !matchesInstance(submitted, workload)) {
 			return false, invalid(field+"/activeDestinations", "route and workload evidence disagree about the same instance")
 		}
-		allCurrent = allCurrent && instance.Generation == e.report.GetAssignmentGeneration() &&
+		allCurrentReady = allCurrentReady && matched && instance.Generation == e.report.GetAssignmentGeneration() &&
 			instance.Revision == e.report.GetSpecRevision()
 		hasPreviousGeneration = hasPreviousGeneration || instance.Generation < e.report.GetAssignmentGeneration()
 		addImage(status, instance.ImageDigest, instance.RuntimeImageDigest)
@@ -103,10 +103,11 @@ func (e *evaluator) evaluateRoute(ctx context.Context, item work, status *ioriv1
 	if !probeReady {
 		result.addDiagnostic(id, "PROBE_FAILED", "verify_route", "route_provider", "wait_for_reconciliation")
 	}
-	if !allCurrent || !covers(row, e.observedAt) {
+	routeVerified := allCurrentReady && covers(row, e.observedAt)
+	if !routeVerified {
 		result.addDiagnostic(id, "ROUTE_UNVERIFIED", "verify_route", "route_provider", "wait_for_reconciliation")
 	}
-	if fenced && allCurrent && probeReady && covers(row, e.observedAt) {
+	if fenced && probeReady && routeVerified {
 		status.VerifiedEndpoint = proto.String(route.Endpoint)
 		return true, nil
 	}
@@ -166,16 +167,18 @@ func (e *evaluator) evaluateProbe(field string, claim *ioriv1.RouteEvidence, row
 		return false, invalid(field, "probe must match the same route snapshot, HTTP response, and observation time")
 	}
 	var revision int64
+	var accepting bool
 	for _, dest := range destinations {
 		if dest.Instance != nil && dest.Backend == probe.Backend {
 			revision = dest.Instance.Revision
+			accepting = dest.Accepting
 			break
 		}
 	}
 	if claim.ProbeVerifiedRevision != nil && (!probe.TLSVerified || revision == 0 || claim.GetProbeVerifiedRevision() != revision) {
 		return false, invalid(field, "probe revision must come from the actual attributed HTTPS backend")
 	}
-	return claim.ProbeHttpStatus != nil && claim.ProbeVerifiedRevision != nil && revision == e.report.GetSpecRevision() &&
+	return accepting && claim.ProbeHttpStatus != nil && claim.ProbeVerifiedRevision != nil && revision == e.report.GetSpecRevision() &&
 		probe.HTTPStatus >= 200 && probe.HTTPStatus < 300 && covers(row, probe.StartedAt) && covers(row, probe.CompletedAt), nil
 }
 

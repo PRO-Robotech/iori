@@ -6,6 +6,7 @@ package statusevidence
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -151,6 +152,137 @@ func evidenceReason(err error) string {
 		}
 	}
 	return ""
+}
+
+func TestHTTPSReadinessJoinsAllActiveBackends(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	digest := "sha256:" + strings.Repeat("1", 64)
+	fingerprint := "sha256:" + strings.Repeat("2", 64)
+	ref := &ioriv1.ExternalRef{Id: "route", Version: "v1"}
+	declaration := &ioriv1.SpecSnapshot{
+		Revision: 2,
+		Spec: &ioriv1.ApplicationSpec{Components: []*ioriv1.ComponentSpec{{
+			ComponentId: "catalog", Kind: "web", Image: "registry.example/catalog@" + digest, Replicas: proto.Int32(1), Route: ref,
+		}}},
+		ComponentFingerprints: []*ioriv1.ComponentFingerprint{{ComponentId: "catalog", Fingerprint: fingerprint}},
+	}
+	protected := []store.FenceTarget{{Kind: "workloads", TargetID: "workloads"}, {Kind: "routes", TargetID: "routes"}}
+	query := Query{Spec: declaration, DesiredRevision: 2, ProtectedTargets: protected, Now: now,
+		LoadSpec: func(_ context.Context, revision int64) (*ioriv1.SpecSnapshot, error) {
+			if revision != 1 {
+				return nil, store.ErrNotFound
+			}
+			snapshot := proto.CloneOf(declaration)
+			snapshot.Revision = revision
+			return snapshot, nil
+		},
+	}
+	instance := func(uid string) Instance {
+		return Instance{InstanceID: uid, ImageDigest: digest, RuntimeImageDigest: digest, AppliedFingerprint: fingerprint,
+			Generation: 2, Revision: 2, Ready: true, Backend: Backend{ClusterID: "cluster", NamespaceUID: "namespace", PodUID: uid}}
+	}
+	claim := func(pod Instance) *ioriv1.InstanceEvidence {
+		return &ioriv1.InstanceEvidence{InstanceId: pod.InstanceID, Revision: pod.Revision, ImageDigest: pod.ImageDigest,
+			RuntimeImageDigest: pod.RuntimeImageDigest, AppliedFingerprint: pod.AppliedFingerprint}
+	}
+	first, second, spare := instance("pod-a"), instance("pod-b"), instance("pod-c")
+	wrongNamespace := first
+	wrongNamespace.Backend.NamespaceUID = "other-namespace"
+	wrongGeneration := first
+	wrongGeneration.Generation = 1
+
+	for _, tc := range []struct {
+		name, routeState, diagnostic, reason string
+		workloads                            []Instance
+		drainingProbe, drainingSecond        bool
+		previousGeneration, previousRevision bool
+		ready                                bool
+	}{
+		{name: "every backend independently verified", workloads: []Instance{second, first}, routeState: "current", ready: true},
+		{name: "only the probed backend verified", workloads: []Instance{first}, routeState: "current", diagnostic: "ROUTE_UNVERIFIED"},
+		{name: "only an unrelated workload verified", workloads: []Instance{spare}, routeState: "current", diagnostic: "ROUTE_UNVERIFIED"},
+		{name: "workload evidence absent", routeState: "current", diagnostic: "ROUTE_UNVERIFIED"},
+		{name: "in-flight backend missing from workload evidence", workloads: []Instance{first}, drainingSecond: true, routeState: "current", diagnostic: "ROUTE_UNVERIFIED"},
+		{name: "verified in-flight backend included in joined set", workloads: []Instance{first, second}, drainingSecond: true, routeState: "current", ready: true},
+		{name: "probe attributed to a draining backend", workloads: []Instance{first, second}, drainingProbe: true, routeState: "current", diagnostic: "PROBE_FAILED"},
+		{name: "both backends draining", workloads: []Instance{first, second}, drainingProbe: true, drainingSecond: true, routeState: "current", diagnostic: "PROBE_FAILED"},
+		{name: "route and workload disagree on the full backend identity", workloads: []Instance{wrongNamespace, second}, reason: "EVIDENCE_INVALID"},
+		{name: "route and workload disagree on generation", workloads: []Instance{wrongGeneration, second}, reason: "EVIDENCE_INVALID"},
+		{name: "previous generation still carries current revision traffic", workloads: []Instance{first}, previousGeneration: true, drainingSecond: true, routeState: "current", diagnostic: "ROUTE_UNVERIFIED"},
+		{name: "previous revision still carries traffic", workloads: []Instance{first}, previousRevision: true, drainingSecond: true, routeState: "mixed", diagnostic: "MIXED_TRAFFIC"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := second
+			if tc.previousGeneration {
+				backend.Generation = 1
+			}
+			serving := []int64{2}
+			if tc.previousRevision {
+				backend.Revision = 1
+				serving = []int64{1, 2}
+			}
+			destinations := []Destination{
+				{ID: "target-a", Accepting: !tc.drainingProbe, InFlight: 1, Backend: first.Backend, Instance: &first},
+				{ID: "target-b", Accepting: !tc.drainingSecond, InFlight: 1, Backend: backend.Backend, Instance: &backend},
+			}
+			component := &ioriv1.ComponentObservation{ComponentId: "catalog", Kind: "web", State: "ready", Route: &ioriv1.RouteEvidence{
+				Ref: ref, Endpoint: "https://app.example", DestinationSnapshotId: "route-snapshot",
+				ActiveDestinations: []*ioriv1.InstanceEvidence{claim(first), claim(backend)},
+				ProbeHttpStatus:    proto.Int32(200), ProbeVerifiedRevision: proto.Int64(2),
+			}}
+			for _, workload := range tc.workloads {
+				component.ReadyInstances = append(component.ReadyInstances, claim(workload))
+			}
+			report := &ioriv1.StatusReport{AssignmentGeneration: 2, SpecRevision: 2, Sequence: 1, ObservedAt: timestamppb.New(now),
+				Components: []*ioriv1.ComponentObservation{component}}
+			owner := statusAuthorityFunc(func(_ context.Context, req ReadRequest) (ReadResult, error) {
+				reply := ReadResult{Scope: req.Scope}
+				for _, item := range req.Items {
+					row := ReadEvidence{ID: item.ID, Kind: item.Kind, Result: Confirmed, MeasuredAt: now, ReadAt: now,
+						ValidFrom: now.Add(-2 * time.Second), ValidThrough: now}
+					switch item.Kind {
+					case KindInstances:
+						row.Target, row.SnapshotID, row.Instances = protected[0], "instances", tc.workloads
+					case KindRoute:
+						row.Target, row.SnapshotID = protected[1], "route-snapshot"
+						row.Route = &Route{RouteID: "route", RouteVersion: "v1", ComponentID: "catalog", Endpoint: "https://app.example",
+							EdgeConfigVersion: "edge", InstalledFence: &Fence{Generation: 2, Revision: 2}, Destinations: destinations,
+							Probe: &Probe{ID: "probe", SnapshotID: row.SnapshotID, EdgeConfigVersion: "edge", Backend: first.Backend,
+								StartedAt: now.Add(-time.Second), CompletedAt: now.Add(-time.Millisecond), TLSVerified: true, HTTPStatus: 200}}
+					default:
+						t.Fatalf("unexpected evidence selector: %+v", item)
+					}
+					reply.Items = append(reply.Items, row)
+				}
+				return reply, nil
+			})
+			got, err := Evaluate(t.Context(), owner, query, report)
+			if tc.reason != "" {
+				if reason := evidenceReason(err); reason != tc.reason {
+					t.Fatalf("got %q (%v), want %q", reason, err, tc.reason)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			observed := got.Observation.GetComponents()[0]
+			if got.Complete != tc.ready || (observed.GetState() == "ready") != tc.ready || (observed.VerifiedEndpoint != nil) != tc.ready ||
+				observed.GetMatchingReadyReplicas() != int32(len(tc.workloads)) || observed.GetRoute().GetState() != tc.routeState {
+				t.Fatalf("unexpected readiness: complete=%v, observation=%v", got.Complete, observed)
+			}
+			if len(got.Routes) != 1 || !slices.Equal(observed.GetRoute().GetServingRevisions(), serving) ||
+				!slices.Equal(got.Routes[0].ServingRevisions, serving) || got.Routes[0].ActiveDestinationCount != 2 ||
+				got.Routes[0].HasPreviousGeneration != tc.previousGeneration {
+				t.Fatalf("unexpected traffic attribution: %+v; observation=%v", got.Routes, observed)
+			}
+			if tc.diagnostic != "" && !slices.ContainsFunc(got.Diagnostics, func(d *ioriv1.Diagnostic) bool {
+				return d.GetCode() == tc.diagnostic && d.GetComponentId() == "catalog" && d.GetNextAction() == "wait_for_reconciliation"
+			}) {
+				t.Fatalf("missing %s diagnostic: %v", tc.diagnostic, got.Diagnostics)
+			}
+		})
+	}
 }
 
 func TestRetirementEvidenceNeedsTheFullSnapshotAndCurrentFence(t *testing.T) {
