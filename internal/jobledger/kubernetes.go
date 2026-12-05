@@ -52,6 +52,16 @@ func (b *KubernetesBackend) Create(ctx context.Context, ticket Ticket, pod json.
 	if ticket.ChangeDigest != "sha256:"+hashBytes(pod) {
 		return ErrDenied
 	}
+	var template struct {
+		Spec struct {
+			ServiceAccountName           string `json:"serviceAccountName"`
+			AutomountServiceAccountToken *bool  `json:"automountServiceAccountToken"`
+		} `json:"spec"`
+	}
+	if json.Unmarshal(pod, &template) != nil || template.Spec.ServiceAccountName != ticket.Key.Address.ApplicationID ||
+		template.Spec.AutomountServiceAccountToken == nil || *template.Spec.AutomountServiceAccountToken {
+		return ErrDenied
+	}
 	return b.arbiter.Create(ctx, claim, pod)
 }
 
