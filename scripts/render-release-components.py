@@ -17,9 +17,11 @@ DNS_SUBDOMAIN = rf"{DNS_LABEL}(?:\.{DNS_LABEL})*"
 REPOSITORY_PATH = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
 PLATFORM = {"os": "linux", "architecture": "amd64"}
 LAUNCH_ADMISSION = "iori-launch-admission"
+WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
 V5_IMAGES = {
     "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
 }
+V9_IMAGES = V5_IMAGES | {LAUNCH_ADMISSION}
 RENDERABLE_IMAGES = {
     1: {"iori-portal", "iori-migrate"},
     2: {"iori-portal", "iori-migrate", "iori-registry-owner"},
@@ -29,10 +31,14 @@ RENDERABLE_IMAGES = {
     6: V5_IMAGES,
     7: V5_IMAGES,
     8: V5_IMAGES,
-    9: V5_IMAGES | {LAUNCH_ADMISSION},
+    9: V9_IMAGES,
+    10: V9_IMAGES | {WORKLOAD_PLAN_OWNER},
 }
 V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
-NATIVE_COMPONENTS = {6: {"iori", "iori-admin"}, 7: V7_NATIVE_COMPONENTS, 8: V7_NATIVE_COMPONENTS, 9: V7_NATIVE_COMPONENTS}
+NATIVE_COMPONENTS = {
+    6: {"iori", "iori-admin"}, 7: V7_NATIVE_COMPONENTS, 8: V7_NATIVE_COMPONENTS, 9: V7_NATIVE_COMPONENTS,
+    10: V7_NATIVE_COMPONENTS,
+}
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"
 MIGRATION_MOUNT = "/var/run/iori/migrate"
@@ -40,6 +46,7 @@ REGISTRY_OWNER_MOUNT = "/var/run/iori/registry-owner"
 WAL_OWNER_MOUNT = "/var/run/iori/wal-owner"
 VAULT_ROLE_OWNER_MOUNT = "/var/run/iori/vault-role-owner"
 WORKLOAD_READBACK_MOUNT = "/var/run/iori/workload-readback"
+WORKLOAD_PLAN_OWNER_MOUNT = "/var/run/iori/workload-plan-owner"
 LAUNCH_ADMISSION_MOUNT = "/var/run/iori/launch-admission"
 
 
@@ -212,7 +219,7 @@ def https_service(args, revision, digest, *, ports=(("https", 8443, 443),), repl
     return {"apiVersion": "v1", "kind": "List", "items": [deployment, *services]}
 
 
-def workload_readback(args, revision, digest):
+def workload_service(args, revision, digest):
     return https_service(args, revision, digest, ports=(("reader", 8443, 8443), ("publisher", 9443, 9443)))
 
 
@@ -290,9 +297,16 @@ def main():
     vault_parser.add_argument("--name", type=service_name, default="iori-vault-role-owner")
     vault_parser.set_defaults(service_type="ClusterIP", mount=VAULT_ROLE_OWNER_MOUNT, config_file="vault-role-owner.json")
     workload_parser = subparsers.add_parser("workload-readback", help="render the private workload reader and snapshot publisher")
-    workload_parser.add_argument("--name", type=lambda value: service_name(value, 63 - len("-publisher")),
-                                 default="iori-workload-readback", help="reader Service and Deployment name, up to 53 characters")
-    workload_parser.set_defaults(service_type="ClusterIP", mount=WORKLOAD_READBACK_MOUNT, config_file="config.json")
+    workload_plans_parser = subparsers.add_parser(
+        "workload-plan-owner", help="render the private workload plan reader and publisher",
+    )
+    for workload, component, mount in (
+        (workload_parser, "iori-workload-readback", WORKLOAD_READBACK_MOUNT),
+        (workload_plans_parser, WORKLOAD_PLAN_OWNER, WORKLOAD_PLAN_OWNER_MOUNT),
+    ):
+        workload.add_argument("--name", type=lambda value: service_name(value, 63 - len("-publisher")),
+                              default=component, help="reader Service and Deployment name, up to 53 characters")
+        workload.set_defaults(service_type="ClusterIP", mount=mount, config_file="config.json")
     admission_parser = subparsers.add_parser("launch-admission", help="render the private launcher admission Deployment and Service")
     admission_parser.add_argument("--name", type=service_name, default=LAUNCH_ADMISSION)
     admission_parser.set_defaults(service_type="ClusterIP", mount=LAUNCH_ADMISSION_MOUNT, config_file="launch-admission.json")
@@ -303,7 +317,8 @@ def main():
         (registry_parser, "iori-registry-owner", https_service),
         (wal_parser, "iori-wal-owner", wal_owner),
         (vault_parser, "iori-vault-role-owner", https_service),
-        (workload_parser, "iori-workload-readback", workload_readback),
+        (workload_parser, "iori-workload-readback", workload_service),
+        (workload_plans_parser, WORKLOAD_PLAN_OWNER, workload_service),
         (admission_parser, LAUNCH_ADMISSION, launch_admission),
         (migrate_parser, "iori-migrate", migrate),
     ):
