@@ -36,13 +36,13 @@ func (cfg RuntimeConfig) dial(ctx context.Context) (net.Conn, error) {
 // RuntimeIncarnation reads the kernel identity of the installed peer.
 // Run on the node with the runtime's PID namespace and the host procfs.
 func RuntimeIncarnation(ctx context.Context, config RuntimeConfig) (string, error) {
-	conn, err := config.dial(ctx)
+	conn, err := dialRuntime(ctx, config.Socket, config.PeerUID)
 	if err != nil {
 		return "", err
 	}
 	defer conn.Close()
 	value, err := runtimeProcessIncarnation(conn)
-	if err != nil || ctx.Err() != nil {
+	if err != nil || ctx.Err() != nil || (config.Incarnation != "" && value != config.Incarnation) {
 		return "", ErrRuntimeUnavailable
 	}
 	return value, nil
