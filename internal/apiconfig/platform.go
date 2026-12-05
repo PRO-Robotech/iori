@@ -112,9 +112,10 @@ type PlacementConfig struct {
 }
 
 type EvidenceTarget struct {
-	Kind     string `json:"kind"`
-	TargetID string `json:"targetId"`
-	OwnerID  string `json:"ownerId"`
+	Kind              string `json:"kind"`
+	TargetID          string `json:"targetId"`
+	OwnerID           string `json:"ownerId"`
+	RetirementOwnerID string `json:"retirementOwnerId,omitempty"`
 }
 
 // LoadWAL constructs the independent WAL authority for this installation.
@@ -220,6 +221,11 @@ func (c Config) LoadEffectAuthorities() (*effectreadback.Client, *effectreadback
 		config.Targets = append(config.Targets, effectreadback.TargetBinding{
 			Target: target, OwnerID: entry.OwnerID,
 		})
+		if entry.RetirementOwnerID != "" {
+			config.RetirementTargets = append(config.RetirementTargets, effectreadback.TargetBinding{
+				Target: target, OwnerID: entry.RetirementOwnerID,
+			})
+		}
 		if _, hasProof := proofTargets[target]; hasProof {
 			catalogue = append(catalogue, target)
 		}

@@ -3033,6 +3033,21 @@ components:
               maxItems: 0
             unattributedDestinationCount:
               const: 0
+    WorkloadRetirementObservation:
+      type: object
+      additionalProperties: false
+      required:
+      - componentId
+      - removedAtRevision
+      - placementSnapshotId
+      properties:
+        componentId:
+          $ref: '#/components/schemas/Name'
+        removedAtRevision:
+          $ref: '#/components/schemas/PositiveNumber'
+        placementSnapshotId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
     StatusReport:
       type: object
       additionalProperties: false
@@ -3076,6 +3091,11 @@ components:
             $ref: '#/components/schemas/RouteRetirementObservation'
           minItems: 0
           maxItems: 128
+        workloadRetirements:
+          type: array
+          items:
+            $ref: '#/components/schemas/WorkloadRetirementObservation'
+          maxItems: 64
     StatusReceipt:
       type: object
       additionalProperties: false

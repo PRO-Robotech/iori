@@ -13,10 +13,11 @@ import (
 )
 
 const (
-	KindInstances    = "instances"
-	KindRoute        = "route"
-	KindRetiredRoute = "retired_route"
-	KindJob          = "job"
+	KindInstances       = "instances"
+	KindRoute           = "route"
+	KindRetiredRoute    = "retired_route"
+	KindRetiredWorkload = "retired_workload"
+	KindJob             = "job"
 
 	Confirmed         = "confirmed"
 	MissingOrMismatch = "missing_or_mismatch"
@@ -27,28 +28,33 @@ const (
 // protected target inventory. Implementations authenticate read-only owners and
 // return one result per selector. In particular, implementers confirm runtime
 // identity and image provenance and obtain complete ingress snapshots before
-// returning Confirmed. No report field supplies a connection address.
+// returning Confirmed. For a removed workload they match the physical slot
+// coverage from the placement owner with that of the evidence owner. No
+// report field supplies a connection address.
 type Authority interface {
 	ReadStatusEvidence(context.Context, ReadRequest) (ReadResult, error)
 }
 
 type Query struct {
-	Address                store.Address
-	Spec                   *ioriv1.SpecSnapshot
-	DesiredRevision        int64
-	Retirements            []store.RouteRetirement
-	ProtectedTargets       []store.FenceTarget
-	ProtectedTargetsDigest string
-	Now                    time.Time
-	LoadSpec               func(context.Context, int64) (*ioriv1.SpecSnapshot, error)
+	Address                 store.Address
+	Spec                    *ioriv1.SpecSnapshot
+	DesiredRevision         int64
+	Retirements             []store.RouteRetirement
+	WorkloadRetirements     []store.WorkloadRetirement
+	MoreWorkloadRetirements bool
+	ProtectedTargets        []store.FenceTarget
+	ProtectedTargetsDigest  string
+	Now                     time.Time
+	LoadSpec                func(context.Context, int64) (*ioriv1.SpecSnapshot, error)
 }
 
 type Result struct {
-	Observation *ioriv1.UserObservation
-	Diagnostics []*ioriv1.Diagnostic
-	Routes      []store.StatusRouteEvidence
-	Complete    bool
-	Terminal    bool
+	Observation         *ioriv1.UserObservation
+	Diagnostics         []*ioriv1.Diagnostic
+	Routes              []store.StatusRouteEvidence
+	WorkloadRetirements []store.StatusWorkloadRetirementEvidence
+	Complete            bool
+	Terminal            bool
 }
 
 type Scope struct {
@@ -71,6 +77,7 @@ type ReadRequest struct {
 // selects an immutable owner snapshot. Job evidence selects a ledger record.
 type ReadItem struct {
 	ID, Kind, ComponentID       string
+	ComponentKind               string
 	RouteID, RouteVersion       string
 	SnapshotID                  string
 	RunKey, RunDefinitionDigest string
@@ -92,6 +99,18 @@ type ReadEvidence struct {
 	Instances                                   []Instance
 	Route                                       *Route
 	Job                                         *Job
+	WorkloadRetirement                          *WorkloadRetirement
+}
+
+type WorkloadRetirement struct {
+	ComponentID, ComponentKind, CoverageDigest string
+	RemovedAtRevision                          int64
+	InstalledFence                             *Fence
+	Slots                                      []WorkloadRetirementSlot
+}
+
+type WorkloadRetirementSlot struct {
+	TargetID, ClusterID, NamespaceUID, DeploymentUID, Disposition string
 }
 
 type Backend struct {

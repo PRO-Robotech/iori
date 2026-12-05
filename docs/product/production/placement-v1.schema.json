@@ -82,13 +82,24 @@
         "executionEvidenceRef": {"$ref": "#/$defs/id"}
       }
     },
+    "retiredWorkload": {
+      "type": "object",
+      "required": ["componentId", "componentKind", "removedAtRevision", "placementSnapshotId"],
+      "additionalProperties": false,
+      "properties": {
+        "componentId": {"$ref": "#/$defs/componentId"},
+        "componentKind": {"enum": ["web", "worker"]},
+        "removedAtRevision": {"allOf": [{"$ref": "#/$defs/counter"}, {"not": {"const": "1"}}]},
+        "placementSnapshotId": {"$ref": "#/$defs/id"}
+      }
+    },
     "requestItem": {
       "type": "object",
       "required": ["itemId", "kind", "selector", "selectorDigest"],
       "additionalProperties": false,
       "properties": {
         "itemId": {"$ref": "#/$defs/id"},
-        "kind": {"enum": ["instances", "route", "retired_route", "job"]},
+        "kind": {"enum": ["instances", "route", "retired_route", "retired_workload", "job"]},
         "selector": {"type": "object"},
         "selectorDigest": {"$ref": "#/$defs/selectorDigest"}
       },
@@ -96,6 +107,7 @@
         {"properties": {"kind": {"const": "instances"}, "selector": {"$ref": "#/$defs/instances"}}},
         {"properties": {"kind": {"const": "route"}, "selector": {"$ref": "#/$defs/route"}}},
         {"properties": {"kind": {"const": "retired_route"}, "selector": {"$ref": "#/$defs/retiredRoute"}}},
+        {"properties": {"kind": {"const": "retired_workload"}, "selector": {"$ref": "#/$defs/retiredWorkload"}}},
         {"properties": {"kind": {"const": "job"}, "selector": {"$ref": "#/$defs/job"}}}
       ]
     },
@@ -115,7 +127,8 @@
       "properties": {
         "itemId": {"$ref": "#/$defs/id"},
         "selectorDigest": {"$ref": "#/$defs/selectorDigest"},
-        "target": {"$ref": "#/$defs/target"}
+        "target": {"$ref": "#/$defs/target"},
+        "coverageDigest": {"$ref": "#/$defs/digest", "description": "Required only for the matching retired_workload selector. SHA-256 of the canonical slot identity array for the complete placement snapshot."}
       }
     },
     "request": {

@@ -25,6 +25,9 @@ const (
 	maxInstances  = 50
 	maxTargets    = 100
 	maxFutureSkew = 5 * time.Second
+	// Preserve the bounded read-back batch even with the maximum route and
+	// component claims. Further removals can be confirmed in later reports.
+	MaxWorkloadRetirementObservations = 64
 )
 
 var (
@@ -56,6 +59,8 @@ func ValidateHeader(report *ioriv1.StatusReport, now time.Time) error {
 		return invalid("/report/diagnostics", "provide at most 32 diagnostic entries")
 	case len(report.GetRouteRetirements()) > store.MaxRouteRetirements:
 		return invalid("/report/routeRetirements", "provide at most 128 retired-route observations")
+	case len(report.GetWorkloadRetirements()) > MaxWorkloadRetirementObservations:
+		return invalid("/report/workloadRetirements", "provide at most 64 retired-workload observations")
 	}
 	return nil
 }

@@ -47,6 +47,8 @@ type statusOwnerSnapshot struct {
 	routeID             string
 	retired             *statusevidence.Route
 	retiredID           string
+	retiredWorkload     *statusevidence.WorkloadRetirement
+	retiredWorkloadID   string
 }
 
 func (a *statusOwnerFixture) ReadStatusEvidence(_ context.Context, request statusevidence.ReadRequest) (statusevidence.ReadResult, error) {
@@ -76,6 +78,12 @@ func (a *statusOwnerFixture) ReadStatusEvidence(_ context.Context, request statu
 			}
 			evidence.Target = store.FenceTarget{Kind: "routes", TargetID: expected.retired.RouteID}
 			evidence.SnapshotID, evidence.Route = expected.retiredID, expected.retired
+		case statusevidence.KindRetiredWorkload:
+			if expected.retiredWorkload == nil {
+				return statusevidence.ReadResult{}, access.ErrUnavailable
+			}
+			evidence.Target = store.FenceTarget{Kind: "workloads", TargetID: "fixture-owner-a"}
+			evidence.SnapshotID, evidence.WorkloadRetirement = expected.retiredWorkloadID, expected.retiredWorkload
 		default:
 			return statusevidence.ReadResult{}, access.ErrUnavailable
 		}
@@ -795,5 +803,71 @@ func TestW5StatusLifecycle(t *testing.T) {
 		assign(controllerA, 2)
 		close(lastConfirmation.release)
 		checkBarrierFailure(t, <-result, codes.NotFound, "TARGET_NOT_FOUND")
+	})
+
+	t.Run("workload_retirement_readback_commits_with_ready", func(t *testing.T) {
+		obsolete := strings.Replace(webSpec(8081), `"catalog"`, `"obsolete"`, 1)
+		withObsolete := strings.TrimSuffix(routeWebSpec(8080, fixtureRouteA, "v1"), `]}`) + "," +
+			strings.TrimPrefix(obsolete, `{"schemaVersion":"1","components":[`)
+		env := new(ioriv1.EnvironmentView)
+		request(http.MethodGet, environmentPath, "", "").decode(t, env)
+		declared := new(operation.Operation)
+		request(http.MethodPost, environmentPath+":replaceSpec", replaceBody(withObsolete, env.GetWritePrecondition()),
+			"w5-declare-obsolete-workload").decode(t, declared)
+		assertReceipt(t, declared, "saved", 5)
+		saveRoute(fixtureRouteA, 8080, 6)
+		target := activate(a, controllerA)
+		items := target.GetWorkloadRetirements()
+		if len(items) != 1 || items[0].GetComponentId() != "obsolete" || items[0].GetRemovedAtRevision() != 6 ||
+			len(target.GetRouteRetirements()) != 1 {
+			t.Fatalf("wrong retirement requirements: %v", target)
+		}
+		pendingOwner, pending := statusSnapshot(t, target, 1, nextTime())
+		pendingOwner.addRetirement(pending, target.GetRouteRetirements()[0], "fixture-retired-route-g3", 6, nil)
+		owners.expected.Store(pendingOwner)
+		accepted, err := submit(a, controllerA, "w5-runtime-ready-workload-removal-open", pending)
+		checkReceipt(accepted, err, "accepted", 3, 6, 1)
+		waiting := readStatus(statusPath, "partial", "wait")
+		if waiting.GetPendingRouteRetirements() != 0 || !slices.ContainsFunc(waiting.GetDiagnostics(), func(d *ioriv1.Diagnostic) bool {
+			return d.GetCode() == "WORKLOAD_RETIREMENT_PENDING"
+		}) {
+			t.Fatalf("expected the remaining workload requirement: %v", waiting)
+		}
+
+		owner, report := statusSnapshot(t, getTarget(a, controllerA), 2, nextTime())
+		owner.retiredWorkloadID = "fixture-obsolete-placement"
+		owner.retiredWorkload = &statusevidence.WorkloadRetirement{
+			ComponentID: "obsolete", ComponentKind: "web", RemovedAtRevision: 6,
+			InstalledFence: &statusevidence.Fence{Generation: 3, Revision: 6}, CoverageDigest: "sha256:" + strings.Repeat("b", 64),
+			Slots: []statusevidence.WorkloadRetirementSlot{{TargetID: "foreign-slot", ClusterID: "test-cluster",
+				NamespaceUID: "fixture-namespace-uid", DeploymentUID: "fixture-obsolete-deployment", Disposition: "drained"}},
+		}
+		report.WorkloadRetirements = []*ioriv1.WorkloadRetirementObservation{{
+			ComponentId: "obsolete", RemovedAtRevision: 6, PlacementSnapshotId: owner.retiredWorkloadID,
+		}}
+		owners.expected.Store(owner)
+		const key = "w5-confirm-workload-removal"
+		_, err = submit(a, controllerA, key, report)
+		checkBarrierFailure(t, err, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+		readStatus(statusPath, "partial", "wait")
+		// Use immutable fixture snapshots across requests.
+		confirmed := *owner.retiredWorkload
+		confirmed.Slots = slices.Clone(confirmed.Slots)
+		confirmed.Slots[0].TargetID = "fixture-owner-a"
+		verifiedOwner := *owner
+		verifiedOwner.retiredWorkload = &confirmed
+		owners.expected.Store(&verifiedOwner)
+		settled, err := submit(a, controllerA, key, report)
+		checkReceipt(settled, err, "accepted", 3, 6, 2)
+		verified := readStatus(statusPath, "ready", "ready")
+		if verified.GetLastVerified().GetReportOperationId() != settled.GetId() || len(getTarget(a, controllerA).GetWorkloadRetirements()) != 0 {
+			t.Fatalf("expected the same report to settle the requirement and establish readiness: %v", verified)
+		}
+		owners.offline.Store(true)
+		replay, err := submit(a, controllerA, key, report)
+		checkReceipt(replay, err, "accepted", 3, 6, 2)
+		if !proto.Equal(replay, settled) {
+			t.Fatalf("report replay should return the original operation: %v, %v", settled, replay)
+		}
 	})
 }

@@ -341,6 +341,7 @@ message StatusReport {
   repeated ComponentObservation components = 5;
   repeated Diagnostic diagnostics = 6;
   repeated RouteRetirementObservation route_retirements = 7;
+  repeated WorkloadRetirementObservation workload_retirements = 8;
 }
 
 message StatusReceipt {
@@ -590,4 +591,11 @@ message VaultIntentCloseReceipt {
   string audit_id = 8;
   string reason = 9;
   string ticket_id = 10;
+}
+
+// References an authoritative placement snapshot for one open removal.
+message WorkloadRetirementObservation {
+  string component_id = 1;
+  int64 removed_at_revision = 2;
+  string placement_snapshot_id = 3;
 }

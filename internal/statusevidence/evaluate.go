@@ -98,6 +98,10 @@ func Evaluate(ctx context.Context, authority Authority, query Query, report *ior
 	if err != nil {
 		return Result{}, err
 	}
+	workloadRetirements, err := e.prepareWorkloadRetirements()
+	if err != nil {
+		return Result{}, err
+	}
 	if err := e.read(ctx, authority); err != nil {
 		return Result{}, err
 	}
@@ -137,6 +141,10 @@ func Evaluate(ctx context.Context, authority Authority, query Query, report *ior
 			return Result{}, err
 		}
 		result.Routes = append(result.Routes, route)
+	}
+	result.WorkloadRetirements, err = e.evaluateWorkloadRetirements(workloadRetirements)
+	if err != nil {
+		return Result{}, err
 	}
 	for _, diagnostic := range report.GetDiagnostics() {
 		result.appendDiagnostic(proto.CloneOf(diagnostic))
@@ -196,7 +204,7 @@ func (e *evaluator) read(ctx context.Context, authority Authority) error {
 
 func targetKind(kind string) string {
 	switch kind {
-	case KindInstances:
+	case KindInstances, KindRetiredWorkload:
 		return "workloads"
 	case KindRoute, KindRetiredRoute:
 		return "routes"

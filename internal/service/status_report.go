@@ -187,6 +187,14 @@ func statusIntent(report *ioriv1.StatusReport) ([sha256.Size]byte, error) {
 		}
 		slices.Sort(retirement.ServingRevisions)
 	}
+	slices.SortStableFunc(normalized.WorkloadRetirements, func(a, b *ioriv1.WorkloadRetirementObservation) int {
+		return cmp.Or(cmp.Compare(a.GetRemovedAtRevision(), b.GetRemovedAtRevision()), cmp.Compare(a.GetComponentId(), b.GetComponentId()))
+	})
+	for _, retirement := range normalized.GetWorkloadRetirements() {
+		if retirement == nil {
+			return [sha256.Size]byte{}, invalidStatusEvidence("/report/workloadRetirements")
+		}
+	}
 	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(normalized)
 	if err != nil {
 		return [sha256.Size]byte{}, invalidStatusEvidence("/report")
@@ -249,9 +257,13 @@ func (s *Service) prepareStatus(ctx context.Context, request *store.StatusReques
 	if err != nil {
 		return err
 	}
+	if planState != "usable" && len(report.GetWorkloadRetirements()) != 0 {
+		return assignmentError(store.ErrAssignmentConflict)
+	}
 	result, err := statusevidence.Evaluate(ctx, s.statuses.evidence, statusevidence.Query{
 		Address: address, Spec: specification, DesiredRevision: assignmentRevision(state),
 		Retirements: state.RouteRetirements, ProtectedTargets: record.Targets, ProtectedTargetsDigest: record.TargetsDigest,
+		WorkloadRetirements: state.WorkloadRetirements, MoreWorkloadRetirements: state.MoreWorkloadRetirements,
 		Now: now, LoadSpec: loadSpec,
 	}, report)
 	if err != nil {
@@ -265,6 +277,7 @@ func (s *Service) prepareStatus(ctx context.Context, request *store.StatusReques
 		return apierror.Internal()
 	}
 	request.Complete, request.Terminal, request.Routes = planState == "usable" && result.Complete, result.Terminal, result.Routes
+	request.WorkloadRetirements, request.ProtectedTargetsDigest = result.WorkloadRetirements, record.TargetsDigest
 	return nil
 }
 

@@ -14,6 +14,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -22,7 +23,7 @@ const (
 	// The status validators allow 32 components with 50 ready instances and
 	// 100 destinations each, 32 diagnostics, and 100 revisions per retirement.
 	// Headroom lets ordinary shape violations use the service's field errors.
-	maxStatusMessages = 2 * (32*(1+50+100) + 32 + store.MaxRouteRetirements)
+	maxStatusMessages = 2 * (32*(1+50+100) + 32 + store.MaxRouteRetirements + statusevidence.MaxWorkloadRetirementObservations)
 	maxStatusScalars  = 2 * (store.MaxRouteRetirements * 100)
 	maxBarrierProofs  = 2 * store.MaxFenceTargets
 	maxUnknownBytes   = 4 << 10
