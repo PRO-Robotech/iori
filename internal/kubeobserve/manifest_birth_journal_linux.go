@@ -31,6 +31,7 @@ type ManifestBirthJournal struct {
 	dir     *os.File
 	scope   ManifestBirthScope
 	runtime RuntimeConfig
+	syncDir func(*os.File) error
 }
 
 // OpenManifestBirthJournal consumes a new epoch in a private directory on
@@ -53,7 +54,7 @@ func OpenManifestBirthJournal(ctx context.Context, path string, scope ManifestBi
 	if err != nil {
 		return nil, fmt.Errorf("%w: untrusted CREATE journal directory", ErrRuntimeConfig)
 	}
-	journal := &ManifestBirthJournal{dir: dir, scope: scope, runtime: runtime}
+	journal := &ManifestBirthJournal{dir: dir, scope: scope, runtime: runtime, syncDir: (*os.File).Sync}
 	journal.runtime.Incarnation = scope.RuntimeIncarnation
 	var stat unix.Stat_t
 	if unix.Fstat(int(dir.Fd()), &stat) != nil || stat.Mode != unix.S_IFDIR|0700 || int(stat.Uid) != os.Geteuid() {
@@ -67,7 +68,7 @@ func OpenManifestBirthJournal(ctx context.Context, path string, scope ManifestBi
 	ctx, cancel := context.WithTimeout(ctx, runtime.Timeout)
 	defer cancel()
 	raw, err := encodeBirthJournalRecord(scope)
-	if err != nil || !journal.current(ctx) || writeBirthJournalFile(dir, "epoch.json", raw) != nil || !journal.current(ctx) {
+	if err != nil || !journal.current(ctx) || writeBirthJournalFile(dir, "epoch.json", raw) != nil || dir.Sync() != nil || !journal.current(ctx) {
 		_ = dir.Close()
 		return nil, ErrRuntimeUnavailable
 	}
@@ -118,25 +119,31 @@ func (j *ManifestBirthJournal) recordManifestBirth(ctx context.Context, birth Ma
 	if err != nil {
 		return err
 	}
-	j.mu.RLock()
-	defer j.mu.RUnlock()
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, j.runtime.Timeout)
 	defer cancel()
 	if !j.current(ctx) {
 		return ErrRuntimeUnavailable
 	}
 	name := birth.Key.ContainerID + ".json"
-	err = writeBirthJournalFile(j.dir, name, raw)
-	if errors.Is(err, unix.EEXIST) {
+	switch err := writeBirthJournalFile(j.dir, name, raw); {
+	case err == nil:
+		if j.syncDir(j.dir) != nil {
+			// The filename is already visible. A later successful fsync
+			// cannot confirm durability after the first writeback error.
+			_ = j.closeLocked()
+			return ErrRuntimeUnavailable
+		}
+	case errors.Is(err, unix.EEXIST):
 		stored, readErr := readBirthJournalFile(j.dir, name)
 		if readErr != nil || !bytes.Equal(stored, raw) {
 			return ErrRuntimeUnavailable
 		}
-		// The first caller may have lost its reply after the rename and
-		// before durability was confirmed.
-		err = j.dir.Sync()
+	default:
+		return ErrRuntimeUnavailable
 	}
-	if err != nil || !j.current(ctx) {
+	if !j.current(ctx) {
 		return ErrRuntimeUnavailable
 	}
 	return nil
@@ -156,7 +163,7 @@ func (j *ManifestBirthJournal) ReadManifestBirth(ctx context.Context, key Manife
 	raw, err := readBirthJournalFile(j.dir, key.ContainerID+".json")
 	var birth ManifestBirth
 	if err != nil || !jwsv1.DecodeCanonical(raw, &birth) || !birth.valid() || birth.Key != key ||
-		birth.RecordedAt.After(time.Now()) || j.dir.Sync() != nil || !j.current(ctx) {
+		birth.RecordedAt.After(time.Now()) || !j.current(ctx) {
 		return ManifestBirth{}, ErrRuntimeUnavailable
 	}
 	return birth, nil
@@ -165,6 +172,10 @@ func (j *ManifestBirthJournal) ReadManifestBirth(ctx context.Context, key Manife
 func (j *ManifestBirthJournal) Close() error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	return j.closeLocked()
+}
+
+func (j *ManifestBirthJournal) closeLocked() error {
 	if j.dir == nil {
 		return nil
 	}
@@ -213,10 +224,7 @@ func writeBirthJournalFile(dir *os.File, name string, raw []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := unix.Renameat2(dirFD, stage, dirFD, name, unix.RENAME_NOREPLACE); err != nil {
-		return err
-	}
-	return dir.Sync()
+	return unix.Renameat2(dirFD, stage, dirFD, name, unix.RENAME_NOREPLACE)
 }
 
 func readBirthJournalFile(dir *os.File, name string) ([]byte, error) {
