@@ -23,8 +23,8 @@ const CatalogCandidateLimit = 500
 
 const maxConcurrentCatalogSnapshots = 3
 
-// ErrCatalogBusy means the request budget expired waiting for a catalog slot.
-var ErrCatalogBusy = errors.New("catalog slot was unavailable before the request deadline")
+// ErrCatalogDeadline means the catalog budget expired outside PostgreSQL.
+var ErrCatalogDeadline = errors.New("catalog attempt expired")
 
 // CatalogQuery restricts a scan to the requested name and keyset position.
 type CatalogQuery struct {
@@ -136,7 +136,7 @@ func visitCatalogSnapshot[T any](ctx context.Context, s *Store, address Address,
 	case s.catalogSlots <- struct{}{}:
 		defer func() { <-s.catalogSlots }()
 	case <-ctx.Done():
-		return ErrCatalogBusy
+		return ErrCatalogDeadline
 	}
 	var snapshot []T
 	return withWALApproval(ctx, s.requestPool(ctx), s.authority, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx, _ WALApproval) (bool, error) {
@@ -153,14 +153,17 @@ func visitCatalogSnapshot[T any](ctx context.Context, s *Store, address Address,
 		return err == nil, err
 	}, func() error {
 		for batch := range slices.Chunk(snapshot, CatalogBatchSize) {
-			if err := ctx.Err(); err != nil {
-				return err
+			if ctx.Err() != nil {
+				return ErrCatalogDeadline
 			}
 			stop, err := visit(batch)
 			if err != nil || stop {
 				return err
 			}
 		}
-		return ctx.Err()
+		if ctx.Err() != nil {
+			return ErrCatalogDeadline
+		}
+		return nil
 	})
 }

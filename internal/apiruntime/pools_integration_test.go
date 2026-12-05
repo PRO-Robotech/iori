@@ -259,6 +259,25 @@ func TestAPIRuntimePoolIsolation(t *testing.T) {
 			if refuseWAL {
 				wal.refuseConfirmation.Store(true)
 			} else {
+				wait, cancelWait := context.WithTimeout(t.Context(), 150*time.Millisecond)
+				defer cancelWait()
+				req, err := http.NewRequestWithContext(wait, http.MethodGet, catalogPath, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Authorization", "Bearer "+publicToken)
+				response, err := public.Do(req)
+				if response != nil {
+					_ = response.Body.Close()
+				}
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("fourth list did not wait for a catalog slot: %v", err)
+				}
+				select {
+				case <-gate.entered:
+					t.Fatal("fourth list reached IAM while all catalog slots were held")
+				default:
+				}
 				precondition := publicGet(t).GetWritePrecondition()
 				operationReply := new(operation.Operation)
 				requireRuntimePoolHTTP(t, public, http.MethodPost, environmentPath+":replaceSpec", publicToken,
