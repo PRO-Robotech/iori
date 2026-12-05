@@ -43,7 +43,7 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-launch-admission --t
 
 Настройте на каждом kube-apiserver отдельное клиентское удостоверение для `iori-launch-admission.<namespace>.svc` в kubeconfig обоих admission plugins, `MutatingAdmissionWebhook` и `ValidatingAdmissionWebhook`. Подключите конфигурацию штатным `--admission-control-config-file`. В `IORI_ADMISSION_SERVER_CA` укажите локальный путь к PEM CA серверного сертификата webhook. [Настройка клиентского удостоверения kube-apiserver](https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#authenticate-api-servers)
 
-Следующая команда берёт перечень namespace из защищённого профиля и создаёт две конфигурации webhook. Ограничение по namespace использует встроенную метку имени. Подбор охватывает Pod с launcher и хотя бы одним признаком привязки Vault: проекцией `vault-auth`, ключом аннотации инъекции или аргументом `--value-file`. Валидатор также проверяет предыдущий Pod при обновлении. Подбор при создании выполняется уже в первом проходе, до появления `agent-inject-status`. Имена объектов в примере относятся к одному профилю площадки. [Подбор и повторный вызов Kubernetes](https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#matching-requests-matchconditions)
+Следующая команда берёт перечень namespace из защищённого профиля и создаёт две конфигурации webhook. Ограничение по namespace использует встроенную метку имени. Подбор охватывает Pod с launcher и хотя бы одним из признаков привязки Vault. Это проекция `vault-auth`, ключ аннотации инъекции или `--value-file` на первой позиции аргументов launcher. Валидатор также проверяет предыдущий Pod при обновлении. Подбор при создании выполняется уже в первом проходе, до появления `agent-inject-status`. Имена объектов в примере относятся к одному профилю площадки. [Подбор и повторный вызов Kubernetes](https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#matching-requests-matchconditions)
 
 ```bash
 python3 - "$IORI_NAMESPACE" launch-admission.json "$IORI_ADMISSION_SERVER_CA" <<'PY' > launch-admission-webhooks.json
@@ -65,7 +65,7 @@ for mode in ("mutate", "validate"):
         "{obj}.spec.initContainers.exists(c, c.name == 'iori-launch-init') && "
         "((has({obj}.spec.volumes) && {obj}.spec.volumes.exists(v, v.name == 'vault-auth')) || "
         "(has({obj}.metadata.annotations) && 'vault.hashicorp.com/agent-inject' in {obj}.metadata.annotations) || "
-        "{obj}.spec.containers.exists(c, c.name == 'app' && has(c.args) && c.args.exists(a, a == '--value-file')))"
+        "{obj}.spec.containers.exists(c, c.name == 'app' && has(c.args) && size(c.args) > 0 && c.args[0] == '--value-file'))"
     )
     match = profile.format(obj="object")
     if not mutating:
