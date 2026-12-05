@@ -193,21 +193,12 @@ func (o activeRouteOwner) snapshots(ctx context.Context, requestID, itemID strin
 	if !collect {
 		return o.journal.ReadActive(ctx, lookups)
 	}
-	binding, err := json.Marshal(struct {
-		Scope        routeledger.Scope
-		ControllerID string
-		RequestID    string
-		ItemID       string
-	}{o.config.Scope, o.config.ControllerID, requestID, itemID})
+	snapshotID, err := activeCaptureSnapshotID(o.config.Scope, o.config.ControllerID, requestID, itemID)
 	if err != nil {
 		return nil, err
 	}
-	digest, err := jcsDigest(binding)
-	if err != nil {
-		return nil, err
-	}
-	lookups[0].SnapshotID = "as-" + strings.TrimPrefix(digest, "sha256:")
-	snapshot, err := o.journal.CaptureActive(ctx, lookups[0].Query, lookups[0].SnapshotID, o.config.ControllerID)
+	lookups[0].SnapshotID = snapshotID
+	snapshot, err := o.journal.CaptureActive(ctx, lookups[0].Query, snapshotID, o.config.ControllerID)
 	if errors.Is(err, routeledger.ErrStale) || errors.Is(err, routeledger.ErrConflict) {
 		return []*routeledger.ActiveSnapshot{nil}, nil
 	}
@@ -218,6 +209,23 @@ func (o activeRouteOwner) snapshots(ctx context.Context, requestID, itemID strin
 		return []*routeledger.ActiveSnapshot{nil}, nil
 	}
 	return []*routeledger.ActiveSnapshot{&snapshot}, nil
+}
+
+func activeCaptureSnapshotID(scope routeledger.Scope, controllerID, requestID, itemID string) (string, error) {
+	binding, err := json.Marshal(struct {
+		Scope        routeledger.Scope
+		ControllerID string
+		RequestID    string
+		ItemID       string
+	}{scope, controllerID, requestID, itemID})
+	if err != nil {
+		return "", err
+	}
+	digest, err := jcsDigest(binding)
+	if err != nil {
+		return "", err
+	}
+	return "as-" + strings.TrimPrefix(digest, "sha256:"), nil
 }
 
 func activeRouteValue(lookup routeledger.ActiveLookup, snapshot *routeledger.ActiveSnapshot, endpoint string, readAt time.Time) *wireValue {
