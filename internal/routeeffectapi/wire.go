@@ -32,6 +32,7 @@ const (
 	publishPool   = "publish-pool"
 	restorePool   = "restore-pool"
 	enableRollout = "enable-rollout"
+	readRollout   = "read-rollout"
 	readSlot      = "read-slot"
 	reserveSlot   = "reserve-slot"
 	settleSlot    = "settle-slot"
@@ -69,7 +70,7 @@ func decodeRequest(raw []byte) (request, error) {
 	}
 	var valid bool
 	switch r.action {
-	case closeGate, measureClosed, readOpen, enableRollout:
+	case closeGate, measureClosed, readOpen, enableRollout, readRollout:
 		valid = len(fields) == 3
 	case attestClosed, openGate:
 		r.observedAt, valid = decodeObservedAt(fields)
@@ -318,6 +319,7 @@ type response struct {
 	Proof       *proofWire       `json:"proof,omitempty"`
 	EdgeVersion decimal          `json:"edgeVersion,omitempty"`
 	Slot        *slotWire        `json:"slot,omitempty"`
+	Rollout     *rolloutWire     `json:"rollout,omitempty"`
 }
 
 type gateWire struct {

@@ -78,6 +78,8 @@ func TestRolloutControlRejectsUnexpectedFieldsBeforeDispatch(t *testing.T) {
 	}{
 		{"enable target override", enableRollout, rolloutTargetFields},
 		{"enable scope override", enableRollout, `,"scope":{"targetId":"other-route"}`},
+		{"rollout target override", readRollout, rolloutTargetFields},
+		{"rollout caller traffic assertion", readRollout, `,"inFlight":"0"`},
 		{"read without target", readSlot, ""},
 		{"read target alias", readSlot, `,"TargetId":"workload-target"`},
 		{"read invalid target", readSlot, `,"targetId":"workload/target"`},
@@ -99,6 +101,28 @@ func TestRolloutControlRejectsUnexpectedFieldsBeforeDispatch(t *testing.T) {
 				t.Fatalf("got %d %s with owner calls %+v, want 400 before dispatch", w.Code, w.Body, owner.calls)
 			}
 		})
+	}
+}
+
+func TestReadRolloutReturnsOneFencedTrafficSnapshot(t *testing.T) {
+	owner := newRolloutStub()
+	handler := rolloutHandler(t, owner, true)
+	peer := testTLS(t, testPeer)
+	w := post(handler, peer, packet(readRollout, ""), nil)
+	want := `{"version":1,"action":"read-rollout","gate":{"pair":` + testPairJSON + `,"open":false,"edgeVersion":"8"},` +
+		`"rollout":{"poolCommandId":"publication","slots":[` +
+		`{"targetId":"other-slot","clusterId":"cluster","namespaceUid":"namespace","deploymentUid":"older",` +
+		`"epoch":"0","accepting":false,"inFlight":"9007199254740993"},` +
+		`{"targetId":"workload-target","clusterId":"cluster","namespaceUid":"namespace","deploymentUid":"deployment",` +
+		`"epoch":"0","accepting":true,"inFlight":"0"}]}}`
+	if w.Code != http.StatusOK || !equalJSON(w.Body.String(), want) ||
+		!slices.Equal(owner.calls, []rolloutCall{{action: readRollout, fence: testFence}}) {
+		t.Fatalf("rollout progress = %d %s, calls %+v", w.Code, w.Body, owner.calls)
+	}
+	owner.rolloutProgress.Slots[0].Accepting = true
+	w = post(handler, peer, packet(readRollout, ""), nil)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("claimed multiple accepting slots = %d %s", w.Code, w.Body)
 	}
 }
 
@@ -133,7 +157,7 @@ func TestRolloutDisabledPreservesLegacyRouteControl(t *testing.T) {
 	handler := rolloutHandler(t, owner, false)
 	peer := testTLS(t, testPeer)
 	for _, tc := range []struct{ action, fields string }{
-		{enableRollout, ""}, {readSlot, rolloutTargetFields}, {reserveSlot, rolloutReserveFields}, {settleSlot, rolloutSettleFields},
+		{enableRollout, ""}, {readRollout, ""}, {readSlot, rolloutTargetFields}, {reserveSlot, rolloutReserveFields}, {settleSlot, rolloutSettleFields},
 	} {
 		t.Run(tc.action, func(t *testing.T) {
 			w := post(handler, peer, packet(tc.action, tc.fields), nil)
@@ -173,9 +197,10 @@ type rolloutCall struct {
 
 type rolloutStub struct {
 	ownerStub
-	calls       []rolloutCall
-	reservation routeledger.SlotEdit
-	progress    routeledger.SlotProgress
+	calls           []rolloutCall
+	reservation     routeledger.SlotEdit
+	progress        routeledger.SlotProgress
+	rolloutProgress routeledger.RolloutProgress
 }
 
 func newRolloutStub() *rolloutStub {
@@ -185,7 +210,14 @@ func newRolloutStub() *rolloutStub {
 	previous := reservation
 	previous.Fence.Generation, previous.Fence.Revision, previous.Fence.ControllerID = 6, 10, "controller-6"
 	return &rolloutStub{reservation: reservation, progress: routeledger.SlotProgress{DeploymentSlot: slot, Epoch: previous.Epoch,
-		Edit: &previous, Result: routeledger.SlotApplied, SettledAt: &testTime}}
+		Edit: &previous, Result: routeledger.SlotApplied, SettledAt: &testTime}, rolloutProgress: routeledger.RolloutProgress{
+		FenceState: routeledger.FenceState{Fence: testFence, EdgeVersion: 8}, PoolCommandID: "publication",
+		Slots: []routeledger.RolloutSlotProgress{
+			{SlotProgress: routeledger.SlotProgress{DeploymentSlot: routeledger.DeploymentSlot{TargetID: "other-slot",
+				ClusterID: slot.ClusterID, NamespaceUID: slot.NamespaceUID, DeploymentUID: "older"}}, InFlight: 9007199254740993},
+			{SlotProgress: routeledger.SlotProgress{DeploymentSlot: slot}, Accepting: true},
+		},
+	}}
 }
 
 func (s *rolloutStub) EnableRolloutSlots(_ context.Context, fence routeledger.Fence) error {
@@ -196,6 +228,11 @@ func (s *rolloutStub) EnableRolloutSlots(_ context.Context, fence routeledger.Fe
 func (s *rolloutStub) ReadSlotProgress(_ context.Context, fence routeledger.Fence, target string) (routeledger.SlotProgress, error) {
 	s.calls = append(s.calls, rolloutCall{action: readSlot, fence: fence, target: target})
 	return s.progress, nil
+}
+
+func (s *rolloutStub) ReadRolloutProgress(_ context.Context, fence routeledger.Fence) (routeledger.RolloutProgress, error) {
+	s.calls = append(s.calls, rolloutCall{action: readRollout, fence: fence})
+	return s.rolloutProgress, nil
 }
 
 func (s *rolloutStub) ReserveSlotEdit(_ context.Context, fence routeledger.Fence, change routeledger.SlotChange) (routeledger.SlotEdit, error) {

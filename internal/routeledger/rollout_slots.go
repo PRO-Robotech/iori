@@ -64,6 +64,18 @@ type SlotProgress struct {
 	SettledAt *time.Time
 }
 
+type RolloutSlotProgress struct {
+	SlotProgress
+	Accepting bool
+	InFlight  int64
+}
+
+type RolloutProgress struct {
+	FenceState
+	PoolCommandID string
+	Slots         []RolloutSlotProgress
+}
+
 // EnableRolloutSlots opts a virgin route into a fixed two-slot layout. Old
 // publications do not carry trusted slot provenance and cannot be adopted.
 func (o *FenceOwner) EnableRolloutSlots(ctx context.Context, fence Fence) error {
@@ -238,6 +250,38 @@ func (o *FenceOwner) ReadSlotProgress(ctx context.Context, fence Fence, targetID
 	})
 }
 
+// ReadRolloutProgress reads the two slot heads and live traffic under the
+// same route lock. The snapshot is useful for recovery and selecting a slot;
+// only the atomic reservation can authorize the next workload write.
+func (o *FenceOwner) ReadRolloutProgress(ctx context.Context, fence Fence) (RolloutProgress, error) {
+	return withCurrentFence(ctx, o, fence, true, func(tx pgx.Tx, key routeKey, state routeState, inventory []store.FenceTarget) (RolloutProgress, error) {
+		if !o.hasRolloutInventory(inventory) {
+			return RolloutProgress{}, ErrStale
+		}
+		slots, err := readRolloutSlots(ctx, tx, key)
+		if err != nil {
+			return RolloutProgress{}, err
+		}
+		if !o.matchesRollout(slots) {
+			return RolloutProgress{}, ErrConflict
+		}
+		totals, err := readRolloutTraffic(ctx, tx, key, state)
+		if err != nil {
+			return RolloutProgress{}, err
+		}
+		result := RolloutProgress{FenceState: state.FenceState, Slots: make([]RolloutSlotProgress, 0, len(slots))}
+		if state.poolCommandID != nil {
+			result.PoolCommandID = *state.poolCommandID
+		}
+		for _, slot := range slots {
+			traffic := totals[slot.DeploymentUID]
+			result.Slots = append(result.Slots, RolloutSlotProgress{SlotProgress: slot,
+				Accepting: traffic.accepting, InFlight: traffic.inFlight})
+		}
+		return result, nil
+	})
+}
+
 // ReadReservedSlotEdit exposes only the pending exact edit to its workload
 // owner. The owner must still reserve its own command before the native CAS.
 func (o *FenceOwner) ReadReservedSlotEdit(ctx context.Context, scope Scope, fence Fence,
@@ -369,23 +413,65 @@ func readRolloutSlots(ctx context.Context, tx pgx.Tx, key routeKey) ([]SlotProgr
 	return slots, nil
 }
 
-func slotCarriesTraffic(ctx context.Context, tx pgx.Tx, key routeKey, state routeState, deploymentUID string) (bool, error) {
-	// Each request keeps the provenance of the publication that admitted it.
-	// Missing provenance is ambiguous even if the current pool is empty.
-	const query = `SELECT EXISTS (
-		SELECT FROM (SELECT $2::text AS command_id, backend.value AS backend FROM pg_catalog.jsonb_array_elements($3::jsonb) AS backend(value)
-			UNION ALL SELECT pool_command_id, backend FROM ONLY iori_route.requests WHERE scope_key = $1 AND NOT completed) AS traffic
+// Each request keeps the provenance of the publication that admitted it.
+// Missing provenance is ambiguous even if the current pool is empty. Use
+// the same definition for the reservation guard and the controller's view.
+const rolloutTrafficFacts = `WITH traffic AS (
+		SELECT $2::text AS command_id, backend.value AS backend, true AS accepting
+		FROM pg_catalog.jsonb_array_elements($3::jsonb) AS backend(value)
+		UNION ALL
+		SELECT pool_command_id, backend, false FROM ONLY iori_route.requests WHERE scope_key = $1 AND NOT completed
+	), facts AS (
+		SELECT slot.deployment_uid, traffic.accepting, (
+			slot.deployment_uid IS NOT NULL
+			AND traffic.backend->>'ClusterID' = slot.cluster_id
+			AND traffic.backend->>'NamespaceUID' = slot.namespace_uid
+			AND EXISTS (SELECT FROM pg_catalog.jsonb_array_elements(commands.workload_provenance->'Instances') AS item(value)
+				WHERE item.value->'Backend' = traffic.backend)
+		) IS TRUE AS valid
+		FROM traffic
 		LEFT JOIN ONLY iori_route.commands AS commands ON commands.scope_key = $1 AND commands.command_id = traffic.command_id
 		LEFT JOIN ONLY iori_route.rollout_slots AS slot ON slot.scope_key = $1
 			AND slot.deployment_uid = commands.workload_provenance->>'WorkloadUID'
-		WHERE slot.deployment_uid IS NULL OR slot.deployment_uid = $4
-			OR traffic.backend->>'ClusterID' IS DISTINCT FROM slot.cluster_id
-			OR traffic.backend->>'NamespaceUID' IS DISTINCT FROM slot.namespace_uid
-			OR NOT EXISTS (SELECT FROM pg_catalog.jsonb_array_elements(commands.workload_provenance->'Instances') AS item(value)
-				WHERE item.value->'Backend' = traffic.backend))`
+	) `
+
+func slotCarriesTraffic(ctx context.Context, tx pgx.Tx, key routeKey, state routeState, deploymentUID string) (bool, error) {
+	const query = rolloutTrafficFacts + `SELECT EXISTS (SELECT FROM facts WHERE NOT valid OR deployment_uid = $4)`
 	var blocked bool
 	err := tx.QueryRow(ctx, query, key.id, state.poolCommandID, state.pool, deploymentUID).Scan(&blocked)
 	return blocked, err
+}
+
+type rolloutTraffic struct {
+	accepting bool
+	inFlight  int64
+}
+
+func readRolloutTraffic(ctx context.Context, tx pgx.Tx, key routeKey, state routeState) (map[string]rolloutTraffic, error) {
+	const query = rolloutTrafficFacts + `SELECT COALESCE(deployment_uid, ''), valid, pg_catalog.bool_or(accepting),
+		pg_catalog.count(*) FILTER (WHERE NOT accepting) FROM facts GROUP BY deployment_uid, valid`
+	rows, err := tx.Query(ctx, query, key.id, state.poolCommandID, state.pool)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	totals := make(map[string]rolloutTraffic, 2)
+	for rows.Next() {
+		var uid string
+		var valid bool
+		var traffic rolloutTraffic
+		if err := rows.Scan(&uid, &valid, &traffic.accepting, &traffic.inFlight); err != nil {
+			return nil, err
+		}
+		if !valid || uid == "" {
+			return nil, ErrUnavailable
+		}
+		totals[uid] = traffic
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return totals, nil
 }
 
 // qualifyRolloutPublication runs under the same lock as reservation and is

@@ -237,7 +237,7 @@ func (h *handler) dispatch(ctx context.Context, r request) (response, error) {
 			}
 			reply.EdgeVersion = decimal(edgeVersion)
 		}
-	case enableRollout, readSlot, reserveSlot, settleSlot:
+	case enableRollout, readRollout, readSlot, reserveSlot, settleSlot:
 		return h.dispatchRollout(ctx, fence, r, reply)
 	default:
 		return response{}, routeledger.ErrInvalid

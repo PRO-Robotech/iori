@@ -139,23 +139,49 @@ func TestRouteRolloutSlotsPostgres(t *testing.T) {
 
 	t.Run("accepting and draining slots cannot be edited", func(t *testing.T) {
 		f := fixture(t, "draining")
+		read := func(edge int64, command string, accepting int, aInFlight, aEpoch int64) RolloutProgress {
+			t.Helper()
+			got, err := f.replica.ReadRolloutProgress(t.Context(), f.fence)
+			if err != nil || got.Fence != f.fence || !got.Open || got.EdgeVersion != edge || got.PoolCommandID != command ||
+				len(got.Slots) != 2 || got.Slots[0].DeploymentSlot != f.slots[0] || got.Slots[1].DeploymentSlot != f.slots[1] ||
+				got.Slots[0].Accepting != (accepting == 0) || got.Slots[1].Accepting != (accepting == 1) ||
+				got.Slots[0].InFlight != aInFlight || got.Slots[1].InFlight != 0 || got.Slots[0].Epoch != aEpoch {
+				t.Fatalf("unexpected rollout progress: %+v, %v", got, err)
+			}
+			return got
+		}
+		read(1, "", -1, 0, 0)
 		version := f.seed(t)
+		read(version, "initial-a", 0, 0, 1)
 		change := f.change(0, "edit-a", 1)
 		f.rejectReservation(t, change, ErrConflict)
 		first := routeLedgerAdmitForTest(t, f.traffic, f.scope, f.fence, "first-a", f.backends[0])
 		last := routeLedgerAdmitForTest(t, f.traffic, f.scope, f.fence, "last-a", f.backends[0])
-		f.publish(t, f.poolCommand(t, "select-b", version, 1))
+		read(version, "initial-a", 0, 2, 1)
+		switched := f.publish(t, f.poolCommand(t, "select-b", version, 1))
+		read(switched, "select-b", 1, 2, 1)
 		checkRouteLedgerDestinations(t, routeLedgerSnapshotForTest(t, f.traffic, f.scope),
 			Destination{Backend: f.backends[0], InFlight: 2}, Destination{Backend: f.backends[1], Accepting: true})
 		f.rejectReservation(t, change, ErrConflict)
 		if err := f.traffic.Finish(t.Context(), f.scope, first); err != nil {
 			t.Fatal(err)
 		}
+		read(switched, "select-b", 1, 1, 1)
 		f.rejectReservation(t, change, ErrConflict)
 		if err := f.traffic.Finish(t.Context(), f.scope, last); err != nil {
 			t.Fatal(err)
 		}
-		f.reserve(t, change)
+		read(switched+1, "select-b", 1, 0, 1)
+		edit := f.reserve(t, change)
+		got := read(switched+1, "select-b", 1, 0, 2)
+		if got.Slots[0].Edit == nil || *got.Slots[0].Edit != edit || got.Slots[0].Result != "" {
+			t.Fatalf("unsettled write not visible in drained slot: %+v", got.Slots[0])
+		}
+		stale := f.fence
+		stale.ControllerID = "former-controller"
+		if got, err := f.replica.ReadRolloutProgress(t.Context(), stale); !errors.Is(err, ErrStale) || got.Slots != nil {
+			t.Fatalf("former controller received rollout progress: %+v, %v", got, err)
+		}
 		checkRouteLedgerDestinations(t, routeLedgerSnapshotForTest(t, f.traffic, f.scope), Destination{Backend: f.backends[1], Accepting: true})
 	})
 
