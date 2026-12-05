@@ -13,11 +13,12 @@ import (
 )
 
 type launchAdmissionConfiguration struct {
-	Version      int                `json:"version"`
-	Listen       ControllerListener `json:"listen"`
-	CallerURI    string             `json:"callerUri"`
-	Namespaces   []string           `json:"namespaces"`
-	CarrierImage string             `json:"carrierImage"`
+	Version         int                `json:"version"`
+	Listen          ControllerListener `json:"listen"`
+	CallerURI       string             `json:"callerUri"`
+	Namespaces      []string           `json:"namespaces"`
+	CarrierImage    string             `json:"carrierImage"`
+	VaultAgentImage string             `json:"vaultAgentImage"`
 }
 
 // OpenLaunchAdmission loads the external platform webhook and authenticates the
@@ -36,7 +37,9 @@ func OpenLaunchAdmission(path string) (*http.Server, error) {
 	if cfg.Version != 1 || !ownerhttp.ValidPeerURI(cfg.CallerURI) {
 		return nil, errors.New("launcher admission requires version 1 and an exact kube-apiserver peer URI")
 	}
-	admission, err := launchadmission.New(launchadmission.Config{Namespaces: cfg.Namespaces, CarrierImage: cfg.CarrierImage})
+	admission, err := launchadmission.New(launchadmission.Config{
+		Namespaces: cfg.Namespaces, CarrierImage: cfg.CarrierImage, VaultAgentImage: cfg.VaultAgentImage,
+	})
 	if err != nil {
 		return nil, err
 	}

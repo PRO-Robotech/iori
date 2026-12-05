@@ -26,9 +26,10 @@ func TestLaunchAdmissionAuthenticatesInstalledAPIServer(t *testing.T) {
 	const peer = "spiffe://fixture.test/installation/kube-apiserver"
 	config := launchAdmissionConfiguration{
 		Version: 1, CallerURI: peer,
-		Listen:       ControllerListener{Address: ":8443", CertificateFile: cert, KeyFile: key, ClientCAFile: cert},
-		Namespaces:   []string{"fixture-account"},
-		CarrierImage: "registry.fixture.test/platform/iori-launch-init@sha256:" + strings.Repeat("a", 64),
+		Listen:          ControllerListener{Address: ":8443", CertificateFile: cert, KeyFile: key, ClientCAFile: cert},
+		Namespaces:      []string{"fixture-account"},
+		CarrierImage:    "registry.fixture.test/platform/iori-launch-init@sha256:" + strings.Repeat("a", 64),
+		VaultAgentImage: "registry.fixture.test/platform/vault@sha256:" + strings.Repeat("b", 64),
 	}
 	data, err := json.Marshal(config)
 	if err != nil {

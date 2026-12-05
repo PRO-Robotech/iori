@@ -100,7 +100,7 @@ func singleTokenProjection(v volume) bool {
 }
 
 func ordinaryVolume(v volume) bool {
-	for _, source := range []string{"configMap", "downwardAPI", "secret", "emptyDir", "image"} {
+	for _, source := range []string{"configMap", "downwardAPI", "emptyDir", "image"} {
 		if v[source] != nil {
 			return true
 		}
@@ -111,8 +111,7 @@ func ordinaryVolume(v volume) bool {
 	}
 	for _, source := range p.Sources {
 		if len(source) != 1 ||
-			(source["configMap"] == nil && source["downwardAPI"] == nil && source["secret"] == nil &&
-				source["clusterTrustBundle"] == nil) {
+			(source["configMap"] == nil && source["downwardAPI"] == nil && source["clusterTrustBundle"] == nil) {
 			return false
 		}
 	}

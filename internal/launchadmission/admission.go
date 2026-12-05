@@ -30,13 +30,15 @@ const (
 
 // Config selects the managed namespaces and their exact carrier image reference.
 type Config struct {
-	Namespaces   []string
-	CarrierImage string
+	Namespaces      []string
+	CarrierImage    string
+	VaultAgentImage string
 }
 
 type handler struct {
-	namespaces   map[string]struct{}
-	carrierImage string
+	namespaces      map[string]struct{}
+	carrierImage    string
+	vaultAgentImage string
 }
 
 var namespaceName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -45,6 +47,9 @@ var namespaceName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 func New(cfg Config) (http.Handler, error) {
 	if !pinnedImage(cfg.CarrierImage) {
 		return nil, errors.New("carrier image must be a canonical sha256-pinned reference")
+	}
+	if !pinnedImage(cfg.VaultAgentImage) {
+		return nil, errors.New("Vault Agent image must be a canonical sha256-pinned reference")
 	}
 	if len(cfg.Namespaces) == 0 {
 		return nil, errors.New("at least one managed namespace is required")
@@ -56,10 +61,13 @@ func New(cfg Config) (http.Handler, error) {
 		}
 		namespaces[namespace] = struct{}{}
 	}
-	return &handler{namespaces: namespaces, carrierImage: cfg.CarrierImage}, nil
+	return &handler{namespaces: namespaces, carrierImage: cfg.CarrierImage, vaultAgentImage: cfg.VaultAgentImage}, nil
 }
 
 func pinnedImage(image string) bool {
+	if image != strings.ToLower(image) {
+		return false
+	}
 	ref, err := reference.ParseNormalizedNamed(image)
 	if err != nil || ref.String() != image {
 		return false
@@ -215,7 +223,7 @@ func (h *handler) evaluate(req request, mutate bool) response {
 		out.Status = &status{Code: http.StatusBadRequest, Reason: "BadRequest", Message: "invalid Pod in admission review"}
 		return out
 	}
-	patch, err := p.check(h.carrierImage, mutate)
+	patch, err := p.check(h.carrierImage, h.vaultAgentImage, mutate)
 	if err != nil {
 		out.Status = denied(err.Error())
 		return out

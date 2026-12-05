@@ -53,10 +53,27 @@ func TestNormalizeAdmission(t *testing.T) {
 	for _, tls := range []bool{false, true} {
 		final := podFixture(true, tls)
 		normalized(&final)
+		final.Spec.Containers[0].EnvironmentFrom = []map[string]json.RawMessage{
+			{"configMapRef": json.RawMessage(`{"name":"settings"}`)},
+		}
+		final.Spec.Containers[0].Environment = []envVar{{
+			Name: "MODE",
+			ValueFrom: map[string]json.RawMessage{
+				"configMapKeyRef": json.RawMessage(`{"name":"settings","key":"mode"}`),
+			},
+		}}
 		for _, route := range []string{"/mutate", "/validate?timeout=5s"} {
 			if out := call(t, h, route, testRequest(final)); !out.Allowed || len(out.Patch) != 0 {
 				t.Fatalf("%s tls=%t: %+v", route, tls, out.Status)
 			}
+		}
+	}
+}
+
+func TestRequiresTrustedVaultAgentImage(t *testing.T) {
+	for _, image := range []string{"", "docker.io/hashicorp/vault:latest", "hashicorp/vault" + testAgent[strings.Index(testAgent, "@"):]} {
+		if _, err := New(Config{Namespaces: []string{testNamespace}, CarrierImage: testCarrier, VaultAgentImage: image}); err == nil {
+			t.Fatal("configured Vault Agent image must be canonical and digest pinned")
 		}
 	}
 }
@@ -68,7 +85,7 @@ func TestRejectUnsafeAdmission(t *testing.T) {
 		"carrier command":     func(p *pod) { p.Spec.InitContainers[1].Command = []string{"/bin/sh"} },
 		"carrier privileged":  func(p *pod) { p.Spec.InitContainers[1].SecurityContext.Privileged = true },
 		"carrier env": func(p *pod) {
-			p.Spec.InitContainers[1].Environment = []json.RawMessage{json.RawMessage(`{"name":"PRIVATE_VALUE"}`)}
+			p.Spec.InitContainers[1].Environment = []envVar{{Name: "PRIVATE_VALUE"}}
 		},
 		"carrier out read-only": func(p *pod) { p.Spec.InitContainers[1].Mounts[0].ReadOnly = boolValue(true) },
 		"carrier out subpath":   func(p *pod) { p.Spec.InitContainers[1].Mounts[0].SubPath = "relative" },
@@ -83,6 +100,33 @@ func TestRejectUnsafeAdmission(t *testing.T) {
 		},
 		"app mounts Vault token home": func(p *pod) {
 			p.Spec.Containers[0].Mounts = append(p.Spec.Containers[0].Mounts, volumeMount{Name: homeVolume, Path: "/alternate"})
+		},
+		"app takes Agent TLS secret directly": func(p *pod) {
+			p.Spec.Containers[0].Mounts = append(p.Spec.Containers[0].Mounts, volumeMount{Name: tlsVolume, Path: "/alternate"})
+		},
+		"app takes Secret volume": func(p *pod) {
+			p.Spec.Volumes[2] = volume{
+				"name": json.RawMessage(`"settings"`), "secret": json.RawMessage(`{"secretName":"vault-ca"}`),
+			}
+		},
+		"app takes projected Secret volume": func(p *pod) {
+			p.Spec.Volumes[2] = volume{
+				"name":      json.RawMessage(`"settings"`),
+				"projected": json.RawMessage(`{"sources":[{"secret":{"name":"vault-ca"}}]}`),
+			}
+		},
+		"app takes Secret envFrom": func(p *pod) {
+			p.Spec.Containers[0].EnvironmentFrom = []map[string]json.RawMessage{
+				{"secretRef": json.RawMessage(`{"name":"vault-ca","optional":true}`)},
+			}
+		},
+		"app takes Secret env valueFrom": func(p *pod) {
+			p.Spec.Containers[0].Environment = []envVar{{
+				Name: "PRIVATE_VALUE",
+				ValueFrom: map[string]json.RawMessage{
+					"secretKeyRef": json.RawMessage(`{"name":"vault-ca","key":"ca.key","optional":true}`),
+				},
+			}}
 		},
 		"app aliases Vault render": func(p *pod) {
 			p.Spec.Containers[0].Mounts = append(p.Spec.Containers[0].Mounts, volumeMount{Name: secretsVolume, Path: "/alternate"})
@@ -101,11 +145,37 @@ func TestRejectUnsafeAdmission(t *testing.T) {
 		"Agent output read-only": func(p *pod) { p.Spec.InitContainers[0].Mounts[1].ReadOnly = boolValue(true) },
 		"Agent writes JWT":       func(p *pod) { p.Spec.InitContainers[0].Mounts[0].ReadOnly = boolValue(false) },
 		"Agent command override": func(p *pod) { p.Spec.InitContainers[0].Args = []string{"PRIVATE_VALUE"} },
-		"Agent token injection":  func(p *pod) { p.Metadata.Annotations[vaultPrefix+"agent-inject-token"] = "true" },
-		"Agent render command":   func(p *pod) { p.Metadata.Annotations[vaultPrefix+"agent-inject-command-value"] = "PRIVATE_VALUE" },
-		"Agent no status":        func(p *pod) { delete(p.Metadata.Annotations, agentStatus) },
-		"shared process":         func(p *pod) { p.Spec.ShareProcess = true },
-		"default token":          func(p *pod) { p.Spec.AutomountToken = nil },
+		"Agent image with foreign valid digest": func(p *pod) {
+			p.Spec.InitContainers[0].Image = testAgent[:len(testAgent)-1] + "d"
+		},
+		"Agent image annotation override": func(p *pod) {
+			p.Metadata.Annotations[vaultPrefix+"agent-image"] = testApp
+		},
+		"Agent envFrom override": func(p *pod) {
+			p.Spec.InitContainers[0].EnvironmentFrom = []map[string]json.RawMessage{
+				{"configMapRef": json.RawMessage(`{"name":"foreign-environment"}`)},
+			}
+		},
+		"Agent env unknown name": func(p *pod) {
+			p.Spec.InitContainers[0].Environment = append(p.Spec.InitContainers[0].Environment, envVar{Name: "PATH"})
+		},
+		"Agent env override through valueFrom": func(p *pod) {
+			env := &p.Spec.InitContainers[0].Environment[3]
+			env.ValueFrom = map[string]json.RawMessage{"secretKeyRef": json.RawMessage(`{"name":"config","key":"value"}`)}
+			env.Value = nil
+		},
+		"Agent env duplicate": func(p *pod) {
+			c := &p.Spec.InitContainers[0]
+			c.Environment = append(c.Environment, c.Environment[3])
+		},
+		"Agent env downward path override": func(p *pod) {
+			p.Spec.InitContainers[0].Environment[0].ValueFrom["fieldRef"] = json.RawMessage(`{"fieldPath":"metadata.name"}`)
+		},
+		"Agent token injection": func(p *pod) { p.Metadata.Annotations[vaultPrefix+"agent-inject-token"] = "true" },
+		"Agent render command":  func(p *pod) { p.Metadata.Annotations[vaultPrefix+"agent-inject-command-value"] = "PRIVATE_VALUE" },
+		"Agent no status":       func(p *pod) { delete(p.Metadata.Annotations, agentStatus) },
+		"shared process":        func(p *pod) { p.Spec.ShareProcess = true },
+		"default token":         func(p *pod) { p.Spec.AutomountToken = nil },
 		"alias JWT projection": func(p *pod) {
 			p.Spec.Volumes = append(p.Spec.Volumes, volume{
 				"name":      json.RawMessage(`"another-token"`),
@@ -221,7 +291,7 @@ func TestAdmissionEnvelope(t *testing.T) {
 
 func newHandler(t *testing.T) http.Handler {
 	t.Helper()
-	h, err := New(Config{Namespaces: []string{testNamespace}, CarrierImage: testCarrier})
+	h, err := New(Config{Namespaces: []string{testNamespace}, CarrierImage: testCarrier, VaultAgentImage: testAgent})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -308,9 +378,16 @@ func podFixture(injected, tls bool) pod {
 	carrier := p.Spec.InitContainers[0]
 	carrier.Mounts = append(carrier.Mounts, m)
 	p.Spec.Containers[0].Mounts = append(p.Spec.Containers[0].Mounts, m)
+	vaultConfig := "ZXhhbXBsZQ=="
 	agent := container{
 		Name: agentName, Image: testAgent,
 		Command: []string{"/bin/sh", "-ec"}, Args: []string{agentCommandArg}, SecurityContext: carrier.SecurityContext,
+		Environment: []envVar{
+			{Name: "NAMESPACE", ValueFrom: map[string]json.RawMessage{"fieldRef": json.RawMessage(`{"apiVersion":"v1","fieldPath":"metadata.namespace"}`)}},
+			{Name: "HOST_IP", ValueFrom: map[string]json.RawMessage{"fieldRef": json.RawMessage(`{"apiVersion":"v1","fieldPath":"status.hostIP"}`)}},
+			{Name: "POD_IP", ValueFrom: map[string]json.RawMessage{"fieldRef": json.RawMessage(`{"fieldPath":"status.podIP"}`)}},
+			{Name: "VAULT_CONFIG", Value: &vaultConfig},
+		},
 		Mounts: []volumeMount{
 			{Name: authVolume, Path: authPath, ReadOnly: boolValue(true)},
 			m,

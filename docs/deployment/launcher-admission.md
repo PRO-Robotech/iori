@@ -1,12 +1,12 @@
 # Допуск запуска с Vault Injector
 
-Владелец площадки может установить из пакета v9 отдельный `iori-launch-admission`. Kubernetes вызывает его по mTLS. Webhook нормализует монтирования после штатного Vault Agent Injector и проверяет итоговый Pod. Владелец допуска отдельно проверяет происхождение Pod, активное назначение, профиль ревизии, точные digest образов, роль Vault и аудиторию через авторитетные источники D6. [Контракт workload](../product/production/vault-contract.md#план-запуска-процесса)
+Владелец площадки может установить из пакета v9 отдельный `iori-launch-admission`. Kubernetes вызывает его по mTLS. Webhook нормализует монтирования после Vault Injector v1.7.6 и проверяет итоговый Pod с одним приложением и двумя init-контейнерами. До включения webhook ограничьте создание и изменение управляемых workload учётными записями внешнего контроллера и настройте независимый допуск D6. Он проверяет происхождение Pod, активное назначение, профиль ревизии, образ приложения, Vault role и audience, адрес Vault и точный шаблон рендера, включая применённую конфигурацию Agent. [Контракт workload](../product/production/vault-contract.md#план-запуска-процесса)
 
 ## Установить сервис
 
 Подготовьте отдельный операторский namespace `IORI_NAMESPACE` и держите его вне списка управляемых namespace приложений. Опубликуйте образ из проверенного пакета. Подготовьте сертификат сервиса с DNS SAN `iori-launch-admission.<namespace>.svc`, закрытый ключ и CA для клиентских сертификатов kube-apiserver. Клиентский сертификат должен содержать единственный URI SAN, указанный в `callerUri`. Используйте выделенную цепочку доверия площадки. [Kubernetes admission и mTLS](https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#authenticate-api-servers)
 
-В `launch-admission.json` перечислите точные namespace по `accountId`. Для `carrierImage` возьмите целевой репозиторий и digest `iori-launch-init` из проверенного `release.json`. Профиль площадки использует имена контейнеров и томов из примера Deployment. [Пример Deployment](../product/production/vault-contract.md#пример-deployment-с-vault-agent-injector)
+В `launch-admission.json` перечислите точные namespace по `accountId`. Для `carrierImage` возьмите целевой репозиторий и digest `iori-launch-init` из проверенного `release.json`. Укажите проверенный digest исполняемого образа Vault Agent в `vaultAgentImage` и настройте тот же образ в Injector. Профиль площадки использует имена контейнеров и томов из примера Deployment. Ключи приложения поступают из Vault. Единственный Kubernetes Secret, который может монтировать данный профиль, содержит материалы TLS для Vault Agent. [Пример Deployment](../product/production/vault-contract.md#пример-deployment-с-vault-agent-injector)
 
 ```json
 {
@@ -19,7 +19,8 @@
   },
   "callerUri": "spiffe://cluster01.example/kube-apiserver/admission",
   "namespaces": ["acc0123456789abcdefg"],
-  "carrierImage": "registry.example.com/iori/iori-launch-init@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  "carrierImage": "registry.example.com/platform/iori-launch-init@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "vaultAgentImage": "registry.example.com/platform/vault@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 }
 ```
 
@@ -42,7 +43,7 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-launch-admission --t
 
 Настройте на каждом kube-apiserver отдельное клиентское удостоверение для `iori-launch-admission.<namespace>.svc` в kubeconfig обоих admission plugins, `MutatingAdmissionWebhook` и `ValidatingAdmissionWebhook`. Подключите конфигурацию штатным `--admission-control-config-file`. В `IORI_ADMISSION_SERVER_CA` укажите локальный путь к PEM CA серверного сертификата webhook. [Настройка клиентского удостоверения kube-apiserver](https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#authenticate-api-servers)
 
-Следующая команда берёт перечень namespace из защищённого профиля и создаёт две конфигурации webhook. Ограничение по namespace использует встроенную метку имени. Условия подбора выбирают Pod с launcher и объявленной инъекцией, включая предыдущее состояние при обновлении. Подбор при создании выполняется уже в первом проходе, до появления `agent-inject-status`. Имена объектов в примере относятся к одному профилю площадки. [Подбор и повторный вызов Kubernetes](https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#matching-requests-matchconditions)
+Следующая команда берёт перечень namespace из защищённого профиля и создаёт две конфигурации webhook. Ограничение по namespace использует встроенную метку имени. Подбор охватывает Pod с launcher и хотя бы одним признаком привязки Vault: проекцией `vault-auth`, ключом аннотации инъекции или аргументом `--value-file`. Валидатор также проверяет предыдущий Pod при обновлении. Подбор при создании выполняется уже в первом проходе, до появления `agent-inject-status`. Имена объектов в примере относятся к одному профилю площадки. [Подбор и повторный вызов Kubernetes](https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#matching-requests-matchconditions)
 
 ```bash
 python3 - "$IORI_NAMESPACE" launch-admission.json "$IORI_ADMISSION_SERVER_CA" <<'PY' > launch-admission-webhooks.json
@@ -62,8 +63,9 @@ for mode in ("mutate", "validate"):
     profile = (
         "{obj} != null && has({obj}.spec.initContainers) && "
         "{obj}.spec.initContainers.exists(c, c.name == 'iori-launch-init') && "
-        "has({obj}.metadata.annotations) && 'vault.hashicorp.com/agent-inject' in {obj}.metadata.annotations && "
-        "{obj}.metadata.annotations['vault.hashicorp.com/agent-inject'] == 'true'"
+        "((has({obj}.spec.volumes) && {obj}.spec.volumes.exists(v, v.name == 'vault-auth')) || "
+        "(has({obj}.metadata.annotations) && 'vault.hashicorp.com/agent-inject' in {obj}.metadata.annotations) || "
+        "{obj}.spec.containers.exists(c, c.name == 'app' && has(c.args) && c.args.exists(a, a == '--value-file')))"
     )
     match = profile.format(obj="object")
     if not mutating:

@@ -60,21 +60,21 @@ type pod struct {
 }
 
 type container struct {
-	Name              string            `json:"name"`
-	Image             string            `json:"image"`
-	Command           []string          `json:"command"`
-	Args              []string          `json:"args"`
-	WorkingDir        string            `json:"workingDir"`
-	SecurityContext   securityContext   `json:"securityContext"`
-	Mounts            []volumeMount     `json:"volumeMounts"`
-	Devices           []json.RawMessage `json:"volumeDevices"`
-	Environment       []json.RawMessage `json:"env"`
-	EnvironmentFrom   []json.RawMessage `json:"envFrom"`
-	Lifecycle         *json.RawMessage  `json:"lifecycle"`
-	RestartPolicy     string            `json:"restartPolicy"`
-	RestartPolicyRule []json.RawMessage `json:"restartPolicyRules"`
-	Stdin             bool              `json:"stdin"`
-	TTY               bool              `json:"tty"`
+	Name              string                       `json:"name"`
+	Image             string                       `json:"image"`
+	Command           []string                     `json:"command"`
+	Args              []string                     `json:"args"`
+	WorkingDir        string                       `json:"workingDir"`
+	SecurityContext   securityContext              `json:"securityContext"`
+	Mounts            []volumeMount                `json:"volumeMounts"`
+	Devices           []json.RawMessage            `json:"volumeDevices"`
+	Environment       []envVar                     `json:"env"`
+	EnvironmentFrom   []map[string]json.RawMessage `json:"envFrom"`
+	Lifecycle         *json.RawMessage             `json:"lifecycle"`
+	RestartPolicy     string                       `json:"restartPolicy"`
+	RestartPolicyRule []json.RawMessage            `json:"restartPolicyRules"`
+	Stdin             bool                         `json:"stdin"`
+	TTY               bool                         `json:"tty"`
 }
 
 type securityContext struct {
@@ -120,10 +120,11 @@ func (c container) installer(image, seccomp string) bool {
 		c.oneShot() && c.SecurityContext.lockedDown(seccomp)
 }
 
-func (c container) agent(seccomp string) bool {
-	return pinnedImage(c.Image) && c.oneShot() && c.WorkingDir == "" &&
+func (c container) agent(image, seccomp string) bool {
+	return c.Image == image && c.oneShot() && c.WorkingDir == "" &&
 		slices.Equal(c.Command, []string{"/bin/sh", "-ec"}) &&
-		slices.Equal(c.Args, []string{agentCommandArg}) && c.SecurityContext.lockedDown(seccomp)
+		slices.Equal(c.Args, []string{agentCommandArg}) && c.SecurityContext.lockedDown(seccomp) &&
+		len(c.EnvironmentFrom) == 0 && stockAgentEnv(c.Environment)
 }
 
 func (c container) oneShot() bool {
@@ -133,7 +134,8 @@ func (c container) oneShot() bool {
 
 func (c container) app() bool {
 	if c.Name != appName || !pinnedImage(c.Image) || !c.SecurityContext.isolated() ||
-		!slices.Equal(c.Command, []string{launcherPath + "/iori-launch"}) {
+		!slices.Equal(c.Command, []string{launcherPath + "/iori-launch"}) ||
+		hasSecretEnv(c) {
 		return false
 	}
 	for i := 0; i+1 < len(c.Args); i += 2 {
@@ -152,7 +154,7 @@ func (c container) app() bool {
 	return false
 }
 
-func (p pod) check(carrierImage string, mutate bool) ([]patchOperation, error) {
+func (p pod) check(carrierImage, vaultAgentImage string, mutate bool) ([]patchOperation, error) {
 	spec := p.Spec
 	if !isFalse(spec.AutomountToken) || spec.ServiceAccount == "" || spec.ServiceAccount == "default" ||
 		(spec.ServiceAccountV1 != "" && spec.ServiceAccountV1 != spec.ServiceAccount) ||
@@ -168,12 +170,14 @@ func (p pod) check(carrierImage string, mutate bool) ([]patchOperation, error) {
 	}
 
 	injection, present := p.Metadata.Annotations[agentStatus]
-	if (present && injection != "injected") || !safeAnnotations(p.Metadata.Annotations) {
+	agentImageOverride, imageOverridden := p.Metadata.Annotations[vaultPrefix+"agent-image"]
+	if (present && injection != "injected") || (imageOverridden && agentImageOverride != vaultAgentImage) ||
+		!safeAnnotations(p.Metadata.Annotations) {
 		return nil, errors.New("Vault Injector annotations do not match the managed profile")
 	}
 	if present {
 		if len(spec.InitContainers) != 2 || agentIndex < 0 ||
-			!spec.InitContainers[agentIndex].agent(spec.SecurityContext.Seccomp.Type) {
+			!spec.InitContainers[agentIndex].agent(vaultAgentImage, spec.SecurityContext.Seccomp.Type) {
 			return nil, errors.New("expected the stock Vault Agent init container")
 		}
 	} else if !mutate || len(spec.InitContainers) != 1 {
@@ -249,6 +253,74 @@ func safeAnnotations(annotations map[string]string) bool {
 
 func isTrue(v *bool) bool  { return v != nil && *v }
 func isFalse(v *bool) bool { return v != nil && !*v }
+
+type envVar struct {
+	Name      string                     `json:"name"`
+	Value     *string                    `json:"value,omitempty"`
+	ValueFrom map[string]json.RawMessage `json:"valueFrom,omitempty"`
+}
+
+func hasSecretEnv(c container) bool {
+	for _, source := range c.EnvironmentFrom {
+		if _, ok := source["secretRef"]; ok {
+			return true
+		}
+	}
+	for _, env := range c.Environment {
+		if _, ok := env.ValueFrom["secretKeyRef"]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// Vault Injector v1.7.6 with inline config emits these downward API fields
+// and literal variables. The profile authority owns the Vault configuration
+// and template contents. This boundary checks their placement and sources.
+func stockAgentEnv(envs []envVar) bool {
+	downward := map[string]string{
+		"NAMESPACE": "metadata.namespace",
+		"HOST_IP":   "status.hostIP",
+		"POD_IP":    "status.podIP",
+	}
+	seen := make(map[string]struct{}, len(envs))
+	for _, env := range envs {
+		if _, duplicate := seen[env.Name]; duplicate {
+			return false
+		}
+		seen[env.Name] = struct{}{}
+		if field, ok := downward[env.Name]; ok {
+			if !env.fieldRef(field) {
+				return false
+			}
+			delete(downward, env.Name)
+			continue
+		}
+		switch env.Name {
+		case "VAULT_CONFIG", "GOMAXPROCS", "VAULT_CLIENT_TIMEOUT", "VAULT_MAX_RETRIES",
+			"VAULT_LOG_LEVEL", "VAULT_LOG_FORMAT", "HTTPS_PROXY", "VAULT_CACERT_BYTES":
+			if env.Value == nil || *env.Value == "" || len(env.ValueFrom) != 0 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	_, configured := seen["VAULT_CONFIG"]
+	return configured && len(downward) == 0
+}
+
+func (env envVar) fieldRef(path string) bool {
+	if env.Value != nil || len(env.ValueFrom) != 1 {
+		return false
+	}
+	var ref struct {
+		Version string `json:"apiVersion"`
+		Path    string `json:"fieldPath"`
+	}
+	return json.Unmarshal(env.ValueFrom["fieldRef"], &ref) == nil &&
+		(ref.Version == "" || ref.Version == "v1") && ref.Path == path
+}
 
 func overlaps(a, b string) bool {
 	return a == b || a == "/" || b == "/" ||
