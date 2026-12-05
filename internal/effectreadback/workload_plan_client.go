@@ -1,0 +1,226 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package effectreadback
+
+import (
+	"context"
+	"encoding/json"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/vaultinput"
+)
+
+const workloadPlanKind = "workload_plan"
+
+// WorkloadPlanConfig pins the exact target and peer of a profile owner already
+// selected by the installation. Its certificate is scoped to rendering or
+// admission; the Iori status reader uses separate credentials.
+type WorkloadPlanConfig struct {
+	InstallationID string
+	Target         store.FenceTarget
+	Owner          ownerhttp.Config
+}
+
+type WorkloadPlanClient struct {
+	installation string
+	target       store.FenceTarget
+	owner        *ownerhttp.Client
+}
+
+type WorkloadPlanQuery struct {
+	Scope            statusevidence.Scope
+	ProtectedTargets []store.FenceTarget
+	ComponentID      string
+	ProfileID        string // Omit to read the owner's current profile for this scope.
+}
+
+// WorkloadPlan is the scoped owner's profile read-back for rendering. Its
+// physical paths are private metadata and must stay off Iori and status APIs.
+type WorkloadPlan struct {
+	Scope                       statusevidence.Scope
+	Target                      store.FenceTarget
+	ComponentID, ProfileID      string
+	ClusterID, NamespaceUID     string
+	ServiceAccountUID           string
+	VaultAuthMount, VaultRole   string
+	VaultAudience               string
+	ACLDigest, LaunchPlanDigest string
+	ProfileDigest, SnapshotID   string
+	MeasuredAt, ReadAt          time.Time
+	Bindings                    []statusevidence.Binding
+	Render                      []WorkloadRenderBinding
+}
+
+type WorkloadRenderBinding struct {
+	Slot          string `json:"slot"`
+	EnvName       string `json:"envName"`
+	VaultDataPath string `json:"vaultDataPath"`
+	Key           string `json:"key"`
+	FileName      string `json:"fileName"`
+}
+
+type workloadPlanSelector struct {
+	ComponentID string `json:"componentId"`
+	ProfileID   string `json:"profileId,omitempty"`
+}
+
+type workloadPlanData struct {
+	ProfileID         string                  `json:"profileId"`
+	ClusterID         string                  `json:"clusterId"`
+	NamespaceUID      string                  `json:"namespaceUid"`
+	ServiceAccountUID string                  `json:"serviceAccountUid"`
+	VaultAuthMount    string                  `json:"vaultAuthMount"`
+	VaultRole         string                  `json:"vaultRole"`
+	VaultAudience     string                  `json:"vaultAudience"`
+	ACLDigest         string                  `json:"aclDigest"`
+	LaunchPlanDigest  string                  `json:"launchPlanDigest"`
+	ProfileDigest     string                  `json:"profileDigest"`
+	Bindings          []bindingData           `json:"bindings"`
+	Render            []WorkloadRenderBinding `json:"render"`
+}
+
+func NewWorkloadPlanClient(config WorkloadPlanConfig) (*WorkloadPlanClient, error) {
+	if config.Owner.Timeout == 0 {
+		config.Owner.Timeout = 2 * time.Second
+	}
+	if !wireIDPattern.MatchString(config.InstallationID) || config.Target.Kind != "workloads" ||
+		!referencePattern.MatchString(config.Target.TargetID) || config.Owner.Timeout > 3*time.Second {
+		return nil, errOwnerConfig
+	}
+	config.Owner.Path = "/v1/readback"
+	config.Owner.RequestLimit, config.Owner.ResponseLimit = maxOwnerBodyBytes, maxOwnerBodyBytes
+	owner, err := ownerhttp.New(config.Owner)
+	if err != nil {
+		return nil, err
+	}
+	return &WorkloadPlanClient{installation: config.InstallationID, target: config.Target, owner: owner}, nil
+}
+
+// ReadWorkloadPlan returns nil on an authoritative missing or mismatch result.
+// The caller supplies a trusted protected inventory and selects the configured
+// client through current placement. Reading a plan gives no effect authority.
+func (c *WorkloadPlanClient) ReadWorkloadPlan(ctx context.Context, query WorkloadPlanQuery) (*WorkloadPlan, error) {
+	if c == nil || c.owner == nil {
+		return nil, errOwnerConfig
+	}
+	scope, err := newWireScope(c.installation, query.Scope)
+	if err != nil || !componentIDPattern.MatchString(query.ComponentID) ||
+		(query.ProfileID != "" && !wireIDPattern.MatchString(query.ProfileID)) {
+		return nil, errMalformedEvidence
+	}
+	targets, digest, ok := store.CanonicalFenceTargets(query.ProtectedTargets)
+	if !ok || digest != scope.ProtectedTargetsDigest || !slices.Contains(targets, c.target) {
+		return nil, errUnresolvedTarget
+	}
+	requestID, err := uuid.NewRandom()
+	if err != nil {
+		return nil, errOwnerUnavailable
+	}
+	item := wireItem{ItemID: "plan", Target: c.target, Kind: workloadPlanKind,
+		Selector: workloadPlanSelector{ComponentID: query.ComponentID, ProfileID: query.ProfileID}}
+	packet := wireRequest{Version: 1, RequestID: requestID.String(), Scope: scope, Items: []wireItem{item}}
+	payload, err := json.Marshal(packet)
+	if err != nil {
+		return nil, errMalformedEvidence
+	}
+	started := time.Now()
+	raw, err := c.owner.Post(ctx, payload)
+	finished := time.Now()
+	if err != nil || ctx.Err() != nil {
+		return nil, errOwnerUnavailable
+	}
+	var reply wireResponse
+	if decodeObject(raw, &reply) != nil || reply.Version != packet.Version || reply.RequestID != packet.RequestID ||
+		reply.Scope != packet.Scope || len(reply.Results) != 1 {
+		return nil, errMalformedEvidence
+	}
+	result := reply.Results[0]
+	if result.ItemID != item.ItemID || result.Target != item.Target || result.Kind != item.Kind {
+		return nil, errMalformedEvidence
+	}
+	if ctx.Err() != nil {
+		return nil, errOwnerUnavailable
+	}
+	switch result.Result {
+	case statusevidence.Confirmed:
+		return decodeWorkloadPlan(result.Value, query, c.target, started, finished)
+	case statusevidence.MissingOrMismatch:
+		if result.Value == nil {
+			return nil, nil
+		}
+	case statusevidence.Unavailable:
+		if result.Value == nil {
+			return nil, errOwnerUnavailable
+		}
+	}
+	return nil, errMalformedEvidence
+}
+
+func decodeWorkloadPlan(value *wireValue, query WorkloadPlanQuery, target store.FenceTarget, started, finished time.Time) (*WorkloadPlan, error) {
+	if value == nil || !wireIDPattern.MatchString(value.SnapshotID) || value.MeasuredAt.IsZero() ||
+		value.ReadAt.Before(value.MeasuredAt.Time) || value.ReadAt.Before(started) || value.ReadAt.After(finished) ||
+		value.ValidFrom != nil || value.ValidThrough != nil {
+		return nil, errMalformedEvidence
+	}
+	var data workloadPlanData
+	if decodeObject(value.Data, &data) != nil || !wireIDPattern.MatchString(data.ProfileID) ||
+		(query.ProfileID != "" && query.ProfileID != data.ProfileID) || !referencePattern.MatchString(data.ClusterID) ||
+		!referencePattern.MatchString(data.NamespaceUID) || !referencePattern.MatchString(data.ServiceAccountUID) ||
+		!literalVaultPath(data.VaultAuthMount, 255) || !referencePattern.MatchString(data.VaultRole) || !validProviderStrings(data.VaultAudience) ||
+		!wireDigestPattern.MatchString(data.ACLDigest) || !wireDigestPattern.MatchString(data.LaunchPlanDigest) ||
+		!wireDigestPattern.MatchString(data.ProfileDigest) || data.Bindings == nil || data.Render == nil || len(data.Bindings) != len(data.Render) {
+		return nil, errMalformedEvidence
+	}
+	bindings, err := bindingEvidence(data.Bindings)
+	if err != nil || !matchingWorkloadRender(bindings, data.Render) {
+		return nil, errMalformedEvidence
+	}
+	return &WorkloadPlan{
+		Scope: query.Scope, Target: target, ComponentID: query.ComponentID, ProfileID: data.ProfileID,
+		ClusterID: data.ClusterID, NamespaceUID: data.NamespaceUID, ServiceAccountUID: data.ServiceAccountUID,
+		VaultAuthMount: data.VaultAuthMount, VaultRole: data.VaultRole, VaultAudience: data.VaultAudience,
+		ACLDigest: data.ACLDigest, LaunchPlanDigest: data.LaunchPlanDigest, ProfileDigest: data.ProfileDigest,
+		SnapshotID: value.SnapshotID, MeasuredAt: value.MeasuredAt.Time, ReadAt: value.ReadAt.Time,
+		Bindings: bindings, Render: data.Render,
+	}, nil
+}
+
+func matchingWorkloadRender(bindings []statusevidence.Binding, render []WorkloadRenderBinding) bool {
+	slots := make(map[string]string, len(bindings))
+	for _, binding := range bindings {
+		slots[binding.Slot] = binding.Kind
+	}
+	files := make(map[string]struct{}, len(render))
+	for _, entry := range render {
+		kind, slotExists := slots[entry.Slot]
+		_, fileExists := files[entry.FileName]
+		if !slotExists || entry.Slot != entry.EnvName || fileExists || !referencePattern.MatchString(entry.FileName) ||
+			!referencePattern.MatchString(entry.Key) || (kind != "database" && !vaultinput.ValidKey(entry.Key)) ||
+			!literalVaultPath(entry.VaultDataPath, 2048) || !strings.Contains(entry.VaultDataPath, "/data/") {
+			return false
+		}
+		delete(slots, entry.Slot)
+		files[entry.FileName] = struct{}{}
+	}
+	return len(slots) == 0
+}
+
+func literalVaultPath(value string, limit int) bool {
+	if len(value) > limit {
+		return false
+	}
+	for part := range strings.SplitSeq(value, "/") {
+		if !referencePattern.MatchString(part) {
+			return false
+		}
+	}
+	return true
+}
