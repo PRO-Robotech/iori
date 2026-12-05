@@ -23,6 +23,9 @@ func (c *Client) request(ctx context.Context, method, path, token string, body [
 ) (jsonObject, error) {
 	endpoint := c.origin
 	endpoint.Path = path
+	if c.endpoint.AuthMode == AuthKanameJWT && (operation == OperationDataRead || operation == OperationSubkeysRead) {
+		endpoint.RawQuery = "version=1"
+	}
 	var requestBody io.Reader
 	if body != nil {
 		requestBody = bytes.NewReader(body)

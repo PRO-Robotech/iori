@@ -44,6 +44,9 @@ func (f issuerFunc) Issue(ctx context.Context, request GrantRequest) (Grant, err
 }
 
 func grantFor(request GrantRequest) Grant {
+	if request.Endpoint.AuthMode == AuthKanameJWT {
+		return Grant{Request: request, Mode: AuthKanameJWT, JWT: "jwt." + request.AttemptID + ".sig", ExpiresAt: request.Deadline}
+	}
 	return Grant{
 		Request: request, Role: "iori-r1-" + testDigest, Policy: testPolicy, JWT: "jwt." + request.AttemptID + ".sig",
 		ExpiresAt: request.Deadline, MaxTokenTTL: MaxTokenTTLSeconds,
@@ -52,12 +55,20 @@ func grantFor(request GrantRequest) Grant {
 
 func testClient(t *testing.T, handler http.HandlerFunc, issuer GrantIssuer) *Client {
 	t.Helper()
+	return testClientWithMode(t, "", handler, issuer)
+}
+
+func testClientWithMode(t *testing.T, mode AuthMode, handler http.HandlerFunc, issuer GrantIssuer) *Client {
+	t.Helper()
 	server := httptest.NewTLSServer(handler)
 	t.Cleanup(server.Close)
 	pool := x509.NewCertPool()
 	pool.AddCert(server.Certificate())
-	client, err := New(Config{Endpoint: Endpoint{Origin: server.URL, JWTMount: "jwt/iori", KVMount: "kv",
-		Namespace: "installation/iori"}, Timeout: 3 * time.Second, RootCAs: pool}, issuer)
+	endpoint := Endpoint{Origin: server.URL, KVMount: "kv", Namespace: "installation/iori", AuthMode: mode}
+	if mode == "" {
+		endpoint.JWTMount = "jwt/iori"
+	}
+	client, err := New(Config{Endpoint: endpoint, Timeout: 3 * time.Second, RootCAs: pool}, issuer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,6 +110,12 @@ func requestAccess(rpc string, expectedVersion int64, intentID string) Access {
 }
 
 func TestImmutableOperations(t *testing.T) {
+	t.Run("JWT login", func(t *testing.T) { testImmutableOperations(t, "") })
+	t.Run("direct Kaname JWT", func(t *testing.T) { testImmutableOperations(t, AuthKanameJWT) })
+}
+
+func testImmutableOperations(t *testing.T, mode AuthMode) {
+	t.Helper()
 	marker, err := MarkerName(testNonce)
 	if err != nil {
 		t.Fatal(err)
@@ -108,6 +125,8 @@ func TestImmutableOperations(t *testing.T) {
 	read := requestAccess(ioriv1.SecretService_ReadValue_FullMethodName, 0, "")
 	reference := requestAccess(ioriv1.EnvironmentService_ValidateSpec_FullMethodName, 0, "")
 	target := versionTarget()
+	readTarget := target
+	readTarget.Version = 2
 	retire := target
 	retire.RetireOperationID = testIntentID
 
@@ -115,8 +134,9 @@ func TestImmutableOperations(t *testing.T) {
 	issued := make(map[string]GrantRequest)
 	used := make(map[string]bool)
 	var purposes []Purpose
-	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
-		if testLogin(t, w, r) {
+	client := testClientWithMode(t, mode, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if mode == "" && testLogin(t, w, r) {
 			return
 		}
 		mu.Lock()
@@ -133,8 +153,15 @@ func TestImmutableOperations(t *testing.T) {
 		if grant.Target.RetireOperationID != "" {
 			expectedPath = testVersionsPath + "/retire/1/" + testIntentID
 		}
+		if grant.Operation == OperationDataRead || grant.Purpose == PurposeReference {
+			expectedPath = testVersionsPath + "/2"
+		}
+		expectedQuery := ""
+		if mode == AuthKanameJWT && grant.Operation != OperationCASCreate {
+			expectedQuery = "version=1"
+		}
 		if grant.Access.Actor.SubjectID != "user:original" || grant.Path != expectedPath ||
-			r.Header.Get("X-Vault-Namespace") != "installation/iori" || r.URL.RawQuery != "" ||
+			r.Header.Get("X-Vault-Namespace") != "installation/iori" || r.URL.RawQuery != expectedQuery ||
 			r.Header.Get("X-Vault-Forward") != "" {
 			t.Error("unexpected operation identity or path")
 		}
@@ -180,7 +207,10 @@ func TestImmutableOperations(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		grant := grantFor(request)
-		token := "token-" + grant.JWT
+		token := grant.JWT
+		if mode == "" {
+			token = "token-" + token
+		}
 		if _, found := issued[token]; found || !jwsv1.ValidJTI(request.AttemptID) {
 			t.Error("invalid or reused attempt ID")
 		}
@@ -201,12 +231,12 @@ func TestImmutableOperations(t *testing.T) {
 		t.Fatalf("changed key set: %v", err)
 	}
 	for _, key := range []string{"KEY", "MISSING"} {
-		found, err := client.HasKey(ctx, reference, target, key)
+		found, err := client.HasKey(ctx, reference, readTarget, key)
 		if err != nil || found != (key == "KEY") {
 			t.Fatalf("key lookup for %q: %t, %v", key, found, err)
 		}
 	}
-	values, err := client.Read(ctx, read, target)
+	values, err := client.Read(ctx, read, readTarget)
 	if err != nil || !maps.Equal(values, map[string]string{"KEY": "value", "EMPTY": ""}) {
 		t.Fatalf("unexpected values response: %v", err)
 	}
@@ -320,6 +350,90 @@ func TestVaultRedirectGrantBindingAndTLS(t *testing.T) {
 	}))
 	if _, err := revoked.Read(ctx, actor, versionTarget()); err != access.ErrUnauthenticated {
 		t.Fatalf("revoked actor: %v", err)
+	}
+}
+
+func TestDirectVaultRejectsWithoutAnotherRequest(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		status int
+	}{
+		{"forbidden", http.StatusForbidden},
+		{"redirect", http.StatusTemporaryRedirect},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests atomic.Int32
+			client := testClientWithMode(t, AuthKanameJWT, func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.Method != http.MethodGet || r.URL.Path != "/v1/kv/data/"+testVersionsPath+"/1" ||
+					r.URL.RawQuery != "version=1" || !strings.HasPrefix(r.Header.Get("X-Vault-Token"), "jwt.") {
+					t.Error("unexpected request after direct JWT access")
+				}
+				w.Header().Set("Location", "/other")
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tt.status)
+				fmt.Fprint(w, `{"errors":["private error detail"]}`)
+			}, issuerFunc(func(_ context.Context, request GrantRequest) (Grant, error) {
+				return grantFor(request), nil
+			}))
+			actor := requestAccess(ioriv1.SecretService_ReadValue_FullMethodName, 0, "")
+			if _, err := client.Read(t.Context(), actor, versionTarget()); err != ErrUnavailable || requests.Load() != 1 {
+				t.Fatalf("error %v, requests %d", err, requests.Load())
+			}
+		})
+	}
+}
+
+func TestVaultRejectsIncompatibleEndpointAuthMode(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		mode  AuthMode
+		mount string
+	}{
+		{"unknown mode", "unknown", "jwt/iori"},
+		{"direct mode with login mount", AuthKanameJWT, "jwt/iori"},
+		{"login mode without mount", "", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			endpoint := Endpoint{Origin: "https://vault.example", KVMount: "kv", JWTMount: tt.mount, AuthMode: tt.mode}
+			if err := endpoint.Validate(); err == nil {
+				t.Fatal("accepted incompatible endpoint authentication mode")
+			}
+		})
+	}
+}
+
+func TestVaultRejectsInvalidGrantsBeforeNetwork(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		mode   AuthMode
+		change func(*Grant)
+	}{
+		{"direct endpoint with login grant", AuthKanameJWT, func(grant *Grant) {
+			grant.Mode = ""
+			grant.Role, grant.Policy, grant.MaxTokenTTL = "iori-r1-"+testDigest, testPolicy, MaxTokenTTLSeconds
+		}},
+		{"login endpoint with direct grant", "", func(grant *Grant) {
+			grant.Mode = AuthKanameJWT
+			grant.MaxTokenTTL = 0
+		}},
+		{"direct grant with login lifetime", AuthKanameJWT, func(grant *Grant) { grant.MaxTokenTTL = MaxTokenTTLSeconds }},
+		{"expired direct grant", AuthKanameJWT, func(grant *Grant) { grant.ExpiresAt = grant.Request.StartedAt }},
+		{"invalid direct JWT", AuthKanameJWT, func(grant *Grant) { grant.JWT = "jwt..sig" }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client := testClientWithMode(t, tt.mode, func(_ http.ResponseWriter, _ *http.Request) {
+				t.Error("invalid grant reached Vault")
+			}, issuerFunc(func(_ context.Context, request GrantRequest) (Grant, error) {
+				grant := grantFor(request)
+				tt.change(&grant)
+				return grant, nil
+			}))
+			actor := requestAccess(ioriv1.SecretService_ReadValue_FullMethodName, 0, "")
+			if _, err := client.Read(t.Context(), actor, versionTarget()); err != ErrUnavailable {
+				t.Fatalf("invalid grant result: %v", err)
+			}
+		})
 	}
 }
 

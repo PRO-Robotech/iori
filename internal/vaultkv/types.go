@@ -99,9 +99,11 @@ type GrantRequest struct {
 	Operation    Operation
 }
 
-// Grant contains the verified exchange result and its attested role and policy.
+// Grant contains the verified exchange result. Login mode also carries its
+// attested role, policy and resulting token lifetime ceiling.
 type Grant struct {
 	Request     GrantRequest
+	Mode        AuthMode
 	Role        string
 	Policy      string
 	JWT         string
@@ -109,9 +111,9 @@ type Grant struct {
 	MaxTokenTTL int
 }
 
-// GrantIssuer must use the original actor capability, verify the exact role
-// read-back, and verify the returned JWT's signature, claims and freshness
-// against the current request and installed profile. Each call is a new exchange.
+// GrantIssuer must use the original actor capability, verify the installed
+// authorization profile, and verify the returned JWT's signature, claims and
+// freshness against the current request. Each call is a new exchange.
 // An issuer may report access.ErrUnauthenticated or ErrPermissionDenied.
 type GrantIssuer interface {
 	Issue(ctx context.Context, request GrantRequest) (Grant, error)

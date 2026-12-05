@@ -36,6 +36,13 @@ const (
 	markerValue      = "1"
 )
 
+// AuthMode selects the installed Vault credential flow. The zero value uses
+// the JWT login flow.
+type AuthMode string
+
+// AuthKanameJWT presents the verified Kaname credential directly to Vault KV.
+const AuthKanameJWT AuthMode = "kaname-jwt"
+
 // Endpoint names the authoritative Vault HTTPS origin for the installed profile.
 // The installation must route the origin to the active node so reads cannot be
 // served by a performance standby. Mounts and a nonempty namespace are relative
@@ -45,6 +52,7 @@ type Endpoint struct {
 	JWTMount  string
 	KVMount   string
 	Namespace string
+	AuthMode  AuthMode
 }
 
 type Config struct {
@@ -115,7 +123,11 @@ func (e Endpoint) parse() (*url.URL, error) {
 	if err != nil || !validOrigin(origin) || strings.Contains(e.Origin, "#") {
 		return nil, errors.New("Vault requires a valid HTTPS origin")
 	}
-	if !validMount(e.JWTMount) || !validMount(e.KVMount) || e.KVMount == "auth" ||
+	if e.AuthMode != "" && e.AuthMode != AuthKanameJWT {
+		return nil, errors.New("invalid Vault authentication mode")
+	}
+	if (e.AuthMode == "" && !validMount(e.JWTMount)) || (e.AuthMode == AuthKanameJWT && e.JWTMount != "") ||
+		!validMount(e.KVMount) || e.KVMount == "auth" ||
 		strings.HasPrefix(e.KVMount, "auth/") || e.KVMount == "sys" || strings.HasPrefix(e.KVMount, "sys/") ||
 		(e.Namespace != "" && !validMount(e.Namespace)) {
 		return nil, errors.New("Vault requires valid relative mount and namespace paths")
@@ -324,25 +336,41 @@ func (c *Client) execute(ctx context.Context, actor Access, target Target, purpo
 	if grant.Request != request || !validGrant(grant) {
 		return nil, ErrUnavailable
 	}
+	path := "/v1/" + c.endpoint.KVMount + "/" + endpoint + "/" + relativePath
+	if c.endpoint.AuthMode == AuthKanameJWT {
+		requestContext, cancelRequest := context.WithDeadline(operationContext, grant.ExpiresAt)
+		defer cancelRequest()
+		return c.request(requestContext, method, path, grant.JWT, body, op)
+	}
 	loginContext, cancelLogin := context.WithDeadline(operationContext, grant.ExpiresAt)
 	token, err := c.login(loginContext, grant)
 	cancelLogin()
 	if err != nil {
 		return nil, err
 	}
-	return c.request(operationContext, method, "/v1/"+c.endpoint.KVMount+"/"+endpoint+"/"+relativePath, token, body, op)
+	return c.request(operationContext, method, path, token, body, op)
 }
 
 func validGrant(grant Grant) bool {
-	digest, found := strings.CutPrefix(grant.Role, "iori-r1-")
-	if !found || !roleDigest.MatchString(digest) || grant.Policy != "iori-p1-"+digest ||
-		grant.MaxTokenTTL <= 0 || grant.MaxTokenTTL > MaxTokenTTLSeconds ||
+	if grant.Mode != grant.Request.Endpoint.AuthMode ||
 		!time.Now().Before(grant.ExpiresAt) || grant.ExpiresAt.After(grant.Request.Deadline) ||
 		len(grant.JWT) == 0 || len(grant.JWT) > maxLoginBytes || !tokenFormat.MatchString(grant.JWT) {
 		return false
 	}
 	parts := strings.SplitN(grant.JWT, ".", 4)
-	return len(parts) == 3 && parts[0] != "" && parts[1] != "" && parts[2] != ""
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		return false
+	}
+	switch grant.Mode {
+	case AuthKanameJWT:
+		return grant.MaxTokenTTL == 0
+	case "":
+		digest, found := strings.CutPrefix(grant.Role, "iori-r1-")
+		return found && roleDigest.MatchString(digest) && grant.Policy == "iori-p1-"+digest &&
+			grant.MaxTokenTTL > 0 && grant.MaxTokenTTL <= MaxTokenTTLSeconds
+	default:
+		return false
+	}
 }
 
 func (c *Client) login(ctx context.Context, grant Grant) (string, error) {

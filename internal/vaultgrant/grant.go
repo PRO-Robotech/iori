@@ -21,6 +21,7 @@ import (
 
 const (
 	grantJWTType     = "iori-vault-grant+jwt"
+	accessTokenType  = "at+jwt"
 	grantAlgorithm   = "RS256"
 	maxGrantJWTBytes = 8 << 10
 	maxGrantLifetime = 3 * time.Second
@@ -37,6 +38,7 @@ type GrantVerifierConfig struct {
 	Audience  string
 	KeyID     string
 	PublicKey *rsa.PublicKey
+	AuthMode  vaultkv.AuthMode
 }
 
 type GrantVerifier struct {
@@ -44,6 +46,7 @@ type GrantVerifier struct {
 	audience  string
 	keyID     string
 	publicKey rsa.PublicKey
+	authMode  vaultkv.AuthMode
 }
 
 // GrantWindow carries the trusted times and identifiers of both verified input
@@ -111,13 +114,14 @@ type grantBinding struct {
 
 func NewGrantVerifier(config GrantVerifierConfig) (*GrantVerifier, error) {
 	key := config.PublicKey
-	if !validGrantIssuerValue(config.Issuer) || !validGrantIssuerValue(config.Audience) ||
+	if (config.AuthMode != "" && config.AuthMode != vaultkv.AuthKanameJWT) ||
+		!validGrantIssuerValue(config.Issuer) || !validGrantIssuerValue(config.Audience) ||
 		!jwsv1.ValidID(config.KeyID) || key == nil || key.N == nil || key.N.Sign() <= 0 || key.N.Bit(0) != 1 ||
 		key.N.BitLen() < 2048 || key.N.BitLen() > 8192 || key.E < 3 || key.E > 1<<31-1 || key.E%2 != 1 {
 		return nil, ErrInvalidGrantConfig
 	}
 	return &GrantVerifier{
-		issuer: config.Issuer, audience: config.Audience, keyID: config.KeyID,
+		issuer: config.Issuer, audience: config.Audience, keyID: config.KeyID, authMode: config.AuthMode,
 		publicKey: rsa.PublicKey{N: new(big.Int).Set(key.N), E: key.E},
 	}, nil
 }
@@ -127,7 +131,8 @@ func validGrantIssuerValue(value string) bool {
 		strings.IndexFunc(value, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) == -1
 }
 
-// Verify checks the signed grant, RPC expiry and live scope before Vault login.
+// Verify checks the signed grant, RPC expiry and live scope before using the
+// credential in the configured Vault access mode.
 func (v *GrantVerifier) Verify(raw string, expiresAt time.Time, expected GrantExpectation, now time.Time) error {
 	if v == nil || v.publicKey.N == nil || expected.VaultAudience != v.audience ||
 		len(raw) == 0 || len(raw) > maxGrantJWTBytes || strings.ContainsAny(raw, "\r\n") {
@@ -140,8 +145,12 @@ func (v *GrantVerifier) Verify(raw string, expiresAt time.Time, expected GrantEx
 	encoding := base64.RawURLEncoding.Strict()
 	headerBytes, err := encoding.DecodeString(parts[0])
 	var header grantHeader
+	typ := grantJWTType
+	if v.authMode == vaultkv.AuthKanameJWT {
+		typ = accessTokenType
+	}
 	if err != nil || !jwsv1.DecodeCanonical(headerBytes, &header) ||
-		header.Algorithm != grantAlgorithm || header.Type != grantJWTType || header.KeyID != v.keyID {
+		header.Algorithm != grantAlgorithm || header.Type != typ || header.KeyID != v.keyID {
 		return ErrInvalidGrant
 	}
 	signature, err := encoding.DecodeString(parts[2])
@@ -153,14 +162,32 @@ func (v *GrantVerifier) Verify(raw string, expiresAt time.Time, expected GrantEx
 		return ErrInvalidGrant
 	}
 	payload, err := encoding.DecodeString(parts[1])
-	var claims grantClaims
-	if err != nil || !jwsv1.DecodeCanonical(payload, &claims) || claims.SchemaVersion != 1 ||
+	if err != nil {
+		return ErrInvalidGrant
+	}
+	claims, ok := v.decodeClaims(payload, expected.Scope)
+	if !ok ||
 		claims.Issuer != v.issuer || claims.Audience != v.audience ||
 		!claims.grantBinding.matches(expected.Scope) ||
 		!claims.within(expected, expiresAt, now) {
 		return ErrInvalidGrant
 	}
 	return nil
+}
+
+func (v *GrantVerifier) decodeClaims(payload []byte, scope Scope) (grantClaims, bool) {
+	if v.authMode == vaultkv.AuthKanameJWT {
+		var claims directGrantClaims
+		if !jwsv1.DecodeCanonical(payload, &claims) || claims.SchemaVersion != 2 || !claims.authorizes(scope) {
+			return grantClaims{}, false
+		}
+		return claims.grantClaims, true
+	}
+	var claims grantClaims
+	if !jwsv1.DecodeCanonical(payload, &claims) || claims.SchemaVersion != 1 {
+		return grantClaims{}, false
+	}
+	return claims, true
 }
 
 func (binding grantBinding) matches(scope Scope) bool {

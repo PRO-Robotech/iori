@@ -109,6 +109,7 @@ func NewIssuer(config IssuerConfig, actor ActorExchange, snapshot SnapshotStore,
 	grants *GrantVerifier,
 ) (*Issuer, error) {
 	if actor == nil || snapshot == nil || model == nil || roles == nil || grants == nil ||
+		config.Endpoint.AuthMode != "" || grants.authMode != "" ||
 		!validScopeProfile(config.Profile) || grants.audience != config.Profile.VaultAudience || config.Audience == config.Profile.VaultAudience ||
 		config.Endpoint.Validate() != nil || config.Endpoint.KVMount != config.Profile.KVMount ||
 		!validCaller(config.Caller) || !trustName.MatchString(config.Audience) || !validModelRevision(config.ModelRevision) ||
