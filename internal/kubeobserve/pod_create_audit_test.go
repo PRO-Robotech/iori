@@ -4,6 +4,7 @@
 package kubeobserve
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -58,6 +59,22 @@ func TestGetAdmittedFromAuditChecksTrustedEventAndPersistedPod(t *testing.T) {
 		got.ServiceAccountUID != "sa-a" || got.Controller != query.Owner || !strings.Contains(event, got.TemplateDigest) ||
 		!podShapeDigest.MatchString(got.TemplateDigest) {
 		t.Fatalf("admitted Pod = %#v, API requests = %d, error = %v", got, calls.Load(), err)
+	}
+}
+
+func TestVerifyAdmittedLaunchChecksTheBytesBoundToCreate(t *testing.T) {
+	query, responses, event := admittedPodFixture(t)
+	reader, calls := provenanceReaderFixture(t, responses, nil)
+	checked := false
+	result, err := reader.VerifyAdmittedLaunch(t.Context(), query, []byte(event), func(raw json.RawMessage) error {
+		if string(raw) != responses[2].body {
+			t.Fatal("expected the exact persisted Pod")
+		}
+		checked = true
+		return errors.New("approval did not match")
+	})
+	if !checked || !errors.Is(err, ErrPodShapeMismatch) || result.Pod.UID != "" || calls.Load() != 3 {
+		t.Fatalf("invalid admitted result: verified=%v calls=%d result=%v err=%v", checked, calls.Load(), result.Pod.UID, err)
 	}
 }
 

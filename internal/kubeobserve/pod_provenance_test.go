@@ -81,6 +81,18 @@ func TestGetPodProvenanceReadsPersistedOwnerAndServiceAccount(t *testing.T) {
 	}
 }
 
+func TestCheckNodeRequiresTheCurrentUID(t *testing.T) {
+	responses := []provenanceResponse{{path: "/api/v1/nodes/node-a", body: `{"kind":"Node","apiVersion":"v1","metadata":{"name":"node-a","uid":"new-uid","resourceVersion":"42"}}`}}
+	reader, requests := provenanceReaderFixture(t, responses, nil)
+	if err := reader.CheckNode(t.Context(), "node-a", "old-uid"); !errors.Is(err, ErrPodProvenanceMismatch) || requests.Load() != 1 {
+		t.Fatalf("accepted reassigned node name: requests=%d err=%v", requests.Load(), err)
+	}
+	reader, requests = provenanceReaderFixture(t, responses, nil)
+	if err := reader.CheckNode(t.Context(), "node-a", "new-uid"); err != nil || requests.Load() != 1 {
+		t.Fatalf("current node: requests=%d err=%v", requests.Load(), err)
+	}
+}
+
 func TestGetPodProvenanceRejectsLostOrChangedIdentity(t *testing.T) {
 	for _, test := range []struct {
 		name    string

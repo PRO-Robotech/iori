@@ -5,6 +5,7 @@ package kubeobserve
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
