@@ -44,6 +44,36 @@ func (c *Client) Check(ctx context.Context, env store.Environment, application *
 // fully confirmed specification. The expiry is zero for a base profile or when
 // the specification could not be confirmed.
 func (c *Client) CheckWithEvidence(ctx context.Context, env store.Environment, application *ioriv1.ApplicationSpec) (string, time.Time, error) {
+	failed, until, _, err := c.check(ctx, env, application, false)
+	return failed, until, err
+}
+
+// ManifestEvidence identifies the OCI metadata verified for one component.
+// ImageReference is the exact requested manifest or index reference.
+type ManifestEvidence struct {
+	ComponentID    string
+	ImageReference string
+	MediaType      string
+	Platforms      []PlatformEvidence
+}
+
+// PlatformEvidence binds a platform manifest to its OCI config digest.
+type PlatformEvidence struct {
+	OS             string
+	Architecture   string
+	Variant        string
+	ManifestDigest string
+	ConfigDigest   string
+}
+
+// CheckWithPlatformEvidence returns the CheckWithEvidence decision and expiry
+// plus the verified descriptors. Descriptors are returned only when every
+// component and platform was confirmed by its configured owner.
+func (c *Client) CheckWithPlatformEvidence(ctx context.Context, env store.Environment, application *ioriv1.ApplicationSpec) (failedComponent string, usableUntil time.Time, evidence []ManifestEvidence, err error) {
+	return c.check(ctx, env, application, true)
+}
+
+func (c *Client) check(ctx context.Context, env store.Environment, application *ioriv1.ApplicationSpec, includePlatforms bool) (string, time.Time, []ManifestEvidence, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	address := addressFromStore(env.Address)
@@ -54,28 +84,32 @@ func (c *Client) CheckWithEvidence(ctx context.Context, env store.Environment, a
 	profile, known := c.profiles[profileID]
 	platforms, valid := normalizePlatforms(env.Platforms)
 	if !address.valid() || !known || !valid || !slices.Equal(profile.Platforms, platforms) {
-		return "", time.Time{}, unavailable("environment platform profile")
+		return "", time.Time{}, nil, unavailable("environment platform profile")
 	}
 	var configuredPolicy store.TrustedBuildPolicy
 	if profile.TrustedBuild != nil {
 		configuredPolicy = store.TrustedBuildPolicy{ID: profile.TrustedBuild.ID, Revision: profile.TrustedBuild.Revision}
 	}
 	if env.TrustedBuild != configuredPolicy {
-		return "", time.Time{}, unavailable("environment trusted-build policy")
+		return "", time.Time{}, nil, unavailable("environment trusted-build policy")
 	}
 	components := application.GetComponents()
 	batches, disallowed, err := c.prepare(components)
 	if err != nil {
-		return "", time.Time{}, err
+		return "", time.Time{}, nil, err
 	}
 	if ctx.Err() != nil {
-		return "", time.Time{}, unavailable("attempt ended")
+		return "", time.Time{}, nil, unavailable("attempt ended")
 	}
 	if disallowed != "" {
-		return disallowed, time.Time{}, nil
+		return disallowed, time.Time{}, nil, nil
 	}
 	missing := make(map[string]bool)
 	var usableUntil time.Time
+	var evidence []ManifestEvidence
+	if includePlatforms {
+		evidence = make([]ManifestEvidence, 0, len(components))
+	}
 	for _, batch := range batches {
 		request := manifestRequest{
 			Version:           1,
@@ -90,28 +124,51 @@ func (c *Client) CheckWithEvidence(ctx context.Context, env store.Environment, a
 		measuredFrom := time.Now()
 		response, err := batch.owner.check(ctx, request)
 		if err != nil {
-			return "", time.Time{}, err
+			return "", time.Time{}, nil, err
 		}
-		validThrough, err := validateReply(request, response, profile, missing, measuredFrom, time.Now())
+		var record func(manifestItem, manifestResult)
+		if includePlatforms {
+			record = func(item manifestItem, result manifestResult) {
+				evidence = append(evidence, projectManifestEvidence(batch.host, item, result))
+			}
+		}
+		validThrough, err := validateReply(request, response, profile, missing, measuredFrom, time.Now(), record)
 		if err != nil {
-			return "", time.Time{}, err
+			return "", time.Time{}, nil, err
 		}
 		if !validThrough.IsZero() && (usableUntil.IsZero() || validThrough.Before(usableUntil)) {
 			usableUntil = validThrough
 		}
 	}
 	if ctx.Err() != nil || (!usableUntil.IsZero() && !time.Now().Before(usableUntil)) {
-		return "", time.Time{}, unavailable("attempt or manifest decision expired")
+		return "", time.Time{}, nil, unavailable("attempt or manifest decision expired")
 	}
 	for _, component := range components {
 		if missing[component.GetComponentId()] {
-			return component.GetComponentId(), time.Time{}, nil
+			return component.GetComponentId(), time.Time{}, nil, nil
 		}
 	}
-	return "", usableUntil, nil
+	return "", usableUntil, evidence, nil
+}
+
+func projectManifestEvidence(host string, item manifestItem, checked manifestResult) ManifestEvidence {
+	evidence := ManifestEvidence{
+		ComponentID:    item.ComponentID,
+		ImageReference: host + "/" + item.Repository + "@" + item.Digest,
+		MediaType:      *checked.MediaType,
+		Platforms:      make([]PlatformEvidence, len(checked.Platforms)),
+	}
+	for i, platform := range checked.Platforms {
+		evidence.Platforms[i] = PlatformEvidence{
+			OS: platform.OS, Architecture: platform.Architecture, Variant: *platform.Variant,
+			ManifestDigest: platform.ManifestDigest, ConfigDigest: platform.ConfigDigest,
+		}
+	}
+	return evidence
 }
 
 type manifestBatch struct {
+	host  string
 	owner registryOwner
 	items []manifestItem
 }
@@ -150,7 +207,7 @@ func (c *Client) prepare(components []*ioriv1.ComponentSpec) ([]manifestBatch, s
 		if !exists {
 			index = len(batches)
 			byRegistry[image.Registry] = index
-			batches = append(batches, manifestBatch{owner: owner})
+			batches = append(batches, manifestBatch{host: image.Registry, owner: owner})
 		}
 		batches[index].items = append(batches[index].items, manifestItem{
 			ItemID: strconv.Itoa(i + 1), ComponentID: id, Repository: image.Repository, Digest: image.Digest,

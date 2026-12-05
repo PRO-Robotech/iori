@@ -81,7 +81,7 @@ func TestManifestOwnerCorrelatesScopedResults(t *testing.T) {
 	}
 	missing := make(map[string]bool)
 	now := time.Now()
-	if _, err := validateReply(request, response, PlatformProfile{Platforms: []string{"linux/amd64"}}, missing, now, now); err != nil ||
+	if _, err := validateReply(request, response, PlatformProfile{Platforms: []string{"linux/amd64"}}, missing, now, now, nil); err != nil ||
 		len(missing) != 1 || !missing["beta"] {
 		t.Fatalf("scoped response lost exact correlation or missing result: %v, %v", missing, err)
 	}
@@ -170,7 +170,7 @@ func TestManifestOwnerVerifiesTrustedIndexAndPlatform(t *testing.T) {
 			if err != nil || len(reply.Results) != 1 || reply.Results[0].Result != scenario.wantResult {
 				t.Fatalf("unexpected manifest outcome: %v", err)
 			}
-			until, err := validateReply(request, reply, profile, make(map[string]bool), started, time.Now())
+			until, err := validateReply(request, reply, profile, make(map[string]bool), started, time.Now(), nil)
 			if err != nil || until.IsZero() != (scenario.wantResult == ociMismatch) {
 				t.Fatalf("unexpected trusted-build response validity: %v", err)
 			}

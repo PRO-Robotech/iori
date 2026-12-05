@@ -219,7 +219,7 @@ func (o *manifestOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Address: request.Address, RegistryID: request.RegistryID, PlatformProfileID: request.PlatformProfileID,
 		TrustedBuild: scope.profile.TrustedBuild, Results: results,
 	}
-	if _, err := validateReply(request, reply, scope.profile, make(map[string]bool), started, time.Now()); err != nil || ctx.Err() != nil {
+	if _, err := validateReply(request, reply, scope.profile, make(map[string]bool), started, time.Now(), nil); err != nil || ctx.Err() != nil {
 		http.Error(w, "manifest authority unavailable", http.StatusServiceUnavailable)
 		return
 	}
