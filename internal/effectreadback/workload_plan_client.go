@@ -131,9 +131,7 @@ func (c *WorkloadPlanClient) ReadWorkloadPlan(ctx context.Context, query Workloa
 	if err != nil {
 		return nil, errMalformedEvidence
 	}
-	started := time.Now()
 	raw, err := c.owner.Post(ctx, payload)
-	finished := time.Now()
 	if err != nil || ctx.Err() != nil {
 		return nil, errOwnerUnavailable
 	}
@@ -151,7 +149,7 @@ func (c *WorkloadPlanClient) ReadWorkloadPlan(ctx context.Context, query Workloa
 	}
 	switch result.Result {
 	case statusevidence.Confirmed:
-		return decodeWorkloadPlan(result.Value, query, c.target, started, finished)
+		return decodeWorkloadPlan(result.Value, query, c.target)
 	case statusevidence.MissingOrMismatch:
 		if result.Value == nil {
 			return nil, nil
@@ -164,9 +162,9 @@ func (c *WorkloadPlanClient) ReadWorkloadPlan(ctx context.Context, query Workloa
 	return nil, errMalformedEvidence
 }
 
-func decodeWorkloadPlan(value *wireValue, query WorkloadPlanQuery, target store.FenceTarget, started, finished time.Time) (*WorkloadPlan, error) {
+func decodeWorkloadPlan(value *wireValue, query WorkloadPlanQuery, target store.FenceTarget) (*WorkloadPlan, error) {
 	if value == nil || !wireIDPattern.MatchString(value.SnapshotID) || value.MeasuredAt.IsZero() ||
-		value.ReadAt.Before(value.MeasuredAt.Time) || value.ReadAt.Before(started) || value.ReadAt.After(finished) ||
+		value.ReadAt.Before(value.MeasuredAt.Time) ||
 		value.ValidFrom != nil || value.ValidThrough != nil {
 		return nil, errMalformedEvidence
 	}

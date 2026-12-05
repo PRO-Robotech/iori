@@ -36,7 +36,12 @@ func TestWorkloadPlanReadPinsScopeAndOwner(t *testing.T) {
 	}
 
 	query.ProfileID = ""
-	config = workloadPlanTestConfig(t, query, target, nil, nil)
+	config = workloadPlanTestConfig(t, query, target, func(reply *wireResponse, _ *workloadPlanData) {
+		// The owner clock need not line up exactly with the caller's clock.
+		value := reply.Results[0].Value
+		value.MeasuredAt.Time = value.MeasuredAt.Add(2 * time.Minute)
+		value.ReadAt.Time = value.ReadAt.Add(2 * time.Minute)
+	}, nil)
 	client, err = NewWorkloadPlanClient(config)
 	if err != nil {
 		t.Fatal(err)
@@ -72,11 +77,13 @@ func TestWorkloadPlanReadRejectsIncompleteOrForeignEvidence(t *testing.T) {
 		{"auth endpoint as data path", func(_ *wireResponse, data *workloadPlanData) { data.Render[0].VaultDataPath = "auth/staging/login" }, errMalformedEvidence},
 		{"file traversal", func(_ *wireResponse, data *workloadPlanData) { data.Render[0].FileName = "../other" }, errMalformedEvidence},
 		{"reserved marker", func(_ *wireResponse, data *workloadPlanData) { data.Render[0].Key = "_iori_operation_1" }, errMalformedEvidence},
-		{"older read", func(reply *wireResponse, _ *workloadPlanData) {
-			reply.Results[0].Value.ReadAt.Time = time.Now().Add(-time.Minute)
+		{"read before measurement", func(reply *wireResponse, _ *workloadPlanData) {
+			value := reply.Results[0].Value
+			value.ReadAt.Time = value.MeasuredAt.Add(-time.Second)
 		}, errMalformedEvidence},
-		{"future read", func(reply *wireResponse, _ *workloadPlanData) {
-			reply.Results[0].Value.ReadAt.Time = time.Now().Add(time.Minute)
+		{"observation interval", func(reply *wireResponse, _ *workloadPlanData) {
+			value := reply.Results[0].Value
+			value.ValidFrom, value.ValidThrough = &value.MeasuredAt, &value.MeasuredAt
 		}, errMalformedEvidence},
 		{"unavailable with profile", func(reply *wireResponse, _ *workloadPlanData) { reply.Results[0].Result = statusevidence.Unavailable }, errMalformedEvidence},
 		{"unavailable", func(reply *wireResponse, _ *workloadPlanData) {
