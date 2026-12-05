@@ -38,6 +38,7 @@ func TestApprovedLaunchMatchesOnlyRenderedConfiguration(t *testing.T) {
 		// The existing admission checker covers the injected container and volume
 		// shapes. This comparison additionally checks the expected footprint.
 		projected.Metadata.Annotations[vaultPrefix+"agent-inject-status"] = "injected"
+		projected.Spec.NodeSelector["runtime.iori.example/guarded"] = "true"
 		projected.Spec.Containers[0].ReadinessProbe["successThreshold"] = float64(1)
 		projected.Spec.Containers[0].VolumeMounts = append(projected.Spec.Containers[0].VolumeMounts, json.RawMessage("{}"))
 		projected.Spec.Volumes = append(projected.Spec.Volumes, projected.Spec.Volumes[:2]...)
@@ -65,6 +66,7 @@ func TestApprovedLaunchMatchesOnlyRenderedConfiguration(t *testing.T) {
 		}},
 		{"other probe", func(p *launchPod) { p.Spec.Containers[0].ReadinessProbe["successThreshold"] = float64(2) }},
 		{"other class", func(p *launchPod) { p.Spec.RuntimeClass = "unobserved" }},
+		{"other platform", func(p *launchPod) { p.Spec.NodeSelector["kubernetes.io/arch"] = "arm64" }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			pod := projectPersisted()

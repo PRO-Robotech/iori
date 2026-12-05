@@ -112,9 +112,16 @@ func (p launchPod) matches(observed launchPod) bool {
 	want, seen := p.Spec, observed.Spec
 	if want.ServiceAccount != seen.ServiceAccount || want.RuntimeClass != seen.RuntimeClass || seen.HostNetwork ||
 		seen.Automount == nil || *seen.Automount || seen.EnableLinks == nil || *seen.EnableLinks ||
-		!maps.Equal(want.NodeSelector, seen.NodeSelector) || !reflect.DeepEqual(want.Security, seen.Security) ||
+		!reflect.DeepEqual(want.Security, seen.Security) ||
 		len(want.Containers) != 1 || len(seen.Containers) != 1 || !want.Containers[0].matches(seen.Containers[0]) {
 		return false
+	}
+	// RuntimeClass admission can add scheduling constraints. The persisted
+	// selector must still contain each approved platform constraint.
+	for label, value := range want.NodeSelector {
+		if seen.NodeSelector[label] != value {
+			return false
+		}
 	}
 	for key, value := range p.Metadata.Annotations {
 		if got, exists := observed.Metadata.Annotations[key]; !exists || got != value {
