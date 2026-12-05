@@ -1279,6 +1279,29 @@ class ReleaseComponentsTest(unittest.TestCase):
         pod = self.assert_workload_services("workload-readback", WORKLOAD)
         self.assert_secret_material(pod, WORKLOAD)
 
+    def test_routed_workload_sampler_has_one_private_listener_and_projected_read_token(self):
+        result = self.render("routed-workload-sampler", "--name", "sampler-slot-b", "--secret", "sampler-material",
+                             "--service-account", "sampler", "--kubernetes-token-audience", "kube-api",
+                             "--peer", "controllers:app=iori-controller")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        policy, deployment, service = json.loads(result.stdout)["items"]
+        self.assertEqual([policy["kind"], deployment["kind"], service["kind"]], ["NetworkPolicy", "Deployment", "Service"])
+        self.assertEqual(service["spec"]["type"], "ClusterIP")
+        self.assertEqual(policy["spec"]["egress"], [])
+        source, = policy["spec"]["ingress"][0]["from"]
+        self.assertEqual(source["namespaceSelector"]["matchLabels"], {"kubernetes.io/metadata.name": "controllers"})
+        pod = deployment["spec"]["template"]["spec"]
+        self.assertEqual(pod["serviceAccountName"], "sampler")
+        self.assertFalse(pod["automountServiceAccountToken"])
+        container, = pod["containers"]
+        self.assertEqual(container["args"], ["--sampler-config", "/var/run/iori/workload-readback/sampler.json"])
+        self.assertTrue(container["image"].endswith(self.metadata["components"][WORKLOAD]["digest"]))
+        volume, = pod["volumes"]
+        self.assertEqual(volume["projected"]["sources"], [
+            {"secret": {"name": "sampler-material"}},
+            {"serviceAccountToken": {"audience": "kube-api", "expirationSeconds": 600, "path": "kubernetes-token"}},
+        ])
+
     def test_workload_plan_owner_renders_two_private_services_and_protected_material(self):
         pod = self.assert_workload_services("workload-plan-owner", WORKLOAD_PLAN_OWNER)
         self.assert_secret_material(pod, WORKLOAD_PLAN_OWNER)

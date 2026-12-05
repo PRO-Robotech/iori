@@ -544,7 +544,27 @@ kubectl -n "$IORI_OWNER_NAMESPACE" rollout status "deployment/$IORI_ROUTE_EFFECT
 
 Добавьте точечных владельцев Deployment в разрешённые `--peer` управляющего Service маршрута. Разрешите egress управляющего владельца к reader Service обоих владельцев Deployment. Профили проверяют клиентские удостоверения и точный слот на каждом маршруте HTTP. Обновите файлы доверия в защищённых томах обоих владельцев. Контроллер регистрирует слоты через `enable-rollout` после открытия ограждения, читает эпоху через `read-slot`, резервирует точную команду через `reserve-slot`, выполняет её существующим `execute` и подтверждает исход через `settle-slot`. [Контракт ограждения](../product/production/platform-adapters.md#ограждение-двух-слотов-https)
 
-Для сквозной приёмки нужен штатный наблюдатель, который сверяет UID Deployment и цепочку владения Pod перед публикацией `slotEpoch`. Дайте ему только точечные чтения закреплённого Deployment, его ReplicaSet, Pod, Namespace и ServiceAccount. Режим проверяет UID и версии этих объектов в общем интервале на одном авторитетном Kubernetes API. [Читатель происхождения Deployment](../../internal/kubeobserve/deployment_provenance.go)
+### Наблюдатель двухслотовой выкладки
+
+Установите по одному наблюдателю для каждого физического Deployment. Рендер `routed-workload-sampler` запускает образ `iori-workload-readback` из того же пакета с `--sampler-config`. В `sampler.json` укажите `version: 1`, `timeout` до `3s`, `installationId`, `workloadOwnerId`, `slotTargetId`, `routeTargetId`, `routeId` и `routeVersion`. Перенесите `slot` из конфигурации соответствующего писателя Deployment. Поле `evidenceTargetId` должно совпадать с `pool.workloadTargetId` владельца маршрута. Профиль на этой цели должен подтверждать тот же действующий план, который применён к выбранному Deployment.
+
+В `listener` укажите `listen` с адресом `:8443`, серверной парой и клиентским CA и `callerUri` контроллера. Для `routeOwner`, `planOwner`, `runtimeReader` и `publisher` задайте по отдельному `origin`, `peerUri` и клиентской паре `tls`. У каждого канала свой SPIFFE URI. URI клиентской пары `routeOwner` внесите в `observerPeerUri` соответствующего слота маршрута. Добавьте Pod наблюдателя в разрешённые `--peer` Service владельца маршрута. `planOwner` читает утверждённый план физического слота, `runtimeReader` — историю независимого владельца фактического исполнения. `publisher` пишет только в конечный журнал свидетельств, который читают Iori и владелец маршрута. Источник runtime использует отдельный журнал. Его снимок должен покрывать точку запроса и содержать факты OCI и версий привязок, полученные на исполняющем узле.
+
+Для `kubernetes.origin` и `kubernetes.caFile` закрепите API фактического кластера. Укажите `kubernetes.tokenFile` как `/var/run/iori/workload-readback/kubernetes-token`. Выдайте выделенному ServiceAccount точечный `get` на Namespace, ServiceAccount приложения и Deployment. В namespace приложения дайте `list` на ReplicaSet и Pod. Наблюдатель выбирает оба списка по закреплённому селектору. Политика записи площадки должна защищать этот селектор и ссылки владельцев от подмены.
+
+```bash
+python3 "$IORI_BUNDLE/share/iori/render-release-components.py" routed-workload-sampler \
+  --release "$IORI_BUNDLE" --namespace "$IORI_OWNER_NAMESPACE" \
+  --image-repository "$IORI_WORKLOAD_READBACK_REPOSITORY" \
+  --name "$IORI_SAMPLER_NAME" --secret "$IORI_SAMPLER_SECRET" \
+  --service-account "$IORI_SAMPLER_SA" --kubernetes-token-audience "$KUBERNETES_AUDIENCE" \
+  --peer "$IORI_CONTROLLER_NAMESPACE:app=iori-controller" > routed-workload-sampler.json
+kubectl apply -f routed-workload-sampler.json
+```
+
+Secret содержит `sampler.json` и указанные в нём TLS-файлы. Разрешите egress наблюдателя к Kubernetes API, четырём владельцам и DNS установки. Штатный рендер разрешает вход только от указанных контроллеров и закрывает исходящий трафик до подключения сетевых правил площадки.
+
+После `settle-slot` контроллер вызывает `POST /v1/rollout/slot:sample` по TLS 1.3 с mTLS. Запрос содержит `version: 1`, полный `scope`, `fence`, физический `targetId`, полный `protectedTargets` и число `replicas`. Используйте те же `scope` и `fence`, что в `read-slot`. Ответ возвращает точные `observedAt`, `instanceIds` и `snapshotId` подтверждённого снимка. Передайте `observedAt` и `instanceIds` в выборку `publish-pool` в течение пяти секунд от измерения. Для `ReportStatus` после переключения соберите новую общую точку наблюдения workload и действующего HTTPS. [Ограждение двух слотов](../product/production/platform-adapters.md#ограждение-двух-слотов-https) · [Клиент контроллера](../../internal/rolloutbridge/sample.go)
 
 ### Владелец снимков действующего маршрута D6
 

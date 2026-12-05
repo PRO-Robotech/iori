@@ -98,8 +98,8 @@ func routedDeploymentFixture() []routedDeploymentResponse {
 		"spec":{"replicas":2,"selector":{"matchLabels":{"iori.example/component":"worker"}},"template":%s},
 		"status":{"observedGeneration":4,"replicas":2,"updatedReplicas":2,"readyReplicas":2,"availableReplicas":2}}`,
 		WorkloadCommandAnnotation, routedCommand, routedTemplate("", "plan-a"))
-	current := routedReplicaSet("current", "plan-a", 2)
-	former := routedReplicaSet("former", "plan-old", 0)
+	current := routedReplicaSetFixture("current", "plan-a", 2)
+	former := routedReplicaSetFixture("former", "plan-old", 0)
 	a := routedPod("pod-a")
 	b := routedPod("pod-b")
 	terminal := `{"metadata":{"name":"pod-old","namespace":"account-a","uid":"old-pod-uid","resourceVersion":"old-pod-version",
@@ -130,7 +130,7 @@ func routedTemplate(hash, annotation string) string {
 		"spec":{"serviceAccountName":"app-a","containers":[%s]}}`, labels, routedAnnotation, annotation, routedMain)
 }
 
-func routedReplicaSet(name, annotation string, replicas int) string {
+func routedReplicaSetFixture(name, annotation string, replicas int) string {
 	hash := name + "-hash"
 	return fmt.Sprintf(`{"metadata":{"name":%q,"namespace":"account-a","uid":%q,"resourceVersion":%q,"generation":2,
 		"labels":{"iori.example/component":"worker","pod-template-hash":%q},

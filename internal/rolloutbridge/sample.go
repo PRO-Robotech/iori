@@ -52,10 +52,11 @@ func (r sampleRequest) valid() bool {
 }
 
 func (r sampleRequest) matches(reply sampleResponse) bool {
+	now := time.Now()
 	if reply.Version != wireVersion || reply.Scope != r.Scope || reply.Fence != r.Fence || reply.TargetID != r.TargetID ||
 		!jwsv1.ValidID(reply.SnapshotID) || len(reply.InstanceIDs) != int(r.Replicas) ||
-		reply.ObservedAt.IsZero() || reply.ObservedAt.Nanosecond()%int(time.Millisecond) != 0 ||
-		!time.Now().Before(reply.ObservedAt.Add(routeledger.PoolObservationLifetime)) {
+		reply.ObservedAt.IsZero() || reply.ObservedAt.Nanosecond()%int(time.Millisecond) != 0 || reply.ObservedAt.After(now) ||
+		!now.Before(reply.ObservedAt.Add(routeledger.PoolObservationLifetime)) {
 		return false
 	}
 	for i, id := range reply.InstanceIDs {
