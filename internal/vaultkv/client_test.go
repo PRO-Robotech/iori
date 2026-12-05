@@ -403,6 +403,18 @@ func TestVaultRejectsIncompatibleEndpointAuthMode(t *testing.T) {
 	}
 }
 
+func TestDirectVaultRequiresExplicitTrust(t *testing.T) {
+	endpoint := Endpoint{Origin: "https://vault.example", KVMount: "kv", AuthMode: AuthKanameJWT}
+	issuer := issuerFunc(func(_ context.Context, request GrantRequest) (Grant, error) {
+		return grantFor(request), nil
+	})
+	for _, roots := range []*x509.CertPool{nil, x509.NewCertPool()} {
+		if client, err := New(Config{Endpoint: endpoint, RootCAs: roots, Timeout: time.Second}, issuer); err == nil || client != nil {
+			t.Fatal("direct access accepted missing explicit HTTPS trust")
+		}
+	}
+}
+
 func TestVaultRejectsInvalidGrantsBeforeNetwork(t *testing.T) {
 	for _, tt := range []struct {
 		name   string

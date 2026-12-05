@@ -85,6 +85,12 @@ func New(cfg Config, issuer GrantIssuer) (*Client, error) {
 		return nil, errors.New("Vault requires a request grant issuer and positive timeout")
 	}
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	if cfg.AuthMode == AuthKanameJWT {
+		if cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) {
+			return nil, errors.New("direct Vault access requires explicit HTTPS trust")
+		}
+		tlsConfig.MinVersion = tls.VersionTLS13
+	}
 	if cfg.RootCAs != nil {
 		tlsConfig.RootCAs = cfg.RootCAs.Clone()
 	}

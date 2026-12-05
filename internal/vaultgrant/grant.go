@@ -181,10 +181,11 @@ func (v *GrantVerifier) decodeClaims(payload []byte, scope Scope) (grantClaims, 
 		if !jwsv1.DecodeCanonical(payload, &claims) || claims.SchemaVersion != 2 || !claims.authorizes(scope) {
 			return grantClaims{}, false
 		}
+		claims.grantClaims.Audience = claims.Audience[0]
 		return claims.grantClaims, true
 	}
 	var claims grantClaims
-	if !jwsv1.DecodeCanonical(payload, &claims) || claims.SchemaVersion != 1 {
+	if !jwsv1.DecodeCanonical(payload, &claims) || claims.SchemaVersion != 1 || !jwsv1.ValidJTI(claims.JTI) {
 		return grantClaims{}, false
 	}
 	return claims, true
@@ -225,7 +226,7 @@ func (binding grantBinding) matches(scope Scope) bool {
 }
 
 func (claims grantClaims) within(expected GrantExpectation, expiresAt, now time.Time) bool {
-	if !jwsv1.ValidJTI(claims.AttemptID) || !jwsv1.ValidJTI(claims.JTI) ||
+	if !jwsv1.ValidJTI(claims.AttemptID) ||
 		!jwsv1.ValidJTI(expected.MetadataJTI) || !jwsv1.ValidJTI(expected.RoleJTI) ||
 		claims.JTI == claims.AttemptID || claims.JTI == expected.MetadataJTI || claims.JTI == expected.RoleJTI ||
 		expected.MetadataJTI == expected.RoleJTI || expected.MetadataJTI == claims.AttemptID || expected.RoleJTI == claims.AttemptID {

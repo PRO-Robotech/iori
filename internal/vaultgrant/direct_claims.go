@@ -8,11 +8,14 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/PRO-Robotech/corelib/ids"
+
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
 
 type directGrantClaims struct {
 	grantClaims
+	Audience             []string     `json:"aud"`
 	AuthorizationDetails []pathAccess `json:"authorization_details"`
 }
 
@@ -25,7 +28,8 @@ type pathAccess struct {
 }
 
 func (claims directGrantClaims) authorizes(scope Scope) bool {
-	if len(claims.AuthorizationDetails) != 1 {
+	if len(claims.Audience) != 1 || claims.Audience[0] != scope.VaultAudience ||
+		!ids.IsValid(claims.JTI, "tok") || len(claims.AuthorizationDetails) != 1 {
 		return false
 	}
 	want, ok := directPathAccess(scope)

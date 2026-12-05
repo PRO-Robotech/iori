@@ -7,6 +7,8 @@ import (
 	"maps"
 	"testing"
 
+	"github.com/PRO-Robotech/corelib/ids"
+
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
 
@@ -48,6 +50,8 @@ func TestDirectGrantVerifierRequiresExactSignedRAR(t *testing.T) {
 			}
 			claims := maps.Clone(fixture.claims)
 			claims["sv"], claims["vault_op"], claims["vault_purpose"], claims["acl_digest"] = 2, scenario.operation, scenario.purpose, expected.ACLDigest
+			claims["jti"] = ids.NewID("tok")
+			claims["aud"] = []string{expected.VaultAudience}
 			if scenario.purpose == vaultkv.PurposeWrite || scenario.purpose == vaultkv.PurposeRecover {
 				expected.IntentID, expected.OperationID, expected.MarkerDigest = "intent", "operation", "marker-digest"
 				claims["intent_id"], claims["operation_id"], claims["marker_digest"] = expected.IntentID, expected.OperationID, expected.MarkerDigest
@@ -69,11 +73,20 @@ func TestDirectGrantVerifierRequiresExactSignedRAR(t *testing.T) {
 			}
 			weakened := maps.Clone(claims)
 			delete(weakened, "authorization_details")
+			legacyAudience := maps.Clone(claims)
+			legacyAudience["aud"] = expected.VaultAudience
+			otherAudience := maps.Clone(claims)
+			otherAudience["aud"] = []string{expected.VaultAudience, "another-profile"}
+			legacyJTI := maps.Clone(claims)
+			legacyJTI["jti"] = testGrantJTI
 			for _, test := range []struct {
 				name           string
 				header, claims map[string]any
 			}{
 				{"missing RAR", directHeader, weakened},
+				{"string audience", directHeader, legacyAudience},
+				{"multiple audiences", directHeader, otherAudience},
+				{"login token ID", directHeader, legacyJTI},
 				{"login type", fixture.header, claims},
 				{"legacy token", fixture.header, fixture.claims},
 			} {
