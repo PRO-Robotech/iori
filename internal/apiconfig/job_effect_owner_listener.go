@@ -1,0 +1,61 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"crypto/tls"
+	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+)
+
+const (
+	jobAdmissionPath    = "/v1/admission"
+	jobAdmissionTimeout = 5 * time.Second
+)
+
+type jobOwnerListener struct {
+	ControllerListener
+	PeerURI string `json:"peerUri"`
+}
+
+func (cfg jobOwnerListener) open(name string, timeout time.Duration) (*http.Server, error) {
+	if !ownerhttp.ValidPeerURI(cfg.PeerURI) {
+		return nil, fmt.Errorf("%s requires an exact SPIFFE peer URI", name)
+	}
+	server, err := ownerListener(cfg.ControllerListener, name, timeout)
+	if err != nil {
+		return nil, err
+	}
+	server.TLSConfig.VerifyConnection = func(state tls.ConnectionState) error {
+		if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 ||
+			!ownerhttp.MatchesPeerURI(state.PeerCertificates[0], cfg.PeerURI) {
+			return fmt.Errorf("%s peer certificate does not match its installed SPIFFE URI", name)
+		}
+		return nil
+	}
+	server.ReadHeaderTimeout = min(timeout, 2*time.Second)
+	server.ReadTimeout = min(timeout, 5*time.Second)
+	server.WriteTimeout = server.ReadTimeout + timeout
+	server.IdleTimeout = 15 * time.Second
+	return server, nil
+}
+
+func jobWebhook(peerURI string, admission http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if r.URL.EscapedPath() != jobAdmissionPath || r.URL.Opaque != "" || r.URL.ForceQuery || r.URL.RawQuery != "" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.TLS == nil || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) ||
+			!ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], peerURI) {
+			http.Error(w, "kube-apiserver peer required", http.StatusForbidden)
+			return
+		}
+		admission.ServeHTTP(w, r)
+	})
+}
