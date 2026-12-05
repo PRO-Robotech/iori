@@ -14,8 +14,10 @@ import sys
 
 DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 DNS_SUBDOMAIN = rf"{DNS_LABEL}(?:\.{DNS_LABEL})*"
+LABEL_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?"
 REPOSITORY_PATH = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
 PLATFORM = {"os": "linux", "architecture": "amd64"}
+API = "iori-api"
 LAUNCH_ADMISSION = "iori-launch-admission"
 WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
 WORKLOAD_EFFECT_OWNER = "iori-workload-effect-owner"
@@ -26,6 +28,7 @@ V5_IMAGES = {
 V9_IMAGES = V5_IMAGES | {LAUNCH_ADMISSION}
 V10_IMAGES = V9_IMAGES | {WORKLOAD_PLAN_OWNER}
 V11_IMAGES = V10_IMAGES | {WORKLOAD_EFFECT_OWNER}
+V12_IMAGES = V11_IMAGES | {JOB_EFFECT_OWNER}
 RENDERABLE_IMAGES = {
     1: {"iori-portal", "iori-migrate"},
     2: {"iori-portal", "iori-migrate", "iori-registry-owner"},
@@ -38,15 +41,18 @@ RENDERABLE_IMAGES = {
     9: V9_IMAGES,
     10: V10_IMAGES,
     11: V11_IMAGES,
-    12: V11_IMAGES | {JOB_EFFECT_OWNER},
+    12: V12_IMAGES,
+    13: V12_IMAGES | {API},
 }
 V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
 NATIVE_COMPONENTS = {
     6: {"iori", "iori-admin"}, 7: V7_NATIVE_COMPONENTS, 8: V7_NATIVE_COMPONENTS, 9: V7_NATIVE_COMPONENTS,
-    10: V7_NATIVE_COMPONENTS, 11: V7_NATIVE_COMPONENTS, 12: V7_NATIVE_COMPONENTS,
+    10: V7_NATIVE_COMPONENTS, 11: V7_NATIVE_COMPONENTS, 12: V7_NATIVE_COMPONENTS, 13: V7_NATIVE_COMPONENTS,
 }
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"
+API_MOUNT = "/var/run/iori/api"
+API_SERVICE_PORTS = (("public", 8443, 443), ("private", 9443, 9443))
 MIGRATION_MOUNT = "/var/run/iori/migrate"
 REGISTRY_OWNER_MOUNT = "/var/run/iori/registry-owner"
 WAL_OWNER_MOUNT = "/var/run/iori/wal-owner"
@@ -87,6 +93,23 @@ def replica_count(value):
     if not 1 <= count <= 2**31 - 1:
         raise argparse.ArgumentTypeError("expected a positive Kubernetes replica count")
     return count
+
+
+def api_peer(value):
+    namespace, colon, selector = value.partition(":")
+    key, equals, label_value = selector.partition("=")
+    if not colon or not equals:
+        raise argparse.ArgumentTypeError("expected NAMESPACE:LABEL=VALUE")
+    namespace_name(namespace)
+    prefix, slash, name = key.rpartition("/")
+    if slash:
+        checked_name(prefix, DNS_SUBDOMAIN, 253, "a DNS subdomain for the label prefix")
+    checked_name(name, LABEL_NAME, 63, "a Kubernetes label name")
+    checked_name(label_value, LABEL_NAME, 63, "a nonempty Kubernetes label value")
+    return {
+        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": namespace}},
+        "podSelector": {"matchLabels": {key: label_value}},
+    }
 
 
 def image_repository(value):
@@ -233,6 +256,53 @@ def workload_service(args, revision, digest):
     return https_service(args, revision, digest, ports=(("reader", 8443, 8443), ("publisher", 9443, 9443)))
 
 
+def api_service(args, revision, digest):
+    resources = https_service(args, revision, digest, ports=API_SERVICE_PORTS,
+                              replicas=args.replicas, rolling_update=True)
+    deployment = resources["items"][0]
+    pod = deployment["spec"]["template"]["spec"]
+    pod.update({
+        "enableServiceLinks": False,
+        "terminationGracePeriodSeconds": 30,
+        "volumes": [{"name": "material", "projected": {
+            "defaultMode": 0o440, "sources": [{"secret": {"name": args.secret}}],
+        }}],
+    })
+    container = pod["containers"][0]
+    container["args"].append("--kubernetes")
+    container["resources"] = {
+        "requests": {"cpu": "100m", "memory": "128Mi"},
+        "limits": {"cpu": "1", "memory": "512Mi"},
+    }
+    container["ports"].append({"name": "ops", "containerPort": 8081, "protocol": "TCP"})
+    if args.with_maintenance:
+        container["ports"].append({"name": "maintenance", "containerPort": 10443, "protocol": "TCP"})
+    for name, path, period, failures in (
+        ("startupProbe", "/livez", 5, 24),
+        ("livenessProbe", "/livez", 10, 3),
+        ("readinessProbe", "/readyz", 5, 2),
+    ):
+        container[name] = {
+            "httpGet": {"port": "ops", "path": path, "scheme": "HTTP"},
+            "periodSeconds": period, "timeoutSeconds": 2, "failureThreshold": failures,
+        }
+
+    peers_by_lane = {"public": args.public_peer, "private": args.private_peer}
+    # При первой установке политика должна появиться до Deployment.
+    resources["items"].insert(0, {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": deployment["metadata"],
+        "spec": {
+            "podSelector": deployment["spec"]["selector"],
+            "policyTypes": ["Ingress"],
+            "ingress": [{"ports": [{"port": port, "protocol": "TCP"}], "from": peers_by_lane[lane]}
+                        for lane, port, _ in API_SERVICE_PORTS if peers_by_lane[lane]],
+        },
+    })
+    return resources
+
+
 def effect_owner_services(args, revision, digest, ports):
     resources = https_service(args, revision, digest, ports=ports)
     pod = resources["items"][0]["spec"]["template"]["spec"]
@@ -318,6 +388,16 @@ def migrate(args, revision, digest):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="operation", required=True)
+    api_parser = subparsers.add_parser("api", help="render the API Deployment, isolated ClusterIP Services and ingress policy")
+    api_parser.add_argument("--name", type=lambda value: service_name(value, 63 - len("-private")), default=API,
+                            help="public Service and Deployment name, up to 55 characters")
+    api_parser.add_argument("--replicas", type=replica_count, default=2, help="number of replicas (default: 2)")
+    for lane in ("public", "private"):
+        api_parser.add_argument(f"--{lane}-peer", type=api_peer, action="append", default=[],
+                                metavar="NAMESPACE:LABEL=VALUE", help=f"allow a pod selector to reach the {lane} listener")
+    api_parser.add_argument("--with-maintenance", action="store_true",
+                            help="declare the configured loopback maintenance port for pod port-forwarding")
+    api_parser.set_defaults(service_type="ClusterIP", mount=API_MOUNT, config_file="config.json")
     portal_parser = subparsers.add_parser("portal", help="render the portal Deployment and Service")
     portal_parser.add_argument("--name", type=service_name, default="iori-portal")
     portal_parser.add_argument("--service-type", choices=("ClusterIP", "LoadBalancer"), default="ClusterIP")
@@ -373,6 +453,7 @@ def main():
     migrate_parser = subparsers.add_parser("migrate", help="render the database migration Job")
     migrate_parser.add_argument("--attempt", type=attempt_name, help="name a separate Job for this migration attempt")
     for subparser, component, render in (
+        (api_parser, API, api_service),
         (portal_parser, "iori-portal", https_service),
         (registry_parser, "iori-registry-owner", https_service),
         (wal_parser, "iori-wal-owner", wal_owner),
@@ -387,7 +468,11 @@ def main():
         subparser.add_argument("--release", type=Path, required=True)
         subparser.add_argument("--namespace", type=namespace_name, required=True)
         subparser.add_argument("--image-repository", type=image_repository, required=True, metavar="REGISTRY/PATH")
-        subparser.add_argument("--secret", type=secret_name, default=f"{component}-material")
+        if subparser is api_parser:
+            subparser.add_argument("--secret", type=secret_name, required=True,
+                                   help="operator-created versioned Secret containing config.json and referenced files")
+        else:
+            subparser.add_argument("--secret", type=secret_name, default=f"{component}-material")
         subparser.add_argument("--pull-secret", type=secret_name, help="Secret for private registry image pulls")
         subparser.set_defaults(component=component, render=render)
     args = parser.parse_args()

@@ -148,6 +148,47 @@ func TestLoadTLSAndVersionedMaterial(t *testing.T) {
 	}
 }
 
+func TestKubernetesAPIProfile(t *testing.T) {
+	for _, probe := range []struct {
+		name string
+		edit func(*Config)
+		want string
+	}{
+		{name: "published ports"},
+		{name: "separate loopback maintenance", edit: func(c *Config) {
+			c.Maintenance = &MaintenanceConfig{Listen: ControllerListener{Address: "127.0.0.1:10443"}}
+		}},
+		{name: "swapped public and private", edit: func(c *Config) {
+			c.Public.Address, c.Private.Address = c.Private.Address, c.Public.Address
+		}, want: "public must listen"},
+		{name: "loopback-only probes", edit: func(c *Config) {
+			c.Ops.Address = "127.0.0.1:8081"
+		}, want: "ops must listen"},
+		{name: "network maintenance port", edit: func(c *Config) {
+			c.Maintenance = &MaintenanceConfig{Listen: ControllerListener{Address: "0.0.0.0:10443"}}
+		}, want: "maintenance must listen on 127.0.0.1:10443"},
+		{name: "shutdown exceeds Pod budget", edit: func(c *Config) {
+			c.ShutdownTimeout = Duration(26 * time.Second)
+		}, want: "shutdownTimeout must be at most 25s"},
+	} {
+		t.Run(probe.name, func(t *testing.T) {
+			cfg := Config{
+				Public:          HTTPSListener{Address: "0.0.0.0:8443"},
+				Private:         ControllerListener{Address: "[::]:9443"},
+				Ops:             OpsListener{Address: ":8081"},
+				ShutdownTimeout: Duration(25 * time.Second),
+			}
+			if probe.edit != nil {
+				probe.edit(&cfg)
+			}
+			err := cfg.validateKubernetesProfile()
+			if probe.want == "" && err != nil || probe.want != "" && (err == nil || !strings.Contains(err.Error(), probe.want)) {
+				t.Fatalf("Kubernetes profile returned %v, want %q", err, probe.want)
+			}
+		})
+	}
+}
+
 func writeTLSFiles(t *testing.T, directory string) (string, string) {
 	t.Helper()
 	public, private, err := ed25519.GenerateKey(rand.Reader)

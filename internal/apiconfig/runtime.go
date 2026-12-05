@@ -22,6 +22,7 @@ type RuntimeConfig struct {
 	KanameIssuer           string             `json:"kanameIssuer"`
 	PublicKaname           KanameAdmission    `json:"publicKaname"`
 	PrivateKaname          KanameAdmission    `json:"privateKaname"`
+	KanameAuthorities      *KanameAuthorities `json:"kanameAuthorities,omitempty"`
 	Registration           RegistrationConfig `json:"registration"`
 	AssignmentProof        AssignmentProof    `json:"assignmentProof"`
 }

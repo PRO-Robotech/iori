@@ -24,12 +24,14 @@ LAUNCH_ADMISSION = "iori-launch-admission"
 WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
 WORKLOAD_EFFECT_OWNER = "iori-workload-effect-owner"
 JOB_EFFECT_OWNER = "iori-job-effect-owner"
+API_COMPONENT = "iori-api"
 V5_IMAGES = (
     "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
 )
 V9_IMAGES = (*V5_IMAGES, LAUNCH_INIT, LAUNCH_ADMISSION)
 V10_IMAGES = (*V9_IMAGES, WORKLOAD_PLAN_OWNER)
 V11_IMAGES = (*V10_IMAGES, WORKLOAD_EFFECT_OWNER)
+V12_IMAGES = (*V11_IMAGES, JOB_EFFECT_OWNER)
 IMAGES = {
     1: ("iori-portal", "iori-migrate"),
     2: ("iori-portal", "iori-migrate", "iori-registry-owner"),
@@ -42,12 +44,13 @@ IMAGES = {
     9: V9_IMAGES,
     10: V10_IMAGES,
     11: V11_IMAGES,
-    12: (*V11_IMAGES, JOB_EFFECT_OWNER),
+    12: V12_IMAGES,
+    13: (*V12_IMAGES, API_COMPONENT),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 NATIVE_COMPONENTS = {
     6: ("iori", "iori-admin"), 7: V7_NATIVE_COMPONENTS, 8: V7_NATIVE_COMPONENTS, 9: V7_NATIVE_COMPONENTS,
-    10: V7_NATIVE_COMPONENTS, 11: V7_NATIVE_COMPONENTS, 12: V7_NATIVE_COMPONENTS,
+    10: V7_NATIVE_COMPONENTS, 11: V7_NATIVE_COMPONENTS, 12: V7_NATIVE_COMPONENTS, 13: V7_NATIVE_COMPONENTS,
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -106,7 +109,9 @@ def verify_checksums(root):
 
 
 def verify_image(root, name, component, revision, checksums):
-    strict_image = name in (LAUNCH_INIT, LAUNCH_ADMISSION, WORKLOAD_PLAN_OWNER, WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER)
+    strict_image = name in (
+        LAUNCH_INIT, LAUNCH_ADMISSION, WORKLOAD_PLAN_OWNER, WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER, API_COMPONENT,
+    )
     if strict_image:
         require(isinstance(component, dict) and set(component) == {"path", "digest", "buildInfo"} and
                 isinstance(component["buildInfo"], dict) and set(component["buildInfo"]) == {"path", "sha256"},
@@ -147,7 +152,11 @@ def verify_image(root, name, component, revision, checksums):
     require(runtime["User"] == "65532:65532" and runtime["Entrypoint"] == entrypoint and
             runtime["Labels"]["org.opencontainers.image.revision"] == revision, f"invalid OCI runtime: {name}")
     if strict_image:
-        require(set(runtime) == {"User", "Entrypoint", "Labels"} and
+        runtime_fields = {"User", "Entrypoint", "Labels"}
+        if name == API_COMPONENT:
+            runtime_fields.add("Cmd")
+            require(runtime.get("Cmd") == ["--help"], f"invalid OCI default command: {name}")
+        require(set(runtime) == runtime_fields and
                 runtime["Labels"]["org.opencontainers.image.title"] == name, f"invalid OCI runtime: {name}")
 
     layer = blob(manifest["layers"][0], IMAGE_LAYER)

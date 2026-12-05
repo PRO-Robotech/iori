@@ -5,6 +5,7 @@ package apiconfig
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/PRO-Robotech/iori/internal/access"
@@ -39,10 +40,49 @@ func OpenRuntime(ctx context.Context, path string, owners InstalledAuthorities) 
 	if err != nil {
 		return nil, nil, err
 	}
+	return config.openRuntime(ctx, owners)
+}
+
+// OpenInstalledRuntime uses only the configured installation authorities.
+func OpenInstalledRuntime(ctx context.Context, path string, kubernetes bool) (*apiruntime.Runtime, func() error, error) {
+	config, err := Load(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if config.Runtime.KanameAuthorities == nil {
+		return nil, nil, errors.New("runtime.kanameAuthorities is required for the installed API")
+	}
+	if kubernetes {
+		if err := config.validateKubernetesProfile(); err != nil {
+			return nil, nil, err
+		}
+	}
+	return config.openRuntime(ctx, InstalledAuthorities{})
+}
+
+func (config Config) openRuntime(ctx context.Context, owners InstalledAuthorities) (_ *apiruntime.Runtime, _ func() error, err error) {
 	loaded, err := config.LoadRuntime()
 	if err != nil {
 		return nil, nil, err
 	}
+	var closeKaname func() error
+	if profile := config.Runtime.KanameAuthorities; profile != nil {
+		if owners != (InstalledAuthorities{}) {
+			return nil, nil, errors.New("configure Kaname authorities from exactly one source")
+		}
+		clients, err := profile.open(config.Platform.Vault.Caller, loaded.PublicKaname, loaded.PrivateKaname)
+		if err != nil {
+			return nil, nil, fmt.Errorf("configure Kaname authorities: %w", err)
+		}
+		owners.KanameRegistration = clients
+		owners.Vault.Exchange = clients
+		closeKaname = clients.Close
+	}
+	defer func() {
+		if err != nil && closeKaname != nil {
+			err = errors.Join(err, closeKaname())
+		}
+	}()
 	wal, err := config.LoadWAL()
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure WAL authority: %w", err)
@@ -81,6 +121,10 @@ func OpenRuntime(ctx context.Context, path string, owners InstalledAuthorities) 
 	}
 	return runtime, func() error {
 		defer manifests.Close()
-		return runtime.Close()
+		err := runtime.Close()
+		if closeKaname != nil {
+			err = errors.Join(err, closeKaname())
+		}
+		return err
 	}, nil
 }

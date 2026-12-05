@@ -1,0 +1,52 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/PRO-Robotech/iori/internal/apiconfig"
+)
+
+const usage = "Usage: iori-api --config ABSOLUTE_PATH [--kubernetes]"
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("iori-api", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	path := flags.String("config", "", "path to the protected installation configuration")
+	kubernetes := flags.Bool("kubernetes", false, "enforce the installed Kubernetes listener profile")
+	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintln(stdout, usage)
+		return 0
+	} else if err != nil || *path == "" || flags.NArg() != 0 {
+		fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := serve(ctx, *path, *kubernetes); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func serve(ctx context.Context, path string, kubernetes bool) error {
+	runtime, closeRuntime, err := apiconfig.OpenInstalledRuntime(ctx, path, kubernetes)
+	if err != nil {
+		return err
+	}
+	return errors.Join(runtime.Run(ctx), closeRuntime())
+}
