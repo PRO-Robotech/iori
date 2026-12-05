@@ -183,6 +183,8 @@ func TestSandboxStreamRejectsUnexpectedPayload(t *testing.T) {
 		{"text data", websocket.TextMessage, []byte{0, 1}},
 		{"no channel", websocket.BinaryMessage, []byte{}},
 		{"oversized data", websocket.BinaryMessage, make([]byte, sandboxStreamFrameLimit+1)},
+		{"normal close without full response", websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")},
+		{"runtime shutdown without full response", websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, "")},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			upgrader := websocket.Upgrader{Subprotocols: []string{sandboxStreamProtocol}}

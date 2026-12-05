@@ -11,7 +11,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"regexp"
@@ -196,9 +195,8 @@ func (s *sandboxStream) Read(p []byte) (int, error) {
 	if len(s.pending) == 0 {
 		kind, msg, err := s.ws.ReadMessage()
 		switch {
-		case websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway):
-			s.readErr = io.EOF
 		case err != nil:
+			// A CRI channel close cannot establish a complete upstream HTTP body.
 			s.readErr = sandboxStreamError(err)
 		case kind != websocket.BinaryMessage || len(msg) < 2 || msg[0] != 0:
 			s.readErr = ErrSandboxStream
