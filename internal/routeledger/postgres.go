@@ -64,6 +64,9 @@ func Open(ctx context.Context, cfg *pgxpool.Config, wal store.WALAuthority) (*St
 func (s *Store) Close() { s.pool.Close() }
 
 func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
+	// Hash the trigger bodies as stored in pg_proc by the route SQL contract.
+	const durableGuard = "2fa0f21b18e5b2d7a1b85ba7cb94d346a9f957dee189fef7c4d7b2c6727f8109"
+	const completionGuard = "15880ad0e6cdec4c28a1fba67713f49850e51c9e27c25c4fc477ec32fb7a6be6"
 	const sql = `SELECT current_user = session_user AND login.rolcanlogin AND NOT runtime.rolcanlogin
 		AND pg_catalog.pg_has_role(session_user, runtime.oid, 'USAGE')
 		AND NOT EXISTS (
@@ -95,15 +98,19 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 				AND pg_catalog.has_table_privilege(session_user, relation.oid, 'SELECT')
 				AND pg_catalog.has_table_privilege(session_user, relation.oid, 'INSERT')
 				AND EXISTS (
-					SELECT FROM pg_catalog.pg_trigger AS guard
+					SELECT FROM pg_catalog.pg_trigger AS guard JOIN pg_catalog.pg_proc AS code ON code.oid = guard.tgfoid
 					WHERE guard.tgrelid = relation.oid AND guard.tgname = 'require_durable_write' AND guard.tgenabled = 'A'
 					AND guard.tgfoid = 'iori_route.require_durable_write()'::regprocedure
 					AND guard.tgtype = CASE WHEN relation.relname = 'commands' THEN 7 ELSE 23 END
+					AND guard.tgqual IS NULL AND NOT code.prosecdef AND NOT pg_catalog.pg_has_role(session_user, code.proowner, 'MEMBER')
+					AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(code.prosrc, 'UTF8')), 'hex') = $1
 				)
 				AND (relation.relname <> 'requests' OR EXISTS (
-					SELECT FROM pg_catalog.pg_trigger AS guard
+					SELECT FROM pg_catalog.pg_trigger AS guard JOIN pg_catalog.pg_proc AS code ON code.oid = guard.tgfoid
 					WHERE guard.tgrelid = relation.oid AND guard.tgname = 'guard_request_completion' AND guard.tgenabled = 'A'
 					AND guard.tgfoid = 'iori_route.guard_request_completion()'::regprocedure AND guard.tgtype = 23
+					AND guard.tgqual IS NULL AND NOT code.prosecdef AND NOT pg_catalog.pg_has_role(session_user, code.proowner, 'MEMBER')
+					AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(code.prosrc, 'UTF8')), 'hex') = $2
 				))
 				AND EXISTS (
 					SELECT FROM pg_catalog.pg_constraint AS pk
@@ -141,7 +148,7 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 	WHERE login.rolname = session_user AND runtime.rolname = 'iori_route_runtime'
 		AND database.datname = pg_catalog.current_database() AND schema.nspname = 'iori_route'`
 	var allowed bool
-	if err := conn.QueryRow(ctx, sql).Scan(&allowed); err != nil || !allowed {
+	if err := conn.QueryRow(ctx, sql, durableGuard, completionGuard).Scan(&allowed); err != nil || !allowed {
 		return ErrUnavailable
 	}
 	return nil

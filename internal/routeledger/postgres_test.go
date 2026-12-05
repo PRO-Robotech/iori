@@ -28,6 +28,33 @@ func TestRouteLedgerPostgres(t *testing.T) {
 	oldBackend := Backend{ClusterID: "cluster-a", NamespaceUID: "namespace-a", PodUID: "pod-a"}
 	newBackend := Backend{ClusterID: "cluster-a", NamespaceUID: "namespace-a", PodUID: "pod-b"}
 
+	t.Run("bootstrap r0 fences one route per target without serving", func(t *testing.T) {
+		ctx := t.Context()
+		scope := routeLedgerTestScope("bootstrap")
+		bootstrap := initial
+		bootstrap.Revision = 0
+		activateRouteLedgerForTest(t, first, scope, bootstrap)
+		start := routeLedgerSnapshotForTest(t, second, scope)
+		checkRouteLedgerDestinations(t, start)
+		if _, err := first.SwitchPool(ctx, scope, bootstrap, start.EdgeVersion, "early", []Backend{oldBackend}); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("bootstrap accepted a pool: %v", err)
+		}
+		if _, err := second.Admit(ctx, scope, "early"); !errors.Is(err, ErrNoBackend) {
+			t.Fatalf("bootstrap dispatched a request: %v", err)
+		}
+		if _, err := first.LookupClaim(ctx, scope, "early"); !errors.Is(err, ErrRequestMissing) {
+			t.Fatalf("bootstrap dispatch lookup: %v", err)
+		}
+		alias := scope
+		alias.RouteVersion = "v2"
+		if _, err := second.CloseFence(ctx, alias, initial); !errors.Is(err, ErrConflict) {
+			t.Fatalf("one target accepted another independent route fence: %v", err)
+		}
+		activateRouteLedgerForTest(t, first, scope, initial)
+		routeLedgerSwitchForTest(t, second, scope, initial, "first-declaration", []Backend{oldBackend})
+		checkRouteLedgerDestinations(t, routeLedgerSnapshotForTest(t, first, scope), Destination{Backend: oldBackend, Accepting: true})
+	})
+
 	t.Run("switch accounts for admitted requests until exact completion", func(t *testing.T) {
 		ctx := t.Context()
 		scope := routeLedgerTestScope("switch")
@@ -333,6 +360,17 @@ func TestRouteLedgerPostgres(t *testing.T) {
 		}
 		routeLedgerSwitchForTest(t, first, scope, initial, "at-limit", pool)
 		checkRouteLedgerDestinations(t, routeLedgerSnapshotForTest(t, second, scope), want...)
+	})
+
+	t.Run("startup rejects a substituted SQL guard", func(t *testing.T) {
+		routeLedgerTestExec(t, admin, `CREATE OR REPLACE FUNCTION iori_route.guard_request_completion()
+			RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$ BEGIN RETURN NEW; END $$;`)
+		if candidate, err := Open(t.Context(), config, wal); !errors.Is(err, ErrUnavailable) || candidate != nil {
+			if candidate != nil {
+				candidate.Close()
+			}
+			t.Fatalf("substituted SQL trigger body admitted: %v", err)
+		}
 	})
 }
 
