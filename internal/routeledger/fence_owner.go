@@ -19,12 +19,14 @@ import (
 const FenceMechanism = "fenced_at_owner"
 
 type FenceOwnerConfig struct {
-	Scope         Scope
-	ControllerID  string
-	Authority     FenceAuthority
-	PoolAuthority PoolAuthority
-	Verifier      *fenceproof.Verifier
-	Signer        *fenceproof.Signer
+	Scope          Scope
+	ControllerID   string
+	Authority      FenceAuthority
+	PoolAuthority  PoolAuthority
+	Verifier       *fenceproof.Verifier
+	Signer         *fenceproof.Signer
+	RolloutSlots   []DeploymentSlot
+	SlotSettlement SlotSettlementAuthority
 }
 
 // FenceAuthority independently reads Iori's exact current target. Preparation
@@ -56,6 +58,13 @@ func NewFenceOwner(ledger *Store, cfg FenceOwnerConfig) (*FenceOwner, error) {
 	if ledger == nil || !cfg.Scope.Valid() || !idPattern.MatchString(cfg.ControllerID) ||
 		cfg.Authority == nil || cfg.Verifier == nil || cfg.Signer == nil {
 		return nil, ErrInvalid
+	}
+	if len(cfg.RolloutSlots) != 0 || cfg.SlotSettlement != nil {
+		var valid bool
+		cfg.RolloutSlots, valid = canonicalRolloutSlots(cfg.RolloutSlots)
+		if !valid || cfg.SlotSettlement == nil || cfg.PoolAuthority == nil {
+			return nil, ErrInvalid
+		}
 	}
 	return &FenceOwner{ledger: ledger, config: cfg}, nil
 }

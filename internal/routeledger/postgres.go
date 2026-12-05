@@ -92,7 +92,7 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 	// Hash the trigger bodies as stored in pg_proc by the route SQL contract.
 	const completionGuard = "509480e4a47aa6ef683889165c9cb8b69345e4d21a562922ec7e9924593fe415"
 	const fenceCheckpoint = "b95684c4bf673fc1198bc29acdfd5fe05e918eec50afdb385b0c1601569a1585"
-	const poolProvenanceGuard = "90e1cae9aa021c3314e5de5e0f7df2bda626b376050b3789544ab1d166a49a83"
+	const poolProvenanceGuard = "ca60ca600eecebd70511446f412f1b0485f267d8c43c843b489cb03ef60c3198"
 	const sql = `SELECT current_user = session_user AND login.rolcanlogin AND NOT runtime.rolcanlogin
 		AND pg_catalog.pg_has_role(session_user, runtime.oid, 'USAGE')
 		AND NOT EXISTS (
@@ -112,7 +112,7 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 				OR EXISTS (
 					SELECT FROM pg_catalog.pg_class AS relation
 					WHERE relation.relnamespace = schema.oid AND relation.relname IN
-						('routes', 'commands', 'requests', 'retired_snapshots', 'active_starts', 'active_snapshots', 'snapshot_access')
+						('routes', 'commands', 'requests', 'retired_snapshots', 'active_starts', 'active_snapshots', 'snapshot_access', 'rollout_slots')
 					AND (role.oid = relation.relowner
 						OR pg_catalog.has_table_privilege(role.oid, relation.oid, 'UPDATE, DELETE, TRUNCATE, TRIGGER, MAINTAIN')
 						OR (relation.relname IN ('retired_snapshots', 'active_starts', 'active_snapshots', 'snapshot_access')
@@ -121,16 +121,17 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 							SELECT FROM pg_catalog.pg_attribute AS col
 							WHERE col.attrelid = relation.oid AND col.attnum > 0 AND NOT col.attisdropped
 							AND NOT (relation.relname = 'routes' AND col.attname NOT IN ('scope_key', 'target_key', 'scope')
-								OR relation.relname = 'requests' AND col.attname IN ('completed', 'http_outcome'))
+								OR relation.relname = 'requests' AND col.attname IN ('completed', 'http_outcome')
+								OR relation.relname = 'rollout_slots' AND col.attname IN ('epoch', 'edit', 'result', 'settled_at'))
 							AND pg_catalog.has_column_privilege(role.oid, relation.oid, col.attnum, 'UPDATE')
 						))
 				))
 		)
 		AND (
-			SELECT count(*) = 7 AND bool_and(relation.relkind = 'r' AND relation.relpersistence = 'p'
+			SELECT count(*) = 8 AND bool_and(relation.relkind = 'r' AND relation.relpersistence = 'p'
 				AND NOT relation.relrowsecurity AND NOT pg_catalog.pg_has_role(session_user, relation.relowner, 'MEMBER')
 				AND pg_catalog.has_table_privilege(session_user, relation.oid, 'SELECT')
-					IS NOT DISTINCT FROM (relation.relname IN ('routes', 'commands', 'requests'))
+					IS NOT DISTINCT FROM (relation.relname IN ('routes', 'commands', 'requests', 'rollout_slots'))
 				AND pg_catalog.has_table_privilege(session_user, relation.oid, 'INSERT')
 					IS NOT DISTINCT FROM (relation.relname IN ('routes', 'commands', 'requests'))
 				AND (relation.relname = 'snapshot_access' OR EXISTS (
@@ -164,12 +165,27 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 						WHEN 'retired_snapshots' THEN 'PRIMARY KEY (scope_key, snapshot_id)'
 						WHEN 'active_starts' THEN 'PRIMARY KEY (scope_key, snapshot_id)'
 						WHEN 'active_snapshots' THEN 'PRIMARY KEY (scope_key, snapshot_id)'
-						WHEN 'snapshot_access' THEN 'PRIMARY KEY (login_oid)' END
+						WHEN 'snapshot_access' THEN 'PRIMARY KEY (login_oid)'
+						WHEN 'rollout_slots' THEN 'PRIMARY KEY (scope_key, target_id)' END
 				)
 				AND (relation.relname <> 'routes' OR EXISTS (
 					SELECT FROM pg_catalog.pg_constraint AS uniqueness
 					WHERE uniqueness.conrelid = relation.oid AND uniqueness.contype = 'u' AND NOT uniqueness.condeferrable
 					AND pg_catalog.pg_get_constraintdef(uniqueness.oid) = 'UNIQUE (target_key)'
+				))
+				AND (relation.relname <> 'rollout_slots' OR (
+					(SELECT count(*) = 3 FROM pg_catalog.pg_constraint AS uniqueness
+						WHERE uniqueness.conrelid = relation.oid AND uniqueness.contype = 'u' AND NOT uniqueness.condeferrable
+						AND pg_catalog.pg_get_constraintdef(uniqueness.oid) IN ('UNIQUE (scope_key, position)',
+							'UNIQUE (cluster_id, namespace_uid, deployment_uid)', 'UNIQUE (scope_key, deployment_uid)'))
+					AND EXISTS (SELECT FROM pg_catalog.pg_constraint AS link
+						WHERE link.conrelid = relation.oid AND link.contype = 'f' AND link.convalidated AND NOT link.condeferrable
+						AND link.confrelid = pg_catalog.to_regclass('iori_route.routes')
+						AND pg_catalog.pg_get_constraintdef(link.oid) = 'FOREIGN KEY (scope_key) REFERENCES iori_route.routes(scope_key)')
+					AND NOT EXISTS (SELECT FROM pg_catalog.pg_attribute AS col
+						WHERE col.attrelid = relation.oid AND col.attnum > 0 AND NOT col.attisdropped
+						AND pg_catalog.has_column_privilege(session_user, relation.oid, col.attnum, 'INSERT') IS DISTINCT FROM
+							(col.attname IN ('scope_key', 'position', 'target_id', 'cluster_id', 'namespace_uid', 'deployment_uid')))
 				))
 				AND (relation.relname <> 'routes' OR (
 					SELECT count(*) = 2 FROM pg_catalog.pg_attribute AS col
@@ -194,9 +210,11 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 				AND (relation.relname <> 'routes' OR EXISTS (
 					SELECT FROM pg_catalog.pg_trigger AS guard JOIN pg_catalog.pg_proc AS code ON code.oid = guard.tgfoid
 					JOIN pg_catalog.pg_attribute AS pool ON pool.attrelid = relation.oid AND pool.attname = 'pool' AND NOT pool.attisdropped
+					JOIN pg_catalog.pg_attribute AS publication ON publication.attrelid = relation.oid
+						AND publication.attname = 'pool_command_id' AND NOT publication.attisdropped
 					WHERE guard.tgrelid = relation.oid AND guard.tgname = 'clear_legacy_pool_provenance' AND guard.tgenabled = 'A'
 					AND guard.tgfoid = 'iori_route.clear_legacy_pool_provenance()'::regprocedure AND guard.tgtype = 19
-					AND guard.tgqual IS NULL AND guard.tgattr::text = pool.attnum::text AND guard.tgnargs = 0
+					AND guard.tgqual IS NULL AND guard.tgattr::text = pool.attnum::text || ' ' || publication.attnum::text AND guard.tgnargs = 0
 					AND NOT code.prosecdef AND NOT pg_catalog.pg_has_role(session_user, code.proowner, 'MEMBER')
 					AND code.proconfig = ARRAY['search_path=pg_catalog, pg_temp']
 					AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(code.prosrc, 'UTF8')), 'hex') = $4
@@ -223,12 +241,13 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 					WHERE col.attrelid = relation.oid AND col.attnum > 0 AND NOT col.attisdropped
 					AND pg_catalog.has_column_privilege(session_user, relation.oid, col.attnum, 'UPDATE')
 				IS DISTINCT FROM (relation.relname = 'routes' AND col.attname NOT IN ('scope_key', 'target_key', 'scope')
-						OR relation.relname = 'requests' AND col.attname IN ('completed', 'http_outcome'))
+						OR relation.relname = 'requests' AND col.attname IN ('completed', 'http_outcome')
+						OR relation.relname = 'rollout_slots' AND col.attname IN ('epoch', 'edit', 'result', 'settled_at'))
 				)
 			)
 			FROM pg_catalog.pg_class AS relation
 			WHERE relation.relnamespace = schema.oid AND relation.relname IN
-				('routes', 'commands', 'requests', 'retired_snapshots', 'active_starts', 'active_snapshots', 'snapshot_access')
+				('routes', 'commands', 'requests', 'retired_snapshots', 'active_starts', 'active_snapshots', 'snapshot_access', 'rollout_slots')
 		)
 		AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
 		AND pg_catalog.current_setting('server_encoding') = 'UTF8'

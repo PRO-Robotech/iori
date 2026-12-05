@@ -159,6 +159,9 @@ func checkPoolTransition(command poolCommand, change poolChange, state routeStat
 
 func (s *Store) writePoolChange(ctx context.Context, tx pgx.Tx, key routeKey, scope Scope, commandID, intent string,
 	command poolCommand, change poolChange, evidence *PoolEvidence) (int64, error) {
+	if err := checkRolloutPublication(ctx, tx, key, command, change, evidence); err != nil {
+		return 0, err
+	}
 	fence, removedAtRevision := change.Fence, change.RemovedAtRevision
 	action := DeclareRoute
 	switch command {

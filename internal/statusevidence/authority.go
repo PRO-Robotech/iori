@@ -100,6 +100,8 @@ type ReadEvidence struct {
 	Route                                       *Route
 	Job                                         *Job
 	WorkloadRetirement                          *WorkloadRetirement
+	// SlotEpoch is the slot epoch attested by the instances owner for this observation.
+	SlotEpoch int64
 }
 
 type WorkloadRetirement struct {
@@ -128,6 +130,8 @@ type Instance struct {
 	Ready, RuntimeImageVerified                                     bool
 	Backend                                                         Backend
 	Bindings                                                        []Binding
+	// WorkloadUID is the workload identity attested by the instances owner.
+	WorkloadUID string
 }
 
 type Route struct {

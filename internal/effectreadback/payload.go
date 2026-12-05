@@ -48,6 +48,7 @@ type instancesData struct {
 	ClusterID       string         `json:"clusterId"`
 	NamespaceUID    string         `json:"namespaceUid"`
 	ResourceVersion string         `json:"resourceVersion"`
+	SlotEpoch       *decimal       `json:"slotEpoch,omitempty"`
 	Instances       []instanceData `json:"instances"`
 }
 
@@ -85,11 +86,15 @@ type bindingData struct {
 }
 
 func decodeInstances(raw json.RawMessage, item statusevidence.ReadItem, out *statusevidence.ReadEvidence) error {
-	_, instances, err := validateInstances(raw, item)
+	data, instances, err := validateInstances(raw, item)
 	if err != nil {
 		return err
 	}
 	out.Instances = instances
+	out.SlotEpoch = 0
+	if data.SlotEpoch != nil {
+		out.SlotEpoch = int64(*data.SlotEpoch)
+	}
 	return nil
 }
 
@@ -100,6 +105,7 @@ func validateInstances(raw json.RawMessage, item statusevidence.ReadItem) (insta
 	}
 	if !componentIDPattern.MatchString(item.ComponentID) || !validProviderStrings(data.ResourceVersion) ||
 		!referencePattern.MatchString(data.ClusterID) || !referencePattern.MatchString(data.NamespaceUID) ||
+		(data.SlotEpoch != nil && *data.SlotEpoch <= 0) ||
 		data.Instances == nil || len(data.Instances) != len(item.InstanceIDs) || len(data.Instances) > maxPayloadInstances {
 		return instancesData{}, nil, errors.New("invalid instances readback metadata or count")
 	}
@@ -137,6 +143,7 @@ func (d instanceData) evidence(backend statusevidence.Backend) (statusevidence.I
 		return statusevidence.Instance{}, err
 	}
 	instance.Ready = *d.Ready
+	instance.WorkloadUID = d.WorkloadUID
 	instance.LaunchPlanDigest = d.LaunchPlanDigest
 	if d.ProfileID != nil {
 		instance.ProfileID = *d.ProfileID

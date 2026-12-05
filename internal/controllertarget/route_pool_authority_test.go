@@ -24,8 +24,9 @@ func TestRoutePoolAuthorityReadsExactCurrentWorkload(t *testing.T) {
 	f := newRoutePoolFixture(t)
 	got, err := f.authority.AuthorizeRoutePool(t.Context(), f.query)
 	row := f.result.Items[0]
-	if err != nil || got.TargetID != row.Target.TargetID || got.ComponentID != "web" ||
-		got.SnapshotID != row.SnapshotID || !got.ObservedAt.Equal(f.query.Selection.ObservedAt) || len(got.Instances) != len(row.Instances) {
+	if err != nil || got == nil || got.TargetID != row.Target.TargetID || got.ComponentID != "web" ||
+		got.SnapshotID != row.SnapshotID || got.WorkloadUID != row.Instances[0].WorkloadUID || got.SlotEpoch != row.SlotEpoch ||
+		!got.ValidFrom.Equal(row.ValidFrom) || !got.ObservedAt.Equal(f.query.Selection.ObservedAt) || len(got.Instances) != len(row.Instances) {
 		t.Fatalf("AuthorizeRoutePool evidence = %+v, error = %v", got, err)
 	}
 	for i, want := range row.Instances {
@@ -45,6 +46,25 @@ func TestRoutePoolAuthorityReadsExactCurrentWorkload(t *testing.T) {
 	if item.Kind != statusevidence.KindInstances || item.ID != f.result.Items[0].ID || item.ComponentID != "web" ||
 		!item.ObservedAt.Equal(f.query.Selection.ObservedAt) || !slices.Equal(item.InstanceIDs, []string{"pod-a", "pod-b"}) {
 		t.Fatalf("evidence selector = %+v", item)
+	}
+}
+
+func TestRoutePoolAuthorityAllowsLegacyEvidence(t *testing.T) {
+	f := newRoutePoolFixture(t)
+	row := &f.result.Items[0]
+	row.SlotEpoch = 0
+	for i := range row.Instances {
+		row.Instances[i].WorkloadUID = ""
+	}
+	got, err := f.authority.AuthorizeRoutePool(t.Context(), f.query)
+	if err != nil || got == nil || got.WorkloadUID != "" || got.SlotEpoch != 0 {
+		t.Fatalf("AuthorizeRoutePool with legacy evidence = %+v, error = %v", got, err)
+	}
+	row.Instances[0].WorkloadUID = "workload-a"
+	row.Instances[1].WorkloadUID = "workload-b"
+	got, err = f.authority.AuthorizeRoutePool(t.Context(), f.query)
+	if err != nil || got == nil || got.WorkloadUID != "" || got.SlotEpoch != 0 {
+		t.Fatalf("AuthorizeRoutePool with legacy mixed provenance = %+v, error = %v", got, err)
 	}
 }
 
@@ -114,6 +134,7 @@ func TestRoutePoolAuthorityRejectsInexactWorkloadEvidence(t *testing.T) {
 		{"wrong evidence kind", func(row *statusevidence.ReadEvidence, _ time.Time) { row.Kind = statusevidence.KindRoute }, routeledger.ErrUnavailable},
 		{"unconfirmed", func(row *statusevidence.ReadEvidence, _ time.Time) { row.Result = statusevidence.MissingOrMismatch }, routeledger.ErrStale},
 		{"unavailable", func(row *statusevidence.ReadEvidence, _ time.Time) { row.Result = statusevidence.Unavailable }, routeledger.ErrUnavailable},
+		{"negative slot epoch", func(row *statusevidence.ReadEvidence, _ time.Time) { row.SlotEpoch = -1 }, routeledger.ErrUnavailable},
 		{"missing interval", func(row *statusevidence.ReadEvidence, _ time.Time) {
 			row.ValidFrom, row.ValidThrough = time.Time{}, time.Time{}
 		}, routeledger.ErrUnavailable},
@@ -132,6 +153,17 @@ func TestRoutePoolAuthorityRejectsInexactWorkloadEvidence(t *testing.T) {
 		}, routeledger.ErrUnavailable},
 		{"inconsistent namespace placement", func(row *statusevidence.ReadEvidence, _ time.Time) {
 			row.Instances[0].Backend.NamespaceUID = "foreign-ns"
+		}, routeledger.ErrUnavailable},
+		{"inconsistent workload UID", func(row *statusevidence.ReadEvidence, _ time.Time) {
+			row.Instances[0].WorkloadUID = "other-workload-uid"
+		}, routeledger.ErrUnavailable},
+		{"partial workload UID", func(row *statusevidence.ReadEvidence, _ time.Time) {
+			row.Instances[0].WorkloadUID = ""
+		}, routeledger.ErrUnavailable},
+		{"invalid workload UID", func(row *statusevidence.ReadEvidence, _ time.Time) {
+			for i := range row.Instances {
+				row.Instances[i].WorkloadUID = "foreign/workload"
+			}
 		}, routeledger.ErrUnavailable},
 		{"not ready", func(row *statusevidence.ReadEvidence, _ time.Time) { row.Instances[0].Ready = false }, routeledger.ErrStale},
 		{"older generation", func(row *statusevidence.ReadEvidence, _ time.Time) { row.Instances[0].Generation-- }, routeledger.ErrStale},
@@ -228,7 +260,7 @@ func newRoutePoolFixture(t *testing.T) *routePoolFixture {
 		result: statusevidence.ReadResult{Scope: statusevidence.Scope{Address: scope.Address, AssignmentGeneration: fence.Generation,
 			SpecRevision: fence.Revision, ProtectedTargetsDigest: digest}, Items: []statusevidence.ReadEvidence{{
 			ID: routePoolEvidenceID, Kind: statusevidence.KindInstances, Target: workload, Result: statusevidence.Confirmed,
-			SnapshotID: "snapshot", ValidFrom: observedAt.Add(-time.Second), ValidThrough: observedAt, MeasuredAt: observedAt, ReadAt: observedAt,
+			SnapshotID: "snapshot", SlotEpoch: 17, ValidFrom: observedAt.Add(-time.Second), ValidThrough: observedAt, MeasuredAt: observedAt, ReadAt: observedAt,
 		}}}}
 	f.query.Selection.InstanceIDs, f.query.Selection.ObservedAt = []string{"pod-b", "pod-a"}, observedAt
 	image, err := spec.ParseImage(component.Image)
@@ -238,7 +270,8 @@ func newRoutePoolFixture(t *testing.T) *routePoolFixture {
 	for _, id := range f.query.Selection.InstanceIDs {
 		f.result.Items[0].Instances = append(f.result.Items[0].Instances, statusevidence.Instance{
 			InstanceID: id, Backend: statusevidence.Backend{PodUID: id, ClusterID: "readback-cluster", NamespaceUID: "readback-ns"},
-			Generation: fence.Generation, Revision: fence.Revision, Ready: true, AppliedFingerprint: normalized.ComponentFingerprints["web"],
+			WorkloadUID: "workload-uid",
+			Generation:  fence.Generation, Revision: fence.Revision, Ready: true, AppliedFingerprint: normalized.ComponentFingerprints["web"],
 			ImageDigest: image.Digest, RuntimeImageDigest: "sha256:" + strings.Repeat("b", 64), RuntimeImageVerified: true,
 			ProfileID: "profile-1", LaunchPlanDigest: "sha256:" + strings.Repeat("d", 64),
 			Bindings: []statusevidence.Binding{{Kind: "secret", ID: "ise-00000000000000001", Version: "2", Slot: "SECRET"},

@@ -24,6 +24,7 @@ const (
 func TestDecodeInstancesPayload(t *testing.T) {
 	raw := `{
 		"clusterId":"cluster-1","namespaceUid":"ns-1","resourceVersion":"list-version",
+		"slotEpoch":"17",
 		"instances":[{
 			"instanceId":"pod-1","podUid":"pod-1","podResourceVersion":"pod-version",
 			"workloadUid":"deployment-1","nodeUid":"node-1","containerId":"containerd://container-1",
@@ -39,16 +40,22 @@ func TestDecodeInstancesPayload(t *testing.T) {
 	if err := decodeData(json.RawMessage(raw), item, &out); err != nil {
 		t.Fatal(err)
 	}
-	if len(out.Instances) != 1 {
-		t.Fatalf("instances = %+v", out.Instances)
+	if len(out.Instances) != 1 || out.SlotEpoch != 17 {
+		t.Fatalf("instances = %+v, slot epoch = %d", out.Instances, out.SlotEpoch)
 	}
 	instance := out.Instances[0]
-	if instance.Ready || !instance.RuntimeImageVerified || instance.RuntimeImageDigest != payloadTestRuntime ||
+	if instance.Ready || instance.WorkloadUID != "deployment-1" || !instance.RuntimeImageVerified || instance.RuntimeImageDigest != payloadTestRuntime ||
 		instance.Backend != (statusevidence.Backend{ClusterID: "cluster-1", NamespaceUID: "ns-1", PodUID: "pod-1"}) ||
 		instance.Generation != 3 || instance.Revision != 4 || len(instance.Bindings) != 1 || instance.Bindings[0].Version != "7" {
 		t.Fatalf("instance = %+v", instance)
 	}
 	assertInvalidPayloadEdits(t, raw, item, out, []payloadEdit{
+		{"numeric slot epoch", `"slotEpoch":"17"`, `"slotEpoch":17`},
+		{"zero slot epoch", `"slotEpoch":"17"`, `"slotEpoch":"0"`},
+		{"negative slot epoch", `"slotEpoch":"17"`, `"slotEpoch":"-1"`},
+		{"non-canonical slot epoch", `"slotEpoch":"17"`, `"slotEpoch":"017"`},
+		{"out-of-range slot epoch", `"slotEpoch":"17"`, `"slotEpoch":"9223372036854775808"`},
+		{"null slot epoch", `"slotEpoch":"17"`, `"slotEpoch":null`},
 		{"missing readiness", `"ready":false,`, ``},
 		{"missing collection version", `,"resourceVersion":"list-version"`, ``},
 		{"numeric generation", `"generation":"3"`, `"generation":3`},
@@ -56,12 +63,18 @@ func TestDecodeInstancesPayload(t *testing.T) {
 		{"missing runtime metadata", `"runtimeStateVersion":"runtime-version",`, ``},
 		{"wrong requested instance", `"instanceId":"pod-1"`, `"instanceId":"pod-2"`},
 		{"wrong Pod UID", `"podUid":"pod-1"`, `"podUid":"pod-2"`},
+		{"missing workload UID", `"workloadUid":"deployment-1",`, ``},
+		{"invalid workload UID", `"workloadUid":"deployment-1"`, `"workloadUid":"foreign/deployment"`},
 		{"unverified workload profile", `"profileId":"profile-1",`, ``},
 		{"invalid Vault version", `"version":"7"`, `"version":"07"`},
 		{"unknown nested key", `"variant":""`, `"variant":"","unexpected":true`},
 		{"duplicate nested key", `"variant":""`, `"variant":"","variant":""`},
 		{"null nested key", `"variant":""`, `"variant":null`},
 	})
+	legacy := strings.Replace(raw, `"slotEpoch":"17",`, "", 1)
+	if err := decodeData(json.RawMessage(legacy), item, &out); err != nil || out.SlotEpoch != 0 {
+		t.Fatalf("legacy instances slot epoch = %d, error = %v", out.SlotEpoch, err)
+	}
 }
 
 func TestDecodeRoutePayload(t *testing.T) {

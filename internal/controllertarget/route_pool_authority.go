@@ -106,9 +106,12 @@ func (a *RoutePoolAuthority) AuthorizeRoutePool(ctx context.Context, query route
 		row.Route != nil || row.Job != nil || row.WorkloadRetirement != nil || len(row.Instances) != len(requested) {
 		return nil, routeledger.ErrUnavailable
 	}
-	instances, err := verifiedPoolInstances(scope, row.Instances, requested, image.Digest, fingerprint, component.GetBindings())
+	instances, workloadUID, err := verifiedPoolInstances(scope, row.Instances, requested, image.Digest, fingerprint, component.GetBindings())
 	if err != nil {
 		return nil, err
+	}
+	if row.SlotEpoch != 0 && workloadUID == "" {
+		return nil, routeledger.ErrUnavailable
 	}
 
 	// A target change during evidence read-back invalidates the decision.
@@ -124,7 +127,7 @@ func (a *RoutePoolAuthority) AuthorizeRoutePool(ctx context.Context, query route
 	}
 	return &routeledger.PoolEvidence{
 		TargetID: a.workload.TargetID, ComponentID: component.GetComponentId(), SnapshotID: row.SnapshotID,
-		ObservedAt: observedAt, Instances: instances,
+		ObservedAt: observedAt, ValidFrom: row.ValidFrom.UTC(), WorkloadUID: workloadUID, SlotEpoch: row.SlotEpoch, Instances: instances,
 	}, nil
 }
 
@@ -152,7 +155,7 @@ func (t routeTarget) routeComponent(scope routeledger.Scope) (*ioriv1.ComponentS
 }
 
 func validPoolMeasurement(row statusevidence.ReadEvidence, observedAt, now time.Time) bool {
-	return subjectPattern.MatchString(row.SnapshotID) && !row.ValidFrom.IsZero() &&
+	return subjectPattern.MatchString(row.SnapshotID) && row.SlotEpoch >= 0 && !row.ValidFrom.IsZero() &&
 		!row.ValidThrough.IsZero() && !row.MeasuredAt.IsZero() && !row.ReadAt.IsZero() &&
 		!observedAt.Before(row.ValidFrom) && !observedAt.After(row.ValidThrough) &&
 		!row.ValidThrough.After(row.MeasuredAt) && !row.MeasuredAt.After(row.ReadAt) &&
@@ -160,28 +163,35 @@ func validPoolMeasurement(row statusevidence.ReadEvidence, observedAt, now time.
 }
 
 func verifiedPoolInstances(scope statusevidence.Scope, instances []statusevidence.Instance, requested map[string]bool,
-	imageDigest, fingerprint string, bindings []*ioriv1.EnvBinding) ([]routeledger.RouteInstance, error) {
+	imageDigest, fingerprint string, bindings []*ioriv1.EnvBinding) ([]routeledger.RouteInstance, string, error) {
 	verified := make([]routeledger.RouteInstance, 0, len(instances))
+	var workloadUID string
 	for _, instance := range instances {
 		backend := instance.Backend
 		if !requested[instance.InstanceID] || backend.PodUID != instance.InstanceID ||
 			!subjectPattern.MatchString(backend.ClusterID) || !subjectPattern.MatchString(backend.NamespaceUID) ||
+			(instance.WorkloadUID != "" && !subjectPattern.MatchString(instance.WorkloadUID)) ||
 			(len(verified) > 0 && (verified[0].Backend.ClusterID != backend.ClusterID ||
 				verified[0].Backend.NamespaceUID != backend.NamespaceUID)) {
-			return nil, routeledger.ErrUnavailable
+			return nil, "", routeledger.ErrUnavailable
 		}
 		if !instance.Ready || instance.Generation != scope.AssignmentGeneration || instance.Revision != scope.SpecRevision ||
 			instance.ImageDigest != imageDigest || instance.AppliedFingerprint != fingerprint ||
 			!statusevidence.ValidRuntimeImage(imageDigest, instance.RuntimeImageDigest, instance.RuntimeImageVerified) ||
 			!statusevidence.MatchesBindings(bindings, instance.Bindings) ||
 			(len(bindings) > 0 && (!subjectPattern.MatchString(instance.ProfileID) || !digestPattern.MatchString(instance.LaunchPlanDigest))) {
-			return nil, routeledger.ErrStale
+			return nil, "", routeledger.ErrStale
 		}
 		delete(requested, instance.InstanceID)
+		if len(verified) == 0 {
+			workloadUID = instance.WorkloadUID
+		} else if workloadUID != instance.WorkloadUID {
+			workloadUID = ""
+		}
 		verified = append(verified, routeledger.RouteInstance{
 			Backend: backend, Generation: instance.Generation, Revision: instance.Revision, ImageDigest: imageDigest,
 			RuntimeImageDigest: instance.RuntimeImageDigest, AppliedFingerprint: fingerprint,
 		})
 	}
-	return verified, nil
+	return verified, workloadUID, nil
 }

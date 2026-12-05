@@ -1,0 +1,365 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package routeledger
+
+import (
+	"cmp"
+	"context"
+	"math"
+	"slices"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/PRO-Robotech/iori/internal/store"
+)
+
+// DeploymentSlot is an installed physical writer in the protected inventory.
+// Neither a Pod label nor a logical workload target is a Deployment identity.
+type DeploymentSlot struct {
+	TargetID, ClusterID, NamespaceUID, DeploymentUID string
+}
+
+type SlotChange struct {
+	TargetID, CommandID, ChangeDigest string
+	PreviousEpoch                     int64
+}
+
+// SlotEdit is a durable reservation. The Deployment owner still guards and
+// deduplicates the exact write through its own fenced command journal.
+type SlotEdit struct {
+	Slot   DeploymentSlot
+	Fence  Fence
+	Change SlotChange
+	Epoch  int64
+}
+
+type SlotEditResult string
+
+const (
+	SlotApplied SlotEditResult = "applied"
+	SlotStopped SlotEditResult = "stopped"
+)
+
+// SlotSettlementAuthority reads the authoritative terminal outcome for the
+// exact Deployment command and proves that it can no longer perform a write.
+// When the command was never issued, a stopped result requires both an
+// authoritative absence and a durable successor fence that bars its issuance.
+// Absence alone, timeout and caller assertions cannot settle an edit.
+// It is called outside the route row lock to avoid locking both owners at once.
+type SlotSettlementAuthority interface {
+	ConfirmSlotSettlement(context.Context, Scope, SlotEdit) (SlotEditResult, error)
+}
+
+type rolloutSlot struct {
+	DeploymentSlot
+	Epoch     int64
+	Edit      *SlotEdit
+	Result    SlotEditResult
+	SettledAt *time.Time
+}
+
+// EnableRolloutSlots opts a virgin route into a fixed two-slot layout. Old
+// publications do not carry trusted slot provenance and cannot be adopted.
+func (o *FenceOwner) EnableRolloutSlots(ctx context.Context, fence Fence) error {
+	_, err := withCurrentFence(ctx, o, fence, false, func(tx pgx.Tx, key routeKey, state routeState, inventory []store.FenceTarget) (struct{}, error) {
+		if !state.Open || !o.hasRolloutInventory(inventory) {
+			return struct{}{}, ErrStale
+		}
+		slots, err := readRolloutSlots(ctx, tx, key)
+		if err != nil {
+			return struct{}{}, err
+		}
+		if len(slots) != 0 {
+			if o.matchesRollout(slots) {
+				return struct{}{}, nil
+			}
+			return struct{}{}, ErrConflict
+		}
+		if state.EdgeVersion != 1 || len(state.pool) != 0 || state.RemovedAtRevision != 0 {
+			return struct{}{}, ErrConflict
+		}
+		const hasHistory = `SELECT EXISTS (SELECT FROM ONLY iori_route.commands WHERE scope_key = $1)
+			OR EXISTS (SELECT FROM ONLY iori_route.requests WHERE scope_key = $1)`
+		var history bool
+		if err := tx.QueryRow(ctx, hasHistory, key.id).Scan(&history); err != nil {
+			return struct{}{}, err
+		}
+		if history {
+			return struct{}{}, ErrConflict
+		}
+		const register = `INSERT INTO iori_route.rollout_slots
+			(scope_key, position, target_id, cluster_id, namespace_uid, deployment_uid)
+			VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`
+		for i, slot := range o.config.RolloutSlots {
+			written, err := tx.Exec(ctx, register, key.id, int16(i+1), slot.TargetID, slot.ClusterID, slot.NamespaceUID, slot.DeploymentUID)
+			if err != nil {
+				return struct{}{}, err
+			}
+			if written.RowsAffected() != 1 {
+				return struct{}{}, ErrConflict
+			}
+		}
+		return struct{}{}, nil
+	})
+	return err
+}
+
+// ReserveSlotEdit invalidates qualification before a Deployment owner may
+// issue its physical CAS. Reserve and publish serialize on the same route row.
+func (o *FenceOwner) ReserveSlotEdit(ctx context.Context, fence Fence, change SlotChange) (SlotEdit, error) {
+	if !change.valid() {
+		return SlotEdit{}, ErrInvalid
+	}
+	return withCurrentFence(ctx, o, fence, false, func(tx pgx.Tx, key routeKey, state routeState, inventory []store.FenceTarget) (SlotEdit, error) {
+		if !state.Open || fence.Revision < 1 || !o.hasRolloutInventory(inventory) {
+			return SlotEdit{}, ErrStale
+		}
+		slot, err := o.currentRolloutSlot(ctx, tx, key, change.TargetID)
+		if err != nil {
+			return SlotEdit{}, err
+		}
+		edit := SlotEdit{Slot: slot.DeploymentSlot, Fence: fence, Change: change, Epoch: change.PreviousEpoch + 1}
+		if slot.Edit != nil && *slot.Edit == edit {
+			if slot.Result != "" {
+				return SlotEdit{}, ErrStale
+			}
+			return edit, nil
+		}
+		if slot.Epoch != change.PreviousEpoch {
+			return SlotEdit{}, ErrStale
+		}
+		if slot.Edit != nil && (slot.Result == "" || slot.Edit.Change.CommandID == change.CommandID) {
+			return SlotEdit{}, ErrConflict
+		}
+		blocked, err := slotCarriesTraffic(ctx, tx, key, state, slot.DeploymentUID)
+		if err != nil {
+			return SlotEdit{}, err
+		}
+		if blocked {
+			return SlotEdit{}, ErrConflict
+		}
+		const reserve = `UPDATE ONLY iori_route.rollout_slots SET epoch = $3, edit = $4, result = NULL, settled_at = NULL
+			WHERE scope_key = $1 AND target_id = $2 AND epoch = $5`
+		written, err := tx.Exec(ctx, reserve, key.id, slot.TargetID, edit.Epoch, edit, slot.Epoch)
+		if err != nil {
+			return SlotEdit{}, err
+		}
+		if written.RowsAffected() != 1 {
+			return SlotEdit{}, ErrStale
+		}
+		return edit, nil
+	})
+}
+
+// SettleSlotEdit rechecks the same reservation after obtaining terminal owner
+// evidence. A successor may settle a fenced predecessor. Publication still
+// requires a successful edit for the exact currently open revision.
+func (o *FenceOwner) SettleSlotEdit(ctx context.Context, currentFence Fence, edit SlotEdit) error {
+	if !edit.valid() {
+		return ErrInvalid
+	}
+	check := func(tx pgx.Tx, key routeKey, state routeState, inventory []store.FenceTarget) (rolloutSlot, error) {
+		if !state.Open || !o.hasRolloutInventory(inventory) {
+			return rolloutSlot{}, ErrStale
+		}
+		slot, err := o.currentRolloutSlot(ctx, tx, key, edit.Slot.TargetID)
+		if err != nil {
+			return rolloutSlot{}, err
+		}
+		if slot.Edit == nil || *slot.Edit != edit {
+			return rolloutSlot{}, ErrStale
+		}
+		return slot, nil
+	}
+	current, err := withCurrentFence(ctx, o, currentFence, false, check)
+	if err != nil || current.Result != "" {
+		return err
+	}
+	result, err := o.config.SlotSettlement.ConfirmSlotSettlement(ctx, o.config.Scope, edit)
+	if err != nil || (result != SlotApplied && result != SlotStopped) {
+		return ErrUnavailable
+	}
+	_, err = withCurrentFence(ctx, o, currentFence, false, func(tx pgx.Tx, key routeKey, state routeState, inventory []store.FenceTarget) (struct{}, error) {
+		slot, err := check(tx, key, state, inventory)
+		if err != nil || slot.Result == result {
+			return struct{}{}, err
+		}
+		if slot.Result != "" {
+			return struct{}{}, ErrConflict
+		}
+		const settle = `UPDATE ONLY iori_route.rollout_slots SET result = $4, settled_at = pg_catalog.clock_timestamp()
+			WHERE scope_key = $1 AND target_id = $2 AND epoch = $3 AND result IS NULL`
+		written, err := tx.Exec(ctx, settle, key.id, slot.TargetID, edit.Epoch, result)
+		if err != nil {
+			return struct{}{}, err
+		}
+		if written.RowsAffected() != 1 {
+			return struct{}{}, ErrStale
+		}
+		return struct{}{}, nil
+	})
+	return err
+}
+
+// ReadAppliedSlot supplies the workload sampler with a confirmed edit epoch.
+// The sampler must bracket its independent Pod and Deployment observation
+// with reads of the same applied edit before publishing that epoch as evidence.
+func (o *FenceOwner) ReadAppliedSlot(ctx context.Context, fence Fence, targetID string) (SlotEdit, error) {
+	if !idPattern.MatchString(targetID) {
+		return SlotEdit{}, ErrInvalid
+	}
+	return withCurrentFence(ctx, o, fence, false, func(tx pgx.Tx, key routeKey, state routeState, inventory []store.FenceTarget) (SlotEdit, error) {
+		if !state.Open || !o.hasRolloutInventory(inventory) {
+			return SlotEdit{}, ErrStale
+		}
+		slot, err := o.currentRolloutSlot(ctx, tx, key, targetID)
+		if err != nil {
+			return SlotEdit{}, err
+		}
+		if slot.Edit == nil || slot.Result != SlotApplied || slot.Edit.Fence != state.Fence {
+			return SlotEdit{}, ErrStale
+		}
+		return *slot.Edit, nil
+	})
+}
+
+func (d DeploymentSlot) valid() bool {
+	return idPattern.MatchString(d.TargetID) && idPattern.MatchString(d.ClusterID) &&
+		idPattern.MatchString(d.NamespaceUID) && idPattern.MatchString(d.DeploymentUID)
+}
+
+func (c SlotChange) valid() bool {
+	return idPattern.MatchString(c.TargetID) && idPattern.MatchString(c.CommandID) && digestPattern.MatchString(c.ChangeDigest) &&
+		c.PreviousEpoch >= 0 && c.PreviousEpoch < math.MaxInt64
+}
+
+func (e SlotEdit) valid() bool {
+	return e.Slot.valid() && e.Fence.valid() && e.Fence.Revision > 0 && e.Change.valid() &&
+		e.Change.TargetID == e.Slot.TargetID && e.Epoch == e.Change.PreviousEpoch+1
+}
+
+func canonicalRolloutSlots(slots []DeploymentSlot) ([]DeploymentSlot, bool) {
+	if len(slots) != 2 || !slots[0].valid() || !slots[1].valid() ||
+		slots[0].TargetID == slots[1].TargetID || slots[0].DeploymentUID == slots[1].DeploymentUID {
+		return nil, false
+	}
+	canonical := slices.Clone(slots)
+	slices.SortFunc(canonical, func(a, b DeploymentSlot) int { return cmp.Compare(a.TargetID, b.TargetID) })
+	return canonical, true
+}
+
+func (o *FenceOwner) hasRolloutInventory(inventory []store.FenceTarget) bool {
+	return len(o.config.RolloutSlots) == 2 && o.config.SlotSettlement != nil &&
+		slices.Contains(inventory, store.FenceTarget{Kind: "workloads", TargetID: o.config.RolloutSlots[0].TargetID}) &&
+		slices.Contains(inventory, store.FenceTarget{Kind: "workloads", TargetID: o.config.RolloutSlots[1].TargetID})
+}
+
+func (o *FenceOwner) matchesRollout(slots []rolloutSlot) bool {
+	return len(slots) == 2 && len(o.config.RolloutSlots) == len(slots) &&
+		slots[0].DeploymentSlot == o.config.RolloutSlots[0] && slots[1].DeploymentSlot == o.config.RolloutSlots[1]
+}
+
+func (o *FenceOwner) currentRolloutSlot(ctx context.Context, tx pgx.Tx, key routeKey, targetID string) (rolloutSlot, error) {
+	slots, err := readRolloutSlots(ctx, tx, key)
+	if err != nil {
+		return rolloutSlot{}, err
+	}
+	if !o.matchesRollout(slots) {
+		return rolloutSlot{}, ErrConflict
+	}
+	for _, slot := range slots {
+		if slot.TargetID == targetID {
+			return slot, nil
+		}
+	}
+	return rolloutSlot{}, ErrInvalid
+}
+
+func readRolloutSlots(ctx context.Context, tx pgx.Tx, key routeKey) ([]rolloutSlot, error) {
+	const query = `SELECT target_id, cluster_id, namespace_uid, deployment_uid, epoch, edit, COALESCE(result, ''), settled_at
+		FROM ONLY iori_route.rollout_slots WHERE scope_key = $1 ORDER BY target_id LIMIT 3`
+	rows, err := tx.Query(ctx, query, key.id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var slots []rolloutSlot
+	for rows.Next() {
+		var slot rolloutSlot
+		if err := rows.Scan(&slot.TargetID, &slot.ClusterID, &slot.NamespaceUID, &slot.DeploymentUID,
+			&slot.Epoch, &slot.Edit, &slot.Result, &slot.SettledAt); err != nil {
+			return nil, err
+		}
+		if !slot.DeploymentSlot.valid() || (slot.Epoch == 0) != (slot.Edit == nil) ||
+			(slot.Result == "") != (slot.SettledAt == nil) ||
+			(slot.SettledAt != nil && (slot.Edit == nil || slot.SettledAt.Unix() <= 0 ||
+				slot.Result != SlotApplied && slot.Result != SlotStopped)) ||
+			(slot.Edit != nil && (!slot.Edit.valid() || slot.Edit.Slot != slot.DeploymentSlot || slot.Edit.Epoch != slot.Epoch)) {
+			return nil, ErrUnavailable
+		}
+		slots = append(slots, slot)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(slots) != 0 && (len(slots) != 2 || slots[0].DeploymentUID == slots[1].DeploymentUID) {
+		return nil, ErrUnavailable
+	}
+	return slots, nil
+}
+
+func slotCarriesTraffic(ctx context.Context, tx pgx.Tx, key routeKey, state routeState, deploymentUID string) (bool, error) {
+	// Each request keeps the provenance of the publication that admitted it.
+	// Missing provenance is ambiguous even if the current pool is empty.
+	const query = `SELECT EXISTS (
+		SELECT FROM (SELECT $2::text AS command_id, backend.value AS backend FROM pg_catalog.jsonb_array_elements($3::jsonb) AS backend(value)
+			UNION ALL SELECT pool_command_id, backend FROM ONLY iori_route.requests WHERE scope_key = $1 AND NOT completed) AS traffic
+		LEFT JOIN ONLY iori_route.commands AS commands ON commands.scope_key = $1 AND commands.command_id = traffic.command_id
+		LEFT JOIN ONLY iori_route.rollout_slots AS slot ON slot.scope_key = $1
+			AND slot.deployment_uid = commands.workload_provenance->>'WorkloadUID'
+		WHERE slot.deployment_uid IS NULL OR slot.deployment_uid = $4
+			OR traffic.backend->>'ClusterID' IS DISTINCT FROM slot.cluster_id
+			OR traffic.backend->>'NamespaceUID' IS DISTINCT FROM slot.namespace_uid
+			OR NOT EXISTS (SELECT FROM pg_catalog.jsonb_array_elements(commands.workload_provenance->'Instances') AS item(value)
+				WHERE item.value->'Backend' = traffic.backend))`
+	var blocked bool
+	err := tx.QueryRow(ctx, query, key.id, state.poolCommandID, state.pool, deploymentUID).Scan(&blocked)
+	return blocked, err
+}
+
+// qualifyRolloutPublication runs under the same lock as reservation and is
+// also called for legacy Store.SwitchPool and Store.Restore entry points.
+func checkRolloutPublication(ctx context.Context, tx pgx.Tx, key routeKey, command poolCommand, change poolChange, evidence *PoolEvidence) error {
+	if command == withdrawRoute {
+		return nil
+	}
+	slots, err := readRolloutSlots(ctx, tx, key)
+	if err != nil || len(slots) == 0 {
+		return err
+	}
+	if evidence == nil || evidence.WorkloadUID == "" || evidence.SlotEpoch < 1 ||
+		evidence.ValidFrom.IsZero() || evidence.ValidFrom.After(evidence.ObservedAt) {
+		return ErrConflict
+	}
+	for _, slot := range slots {
+		if slot.DeploymentUID != evidence.WorkloadUID {
+			continue
+		}
+		if slot.Edit != nil && slot.Result == "" {
+			return ErrConflict
+		}
+		if slot.Edit == nil || slot.Result != SlotApplied || slot.Edit.Fence != change.Fence || slot.Epoch != evidence.SlotEpoch ||
+			!evidence.ValidFrom.After(*slot.SettledAt) {
+			return ErrStale
+		}
+		for _, backend := range change.Pool {
+			if backend.ClusterID != slot.ClusterID || backend.NamespaceUID != slot.NamespaceUID {
+				return ErrConflict
+			}
+		}
+		return nil
+	}
+	return ErrConflict
+}

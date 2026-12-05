@@ -138,6 +138,26 @@ $pool_links$;
 
 CREATE INDEX IF NOT EXISTS commands_scope_edge_version ON iori_route.commands (scope_key, edge_version);
 
+CREATE TABLE IF NOT EXISTS iori_route.rollout_slots (
+    scope_key text COLLATE "C" NOT NULL CONSTRAINT rollout_slots_scope_fk REFERENCES iori_route.routes (scope_key),
+    target_id text COLLATE "C" NOT NULL CHECK (target_id ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'),
+    position smallint NOT NULL CHECK (position IN (1, 2)),
+    cluster_id text COLLATE "C" NOT NULL CHECK (cluster_id ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'),
+    namespace_uid text COLLATE "C" NOT NULL CHECK (namespace_uid ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'),
+    deployment_uid text COLLATE "C" NOT NULL CHECK (deployment_uid ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'),
+    epoch bigint NOT NULL DEFAULT 0 CHECK (epoch >= 0),
+    edit jsonb CHECK (pg_catalog.jsonb_typeof(edit) = 'object'),
+    result text COLLATE "C" CHECK (result IN ('applied', 'stopped')),
+    settled_at timestamptz CHECK (settled_at >= '1970-01-01 00:00:01+00'::timestamptz
+        AND settled_at < '10000-01-01 00:00:00+00'::timestamptz),
+    CONSTRAINT rollout_slots_pkey PRIMARY KEY (scope_key, target_id),
+    CONSTRAINT rollout_slots_position_key UNIQUE (scope_key, position),
+    CONSTRAINT rollout_slots_deployment_key UNIQUE (cluster_id, namespace_uid, deployment_uid),
+    CONSTRAINT rollout_slots_scope_uid_key UNIQUE (scope_key, deployment_uid),
+    CONSTRAINT rollout_slots_edit_state CHECK ((epoch = 0) = (edit IS NULL)
+        AND (result IS NULL) = (settled_at IS NULL) AND (edit IS NOT NULL OR result IS NULL))
+);
+
 CREATE TABLE IF NOT EXISTS iori_route.retired_snapshots (
     scope_key text COLLATE "C" NOT NULL REFERENCES iori_route.routes (scope_key),
     snapshot_id text COLLATE "C" NOT NULL CHECK (snapshot_id ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'),
@@ -235,12 +255,59 @@ $completion$;
 
 CREATE OR REPLACE FUNCTION iori_route.clear_legacy_pool_provenance()
 RETURNS trigger
-LANGUAGE plpgsql
+LANGUAGE plpgsql SECURITY INVOKER
 SET search_path = pg_catalog, pg_temp
 AS $clear_legacy_pool_provenance$
 BEGIN
     IF NEW.pool_command_id IS NOT DISTINCT FROM OLD.pool_command_id THEN
         NEW.pool_command_id := NULL;
+    END IF;
+    IF NOT EXISTS (
+        SELECT FROM ONLY iori_route.rollout_slots AS enrolled WHERE enrolled.scope_key = NEW.scope_key
+    ) THEN
+        RETURN NEW;
+    END IF;
+    IF NOT OLD.opened OR NEW.opened IS DISTINCT FROM OLD.opened
+        OR (NEW.generation, NEW.revision, NEW.targets_digest, NEW.controller_id, NEW.barrier_digest) IS DISTINCT FROM
+            (OLD.generation, OLD.revision, OLD.targets_digest, OLD.controller_id, OLD.barrier_digest)
+        OR NEW.edge_version::numeric IS DISTINCT FROM OLD.edge_version::numeric + 1 THEN
+        RAISE EXCEPTION 'route pool changes require the current open fence and next edge version' USING ERRCODE = 'check_violation';
+    END IF;
+    IF NEW.pool = '[]'::jsonb THEN
+        IF (NEW.pool_command_id IS NULL AND NEW.withdrawn_fence_revision = NEW.revision
+            AND NEW.removed_at_revision BETWEEN 2 AND NEW.revision) IS NOT TRUE THEN
+            RAISE EXCEPTION 'a rollout route requires an exact withdrawal to empty the pool' USING ERRCODE = 'check_violation';
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF NOT EXISTS (
+        SELECT FROM ONLY iori_route.commands AS publication
+        JOIN ONLY iori_route.rollout_slots AS slot ON slot.scope_key = publication.scope_key
+            AND slot.deployment_uid = publication.workload_provenance->>'WorkloadUID'
+        WHERE publication.scope_key = NEW.scope_key AND publication.command_id = NEW.pool_command_id
+            AND publication.edge_version = NEW.edge_version AND slot.result = 'applied'
+            AND slot.edit #> '{Fence,Generation}' = pg_catalog.to_jsonb(NEW.generation)
+            AND slot.edit #> '{Fence,Revision}' = pg_catalog.to_jsonb(NEW.revision)
+            AND slot.edit #> '{Fence,TargetsDigest}' = pg_catalog.to_jsonb(NEW.targets_digest)
+            AND slot.edit #> '{Fence,ControllerID}' = pg_catalog.to_jsonb(NEW.controller_id)
+            AND pg_catalog.jsonb_typeof(publication.workload_provenance->'WorkloadUID') = 'string'
+            AND CASE WHEN pg_catalog.jsonb_typeof(publication.workload_provenance->'SlotEpoch') = 'number'
+                AND (publication.workload_provenance->>'SlotEpoch') COLLATE "C" ~ '^[1-9][0-9]{0,18}$'
+                THEN (publication.workload_provenance->>'SlotEpoch')::numeric = slot.epoch ELSE false END
+            AND CASE WHEN (publication.workload_provenance->>'ValidFrom') COLLATE "C" ~
+                    '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
+                AND pg_catalog.pg_input_is_valid(publication.workload_provenance->>'ValidFrom', 'timestamptz')
+                THEN (publication.workload_provenance->>'ValidFrom')::timestamptz > slot.settled_at ELSE false END
+            AND pg_catalog.jsonb_array_length(publication.workload_provenance->'Instances') = pg_catalog.jsonb_array_length(NEW.pool)
+            AND NOT EXISTS (
+                SELECT FROM pg_catalog.jsonb_array_elements(NEW.pool) AS backend(value)
+                WHERE backend.value->>'ClusterID' IS DISTINCT FROM slot.cluster_id
+                    OR backend.value->>'NamespaceUID' IS DISTINCT FROM slot.namespace_uid
+                    OR (SELECT pg_catalog.count(*) FROM pg_catalog.jsonb_array_elements(publication.workload_provenance->'Instances') AS instance(value)
+                        WHERE instance.value->'Backend' = backend.value) <> 1
+            )
+    ) THEN
+        RAISE EXCEPTION 'route pool requires provenance from the settled rollout slot' USING ERRCODE = 'check_violation';
     END IF;
     RETURN NEW;
 END
@@ -821,11 +888,13 @@ CREATE OR REPLACE TRIGGER require_durable_write BEFORE INSERT OR UPDATE ON iori_
     FOR EACH ROW EXECUTE FUNCTION iori_route.require_durable_write();
 CREATE OR REPLACE TRIGGER stamp_closed_fence BEFORE INSERT OR UPDATE ON iori_route.routes
     FOR EACH ROW EXECUTE FUNCTION iori_route.stamp_closed_fence();
-CREATE OR REPLACE TRIGGER clear_legacy_pool_provenance BEFORE UPDATE OF pool ON iori_route.routes
+CREATE OR REPLACE TRIGGER clear_legacy_pool_provenance BEFORE UPDATE OF pool, pool_command_id ON iori_route.routes
     FOR EACH ROW EXECUTE FUNCTION iori_route.clear_legacy_pool_provenance();
 CREATE OR REPLACE TRIGGER require_durable_write BEFORE INSERT ON iori_route.commands
     FOR EACH ROW EXECUTE FUNCTION iori_route.require_durable_write();
 CREATE OR REPLACE TRIGGER require_durable_write BEFORE INSERT OR UPDATE ON iori_route.requests
+    FOR EACH ROW EXECUTE FUNCTION iori_route.require_durable_write();
+CREATE OR REPLACE TRIGGER require_durable_write BEFORE INSERT OR UPDATE ON iori_route.rollout_slots
     FOR EACH ROW EXECUTE FUNCTION iori_route.require_durable_write();
 CREATE OR REPLACE TRIGGER require_durable_write BEFORE INSERT ON iori_route.retired_snapshots
     FOR EACH ROW EXECUTE FUNCTION iori_route.require_durable_write();
@@ -841,6 +910,7 @@ ALTER TABLE iori_route.routes ENABLE ALWAYS TRIGGER stamp_closed_fence;
 ALTER TABLE iori_route.routes ENABLE ALWAYS TRIGGER clear_legacy_pool_provenance;
 ALTER TABLE iori_route.commands ENABLE ALWAYS TRIGGER require_durable_write;
 ALTER TABLE iori_route.requests ENABLE ALWAYS TRIGGER require_durable_write;
+ALTER TABLE iori_route.rollout_slots ENABLE ALWAYS TRIGGER require_durable_write;
 ALTER TABLE iori_route.retired_snapshots ENABLE ALWAYS TRIGGER require_durable_write;
 ALTER TABLE iori_route.active_starts ENABLE ALWAYS TRIGGER require_durable_write;
 ALTER TABLE iori_route.active_snapshots ENABLE ALWAYS TRIGGER require_durable_write;
@@ -867,7 +937,7 @@ DECLARE
     ledger_owner oid;
     grant_entry record;
     protected_relations oid[] := ARRAY['iori_route.retired_snapshots'::regclass, 'iori_route.snapshot_access'::regclass,
-        'iori_route.active_starts'::regclass, 'iori_route.active_snapshots'::regclass];
+        'iori_route.active_starts'::regclass, 'iori_route.active_snapshots'::regclass, 'iori_route.rollout_slots'::regclass];
     protected_functions oid[] := ARRAY['iori_route.snapshot_profile(jsonb,text)'::regprocedure,
         'iori_route.read_retired(text,jsonb,text[])'::regprocedure,
         'iori_route.capture_retired(text,jsonb,bigint,bigint,bigint,text,text,text)'::regprocedure,
@@ -887,7 +957,7 @@ BEGIN
             SELECT FROM pg_catalog.pg_proc AS routine
             WHERE routine.oid = ANY (protected_functions) AND routine.proowner <> ledger_owner
         ) THEN
-        RAISE EXCEPTION 'the route snapshot objects must belong to the ledger schema owner';
+        RAISE EXCEPTION 'the protected route objects must belong to the ledger schema owner';
     END IF;
 
     FOR grant_entry IN
@@ -932,6 +1002,10 @@ GRANT UPDATE (generation, revision, targets_digest, controller_id, opened, barri
     removed_at_revision, withdrawn_fence_revision, closed_at, pool_command_id)
     ON iori_route.routes TO iori_route_runtime;
 GRANT UPDATE (completed, http_outcome) ON iori_route.requests TO iori_route_runtime;
+GRANT SELECT ON iori_route.rollout_slots TO iori_route_runtime;
+GRANT INSERT (scope_key, target_id, position, cluster_id, namespace_uid, deployment_uid)
+    ON iori_route.rollout_slots TO iori_route_runtime;
+GRANT UPDATE (epoch, edit, result, settled_at) ON iori_route.rollout_slots TO iori_route_runtime;
 GRANT EXECUTE ON FUNCTION iori_route.snapshot_profile(jsonb, text)
     TO iori_route_snapshot_reader, iori_route_snapshot_collector;
 GRANT EXECUTE ON FUNCTION iori_route.read_retired(text, jsonb, text[]) TO iori_route_snapshot_reader;

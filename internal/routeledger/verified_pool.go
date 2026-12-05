@@ -46,6 +46,9 @@ type PoolEvidence struct {
 	TargetID, ComponentID, SnapshotID string
 	ObservedAt                        time.Time
 	Instances                         []RouteInstance
+	WorkloadUID                       string    `json:",omitempty"`
+	ValidFrom                         time.Time `json:",omitzero"`
+	SlotEpoch                         int64     `json:",omitempty"` // Observed by the trusted workload sampler.
 }
 
 // PoolAuthority independently verifies the approved workload identities and
@@ -210,7 +213,7 @@ func verifiedBackends(evidence *PoolEvidence, query PoolQuery) ([]Backend, bool)
 	ids := query.Selection.InstanceIDs
 	if evidence == nil || len(evidence.Instances) != len(ids) ||
 		!idPattern.MatchString(evidence.TargetID) || !idPattern.MatchString(evidence.ComponentID) ||
-		!idPattern.MatchString(evidence.SnapshotID) || !evidence.ObservedAt.Equal(query.Selection.ObservedAt) {
+		!idPattern.MatchString(evidence.SnapshotID) || !evidence.ObservedAt.Equal(query.Selection.ObservedAt) || evidence.SlotEpoch < 0 {
 		return nil, false
 	}
 	var backends []Backend
