@@ -108,7 +108,7 @@ GOWORK=off go test -race -mod=readonly -count=1 ./internal/apiconfig ./internal/
 
 ### Собрать и проверить пакет компонентов
 
-На Linux с Go `1.26.8` возьмите полный SHA исходной ревизии из записи сборки и откройте checkout этой ревизии. Нужны Git, Bash, GNU coreutils, tar и Python 3.11 или новее, а также доступ к тем же закреплённым зависимостям, что и при сборке контракта. Сборщик берёт файлы из Git-объекта и выдаёт три исполняемых файла для Linux amd64 (`bin/iori`, `bin/iori-admin`, `bin/iori-launch`) и OCI layout для `iori-migrate`, `iori-portal`, `iori-registry-owner`, `iori-wal-owner`, `iori-vault-role-owner`, `iori-workload-readback`, `iori-launch-init` и `iori-launch-admission`. Укажите ещё не существующий каталог назначения. [Сборка контракта](#1-собрать-и-проверить-контракт-локально)
+На Linux с Go `1.26.8` возьмите полный SHA исходной ревизии из записи сборки и откройте checkout этой ревизии. Нужны Git, Bash, GNU coreutils, tar и Python 3.11 или новее, а также доступ к тем же закреплённым зависимостям, что и при сборке контракта. Сборщик берёт файлы из Git-объекта и выдаёт три исполняемых файла для Linux amd64 (`bin/iori`, `bin/iori-admin`, `bin/iori-launch`) и OCI layout для `iori-migrate`, `iori-portal`, `iori-registry-owner`, `iori-wal-owner`, `iori-vault-role-owner`, `iori-workload-readback`, `iori-workload-plan-owner`, `iori-launch-init` и `iori-launch-admission`. Укажите ещё не существующий каталог назначения. [Сборка контракта](#1-собрать-и-проверить-контракт-локально)
 
 ```bash
 ./scripts/build-release-components.sh "$IORI_REVISION" "$IORI_BUNDLE"
@@ -117,11 +117,11 @@ python3 scripts/verify-release-components.py "$IORI_BUNDLE" --revision "$IORI_RE
 
 В `release.json` записаны ревизия, digest образов, SHA-256 исполняемых файлов и материалов сборки. `SHA256SUMS` охватывает файлы пакета. Перед использованием пакета с внешнего носителя сверьте подписанное происхождение из доверенного канала выпуска и исходный SHA. Проверка содержимого сверяет байты с паспортом, включая OCI-граф каждого образа. Инвентарь Go-модулей помогает собрать SBOM полного кандидата.
 
-Начиная с v4 пакеты включают `contracts/kaname-installation.iam.yaml` для начальной доставки и `contracts/kaname-catalog.iam.yaml` для Plan/Apply. Начиная с v5 они включают `contracts/workload-readback.sql` для отдельной базы истории workload, с v7 — `bin/iori-launch`, с v8 — OCI `iori-launch-init`. Проверяющий сверяет байты внутри init-образа с `bin/iori-launch` и точку входа с `/iori-launch --install`. Пакет v9 добавляет отдельный OCI `iori-launch-admission` для внешней площадки. Для ранее собранного пакета без манифестов Kaname возьмите их из точной исходной редакции и проверьте по паспорту установки. [Манифесты Kaname](../../deploy/kaname/README.md) · [Установка webhook launcher](launcher-admission.md)
+Начиная с v4 пакеты включают `contracts/kaname-installation.iam.yaml` для начальной доставки и `contracts/kaname-catalog.iam.yaml` для Plan/Apply. Начиная с v5 они включают `contracts/workload-readback.sql` для отдельной базы истории workload, с v7 — `bin/iori-launch`, с v8 — OCI `iori-launch-init`. Проверяющий сверяет байты внутри init-образа с `bin/iori-launch` и точку входа с `/iori-launch --install`. Пакет v9 добавляет OCI `iori-launch-admission`, v10 добавляет OCI `iori-workload-plan-owner` и `contracts/workload-plans.sql`. Для ранее собранного пакета без манифестов Kaname возьмите их из точной исходной редакции и проверьте по паспорту установки. [Манифесты Kaname](../../deploy/kaname/README.md) · [Установка webhook launcher](launcher-admission.md)
 
 ### Проверить подписанные материалы выпуска
 
-Для пакетов форматов v2–v9 храните отдельный каталог доказательств. Сканер собирает SPDX 2.3 для каждого исполняемого файла и образа. Доверенная среда сборки выпускает SLSA Build Provenance для каждого из этих компонентов. Для OCI subject — SHA-256 байтов манифеста из пакета, для двоичного компонента — SHA-256 исполняемого файла. Используйте имя компонента из `release.json` и один subject в каждом in-toto Statement v1. [SLSA Build Provenance](https://slsa.dev/spec/v1.2/build-provenance)
+Для пакетов форматов v2–v10 храните отдельный каталог доказательств. Сканер собирает SPDX 2.3 для каждого исполняемого файла и образа. Доверенная среда сборки выпускает SLSA Build Provenance для каждого из этих компонентов. Для OCI subject — SHA-256 байтов манифеста из пакета, для двоичного компонента — SHA-256 исполняемого файла. Используйте имя компонента из `release.json` и один subject в каждом in-toto Statement v1. [SLSA Build Provenance](https://slsa.dev/spec/v1.2/build-provenance)
 
 Сборщик формирует `buildDefinition` и `runDetails` по фактической CI-сборке. В `resolvedDependencies` фиксируется исходный репозиторий с `digest.gitCommit`. Для Linux/amd64 используйте Syft `v1.57.2` и Cosign `v3.1.6` с проверенными контрольными суммами. Проверяющему также нужен OpenSSL для разбора открытых ключей. В `IORI_SIGNING_CONFIG` задайте утверждённый файл сервисов подписи. Для профиля `private` создайте файл без удалённых сервисов командой `"$COSIGN" signing-config create --out "$IORI_SIGNING_CONFIG"`. [Выпуск Syft](https://github.com/anchore/syft/releases/tag/v1.57.2) · [Выпуск Cosign](https://github.com/sigstore/cosign/releases/tag/v3.1.6)
 
@@ -423,6 +423,23 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-readback --
 Kubernetes-читателю дайте точечный `get` на Namespace аккаунта и ServiceAccount приложения. Для ServiceAccount используйте имя приложения в Role конкретного Namespace. Предоставьте `readTokenFile` через защищённый том. В поставляемом Deployment автоматическое монтирование токена выключено. Для чтения из того же кластера укажите выделенный ServiceAccount и явную проекцию токена с аудиторией Kubernetes API. Токен перечитывается при каждой проверке. Удостоверению Vault выдайте `read` на `sys/mounts/auth/<kubernetesMount>`, `auth/<kubernetesMount>/role/<role>` и `sys/policies/acl/<policy>` для установленных объектов. Обновление учётных данных Vault и mTLS требует перезапуска процесса. Все файлы и TLS-адреса указывает оператор установки. [Договор подтверждения экземпляров](../product/production/platform-adapters.md#формат-закрытого-интерфейса) · [Чтение метаданных auth mount](https://developer.hashicorp.com/vault/api-docs/system/auth#read-auth-method-configuration)
 
 Проверка `rollout status` подтверждает запуск слушателей. Для проверки готовности истории опубликуйте известный снимок в изолированной области и прочитайте его с удостоверением Iori. При закрытом допуске WAL уже запущенный сервис отдаёт недоступность и восстанавливает подтверждение после открытия нового допуска.
+
+### Владелец утверждённых планов workload D6
+
+Для `iori-workload-plan-owner` подготовьте отдельную базу PostgreSQL в UTF-8, группу `iori_workload_plan_runtime` с `NOLOGIN` и узкую login-роль в этой группе. Владелец схемы применяет `contracts/workload-plans.sql`. Оператор выдаёт группе `EXECUTE` на `pg_catalog.pg_control_system()` в этой базе. Приложение проверяет роль при каждом подключении. Для подтверждения записи и чтения, включая подтверждённое отсутствие, укажите авторитетный primary и владельца удалённой границы WAL.
+
+Положите `config.json` и защищённые файлы в `iori-workload-plan-owner-material`. Используйте абсолютные пути под `/var/run/iori/workload-plan-owner`. Задайте `version=1`, `installationId`, `timeout` до `3s`, `database` с `dsnFile` и `caFile`, `wal` по схеме `platform.wal`. `reader` и `publisher` содержат `address`, `certificateFile`, `keyFile` и `clientCAFile` для портов `8443` и `9443` соответственно. В `readers` и `provisioners` перечислите отдельные `peerUri` и `scopes` из `{accountId,projectId,targetIds}`. Область читателя охватывает назначенные ему планы и их закрытые поля `render[]`.
+
+В `fenceOwners` закрепите для каждого `targetId` адрес и mTLS действующего владельца ограждения (`origin`, `peerUri`, `tls`). Удостоверение этого исходящего чтения отличается от всех клиентских удостоверений сервиса планов. Владелец ограждения подтверждает точный защищённый инвентарь для активных `g/r` и выпускает свежие наблюдения из журнала эффектов. В `profileAuthorities[].planOwner` сервиса чтения истории укажите `iori-workload-plan-owner` с отдельной парой для чтения.
+
+```bash
+python3 scripts/render-release-components.py workload-plan-owner --release "$IORI_BUNDLE/release.json" \
+  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_WORKLOAD_PLAN_OWNER_REPOSITORY" > workload-plan-owner-k8s.json
+kubectl apply -f workload-plan-owner-k8s.json
+kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-plan-owner --timeout=2m
+```
+
+Провижионер публикует утверждённый план через `iori-workload-plan-owner-publisher`. Для проверки установки повторите ту же публикацию после потери ответа, прочитайте план через `iori-workload-plan-owner` и сверьте исходные `snapshotId` и `measuredAt`. При закрытии ограждения чтение и подтверждение публикации прекращаются. [Протокол утверждения плана](../product/production/platform-adapters.md#публикация-утверждённого-плана-workload)
 
 ### Портал браузерного входа
 

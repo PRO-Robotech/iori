@@ -136,12 +136,12 @@ func (s *PostgresStore) PutApprovedWorkloadPlan(ctx context.Context, record effe
 	err = store.WithWAL(ctx, s.pool, s.authority, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
 		const insert = `INSERT INTO iori_workload_plan.approved_plans (` + planKey + `, profile_id, data)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-			ON CONFLICT (` + planKey + `) DO NOTHING RETURNING approved_at`
+			ON CONFLICT (` + planKey + `) DO NOTHING RETURNING approved_at, pg_catalog.clock_timestamp()`
 		args := append(selectionArgs(record.Selection), record.Selection.ProfileID, []byte(record.Data))
-		var approved time.Time
-		err := tx.QueryRow(ctx, insert, args...).Scan(&approved)
+		var approved, read time.Time
+		err := tx.QueryRow(ctx, insert, args...).Scan(&approved, &read)
 		if !errors.Is(err, pgx.ErrNoRows) {
-			record.ApprovedAt = approved.UTC()
+			record.ApprovedAt, record.ReadAt = approved.UTC(), read.UTC()
 			return true, err
 		}
 		// READ COMMITTED takes a new snapshot after the unique index has
@@ -156,7 +156,7 @@ func (s *PostgresStore) PutApprovedWorkloadPlan(ctx context.Context, record effe
 		record = *stored
 		return true, nil
 	})
-	if err != nil || !validApprovalTime(record.ApprovedAt) {
+	if err != nil || !validApprovalTime(record.ApprovedAt) || !validApprovalTime(record.ReadAt) || record.ReadAt.Before(record.ApprovedAt) {
 		return effectreadback.ApprovedWorkloadPlan{}, errPlanStore
 	}
 	if conflict {
@@ -185,15 +185,15 @@ func (s *PostgresStore) FindApprovedWorkloadPlan(ctx context.Context, selection 
 }
 
 func findPlan(ctx context.Context, tx pgx.Tx, selection effectreadback.WorkloadProfileQuery) (*effectreadback.ApprovedWorkloadPlan, error) {
-	const lookup = `SELECT profile_id, data, approved_at FROM iori_workload_plan.approved_plans
+	const lookup = `SELECT profile_id, data, approved_at, pg_catalog.clock_timestamp() FROM iori_workload_plan.approved_plans
 		WHERE ` + planPredicate + ` AND ($11 = '' OR profile_id = $11)`
 	record := effectreadback.ApprovedWorkloadPlan{Selection: selection}
 	err := tx.QueryRow(ctx, lookup, append(selectionArgs(selection), selection.ProfileID)...).Scan(
-		&record.Selection.ProfileID, &record.Data, &record.ApprovedAt)
+		&record.Selection.ProfileID, &record.Data, &record.ApprovedAt, &record.ReadAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
-	if err != nil || !validApprovalTime(record.ApprovedAt) {
+	if err != nil || !validApprovalTime(record.ApprovedAt) || !validApprovalTime(record.ReadAt) || record.ReadAt.Before(record.ApprovedAt) {
 		return nil, errPlanStore
 	}
 	canonical, err := effectreadback.CanonicalApprovedWorkloadPlan(record)
@@ -201,6 +201,7 @@ func findPlan(ctx context.Context, tx pgx.Tx, selection effectreadback.WorkloadP
 		return nil, errPlanStore
 	}
 	record.ApprovedAt = record.ApprovedAt.UTC()
+	record.ReadAt = record.ReadAt.UTC()
 	return &record, nil
 }
 

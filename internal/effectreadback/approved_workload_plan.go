@@ -18,6 +18,7 @@ type ApprovedWorkloadPlan struct {
 	Selection  WorkloadProfileQuery
 	Data       json.RawMessage
 	ApprovedAt time.Time
+	ReadAt     time.Time
 }
 
 // ErrWorkloadPlanConflict means a different plan already occupies the exact

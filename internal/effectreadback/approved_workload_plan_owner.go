@@ -178,7 +178,8 @@ func (o *approvedWorkloadPlanOwner) publish(ctx context.Context, w http.Response
 		http.Error(w, "plan conflicts with an approved record", http.StatusConflict)
 		return
 	}
-	if saved.Selection != selection || !bytes.Equal(saved.Data, data) || !validSnapshotTime(saved.ApprovedAt) || saved.ApprovedAt.After(time.Now()) {
+	if saved.Selection != selection || !bytes.Equal(saved.Data, data) || !validSnapshotTime(saved.ApprovedAt) ||
+		!validSnapshotTime(saved.ReadAt) || saved.ReadAt.Before(saved.ApprovedAt) {
 		planOwnerUnavailable(w)
 		return
 	}
@@ -319,31 +320,35 @@ func (o *approvedWorkloadPlanOwner) readItem(ctx context.Context, item workloadR
 	}
 	if plan == nil {
 		result.Result = statusevidence.MissingOrMismatch
-	} else if value := approvedPlanValue(*plan, selection, time.Now().UTC()); value != nil {
+	} else if value := approvedPlanValue(*plan, selection); value != nil {
 		result.Result, result.Value = statusevidence.Confirmed, value
 	}
 	return result
 }
 
-func approvedPlanValue(plan ApprovedWorkloadPlan, selection WorkloadProfileQuery, now time.Time) *wireValue {
+func approvedPlanValue(plan ApprovedWorkloadPlan, selection WorkloadProfileQuery) *wireValue {
 	if selection.ProfileID == "" {
 		selection.ProfileID = plan.Selection.ProfileID
 	}
-	if plan.Selection != selection || !validSnapshotTime(plan.ApprovedAt) || plan.ApprovedAt.After(now) {
+	if plan.Selection != selection || !validSnapshotTime(plan.ApprovedAt) || !validSnapshotTime(plan.ReadAt) || plan.ReadAt.Before(plan.ApprovedAt) {
 		return nil
 	}
 	canonical, err := CanonicalApprovedWorkloadPlan(plan)
 	if err != nil || !bytes.Equal(plan.Data, canonical) {
 		return nil
 	}
-	plan.ApprovedAt = plan.ApprovedAt.UTC()
-	identity, err := json.Marshal(plan)
+	approved, read := plan.ApprovedAt.UTC(), plan.ReadAt.UTC()
+	identity, err := json.Marshal(struct {
+		Selection  WorkloadProfileQuery
+		Data       json.RawMessage
+		ApprovedAt time.Time
+	}{plan.Selection, canonical, approved})
 	if err != nil {
 		return nil
 	}
 	digest := sha256.Sum256(identity)
 	return &wireValue{SnapshotID: "plan-" + hex.EncodeToString(digest[:]),
-		MeasuredAt: timestamp{plan.ApprovedAt}, ReadAt: timestamp{now}, Data: canonical}
+		MeasuredAt: timestamp{approved}, ReadAt: timestamp{read}, Data: canonical}
 }
 
 func planOwnerUnavailable(w http.ResponseWriter) {
