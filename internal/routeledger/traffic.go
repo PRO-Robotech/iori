@@ -39,9 +39,9 @@ func (s *Store) Admit(ctx context.Context, scope Scope, requestID string) (Claim
 		digest := sha256.Sum256([]byte(requestID))
 		backend := state.pool[binary.BigEndian.Uint64(digest[:8])%uint64(len(state.pool))]
 		claim := Claim{Scope: scope, Fence: state.Fence, EdgeVersion: state.EdgeVersion, RequestID: requestID, Backend: backend}
-		const insert = `INSERT INTO iori_route.requests (scope_key, request_id, backend, dispatch, completed)
-			VALUES ($1, $2, $3, $4, false) ON CONFLICT (scope_key, request_id) DO NOTHING`
-		inserted, err := tx.Exec(ctx, insert, key.id, requestID, backend, claim)
+		const insert = `INSERT INTO iori_route.requests (scope_key, request_id, backend, dispatch, completed, pool_command_id)
+			VALUES ($1, $2, $3, $4, false, $5) ON CONFLICT (scope_key, request_id) DO NOTHING`
+		inserted, err := tx.Exec(ctx, insert, key.id, requestID, backend, claim, state.poolCommandID)
 		if err != nil {
 			return Claim{}, err
 		}

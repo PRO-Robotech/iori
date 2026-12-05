@@ -124,6 +124,12 @@ func WithWAL(ctx context.Context, pool *pgxpool.Pool, authority WALAuthority, is
 	}, nil)
 }
 
+// WithWALApproval also exposes the approval used by the transaction. An
+// observation spanning separate transactions can require the same approval.
+func WithWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAuthority, isolation pgx.TxIsoLevel, access pgx.TxAccessMode, apply func(pgx.Tx, WALApproval) (bool, error)) error {
+	return withWALApproval(ctx, pool, authority, isolation, access, apply, nil)
+}
+
 // checkSnapshot, when supplied for a read-only snapshot, runs after the same
 // session has sampled the WAL boundary and returned to the pool.
 func withWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAuthority, isolation pgx.TxIsoLevel, access pgx.TxAccessMode,

@@ -360,7 +360,7 @@ def placement_owner(args, revision, digest):
 
 def retired_route_owner(args, revision, digest):
     return postgres_owner(args, revision, digest, ("config.json", *POSTGRES_OWNER_MATERIAL),
-                          optional_material=("capture-postgres-dsn",))
+                          optional_material=("capture-postgres-dsn", "probe-ca.crt"))
 
 
 def route_effect_owner(args, revision, digest):

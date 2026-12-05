@@ -30,10 +30,28 @@ type PoolQuery struct {
 	Selection PoolSelection
 }
 
+type RouteInstance struct {
+	Backend                                             Backend
+	Generation, Revision                                int64
+	ImageDigest, RuntimeImageDigest, AppliedFingerprint string
+}
+
+func (i RouteInstance) valid() bool {
+	return validBackend(i.Backend) && i.Generation > 0 && i.Revision > 0 &&
+		digestPattern.MatchString(i.ImageDigest) && digestPattern.MatchString(i.RuntimeImageDigest) &&
+		digestPattern.MatchString(i.AppliedFingerprint)
+}
+
+type PoolEvidence struct {
+	TargetID, ComponentID, SnapshotID string
+	ObservedAt                        time.Time
+	Instances                         []RouteInstance
+}
+
 // PoolAuthority independently verifies the approved workload identities and
 // current readiness of the exact selected Pods for this route and fence.
 type PoolAuthority interface {
-	AuthorizeRoutePool(context.Context, PoolQuery) ([]Backend, error)
+	AuthorizeRoutePool(context.Context, PoolQuery) (*PoolEvidence, error)
 }
 
 type VerifiedPoolCommand struct {
@@ -132,14 +150,14 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 	}}
 	publication, cancel := context.WithDeadline(ctx, selection.ObservedAt.Add(PoolObservationLifetime))
 	defer cancel()
-	backends, err := o.config.PoolAuthority.AuthorizeRoutePool(publication, query)
+	evidence, err := o.config.PoolAuthority.AuthorizeRoutePool(publication, query)
 	if err != nil {
 		return recoverReceipt(err)
 	}
 	if publication.Err() != nil {
 		return recoverReceipt(ErrUnavailable)
 	}
-	change.Pool, valid = verifiedBackends(backends, selection.InstanceIDs)
+	change.Pool, valid = verifiedBackends(evidence, query)
 	if !valid {
 		return recoverReceipt(ErrUnavailable)
 	}
@@ -151,7 +169,7 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 		if _, err := o.authorize(publication, fence, false); err != nil {
 			return 0, err
 		}
-		return o.ledger.writePoolChange(publication, tx, key, scope, command.CommandID, intent, action, change, &selection.ObservedAt)
+		return o.ledger.writePoolChange(publication, tx, key, scope, command.CommandID, intent, action, change, evidence)
 	})
 	if err == ErrUnavailable {
 		return recoverReceipt(err)
@@ -188,23 +206,29 @@ func canonicalPoolSelection(selection PoolSelection) (PoolSelection, bool) {
 	return PoolSelection{InstanceIDs: ids, ObservedAt: observedAt}, true
 }
 
-func verifiedBackends(backends []Backend, ids []string) ([]Backend, bool) {
-	if len(backends) != len(ids) {
+func verifiedBackends(evidence *PoolEvidence, query PoolQuery) ([]Backend, bool) {
+	ids := query.Selection.InstanceIDs
+	if evidence == nil || len(evidence.Instances) != len(ids) ||
+		!idPattern.MatchString(evidence.TargetID) || !idPattern.MatchString(evidence.ComponentID) ||
+		!idPattern.MatchString(evidence.SnapshotID) || !evidence.ObservedAt.Equal(query.Selection.ObservedAt) {
 		return nil, false
 	}
-	pool, valid := canonicalPool(backends)
-	if !valid {
-		return nil, false
+	var backends []Backend
+	for _, instance := range evidence.Instances {
+		if !instance.valid() || instance.Generation != query.Fence.Generation || instance.Revision != query.Fence.Revision {
+			return nil, false
+		}
+		backends = append(backends, instance.Backend)
 	}
 	remaining := make(map[string]struct{}, len(ids))
 	for _, id := range ids {
 		remaining[id] = struct{}{}
 	}
-	for _, backend := range pool {
+	for _, backend := range backends {
 		if _, present := remaining[backend.PodUID]; !present {
 			return nil, false
 		}
 		delete(remaining, backend.PodUID)
 	}
-	return pool, true
+	return canonicalPool(backends)
 }

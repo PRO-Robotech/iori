@@ -158,7 +158,7 @@ func checkPoolTransition(command poolCommand, change poolChange, state routeStat
 }
 
 func (s *Store) writePoolChange(ctx context.Context, tx pgx.Tx, key routeKey, scope Scope, commandID, intent string,
-	command poolCommand, change poolChange, observedAt *time.Time) (int64, error) {
+	command poolCommand, change poolChange, evidence *PoolEvidence) (int64, error) {
 	fence, removedAtRevision := change.Fence, change.RemovedAtRevision
 	action := DeclareRoute
 	switch command {
@@ -182,27 +182,29 @@ func (s *Store) writePoolChange(ctx context.Context, tx pgx.Tx, key routeKey, sc
 	if command == withdrawRoute {
 		episode, withdrawalFence = &removedAtRevision, &fence.Revision
 	}
-	var expiry *time.Time
-	if observedAt != nil {
-		end := observedAt.Add(PoolObservationLifetime)
-		expiry = &end
+	var publication *string
+	var observedAt, expiry *time.Time
+	if evidence != nil {
+		at := evidence.ObservedAt.UTC()
+		end := at.Add(PoolObservationLifetime)
+		publication, observedAt, expiry = &commandID, &at, &end
+	}
+	version := change.ExpectedVersion + 1
+	const record = `INSERT INTO iori_route.commands (scope_key, command_id, intent_digest, edge_version, workload_provenance)
+		VALUES ($1, $2, $3, $4, $5)`
+	if _, err := tx.Exec(ctx, record, key.id, commandID, intent, version, evidence); err != nil {
+		return 0, err
 	}
 	const update = `UPDATE ONLY iori_route.routes SET pool = $2, removed_at_revision = $3,
-		withdrawn_fence_revision = $4, edge_version = edge_version + 1
+		withdrawn_fence_revision = $4, edge_version = edge_version + 1, pool_command_id = $8
 		WHERE scope_key = $1 AND edge_version = $5
-			AND ($6::timestamptz IS NULL OR pg_catalog.clock_timestamp() <@ pg_catalog.tstzrange($6, $7, '[)'))
-		RETURNING edge_version`
-	var version int64
-	err = tx.QueryRow(ctx, update, key.id, change.Pool, episode, withdrawalFence, change.ExpectedVersion, observedAt, expiry).Scan(&version)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, ErrStale
-	}
+			AND ($6::timestamptz IS NULL OR pg_catalog.clock_timestamp() <@ pg_catalog.tstzrange($6, $7, '[)'))`
+	updated, err := tx.Exec(ctx, update, key.id, change.Pool, episode, withdrawalFence, change.ExpectedVersion, observedAt, expiry, publication)
 	if err != nil {
 		return 0, err
 	}
-	const record = `INSERT INTO iori_route.commands (scope_key, command_id, intent_digest, edge_version) VALUES ($1, $2, $3, $4)`
-	if _, err := tx.Exec(ctx, record, key.id, commandID, intent, version); err != nil {
-		return 0, err
+	if updated.RowsAffected() != 1 {
+		return 0, ErrStale
 	}
 	if observedAt != nil {
 		if err := checkPoolObservation(ctx, tx, *observedAt); err != nil {

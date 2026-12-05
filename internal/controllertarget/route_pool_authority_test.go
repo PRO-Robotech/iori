@@ -23,9 +23,18 @@ import (
 func TestRoutePoolAuthorityReadsExactCurrentWorkload(t *testing.T) {
 	f := newRoutePoolFixture(t)
 	got, err := f.authority.AuthorizeRoutePool(t.Context(), f.query)
-	want := []routeledger.Backend{f.result.Items[0].Instances[0].Backend, f.result.Items[0].Instances[1].Backend}
-	if err != nil || !slices.Equal(got, want) {
-		t.Fatalf("AuthorizeRoutePool backends = %v, error = %v, want %v", got, err, want)
+	row := f.result.Items[0]
+	if err != nil || got.TargetID != row.Target.TargetID || got.ComponentID != "web" ||
+		got.SnapshotID != row.SnapshotID || !got.ObservedAt.Equal(f.query.Selection.ObservedAt) || len(got.Instances) != len(row.Instances) {
+		t.Fatalf("AuthorizeRoutePool evidence = %+v, error = %v", got, err)
+	}
+	for i, want := range row.Instances {
+		got := got.Instances[i]
+		if got.Backend != want.Backend || got.Generation != want.Generation || got.Revision != want.Revision ||
+			got.ImageDigest != want.ImageDigest || got.RuntimeImageDigest != want.RuntimeImageDigest ||
+			got.AppliedFingerprint != want.AppliedFingerprint {
+			t.Fatalf("AuthorizeRoutePool instance = %+v, want %+v", got, want)
+		}
 	}
 	request := f.request
 	if f.reads != 1 || request.Historical || request.Scope != f.result.Scope ||
@@ -44,7 +53,7 @@ func TestRoutePoolAuthorityAllowsOwnerClockSkew(t *testing.T) {
 	row := &f.result.Items[0]
 	row.MeasuredAt = row.MeasuredAt.Add(time.Second)
 	row.ReadAt = row.MeasuredAt
-	if got, err := f.authority.AuthorizeRoutePool(t.Context(), f.query); err != nil || len(got) != 2 {
+	if got, err := f.authority.AuthorizeRoutePool(t.Context(), f.query); err != nil || len(got.Instances) != 2 {
 		t.Fatalf("AuthorizeRoutePool with owner clock skew = %v, %v", got, err)
 	}
 }

@@ -100,7 +100,8 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 			AND (role.rolsuper OR role.rolbypassrls OR role.rolcreaterole OR role.rolcreatedb OR role.rolreplication
 				OR role.rolname IN ('iori_owner', 'iori_runtime', 'iori_resolver', 'pg_database_owner',
 					'pg_read_all_data', 'pg_write_all_data', 'pg_read_server_files', 'pg_write_server_files',
-					'pg_execute_server_program', 'iori_route_snapshot_reader', 'iori_route_snapshot_collector') OR role.oid = database.datdba
+					'pg_execute_server_program', 'iori_route_snapshot_reader', 'iori_route_snapshot_collector',
+					'iori_route_active_reader', 'iori_route_active_collector') OR role.oid = database.datdba
 				OR pg_catalog.has_database_privilege(role.oid, database.oid, 'CREATE')
 				OR pg_catalog.has_schema_privilege(role.oid, schema.oid, 'CREATE')
 				OR EXISTS (
@@ -109,10 +110,11 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 				)
 				OR EXISTS (
 					SELECT FROM pg_catalog.pg_class AS relation
-					WHERE relation.relnamespace = schema.oid AND relation.relname IN ('routes', 'commands', 'requests', 'retired_snapshots', 'snapshot_access')
+					WHERE relation.relnamespace = schema.oid AND relation.relname IN
+						('routes', 'commands', 'requests', 'retired_snapshots', 'active_starts', 'active_snapshots', 'snapshot_access')
 					AND (role.oid = relation.relowner
 						OR pg_catalog.has_table_privilege(role.oid, relation.oid, 'UPDATE, DELETE, TRUNCATE, TRIGGER, MAINTAIN')
-						OR (relation.relname IN ('retired_snapshots', 'snapshot_access')
+						OR (relation.relname IN ('retired_snapshots', 'active_starts', 'active_snapshots', 'snapshot_access')
 							AND pg_catalog.has_any_column_privilege(role.oid, relation.oid, 'SELECT, INSERT, UPDATE, REFERENCES'))
 						OR EXISTS (
 							SELECT FROM pg_catalog.pg_attribute AS col
@@ -124,7 +126,7 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 				))
 		)
 		AND (
-			SELECT count(*) = 5 AND bool_and(relation.relkind = 'r' AND relation.relpersistence = 'p'
+			SELECT count(*) = 7 AND bool_and(relation.relkind = 'r' AND relation.relpersistence = 'p'
 				AND NOT relation.relrowsecurity AND NOT pg_catalog.pg_has_role(session_user, relation.relowner, 'MEMBER')
 				AND pg_catalog.has_table_privilege(session_user, relation.oid, 'SELECT')
 					IS NOT DISTINCT FROM (relation.relname IN ('routes', 'commands', 'requests'))
@@ -134,7 +136,8 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 					SELECT FROM pg_catalog.pg_trigger AS guard JOIN pg_catalog.pg_proc AS code ON code.oid = guard.tgfoid
 					WHERE guard.tgrelid = relation.oid AND guard.tgname = 'require_durable_write' AND guard.tgenabled = 'A'
 					AND guard.tgfoid = 'iori_route.require_durable_write()'::regprocedure
-					AND guard.tgtype = CASE WHEN relation.relname IN ('commands', 'retired_snapshots') THEN 7 ELSE 23 END
+					AND guard.tgtype = CASE WHEN relation.relname IN
+						('commands', 'retired_snapshots', 'active_starts', 'active_snapshots') THEN 7 ELSE 23 END
 					AND guard.tgqual IS NULL AND NOT code.prosecdef AND NOT pg_catalog.pg_has_role(session_user, code.proowner, 'MEMBER')
 					AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(code.prosrc, 'UTF8')), 'hex') = $1
 				))
@@ -158,6 +161,8 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 						WHEN 'requests' THEN 'PRIMARY KEY (scope_key, request_id)'
 						WHEN 'commands' THEN 'PRIMARY KEY (scope_key, command_id)'
 						WHEN 'retired_snapshots' THEN 'PRIMARY KEY (scope_key, snapshot_id)'
+						WHEN 'active_starts' THEN 'PRIMARY KEY (scope_key, snapshot_id)'
+						WHEN 'active_snapshots' THEN 'PRIMARY KEY (scope_key, snapshot_id)'
 						WHEN 'snapshot_access' THEN 'PRIMARY KEY (login_oid)' END
 				)
 				AND (relation.relname <> 'routes' OR EXISTS (
@@ -190,6 +195,18 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 					WHERE col.attrelid = relation.oid AND col.attname = 'snapshot'
 					AND col.attnum > 0 AND NOT col.attisdropped AND col.attnotnull AND col.atttypid = 'jsonb'::regtype
 				))
+				AND (relation.relname <> 'commands' OR EXISTS (
+					SELECT FROM pg_catalog.pg_attribute AS col
+					WHERE col.attrelid = relation.oid AND col.attname = 'workload_provenance'
+					AND col.attnum > 0 AND NOT col.attisdropped AND NOT col.attnotnull AND col.atttypid = 'jsonb'::regtype
+				))
+				AND (relation.relname NOT IN ('routes', 'requests') OR EXISTS (
+					SELECT FROM pg_catalog.pg_constraint AS link
+					WHERE link.conrelid = relation.oid AND link.confrelid = pg_catalog.to_regclass('iori_route.commands')
+						AND link.contype = 'f' AND link.convalidated AND NOT link.condeferrable
+						AND pg_catalog.pg_get_constraintdef(link.oid) =
+							'FOREIGN KEY (scope_key, pool_command_id) REFERENCES iori_route.commands(scope_key, command_id)'
+				))
 				AND NOT EXISTS (
 					SELECT FROM pg_catalog.pg_attribute AS col
 					WHERE col.attrelid = relation.oid AND col.attnum > 0 AND NOT col.attisdropped
@@ -199,7 +216,8 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 				)
 			)
 			FROM pg_catalog.pg_class AS relation
-			WHERE relation.relnamespace = schema.oid AND relation.relname IN ('routes', 'commands', 'requests', 'retired_snapshots', 'snapshot_access')
+			WHERE relation.relnamespace = schema.oid AND relation.relname IN
+				('routes', 'commands', 'requests', 'retired_snapshots', 'active_starts', 'active_snapshots', 'snapshot_access')
 		)
 		AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
 		AND pg_catalog.current_setting('server_encoding') = 'UTF8'
@@ -255,16 +273,17 @@ type routeState struct {
 	pool                   []Backend
 	removedAtRevision      *int64
 	withdrawnFenceRevision *int64
+	poolCommandID          *string
 }
 
 func lockRoute(ctx context.Context, tx pgx.Tx, key routeKey) (routeState, error) {
 	const sql = `SELECT generation, revision, targets_digest, controller_id, opened, barrier_digest, edge_version, pool,
-		removed_at_revision, withdrawn_fence_revision, closed_at
+		removed_at_revision, withdrawn_fence_revision, closed_at, pool_command_id
 		FROM ONLY iori_route.routes WHERE scope_key = $1 AND scope = $2::jsonb FOR UPDATE`
 	var state routeState
 	err := tx.QueryRow(ctx, sql, key.id, key.scope).Scan(&state.Fence.Generation, &state.Fence.Revision,
 		&state.Fence.TargetsDigest, &state.Fence.ControllerID, &state.Open, &state.barrierDigest, &state.EdgeVersion, &state.pool,
-		&state.removedAtRevision, &state.withdrawnFenceRevision, &state.closedAt)
+		&state.removedAtRevision, &state.withdrawnFenceRevision, &state.closedAt, &state.poolCommandID)
 	if err != nil {
 		return routeState{}, err
 	}
@@ -272,6 +291,7 @@ func lockRoute(ctx context.Context, tx pgx.Tx, key routeKey) (routeState, error)
 	if !ok || !slices.Equal(canonical, state.pool) || !state.Fence.valid() || state.EdgeVersion < 1 ||
 		state.Open != (state.barrierDigest != nil) || (state.barrierDigest != nil && !digestPattern.MatchString(*state.barrierDigest)) ||
 		(state.closedAt != nil && state.closedAt.Unix() <= 0) ||
+		(state.poolCommandID != nil && (len(state.pool) == 0 || !idPattern.MatchString(*state.poolCommandID))) ||
 		(state.removedAtRevision == nil) != (state.withdrawnFenceRevision == nil) {
 		return routeState{}, ErrUnavailable
 	}

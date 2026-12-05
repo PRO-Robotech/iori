@@ -38,7 +38,7 @@ func NewRoutePoolAuthority(route *RouteAuthority, evidence statusevidence.Author
 	}, nil
 }
 
-func (a *RoutePoolAuthority) AuthorizeRoutePool(ctx context.Context, query routeledger.PoolQuery) ([]routeledger.Backend, error) {
+func (a *RoutePoolAuthority) AuthorizeRoutePool(ctx context.Context, query routeledger.PoolQuery) (*routeledger.PoolEvidence, error) {
 	if a == nil || a.evidence == nil {
 		return nil, routeledger.ErrUnavailable
 	}
@@ -106,7 +106,7 @@ func (a *RoutePoolAuthority) AuthorizeRoutePool(ctx context.Context, query route
 		row.Route != nil || row.Job != nil || row.WorkloadRetirement != nil || len(row.Instances) != len(requested) {
 		return nil, routeledger.ErrUnavailable
 	}
-	backends, err := verifiedPoolBackends(scope, row.Instances, requested, image.Digest, fingerprint, component.GetBindings())
+	instances, err := verifiedPoolInstances(scope, row.Instances, requested, image.Digest, fingerprint, component.GetBindings())
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +122,10 @@ func (a *RoutePoolAuthority) AuthorizeRoutePool(ctx context.Context, query route
 	if !time.Now().Before(expiresAt) {
 		return nil, routeledger.ErrStale
 	}
-	return backends, nil
+	return &routeledger.PoolEvidence{
+		TargetID: a.workload.TargetID, ComponentID: component.GetComponentId(), SnapshotID: row.SnapshotID,
+		ObservedAt: observedAt, Instances: instances,
+	}, nil
 }
 
 func (t routeTarget) routeComponent(scope routeledger.Scope) (*ioriv1.ComponentSpec, error) {
@@ -156,14 +159,15 @@ func validPoolMeasurement(row statusevidence.ReadEvidence, observedAt, now time.
 		!row.ReadAt.After(now.Add(statusevidence.MaxFutureSkew))
 }
 
-func verifiedPoolBackends(scope statusevidence.Scope, instances []statusevidence.Instance, requested map[string]bool,
-	imageDigest, fingerprint string, bindings []*ioriv1.EnvBinding) ([]routeledger.Backend, error) {
-	backends := make([]routeledger.Backend, 0, len(instances))
+func verifiedPoolInstances(scope statusevidence.Scope, instances []statusevidence.Instance, requested map[string]bool,
+	imageDigest, fingerprint string, bindings []*ioriv1.EnvBinding) ([]routeledger.RouteInstance, error) {
+	verified := make([]routeledger.RouteInstance, 0, len(instances))
 	for _, instance := range instances {
 		backend := instance.Backend
 		if !requested[instance.InstanceID] || backend.PodUID != instance.InstanceID ||
 			!subjectPattern.MatchString(backend.ClusterID) || !subjectPattern.MatchString(backend.NamespaceUID) ||
-			(len(backends) > 0 && (backends[0].ClusterID != backend.ClusterID || backends[0].NamespaceUID != backend.NamespaceUID)) {
+			(len(verified) > 0 && (verified[0].Backend.ClusterID != backend.ClusterID ||
+				verified[0].Backend.NamespaceUID != backend.NamespaceUID)) {
 			return nil, routeledger.ErrUnavailable
 		}
 		if !instance.Ready || instance.Generation != scope.AssignmentGeneration || instance.Revision != scope.SpecRevision ||
@@ -174,7 +178,10 @@ func verifiedPoolBackends(scope statusevidence.Scope, instances []statusevidence
 			return nil, routeledger.ErrStale
 		}
 		delete(requested, instance.InstanceID)
-		backends = append(backends, backend)
+		verified = append(verified, routeledger.RouteInstance{
+			Backend: backend, Generation: instance.Generation, Revision: instance.Revision, ImageDigest: imageDigest,
+			RuntimeImageDigest: instance.RuntimeImageDigest, AppliedFingerprint: fingerprint,
+		})
 	}
-	return backends, nil
+	return verified, nil
 }

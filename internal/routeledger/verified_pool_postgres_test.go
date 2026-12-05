@@ -18,9 +18,9 @@ import (
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
-type testRoutePoolAuthority func(context.Context, PoolQuery) ([]Backend, error)
+type testRoutePoolAuthority func(context.Context, PoolQuery) (*PoolEvidence, error)
 
-func (f testRoutePoolAuthority) AuthorizeRoutePool(ctx context.Context, query PoolQuery) ([]Backend, error) {
+func (f testRoutePoolAuthority) AuthorizeRoutePool(ctx context.Context, query PoolQuery) (*PoolEvidence, error) {
 	return f(ctx, query)
 }
 
@@ -66,13 +66,24 @@ func testVerifiedPoolOwner(t *testing.T, admin *pgxpool.Pool, config *pgxpool.Co
 	a := Backend{ClusterID: "cluster-a", NamespaceUID: "namespace-a", PodUID: "pod-a"}
 	b := Backend{ClusterID: "cluster-a", NamespaceUID: "namespace-a", PodUID: "pod-b"}
 	var observations int
-	var verify testRoutePoolAuthority
+	var verify func(context.Context, PoolQuery) ([]Backend, error)
 	makeOwner := func(controller string) *FenceOwner {
 		t.Helper()
 		owner, err := NewFenceOwner(ledger, FenceOwnerConfig{Scope: scope, ControllerID: controller, Authority: assignment,
-			PoolAuthority: testRoutePoolAuthority(func(ctx context.Context, query PoolQuery) ([]Backend, error) {
+			PoolAuthority: testRoutePoolAuthority(func(ctx context.Context, query PoolQuery) (*PoolEvidence, error) {
 				observations++
-				return verify(ctx, query)
+				backends, err := verify(ctx, query)
+				if err != nil {
+					return nil, err
+				}
+				evidence := &PoolEvidence{TargetID: "workloads", ComponentID: "web", SnapshotID: "snapshot",
+					ObservedAt: query.Selection.ObservedAt}
+				for _, backend := range backends {
+					evidence.Instances = append(evidence.Instances, RouteInstance{Backend: backend,
+						Generation: query.Fence.Generation, Revision: query.Fence.Revision,
+						ImageDigest: digest, RuntimeImageDigest: digest, AppliedFingerprint: digest})
+				}
+				return evidence, nil
 			}), Signer: signer, Verifier: verifier,
 		})
 		if err != nil {
@@ -177,8 +188,8 @@ func testVerifiedPoolOwner(t *testing.T, admin *pgxpool.Pool, config *pgxpool.Co
 	assertFailure(owner, fence, command("concurrent", published.EdgeVersion), ErrStale, 1)
 	currentVersion := published.EdgeVersion + 1
 	verify = func(context.Context, PoolQuery) ([]Backend, error) { return []Backend{a, b}, nil }
-	// Receipt reads can still take ACCESS SHARE, but the final INSERT must
-	// wait after the pool UPDATE. Expiry here must roll back that UPDATE.
+	// Receipt reads can still take ACCESS SHARE, but preparing the final
+	// INSERT must wait. Expiry here must abort the entire pool transition.
 	receiptLock, err := admin.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)

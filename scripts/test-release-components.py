@@ -1054,7 +1054,10 @@ class ReleaseComponentsTest(unittest.TestCase):
                 }},
                 {"secret": {
                     "name": "route-a-material-v1", "optional": True,
-                    "items": [{"key": "capture-postgres-dsn", "path": "capture-postgres-dsn"}],
+                    "items": [
+                        {"key": "capture-postgres-dsn", "path": "capture-postgres-dsn"},
+                        {"key": "probe-ca.crt", "path": "probe-ca.crt"},
+                    ],
                 }},
             ]},
         }])

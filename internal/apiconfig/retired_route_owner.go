@@ -16,6 +16,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
+	"github.com/PRO-Robotech/iori/internal/routeprobe"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
@@ -34,6 +35,13 @@ type retiredRouteOwnerConfiguration struct {
 	Database        Database                `json:"database"`
 	CaptureDatabase *Database               `json:"captureDatabase,omitempty"`
 	WAL             WALConfig               `json:"wal"`
+	Active          *activeRouteObservation `json:"active,omitempty"`
+}
+
+type activeRouteObservation struct {
+	ComponentID string `json:"componentId"`
+	Endpoint    string `json:"endpoint"`
+	ProbeCAFile string `json:"probeCaFile,omitempty"`
 }
 
 type retiredRouteController struct {
@@ -65,8 +73,12 @@ func OpenRetiredRouteOwner(ctx context.Context, path string, kubernetes bool) (*
 	slot := cfg.Slot
 	scope := routeledger.Scope{InstallationID: cfg.InstallationID, TargetID: cfg.TargetID, RouteID: slot.RouteID, RouteVersion: slot.RouteVersion,
 		Address: store.Address{AccountID: slot.AccountID, ProjectID: slot.ProjectID, ApplicationID: slot.ApplicationID, EnvironmentID: slot.EnvironmentID}}
-	if cfg.Version != 1 || !scope.Valid() || cfg.Timeout.Value() <= 0 || cfg.Timeout.Value() > 3*time.Second {
-		return nil, nil, errors.New("retired route owner requires version 1, an exact route binding and a timeout up to 3s")
+	maxTimeout := 3 * time.Second
+	if cfg.Active != nil && cfg.Controller != nil {
+		maxTimeout = 10 * time.Second
+	}
+	if cfg.Version != 1 || !scope.Valid() || cfg.Timeout.Value() <= 0 || cfg.Timeout.Value() > maxTimeout {
+		return nil, nil, errors.New("route snapshot owner requires version 1, an exact route binding and a bounded timeout")
 	}
 	if kubernetes && !kubernetesPodPort(cfg.Listener.Address, "8443") {
 		return nil, nil, errors.New("Kubernetes retired route owner must listen on all Pod addresses on port 8443")
@@ -110,6 +122,35 @@ func OpenRetiredRouteOwner(ctx context.Context, path string, kubernetes bool) (*
 	}
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	if active := cfg.Active; active != nil {
+		options := routeledger.ActiveStoreConfig{Scope: scope, ComponentID: active.ComponentID, Endpoint: active.Endpoint,
+			ControllerID: owner.ControllerID}
+		if cfg.Controller != nil {
+			roots, err := LoadRoots(active.ProbeCAFile)
+			if err != nil {
+				return nil, nil, errors.New("active route collector requires a configured probe CA")
+			}
+			options.Probe, err = routeprobe.New(active.Endpoint, roots)
+			if err != nil {
+				return nil, nil, err
+			}
+		} else if active.ProbeCAFile != "" {
+			return nil, nil, errors.New("active route probe CA is only used by the collector")
+		}
+		ledger, err := routeledger.OpenActive(startup, database, captureDatabase, wal, options)
+		if err != nil {
+			return nil, nil, err
+		}
+		server.Handler, err = effectreadback.NewActiveRouteOwner(effectreadback.ActiveRouteOwnerConfig{
+			Scope: scope, ComponentID: active.ComponentID, Endpoint: active.Endpoint,
+			ReaderURI: owner.ReaderURI, ControllerURI: owner.ControllerURI, ControllerID: owner.ControllerID, Timeout: owner.Timeout,
+		}, ledger)
+		if err != nil {
+			ledger.Close()
+			return nil, nil, err
+		}
+		return server, ledger.Close, nil
+	}
 	ledger, err := routeledger.OpenRetired(startup, database, captureDatabase, wal, scope, owner.ControllerID)
 	if err != nil {
 		return nil, nil, err

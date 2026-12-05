@@ -646,6 +646,12 @@ func routeLedgerTestConfig(t *testing.T) (*pgxpool.Pool, *pgxpool.Config) {
 			IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'iori_route_snapshot_collector') THEN
 				CREATE ROLE iori_route_snapshot_collector NOLOGIN;
 			END IF;
+			IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'iori_route_active_reader') THEN
+				CREATE ROLE iori_route_active_reader NOLOGIN;
+			END IF;
+			IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'iori_route_active_collector') THEN
+				CREATE ROLE iori_route_active_collector NOLOGIN;
+			END IF;
 		END
 	$group$`)
 	cleanup := func(query string) {
@@ -669,7 +675,8 @@ func routeLedgerTestConfig(t *testing.T) (*pgxpool.Pool, *pgxpool.Config) {
 	}
 	routeLedgerTestExec(t, owner, string(migration), pgx.QueryExecModeSimpleProtocol)
 	routeLedgerTestExec(t, owner, `GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system()
-		TO iori_route_runtime, iori_route_snapshot_reader, iori_route_snapshot_collector`)
+		TO iori_route_runtime, iori_route_snapshot_reader, iori_route_snapshot_collector,
+			iori_route_active_reader, iori_route_active_collector`)
 	return owner, parse(login, database)
 }
 
@@ -679,6 +686,11 @@ func routeLedgerSnapshotLoginForTest(t *testing.T, admin *pgxpool.Pool, edge *pg
 	if controllerID != nil {
 		group = "iori_route_snapshot_collector"
 	}
+	return routeLedgerObserverLoginForTest(t, admin, edge, suffix, scope, controllerID, group)
+}
+
+func routeLedgerObserverLoginForTest(t *testing.T, admin *pgxpool.Pool, edge *pgxpool.Config, suffix string, scope Scope, controllerID *string, group string) *pgxpool.Config {
+	t.Helper()
 	login := "iori_route_go_" + suffix
 	quoted := pgx.Identifier{login}.Sanitize()
 	routeLedgerTestExec(t, admin, "CREATE ROLE "+quoted+" LOGIN IN ROLE "+group)
