@@ -164,7 +164,7 @@ func TestD6FixedPlacementRouteRetirements(t *testing.T) {
 		request(http.MethodGet, environmentPath, "", "").decode(t, env)
 		body := replaceBody(routeWebSpec(port, route, routeVersion), env.GetWritePrecondition())
 		op := new(operation.Operation)
-		request(http.MethodPost, environmentPath+":replaceSpec", body, fmt.Sprintf("d6-route-spec-%d", revision)).decode(t, op)
+		request(http.MethodPost, environmentPath+":replaceSpec", body, fmt.Sprintf("d6-route-replace-spec-%d", revision)).decode(t, op)
 		assertReceipt(t, op, "saved", revision)
 	}
 	assign := func(controller string, generation int64, key string) httpResult {
@@ -297,6 +297,8 @@ func TestD6FixedPlacementRouteRetirements(t *testing.T) {
 	approve(episode(fixtureRouteA, 2, 2, 3))
 	assign(controllerB, 1, "d6-route-handoff").decode(t, new(operation.Operation))
 	activate(b, controllerB, 2, 3)
+	save(fixtureRouteA, 8080, 4)
+	requireRetirement(getTarget(b, controllerB, 2, 4), fixtureRouteB, 4)
 	historical := report(2, 2, 1, 2, 0)
 	const historyKey = "d6-route-historical"
 	requireDeniedRead(b, controllerB, historyKey, historical)
@@ -305,9 +307,8 @@ func TestD6FixedPlacementRouteRetirements(t *testing.T) {
 	if routeReads.Load() != 2 {
 		t.Fatal("confirmed historical scope did not reach its effect owner")
 	}
-
-	save(fixtureRouteA, 8080, 4)
 	requireRetirement(getTarget(b, controllerB, 2, 4), fixtureRouteB, 4)
+
 	save(fixtureRouteB, 8080, 5)
 	requireRetirement(getTarget(b, controllerB, 2, 5), fixtureRouteA, 5)
 	final := report(2, 5, 2, 5, 5)
