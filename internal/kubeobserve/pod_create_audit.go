@@ -43,6 +43,24 @@ type AdmittedPodProvenance struct {
 // authenticate that source. No audit evidence is returned until the event's
 // shape matches the independently read Pod of the exact requested UID.
 func (r *PodProvenanceReader) GetAdmittedFromAudit(ctx context.Context, query PodCreateAuditQuery, trustedEvent []byte) (AdmittedPodProvenance, error) {
+	return r.getAdmittedFromAudit(ctx, query, trustedEvent, nil)
+}
+
+// VerifyAdmittedLaunch checks a caller's approved launch projection against
+// the same persisted bytes that were matched to the authentic CREATE event.
+// The verifier is trusted installation code and must not retain the raw Pod.
+func (r *PodProvenanceReader) VerifyAdmittedLaunch(ctx context.Context, query PodCreateAuditQuery, trustedEvent []byte,
+	verify func(json.RawMessage) error,
+) (AdmittedPodProvenance, error) {
+	if verify == nil {
+		return AdmittedPodProvenance{}, ErrInvalidPodProvenanceQuery
+	}
+	return r.getAdmittedFromAudit(ctx, query, trustedEvent, verify)
+}
+
+func (r *PodProvenanceReader) getAdmittedFromAudit(ctx context.Context, query PodCreateAuditQuery, trustedEvent []byte,
+	verify func(json.RawMessage) error,
+) (AdmittedPodProvenance, error) {
 	if r == nil || r.http == nil {
 		return AdmittedPodProvenance{}, ErrInvalidConfig
 	}
@@ -56,7 +74,7 @@ func (r *PodProvenanceReader) GetAdmittedFromAudit(ctx context.Context, query Po
 	}
 	persistedQuery := query.PodProvenanceQuery
 	persistedQuery.FinalCreateDigest = audit.digest
-	provenance, err := r.Get(ctx, persistedQuery)
+	provenance, err := r.get(ctx, persistedQuery, verify)
 	if err != nil {
 		return AdmittedPodProvenance{}, err
 	}

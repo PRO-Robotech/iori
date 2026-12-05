@@ -6,7 +6,6 @@ package kubeobserve
 import (
 	"context"
 	"errors"
-	"github.com/google/uuid"
 	"net"
 	"os"
 	"path/filepath"
@@ -14,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 func TestManifestRequiresSameCreateRecordAndRuntimeLifetime(t *testing.T) {
@@ -64,6 +65,134 @@ func TestManifestRequiresSameCreateRecordAndRuntimeLifetime(t *testing.T) {
 	}
 }
 
+func TestRuntimeLaunchRequiresCurrentExecOfExactManifestAttempt(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		valid       bool
+		mutate      func(*manifestFixture, *ContainerExec, *ContainerExec)
+		unavailable int
+		cancel      int
+	}{
+		{name: "same live exec and manifest", valid: true},
+		{name: "launcher hash mismatch", mutate: func(_ *manifestFixture, first, _ *ContainerExec) {
+			first.LauncherSHA256 = strings.Repeat("c", 64)
+		}},
+		{name: "application hash mismatch", mutate: func(_ *manifestFixture, first, _ *ContainerExec) {
+			first.ApplicationSHA256 = strings.Repeat("c", 64)
+		}},
+		{name: "exec belongs to another attempt", mutate: func(_ *manifestFixture, first, _ *ContainerExec) {
+			first.Key.Attempt++
+		}},
+		{name: "exec belongs to another namespace lifetime", mutate: func(_ *manifestFixture, first, _ *ContainerExec) {
+			first.Key.NamespaceUID = "recreated"
+		}},
+		{name: "exec belongs to another runtime epoch", mutate: func(_ *manifestFixture, first, _ *ContainerExec) {
+			first.Key.Scope.RuntimeEpoch = "retired"
+		}},
+		{name: "exec belongs to another boot", mutate: func(_ *manifestFixture, first, _ *ContainerExec) {
+			first.BootID = "bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee"
+		}},
+		{name: "launcher exec predates process", mutate: func(_ *manifestFixture, first, _ *ContainerExec) {
+			first.ProcessStartBootNS = first.LauncherExecBootNS + 1
+		}},
+		{name: "application exec follows no launcher", mutate: func(_ *manifestFixture, first, _ *ContainerExec) {
+			first.ApplicationExecBootNS = first.LauncherExecBootNS
+		}},
+		{name: "exec unavailable", unavailable: 1},
+		{name: "exec becomes unavailable after CRI reread", unavailable: 2},
+		{name: "exec process identity changes mid-observation", mutate: func(_ *manifestFixture, _, last *ContainerExec) {
+			last.HostPID++
+		}},
+		{name: "CRI attempt changes", mutate: func(f *manifestFixture, _, _ *ContainerExec) {
+			f.changedRuntime = true
+		}},
+		{name: "CREATE journal epoch retires", mutate: func(f *manifestFixture, _, _ *ContainerExec) {
+			f.retiredEpoch = true
+		}},
+		{name: "native daemon is replaced", mutate: func(f *manifestFixture, _, _ *ContainerExec) {
+			f.replacedDaemon = true
+		}},
+		{name: "canceled during final exec read", cancel: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newManifestFixture()
+			first := newContainerExecFact()
+			first.Key = fixture.birth.Key
+			last := first
+			pins := ExpectedExecutableDigests{LauncherSHA256: first.LauncherSHA256, ApplicationSHA256: first.ApplicationSHA256}
+			if test.mutate != nil {
+				test.mutate(fixture, &first, &last)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var reads int
+			exec := containerExecHistoryFunc(func(_ context.Context, key ManifestBirthKey) (ContainerExec, error) {
+				reads++
+				if key != fixture.birth.Key || fixture.historyCalls != reads || fixture.runtimeCalls != reads-1 ||
+					fixture.peerCalls != 1 || fixture.nativeCalls != 1 {
+					t.Fatalf("exec read %d for %+v out of order: CREATE=%d runtime=%d peer=%d native=%d", reads, key,
+						fixture.historyCalls, fixture.runtimeCalls, fixture.peerCalls, fixture.nativeCalls)
+				}
+				if reads == test.cancel {
+					cancel()
+				}
+				if reads == test.unavailable {
+					return ContainerExec{}, ErrRuntimeUnavailable
+				}
+				if reads == 1 {
+					return first, nil
+				}
+				return last, nil
+			})
+			reader := &RuntimeManifestReader{scope: fixture.scope, node: fixture.pod.NodeName, timeout: time.Second,
+				runtime: fixture, container: manifestTestNative{fixture}, history: fixture, exec: exec, checkPeer: fixture.checkPeer}
+			got, err := reader.ObserveLaunch(ctx, fixture.pod, "namespace", "app", fixture.expected, pins)
+			if !test.valid {
+				if !errors.Is(err, ErrRuntimeUnavailable) || got != (RuntimeLaunchObservation{}) {
+					t.Fatalf("inconsistent launch returned %+v, %v", got, err)
+				}
+				return
+			}
+			identity := fixture.identity
+			identity.NamespaceUID = fixture.birth.Key.NamespaceUID
+			want := RuntimeLaunchObservation{RuntimeManifestObservation: RuntimeManifestObservation{Container: identity,
+				Reference: fixture.birth.ImageReference, ManifestDigest: fixture.expected.ManifestDigest,
+				ConfigDigest: fixture.expected.ConfigDigest, BirthRecordedAt: fixture.birth.RecordedAt}, Exec: first}
+			if err != nil || got != want || reads != 2 || fixture.peerCalls != 2 {
+				t.Fatalf("joined launch returned %+v, %v; exec=%d peer=%d", got, err, reads, fixture.peerCalls)
+			}
+		})
+	}
+}
+
+func TestRuntimeLaunchRequiresTrustedExecutablePinsAndExplicitEnablement(t *testing.T) {
+	fixture := newManifestFixture()
+	reader := &RuntimeManifestReader{scope: fixture.scope, node: fixture.pod.NodeName, timeout: time.Second,
+		runtime: fixture, container: manifestTestNative{fixture}, history: fixture, checkPeer: fixture.checkPeer}
+	fact := newContainerExecFact()
+	pins := ExpectedExecutableDigests{LauncherSHA256: fact.LauncherSHA256, ApplicationSHA256: fact.ApplicationSHA256}
+	requireConfigError := func(name string, expected ExpectedExecutableDigests) {
+		t.Helper()
+		got, err := reader.ObserveLaunch(t.Context(), fixture.pod, "namespace", name, fixture.expected, expected)
+		if !errors.Is(err, ErrRuntimeConfig) || got != (RuntimeLaunchObservation{}) || fixture.peerCalls != 0 {
+			t.Fatalf("invalid launch configuration returned %+v, %v; peer=%d", got, err, fixture.peerCalls)
+		}
+	}
+	requireConfigError("app", pins)
+	reader.exec = containerExecHistoryFunc(func(_ context.Context, _ ManifestBirthKey) (ContainerExec, error) {
+		t.Fatal("invalid launch configuration or manifest-only observation reached exec history")
+		return ContainerExec{}, ErrRuntimeUnavailable
+	})
+	requireConfigError("sidecar", pins)
+	requireConfigError("app", ExpectedExecutableDigests{ApplicationSHA256: pins.ApplicationSHA256})
+	requireConfigError("app", ExpectedExecutableDigests{LauncherSHA256: pins.LauncherSHA256})
+	requireConfigError("app", ExpectedExecutableDigests{LauncherSHA256: "sha256:" + pins.LauncherSHA256, ApplicationSHA256: pins.ApplicationSHA256})
+	if got, err := reader.Observe(t.Context(), fixture.pod, "namespace", "app", fixture.expected); err != nil ||
+		got.ManifestDigest != fixture.expected.ManifestDigest {
+		t.Fatalf("manifest-only read with exec enabled returned %+v, %v", got, err)
+	}
+}
+
 func TestRuntimeSocketPinsActualProcessIncarnation(t *testing.T) {
 	socket := filepath.Join(os.TempDir(), "iori-peer-"+uuid.NewString()[:8]+".sock")
 	listener, err := net.Listen("unix", socket)
@@ -99,6 +228,7 @@ type manifestFixture struct {
 	native                                       ContainerdMetadataObservation
 	changedRuntime, retiredEpoch, replacedDaemon bool
 	historyCalls, peerCalls                      int
+	runtimeCalls, nativeCalls                    int
 }
 
 func newManifestFixture() *manifestFixture {
@@ -129,6 +259,7 @@ func (f *manifestFixture) ObserveImageConfig(context.Context, Pod, string, Expec
 }
 
 func (f *manifestFixture) Observe(context.Context, Pod, string) (RuntimeIdentity, error) {
+	f.runtimeCalls++
 	result := f.identity
 	if f.changedRuntime {
 		result.Attempt++
@@ -155,5 +286,6 @@ func (f *manifestFixture) checkPeer(context.Context) error {
 type manifestTestNative struct{ fixture *manifestFixture }
 
 func (n manifestTestNative) Observe(context.Context, RuntimeIdentity, ExpectedImageConfig) (ContainerdMetadataObservation, error) {
+	n.fixture.nativeCalls++
 	return n.fixture.native, nil
 }

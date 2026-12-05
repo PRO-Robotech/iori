@@ -83,6 +83,35 @@ func NewPodProvenanceReader(cfg PodProvenanceConfig) (*PodProvenanceReader, erro
 // pinned, the reader also verifies both live controller links and rechecks
 // the object versions. Otherwise the returned controller is Pod metadata.
 func (r *PodProvenanceReader) Get(ctx context.Context, query PodProvenanceQuery) (PodProvenance, error) {
+	return r.get(ctx, query, nil)
+}
+
+// CheckNode binds a Pod's node name to the current Node UID at this reader's
+// pinned Kubernetes API. The node reader's credential needs GET on this Node.
+func (r *PodProvenanceReader) CheckNode(ctx context.Context, name string, uid UID) error {
+	if r == nil || r.http == nil || !dnsSubdomain(name) || !visibleASCII(string(uid), 512) {
+		return ErrInvalidConfig
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+	credential, err := readCredential(ctx, r.credentials)
+	if err != nil {
+		return err
+	}
+	node, err := r.readCoreIdentity(ctx, credential, "/api/v1/nodes/"+name, "Node")
+	if err != nil {
+		return err
+	}
+	if ctx.Err() != nil {
+		return unavailable(ctx)
+	}
+	if node.name != name || node.uid != uid || node.namespace != "" || node.deletionTimestamp != nil {
+		return ErrPodProvenanceMismatch
+	}
+	return nil
+}
+
+func (r *PodProvenanceReader) get(ctx context.Context, query PodProvenanceQuery, verify func(json.RawMessage) error) (PodProvenance, error) {
 	if r == nil || r.http == nil {
 		return PodProvenance{}, ErrInvalidConfig
 	}
@@ -105,9 +134,9 @@ func (r *PodProvenanceReader) Get(ctx context.Context, query PodProvenanceQuery)
 
 	var observation PodProvenance
 	if r.deployment == nil {
-		observation, err = r.readPod(ctx, credential, query)
+		observation, err = r.readPod(ctx, credential, query, verify)
 	} else {
-		observation, err = r.readDeploymentPod(ctx, credential, query)
+		observation, err = r.readDeploymentPod(ctx, credential, query, verify)
 	}
 	if err != nil {
 		return PodProvenance{}, err
@@ -124,7 +153,7 @@ func (r *PodProvenanceReader) Get(ctx context.Context, query PodProvenanceQuery)
 	return observation, nil
 }
 
-func (r *PodProvenanceReader) readPod(ctx context.Context, credential string, query PodProvenanceQuery) (PodProvenance, error) {
+func (r *PodProvenanceReader) readPod(ctx context.Context, credential string, query PodProvenanceQuery, verify func(json.RawMessage) error) (PodProvenance, error) {
 	raw, err := r.readJSON(ctx, credential, r.coreNamespacePath()+"/pods/"+query.Name)
 	if err != nil {
 		return PodProvenance{}, err
@@ -149,6 +178,9 @@ func (r *PodProvenanceReader) readPod(ctx context.Context, credential string, qu
 		if digest != query.FinalCreateDigest {
 			return PodProvenance{}, ErrPodShapeMismatch
 		}
+	}
+	if verify != nil && verify(raw) != nil {
+		return PodProvenance{}, ErrPodShapeMismatch
 	}
 
 	return PodProvenance{

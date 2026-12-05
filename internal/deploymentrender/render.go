@@ -101,51 +101,56 @@ func New(cfg Config) (*Renderer, error) {
 // declaration. The authenticated caller supplies the immutable plan obtained
 // from the workload plan owner for that exact target.
 func (r *Renderer) Render(ctx context.Context, key workloadfence.Key, target *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) (workloadfence.WorkloadChange, error) {
+	change, _, err := r.render(ctx, key, target, plan)
+	return change, err
+}
+
+func (r *Renderer) render(ctx context.Context, key workloadfence.Key, target *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) (workloadfence.WorkloadChange, registry.LaunchImage, error) {
 	if r == nil || key != r.config.Key {
-		return workloadfence.WorkloadChange{}, denied("rendering scope does not match the installed Deployment slot")
+		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, denied("rendering scope does not match the installed Deployment slot")
 	}
 	component, err := r.component(target, plan)
 	if err != nil {
-		return workloadfence.WorkloadChange{}, err
+		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, err
 	}
 	if component.Kind != "web" && component.Kind != "worker" {
-		return workloadfence.WorkloadChange{}, denied("a Deployment slot requires a web or worker component")
+		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, denied("a Deployment slot requires a web or worker component")
 	}
 	if route := r.config.ManagedRoute; route != nil {
 		if ref := component.GetRoute(); component.GetKind() != "web" || ref.GetId() != route.RouteID || ref.GetVersion() != route.RouteVersion {
-			return workloadfence.WorkloadChange{}, denied("the live web route does not match the installed managed route")
+			return workloadfence.WorkloadChange{}, registry.LaunchImage{}, denied("the live web route does not match the installed managed route")
 		}
 	} else if component.Route != nil {
-		return workloadfence.WorkloadChange{}, denied("a managed route requires the two-slot traffic rollout profile")
+		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, denied("a managed route requires the two-slot traffic rollout profile")
 	}
 	if !validImageReference(component.Image) {
-		return workloadfence.WorkloadChange{}, denied("the declared image is not a fully qualified Kubernetes image reference")
+		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, denied("the declared image is not a fully qualified Kubernetes image reference")
 	}
 	entries, err := renderBindings(component.Bindings, plan)
 	if err != nil {
-		return workloadfence.WorkloadChange{}, err
+		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, err
 	}
 	image, err := r.config.ImageSource.ReadLaunchImage(ctx, component.Image, platform)
 	if err != nil || ctx.Err() != nil || image.Reference != component.Image || image.Platform != platform {
-		return workloadfence.WorkloadChange{}, unavailable("verified OCI launch metadata is unavailable")
+		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, unavailable("verified OCI launch metadata is unavailable")
 	}
 	argv, err := registry.ResolveOCIArgv(image.Config, image.ConfigDigest, component.Command, component.Args)
 	if err != nil {
-		return workloadfence.WorkloadChange{}, unavailable("the approved OCI image cannot resolve a valid launcher argv")
+		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, unavailable("the approved OCI image cannot resolve a valid launcher argv")
 	}
 	launchDigest, err := LaunchPlanDigest(image, r.config.CarrierImage, entries, argv)
 	if err != nil || launchDigest != plan.LaunchPlanDigest {
-		return workloadfence.WorkloadChange{}, denied("derived launch plan does not match the approved digest")
+		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, denied("derived launch plan does not match the approved digest")
 	}
 	body, err := json.Marshal(r.template(component, plan, image, entries, argv))
 	if err != nil {
-		return workloadfence.WorkloadChange{}, unavailable("cannot encode the approved Pod template")
+		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, unavailable("cannot encode the approved Pod template")
 	}
 	change, _, err := workloadfence.NormalizeChange(workloadfence.WorkloadChange{Replicas: component.GetReplicas(), Template: body})
 	if err != nil {
-		return workloadfence.WorkloadChange{}, unavailable("the approved Pod template exceeds the supported format")
+		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, unavailable("the approved Pod template exceeds the supported format")
 	}
-	return change, nil
+	return change, image, nil
 }
 
 func (r *Renderer) component(target *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) (*ioriv1.ComponentSpec, error) {

@@ -82,6 +82,20 @@ func pinnedImage(image string) bool {
 	return !tagged
 }
 
+// CheckFinalPod verifies the same injected shape as validating admission.
+// The caller independently verifies the Pod's identity and approved plan.
+func CheckFinalPod(raw []byte, namespace, carrierImage, vaultAgentImage string) error {
+	if !namespaceName.MatchString(namespace) || !pinnedImage(carrierImage) || !pinnedImage(vaultAgentImage) || len(raw) > maxReviewSize {
+		return errors.New("invalid installed launch profile")
+	}
+	p, valid := decodePod(raw, namespace)
+	if !valid {
+		return errors.New("invalid admitted Pod")
+	}
+	_, err := p.check(carrierImage, vaultAgentImage, false)
+	return err
+}
+
 type groupVersionKind struct {
 	Group   string `json:"group"`
 	Version string `json:"version"`

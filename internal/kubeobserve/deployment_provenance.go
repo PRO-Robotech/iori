@@ -41,7 +41,7 @@ type DeploymentProvenance struct {
 	ReplicaSetResourceVersion ResourceVersion
 }
 
-func (r *PodProvenanceReader) readDeploymentPod(ctx context.Context, credential string, query PodProvenanceQuery) (PodProvenance, error) {
+func (r *PodProvenanceReader) readDeploymentPod(ctx context.Context, credential string, query PodProvenanceQuery, verify func(json.RawMessage) error) (PodProvenance, error) {
 	deployment := OwnerReference{
 		APIVersion: "apps/v1", Kind: "Deployment", Name: r.deployment.Name, UID: r.deployment.UID, Controller: true,
 	}
@@ -53,7 +53,7 @@ func (r *PodProvenanceReader) readDeploymentPod(ctx context.Context, credential 
 	if err != nil {
 		return PodProvenance{}, err
 	}
-	observation, err := r.readPod(ctx, credential, query)
+	observation, err := r.readPod(ctx, credential, query, verify)
 	if err != nil {
 		return PodProvenance{}, err
 	}
@@ -61,7 +61,7 @@ func (r *PodProvenanceReader) readDeploymentPod(ctx context.Context, credential 
 	// Reverse the read order so every verified lifetime and version is stable
 	// across the same interval between the two Pod reads.
 	query.ResourceVersion = observation.Pod.ResourceVersion
-	if _, err := r.readPod(ctx, credential, query); err != nil {
+	if _, err := r.readPod(ctx, credential, query, nil); err != nil {
 		return PodProvenance{}, err
 	}
 	seenReplicaSetVersion, err := r.readReplicaSet(ctx, credential, query.Owner, deployment)
