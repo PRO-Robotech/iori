@@ -4,6 +4,7 @@
 package jobledger
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"testing"
@@ -154,6 +155,45 @@ func TestPostgresJobOutcome(t *testing.T) {
 		}
 	})
 
+	t.Run("outcome waiting on the gate lock sees the new closed epoch", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		gate, ticket := reserve(t, "terminal-epoch-race")
+		bind(t, ticket, realUID)
+		blocker, err := first.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer blocker.Rollback(context.Background())
+		if err := lockPostgresScope(ctx, blocker, gate.Scope); err != nil {
+			t.Fatal(err)
+		}
+		result := make(chan error, 1)
+		go func() {
+			_, err := second.RecordOutcome(ctx, gate, ticket, realUID, outcome)
+			result <- err
+		}()
+		deadline, _ := ctx.Deadline()
+		awaitPostgresJobLock(t, ctx, admin, blocker.Conn().PgConn().PID(), deadline)
+		next := nextPostgresJobGate(gate)
+		const close = `UPDATE iori_job_ledger.gates SET generation = $4, targets_digest = $5, controller_id = $6,
+			is_open = false, fence_ready_at = NULL, barrier_expires_at = NULL, barrier_digest = NULL
+			WHERE ` + gateKeyPredicate
+		if _, err := blocker.Exec(ctx, close, append(postgresGateKeyArgs(next.Scope), next.Pair.Generation,
+			next.Pair.TargetsDigest, next.ControllerID)...); err != nil {
+			t.Fatal(err)
+		}
+		if err := blocker.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-result; !errors.Is(err, ErrStale) {
+			t.Fatalf("waiting obsolete epoch could settle after close: %v", err)
+		}
+		if got, err := second.ReadOutcome(ctx, ticket.Key); got != nil || err != nil {
+			t.Fatalf("stale epoch wrote terminal evidence: %+v %v", got, err)
+		}
+	})
+
 	t.Run("write and historical read require remote WAL", func(t *testing.T) {
 		gate, ticket := reserve(t, "terminal-wal")
 		bind(t, ticket, realUID)
@@ -261,6 +301,15 @@ func TestPostgresJobOutcome(t *testing.T) {
 		}
 		if ledger, err := OpenPostgres(ctx, config, wal); ledger != nil || !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("outcome-rewrite privilege passed PostgreSQL admission: %v", err)
+		}
+		if _, err := admin.Exec(ctx, `REVOKE UPDATE (outcome_ref) ON iori_job_ledger.outcomes FROM iori_job_ledger_test_login`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.Exec(ctx, `ALTER TABLE iori_job_ledger.outcomes ALTER COLUMN fence_dispatch_closed DROP NOT NULL`); err != nil {
+			t.Fatal(err)
+		}
+		if ledger, err := OpenPostgres(ctx, config, wal); ledger != nil || !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("nullable fence closure passed PostgreSQL admission: %v", err)
 		}
 	})
 }

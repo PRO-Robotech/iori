@@ -79,6 +79,19 @@ func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
 		('fence_ready_at', 'timestamptz'::regtype, 0::oid),
 		('barrier_expires_at', 'timestamptz'::regtype, 0::oid),
 		('barrier_digest', 'text'::regtype, 'pg_catalog."C"'::regcollation::oid)
+	), expected_outcome_columns(name, datatype, collation_id) AS (
+		SELECT name, 'text'::regtype, 'pg_catalog."C"'::regcollation::oid FROM pg_catalog.unnest(ARRAY[
+			'installation_id', 'environment_id', 'component_id', 'run_key', 'job_uid', 'state',
+			'runtime_image_digest', 'execution_evidence_ref', 'outcome_ref'
+		]) AS name
+		UNION ALL VALUES ('completed_at', 'timestamptz'::regtype, 0::oid),
+			('completed_at_submicrosecond', 'smallint'::regtype, 0::oid),
+			('bindings', 'jsonb'::regtype, 0::oid), ('fence_dispatch_closed', 'boolean'::regtype, 0::oid)
+	), actual_outcome_columns AS (
+		SELECT a.attname::text AS name, a.atttypid::regtype AS datatype, a.attcollation AS collation_id
+		FROM relations AS r JOIN pg_catalog.pg_attribute AS a ON a.attrelid = r.oid
+		WHERE r.relname = 'outcomes' AND a.attnum > 0 AND NOT a.attisdropped AND a.attnotnull
+		AND a.atttypmod = -1 AND NOT a.atthasdef AND a.attgenerated = ''
 	), expected_keys(relation, key_type, columns) AS (VALUES
 		('gates', 'p'::"char", ARRAY['installation_id','environment_id','target_id']),
 		('runs', 'p', ARRAY['installation_id','environment_id','component_id','run_key']),
@@ -130,6 +143,9 @@ func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
 			FROM relations AS r JOIN pg_catalog.pg_attribute AS a ON a.attrelid = r.oid
 			WHERE r.relname = 'gates' AND a.attnum > 0 AND NOT a.attisdropped AND NOT a.attnotnull
 			AND a.atttypmod = -1 AND NOT a.atthasdef AND a.attgenerated = ''
+		)
+		AND NOT EXISTS (
+			SELECT name, datatype, collation_id FROM expected_outcome_columns EXCEPT SELECT * FROM actual_outcome_columns
 		)
 		AND EXISTS (
 			SELECT FROM relations AS r JOIN pg_catalog.pg_constraint AS c ON c.conrelid = r.oid
