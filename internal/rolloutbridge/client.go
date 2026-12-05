@@ -42,6 +42,34 @@ func (c *PermitClient) ReadReservedSlotEdit(ctx context.Context, scope routeledg
 	return reply.Edit.edit(), nil
 }
 
+type AppliedClient struct{ owner *ownerhttp.Client }
+
+// NewAppliedClient connects an independent workload observer to the pinned route owner.
+func NewAppliedClient(config ownerhttp.Config) (*AppliedClient, error) {
+	owner, err := newClient(config, AppliedPath)
+	if err != nil {
+		return nil, err
+	}
+	return &AppliedClient{owner: owner}, nil
+}
+
+// ReadAppliedSlot returns the confirmed edit for the exact route, fence and workload target.
+func (c *AppliedClient) ReadAppliedSlot(ctx context.Context, scope routeledger.Scope, fence routeledger.Fence,
+	targetID string) (routeledger.SlotEdit, error) {
+	request := appliedRequest{Version: wireVersion, Scope: wireScope(scope), Fence: wireFence(fence), TargetID: targetID}
+	if !request.valid() {
+		return routeledger.SlotEdit{}, routeledger.ErrInvalid
+	}
+	if c == nil {
+		return routeledger.SlotEdit{}, routeledger.ErrUnavailable
+	}
+	var reply appliedResponse
+	if !exchange(ctx, c.owner, request, &reply) || !request.matches(reply) {
+		return routeledger.SlotEdit{}, routeledger.ErrUnavailable
+	}
+	return reply.Edit.edit(), nil
+}
+
 type SettlementClient struct{ owner *ownerhttp.Client }
 
 var _ routeledger.SlotSettlementAuthority = (*SettlementClient)(nil)

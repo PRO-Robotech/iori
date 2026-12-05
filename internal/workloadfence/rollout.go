@@ -153,6 +153,23 @@ func validSlotEdit(key Key, object Object, edit routeledger.SlotEdit) bool {
 		identityPattern.MatchString(edit.Change.CommandID) && digestPattern.MatchString(edit.Change.ChangeDigest)
 }
 
+// RoutedCommandMarker identifies the non-retirement Deployment template write
+// for an applied reservation. An observer must obtain the reservation from the
+// route authority and independently pin the object before using the marker.
+func RoutedCommandMarker(key Key, object Object, componentID string, reservation RouteReservation) (string, error) {
+	edit := reservation.Edit
+	request := WorkRequest{
+		ID: edit.Change.CommandID, ControllerIdentity: edit.Fence.ControllerID, ComponentID: componentID,
+		Pair:         Pair{Generation: edit.Fence.Generation, Revision: edit.Fence.Revision, TargetsDigest: edit.Fence.TargetsDigest},
+		ChangeDigest: edit.Change.ChangeDigest,
+	}
+	if !validKey(key) || !validObject(object) || !routeScopeMatchesKey(reservation.Scope, key) ||
+		!validSlotEdit(key, object, edit) || !request.valid() {
+		return "", ErrInvalid
+	}
+	return commandMarker(key, request, &reservation), nil
+}
+
 func routeFence(pair Pair, controller string) routeledger.Fence {
 	return routeledger.Fence{Generation: pair.Generation, Revision: pair.Revision, TargetsDigest: pair.TargetsDigest, ControllerID: controller}
 }

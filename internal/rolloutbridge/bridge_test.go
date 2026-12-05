@@ -31,6 +31,7 @@ const (
 	routePeer    = "spiffe://test/route/rollout"
 	workloadPeer = "spiffe://test/workload/rollout"
 	controller   = "spiffe://test/controller/control"
+	observerPeer = "spiffe://test/workload/observer"
 )
 
 func TestHandlersRejectMissingOwners(t *testing.T) {
@@ -42,6 +43,10 @@ func TestHandlersRejectMissingOwners(t *testing.T) {
 	config.PeerURI = routePeer
 	if _, err := NewSettlementHandler(config, settlementFunc(nil)); err != routeledger.ErrInvalid {
 		t.Fatalf("nil settlement owner error = %v", err)
+	}
+	config.PeerURI = observerPeer
+	if _, err := NewAppliedHandler(config, appliedFunc(nil)); err != routeledger.ErrInvalid {
+		t.Fatalf("nil applied owner error = %v", err)
 	}
 }
 
@@ -247,11 +252,120 @@ func TestClientsRejectInexactReplies(t *testing.T) {
 	}
 }
 
+func TestAppliedBridgeBindsObserverScopeFenceAndTarget(t *testing.T) {
+	scope, edit := testEdit()
+	material := testCredentials(t)
+	var calls atomic.Int32
+	handler, err := NewAppliedHandler(HandlerConfig{Scope: scope, TargetID: edit.Slot.TargetID, PeerURI: observerPeer}, appliedFunc(
+		func(_ context.Context, fence routeledger.Fence, target string) (routeledger.SlotEdit, error) {
+			calls.Add(1)
+			if target != edit.Slot.TargetID {
+				t.Error("the applied reader received another workload target")
+			}
+			if fence.Generation != edit.Fence.Generation {
+				return routeledger.SlotEdit{}, routeledger.ErrStale
+			}
+			return edit, nil
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := material.serve(t, material.route, handler, 0)
+	client, err := NewAppliedClient(material.config(server, routePeer, material.observer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := client.ReadAppliedSlot(t.Context(), scope, edit.Fence, edit.Slot.TargetID); err != nil || got != edit {
+		t.Fatalf("applied edit = %+v, error = %v", got, err)
+	}
+
+	raw, err := json.Marshal(appliedRequest{Version: wireVersion, Scope: wireScope(scope), Fence: wireFence(edit.Fence), TargetID: edit.Slot.TargetID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := string(raw)
+	for _, test := range []struct {
+		name   string
+		peer   tls.Certificate
+		body   string
+		status int
+	}{
+		{"control peer", material.controller, valid, http.StatusForbidden},
+		{"permit peer", material.workload, valid, http.StatusForbidden},
+		{"route owner peer", material.route, valid, http.StatusForbidden},
+		{"wrong route scope", material.observer, strings.Replace(valid, `"routeVersion":"v1"`, `"routeVersion":"v2"`, 1), http.StatusForbidden},
+		{"wrong address", material.observer, strings.Replace(valid, `"projectId":"project"`, `"projectId":"other-project"`, 1), http.StatusForbidden},
+		{"wrong target", material.observer, strings.Replace(valid, `"targetId":"target"`, `"targetId":"other-target"`, 1), http.StatusForbidden},
+		{"numeric generation", material.observer, strings.Replace(valid, `"9223372036854775807"`, `9223372036854775807`, 1), http.StatusBadRequest},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := material.postRawWithPeer(t, server, AppliedPath, tls.VersionTLS13, test.peer, test.body); got != test.status {
+				t.Errorf("status = %d, want %d", got, test.status)
+			}
+		})
+	}
+	badPin, err := NewAppliedClient(material.config(server, workloadPeer, material.observer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := badPin.ReadAppliedSlot(t.Context(), scope, edit.Fence, edit.Slot.TargetID); got != (routeledger.SlotEdit{}) || err != routeledger.ErrUnavailable {
+		t.Fatalf("applied edit with wrong server pin = %+v, error = %v", got, err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("applied reader called %d times before the stale-fence request", got)
+	}
+	stale := edit.Fence
+	stale.Generation--
+	if got, err := client.ReadAppliedSlot(t.Context(), scope, stale, edit.Slot.TargetID); got != (routeledger.SlotEdit{}) || err != routeledger.ErrUnavailable {
+		t.Fatalf("applied edit with stale fence = %+v, error = %v", got, err)
+	}
+	wrongFence := strings.Replace(valid, `"controllerId":"controller"`, `"controllerId":"another"`, 1)
+	if got := material.postRawWithPeer(t, server, AppliedPath, tls.VersionTLS13, material.observer, wrongFence); got != http.StatusServiceUnavailable {
+		t.Fatalf("status with an owner reply for another fence = %d", got)
+	}
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("applied reader called %d times, want 3", got)
+	}
+}
+
+func TestAppliedClientRejectsInexactReply(t *testing.T) {
+	scope, edit := testEdit()
+	material := testCredentials(t)
+	for _, test := range []struct {
+		name  string
+		alter func(*appliedResponse)
+	}{
+		{"scope", func(r *appliedResponse) { r.Scope.Address.AccountID = "other-account" }},
+		{"fence", func(r *appliedResponse) { r.Edit.Fence.Generation-- }},
+		{"target", func(r *appliedResponse) { r.Edit.Slot.TargetID, r.Edit.Change.TargetID = "another", "another" }},
+		{"zero epoch", func(r *appliedResponse) { r.Edit.Epoch, r.Edit.Change.PreviousEpoch = 0, 0 }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reply := appliedResponse{Version: wireVersion, Scope: wireScope(scope), Edit: wireEdit(edit)}
+			test.alter(&reply)
+			server := material.serve(t, material.route, jsonReply(t, reply), 0)
+			client, err := NewAppliedClient(material.config(server, routePeer, material.observer))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := client.ReadAppliedSlot(t.Context(), scope, edit.Fence, edit.Slot.TargetID); got != (routeledger.SlotEdit{}) || err != routeledger.ErrUnavailable {
+				t.Fatalf("applied edit = %+v, error = %v", got, err)
+			}
+		})
+	}
+}
+
 type permitFunc func(context.Context, routeledger.Scope, routeledger.Fence, string, string, string) (routeledger.SlotEdit, error)
 
 func (f permitFunc) ReadReservedSlotEdit(ctx context.Context, scope routeledger.Scope, fence routeledger.Fence,
 	target, command, digest string) (routeledger.SlotEdit, error) {
 	return f(ctx, scope, fence, target, command, digest)
+}
+
+type appliedFunc func(context.Context, routeledger.Fence, string) (routeledger.SlotEdit, error)
+
+func (f appliedFunc) ReadAppliedSlot(ctx context.Context, fence routeledger.Fence, target string) (routeledger.SlotEdit, error) {
+	return f(ctx, fence, target)
 }
 
 type settlementFunc func(context.Context, routeledger.Scope, routeledger.SlotEdit) (routeledger.SlotEditResult, error)
@@ -298,8 +412,8 @@ func jsonReply(t *testing.T, value any) http.Handler {
 }
 
 type credentials struct {
-	roots                       *x509.CertPool
-	route, workload, controller tls.Certificate
+	roots                                 *x509.CertPool
+	route, workload, controller, observer tls.Certificate
 }
 
 func testCredentials(t *testing.T) credentials {
@@ -339,7 +453,8 @@ func testCredentials(t *testing.T) credentials {
 		}
 		return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: peerKey}
 	}
-	return credentials{roots: roots, route: issue(2, routePeer), workload: issue(3, workloadPeer), controller: issue(4, controller)}
+	return credentials{roots: roots, route: issue(2, routePeer), workload: issue(3, workloadPeer),
+		controller: issue(4, controller), observer: issue(5, observerPeer)}
 }
 
 func (m credentials) serve(t *testing.T, cert tls.Certificate, handler http.Handler, maxVersion uint16) *httptest.Server {
@@ -358,8 +473,13 @@ func (m credentials) config(server *httptest.Server, peer string, cert tls.Certi
 
 func (m credentials) postRaw(t *testing.T, server *httptest.Server, path string, version uint16, body string) int {
 	t.Helper()
+	return m.postRawWithPeer(t, server, path, version, m.workload, body)
+}
+
+func (m credentials) postRawWithPeer(t *testing.T, server *httptest.Server, path string, version uint16, peer tls.Certificate, body string) int {
+	t.Helper()
 	transport := &http.Transport{TLSClientConfig: &tls.Config{
-		RootCAs: m.roots, Certificates: []tls.Certificate{m.workload}, MinVersion: version, MaxVersion: version,
+		RootCAs: m.roots, Certificates: []tls.Certificate{peer}, MinVersion: version, MaxVersion: version,
 	}}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: time.Second}

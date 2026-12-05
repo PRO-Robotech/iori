@@ -1,0 +1,171 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package rolloutsampler
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/deploymentrender"
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/routeledger"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
+)
+
+func TestSamplerPublishesOnlyAStablePhysicalAndRuntimeJoin(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		mutate      func(*sampleFixture)
+		wantPublish bool
+	}{
+		{name: "independent authority pending once", wantPublish: true},
+		{name: "same UID restarted before publication", mutate: func(f *sampleFixture) { f.unstablePod = true }},
+		{name: "new applied epoch", mutate: func(f *sampleFixture) { f.unstableEpoch = true }},
+		{name: "runtime belongs to another container", mutate: func(f *sampleFixture) { f.wrongContainer = true }},
+		{name: "runtime does not cover chosen point", mutate: func(f *sampleFixture) { f.oldSnapshot = true }},
+		{name: "runtime already contains asserted epoch", mutate: func(f *sampleFixture) { f.assertedEpoch = true }},
+		{name: "runtime reported a different Vault key version", mutate: func(f *sampleFixture) { f.wrongBinding = true }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture, config, request := newSampleFixture(t)
+			if test.mutate != nil {
+				test.mutate(fixture)
+			}
+			sampler, err := New(config, fixture, fixture, fixture, fixture, fixture)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := sampler.Sample(t.Context(), request)
+			if !test.wantPublish {
+				if !errors.Is(err, ErrUnavailable) || fixture.published != nil {
+					t.Fatalf("unproven snapshot reached publisher: result=%+v, err=%v", got, err)
+				}
+				return
+			}
+			if err != nil || fixture.published == nil || fixture.runtimeCalls != 2 || fixture.slotCalls != 2 || fixture.podCalls != 2 {
+				t.Fatalf("sample=%+v, err=%v, calls runtime=%d slot=%d pod=%d", got, err, fixture.runtimeCalls, fixture.slotCalls, fixture.podCalls)
+			}
+			snapshot := fixture.published
+			if got.SnapshotID != snapshot.SnapshotID || got.SnapshotID == "runtime-1" || !snapshot.ValidFrom.Equal(got.Selection.ObservedAt) ||
+				!snapshot.ValidThrough.Equal(got.Selection.ObservedAt) || got.Selection.ObservedAt.Nanosecond()%int(time.Millisecond) != 0 ||
+				!snapshot.MeasuredAt.After(snapshot.ValidThrough) || len(got.Selection.InstanceIDs) != 1 || got.Selection.InstanceIDs[0] != "pod-a" ||
+				!strings.Contains(string(snapshot.Data), `"slotEpoch":"2"`) ||
+				!strings.Contains(string(snapshot.Data), `"runtimeStateVersion":"runtime-rv"`) {
+				t.Fatalf("unexpected published snapshot: %+v (%s)", snapshot, snapshot.Data)
+			}
+		})
+	}
+}
+
+type sampleFixture struct {
+	t                                                                                    *testing.T
+	edit                                                                                 routeledger.SlotEdit
+	config                                                                               Config
+	slotCalls, podCalls, runtimeCalls                                                    int
+	unstablePod, unstableEpoch, wrongContainer, oldSnapshot, assertedEpoch, wrongBinding bool
+	published                                                                            *effectreadback.WorkloadSnapshot
+}
+
+var samplingDigest = "sha256:" + strings.Repeat("a", 64)
+
+func newSampleFixture(t *testing.T) (*sampleFixture, Config, Request) {
+	address := store.Address{AccountID: "tenant", ProjectID: "project", ApplicationID: "iap-0123456789abcdefg", EnvironmentID: "ien-0123456789abcdefg"}
+	scope := routeledger.Scope{InstallationID: "install", TargetID: "route", Address: address, RouteID: "endpoint", RouteVersion: "v1"}
+	config := Config{Route: scope, Workload: workloadfence.Key{InstallationID: "install", Address: address, OwnerID: "writer-b", TargetID: "slot-b"},
+		Deployment:       workloadfence.Object{ClusterID: "cluster", Namespace: "tenant", NamespaceUID: "ns", Name: "deployment-b", UID: "deploy-b"},
+		EvidenceTargetID: "slot-a", ComponentID: "web", ServiceAccountUID: "sa", Timeout: time.Second}
+	targets := []store.FenceTarget{{Kind: "routes", TargetID: scope.TargetID}, {Kind: "workloads", TargetID: "slot-a"}, {Kind: "workloads", TargetID: "slot-b"}}
+	_, digest, ok := store.CanonicalFenceTargets(targets)
+	if !ok {
+		t.Fatal("invalid fixture target list")
+	}
+	fence := routeledger.Fence{Generation: 3, Revision: 4, TargetsDigest: digest, ControllerID: "controller"}
+	edit := routeledger.SlotEdit{Fence: fence, Epoch: 2, Change: routeledger.SlotChange{TargetID: "slot-b", CommandID: "write", ChangeDigest: samplingDigest, PreviousEpoch: 1},
+		Slot: routeledger.DeploymentSlot{TargetID: "slot-b", ClusterID: "cluster", NamespaceUID: "ns", DeploymentUID: "deploy-b"}}
+	return &sampleFixture{t: t, config: config, edit: edit}, config, Request{Fence: fence, ProtectedTargets: targets, Replicas: 1}
+}
+
+func (f *sampleFixture) ReadAppliedSlot(_ context.Context, scope routeledger.Scope, fence routeledger.Fence, target string) (routeledger.SlotEdit, error) {
+	f.slotCalls++
+	if scope != f.config.Route || fence != f.edit.Fence || target != f.config.Workload.TargetID {
+		f.t.Fatal("wrong scope for applied slot")
+	}
+	edit := f.edit
+	if f.unstableEpoch && f.slotCalls == 2 {
+		edit.Epoch++
+		edit.Change.PreviousEpoch++
+	}
+	return edit, nil
+}
+
+func (f *sampleFixture) ReadWorkloadPlan(_ context.Context, query effectreadback.WorkloadPlanQuery) (*effectreadback.WorkloadPlan, error) {
+	return &effectreadback.WorkloadPlan{Scope: query.Scope, Target: store.FenceTarget{Kind: "workloads", TargetID: "slot-b"},
+		ComponentID: query.ComponentID, ClusterID: "cluster", NamespaceUID: "ns", ServiceAccountUID: "sa",
+		ProfileID: "profile", ProfileDigest: samplingDigest, LaunchPlanDigest: samplingDigest,
+		Bindings: []statusevidence.Binding{{Kind: "secret", ID: "ise-0123456789abcdefg", Version: "1", Slot: "KEY"}}}, nil
+}
+
+func (f *sampleFixture) Observe(_ context.Context, query kubeobserve.RoutedDeploymentQuery) (kubeobserve.RoutedDeploymentObservation, error) {
+	f.podCalls++
+	if !strings.HasPrefix(query.CommandMarker, "cmd-") || query.Annotations[deploymentrender.ProfileAnnotation] != "profile" ||
+		query.Annotations[deploymentrender.RevisionAnnotation] != "4" || query.Replicas != 1 {
+		f.t.Fatalf("wrong observation constraints: %+v", query)
+	}
+	pod := kubeobserve.RoutedDeploymentPod{Pod: kubeobserve.Pod{Name: "pod", UID: "pod-a", ResourceVersion: "rv-1"},
+		Container: kubeobserve.ContainerStatus{Name: "app", ContainerID: "containerd://instance"}}
+	if f.unstablePod && f.podCalls == 2 {
+		pod.ResourceVersion = "rv-2"
+		pod.Container.ContainerID = "containerd://new-instance"
+	}
+	return kubeobserve.RoutedDeploymentObservation{ClusterID: "cluster", NamespaceUID: "ns", DeploymentUID: "deploy-b",
+		DeploymentResourceVersion: "deploy-rv", ReplicaSetUID: "rs", ReplicaSetResourceVersion: "rs-rv",
+		Pods: []kubeobserve.RoutedDeploymentPod{pod}}, nil
+}
+
+func (f *sampleFixture) ReadWorkloadSnapshot(_ context.Context, query effectreadback.WorkloadSnapshotQuery) (*effectreadback.WorkloadSnapshot, error) {
+	f.runtimeCalls++
+	if f.runtimeCalls == 1 {
+		return nil, effectreadback.ErrWorkloadSnapshotPending
+	}
+	if query.TargetID != "slot-a" || query.Scope.AssignmentGeneration != 3 || query.Scope.SpecRevision != 4 ||
+		len(query.InstanceIDs) != 1 || query.InstanceIDs[0] != "pod-a" {
+		f.t.Fatalf("wrong runtime selector: %+v", query)
+	}
+	container, binding, epoch := "containerd://instance", "1", ""
+	at := query.ObservedAt
+	if f.wrongContainer {
+		container = "containerd://other"
+	}
+	if f.wrongBinding {
+		binding = "2"
+	}
+	if f.assertedEpoch {
+		epoch = `"slotEpoch":"2",`
+	}
+	if f.oldSnapshot {
+		at = at.Add(-time.Millisecond)
+	}
+	raw := fmt.Sprintf(`{"clusterId":"cluster","namespaceUid":"ns","resourceVersion":"runtime-list-rv",%s"instances":[{
+		"instanceId":"pod-a","podUid":"pod-a","podResourceVersion":"rv-1","workloadUid":"deploy-b","nodeUid":"node",
+		"containerId":%q,"runtimeStateVersion":"runtime-rv","generation":"3","revision":"4","ready":true,"imageDigest":%q,
+		"runtimeImageDigest":%q,"appliedFingerprint":%q,"launchPlanDigest":%q,"profileId":"profile",
+		"platform":{"os":"linux","architecture":"amd64","variant":""},
+		"bindings":[{"kind":"secret","id":"ise-0123456789abcdefg","version":%q,"slot":"KEY"}]}]}`,
+		epoch, container, samplingDigest, samplingDigest, samplingDigest, samplingDigest, binding)
+	return &effectreadback.WorkloadSnapshot{WorkloadSelection: query.WorkloadSelection, SnapshotID: "runtime-1",
+		MeasuredAt: time.Now(), ValidFrom: at.Add(-time.Millisecond), ValidThrough: at, Data: json.RawMessage(raw)}, nil
+}
+
+func (f *sampleFixture) PublishWorkloadSnapshot(_ context.Context, snapshot effectreadback.WorkloadSnapshot) error {
+	f.published = &snapshot
+	return nil
+}

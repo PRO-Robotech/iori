@@ -155,6 +155,29 @@ type permitResponse struct {
 	Edit    editWire  `json:"edit"`
 }
 
+type appliedRequest struct {
+	Version  int       `json:"version"`
+	Scope    scopeWire `json:"scope"`
+	Fence    fenceWire `json:"fence"`
+	TargetID string    `json:"targetId"`
+}
+
+func (r appliedRequest) valid() bool {
+	return r.Version == wireVersion && r.Scope.scope().Valid() && r.Fence.valid() && jwsv1.ValidID(r.TargetID)
+}
+
+func (r appliedRequest) matches(reply appliedResponse) bool {
+	edit := reply.Edit
+	return reply.Version == wireVersion && r.Scope == reply.Scope && edit.valid() && r.Fence == edit.Fence &&
+		r.TargetID == edit.Slot.TargetID
+}
+
+type appliedResponse struct {
+	Version int       `json:"version"`
+	Scope   scopeWire `json:"scope"`
+	Edit    editWire  `json:"edit"`
+}
+
 type settlementRequest struct {
 	Version int       `json:"version"`
 	Scope   scopeWire `json:"scope"`

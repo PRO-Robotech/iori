@@ -227,12 +227,13 @@ def pod_spec(args, component, digest, mount, command_args, secret_keys=()):
     return pod
 
 
-def https_service(args, revision, digest, *, ports=(("https", 8443, 443),), replicas=1, rolling_update=False):
+def https_service(args, revision, digest, *, ports=(("https", 8443, 443),), replicas=1, rolling_update=False,
+                  config_option="--config"):
     labels = {"app.kubernetes.io/name": args.component, "app.kubernetes.io/instance": args.name}
     metadata = {"name": args.name, "namespace": args.namespace, "labels": labels}
     # The configuration can refer to additional files within the Secret.
     pod = pod_spec(
-        args, args.component, digest, args.mount, ["--config", f"{args.mount}/{args.config_file}"],
+        args, args.component, digest, args.mount, [config_option, f"{args.mount}/{args.config_file}"],
     )
     primary_port = ports[0][0]
     pod["containers"][0].update({
@@ -373,8 +374,8 @@ def route_effect_owner(args, revision, digest):
     ))
 
 
-def effect_owner_services(args, revision, digest, ports):
-    resources = https_service(args, revision, digest, ports=ports)
+def effect_owner_services(args, revision, digest, ports, *, config_option="--config"):
+    resources = https_service(args, revision, digest, ports=ports, config_option=config_option)
     pod = resources["items"][0]["spec"]["template"]["spec"]
     sources = [{"secret": {"name": args.secret}}]
     pod["volumes"] = [{"name": "material", "projected": {"defaultMode": 0o440, "sources": sources}}]
@@ -390,6 +391,24 @@ def effect_owner_services(args, revision, digest, ports):
 
 def workload_effect_owner(args, revision, digest):
     return effect_owner_services(args, revision, digest, EFFECT_OWNER_PORTS)
+
+
+def routed_workload_sampler(args, revision, digest):
+    resources = effect_owner_services(args, revision, digest, (("https", 8443, 443),),
+                                      config_option="--sampler-config")
+    deployment = resources["items"][0]
+    resources["items"].insert(0, {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": deployment["metadata"],
+        "spec": {
+            "podSelector": deployment["spec"]["selector"],
+            "policyTypes": ["Ingress", "Egress"],
+            "ingress": [{"ports": [{"port": 8443, "protocol": "TCP"}], "from": args.peer}],
+            "egress": [],
+        },
+    })
+    return resources
 
 
 def job_effect_owner(args, revision, digest):
@@ -519,6 +538,18 @@ def main():
     workload_effect_parser = subparsers.add_parser(
         "workload-effect-owner", help="render the private workload fence reader and controller",
     )
+    sampler_parser = subparsers.add_parser(
+        "routed-workload-sampler", help="render a controller-triggered sampler for one protected Deployment",
+    )
+    sampler_parser.add_argument("--name", type=service_name, required=True, help="unique name for this physical slot")
+    sampler_parser.add_argument("--peer", type=network_peer, action="append", required=True,
+                                metavar="NAMESPACE:LABEL=VALUE", help="allow the enrolled controller to reach the sampler")
+    sampler_parser.add_argument("--service-account", type=namespace_name, required=True,
+                                help="dedicated ServiceAccount with preinstalled read permissions")
+    sampler_parser.add_argument("--kubernetes-token-audience",
+                                type=lambda value: checked_name(value, r"[\x21-\x7e]+", 1024, "a nonempty token audience without whitespace"),
+                                required=True)
+    sampler_parser.set_defaults(service_type="ClusterIP", mount=WORKLOAD_READBACK_MOUNT, config_file="sampler.json")
     job_effect_parser = subparsers.add_parser(
         "job-effect-owner", help="render the private Job effect owner and optional namespace admission Service",
     )
@@ -557,6 +588,7 @@ def main():
         (workload_parser, "iori-workload-readback", workload_service),
         (workload_plans_parser, WORKLOAD_PLAN_OWNER, workload_service),
         (workload_effect_parser, WORKLOAD_EFFECT_OWNER, workload_effect_owner),
+        (sampler_parser, "iori-workload-readback", routed_workload_sampler),
         (job_effect_parser, JOB_EFFECT_OWNER, job_effect_owner),
         (admission_parser, LAUNCH_ADMISSION, launch_admission),
         (migrate_parser, "iori-migrate", migrate),

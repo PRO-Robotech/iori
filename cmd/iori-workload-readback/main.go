@@ -19,20 +19,28 @@ import (
 
 func main() {
 	path := flag.String("config", "", "path to the protected workload readback configuration")
+	sampler := flag.String("sampler-config", "", "path to the protected routed workload sampler configuration")
 	flag.Parse()
-	if *path == "" || flag.NArg() != 0 {
-		fmt.Fprintln(os.Stderr, "iori-workload-readback requires --config")
+	if (*path == "") == (*sampler == "") || flag.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "iori-workload-readback requires either --config or --sampler-config")
 		os.Exit(2)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, *path); err != nil {
+	if err := run(ctx, *path, *sampler); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, path string) error {
+func run(ctx context.Context, path, sampler string) error {
+	if sampler != "" {
+		server, err := apiconfig.OpenRoutedWorkloadSampler(sampler)
+		if err != nil {
+			return err
+		}
+		return apiserver.ServeOwner(ctx, server, "routed workload sampler")
+	}
 	reader, publisher, closeStore, err := apiconfig.OpenWorkloadReadback(ctx, path)
 	if err != nil {
 		return err

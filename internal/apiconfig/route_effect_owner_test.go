@@ -65,4 +65,33 @@ func TestRouteEffectOwnerProfileBindsControlAndUpstreams(t *testing.T) {
 			t.Fatal("pool without a pinned workload target passed validation")
 		}
 	})
+	t.Run("rollout observers have independent identities", func(t *testing.T) {
+		copy := profile
+		copy.Pool = &routePoolProfile{WorkloadTargetID: "workload-target",
+			Placement: ReadOwner{PeerURI: "spiffe://fixture.test/placement/owner"},
+			Workload:  ReadOwner{PeerURI: "spiffe://fixture.test/workload/owner"},
+		}
+		copy.Rollout = &routeRolloutProfile{Slots: []routeRolloutSlotProfile{
+			{TargetID: "target-a", PermitPeerURI: "spiffe://fixture.test/slot-a/permit",
+				SettlementOwner: ReadOwner{PeerURI: "spiffe://fixture.test/slot-a/settlement"}},
+			{TargetID: "target-b", PermitPeerURI: "spiffe://fixture.test/slot-b/permit",
+				SettlementOwner: ReadOwner{PeerURI: "spiffe://fixture.test/slot-b/settlement"}},
+		}}
+		_, previousPeers, err := copy.validate(true)
+		if err != nil {
+			t.Fatalf("rollout profile without observers: %v", err)
+		}
+		const observer = "spiffe://fixture.test/slot-a/observer"
+		copy.Rollout.Slots[1].ObserverPeerURI = observer
+		_, peers, err := copy.validate(true)
+		if err != nil || len(peers) != len(previousPeers)+1 || peers[len(peers)-1] != observer {
+			t.Fatalf("observer profile peers = %v: %v", peers, err)
+		}
+		for _, invalidPeer := range append(peers, "https://fixture.test/observer") {
+			copy.Rollout.Slots[0].ObserverPeerURI = invalidPeer
+			if _, _, err := copy.validate(true); err == nil {
+				t.Errorf("observer URI %q passed validation", invalidPeer)
+			}
+		}
+	})
 }

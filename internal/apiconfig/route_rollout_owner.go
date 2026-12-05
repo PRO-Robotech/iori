@@ -25,6 +25,7 @@ type routeRolloutSlotProfile struct {
 	NamespaceUID    string    `json:"namespaceUid"`
 	DeploymentUID   string    `json:"deploymentUid"`
 	PermitPeerURI   string    `json:"permitPeerUri"`
+	ObserverPeerURI string    `json:"observerPeerUri,omitempty"`
 	SettlementOwner ReadOwner `json:"settlementOwner"`
 }
 
@@ -62,7 +63,22 @@ func (p routeRolloutProfile) install(config *routeledger.FenceOwnerConfig, timeo
 	return nil
 }
 
-func (p routeRolloutProfile) allowPermitPeers(server *http.Server) {
+func (p routeRolloutProfile) allowRolloutPeers(server *http.Server) error {
+	for _, slot := range p.Slots {
+		if slot.ObserverPeerURI == "" {
+			continue
+		}
+		for _, certificate := range server.TLSConfig.Certificates {
+			if certificate.Leaf == nil {
+				return errors.New("route rollout requires the route listener certificate identity")
+			}
+			for _, uri := range certificate.Leaf.URIs {
+				if uri.String() == slot.ObserverPeerURI {
+					return errors.New("route rollout requires an observer identity separate from the route listener")
+				}
+			}
+		}
+	}
 	controller := server.TLSConfig.VerifyConnection
 	server.TLSConfig.MinVersion = tls.VersionTLS13
 	server.TLSConfig.VerifyConnection = func(state tls.ConnectionState) error {
@@ -72,28 +88,50 @@ func (p routeRolloutProfile) allowPermitPeers(server *http.Server) {
 		}
 		if len(state.VerifiedChains) > 0 && len(state.PeerCertificates) > 0 {
 			for _, slot := range p.Slots {
-				if ownerhttp.MatchesPeerURI(state.PeerCertificates[0], slot.PermitPeerURI) {
+				if ownerhttp.MatchesPeerURI(state.PeerCertificates[0], slot.PermitPeerURI) ||
+					(slot.ObserverPeerURI != "" && ownerhttp.MatchesPeerURI(state.PeerCertificates[0], slot.ObserverPeerURI)) {
 					return nil
 				}
 			}
 		}
 		return controllerErr
 	}
+	return nil
 }
 
-func (p routeRolloutProfile) withPermitReaders(control http.Handler, owner rolloutbridge.PermitReader,
+func (p routeRolloutProfile) withRolloutReaders(control http.Handler, owner interface {
+	rolloutbridge.PermitReader
+	rolloutbridge.AppliedReader
+},
 	scope routeledger.Scope, timeout time.Duration) (http.Handler, error) {
-	readers := make(map[string]http.Handler, len(p.Slots))
+	permitReaders := make(map[string]http.Handler, len(p.Slots))
+	appliedReaders := make(map[string]http.Handler, len(p.Slots))
 	for _, slot := range p.Slots {
-		handler, err := rolloutbridge.NewPermitHandler(rolloutbridge.HandlerConfig{Scope: scope, TargetID: slot.TargetID,
+		permit, err := rolloutbridge.NewPermitHandler(rolloutbridge.HandlerConfig{Scope: scope, TargetID: slot.TargetID,
 			PeerURI: slot.PermitPeerURI, Timeout: timeout}, owner)
 		if err != nil {
 			return nil, err
 		}
-		readers[slot.PermitPeerURI] = handler
+		permitReaders[slot.PermitPeerURI] = permit
+		if slot.ObserverPeerURI == "" {
+			continue
+		}
+		applied, err := rolloutbridge.NewAppliedHandler(rolloutbridge.HandlerConfig{Scope: scope, TargetID: slot.TargetID,
+			PeerURI: slot.ObserverPeerURI, Timeout: timeout}, owner)
+		if err != nil {
+			return nil, err
+		}
+		appliedReaders[slot.ObserverPeerURI] = applied
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.EscapedPath() != rolloutbridge.PermitPath {
+		var readers map[string]http.Handler
+		switch r.URL.EscapedPath() {
+		case rolloutbridge.PermitPath:
+			readers = permitReaders
+		case rolloutbridge.AppliedPath:
+			readers = appliedReaders
+		}
+		if len(readers) == 0 {
 			control.ServeHTTP(w, r)
 			return
 		}

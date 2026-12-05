@@ -1,8 +1,8 @@
 // Copyright (c) PRO-Robotech
 // SPDX-License-Identifier: Apache-2.0
 
-// Package rolloutbridge connects the route and workload owners' read-only
-// rollout ports over authenticated, bounded HTTPS.
+// Package rolloutbridge connects rollout owners and independent workload
+// observers to read-only rollout ports over authenticated, bounded HTTPS.
 package rolloutbridge
 
 import (
@@ -24,6 +24,7 @@ import (
 
 const (
 	PermitPath     = "/v1/rollout/slot-edit:readPermit"
+	AppliedPath    = "/v1/rollout/slot-edit:readApplied"
 	SettlementPath = "/v1/rollout/slot-edit:confirmSettlement"
 
 	maxBodyBytes   = 4 << 10
@@ -34,6 +35,11 @@ const (
 type PermitReader interface {
 	ReadReservedSlotEdit(ctx context.Context, scope routeledger.Scope, fence routeledger.Fence,
 		targetID, commandID, changeDigest string) (routeledger.SlotEdit, error)
+}
+
+// AppliedReader reads the confirmed edit from the authority for the installed route.
+type AppliedReader interface {
+	ReadAppliedSlot(ctx context.Context, fence routeledger.Fence, targetID string) (routeledger.SlotEdit, error)
 }
 
 // HandlerConfig binds one endpoint to its installed scope, workload target and client identity.
@@ -66,6 +72,25 @@ func NewPermitHandler(config HandlerConfig, owner PermitReader) (http.Handler, e
 	})
 }
 
+// NewAppliedHandler serves the route owner's applied edit to an independent workload observer.
+func NewAppliedHandler(config HandlerConfig, owner AppliedReader) (http.Handler, error) {
+	return newHandler(config, AppliedPath, owner, func(ctx context.Context, raw []byte) (any, error) {
+		var request appliedRequest
+		if !decodeWire(raw, &request) || !request.valid() {
+			return nil, routeledger.ErrInvalid
+		}
+		if request.Scope.scope() != config.Scope || request.TargetID != config.TargetID {
+			return nil, errForbidden
+		}
+		edit, err := owner.ReadAppliedSlot(ctx, request.Fence.fence(), request.TargetID)
+		reply := appliedResponse{Version: wireVersion, Scope: request.Scope, Edit: wireEdit(edit)}
+		if err != nil || !request.matches(reply) {
+			return nil, routeledger.ErrUnavailable
+		}
+		return reply, nil
+	})
+}
+
 // NewSettlementHandler serves the workload owner's terminal read to a route owner.
 func NewSettlementHandler(config HandlerConfig, owner routeledger.SlotSettlementAuthority) (http.Handler, error) {
 	return newHandler(config, SettlementPath, owner, func(ctx context.Context, raw []byte) (any, error) {
@@ -90,10 +115,15 @@ var errForbidden = errors.New("rollout bridge forbidden")
 type handler struct {
 	config   HandlerConfig
 	path     string
+	limit    int
 	dispatch func(context.Context, []byte) (any, error)
 }
 
 func newHandler(config HandlerConfig, path string, owner any, dispatch func(context.Context, []byte) (any, error)) (http.Handler, error) {
+	return newBoundedHandler(config, path, maxBodyBytes, owner, dispatch)
+}
+
+func newBoundedHandler(config HandlerConfig, path string, limit int, owner any, dispatch func(context.Context, []byte) (any, error)) (http.Handler, error) {
 	if nilOwner(owner) || !config.Scope.Valid() || !jwsv1.ValidID(config.TargetID) ||
 		!ownerhttp.ValidPeerURI(config.PeerURI) || config.Timeout < 0 {
 		return nil, routeledger.ErrInvalid
@@ -101,7 +131,7 @@ func newHandler(config HandlerConfig, path string, owner any, dispatch func(cont
 	if config.Timeout == 0 {
 		config.Timeout = defaultTimeout
 	}
-	return &handler{config: config, path: path, dispatch: dispatch}, nil
+	return &handler{config: config, path: path, limit: limit, dispatch: dispatch}, nil
 }
 
 func nilOwner(owner any) bool {
@@ -142,13 +172,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unsupported media type", http.StatusUnsupportedMediaType)
 		return
 	}
-	if r.ContentLength > maxBodyBytes {
-		fail(w, &http.MaxBytesError{Limit: maxBodyBytes})
+	if r.ContentLength > int64(h.limit) {
+		fail(w, &http.MaxBytesError{Limit: int64(h.limit)})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), h.config.Timeout)
 	defer cancel()
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(h.limit)))
 	if err != nil {
 		fail(w, err)
 		return
@@ -174,7 +204,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	payload, err := json.Marshal(reply)
-	if err != nil || len(payload) > maxBodyBytes {
+	if err != nil || len(payload) > h.limit {
 		fail(w, routeledger.ErrUnavailable)
 		return
 	}

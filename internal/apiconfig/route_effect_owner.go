@@ -65,7 +65,9 @@ func OpenRouteEffectOwner(ctx context.Context, path string, kubernetes bool) (*h
 		return nil, nil, err
 	}
 	if cfg.Rollout != nil {
-		cfg.Rollout.allowPermitPeers(server)
+		if err := cfg.Rollout.allowRolloutPeers(server); err != nil {
+			return nil, nil, err
+		}
 	}
 	release, err := cfg.install(ctx, server, scope, min(budget, 3*time.Second), peers)
 	if err != nil {
@@ -98,6 +100,9 @@ func (cfg routeEffectConfiguration) validate(kubernetes bool) (routeledger.Scope
 		}
 		for _, slot := range cfg.Rollout.Slots {
 			peers = append(peers, slot.PermitPeerURI, slot.SettlementOwner.PeerURI)
+			if slot.ObserverPeerURI != "" {
+				peers = append(peers, slot.ObserverPeerURI)
+			}
 		}
 	}
 	for i, peer := range peers {
@@ -186,7 +191,7 @@ func (cfg routeEffectConfiguration) install(ctx context.Context, server *http.Se
 		return nil, err
 	}
 	if cfg.Rollout != nil {
-		server.Handler, err = cfg.Rollout.withPermitReaders(server.Handler, owner, scope, timeout)
+		server.Handler, err = cfg.Rollout.withRolloutReaders(server.Handler, owner, scope, timeout)
 		if err != nil {
 			return nil, err
 		}
