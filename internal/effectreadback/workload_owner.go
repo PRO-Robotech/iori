@@ -12,6 +12,9 @@ import (
 	"slices"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
+
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
@@ -31,6 +34,7 @@ type WorkloadOwnerConfig struct {
 	CallerURI      string
 	Scopes         []WorkloadOwnerScope
 	Timeout        time.Duration
+	Profiles       map[string]WorkloadProfileReader // Keyed by installed workload target ID.
 }
 
 // WorkloadSnapshotReader returns one result per selector from the same
@@ -44,12 +48,16 @@ type WorkloadSnapshotReader interface {
 var ErrWorkloadSnapshotBatchTooLarge = errors.New("workload snapshot batch exceeds the data budget")
 
 type workloadOwner struct {
-	access  *workloadAccess
-	timeout time.Duration
-	reader  WorkloadSnapshotReader
+	access       *workloadAccess
+	timeout      time.Duration
+	reader       WorkloadSnapshotReader
+	profiles     map[string]WorkloadProfileReader
+	profileLimit *semaphore.Weighted
 }
 
-// NewWorkloadOwner serves historical instances readback. The HTTPS listener
+const parallelProfileReads = 8
+
+// NewWorkloadOwner serves historical instances and approved profile metadata. The listener
 // must verify the client certificate against the installed client CA.
 func NewWorkloadOwner(config WorkloadOwnerConfig, reader WorkloadSnapshotReader) (http.Handler, error) {
 	if config.Timeout == 0 {
@@ -62,7 +70,15 @@ func NewWorkloadOwner(config WorkloadOwnerConfig, reader WorkloadSnapshotReader)
 	if err != nil {
 		return nil, err
 	}
-	return &workloadOwner{access: access, timeout: config.Timeout, reader: reader}, nil
+	profiles := make(map[string]WorkloadProfileReader, len(config.Profiles))
+	for target, profile := range config.Profiles {
+		if !referencePattern.MatchString(target) || profile == nil {
+			return nil, errOwnerConfig
+		}
+		profiles[target] = profile
+	}
+	return &workloadOwner{access: access, timeout: config.Timeout, reader: reader, profiles: profiles,
+		profileLimit: semaphore.NewWeighted(parallelProfileReads)}, nil
 }
 
 // The incoming selector remains raw until it can be decoded against its exact
@@ -136,11 +152,17 @@ func (o *workloadOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(payload)
 }
 
-func decodeWorkloadReadRequest(body []byte) (workloadReadRequest, []WorkloadSnapshotQuery, error) {
+type workloadReadSelections struct {
+	instances []WorkloadSnapshotQuery
+	profiles  []WorkloadProfileQuery
+}
+
+func decodeWorkloadReadRequest(body []byte) (workloadReadRequest, workloadReadSelections, error) {
 	var request workloadReadRequest
+	var queries workloadReadSelections
 	if decodeObject(body, &request) != nil || request.Version != 1 || !wireIDPattern.MatchString(request.RequestID) ||
 		len(request.Items) == 0 || len(request.Items) > maxBatchItems {
-		return workloadReadRequest{}, nil, errMalformedEvidence
+		return workloadReadRequest{}, queries, errMalformedEvidence
 	}
 	wire := request.Scope
 	scope := statusevidence.Scope{
@@ -150,30 +172,48 @@ func decodeWorkloadReadRequest(body []byte) (workloadReadRequest, []WorkloadSnap
 		ProtectedTargetsDigest: wire.ProtectedTargetsDigest,
 	}
 	ids := make(map[string]struct{}, len(request.Items))
-	queries := make([]WorkloadSnapshotQuery, 0, len(request.Items))
+	if _, err := newWireScope(wire.InstallationID, scope); err != nil || !wireIDPattern.MatchString(wire.InstallationID) {
+		return workloadReadRequest{}, queries, errMalformedEvidence
+	}
 	for _, item := range request.Items {
 		_, duplicate := ids[item.ItemID]
-		if duplicate || !wireIDPattern.MatchString(item.ItemID) || item.Kind != statusevidence.KindInstances || item.Target.Kind != targetClass(item.Kind) {
-			return workloadReadRequest{}, nil, errMalformedEvidence
+		if duplicate || !wireIDPattern.MatchString(item.ItemID) || item.Target.Kind != "workloads" || !referencePattern.MatchString(item.Target.TargetID) {
+			return workloadReadRequest{}, queries, errMalformedEvidence
 		}
-		var selector instanceSelector
-		if decodeObject(item.Selector, &selector) != nil || selector.ObservedAt.IsZero() {
-			return workloadReadRequest{}, nil, errMalformedEvidence
+		switch item.Kind {
+		case statusevidence.KindInstances:
+			var selector instanceSelector
+			if decodeObject(item.Selector, &selector) != nil || selector.ObservedAt.IsZero() {
+				return workloadReadRequest{}, queries, errMalformedEvidence
+			}
+			selection, err := CanonicalWorkloadSelection(WorkloadSelection{
+				InstallationID: wire.InstallationID, Scope: scope, TargetID: item.Target.TargetID,
+				ComponentID: selector.ComponentID, InstanceIDs: selector.InstanceIDs,
+			})
+			if err != nil {
+				return workloadReadRequest{}, queries, err
+			}
+			queries.instances = append(queries.instances, WorkloadSnapshotQuery{WorkloadSelection: selection, ObservedAt: selector.ObservedAt.Time})
+		case workloadProfileKind:
+			var selector workloadProfileSelector
+			if decodeObject(item.Selector, &selector) != nil || !componentIDPattern.MatchString(selector.ComponentID) ||
+				!wireIDPattern.MatchString(selector.ProfileID) {
+				return workloadReadRequest{}, queries, errMalformedEvidence
+			}
+			queries.profiles = append(queries.profiles, WorkloadProfileQuery{InstallationID: wire.InstallationID, Scope: scope,
+				Target: item.Target, ComponentID: selector.ComponentID, ProfileID: selector.ProfileID})
+		default:
+			return workloadReadRequest{}, queries, errMalformedEvidence
 		}
-		selection, err := CanonicalWorkloadSelection(WorkloadSelection{
-			InstallationID: wire.InstallationID, Scope: scope, TargetID: item.Target.TargetID,
-			ComponentID: selector.ComponentID, InstanceIDs: selector.InstanceIDs,
-		})
-		if err != nil {
-			return workloadReadRequest{}, nil, err
-		}
-		queries = append(queries, WorkloadSnapshotQuery{WorkloadSelection: selection, ObservedAt: selector.ObservedAt.Time})
 		ids[item.ItemID] = struct{}{}
 	}
 	return request, queries, nil
 }
 
-func (o *workloadOwner) read(ctx context.Context, request workloadReadRequest, queries []WorkloadSnapshotQuery) ([]byte, error) {
+func (o *workloadOwner) readSnapshots(ctx context.Context, queries []WorkloadSnapshotQuery) ([]WorkloadSnapshot, error) {
+	if len(queries) == 0 {
+		return nil, nil
+	}
 	lookups := slices.Clone(queries)
 	for i := range lookups {
 		lookups[i].InstanceIDs = slices.Clone(lookups[i].InstanceIDs)
@@ -187,7 +227,16 @@ func (o *workloadOwner) read(ctx context.Context, request workloadReadRequest, q
 	case len(snapshots) != len(queries):
 		return nil, errMalformedEvidence
 	}
+	return snapshots, nil
+}
+
+func (o *workloadOwner) read(ctx context.Context, request workloadReadRequest, queries workloadReadSelections) ([]byte, error) {
+	snapshots, err := o.readSnapshots(ctx, queries.instances)
+	if err != nil {
+		return nil, err
+	}
 	readAt := time.Now().UTC()
+	profiles := o.readProfiles(ctx, queries.profiles)
 	response := wireResponse{Version: request.Version, RequestID: request.RequestID, Scope: request.Scope,
 		Results: make([]wireResult, 0, len(request.Items))}
 	empty, err := json.Marshal(response)
@@ -195,13 +244,23 @@ func (o *workloadOwner) read(ctx context.Context, request workloadReadRequest, q
 		return nil, err
 	}
 	responseSize := len(empty)
+	var instanceIndex, profileIndex int
 	for i, item := range request.Items {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		result := wireResult{ItemID: item.ItemID, Target: item.Target, Kind: item.Kind, Result: statusevidence.Unavailable}
-		if value := snapshotValue(snapshots[i], queries[i], readAt); value != nil {
-			result.Result, result.Value = statusevidence.Confirmed, value
+		switch item.Kind {
+		case statusevidence.KindInstances:
+			if value := snapshotValue(snapshots[instanceIndex], queries.instances[instanceIndex], readAt); value != nil {
+				result.Result, result.Value = statusevidence.Confirmed, value
+			}
+			instanceIndex++
+		case workloadProfileKind:
+			if fact, known := profiles[queries.profiles[profileIndex]]; known {
+				result.Result, result.Value = fact.result, fact.value
+			}
+			profileIndex++
 		}
 		encoded, err := json.Marshal(result)
 		if err != nil {
@@ -217,6 +276,48 @@ func (o *workloadOwner) read(ctx context.Context, request workloadReadRequest, q
 		response.Results = append(response.Results, result)
 	}
 	return json.Marshal(response)
+}
+
+type workloadProfileFact struct {
+	result string
+	value  *wireValue
+}
+
+func (o *workloadOwner) readProfiles(ctx context.Context, queries []WorkloadProfileQuery) map[WorkloadProfileQuery]workloadProfileFact {
+	indices := make(map[WorkloadProfileQuery]int, len(queries))
+	facts := make([]workloadProfileFact, len(queries))
+	var group errgroup.Group
+	group.SetLimit(parallelProfileReads)
+	for i, query := range queries {
+		reader := o.profiles[query.Target.TargetID]
+		if _, repeated := indices[query]; repeated || reader == nil {
+			continue
+		}
+		indices[query] = i
+		group.Go(func() error {
+			facts[i] = workloadProfileFact{result: statusevidence.Unavailable}
+			if o.profileLimit.Acquire(ctx, 1) != nil {
+				return nil
+			}
+			defer o.profileLimit.Release(1)
+			plan, err := reader.ReadWorkloadProfile(ctx, query)
+			if err != nil || ctx.Err() != nil {
+				return nil
+			}
+			if plan == nil {
+				facts[i] = workloadProfileFact{result: statusevidence.MissingOrMismatch}
+			} else if value := profileOwnerValue(plan, query, time.Now().UTC()); value != nil {
+				facts[i] = workloadProfileFact{result: statusevidence.Confirmed, value: value}
+			}
+			return nil
+		})
+	}
+	_ = group.Wait()
+	result := make(map[WorkloadProfileQuery]workloadProfileFact, len(indices))
+	for query, i := range indices {
+		result[query] = facts[i]
+	}
+	return result
 }
 
 func snapshotValue(snapshot WorkloadSnapshot, query WorkloadSnapshotQuery, readAt time.Time) *wireValue {

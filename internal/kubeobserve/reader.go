@@ -92,9 +92,16 @@ func New(cfg Config) (*Reader, error) {
 }
 
 func newKubernetesClient(cfg Config) (url.URL, *http.Client, error) {
-	origin, err := ioriclient.NormalizeOrigin(cfg.Origin)
-	if err != nil || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) ||
-		!dnsLabel.MatchString(cfg.Namespace) || cfg.Credentials == nil || cfg.Timeout <= 0 || cfg.Timeout > maxTimeout {
+	if !dnsLabel.MatchString(cfg.Namespace) {
+		return url.URL{}, nil, ErrInvalidConfig
+	}
+	return newPinnedKubernetesClient(cfg.Origin, cfg.RootCAs, cfg.Credentials, cfg.Timeout)
+}
+
+func newPinnedKubernetesClient(apiOrigin string, roots *x509.CertPool, credentials CredentialProvider, timeout time.Duration) (url.URL, *http.Client, error) {
+	origin, err := ioriclient.NormalizeOrigin(apiOrigin)
+	if err != nil || roots == nil || roots.Equal(x509.NewCertPool()) ||
+		credentials == nil || timeout <= 0 || timeout > maxTimeout {
 		return url.URL{}, nil, ErrInvalidConfig
 	}
 	endpoint, err := url.Parse(origin)
@@ -105,11 +112,11 @@ func newKubernetesClient(cfg Config) (url.URL, *http.Client, error) {
 	protocols.SetHTTP1(true)
 	return *endpoint, &http.Client{
 		Transport: &http.Transport{
-			DialContext: (&net.Dialer{Timeout: cfg.Timeout}).DialContext,
+			DialContext: (&net.Dialer{Timeout: timeout}).DialContext,
 			TLSClientConfig: &tls.Config{
-				RootCAs: cfg.RootCAs.Clone(), ServerName: endpoint.Hostname(), MinVersion: tls.VersionTLS12,
+				RootCAs: roots.Clone(), ServerName: endpoint.Hostname(), MinVersion: tls.VersionTLS12,
 			},
-			Protocols: protocols, TLSHandshakeTimeout: cfg.Timeout, DisableCompression: true, MaxConnsPerHost: 8,
+			Protocols: protocols, TLSHandshakeTimeout: timeout, DisableCompression: true, MaxConnsPerHost: 8,
 			MaxIdleConnsPerHost: 2, IdleConnTimeout: 30 * time.Second, MaxResponseHeaderBytes: 32 << 10,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -251,6 +258,10 @@ func readCredential(ctx context.Context, provider CredentialProvider) (string, e
 }
 
 func readKubernetesJSON(ctx context.Context, client *http.Client, endpoint url.URL, credential string, maxBytes int) ([]byte, int, error) {
+	return readKubernetesJSONResponse(ctx, client, endpoint, credential, maxBytes, false)
+}
+
+func readKubernetesJSONResponse(ctx context.Context, client *http.Client, endpoint url.URL, credential string, maxBytes int, readNotFound bool) ([]byte, int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
 		return nil, 0, ErrInvalidConfig
@@ -263,7 +274,7 @@ func readKubernetesJSON(ctx context.Context, client *http.Client, endpoint url.U
 		return nil, 0, unavailable(ctx)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK && !(readNotFound && resp.StatusCode == http.StatusNotFound) {
 		return nil, resp.StatusCode, ErrUnavailable
 	}
 	mediaType, parameters, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))

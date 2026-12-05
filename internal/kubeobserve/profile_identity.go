@@ -1,0 +1,163 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kubeobserve
+
+import (
+	"context"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+var (
+	ErrInvalidProfileIdentityQuery = errors.New("invalid expected Kubernetes workload profile identity")
+
+	// ErrProfileIdentityMismatch is an authoritative negative result for the
+	// requested Namespace or ServiceAccount.
+	ErrProfileIdentityMismatch = errors.New("Kubernetes workload profile identity missing or mismatched")
+)
+
+// ProfileIdentityConfig pins one trusted cluster and Kubernetes API origin.
+// Use a dedicated read credential with get access to the exact Namespaces and
+// ServiceAccounts covered by the workload owner.
+type ProfileIdentityConfig struct {
+	ClusterID   string
+	Origin      string
+	RootCAs     *x509.CertPool
+	Credentials CredentialProvider
+	Timeout     time.Duration
+}
+
+// ProfileIdentityQuery names the trusted cluster and the provisioned object
+// UIDs. AccountID is the Namespace name and ApplicationID the ServiceAccount
+// name.
+type ProfileIdentityQuery struct {
+	ClusterID         string
+	AccountID         string
+	ApplicationID     string
+	NamespaceUID      UID
+	ServiceAccountUID UID
+}
+
+type ProfileIdentityReader struct {
+	clusterID   string
+	origin      url.URL
+	http        *http.Client
+	credentials CredentialProvider
+	timeout     time.Duration
+}
+
+func NewProfileIdentityReader(cfg ProfileIdentityConfig) (*ProfileIdentityReader, error) {
+	if !visibleASCII(cfg.ClusterID, 128) || strings.Contains(cfg.ClusterID, "/") {
+		return nil, ErrInvalidConfig
+	}
+	origin, client, err := newPinnedKubernetesClient(cfg.Origin, cfg.RootCAs, cfg.Credentials, cfg.Timeout)
+	if err != nil {
+		return nil, err
+	}
+	return &ProfileIdentityReader{
+		clusterID: cfg.ClusterID, origin: origin, http: client, credentials: cfg.Credentials, timeout: cfg.Timeout,
+	}, nil
+}
+
+// Check verifies a live ServiceAccount between Most Recent reads of the exact
+// active Namespace. All reads share one credential and deadline. A positive
+// result is a point observation and needs a fresh check for a later decision.
+func (r *ProfileIdentityReader) Check(ctx context.Context, query ProfileIdentityQuery) error {
+	if r == nil || r.http == nil {
+		return ErrInvalidConfig
+	}
+	if query.ClusterID != r.clusterID || !dnsLabel.MatchString(query.AccountID) ||
+		!dnsSubdomain(query.ApplicationID) || !visibleASCII(string(query.NamespaceUID), 512) ||
+		!visibleASCII(string(query.ServiceAccountUID), 512) {
+		return ErrInvalidProfileIdentityQuery
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+	credential, err := readCredential(ctx, r.credentials)
+	if err != nil {
+		return err
+	}
+	namespacePath := "/api/v1/namespaces/" + query.AccountID
+	namespace := profileIdentityResource{
+		kind: "Namespace", resource: "namespaces", name: query.AccountID, uid: query.NamespaceUID,
+	}
+	account := profileIdentityResource{
+		kind: "ServiceAccount", resource: "serviceaccounts", name: query.ApplicationID, namespace: query.AccountID, uid: query.ServiceAccountUID,
+	}
+	if err := r.checkResource(ctx, credential, namespacePath, namespace); err != nil {
+		return err
+	}
+	if err := r.checkResource(ctx, credential, namespacePath+"/serviceaccounts/"+query.ApplicationID, account); err != nil {
+		return err
+	}
+	return r.checkResource(ctx, credential, namespacePath, namespace)
+}
+
+type profileIdentityResource struct {
+	kind, resource, name, namespace string
+	uid                             UID
+}
+
+func (r *ProfileIdentityReader) checkResource(ctx context.Context, credential, path string, want profileIdentityResource) error {
+	endpoint := r.origin
+	endpoint.Path = path
+	raw, status, err := readKubernetesJSONResponse(ctx, r.http, endpoint, credential, maxPageBytes, true)
+	if err != nil {
+		return err
+	}
+	if ctx.Err() != nil {
+		return unavailable(ctx)
+	}
+	if status == http.StatusNotFound {
+		return profileNotFound(raw, want)
+	}
+	identity, err := decodeCoreIdentity(raw, want.kind)
+	if err != nil {
+		return err
+	}
+	if identity.name != want.name || identity.namespace != want.namespace {
+		return ErrInvalidResponse
+	}
+	terminating := false
+	if want.kind == "Namespace" {
+		var status json.RawMessage
+		var phase string
+		if readObject(raw, map[string]any{"status": &status}) != nil ||
+			readObject(status, map[string]any{"phase": &phase}) != nil ||
+			(phase != "Active" && phase != "Terminating") {
+			return ErrInvalidResponse
+		}
+		terminating = phase == "Terminating"
+	}
+	if ctx.Err() != nil {
+		return unavailable(ctx)
+	}
+	if identity.uid != want.uid || identity.deletionTimestamp != nil || terminating {
+		return ErrProfileIdentityMismatch
+	}
+	return nil
+}
+
+func profileNotFound(raw []byte, want profileIdentityResource) error {
+	var kind, version, status, reason string
+	var code int
+	var details json.RawMessage
+	if !utf8.Valid(raw) || readObject(raw, map[string]any{
+		"kind": &kind, "apiVersion": &version, "status": &status, "reason": &reason, "code": &code, "details": &details,
+	}) != nil || kind != "Status" || version != "v1" || status != "Failure" || reason != "NotFound" || code != http.StatusNotFound {
+		return ErrInvalidResponse
+	}
+	var resource, name, group string
+	if readObject(details, map[string]any{"kind": &resource, "name": &name, "group": &group}) != nil ||
+		resource != want.resource || name != want.name || group != "" {
+		return ErrInvalidResponse
+	}
+	return ErrProfileIdentityMismatch
+}

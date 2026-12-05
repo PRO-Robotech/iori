@@ -14,14 +14,15 @@ import (
 )
 
 type workloadReadbackConfiguration struct {
-	Version        int                                 `json:"version"`
-	InstallationID string                              `json:"installationId"`
-	Timeout        Duration                            `json:"timeout"`
-	Reader         workloadReadbackListener            `json:"reader"`
-	Publisher      workloadReadbackListener            `json:"publisher"`
-	Scopes         []effectreadback.WorkloadOwnerScope `json:"scopes"`
-	Database       Database                            `json:"database"`
-	WAL            WALConfig                           `json:"wal"`
+	Version            int                                 `json:"version"`
+	InstallationID     string                              `json:"installationId"`
+	Timeout            Duration                            `json:"timeout"`
+	Reader             workloadReadbackListener            `json:"reader"`
+	Publisher          workloadReadbackListener            `json:"publisher"`
+	Scopes             []effectreadback.WorkloadOwnerScope `json:"scopes"`
+	Database           Database                            `json:"database"`
+	WAL                WALConfig                           `json:"wal"`
+	ProfileAuthorities []workloadProfileAuthority          `json:"profileAuthorities,omitempty"`
 }
 
 type workloadReadbackListener struct {
@@ -68,19 +69,28 @@ func OpenWorkloadReadback(ctx context.Context, path string) (reader, publisher *
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	reader.Handler, err = effectreadback.NewWorkloadOwner(effectreadback.WorkloadOwnerConfig{
-		InstallationID: cfg.InstallationID, CallerURI: cfg.Reader.CallerURI, Scopes: cfg.Scopes, Timeout: budget,
-	}, snapshots)
+	profiles, closeProfiles, err := cfg.loadProfileAuthorities(budget)
 	if err != nil {
 		snapshots.Close()
+		return nil, nil, nil, err
+	}
+	closeStore = func() {
+		closeProfiles()
+		snapshots.Close()
+	}
+	reader.Handler, err = effectreadback.NewWorkloadOwner(effectreadback.WorkloadOwnerConfig{
+		InstallationID: cfg.InstallationID, CallerURI: cfg.Reader.CallerURI, Scopes: cfg.Scopes, Timeout: budget, Profiles: profiles,
+	}, snapshots)
+	if err != nil {
+		closeStore()
 		return nil, nil, nil, err
 	}
 	publisher.Handler, err = effectreadback.NewWorkloadSnapshotPublisher(effectreadback.WorkloadOwnerConfig{
 		InstallationID: cfg.InstallationID, CallerURI: cfg.Publisher.CallerURI, Scopes: cfg.Scopes, Timeout: budget,
 	}, snapshots)
 	if err != nil {
-		snapshots.Close()
+		closeStore()
 		return nil, nil, nil, err
 	}
-	return reader, publisher, snapshots.Close, nil
+	return reader, publisher, closeStore, nil
 }

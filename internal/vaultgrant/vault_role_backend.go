@@ -47,10 +47,16 @@ type VaultRoleBackendConfig struct {
 // VaultRoleBackend reads native Vault metadata for derived Iori roles.
 type VaultRoleBackend struct {
 	endpoint vaultkv.Endpoint
-	origin   url.URL
-	client   *http.Client
-	token    string
 	profile  Profile
+	metadata nativeVaultMetadata
+}
+
+type nativeVaultMetadata struct {
+	origin    url.URL
+	client    *http.Client
+	token     string
+	namespace string
+	bodyLimit int64
 }
 
 func NewVaultRoleBackend(config VaultRoleBackendConfig) (*VaultRoleBackend, error) {
@@ -60,13 +66,23 @@ func NewVaultRoleBackend(config VaultRoleBackendConfig) (*VaultRoleBackend, erro
 	if err := endpoint.Validate(); err != nil {
 		return nil, err
 	}
-	if config.Roots == nil || !validScopeProfile(config.Profile) ||
-		len(config.Token) > 16<<10 || !vaultRoleToken.MatchString(config.Token) {
+	if !validScopeProfile(config.Profile) {
 		return nil, errors.New("invalid Vault role metadata configuration")
+	}
+	metadata, err := newNativeVaultMetadata(endpoint, config.Roots, config.Token, maxNativeVaultRoleResponse)
+	if err != nil {
+		return nil, err
+	}
+	return &VaultRoleBackend{endpoint: endpoint, profile: config.Profile, metadata: metadata}, nil
+}
+
+func newNativeVaultMetadata(endpoint vaultkv.Endpoint, roots *x509.CertPool, token string, bodyLimit int64) (nativeVaultMetadata, error) {
+	if roots == nil || len(token) > 16<<10 || !vaultRoleToken.MatchString(token) {
+		return nativeVaultMetadata{}, errors.New("invalid Vault role metadata configuration")
 	}
 	origin, err := url.Parse(endpoint.Origin)
 	if err != nil {
-		return nil, errors.New("invalid Vault role metadata origin")
+		return nativeVaultMetadata{}, errors.New("invalid Vault role metadata origin")
 	}
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
@@ -74,7 +90,7 @@ func NewVaultRoleBackend(config VaultRoleBackendConfig) (*VaultRoleBackend, erro
 		Timeout: maxWindow,
 		Transport: &http.Transport{
 			DialContext:            (&net.Dialer{Timeout: maxWindow}).DialContext,
-			TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: config.Roots.Clone()},
+			TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots.Clone()},
 			TLSHandshakeTimeout:    maxWindow,
 			ResponseHeaderTimeout:  maxWindow,
 			MaxResponseHeaderBytes: maxNativeVaultRoleResponse,
@@ -83,12 +99,12 @@ func NewVaultRoleBackend(config VaultRoleBackendConfig) (*VaultRoleBackend, erro
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return &VaultRoleBackend{endpoint: endpoint, origin: *origin, client: client, token: config.Token, profile: config.Profile}, nil
+	return nativeVaultMetadata{origin: *origin, client: client, token: token, namespace: endpoint.Namespace, bodyLimit: bodyLimit}, nil
 }
 
 func (b *VaultRoleBackend) Close() {
-	if b != nil && b.client != nil {
-		b.client.CloseIdleConnections()
+	if b != nil && b.metadata.client != nil {
+		b.metadata.client.CloseIdleConnections()
 	}
 }
 
@@ -96,7 +112,7 @@ func (b *VaultRoleBackend) Close() {
 // returns false. Unexpected HTTP responses fail as unavailable, and an existing
 // object with a different authorization profile fails as drift.
 func (b *VaultRoleBackend) VerifyRole(ctx context.Context, scope Scope) (bool, error) {
-	if b == nil || b.client == nil || ctx.Err() != nil {
+	if b == nil || b.metadata.client == nil || ctx.Err() != nil {
 		return false, vaultkv.ErrUnavailable
 	}
 	if !vaultRoleScopeMatches(scope, b.profile) {
@@ -105,14 +121,14 @@ func (b *VaultRoleBackend) VerifyRole(ctx context.Context, scope Scope) (bool, e
 
 	ctx, cancel := context.WithTimeout(ctx, maxWindow)
 	defer cancel()
-	role, err := b.readMetadata(ctx, "/v1/auth/"+b.endpoint.JWTMount+"/role/"+scope.Role)
+	role, err := b.metadata.read(ctx, "/v1/auth/"+b.endpoint.JWTMount+"/role/"+scope.Role)
 	if err != nil {
 		return false, err
 	}
 	if role != nil && !matchesNativeVaultRole(role, scope) {
 		return false, ErrVaultRoleDrift
 	}
-	policy, err := b.readMetadata(ctx, "/v1/sys/policies/acl/"+scope.Policy)
+	policy, err := b.metadata.read(ctx, "/v1/sys/policies/acl/"+scope.Policy)
 	if err != nil {
 		return false, err
 	}
@@ -144,7 +160,7 @@ func vaultRoleScopeMatches(scope Scope, profile Profile) bool {
 		scope.ACL == expected.ACL && scope.ACLDigest == expected.ACLDigest && reflect.DeepEqual(scope.RoleProfile, expected.RoleProfile)
 }
 
-func (b *VaultRoleBackend) readMetadata(ctx context.Context, path string) (map[string]any, error) {
+func (b *nativeVaultMetadata) read(ctx context.Context, path string) (map[string]any, error) {
 	endpoint := b.origin
 	endpoint.Path = path
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
@@ -154,8 +170,8 @@ func (b *VaultRoleBackend) readMetadata(ctx context.Context, path string) (map[s
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("Cache-Control", "no-cache, no-store")
 	request.Header.Set("X-Vault-Token", b.token)
-	if b.endpoint.Namespace != "" {
-		request.Header.Set("X-Vault-Namespace", b.endpoint.Namespace)
+	if b.namespace != "" {
+		request.Header.Set("X-Vault-Namespace", b.namespace)
 	}
 	response, err := b.client.Do(request)
 	if err != nil {
@@ -164,11 +180,11 @@ func (b *VaultRoleBackend) readMetadata(ctx context.Context, path string) (map[s
 	defer response.Body.Close()
 	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" || response.Header.Get("Content-Encoding") != "" ||
-		response.ContentLength > maxNativeVaultRoleResponse {
+		response.ContentLength > b.bodyLimit {
 		return nil, vaultkv.ErrUnavailable
 	}
-	raw, err := io.ReadAll(io.LimitReader(response.Body, maxNativeVaultRoleResponse+1))
-	if err != nil || len(raw) > maxNativeVaultRoleResponse || ctx.Err() != nil {
+	raw, err := io.ReadAll(io.LimitReader(response.Body, b.bodyLimit+1))
+	if err != nil || int64(len(raw)) > b.bodyLimit || ctx.Err() != nil {
 		return nil, vaultkv.ErrUnavailable
 	}
 	reply, ok := nativeVaultRoleObject(raw)
@@ -248,29 +264,49 @@ func matchesNativeVaultRole(reply map[string]any, scope Scope) bool {
 }
 
 func matchesNativeVaultACL(reply map[string]any, scope Scope) bool {
+	policy, err := nativeVaultACLPolicy(reply, scope.Policy)
+	return err == nil && matchesLiteralVaultPolicy(policy, map[string]string{scope.ACL.Path: scope.ACL.Capability})
+}
+
+func nativeVaultACLPolicy(reply map[string]any, name string) (string, error) {
 	data := reply["data"].(map[string]any)
 	policy, ok := data["policy"].(string)
-	if !ok || len(data) != 2 || data["name"] != scope.Policy {
-		return false
+	actual, hasName := data["name"].(string)
+	if !ok || !hasName || len(data) != 2 {
+		return "", vaultkv.ErrUnavailable
+	}
+	if actual != name {
+		return "", ErrVaultRoleDrift
 	}
 	// Some Vault system handlers also place these fields at the top level.
 	for _, field := range []string{"name", "policy"} {
 		if duplicate, exists := reply[field]; exists && !reflect.DeepEqual(duplicate, data[field]) {
-			return false
+			return "", vaultkv.ErrUnavailable
 		}
 	}
+	return policy, nil
+}
+
+func matchesLiteralVaultPolicy(policy string, paths map[string]string) bool {
 	if !strings.HasPrefix(strings.TrimSpace(policy), "{") {
-		return matchesLiteralVaultHCL(policy, scope.ACL)
+		return matchesLiteralVaultHCL(policy, paths)
 	}
 	object, ok := nativeVaultRoleObject([]byte(policy))
 	if !ok {
 		return false
 	}
-	want := map[string]any{"path": map[string]any{scope.ACL.Path: map[string]any{"capabilities": []any{scope.ACL.Capability}}}}
+	wantedPaths := make(map[string]any, len(paths))
+	for path, capability := range paths {
+		wantedPaths[path] = map[string]any{"capabilities": []any{capability}}
+	}
+	if len(paths) == 0 && len(object) == 0 {
+		return true
+	}
+	want := map[string]any{"path": wantedPaths}
 	return reflect.DeepEqual(object, want)
 }
 
-func matchesLiteralVaultHCL(policy string, acl ACLProfile) bool {
+func matchesLiteralVaultHCL(policy string, paths map[string]string) bool {
 	var lexer scanner.Scanner
 	lexer.Init(strings.NewReader(policy))
 	lexer.Mode = scanner.ScanIdents | scanner.ScanStrings | scanner.ScanComments | scanner.SkipComments
@@ -286,14 +322,30 @@ func matchesLiteralVaultHCL(policy string, acl ACLProfile) bool {
 		}
 		return token
 	}
-	for _, want := range []string{"path", strconv.Quote(acl.Path), "{", "capabilities", "=", "[", strconv.Quote(acl.Capability)} {
-		if next() == scanner.EOF || lexer.TokenText() != want {
+	seen := make(map[string]bool, len(paths))
+	for token := next(); token != scanner.EOF; token = next() {
+		if lexer.TokenText() != "path" || next() != scanner.String {
+			return false
+		}
+		literal := lexer.TokenText()
+		path, err := strconv.Unquote(literal)
+		capability, expected := paths[path]
+		if err != nil || !expected || seen[path] || literal != strconv.Quote(path) {
+			return false
+		}
+		seen[path] = true
+		for _, want := range []string{"{", "capabilities", "=", "[", strconv.Quote(capability)} {
+			if next() == scanner.EOF || lexer.TokenText() != want {
+				return false
+			}
+		}
+		end := next()
+		if end == ',' {
+			end = next()
+		}
+		if end != ']' || next() != '}' {
 			return false
 		}
 	}
-	end := next()
-	if end == ',' {
-		end = next()
-	}
-	return end == ']' && next() == '}' && next() == scanner.EOF && !invalid
+	return len(seen) == len(paths) && !invalid
 }

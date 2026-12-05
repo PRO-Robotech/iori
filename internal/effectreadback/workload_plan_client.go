@@ -120,32 +120,13 @@ func (c *WorkloadPlanClient) ReadWorkloadPlan(ctx context.Context, query Workloa
 	if !ok || digest != scope.ProtectedTargetsDigest || !slices.Contains(targets, c.target) {
 		return nil, errUnresolvedTarget
 	}
-	requestID, err := uuid.NewRandom()
+	return c.readPlan(ctx, scope, query)
+}
+
+func (c *WorkloadPlanClient) readPlan(ctx context.Context, scope wireScope, query WorkloadPlanQuery) (*WorkloadPlan, error) {
+	result, err := c.readItem(ctx, scope, workloadPlanKind, workloadPlanSelector{ComponentID: query.ComponentID, ProfileID: query.ProfileID})
 	if err != nil {
-		return nil, errOwnerUnavailable
-	}
-	item := wireItem{ItemID: "plan", Target: c.target, Kind: workloadPlanKind,
-		Selector: workloadPlanSelector{ComponentID: query.ComponentID, ProfileID: query.ProfileID}}
-	packet := wireRequest{Version: 1, RequestID: requestID.String(), Scope: scope, Items: []wireItem{item}}
-	payload, err := json.Marshal(packet)
-	if err != nil {
-		return nil, errMalformedEvidence
-	}
-	raw, err := c.owner.Post(ctx, payload)
-	if err != nil || ctx.Err() != nil {
-		return nil, errOwnerUnavailable
-	}
-	var reply wireResponse
-	if decodeObject(raw, &reply) != nil || reply.Version != packet.Version || reply.RequestID != packet.RequestID ||
-		reply.Scope != packet.Scope || len(reply.Results) != 1 {
-		return nil, errMalformedEvidence
-	}
-	result := reply.Results[0]
-	if result.ItemID != item.ItemID || result.Target != item.Target || result.Kind != item.Kind {
-		return nil, errMalformedEvidence
-	}
-	if ctx.Err() != nil {
-		return nil, errOwnerUnavailable
+		return nil, err
 	}
 	switch result.Result {
 	case statusevidence.Confirmed:
@@ -160,6 +141,35 @@ func (c *WorkloadPlanClient) ReadWorkloadPlan(ctx context.Context, query Workloa
 		}
 	}
 	return nil, errMalformedEvidence
+}
+
+func (c *WorkloadPlanClient) readItem(ctx context.Context, scope wireScope, kind string, selector any) (wireResult, error) {
+	requestID, err := uuid.NewRandom()
+	if err != nil {
+		return wireResult{}, errOwnerUnavailable
+	}
+	item := wireItem{ItemID: "plan", Target: c.target, Kind: kind, Selector: selector}
+	packet := wireRequest{Version: 1, RequestID: requestID.String(), Scope: scope, Items: []wireItem{item}}
+	payload, err := json.Marshal(packet)
+	if err != nil {
+		return wireResult{}, errMalformedEvidence
+	}
+	raw, err := c.owner.Post(ctx, payload)
+	if err != nil || ctx.Err() != nil {
+		return wireResult{}, errOwnerUnavailable
+	}
+	reply, err := decodeResponse(raw, packet)
+	if err != nil {
+		return wireResult{}, err
+	}
+	result := reply.Results[0]
+	if result.ItemID != item.ItemID || result.Target != item.Target || result.Kind != item.Kind {
+		return wireResult{}, errMalformedEvidence
+	}
+	if ctx.Err() != nil {
+		return wireResult{}, errOwnerUnavailable
+	}
+	return result, nil
 }
 
 func decodeWorkloadPlan(value *wireValue, query WorkloadPlanQuery, target store.FenceTarget) (*WorkloadPlan, error) {

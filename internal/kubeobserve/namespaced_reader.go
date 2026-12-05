@@ -74,6 +74,10 @@ func (r *namespacedReader) readCoreIdentity(ctx context.Context, credential, pat
 	if err != nil {
 		return coreIdentity{}, err
 	}
+	return decodeCoreIdentity(raw, expectedKind)
+}
+
+func decodeCoreIdentity(raw []byte, expectedKind string) (coreIdentity, error) {
 	var kind, version string
 	var metadata json.RawMessage
 	if !utf8.Valid(raw) || readObject(raw, map[string]any{
