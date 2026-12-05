@@ -24,6 +24,7 @@ type FixedPlacementProfile struct {
 	WorkloadTargetID string                          `json:"workloadTargetId,omitempty"`
 	JobTargetID      string                          `json:"jobTargetId,omitempty"`
 	Routes           []FixedPlacementRoute           `json:"routes,omitempty"`
+	RetiredRoutes    []FixedPlacementRetiredRoute    `json:"retiredRoutes,omitempty"`
 	RetiredWorkloads []FixedPlacementRetiredWorkload `json:"retiredWorkloads,omitempty"`
 }
 
@@ -33,6 +34,14 @@ type FixedPlacementRoute struct {
 	RouteID      string `json:"routeId"`
 	RouteVersion string `json:"routeVersion"`
 	TargetID     string `json:"targetId"`
+}
+
+type FixedPlacementRetiredRoute struct {
+	RouteID           string `json:"routeId"`
+	RouteVersion      string `json:"routeVersion"`
+	RemovedAtRevision string `json:"removedAtRevision"`
+	Generation        string `json:"generation"`
+	SpecRevision      string `json:"specRevision"`
 }
 
 type FixedPlacementRetiredWorkload struct {
@@ -59,8 +68,16 @@ type fixedPlacement struct {
 	workloadTarget  store.FenceTarget
 	jobTarget       store.FenceTarget
 	routes          map[selectorRef]store.FenceTarget
+	retiredRoutes   map[fixedRetiredRouteKey]store.FenceTarget
 	retired         map[fixedRetirementKey]string
 	retiredCoverage map[fixedRetirementEpisode]fixedRetirementPlacement
+}
+
+type fixedRetiredRouteKey struct {
+	Ref               selectorRef `json:"ref"`
+	RemovedAtRevision decimal     `json:"removedAtRevision"`
+	Generation        decimal     `json:"generation"`
+	Revision          decimal     `json:"specRevision"`
 }
 
 type fixedRetirementEpisode struct {
@@ -126,6 +143,7 @@ func compileFixedPlacementProfile(address wireAddress, profile FixedPlacementPro
 		workloadTarget:  store.FenceTarget{Kind: "workloads", TargetID: profile.WorkloadTargetID},
 		jobTarget:       store.FenceTarget{Kind: "jobs", TargetID: profile.JobTargetID},
 		routes:          make(map[selectorRef]store.FenceTarget, len(profile.Routes)),
+		retiredRoutes:   make(map[fixedRetiredRouteKey]store.FenceTarget, len(profile.RetiredRoutes)),
 		retired:         make(map[fixedRetirementKey]string, len(profile.RetiredWorkloads)),
 		retiredCoverage: make(map[fixedRetirementEpisode]fixedRetirementPlacement),
 	}
@@ -147,6 +165,20 @@ func compileFixedPlacementProfile(address wireAddress, profile FixedPlacementPro
 			return nil, fmt.Errorf("invalid route placement at index %d", i)
 		}
 		policy.routes[ref] = target
+	}
+	for i, retired := range profile.RetiredRoutes {
+		key := fixedRetiredRouteKey{
+			Ref:               selectorRef{ID: retired.RouteID, Version: retired.RouteVersion},
+			RemovedAtRevision: fixedPlacementCounter(retired.RemovedAtRevision),
+			Generation:        fixedPlacementCounter(retired.Generation),
+			Revision:          fixedPlacementCounter(retired.SpecRevision),
+		}
+		target, known := policy.routes[key.Ref]
+		if _, duplicate := policy.retiredRoutes[key]; duplicate || !known || key.Generation == 0 ||
+			key.RemovedAtRevision < 2 || key.RemovedAtRevision > key.Revision {
+			return nil, fmt.Errorf("invalid retired route placement at index %d", i)
+		}
+		policy.retiredRoutes[key] = target
 	}
 	for i, retired := range profile.RetiredWorkloads {
 		if !policy.addRetirement(retired) {
@@ -268,6 +300,8 @@ func (p *fixedPlacement) plan(scope assignmentPlanScope, state assignmentPlanSta
 		!p.coversGeneration(state.Latest) || !p.coversGeneration(state.Active) || !p.coversDesired(state.Desired) {
 		return "", nil, false
 	}
+	// План сохраняет прежнего владельца, чтобы GetTarget мог показать
+	// снятие раньше публикации отдельной области read-back.
 	for _, route := range state.RouteRetirements {
 		if _, known := p.routes[selectorRef{ID: route.RouteID, Version: route.RouteVersion}]; !known {
 			return "", nil, false
@@ -299,8 +333,17 @@ func (p *fixedPlacement) resolve(scope wireScope, item statusevidence.ReadItem) 
 		if p.jobTarget.TargetID != "" {
 			return p.jobTarget, "", true
 		}
-	case statusevidence.KindRoute, statusevidence.KindRetiredRoute:
+	case statusevidence.KindRoute:
 		target, ok := p.routes[selectorRef{ID: item.RouteID, Version: item.RouteVersion}]
+		return target, "", ok
+	case statusevidence.KindRetiredRoute:
+		key := fixedRetiredRouteKey{
+			Ref:               selectorRef{ID: item.RouteID, Version: item.RouteVersion},
+			RemovedAtRevision: decimal(item.RemovedAtRevision),
+			Generation:        scope.AssignmentGeneration,
+			Revision:          scope.SpecRevision,
+		}
+		target, ok := p.retiredRoutes[key]
 		return target, "", ok
 	case statusevidence.KindRetiredWorkload:
 		key := fixedRetirementKey{

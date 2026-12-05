@@ -107,9 +107,12 @@ func TestPlacementSealNormalizesProfiles(t *testing.T) {
 	later := profile.RetiredWorkloads[0]
 	later.SnapshotID, later.Generation, later.SpecRevision = "later-snapshot", "4", "5"
 	profile.RetiredWorkloads = append(profile.RetiredWorkloads, later)
+	profile.RetiredRoutes = append(profile.RetiredRoutes, FixedPlacementRetiredRoute{
+		RouteID: "front", RouteVersion: "v1", RemovedAtRevision: "5", Generation: "4", SpecRevision: "5",
+	})
 	other := fixedPlacementFixture()
 	other.Address.EnvironmentID = "ien-00000000000000002"
-	other.Routes, other.RetiredWorkloads = nil, nil
+	other.Routes, other.RetiredRoutes, other.RetiredWorkloads = nil, nil, nil
 
 	var calls [][]placementseal.Binding
 	seal := testPlacementSealer(func(ctx context.Context, installation string, bindings []placementseal.Binding) error {
@@ -126,14 +129,46 @@ func TestPlacementSealNormalizesProfiles(t *testing.T) {
 	profile.Controllers = []string{"controller-replacement"}
 	slices.Reverse(profile.Targets)
 	slices.Reverse(profile.Routes)
+	slices.Reverse(profile.RetiredRoutes)
 	slices.Reverse(profile.RetiredWorkloads)
 	slices.Reverse(profile.RetiredWorkloads[0].Slots)
 	other.Routes, other.RetiredWorkloads = []FixedPlacementRoute{}, []FixedPlacementRetiredWorkload{}
 	if _, err := NewPlacementOwner(t.Context(), placementTestInstallation, 0, []FixedPlacementProfile{other, profile}, seal); err != nil {
 		t.Fatal(err)
 	}
-	if len(calls) != 2 || len(calls[0]) != 5 || !slices.Equal(calls[0], calls[1]) {
+	if len(calls) != 2 || len(calls[0]) != 7 || !slices.Equal(calls[0], calls[1]) {
 		t.Fatalf("normalization changed seal bindings: %+v", calls)
+	}
+}
+
+func TestPlacementSealAppendsRetiredRoutesToExistingTopology(t *testing.T) {
+	profile := fixedPlacementFixture()
+	history := profile.RetiredRoutes
+	profile.RetiredRoutes = nil
+	policy := compileFixedPlacementFixture(t, profile)
+	legacy, err := fixedPlacementBindings(map[wireAddress]*fixedPlacement{policy.address: policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile.RetiredRoutes = history
+	policy = compileFixedPlacementFixture(t, profile)
+	current, err := fixedPlacementBindings(map[wireAddress]*fixedPlacement{policy.address: policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := placementSealBinding(policy.address, "route-retirement-scope", fixedRetiredRouteKey{
+		Ref: selectorRef{ID: "front", Version: "v1"}, RemovedAtRevision: 2, Generation: 3, Revision: 4,
+	}, store.FenceTarget{Kind: "routes", TargetID: "routes-previous"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(current) != len(legacy)+1 || !slices.Contains(current, want) {
+		t.Fatalf("expected one exact retirement binding, legacy=%v current=%v", legacy, current)
+	}
+	for _, binding := range legacy {
+		if !slices.Contains(current, binding) {
+			t.Fatalf("existing placement binding changed: %v", binding)
+		}
 	}
 }
 

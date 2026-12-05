@@ -20,6 +20,13 @@ func fixedPlacementBindings(profiles map[wireAddress]*fixedPlacement) ([]placeme
 			return nil, err
 		}
 		bindings = append(bindings, topology)
+		for scope, target := range profile.retiredRoutes {
+			binding, err := placementSealBinding(profile.address, "route-retirement-scope", scope, target)
+			if err != nil {
+				return nil, err
+			}
+			bindings = append(bindings, binding)
+		}
 		// Покрытие эпизода общее для всех областей чтения. Для каждой области
 		// отдельно закрепляется идентификатор снимка.
 		for episode, coverage := range profile.retiredCoverage {

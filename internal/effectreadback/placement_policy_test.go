@@ -32,6 +32,9 @@ func fixedPlacementFixture() FixedPlacementProfile {
 			{RouteID: "front", RouteVersion: "v2", TargetID: "routes-current"},
 			{RouteID: "front", RouteVersion: "v1", TargetID: "routes-previous"},
 		},
+		RetiredRoutes: []FixedPlacementRetiredRoute{{
+			RouteID: "front", RouteVersion: "v1", RemovedAtRevision: "2", Generation: "3", SpecRevision: "4",
+		}},
 		RetiredWorkloads: []FixedPlacementRetiredWorkload{{
 			ComponentID: "front", ComponentKind: "web", RemovedAtRevision: "2", SnapshotID: "placement-front-2",
 			Generation: "3", SpecRevision: "4", TargetID: "workloads-previous",
@@ -84,6 +87,16 @@ func TestFixedPlacementProfileValidation(t *testing.T) {
 		"unknown route target":     func(p *FixedPlacementProfile) { p.Routes[0].TargetID = "jobs" },
 		"ambiguous route version":  func(p *FixedPlacementProfile) { p.Routes[1].RouteVersion = p.Routes[0].RouteVersion },
 		"invalid route version":    func(p *FixedPlacementProfile) { p.Routes[0].RouteVersion = "*" },
+		"unknown retired route":    func(p *FixedPlacementProfile) { p.RetiredRoutes[0].RouteVersion = "v0" },
+		"retired route generation": func(p *FixedPlacementProfile) { p.RetiredRoutes[0].Generation = "03" },
+		"retired route revision":   func(p *FixedPlacementProfile) { p.RetiredRoutes[0].SpecRevision = "9223372036854775808" },
+		"route removed at first revision": func(p *FixedPlacementProfile) {
+			p.RetiredRoutes[0].RemovedAtRevision = "1"
+		},
+		"route removed after scope": func(p *FixedPlacementProfile) { p.RetiredRoutes[0].RemovedAtRevision = "5" },
+		"duplicate retired route scope": func(p *FixedPlacementProfile) {
+			p.RetiredRoutes = append(p.RetiredRoutes, p.RetiredRoutes[0])
+		},
 		"noncanonical generation":  func(p *FixedPlacementProfile) { p.RetiredWorkloads[0].Generation = "03" },
 		"zero retirement revision": func(p *FixedPlacementProfile) { p.RetiredWorkloads[0].SpecRevision = "0" },
 		"removal after read scope": func(p *FixedPlacementProfile) { p.RetiredWorkloads[0].RemovedAtRevision = "5" },
@@ -310,8 +323,6 @@ func TestFixedPlacementResolvesOnlyExactOwnerAndCoverage(t *testing.T) {
 			store.FenceTarget{Kind: "jobs", TargetID: "jobs"}, ""},
 		{"live route", statusevidence.ReadItem{Kind: statusevidence.KindRoute, RouteID: "front", RouteVersion: "v2"},
 			store.FenceTarget{Kind: "routes", TargetID: "routes-current"}, ""},
-		{"retired route", statusevidence.ReadItem{Kind: statusevidence.KindRetiredRoute, RouteID: "front", RouteVersion: "v1"},
-			store.FenceTarget{Kind: "routes", TargetID: "routes-previous"}, ""},
 		{"retired workload", statusevidence.ReadItem{
 			Kind: statusevidence.KindRetiredWorkload, ComponentID: "front", ComponentKind: "web",
 			RemovedAtRevision: 2, SnapshotID: retired.SnapshotID,
@@ -350,5 +361,53 @@ func TestFixedPlacementResolvesOnlyExactOwnerAndCoverage(t *testing.T) {
 				t.Fatal("resolved a retirement without its exact placement receipt")
 			}
 		})
+	}
+}
+
+func TestFixedPlacementResolvesExactRouteRetirement(t *testing.T) {
+	profile := fixedPlacementFixture()
+	profile.RetiredRoutes = append(profile.RetiredRoutes, FixedPlacementRetiredRoute{
+		RouteID: "front", RouteVersion: "v1", RemovedAtRevision: "5", Generation: "4", SpecRevision: "6",
+	})
+	policy := compileFixedPlacementFixture(t, profile)
+	scope := wireScope{Address: wireAddress(profile.Address), ProtectedTargetsDigest: policy.targetsDigest}
+	item := statusevidence.ReadItem{Kind: statusevidence.KindRetiredRoute, RouteID: "front", RouteVersion: "v1"}
+	want := store.FenceTarget{Kind: "routes", TargetID: "routes-previous"}
+	for _, tc := range []struct {
+		name                 string
+		generation, revision decimal
+		removedAt            int64
+		snapshot             string
+		allowed              bool
+	}{
+		{"original episode", 3, 4, 2, "snapshot-1", true},
+		{"different observations of one episode", 3, 4, 2, "snapshot-2", true},
+		{"second episode", 4, 6, 5, "snapshot-3", true},
+		{"first episode in second scope", 4, 6, 2, "snapshot-3", false},
+		{"unknown removal revision", 3, 4, 3, "snapshot-1", false},
+		{"different generation", 4, 4, 2, "snapshot-1", false},
+		{"different revision", 3, 3, 2, "snapshot-1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requestScope, requestItem := scope, item
+			requestScope.AssignmentGeneration, requestScope.SpecRevision = tc.generation, tc.revision
+			requestItem.RemovedAtRevision, requestItem.SnapshotID = tc.removedAt, tc.snapshot
+			target, coverage, ok := policy.resolve(requestScope, requestItem)
+			if ok != tc.allowed || (ok && (target != want || coverage != "")) {
+				t.Fatalf("resolve=(%v, %q, %t), want historical owner if allowed=%t", target, coverage, ok, tc.allowed)
+			}
+		})
+	}
+
+	profile.RetiredRoutes = nil
+	policy = compileFixedPlacementFixture(t, profile)
+	scope.AssignmentGeneration, scope.SpecRevision = 3, 4
+	item.RemovedAtRevision, item.SnapshotID = 2, "snapshot-1"
+	if _, _, ok := policy.resolve(scope, item); ok {
+		t.Fatal("retirement resolved from topology alone")
+	}
+	item.Kind = statusevidence.KindRoute
+	if target, _, ok := policy.resolve(scope, item); !ok || target != want {
+		t.Fatalf("live route lookup without retirement scopes: %v %t", target, ok)
 	}
 }
