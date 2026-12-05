@@ -327,7 +327,12 @@ func TestFenceJobCreateAndStatus(t *testing.T) {
 	fence["status"] = document{"ready": 0, "terminating": 0, "uncountedTerminatedPods": document{},
 		"conditions": []any{document{"type": "Suspended", "status": "True", "reason": "JobSuspended"}}}
 	checkReview(t, h, jobRequest("UPDATE", "status", cfg.StatusWriter, fence, nativeJob(true)), true, 0)
-	objectAt(fence, "status")["active"] = 1
+	status := objectAt(fence, "status")
+	condition := status["conditions"].([]any)[0]
+	status["conditions"] = []any{condition, condition}
+	checkReview(t, h, jobRequest("UPDATE", "status", cfg.StatusWriter, fence, nativeJob(true)), false, 403)
+	status["conditions"] = []any{condition}
+	status["active"] = 1
 	checkReview(t, h, jobRequest("UPDATE", "status", cfg.StatusWriter, fence, nativeJob(true)), false, 403)
 }
 

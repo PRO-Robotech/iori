@@ -207,7 +207,8 @@ func unexecutedFence(raw json.RawMessage) bool {
 		} `json:"conditions"`
 	}
 	if !decodeStrictObject(raw, &report) || report.Active != 0 || report.Failed != 0 || report.Succeeded != 0 ||
-		report.Ready != 0 || report.Terminating != 0 || report.CompletedIndexes != "" || report.FailedIndexes != "" {
+		report.Ready != 0 || report.Terminating != 0 || report.CompletedIndexes != "" || report.FailedIndexes != "" ||
+		len(report.Conditions) > 1 {
 		return false
 	}
 	for _, condition := range report.Conditions {
