@@ -1,0 +1,321 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kubeobserve
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
+	"github.com/gowebpki/jcs"
+)
+
+const (
+	WorkloadGateAnnotation    = "iori.pro-robotech.io/workload-gate"
+	WorkloadCommandAnnotation = "iori.pro-robotech.io/workload-command"
+
+	workloadGatePath    = "/metadata/annotations/iori.pro-robotech.io~1workload-gate"
+	workloadCommandPath = "/metadata/annotations/iori.pro-robotech.io~1workload-command"
+)
+
+// WorkloadFenceConfig pins the write credential to the scope of one existing
+// apps/v1 Deployment. RBAC grants GET on the named Namespace and GET and PATCH
+// on the named Deployment. The namespace and Deployment UIDs pin their lifetimes.
+type WorkloadFenceConfig struct {
+	Config
+	Object workloadfence.Object
+}
+
+type WorkloadFence struct {
+	scope  namespacedReader
+	object workloadfence.Object
+	path   string
+}
+
+var _ workloadfence.Backend = (*WorkloadFence)(nil)
+
+func NewWorkloadFence(cfg WorkloadFenceConfig) (*WorkloadFence, error) {
+	object := cfg.Object
+	if cfg.Namespace != object.Namespace || !dnsSubdomain(object.Name) || !visibleASCII(object.ClusterID, 512) ||
+		!visibleASCII(object.UID, 512) {
+		return nil, ErrInvalidConfig
+	}
+	scope, err := newNamespacedReader(cfg.Config, UID(object.NamespaceUID))
+	if err != nil {
+		return nil, err
+	}
+	path := "/apis/apps/v1/namespaces/" + object.Namespace + "/deployments/" + object.Name
+	return &WorkloadFence{scope: scope, object: object, path: path}, nil
+}
+
+// Read obtains the current owner markers on the exact Deployment using Most
+// Recent reads of the Deployment and the namespace before and after it.
+func (r *WorkloadFence) Read(ctx context.Context) (workloadfence.ObjectState, error) {
+	if r == nil || r.scope.http == nil {
+		return workloadfence.ObjectState{}, ErrInvalidConfig
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.scope.timeout)
+	defer cancel()
+	credential, err := readCredential(ctx, r.scope.credentials)
+	if err != nil {
+		return workloadfence.ObjectState{}, workloadFenceUnavailable(err)
+	}
+	return r.readOwnedDeployment(ctx, credential)
+}
+
+// Apply sends one immutable CAS against the reserved resourceVersion. The
+// caller resolves the admitted command from authoritative Read and its journal.
+func (r *WorkloadFence) Apply(ctx context.Context, plan workloadfence.Patch) error {
+	if r == nil || r.scope.http == nil {
+		return ErrInvalidConfig
+	}
+	if plan.Before.Object != r.object {
+		return workloadfence.ErrInvalid
+	}
+	body, err := encodeWorkloadFencePatch(plan)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, r.scope.timeout)
+	defer cancel()
+	credential, err := readCredential(ctx, r.scope.credentials)
+	if err != nil {
+		return workloadFenceUnavailable(err)
+	}
+	current, err := r.readOwnedDeployment(ctx, credential)
+	if err != nil {
+		return err
+	}
+	if current != plan.Before {
+		return workloadfence.ErrStale
+	}
+	raw, err := r.patch(ctx, credential, body)
+	if err != nil {
+		return err
+	}
+
+	applied, replicas, err := r.decodeDeployment(raw)
+	if err != nil {
+		return err
+	}
+	if applied.ResourceVersion == plan.Before.ResourceVersion || applied.Gate != plan.Gate ||
+		applied.Command != plan.Command || (plan.Workload != nil && replicas != plan.Workload.Replicas) {
+		return workloadFenceUnavailable(ErrInvalidResponse)
+	}
+	return r.verifyNamespace(ctx, credential)
+}
+
+func (r *WorkloadFence) readOwnedDeployment(ctx context.Context, credential string) (workloadfence.ObjectState, error) {
+	if err := r.verifyNamespace(ctx, credential); err != nil {
+		return workloadfence.ObjectState{}, err
+	}
+	raw, err := r.scope.readJSON(ctx, credential, r.path)
+	if err != nil {
+		return workloadfence.ObjectState{}, workloadFenceUnavailable(err)
+	}
+	state, _, err := r.decodeDeployment(raw)
+	if err != nil {
+		return workloadfence.ObjectState{}, err
+	}
+	if err := r.verifyNamespace(ctx, credential); err != nil {
+		return workloadfence.ObjectState{}, err
+	}
+	return state, nil
+}
+
+func (r *WorkloadFence) verifyNamespace(ctx context.Context, credential string) error {
+	namespace, err := r.scope.readNamespace(ctx, credential)
+	if err != nil {
+		return workloadFenceUnavailable(err)
+	}
+	if namespace.deletionTimestamp != nil {
+		return workloadFenceUnavailable(ErrInvalidResponse)
+	}
+	return nil
+}
+
+func (r *WorkloadFence) decodeDeployment(raw []byte) (workloadfence.ObjectState, int32, error) {
+	var kind, version, name, namespace, uid string
+	var metadata, spec json.RawMessage
+	var labels, annotations podLabels
+	var deletionTimestamp *time.Time
+	var resourceVersion ResourceVersion
+	var replicas *int32
+	state := workloadfence.ObjectState{Object: r.object}
+
+	if !utf8.Valid(raw) || readObject(raw, map[string]any{
+		"kind": &kind, "apiVersion": &version, "metadata": &metadata, "spec": &spec,
+	}) != nil || kind != "Deployment" || version != "apps/v1" ||
+		readObject(metadata, map[string]any{
+			"name": &name, "namespace": &namespace, "uid": &uid, "resourceVersion": &resourceVersion,
+			"deletionTimestamp": &deletionTimestamp, "annotations": &annotations, "labels": &labels,
+		}) != nil || name != r.object.Name || namespace != r.object.Namespace || uid != r.object.UID ||
+		deletionTimestamp != nil || !matchesLabels(labels, r.scope.matchLabels) || !validVersion(resourceVersion) ||
+		readObject(spec, map[string]any{"replicas": &replicas}) != nil || replicas == nil || *replicas < 0 {
+		return workloadfence.ObjectState{}, 0, workloadFenceUnavailable(ErrInvalidResponse)
+	}
+	state.ResourceVersion = string(resourceVersion)
+	state.Gate = annotations[WorkloadGateAnnotation]
+	state.Command = annotations[WorkloadCommandAnnotation]
+	if !validWorkloadGate(state.Gate) || !validWorkloadCommand(state.Command) {
+		return workloadfence.ObjectState{}, 0, workloadFenceUnavailable(ErrInvalidResponse)
+	}
+	return state, *replicas, nil
+}
+
+type deploymentPatchOperation struct {
+	Op    string `json:"op"`
+	Path  string `json:"path"`
+	Value any    `json:"value"`
+}
+
+func encodeWorkloadFencePatch(plan workloadfence.Patch) ([]byte, error) {
+	before := plan.Before
+	if !validVersion(ResourceVersion(before.ResourceVersion)) || !validWorkloadGate(before.Gate) ||
+		!validWorkloadCommand(before.Command) || !validWorkloadGate(plan.Gate) || !validWorkloadCommand(plan.Command) {
+		return nil, workloadfence.ErrInvalid
+	}
+	operations := []deploymentPatchOperation{
+		{Op: "test", Path: "/metadata/uid", Value: before.Object.UID},
+		{Op: "test", Path: "/metadata/resourceVersion", Value: before.ResourceVersion},
+		{Op: "test", Path: workloadGatePath, Value: before.Gate},
+		{Op: "test", Path: workloadCommandPath, Value: before.Command},
+	}
+	if plan.Workload == nil {
+		if before.Gate == plan.Gate || plan.Gate == "bootstrap" || before.Command != plan.Command {
+			return nil, workloadfence.ErrInvalid
+		}
+		operations = append(operations, deploymentPatchOperation{Op: "replace", Path: workloadGatePath, Value: plan.Gate})
+	} else {
+		if before.Gate != plan.Gate || !strings.HasPrefix(plan.Gate, "open-") || before.Command == plan.Command ||
+			plan.Command == "none" || plan.Workload.Replicas < 0 || !validWorkloadFenceTemplate(plan.Workload.Template) {
+			return nil, workloadfence.ErrInvalid
+		}
+		operations = append(operations,
+			deploymentPatchOperation{Op: "replace", Path: "/spec/replicas", Value: plan.Workload.Replicas},
+			deploymentPatchOperation{Op: "replace", Path: "/spec/template", Value: plan.Workload.Template},
+			deploymentPatchOperation{Op: "replace", Path: workloadCommandPath, Value: plan.Command},
+		)
+	}
+	body, err := json.Marshal(operations)
+	if err != nil || len(body) > maxPageBytes {
+		return nil, workloadfence.ErrInvalid
+	}
+	return body, nil
+}
+
+func validWorkloadGate(gate string) bool {
+	return gate == "bootstrap" || validWorkloadMarker(gate, "open-") || validWorkloadMarker(gate, "closed-")
+}
+
+func validWorkloadCommand(command string) bool {
+	return command == "none" || validWorkloadMarker(command, "cmd-")
+}
+
+func validWorkloadMarker(marker, prefix string) bool {
+	hex, ok := strings.CutPrefix(marker, prefix)
+	if !ok || len(hex) != 64 {
+		return false
+	}
+	for _, c := range hex {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func validWorkloadFenceTemplate(template json.RawMessage) bool {
+	if len(template) > maxPageBytes || !utf8.Valid(template) {
+		return false
+	}
+	var haveSpec bool
+	if readMembers(template, func(key string, value json.RawMessage) error {
+		if (key != "metadata" && key != "spec") || len(value) == 0 || value[0] != '{' {
+			return ErrInvalidResponse
+		}
+		if key == "spec" {
+			haveSpec = true
+		}
+		return nil
+	}) != nil || !haveSpec {
+		return false
+	}
+	// Check duplicate members inside the template while retaining the original
+	// numeric tokens when sending the request to Kubernetes.
+	_, err := jcs.Transform(template)
+	return err == nil
+}
+
+func (r *WorkloadFence) patch(ctx context.Context, credential string, body []byte) ([]byte, error) {
+	endpoint := r.scope.origin
+	endpoint.Path = r.path
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, endpoint.String(), bytes.NewReader(body))
+	if err != nil {
+		return nil, workloadFenceUnavailable(ErrInvalidConfig)
+	}
+	// Prevent replay after a connection failure, even when the transport thinks
+	// a request on a reused connection was unwritten.
+	req.GetBody = nil
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+credential)
+	req.Header.Set("Cache-Control", "no-cache, no-store")
+	req.Header.Set("Content-Type", "application/json-patch+json")
+
+	resp, err := r.scope.http.Do(req)
+	if err != nil {
+		return nil, workloadFenceUnavailable(unavailable(ctx))
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusConflict &&
+		resp.StatusCode != http.StatusUnprocessableEntity {
+		return nil, workloadFenceUnavailable(ErrUnavailable)
+	}
+	mediaType, parameters, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	charset, hasCharset := parameters["charset"]
+	if err != nil || mediaType != "application/json" || (hasCharset && !strings.EqualFold(charset, "utf-8")) ||
+		len(resp.Header.Values("Content-Type")) != 1 || len(resp.Header.Values("Content-Encoding")) != 0 {
+		return nil, workloadFenceUnavailable(ErrInvalidResponse)
+	}
+	if resp.ContentLength > maxPageBytes {
+		return nil, workloadFenceUnavailable(ErrLimit)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxPageBytes+1))
+	if err != nil || ctx.Err() != nil {
+		return nil, workloadFenceUnavailable(unavailable(ctx))
+	}
+	if len(raw) > maxPageBytes {
+		return nil, workloadFenceUnavailable(ErrLimit)
+	}
+	if resp.StatusCode == http.StatusOK {
+		return raw, nil
+	}
+	if workloadFenceRejected(resp.StatusCode, raw) {
+		return nil, workloadfence.ErrStale
+	}
+	return nil, workloadFenceUnavailable(ErrInvalidResponse)
+}
+
+func workloadFenceRejected(code int, raw []byte) bool {
+	var kind, version, status, reason string
+	var statusCode int
+	return utf8.Valid(raw) && readObject(raw, map[string]any{
+		"kind": &kind, "apiVersion": &version, "status": &status, "reason": &reason, "code": &statusCode,
+	}) == nil && kind == "Status" && version == "v1" && status == "Failure" && statusCode == code &&
+		((code == http.StatusConflict && reason == "Conflict") ||
+			(code == http.StatusUnprocessableEntity && reason == "Invalid"))
+}
+
+func workloadFenceUnavailable(err error) error {
+	return fmt.Errorf("%w: %w", workloadfence.ErrUnavailable, err)
+}
