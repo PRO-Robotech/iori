@@ -97,15 +97,22 @@ func walAuthorityFailure(phase string, err error) error {
 
 func (s *Store) protected(ctx context.Context, address Address, isolation pgx.TxIsoLevel, access pgx.TxAccessMode, apply func(pgx.Tx) (bool, error)) error {
 	return WithWAL(ctx, s.requestPool(ctx), s.authority, isolation, access, func(tx pgx.Tx) (bool, error) {
-		const scope = `SELECT pg_catalog.set_config('iori.account_id', $1, true),
-			pg_catalog.set_config('iori.project_id', $2, true),
-			pg_catalog.set_config('iori.application_id', $3, true),
-			pg_catalog.set_config('iori.environment_id', $4, true)`
-		if _, err := tx.Exec(ctx, scope, address.args()...); err != nil {
-			return false, fmt.Errorf("scope PostgreSQL transaction: %w", err)
+		if err := scopeTransaction(ctx, tx, address); err != nil {
+			return false, err
 		}
 		return apply(tx)
 	})
+}
+
+func scopeTransaction(ctx context.Context, tx pgx.Tx, address Address) error {
+	const scope = `SELECT pg_catalog.set_config('iori.account_id', $1, true),
+			pg_catalog.set_config('iori.project_id', $2, true),
+			pg_catalog.set_config('iori.application_id', $3, true),
+			pg_catalog.set_config('iori.environment_id', $4, true)`
+	if _, err := tx.Exec(ctx, scope, address.args()...); err != nil {
+		return fmt.Errorf("scope PostgreSQL transaction: %w", err)
+	}
+	return nil
 }
 
 // WithWAL binds a transaction to an approved primary. All committed write
@@ -114,10 +121,13 @@ func (s *Store) protected(ctx context.Context, address Address, isolation pgx.Tx
 func WithWAL(ctx context.Context, pool *pgxpool.Pool, authority WALAuthority, isolation pgx.TxIsoLevel, access pgx.TxAccessMode, apply func(pgx.Tx) (bool, error)) error {
 	return withWALApproval(ctx, pool, authority, isolation, access, func(tx pgx.Tx, _ WALApproval) (bool, error) {
 		return apply(tx)
-	})
+	}, nil)
 }
 
-func withWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAuthority, isolation pgx.TxIsoLevel, access pgx.TxAccessMode, apply func(pgx.Tx, WALApproval) (bool, error)) error {
+// checkSnapshot, when supplied for a read-only snapshot, runs after the same
+// session has sampled the WAL boundary and returned to the pool.
+func withWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAuthority, isolation pgx.TxIsoLevel, access pgx.TxAccessMode,
+	apply func(pgx.Tx, WALApproval) (bool, error), checkSnapshot func() error) error {
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire PostgreSQL session: %w", err)
@@ -168,6 +178,14 @@ func withWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAutho
 	}
 	if final.backendPID != initial.backendPID || final.Primary != initial.Primary {
 		return fmt.Errorf("%w: database session or primary changed", ErrWALUnavailable)
+	}
+	if checkSnapshot != nil {
+		// The transaction is closed and this session's boundary is known.
+		// Release is idempotent, including the deferred error-path cleanup.
+		conn.Release()
+		if err := checkSnapshot(); err != nil {
+			return err
+		}
 	}
 	if err := authority.Confirm(ctx, approval, final.WALBoundary); err != nil {
 		return walAuthorityFailure("confirm", err)

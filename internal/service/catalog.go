@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apierror"
 	"github.com/PRO-Robotech/iori/internal/store"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
@@ -31,7 +32,6 @@ const (
 	listEnvironments = "v_listenvironments"
 	readDraft        = "v_readdraft"
 	maxCatalogPage   = 100
-	catalogScanLimit = 500
 	cursorLifetime   = 15 * time.Minute
 )
 
@@ -39,6 +39,10 @@ type CatalogRepository interface {
 	ReadApplication(context.Context, store.Address) (store.Application, error)
 	ScanApplications(context.Context, store.Address, store.CatalogQuery, func([]store.Application) (bool, error)) error
 	ScanEnvironments(context.Context, store.Address, store.CatalogQuery, func([]store.Environment) (bool, error)) error
+}
+
+type catalogCredentialAuthority interface {
+	Revalidate(context.Context, access.Actor) error
 }
 
 type catalog struct {
@@ -381,12 +385,12 @@ func readCatalogPage[Row, View any](ctx context.Context, s *Service, caller atte
 	var last pagetoken.Cursor
 	var more bool
 	var examined int
-	query := store.CatalogQuery{Name: page.name, After: after, Limit: catalogScanLimit + 1}
+	query := store.CatalogQuery{Name: page.name, After: after, Limit: store.CatalogCandidateLimit + 1}
 	err = scan(ctx, scope.Parent, query, func(rows []Row) (bool, error) {
 		if len(rows) > store.CatalogBatchSize || ctx.Err() != nil {
 			return false, apierror.Dependency()
 		}
-		eligible := min(len(rows), catalogScanLimit-examined)
+		eligible := min(len(rows), store.CatalogCandidateLimit-examined)
 		examined += eligible
 		stop, err := projectCatalogBatch(ctx, rows[:eligible], projectRow, func(view *View, position pagetoken.Cursor) bool {
 			if len(views) == page.size {
@@ -407,6 +411,14 @@ func readCatalogPage[Row, View any](ctx context.Context, s *Service, caller atte
 	}
 	if ctx.Err() != nil {
 		return nil, nil, apierror.Dependency()
+	}
+	// Credential state may have changed while checking D2 registrations or
+	// confirming WAL. Validate the exact original bearer before publishing
+	// any catalog data or continuation.
+	if authority, ok := s.authority.(catalogCredentialAuthority); ok {
+		if err := authority.Revalidate(ctx, caller.actor); err != nil {
+			return nil, nil, authorityError(err)
+		}
 	}
 	if !more {
 		return views, nil, nil

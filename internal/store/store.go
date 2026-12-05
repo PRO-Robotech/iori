@@ -92,17 +92,19 @@ type ReceiptScope struct {
 }
 
 type Store struct {
-	pool      *pgxpool.Pool
-	heavy     *pgxpool.Pool
-	reports   *pgxpool.Pool
-	authority WALAuthority
+	pool         *pgxpool.Pool
+	heavy        *pgxpool.Pool
+	reports      *pgxpool.Pool
+	authority    WALAuthority
+	catalogSlots chan struct{}
 }
 
 func New(pool *pgxpool.Pool, authority WALAuthority) (*Store, error) {
 	if pool == nil || authority == nil {
 		return nil, errors.New("store requires a PostgreSQL pool and WAL authority")
 	}
-	return &Store{pool: pool, heavy: pool, reports: pool, authority: authority}, nil
+	return &Store{pool: pool, heavy: pool, reports: pool, authority: authority,
+		catalogSlots: make(chan struct{}, min(pool.Stat().MaxConns(), maxConcurrentCatalogSnapshots))}, nil
 }
 
 // CheckRuntime verifies that the connection login can use only the runtime path.

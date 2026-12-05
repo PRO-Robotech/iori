@@ -49,7 +49,8 @@ func NewWithRequestPools(ordinary, heavy, reports *pgxpool.Pool, authority WALAu
 		ordinary == heavy || ordinary == reports || heavy == reports {
 		return nil, errors.New("store requires distinct ordinary, heavy query, and controller report pools and a WAL authority")
 	}
-	return &Store{pool: ordinary, heavy: heavy, reports: reports, authority: authority}, nil
+	return &Store{pool: ordinary, heavy: heavy, reports: reports, authority: authority,
+		catalogSlots: make(chan struct{}, min(heavy.Stat().MaxConns(), maxConcurrentCatalogSnapshots))}, nil
 }
 
 func (s *Store) requestPool(ctx context.Context) *pgxpool.Pool {

@@ -54,7 +54,8 @@ const (
 func TestAPIRuntimePoolIsolation(t *testing.T) {
 	_, database := runtimeDatabase(t)
 	database.MaxConns = 12
-	api, ports, public, controller, publicToken, privateToken, fenceKey, wal := startRuntimePoolFixture(t, database)
+	var catalogGate atomic.Pointer[runtimeCatalogGate]
+	api, ports, public, controller, publicToken, privateToken, fenceKey, wal := startRuntimePoolFixture(t, database, &catalogGate)
 	if api.pools == nil {
 		t.Fatal("API runtime has no request pools")
 	}
@@ -201,6 +202,95 @@ func TestAPIRuntimePoolIsolation(t *testing.T) {
 		}
 	})
 	measureRuntimePool(t, pools, api.pools.heavy, func() { catalog(t) })
+
+	for _, refuseWAL := range []bool{false, true} {
+		name := "catalog_permissions_release_sql"
+		if refuseWAL {
+			name = "final_wal_approval_fences_catalog"
+		}
+		t.Run(name, func(t *testing.T) {
+			const lists = 3
+			gate := &runtimeCatalogGate{entered: make(chan struct{}, lists), release: make(chan struct{})}
+			catalogGate.Store(gate)
+			defer func() {
+				catalogGate.Store(nil)
+				wal.refuseConfirmation.Store(false)
+				select {
+				case <-gate.release:
+				default:
+					close(gate.release)
+				}
+			}()
+			type listResult struct {
+				status int
+				body   []byte
+				err    error
+			}
+			results := make(chan listResult, lists)
+			for range lists {
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, catalogPath, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Authorization", "Bearer "+publicToken)
+				go func() {
+					response, err := public.Do(req)
+					if err != nil {
+						results <- listResult{err: err}
+						return
+					}
+					defer response.Body.Close()
+					body, err := io.ReadAll(io.LimitReader(response.Body, 32<<10))
+					results <- listResult{status: response.StatusCode, body: body, err: err}
+				}()
+			}
+			entered, cancelEntered := context.WithTimeout(t.Context(), time.Second)
+			defer cancelEntered()
+			for range lists {
+				select {
+				case <-gate.entered:
+				case <-entered.Done():
+					t.Fatal("catalog requests did not reach the candidate permission gate")
+				}
+			}
+			if acquired := api.pools.heavy.Stat().AcquiredConns(); acquired != 0 {
+				t.Fatalf("catalog held %d SQL sessions during permission checks", acquired)
+			}
+			if refuseWAL {
+				wal.refuseConfirmation.Store(true)
+			} else {
+				precondition := publicGet(t).GetWritePrecondition()
+				operationReply := new(operation.Operation)
+				requireRuntimePoolHTTP(t, public, http.MethodPost, environmentPath+":replaceSpec", publicToken,
+					"runtime-pools-replace-while-catalog-waits", fmt.Sprintf(`{"writePrecondition":%q,"spec":%s}`, precondition, poolWorkerSpec), operationReply)
+				receipt := new(ioriv1.ReplaceSpecReceipt)
+				requireRuntimePoolReceipt(t, operationReply, nil, receipt)
+				if receipt.GetRevision() != saved.GetRevision() {
+					t.Fatalf("unchanged spec returned an unexpected revision: %v", receipt)
+				}
+			}
+			close(gate.release)
+			for range lists {
+				result := <-results
+				if result.err != nil {
+					t.Fatal(result.err)
+				}
+				if refuseWAL {
+					body := string(result.body)
+					if result.status != http.StatusServiceUnavailable || !strings.Contains(body, "DEPENDENCY_UNAVAILABLE") ||
+						strings.Contains(body, "applications") || strings.Contains(body, "nextPageToken") {
+						t.Fatalf("unconfirmed WAL exposed a catalog page: HTTP %d (%s)", result.status, result.body)
+					}
+					continue
+				}
+				page := new(ioriv1.ListApplicationsResponse)
+				if err := protojson.Unmarshal(result.body, page); err != nil || result.status != http.StatusOK ||
+					len(page.GetApplications()) != 1 || page.GetApplications()[0].GetId() != runtimeApp {
+					t.Fatalf("unexpected catalog after permission checks: HTTP %d (%s), %v", result.status, result.body, err)
+				}
+			}
+		})
+	}
 }
 
 type measuredRuntimePool struct {
@@ -316,7 +406,15 @@ func (runtimePoolOwners) ReadStatusEvidence(context.Context, statusevidence.Read
 	return statusevidence.ReadResult{}, errors.New("pending worker reports have no ready evidence to read")
 }
 
-type runtimePoolIAM struct{ runtimeIAM }
+type runtimeCatalogGate struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+type runtimePoolIAM struct {
+	runtimeIAM
+	catalogGate *atomic.Pointer[runtimeCatalogGate]
+}
 
 func (a runtimePoolIAM) Check(ctx context.Context, req *iamv1.CheckRequest) (*iamv1.CheckResponse, error) {
 	if req.GetConsistency() == iamv1.CheckRequest_HIGHER_CONSISTENCY && req.GetSubjectId() == "service_account:runtime-caller" {
@@ -327,6 +425,14 @@ func (a runtimePoolIAM) Check(ctx context.Context, req *iamv1.CheckRequest) (*ia
 			}
 		case "iori_application:" + runtimeApp:
 			if req.GetRelation() == "v_readapplication" {
+				if gate := a.catalogGate.Load(); gate != nil {
+					gate.entered <- struct{}{}
+					select {
+					case <-gate.release:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
 				return &iamv1.CheckResponse{Allowed: true}, nil
 			}
 		case "iori_environment:" + runtimeEnv:
@@ -341,8 +447,9 @@ func (a runtimePoolIAM) Check(ctx context.Context, req *iamv1.CheckRequest) (*ia
 
 type runtimePoolWAL struct {
 	runtimeWAL
-	opened    atomic.Int64
-	confirmed atomic.Int64
+	opened             atomic.Int64
+	confirmed          atomic.Int64
+	refuseConfirmation atomic.Bool
 }
 
 func (w *runtimePoolWAL) Open(ctx context.Context, primary store.Primary) (store.WALApproval, error) {
@@ -351,6 +458,9 @@ func (w *runtimePoolWAL) Open(ctx context.Context, primary store.Primary) (store
 }
 
 func (w *runtimePoolWAL) Confirm(_ context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
+	if w.refuseConfirmation.Load() {
+		return errors.New("WAL authority fenced the sample")
+	}
 	if approval.Primary != boundary.Primary || boundary.Primary.NodeName != "iori-dl01" || boundary.InsertLSN == "" {
 		return errors.New("invalid PostgreSQL WAL sample")
 	}
@@ -394,7 +504,7 @@ func runtimePoolBarrier(t *testing.T, key ed25519.PrivateKey, generation, revisi
 	}
 }
 
-func startRuntimePoolFixture(t *testing.T, database *pgxpool.Config) (*Runtime, [3]string, *http.Client,
+func startRuntimePoolFixture(t *testing.T, database *pgxpool.Config, catalogGate *atomic.Pointer[runtimeCatalogGate]) (*Runtime, [3]string, *http.Client,
 	ioriv1.InternalControllerServiceClient, string, string, ed25519.PrivateKey, *runtimePoolWAL,
 ) {
 	t.Helper()
@@ -424,7 +534,7 @@ func startRuntimePoolFixture(t *testing.T, database *pgxpool.Config) (*Runtime, 
 		t.Fatal(err)
 	}
 	iam := grpc.NewServer(grpc.Creds(credentials.NewTLS(serveTLS)))
-	iamv1.RegisterInternalIAMServiceServer(iam, runtimePoolIAM{})
+	iamv1.RegisterInternalIAMServiceServer(iam, runtimePoolIAM{catalogGate: catalogGate})
 	go func() { _ = iam.Serve(iamListener) }()
 	t.Cleanup(iam.Stop)
 

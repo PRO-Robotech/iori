@@ -134,15 +134,23 @@ func (s *Store) ScanVaultItems(ctx context.Context, address Address, kind string
 		AND ($7::timestamptz IS NULL OR (i.created_at, i.item_id COLLATE "C") > ($7, $8::text COLLATE "C"))
 		ORDER BY i.created_at, i.item_id COLLATE "C" LIMIT $9`
 	createdAt, itemID := q.position()
-	return s.protected(ctx, address, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+	return visitCatalogSnapshot(ctx, s, address, q, func(tx pgx.Tx) (pgx.Rows, error) {
 		if err := requireConfirmedReadEnvironment(ctx, tx, address); err != nil {
-			return false, err
+			return nil, err
 		}
 		rows, err := tx.Query(ctx, query, append(address.args(), kind, q.Name, createdAt, itemID, q.Limit)...)
 		if err != nil {
-			return false, fmt.Errorf("scan Vault metadata: %w", err)
+			return nil, fmt.Errorf("scan Vault metadata: %w", err)
 		}
-		return true, scanCatalogRows(rows, scanVaultItem, visit)
+		return rows, nil
+	}, scanVaultItem, func(batch []VaultItem) (bool, error) {
+		for _, item := range batch {
+			stop, err := visit(item)
+			if stop || err != nil {
+				return stop, err
+			}
+		}
+		return false, nil
 	})
 }
 
