@@ -46,7 +46,7 @@ type Scope struct {
 	Address                                         store.Address
 }
 
-func (s Scope) valid() bool {
+func (s Scope) Valid() bool {
 	return installationPattern.MatchString(s.InstallationID) && idPattern.MatchString(s.TargetID) &&
 		idPattern.MatchString(s.RouteID) && idPattern.MatchString(s.RouteVersion) &&
 		idPattern.MatchString(s.Address.AccountID) && idPattern.MatchString(s.Address.ProjectID) &&

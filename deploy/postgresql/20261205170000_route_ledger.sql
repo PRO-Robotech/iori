@@ -68,6 +68,9 @@ CREATE TABLE IF NOT EXISTS iori_route.requests (
     PRIMARY KEY (scope_key, request_id)
 );
 
+ALTER TABLE iori_route.requests ADD COLUMN IF NOT EXISTS http_outcome jsonb
+    CHECK (http_outcome IS NULL OR (completed AND jsonb_typeof(http_outcome) = 'object'));
+
 CREATE INDEX IF NOT EXISTS requests_pending_backend ON iori_route.requests (scope_key, backend)
     WHERE NOT completed;
 
@@ -92,10 +95,12 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $completion$
 BEGIN
-    IF TG_OP = 'INSERT' AND NEW.completed THEN
-        RAISE EXCEPTION 'route requests must start pending' USING ERRCODE = 'check_violation';
-    ELSIF TG_OP = 'UPDATE' AND NOT NEW.completed THEN
-        RAISE EXCEPTION 'route request updates must record completion' USING ERRCODE = 'check_violation';
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.completed OR NEW.http_outcome IS NOT NULL THEN
+            RAISE EXCEPTION 'route requests must start pending' USING ERRCODE = 'check_violation';
+        END IF;
+    ELSIF NOT NEW.completed OR (OLD.completed AND NEW IS DISTINCT FROM OLD) THEN
+        RAISE EXCEPTION 'route request updates must record immutable completion' USING ERRCODE = 'check_violation';
     END IF;
     RETURN NEW;
 END
@@ -123,6 +128,6 @@ GRANT USAGE ON SCHEMA iori_route TO iori_route_runtime;
 GRANT SELECT, INSERT ON iori_route.routes, iori_route.commands, iori_route.requests TO iori_route_runtime;
 GRANT UPDATE (generation, revision, targets_digest, controller_id, opened, barrier_digest, edge_version, pool)
     ON iori_route.routes TO iori_route_runtime;
-GRANT UPDATE (completed) ON iori_route.requests TO iori_route_runtime;
+GRANT UPDATE (completed, http_outcome) ON iori_route.requests TO iori_route_runtime;
 
 COMMIT;

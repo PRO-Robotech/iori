@@ -101,13 +101,27 @@ func (r *SandboxRelay) Open(ctx context.Context, query PodProvenanceQuery) (net.
 	if err != nil {
 		return nil, RuntimeIdentity{}, err
 	}
-	query.ResourceVersion = identity.ResourceVersion
-	verified, err := r.observe(ctx, query)
-	if err != nil || ctx.Err() != nil || verified != identity {
+	if err := r.Verify(ctx, query, identity); err != nil {
 		_ = connection.Close()
-		return nil, RuntimeIdentity{}, ErrSandboxIdentity
+		return nil, RuntimeIdentity{}, err
 	}
 	return connection, identity, nil
+}
+
+// Verify checks that the identity bound to a previous stream still describes
+// the same persisted Pod and running sandbox. It opens no port-forward stream.
+func (r *SandboxRelay) Verify(ctx context.Context, query PodProvenanceQuery, identity RuntimeIdentity) error {
+	if query.ResourceVersion != "" && query.ResourceVersion != identity.ResourceVersion {
+		return ErrSandboxIdentity
+	}
+	query.ResourceVersion = identity.ResourceVersion
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+	verified, err := r.observe(ctx, query)
+	if err != nil || ctx.Err() != nil || verified != identity {
+		return ErrSandboxIdentity
+	}
+	return nil
 }
 
 func (r *SandboxRelay) observe(ctx context.Context, query PodProvenanceQuery) (RuntimeIdentity, error) {
@@ -119,6 +133,7 @@ func (r *SandboxRelay) observe(ctx context.Context, query PodProvenanceQuery) (R
 	if err != nil || identity.PodUID != query.UID || !identity.podNetwork || ctx.Err() != nil {
 		return RuntimeIdentity{}, ErrSandboxIdentity
 	}
+	identity.NamespaceUID = provenance.NamespaceUID
 	return identity, nil
 }
 

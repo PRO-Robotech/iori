@@ -43,6 +43,7 @@ type RuntimeConfig struct {
 // of OCI manifest provenance, admission, launch arguments, or Vault consumption.
 type RuntimeIdentity struct {
 	PodUID          UID
+	NamespaceUID    UID // Populated by SandboxRelay from the trusted Kubernetes read.
 	ResourceVersion ResourceVersion
 	NodeName        string
 	ContainerName   string

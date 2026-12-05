@@ -330,6 +330,85 @@ func TestRouteLedgerPostgres(t *testing.T) {
 		checkRouteLedgerDestinations(t, routeLedgerSnapshotForTest(t, second, scope), Destination{Backend: newBackend, Accepting: true})
 	})
 
+	t.Run("HTTP completion survives uncertain WAL without changing the witness", func(t *testing.T) {
+		ctx := t.Context()
+		scope := routeLedgerTestScope("http-outcome")
+		activateRouteLedgerForTest(t, first, scope, initial)
+		routeLedgerSwitchForTest(t, first, scope, initial, "old-pool", []Backend{oldBackend})
+		claim := routeLedgerAdmitForTest(t, first, scope, initial, "response", oldBackend)
+		defer wal.denyConfirm.Store(false)
+
+		wal.denyConfirm.Store(true)
+		if recorded, err := second.LookupHTTP(ctx, scope, "unknown"); !errors.Is(err, ErrUnavailable) || recorded != (RecordedHTTP{}) {
+			t.Fatalf("unconfirmed absence was reported as definitive: %+v, %v", recorded, err)
+		}
+		wal.denyConfirm.Store(false)
+		for _, requestID := range []string{"unknown", claim.RequestID} {
+			if recorded, err := second.LookupHTTP(ctx, scope, requestID); !errors.Is(err, ErrHTTPOutcomeMissing) || recorded != (RecordedHTTP{}) {
+				t.Fatalf("unexpected witness for %s: %+v, %v", requestID, recorded, err)
+			}
+		}
+
+		startedAt := time.Date(2026, 12, 5, 13, 0, 0, 123456000, time.UTC)
+		outcome := HTTPOutcome{
+			StartedAt:   startedAt.In(time.FixedZone("test offset", 3600)).Add(789 * time.Nanosecond),
+			CompletedAt: startedAt.Add(time.Second),
+			Status:      201, SandboxID: strings.Repeat("a", 64), ContainerID: strings.Repeat("b", 64),
+		}
+		invalid := outcome
+		invalid.CompletedAt = invalid.StartedAt.Add(-time.Nanosecond)
+		if err := first.CompleteHTTP(ctx, scope, claim, invalid); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("reversed timestamps accepted: %v", err)
+		}
+		wrongClaim := claim
+		wrongClaim.EdgeVersion++
+		if err := first.CompleteHTTP(ctx, scope, wrongClaim, outcome); !errors.Is(err, ErrConflict) {
+			t.Fatalf("different dispatch accepted: %v", err)
+		}
+
+		version := routeLedgerSwitchForTest(t, second, scope, initial, "new-pool", []Backend{newBackend})
+		wal.denyConfirm.Store(true)
+		if err := first.CompleteHTTP(ctx, scope, claim, outcome); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("completion succeeded before remote WAL confirmation: %v", err)
+		}
+		if recorded, err := second.LookupHTTP(ctx, scope, claim.RequestID); !errors.Is(err, ErrUnavailable) || recorded != (RecordedHTTP{}) {
+			t.Fatalf("read exposed an unconfirmed witness: %+v, %v", recorded, err)
+		}
+		wal.denyConfirm.Store(false)
+		if err := second.CompleteHTTP(ctx, scope, claim, outcome); err != nil {
+			t.Fatalf("exact completion replay failed: %v", err)
+		}
+		expected := outcome
+		expected.StartedAt = startedAt
+		if recorded, err := second.LookupHTTP(ctx, scope, claim.RequestID); err != nil || recorded != (RecordedHTTP{Claim: claim, Outcome: expected}) {
+			t.Fatalf("durable witness: %+v, %v", recorded, err)
+		}
+		settled := routeLedgerSnapshotForTest(t, second, scope)
+		if settled.EdgeVersion != version+1 {
+			t.Fatalf("completion and replay produced version %d, want %d", settled.EdgeVersion, version+1)
+		}
+		checkRouteLedgerDestinations(t, settled, Destination{Backend: newBackend, Accepting: true})
+		different := outcome
+		different.Status = 202
+		if err := second.CompleteHTTP(ctx, scope, claim, different); !errors.Is(err, ErrConflict) {
+			t.Fatalf("changed completion replay accepted: %v", err)
+		}
+		if err := second.Finish(ctx, scope, claim); !errors.Is(err, ErrConflict) {
+			t.Fatalf("stopped disposition replaced HTTP completion: %v", err)
+		}
+
+		stopped := routeLedgerAdmitForTest(t, first, scope, initial, "stopped", newBackend)
+		if err := first.Finish(ctx, scope, stopped); err != nil {
+			t.Fatal(err)
+		}
+		if err := second.CompleteHTTP(ctx, scope, stopped, outcome); !errors.Is(err, ErrConflict) {
+			t.Fatalf("HTTP completion replaced stopped disposition: %v", err)
+		}
+		if recorded, err := second.LookupHTTP(ctx, scope, stopped.RequestID); !errors.Is(err, ErrHTTPOutcomeMissing) || recorded != (RecordedHTTP{}) {
+			t.Fatalf("unexpected witness for stopped request: %+v, %v", recorded, err)
+		}
+	})
+
 	t.Run("active limit includes draining backends", func(t *testing.T) {
 		ctx := t.Context()
 		scope := routeLedgerTestScope("active-limit")

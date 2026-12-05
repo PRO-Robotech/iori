@@ -66,7 +66,7 @@ func (s *Store) Close() { s.pool.Close() }
 func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 	// Hash the trigger bodies as stored in pg_proc by the route SQL contract.
 	const durableGuard = "2fa0f21b18e5b2d7a1b85ba7cb94d346a9f957dee189fef7c4d7b2c6727f8109"
-	const completionGuard = "15880ad0e6cdec4c28a1fba67713f49850e51c9e27c25c4fc477ec32fb7a6be6"
+	const completionGuard = "509480e4a47aa6ef683889165c9cb8b69345e4d21a562922ec7e9924593fe415"
 	const sql = `SELECT current_user = session_user AND login.rolcanlogin AND NOT runtime.rolcanlogin
 		AND pg_catalog.pg_has_role(session_user, runtime.oid, 'USAGE')
 		AND NOT EXISTS (
@@ -87,7 +87,7 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 							SELECT FROM pg_catalog.pg_attribute AS col
 							WHERE col.attrelid = relation.oid AND col.attnum > 0 AND NOT col.attisdropped
 							AND NOT (relation.relname = 'routes' AND col.attname NOT IN ('scope_key', 'target_key', 'scope')
-								OR relation.relname = 'requests' AND col.attname = 'completed')
+								OR relation.relname = 'requests' AND col.attname IN ('completed', 'http_outcome'))
 							AND pg_catalog.has_column_privilege(role.oid, relation.oid, col.attnum, 'UPDATE')
 						))
 				))
@@ -112,6 +112,11 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 					AND guard.tgqual IS NULL AND NOT code.prosecdef AND NOT pg_catalog.pg_has_role(session_user, code.proowner, 'MEMBER')
 					AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(code.prosrc, 'UTF8')), 'hex') = $2
 				))
+				AND (relation.relname <> 'requests' OR EXISTS (
+					SELECT FROM pg_catalog.pg_attribute AS col
+					WHERE col.attrelid = relation.oid AND col.attname = 'http_outcome'
+					AND col.attnum > 0 AND NOT col.attisdropped AND col.atttypid = 'jsonb'::regtype
+				))
 				AND EXISTS (
 					SELECT FROM pg_catalog.pg_constraint AS pk
 					WHERE pk.conrelid = relation.oid AND pk.contype = 'p' AND NOT pk.condeferrable
@@ -130,7 +135,7 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 					WHERE col.attrelid = relation.oid AND col.attnum > 0 AND NOT col.attisdropped
 					AND pg_catalog.has_column_privilege(session_user, relation.oid, col.attnum, 'UPDATE')
 				IS DISTINCT FROM (relation.relname = 'routes' AND col.attname NOT IN ('scope_key', 'target_key', 'scope')
-						OR relation.relname = 'requests' AND col.attname = 'completed')
+						OR relation.relname = 'requests' AND col.attname IN ('completed', 'http_outcome'))
 				)
 			)
 			FROM pg_catalog.pg_class AS relation
@@ -161,7 +166,7 @@ type routeKey struct {
 
 func transact[T any](ctx context.Context, s *Store, scope Scope, apply func(pgx.Tx, routeKey) (T, error)) (T, error) {
 	var result, zero T
-	if !scope.valid() {
+	if !scope.Valid() {
 		return zero, ErrInvalid
 	}
 	id, body, err := hashedJSON("iori/route-scope/v1", scope)

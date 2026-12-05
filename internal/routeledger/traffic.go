@@ -126,28 +126,37 @@ func (s *Store) LookupClaim(ctx context.Context, scope Scope, requestID string) 
 	return result, err
 }
 
-// Finish records a proved completion at the accepting edge or its trusted
-// relay. A timeout or lack of a response is insufficient evidence to call it.
+// Finish records that an admitted request was independently proved stopped.
+// A timeout or lack of a response is insufficient evidence to call it.
 func (s *Store) Finish(ctx context.Context, scope Scope, claim Claim) error {
+	return s.complete(ctx, scope, claim, nil)
+}
+
+func (s *Store) complete(ctx context.Context, scope Scope, claim Claim, outcome *HTTPOutcome) error {
 	if !claim.valid(scope) {
 		return ErrInvalid
+	}
+	var witness any
+	if outcome != nil {
+		witness = *outcome
 	}
 	_, err := transact(ctx, s, scope, func(tx pgx.Tx, key routeKey) (struct{}, error) {
 		state, err := lockRoute(ctx, tx, key)
 		if err != nil {
 			return struct{}{}, err
 		}
-		const complete = `UPDATE ONLY iori_route.requests SET completed = true
+		const complete = `UPDATE ONLY iori_route.requests SET completed = true, http_outcome = $4::jsonb
 			WHERE scope_key = $1 AND request_id = $2 AND dispatch = $3::jsonb AND NOT completed`
-		changed, err := tx.Exec(ctx, complete, key.id, claim.RequestID, claim)
+		changed, err := tx.Exec(ctx, complete, key.id, claim.RequestID, claim, witness)
 		if err != nil {
 			return struct{}{}, err
 		}
 		if changed.RowsAffected() == 0 {
 			const replay = `SELECT EXISTS (SELECT FROM ONLY iori_route.requests
-				WHERE scope_key = $1 AND request_id = $2 AND dispatch = $3::jsonb AND completed)`
+				WHERE scope_key = $1 AND request_id = $2 AND dispatch = $3::jsonb AND completed
+					AND http_outcome IS NOT DISTINCT FROM $4::jsonb)`
 			var completed bool
-			if err := tx.QueryRow(ctx, replay, key.id, claim.RequestID, claim).Scan(&completed); err != nil {
+			if err := tx.QueryRow(ctx, replay, key.id, claim.RequestID, claim, witness).Scan(&completed); err != nil {
 				return struct{}{}, err
 			}
 			if !completed {

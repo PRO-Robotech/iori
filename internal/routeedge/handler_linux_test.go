@@ -1,0 +1,211 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package routeedge
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/routeledger"
+	"github.com/PRO-Robotech/iori/internal/store"
+)
+
+const edgeTestHost = "example.com"
+
+var edgeTestBackend = routeledger.Backend{ClusterID: "cluster-a", NamespaceUID: "namespace-a", PodUID: "pod-a"}
+
+type edgeTestLedger struct {
+	admitError    error
+	completeError error
+	admitted      atomic.Int32
+	completed     atomic.Int32
+	stopped       atomic.Int32
+	records       chan routeledger.RecordedHTTP
+}
+
+func (l *edgeTestLedger) Admit(_ context.Context, scope routeledger.Scope, id string) (routeledger.Claim, error) {
+	l.admitted.Add(1)
+	if l.admitError != nil {
+		return routeledger.Claim{}, l.admitError
+	}
+	return routeledger.Claim{
+		Scope: scope, Fence: routeledger.Fence{Generation: 2, Revision: 3}, EdgeVersion: 11,
+		RequestID: id, Backend: edgeTestBackend,
+	}, nil
+}
+
+func (l *edgeTestLedger) Finish(context.Context, routeledger.Scope, routeledger.Claim) error {
+	l.stopped.Add(1)
+	return nil
+}
+
+func (l *edgeTestLedger) CompleteHTTP(_ context.Context, _ routeledger.Scope, claim routeledger.Claim, outcome routeledger.HTTPOutcome) error {
+	l.completed.Add(1)
+	l.records <- routeledger.RecordedHTTP{Claim: claim, Outcome: outcome}
+	return l.completeError
+}
+
+type edgeTestSandbox struct {
+	reply       string
+	verifyError error
+	opened      atomic.Int32
+	verified    atomic.Int32
+	writes      atomic.Int32
+	requests    chan *http.Request
+}
+
+func (s *edgeTestSandbox) Open(ctx context.Context, _ kubeobserve.PodProvenanceQuery) (net.Conn, kubeobserve.RuntimeIdentity, error) {
+	s.opened.Add(1)
+	client, backend := net.Pipe()
+	go func() {
+		defer backend.Close()
+		deadline, _ := ctx.Deadline()
+		_ = backend.SetDeadline(deadline)
+		request, err := http.ReadRequest(bufio.NewReader(backend))
+		if err != nil {
+			return
+		}
+		_, _ = io.Copy(io.Discard, request.Body)
+		_ = request.Body.Close()
+		s.writes.Add(1)
+		s.requests <- request
+		_, _ = io.WriteString(backend, s.reply)
+	}()
+	return client, kubeobserve.RuntimeIdentity{
+		PodUID: "pod-a", NamespaceUID: "namespace-a", SandboxID: strings.Repeat("a", 64),
+		ContainerID: strings.Repeat("b", 64), ResourceVersion: "5",
+	}, nil
+}
+
+func (s *edgeTestSandbox) Verify(context.Context, kubeobserve.PodProvenanceQuery, kubeobserve.RuntimeIdentity) error {
+	s.verified.Add(1)
+	return s.verifyError
+}
+
+func TestIngressDispatchAndCompletion(t *testing.T) {
+	const success = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nIori-Request-Id: fake-upstream\r\nConnection: close, X-Private\r\nX-Private: internal\r\n\r\nbody"
+	for _, tc := range []struct {
+		name             string
+		host             string
+		sni              string
+		body             string
+		reply            string
+		admitError       error
+		resolveError     error
+		verifyError      error
+		completionError  error
+		wantStatus       int
+		admitted, opened int32
+		verified         int32
+		completed        int32
+		stopped          int32
+	}{
+		{name: "public HTTPS exact outcome", wantStatus: 200, admitted: 1, opened: 1, verified: 1, completed: 1},
+		{name: "wrong Host", host: "other.example.com", wantStatus: 421},
+		{name: "wrong TLS SNI", sni: "other.example.com", wantStatus: 421},
+		{name: "oversized request", body: strings.Repeat("x", 33), wantStatus: 413},
+		{name: "uncertain admission opens no stream", admitError: routeledger.ErrUnavailable, wantStatus: 503, admitted: 1},
+		{name: "unresolved binding stops before dispatch", resolveError: errors.New("locator unavailable"), wantStatus: 503, admitted: 1, stopped: 1},
+		{name: "truncated response stays pending", reply: "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nshort", wantStatus: 502, admitted: 1, opened: 1},
+		{name: "runtime changed after body", verifyError: kubeobserve.ErrSandboxIdentity, wantStatus: 502, admitted: 1, opened: 1, verified: 1},
+		{name: "uncertain completion exposes no upstream reply", completionError: routeledger.ErrUnavailable, wantStatus: 503, admitted: 1, opened: 1, verified: 1, completed: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := tc.reply
+			if raw == "" {
+				raw = success
+			}
+			ledger := &edgeTestLedger{admitError: tc.admitError, completeError: tc.completionError, records: make(chan routeledger.RecordedHTTP, 1)}
+			relay := &edgeTestSandbox{reply: raw, verifyError: tc.verifyError, requests: make(chan *http.Request, 1)}
+			scope := routeledger.Scope{InstallationID: "install-a", TargetID: "edge-a", RouteID: "route-a", RouteVersion: "v1",
+				Address: store.Address{AccountID: "account-a", ProjectID: "project-a", ApplicationID: "iap-00000000000000011", EnvironmentID: "ien-00000000000000021"}}
+			handler, err := New(Config{
+				Hostname: edgeTestHost, Scope: scope, Ledger: ledger, Timeout: 3 * time.Second,
+				RequestLimit: 32, ResponseLimit: 64, MaxConcurrent: 2,
+				Resolve: func(_ context.Context, backend routeledger.Backend) (Target, error) {
+					return Target{Backend: backend, Pod: kubeobserve.PodProvenanceQuery{UID: "pod-a"}, Relay: relay}, tc.resolveError
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			server := httptest.NewUnstartedServer(handler)
+			server.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
+			server.StartTLS()
+			t.Cleanup(server.Close)
+			client := server.Client()
+			transport := client.Transport.(*http.Transport)
+			transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())
+			}
+			sni := tc.sni
+			if sni == "" {
+				sni = edgeTestHost
+			}
+			transport.TLSClientConfig.ServerName = sni
+			request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://"+edgeTestHost+"/resource?key=a", strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.host != "" {
+				request.Host = tc.host
+			}
+			request.Header.Set(RequestIDHeader, "fake-client")
+			request.Header.Set("X-Forwarded-Host", "spoofed.example.com")
+			request.Header.Set("X-Forwarded-Proto", "http")
+			reply, err := client.Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := io.ReadAll(reply.Body)
+			_ = reply.Body.Close()
+			if err != nil || reply.StatusCode != tc.wantStatus {
+				t.Fatalf("HTTP %d %q, err=%v, want %d", reply.StatusCode, body, err, tc.wantStatus)
+			}
+			if ledger.admitted.Load() != tc.admitted || relay.opened.Load() != tc.opened ||
+				relay.verified.Load() != tc.verified || ledger.completed.Load() != tc.completed || ledger.stopped.Load() != tc.stopped {
+				t.Fatalf("admit/open/verify/complete/stop = %d/%d/%d/%d/%d", ledger.admitted.Load(),
+					relay.opened.Load(), relay.verified.Load(), ledger.completed.Load(), ledger.stopped.Load())
+			}
+			if tc.opened == 1 {
+				if relay.writes.Load() != 1 {
+					t.Fatalf("physical HTTP writes = %d, want 1", relay.writes.Load())
+				}
+				upstream := <-relay.requests
+				if upstream.Host != edgeTestHost || upstream.RequestURI != "/resource?key=a" ||
+					upstream.Header.Get(RequestIDHeader) != "" || upstream.Header.Get("X-Forwarded-Host") != "" ||
+					upstream.Header.Get("X-Forwarded-Proto") != "https" {
+					t.Fatalf("unexpected dispatch headers or URI: %q %v", upstream.RequestURI, upstream.Header)
+				}
+			}
+			id := reply.Header.Get(RequestIDHeader)
+			if tc.wantStatus != 200 {
+				if id != "" || string(body) == "body" {
+					t.Fatalf("failed dispatch exposed success evidence: %q, %q", id, body)
+				}
+				return
+			}
+			record := <-ledger.records
+			if !regexp.MustCompile("^[0-9a-f-]{36}$").MatchString(id) || id != record.Claim.RequestID ||
+				record.Claim.Scope != scope || record.Claim.Backend != edgeTestBackend || record.Claim.EdgeVersion != 11 ||
+				record.Outcome.Status != 200 || record.Outcome.CompletedAt.Before(record.Outcome.StartedAt) ||
+				string(body) != "body" || reply.Header.Get("X-Private") != "" {
+				t.Fatalf("HTTP reply and durable completion differ: %q, %v, %+v", body, reply.Header, record)
+			}
+		})
+	}
+}
