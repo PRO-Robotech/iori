@@ -492,10 +492,24 @@ func TestW5StatusLifecycle(t *testing.T) {
 		_, err = submit(b, controllerB, finalKey, measured)
 		assertPrivateOperationUnavailable(t, err)
 	})
-	got, err := ops.Get(barrierActor(ctx, controllerB, ""), id)
-	if err != nil || !proto.Equal(settled, got) {
-		t.Fatalf("private Operation.Get did not preserve the status receipt: %v (%v)", got, err)
-	}
+	t.Run("status_receipt_attribution_and_terminal_operations", func(t *testing.T) {
+		var observedAt, receivedAt time.Time
+		if err := admin.QueryRow(t.Context(), `SELECT observed_at, received_at FROM iori.status_observations WHERE operation_id = $1`, committedID).
+			Scan(&observedAt, &receivedAt); err != nil || !observedAt.Equal(measured.GetObservedAt().AsTime()) ||
+			receivedAt.IsZero() || !receivedAt.Equal(receivedAt.Truncate(time.Millisecond)) {
+			t.Fatalf("invalid persisted status observation times: observed %v, received %v (%v)", observedAt, receivedAt, err)
+		}
+		assertPrivateReportReceipt(t, admin, settled, controllerB, finalKey,
+			"kacho.cloud.iori.v1.InternalControllerService.ReportStatus",
+			"type.googleapis.com/kacho.cloud.iori.v1.StatusReceipt", &ioriv1.StatusReceipt{
+				Address: &ioriv1.EnvironmentAddress{AccountId: fixtureAccount, ProjectId: fixtureProject,
+					ApplicationId: fixtureApplication, EnvironmentId: fixtureEnvironment},
+				CommittedAt: timestamppb.New(receivedAt.Truncate(time.Second)), AssignmentGeneration: 2,
+				SpecRevision: 2, Sequence: 3, Result: "accepted",
+			})
+		assertPrivateTerminalOperation(t, admin, ops, barrierActor(t.Context(), controllerB, ""), settled,
+			func() (*operation.Operation, error) { return submit(b, controllerB, finalKey, measured) })
+	})
 	t.Run("private_receipt_permission_revoked_during_registration", func(t *testing.T) {
 		gate := newAssignmentGate(t, &auth.confirmationCheck)
 		result := make(chan error, 1)
@@ -509,15 +523,9 @@ func TestW5StatusLifecycle(t *testing.T) {
 		close(gate.release)
 		checkBarrierFailure(t, <-result, codes.NotFound, "TARGET_NOT_FOUND")
 	})
-	_, err = ops.Cancel(barrierActor(ctx, controllerB, ""), cancel)
-	assertPrivateOperationFailure(t, err, codes.FailedPrecondition, "OPERATION_TERMINAL", "operation is already complete", "reread_target")
 	assertPublicHiddenOperation(t, func(method, path string) httpResult {
 		return callHTTP(ctx, public.Client(), public.URL, method, path, "", "", publicControllerBBearer)
 	}, settled.GetId())
-	afterCancel, err := ops.Get(barrierActor(ctx, controllerB, ""), id)
-	if err != nil || !proto.Equal(settled, afterCancel) {
-		t.Fatalf("terminal Cancel changed status receipt: %v (%v)", afterCancel, err)
-	}
 	owners.offline.Store(true)
 	calls := owners.calls.Load()
 	for _, key := range []string{finalKey, "w5-status-replay-alias"} {

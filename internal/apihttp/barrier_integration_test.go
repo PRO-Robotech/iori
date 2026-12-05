@@ -288,18 +288,41 @@ func testSignedBarriers(t *testing.T, admin *pgxpool.Pool, authority *assignment
 	}
 	getRequest := &operation.GetOperationRequest{OperationId: activated.GetId()}
 	cancelRequest := &operation.CancelOperationRequest{OperationId: activated.GetId()}
-	loaded, err := ops.Get(barrierActor(ctx, controllerB, ""), getRequest)
-	checkBarrierReceipt(t, loaded, err, g)
-	if !proto.Equal(activated, loaded) {
-		t.Fatal("Operation.Get changed the activation receipt")
-	}
-	_, err = ops.Cancel(barrierActor(ctx, controllerB, ""), cancelRequest)
-	assertPrivateOperationFailure(t, err, codes.FailedPrecondition, "OPERATION_TERMINAL", "operation is already complete", "reread_target")
+	t.Run("barrier_receipt_is_bound_to_current_authority_and_subject", func(t *testing.T) {
+		otherOps := operation.NewOperationServiceClient(privateA)
+		other := barrierActor(t.Context(), controllerA, "")
+		_, err := otherOps.Get(other, getRequest)
+		assertPrivateOperationFailure(t, err, codes.NotFound, "TARGET_NOT_FOUND", "target not found", "choose_context")
+		_, err = otherOps.Cancel(other, cancelRequest)
+		assertPrivateOperationFailure(t, err, codes.NotFound, "TARGET_NOT_FOUND", "target not found", "choose_context")
+
+		authority.unavailableDecision.Store(true)
+		defer authority.unavailableDecision.Store(false)
+		owner := barrierActor(t.Context(), controllerB, "")
+		_, err = ops.Get(owner, getRequest)
+		assertPrivateOperationUnavailable(t, err)
+		_, err = ops.Cancel(owner, cancelRequest)
+		assertPrivateOperationUnavailable(t, err)
+		_, err = submit(key, valid)
+		assertPrivateOperationUnavailable(t, err)
+	})
+	t.Run("barrier_receipt_attribution_and_terminal_operations", func(t *testing.T) {
+		var boundary time.Time
+		if err := admin.QueryRow(t.Context(), `SELECT activated_boundary FROM iori.assignment_activations WHERE operation_id = $1`, committedID).
+			Scan(&boundary); err != nil || boundary.IsZero() || !boundary.Equal(boundary.Truncate(time.Millisecond)) {
+			t.Fatalf("activation has no valid millisecond boundary: %v (%v)", boundary, err)
+		}
+		assertPrivateReportReceipt(t, admin, activated, controllerB, key,
+			"kacho.cloud.iori.v1.InternalControllerService.ReportAssignmentBarrier",
+			"type.googleapis.com/kacho.cloud.iori.v1.BarrierReceipt", &ioriv1.BarrierReceipt{
+				Address: &ioriv1.EnvironmentAddress{AccountId: fixtureAccount, ProjectId: fixtureProject,
+					ApplicationId: fixtureApplication, EnvironmentId: fixtureEnvironment},
+				CommittedAt: timestamppb.New(boundary.Truncate(time.Second)), AssignmentGeneration: g, Result: "activated",
+			})
+		assertPrivateTerminalOperation(t, admin, ops, barrierActor(t.Context(), controllerB, ""), activated,
+			func() (*operation.Operation, error) { return submit(key, valid) })
+	})
 	assertPublicHiddenOperation(t, publicOperation, activated.GetId())
-	afterCancel, err := ops.Get(barrierActor(ctx, controllerB, ""), getRequest)
-	if err != nil || !proto.Equal(activated, afterCancel) {
-		t.Fatalf("terminal Cancel changed barrier receipt: %v (%v)", afterCancel, err)
-	}
 
 	reordered := proto.CloneOf(valid)
 	reordered.Barrier.Proofs[0], reordered.Barrier.Proofs[1] = reordered.Barrier.Proofs[1], reordered.Barrier.Proofs[0]
