@@ -32,10 +32,11 @@ var (
 // RuntimeConfig binds the observation to an installed containerd Unix socket
 // and the canonical node name from that installation. PeerUID defaults to root.
 type RuntimeConfig struct {
-	Socket   string
-	NodeName string
-	PeerUID  uint32
-	Timeout  time.Duration
+	Socket      string
+	NodeName    string
+	PeerUID     uint32
+	Timeout     time.Duration
+	Incarnation string // Optional kernel identity of the installed runtime process.
 }
 
 // RuntimeIdentity joins an observed Pod to one locally running container. Image
@@ -77,13 +78,13 @@ type RuntimeReader struct {
 func NewRuntimeReader(cfg RuntimeConfig) (*RuntimeReader, error) {
 	if !filepath.IsAbs(cfg.Socket) || filepath.Clean(cfg.Socket) != cfg.Socket ||
 		cfg.Socket == "/" || !visibleASCII(cfg.Socket, 107) || !dnsSubdomain(cfg.NodeName) ||
-		cfg.Timeout <= 0 || cfg.Timeout > maxTimeout {
+		cfg.Timeout <= 0 || cfg.Timeout > maxTimeout || (cfg.Incarnation != "" && !validRuntimeIncarnation(cfg.Incarnation)) {
 		return nil, ErrRuntimeConfig
 	}
 	connection, err := grpc.NewClient("passthrough:///iori-local-cri",
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-			return dialRuntime(ctx, cfg.Socket, cfg.PeerUID)
+			return cfg.dial(ctx)
 		}),
 		grpc.WithDisableRetry(),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxCRIReply)))
