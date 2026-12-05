@@ -7,12 +7,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/placementseal"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
@@ -23,18 +25,30 @@ type placementOwner struct {
 	profiles     map[wireAddress]*fixedPlacement
 }
 
-// NewPlacementOwner serves assignment planning and read placement from the
-// installed topology. The listener must require and verify client certificates.
-func NewPlacementOwner(installation string, timeout time.Duration, profiles []FixedPlacementProfile) (http.Handler, error) {
+// PlacementSealer атомарно сохраняет факты размещения, отклоняя изменения ранее сохранённых фактов.
+type PlacementSealer interface {
+	Seal(context.Context, string, []placementseal.Binding) error
+}
+
+// NewPlacementOwner закрепляет топологию перед запуском планирования и чтения размещения.
+// Слушатель должен требовать и проверять клиентские сертификаты.
+func NewPlacementOwner(ctx context.Context, installation string, timeout time.Duration, profiles []FixedPlacementProfile, seal PlacementSealer) (http.Handler, error) {
 	if timeout == 0 {
 		timeout = 2 * time.Second
 	}
-	if !wireIDPattern.MatchString(installation) || timeout < 0 || timeout > 3*time.Second {
+	if seal == nil || !wireIDPattern.MatchString(installation) || timeout < 0 || timeout > 3*time.Second {
 		return nil, errOwnerConfig
 	}
 	compiled, err := compileFixedPlacement(profiles)
 	if err != nil {
 		return nil, err
+	}
+	bindings, err := fixedPlacementBindings(compiled)
+	if err != nil {
+		return nil, fmt.Errorf("compute fixed placement seal: %w", err)
+	}
+	if err := seal.Seal(ctx, installation, bindings); err != nil {
+		return nil, fmt.Errorf("seal fixed placement: %w", err)
 	}
 	return &placementOwner{installation: installation, timeout: timeout, profiles: compiled}, nil
 }

@@ -43,6 +43,7 @@ JOB_CONTRACTS = {
 WORKLOAD_CONTRACT = "contracts/workload-readback.sql"
 WORKLOAD_PLANS_CONTRACT = "contracts/workload-plans.sql"
 WORKLOAD_FENCE_CONTRACT = "contracts/workload-fence.sql"
+PLACEMENT_BINDINGS_CONTRACT = "contracts/placement-bindings.sql"
 V4_COMPONENTS = ("iori", "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", OWNER)
 V5_COMPONENTS = (*V4_COMPONENTS, WORKLOAD)
 V6_COMPONENTS = (*V5_COMPONENTS, ADMIN)
@@ -115,6 +116,8 @@ class ReleaseComponentsTest(unittest.TestCase):
 
     def downgrade_to_v13(self):
         self.remove_component(PLACEMENT_OWNER)
+        del self.metadata["contracts"]["placementBindings"]
+        (self.bundle / PLACEMENT_BINDINGS_CONTRACT).unlink()
         self.metadata["version"] = 13
         self.update_bundle()
 
@@ -247,6 +250,21 @@ class ReleaseComponentsTest(unittest.TestCase):
 
     def test_v14_contains_verified_placement_owner_image_without_native_install(self):
         self.assert_verified_image_without_native_install(PLACEMENT_OWNER, 14, V14_COMPONENTS)
+
+    def test_v14_contains_verified_placement_bindings_contract(self):
+        self.assert_verified_image_and_database_contract(PLACEMENT_OWNER, PLACEMENT_BINDINGS_CONTRACT,
+                                                         "20261205160000_placement_bindings.sql", "placementBindings")
+
+    def test_v14_requires_and_verifies_placement_bindings_contract(self):
+        self.assert_requires_and_verifies_contract(PLACEMENT_BINDINGS_CONTRACT, "placementBindings")
+
+    def test_v13_rejects_v14_placement_bindings_contract(self):
+        self.remove_component(PLACEMENT_OWNER)
+        self.metadata["version"] = 13
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected release contract inventory", result.stderr)
 
     def test_v14_requires_placement_owner_and_v13_rejects_it(self):
         self.metadata["version"] = 13
@@ -940,7 +958,10 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(pod["volumes"], [{
             "name": "material", "projected": {"defaultMode": 0o440, "sources": [{"secret": {
                 "name": "placement-material-v1",
-                "items": [{"key": key, "path": key} for key in ("config.json", "policy.json", "tls.crt", "tls.key", "ca.crt")],
+                "items": [{"key": key, "path": key} for key in (
+                    "config.json", "policy.json", "tls.crt", "tls.key", "ca.crt", "postgres-dsn", "postgres-ca.crt",
+                    "wal-ca.crt", "wal-client.crt", "wal-client.key",
+                )],
             }}]},
         }])
         container, = pod["containers"]

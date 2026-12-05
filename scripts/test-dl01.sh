@@ -70,4 +70,4 @@ if [[ -n ${IORI_API_TEST_BINARY:-} ]]; then
         go test -mod=readonly -count=1 -v ./internal/apiconfig -run '^TestInstalledAPIBinary$'
     exit
 fi
-IORI_DL01_SOCKET="$scratch" go test -mod=readonly -count=1 -v ./internal/apihttp ./internal/apiruntime ./internal/store ./internal/workloadreadback ./internal/workloadplans ./internal/workloadfence ./internal/jobledger -run "$pattern"
+IORI_DL01_SOCKET="$scratch" go test -mod=readonly -count=1 -v ./internal/apihttp ./internal/apiruntime ./internal/store ./internal/workloadreadback ./internal/workloadplans ./internal/workloadfence ./internal/jobledger ./internal/placementseal -run "$pattern"

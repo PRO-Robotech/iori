@@ -65,6 +65,7 @@ WORKLOAD_CONTRACT = "contracts/workload-readback.sql"
 WORKLOAD_PLANS_CONTRACT = "contracts/workload-plans.sql"
 WORKLOAD_FENCE_CONTRACT = "contracts/workload-fence.sql"
 JOB_CONTRACTS = {"jobLedger": "contracts/job-ledger.sql", "jobOutcomes": "contracts/job-outcomes.sql"}
+PLACEMENT_BINDINGS_CONTRACT = "contracts/placement-bindings.sql"
 MIGRATION = r"([0-9]{14})_[a-z0-9_]+\.sql"
 
 
@@ -206,6 +207,8 @@ def verify_contracts(contracts, checksums, version):
             expected["workloadFence"] = WORKLOAD_FENCE_CONTRACT
         if version >= 12:
             expected.update(JOB_CONTRACTS)
+        if version >= 14:
+            expected["placementBindings"] = PLACEMENT_BINDINGS_CONTRACT
         actual = {name for name in checksums if name.startswith("contracts/")}
         require(isinstance(contracts, dict) and set(contracts) == set(expected) and actual == set(expected.values()),
                 "unexpected release contract inventory")
@@ -218,6 +221,7 @@ def verify_contracts(contracts, checksums, version):
     require("workloadReadback" not in contracts and WORKLOAD_CONTRACT not in checksums
             and "workloadPlans" not in contracts and WORKLOAD_PLANS_CONTRACT not in checksums
             and "workloadFence" not in contracts and WORKLOAD_FENCE_CONTRACT not in checksums
+            and "placementBindings" not in contracts and PLACEMENT_BINDINGS_CONTRACT not in checksums
             and not (contracts.keys() & JOB_CONTRACTS.keys() or checksums.keys() & JOB_CONTRACTS.values()),
             "unexpected release contract inventory")
     for key, path in API_CONTRACTS.items():

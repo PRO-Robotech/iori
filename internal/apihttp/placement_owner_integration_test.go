@@ -11,11 +11,13 @@ import (
 	"time"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/jackc/pgx/v5"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/placementseal"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
@@ -29,10 +31,10 @@ func TestD6FixedPlacementOwnerHandoff(t *testing.T) {
 		t.Skip("requires the isolated PostgreSQL fixture (IORI_DL01_SOCKET)")
 	}
 	ctx := t.Context()
-	const database, login = "iori_placement_owner_test", "iori_placement_runtime"
+	const database, login = "iori_placement_owner_test", "iori_placement_api_runtime"
 	admin := newTestDatabase(t, socket, database)
-	mustExec(t, admin, `CREATE ROLE iori_placement_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`)
-	mustExec(t, admin, `GRANT iori_runtime TO iori_placement_runtime`)
+	mustExec(t, admin, `CREATE ROLE iori_placement_api_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`)
+	mustExec(t, admin, `GRANT iori_runtime TO iori_placement_api_runtime`)
 	mustExec(t, admin, `INSERT INTO iori.applications (account_id, project_id, application_id, name, confirmed)
 		VALUES ($1,$2,$3,'placement',true)`, fixtureAccount, fixtureProject, fixtureApplication)
 	mustExec(t, admin, `INSERT INTO iori.environments (account_id, project_id, application_id, environment_id, name, confirmed)
@@ -49,12 +51,39 @@ func TestD6FixedPlacementOwnerHandoff(t *testing.T) {
 	if !valid {
 		t.Fatal("invalid fixture inventory")
 	}
-	handler, err := effectreadback.NewPlacementOwner(fenceAudience, time.Second, []effectreadback.FixedPlacementProfile{{
-		Address: effectreadback.FixedPlacementAddress(address), Readers: []string{reader},
-		Controllers: []string{controllerA, controllerB}, Targets: targets, WorkloadTargetID: workload.TargetID,
-	}})
+	sql, err := os.ReadFile("../../deploy/postgresql/20261205160000_placement_bindings.sql")
 	if err != nil {
 		t.Fatal(err)
+	}
+	// The placement login has only its external ledger privileges, independently of API storage.
+	mustExec(t, testPool(t, socket, "iori_dl01_admin"), `DO $$ BEGIN
+		PERFORM pg_advisory_xact_lock(20261205160000);
+		IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'iori_placement_runtime') THEN
+			CREATE ROLE iori_placement_runtime NOLOGIN;
+		END IF;
+	END $$`)
+	mustExec(t, admin, `CREATE ROLE iori_placement_planner LOGIN IN ROLE iori_placement_runtime`)
+	mustExec(t, admin, `GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_placement_runtime`)
+	mustExec(t, admin, string(sql), pgx.QueryExecModeSimpleProtocol)
+	authorities := &assignmentAuthorities{testAuthorities: new(testAuthorities)}
+	seals, err := placementseal.Open(ctx, testPoolInDB(t, socket, "iori_placement_planner", database).Config(), authorities)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(seals.Close)
+	profiles := []effectreadback.FixedPlacementProfile{{
+		Address: effectreadback.FixedPlacementAddress(address), Readers: []string{reader},
+		Controllers: []string{controllerA, controllerB}, Targets: targets, WorkloadTargetID: workload.TargetID,
+	}}
+	handler, err := effectreadback.NewPlacementOwner(ctx, fenceAudience, time.Second, profiles, seals)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remapped := profiles[0]
+	remapped.WorkloadTargetID = previous.TargetID
+	if reopened, err := effectreadback.NewPlacementOwner(ctx, fenceAudience, time.Second,
+		[]effectreadback.FixedPlacementProfile{remapped}, seals); err == nil || reopened != nil {
+		t.Fatal("a restarted placement owner could redirect the same target inventory")
 	}
 	placement, roots, certificate := serveD6MTLSOwner(t, owner, reader, handler.ServeHTTP)
 	connection := ownerhttp.Config{Origin: placement.URL, PeerURI: owner, RootCAs: roots,
@@ -67,7 +96,7 @@ func TestD6FixedPlacementOwnerHandoff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	authorities := &assignmentAuthorities{testAuthorities: new(testAuthorities), planner: planner}
+	authorities.planner = planner
 	repo, err := store.New(testPoolInDB(t, socket, login, database), authorities)
 	if err != nil {
 		t.Fatal(err)

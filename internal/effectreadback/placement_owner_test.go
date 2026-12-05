@@ -4,9 +4,11 @@
 package effectreadback
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/placementseal"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -28,6 +31,32 @@ const (
 	fixedOwnerRequestID  = "00000000-0000-4000-8000-000000000001"
 )
 
+type testPlacementSealer func(context.Context, string, []placementseal.Binding) error
+
+func (seal testPlacementSealer) Seal(ctx context.Context, installation string, bindings []placementseal.Binding) error {
+	return seal(ctx, installation, bindings)
+}
+
+func newTestPlacementSealer() testPlacementSealer {
+	type bindingIdentity struct {
+		installation string
+		address      store.Address
+		key          string
+	}
+	sealed := make(map[bindingIdentity]string)
+	return func(_ context.Context, installation string, bindings []placementseal.Binding) error {
+		for _, binding := range bindings {
+			if digest, found := sealed[bindingIdentity{installation, binding.Address, binding.Key}]; found && digest != binding.Digest {
+				return errors.New("placement binding conflict")
+			}
+		}
+		for _, binding := range bindings {
+			sealed[bindingIdentity{installation, binding.Address, binding.Key}] = binding.Digest
+		}
+		return nil
+	}
+}
+
 func fixedOwnerFixture(t *testing.T) (ownerhttp.Config, transportTestCA, statusevidence.ReadRequest) {
 	t.Helper()
 	targets := []store.FenceTarget{{Kind: "workloads", TargetID: "workloads-a"}, {Kind: "workloads", TargetID: "workloads-b"}}
@@ -38,7 +67,7 @@ func fixedOwnerFixture(t *testing.T) (ownerhttp.Config, transportTestCA, statuse
 		ApplicationID: scope.Address.ApplicationID, EnvironmentID: scope.Address.EnvironmentID}
 	otherAddress := address
 	otherAddress.EnvironmentID = "ien-00000000000000002"
-	handler, err := NewPlacementOwner(placementTestInstallation, 0, []FixedPlacementProfile{
+	handler, err := NewPlacementOwner(t.Context(), placementTestInstallation, 0, []FixedPlacementProfile{
 		{Address: address, Readers: []string{fixedOwnerReader}, Controllers: []string{fixedOwnerController},
 			Targets: targets, WorkloadTargetID: "workloads-a", RetiredWorkloads: []FixedPlacementRetiredWorkload{{
 				ComponentID: "worker", ComponentKind: "worker", RemovedAtRevision: "2", SnapshotID: "removed-worker",
@@ -48,7 +77,7 @@ func fixedOwnerFixture(t *testing.T) (ownerhttp.Config, transportTestCA, statuse
 			}}},
 		{Address: otherAddress, Readers: []string{fixedOtherReader}, Controllers: []string{fixedOwnerController},
 			Targets: targets, WorkloadTargetID: "workloads-a"},
-	})
+	}, newTestPlacementSealer())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,6 +88,103 @@ func fixedOwnerFixture(t *testing.T) (ownerhttp.Config, transportTestCA, statuse
 			ObservedAt: time.Date(2026, time.December, 5, 10, 0, 0, 0, time.UTC)},
 	}
 	return config, ca, statusevidence.ReadRequest{Scope: scope, ProtectedTargets: targets, Items: items}
+}
+
+func TestNewPlacementOwnerRequiresSeal(t *testing.T) {
+	profiles := []FixedPlacementProfile{fixedPlacementFixture()}
+	if handler, err := NewPlacementOwner(t.Context(), placementTestInstallation, 0, profiles, nil); err == nil || handler != nil {
+		t.Fatalf("owner started without a sealer: %v, %v", handler, err)
+	}
+	unavailable := errors.New("seal unavailable")
+	seal := testPlacementSealer(func(_ context.Context, _ string, _ []placementseal.Binding) error { return unavailable })
+	if handler, err := NewPlacementOwner(t.Context(), placementTestInstallation, 0, profiles, seal); !errors.Is(err, unavailable) || handler != nil {
+		t.Fatalf("owner started after seal failure: %v, %v", handler, err)
+	}
+}
+
+func TestPlacementSealNormalizesProfiles(t *testing.T) {
+	profile := fixedPlacementFixture()
+	later := profile.RetiredWorkloads[0]
+	later.SnapshotID, later.Generation, later.SpecRevision = "later-snapshot", "4", "5"
+	profile.RetiredWorkloads = append(profile.RetiredWorkloads, later)
+	other := fixedPlacementFixture()
+	other.Address.EnvironmentID = "ien-00000000000000002"
+	other.Routes, other.RetiredWorkloads = nil, nil
+
+	var calls [][]placementseal.Binding
+	seal := testPlacementSealer(func(ctx context.Context, installation string, bindings []placementseal.Binding) error {
+		if ctx != t.Context() || installation != placementTestInstallation {
+			t.Fatal("seal did not receive the startup context and installation")
+		}
+		calls = append(calls, slices.Clone(bindings))
+		return nil
+	})
+	if _, err := NewPlacementOwner(t.Context(), placementTestInstallation, 0, []FixedPlacementProfile{profile, other}, seal); err != nil {
+		t.Fatal(err)
+	}
+	profile.Readers = []string{"spiffe://d6.test/reader/replacement"}
+	profile.Controllers = []string{"controller-replacement"}
+	slices.Reverse(profile.Targets)
+	slices.Reverse(profile.Routes)
+	slices.Reverse(profile.RetiredWorkloads)
+	slices.Reverse(profile.RetiredWorkloads[0].Slots)
+	other.Routes, other.RetiredWorkloads = []FixedPlacementRoute{}, []FixedPlacementRetiredWorkload{}
+	if _, err := NewPlacementOwner(t.Context(), placementTestInstallation, 0, []FixedPlacementProfile{other, profile}, seal); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 || len(calls[0]) != 5 || !slices.Equal(calls[0], calls[1]) {
+		t.Fatalf("normalization changed seal bindings: %+v", calls)
+	}
+}
+
+func TestNewPlacementOwnerRejectsChangedSealedFacts(t *testing.T) {
+	for name, change := range map[string]func(*FixedPlacementProfile){
+		"workload owner with same inventory": func(p *FixedPlacementProfile) { p.WorkloadTargetID = "workloads-previous" },
+		"job owner with same inventory":      func(p *FixedPlacementProfile) { p.JobTargetID = "jobs-previous" },
+		"route owners with same inventory": func(p *FixedPlacementProfile) {
+			p.Routes[0].TargetID, p.Routes[1].TargetID = p.Routes[1].TargetID, p.Routes[0].TargetID
+		},
+		"new target": func(p *FixedPlacementProfile) {
+			p.Targets = append(p.Targets, store.FenceTarget{Kind: "jobs", TargetID: "new-job-target"})
+		},
+		"alternative snapshot in same scope": func(p *FixedPlacementProfile) { p.RetiredWorkloads[0].SnapshotID = "alternative-snapshot" },
+		"later snapshot with incomplete coverage": func(p *FixedPlacementProfile) {
+			retired := &p.RetiredWorkloads[0]
+			retired.Generation, retired.SpecRevision, retired.SnapshotID = "4", "5", "alternative-snapshot"
+			retired.Slots = retired.Slots[:1]
+		},
+		"later snapshot with different owner": func(p *FixedPlacementProfile) {
+			retired := &p.RetiredWorkloads[0]
+			retired.SpecRevision, retired.SnapshotID, retired.TargetID = "5", "alternative-snapshot", "workloads-current"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			profile := fixedPlacementFixture()
+			profile.Targets = append(profile.Targets, store.FenceTarget{Kind: "jobs", TargetID: "jobs-previous"})
+			seal := newTestPlacementSealer()
+			if _, err := NewPlacementOwner(t.Context(), placementTestInstallation, 0, []FixedPlacementProfile{profile}, seal); err != nil {
+				t.Fatal(err)
+			}
+			change(&profile)
+			if handler, err := NewPlacementOwner(t.Context(), placementTestInstallation, 0, []FixedPlacementProfile{profile}, seal); err == nil || handler != nil {
+				t.Fatalf("restarted owner accepted conflicting placement: %v, %v", handler, err)
+			}
+		})
+	}
+}
+
+func TestNewPlacementOwnerSealsLaterScopesForSameEpisode(t *testing.T) {
+	profile := fixedPlacementFixture()
+	seal := newTestPlacementSealer()
+	if _, err := NewPlacementOwner(t.Context(), placementTestInstallation, 0, []FixedPlacementProfile{profile}, seal); err != nil {
+		t.Fatal(err)
+	}
+	retired := &profile.RetiredWorkloads[0]
+	retired.Generation, retired.SpecRevision, retired.SnapshotID = "4", "5", "later-snapshot"
+	slices.Reverse(retired.Slots)
+	if _, err := NewPlacementOwner(t.Context(), placementTestInstallation, 0, []FixedPlacementProfile{profile}, seal); err != nil {
+		t.Fatalf("restarted owner refused a later snapshot with the same coverage: %v", err)
+	}
 }
 
 func TestFixedPlacementOwnerInteroperatesWithGoClients(t *testing.T) {

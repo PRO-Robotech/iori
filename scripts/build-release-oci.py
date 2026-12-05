@@ -210,6 +210,9 @@ def main():
             "jobOutcomes": copy_evidence(
                 source, bundle, "deploy/postgresql/20261205140000_job_outcomes.sql", "contracts/job-outcomes.sql",
             ),
+            "placementBindings": copy_evidence(
+                source, bundle, "deploy/postgresql/20261205160000_placement_bindings.sql", "contracts/placement-bindings.sql",
+            ),
         },
         "dependencies": {
             "goMod": copy_evidence(source, bundle, "go.mod", "evidence/go.mod"),

@@ -32,7 +32,7 @@ func main() {
 }
 
 func run(ctx context.Context, path string, kubernetes bool) error {
-	server, err := apiconfig.OpenPlacementOwner(path, kubernetes)
+	server, err := apiconfig.OpenPlacementOwner(ctx, path, kubernetes)
 	if err != nil {
 		return err
 	}

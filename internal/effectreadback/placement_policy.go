@@ -49,28 +49,35 @@ type FixedPlacementRetiredWorkload struct {
 type FixedPlacementRetiredSlot retiredWorkloadSlotIdentity
 
 type fixedPlacement struct {
-	address        wireAddress
-	readers        map[string]struct{}
-	controllers    map[string]struct{}
-	targets        []store.FenceTarget
-	targetsDigest  string
-	targetSet      map[store.FenceTarget]struct{}
-	hasWorkloads   bool
-	workloadTarget store.FenceTarget
-	jobTarget      store.FenceTarget
-	routes         map[selectorRef]store.FenceTarget
-	retired        map[fixedRetirementKey]fixedRetirementPlacement
+	address         wireAddress
+	readers         map[string]struct{}
+	controllers     map[string]struct{}
+	targets         []store.FenceTarget
+	targetsDigest   string
+	targetSet       map[store.FenceTarget]struct{}
+	hasWorkloads    bool
+	workloadTarget  store.FenceTarget
+	jobTarget       store.FenceTarget
+	routes          map[selectorRef]store.FenceTarget
+	retired         map[fixedRetirementKey]string
+	retiredCoverage map[fixedRetirementEpisode]fixedRetirementPlacement
+}
+
+type fixedRetirementEpisode struct {
+	ComponentID       string  `json:"componentId"`
+	ComponentKind     string  `json:"componentKind"`
+	RemovedAtRevision decimal `json:"removedAtRevision"`
 }
 
 type fixedRetirementKey struct {
-	selector   retiredWorkloadSelector
-	generation decimal
-	revision   decimal
+	Episode    fixedRetirementEpisode `json:"episode"`
+	Generation decimal                `json:"generation"`
+	Revision   decimal                `json:"specRevision"`
 }
 
 type fixedRetirementPlacement struct {
-	target         store.FenceTarget
-	coverageDigest string
+	Target         store.FenceTarget `json:"target"`
+	CoverageDigest string            `json:"coverageDigest"`
 }
 
 func validFixedPlacementAddress(address wireAddress) bool {
@@ -116,10 +123,11 @@ func compileFixedPlacementProfile(address wireAddress, profile FixedPlacementPro
 	policy := &fixedPlacement{
 		address: address, readers: readers, controllers: controllers,
 		targets: targets, targetsDigest: digest, targetSet: make(map[store.FenceTarget]struct{}, len(targets)),
-		workloadTarget: store.FenceTarget{Kind: "workloads", TargetID: profile.WorkloadTargetID},
-		jobTarget:      store.FenceTarget{Kind: "jobs", TargetID: profile.JobTargetID},
-		routes:         make(map[selectorRef]store.FenceTarget, len(profile.Routes)),
-		retired:        make(map[fixedRetirementKey]fixedRetirementPlacement, len(profile.RetiredWorkloads)),
+		workloadTarget:  store.FenceTarget{Kind: "workloads", TargetID: profile.WorkloadTargetID},
+		jobTarget:       store.FenceTarget{Kind: "jobs", TargetID: profile.JobTargetID},
+		routes:          make(map[selectorRef]store.FenceTarget, len(profile.Routes)),
+		retired:         make(map[fixedRetirementKey]string, len(profile.RetiredWorkloads)),
+		retiredCoverage: make(map[fixedRetirementEpisode]fixedRetirementPlacement),
 	}
 	for _, target := range targets {
 		policy.targetSet[target] = struct{}{}
@@ -163,15 +171,18 @@ func fixedPlacementPins(raw []string, valid func(string) bool) (map[string]struc
 }
 
 func (p *fixedPlacement) addRetirement(raw FixedPlacementRetiredWorkload) bool {
+	selector := retiredWorkloadSelector{
+		ComponentID: raw.ComponentID, ComponentKind: raw.ComponentKind, SnapshotID: raw.SnapshotID,
+		RemovedAtRevision: fixedPlacementCounter(raw.RemovedAtRevision),
+	}
 	key := fixedRetirementKey{
-		selector: retiredWorkloadSelector{
-			ComponentID: raw.ComponentID, ComponentKind: raw.ComponentKind, SnapshotID: raw.SnapshotID,
-			RemovedAtRevision: fixedPlacementCounter(raw.RemovedAtRevision),
+		Episode: fixedRetirementEpisode{
+			ComponentID: selector.ComponentID, ComponentKind: selector.ComponentKind, RemovedAtRevision: selector.RemovedAtRevision,
 		},
-		generation: fixedPlacementCounter(raw.Generation), revision: fixedPlacementCounter(raw.SpecRevision),
+		Generation: fixedPlacementCounter(raw.Generation), Revision: fixedPlacementCounter(raw.SpecRevision),
 	}
 	target := store.FenceTarget{Kind: "workloads", TargetID: raw.TargetID}
-	if _, duplicate := p.retired[key]; duplicate || key.generation == 0 || !key.selector.valid(int64(key.revision)) ||
+	if _, duplicate := p.retired[key]; duplicate || key.Generation == 0 || !selector.valid(int64(key.Revision)) ||
 		!p.hasTarget(target) || raw.Slots == nil || len(raw.Slots) > maxWorkloadRetirementSlots {
 		return false
 	}
@@ -187,7 +198,12 @@ func (p *fixedPlacement) addRetirement(raw FixedPlacementRetiredWorkload) bool {
 	if err != nil {
 		return false
 	}
-	p.retired[key] = fixedRetirementPlacement{target: target, coverageDigest: digest}
+	placement := fixedRetirementPlacement{Target: target, CoverageDigest: digest}
+	if previous, exists := p.retiredCoverage[key.Episode]; exists && previous != placement {
+		return false
+	}
+	p.retiredCoverage[key.Episode] = placement
+	p.retired[key] = selector.SnapshotID
 	return true
 }
 
@@ -288,14 +304,16 @@ func (p *fixedPlacement) resolve(scope wireScope, item statusevidence.ReadItem) 
 		return target, "", ok
 	case statusevidence.KindRetiredWorkload:
 		key := fixedRetirementKey{
-			selector: retiredWorkloadSelector{
-				ComponentID: item.ComponentID, ComponentKind: item.ComponentKind, SnapshotID: item.SnapshotID,
+			Episode: fixedRetirementEpisode{
+				ComponentID: item.ComponentID, ComponentKind: item.ComponentKind,
 				RemovedAtRevision: decimal(item.RemovedAtRevision),
 			},
-			generation: scope.AssignmentGeneration, revision: scope.SpecRevision,
+			Generation: scope.AssignmentGeneration, Revision: scope.SpecRevision,
 		}
-		placement, ok := p.retired[key]
-		return placement.target, placement.coverageDigest, ok
+		if snapshot, ok := p.retired[key]; ok && snapshot == item.SnapshotID {
+			placement := p.retiredCoverage[key.Episode]
+			return placement.Target, placement.CoverageDigest, true
+		}
 	}
 	return store.FenceTarget{}, "", false
 }

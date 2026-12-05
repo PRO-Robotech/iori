@@ -59,7 +59,10 @@ API_MOUNT = "/var/run/iori/api"
 API_SERVICE_PORTS = (("public", 8443, 443), ("private", 9443, 9443))
 PLACEMENT_OWNER_MOUNT = "/var/run/iori/placement-owner"
 PLACEMENT_OWNER_PORT = 8443
-PLACEMENT_OWNER_MATERIAL = ("config.json", "policy.json", "tls.crt", "tls.key", "ca.crt")
+PLACEMENT_OWNER_MATERIAL = (
+    "config.json", "policy.json", "tls.crt", "tls.key", "ca.crt", "postgres-dsn", "postgres-ca.crt",
+    "wal-ca.crt", "wal-client.crt", "wal-client.key",
+)
 MIGRATION_MOUNT = "/var/run/iori/migrate"
 REGISTRY_OWNER_MOUNT = "/var/run/iori/registry-owner"
 WAL_OWNER_MOUNT = "/var/run/iori/wal-owner"

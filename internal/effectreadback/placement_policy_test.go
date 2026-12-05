@@ -98,6 +98,22 @@ func TestFixedPlacementProfileValidation(t *testing.T) {
 		"duplicate retirement binding": func(p *FixedPlacementProfile) {
 			p.RetiredWorkloads = append(p.RetiredWorkloads, p.RetiredWorkloads[0])
 		},
+		"alternative snapshot for exact scope": func(p *FixedPlacementProfile) {
+			alternative := p.RetiredWorkloads[0]
+			alternative.SnapshotID = "alternative-snapshot"
+			p.RetiredWorkloads = append(p.RetiredWorkloads, alternative)
+		},
+		"incomplete coverage for later generation": func(p *FixedPlacementProfile) {
+			alternative := p.RetiredWorkloads[0]
+			alternative.SnapshotID, alternative.Generation, alternative.SpecRevision = "alternative-snapshot", "4", "5"
+			alternative.Slots = alternative.Slots[:1]
+			p.RetiredWorkloads = append(p.RetiredWorkloads, alternative)
+		},
+		"alternative owner for later revision": func(p *FixedPlacementProfile) {
+			alternative := p.RetiredWorkloads[0]
+			alternative.SnapshotID, alternative.SpecRevision, alternative.TargetID = "alternative-snapshot", "5", "workloads-current"
+			p.RetiredWorkloads = append(p.RetiredWorkloads, alternative)
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			profile := fixedPlacementFixture()
