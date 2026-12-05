@@ -17,6 +17,8 @@ const outcomeColumns = `job_uid, state, runtime_image_digest, execution_evidence
 	completed_at, completed_at_submicrosecond, bindings, fence_dispatch_closed`
 const insertOutcome = `INSERT INTO iori_job_ledger.outcomes (` + runKeyColumns + `, ` + outcomeColumns + `)
 	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`
+const selectOutcome = `SELECT ` + outcomeColumns + ` FROM iori_job_ledger.outcomes WHERE ` + runKeyPredicate
+const maxOutcomeReadKeys = 256
 
 // RecordOutcome appends terminal evidence after it has been independently
 // proved by the owner. The current epoch, original ticket and bound real Job
@@ -89,30 +91,77 @@ func (s *Postgres) RecordOutcome(ctx context.Context, gate Gate, ticket Ticket, 
 // ReadOutcome reads the exact logical run's terminal evidence independently of
 // current gate, generation and Kubernetes availability.
 func (s *Postgres) ReadOutcome(ctx context.Context, key Key) (*OutcomeRecord, error) {
-	if !key.valid() {
+	result, err := s.ReadOutcomes(ctx, []Key{key})
+	if err != nil {
+		return nil, err
+	}
+	return result[0], nil
+}
+
+// ReadOutcomes confirms one snapshot for up to 256 logical runs in one
+// installation and canonical address. Results are positional, including
+// duplicates and nil entries for runs without terminal evidence.
+func (s *Postgres) ReadOutcomes(ctx context.Context, keys []Key) ([]*OutcomeRecord, error) {
+	if len(keys) == 0 || len(keys) > maxOutcomeReadKeys {
 		return nil, ErrInvalid
 	}
-	var result *OutcomeRecord
-	err := s.transaction(ctx, pgx.ReadOnly, func(tx pgx.Tx) error {
-		entry, err := readPostgresEntry(ctx, tx, key, false)
-		if err != nil || entry == nil {
-			return err
+	for _, key := range keys {
+		if !key.valid() || key.InstallationID != keys[0].InstallationID || key.Address != keys[0].Address {
+			return nil, ErrInvalid
 		}
-		result, err = readPostgresOutcome(ctx, tx, *entry)
-		return err
+	}
+	outcomes := make(map[Key]*OutcomeRecord, len(keys))
+	err := s.transaction(ctx, pgx.ReadOnly, func(tx pgx.Tx) error {
+		const selectEntry = `SELECT ` + entryColumns + ` FROM iori_job_ledger.runs WHERE ` + runKeyPredicate
+		var batch pgx.Batch
+		for _, key := range keys {
+			if _, queued := outcomes[key]; queued {
+				continue
+			}
+			outcomes[key] = nil
+			args := postgresRunKeyArgs(key)
+			var entry *Entry
+			batch.Queue(selectEntry, args...).QueryRow(func(row pgx.Row) error {
+				value, err := scanPostgresEntry(row)
+				if errors.Is(err, pgx.ErrNoRows) {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				if value.Ticket.Key != key {
+					return ErrConflict
+				}
+				entry = &value
+				return nil
+			})
+			batch.Queue(selectOutcome, args...).QueryRow(func(row pgx.Row) error {
+				var err error
+				outcomes[key], err = scanPostgresOutcome(row, entry)
+				return err
+			})
+		}
+		return tx.SendBatch(ctx, &batch).Close()
 	})
 	if err != nil {
 		return nil, err
+	}
+	result := make([]*OutcomeRecord, len(keys))
+	for i, key := range keys {
+		result[i] = outcomes[key]
 	}
 	return result, nil
 }
 
 func readPostgresOutcome(ctx context.Context, tx pgx.Tx, entry Entry) (*OutcomeRecord, error) {
-	const query = `SELECT ` + outcomeColumns + ` FROM iori_job_ledger.outcomes WHERE ` + runKeyPredicate
-	record := OutcomeRecord{Ticket: entry.Ticket}
+	return scanPostgresOutcome(tx.QueryRow(ctx, selectOutcome, postgresRunKeyArgs(entry.Ticket.Key)...), &entry)
+}
+
+func scanPostgresOutcome(row pgx.Row, entry *Entry) (*OutcomeRecord, error) {
+	var record OutcomeRecord
 	outcome := &record.Outcome
 	var remainder int16
-	err := tx.QueryRow(ctx, query, postgresRunKeyArgs(entry.Ticket.Key)...).Scan(&record.JobUID, &outcome.State,
+	err := row.Scan(&record.JobUID, &outcome.State,
 		&outcome.RuntimeImageDigest, &outcome.ExecutionEvidenceRef, &outcome.OutcomeRef, &outcome.CompletedAt,
 		&remainder, &outcome.Bindings, &outcome.FenceDispatchClosed)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -121,7 +170,7 @@ func readPostgresOutcome(ctx context.Context, tx pgx.Tx, entry Entry) (*OutcomeR
 	if err != nil {
 		return nil, err
 	}
-	if entry.State != Created || entry.Object.UID != record.JobUID || remainder < 0 || remainder > 999 ||
+	if entry == nil || entry.State != Created || entry.Object.UID != record.JobUID || remainder < 0 || remainder > 999 ||
 		(entry.FenceClaimed && !outcome.FenceDispatchClosed) {
 		return nil, ErrUnavailable
 	}
@@ -130,5 +179,6 @@ func readPostgresOutcome(ctx context.Context, tx pgx.Tx, entry Entry) (*OutcomeR
 	if err != nil || !canonical.equal(*outcome) {
 		return nil, ErrUnavailable
 	}
+	record.Ticket = entry.Ticket
 	return &record, nil
 }

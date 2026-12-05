@@ -50,6 +50,67 @@ func TestPostgresJobOutcome(t *testing.T) {
 	}
 	const realUID = "bound-real-uid"
 
+	t.Run("batch preserves positions and confirms results with one WAL call", func(t *testing.T) {
+		gate, ticket := reserve(t, "terminal-batch")
+		bind(t, ticket, realUID)
+		if _, err := first.RecordOutcome(ctx, gate, ticket, realUID, outcome); err != nil {
+			t.Fatal(err)
+		}
+		other := ticket
+		other.Key.RunKey, other.Slot.Name = "second-run", "job-terminal-batch-second"
+		if _, permit, err := first.Reserve(ctx, other); !permit || err != nil {
+			t.Fatalf("reserve second logical key: permit=%t %v", permit, err)
+		}
+		const otherUID = "second-bound-uid"
+		bind(t, other, otherUID)
+		if _, err := first.RecordOutcome(ctx, gate, other, otherUID, outcome); err != nil {
+			t.Fatal(err)
+		}
+		keys := slices.Repeat([]Key{ticket.Key, other.Key}, 32)
+		before := wal.confirmed.Load()
+		results, err := second.ReadOutcomes(ctx, keys)
+		if err != nil || len(results) != len(keys) || wal.confirmed.Load() != before+1 {
+			t.Fatalf("64 reads need one WAL confirmation: results=%d confirmations=%d %v", len(results), wal.confirmed.Load()-before, err)
+		}
+		for i, record := range results {
+			want := []string{realUID, otherUID}[i%2]
+			if record == nil || record.Ticket.Key != keys[i] || record.JobUID != want {
+				t.Fatalf("unexpected result at position %d: %+v", i, record)
+			}
+		}
+
+		absent := ticket.Key
+		absent.RunKey = "absent"
+		before = wal.confirmed.Load()
+		results, err = first.ReadOutcomes(ctx, []Key{absent, ticket.Key, absent})
+		if err != nil || len(results) != 3 || results[0] != nil || results[1] == nil || results[2] != nil ||
+			wal.confirmed.Load() != before+1 {
+			t.Fatalf("missing positions were not confirmed in the same snapshot: %+v %v", results, err)
+		}
+		wal.reject.Store(true)
+		results, err = second.ReadOutcomes(ctx, []Key{ticket.Key, absent})
+		wal.reject.Store(false)
+		if results != nil || !errors.Is(err, store.ErrWALUnavailable) {
+			t.Fatalf("unconfirmed snapshot returned partial results: %+v %v", results, err)
+		}
+
+		foreign, wrongInstallation := other.Key, other.Key
+		foreign.Address.ProjectID, wrongInstallation.InstallationID = "foreign-project", "foreign-installation"
+		before = wal.confirmed.Load()
+		for _, invalid := range [][]Key{{ticket.Key, foreign}, {ticket.Key, wrongInstallation}, slices.Repeat([]Key{ticket.Key}, maxOutcomeReadKeys+1)} {
+			if results, err := second.ReadOutcomes(ctx, invalid); results != nil || !errors.Is(err, ErrInvalid) {
+				t.Fatalf("invalid batch returned data: %+v %v", results, err)
+			}
+		}
+		if wal.confirmed.Load() != before {
+			t.Fatal("invalid batch reached WAL authority")
+		}
+		absent.Address = foreign.Address
+		if results, err := second.ReadOutcomes(ctx, []Key{absent, foreign}); results != nil || !errors.Is(err, ErrConflict) {
+			t.Fatalf("noncanonical persisted address returned a partial batch: %+v %v", results, err)
+		}
+	})
+
 	t.Run("only the exact created Job can report from the installed epoch", func(t *testing.T) {
 		gate, ticket := reserve(t, "terminal-exact")
 		if got, err := second.ReadOutcome(ctx, ticket.Key); got != nil || err != nil {
