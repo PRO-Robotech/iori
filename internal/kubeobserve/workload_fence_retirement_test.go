@@ -45,6 +45,67 @@ func TestWorkloadFenceRetirementMutatesOnlyScaleAndCommand(t *testing.T) {
 	}
 }
 
+func TestWorkloadFenceDeactivationPreservesTemplateIncludingExactNumbers(t *testing.T) {
+	const exactNumber = `"terminationGracePeriodSeconds":9007199254740992,`
+	const changedNumber = `"terminationGracePeriodSeconds":9007199254740993,`
+	before := strings.Replace(pinnedFenceDeployment(workloadFenceInitial), `"containers":`, exactNumber+`"containers":`, 1)
+	after := strings.Replace(retiredFenceDeployment(`{"observedGeneration":3,"replicas":1}`), `"containers":`, exactNumber+`"containers":`, 1)
+	for _, tt := range []struct {
+		name, after string
+		want        error
+	}{
+		{"preserved template", after, nil},
+		{"altered template", strings.Replace(after, exactNumber, changedNumber, 1), workloadfence.ErrUnavailable},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var patches atomic.Int32
+			backend := newPinnedTestWorkloadFence(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					deployment := before
+					if patches.Load() != 0 {
+						deployment = tt.after
+					}
+					servePinnedFenceRead(t, w, r, pinnedFenceAccount, deployment)
+					return
+				}
+				patches.Add(1)
+				checkWorkloadFenceRequest(t, r, http.MethodPatch, workloadFenceDeployPath)
+				var operations []struct {
+					Op, Path string
+					Value    json.RawMessage
+				}
+				err := json.NewDecoder(r.Body).Decode(&operations)
+				if err != nil || len(operations) != 6 || operations[1].Op != "test" || operations[1].Path != "/metadata/resourceVersion" ||
+					string(operations[1].Value) != `"31"` || operations[4].Path != "/spec/replicas" || string(operations[4].Value) != "0" ||
+					operations[5].Path != workloadCommandPath {
+					t.Errorf("unexpected deactivation patch: %+v, %v", operations, err)
+				}
+				writeJSON(w, tt.after)
+			}, nil)
+			observed, err := backend.ReadDeactivation(t.Context())
+			if err != nil || observed.Replicas != 1 {
+				t.Fatalf("read template before deactivation: %+v, %v", observed, err)
+			}
+			plan := pinnedFenceRetirementPlan()
+			plan.Workload = &workloadfence.WorkloadChange{Deactivate: true}
+			plan.BeforeTemplateDigest = observed.TemplateDigest
+			wrong := plan
+			wrong.BeforeTemplateDigest = "sha256:" + strings.Repeat("0", 64)
+			if err := backend.Apply(t.Context(), wrong); !errors.Is(err, workloadfence.ErrUnavailable) || patches.Load() != 0 {
+				t.Fatalf("incorrect pre-CAS digest allowed a write: %v", err)
+			}
+			if err := backend.Apply(t.Context(), plan); !errors.Is(err, tt.want) || patches.Load() != 1 {
+				t.Fatalf("deactivate = %v, writes %d", err, patches.Load())
+			}
+			physical, err := backend.ReadDeactivation(t.Context())
+			if err != nil || physical.Replicas != 0 || physical.Command != plan.Command ||
+				(physical.TemplateDigest == observed.TemplateDigest) != (tt.want == nil) {
+				t.Fatalf("read template after deactivation: %+v, %v", physical, err)
+			}
+		})
+	}
+}
+
 func TestWorkloadFenceRejectsInvalidRetirementBeforeRequest(t *testing.T) {
 	for _, tt := range []struct {
 		name   string

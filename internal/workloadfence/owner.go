@@ -181,11 +181,15 @@ func (o *Owner) routeScope() *routeledger.Scope {
 
 func (o *Owner) observeObject(ctx context.Context) (ObjectState, error) {
 	result, err := o.backend.Read(ctx)
-	if err != nil || result.Object != o.object || result.ResourceVersion == "" || len(result.ResourceVersion) > 128 ||
-		!identityPattern.MatchString(result.Gate) || !identityPattern.MatchString(result.Command) {
+	if err != nil || !o.validObjectState(result) {
 		return ObjectState{}, ErrUnavailable
 	}
 	return result, nil
+}
+
+func (o *Owner) validObjectState(state ObjectState) bool {
+	return state.Object == o.object && state.ResourceVersion != "" && len(state.ResourceVersion) <= 128 &&
+		identityPattern.MatchString(state.Gate) && identityPattern.MatchString(state.Command)
 }
 
 func (p Pair) valid() bool {

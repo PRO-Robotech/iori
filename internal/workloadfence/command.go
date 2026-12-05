@@ -21,6 +21,7 @@ type WorkRequest struct {
 	Pair               Pair
 	ChangeDigest       string
 	Retire             bool `json:",omitempty"`
+	Deactivate         bool `json:",omitempty"`
 	// Retirement restricts a read to one exact open retirement episode.
 	Retirement *store.WorkloadRetirement `json:"-"`
 }
@@ -30,6 +31,9 @@ type WorkRequest struct {
 func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, error) {
 	if !request.valid() {
 		return Command{}, ErrInvalid
+	}
+	if request.Deactivate && o.routed == nil {
+		return Command{}, ErrDenied
 	}
 	current, err := o.read(ctx, request.ID)
 	if err != nil {
@@ -53,16 +57,17 @@ func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, erro
 	if err != nil {
 		return Command{}, err
 	}
-	if request.Retire {
+	if request.Retire || request.Deactivate {
 		previous, err := o.latestInstalledCommand(ctx, fence, request.ComponentID)
 		if err != nil {
 			return Command{}, err
 		}
-		if previous.Patch.Workload.Retire || previous.Pair.Revision >= request.Pair.Revision {
+		if previous.Patch.Workload.Retire || (request.Retire && previous.Pair.Revision >= request.Pair.Revision) ||
+			(request.Deactivate && !validCommandRoute(o.key, o.object, o.routeScope(), *previous)) {
 			return Command{}, ErrStale
 		}
 	}
-	observed, err := o.observeObject(ctx)
+	observed, templateDigest, err := o.workloadPreconditions(ctx, request.Deactivate)
 	if err != nil || observed.Gate != fence.Gate || observed.Command != fence.LastCommand {
 		return Command{}, ErrUnavailable
 	}
@@ -70,7 +75,8 @@ func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, erro
 	if err != nil {
 		return Command{}, err
 	}
-	patch := Patch{Before: observed, Gate: observed.Gate, Command: commandMarker(o.key, request, reservation), Workload: &change}
+	patch := Patch{Before: observed, Gate: observed.Gate, Command: commandMarker(o.key, request, reservation),
+		Workload: &change, BeforeTemplateDigest: templateDigest}
 	intentDigest, err := commandIntentDigest(patch, reservation)
 	if err != nil {
 		return Command{}, ErrInvalid
@@ -105,7 +111,7 @@ func (o *Owner) replay(ctx context.Context, command Command, request WorkRequest
 		return Command{}, ErrDenied
 	}
 	if command.Pair != request.Pair || command.ComponentID != request.ComponentID || command.ChangeDigest != request.ChangeDigest ||
-		command.Patch.Workload == nil || command.Patch.Workload.Retire != request.Retire ||
+		command.Patch.Workload == nil || command.Patch.Workload.Retire != request.Retire || command.Patch.Workload.Deactivate != request.Deactivate ||
 		!validCommandRoute(o.key, o.object, o.routeScope(), command) {
 		return Command{}, ErrConflict
 	}
@@ -130,7 +136,7 @@ func (o *Owner) replay(ctx context.Context, command Command, request WorkRequest
 	if err != nil || observed.Gate != fence.Gate {
 		return Command{}, ErrUnavailable
 	}
-	terminal, err := commandOutcome(fence.Pending, observed)
+	terminal, err := o.commandOutcome(ctx, fence.Pending, observed)
 	if err != nil {
 		return Command{}, err
 	}
@@ -142,7 +148,7 @@ func (o *Owner) replay(ctx context.Context, command Command, request WorkRequest
 	return *result.Command, nil
 }
 
-func commandOutcome(pending *Command, observed ObjectState) (*Command, error) {
+func (o *Owner) commandOutcome(ctx context.Context, pending *Command, observed ObjectState) (*Command, error) {
 	if pending == nil {
 		return nil, nil
 	}
@@ -152,6 +158,13 @@ func commandOutcome(pending *Command, observed ObjectState) (*Command, error) {
 	terminal := *pending
 	switch observed.Command {
 	case pending.Patch.Command:
+		if pending.Patch.Workload != nil && pending.Patch.Workload.Deactivate {
+			state, err := o.observeDeactivation(ctx)
+			if err != nil || state.ObjectState != observed || state.Replicas != 0 ||
+				state.TemplateDigest != pending.Patch.BeforeTemplateDigest {
+				return nil, ErrUnavailable
+			}
+		}
 		terminal.State = Committed
 	case pending.Patch.Before.Command:
 		terminal.State = Stopped
@@ -162,13 +175,34 @@ func commandOutcome(pending *Command, observed ObjectState) (*Command, error) {
 	return &terminal, nil
 }
 
+func (o *Owner) workloadPreconditions(ctx context.Context, deactivate bool) (ObjectState, string, error) {
+	if deactivate {
+		state, err := o.observeDeactivation(ctx)
+		return state.ObjectState, state.TemplateDigest, err
+	}
+	state, err := o.observeObject(ctx)
+	return state, "", err
+}
+
+func (o *Owner) observeDeactivation(ctx context.Context) (DeactivationState, error) {
+	reader, ok := o.backend.(DeactivationReader)
+	if !ok {
+		return DeactivationState{}, ErrUnavailable
+	}
+	state, err := reader.ReadDeactivation(ctx)
+	if err != nil || !o.validObjectState(state.ObjectState) || state.Replicas < 0 || !digestPattern.MatchString(state.TemplateDigest) {
+		return DeactivationState{}, ErrUnavailable
+	}
+	return state, nil
+}
+
 func (o *Owner) loadChange(ctx context.Context, request WorkRequest) (WorkloadChange, error) {
 	change, err := o.authority.LoadChange(ctx, o.key, request)
 	if err != nil {
 		return WorkloadChange{}, err
 	}
 	canonical, digest, err := NormalizeChange(change)
-	if err != nil || canonical.Retire != request.Retire || digest != request.ChangeDigest {
+	if err != nil || canonical.Retire != request.Retire || canonical.Deactivate != request.Deactivate || digest != request.ChangeDigest {
 		return WorkloadChange{}, ErrDenied
 	}
 	return canonical, nil
@@ -176,9 +210,9 @@ func (o *Owner) loadChange(ctx context.Context, request WorkRequest) (WorkloadCh
 
 // NormalizeChange gives trusted render and dispatch the same intent digest.
 func NormalizeChange(change WorkloadChange) (WorkloadChange, string, error) {
-	if change.Retire {
+	if change.Retire || change.Deactivate {
 		// The journal decodes a nil RawMessage as the literal JSON null.
-		if change.Replicas != 0 || (len(change.Template) != 0 && string(change.Template) != "null") {
+		if (change.Retire && change.Deactivate) || change.Replicas != 0 || (len(change.Template) != 0 && string(change.Template) != "null") {
 			return WorkloadChange{}, "", ErrInvalid
 		}
 		change.Template = nil
@@ -232,6 +266,6 @@ func commandMarker(key Key, request WorkRequest, reservation *RouteReservation) 
 }
 
 func (r WorkRequest) valid() bool {
-	return r.Retirement == nil && identityPattern.MatchString(r.ID) && identityPattern.MatchString(r.ControllerIdentity) &&
+	return r.Retirement == nil && !(r.Retire && r.Deactivate) && identityPattern.MatchString(r.ID) && identityPattern.MatchString(r.ControllerIdentity) &&
 		identityPattern.MatchString(r.ComponentID) && r.Pair.valid() && r.Pair.Revision > 0 && digestPattern.MatchString(r.ChangeDigest)
 }

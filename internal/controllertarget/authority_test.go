@@ -280,6 +280,87 @@ func TestAuthorityAllowsRetirementOnlyForTheAbsentInstalledComponent(t *testing.
 	}
 }
 
+func TestAuthorityDeactivatesOnlyTheLiveManagedWebSlot(t *testing.T) {
+	_, source, route, fence, _ := routeAuthorityFixture(t)
+	key := workloadfence.Key{InstallationID: route.InstallationID, OwnerID: "owner", TargetID: "slot", Address: route.Address}
+	object := workloadfence.Object{Namespace: key.Address.AccountID, NamespaceUID: "ns-uid", ClusterID: "cluster", Name: "slot", UID: "uid"}
+	workloadTarget := store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}
+	routeTarget := store.FenceTarget{Kind: "routes", TargetID: route.TargetID}
+	bindInventory := func(target *ioriv1.ControllerTarget, items []store.FenceTarget) workloadfence.Pair {
+		t.Helper()
+		inventory, digest, ok := store.CanonicalFenceTargets(items)
+		if !ok {
+			t.Fatal("invalid inventory fixture")
+		}
+		target.ProtectedTargets = nil
+		for _, item := range inventory {
+			target.ProtectedTargets = append(target.ProtectedTargets, &ioriv1.FenceTarget{Kind: item.Kind, TargetId: item.TargetID})
+		}
+		target.ProtectedTargetsDigest = digest
+		return workloadfence.Pair{Generation: fence.Generation, Revision: fence.Revision, TargetsDigest: digest}
+	}
+	bindSnapshot := func(snapshot *ioriv1.SpecSnapshot) *ioriv1.SpecSnapshot {
+		t.Helper()
+		normalized, err := spec.NormalizeV1(snapshot.GetSpec(), snapshot.GetNormalizationVersion())
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot.ComponentFingerprints = []*ioriv1.ComponentFingerprint{{ComponentId: "web", Fingerprint: normalized.ComponentFingerprints["web"]}}
+		return snapshot
+	}
+	exact := source.reply
+	exact.Current = bindSnapshot(exact.Current)
+	pair := bindInventory(exact, []store.FenceTarget{workloadTarget, routeTarget})
+	config := AuthorityConfig{Key: key, Object: object, ComponentID: "web", ControllerID: fence.ControllerID, Targets: source,
+		ManagedRoute: &route, Plans: fakePlanReader(func(context.Context, effectreadback.WorkloadPlanQuery) (*effectreadback.WorkloadPlan, error) {
+			t.Error("deactivation tried to read an artifact plan")
+			return nil, workloadfence.ErrUnavailable
+		}), Renderer: fakeRenderer(func(context.Context, workloadfence.Key, *ioriv1.ControllerTarget, *effectreadback.WorkloadPlan) (workloadfence.WorkloadChange, error) {
+			t.Error("deactivation tried to generate a template")
+			return workloadfence.WorkloadChange{}, workloadfence.ErrUnavailable
+		})}
+	authority, err := NewAuthority(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := workloadfence.WorkRequest{ControllerIdentity: fence.ControllerID, ComponentID: config.ComponentID, Pair: pair, Deactivate: true}
+	if change, err := authority.LoadChange(t.Context(), key, request); err != nil || !change.Deactivate || change.Retire || change.Replicas != 0 || len(change.Template) != 0 {
+		t.Fatalf("live routed web plan = %+v, %v", change, err)
+	}
+	t.Run("unrouted authority", func(t *testing.T) {
+		config.ManagedRoute = nil
+		unrouted, err := NewAuthority(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := unrouted.LoadChange(t.Context(), key, request); !errors.Is(err, workloadfence.ErrDenied) {
+			t.Fatalf("unrouted deactivation = %v", err)
+		}
+	})
+	t.Run("route missing from protected inventory", func(t *testing.T) {
+		source.reply = proto.CloneOf(exact)
+		outsideRoute := request
+		outsideRoute.Pair = bindInventory(source.reply, []store.FenceTarget{workloadTarget})
+		if _, err := authority.LoadChange(t.Context(), key, outsideRoute); !errors.Is(err, workloadfence.ErrDenied) {
+			t.Fatalf("deactivation outside protected routes = %v", err)
+		}
+	})
+	t.Run("different live route version", func(t *testing.T) {
+		source.reply = proto.CloneOf(exact)
+		source.reply.Current = bindSnapshot(routeAuthoritySnapshot(t, fence.Revision, &ioriv1.ExternalRef{Id: route.RouteID, Version: "other"}))
+		if _, err := authority.LoadChange(t.Context(), key, request); !errors.Is(err, workloadfence.ErrDenied) {
+			t.Fatalf("deactivation with another declared route = %v", err)
+		}
+	})
+	t.Run("inexact declaration fingerprint", func(t *testing.T) {
+		source.reply = proto.CloneOf(exact)
+		source.reply.Current.ComponentFingerprints[0].Fingerprint = "foreign"
+		if _, err := authority.LoadChange(t.Context(), key, request); !errors.Is(err, workloadfence.ErrUnavailable) {
+			t.Fatalf("deactivation with a different fingerprint = %v", err)
+		}
+	})
+}
+
 type targetFixture struct {
 	Controller, Account string
 	reply               *ioriv1.ControllerTarget

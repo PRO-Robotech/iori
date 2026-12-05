@@ -279,7 +279,7 @@ func (cfg workloadEffectConfiguration) openOwner(ctx context.Context, key worklo
 		return nil, nil, nil, err
 	}
 	authority, err := controllertarget.NewAuthority(controllertarget.AuthorityConfig{Key: key, Object: object,
-		ControllerID: cfg.Controller.ID, ComponentID: slot.ComponentID, Targets: clients.targets, Plans: clients.plans, Renderer: renderer})
+		ControllerID: cfg.Controller.ID, ComponentID: slot.ComponentID, Targets: clients.targets, Plans: clients.plans, Renderer: renderer, ManagedRoute: managedRoute})
 	if err != nil {
 		return nil, nil, nil, err
 	}

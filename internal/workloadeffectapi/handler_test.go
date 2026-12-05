@@ -59,6 +59,8 @@ func TestControlActionsAndResponseScope(t *testing.T) {
 		{"execute", `,"pair":` + pairJSON + `,"commandId":"exact-1","changeDigest":"` + digest + `"`, "command", "execute"},
 		{"preview-retirement", `,"pair":` + pairJSON, "changeDigest", "preview-retirement"},
 		{"retire", `,"pair":` + pairJSON + `,"commandId":"exact-1","changeDigest":"` + digest + `"`, "command", "retire"},
+		{"preview-deactivation", `,"pair":` + pairJSON, "changeDigest", "preview-deactivation"},
+		{"deactivate", `,"pair":` + pairJSON + `,"commandId":"exact-1","changeDigest":"` + digest + `"`, "command", "deactivate"},
 		{"measure-retirement", `,"pair":` + pairJSON, "retirement", "measure-retirement"},
 	}
 	for _, tt := range tests {
@@ -86,7 +88,12 @@ func TestControlActionsAndResponseScope(t *testing.T) {
 				if err != nil || string(reply["changeDigest"]) != `"`+want+`"` {
 					t.Fatalf("wrong retirement digest: %s (%v)", response.Body, err)
 				}
-			case "execute", "retire":
+			case "preview-deactivation":
+				_, want, err := workloadfence.NormalizeChange(workloadfence.WorkloadChange{Deactivate: true})
+				if err != nil || string(reply["changeDigest"]) != `"`+want+`"` {
+					t.Fatalf("wrong deactivation digest: %s (%v)", response.Body, err)
+				}
+			case "execute", "retire", "deactivate":
 				if got := string(reply["command"]); got != `{"commandId":"exact-1","changeDigest":"`+digest+`","state":"committed"}` {
 					t.Fatalf("wrong command metadata: %s", got)
 				}
@@ -144,6 +151,10 @@ func TestControlRejectsUnboundPeersAndInvalidWire(t *testing.T) {
 		{"leading zero", strings.Replace(valid, `"expectedSequence":"0"`, `"expectedSequence":"00"`, 1), allowed, nil, 400},
 		{"wrong action field", packet("measure", `,"pair":`+pairJSON+`,"expectedSequence":"4"`), allowed, nil, 400},
 		{"retire without digest", packet("retire", `,"pair":`+pairJSON+`,"commandId":"exact-1"`), allowed, nil, 400},
+		{"deactivation without digest", packet("deactivate", `,"pair":`+pairJSON+`,"commandId":"exact-1"`), allowed, nil, 400},
+		{"arbitrary replicas on deactivation", packet("deactivate", `,"pair":`+pairJSON+`,"commandId":"exact-1","changeDigest":"`+digest+`","replicas":5`), allowed, nil, 400},
+		{"arbitrary template on deactivation", packet("preview-deactivation", `,"pair":`+pairJSON+`,"template":{}`), allowed, nil, 400},
+		{"deactivation at bootstrap revision", packet("preview-deactivation", `,"pair":`+strings.Replace(pairJSON, `"specRevision":"7"`, `"specRevision":"0"`, 1)), allowed, nil, 400},
 		{"retirement at bootstrap revision", packet("preview-retirement", `,"pair":`+strings.Replace(pairJSON, `"specRevision":"7"`, `"specRevision":"0"`, 1)), allowed, nil, 400},
 		{"untrusted retirement command ID", packet("measure-retirement", `,"pair":`+pairJSON+`,"commandId":"exact-1"`), allowed, nil, 400},
 		{"missing barrier", packet("open", `,"expectedSequence":"3","observedAt":`+timeJSON), allowed, nil, 400},
@@ -408,9 +419,12 @@ func (f *fakeOwner) BeginOpen(_ context.Context, expected int64, controller stri
 }
 
 func (f *fakeOwner) Execute(_ context.Context, command workloadfence.WorkRequest) (workloadfence.Command, error) {
-	if command.Retire {
+	switch {
+	case command.Retire:
 		f.calls = append(f.calls, "retire")
-	} else {
+	case command.Deactivate:
+		f.calls = append(f.calls, "deactivate")
+	default:
 		f.calls = append(f.calls, "execute")
 	}
 	f.binding(command.Pair, command.ControllerIdentity)
@@ -441,6 +455,10 @@ func (f *fakeOwner) LoadChange(_ context.Context, scope workloadfence.Key, reque
 	if request.Retire {
 		f.calls = append(f.calls, "preview-retirement")
 		return workloadfence.WorkloadChange{Retire: true}, nil
+	}
+	if request.Deactivate {
+		f.calls = append(f.calls, "preview-deactivation")
+		return workloadfence.WorkloadChange{Deactivate: true}, nil
 	}
 	f.calls = append(f.calls, "preview")
 	return f.rendered(), nil

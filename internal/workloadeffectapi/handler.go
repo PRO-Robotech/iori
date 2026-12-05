@@ -223,12 +223,16 @@ func (h *handler) dispatch(ctx context.Context, r request) (response, error) {
 		}
 	case "open":
 		reply.Progress, err = snapshotProgress(h.owner.BeginOpen(ctx, int64(r.sequence), controller, r.barrier()))
-	case "preview", "execute", "preview-retirement", "retire", "measure-retirement":
+	case "preview", "execute", "preview-retirement", "retire", "measure-retirement", "preview-deactivation", "deactivate":
 		work := workloadfence.WorkRequest{ID: r.commandID, ControllerIdentity: controller, ComponentID: h.config.ComponentID,
-			Pair: pair, ChangeDigest: r.changeDigest, Retire: r.isRetirement()}
+			Pair: pair, ChangeDigest: r.changeDigest, Retire: r.isRetirement(), Deactivate: r.isDeactivation()}
 		switch r.action {
-		case "preview", "preview-retirement":
-			reply.ChangeDigest, err = preview(h.renderer.LoadChange(ctx, h.key, work))
+		case "preview", "preview-retirement", "preview-deactivation":
+			change, loadErr := h.renderer.LoadChange(ctx, h.key, work)
+			if loadErr == nil && (change.Retire != work.Retire || change.Deactivate != work.Deactivate) {
+				return response{}, workloadfence.ErrUnavailable
+			}
+			reply.ChangeDigest, err = preview(change, loadErr)
 		case "measure-retirement":
 			reply.Retirement, err = retirement(h.owner.ObserveRetirement(ctx, work))
 		default:

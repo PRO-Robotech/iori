@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
@@ -77,6 +78,169 @@ func TestRoutedWorkloadCommandAdmission(t *testing.T) {
 	wrongScope.RouteVersion = "other-version"
 	if result, err := f.owner.ConfirmSlotSettlement(ctx, wrongScope, f.edit); !errors.Is(err, ErrDenied) || result != "" {
 		t.Fatalf("another route reused the terminal command: %q, %v", result, err)
+	}
+}
+
+func TestRoutedWorkloadDeactivationRequiresExactReservationAndPhysicalScale(t *testing.T) {
+	f := newRoutedWorkloadFixture(t)
+	ctx := t.Context()
+	apply := f.request
+	if command, err := f.owner.Execute(ctx, apply); err != nil || command.State != Committed {
+		t.Fatalf("initial routed command = %s, %v", command.State, err)
+	}
+	request := f.deactivation(t)
+	head := f.journal.head.Sequence
+	f.permitErr = routeledger.ErrConflict
+	if _, err := f.owner.Execute(ctx, request); !errors.Is(err, ErrDenied) {
+		t.Fatalf("deactivation while route denies the reserve: %v", err)
+	}
+	f.permitErr = nil
+	f.permitEdit.Epoch++
+	if _, err := f.owner.Execute(ctx, request); !errors.Is(err, ErrDenied) {
+		t.Fatalf("deactivation with the wrong successor epoch: %v", err)
+	}
+	f.permitEdit = f.edit
+	if f.journal.head.Sequence != head || f.backend.workloadAttempts != 1 || f.backend.replicas != 1 {
+		t.Fatal("a refused deactivation reached the workload journal or wrote the Deployment")
+	}
+
+	// A write response can be lost or disagree with the independent read.
+	// A matching marker alone never confirms zero or the original template.
+	f.backend.leaveReplicas = true
+	f.backend.loseResponse = true
+	if _, err := f.owner.Execute(ctx, request); !errors.Is(err, ErrUnavailable) || f.journal.head.Pending == nil {
+		t.Fatalf("marker without confirmed zero replicas settled: %v", err)
+	}
+	if result, err := f.owner.ConfirmSlotSettlement(ctx, f.scope, f.edit); result != "" || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("independent terminal read returned %q, %v for an unresolved deactivation", result, err)
+	}
+	f.backend.replicas = 0
+	pinnedTemplate := f.backend.templateDigest
+	f.backend.templateDigest = "sha256:" + strings.Repeat("9", 64)
+	if _, err := f.owner.Execute(ctx, request); !errors.Is(err, ErrUnavailable) || f.journal.head.Pending == nil {
+		t.Fatalf("modified template settled the deactivation: %v", err)
+	}
+	f.backend.templateDigest = pinnedTemplate
+	command, err := f.owner.Execute(ctx, request)
+	if err != nil || command.State != Committed || command.Rollout == nil || command.Rollout.Edit != f.edit ||
+		command.Patch.BeforeTemplateDigest != pinnedTemplate || command.Patch.Workload.Retire || !command.Patch.Workload.Deactivate ||
+		command.Patch.Workload.Replicas != 0 || len(command.Patch.Workload.Template) != 0 || f.backend.workloadAttempts != 2 {
+		t.Fatalf("resolved deactivation = %+v, %v, dispatches %d", command, err, f.backend.workloadAttempts)
+	}
+	if _, err := RoutedCommandMarker(f.owner.key, f.owner.object, request.ComponentID, *command.Rollout); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("deactivated slot qualified for sampling: %v", err)
+	}
+	reinterpret := request
+	reinterpret.Deactivate = false
+	reinterpret.Retire = true
+	if _, err := f.owner.Execute(ctx, reinterpret); !errors.Is(err, ErrConflict) {
+		t.Fatalf("deactivation was replayed as retirement: %v", err)
+	}
+	if result, err := f.owner.ConfirmSlotSettlement(ctx, f.scope, f.edit); result != routeledger.SlotApplied || err != nil {
+		t.Fatalf("committed deactivation settlement = %q, %v", result, err)
+	}
+}
+
+func TestRoutedWorkloadDeactivationNeedsKnownSlotAndUnambiguousMode(t *testing.T) {
+	f := newRoutedWorkloadFixture(t)
+	request := f.deactivation(t)
+	if _, err := f.owner.Execute(t.Context(), request); !errors.Is(err, ErrStale) {
+		t.Fatalf("untouched bootstrap slot accepted deactivation: %v", err)
+	}
+	unrouted := *f.owner
+	unrouted.routed = nil
+	if _, err := unrouted.Execute(t.Context(), request); !errors.Is(err, ErrDenied) {
+		t.Fatalf("unrouted slot accepted deactivation: %v", err)
+	}
+	for _, change := range []WorkloadChange{{Deactivate: true, Retire: true}, {Deactivate: true, Replicas: 1},
+		{Deactivate: true, Template: json.RawMessage(`{"spec":{}}`)}} {
+		if _, _, err := NormalizeChange(change); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("invalid deactivation change = %+v, %v", change, err)
+		}
+	}
+	_, retirement, err := NormalizeChange(WorkloadChange{Retire: true})
+	if err != nil || retirement == request.ChangeDigest {
+		t.Fatalf("deactivation reused the retirement digest: %v", err)
+	}
+}
+
+func TestRoutedWorkloadDeactivationDuringHandoffRequiresPhysicalEvidence(t *testing.T) {
+	f := newRoutedWorkloadFixture(t)
+	if _, err := f.owner.Execute(t.Context(), f.request); err != nil {
+		t.Fatal(err)
+	}
+	request := f.deactivation(t)
+	f.backend.leaveReplicas = true
+	if _, err := f.owner.Execute(t.Context(), request); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("a marker alone settled deactivation before handoff: %v", err)
+	}
+	successor := request.Pair
+	successor.Generation++
+	const controller = "successor"
+	f.prepare(t, successor, controller)
+	if _, err := f.owner.AdvanceGate(t.Context(), controller, successor); !errors.Is(err, ErrUnavailable) || f.journal.head.Pending == nil {
+		t.Fatalf("successor settled a marker with nonzero replicas: %v", err)
+	}
+	f.backend.replicas = 0
+	f.install(t, successor, controller)
+	if result, err := f.owner.ConfirmSlotSettlement(t.Context(), f.scope, f.edit); result != routeledger.SlotApplied || err != nil || f.backend.workloadAttempts != 2 {
+		t.Fatalf("successor settlement = %q, %v, writes %d", result, err, f.backend.workloadAttempts)
+	}
+}
+
+func TestPostgresRoutedWorkloadDeactivation(t *testing.T) {
+	ctx := t.Context()
+	journal, err := OpenPostgresStore(ctx, journalTestConfig(t), new(journalTestWAL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+	f := newRoutedWorkloadFixture(t)
+	f.owner.journal = journal
+	f.backend.state.Gate = bootstrapGate
+	pair, controller := f.request.Pair, f.request.ControllerIdentity
+	if _, err := f.owner.Prepare(ctx, 0, pair, controller); err != nil {
+		t.Fatal(err)
+	}
+	installed, err := f.owner.AdvanceGate(ctx, controller, pair)
+	if err != nil || installed.Fence == nil || installed.Fence.State != Installed {
+		t.Fatalf("installing routed workload gate: %+v, %v", installed, err)
+	}
+	at := installed.Fence.InstalledAt.Truncate(time.Millisecond).Add(time.Millisecond)
+	if wait := time.Until(at); wait > 0 {
+		time.Sleep(wait)
+	}
+	workload, err := f.owner.AttestInstalled(ctx, pair, controller, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	route := fenceproof.Proof{Target: store.FenceTarget{Kind: "routes", TargetID: f.scope.TargetID}, Mechanism: installedMechanism, EvidenceRef: "route-install"}
+	route.Attestation, err = f.owner.proofs.Signer.Sign(time.Now().UTC(), fenceproof.Attempt{Address: fenceproof.Address(f.scope.Address),
+		Generation: pair.Generation, Revision: pair.Revision, TargetsDigest: pair.TargetsDigest, ObservedAt: at,
+		RequestedAt: installed.Fence.InstalledAt, Kind: route.Target.Kind, TargetID: route.Target.TargetID,
+		Mechanism: route.Mechanism, EvidenceRef: route.EvidenceRef})
+	if err != nil {
+		t.Fatal(err)
+	}
+	barrier := BarrierSubmission{ObservedAt: at, Targets: []store.FenceTarget{workload.Target, route.Target}, Proofs: []fenceproof.Proof{workload, route}}
+	if _, err := f.owner.BeginOpen(ctx, installed.Fence.Sequence, controller, barrier); err != nil {
+		t.Fatal(err)
+	}
+	if opened, err := f.owner.AdvanceGate(ctx, controller, pair); err != nil || opened.Fence == nil || opened.Fence.State != Open {
+		t.Fatalf("opening routed workload gate: %+v, %v", opened, err)
+	}
+	if _, err := f.owner.Execute(ctx, f.request); err != nil {
+		t.Fatal(err)
+	}
+	request := f.deactivation(t)
+	f.backend.loseResponse = true
+	command, err := f.owner.Execute(ctx, request)
+	if err != nil || command.State != Committed || command.Rollout == nil || command.Rollout.Edit != f.edit ||
+		command.Patch.BeforeTemplateDigest != f.backend.templateDigest || f.backend.replicas != 0 {
+		t.Fatalf("deactivation journal roundtrip = %+v, %v", command, err)
+	}
+	if result, err := f.owner.ConfirmSlotSettlement(ctx, f.scope, f.edit); result != routeledger.SlotApplied || err != nil || f.backend.workloadAttempts != 2 {
+		t.Fatalf("deactivation settlement = %q, %v, writes %d", result, err, f.backend.workloadAttempts)
 	}
 }
 
@@ -213,6 +377,22 @@ func (f *routedWorkloadFixture) ReadReservedSlotEdit(_ context.Context, scope ro
 	return f.permitEdit, f.permitErr
 }
 
+func (f *routedWorkloadFixture) deactivation(t *testing.T) WorkRequest {
+	t.Helper()
+	change, digest, err := NormalizeChange(WorkloadChange{Deactivate: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := f.request
+	request.ID, request.ChangeDigest, request.Deactivate = "deactivate", digest, true
+	f.authority.change = change
+	f.edit.Epoch++
+	f.edit.Change.CommandID, f.edit.Change.ChangeDigest = request.ID, request.ChangeDigest
+	f.edit.Change.PreviousEpoch = f.edit.Epoch - 1
+	f.permitEdit = f.edit
+	return request
+}
+
 func (f *routedWorkloadFixture) prepare(t *testing.T, pair Pair, controller string) {
 	t.Helper()
 	if _, err := f.owner.Prepare(t.Context(), f.journal.head.Sequence, pair, controller); err != nil {
@@ -240,8 +420,16 @@ func (j *routedTestJournal) Read(_ context.Context, key Key, id string) (Snapsho
 	return Snapshot{Fence: j.head, Command: j.commands[id], ReadAt: time.Now().UTC()}, nil
 }
 
-func (j *routedTestJournal) LatestCommitted(context.Context, Key, int64) (*Command, error) {
-	return nil, ErrUnavailable
+func (j *routedTestJournal) LatestCommitted(_ context.Context, key Key, sequence int64) (*Command, error) {
+	if key != j.head.Key || sequence != j.head.Sequence {
+		return nil, ErrStale
+	}
+	for _, command := range j.commands {
+		if command.State == Committed && command.Patch.Command == j.head.LastCommand {
+			return command, nil
+		}
+	}
+	return nil, nil
 }
 
 func (j *routedTestJournal) CompareAndSwap(ctx context.Context, expected int64, next Fence, command *Command) (Snapshot, error) {
@@ -270,6 +458,9 @@ type routedTestBackend struct {
 	testFenceBackend
 	beforeRead       func()
 	workloadAttempts int
+	replicas         int32
+	templateDigest   string
+	leaveReplicas    bool
 }
 
 func (b *routedTestBackend) Read(ctx context.Context) (ObjectState, error) {
@@ -285,5 +476,19 @@ func (b *routedTestBackend) Apply(ctx context.Context, patch Patch) error {
 	if patch.Workload != nil {
 		b.workloadAttempts++
 	}
-	return b.testFenceBackend.Apply(ctx, patch)
+	err := b.testFenceBackend.Apply(ctx, patch)
+	if patch.Workload != nil && b.state.Command == patch.Command {
+		if !b.leaveReplicas {
+			b.replicas = patch.Workload.Replicas
+		}
+		if len(patch.Workload.Template) != 0 {
+			b.templateDigest = "sha256:" + hashBytes(patch.Workload.Template)
+		}
+	}
+	return err
+}
+
+func (b *routedTestBackend) ReadDeactivation(ctx context.Context) (DeactivationState, error) {
+	state, err := b.Read(ctx)
+	return DeactivationState{ObjectState: state, Replicas: b.replicas, TemplateDigest: b.templateDigest}, err
 }

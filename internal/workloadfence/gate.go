@@ -161,7 +161,7 @@ func (o *Owner) finishGate(ctx context.Context, fence Fence, observed ObjectStat
 	if err := o.authorizeOpening(ctx, fence); err != nil {
 		return Snapshot{}, err
 	}
-	terminal, err := commandOutcome(fence.Pending, observed)
+	terminal, err := o.commandOutcome(ctx, fence.Pending, observed)
 	if err != nil {
 		return Snapshot{}, err
 	}

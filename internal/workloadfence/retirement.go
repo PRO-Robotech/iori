@@ -34,7 +34,7 @@ type RetirementObservation struct {
 // ObserveRetirement proves Kubernetes convergence for the exact current fence
 // and trusted committed retirement, independently of the command receipt.
 func (o *Owner) ObserveRetirement(ctx context.Context, request WorkRequest) (RetirementObservation, error) {
-	if !request.Retire || !identityPattern.MatchString(request.ControllerIdentity) ||
+	if !request.Retire || request.Deactivate || !identityPattern.MatchString(request.ControllerIdentity) ||
 		!identityPattern.MatchString(request.ComponentID) || !request.Pair.valid() || request.Pair.Revision <= 0 {
 		return RetirementObservation{}, ErrInvalid
 	}

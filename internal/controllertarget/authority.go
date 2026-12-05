@@ -14,6 +14,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/routeledger"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -42,6 +43,7 @@ type AuthorityConfig struct {
 	Targets      TargetReader // Bound to the exact controller mTLS and Kaname credentials.
 	Plans        PlanReader   // Bound to the separate workload-plan renderer credentials.
 	Renderer     Renderer
+	ManagedRoute *routeledger.Scope
 }
 
 // Authority is installed in the trusted part of one controller. The reader
@@ -68,6 +70,13 @@ func NewAuthority(cfg AuthorityConfig) (*Authority, error) {
 	controller, account := cfg.Targets.BoundController()
 	if controller != cfg.ControllerID || account != cfg.Key.Address.AccountID {
 		return nil, workloadfence.ErrInvalid
+	}
+	if cfg.ManagedRoute != nil {
+		route := *cfg.ManagedRoute
+		if !route.Valid() || route.InstallationID != cfg.Key.InstallationID || route.Address != cfg.Key.Address {
+			return nil, workloadfence.ErrInvalid
+		}
+		cfg.ManagedRoute = &route
 	}
 	return &Authority{cfg: cfg}, nil
 }
@@ -108,7 +117,8 @@ func (a *Authority) AuthorizeRetirement(ctx context.Context, key workloadfence.K
 }
 
 func (a *Authority) LoadChange(ctx context.Context, key workloadfence.Key, request workloadfence.WorkRequest) (workloadfence.WorkloadChange, error) {
-	if a == nil || request.ComponentID != a.cfg.ComponentID || request.Pair.Revision < 1 {
+	if a == nil || request.ComponentID != a.cfg.ComponentID || request.Pair.Revision < 1 ||
+		(request.Deactivate && (request.Retire || a.cfg.ManagedRoute == nil)) {
 		return workloadfence.WorkloadChange{}, workloadfence.ErrDenied
 	}
 	target, inventory, err := a.freshTarget(ctx, workloadfence.OpenGate, key, request.Pair, request.ControllerIdentity)
@@ -117,6 +127,9 @@ func (a *Authority) LoadChange(ctx context.Context, key workloadfence.Key, reque
 	}
 	if request.Retire {
 		return a.retireChange(target.GetCurrent())
+	}
+	if request.Deactivate {
+		return a.deactivateChange(target, inventory, request.Pair.Revision)
 	}
 
 	scope := statusevidence.Scope{Address: key.Address, AssignmentGeneration: request.Pair.Generation,
@@ -138,6 +151,25 @@ func (a *Authority) LoadChange(ctx context.Context, key workloadfence.Key, reque
 		return workloadfence.WorkloadChange{}, workloadfence.ErrUnavailable
 	}
 	return change, nil
+}
+
+func (a *Authority) deactivateChange(target *ioriv1.ControllerTarget, inventory []store.FenceTarget, revision int64) (workloadfence.WorkloadChange, error) {
+	route := *a.cfg.ManagedRoute
+	if !slices.Contains(inventory, store.FenceTarget{Kind: "routes", TargetID: route.TargetID}) {
+		return workloadfence.WorkloadChange{}, workloadfence.ErrDenied
+	}
+	var current routeTarget
+	if err := current.loadSnapshot(target, revision); err != nil {
+		return workloadfence.WorkloadChange{}, workloadfence.ErrUnavailable
+	}
+	component, err := current.routeComponent(route)
+	if err == routeledger.ErrUnavailable {
+		return workloadfence.WorkloadChange{}, workloadfence.ErrUnavailable
+	}
+	if err != nil || component.GetComponentId() != a.cfg.ComponentID {
+		return workloadfence.WorkloadChange{}, workloadfence.ErrDenied
+	}
+	return workloadfence.WorkloadChange{Deactivate: true}, nil
 }
 
 func (a *Authority) retireChange(snapshot *ioriv1.SpecSnapshot) (workloadfence.WorkloadChange, error) {

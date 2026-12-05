@@ -167,6 +167,10 @@ func RoutedCommandMarker(key Key, object Object, componentID string, reservation
 		!validSlotEdit(key, object, edit) || !request.valid() {
 		return "", ErrInvalid
 	}
+	_, deactivationDigest, err := NormalizeChange(WorkloadChange{Deactivate: true})
+	if err != nil || request.ChangeDigest == deactivationDigest {
+		return "", ErrInvalid
+	}
 	return commandMarker(key, request, &reservation), nil
 }
 
@@ -175,6 +179,14 @@ func routeFence(pair Pair, controller string) routeledger.Fence {
 }
 
 func validCommandRoute(key Key, object Object, scope *routeledger.Scope, command Command) bool {
+	if change := command.Patch.Workload; change != nil && change.Deactivate {
+		_, digest, err := NormalizeChange(*change)
+		if scope == nil || err != nil || digest != command.ChangeDigest || !digestPattern.MatchString(command.Patch.BeforeTemplateDigest) {
+			return false
+		}
+	} else if command.Patch.BeforeTemplateDigest != "" {
+		return false
+	}
 	reservation := command.Rollout
 	if scope == nil || reservation == nil {
 		return scope == nil && reservation == nil

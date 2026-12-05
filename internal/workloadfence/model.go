@@ -54,23 +54,38 @@ type ObjectState struct {
 }
 
 type WorkloadChange struct {
-	Replicas int32
-	Template json.RawMessage
-	Retire   bool `json:",omitempty"`
+	Replicas   int32
+	Template   json.RawMessage
+	Retire     bool `json:",omitempty"`
+	Deactivate bool `json:",omitempty"`
 }
 
 // Patch is frozen before dispatch. A nil Workload changes only the gate;
-// a workload update changes replicas, the Pod template and the command marker.
+// a workload update changes replicas and the command marker. A deactivation
+// pins the existing template in BeforeTemplateDigest.
 type Patch struct {
-	Before   ObjectState
-	Gate     string
-	Command  string
-	Workload *WorkloadChange
+	Before               ObjectState
+	Gate                 string
+	Command              string
+	Workload             *WorkloadChange
+	BeforeTemplateDigest string `json:",omitempty"`
 }
 
 type Backend interface {
 	Read(context.Context) (ObjectState, error)
 	Apply(context.Context, Patch) error
+}
+
+// DeactivationState is a point read of the exact protected Deployment's
+// command marker, desired replica count and complete Pod template.
+type DeactivationState struct {
+	ObjectState
+	Replicas       int32
+	TemplateDigest string
+}
+
+type DeactivationReader interface {
+	ReadDeactivation(context.Context) (DeactivationState, error)
 }
 
 type FenceState string
