@@ -52,8 +52,21 @@ func metadataAuditFile(t *testing.T, path string) *MetadataAuditFile {
 	return audit
 }
 
+func metadataFixtureDir(t *testing.T) string {
+	t.Helper()
+	path := t.TempDir()
+	if err := os.Chmod(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	physical, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return physical
+}
+
 func TestMetadataAuditFileSelectsExactUIDAndPreservesRecord(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "active.jsonl")
+	path := filepath.Join(metadataFixtureDir(t), "active.jsonl")
 	const unrelated = `{"kind":"Event","apiVersion":"audit.k8s.io/v1","level":"Metadata","verb":"get"}`
 	foreign := strings.Replace(metadataAuditEvent(auditFileForeignUID), "34f954a8", "cdb4fa41", 1)
 	legacy := strings.Replace(metadataAuditEvent(auditFileUID), podshape.AuditAnnotationKeyForPod(string(auditFileUID)), podshape.AuditAnnotationKey, 1)
@@ -99,7 +112,7 @@ func TestMetadataAuditFileRejectsUnavailableEvidence(t *testing.T) {
 		{"unterminated matching record", event},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "active.jsonl")
+			path := filepath.Join(metadataFixtureDir(t), "active.jsonl")
 			writeMetadataAudit(t, path, test.data)
 			audit := metadataAuditFile(t, path)
 			got, err := audit.ReadPodCreateAudit(t.Context(), auditFileUID)
@@ -111,7 +124,7 @@ func TestMetadataAuditFileRejectsUnavailableEvidence(t *testing.T) {
 }
 
 func TestMetadataAuditFileRequiresTrustedActivePath(t *testing.T) {
-	root := t.TempDir()
+	root := metadataFixtureDir(t)
 	path := filepath.Join(root, "active.jsonl")
 	writeMetadataAudit(t, path, metadataAuditEvent(auditFileUID)+"\n")
 	audit := metadataAuditFile(t, path)
