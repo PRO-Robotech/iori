@@ -72,7 +72,7 @@ func TestBridgePinsPeerTLSVersionAndOperation(t *testing.T) {
 			if gotScope != scope || gotEdit != edit {
 				t.Error("settlement authority received a different key")
 			}
-			return routeledger.SlotApplied, nil
+			return routeledger.SlotDeactivated, nil
 		}))
 	if err != nil {
 		t.Fatal(err)
@@ -93,7 +93,7 @@ func TestBridgePinsPeerTLSVersionAndOperation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := settlementClient.ConfirmSlotSettlement(t.Context(), scope, edit); err != nil || got != routeledger.SlotApplied {
+	if got, err := settlementClient.ConfirmSlotSettlement(t.Context(), scope, edit); err != nil || got != routeledger.SlotDeactivated {
 		t.Fatalf("settlement = %q, error = %v", got, err)
 	}
 	wrongScope := scope

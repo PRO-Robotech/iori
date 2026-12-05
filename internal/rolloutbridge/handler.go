@@ -103,7 +103,7 @@ func NewSettlementHandler(config HandlerConfig, owner routeledger.SlotSettlement
 			return nil, errForbidden
 		}
 		result, err := owner.ConfirmSlotSettlement(ctx, scope, request.Edit.edit())
-		if err != nil || !validResult(result) {
+		if err != nil || !result.Valid() {
 			return nil, routeledger.ErrUnavailable
 		}
 		return settlementResponse{Version: wireVersion, Scope: request.Scope, Edit: request.Edit, Result: result}, nil

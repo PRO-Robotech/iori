@@ -69,6 +69,20 @@ func TestRolloutControlDispatchesExactSlotOperations(t *testing.T) {
 	}
 }
 
+func TestReadSlotReportsDeactivationAsItsOwnOutcome(t *testing.T) {
+	owner := newRolloutStub()
+	owner.progress.Result = routeledger.SlotDeactivated
+	w := post(rolloutHandler(t, owner, true), testTLS(t, testPeer), packet(readSlot, rolloutTargetFields), nil)
+	var reply struct {
+		Slot struct {
+			Result string `json:"result"`
+		} `json:"slot"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &reply); w.Code != http.StatusOK || err != nil || reply.Slot.Result != "deactivated" {
+		t.Fatalf("read-slot returned %d %s (%v)", w.Code, w.Body, err)
+	}
+}
+
 func TestRolloutControlRejectsUnexpectedFieldsBeforeDispatch(t *testing.T) {
 	owner := newRolloutStub()
 	handler := rolloutHandler(t, owner, true)

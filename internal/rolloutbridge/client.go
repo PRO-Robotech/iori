@@ -93,7 +93,7 @@ func (c *SettlementClient) ConfirmSlotSettlement(ctx context.Context, scope rout
 	}
 	var reply settlementResponse
 	if !exchange(ctx, c.owner, request, &reply) || reply.Version != wireVersion || request.Scope != reply.Scope ||
-		request.Edit != reply.Edit || !validResult(reply.Result) {
+		request.Edit != reply.Edit || !reply.Result.Valid() {
 		return "", routeledger.ErrUnavailable
 	}
 	return reply.Result, nil

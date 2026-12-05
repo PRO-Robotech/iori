@@ -90,6 +90,9 @@ func (o *Owner) ConfirmSlotSettlement(ctx context.Context, scope routeledger.Sco
 		}
 		switch {
 		case command.State == Committed && outcome.Command == command.Patch.Command:
+			if command.Patch.Workload.Deactivate {
+				return routeledger.SlotDeactivated, nil
+			}
 			return routeledger.SlotApplied, nil
 		case command.State == Stopped && outcome.Command == command.Patch.Before.Command:
 			return routeledger.SlotStopped, nil

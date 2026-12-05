@@ -136,7 +136,7 @@ func TestRoutedWorkloadDeactivationRequiresExactReservationAndPhysicalScale(t *t
 	if _, err := f.owner.Execute(ctx, reinterpret); !errors.Is(err, ErrConflict) {
 		t.Fatalf("deactivation was replayed as retirement: %v", err)
 	}
-	if result, err := f.owner.ConfirmSlotSettlement(ctx, f.scope, f.edit); result != routeledger.SlotApplied || err != nil {
+	if result, err := f.owner.ConfirmSlotSettlement(ctx, f.scope, f.edit); result != routeledger.SlotDeactivated || err != nil {
 		t.Fatalf("committed deactivation settlement = %q, %v", result, err)
 	}
 }
@@ -183,7 +183,7 @@ func TestRoutedWorkloadDeactivationDuringHandoffRequiresPhysicalEvidence(t *test
 	}
 	f.backend.replicas = 0
 	f.install(t, successor, controller)
-	if result, err := f.owner.ConfirmSlotSettlement(t.Context(), f.scope, f.edit); result != routeledger.SlotApplied || err != nil || f.backend.workloadAttempts != 2 {
+	if result, err := f.owner.ConfirmSlotSettlement(t.Context(), f.scope, f.edit); result != routeledger.SlotDeactivated || err != nil || f.backend.workloadAttempts != 2 {
 		t.Fatalf("successor settlement = %q, %v, writes %d", result, err, f.backend.workloadAttempts)
 	}
 }
@@ -239,7 +239,7 @@ func TestPostgresRoutedWorkloadDeactivation(t *testing.T) {
 		command.Patch.BeforeTemplateDigest != f.backend.templateDigest || f.backend.replicas != 0 {
 		t.Fatalf("deactivation journal roundtrip = %+v, %v", command, err)
 	}
-	if result, err := f.owner.ConfirmSlotSettlement(ctx, f.scope, f.edit); result != routeledger.SlotApplied || err != nil || f.backend.workloadAttempts != 2 {
+	if result, err := f.owner.ConfirmSlotSettlement(ctx, f.scope, f.edit); result != routeledger.SlotDeactivated || err != nil || f.backend.workloadAttempts != 2 {
 		t.Fatalf("deactivation settlement = %q, %v, writes %d", result, err, f.backend.workloadAttempts)
 	}
 }

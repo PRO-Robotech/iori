@@ -8,10 +8,12 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
@@ -35,6 +37,85 @@ func TestRouteRolloutSlotsPostgres(t *testing.T) {
 		f.enable(t)
 		f.apply(t, 0, "install-a", 0)
 		f.publish(t, f.poolCommand(t, command.CommandID, 1, 0))
+	})
+
+	t.Run("deactivation cannot qualify the slot for another publication", func(t *testing.T) {
+		f := fixture(t, "deactivated-slot")
+		version := f.seed(t)
+		ctx := t.Context()
+		before, err := f.owner.ReadSlotProgress(ctx, f.fence, f.slots[0].TargetID)
+		if err != nil || before.Result != SlotApplied || before.Edit == nil || before.SettledAt == nil {
+			t.Fatalf("initial applied slot: %+v, %v", before, err)
+		}
+		// Give the existing table the result constraint installed before this
+		// rollout version, while retaining both real applied slot records.
+		routeLedgerTestExec(t, admin, `ALTER TABLE iori_route.rollout_slots
+			DROP CONSTRAINT rollout_slots_result_values,
+			ADD CONSTRAINT rollout_slots_result_check CHECK (result IN ('applied', 'stopped'))`)
+		migration, err := os.ReadFile("../../deploy/postgresql/20261205170000_route_ledger.sql")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			routeLedgerTestExec(t, admin, string(migration), pgx.QueryExecModeSimpleProtocol)
+		}
+		after, err := f.owner.ReadSlotProgress(ctx, f.fence, f.slots[0].TargetID)
+		if err != nil || after.Result != before.Result || after.Edit == nil || *after.Edit != *before.Edit ||
+			after.SettledAt == nil || !after.SettledAt.Equal(*before.SettledAt) {
+			t.Fatalf("contract upgrade changed the existing applied slot: %+v, %v", after, err)
+		}
+
+		version = f.publish(t, f.poolCommand(t, "select-b", version, 1))
+		edit := f.reserve(t, f.change(0, "deactivate-a", 1))
+		f.settlement = func(_ context.Context, scope Scope, reserved SlotEdit) (SlotEditResult, error) {
+			if scope != f.scope || reserved != edit {
+				return "", ErrInvalid
+			}
+			return SlotDeactivated, nil
+		}
+		if err := f.owner.SettleSlotEdit(ctx, f.fence, edit); err != nil {
+			t.Fatal(err)
+		}
+		progress, err := f.replica.ReadSlotProgress(ctx, f.fence, edit.Slot.TargetID)
+		if err != nil || progress.Result != SlotDeactivated || progress.Edit == nil || *progress.Edit != edit || progress.SettledAt == nil {
+			t.Fatalf("deactivated slot: %+v, %v", progress, err)
+		}
+		if got, err := f.replica.ReadAppliedSlot(ctx, f.fence, edit.Slot.TargetID); !errors.Is(err, ErrStale) || got != (SlotEdit{}) {
+			t.Fatalf("deactivated slot returned an applied edit: %+v, %v", got, err)
+		}
+
+		// Even a matching fresh readback for the exact epoch and Deployment
+		// cannot publish the deactivated slot. Exercise Go and SQL separately.
+		f.epochs[0] = edit.Epoch
+		command := f.poolCommand(t, "injected-a", version, 0)
+		f.rejectPublication(t, command, ErrStale)
+		evidence, err := f.readback(ctx, PoolQuery{Scope: f.scope, Fence: f.fence, Selection: command.Selection})
+		if err != nil || evidence.SlotEpoch != edit.Epoch || !evidence.ValidFrom.After(*progress.SettledAt) {
+			t.Fatalf("injected readback failed the otherwise exact inputs: %+v, %v", evidence, err)
+		}
+		tx, err := f.traffic.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		if _, err := tx.Exec(ctx, `INSERT INTO iori_route.commands (scope_key, command_id, intent_digest, edge_version, workload_provenance)
+			VALUES ($1, $2, $3, $4, $5)`, f.scopeKey, command.CommandID, routeLedgerTestDigest("d"), version+1, evidence); err != nil {
+			t.Fatalf("exact injected SQL provenance could not reach the pool guard: %v", err)
+		}
+		_, err = tx.Exec(ctx, `UPDATE ONLY iori_route.routes SET pool = $2, edge_version = $3, pool_command_id = $4 WHERE scope_key = $1`,
+			f.scopeKey, []Backend{f.backends[0]}, version+1, command.CommandID)
+		var rejected *pgconn.PgError
+		if !errors.As(err, &rejected) || rejected.Code != "23514" || rejected.Message != "route pool requires provenance from the settled rollout slot" {
+			t.Fatalf("SQL publication against a deactivated slot: %v", err)
+		}
+		if err := tx.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+		f.assertNoPublication(t, command)
+		checkRouteLedgerDestinations(t, routeLedgerSnapshotForTest(t, f.traffic, f.scope), Destination{Backend: f.backends[1], Accepting: true})
+		f.settlement = nil
+		f.apply(t, 0, "install-new-a", edit.Epoch)
+		f.publish(t, f.poolCommand(t, "select-new-a", version, 0))
 	})
 
 	t.Run("publication wins the route lock", func(t *testing.T) {

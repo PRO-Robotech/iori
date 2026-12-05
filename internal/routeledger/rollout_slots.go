@@ -39,9 +39,15 @@ type SlotEdit struct {
 type SlotEditResult string
 
 const (
-	SlotApplied SlotEditResult = "applied"
-	SlotStopped SlotEditResult = "stopped"
+	SlotApplied     SlotEditResult = "applied"
+	SlotDeactivated SlotEditResult = "deactivated"
+	SlotStopped     SlotEditResult = "stopped"
 )
+
+// Valid reports whether a workload owner can return this terminal outcome.
+func (r SlotEditResult) Valid() bool {
+	return r == SlotApplied || r == SlotDeactivated || r == SlotStopped
+}
 
 // This database-wide lock serializes rollout enrollment against publication by
 // any route in the same ledger. The pool trigger takes the same shared lock.
@@ -212,7 +218,7 @@ func (o *FenceOwner) SettleSlotEdit(ctx context.Context, currentFence Fence, edi
 		return err
 	}
 	result, err := o.config.SlotSettlement.ConfirmSlotSettlement(ctx, o.config.Scope, edit)
-	if err != nil || (result != SlotApplied && result != SlotStopped) {
+	if err != nil || !result.Valid() {
 		return ErrUnavailable
 	}
 	_, err = withCurrentFence(ctx, o, currentFence, false, func(tx pgx.Tx, key routeKey, state routeState, inventory []store.FenceTarget) (struct{}, error) {
@@ -422,7 +428,7 @@ func readRolloutSlots(ctx context.Context, tx pgx.Tx, key routeKey) ([]SlotProgr
 		if !slot.DeploymentSlot.valid() || (slot.Epoch == 0) != (slot.Edit == nil) ||
 			(slot.Result == "") != (slot.SettledAt == nil) ||
 			(slot.SettledAt != nil && (slot.Edit == nil || slot.SettledAt.Unix() <= 0 ||
-				slot.Result != SlotApplied && slot.Result != SlotStopped)) ||
+				!slot.Result.Valid())) ||
 			(slot.Edit != nil && (!slot.Edit.valid() || slot.Edit.Slot != slot.DeploymentSlot || slot.Edit.Epoch != slot.Epoch)) {
 			return nil, ErrUnavailable
 		}

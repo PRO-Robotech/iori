@@ -195,10 +195,6 @@ type settlementResponse struct {
 	Result  routeledger.SlotEditResult `json:"result"`
 }
 
-func validResult(result routeledger.SlotEditResult) bool {
-	return result == routeledger.SlotApplied || result == routeledger.SlotStopped
-}
-
 // Compare canonical spellings to reject duplicate names, absent fields,
 // nulls, extra fields and case aliases at every level of the closed schema.
 func decodeWire(raw []byte, target any) bool {

@@ -147,7 +147,7 @@ CREATE TABLE IF NOT EXISTS iori_route.rollout_slots (
     deployment_uid text COLLATE "C" NOT NULL CHECK (deployment_uid ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'),
     epoch bigint NOT NULL DEFAULT 0 CHECK (epoch >= 0),
     edit jsonb CHECK (pg_catalog.jsonb_typeof(edit) = 'object'),
-    result text COLLATE "C" CHECK (result IN ('applied', 'stopped')),
+    result text COLLATE "C" CONSTRAINT rollout_slots_result_values CHECK (result IN ('applied', 'deactivated', 'stopped')),
     settled_at timestamptz CHECK (settled_at >= '1970-01-01 00:00:01+00'::timestamptz
         AND settled_at < '10000-01-01 00:00:00+00'::timestamptz),
     CONSTRAINT rollout_slots_pkey PRIMARY KEY (scope_key, target_id),
@@ -157,6 +157,20 @@ CREATE TABLE IF NOT EXISTS iori_route.rollout_slots (
     CONSTRAINT rollout_slots_edit_state CHECK ((epoch = 0) = (edit IS NULL)
         AND (result IS NULL) = (settled_at IS NULL) AND (edit IS NOT NULL OR result IS NULL))
 );
+
+DO $rollout_slot_results$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_catalog.pg_constraint
+        WHERE conrelid = 'iori_route.rollout_slots'::regclass AND conname = 'rollout_slots_result_values') THEN
+        ALTER TABLE iori_route.rollout_slots ADD CONSTRAINT rollout_slots_result_values
+            CHECK (result IN ('applied', 'deactivated', 'stopped'));
+    END IF;
+    IF EXISTS (SELECT FROM pg_catalog.pg_constraint
+        WHERE conrelid = 'iori_route.rollout_slots'::regclass AND conname = 'rollout_slots_result_check') THEN
+        ALTER TABLE iori_route.rollout_slots DROP CONSTRAINT rollout_slots_result_check;
+    END IF;
+END
+$rollout_slot_results$;
 
 CREATE TABLE IF NOT EXISTS iori_route.retired_snapshots (
     scope_key text COLLATE "C" NOT NULL REFERENCES iori_route.routes (scope_key),

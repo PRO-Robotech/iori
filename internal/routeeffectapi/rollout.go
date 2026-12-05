@@ -30,14 +30,14 @@ type rolloutSlotWire struct {
 }
 
 type slotWire struct {
-	TargetID      string        `json:"targetId"`
-	ClusterID     string        `json:"clusterId"`
-	NamespaceUID  string        `json:"namespaceUid"`
-	DeploymentUID string        `json:"deploymentUid"`
-	Epoch         decimal       `json:"epoch"`
-	Edit          *slotEditWire `json:"edit,omitempty"`
-	Result        string        `json:"result,omitempty"`
-	SettledAt     string        `json:"settledAt,omitempty"`
+	TargetID      string                     `json:"targetId"`
+	ClusterID     string                     `json:"clusterId"`
+	NamespaceUID  string                     `json:"namespaceUid"`
+	DeploymentUID string                     `json:"deploymentUid"`
+	Epoch         decimal                    `json:"epoch"`
+	Edit          *slotEditWire              `json:"edit,omitempty"`
+	Result        routeledger.SlotEditResult `json:"result,omitempty"`
+	SettledAt     string                     `json:"settledAt,omitempty"`
 }
 
 type slotEditWire struct {
@@ -49,7 +49,7 @@ type slotEditWire struct {
 
 func slotResult(progress routeledger.SlotProgress) *slotWire {
 	slot := &slotWire{TargetID: progress.TargetID, ClusterID: progress.ClusterID, NamespaceUID: progress.NamespaceUID,
-		DeploymentUID: progress.DeploymentUID, Epoch: decimal(progress.Epoch), Result: string(progress.Result)}
+		DeploymentUID: progress.DeploymentUID, Epoch: decimal(progress.Epoch), Result: progress.Result}
 	if progress.Edit != nil {
 		e := progress.Edit
 		slot.Edit = &slotEditWire{Pair: pairWire{Generation: decimal(e.Fence.Generation), Revision: decimal(e.Fence.Revision),
