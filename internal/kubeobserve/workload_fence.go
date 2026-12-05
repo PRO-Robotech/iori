@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"net/http"
 	"strings"
@@ -29,16 +30,27 @@ const (
 
 // WorkloadFenceConfig pins the write credential to the scope of one existing
 // apps/v1 Deployment. RBAC grants GET on the named Namespace and GET and PATCH
-// on the named Deployment. The namespace and Deployment UIDs pin their lifetimes.
+// on the named Deployment. An installed slot also requires GET on its exact
+// ServiceAccount.
 type WorkloadFenceConfig struct {
 	Config
-	Object workloadfence.Object
+	Object       workloadfence.Object
+	SlotIdentity *WorkloadSlotIdentity
+}
+
+// WorkloadSlotIdentity pins the provisioned ServiceAccount lifetime and the
+// exact Deployment selector of one installed workload slot.
+type WorkloadSlotIdentity struct {
+	ServiceAccount    string
+	ServiceAccountUID string
+	SelectorLabels    map[string]string
 }
 
 type WorkloadFence struct {
 	scope  namespacedReader
 	object workloadfence.Object
 	path   string
+	slot   *WorkloadSlotIdentity
 }
 
 var _ workloadfence.Backend = (*WorkloadFence)(nil)
@@ -49,16 +61,26 @@ func NewWorkloadFence(cfg WorkloadFenceConfig) (*WorkloadFence, error) {
 		!visibleASCII(object.UID, 512) {
 		return nil, ErrInvalidConfig
 	}
+	var slot *WorkloadSlotIdentity
+	if cfg.SlotIdentity != nil {
+		installed := *cfg.SlotIdentity
+		if _, valid := equalitySelector(installed.SelectorLabels); !valid ||
+			!dnsSubdomain(installed.ServiceAccount) || !visibleASCII(installed.ServiceAccountUID, 512) {
+			return nil, ErrInvalidConfig
+		}
+		installed.SelectorLabels = maps.Clone(installed.SelectorLabels)
+		slot = &installed
+	}
 	scope, err := newNamespacedReader(cfg.Config, UID(object.NamespaceUID))
 	if err != nil {
 		return nil, err
 	}
 	path := "/apis/apps/v1/namespaces/" + object.Namespace + "/deployments/" + object.Name
-	return &WorkloadFence{scope: scope, object: object, path: path}, nil
+	return &WorkloadFence{scope: scope, object: object, path: path, slot: slot}, nil
 }
 
 // Read obtains the current owner markers on the exact Deployment using Most
-// Recent reads of the Deployment and the namespace before and after it.
+// Recent reads of the namespace and installed ServiceAccount before and after it.
 func (r *WorkloadFence) Read(ctx context.Context) (workloadfence.ObjectState, error) {
 	if r == nil || r.scope.http == nil {
 		return workloadfence.ObjectState{}, ErrInvalidConfig
@@ -79,6 +101,9 @@ func (r *WorkloadFence) Apply(ctx context.Context, plan workloadfence.Patch) err
 		return ErrInvalidConfig
 	}
 	if plan.Before.Object != r.object {
+		return workloadfence.ErrInvalid
+	}
+	if r.slot != nil && plan.Workload != nil && !r.slot.matchesTemplate(plan.Workload.Template, false) {
 		return workloadfence.ErrInvalid
 	}
 	body, err := encodeWorkloadFencePatch(plan)
@@ -115,11 +140,17 @@ func (r *WorkloadFence) Apply(ctx context.Context, plan workloadfence.Patch) err
 		applied.Command != plan.Command || (plan.Workload != nil && replicas != plan.Workload.Replicas) {
 		return workloadFenceUnavailable(ErrInvalidResponse)
 	}
+	if err := r.verifyServiceAccount(ctx, credential); err != nil {
+		return err
+	}
 	return r.verifyNamespace(ctx, credential)
 }
 
 func (r *WorkloadFence) readOwnedDeployment(ctx context.Context, credential string) (workloadfence.ObjectState, error) {
 	if err := r.verifyNamespace(ctx, credential); err != nil {
+		return workloadfence.ObjectState{}, err
+	}
+	if err := r.verifyServiceAccount(ctx, credential); err != nil {
 		return workloadfence.ObjectState{}, err
 	}
 	raw, err := r.scope.readJSON(ctx, credential, r.path)
@@ -128,6 +159,9 @@ func (r *WorkloadFence) readOwnedDeployment(ctx context.Context, credential stri
 	}
 	state, _, err := r.decodeDeployment(raw)
 	if err != nil {
+		return workloadfence.ObjectState{}, err
+	}
+	if err := r.verifyServiceAccount(ctx, credential); err != nil {
 		return workloadfence.ObjectState{}, err
 	}
 	if err := r.verifyNamespace(ctx, credential); err != nil {
@@ -147,14 +181,35 @@ func (r *WorkloadFence) verifyNamespace(ctx context.Context, credential string) 
 	return nil
 }
 
+func (r *WorkloadFence) verifyServiceAccount(ctx context.Context, credential string) error {
+	if r.slot == nil {
+		return nil
+	}
+	path := r.scope.coreNamespacePath() + "/serviceaccounts/" + r.slot.ServiceAccount
+	account, err := r.scope.readCoreIdentity(ctx, credential, path, "ServiceAccount")
+	if err != nil {
+		return workloadFenceUnavailable(err)
+	}
+	if account.name != r.slot.ServiceAccount || account.namespace != r.object.Namespace ||
+		account.uid != UID(r.slot.ServiceAccountUID) || account.deletionTimestamp != nil {
+		return workloadFenceUnavailable(ErrInvalidResponse)
+	}
+	return nil
+}
+
 func (r *WorkloadFence) decodeDeployment(raw []byte) (workloadfence.ObjectState, int32, error) {
 	var kind, version, name, namespace, uid string
-	var metadata, spec json.RawMessage
+	var metadata, spec, selector, template json.RawMessage
 	var labels, annotations podLabels
 	var deletionTimestamp *time.Time
 	var resourceVersion ResourceVersion
 	var replicas *int32
 	state := workloadfence.ObjectState{Object: r.object}
+	specFields := map[string]any{"replicas": &replicas}
+	if r.slot != nil {
+		specFields["selector"] = &selector
+		specFields["template"] = &template
+	}
 
 	if !utf8.Valid(raw) || readObject(raw, map[string]any{
 		"kind": &kind, "apiVersion": &version, "metadata": &metadata, "spec": &spec,
@@ -164,7 +219,7 @@ func (r *WorkloadFence) decodeDeployment(raw []byte) (workloadfence.ObjectState,
 			"deletionTimestamp": &deletionTimestamp, "annotations": &annotations, "labels": &labels,
 		}) != nil || name != r.object.Name || namespace != r.object.Namespace || uid != r.object.UID ||
 		deletionTimestamp != nil || !matchesLabels(labels, r.scope.matchLabels) || !validVersion(resourceVersion) ||
-		readObject(spec, map[string]any{"replicas": &replicas}) != nil || replicas == nil || *replicas < 0 {
+		readObject(spec, specFields) != nil || replicas == nil || *replicas < 0 {
 		return workloadfence.ObjectState{}, 0, workloadFenceUnavailable(ErrInvalidResponse)
 	}
 	state.ResourceVersion = string(resourceVersion)
@@ -173,7 +228,34 @@ func (r *WorkloadFence) decodeDeployment(raw []byte) (workloadfence.ObjectState,
 	if !validWorkloadGate(state.Gate) || !validWorkloadCommand(state.Command) {
 		return workloadfence.ObjectState{}, 0, workloadFenceUnavailable(ErrInvalidResponse)
 	}
+	if r.slot != nil && (!r.slot.matchesSelector(selector) || !r.slot.matchesTemplate(template, *replicas == 0 && state.Command == "none")) {
+		return workloadfence.ObjectState{}, 0, workloadFenceUnavailable(ErrInvalidResponse)
+	}
 	return state, *replicas, nil
+}
+
+func (s *WorkloadSlotIdentity) matchesSelector(raw json.RawMessage) bool {
+	var labels podLabels
+	var expressions []json.RawMessage
+	return readObject(raw, map[string]any{"matchLabels": &labels, "matchExpressions": &expressions}) == nil &&
+		len(expressions) == 0 && maps.Equal(labels, s.SelectorLabels)
+}
+
+func (s *WorkloadSlotIdentity) matchesTemplate(raw json.RawMessage, dormant bool) bool {
+	if len(raw) > maxPageBytes || !utf8.Valid(raw) {
+		return false
+	}
+	var metadata, spec json.RawMessage
+	var labels podLabels
+	var account, legacyAccount string
+	if readObject(raw, map[string]any{"metadata": &metadata, "spec": &spec}) != nil ||
+		readObject(metadata, map[string]any{"labels": &labels}) != nil || !matchesLabels(labels, s.SelectorLabels) ||
+		readObject(spec, map[string]any{"serviceAccountName": &account, "serviceAccount": &legacyAccount}) != nil ||
+		(legacyAccount != "" && legacyAccount != account) {
+		return false
+	}
+	// A pre-created zero-replica slot can still hold its bootstrap template.
+	return account == s.ServiceAccount || (dormant && (account == "" || account == "default"))
 }
 
 type deploymentPatchOperation struct {
