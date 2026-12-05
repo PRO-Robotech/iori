@@ -2,9 +2,11 @@
 
 Проект закрытых стыков для согласования владельцами Kaname, Iori и Vault. Имена методов, профили и форматы ниже относятся к предлагаемой первой версии. Исходная проверка закреплена на Kaname `979a77fc8f713938e019e0b34ee5e5b16e853ab3` и corelib `v1.16.1`. Живые W2 и W3 требуют поставки владельцев и приёмки D2/D5. [Готовность](readiness.md) · [Интеграция](integration-contracts.md) · [Vault](vault-contract.md)
 
-`CheckRegistration` подтверждает отпечаток ресурса в Kaname независимо от транспорта Vault. `ExchangeVaultGrant` описывает выпуск узкого JWT самим Kaname от исходного субъекта. В текущем стенде Iori использует этот JWT для login. Для production профиль прямого доступа должен закрепить формат access token Kaname, ограничение запроса и доказательство действующей проекции ACL. Выбор нативного способа выдачи и итоговой формы RPC зависит от результата этой проверки. [Требование к прямому доступу](vault-contract.md#роли-и-удостоверения)
+`CheckRegistration` подтверждает отпечаток ресурса в Kaname независимо от транспорта Vault. Production требует, чтобы Kaname сам выпускал JWT для Vault от исходного субъекта. Выдача основывается на актуальном решении IAM и ограничена конкретным действием, путём, версией и намерением записи. Нативную OAuth и федеративную аутентификацию Kaname используйте как основу. Интерфейс точной выдачи согласуйте с владельцем Kaname. `ExchangeVaultGrant` ниже описывает существующий лабораторный контракт. Даже при повторном использовании этого RPC выданный JWT в production предъявляется Vault напрямую. [Требование к прямому доступу](vault-contract.md#роли-и-удостоверения)
 
 ## Доступное на закреплённой ревизии
+
+На пине `979a77fc8` штатный `jwt-bearer` проверяет пару `(iss, sub)` внешнего удостоверения и передаёт издателю подтверждённого клиента, аудиторию, scope и параметр подтверждения владения ключом при его наличии. Это основа аутентификации CI и Kubernetes ServiceAccount. Для допуска Iori потребуется расширение выдачи: в текущей форме отсутствуют передача точного намерения, выпуск RAR на запрос к Vault и проверка профиля конкретного Pod. Имя будущего стыка зависит от выбранного расширения. [Обработчик выдачи Kaname](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/internal/handler/clienttokenhttp/handler.go#L382-L387) · [Проверка федеративного удостоверения](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/internal/clientassertion/federated.go#L53-L116)
 
 Клиент Iori может импортировать `github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1` из Go-модуля Kaname, закреплённого на исходном коммите. `NewInternalIAMServiceClient` даёт `Check`, `RegisterResource` и `UnregisterResource`. `Check` принимает проверенные Iori `subject_id`, точные `object` и `relation`, `HIGHER_CONSISTENCY` и корреляционный `trace_id`. Решение читается на primary. Регистрационные команды возвращают пустой `OK`, включая допустимую устаревшую доставку. `CheckRegistration` и выпуск JWT для Vault требуют поставки в Kaname. Пакет клиента и совместимость полного графа зависимостей проверяются сборкой кандидата. [Go-клиент Kaname](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/pkg/api/kaname/cloud/iam/v1/internal_iam_service_grpc.pb.go#L25-L60) · [Зависимости Kaname](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/go.mod#L1-L10) · [Чтение решения](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/internal/apps/kaname/api/internal_iam/handler.go#L343-L417) · [Пустой ответ и отсечка повторов](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/internal/apps/kaname/api/internal_iam/register_resource.go#L500-L538)
 
@@ -40,6 +42,8 @@
 
 ## Дескриптор для установленного API
 
+Текущая сборка проверяет оба RPC при старте с лабораторным JWT login. Для production закрепите `CheckRegistration` и согласованный способ получения JWT Kaname для Vault.
+
 Iori подключает два нативных унарных метода из `FileDescriptorSet`, полученного из закреплённой сборки Kaname. Владелец установки сверяет SHA исходной ревизии и хеш дескриптора в записи выпуска Kaname. Номера полей и значений enum берутся из него. Несовпадение обязательных имён, типов или кратности полей останавливает запуск. Редакцию полей ниже предстоит подтвердить публикацией Kaname. [Настройка пина и mTLS](../../deployment/api.md#пин-нативных-rpc-kaname)
 
 | Метод и сообщение | Поля дескриптора установки |
@@ -71,6 +75,8 @@ Iori фиксирует в поставке соответствие `полно
 | Вызывающий обмен Vault | Выделенный профиль mTLS для `ExchangeVaultGrant`. Полномочие к значениям проверяется по удостоверению исходного субъекта и правилам ниже. |
 
 ## D2/D5. Односторонний `ExchangeVaultGrant`
+
+Последующий обмен с подтверждением JWT auth role обслуживает лабораторный профиль Vault Community. Для прямого транспорта подтверждение выдачи должно соответствовать проекции Vault Identity и ACL.
 
 В рамках одной попытки Iori вызывает закрытый `/kaname.cloud.iam.v1.InternalIAMService/ExchangeVaultGrant` по mTLS. Три обязательных byte-поля — `access_token`, `iori_metadata_jws`, `vault_role_jws`. Первое содержит исходные байты действующего человеческого или SA access token для аудитории Iori. Второе подтверждает авторитетный снимок Iori. Третье выдаёт внешний владелец конфигурации Vault после точного чтения. Канал и ключ подписанта проверяются раздельно. В ответе Kaname возвращает `grant_jwt` и `expires_at` с тем же временем, что у claim `exp`. Обмен завершается в Kaname без вызова Iori. Клиент видит прикладной результат. Три входных материала и ответный JWT исключаются из логов, трассировки, квитанций и ошибок. [Граница обмена](integration-contracts.md#d4d5-образ-и-внешняя-ссылка) · [Удостоверения Kaname](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/docs/content/api/tokens.mdx)
 
