@@ -73,7 +73,12 @@ CREATE TABLE IF NOT EXISTS iori_job_ledger.runs (
         OR (state = 'fenced' AND object_uid IS NOT NULL AND fence_claimed))
 );
 
--- Created rows remain pending until authoritative terminal evidence exists.
+-- The canonical environment ID identifies its full address. All targets for
+-- one owner share a single unresolved dispatch in that environment.
+CREATE UNIQUE INDEX IF NOT EXISTS runs_one_reserved_owner ON iori_job_ledger.runs
+    (installation_id, environment_id, owner_id) WHERE state = 'reserved';
+
+-- A created Job settles dispatch and remains pending for drain.
 CREATE INDEX IF NOT EXISTS runs_pending_scope ON iori_job_ledger.runs
     (installation_id, environment_id, owner_id, target_id, component_id, run_key)
     WHERE state IN ('reserved', 'created');

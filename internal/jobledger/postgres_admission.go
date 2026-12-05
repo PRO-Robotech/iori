@@ -108,6 +108,13 @@ func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
 		AND NOT EXISTS (
 			SELECT relation, key_type, columns FROM expected_keys EXCEPT SELECT * FROM actual_keys
 		)
+		AND EXISTS (
+			SELECT FROM relations AS r JOIN pg_catalog.pg_index AS i ON i.indrelid = r.oid
+			WHERE r.relname = 'runs' AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate
+			AND pg_catalog.pg_get_indexdef(i.indexrelid) =
+				'CREATE UNIQUE INDEX runs_one_reserved_owner ON iori_job_ledger.runs USING btree ' ||
+				'(installation_id, environment_id, owner_id) WHERE (state = ''reserved''::text)'
+		)
 		AND NOT EXISTS (
 			SELECT FROM pg_catalog.pg_roles AS role
 			WHERE pg_catalog.pg_has_role(session_user, role.oid, 'MEMBER')

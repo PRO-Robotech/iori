@@ -28,6 +28,8 @@ const runKeyPredicate = `installation_id = $1 AND environment_id = $2 AND compon
 const ticketColumns = runKeyColumns + `, account_id, project_id, application_id, owner_id, target_id,
 	generation, revision, targets_digest, controller_id, definition_digest, change_digest, image_digest,
 	cluster_id, object_namespace, namespace_uid, object_name, run_marker, fence_marker`
+const insertRun = `INSERT INTO iori_job_ledger.runs (` + ticketColumns + `)
+	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)`
 const entryColumns = ticketColumns + `, state, object_uid, fence_claimed`
 const gateKeyColumns = `installation_id, environment_id, target_id`
 const gateKeyPredicate = `installation_id = $1 AND environment_id = $2 AND target_id = $3`
@@ -106,15 +108,12 @@ func (s *Postgres) Reserve(ctx context.Context, ticket Ticket) (Entry, bool, err
 		if gate == nil || !gate.Open || gate.Pair != ticket.Pair || gate.ControllerID != ticket.ControllerID {
 			return ErrStale
 		}
-		const query = `INSERT INTO iori_job_ledger.runs (` + ticketColumns + `)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
-			ON CONFLICT DO NOTHING`
-		row, err := tx.Exec(ctx, query, postgresTicketArgs(ticket)...)
+		row, err := tx.Exec(ctx, insertRun+` ON CONFLICT DO NOTHING`, postgresTicketArgs(ticket)...)
 		if err != nil {
 			return err
 		}
 		if row.RowsAffected() == 0 {
-			// A different scope may own the same logical key or physical slot.
+			// The logical key, physical name, or owner dispatch may be occupied.
 			return ErrConflict
 		}
 		inserted = true

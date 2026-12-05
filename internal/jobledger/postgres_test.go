@@ -142,6 +142,65 @@ func TestPostgresJobLedger(t *testing.T) {
 		}
 	})
 
+	t.Run("one unresolved dispatch per owner across targets", func(t *testing.T) {
+		gate, ticket := postgresJobTestTicket("owner-capacity")
+		alternateGate := gate
+		alternateGate.Scope.TargetID = "alternate-target"
+		alternate := ticket
+		alternate.Scope = alternateGate.Scope
+		alternate.Key.RunKey = "alternate-run"
+		alternate.Slot.Name = "job-owner-capacity-alternate"
+		openPostgresJobGate(t, first, gate)
+		openPostgresJobGate(t, second, alternateGate)
+
+		results := racePostgresJobPermits(first, second, func(s *Postgres) (bool, error) {
+			candidate := ticket
+			if s == second {
+				candidate = alternate
+			}
+			_, permit, err := s.Reserve(ctx, candidate)
+			return permit, err
+		})
+		winner, loser := results[0], results[1]
+		if !winner.allowed {
+			winner, loser = loser, winner
+		}
+		if !winner.allowed || winner.err != nil || loser.allowed || !errors.Is(loser.err, ErrConflict) {
+			t.Fatalf("owner needed exactly one permit across different target keys: %+v", results)
+		}
+
+		reserved, waiting := ticket, alternate
+		if entry, err := second.Read(ctx, ticket.Key); err != nil {
+			t.Fatal(err)
+		} else if entry == nil {
+			reserved, waiting = alternate, ticket
+		}
+		if entry, permit, err := second.Reserve(ctx, reserved); err != nil || permit || entry.State != Reserved {
+			t.Fatalf("exact replay while capacity is occupied: %+v permit=%t %v", entry, permit, err)
+		}
+		if entry, err := first.Read(ctx, waiting.Key); err != nil || entry != nil {
+			t.Fatalf("losing reservation left a row: %+v %v", entry, err)
+		}
+		otherGate := gate
+		otherGate.Scope.OwnerID, otherGate.Scope.TargetID = "another-owner", "another-target"
+		other := ticket
+		other.Scope, other.Key.RunKey, other.Slot.Name = otherGate.Scope, "another-run", "job-owner-capacity-other"
+		openPostgresJobGate(t, first, otherGate)
+		if entry, permit, err := first.Reserve(ctx, other); err != nil || !permit || entry.State != Reserved {
+			t.Fatalf("reservation consumed a different owner's capacity: %+v permit=%t %v", entry, permit, err)
+		}
+		created, err := first.Resolve(ctx, reserved, Physical{UID: "owner-capacity-uid", Kind: PhysicalRun})
+		if err != nil || created.State != Created {
+			t.Fatalf("settle winning dispatch: %+v %v", created, err)
+		}
+		if entry, permit, err := second.Reserve(ctx, waiting); err != nil || !permit || entry.State != Reserved {
+			t.Fatalf("observed dispatch did not release owner capacity: %+v permit=%t %v", entry, permit, err)
+		}
+		if pending, err := second.Pending(ctx, reserved.Scope); err != nil || len(pending) != 1 || pending[0] != created {
+			t.Fatalf("created Job is still required for drain: %+v %v", pending, err)
+		}
+	})
+
 	t.Run("exact closed successor fences an older reservation once", func(t *testing.T) {
 		gate, ticket := postgresJobTestTicket("fenced")
 		openPostgresJobGate(t, first, gate)
@@ -220,10 +279,16 @@ func TestPostgresJobLedger(t *testing.T) {
 	t.Run("pending enumeration is bounded and fails closed", func(t *testing.T) {
 		gate, ticket := postgresJobTestTicket("overflow")
 		openPostgresJobGate(t, first, gate)
-		const seed = `INSERT INTO iori_job_ledger.runs (` + ticketColumns + `)
-			SELECT $1, $2, $3, $4 || series::text, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-				$17, $18, $19, $20 || series::text, $21, $22 FROM pg_catalog.generate_series(0, $23::integer) AS series`
-		if _, err := first.pool.Exec(ctx, seed, append(postgresTicketArgs(ticket), maxPostgresPending)...); err != nil {
+		const markCreated = `UPDATE iori_job_ledger.runs SET state = 'created', object_uid = $5 WHERE ` + runKeyPredicate
+		var seed pgx.Batch
+		for sequence := 0; sequence <= maxPostgresPending; sequence++ {
+			candidate := ticket
+			candidate.Key.RunKey = fmt.Sprintf("%s-%d", ticket.Key.RunKey, sequence)
+			candidate.Slot.Name = fmt.Sprintf("%s-%d", ticket.Slot.Name, sequence)
+			seed.Queue(insertRun, postgresTicketArgs(candidate)...)
+			seed.Queue(markCreated, append(postgresRunKeyArgs(candidate.Key), fmt.Sprintf("created-uid-%d", sequence))...)
+		}
+		if err := first.pool.SendBatch(ctx, &seed).Close(); err != nil {
 			t.Fatal(err)
 		}
 		if got, err := second.Pending(ctx, gate.Scope); got != nil || !errors.Is(err, ErrUnavailable) {
@@ -247,10 +312,8 @@ func TestPostgresJobLedger(t *testing.T) {
 		if _, err := first.Close(ctx, gate); err != nil {
 			t.Fatal(err)
 		}
-		const insert = `INSERT INTO iori_job_ledger.runs (` + ticketColumns + `)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)`
 		var rejected *pgconn.PgError
-		if _, err := first.pool.Exec(ctx, insert, postgresTicketArgs(ticket)...); !errors.As(err, &rejected) || rejected.Code != "23514" {
+		if _, err := first.pool.Exec(ctx, insertRun, postgresTicketArgs(ticket)...); !errors.As(err, &rejected) || rejected.Code != "23514" {
 			t.Fatalf("database allowed an initial reservation in a closed epoch: %v", err)
 		}
 		if _, err := admin.Exec(ctx, `GRANT UPDATE (cluster_id) ON iori_job_ledger.runs TO iori_job_ledger_test_login`); err != nil {
@@ -260,6 +323,29 @@ func TestPostgresJobLedger(t *testing.T) {
 			t.Fatalf("overprivileged role passed PostgreSQL admission: %v", err)
 		}
 		if _, err := admin.Exec(ctx, `REVOKE UPDATE (cluster_id) ON iori_job_ledger.runs FROM iori_job_ledger_test_login`); err != nil {
+			t.Fatal(err)
+		}
+		const indexName = "iori_job_ledger.runs_one_reserved_owner"
+		var indexDefinition string
+		if err := admin.QueryRow(ctx, `SELECT pg_catalog.pg_get_indexdef($1::text::regclass)`, indexName).Scan(&indexDefinition); err != nil {
+			t.Fatal(err)
+		}
+		for _, query := range []string{
+			`DROP INDEX ` + indexName,
+			`CREATE UNIQUE INDEX runs_one_reserved_owner ON iori_job_ledger.runs
+				(installation_id, environment_id, owner_id) WHERE state = 'fenced'`,
+		} {
+			if _, err := admin.Exec(ctx, query); err != nil {
+				t.Fatal(err)
+			}
+			if ledger, err := OpenPostgres(ctx, config, wal); ledger != nil || !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("missing or substituted dispatch index passed PostgreSQL admission after %q: %v", query, err)
+			}
+		}
+		if _, err := admin.Exec(ctx, `DROP INDEX `+indexName); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.Exec(ctx, indexDefinition); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := admin.Exec(ctx, `ALTER TABLE iori_job_ledger.runs DROP CONSTRAINT runs_cluster_id_namespace_uid_object_name_key`); err != nil {
