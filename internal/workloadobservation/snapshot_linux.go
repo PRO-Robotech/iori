@@ -117,6 +117,9 @@ func (s *SnapshotSampler) Finish(ctx context.Context, window SnapshotWindow, at 
 
 func (a snapshotRead) sameWorkload(b snapshotRead) bool {
 	return a.clusterID == b.clusterID && a.namespaceUID == b.namespaceUID &&
+		// The two LISTs must name the same collection revision. Equal item
+		// versions alone cannot rule out an extra Pod between the LISTs.
+		a.resourceVersion == b.resourceVersion &&
 		reflect.DeepEqual(a.selection, b.selection) && reflect.DeepEqual(a.instances, b.instances)
 }
 

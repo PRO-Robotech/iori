@@ -37,11 +37,11 @@ func TestSameWorkloadRequiresTheSameRuntimeAndPodVersions(t *testing.T) {
 			}}
 	}
 	first, last := makeRead(), makeRead()
-	last.resourceVersion = "114" // Unrelated cluster activity can advance the LIST revision.
 	if !first.sameWorkload(last) {
 		t.Fatal("the same observed objects should match")
 	}
 	for _, change := range []func(*snapshotRead){
+		func(read *snapshotRead) { read.resourceVersion = "114" },
 		func(read *snapshotRead) { read.instances[0].PodResourceVersion = "104" },
 		func(read *snapshotRead) { read.instances[1].RuntimeStateVersion = "different-task" },
 		func(read *snapshotRead) { read.instances[1].ProfileID = "other-profile" },
