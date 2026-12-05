@@ -240,6 +240,9 @@ func TestPostgresWorkloadRetirementOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, _, err := NormalizeChange(WorkloadChange{Retire: true, Template: apply.Template}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("retirement accepted a Pod template: %v", err)
+	}
 	authority := &testFenceAuthority{change: retire}
 	targets, inventoryDigest, ok := store.CanonicalFenceTargets([]store.FenceTarget{{Kind: "workloads", TargetID: key.TargetID}})
 	if !ok {
@@ -319,9 +322,12 @@ func TestPostgresWorkloadRetirementOwner(t *testing.T) {
 	committed, err := one.Execute(ctx, request)
 	backend.loseResponse = false
 	if err != nil || committed.State != Committed || committed.Outcome == nil || committed.Outcome.Object != object ||
-		committed.Patch.Workload == nil || !committed.Patch.Workload.Retire ||
-		committed.Patch.Workload.Replicas != 0 || len(committed.Patch.Workload.Template) != 0 || backend.workloadWrites != 2 {
+		committed.Patch.Workload == nil || !committed.Patch.Workload.Retire || backend.workloadWrites != 2 {
 		t.Fatalf("retirement after loss of write response: %+v, %v, writes %d", committed, err, backend.workloadWrites)
+	}
+	canonical, digest, err := NormalizeChange(*committed.Patch.Workload)
+	if err != nil || canonical.Replicas != 0 || len(canonical.Template) != 0 || digest != retireDigest {
+		t.Fatalf("journal round trip changed retirement digest or template: %q, %q, %v", canonical.Template, digest, err)
 	}
 	loads := authority.loads
 	replay, err := two.Execute(ctx, request)

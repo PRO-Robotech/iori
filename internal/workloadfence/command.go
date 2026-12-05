@@ -168,7 +168,8 @@ func (o *Owner) loadChange(ctx context.Context, request WorkRequest) (WorkloadCh
 // NormalizeChange gives trusted render and dispatch the same intent digest.
 func NormalizeChange(change WorkloadChange) (WorkloadChange, string, error) {
 	if change.Retire {
-		if change.Replicas != 0 || len(change.Template) != 0 {
+		// The journal decodes a nil RawMessage as the literal JSON null.
+		if change.Replicas != 0 || (len(change.Template) != 0 && string(change.Template) != "null") {
 			return WorkloadChange{}, "", ErrInvalid
 		}
 		change.Template = nil
