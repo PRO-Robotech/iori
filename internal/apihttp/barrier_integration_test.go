@@ -295,9 +295,12 @@ func testSignedBarriers(t *testing.T, admin *pgxpool.Pool, authority *assignment
 		t.Fatal("Operation.Get changed the activation receipt")
 	}
 	_, err = ops.Cancel(barrierActor(ctx, controllerB, ""), cancelRequest)
-	checkBarrierFailure(t, err, codes.FailedPrecondition, "OPERATION_TERMINAL")
-	publicOperation(http.MethodGet, "/operations/"+activated.GetId()).fail(t, http.StatusNotFound, codes.NotFound, "TARGET_NOT_FOUND")
-	publicOperation(http.MethodPost, "/operations/"+activated.GetId()+":cancel").fail(t, http.StatusNotFound, codes.NotFound, "TARGET_NOT_FOUND")
+	assertPrivateOperationFailure(t, err, codes.FailedPrecondition, "OPERATION_TERMINAL", "operation is already complete", "reread_target")
+	assertPublicHiddenOperation(t, publicOperation, activated.GetId())
+	afterCancel, err := ops.Get(barrierActor(ctx, controllerB, ""), getRequest)
+	if err != nil || !proto.Equal(activated, afterCancel) {
+		t.Fatalf("terminal Cancel changed barrier receipt: %v (%v)", afterCancel, err)
+	}
 
 	reordered := proto.CloneOf(valid)
 	reordered.Barrier.Proofs[0], reordered.Barrier.Proofs[1] = reordered.Barrier.Proofs[1], reordered.Barrier.Proofs[0]
@@ -314,7 +317,9 @@ func testSignedBarriers(t *testing.T, admin *pgxpool.Pool, authority *assignment
 
 	authority.denyBarrier.Store(true)
 	_, err = ops.Get(barrierActor(ctx, controllerB, ""), getRequest)
-	checkBarrierFailure(t, err, codes.NotFound, "TARGET_NOT_FOUND")
+	assertPrivateOperationFailure(t, err, codes.NotFound, "TARGET_NOT_FOUND", "target not found", "choose_context")
+	_, err = ops.Cancel(barrierActor(ctx, controllerB, ""), cancelRequest)
+	assertPrivateOperationFailure(t, err, codes.NotFound, "TARGET_NOT_FOUND", "target not found", "choose_context")
 	_, err = submit(key, valid)
 	checkBarrierFailure(t, err, codes.NotFound, "TARGET_NOT_FOUND")
 	authority.denyBarrier.Store(false)

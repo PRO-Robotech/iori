@@ -456,25 +456,26 @@ func TestW2ConfirmRegistration(t *testing.T) {
 				}
 				defer confirmation.revoke.Store(false)
 				defer confirmation.registration.Store(int32(registrationPresent))
-				path := "/operations/" + confirmation.op.GetId()
-				get := func(bearer string) httpResult {
-					return request(t.Context(), http.MethodGet, path, "", "", bearer)
+				as := func(bearer string) func(method, path string) httpResult {
+					return func(method, path string) httpResult {
+						return request(t.Context(), method, path, "", "", bearer)
+					}
 				}
-				replay, fetched := new(operation.Operation), new(operation.Operation)
+				replay := new(operation.Operation)
 				result := confirm(t, confirmation.path, confirmation.proof, confirmation.key)
 				result.decode(t, replay)
-				get(confirmationToken).decode(t, fetched)
-				if !bytes.Equal(confirmation.original.body, result.body) || !proto.Equal(confirmation.op, fetched) ||
+				if !bytes.Equal(confirmation.original.body, result.body) || !proto.Equal(confirmation.op, replay) ||
 					result.header.Get("X-Request-Id") == confirmation.original.header.Get("X-Request-Id") {
-					t.Fatalf("confirmation replay and Operation.Get must recover the original receipt: %v / %v", replay, fetched)
+					t.Fatalf("confirmation replay must recover the original receipt: %v", replay)
 				}
-				get(fixtureToken).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+				assertPublicTerminalOperation(t, as(confirmationToken), confirmation.op)
+				assertPublicHiddenOperation(t, as(fixtureToken), confirmation.op.GetId())
 				confirmation.revoke.Store(true)
-				get(confirmationToken).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+				assertPublicHiddenOperation(t, as(confirmationToken), confirmation.op.GetId())
 				confirm(t, confirmation.path, confirmation.proof, confirmation.key).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
 				confirmation.revoke.Store(false)
 				confirmation.registration.Store(int32(registrationMissing))
-				get(confirmationToken).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+				assertPublicHiddenOperation(t, as(confirmationToken), confirmation.op.GetId())
 				confirm(t, confirmation.path, confirmation.proof, confirmation.key).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
 				confirmation.registration.Store(int32(registrationPresent))
 				confirm(t, confirmation.path, confirmation.proof, confirmation.key+"-new").fail(t, 400, codes.InvalidArgument, "EVIDENCE_INVALID")

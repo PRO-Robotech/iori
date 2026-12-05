@@ -260,11 +260,9 @@ func TestDL01(t *testing.T) {
 		if !proto.Equal(first, replayed) || id == firstRequestID || authorities.manifestCalls.Load() != 2 {
 			t.Fatalf("replay did not preserve the receipt or independently identify the attempt: %v", replayed)
 		}
-		known := new(operation.Operation)
-		request(t.Context(), http.MethodGet, "/operations/"+first.GetId(), "", "", fixtureToken).decode(t, known)
-		if !proto.Equal(first, known) {
-			t.Fatalf("common Get returned a different receipt: %v", known)
-		}
+		assertPublicTerminalOperation(t, func(method, path string) httpResult {
+			return request(t.Context(), method, path, "", "", fixtureToken)
+		}, first)
 		post(t, webSpec(8081), absentBase, specKey).fail(t, 409, codes.Aborted, "IDEMPOTENCY_CONFLICT")
 		post(t, web, firstBase, specKey).fail(t, 409, codes.Aborted, "IDEMPOTENCY_CONFLICT")
 		post(t, web, firstBase, "dl01-dependency-failure").fail(t, 503, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
@@ -296,7 +294,9 @@ func TestDL01(t *testing.T) {
 		authorities.denyWrite.Store(true)
 		defer authorities.denyWrite.Store(false)
 		post(t, web, absentBase, specKey).fail(t, 403, codes.PermissionDenied, "FORBIDDEN_ACTION")
-		request(t.Context(), http.MethodGet, "/operations/"+first.GetId(), "", "", fixtureToken).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+		assertPublicHiddenOperation(t, func(method, path string) httpResult {
+			return request(t.Context(), method, path, "", "", fixtureToken)
+		}, first.GetId())
 		if got := get(t).GetCurrent().GetRevision(); got != 1 {
 			t.Fatalf("read grant was lost with write grant: %d", got)
 		}
@@ -320,7 +320,10 @@ func TestDL01(t *testing.T) {
 
 		authorities.unavailableWAL.Store(true)
 		defer authorities.unavailableWAL.Store(false)
-		request(t.Context(), http.MethodGet, "/operations/"+first.GetId(), "", "", fixtureToken).fail(t, 503, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+		path := "/operations/" + first.GetId()
+		request(t.Context(), http.MethodGet, path, "", "", fixtureToken).fail(t, 503, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+		request(t.Context(), http.MethodPost, path+":cancel", "", "", fixtureToken).fail(t, 503, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+		post(t, web, absentBase, specKey).fail(t, 503, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
 		assertCounts(t, admin, 1, 1, 1)
 	})
 
@@ -561,6 +564,15 @@ func TestDL01(t *testing.T) {
 			t.Fatalf("client did not lose the response: %d %s (err=%v)", result.status, result.body, result.err)
 		}
 		release()
+
+		authorities.unavailableWAL.Store(true)
+		defer authorities.unavailableWAL.Store(false)
+		path := "/operations/" + originalID
+		request(t.Context(), http.MethodGet, path, "", "", fixtureToken).fail(t, 503, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+		request(t.Context(), http.MethodPost, path+":cancel", "", "", fixtureToken).fail(t, 503, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+		write(t.Context()).fail(t, 503, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+		assertCounts(t, admin, 5, 10, 10)
+		authorities.unavailableWAL.Store(false)
 
 		replayed := new(operation.Operation)
 		retryRequestID := write(t.Context()).decode(t, replayed)

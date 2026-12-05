@@ -604,13 +604,15 @@ func TestW4Assignments(t *testing.T) {
 	post(assignPath, body(controllerB, 0), firstKey).fail(t, http.StatusConflict, codes.Aborted, "IDEMPOTENCY_CONFLICT")
 	post(assignPath, body(controllerB, 3), "w4-plan-dependency-down").fail(t, http.StatusServiceUnavailable, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
 	authorities.planDown.Store(false)
-	read := new(operation.Operation)
-	get("/operations/"+first.GetId()).decode(t, read)
-	if !proto.Equal(first, read) || readAssignment().GetLastGeneration() != 3 {
-		t.Fatalf("Operation.Get or replay advanced the assignment: %v", read)
+	publicOperation := func(method, path string) httpResult {
+		return callHTTP(ctx, public.Client(), public.URL, method, path, "", "", fixtureToken)
+	}
+	assertPublicTerminalOperation(t, publicOperation, first)
+	if readAssignment().GetLastGeneration() != 3 {
+		t.Fatal("reading or cancelling an operation advanced the assignment")
 	}
 	authorities.denyAssign.Store(true)
-	get("/operations/"+first.GetId()).fail(t, http.StatusNotFound, codes.NotFound, "TARGET_NOT_FOUND")
+	assertPublicHiddenOperation(t, publicOperation, first.GetId())
 	authorities.denyAssign.Store(false)
 	audit := new(ioriv1.ListAuditEventsResponse)
 	get(environmentPath+"/auditEvents").decode(t, audit)

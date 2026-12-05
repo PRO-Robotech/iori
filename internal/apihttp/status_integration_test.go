@@ -460,10 +460,16 @@ func TestW5StatusLifecycle(t *testing.T) {
 		close(gate.release)
 		checkBarrierFailure(t, <-result, codes.NotFound, "TARGET_NOT_FOUND")
 	})
-	_, err = ops.Cancel(barrierActor(ctx, controllerB, ""), &operation.CancelOperationRequest{OperationId: settled.GetId()})
-	checkBarrierFailure(t, err, codes.FailedPrecondition, "OPERATION_TERMINAL")
-	callHTTP(ctx, public.Client(), public.URL, http.MethodGet, "/operations/"+settled.GetId(), "", "", publicControllerBBearer).
-		fail(t, http.StatusNotFound, codes.NotFound, "TARGET_NOT_FOUND")
+	cancel := &operation.CancelOperationRequest{OperationId: settled.GetId()}
+	_, err = ops.Cancel(barrierActor(ctx, controllerB, ""), cancel)
+	assertPrivateOperationFailure(t, err, codes.FailedPrecondition, "OPERATION_TERMINAL", "operation is already complete", "reread_target")
+	assertPublicHiddenOperation(t, func(method, path string) httpResult {
+		return callHTTP(ctx, public.Client(), public.URL, method, path, "", "", publicControllerBBearer)
+	}, settled.GetId())
+	afterCancel, err := ops.Get(barrierActor(ctx, controllerB, ""), id)
+	if err != nil || !proto.Equal(settled, afterCancel) {
+		t.Fatalf("terminal Cancel changed status receipt: %v (%v)", afterCancel, err)
+	}
 	owners.offline.Store(true)
 	calls := owners.calls.Load()
 	for _, key := range []string{finalKey, "w5-status-replay-alias"} {
@@ -486,7 +492,9 @@ func TestW5StatusLifecycle(t *testing.T) {
 	_, err = submit(b, controllerB, finalKey, measured)
 	checkBarrierFailure(t, err, codes.NotFound, "TARGET_NOT_FOUND")
 	_, err = ops.Get(barrierActor(ctx, controllerB, ""), id)
-	checkBarrierFailure(t, err, codes.NotFound, "TARGET_NOT_FOUND")
+	assertPrivateOperationFailure(t, err, codes.NotFound, "TARGET_NOT_FOUND", "target not found", "choose_context")
+	_, err = ops.Cancel(barrierActor(ctx, controllerB, ""), cancel)
+	assertPrivateOperationFailure(t, err, codes.NotFound, "TARGET_NOT_FOUND", "target not found", "choose_context")
 	auth.denyStatus.Store(false)
 	owners.offline.Store(false)
 

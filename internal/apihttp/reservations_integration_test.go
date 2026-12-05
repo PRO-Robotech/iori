@@ -142,15 +142,12 @@ func TestW2Reservations(t *testing.T) {
 	changed := fmt.Sprintf(`{"projectId":%q,"name":"w2-different","initialEnvironmentName":"staging"}`, fixtureProject)
 	post(applications, changed, key).fail(t, 409, codes.Aborted, "IDEMPOTENCY_CONFLICT")
 	post(applications, body, "w2-another-reservation").fail(t, 409, codes.AlreadyExists, "NAME_CONFLICT")
-	known := new(operation.Operation)
-	operationPath := "/operations/" + applicationOp.GetId()
-	request(ctx, http.MethodGet, operationPath, "", "", fixtureToken).decode(t, known)
-	if !proto.Equal(applicationOp, known) {
-		t.Fatalf("common Operation.Get returned a different app receipt: %v", known)
+	as := func(bearer string) func(method, path string) httpResult {
+		return func(method, path string) httpResult { return request(ctx, method, path, "", "", bearer) }
 	}
-	request(ctx, http.MethodGet, operationPath, "", "", ciToken).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
-	request(ctx, http.MethodGet, operationPath, "", "", differentAccountToken).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
-	request(ctx, http.MethodPost, operationPath+":cancel", "", "", differentAccountToken).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+	assertPublicTerminalOperation(t, as(fixtureToken), applicationOp)
+	assertPublicHiddenOperation(t, as(ciToken), applicationOp.GetId())
+	assertPublicHiddenOperation(t, as(differentAccountToken), applicationOp.GetId())
 	request(ctx, http.MethodPost, applications, body, key, differentAccountToken).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
 	authorities.noProjectRead.Store(true)
 	post(applications, body, key).fail(t, 503, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
@@ -160,21 +157,28 @@ func TestW2Reservations(t *testing.T) {
 	post(environments, environmentBody, key).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
 	mustExec(t, admin, `UPDATE iori.applications SET confirmed = true WHERE application_id = $1`, app.GetApplicationId())
 	environmentOp := new(operation.Operation)
-	post(environments, environmentBody, key).decode(t, environmentOp)
+	environmentRequestID := post(environments, environmentBody, key).decode(t, environmentOp)
 	extra := new(ioriv1.EnvironmentReservationReceipt)
 	if !environmentOp.GetDone() || environmentOp.GetId() == applicationOp.GetId() ||
 		environmentOp.GetResponse().UnmarshalTo(extra) != nil || extra.GetEnvironment().GetApplicationId() != app.GetApplicationId() ||
 		extra.GetEnvironment().GetEnvironmentId() == env.GetEnvironmentId() || extra.GetEnvironment().GetEnvironmentId() == "" {
 		t.Fatalf("additional environment did not have its own scoped reservation receipt: %v", environmentOp)
 	}
-	otherOperationPath := "/operations/" + environmentOp.GetId()
-	request(ctx, http.MethodGet, otherOperationPath, "", "", fixtureToken).decode(t, known)
-	if !proto.Equal(environmentOp, known) {
-		t.Fatalf("common Operation.Get returned a different environment receipt: %v", known)
+	var extraAt time.Time
+	if err := admin.QueryRow(ctx, "SELECT created_at FROM iori.environments WHERE environment_id = $1",
+		extra.GetEnvironment().GetEnvironmentId()).Scan(&extraAt); err != nil ||
+		!extraAt.Equal(extra.GetCommittedAt().AsTime()) || !extraAt.Equal(environmentOp.GetCreatedAt().AsTime()) {
+		t.Fatalf("Environment.Create receipt and reservation have different times: %s / %v (%v)", extraAt, extra, err)
 	}
+	environmentReplay := new(operation.Operation)
+	environmentReplayID := post(environments, environmentBody, key).decode(t, environmentReplay)
+	if environmentReplayID == environmentRequestID || !proto.Equal(environmentOp, environmentReplay) {
+		t.Fatalf("Environment.Create replay changed the reserved environment or attempt ID: %v", environmentReplay)
+	}
+	assertPublicTerminalOperation(t, as(fixtureToken), environmentOp)
 	authorities.denyEnvironment.Store(true)
 	post(environments, environmentBody, key).fail(t, 403, codes.PermissionDenied, "FORBIDDEN_ACTION")
-	request(ctx, http.MethodGet, otherOperationPath, "", "", fixtureToken).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+	assertPublicHiddenOperation(t, as(fixtureToken), environmentOp.GetId())
 	var matchingOperations, matchingAudit int
 	if err := admin.QueryRow(ctx, `SELECT
 		(SELECT count(*) FROM iori.operation_receipts WHERE application_id = $1),
