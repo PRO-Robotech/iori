@@ -82,6 +82,11 @@ RESET ROLE;
 
 -- +goose Down
 SET LOCAL ROLE iori_owner;
+
+-- Dropping the triggers requires exclusive locks. Preserve the downgrade's
+-- fail-fast behavior when any of these tables is in use.
+LOCK TABLE iori.operation_receipts, iori.vault_intents IN ACCESS EXCLUSIVE MODE NOWAIT;
+
 DROP TRIGGER claim_vault_close_operation_id ON iori.vault_intents;
 DROP TRIGGER claim_operation_id ON iori.vault_intents;
 DROP TRIGGER claim_operation_id ON iori.operation_receipts;
