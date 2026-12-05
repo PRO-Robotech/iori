@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/launchadmission"
 	"github.com/PRO-Robotech/iori/internal/registry"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -36,12 +37,13 @@ func (r *Renderer) template(component *ioriv1.ComponentSpec, plan *effectreadbac
 	args := make([]string, 0, 2*len(entries)+1+len(argv))
 	for i, entry := range entries {
 		suffix := fmt.Sprintf("bind-%02d", i)
-		annotations[vaultPrefix+"agent-inject-secret-"+suffix] = entry.VaultDataPath
+		version := strconv.FormatInt(int64(entry.VaultKVVersion), 10)
+		query := entry.VaultDataPath + "?version=" + version
+		annotations[vaultPrefix+"agent-inject-secret-"+suffix] = query
 		annotations[vaultPrefix+"agent-inject-file-"+suffix] = entry.FileName
 		annotations[vaultPrefix+"agent-inject-perms-"+suffix] = "0400"
-		annotations[vaultPrefix+"agent-inject-template-"+suffix] = fmt.Sprintf(
-			"{{- with secret %q -}}{{ index .Data.data %q | toJSON }}{{- end -}}", entry.VaultDataPath, entry.Key)
-		args = append(args, "--value-file", entry.EnvName+"="+secretsDirectory+"/"+entry.FileName)
+		annotations[vaultPrefix+"agent-inject-template-"+suffix] = launchadmission.VaultBindingTemplate(query, entry.Key)
+		args = append(args, "--value-file", entry.EnvName+"="+version+":"+secretsDirectory+"/"+entry.FileName)
 	}
 	args = append(args, "--")
 	for _, arg := range argv {

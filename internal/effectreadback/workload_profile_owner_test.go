@@ -220,6 +220,6 @@ func profileOwnerTestPlan(id string) workloadPlanData {
 		ACLDigest: payloadTestImage, LaunchPlanDigest: payloadTestPlan, ProfileDigest: payloadTestRuntime,
 		Bindings: []bindingData{{Kind: "database", ID: "provider", Version: "v1", Slot: "TOKEN"}},
 		Render: []WorkloadRenderBinding{{Slot: "TOKEN", EnvName: "TOKEN", VaultDataPath: "db/data/internal-path/v1",
-			Key: "internal-key", FileName: "internal-file"}},
+			VaultKVVersion: 17, Key: "internal-key", FileName: "internal-file"}},
 	}
 }

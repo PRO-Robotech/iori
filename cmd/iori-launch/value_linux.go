@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -20,8 +21,9 @@ import (
 const (
 	// Match the value document bound in internal/vaultinput/input.go.
 	maxValueBytes = 256 << 10
-	// JSON can encode one ASCII byte as six bytes (a Unicode escape).
-	maxValueFileBytes = 6*maxValueBytes + 2
+	// JSON can encode one ASCII byte as six bytes. Allow the object wrapper,
+	// maximum int64 version, and whitespace around the fields as well.
+	maxValueFileBytes = 6*maxValueBytes + 64
 	// Linux MAX_ARG_STRLEN is 32 pages, including the terminating NUL.
 	maxExecStringPages = 32
 )
@@ -30,7 +32,7 @@ var (
 	errValueVolume = errors.New("protected value volume is unavailable")
 	errReadValue   = errors.New("value file is missing, unreadable or outside the protected volume")
 	errValueSize   = errors.New("value file exceeds the supported size")
-	errValueFormat = errors.New("value file must contain one UTF-8 JSON string usable in the environment")
+	errValueFormat = errors.New("value file must contain the expected Vault KV version and one UTF-8 environment value")
 )
 
 func openValueVolume() (*os.File, error) {
@@ -113,29 +115,69 @@ func readValue(root int, item binding) (string, error) {
 		return "", errValueSize
 	}
 	raw, err := io.ReadAll(io.LimitReader(file, maxValueFileBytes+1))
+	defer clear(raw)
 	if err != nil {
 		return "", errReadValue
 	}
 	if len(raw) > maxValueFileBytes {
 		return "", errValueSize
 	}
-	return decodeValue(raw, item.name)
+	return decodeValue(raw, item)
 }
 
-func decodeValue(raw []byte, name string) (string, error) {
-	raw = bytes.Trim(raw, " \t\r\n")
+func decodeValue(raw []byte, item binding) (string, error) {
+	if !utf8.Valid(raw) || item.kvVersion <= 0 {
+		return "", errValueFormat
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return "", errValueFormat
+	}
 	var value string
-	if len(raw) == 0 || raw[0] != '"' || !utf8.Valid(raw) || json.Unmarshal(raw, &value) != nil || strings.ContainsRune(value, 0) {
+	var seenVersion, seenValue bool
+	for range 2 {
+		key, err := decoder.Token()
+		if err != nil {
+			return "", errValueFormat
+		}
+		token, err := decoder.Token()
+		if err != nil {
+			return "", errValueFormat
+		}
+		switch key {
+		case "kvVersion":
+			number, ok := token.(json.Number)
+			if seenVersion || !ok || string(number) != strconv.FormatInt(item.kvVersion, 10) {
+				return "", errValueFormat
+			}
+			seenVersion = true
+		case "value":
+			text, ok := token.(string)
+			if seenValue || !ok || strings.ContainsRune(text, 0) {
+				return "", errValueFormat
+			}
+			value, seenValue = text, true
+		default:
+			return "", errValueFormat
+		}
+	}
+	if token, err := decoder.Token(); err != nil || token != json.Delim('}') || !seenVersion || !seenValue {
+		return "", errValueFormat
+	}
+	if _, err := decoder.Token(); err != io.EOF {
 		return "", errValueFormat
 	}
 	// encoding/json substitutes U+FFFD for unpaired escaped surrogates.
 	// The strict parser distinguishes those from a legitimate U+FFFD.
 	if strings.ContainsRune(value, utf8.RuneError) {
-		if _, err := jcs.Transform(raw); err != nil {
+		canonical, err := jcs.Transform(raw)
+		clear(canonical)
+		if err != nil {
 			return "", errValueFormat
 		}
 	}
-	if len(value) > maxValueBytes || len(value)+len(name)+2 > maxExecStringPages*os.Getpagesize() {
+	if len(value) > maxValueBytes || len(value)+len(item.name)+2 > maxExecStringPages*os.Getpagesize() {
 		return "", errValueSize
 	}
 	return value, nil

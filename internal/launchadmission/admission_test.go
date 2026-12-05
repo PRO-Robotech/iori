@@ -6,6 +6,7 @@ package launchadmission
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -16,10 +17,13 @@ import (
 )
 
 const (
-	testNamespace = "acc0123456789abcdefg"
-	testCarrier   = "registry.example.com/iori/launch-init@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	testApp       = "registry.example.com/iori/app@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	testAgent     = "docker.io/hashicorp/vault@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	testNamespace     = "acc0123456789abcdefg"
+	testCarrier       = "registry.example.com/iori/launch-init@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	testApp           = "registry.example.com/iori/app@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	testAgent         = "docker.io/hashicorp/vault@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	testVaultQuery    = "db/data/accounts/catalog?version=7"
+	testVaultTemplate = `{{- with secret "db/data/accounts/catalog?version=7" -}}` +
+		`{"kvVersion":{{ .Data.metadata.version | toJSON }},"value":{{ index .Data.data "url" | toJSON }}}{{- end -}}`
 )
 
 func TestOnlyAllowedRealFinalCreateEmitsStructuralPodShape(t *testing.T) {
@@ -143,6 +147,84 @@ func TestRequiresTrustedVaultAgentImage(t *testing.T) {
 	}
 }
 
+func TestAdmissionBindsVaultVersionToInjectedTemplate(t *testing.T) {
+	h := newHandler(t)
+	good := podFixture(true, false)
+	normalized(&good)
+	if out := call(t, h, "/validate", testRequest(good)); !out.Allowed {
+		t.Fatalf("stock versioned config = %+v", out)
+	}
+	for _, bad := range []string{"", "0", "-1", "+7", "07", "7e0", "9223372036854775808"} {
+		t.Run("malformed version "+bad, func(t *testing.T) {
+			p := podFixture(true, false)
+			normalized(&p)
+			p.Spec.Containers[0].Args[1] = "DATABASE_URL=" + bad + ":/vault/secrets/db-url.json"
+			assertRejectedVaultBinding(t, h, p)
+		})
+	}
+	for name, edit := range map[string]func(*pod){
+		"old launcher layout":        func(p *pod) { p.Spec.Containers[0].Args[1] = "DATABASE_URL=/vault/secrets/db-url.json" },
+		"different launcher version": func(p *pod) { p.Spec.Containers[0].Args[1] = "DATABASE_URL=8:/vault/secrets/db-url.json" },
+		"different annotation path": func(p *pod) {
+			p.Metadata.Annotations[vaultPrefix+"agent-inject-secret-bind-00"] = "db/data/accounts/other?version=7"
+		},
+		"different annotation key": func(p *pod) {
+			p.Metadata.Annotations[vaultPrefix+"agent-inject-template-bind-00"] = strings.Replace(testVaultTemplate, `"url"`, `"other"`, 1)
+		},
+		"different annotation destination": func(p *pod) {
+			p.Metadata.Annotations[vaultPrefix+"agent-inject-file-bind-00"] = "another.json"
+		},
+		"second annotation layout": func(p *pod) {
+			p.Metadata.Annotations[vaultPrefix+"agent-inject-template-file-bind-00"] = "/home/vault/template"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := podFixture(true, false)
+			normalized(&p)
+			edit(&p)
+			assertRejectedVaultBinding(t, h, p)
+		})
+	}
+	for _, test := range []struct{ name, old, replacement string }{
+		{"actual version", "version=7", "version=8"},
+		{"actual path", "db/data/accounts/catalog", "db/data/accounts/other"},
+		{"actual key", `\"url\"`, `\"other\"`},
+		{"actual destination", "db-url.json", "other.json"},
+		{"actual Vault endpoint", "https://vault.example:8200", "https://other.example:8200"},
+		{"actual Vault TLS override", `"address":"https://vault.example:8200"`, `"address":"https://vault.example:8200","tls_skip_verify":true`},
+		{"actual Vault role", `"role":"catalog-role"`, `"role":"other-role"`},
+		{"actual Vault auth mount", `"mount_path":"auth/kubernetes-cluster"`, `"mount_path":"auth/other"`},
+		{"actual Vault auth token path", authPath + "/token", "/vault/secrets/foreign-token"},
+		{"fabricated version", "{{ .Data.metadata.version | toJSON }}", "7"},
+		{"other sink destination", "/home/vault/.vault-token", "/vault/secrets/db-url.json"},
+		{"duplicate template key", `"template":`, `"template":[],"template":`},
+		{"extra template alternative", `"perms":"0400"`, `"source":"/home/vault/template","perms":"0400"`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p := podFixture(true, false)
+			normalized(&p)
+			env := &p.Spec.InitContainers[0].Environment[3]
+			raw, err := base64.StdEncoding.DecodeString(*env.Value)
+			if err != nil || !bytes.Contains(raw, []byte(test.old)) {
+				t.Fatalf("could not prepare forgery: %v", err)
+			}
+			forged := base64.StdEncoding.EncodeToString(bytes.Replace(raw, []byte(test.old), []byte(test.replacement), 1))
+			env.Value = &forged
+			assertRejectedVaultBinding(t, h, p)
+		})
+	}
+}
+
+func assertRejectedVaultBinding(t *testing.T, h http.Handler, p pod) {
+	t.Helper()
+	for _, route := range []string{"/mutate", "/validate"} {
+		out := call(t, h, route, testRequest(p))
+		if out.Allowed || out.Status == nil || len(out.Patch) != 0 || len(out.AuditAnnotations) != 0 {
+			t.Fatalf("%s approved mismatched Vault binding: %+v", route, out)
+		}
+	}
+}
+
 func TestRejectUnsafeAdmission(t *testing.T) {
 	h := newHandler(t)
 	for name, change := range map[string]func(*pod){
@@ -223,6 +305,11 @@ func TestRejectUnsafeAdmission(t *testing.T) {
 		},
 		"Agent env unknown name": func(p *pod) {
 			p.Spec.InitContainers[0].Environment = append(p.Spec.InitContainers[0].Environment, envVar{Name: "PATH"})
+		},
+		"Agent runtime CA override": func(p *pod) {
+			value := "PRIVATE_VALUE"
+			agent := &p.Spec.InitContainers[0]
+			agent.Environment = append(agent.Environment, envVar{Name: "VAULT_CACERT_BYTES", Value: &value})
 		},
 		"Agent env override through valueFrom": func(p *pod) {
 			env := &p.Spec.InitContainers[0].Environment[3]
@@ -418,7 +505,7 @@ func podFixture(injected, tls bool) pod {
 			"containers":[{
 				"name":"app","image":"`+testApp+`",
 				"command":["/opt/iori-launch-bin/iori-launch"],
-				"args":["--value-file","DATABASE_URL=/vault/secrets/db-url.json","--","/app/catalog","--serve"],
+				"args":["--value-file","DATABASE_URL=7:/vault/secrets/db-url.json","--","/app/catalog","--serve"],
 				"volumeMounts":[{"name":"launcher-bin","mountPath":"/opt/iori-launch-bin","readOnly":true},{"name":"settings","mountPath":"/app/settings","readOnly":true}]
 			}],
 			"initContainers":[{
@@ -430,6 +517,13 @@ func podFixture(injected, tls bool) pod {
 	}`), &p); err != nil {
 		panic(err)
 	}
+	p.Metadata.Annotations[vaultPrefix+"agent-inject-secret-bind-00"] = testVaultQuery
+	p.Metadata.Annotations[vaultPrefix+"agent-inject-template-bind-00"] = testVaultTemplate
+	p.Metadata.Annotations[vaultPrefix+"agent-inject-file-bind-00"] = "db-url.json"
+	p.Metadata.Annotations[vaultPrefix+"agent-inject-perms-bind-00"] = "0400"
+	p.Metadata.Annotations[vaultPrefix+"service"] = "https://vault.example:8200"
+	p.Metadata.Annotations[vaultPrefix+"auth-path"] = "auth/kubernetes-cluster"
+	p.Metadata.Annotations[vaultPrefix+"role"] = "catalog-role"
 	if !injected {
 		return p
 	}
@@ -443,7 +537,30 @@ func podFixture(injected, tls bool) pod {
 	carrier := p.Spec.InitContainers[0]
 	carrier.Mounts = append(carrier.Mounts, m)
 	p.Spec.Containers[0].Mounts = append(p.Spec.Containers[0].Mounts, m)
-	vaultConfig := "ZXhhbXBsZQ=="
+	vault := map[string]string{"address": p.Metadata.Annotations[vaultPrefix+"service"]}
+	if tls {
+		p.Metadata.Annotations[vaultPrefix+"ca-cert"] = "/vault/tls/ca.pem"
+		vault["ca_cert"] = p.Metadata.Annotations[vaultPrefix+"ca-cert"]
+	}
+	rawConfig, err := json.Marshal(map[string]any{
+		"pid_file": "/home/vault/.pid", "exit_after_auth": true,
+		"vault": vault,
+		"auto_auth": map[string]any{
+			"method": map[string]any{
+				"type": "kubernetes", "mount_path": p.Metadata.Annotations[vaultPrefix+"auth-path"],
+				"config": map[string]string{"role": p.Metadata.Annotations[vaultPrefix+"role"], "token_path": authPath + "/token"},
+			},
+			"sink": []any{map[string]any{"type": "file", "config": map[string]string{"path": "/home/vault/.vault-token"}}},
+		},
+		"template": []any{map[string]string{
+			"destination": "/vault/secrets/db-url.json", "contents": testVaultTemplate, "perms": "0400",
+			"left_delimiter": "{{", "right_delimiter": "}}",
+		}},
+	})
+	if err != nil {
+		panic(err)
+	}
+	vaultConfig := base64.StdEncoding.EncodeToString(rawConfig)
 	agent := container{
 		Name: agentName, Image: testAgent,
 		Command: []string{"/bin/sh", "-ec"}, Args: []string{agentCommandArg}, SecurityContext: carrier.SecurityContext,

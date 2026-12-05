@@ -172,7 +172,7 @@ func workloadPlanPaths(plan *effectreadback.WorkloadPlan, ioriMount string) ([]s
 	var kv vaultkv.Client
 	for _, render := range plan.Render {
 		binding, found := bindings[render.Slot]
-		if !found {
+		if !found || render.VaultKVVersion <= 0 {
 			return nil, false
 		}
 		if binding.Kind != "database" {
@@ -183,7 +183,7 @@ func workloadPlanPaths(plan *effectreadback.WorkloadPlan, ioriMount string) ([]s
 			path, err := kv.Path(vaultkv.Target{AccountID: address.AccountID, ProjectID: address.ProjectID,
 				ApplicationID: address.ApplicationID, EnvironmentID: address.EnvironmentID,
 				Kind: vaultkv.Kind(binding.Kind), ResourceID: binding.ID, Version: version})
-			if err != nil || render.VaultDataPath != ioriMount+"/data/"+path {
+			if err != nil || render.VaultKVVersion != 1 || render.VaultDataPath != ioriMount+"/data/"+path {
 				return nil, false
 			}
 		}

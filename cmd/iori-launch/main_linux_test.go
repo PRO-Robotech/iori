@@ -62,18 +62,18 @@ func TestLaunchExecutesWithLiteralArgumentsAndEnvironment(t *testing.T) {
 	directory := t.TempDir()
 	linkApplication(t, directory, "run-app")
 	value := "  пароль 🔑 \nline two\t�  \n"
-	encoded, err := json.Marshal(value)
+	encoded, err := json.Marshal(map[string]any{"kvVersion": int64(9223372036854775807), "value": value})
 	if err != nil {
 		t.Fatal(err)
 	}
 	writeFixture(t, root, "data/bound.json", append(encoded, '\n'))
-	writeFixture(t, root, "empty.json", []byte(`""`))
-	writeFixture(t, root, "path.json", []byte(`"missing:."`))
+	writeFixture(t, root, "empty.json", []byte(` {"value":"", "kvVersion":1} `))
+	writeFixture(t, root, "path.json", []byte(`{"kvVersion":7,"value":"missing:."}`))
 	argv := []string{"run-app", "--fixture-application", "", "$(KNOWN)", "$$", "--value-file", "with space", "\"'\n"}
 	args := append([]string{"--fixture-launch", root,
-		"--value-file", "BOUND=" + vaultVolume + "/data/bound.json",
-		"--value-file", "EMPTY=" + vaultVolume + "/empty.json",
-		"--value-file", "PATH=" + vaultVolume + "/path.json", "--"}, argv...)
+		"--value-file", "BOUND=9223372036854775807:" + vaultVolume + "/data/bound.json",
+		"--value-file", "EMPTY=1:" + vaultVolume + "/empty.json",
+		"--value-file", "PATH=7:" + vaultVolume + "/path.json", "--"}, argv...)
 	cmd := launcherCommand(t, directory, args...)
 	cmd.Env = []string{"PATH=/should-not-be-searched", "BOUND=old", "EMPTY=old", "PRESERVED= one=two \n"}
 	assertApplication(t, cmd, directory, argv, map[string]string{
@@ -105,16 +105,18 @@ func TestLaunchRefusesInvalidBindingsBeforeExec(t *testing.T) {
 	const marker = "sensitive-diagnostic-marker"
 	executable := linkApplication(t, directory, marker)
 	const sensitiveFilename = marker + ".json"
-	writeFixture(t, root, "good.json", []byte(`"actual value"`))
-	writeFixture(t, root, "extra.json", []byte(`"`+marker+`" "extra"`))
-	writeFixture(t, root, sensitiveFilename, []byte(`"`+marker+`\u0000"`))
+	writeFixture(t, root, "good.json", []byte(`{"kvVersion":1,"value":"actual value"}`))
+	writeFixture(t, root, "extra.json", []byte(`{"kvVersion":1,"value":"`+marker+`"} "extra"`))
+	writeFixture(t, root, "wrong-version.json", []byte(`{"kvVersion":2,"value":"`+marker+`"}`))
+	writeFixture(t, root, sensitiveFilename, []byte(`{"kvVersion":1,"value":"`+marker+`\u0000"}`))
 	writeFixture(t, root, "null.json", []byte(`null`))
-	writeFixture(t, root, "object.json", []byte(`{"value":"`+marker+`"}`))
-	writeFixture(t, root, "utf8.json", []byte{'"', 0xff, '"'})
-	writeFixture(t, root, "surrogate.json", []byte(`"\uD800"`))
-	writeFixture(t, root, "nested/other.json", []byte(`"elsewhere"`))
+	writeFixture(t, root, "object.json", []byte(`{"kvVersion":1,"value":{"data":"`+marker+`"}}`))
+	writeFixture(t, root, "utf8.json", []byte("{\"kvVersion\":1,\"value\":\"\xff\"}"))
+	writeFixture(t, root, "surrogate.json", []byte(`{"kvVersion":1,"value":"\uD800"}`))
+	writeFixture(t, root, "nested/other.json", []byte(`{"kvVersion":1,"value":"elsewhere"}`))
 	writeFixture(t, root, "huge.json", bytes.Repeat([]byte{' '}, maxValueFileBytes+1))
-	writeFixture(t, root, "oversize-env.json", []byte(`"`+strings.Repeat("a", min(maxValueBytes+1, maxExecStringPages*os.Getpagesize()))+`"`))
+	writeFixture(t, root, "oversize-env.json", []byte(`{"kvVersion":1,"value":"`+
+		strings.Repeat("a", min(maxValueBytes+1, maxExecStringPages*os.Getpagesize()))+`"}`))
 	if err := unix.Mkfifo(filepath.Join(root, "fifo.json"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -128,32 +130,45 @@ func TestLaunchRefusesInvalidBindingsBeforeExec(t *testing.T) {
 	for _, tc := range []struct {
 		name, binding, message string
 	}{
-		{"missing", "MISSING=" + vaultVolume + "/missing.json", errReadValue.Error()},
-		{"extra JSON", "BOUND=" + vaultVolume + "/extra.json", errValueFormat.Error()},
-		{"nul", "BOUND=" + vaultVolume + "/" + sensitiveFilename, errValueFormat.Error()},
-		{"null", "BOUND=" + vaultVolume + "/null.json", errValueFormat.Error()},
-		{"non-string", "BOUND=" + vaultVolume + "/object.json", errValueFormat.Error()},
-		{"invalid UTF-8", "BOUND=" + vaultVolume + "/utf8.json", errValueFormat.Error()},
-		{"unpaired surrogate", "BOUND=" + vaultVolume + "/surrogate.json", errValueFormat.Error()},
-		{"not a regular file", "BOUND=" + vaultVolume + "/nested", errReadValue.Error()},
-		{"fifo", "BOUND=" + vaultVolume + "/fifo.json", errReadValue.Error()},
-		{"symlink", "BOUND=" + vaultVolume + "/link.json", errReadValue.Error()},
-		{"intermediate symlink", "BOUND=" + vaultVolume + "/linked-dir/other.json", errReadValue.Error()},
-		{"path escapes root", "BOUND=" + vaultVolume + "/../" + sensitiveFilename, "invalid value-file binding"},
-		{"path has a different root", "BOUND=/app/" + sensitiveFilename, "invalid value-file binding"},
-		{"path confuses prefix", "BOUND=" + vaultVolume + "-other/" + sensitiveFilename, "invalid value-file binding"},
-		{"invalid environment name", "value=" + vaultVolume + "/good.json", "invalid value-file binding"},
-		{"too large on disk", "BOUND=" + vaultVolume + "/huge.json", errValueSize.Error()},
-		{"too large for exec", "BOUND=" + vaultVolume + "/oversize-env.json", errValueSize.Error()},
-		{"duplicate variable", "INITIAL=" + vaultVolume + "/missing.json", "duplicate value-file binding"},
+		{"missing", "MISSING=1:" + vaultVolume + "/missing.json", errReadValue.Error()},
+		{"extra JSON", "BOUND=1:" + vaultVolume + "/extra.json", errValueFormat.Error()},
+		{"wrong physical version", "BOUND=1:" + vaultVolume + "/wrong-version.json", errValueFormat.Error()},
+		{"nul", "BOUND=1:" + vaultVolume + "/" + sensitiveFilename, errValueFormat.Error()},
+		{"null", "BOUND=1:" + vaultVolume + "/null.json", errValueFormat.Error()},
+		{"non-string", "BOUND=1:" + vaultVolume + "/object.json", errValueFormat.Error()},
+		{"invalid UTF-8", "BOUND=1:" + vaultVolume + "/utf8.json", errValueFormat.Error()},
+		{"unpaired surrogate", "BOUND=1:" + vaultVolume + "/surrogate.json", errValueFormat.Error()},
+		{"not a regular file", "BOUND=1:" + vaultVolume + "/nested", errReadValue.Error()},
+		{"fifo", "BOUND=1:" + vaultVolume + "/fifo.json", errReadValue.Error()},
+		{"symlink", "BOUND=1:" + vaultVolume + "/link.json", errReadValue.Error()},
+		{"intermediate symlink", "BOUND=1:" + vaultVolume + "/linked-dir/other.json", errReadValue.Error()},
+		{"path escapes root", "BOUND=1:" + vaultVolume + "/../" + sensitiveFilename, "invalid value-file binding"},
+		{"path has a different root", "BOUND=1:/app/" + sensitiveFilename, "invalid value-file binding"},
+		{"path confuses prefix", "BOUND=1:" + vaultVolume + "-other/" + sensitiveFilename, "invalid value-file binding"},
+		{"invalid environment name", "value=1:" + vaultVolume + "/good.json", "invalid value-file binding"},
+		{"too large on disk", "BOUND=1:" + vaultVolume + "/huge.json", errValueSize.Error()},
+		{"too large for exec", "BOUND=1:" + vaultVolume + "/oversize-env.json", errValueSize.Error()},
+		{"duplicate variable", "INITIAL=1:" + vaultVolume + "/missing.json", "duplicate value-file binding"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := launcherCommand(t, directory, "--fixture-launch", root,
-				"--value-file", "INITIAL="+vaultVolume+"/good.json", "--value-file", tc.binding,
+				"--value-file", "INITIAL=1:"+vaultVolume+"/good.json", "--value-file", tc.binding,
 				"--", executable, "--fixture-application", marker)
 			cmd.Env = []string{"PRESERVED=" + marker}
 			requireLaunchFailure(t, cmd, tc.message, marker)
 		})
+	}
+}
+
+func TestParseArgsRequiresCanonicalPhysicalVersionForEachBinding(t *testing.T) {
+	const file = vaultVolume + "/value.json"
+	for _, version := range []string{"", "0", "-1", "+1", " 1", "1 ", "01", "1.0", "1e0", "9223372036854775808"} {
+		if _, _, err := parseArgs([]string{"--value-file", "GOOD=1:" + file, "--value-file", "BAD=" + version + ":" + file, "--", "/app"}); err == nil {
+			t.Errorf("accepted noncanonical physical version %q", version)
+		}
+	}
+	if _, _, err := parseArgs([]string{"--value-file", "BOUND=" + file, "--", "/app"}); err == nil {
+		t.Fatal("accepted an unversioned binding")
 	}
 }
 

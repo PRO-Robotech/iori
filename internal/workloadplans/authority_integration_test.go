@@ -41,6 +41,10 @@ func TestApprovedWorkloadPlanAuthorityPostgresMTLS(t *testing.T) {
 	t.Cleanup(repo.Close)
 
 	record := planFixture("frontend", "approved-profile")
+	record.Data = bytes.Replace(record.Data, []byte(`"bindings":[],"render":[]`), []byte(`
+		"bindings":[{"kind":"database","id":"provider","version":"v2","slot":"DATABASE_URL"}],
+		"render":[{"slot":"DATABASE_URL","envName":"DATABASE_URL","vaultDataPath":"db/data/catalog/runtime",
+		"vaultKvVersion":"17","key":"url","fileName":"db-url.json"}]`), 1)
 	targets, digest, ok := store.CanonicalFenceTargets([]store.FenceTarget{record.Selection.Target})
 	if !ok {
 		t.Fatal("invalid test target inventory")
@@ -125,10 +129,19 @@ func TestApprovedWorkloadPlanAuthorityPostgresMTLS(t *testing.T) {
 	if plan := read(query); plan != nil {
 		t.Fatal("plan found before publication")
 	}
+	unpinned := record
+	unpinned.Data = bytes.Replace(record.Data, []byte(`"vaultKvVersion":"17",`), nil, 1)
+	publish(unpinned, http.StatusBadRequest)
+	for _, invalidVersion := range []string{`"017"`, `"-1"`, `17`} {
+		invalid := record
+		invalid.Data = bytes.Replace(record.Data, []byte(`"vaultKvVersion":"17"`), []byte(`"vaultKvVersion":`+invalidVersion), 1)
+		publish(invalid, http.StatusBadRequest)
+	}
 	publish(record, http.StatusNoContent)
 	first := read(query)
 	if first == nil || first.ProfileID != query.ProfileID || first.ComponentID != query.ComponentID ||
 		first.Scope != query.Scope || first.Target != selection.Target || first.ClusterID != "cluster-a" ||
+		len(first.Render) != 1 || first.Render[0].VaultKVVersion != 17 ||
 		first.SnapshotID == "" || first.MeasuredAt.IsZero() || first.ReadAt.Before(first.MeasuredAt) {
 		t.Fatalf("unexpected approved plan: %+v", first)
 	}
@@ -148,7 +161,7 @@ func TestApprovedWorkloadPlanAuthorityPostgresMTLS(t *testing.T) {
 		t.Fatal("another revision received the original approval")
 	}
 	conflict := record
-	conflict.Data = bytes.Replace(record.Data, []byte("cluster-a"), []byte("cluster-b"), 1)
+	conflict.Data = bytes.Replace(record.Data, []byte(`"vaultKvVersion":"17"`), []byte(`"vaultKvVersion":"18"`), 1)
 	publish(conflict, http.StatusConflict)
 	assertSameRead(first, read(query))
 

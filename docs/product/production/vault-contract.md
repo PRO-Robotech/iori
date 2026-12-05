@@ -82,7 +82,7 @@ Webhook площадки с `reinvocationPolicy: IfNeeded` участвует в
 
 ## Пример Deployment с Vault Agent Injector
 
-Ниже фрагмент Deployment для управляемого Linux-профиля. В кластере `cluster01` это приложение имеет адрес `cluster01/acc0123456789abcdefg/iap-0123456789abcdefg`. Его ServiceAccount `iap-0123456789abcdefg` находится в namespace `acc0123456789abcdefg`. Профиль ревизии использует отдельную роль `iori-profile-0123456789abcdefg` и связанную аудиторию. Подставьте digest carrier из проверенного `release.json`. Init-контейнер получает лишь том launcher, приложение монтирует этот том для чтения, Vault Agent использует отдельную проекцию токена. Launcher читает JSON-литерал строки из памяти Pod, устанавливает переменную и передаёт управление приложению через `execve` с точным argv. Пустая строка допустима. Отсутствующий, неверно типизированный или непригодный для env файл прерывает запуск. Применяемая версия берётся из неизменяемого пути и проверенного профиля. При обычном использовании launch-план учитывает OCI Entrypoint/Cmd и явно заданные `command/args`. Аргументы передаются типизированно, а логи исключают содержимое файлов. [Vault Injector annotations](https://developer.hashicorp.com/vault/docs/deploy/kubernetes/injector/annotations) · [Шаблоны Vault Agent](https://developer.hashicorp.com/vault/docs/agent-and-proxy/agent/template) · [Функция toJSON](https://developer.hashicorp.com/consul/docs/reference/consul-template/go#tojson)
+Ниже фрагмент Deployment для управляемого Linux-профиля. В кластере `cluster01` это приложение имеет адрес `cluster01/acc0123456789abcdefg/iap-0123456789abcdefg`. Его ServiceAccount `iap-0123456789abcdefg` находится в namespace `acc0123456789abcdefg`. Профиль ревизии использует отдельную роль `iori-profile-0123456789abcdefg` и связанную аудиторию. Подставьте digest carrier из проверенного `release.json`. Init-контейнер получает лишь том launcher, приложение монтирует этот том для чтения, Vault Agent использует отдельную проекцию токена. План закрепляет путь, ключ и физический номер KV v2. Vault Agent запрашивает версию явно и пишет в память Pod JSON-объект с `kvVersion` из метаданных и `value` из того же ответа. Launcher сравнивает `kvVersion` с утверждённым номером, устанавливает переменную и передаёт управление приложению через `execve` с точным argv. Пустая строка допустима. Отсутствующий, неверно типизированный, непригодный для env файл или несовпадающая версия прерывают запуск. При обычном использовании launch-план учитывает OCI Entrypoint/Cmd и явно заданные `command/args`. Аргументы передаются типизированно, а логи исключают содержимое файлов. [Vault Injector annotations](https://developer.hashicorp.com/vault/docs/deploy/kubernetes/injector/annotations) · [Шаблоны Vault Agent](https://developer.hashicorp.com/vault/docs/agent-and-proxy/agent/template) · [Функция toJSON](https://developer.hashicorp.com/consul/docs/reference/consul-template/go#tojson)
 
 Фрагмент задаёт шаблон до мутаций. Для установки подтвердите правило монтирования init-контейнера на допущенном Pod. [План запуска процесса](#план-запуска-процесса)
 
@@ -104,13 +104,11 @@ spec:
         vault.hashicorp.com/agent-service-account-token-volume-name: "vault-auth"
         vault.hashicorp.com/agent-run-as-same-user: "true"
         vault.hashicorp.com/secret-volume-path: "/vault/secrets"
-        vault.hashicorp.com/agent-inject-secret-db-url: "iori/data/acc0123456789abcdefg/prj0123456789abcdefg/ien-123456789abcdefgh/database/db-example/5"
-        vault.hashicorp.com/agent-inject-file-db-url: "db-url.json"
-        vault.hashicorp.com/agent-inject-perms-db-url: "0400"
-        vault.hashicorp.com/agent-inject-template-db-url: |
-          {{- with secret "iori/data/acc0123456789abcdefg/prj0123456789abcdefg/ien-123456789abcdefgh/database/db-example/5" -}}
-          {{ index .Data.data "url" | toJSON }}
-          {{- end -}}
+        vault.hashicorp.com/agent-inject-secret-bind-00: "db/data/shop/catalog/staging?version=17"
+        vault.hashicorp.com/agent-inject-file-bind-00: "db-url.json"
+        vault.hashicorp.com/agent-inject-perms-bind-00: "0400"
+        vault.hashicorp.com/agent-inject-template-bind-00: >-
+          {{- with secret "db/data/shop/catalog/staging?version=17" -}}{"kvVersion":{{ .Data.metadata.version | toJSON }},"value":{{ index .Data.data "url" | toJSON }}}{{- end -}}
     spec:
       serviceAccountName: iap-0123456789abcdefg
       automountServiceAccountToken: false
@@ -153,7 +151,7 @@ spec:
               mountPath: /opt/iori-launch-bin
               readOnly: true
           command: ["/opt/iori-launch-bin/iori-launch"]
-          args: ["--value-file", "DATABASE_URL=/vault/secrets/db-url.json", "--", "/app/catalog", "--serve"]
+          args: ["--value-file", "DATABASE_URL=17:/vault/secrets/db-url.json", "--", "/app/catalog", "--serve"]
 ~~~
 
 Injector монтирует отдельный проектируемый токен в свой init-контейнер. Контейнер приложения получает только выбранные файлы в memory volume и работает под заданным UID. Используется статическое заполнение перед запуском. Площадка подтверждает, что Pod по этому шаблону получает ровно нужную мутацию, а отсутствие Injector или ошибки шаблона закрывают запуск приложения. Vault token и проекция JWT аутентификации закрыты для приложения. Значения не записываются в объекты Kubernetes Secret, env действующего Pod API или постоянные диски. Для готовности контроллер сопоставляет реально применившийся Pod с точными SA, профилем, ревизией, набором привязок и успешным запуском. Он использует метаданные и доказательства без чтения файлов со значениями. Workload, которому передано значение, может читать его в своём процессе. Допуск к выпуску образов и команд для таких окружений следует тому же доверенному контуру. [Vault шаблоны Injector](https://developer.hashicorp.com/vault/docs/deploy/kubernetes/injector) · [Токены Kubernetes ServiceAccount](https://kubernetes.io/docs/concepts/security/service-accounts/)

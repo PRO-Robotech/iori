@@ -39,6 +39,11 @@ func LaunchPlanDigest(image registry.LaunchImage, carrierImage string, render []
 			return "", registry.ErrInvalidLaunch
 		}
 	}
+	for _, entry := range render {
+		if entry.VaultKVVersion <= 0 {
+			return "", registry.ErrInvalidLaunch
+		}
+	}
 	entries := append([]effectreadback.WorkloadRenderBinding{}, render...)
 	slices.SortFunc(entries, compareRenderSlot)
 	raw, err := json.Marshal(struct {
@@ -73,8 +78,8 @@ func renderBindings(declaration []*ioriv1.EnvBinding, plan *effectreadback.Workl
 	files := make(map[string]bool, len(plan.Render))
 	for _, entry := range plan.Render {
 		if files[entry.FileName] || !identifier.MatchString(entry.FileName) || !validVaultPath(entry.VaultDataPath, 2048) ||
-			!strings.Contains(entry.VaultDataPath, "/data/") {
-			return nil, denied("approved Vault path or binding file is outside the supported render profile")
+			!strings.Contains(entry.VaultDataPath, "/data/") || entry.VaultKVVersion <= 0 {
+			return nil, denied("approved Vault path, KV version or binding file is outside the supported render profile")
 		}
 		files[entry.FileName] = true
 		physical[entry.Slot] = entry
@@ -86,6 +91,9 @@ func renderBindings(declaration []*ioriv1.EnvBinding, plan *effectreadback.Workl
 		if !approvedSlot || !renderSlot || binding.Kind != declared.GetKind() || binding.ID != declared.GetRef().GetId() ||
 			binding.Version != declared.GetRef().GetVersion() || entry.EnvName != slot || entry.Key != declared.GetKey() {
 			return nil, denied("approved kind, version, key or environment slot differs from the declaration")
+		}
+		if binding.Kind != "database" && entry.VaultKVVersion != 1 {
+			return nil, denied("approved Iori-managed Vault path must use KV version 1")
 		}
 	}
 	entries := slices.Clone(plan.Render)

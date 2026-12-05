@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -23,8 +24,9 @@ const (
 var bindingName = regexp.MustCompile(`^[A-Z_][A-Z0-9_]{0,63}$`)
 
 type binding struct {
-	name string
-	file string // Relative to the protected Vault volume.
+	name      string
+	file      string // Relative to the protected Vault volume.
+	kvVersion int64
 }
 
 func main() {
@@ -65,16 +67,19 @@ func parseArgs(args []string) ([]binding, []string, error) {
 		if args[0] != "--value-file" || len(args) < 2 || len(bindings) == maxBindings {
 			break
 		}
-		name, absolute, _ := strings.Cut(args[1], "=")
+		name, source, _ := strings.Cut(args[1], "=")
+		version, absolute, versioned := strings.Cut(source, ":")
+		kvVersion, err := strconv.ParseInt(version, 10, 64)
 		file, inVolume := strings.CutPrefix(absolute, vaultVolume+"/")
-		if !bindingName.MatchString(name) || !inVolume || file == "." || !fs.ValidPath(file) || strings.ContainsRune(file, 0) {
+		if !bindingName.MatchString(name) || !versioned || err != nil || kvVersion <= 0 || strconv.FormatInt(kvVersion, 10) != version ||
+			!inVolume || file == "." || !fs.ValidPath(file) || strings.ContainsRune(file, 0) {
 			return nil, nil, errors.New("invalid value-file binding")
 		}
 		if _, duplicate := seen[name]; duplicate {
 			return nil, nil, errors.New("duplicate value-file binding")
 		}
 		seen[name] = struct{}{}
-		bindings = append(bindings, binding{name: name, file: file})
+		bindings = append(bindings, binding{name: name, file: file, kvVersion: kvVersion})
 		args = args[2:]
 	}
 	return nil, nil, errors.New("invalid launch arguments")

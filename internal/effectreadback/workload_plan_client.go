@@ -63,8 +63,10 @@ type WorkloadRenderBinding struct {
 	Slot          string `json:"slot"`
 	EnvName       string `json:"envName"`
 	VaultDataPath string `json:"vaultDataPath"`
-	Key           string `json:"key"`
-	FileName      string `json:"fileName"`
+	// Encode the version as a string so the canonical launch digest preserves all int64 values.
+	VaultKVVersion decimal `json:"vaultKvVersion,omitempty"`
+	Key            string  `json:"key"`
+	FileName       string  `json:"fileName"`
 }
 
 type workloadPlanSelector struct {
@@ -179,8 +181,8 @@ func decodeWorkloadPlan(value *wireValue, query WorkloadPlanQuery, target store.
 		return nil, errMalformedEvidence
 	}
 	data, bindings, err := decodeWorkloadPlanData(value.Data, query.ProfileID)
-	if err != nil {
-		return nil, err
+	if err != nil || !pinnedWorkloadRender(data.Render) {
+		return nil, errMalformedEvidence
 	}
 	return &WorkloadPlan{
 		Scope: query.Scope, Target: target, ComponentID: query.ComponentID, ProfileID: data.ProfileID,
@@ -220,6 +222,7 @@ func matchingWorkloadRender(bindings []statusevidence.Binding, render []Workload
 		_, fileExists := files[entry.FileName]
 		if !slotExists || entry.Slot != entry.EnvName || fileExists || !referencePattern.MatchString(entry.FileName) ||
 			!referencePattern.MatchString(entry.Key) || (kind != "database" && !vaultinput.ValidKey(entry.Key)) ||
+			entry.VaultKVVersion < 0 || (kind != "database" && entry.VaultKVVersion > 1) ||
 			!literalVaultPath(entry.VaultDataPath, 2048) || !strings.Contains(entry.VaultDataPath, "/data/") {
 			return false
 		}
@@ -227,6 +230,10 @@ func matchingWorkloadRender(bindings []statusevidence.Binding, render []Workload
 		files[entry.FileName] = struct{}{}
 	}
 	return len(slots) == 0
+}
+
+func pinnedWorkloadRender(render []WorkloadRenderBinding) bool {
+	return !slices.ContainsFunc(render, func(entry WorkloadRenderBinding) bool { return entry.VaultKVVersion == 0 })
 }
 
 func literalVaultPath(value string, limit int) bool {

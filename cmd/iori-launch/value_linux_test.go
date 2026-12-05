@@ -48,14 +48,47 @@ func TestValueMountAcceptsSeparateTmpfsAndRejectsCrossingMount(t *testing.T) {
 		t.Fatal("accepted a directory on the same tmpfs mount")
 	}
 
-	writeFixture(t, directory, "value.json", []byte(`"\uD83D\uDE80\n"`))
+	writeFixture(t, directory, "value.json", []byte(`{"kvVersion":1,"value":"\uD83D\uDE80\n"}`))
 	relative := filepath.Join(filepath.Base(directory), "value.json")
-	got, err := readValue(int(root.Fd()), binding{name: "BOUND", file: relative})
+	got, err := readValue(int(root.Fd()), binding{name: "BOUND", file: relative, kvVersion: 1})
 	if err != nil || got != "🚀\n" {
 		t.Fatalf("read within the tmpfs mount = %q, %v", got, err)
 	}
-	if _, err := readValue(int(parent.Fd()), binding{name: "BOUND", file: filepath.Join("shm", relative)}); err != errReadValue {
+	if _, err := readValue(int(parent.Fd()), binding{name: "BOUND", file: filepath.Join("shm", relative), kvVersion: 1}); err != errReadValue {
 		t.Fatalf("cross-mount read = %v, want %v", err, errReadValue)
+	}
+}
+
+func TestDecodeValueRejectsAmbiguousVersionedJSON(t *testing.T) {
+	for _, input := range []string{
+		`"legacy value"`,
+		`{"value":"missing version"}`,
+		`{"kvVersion":1}`,
+		`{"kvVersion":1,"kvVersion":1}`,
+		`{"kvVersion":1,"value":"first","value":"second"}`,
+		`{"kvVersion":1,"kv\u0056ersion":1,"value":"duplicate escaped name"}`,
+		`{"kvVersion":1,"value":"secret","other":1}`,
+		`{"KVVersion":1,"value":"secret"}`,
+		`{"kvVersion":1,"Value":"secret"}`,
+		`{"kvVersion":null,"value":"secret"}`,
+		`{"kvVersion":0,"value":"secret"}`,
+		`{"kvVersion":-1,"value":"secret"}`,
+		`{"kvVersion":01,"value":"secret"}`,
+		`{"kvVersion":+1,"value":"secret"}`,
+		`{"kvVersion":1.0,"value":"secret"}`,
+		`{"kvVersion":1e0,"value":"secret"}`,
+		`{"kvVersion":"1","value":"secret"}`,
+		`{"kvVersion":9223372036854775808,"value":"secret"}`,
+		`{"kvVersion":1,"value":null}`,
+		`{"kvVersion":1,"value":true}`,
+		`{"kvVersion":1,"value":42}`,
+		`{"kvVersion":1,"value":"secret",}`,
+		`{"kvVersion":1,"value":"secret"} {"kvVersion":1,"value":"extra"}`,
+	} {
+		value, err := decodeValue([]byte(input), binding{name: "BOUND", kvVersion: 1})
+		if value != "" || err != errValueFormat {
+			t.Errorf("decodeValue(%s) = %q, %v; want generic format error", input, value, err)
+		}
 	}
 }
 

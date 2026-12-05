@@ -121,11 +121,11 @@ func (c container) installer(image, seccomp string) bool {
 		c.oneShot() && c.SecurityContext.lockedDown(seccomp)
 }
 
-func (c container) agent(image, seccomp string) bool {
+func (c container) agent(image, seccomp string, templates, annotations map[string]string) bool {
 	return c.Image == image && c.oneShot() && c.WorkingDir == "" &&
 		slices.Equal(c.Command, []string{"/bin/sh", "-ec"}) &&
 		slices.Equal(c.Args, []string{agentCommandArg}) && c.SecurityContext.lockedDown(seccomp) &&
-		len(c.EnvironmentFrom) == 0 && stockAgentEnv(c.Environment)
+		len(c.EnvironmentFrom) == 0 && stockAgentEnv(c.Environment, templates, annotations)
 }
 
 func (c container) oneShot() bool {
@@ -134,25 +134,8 @@ func (c container) oneShot() bool {
 }
 
 func (c container) app() bool {
-	if c.Name != appName || !pinnedImage(c.Image) || !c.SecurityContext.isolated() ||
-		!slices.Equal(c.Command, []string{launcherPath + "/iori-launch"}) ||
-		hasSecretEnv(c) {
-		return false
-	}
-	for i := 0; i+1 < len(c.Args); i += 2 {
-		switch c.Args[i] {
-		case "--":
-			return c.Args[i+1] != ""
-		case "--value-file":
-			if _, file, found := strings.Cut(c.Args[i+1], "="); !found ||
-				!strings.HasPrefix(file, secretsPath+"/") {
-				return false
-			}
-		default:
-			return false
-		}
-	}
-	return false
+	return c.Name == appName && pinnedImage(c.Image) && c.SecurityContext.isolated() &&
+		slices.Equal(c.Command, []string{launcherPath + "/iori-launch"}) && !hasSecretEnv(c)
 }
 
 func (p pod) check(carrierImage, vaultAgentImage string, mutate bool) ([]patchOperation, error) {
@@ -169,6 +152,10 @@ func (p pod) check(carrierImage, vaultAgentImage string, mutate bool) ([]patchOp
 		!spec.InitContainers[carrierIndex].installer(carrierImage, spec.SecurityContext.Seccomp.Type) {
 		return nil, errors.New("application or launcher carrier does not match the managed profile")
 	}
+	templates, valid := bindingTemplates(spec.Containers[0].Args, p.Metadata.Annotations)
+	if !valid {
+		return nil, errors.New("Vault binding arguments and render templates do not match the managed profile")
+	}
 
 	injection, present := p.Metadata.Annotations[agentStatus]
 	agentImageOverride, imageOverridden := p.Metadata.Annotations[vaultPrefix+"agent-image"]
@@ -178,7 +165,7 @@ func (p pod) check(carrierImage, vaultAgentImage string, mutate bool) ([]patchOp
 	}
 	if present {
 		if len(spec.InitContainers) != 2 || agentIndex < 0 ||
-			!spec.InitContainers[agentIndex].agent(vaultAgentImage, spec.SecurityContext.Seccomp.Type) {
+			!spec.InitContainers[agentIndex].agent(vaultAgentImage, spec.SecurityContext.Seccomp.Type, templates, p.Metadata.Annotations) {
 			return nil, errors.New("expected the stock Vault Agent init container")
 		}
 	} else if !mutate || len(spec.InitContainers) != 1 {
@@ -228,6 +215,7 @@ func safeAnnotations(annotations map[string]string) bool {
 		"agent-share-process-namespace": "false",
 		"agent-cache-enable":            "false",
 		"auth-type":                     "kubernetes",
+		"tls-skip-verify":               "false",
 		"secret-volume-path":            secretsPath,
 	} {
 		if value, set := annotations[vaultPrefix+key]; set && value != expected {
@@ -236,7 +224,7 @@ func safeAnnotations(annotations map[string]string) bool {
 	}
 	for _, key := range []string{
 		"agent-configmap", "agent-copy-volume-mounts", "agent-extra-secret",
-		"agent-init-json-patch", "agent-json-patch", "agent-inject-command",
+		"agent-init-json-patch", "agent-json-patch", "agent-inject-command", "namespace", "proxy-address",
 	} {
 		if annotations[vaultPrefix+key] != "" {
 			return false
@@ -276,9 +264,8 @@ func hasSecretEnv(c container) bool {
 }
 
 // Vault Injector v1.7.6 with inline config emits these downward API fields
-// and literal variables. The profile authority owns the Vault configuration
-// and template contents. This boundary checks their placement and sources.
-func stockAgentEnv(envs []envVar) bool {
+// and literal variables. The profile authority owns Vault access and bindings.
+func stockAgentEnv(envs []envVar, templates, annotations map[string]string) bool {
 	downward := map[string]string{
 		"NAMESPACE": "metadata.namespace",
 		"HOST_IP":   "status.hostIP",
@@ -298,8 +285,12 @@ func stockAgentEnv(envs []envVar) bool {
 			continue
 		}
 		switch env.Name {
-		case "VAULT_CONFIG", "GOMAXPROCS", "VAULT_CLIENT_TIMEOUT", "VAULT_MAX_RETRIES",
-			"VAULT_LOG_LEVEL", "VAULT_LOG_FORMAT", "HTTPS_PROXY", "VAULT_CACERT_BYTES":
+		case "VAULT_CONFIG":
+			if env.Value == nil || len(env.ValueFrom) != 0 || !stockAgentTemplates(*env.Value, templates, annotations) {
+				return false
+			}
+		case "GOMAXPROCS", "VAULT_CLIENT_TIMEOUT", "VAULT_MAX_RETRIES",
+			"VAULT_LOG_LEVEL", "VAULT_LOG_FORMAT":
 			if env.Value == nil || *env.Value == "" || len(env.ValueFrom) != 0 {
 				return false
 			}

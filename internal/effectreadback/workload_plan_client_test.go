@@ -33,6 +33,7 @@ func TestWorkloadPlanReadPinsScopeAndOwner(t *testing.T) {
 		plan.ProfileID != query.ProfileID || plan.ServiceAccountUID != "sa-uid" || plan.VaultAudience != "urn:iori:staging" ||
 		plan.ProfileDigest != testPlanDigest || len(plan.Bindings) != 2 || len(plan.Render) != 2 ||
 		plan.Render[0].VaultDataPath != "iori/data/account/project/environment/secret/item/2" ||
+		plan.Render[0].VaultKVVersion != 1 || plan.Render[1].VaultKVVersion != 17 ||
 		!plan.MeasuredAt.Before(plan.ReadAt) {
 		t.Fatalf("unexpected owner profile or read outcome: %v", err)
 	}
@@ -77,6 +78,9 @@ func TestWorkloadPlanReadRejectsIncompleteOrForeignEvidence(t *testing.T) {
 		{"different environment slot", func(_ *wireResponse, data *workloadPlanData) { data.Render[0].EnvName = "OTHER" }, errMalformedEvidence},
 		{"path traversal", func(_ *wireResponse, data *workloadPlanData) { data.Render[0].VaultDataPath = "iori/data/../item" }, errMalformedEvidence},
 		{"auth endpoint as data path", func(_ *wireResponse, data *workloadPlanData) { data.Render[0].VaultDataPath = "auth/staging/login" }, errMalformedEvidence},
+		{"unpinned managed version", func(_ *wireResponse, data *workloadPlanData) { data.Render[0].VaultKVVersion = 0 }, errMalformedEvidence},
+		{"noninitial managed version", func(_ *wireResponse, data *workloadPlanData) { data.Render[0].VaultKVVersion = 2 }, errMalformedEvidence},
+		{"unpinned database version", func(_ *wireResponse, data *workloadPlanData) { data.Render[1].VaultKVVersion = 0 }, errMalformedEvidence},
 		{"file traversal", func(_ *wireResponse, data *workloadPlanData) { data.Render[0].FileName = "../other" }, errMalformedEvidence},
 		{"reserved marker", func(_ *wireResponse, data *workloadPlanData) { data.Render[0].Key = "_iori_operation_1" }, errMalformedEvidence},
 		{"read before measurement", func(reply *wireResponse, _ *workloadPlanData) {
@@ -188,8 +192,8 @@ func workloadPlanTestConfig(t *testing.T, query WorkloadPlanQuery, target store.
 				{Kind: "database", ID: "provider", Version: "v1", Slot: "DATABASE_URL"},
 			},
 			Render: []WorkloadRenderBinding{
-				{Slot: "TOKEN", EnvName: "TOKEN", VaultDataPath: "iori/data/account/project/environment/secret/item/2", Key: "token", FileName: "token.json"},
-				{Slot: "DATABASE_URL", EnvName: "DATABASE_URL", VaultDataPath: "db/data/database/v1", Key: "url", FileName: "db.json"},
+				{Slot: "TOKEN", EnvName: "TOKEN", VaultDataPath: "iori/data/account/project/environment/secret/item/2", VaultKVVersion: 1, Key: "token", FileName: "token.json"},
+				{Slot: "DATABASE_URL", EnvName: "DATABASE_URL", VaultDataPath: "db/data/database/v1", VaultKVVersion: 17, Key: "url", FileName: "db.json"},
 			},
 		}
 		if edit != nil {

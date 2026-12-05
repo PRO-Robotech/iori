@@ -64,8 +64,10 @@ func TestRenderApprovedSlot(t *testing.T) {
 		vaultPrefix + "service": cfg.VaultAddress, vaultPrefix + "agent-image": cfg.VaultAgentImage,
 		vaultPrefix + "ca-cert": "/vault/tls/vault-ca.pem", vaultPrefix + "tls-skip-verify": "false",
 		vaultPrefix + "agent-inject-perms-bind-00": "0400", vaultPrefix + "agent-inject-file-bind-00": "database.json",
-		vaultPrefix + "agent-inject-secret-bind-00":   "iori/data/database/db-example/5",
-		vaultPrefix + "agent-inject-template-bind-00": `{{- with secret "iori/data/database/db-example/5" -}}{{ index .Data.data "url" | toJSON }}{{- end -}}`,
+		vaultPrefix + "agent-inject-secret-bind-00": "iori/data/database/db-example/5?version=7",
+		vaultPrefix + "agent-inject-template-bind-00": `{{- with secret "iori/data/database/db-example/5?version=7" -}}` +
+			`{"kvVersion":{{ .Data.metadata.version | toJSON }},"value":{{ index .Data.data "url" | toJSON }}}{{- end -}}`,
+		vaultPrefix + "agent-inject-secret-bind-01": "iori/data/config/mode/2?version=1",
 	} {
 		if annotations[name] != value {
 			t.Errorf("annotation %s is %q, wanted %q", name, annotations[name], value)
@@ -80,8 +82,8 @@ func TestRenderApprovedSlot(t *testing.T) {
 	}
 	if app["image"] != "registry.test/services/web@"+testDigest("a") || app["env"] != nil || app["envFrom"] != nil ||
 		!reflect.DeepEqual(app["command"], []any{"/opt/iori-launch-bin/iori-launch"}) ||
-		!reflect.DeepEqual(app["args"], []any{"--value-file", "DATABASE_URL=/vault/secrets/database.json", "--value-file",
-			"MODE=/vault/secrets/mode.json", "--", "/app", "literal $$(MODE)", "$$$$", ""}) {
+		!reflect.DeepEqual(app["args"], []any{"--value-file", "DATABASE_URL=7:/vault/secrets/database.json", "--value-file",
+			"MODE=1:/vault/secrets/mode.json", "--", "/app", "literal $$(MODE)", "$$$$", ""}) {
 		t.Errorf("render changed application image or launch semantics: %v", app)
 	}
 	probe := app["readinessProbe"].(map[string]any)
@@ -126,6 +128,15 @@ func TestRenderRejectsUnapprovedScopeAndInputs(t *testing.T) {
 		{"binding version", func(_ *Config, _ *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) {
 			plan.Bindings[0].Version = "6"
 		}, "differs from the declaration"},
+		{"missing physical version", func(_ *Config, _ *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) {
+			plan.Render[0].VaultKVVersion = 0
+		}, "outside the supported render profile"},
+		{"different approved database KV version", func(_ *Config, _ *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) {
+			plan.Render[0].VaultKVVersion++
+		}, "approved digest"},
+		{"managed path has more than one KV version", func(_ *Config, _ *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) {
+			plan.Render[1].VaultKVVersion = 2
+		}, "must use KV version 1"},
 		{"binding key", func(_ *Config, _ *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) {
 			plan.Render[0].Key = "wrong-key"
 		}, "differs from the declaration"},
@@ -158,6 +169,21 @@ func TestRenderRejectsUnapprovedScopeAndInputs(t *testing.T) {
 				t.Fatalf("render returned template size %d and error %v, wanted %q", len(change.Template), err, tc.want)
 			}
 		})
+	}
+}
+
+func TestLaunchPlanDigestDistinguishesAdjacentLargeVaultVersions(t *testing.T) {
+	cfg, _, plan := renderFixture(t)
+	image := cfg.ImageSource.(testImageSource).image
+	plan.Render[0].VaultKVVersion = 1 << 53
+	first, err := LaunchPlanDigest(image, cfg.CarrierImage, plan.Render, []string{"/app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.Render[0].VaultKVVersion++
+	second, err := LaunchPlanDigest(image, cfg.CarrierImage, plan.Render, []string{"/app"})
+	if err != nil || first == second {
+		t.Fatalf("adjacent Vault versions share a launch digest: %q %q, %v", first, second, err)
 	}
 }
 
@@ -341,8 +367,8 @@ func renderFixture(t *testing.T) (Config, *ioriv1.ControllerTarget, *effectreadb
 			{Kind: "config", ID: "icf-0123456789abcdefg", Version: "2", Slot: "MODE"},
 		},
 		Render: []effectreadback.WorkloadRenderBinding{
-			{Slot: "DATABASE_URL", EnvName: "DATABASE_URL", Key: "url", FileName: "database.json", VaultDataPath: "iori/data/database/db-example/5"},
-			{Slot: "MODE", EnvName: "MODE", Key: "mode", FileName: "mode.json", VaultDataPath: "iori/data/config/mode/2"},
+			{Slot: "DATABASE_URL", EnvName: "DATABASE_URL", Key: "url", FileName: "database.json", VaultDataPath: "iori/data/database/db-example/5", VaultKVVersion: 7},
+			{Slot: "MODE", EnvName: "MODE", Key: "mode", FileName: "mode.json", VaultDataPath: "iori/data/config/mode/2", VaultKVVersion: 1},
 		},
 	}
 	var err error

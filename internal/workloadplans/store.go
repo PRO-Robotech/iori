@@ -196,7 +196,7 @@ func findPlan(ctx context.Context, tx pgx.Tx, selection effectreadback.WorkloadP
 	if err != nil || !validApprovalTime(record.ApprovedAt) || !validApprovalTime(record.ReadAt) || record.ReadAt.Before(record.ApprovedAt) {
 		return nil, errPlanStore
 	}
-	canonical, err := effectreadback.CanonicalApprovedWorkloadPlan(record)
+	canonical, err := effectreadback.CanonicalStoredWorkloadPlan(record)
 	if err != nil || !bytes.Equal(canonical, record.Data) {
 		return nil, errPlanStore
 	}

@@ -86,7 +86,10 @@ func TestWorkloadPlanPathsBindVaultLocationsToExactLogicalVersion(t *testing.T) 
 			ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001"}},
 		Bindings: []statusevidence.Binding{{Kind: "config", ID: "icf-00000000000000001", Version: "2", Slot: "SETTINGS"},
 			{Kind: "database", ID: "provider", Version: "v1", Slot: "DATABASE_URL"}},
-		Render: []effectreadback.WorkloadRenderBinding{{Slot: "DATABASE_URL", VaultDataPath: database}, {Slot: "SETTINGS", VaultDataPath: canonical}},
+		Render: []effectreadback.WorkloadRenderBinding{
+			{Slot: "DATABASE_URL", VaultDataPath: database, VaultKVVersion: 17},
+			{Slot: "SETTINGS", VaultDataPath: canonical, VaultKVVersion: 1},
+		},
 	}
 	if paths, ok := workloadPlanPaths(plan, "iori"); !ok || !slices.Equal(paths, []string{database, canonical}) {
 		t.Fatalf("exact native paths: %v %v", paths, ok)
@@ -102,6 +105,18 @@ func TestWorkloadPlanPathsBindVaultLocationsToExactLogicalVersion(t *testing.T) 
 		if paths, ok := workloadPlanPaths(plan, "iori"); ok || paths != nil {
 			t.Fatalf("foreign KV path accepted: %s", path)
 		}
+	}
+	plan.Render[1].VaultDataPath = canonical
+	for i, binding := range plan.Render {
+		plan.Render[i].VaultKVVersion = 0
+		if _, ok := workloadPlanPaths(plan, "iori"); ok {
+			t.Fatalf("accepted an unpinned KV version for %s", binding.Slot)
+		}
+		plan.Render[i] = binding
+	}
+	plan.Render[1].VaultKVVersion = 2
+	if _, ok := workloadPlanPaths(plan, "iori"); ok {
+		t.Fatal("accepted a later physical version of an immutable Iori value")
 	}
 }
 

@@ -51,13 +51,23 @@ func validateWorkloadPlanScope(query WorkloadProfileQuery) error {
 // The binding and render arrays are sets keyed by slot. The store's timestamp
 // is separate from the caller's immutable publication intent.
 func CanonicalApprovedWorkloadPlan(record ApprovedWorkloadPlan) ([]byte, error) {
+	return canonicalWorkloadPlan(record, true)
+}
+
+// CanonicalStoredWorkloadPlan preserves the canonical bytes of older approvals.
+// A plan without pinned versions cannot authorize a new launch or current readiness.
+func CanonicalStoredWorkloadPlan(record ApprovedWorkloadPlan) ([]byte, error) {
+	return canonicalWorkloadPlan(record, false)
+}
+
+func canonicalWorkloadPlan(record ApprovedWorkloadPlan, requirePinnedRender bool) ([]byte, error) {
 	if err := ValidateWorkloadPlanSelection(record.Selection); err != nil || record.Selection.ProfileID == "" ||
 		len(record.Data) == 0 || len(record.Data) > maxOwnerBodyBytes {
 		return nil, errMalformedEvidence
 	}
 	data, _, err := decodeWorkloadPlanData(record.Data, record.Selection.ProfileID)
-	if err != nil {
-		return nil, err
+	if err != nil || requirePinnedRender && !pinnedWorkloadRender(data.Render) {
+		return nil, errMalformedEvidence
 	}
 	slices.SortFunc(data.Bindings, func(left, right bindingData) int { return cmp.Compare(left.Slot, right.Slot) })
 	slices.SortFunc(data.Render, func(left, right WorkloadRenderBinding) int { return cmp.Compare(left.Slot, right.Slot) })
