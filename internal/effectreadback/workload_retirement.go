@@ -24,7 +24,7 @@ type retiredWorkloadSelector struct {
 func (selector retiredWorkloadSelector) valid(revision int64) bool {
 	return componentIDPattern.MatchString(selector.ComponentID) &&
 		(selector.ComponentKind == "web" || selector.ComponentKind == "worker") &&
-		selector.RemovedAtRevision > 0 && int64(selector.RemovedAtRevision) <= revision &&
+		selector.RemovedAtRevision > 1 && int64(selector.RemovedAtRevision) <= revision &&
 		wireIDPattern.MatchString(selector.SnapshotID)
 }
 
@@ -99,7 +99,7 @@ func decodeRetiredWorkload(raw json.RawMessage, item statusevidence.ReadItem, ou
 		return err
 	}
 	if data.ComponentID != item.ComponentID || data.ComponentKind != item.ComponentKind ||
-		data.RemovedAtRevision <= 0 || int64(data.RemovedAtRevision) != item.RemovedAtRevision {
+		data.RemovedAtRevision <= 1 || int64(data.RemovedAtRevision) != item.RemovedAtRevision {
 		return errMalformedEvidence
 	}
 	fence, err := data.InstalledFence.evidence()

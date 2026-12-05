@@ -60,6 +60,7 @@ type testAuthorities struct {
 	unconfirmed         atomic.Bool
 	insufficientACR     atomic.Bool
 	unavailableManifest atomic.Bool
+	retirementFixture   atomic.Bool
 	unavailableWAL      atomic.Bool
 	manifestCalls       atomic.Int32
 	permissionCalls     atomic.Int32
@@ -134,10 +135,13 @@ func (m testManifest) CheckWithEvidence(ctx context.Context, target store.Enviro
 	if a.unavailableManifest.Load() {
 		return "", time.Time{}, errors.New("test registry unavailable")
 	}
+	components := spec.GetComponents()
+	image := "registry.example.com/shop/catalog@sha256:" + strings.Repeat("a", 64)
+	supportedComponents := len(components) == 1 || (a.retirementFixture.Load() && len(components) == 2 &&
+		components[1].GetComponentId() == "obsolete" && components[1].GetImage() == image)
 	if (target.Address.EnvironmentID != fixtureEnvironment && target.Address.EnvironmentID != secondEnvironment) ||
 		len(target.Platforms) != 1 || target.Platforms[0] != "linux/amd64" ||
-		len(spec.GetComponents()) != 1 || spec.GetComponents()[0].GetComponentId() != "catalog" ||
-		spec.GetComponents()[0].GetImage() != "registry.example.com/shop/catalog@sha256:"+strings.Repeat("a", 64) {
+		!supportedComponents || components[0].GetComponentId() != "catalog" || components[0].GetImage() != image {
 		return "", time.Time{}, errors.New("image check was not bound to the expected target and OCI digest")
 	}
 	if gate := a.manifestGate.Load(); gate != nil {

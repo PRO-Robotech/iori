@@ -806,6 +806,8 @@ func TestW5StatusLifecycle(t *testing.T) {
 	})
 
 	t.Run("workload_retirement_readback_commits_with_ready", func(t *testing.T) {
+		auth.retirementFixture.Store(true)
+		defer auth.retirementFixture.Store(false)
 		obsolete := strings.Replace(webSpec(8081), `"catalog"`, `"obsolete"`, 1)
 		withObsolete := strings.TrimSuffix(routeWebSpec(8080, fixtureRouteA, "v1"), `]}`) + "," +
 			strings.TrimPrefix(obsolete, `{"schemaVersion":"1","components":[`)
