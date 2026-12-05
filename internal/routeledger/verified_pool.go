@@ -74,7 +74,7 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 		return 0, err
 	}
 
-	check := func(tx pgx.Tx, key routeKey) (int64, error) {
+	check := func(ctx context.Context, tx pgx.Tx, key routeKey, checkTransition bool) (int64, error) {
 		state, err := lockRoute(ctx, tx, key)
 		if errors.Is(err, pgx.ErrNoRows) || (err == nil && (state.Fence != fence || !state.Open)) {
 			return 0, ErrStale
@@ -92,25 +92,34 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 			}
 			return receipt.replay(intent)
 		}
-		return 0, checkPoolTransition(action, change, state)
+		if checkTransition {
+			return 0, checkPoolTransition(action, change, state)
+		}
+		return 0, nil
+	}
+	recoverReceipt := func(cause error) (int64, error) {
+		if ctx.Err() != nil {
+			return 0, cause
+		}
+		// An identical request may have won while this one was outside the
+		// lock or waiting for commit. Only read its receipt here.
+		version, err := transact(ctx, o.ledger, scope, func(tx pgx.Tx, key routeKey) (int64, error) {
+			return check(ctx, tx, key, false)
+		})
+		if err != nil || version != 0 {
+			return version, err
+		}
+		return 0, cause
 	}
 	version, err := transact(ctx, o.ledger, scope, func(tx pgx.Tx, key routeKey) (int64, error) {
-		version, err := check(tx, key)
+		version, err := check(ctx, tx, key, true)
 		if err != nil || version != 0 {
 			return version, err
 		}
 		if o.config.PoolAuthority == nil || o.ledger.declarations == nil {
 			return 0, ErrUnavailable
 		}
-		const fresh = `SELECT pg_catalog.clock_timestamp() <@ pg_catalog.tstzrange($1, $2, '[)')`
-		var current bool
-		if err := tx.QueryRow(ctx, fresh, selection.ObservedAt, selection.ObservedAt.Add(PoolObservationLifetime)).Scan(&current); err != nil {
-			return 0, err
-		}
-		if !current {
-			return 0, ErrStale
-		}
-		return 0, nil
+		return 0, checkPoolObservation(ctx, tx, selection.ObservedAt)
 	})
 	if err != nil || version != 0 {
 		return version, err
@@ -121,30 +130,45 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 	query := PoolQuery{Scope: scope, Fence: fence, Selection: PoolSelection{
 		InstanceIDs: slices.Clone(selection.InstanceIDs), ObservedAt: selection.ObservedAt,
 	}}
-	observation, cancel := context.WithTimeout(ctx, PoolObservationLifetime)
-	backends, err := o.config.PoolAuthority.AuthorizeRoutePool(observation, query)
-	observationErr := observation.Err()
-	cancel()
+	publication, cancel := context.WithDeadline(ctx, selection.ObservedAt.Add(PoolObservationLifetime))
+	defer cancel()
+	backends, err := o.config.PoolAuthority.AuthorizeRoutePool(publication, query)
 	if err != nil {
-		return 0, err
+		return recoverReceipt(err)
 	}
-	if observationErr != nil {
-		return 0, ErrUnavailable
+	if publication.Err() != nil {
+		return recoverReceipt(ErrUnavailable)
 	}
 	change.Pool, valid = verifiedBackends(backends, selection.InstanceIDs)
 	if !valid {
-		return 0, ErrUnavailable
+		return recoverReceipt(ErrUnavailable)
 	}
-	return transact(ctx, o.ledger, scope, func(tx pgx.Tx, key routeKey) (int64, error) {
-		version, err := check(tx, key)
+	version, err = transact(publication, o.ledger, scope, func(tx pgx.Tx, key routeKey) (int64, error) {
+		version, err := check(publication, tx, key, true)
 		if err != nil || version != 0 {
 			return version, err
 		}
-		if _, err := o.authorize(ctx, fence, false); err != nil {
+		if _, err := o.authorize(publication, fence, false); err != nil {
 			return 0, err
 		}
-		return o.ledger.writePoolChange(ctx, tx, key, scope, command.CommandID, intent, action, change, &selection.ObservedAt)
+		return o.ledger.writePoolChange(publication, tx, key, scope, command.CommandID, intent, action, change, &selection.ObservedAt)
 	})
+	if err == ErrUnavailable {
+		return recoverReceipt(err)
+	}
+	return version, err
+}
+
+func checkPoolObservation(ctx context.Context, tx pgx.Tx, observedAt time.Time) error {
+	const fresh = `SELECT pg_catalog.clock_timestamp() <@ pg_catalog.tstzrange($1, $2, '[)')`
+	var current bool
+	if err := tx.QueryRow(ctx, fresh, observedAt, observedAt.Add(PoolObservationLifetime)).Scan(&current); err != nil {
+		return err
+	}
+	if !current {
+		return ErrStale
+	}
+	return nil
 }
 
 func canonicalPoolSelection(selection PoolSelection) (PoolSelection, bool) {

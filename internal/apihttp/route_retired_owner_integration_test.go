@@ -572,15 +572,26 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		t.Fatalf("durable route owner snapshots = %d (%v), want four", snapshots, err)
 	}
 	save(fixtureRouteA, 8080, 4)
-	state = openRouteFence(getTarget(4))
+	current = getTarget(4)
+	if len(current.GetRouteRetirements()) != 0 {
+		t.Fatalf("returned route unexpectedly carries an open retirement: %v", current.GetRouteRetirements())
+	}
+	state = openRouteFence(current)
+	if state.RemovedAtRevision != 2 {
+		t.Fatalf("current gate did not expose the exact episode to a recovering controller: %+v", state)
+	}
 	restoredBackend := routeledger.Backend{ClusterID: backend.ClusterID, NamespaceUID: backend.NamespaceUID, PodUID: "pod-restored"}
 	restore := poolRequest("restore-pool", "authorized-restore", state, restoredBackend, poolObservation(getTarget(4), restoredBackend, true))
-	restore.RemovedAtRevision = 2
+	restore.RemovedAtRevision = state.RemovedAtRevision
 	if result := control.post(t, restore, http.StatusOK); result.EdgeVersion != state.EdgeVersion+1 {
 		t.Fatalf("restored pool edge version = %d, want %d", result.EdgeVersion, state.EdgeVersion+1)
 	}
 	if claim, err := ledger.Admit(ctx, scope, "restored-route"); err != nil || claim.Fence != state.Fence || claim.Backend != restoredBackend {
 		t.Fatalf("reintroduced route did not admit traffic: %+v, %v", claim, err)
+	}
+	active := control.post(t, retiredRouteControlRequest{Action: "read-open", Pair: restore.Pair}, http.StatusOK).requireGate(t, restore.Pair, true)
+	if active.RemovedAtRevision != 0 {
+		t.Fatalf("restored route still exposes a withdrawal episode: %+v", active)
 	}
 }
 
@@ -615,9 +626,10 @@ type retiredRouteControlResponse struct {
 	Version int    `json:"version"`
 	Action  string `json:"action"`
 	Gate    *struct {
-		Pair        retiredRouteControlPair `json:"pair"`
-		Open        bool                    `json:"open"`
-		EdgeVersion int64                   `json:"edgeVersion,string"`
+		Pair              retiredRouteControlPair `json:"pair"`
+		Open              bool                    `json:"open"`
+		EdgeVersion       int64                   `json:"edgeVersion,string"`
+		RemovedAtRevision int64                   `json:"removedAtRevision,string"`
 	} `json:"gate"`
 	Measurement *struct {
 		ClosedAt    string `json:"closedAt"`
@@ -634,7 +646,7 @@ func (r retiredRouteControlResponse) requireGate(t *testing.T, pair retiredRoute
 	}
 	return routeledger.FenceState{
 		Fence: routeledger.Fence{Generation: pair.Generation, Revision: pair.Revision, TargetsDigest: pair.TargetsDigest, ControllerID: controllerA},
-		Open:  open, EdgeVersion: r.Gate.EdgeVersion,
+		Open:  open, EdgeVersion: r.Gate.EdgeVersion, RemovedAtRevision: r.Gate.RemovedAtRevision,
 	}
 }
 

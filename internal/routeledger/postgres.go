@@ -279,6 +279,9 @@ func lockRoute(ctx context.Context, tx pgx.Tx, key routeKey) (routeState, error)
 		*state.withdrawnFenceRevision < *state.removedAtRevision || *state.withdrawnFenceRevision > state.Fence.Revision) {
 		return routeState{}, ErrUnavailable
 	}
+	if state.removedAtRevision != nil {
+		state.RemovedAtRevision = *state.removedAtRevision
+	}
 	return state, nil
 }
 
@@ -351,7 +354,7 @@ func (s *Store) closeFence(ctx context.Context, scope Scope, fence Fence, author
 			targets_digest = $4, controller_id = $5, opened = false, barrier_digest = NULL
 			WHERE scope_key = $1`
 		_, err = tx.Exec(ctx, advance, key.id, fence.Generation, fence.Revision, fence.TargetsDigest, fence.ControllerID)
-		return FenceState{Fence: fence, EdgeVersion: state.EdgeVersion}, err
+		return FenceState{Fence: fence, EdgeVersion: state.EdgeVersion, RemovedAtRevision: state.RemovedAtRevision}, err
 	})
 }
 

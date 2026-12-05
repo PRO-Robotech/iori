@@ -201,6 +201,13 @@ func (s *Store) writePoolChange(ctx context.Context, tx pgx.Tx, key routeKey, sc
 		return 0, err
 	}
 	const record = `INSERT INTO iori_route.commands (scope_key, command_id, intent_digest, edge_version) VALUES ($1, $2, $3, $4)`
-	_, err = tx.Exec(ctx, record, key.id, commandID, intent, version)
-	return version, err
+	if _, err := tx.Exec(ctx, record, key.id, commandID, intent, version); err != nil {
+		return 0, err
+	}
+	if observedAt != nil {
+		if err := checkPoolObservation(ctx, tx, *observedAt); err != nil {
+			return 0, err
+		}
+	}
+	return version, nil
 }

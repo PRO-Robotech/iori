@@ -226,7 +226,7 @@ func TestRouteLedgerPostgres(t *testing.T) {
 			_, err := second.OpenFence(ctx, scope, initial, permit)
 			attempt <- err
 		}()
-		awaitRouteLedgerOpeningLock(t, ctx, admin, blocker, permit.ExpiresAt)
+		awaitRouteLedgerLockWait(t, ctx, admin, blocker, permit.ExpiresAt)
 		if _, err := locked.Exec(ctx, `SELECT pg_catalog.pg_sleep_until($1)`, permit.ExpiresAt); err != nil {
 			t.Fatal(err)
 		}
@@ -524,7 +524,7 @@ func checkRouteLedgerReadUnavailable(t *testing.T, ledger *Store, scope Scope) {
 	}
 }
 
-func awaitRouteLedgerOpeningLock(t *testing.T, ctx context.Context, admin *pgxpool.Pool, blocker int32, expiry time.Time) {
+func awaitRouteLedgerLockWait(t *testing.T, ctx context.Context, admin *pgxpool.Pool, blocker int32, expiry time.Time) {
 	t.Helper()
 	const query = `SELECT EXISTS (SELECT FROM pg_catalog.pg_stat_activity AS activity
 		WHERE activity.wait_event_type = 'Lock' AND $1 = ANY(pg_catalog.pg_blocking_pids(activity.pid))),
@@ -537,7 +537,7 @@ func awaitRouteLedgerOpeningLock(t *testing.T, ctx context.Context, admin *pgxpo
 			t.Fatal(err)
 		}
 		if !fresh {
-			t.Fatal("opening permit expired before PostgreSQL reported the lock wait")
+			t.Fatal("deadline expired before PostgreSQL reported the lock wait")
 		}
 		if waiting {
 			return

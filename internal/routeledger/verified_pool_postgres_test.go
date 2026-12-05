@@ -177,15 +177,41 @@ func testVerifiedPoolOwner(t *testing.T, admin *pgxpool.Pool, config *pgxpool.Co
 	assertFailure(owner, fence, command("concurrent", published.EdgeVersion), ErrStale, 1)
 	currentVersion := published.EdgeVersion + 1
 	verify = func(context.Context, PoolQuery) ([]Backend, error) { return []Backend{a, b}, nil }
-	expiring := command("expires-during-declaration", currentVersion)
-	checkDeclaration = func(ctx context.Context, _ DeclarationIntent) error {
-		_, err := admin.Exec(ctx, `SELECT pg_catalog.pg_sleep_until($1)`, expiring.Selection.ObservedAt.Add(PoolObservationLifetime))
-		return err
+	// Receipt reads can still take ACCESS SHARE, but the final INSERT must
+	// wait after the pool UPDATE. Expiry here must roll back that UPDATE.
+	receiptLock, err := admin.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
-	assertFailure(owner, fence, expiring, ErrStale, 1)
-	checkDeclaration = nil
+	defer receiptLock.Rollback(ctx)
+	if _, err := receiptLock.Exec(ctx, `LOCK TABLE iori_route.commands IN SHARE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	var blocker int32
+	if err := receiptLock.QueryRow(ctx, `SELECT pg_catalog.pg_backend_pid()`).Scan(&blocker); err != nil {
+		t.Fatal(err)
+	}
+	expiring := command("expires-during-receipt", currentVersion)
+	expiring.Selection.ObservedAt = expiring.Selection.ObservedAt.Add(-3 * time.Second)
+	attempt := make(chan error, 1)
+	go func() {
+		_, err := owner.ChangeVerifiedPool(ctx, fence, expiring)
+		attempt <- err
+	}()
+	awaitRouteLedgerLockWait(t, ctx, admin, blocker, expiring.Selection.ObservedAt.Add(PoolObservationLifetime))
+	if err := <-attempt; !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("command waiting for its receipt past the deadline returned %v", err)
+	}
+	if err := receiptLock.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if snapshot := routeLedgerSnapshotForTest(t, traffic, scope); snapshot.EdgeVersion != currentVersion {
 		t.Fatalf("expired observation changed traffic: %+v", snapshot)
+	}
+	var recorded bool
+	if err := admin.QueryRow(ctx, `SELECT EXISTS (SELECT FROM ONLY iori_route.commands WHERE command_id = $1)`,
+		expiring.CommandID).Scan(&recorded); err != nil || recorded {
+		t.Fatalf("expired observation recorded its receipt: %t, %v", recorded, err)
 	}
 
 	verify = func(context.Context, PoolQuery) ([]Backend, error) { return nil, ErrUnavailable }
@@ -198,6 +224,24 @@ func testVerifiedPoolOwner(t *testing.T, admin *pgxpool.Pool, config *pgxpool.Co
 	before := observations
 	if got, err := owner.ChangeVerifiedPool(ctx, fence, replay); err != nil || got != published.EdgeVersion || observations != before {
 		t.Fatalf("reordered replay after expiry with unavailable readiness returned %d, %v, workload reads %d", got, err, observations-before)
+	}
+
+	racingReplay := command("same-command-won-during-readback", currentVersion)
+	firstRead := true
+	verify = func(ctx context.Context, _ PoolQuery) ([]Backend, error) {
+		if !firstRead {
+			return []Backend{a, b}, nil
+		}
+		firstRead = false
+		if got, err := owner.ChangeVerifiedPool(ctx, fence, racingReplay); err != nil || got != racingReplay.ExpectedEdgeVersion+1 {
+			t.Fatalf("winning identical command returned %d, %v", got, err)
+		}
+		return nil, ErrStale
+	}
+	before = observations
+	currentVersion++
+	if got, err := owner.ChangeVerifiedPool(ctx, fence, racingReplay); err != nil || got != currentVersion || observations != before+2 {
+		t.Fatalf("failed readback missed the concurrent receipt: %d, %v, reads %d", got, err, observations-before)
 	}
 
 	next := Fence{Generation: 2, Revision: 2, ControllerID: "controller-b", TargetsDigest: digest}

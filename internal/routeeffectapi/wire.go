@@ -294,18 +294,22 @@ type response struct {
 }
 
 type gateWire struct {
-	Pair        pairWire `json:"pair"`
-	Open        bool     `json:"open"`
-	EdgeVersion decimal  `json:"edgeVersion"`
+	Pair              pairWire `json:"pair"`
+	Open              bool     `json:"open"`
+	EdgeVersion       decimal  `json:"edgeVersion"`
+	RemovedAtRevision decimal  `json:"removedAtRevision,omitempty"`
 }
 
 func gateResult(expected routeledger.Fence, actual routeledger.FenceState, requireOpen bool) (*gateWire, error) {
-	if actual.Fence != expected || actual.EdgeVersion <= 0 || (requireOpen && !actual.Open) {
+	removedAt := actual.RemovedAtRevision
+	if actual.Fence != expected || actual.EdgeVersion <= 0 || (requireOpen && !actual.Open) ||
+		(removedAt != 0 && (removedAt < 2 || removedAt > expected.Revision)) {
 		return nil, routeledger.ErrUnavailable
 	}
 	fence := actual.Fence
 	return &gateWire{Pair: pairWire{Generation: decimal(fence.Generation), Revision: decimal(fence.Revision),
-		TargetsDigest: fence.TargetsDigest}, Open: actual.Open, EdgeVersion: decimal(actual.EdgeVersion)}, nil
+		TargetsDigest: fence.TargetsDigest}, Open: actual.Open, EdgeVersion: decimal(actual.EdgeVersion),
+		RemovedAtRevision: decimal(removedAt)}, nil
 }
 
 type measurementWire struct {

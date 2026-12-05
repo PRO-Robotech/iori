@@ -72,9 +72,10 @@ type OpeningPermit struct {
 }
 
 type FenceState struct {
-	Fence       Fence
-	Open        bool
-	EdgeVersion int64
+	Fence             Fence
+	Open              bool
+	EdgeVersion       int64
+	RemovedAtRevision int64
 }
 
 type Backend = statusevidence.Backend
