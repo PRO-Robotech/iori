@@ -20,6 +20,93 @@ func testPodBookmark(rv string) string {
 		`"metadata":{"resourceVersion":%q,"creationTimestamp":null},"spec":{"containers":null},"status":{}}}`+"\n", rv)
 }
 
+const terminalContinuityPod = `{"metadata":{"name":"old-worker","namespace":"account-a","uid":"old-pod-uid",` +
+	`"resourceVersion":"88","labels":{"iori.example/component":"worker"}},"status":{"phase":"Succeeded"}}`
+
+func TestProvePodCollectionUnchangedReadsEverySmallRevisionExactly(t *testing.T) {
+	const continueToken = "page+two/="
+	var calls atomic.Int32
+	reader, _ := testReader(t, func(w http.ResponseWriter, req *http.Request) {
+		call := calls.Add(1)
+		query := req.URL.Query()
+		if req.Method != http.MethodGet || req.URL.Path != "/api/v1/namespaces/account-a/pods" ||
+			query.Get("labelSelector") != selectKey+"="+selectValue || query.Get("limit") != "64" || query.Has("watch") ||
+			req.Header.Get("Authorization") != "Bearer test-reader" {
+			t.Error("Exact LIST escaped the installed request scope")
+		}
+		if call == 2 {
+			if len(query) != 3 || query.Get("continue") != continueToken || query.Has("resourceVersion") || query.Has("resourceVersionMatch") {
+				t.Error("continuation did not carry the Exact LIST revision")
+			}
+			writeJSON(w, listBody("100", "", terminalContinuityPod))
+			return
+		}
+		if call > 5 {
+			t.Error("unexpected extra Exact LIST")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		want := []string{"100", "", "101", "102", "103"}[call-1]
+		if len(query) != 4 || query.Get("resourceVersionMatch") != "Exact" || query.Get("resourceVersion") != want || query.Has("continue") {
+			t.Errorf("initial page did not request Exact revision %s", want)
+		}
+		if call == 1 {
+			writeJSON(w, listBody(want, continueToken, fixturePod))
+			return
+		}
+		writeJSON(w, listBody(want, "", terminalContinuityPod, fixturePod))
+	}, nil)
+	if err := reader.ProvePodCollectionUnchanged(t.Context(), "100", "103"); err != nil || calls.Load() != 5 {
+		t.Fatalf("small revision gap sent %d requests, proof = %v", calls.Load(), err)
+	}
+}
+
+func TestProvePodCollectionUnchangedRejectsInconsistentExactLists(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// The transient cases would return the baseline again at revision 102.
+		at101  string
+		status int
+		want   error
+	}{
+		{name: "transient selected Pod", at101: listBody("101", "", fixturePod, terminalContinuityPod), want: ErrPodCollectionChanged},
+		{name: "selected Pod disappears", at101: listBody("101", ""), want: ErrPodCollectionChanged},
+		{name: "selected object changes", at101: listBody("101", "", strings.Replace(fixturePod, `"pod-004"`, `"pod-005"`, 1)), want: ErrPodCollectionChanged},
+		{name: "API returns a different exact revision", at101: listBody("102", "", fixturePod), want: ErrInvalidResponse},
+		{name: "expired exact revision", status: http.StatusGone, want: ErrExpired},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reader, _ := testReader(t, func(w http.ResponseWriter, req *http.Request) {
+				rv := req.URL.Query().Get("resourceVersion")
+				if rv == "101" {
+					if test.status != 0 {
+						w.WriteHeader(test.status)
+						return
+					}
+					writeJSON(w, test.at101)
+					return
+				}
+				writeJSON(w, listBody(rv, "", fixturePod))
+			}, nil)
+			if err := reader.ProvePodCollectionUnchanged(t.Context(), "100", "102"); !errors.Is(err, test.want) {
+				t.Fatalf("want %v, got %v", test.want, err)
+			}
+		})
+	}
+	t.Run("continuation returns a different revision", func(t *testing.T) {
+		reader, _ := testReader(t, func(w http.ResponseWriter, req *http.Request) {
+			if req.URL.Query().Has("continue") {
+				writeJSON(w, listBody("101", "", terminalContinuityPod))
+				return
+			}
+			writeJSON(w, listBody("100", "token", fixturePod))
+		}, nil)
+		if err := reader.ProvePodCollectionUnchanged(t.Context(), "100", "102"); !errors.Is(err, ErrInvalidResponse) {
+			t.Fatalf("mixed-revision pagination returned %v", err)
+		}
+	})
+}
+
 func TestProvePodCollectionUnchangedUsesTheExactListScope(t *testing.T) {
 	var calls atomic.Int32
 	reader, _ := testReader(t, func(w http.ResponseWriter, req *http.Request) {

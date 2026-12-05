@@ -168,8 +168,11 @@ func (r *Reader) List(ctx context.Context) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
+	return r.list(ctx, credential, "")
+}
 
-	result := Snapshot{Pods: []Pod{}}
+func (r *Reader) list(ctx context.Context, credential string, exact ResourceVersion) (Snapshot, error) {
+	result := Snapshot{ResourceVersion: exact, Pods: []Pod{}}
 	seenUIDs := make(map[UID]struct{})
 	seenNames := make(map[string]struct{})
 	seenTokens := make(map[string]struct{})
@@ -179,7 +182,7 @@ func (r *Reader) List(ctx context.Context) (Snapshot, error) {
 		if remainingBytes == 0 {
 			return Snapshot{}, ErrLimit
 		}
-		page, size, err := r.readPage(ctx, credential, token, min(maxPageBytes, remainingBytes))
+		page, size, err := r.readPage(ctx, credential, token, exact, min(maxPageBytes, remainingBytes))
 		if err != nil {
 			return Snapshot{}, err
 		}
@@ -231,15 +234,18 @@ func matchesLabels(labels, wanted map[string]string) bool {
 	return true
 }
 
-func (r *Reader) readPage(ctx context.Context, credential, token string, maxBytes int) (podListJSON, int, error) {
+func (r *Reader) readPage(ctx context.Context, credential, token string, exact ResourceVersion, maxBytes int) (podListJSON, int, error) {
 	query := url.Values{"labelSelector": {r.selector}, "limit": {strconv.Itoa(pageSize)}}
 	if token != "" {
 		query.Set("continue", token)
+	} else if exact != "" {
+		query.Set("resourceVersion", string(exact))
+		query.Set("resourceVersionMatch", "Exact")
 	}
 	endpoint := r.endpoint
 	endpoint.RawQuery = query.Encode()
-	// Omit resourceVersion and resourceVersionMatch. The initial request is
-	// Most Recent, and continuation tokens carry its version to later requests.
+	// Without an exact revision the initial request is Most Recent.
+	// Continuation tokens carry the established revision in either mode.
 	raw, status, err := readKubernetesJSON(ctx, r.http, endpoint, credential, maxBytes)
 	if status == http.StatusGone {
 		return podListJSON{}, 0, ErrExpired

@@ -18,12 +18,13 @@ import (
 )
 
 const (
-	maxPodWatchTime      = 7 * time.Second
-	minPodWatchServerTTL = 3 * time.Second
-	maxPodWatchServerTTL = 4 * time.Second
-	maxPodWatchBytes     = 128 << 10
-	maxPodWatchLineBytes = 32 << 10
-	maxPodWatchEvents    = 32
+	maxPodContinuityTime   = 7 * time.Second
+	maxExactPodRevisionGap = 8
+	minPodWatchServerTTL   = 3 * time.Second
+	maxPodWatchServerTTL   = 4 * time.Second
+	maxPodWatchBytes       = 128 << 10
+	maxPodWatchLineBytes   = 32 << 10
+	maxPodWatchEvents      = 32
 )
 
 var ErrPodCollectionChanged = fmt.Errorf("%w: selected Pod collection changed", ErrUnavailable)
@@ -32,9 +33,10 @@ var ErrPodCollectionChanged = fmt.Errorf("%w: selected Pod collection changed", 
 // label selection from the first complete LIST through the second complete
 // LIST. Call only for a native Pod collection with monotonically increasing
 // decimal revisions. Both inputs must come from this reader's complete LISTs.
-// A watch has a separate seven-second bound and the caller's earlier deadline.
-// The server timeout is three to four seconds so a native cacher can send
-// its pre-timeout bookmark. An insufficient caller budget fails closed.
+// Gaps of up to eight revisions use a complete Exact LIST at each revision.
+// Larger gaps use an exact-start watch. Both paths have a seven-second bound
+// and the caller's earlier deadline. The watch server timeout is three to four
+// seconds so a native cacher can send its pre-timeout bookmark.
 func (r *Reader) ProvePodCollectionUnchanged(ctx context.Context, from, through ResourceVersion) error {
 	if r == nil || r.http == nil {
 		return ErrInvalidConfig
@@ -51,11 +53,14 @@ func (r *Reader) ProvePodCollectionUnchanged(ctx context.Context, from, through 
 		return nil
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, maxPodWatchTime)
+	ctx, cancel := context.WithTimeout(ctx, maxPodContinuityTime)
 	defer cancel()
 	credential, err := readCredential(ctx, r.credentials)
 	if err != nil {
 		return err
+	}
+	if last-first <= maxExactPodRevisionGap {
+		return r.proveExactPodListsUnchanged(ctx, credential, from, first, last)
 	}
 	deadline, _ := ctx.Deadline()
 	serverTTL := min(maxPodWatchServerTTL, time.Until(deadline)).Truncate(time.Second)
@@ -83,6 +88,34 @@ func (r *Reader) ProvePodCollectionUnchanged(ctx context.Context, from, through 
 		return ErrInvalidResponse
 	}
 	return readPodWatchProof(ctx, resp.Body, first, last)
+}
+
+func (r *Reader) proveExactPodListsUnchanged(ctx context.Context, credential string, from ResourceVersion, first, last uint64) error {
+	baseline, err := r.list(ctx, credential, from)
+	if err != nil {
+		return err
+	}
+	versions := make(map[UID]ResourceVersion, len(baseline.Pods))
+	for _, pod := range baseline.Pods {
+		versions[pod.UID] = pod.ResourceVersion
+	}
+	for revision := first + 1; ; revision++ {
+		current, err := r.list(ctx, credential, ResourceVersion(strconv.FormatUint(revision, 10)))
+		if err != nil {
+			return err
+		}
+		if len(current.Pods) != len(versions) {
+			return ErrPodCollectionChanged
+		}
+		for _, pod := range current.Pods {
+			if versions[pod.UID] != pod.ResourceVersion {
+				return ErrPodCollectionChanged
+			}
+		}
+		if revision == last {
+			return nil
+		}
+	}
 }
 
 func positivePodWatchRevision(raw string) (uint64, bool) {
