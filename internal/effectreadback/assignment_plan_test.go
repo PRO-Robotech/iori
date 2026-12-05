@@ -101,6 +101,11 @@ func assignmentPlannerTestReplyScope(scope assignmentPlanScope) assignmentPlanRe
 
 func TestAssignmentPlannerSendsOnlyScopedProjectionAndAcceptsOwnerInventory(t *testing.T) {
 	query, catalogue := assignmentPlannerTestQuery(t)
+	query.WorkloadRetirements = []store.WorkloadRetirement{
+		{ComponentID: "old-web", ComponentKind: "web", RemovedAtRevision: 7},
+		{ComponentID: "old-worker", ComponentKind: "worker", RemovedAtRevision: 7},
+		{ComponentID: "old-web", ComponentKind: "web", RemovedAtRevision: 9},
+	}
 	const plannedRoute = "edge-current"
 	required := []store.FenceTarget{{Kind: "routes", TargetID: plannedRoute}, {Kind: "jobs", TargetID: "persistent-job-ledger"}}
 	var calls atomic.Int32
@@ -111,8 +116,10 @@ func TestAssignmentPlannerSendsOnlyScopedProjectionAndAcceptsOwnerInventory(t *t
 			packet.Scope.PinnedTargetsDigest != "" || packet.Scope.Address.EnvironmentID != query.Address.EnvironmentID {
 			t.Error("planner scope did not match the requested assignment")
 		}
-		if call == 1 {
+		switch call {
+		case 1:
 			const expected = `"components":[{"componentId":"migrate","kind":"job","runKey":"Run.v1"},{"componentId":"web","kind":"web","route":{"id":"front","version":"r2"}}]`
+			const expectedWorkloads = `"workloadRetirements":[{"componentId":"old-web","componentKind":"web","removedAtRevision":"7"},{"componentId":"old-worker","componentKind":"worker","removedAtRevision":"7"},{"componentId":"old-web","componentKind":"web","removedAtRevision":"9"}]`
 			for _, hidden := range []string{"internal-image", "internal-command", "internal-db", "internal-key", "schemaVersion", "args", "bindings"} {
 				if strings.Contains(string(packet.State), hidden) {
 					t.Error("planner received fields outside the placement projection")
@@ -121,6 +128,7 @@ func TestAssignmentPlannerSendsOnlyScopedProjectionAndAcceptsOwnerInventory(t *t
 			var state assignmentPlanState
 			if decodeObject(packet.State, &state) != nil || state.Desired == nil || state.Desired.Digest != query.Current.Digest ||
 				!strings.Contains(string(packet.State), expected) || state.Latest == nil || state.Active == nil ||
+				!strings.Contains(string(packet.State), expectedWorkloads) || strings.Contains(string(packet.State), "moreWorkloadRetirements") ||
 				state.Latest.Generation != 5 || state.Latest.TargetsDigest != query.Latest.TargetsDigest ||
 				state.Active.Generation != 4 || state.Active.TargetsDigest != query.Active.TargetsDigest ||
 				len(state.RouteRetirements) != 1 || state.RouteRetirements[0].RouteID != "old-front" ||
@@ -128,8 +136,20 @@ func TestAssignmentPlannerSendsOnlyScopedProjectionAndAcceptsOwnerInventory(t *t
 				packet.Scope.Generation != 6 || packet.Scope.SpecRevision != 9 {
 				t.Error("planner did not receive the exact current, predecessor, and retirement projection")
 			}
-		} else if string(packet.State) != `{"routeRetirements":[]}` || packet.Scope.Generation != 1 || packet.Scope.SpecRevision != 0 {
-			t.Error("first generation did not preserve the absent declaration and both absent predecessors")
+		case 2:
+			if string(packet.State) != `{"routeRetirements":[]}` || packet.Scope.Generation != 1 || packet.Scope.SpecRevision != 0 {
+				t.Error("first generation did not preserve the absent declaration and both absent predecessors")
+			}
+		case 3:
+			var state assignmentPlanState
+			if decodeObject(packet.State, &state) != nil || !state.MoreWorkloadRetirements ||
+				len(state.WorkloadRetirements) != store.MaxWorkloadRetirements ||
+				state.WorkloadRetirements[0].ComponentID != "slot-000" ||
+				state.WorkloadRetirements[store.MaxWorkloadRetirements-1].ComponentID != fmt.Sprintf("slot-%03d", store.MaxWorkloadRetirements-1) {
+				t.Error("planner did not receive the ordered bounded projection and overflow marker")
+			}
+		default:
+			t.Errorf("unexpected planner request %d", call)
 		}
 		replyAssignmentPlannerTest(t, w, assignmentPlanResponse{
 			Version: 1, RequestID: packet.RequestID, Scope: assignmentPlannerTestReplyScope(packet.Scope), StateDigest: packet.StateDigest,
@@ -150,6 +170,15 @@ func TestAssignmentPlannerSendsOnlyScopedProjectionAndAcceptsOwnerInventory(t *t
 	if result, err := client.PlanAssignment(t.Context(), empty); err != nil || result.Generation != 1 ||
 		result.Revision != 0 || !slices.Equal(result.Targets, want) || calls.Load() != 2 {
 		t.Fatalf("first assignment before declaration was rejected: %v", err)
+	}
+	bounded := query
+	bounded.MoreWorkloadRetirements = true
+	bounded.WorkloadRetirements = make([]store.WorkloadRetirement, store.MaxWorkloadRetirements)
+	for i := range bounded.WorkloadRetirements {
+		bounded.WorkloadRetirements[i] = store.WorkloadRetirement{ComponentID: fmt.Sprintf("slot-%03d", i), ComponentKind: "worker", RemovedAtRevision: 9}
+	}
+	if result, err := client.PlanAssignment(t.Context(), bounded); err != nil || !slices.Equal(result.Targets, want) || calls.Load() != 3 {
+		t.Fatalf("bounded workload retirement snapshot was rejected: %v", err)
 	}
 }
 
@@ -186,6 +215,18 @@ func TestAssignmentPlannerRejectsIncoherentInputBeforeNetwork(t *testing.T) {
 		{"retirement from future revision", func(q *service.AssignmentPlanQuery) {
 			q.RouteRetirements = slices.Clone(q.RouteRetirements)
 			q.RouteRetirements[0].RemovedAtRevision = q.Revision + 1
+		}},
+		{"workload retirement from future revision", func(q *service.AssignmentPlanQuery) {
+			q.WorkloadRetirements = []store.WorkloadRetirement{{ComponentID: "worker", ComponentKind: "worker", RemovedAtRevision: q.Revision + 1}}
+		}},
+		{"workload retirements out of order", func(q *service.AssignmentPlanQuery) {
+			q.WorkloadRetirements = []store.WorkloadRetirement{
+				{ComponentID: "slot-b", ComponentKind: "worker", RemovedAtRevision: q.Revision},
+				{ComponentID: "slot-a", ComponentKind: "worker", RemovedAtRevision: q.Revision},
+			}
+		}},
+		{"truncated workload retirements without a full page", func(q *service.AssignmentPlanQuery) {
+			q.MoreWorkloadRetirements = true
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {

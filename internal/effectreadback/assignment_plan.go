@@ -46,10 +46,12 @@ type assignmentPlanScope struct {
 }
 
 type assignmentPlanState struct {
-	Desired          *assignmentDesired     `json:"desired,omitempty"`
-	Latest           *assignmentGeneration  `json:"latest,omitempty"`
-	Active           *assignmentGeneration  `json:"active,omitempty"`
-	RouteRetirements []assignmentRetirement `json:"routeRetirements"`
+	Desired                 *assignmentDesired             `json:"desired,omitempty"`
+	Latest                  *assignmentGeneration          `json:"latest,omitempty"`
+	Active                  *assignmentGeneration          `json:"active,omitempty"`
+	RouteRetirements        []assignmentRetirement         `json:"routeRetirements"`
+	WorkloadRetirements     []assignmentWorkloadRetirement `json:"workloadRetirements,omitempty"`
+	MoreWorkloadRetirements bool                           `json:"moreWorkloadRetirements,omitempty"`
 }
 
 type assignmentDesired struct {
@@ -74,6 +76,12 @@ type assignmentGeneration struct {
 type assignmentRetirement struct {
 	RouteID           string  `json:"routeId"`
 	RouteVersion      string  `json:"routeVersion"`
+	RemovedAtRevision decimal `json:"removedAtRevision"`
+}
+
+type assignmentWorkloadRetirement struct {
+	ComponentID       string  `json:"componentId"`
+	ComponentKind     string  `json:"componentKind"`
 	RemovedAtRevision decimal `json:"removedAtRevision"`
 }
 
@@ -245,7 +253,8 @@ func projectAssignmentState(query service.AssignmentPlanQuery) (assignmentPlanSt
 			active.TargetsDigest != latest.TargetsDigest || !slices.Equal(active.Targets, latest.Targets))))) {
 		return assignmentPlanState{}, false
 	}
-	if len(query.RouteRetirements) > store.MaxRouteRetirements {
+	if len(query.RouteRetirements) > store.MaxRouteRetirements ||
+		!store.ValidWorkloadRetirements(query.WorkloadRetirements, query.MoreWorkloadRetirements, query.Revision) {
 		return assignmentPlanState{}, false
 	}
 	retirements := make([]assignmentRetirement, 0, len(query.RouteRetirements))
@@ -262,7 +271,16 @@ func projectAssignmentState(query service.AssignmentPlanQuery) (assignmentPlanSt
 			RouteID: ref.ID, RouteVersion: ref.Version, RemovedAtRevision: decimal(item.RemovedAtRevision),
 		})
 	}
-	return assignmentPlanState{Desired: desired, Latest: latest, Active: active, RouteRetirements: retirements}, true
+	workloadRetirements := make([]assignmentWorkloadRetirement, len(query.WorkloadRetirements))
+	for i, item := range query.WorkloadRetirements {
+		workloadRetirements[i] = assignmentWorkloadRetirement{
+			ComponentID: item.ComponentID, ComponentKind: item.ComponentKind, RemovedAtRevision: decimal(item.RemovedAtRevision),
+		}
+	}
+	return assignmentPlanState{
+		Desired: desired, Latest: latest, Active: active, RouteRetirements: retirements,
+		WorkloadRetirements: workloadRetirements, MoreWorkloadRetirements: query.MoreWorkloadRetirements,
+	}, true
 }
 
 func projectAssignmentGeneration(record *store.AssignmentRecord) (*assignmentGeneration, bool) {
