@@ -117,7 +117,10 @@ func (c *Client) ReadStatusEvidence(ctx context.Context, request statusevidence.
 				return errOwnerUnavailable
 			}
 			defer c.limit.Release(1)
-			return readGroup(ctx, owner, scope, group, result.Items)
+			if err := readGroup(ctx, owner, scope, group, result.Items); err != nil {
+				return err
+			}
+			return corroborateWorkloadProfiles(ctx, owner, scope, group, result.Items)
 		})
 	}
 	if err := parallel.Wait(); err != nil {
@@ -188,26 +191,16 @@ func (c *Client) place(ctx context.Context, request statusevidence.ReadRequest) 
 }
 
 func readGroup(ctx context.Context, owner *ownerConnection, scope wireScope, items []placedItem, results []statusevidence.ReadEvidence) error {
-	if ctx.Err() != nil {
-		return errOwnerUnavailable
-	}
-	packet := wireRequest{Version: 1, RequestID: uuid.NewString(), Scope: scope, Items: make([]wireItem, len(items))}
+	wireItems := make([]wireItem, len(items))
 	for i, item := range items {
-		packet.Items[i] = item.wire
+		wireItems[i] = item.wire
 	}
-	request, err := json.Marshal(packet)
-	if err != nil {
-		return errMalformedEvidence
+	packet, response, err := readOwnerItems(ctx, owner, scope, wireItems)
+	if err == nil {
+		return applyResponse(response, packet, items, results)
 	}
-	if len(request) <= maxOwnerBodyBytes {
-		var response []byte
-		response, err = owner.read(ctx, request)
-		if err == nil {
-			return applyResponse(response, packet, items, results)
-		}
-		if !errors.Is(err, errOwnerResponseLimit) {
-			return errOwnerUnavailable
-		}
+	if !errors.Is(err, errOwnerResponseLimit) {
+		return err
 	}
 	if len(items) < 2 {
 		return errOwnerUnavailable
@@ -217,4 +210,20 @@ func readGroup(ctx context.Context, owner *ownerConnection, scope wireScope, ite
 		return err
 	}
 	return readGroup(ctx, owner, scope, items[middle:], results)
+}
+
+func readOwnerItems(ctx context.Context, owner *ownerConnection, scope wireScope, items []wireItem) (wireRequest, []byte, error) {
+	if ctx.Err() != nil {
+		return wireRequest{}, nil, errOwnerUnavailable
+	}
+	packet := wireRequest{Version: 1, RequestID: uuid.NewString(), Scope: scope, Items: items}
+	request, err := json.Marshal(packet)
+	if err != nil {
+		return wireRequest{}, nil, errMalformedEvidence
+	}
+	if len(request) > maxOwnerBodyBytes {
+		return wireRequest{}, nil, errOwnerResponseLimit
+	}
+	response, err := owner.read(ctx, request)
+	return packet, response, err
 }

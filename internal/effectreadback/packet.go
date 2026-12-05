@@ -168,11 +168,19 @@ func targetClass(kind string) string {
 	}
 }
 
-func applyResponse(raw []byte, request wireRequest, items []placedItem, results []statusevidence.ReadEvidence) error {
+func decodeResponse(raw []byte, request wireRequest) (wireResponse, error) {
 	var reply wireResponse
 	if err := decodeObject(raw, &reply); err != nil || reply.Version != request.Version || reply.RequestID != request.RequestID ||
-		reply.Scope != request.Scope || len(reply.Results) != len(items) {
-		return errMalformedEvidence
+		reply.Scope != request.Scope || len(reply.Results) != len(request.Items) {
+		return wireResponse{}, errMalformedEvidence
+	}
+	return reply, nil
+}
+
+func applyResponse(raw []byte, request wireRequest, items []placedItem, results []statusevidence.ReadEvidence) error {
+	reply, err := decodeResponse(raw, request)
+	if err != nil {
+		return err
 	}
 	wanted := make(map[string]placedItem, len(items))
 	for _, item := range items {

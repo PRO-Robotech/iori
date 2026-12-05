@@ -135,6 +135,10 @@ func (d instanceData) evidence(backend statusevidence.Backend) (statusevidence.I
 		return statusevidence.Instance{}, err
 	}
 	instance.Ready = *d.Ready
+	instance.LaunchPlanDigest = d.LaunchPlanDigest
+	if d.ProfileID != nil {
+		instance.ProfileID = *d.ProfileID
+	}
 	instance.Bindings, err = bindingEvidence(d.Bindings)
 	return instance, err
 }

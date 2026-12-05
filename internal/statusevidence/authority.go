@@ -101,6 +101,7 @@ type Binding struct {
 
 type Instance struct {
 	InstanceID, ImageDigest, RuntimeImageDigest, AppliedFingerprint string
+	ProfileID, LaunchPlanDigest                                     string
 	Generation, Revision                                            int64
 	Ready, RuntimeImageVerified                                     bool
 	Backend                                                         Backend
