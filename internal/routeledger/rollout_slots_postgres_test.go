@@ -185,6 +185,65 @@ func TestRouteRolloutSlotsPostgres(t *testing.T) {
 		checkRouteLedgerDestinations(t, routeLedgerSnapshotForTest(t, f.traffic, f.scope), Destination{Backend: f.backends[1], Accepting: true})
 	})
 
+	t.Run("rollout inspection does not lock traffic while authorization waits", func(t *testing.T) {
+		f := fixture(t, "poll-during-traffic")
+		version := f.seed(t)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		entered, resume := make(chan struct{}), make(chan struct{})
+		upstream := f.replica.config.Authority
+		f.replica.config.Authority = testRolloutFenceAuthority(func(ctx context.Context, scope Scope, fence Fence, preparing bool) ([]store.FenceTarget, error) {
+			close(entered)
+			select {
+			case <-resume:
+				return upstream.AuthorizeRouteFence(ctx, scope, fence, preparing)
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
+		type result struct {
+			progress RolloutProgress
+			err      error
+		}
+		done := make(chan result, 1)
+		go func() {
+			progress, err := f.replica.ReadRolloutProgress(ctx, f.fence)
+			done <- result{progress, err}
+		}()
+		select {
+		case <-entered:
+		case got := <-done:
+			t.Fatalf("rollout inspection terminated before authorization: %+v", got)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		admitCtx, cancelAdmit := context.WithTimeout(ctx, time.Second)
+		defer cancelAdmit()
+		claim, err := f.traffic.Admit(admitCtx, f.scope, "during-read")
+		if err != nil || claim.Backend != f.backends[0] {
+			t.Fatalf("active route did not admit while rollout inspection waited: %v", err)
+		}
+		close(resume)
+		got := <-done
+		if got.err != nil || got.progress.EdgeVersion != version || len(got.progress.Slots) != 2 || got.progress.Slots[0].InFlight != 0 {
+			t.Fatalf("rollout snapshot was affected by later traffic: %+v", got)
+		}
+		f.replica.config.Authority = upstream
+		given, err := f.replica.ReadRolloutProgress(ctx, f.fence)
+		if err != nil || len(given.Slots) != 2 || given.Slots[0].InFlight != 1 {
+			t.Fatalf("next snapshot did not observe admitted traffic: %+v, %v", given, err)
+		}
+		if err := f.traffic.Finish(ctx, f.scope, claim); err != nil {
+			t.Fatal(err)
+		}
+		f.wal.denyConfirm.Store(true)
+		given, err = f.replica.ReadRolloutProgress(ctx, f.fence)
+		if !errors.Is(err, ErrUnavailable) || given.Slots != nil {
+			t.Fatalf("unconfirmed WAL snapshot exposed rollout progress: %+v, %v", given, err)
+		}
+		f.wal.denyConfirm.Store(false)
+	})
+
 	t.Run("scope isolation and legacy route mutations", func(t *testing.T) {
 		f := fixture(t, "scope")
 		version := f.seed(t)
@@ -486,6 +545,12 @@ func (f *rolloutSlotsFixture) enable(t *testing.T) {
 }
 
 type testSlotSettlement func(context.Context, Scope, SlotEdit) (SlotEditResult, error)
+
+type testRolloutFenceAuthority func(context.Context, Scope, Fence, bool) ([]store.FenceTarget, error)
+
+func (f testRolloutFenceAuthority) AuthorizeRouteFence(ctx context.Context, scope Scope, fence Fence, preparing bool) ([]store.FenceTarget, error) {
+	return f(ctx, scope, fence, preparing)
+}
 
 func (f testSlotSettlement) ConfirmSlotSettlement(ctx context.Context, scope Scope, edit SlotEdit) (SlotEditResult, error) {
 	return f(ctx, scope, edit)

@@ -6,6 +6,7 @@ package routeledger
 import (
 	"cmp"
 	"context"
+	"errors"
 	"math"
 	"slices"
 	"time"
@@ -250,13 +251,23 @@ func (o *FenceOwner) ReadSlotProgress(ctx context.Context, fence Fence, targetID
 	})
 }
 
-// ReadRolloutProgress reads the two slot heads and live traffic under the
-// same route lock. The snapshot is useful for recovery and selecting a slot;
+// ReadRolloutProgress reads the two slot heads and live traffic at a single
+// MVCC snapshot. The result is useful for recovery and selecting a slot;
 // only the atomic reservation can authorize the next workload write.
 func (o *FenceOwner) ReadRolloutProgress(ctx context.Context, fence Fence) (RolloutProgress, error) {
-	return withCurrentFence(ctx, o, fence, true, func(tx pgx.Tx, key routeKey, state routeState, inventory []store.FenceTarget) (RolloutProgress, error) {
-		if !o.hasRolloutInventory(inventory) {
+	if err := o.validate(fence); err != nil {
+		return RolloutProgress{}, err
+	}
+	if len(o.config.RolloutSlots) == 0 {
+		return RolloutProgress{}, ErrStale
+	}
+	progress, err := transactRoute(ctx, o.ledger, o.config.Scope, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx, key routeKey) (RolloutProgress, error) {
+		state, err := scanRouteState(tx.QueryRow(ctx, routeStateQuery, key.id, key.scope))
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && state.Fence != fence) {
 			return RolloutProgress{}, ErrStale
+		}
+		if err != nil {
+			return RolloutProgress{}, err
 		}
 		slots, err := readRolloutSlots(ctx, tx, key)
 		if err != nil {
@@ -280,6 +291,19 @@ func (o *FenceOwner) ReadRolloutProgress(ctx context.Context, fence Fence) (Roll
 		}
 		return result, nil
 	})
+	if err != nil {
+		return RolloutProgress{}, err
+	}
+	// Authorize the exact fence immediately before returning the observation,
+	// outside the database transaction so an Iori stall cannot hold traffic.
+	inventory, err := o.authorize(ctx, fence, true)
+	if err != nil {
+		return RolloutProgress{}, err
+	}
+	if !o.hasRolloutInventory(inventory) {
+		return RolloutProgress{}, ErrStale
+	}
+	return progress, nil
 }
 
 // ReadReservedSlotEdit exposes only the pending exact edit to its workload

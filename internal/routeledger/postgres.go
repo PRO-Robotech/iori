@@ -277,6 +277,11 @@ type routeKey struct {
 }
 
 func transact[T any](ctx context.Context, s *Store, scope Scope, apply func(pgx.Tx, routeKey) (T, error)) (T, error) {
+	return transactRoute(ctx, s, scope, pgx.ReadCommitted, pgx.ReadWrite, apply)
+}
+
+func transactRoute[T any](ctx context.Context, s *Store, scope Scope, isolation pgx.TxIsoLevel, access pgx.TxAccessMode,
+	apply func(pgx.Tx, routeKey) (T, error)) (T, error) {
 	var result, zero T
 	if !scope.Valid() {
 		return zero, ErrInvalid
@@ -285,7 +290,7 @@ func transact[T any](ctx context.Context, s *Store, scope Scope, apply func(pgx.
 	if err != nil {
 		return zero, ErrInvalid
 	}
-	err = store.WithWAL(ctx, s.pool, s.wal, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
+	err = store.WithWAL(ctx, s.pool, s.wal, isolation, access, func(tx pgx.Tx) (bool, error) {
 		var err error
 		result, err = apply(tx, routeKey{id: id, scope: body})
 		return err == nil, err
@@ -310,12 +315,17 @@ type routeState struct {
 	poolCommandID          *string
 }
 
-func lockRoute(ctx context.Context, tx pgx.Tx, key routeKey) (routeState, error) {
-	const sql = `SELECT generation, revision, targets_digest, controller_id, opened, barrier_digest, edge_version, pool,
+const routeStateQuery = `SELECT generation, revision, targets_digest, controller_id, opened, barrier_digest, edge_version, pool,
 		removed_at_revision, withdrawn_fence_revision, closed_at, pool_command_id
-		FROM ONLY iori_route.routes WHERE scope_key = $1 AND scope = $2::jsonb FOR UPDATE`
+		FROM ONLY iori_route.routes WHERE scope_key = $1 AND scope = $2::jsonb`
+
+func lockRoute(ctx context.Context, tx pgx.Tx, key routeKey) (routeState, error) {
+	return scanRouteState(tx.QueryRow(ctx, routeStateQuery+` FOR UPDATE`, key.id, key.scope))
+}
+
+func scanRouteState(row pgx.Row) (routeState, error) {
 	var state routeState
-	err := tx.QueryRow(ctx, sql, key.id, key.scope).Scan(&state.Fence.Generation, &state.Fence.Revision,
+	err := row.Scan(&state.Fence.Generation, &state.Fence.Revision,
 		&state.Fence.TargetsDigest, &state.Fence.ControllerID, &state.Open, &state.barrierDigest, &state.EdgeVersion, &state.pool,
 		&state.removedAtRevision, &state.withdrawnFenceRevision, &state.closedAt, &state.poolCommandID)
 	if err != nil {
