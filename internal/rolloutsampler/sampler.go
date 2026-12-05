@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/deploymentrender"
@@ -61,6 +62,9 @@ type Sampler struct {
 	deployment DeploymentReader
 	runtime    RuntimeReader
 	publisher  Publisher
+
+	windowMu sync.Mutex
+	windows  map[string]samplingWindow
 }
 
 type Request struct {
@@ -84,12 +88,32 @@ func New(config Config, applied AppliedReader, plans PlanReader, deployment Depl
 		applied == nil || plans == nil || deployment == nil || runtime == nil || publisher == nil {
 		return nil, ErrInvalid
 	}
-	return &Sampler{config: config, applied: applied, plans: plans, deployment: deployment, runtime: runtime, publisher: publisher}, nil
+	return &Sampler{config: config, applied: applied, plans: plans, deployment: deployment, runtime: runtime, publisher: publisher,
+		windows: make(map[string]samplingWindow)}, nil
 }
 
 // Sample publishes only after the applied edit and exact physical replica set
 // are stable across an independently attested runtime measurement.
 func (s *Sampler) Sample(ctx context.Context, request Request) (Observation, error) {
+	request, err := s.validatedRequest(request)
+	if err != nil {
+		return Observation{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.config.Timeout)
+	defer cancel()
+	bracket, err := s.beginObservation(ctx, request)
+	if err != nil {
+		return Observation{}, err
+	}
+	// A route publication still uses a fresh point chosen by the sampler.
+	at := bracket.notBefore
+	if !wait(ctx, time.Until(at)) {
+		return Observation{}, ErrUnavailable
+	}
+	return s.finishObservation(ctx, bracket, at, at.Add(routeledger.PoolObservationLifetime))
+}
+
+func (s *Sampler) validatedRequest(request Request) (Request, error) {
 	cfg := s.config
 	targets, digest, ok := store.CanonicalFenceTargets(request.ProtectedTargets)
 	evidenceTarget := store.FenceTarget{Kind: "workloads", TargetID: cfg.EvidenceTargetID}
@@ -99,29 +123,43 @@ func (s *Sampler) Sample(ctx context.Context, request Request) (Observation, err
 		!slices.Contains(targets, store.FenceTarget{Kind: "routes", TargetID: cfg.Route.TargetID}) ||
 		!slices.Contains(targets, physicalTarget) ||
 		!slices.Contains(targets, evidenceTarget) {
-		return Observation{}, ErrInvalid
+		return Request{}, ErrInvalid
 	}
-	ctx, cancel := context.WithTimeout(ctx, cfg.Timeout)
-	defer cancel()
+	request.ProtectedTargets = targets
+	return request, nil
+}
+
+type observationBracket struct {
+	first     kubeobserve.RoutedDeploymentObservation
+	kubeQuery kubeobserve.RoutedDeploymentQuery
+	edit      routeledger.SlotEdit
+	slot      effectreadback.WorkloadSnapshotSlot
+	selection effectreadback.WorkloadSelection
+	notBefore time.Time
+}
+
+func (s *Sampler) beginObservation(ctx context.Context, request Request) (observationBracket, error) {
+	cfg := s.config
+	physicalTarget := store.FenceTarget{Kind: "workloads", TargetID: cfg.Workload.TargetID}
 
 	edit, err := s.applied.ReadAppliedSlot(ctx, cfg.Route, request.Fence, cfg.Workload.TargetID)
 	if err != nil || edit.Fence != request.Fence {
-		return Observation{}, ErrUnavailable
+		return observationBracket{}, ErrUnavailable
 	}
 	marker, err := workloadfence.RoutedCommandMarker(cfg.Workload, cfg.Deployment, cfg.ComponentID,
 		workloadfence.RouteReservation{Scope: cfg.Route, Edit: edit})
 	if err != nil {
-		return Observation{}, ErrUnavailable
+		return observationBracket{}, ErrUnavailable
 	}
 	scope := statusevidence.Scope{Address: cfg.Route.Address, AssignmentGeneration: edit.Fence.Generation,
-		SpecRevision: edit.Fence.Revision, ProtectedTargetsDigest: digest}
+		SpecRevision: edit.Fence.Revision, ProtectedTargetsDigest: request.Fence.TargetsDigest}
 	plan, err := s.plans.ReadWorkloadPlan(ctx, effectreadback.WorkloadPlanQuery{
-		Scope: scope, ProtectedTargets: targets, ComponentID: cfg.ComponentID,
+		Scope: scope, ProtectedTargets: request.ProtectedTargets, ComponentID: cfg.ComponentID,
 	})
 	if err != nil || plan == nil || plan.Scope != scope || plan.ComponentID != cfg.ComponentID ||
 		plan.Target != physicalTarget || plan.ClusterID != cfg.Deployment.ClusterID ||
 		plan.NamespaceUID != cfg.Deployment.NamespaceUID || plan.ServiceAccountUID != cfg.ServiceAccountUID {
-		return Observation{}, ErrUnavailable
+		return observationBracket{}, ErrUnavailable
 	}
 	kubeQuery := kubeobserve.RoutedDeploymentQuery{
 		CommandMarker: marker, Replicas: request.Replicas,
@@ -135,48 +173,52 @@ func (s *Sampler) Sample(ctx context.Context, request Request) (Observation, err
 	}
 	first, err := s.deployment.Observe(ctx, kubeQuery)
 	if err != nil || first.ClusterID != cfg.Deployment.ClusterID || string(first.NamespaceUID) != cfg.Deployment.NamespaceUID ||
-		string(first.DeploymentUID) != cfg.Deployment.UID || len(first.Pods) != int(request.Replicas) {
-		return Observation{}, ErrUnavailable
+		string(first.DeploymentUID) != cfg.Deployment.UID || len(first.Pods) != int(request.Replicas) || ctx.Err() != nil {
+		return observationBracket{}, ErrUnavailable
 	}
 	slot := effectreadback.WorkloadSnapshotSlot{ClusterID: first.ClusterID, NamespaceUID: string(first.NamespaceUID),
 		DeploymentUID: string(first.DeploymentUID), Epoch: edit.Epoch, Plan: *plan, Pods: make([]effectreadback.SlotPodIdentity, len(first.Pods))}
+	slot.Plan.Bindings = slices.Clone(plan.Bindings)
+	slot.Plan.Render = nil
 	ids := make([]string, len(first.Pods))
 	for i, pod := range first.Pods {
 		ids[i] = string(pod.UID)
 		slot.Pods[i] = effectreadback.SlotPodIdentity{UID: ids[i], ResourceVersion: string(pod.ResourceVersion), ContainerID: pod.Container.ContainerID}
 	}
 	slices.Sort(ids)
-	// Choose a whole millisecond strictly after the first physical read. A
-	// point preceding that read cannot be made current by a fresh publication.
-	at := time.Now().UTC().Truncate(time.Millisecond).Add(time.Millisecond)
-	if !wait(ctx, time.Until(at)) {
+	return observationBracket{first: first, kubeQuery: kubeQuery, edit: edit, slot: slot,
+		selection: effectreadback.WorkloadSelection{InstallationID: cfg.Route.InstallationID, Scope: scope, TargetID: cfg.EvidenceTargetID,
+			ComponentID: cfg.ComponentID, InstanceIDs: ids},
+		notBefore: time.Now().UTC().Truncate(time.Millisecond).Add(time.Millisecond),
+	}, nil
+}
+
+func (s *Sampler) finishObservation(ctx context.Context, bracket observationBracket, at, expiresAt time.Time) (Observation, error) {
+	if at.Before(bracket.notBefore) || at.After(time.Now()) {
 		return Observation{}, ErrUnavailable
 	}
-	query := effectreadback.WorkloadSnapshotQuery{WorkloadSelection: effectreadback.WorkloadSelection{
-		InstallationID: cfg.Route.InstallationID, Scope: scope, TargetID: cfg.EvidenceTargetID,
-		ComponentID: cfg.ComponentID, InstanceIDs: ids,
-	}, ObservedAt: at}
+	query := effectreadback.WorkloadSnapshotQuery{WorkloadSelection: bracket.selection, ObservedAt: at}
 	source, err := s.readRuntime(ctx, query)
 	if err != nil {
 		return Observation{}, err
 	}
-	last, err := s.deployment.Observe(ctx, kubeQuery)
-	if err != nil || !reflect.DeepEqual(first, last) {
+	last, err := s.deployment.Observe(ctx, bracket.kubeQuery)
+	if err != nil || !reflect.DeepEqual(bracket.first, last) {
 		return Observation{}, ErrUnavailable
 	}
-	confirmed, err := s.applied.ReadAppliedSlot(ctx, cfg.Route, request.Fence, cfg.Workload.TargetID)
-	if err != nil || confirmed != edit || ctx.Err() != nil {
+	confirmed, err := s.applied.ReadAppliedSlot(ctx, s.config.Route, bracket.edit.Fence, s.config.Workload.TargetID)
+	if err != nil || confirmed != bracket.edit || ctx.Err() != nil {
 		return Observation{}, ErrUnavailable
 	}
-	slot.ConfirmedAt = time.Now().UTC()
-	snapshot, err := effectreadback.BindWorkloadSnapshotSlot(*source, query, slot)
-	if err != nil || !time.Now().Before(at.Add(routeledger.PoolObservationLifetime)) {
+	bracket.slot.ConfirmedAt = time.Now().UTC()
+	snapshot, err := effectreadback.BindWorkloadSnapshotSlot(*source, query, bracket.slot)
+	if err != nil || !time.Now().Before(expiresAt) {
 		return Observation{}, ErrUnavailable
 	}
 	if err := s.publisher.PublishWorkloadSnapshot(ctx, snapshot); err != nil || ctx.Err() != nil {
 		return Observation{}, ErrUnavailable
 	}
-	return Observation{Selection: routeledger.PoolSelection{ObservedAt: at, InstanceIDs: slices.Clone(ids)}, SnapshotID: snapshot.SnapshotID}, nil
+	return Observation{Selection: routeledger.PoolSelection{ObservedAt: at, InstanceIDs: slices.Clone(bracket.selection.InstanceIDs)}, SnapshotID: snapshot.SnapshotID}, nil
 }
 
 func (s *Sampler) readRuntime(ctx context.Context, query effectreadback.WorkloadSnapshotQuery) (*effectreadback.WorkloadSnapshot, error) {

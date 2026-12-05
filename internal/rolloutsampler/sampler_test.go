@@ -66,6 +66,108 @@ func TestSamplerPublishesOnlyAStablePhysicalAndRuntimeJoin(t *testing.T) {
 	}
 }
 
+func TestSamplerWindowProvesTheSelectedPointExactlyOnce(t *testing.T) {
+	fixture, config, request := newSampleFixture(t)
+	sampler, err := New(config, fixture, fixture, fixture, fixture, fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	window, err := sampler.BeginSample(t.Context(), request)
+	if err != nil || window.ID == "" || fixture.podCalls != 1 || fixture.slotCalls != 1 ||
+		fixture.runtimeCalls != 0 || fixture.published != nil || window.ExpiresAt.Sub(window.NotBefore) != WindowLifetime {
+		t.Fatalf("first observation window = %+v, %v", window, err)
+	}
+	// This models a probe that completes after BeginSample. The controller can
+	// pick this exact point after receiving the active route snapshot.
+	at := window.NotBefore.Add(time.Millisecond)
+	if !wait(t.Context(), time.Until(at)) {
+		t.Fatal("could not reach the selected millisecond")
+	}
+	wrongRequest := request
+	wrongRequest.Replicas++
+	if _, err := sampler.FinishSample(t.Context(), wrongRequest, window.ID, at); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("different requested replica count could finish a window: %v", err)
+	}
+	for _, outside := range []time.Time{window.NotBefore.Add(-time.Millisecond), time.Now().UTC().Truncate(time.Millisecond).Add(time.Second)} {
+		if _, err := sampler.FinishSample(t.Context(), request, window.ID, outside); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("point outside the physical bracket could finish the window: %v", err)
+		}
+	}
+	if fixture.runtimeCalls != 0 || fixture.published != nil {
+		t.Fatal("an invalid finish reached evidence dependencies")
+	}
+	observation, err := sampler.FinishSample(t.Context(), request, window.ID, at)
+	if err != nil || !observation.Selection.ObservedAt.Equal(at) || fixture.published == nil ||
+		!fixture.published.ValidFrom.Equal(at) || !fixture.published.ValidThrough.Equal(at) ||
+		observation.SnapshotID != fixture.published.SnapshotID || fixture.podCalls != 2 || fixture.slotCalls != 2 {
+		t.Fatalf("selected observation = %+v, %v, snapshot %+v", observation, err, fixture.published)
+	}
+	if _, err := sampler.FinishSample(t.Context(), request, window.ID, at); !errors.Is(err, ErrUnavailable) || fixture.podCalls != 2 {
+		t.Fatalf("a consumed bracket could be reused: %v", err)
+	}
+}
+
+func TestSamplerWindowDoesNotPublishAfterTheNativeOrRuntimeProofChanges(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		edit func(*sampleFixture)
+	}{
+		{"entire deployment bracket", func(f *sampleFixture) { f.unstablePod = true }},
+		{"applied edit", func(f *sampleFixture) { f.unstableEpoch = true }},
+		{"runtime interval", func(f *sampleFixture) { f.oldSnapshot = true }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture, config, request := newSampleFixture(t)
+			sampler, err := New(config, fixture, fixture, fixture, fixture, fixture)
+			if err != nil {
+				t.Fatal(err)
+			}
+			window, err := sampler.BeginSample(t.Context(), request)
+			if err != nil || !wait(t.Context(), time.Until(window.NotBefore)) {
+				t.Fatalf("beginning sample = %+v, %v", window, err)
+			}
+			test.edit(fixture)
+			if _, err := sampler.FinishSample(t.Context(), request, window.ID, window.NotBefore); !errors.Is(err, ErrUnavailable) || fixture.published != nil {
+				t.Fatalf("changed proof reached publication: %v", err)
+			}
+			if _, ok := sampler.windows[window.ID]; ok {
+				t.Fatal("a consumed window remained available after failed sampling")
+			}
+		})
+	}
+}
+
+func TestSamplerBoundsAndExpiresPendingWindows(t *testing.T) {
+	fixture, config, request := newSampleFixture(t)
+	sampler, err := New(config, fixture, fixture, fixture, fixture, fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var oldest Window
+	for index := range maxWindows {
+		window, err := sampler.BeginSample(t.Context(), request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if index == 0 {
+			oldest = window
+		}
+	}
+	if _, err := sampler.BeginSample(t.Context(), request); !errors.Is(err, ErrUnavailable) || len(sampler.windows) != maxWindows {
+		t.Fatalf("pending window limit: %v, %d windows", err, len(sampler.windows))
+	}
+	window := sampler.windows[oldest.ID]
+	window.expiresAt = time.Now().Add(-time.Millisecond)
+	sampler.windows[oldest.ID] = window
+	if _, err := sampler.FinishSample(t.Context(), request, oldest.ID, oldest.NotBefore); !errors.Is(err, ErrUnavailable) ||
+		len(sampler.windows) != maxWindows-1 || fixture.runtimeCalls != 0 {
+		t.Fatalf("expired sampling window was usable: %v", err)
+	}
+	if _, err := sampler.BeginSample(t.Context(), request); err != nil || len(sampler.windows) != maxWindows {
+		t.Fatalf("expired window blocked another begin: %v", err)
+	}
+}
+
 type sampleFixture struct {
 	t                                                                                    *testing.T
 	edit                                                                                 routeledger.SlotEdit
