@@ -473,6 +473,25 @@ func TestW5StatusLifecycle(t *testing.T) {
 	}
 
 	id := &operation.GetOperationRequest{OperationId: settled.GetId()}
+	cancel := &operation.CancelOperationRequest{OperationId: settled.GetId()}
+	t.Run("status_receipt_is_bound_to_current_authority_and_subject", func(t *testing.T) {
+		otherOps := operation.NewOperationServiceClient(privateA)
+		other := barrierActor(ctx, controllerA, "")
+		_, err := otherOps.Get(other, id)
+		assertPrivateOperationFailure(t, err, codes.NotFound, "TARGET_NOT_FOUND", "target not found", "choose_context")
+		_, err = otherOps.Cancel(other, cancel)
+		assertPrivateOperationFailure(t, err, codes.NotFound, "TARGET_NOT_FOUND", "target not found", "choose_context")
+
+		auth.unavailableDecision.Store(true)
+		defer auth.unavailableDecision.Store(false)
+		owner := barrierActor(ctx, controllerB, "")
+		_, err = ops.Get(owner, id)
+		assertPrivateOperationUnavailable(t, err)
+		_, err = ops.Cancel(owner, cancel)
+		assertPrivateOperationUnavailable(t, err)
+		_, err = submit(b, controllerB, finalKey, measured)
+		assertPrivateOperationUnavailable(t, err)
+	})
 	got, err := ops.Get(barrierActor(ctx, controllerB, ""), id)
 	if err != nil || !proto.Equal(settled, got) {
 		t.Fatalf("private Operation.Get did not preserve the status receipt: %v (%v)", got, err)
@@ -490,7 +509,6 @@ func TestW5StatusLifecycle(t *testing.T) {
 		close(gate.release)
 		checkBarrierFailure(t, <-result, codes.NotFound, "TARGET_NOT_FOUND")
 	})
-	cancel := &operation.CancelOperationRequest{OperationId: settled.GetId()}
 	_, err = ops.Cancel(barrierActor(ctx, controllerB, ""), cancel)
 	assertPrivateOperationFailure(t, err, codes.FailedPrecondition, "OPERATION_TERMINAL", "operation is already complete", "reread_target")
 	assertPublicHiddenOperation(t, func(method, path string) httpResult {
