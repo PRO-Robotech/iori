@@ -221,7 +221,7 @@ func TestJobAuthorityPlanChecksExactApprovedRender(t *testing.T) {
 	}
 	target.Target.Revision = proto.Int64(gate.Pair.Revision)
 	before := calls
-	if _, err := authority.Plan(t.Context(), gate, key, jobAuthorityDigest); !errors.Is(err, jobledger.ErrDenied) || calls != before {
+	if _, err := authority.Plan(t.Context(), gate, key, jobAuthorityDigest); !errors.Is(err, jobledger.ErrConflict) || calls != before {
 		t.Fatalf("unapproved definition reached renderer: %v, calls %d -> %d", err, before, calls)
 	}
 	cfg.Plans = nil

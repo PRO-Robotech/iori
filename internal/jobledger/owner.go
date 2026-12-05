@@ -155,9 +155,9 @@ func (o *Owner) Seal(ctx context.Context, gate Gate, key Key) (Entry, error) {
 		}
 		// The journal checks the same closed gate when spending the permit.
 		// A later close still has to account for this exact reserved name.
-		claimed, err := o.journal.ClaimFence(ctx, gate, entry.Ticket)
-		if err != nil {
-			return Entry{}, err
+		claimed, claimErr := o.journal.ClaimFence(ctx, gate, entry.Ticket)
+		if claimErr != nil {
+			return Entry{}, claimErr
 		}
 		if claimed {
 			_ = o.backend.InstallFence(ctx, entry.Ticket)
