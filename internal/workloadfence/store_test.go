@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -59,6 +60,13 @@ func TestPostgresWorkloadFenceJournal(t *testing.T) {
 		for _, state := range []FenceState{Installed, Opening, Open} {
 			target.Sequence++
 			target.State = state
+			if state == Installed {
+				target.InstalledAt = time.Now().UTC()
+			}
+			if state == Opening {
+				target.BarrierExpiresAt = time.Now().UTC().Add(time.Minute)
+				target.BarrierDigest = target.Pair.TargetsDigest
+			}
 			requireCAS(first, target, nil)
 		}
 		return target
@@ -288,6 +296,62 @@ func TestPostgresWorkloadFenceAdmission(t *testing.T) {
 type journalTestWAL struct {
 	confirmed atomic.Uint32
 	reject    atomic.Bool
+}
+
+func TestPostgresWorkloadFenceOpeningExpiresInsideJournal(t *testing.T) {
+	ctx := t.Context()
+	config := journalTestConfig(t)
+	journal, err := OpenPostgresStore(ctx, config, new(journalTestWAL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+	fence := Fence{Key: Key{InstallationID: "installation", OwnerID: "owner", TargetID: "slot", Address: store.Address{
+		AccountID: "account", ProjectID: "project", ApplicationID: "iap-00000000000000011", EnvironmentID: "ien-00000000000000021",
+	}}, Pair: Pair{Generation: 1, Revision: 1, TargetsDigest: "sha256:" + strings.Repeat("a", 64)},
+		Object: Object{ClusterID: "cluster", Namespace: "account", NamespaceUID: "namespace-uid", Name: "deployment", UID: "deployment-uid"},
+		Epoch:  1, State: Closing, Gate: "gate"}
+	put := func() Snapshot {
+		t.Helper()
+		fence.Sequence++
+		result, err := journal.CompareAndSwap(ctx, fence.Sequence-1, fence, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	closing := put()
+	fence.State, fence.InstalledAt = Installed, closing.ReadAt
+	installed := put()
+	fence.State, fence.BarrierExpiresAt, fence.BarrierDigest = Opening, installed.ReadAt.Add(time.Second), fence.Pair.TargetsDigest
+	put()
+	if wait := time.Until(fence.BarrierExpiresAt.Add(10 * time.Millisecond)); wait > 0 {
+		time.Sleep(wait)
+	}
+	fence.State, fence.Sequence = Open, fence.Sequence+1
+	if _, err := journal.CompareAndSwap(ctx, fence.Sequence-1, fence, nil); !errors.Is(err, ErrStale) {
+		t.Fatalf("opening after signature expiry: %v", err)
+	}
+
+	// Also exercise the deferred database check with the runtime login and
+	// without the process-level clock or transition validation.
+	tx, err := journal.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	advanced, err := advanceJournal(ctx, tx, fence.Sequence-1, fence, nil)
+	if err != nil || !advanced {
+		t.Fatalf("deferred check fixture did not reach commit: %v, %v", advanced, err)
+	}
+	var databaseError *pgconn.PgError
+	if err := tx.Commit(ctx); !errors.As(err, &databaseError) || databaseError.Code != "23514" {
+		t.Fatalf("database admitted an expired proof: %v", err)
+	}
+	current, err := journal.Read(ctx, fence.Key, "")
+	if err != nil || current.Fence == nil || current.Fence.State != Opening || current.Fence.Sequence != fence.Sequence-1 {
+		t.Fatalf("expired opening changed the durable state: %+v %v", current, err)
+	}
 }
 
 func (*journalTestWAL) Open(_ context.Context, primary store.Primary) (store.WALApproval, error) {

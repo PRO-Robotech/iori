@@ -255,6 +255,21 @@ func checkJournalTransition(current Snapshot, next Fence, command *Command) erro
 		next.Pair.Revision < before.Pair.Revision || next.Epoch < before.Epoch {
 		return ErrConflict
 	}
+	if next.State == Opening || next.State == Open {
+		if !next.hasBarrier() || !next.InstalledAt.Equal(before.InstalledAt) {
+			return ErrInvalid
+		}
+		if next.State != Open || before.State != Open {
+			if !current.ReadAt.Before(next.BarrierExpiresAt) {
+				return ErrStale
+			}
+		}
+		if before.State == Opening || before.State == Open {
+			if !next.BarrierExpiresAt.Equal(before.BarrierExpiresAt) || next.BarrierDigest != before.BarrierDigest {
+				return ErrConflict
+			}
+		}
+	}
 	if next.Pair.Generation == before.Pair.Generation && (next.Pair.TargetsDigest != before.Pair.TargetsDigest ||
 		next.ControllerIdentity != before.ControllerIdentity) {
 		return ErrConflict

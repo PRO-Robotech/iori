@@ -139,7 +139,13 @@ func (o *Owner) AdvanceGate(ctx context.Context, controller string, desired Pair
 	}
 	// An exact gate seal can repeat. Its UID, version and both marker tests
 	// are fixed. A replacement seal requires proof the old version is stale.
-	_ = o.backend.Apply(ctx, fence.Seal.Patch)
+	dispatch := ctx
+	if fence.State == Opening {
+		var cancel context.CancelFunc
+		dispatch, cancel = context.WithDeadline(ctx, fence.BarrierExpiresAt)
+		defer cancel()
+	}
+	_ = o.backend.Apply(dispatch, fence.Seal.Patch)
 	observed, err = o.observeObject(ctx)
 	if err != nil {
 		return Snapshot{}, err

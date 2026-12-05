@@ -136,6 +136,21 @@ BEGIN
         FROM iori_workload_fence.events AS e
         WHERE (e.installation_id, e.account_id, e.project_id, e.application_id, e.environment_id, e.target_id, e.sequence) =
               (OLD.installation_id, OLD.account_id, OLD.project_id, OLD.application_id, OLD.environment_id, OLD.target_id, OLD.sequence);
+        IF saved ->> 'State' IN ('opening', 'open') THEN
+            IF (saved ->> 'State' = 'opening' AND prior ->> 'State' NOT IN ('installed', 'opening'))
+               OR (saved ->> 'State' = 'open' AND prior ->> 'State' NOT IN ('opening', 'open'))
+               OR (saved ->> 'BarrierDigest' ~ '^sha256:[0-9a-f]{64}$') IS NOT TRUE
+               OR saved ->> 'InstalledAt' IS NULL OR saved ->> 'InstalledAt' IS DISTINCT FROM prior ->> 'InstalledAt'
+               OR saved ->> 'BarrierExpiresAt' IS NULL
+               OR (prior ->> 'State' IN ('opening', 'open') AND
+                   (saved ->> 'BarrierDigest' IS DISTINCT FROM prior ->> 'BarrierDigest'
+                    OR saved ->> 'BarrierExpiresAt' IS DISTINCT FROM prior ->> 'BarrierExpiresAt')) THEN
+                RAISE EXCEPTION 'workload fence requires its installed barrier before opening' USING ERRCODE = 'check_violation';
+            END IF;
+            IF prior ->> 'State' <> 'open' AND clock_timestamp() >= (saved ->> 'BarrierExpiresAt')::timestamptz THEN
+                RAISE EXCEPTION 'workload fence barrier expired before opening' USING ERRCODE = 'check_violation';
+            END IF;
+        END IF;
     END IF;
     IF TG_OP = 'UPDATE' AND OLD.pending AND NEW.pending THEN
         IF command_data IS NOT NULL OR saved -> 'Pending' IS DISTINCT FROM prior -> 'Pending' THEN
