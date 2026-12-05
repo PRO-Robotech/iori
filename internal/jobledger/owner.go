@@ -101,6 +101,9 @@ func (o *Owner) Start(ctx context.Context, gate Gate, key Key, definition string
 	if err != nil {
 		return Entry{}, err
 	}
+	if err := o.backend.ValidateRun(ticket, pod); err != nil {
+		return Entry{}, err
+	}
 	entry, dispatch, err := o.journal.Reserve(ctx, ticket)
 	if err != nil {
 		return Entry{}, err
@@ -146,23 +149,31 @@ func (o *Owner) Seal(ctx context.Context, gate Gate, key Key) (Entry, error) {
 		return Entry{}, ErrStale
 	}
 	actual, err := o.recognize(ctx, *entry)
-	if !errors.Is(err, ErrSlotEmpty) {
-		return actual, err
-	}
-	claimed, err := o.journal.ClaimFence(ctx, gate, entry.Ticket)
-	if err != nil {
-		return Entry{}, err
-	}
-	if claimed {
+	if errors.Is(err, ErrSlotEmpty) {
 		if err := o.authority.AuthorizeGate(ctx, SealRun, gate); err != nil {
 			return Entry{}, err
 		}
-		if err := o.checkGate(ctx, gate); err != nil {
+		// The journal checks the same closed gate when spending the permit.
+		// A later close still has to account for this exact reserved name.
+		claimed, err := o.journal.ClaimFence(ctx, gate, entry.Ticket)
+		if err != nil {
 			return Entry{}, err
 		}
-		_ = o.backend.InstallFence(ctx, entry.Ticket)
+		if claimed {
+			_ = o.backend.InstallFence(ctx, entry.Ticket)
+		}
+		actual, err = o.recognize(ctx, *entry)
 	}
-	return o.recognize(ctx, *entry)
+	if err != nil {
+		return Entry{}, err
+	}
+	if err := o.authority.AuthorizeGate(ctx, SealRun, gate); err != nil {
+		return Entry{}, err
+	}
+	if err := o.checkGate(ctx, gate); err != nil {
+		return Entry{}, err
+	}
+	return actual, nil
 }
 
 func (o *Owner) recognize(ctx context.Context, entry Entry) (Entry, error) {

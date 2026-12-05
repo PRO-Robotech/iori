@@ -175,9 +175,11 @@ func (a *JobAuthority) jobDefinition(ctx context.Context, gate jobledger.Gate, k
 			selected = component
 		}
 	}
-	if selected.GetKind() != "job" || selected.GetRunKey() != key.RunKey ||
-		normalized.ComponentFingerprints[key.ComponentID] != definition {
+	if selected.GetKind() != "job" || selected.GetRunKey() != key.RunKey {
 		return JobPlanQuery{}, "", jobledger.ErrDenied
+	}
+	if normalized.ComponentFingerprints[key.ComponentID] != definition {
+		return JobPlanQuery{}, "", jobledger.ErrConflict
 	}
 	image, err := spec.ParseImage(selected.GetImage())
 	if err != nil {

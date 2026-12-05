@@ -44,11 +44,7 @@ func (b *KubernetesBackend) Read(ctx context.Context, ticket Ticket) (Physical, 
 	return Physical{Kind: object.Kind, UID: string(object.UID)}, nil
 }
 
-func (b *KubernetesBackend) Create(ctx context.Context, ticket Ticket, pod json.RawMessage) error {
-	claim, err := b.claim(ticket)
-	if err != nil {
-		return err
-	}
+func validateRunTemplate(ticket Ticket, pod json.RawMessage) error {
 	if ticket.ChangeDigest != "sha256:"+hashBytes(pod) {
 		return ErrDenied
 	}
@@ -61,6 +57,31 @@ func (b *KubernetesBackend) Create(ctx context.Context, ticket Ticket, pod json.
 	if json.Unmarshal(pod, &template) != nil || template.Spec.ServiceAccountName != ticket.Key.Address.ApplicationID ||
 		template.Spec.AutomountServiceAccountToken == nil || *template.Spec.AutomountServiceAccountToken {
 		return ErrDenied
+	}
+	return nil
+}
+
+func (b *KubernetesBackend) ValidateRun(ticket Ticket, pod json.RawMessage) error {
+	claim, err := b.claim(ticket)
+	if err != nil {
+		return err
+	}
+	if err := validateRunTemplate(ticket, pod); err != nil {
+		return err
+	}
+	if err := b.arbiter.ValidateRun(claim, pod); err != nil {
+		return ErrDenied
+	}
+	return nil
+}
+
+func (b *KubernetesBackend) Create(ctx context.Context, ticket Ticket, pod json.RawMessage) error {
+	claim, err := b.claim(ticket)
+	if err != nil {
+		return err
+	}
+	if err := validateRunTemplate(ticket, pod); err != nil {
+		return err
 	}
 	return b.arbiter.Create(ctx, claim, pod)
 }

@@ -11,12 +11,15 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 func TestOwnerSealsNameBeforeDelayedJobCreate(t *testing.T) {
 	owner, _, backend, gate, key := newJobFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	entered, release := make(chan struct{}), make(chan struct{})
 	backend.beforeCreate = func(ctx context.Context) error {
 		close(entered)
@@ -29,15 +32,15 @@ func TestOwnerSealsNameBeforeDelayedJobCreate(t *testing.T) {
 	}
 	result := make(chan error, 1)
 	go func() {
-		_, err := owner.Start(t.Context(), gate, key, fixtureDefinition)
+		_, err := owner.Start(ctx, gate, key, fixtureDefinition)
 		result <- err
 	}()
 	select {
 	case <-entered:
 	case err := <-result:
 		t.Fatalf("Job did not reach dispatch: %v", err)
-	case <-t.Context().Done():
-		t.Fatal(t.Context().Err())
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
 	next := successor(gate)
 	if _, err := owner.Close(t.Context(), next); err != nil {
@@ -110,6 +113,61 @@ func TestOwnerDoesNotRepeatUncertainJobOrFencePermission(t *testing.T) {
 	}
 	if backend.starts.Load() != 0 || backend.fences.Load() != 0 {
 		t.Fatal("a missing durable confirmation dispatched a Kubernetes request")
+	}
+}
+
+func TestOwnerRejectsInvalidTemplateBeforeReservation(t *testing.T) {
+	owner, ledger, backend, gate, key := newJobFixture(t)
+	backend.invalidTemplate = true
+	if _, err := owner.Start(t.Context(), gate, key, fixtureDefinition); !errors.Is(err, ErrDenied) || ledger.entry != nil {
+		t.Fatalf("invalid template spent the permit: entry %+v, error %v", ledger.entry, err)
+	}
+	backend.invalidTemplate = false
+	if entry, err := owner.Start(t.Context(), gate, key, fixtureDefinition); err != nil || entry.State != Created || backend.starts.Load() != 1 {
+		t.Fatalf("corrected template was not dispatched once: %+v, error %v", entry, err)
+	}
+}
+
+func TestOwnerKeepsFencePermitWhenAuthorityIsUnavailable(t *testing.T) {
+	owner, ledger, backend, gate, key := newJobFixture(t)
+	ledger.loseReservation = true
+	if _, err := owner.Start(t.Context(), gate, key, fixtureDefinition); !errors.Is(err, ErrUnavailable) {
+		t.Fatal(err)
+	}
+	next := successor(gate)
+	if _, err := owner.Close(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	owner.authority = &failingSealAuthority{}
+	if _, err := owner.Seal(t.Context(), next, key); !errors.Is(err, ErrUnavailable) || ledger.entry.FenceClaimed {
+		t.Fatalf("temporary failure spent the fence permit: entry %+v, error %v", ledger.entry, err)
+	}
+	if entry, err := owner.Seal(t.Context(), next, key); err != nil || entry.State != Fenced || backend.fences.Load() != 1 {
+		t.Fatalf("restored authority did not permit exactly one fence: %+v, error %v", entry, err)
+	}
+}
+
+func TestOwnerRechecksGateBeforeReturningSealResult(t *testing.T) {
+	owner, ledger, backend, gate, key := newJobFixture(t)
+	ledger.loseReservation = true
+	if _, err := owner.Start(t.Context(), gate, key, fixtureDefinition); !errors.Is(err, ErrUnavailable) {
+		t.Fatal(err)
+	}
+	next := successor(gate)
+	if _, err := owner.Close(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	newer := successor(next)
+	backend.beforeFence = func(ctx context.Context) {
+		if _, err := owner.Close(ctx, newer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if entry, err := owner.Seal(t.Context(), next, key); !errors.Is(err, ErrStale) || entry != (Entry{}) {
+		t.Fatalf("displaced controller received a positive result: %+v, error %v", entry, err)
+	}
+	if entry, err := owner.Seal(t.Context(), newer, key); err != nil || entry.State != Fenced || backend.fences.Load() != 1 {
+		t.Fatalf("latest controller did not recover the original fence: %+v, error %v", entry, err)
 	}
 }
 
@@ -237,8 +295,17 @@ type fixtureBackend struct {
 	mu                sync.Mutex
 	object            Physical
 	beforeCreate      func(context.Context) error
+	beforeFence       func(context.Context)
+	invalidTemplate   bool
 	loseStartResponse bool
 	starts, fences    atomic.Int32
+}
+
+func (b *fixtureBackend) ValidateRun(Ticket, json.RawMessage) error {
+	if b.invalidTemplate {
+		return ErrDenied
+	}
+	return nil
 }
 
 func (b *fixtureBackend) Read(context.Context, Ticket) (Physical, error) {
@@ -266,8 +333,11 @@ func (b *fixtureBackend) Create(ctx context.Context, _ Ticket, _ json.RawMessage
 	return nil
 }
 
-func (b *fixtureBackend) InstallFence(context.Context, Ticket) error {
+func (b *fixtureBackend) InstallFence(ctx context.Context, _ Ticket) error {
 	b.fences.Add(1)
+	if b.beforeFence != nil {
+		b.beforeFence(ctx)
+	}
 	return b.install(Physical{UID: "sentinel-uid", Kind: PhysicalFence})
 }
 
@@ -282,6 +352,21 @@ func (b *fixtureBackend) install(object Physical) error {
 }
 
 type fixtureAuthority struct{}
+
+type failingSealAuthority struct {
+	fixtureAuthority
+	checks int
+}
+
+func (a *failingSealAuthority) AuthorizeGate(_ context.Context, action Action, _ Gate) error {
+	if action == SealRun {
+		a.checks++
+		if a.checks == 2 {
+			return ErrUnavailable
+		}
+	}
+	return nil
+}
 
 func (fixtureAuthority) AuthorizeGate(context.Context, Action, Gate) error { return nil }
 

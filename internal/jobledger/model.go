@@ -101,6 +101,8 @@ type Journal interface {
 // Backend addresses only its installed cluster and Namespace UID. Read may
 // return ErrSlotEmpty only for authoritative absence in that same namespace.
 type Backend interface {
+	// ValidateRun checks immutable input locally before reserving a dispatch.
+	ValidateRun(Ticket, json.RawMessage) error
 	Read(context.Context, Ticket) (Physical, error)
 	Create(context.Context, Ticket, json.RawMessage) error
 	InstallFence(context.Context, Ticket) error

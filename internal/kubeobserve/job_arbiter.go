@@ -122,15 +122,23 @@ func (a *JobArbiter) Read(ctx context.Context, claim JobClaim) (JobObject, error
 	return object, nil
 }
 
-// Create sends a single live create using the trusted renderer's PodTemplate.
-// A fresh Read resolves the outcome independently of the write response.
-func (a *JobArbiter) Create(ctx context.Context, claim JobClaim, template json.RawMessage) error {
+// ValidateRun checks locally whether Create can use the claim and template.
+func (a *JobArbiter) ValidateRun(claim JobClaim, template json.RawMessage) error {
 	if err := a.validate(claim); err != nil {
 		return err
 	}
 	podSpec, err := jobPodSpec(template)
 	if err != nil || !neverRestart(podSpec) {
 		return ErrInvalidJobQuery
+	}
+	return nil
+}
+
+// Create sends a single live create using the trusted renderer's PodTemplate.
+// A fresh Read resolves the outcome independently of the write response.
+func (a *JobArbiter) Create(ctx context.Context, claim JobClaim, template json.RawMessage) error {
+	if err := a.ValidateRun(claim, template); err != nil {
+		return err
 	}
 	return a.create(ctx, claim, JobKindRun, template)
 }

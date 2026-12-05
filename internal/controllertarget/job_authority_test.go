@@ -153,7 +153,7 @@ func TestJobAuthorityRunChecksWholeSavedSpecAndFullJobInventory(t *testing.T) {
 		}, jobledger.ErrDenied},
 		{"different definition", func(_ *ioriv1.ControllerTarget, _ *jobledger.Gate, _ *jobledger.Key, d *string) {
 			*d = jobAuthorityDigest
-		}, jobledger.ErrDenied},
+		}, jobledger.ErrConflict},
 		{"wrong component kind", func(r *ioriv1.ControllerTarget, _ *jobledger.Gate, k *jobledger.Key, d *string) {
 			k.ComponentID = "worker"
 			*d = r.Current.ComponentFingerprints[1].Fingerprint
