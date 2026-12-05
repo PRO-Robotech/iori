@@ -22,10 +22,12 @@ PLATFORM = {"os": "linux", "architecture": "amd64"}
 LAUNCH_INIT = "iori-launch-init"
 LAUNCH_ADMISSION = "iori-launch-admission"
 WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
+WORKLOAD_EFFECT_OWNER = "iori-workload-effect-owner"
 V5_IMAGES = (
     "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
 )
 V9_IMAGES = (*V5_IMAGES, LAUNCH_INIT, LAUNCH_ADMISSION)
+V10_IMAGES = (*V9_IMAGES, WORKLOAD_PLAN_OWNER)
 IMAGES = {
     1: ("iori-portal", "iori-migrate"),
     2: ("iori-portal", "iori-migrate", "iori-registry-owner"),
@@ -36,12 +38,13 @@ IMAGES = {
     7: V5_IMAGES,
     8: (*V5_IMAGES, LAUNCH_INIT),
     9: V9_IMAGES,
-    10: (*V9_IMAGES, WORKLOAD_PLAN_OWNER),
+    10: V10_IMAGES,
+    11: (*V10_IMAGES, WORKLOAD_EFFECT_OWNER),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 NATIVE_COMPONENTS = {
     6: ("iori", "iori-admin"), 7: V7_NATIVE_COMPONENTS, 8: V7_NATIVE_COMPONENTS, 9: V7_NATIVE_COMPONENTS,
-    10: V7_NATIVE_COMPONENTS,
+    10: V7_NATIVE_COMPONENTS, 11: V7_NATIVE_COMPONENTS,
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -50,6 +53,7 @@ KANAME_CONTRACTS = {
 API_CONTRACTS = {"protobuf": "contracts/iori.pb", "openapi": "contracts/openapi-v1.yaml"}
 WORKLOAD_CONTRACT = "contracts/workload-readback.sql"
 WORKLOAD_PLANS_CONTRACT = "contracts/workload-plans.sql"
+WORKLOAD_FENCE_CONTRACT = "contracts/workload-fence.sql"
 MIGRATION = r"([0-9]{14})_[a-z0-9_]+\.sql"
 
 
@@ -180,6 +184,8 @@ def verify_contracts(contracts, checksums, version):
         expected = {**API_CONTRACTS, **KANAME_CONTRACTS, "workloadReadback": WORKLOAD_CONTRACT}
         if version >= 10:
             expected["workloadPlans"] = WORKLOAD_PLANS_CONTRACT
+        if version >= 11:
+            expected["workloadFence"] = WORKLOAD_FENCE_CONTRACT
         actual = {name for name in checksums if name.startswith("contracts/")}
         require(isinstance(contracts, dict) and set(contracts) == set(expected) and actual == set(expected.values()),
                 "unexpected release contract inventory")
@@ -190,7 +196,8 @@ def verify_contracts(contracts, checksums, version):
         return
 
     require("workloadReadback" not in contracts and WORKLOAD_CONTRACT not in checksums
-            and "workloadPlans" not in contracts and WORKLOAD_PLANS_CONTRACT not in checksums,
+            and "workloadPlans" not in contracts and WORKLOAD_PLANS_CONTRACT not in checksums
+            and "workloadFence" not in contracts and WORKLOAD_FENCE_CONTRACT not in checksums,
             "unexpected release contract inventory")
     for key, path in API_CONTRACTS.items():
         verify_evidence(contracts[key], path, checksums)

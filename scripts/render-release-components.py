@@ -18,10 +18,12 @@ REPOSITORY_PATH = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
 PLATFORM = {"os": "linux", "architecture": "amd64"}
 LAUNCH_ADMISSION = "iori-launch-admission"
 WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
+WORKLOAD_EFFECT_OWNER = "iori-workload-effect-owner"
 V5_IMAGES = {
     "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
 }
 V9_IMAGES = V5_IMAGES | {LAUNCH_ADMISSION}
+V10_IMAGES = V9_IMAGES | {WORKLOAD_PLAN_OWNER}
 RENDERABLE_IMAGES = {
     1: {"iori-portal", "iori-migrate"},
     2: {"iori-portal", "iori-migrate", "iori-registry-owner"},
@@ -32,12 +34,13 @@ RENDERABLE_IMAGES = {
     7: V5_IMAGES,
     8: V5_IMAGES,
     9: V9_IMAGES,
-    10: V9_IMAGES | {WORKLOAD_PLAN_OWNER},
+    10: V10_IMAGES,
+    11: V10_IMAGES | {WORKLOAD_EFFECT_OWNER},
 }
 V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
 NATIVE_COMPONENTS = {
     6: {"iori", "iori-admin"}, 7: V7_NATIVE_COMPONENTS, 8: V7_NATIVE_COMPONENTS, 9: V7_NATIVE_COMPONENTS,
-    10: V7_NATIVE_COMPONENTS,
+    10: V7_NATIVE_COMPONENTS, 11: V7_NATIVE_COMPONENTS,
 }
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"
@@ -47,6 +50,8 @@ WAL_OWNER_MOUNT = "/var/run/iori/wal-owner"
 VAULT_ROLE_OWNER_MOUNT = "/var/run/iori/vault-role-owner"
 WORKLOAD_READBACK_MOUNT = "/var/run/iori/workload-readback"
 WORKLOAD_PLAN_OWNER_MOUNT = "/var/run/iori/workload-plan-owner"
+WORKLOAD_EFFECT_OWNER_MOUNT = "/var/run/iori/workload-effect-owner"
+WORKLOAD_EFFECT_OWNER_TOKEN = "kubernetes-token"
 LAUNCH_ADMISSION_MOUNT = "/var/run/iori/launch-admission"
 
 
@@ -223,6 +228,21 @@ def workload_service(args, revision, digest):
     return https_service(args, revision, digest, ports=(("reader", 8443, 8443), ("publisher", 9443, 9443)))
 
 
+def workload_effect_owner(args, revision, digest):
+    resources = https_service(args, revision, digest, ports=(("reader", 8443, 8443), ("controller", 9443, 9443)))
+    pod = resources["items"][0]["spec"]["template"]["spec"]
+    sources = [{"secret": {"name": args.secret}}]
+    pod["volumes"] = [{"name": "material", "projected": {"defaultMode": 0o440, "sources": sources}}]
+    if args.kubernetes_token_audience:
+        pod["serviceAccountName"] = args.service_account
+        sources.append({"serviceAccountToken": {
+            "audience": args.kubernetes_token_audience,
+            "expirationSeconds": 600,
+            "path": WORKLOAD_EFFECT_OWNER_TOKEN,
+        }})
+    return resources
+
+
 def launch_admission(args, revision, digest):
     return https_service(args, revision, digest, replicas=2, rolling_update=True)
 
@@ -307,6 +327,22 @@ def main():
         workload.add_argument("--name", type=lambda value: service_name(value, 63 - len("-publisher")),
                               default=component, help="reader Service and Deployment name, up to 53 characters")
         workload.set_defaults(service_type="ClusterIP", mount=mount, config_file="config.json")
+    workload_effect_parser = subparsers.add_parser(
+        "workload-effect-owner", help="render the private workload fence reader and controller",
+    )
+    workload_effect_parser.add_argument("--name", type=lambda value: service_name(value, 63 - len("-controller")),
+                                        default=WORKLOAD_EFFECT_OWNER,
+                                        help="reader Service and Deployment name, up to 52 characters")
+    workload_effect_parser.add_argument(
+        "--service-account", type=lambda value: checked_name(value, DNS_SUBDOMAIN, 253, "a ServiceAccount DNS name"),
+        help="dedicated ServiceAccount with the preinstalled workload slot permissions",
+    )
+    workload_effect_parser.add_argument(
+        "--kubernetes-token-audience",
+        type=lambda value: checked_name(value, r"[\x21-\x7e]+", 1024, "a nonempty token audience without whitespace"),
+        help=f"audience for the optional projected token written to {WORKLOAD_EFFECT_OWNER_MOUNT}/{WORKLOAD_EFFECT_OWNER_TOKEN}",
+    )
+    workload_effect_parser.set_defaults(service_type="ClusterIP", mount=WORKLOAD_EFFECT_OWNER_MOUNT, config_file="config.json")
     admission_parser = subparsers.add_parser("launch-admission", help="render the private launcher admission Deployment and Service")
     admission_parser.add_argument("--name", type=service_name, default=LAUNCH_ADMISSION)
     admission_parser.set_defaults(service_type="ClusterIP", mount=LAUNCH_ADMISSION_MOUNT, config_file="launch-admission.json")
@@ -319,6 +355,7 @@ def main():
         (vault_parser, "iori-vault-role-owner", https_service),
         (workload_parser, "iori-workload-readback", workload_service),
         (workload_plans_parser, WORKLOAD_PLAN_OWNER, workload_service),
+        (workload_effect_parser, WORKLOAD_EFFECT_OWNER, workload_effect_owner),
         (admission_parser, LAUNCH_ADMISSION, launch_admission),
         (migrate_parser, "iori-migrate", migrate),
     ):
@@ -329,6 +366,8 @@ def main():
         subparser.add_argument("--pull-secret", type=secret_name, help="Secret for private registry image pulls")
         subparser.set_defaults(component=component, render=render)
     args = parser.parse_args()
+    if args.operation == "workload-effect-owner" and bool(args.service_account) != bool(args.kubernetes_token_audience):
+        workload_effect_parser.error("--service-account and --kubernetes-token-audience must be set together")
     try:
         revision, digest = release_image(args.release, args.component)
     except (OSError, ValueError, KeyError, TypeError) as error:

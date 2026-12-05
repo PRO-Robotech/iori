@@ -31,8 +31,10 @@ LAUNCH_PATH = "bin/iori-launch"
 LAUNCH_INIT = "iori-launch-init"
 LAUNCH_ADMISSION = "iori-launch-admission"
 WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
+WORKLOAD_EFFECT_OWNER = "iori-workload-effect-owner"
 WORKLOAD_CONTRACT = "contracts/workload-readback.sql"
 WORKLOAD_PLANS_CONTRACT = "contracts/workload-plans.sql"
+WORKLOAD_FENCE_CONTRACT = "contracts/workload-fence.sql"
 V4_COMPONENTS = ("iori", "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", OWNER)
 V5_COMPONENTS = (*V4_COMPONENTS, WORKLOAD)
 V6_COMPONENTS = (*V5_COMPONENTS, ADMIN)
@@ -40,6 +42,7 @@ V7_COMPONENTS = (*V6_COMPONENTS, LAUNCH)
 V8_COMPONENTS = (*V7_COMPONENTS, LAUNCH_INIT)
 V9_COMPONENTS = (*V8_COMPONENTS, LAUNCH_ADMISSION)
 V10_COMPONENTS = (*V9_COMPONENTS, WORKLOAD_PLAN_OWNER)
+V11_COMPONENTS = (*V10_COMPONENTS, WORKLOAD_EFFECT_OWNER)
 
 
 class ReleaseComponentsTest(unittest.TestCase):
@@ -54,7 +57,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         (self.bundle / "evidence").mkdir(parents=True)
         (self.bundle / "contracts").mkdir()
         (self.bundle / "contracts/iori.pb").write_bytes(b"fixture descriptor\n")
-        for name in (*V7_COMPONENTS, LAUNCH_ADMISSION, WORKLOAD_PLAN_OWNER):
+        for name in (*V7_COMPONENTS, LAUNCH_ADMISSION, WORKLOAD_PLAN_OWNER, WORKLOAD_EFFECT_OWNER):
             (binaries / name).write_text(f"fixture executable for {name}\n", encoding="ascii")
             (self.bundle / "evidence" / f"{name}.go-version-m.txt").write_text("fixture build info\n", encoding="ascii")
         result = self.run_script("build-release-oci.py", SCRIPTS.parent, binaries, self.bundle,
@@ -98,7 +101,16 @@ class ReleaseComponentsTest(unittest.TestCase):
             contract = self.metadata["contracts"].pop(name)
             (self.bundle / contract["path"]).unlink()
 
+    def downgrade_to_v10(self):
+        self.remove_component(WORKLOAD_EFFECT_OWNER)
+        del self.metadata["contracts"]["workloadFence"]
+        (self.bundle / WORKLOAD_FENCE_CONTRACT).unlink()
+        self.metadata["version"] = 10
+        self.update_bundle()
+
     def downgrade_to_v9(self):
+        if self.metadata["version"] > 10:
+            self.downgrade_to_v10()
         self.remove_component(WORKLOAD_PLAN_OWNER)
         del self.metadata["contracts"]["workloadPlans"]
         (self.bundle / WORKLOAD_PLANS_CONTRACT).unlink()
@@ -158,30 +170,56 @@ class ReleaseComponentsTest(unittest.TestCase):
         (self.bundle / "oci" / name / "index.json").write_text(json.dumps(index), encoding="utf-8")
         self.update_bundle()
 
-    def test_v10_contains_verified_workload_plan_owner_image_and_database_contract(self):
-        self.assertEqual(self.metadata["version"], 10)
-        self.assertEqual(set(self.metadata["components"]), set(V10_COMPONENTS))
+    def assert_verified_image_and_database_contract(self, owner, contract, filename, key):
         self.assertEqual({path.name for path in (self.bundle / "bin").iterdir()}, {"iori", ADMIN, LAUNCH})
-        component = self.metadata["components"][WORKLOAD_PLAN_OWNER]
-        self.assertEqual(component["path"], f"oci/{WORKLOAD_PLAN_OWNER}")
-        self.assertEqual(component["buildInfo"]["path"], f"evidence/{WORKLOAD_PLAN_OWNER}.go-version-m.txt")
-        descriptor, = self.image_index(WORKLOAD_PLAN_OWNER)["manifests"]
+        component = self.metadata["components"][owner]
+        self.assertEqual(component["path"], f"oci/{owner}")
+        self.assertEqual(component["buildInfo"]["path"], f"evidence/{owner}.go-version-m.txt")
+        descriptor, = self.image_index(owner)["manifests"]
         self.assertEqual(component["digest"], descriptor["digest"])
-        manifest = json.loads(self.image_blob(WORKLOAD_PLAN_OWNER, descriptor).read_bytes())
-        config = json.loads(self.image_blob(WORKLOAD_PLAN_OWNER, manifest["config"]).read_bytes())
-        self.assertEqual(config["config"]["Entrypoint"], [f"/{WORKLOAD_PLAN_OWNER}"])
+        manifest = json.loads(self.image_blob(owner, descriptor).read_bytes())
+        config = json.loads(self.image_blob(owner, manifest["config"]).read_bytes())
+        self.assertEqual(config["config"]["Entrypoint"], [f"/{owner}"])
         self.assertEqual(config["config"]["User"], "65532:65532")
-        data = (self.bundle / WORKLOAD_PLANS_CONTRACT).read_bytes()
-        source = SCRIPTS.parent / "deploy/postgresql/20261205075400_workload_plans.sql"
+        data = (self.bundle / contract).read_bytes()
+        source = SCRIPTS.parent / "deploy/postgresql" / filename
         self.assertEqual(data, source.read_bytes())
-        self.assertEqual(self.metadata["contracts"]["workloadPlans"], {
-            "path": WORKLOAD_PLANS_CONTRACT, "sha256": hashlib.sha256(data).hexdigest(),
+        self.assertEqual(self.metadata["contracts"][key], {
+            "path": contract, "sha256": hashlib.sha256(data).hexdigest(),
         })
         result = self.verify()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"{WORKLOAD_PLAN_OWNER} {component['digest']}", result.stdout)
+        self.assertIn(f"{owner} {component['digest']}", result.stdout)
+
+    def test_v11_contains_verified_workload_effect_owner_image_and_database_contract(self):
+        self.assertEqual(self.metadata["version"], 11)
+        self.assertEqual(set(self.metadata["components"]), set(V11_COMPONENTS))
+        self.assert_verified_image_and_database_contract(WORKLOAD_EFFECT_OWNER, WORKLOAD_FENCE_CONTRACT,
+                                                         "20261205082600_workload_fence.sql", "workloadFence")
+
+    def test_v10_contains_verified_workload_plan_owner_image_and_database_contract(self):
+        self.downgrade_to_v10()
+        self.assertEqual(set(self.metadata["components"]), set(V10_COMPONENTS))
+        self.assert_verified_image_and_database_contract(WORKLOAD_PLAN_OWNER, WORKLOAD_PLANS_CONTRACT,
+                                                         "20261205075400_workload_plans.sql", "workloadPlans")
+
+    def test_v11_requires_workload_effect_owner_and_v10_rejects_it(self):
+        self.metadata["version"] = 10
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+        self.downgrade_to_v10()
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{WORKLOAD_EFFECT_OWNER} is absent from component release metadata version 10",
+                      self.render("workload-effect-owner").stderr)
+        self.metadata["version"] = 11
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
 
     def test_v10_requires_workload_plan_owner_and_v9_rejects_it(self):
+        self.downgrade_to_v10()
         self.metadata["version"] = 9
         self.update_bundle()
         self.assertIn("unexpected release components", self.verify().stderr)
@@ -196,17 +234,31 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected release components", self.verify().stderr)
         self.assertIn("unexpected release components", self.render().stderr)
 
-    def test_v10_requires_and_verifies_workload_plans_contract(self):
-        contract = self.bundle / WORKLOAD_PLANS_CONTRACT
+    def assert_requires_and_verifies_contract(self, path, key):
+        contract = self.bundle / path
         contract.write_bytes(contract.read_bytes() + b"-- changed after release evidence was generated\n")
         self.update_bundle()
-        self.assertIn(f"release evidence does not match bundle: {WORKLOAD_PLANS_CONTRACT}", self.verify().stderr)
-        del self.metadata["contracts"]["workloadPlans"]
+        self.assertIn(f"release evidence does not match bundle: {path}", self.verify().stderr)
+        del self.metadata["contracts"][key]
         contract.unlink()
         self.update_bundle()
         self.assertIn("unexpected release contract inventory", self.verify().stderr)
 
+    def test_v11_requires_and_verifies_workload_fence_contract(self):
+        self.assert_requires_and_verifies_contract(WORKLOAD_FENCE_CONTRACT, "workloadFence")
+
+    def test_v10_requires_and_verifies_workload_plans_contract(self):
+        self.downgrade_to_v10()
+        self.assert_requires_and_verifies_contract(WORKLOAD_PLANS_CONTRACT, "workloadPlans")
+
+    def test_v10_rejects_v11_workload_fence_contract(self):
+        self.remove_component(WORKLOAD_EFFECT_OWNER)
+        self.metadata["version"] = 10
+        self.update_bundle()
+        self.assertIn("unexpected release contract inventory", self.verify().stderr)
+
     def test_v9_rejects_v10_workload_plans_contract(self):
+        self.downgrade_to_v10()
         self.remove_component(WORKLOAD_PLAN_OWNER)
         self.metadata["version"] = 9
         self.update_bundle()
@@ -268,7 +320,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_rejects_changed_runtime_after_rehashing_oci_graph(LAUNCH_ADMISSION)
 
     def test_v10_rejects_changed_workload_plan_owner_runtime_after_rehashing_oci_graph(self):
+        self.downgrade_to_v10()
         self.assert_rejects_changed_runtime_after_rehashing_oci_graph(WORKLOAD_PLAN_OWNER)
+
+    def test_v11_rejects_changed_workload_effect_owner_runtime_after_rehashing_oci_graph(self):
+        self.assert_rejects_changed_runtime_after_rehashing_oci_graph(WORKLOAD_EFFECT_OWNER)
 
     def test_v8_contains_distinct_launcher_image_with_native_executable(self):
         self.downgrade_to_v8()
@@ -500,7 +556,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (11, "10", 10.0, True):
+        for version in (12, "11", 11.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -668,16 +724,16 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(container["volumeMounts"], [{"name": "material", "mountPath": mount, "readOnly": True}])
         self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
 
-    def assert_workload_services(self, operation, component):
+    def assert_workload_services(self, operation, component, other_port="publisher"):
         result = self.render(operation)
         self.assertEqual(result.returncode, 0, result.stderr)
-        deployment, reader, publisher = json.loads(result.stdout)["items"]
-        self.assertEqual((deployment["kind"], reader["kind"], publisher["kind"]), ("Deployment", "Service", "Service"))
+        deployment, reader, secondary = json.loads(result.stdout)["items"]
+        self.assertEqual((deployment["kind"], reader["kind"], secondary["kind"]), ("Deployment", "Service", "Service"))
         self.assertEqual(deployment["metadata"]["name"], component)
         selector = {"app.kubernetes.io/name": component, "app.kubernetes.io/instance": component}
         self.assertEqual(deployment["spec"]["selector"]["matchLabels"], selector)
         for service, name, port_name, port in ((reader, component, "reader", 8443),
-                                                (publisher, f"{component}-publisher", "publisher", 9443)):
+                                                (secondary, f"{component}-{other_port}", other_port, 9443)):
             self.assertEqual(service["metadata"]["name"], name)
             self.assertEqual(service["spec"]["type"], "ClusterIP")
             self.assertEqual(service["spec"]["selector"], selector)
@@ -686,25 +742,68 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertFalse(pod["automountServiceAccountToken"])
         self.assertTrue(pod["securityContext"]["runAsNonRoot"])
         self.assertEqual(pod["securityContext"]["fsGroup"], 65532)
-        self.assertEqual(pod["volumes"], [{"name": "material", "secret": {
-            "secretName": f"{component}-material", "defaultMode": 0o440,
-        }}])
         container, = pod["containers"]
         digest = self.metadata["components"][component]["digest"]
         self.assertEqual(container["image"], f"registry.example/{component}@{digest}")
         self.assertEqual(container["ports"], [{"name": "reader", "containerPort": 8443, "protocol": "TCP"},
-                                              {"name": "publisher", "containerPort": 9443, "protocol": "TCP"}])
+                                              {"name": other_port, "containerPort": 9443, "protocol": "TCP"}])
         mount = f"/var/run/iori/{operation}"
         self.assertEqual(container["args"], ["--config", f"{mount}/config.json"])
         self.assertEqual(container["volumeMounts"], [{"name": "material", "mountPath": mount, "readOnly": True}])
         self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
+        return pod
+
+    def assert_secret_material(self, pod, component):
+        self.assertEqual(pod["volumes"], [{"name": "material", "secret": {
+            "secretName": f"{component}-material", "defaultMode": 0o440,
+        }}])
 
     def test_workload_reader_renders_two_private_services_and_protected_material(self):
-        self.assert_workload_services("workload-readback", WORKLOAD)
+        pod = self.assert_workload_services("workload-readback", WORKLOAD)
+        self.assert_secret_material(pod, WORKLOAD)
 
     def test_workload_plan_owner_renders_two_private_services_and_protected_material(self):
-        self.assert_workload_services("workload-plan-owner", WORKLOAD_PLAN_OWNER)
+        pod = self.assert_workload_services("workload-plan-owner", WORKLOAD_PLAN_OWNER)
+        self.assert_secret_material(pod, WORKLOAD_PLAN_OWNER)
         self.assertEqual(self.render("workload-plan-owner", "--service-type", "LoadBalancer").returncode, 2)
+
+    def test_workload_effect_owner_renders_two_private_services_and_protected_material(self):
+        pod = self.assert_workload_services("workload-effect-owner", WORKLOAD_EFFECT_OWNER, other_port="controller")
+        self.assertNotIn("serviceAccountName", pod)
+        self.assertEqual(pod["volumes"], [{"name": "material", "projected": {
+            "defaultMode": 0o440, "sources": [{"secret": {"name": f"{WORKLOAD_EFFECT_OWNER}-material"}}],
+        }}])
+        self.assertEqual(pod["securityContext"]["runAsUser"], 65532)
+        self.assertEqual(pod["securityContext"]["runAsGroup"], 65532)
+        container, = pod["containers"]
+        self.assertFalse(container["securityContext"]["allowPrivilegeEscalation"])
+        self.assertEqual(container["securityContext"]["capabilities"], {"drop": ["ALL"]})
+        for service_type in ("LoadBalancer", "NodePort"):
+            self.assertEqual(self.render("workload-effect-owner", "--service-type", service_type).returncode, 2)
+
+    def test_workload_effect_owner_projects_token_only_for_explicit_account_and_audience(self):
+        service_account = ("--service-account", "workload-slot-operator")
+        audience = ("--kubernetes-token-audience", "https://kubernetes.default.svc")
+        for incomplete in (service_account, audience):
+            with self.subTest(incomplete=incomplete):
+                result = self.render("workload-effect-owner", *incomplete)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("must be set together", result.stderr)
+        result = self.render("workload-effect-owner", *service_account, *audience,
+                             "--name", "a" * 52, "--secret", "owner-profile")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deployment, _, controller = json.loads(result.stdout)["items"]
+        self.assertEqual(controller["metadata"]["name"], "a" * 52 + "-controller")
+        pod = deployment["spec"]["template"]["spec"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertEqual(pod["serviceAccountName"], service_account[1])
+        self.assertEqual(pod["volumes"], [{"name": "material", "projected": {
+            "defaultMode": 0o440, "sources": [
+                {"secret": {"name": "owner-profile"}},
+                {"serviceAccountToken": {"audience": audience[1], "expirationSeconds": 600, "path": "kubernetes-token"}},
+            ],
+        }}])
+        self.assertEqual(self.render("workload-effect-owner", "--name", "a" * 53).returncode, 2)
 
     def test_workload_service_names_have_space_for_publisher_service(self):
         for operation in ("workload-readback", "workload-plan-owner"):
@@ -757,7 +856,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component(V9_COMPONENTS)
 
     def test_v10_signed_evidence_requires_workload_plan_owner_sbom_and_provenance(self):
+        self.downgrade_to_v10()
         self.assert_signed_evidence_requires_component(V10_COMPONENTS)
+
+    def test_v11_signed_evidence_requires_workload_effect_owner_sbom_and_provenance(self):
+        self.assert_signed_evidence_requires_component(V11_COMPONENTS)
 
     def assert_provenance_binds_image_name_and_manifest_digest(self, component, other_name, other_digest):
         verify_statement = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["verify_statement"]
@@ -796,8 +899,15 @@ class ReleaseComponentsTest(unittest.TestCase):
         )
 
     def test_v10_provenance_binds_workload_plan_owner_image_name_and_manifest_digest(self):
+        self.downgrade_to_v10()
         self.assert_provenance_binds_image_name_and_manifest_digest(
             WORKLOAD_PLAN_OWNER, WORKLOAD, self.metadata["components"][WORKLOAD]["digest"].removeprefix("sha256:"),
+        )
+
+    def test_v11_provenance_binds_workload_effect_owner_image_name_and_manifest_digest(self):
+        plan_owner = self.metadata["components"][WORKLOAD_PLAN_OWNER]
+        self.assert_provenance_binds_image_name_and_manifest_digest(
+            WORKLOAD_EFFECT_OWNER, WORKLOAD_PLAN_OWNER, plan_owner["digest"].removeprefix("sha256:"),
         )
 
     def assert_sbom_build_scans_every_component(self, components):
@@ -838,7 +948,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_build_scans_every_component(V9_COMPONENTS)
 
     def test_v10_sbom_build_scans_every_component(self):
+        self.downgrade_to_v10()
         self.assert_sbom_build_scans_every_component(V10_COMPONENTS)
+
+    def test_v11_sbom_build_scans_every_component(self):
+        self.assert_sbom_build_scans_every_component(V11_COMPONENTS)
 
     def assert_sbom_reconciles_go_target_under_image_subject(self, component, command):
         generate = runpy.run_path(str(SCRIPTS / "build-release-sbom.py"))["generate"]
@@ -877,7 +991,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_reconciles_go_target_under_image_subject(LAUNCH_ADMISSION, LAUNCH_ADMISSION)
 
     def test_v10_sbom_reconciles_workload_plan_owner_target_under_image_subject(self):
+        self.downgrade_to_v10()
         self.assert_sbom_reconciles_go_target_under_image_subject(WORKLOAD_PLAN_OWNER, WORKLOAD_PLAN_OWNER)
+
+    def test_v11_sbom_reconciles_workload_effect_owner_target_under_image_subject(self):
+        self.assert_sbom_reconciles_go_target_under_image_subject(WORKLOAD_EFFECT_OWNER, WORKLOAD_EFFECT_OWNER)
 
 
 if __name__ == "__main__":
