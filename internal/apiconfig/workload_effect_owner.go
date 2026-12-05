@@ -79,8 +79,8 @@ type effectRendering struct {
 	VaultTLSSecret   string `json:"vaultTlsSecret,omitempty"`
 	VaultTLSCAFile   string `json:"vaultTlsCaFile,omitempty"`
 	RuntimeClassName string `json:"runtimeClassName,omitempty"`
-	RunAsUser        int64  `json:"runAsUser"`
-	RunAsGroup       int64  `json:"runAsGroup"`
+	RunAsUser        int    `json:"runAsUser"`
+	RunAsGroup       int    `json:"runAsGroup"`
 }
 
 type effectSigner struct {
@@ -182,7 +182,7 @@ func (cfg workloadEffectConfiguration) openOwner(ctx context.Context) (*workload
 	renderer, err := deploymentrender.New(deploymentrender.Config{Key: key, Object: object, ComponentID: slot.ComponentID,
 		ServiceAccountUID: slot.ServiceAccountUID, CarrierImage: render.CarrierImage, VaultAgentImage: render.VaultAgentImage,
 		VaultAddress: render.VaultAddress, VaultTLSSecret: render.VaultTLSSecret, VaultTLSCAFile: render.VaultTLSCAFile,
-		RuntimeClassName: render.RuntimeClassName, Labels: slot.SelectorLabels, RunAsUser: render.RunAsUser, RunAsGroup: render.RunAsGroup,
+		RuntimeClassName: render.RuntimeClassName, Labels: slot.SelectorLabels, RunAsUser: int64(render.RunAsUser), RunAsGroup: int64(render.RunAsGroup),
 		ImageSource: images})
 	if err != nil {
 		return nil, nil, nil, err
