@@ -1,0 +1,185 @@
+//go:build unix
+
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/jobadmission"
+)
+
+func TestOpenJobEffectOwnerIsolatesItsThreeTLSListeners(t *testing.T) {
+	directory := protectedFixtureDir(t)
+	database := effectTestDatabase(t, directory, "iori_job_effect_startup_test", "iori_job_effect_startup_login",
+		"iori_job_ledger_runtime", "20261205130000_job_ledger.sql", "20261205140000_job_outcomes.sql")
+	caFile, caKey := writeTLSFiles(t, directory)
+	server := effectTestCertificate(t, directory, caFile, caKey, "job-server", effectTestServerURI, x509.ExtKeyUsageServerAuth, 2)
+	issue := func(name, uri string, serial int64) MTLS {
+		return effectTestCertificate(t, directory, caFile, caKey, name, uri, x509.ExtKeyUsageClientAuth, serial)
+	}
+	const apiServerURI = "spiffe://installed.test/kubernetes/apiserver"
+	controlCert := issue("job-control", effectTestControlURI, 3)
+	readCert := issue("job-read", effectTestReaderURI, 4)
+	apiServerCert := issue("job-apiserver", apiServerURI, 5)
+	getTargetCert := issue("job-target", "spiffe://installed.test/client/get-target", 6)
+	platformCert := issue("job-platform", "spiffe://installed.test/client/job-platform", 7)
+	walCert := issue("job-wal", "spiffe://installed.test/client/job-wal", 8)
+	listen := func(l net.Listener) ControllerListener {
+		return ControllerListener{Address: l.Addr().String(), CertificateFile: server.CertificateFile, KeyFile: server.KeyFile, ClientCAFile: caFile}
+	}
+	controlListener, readListener, webhookListener := effectTestListener(t), effectTestListener(t), effectTestListener(t)
+	serverTLS, err := server.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kubeCalls atomic.Int32
+	kube := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		kubeCalls.Add(1)
+		if r.Method != "GET" || r.URL.Path != "/api/v1/namespaces/"+effectTestAccount ||
+			r.Header.Get("Authorization") != "Bearer fixture-writer" {
+			t.Errorf("unexpected Kubernetes startup call: %s %s", r.Method, r.URL.Path)
+			http.Error(w, "bad fixture request", 400)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"kind":"Namespace","apiVersion":"v1","metadata":{"name":%q,"uid":"namespace-a","resourceVersion":"17"},"status":{"phase":"Active"}}`, effectTestAccount)
+	}))
+	kube.TLS = serverTLS
+	kube.StartTLS()
+	t.Cleanup(kube.Close)
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	localReader, localWebhook := listen(readListener), listen(webhookListener)
+	dependency := func(name string, cert MTLS) ReadOwner {
+		return ReadOwner{Origin: "https://127.0.0.1:1", PeerURI: "spiffe://installed.test/owner/" + name, TLS: cert}
+	}
+	slot := jobOwnerSlot{AccountID: effectTestAccount, ProjectID: "project-a", ApplicationID: effectTestApplication,
+		EnvironmentID: effectTestEnvironment, ClusterID: "cluster-a", NamespaceUID: "namespace-a",
+		SelectorLabels: map[string]string{"iori": "managed"}}
+	platform := dependency("job-platform", platformCert)
+	config := map[string]any{
+		"version": 1, "installationId": "installed", "ownerId": "job-owner", "targetId": "job-target", "timeout": "3s",
+		"control": listen(controlListener),
+		"reader": jobOwnerListener{Address: localReader.Address, CertificateFile: localReader.CertificateFile,
+			KeyFile: localReader.KeyFile, ClientCAFile: localReader.ClientCAFile, PeerURI: effectTestReaderURI},
+		"webhook": jobAdmissionProfile{Address: localWebhook.Address, CertificateFile: localWebhook.CertificateFile,
+			KeyFile: localWebhook.KeyFile, ClientCAFile: localWebhook.ClientCAFile, PeerURI: apiServerURI,
+			Writer: jobadmission.Identity{Username: "system:serviceaccount:system:job-writer"}, StatusWriter: jobadmission.Identity{Username: "system:serviceaccount:kube-system:job-controller"}},
+		"controller": effectController{ID: "controller-a", ControlPeerURI: effectTestControlURI,
+			Connection: dependency("get-target", getTargetCert), PrivateAudience: "iori-private",
+			BearerFile: writeFile(t, directory, "job-controller-token", []byte("fixture-controller"), 0400)},
+		"slot": slot,
+		"kubernetes": jobOwnerKubernetes{Origin: kube.URL, CAFile: caFile,
+			TokenFile:     writeFile(t, directory, "job-writer-token", []byte("fixture-writer"), 0400),
+			ReadTokenFile: writeFile(t, directory, "job-reader-token", []byte("fixture-reader"), 0400),
+			SentinelImage: "registry.test/fence@sha256:" + strings.Repeat("1", 64)},
+		"authority": jobAuthorityProfile{Origin: platform.Origin, PeerURI: platform.PeerURI, TLS: platform.TLS,
+			Path: "/internal/job-platform/v1:observe"},
+		"proofs": AssignmentProof{Audience: "installation-a", Keys: []ProofKey[FenceScope]{{
+			Issuer: "owner-a", KeyID: "key-a", PublicKey: base64.RawURLEncoding.EncodeToString(public),
+			Scopes: []FenceScope{{Kind: "jobs", TargetID: "job-target", Mechanism: "fenced_at_owner"}},
+		}}},
+		"signer":   effectSigner{Issuer: "owner-a", KeyID: "key-a", SeedFile: writeFile(t, directory, "job-signer", private.Seed(), 0400)},
+		"database": database,
+		"wal":      map[string]any{"owner": dependency("job-wal", walCert), "timeout": "2s"},
+	}
+	profile := func(name string) string {
+		t.Helper()
+		raw, err := json.Marshal(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return writeFile(t, directory, name, raw, 0600)
+	}
+	control, reader, webhook, release, err := OpenJobEffectOwner(t.Context(), profile("job-owner.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(release)
+	if kubeCalls.Load() != 1 {
+		t.Fatalf("startup made %d Kubernetes requests for the pinned namespace", kubeCalls.Load())
+	}
+	effectTestServe(t, control, controlListener)
+	effectTestServe(t, reader, readListener)
+	effectTestServe(t, webhook, webhookListener)
+	roots, err := LoadRoots(caFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleteNamespace := fmt.Sprintf(`{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"test-review","kind":{"version":"v1","kind":"Namespace"},"resource":{"version":"v1","resource":"namespaces"},"name":%q,"namespace":%q,"operation":"DELETE","userInfo":{"username":"system:admin"},"oldObject":{"kind":"Namespace","apiVersion":"v1","metadata":{"name":%q,"uid":"namespace-a"},"status":{"phase":"Active"}}}}`,
+		effectTestAccount, effectTestAccount, effectTestAccount)
+	for _, probe := range []struct {
+		name, address, path, body, match string
+		client                           MTLS
+		status                           int
+	}{
+		{"control accepts controller", control.Addr, "/v1/control", "{}", "invalid job effect request", controlCert, 400},
+		{"control denies readback", control.Addr, "/v1/control", "{}", "", readCert, 403},
+		{"reader accepts Iori", reader.Addr, "/v1/readback", "{}", "invalid job readback request", readCert, 400},
+		{"reader denies controller", reader.Addr, "/v1/readback", "{}", "", controlCert, 403},
+		{"webhook protects pinned namespace", webhook.Addr, "/v1/admission", deleteNamespace, `"allowed":false`, apiServerCert, 200},
+		{"webhook denies Iori", webhook.Addr, "/v1/admission", deleteNamespace, "", readCert, 403},
+		{"webhook requires kube-apiserver certificate", webhook.Addr, "/v1/admission", deleteNamespace, "", MTLS{}, 0},
+	} {
+		t.Run(probe.name, func(t *testing.T) {
+			config := &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+			if probe.client.CertificateFile != "" {
+				config, err = probe.client.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			transport := &http.Transport{TLSClientConfig: config}
+			defer transport.CloseIdleConnections()
+			client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+			response, err := client.Post("https://"+probe.address+probe.path, "application/json", strings.NewReader(probe.body))
+			if err != nil && probe.status == 0 {
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			body, err := io.ReadAll(response.Body)
+			if err != nil || response.StatusCode != probe.status || !strings.Contains(string(body), probe.match) {
+				t.Fatalf("HTTP %d, body %q, error %v", response.StatusCode, body, err)
+			}
+		})
+	}
+	delete(config, "webhook")
+	control, reader, webhook, secondRelease, err := OpenJobEffectOwner(t.Context(), profile("job-owner-shared-webhook.json"))
+	if secondRelease != nil {
+		defer secondRelease()
+	}
+	if err != nil || control == nil || reader == nil || webhook != nil {
+		t.Fatalf("environment using the established namespace webhook: %v", err)
+	}
+	slot.NamespaceUID = "wrong-namespace"
+	config["slot"] = slot
+	control, reader, webhook, cleanup, err := OpenJobEffectOwner(t.Context(), profile("job-owner-wrong-namespace.json"))
+	if cleanup != nil {
+		cleanup()
+	}
+	if err == nil || control != nil || reader != nil || webhook != nil || !strings.Contains(err.Error(), "namespace identity") {
+		t.Fatalf("misbound Job namespace allowed startup: %v", err)
+	}
+}
