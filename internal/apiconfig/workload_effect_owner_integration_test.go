@@ -1,0 +1,309 @@
+//go:build unix
+
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+)
+
+const (
+	effectTestAccount     = "account-a"
+	effectTestApplication = "iap-0123456789abcdefg"
+	effectTestEnvironment = "ien-0123456789abcdefg"
+	effectTestControlURI  = "spiffe://installed.test/controller/control"
+	effectTestReaderURI   = "spiffe://installed.test/owner/readback"
+	effectTestServerURI   = "spiffe://installed.test/owner/server"
+)
+
+func TestOpenWorkloadEffectOwnerTLS(t *testing.T) {
+	directory := protectedFixtureDir(t)
+	database := effectTestDatabase(t, directory)
+	caFile, caKey := writeTLSFiles(t, directory)
+	server := effectTestCertificate(t, directory, caFile, caKey, "server", effectTestServerURI, x509.ExtKeyUsageServerAuth, 2)
+	reader := effectTestCertificate(t, directory, caFile, caKey, "reader", effectTestReaderURI, x509.ExtKeyUsageClientAuth, 3)
+	controller := effectTestCertificate(t, directory, caFile, caKey, "control", effectTestControlURI, x509.ExtKeyUsageClientAuth, 4)
+	target := effectTestCertificate(t, directory, caFile, caKey, "target", "spiffe://installed.test/controller/target", x509.ExtKeyUsageClientAuth, 5)
+	renderer := effectTestCertificate(t, directory, caFile, caKey, "render", "spiffe://installed.test/owner/render", x509.ExtKeyUsageClientAuth, 6)
+	roots, err := LoadRoots(caFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverTLS, err := server.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	controllerListener, readerListener := effectTestListener(t), effectTestListener(t)
+	listen := func(l net.Listener) ControllerListener {
+		return ControllerListener{Address: l.Addr().String(), CertificateFile: server.CertificateFile,
+			KeyFile: server.KeyFile, ClientCAFile: caFile}
+	}
+	var kubeCalls atomic.Int32
+	kubernetes := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		kubeCalls.Add(1)
+		effectTestKubernetes(t, w, r)
+	}))
+	kubernetes.TLS = serverTLS
+	kubernetes.StartTLS()
+	t.Cleanup(kubernetes.Close)
+
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := "sha256:" + strings.Repeat("a", 64)
+	dependency := ReadOwner{Origin: "https://127.0.0.1:1", PeerURI: effectTestServerURI, TLS: renderer}
+	slot := effectSlot{AccountID: effectTestAccount, ProjectID: "project-a", ApplicationID: effectTestApplication,
+		EnvironmentID: effectTestEnvironment, ComponentID: "worker", ClusterID: "cluster-a", NamespaceUID: "namespace-a",
+		ServiceAccountUID: "sa-a", DeploymentName: "worker", DeploymentUID: "deployment-a", SelectorLabels: map[string]string{"app": "worker"}}
+	config := map[string]any{
+		"version": 1, "installationId": "installed", "ownerId": "effect-owner", "targetId": "slot-a", "timeout": "3s",
+		"reader": listen(readerListener), "control": listen(controllerListener),
+		"readers": []effectreadback.WorkloadPlanPeer{{PeerURI: effectTestReaderURI,
+			Scopes: []effectreadback.WorkloadOwnerScope{{AccountID: effectTestAccount, ProjectID: "project-a", TargetIDs: []string{"slot-a"}}}}},
+		"controller": effectController{ID: "controller-a", ControlPeerURI: effectTestControlURI,
+			Connection: ReadOwner{Origin: dependency.Origin, PeerURI: dependency.PeerURI, TLS: target}, PrivateAudience: "iori-private",
+			BearerFile: writeFile(t, directory, "controller-token", []byte("unused-fixture-token"), 0400)},
+		"slot": slot,
+		"kubernetes": effectKubernetes{Origin: kubernetes.URL, CAFile: caFile,
+			TokenFile: writeFile(t, directory, "kubernetes-token", []byte("fixture-kubernetes-token\n"), 0400)},
+		"render": effectRendering{CarrierImage: "registry.test/launcher@" + digest, VaultAgentImage: "registry.test/vault@" + digest,
+			VaultAddress: "https://vault.test", RunAsUser: 1000, RunAsGroup: 1000},
+		"planOwner": dependency, "registry": registryOwnerUpstream{Origin: kubernetes.URL, CAFile: caFile},
+		"proofs": AssignmentProof{Audience: "installation-a", Keys: []ProofKey[FenceScope]{
+			{Issuer: "owner-a", KeyID: "key-a", PublicKey: base64.RawURLEncoding.EncodeToString(public),
+				Scopes: []FenceScope{{Kind: "workloads", TargetID: "slot-a", Mechanism: "fenced_at_owner"}}}}},
+		"signer":   effectSigner{Issuer: "owner-a", KeyID: "key-a", SeedFile: writeFile(t, directory, "signer-seed", private.Seed(), 0400)},
+		"database": database,
+		"wal":      map[string]any{"owner": dependency, "timeout": "2s"},
+	}
+	profile := func(name string) string {
+		t.Helper()
+		raw, err := json.Marshal(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return writeFile(t, directory, name, raw, 0600)
+	}
+	readServer, controlServer, release, err := OpenWorkloadEffectOwner(t.Context(), profile("effect-owner.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(release)
+	if kubeCalls.Load() != 5 {
+		t.Fatalf("startup read %d Kubernetes objects, want 5 reads around the pinned Deployment", kubeCalls.Load())
+	}
+	effectTestServe(t, readServer, readerListener)
+	effectTestServe(t, controlServer, controllerListener)
+
+	const readPath = "/v1/readback"
+	const controlPath = "/v1/control"
+	readBody := fmt.Sprintf(`{"version":1,"requestId":"operation","scope":{"installationId":"installed","address":{"accountId":%q,"projectId":"project-a","applicationId":%q,"environmentId":%q},"assignmentGeneration":"1","specRevision":"0","protectedTargetsDigest":%q},"items":[{"itemId":"fence","target":{"kind":"workloads","targetId":"slot-a"},"kind":"fence","selector":{}}]}`,
+		effectTestAccount, effectTestApplication, effectTestEnvironment, digest)
+	for _, probe := range []struct {
+		name, address, path, body, match string
+		client                           MTLS
+		status                           int
+	}{
+		{"reader accepts its own reader identity", readServer.Addr, readPath, readBody, `"result":"unavailable"`, reader, 200},
+		{"reader refuses the controller identity", readServer.Addr, readPath, readBody, "", controller, 403},
+		{"reader has no management route", readServer.Addr, controlPath, "{}", "", reader, 404},
+		{"management accepts its own controller identity", controlServer.Addr, controlPath, "{}", "invalid workload effect request", controller, 400},
+		{"management refuses the readback identity", controlServer.Addr, controlPath, "{}", "", reader, 403},
+		{"management has no readback route", controlServer.Addr, readPath, readBody, "", controller, 404},
+		{"reader handshake requires a certificate", readServer.Addr, readPath, readBody, "", MTLS{}, 0},
+		{"management handshake requires a certificate", controlServer.Addr, controlPath, "{}", "", MTLS{}, 0},
+	} {
+		t.Run(probe.name, func(t *testing.T) {
+			config := &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+			if probe.client.CertificateFile != "" {
+				authenticated, err := probe.client.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				config = authenticated
+			}
+			transport := &http.Transport{TLSClientConfig: config}
+			defer transport.CloseIdleConnections()
+			client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+			response, err := client.Post("https://"+probe.address+probe.path, "application/json", strings.NewReader(probe.body))
+			if err != nil && probe.status == 0 {
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			body, err := io.ReadAll(response.Body)
+			if err != nil || response.StatusCode != probe.status || !strings.Contains(string(body), probe.match) {
+				t.Fatalf("status %d, body %q, error %v", response.StatusCode, body, err)
+			}
+		})
+	}
+
+	slot.ServiceAccountUID = "replaced-sa"
+	config["slot"] = slot
+	readerResult, controlResult, cleanup, err := OpenWorkloadEffectOwner(t.Context(), profile("wrong-sa.json"))
+	if cleanup != nil {
+		cleanup()
+	}
+	if err == nil || !strings.Contains(err.Error(), "Deployment slot identity") || readerResult != nil || controlResult != nil {
+		t.Fatalf("misbound Kubernetes slot was not rejected during startup: %v", err)
+	}
+}
+
+func effectTestDatabase(t *testing.T, directory string) Database {
+	t.Helper()
+	// The standard DL01 fixture is socket-only. The owner runtime also needs
+	// a loopback TLS listener for its verify-full PostgreSQL connection.
+	socket, caFile, port := os.Getenv("IORI_DL01_SOCKET"), os.Getenv("IORI_EFFECT_OWNER_PG_CA"), os.Getenv("IORI_EFFECT_OWNER_PG_PORT")
+	if socket == "" || caFile == "" || port == "" {
+		t.Skip("requires the isolated PostgreSQL 18 DL01 fixture with loopback TLS")
+	}
+	const dbname = "iori_workload_effect_startup_test"
+	adminDSN := fmt.Sprintf("host=%s port=%s user=iori_dl01_admin sslmode=disable", socket, port)
+	admin, err := pgx.Connect(t.Context(), adminDSN+" dbname=postgres")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = admin.Close(context.Background()) })
+	var isolated bool
+	if err := admin.QueryRow(t.Context(), `SELECT current_setting('cluster_name') = 'iori-dl01'
+		AND current_setting('server_version_num')::integer BETWEEN 180000 AND 189999
+		AND current_setting('listen_addresses') = '127.0.0.1' AND current_setting('ssl') = 'on'
+		AND inet_server_addr() IS NULL AND current_user = 'iori_dl01_admin'`).Scan(&isolated); err != nil || !isolated {
+		t.Fatalf("isolated PostgreSQL 18 fixture with local TLS required: %v", err)
+	}
+	for _, entry := range []struct{ create, drop string }{
+		{`CREATE ROLE iori_workload_fence_runtime NOLOGIN`, `DROP ROLE iori_workload_fence_runtime`},
+		{`CREATE ROLE iori_effect_startup_login LOGIN IN ROLE iori_workload_fence_runtime`, `DROP ROLE iori_effect_startup_login`},
+		{`CREATE DATABASE ` + dbname, `DROP DATABASE ` + dbname},
+	} {
+		if _, err := admin.Exec(t.Context(), entry.create); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if _, err := admin.Exec(context.Background(), entry.drop); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	setup, err := pgx.Connect(t.Context(), adminDSN+" dbname="+dbname)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer setup.Close(t.Context())
+	migration, err := os.ReadFile("../../deploy/postgresql/20261205082600_workload_fence.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{string(migration), `GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_workload_fence_runtime`} {
+		if _, err := setup.Exec(t.Context(), sql, pgx.QueryExecModeSimpleProtocol); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dsn := fmt.Sprintf("host=127.0.0.1 port=%s dbname=%s user=iori_effect_startup_login sslmode=verify-full", port, dbname)
+	return Database{DSNFile: writeFile(t, directory, "postgres-dsn", []byte(dsn), 0400), CAFile: caFile}
+}
+
+func effectTestCertificate(t *testing.T, directory, caFile, caKey, name, rawURI string, usage x509.ExtKeyUsage, serial int64) MTLS {
+	t.Helper()
+	ca, err := tls.LoadX509KeyPair(caFile, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uri, err := url.Parse(rawURI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	template := &x509.Certificate{SerialNumber: big.NewInt(serial), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{usage},
+		URIs: []*url.URL{uri}, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}}
+	der, err := x509.CreateCertificate(rand.Reader, template, ca.Leaf, public, ca.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := x509.MarshalPKCS8PrivateKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return MTLS{CAFile: caFile,
+		CertificateFile: writeFile(t, directory, name+".crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0644),
+		KeyFile:         writeFile(t, directory, name+".key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}), 0600)}
+}
+
+func effectTestListener(t *testing.T) net.Listener {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	return listener
+}
+
+func effectTestServe(t *testing.T, server *http.Server, listener net.Listener) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- server.ServeTLS(listener, "", "") }()
+	t.Cleanup(func() {
+		if err := server.Close(); err != nil {
+			t.Error(err)
+		}
+		if err := <-done; !errors.Is(err, http.ErrServerClosed) {
+			t.Error(err)
+		}
+	})
+}
+
+func effectTestKubernetes(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	t.Helper()
+	if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer fixture-kubernetes-token" || r.URL.RawQuery != "" {
+		t.Errorf("unexpected Kubernetes access: %s %s", r.Method, r.URL.Path)
+		http.Error(w, "invalid Kubernetes access", 400)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	switch r.URL.Path {
+	case "/api/v1/namespaces/" + effectTestAccount:
+		fmt.Fprintf(w, `{"kind":"Namespace","apiVersion":"v1","metadata":{"name":%q,"uid":"namespace-a","resourceVersion":"17"}}`, effectTestAccount)
+	case "/api/v1/namespaces/" + effectTestAccount + "/serviceaccounts/" + effectTestApplication:
+		fmt.Fprintf(w, `{"kind":"ServiceAccount","apiVersion":"v1","metadata":{"name":%q,"namespace":%q,"uid":"sa-a","resourceVersion":"29"}}`, effectTestApplication, effectTestAccount)
+	case "/apis/apps/v1/namespaces/" + effectTestAccount + "/deployments/worker":
+		fmt.Fprintf(w, `{"kind":"Deployment","apiVersion":"apps/v1","metadata":{"name":"worker","namespace":%q,"uid":"deployment-a","resourceVersion":"31","labels":{"app":"worker"},"annotations":{"iori.pro-robotech.io/workload-gate":"bootstrap","iori.pro-robotech.io/workload-command":"none"}},"spec":{"replicas":0,"selector":{"matchLabels":{"app":"worker"}},"template":{"metadata":{"labels":{"app":"worker"}},"spec":{"containers":[{"name":"dormant","image":"registry.test/dormant:fixture"}]}}}}`, effectTestAccount)
+	default:
+		t.Errorf("unexpected Kubernetes object: %s", r.URL.Path)
+		http.NotFound(w, r)
+	}
+}
