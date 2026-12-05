@@ -45,4 +45,24 @@ func TestRouteEffectOwnerProfileBindsControlAndUpstreams(t *testing.T) {
 			}
 		})
 	}
+	t.Run("verified pool uses separate pinned peers", func(t *testing.T) {
+		copy := profile
+		copy.Pool = &routePoolProfile{WorkloadTargetID: "workload-target",
+			Placement: ReadOwner{PeerURI: "spiffe://fixture.test/placement/owner"},
+			Workload:  ReadOwner{PeerURI: "spiffe://fixture.test/workload/owner"},
+		}
+		_, peers, err := copy.validate(true)
+		if err != nil || len(peers) != 5 || peers[3] != copy.Pool.Placement.PeerURI || peers[4] != copy.Pool.Workload.PeerURI {
+			t.Fatalf("verified pool profile peers = %v: %v", peers, err)
+		}
+		copy.Pool.Workload.PeerURI = copy.Controller.ControlPeerURI
+		if _, _, err := copy.validate(true); err == nil {
+			t.Fatal("control identity was accepted as the workload authority")
+		}
+		copy.Pool.Workload.PeerURI = "spiffe://fixture.test/workload/owner"
+		copy.Pool.WorkloadTargetID = ""
+		if _, _, err := copy.validate(true); err == nil {
+			t.Fatal("pool without a pinned workload target passed validation")
+		}
+	})
 }

@@ -518,6 +518,8 @@ kubectl -n "$IORI_OWNER_NAMESPACE" rollout status "deployment/$IORI_RETIRED_ROUT
 
 Secret `route-effect-material` содержит `config.json`, `tls.crt`, `tls.key`, `ca.crt`, `postgres-dsn`, `postgres-ca.crt`, `wal-ca.crt`, `wal-client.crt`, `wal-client.key`, `iori-target-ca.crt`, `iori-target-client.crt`, `iori-target-client.key`, `controller-bearer`, `fence-signing-seed`. В `config.json` используйте абсолютные пути под `/var/run/iori/route-effect-owner`. Для `--peer` укажите закреплённые метки внешнего контроллера. Отдельной egress NetworkPolicy разрешите подключения к приватному gRPC Iori, владельцу WAL и PostgreSQL, а при использовании имён также к DNS. Сверьте DNS SAN сервиса и SPIFFE URI с профилем клиента.
 
+Для публикации и восстановления пула задайте `pool.workloadTargetId` и два объекта `pool.placement` и `pool.workload` с параметрами `origin`, `peerUri`, `tls`. Назначьте владельцу маршрута отдельное удостоверение для каждого чтения. Разрешите эти удостоверения у владельцев размещения и `instances` в точной области установки, аккаунта и проекта. Дополните egress NetworkPolicy адресами этих владельцев. Рендерер подключает дополнительные ключи `pool-placement-ca.crt`, `pool-placement-client.crt`, `pool-placement-client.key`, `pool-workload-ca.crt`, `pool-workload-client.crt`, `pool-workload-client.key`. Установка без `pool` обслуживает ограждение и снятие, а команды публикации требуют этого профиля. [Владелец наблюдений workload](#владелец-истории-workload-d6)
+
 ```bash
 skopeo copy --preserve-digests \
   "oci:$IORI_BUNDLE/oci/iori-route-effect-owner:iori-route-effect-owner" \

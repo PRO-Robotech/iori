@@ -29,6 +29,8 @@ const (
 	openGate      = "open-gate"
 	readOpen      = "read-open"
 	withdraw      = "withdraw"
+	publishPool   = "publish-pool"
+	restorePool   = "restore-pool"
 )
 
 var (
@@ -41,6 +43,7 @@ type request struct {
 	pair                pairWire
 	observedAt          time.Time
 	proofs              []fenceproof.Proof
+	instanceIDs         []string
 	removedAtRevision   decimal
 	expectedEdgeVersion decimal
 	commandID           string
@@ -50,7 +53,7 @@ func decodeRequest(raw []byte) (request, error) {
 	if !utf8.Valid(raw) {
 		return request{}, routeledger.ErrInvalid
 	}
-	fields := decodeObject(raw, 6)
+	fields := decodeObject(raw, 8)
 	var r request
 	var protocol int
 	if !fields.decode("version", &protocol) || protocol != version ||
@@ -62,32 +65,84 @@ func decodeRequest(raw []byte) (request, error) {
 	case closeGate, measureClosed, readOpen:
 		valid = len(fields) == 3
 	case attestClosed, openGate:
-		var observed string
-		if !fields.decode("observedAt", &observed) {
+		r.observedAt, valid = decodeObservedAt(fields)
+		if !valid {
 			return request{}, routeledger.ErrInvalid
 		}
-		at, err := time.Parse(timeLayout, observed)
-		if err != nil || at.Unix() <= 0 || at.Format(timeLayout) != observed || at.Nanosecond()%int(time.Millisecond) != 0 {
-			return request{}, routeledger.ErrInvalid
-		}
-		r.observedAt = at
 		if r.action == attestClosed {
 			valid = len(fields) == 4
 		} else {
 			r.proofs = decodeProofs(fields["proofs"])
 			valid = len(fields) == 5 && len(r.proofs) != 0
 		}
-	case withdraw:
-		valid = len(fields) == 6 &&
-			fields.decode("removedAtRevision", &r.removedAtRevision) && r.removedAtRevision >= 2 &&
-			r.removedAtRevision <= r.pair.Revision &&
-			fields.decode("expectedEdgeVersion", &r.expectedEdgeVersion) && r.expectedEdgeVersion > 0 &&
-			fields.decode("commandId", &r.commandID) && jwsv1.ValidID(r.commandID)
+	case withdraw, publishPool, restorePool:
+		valid = r.decodePoolChange(fields)
 	}
 	if !valid {
 		return request{}, routeledger.ErrInvalid
 	}
 	return r, nil
+}
+
+func (r *request) decodePoolChange(fields jsonFields) bool {
+	if !fields.decode("expectedEdgeVersion", &r.expectedEdgeVersion) || r.expectedEdgeVersion <= 0 ||
+		!fields.decode("commandId", &r.commandID) || !jwsv1.ValidID(r.commandID) {
+		return false
+	}
+	if r.action != publishPool && (!fields.decode("removedAtRevision", &r.removedAtRevision) ||
+		r.removedAtRevision < 2 || r.removedAtRevision > r.pair.Revision) {
+		return false
+	}
+	if r.action == withdraw {
+		return len(fields) == 6
+	}
+	required := 7
+	if r.action == restorePool {
+		required++
+	}
+	if len(fields) != required {
+		return false
+	}
+	var valid bool
+	r.observedAt, valid = decodeObservedAt(fields)
+	if !valid {
+		return false
+	}
+	r.instanceIDs = decodeInstanceIDs(fields["instanceIds"])
+	return len(r.instanceIDs) != 0
+}
+
+func decodeObservedAt(fields jsonFields) (time.Time, bool) {
+	var observed string
+	if !fields.decode("observedAt", &observed) {
+		return time.Time{}, false
+	}
+	at, err := time.Parse(timeLayout, observed)
+	return at, err == nil && at.Unix() > 0 && at.Format(timeLayout) == observed && at.Nanosecond()%int(time.Millisecond) == 0
+}
+
+func decodeInstanceIDs(raw []byte) []string {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('[') {
+		return nil
+	}
+	var ids []string
+	seen := make(map[string]struct{})
+	for decoder.More() {
+		var id string
+		if len(ids) == routeledger.MaxPoolInstances || decoder.Decode(&id) != nil || !jwsv1.ValidID(id) {
+			return nil
+		}
+		if _, duplicate := seen[id]; duplicate {
+			return nil
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if token, err := decoder.Token(); err != nil || token != json.Delim(']') {
+		return nil
+	}
+	return ids
 }
 
 type decimal int64

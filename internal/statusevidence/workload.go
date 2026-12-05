@@ -94,7 +94,7 @@ func matchesInstance(claim *ioriv1.InstanceEvidence, instance Instance) bool {
 func (e *evaluator) verifyInstance(ctx context.Context, componentID, field string, instance Instance, verifyBindings bool) error {
 	if !validBackend(instance.Backend) || instance.InstanceID != instance.Backend.PodUID ||
 		instance.Generation <= 0 || instance.Generation > e.report.GetAssignmentGeneration() || instance.Revision <= 0 ||
-		!validRuntimeImage(instance.ImageDigest, instance.RuntimeImageDigest, instance.RuntimeImageVerified) {
+		!ValidRuntimeImage(instance.ImageDigest, instance.RuntimeImageDigest, instance.RuntimeImageVerified) {
 		return invalid(field, "instance identity, generation, revision or image provenance cannot be verified")
 	}
 	config, err := e.loadConfig(ctx, instance.Revision, field)
@@ -105,7 +105,7 @@ func (e *evaluator) verifyInstance(ctx context.Context, componentID, field strin
 	if !found || instance.ImageDigest != component.imageDigest || instance.AppliedFingerprint != component.fingerprint {
 		return invalid(field, "instance image and applied fingerprint must match its saved declaration")
 	}
-	if verifyBindings && !validBindings(component.spec.GetBindings(), instance.Bindings) {
+	if verifyBindings && !MatchesBindings(component.spec.GetBindings(), instance.Bindings) {
 		return invalid(field, "effect owner did not confirm the declared binding versions")
 	}
 	return nil
@@ -115,11 +115,13 @@ func validBackend(backend Backend) bool {
 	return backend.ClusterID != "" && backend.NamespaceUID != "" && backend.PodUID != ""
 }
 
-func validRuntimeImage(expected, actual string, membershipVerified bool) bool {
+// ValidRuntimeImage checks an exact image digest or verified manifest membership.
+func ValidRuntimeImage(expected, actual string, membershipVerified bool) bool {
 	return digest.MatchString(expected) && digest.MatchString(actual) && (expected == actual || membershipVerified)
 }
 
-func validBindings(expected []*ioriv1.EnvBinding, actual []Binding) bool {
+// MatchesBindings compares the exact declared binding versions and environment slots.
+func MatchesBindings(expected []*ioriv1.EnvBinding, actual []Binding) bool {
 	if len(expected) != len(actual) {
 		return false
 	}

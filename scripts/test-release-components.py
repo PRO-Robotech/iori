@@ -1088,12 +1088,18 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(container["image"], f"registry.example/{ROUTE_EFFECT_OWNER}@{self.metadata['components'][ROUTE_EFFECT_OWNER]['digest']}")
         self.assertEqual(container["args"], ["--config", "/var/run/iori/route-effect-owner/config.json", "--kubernetes"])
         volume, = pod["volumes"]
-        projection, = volume["projected"]["sources"]
+        projection, optional = volume["projected"]["sources"]
         self.assertEqual(projection["secret"]["name"], "route-a-control-v1")
         self.assertEqual({item["key"] for item in projection["secret"]["items"]}, {
             "config.json", "tls.crt", "tls.key", "ca.crt", "postgres-dsn", "postgres-ca.crt",
             "wal-ca.crt", "wal-client.crt", "wal-client.key", "iori-target-ca.crt",
             "iori-target-client.crt", "iori-target-client.key", "controller-bearer", "fence-signing-seed",
+        })
+        self.assertTrue(optional["secret"]["optional"])
+        self.assertEqual(optional["secret"]["name"], "route-a-control-v1")
+        self.assertEqual({item["key"] for item in optional["secret"]["items"]}, {
+            "pool-placement-ca.crt", "pool-placement-client.crt", "pool-placement-client.key",
+            "pool-workload-ca.crt", "pool-workload-client.crt", "pool-workload-client.key",
         })
         self.assertEqual(policy["spec"]["egress"], [])
         self.assertEqual(policy["spec"]["ingress"], [{

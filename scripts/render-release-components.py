@@ -367,6 +367,9 @@ def route_effect_owner(args, revision, digest):
     return postgres_owner(args, revision, digest, (
         "config.json", *POSTGRES_OWNER_MATERIAL, "iori-target-ca.crt", "iori-target-client.crt",
         "iori-target-client.key", "controller-bearer", "fence-signing-seed",
+    ), optional_material=(
+        "pool-placement-ca.crt", "pool-placement-client.crt", "pool-placement-client.key",
+        "pool-workload-ca.crt", "pool-workload-client.crt", "pool-workload-client.key",
     ))
 
 

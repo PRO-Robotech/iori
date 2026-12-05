@@ -24,7 +24,9 @@ const (
 	maxComponents = 32
 	maxInstances  = 50
 	maxTargets    = 100
-	maxFutureSkew = 5 * time.Second
+
+	// MaxFutureSkew is the allowance for timestamps from independent reporters and owners.
+	MaxFutureSkew = 5 * time.Second
 	// Preserve the bounded read-back batch even with the maximum route and
 	// component claims. Further removals can be confirmed in later reports.
 	MaxWorkloadRetirementObservations = 64
@@ -51,7 +53,7 @@ func ValidateHeader(report *ioriv1.StatusReport, now time.Time) error {
 		return invalid("/report/specRevision", "use a positive declaration revision")
 	case report.GetSequence() <= 0:
 		return invalid("/report/sequence", "use a positive report sequence")
-	case !validStamp(report.GetObservedAt()) || report.GetObservedAt().AsTime().After(now.Add(maxFutureSkew)):
+	case !validStamp(report.GetObservedAt()) || report.GetObservedAt().AsTime().After(now.Add(MaxFutureSkew)):
 		return invalid("/report/observedAt", "use a valid observation timestamp within the clock allowance")
 	case len(report.GetComponents()) == 0 || len(report.GetComponents()) > maxComponents:
 		return invalid("/report/components", "provide between one and 32 observed components")

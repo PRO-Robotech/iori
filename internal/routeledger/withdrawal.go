@@ -6,6 +6,7 @@ package routeledger
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -104,60 +105,102 @@ func (s *Store) changePoolAuthorized(ctx context.Context, scope Scope, commandID
 				return 0, err
 			}
 		}
-		const lookup = `SELECT intent_digest, edge_version FROM ONLY iori_route.commands WHERE scope_key = $1 AND command_id = $2`
-		var previous string
-		var version int64
-		err = tx.QueryRow(ctx, lookup, key.id, commandID).Scan(&previous, &version)
-		if err == nil {
-			if previous != intent {
-				return 0, ErrConflict
-			}
-			return version, nil
-		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return 0, err
-		}
-		if state.EdgeVersion != change.ExpectedVersion {
-			return 0, ErrStale
-		}
-		if command == restoreRoute {
-			if state.removedAtRevision == nil || *state.removedAtRevision != removedAtRevision ||
-				fence.Revision <= *state.withdrawnFenceRevision {
-				return 0, ErrStale
-			}
-		} else if state.removedAtRevision != nil && (command == switchPool || removedAtRevision <= *state.removedAtRevision) {
-			return 0, ErrStale
-		}
-		action := DeclareRoute
-		switch command {
-		case withdrawRoute:
-			action = RetireRoute
-		case restoreRoute:
-			action = RestoreRoute
-		}
-		if err := s.declarations.AuthorizeRoute(ctx, DeclarationIntent{Scope: scope, Fence: fence,
-			Action: action, RemovedAtRevision: removedAtRevision}); err != nil {
-			return 0, err
-		}
-		destinations, err := readDestinations(ctx, tx, key, pool)
+		receipt, err := readPoolReceipt(ctx, tx, key, commandID)
 		if err != nil {
 			return 0, err
 		}
-		if len(destinations) > maxDestinations {
-			return 0, ErrDrainRequired
+		if receipt.version != 0 {
+			return receipt.replay(intent)
 		}
-		var episode, withdrawalFence *int64
-		if command == withdrawRoute {
-			episode, withdrawalFence = &removedAtRevision, &fence.Revision
-		}
-		const update = `UPDATE ONLY iori_route.routes SET pool = $2, removed_at_revision = $3,
-			withdrawn_fence_revision = $4, edge_version = edge_version + 1
-			WHERE scope_key = $1 RETURNING edge_version`
-		if err := tx.QueryRow(ctx, update, key.id, pool, episode, withdrawalFence).Scan(&version); err != nil {
+		if err := checkPoolTransition(command, change, state); err != nil {
 			return 0, err
 		}
-		const record = `INSERT INTO iori_route.commands (scope_key, command_id, intent_digest, edge_version) VALUES ($1, $2, $3, $4)`
-		_, err = tx.Exec(ctx, record, key.id, commandID, intent, version)
-		return version, err
+		return s.writePoolChange(ctx, tx, key, scope, commandID, intent, command, change, nil)
 	})
+}
+
+type poolReceipt struct {
+	intent  string
+	version int64
+}
+
+func readPoolReceipt(ctx context.Context, tx pgx.Tx, key routeKey, commandID string) (poolReceipt, error) {
+	const lookup = `SELECT intent_digest, edge_version FROM ONLY iori_route.commands WHERE scope_key = $1 AND command_id = $2`
+	var receipt poolReceipt
+	err := tx.QueryRow(ctx, lookup, key.id, commandID).Scan(&receipt.intent, &receipt.version)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return poolReceipt{}, nil
+	}
+	return receipt, err
+}
+
+func (r poolReceipt) replay(intent string) (int64, error) {
+	if r.intent != intent {
+		return 0, ErrConflict
+	}
+	return r.version, nil
+}
+
+func checkPoolTransition(command poolCommand, change poolChange, state routeState) error {
+	if state.EdgeVersion != change.ExpectedVersion {
+		return ErrStale
+	}
+	removedAtRevision := change.RemovedAtRevision
+	if command == restoreRoute {
+		if state.removedAtRevision == nil || *state.removedAtRevision != removedAtRevision ||
+			change.Fence.Revision <= *state.withdrawnFenceRevision {
+			return ErrStale
+		}
+	} else if state.removedAtRevision != nil && (command == switchPool || removedAtRevision <= *state.removedAtRevision) {
+		return ErrStale
+	}
+	return nil
+}
+
+func (s *Store) writePoolChange(ctx context.Context, tx pgx.Tx, key routeKey, scope Scope, commandID, intent string,
+	command poolCommand, change poolChange, observedAt *time.Time) (int64, error) {
+	fence, removedAtRevision := change.Fence, change.RemovedAtRevision
+	action := DeclareRoute
+	switch command {
+	case withdrawRoute:
+		action = RetireRoute
+	case restoreRoute:
+		action = RestoreRoute
+	}
+	if err := s.declarations.AuthorizeRoute(ctx, DeclarationIntent{Scope: scope, Fence: fence,
+		Action: action, RemovedAtRevision: removedAtRevision}); err != nil {
+		return 0, err
+	}
+	destinations, err := readDestinations(ctx, tx, key, change.Pool)
+	if err != nil {
+		return 0, err
+	}
+	if len(destinations) > maxDestinations {
+		return 0, ErrDrainRequired
+	}
+	var episode, withdrawalFence *int64
+	if command == withdrawRoute {
+		episode, withdrawalFence = &removedAtRevision, &fence.Revision
+	}
+	var expiry *time.Time
+	if observedAt != nil {
+		end := observedAt.Add(PoolObservationLifetime)
+		expiry = &end
+	}
+	const update = `UPDATE ONLY iori_route.routes SET pool = $2, removed_at_revision = $3,
+		withdrawn_fence_revision = $4, edge_version = edge_version + 1
+		WHERE scope_key = $1 AND edge_version = $5
+			AND ($6::timestamptz IS NULL OR pg_catalog.clock_timestamp() <@ pg_catalog.tstzrange($6, $7, '[)'))
+		RETURNING edge_version`
+	var version int64
+	err = tx.QueryRow(ctx, update, key.id, change.Pool, episode, withdrawalFence, change.ExpectedVersion, observedAt, expiry).Scan(&version)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, ErrStale
+	}
+	if err != nil {
+		return 0, err
+	}
+	const record = `INSERT INTO iori_route.commands (scope_key, command_id, intent_digest, edge_version) VALUES ($1, $2, $3, $4)`
+	_, err = tx.Exec(ctx, record, key.id, commandID, intent, version)
+	return version, err
 }

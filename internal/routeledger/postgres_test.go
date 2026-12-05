@@ -32,6 +32,9 @@ func TestRouteLedgerPostgres(t *testing.T) {
 	t.Run("trusted fence owner", func(t *testing.T) {
 		testTrustedFenceOwner(t, admin, first, second, wal, oldBackend)
 	})
+	t.Run("verified pool owner", func(t *testing.T) {
+		testVerifiedPoolOwner(t, admin, config, second, wal)
+	})
 
 	t.Run("bootstrap r0 fences one route per target without serving", func(t *testing.T) {
 		ctx := t.Context()

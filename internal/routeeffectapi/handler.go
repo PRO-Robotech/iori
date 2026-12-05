@@ -45,6 +45,7 @@ type Owner interface {
 	Open(context.Context, routeledger.Fence, routeledger.BarrierSubmission) (routeledger.FenceState, error)
 	ReadOpen(context.Context, routeledger.Fence) (routeledger.FenceState, error)
 	Withdraw(ctx context.Context, fence routeledger.Fence, removedAtRevision, expectedVersion int64, commandID string) (int64, error)
+	ChangeVerifiedPool(context.Context, routeledger.Fence, routeledger.VerifiedPoolCommand) (int64, error)
 }
 
 var _ Owner = (*routeledger.FenceOwner)(nil)
@@ -208,9 +209,18 @@ func (h *handler) dispatch(ctx context.Context, r request) (response, error) {
 		if err == nil {
 			reply.Proof, err = proofResult(h.config.Scope, proof)
 		}
-	case withdraw:
+	case withdraw, publishPool, restorePool:
 		var edgeVersion int64
-		edgeVersion, err = h.owner.Withdraw(ctx, fence, int64(r.removedAtRevision), int64(r.expectedEdgeVersion), r.commandID)
+		if r.action == withdraw {
+			edgeVersion, err = h.owner.Withdraw(ctx, fence, int64(r.removedAtRevision), int64(r.expectedEdgeVersion), r.commandID)
+		} else {
+			edgeVersion, err = h.owner.ChangeVerifiedPool(ctx, fence, routeledger.VerifiedPoolCommand{
+				Selection:           routeledger.PoolSelection{InstanceIDs: r.instanceIDs, ObservedAt: r.observedAt},
+				RemovedAtRevision:   int64(r.removedAtRevision),
+				ExpectedEdgeVersion: int64(r.expectedEdgeVersion),
+				CommandID:           r.commandID,
+			})
+		}
 		if err == nil {
 			if edgeVersion <= 0 || edgeVersion-1 != int64(r.expectedEdgeVersion) {
 				return response{}, routeledger.ErrUnavailable

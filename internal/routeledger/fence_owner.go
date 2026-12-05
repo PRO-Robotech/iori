@@ -19,11 +19,12 @@ import (
 const FenceMechanism = "fenced_at_owner"
 
 type FenceOwnerConfig struct {
-	Scope        Scope
-	ControllerID string
-	Authority    FenceAuthority
-	Verifier     *fenceproof.Verifier
-	Signer       *fenceproof.Signer
+	Scope         Scope
+	ControllerID  string
+	Authority     FenceAuthority
+	PoolAuthority PoolAuthority
+	Verifier      *fenceproof.Verifier
+	Signer        *fenceproof.Signer
 }
 
 // FenceAuthority independently reads Iori's exact current target. Preparation

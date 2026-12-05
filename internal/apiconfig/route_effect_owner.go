@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/controllertarget"
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/routeeffectapi"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
@@ -31,6 +33,13 @@ type routeEffectConfiguration struct {
 	Signer         effectSigner       `json:"signer"`
 	Database       Database           `json:"database"`
 	WAL            WALConfig          `json:"wal"`
+	Pool           *routePoolProfile  `json:"pool,omitempty"`
+}
+
+type routePoolProfile struct {
+	WorkloadTargetID string    `json:"workloadTargetId"`
+	Placement        ReadOwner `json:"placement"`
+	Workload         ReadOwner `json:"workload"`
 }
 
 // OpenRouteEffectOwner prepares the external route controller's private
@@ -73,6 +82,12 @@ func (cfg routeEffectConfiguration) validate(kubernetes bool) (routeledger.Scope
 		return routeledger.Scope{}, nil, errors.New("Kubernetes route effect owner must listen on all Pod addresses on port 8443")
 	}
 	peers := []string{cfg.Controller.ControlPeerURI, cfg.Controller.Connection.PeerURI, cfg.WAL.Owner.PeerURI}
+	if cfg.Pool != nil {
+		if !jwsv1.ValidID(cfg.Pool.WorkloadTargetID) {
+			return routeledger.Scope{}, nil, errors.New("route pool profile requires an exact workload target ID")
+		}
+		peers = append(peers, cfg.Pool.Placement.PeerURI, cfg.Pool.Workload.PeerURI)
+	}
 	for i, peer := range peers {
 		if !ownerhttp.ValidPeerURI(peer) || slices.Contains(peers[:i], peer) {
 			return routeledger.Scope{}, nil, errors.New("route effect owner requires distinct pinned SPIFFE identities for its control listener and upstreams")
@@ -96,6 +111,7 @@ func (cfg routeEffectConfiguration) install(ctx context.Context, server *http.Se
 	if err != nil {
 		return nil, fmt.Errorf("route WAL client: %w", err)
 	}
+	peers = append(peers, walTransport.ClientCertificate.Leaf.URIs[0].String())
 	wal, err := walauthority.New(walauthority.Config{InstallationID: cfg.InstallationID, Origin: walTransport.Origin, PeerURI: walTransport.PeerURI,
 		RootCAs: walTransport.RootCAs, ClientCertificate: walTransport.ClientCertificate, Timeout: walTransport.Timeout})
 	if err != nil {
@@ -124,6 +140,13 @@ func (cfg routeEffectConfiguration) install(ctx context.Context, server *http.Se
 	if err != nil {
 		return nil, err
 	}
+	var pool routeledger.PoolAuthority
+	if cfg.Pool != nil {
+		pool, err = cfg.Pool.open(cfg.InstallationID, authority, timeout, peers)
+		if err != nil {
+			return nil, err
+		}
+	}
 	database, err := cfg.Database.Load()
 	if err != nil {
 		return nil, err
@@ -135,7 +158,7 @@ func (cfg routeEffectConfiguration) install(ctx context.Context, server *http.Se
 		return nil, err
 	}
 	owner, err := routeledger.NewFenceOwner(ledger, routeledger.FenceOwnerConfig{Scope: scope, ControllerID: cfg.Controller.ID,
-		Authority: authority, Verifier: verifier, Signer: signer})
+		Authority: authority, PoolAuthority: pool, Verifier: verifier, Signer: signer})
 	if err != nil {
 		return nil, err
 	}
@@ -145,4 +168,31 @@ func (cfg routeEffectConfiguration) install(ctx context.Context, server *http.Se
 		return nil, err
 	}
 	return release, nil
+}
+
+func (p routePoolProfile) open(installation string, authority *controllertarget.RouteAuthority, timeout time.Duration,
+	peers []string) (routeledger.PoolAuthority, error) {
+	placement, err := loadWorkloadOwnerTransport(p.Placement, timeout, peers...)
+	if err != nil {
+		return nil, fmt.Errorf("route pool placement: %w", err)
+	}
+	peers = append(peers, placement.ClientCertificate.Leaf.URIs[0].String())
+	workload, err := loadWorkloadOwnerTransport(p.Workload, timeout, peers...)
+	if err != nil {
+		return nil, fmt.Errorf("route pool workload readback: %w", err)
+	}
+	resolver, err := effectreadback.NewPlacement(installation, placement)
+	if err != nil {
+		return nil, err
+	}
+	const ownerID = "route-pool-workload"
+	evidence, err := effectreadback.New(effectreadback.Config{InstallationID: installation, Timeout: timeout,
+		Owners: []effectreadback.OwnerConfig{{ID: ownerID, Origin: workload.Origin, PeerURI: workload.PeerURI,
+			RootCAs: workload.RootCAs, ClientCertificate: workload.ClientCertificate}},
+		Targets: []effectreadback.TargetBinding{{OwnerID: ownerID, Target: store.FenceTarget{Kind: "workloads", TargetID: p.WorkloadTargetID}}},
+	}, resolver)
+	if err != nil {
+		return nil, err
+	}
+	return controllertarget.NewRoutePoolAuthority(authority, evidence, p.WorkloadTargetID)
 }

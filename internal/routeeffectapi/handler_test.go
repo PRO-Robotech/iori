@@ -28,8 +28,13 @@ import (
 )
 
 const (
-	testPeer        = "spiffe://iori.test/controllers/controller-7"
-	testObservation = `"2026-12-05T07:08:09.030000000Z"`
+	testPeer              = "spiffe://iori.test/controllers/controller-7"
+	testObservation       = `"2026-12-05T07:08:09.030000000Z"`
+	testPoolObservedAt    = `,"observedAt":` + testObservation
+	testPoolInstanceIDs   = `,"instanceIds":["pod-2","pod-1"]`
+	testPoolCommandFields = `,"expectedEdgeVersion":"3","commandId":"pool-1"`
+	testPublishPoolFields = testPoolObservedAt + testPoolInstanceIDs + testPoolCommandFields
+	testRestorePoolFields = testPublishPoolFields + `,"removedAtRevision":"9"`
 )
 
 var (
@@ -93,6 +98,101 @@ func TestControlDispatchesExactBoundFence(t *testing.T) {
 	}
 }
 
+func TestControlDispatchesExactPoolSelection(t *testing.T) {
+	peer := testTLS(t, testPeer)
+	for _, tc := range []struct {
+		action    string
+		fields    string
+		removedAt int64
+	}{
+		{"publish-pool", testPublishPoolFields, 0},
+		{"restore-pool", testRestorePoolFields, 9},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			owner := &ownerStub{}
+			w := post(testHandler(t, owner, 0), peer, packet(tc.action, tc.fields), nil)
+			want := `{"version":1,"action":"` + tc.action + `","edgeVersion":"4"}`
+			if w.Code != http.StatusOK || !equalJSON(w.Body.String(), want) {
+				t.Fatalf("got %d %s, want 200 %s", w.Code, w.Body, want)
+			}
+			wantCommand := routeledger.VerifiedPoolCommand{
+				Selection:         routeledger.PoolSelection{InstanceIDs: []string{"pod-2", "pod-1"}, ObservedAt: testTime},
+				RemovedAtRevision: tc.removedAt, ExpectedEdgeVersion: 3, CommandID: "pool-1",
+			}
+			if owner.fence != testFence || !reflect.DeepEqual(owner.pool, wantCommand) {
+				t.Fatalf("called with fence %+v and command %+v, want %+v and %+v", owner.fence, owner.pool, testFence, wantCommand)
+			}
+		})
+	}
+}
+
+func TestControlRejectsInvalidPoolCommands(t *testing.T) {
+	owner := &ownerStub{}
+	handler := testHandler(t, owner, 0)
+	peer := testTLS(t, testPeer)
+	for _, tc := range []struct {
+		name   string
+		action string
+		fields string
+	}{
+		{"missing selection", "publish-pool", testPoolObservedAt + testPoolCommandFields},
+		{"empty selection", "publish-pool", testPoolObservedAt + `,"instanceIds":[]` + testPoolCommandFields},
+		{"null selection", "publish-pool", testPoolObservedAt + `,"instanceIds":null` + testPoolCommandFields},
+		{"null instance", "publish-pool", testPoolObservedAt + `,"instanceIds":["pod-1",null]` + testPoolCommandFields},
+		{"duplicate instance", "publish-pool", strings.Replace(testPublishPoolFields, `"pod-2"`, `"pod\u002d1"`, 1)},
+		{"invalid instance ID", "publish-pool", strings.Replace(testPublishPoolFields, `"pod-1"`, `"pod/1"`, 1)},
+		{"overlong instance ID", "publish-pool", strings.Replace(testPublishPoolFields, `"pod-1"`, `"`+strings.Repeat("a", 129)+`"`, 1)},
+		{"raw backend item", "publish-pool", strings.Replace(testPublishPoolFields, `"pod-1"`, `{"podUid":"pod-1"}`, 1)},
+		{"raw backends instead of selection", "publish-pool", testPoolObservedAt + `,"backends":[]` + testPoolCommandFields},
+		{"unknown backend field", "restore-pool", testRestorePoolFields + `,"backends":[]`},
+		{"scope override", "publish-pool", testPublishPoolFields + `,"scope":{"routeId":"other"}`},
+		{"controller override", "restore-pool", testRestorePoolFields + `,"controllerId":"other"`},
+		{"duplicate field", "publish-pool", testPublishPoolFields + `,"instanceId\u0073":["pod-3"]`},
+		{"missing observation", "publish-pool", testPoolInstanceIDs + testPoolCommandFields},
+		{"short observation", "publish-pool", strings.Replace(testPublishPoolFields, `.030000000Z`, `.030Z`, 1)},
+		{"submillisecond observation", "restore-pool", strings.Replace(testRestorePoolFields, `.030000000Z`, `.030000001Z`, 1)},
+		{"non-UTC observation", "publish-pool", strings.Replace(testPublishPoolFields, `.030000000Z`, `.030000000+00:00`, 1)},
+		{"numeric edge version", "publish-pool", strings.Replace(testPublishPoolFields, `:"3"`, `:3`, 1)},
+		{"zero edge version", "restore-pool", strings.Replace(testRestorePoolFields, `:"3"`, `:"0"`, 1)},
+		{"noncanonical edge version", "restore-pool", strings.Replace(testRestorePoolFields, `:"3"`, `:"03"`, 1)},
+		{"missing command ID", "publish-pool", strings.Replace(testPublishPoolFields, `,"commandId":"pool-1"`, "", 1)},
+		{"invalid command ID", "restore-pool", strings.Replace(testRestorePoolFields, `"pool-1"`, `"pool/1"`, 1)},
+		{"episode on publish", "publish-pool", testRestorePoolFields},
+		{"missing episode", "restore-pool", testPublishPoolFields},
+		{"numeric episode", "restore-pool", strings.Replace(testRestorePoolFields, `:"9"`, `:9`, 1)},
+		{"episode before revision 2", "restore-pool", strings.Replace(testRestorePoolFields, `:"9"`, `:"1"`, 1)},
+		{"episode after desired revision", "restore-pool", strings.Replace(testRestorePoolFields, `:"9"`, `:"12"`, 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := post(handler, peer, packet(tc.action, tc.fields), nil)
+			if w.Code != http.StatusBadRequest || owner.action != "" {
+				t.Fatalf("got %d %s, want 400 without dispatch (got %q)", w.Code, w.Body, owner.action)
+			}
+		})
+	}
+}
+
+func TestControlBoundsPoolSelection(t *testing.T) {
+	owner := &ownerStub{}
+	handler := testHandler(t, owner, 0)
+	peer := testTLS(t, testPeer)
+	ids := make([]string, 51)
+	for i := range ids {
+		ids[i] = fmt.Sprintf(`"instance-%d"`, i)
+	}
+	for _, count := range []int{51, 50, 1} {
+		fields := testPoolObservedAt + `,"instanceIds":[` + strings.Join(ids[:count], ",") + `]` + testPoolCommandFields
+		w := post(handler, peer, packet("publish-pool", fields), nil)
+		if count > 50 {
+			if w.Code != http.StatusBadRequest || owner.action != "" {
+				t.Fatalf("oversized selection: %d %s", w.Code, w.Body)
+			}
+		} else if w.Code != http.StatusOK || len(owner.pool.Selection.InstanceIDs) != count {
+			t.Fatalf("selection of %d: %d %s", count, w.Code, w.Body)
+		}
+	}
+}
+
 func TestControlRejectsUntrustedPeerAndWireAliases(t *testing.T) {
 	owner := &ownerStub{}
 	handler := testHandler(t, owner, 0)
@@ -121,6 +221,7 @@ func TestControlRejectsUntrustedPeerAndWireAliases(t *testing.T) {
 		{"unbound verified chain", &mismatched, valid, nil, denied},
 		{"expired verified peer", expired, valid, nil, denied},
 		{"other URI", testTLS(t, "spiffe://iori.test/controllers/other"), valid, nil, denied},
+		{"other URI cannot publish pool", testTLS(t, "spiffe://iori.test/controllers/other"), packet("publish-pool", testPublishPoolFields), nil, denied},
 		{"multiple URI SANs", testTLS(t, testPeer, "spiffe://iori.test/controllers/other"), valid, nil, denied},
 		{"query", peer, valid, func(r *http.Request) { r.URL.RawQuery = "controllerId=other" }, bad},
 		{"encoded path", peer, valid, func(r *http.Request) { r.URL.RawPath = "/v1/%63ontrol" }, http.StatusNotFound},
@@ -244,6 +345,9 @@ func TestControlRejectsMismatchedOwnerResults(t *testing.T) {
 		{"other measurement fence", "measure-closed", "", ownerStub{otherFence: true}, http.StatusServiceUnavailable},
 		{"other proof target", "attest-closed", `,"observedAt":` + testObservation, ownerStub{otherProof: true}, http.StatusServiceUnavailable},
 		{"wrong withdrawal version", "withdraw", testWithdrawFields, ownerStub{otherEdgeVersion: true}, http.StatusServiceUnavailable},
+		{"wrong publish version", "publish-pool", testPublishPoolFields, ownerStub{otherEdgeVersion: true}, http.StatusServiceUnavailable},
+		{"wrong restore version", "restore-pool", testRestorePoolFields, ownerStub{otherEdgeVersion: true}, http.StatusServiceUnavailable},
+		{"stale restore episode", "restore-pool", testRestorePoolFields, ownerStub{err: routeledger.ErrStale}, http.StatusConflict},
 		{"stale", "close-gate", "", ownerStub{err: fmt.Errorf("private details: %w", routeledger.ErrStale)}, http.StatusConflict},
 		{"unknown error", "close-gate", "", ownerStub{err: errors.New("private details")}, http.StatusServiceUnavailable},
 		{"deadline", "close-gate", "", ownerStub{waitDeadline: true}, http.StatusServiceUnavailable},
@@ -266,6 +370,7 @@ type ownerStub struct {
 	fence            routeledger.Fence
 	observedAt       time.Time
 	barrier          routeledger.BarrierSubmission
+	pool             routeledger.VerifiedPoolCommand
 	removedAt        int64
 	expectedVersion  int64
 	commandID        string
@@ -323,6 +428,17 @@ func (s *ownerStub) Withdraw(_ context.Context, fence routeledger.Fence, removed
 		return expectedVersion, s.err
 	}
 	return expectedVersion + 1, s.err
+}
+
+func (s *ownerStub) ChangeVerifiedPool(_ context.Context, fence routeledger.Fence, command routeledger.VerifiedPoolCommand) (int64, error) {
+	s.action, s.fence, s.pool = "publish-pool", fence, command
+	if command.RemovedAtRevision != 0 {
+		s.action = "restore-pool"
+	}
+	if s.otherEdgeVersion {
+		return command.ExpectedEdgeVersion, s.err
+	}
+	return command.ExpectedEdgeVersion + 1, s.err
 }
 
 func testHandler(t *testing.T, owner Owner, timeout time.Duration) http.Handler {

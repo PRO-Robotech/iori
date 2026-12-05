@@ -31,6 +31,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/routeledger"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/spec"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -119,6 +120,9 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	const reader = "spiffe://fixture.iori/services/iori-retired-route"
 	const placementPeer = "spiffe://fixture.iori/owners/placement"
 	const routePeer = "spiffe://fixture.iori/owners/retired-route"
+	const poolPlacementReader = "spiffe://fixture.iori/route-effect/placement"
+	const poolWorkloadReader = "spiffe://fixture.iori/route-effect/workload"
+	const workloadPeer = "spiffe://fixture.iori/owners/workload"
 	const routeVersion = "v1"
 	routeA := store.FenceTarget{Kind: "routes", TargetID: fixtureRouteA}
 	routeB := store.FenceTarget{Kind: "routes", TargetID: fixtureRouteB}
@@ -150,7 +154,7 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	observer := openObserver(scope, readerRole, collectorRole)
 	profile := effectreadback.FixedPlacementProfile{
 		Address: effectreadback.FixedPlacementAddress(address),
-		Readers: []string{reader}, Controllers: []string{controllerA}, Targets: targets, WorkloadTargetID: workload.TargetID,
+		Readers: []string{reader, poolPlacementReader}, Controllers: []string{controllerA}, Targets: targets, WorkloadTargetID: workload.TargetID,
 		Routes: []effectreadback.FixedPlacementRoute{
 			{RouteID: fixtureRouteA, RouteVersion: routeVersion, TargetID: routeA.TargetID},
 			{RouteID: fixtureRouteB, RouteVersion: routeVersion, TargetID: routeB.TargetID},
@@ -174,6 +178,29 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	resolver, err := effectreadback.NewPlacement(fenceAudience, connection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	poolPlacement, poolRoots, poolCert := serveD6MTLSOwner(t, placementPeer, poolPlacementReader, placementOwner.ServeHTTP)
+	poolResolver, err := effectreadback.NewPlacement(fenceAudience, ownerhttp.Config{Origin: poolPlacement.URL, PeerURI: placementPeer,
+		RootCAs: poolRoots, ClientCertificate: poolCert, Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workloadHistory := d6SnapshotDatabase(t, socket)
+	workloadOwner, err := effectreadback.NewWorkloadOwner(effectreadback.WorkloadOwnerConfig{InstallationID: fenceAudience, CallerURI: poolWorkloadReader,
+		Scopes: []effectreadback.WorkloadOwnerScope{{AccountID: fixtureAccount, ProjectID: fixtureProject, TargetIDs: []string{workload.TargetID}}},
+	}, workloadHistory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workloadServer, workloadRoots, workloadCert := serveD6MTLSOwner(t, workloadPeer, poolWorkloadReader, workloadOwner.ServeHTTP)
+	poolEvidence, err := effectreadback.New(effectreadback.Config{
+		InstallationID: fenceAudience,
+		Owners: []effectreadback.OwnerConfig{{ID: "pool-workload", Origin: workloadServer.URL, PeerURI: workloadPeer,
+			RootCAs: workloadRoots, ClientCertificate: workloadCert}},
+		Targets: []effectreadback.TargetBinding{{Target: workload, OwnerID: "pool-workload"}},
+	}, poolResolver)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,6 +242,10 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	poolAuthority, err := controllertarget.NewRoutePoolAuthority(declared, poolEvidence, workload.TargetID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ledger, err := routeledger.OpenWithDeclarations(ctx, ledgerConfig, auth, declared)
 	if err != nil {
 		t.Fatal(err)
@@ -230,7 +261,8 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		signers[target] = signer
 	}
 	fenceOwner, err := routeledger.NewFenceOwner(ledger, routeledger.FenceOwnerConfig{
-		Scope: scope, ControllerID: controllerA, Authority: declared, Verifier: fences.verifier, Signer: signers[routeA],
+		Scope: scope, ControllerID: controllerA, Authority: declared, PoolAuthority: poolAuthority,
+		Verifier: fences.verifier, Signer: signers[routeA],
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -257,6 +289,47 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 			t.Fatalf("target at revision %d = %v (%v)", revision, target, err)
 		}
 		return target
+	}
+	var lastPoolObservation time.Time
+	poolObservation := func(target *ioriv1.ControllerTarget, backend routeledger.Backend, ready bool) time.Time {
+		t.Helper()
+		current := target.GetCurrent()
+		component := current.GetSpec().GetComponents()[0]
+		fingerprint := current.GetComponentFingerprints()[0]
+		image, err := spec.ParseImage(component.GetImage())
+		if err != nil || fingerprint.GetComponentId() != component.GetComponentId() {
+			t.Fatalf("workload desired image or fingerprint missing: %v", err)
+		}
+		if !lastPoolObservation.IsZero() {
+			mustExec(t, ledgerAdmin, "SELECT pg_catalog.pg_sleep_until($1)", lastPoolObservation.Add(time.Millisecond))
+		}
+		measured := time.Now().UTC()
+		observed := measured.Truncate(time.Millisecond)
+		lastPoolObservation = observed
+		p := d6InstancesPayload(statusevidence.Instance{InstanceID: backend.PodUID, Generation: target.GetTarget().GetGeneration(),
+			Revision: current.GetRevision(), Backend: backend, ImageDigest: image.Digest, RuntimeImageDigest: image.Digest,
+			AppliedFingerprint: fingerprint.GetFingerprint()})
+		p["instances"].([]map[string]any)[0]["ready"] = ready
+		data, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := workloadHistory.PutWorkloadSnapshot(ctx, effectreadback.WorkloadSnapshot{
+			WorkloadSelection: effectreadback.WorkloadSelection{InstallationID: fenceAudience, TargetID: workload.TargetID,
+				ComponentID: component.GetComponentId(), InstanceIDs: []string{backend.PodUID},
+				Scope: statusevidence.Scope{Address: address, AssignmentGeneration: target.GetTarget().GetGeneration(),
+					SpecRevision: current.GetRevision(), ProtectedTargetsDigest: target.GetProtectedTargetsDigest()}},
+			SnapshotID: fmt.Sprintf("pool-workload-%d-%t", current.GetRevision(), ready), MeasuredAt: measured,
+			ValidFrom: observed, ValidThrough: observed, Data: data,
+		}); err != nil {
+			t.Fatalf("persist workload observation: %v", err)
+		}
+		return observed
+	}
+	poolRequest := func(action, id string, fence routeledger.FenceState, backend routeledger.Backend, observation time.Time) retiredRouteControlRequest {
+		return retiredRouteControlRequest{Action: action, CommandID: id, ExpectedEdgeVersion: fence.EdgeVersion,
+			Pair:       retiredRouteControlPair{Generation: fence.Fence.Generation, Revision: fence.Fence.Revision, TargetsDigest: fence.Fence.TargetsDigest},
+			ObservedAt: observation.Format(retiredRouteControlTime), InstanceIDs: []string{backend.PodUID}}
 	}
 	var previousProofs []retiredRouteControlProof
 	openRouteFence := func(target *ioriv1.ControllerTarget) routeledger.FenceState {
@@ -387,8 +460,16 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 		"native-route-assignment").decode(t, new(operation.Operation))
 	state := openRouteFence(getTarget(1))
 	backend := routeledger.Backend{ClusterID: "cluster-a", NamespaceUID: "namespace-a", PodUID: "pod-a"}
-	if _, err := ledger.SwitchPool(ctx, scope, state.Fence, state.EdgeVersion, "native-route-pool", []routeledger.Backend{backend}); err != nil {
-		t.Fatal(err)
+	first := getTarget(1)
+	notReady := poolObservation(first, backend, false)
+	control.post(t, poolRequest("publish-pool", "native-not-ready", state, backend, notReady), http.StatusConflict)
+	if _, err := ledger.Admit(ctx, scope, "before-verified-pool"); !errors.Is(err, routeledger.ErrNoBackend) {
+		t.Fatalf("unready evidence changed the accepting pool: %v", err)
+	}
+	ready := poolObservation(first, backend, true)
+	publish := poolRequest("publish-pool", "native-route-pool", state, backend, ready)
+	if result := control.post(t, publish, http.StatusOK); result.EdgeVersion != state.EdgeVersion+1 {
+		t.Fatalf("verified pool edge version = %d, want %d", result.EdgeVersion, state.EdgeVersion+1)
 	}
 	held, err := ledger.Admit(ctx, scope, "native-route-pending")
 	if err != nil || held.Backend != backend {
@@ -492,10 +573,13 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	}
 	save(fixtureRouteA, 8080, 4)
 	state = openRouteFence(getTarget(4))
-	if _, err := ledger.Restore(ctx, scope, state.Fence, 2, state.EdgeVersion, "authorized-restore", []routeledger.Backend{backend}); err != nil {
-		t.Fatalf("reintroduced route could not restore: %v", err)
+	restoredBackend := routeledger.Backend{ClusterID: backend.ClusterID, NamespaceUID: backend.NamespaceUID, PodUID: "pod-restored"}
+	restore := poolRequest("restore-pool", "authorized-restore", state, restoredBackend, poolObservation(getTarget(4), restoredBackend, true))
+	restore.RemovedAtRevision = 2
+	if result := control.post(t, restore, http.StatusOK); result.EdgeVersion != state.EdgeVersion+1 {
+		t.Fatalf("restored pool edge version = %d, want %d", result.EdgeVersion, state.EdgeVersion+1)
 	}
-	if claim, err := ledger.Admit(ctx, scope, "restored-route"); err != nil || claim.Fence != state.Fence || claim.Backend != backend {
+	if claim, err := ledger.Admit(ctx, scope, "restored-route"); err != nil || claim.Fence != state.Fence || claim.Backend != restoredBackend {
 		t.Fatalf("reintroduced route did not admit traffic: %+v, %v", claim, err)
 	}
 }
@@ -520,6 +604,7 @@ type retiredRouteControlRequest struct {
 	Action              string                     `json:"action"`
 	Pair                retiredRouteControlPair    `json:"pair"`
 	ObservedAt          string                     `json:"observedAt,omitempty"`
+	InstanceIDs         []string                   `json:"instanceIds,omitempty"`
 	Proofs              []retiredRouteControlProof `json:"proofs,omitempty"`
 	RemovedAtRevision   int64                      `json:"removedAtRevision,string,omitempty"`
 	ExpectedEdgeVersion int64                      `json:"expectedEdgeVersion,string,omitempty"`

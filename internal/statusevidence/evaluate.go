@@ -218,7 +218,7 @@ func targetKind(kind string) string {
 func (e *evaluator) validateMeasurement(item ReadItem, row ReadEvidence) error {
 	field := e.fields[item.ID]
 	if !opaqueID.MatchString(row.SnapshotID) || row.MeasuredAt.IsZero() || row.ReadAt.Before(row.MeasuredAt) ||
-		row.ReadAt.After(e.query.Now.Add(maxFutureSkew)) ||
+		row.ReadAt.After(e.query.Now.Add(MaxFutureSkew)) ||
 		row.ValidFrom.IsZero() != row.ValidThrough.IsZero() ||
 		(!row.ValidFrom.IsZero() && (row.ValidFrom.After(row.ValidThrough) || row.ValidThrough.After(row.MeasuredAt))) {
 		return apierror.Dependency()

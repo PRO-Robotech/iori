@@ -135,7 +135,7 @@ func (e *evaluator) verifyJob(ctx context.Context, item work, key string, claim 
 		record.SourceGeneration > e.report.GetAssignmentGeneration() || record.SourceRevision <= 0 ||
 		record.SourceRevision > e.report.GetSpecRevision() ||
 		(claim.sourceRevision != 0 && record.SourceRevision != claim.sourceRevision) ||
-		!opaqueID.MatchString(record.JobUID) || !validRuntimeImage(record.ImageDigest, record.RuntimeImageDigest, record.RuntimeImageVerified) {
+		!opaqueID.MatchString(record.JobUID) || !ValidRuntimeImage(record.ImageDigest, record.RuntimeImageDigest, record.RuntimeImageVerified) {
 		return nil, invalid(field, "job result must match the immutable execution record and image provenance")
 	}
 	config, err := e.loadConfig(ctx, record.SourceRevision, field)
@@ -147,7 +147,7 @@ func (e *evaluator) verifyJob(ctx context.Context, item work, key string, claim 
 		component.fingerprint != record.RunDefinitionDigest || component.imageDigest != record.ImageDigest {
 		return nil, invalid(field, "job key, definition and image must match its original saved declaration")
 	}
-	if record.State == "succeeded" && !validBindings(component.spec.GetBindings(), record.Bindings) {
+	if record.State == "succeeded" && !MatchesBindings(component.spec.GetBindings(), record.Bindings) {
 		return nil, invalid(field, "effect owner did not confirm the original job binding versions")
 	}
 	return record, nil
