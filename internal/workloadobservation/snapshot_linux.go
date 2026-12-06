@@ -27,11 +27,12 @@ import (
 
 const snapshotWindowLifetime = 15 * time.Second
 
-// LaunchAuthority retrieves the active revision and its live, sealed workload
-// profile. The configured implementation authenticates both upstream owners
-// and checks the current fence and Vault profile.
+// LaunchAuthority authorizes observation against the active revision and its
+// sealed workload profile. The callback treats the target and plan as immutable
+// and collects private evidence for use after both owners confirm the approval.
 type LaunchAuthority interface {
-	ReadActiveLaunch(ctx context.Context, key workloadfence.Key, componentID, profileHint string) (*ioriv1.ControllerTarget, *effectreadback.WorkloadPlan, error)
+	ObserveActiveLaunch(ctx context.Context, key workloadfence.Key, componentID, profileHint string,
+		observe func(context.Context, *ioriv1.ControllerTarget, *effectreadback.WorkloadPlan) error) error
 }
 
 // PodCreateAudit reads a Metadata CREATE event from the trusted audit source
@@ -199,10 +200,23 @@ func (s *SnapshotSampler) read(ctx context.Context, profileHint string, listPods
 	if s == nil || s.Renderer == nil || s.Authority == nil || s.Kubernetes == nil || s.Pods == nil || s.Audit == nil {
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
-	target, plan, err := s.Authority.ReadActiveLaunch(ctx, s.Key, s.ComponentID, profileHint)
-	if err != nil {
+	var sample snapshotRead
+	err := s.Authority.ObserveActiveLaunch(ctx, s.Key, s.ComponentID, profileHint, func(ctx context.Context,
+		target *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan,
+	) error {
+		var err error
+		sample, err = s.observe(ctx, target, plan, listPods)
+		return err
+	})
+	if err != nil || ctx.Err() != nil {
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
+	return sample, nil
+}
+
+func (s *SnapshotSampler) observe(ctx context.Context, target *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan,
+	listPods func(context.Context) (kubeobserve.Snapshot, error),
+) (snapshotRead, error) {
 	approved, err := s.Renderer.RenderApprovedLaunch(ctx, s.Key, target, plan)
 	if err != nil || plan.ComponentID != s.ComponentID || !hasEvidenceTarget(target, s.EvidenceTarget) ||
 		!s.Kubernetes.Matches(s.Key.Address.AccountID, approved.SelectorLabels()) || !s.Pods.SameCollection(s.Kubernetes) {

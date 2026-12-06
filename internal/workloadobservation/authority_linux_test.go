@@ -4,6 +4,8 @@
 package workloadobservation
 
 import (
+	"context"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -12,6 +14,86 @@ import (
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
+
+func TestClosingLaunchObservationRequiresIndependentCorroboration(t *testing.T) {
+	approved := &effectreadback.WorkloadPlan{SnapshotID: "approval-a", ProfileID: "profile-a"}
+	matching := *approved
+	matching.ReadAt = time.Now()
+	changed := matching
+	changed.ProfileID = "profile-b"
+
+	for _, tc := range []struct {
+		name string
+		live *effectreadback.WorkloadPlan
+		want error
+	}{
+		{"matching", &matching, nil},
+		{"changed", &changed, ErrLaunchUnavailable},
+		{"missing", nil, ErrLaunchUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			observing := make(chan struct{})
+			liveRead := make(chan struct{})
+			release := make(chan struct{})
+			stopped := make(chan struct{})
+			result := make(chan error, 1)
+			go func() {
+				result <- observeCorroboratedLaunch(ctx,
+					func(context.Context) (*effectreadback.WorkloadPlan, error) { return approved, nil },
+					func(ctx context.Context) (*effectreadback.WorkloadPlan, error) {
+						select {
+						case <-observing:
+							close(liveRead)
+							return tc.live, nil
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+					},
+					func(ctx context.Context, observed *effectreadback.WorkloadPlan) error {
+						defer close(stopped)
+						if observed != approved {
+							return errors.New("observation used a different plan")
+						}
+						close(observing)
+						select {
+						case <-release:
+							return nil
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					})
+			}()
+			select {
+			case <-liveRead:
+			case <-ctx.Done():
+				t.Fatal("the live reader could not overlap with the observation")
+			}
+			if tc.want == nil {
+				select {
+				case err := <-result:
+					t.Fatalf("returned before the observation completed: %v", err)
+				default:
+				}
+				close(release)
+			}
+			select {
+			case err := <-result:
+				if !errors.Is(err, tc.want) || ctx.Err() != nil {
+					t.Fatalf("observation returned %v (context %v), want %v", err, ctx.Err(), tc.want)
+				}
+			case <-ctx.Done():
+				t.Fatal("corroboration did not complete before the deadline")
+			}
+			select {
+			case <-stopped:
+			default:
+				t.Fatal("returned before the observation stopped")
+			}
+		})
+	}
+}
 
 func TestSameApprovedPlanComparesIdentityAndPayload(t *testing.T) {
 	measured := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)

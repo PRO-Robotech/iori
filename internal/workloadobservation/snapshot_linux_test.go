@@ -180,9 +180,11 @@ func TestSnapshotContinuityWithDifferentCollectionVersions(t *testing.T) {
 	}
 }
 
-type snapshotAuthorityFunc func(context.Context, workloadfence.Key, string, string) (*ioriv1.ControllerTarget, *effectreadback.WorkloadPlan, error)
+type snapshotAuthorityFunc func(context.Context, workloadfence.Key, string, string) error
 
-func (f snapshotAuthorityFunc) ReadActiveLaunch(ctx context.Context, key workloadfence.Key, componentID, profileHint string) (*ioriv1.ControllerTarget, *effectreadback.WorkloadPlan, error) {
+func (f snapshotAuthorityFunc) ObserveActiveLaunch(ctx context.Context, key workloadfence.Key, componentID, profileHint string,
+	_ func(context.Context, *ioriv1.ControllerTarget, *effectreadback.WorkloadPlan) error,
+) error {
 	return f(ctx, key, componentID, profileHint)
 }
 
@@ -229,7 +231,7 @@ func TestClosingSnapshotCancelsHistoryWhenFreshLaunchFails(t *testing.T) {
 	sampler := &SnapshotSampler{
 		Kubernetes: reader, ProvePodCollectionContinuity: true, ComponentID: "worker",
 		Renderer: &deploymentrender.Renderer{}, Pods: &kubeobserve.PodProvenanceReader{}, Audit: noSnapshotAudit{},
-		Authority: snapshotAuthorityFunc(func(ctx context.Context, _ workloadfence.Key, componentID, profileHint string) (*ioriv1.ControllerTarget, *effectreadback.WorkloadPlan, error) {
+		Authority: snapshotAuthorityFunc(func(ctx context.Context, _ workloadfence.Key, componentID, profileHint string) error {
 			if componentID != "worker" || profileHint != "opening-profile" {
 				t.Errorf("unexpected launch selector: component=%s profile=%s", componentID, profileHint)
 			}
@@ -238,7 +240,7 @@ func TestClosingSnapshotCancelsHistoryWhenFreshLaunchFails(t *testing.T) {
 				overlapped = true
 			case <-ctx.Done():
 			}
-			return nil, nil, ErrLaunchUnavailable
+			return ErrLaunchUnavailable
 		}),
 	}
 	now := time.Now().UTC().Truncate(time.Millisecond)

@@ -27,22 +27,22 @@ type VerifiedLaunchAuthority struct {
 	Profiles effectreadback.WorkloadProfileReader
 }
 
-func (a VerifiedLaunchAuthority) ReadActiveLaunch(ctx context.Context, key workloadfence.Key,
-	componentID, profileHint string,
-) (*ioriv1.ControllerTarget, *effectreadback.WorkloadPlan, error) {
-	if a.Targets == nil || a.Plans == nil || a.Profiles == nil {
-		return nil, nil, ErrLaunchUnavailable
+func (a VerifiedLaunchAuthority) ObserveActiveLaunch(ctx context.Context, key workloadfence.Key,
+	componentID, profileHint string, observe func(context.Context, *ioriv1.ControllerTarget, *effectreadback.WorkloadPlan) error,
+) error {
+	if a.Targets == nil || a.Plans == nil || a.Profiles == nil || observe == nil {
+		return ErrLaunchUnavailable
 	}
 	target, err := a.Targets.GetTarget(ctx, key.Address.EnvironmentID)
 	if err != nil {
-		return nil, nil, ErrLaunchUnavailable
+		return ErrLaunchUnavailable
 	}
 	summary := target.GetTarget()
 	address := summary.GetAddress()
 	if target.GetPlanState() != "usable" || summary.GetMode() != "active" ||
 		address.GetAccountId() != key.Address.AccountID || address.GetProjectId() != key.Address.ProjectID ||
 		address.GetApplicationId() != key.Address.ApplicationID || address.GetEnvironmentId() != key.Address.EnvironmentID {
-		return nil, nil, ErrLaunchUnavailable
+		return ErrLaunchUnavailable
 	}
 	protected := make([]store.FenceTarget, 0, len(target.GetProtectedTargets()))
 	for _, item := range target.GetProtectedTargets() {
@@ -54,42 +54,69 @@ func (a VerifiedLaunchAuthority) ReadActiveLaunch(ctx context.Context, key workl
 	planQuery := effectreadback.WorkloadPlanQuery{Scope: scope, ComponentID: componentID, ProtectedTargets: protected}
 	profileQuery := effectreadback.WorkloadProfileQuery{InstallationID: key.InstallationID, Scope: scope, Target: slot,
 		ComponentID: componentID, ProfileID: profileHint}
-	var plan, live *effectreadback.WorkloadPlan
-	readPlan := func(ctx context.Context) error {
-		var err error
-		plan, err = a.Plans.ReadWorkloadPlan(ctx, planQuery)
-		if err != nil || plan == nil || plan.Scope != scope || plan.Target != slot || plan.ComponentID != componentID {
-			return ErrLaunchUnavailable
+	readPlan := func(ctx context.Context) (*effectreadback.WorkloadPlan, error) {
+		plan, err := a.Plans.ReadWorkloadPlan(ctx, planQuery)
+		if err != nil || plan == nil || plan.Scope != scope || plan.Target != slot || plan.ComponentID != componentID ||
+			(profileHint != "" && plan.ProfileID != profileHint) {
+			return nil, ErrLaunchUnavailable
 		}
-		return nil
+		return plan, nil
 	}
-	readProfile := func(ctx context.Context) error {
-		var err error
-		live, err = a.Profiles.ReadWorkloadProfile(ctx, profileQuery)
-		return err
+	readProfile := func(ctx context.Context) (*effectreadback.WorkloadPlan, error) {
+		return a.Profiles.ReadWorkloadProfile(ctx, profileQuery)
 	}
 	if profileHint == "" {
-		if err := readPlan(ctx); err != nil {
-			return nil, nil, ErrLaunchUnavailable
+		plan, err := readPlan(ctx)
+		if err != nil {
+			return ErrLaunchUnavailable
 		}
 		profileQuery.ProfileID = plan.ProfileID
-		if err := readProfile(ctx); err != nil {
-			return nil, nil, ErrLaunchUnavailable
+		live, err := readProfile(ctx)
+		if err != nil || ctx.Err() != nil || !sameApprovedPlan(plan, live) {
+			return ErrLaunchUnavailable
 		}
-	} else {
-		// The opening observation supplies only the selector. Both
-		// independently authenticated owners must confirm the fresh target.
-		proofs, reading := errgroup.WithContext(ctx)
-		proofs.Go(func() error { return readPlan(reading) })
-		proofs.Go(func() error { return readProfile(reading) })
-		if err := proofs.Wait(); err != nil {
-			return nil, nil, ErrLaunchUnavailable
+		return observe(ctx, target, live)
+	}
+	return observeCorroboratedLaunch(ctx, readPlan, readProfile, func(ctx context.Context, plan *effectreadback.WorkloadPlan) error {
+		return observe(ctx, target, plan)
+	})
+}
+
+// The opening profile is only a selector. Start the closing observation with
+// the freshly authenticated approval, and release the result only when the
+// independent live reader corroborates that complete approval.
+func observeCorroboratedLaunch(ctx context.Context,
+	readApproved, readLive func(context.Context) (*effectreadback.WorkloadPlan, error),
+	observe func(context.Context, *effectreadback.WorkloadPlan) error,
+) error {
+	approval := make(chan *effectreadback.WorkloadPlan, 1)
+	proofs, reading := errgroup.WithContext(ctx)
+	proofs.Go(func() error {
+		approved, err := readApproved(reading)
+		if err != nil || approved == nil || reading.Err() != nil {
+			return ErrLaunchUnavailable
 		}
+		approval <- approved
+		return observe(reading, approved)
+	})
+	proofs.Go(func() error {
+		live, err := readLive(reading)
+		if err != nil || live == nil {
+			return ErrLaunchUnavailable
+		}
+		select {
+		case approved := <-approval:
+			if sameApprovedPlan(approved, live) {
+				return nil
+			}
+		case <-reading.Done():
+		}
+		return ErrLaunchUnavailable
+	})
+	if proofs.Wait() != nil || ctx.Err() != nil {
+		return ErrLaunchUnavailable
 	}
-	if ctx.Err() != nil || !sameApprovedPlan(plan, live) {
-		return nil, nil, ErrLaunchUnavailable
-	}
-	return target, live, nil
+	return nil
 }
 
 func sameApprovedPlan(approved, live *effectreadback.WorkloadPlan) bool {
