@@ -39,8 +39,11 @@ func (k *Kaname) candidate(raw string) (Actor, string, error) {
 		return Actor{}, "", ErrUnauthenticated
 	}
 	claims, err := decodeObject(claimBytes)
-	if err != nil || claims.string("iss") != k.issuer || !claims.hasAudience(k.audience) ||
-		(k.excludedAudience != "" && claims.hasAudience(k.excludedAudience)) {
+	if err != nil || claims.string("iss") != k.issuer || !claims.hasAudience(k.audience, k.requireDirectAudience) ||
+		(k.excludedAudience != "" && claims.hasAudience(k.excludedAudience, false)) {
+		return Actor{}, "", ErrUnauthenticated
+	}
+	if _, delegated := claims["act"]; k.requireDirectAudience && delegated {
 		return Actor{}, "", ErrUnauthenticated
 	}
 	if _, senderConstrained := claims["cnf"]; senderConstrained {
@@ -101,12 +104,13 @@ func (o jsonObject) epoch(key string) time.Time {
 	return time.Unix(seconds, 0).UTC()
 }
 
-func (o jsonObject) hasAudience(want string) bool {
+func (o jsonObject) hasAudience(want string, single bool) bool {
 	if o.string("aud") == want {
 		return true
 	}
 	var audiences []string
-	return json.Unmarshal(o["aud"], &audiences) == nil && slices.Contains(audiences, want)
+	return json.Unmarshal(o["aud"], &audiences) == nil &&
+		(!single || len(audiences) == 1) && slices.Contains(audiences, want)
 }
 
 // decodeObject rejects duplicate keys and trailing values at the trust boundary.

@@ -62,6 +62,10 @@ type KanameConfig struct {
 	TLSConfig        *tls.Config
 	Timeout          time.Duration
 
+	// RequireDirectAudience accepts tokens for Audience alone and rejects act
+	// claims. It also enables WithOriginalCredential for this authority.
+	RequireDirectAudience bool
+
 	// When set, both fields select a separate mTLS channel for IsRevoked only.
 	RevocationAddress   string
 	RevocationTLSConfig *tls.Config
@@ -77,6 +81,7 @@ type Kaname struct {
 	issuer                string
 	audience              string
 	excludedAudience      string
+	requireDirectAudience bool
 	portalClientID        string
 	serviceAccountClients map[string]string
 	timeout               time.Duration
@@ -163,6 +168,7 @@ func NewKaname(cfg KanameConfig) (*Kaname, error) {
 		issuer:                cfg.Issuer,
 		audience:              cfg.Audience,
 		excludedAudience:      cfg.ExcludedAudience,
+		requireDirectAudience: cfg.RequireDirectAudience,
 		portalClientID:        cfg.PortalClientID,
 		serviceAccountClients: clients,
 		timeout:               cfg.Timeout,
@@ -343,6 +349,18 @@ func (k *Kaname) CredentialDigest(ctx context.Context, actor Actor) ([sha256.Siz
 		return [sha256.Size]byte{}, err
 	}
 	return verification.digest, nil
+}
+
+// WithOriginalCredential lends a temporary copy of the request's original
+// bearer to a trusted synchronous callback, after fresh admission and preflight.
+// The authority must require a direct audience. The callback must complete
+// its use of the bytes before returning and keep them out of errors and logs.
+func (k *Kaname) WithOriginalCredential(ctx context.Context, actor Actor, digest [sha256.Size]byte,
+	preflight func(context.Context) error, use func(context.Context, []byte) error) error {
+	if k == nil || !k.requireDirectAudience {
+		return ErrUnavailable
+	}
+	return k.withOriginalCredential(ctx, actor, digest, preflight, use)
 }
 
 // ExchangeVaultGrant sends the freshly verified original credential only to the

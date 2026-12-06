@@ -214,6 +214,63 @@ func TestKanameRevalidateOriginalActor(t *testing.T) {
 
 func vaultPreflightOK(context.Context) error { return nil }
 
+func TestKanameWithOriginalCredentialRequiresDirectAudience(t *testing.T) {
+	config, fixture := testAuthorityConfig(t, testJWT(t, testClaims()))
+	ordinary := openTestAuthority(t, config)
+	config.RequireDirectAudience = true
+	direct := openTestAuthority(t, config)
+	request, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ordinaryActor, err := ordinary.Authenticate(request, fixture.bearer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	directActor, err := direct.Authenticate(request, fixture.bearer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256([]byte(fixture.bearer))
+	wrongDigest := sha256.Sum256([]byte("another credential"))
+	assertRejected := func(authority *Kaname, actor Actor, digest [sha256.Size]byte, want error) {
+		t.Helper()
+		err := authority.WithOriginalCredential(t.Context(), actor, digest, func(context.Context) error {
+			t.Error("rejected credential reached preflight")
+			return nil
+		}, func(context.Context, []byte) error {
+			t.Error("rejected credential reached the callback")
+			return nil
+		})
+		if !errors.Is(err, want) {
+			t.Fatalf("credential handoff error = %v, want %v", err, want)
+		}
+	}
+	assertRejected(ordinary, ordinaryActor, digest, ErrUnavailable)
+	assertRejected(direct, ordinaryActor, digest, ErrUnauthenticated)
+	assertRejected(direct, directActor, wrongDigest, ErrUnauthenticated)
+
+	var borrowed []byte
+	preflightCompleted := false
+	err = direct.WithOriginalCredential(request, directActor, digest, func(context.Context) error {
+		preflightCompleted = true
+		return nil
+	}, func(_ context.Context, credential []byte) error {
+		if !preflightCompleted || string(credential) != fixture.bearer {
+			t.Error("callback did not receive the original credential after preflight")
+		}
+		borrowed = credential
+		return nil
+	})
+	if err != nil || len(borrowed) == 0 || !bytes.Equal(borrowed, make([]byte, len(borrowed))) {
+		t.Fatalf("fresh direct credential was not lent and cleared: %v", err)
+	}
+
+	cancel()
+	assertRejected(direct, directActor, digest, ErrUnavailable)
+	if fixture.introspections.Load() != 3 || fixture.sessionChecks.Load() != 3 {
+		t.Fatal("only the successful handoff should revalidate the original credential")
+	}
+}
+
 func TestKanameWithOriginalCredential(t *testing.T) {
 	authority, fixture := newAuthority(t)
 	deadline := time.Now().Add(30 * time.Second)
@@ -655,6 +712,59 @@ func TestKanameRejectsUnusableProfiles(t *testing.T) {
 	}
 	if fixture.introspections.Load() != 0 {
 		t.Fatal("invalid profile reached Kaname")
+	}
+}
+
+func TestKanameDirectAudienceProfile(t *testing.T) {
+	const excluded = "https://excluded.example"
+	for _, test := range []struct {
+		name    string
+		aud     any
+		act     json.RawMessage
+		direct  bool
+		regular bool
+	}{
+		{name: "scalar", aud: testAudience, direct: true, regular: true},
+		{name: "singleton", aud: []string{testAudience}, direct: true, regular: true},
+		{name: "multiple", aud: []string{testAudience, "https://other.example"}, regular: true},
+		{name: "duplicate", aud: []string{testAudience, testAudience}, regular: true},
+		{name: "excluded", aud: []string{testAudience, excluded}},
+		{name: "null audience", aud: nil},
+		{name: "wrong", aud: "https://other.example"},
+		{name: "delegated", aud: testAudience, act: json.RawMessage(`{"sub":"delegate"}`), regular: true},
+		{name: "null act", aud: testAudience, act: json.RawMessage(`null`), regular: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			claims := testClaims()
+			claims["aud"] = test.aud
+			if test.act != nil {
+				claims["act"] = test.act
+			}
+			config, fixture := testAuthorityConfig(t, testJWT(t, claims))
+			config.ExcludedAudience = excluded
+			for _, mode := range []struct {
+				name  string
+				exact bool
+				admit bool
+			}{
+				{name: "direct", exact: true, admit: test.direct},
+				{name: "regular", admit: test.regular},
+			} {
+				t.Run(mode.name, func(t *testing.T) {
+					config.RequireDirectAudience = mode.exact
+					authority := openTestAuthority(t, config)
+					calls := fixture.introspections.Load()
+					_, err := authority.Authenticate(t.Context(), fixture.bearer)
+					if mode.admit {
+						if err != nil || fixture.introspections.Load() != calls+1 {
+							t.Fatalf("permitted audience did not reach introspection: %v", err)
+						}
+					} else if !errors.Is(err, ErrUnauthenticated) || fixture.introspections.Load() != calls {
+						t.Fatalf("invalid profile was not rejected locally: %v", err)
+					}
+				})
+			}
+		})
 	}
 }
 
