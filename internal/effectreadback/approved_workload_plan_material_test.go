@@ -114,6 +114,52 @@ func TestApprovedPlanOwnerDirectRetryAndLegacyReadback(t *testing.T) {
 	}
 }
 
+func TestApprovedPlanOwnerSharesLeadingFenceForProfile(t *testing.T) {
+	fixture := newMaterialOwnerFixture(t, true, func(context.Context, *WorkloadPlan) (bool, error) { return true, nil })
+	fixture.store.plan = &fixture.record
+	selection := fixture.record.Selection
+	scope, err := newWireScope(selection.InstallationID, selection.Scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet := workloadReadRequest{Version: 1, Scope: scope, RequestID: "profile-read", Items: []workloadReadItem{
+		{ItemID: profileFenceItemID, Kind: "fence", Target: selection.Target, Selector: json.RawMessage(`{}`)},
+		{ItemID: profilePlanItemID, Kind: workloadPlanKind, Target: selection.Target,
+			Selector: workloadTestBodyJSON(t, workloadPlanSelector{ComponentID: selection.ComponentID, ProfileID: selection.ProfileID})},
+	}}
+	read := func() []wireResult {
+		t.Helper()
+		response := callMaterialPlanOwner(t, fixture.reader, workloadReadbackPath, workloadTestCaller, packet)
+		var body wireResponse
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &body) != nil ||
+			body.Scope != scope || body.RequestID != packet.RequestID || len(body.Results) != 2 {
+			t.Fatalf("paired read response: %d %q", response.Code, response.Body.String())
+		}
+		for index, row := range body.Results {
+			if item := packet.Items[index]; row.ItemID != item.ItemID || row.Kind != item.Kind || row.Target != item.Target {
+				t.Fatalf("unexpected result scope: %+v", row)
+			}
+		}
+		return body.Results
+	}
+	if rows := read(); rows[0].Result != statusevidence.Confirmed || rows[1].Result != statusevidence.Confirmed ||
+		rows[0].Value == nil || rows[1].Value == nil || !bytes.Equal(rows[1].Value.Data, fixture.record.Data) {
+		t.Fatalf("expected the exact fence and plan, got %+v", rows)
+	}
+	fixture.checkEvents(t, []string{"fence", "find", "material", "fence"})
+	fixture.moveFenceAfter = "material"
+	if rows := read(); rows[0].Result != statusevidence.Confirmed || rows[1].Result != statusevidence.Unavailable || rows[1].Value != nil {
+		t.Fatalf("changed fence confirmed the plan: %+v", rows)
+	}
+	fixture.checkEvents(t, []string{"fence", "find", "material", "fence"})
+	fixture.moveFenceAfter = ""
+	packet.Items[0].ItemID, packet.Items[1].ItemID = "fence", "plan"
+	if rows := read(); rows[1].Result != statusevidence.Confirmed {
+		t.Fatalf("unpaired request lost the plan: %+v", rows)
+	}
+	fixture.checkEvents(t, []string{"fence", "fence", "find", "material", "fence"})
+}
+
 type materialOwnerFixture struct {
 	record                 ApprovedWorkloadPlan
 	store                  *materialPlanTestStore
@@ -155,7 +201,8 @@ func newMaterialOwnerFixture(t *testing.T, direct bool, verify WorkloadProfileVe
 				digest = payloadTestApply
 			}
 			fixture.events = append(fixture.events, "fence")
-			return WorkloadFenceObservation{InventoryDigest: digest}, nil
+			now := time.Now().UTC()
+			return WorkloadFenceObservation{InventoryDigest: digest, SnapshotID: "test-fence", MeasuredAt: now, ReadAt: now}, nil
 		})},
 	}
 	otherTarget := "another-direct-target"

@@ -241,6 +241,18 @@ func (o *approvedWorkloadPlanOwner) read(ctx context.Context, w http.ResponseWri
 		ids[item.ItemID] = struct{}{}
 		selections = append(selections, selection)
 	}
+	// A fence followed by a plan for the same target begins at one fresh
+	// observation. The plan still checks the fence again after its material.
+	var leadingFence *WorkloadFenceObservation
+	if len(packet.Items) == 2 && packet.Items[0].ItemID == profileFenceItemID && packet.Items[0].Kind == "fence" &&
+		packet.Items[1].ItemID == profilePlanItemID && packet.Items[1].Kind == workloadPlanKind && packet.Items[0].Target == packet.Items[1].Target {
+		before, err := o.fence(ctx, selections[0])
+		if err != nil {
+			planOwnerUnavailable(w)
+			return
+		}
+		leadingFence = &before
+	}
 	response := wireResponse{Version: packet.Version, RequestID: packet.RequestID, Scope: packet.Scope,
 		Results: make([]wireResult, 0, len(selections))}
 	initial, err := json.Marshal(response)
@@ -250,8 +262,8 @@ func (o *approvedWorkloadPlanOwner) read(ctx context.Context, w http.ResponseWri
 	}
 	size := len(initial)
 	for i, selection := range selections {
-		row := o.readItem(ctx, packet.Items[i], selection)
-		if ctx.Err() != nil {
+		row := o.readItem(ctx, packet.Items[i], selection, leadingFence)
+		if ctx.Err() != nil || (leadingFence != nil && i == 0 && row.Result != statusevidence.Confirmed) {
 			planOwnerUnavailable(w)
 			return
 		}
@@ -338,11 +350,17 @@ func (o *approvedWorkloadPlanOwner) verifyWorkloadPlanMaterial(ctx context.Conte
 	return verifier(ctx, plan)
 }
 
-func (o *approvedWorkloadPlanOwner) readItem(ctx context.Context, item workloadReadItem, selection WorkloadProfileQuery) wireResult {
+func (o *approvedWorkloadPlanOwner) readItem(ctx context.Context, item workloadReadItem, selection WorkloadProfileQuery, leadingFence *WorkloadFenceObservation) wireResult {
 	result := wireResult{ItemID: item.ItemID, Target: item.Target, Kind: item.Kind, Result: statusevidence.Unavailable}
-	before, err := o.fence(ctx, selection)
-	if err != nil {
-		return result
+	var before WorkloadFenceObservation
+	if leadingFence == nil {
+		var err error
+		before, err = o.fence(ctx, selection)
+		if err != nil {
+			return result
+		}
+	} else {
+		before = *leadingFence
 	}
 	if item.Kind == "fence" {
 		revision, unresolved := decimal(selection.Scope.SpecRevision), 0

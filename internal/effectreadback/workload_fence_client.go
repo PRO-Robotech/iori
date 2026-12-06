@@ -65,12 +65,16 @@ type profileFenceData struct {
 }
 
 func (c *WorkloadPlanClient) readOpenWorkloadFence(ctx context.Context, scope wireScope) (WorkloadFenceObservation, error) {
-	const clockTolerance = 5 * time.Second
 	started := time.Now()
 	result, err := c.readItem(ctx, scope, "fence", struct{}{})
 	if err != nil {
 		return WorkloadFenceObservation{}, err
 	}
+	return decodeOpenWorkloadFence(ctx, result, scope, started)
+}
+
+func decodeOpenWorkloadFence(ctx context.Context, result wireResult, scope wireScope, started time.Time) (WorkloadFenceObservation, error) {
+	const clockTolerance = 5 * time.Second
 	value := result.Value
 	if result.Result != statusevidence.Confirmed || value == nil || !wireIDPattern.MatchString(value.SnapshotID) ||
 		value.MeasuredAt.IsZero() || value.ReadAt.Before(value.MeasuredAt.Time) || value.ValidFrom != nil || value.ValidThrough != nil ||

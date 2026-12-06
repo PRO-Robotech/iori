@@ -36,8 +36,9 @@ type WorkloadProfileReader interface {
 type WorkloadProfileVerifier func(context.Context, *WorkloadPlan) (bool, error)
 
 type workloadProfileReader struct {
-	upstream *WorkloadPlanClient
-	verify   WorkloadProfileVerifier
+	upstream           *WorkloadPlanClient
+	verify             WorkloadProfileVerifier
+	orderedProfileRead bool
 }
 
 // NewWorkloadProfileReader pins a separate read-only credential for the
@@ -50,7 +51,7 @@ func NewWorkloadProfileReader(config WorkloadPlanConfig, verify WorkloadProfileV
 	if err != nil {
 		return nil, err
 	}
-	return &workloadProfileReader{upstream: upstream, verify: verify}, nil
+	return &workloadProfileReader{upstream: upstream, verify: verify, orderedProfileRead: config.OrderedProfileRead}, nil
 }
 
 func (r *workloadProfileReader) ReadWorkloadProfile(ctx context.Context, query WorkloadProfileQuery) (*WorkloadPlan, error) {
@@ -62,13 +63,23 @@ func (r *workloadProfileReader) ReadWorkloadProfile(ctx context.Context, query W
 	if err != nil {
 		return nil, err
 	}
-	before, err := r.upstream.readOpenWorkloadFence(ctx, scope)
+	selection := WorkloadPlanQuery{Scope: query.Scope, ComponentID: query.ComponentID, ProfileID: query.ProfileID}
+	var before WorkloadFenceObservation
+	var plan *WorkloadPlan
+	if r.orderedProfileRead {
+		plan, before, err = r.upstream.readPlanWithFence(ctx, scope, selection)
+	} else {
+		before, err = r.upstream.readOpenWorkloadFence(ctx, scope)
+		if err != nil {
+			return nil, err
+		}
+		plan, err = r.upstream.readPlan(ctx, scope, selection)
+	}
 	if err != nil {
 		return nil, err
 	}
-	plan, err := r.upstream.readPlan(ctx, scope, WorkloadPlanQuery{Scope: query.Scope, ComponentID: query.ComponentID, ProfileID: query.ProfileID})
-	if err != nil {
-		return nil, err
+	if ctx.Err() != nil {
+		return nil, errOwnerUnavailable
 	}
 	if plan != nil {
 		matches, err := r.verify(ctx, plan)
