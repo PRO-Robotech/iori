@@ -2,7 +2,7 @@
 
 Пакет v13 включает образ `iori-api`. Подготовьте полный набор зависимостей и примените миграции кандидата отдельной ролью. Серверу выдайте PostgreSQL login с ролью `iori_runtime` и DSN с `sslmode=verify-full`. Первые соединения проверяют права роли, версии и контрольные суммы обязательных миграций. [Подготовка платформы](platform.md#2-зафиксировать-кандидата-и-подготовить-зависимости) · [Сборка и проверка пакета](platform.md#собрать-и-проверить-пакет-компонентов)
 
-`iori-api` поддерживает прямое предъявление JWT Kaname для Secret и Config и лабораторный JWT login с `auth.client_token`. Production требует прямого профиля и прохождения D5/D6 на целевой установке. [Контракт Vault](../product/production/vault-contract.md#роли-и-удостоверения)
+В production `iori-api` предъявляет JWT Kaname напрямую для операций Secret и Config. До открытия доступа подтвердите D5/D6 на целевой установке. [Контракт Vault](../product/production/vault-contract.md#роли-и-удостоверения)
 
 ## Конфигурация процесса
 
@@ -19,7 +19,7 @@
 
 Доставьте `kaname-api.pb` в формате protobuf `FileDescriptorSet` с зависимостями из точной ревизии сборки владельца Kaname. Сверьте исходный SHA и SHA-256 дескриптора по доверенной записи выпуска Kaname. Укажите их в `runtime.kanameAuthorities` как `sourceRevision` (40 символов) и `descriptorSha256` (64 символа). `descriptorFile` указывает на `/var/run/iori/api/kaname-api.pb`. Для регистрации нужен унарный `kaname.cloud.iam.v1.InternalIAMService.CheckRegistration`.
 
-Текущий gRPC-адаптер Iori для прямого профиля Vault требует `runtime.kanameAuthorities.vaultIssuerMethod` с полным protobuf-именем метода выпуска и проверяет форму его сообщений по тому же доверенному дескриптору. Несовместимость или неверный хеш останавливают процесс до открытия слушателей. Для штатной выдачи Kaname с иной формой или транспортом нужен соответствующий адаптер Iori. Условие выпуска прямого профиля — успешная сквозная проверка JWT Kaname и проекции ACL на Vault. [Форма сообщений текущего адаптера](../product/production/kaname-adapter.md#дескриптор-для-установленного-api) · [Условия приёмки](../product/production/readiness.md)
+Для прямого профиля текущий gRPC-адаптер принимает полное protobuf-имя любого совместимого унарного метода выпуска в `runtime.kanameAuthorities.vaultIssuerMethod`. Адаптер сверяет форму сообщений по тому же доверенному дескриптору. Отсутствующий пин, несовместимость дескриптора или неверный хеш останавливают процесс до открытия слушателей. Для штатной выдачи Kaname с другим форматом или транспортом нужен совместимый адаптер Iori. [Форма сообщений текущего адаптера](../product/production/kaname-adapter.md#дескриптор-для-установленного-api)
 
 `registration` и `vaultExchange` получают `address` в формате `host:port`, `peerUri` с точным SPIFFE URI сервера Kaname и `tls` с `caFile`, `certificateFile`, `keyFile`. Сертификат Kaname содержит и этот URI, и SAN для DNS-имени или IP из `address`. У каждого клиента своя пара и SPIFFE URI. Выдайте им узкие полномочия в Kaname на соответствующий RPC и область установки. URI клиента `vaultExchange` совпадает с `platform.vault.caller`. Эта идентичность защищает канал. Каждую выдачу Kaname проверяет от имени исходного субъекта по переданным токену и подписанным доказательствам. [Профили полномочий и выдача Vault](../product/production/kaname-adapter.md#d5-выдача-jwt-для-vault)
 
@@ -33,7 +33,9 @@
 
 До открытия production-доступа подтвердите на целевой установке выдачу от Kaname и ответ внешнего владельца проекции, отказ при отзыве и потере свежести на защищённом KV-маршруте, защиту тела записи, CAS и повторного предъявления. Доставку JWT и точной версии значения в Pod квалифицирует D6. [Живая приёмка D1–D6](../product/production/quality.md#живые-условия-d1d6-и-сквозные-прогоны)
 
-Для лабораторного JWT login оставьте `authMode` пустым, укажите JWT auth mount и допустимые положительные TTL. Имя метода по умолчанию для этой фикстуры — `ExchangeVaultGrant`. В этом режиме Iori вызывает `POST /v1/read-back-role`, а при входе получает `auth.client_token` от Vault. [Лабораторный профиль](../product/production/vault-contract.md#подписанный-допуск-kaname-к-одной-операции-vault)
+### Лабораторный JWT login
+
+Для стенда с Vault Community оставьте `authMode` пустым, укажите JWT auth mount и допустимые положительные TTL. При пустом `vaultIssuerMethod` этот профиль выбирает тестовый метод `ExchangeVaultGrant`. Iori вызывает `POST /v1/read-back-role` и получает `auth.client_token` при входе в Vault. [Лабораторный профиль](../product/production/kaname-adapter.md#лабораторный-jwt-login)
 
 ## Манифест Kubernetes
 
