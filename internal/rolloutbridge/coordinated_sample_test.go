@@ -52,6 +52,17 @@ func TestObserveRolloutStatusUsesExactPartialReadySetAndRetainsDrainingDestinati
 	}
 }
 
+func TestObserveRolloutStatusPreservesReadyInstancesOutsideTheAcceptingPool(t *testing.T) {
+	fixture, input := newCoordinatedSampleFixture(t)
+	fixture.evidence.Route.Destinations[1].Accepting = false
+
+	got, err := ObserveRolloutStatus(t.Context(), fixture, fixture, input)
+	if err != nil || !slices.Equal(got.Workload.Selection.InstanceIDs, []string{"pod-b", "pod-a"}) ||
+		got.Route.Route == nil || got.Route.Route.Destinations[1].Accepting {
+		t.Fatalf("coordinated observation lost a Ready replica or changed the accepting pool: %+v, %v", got, err)
+	}
+}
+
 func TestObserveRolloutStatusUsesSamplerBoundaryWithinTheRouteInterval(t *testing.T) {
 	fixture, input := newCoordinatedSampleFixture(t)
 	fixture.evidence.ValidFrom = fixture.window.NotBefore.Add(-3 * time.Millisecond)
@@ -124,7 +135,13 @@ func TestObserveRolloutStatusRejectsAnInexactWorkloadObservation(t *testing.T) {
 		{"duplicate workload ID", func(f *coordinatedSampleFixture) { f.workload.Selection.InstanceIDs = []string{"pod-b", "pod-b"} }},
 		{"missing ready ID", func(f *coordinatedSampleFixture) { f.workload.Selection.InstanceIDs = []string{"pod-b"} }},
 		{"no ready IDs", func(f *coordinatedSampleFixture) { f.workload.Selection.InstanceIDs = nil }},
-		{"extra ready ID", func(f *coordinatedSampleFixture) { f.evidence.Route.Destinations[1].Accepting = false }},
+		{"too many ready IDs", func(f *coordinatedSampleFixture) {
+			f.workload.Selection.InstanceIDs = []string{"pod-b", "pod-a", "extra"}
+		}},
+		{"invalid extra ready ID", func(f *coordinatedSampleFixture) {
+			f.evidence.Route.Destinations[1].Accepting = false
+			f.workload.Selection.InstanceIDs = []string{"pod-b", "invalid /"}
+		}},
 		{"wrong partial ready ID", func(f *coordinatedSampleFixture) {
 			f.evidence.Route.Destinations[1].Accepting = false
 			f.workload.Selection.InstanceIDs = []string{"pod-a"}

@@ -77,6 +77,9 @@ type SnapshotWindow struct {
 func (w SnapshotWindow) NotBefore() time.Time { return w.notBefore }
 func (w SnapshotWindow) ExpiresAt() time.Time { return w.expiresAt }
 
+// Scope identifies the active declaration measured by the first native read.
+func (w SnapshotWindow) Scope() statusevidence.Scope { return w.first.selection.Scope }
+
 type snapshotRead struct {
 	selection               effectreadback.WorkloadSelection
 	clusterID, namespaceUID string
@@ -92,8 +95,13 @@ type snapshotPod struct {
 }
 
 func (s *SnapshotSampler) Begin(ctx context.Context) (SnapshotWindow, error) {
+	ctx, cancel := context.WithTimeout(ctx, snapshotWindowLifetime)
+	defer cancel()
 	first, err := s.read(ctx)
 	if err != nil {
+		return SnapshotWindow{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return SnapshotWindow{}, err
 	}
 	now := time.Now().UTC()

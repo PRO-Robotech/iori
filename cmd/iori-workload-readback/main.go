@@ -21,6 +21,7 @@ func main() {
 	path := flag.String("config", "", "path to the protected workload readback configuration")
 	sampler := flag.String("sampler-config", "", "path to the protected routed workload sampler configuration")
 	nativeSampler := flag.String("native-sampler-config", "", "path to the protected one-shot native workload sampler configuration (Linux)")
+	nativeWindow := flag.Bool("native-sampler-window", false, "select one point in a native observation window over private stdin and stdout")
 	flag.Parse()
 	configs := 0
 	for _, config := range []string{*path, *sampler, *nativeSampler} {
@@ -32,17 +33,21 @@ func main() {
 		fmt.Fprintln(os.Stderr, "iori-workload-readback requires exactly one of --config, --sampler-config or --native-sampler-config")
 		os.Exit(2)
 	}
+	if *nativeWindow && *nativeSampler == "" {
+		fmt.Fprintln(os.Stderr, "--native-sampler-window requires --native-sampler-config")
+		os.Exit(2)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, *path, *sampler, *nativeSampler); err != nil {
+	if err := run(ctx, *path, *sampler, *nativeSampler, *nativeWindow); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, path, sampler, nativeSampler string) error {
+func run(ctx context.Context, path, sampler, nativeSampler string, nativeWindow bool) error {
 	if nativeSampler != "" {
-		return runNativeSampler(ctx, nativeSampler)
+		return runNativeSampler(ctx, nativeSampler, nativeWindow)
 	}
 	if sampler != "" {
 		server, err := apiconfig.OpenRoutedWorkloadSampler(sampler)

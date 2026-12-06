@@ -10,6 +10,6 @@ import (
 	"errors"
 )
 
-func runNativeSampler(context.Context, string) error {
+func runNativeSampler(context.Context, string, bool) error {
 	return errors.New("native workload sampling requires Linux")
 }

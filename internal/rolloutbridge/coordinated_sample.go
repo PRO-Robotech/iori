@@ -43,9 +43,9 @@ type CoordinatedObservation struct {
 }
 
 // ObserveRolloutStatus collects workload and HTTPS evidence at one point.
-// Each bracket starts a new, bounded route capture. The Ready and accepting
-// instance sets must match within the declared replica count. The complete
-// route snapshot retains destinations with earlier requests still draining.
+// Each bracket starts a new, bounded route capture. Every accepting instance
+// must belong to the independently verified Ready set. The complete route
+// snapshot retains destinations with earlier requests still draining.
 func ObserveRolloutStatus(ctx context.Context, sampler StatusSampler, capture ActiveRouteCapturer,
 	request CoordinatedSampleRequest) (CoordinatedObservation, error) {
 	fence := request.Sampling.Fence
@@ -90,8 +90,19 @@ func ObserveRolloutStatus(ctx context.Context, sampler StatusSampler, capture Ac
 	}
 	ids := slices.Clone(workload.Selection.InstanceIDs)
 	slices.Sort(ids)
-	if ctx.Err() != nil || !workload.Selection.ObservedAt.Equal(at) || !jwsv1.ValidID(workload.SnapshotID) || !slices.Equal(ids, accepting) {
+	if ctx.Err() != nil || !workload.Selection.ObservedAt.Equal(at) || !jwsv1.ValidID(workload.SnapshotID) ||
+		len(ids) < len(accepting) || len(ids) > int(request.Sampling.Replicas) {
 		return CoordinatedObservation{}, routeledger.ErrUnavailable
+	}
+	for i, id := range ids {
+		if !jwsv1.ValidID(id) || (i > 0 && id == ids[i-1]) {
+			return CoordinatedObservation{}, routeledger.ErrUnavailable
+		}
+	}
+	for _, id := range accepting {
+		if _, found := slices.BinarySearch(ids, id); !found {
+			return CoordinatedObservation{}, routeledger.ErrUnavailable
+		}
 	}
 	return CoordinatedObservation{ObservedAt: at, Workload: workload, Route: route}, nil
 }

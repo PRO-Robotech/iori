@@ -35,12 +35,7 @@ type snapshotPublisher interface {
 // after the protected publisher acknowledges it. Both the initial read and
 // subsequent sampling window are bounded.
 func (s *SnapshotSampler) SampleAndPublish(ctx context.Context, publisher *effectreadback.WorkloadPublishClient) (SnapshotReceipt, error) {
-	first, cancelFirst := context.WithTimeout(ctx, snapshotWindowLifetime)
-	window, err := s.Begin(first)
-	if contextErr := first.Err(); contextErr != nil {
-		err = contextErr
-	}
-	cancelFirst()
+	window, err := s.Begin(ctx)
 	if err != nil {
 		return SnapshotReceipt{}, fmt.Errorf("begin native workload snapshot: %w", err)
 	}
@@ -51,6 +46,16 @@ func (s *SnapshotSampler) SampleAndPublish(ctx context.Context, publisher *effec
 	if err := waitForSnapshot(ctx, time.Until(at)); err != nil {
 		return SnapshotReceipt{}, fmt.Errorf("wait for native workload observation point: %w", err)
 	}
+	return s.FinishAndPublish(ctx, window, at, publisher)
+}
+
+// FinishAndPublish verifies the chosen observation point and waits for
+// acknowledgement of its immutable snapshot within the original window.
+func (s *SnapshotSampler) FinishAndPublish(ctx context.Context, window SnapshotWindow, at time.Time,
+	publisher *effectreadback.WorkloadPublishClient,
+) (SnapshotReceipt, error) {
+	ctx, cancel := context.WithDeadline(ctx, window.ExpiresAt())
+	defer cancel()
 	snapshot, err := s.Finish(ctx, window, at)
 	if err != nil {
 		if contextErr := ctx.Err(); contextErr != nil {
@@ -62,7 +67,7 @@ func (s *SnapshotSampler) SampleAndPublish(ctx context.Context, publisher *effec
 		return SnapshotReceipt{}, fmt.Errorf("publish native workload snapshot %s: %w", snapshot.SnapshotID, err)
 	}
 	return SnapshotReceipt{
-		SnapshotID: snapshot.SnapshotID, ObservedAt: at, InstallationID: snapshot.InstallationID,
+		SnapshotID: snapshot.SnapshotID, ObservedAt: snapshot.ValidFrom, InstallationID: snapshot.InstallationID,
 		TargetID: snapshot.TargetID, ComponentID: snapshot.ComponentID, InstanceIDs: snapshot.InstanceIDs,
 		AssignmentGeneration: snapshot.Scope.AssignmentGeneration, SpecRevision: snapshot.Scope.SpecRevision,
 	}, nil
