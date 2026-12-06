@@ -119,7 +119,7 @@ func Derive(req vaultkv.GrantRequest, profile Profile) (Scope, error) {
 	if isScopeMutation(req.Purpose) {
 		scope.IntentID, scope.OperationID, scope.MarkerDigest = req.Access.IntentID, req.Access.IntentID, req.MarkerDigest
 	}
-	if profile.AuthMode == vaultkv.AuthKanameJWT {
+	if profile.AuthMode == vaultkv.AuthKanameJWT || profile.AuthMode == vaultkv.AuthProtectedOAuth {
 		return completeDirectScope(scope)
 	}
 	return completeRoleScope(scope, profile)
@@ -150,7 +150,8 @@ func completeDirectScope(scope Scope) (Scope, error) {
 	if err != nil {
 		return Scope{}, ErrScope
 	}
-	// The signed metadata binds each fresh attempt and its mutation intent.
+	// The projection owner uses the same ACL scope for both direct profiles.
+	// The separate request evidence binds the attempt and intent.
 	scope.RoleDigest, err = digestScopeObject(map[string]string{
 		"auth_mode": string(vaultkv.AuthKanameJWT), "vault_profile_digest": scope.VaultProfileDigest,
 		"vault_audience": scope.VaultAudience, "acl_digest": scope.ACLDigest,
@@ -173,7 +174,7 @@ func validScopeProfile(profile Profile) bool {
 		if profile.TokenTTL <= 0 || profile.TokenTTL > profile.TokenExplicitMaxTTL || profile.TokenExplicitMaxTTL > vaultkv.MaxTokenTTLSeconds {
 			return false
 		}
-	case vaultkv.AuthKanameJWT:
+	case vaultkv.AuthKanameJWT, vaultkv.AuthProtectedOAuth:
 		if profile.TokenTTL != 0 || profile.TokenExplicitMaxTTL != 0 {
 			return false
 		}
