@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
@@ -56,7 +57,8 @@ func (cfg jobOwnerListener) open(name string, timeout time.Duration) (*http.Serv
 func jobWebhook(peerURI string, admission http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		if r.URL.EscapedPath() != jobAdmissionPath || r.URL.Opaque != "" || r.URL.ForceQuery || r.URL.RawQuery != "" {
+		if r.URL.EscapedPath() != jobAdmissionPath || r.URL.Opaque != "" || r.URL.ForceQuery ||
+			!validJobAdmissionQuery(r.URL.RawQuery) {
 			http.NotFound(w, r)
 			return
 		}
@@ -67,4 +69,18 @@ func jobWebhook(peerURI string, admission http.Handler) http.Handler {
 		}
 		admission.ServeHTTP(w, r)
 	})
+}
+
+func validJobAdmissionQuery(rawQuery string) bool {
+	if rawQuery == "" {
+		return true
+	}
+	// kube-apiserver sends its request deadline as a whole-second timeout.
+	value, ok := strings.CutPrefix(rawQuery, "timeout=")
+	if !ok {
+		return false
+	}
+	timeout, err := time.ParseDuration(value)
+	return err == nil && timeout >= time.Second && timeout <= 30*time.Second &&
+		timeout%time.Second == 0 && timeout.String() == value
 }
