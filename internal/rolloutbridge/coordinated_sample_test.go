@@ -38,6 +38,7 @@ func TestObserveRolloutStatusUsesFirstCommonMillisecondAndFreshCapture(t *testin
 func TestObserveRolloutStatusUsesExactPartialReadySetAndRetainsDrainingDestinations(t *testing.T) {
 	fixture, input := newCoordinatedSampleFixture(t)
 	fixture.evidence.Route.Destinations[1].Accepting = false
+	fixture.evidence.Route.Destinations[1].InFlight = 1
 	fixture.workload.Selection.InstanceIDs = []string{"pod-b"}
 
 	got, err := ObserveRolloutStatus(t.Context(), fixture, fixture, input)
@@ -54,11 +55,12 @@ func TestObserveRolloutStatusUsesExactPartialReadySetAndRetainsDrainingDestinati
 
 func TestObserveRolloutStatusPreservesReadyInstancesOutsideTheAcceptingPool(t *testing.T) {
 	fixture, input := newCoordinatedSampleFixture(t)
-	fixture.evidence.Route.Destinations[1].Accepting = false
+	fixture.evidence.Route.Destinations = slices.Delete(fixture.evidence.Route.Destinations, 1, 2)
 
 	got, err := ObserveRolloutStatus(t.Context(), fixture, fixture, input)
 	if err != nil || !slices.Equal(got.Workload.Selection.InstanceIDs, []string{"pod-b", "pod-a"}) ||
-		got.Route.Route == nil || got.Route.Route.Destinations[1].Accepting {
+		got.Route.Route == nil || len(got.Route.Route.Destinations) != 2 ||
+		got.Route.Route.Destinations[0].Backend.PodUID != "pod-b" || !got.Route.Route.Destinations[0].Accepting {
 		t.Fatalf("coordinated observation lost a Ready replica or changed the accepting pool: %+v, %v", got, err)
 	}
 }
@@ -139,11 +141,11 @@ func TestObserveRolloutStatusRejectsAnInexactWorkloadObservation(t *testing.T) {
 			f.workload.Selection.InstanceIDs = []string{"pod-b", "pod-a", "extra"}
 		}},
 		{"invalid extra ready ID", func(f *coordinatedSampleFixture) {
-			f.evidence.Route.Destinations[1].Accepting = false
+			f.evidence.Route.Destinations = slices.Delete(f.evidence.Route.Destinations, 1, 2)
 			f.workload.Selection.InstanceIDs = []string{"pod-b", "invalid /"}
 		}},
 		{"wrong partial ready ID", func(f *coordinatedSampleFixture) {
-			f.evidence.Route.Destinations[1].Accepting = false
+			f.evidence.Route.Destinations = slices.Delete(f.evidence.Route.Destinations, 1, 2)
 			f.workload.Selection.InstanceIDs = []string{"pod-a"}
 		}},
 	} {
