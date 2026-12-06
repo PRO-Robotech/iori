@@ -249,4 +249,58 @@ func TestRequestQuotaPostgreSQL(t *testing.T) {
 		_, err := firstPool.Exec(t.Context(), `DELETE FROM iori.request_quotas`)
 		assertReservationSQLState(t, err, "42501")
 	})
+
+	t.Run("local_flush_checks_the_sampled_session", func(t *testing.T) {
+		ctx := t.Context()
+		conn, err := firstPool.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Release()
+		var pending string
+		if err := conn.QueryRow(ctx, `SELECT pg_catalog.pg_logical_emit_message(false, 'iori.wal.fixture', ''::bytea, false)::text`).Scan(&pending); err != nil {
+			t.Fatal(err)
+		}
+		session, err := sampleSession(ctx, conn, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		session.InsertLSN = pending
+		otherBackend := session
+		otherBackend.backendPID++
+		if err := flushLocalWAL(ctx, conn, otherBackend); !errors.Is(err, ErrWALUnavailable) {
+			t.Fatalf("different backend advanced local WAL: %v", err)
+		}
+		if err := flushLocalWAL(ctx, conn, session); err != nil {
+			t.Fatal(err)
+		}
+		var covered bool
+		if err := conn.QueryRow(ctx, `SELECT pg_catalog.pg_current_wal_flush_lsn() >= $1::text::pg_lsn`, pending).Scan(&covered); err != nil || !covered {
+			t.Fatalf("local flush did not cover the original boundary: %v", err)
+		}
+		reservationFixtureExec(t, admin, `REVOKE EXECUTE ON FUNCTION pg_catalog.pg_logical_emit_message(boolean,text,bytea,boolean) FROM PUBLIC`)
+		if _, err := conn.Exec(ctx, `SELECT pg_catalog.pg_logical_emit_message(false, 'iori.wal.fixture', ''::bytea, true)`); err == nil {
+			t.Fatal("runtime still has permission to emit a WAL marker")
+		} else {
+			assertReservationSQLState(t, err, "42501")
+		}
+		if err := flushLocalWAL(ctx, conn, session); err != nil {
+			t.Fatalf("restricted runtime should proceed to the original remote proof: %v", err)
+		}
+		if _, err := conn.Exec(ctx, `SET plan_cache_mode = force_generic_plan`); err != nil {
+			t.Fatal(err)
+		}
+		reservationFixtureExec(t, admin, `REVOKE EXECUTE ON FUNCTION pg_catalog.pg_current_wal_flush_lsn() FROM PUBLIC`)
+		if _, err := conn.Exec(ctx, `SELECT pg_catalog.pg_current_wal_flush_lsn()`); err == nil {
+			t.Fatal("runtime still has permission to observe local flush")
+		} else {
+			assertReservationSQLState(t, err, "42501")
+		}
+		for _, checkLocalFlush := range []bool{false, true} {
+			sample, err := sampleSession(ctx, conn, checkLocalFlush)
+			if err != nil || sample.Primary != session.Primary || sample.InsertLSN == "" || sample.localFlushBehind {
+				t.Fatalf("restricted runtime could not sample the original WAL boundary: %+v, %v", sample, err)
+			}
+		}
+	})
 }

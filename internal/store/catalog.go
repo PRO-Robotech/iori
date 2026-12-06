@@ -151,7 +151,7 @@ func visitCatalogSnapshot[T any](ctx context.Context, s *Store, address Address,
 			return scan(row)
 		})
 		return err == nil, err
-	}, func() error {
+	}, walConfirmation{flushLocal: true, checkSnapshot: func() error {
 		for batch := range slices.Chunk(snapshot, CatalogBatchSize) {
 			if ctx.Err() != nil {
 				return ErrCatalogDeadline
@@ -165,5 +165,5 @@ func visitCatalogSnapshot[T any](ctx context.Context, s *Store, address Address,
 			return ErrCatalogDeadline
 		}
 		return nil
-	})
+	}})
 }

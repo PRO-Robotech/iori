@@ -32,7 +32,7 @@ func (s *Store) CheckReadiness(ctx context.Context) (database, durability error)
 			if err := checkRequiredSchema(ctx, tx); err != nil {
 				return err
 			}
-			sample, err := sampleSession(ctx, tx)
+			sample, err := sampleSession(ctx, tx, false)
 			session = sample
 			return err
 		})

@@ -23,7 +23,7 @@ func (s *Store) SpendRequestQuota(ctx context.Context, subject string, address A
 		err := tx.QueryRow(ctx, query, address.AccountID, address.ProjectID, subject, mutation, controller,
 			strconv.FormatUint(approval.Generation, 10)).Scan(&retryMicroseconds)
 		return true, err
-	}, nil)
+	}, walConfirmation{flushLocal: true})
 	if err != nil {
 		return 0, fmt.Errorf("spend PostgreSQL request quota: %w", err)
 	}

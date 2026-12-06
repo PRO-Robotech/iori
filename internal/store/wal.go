@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -47,34 +48,85 @@ var (
 
 type databaseSession struct {
 	WALBoundary
-	backendPID int32
+	backendPID       int32
+	localFlushBehind bool
 }
 
 type dbQueryRower interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
 
-func sampleSession(ctx context.Context, db dbQueryRower) (databaseSession, error) {
-	const query = `WITH sample AS MATERIALIZED (
+func sampleSession(ctx context.Context, db dbQueryRower, checkLocalFlush bool) (databaseSession, error) {
+	const projection = `WITH sample AS MATERIALIZED (
 		SELECT CASE WHEN NOT pg_catalog.pg_is_in_recovery() THEN pg_catalog.pg_current_wal_insert_lsn() END AS lsn
 	)
 	SELECT pg_catalog.current_setting('cluster_name'), c.system_identifier::text,
 		COALESCE(left(pg_catalog.pg_walfile_name(s.lsn), 8), ''),
 		COALESCE(pg_catalog.host(pg_catalog.inet_server_addr()), ''), pg_catalog.pg_is_in_recovery(),
 		pg_catalog.current_setting('synchronous_standby_names'), pg_catalog.current_setting('fsync')::boolean,
-		pg_catalog.current_setting('full_page_writes')::boolean, COALESCE(s.lsn::text, ''), pg_catalog.pg_backend_pid()
-	FROM sample AS s CROSS JOIN pg_catalog.pg_control_system() AS c`
+		pg_catalog.current_setting('full_page_writes')::boolean, COALESCE(s.lsn::text, ''), pg_catalog.pg_backend_pid()`
+	const localFlush = `, CASE WHEN s.lsn IS NOT NULL AND pg_catalog.current_setting('wal_level') = 'replica'
+		THEN pg_catalog.pg_current_wal_flush_lsn() < s.lsn ELSE false END`
+	const source = ` FROM sample AS s CROSS JOIN pg_catalog.pg_control_system() AS c`
 	var session databaseSession
 	p := &session.Primary
-	err := db.QueryRow(ctx, query).Scan(&p.NodeName, &p.SystemIdentifier, &p.Timeline, &p.ServerAddress,
-		&p.Recovery, &p.SynchronousStandbyNames, &p.FSYNC, &p.FullPageWrites, &session.InsertLSN, &session.backendPID)
+	columns := []any{&p.NodeName, &p.SystemIdentifier, &p.Timeline, &p.ServerAddress, &p.Recovery,
+		&p.SynchronousStandbyNames, &p.FSYNC, &p.FullPageWrites, &session.InsertLSN, &session.backendPID}
+	query := projection + source
+	if checkLocalFlush {
+		query = projection + localFlush + source
+		columns = append(columns, &session.localFlushBehind)
+	}
+	err := db.QueryRow(ctx, query).Scan(columns...)
 	if err != nil {
+		if checkLocalFlush && localFlushUnavailable(err) {
+			return sampleSession(ctx, db, false)
+		}
 		return databaseSession{}, fmt.Errorf("%w: sample serving session: %w", ErrWALUnavailable, err)
 	}
 	if p.Recovery || !p.FSYNC || !p.FullPageWrites || session.InsertLSN == "" {
 		return databaseSession{}, ErrWALSampleIneligible
 	}
 	return session, nil
+}
+
+// flushLocalWAL advances an unflushed prefix on the same primary and backend.
+// The empty marker can wake the physical sender. Confirmation still requires
+// independent proof of the original boundary on the remote standby.
+func flushLocalWAL(ctx context.Context, db dbQueryRower, session databaseSession) error {
+	const query = `SELECT CASE
+		WHEN pg_catalog.pg_is_in_recovery() THEN false
+		WHEN pg_catalog.pg_backend_pid() <> $2
+			OR pg_catalog.current_setting('cluster_name') <> $3
+			OR c.system_identifier::text <> $4
+			OR pg_catalog.left(pg_catalog.pg_walfile_name($1::text::pg_catalog.pg_lsn), 8) <> $5
+			OR COALESCE(pg_catalog.host(pg_catalog.inet_server_addr()), '') <> $6
+			OR pg_catalog.current_setting('synchronous_standby_names') <> $7
+			OR NOT pg_catalog.current_setting('fsync')::boolean
+			OR NOT pg_catalog.current_setting('full_page_writes')::boolean THEN false
+		WHEN pg_catalog.current_setting('wal_level') <> 'replica' OR pg_catalog.pg_current_wal_flush_lsn() >= $1::text::pg_catalog.pg_lsn THEN true
+		ELSE pg_catalog.pg_logical_emit_message(false, 'iori.wal_confirm', ''::pg_catalog.bytea, true) >= $1::text::pg_catalog.pg_lsn
+	END FROM pg_catalog.pg_control_system() AS c`
+	p := session.Primary
+	var valid bool
+	err := db.QueryRow(ctx, query, session.InsertLSN, session.backendPID, p.NodeName, p.SystemIdentifier,
+		p.Timeline, p.ServerAddress, p.SynchronousStandbyNames).Scan(&valid)
+	if err != nil {
+		if localFlushUnavailable(err) {
+			return nil
+		}
+		return fmt.Errorf("%w: advance local WAL flush: %w", ErrWALUnavailable, err)
+	}
+	if !valid {
+		return fmt.Errorf("%w: local WAL flush session or primary changed", ErrWALUnavailable)
+	}
+	return nil
+}
+
+// Restricted installations retain the original path to remote confirmation.
+func localFlushUnavailable(err error) bool {
+	var de *pgconn.PgError
+	return errors.As(err, &de) && (de.Code == "42501" || de.Code == "42883")
 }
 
 func openWAL(ctx context.Context, authority WALAuthority, primary Primary) (WALApproval, error) {
@@ -96,12 +148,12 @@ func walAuthorityFailure(phase string, err error) error {
 }
 
 func (s *Store) protected(ctx context.Context, address Address, isolation pgx.TxIsoLevel, access pgx.TxAccessMode, apply func(pgx.Tx) (bool, error)) error {
-	return WithWAL(ctx, s.requestPool(ctx), s.authority, isolation, access, func(tx pgx.Tx) (bool, error) {
+	return withWALApproval(ctx, s.requestPool(ctx), s.authority, isolation, access, func(tx pgx.Tx, _ WALApproval) (bool, error) {
 		if err := scopeTransaction(ctx, tx, address); err != nil {
 			return false, err
 		}
 		return apply(tx)
-	})
+	}, walConfirmation{flushLocal: true})
 }
 
 func scopeTransaction(ctx context.Context, tx pgx.Tx, address Address) error {
@@ -121,19 +173,24 @@ func scopeTransaction(ctx context.Context, tx pgx.Tx, address Address) error {
 func WithWAL(ctx context.Context, pool *pgxpool.Pool, authority WALAuthority, isolation pgx.TxIsoLevel, access pgx.TxAccessMode, apply func(pgx.Tx) (bool, error)) error {
 	return withWALApproval(ctx, pool, authority, isolation, access, func(tx pgx.Tx, _ WALApproval) (bool, error) {
 		return apply(tx)
-	}, nil)
+	}, walConfirmation{})
 }
 
 // WithWALApproval also exposes the approval used by the transaction. An
 // observation spanning separate transactions can require the same approval.
 func WithWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAuthority, isolation pgx.TxIsoLevel, access pgx.TxAccessMode, apply func(pgx.Tx, WALApproval) (bool, error)) error {
-	return withWALApproval(ctx, pool, authority, isolation, access, apply, nil)
+	return withWALApproval(ctx, pool, authority, isolation, access, apply, walConfirmation{})
 }
 
-// checkSnapshot, when supplied for a read-only snapshot, runs after the same
-// session has sampled the WAL boundary and returned to the pool.
+type walConfirmation struct {
+	flushLocal bool
+	// checkSnapshot runs after the session has sampled its WAL boundary
+	// and returned to the pool.
+	checkSnapshot func() error
+}
+
 func withWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAuthority, isolation pgx.TxIsoLevel, access pgx.TxAccessMode,
-	apply func(pgx.Tx, WALApproval) (bool, error), checkSnapshot func() error) error {
+	apply func(pgx.Tx, WALApproval) (bool, error), confirmation walConfirmation) error {
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire PostgreSQL session: %w", err)
@@ -149,7 +206,7 @@ func withWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAutho
 		_ = tx.Rollback(cleanup)
 	}()
 
-	initial, err := sampleSession(ctx, tx)
+	initial, err := sampleSession(ctx, tx, false)
 	if err != nil {
 		return err
 	}
@@ -178,18 +235,23 @@ func withWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAutho
 		return nil
 	}
 
-	final, err := sampleSession(ctx, conn)
+	final, err := sampleSession(ctx, conn, confirmation.flushLocal)
 	if err != nil {
 		return err
 	}
 	if final.backendPID != initial.backendPID || final.Primary != initial.Primary {
 		return fmt.Errorf("%w: database session or primary changed", ErrWALUnavailable)
 	}
-	if checkSnapshot != nil {
+	if final.localFlushBehind {
+		if err := flushLocalWAL(ctx, conn, final); err != nil {
+			return err
+		}
+	}
+	if confirmation.checkSnapshot != nil {
 		// The transaction is closed and this session's boundary is known.
 		// Release is idempotent, including the deferred error-path cleanup.
 		conn.Release()
-		if err := checkSnapshot(); err != nil {
+		if err := confirmation.checkSnapshot(); err != nil {
 			return err
 		}
 	}
