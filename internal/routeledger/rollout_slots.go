@@ -504,11 +504,15 @@ func readRolloutTraffic(ctx context.Context, tx pgx.Tx, key routeKey, state rout
 	return totals, nil
 }
 
-// qualifyRolloutPublication runs under the same lock as reservation and is
+// checkRolloutPublication runs under the same lock as reservation and is
 // also called for legacy Store.SwitchPool and Store.Restore entry points.
-func checkRolloutPublication(ctx context.Context, tx pgx.Tx, key routeKey, command poolCommand, change poolChange, evidence *PoolEvidence) error {
+func checkRolloutPublication(ctx context.Context, tx pgx.Tx, key routeKey, command poolCommand, state routeState, change poolChange, evidence *PoolEvidence) error {
 	if command == withdrawRoute {
 		return nil
+	}
+	partial := evidence != nil && len(change.Pool) < evidence.DeclaredReplicas
+	if partial && command != switchPool {
+		return ErrInvalid
 	}
 	if _, err := tx.Exec(ctx, `SELECT pg_catalog.pg_advisory_xact_lock_shared($1)`, rolloutEnrollmentLock); err != nil {
 		return err
@@ -518,6 +522,9 @@ func checkRolloutPublication(ctx context.Context, tx pgx.Tx, key routeKey, comma
 		return err
 	}
 	if len(slots) == 0 {
+		if partial {
+			return ErrConflict
+		}
 		var registered bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM ONLY iori_route.rollout_slots)`).Scan(&registered); err != nil {
 			return err
@@ -547,7 +554,60 @@ func checkRolloutPublication(ctx context.Context, tx pgx.Tx, key routeKey, comma
 				return ErrConflict
 			}
 		}
-		return nil
+		return checkPoolMaintenance(ctx, tx, key, state, change.Pool, evidence, slot)
 	}
 	return ErrConflict
+}
+
+// checkPoolMaintenance orders publications within each applied epoch, even
+// after switching away from the slot. Pruning also requires that epoch to
+// own the current pool, which a drain-only edge advance leaves in place.
+func checkPoolMaintenance(ctx context.Context, tx pgx.Tx, key routeKey, state routeState, pool []Backend, evidence *PoolEvidence, slot SlotProgress) error {
+	partial := len(pool) < evidence.DeclaredReplicas
+	if partial && (len(pool) == 0 || len(pool) >= len(state.pool)) {
+		return ErrConflict
+	}
+	if len(state.pool) != 0 && state.poolCommandID == nil {
+		return ErrConflict
+	}
+	const publication = `SELECT command_id, workload_provenance FROM ONLY iori_route.commands
+		WHERE scope_key = $1 AND edge_version <= $2 AND workload_provenance->>'WorkloadUID' = $3
+			AND workload_provenance->'SlotEpoch' = pg_catalog.to_jsonb($4::bigint)
+		ORDER BY edge_version DESC LIMIT 1`
+	var previousID string
+	var previous PoolEvidence
+	err := tx.QueryRow(ctx, publication, key.id, state.EdgeVersion, slot.DeploymentUID, slot.Epoch).Scan(&previousID, &previous)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if partial {
+			return ErrConflict
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	accepting := state.poolCommandID != nil && previousID == *state.poolCommandID
+	if partial && !accepting {
+		return ErrConflict
+	}
+	// An applied epoch authorized every publication for the same full fence,
+	// including its controller and protected inventory. Check that the stored
+	// observation matches that epoch and, if still accepting, the live pool.
+	oldPool, valid := verifiedInstanceBackends(previous.Instances, slot.Edit.Fence)
+	if !valid || (accepting && !slices.Equal(oldPool, state.pool)) || previous.TargetID != evidence.TargetID ||
+		previous.ComponentID != evidence.ComponentID || !previous.ValidFrom.After(*slot.SettledAt) ||
+		previous.ValidFrom.After(previous.ObservedAt) {
+		return ErrConflict
+	}
+	if !evidence.ValidFrom.After(previous.ObservedAt) {
+		return ErrStale
+	}
+	if partial {
+		for _, backend := range pool {
+			if !slices.Contains(oldPool, backend) {
+				return ErrConflict
+			}
+		}
+	}
+	return nil
 }

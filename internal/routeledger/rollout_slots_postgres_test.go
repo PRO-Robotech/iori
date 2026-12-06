@@ -524,6 +524,145 @@ type rolloutReservationResult struct {
 	err  error
 }
 
+func TestRouteRolloutPoolReadyMaintenancePostgres(t *testing.T) {
+	admin, config := routeLedgerTestConfig(t)
+	f := newRolloutSlotsFixture(t, admin, config, routeLedgerTestScope("rollout-ready-maintenance"))
+	f.enable(t)
+	f.apply(t, 0, "install-a", 0)
+	f.apply(t, 1, "install-b", 0)
+	ctx := t.Context()
+	fullA, fullB := []string{"pod-a1", "pod-a2", "pod-a3"}, []string{"pod-b1", "pod-b2", "pod-b3"}
+	slotsByPod := map[string]int{"pod-a1": 0, "pod-a2": 0, "pod-a3": 0, "replacement-a": 0, "pod-b1": 1, "pod-b2": 1, "pod-b3": 1}
+	backendFor := func(pod string) Backend {
+		slot := f.slots[slotsByPod[pod]]
+		return Backend{ClusterID: slot.ClusterID, NamespaceUID: slot.NamespaceUID, PodUID: pod}
+	}
+	var observations int
+	f.owner.config.PoolAuthority = testRoutePoolAuthority(func(ctx context.Context, query PoolQuery) (*PoolEvidence, error) {
+		observations++
+		ids, observed := query.Selection.InstanceIDs, query.Selection.ObservedAt
+		if len(ids) < 3 && !query.AllowPartial {
+			return nil, ErrInvalid
+		}
+		slot := f.slots[slotsByPod[ids[0]]]
+		evidence := &PoolEvidence{TargetID: f.slots[0].TargetID, ComponentID: "web", SnapshotID: "ready-" + ids[0],
+			ObservedAt: observed, ValidFrom: observed, WorkloadUID: slot.DeploymentUID, SlotEpoch: f.sampled[observed], DeclaredReplicas: 3}
+		for _, id := range ids {
+			evidence.Instances = append(evidence.Instances, RouteInstance{Backend: backendFor(id), Generation: query.Fence.Generation,
+				Revision: query.Fence.Revision, ImageDigest: routeLedgerTestDigest("c"), RuntimeImageDigest: routeLedgerTestDigest("d"),
+				AppliedFingerprint: routeLedgerTestDigest("e")})
+		}
+		if f.observe != nil {
+			return evidence, f.observe(ctx, evidence)
+		}
+		return evidence, nil
+	})
+	command := func(id string, version int64, slot int, ids ...string) VerifiedPoolCommand {
+		cmd := f.poolCommand(t, id, version, slot)
+		cmd.Selection.InstanceIDs = ids
+		return cmd
+	}
+	f.rejectPublication(t, command("empty", 1, 0), ErrInvalid)
+	f.rejectPublication(t, command("first-partial", 1, 0, fullA[0]), ErrInvalid)
+	version := f.publish(t, command("initial-full", 1, 0, fullA...))
+	oldClaim, err := f.traffic.Admit(ctx, f.scope, "pending-before-prune")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keeper := backendFor(fullA[0])
+	if keeper == oldClaim.Backend {
+		keeper = backendFor(fullA[1])
+	}
+	f.rejectPublication(t, command("partial-other-slot", version, 1, fullB[0]), ErrConflict)
+	f.rejectPublication(t, command("partial-new-pod", version, 0, "replacement-a"), ErrConflict)
+	f.observe = func(_ context.Context, evidence *PoolEvidence) error {
+		evidence.ComponentID = "other-web"
+		return nil
+	}
+	f.rejectPublication(t, command("partial-other-component", version, 0, keeper.PodUID), ErrConflict)
+	f.observe = nil
+	oldFull := command("delayed-full-recovery", version, 0, fullA...)
+	prune := command("prune-to-ready", version, 0, keeper.PodUID)
+	prunedVersion := f.publish(t, prune)
+	checkRouteLedgerDestinations(t, routeLedgerSnapshotForTest(t, f.traffic, f.scope),
+		Destination{Backend: keeper, Accepting: true}, Destination{Backend: oldClaim.Backend, InFlight: 1})
+	newClaim := routeLedgerAdmitForTest(t, f.traffic, f.scope, f.fence, "new-after-prune", keeper)
+	if err := f.traffic.Finish(ctx, f.scope, newClaim); err != nil {
+		t.Fatal(err)
+	}
+	f.rejectPublication(t, command("partial-same-pool", prunedVersion, 0, keeper.PodUID), ErrConflict)
+	oldFull.ExpectedEdgeVersion = prunedVersion
+	f.rejectPublication(t, oldFull, ErrStale)
+
+	// Draining the last excluded destination advances only the edge version.
+	if err := f.traffic.Finish(ctx, f.scope, oldClaim); err != nil {
+		t.Fatal(err)
+	}
+	version = prunedVersion + 1
+	snapshot := routeLedgerSnapshotForTest(t, f.traffic, f.scope)
+	if snapshot.EdgeVersion != version {
+		t.Fatalf("drain edge version = %d, want %d", snapshot.EdgeVersion, version)
+	}
+	checkRouteLedgerDestinations(t, snapshot, Destination{Backend: keeper, Accepting: true})
+	f.observe = func(_ context.Context, evidence *PoolEvidence) error {
+		evidence.ValidFrom = oldFull.Selection.ObservedAt
+		return nil
+	}
+	f.rejectPublication(t, command("older-evidence-interval", version, 0, fullA...), ErrStale)
+	f.observe = nil
+	version = f.publish(t, command("fresh-full-recovery", version, 0, fullA...))
+	oldFull.CommandID, oldFull.ExpectedEdgeVersion = "delayed-full-after-recovery", version
+	oldPrune := prune
+	oldPrune.CommandID, oldPrune.ExpectedEdgeVersion = "delayed-prune-after-recovery", version
+	before := observations
+	f.rejectPublication(t, oldFull, ErrStale)
+	f.rejectPublication(t, oldPrune, ErrStale)
+	if observations != before+2 {
+		t.Fatalf("delayed observations did not reach the final pool check: %d reads, want %d", observations-before, 2)
+	}
+	if replay, err := f.owner.ChangeVerifiedPool(ctx, f.fence, prune); err != nil || replay != prunedVersion {
+		t.Fatalf("prune receipt = %d, %v, want %d", replay, err, prunedVersion)
+	}
+	version = f.publish(t, command("select-full-b", version, 1, fullB...))
+	oldFull.CommandID, oldFull.ExpectedEdgeVersion = "delayed-full-back-switch", version
+	before = observations
+	f.rejectPublication(t, oldFull, ErrStale)
+	if observations != before+1 {
+		t.Fatalf("delayed back-switch did not reach the final pool check: %d reads", observations-before)
+	}
+	f.rejectPublication(t, command("partial-back-switch", version, 0, keeper.PodUID), ErrConflict)
+	version = f.publish(t, command("fresh-full-back-switch", version, 0, fullA...))
+
+	// A new controller can inherit traffic for the same desired revision,
+	// but cannot count the previous generation's applied slot as a new one.
+	f.fence.Generation++
+	f.fence.ControllerID = "controller-b"
+	f.assignment.current = f.fence
+	activateRouteLedgerForTest(t, f.traffic, f.scope, f.fence)
+	f.owner.config.ControllerID = f.fence.ControllerID
+	f.replica.config.ControllerID = f.fence.ControllerID
+	f.rejectPublication(t, command("partial-old-generation", version, 0, keeper.PodUID), ErrStale)
+	f.apply(t, 1, "install-b-next-generation", 1)
+	f.rejectPublication(t, command("partial-new-generation-other-slot", version, 1, fullB[0]), ErrConflict)
+	version = f.publish(t, command("full-new-generation", version, 1, fullB...))
+
+	removedAt := f.fence.Revision
+	withdrawn, err := f.owner.Withdraw(ctx, f.fence, removedAt, version, "withdraw-b")
+	if err != nil || withdrawn != version+1 {
+		t.Fatalf("withdraw = %d, %v", withdrawn, err)
+	}
+	f.fence.Revision++
+	f.assignment.current = f.fence
+	activateRouteLedgerForTest(t, f.traffic, f.scope, f.fence)
+	f.apply(t, 1, "prepare-b-restore", 2)
+	partialRestore := command("partial-restore", withdrawn, 1, fullB[0])
+	partialRestore.RemovedAtRevision = removedAt
+	f.rejectPublication(t, partialRestore, ErrInvalid)
+	fullRestore := command("full-restore", withdrawn, 1, fullB...)
+	fullRestore.RemovedAtRevision = removedAt
+	f.publish(t, fullRestore)
+}
+
 func startRolloutReservation(ctx context.Context, owner *FenceOwner, fence Fence, change SlotChange) <-chan rolloutReservationResult {
 	results := make(chan rolloutReservationResult, 1)
 	go func() {
@@ -652,6 +791,7 @@ func (f *rolloutSlotsFixture) readback(ctx context.Context, query PoolQuery) (*P
 		}
 		evidence := &PoolEvidence{TargetID: f.slots[i].TargetID, WorkloadUID: f.slots[i].DeploymentUID,
 			ComponentID: "web", SnapshotID: "observed-" + backend.PodUID, ObservedAt: observed, ValidFrom: observed, SlotEpoch: epoch,
+			DeclaredReplicas: 1,
 			Instances: []RouteInstance{{Backend: backend, Generation: query.Fence.Generation, Revision: query.Fence.Revision,
 				ImageDigest: routeLedgerTestDigest("c"), RuntimeImageDigest: routeLedgerTestDigest("d"), AppliedFingerprint: routeLedgerTestDigest("e")}}}
 		if f.observe != nil {

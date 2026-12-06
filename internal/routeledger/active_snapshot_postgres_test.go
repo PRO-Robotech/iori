@@ -319,7 +319,7 @@ func publishActiveForTest(ctx context.Context, edge *Store, scope Scope, fence F
 		}
 		evidence := &PoolEvidence{TargetID: "workloads", ComponentID: component, SnapshotID: "workload-" + commandID,
 			ObservedAt: observedAt.UTC().Truncate(time.Microsecond), Instances: []RouteInstance{instance}}
-		return edge.writePoolChange(ctx, tx, key, scope, commandID, intent, switchPool, change, evidence)
+		return edge.writePoolChange(ctx, tx, key, scope, commandID, intent, switchPool, state, change, evidence)
 	})
 	return instance, version, err
 }

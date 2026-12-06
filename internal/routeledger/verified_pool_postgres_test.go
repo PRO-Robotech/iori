@@ -72,12 +72,15 @@ func testVerifiedPoolOwner(t *testing.T, admin *pgxpool.Pool, config *pgxpool.Co
 		owner, err := NewFenceOwner(ledger, FenceOwnerConfig{Scope: scope, ControllerID: controller, Authority: assignment,
 			PoolAuthority: testRoutePoolAuthority(func(ctx context.Context, query PoolQuery) (*PoolEvidence, error) {
 				observations++
+				if query.AllowPartial {
+					return nil, ErrInvalid
+				}
 				backends, err := verify(ctx, query)
 				if err != nil {
 					return nil, err
 				}
 				evidence := &PoolEvidence{TargetID: "workloads", ComponentID: "web", SnapshotID: "snapshot",
-					ObservedAt: query.Selection.ObservedAt}
+					ObservedAt: query.Selection.ObservedAt, DeclaredReplicas: len(query.Selection.InstanceIDs)}
 				for _, backend := range backends {
 					evidence.Instances = append(evidence.Instances, RouteInstance{Backend: backend,
 						Generation: query.Fence.Generation, Revision: query.Fence.Revision,

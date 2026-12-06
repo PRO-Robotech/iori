@@ -30,6 +30,9 @@ type PoolQuery struct {
 	Scope     Scope
 	Fence     Fence
 	Selection PoolSelection
+	// AllowPartial requests an exact Ready subset for a serving rollout slot.
+	// Only the fence owner can opt into this check before the locked publication.
+	AllowPartial bool
 }
 
 type RouteInstance struct {
@@ -51,6 +54,7 @@ type PoolEvidence struct {
 	WorkloadUID                       string    `json:",omitempty"`
 	ValidFrom                         time.Time `json:",omitzero"`
 	SlotEpoch                         int64     `json:",omitempty"` // Observed by the trusted workload sampler.
+	DeclaredReplicas                  int       `json:"-"`          // From the current authoritative component declaration.
 }
 
 // PoolAuthority independently verifies the approved workload identities and
@@ -93,41 +97,43 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 	if err != nil {
 		return 0, ErrInvalid
 	}
-	if _, err := o.authorize(ctx, fence, false); err != nil {
+	inventory, err := o.authorize(ctx, fence, false)
+	if err != nil {
 		return 0, err
 	}
 
-	check := func(ctx context.Context, tx pgx.Tx, key routeKey, checkTransition bool) (int64, error) {
+	check := func(ctx context.Context, tx pgx.Tx, key routeKey, checkTransition bool) (routeState, int64, error) {
 		state, err := lockRoute(ctx, tx, key)
 		if errors.Is(err, pgx.ErrNoRows) || (err == nil && (state.Fence != fence || !state.Open)) {
-			return 0, ErrStale
+			return routeState{}, 0, ErrStale
 		}
 		if err != nil {
-			return 0, err
+			return routeState{}, 0, err
 		}
 		if len(o.config.RolloutSlots) != 0 {
 			slots, err := readRolloutSlots(ctx, tx, key)
 			if err != nil {
-				return 0, err
+				return routeState{}, 0, err
 			}
 			if !o.matchesRollout(slots) {
-				return 0, ErrConflict
+				return routeState{}, 0, ErrConflict
 			}
 		}
 		receipt, err := readPoolReceipt(ctx, tx, key, command.CommandID)
 		if err != nil {
-			return 0, err
+			return routeState{}, 0, err
 		}
 		if receipt.version != 0 {
 			if _, err := o.authorize(ctx, fence, false); err != nil {
-				return 0, err
+				return routeState{}, 0, err
 			}
-			return receipt.replay(intent)
+			version, err := receipt.replay(intent)
+			return routeState{}, version, err
 		}
 		if checkTransition {
-			return 0, checkPoolTransition(action, change, state)
+			return state, 0, checkPoolTransition(action, change, state)
 		}
-		return 0, nil
+		return state, 0, nil
 	}
 	recoverReceipt := func(cause error) (int64, error) {
 		if ctx.Err() != nil {
@@ -136,21 +142,24 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 		// An identical request may have won while this one was outside the
 		// lock or waiting for commit. Only read its receipt here.
 		version, err := transact(ctx, o.ledger, scope, func(tx pgx.Tx, key routeKey) (int64, error) {
-			return check(ctx, tx, key, false)
+			_, version, err := check(ctx, tx, key, false)
+			return version, err
 		})
 		if err != nil || version != 0 {
 			return version, err
 		}
 		return 0, cause
 	}
+	var allowPartial bool
 	version, err := transact(ctx, o.ledger, scope, func(tx pgx.Tx, key routeKey) (int64, error) {
-		version, err := check(ctx, tx, key, true)
+		state, version, err := check(ctx, tx, key, true)
 		if err != nil || version != 0 {
 			return version, err
 		}
 		if o.config.PoolAuthority == nil || o.ledger.declarations == nil {
 			return 0, ErrUnavailable
 		}
+		allowPartial = action == switchPool && o.hasRolloutInventory(inventory) && state.poolCommandID != nil
 		return 0, checkPoolObservation(ctx, tx, selection.ObservedAt)
 	})
 	if err != nil || version != 0 {
@@ -159,7 +168,7 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 
 	// Workload observation can block independently of the route ledger. Its
 	// result is usable only if the command still passes the final locked CAS.
-	query := PoolQuery{Scope: scope, Fence: fence, Selection: PoolSelection{
+	query := PoolQuery{Scope: scope, Fence: fence, AllowPartial: allowPartial, Selection: PoolSelection{
 		InstanceIDs: slices.Clone(selection.InstanceIDs), ObservedAt: selection.ObservedAt,
 	}}
 	publication, cancel := context.WithDeadline(ctx, selection.ObservedAt.Add(PoolObservationLifetime))
@@ -176,14 +185,14 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 		return recoverReceipt(ErrUnavailable)
 	}
 	version, err = transact(publication, o.ledger, scope, func(tx pgx.Tx, key routeKey) (int64, error) {
-		version, err := check(publication, tx, key, true)
+		state, version, err := check(publication, tx, key, true)
 		if err != nil || version != 0 {
 			return version, err
 		}
 		if _, err := o.authorize(publication, fence, false); err != nil {
 			return 0, err
 		}
-		return o.ledger.writePoolChange(publication, tx, key, scope, command.CommandID, intent, action, change, evidence)
+		return o.ledger.writePoolChange(publication, tx, key, scope, command.CommandID, intent, action, state, change, evidence)
 	})
 	if err == ErrUnavailable {
 		return recoverReceipt(err)
@@ -223,16 +232,15 @@ func canonicalPoolSelection(selection PoolSelection) (PoolSelection, bool) {
 func verifiedBackends(evidence *PoolEvidence, query PoolQuery) ([]Backend, bool) {
 	ids := query.Selection.InstanceIDs
 	if evidence == nil || len(evidence.Instances) != len(ids) ||
+		evidence.DeclaredReplicas < len(ids) || evidence.DeclaredReplicas > MaxPoolInstances ||
+		(!query.AllowPartial && evidence.DeclaredReplicas != len(ids)) ||
 		!idPattern.MatchString(evidence.TargetID) || !idPattern.MatchString(evidence.ComponentID) ||
 		!idPattern.MatchString(evidence.SnapshotID) || !evidence.ObservedAt.Equal(query.Selection.ObservedAt) || evidence.SlotEpoch < 0 {
 		return nil, false
 	}
-	var backends []Backend
-	for _, instance := range evidence.Instances {
-		if !instance.valid() || instance.Generation != query.Fence.Generation || instance.Revision != query.Fence.Revision {
-			return nil, false
-		}
-		backends = append(backends, instance.Backend)
+	backends, valid := verifiedInstanceBackends(evidence.Instances, query.Fence)
+	if !valid {
+		return nil, false
 	}
 	remaining := make(map[string]struct{}, len(ids))
 	for _, id := range ids {
@@ -243,6 +251,17 @@ func verifiedBackends(evidence *PoolEvidence, query PoolQuery) ([]Backend, bool)
 			return nil, false
 		}
 		delete(remaining, backend.PodUID)
+	}
+	return backends, true
+}
+
+func verifiedInstanceBackends(instances []RouteInstance, fence Fence) ([]Backend, bool) {
+	backends := make([]Backend, 0, len(instances))
+	for _, instance := range instances {
+		if !instance.valid() || instance.Generation != fence.Generation || instance.Revision != fence.Revision {
+			return nil, false
+		}
+		backends = append(backends, instance.Backend)
 	}
 	return canonicalPool(backends)
 }

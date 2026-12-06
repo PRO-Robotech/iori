@@ -26,7 +26,8 @@ func TestRoutePoolAuthorityReadsExactCurrentWorkload(t *testing.T) {
 	row := f.result.Items[0]
 	if err != nil || got == nil || got.TargetID != row.Target.TargetID || got.ComponentID != "web" ||
 		got.SnapshotID != row.SnapshotID || got.WorkloadUID != row.Instances[0].WorkloadUID || got.SlotEpoch != row.SlotEpoch ||
-		!got.ValidFrom.Equal(row.ValidFrom) || !got.ObservedAt.Equal(f.query.Selection.ObservedAt) || len(got.Instances) != len(row.Instances) {
+		!got.ValidFrom.Equal(row.ValidFrom) || !got.ObservedAt.Equal(f.query.Selection.ObservedAt) ||
+		got.DeclaredReplicas != 2 || len(got.Instances) != len(row.Instances) {
 		t.Fatalf("AuthorizeRoutePool evidence = %+v, error = %v", got, err)
 	}
 	for i, want := range row.Instances {
@@ -46,6 +47,44 @@ func TestRoutePoolAuthorityReadsExactCurrentWorkload(t *testing.T) {
 	if item.Kind != statusevidence.KindInstances || item.ID != f.result.Items[0].ID || item.ComponentID != "web" ||
 		!item.ObservedAt.Equal(f.query.Selection.ObservedAt) || !slices.Equal(item.InstanceIDs, []string{"pod-a", "pod-b"}) {
 		t.Fatalf("evidence selector = %+v", item)
+	}
+}
+
+func TestRoutePoolAuthorityRequiresSlotEvidenceForPartialReadySelection(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*statusevidence.ReadEvidence)
+		want   error
+	}{
+		{name: "exact ready slot"},
+		{name: "missing slot epoch", change: func(row *statusevidence.ReadEvidence) { row.SlotEpoch = 0 }, want: routeledger.ErrUnavailable},
+		{name: "missing deployment UID", change: func(row *statusevidence.ReadEvidence) { row.Instances[0].WorkloadUID = "" }, want: routeledger.ErrUnavailable},
+		{name: "not ready", change: func(row *statusevidence.ReadEvidence) { row.Instances[0].Ready = false }, want: routeledger.ErrStale},
+		{name: "different Pod", change: func(row *statusevidence.ReadEvidence) {
+			row.Instances[0].InstanceID, row.Instances[0].Backend.PodUID = "pod-c", "pod-c"
+		}, want: routeledger.ErrUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRoutePoolFixture(t)
+			f.query.Selection.InstanceIDs = f.query.Selection.InstanceIDs[:1]
+			row := &f.result.Items[0]
+			row.Instances = row.Instances[:1]
+			if tc.change != nil {
+				tc.change(row)
+			}
+			f.query.AllowPartial = true
+			got, err := f.authority.AuthorizeRoutePool(t.Context(), f.query)
+			if !errors.Is(err, tc.want) || f.reads != 1 || !slices.Equal(f.request.Items[0].InstanceIDs, []string{"pod-b"}) {
+				t.Fatalf("partial selection evidence = %+v, error = %v, request = %+v", got, err, f.request)
+			}
+			if tc.want == nil && (got == nil || got.DeclaredReplicas != 2 || got.WorkloadUID != row.Instances[0].WorkloadUID ||
+				got.SlotEpoch != row.SlotEpoch || len(got.Instances) != 1 || got.Instances[0].Backend.PodUID != "pod-b") {
+				t.Fatalf("partial selection lost the declared replica count or verified Ready evidence: %+v", got)
+			}
+			if tc.want != nil && got != nil {
+				t.Fatalf("rejected partial selection returned evidence: %+v", got)
+			}
+		})
 	}
 }
 

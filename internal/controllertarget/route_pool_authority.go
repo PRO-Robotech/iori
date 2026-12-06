@@ -72,7 +72,9 @@ func (a *RoutePoolAuthority) AuthorizeRoutePool(ctx context.Context, query route
 	if err != nil {
 		return nil, err
 	}
-	if len(ids) != int(component.GetReplicas()) {
+	replicas := int(component.GetReplicas())
+	partial := len(ids) < replicas
+	if len(ids) > replicas || (partial && !query.AllowPartial) {
 		return nil, routeledger.ErrInvalid
 	}
 	image, err := spec.ParseImage(component.GetImage())
@@ -110,7 +112,7 @@ func (a *RoutePoolAuthority) AuthorizeRoutePool(ctx context.Context, query route
 	if err != nil {
 		return nil, err
 	}
-	if row.SlotEpoch != 0 && workloadUID == "" {
+	if (row.SlotEpoch != 0 && workloadUID == "") || (partial && row.SlotEpoch == 0) {
 		return nil, routeledger.ErrUnavailable
 	}
 
@@ -127,7 +129,8 @@ func (a *RoutePoolAuthority) AuthorizeRoutePool(ctx context.Context, query route
 	}
 	return &routeledger.PoolEvidence{
 		TargetID: a.workload.TargetID, ComponentID: component.GetComponentId(), SnapshotID: row.SnapshotID,
-		ObservedAt: observedAt, ValidFrom: row.ValidFrom.UTC(), WorkloadUID: workloadUID, SlotEpoch: row.SlotEpoch, Instances: instances,
+		ObservedAt: observedAt, ValidFrom: row.ValidFrom.UTC(), WorkloadUID: workloadUID, SlotEpoch: row.SlotEpoch,
+		Instances: instances, DeclaredReplicas: replicas,
 	}, nil
 }
 

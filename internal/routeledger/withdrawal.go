@@ -115,7 +115,7 @@ func (s *Store) changePoolAuthorized(ctx context.Context, scope Scope, commandID
 		if err := checkPoolTransition(command, change, state); err != nil {
 			return 0, err
 		}
-		return s.writePoolChange(ctx, tx, key, scope, commandID, intent, command, change, nil)
+		return s.writePoolChange(ctx, tx, key, scope, commandID, intent, command, state, change, nil)
 	})
 }
 
@@ -158,8 +158,8 @@ func checkPoolTransition(command poolCommand, change poolChange, state routeStat
 }
 
 func (s *Store) writePoolChange(ctx context.Context, tx pgx.Tx, key routeKey, scope Scope, commandID, intent string,
-	command poolCommand, change poolChange, evidence *PoolEvidence) (int64, error) {
-	if err := checkRolloutPublication(ctx, tx, key, command, change, evidence); err != nil {
+	command poolCommand, state routeState, change poolChange, evidence *PoolEvidence) (int64, error) {
+	if err := checkRolloutPublication(ctx, tx, key, command, state, change, evidence); err != nil {
 		return 0, err
 	}
 	fence, removedAtRevision := change.Fence, change.RemovedAtRevision
