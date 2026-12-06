@@ -247,10 +247,9 @@ func withWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAutho
 			return err
 		}
 	}
+	// Confirmation uses the captured boundary independently of this connection.
+	conn.Release()
 	if confirmation.checkSnapshot != nil {
-		// The transaction is closed and this session's boundary is known.
-		// Release is idempotent, including the deferred error-path cleanup.
-		conn.Release()
 		if err := confirmation.checkSnapshot(); err != nil {
 			return err
 		}

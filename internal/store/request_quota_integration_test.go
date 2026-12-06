@@ -15,17 +15,23 @@ import (
 )
 
 type quotaFixtureWAL struct {
-	generation uint64
-	confirmErr error
+	generation   uint64
+	confirmErr   error
+	confirmCheck func(context.Context) error
 }
 
 func (w quotaFixtureWAL) Open(_ context.Context, primary Primary) (WALApproval, error) {
 	return WALApproval{Generation: w.generation, Primary: primary, Standby: "fixture"}, nil
 }
 
-func (w quotaFixtureWAL) Confirm(_ context.Context, approval WALApproval, boundary WALBoundary) error {
+func (w quotaFixtureWAL) Confirm(ctx context.Context, approval WALApproval, boundary WALBoundary) error {
 	if approval.Generation != w.generation || approval.Primary != boundary.Primary || boundary.InsertLSN == "" {
 		return errors.New("quota confirmation did not carry its approval and WAL boundary")
+	}
+	if w.confirmCheck != nil {
+		if err := w.confirmCheck(ctx); err != nil {
+			return err
+		}
 	}
 	return w.confirmErr
 }
@@ -97,6 +103,43 @@ func TestRequestQuotaPostgreSQL(t *testing.T) {
 			t.Fatalf("set one quota clock anchor: %v (%v)", tag, err)
 		}
 	}
+
+	t.Run("remote_confirmation_releases_serving_session", func(t *testing.T) {
+		config := firstPool.Config()
+		config.MaxConns = 1
+		pool, err := pgxpool.NewWithConfig(t.Context(), config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(pool.Close)
+
+		var confirmationCalls int
+		refused := errors.New("remote standby did not confirm the boundary")
+		repo := newStore(t, pool, quotaFixtureWAL{
+			generation: 1,
+			confirmErr: refused,
+			confirmCheck: func(ctx context.Context) error {
+				confirmationCalls++
+				idle := pool.AcquireAllIdle(ctx)
+				for _, conn := range idle {
+					defer conn.Release()
+				}
+				if len(idle) != 1 {
+					return errors.New("serving session is still leased during remote confirmation")
+				}
+				var one int
+				return idle[0].QueryRow(ctx, `SELECT 1`).Scan(&one)
+			},
+		})
+		target := address
+		target.ProjectID = "confirm-releases-serving-session"
+		retry, err := repo.SpendRequestQuota(t.Context(), subject, target, true, false)
+		if retry != 0 || !errors.Is(err, refused) || confirmationCalls != 1 {
+			t.Fatalf("remote confirmation returned retry %v and error %v after %d calls", retry, err, confirmationCalls)
+		}
+		assertReservationCount(t, admin, 1, `SELECT count(*) FROM iori.request_quotas
+			WHERE account_id = 'fixture-account' AND project_id = 'confirm-releases-serving-session'`)
+	})
 
 	t.Run("same_scope_has_one_concurrent_burst", func(t *testing.T) {
 		for _, tc := range []struct {
