@@ -31,7 +31,7 @@ const snapshotWindowLifetime = 15 * time.Second
 // profile. The configured implementation authenticates both upstream owners
 // and checks the current fence and Vault profile.
 type LaunchAuthority interface {
-	ReadActiveLaunch(context.Context, workloadfence.Key, string) (*ioriv1.ControllerTarget, *effectreadback.WorkloadPlan, error)
+	ReadActiveLaunch(ctx context.Context, key workloadfence.Key, componentID, profileHint string) (*ioriv1.ControllerTarget, *effectreadback.WorkloadPlan, error)
 }
 
 // PodCreateAudit reads a Metadata CREATE event from the trusted audit source
@@ -83,6 +83,7 @@ func (w SnapshotWindow) Scope() statusevidence.Scope { return w.first.selection.
 type snapshotRead struct {
 	selection               effectreadback.WorkloadSelection
 	clusterID, namespaceUID string
+	profileID               string
 	resourceVersion         kubeobserve.ResourceVersion
 	population              []snapshotPod
 	instances               []effectreadback.NativeWorkloadInstance
@@ -97,7 +98,7 @@ type snapshotPod struct {
 func (s *SnapshotSampler) Begin(ctx context.Context) (SnapshotWindow, error) {
 	ctx, cancel := context.WithTimeout(ctx, snapshotWindowLifetime)
 	defer cancel()
-	first, err := s.read(ctx)
+	first, err := s.read(ctx, "", nil)
 	if err != nil {
 		return SnapshotWindow{}, err
 	}
@@ -123,8 +124,8 @@ func (s *SnapshotSampler) Finish(ctx context.Context, window SnapshotWindow, at 
 	}
 	ctx, cancel := context.WithDeadline(ctx, window.expiresAt)
 	defer cancel()
-	last, err := s.read(ctx)
-	if err != nil || !s.confirmsContinuity(ctx, window.first, last) || ctx.Err() != nil {
+	last, err := s.readClosing(ctx, window.first)
+	if err != nil || ctx.Err() != nil {
 		return effectreadback.WorkloadSnapshot{}, ErrLaunchUnavailable
 	}
 	id, err := uuid.NewRandom()
@@ -137,28 +138,68 @@ func (s *SnapshotSampler) Finish(ctx context.Context, window SnapshotWindow, at 
 	})
 }
 
-func (s *SnapshotSampler) confirmsContinuity(ctx context.Context, first, last snapshotRead) bool {
-	if !first.sameWorkload(last) || first.resourceVersion == "" || last.resourceVersion == "" {
+func (s *SnapshotSampler) readClosing(ctx context.Context, first snapshotRead) (snapshotRead, error) {
+	if s.Kubernetes == nil {
+		return snapshotRead{}, ErrLaunchUnavailable
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	evidence, reading := errgroup.WithContext(ctx)
+	listed := make(chan kubeobserve.Snapshot, 1)
+
+	// Both branches start after Finish has admitted the chosen point. The
+	// installed reader has its own scoped credentials. The LIST result is
+	// consumed only after the fresh launch and its selectors are verified.
+	evidence.Go(func() error {
+		list, err := s.Kubernetes.List(reading)
+		if err != nil {
+			return ErrLaunchUnavailable
+		}
+		listed <- list
+		if !s.collectionUnchanged(reading, first.resourceVersion, list.ResourceVersion) {
+			return ErrLaunchUnavailable
+		}
+		return nil
+	})
+	last, readErr := s.read(reading, first.profileID, func(ctx context.Context) (kubeobserve.Snapshot, error) {
+		select {
+		case list := <-listed:
+			return list, nil
+		case <-ctx.Done():
+			return kubeobserve.Snapshot{}, ctx.Err()
+		}
+	})
+	if readErr != nil {
+		cancel()
+	}
+	if evidence.Wait() != nil || readErr != nil || ctx.Err() != nil || !first.sameWorkload(last) {
+		return snapshotRead{}, ErrLaunchUnavailable
+	}
+	return last, nil
+}
+
+func (s *SnapshotSampler) collectionUnchanged(ctx context.Context, from, through kubeobserve.ResourceVersion) bool {
+	if from == "" || through == "" {
 		return false
 	}
 	// Matching instances alone cannot rule out a Pod entering and leaving the
 	// collection between the two reads. Prove the gap only on a pinned API.
 	if !s.ProvePodCollectionContinuity {
-		return first.resourceVersion == last.resourceVersion
+		return from == through
 	}
-	return s.Kubernetes.ProvePodCollectionUnchanged(ctx, first.resourceVersion, last.resourceVersion) == nil
+	return s.Kubernetes.ProvePodCollectionUnchanged(ctx, from, through) == nil
 }
 
 func (a snapshotRead) sameWorkload(b snapshotRead) bool {
-	return a.clusterID == b.clusterID && a.namespaceUID == b.namespaceUID &&
+	return a.clusterID == b.clusterID && a.namespaceUID == b.namespaceUID && a.profileID == b.profileID &&
 		slices.Equal(a.population, b.population) && reflect.DeepEqual(a.selection, b.selection) && reflect.DeepEqual(a.instances, b.instances)
 }
 
-func (s *SnapshotSampler) read(ctx context.Context) (snapshotRead, error) {
+func (s *SnapshotSampler) read(ctx context.Context, profileHint string, listPods func(context.Context) (kubeobserve.Snapshot, error)) (snapshotRead, error) {
 	if s == nil || s.Renderer == nil || s.Authority == nil || s.Kubernetes == nil || s.Pods == nil || s.Audit == nil {
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
-	target, plan, err := s.Authority.ReadActiveLaunch(ctx, s.Key, s.ComponentID)
+	target, plan, err := s.Authority.ReadActiveLaunch(ctx, s.Key, s.ComponentID, profileHint)
 	if err != nil {
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
@@ -171,7 +212,10 @@ func (s *SnapshotSampler) read(ctx context.Context) (snapshotRead, error) {
 	if err != nil {
 		return snapshotRead{}, err
 	}
-	list, err := s.Kubernetes.List(ctx)
+	if listPods == nil {
+		listPods = s.Kubernetes.List
+	}
+	list, err := listPods(ctx)
 	if err != nil {
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
@@ -198,7 +242,7 @@ func (s *SnapshotSampler) read(ctx context.Context) (snapshotRead, error) {
 	if group.Wait() != nil || ctx.Err() != nil {
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
-	return snapshotRead{clusterID: plan.ClusterID, namespaceUID: plan.NamespaceUID, resourceVersion: list.ResourceVersion,
+	return snapshotRead{clusterID: plan.ClusterID, namespaceUID: plan.NamespaceUID, profileID: plan.ProfileID, resourceVersion: list.ResourceVersion,
 		population: population, instances: instances,
 		selection: effectreadback.WorkloadSelection{InstallationID: s.Key.InstallationID, Scope: plan.Scope, TargetID: s.EvidenceTarget,
 			ComponentID: s.ComponentID, InstanceIDs: ids}}, nil

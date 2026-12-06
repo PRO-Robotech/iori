@@ -15,9 +15,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/deploymentrender"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 func TestSnapshotWindowRejectsAnUnobservedPoint(t *testing.T) {
@@ -37,7 +40,7 @@ func TestSnapshotWindowRejectsAnUnobservedPoint(t *testing.T) {
 
 func TestSameWorkloadRequiresTheSameRuntimeAndPodVersions(t *testing.T) {
 	makeRead := func() snapshotRead {
-		return snapshotRead{clusterID: "cluster", namespaceUID: "namespace", resourceVersion: "101",
+		return snapshotRead{clusterID: "cluster", namespaceUID: "namespace", profileID: "profile", resourceVersion: "101",
 			selection: effectreadback.WorkloadSelection{InstanceIDs: []string{"one", "two"}},
 			population: []snapshotPod{
 				{uid: "one", resourceVersion: "93", ready: kubeobserve.ReadyTrue},
@@ -57,6 +60,7 @@ func TestSameWorkloadRequiresTheSameRuntimeAndPodVersions(t *testing.T) {
 		func(read *snapshotRead) { read.instances[0].PodResourceVersion = "104" },
 		func(read *snapshotRead) { read.instances[1].RuntimeStateVersion = "different-task" },
 		func(read *snapshotRead) { read.instances[1].ProfileID = "other-profile" },
+		func(read *snapshotRead) { read.profileID = "other-profile" },
 		func(read *snapshotRead) { read.selection.InstanceIDs = []string{"two"} },
 		func(read *snapshotRead) { read.population[2].resourceVersion = "104" },
 		func(read *snapshotRead) { read.population[2].uid = "replacement" },
@@ -110,15 +114,11 @@ func TestSnapshotContinuityWithDifferentCollectionVersions(t *testing.T) {
 		`"metadata":{"resourceVersion":"115","namespace":"account-a","name":"unrelated","uid":"outside","labels":{"slot":"other"}}}}`
 	const selectedEvent = `{"type":"ADDED","object":{"kind":"PartialObjectMetadata","apiVersion":"meta.k8s.io/v1",` +
 		`"metadata":{"resourceVersion":"111","namespace":"account-a","name":"transient","uid":"transient","labels":{"slot":"worker"}}}}`
-	first := snapshotRead{clusterID: "cluster", namespaceUID: "namespace", resourceVersion: "101",
-		selection: effectreadback.WorkloadSelection{InstanceIDs: []string{"one"}},
-		instances: []effectreadback.NativeWorkloadInstance{{Instance: statusevidence.Instance{InstanceID: "one"}, PodResourceVersion: "93"}}}
 	for _, tc := range []struct {
 		name      string
 		mode      bool
 		first     kubeobserve.ResourceVersion
 		last      kubeobserve.ResourceVersion
-		change    bool
 		events    string
 		want      bool
 		wantCalls int32
@@ -130,7 +130,6 @@ func TestSnapshotContinuityWithDifferentCollectionVersions(t *testing.T) {
 		{name: "monotone equal opaque versions", mode: true, first: "list-a", last: "list-a"},
 		{name: "monotone equal zero versions", mode: true, first: "0", last: "0"},
 		{name: "monotone proven gap", mode: true, last: "114", events: laterUnrelated, want: true, wantCalls: 2},
-		{name: "monotone snapshot changed", mode: true, last: "114", change: true, events: checkpoint},
 		{name: "monotone transient selected Pod", mode: true, last: "114", events: selectedEvent + "\n" + laterUnrelated, wantCalls: 2},
 		{name: "monotone checkpoint before end", mode: true, last: "115", events: checkpoint, wantCalls: 2},
 		{name: "monotone empty end", mode: true},
@@ -167,21 +166,91 @@ func TestSnapshotContinuityWithDifferentCollectionVersions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			start := first
-			if tc.first != "" {
-				start.resourceVersion = tc.first
-			}
-			last := start
-			last.resourceVersion = tc.last
-			if tc.change {
-				last.selection.InstanceIDs = []string{"other"}
+			start := tc.first
+			if start == "" {
+				start = "101"
 			}
 			sampler := &SnapshotSampler{Kubernetes: reader, ProvePodCollectionContinuity: tc.mode}
 			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 			defer cancel()
-			if got := sampler.confirmsContinuity(ctx, start, last); got != tc.want || calls.Load() != tc.wantCalls {
+			if got := sampler.collectionUnchanged(ctx, start, tc.last); got != tc.want || calls.Load() != tc.wantCalls {
 				t.Fatalf("confirmed=%v with %d Kubernetes requests, want %v with %d", got, calls.Load(), tc.want, tc.wantCalls)
 			}
 		})
+	}
+}
+
+type snapshotAuthorityFunc func(context.Context, workloadfence.Key, string, string) (*ioriv1.ControllerTarget, *effectreadback.WorkloadPlan, error)
+
+func (f snapshotAuthorityFunc) ReadActiveLaunch(ctx context.Context, key workloadfence.Key, componentID, profileHint string) (*ioriv1.ControllerTarget, *effectreadback.WorkloadPlan, error) {
+	return f(ctx, key, componentID, profileHint)
+}
+
+type noSnapshotAudit struct{}
+
+func (noSnapshotAudit) ReadPodCreateAudit(context.Context, kubeobserve.UID) ([]byte, error) {
+	return nil, ErrLaunchUnavailable
+}
+
+func TestClosingSnapshotCancelsHistoryWhenFreshLaunchFails(t *testing.T) {
+	watchStarted := make(chan struct{})
+	watchStopped := make(chan struct{})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/namespaces/account-a/pods" {
+			t.Errorf("unexpected Pod collection path %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("watch") == "true" {
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			close(watchStarted)
+			<-r.Context().Done()
+			close(watchStopped)
+			return
+		}
+		revision := "114"
+		if r.URL.Query().Get("resourceVersionMatch") == "Exact" {
+			revision = "101"
+		}
+		fmt.Fprintf(w, `{"kind":"PodList","apiVersion":"v1","metadata":{"resourceVersion":"%s"},"items":[]}`, revision)
+	}))
+	defer server.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	reader, err := kubeobserve.New(kubeobserve.Config{Origin: server.URL, RootCAs: roots, Namespace: "account-a",
+		MatchLabels: map[string]string{"slot": "worker"}, Credentials: func(context.Context) (string, error) {
+			return "fixture-token", nil
+		}, Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	overlapped := false
+	sampler := &SnapshotSampler{
+		Kubernetes: reader, ProvePodCollectionContinuity: true, ComponentID: "worker",
+		Renderer: &deploymentrender.Renderer{}, Pods: &kubeobserve.PodProvenanceReader{}, Audit: noSnapshotAudit{},
+		Authority: snapshotAuthorityFunc(func(ctx context.Context, _ workloadfence.Key, componentID, profileHint string) (*ioriv1.ControllerTarget, *effectreadback.WorkloadPlan, error) {
+			if componentID != "worker" || profileHint != "opening-profile" {
+				t.Errorf("unexpected launch selector: component=%s profile=%s", componentID, profileHint)
+			}
+			select {
+			case <-watchStarted:
+				overlapped = true
+			case <-ctx.Done():
+			}
+			return nil, nil, ErrLaunchUnavailable
+		}),
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	window := SnapshotWindow{owner: sampler, kubernetes: reader, watchContinuity: true,
+		first:     snapshotRead{resourceVersion: "101", profileID: "opening-profile"},
+		notBefore: now.Add(-time.Millisecond), expiresAt: now.Add(snapshotWindowLifetime)}
+	if _, err := sampler.Finish(t.Context(), window, now); !errors.Is(err, ErrLaunchUnavailable) || !overlapped {
+		t.Fatalf("closing observation did not fail while history overlapped fresh launch lookup: %v (overlap=%v)", err, overlapped)
+	}
+	select {
+	case <-watchStopped:
+	case <-time.After(time.Second):
+		t.Fatal("history WATCH was left open when the fresh launch lookup failed")
 	}
 }

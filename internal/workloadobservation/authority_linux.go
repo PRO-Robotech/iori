@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/PRO-Robotech/iori/internal/controllertarget"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
@@ -16,8 +18,8 @@ import (
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
-// VerifiedLaunchAuthority resolves the current approved profile and then
-// obtains an independently checked native profile under an open fence. Use
+// VerifiedLaunchAuthority resolves the current approved profile and an
+// independently checked native profile under an open fence. Use
 // the installation's distinct credentials for GetTarget and both plan reads.
 type VerifiedLaunchAuthority struct {
 	Targets  *controllertarget.Client
@@ -26,7 +28,7 @@ type VerifiedLaunchAuthority struct {
 }
 
 func (a VerifiedLaunchAuthority) ReadActiveLaunch(ctx context.Context, key workloadfence.Key,
-	componentID string,
+	componentID, profileHint string,
 ) (*ioriv1.ControllerTarget, *effectreadback.WorkloadPlan, error) {
 	if a.Targets == nil || a.Plans == nil || a.Profiles == nil {
 		return nil, nil, ErrLaunchUnavailable
@@ -48,17 +50,43 @@ func (a VerifiedLaunchAuthority) ReadActiveLaunch(ctx context.Context, key workl
 	}
 	scope := statusevidence.Scope{Address: key.Address, AssignmentGeneration: summary.GetGeneration(), SpecRevision: summary.GetRevision(),
 		ProtectedTargetsDigest: target.GetProtectedTargetsDigest()}
-	plan, err := a.Plans.ReadWorkloadPlan(ctx, effectreadback.WorkloadPlanQuery{
-		Scope: scope, ComponentID: componentID, ProtectedTargets: protected,
-	})
 	slot := store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}
-	if err != nil || plan == nil || plan.Scope != scope || plan.Target != slot || plan.ComponentID != componentID {
-		return nil, nil, ErrLaunchUnavailable
+	planQuery := effectreadback.WorkloadPlanQuery{Scope: scope, ComponentID: componentID, ProtectedTargets: protected}
+	profileQuery := effectreadback.WorkloadProfileQuery{InstallationID: key.InstallationID, Scope: scope, Target: slot,
+		ComponentID: componentID, ProfileID: profileHint}
+	var plan, live *effectreadback.WorkloadPlan
+	readPlan := func(ctx context.Context) error {
+		var err error
+		plan, err = a.Plans.ReadWorkloadPlan(ctx, planQuery)
+		if err != nil || plan == nil || plan.Scope != scope || plan.Target != slot || plan.ComponentID != componentID {
+			return ErrLaunchUnavailable
+		}
+		return nil
 	}
-	live, err := a.Profiles.ReadWorkloadProfile(ctx, effectreadback.WorkloadProfileQuery{
-		InstallationID: key.InstallationID, Scope: scope, Target: slot, ComponentID: componentID, ProfileID: plan.ProfileID,
-	})
-	if err != nil || !sameApprovedPlan(plan, live) {
+	readProfile := func(ctx context.Context) error {
+		var err error
+		live, err = a.Profiles.ReadWorkloadProfile(ctx, profileQuery)
+		return err
+	}
+	if profileHint == "" {
+		if err := readPlan(ctx); err != nil {
+			return nil, nil, ErrLaunchUnavailable
+		}
+		profileQuery.ProfileID = plan.ProfileID
+		if err := readProfile(ctx); err != nil {
+			return nil, nil, ErrLaunchUnavailable
+		}
+	} else {
+		// The opening observation supplies only the selector. Both
+		// independently authenticated owners must confirm the fresh target.
+		proofs, reading := errgroup.WithContext(ctx)
+		proofs.Go(func() error { return readPlan(reading) })
+		proofs.Go(func() error { return readProfile(reading) })
+		if err := proofs.Wait(); err != nil {
+			return nil, nil, ErrLaunchUnavailable
+		}
+	}
+	if ctx.Err() != nil || !sameApprovedPlan(plan, live) {
 		return nil, nil, ErrLaunchUnavailable
 	}
 	return target, live, nil
