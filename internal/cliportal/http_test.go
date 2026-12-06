@@ -26,11 +26,12 @@ const (
 )
 
 type bridgeBackend struct {
-	grant     AccessGrant
-	challenge atomic.Pointer[string]
-	exchanges atomic.Int32
-	verifies  atomic.Int32
-	failure   atomic.Int32
+	grant       AccessGrant
+	exchangeErr error
+	challenge   atomic.Pointer[string]
+	exchanges   atomic.Int32
+	verifies    atomic.Int32
+	failure     atomic.Int32
 }
 
 func (b *bridgeBackend) BuildAuthorizationURL(state, challenge, _ string) (string, error) {
@@ -48,7 +49,7 @@ func (b *bridgeBackend) Exchange(_ context.Context, code, verifier, _ string) (A
 	if code != "kaname-fixture-code" || challenge == nil || *challenge != s256(verifier) {
 		return AccessGrant{}, ErrInvalidCredential
 	}
-	return b.grant, nil
+	return b.grant, b.exchangeErr
 }
 
 func (b *bridgeBackend) Verify(_ context.Context, token, acr string) (Identity, error) {
@@ -242,4 +243,37 @@ func TestPortalHTTPConfirmsAndConsumesExactSession(t *testing.T) {
 		t.Fatal("one fresh original credential was not returned")
 	}
 	bridgeRequest(t, b.client, http.MethodPost, endpoint, "application/json", data, http.StatusNotFound)
+}
+
+func TestPortalOAuthExchangeFailureRequiresFreshSignIn(t *testing.T) {
+	backend := newBridgeBackend("test-secret-access-token", time.Now().UTC().Add(4*time.Minute))
+	backend.exchangeErr = ErrKanameUnavailable
+	bridge := newHTTPBridge(t, httpFixtureAPI, backend)
+	loopback := "http://127.0.0.1:12345/iori-cli/" + s256("CLI callback")
+	request := fmt.Appendf(nil, `{"apiOrigin":%q,"callback":%q,"state":%q,"codeChallenge":%q,"acr":"2"}`,
+		httpFixtureAPI, loopback, s256("CLI state"), s256("CLI challenge"))
+	created := bridgeRequest(t, bridge.client, http.MethodPost, bridge.server.URL+sessionsPath,
+		"application/json", request, http.StatusCreated)
+	var session struct{ VerificationURL string }
+	if err := json.Unmarshal(created.body, &session); err != nil {
+		t.Fatal(err)
+	}
+	visited := bridgeRequest(t, bridge.browser, http.MethodGet, session.VerificationURL, "", nil, http.StatusSeeOther)
+	location, err := url.Parse(visited.header.Get("Location"))
+	if err != nil || !isSessionToken(location.Query().Get("state")) {
+		t.Fatal("expected a bound OAuth state")
+	}
+	callback := bridge.server.URL + KanameOAuthCallbackPath + "?" + url.Values{
+		"state": {location.Query().Get("state")}, "code": {"kaname-fixture-code"}, "scope": {kanameScope},
+	}.Encode()
+	lost := bridgeRequest(t, bridge.browser, http.MethodGet, callback, "", nil, http.StatusServiceUnavailable)
+	if !bytes.Contains(lost.body, []byte("run iori auth login again")) ||
+		bytes.Contains(lost.body, []byte(backend.grant.AccessToken)) || lost.header.Get("Location") != "" {
+		t.Fatal("ambiguous exchange must only tell the user to start a fresh sign-in")
+	}
+	bridgeRequest(t, bridge.browser, http.MethodGet, callback, "", nil, http.StatusNotFound)
+	bridgeRequest(t, bridge.browser, http.MethodGet, session.VerificationURL, "", nil, http.StatusNotFound)
+	if backend.exchanges.Load() != 1 {
+		t.Fatal("rejected callback replay reached the OAuth issuer")
+	}
 }

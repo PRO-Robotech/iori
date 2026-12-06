@@ -167,7 +167,12 @@ func (h *Handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.sessions.FailOAuth(attempt)
 		writeBrowserCookie(w, id, "", time.Unix(1, 0), -1)
-		writeSessionError(w, backendError(err))
+		failure := backendError(err)
+		if errors.Is(failure, ErrSessionUnavailable) {
+			http.Error(w, "CLI sign-in authority unavailable. Stop the waiting CLI command and run iori auth login again with the same options.", http.StatusServiceUnavailable)
+			return
+		}
+		writeSessionError(w, failure)
 		return
 	}
 	if err := h.sessions.Authenticate(attempt, SessionCredential{
