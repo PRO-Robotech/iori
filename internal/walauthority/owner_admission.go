@@ -48,8 +48,9 @@ type AdmissionReader interface {
 
 // StreamObservation describes one independently identified physical WAL sender
 // and the serving primary. ObservedAt is stamped with the observer's local
-// clock when obtaining the live observations. FlushLSN is the measured remote
-// flush position, which may be absent during open.
+// clock when obtaining the live observations. SenderPID and SenderStartedAt
+// bind successive samples to the same sender incarnation during catch-up.
+// FlushLSN is the measured remote flush position, which may be absent during open.
 type StreamObservation struct {
 	ObservedAt          time.Time
 	Generation          uint64
@@ -61,6 +62,8 @@ type StreamObservation struct {
 	SystemIdentifier    string
 	Timeline            string
 	FlushLSN            string
+	SenderPID           int32
+	SenderStartedAt     time.Time
 }
 
 // StreamObserver reads current evidence through an owner-controlled, read-only

@@ -21,6 +21,12 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
+const (
+	confirmCatchupBudget = 125 * time.Millisecond
+	confirmPollInterval  = 25 * time.Millisecond
+	confirmMaxRechecks   = 3
+)
+
 // OwnerConfig scopes the read-only verification handler to one installation and
 // one exact Iori client SPIFFE URI.
 type OwnerConfig struct {
@@ -180,13 +186,16 @@ func (o *walOwner) verify(ctx context.Context, packet wireRequest) (wireResponse
 		(approval.Generation != packet.Generation || approval.Standby.Channel != packet.StandbyChannel)) {
 		return wireResponse{}, false
 	}
-	started := time.Now()
-	observations, err := o.observer.ObserveStreams(ctx, admission)
-	if err != nil || verificationExpired(ctx) || len(observations) != 1 ||
-		!observations[0].proves(admission, started, time.Now()) {
+	observed, ok := o.observeStream(ctx, admission)
+	if !ok {
 		return wireResponse{}, false
 	}
-	observed := observations[0]
+	if packet.Phase == confirmPhase {
+		observed, ok = o.awaitFlush(ctx, admission, observed, parseLSN(packet.InsertLSN))
+		if !ok {
+			return wireResponse{}, false
+		}
+	}
 	reply := wireResponse{
 		Version: packet.Version, RequestID: packet.RequestID, InstallationID: packet.InstallationID,
 		Phase: packet.Phase, Approval: approval, ObservedAt: observed.ObservedAt.UTC().Format(time.RFC3339Nano),
@@ -205,4 +214,51 @@ func (o *walOwner) verify(ctx context.Context, packet wireRequest) (wireResponse
 		return wireResponse{}, false
 	}
 	return reply, true
+}
+
+func (o *walOwner) observeStream(ctx context.Context, admission Admission) (StreamObservation, bool) {
+	started := time.Now()
+	observations, err := o.observer.ObserveStreams(ctx, admission)
+	if err != nil || verificationExpired(ctx) || len(observations) != 1 ||
+		!observations[0].proves(admission, started, time.Now()) {
+		return StreamObservation{}, false
+	}
+	return observations[0], true
+}
+
+// awaitFlush keeps the original boundary and waits only on a proven lagging sender.
+func (o *walOwner) awaitFlush(ctx context.Context, admission Admission, observed StreamObservation, boundary uint64) (StreamObservation, bool) {
+	flush := parseLSN(observed.FlushLSN)
+	if flush >= boundary {
+		return observed, true
+	}
+	if flush == 0 || observed.SenderPID <= 0 || observed.SenderStartedAt.IsZero() {
+		return StreamObservation{}, false
+	}
+	ctx, cancel := context.WithTimeout(ctx, confirmCatchupBudget)
+	defer cancel()
+	for range confirmMaxRechecks {
+		select {
+		case <-ctx.Done():
+			return StreamObservation{}, false
+		case <-time.After(confirmPollInterval):
+		}
+		current, ok := o.readAdmission(ctx)
+		if !ok || current != admission {
+			return StreamObservation{}, false
+		}
+		next, ok := o.observeStream(ctx, admission)
+		if !ok || next.SenderPID != observed.SenderPID || !next.SenderStartedAt.Equal(observed.SenderStartedAt) {
+			return StreamObservation{}, false
+		}
+		nextFlush := parseLSN(next.FlushLSN)
+		if nextFlush < flush {
+			return StreamObservation{}, false
+		}
+		if nextFlush >= boundary {
+			return next, true
+		}
+		flush = nextFlush
+	}
+	return StreamObservation{}, false
 }

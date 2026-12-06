@@ -220,6 +220,7 @@ func (o *PostgresObserver) ObserveStreams(ctx context.Context, a Admission) ([]S
 		ObservedAt: now, Generation: a.Generation, Primary: after.primary, PrimaryPeerIdentity: a.PrimaryPeerIdentity,
 		StandbyPeerIdentity: a.Standby.PeerIdentity, ApplicationName: after.application, Channel: a.Standby.Channel,
 		SystemIdentifier: systemID, Timeline: timeline, FlushLSN: flush,
+		SenderPID: after.pid, SenderStartedAt: after.backendStart,
 	}}, nil
 }
 
