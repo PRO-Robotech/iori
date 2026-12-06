@@ -2573,6 +2573,14 @@ Admission-прокси стенда вернул 14 ответов `400` на э
 
 Артефакты `/tmp/iori-e3-6d99d37-stock-positive-full.aqoqjbso`. SHA-256 `slot.log` `6cb7d253dfc393801f1460396a0c1a922a9e9e4a567abf4b6f3b254ec39b1340`, `rollback-stage/https-traffic-failure.json` `8803700a8063605e5c3f0c171a871773d5b59903f9530a045100e085925cc732`, `rollback-stage/https-traffic-failure-ledger.json` `88c9ac85b2a811577647ff44e8f20ba16e7938933d9cf07416104da1a3faffd1`, `g03-edge-forward-failures.json` `ee7cf4de45ffa087b23e0a62e4153b80264467176cb4dc26ce7b5499fcd1028c` и `rollback-stage/r2-native-readiness-refusal.json` `6e1a7ab48b8c80f12a92eeda7cad982617cbe44d4dced7ba4c655b9a28dd4d7d`.
 
+### Диагностика повторного изменения сведений о Deployment в E3
+
+На пакете `6d99d37` с дополнительной трассировкой синтетического Edge R1 снова достиг `ready`, а третья проба непрерывного HTTPS получила `502`. Edge подтвердил приём в пул R1 с Edge-версией `2`. Трасса `open-after-handshake` показывает первое расхождение версий родителей, выполненный повтор и второе расхождение `deployment-after/resource-version-mismatch`. Проверка остановилась до передачи прикладных байтов. Конкретные изменившиеся поля Deployment не фиксировались. Слот завершился с кодом `1`. Этот запуск служит диагностике, положительный E3 на штатной сборке остаётся открытым.
+
+В `7df5534` relay допускает до четырёх полных сверок при таком конфликте под одним исходным deadline. Каждый повтор после handshake сохраняет исходные UID и `resourceVersion` Pod. Только полная согласованная проверка открывает тот же поток, сверка CRI остаётся обязательной. Регрессии охватывают две последовательные смены версии, устойчивую смену до исчерпания попыток, смену Pod или sandbox и отмену. Требуются проверка тестов и новый штатный E3. [Relay](../../../internal/kubeobserve/sandbox_relay_linux.go) · [Регрессии](../../../internal/kubeobserve/sandbox_relay_linux_test.go)
+
+Артефакты в `/tmp/iori-e3-6d99d37-diagnostic-positive-full.zxpqmzrt`. SHA-256 журнала слота `2be2c85543e2f9aea9d75e6ec59e82e7a05c06d17a279719111301d7a4a59221`, `g03-edge-forward-failures.json` `d0b0ddf5a4c90f36a146cf2a3883d09ed436e3e7153588046cc8106516749f82`, `rollback-stage/https-traffic-failure.json` `e4a25f206b2f8c5bc0cd47bdcb02d9d9b5c266bcb6fce09f69ba8d4d65504fa7` и `edge-overlay.sha256` `17d2f41b2a4460463b222602574114f8813489f0f32aea654d17aeede81c3824`.
+
 ### Повтор E2 на 6d99d37
 
 Штатный пакет `6d99d37` на K3s и PostgreSQL с физическим standby прошёл активацию назначения staging и применение Deployment. Один родственный Pod достиг Ready. Нативный наблюдатель выполнил две подтверждённые проверки проекции и опубликовал квитанцию снимка. Следующий запрос оснастки к `/v1/readback` получил `400 invalid readback request`. Слот завершился с кодом `1` до staging `ReportStatus` и продвижения в production.
