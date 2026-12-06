@@ -22,6 +22,8 @@ var (
 	ErrSandboxIdentity    = errors.New("sandbox identity unavailable")
 )
 
+const maxParentProvenanceSamples = 4
+
 // SandboxRelayConfig pins one installed application port, container and namespace.
 // StreamOrigin and StreamRoots identify the node's TLS CRI streaming service.
 type SandboxRelayConfig struct {
@@ -130,9 +132,10 @@ func (r *SandboxRelay) observe(ctx context.Context, query PodProvenanceQuery) (R
 	readCtx, cancel := context.WithTimeout(ctx, r.provenanceTimeout)
 	defer cancel()
 	provenance, err := r.provenance.Get(readCtx, query)
-	// Retry an otherwise exact read once when a parent changed mid-read.
-	// After the handshake the same query still pins the original Pod version.
-	if err == errParentResourceVersionChanged && readCtx.Err() == nil {
+	// Workload controllers can publish multiple parent updates during one
+	// transition. Resample only that conflict within the original budget.
+	// After the handshake every sample still pins the original Pod version.
+	for sampled := 1; sampled < maxParentProvenanceSamples && err == errParentResourceVersionChanged && readCtx.Err() == nil; sampled++ {
 		provenance, err = r.provenance.Get(readCtx, query)
 	}
 	if err != nil || readCtx.Err() != nil || provenance.Pod.HostNetwork {
