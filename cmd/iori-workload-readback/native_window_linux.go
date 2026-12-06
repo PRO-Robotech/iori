@@ -77,7 +77,7 @@ func exchangeNativeWindow(ctx context.Context, input io.Reader, output io.Writer
 			return
 		}
 		at, err := time.Parse(nativeWindowPointLayout, string(raw))
-		if err != nil || len(raw) != len(nativeWindowPointLayout) || at.Unix() <= 0 {
+		if err != nil || at.Unix() <= 0 || at.Format(nativeWindowPointLayout) != string(raw) {
 			selected <- selection{err: errors.New("expected one UTC millisecond followed by a newline and EOF")}
 			return
 		}

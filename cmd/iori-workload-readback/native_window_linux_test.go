@@ -59,6 +59,7 @@ func TestExchangeNativeWindowRejectsUnusableSelection(t *testing.T) {
 		"missing newline":  strings.TrimSuffix(line, "\n"),
 		"extra command":    line + line,
 		"ambiguous offset": strings.Replace(line, "Z", "+00:00", 1),
+		"decimal comma":    strings.Replace(line, ".", ",", 1),
 		"submillisecond":   strings.Replace(line, "Z", "1Z", 1),
 		"before window":    at.Add(-time.Millisecond).Format(nativeWindowPointLayout),
 		"after window":     notice.ExpiresAt.Format(nativeWindowPointLayout),
@@ -81,7 +82,12 @@ func TestExchangeNativeWindowExpiresWhileWaitingForInput(t *testing.T) {
 	reader, writer := io.Pipe()
 	defer reader.Close()
 	defer writer.Close()
-	notice := nativeWindowNotice{NotBefore: time.Now(), ExpiresAt: time.Now().Add(30 * time.Millisecond)}
+	at := time.Now().UTC().Truncate(time.Millisecond)
+	notice := nativeWindowNotice{NotBefore: at, ExpiresAt: at.Add(30 * time.Millisecond)}
+	go func() {
+		// A complete timestamp without EOF is still an unfinished frame.
+		_, _ = io.WriteString(writer, at.Format(nativeWindowPointLayout))
+	}()
 	err := exchangeNativeWindow(t.Context(), reader, io.Discard, notice,
 		func(context.Context, time.Time) (workloadobservation.SnapshotReceipt, error) {
 			t.Fatal("idle caller reached the publisher")
@@ -89,5 +95,21 @@ func TestExchangeNativeWindowExpiresWhileWaitingForInput(t *testing.T) {
 		})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("idle caller got %v", err)
+	}
+}
+
+func TestExchangeNativeWindowExpiresWithBlockedOutput(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	at := time.Now().UTC().Truncate(time.Millisecond)
+	notice := nativeWindowNotice{NotBefore: at, ExpiresAt: at.Add(30 * time.Millisecond)}
+	err := exchangeNativeWindow(t.Context(), strings.NewReader(at.Format(nativeWindowPointLayout)), writer, notice,
+		func(context.Context, time.Time) (workloadobservation.SnapshotReceipt, error) {
+			t.Fatal("unacknowledged window reached the publisher")
+			return workloadobservation.SnapshotReceipt{}, nil
+		})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("blocked output got %v", err)
 	}
 }
