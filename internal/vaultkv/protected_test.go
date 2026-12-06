@@ -184,3 +184,26 @@ func TestProtectedOperationRejectsWireChanges(t *testing.T) {
 		t.Fatal("changed target path passed validation")
 	}
 }
+
+func TestValidateProtectedResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		operation Operation
+		status    int
+		body      string
+		want      bool
+	}{
+		{"definitive absence", OperationSubkeysRead, http.StatusNotFound, `{"errors":[]}`, true},
+		{"Vault route missing", OperationDataRead, http.StatusNotFound, `{"errors":["unsupported path"]}`, false},
+		{"write missing", OperationCASCreate, http.StatusNotFound, `{"errors":[]}`, false},
+		{"CAS conflict", OperationCASCreate, http.StatusBadRequest, `{"errors":["check-and-set parameter did not match the current version"]}`, true},
+		{"unexpected auth", OperationDataRead, http.StatusOK, `{"auth":{"client_token":"wrong"}}`, false},
+		{"malformed success", OperationSubkeysRead, http.StatusOK, `{"data":{}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ValidateProtectedResponse(tc.status, tc.operation, []byte(tc.body)); got != tc.want {
+				t.Fatalf("response verdict = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}

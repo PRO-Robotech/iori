@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"reflect"
 	"strings"
 
@@ -111,4 +112,32 @@ func (c *Client) executeProtected(ctx context.Context, route Route, operation Pr
 		return nil, operationFailure(err)
 	}
 	return decodeResponse(reply.StatusCode, route.Method, operation.Request.Operation, true, reply.Body)
+}
+
+// ValidateProtectedResponse accepts only definitive results from the Vault
+// origin for the dispatched operation. In particular, an unexpected auth
+// response or Vault error is never copied to a protected route receipt.
+func ValidateProtectedResponse(statusCode int, operation Operation, body []byte) bool {
+	method := http.MethodGet
+	switch operation {
+	case OperationCASCreate:
+		method = http.MethodPost
+	case OperationDataRead, OperationSubkeysRead:
+	default:
+		return false
+	}
+	reply, err := decodeResponse(statusCode, method, operation, true, body)
+	if err != nil {
+		return err == ErrNotFound || err == ErrCASConflict
+	}
+	switch operation {
+	case OperationCASCreate:
+		return validMetadata(reply["data"])
+	case OperationSubkeysRead:
+		_, _, err := readSubkeys(reply)
+		return err == nil
+	default:
+		_, err := readValues(reply)
+		return err == nil
+	}
 }

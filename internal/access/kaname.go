@@ -224,6 +224,14 @@ func (k *Kaname) Audience() string {
 	return k.audience
 }
 
+// Issuer returns the authority verified by Authenticate.
+func (k *Kaname) Issuer() string {
+	if k == nil {
+		return ""
+	}
+	return k.issuer
+}
+
 func (k *Kaname) Authenticate(ctx context.Context, bearer string) (Actor, error) {
 	// Compact JWTs and the form prefix contain only unescaped ASCII bytes.
 	if len(bearer) == 0 || len(bearer)+len("token=") > maxIntrospectionForm {
