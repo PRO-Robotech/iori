@@ -81,8 +81,9 @@ func (r sampleRequest) matches(reply sampleResponse) bool {
 		return reply.ObservedAt == "" && len(reply.InstanceIDs) == 0 && reply.SnapshotID == "" && validWindow(reply.window(), now)
 	}
 	at := reply.observationTime()
+	count := len(reply.InstanceIDs)
 	if reply.WindowID != r.WindowID || reply.NotBefore != "" || reply.ExpiresAt != "" ||
-		!jwsv1.ValidID(reply.SnapshotID) || len(reply.InstanceIDs) != int(r.Replicas) || !wholeMillisecond(at) || at.After(now) {
+		!jwsv1.ValidID(reply.SnapshotID) || count == 0 || count > int(r.Replicas) || !wholeMillisecond(at) || at.After(now) {
 		return false
 	}
 	if (r.Action == finishSample && r.ObservedAt != reply.ObservedAt) ||
@@ -123,8 +124,10 @@ func wholeMillisecond(at time.Time) bool {
 	return at.Unix() > 0 && at.Year() <= 9999 && at.Nanosecond()%int(time.Millisecond) == 0
 }
 
-// NewSampleHandler lets the installed controller request and receive a
-// confirmed observation. The request cannot supply runtime claims or epochs.
+// NewSampleHandler lets the installed controller request a confirmed Ready
+// instance set within the declared replica count. Sampling gathers evidence
+// for the separate route owner operation. The request cannot supply runtime
+// claims or epochs.
 func NewSampleHandler(config HandlerConfig, sampler slotSampler) (http.Handler, error) {
 	return newBoundedHandler(config, SamplePath, maxSampleBytes, sampler, func(ctx context.Context, raw []byte) (any, error) {
 		var input sampleRequest

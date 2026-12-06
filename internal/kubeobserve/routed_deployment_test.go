@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -39,6 +40,83 @@ func TestRoutedDeploymentObservesStableCurrentReadyPods(t *testing.T) {
 	}
 }
 
+func TestRoutedDeploymentObservesStablePartialReadyCohort(t *testing.T) {
+	responses := routedDeploymentFixtureForPods(1, routedPod("pod-c"),
+		routedNotReadyPod("pod-a", PodPending), routedNotReadyPod("pod-b", PodRunning))
+	reader, requests := routedDeploymentTestReader(t, responses)
+	query := routedDeploymentTestQuery()
+	query.Replicas = 3
+	got, err := reader.Observe(t.Context(), query)
+	if err != nil || int(requests.Load()) != len(responses) {
+		t.Fatalf("observation = %+v, requests = %d, error = %v", got, requests.Load(), err)
+	}
+	want := []RoutedDeploymentPodVersion{
+		{Name: "pod-a", UID: "uid-pod-a", ResourceVersion: "rv-pod-a"},
+		{Name: "pod-b", UID: "uid-pod-b", ResourceVersion: "rv-pod-b"},
+		{Name: "pod-c", UID: "uid-pod-c", ResourceVersion: "rv-pod-c", Ready: true},
+	}
+	if !slices.Equal(got.Cohort, want) {
+		t.Fatalf("cohort = %+v, want %+v", got.Cohort, want)
+	}
+	if len(got.Pods) != 1 || got.Pods[0].Name != "pod-c" || got.Pods[0].Container.ContainerID != "containerd://pod-c" {
+		t.Fatalf("Ready pods = %+v", got.Pods)
+	}
+}
+
+func TestRoutedDeploymentRejectsChangedReadyMembership(t *testing.T) {
+	firstReady := routedPod("pod-a")
+	firstNotReady := routedNotReadyPod("pod-b", PodRunning)
+	responses := routedDeploymentFixtureForPods(1, firstReady, firstNotReady)
+	responses[7].body = strings.NewReplacer(firstReady, routedNotReadyPod("pod-a", PodRunning),
+		firstNotReady, routedPod("pod-b")).Replace(responses[7].body)
+	reader, _ := routedDeploymentTestReader(t, responses)
+	got, err := reader.Observe(t.Context(), routedDeploymentTestQuery())
+	if !errors.Is(err, ErrUnavailable) || !reflect.DeepEqual(got, RoutedDeploymentObservation{}) {
+		t.Fatalf("observation = %+v, error = %v", got, err)
+	}
+}
+
+func TestRoutedDeploymentRejectsUnconfirmedPartialReadyCohort(t *testing.T) {
+	pending := routedNotReadyPod("pod-b", PodPending)
+	for _, tc := range []struct {
+		name     string
+		index    int
+		from, to string
+	}{
+		{name: "no positive Deployment readiness", index: 2, from: `"readyReplicas":1`, to: `"readyReplicas":0`},
+		{name: "Deployment readiness exceeds desired", index: 2, from: `"readyReplicas":1`, to: `"readyReplicas":4`},
+		{name: "ReplicaSet count differs from Deployment", index: 4, from: `"readyReplicas":1`, to: `"readyReplicas":2`},
+		{name: "missing Pending pod", index: 5, from: pending, to: ""},
+		{name: "extra current pod", index: 5, from: pending, to: pending + "," + routedNotReadyPod("pod-d", PodPending)},
+		{name: "missing readiness", index: 5, from: `"type":"Ready"`, to: `"type":"Initialized"`},
+		{name: "unknown readiness", index: 5, from: `"status":"False"`, to: `"status":"Unknown"`},
+		{name: "unknown phase", index: 5, from: `"phase":"Pending"`, to: `"phase":"Unknown"`},
+		{name: "former ReplicaSet owns NotReady pod", index: 5, from: "current-uid", to: "former-uid"},
+		{name: "wrong launch marker on NotReady pod", index: 5, from: "plan-a", to: "plan-old"},
+		{name: "wrong ServiceAccount on NotReady pod", index: 5, from: "app-a", to: "app-other"},
+		{name: "host network on NotReady pod", index: 5, from: `"spec":{`, to: `"spec":{"hostNetwork":true,`},
+		{name: "no Ready pods despite positive controller counts", index: 7, from: routedPod("pod-a"), to: routedNotReadyPod("pod-a", PodRunning)},
+		{name: "NotReady pod changed version between lists", index: 7, from: "rv-pod-b", to: "rv-pod-new"},
+		{name: "NotReady pod changed UID between lists", index: 7, from: "uid-pod-b", to: "uid-pod-new"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			responses := routedDeploymentFixtureForPods(1, routedPod("pod-a"), routedNotReadyPod("pod-c", PodRunning), pending)
+			body := responses[tc.index].body
+			responses[tc.index].body = strings.Replace(body, tc.from, tc.to, 1)
+			if body == responses[tc.index].body {
+				t.Fatal("fixture did not change")
+			}
+			reader, _ := routedDeploymentTestReader(t, responses)
+			query := routedDeploymentTestQuery()
+			query.Replicas = 3
+			got, err := reader.Observe(t.Context(), query)
+			if !errors.Is(err, ErrUnavailable) || !reflect.DeepEqual(got, RoutedDeploymentObservation{}) {
+				t.Fatalf("observation = %+v, error = %v", got, err)
+			}
+		})
+	}
+}
+
 func TestRoutedDeploymentRejectsUnconfirmedCurrentPopulation(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -58,7 +136,7 @@ func TestRoutedDeploymentRejectsUnconfirmedCurrentPopulation(t *testing.T) {
 		{name: "ambiguous current template even at zero replicas", index: 3, from: `"plan-old"`, to: `"plan-a"`},
 		{name: "ReplicaSet list changed pages", index: 4, from: "rs-list-a", to: "rs-list-unrelated"},
 		{name: "Pod with wrong ReplicaSet UID", index: 5, from: "current-uid", to: "former-uid"},
-		{name: "non Ready Pod", index: 5, from: `"status":"True"`, to: `"status":"False"`},
+		{name: "Ready Pod count differs from controller status", index: 5, from: `"status":"True"`, to: `"status":"False"`},
 		{name: "current Pod terminating", index: 5, from: `"annotations":`, to: `"deletionTimestamp":"2026-12-05T00:00:00Z","annotations":`},
 		{name: "former Pod still running", index: 6, from: `"phase":"Succeeded"`, to: `"phase":"Running"`},
 		{name: "Pod has wrong template hash", index: 5, from: "current-hash", to: "other-hash"},
@@ -92,28 +170,32 @@ type routedDeploymentResponse struct {
 }
 
 func routedDeploymentFixture() []routedDeploymentResponse {
+	return routedDeploymentFixtureForPods(2, routedPod("pod-a"), routedPod("pod-b"))
+}
+
+func routedDeploymentFixtureForPods(ready int, pods ...string) []routedDeploymentResponse {
 	deployment := fmt.Sprintf(`{"kind":"Deployment","apiVersion":"apps/v1","metadata":{"name":"workload-a",
 		"namespace":"account-a","uid":"deployment-a","resourceVersion":"deployment-version","generation":4,
 		"labels":{"iori.example/component":"worker"},"annotations":{"%s":%q}},
-		"spec":{"replicas":2,"selector":{"matchLabels":{"iori.example/component":"worker"}},"template":%s},
-		"status":{"observedGeneration":4,"replicas":2,"updatedReplicas":2,"readyReplicas":2,"availableReplicas":2}}`,
-		WorkloadCommandAnnotation, routedCommand, routedTemplate("", "plan-a"))
-	current := routedReplicaSetFixture("current", "plan-a", 2)
-	former := routedReplicaSetFixture("former", "plan-old", 0)
-	a := routedPod("pod-a")
-	b := routedPod("pod-b")
+		"spec":{"replicas":%d,"selector":{"matchLabels":{"iori.example/component":"worker"}},"template":%s},
+		"status":{"observedGeneration":4,"replicas":%d,"updatedReplicas":%d,"readyReplicas":%d,"availableReplicas":%d}}`,
+		WorkloadCommandAnnotation, routedCommand, len(pods), routedTemplate("", "plan-a"), len(pods), len(pods), ready, ready)
+	current := routedReplicaSetFixture("current", "plan-a", len(pods), ready)
+	former := routedReplicaSetFixture("former", "plan-old", 0, 0)
 	terminal := `{"metadata":{"name":"pod-old","namespace":"account-a","uid":"old-pod-uid","resourceVersion":"old-pod-version",
 		"labels":{"iori.example/component":"worker","pod-template-hash":"former-hash"}},
 		"spec":{},"status":{"phase":"Succeeded"}}`
+	remainder := append(slices.Clone(pods[:len(pods)-1]), terminal)
+	full := append([]string{terminal}, pods...)
 	return []routedDeploymentResponse{
 		{path: provenanceNamespacePath, body: provenanceNamespace},
 		{path: provenanceAccountPath, body: provenanceAccount},
 		{path: provenanceDeploymentPath, body: deployment},
 		{path: routedReplicaSetsPath, body: retirementReplicaSetListBody("rs-list-a", "rs+next", former)},
 		{path: routedReplicaSetsPath, body: retirementReplicaSetListBody("rs-list-a", "", current), next: "rs+next"},
-		{path: routedPodsPath, body: listBody("pods-list-a", "pods/next", b)},
-		{path: routedPodsPath, body: listBody("pods-list-a", "", a, terminal), next: "pods/next"},
-		{path: routedPodsPath, body: listBody("pods-list-b", "", terminal, a, b)},
+		{path: routedPodsPath, body: listBody("pods-list-a", "pods/next", pods[len(pods)-1])},
+		{path: routedPodsPath, body: listBody("pods-list-a", "", remainder...), next: "pods/next"},
+		{path: routedPodsPath, body: listBody("pods-list-b", "", full...)},
 		{path: routedReplicaSetsPath, body: retirementReplicaSetListBody("rs-list-b", "", current, former)},
 		{path: provenanceDeploymentPath, body: deployment},
 		{path: provenanceAccountPath, body: provenanceAccount},
@@ -130,25 +212,33 @@ func routedTemplate(hash, annotation string) string {
 		"spec":{"serviceAccountName":"app-a","containers":[%s]}}`, labels, routedAnnotation, annotation, routedMain)
 }
 
-func routedReplicaSetFixture(name, annotation string, replicas int) string {
+func routedReplicaSetFixture(name, annotation string, replicas, ready int) string {
 	hash := name + "-hash"
 	return fmt.Sprintf(`{"metadata":{"name":%q,"namespace":"account-a","uid":%q,"resourceVersion":%q,"generation":2,
 		"labels":{"iori.example/component":"worker","pod-template-hash":%q},
 		"ownerReferences":[{"apiVersion":"apps/v1","kind":"Deployment","name":"workload-a","uid":"deployment-a","controller":true}]},
 		"spec":{"replicas":%d,"selector":{"matchLabels":{"iori.example/component":"worker","pod-template-hash":%q}},"template":%s},
 		"status":{"observedGeneration":2,"replicas":%d,"readyReplicas":%d,"fullyLabeledReplicas":%d}}`,
-		name, name+"-uid", name+"-version", hash, replicas, hash, routedTemplate(hash, annotation), replicas, replicas, replicas)
+		name, name+"-uid", name+"-version", hash, replicas, hash, routedTemplate(hash, annotation), replicas, ready, replicas)
 }
 
 func routedPod(name string) string {
+	status := fmt.Sprintf(`{"phase":"Running","conditions":[{"type":"Ready","status":"True"}],
+		"containerStatuses":[{"name":"app","image":"example.com/app:stable","containerID":%q,"ready":true,"restartCount":0,
+			"state":{"running":{"startedAt":"2026-12-05T00:00:00Z"}}}]}`, "containerd://"+name)
+	return routedPodWithStatus(name, status)
+}
+
+func routedNotReadyPod(name string, phase PodPhase) string {
+	return routedPodWithStatus(name, fmt.Sprintf(`{"phase":%q,"conditions":[{"type":"Ready","status":"False"}]}`, phase))
+}
+
+func routedPodWithStatus(name, status string) string {
 	return fmt.Sprintf(`{"metadata":{"name":%q,"namespace":"account-a","uid":%q,"resourceVersion":%q,
 		"labels":{"iori.example/component":"worker","pod-template-hash":"current-hash"},"annotations":{"%s":"plan-a","injected":"true"},
 		"ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"current","uid":"current-uid","controller":true}]},
 		"spec":{"nodeName":"node-a","serviceAccountName":"app-a","containers":[%s]},
-		"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}],
-		"containerStatuses":[{"name":"app","image":"example.com/app:stable","containerID":%q,"ready":true,"restartCount":0,
-			"state":{"running":{"startedAt":"2026-12-05T00:00:00Z"}}}]}}`,
-		name, "uid-"+name, "rv-"+name, routedAnnotation, routedMain, "containerd://"+name)
+		"status":%s}`, name, "uid-"+name, "rv-"+name, routedAnnotation, routedMain, status)
 }
 
 func routedDeploymentTestQuery() RoutedDeploymentQuery {

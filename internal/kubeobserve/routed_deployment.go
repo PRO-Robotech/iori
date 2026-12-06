@@ -38,7 +38,9 @@ type RoutedDeploymentQuery struct {
 }
 
 // RoutedDeploymentObservation contains persisted Kubernetes facts. ClusterID
-// identifies the configured TLS API origin. Pods are sorted by name.
+// identifies the configured TLS API origin. Cohort contains all live Pods of
+// the declared Deployment. Pods contains the positively Ready subset with
+// runtime coordinates. Both lists are sorted by name.
 type RoutedDeploymentObservation struct {
 	ClusterID                 string
 	NamespaceUID              UID
@@ -46,7 +48,16 @@ type RoutedDeploymentObservation struct {
 	DeploymentResourceVersion ResourceVersion
 	ReplicaSetUID             UID
 	ReplicaSetResourceVersion ResourceVersion
+	Cohort                    []RoutedDeploymentPodVersion
 	Pods                      []RoutedDeploymentPod
+}
+
+// RoutedDeploymentPodVersion identifies a live Pod and its observed readiness.
+type RoutedDeploymentPodVersion struct {
+	Name            string
+	UID             UID
+	ResourceVersion ResourceVersion
+	Ready           bool
 }
 
 type RoutedDeploymentPod struct {
@@ -110,15 +121,15 @@ func (r *RoutedDeploymentReader) Observe(ctx context.Context, query RoutedDeploy
 	if err != nil {
 		return RoutedDeploymentObservation{}, err
 	}
-	pods, err := r.readRoutedPods(ctx, credential, query, deployment.main, replicaSets.current)
+	pods, err := r.readRoutedPods(ctx, credential, query, deployment, replicaSets.current)
 	if err != nil {
 		return RoutedDeploymentObservation{}, err
 	}
-	recheckedPods, err := r.readRoutedPods(ctx, credential, query, deployment.main, replicaSets.current)
+	recheckedPods, err := r.readRoutedPods(ctx, credential, query, deployment, replicaSets.current)
 	if err != nil {
 		return RoutedDeploymentObservation{}, err
 	}
-	if !slices.EqualFunc(pods, recheckedPods, sameRoutedPodVersion) {
+	if !slices.Equal(pods.cohort, recheckedPods.cohort) {
 		return RoutedDeploymentObservation{}, ErrPodProvenanceMismatch
 	}
 	recheckedSets, err := r.readRoutedReplicaSets(ctx, credential, query, deployment)
@@ -132,7 +143,7 @@ func (r *RoutedDeploymentReader) Observe(ctx context.Context, query RoutedDeploy
 	if err != nil {
 		return RoutedDeploymentObservation{}, err
 	}
-	if recheckedDeployment.version != deployment.version {
+	if recheckedDeployment.version != deployment.version || recheckedDeployment.ready != deployment.ready {
 		return RoutedDeploymentObservation{}, ErrPodProvenanceMismatch
 	}
 	if err := scope.verifyServiceAccount(ctx, credential, pin.ServiceAccountName, pin.ServiceAccountUID); err != nil {
@@ -147,7 +158,7 @@ func (r *RoutedDeploymentReader) Observe(ctx context.Context, query RoutedDeploy
 	return RoutedDeploymentObservation{
 		ClusterID: r.clusterID, NamespaceUID: scope.namespaceUID, DeploymentUID: pin.UID,
 		DeploymentResourceVersion: deployment.version, ReplicaSetUID: replicaSets.current.owner.UID,
-		ReplicaSetResourceVersion: replicaSets.versions[replicaSets.current.owner.UID], Pods: pods,
+		ReplicaSetResourceVersion: replicaSets.versions[replicaSets.current.owner.UID], Cohort: pods.cohort, Pods: pods.ready,
 	}, nil
 }
 
@@ -169,6 +180,7 @@ type routedDeployment struct {
 	version  ResourceVersion
 	template []byte
 	main     routedContainer
+	ready    int32
 }
 
 func (r *RoutedDeploymentReader) readDeployment(ctx context.Context, credential string, query RoutedDeploymentQuery) (routedDeployment, error) {
@@ -207,7 +219,7 @@ func (r *RoutedDeploymentReader) readDeployment(ctx context.Context, credential 
 	if err != nil {
 		return routedDeployment{}, err
 	}
-	if counts.observed != generation || counts.total != *desired || counts.ready != *desired ||
+	if counts.observed != generation || counts.total != *desired || counts.ready <= 0 || counts.ready > *desired ||
 		counts.updated != *desired || counts.terminating != 0 {
 		return routedDeployment{}, ErrPodProvenanceMismatch
 	}
@@ -220,7 +232,7 @@ func (r *RoutedDeploymentReader) readDeployment(ctx context.Context, credential 
 		!matchesLabels(shape.annotations, query.Annotations) {
 		return routedDeployment{}, ErrPodProvenanceMismatch
 	}
-	return routedDeployment{version: version, template: shape.canonical, main: main}, nil
+	return routedDeployment{version: version, template: shape.canonical, main: main, ready: counts.ready}, nil
 }
 
 func routedSelectorMatches(raw json.RawMessage, labels map[string]string) bool {
@@ -247,11 +259,20 @@ func decodeRoutedReplicaStatus(raw json.RawMessage) (routedReplicaStatus, error)
 	return status, nil
 }
 
+type routedPodPopulation struct {
+	cohort []RoutedDeploymentPodVersion
+	ready  []RoutedDeploymentPod
+}
+
 func (r *RoutedDeploymentReader) readRoutedPods(ctx context.Context, credential string, query RoutedDeploymentQuery,
-	main routedContainer, current routedReplicaSet,
-) ([]RoutedDeploymentPod, error) {
+	deployment routedDeployment, current routedReplicaSet,
+) (routedPodPopulation, error) {
 	scope := r.provenance
-	pods := make([]RoutedDeploymentPod, 0, query.Replicas)
+	main := deployment.main
+	population := routedPodPopulation{
+		cohort: make([]RoutedDeploymentPodVersion, 0, query.Replicas),
+		ready:  make([]RoutedDeploymentPod, 0, deployment.ready),
+	}
 	err := r.listRoutedObjects(ctx, credential, scope.coreNamespacePath()+"/pods", "v1", "PodList",
 		func(raw json.RawMessage) (string, UID, error) {
 			var pod podJSON
@@ -261,7 +282,8 @@ func (r *RoutedDeploymentReader) readRoutedPods(ctx context.Context, credential 
 			if pod.Phase == PodSucceeded || pod.Phase == PodFailed {
 				return pod.Name, pod.UID, nil
 			}
-			if len(pods) == int(query.Replicas) || pod.Phase != PodRunning || pod.Ready != ReadyTrue ||
+			if len(population.cohort) == int(query.Replicas) || (pod.Phase != PodRunning && pod.Phase != PodPending) ||
+				(pod.Ready != ReadyTrue && pod.Ready != ReadyFalse) ||
 				pod.DeletionTimestamp != nil || pod.HostNetwork || !dnsSubdomain(pod.NodeName) ||
 				pod.labels[podTemplateHashLabel] != current.hash || !slices.Contains(pod.OwnerReferences, current.owner) {
 				return "", "", ErrPodProvenanceMismatch
@@ -275,8 +297,14 @@ func (r *RoutedDeploymentReader) readRoutedPods(ctx context.Context, credential 
 				!matchesLabels(shape.annotations, query.Annotations) {
 				return "", "", ErrPodProvenanceMismatch
 			}
+			population.cohort = append(population.cohort, RoutedDeploymentPodVersion{
+				Name: pod.Name, UID: pod.UID, ResourceVersion: pod.ResourceVersion, Ready: pod.Ready == ReadyTrue,
+			})
+			if pod.Ready == ReadyFalse {
+				return pod.Name, pod.UID, nil
+			}
 			index := slices.IndexFunc(pod.ContainerStatuses, func(status ContainerStatus) bool { return status.Name == main.Name })
-			if index == -1 {
+			if pod.Phase != PodRunning || index == -1 {
 				return "", "", ErrPodProvenanceMismatch
 			}
 			container := pod.ContainerStatuses[index]
@@ -284,19 +312,16 @@ func (r *RoutedDeploymentReader) readRoutedPods(ctx context.Context, credential 
 				container.RunningSince.IsZero() || !visibleASCII(container.ContainerID, 512) {
 				return "", "", ErrPodProvenanceMismatch
 			}
-			pods = append(pods, RoutedDeploymentPod{Pod: pod.Pod, Container: container})
+			population.ready = append(population.ready, RoutedDeploymentPod{Pod: pod.Pod, Container: container})
 			return pod.Name, pod.UID, nil
 		})
 	if err != nil {
-		return nil, err
+		return routedPodPopulation{}, err
 	}
-	if len(pods) != int(query.Replicas) {
-		return nil, ErrPodProvenanceMismatch
+	if len(population.cohort) != int(query.Replicas) || len(population.ready) != int(deployment.ready) {
+		return routedPodPopulation{}, ErrPodProvenanceMismatch
 	}
-	slices.SortFunc(pods, func(a, b RoutedDeploymentPod) int { return cmp.Compare(a.Name, b.Name) })
-	return pods, nil
-}
-
-func sameRoutedPodVersion(a, b RoutedDeploymentPod) bool {
-	return a.Name == b.Name && a.UID == b.UID && a.ResourceVersion == b.ResourceVersion
+	slices.SortFunc(population.cohort, func(a, b RoutedDeploymentPodVersion) int { return cmp.Compare(a.Name, b.Name) })
+	slices.SortFunc(population.ready, func(a, b RoutedDeploymentPod) int { return cmp.Compare(a.Name, b.Name) })
+	return population, nil
 }

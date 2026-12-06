@@ -35,6 +35,23 @@ func TestObserveRolloutStatusUsesFirstCommonMillisecondAndFreshCapture(t *testin
 	}
 }
 
+func TestObserveRolloutStatusUsesExactPartialReadySetAndRetainsDrainingDestinations(t *testing.T) {
+	fixture, input := newCoordinatedSampleFixture(t)
+	fixture.evidence.Route.Destinations[1].Accepting = false
+	fixture.workload.Selection.InstanceIDs = []string{"pod-b"}
+
+	got, err := ObserveRolloutStatus(t.Context(), fixture, fixture, input)
+	if err != nil || !got.ObservedAt.Equal(fixture.point) || !slices.Equal(got.Workload.Selection.InstanceIDs, []string{"pod-b"}) ||
+		got.Route.SnapshotID != "active" || got.Route.Route == nil || !slices.Equal(fixture.calls, []string{"begin", "capture", "finish"}) {
+		t.Fatalf("partial coordinated observation = %+v, %v, sequence %v", got, err, fixture.calls)
+	}
+	destinations := got.Route.Route.Destinations
+	if len(destinations) != 3 || destinations[2].Backend.PodUID != "old-pod" || destinations[2].Accepting ||
+		destinations[2].InFlight != 1 || destinations[2].Instance == nil || destinations[2].Instance.Revision != input.Sampling.Fence.Revision-1 {
+		t.Fatalf("in-flight historical destination missing from the active snapshot: %+v", destinations)
+	}
+}
+
 func TestObserveRolloutStatusUsesSamplerBoundaryWithinTheRouteInterval(t *testing.T) {
 	fixture, input := newCoordinatedSampleFixture(t)
 	fixture.evidence.ValidFrom = fixture.window.NotBefore.Add(-3 * time.Millisecond)
@@ -69,11 +86,19 @@ func TestObserveRolloutStatusRejectsUnboundOrDisjointRouteEvidence(t *testing.T)
 			f.evidence.ValidThrough = f.evidence.MeasuredAt
 		}},
 		{"failed HTTPS probe", func(f *coordinatedSampleFixture) { f.evidence.Route.Probe.HTTPStatus = http.StatusBadGateway }},
+		{"unverified TLS probe", func(f *coordinatedSampleFixture) { f.evidence.Route.Probe.TLSVerified = false }},
 		{"wrong probe snapshot", func(f *coordinatedSampleFixture) { f.evidence.Route.Probe.SnapshotID = "other" }},
 		{"probe hit an old backend", func(f *coordinatedSampleFixture) {
 			f.evidence.Route.Probe.Backend = f.evidence.Route.Destinations[2].Backend
 		}},
-		{"unexpected number of accepting backends", func(f *coordinatedSampleFixture) { f.evidence.Route.Destinations = f.evidence.Route.Destinations[:1] }},
+		{"no accepting backend", func(f *coordinatedSampleFixture) {
+			f.evidence.Route.Destinations[0].Accepting = false
+			f.evidence.Route.Destinations[1].Accepting = false
+		}},
+		{"more accepting backends than declared", func(f *coordinatedSampleFixture) {
+			f.evidence.Route.Destinations[2].Accepting = true
+			f.evidence.Route.Destinations[2].Instance.Revision = f.input.Sampling.Fence.Revision
+		}},
 		{"duplicate backend", func(f *coordinatedSampleFixture) { f.evidence.Route.Destinations[1] = f.evidence.Route.Destinations[0] }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -88,19 +113,31 @@ func TestObserveRolloutStatusRejectsUnboundOrDisjointRouteEvidence(t *testing.T)
 }
 
 func TestObserveRolloutStatusRejectsAnInexactWorkloadObservation(t *testing.T) {
-	for _, edit := range []func(*rolloutsampler.Observation){
-		func(o *rolloutsampler.Observation) {
-			o.Selection.ObservedAt = o.Selection.ObservedAt.Add(-time.Millisecond)
-		},
-		func(o *rolloutsampler.Observation) { o.Selection.InstanceIDs = []string{"pod-b", "old-pod"} },
-		func(o *rolloutsampler.Observation) { o.Selection.InstanceIDs = []string{"pod-b", "pod-b"} },
+	for _, test := range []struct {
+		name string
+		edit func(*coordinatedSampleFixture)
+	}{
+		{"wrong point", func(f *coordinatedSampleFixture) {
+			f.workload.Selection.ObservedAt = f.point.Add(-time.Millisecond)
+		}},
+		{"historical workload ID", func(f *coordinatedSampleFixture) { f.workload.Selection.InstanceIDs = []string{"pod-b", "old-pod"} }},
+		{"duplicate workload ID", func(f *coordinatedSampleFixture) { f.workload.Selection.InstanceIDs = []string{"pod-b", "pod-b"} }},
+		{"missing ready ID", func(f *coordinatedSampleFixture) { f.workload.Selection.InstanceIDs = []string{"pod-b"} }},
+		{"no ready IDs", func(f *coordinatedSampleFixture) { f.workload.Selection.InstanceIDs = nil }},
+		{"extra ready ID", func(f *coordinatedSampleFixture) { f.evidence.Route.Destinations[1].Accepting = false }},
+		{"wrong partial ready ID", func(f *coordinatedSampleFixture) {
+			f.evidence.Route.Destinations[1].Accepting = false
+			f.workload.Selection.InstanceIDs = []string{"pod-a"}
+		}},
 	} {
-		fixture, input := newCoordinatedSampleFixture(t)
-		edit(&fixture.workload)
-		got, err := ObserveRolloutStatus(t.Context(), fixture, fixture, input)
-		if !errors.Is(err, routeledger.ErrUnavailable) || !got.ObservedAt.IsZero() || !slices.Equal(fixture.calls, []string{"begin", "capture", "finish"}) {
-			t.Fatalf("inexact workload observation accepted: %+v, %v, %v", got, err, fixture.calls)
-		}
+		t.Run(test.name, func(t *testing.T) {
+			fixture, input := newCoordinatedSampleFixture(t)
+			test.edit(fixture)
+			got, err := ObserveRolloutStatus(t.Context(), fixture, fixture, input)
+			if !errors.Is(err, routeledger.ErrUnavailable) || !got.ObservedAt.IsZero() || !slices.Equal(fixture.calls, []string{"begin", "capture", "finish"}) {
+				t.Fatalf("inexact workload observation accepted: %+v, %v, %v", got, err, fixture.calls)
+			}
+		})
 	}
 }
 

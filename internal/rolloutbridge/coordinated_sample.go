@@ -42,9 +42,10 @@ type CoordinatedObservation struct {
 	Route      statusevidence.ReadEvidence
 }
 
-// ObserveRolloutStatus collects workload and HTTPS evidence at one point. It
-// starts a new, bounded capture per bracket. The complete route snapshot is
-// retained so the caller can report earlier requests that are still draining.
+// ObserveRolloutStatus collects workload and HTTPS evidence at one point.
+// Each bracket starts a new, bounded route capture. The Ready and accepting
+// instance sets must match within the declared replica count. The complete
+// route snapshot retains destinations with earlier requests still draining.
 func ObserveRolloutStatus(ctx context.Context, sampler StatusSampler, capture ActiveRouteCapturer,
 	request CoordinatedSampleRequest) (CoordinatedObservation, error) {
 	fence := request.Sampling.Fence
@@ -80,7 +81,7 @@ func ObserveRolloutStatus(ctx context.Context, sampler StatusSampler, capture Ac
 		return CoordinatedObservation{}, err
 	}
 	at, accepting, ok := coordinatedPoint(query, window, route)
-	if !ok || len(accepting) != int(request.Sampling.Replicas) || !waitForObservationPoint(ctx, at) {
+	if !ok || len(accepting) > int(request.Sampling.Replicas) || !waitForObservationPoint(ctx, at) {
 		return CoordinatedObservation{}, routeledger.ErrUnavailable
 	}
 	workload, err := sampler.FinishSample(ctx, request.Scope, request.WorkloadTargetID, request.Sampling, window, at)

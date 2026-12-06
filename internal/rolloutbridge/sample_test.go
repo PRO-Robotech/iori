@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -22,7 +23,7 @@ func TestSamplerTransportPinsControllerFenceAndPhysicalTarget(t *testing.T) {
 	scope, edit := testEdit()
 	material := testCredentials(t)
 	targets := []store.FenceTarget{{Kind: "workloads", TargetID: edit.Slot.TargetID}}
-	request := rolloutsampler.Request{Fence: edit.Fence, Replicas: 1, ProtectedTargets: targets}
+	request := rolloutsampler.Request{Fence: edit.Fence, Replicas: 2, ProtectedTargets: targets}
 	var calls atomic.Int32
 	handler, err := NewSampleHandler(HandlerConfig{Scope: scope, TargetID: edit.Slot.TargetID, PeerURI: controller},
 		testSampler(func(_ context.Context, got rolloutsampler.Request) (rolloutsampler.Observation, error) {
@@ -44,7 +45,8 @@ func TestSamplerTransportPinsControllerFenceAndPhysicalTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result, err := client.Sample(t.Context(), scope, edit.Slot.TargetID, request); err != nil || result.SnapshotID != "slot-snapshot" {
+	if result, err := client.Sample(t.Context(), scope, edit.Slot.TargetID, request); err != nil ||
+		result.SnapshotID != "slot-snapshot" || !slices.Equal(result.Selection.InstanceIDs, []string{"pod"}) {
 		t.Fatalf("sample = %+v, %v", result, err)
 	}
 	wrongScope := scope
@@ -82,7 +84,7 @@ func TestSamplerSelectionUsesTheExactRouteObservationTime(t *testing.T) {
 func TestSamplerTransportExchangesOnlyAnExactWindowAndPoint(t *testing.T) {
 	scope, edit := testEdit()
 	material := testCredentials(t)
-	request := rolloutsampler.Request{Fence: edit.Fence, Replicas: 1,
+	request := rolloutsampler.Request{Fence: edit.Fence, Replicas: 2,
 		ProtectedTargets: []store.FenceTarget{{Kind: "workloads", TargetID: edit.Slot.TargetID}}}
 	before := time.Now().UTC().Truncate(time.Millisecond).Add(-10 * time.Millisecond)
 	window := rolloutsampler.Window{ID: "window-1", NotBefore: before, ExpiresAt: before.Add(rolloutsampler.WindowLifetime)}
@@ -123,7 +125,8 @@ func TestSamplerTransportExchangesOnlyAnExactWindowAndPoint(t *testing.T) {
 		t.Fatalf("begin sample = %+v, %v", got, err)
 	}
 	if result, err := client.FinishSample(t.Context(), scope, edit.Slot.TargetID, request, got, at); err != nil ||
-		result.SnapshotID != "bound-snapshot" || !result.Selection.ObservedAt.Equal(at) {
+		result.SnapshotID != "bound-snapshot" || !result.Selection.ObservedAt.Equal(at) ||
+		!slices.Equal(result.Selection.InstanceIDs, []string{"pod"}) {
 		t.Fatalf("finish sample = %+v, %v", result, err)
 	}
 	input := wireSample(scope, edit.Slot.TargetID, request)
@@ -155,6 +158,44 @@ func TestSamplerTransportExchangesOnlyAnExactWindowAndPoint(t *testing.T) {
 	}
 	if _, err := wrongTime.FinishSample(t.Context(), scope, edit.Slot.TargetID, request, window, at); err == nil {
 		t.Fatal("accepted a different observation point from an authenticated peer")
+	}
+}
+
+func TestSampleResponseRequiresBoundedCanonicalReadyIDs(t *testing.T) {
+	scope, edit := testEdit()
+	at := time.Now().UTC().Truncate(time.Millisecond).Format(routeledger.ObservationTimeLayout)
+	input := wireSample(scope, edit.Slot.TargetID, rolloutsampler.Request{Fence: edit.Fence, Replicas: 2,
+		ProtectedTargets: []store.FenceTarget{{Kind: "workloads", TargetID: edit.Slot.TargetID}}})
+	for _, test := range []struct {
+		name   string
+		action string
+		ids    []string
+		valid  bool
+	}{
+		{"partial status", finishSample, []string{"pod-a"}, true},
+		{"full status", finishSample, []string{"pod-a", "pod-b"}, true},
+		{"zero ready", finishSample, nil, false},
+		{"excess ready", finishSample, []string{"pod-a", "pod-b", "pod-c"}, false},
+		{"duplicate ready", finishSample, []string{"pod-a", "pod-a"}, false},
+		{"unsorted ready", finishSample, []string{"pod-b", "pod-a"}, false},
+		{"invalid ready ID", finishSample, []string{""}, false},
+		{"partial immediate sample", "", []string{"pod-a"}, true},
+		{"full immediate sample", "", []string{"pod-a", "pod-b"}, true},
+		{"zero ready immediate sample", "", nil, false},
+		{"excess ready immediate sample", "", []string{"pod-a", "pod-b", "pod-c"}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := input
+			request.Action = test.action
+			if test.action == finishSample {
+				request.WindowID, request.ObservedAt = "window", at
+			}
+			reply := sampleResponse{Version: wireVersion, Scope: request.Scope, Fence: request.Fence, TargetID: request.TargetID,
+				WindowID: request.WindowID, ObservedAt: at, SnapshotID: "snapshot", InstanceIDs: test.ids}
+			if got := request.matches(reply); got != test.valid {
+				t.Fatalf("accepted IDs %v = %v, want %v", test.ids, got, test.valid)
+			}
+		})
 	}
 }
 

@@ -172,15 +172,17 @@ func (s *Sampler) beginObservation(ctx context.Context, request Request) (observ
 		},
 	}
 	first, err := s.deployment.Observe(ctx, kubeQuery)
+	ready := len(first.Pods)
 	if err != nil || first.ClusterID != cfg.Deployment.ClusterID || string(first.NamespaceUID) != cfg.Deployment.NamespaceUID ||
-		string(first.DeploymentUID) != cfg.Deployment.UID || len(first.Pods) != int(request.Replicas) || ctx.Err() != nil {
+		string(first.DeploymentUID) != cfg.Deployment.UID || len(first.Cohort) != int(request.Replicas) ||
+		ready == 0 || ready > len(first.Cohort) || ctx.Err() != nil {
 		return observationBracket{}, ErrUnavailable
 	}
 	slot := effectreadback.WorkloadSnapshotSlot{ClusterID: first.ClusterID, NamespaceUID: string(first.NamespaceUID),
-		DeploymentUID: string(first.DeploymentUID), Epoch: edit.Epoch, Plan: *plan, Pods: make([]effectreadback.SlotPodIdentity, len(first.Pods))}
+		DeploymentUID: string(first.DeploymentUID), Epoch: edit.Epoch, Plan: *plan, Pods: make([]effectreadback.SlotPodIdentity, ready)}
 	slot.Plan.Bindings = slices.Clone(plan.Bindings)
 	slot.Plan.Render = nil
-	ids := make([]string, len(first.Pods))
+	ids := make([]string, ready)
 	for i, pod := range first.Pods {
 		ids[i] = string(pod.UID)
 		slot.Pods[i] = effectreadback.SlotPodIdentity{UID: ids[i], ResourceVersion: string(pod.ResourceVersion), ContainerID: pod.Container.ContainerID}

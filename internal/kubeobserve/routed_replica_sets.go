@@ -48,7 +48,7 @@ func (r *RoutedDeploymentReader) readRoutedReplicaSets(ctx context.Context, cred
 			if _, seen := hashes[hash]; seen {
 				return "", "", ErrPodProvenanceMismatch
 			}
-			matches, err := r.matchesCurrentReplicaSet(raw, item.replicas, hash, query.Replicas, deployment.template)
+			matches, err := r.matchesCurrentReplicaSet(raw, item.replicas, hash, query.Replicas, deployment)
 			if err != nil {
 				return "", "", err
 			}
@@ -75,7 +75,7 @@ func (r *RoutedDeploymentReader) readRoutedReplicaSets(ctx context.Context, cred
 }
 
 func (r *RoutedDeploymentReader) matchesCurrentReplicaSet(raw json.RawMessage, desired int32, hash string,
-	expected int32, deploymentTemplate []byte,
+	expected int32, deployment routedDeployment,
 ) (bool, error) {
 	var metadata, spec, status, selector, template json.RawMessage
 	var generation int64
@@ -98,14 +98,14 @@ func (r *RoutedDeploymentReader) matchesCurrentReplicaSet(raw json.RawMessage, d
 	if err != nil {
 		return false, err
 	}
-	if !bytes.Equal(deploymentTemplate, shape.canonical) {
+	if !bytes.Equal(deployment.template, shape.canonical) {
 		if desired != 0 || counts.total != 0 || counts.ready != 0 || counts.terminating != 0 {
 			return false, ErrPodProvenanceMismatch
 		}
 		return false, nil
 	}
 	if deleting != nil || desired != expected || counts.observed != generation || counts.total != expected ||
-		counts.ready != expected || counts.terminating != 0 {
+		counts.ready != deployment.ready || counts.terminating != 0 {
 		return false, ErrPodProvenanceMismatch
 	}
 	return true, nil

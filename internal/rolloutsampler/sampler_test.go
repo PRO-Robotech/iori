@@ -25,9 +25,12 @@ func TestSamplerPublishesOnlyAStablePhysicalAndRuntimeJoin(t *testing.T) {
 	for _, test := range []struct {
 		name        string
 		mutate      func(*sampleFixture)
+		replicas    int32
 		wantPublish bool
 	}{
 		{name: "independent authority pending once", wantPublish: true},
+		{name: "one Ready instance in a stable cohort of three", replicas: 3, wantPublish: true},
+		{name: "a nonready Pod changed during observation", replicas: 3, mutate: func(f *sampleFixture) { f.unstableNonReadyPod = true }},
 		{name: "same UID restarted before publication", mutate: func(f *sampleFixture) { f.unstablePod = true }},
 		{name: "new applied epoch", mutate: func(f *sampleFixture) { f.unstableEpoch = true }},
 		{name: "runtime belongs to another container", mutate: func(f *sampleFixture) { f.wrongContainer = true }},
@@ -37,6 +40,9 @@ func TestSamplerPublishesOnlyAStablePhysicalAndRuntimeJoin(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			fixture, config, request := newSampleFixture(t)
+			if test.replicas != 0 {
+				fixture.replicas, request.Replicas = test.replicas, test.replicas
+			}
 			if test.mutate != nil {
 				test.mutate(fixture)
 			}
@@ -174,6 +180,8 @@ type sampleFixture struct {
 	config                                                                               Config
 	slotCalls, podCalls, runtimeCalls                                                    int
 	unstablePod, unstableEpoch, wrongContainer, oldSnapshot, assertedEpoch, wrongBinding bool
+	unstableNonReadyPod                                                                  bool
+	replicas                                                                             int32
 	published                                                                            *effectreadback.WorkloadSnapshot
 }
 
@@ -193,7 +201,7 @@ func newSampleFixture(t *testing.T) (*sampleFixture, Config, Request) {
 	fence := routeledger.Fence{Generation: 3, Revision: 4, TargetsDigest: digest, ControllerID: "controller"}
 	edit := routeledger.SlotEdit{Fence: fence, Epoch: 2, Change: routeledger.SlotChange{TargetID: "slot-b", CommandID: "write", ChangeDigest: samplingDigest, PreviousEpoch: 1},
 		Slot: routeledger.DeploymentSlot{TargetID: "slot-b", ClusterID: "cluster", NamespaceUID: "ns", DeploymentUID: "deploy-b"}}
-	return &sampleFixture{t: t, config: config, edit: edit}, config, Request{Fence: fence, ProtectedTargets: targets, Replicas: 1}
+	return &sampleFixture{t: t, config: config, edit: edit, replicas: 1}, config, Request{Fence: fence, ProtectedTargets: targets, Replicas: 1}
 }
 
 func (f *sampleFixture) ReadAppliedSlot(_ context.Context, scope routeledger.Scope, fence routeledger.Fence, target string) (routeledger.SlotEdit, error) {
@@ -219,7 +227,7 @@ func (f *sampleFixture) ReadWorkloadPlan(_ context.Context, query effectreadback
 func (f *sampleFixture) Observe(_ context.Context, query kubeobserve.RoutedDeploymentQuery) (kubeobserve.RoutedDeploymentObservation, error) {
 	f.podCalls++
 	if !strings.HasPrefix(query.CommandMarker, "cmd-") || query.Annotations[deploymentrender.ProfileAnnotation] != "profile" ||
-		query.Annotations[deploymentrender.RevisionAnnotation] != "4" || query.Replicas != 1 {
+		query.Annotations[deploymentrender.RevisionAnnotation] != "4" || query.Replicas != f.replicas {
 		f.t.Fatalf("wrong observation constraints: %+v", query)
 	}
 	pod := kubeobserve.RoutedDeploymentPod{Pod: kubeobserve.Pod{Name: "pod", UID: "pod-a", ResourceVersion: "rv-1"},
@@ -228,9 +236,21 @@ func (f *sampleFixture) Observe(_ context.Context, query kubeobserve.RoutedDeplo
 		pod.ResourceVersion = "rv-2"
 		pod.Container.ContainerID = "containerd://new-instance"
 	}
+	cohort := []kubeobserve.RoutedDeploymentPodVersion{
+		{Name: pod.Name, UID: pod.UID, ResourceVersion: pod.ResourceVersion, Ready: true},
+	}
+	if f.replicas == 3 {
+		cohort = append(cohort,
+			kubeobserve.RoutedDeploymentPodVersion{Name: "pod-b", UID: "pod-b", ResourceVersion: "rv-1"},
+			kubeobserve.RoutedDeploymentPodVersion{Name: "pod-c", UID: "pod-c", ResourceVersion: "rv-1"},
+		)
+		if f.unstableNonReadyPod && f.podCalls == 2 {
+			cohort[1].ResourceVersion = "rv-2"
+		}
+	}
 	return kubeobserve.RoutedDeploymentObservation{ClusterID: "cluster", NamespaceUID: "ns", DeploymentUID: "deploy-b",
 		DeploymentResourceVersion: "deploy-rv", ReplicaSetUID: "rs", ReplicaSetResourceVersion: "rs-rv",
-		Pods: []kubeobserve.RoutedDeploymentPod{pod}}, nil
+		Cohort: cohort, Pods: []kubeobserve.RoutedDeploymentPod{pod}}, nil
 }
 
 func (f *sampleFixture) ReadWorkloadSnapshot(_ context.Context, query effectreadback.WorkloadSnapshotQuery) (*effectreadback.WorkloadSnapshot, error) {
