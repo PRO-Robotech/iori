@@ -59,9 +59,32 @@ func TestJobAdmissionListenerPinsKubernetesAPIServer(t *testing.T) {
 		}
 	}
 	t.Run("pinned peer exact path", func(t *testing.T) { request(t, apiserver, jobAdmissionPath, http.StatusNoContent) })
-	t.Run("different verified peer", func(t *testing.T) { request(t, controller, jobAdmissionPath, 0) })
+	t.Run("different verified peer", func(t *testing.T) { request(t, controller, jobAdmissionPath+"?timeout=5s", 0) })
 	t.Run("escaped path", func(t *testing.T) { request(t, apiserver, "/v1/%61dmission", http.StatusNotFound) })
-	t.Run("query", func(t *testing.T) { request(t, apiserver, jobAdmissionPath+"?", http.StatusNotFound) })
+	for _, query := range []string{"timeout=1s", "timeout=5s", "timeout=30s"} {
+		t.Run(query, func(t *testing.T) {
+			request(t, apiserver, jobAdmissionPath+"?"+query, http.StatusNoContent)
+		})
+	}
+	for _, test := range []struct {
+		name  string
+		query string
+	}{
+		{"bare question mark", ""},
+		{"missing timeout value", "timeout="},
+		{"zero timeout", "timeout=0s"},
+		{"timeout above admission limit", "timeout=31s"},
+		{"fractional timeout", "timeout=2.5s"},
+		{"noncanonical timeout", "timeout=5000ms"},
+		{"malformed encoding", "timeout=%ZZ"},
+		{"duplicate timeout", "timeout=5s&timeout=5s"},
+		{"foreign parameter", "extra=5s"},
+		{"timeout with foreign parameter", "timeout=5s&extra=5s"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request(t, apiserver, jobAdmissionPath+"?"+test.query, http.StatusNotFound)
+		})
+	}
 	t.Run("wall clock validity verified again", func(t *testing.T) {
 		trust, err := apiserver.Load()
 		if err != nil {
@@ -78,8 +101,8 @@ func TestJobAdmissionListenerPinsKubernetesAPIServer(t *testing.T) {
 			t.Fatalf("status %d from stale mTLS connection", response.Code)
 		}
 	})
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("admission handler called %d times, want 1", got)
+	if got := calls.Load(); got != 4 {
+		t.Fatalf("admission handler called %d times, want 4", got)
 	}
 }
 
