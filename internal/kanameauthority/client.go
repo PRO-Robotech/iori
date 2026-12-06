@@ -68,11 +68,11 @@ var (
 
 // Open validates the installed owner descriptor and both mTLS profiles. As
 // with other gRPC authorities, connections are established on the first call.
-func Open(descriptor []byte, registration, exchange Peer) (*Clients, error) {
+func Open(descriptor []byte, registration, exchange Peer, issuerMethod string) (*Clients, error) {
 	if os.Getenv("GRPC_BINARY_LOG_FILTER") != "" || grpc.EnableTracing {
 		return nil, errLogging
 	}
-	contract, err := loadOwnerContract(descriptor)
+	contract, err := loadOwnerContract(descriptor, issuerMethod)
 	if err != nil {
 		return nil, err
 	}
@@ -191,7 +191,7 @@ func invokeOwner(ctx context.Context, connection *grpc.ClientConn, method protor
 	ctx, cancel := context.WithTimeout(metadata.NewOutgoingContext(ctx, nil), callTimeout)
 	defer cancel()
 	reply := dynamicpb.NewMessage(method.Output())
-	path := "/" + internalService + "/" + string(method.Name())
+	path := "/" + string(method.Parent().FullName()) + "/" + string(method.Name())
 	err := connection.Invoke(ctx, path, request, reply)
 	if ctx.Err() != nil {
 		return nil, codes.Unavailable

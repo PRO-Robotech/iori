@@ -4,15 +4,27 @@
 package kanameauthority
 
 import (
+	"context"
+	"net"
 	"testing"
+	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/PRO-Robotech/iori/internal/access"
 )
 
-const fixturePackage = "kaname.cloud.iam.v1"
+const (
+	fixturePackage      = "kaname.cloud.iam.v1"
+	fixtureIssuerMethod = fixturePackage + ".InternalIAMService.ExchangeVaultGrant"
+)
 
 func TestOpenValidatesOwnerDescriptor(t *testing.T) {
 	peers := newTestPeers(t, "")
@@ -54,7 +66,7 @@ func TestOpenValidatesOwnerDescriptor(t *testing.T) {
 			if tc.change != nil {
 				tc.change(set)
 			}
-			client, err := Open(marshalTestDescriptor(t, set), peers.registration, peers.exchange)
+			client, err := Open(marshalTestDescriptor(t, set), peers.registration, peers.exchange, fixtureIssuerMethod)
 			if tc.change == nil {
 				if err != nil {
 					t.Fatal(err)
@@ -70,9 +82,68 @@ func TestOpenValidatesOwnerDescriptor(t *testing.T) {
 		})
 	}
 	for _, bad := range [][]byte{nil, {0xff}} {
-		if client, err := Open(bad, peers.registration, peers.exchange); err == nil || client != nil {
+		if client, err := Open(bad, peers.registration, peers.exchange, fixtureIssuerMethod); err == nil || client != nil {
 			t.Fatal("invalid descriptor opened authority clients")
 		}
+	}
+}
+
+func TestOpenPinsIssuerWithoutLegacyMethod(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	peers := newTestPeers(t, "")
+	peers.exchange.Address = listener.Addr().String()
+	set := testDescriptorSet()
+	registration := set.File[0].Service[0]
+	method := registration.Method[1]
+	registration.Method = registration.Method[:1]
+	method.Name = proto.String("IssueScopedCredential")
+	set.File[0].Service = append(set.File[0].Service, &descriptorpb.ServiceDescriptorProto{
+		Name: proto.String("TokenService"), Method: []*descriptorpb.MethodDescriptorProto{method},
+	})
+	const serviceName = fixturePackage + ".TokenService"
+	const methodName = serviceName + ".IssueScopedCredential"
+	files, err := protodesc.NewFiles(set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer, err := files.FindDescriptorByName(methodName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expires := time.Now().Add(time.Second).UTC()
+	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(peers.server)))
+	server.RegisterService(&grpc.ServiceDesc{
+		ServiceName: serviceName, HandlerType: (*interface{})(nil),
+		Methods: []grpc.MethodDesc{testMethod(issuer.(protoreflect.MethodDescriptor), func(ctx context.Context, request, reply *dynamicpb.Message) error {
+			assertCaller(t, ctx, fixtureExchangeURI)
+			if string(request.Get(wireField(request, "access_token")).Bytes()) != fixtureOriginal {
+				t.Error("the original credential changed on the wire")
+			}
+			writeGrant(reply, expires)
+			return nil
+		})},
+	}, struct{}{})
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+	raw := marshalTestDescriptor(t, set)
+	client, err := Open(raw, peers.registration, peers.exchange, methodName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	if string(client.contract.exchange.FullName()) != methodName {
+		t.Fatal("opened a method other than the configured issuer")
+	}
+	grant, err := client.ExchangeVaultGrant(t.Context(), []byte(fixtureOriginal), access.VaultExchangeRequest{MetadataJWS: "metadata-jws", RoleJWS: "role-jws"})
+	if err != nil || grant.JWT != fixtureGrant || !grant.ExpiresAt.Equal(expires) {
+		t.Fatalf("the selected issuer did not return the grant: %v", err)
+	}
+	if legacy, err := Open(raw, peers.registration, peers.exchange, fixtureIssuerMethod); err == nil || legacy != nil {
+		t.Fatal("a missing legacy method was accepted")
 	}
 }
 

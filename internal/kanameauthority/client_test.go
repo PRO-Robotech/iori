@@ -233,7 +233,7 @@ func TestOpenRejectsUnsafePeerConfiguration(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			peers := newTestPeers(t, "")
 			tc.change(&peers)
-			client, err := Open(data, peers.registration, peers.exchange)
+			client, err := Open(data, peers.registration, peers.exchange, fixtureIssuerMethod)
 			if err == nil || client != nil {
 				t.Fatal("unsafe peer configuration opened authority clients")
 			}
@@ -375,7 +375,7 @@ func newTestAuthority(t *testing.T, certHost string, change testPeerConfig, regi
 	}, struct{}{})
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
-	client, err := Open(marshalTestDescriptor(t, set), peers.registration, peers.exchange)
+	client, err := Open(marshalTestDescriptor(t, set), peers.registration, peers.exchange, fixtureIssuerMethod)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -70,7 +70,7 @@ func TestInstalledAPIBinary(t *testing.T) {
 	fixture["ops"] = OpsListener{Address: ops}
 	// A complete descriptor here is a synthetic wire fixture. No authority is
 	// consulted by the successful listener and rejected admission probes.
-	descriptor := installedAPITestDescriptor(t)
+	descriptor := installedAPITestDescriptor(t, "ExchangeVaultGrant")
 	hash := sha256.Sum256(descriptor)
 	profile := &KanameAuthorities{
 		SourceRevision: strings.Repeat("1", 40), DescriptorSHA256: hex.EncodeToString(hash[:]),
@@ -177,15 +177,27 @@ func TestInstalledAPIBinary(t *testing.T) {
 	vault["authMode"] = "kaname-jwt"
 	delete(vault, "tokenTtlSeconds")
 	delete(vault, "tokenExplicitMaxTtlSeconds")
+	t.Run("direct-without-issuer-pin", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		process := exec.CommandContext(ctx, binary, "--config", configPath("direct-unpinned.json", profile))
+		installedAPITestRejects(t, process, "vaultIssuerMethod is required")
+	})
+	direct := *profile
+	direct.VaultIssuerMethod = "kaname.cloud.iam.v1.InternalIAMService.IssueScopedCredential"
+	descriptor = installedAPITestDescriptor(t, "IssueScopedCredential")
+	hash = sha256.Sum256(descriptor)
+	direct.DescriptorSHA256 = hex.EncodeToString(hash[:])
+	direct.DescriptorFile = writeFile(t, directory, "kaname-direct.pb", descriptor, 0400)
 	t.Run("direct-with-login-mount", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
-		process := exec.CommandContext(ctx, binary, "--config", configPath("direct-mixed.json", profile))
+		process := exec.CommandContext(ctx, binary, "--config", configPath("direct-mixed.json", &direct))
 		installedAPITestRejects(t, process, "configure Vault profile: configure Vault endpoint")
 	})
 	delete(vault, "jwtMount")
 	t.Run("direct-kaname-jwt", func(t *testing.T) {
-		stopDirect := installedAPITestStart(t, binary, configPath("direct.json", profile), ops)
+		stopDirect := installedAPITestStart(t, binary, configPath("direct.json", &direct), ops)
 		installedAPITestGET(t, https, "https://"+public+envRoute, http.StatusUnauthorized)
 		installedAPITestGET(t, opsClient, "http://"+ops+"/readyz", http.StatusServiceUnavailable)
 		stopDirect()
@@ -305,7 +317,7 @@ func installedAPITestDatabase(t *testing.T, directory string) Database {
 	return Database{DSNFile: writeFile(t, directory, "api-dsn", []byte(dsn), 0400), CAFile: ca}
 }
 
-func installedAPITestDescriptor(t *testing.T) []byte {
+func installedAPITestDescriptor(t *testing.T, issuerMethod string) []byte {
 	t.Helper()
 	const pkg = "kaname.cloud.iam.v1"
 	field := func(name string, number int32, kind descriptorpb.FieldDescriptorProto_Type) *descriptorpb.FieldDescriptorProto {
@@ -345,14 +357,14 @@ func installedAPITestDescriptor(t *testing.T) []byte {
 		Name: proto.String("api_start_test.proto"), Package: proto.String(pkg), Syntax: proto.String("proto3"), Dependency: []string{timestamp.GetName()},
 		EnumType: []*descriptorpb.EnumDescriptorProto{outcome},
 		Service: []*descriptorpb.ServiceDescriptorProto{{Name: proto.String("InternalIAMService"),
-			Method: []*descriptorpb.MethodDescriptorProto{method("CheckRegistration"), method("ExchangeVaultGrant")}}},
+			Method: []*descriptorpb.MethodDescriptorProto{method("CheckRegistration"), method(issuerMethod)}}},
 		MessageType: []*descriptorpb.DescriptorProto{
 			message("CheckRegistrationRequest", append(common(), field("trace_id", 8, str))...),
 			message("CheckRegistrationResponse", ref("outcome", 1, enum, "."+pkg+".RegistrationOutcome"), ref("snapshot", 2, msg, "."+pkg+".Snapshot")),
 			message("Snapshot", append(common(), ref("observed_at", 8, msg, ".google.protobuf.Timestamp"),
 				field("active", 9, descriptorpb.FieldDescriptorProto_TYPE_BOOL), field("history_complete", 10, descriptorpb.FieldDescriptorProto_TYPE_BOOL))...),
-			message("ExchangeVaultGrantRequest", field("access_token", 1, raw), field("iori_metadata_jws", 2, raw), field("vault_role_jws", 3, raw)),
-			message("ExchangeVaultGrantResponse", field("grant_jwt", 1, str), ref("expires_at", 2, msg, ".google.protobuf.Timestamp")),
+			message(issuerMethod+"Request", field("access_token", 1, raw), field("iori_metadata_jws", 2, raw), field("vault_role_jws", 3, raw)),
+			message(issuerMethod+"Response", field("grant_jwt", 1, str), ref("expires_at", 2, msg, ".google.protobuf.Timestamp")),
 		},
 	}
 	encoded, err := proto.Marshal(&descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{timestamp, descriptor}})

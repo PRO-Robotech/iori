@@ -13,6 +13,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/kanameregistry"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
 
 // InstalledAuthorities are the externally supplied registration and Vault
@@ -70,7 +71,8 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 		if owners != (InstalledAuthorities{}) {
 			return nil, nil, errors.New("configure Kaname authorities from exactly one source")
 		}
-		clients, err := profile.open(config.Platform.Vault.Caller, loaded.PublicKaname, loaded.PrivateKaname)
+		directVault := config.Platform.Vault.AuthMode == vaultkv.AuthKanameJWT
+		clients, err := profile.open(config.Platform.Vault.Caller, directVault, loaded.PublicKaname, loaded.PrivateKaname)
 		if err != nil {
 			return nil, nil, fmt.Errorf("configure Kaname authorities: %w", err)
 		}

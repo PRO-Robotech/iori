@@ -18,7 +18,10 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
-const maxKanameDescriptorSize = 1 << 20
+const (
+	maxKanameDescriptorSize = 1 << 20
+	laboratoryVaultIssuer   = "kaname.cloud.iam.v1.InternalIAMService.ExchangeVaultGrant"
+)
 
 var (
 	kanameSourceRevision = regexp.MustCompile(`^[a-f0-9]{40}$`)
@@ -28,11 +31,12 @@ var (
 // KanameAuthorities pins the owner's compiled RPC descriptors and the two
 // narrowly scoped native gRPC clients needed by registration and Vault.
 type KanameAuthorities struct {
-	SourceRevision   string           `json:"sourceRevision"`
-	DescriptorFile   string           `json:"descriptorFile"`
-	DescriptorSHA256 string           `json:"descriptorSha256"`
-	Registration     KanameScopedPeer `json:"registration"`
-	VaultExchange    KanameScopedPeer `json:"vaultExchange"`
+	SourceRevision    string           `json:"sourceRevision"`
+	DescriptorFile    string           `json:"descriptorFile"`
+	DescriptorSHA256  string           `json:"descriptorSha256"`
+	Registration      KanameScopedPeer `json:"registration"`
+	VaultExchange     KanameScopedPeer `json:"vaultExchange"`
+	VaultIssuerMethod string           `json:"vaultIssuerMethod,omitempty"`
 }
 
 type KanameScopedPeer struct {
@@ -41,7 +45,14 @@ type KanameScopedPeer struct {
 	TLS     MTLS   `json:"tls"`
 }
 
-func (c KanameAuthorities) open(exchangeCaller string, admission ...access.KanameConfig) (*kanameauthority.Clients, error) {
+func (c KanameAuthorities) open(exchangeCaller string, direct bool, admission ...access.KanameConfig) (*kanameauthority.Clients, error) {
+	method := c.VaultIssuerMethod
+	if method == "" {
+		if direct {
+			return nil, errors.New("runtime.kanameAuthorities.vaultIssuerMethod is required for the direct Vault profile")
+		}
+		method = laboratoryVaultIssuer
+	}
 	if !kanameSourceRevision.MatchString(c.SourceRevision) || !kanameDescriptorHash.MatchString(c.DescriptorSHA256) {
 		return nil, errors.New("Kaname requires a full source revision and descriptor SHA-256")
 	}
@@ -72,7 +83,7 @@ func (c KanameAuthorities) open(exchangeCaller string, admission ...access.Kanam
 			}
 		}
 	}
-	return kanameauthority.Open(descriptor, registration, exchange)
+	return kanameauthority.Open(descriptor, registration, exchange, method)
 }
 
 func (p KanameScopedPeer) load() (kanameauthority.Peer, *x509.Certificate, string, error) {

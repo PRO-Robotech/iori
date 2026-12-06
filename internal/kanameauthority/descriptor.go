@@ -18,7 +18,6 @@ import (
 const (
 	internalService      = "kaname.cloud.iam.v1.InternalIAMService"
 	registrationMethod   = "CheckRegistration"
-	exchangeMethod       = "ExchangeVaultGrant"
 	maxDescriptorBytes   = 1 << 20
 	timestampMessageName = "google.protobuf.Timestamp"
 )
@@ -71,7 +70,7 @@ var (
 	}
 )
 
-func loadOwnerContract(raw []byte) (ownerContract, error) {
+func loadOwnerContract(raw []byte, issuerMethod string) (ownerContract, error) {
 	var set descriptorpb.FileDescriptorSet
 	if len(raw) == 0 || len(raw) > maxDescriptorBytes || proto.Unmarshal(raw, &set) != nil {
 		return ownerContract{}, errDescriptor
@@ -86,7 +85,11 @@ func loadOwnerContract(raw []byte) (ownerContract, error) {
 		return ownerContract{}, errDescriptor
 	}
 	registration := service.Methods().ByName(registrationMethod)
-	exchange := service.Methods().ByName(exchangeMethod)
+	issuer, err := files.FindDescriptorByName(protoreflect.FullName(issuerMethod))
+	exchange, ok := issuer.(protoreflect.MethodDescriptor)
+	if err != nil || !ok {
+		return ownerContract{}, errDescriptor
+	}
 	if !unaryShape(registration, registrationRequest, registrationReply) ||
 		!unaryShape(exchange, exchangeRequest, exchangeReply) {
 		return ownerContract{}, errDescriptor
