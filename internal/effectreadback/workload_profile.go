@@ -8,9 +8,12 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"strings"
+	"unicode"
 
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 const workloadProfileKind = "workload_profile"
@@ -28,17 +31,23 @@ type workloadProfileKey struct {
 // The status credential can read this projection. Render metadata has its
 // own kind and credential.
 type workloadProfileData struct {
-	ProfileID         string        `json:"profileId"`
-	ClusterID         string        `json:"clusterId"`
-	NamespaceUID      string        `json:"namespaceUid"`
-	ServiceAccountUID string        `json:"serviceAccountUid"`
-	VaultAuthMount    string        `json:"vaultAuthMount"`
-	VaultRole         string        `json:"vaultRole"`
-	VaultAudience     string        `json:"vaultAudience"`
-	ACLDigest         string        `json:"aclDigest"`
-	LaunchPlanDigest  string        `json:"launchPlanDigest"`
-	ProfileDigest     string        `json:"profileDigest"`
-	Bindings          []bindingData `json:"bindings"`
+	ProfileID         string                     `json:"profileId"`
+	ClusterID         string                     `json:"clusterId"`
+	NamespaceUID      string                     `json:"namespaceUid"`
+	ServiceAccountUID string                     `json:"serviceAccountUid"`
+	VaultAuthMount    string                     `json:"vaultAuthMount,omitempty"`
+	VaultRole         string                     `json:"vaultRole,omitempty"`
+	VaultAudience     string                     `json:"vaultAudience"`
+	ACLDigest         string                     `json:"aclDigest"`
+	LaunchPlanDigest  string                     `json:"launchPlanDigest"`
+	ProfileDigest     string                     `json:"profileDigest"`
+	Bindings          []bindingData              `json:"bindings"`
+	DirectDelivery    *directWorkloadProfileData `json:"directDelivery,omitempty"`
+}
+
+type directWorkloadProfileData struct {
+	MaterialDigest       string `json:"materialDigest"`
+	SubjectTokenAudience string `json:"subjectTokenAudience"`
 }
 
 type workloadProfileEvidence struct {
@@ -167,8 +176,8 @@ func decodeWorkloadProfile(value *wireValue, profileID string) (*workloadProfile
 	var data workloadProfileData
 	if decodeObject(value.Data, &data) != nil || data.ProfileID != profileID ||
 		!referencePattern.MatchString(data.ClusterID) || !referencePattern.MatchString(data.NamespaceUID) ||
-		!referencePattern.MatchString(data.ServiceAccountUID) || !literalVaultPath(data.VaultAuthMount, 255) ||
-		!referencePattern.MatchString(data.VaultRole) || !validProviderStrings(data.VaultAudience) ||
+		!referencePattern.MatchString(data.ServiceAccountUID) || !validProviderStrings(data.VaultAudience) ||
+		!data.validDelivery() ||
 		!wireDigestPattern.MatchString(data.ACLDigest) || !wireDigestPattern.MatchString(data.ProfileDigest) ||
 		!wireDigestPattern.MatchString(data.LaunchPlanDigest) || data.Bindings == nil {
 		return nil, errMalformedEvidence
@@ -182,7 +191,19 @@ func decodeWorkloadProfile(value *wireValue, profileID string) (*workloadProfile
 	}, nil
 }
 
+func (p *workloadProfileData) validDelivery() bool {
+	direct := p.DirectDelivery
+	if direct == nil {
+		return literalVaultPath(p.VaultAuthMount, 255) && referencePattern.MatchString(p.VaultRole)
+	}
+	return p.VaultAuthMount == "" && p.VaultRole == "" && len(p.Bindings) > 0 &&
+		workloaddelivery.ValidMaterialDigest(direct.MaterialDigest) &&
+		workloaddelivery.ValidSubjectTokenAudience(direct.SubjectTokenAudience) &&
+		direct.SubjectTokenAudience != p.VaultAudience && !strings.ContainsFunc(p.VaultAudience, unicode.IsSpace)
+}
+
 func (p *workloadProfileEvidence) matches(instance statusevidence.Instance) bool {
+	// The independently observed direct launch digest binds the delivery mode.
 	if p == nil || p.clusterID != instance.Backend.ClusterID || p.namespaceUID != instance.Backend.NamespaceUID ||
 		p.launchPlanDigest != instance.LaunchPlanDigest || len(p.bindings) != len(instance.Bindings) {
 		return false

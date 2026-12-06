@@ -34,7 +34,7 @@ func TestLoadProfileAuthoritiesPinsDedicatedPlanReader(t *testing.T) {
 		TargetID: "target-1", ClusterID: "cluster-1",
 		PlanOwner:  ReadOwner{Origin: "https://plans.test", PeerURI: "spiffe://fixture.test/profile/owner", TLS: MTLS{CertificateFile: cert, KeyFile: key, CAFile: ca}},
 		Kubernetes: workloadKubernetesReader{Origin: "https://kubernetes.test", CAFile: ca, ReadTokenFile: kubeRead},
-		Vault: workloadVaultReader{Origin: "https://vault.test", KubernetesMount: "kubernetes-cluster1", KVMounts: []string{"iori", "db"}, IoriKVMount: "iori",
+		Vault: &workloadVaultReader{Origin: "https://vault.test", KubernetesMount: "kubernetes-cluster1", KVMounts: []string{"iori", "db"}, IoriKVMount: "iori",
 			CAFile: ca, ReadTokenFile: vaultRead, MaxTokenTTL: Duration(5 * time.Minute)},
 	}
 	config := workloadReadbackConfiguration{InstallationID: "installation", Reader: workloadReadbackListener{CallerURI: status},
@@ -66,6 +66,8 @@ func TestLoadProfileAuthoritiesPinsDedicatedPlanReader(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			changed := config
 			changed.ProfileAuthorities = []workloadProfileAuthority{entry}
+			vault := *entry.Vault
+			changed.ProfileAuthorities[0].Vault = &vault
 			tc.edit(&changed)
 			profiles, closeRejected, err := changed.loadProfileAuthorities(time.Second)
 			if closeRejected != nil {

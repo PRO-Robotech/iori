@@ -83,6 +83,42 @@ func TestOpenNativeWorkloadSampler(t *testing.T) {
 	}
 	closeSampler()
 
+	t.Run("direct Kaname profile without Vault credentials", func(t *testing.T) {
+		changed := maps.Clone(config)
+		direct := maps.Clone(profile)
+		delete(direct, "vault")
+		projection := workloadProjectionReader{Owner: owner("projection-read", "projection", "projection"),
+			Origin: "https://vault.test", Namespace: "iori", IoriMount: "iori"}
+		direct["directProjection"] = projection
+		changed["profileAuthority"] = direct
+		render := config["render"].(effectRendering)
+		render.VaultAgentImage, render.VaultAddress = "", ""
+		changed["render"] = render
+		sampler, _, release, err := OpenNativeWorkloadSampler(writeConfig(t, changed))
+		if err != nil || sampler == nil || release == nil {
+			t.Fatalf("open direct native sampler: %v", err)
+		}
+		release()
+		for _, role := range []ReadOwner{controller.Connection, approvedPlan, profile["planOwner"].(ReadOwner), publisher, runtime.BirthOwner} {
+			shared := projection
+			shared.Owner.TLS = role.TLS
+			direct["directProjection"] = shared
+			_, _, release, err := OpenNativeWorkloadSampler(writeConfig(t, changed))
+			if release != nil {
+				release()
+			}
+			if err == nil {
+				t.Fatalf("projection reused credentials for %s", role.PeerURI)
+			}
+		}
+		direct["directProjection"] = projection
+		direct["vault"] = profile["vault"]
+		if _, _, release, err := OpenNativeWorkloadSampler(writeConfig(t, changed)); err == nil {
+			release()
+			t.Fatal("accepted both Vault profile verification modes")
+		}
+	})
+
 	t.Run("native etcd continuity opt-in", func(t *testing.T) {
 		changed := maps.Clone(config)
 		changed["podResourceVersions"] = "native-etcd-monotonic"

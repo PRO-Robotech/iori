@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Iori direct workload projection read-back v1",
+  "description": "Closed packets for POST /v1/read-back-workload-projection. The owner authorizes the peer and exact scope, cross-checks the immutable material and confirms fresh enforcement at the installed Vault endpoint.",
+  "oneOf": [{"$ref": "#/$defs/request"}, {"$ref": "#/$defs/response"}],
+  "$defs": {
+    "digest": {"$ref": "placement-v1.schema.json#/$defs/digest"},
+    "reference": {"$ref": "placement-v1.schema.json#/$defs/reference"},
+    "counter": {"$ref": "placement-v1.schema.json#/$defs/counter"},
+    "slot": {"type": "string", "pattern": "^[A-Z_][A-Z0-9_]{0,63}$"},
+    "audience": {"type": "string", "minLength": 1, "maxLength": 1024, "pattern": "^\\S+$"},
+    "vaultPath": {"type": "string", "maxLength": 2048, "pattern": "^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}(/[A-Za-z0-9][A-Za-z0-9._~-]{0,127})*$"},
+    "request": {
+      "type": "object",
+      "required": ["version", "requestId", "scope", "target", "componentId", "vault", "plan"],
+      "additionalProperties": false,
+      "properties": {
+        "version": {"const": 1},
+        "requestId": {"$ref": "placement-v1.schema.json#/$defs/requestId"},
+        "scope": {"$ref": "placement-v1.schema.json#/$defs/scope"},
+        "target": {
+          "allOf": [
+            {"$ref": "placement-v1.schema.json#/$defs/target"},
+            {"properties": {"kind": {"const": "workloads"}}}
+          ]
+        },
+        "componentId": {"$ref": "placement-v1.schema.json#/$defs/componentId"},
+        "vault": {"$ref": "#/$defs/vault"},
+        "plan": {"$ref": "#/$defs/plan"}
+      }
+    },
+    "vault": {
+      "type": "object",
+      "required": ["origin", "namespace", "ioriKvMount"],
+      "additionalProperties": false,
+      "properties": {
+        "origin": {"type": "string", "format": "uri", "pattern": "^https://"},
+        "namespace": {"anyOf": [{"const": ""}, {"$ref": "#/$defs/vaultPath"}]},
+        "ioriKvMount": {"$ref": "#/$defs/vaultPath"}
+      }
+    },
+    "plan": {
+      "type": "object",
+      "required": ["profileId", "clusterId", "namespaceUid", "serviceAccountUid", "vaultAuthMount", "vaultRole",
+        "vaultAudience", "aclDigest", "launchPlanDigest", "profileDigest", "bindings", "render", "directDelivery"],
+      "additionalProperties": false,
+      "properties": {
+        "profileId": {"$ref": "placement-v1.schema.json#/$defs/id"},
+        "clusterId": {"$ref": "#/$defs/reference"},
+        "namespaceUid": {"$ref": "#/$defs/reference"},
+        "serviceAccountUid": {"$ref": "#/$defs/reference"},
+        "vaultAuthMount": {"const": ""},
+        "vaultRole": {"const": ""},
+        "vaultAudience": {"allOf": [{"$ref": "#/$defs/audience"}, {"maxLength": 512}]},
+        "aclDigest": {"$ref": "#/$defs/digest"},
+        "launchPlanDigest": {"$ref": "#/$defs/digest"},
+        "profileDigest": {"$ref": "#/$defs/digest"},
+        "bindings": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"$ref": "#/$defs/binding"}},
+        "render": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"$ref": "#/$defs/render"}},
+        "directDelivery": {"$ref": "#/$defs/delivery"}
+      }
+    },
+    "binding": {
+      "type": "object",
+      "required": ["kind", "id", "version", "slot"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"enum": ["secret", "config", "database"]},
+        "id": {"$ref": "#/$defs/reference"},
+        "version": {"$ref": "#/$defs/reference"},
+        "slot": {"$ref": "#/$defs/slot"}
+      }
+    },
+    "render": {
+      "type": "object",
+      "required": ["slot", "envName", "vaultDataPath", "vaultKvVersion", "key", "fileName"],
+      "additionalProperties": false,
+      "properties": {
+        "slot": {"$ref": "#/$defs/slot"},
+        "envName": {"$ref": "#/$defs/slot"},
+        "vaultDataPath": {"$ref": "#/$defs/vaultPath"},
+        "vaultKvVersion": {"$ref": "#/$defs/counter"},
+        "key": {"$ref": "#/$defs/reference"},
+        "fileName": {"$ref": "#/$defs/reference"}
+      }
+    },
+    "delivery": {
+      "type": "object",
+      "required": ["configMap", "materialDigest", "subjectTokenAudience"],
+      "additionalProperties": false,
+      "properties": {
+        "configMap": {"type": "string", "maxLength": 253, "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$"},
+        "materialDigest": {"$ref": "#/$defs/digest"},
+        "subjectTokenAudience": {"$ref": "#/$defs/audience"}
+      }
+    },
+    "response": {
+      "type": "object",
+      "required": ["version", "requestId", "requestDigest", "result", "measuredAt", "readAt"],
+      "additionalProperties": false,
+      "properties": {
+        "version": {"const": 1},
+        "requestId": {"$ref": "placement-v1.schema.json#/$defs/requestId"},
+        "requestDigest": {"$ref": "#/$defs/digest", "description": "SHA-256 of the exact HTTP request body bytes."},
+        "result": {"enum": ["confirmed", "missing_or_mismatch", "unavailable"]},
+        "measuredAt": {"$ref": "placement-v1.schema.json#/$defs/timestamp"},
+        "readAt": {"$ref": "placement-v1.schema.json#/$defs/timestamp"}
+      }
+    }
+  }
+}

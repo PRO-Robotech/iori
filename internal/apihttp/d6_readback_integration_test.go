@@ -21,6 +21,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -30,9 +31,13 @@ import (
 	"github.com/jackc/pgx/v5"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/deploymentrender"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/registry"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
@@ -88,12 +93,13 @@ func (p *d6Placement) matches(scope map[string]any, item d6ReadItem) bool {
 }
 
 type d6WorkloadProfile struct {
-	plan atomic.Pointer[effectreadback.WorkloadPlan]
+	plan    atomic.Pointer[effectreadback.WorkloadPlan]
+	revoked atomic.Bool
 }
 
 func (p *d6WorkloadProfile) ReadWorkloadProfile(_ context.Context, query effectreadback.WorkloadProfileQuery) (*effectreadback.WorkloadPlan, error) {
 	plan := p.plan.Load()
-	if plan == nil || query.InstallationID != fenceAudience || query.Scope != plan.Scope || query.Target != plan.Target ||
+	if p.revoked.Load() || plan == nil || query.InstallationID != fenceAudience || query.Scope != plan.Scope || query.Target != plan.Target ||
 		query.ComponentID != plan.ComponentID || query.ProfileID != plan.ProfileID {
 		return nil, nil
 	}
@@ -101,6 +107,12 @@ func (p *d6WorkloadProfile) ReadWorkloadProfile(_ context.Context, query effectr
 }
 
 func TestD6OwnerReadBack(t *testing.T) {
+	t.Run("vault-agent", func(t *testing.T) { testD6OwnerReadBack(t, false) })
+	t.Run("direct", func(t *testing.T) { testD6OwnerReadBack(t, true) })
+}
+
+func testD6OwnerReadBack(t *testing.T, direct bool) {
+	t.Helper()
 	socket := os.Getenv("IORI_DL01_SOCKET")
 	if socket == "" {
 		t.Skip("requires the isolated PostgreSQL fixture (IORI_DL01_SOCKET)")
@@ -210,7 +222,17 @@ func TestD6OwnerReadBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	fences := newBarrierFixture(t)
-	svc := assignmentService(t, repo, auth, fences, service.SpecRules{CurrentVersion: spec.Version2, Normalize: spec.NormalizeV1})
+	rules := service.SpecRules{CurrentVersion: spec.Version2, Normalize: spec.NormalizeV1}
+	if direct {
+		rules.CurrentVersion = spec.Version3
+	}
+	svc := assignmentService(t, repo, auth, fences, rules)
+	if direct {
+		svc, err = svc.WithBindingReferences(d6DirectBindingAuthority{})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	svc, err = svc.WithStatusReports(repo, authority)
 	if err != nil {
 		t.Fatal(err)
@@ -219,11 +241,23 @@ func TestD6OwnerReadBack(t *testing.T) {
 	request := func(method, path, body, key string) httpResult {
 		return callHTTP(ctx, public.Client(), public.URL, method, path, body, key, fixtureToken)
 	}
-	env := new(ioriv1.EnvironmentView)
-	request(http.MethodGet, environmentPath, "", "").decode(t, env)
-	specOp := new(operation.Operation)
-	request(http.MethodPost, environmentPath+":replaceSpec", replaceBody(webSpec(8080), env.GetWritePrecondition()), "d6-save-environment-spec").decode(t, specOp)
-	assertReceipt(t, specOp, "saved", 1)
+	saveSpec := func(port int, revision int64) {
+		t.Helper()
+		declaration := webSpec(port)
+		if direct {
+			declaration = strings.Replace(declaration, `"readinessProbe"`, `"bindings":[`+d6DirectBinding+`],"readinessProbe"`, 1)
+		}
+		env := new(ioriv1.EnvironmentView)
+		request(http.MethodGet, environmentPath, "", "").decode(t, env)
+		specOp := new(operation.Operation)
+		key := fmt.Sprintf("d6-save-environment-spec-%d", revision)
+		request(http.MethodPost, environmentPath+":replaceSpec", replaceBody(declaration, env.GetWritePrecondition()), key).decode(t, specOp)
+		assertReceipt(t, specOp, "saved", revision)
+	}
+	saveSpec(8080, 1)
+	if direct {
+		saveSpec(8081, 2)
+	}
 	request(http.MethodPost, assignPath, fmt.Sprintf(`{"controllerSubjectId":%q,"expectedGeneration":"0"}`, controllerA),
 		"d6-assign-controller").decode(t, new(operation.Operation))
 
@@ -246,12 +280,13 @@ func TestD6OwnerReadBack(t *testing.T) {
 	observed := time.Now().UTC().Truncate(time.Millisecond)
 	facts, report := statusSnapshot(t, target, 1, observed)
 	report.Components[0].Route = nil
+	plan, agentLaunchDigest := d6ProfilePlan(t, target, targetBinding, facts, direct)
 	expectedPlacement.Store(&d6Placement{scope: facts.scope, target: targetBinding,
 		component: report.Components[0].GetComponentId(), instance: facts.instance.InstanceID, observed: observed})
 	snapshot.Store(facts)
 
 	const key = "d6-report-workload"
-	submit := func() (*operation.Operation, error) {
+	submit := func(report *ioriv1.StatusReport, key string) (*operation.Operation, error) {
 		return controller.ReportStatus(barrierActor(ctx, controllerA, key), &ioriv1.ReportStatusRequest{
 			EnvironmentId: fixtureEnvironment, Report: report,
 		})
@@ -292,7 +327,7 @@ func TestD6OwnerReadBack(t *testing.T) {
 			placementMode.Store(negative.placementMode)
 			ownerMode.Store(negative.ownerMode)
 			beforePlacement, beforeOwner := placementCalls.Load(), ownerCalls.Load()
-			_, err := submit()
+			_, err := submit(report, key)
 			checkBarrierFailure(t, err, negative.code, negative.reason)
 			if placements, reads := placementCalls.Load()-beforePlacement, ownerCalls.Load()-beforeOwner; placements != 1 || reads != negative.wantOwnerCalls {
 				t.Fatalf("rejected report called placement %d times and owner %d times, want 1/%d", placements, reads, negative.wantOwnerCalls)
@@ -306,28 +341,45 @@ func TestD6OwnerReadBack(t *testing.T) {
 	}
 	placementMode.Store(d6PlacementConfirmed)
 	ownerMode.Store(d6Confirmed)
-	_, err = submit()
+	_, err = submit(report, key)
 	checkBarrierFailure(t, err, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
 	assertStored(0)
 	assertStatus("waiting_first_report", "wait")
 	publishD6Snapshot(t, publicationClient, expectedPlacement.Load(), facts)
 	publishD6Snapshot(t, publicationClient, expectedPlacement.Load(), facts)
-	_, err = submit()
+	_, err = submit(report, key)
 	checkBarrierFailure(t, err, codes.InvalidArgument, "EVIDENCE_INVALID")
 	assertStored(0)
 	assertStatus("waiting_first_report", "wait")
-	instance := facts.instance
-	profileReader.plan.Store(&effectreadback.WorkloadPlan{
-		Scope: facts.scope, Target: targetBinding, ComponentID: expectedPlacement.Load().component, ProfileID: "d6-profile",
-		ClusterID: instance.Backend.ClusterID, NamespaceUID: instance.Backend.NamespaceUID, ServiceAccountUID: "service-account-1",
-		VaultAuthMount: "auth/kubernetes", VaultRole: "d6-vault-profile", VaultAudience: "vault:d6-profile",
-		ACLDigest: instance.AppliedFingerprint, LaunchPlanDigest: instance.AppliedFingerprint, ProfileDigest: instance.AppliedFingerprint,
-	})
+	if direct {
+		for _, mismatch := range []struct {
+			name string
+			edit func(*effectreadback.WorkloadPlan)
+		}{
+			{"stale profile revision", func(p *effectreadback.WorkloadPlan) { p.Scope.SpecRevision-- }},
+			{"different profile ID", func(p *effectreadback.WorkloadPlan) { p.ProfileID = "previous-profile" }},
+			{"different delivery mode launch digest", func(p *effectreadback.WorkloadPlan) { p.LaunchPlanDigest = agentLaunchDigest }},
+			{"different binding version", func(p *effectreadback.WorkloadPlan) { p.Bindings[0].Version = "db-2" }},
+		} {
+			t.Run(mismatch.name, func(t *testing.T) {
+				wrong := plan
+				wrong.Bindings = slices.Clone(plan.Bindings)
+				mismatch.edit(&wrong)
+				profileReader.plan.Store(&wrong)
+				_, err := submit(report, key)
+				checkBarrierFailure(t, err, codes.InvalidArgument, "EVIDENCE_INVALID")
+				assertStored(0)
+				assertStatus("waiting_first_report", "wait")
+			})
+		}
+	}
+	profileReader.plan.Store(&plan)
 	beforePlacement, beforeOwner := placementCalls.Load(), ownerCalls.Load()
-	accepted, err := submit()
+	accepted, err := submit(report, key)
 	receipt := new(ioriv1.StatusReceipt)
 	if err != nil || !accepted.GetDone() || accepted.GetResponse().UnmarshalTo(receipt) != nil ||
-		receipt.GetResult() != "accepted" || receipt.GetAssignmentGeneration() != 1 || receipt.GetSpecRevision() != 1 || receipt.GetSequence() != 1 {
+		receipt.GetResult() != "accepted" || receipt.GetAssignmentGeneration() != 1 ||
+		receipt.GetSpecRevision() != report.GetSpecRevision() || receipt.GetSequence() != 1 {
 		t.Fatalf("valid owner readback receipt = %v (%v)", accepted, err)
 	}
 	assertStored(1)
@@ -338,14 +390,116 @@ func TestD6OwnerReadBack(t *testing.T) {
 	if placementCalls.Load() != beforePlacement+1 || ownerCalls.Load() != beforeOwner+2 {
 		t.Fatal("accepted report did not read placement, snapshot and workload profile once each")
 	}
+	stored := 1
+	if direct {
+		const afterRevocationKey = "d6-report-workload-after-revocation"
+		profileReader.revoked.Store(true)
+		revoked := proto.CloneOf(report)
+		revoked.Sequence++
+		newFacts, newPlacement := *facts, *expectedPlacement.Load()
+		newFacts.observed = time.UnixMilli(max(time.Now().UnixMilli(), observed.UnixMilli()+1)).UTC()
+		newPlacement.observed = newFacts.observed
+		revoked.ObservedAt = timestamppb.New(newFacts.observed)
+		expectedPlacement.Store(&newPlacement)
+		publishD6Snapshot(t, publicationClient, &newPlacement, &newFacts)
+
+		beforeOwner = ownerCalls.Load()
+		_, err := submit(revoked, afterRevocationKey)
+		checkBarrierFailure(t, err, codes.InvalidArgument, "EVIDENCE_INVALID")
+		if ownerCalls.Load() != beforeOwner+2 {
+			t.Fatal("new report did not recheck the revoked profile")
+		}
+		assertStored(1)
+		if view := assertStatus("ready", "ready"); view.GetLastVerified().GetReportOperationId() != accepted.GetId() {
+			t.Fatalf("rejected report replaced the last verified observation: %v", view)
+		}
+
+		saveSpec(8082, 3)
+		beforeOwner = ownerCalls.Load()
+		history, err := submit(revoked, afterRevocationKey)
+		var historicalReceipt ioriv1.StatusReceipt
+		if err != nil || !history.GetDone() || history.GetResponse().UnmarshalTo(&historicalReceipt) != nil ||
+			historicalReceipt.GetResult() != "accepted_history" || historicalReceipt.GetSpecRevision() != report.GetSpecRevision() {
+			t.Fatalf("historical report = %v (%v)", history, err)
+		}
+		if ownerCalls.Load() != beforeOwner+1 {
+			t.Fatal("historical report did not rely solely on its stored snapshot")
+		}
+		stored++
+		assertStored(stored)
+		assertStatus("waiting_first_report", "wait")
+	}
+	beforePlacement, beforeOwner = placementCalls.Load(), ownerCalls.Load()
 	owner.Close()
 	placementServer.Close()
-	replayed, err := submit()
-	if err != nil || !proto.Equal(accepted, replayed) || placementCalls.Load() != beforePlacement+1 || ownerCalls.Load() != beforeOwner+2 {
+	replayed, err := submit(report, key)
+	if err != nil || !proto.Equal(accepted, replayed) || placementCalls.Load() != beforePlacement || ownerCalls.Load() != beforeOwner {
 		t.Fatalf("offline replay = %v (%v), placement calls = %d, owner calls = %d", replayed, err, placementCalls.Load(), ownerCalls.Load())
 	}
-	assertStored(1)
-	assertStatus("ready", "ready")
+	assertStored(stored)
+	if direct {
+		assertStatus("waiting_first_report", "wait")
+	} else {
+		assertStatus("ready", "ready")
+	}
+}
+
+const d6DirectBinding = `{"kind":"database","envName":"DATABASE_URL","ref":{"id":"d6-database","version":"db-3"},"key":"url"}`
+
+type d6DirectBindingAuthority struct{}
+
+func (d6DirectBindingAuthority) CheckBindings(_ context.Context, actor access.Actor, queries []service.BindingQuery) ([]service.BindingResult, error) {
+	want := service.BindingQuery{
+		Address: store.Address{AccountID: fixtureAccount, ProjectID: fixtureProject, ApplicationID: fixtureApplication, EnvironmentID: fixtureEnvironment},
+		RPC:     ioriv1.EnvironmentService_ReplaceSpec_FullMethodName, ComponentID: "catalog", Kind: "database", EnvName: "DATABASE_URL",
+		SourceID: "d6-database", Version: "db-3", Key: "url",
+	}
+	if actor.SubjectID != "user:dl01" || !slices.Equal(queries, []service.BindingQuery{want}) {
+		return nil, access.ErrUnavailable
+	}
+	return []service.BindingResult{{Query: want, Available: true}}, nil
+}
+
+func d6ProfilePlan(t *testing.T, target *ioriv1.ControllerTarget, owner store.FenceTarget, facts *statusOwnerSnapshot, direct bool) (effectreadback.WorkloadPlan, string) {
+	t.Helper()
+	component := target.GetCurrent().GetSpec().GetComponents()[0]
+	instance := &facts.instance
+	instance.ProfileID, instance.WorkloadUID, instance.LaunchPlanDigest = "d6-profile", "deployment-1", instance.AppliedFingerprint
+	plan := effectreadback.WorkloadPlan{
+		Scope: facts.scope, Target: owner, ComponentID: component.GetComponentId(), ProfileID: instance.ProfileID,
+		ClusterID: instance.Backend.ClusterID, NamespaceUID: instance.Backend.NamespaceUID, ServiceAccountUID: "service-account-1",
+		VaultAuthMount: "auth/kubernetes", VaultRole: "d6-vault-profile", VaultAudience: "vault:d6-profile",
+		ACLDigest: instance.AppliedFingerprint, LaunchPlanDigest: instance.LaunchPlanDigest, ProfileDigest: instance.AppliedFingerprint,
+	}
+	if !direct {
+		return plan, ""
+	}
+	binding := component.GetBindings()[0]
+	plan.Bindings = []statusevidence.Binding{{Kind: binding.GetKind(), ID: binding.GetRef().GetId(),
+		Version: binding.GetRef().GetVersion(), Slot: binding.GetEnvName()}}
+	plan.Render = []effectreadback.WorkloadRenderBinding{{Slot: binding.GetEnvName(), EnvName: binding.GetEnvName(),
+		VaultDataPath: "workloads/data/d6-database", VaultKVVersion: 3, Key: binding.GetKey(), FileName: "database-url"}}
+	plan.VaultAuthMount, plan.VaultRole = "", ""
+	plan.DirectDelivery = &effectreadback.DirectDeliveryPlan{
+		ConfigMap: "d6-delivery", MaterialDigest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("d6-material"))),
+		SubjectTokenAudience: "kaname:d6-subject",
+	}
+	image := registry.LaunchImage{
+		Reference: component.GetImage(), Platform: "linux/amd64", ManifestDigest: instance.RuntimeImageDigest,
+		ConfigDigest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("d6-image-config"))),
+	}
+	carrier := "registry.example.com/shop/launcher@sha256:" + strings.Repeat("c", 64)
+	argv := []string{"/catalog"}
+	agentDigest, err := deploymentrender.LaunchPlanDigest(image, carrier, plan.Render, argv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.LaunchPlanDigest, err = deploymentrender.DirectLaunchPlanDigest(image, carrier, plan.Render, argv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance.LaunchPlanDigest, instance.Bindings = plan.LaunchPlanDigest, slices.Clone(plan.Bindings)
+	return plan, agentDigest
 }
 
 func d6SnapshotDatabase(t *testing.T, socket string) *workloadreadback.PostgresStore {
@@ -390,15 +544,12 @@ func d6SnapshotDatabase(t *testing.T, socket string) *workloadreadback.PostgresS
 func publishD6Snapshot(t *testing.T, client *effectreadback.WorkloadPublishClient, placement *d6Placement, facts *statusOwnerSnapshot) {
 	t.Helper()
 	instance := facts.instance
-	instance.ProfileID = "d6-profile"
-	instance.WorkloadUID = "deployment-1"
-	instance.LaunchPlanDigest = instance.AppliedFingerprint
 	snapshot, err := effectreadback.NewNativeWorkloadSnapshot(effectreadback.NativeWorkloadSnapshotInput{
 		WorkloadSelection: effectreadback.WorkloadSelection{
 			InstallationID: fenceAudience, Scope: placement.scope, TargetID: placement.target.TargetID,
 			ComponentID: placement.component, InstanceIDs: []string{instance.InstanceID},
 		},
-		SnapshotID: "d6-workload-snapshot", MeasuredAt: facts.observed, ValidFrom: facts.observed,
+		SnapshotID: fmt.Sprintf("d6-workload-snapshot-%d", facts.observed.UnixMilli()), MeasuredAt: facts.observed, ValidFrom: facts.observed,
 		ValidThrough: facts.observed, ClusterID: instance.Backend.ClusterID, NamespaceUID: instance.Backend.NamespaceUID, ResourceVersion: "list-version",
 		Instances: []effectreadback.NativeWorkloadInstance{{Instance: instance, PodResourceVersion: "pod-version", NodeUID: "node-1",
 			ContainerID: "containerd://container-1", RuntimeStateVersion: "runtime-version"}},

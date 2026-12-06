@@ -96,11 +96,17 @@ func profileOwnerValue(plan *WorkloadPlan, query WorkloadProfileQuery, now time.
 	for _, binding := range plan.Bindings {
 		bindings = append(bindings, bindingData{Kind: binding.Kind, ID: binding.ID, Version: binding.Version, Slot: binding.Slot})
 	}
-	data, err := json.Marshal(workloadProfileData{
+	profile := workloadProfileData{
 		ProfileID: plan.ProfileID, ClusterID: plan.ClusterID, NamespaceUID: plan.NamespaceUID, ServiceAccountUID: plan.ServiceAccountUID,
 		VaultAuthMount: plan.VaultAuthMount, VaultRole: plan.VaultRole, VaultAudience: plan.VaultAudience,
 		ACLDigest: plan.ACLDigest, LaunchPlanDigest: plan.LaunchPlanDigest, ProfileDigest: plan.ProfileDigest, Bindings: bindings,
-	})
+	}
+	if direct := plan.DirectDelivery; direct != nil {
+		profile.DirectDelivery = &directWorkloadProfileData{
+			MaterialDigest: direct.MaterialDigest, SubjectTokenAudience: direct.SubjectTokenAudience,
+		}
+	}
+	data, err := json.Marshal(profile)
 	if err != nil {
 		return nil
 	}

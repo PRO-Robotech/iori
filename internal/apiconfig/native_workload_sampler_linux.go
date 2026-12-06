@@ -71,7 +71,7 @@ type nativeWorkloadRoute struct {
 }
 
 type nativeWorkloadTransports struct {
-	controller, plan, profile, birth, publisher ownerhttp.Config
+	controller, plan, profile, projection, birth, publisher ownerhttp.Config
 }
 
 const nativeEtcdMonotonicPodVersions = "native-etcd-monotonic"
@@ -157,7 +157,7 @@ func OpenNativeWorkloadSampler(path string) (sampler *workloadobservation.Snapsh
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	profiles, closeProfiles, err := cfg.ProfileAuthority.loadWithTransport(cfg.InstallationID, budget, transports.profile)
+	profiles, closeProfiles, err := cfg.ProfileAuthority.loadWithTransport(cfg.InstallationID, budget, transports.profile, transports.projection)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -202,10 +202,19 @@ func (cfg nativeWorkloadSamplerConfig) validate(budget time.Duration) error {
 		cfg.ProfileAuthority.TargetID != cfg.SlotTargetID || cfg.ProfileAuthority.ClusterID != cfg.Slot.ClusterID {
 		return errors.New("native workload profile authority must match the installed workload slot and Kubernetes API")
 	}
-	vaultOrigin, renderErr := ioriclient.NormalizeOrigin(cfg.Render.VaultAddress)
-	profileVaultOrigin, vaultErr := ioriclient.NormalizeOrigin(cfg.ProfileAuthority.Vault.Origin)
-	if renderErr != nil || vaultErr != nil || vaultOrigin != profileVaultOrigin || cfg.ProfileAuthority.Vault.Namespace != "" {
-		return errors.New("native workload profile authority must match the rendered Vault origin and root namespace")
+	if cfg.ProfileAuthority.DirectProjection != nil {
+		if cfg.ProfileAuthority.Vault != nil || cfg.Render.VaultAddress != "" || cfg.Render.VaultAgentImage != "" {
+			return errors.New("native direct workload profile requires direct rendering")
+		}
+	} else {
+		if cfg.ProfileAuthority.Vault == nil {
+			return errors.New("native workload sampler requires a profile verification mode")
+		}
+		vaultOrigin, renderErr := ioriclient.NormalizeOrigin(cfg.Render.VaultAddress)
+		profileVaultOrigin, vaultErr := ioriclient.NormalizeOrigin(cfg.ProfileAuthority.Vault.Origin)
+		if renderErr != nil || vaultErr != nil || vaultOrigin != profileVaultOrigin || cfg.ProfileAuthority.Vault.Namespace != "" {
+			return errors.New("native workload profile authority must match the rendered Vault origin and root namespace")
+		}
 	}
 	if cfg.Runtime.PeerUID == nil || uint64(*cfg.Runtime.PeerUID) > math.MaxUint32 ||
 		!validMaterialPath(cfg.Runtime.ScopeFile) || !nativeExecutableHash.MatchString(cfg.Runtime.LauncherSHA256) {
@@ -216,15 +225,19 @@ func (cfg nativeWorkloadSamplerConfig) validate(budget time.Duration) error {
 
 func (cfg nativeWorkloadSamplerConfig) loadTransports(budget time.Duration) (nativeWorkloadTransports, error) {
 	var result nativeWorkloadTransports
-	upstreams := [...]struct {
+	type upstream struct {
 		owner  ReadOwner
 		config *ownerhttp.Config
-	}{
+	}
+	upstreams := []upstream{
 		{cfg.Controller.Connection, &result.controller},
 		{cfg.PlanOwner, &result.plan},
 		{cfg.ProfileAuthority.PlanOwner, &result.profile},
 		{cfg.Runtime.BirthOwner, &result.birth},
 		{cfg.Publisher, &result.publisher},
+	}
+	if cfg.ProfileAuthority.DirectProjection != nil {
+		upstreams = append(upstreams, upstream{cfg.ProfileAuthority.DirectProjection.Owner, &result.projection})
 	}
 	publishOrigin, err := ioriclient.NormalizeOrigin(cfg.Publisher.Origin)
 	if err != nil {
