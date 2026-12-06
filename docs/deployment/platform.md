@@ -438,6 +438,10 @@ Kubernetes-читателю дайте точечный `get` на Namespace а�
 
 В `fenceOwners` закрепите для каждого `targetId` адрес и mTLS действующего владельца ограждения (`origin`, `peerUri`, `tls`). Удостоверение этого исходящего чтения отличается от всех клиентских удостоверений сервиса планов. Владелец ограждения подтверждает точный защищённый инвентарь для активных `g/r` и выпускает свежие наблюдения из журнала эффектов. В `profileAuthorities[].planOwner` сервиса чтения истории укажите `iori-workload-plan-owner` с отдельной парой для чтения.
 
+Для прямой доставки добавьте `directMaterials.<targetId>` с `clusterId`, `kubernetes.origin`, `kubernetes.caFile`, `kubernetes.readTokenFile`, а также `ioriKvMount`, `kanameOrigin`, `vaultOrigin`, `vaultNamespace`, `issuer` и `keyId`. Для `kanameCaDigest`, `vaultCaDigest` и `signingKeyDigest` закрепите SHA-256 доверенных файлов в формате `sha256:<hex>`. Возьмите эти пины из конфигурации площадки. В `subjects` закрепите канонический субъект Kaname формата `service_account:<id>` по ключу `accountId/applicationId`. Для каждого прямого target обязателен соответствующий `fenceOwners.<targetId>`.
+
+Дайте выделенному Kubernetes-читателю `get` на Namespace аккаунта, ServiceAccount приложения и запланированные ConfigMap по точным ресурсным именам. Namespace проверяется через кластерный API. Для ServiceAccount и ConfigMap используйте `Role` в namespace аккаунта. Выделенное удостоверение читателя не даёт допуска к Vault или записи в Kubernetes. Разрешите egress владельца планов к закреплённому API кластера. Перед включением прямого допуска обновите установленные approval и выдавайте их по подтверждённым планам владельца. Перед откатом владельца планов на редакцию без `directMaterials` закройте публикацию и допуск новых прямых Pod до восстановления этой проверки. [Проверка материала](../product/production/vault-contract.md#прямая-доставка-значений-в-pod)
+
 ```bash
 python3 scripts/render-release-components.py workload-plan-owner --release "$IORI_BUNDLE/release.json" \
   --namespace "$IORI_NAMESPACE" --image-repository "$IORI_WORKLOAD_PLAN_OWNER_REPOSITORY" > workload-plan-owner-k8s.json

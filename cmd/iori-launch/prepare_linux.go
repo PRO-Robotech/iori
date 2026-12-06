@@ -4,22 +4,14 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"crypto/rsa"
-	"crypto/x509"
-	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"reflect"
 	"strconv"
-	"strings"
 
-	"github.com/gowebpki/jcs"
 	"golang.org/x/sys/unix"
 
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
@@ -27,28 +19,17 @@ import (
 )
 
 const (
-	maxDeliveryConfigBytes = 256 << 10
-	maxDeliveryTrustBytes  = 1 << 20
-	maxAssertionBytes      = 16 << 10
-	maxPodUIDBytes         = 64
+	maxDeliveryTrustBytes = 1 << 20
+	maxAssertionBytes     = 16 << 10
+	maxPodUIDBytes        = 64
 )
 
 var (
 	errDeliveryConfig = errors.New("invalid protected value delivery configuration")
 	errDeliveryInput  = errors.New("protected value delivery file is unavailable or invalid")
-	errDeliveryTrust  = errors.New("invalid protected value delivery trust material")
 	errDeliveryDigest = errors.New("protected value delivery material differs from the approved plan")
 	errDelivery       = errors.New("protected workload value delivery failed")
 )
-
-type deliveryFileConfig struct {
-	Delivery            workloaddelivery.Config `json:"delivery"`
-	KanameCAFile        string                  `json:"kanameCAFile"`
-	VaultCAFile         string                  `json:"vaultCAFile"`
-	KanamePublicKeyFile string                  `json:"kanamePublicKeyFile"`
-	PodUIDFile          string                  `json:"podUIDFile"`
-	AssertionFile       string                  `json:"assertionFile"`
-}
 
 func prepareValueFiles(args []string) error {
 	if len(args) != 2 || args[0] != workloaddelivery.ConfigFile || !workloaddelivery.ValidMaterialDigest(args[1]) {
@@ -57,16 +38,13 @@ func prepareValueFiles(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, unix.SIGTERM)
 	defer stop()
 
-	raw, err := readDeliveryInput(args[0], maxDeliveryConfigBytes)
+	raw, err := readDeliveryInput(args[0], workloaddelivery.MaxFileConfigBytes)
 	if err != nil {
 		return errDeliveryConfig
 	}
 	defer clear(raw)
-	config, err := decodeDeliveryConfig(raw)
-	if err != nil {
-		return err
-	}
-	if !config.approvedPaths() {
+	config, err := workloaddelivery.DecodeFileConfig(raw)
+	if err != nil || !config.ApprovedPaths() {
 		return errDeliveryConfig
 	}
 	trust, err := readDeliveryTrust(config, raw, args[1])
@@ -98,51 +76,6 @@ func prepareValueFiles(args []string) error {
 	return publishPreparedValues(volume, values)
 }
 
-func (config deliveryFileConfig) approvedPaths() bool {
-	return config.KanameCAFile == workloaddelivery.InputMount+"/"+workloaddelivery.KanameCAFileName &&
-		config.VaultCAFile == workloaddelivery.InputMount+"/"+workloaddelivery.VaultCAFileName &&
-		config.KanamePublicKeyFile == workloaddelivery.InputMount+"/"+workloaddelivery.SigningKeyFileName &&
-		config.PodUIDFile == workloaddelivery.InputMount+"/"+workloaddelivery.PodUIDFileName &&
-		config.AssertionFile == workloaddelivery.InputMount+"/"+workloaddelivery.TokenFileName
-}
-
-func decodeDeliveryConfig(raw []byte) (deliveryFileConfig, error) {
-	var config deliveryFileConfig
-	// Validate duplicate names and Unicode without using the JCS output to
-	// decode Vault versions, since JCS represents numbers as float64.
-	canonical, err := jcs.Transform(raw)
-	clear(canonical)
-	if err != nil || json.Unmarshal(raw, &config) != nil || config.Delivery.Bindings == nil {
-		return deliveryFileConfig{}, errDeliveryConfig
-	}
-	// An exact typed round trip rejects unknown, missing, null and case-folded
-	// properties at all levels. Decode numbers without losing int64 precision.
-	encoded, err := json.Marshal(config)
-	if err != nil || !reflect.DeepEqual(deliveryConfigObject(raw), deliveryConfigObject(encoded)) {
-		return deliveryFileConfig{}, errDeliveryConfig
-	}
-	paths := []string{config.KanameCAFile, config.VaultCAFile, config.KanamePublicKeyFile, config.PodUIDFile, config.AssertionFile}
-	for _, path := range paths {
-		if !validDeliveryPath(path) {
-			return deliveryFileConfig{}, errDeliveryConfig
-		}
-	}
-	return config, nil
-}
-
-func deliveryConfigObject(raw []byte) map[string]any {
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	var object map[string]any
-	_ = decoder.Decode(&object) // The caller has validated the JSON syntax.
-	return object
-}
-
-func validDeliveryPath(path string) bool {
-	return filepath.IsAbs(path) && path != "/" && filepath.Clean(path) == path && len(path) <= 4096 &&
-		!strings.ContainsAny(path, "\x00\r\n")
-}
-
 func readDeliveryInput(path string, limit int) ([]byte, error) {
 	fd, err := openDeliveryInput(path, limit)
 	if err != nil {
@@ -161,7 +94,7 @@ func readDeliveryInput(path string, limit int) ([]byte, error) {
 }
 
 func openDeliveryInput(path string, limit int) (int, error) {
-	if !validDeliveryPath(path) {
+	if !workloaddelivery.ValidInputPath(path) {
 		return -1, errDeliveryInput
 	}
 	mount := filepath.Dir(path)
@@ -228,7 +161,7 @@ func readPinnedFile(fd, limit int) ([]byte, error) {
 	return raw, nil
 }
 
-func readDeliveryTrust(config deliveryFileConfig, configBytes []byte, digest string) (workloaddelivery.Trust, error) {
+func readDeliveryTrust(config workloaddelivery.FileConfig, configBytes []byte, digest string) (workloaddelivery.Trust, error) {
 	kanameCA, err := readDeliveryInput(config.KanameCAFile, maxDeliveryTrustBytes)
 	if err != nil {
 		return workloaddelivery.Trust{}, err
@@ -248,40 +181,5 @@ func decodeApprovedDeliveryTrust(config, kanameCA, vaultCA, signingKey []byte, d
 	if workloaddelivery.MaterialDigest(config, kanameCA, vaultCA, signingKey) != digest {
 		return workloaddelivery.Trust{}, errDeliveryDigest
 	}
-	kaname, err := decodeDeliveryRoots(kanameCA)
-	if err != nil {
-		return workloaddelivery.Trust{}, err
-	}
-	vault, err := decodeDeliveryRoots(vaultCA)
-	if err != nil {
-		return workloaddelivery.Trust{}, err
-	}
-	key, err := parseDeliveryKey(signingKey)
-	if err != nil {
-		return workloaddelivery.Trust{}, err
-	}
-	return workloaddelivery.Trust{KanameRootCAs: kaname, VaultRootCAs: vault, SigningKey: key}, nil
-}
-
-func decodeDeliveryRoots(raw []byte) (*x509.CertPool, error) {
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(raw) {
-		return nil, errDeliveryTrust
-	}
-	return roots, nil
-}
-
-func parseDeliveryKey(raw []byte) (*rsa.PublicKey, error) {
-	raw = bytes.TrimSpace(raw)
-	block, rest := pem.Decode(raw)
-	if block == nil || !bytes.HasPrefix(raw, []byte("-----BEGIN PUBLIC KEY-----")) ||
-		bytes.Count(raw, []byte("-----BEGIN")) != 1 || block.Type != "PUBLIC KEY" || len(block.Headers) != 0 || len(bytes.TrimSpace(rest)) != 0 {
-		return nil, errDeliveryTrust
-	}
-	public, err := x509.ParsePKIXPublicKey(block.Bytes)
-	key, ok := public.(*rsa.PublicKey)
-	if err != nil || !ok || key.N.BitLen() < 2048 || key.E < 3 || key.E%2 == 0 {
-		return nil, errDeliveryTrust
-	}
-	return key, nil
+	return workloaddelivery.DecodeTrust(kanameCA, vaultCA, signingKey)
 }

@@ -103,27 +103,7 @@ func (entry workloadProfileAuthority) loadWithTransport(installation string, bud
 	if (entry.Vault == nil) == (entry.DirectProjection == nil) {
 		return nil, nil, errors.New("workload profile requires one Vault verification mode")
 	}
-	if !validMaterialPath(entry.Kubernetes.ReadTokenFile) {
-		return nil, nil, errors.New("invalid Kubernetes workload identity reader credential path")
-	}
-	kubeRoots, err := LoadRoots(entry.Kubernetes.CAFile)
-	if err != nil {
-		return nil, nil, errors.New("cannot load workload profile Kubernetes CA")
-	}
-	identity, err := kubeobserve.NewProfileIdentityReader(kubeobserve.ProfileIdentityConfig{
-		ClusterID: entry.ClusterID, Origin: entry.Kubernetes.Origin, RootCAs: kubeRoots, Timeout: budget,
-		Credentials: func(ctx context.Context) (string, error) {
-			if err := ctx.Err(); err != nil {
-				return "", err
-			}
-			raw, err := readMaterial(entry.Kubernetes.ReadTokenFile, 16<<10, true)
-			defer clear(raw)
-			if err != nil {
-				return "", errors.New("cannot load workload profile Kubernetes reader credential")
-			}
-			return string(bytes.TrimSpace(raw)), nil
-		},
-	})
+	identity, err := entry.Kubernetes.load(entry.ClusterID, budget)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -168,6 +148,30 @@ func (entry workloadProfileAuthority) loadWithTransport(installation string, bud
 		return nil, nil, err
 	}
 	return reader, closeVerifier, nil
+}
+
+func (cfg workloadKubernetesReader) load(cluster string, budget time.Duration) (*kubeobserve.ProfileIdentityReader, error) {
+	if !validMaterialPath(cfg.ReadTokenFile) {
+		return nil, errors.New("invalid Kubernetes workload identity reader credential path")
+	}
+	kubeRoots, err := LoadRoots(cfg.CAFile)
+	if err != nil {
+		return nil, errors.New("cannot load workload profile Kubernetes CA")
+	}
+	return kubeobserve.NewProfileIdentityReader(kubeobserve.ProfileIdentityConfig{
+		ClusterID: cluster, Origin: cfg.Origin, RootCAs: kubeRoots, Timeout: budget,
+		Credentials: func(ctx context.Context) (string, error) {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			raw, err := readMaterial(cfg.ReadTokenFile, 16<<10, true)
+			defer clear(raw)
+			if err != nil {
+				return "", errors.New("cannot load workload profile Kubernetes reader credential")
+			}
+			return string(bytes.TrimSpace(raw)), nil
+		},
+	})
 }
 
 func (entry workloadProfileAuthority) loadDirectProjection(plan effectreadback.WorkloadPlanConfig, transport ownerhttp.Config) (effectreadback.WorkloadProfileVerifier, error) {

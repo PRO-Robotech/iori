@@ -93,12 +93,23 @@ type Value struct {
 }
 
 func deliveryReferences(c Config, trust Trust, podUID string, assertion []byte) ([]Reference, error) {
-	if c.Version != configVersion || !validScope(c.Scope) || !jwsv1.ValidJTI(podUID) ||
-		len(assertion) > 16<<10 || !compactJWT.Match(assertion) ||
-		!validTrust(trust.KanameRootCAs) || !validTrust(trust.VaultRootCAs) || !validWorkloadGrantKey(trust.SigningKey) ||
-		!validOrigin(c.KanameOrigin, "") || !validOrigin(c.VaultOrigin, c.Scope.VaultNamespace) ||
+	if !jwsv1.ValidJTI(podUID) || len(assertion) > 16<<10 || !compactJWT.Match(assertion) ||
+		!validTrust(trust.KanameRootCAs) || !validTrust(trust.VaultRootCAs) || !validWorkloadGrantKey(trust.SigningKey) {
+		return nil, ErrConfig
+	}
+	return c.references()
+}
+
+// Validate checks the delivery configuration independently of a Pod credential.
+func (c Config) Validate() error {
+	_, err := c.references()
+	return err
+}
+
+func (c Config) references() ([]Reference, error) {
+	if c.Version != configVersion || !validScope(c.Scope) || !validOrigin(c.KanameOrigin, "") || !validOrigin(c.VaultOrigin, c.Scope.VaultNamespace) ||
 		!validTrustName(c.SubjectTokenAudience) || !validTrustName(c.VaultAudience) || c.SubjectTokenAudience == c.VaultAudience ||
-		!validTrustName(c.Issuer) || !jwsv1.ValidID(c.KeyID) || !validSubject(c.SubjectID) ||
+		!validTrustName(c.Issuer) || !jwsv1.ValidID(c.KeyID) || !ValidSubjectID(c.SubjectID) ||
 		len(c.Bindings) == 0 || len(c.Bindings) > maxBindings {
 		return nil, ErrConfig
 	}
@@ -130,7 +141,8 @@ func validScope(s Scope) bool {
 		positiveDecimal(s.AssignmentGeneration) && positiveDecimal(s.Revision)
 }
 
-func validSubject(subject string) bool {
+// ValidSubjectID checks a Kaname service account subject.
+func ValidSubjectID(subject string) bool {
 	id, ok := strings.CutPrefix(subject, "service_account:")
 	return ok && jwsv1.ValidID(id)
 }

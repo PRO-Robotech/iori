@@ -196,14 +196,19 @@ func decodeWorkloadPlan(value *wireValue, query WorkloadPlanQuery, target store.
 	if err != nil || !pinnedWorkloadRender(data.Render) {
 		return nil, errMalformedEvidence
 	}
+	plan := data.workloadPlan(query.Scope, target, query.ComponentID, bindings)
+	plan.SnapshotID, plan.MeasuredAt, plan.ReadAt = value.SnapshotID, value.MeasuredAt.Time, value.ReadAt.Time
+	return plan, nil
+}
+
+func (data workloadPlanData) workloadPlan(scope statusevidence.Scope, target store.FenceTarget, component string, bindings []statusevidence.Binding) *WorkloadPlan {
 	return &WorkloadPlan{
-		Scope: query.Scope, Target: target, ComponentID: query.ComponentID, ProfileID: data.ProfileID,
+		Scope: scope, Target: target, ComponentID: component, ProfileID: data.ProfileID,
 		ClusterID: data.ClusterID, NamespaceUID: data.NamespaceUID, ServiceAccountUID: data.ServiceAccountUID,
 		VaultAuthMount: data.VaultAuthMount, VaultRole: data.VaultRole, VaultAudience: data.VaultAudience,
 		ACLDigest: data.ACLDigest, LaunchPlanDigest: data.LaunchPlanDigest, ProfileDigest: data.ProfileDigest,
-		SnapshotID: value.SnapshotID, MeasuredAt: value.MeasuredAt.Time, ReadAt: value.ReadAt.Time,
 		Bindings: bindings, Render: data.Render, DirectDelivery: data.DirectDelivery,
-	}, nil
+	}
 }
 
 func decodeWorkloadPlanData(raw []byte, profileID string) (workloadPlanData, []statusevidence.Binding, error) {

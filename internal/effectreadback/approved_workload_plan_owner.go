@@ -37,11 +37,15 @@ type WorkloadPlanOwnerConfig struct {
 	Readers        []WorkloadPlanPeer
 	Provisioners   []WorkloadPlanPeer
 	Fences         map[string]WorkloadFenceReader // Keyed by workload target ID.
+	// DirectMaterials independently checks the Kubernetes identity and delivery
+	// material. Its keys identify the targets that require direct delivery.
+	DirectMaterials map[string]WorkloadProfileVerifier
 }
 
 type approvedWorkloadPlanOwner struct {
-	store  ApprovedWorkloadPlanStore
-	fences map[string]WorkloadFenceReader
+	store           ApprovedWorkloadPlanStore
+	fences          map[string]WorkloadFenceReader
+	directMaterials map[string]WorkloadProfileVerifier
 }
 
 // NewWorkloadPlanOwner returns separate read and provisioner handlers. Both
@@ -59,6 +63,13 @@ func NewWorkloadPlanOwner(config WorkloadPlanOwnerConfig, storage ApprovedWorklo
 			return nil, nil, errOwnerConfig
 		}
 		fences[target] = reader
+	}
+	directMaterials := make(map[string]WorkloadProfileVerifier, len(config.DirectMaterials))
+	for target, verifier := range config.DirectMaterials {
+		if fences[target] == nil || verifier == nil {
+			return nil, nil, errOwnerConfig
+		}
+		directMaterials[target] = verifier
 	}
 	readers := make(map[string]*workloadAccess, len(config.Readers))
 	provisioners := make(map[string]*workloadAccess, len(config.Provisioners))
@@ -86,7 +97,7 @@ func NewWorkloadPlanOwner(config WorkloadPlanOwnerConfig, storage ApprovedWorklo
 			group.access[peer.PeerURI] = access
 		}
 	}
-	owner := &approvedWorkloadPlanOwner{store: storage, fences: fences}
+	owner := &approvedWorkloadPlanOwner{store: storage, fences: fences, directMaterials: directMaterials}
 	return workloadAuthorityHandler(workloadReadbackPath, config.Timeout, readers, owner.read),
 		workloadAuthorityHandler(approvedPlanPublishPath, config.Timeout, provisioners, owner.publish), nil
 }
@@ -158,9 +169,31 @@ func (o *approvedWorkloadPlanOwner) publish(ctx context.Context, w http.Response
 		http.Error(w, "invalid plan publication", http.StatusBadRequest)
 		return
 	}
+	planData, bindings, err := decodeWorkloadPlanData(data, selection.ProfileID)
+	if err != nil {
+		planOwnerUnavailable(w)
+		return
+	}
 	before, err := o.fence(ctx, selection)
 	if err != nil {
 		planOwnerUnavailable(w)
+		return
+	}
+	plan := planData.workloadPlan(selection.Scope, selection.Target, selection.ComponentID, bindings)
+	matches, err := o.verifyWorkloadPlanMaterial(ctx, plan)
+	if err != nil {
+		planOwnerUnavailable(w)
+		return
+	}
+	if plan.DirectDelivery != nil {
+		checked, err := o.fence(ctx, selection)
+		if err != nil || before.InventoryDigest != checked.InventoryDigest {
+			planOwnerUnavailable(w)
+			return
+		}
+	}
+	if !matches {
+		http.Error(w, "workload delivery material does not match the plan", http.StatusUnprocessableEntity)
 		return
 	}
 	record.Data = data
@@ -294,6 +327,17 @@ func (o *approvedWorkloadPlanOwner) fence(ctx context.Context, selection Workloa
 	return state, nil
 }
 
+func (o *approvedWorkloadPlanOwner) verifyWorkloadPlanMaterial(ctx context.Context, plan *WorkloadPlan) (bool, error) {
+	verifier := o.directMaterials[plan.Target.TargetID]
+	if plan.DirectDelivery == nil {
+		return verifier == nil, nil
+	}
+	if verifier == nil {
+		return false, errOwnerUnavailable
+	}
+	return verifier(ctx, plan)
+}
+
 func (o *approvedWorkloadPlanOwner) readItem(ctx context.Context, item workloadReadItem, selection WorkloadProfileQuery) wireResult {
 	result := wireResult{ItemID: item.ItemID, Target: item.Target, Kind: item.Kind, Result: statusevidence.Unavailable}
 	before, err := o.fence(ctx, selection)
@@ -314,13 +358,32 @@ func (o *approvedWorkloadPlanOwner) readItem(ctx context.Context, item workloadR
 	if err != nil {
 		return result
 	}
+	var value *wireValue
+	matches := false
+	if plan != nil {
+		value = approvedPlanValue(*plan, selection)
+		if value == nil {
+			return result
+		}
+		sealed := plan.Selection
+		decoded, err := decodeWorkloadPlan(value, WorkloadPlanQuery{
+			Scope: sealed.Scope, ComponentID: sealed.ComponentID, ProfileID: sealed.ProfileID,
+		}, sealed.Target)
+		if err != nil {
+			return result
+		}
+		matches, err = o.verifyWorkloadPlanMaterial(ctx, decoded)
+		if err != nil {
+			return result
+		}
+	}
 	after, err := o.fence(ctx, selection)
 	if err != nil || before.InventoryDigest != after.InventoryDigest || ctx.Err() != nil {
 		return result
 	}
-	if plan == nil {
+	if !matches {
 		result.Result = statusevidence.MissingOrMismatch
-	} else if value := approvedPlanValue(*plan, selection); value != nil {
+	} else {
 		result.Result, result.Value = statusevidence.Confirmed, value
 	}
 	return result

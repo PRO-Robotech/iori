@@ -1,0 +1,75 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package workloaddelivery
+
+import (
+	"bytes"
+	"encoding/json"
+	"path"
+	"reflect"
+	"strings"
+
+	"github.com/gowebpki/jcs"
+)
+
+const MaxFileConfigBytes = 256 << 10
+
+// FileConfig describes the immutable delivery.json projected by admission.
+type FileConfig struct {
+	Delivery            Config `json:"delivery"`
+	KanameCAFile        string `json:"kanameCAFile"`
+	VaultCAFile         string `json:"vaultCAFile"`
+	KanamePublicKeyFile string `json:"kanamePublicKeyFile"`
+	PodUIDFile          string `json:"podUIDFile"`
+	AssertionFile       string `json:"assertionFile"`
+}
+
+func (config FileConfig) ApprovedPaths() bool {
+	return config.KanameCAFile == InputMount+"/"+KanameCAFileName &&
+		config.VaultCAFile == InputMount+"/"+VaultCAFileName &&
+		config.KanamePublicKeyFile == InputMount+"/"+SigningKeyFileName &&
+		config.PodUIDFile == InputMount+"/"+PodUIDFileName &&
+		config.AssertionFile == InputMount+"/"+TokenFileName
+}
+
+// DecodeFileConfig validates the exact shape shared by the plan owner and launcher.
+func DecodeFileConfig(raw []byte) (FileConfig, error) {
+	var config FileConfig
+	if len(raw) > MaxFileConfigBytes {
+		return config, ErrConfig
+	}
+	// Validate duplicate names and Unicode without using the JCS output to
+	// decode Vault versions, since JCS represents numbers as float64.
+	canonical, err := jcs.Transform(raw)
+	clear(canonical)
+	if err != nil || json.Unmarshal(raw, &config) != nil || config.Delivery.Bindings == nil {
+		return FileConfig{}, ErrConfig
+	}
+	// An exact typed round trip rejects unknown, missing, null and case-folded
+	// properties at all levels. Decode numbers without losing int64 precision.
+	encoded, err := json.Marshal(config)
+	if err != nil || !reflect.DeepEqual(deliveryConfigObject(raw), deliveryConfigObject(encoded)) {
+		return FileConfig{}, ErrConfig
+	}
+	paths := []string{config.KanameCAFile, config.VaultCAFile, config.KanamePublicKeyFile, config.PodUIDFile, config.AssertionFile}
+	for _, path := range paths {
+		if !ValidInputPath(path) {
+			return FileConfig{}, ErrConfig
+		}
+	}
+	return config, nil
+}
+
+func deliveryConfigObject(raw []byte) map[string]any {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var object map[string]any
+	_ = decoder.Decode(&object) // The caller has validated the JSON syntax.
+	return object
+}
+
+func ValidInputPath(name string) bool {
+	return path.IsAbs(name) && name != "/" && path.Clean(name) == name && len(name) <= 4096 &&
+		!strings.ContainsAny(name, "\x00\r\n")
+}

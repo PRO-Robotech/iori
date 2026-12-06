@@ -17,16 +17,17 @@ import (
 )
 
 type workloadPlanOwnerConfiguration struct {
-	Version        int                               `json:"version"`
-	InstallationID string                            `json:"installationId"`
-	Timeout        Duration                          `json:"timeout"`
-	Reader         ControllerListener                `json:"reader"`
-	Publisher      ControllerListener                `json:"publisher"`
-	Readers        []effectreadback.WorkloadPlanPeer `json:"readers"`
-	Provisioners   []effectreadback.WorkloadPlanPeer `json:"provisioners"`
-	FenceOwners    map[string]ReadOwner              `json:"fenceOwners"`
-	Database       Database                          `json:"database"`
-	WAL            WALConfig                         `json:"wal"`
+	Version         int                                      `json:"version"`
+	InstallationID  string                                   `json:"installationId"`
+	Timeout         Duration                                 `json:"timeout"`
+	Reader          ControllerListener                       `json:"reader"`
+	Publisher       ControllerListener                       `json:"publisher"`
+	Readers         []effectreadback.WorkloadPlanPeer        `json:"readers"`
+	Provisioners    []effectreadback.WorkloadPlanPeer        `json:"provisioners"`
+	FenceOwners     map[string]ReadOwner                     `json:"fenceOwners"`
+	DirectMaterials map[string]workloadPlanMaterialAuthority `json:"directMaterials,omitempty"`
+	Database        Database                                 `json:"database"`
+	WAL             WALConfig                                `json:"wal"`
 }
 
 // OpenWorkloadPlanOwner prepares the external authority for immutable plans.
@@ -57,6 +58,10 @@ func OpenWorkloadPlanOwner(ctx context.Context, path string) (reader, publisher 
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	directMaterials, err := cfg.loadDirectMaterials(budget)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	database, err := cfg.Database.Load()
 	if err != nil {
 		return nil, nil, nil, err
@@ -72,7 +77,7 @@ func OpenWorkloadPlanOwner(ctx context.Context, path string) (reader, publisher 
 		return nil, nil, nil, err
 	}
 	reader.Handler, publisher.Handler, err = effectreadback.NewWorkloadPlanOwner(effectreadback.WorkloadPlanOwnerConfig{
-		InstallationID: cfg.InstallationID, Timeout: budget, Readers: cfg.Readers, Provisioners: cfg.Provisioners, Fences: fences,
+		InstallationID: cfg.InstallationID, Timeout: budget, Readers: cfg.Readers, Provisioners: cfg.Provisioners, Fences: fences, DirectMaterials: directMaterials,
 	}, plans)
 	if err != nil {
 		plans.Close()

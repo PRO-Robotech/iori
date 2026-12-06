@@ -62,7 +62,7 @@ func TestDecodeApprovedDeliveryTrustPinsAllFiles(t *testing.T) {
 }
 
 func TestDecodeDeliveryConfig(t *testing.T) {
-	config := deliveryFileConfig{
+	config := workloaddelivery.FileConfig{
 		Delivery: workloaddelivery.Config{Version: 1, Bindings: []workloaddelivery.Binding{{
 			Reference: workloaddelivery.Reference{Path: "vault/data/config/example/1", Version: "9223372036854775807"},
 			Kind:      "config", Key: "value", FileName: "app.json",
@@ -74,7 +74,7 @@ func TestDecodeDeliveryConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	parsed, err := decodeDeliveryConfig(encoded)
+	parsed, err := workloaddelivery.DecodeFileConfig(encoded)
 	if err != nil || parsed.Delivery.Bindings[0] != config.Delivery.Bindings[0] {
 		t.Fatalf("configuration failed to round trip: %v", err)
 	}
@@ -91,7 +91,7 @@ func TestDecodeDeliveryConfig(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := strings.Replace(string(encoded), tc.from, tc.to, 1)
-			if _, err := decodeDeliveryConfig([]byte(raw)); err != errDeliveryConfig {
+			if _, err := workloaddelivery.DecodeFileConfig([]byte(raw)); err != workloaddelivery.ErrConfig {
 				t.Fatalf("expected generic configuration error, got %v", err)
 			}
 		})
