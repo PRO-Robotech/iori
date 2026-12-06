@@ -65,6 +65,7 @@ func TestReadStatusEvidenceCorroboratesDirectWorkloadProfile(t *testing.T) {
 		edit            [2]string
 		foreignRevision bool
 		emptyBindings   bool
+		emptyInstance   bool
 		want            string
 	}{
 		{name: "exact direct profile", want: statusevidence.Confirmed},
@@ -72,7 +73,8 @@ func TestReadStatusEvidenceCorroboratesDirectWorkloadProfile(t *testing.T) {
 		{name: "different binding version", edit: [2]string{`"version":"2"`, `"version":"3"`}, want: statusevidence.MissingOrMismatch},
 		{name: "foreign scope revision", foreignRevision: true},
 		{name: "foreign profile", edit: [2]string{`"profileId":"profile-1"`, `"profileId":"foreign-profile"`}},
-		{name: "no bindings", emptyBindings: true},
+		{name: "bound instance with empty profile", emptyBindings: true, want: statusevidence.MissingOrMismatch},
+		{name: "instance and profile without bindings", emptyBindings: true, emptyInstance: true, want: statusevidence.Confirmed},
 		{name: "Vault Kubernetes mount", edit: [2]string{`"directDelivery":`, `"vaultAuthMount":"auth/kubernetes","directDelivery":`}},
 		{name: "Vault Kubernetes role", edit: [2]string{`"directDelivery":`, `"vaultRole":"workload-role","directDelivery":`}},
 		{name: "missing Vault audience", edit: [2]string{`"vaultAudience":"urn:iori:role:workload",`, ""}},
@@ -88,6 +90,9 @@ func TestReadStatusEvidenceCorroboratesDirectWorkloadProfile(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			bindings := testStatusProfileBindings()
+			if test.emptyInstance {
+				bindings = []bindingData{}
+			}
 			profileID := statusProfileID
 			instances := []instanceData{testProfileInstance("pod-1", &profileID, bindings, 5, 9)}
 			profileBindings := bindings

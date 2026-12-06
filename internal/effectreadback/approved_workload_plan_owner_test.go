@@ -98,6 +98,32 @@ func TestApprovedDirectDeliveryPlanUsesCanonicalStorageAndReadback(t *testing.T)
 	}
 }
 
+func TestApprovedDirectDeliveryPlanWithExplicitlyEmptyBindingsAndRender(t *testing.T) {
+	query, target := workloadPlanTestQuery(t)
+	selection := WorkloadProfileQuery{InstallationID: "test-installation", Scope: query.Scope, Target: target,
+		ComponentID: query.ComponentID, ProfileID: query.ProfileID}
+	data := profileOwnerTestPlan(selection.ProfileID)
+	data.VaultAuthMount, data.VaultRole = "", ""
+	data.DirectDelivery = &DirectDeliveryPlan{
+		ConfigMap: "workload.delivery", MaterialDigest: testPlanDigest, SubjectTokenAudience: "urn:kaname:exchange",
+	}
+	data.Bindings, data.Render = []bindingData{}, []WorkloadRenderBinding{}
+	raw, err := json.Marshal(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := ApprovedWorkloadPlan{Selection: selection, Data: raw}
+	approved, err := CanonicalApprovedWorkloadPlan(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := CanonicalStoredWorkloadPlan(record)
+	if err != nil || !bytes.Equal(approved, stored) || !bytes.Contains(stored, []byte(`"bindings":[]`)) ||
+		!bytes.Contains(stored, []byte(`"render":[]`)) {
+		t.Fatalf("explicitly empty lists did not survive approval and storage: %v", err)
+	}
+}
+
 func TestApprovedDirectDeliveryPlanRejectsMalformedOrMixedData(t *testing.T) {
 	query, target := workloadPlanTestQuery(t)
 	selection := WorkloadProfileQuery{InstallationID: "test-installation", Scope: query.Scope, Target: target,
@@ -118,7 +144,8 @@ func TestApprovedDirectDeliveryPlanRejectsMalformedOrMixedData(t *testing.T) {
 		{name: "invalid ConfigMap segment", edit: func(data *workloadPlanData) { data.DirectDelivery.ConfigMap = "workload.-delivery" }},
 		{name: "invalid ConfigMap length", edit: func(data *workloadPlanData) { data.DirectDelivery.ConfigMap = strings.Repeat("a", 254) }},
 		{name: "noncanonical digest", edit: func(data *workloadPlanData) { data.DirectDelivery.MaterialDigest = "sha256:" + strings.Repeat("A", 64) }},
-		{name: "empty bindings", edit: func(data *workloadPlanData) { data.Bindings, data.Render = []bindingData{}, []WorkloadRenderBinding{} }},
+		{name: "null bindings and render", edit: func(data *workloadPlanData) { data.Bindings, data.Render = nil, nil }},
+		{name: "empty bindings with a render entry", edit: func(data *workloadPlanData) { data.Bindings = []bindingData{} }},
 		{name: "unpinned binding", edit: func(data *workloadPlanData) { data.Render[0].VaultKVVersion = 0 }},
 		{name: "unexpected direct field", replace: [2]string{`"directDelivery":{`, `"directDelivery":{"other":true,`}},
 		{name: "repeated direct field", replace: [2]string{`"directDelivery":{`, `"directDelivery":{"configMap":"alternate.delivery",`}},

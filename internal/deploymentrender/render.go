@@ -213,7 +213,7 @@ func (r *Renderer) validDeliveryProfile(plan *effectreadback.WorkloadPlan) bool 
 		return r.config.VaultAgentImage != "" && validVaultPath(plan.VaultAuthMount, 255) &&
 			plan.VaultAuthMount != "auth" && identifier.MatchString(plan.VaultRole)
 	}
-	return r.config.ReadOnlyRootFilesystem && r.config.RuntimeClassName != "" && len(plan.Bindings) != 0 &&
+	return r.config.ReadOnlyRootFilesystem && r.config.RuntimeClassName != "" && plan.Bindings != nil && plan.Render != nil &&
 		plan.VaultAuthMount == "" && plan.VaultRole == "" && workloaddelivery.ValidConfigMapName(direct.ConfigMap) &&
 		workloaddelivery.ValidMaterialDigest(direct.MaterialDigest) && direct.SubjectTokenAudience != plan.VaultAudience &&
 		workloaddelivery.ValidSubjectTokenAudience(direct.SubjectTokenAudience) && workloaddelivery.ValidSubjectTokenAudience(plan.VaultAudience)

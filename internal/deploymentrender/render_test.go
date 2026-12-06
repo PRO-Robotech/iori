@@ -150,6 +150,45 @@ func TestRenderDirectDelivery(t *testing.T) {
 	}
 }
 
+func TestRenderDirectDeliveryWithoutBindings(t *testing.T) {
+	cfg, target, plan := directRenderFixture(t)
+	cfg.VaultAgentImage, cfg.VaultAddress, cfg.VaultTLSSecret, cfg.VaultTLSCAFile = "", "", "", ""
+	target.Current.Spec.Components[0].Bindings = nil
+	setSpecDigest(t, target)
+	plan.Bindings, plan.Render = []statusevidence.Binding{}, []effectreadback.WorkloadRenderBinding{}
+	image := cfg.ImageSource.(testImageSource).image
+	var err error
+	plan.LaunchPlanDigest, err = DirectLaunchPlanDigest(image, cfg.CarrierImage, plan.Render, []string{"/app", "literal $(MODE)", "$$", ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	renderer, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	change, err := renderer.Render(t.Context(), cfg.Key, target, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pod map[string]any
+	if err := json.Unmarshal(change.Template, &pod); err != nil {
+		t.Fatal(err)
+	}
+	annotations := pod["metadata"].(map[string]any)["annotations"].(map[string]any)
+	for name := range annotations {
+		if strings.HasPrefix(name, vaultPrefix) {
+			t.Fatalf("rendered a Vault Agent annotation: %s", name)
+		}
+	}
+	if annotations[workloaddelivery.ModeAnnotation] != workloaddelivery.ModeKanameJWT {
+		t.Fatal("rendered a different delivery mode")
+	}
+	app := pod["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
+	if !reflect.DeepEqual(app["args"], []any{"--", "/app", "literal $$(MODE)", "$$$$", ""}) {
+		t.Fatalf("unexpected launch arguments: %v", app["args"])
+	}
+}
+
 func TestRenderRejectsUnapprovedDirectDelivery(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

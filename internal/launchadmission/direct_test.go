@@ -58,6 +58,29 @@ func TestDirectAdmissionInjectsOnlyApprovedInputs(t *testing.T) {
 	}
 }
 
+func TestDirectAdmissionWithNoValueArguments(t *testing.T) {
+	approval := testDirectApproval()
+	approval.ApplicationArgs = []string{"--", "/app/catalog", ""}
+	h := newDirectHandler(t, "", approval)
+	base := directPodFixture(approval)
+	mutation := call(t, h, "/mutate", testRequest(base))
+	if !mutation.Allowed || mutation.PatchType != "JSONPatch" {
+		t.Fatalf("direct deployment with no bindings was rejected: %+v", mutation)
+	}
+	prepared := applyDirectPatch(t, base, mutation.Patch)
+	approved := namedDirectRequest(prepared)
+	if !call(t, h, "/validate", approved).Allowed {
+		t.Fatal("final direct Pod was rejected")
+	}
+	if err := CheckFinalPodWithDirectApproval(approved.Object, approval.Namespace, testCarrier, "", &approval); err != nil {
+		t.Fatalf("read-back rejected the direct launch without bindings: %v", err)
+	}
+	prepared.Spec.Containers[0].Args = append([]string{"--value-file", "UNAPPROVED=1:/vault/secrets/prepared/value.json"}, approval.ApplicationArgs...)
+	if call(t, h, "/validate", namedDirectRequest(prepared)).Allowed {
+		t.Fatal("a value argument was accepted for a launch without bindings")
+	}
+}
+
 func checkDirectProjection(t *testing.T, p pod, approval DirectApproval) {
 	t.Helper()
 	if len(p.Spec.InitContainers) != 2 || len(p.Spec.Containers) != 1 || len(p.Spec.Volumes) != 3 {
@@ -289,7 +312,7 @@ func TestInvalidDirectInstallations(t *testing.T) {
 		func(a *DirectApproval) { a.SubjectTokenAudience = " token audience" },
 		func(a *DirectApproval) { a.AssignmentGeneration = "01" },
 		func(a *DirectApproval) { a.ApplicationImage = "registry.example.com/iori/app:latest" },
-		func(a *DirectApproval) { a.ApplicationArgs = []string{"--", "/app/catalog"} },
+		func(a *DirectApproval) { a.ApplicationArgs = []string{"--"} },
 		func(a *DirectApproval) { a.RuntimeClassName = "" },
 		func(a *DirectApproval) { a.RunAsGroup = 0 },
 		func(a *DirectApproval) { a.RunAsUser = 1 << 31 },

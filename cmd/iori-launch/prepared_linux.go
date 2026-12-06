@@ -36,7 +36,7 @@ var (
 
 func publishPreparedValues(volume *os.File, values []workloaddelivery.Value) error {
 	expected := make(map[string]workloaddelivery.Value, len(values))
-	if len(values) == 0 || len(values) > maxBindings {
+	if values == nil || len(values) > maxBindings {
 		return errPreparedValues
 	}
 	for _, value := range values {
@@ -188,7 +188,7 @@ func checkPreparedValues(root int, expected map[string]workloaddelivery.Value) (
 		return false, errPreparedConflict
 	}
 	names, err := directory.Readdirnames(len(expected) + 1)
-	if err != nil || len(names) != len(expected) {
+	if (err != nil && err != io.EOF) || len(names) != len(expected) {
 		return false, errPreparedConflict
 	}
 	for _, name := range names {

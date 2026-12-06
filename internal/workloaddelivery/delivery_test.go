@@ -44,6 +44,9 @@ func TestDeliverDirectVaultPinnedWorkload(t *testing.T) {
 		wantVault  int32
 	}{
 		{"exact batch", nil, 1, 2},
+		{"explicitly empty bindings", nil, 0, 0},
+		{"missing bindings", ErrConfig, 0, 0},
+		{"empty bindings with shared audience", ErrConfig, 0, 0},
 		{"wrong pod grant", ErrIssuer, 1, 0},
 		{"repeated JTI", ErrIssuer, 1, 0},
 		{"short batch", ErrIssuer, 1, 0},
@@ -148,6 +151,13 @@ func TestDeliverDirectVaultPinnedWorkload(t *testing.T) {
 			defer issuer.Close()
 			c.KanameOrigin, c.VaultOrigin = issuer.URL, vault.URL
 			switch tt.name {
+			case "explicitly empty bindings":
+				c.Bindings = []Binding{}
+			case "missing bindings":
+				c.Bindings = nil
+			case "empty bindings with shared audience":
+				c.Bindings = []Binding{}
+				c.SubjectTokenAudience = c.VaultAudience
 			case "non-versioned API path":
 				c.Bindings[0].Path = "sys/policies"
 			case "ambiguous audience":
@@ -165,7 +175,9 @@ func TestDeliverDirectVaultPinnedWorkload(t *testing.T) {
 				t.Fatalf("delivery error %v, issuer calls %d, Vault calls %d, redirects %d", err, issuerCalls.Load(), vaultCalls.Load(), redirects.Load())
 			}
 			want := []Value(nil)
-			if tt.want == nil {
+			if tt.name == "explicitly empty bindings" {
+				want = []Value{}
+			} else if tt.want == nil {
 				want = []Value{{FileName: "first", Version: 1, Value: "a"}, {FileName: "second", Version: 1, Value: ""},
 					{FileName: "database", Version: 17, Value: "pinned database"}}
 			}

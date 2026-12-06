@@ -66,11 +66,19 @@ func TestDirectWorkloadProjectionReaderBindsRequestAndClassifiesReadback(t *test
 		brokenBody bool
 		tls12Only  bool
 		mixedPlan  bool
+		emptyPlan  bool
 		wantMatch  bool
 		wantError  error
 		wantCalls  int32
 	}{
 		{name: "confirmed", wantMatch: true, wantCalls: 1},
+		{name: "confirmed empty plan", emptyPlan: true, wantMatch: true, wantCalls: 1},
+		{name: "empty plan with excess permissions", emptyPlan: true, wantCalls: 1, edit: func(r *directProjectionResponse) {
+			r.Result = statusevidence.MissingOrMismatch
+		}},
+		{name: "empty plan with stale measurement", emptyPlan: true, wantError: errOwnerUnavailable, wantCalls: 1, edit: func(r *directProjectionResponse) {
+			r.MeasuredAt.Time = r.MeasuredAt.Add(-time.Minute)
+		}},
 		{name: "revoked", wantCalls: 1, edit: func(r *directProjectionResponse) { r.Result = statusevidence.MissingOrMismatch }},
 		{name: "unavailable", wantError: errOwnerUnavailable, wantCalls: 1, edit: func(r *directProjectionResponse) { r.Result = statusevidence.Unavailable }},
 		{name: "unknown decision", wantError: errOwnerUnavailable, wantCalls: 1, edit: func(r *directProjectionResponse) { r.Result = "pending" }},
@@ -96,6 +104,17 @@ func TestDirectWorkloadProjectionReaderBindsRequestAndClassifiesReadback(t *test
 		{name: "TLS 1.2 rejected before request", wantError: errOwnerUnavailable, tls12Only: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			requestPlan, expectedPlan := *plan, wantPlan
+			if test.emptyPlan {
+				requestPlan.Bindings, requestPlan.Render = []statusevidence.Binding{}, []WorkloadRenderBinding{}
+				emptyInput := input
+				emptyInput.Bindings, emptyInput.Render = []bindingData{}, []WorkloadRenderBinding{}
+				var err error
+				expectedPlan, err = json.Marshal(emptyInput)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			var calls atomic.Int32
 			handle := func(w http.ResponseWriter, req *http.Request) {
 				calls.Add(1)
@@ -109,7 +128,7 @@ func TestDirectWorkloadProjectionReaderBindsRequestAndClassifiesReadback(t *test
 					decodeObject(body, &request) != nil || request.Version != 1 || !jwsv1.ValidJTI(request.RequestID) ||
 					request.Scope != scope || request.Target != target || request.ComponentID != query.ComponentID ||
 					request.Vault != (directProjectionEndpoint{Origin: normalizedOrigin, Namespace: endpoint.Namespace, KVMount: endpoint.KVMount}) ||
-					!bytes.Equal(request.Plan, wantPlan) {
+					!bytes.Equal(request.Plan, expectedPlan) {
 					t.Error("incorrect projection request or transport")
 					w.WriteHeader(http.StatusBadRequest)
 					return
@@ -149,7 +168,6 @@ func TestDirectWorkloadProjectionReaderBindsRequestAndClassifiesReadback(t *test
 			if err != nil {
 				t.Fatal(err)
 			}
-			requestPlan := *plan
 			if test.mixedPlan {
 				requestPlan.VaultAuthMount, requestPlan.VaultRole = "auth/kubernetes", "legacy-role"
 			}

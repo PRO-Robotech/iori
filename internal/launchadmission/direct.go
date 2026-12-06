@@ -103,7 +103,7 @@ func validDirectArgs(args []string) bool {
 		variables[variable], files[file] = true, true
 		args = args[2:]
 	}
-	return len(variables) > 0 && len(args) >= 2 && args[0] == "--" && args[1] != "" &&
+	return len(args) >= 2 && args[0] == "--" && args[1] != "" &&
 		!slices.ContainsFunc(args[1:], func(arg string) bool { return strings.ContainsRune(arg, 0) })
 }
 

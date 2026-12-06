@@ -110,7 +110,7 @@ func (c Config) references() ([]Reference, error) {
 	if c.Version != configVersion || !validScope(c.Scope) || !validOrigin(c.KanameOrigin, "") || !validOrigin(c.VaultOrigin, c.Scope.VaultNamespace) ||
 		!validTrustName(c.SubjectTokenAudience) || !validTrustName(c.VaultAudience) || c.SubjectTokenAudience == c.VaultAudience ||
 		!validTrustName(c.Issuer) || !jwsv1.ValidID(c.KeyID) || !ValidSubjectID(c.SubjectID) ||
-		len(c.Bindings) == 0 || len(c.Bindings) > maxBindings {
+		c.Bindings == nil || len(c.Bindings) > maxBindings {
 		return nil, ErrConfig
 	}
 	files := make(map[string]bool, len(c.Bindings))

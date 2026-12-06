@@ -281,7 +281,7 @@ func validWorkloadPlanDelivery(data workloadPlanData) bool {
 	if direct == nil {
 		return literalVaultPath(data.VaultAuthMount, 255) && referencePattern.MatchString(data.VaultRole)
 	}
-	return data.VaultAuthMount == "" && data.VaultRole == "" && len(data.Bindings) > 0 && pinnedWorkloadRender(data.Render) &&
+	return data.VaultAuthMount == "" && data.VaultRole == "" && pinnedWorkloadRender(data.Render) &&
 		workloaddelivery.ValidConfigMapName(direct.ConfigMap) &&
 		workloaddelivery.ValidMaterialDigest(direct.MaterialDigest) && direct.SubjectTokenAudience != data.VaultAudience &&
 		workloaddelivery.ValidSubjectTokenAudience(direct.SubjectTokenAudience) &&

@@ -200,6 +200,38 @@ func TestPublishPreparedValuesAndRepeat(t *testing.T) {
 	}
 }
 
+func TestPublishExplicitlyEmptyPreparedValues(t *testing.T) {
+	t.Run("empty directory and exact repeat", func(t *testing.T) {
+		root := openDirectory(t, t.TempDir())
+		prepared := filepath.Join(root.Name(), preparedDirectory)
+		defer os.Chmod(prepared, 0700)
+		if err := publishPreparedValues(root, nil); err != errPreparedValues {
+			t.Fatalf("accepted missing values: %v", err)
+		}
+		for range 2 {
+			if err := publishPreparedValues(root, []workloaddelivery.Value{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		entries, err := os.ReadDir(prepared)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("expected an empty protected directory, got %v: %v", entries, err)
+		}
+	})
+
+	t.Run("existing values cannot be reused for an empty plan", func(t *testing.T) {
+		root := openDirectory(t, t.TempDir())
+		defer os.Chmod(filepath.Join(root.Name(), preparedDirectory), 0700)
+		values := []workloaddelivery.Value{{FileName: "app.json", Version: 1, Value: "value"}}
+		if err := publishPreparedValues(root, values); err != nil {
+			t.Fatal(err)
+		}
+		if err := publishPreparedValues(root, []workloaddelivery.Value{}); err != errPreparedConflict {
+			t.Fatalf("accepted unapproved files for an empty plan: %v", err)
+		}
+	})
+}
+
 func TestStagedPreparationCleansOwnFilesOnFailure(t *testing.T) {
 	root := openDirectory(t, t.TempDir())
 	value := workloaddelivery.Value{FileName: "app.json", Version: 1, Value: "value"}

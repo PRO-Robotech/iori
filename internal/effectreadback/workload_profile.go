@@ -196,7 +196,7 @@ func (p *workloadProfileData) validDelivery() bool {
 	if direct == nil {
 		return literalVaultPath(p.VaultAuthMount, 255) && referencePattern.MatchString(p.VaultRole)
 	}
-	return p.VaultAuthMount == "" && p.VaultRole == "" && len(p.Bindings) > 0 &&
+	return p.VaultAuthMount == "" && p.VaultRole == "" &&
 		workloaddelivery.ValidMaterialDigest(direct.MaterialDigest) &&
 		workloaddelivery.ValidSubjectTokenAudience(direct.SubjectTokenAudience) &&
 		direct.SubjectTokenAudience != p.VaultAudience && !strings.ContainsFunc(p.VaultAudience, unicode.IsSpace)

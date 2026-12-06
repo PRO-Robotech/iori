@@ -63,6 +63,12 @@ func Deliver(ctx context.Context, c Config, trust Trust, podUID string, assertio
 	if err != nil {
 		return nil, err
 	}
+	if len(refs) == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return []Value{}, nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, maxDeliveryTime)
 	defer cancel()
 	attempt, err := uuid.NewRandom()
