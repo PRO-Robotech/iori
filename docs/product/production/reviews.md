@@ -2402,3 +2402,23 @@ O03 проверил миграцию схемы с 15 до 16, одноврем
 Те же три Pod с неизменными UID, контейнерами и digest прошли Ready `3 → 1 → 3`. Три независимых снимка подтверждены упакованными владельцами, три `ReportStatus` выдали квитанции. Публичный API отразил `ready → partial → ready`, упакованный CLI `status --watch` вернул `0 → 9 → 0`. В каждом плече реальный TLS-вход вернул `200` с квитанцией и тем же здоровым Pod. Во всех трёх фазах версия маршрута `3` и эпоха слота `1` совпали. Стендовые издатель Kaname и KV-ответы Vault подтвердили доставку версий 1 и 17 через нативные Kubernetes TokenReview. Живая приёмка D5/D6 ведётся отдельно.
 
 Слот и два сверщика завершились с кодом `0`, VM и её закрытые материалы удалены. SHA-256 независимой сводки `1a1e14a6b099ed2d5c189c1619b374407dd048c72464568e820949f8ef2adfb8`, матрицы фаз `8abeb8dac6fc1645f0c69d616e305038b66b4a450438cfbee9336fbf4dcf4d65`, пинов оснастки `cfa5fa4eaeda01db33bf7d13e8ab44c54ce3d0e382a81961e599c5e9397651c0`. [Сценарий G03](quality.md#допуск-квитанции-и-восстановление-записи)
+
+## Частичный совместный прогон E3 R1 на пакете 6d28e42
+
+На исходной редакции `6d28e42ef70cddcafc1f8c914f9b0dc17d30dcb7` установленный API перевёл окружение в `active` на ревизии 1 и поколении 1. Подписанный барьер на общей точке включал ровно четыре цели `jobs/fixture-job`, `routes/fixture-route`, `workloads/fixture-owner-a` и `workloads/fixture-owner-b` с общим `protectedTargetsDigest` `sha256:76f2ae7d25c89af65b4552a7b89c316c8b9bef924511e4cb5af6da04666ae521`.
+
+Нативный K3s зафиксировал один `CREATE` Job с кодом `201`. Успешный Job `ded64afe-2c91-4848-a656-ed49eb214cb4` имел один Pod `93d43ee1-8539-4d6c-920f-5bdf8c31434c`. Запись CRI `CREATE` и завершение задачи привязаны к этому Pod и его контейнеру. Точный повтор `start` вернул `original-run`. В PostgreSQL сохранились одна строка запуска и одна строка исхода `succeeded` для ревизии 1. `settle` и чтение владельца подтвердили одну ссылку `executionEvidenceRef` на нативные факты.
+
+Начальный пул `g03-pool-initial` из трёх Ready Pod принят с первой попытки, версия маршрута выросла с `1` до `2`, возраст общей точки при ответе составил 4,923 с. До отдельного входного запроса оснастка сверила подтверждённый снимок маршрута `checkout/v2` с HTTPS-пробой `200` по `/marker`, точным UID принимающего Pod и nonce в записи PostgreSQL на primary и физическом standby. Независимый `GET /marker` остановился на составной проверке TLS 1.3, HTTP `200`, квитанции и маркера принимающего Pod с ошибкой `TLS ingress did not reach one exact accepting Pod`. Отдельный HTTP-статус этого GET в журнале отсутствует. Слот завершился с кодом `1`, гость удалён. Прогон остановился до `ReportStatus`; сквозной E3 остаётся открытым.
+
+Отдельная предварительная проверка метаданных того же пакета завершилась с кодом `0`. Установленный `iori-api` использовал настроенные локальные источники Registry, Route, Database и Config. Версии Config опубликованы через штатный `Store` в PostgreSQL с подтверждением WAL. Вызов `ValidateSpec` по HTTPS вернул `200` и `valid: true`. При структурном сравнении подтверждены исходная декларация ревизии `1` и её `normalizationVersion` `3`. Живая приёмка D5 остаётся открытой. Для обоих запусков использован `--local` после двух 30-секундных таймаутов проверки доступности внешнего кластера (`rc=124`).
+
+Оба прогона закрепили SHA-256 `release.json` `7c44be8d8d87cdae5b02e7f584235f4ea81d9db63a58acde4e75f24050d28734` и `SHA256SUMS` `db11ee1fa2908c30fa819df6f7066cb2d1bc8b08534551d13e49881cfaf39e51`. Далее приведены SHA-256 артефактов прогонов.
+
+- `/tmp/iori-e3-joined-r1-live.mrPVXpMf/slot.log` — `c235979086c424fffeeca33cb9bf58db3a8bb9de6a59da5559b13024cad0d920`.
+- `g03-route-publish-initial.json` — `0779b45089658a38bcaef56f2c9c9501988cfae8cefd01406e91bfc815c94c8e`, `g03-seed-initial-verified.json` — `3c88f7c9f3c30d652fd75da72d71889aef407d59f1a8856a6bcc13d7cfdb2d32`.
+- `native-job/native-verified.json` — `0e9134ffc290465a6209ec3926ab038557082ba659a4fcb229cd96c71c93a6ef`, `native-job/native-job-facts.json` — `80ffc001cc0db86edec71256aae35c17a0ed16b6b6e74d5d0c7e67ffb6bb0ca7`.
+- `native-job/native-audit.json` — `3d14e24c1706c822942c0584727d94717d4a31d78b1fa3469082beab28e55ea4`, `native-job/job-database-records.json` — `100d47e4f4fc7a7fd4af5f7534c28ac150eaadf0ef20597fb5062856493b55dd`, `native-job/verified.json` — `988bb16b9ee21eccd0e381f99cba3c11e7dd51b75c789602dbbc8e95f00e4426`.
+- `/tmp/iori-e3-metadata.ggXQt4WI/installed-validation.json` — `0f9314aa71e6f22d2092ac7849e1d4370a2a230340f3d0120ded172737f83741`, журнал `slot.log` в том же каталоге — `8527ff07974cd1233e8dbc0ee8f48d0a44a24c0bf8c0c2d72096a709a77b4b96`.
+
+[Критерий E3](quality.md#живые-условия-d1d6-и-сквозные-прогоны)
