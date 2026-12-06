@@ -119,6 +119,14 @@ python3 scripts/verify-release-components.py "$IORI_BUNDLE" --revision "$IORI_RE
 
 В `release.json` записаны ревизия, digest образов, SHA-256 исполняемых файлов и материалов сборки. `SHA256SUMS` охватывает файлы пакета. Перед использованием пакета с внешнего носителя сверьте подписанное происхождение из доверенного канала выпуска и исходный SHA. Проверка содержимого сверяет байты с паспортом, включая OCI-граф каждого образа. Инвентарь Go-модулей помогает собрать SBOM полного кандидата.
 
+Укажите путь к проверенному установочному архиву в `IORI_ARCHIVE` и распакуйте его в новый каталог обычным пользователем. Сохраните режимы файлов архива, чтобы исполняемые файлы получили `0755` и при `umask 077`.
+
+```bash
+mkdir -- "$IORI_BUNDLE"
+tar -xzf "$IORI_ARCHIVE" --no-same-owner --same-permissions -C "$IORI_BUNDLE"
+python3 scripts/verify-release-components.py "$IORI_BUNDLE" --revision "$IORI_REVISION"
+```
+
 Начиная с v4 пакеты включают `contracts/kaname-installation.iam.yaml` для начальной доставки и `contracts/kaname-catalog.iam.yaml` для Plan/Apply. Начиная с v5 они включают `contracts/workload-readback.sql` для отдельной базы истории workload, с v7 — `bin/iori-launch`, с v8 — OCI `iori-launch-init`. Проверяющий сверяет байты внутри init-образа с `bin/iori-launch` и точку входа с `/iori-launch --install`. Пакет v9 добавляет OCI `iori-launch-admission`, v10 добавляет OCI `iori-workload-plan-owner` и `contracts/workload-plans.sql`. Для ранее собранного пакета без манифестов Kaname возьмите их из точной исходной редакции и проверьте по паспорту установки. [Манифесты Kaname](../../deploy/kaname/README.md) · [Установка webhook launcher](launcher-admission.md)
 
 ### Проверить подписанные материалы выпуска
