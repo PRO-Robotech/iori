@@ -43,6 +43,7 @@ func (f relayPortForwardFunc) PortForward(ctx context.Context, request *cri.Port
 func TestSandboxRelayRechecksIdentityBeforeExposingStream(t *testing.T) {
 	const port = 8080
 	upgrader := websocket.Upgrader{Subprotocols: []string{"v4.channel.k8s.io"}, CheckOrigin: func(*http.Request) bool { return true }}
+	streamReceivedData := make(chan bool, 1)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		conn, err := upgrader.Upgrade(w, req, nil)
 		if err != nil {
@@ -55,6 +56,7 @@ func TestSandboxRelayRechecksIdentityBeforeExposingStream(t *testing.T) {
 			}
 		}
 		kind, request, err := conn.ReadMessage()
+		streamReceivedData <- err == nil
 		if err == nil && kind == websocket.BinaryMessage && slices.Equal(request, []byte{0, 'p'}) {
 			_ = conn.WriteMessage(websocket.BinaryMessage, []byte{0, 'o', 'k'})
 		}
@@ -67,32 +69,74 @@ func TestSandboxRelayRechecksIdentityBeforeExposingStream(t *testing.T) {
 		t.Fatal("invalid local fixture origin")
 	}
 	for _, tc := range []struct {
-		name            string
-		hostNetwork     bool
-		isolatedNetwork bool
-		replaced        bool
-		forwarded       int
+		name                string
+		hostNetwork         bool
+		isolatedNetwork     bool
+		replaced            bool
+		preHandshakeChange  bool
+		postHandshakeErrors []error
+		cancelRead          bool
+		reads               int
+		forwarded           int
+		wantStream          bool
 	}{
-		{name: "isolated sandbox", isolatedNetwork: true, forwarded: 1},
-		{name: "control plane reports host networking", hostNetwork: true, isolatedNetwork: true},
-		{name: "runtime cannot prove isolated network"},
-		{name: "sandbox changed during upgrade", isolatedNetwork: true, replaced: true, forwarded: 1},
+		{name: "isolated sandbox", isolatedNetwork: true, reads: 2, forwarded: 1, wantStream: true},
+		{name: "control plane reports host networking", hostNetwork: true, isolatedNetwork: true, reads: 1},
+		{name: "runtime cannot prove isolated network", reads: 1},
+		{name: "sandbox changed during upgrade", isolatedNetwork: true, replaced: true, reads: 2, forwarded: 1},
+		{name: "parent change stabilizes before the handshake", isolatedNetwork: true,
+			preHandshakeChange: true, reads: 3, forwarded: 1, wantStream: true},
+		{name: "parent change stabilizes after the handshake", isolatedNetwork: true,
+			postHandshakeErrors: []error{errParentResourceVersionChanged}, reads: 3, forwarded: 1, wantStream: true},
+		{name: "parent version changes on both reads", isolatedNetwork: true,
+			postHandshakeErrors: []error{errParentResourceVersionChanged, errParentResourceVersionChanged}, reads: 3, forwarded: 1},
+		{name: "pinned Pod identity changes during resample", isolatedNetwork: true,
+			postHandshakeErrors: []error{errParentResourceVersionChanged, ErrPodProvenanceMismatch}, reads: 3, forwarded: 1},
+		{name: "sandbox changes despite a successful resample", isolatedNetwork: true, replaced: true,
+			postHandshakeErrors: []error{errParentResourceVersionChanged}, reads: 3, forwarded: 1},
+		{name: "hard provenance mismatch is not retried", isolatedNetwork: true,
+			postHandshakeErrors: []error{ErrPodProvenanceMismatch}, reads: 2, forwarded: 1},
+		{name: "Kubernetes API failure is not retried", isolatedNetwork: true,
+			postHandshakeErrors: []error{ErrUnavailable}, reads: 2, forwarded: 1},
+		{name: "cancelled provenance is not retried", isolatedNetwork: true,
+			postHandshakeErrors: []error{errParentResourceVersionChanged}, cancelRead: true, reads: 2, forwarded: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, pod := newRuntimeFixture()
 			pod.HostNetwork = tc.hostNetwork
 			query := provenanceQuery()
 			query.Name, query.UID = pod.Name, pod.UID
-			var reads, forwards int
+			var reads, stageReads, forwards int
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var stageCtx context.Context
 			relay := &SandboxRelay{
-				provenance: relayProvenanceFunc(func(_ context.Context, got PodProvenanceQuery) (PodProvenance, error) {
+				provenance: relayProvenanceFunc(func(readCtx context.Context, got PodProvenanceQuery) (PodProvenance, error) {
 					reads++
+					stageReads++
 					want := query
-					if reads > 1 {
+					if forwards > 0 {
 						want.ResourceVersion = pod.ResourceVersion
 					}
 					if want != got {
 						t.Fatal("relay changed the exact Pod query")
+					}
+					if stageReads == 1 {
+						stageCtx = readCtx
+					} else if readCtx != stageCtx {
+						t.Fatal("resample used a different deadline context")
+					}
+					if forwards == 0 {
+						if tc.preHandshakeChange && stageReads == 1 {
+							return PodProvenance{}, errParentResourceVersionChanged
+						}
+						return PodProvenance{Pod: pod}, nil
+					}
+					if tc.cancelRead && stageReads == 1 {
+						cancel()
+					}
+					if index := stageReads - 1; index < len(tc.postHandshakeErrors) {
+						return PodProvenance{}, tc.postHandshakeErrors[index]
 					}
 					return PodProvenance{Pod: pod}, nil
 				}),
@@ -101,31 +145,43 @@ func TestSandboxRelayRechecksIdentityBeforeExposingStream(t *testing.T) {
 						t.Fatal("relay changed the runtime target")
 					}
 					id := RuntimeIdentity{PodUID: pod.UID, ResourceVersion: pod.ResourceVersion, SandboxID: testSandboxID, podNetwork: tc.isolatedNetwork}
-					if tc.replaced && reads > 1 {
+					if tc.replaced && forwards > 0 {
 						id.SandboxID = strings.Repeat("c", 64)
 					}
 					return id, nil
 				}),
 				forward: relayPortForwardFunc(func(_ context.Context, req *cri.PortForwardRequest) (*cri.PortForwardResponse, error) {
 					forwards++
+					stageReads = 0
 					if req.GetPodSandboxId() != testSandboxID || !slices.Equal(req.GetPort(), []int32{port}) {
 						t.Fatal("relay forwarded outside the pinned sandbox or port")
 					}
 					return &cri.PortForwardResponse{Url: server.URL + "/portforward/relayTestToken"}, nil
 				}),
-				origin: origin, roots: roots, port: port, containerName: testCRIName, timeout: 3 * time.Second,
+				origin: origin, roots: roots, port: port, containerName: testCRIName,
+				timeout: 3 * time.Second, provenanceTimeout: 2 * time.Second,
 			}
-			conn, got, err := relay.Open(t.Context(), query)
-			if forwards != tc.forwarded {
-				t.Fatalf("PortForward calls = %d, want %d", forwards, tc.forwarded)
+			conn, got, err := relay.Open(ctx, query)
+			if reads != tc.reads || forwards != tc.forwarded {
+				t.Fatalf("provenance reads = %d, want %d; PortForward calls = %d, want %d", reads, tc.reads, forwards, tc.forwarded)
 			}
-			if tc.hostNetwork || !tc.isolatedNetwork || tc.replaced {
+			if !tc.wantStream {
 				if conn != nil || got != (RuntimeIdentity{}) || !errors.Is(err, ErrSandboxIdentity) {
 					t.Fatalf("uncertain sandbox returned a stream or identity: %+v, %v", got, err)
 				}
+				if tc.forwarded != 0 {
+					select {
+					case received := <-streamReceivedData:
+						if received {
+							t.Fatal("failed verification sent data to the sandbox")
+						}
+					case <-time.After(time.Second):
+						t.Fatal("failed verification did not close the provisional stream")
+					}
+				}
 				return
 			}
-			if err != nil || conn == nil || got.SandboxID != testSandboxID || reads != 2 {
+			if err != nil || conn == nil || got.SandboxID != testSandboxID {
 				t.Fatalf("read %d, returned identity %+v, err %v", reads, got, err)
 			}
 			defer conn.Close()
@@ -136,6 +192,9 @@ func TestSandboxRelayRechecksIdentityBeforeExposingStream(t *testing.T) {
 			var data [2]byte
 			if _, err := io.ReadFull(conn, data[:]); err != nil || string(data[:]) != "ok" {
 				t.Fatalf("sandbox stream reply = %q, err = %v", data, err)
+			}
+			if !<-streamReceivedData {
+				t.Fatal("verified sandbox did not receive data")
 			}
 		})
 	}

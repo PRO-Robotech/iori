@@ -105,6 +105,24 @@ func TestVerifyAdmittedDeploymentRequiresItsExactSelector(t *testing.T) {
 	}
 }
 
+func TestVerifyAdmittedLaunchRejectsParentVersionChange(t *testing.T) {
+	query, admitted, event := admittedPodFixture(t)
+	responses := deploymentProvenanceFixture()
+	responses[4], responses[5] = admitted[2], admitted[2]
+	selector := `,"spec":{"selector":{"matchLabels":{"iori.example/component":"worker"}}}}`
+	responses[2].body = strings.TrimSuffix(provenanceDeployment, "}") + selector
+	responses[7].body = strings.Replace(responses[2].body, `"30"`, `"31"`, 1)
+	reader, requests := provenanceReaderFixture(t, responses, func(cfg *PodProvenanceConfig) {
+		pin := deploymentProvenancePin()
+		cfg.Deployment = &pin
+	})
+	got, err := reader.VerifyAdmittedLaunch(t.Context(), query, []byte(event), func(json.RawMessage) error { return nil })
+	if !errors.Is(err, ErrPodProvenanceMismatch) || !errors.Is(err, errParentResourceVersionChanged) ||
+		got.Pod.UID != "" || int(requests.Load()) != len(responses) {
+		t.Fatalf("admitted Pod UID = %q, API requests = %d, error = %v", got.Pod.UID, requests.Load(), err)
+	}
+}
+
 func TestPinnedDeploymentProvenanceRejectsSpoofedControllerChain(t *testing.T) {
 	const extraController = `{"apiVersion":"apps/v1","kind":"Deployment","name":"other-workload","uid":"other-deployment","controller":true}`
 	for _, test := range []struct {
@@ -153,15 +171,16 @@ func TestPinnedDeploymentProvenanceRejectsSpoofedControllerChain(t *testing.T) {
 
 func TestPinnedDeploymentProvenanceRejectsInterveningChanges(t *testing.T) {
 	for _, test := range []struct {
-		name     string
-		index    int
-		from, to string
+		name             string
+		index            int
+		from, to         string
+		parentChangeOnly bool
 	}{
 		{name: "Pod version", index: 5, from: `"40"`, to: `"41"`},
 		{name: "Pod owner", index: 5, from: `"owner-uid"`, to: `"owner-other"`},
-		{name: "ReplicaSet version", index: 6, from: `"32"`, to: `"33"`},
+		{name: "ReplicaSet version", index: 6, from: `"32"`, to: `"33"`, parentChangeOnly: true},
 		{name: "ReplicaSet controller", index: 6, from: `"deployment-a"`, to: `"deployment-b"`},
-		{name: "Deployment version", index: 7, from: `"30"`, to: `"31"`},
+		{name: "Deployment version", index: 7, from: `"30"`, to: `"31"`, parentChangeOnly: true},
 		{name: "Deployment UID", index: 7, from: `"deployment-a"`, to: `"deployment-b"`},
 		{name: "ServiceAccount UID", index: 8, from: `"sa-a"`, to: `"sa-b"`},
 		{name: "Namespace UID", index: 9, from: `"namespace-a"`, to: `"namespace-b"`},
@@ -169,12 +188,46 @@ func TestPinnedDeploymentProvenanceRejectsInterveningChanges(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			responses := deploymentProvenanceFixture()
 			responses[test.index].body = strings.Replace(responses[test.index].body, test.from, test.to, 1)
-			requireDeploymentProvenanceRejection(t, responses, test.index, ErrPodProvenanceMismatch)
+			lastRead := test.index
+			if test.parentChangeOnly {
+				lastRead = len(responses) - 1
+			}
+			err := requireDeploymentProvenanceRejection(t, responses, lastRead, ErrPodProvenanceMismatch)
+			if errors.Is(err, errParentResourceVersionChanged) != test.parentChangeOnly {
+				t.Fatalf("unexpected parent-only version conflict classification: %v", err)
+			}
 		})
 	}
 }
 
-func requireDeploymentProvenanceRejection(t *testing.T, responses []provenanceResponse, index int, want error) {
+func TestPinnedDeploymentProvenanceChecksRemainingIdentitiesAfterParentVersionChange(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		index    int
+		from, to string
+		status   int
+		want     error
+	}{
+		{name: "Deployment UID", index: 7, from: `"deployment-a"`, to: `"deployment-b"`, want: ErrPodProvenanceMismatch},
+		{name: "ServiceAccount UID", index: 8, from: `"sa-a"`, to: `"sa-b"`, want: ErrPodProvenanceMismatch},
+		{name: "Namespace API failure", index: 9, status: http.StatusServiceUnavailable, want: ErrUnavailable},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			responses := deploymentProvenanceFixture()
+			responses[6].body = strings.Replace(responses[6].body, `"32"`, `"33"`, 1)
+			if test.from != "" {
+				responses[test.index].body = strings.Replace(responses[test.index].body, test.from, test.to, 1)
+			}
+			responses[test.index].status = test.status
+			err := requireDeploymentProvenanceRejection(t, responses, test.index, test.want)
+			if errors.Is(err, errParentResourceVersionChanged) {
+				t.Fatalf("hard provenance rejection classified as a parent-only version conflict: %v", err)
+			}
+		})
+	}
+}
+
+func requireDeploymentProvenanceRejection(t *testing.T, responses []provenanceResponse, index int, want error) error {
 	t.Helper()
 	reader, requests := provenanceReaderFixture(t, responses, func(cfg *PodProvenanceConfig) {
 		pin := deploymentProvenancePin()
@@ -184,6 +237,7 @@ func requireDeploymentProvenanceRejection(t *testing.T, responses []provenanceRe
 	if !errors.Is(err, want) || !reflect.DeepEqual(got, PodProvenance{}) || int(requests.Load()) != index+1 {
 		t.Fatalf("observation = %#v, requests = %d, error = %v", got, requests.Load(), err)
 	}
+	return err
 }
 
 func TestPinnedDeploymentProvenanceRequiresPinnedServiceAccountAndReplicaSet(t *testing.T) {

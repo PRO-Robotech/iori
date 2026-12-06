@@ -153,7 +153,8 @@ func (r *PodProvenanceReader) get(ctx context.Context, query PodProvenanceQuery,
 	} else {
 		observation, err = r.readDeploymentPod(ctx, credential, query, verify)
 	}
-	if err != nil {
+	// Finish the identity bracket before returning a parent-only version conflict.
+	if err != nil && err != errParentResourceVersionChanged {
 		return PodProvenance{}, err
 	}
 	if err := r.verifyServiceAccount(ctx, credential, query.ServiceAccountName, query.ServiceAccountUID); err != nil {
@@ -165,7 +166,7 @@ func (r *PodProvenanceReader) get(ctx context.Context, query PodProvenanceQuery,
 	if ctx.Err() != nil {
 		return PodProvenance{}, unavailable(ctx)
 	}
-	return observation, nil
+	return observation, err
 }
 
 func (r *PodProvenanceReader) readPod(ctx context.Context, credential string, query PodProvenanceQuery, verify func(json.RawMessage) error) (PodProvenance, error) {

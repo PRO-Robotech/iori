@@ -50,14 +50,15 @@ type sandboxPortForwarder interface {
 // observed sandbox. Its caller authorizes the route and the individual dispatch
 // before opening a connection.
 type SandboxRelay struct {
-	provenance    podProvenanceSource
-	runtime       sandboxRuntimeSource
-	forward       sandboxPortForwarder
-	origin        url.URL
-	roots         *x509.CertPool
-	containerName string
-	port          uint16
-	timeout       time.Duration
+	provenance        podProvenanceSource
+	runtime           sandboxRuntimeSource
+	forward           sandboxPortForwarder
+	origin            url.URL
+	roots             *x509.CertPool
+	containerName     string
+	port              uint16
+	timeout           time.Duration
+	provenanceTimeout time.Duration
 }
 
 func NewSandboxRelay(cfg SandboxRelayConfig) (*SandboxRelay, error) {
@@ -76,6 +77,7 @@ func NewSandboxRelay(cfg SandboxRelayConfig) (*SandboxRelay, error) {
 	return &SandboxRelay{
 		provenance: provenance, runtime: runtime, forward: cri.NewRuntimeServiceClient(runtime.connection),
 		origin: origin, roots: cfg.StreamRoots.Clone(), containerName: cfg.ContainerName, port: cfg.Port, timeout: cfg.Runtime.Timeout,
+		provenanceTimeout: cfg.Provenance.Timeout,
 	}, nil
 }
 
@@ -125,8 +127,15 @@ func (r *SandboxRelay) Verify(ctx context.Context, query PodProvenanceQuery, ide
 }
 
 func (r *SandboxRelay) observe(ctx context.Context, query PodProvenanceQuery) (RuntimeIdentity, error) {
-	provenance, err := r.provenance.Get(ctx, query)
-	if err != nil || provenance.Pod.HostNetwork {
+	readCtx, cancel := context.WithTimeout(ctx, r.provenanceTimeout)
+	defer cancel()
+	provenance, err := r.provenance.Get(readCtx, query)
+	// Retry an otherwise exact read once when a parent changed mid-read.
+	// After the handshake the same query still pins the original Pod version.
+	if err == errParentResourceVersionChanged && readCtx.Err() == nil {
+		provenance, err = r.provenance.Get(readCtx, query)
+	}
+	if err != nil || readCtx.Err() != nil || provenance.Pod.HostNetwork {
 		return RuntimeIdentity{}, ErrSandboxIdentity
 	}
 	identity, err := r.runtime.Observe(ctx, provenance.Pod, r.containerName)

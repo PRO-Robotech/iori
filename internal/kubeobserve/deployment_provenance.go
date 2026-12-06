@@ -6,10 +6,13 @@ package kubeobserve
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"time"
 	"unicode/utf8"
 )
+
+var errParentResourceVersionChanged = fmt.Errorf("%w: Kubernetes workload parent changed resource version", ErrPodProvenanceMismatch)
 
 // DeploymentProvenancePin identifies the installed Deployment and the exact
 // ServiceAccount lifetime it uses. Its namespace and API origin come from the
@@ -68,15 +71,12 @@ func (r *PodProvenanceReader) readDeploymentPod(ctx context.Context, credential 
 	if err != nil {
 		return PodProvenance{}, err
 	}
-	if seenReplicaSetVersion != replicaSetVersion {
-		return PodProvenance{}, ErrPodProvenanceMismatch
-	}
 	seenDeploymentVersion, _, err := r.readAppsController(ctx, credential, "deployments", deployment, verify != nil)
 	if err != nil {
 		return PodProvenance{}, err
 	}
-	if seenDeploymentVersion != deploymentVersion {
-		return PodProvenance{}, ErrPodProvenanceMismatch
+	if seenReplicaSetVersion != replicaSetVersion || seenDeploymentVersion != deploymentVersion {
+		return PodProvenance{}, errParentResourceVersionChanged
 	}
 	observation.Deployment = DeploymentProvenance{
 		Name: deployment.Name, UID: deployment.UID,
