@@ -2573,6 +2573,14 @@ Admission-прокси стенда вернул 14 ответов `400` на э
 
 Артефакты `/tmp/iori-e3-6d99d37-stock-positive-full.aqoqjbso`. SHA-256 `slot.log` `6cb7d253dfc393801f1460396a0c1a922a9e9e4a567abf4b6f3b254ec39b1340`, `rollback-stage/https-traffic-failure.json` `8803700a8063605e5c3f0c171a871773d5b59903f9530a045100e085925cc732`, `rollback-stage/https-traffic-failure-ledger.json` `88c9ac85b2a811577647ff44e8f20ba16e7938933d9cf07416104da1a3faffd1`, `g03-edge-forward-failures.json` `ee7cf4de45ffa087b23e0a62e4153b80264467176cb4dc26ce7b5499fcd1028c` и `rollback-stage/r2-native-readiness-refusal.json` `6e1a7ab48b8c80f12a92eeda7cad982617cbe44d4dced7ba4c655b9a28dd4d7d`.
 
+### Повтор E2 на 6d99d37
+
+Штатный пакет `6d99d37` на K3s и PostgreSQL с физическим standby прошёл активацию назначения staging и применение Deployment. Один родственный Pod достиг Ready. Нативный наблюдатель выполнил две подтверждённые проверки проекции и опубликовал квитанцию снимка. Следующий запрос оснастки к `/v1/readback` получил `400 invalid readback request`. Слот завершился с кодом `1` до staging `ReportStatus` и продвижения в production.
+
+Оснастка перенесла `observedAt` из квитанции нативного наблюдателя в селектор чтения. Квитанция использует RFC3339Nano с переменной длиной дробной части, тогда как декодер запроса `/v1/readback` требует ровно девять десятичных знаков. Повтор должен передать тот же момент в канонической девятизначной форме. Пройденную границу публикации снимка и подтверждение чтения учитываем отдельно. [Разбор селектора](../../../internal/effectreadback/workload_owner.go#L184) · [Декодер времени](../../../internal/effectreadback/wire.go#L75)
+
+Артефакты слота в `/tmp/iori-e2-6d99d37-run.x1or8oza`, свидетельства в `/tmp/e2w.qouv0ooq`. SHA-256 журнала слота `a46eeaf26d39a8f41b7cad0e4e2776f27e6606f2545cdd2ae36ae9909fba6113`, `staging-effect-receipt.json` `7cd0e25870d8902b266479673e663fddaf2d958678ac57cf9b160971635e91ba` и `staging-report-native-opening.json` `16b48e18f1f21421d095f50ec471b5939809a102859739a2f4cc04d490a8c9c7`.
+
 ## График целевой нагрузки O05 на 8d1b20c
 
 Повторно рассчитан график для точного SHA исходников и манифеста пакета. Все параметры нагрузки и запас квот совпали с проверкой `6d28e42`. Сохранены 20 736 000 первых попыток за 24 часа при 240 запросах/с, отдельные 281 400 попыток за 10 минут при 469 запросах/с и 11 приватных отчётов/с в обеих фазах. Это статическая сверка расчёта. Целевой установленный прогон остаётся открытым. SHA-256 результата `412c4af4b3b651ecf24efa80746e467e683309f8be5b054d7f06dc8c6c67d346` из `/tmp/iori-o05-8d1-one-lane.CWQ2mI4E/verified-schedule.json`. [Критерии O05](quality.md#отказоустойчивость-восстановление-и-ёмкость)
