@@ -42,7 +42,7 @@
 
 ## Дескриптор для установленного API
 
-Текущая сборка проверяет оба RPC при старте в обоих режимах. Для production закрепите `CheckRegistration` и поддерживаемую реализацию прямой выдачи JWT Kaname для Vault.
+Перед запуском gRPC-адаптер проверяет `CheckRegistration` и выбранный метод выпуска. Для прямого профиля оператор закрепляет полное имя метода. В лабораторном профиле умолчание задаёт `ExchangeVaultGrant`.
 
 Iori подключает два нативных унарных метода из `FileDescriptorSet`, полученного из закреплённой сборки Kaname. Владелец установки сверяет SHA исходной ревизии и хеш дескриптора в записи выпуска Kaname. Номера полей и значений enum берутся из него. Несовпадение обязательных имён, типов или кратности полей останавливает запуск. Редакцию полей ниже предстоит подтвердить публикацией Kaname. [Настройка пина и mTLS](../../deployment/api.md#пин-нативных-rpc-kaname)
 
@@ -50,8 +50,8 @@ Iori подключает два нативных унарных метода и
 |---|---|
 | `CheckRegistration`, запрос | Строки `object`, `account_id`, `project_id`, `model_digest`, `trace_id`. Повторяемая строка `ancestors`. `source_version` типа `google.protobuf.Timestamp`. `model_revision` типа `int64`. |
 | `CheckRegistration`, ответ | Enum `outcome` и сообщение `snapshot`. Снимок содержит координаты и модель из запроса, без `trace_id`, а также `observed_at` типа `Timestamp` и булевы `active`, `history_complete`. |
-| `ExchangeVaultGrant`, запрос | Байты `access_token`, `iori_metadata_jws`, `vault_role_jws`. |
-| `ExchangeVaultGrant`, ответ | Строка `grant_jwt` и `expires_at` типа `google.protobuf.Timestamp`. |
+| Выбранный метод выпуска, запрос | Байты `access_token`, `iori_metadata_jws`, `vault_role_jws`. |
+| Выбранный метод выпуска, ответ | Строка `grant_jwt` и `expires_at` типа `google.protobuf.Timestamp`. |
 
 Для `CheckRegistration` используется отдельный канал чтения. Для настроенного издателя клиентский SPIFFE URI совпадает с `caller` в профиле подписанного доказательства. Ошибка TLS, несовместимый ответ или недоступность метода сохраняют защищённый вызов закрытым.
 

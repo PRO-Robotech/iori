@@ -114,7 +114,7 @@ func TestOpenPinsIssuerWithoutLegacyMethod(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	expires := time.Now().Add(time.Second).UTC()
+	expires := time.Now().Add(3 * time.Second).UTC().Truncate(time.Second)
 	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(peers.server)))
 	server.RegisterService(&grpc.ServiceDesc{
 		ServiceName: serviceName, HandlerType: (*interface{})(nil),
