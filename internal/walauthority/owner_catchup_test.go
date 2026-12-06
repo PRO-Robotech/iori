@@ -109,39 +109,51 @@ func TestWALOwnerDeniesUnsafeCatchup(t *testing.T) {
 }
 
 func TestWALOwnerConfirmsQuietTailAfterEarlyChecks(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		a := testAdmission()
-		initial := testStreamObservation(a)
-		initial.SenderPID, initial.SenderStartedAt = 42, time.Now().Add(-time.Minute)
-		initial.FlushLSN = "A/FFFFFFEF"
-		started := time.Now()
-		var reads int
-		var samples []time.Duration
-		owner := mustTestOwner(t, testOwnerConfig(), admissionReaderFunc(func(context.Context, string) (Admission, error) {
-			reads++
-			return a, nil
-		}), streamObserverFunc(func(context.Context, Admission) ([]StreamObservation, error) {
-			elapsed := time.Since(started)
-			samples = append(samples, elapsed)
-			next := initial
-			next.ObservedAt = time.Now()
-			if elapsed >= 190*time.Millisecond {
-				next.FlushLSN = "A/FFFFFFF0"
-			}
-			return []StreamObservation{next}, nil
-		})).(*walOwner)
-		observed, ok := owner.awaitFlush(t.Context(), a, initial, parseLSN("A/FFFFFFF0"))
-		if !ok || observed.FlushLSN != "A/FFFFFFF0" {
-			t.Fatalf("Confirm rejected the same sender after the tail was flushed: %+v", observed)
-		}
-		want := []time.Duration{
-			25 * time.Millisecond, 50 * time.Millisecond, 75 * time.Millisecond,
-			150 * time.Millisecond, 250 * time.Millisecond,
-		}
-		if reads != len(want) || !slices.Equal(samples, want) {
-			t.Fatalf("Confirm made %d quorum reads and samples at %v, want %d reads and samples at %v", reads, samples, len(want), want)
-		}
-	})
+	offsets := []time.Duration{
+		25 * time.Millisecond, 50 * time.Millisecond, 75 * time.Millisecond,
+		150 * time.Millisecond, 250 * time.Millisecond, 275 * time.Millisecond,
+	}
+	for _, tt := range []struct {
+		name        string
+		flushAfter  time.Duration
+		wantSamples int
+	}{
+		{"flush before 250ms", 190 * time.Millisecond, 5},
+		{"flush after 250ms", 260 * time.Millisecond, 6},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := testAdmission()
+				initial := testStreamObservation(a)
+				initial.SenderPID, initial.SenderStartedAt = 42, time.Now().Add(-time.Minute)
+				initial.FlushLSN = "A/FFFFFFEF"
+				started := time.Now()
+				var reads int
+				var samples []time.Duration
+				owner := mustTestOwner(t, testOwnerConfig(), admissionReaderFunc(func(context.Context, string) (Admission, error) {
+					reads++
+					return a, nil
+				}), streamObserverFunc(func(context.Context, Admission) ([]StreamObservation, error) {
+					elapsed := time.Since(started)
+					samples = append(samples, elapsed)
+					next := initial
+					next.ObservedAt = time.Now()
+					if elapsed >= tt.flushAfter {
+						next.FlushLSN = "A/FFFFFFF0"
+					}
+					return []StreamObservation{next}, nil
+				})).(*walOwner)
+				observed, ok := owner.awaitFlush(t.Context(), a, initial, parseLSN("A/FFFFFFF0"))
+				if !ok || observed.FlushLSN != "A/FFFFFFF0" {
+					t.Fatalf("Confirm rejected the same sender after the tail was flushed: %+v", observed)
+				}
+				want := offsets[:tt.wantSamples]
+				if reads != len(want) || !slices.Equal(samples, want) {
+					t.Fatalf("Confirm made %d quorum reads and samples at %v, want %d reads and samples at %v", reads, samples, len(want), want)
+				}
+			})
+		})
+	}
 }
 
 func TestWALOwnerRechecksQuorumAfterCatchup(t *testing.T) {
@@ -181,9 +193,10 @@ func TestWALOwnerCatchupBudgets(t *testing.T) {
 		wantReads   int
 		wantSamples int
 	}{
-		{"persistent lag", time.Second, "A/FFFFFFEF", "", 5, 5},
+		{"persistent lag", time.Second, "A/FFFFFFEF", "", 6, 6},
 		{"caller deadline before first recheck", 12 * time.Millisecond, "A/FFFFFFEF", "", 0, 0},
 		{"caller deadline before late rechecks", 120 * time.Millisecond, "A/FFFFFFEF", "", 3, 3},
+		{"caller deadline before last recheck", 265 * time.Millisecond, "A/FFFFFFEF", "", 5, 5},
 		{"invalid initial flush", time.Second, "wrong", "", 0, 0},
 		{"quorum returned after catchup deadline", time.Second, "A/FFFFFFEF", "quorum", 1, 0},
 		{"stream returned after catchup deadline", time.Second, "A/FFFFFFEF", "observer", 1, 1},

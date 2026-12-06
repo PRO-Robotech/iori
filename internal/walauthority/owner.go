@@ -237,7 +237,7 @@ func (o *walOwner) awaitFlush(ctx context.Context, admission Admission, observed
 	// A quiet primary can flush a short WAL tail after the first three checks.
 	for _, offset := range [...]time.Duration{
 		25 * time.Millisecond, 50 * time.Millisecond, 75 * time.Millisecond,
-		150 * time.Millisecond, 250 * time.Millisecond,
+		150 * time.Millisecond, 250 * time.Millisecond, 275 * time.Millisecond,
 	} {
 		select {
 		case <-ctx.Done():
