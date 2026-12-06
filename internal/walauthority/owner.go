@@ -21,11 +21,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
-const (
-	confirmCatchupBudget = 125 * time.Millisecond
-	confirmPollInterval  = 25 * time.Millisecond
-	confirmMaxRechecks   = 3
-)
+const confirmCatchupBudget = 300 * time.Millisecond
 
 // OwnerConfig scopes the read-only verification handler to one installation and
 // one exact Iori client SPIFFE URI.
@@ -237,11 +233,19 @@ func (o *walOwner) awaitFlush(ctx context.Context, admission Admission, observed
 	}
 	ctx, cancel := context.WithTimeout(ctx, confirmCatchupBudget)
 	defer cancel()
-	for range confirmMaxRechecks {
+	started := time.Now()
+	// A quiet primary can flush a short WAL tail after the first three checks.
+	for _, offset := range [...]time.Duration{
+		25 * time.Millisecond, 50 * time.Millisecond, 75 * time.Millisecond,
+		150 * time.Millisecond, 250 * time.Millisecond,
+	} {
 		select {
 		case <-ctx.Done():
 			return StreamObservation{}, false
-		case <-time.After(confirmPollInterval):
+		case <-time.After(time.Until(started.Add(offset))):
+		}
+		if verificationExpired(ctx) {
+			return StreamObservation{}, false
 		}
 		current, ok := o.readAdmission(ctx)
 		if !ok || current != admission {
