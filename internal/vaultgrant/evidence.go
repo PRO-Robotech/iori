@@ -187,7 +187,7 @@ func (c *Issuer) verifyRole(scope Scope, window evidenceWindow, metadata signedM
 }
 
 func roleProofType(mode vaultkv.AuthMode) string {
-	if mode == vaultkv.AuthKanameJWT {
+	if mode == vaultkv.AuthKanameJWT || mode == vaultkv.AuthProtectedOAuth {
 		return projectionType
 	}
 	return roleType
@@ -197,7 +197,7 @@ func (claims roleClaims) matchesMode(mode vaultkv.AuthMode) bool {
 	switch mode {
 	case "":
 		return claims.SV == 1 && claims.ProjectionRevision == "" && claims.ProjectionDigest == ""
-	case vaultkv.AuthKanameJWT:
+	case vaultkv.AuthKanameJWT, vaultkv.AuthProtectedOAuth:
 		return claims.SV == 2 && validModelRevision(claims.ProjectionRevision) && sha256Tag.MatchString(claims.ProjectionDigest)
 	default:
 		return false
