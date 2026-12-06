@@ -25,6 +25,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -79,11 +80,12 @@ func New(cfg Config) (*Renderer, error) {
 		cfg.ImageSource == nil || (cfg.RuntimeClassName != "" && !dnsSubdomain(cfg.RuntimeClassName)) || !validLabels(cfg.Labels) {
 		return nil, denied("invalid installed Deployment slot or runtime")
 	}
-	if !validImageReference(cfg.CarrierImage) || !validImageReference(cfg.VaultAgentImage) || !validVaultOrigin(cfg.VaultAddress) {
+	if !validImageReference(cfg.CarrierImage) || (cfg.VaultAgentImage == "") != (cfg.VaultAddress == "") ||
+		(cfg.VaultAgentImage != "" && (!validImageReference(cfg.VaultAgentImage) || !validVaultOrigin(cfg.VaultAddress))) {
 		return nil, denied("invalid installed launcher image, Vault Agent image or Vault address")
 	}
 	if (cfg.VaultTLSSecret == "") != (cfg.VaultTLSCAFile == "") ||
-		(cfg.VaultTLSSecret != "" && (!dnsSubdomain(cfg.VaultTLSSecret) || !identifier.MatchString(cfg.VaultTLSCAFile))) {
+		(cfg.VaultTLSSecret != "" && (cfg.VaultAgentImage == "" || !dnsSubdomain(cfg.VaultTLSSecret) || !identifier.MatchString(cfg.VaultTLSCAFile))) {
 		return nil, denied("invalid installed Vault Agent TLS materials")
 	}
 	if cfg.ManagedRoute != nil {
@@ -138,7 +140,11 @@ func (r *Renderer) render(ctx context.Context, key workloadfence.Key, target *io
 	if err != nil {
 		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, unavailable("the approved OCI image cannot resolve a valid launcher argv")
 	}
-	launchDigest, err := LaunchPlanDigest(image, r.config.CarrierImage, entries, argv)
+	digest := LaunchPlanDigest
+	if plan.DirectDelivery != nil {
+		digest = DirectLaunchPlanDigest
+	}
+	launchDigest, err := digest(image, r.config.CarrierImage, entries, argv)
 	if err != nil || launchDigest != plan.LaunchPlanDigest {
 		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, denied("derived launch plan does not match the approved digest")
 	}
@@ -186,8 +192,7 @@ func (r *Renderer) component(target *ioriv1.ControllerTarget, plan *effectreadba
 	if plan == nil || plan.Scope != scope || plan.Target != expectedTarget || plan.ComponentID != r.config.ComponentID ||
 		plan.ClusterID != r.config.Object.ClusterID || plan.NamespaceUID != r.config.Object.NamespaceUID ||
 		plan.ServiceAccountUID != r.config.ServiceAccountUID || !profileID.MatchString(plan.ProfileID) ||
-		!validVaultPath(plan.VaultAuthMount, 255) || plan.VaultAuthMount == "auth" ||
-		!identifier.MatchString(plan.VaultRole) || !validAudience(plan.VaultAudience) || !sha256Value.MatchString(plan.ProfileDigest) {
+		!validAudience(plan.VaultAudience) || !sha256Value.MatchString(plan.ProfileDigest) || !r.validDeliveryProfile(plan) {
 		return nil, denied("approved plan does not match the slot, ServiceAccount or Vault profile")
 	}
 	normalized, err := spec.NormalizeV1(snapshot.GetSpec(), snapshot.GetNormalizationVersion())
@@ -200,6 +205,18 @@ func (r *Renderer) component(target *ioriv1.ControllerTarget, plan *effectreadba
 		}
 	}
 	return nil, denied("the active declaration has no component for this Deployment slot")
+}
+
+func (r *Renderer) validDeliveryProfile(plan *effectreadback.WorkloadPlan) bool {
+	direct := plan.DirectDelivery
+	if direct == nil {
+		return r.config.VaultAgentImage != "" && validVaultPath(plan.VaultAuthMount, 255) &&
+			plan.VaultAuthMount != "auth" && identifier.MatchString(plan.VaultRole)
+	}
+	return r.config.ReadOnlyRootFilesystem && r.config.RuntimeClassName != "" && len(plan.Bindings) != 0 &&
+		plan.VaultAuthMount == "" && plan.VaultRole == "" && workloaddelivery.ValidConfigMapName(direct.ConfigMap) &&
+		workloaddelivery.ValidMaterialDigest(direct.MaterialDigest) && direct.SubjectTokenAudience != plan.VaultAudience &&
+		workloaddelivery.ValidSubjectTokenAudience(direct.SubjectTokenAudience) && workloaddelivery.ValidSubjectTokenAudience(plan.VaultAudience)
 }
 
 func denied(reason string) error { return fmt.Errorf("%s: %w", reason, workloadfence.ErrDenied) }

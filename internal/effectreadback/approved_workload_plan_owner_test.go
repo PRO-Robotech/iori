@@ -6,6 +6,7 @@ package effectreadback
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
@@ -41,12 +42,11 @@ func TestStoredApprovalWithoutVaultVersionCannotAuthorizeLaunch(t *testing.T) {
 	query, target := workloadPlanTestQuery(t)
 	selection := WorkloadProfileQuery{InstallationID: "test-installation", Scope: query.Scope, Target: target,
 		ComponentID: query.ComponentID, ProfileID: query.ProfileID}
-	data := profileOwnerTestPlan(selection.ProfileID)
-	data.Render[0].VaultKVVersion = 0
-	raw, err := json.Marshal(data)
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := []byte(`{"profileId":"profile-1","clusterId":"cluster-1","namespaceUid":"namespace-uid","serviceAccountUid":"sa-uid",` +
+		`"vaultAuthMount":"auth/kubernetes","vaultRole":"workload-role","vaultAudience":"urn:iori:staging",` +
+		`"aclDigest":"` + payloadTestImage + `","launchPlanDigest":"` + payloadTestPlan + `","profileDigest":"` + payloadTestRuntime + `",` +
+		`"bindings":[{"kind":"database","id":"provider","version":"v1","slot":"TOKEN"}],` +
+		`"render":[{"slot":"TOKEN","envName":"TOKEN","vaultDataPath":"db/data/internal-path/v1","key":"internal-key","fileName":"internal-file"}]}`)
 	at := time.Now().UTC()
 	plan := ApprovedWorkloadPlan{Selection: selection, Data: raw, ApprovedAt: at, ReadAt: at}
 	canonical, err := CanonicalStoredWorkloadPlan(plan)
@@ -58,5 +58,95 @@ func TestStoredApprovalWithoutVaultVersionCannotAuthorizeLaunch(t *testing.T) {
 	}
 	if value := approvedPlanValue(plan, selection); value != nil {
 		t.Fatal("served a stored unpinned plan as a current approval")
+	}
+}
+
+func TestApprovedDirectDeliveryPlanUsesCanonicalStorageAndReadback(t *testing.T) {
+	query, target := workloadPlanTestQuery(t)
+	selection := WorkloadProfileQuery{InstallationID: "test-installation", Scope: query.Scope, Target: target,
+		ComponentID: query.ComponentID, ProfileID: query.ProfileID}
+	data := profileOwnerTestPlan(selection.ProfileID)
+	data.VaultAuthMount, data.VaultRole = "", ""
+	data.DirectDelivery = &DirectDeliveryPlan{
+		ConfigMap: "workload.delivery", MaterialDigest: testPlanDigest, SubjectTokenAudience: "urn:kaname:exchange",
+	}
+	data.Render[0].VaultKVVersion = 9223372036854775807
+	raw, err := json.Marshal(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC()
+	plan := ApprovedWorkloadPlan{Selection: selection, Data: raw, ApprovedAt: at, ReadAt: at}
+	want := `"directDelivery":{"configMap":"workload.delivery","materialDigest":"` + testPlanDigest + `","subjectTokenAudience":"urn:kaname:exchange"}`
+	canonical, err := CanonicalApprovedWorkloadPlan(plan)
+	if err != nil || !bytes.Equal(canonical, raw) || !bytes.Contains(canonical, []byte(want)) ||
+		!bytes.Contains(canonical, []byte(`"vaultKvVersion":"9223372036854775807"`)) {
+		t.Fatalf("direct approval lost immutable plan fields: %v", err)
+	}
+	stored, err := CanonicalStoredWorkloadPlan(plan)
+	if err != nil || !bytes.Equal(stored, canonical) {
+		t.Fatalf("stored direct plan changed canonical bytes: %v", err)
+	}
+	first := approvedPlanValue(plan, selection)
+	if first == nil || !bytes.Equal(first.Data, canonical) {
+		t.Fatal("direct plan readback lost the canonical approval")
+	}
+	plan.Data = bytes.Replace(plan.Data, []byte("workload.delivery"), []byte("alternate.delivery"), 1)
+	changed := approvedPlanValue(plan, selection)
+	if changed == nil || changed.SnapshotID == first.SnapshotID {
+		t.Fatal("changing direct delivery material did not change the immutable snapshot identity")
+	}
+}
+
+func TestApprovedDirectDeliveryPlanRejectsMalformedOrMixedData(t *testing.T) {
+	query, target := workloadPlanTestQuery(t)
+	selection := WorkloadProfileQuery{InstallationID: "test-installation", Scope: query.Scope, Target: target,
+		ComponentID: query.ComponentID, ProfileID: query.ProfileID}
+	tests := []struct {
+		name    string
+		edit    func(*workloadPlanData)
+		replace [2]string
+	}{
+		{name: "legacy role", edit: func(data *workloadPlanData) { data.VaultRole = "workload-role" }},
+		{name: "legacy auth mount", edit: func(data *workloadPlanData) { data.VaultAuthMount = "auth/kubernetes" }},
+		{name: "missing Vault audience", edit: func(data *workloadPlanData) { data.VaultAudience = "" }},
+		{name: "shared audience", edit: func(data *workloadPlanData) { data.DirectDelivery.SubjectTokenAudience = data.VaultAudience }},
+		{name: "missing subject audience", edit: func(data *workloadPlanData) { data.DirectDelivery.SubjectTokenAudience = "" }},
+		{name: "multiple audience tokens", edit: func(data *workloadPlanData) { data.DirectDelivery.SubjectTokenAudience = "urn:first urn:second" }},
+		{name: "subject audience array", replace: [2]string{`"urn:kaname:exchange"`, `["urn:kaname:exchange"]`}},
+		{name: "uppercase ConfigMap name", edit: func(data *workloadPlanData) { data.DirectDelivery.ConfigMap = "Delivery" }},
+		{name: "invalid ConfigMap segment", edit: func(data *workloadPlanData) { data.DirectDelivery.ConfigMap = "workload.-delivery" }},
+		{name: "invalid ConfigMap length", edit: func(data *workloadPlanData) { data.DirectDelivery.ConfigMap = strings.Repeat("a", 254) }},
+		{name: "noncanonical digest", edit: func(data *workloadPlanData) { data.DirectDelivery.MaterialDigest = "sha256:" + strings.Repeat("A", 64) }},
+		{name: "empty bindings", edit: func(data *workloadPlanData) { data.Bindings, data.Render = []bindingData{}, []WorkloadRenderBinding{} }},
+		{name: "unpinned binding", edit: func(data *workloadPlanData) { data.Render[0].VaultKVVersion = 0 }},
+		{name: "unexpected direct field", replace: [2]string{`"directDelivery":{`, `"directDelivery":{"other":true,`}},
+		{name: "repeated direct field", replace: [2]string{`"directDelivery":{`, `"directDelivery":{"configMap":"alternate.delivery",`}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			data := profileOwnerTestPlan(selection.ProfileID)
+			data.VaultAuthMount, data.VaultRole = "", ""
+			data.DirectDelivery = &DirectDeliveryPlan{
+				ConfigMap: "workload.delivery", MaterialDigest: testPlanDigest, SubjectTokenAudience: "urn:kaname:exchange",
+			}
+			if test.edit != nil {
+				test.edit(&data)
+			}
+			raw, err := json.Marshal(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.replace[0] != "" {
+				raw = bytes.Replace(raw, []byte(test.replace[0]), []byte(test.replace[1]), 1)
+			}
+			plan := ApprovedWorkloadPlan{Selection: selection, Data: raw}
+			if _, err := CanonicalApprovedWorkloadPlan(plan); err == nil {
+				t.Fatal("accepted malformed direct plan for approval")
+			}
+			if _, err := CanonicalStoredWorkloadPlan(plan); err == nil {
+				t.Fatal("accepted malformed direct plan as stored")
+			}
+		})
 	}
 }

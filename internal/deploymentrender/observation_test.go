@@ -4,8 +4,14 @@
 package deploymentrender
 
 import (
+	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+
+	"github.com/PRO-Robotech/iori/internal/launchadmission"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 func TestApprovedLaunchMatchesOnlyRenderedConfiguration(t *testing.T) {
@@ -75,5 +81,132 @@ func TestApprovedLaunchMatchesOnlyRenderedConfiguration(t *testing.T) {
 				t.Fatal("changed persisted plan was accepted")
 			}
 		})
+	}
+}
+
+func TestApprovedLaunchVerifiesAdmittedDirectDelivery(t *testing.T) {
+	cfg, target, plan := directRenderFixture(t)
+	cfg.VaultAddress, cfg.VaultAgentImage, cfg.VaultTLSSecret, cfg.VaultTLSCAFile = "", "", "", ""
+	renderer, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	launch, err := renderer.RenderApprovedLaunch(t.Context(), cfg.Key, target, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	change, err := renderer.Render(t.Context(), cfg.Key, target, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pod map[string]any
+	if err := json.Unmarshal(change.Template, &pod); err != nil {
+		t.Fatal(err)
+	}
+	pod["apiVersion"], pod["kind"] = "v1", "Pod"
+	metadata := pod["metadata"].(map[string]any)
+	metadata["namespace"], metadata["name"], metadata["uid"] = cfg.Object.Namespace, "test-web-pod", "91d5417b-6303-440c-a2af-000000000001"
+	encodePod := func(t *testing.T, pod map[string]any) []byte {
+		t.Helper()
+		raw, err := json.Marshal(pod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	if err := launch.VerifyPod(encodePod(t, pod)); err == nil {
+		t.Fatal("unmutated direct Pod matched the approved launch")
+	}
+	mutateApprovedDelivery(t, pod, launch)
+	raw := encodePod(t, pod)
+	if err := launch.VerifyPod(raw); err != nil {
+		t.Fatalf("admitted direct Pod did not match the approved launch: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(map[string]any, map[string]any)
+	}{
+		{"removed delivery mode", func(annotations, _ map[string]any) { delete(annotations, workloaddelivery.ModeAnnotation) }},
+		{"changed material", func(annotations, _ map[string]any) {
+			annotations[workloaddelivery.MaterialDigestAnnotation] = testDigest("a")
+		}},
+		{"stock injection", func(annotations, _ map[string]any) { annotations[vaultPrefix+"agent-inject-status"] = "injected" }},
+		{"other runtime class", func(_, spec map[string]any) { spec["runtimeClassName"] = "other-protected" }},
+		{"other application UID", func(_, spec map[string]any) {
+			app := spec["containers"].([]any)[0].(map[string]any)
+			app["securityContext"].(map[string]any)["runAsUser"] = 20000
+		}},
+		{"other platform", func(_, spec map[string]any) { spec["nodeSelector"].(map[string]any)["kubernetes.io/arch"] = "arm64" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var modified map[string]any
+			if err := json.Unmarshal(raw, &modified); err != nil {
+				t.Fatal(err)
+			}
+			annotations := modified["metadata"].(map[string]any)["annotations"].(map[string]any)
+			tc.mutate(annotations, modified["spec"].(map[string]any))
+			if err := launch.VerifyPod(encodePod(t, modified)); err == nil {
+				t.Fatal("changed direct Pod matched the approved launch")
+			}
+		})
+	}
+}
+
+func mutateApprovedDelivery(t *testing.T, pod map[string]any, launch *ApprovedLaunch) {
+	t.Helper()
+	handler, err := launchadmission.New(launchadmission.Config{
+		Namespaces: []string{launch.namespace}, CarrierImage: launch.carrier, DirectApprovals: []launchadmission.DirectApproval{*launch.direct},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(map[string]any{
+		"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview",
+		"request": map[string]any{
+			"uid": "fixture", "kind": map[string]any{"version": "v1", "kind": "Pod"},
+			"resource":  map[string]any{"version": "v1", "resource": "pods"},
+			"operation": "CREATE", "namespace": launch.namespace, "object": pod,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/mutate", bytes.NewReader(data))
+	request.Header.Set("Content-Type", "application/json")
+	reply := httptest.NewRecorder()
+	handler.ServeHTTP(reply, request)
+	var review struct {
+		Response struct {
+			Allowed   bool
+			PatchType string
+			Patch     []byte
+		}
+	}
+	if reply.Code != http.StatusOK || json.Unmarshal(reply.Body.Bytes(), &review) != nil || !review.Response.Allowed || review.Response.PatchType != "JSONPatch" {
+		t.Fatalf("direct mutation refused the rendered Pod: %s", reply.Body.String())
+	}
+	var patches []struct {
+		Op, Path string
+		Value    any
+	}
+	if err := json.Unmarshal(review.Response.Patch, &patches); err != nil || len(patches) != 4 {
+		t.Fatalf("invalid direct mutation patch: %s", review.Response.Patch)
+	}
+	spec := pod["spec"].(map[string]any)
+	app := spec["containers"].([]any)[0].(map[string]any)
+	for _, patch := range patches {
+		if patch.Op != "add" {
+			t.Fatalf("unexpected direct mutation operation: %s", patch.Op)
+		}
+		switch patch.Path {
+		case "/spec/initContainers/-":
+			spec["initContainers"] = append(spec["initContainers"].([]any), patch.Value)
+		case "/spec/volumes/-":
+			spec["volumes"] = append(spec["volumes"].([]any), patch.Value)
+		case "/spec/containers/0/volumeMounts/-":
+			app["volumeMounts"] = append(app["volumeMounts"].([]any), patch.Value)
+		default:
+			t.Fatalf("unexpected direct mutation path: %s", patch.Path)
+		}
 	}
 }

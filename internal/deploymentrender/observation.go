@@ -13,6 +13,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -21,6 +22,7 @@ import (
 // Iori revision, sealed workload plan and pinned OCI metadata on this slot.
 type ApprovedLaunch struct {
 	expected                      launchPod
+	direct                        *launchadmission.DirectApproval
 	namespace, carrier, agent     string
 	deploymentName, deploymentUID string
 	repository, manifest, config  string
@@ -40,6 +42,18 @@ func (r *Renderer) RenderApprovedLaunch(ctx context.Context, key workloadfence.K
 	launch.repository, _, _ = strings.Cut(image.Reference, "@")
 	if err := json.Unmarshal(change.Template, &launch.expected); err != nil {
 		return nil, unavailable("could not read the approved launch shape")
+	}
+	if direct := plan.DirectDelivery; direct != nil {
+		app := launch.expected.Spec.Containers[0]
+		annotations := launch.expected.Metadata.Annotations
+		launch.direct = &launchadmission.DirectApproval{
+			Namespace: launch.namespace, ServiceAccount: launch.expected.Spec.ServiceAccount,
+			ProfileID: plan.ProfileID, ProfileDigest: plan.ProfileDigest, LaunchPlanDigest: plan.LaunchPlanDigest,
+			AssignmentGeneration: annotations[GenerationAnnotation], Revision: annotations[RevisionAnnotation],
+			ConfigMap: direct.ConfigMap, MaterialDigest: direct.MaterialDigest, SubjectTokenAudience: direct.SubjectTokenAudience,
+			ApplicationImage: app.Image, ApplicationArgs: app.Args,
+			RuntimeClassName: r.config.RuntimeClassName, RunAsUser: r.config.RunAsUser, RunAsGroup: r.config.RunAsGroup,
+		}
 	}
 	return launch, nil
 }
@@ -68,7 +82,16 @@ func (a *ApprovedLaunch) SelectorLabels() map[string]string {
 // after matching its UID and structural admission audit record. No raw Pod
 // data, private Vault locators or arguments are returned.
 func (a *ApprovedLaunch) VerifyPod(raw json.RawMessage) error {
-	if a == nil || a.repository == "" || launchadmission.CheckFinalPod(raw, a.namespace, a.carrier, a.agent) != nil {
+	if a == nil || a.repository == "" {
+		return denied("persisted Pod does not match the installed launch profile")
+	}
+	var err error
+	if a.direct != nil {
+		err = launchadmission.CheckFinalPodWithDirectApproval(raw, a.namespace, a.carrier, a.agent, a.direct)
+	} else {
+		err = launchadmission.CheckFinalPod(raw, a.namespace, a.carrier, a.agent)
+	}
+	if err != nil {
 		return denied("persisted Pod does not match the installed launch profile")
 	}
 	var actual launchPod
@@ -137,11 +160,17 @@ func (p launchPod) matches(observed launchPod) bool {
 			return false
 		}
 	}
+	direct := p.Metadata.Annotations[workloaddelivery.ModeAnnotation] == workloaddelivery.ModeKanameJWT
 	for key := range observed.Metadata.Annotations {
 		_, expected := p.Metadata.Annotations[key]
-		if !expected && strings.HasPrefix(key, vaultPrefix) && key != vaultPrefix+"agent-inject-status" {
+		if !expected && strings.HasPrefix(key, vaultPrefix) && (direct || key != vaultPrefix+"agent-inject-status") {
 			return false
 		}
+	}
+	// The direct admission check verifies the exact injected topology, including
+	// the private projected sources bound by the approved material.
+	if direct {
+		return true
 	}
 	expectedAuth, observedAuth := p.vaultTokenSources(), observed.vaultTokenSources()
 	volumeCount := 4 // launcher-bin, vault-auth, injected vault-secrets and home-init

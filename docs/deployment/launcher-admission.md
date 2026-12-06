@@ -1,12 +1,14 @@
 # Допуск запуска с Vault Injector
 
-Владелец площадки может установить из пакета v9 отдельный `iori-launch-admission`. Kubernetes вызывает его по mTLS. Webhook нормализует монтирования после Vault Injector v1.7.6 и проверяет итоговый Pod с одним приложением и двумя init-контейнерами. До включения webhook ограничьте создание и изменение управляемых workload учётными записями внешнего контроллера и настройте независимый допуск D6. Он проверяет происхождение Pod, активное назначение, профиль ревизии, образ приложения, Vault role и audience, адрес Vault и точный шаблон рендера, включая применённую конфигурацию Agent. [Контракт workload](../product/production/vault-contract.md#план-запуска-процесса)
+Владелец площадки устанавливает из пакета `iori-launch-admission`. Kubernetes вызывает его по mTLS. Для прямой доставки webhook добавляет init-контейнер по утверждённому профилю и проверяет итоговый Pod. Для лабораторного JWT login он нормализует монтирования после Vault Injector v1.7.6. До включения webhook ограничьте создание и изменение управляемых workload учётными записями внешнего контроллера и настройте независимый допуск D6. Он подтверждает происхождение Pod, активное назначение, профиль ревизии и точный шаблон запуска. [Прямая доставка](../product/production/vault-contract.md#прямая-доставка-значений-в-pod) · [Контракт workload](../product/production/vault-contract.md#план-запуска-процесса)
 
 ## Установить сервис
 
 Подготовьте отдельный операторский namespace `IORI_NAMESPACE` и держите его вне списка управляемых namespace приложений. Опубликуйте образ из проверенного пакета. Подготовьте сертификат сервиса с DNS SAN `iori-launch-admission.<namespace>.svc`, закрытый ключ и CA для клиентских сертификатов kube-apiserver. Клиентский сертификат должен содержать единственный URI SAN, указанный в `callerUri`. Используйте выделенную цепочку доверия площадки. [Kubernetes admission и mTLS](https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#authenticate-api-servers)
 
-В `launch-admission.json` перечислите точные namespace по `accountId`. Для `carrierImage` возьмите целевой репозиторий и digest `iori-launch-init` из проверенного `release.json`. Укажите проверенный digest исполняемого образа Vault Agent в `vaultAgentImage` и настройте тот же образ в Injector. Профиль площадки использует имена контейнеров и томов из примера Deployment. Ключи приложения поступают из Vault. Единственный Kubernetes Secret, который может монтировать данный профиль, содержит материалы TLS для Vault Agent. [Пример Deployment](../product/production/vault-contract.md#пример-deployment-с-vault-agent-injector)
+В `launch-admission.json` перечислите точные namespace по `accountId`. Для `carrierImage` возьмите целевой репозиторий и digest `iori-launch-init` из проверенного `release.json`. Для прямой установки оставьте `vaultAgentImage` пустым и передайте непустой `directApprovals`. В каждой записи укажите `namespace`, `serviceAccount`, `profileId`, `profileDigest`, `launchPlanDigest`, `assignmentGeneration`, `revision`, `configMap`, `materialDigest`, `subjectTokenAudience`, `applicationImage`, точный массив `applicationArgs`, `runtimeClassName`, числовые `runAsUser` и `runAsGroup` из утверждённого Pod template. Поколение и ревизия передаются десятичными строками. Если в смешанной установке у ServiceAccount есть прямой профиль, этот ServiceAccount использует прямую доставку во всех окружениях. ConfigMap с материалом создаёт провижионер. В нём хранятся параметры доставки и открытый материал доверия. Проекция токена монтируется только в контейнер доставки.
+
+В лабораторной конфигурации ниже укажите проверенный digest образа Vault Agent и тот же образ в Injector. Единственный Kubernetes Secret, который может монтировать агент в этой схеме, содержит его материалы TLS. [Пример лабораторного Deployment](../product/production/vault-contract.md#пример-deployment-с-vault-agent-injector)
 
 ```json
 {
@@ -43,7 +45,7 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-launch-admission --t
 
 Настройте на каждом kube-apiserver отдельное клиентское удостоверение для `iori-launch-admission.<namespace>.svc` в kubeconfig обоих admission plugins, `MutatingAdmissionWebhook` и `ValidatingAdmissionWebhook`. Подключите конфигурацию штатным `--admission-control-config-file`. В `IORI_ADMISSION_SERVER_CA` укажите локальный путь к PEM CA серверного сертификата webhook. [Настройка клиентского удостоверения kube-apiserver](https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#authenticate-api-servers)
 
-Следующая команда берёт перечень namespace из защищённого профиля и создаёт две конфигурации webhook. Ограничение по namespace использует встроенную метку имени. Подбор охватывает Pod с launcher и хотя бы одним из признаков привязки Vault. Это проекция `vault-auth`, ключ аннотации инъекции или `--value-file` на первой позиции аргументов launcher. Валидатор также проверяет предыдущий Pod при обновлении. Подбор при создании выполняется уже в первом проходе, до появления `agent-inject-status`. Имена объектов в примере относятся к одному профилю площадки. [Подбор и повторный вызов Kubernetes](https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#matching-requests-matchconditions)
+Следующая команда берёт перечень namespace из защищённого профиля и создаёт две конфигурации webhook. При пустом `vaultAgentImage` webhook проверяет все Pod в этих namespace. В смешанном профиле он выбирает Pod с launcher и одним из признаков доставки. Подбор учитывает проекцию `vault-auth`, аннотацию инъекции, аннотацию прямой доставки или первый аргумент `--value-file`. Валидатор также проверяет предыдущий Pod при обновлении. Имена объектов в примере относятся к одному профилю площадки. [Подбор и повторный вызов Kubernetes](https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#matching-requests-matchconditions)
 
 ```bash
 python3 - "$IORI_NAMESPACE" launch-admission.json "$IORI_ADMISSION_SERVER_CA" <<'PY' > launch-admission-webhooks.json
@@ -53,7 +55,9 @@ import sys
 from pathlib import Path
 
 service_namespace, profile_path, ca_path = sys.argv[1:]
-namespaces = json.loads(Path(profile_path).read_text())["namespaces"]
+configuration = json.loads(Path(profile_path).read_text())
+namespaces = configuration["namespaces"]
+direct_only = not configuration.get("vaultAgentImage")
 ca_bundle = base64.b64encode(Path(ca_path).read_bytes()).decode("ascii")
 items = []
 for mode in ("mutate", "validate"):
@@ -65,6 +69,7 @@ for mode in ("mutate", "validate"):
         "{obj}.spec.initContainers.exists(c, c.name == 'iori-launch-init') && "
         "((has({obj}.spec.volumes) && {obj}.spec.volumes.exists(v, v.name == 'vault-auth')) || "
         "(has({obj}.metadata.annotations) && 'vault.hashicorp.com/agent-inject' in {obj}.metadata.annotations) || "
+        "(has({obj}.metadata.annotations) && 'iori.pro-robotech.io/vault-delivery' in {obj}.metadata.annotations) || "
         "{obj}.spec.containers.exists(c, c.name == 'app' && has(c.args) && size(c.args) > 0 && c.args[0] == '--value-file'))"
     )
     match = profile.format(obj="object")
@@ -81,10 +86,11 @@ for mode in ("mutate", "validate"):
         "namespaceSelector": {"matchExpressions": [
             {"key": "kubernetes.io/metadata.name", "operator": "In", "values": namespaces},
         ]},
-        "matchConditions": [{"name": "launcher-with-vault", "expression": match}],
         "rules": [{"apiGroups": [""], "apiVersions": ["v1"], "operations": operations,
                    "resources": resources, "scope": "Namespaced"}],
     }
+    if not direct_only:
+        webhook["matchConditions"] = [{"name": "launcher-with-vault", "expression": match}]
     if mutating:
         webhook["reinvocationPolicy"] = "IfNeeded"
     items.append({
@@ -97,7 +103,7 @@ PY
 kubectl apply -f launch-admission-webhooks.json
 ```
 
-На пробном namespace выполните серверный dry-run, затем создайте Pod через штатного контроллера. В сохранённом Pod и CRI у `iori-launch-init` должен быть единственный том Pod `/out` с разрешённой записью. Приложение монтирует launcher и `/vault/secrets` только для чтения. Vault Agent единственный пишет в `/vault/secrets` и получает проекцию JWT. Отдельно проверьте отклонение лишнего mount, изменённого образа при создании и обновлении, дополнительного контейнера отладки и отказ при недоступности webhook. В рабочем профиле оставьте `failurePolicy: Fail` для обеих точек. [Программа приёмки](../product/production/quality.md#живые-условия-d1d6-и-сквозные-прогоны)
+На пробном namespace выполните серверный dry-run, затем создайте Pod через штатного контроллера. В сохранённом Pod и CRI у `iori-launch-init` должен быть единственный том Pod `/out` с разрешённой записью. Приложение монтирует launcher и `/vault/secrets` только для чтения. В прямом профиле `iori-delivery` единственный получает проекцию JWT и монтирует `/vault/secrets` для записи. В лабораторном профиле эти монтирования принадлежат Vault Agent. Отдельно проверьте отказ при изменении digest материала, лишнем mount, подмене образа, добавлении контейнера отладки и недоступности webhook. В рабочем профиле оставьте `failurePolicy: Fail` для обеих точек. [Программа приёмки](../product/production/quality.md#живые-условия-d1d6-и-сквозные-прогоны)
 
 Для проверки отпечатка настройте действующую политику аудита на уровень `Metadata` со стадией `ResponseComplete` для CREATE Pod в управляемых namespace. Для штатно запланированного Pod найдите в доверенном аудите событие успешного CREATE с `validate.launcher.iori.example/iori-structural-pod-shape-v1`. Вебхук возвращает отпечаток, API server добавляет префикс имени webhook. При dry-run отметка отсутствует. Владелец площадки сопоставляет её с независимым чтением точного UID и отдельно проверяет выбранный узел. Если в `objectRef` аудитора нет UID, неизменность UID проверяется в отпечатке независимо прочитанного объекта. [Аудит Kubernetes](https://github.com/kubernetes/kubernetes/blob/v1.34.13/staging/src/k8s.io/api/admission/v1/types.go#L127-L132) · [Привязка к сохранённому Pod](../product/production/platform-adapters.md#общая-точка-наблюдения-и-бюджет)
 

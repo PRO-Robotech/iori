@@ -5,22 +5,23 @@ package deploymentrender
 
 import (
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
 	"github.com/PRO-Robotech/iori/internal/registry"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 const (
-	annotationPrefix        = "iori.pro-robotech.io/"
-	ProfileAnnotation       = annotationPrefix + "profile-id"
-	GenerationAnnotation    = annotationPrefix + "assignment-generation"
-	RevisionAnnotation      = annotationPrefix + "spec-revision"
-	LaunchPlanAnnotation    = annotationPrefix + "launch-plan-digest"
-	ProfileDigestAnnotation = annotationPrefix + "profile-digest"
+	ProfileAnnotation       = launchadmission.ProfileAnnotation
+	GenerationAnnotation    = launchadmission.GenerationAnnotation
+	RevisionAnnotation      = launchadmission.RevisionAnnotation
+	LaunchPlanAnnotation    = launchadmission.LaunchPlanAnnotation
+	ProfileDigestAnnotation = launchadmission.ProfileDigestAnnotation
 
 	vaultPrefix       = "vault.hashicorp.com/"
 	applicationName   = "app"
@@ -34,16 +35,22 @@ const (
 func (r *Renderer) template(component *ioriv1.ComponentSpec, plan *effectreadback.WorkloadPlan, image registry.LaunchImage,
 	entries []effectreadback.WorkloadRenderBinding, argv []string) map[string]any {
 	annotations := r.annotations(plan)
+	valueDirectory := secretsDirectory
+	if plan.DirectDelivery != nil {
+		valueDirectory = workloaddelivery.OutputDirectory
+	}
 	args := make([]string, 0, 2*len(entries)+1+len(argv))
 	for i, entry := range entries {
-		suffix := fmt.Sprintf("bind-%02d", i)
 		version := strconv.FormatInt(int64(entry.VaultKVVersion), 10)
-		query := entry.VaultDataPath + "?version=" + version
-		annotations[vaultPrefix+"agent-inject-secret-"+suffix] = query
-		annotations[vaultPrefix+"agent-inject-file-"+suffix] = entry.FileName
-		annotations[vaultPrefix+"agent-inject-perms-"+suffix] = "0400"
-		annotations[vaultPrefix+"agent-inject-template-"+suffix] = launchadmission.VaultBindingTemplate(query, entry.Key)
-		args = append(args, "--value-file", entry.EnvName+"="+version+":"+secretsDirectory+"/"+entry.FileName)
+		if plan.DirectDelivery == nil {
+			suffix := fmt.Sprintf("bind-%02d", i)
+			query := entry.VaultDataPath + "?version=" + version
+			annotations[vaultPrefix+"agent-inject-secret-"+suffix] = query
+			annotations[vaultPrefix+"agent-inject-file-"+suffix] = entry.FileName
+			annotations[vaultPrefix+"agent-inject-perms-"+suffix] = "0400"
+			annotations[vaultPrefix+"agent-inject-template-"+suffix] = launchadmission.VaultBindingTemplate(query, entry.Key)
+		}
+		args = append(args, "--value-file", entry.EnvName+"="+version+":"+valueDirectory+"/"+entry.FileName)
 	}
 	args = append(args, "--")
 	for _, arg := range argv {
@@ -57,6 +64,14 @@ func (r *Renderer) template(component *ioriv1.ComponentSpec, plan *effectreadbac
 		"securityContext": r.securityContext(true),
 		"volumeMounts":    []any{map[string]any{"name": launcherVolume, "mountPath": "/out"}},
 	}
+	volumes := []any{map[string]any{"name": launcherVolume, "emptyDir": map[string]any{}}}
+	if plan.DirectDelivery == nil {
+		volumes = append(volumes, map[string]any{"name": vaultAuthVolume, "projected": map[string]any{"sources": []any{
+			map[string]any{"serviceAccountToken": map[string]any{
+				"path": "token", "audience": plan.VaultAudience, "expirationSeconds": 600,
+			}},
+		}}})
+	}
 	spec := map[string]any{
 		"serviceAccountName":           r.config.Key.Address.ApplicationID,
 		"automountServiceAccountToken": false,
@@ -69,14 +84,7 @@ func (r *Renderer) template(component *ioriv1.ComponentSpec, plan *effectreadbac
 		},
 		"initContainers": []any{carrier},
 		"containers":     []any{application},
-		"volumes": []any{
-			map[string]any{"name": launcherVolume, "emptyDir": map[string]any{}},
-			map[string]any{"name": vaultAuthVolume, "projected": map[string]any{"sources": []any{
-				map[string]any{"serviceAccountToken": map[string]any{
-					"path": "token", "audience": plan.VaultAudience, "expirationSeconds": 600,
-				}},
-			}}},
-		},
+		"volumes":        volumes,
 	}
 	if r.config.RuntimeClassName != "" {
 		spec["runtimeClassName"] = r.config.RuntimeClassName
@@ -120,13 +128,22 @@ func (r *Renderer) securityContext(readOnlyRoot bool) map[string]any {
 }
 
 func (r *Renderer) annotations(plan *effectreadback.WorkloadPlan) map[string]string {
-	authPath := "auth/" + strings.TrimPrefix(plan.VaultAuthMount, "auth/")
 	annotations := map[string]string{
-		ProfileAnnotation:                                       plan.ProfileID,
-		GenerationAnnotation:                                    strconv.FormatInt(plan.Scope.AssignmentGeneration, 10),
-		RevisionAnnotation:                                      strconv.FormatInt(plan.Scope.SpecRevision, 10),
-		LaunchPlanAnnotation:                                    plan.LaunchPlanDigest,
-		ProfileDigestAnnotation:                                 plan.ProfileDigest,
+		ProfileAnnotation:       plan.ProfileID,
+		GenerationAnnotation:    strconv.FormatInt(plan.Scope.AssignmentGeneration, 10),
+		RevisionAnnotation:      strconv.FormatInt(plan.Scope.SpecRevision, 10),
+		LaunchPlanAnnotation:    plan.LaunchPlanDigest,
+		ProfileDigestAnnotation: plan.ProfileDigest,
+	}
+	if direct := plan.DirectDelivery; direct != nil {
+		annotations[workloaddelivery.ModeAnnotation] = workloaddelivery.ModeKanameJWT
+		annotations[workloaddelivery.ConfigMapAnnotation] = direct.ConfigMap
+		annotations[workloaddelivery.MaterialDigestAnnotation] = direct.MaterialDigest
+		annotations[workloaddelivery.SubjectAudienceAnnotation] = direct.SubjectTokenAudience
+		return annotations
+	}
+	authPath := "auth/" + strings.TrimPrefix(plan.VaultAuthMount, "auth/")
+	maps.Copy(annotations, map[string]string{
 		vaultPrefix + "agent-inject":                            "true",
 		vaultPrefix + "agent-pre-populate":                      "true",
 		vaultPrefix + "agent-pre-populate-only":                 "true",
@@ -147,7 +164,7 @@ func (r *Renderer) annotations(plan *effectreadback.WorkloadPlan) map[string]str
 		vaultPrefix + "proxy-address":                           "",
 		vaultPrefix + "tls-skip-verify":                         "false",
 		vaultPrefix + "secret-volume-path":                      secretsDirectory,
-	}
+	})
 	if r.config.VaultTLSSecret != "" {
 		annotations[vaultPrefix+"tls-secret"] = r.config.VaultTLSSecret
 		annotations[vaultPrefix+"ca-cert"] = "/vault/tls/" + r.config.VaultTLSCAFile

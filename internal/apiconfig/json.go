@@ -71,7 +71,7 @@ func checkValue(decoder *json.Decoder, shape reflect.Type, field string) error {
 		if _, ok := token.(bool); ok {
 			return nil
 		}
-	case reflect.Int:
+	case reflect.Int, reflect.Int64:
 		if value, ok := token.(json.Number); ok {
 			if _, err := value.Int64(); err == nil {
 				return nil

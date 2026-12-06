@@ -17,6 +17,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/registry"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -26,6 +27,17 @@ import (
 // The declaration coordinates and the Vault access profile are bound by the
 // approved WorkloadPlan record.
 func LaunchPlanDigest(image registry.LaunchImage, carrierImage string, render []effectreadback.WorkloadRenderBinding, argv []string) (string, error) {
+	return launchPlanDigest(image, carrierImage, render, argv, "")
+}
+
+// DirectLaunchPlanDigest binds the direct Kaname JWT delivery mode to the v1
+// launch. The approved workload plan binds the material digest separately,
+// since the delivery configuration itself contains this launch digest.
+func DirectLaunchPlanDigest(image registry.LaunchImage, carrierImage string, render []effectreadback.WorkloadRenderBinding, argv []string) (string, error) {
+	return launchPlanDigest(image, carrierImage, render, argv, workloaddelivery.ModeKanameJWT)
+}
+
+func launchPlanDigest(image registry.LaunchImage, carrierImage string, render []effectreadback.WorkloadRenderBinding, argv []string, mode string) (string, error) {
 	if !validImageReference(image.Reference) ||
 		image.Platform != platform || !sha256Value.MatchString(image.ManifestDigest) ||
 		!sha256Value.MatchString(image.ConfigDigest) || len(argv) == 0 || argv[0] == "" {
@@ -55,7 +67,8 @@ func LaunchPlanDigest(image registry.LaunchImage, carrierImage string, render []
 		CarrierImage   string                                 `json:"carrierImage"`
 		Argv           []string                               `json:"argv"`
 		Render         []effectreadback.WorkloadRenderBinding `json:"render"`
-	}{1, image.Reference, image.Platform, image.ManifestDigest, image.ConfigDigest, carrierImage, argv, entries})
+		DeliveryMode   string                                 `json:"deliveryMode,omitempty"`
+	}{1, image.Reference, image.Platform, image.ManifestDigest, image.ConfigDigest, carrierImage, argv, entries, mode})
 	if err != nil {
 		return "", err
 	}

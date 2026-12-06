@@ -7,8 +7,10 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 const workloadPlanKind = "workload_plan"
@@ -57,6 +60,14 @@ type WorkloadPlan struct {
 	MeasuredAt, ReadAt          time.Time
 	Bindings                    []statusevidence.Binding
 	Render                      []WorkloadRenderBinding
+	DirectDelivery              *DirectDeliveryPlan
+}
+
+// DirectDeliveryPlan pins the material and token audience used by the direct launcher.
+type DirectDeliveryPlan struct {
+	ConfigMap            string `json:"configMap"`
+	MaterialDigest       string `json:"materialDigest"`
+	SubjectTokenAudience string `json:"subjectTokenAudience"`
 }
 
 type WorkloadRenderBinding struct {
@@ -87,6 +98,7 @@ type workloadPlanData struct {
 	ProfileDigest     string                  `json:"profileDigest"`
 	Bindings          []bindingData           `json:"bindings"`
 	Render            []WorkloadRenderBinding `json:"render"`
+	DirectDelivery    *DirectDeliveryPlan     `json:"directDelivery,omitempty"`
 }
 
 func NewWorkloadPlanClient(config WorkloadPlanConfig) (*WorkloadPlanClient, error) {
@@ -190,7 +202,7 @@ func decodeWorkloadPlan(value *wireValue, query WorkloadPlanQuery, target store.
 		VaultAuthMount: data.VaultAuthMount, VaultRole: data.VaultRole, VaultAudience: data.VaultAudience,
 		ACLDigest: data.ACLDigest, LaunchPlanDigest: data.LaunchPlanDigest, ProfileDigest: data.ProfileDigest,
 		SnapshotID: value.SnapshotID, MeasuredAt: value.MeasuredAt.Time, ReadAt: value.ReadAt.Time,
-		Bindings: bindings, Render: data.Render,
+		Bindings: bindings, Render: data.Render, DirectDelivery: data.DirectDelivery,
 	}, nil
 }
 
@@ -199,19 +211,31 @@ func decodeWorkloadPlanData(raw []byte, profileID string) (workloadPlanData, []s
 	if decodeObject(raw, &data) != nil || !wireIDPattern.MatchString(data.ProfileID) ||
 		(profileID != "" && profileID != data.ProfileID) || !referencePattern.MatchString(data.ClusterID) ||
 		!referencePattern.MatchString(data.NamespaceUID) || !referencePattern.MatchString(data.ServiceAccountUID) ||
-		!literalVaultPath(data.VaultAuthMount, 255) || !referencePattern.MatchString(data.VaultRole) || !validProviderStrings(data.VaultAudience) ||
+		!validProviderStrings(data.VaultAudience) || !validWorkloadPlanDelivery(data) ||
 		!wireDigestPattern.MatchString(data.ACLDigest) || !wireDigestPattern.MatchString(data.LaunchPlanDigest) ||
 		!wireDigestPattern.MatchString(data.ProfileDigest) || data.Bindings == nil || data.Render == nil || len(data.Bindings) != len(data.Render) {
 		return workloadPlanData{}, nil, errMalformedEvidence
 	}
 	bindings, err := bindingEvidence(data.Bindings)
-	if err != nil || !matchingWorkloadRender(bindings, data.Render) {
+	if err != nil || !matchingWorkloadRender(bindings, data.Render, data.DirectDelivery != nil) {
 		return workloadPlanData{}, nil, errMalformedEvidence
 	}
 	return data, bindings, nil
 }
 
-func matchingWorkloadRender(bindings []statusevidence.Binding, render []WorkloadRenderBinding) bool {
+func validWorkloadPlanDelivery(data workloadPlanData) bool {
+	direct := data.DirectDelivery
+	if direct == nil {
+		return literalVaultPath(data.VaultAuthMount, 255) && referencePattern.MatchString(data.VaultRole)
+	}
+	return data.VaultAuthMount == "" && data.VaultRole == "" && len(data.Bindings) > 0 && pinnedWorkloadRender(data.Render) &&
+		workloaddelivery.ValidConfigMapName(direct.ConfigMap) &&
+		workloaddelivery.ValidMaterialDigest(direct.MaterialDigest) && direct.SubjectTokenAudience != data.VaultAudience &&
+		workloaddelivery.ValidSubjectTokenAudience(direct.SubjectTokenAudience) &&
+		!strings.ContainsFunc(data.VaultAudience, unicode.IsSpace)
+}
+
+func matchingWorkloadRender(bindings []statusevidence.Binding, render []WorkloadRenderBinding, direct bool) bool {
 	slots := make(map[string]string, len(bindings))
 	for _, binding := range bindings {
 		slots[binding.Slot] = binding.Kind
@@ -224,6 +248,12 @@ func matchingWorkloadRender(bindings []statusevidence.Binding, render []Workload
 			!referencePattern.MatchString(entry.Key) || (kind != "database" && !vaultinput.ValidKey(entry.Key)) ||
 			entry.VaultKVVersion < 0 || (kind != "database" && entry.VaultKVVersion > 1) ||
 			!literalVaultPath(entry.VaultDataPath, 2048) || !strings.Contains(entry.VaultDataPath, "/data/") {
+			return false
+		}
+		if direct && !workloaddelivery.ValidBinding(workloaddelivery.Binding{
+			Reference: workloaddelivery.Reference{Path: entry.VaultDataPath, Version: strconv.FormatInt(int64(entry.VaultKVVersion), 10)},
+			Kind:      kind, Key: entry.Key, FileName: entry.FileName,
+		}) {
 			return false
 		}
 		delete(slots, entry.Slot)

@@ -21,6 +21,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 const (
@@ -84,7 +85,7 @@ func Register(ctx context.Context, socket, bundleRoot string, input io.Reader) e
 		return errors.New("unexpected OCI exec registration task")
 	}
 	switch annotations.ContainerName {
-	case "iori-launch-init", "vault-agent-init":
+	case "iori-launch-init", "vault-agent-init", workloaddelivery.ContainerName:
 		return nil
 	case "app":
 	default:

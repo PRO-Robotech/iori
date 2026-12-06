@@ -13,12 +13,13 @@ import (
 )
 
 type launchAdmissionConfiguration struct {
-	Version         int                `json:"version"`
-	Listen          ControllerListener `json:"listen"`
-	CallerURI       string             `json:"callerUri"`
-	Namespaces      []string           `json:"namespaces"`
-	CarrierImage    string             `json:"carrierImage"`
-	VaultAgentImage string             `json:"vaultAgentImage"`
+	Version         int                              `json:"version"`
+	Listen          ControllerListener               `json:"listen"`
+	CallerURI       string                           `json:"callerUri"`
+	Namespaces      []string                         `json:"namespaces"`
+	CarrierImage    string                           `json:"carrierImage"`
+	VaultAgentImage string                           `json:"vaultAgentImage"`
+	DirectApprovals []launchadmission.DirectApproval `json:"directApprovals,omitempty"`
 }
 
 // OpenLaunchAdmission loads the external platform webhook and authenticates the
@@ -39,6 +40,7 @@ func OpenLaunchAdmission(path string) (*http.Server, error) {
 	}
 	admission, err := launchadmission.New(launchadmission.Config{
 		Namespaces: cfg.Namespaces, CarrierImage: cfg.CarrierImage, VaultAgentImage: cfg.VaultAgentImage,
+		DirectApprovals: cfg.DirectApprovals,
 	})
 	if err != nil {
 		return nil, err

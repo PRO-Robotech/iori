@@ -54,6 +54,30 @@ func TestWorkloadPlanReadPinsScopeAndOwner(t *testing.T) {
 	}
 }
 
+func TestWorkloadPlanReadReturnsDirectDelivery(t *testing.T) {
+	query, target := workloadPlanTestQuery(t)
+	want := DirectDeliveryPlan{
+		ConfigMap: "workload.delivery", MaterialDigest: testPlanDigest, SubjectTokenAudience: "urn:kaname:exchange",
+	}
+	config := workloadPlanTestConfig(t, query, target, func(_ *wireResponse, data *workloadPlanData) {
+		data.VaultAuthMount, data.VaultRole = "", ""
+		data.DirectDelivery = &want
+	}, nil)
+	client, err := NewWorkloadPlanClient(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := client.ReadWorkloadPlan(t.Context(), query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan == nil || plan.DirectDelivery == nil || *plan.DirectDelivery != want ||
+		plan.VaultAuthMount != "" || plan.VaultRole != "" || plan.VaultAudience != "urn:iori:staging" ||
+		len(plan.Bindings) != 2 || len(plan.Render) != 2 || plan.Render[0].VaultKVVersion != 1 || plan.Render[1].VaultKVVersion != 17 {
+		t.Fatalf("readback changed approved direct delivery: %+v", plan)
+	}
+}
+
 func TestWorkloadPlanReadRejectsIncompleteOrForeignEvidence(t *testing.T) {
 	query, target := workloadPlanTestQuery(t)
 	tests := []struct {

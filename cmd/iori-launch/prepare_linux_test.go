@@ -4,16 +4,62 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
+
+func TestDecodeApprovedDeliveryTrustPinsAllFiles(t *testing.T) {
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	cert, err := x509.CreateCertificate(rand.Reader, template, template, public, private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert})
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := [][]byte{[]byte(`{"version":1}`), ca, ca, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})}
+	digest := workloaddelivery.MaterialDigest(files[0], files[1], files[2], files[3])
+	if trust, err := decodeApprovedDeliveryTrust(files[0], files[1], files[2], files[3], digest); err != nil ||
+		trust.SigningKey.N.Cmp(key.N) != 0 {
+		t.Fatalf("approved delivery material rejected: %v", err)
+	}
+	for i, name := range []string{"config", "Kaname CA", "Vault CA", "issuer key"} {
+		t.Run(name, func(t *testing.T) {
+			replaced := append([][]byte(nil), files...)
+			replaced[i] = append(append([]byte(nil), files[i]...), '\n')
+			if _, err := decodeApprovedDeliveryTrust(replaced[0], replaced[1], replaced[2], replaced[3], digest); err != errDeliveryDigest {
+				t.Fatalf("changed bytes received delivery trust: %v", err)
+			}
+		})
+	}
+}
 
 func TestDecodeDeliveryConfig(t *testing.T) {
 	config := deliveryFileConfig{

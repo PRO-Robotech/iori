@@ -37,6 +37,7 @@ var (
 	errDeliveryConfig = errors.New("invalid protected value delivery configuration")
 	errDeliveryInput  = errors.New("protected value delivery file is unavailable or invalid")
 	errDeliveryTrust  = errors.New("invalid protected value delivery trust material")
+	errDeliveryDigest = errors.New("protected value delivery material differs from the approved plan")
 	errDelivery       = errors.New("protected workload value delivery failed")
 )
 
@@ -50,7 +51,7 @@ type deliveryFileConfig struct {
 }
 
 func prepareValueFiles(args []string) error {
-	if len(args) != 1 {
+	if len(args) != 2 || args[0] != workloaddelivery.ConfigFile || !workloaddelivery.ValidMaterialDigest(args[1]) {
 		return errDeliveryConfig
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, unix.SIGTERM)
@@ -65,15 +66,18 @@ func prepareValueFiles(args []string) error {
 	if err != nil {
 		return err
 	}
+	if !config.approvedPaths() {
+		return errDeliveryConfig
+	}
+	trust, err := readDeliveryTrust(config, raw, args[1])
+	if err != nil {
+		return err
+	}
 	volume, err := openValueVolume()
 	if err != nil {
 		return err
 	}
 	defer volume.Close()
-	trust, err := readDeliveryTrust(config)
-	if err != nil {
-		return err
-	}
 	podUID, err := readDeliveryInput(config.PodUIDFile, maxPodUIDBytes)
 	if err != nil {
 		return err
@@ -92,6 +96,14 @@ func prepareValueFiles(args []string) error {
 		return errDelivery
 	}
 	return publishPreparedValues(volume, values)
+}
+
+func (config deliveryFileConfig) approvedPaths() bool {
+	return config.KanameCAFile == workloaddelivery.InputMount+"/"+workloaddelivery.KanameCAFileName &&
+		config.VaultCAFile == workloaddelivery.InputMount+"/"+workloaddelivery.VaultCAFileName &&
+		config.KanamePublicKeyFile == workloaddelivery.InputMount+"/"+workloaddelivery.SigningKeyFileName &&
+		config.PodUIDFile == workloaddelivery.InputMount+"/"+workloaddelivery.PodUIDFileName &&
+		config.AssertionFile == workloaddelivery.InputMount+"/"+workloaddelivery.TokenFileName
 }
 
 func decodeDeliveryConfig(raw []byte) (deliveryFileConfig, error) {
@@ -216,31 +228,42 @@ func readPinnedFile(fd, limit int) ([]byte, error) {
 	return raw, nil
 }
 
-func readDeliveryTrust(config deliveryFileConfig) (workloaddelivery.Trust, error) {
-	kaname, err := readDeliveryRoots(config.KanameCAFile)
+func readDeliveryTrust(config deliveryFileConfig, configBytes []byte, digest string) (workloaddelivery.Trust, error) {
+	kanameCA, err := readDeliveryInput(config.KanameCAFile, maxDeliveryTrustBytes)
 	if err != nil {
 		return workloaddelivery.Trust{}, err
 	}
-	vault, err := readDeliveryRoots(config.VaultCAFile)
+	vaultCA, err := readDeliveryInput(config.VaultCAFile, maxDeliveryTrustBytes)
 	if err != nil {
 		return workloaddelivery.Trust{}, err
 	}
-	raw, err := readDeliveryInput(config.KanamePublicKeyFile, maxDeliveryTrustBytes)
+	signingKey, err := readDeliveryInput(config.KanamePublicKeyFile, maxDeliveryTrustBytes)
 	if err != nil {
 		return workloaddelivery.Trust{}, err
 	}
-	key, err := parseDeliveryKey(raw)
+	return decodeApprovedDeliveryTrust(configBytes, kanameCA, vaultCA, signingKey, digest)
+}
+
+func decodeApprovedDeliveryTrust(config, kanameCA, vaultCA, signingKey []byte, digest string) (workloaddelivery.Trust, error) {
+	if workloaddelivery.MaterialDigest(config, kanameCA, vaultCA, signingKey) != digest {
+		return workloaddelivery.Trust{}, errDeliveryDigest
+	}
+	kaname, err := decodeDeliveryRoots(kanameCA)
+	if err != nil {
+		return workloaddelivery.Trust{}, err
+	}
+	vault, err := decodeDeliveryRoots(vaultCA)
+	if err != nil {
+		return workloaddelivery.Trust{}, err
+	}
+	key, err := parseDeliveryKey(signingKey)
 	if err != nil {
 		return workloaddelivery.Trust{}, err
 	}
 	return workloaddelivery.Trust{KanameRootCAs: kaname, VaultRootCAs: vault, SigningKey: key}, nil
 }
 
-func readDeliveryRoots(path string) (*x509.CertPool, error) {
-	raw, err := readDeliveryInput(path, maxDeliveryTrustBytes)
-	if err != nil {
-		return nil, err
-	}
+func decodeDeliveryRoots(raw []byte) (*x509.CertPool, error) {
 	roots := x509.NewCertPool()
 	if !roots.AppendCertsFromPEM(raw) {
 		return nil, errDeliveryTrust

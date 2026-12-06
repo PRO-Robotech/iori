@@ -106,7 +106,7 @@ func deliveryReferences(c Config, trust Trust, podUID string, assertion []byte) 
 	kinds := make(map[Reference]string, len(c.Bindings))
 	refs := make([]Reference, 0, len(c.Bindings))
 	for _, binding := range c.Bindings {
-		if !validBinding(binding) || files[binding.FileName] {
+		if !ValidBinding(binding) || files[binding.FileName] {
 			return nil, ErrConfig
 		}
 		files[binding.FileName] = true
@@ -153,7 +153,8 @@ func positiveDecimal(value string) bool {
 	return err == nil && parsed > 0 && strconv.FormatInt(parsed, 10) == value
 }
 
-func validBinding(binding Binding) bool {
+// ValidBinding applies the same rules at approval and delivery.
+func ValidBinding(binding Binding) bool {
 	if !pathSegment.MatchString(binding.FileName) || !vaultinput.ValidKey(binding.Key) ||
 		!positiveDecimal(binding.Version) || len(binding.Path) > 2048 {
 		return false

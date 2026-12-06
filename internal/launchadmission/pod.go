@@ -48,11 +48,16 @@ type pod struct {
 		Ephemeral        []json.RawMessage `json:"ephemeralContainers"`
 		Volumes          []volume          `json:"volumes"`
 		AutomountToken   *bool             `json:"automountServiceAccountToken"`
+		EnableLinks      *bool             `json:"enableServiceLinks,omitempty"`
 		ServiceAccount   string            `json:"serviceAccountName"`
 		ServiceAccountV1 string            `json:"serviceAccount"`
+		RuntimeClass     string            `json:"runtimeClassName,omitempty"`
+		NodeName         string            `json:"nodeName,omitempty"`
+		HostNetwork      bool              `json:"hostNetwork,omitempty"`
 		HostPID          bool              `json:"hostPID"`
 		HostIPC          bool              `json:"hostIPC"`
 		ShareProcess     bool              `json:"shareProcessNamespace"`
+		ResourceClaims   []json.RawMessage `json:"resourceClaims,omitempty"`
 		SecurityContext  securityContext   `json:"securityContext"`
 		OS               struct {
 			Name string `json:"name"`
@@ -69,12 +74,19 @@ type container struct {
 	SecurityContext   securityContext              `json:"securityContext"`
 	Mounts            []volumeMount                `json:"volumeMounts"`
 	Devices           []json.RawMessage            `json:"volumeDevices"`
+	Resources         map[string]json.RawMessage   `json:"resources,omitempty"`
 	Environment       []envVar                     `json:"env"`
 	EnvironmentFrom   []map[string]json.RawMessage `json:"envFrom"`
 	Lifecycle         *json.RawMessage             `json:"lifecycle"`
+	ReadinessProbe    map[string]json.RawMessage   `json:"readinessProbe,omitempty"`
+	StartupProbe      *json.RawMessage             `json:"startupProbe,omitempty"`
+	LivenessProbe     *json.RawMessage             `json:"livenessProbe,omitempty"`
+	TerminationPath   string                       `json:"terminationMessagePath,omitempty"`
+	TerminationPolicy string                       `json:"terminationMessagePolicy,omitempty"`
 	RestartPolicy     string                       `json:"restartPolicy"`
 	RestartPolicyRule []json.RawMessage            `json:"restartPolicyRules"`
 	Stdin             bool                         `json:"stdin"`
+	StdinOnce         bool                         `json:"stdinOnce,omitempty"`
 	TTY               bool                         `json:"tty"`
 }
 
@@ -85,6 +97,7 @@ type securityContext struct {
 	NonRoot      *bool  `json:"runAsNonRoot"`
 	User         int64  `json:"runAsUser"`
 	Group        int64  `json:"runAsGroup"`
+	FSGroup      int64  `json:"fsGroup,omitempty"`
 	ProcMount    string `json:"procMount"`
 	Capabilities struct {
 		Add  []string `json:"add"`
@@ -138,12 +151,17 @@ func (c container) app() bool {
 		slices.Equal(c.Command, []string{launcherPath + "/iori-launch"}) && !hasSecretEnv(c)
 }
 
+func (p pod) workloadIsolated() bool {
+	spec := p.Spec
+	return isFalse(spec.AutomountToken) && spec.ServiceAccount != "" && spec.ServiceAccount != "default" &&
+		(spec.ServiceAccountV1 == "" || spec.ServiceAccountV1 == spec.ServiceAccount) &&
+		!spec.HostPID && !spec.HostIPC && !spec.ShareProcess && len(spec.Ephemeral) == 0 &&
+		(spec.OS.Name == "" || spec.OS.Name == "linux")
+}
+
 func (p pod) check(carrierImage, vaultAgentImage string, mutate bool) ([]patchOperation, error) {
 	spec := p.Spec
-	if !isFalse(spec.AutomountToken) || spec.ServiceAccount == "" || spec.ServiceAccount == "default" ||
-		(spec.ServiceAccountV1 != "" && spec.ServiceAccountV1 != spec.ServiceAccount) ||
-		spec.HostPID || spec.HostIPC || spec.ShareProcess || len(spec.Ephemeral) != 0 ||
-		(spec.OS.Name != "" && spec.OS.Name != "linux") {
+	if !p.workloadIsolated() {
 		return nil, errors.New("Pod isolation or workload ServiceAccount does not match the managed profile")
 	}
 	carrierIndex := slices.IndexFunc(spec.InitContainers, func(c container) bool { return c.Name == carrierName })

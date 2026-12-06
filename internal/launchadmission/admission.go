@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package launchadmission enforces the volume and launch structure of the
-// external Iori/Vault Pod profile. The installation independently authorizes
-// Pod provenance, placement, generation, revision and Vault identity.
+// installed Iori/Vault Pod profiles. The installation independently authorizes
+// Pod provenance, placement and Vault identity.
 package launchadmission
 
 import (
@@ -30,17 +30,21 @@ const (
 	reviewTimeout = 5 * time.Second
 )
 
-// Config selects the managed namespaces and their exact carrier image reference.
+// Config selects the managed namespaces, carrier image and approved launch profiles.
+// An empty VaultAgentImage disables the stock Vault Injector profile.
 type Config struct {
 	Namespaces      []string
 	CarrierImage    string
 	VaultAgentImage string
+	DirectApprovals []DirectApproval
 }
 
 type handler struct {
 	namespaces      map[string]struct{}
 	carrierImage    string
 	vaultAgentImage string
+	directApprovals map[directProfileKey]map[directPlanKey]DirectApproval
+	directWorkloads map[directWorkloadKey]struct{}
 }
 
 var namespaceName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -50,7 +54,7 @@ func New(cfg Config) (http.Handler, error) {
 	if !pinnedImage(cfg.CarrierImage) {
 		return nil, errors.New("carrier image must be a canonical sha256-pinned reference")
 	}
-	if !pinnedImage(cfg.VaultAgentImage) {
+	if (cfg.VaultAgentImage != "" || len(cfg.DirectApprovals) == 0) && !pinnedImage(cfg.VaultAgentImage) {
 		return nil, errors.New("Vault Agent image must be a canonical sha256-pinned reference")
 	}
 	if len(cfg.Namespaces) == 0 {
@@ -63,7 +67,17 @@ func New(cfg Config) (http.Handler, error) {
 		}
 		namespaces[namespace] = struct{}{}
 	}
-	return &handler{namespaces: namespaces, carrierImage: cfg.CarrierImage, vaultAgentImage: cfg.VaultAgentImage}, nil
+	h := &handler{
+		namespaces: namespaces, carrierImage: cfg.CarrierImage, vaultAgentImage: cfg.VaultAgentImage,
+		directApprovals: make(map[directProfileKey]map[directPlanKey]DirectApproval),
+		directWorkloads: make(map[directWorkloadKey]struct{}),
+	}
+	for _, approval := range cfg.DirectApprovals {
+		if err := h.addDirectApproval(approval); err != nil {
+			return nil, err
+		}
+	}
+	return h, nil
 }
 
 func pinnedImage(image string) bool {
@@ -82,15 +96,31 @@ func pinnedImage(image string) bool {
 	return !tagged
 }
 
-// CheckFinalPod verifies the same injected shape as validating admission.
+// CheckFinalPod verifies the legacy injected shape used by validating admission.
 // The caller independently verifies the Pod's identity and approved plan.
 func CheckFinalPod(raw []byte, namespace, carrierImage, vaultAgentImage string) error {
-	if !namespaceName.MatchString(namespace) || !pinnedImage(carrierImage) || !pinnedImage(vaultAgentImage) || len(raw) > maxReviewSize {
+	return CheckFinalPodWithDirectApproval(raw, namespace, carrierImage, vaultAgentImage, nil)
+}
+
+// CheckFinalPodWithDirectApproval verifies the same final shape as validating
+// admission. A nil approval selects the legacy profile.
+func CheckFinalPodWithDirectApproval(raw []byte, namespace, carrierImage, vaultAgentImage string, approval *DirectApproval) error {
+	if !namespaceName.MatchString(namespace) || !pinnedImage(carrierImage) || len(raw) > maxReviewSize {
 		return errors.New("invalid installed launch profile")
 	}
 	p, valid := decodePod(raw, namespace)
 	if !valid {
 		return errors.New("invalid admitted Pod")
+	}
+	if approval != nil {
+		if !approval.valid() {
+			return errors.New("invalid installed direct workload approval")
+		}
+		_, err := p.checkDirect(carrierImage, *approval, false)
+		return err
+	}
+	if p.requestsDirect() || !pinnedImage(vaultAgentImage) {
+		return errors.New("installed launch profile does not allow this delivery mode")
 	}
 	_, err := p.check(carrierImage, vaultAgentImage, false)
 	return err
@@ -167,7 +197,7 @@ type status struct {
 type patchOperation struct {
 	Op    string `json:"op"`
 	Path  string `json:"path"`
-	Value *bool  `json:"value,omitempty"`
+	Value any    `json:"value,omitempty"`
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -233,15 +263,25 @@ func (h *handler) evaluate(req request, mutate bool) response {
 		return out
 	}
 	p, valid := decodePod(req.Object, req.Namespace)
+	var old pod
 	if req.Operation == "UPDATE" {
-		_, oldValid := decodePod(req.OldObject, req.Namespace)
+		var oldValid bool
+		old, oldValid = decodePod(req.OldObject, req.Namespace)
 		valid = valid && oldValid
 	}
 	if !valid {
 		out.Status = &status{Code: http.StatusBadRequest, Reason: "BadRequest", Message: "invalid Pod in admission review"}
 		return out
 	}
-	patch, err := p.check(h.carrierImage, h.vaultAgentImage, mutate)
+	if req.Operation == "UPDATE" && (p.requestsDirect() || old.requestsDirect()) && !p.sameDirectProfile(old) {
+		out.Status = denied("direct workload delivery profile is immutable")
+		return out
+	}
+	if req.Operation == "CREATE" && p.requestsDirect() && p.Spec.NodeName != "" {
+		out.Status = denied("direct workload Pod must be unbound at creation")
+		return out
+	}
+	patch, err := h.checkPod(p, mutate)
 	if err != nil {
 		out.Status = denied(err.Error())
 		return out
@@ -254,17 +294,22 @@ func (h *handler) evaluate(req request, mutate bool) response {
 		}
 		out.PatchType = "JSONPatch"
 	}
-	out.Allowed = true
 	if !mutate && req.Operation == "CREATE" && !req.DryRun {
 		// This webhook only attests its structural validation. The external
 		// authority binds the shape to placement and profile before using it.
-		if digest, err := podshape.FinalCreate(req.Object); err == nil {
+		digest, err := podshape.FinalCreate(req.Object)
+		if err != nil && p.requestsDirect() {
+			out.Status = denied("could not attest the final direct workload Pod")
+			return out
+		}
+		if err == nil {
 			out.AuditAnnotations = map[string]string{
 				podshape.AuditAnnotationKey:                       digest,
 				podshape.AuditAnnotationKeyForPod(p.Metadata.UID): digest,
 			}
 		}
 	}
+	out.Allowed = true
 	return out
 }
 
