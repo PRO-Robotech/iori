@@ -65,7 +65,7 @@ type SnapshotSampler struct {
 }
 
 // SnapshotWindow represents the first complete read of the admitted workload
-// and every current app attempt. The second read must follow the chosen point.
+// and every current Ready app attempt. The second read must follow the chosen point.
 type SnapshotWindow struct {
 	owner                *SnapshotSampler
 	kubernetes           *kubeobserve.Reader
@@ -81,7 +81,14 @@ type snapshotRead struct {
 	selection               effectreadback.WorkloadSelection
 	clusterID, namespaceUID string
 	resourceVersion         kubeobserve.ResourceVersion
+	population              []snapshotPod
 	instances               []effectreadback.NativeWorkloadInstance
+}
+
+type snapshotPod struct {
+	uid             kubeobserve.UID
+	resourceVersion kubeobserve.ResourceVersion
+	ready           kubeobserve.ReadyCondition
 }
 
 func (s *SnapshotSampler) Begin(ctx context.Context) (SnapshotWindow, error) {
@@ -136,7 +143,7 @@ func (s *SnapshotSampler) confirmsContinuity(ctx context.Context, first, last sn
 
 func (a snapshotRead) sameWorkload(b snapshotRead) bool {
 	return a.clusterID == b.clusterID && a.namespaceUID == b.namespaceUID &&
-		reflect.DeepEqual(a.selection, b.selection) && reflect.DeepEqual(a.instances, b.instances)
+		slices.Equal(a.population, b.population) && reflect.DeepEqual(a.selection, b.selection) && reflect.DeepEqual(a.instances, b.instances)
 }
 
 func (s *SnapshotSampler) read(ctx context.Context) (snapshotRead, error) {
@@ -160,20 +167,17 @@ func (s *SnapshotSampler) read(ctx context.Context) (snapshotRead, error) {
 	if err != nil {
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
-	running := slices.DeleteFunc(list.Pods, func(pod kubeobserve.Pod) bool {
-		return pod.Phase == kubeobserve.PodSucceeded || pod.Phase == kubeobserve.PodFailed
-	})
-	if len(running) == 0 || len(running) != int(component.GetReplicas()) {
-		return snapshotRead{}, ErrLaunchUnavailable
+	population, ready, err := snapshotReadyPods(list.Pods, component.GetReplicas())
+	if err != nil {
+		return snapshotRead{}, err
 	}
-	slices.SortFunc(running, func(a, b kubeobserve.Pod) int { return strings.Compare(string(a.UID), string(b.UID)) })
-	instances := make([]effectreadback.NativeWorkloadInstance, len(running))
-	ids := make([]string, len(running))
+	instances := make([]effectreadback.NativeWorkloadInstance, len(ready))
+	ids := make([]string, len(ready))
 	repository, manifest, _ := approved.OCI()
 	directRef := repository + "@" + manifest
 	group, work := errgroup.WithContext(ctx)
 	group.SetLimit(4)
-	for i, pod := range running {
+	for i, pod := range ready {
 		ids[i] = string(pod.UID)
 		group.Go(func() error {
 			result, err := s.readInstance(work, pod, approved, plan, directRef, imageDigest, fingerprint)
@@ -186,9 +190,39 @@ func (s *SnapshotSampler) read(ctx context.Context) (snapshotRead, error) {
 	if group.Wait() != nil || ctx.Err() != nil {
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
-	return snapshotRead{clusterID: plan.ClusterID, namespaceUID: plan.NamespaceUID, resourceVersion: list.ResourceVersion, instances: instances,
+	return snapshotRead{clusterID: plan.ClusterID, namespaceUID: plan.NamespaceUID, resourceVersion: list.ResourceVersion,
+		population: population, instances: instances,
 		selection: effectreadback.WorkloadSelection{InstallationID: s.Key.InstallationID, Scope: plan.Scope, TargetID: s.EvidenceTarget,
 			ComponentID: s.ComponentID, InstanceIDs: ids}}, nil
+}
+
+// Check the complete live population before selecting the Ready attempts
+// that can be joined to native runtime evidence.
+func snapshotReadyPods(pods []kubeobserve.Pod, replicas int32) ([]snapshotPod, []kubeobserve.Pod, error) {
+	live := slices.DeleteFunc(slices.Clone(pods), func(pod kubeobserve.Pod) bool {
+		return pod.Phase == kubeobserve.PodSucceeded || pod.Phase == kubeobserve.PodFailed
+	})
+	if len(live) != int(replicas) {
+		return nil, nil, ErrLaunchUnavailable
+	}
+	slices.SortFunc(live, func(a, b kubeobserve.Pod) int { return strings.Compare(string(a.UID), string(b.UID)) })
+	population := make([]snapshotPod, 0, len(live))
+	ready := make([]kubeobserve.Pod, 0, len(live))
+	for _, pod := range live {
+		population = append(population, snapshotPod{uid: pod.UID, resourceVersion: pod.ResourceVersion, ready: pod.Ready})
+		switch pod.Ready {
+		case kubeobserve.ReadyTrue:
+			ready = append(ready, pod)
+		case kubeobserve.ReadyFalse:
+			// This Pod is part of the observed population without a Ready attempt.
+		default:
+			return nil, nil, ErrLaunchUnavailable
+		}
+	}
+	if len(ready) == 0 {
+		return nil, nil, ErrLaunchUnavailable
+	}
+	return population, ready, nil
 }
 
 func (s *SnapshotSampler) readInstance(ctx context.Context, pod kubeobserve.Pod, approved *deploymentrender.ApprovedLaunch,

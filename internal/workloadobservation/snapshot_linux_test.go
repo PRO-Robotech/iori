@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -38,6 +39,11 @@ func TestSameWorkloadRequiresTheSameRuntimeAndPodVersions(t *testing.T) {
 	makeRead := func() snapshotRead {
 		return snapshotRead{clusterID: "cluster", namespaceUID: "namespace", resourceVersion: "101",
 			selection: effectreadback.WorkloadSelection{InstanceIDs: []string{"one", "two"}},
+			population: []snapshotPod{
+				{uid: "one", resourceVersion: "93", ready: kubeobserve.ReadyTrue},
+				{uid: "two", resourceVersion: "97", ready: kubeobserve.ReadyTrue},
+				{uid: "three", resourceVersion: "98", ready: kubeobserve.ReadyFalse},
+			},
 			instances: []effectreadback.NativeWorkloadInstance{
 				{Instance: statusevidence.Instance{InstanceID: "one", ProfileID: "profile"}, PodResourceVersion: "93", RuntimeStateVersion: "task-a"},
 				{Instance: statusevidence.Instance{InstanceID: "two", ProfileID: "profile"}, PodResourceVersion: "97", RuntimeStateVersion: "task-b"},
@@ -52,12 +58,49 @@ func TestSameWorkloadRequiresTheSameRuntimeAndPodVersions(t *testing.T) {
 		func(read *snapshotRead) { read.instances[1].RuntimeStateVersion = "different-task" },
 		func(read *snapshotRead) { read.instances[1].ProfileID = "other-profile" },
 		func(read *snapshotRead) { read.selection.InstanceIDs = []string{"two"} },
+		func(read *snapshotRead) { read.population[2].resourceVersion = "104" },
+		func(read *snapshotRead) { read.population[2].uid = "replacement" },
+		func(read *snapshotRead) { read.population[2].ready = kubeobserve.ReadyTrue },
 	} {
 		last := makeRead()
 		change(&last)
 		if first.sameWorkload(last) {
 			t.Fatal("changed source could cover an earlier observation point")
 		}
+	}
+}
+
+func TestSnapshotReadyPodsUsesReadySubsetOfExactLivePopulation(t *testing.T) {
+	first := kubeobserve.Pod{UID: "pod-a", ResourceVersion: "12", Phase: kubeobserve.PodRunning, Ready: kubeobserve.ReadyTrue}
+	second := kubeobserve.Pod{UID: "pod-b", ResourceVersion: "15", Phase: kubeobserve.PodRunning, Ready: kubeobserve.ReadyFalse}
+	third := kubeobserve.Pod{UID: "pod-c", ResourceVersion: "19", Phase: kubeobserve.PodPending, Ready: kubeobserve.ReadyFalse}
+	retired := kubeobserve.Pod{UID: "retired", ResourceVersion: "13", Phase: kubeobserve.PodSucceeded, Ready: kubeobserve.ReadyTrue}
+
+	population, ready, err := snapshotReadyPods([]kubeobserve.Pod{third, retired, first, second}, 3)
+	wantPopulation := []snapshotPod{
+		{uid: first.UID, resourceVersion: first.ResourceVersion, ready: first.Ready},
+		{uid: second.UID, resourceVersion: second.ResourceVersion, ready: second.Ready},
+		{uid: third.UID, resourceVersion: third.ResourceVersion, ready: third.Ready},
+	}
+	if err != nil || len(ready) != 1 || ready[0].UID != first.UID || !slices.Equal(population, wantPopulation) {
+		t.Fatalf("wrong Ready subset or live population: ready=%v population=%v err=%v", ready, population, err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		pods []kubeobserve.Pod
+	}{
+		{name: "missing Pod", pods: []kubeobserve.Pod{first, second, retired}},
+		{name: "extra live Pod", pods: []kubeobserve.Pod{first, second, third, {UID: "pod-d", Phase: kubeobserve.PodRunning, Ready: kubeobserve.ReadyTrue}}},
+		{name: "no Ready attempt", pods: []kubeobserve.Pod{{UID: first.UID, Phase: first.Phase, Ready: kubeobserve.ReadyFalse}, second, third}},
+		{name: "unknown readiness", pods: []kubeobserve.Pod{first, second, {UID: third.UID, Phase: third.Phase, Ready: kubeobserve.ReadyUnknown}}},
+		{name: "unreported readiness", pods: []kubeobserve.Pod{first, second, {UID: third.UID, Phase: third.Phase}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if population, ready, err := snapshotReadyPods(tc.pods, 3); !errors.Is(err, ErrLaunchUnavailable) || population != nil || ready != nil {
+				t.Fatalf("invalid population should be unavailable: ready=%v population=%v err=%v", ready, population, err)
+			}
+		})
 	}
 }
 
