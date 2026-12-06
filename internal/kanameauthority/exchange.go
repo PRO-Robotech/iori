@@ -24,7 +24,7 @@ func (c *Clients) ExchangeVaultGrant(ctx context.Context, token []byte, proofs a
 		len(proofs.RoleJWS) == 0 || len(proofs.RoleJWS) > maxRequest || len(token)+len(proofs.MetadataJWS)+len(proofs.RoleJWS) >= maxRequest {
 		return access.VaultExchangeResponse{}, access.ErrUnavailable
 	}
-	method := c.contract.exchange
+	method := c.exchangeMethod
 	request := dynamicpb.NewMessage(method.Input())
 	metadataJWS, roleJWS := []byte(proofs.MetadataJWS), []byte(proofs.RoleJWS)
 	defer clear(metadataJWS)

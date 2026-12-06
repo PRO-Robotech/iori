@@ -1,8 +1,8 @@
 // Copyright (c) PRO-Robotech
 // SPDX-License-Identifier: Apache-2.0
 
-// Package kanameauthority calls the installed Kaname registration and Vault
-// exchange RPCs over separately scoped mutual TLS connections.
+// Package kanameauthority reads native Kaname registrations over mutual TLS.
+// It also provides the laboratory Vault exchange on a separate connection.
 package kanameauthority
 
 import (
@@ -54,25 +54,77 @@ type Peer struct {
 	PeerURI string
 }
 
-// Clients owns the connections for both native authority methods.
+// RegistrationClient owns the connection for CheckRegistration.
+type RegistrationClient struct {
+	contract registrationContract
+	conn     *grpc.ClientConn
+}
+
+// Clients owns the registration and laboratory Vault exchange connections.
 type Clients struct {
-	contract     ownerContract
-	registration *grpc.ClientConn
-	exchange     *grpc.ClientConn
+	registration   *RegistrationClient
+	exchange       *grpc.ClientConn
+	exchangeMethod protoreflect.MethodDescriptor
 }
 
 var (
+	_ kanameregistry.Reader         = (*RegistrationClient)(nil)
 	_ kanameregistry.Reader         = (*Clients)(nil)
 	_ access.VaultExchangeTransport = (*Clients)(nil)
 )
 
-// Open validates the installed owner descriptor and both mTLS profiles. As
-// with other gRPC authorities, connections are established on the first call.
+// OpenRegistration validates the installed CheckRegistration descriptor and its
+// mTLS profile. The connection is established on the first call.
+func OpenRegistration(descriptor []byte, registration Peer) (*RegistrationClient, error) {
+	if os.Getenv("GRPC_BINARY_LOG_FILTER") != "" || grpc.EnableTracing {
+		return nil, errLogging
+	}
+	files, err := loadDescriptorFiles(descriptor)
+	if err != nil {
+		return nil, err
+	}
+	contract, err := bindRegistration(files)
+	if err != nil {
+		return nil, err
+	}
+	registrationTLS, expiry, err := pinnedTLS(registration)
+	if err != nil {
+		return nil, err
+	}
+	return newRegistrationClient(registration.Address, newMutualTLS(registrationTLS, expiry), contract)
+}
+
+func newRegistrationClient(address string, transport mutualTLS, contract registrationContract) (*RegistrationClient, error) {
+	conn, err := ownerConn(address, transport)
+	if err != nil {
+		return nil, errPeer
+	}
+	return &RegistrationClient{contract: contract, conn: conn}, nil
+}
+
+// Close releases the registration connection.
+func (c *RegistrationClient) Close() error {
+	if c == nil || c.conn == nil {
+		return nil
+	}
+	return c.conn.Close()
+}
+
+// Open validates the installed descriptor and both laboratory mTLS profiles.
+// Connections are established on the first call.
 func Open(descriptor []byte, registration, exchange Peer, issuerMethod string) (*Clients, error) {
 	if os.Getenv("GRPC_BINARY_LOG_FILTER") != "" || grpc.EnableTracing {
 		return nil, errLogging
 	}
-	contract, err := loadOwnerContract(descriptor, issuerMethod)
+	files, err := loadDescriptorFiles(descriptor)
+	if err != nil {
+		return nil, err
+	}
+	contract, err := bindRegistration(files)
+	if err != nil {
+		return nil, err
+	}
+	exchangeMethod, err := bindExchange(files, issuerMethod)
 	if err != nil {
 		return nil, err
 	}
@@ -88,16 +140,16 @@ func Open(descriptor []byte, registration, exchange Peer, issuerMethod string) (
 	if reader.URIs[0].String() == issuer.URIs[0].String() || bytes.Equal(reader.RawSubjectPublicKeyInfo, issuer.RawSubjectPublicKeyInfo) {
 		return nil, errIdentities
 	}
-	registrationConn, err := ownerConn(registration.Address, newMutualTLS(registrationTLS, registrationExpiry))
+	registrationClient, err := newRegistrationClient(registration.Address, newMutualTLS(registrationTLS, registrationExpiry), contract)
 	if err != nil {
-		return nil, errPeer
+		return nil, err
 	}
 	exchangeConn, err := ownerConn(exchange.Address, newMutualTLS(exchangeTLS, exchangeExpiry))
 	if err != nil {
-		_ = registrationConn.Close()
+		_ = registrationClient.Close()
 		return nil, errPeer
 	}
-	return &Clients{contract: contract, registration: registrationConn, exchange: exchangeConn}, nil
+	return &Clients{registration: registrationClient, exchange: exchangeConn, exchangeMethod: exchangeMethod}, nil
 }
 
 func (c *Clients) Close() error {

@@ -10,14 +10,14 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
 
 	"github.com/PRO-Robotech/iori/internal/kanameregistry"
 )
 
 const (
-	internalService      = "kaname.cloud.iam.v1.InternalIAMService"
-	registrationMethod   = "CheckRegistration"
+	registrationMethod   = "kaname.cloud.iam.v1.InternalIAMService.CheckRegistration"
 	maxDescriptorBytes   = 1 << 20
 	timestampMessageName = "google.protobuf.Timestamp"
 )
@@ -26,10 +26,9 @@ var errDescriptor = errors.New("incompatible Kaname authority descriptor")
 
 // The bindings specify only the fields consumed by Iori. The installed
 // descriptor supplies message types, field numbers and enum numbers.
-type ownerContract struct {
-	registration protoreflect.MethodDescriptor
-	exchange     protoreflect.MethodDescriptor
-	outcomes     map[protoreflect.EnumNumber]kanameregistry.Outcome
+type registrationContract struct {
+	method   protoreflect.MethodDescriptor
+	outcomes map[protoreflect.EnumNumber]kanameregistry.Outcome
 }
 
 type fieldShape struct {
@@ -70,39 +69,42 @@ var (
 	}
 )
 
-func loadOwnerContract(raw []byte, issuerMethod string) (ownerContract, error) {
+func loadDescriptorFiles(raw []byte) (*protoregistry.Files, error) {
 	var set descriptorpb.FileDescriptorSet
 	if len(raw) == 0 || len(raw) > maxDescriptorBytes || proto.Unmarshal(raw, &set) != nil {
-		return ownerContract{}, errDescriptor
+		return nil, errDescriptor
 	}
 	files, err := protodesc.NewFiles(&set)
 	if err != nil {
-		return ownerContract{}, errDescriptor
+		return nil, errDescriptor
 	}
-	descriptor, err := files.FindDescriptorByName(internalService)
-	service, ok := descriptor.(protoreflect.ServiceDescriptor)
-	if err != nil || !ok {
-		return ownerContract{}, errDescriptor
+	return files, nil
+}
+
+func bindRegistration(files *protoregistry.Files) (registrationContract, error) {
+	descriptor, err := files.FindDescriptorByName(registrationMethod)
+	method, ok := descriptor.(protoreflect.MethodDescriptor)
+	if err != nil || !ok || !unaryShape(method, registrationRequest, registrationReply) {
+		return registrationContract{}, errDescriptor
 	}
-	registration := service.Methods().ByName(registrationMethod)
-	issuer, err := files.FindDescriptorByName(protoreflect.FullName(issuerMethod))
-	exchange, ok := issuer.(protoreflect.MethodDescriptor)
-	if err != nil || !ok {
-		return ownerContract{}, errDescriptor
-	}
-	if !unaryShape(registration, registrationRequest, registrationReply) ||
-		!unaryShape(exchange, exchangeRequest, exchangeReply) {
-		return ownerContract{}, errDescriptor
-	}
-	reply := registration.Output().Fields()
+	reply := method.Output().Fields()
 	if !matchesShape(reply.ByName("snapshot").Message(), registrationSnapshot) {
-		return ownerContract{}, errDescriptor
+		return registrationContract{}, errDescriptor
 	}
 	outcomes := bindOutcomes(reply.ByName("outcome").Enum())
 	if outcomes == nil {
-		return ownerContract{}, errDescriptor
+		return registrationContract{}, errDescriptor
 	}
-	return ownerContract{registration: registration, exchange: exchange, outcomes: outcomes}, nil
+	return registrationContract{method: method, outcomes: outcomes}, nil
+}
+
+func bindExchange(files *protoregistry.Files, issuerMethod string) (protoreflect.MethodDescriptor, error) {
+	descriptor, err := files.FindDescriptorByName(protoreflect.FullName(issuerMethod))
+	method, ok := descriptor.(protoreflect.MethodDescriptor)
+	if err != nil || !ok || !unaryShape(method, exchangeRequest, exchangeReply) {
+		return nil, errDescriptor
+	}
+	return method, nil
 }
 
 func unaryShape(method protoreflect.MethodDescriptor, request, reply []fieldShape) bool {

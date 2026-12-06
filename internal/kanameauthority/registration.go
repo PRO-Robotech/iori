@@ -20,12 +20,20 @@ import (
 )
 
 func (c *Clients) CheckRegistration(ctx context.Context, query kanameregistry.Query) (kanameregistry.Result, error) {
-	method := c.contract.registration
+	return c.registration.CheckRegistration(ctx, query)
+}
+
+// CheckRegistration reads and verifies an exact registration snapshot.
+func (c *RegistrationClient) CheckRegistration(ctx context.Context, query kanameregistry.Query) (kanameregistry.Result, error) {
+	if c == nil || c.conn == nil {
+		return kanameregistry.Result{}, kanameregistry.ErrUnavailable
+	}
+	method := c.contract.method
 	request := dynamicpb.NewMessage(method.Input())
 	if !writeRegistrationRequest(request, query) {
 		return kanameregistry.Result{}, kanameregistry.ErrUnavailable
 	}
-	reply, code := invokeOwner(ctx, c.registration, method, request)
+	reply, code := invokeOwner(ctx, c.conn, method, request)
 	if code == codes.PermissionDenied {
 		return kanameregistry.Result{}, kanameregistry.ErrPermissionDenied
 	}

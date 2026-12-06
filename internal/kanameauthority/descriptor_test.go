@@ -26,6 +26,52 @@ const (
 	fixtureIssuerMethod = fixturePackage + ".InternalIAMService.ExchangeVaultGrant"
 )
 
+func TestOpenRegistrationValidatesOnlyPinnedRegistration(t *testing.T) {
+	peers := newTestPeers(t, "")
+	for _, tc := range []struct {
+		name   string
+		change func(*descriptorpb.FileDescriptorProto)
+		want   error
+	}{
+		{name: "registration only", change: func(file *descriptorpb.FileDescriptorProto) {
+			file.Service[0].Method = file.Service[0].Method[:1]
+			file.MessageType = file.MessageType[:3]
+		}},
+		{name: "unrelated exchange shape", change: func(file *descriptorpb.FileDescriptorProto) {
+			file.Service[0].Method[1].ServerStreaming = proto.Bool(true)
+		}},
+		{name: "registration missing", change: func(file *descriptorpb.FileDescriptorProto) {
+			file.Service[0].Method = file.Service[0].Method[1:]
+		}, want: errDescriptor},
+		{name: "registration in another service", change: func(file *descriptorpb.FileDescriptorProto) {
+			file.Service[0].Name = proto.String("DifferentService")
+		}, want: errDescriptor},
+		{name: "streaming registration", change: func(file *descriptorpb.FileDescriptorProto) {
+			file.Service[0].Method[0].ClientStreaming = proto.Bool(true)
+		}, want: errDescriptor},
+		{name: "incompatible snapshot", change: func(file *descriptorpb.FileDescriptorProto) {
+			file.MessageType[2].Field[0].Type = descriptorpb.FieldDescriptorProto_TYPE_BYTES.Enum()
+		}, want: errDescriptor},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			set := testDescriptorSet()
+			tc.change(set.File[0])
+			client, err := OpenRegistration(marshalTestDescriptor(t, set), peers.registration)
+			if err != tc.want || (client != nil) != (tc.want == nil) {
+				t.Fatalf("registration client present=%t, error=%v, want %v", client != nil, err, tc.want)
+			}
+			if client != nil {
+				if _, canExchange := any(client).(access.VaultExchangeTransport); canExchange {
+					t.Error("registration client exposed Vault exchange")
+				}
+				if err := client.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestOpenValidatesOwnerDescriptor(t *testing.T) {
 	peers := newTestPeers(t, "")
 	for _, tc := range []struct {
@@ -135,7 +181,7 @@ func TestOpenPinsIssuerWithoutLegacyMethod(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
-	if string(client.contract.exchange.FullName()) != methodName {
+	if string(client.exchangeMethod.FullName()) != methodName {
 		t.Fatal("opened a method other than the configured issuer")
 	}
 	grant, err := client.ExchangeVaultGrant(t.Context(), []byte(fixtureOriginal), access.VaultExchangeRequest{MetadataJWS: "metadata-jws", RoleJWS: "role-jws"})

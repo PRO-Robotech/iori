@@ -336,6 +336,81 @@ func TestRegistrationHonorsCallerDeadline(t *testing.T) {
 	}
 }
 
+func TestRegistrationClientRequiresVerifiedOwnerSnapshot(t *testing.T) {
+	query := registrationQuery()
+	for _, tc := range []struct {
+		name   string
+		change testPeerConfig
+		handle testRPC
+		want   kanameregistry.Outcome
+	}{
+		{name: "exact verified snapshot", handle: func(ctx context.Context, _, reply *dynamicpb.Message) error {
+			assertCaller(t, ctx, fixtureRegistrationURI)
+			makeSnapshot(reply, query, time.Now().UTC())
+			return nil
+		}, want: kanameregistry.Confirmed},
+		{name: "positive without snapshot", handle: func(_ context.Context, _, reply *dynamicpb.Message) error {
+			setOutcome(reply, "CONFIRMED")
+			return nil
+		}},
+		{name: "wrong owner URI", change: func(peers *testPeers) {
+			peers.registration.PeerURI = "spiffe://test.invalid/kaname/different-owner"
+		}},
+		{name: "method not served"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peers := newTestPeers(t, "")
+			listener, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = listener.Close() })
+			peers.registration.Address = listener.Addr().String()
+			handle := tc.handle
+			if tc.change != nil {
+				tc.change(&peers)
+				handle = func(_ context.Context, _, reply *dynamicpb.Message) error {
+					t.Error("registration reached an unverified owner")
+					makeSnapshot(reply, query, time.Now().UTC())
+					return nil
+				}
+			}
+			set := testDescriptorSet()
+			set.File[0].Service[0].Method = set.File[0].Service[0].Method[:1]
+			set.File[0].MessageType = set.File[0].MessageType[:3]
+			serveTestAuthority(t, listener, peers.server, set, handle, nil)
+
+			client, err := OpenRegistration(marshalTestDescriptor(t, set), peers.registration)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = client.Close() })
+			ctx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "unrelated-bearer"))
+			result, err := client.CheckRegistration(ctx, query)
+			if tc.want == kanameregistry.Confirmed {
+				if err != nil || result.Outcome != tc.want || result.Snapshot == nil || result.Snapshot.Object != query.Object {
+					t.Fatalf("expected the exact registration snapshot, got %+v, %v", result, err)
+				}
+			} else if result != (kanameregistry.Result{}) || err != kanameregistry.ErrUnavailable {
+				t.Fatalf("unverified registration returned a result: %+v, %v", result, err)
+			}
+		})
+	}
+}
+
+func TestRegistrationClientWithoutConnectionFailsClosed(t *testing.T) {
+	for _, client := range []*RegistrationClient{nil, {}} {
+		var reader kanameregistry.Reader = client
+		if result, err := reader.CheckRegistration(t.Context(), registrationQuery()); result != (kanameregistry.Result{}) || err != kanameregistry.ErrUnavailable {
+			t.Fatalf("uninitialized registration client returned a result: %+v, %v", result, err)
+		}
+		var closer io.Closer = client
+		if err := closer.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 type testPeerConfig func(*testPeers)
 type testRPC func(context.Context, *dynamicpb.Message, *dynamicpb.Message) error
 
@@ -352,6 +427,17 @@ func newTestAuthority(t *testing.T, certHost string, change testPeerConfig, regi
 		change(&peers)
 	}
 	set := testDescriptorSet()
+	serveTestAuthority(t, listener, peers.server, set, registration, exchange)
+	client, err := Open(marshalTestDescriptor(t, set), peers.registration, peers.exchange, fixtureIssuerMethod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+func serveTestAuthority(t *testing.T, listener net.Listener, serverTLS *tls.Config, set *descriptorpb.FileDescriptorSet, registration, exchange testRPC) {
+	t.Helper()
 	files, err := protodesc.NewFiles(set)
 	if err != nil {
 		t.Fatal(err)
@@ -361,7 +447,7 @@ func newTestAuthority(t *testing.T, certHost string, change testPeerConfig, regi
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(peers.server)))
+	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(serverTLS)))
 	methods := descriptor.(protoreflect.ServiceDescriptor).Methods()
 	mounted := []grpc.MethodDesc{}
 	if registration != nil {
@@ -375,12 +461,6 @@ func newTestAuthority(t *testing.T, certHost string, change testPeerConfig, regi
 	}, struct{}{})
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
-	client, err := Open(marshalTestDescriptor(t, set), peers.registration, peers.exchange, fixtureIssuerMethod)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = client.Close() })
-	return client
 }
 
 func testMethod(method protoreflect.MethodDescriptor, handle testRPC) grpc.MethodDesc {
