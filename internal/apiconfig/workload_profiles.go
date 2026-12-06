@@ -21,12 +21,13 @@ import (
 )
 
 type workloadProfileAuthority struct {
-	TargetID         string                    `json:"targetId"`
-	ClusterID        string                    `json:"clusterId"`
-	PlanOwner        ReadOwner                 `json:"planOwner"`
-	Kubernetes       workloadKubernetesReader  `json:"kubernetes"`
-	Vault            *workloadVaultReader      `json:"vault,omitempty"`
-	DirectProjection *workloadProjectionReader `json:"directProjection,omitempty"`
+	TargetID           string                    `json:"targetId"`
+	ClusterID          string                    `json:"clusterId"`
+	PlanOwner          ReadOwner                 `json:"planOwner"`
+	OrderedProfileRead bool                      `json:"orderedProfileRead,omitempty"`
+	Kubernetes         workloadKubernetesReader  `json:"kubernetes"`
+	Vault              *workloadVaultReader      `json:"vault,omitempty"`
+	DirectProjection   *workloadProjectionReader `json:"directProjection,omitempty"`
 }
 
 type workloadKubernetesReader struct {
@@ -107,7 +108,12 @@ func (entry workloadProfileAuthority) loadWithTransport(installation string, bud
 	if err != nil {
 		return nil, nil, err
 	}
-	planCfg := effectreadback.WorkloadPlanConfig{InstallationID: installation, Target: store.FenceTarget{Kind: "workloads", TargetID: entry.TargetID}, Owner: planRead}
+	planCfg := effectreadback.WorkloadPlanConfig{
+		InstallationID:     installation,
+		Target:             store.FenceTarget{Kind: "workloads", TargetID: entry.TargetID},
+		Owner:              planRead,
+		OrderedProfileRead: entry.OrderedProfileRead,
+	}
 	var verify effectreadback.WorkloadProfileVerifier
 	var closeVerifier func()
 	if entry.DirectProjection != nil {

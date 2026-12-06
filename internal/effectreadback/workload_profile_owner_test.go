@@ -137,6 +137,170 @@ func TestWorkloadProfileReaderBracketsNativeVerificationWithFreshFence(t *testin
 	}
 }
 
+func TestWorkloadProfileReaderOptInUsesOrderedProfileBatch(t *testing.T) {
+	const installation = "test-installation"
+	const inspector = "spiffe://d6.test/reader/workload-profile-plan"
+	query, target := workloadPlanTestQuery(t)
+	scope, err := newWireScope(installation, query.Scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca := newTransportTestCA(t)
+	credential := ca.issue(t, x509.ExtKeyUsageClientAuth, "", inspector)
+	profileQuery := WorkloadProfileQuery{InstallationID: installation, Scope: query.Scope,
+		Target: target, ComponentID: query.ComponentID, ProfileID: query.ProfileID}
+	for _, tc := range []struct {
+		name           string
+		editBatch      func(*wireResponse)
+		rejectBatch    bool
+		cancelInBatch  bool
+		cancelInVerify bool
+		changeFence    bool
+		wantRequests   int32
+		wantVerify     bool
+		wantPlan       bool
+		wantError      error
+	}{
+		{name: "verified within two request bracket", wantRequests: 2, wantVerify: true, wantPlan: true},
+		{name: "changed trailing inventory", changeFence: true, wantRequests: 2, wantVerify: true, wantError: errOwnerUnavailable},
+		{name: "authoritatively missing", editBatch: func(r *wireResponse) {
+			r.Results[1].Result, r.Results[1].Value = statusevidence.MissingOrMismatch, nil
+		}, wantRequests: 2},
+		{name: "partial response", editBatch: func(r *wireResponse) {
+			r.Results = r.Results[:1]
+		}, wantRequests: 1, wantError: errMalformedEvidence},
+		{name: "reordered response", editBatch: func(r *wireResponse) {
+			r.Results[0], r.Results[1] = r.Results[1], r.Results[0]
+		}, wantRequests: 1, wantError: errMalformedEvidence},
+		{name: "duplicate response item id", editBatch: func(r *wireResponse) {
+			r.Results[1].ItemID = r.Results[0].ItemID
+		}, wantRequests: 1, wantError: errMalformedEvidence},
+		{name: "foreign response target", editBatch: func(r *wireResponse) {
+			r.Results[1].Target.TargetID = "different-target"
+		}, wantRequests: 1, wantError: errMalformedEvidence},
+		{name: "foreign response scope", editBatch: func(r *wireResponse) {
+			r.Scope.AssignmentGeneration++
+		}, wantRequests: 1, wantError: errMalformedEvidence},
+		{name: "replayed response", editBatch: func(r *wireResponse) {
+			r.RequestID = "old-profile-request"
+		}, wantRequests: 1, wantError: errMalformedEvidence},
+		{name: "stale leading fence", editBatch: func(r *wireResponse) {
+			r.Results[0].Value.ReadAt = r.Results[0].Value.MeasuredAt
+		}, wantRequests: 1, wantError: errOwnerUnavailable},
+		{name: "negative plan with data", editBatch: func(r *wireResponse) {
+			r.Results[1].Result = statusevidence.MissingOrMismatch
+		}, wantRequests: 1, wantError: errMalformedEvidence},
+		{name: "unsupported batch", rejectBatch: true, wantRequests: 1, wantError: errOwnerUnavailable},
+		{name: "canceled batch", cancelInBatch: true, wantRequests: 1, wantError: errOwnerUnavailable},
+		{name: "canceled before closing fence", cancelInVerify: true, wantRequests: 1, wantVerify: true, wantError: errOwnerUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var calls atomic.Int32
+			requestIDs := make(chan string, 2)
+			owner := ownerConfigForTest(t, ca, "ordered-profile-plan", func(w http.ResponseWriter, req *http.Request) {
+				packet := readTestPacket(t, req)
+				n := calls.Add(1)
+				leading := n == 1
+				fenceID, count := "plan", 1
+				if leading {
+					fenceID, count = profileFenceItemID, 2
+				}
+				if n > 2 || len(packet.Items) != count || packet.Scope != scope ||
+					!ownerhttp.MatchesPeerURI(req.TLS.PeerCertificates[0], inspector) {
+					t.Error("unexpected ordered profile request or reader identity")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				fenceItem := packet.Items[0]
+				fenceSelector, ok := fenceItem.Selector.(map[string]any)
+				if fenceItem.ItemID != fenceID || fenceItem.Kind != "fence" || fenceItem.Target != target || !ok || len(fenceSelector) != 0 {
+					t.Error("unexpected exact fence row")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				requestIDs <- packet.RequestID
+				now := time.Now().UTC()
+				revision, unresolved := scope.SpecRevision, 0
+				fence := profileFenceData{InstalledFence: fenceData{Generation: scope.AssignmentGeneration, Revision: &revision},
+					State: "open", InventoryDigest: payloadTestPlan, UnresolvedCount: &unresolved}
+				if !leading && tc.changeFence {
+					fence.InventoryDigest = payloadTestImage
+				}
+				reply := negativeResponse(packet)
+				// The generic evidence fixture reverses rows; a plan owner
+				// serving the ordered pair replies in request order.
+				if leading {
+					reply.Results[0], reply.Results[1] = reply.Results[1], reply.Results[0]
+				}
+				fenceValue := &wireValue{SnapshotID: "fence-" + packet.RequestID, MeasuredAt: timestamp{now.Add(-time.Minute)}, ReadAt: timestamp{now}}
+				fenceValue.Data, _ = json.Marshal(fence)
+				reply.Results[0].Result, reply.Results[0].Value = statusevidence.Confirmed, fenceValue
+				if leading {
+					planItem := packet.Items[1]
+					selector, ok := planItem.Selector.(map[string]any)
+					if planItem.ItemID != profilePlanItemID || planItem.Kind != workloadPlanKind || planItem.Target != target ||
+						!ok || len(selector) != 2 || selector["componentId"] != query.ComponentID || selector["profileId"] != query.ProfileID {
+						t.Error("unexpected exact plan row")
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					if tc.rejectBatch {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					planValue := &wireValue{SnapshotID: "measured-plan", MeasuredAt: timestamp{now}, ReadAt: timestamp{now}}
+					planValue.Data, _ = json.Marshal(profileOwnerTestPlan(query.ProfileID))
+					reply.Results[1].Result, reply.Results[1].Value = statusevidence.Confirmed, planValue
+					if tc.editBatch != nil {
+						tc.editBatch(&reply)
+					}
+					if tc.cancelInBatch {
+						cancel()
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(reply)
+			})
+			verified := false
+			reader, err := NewWorkloadProfileReader(WorkloadPlanConfig{InstallationID: installation, Target: target,
+				OrderedProfileRead: true, Owner: ownerhttp.Config{Origin: owner.Origin, PeerURI: owner.PeerURI,
+					RootCAs: owner.RootCAs, ClientCertificate: credential}},
+				func(_ context.Context, plan *WorkloadPlan) (bool, error) {
+					if verified || calls.Load() != 1 || plan.Scope != query.Scope || plan.Target != target ||
+						plan.ComponentID != query.ComponentID || plan.ProfileID != query.ProfileID {
+						t.Fatalf("native verification received an invalid plan: %+v", plan)
+					}
+					verified = true
+					if tc.cancelInVerify {
+						cancel()
+					}
+					return true, nil
+				})
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := reader.ReadWorkloadProfile(ctx, profileQuery)
+			if !errors.Is(err, tc.wantError) || (plan != nil) != tc.wantPlan || verified != tc.wantVerify || calls.Load() != tc.wantRequests {
+				t.Fatalf("plan=%t verify=%t calls=%d error=%v, want plan=%t verify=%t calls=%d error=%v",
+					plan != nil, verified, calls.Load(), err, tc.wantPlan, tc.wantVerify, tc.wantRequests, tc.wantError)
+			}
+			if len(requestIDs) != int(tc.wantRequests) {
+				t.Fatalf("recorded %d validated requests, want %d", len(requestIDs), tc.wantRequests)
+			}
+			if first := <-requestIDs; !wireIDPattern.MatchString(first) {
+				t.Fatal("invalid leading request identity")
+			} else if tc.wantRequests == 2 {
+				last := <-requestIDs
+				if !wireIDPattern.MatchString(last) || last == first {
+					t.Fatal("closing fence must use a fresh request identity")
+				}
+			}
+		})
+	}
+}
+
 type testWorkloadProfileReader func(context.Context, WorkloadProfileQuery) (*WorkloadPlan, error)
 
 func (f testWorkloadProfileReader) ReadWorkloadProfile(ctx context.Context, q WorkloadProfileQuery) (*WorkloadPlan, error) {
