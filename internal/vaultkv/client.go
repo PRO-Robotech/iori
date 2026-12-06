@@ -40,8 +40,12 @@ const (
 // the JWT login flow.
 type AuthMode string
 
-// AuthKanameJWT presents the verified Kaname credential directly to Vault KV.
-const AuthKanameJWT AuthMode = "kaname-jwt"
+const (
+	// AuthKanameJWT presents the verified Kaname credential directly to Vault KV.
+	AuthKanameJWT AuthMode = "kaname-jwt"
+	// AuthProtectedOAuth executes KV operations through the protected OAuth route.
+	AuthProtectedOAuth AuthMode = "protected-oauth"
+)
 
 // Endpoint names the authoritative Vault HTTPS origin for the installed profile.
 // The installation must route the origin to the active node so reads cannot be
@@ -62,11 +66,12 @@ type Config struct {
 }
 
 type Client struct {
-	origin   url.URL
-	endpoint Endpoint
-	timeout  time.Duration
-	issuer   GrantIssuer
-	http     *http.Client
+	origin    url.URL
+	endpoint  Endpoint
+	timeout   time.Duration
+	issuer    GrantIssuer
+	http      *http.Client
+	protected ProtectedExecutor
 }
 
 var (
@@ -80,6 +85,9 @@ func New(cfg Config, issuer GrantIssuer) (*Client, error) {
 	origin, err := cfg.Endpoint.parse()
 	if err != nil {
 		return nil, err
+	}
+	if cfg.AuthMode == AuthProtectedOAuth {
+		return nil, errors.New("protected Vault access requires NewProtected")
 	}
 	if issuer == nil || cfg.Timeout <= 0 {
 		return nil, errors.New("Vault requires a request grant issuer and positive timeout")
@@ -129,10 +137,10 @@ func (e Endpoint) parse() (*url.URL, error) {
 	if err != nil || !validOrigin(origin) || strings.Contains(e.Origin, "#") {
 		return nil, errors.New("Vault requires a valid HTTPS origin")
 	}
-	if e.AuthMode != "" && e.AuthMode != AuthKanameJWT {
+	if e.AuthMode != "" && e.AuthMode != AuthKanameJWT && e.AuthMode != AuthProtectedOAuth {
 		return nil, errors.New("invalid Vault authentication mode")
 	}
-	if (e.AuthMode == "" && !validMount(e.JWTMount)) || (e.AuthMode == AuthKanameJWT && e.JWTMount != "") ||
+	if (e.AuthMode == "" && !validMount(e.JWTMount)) || (e.AuthMode != "" && e.JWTMount != "") ||
 		!validMount(e.KVMount) || e.KVMount == "auth" ||
 		strings.HasPrefix(e.KVMount, "auth/") || e.KVMount == "sys" || strings.HasPrefix(e.KVMount, "sys/") ||
 		(e.Namespace != "" && !validMount(e.Namespace)) {
@@ -204,14 +212,7 @@ func (c *Client) Write(ctx context.Context, actor Access, target Target, nonce s
 		doc[key] = value
 	}
 	doc[marker] = markerValue
-	var payload struct {
-		Options struct {
-			CAS int `json:"cas"`
-		} `json:"options"`
-		Data map[string]string `json:"data"`
-	}
-	payload.Data = doc
-	body, err := json.Marshal(payload)
+	body, err := json.Marshal(casBody{Data: doc})
 	if err != nil || len(body) > maxRequestBytes {
 		return ErrInvalid
 	}
@@ -294,13 +295,6 @@ func (c *Client) execute(ctx context.Context, actor Access, target Target, purpo
 	if err != nil || !validAccess(actor, target, purpose) {
 		return nil, ErrInvalid
 	}
-	method, endpoint, op := http.MethodGet, "data", OperationDataRead
-	switch purpose {
-	case PurposeWrite:
-		method, op = http.MethodPost, OperationCASCreate
-	case PurposeRecover, PurposeReference:
-		endpoint, op = "subkeys", OperationSubkeysRead
-	}
 	started := time.Now().UTC().Truncate(time.Millisecond)
 	deadline := started.Add(c.timeout).Truncate(time.Millisecond)
 	if parentDeadline, ok := ctx.Deadline(); ok && parentDeadline.Before(deadline) {
@@ -325,28 +319,29 @@ func (c *Client) execute(ctx context.Context, actor Access, target Target, purpo
 	request := GrantRequest{
 		Access: actor, Target: target, Path: relativePath, Endpoint: c.endpoint, AttemptID: attempt.String(),
 		StartedAt: started, Deadline: deadline,
-		MarkerDigest: digest, Purpose: purpose, Operation: op,
+		MarkerDigest: digest, Purpose: purpose, Operation: operationForPurpose(purpose),
+	}
+	route, err := CanonicalRoute(request)
+	if err != nil {
+		return nil, err
+	}
+	if c.endpoint.AuthMode == AuthProtectedOAuth {
+		return c.executeProtected(operationContext, route, ProtectedOperation{Request: request, Body: body})
 	}
 	grant, err := c.issuer.Issue(operationContext, request)
 	if operationContext.Err() != nil {
 		return nil, ErrUnavailable
 	}
-	switch {
-	case errors.Is(err, access.ErrUnauthenticated):
-		return nil, access.ErrUnauthenticated
-	case errors.Is(err, ErrPermissionDenied):
-		return nil, ErrPermissionDenied
-	case err != nil:
-		return nil, ErrUnavailable
+	if err != nil {
+		return nil, operationFailure(err)
 	}
 	if grant.Request != request || !validGrant(grant) {
 		return nil, ErrUnavailable
 	}
-	path := "/v1/" + c.endpoint.KVMount + "/" + endpoint + "/" + relativePath
 	if c.endpoint.AuthMode == AuthKanameJWT {
 		requestContext, cancelRequest := context.WithDeadline(operationContext, grant.ExpiresAt)
 		defer cancelRequest()
-		return c.request(requestContext, method, path, grant.JWT, body, op)
+		return c.request(requestContext, route, grant.JWT, body, request.Operation)
 	}
 	loginContext, cancelLogin := context.WithDeadline(operationContext, grant.ExpiresAt)
 	token, err := c.login(loginContext, grant)
@@ -354,7 +349,18 @@ func (c *Client) execute(ctx context.Context, actor Access, target Target, purpo
 	if err != nil {
 		return nil, err
 	}
-	return c.request(operationContext, method, path, token, body, op)
+	return c.request(operationContext, route, token, body, request.Operation)
+}
+
+func operationFailure(err error) error {
+	switch {
+	case errors.Is(err, access.ErrUnauthenticated):
+		return access.ErrUnauthenticated
+	case errors.Is(err, ErrPermissionDenied):
+		return ErrPermissionDenied
+	default:
+		return ErrUnavailable
+	}
 }
 
 func validGrant(grant Grant) bool {
@@ -388,7 +394,8 @@ func (c *Client) login(ctx context.Context, grant Grant) (string, error) {
 	if err != nil {
 		return "", ErrUnavailable
 	}
-	reply, err := c.request(ctx, http.MethodPost, "/v1/auth/"+c.endpoint.JWTMount+"/login", "", body, "")
+	route := Route{Method: http.MethodPost, Path: "/v1/auth/" + c.endpoint.JWTMount + "/login"}
+	reply, err := c.request(ctx, route, "", body, "")
 	if err != nil {
 		return "", err
 	}

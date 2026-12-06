@@ -1,8 +1,7 @@
 // Copyright (c) PRO-Robotech
 // SPDX-License-Identifier: Apache-2.0
 
-// Package vaultkv gives one request-bound Vault grant access to one Iori KV v2
-// operation on an immutable physical path.
+// Package vaultkv binds each Iori KV v2 operation to an immutable physical path.
 package vaultkv
 
 import (
@@ -121,6 +120,10 @@ type GrantIssuer interface {
 
 // Path returns the canonical relative KV path for a server-resolved target.
 func (*Client) Path(target Target) (string, error) {
+	return targetPath(target)
+}
+
+func targetPath(target Target) (string, error) {
 	if !jwsv1.ValidID(target.AccountID) || !jwsv1.ValidID(target.ProjectID) ||
 		!jwsv1.ValidApplicationID(target.ApplicationID) || !jwsv1.ValidEnvironmentID(target.EnvironmentID) ||
 		!vaultinput.ValidItemID(string(target.Kind), target.ResourceID) || target.Version <= 0 {

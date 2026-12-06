@@ -21,19 +21,24 @@ import (
 
 type jsonObject map[string]json.RawMessage
 
-func (c *Client) request(ctx context.Context, method, path, token string, body []byte,
+type casBody struct {
+	Options struct {
+		CAS int `json:"cas"`
+	} `json:"options"`
+	Data map[string]string `json:"data"`
+}
+
+func (c *Client) request(ctx context.Context, route Route, token string, body []byte,
 	operation Operation,
 ) (jsonObject, error) {
 	endpoint := c.origin
-	endpoint.Path = path
-	if c.endpoint.AuthMode == AuthKanameJWT && (operation == OperationDataRead || operation == OperationSubkeysRead) {
-		endpoint.RawQuery = "version=1"
-	}
+	endpoint.Path = route.Path
+	endpoint.RawQuery = route.RawQuery
 	var requestBody io.Reader
 	if body != nil {
 		requestBody = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, endpoint.String(), requestBody)
+	req, err := http.NewRequestWithContext(ctx, route.Method, endpoint.String(), requestBody)
 	if err != nil {
 		return nil, ErrUnavailable
 	}
@@ -58,29 +63,40 @@ func (c *Client) request(ctx context.Context, method, path, token string, body [
 	if err != nil || mediaType != "application/json" || resp.Header.Get("Content-Encoding") != "" {
 		return nil, ErrUnavailable
 	}
-	limit := int64(maxErrorBytes)
-	if resp.StatusCode == http.StatusOK {
-		limit = maxResponseBytes
-		if operation == "" {
-			limit = maxLoginBytes
-		}
-	}
+	limit := responseLimit(resp.StatusCode, operation)
 	if resp.ContentLength > limit {
 		return nil, ErrUnavailable
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil || int64(len(raw)) > limit || ctx.Err() != nil {
+	if err != nil || ctx.Err() != nil {
+		return nil, ErrUnavailable
+	}
+	return decodeResponse(resp.StatusCode, route.Method, operation, c.endpoint.AuthMode == AuthKanameJWT, raw)
+}
+
+func responseLimit(statusCode int, operation Operation) int64 {
+	if statusCode != http.StatusOK {
+		return maxErrorBytes
+	}
+	if operation == "" {
+		return maxLoginBytes
+	}
+	return maxResponseBytes
+}
+
+func decodeResponse(statusCode int, method string, operation Operation, rejectAuth bool, raw []byte) (jsonObject, error) {
+	if int64(len(raw)) > responseLimit(statusCode, operation) {
 		return nil, ErrUnavailable
 	}
 	reply, ok := decodeObject(raw)
 	if !ok {
 		return nil, ErrUnavailable
 	}
-	if resp.StatusCode == http.StatusOK {
+	if statusCode == http.StatusOK {
 		if reply["errors"] != nil {
 			return nil, ErrUnavailable
 		}
-		if c.endpoint.AuthMode == AuthKanameJWT && hasAuthResponse(reply) {
+		if rejectAuth && hasAuthResponse(reply) {
 			return nil, ErrUnavailable
 		}
 		return reply, nil
@@ -88,11 +104,11 @@ func (c *Client) request(ctx context.Context, method, path, token string, body [
 	var messages []string
 	if len(reply) == 1 && json.Unmarshal(reply["errors"], &messages) == nil && messages != nil {
 		switch {
-		case resp.StatusCode == http.StatusNotFound && method == http.MethodGet && len(messages) == 0:
+		case statusCode == http.StatusNotFound && method == http.MethodGet && len(messages) == 0:
 			// Vault returns an empty errors array for a missing KV version.
 			// An unsupported route and a destroyed version have different bodies.
 			return nil, ErrNotFound
-		case resp.StatusCode == http.StatusBadRequest && operation == OperationCASCreate &&
+		case statusCode == http.StatusBadRequest && operation == OperationCASCreate &&
 			len(messages) == 1 && messages[0] == "check-and-set parameter did not match the current version":
 			return nil, ErrCASConflict
 		}
