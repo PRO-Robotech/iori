@@ -166,7 +166,7 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 		projectionAuthorityError(w, http.StatusServiceUnavailable)
 		return
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, projectionAuthorityRequestLimit(path)))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(projectionAuthorityRequestLimit(path))))
 	if err != nil {
 		var oversized *http.MaxBytesError
 		if errors.As(err, &oversized) {
