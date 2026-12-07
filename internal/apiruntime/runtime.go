@@ -190,7 +190,7 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 			}
 		}()
 		var executor *vaultgrant.ProtectedExecutor
-		vault, executor, err = cfg.Vault.openProtected(cfg.Registration, authorities.Vault, public, vaultAuthority, repository)
+		vault, executor, err = cfg.Vault.openProtected(cfg.Registration, authorities.Vault, public, vaultAuthority, repository, cfg.VaultKeys)
 		if err == nil {
 			vaultCredentials = executor
 		}

@@ -11,6 +11,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultinput"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
 
@@ -118,7 +119,7 @@ func checkVaultConfig(cfg Config, owners VaultAuthorities, hasNativeRegistration
 }
 
 func (c VaultConfig) openProtected(registration RegistrationPolicy, owners VaultAuthorities,
-	public *access.Kaname, vaultAuthority *access.DirectKaname, repository *store.Store,
+	public *access.Kaname, vaultAuthority *access.DirectKaname, repository *store.Store, keys *vaultinput.KeyRing,
 ) (*vaultkv.Client, *vaultgrant.ProtectedExecutor, error) {
 	signer, err := vaultgrant.NewProtectedProofSigner(vaultgrant.ProtectedProofConfig{
 		Profile: vaultgrant.Profile{AuthMode: vaultkv.AuthProtectedOAuth, InstallationID: c.InstallationID,
@@ -130,7 +131,7 @@ func (c VaultConfig) openProtected(registration RegistrationPolicy, owners Vault
 		return nil, nil, err
 	}
 	executor, err := vaultgrant.NewProtectedExecutor(vaultgrant.ProtectedExecutorConfig{
-		ModelRevision: registration.ModelRevision, ModelDigest: registration.ModelDigest,
+		ModelRevision: registration.ModelRevision, ModelDigest: registration.ModelDigest, Keys: keys,
 	}, public, vaultAuthority, repository, owners.Model, owners.Projection, signer, owners.Route)
 	if err != nil {
 		return nil, nil, err

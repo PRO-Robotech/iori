@@ -1,8 +1,8 @@
 # Установка сервера Iori API
 
-Пакет v13 включает образ `iori-api`. Подготовьте полный набор зависимостей и примените миграции кандидата отдельной ролью. Серверу выдайте PostgreSQL login с ролью `iori_runtime` и DSN с `sslmode=verify-full`. Первые соединения проверяют права роли, версии и контрольные суммы обязательных миграций. [Подготовка платформы](platform.md#2-зафиксировать-кандидата-и-подготовить-зависимости) · [Сборка и проверка пакета](platform.md#собрать-и-проверить-пакет-компонентов)
+Установочный пакет включает образ `iori-api`. Подготовьте полный набор зависимостей и примените миграции кандидата отдельной ролью. Серверу выдайте PostgreSQL login с ролью `iori_runtime` и DSN с `sslmode=verify-full`. Первые соединения проверяют права роли, версии и контрольные суммы обязательных миграций. [Подготовка платформы](platform.md#2-зафиксировать-кандидата-и-подготовить-зависимости) · [Сборка и проверка пакета](platform.md#собрать-и-проверить-пакет-компонентов)
 
-В production `iori-api` предъявляет JWT Kaname напрямую для операций Secret и Config. До открытия доступа подтвердите D5/D6 на целевой установке. [Контракт Vault](../product/production/vault-contract.md#роли-и-удостоверения)
+В production `iori-api` передаёт исходный JWT Kaname и подписанное доказательство операции защищённому маршруту по mTLS. Маршрут предъявляет Vault тот же JWT. До открытия доступа подтвердите D5/D6 на целевой установке. [Контракт Vault](../product/production/vault-contract.md#роли-и-удостоверения)
 
 ## Конфигурация процесса
 
@@ -27,7 +27,17 @@
 
 Для целевого production настройте обычную выдачу Kaname на зарегистрированного клиента и аудиторию, а Vault OAuth Resource Server на проверку этого JWT и соответствующей Identity. Разрешите доступ прикладных субъектов к значениям только через защищённый маршрут, проверяющий отдельное доказательство операции до запроса к KV. [Границы прямого доступа](../product/production/vault-contract.md#роли-и-удостоверения) · [Vault OAuth Resource Server](https://developer.hashicorp.com/vault/api-docs/system/config-oauth-resource-server)
 
-Направьте `origin` на защищённый KV-маршрут, который принимает JWT Kaname в `X-Vault-Token` на каждом запросе. В Vault Enterprise 2.1+ для этого предусмотрен OAuth Resource Server. Профиль доверия проверяет issuer, подпись, аудиторию и срок JWT. Vault сопоставляет `sub` с настроенной Identity и активной записью Agent Registry и применяет проекцию прав Kaname. Прикладной запрос использует этот JWT напрямую и обходится без Vault login и `auth.client_token`. [Vault OAuth Resource Server](https://developer.hashicorp.com/vault/ai/iam/concepts/oauth-profiles)
+Для production задайте `platform.vault.authMode=protected-oauth`. `origin`, `namespace`, `kvMount` и `profileDigest` закрепляют авторитетный Vault. `protected.route.owner` задаёт отдельный origin, SPIFFE URI и mTLS-материалы защищённого маршрута. API передаёт туда Vault-аудиторный JWT в `Authorization`. Маршрут пересобирает точный запрос к Vault и предъявляет токен в `X-Vault-Token`. Vault Enterprise 2.1+ проверяет issuer, подпись, аудиторию и срок JWT, сопоставляет `sub` с Identity и активной записью Agent Registry и применяет проекцию ACL. [Vault OAuth Resource Server](https://developer.hashicorp.com/vault/ai/iam/concepts/oauth-profiles)
+
+| Поле production-профиля | Значение |
+|---|---|
+| `protected.kaname` | Обычный профиль допуска Kaname для выделенной Vault-аудитории. Используйте тот же issuer установки, утверждённые клиентские идентификаторы, проверку токена и отдельный mTLS для обращения к Kaname. |
+| `protected.clientBindings` | Явное отображение ID основного клиента Iori в разрешённый ID Vault-клиента. Для CI это проверенный идентификатор федеративного ключа. Оба JWT принадлежат одному типизированному субъекту и аккаунту. |
+| `metadataKey`, `protected.proofAudience` | Ed25519-ключ Iori для подписи доказательства операции и аудитория защищённого маршрута. У маршрута закреплены соответствующий открытый ключ и та же аудитория. |
+| `protected.bodyKeyId`, `protected.bodyKeyFile` | Идентификатор и защищённый файл с 32 байтами ключа HMAC для тела запроса. Закрепите те же ID и ключ в конфигурации маршрута. |
+| `roleOwner.owner`, `roleKey`, `caller`, `protected.projectionAudience` | mTLS и отдельная подпись владельца проекции. `caller` совпадает со SPIFFE URI клиента read-back, `roleKey` закрепляет проверяющий ключ владельца. |
+
+Клиент передаёт основной JWT в `Authorization`, а действующий JWT Vault-аудитории в `X-Iori-Vault-Authorization`. Второй заголовок нужен при CRUD-записи Secret и Config, при чтении значений и при проверке KV-ссылок в декларации. Для режима `protected-oauth` настройки `grant`, `exchangeAudience`, `jwtMount`, `caFile` на стороне API и параметры выдачи Vault token опускаются. CA авторитетного Vault хранится у защищённого маршрута. В `runtime.kanameAuthorities` достаточно регистрации с проверенным дескриптором. [CLI и удостоверения](cli.md#профиль-и-вход) · [Конфигурация API](../../internal/apiconfig/vault.go)
 
 Для воспроизведения экспериментального профиля текущего пакета настройте `platform.vault.authMode=kaname-jwt`, пустой `jwtMount` и нулевые `tokenTtlSeconds` и `tokenExplicitMaxTtlSeconds`. Укажите точные `origin`, `namespace`, `kvMount`, доверенный `caFile` и утверждённый `profileDigest`. В `grant` закрепите issuer, выделенную аудиторию, `keyId` и RSA public key стендового издателя. `exchangeAudience` задаёт аудиторию JWS для этого адаптера. Его формат `authorization_details` относится к экспериментальному профилю. [Конфигурация текущего пакета](../../internal/apiconfig/vault.go)
 

@@ -482,6 +482,7 @@ paths:
       - F11
       x-acceptance-case: V11
       parameters:
+      - $ref: '#/components/parameters/VaultBearer'
       - $ref: '#/components/parameters/environment_id'
       requestBody:
         required: true
@@ -535,6 +536,7 @@ paths:
       x-acceptance-case: V12
       x-operation-response: kacho.cloud.iori.v1.ReplaceSpecReceipt
       parameters:
+      - $ref: '#/components/parameters/VaultBearer'
       - $ref: '#/components/parameters/environment_id'
       - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -906,6 +908,7 @@ paths:
         в Kaname подтверждается отдельно.
       x-operation-response: kacho.cloud.iori.v1.VaultItemMutationReceipt
       parameters:
+      - $ref: '#/components/parameters/VaultBearer'
       - $ref: '#/components/parameters/IdempotencyKey'
       x-sensitive-request-fields:
       - values
@@ -1015,6 +1018,7 @@ paths:
         которые уже ссылаются декларации, сохраняют свою идентичность.
       x-operation-response: kacho.cloud.iori.v1.VaultItemMutationReceipt
       parameters:
+      - $ref: '#/components/parameters/VaultBearer'
       - $ref: '#/components/parameters/secret_id'
       - $ref: '#/components/parameters/IdempotencyKey'
       x-sensitive-request-fields:
@@ -1084,6 +1088,7 @@ paths:
         VAULT_ITEM_IN_USE. Хранение исторических версий следует политике Vault.
       x-operation-response: kacho.cloud.iori.v1.VaultItemMutationReceipt
       parameters:
+      - $ref: '#/components/parameters/VaultBearer'
       - $ref: '#/components/parameters/secret_id'
       - $ref: '#/components/parameters/expectedVersionQuery'
       - $ref: '#/components/parameters/IdempotencyKey'
@@ -1145,6 +1150,7 @@ paths:
         указанной версии. Решение и доступ к версии проверяются заново при каждом чтении. Значения исключены из
         журналов, аудита и квитанций.
       parameters:
+      - $ref: '#/components/parameters/VaultBearer'
       - $ref: '#/components/parameters/secret_id'
       requestBody:
         required: true
@@ -1245,6 +1251,7 @@ paths:
         в Kaname подтверждается отдельно.
       x-operation-response: kacho.cloud.iori.v1.VaultItemMutationReceipt
       parameters:
+      - $ref: '#/components/parameters/VaultBearer'
       - $ref: '#/components/parameters/IdempotencyKey'
       x-sensitive-request-fields:
       - values
@@ -1317,6 +1324,7 @@ paths:
         на том же зарегистрированном объекте и ограниченное полномочие инициатора на чтение его версии в Vault.
         При отказе одной из проверок ответ закрыт целиком.
       parameters:
+      - $ref: '#/components/parameters/VaultBearer'
       - $ref: '#/components/parameters/config_id'
       - $ref: '#/components/parameters/includeValues'
       responses:
@@ -1361,6 +1369,7 @@ paths:
         которые уже ссылаются декларации, сохраняют свою идентичность.
       x-operation-response: kacho.cloud.iori.v1.VaultItemMutationReceipt
       parameters:
+      - $ref: '#/components/parameters/VaultBearer'
       - $ref: '#/components/parameters/config_id'
       - $ref: '#/components/parameters/IdempotencyKey'
       x-sensitive-request-fields:
@@ -1430,6 +1439,7 @@ paths:
         VAULT_ITEM_IN_USE. Хранение исторических версий следует политике Vault.
       x-operation-response: kacho.cloud.iori.v1.VaultItemMutationReceipt
       parameters:
+      - $ref: '#/components/parameters/VaultBearer'
       - $ref: '#/components/parameters/config_id'
       - $ref: '#/components/parameters/expectedVersionQuery'
       - $ref: '#/components/parameters/IdempotencyKey'
@@ -1478,6 +1488,15 @@ components:
       scheme: bearer
       description: Удостоверение Kaname с проверяемой актуальной действительностью и назначением токена. HTTPS обязателен.
   parameters:
+    VaultBearer:
+      in: header
+      name: X-Iori-Vault-Authorization
+      required: false
+      schema:
+        type: string
+      description: Значение Bearer с OAuth JWT Kaname для выделенной Vault-аудитории того же субъекта.
+        В профиле protected-oauth заголовок обязателен для мутаций Secret и Config, чтения значений
+        и проверки KV-ссылок в декларации.
     application_id:
       in: path
       name: application_id
