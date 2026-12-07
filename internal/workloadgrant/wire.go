@@ -14,6 +14,7 @@ import (
 	"github.com/gowebpki/jcs"
 
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
@@ -74,7 +75,7 @@ func makeClaims(config Config, issuer string, request Request, issued time.Time)
 	return proofClaims{
 		SchemaVersion: 1, Issuer: issuer, Audience: config.Audience, JTI: request.AttemptID,
 		StartedAtMS: request.StartedAt.UnixMilli(), IssuedAtMS: issued.UnixMilli(), DeadlineMS: request.Deadline.UnixMilli(),
-		Operation: readOperation, VaultOrigin: config.Endpoint.Origin, VaultMount: config.Endpoint.KVMount,
+		Operation: readOperation, VaultOrigin: request.Endpoint.Origin, VaultMount: request.Endpoint.KVMount,
 		Approval: approvalClaims{
 			Query: a.Query, Scope: a.Scope, AuditID: a.AuditID, PodOwnerUID: a.PodOwnerUID,
 			RootControllerUID: a.RootControllerUID, FenceTargetID: a.FenceTargetID,
@@ -99,7 +100,7 @@ func (c proofClaims) matches(config Config, issuer string, token vaultgrant.Prot
 		subtle.ConstantTimeCompare([]byte(bound.TokenDigest), []byte(digestString(token))) == 1
 }
 
-func (c proofClaims) request(token vaultgrant.ProtectedToken) Request {
+func (c proofClaims) request(endpoint vaultkv.Endpoint, token vaultgrant.ProtectedToken) Request {
 	a := c.Approval
 	return Request{
 		AttemptID: c.JTI, StartedAt: time.UnixMilli(c.StartedAtMS).UTC(), Deadline: time.UnixMilli(c.DeadlineMS).UTC(),
@@ -111,7 +112,7 @@ func (c proofClaims) request(token vaultgrant.ProtectedToken) Request {
 			ProfileTokenAudience: a.ProfileTokenAudience, VaultAudience: c.Credential.Audience,
 			ServiceAccountID: a.ServiceAccountID, ClientID: a.ClientID,
 		},
-		Reference: c.Reference, Keys: c.Keys, Token: token,
+		Endpoint: endpoint, Reference: c.Reference, Keys: c.Keys, Token: token,
 	}
 }
 

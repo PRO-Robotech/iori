@@ -115,6 +115,29 @@ func TestProofRejectsInvalidRequest(t *testing.T) {
 	}
 }
 
+func TestProofRejectsDifferentRequestedEndpoint(t *testing.T) {
+	now, config, signingKey, roleKey, request := fixture()
+	signer, _ := newPair(t, config, signingKey, roleKey)
+	for _, test := range []struct {
+		name string
+		edit func(*vaultkv.Endpoint)
+	}{
+		{"missing", func(e *vaultkv.Endpoint) { *e = vaultkv.Endpoint{} }},
+		{"origin", func(e *vaultkv.Endpoint) { e.Origin = "https://other.test" }},
+		{"namespace", func(e *vaultkv.Endpoint) { e.Namespace = "other" }},
+		{"mount", func(e *vaultkv.Endpoint) { e.KVMount = "other" }},
+		{"authentication mode", func(e *vaultkv.Endpoint) { e.AuthMode = vaultkv.AuthKanameJWT }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			changed := request
+			test.edit(&changed.Endpoint)
+			if _, err := signer.Sign(now, changed); err != ErrProof {
+				t.Fatalf("wrong requested endpoint accepted: %v", err)
+			}
+		})
+	}
+}
+
 func TestProofRejectsChangedTrustAndCredential(t *testing.T) {
 	now, config, signingKey, roleKey, request := fixture()
 	request.Reference.Path = "kv/data/data/record"
@@ -222,6 +245,7 @@ func TestProofAllowsAllSelectedKeysAndLongReference(t *testing.T) {
 	request.Approval.ProfileTokenAudience = strings.Repeat("e", 1024)
 	config.Endpoint.Namespace = repeated + "/" + strings.Repeat("x", 126)
 	config.Endpoint.Origin = "https://" + strings.Repeat(strings.Repeat("z", 62)+".", 3) + strings.Repeat("z", 62)
+	request.Endpoint = config.Endpoint
 	request.Approval.Scope.InstallationID, request.Approval.Scope.ClusterID = config.InstallationID, config.ClusterID
 	request.Approval.Scope.ProfileID, request.Approval.Query.ProfileID = config.ProfileID, config.ProfileID
 	request.Approval.Scope.ProjectID, request.Approval.Scope.ComponentID = repeated, repeated
@@ -293,6 +317,7 @@ func fixture() (time.Time, Config, vaultgrant.SigningKey, vaultgrant.RoleKey, Re
 			ProfileTokenAudience: "https://workload.test/profiles/profile-a", VaultAudience: config.VaultAudience,
 			ServiceAccountID: "sva-a", ClientID: "federation-key-a",
 		},
+		Endpoint:  config.Endpoint,
 		Reference: workloaddelivery.Reference{Path: "kv/data/db/record", Version: "9223372036854775807"},
 		Keys:      []string{"password", "username"},
 		Token: vaultgrant.ProtectedToken{

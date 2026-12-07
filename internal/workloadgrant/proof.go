@@ -73,8 +73,8 @@ type Approval struct {
 	ServiceAccountID, ClientID string
 }
 
-// Request is one exact, time-limited KV v2 read. Keys must be sorted and
-// unique. The caller must obtain Approval and the selected keys from trusted
+// Request is one exact, time-limited read at the pinned KV v2 endpoint.
+// Keys must be sorted and unique. The caller must obtain Approval and the selected keys from trusted
 // readers before signing. The verifier authenticates the proof and binds the
 // token. The Vault guard still has to check current approval and keys, compare
 // the observed HTTP request and durably consume AttemptID before using it.
@@ -82,6 +82,7 @@ type Request struct {
 	AttemptID           string
 	StartedAt, Deadline time.Time
 	Approval            Approval
+	Endpoint            vaultkv.Endpoint
 	Reference           workloaddelivery.Reference
 	Keys                []string
 	Token               vaultgrant.ProtectedToken
@@ -166,7 +167,7 @@ func (v *Verifier) Verify(now time.Time, compact string, token vaultgrant.Protec
 		!ed25519.Verify(v.key.Key, decoded.SigningInput, decoded.Signature) {
 		return Request{}, ErrProof
 	}
-	request := claims.request(token)
+	request := claims.request(v.config.Endpoint, token)
 	if !request.valid(v.config, time.UnixMilli(claims.IssuedAtMS), now) {
 		return Request{}, ErrProof
 	}
@@ -175,7 +176,7 @@ func (v *Verifier) Verify(now time.Time, compact string, token vaultgrant.Protec
 
 func (r Request) valid(config Config, issued, now time.Time) bool {
 	return jwsv1.ValidJTI(r.AttemptID) && validWindow(r.StartedAt, issued, r.Deadline, now) &&
-		r.Approval.valid(config) && r.validToken(config) &&
+		r.Endpoint == config.Endpoint && r.Approval.valid(config) && r.validToken(config) &&
 		r.Reference.Valid() && strings.HasPrefix(r.Reference.Path, config.Endpoint.KVMount+"/data/") && validKeys(r.Keys)
 }
 
