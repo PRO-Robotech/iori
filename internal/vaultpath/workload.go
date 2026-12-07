@@ -113,7 +113,7 @@ func (h *WorkloadHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	req, err := h.verifier.Verify(time.Now(), compact, vaultgrant.ProtectedToken{Actor: actor,
 		Issuer: h.authority.Issuer(), Audience: h.authority.Audience(), Digest: digest})
 	route, allowed := workloadRoute(h.config.Endpoint, req.Reference)
-	if err != nil || !allowed || route.Path != r.URL.Path || route.RawQuery != r.URL.RawQuery ||
+	if err != nil || req.Endpoint != h.config.Endpoint || !allowed || route.Path != r.URL.Path || route.RawQuery != r.URL.RawQuery ||
 		!jwsv1.ValidJTI(req.AttemptID) || !time.Now().Before(req.Deadline) {
 		respondError(w, http.StatusForbidden)
 		return

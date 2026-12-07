@@ -48,7 +48,7 @@ func TestWorkloadGuardUsesExactVersionAndReturnsSelectedValues(t *testing.T) {
 	base, trust := newHandlerTest(t, http.MethodGet, http.StatusOK, body)
 	trust.route.RawQuery = "version=17"
 	fixture := &workloadRouteFixture{handlerTrust: trust, allow: true, request: workloadgrant.Request{
-		AttemptID: handlerAttempt, Deadline: trust.deadline, Keys: []string{"password", "user"},
+		AttemptID: handlerAttempt, Deadline: trust.deadline, Keys: []string{"password", "user"}, Endpoint: trust.endpoint,
 		Reference: workloaddelivery.Reference{Path: strings.TrimPrefix(handlerPath, "/v1/"), Version: "17"},
 	}}
 	guard, err := NewWorkloadHandler(base.config, fixture, fixture, fixture, fixture)
@@ -76,6 +76,13 @@ func TestWorkloadGuardUsesExactVersionAndReturnsSelectedValues(t *testing.T) {
 	if denied.Code != http.StatusForbidden || fixture.admissions.Load() != 0 || fixture.dispatched.Load() != 0 {
 		t.Fatal("revoked projection reached the attempt ledger or Vault")
 	}
+	fixture.request.Endpoint.Origin = "https://other-vault.test"
+	wrongEndpoint := httptest.NewRecorder()
+	guard.ServeHTTP(wrongEndpoint, request("version=17"))
+	if wrongEndpoint.Code != http.StatusForbidden || fixture.admissions.Load() != 0 || fixture.dispatched.Load() != 0 {
+		t.Fatal("proof for another Vault reached the attempt ledger or Vault")
+	}
+	fixture.request.Endpoint = trust.endpoint
 	fixture.seen = nil
 	fixture.allow = true
 	res := httptest.NewRecorder()

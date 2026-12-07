@@ -33,8 +33,22 @@ import (
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
+	"github.com/PRO-Robotech/iori/internal/workloadgrant"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
+
+func TestWorkloadApprovalRefusesAnotherVaultEndpoint(t *testing.T) {
+	approval := brokerApproval()
+	endpoint := vaultkv.Endpoint{Origin: "https://vault.test", Namespace: approval.Scope.VaultNamespace,
+		KVMount: "apps", AuthMode: vaultkv.AuthProtectedOAuth}
+	observer := &ApprovalObserver{cfg: ApprovalObserverConfig{Vault: endpoint}}
+	request := workloadgrant.Request{Approval: approval, Endpoint: endpoint, AttemptID: brokerUID("8")}
+	request.Endpoint.KVMount = "provider"
+	allowed, err := observer.ConfirmWorkloadRead(t.Context(), request, approval.Query.MaterialDigest)
+	if err != nil || allowed {
+		t.Fatal("configuration for a different Vault mount was accepted")
+	}
+}
 
 func TestApprovalObserverChecksExactPendingPodAndCurrentAccess(t *testing.T) {
 	for _, tc := range []struct {

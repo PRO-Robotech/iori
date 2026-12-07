@@ -50,7 +50,8 @@ func NewDeliveryOwner(broker *Broker, observer *ApprovalObserver, routes []Prote
 	owner := &DeliveryOwner{broker: broker, token: token, observe: observer.ObserveDelivery, routes: make(map[string]ProtectedReadRoute, len(routes))}
 	for _, route := range routes {
 		endpoint := route.Signer.Endpoint()
-		if route.Client == nil || endpoint != route.Client.Endpoint() || endpoint.KVMount == "" || owner.routes[endpoint.KVMount].Signer != nil {
+		if route.Client == nil || endpoint != route.Client.Endpoint() || endpoint.KVMount == "" || owner.routes[endpoint.KVMount].Signer != nil ||
+			endpoint.Origin != observer.cfg.Vault.Origin || endpoint.Namespace != observer.cfg.Vault.Namespace {
 			return nil, ErrApprovalUnavailable
 		}
 		owner.routes[endpoint.KVMount] = route
@@ -154,7 +155,7 @@ func (o *DeliveryOwner) readVersion(ctx context.Context, route ProtectedReadRout
 			}
 			request := workloadgrant.Request{
 				AttemptID: attempt.String(), StartedAt: now.Truncate(time.Millisecond), Deadline: deadline.Truncate(time.Millisecond),
-				Approval: approval, Reference: ref, Keys: keys, Token: vaultgrant.ProtectedToken{
+				Approval: approval, Endpoint: route.Signer.Endpoint(), Reference: ref, Keys: keys, Token: vaultgrant.ProtectedToken{
 					Actor: credential.Actor, Issuer: o.token.Issuer(), Audience: o.token.Audience(), Digest: credential.Digest,
 				},
 			}
@@ -168,13 +169,16 @@ func (o *DeliveryOwner) readVersion(ctx context.Context, route ProtectedReadRout
 	return values, err
 }
 
-// ConfirmWorkloadRead is the guard's authority callback. Configure it with an
-// observer pinned independently of the delivery signer and its HTTP request.
-func (observe ObserveDelivery) ConfirmWorkloadRead(ctx context.Context, req workloadgrant.Request, proofDigest string) (bool, error) {
-	if observe == nil || !workloaddelivery.ValidMaterialDigest(proofDigest) || !jwsv1.ValidJTI(req.AttemptID) {
+// ConfirmWorkloadRead independently observes the live plan and the applied ACL
+// for the same Vault origin, namespace, and mount named in the verified proof.
+func (observer *ApprovalObserver) ConfirmWorkloadRead(ctx context.Context, req workloadgrant.Request, proofDigest string) (bool, error) {
+	if observer == nil || !workloaddelivery.ValidMaterialDigest(proofDigest) || !jwsv1.ValidJTI(req.AttemptID) {
 		return false, ErrApprovalUnavailable
 	}
-	current, err := observe(ctx, req.Approval.Query)
+	if observer.cfg.Vault != req.Endpoint {
+		return false, nil
+	}
+	current, err := observer.ObserveDelivery(ctx, req.Approval.Query)
 	if err != nil || ctx.Err() != nil {
 		return false, ErrApprovalUnavailable
 	}

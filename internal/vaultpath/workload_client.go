@@ -19,7 +19,7 @@ import (
 // DispatchWorkload sends one signed read to the pinned delivery listener and
 // accepts values in exactly the order of the signed key list.
 func (c *Client) DispatchWorkload(ctx context.Context, op workloadgrant.Request, proof string, originalJWT []byte) ([]string, error) {
-	if c == nil || c.http == nil || ctx.Err() != nil || !jwsv1.ValidJTI(op.AttemptID) ||
+	if c == nil || c.http == nil || ctx.Err() != nil || op.Endpoint != c.endpoint || !jwsv1.ValidJTI(op.AttemptID) ||
 		!time.Now().Before(op.Deadline) || len(op.Keys) == 0 || len(proof) > workloadgrant.MaxProofBytes || !dispatchJWT.MatchString(proof) {
 		return nil, vaultkv.ErrUnavailable
 	}
