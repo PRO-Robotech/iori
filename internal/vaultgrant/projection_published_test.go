@@ -28,6 +28,23 @@ func TestPublishedProjectionUsesReconcilerEnrollmentAndExactHistory(t *testing.T
 		wantPage   bool
 	}{
 		{"retained history", reconciler, nil, nil, 1, true},
+		{"epoch only", reconciler, func(q *PublishedProjectionRequest, f *publishedProjectionFixture) {
+			q.EpochOnly, f.limit = true, 0
+			f.page.Versions = []store.VaultPublishedProjectionVersion{}
+		}, nil, 1, true},
+		{"epoch only absent", reconciler, func(q *PublishedProjectionRequest, f *publishedProjectionFixture) {
+			q.EpochOnly, f.limit, f.err = true, 0, store.ErrNotFound
+		}, nil, 1, false},
+		{"epoch only refuses returned versions", reconciler, func(q *PublishedProjectionRequest, f *publishedProjectionFixture) {
+			q.EpochOnly, f.limit = true, 0
+		}, vaultkv.ErrUnavailable, 1, false},
+		{"epoch only with cursor", reconciler, func(q *PublishedProjectionRequest, _ *publishedProjectionFixture) {
+			q.EpochOnly = true
+			q.After = &PublishedProjectionCursor{Epoch: "2", Kind: "config", ResourceID: "icf-0123456789abcdefg", Version: "1"}
+		}, vaultkv.ErrInvalid, 0, false},
+		{"epoch only proof peer", proof, func(q *PublishedProjectionRequest, _ *publishedProjectionFixture) {
+			q.EpochOnly = true
+		}, vaultkv.ErrUnavailable, 0, false},
 		{"proof peer", proof, nil, vaultkv.ErrUnavailable, 0, false},
 		{"other reconciler", otherReconciler, nil, vaultkv.ErrUnavailable, 0, false},
 		{"other tenant", reconciler, func(q *PublishedProjectionRequest, _ *publishedProjectionFixture) {
@@ -57,7 +74,7 @@ func TestPublishedProjectionUsesReconcilerEnrollmentAndExactHistory(t *testing.T
 			query := PublishedProjectionRequest{InstallationID: exact.InstallationID, ProfileDigest: exact.ProfileDigest,
 				AttemptID: exact.AttemptID, Scope: scope}
 			addr := store.Address{AccountID: scope.AccountID, ProjectID: scope.ProjectID, ApplicationID: scope.ApplicationID, EnvironmentID: scope.EnvironmentID}
-			f := &publishedProjectionFixture{t: t, address: addr, page: store.VaultPublishedProjectionPage{Epoch: 2,
+			f := &publishedProjectionFixture{t: t, address: addr, limit: store.MaxVaultPublishedProjectionPage, page: store.VaultPublishedProjectionPage{Epoch: 2,
 				Versions: []store.VaultPublishedProjectionVersion{
 					{Kind: "config", ItemID: "icf-0123456789abcdefg", Version: 1},
 					{Kind: "config", ItemID: "icf-0123456789abcdefg", Version: 3, Head: true},
@@ -102,6 +119,12 @@ func TestPublishedProjectionUsesReconcilerEnrollmentAndExactHistory(t *testing.T
 				return
 			}
 			selectors, ok := page.Selectors(query)
+			if query.EpochOnly {
+				if !ok || page.Epoch != "2" || page.VaultClientID != "vault-portal" || len(selectors) != 0 || len(base.checks) != 0 {
+					t.Fatalf("invalid epoch-only proof: %+v, selectors %+v", page, selectors)
+				}
+				return
+			}
 			if !ok || len(selectors) != 8 {
 				t.Fatalf("incorrect candidate expansion: %+v", selectors)
 			}
@@ -164,6 +187,7 @@ type publishedProjectionFixture struct {
 	t       *testing.T
 	address store.Address
 	after   *store.VaultPublishedProjectionCursor
+	limit   int
 	page    store.VaultPublishedProjectionPage
 	err     error
 	reads   atomic.Int32
@@ -173,7 +197,7 @@ func (f *publishedProjectionFixture) ReadVaultPublishedProjectionPage(_ context.
 	after *store.VaultPublishedProjectionCursor, limit int,
 ) (store.VaultPublishedProjectionPage, error) {
 	f.reads.Add(1)
-	if address != f.address || limit != store.MaxVaultPublishedProjectionPage || (after == nil) != (f.after == nil) ||
+	if address != f.address || limit != f.limit || (after == nil) != (f.after == nil) ||
 		(after != nil && f.after != nil && *after != *f.after) {
 		f.t.Error("published discovery queried different coordinates")
 	}

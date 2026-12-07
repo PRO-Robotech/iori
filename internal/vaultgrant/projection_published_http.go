@@ -108,7 +108,8 @@ func NewPublishedProjectionClient(cfg ownerhttp.Config) (*PublishedProjectionCli
 }
 
 // ReadPublishedVersions returns nil without error only for a confirmed absent
-// Environment on the first page. An epoch change discards all preceding pages.
+// Environment in an observation without a cursor. A continuation at a changed
+// epoch discards all preceding pages.
 func (c *PublishedProjectionClient) ReadPublishedVersions(ctx context.Context, input PublishedProjectionRequest) (*PublishedProjectionPage, error) {
 	if c == nil || c.client == nil || ctx.Err() != nil {
 		return nil, vaultkv.ErrUnavailable

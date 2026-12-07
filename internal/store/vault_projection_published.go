@@ -42,12 +42,17 @@ type VaultPublishedProjectionPage struct {
 
 // ReadVaultPublishedProjectionPage reads one page of live published versions
 // for the exact Environment and confirms the observed epoch with WAL. A
-// changed epoch invalidates the entire scan.
+// changed epoch invalidates the entire scan. A zero limit observes only the
+// epoch and requires a nil cursor.
 func (s *Store) ReadVaultPublishedProjectionPage(ctx context.Context, address Address,
 	after *VaultPublishedProjectionCursor, limit int,
 ) (VaultPublishedProjectionPage, error) {
-	if limit < 1 || limit > MaxVaultPublishedProjectionPage {
+	if limit < 0 || limit > MaxVaultPublishedProjectionPage || (limit == 0 && after != nil) {
 		return VaultPublishedProjectionPage{}, ErrVaultPublishedProjectionCursor
+	}
+	rowLimit := limit
+	if limit > 0 {
+		rowLimit++
 	}
 	var epoch *int64
 	var kind, itemID string
@@ -80,7 +85,7 @@ func (s *Store) ReadVaultPublishedProjectionPage(ctx context.Context, address Ad
 	result := VaultPublishedProjectionPage{Versions: make([]VaultPublishedProjectionVersion, 0)}
 	var observed bool
 	err := s.protected(ctx, address, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
-		rows, err := tx.Query(ctx, query, append(address.args(), epoch, kind, itemID, version, limit+1)...)
+		rows, err := tx.Query(ctx, query, append(address.args(), epoch, kind, itemID, version, rowLimit)...)
 		if err != nil {
 			return false, fmt.Errorf("read published Vault projection: %w", err)
 		}

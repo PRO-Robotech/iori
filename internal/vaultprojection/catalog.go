@@ -113,9 +113,22 @@ func (s *CatalogSource) ReadDesired(ctx context.Context, key ProjectionKey) (Des
 			return Desired{}, err
 		}
 	}
-	for _, enrollment := range entry.publishedEnrollments {
-		if err := s.addPublishedCandidates(ctx, &desired, enrollment); err != nil {
+	observed := make([]publishedObservation, len(entry.publishedEnrollments))
+	for i, enrollment := range entry.publishedEnrollments {
+		inventory, err := s.addPublishedCandidates(ctx, &desired, enrollment)
+		if err != nil {
 			return Desired{}, err
+		}
+		observed[i] = inventory
+	}
+	// A publication can change the set of selectors while they are being
+	// checked. Confirm every enrolled inventory after all exact decisions.
+	for i, enrollment := range entry.publishedEnrollments {
+		page, _, err := s.readPublishedPage(ctx, vaultgrant.PublishedProjectionRequest{
+			InstallationID: key.InstallationID, ProfileDigest: key.ProfileDigest, Scope: enrollment, EpochOnly: true,
+		})
+		if err != nil || observePublishedPage(page) != observed[i] {
+			return Desired{}, ErrProjectionUnavailable
 		}
 	}
 	return desired, nil
@@ -142,36 +155,62 @@ func (s *CatalogSource) addCandidate(ctx context.Context, desired *Desired, sele
 	return nil
 }
 
-func (s *CatalogSource) addPublishedCandidates(ctx context.Context, desired *Desired, enrollment vaultgrant.ProjectionIntentEnrollment) error {
+type publishedObservation struct {
+	epoch         string
+	vaultClientID string
+}
+
+func observePublishedPage(page *vaultgrant.PublishedProjectionPage) publishedObservation {
+	if page == nil {
+		return publishedObservation{}
+	}
+	return publishedObservation{epoch: page.Epoch, vaultClientID: page.VaultClientID}
+}
+
+func (s *CatalogSource) addPublishedCandidates(ctx context.Context, desired *Desired, enrollment vaultgrant.ProjectionIntentEnrollment) (publishedObservation, error) {
 	q := vaultgrant.PublishedProjectionRequest{InstallationID: desired.Key.InstallationID, ProfileDigest: desired.Key.ProfileDigest, Scope: enrollment}
-	var client string
+	var observed publishedObservation
 	for {
-		challenge, err := uuid.NewRandom()
+		page, selectors, err := s.readPublishedPage(ctx, q)
 		if err != nil {
-			return ErrProjectionUnavailable
+			return publishedObservation{}, err
 		}
-		q.AttemptID = challenge.String()
-		page, err := s.published.ReadPublishedVersions(ctx, q)
-		if err != nil || ctx.Err() != nil || (page == nil && q.After != nil) {
-			return ErrProjectionUnavailable
-		}
-		if page == nil {
-			return nil
-		}
-		selectors, valid := page.Selectors(q)
-		if !valid || (client != "" && page.VaultClientID != client) {
-			return ErrProjectionUnavailable
+		current := observePublishedPage(page)
+		if q.After == nil {
+			observed = current
+		} else if current != observed {
+			return publishedObservation{}, ErrProjectionUnavailable
 		}
 		for _, selector := range selectors {
 			if err := s.addCandidate(ctx, desired, selector); err != nil {
-				return err
+				return publishedObservation{}, err
 			}
 		}
-		if page.Next == nil {
-			return nil
+		if page == nil || page.Next == nil {
+			return observed, nil
 		}
-		client, q.After = page.VaultClientID, page.Next
+		q.After = page.Next
 	}
+}
+
+func (s *CatalogSource) readPublishedPage(ctx context.Context, q vaultgrant.PublishedProjectionRequest) (*vaultgrant.PublishedProjectionPage, []vaultgrant.ProjectionCandidateSelector, error) {
+	challenge, err := uuid.NewRandom()
+	if err != nil {
+		return nil, nil, ErrProjectionUnavailable
+	}
+	q.AttemptID = challenge.String()
+	page, err := s.published.ReadPublishedVersions(ctx, q)
+	if err != nil || ctx.Err() != nil || (page == nil && q.After != nil) {
+		return nil, nil, ErrProjectionUnavailable
+	}
+	if page == nil {
+		return nil, nil, nil
+	}
+	selectors, valid := page.Selectors(q)
+	if !valid {
+		return nil, nil, ErrProjectionUnavailable
+	}
+	return page, selectors, nil
 }
 
 func (s *CatalogSource) candidateSelectors(ctx context.Context, key ProjectionKey, entry catalogEntry) ([]vaultgrant.ProjectionCandidateSelector, error) {

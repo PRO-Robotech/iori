@@ -144,6 +144,10 @@ func TestCatalogReconcilesNewPublishedVersionsOnlyFromACompleteEpoch(t *testing.
 			!jwsv1.ValidJTI(q.AttemptID) {
 			t.Fatalf("changed published inventory enrollment: %+v", q)
 		}
+		if q.EpochOnly {
+			return &vaultgrant.PublishedProjectionPage{Epoch: first.Epoch, VaultClientID: first.VaultClientID,
+				Versions: []vaultgrant.PublishedProjectionVersion{}}, nil
+		}
 		if q.After == nil {
 			return &first, nil
 		}
@@ -181,7 +185,7 @@ func TestCatalogReconcilesNewPublishedVersionsOnlyFromACompleteEpoch(t *testing.
 	}
 	key := source.Keys()[0]
 	desired, err := source.ReadDesired(t.Context(), key)
-	if err != nil || pageReads != 2 || len(readSelectors) != 2 || readSelectors[0].ResourceID != configID ||
+	if err != nil || pageReads != 3 || len(readSelectors) != 2 || readSelectors[0].ResourceID != configID ||
 		readSelectors[0].ResourceVersion != head || readSelectors[1].ResourceID != secretID || readSelectors[1].ResourceVersion != "8" ||
 		referenceChecks != 2*(store.MaxVaultPublishedProjectionPage+2) || len(desired.Rules) != referenceChecks+len(readSelectors) {
 		t.Fatalf("desired published projection did not cover the exact versions: %+v, %v", desired.Key, err)
@@ -190,6 +194,91 @@ func TestCatalogReconcilesNewPublishedVersionsOnlyFromACompleteEpoch(t *testing.
 	if desired, err := source.ReadDesired(t.Context(), key); desired.Key != (ProjectionKey{}) ||
 		len(desired.Rules) != 0 || !errors.Is(err, ErrProjectionUnavailable) {
 		t.Fatalf("epoch movement left a partial desired projection: %+v, %v", desired, err)
+	}
+}
+
+func TestCatalogConfirmsPublishedEpochsAfterAllExactChecks(t *testing.T) {
+	const firstEnv = "ien-123456789abcdefgh"
+	const secondEnv = "ien-923456789abcdefgh"
+	const configID = "icf-0123456789abcdefg"
+	for _, tc := range []struct {
+		name, firstEpoch, changeDuring, changedEpoch string
+		withSecond                                   bool
+	}{
+		{name: "head moved during the final page", firstEpoch: "7", changeDuring: firstEnv, changedEpoch: "8"},
+		{name: "first enrollment moved during the second", firstEpoch: "7", changeDuring: secondEnv, changedEpoch: "8", withSecond: true},
+		{name: "absent enrollment appeared", changeDuring: secondEnv, changedEpoch: "0", withSecond: true},
+		{name: "present enrollment disappeared", firstEpoch: "7", changeDuring: firstEnv},
+		{name: "stable absence and head", withSecond: true},
+		{name: "both present and stable", firstEpoch: "7", withSecond: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := catalogFixtureConfig()
+			first := vaultgrant.ProjectionIntentEnrollment{AccountID: "account-a", ProjectID: "project-a",
+				ApplicationID: "iap-0123456789abcdefg", EnvironmentID: firstEnv, SubjectID: "user:alice", PrimaryClientID: "api"}
+			enrollments := []vaultgrant.ProjectionIntentEnrollment{first}
+			epochs := map[string]string{firstEnv: tc.firstEpoch}
+			var wantExactReads int
+			if tc.firstEpoch != "" {
+				wantExactReads += 3
+			}
+			if tc.withSecond {
+				second := first
+				second.EnvironmentID = secondEnv
+				enrollments = append(enrollments, second)
+				epochs[secondEnv] = "3"
+				wantExactReads += 3
+			}
+			var exactReads int
+			var confirmed []string
+			published := publishedCatalogReader(func(_ context.Context, q vaultgrant.PublishedProjectionRequest) (*vaultgrant.PublishedProjectionPage, error) {
+				if q.After != nil || !jwsv1.ValidJTI(q.AttemptID) {
+					t.Fatalf("unexpected published request: %+v", q)
+				}
+				environment := q.Scope.EnvironmentID
+				if q.EpochOnly {
+					if exactReads != wantExactReads {
+						t.Fatalf("confirmed epoch before all exact checks: %d of %d", exactReads, wantExactReads)
+					}
+					confirmed = append(confirmed, environment)
+				}
+				epoch := epochs[environment]
+				if epoch == "" {
+					return nil, nil
+				}
+				page := &vaultgrant.PublishedProjectionPage{Epoch: epoch, VaultClientID: "vault-client",
+					Versions: []vaultgrant.PublishedProjectionVersion{}}
+				if !q.EpochOnly {
+					page.Versions = append(page.Versions, vaultgrant.PublishedProjectionVersion{
+						Kind: "config", ResourceID: configID, Version: "1", Head: true})
+				}
+				return page, nil
+			})
+			candidates := catalogCandidateReader(func(_ context.Context, q vaultgrant.ProjectionCandidateRequest) (*vaultgrant.ProjectionCandidate, error) {
+				exactReads++
+				if q.Scope.EnvironmentID == tc.changeDuring && q.Scope.Purpose == vaultkv.PurposeRead {
+					epochs[firstEnv] = tc.changedEpoch
+				}
+				return &vaultgrant.ProjectionCandidate{Scope: q.Scope, ACL: catalogFixtureACL(config.Endpoint.KVMount, q.Scope)}, nil
+			})
+			catalog := Catalog{Version: 1, Subjects: []CatalogSubject{{SubjectID: first.SubjectID,
+				Candidates: []vaultgrant.ProjectionCandidateSelector{}, PublishedEnrollments: enrollments}}}
+			source, err := NewCatalogSource(config, catalog, map[string]string{first.SubjectID: "entity"}, candidates, nil, published)
+			if err != nil {
+				t.Fatal(err)
+			}
+			desired, err := source.ReadDesired(t.Context(), source.Keys()[0])
+			if tc.changeDuring != "" {
+				if !errors.Is(err, ErrProjectionUnavailable) || desired.Key != (ProjectionKey{}) || len(desired.Rules) != 0 ||
+					!slices.Equal(confirmed, []string{firstEnv}) {
+					t.Fatalf("unstable inventory returned a projection: %+v, %v, observed %v", desired, err, confirmed)
+				}
+				return
+			}
+			if err != nil || len(desired.Rules) != wantExactReads || !slices.Equal(confirmed, []string{firstEnv, secondEnv}) {
+				t.Fatalf("stable inventories lost authorization: %+v, %v, observed %v", desired, err, confirmed)
+			}
+		})
 	}
 }
 

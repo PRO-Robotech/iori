@@ -499,8 +499,17 @@ func TestW3StoreVaultIntent(t *testing.T) {
 	}
 	assertVaultPublishedProjectionPage(t, repo, target, firstConfig.Next, 1, 6,
 		VaultPublishedProjectionVersion{Kind: "config", ItemID: configID, Version: 2, Head: true})
+	if page := assertVaultPublishedProjectionPage(t, repo, target, nil, 0, 6); page.Next != nil {
+		t.Fatal("an epoch-only inventory has a continuation")
+	}
+	if _, err := repo.ReadVaultPublishedProjectionPage(ctx, target, firstConfig.Next, 0); !errors.Is(err, ErrVaultPublishedProjectionCursor) {
+		t.Fatalf("an epoch-only inventory accepted a continuation: %v", err)
+	}
 	if page, err := repo.ReadVaultPublishedProjectionPage(ctx, otherTenant, nil, 1); page.Versions != nil || !errors.Is(err, ErrNotFound) {
 		t.Fatalf("a different account returned an inventory: %+v, %v", page, err)
+	}
+	if page, err := repo.ReadVaultPublishedProjectionPage(ctx, otherTenant, nil, 0); page.Versions != nil || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("an epoch-only read invented an Environment: %+v, %v", page, err)
 	}
 	wal.reject.Store(true)
 	if item, err := repo.ReadVaultGrantItem(ctx, target, "config", configID, 0); item != nil || !errors.Is(err, ErrWALUnavailable) {
@@ -526,6 +535,7 @@ func TestW3StoreVaultIntent(t *testing.T) {
 	if page, err := resumeInventory(); page.Versions != nil || !errors.Is(err, ErrVaultPublishedProjectionEpoch) {
 		t.Fatalf("inventory continued through a concurrent retirement: %+v, %v", page, err)
 	}
+	assertVaultPublishedProjectionPage(t, repo, target, nil, 0, 7)
 	assertVaultPublishedProjectionPage(t, repo, target, nil, 2, 7,
 		VaultPublishedProjectionVersion{Kind: "secret", ItemID: another.ItemID, Version: 1},
 		VaultPublishedProjectionVersion{Kind: "secret", ItemID: another.ItemID, Version: 2, Head: true})
@@ -544,6 +554,11 @@ func TestW3StoreVaultIntent(t *testing.T) {
 	}
 	if page, err := repo.ReadVaultPublishedProjectionPage(ctx, otherTenant, nil, 1); page.Versions != nil || !errors.Is(err, ErrWALUnavailable) {
 		t.Fatalf("unconfirmed inventory established foreign scope absence: %+v, %v", page, err)
+	}
+	for _, address := range []Address{target, otherTenant} {
+		if page, err := repo.ReadVaultPublishedProjectionPage(ctx, address, nil, 0); page.Versions != nil || !errors.Is(err, ErrWALUnavailable) {
+			t.Fatalf("unconfirmed epoch-only observation was usable: %+v, %v", page, err)
+		}
 	}
 	wal.reject.Store(false)
 	assertReservationSQLState(t, Rollback(ctx, admin), "0A000")

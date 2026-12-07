@@ -33,13 +33,15 @@ type PublishedProjectionEnrollment struct {
 }
 
 // PublishedProjectionRequest names one installed Environment and subject.
-// A continuation belongs to that same enrollment and observed epoch.
+// A continuation belongs to that same enrollment and observed epoch. EpochOnly
+// observes the current epoch without enumerating versions.
 type PublishedProjectionRequest struct {
 	InstallationID string                     `json:"installationId"`
 	ProfileDigest  string                     `json:"profileDigest"`
 	AttemptID      string                     `json:"attemptId"`
 	Scope          ProjectionIntentEnrollment `json:"scope"`
 	After          *PublishedProjectionCursor `json:"after,omitempty"`
+	EpochOnly      bool                       `json:"epochOnly,omitempty"`
 }
 
 type PublishedProjectionCursor struct {
@@ -73,7 +75,7 @@ func (q PublishedProjectionRequest) valid() bool {
 		return true
 	}
 	_, ok := q.After.storeCursor()
-	return ok
+	return ok && !q.EpochOnly
 }
 
 func (c PublishedProjectionCursor) storeCursor() (store.VaultPublishedProjectionCursor, bool) {
@@ -93,6 +95,7 @@ func (p PublishedProjectionPage) Selectors(q PublishedProjectionRequest) ([]Proj
 	epoch, ok := protectedVersion(p.Epoch)
 	if !q.valid() || !ok || epoch < 0 || !jwsv1.ValidID(p.VaultClientID) || p.Versions == nil ||
 		len(p.Versions) > store.MaxVaultPublishedProjectionPage ||
+		(q.EpochOnly && (len(p.Versions) != 0 || p.Next != nil)) ||
 		(q.After != nil && (p.Epoch != q.After.Epoch || len(p.Versions) == 0)) {
 		return nil, false
 	}
@@ -155,7 +158,11 @@ func (a *ProjectionAuthority) readPublishedVersions(ctx context.Context, query P
 		}
 		after = &cursor
 	}
-	page, err := a.published.ReadVaultPublishedProjectionPage(ctx, address, after, store.MaxVaultPublishedProjectionPage)
+	limit := store.MaxVaultPublishedProjectionPage
+	if query.EpochOnly {
+		limit = 0
+	}
+	page, err := a.published.ReadVaultPublishedProjectionPage(ctx, address, after, limit)
 	switch {
 	case ctx.Err() != nil:
 		return nil, vaultkv.ErrUnavailable
