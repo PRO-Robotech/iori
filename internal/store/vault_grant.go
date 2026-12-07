@@ -13,11 +13,12 @@ import (
 )
 
 // VaultGrantIntent reports a scoped intent's state. Only a current PENDING
-// intent includes the persisted coordinates and the source version of the
-// registration that authorizes the operation.
+// intent includes its persisted coordinates, request fingerprint and the
+// source version of the registration that authorizes the operation.
 type VaultGrantIntent struct {
 	State                     string
 	Pending                   *VaultIntent
+	Fingerprint               VaultFingerprint
 	RegistrationSourceVersion string
 }
 
@@ -27,6 +28,7 @@ type VaultGrantIntent struct {
 func (s *Store) ReadVaultGrantIntent(ctx context.Context, address Address, kind, itemID, operationID string) (VaultGrantIntent, error) {
 	const query = `SELECT w.state, w.action, w.version, w.expected_version, w.nonce, w.path,
 		w.owner_account_id, w.subject_id, w.subject_kind, w.client_id, w.keys, i.name, i.source_at, w.created_at,
+		w.rule_version, w.hmac_key_id, w.request_mac,
 		CASE WHEN w.action = 'create' THEN e.created_at ELSE i.source_at END,
 		i.deleted_at IS NULL AND NOT i.abandoned AND COALESCE(i.current_version, 0) = w.expected_version
 		FROM iori.vault_intents AS w JOIN iori.vault_items AS i
@@ -40,10 +42,13 @@ func (s *Store) ReadVaultGrantIntent(ctx context.Context, address Address, kind,
 		pending := VaultIntent{Address: address, Kind: kind, ItemID: itemID, ID: operationID}
 		var itemSource, registrationSource time.Time
 		var current bool
+		var fingerprint VaultFingerprint
+		var mac []byte
 		err := tx.QueryRow(ctx, query, append(address.args(), kind, itemID, operationID)...).Scan(
 			&pending.State, &pending.Action, &pending.Version, &pending.ExpectedVersion, &pending.Nonce, &pending.Path,
 			&pending.OwnerAccountID, &pending.Actor.SubjectID, &pending.Actor.SubjectKind, &pending.Actor.ClientID,
-			&pending.Keys, &pending.Name, &itemSource, &pending.CreatedAt, &registrationSource, &current)
+			&pending.Keys, &pending.Name, &itemSource, &pending.CreatedAt,
+			&fingerprint.RuleVersion, &fingerprint.KeyID, &mac, &registrationSource, &current)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, ErrNotFound
 		}
@@ -57,10 +62,14 @@ func (s *Store) ReadVaultGrantIntent(ctx context.Context, address Address, kind,
 			if !current {
 				return false, ErrVaultVersionConflict
 			}
+			if len(mac) != len(fingerprint.MAC) {
+				return false, errors.New("invalid stored Vault intent fingerprint")
+			}
+			copy(fingerprint.MAC[:], mac)
 			pending.SourceVersion = itemSource.UTC().Format(time.RFC3339)
 			pending.CreatedAt = pending.CreatedAt.UTC()
 			result = VaultGrantIntent{
-				State: pending.State, Pending: &pending,
+				State: pending.State, Pending: &pending, Fingerprint: fingerprint,
 				RegistrationSourceVersion: registrationSource.UTC().Format(time.RFC3339),
 			}
 		default:

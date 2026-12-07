@@ -9,21 +9,27 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/vaultinput"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
 
 var errProtectedExecutorConfig = errors.New("invalid protected Vault executor configuration")
 
-// ProtectedExecutorConfig pins the exact Kaname registration model.
+// ProtectedExecutorConfig pins the registration model and the input HMAC
+// keys, including keys retained for existing write intents.
 type ProtectedExecutorConfig struct {
 	ModelRevision string
 	ModelDigest   string
+	Keys          *vaultinput.KeyRing
 }
 
 type primaryCredentialAuthority interface {
@@ -59,6 +65,7 @@ type ProtectedExecutor struct {
 	projection ProtectedProjectionReader
 	signer     *ProtectedProofSigner
 	dispatcher ProtectedDispatcher
+	keys       *vaultinput.KeyRing
 }
 
 var _ vaultkv.ProtectedExecutor = (*ProtectedExecutor)(nil)
@@ -67,7 +74,7 @@ func NewProtectedExecutor(cfg ProtectedExecutorConfig, primary primaryCredential
 	snapshot SnapshotStore, model ModelReader, projection ProtectedProjectionReader, signer *ProtectedProofSigner,
 	dispatcher ProtectedDispatcher,
 ) (*ProtectedExecutor, error) {
-	if signer == nil || !protectedDependencies(primary, vault, snapshot, model, projection, dispatcher) ||
+	if signer == nil || cfg.Keys == nil || !protectedDependencies(primary, vault, snapshot, model, projection, dispatcher) ||
 		signer.profile.profile.AuthMode != vaultkv.AuthProtectedOAuth ||
 		vault.Audience() != signer.profile.profile.VaultAudience || vault.Issuer() != signer.profile.oauthIssuer ||
 		primary.Issuer() != vault.Issuer() || primary.Audience() == "" || primary.Audience() == vault.Audience() ||
@@ -76,7 +83,7 @@ func NewProtectedExecutor(cfg ProtectedExecutorConfig, primary primaryCredential
 	}
 	return &ProtectedExecutor{
 		resourceVerification: resourceVerification{store: snapshot, model: model, modelRevision: cfg.ModelRevision, modelDigest: cfg.ModelDigest},
-		primary:              primary, vault: vault, projection: projection, signer: signer, dispatcher: dispatcher,
+		primary:              primary, vault: vault, projection: projection, signer: signer, dispatcher: dispatcher, keys: cfg.Keys,
 	}, nil
 }
 
@@ -263,30 +270,54 @@ func (e *ProtectedExecutor) checkDispatchSnapshot(ctx context.Context, operation
 	if err != nil {
 		return err
 	}
-	var payload struct {
-		Data map[string]json.RawMessage `json:"data"`
-	}
-	defer func() {
-		for _, value := range payload.Data {
-			clear(value)
-		}
-	}()
-	if json.Unmarshal(operation.Body, &payload) != nil || len(payload.Data) != len(intent.Keys)+1 {
+	if !matchesProtectedWrite(e.keys, intent, operation.Body) {
 		return vaultkv.ErrUnavailable
-	}
-	marker, err := vaultkv.MarkerName(intent.Nonce)
-	if err != nil || len(payload.Data[marker]) == 0 {
-		return vaultkv.ErrUnavailable
-	}
-	for _, key := range intent.Keys {
-		value := payload.Data[key]
-		if len(value) == 0 || key == marker {
-			return vaultkv.ErrUnavailable
-		}
-		clear(value)
-		delete(payload.Data, key)
 	}
 	return nil
+}
+
+// matchesProtectedWrite rederives the original API input from the WAL-confirmed
+// intent and the canonical CAS document validated by the executor.
+func matchesProtectedWrite(keys *vaultinput.KeyRing, intent store.VaultGrantIntent, body []byte) bool {
+	pending := intent.Pending
+	marker, err := vaultkv.MarkerName(pending.Nonce)
+	if err != nil {
+		return false
+	}
+	var payload struct {
+		Data map[string]string `json:"data"`
+	}
+	defer func() { clear(payload.Data) }()
+	if json.Unmarshal(body, &payload) != nil || payload.Data[marker] != "1" {
+		return false
+	}
+	delete(payload.Data, marker)
+	if !slices.Equal(slices.Sorted(maps.Keys(payload.Data)), pending.Keys) {
+		return false
+	}
+	original := vaultinput.Input{
+		Kind: pending.Kind, Operation: pending.Action, TargetID: pending.ItemID,
+		ExpectedVersion: pending.ExpectedVersion, Values: payload.Data,
+	}
+	if pending.Action == "create" {
+		original.TargetID = pending.Address.EnvironmentID
+	}
+	saved := vaultinput.Digest{
+		KeyID: intent.Fingerprint.KeyID, RuleVersion: intent.Fingerprint.RuleVersion, MAC: intent.Fingerprint.MAC,
+	}
+	matched, err := keys.Matches(original, saved)
+	if err != nil {
+		return false
+	}
+	if pending.Action != "create" {
+		return matched
+	}
+
+	// Existing rows retain the resolved name. An omitted input name and an
+	// explicit name can produce that same row; only the saved MAC disambiguates.
+	original.Name = pending.Name
+	named, err := keys.Matches(original, saved)
+	return err == nil && (matched || named)
 }
 
 func earlierDeadline(first, second time.Time) time.Time {

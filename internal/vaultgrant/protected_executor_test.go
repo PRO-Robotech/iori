@@ -14,8 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/validate"
+
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/vaultinput"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -69,6 +72,15 @@ func TestProtectedExecutorClosesBeforeDispatchOnChangedAuthority(t *testing.T) {
 		}, vaultkv.ErrUnavailable},
 		{"changed durable keys", func(f *protectedExecutorFixture) {
 			f.onProjection = func() { f.pending.Pending.Keys = []string{"different_key"} }
+		}, vaultkv.ErrUnavailable},
+		{"same keys and different value", func(f *protectedExecutorFixture) {
+			f.operation.Body = bytes.ReplaceAll(f.operation.Body, []byte("synthetic-value"), []byte("different-value"))
+		}, vaultkv.ErrUnavailable},
+		{"missing retained key", func(f *protectedExecutorFixture) {
+			f.pending.Fingerprint.KeyID = "unavailable-key"
+		}, vaultkv.ErrUnavailable},
+		{"unsupported rule", func(f *protectedExecutorFixture) {
+			f.pending.Fingerprint.RuleVersion++
 		}, vaultkv.ErrUnavailable},
 		{"registration withdrawn", func(f *protectedExecutorFixture) {
 			f.onProjection = func() { f.registered = false }
@@ -133,6 +145,74 @@ func TestProtectedExecutorCredentialBindingRejectsSubstitutionAndCancellation(t 
 	})
 }
 
+func TestProtectedWriteFingerprintUsesOriginalInputShape(t *testing.T) {
+	f := newProtectedExecutorFixture(t, vaultkv.PurposeWrite)
+	item := f.pending.Pending
+	for _, tc := range []struct {
+		name      string
+		rpc       string
+		input     vaultinput.Input
+		allocated int64
+		retire    bool
+	}{
+		{"create with omitted name", ioriv1.ConfigService_Create_FullMethodName, vaultinput.Input{
+			Kind: "config", Operation: "create", TargetID: item.Address.EnvironmentID,
+			Values: map[string]string{"key": "synthetic-value"},
+		}, 1, false},
+		{"create with explicit name", ioriv1.ConfigService_Create_FullMethodName, vaultinput.Input{
+			Kind: "config", Operation: "create", TargetID: item.Address.EnvironmentID, Name: "vault-config",
+			Values: map[string]string{"key": "synthetic-value"},
+		}, 1, false},
+		{"delete retains only the marker", ioriv1.ConfigService_Delete_FullMethodName, vaultinput.Input{
+			Kind: "config", Operation: "delete", TargetID: item.ItemID, ExpectedVersion: 5,
+		}, 5, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := f.proof.write(t, vaultkv.KindConfig, tc.rpc, tc.input.ExpectedVersion, tc.allocated, tc.retire)
+			if err := body.ValidateBody(); err != nil {
+				t.Fatal(err)
+			}
+			pending := *item
+			pending.Action = tc.input.Operation
+			pending.ExpectedVersion = tc.input.ExpectedVersion
+			pending.Name = validate.NameOrDefault(tc.input.Name, pending.ItemID)
+			digest := protectedExecutorOriginalDigest(t, tc.input)
+			pending.Keys = digest.Keys
+			intent := store.VaultGrantIntent{Pending: &pending, Fingerprint: executorTestFingerprint(digest)}
+			if !matchesProtectedWrite(f.executor.keys, intent, body.Body) {
+				t.Fatal("existing intent did not authenticate the original body after rotation")
+			}
+			if tc.input.Name != "" {
+				pending.Name = "other-vault-config"
+			} else if pending.Action == "create" {
+				pending.Address.EnvironmentID = "ien-0123456789abcdefg"
+			} else {
+				pending.ExpectedVersion++
+			}
+			if matchesProtectedWrite(f.executor.keys, intent, body.Body) {
+				t.Fatal("different original input matched the persisted fingerprint")
+			}
+		})
+	}
+}
+
+func protectedExecutorOriginalDigest(t *testing.T, input vaultinput.Input) vaultinput.Digest {
+	t.Helper()
+	ring, err := vaultinput.NewKeyRing("retained", map[string][]byte{"retained": bytes.Repeat([]byte{1}, sha256.Size)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := ring.Digest(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return digest
+}
+
+func executorTestFingerprint(digest vaultinput.Digest) store.VaultFingerprint {
+	return store.VaultFingerprint{RuleVersion: digest.RuleVersion, KeyID: digest.KeyID, MAC: digest.MAC}
+}
+
 type protectedExecutorFixture struct {
 	t             *testing.T
 	executor      *ProtectedExecutor
@@ -176,11 +256,16 @@ func newProtectedExecutorFixture(t *testing.T, purpose vaultkv.Purpose) *protect
 		t.Fatal(err)
 	}
 	address := scopeAddress(scope)
+	digest := protectedExecutorOriginalDigest(t, vaultinput.Input{
+		Kind: scope.Kind, Operation: "update", TargetID: scope.ResourceID,
+		ExpectedVersion: 5, Values: map[string]string{"key": "synthetic-value"},
+	})
 	f := &protectedExecutorFixture{
 		t: t, proof: proof, operation: op, original: protectedFixtureJWT, registered: true,
 		item: store.VaultItem{Address: address, Kind: scope.Kind, ID: scope.ResourceID,
 			Path: scope.VaultPath, SourceVersion: scope.RegistrationSourceVersion, Version: op.Request.Target.Version},
 		pending: store.VaultGrantIntent{State: store.VaultIntentPending, RegistrationSourceVersion: scope.RegistrationSourceVersion,
+			Fingerprint: executorTestFingerprint(digest),
 			Pending: &store.VaultIntent{State: store.VaultIntentPending, Address: address, Kind: scope.Kind, ID: scope.IntentID,
 				ItemID: scope.ResourceID, Path: scope.VaultPath, Action: "update",
 				Version: op.Request.Target.Version, ExpectedVersion: op.Request.Access.ExpectedVersion, Keys: []string{"key"},
@@ -190,7 +275,13 @@ func newProtectedExecutorFixture(t *testing.T, purpose vaultkv.Purpose) *protect
 			},
 		},
 	}
-	f.executor, err = NewProtectedExecutor(ProtectedExecutorConfig{ModelRevision: "1", ModelDigest: taggedSHA256([]byte("model"))},
+	keys, err := vaultinput.NewKeyRing("current", map[string][]byte{
+		"current": bytes.Repeat([]byte{2}, sha256.Size), "retained": bytes.Repeat([]byte{1}, sha256.Size),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.executor, err = NewProtectedExecutor(ProtectedExecutorConfig{Keys: keys, ModelRevision: "1", ModelDigest: taggedSHA256([]byte("model"))},
 		executorTestAuthority{f, "iori-api"}, executorTestAuthority{f, proof.token.Audience}, f, f, f, proof.signer, f)
 	if err != nil {
 		t.Fatal(err)

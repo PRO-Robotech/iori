@@ -61,11 +61,11 @@ func (c *resourceVerification) checkSnapshot(ctx context.Context, request vaultk
 	return nil
 }
 
-func (c *resourceVerification) readPendingIntent(ctx context.Context, request vaultkv.GrantRequest, scope Scope, address store.Address) (*store.VaultIntent, error) {
+func (c *resourceVerification) readPendingIntent(ctx context.Context, request vaultkv.GrantRequest, scope Scope, address store.Address) (store.VaultGrantIntent, error) {
 	fact, err := c.store.ReadVaultGrantIntent(ctx, address, scope.Kind, scope.ResourceID, scope.IntentID)
 	if err != nil || ctx.Err() != nil || fact.State != store.VaultIntentPending || fact.Pending == nil ||
 		fact.RegistrationSourceVersion != scope.RegistrationSourceVersion {
-		return nil, vaultkv.ErrUnavailable
+		return store.VaultGrantIntent{}, vaultkv.ErrUnavailable
 	}
 	pending := fact.Pending
 	mutation := scopeMutations[scope.RPC]
@@ -79,11 +79,11 @@ func (c *resourceVerification) readPendingIntent(ctx context.Context, request va
 		pending.ItemID != scope.ResourceID || pending.ID != scope.IntentID || pending.Action != mutation.Action ||
 		pending.Path != scope.VaultPath || pending.Version != request.Target.Version ||
 		pending.ExpectedVersion != request.Access.ExpectedVersion || pending.Actor != creator || pending.OwnerAccountID != ownerAccount {
-		return nil, vaultkv.ErrUnavailable
+		return store.VaultGrantIntent{}, vaultkv.ErrUnavailable
 	}
 	marker, err := vaultkv.MarkerName(pending.Nonce)
 	if err != nil || taggedSHA256([]byte(marker)) != scope.MarkerDigest {
-		return nil, vaultkv.ErrUnavailable
+		return store.VaultGrantIntent{}, vaultkv.ErrUnavailable
 	}
-	return pending, nil
+	return fact, nil
 }

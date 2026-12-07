@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-func assertPendingVaultGrant(t *testing.T, repo *Store, intent *VaultIntent, registrationSource string) {
+func assertPendingVaultGrant(t *testing.T, repo *Store, intent *VaultIntent, registrationSource string, fingerprint VaultFingerprint) {
 	t.Helper()
 	grant, err := repo.ReadVaultGrantIntent(t.Context(), intent.Address, intent.Kind, intent.ItemID, intent.ID)
 	if err != nil {
@@ -23,7 +23,7 @@ func assertPendingVaultGrant(t *testing.T, repo *Store, intent *VaultIntent, reg
 		pending.Nonce != intent.Nonce || pending.Path != intent.Path || pending.ExpectedVersion != intent.ExpectedVersion ||
 		pending.Version != intent.Version || pending.SourceVersion != intent.SourceVersion ||
 		pending.ReservedNow || !pending.CreatedAt.Equal(intent.CreatedAt) || !slices.Equal(pending.Keys, intent.Keys) ||
-		grant.RegistrationSourceVersion != registrationSource {
+		grant.RegistrationSourceVersion != registrationSource || grant.Fingerprint != fingerprint {
 		t.Fatal("grant read did not preserve the current durable intent and registration source")
 	}
 }

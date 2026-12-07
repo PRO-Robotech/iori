@@ -138,7 +138,7 @@ func TestW3StoreVaultIntent(t *testing.T) {
 	if environmentSource == pending.SourceVersion {
 		t.Fatal("fixture does not distinguish the Environment and Vault item source versions")
 	}
-	assertPendingVaultGrant(t, repo, pending, environmentSource)
+	assertPendingVaultGrant(t, repo, pending, environmentSource, create.Fingerprint)
 	otherTenant := target
 	otherTenant.AccountID = "other-account"
 	for _, lookup := range []struct {
@@ -185,6 +185,7 @@ func TestW3StoreVaultIntent(t *testing.T) {
 	if replay := reserve(rotated); replay.ID != pending.ID || replay.ReservedNow {
 		t.Fatal("key rotation changed the pending intent")
 	}
+	assertPendingVaultGrant(t, repo, pending, environmentSource, create.Fingerprint)
 	otherActor := *pending
 	otherActor.Actor.ClientID = "client-b"
 	if other, err := repo.CommitVaultIntent(ctx, otherActor); other != nil || !errors.Is(err, ErrNotFound) {
@@ -211,8 +212,9 @@ func TestW3StoreVaultIntent(t *testing.T) {
 		t.Fatal("create receipt did not preserve the reservation time and the distinct publication time")
 	}
 
-	update := reserve(request("update", "vault-op-update", 1))
-	assertPendingVaultGrant(t, repo, update, created.Item.SourceVersion)
+	updateRequest := request("update", "vault-op-update", 1)
+	update := reserve(updateRequest)
+	assertPendingVaultGrant(t, repo, update, created.Item.SourceVersion, updateRequest.Fingerprint)
 	abort := errors.New("roll back unpublished fixture version")
 	err = repo.protected(ctx, target, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
 		const insert = `INSERT INTO iori.vault_versions (account_id, project_id, application_id, environment_id,
@@ -395,7 +397,7 @@ func TestW3StoreVaultIntent(t *testing.T) {
 
 	remove := request("delete", "vault-op-delete", 3)
 	deletion := reserve(remove)
-	assertPendingVaultGrant(t, repo, deletion, created.Item.SourceVersion)
+	assertPendingVaultGrant(t, repo, deletion, created.Item.SourceVersion, remove.Fingerprint)
 	if got, err := repo.ReserveVaultIntent(ctx, request("update", "vault-op-blocked", 3)); got != nil || !errors.Is(err, ErrVaultIntentPending) {
 		t.Fatalf("Delete did not occupy the common write slot: %v", err)
 	}
