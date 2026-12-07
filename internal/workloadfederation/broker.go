@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -27,11 +28,11 @@ type ApprovalQuery = workloadgrant.ApprovalQuery
 // applied ACL. All fields originate in the installed owner's trusted readers.
 type Approval = workloadgrant.Approval
 
-// ObserveApproval checks the current fence and applied ACL, then verifies the
+// ObserveDelivery checks the current fence and applied ACL, then verifies the
 // live Pod and owner chain against the sealed plan and the authenticated Pod
 // CREATE event. It works before the application starts. A missing or mismatched
 // approval returns nil. A dependency failure returns an error.
-type ObserveApproval func(context.Context, ApprovalQuery) (*Approval, error)
+type ObserveDelivery func(context.Context, ApprovalQuery) (*DeliveryApproval, error)
 
 type reviewer interface {
 	Review(context.Context, []byte, string, PodBinding) (ReviewedToken, error)
@@ -49,12 +50,12 @@ type Broker struct {
 	installationID, clusterID string
 	reviewer                  reviewer
 	token                     exchanger
-	observe                   ObserveApproval
+	observe                   ObserveDelivery
 }
 
 // NewBroker pins the installation and the cluster served by the configured
 // Kubernetes reviewer and approval source.
-func NewBroker(installationID, clusterID string, reviewer *TokenReviewer, token *TokenClient, observe ObserveApproval) (*Broker, error) {
+func NewBroker(installationID, clusterID string, reviewer *TokenReviewer, token *TokenClient, observe ObserveDelivery) (*Broker, error) {
 	if !jwsv1.ValidID(installationID) || !jwsv1.ValidID(clusterID) || reviewer == nil || reviewer.transport == nil ||
 		token == nil || token.Issuer() == "" || token.Audience() == "" ||
 		token.Issuer() == token.Audience() || observe == nil {
@@ -64,11 +65,11 @@ func NewBroker(installationID, clusterID string, reviewer *TokenReviewer, token 
 }
 
 // WithCredential checks both assertions against the same Pod. It rechecks the
-// exact approval after exchanging the federation assertion once. The callback
-// runs inside the credential's lifetime and must keep all credential use local
-// to this request. Each Vault invocation needs its own exact operation proof.
+// exact approval and binding set after exchanging the federation assertion.
+// The callback runs inside the credential's lifetime. Each Vault invocation
+// needs its own exact operation proof.
 func (b *Broker) WithCredential(ctx context.Context, query ApprovalQuery, profileAssertion, federationAssertion []byte,
-	use func(context.Context, Approval, Credential) error) error {
+	use func(context.Context, DeliveryApproval, Credential) error) error {
 	if b == nil || b.reviewer == nil || b.token == nil || b.observe == nil || use == nil || ctx == nil || ctx.Err() != nil {
 		return ErrApprovalUnavailable
 	}
@@ -122,17 +123,18 @@ func (b *Broker) WithCredential(ctx context.Context, query ApprovalQuery, profil
 		if err != nil {
 			return err
 		}
-		if current != approved || !time.Now().Before(credential.ExpiresAt) {
+		if current.Approval != approved.Approval || !slices.Equal(current.Bindings, approved.Bindings) ||
+			!time.Now().Before(credential.ExpiresAt) {
 			return ErrApprovalDenied
 		}
-		return use(ctx, approved, credential)
+		return use(ctx, current, credential)
 	})
 }
 
-func (b *Broker) readApproval(ctx context.Context, query ApprovalQuery) (Approval, error) {
+func (b *Broker) readApproval(ctx context.Context, query ApprovalQuery) (DeliveryApproval, error) {
 	approval, err := b.observe(ctx, query)
 	if err != nil || ctx.Err() != nil {
-		return Approval{}, ErrApprovalUnavailable
+		return DeliveryApproval{}, ErrApprovalUnavailable
 	}
 	if approval == nil || approval.Query != query || !approval.Scope.Valid() || approval.Scope.InstallationID != b.installationID ||
 		approval.Scope.ClusterID != b.clusterID || approval.Scope.ProfileID != query.ProfileID ||
@@ -142,7 +144,7 @@ func (b *Broker) readApproval(ctx context.Context, query ApprovalQuery) (Approva
 		!workloaddelivery.ValidMaterialDigest(approval.ACLDigest) || !approval.Projection.Valid() || !jwsv1.ValidID(approval.ServiceAccountID) ||
 		!jwsv1.ValidID(approval.ClientID) || approval.VaultAudience != b.token.Audience() || approval.ProfileTokenAudience == "" ||
 		approval.ProfileTokenAudience == b.token.Issuer() || approval.ProfileTokenAudience == approval.VaultAudience {
-		return Approval{}, ErrApprovalDenied
+		return DeliveryApproval{}, ErrApprovalDenied
 	}
-	return *approval, nil
+	return DeliveryApproval{Approval: approval.Approval, Bindings: slices.Clone(approval.Bindings)}, nil
 }

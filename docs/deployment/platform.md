@@ -398,19 +398,19 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-vault-route
 | Владелец доставки | `kanameTokenCaFile`, `tokenReview.issuer` и отдельный `tokenReview.credentialFile` с `create` для `tokenreviews`. `profileId`, `profileDigest` и `observationVault` связывают службу с планом и Vault. Каждая запись `routes` задаёт точный `kvMount`, mTLS `guard`, `proofAudience` и отдельный Ed25519 `signer`. [Схема владельца доставки](../../internal/apiconfig/workload_delivery_owner_linux.go) |
 | Маршрут workload | `callerUri` закрепляет SPIFFE URI клиента из `routes[].guard`. `vault` закрепляет точные origin, namespace, mount, CA и digest профиля. В `proof` укажите `profileId`, `audience` и открытый `key`, соответствующий `signer` владельца доставки. `database` и `wal` используют авторитетный общий журнал попыток установки. [Схема маршрута workload](../../internal/apiconfig/vault_workload_route_linux.go) |
 
-Дайте наблюдателям `list` и `get` для Pod в закреплённом Namespace, `get` для Namespace, ServiceAccount, ReplicaSet и Deployment. Читатель материала использует отдельное удостоверение с `get` для закреплённого ConfigMap и объектов идентичности. В `audit.path` укажите активный файл доверенного Metadata-аудита CREATE Pod под `/var/run/iori/pod-audit`. Владелец аудита обеспечивает retention записей CREATE активных Pod и обычный файл с владельцем root или UID наблюдателя. Службы монтируют уже подготовленный PVC только для чтения.
+Дайте наблюдателям `list` и `get` для Pod в закреплённом Namespace, `get` для Namespace, ServiceAccount, ReplicaSet и Deployment. Читатель материала использует отдельное удостоверение с `get` для закреплённого ConfigMap и объектов идентичности. В `audit.path` укажите активный файл доверенного Metadata-аудита CREATE Pod под `/var/run/iori/pod-audit`. Владелец аудита сохраняет записи CREATE активных Pod и готовит обычный файл `root:65532` с правами `0440` или `0640` в защищённом каталоге, доступном для прохода UID `65532`. При размещении служб на разных узлах используйте общий PVC с `ReadOnlyMany` или `ReadWriteMany` либо раздельные доверенные реплики одного журнала. Службы монтируют свои claims только для чтения.
 
 ```bash
 python3 scripts/render-release-components.py vault-workload-route \
   --release "$IORI_BUNDLE/release.json" --namespace "$IORI_NAMESPACE" \
   --image-repository "$IORI_VAULT_ROUTE_IMAGE_REPOSITORY" \
-  --secret "$IORI_WORKLOAD_ROUTE_SECRET" --audit-claim "$IORI_POD_AUDIT_CLAIM" \
+  --secret "$IORI_WORKLOAD_ROUTE_SECRET" --audit-claim "$IORI_WORKLOAD_ROUTE_AUDIT_CLAIM" \
   --peer "$IORI_NAMESPACE:app.kubernetes.io/instance=iori-workload-delivery-owner" \
   > "$IORI_WORKLOAD_ROUTE_MANIFEST"
 python3 scripts/render-release-components.py workload-delivery-owner \
   --release "$IORI_BUNDLE/release.json" --namespace "$IORI_NAMESPACE" \
   --image-repository "$IORI_WORKLOAD_DELIVERY_IMAGE_REPOSITORY" \
-  --secret "$IORI_WORKLOAD_DELIVERY_SECRET" --audit-claim "$IORI_POD_AUDIT_CLAIM" \
+  --secret "$IORI_WORKLOAD_DELIVERY_SECRET" --audit-claim "$IORI_WORKLOAD_DELIVERY_AUDIT_CLAIM" \
   --peer "$IORI_WORKLOAD_PEER" > "$IORI_WORKLOAD_DELIVERY_MANIFEST"
 kubectl apply -f "$IORI_WORKLOAD_ROUTE_MANIFEST" -f "$IORI_WORKLOAD_DELIVERY_MANIFEST"
 kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-vault-workload-route

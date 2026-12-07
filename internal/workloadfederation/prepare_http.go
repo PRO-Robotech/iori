@@ -18,7 +18,7 @@ import (
 
 // NewPrepareHandler serves the delivery owner's protected HTTPS endpoint.
 func NewPrepareHandler(owner *DeliveryOwner) (http.Handler, error) {
-	if owner == nil || owner.broker == nil || owner.observe == nil {
+	if owner == nil || owner.broker == nil {
 		return nil, ErrApprovalUnavailable
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

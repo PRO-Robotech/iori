@@ -229,7 +229,7 @@ func (cfg workloadDeliveryOwnerConfiguration) install(ctx context.Context, serve
 	if err != nil {
 		return nil, err
 	}
-	broker, err := workloadfederation.NewBroker(cfg.InstallationID, cfg.Observation.Slot.ClusterID, reviewer, tokens, observer.ObserveApproval)
+	broker, err := workloadfederation.NewBroker(cfg.InstallationID, cfg.Observation.Slot.ClusterID, reviewer, tokens, observer.ObserveDelivery)
 	if err != nil {
 		return nil, err
 	}

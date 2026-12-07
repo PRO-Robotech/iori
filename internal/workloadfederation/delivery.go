@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
@@ -27,15 +28,12 @@ type ProtectedReadRoute struct {
 	Client *vaultpath.Client
 }
 
-type ObserveDelivery func(context.Context, ApprovalQuery) (*DeliveryApproval, error)
-
 // DeliveryOwner authorizes one batch for an admitted Pod. Only selected values
 // are returned to the launcher after the entire approved set is available.
 type DeliveryOwner struct {
-	broker  *Broker
-	token   *TokenClient
-	observe ObserveDelivery
-	routes  map[string]ProtectedReadRoute
+	broker *Broker
+	token  *TokenClient
+	routes map[string]ProtectedReadRoute
 }
 
 func NewDeliveryOwner(broker *Broker, observer *ApprovalObserver, routes []ProtectedReadRoute) (*DeliveryOwner, error) {
@@ -47,7 +45,7 @@ func NewDeliveryOwner(broker *Broker, observer *ApprovalObserver, routes []Prote
 		observer.cfg.Key.InstallationID != broker.installationID || observer.cfg.FederationTokenAudience != token.Issuer() {
 		return nil, ErrApprovalUnavailable
 	}
-	owner := &DeliveryOwner{broker: broker, token: token, observe: observer.ObserveDelivery, routes: make(map[string]ProtectedReadRoute, len(routes))}
+	owner := &DeliveryOwner{broker: broker, token: token, routes: make(map[string]ProtectedReadRoute, len(routes))}
 	for _, route := range routes {
 		endpoint := route.Signer.Endpoint()
 		if route.Client == nil || endpoint != route.Client.Endpoint() || endpoint.KVMount == "" || owner.routes[endpoint.KVMount].Signer != nil ||
@@ -60,20 +58,17 @@ func NewDeliveryOwner(broker *Broker, observer *ApprovalObserver, routes []Prote
 }
 
 func (o *DeliveryOwner) Prepare(ctx context.Context, query ApprovalQuery, profileAssertion, federationAssertion []byte) ([]workloaddelivery.Value, error) {
-	if o == nil || o.broker == nil || o.observe == nil {
+	if o == nil || o.broker == nil {
 		return nil, ErrApprovalUnavailable
 	}
 	var prepared []workloaddelivery.Value
 	err := o.broker.WithCredential(ctx, query, profileAssertion, federationAssertion,
-		func(ctx context.Context, approval Approval, credential Credential) error {
-			current, err := o.observe(ctx, query)
-			if err != nil || ctx.Err() != nil {
-				return ErrApprovalUnavailable
-			}
-			if current == nil || current.Approval != approval || len(current.Bindings) == 0 || len(current.Bindings) > 32 {
+		func(ctx context.Context, current DeliveryApproval, credential Credential) error {
+			if len(current.Bindings) == 0 || len(current.Bindings) > 32 {
 				return ErrApprovalDenied
 			}
-			prepared, err = o.readApproved(ctx, approval, credential, current.Bindings)
+			var err error
+			prepared, err = o.readApproved(ctx, current.Approval, credential, current.Bindings)
 			return err
 		})
 	if err != nil {
@@ -105,22 +100,41 @@ func (o *DeliveryOwner) readApproved(ctx context.Context, approval Approval, cre
 		}
 		byRef[binding.Reference] = append(byRef[binding.Reference], binding)
 	}
+	reads, readCtx := errgroup.WithContext(ctx)
+	reads.SetLimit(4)
+	batches := make([][]workloaddelivery.Value, len(refs))
+	for i, ref := range refs {
+		reads.Go(func() error {
+			if readCtx.Err() != nil {
+				return ErrApprovalUnavailable
+			}
+			group := byRef[ref]
+			keys := keysForReference(group, ref)
+			values, err := o.readVersion(readCtx, routes[ref], approval, credential, ref, keys)
+			defer clear(values)
+			if err != nil || len(values) != len(keys) {
+				return ErrApprovalUnavailable
+			}
+			version, _ := strconv.ParseInt(ref.Version, 10, 64)
+			batch := make([]workloaddelivery.Value, len(group))
+			for j, item := range group {
+				index, _ := slices.BinarySearch(keys, item.Key)
+				batch[j] = workloaddelivery.Value{FileName: item.FileName, Version: version, Value: values[index]}
+			}
+			batches[i] = batch
+			return nil
+		})
+	}
+	if err := reads.Wait(); err != nil || ctx.Err() != nil {
+		for _, batch := range batches {
+			clear(batch)
+		}
+		return nil, ErrApprovalUnavailable
+	}
 	result := make([]workloaddelivery.Value, 0, len(bindings))
-	for _, ref := range refs {
-		group := byRef[ref]
-		keys := keysForReference(group, ref)
-		values, err := o.readVersion(ctx, routes[ref], approval, credential, ref, keys)
-		if err != nil || len(values) != len(keys) {
-			clear(values)
-			clear(result)
-			return nil, ErrApprovalUnavailable
-		}
-		version, _ := strconv.ParseInt(ref.Version, 10, 64)
-		for _, item := range group {
-			index, _ := slices.BinarySearch(keys, item.Key)
-			result = append(result, workloaddelivery.Value{FileName: item.FileName, Version: version, Value: values[index]})
-		}
-		clear(values)
+	for _, batch := range batches {
+		result = append(result, batch...)
+		clear(batch)
 	}
 	return result, nil
 }

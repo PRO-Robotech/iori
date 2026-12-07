@@ -16,12 +16,13 @@ import (
 
 func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 	for _, test := range []struct {
-		name     string
-		change   func(*Approval)
-		replayed bool
-		swapped  bool
-		expired  bool
-		want     error
+		name          string
+		change        func(*Approval)
+		changeBinding bool
+		replayed      bool
+		swapped       bool
+		expired       bool
+		want          error
 	}{
 		{name: "current Pod"},
 		{name: "Pod birth changed", change: func(a *Approval) { a.AuditID = brokerUID("9") }, want: ErrApprovalDenied},
@@ -32,24 +33,30 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 		{name: "fence inventory changed", change: func(a *Approval) { a.FenceInventoryDigest = "sha256:" + strings.Repeat("b", 64) }, want: ErrApprovalDenied},
 		{name: "cluster differs", change: func(a *Approval) { a.Scope.ClusterID = "cluster-b" }, want: ErrApprovalDenied},
 		{name: "ACL reapplied", change: func(a *Approval) { a.Projection.Revision = "2" }, want: ErrApprovalDenied},
+		{name: "bindings changed under the same approval", changeBinding: true, want: ErrApprovalDenied},
 		{name: "same credential ID", replayed: true, want: ErrApprovalDenied},
 		{name: "wrong audience", swapped: true, want: ErrTokenReviewDenied},
 		{name: "expired projection", expired: true, want: ErrApprovalDenied},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			approval := brokerApproval()
+			binding := workloaddelivery.Binding{Reference: workloaddelivery.Reference{Path: "kv/data/scoped/version", Version: "1"},
+				Kind: "config", Key: "value", FileName: "binding"}
 			reads := 0
 			validUntil := time.Now().Add(time.Minute)
 			broker := &Broker{
 				installationID: "install-a", clusterID: "cluster-a",
-				observe: func(_ context.Context, q ApprovalQuery) (*Approval, error) {
+				observe: func(_ context.Context, q ApprovalQuery) (*DeliveryApproval, error) {
 					reads++
 					if q != approval.Query {
 						t.Fatal("approval lookup did not select the exact Pod and launch plan")
 					}
-					current := approval
+					current := DeliveryApproval{Approval: approval, Bindings: []workloaddelivery.Binding{binding}}
 					if reads == 2 && test.change != nil {
-						test.change(&current)
+						test.change(&current.Approval)
+					}
+					if reads == 2 && test.changeBinding {
+						current.Bindings[0].Key = "other"
 					}
 					return &current, nil
 				},
@@ -100,8 +107,8 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 			}
 			used := false
 			err := broker.WithCredential(t.Context(), approval.Query, profile, federation,
-				func(_ context.Context, current Approval, _ Credential) error {
-					if current != approval || reads != 2 {
+				func(_ context.Context, current DeliveryApproval, _ Credential) error {
+					if current.Approval != approval || len(current.Bindings) != 1 || current.Bindings[0] != binding || reads != 2 {
 						t.Fatal("delivery did not receive rechecked approval")
 					}
 					used = true

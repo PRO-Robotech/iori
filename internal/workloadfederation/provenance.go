@@ -154,15 +154,6 @@ func installedApprovalReaders(readers ...any) bool {
 	return true
 }
 
-// ObserveApproval is the Broker's ObserveApproval method value.
-func (o *ApprovalObserver) ObserveApproval(ctx context.Context, query ApprovalQuery) (*Approval, error) {
-	delivery, err := o.ObserveDelivery(ctx, query)
-	if err != nil || delivery == nil {
-		return nil, err
-	}
-	return &delivery.Approval, nil
-}
-
 // ObserveDelivery accepts a locator and independently verifies the active
 // scoped plan, exact applied ACL, authentic Pod birth and native owner chain.
 func (o *ApprovalObserver) ObserveDelivery(ctx context.Context, query ApprovalQuery) (*DeliveryApproval, error) {
