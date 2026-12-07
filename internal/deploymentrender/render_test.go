@@ -150,6 +150,53 @@ func TestRenderDirectDelivery(t *testing.T) {
 	}
 }
 
+func TestRenderSealsAllFederatedAudiences(t *testing.T) {
+	cfg, target, plan := directRenderFixture(t)
+	stagedDigest := plan.LaunchPlanDigest
+	setFederatedLaunchDigest(t, cfg, plan)
+	if plan.LaunchPlanDigest == stagedDigest {
+		t.Fatal("staged launch digest was reused for protected federation")
+	}
+	renderer, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := renderer.Render(t.Context(), cfg.Key, target, plan); err != nil {
+		t.Fatalf("sealed federated plan was rejected: %v", err)
+	}
+	for _, field := range []struct {
+		name string
+		edit func(*effectreadback.WorkloadPlan)
+	}{
+		{"profile", func(p *effectreadback.WorkloadPlan) { p.DirectDelivery.SubjectTokenAudience = "urn:other:profile" }},
+		{"federation", func(p *effectreadback.WorkloadPlan) { p.DirectDelivery.FederationTokenAudience = "https://other.test" }},
+		{"vault", func(p *effectreadback.WorkloadPlan) { p.VaultAudience = "https://other.test" }},
+		{"downgrade", func(p *effectreadback.WorkloadPlan) { p.DirectDelivery.FederationTokenAudience = "" }},
+	} {
+		t.Run(field.name, func(t *testing.T) {
+			modified := *plan
+			direct := *plan.DirectDelivery
+			modified.DirectDelivery = &direct
+			field.edit(&modified)
+			if _, err := renderer.Render(t.Context(), cfg.Key, target, &modified); !errors.Is(err, workloadfence.ErrDenied) {
+				t.Fatalf("launch digest accepted changed audience: %v", err)
+			}
+		})
+	}
+}
+
+func setFederatedLaunchDigest(t *testing.T, cfg Config, plan *effectreadback.WorkloadPlan) {
+	t.Helper()
+	plan.DirectDelivery.FederationTokenAudience = "https://kaname.test/federation"
+	image := cfg.ImageSource.(testImageSource).image
+	var err error
+	plan.LaunchPlanDigest, err = FederatedLaunchPlanDigest(image, cfg.CarrierImage, plan.Render,
+		[]string{"/app", "literal $(MODE)", "$$", ""}, *plan.DirectDelivery, plan.VaultAudience)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRenderDirectDeliveryWithoutBindings(t *testing.T) {
 	cfg, target, plan := directRenderFixture(t)
 	cfg.VaultAgentImage, cfg.VaultAddress, cfg.VaultTLSSecret, cfg.VaultTLSCAFile = "", "", "", ""

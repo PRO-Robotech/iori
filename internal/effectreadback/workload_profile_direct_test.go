@@ -13,6 +13,9 @@ import (
 )
 
 const directProfileFields = `"directDelivery":{"materialDigest":"` + payloadTestApply + `","subjectTokenAudience":"urn:kaname:exchange"}`
+const federationAudienceFixture = "https://kaname.test/federation"
+const federatedProfileFields = `"directDelivery":{"materialDigest":"` + payloadTestApply +
+	`","subjectTokenAudience":"urn:kaname:exchange","federationTokenAudience":"` + federationAudienceFixture + `"}`
 const legacyProfileAuthFields = `"vaultAuthMount":"auth/kubernetes","vaultRole":"workload-role",`
 
 func TestWorkloadProfileOwnerProjectsDirectDelivery(t *testing.T) {
@@ -27,10 +30,13 @@ func TestWorkloadProfileOwnerProjectsDirectDelivery(t *testing.T) {
 	for _, test := range []struct {
 		name, want string
 		direct     bool
+		federation string
 	}{
 		{name: "legacy JSON", want: expected},
 		{name: "direct metadata only", direct: true,
 			want: strings.TrimSuffix(strings.Replace(expected, legacyProfileAuthFields, "", 1), "}") + "," + directProfileFields + "}"},
+		{name: "protected federation metadata", direct: true, federation: federationAudienceFixture,
+			want: strings.TrimSuffix(strings.Replace(expected, legacyProfileAuthFields, "", 1), "}") + "," + federatedProfileFields + "}"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			data := input
@@ -38,6 +44,7 @@ func TestWorkloadProfileOwnerProjectsDirectDelivery(t *testing.T) {
 				data.VaultAuthMount, data.VaultRole = "", ""
 				data.DirectDelivery = &DirectDeliveryPlan{
 					ConfigMap: "private-config-map", MaterialDigest: payloadTestApply, SubjectTokenAudience: "urn:kaname:exchange",
+					FederationTokenAudience: test.federation,
 				}
 			}
 			raw, err := json.Marshal(data)
@@ -69,6 +76,11 @@ func TestReadStatusEvidenceCorroboratesDirectWorkloadProfile(t *testing.T) {
 		want            string
 	}{
 		{name: "exact direct profile", want: statusevidence.Confirmed},
+		{name: "exact federated profile", edit: [2]string{directProfileFields, federatedProfileFields}, want: statusevidence.Confirmed},
+		{name: "shared profile and federation audience", edit: [2]string{directProfileFields,
+			strings.Replace(federatedProfileFields, federationAudienceFixture, "urn:kaname:exchange", 1)}},
+		{name: "shared Vault and federation audience", edit: [2]string{directProfileFields,
+			strings.Replace(federatedProfileFields, federationAudienceFixture, "urn:iori:role:workload", 1)}},
 		{name: "different launch plan", edit: [2]string{payloadTestPlan, payloadTestRuntime}, want: statusevidence.MissingOrMismatch},
 		{name: "different binding version", edit: [2]string{`"version":"2"`, `"version":"3"`}, want: statusevidence.MissingOrMismatch},
 		{name: "foreign scope revision", foreignRevision: true},

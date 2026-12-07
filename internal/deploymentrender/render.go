@@ -140,11 +140,15 @@ func (r *Renderer) render(ctx context.Context, key workloadfence.Key, target *io
 	if err != nil {
 		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, unavailable("the approved OCI image cannot resolve a valid launcher argv")
 	}
-	digest := LaunchPlanDigest
-	if plan.DirectDelivery != nil {
-		digest = DirectLaunchPlanDigest
+	var launchDigest string
+	switch direct := plan.DirectDelivery; {
+	case direct == nil:
+		launchDigest, err = LaunchPlanDigest(image, r.config.CarrierImage, entries, argv)
+	case direct.FederationTokenAudience == "":
+		launchDigest, err = DirectLaunchPlanDigest(image, r.config.CarrierImage, entries, argv)
+	default:
+		launchDigest, err = FederatedLaunchPlanDigest(image, r.config.CarrierImage, entries, argv, *direct, plan.VaultAudience)
 	}
-	launchDigest, err := digest(image, r.config.CarrierImage, entries, argv)
 	if err != nil || launchDigest != plan.LaunchPlanDigest {
 		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, denied("derived launch plan does not match the approved digest")
 	}
@@ -216,7 +220,9 @@ func (r *Renderer) validDeliveryProfile(plan *effectreadback.WorkloadPlan) bool 
 	return r.config.ReadOnlyRootFilesystem && r.config.RuntimeClassName != "" && plan.Bindings != nil && plan.Render != nil &&
 		plan.VaultAuthMount == "" && plan.VaultRole == "" && workloaddelivery.ValidConfigMapName(direct.ConfigMap) &&
 		workloaddelivery.ValidMaterialDigest(direct.MaterialDigest) && direct.SubjectTokenAudience != plan.VaultAudience &&
-		workloaddelivery.ValidSubjectTokenAudience(direct.SubjectTokenAudience) && workloaddelivery.ValidSubjectTokenAudience(plan.VaultAudience)
+		workloaddelivery.ValidSubjectTokenAudience(direct.SubjectTokenAudience) && workloaddelivery.ValidSubjectTokenAudience(plan.VaultAudience) &&
+		(direct.FederationTokenAudience == "" ||
+			workloaddelivery.ValidFederatedAudiences(direct.SubjectTokenAudience, direct.FederationTokenAudience, plan.VaultAudience))
 }
 
 func denied(reason string) error { return fmt.Errorf("%s: %w", reason, workloadfence.ErrDenied) }

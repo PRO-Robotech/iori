@@ -51,6 +51,7 @@ func (r *Renderer) RenderApprovedLaunch(ctx context.Context, key workloadfence.K
 			ProfileID: plan.ProfileID, ProfileDigest: plan.ProfileDigest, LaunchPlanDigest: plan.LaunchPlanDigest,
 			AssignmentGeneration: annotations[GenerationAnnotation], Revision: annotations[RevisionAnnotation],
 			ConfigMap: direct.ConfigMap, MaterialDigest: direct.MaterialDigest, SubjectTokenAudience: direct.SubjectTokenAudience,
+			FederationTokenAudience: direct.FederationTokenAudience, VaultAudience: plan.VaultAudience,
 			ApplicationImage: app.Image, ApplicationArgs: app.Args,
 			RuntimeClassName: r.config.RuntimeClassName, RunAsUser: r.config.RunAsUser, RunAsGroup: r.config.RunAsGroup,
 		}

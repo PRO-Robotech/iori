@@ -8,8 +8,6 @@ import (
 	"errors"
 	"slices"
 	"strconv"
-	"strings"
-	"unicode"
 
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -46,8 +44,9 @@ type workloadProfileData struct {
 }
 
 type directWorkloadProfileData struct {
-	MaterialDigest       string `json:"materialDigest"`
-	SubjectTokenAudience string `json:"subjectTokenAudience"`
+	MaterialDigest          string `json:"materialDigest"`
+	SubjectTokenAudience    string `json:"subjectTokenAudience"`
+	FederationTokenAudience string `json:"federationTokenAudience,omitempty"`
 }
 
 type workloadProfileEvidence struct {
@@ -198,8 +197,7 @@ func (p *workloadProfileData) validDelivery() bool {
 	}
 	return p.VaultAuthMount == "" && p.VaultRole == "" &&
 		workloaddelivery.ValidMaterialDigest(direct.MaterialDigest) &&
-		workloaddelivery.ValidSubjectTokenAudience(direct.SubjectTokenAudience) &&
-		direct.SubjectTokenAudience != p.VaultAudience && !strings.ContainsFunc(p.VaultAudience, unicode.IsSpace)
+		validDirectTokenAudiences(direct.SubjectTokenAudience, direct.FederationTokenAudience, p.VaultAudience)
 }
 
 func (p *workloadProfileEvidence) matches(instance statusevidence.Instance) bool {

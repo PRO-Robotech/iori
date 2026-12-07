@@ -58,6 +58,106 @@ func TestDirectAdmissionInjectsOnlyApprovedInputs(t *testing.T) {
 	}
 }
 
+func TestFederatedAdmissionBindsPrivateTokenProjections(t *testing.T) {
+	approval := testDirectApproval()
+	approval.FederationTokenAudience, approval.VaultAudience = "https://kaname.test/federation", "https://vault.test"
+	h := newDirectHandler(t, "", approval)
+	project := func(t *testing.T) pod {
+		t.Helper()
+		p := directPodFixture(approval)
+		p.Metadata.Annotations[workloaddelivery.FederationAudienceAnnotation] = approval.FederationTokenAudience
+		return injectDirectPod(t, h, p)
+	}
+
+	p := project(t)
+	req := namedDirectRequest(p)
+	if !call(t, h, "/validate", req).Allowed {
+		t.Fatal("protected final Pod was rejected")
+	}
+	if err := CheckFinalPodWithDirectApproval(req.Object, approval.Namespace, testCarrier, "", &approval); err != nil {
+		t.Fatalf("protected final Pod was rejected during read-back: %v", err)
+	}
+	compareDirectJSON(t, p.Spec.Volumes[1]["projected"], `{
+		"defaultMode":288,
+		"sources":[
+			{"configMap":{"name":"iori-direct.material","items":[
+				{"key":"delivery.json","path":"delivery.json"},
+				{"key":"delivery-owner-ca.pem","path":"delivery-owner-ca.pem"}]}},
+			{"downwardAPI":{"items":[
+				{"path":"pod.uid","fieldRef":{"apiVersion":"v1","fieldPath":"metadata.uid"}},
+				{"path":"pod.name","fieldRef":{"apiVersion":"v1","fieldPath":"metadata.name"}}
+			]}},
+			{"serviceAccountToken":{"path":"token","audience":"urn:kaname:workload:test","expirationSeconds":600}},
+			{"serviceAccountToken":{"path":"federation-token","audience":"https://kaname.test/federation","expirationSeconds":600}}
+		]
+	}`)
+	for _, tc := range []struct {
+		name string
+		edit func(*testing.T, *pod)
+	}{
+		{"missing federation annotation", func(_ *testing.T, p *pod) {
+			delete(p.Metadata.Annotations, workloaddelivery.FederationAudienceAnnotation)
+		}},
+		{"wrong federation annotation", func(_ *testing.T, p *pod) {
+			p.Metadata.Annotations[workloaddelivery.FederationAudienceAnnotation] = approval.SubjectTokenAudience
+		}},
+		{"missing federation token", func(t *testing.T, p *pod) {
+			editDirectSources(t, p, func(sources []json.RawMessage) []json.RawMessage { return sources[:3] })
+		}},
+		{"extra federation token", func(t *testing.T, p *pod) {
+			editDirectSources(t, p, func(sources []json.RawMessage) []json.RawMessage { return append(sources, sources[3]) })
+		}},
+		{"swapped token paths", func(t *testing.T, p *pod) {
+			editDirectSources(t, p, func(sources []json.RawMessage) []json.RawMessage {
+				sources[2] = bytes.Replace(sources[2], []byte(`"path":"token"`), []byte(`"path":"federation-token"`), 1)
+				sources[3] = bytes.Replace(sources[3], []byte(`"path":"federation-token"`), []byte(`"path":"token"`), 1)
+				return sources
+			})
+		}},
+		{"shared token audience", func(_ *testing.T, p *pod) {
+			replaceDirectProjection(approval.FederationTokenAudience, approval.SubjectTokenAudience)(p)
+		}},
+		{"wrong owner CA file", func(_ *testing.T, p *pod) {
+			replaceDirectProjection("delivery-owner-ca.pem", "kaname-ca.pem")(p)
+		}},
+		{"wrong pod name source", func(_ *testing.T, p *pod) {
+			replaceDirectProjection("metadata.name", "metadata.namespace")(p)
+		}},
+		{"application reads federation token", func(_ *testing.T, p *pod) {
+			p.Spec.Containers[0].Mounts[1] = p.Spec.InitContainers[1].Mounts[0]
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := project(t)
+			old := namedDirectRequest(p)
+			tc.edit(t, &p)
+			edited := namedDirectRequest(p)
+			assertDeniedDirect(t, h, "/validate", edited)
+			assertDeniedDirect(t, h, "/validate", directUpdate(edited, old))
+			if err := CheckFinalPodWithDirectApproval(edited.Object, approval.Namespace, testCarrier, "", &approval); err == nil {
+				t.Fatal("read-back accepted changed federation")
+			}
+		})
+	}
+}
+
+func editDirectSources(t *testing.T, p *pod, edit func([]json.RawMessage) []json.RawMessage) {
+	t.Helper()
+	var input struct {
+		DefaultMode int               `json:"defaultMode"`
+		Sources     []json.RawMessage `json:"sources"`
+	}
+	if err := json.Unmarshal(p.Spec.Volumes[1]["projected"], &input); err != nil || len(input.Sources) != 4 {
+		t.Fatalf("invalid projected test input: %v", err)
+	}
+	input.Sources = edit(input.Sources)
+	raw, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Spec.Volumes[1]["projected"] = raw
+}
+
 func TestDirectAdmissionWithNoValueArguments(t *testing.T) {
 	approval := testDirectApproval()
 	approval.ApplicationArgs = []string{"--", "/app/catalog", ""}
@@ -146,6 +246,7 @@ func TestDirectAdmissionRejectsChangesToInstalledProfile(t *testing.T) {
 		{"missing mode", func(p *pod) { delete(p.Metadata.Annotations, workloaddelivery.ModeAnnotation) }},
 		{"unknown mode", func(p *pod) { p.Metadata.Annotations[workloaddelivery.ModeAnnotation] = "other" }},
 		{"missing audience", func(p *pod) { delete(p.Metadata.Annotations, workloaddelivery.SubjectAudienceAnnotation) }},
+		{"unexpected federation annotation", func(p *pod) { p.Metadata.Annotations[workloaddelivery.FederationAudienceAnnotation] = "" }},
 		{"material digest", func(p *pod) {
 			p.Metadata.Annotations[workloaddelivery.MaterialDigestAnnotation] = approval.LaunchPlanDigest
 		}},
@@ -310,6 +411,13 @@ func TestInvalidDirectInstallations(t *testing.T) {
 		func(a *DirectApproval) { a.MaterialDigest = "" },
 		func(a *DirectApproval) { a.ConfigMap = "invalid/name" },
 		func(a *DirectApproval) { a.SubjectTokenAudience = " token audience" },
+		func(a *DirectApproval) { a.FederationTokenAudience = "https://kaname.test/federation" },
+		func(a *DirectApproval) {
+			a.FederationTokenAudience, a.VaultAudience = a.SubjectTokenAudience, "https://vault.test"
+		},
+		func(a *DirectApproval) {
+			a.FederationTokenAudience, a.VaultAudience = "https://kaname.test", "https://kaname.test"
+		},
 		func(a *DirectApproval) { a.AssignmentGeneration = "01" },
 		func(a *DirectApproval) { a.ApplicationImage = "registry.example.com/iori/app:latest" },
 		func(a *DirectApproval) { a.ApplicationArgs = []string{"--"} },

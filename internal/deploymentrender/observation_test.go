@@ -85,7 +85,16 @@ func TestApprovedLaunchMatchesOnlyRenderedConfiguration(t *testing.T) {
 }
 
 func TestApprovedLaunchVerifiesAdmittedDirectDelivery(t *testing.T) {
+	t.Run("staged", func(t *testing.T) { verifyAdmittedDirectDelivery(t, false) })
+	t.Run("federated", func(t *testing.T) { verifyAdmittedDirectDelivery(t, true) })
+}
+
+func verifyAdmittedDirectDelivery(t *testing.T, federated bool) {
+	t.Helper()
 	cfg, target, plan := directRenderFixture(t)
+	if federated {
+		setFederatedLaunchDigest(t, cfg, plan)
+	}
 	cfg.VaultAddress, cfg.VaultAgentImage, cfg.VaultTLSSecret, cfg.VaultTLSCAFile = "", "", "", ""
 	renderer, err := New(cfg)
 	if err != nil {
@@ -106,6 +115,11 @@ func TestApprovedLaunchVerifiesAdmittedDirectDelivery(t *testing.T) {
 	pod["apiVersion"], pod["kind"] = "v1", "Pod"
 	metadata := pod["metadata"].(map[string]any)
 	metadata["namespace"], metadata["name"], metadata["uid"] = cfg.Object.Namespace, "test-web-pod", "91d5417b-6303-440c-a2af-000000000001"
+	annotations := metadata["annotations"].(map[string]any)
+	audience, annotated := annotations[workloaddelivery.FederationAudienceAnnotation]
+	if annotated != federated || (federated && audience != plan.DirectDelivery.FederationTokenAudience) {
+		t.Fatal("rendered the wrong protected federation annotation")
+	}
 	encodePod := func(t *testing.T, pod map[string]any) []byte {
 		t.Helper()
 		raw, err := json.Marshal(pod)
@@ -127,6 +141,9 @@ func TestApprovedLaunchVerifiesAdmittedDirectDelivery(t *testing.T) {
 		mutate func(map[string]any, map[string]any)
 	}{
 		{"removed delivery mode", func(annotations, _ map[string]any) { delete(annotations, workloaddelivery.ModeAnnotation) }},
+		{"changed federation audience", func(annotations, _ map[string]any) {
+			annotations[workloaddelivery.FederationAudienceAnnotation] = "https://other.test"
+		}},
 		{"changed material", func(annotations, _ map[string]any) {
 			annotations[workloaddelivery.MaterialDigestAnnotation] = testDigest("a")
 		}},

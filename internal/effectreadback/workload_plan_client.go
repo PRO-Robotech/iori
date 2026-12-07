@@ -71,11 +71,13 @@ type WorkloadPlan struct {
 	DirectDelivery              *DirectDeliveryPlan
 }
 
-// DirectDeliveryPlan pins the material and token audience used by the direct launcher.
+// DirectDeliveryPlan pins the material and token audiences used by the direct launcher.
+// A federation audience selects the protected plan with two bound Pod tokens.
 type DirectDeliveryPlan struct {
-	ConfigMap            string `json:"configMap"`
-	MaterialDigest       string `json:"materialDigest"`
-	SubjectTokenAudience string `json:"subjectTokenAudience"`
+	ConfigMap               string `json:"configMap"`
+	MaterialDigest          string `json:"materialDigest"`
+	SubjectTokenAudience    string `json:"subjectTokenAudience"`
+	FederationTokenAudience string `json:"federationTokenAudience,omitempty"`
 }
 
 type WorkloadRenderBinding struct {
@@ -283,9 +285,16 @@ func validWorkloadPlanDelivery(data workloadPlanData) bool {
 	}
 	return data.VaultAuthMount == "" && data.VaultRole == "" && pinnedWorkloadRender(data.Render) &&
 		workloaddelivery.ValidConfigMapName(direct.ConfigMap) &&
-		workloaddelivery.ValidMaterialDigest(direct.MaterialDigest) && direct.SubjectTokenAudience != data.VaultAudience &&
-		workloaddelivery.ValidSubjectTokenAudience(direct.SubjectTokenAudience) &&
-		!strings.ContainsFunc(data.VaultAudience, unicode.IsSpace)
+		workloaddelivery.ValidMaterialDigest(direct.MaterialDigest) &&
+		validDirectTokenAudiences(direct.SubjectTokenAudience, direct.FederationTokenAudience, data.VaultAudience)
+}
+
+func validDirectTokenAudiences(subject, federation, vault string) bool {
+	if federation != "" {
+		return workloaddelivery.ValidFederatedAudiences(subject, federation, vault)
+	}
+	return workloaddelivery.ValidSubjectTokenAudience(subject) && subject != vault &&
+		!strings.ContainsFunc(vault, unicode.IsSpace)
 }
 
 func matchingWorkloadRender(bindings []statusevidence.Binding, render []WorkloadRenderBinding, direct bool) bool {

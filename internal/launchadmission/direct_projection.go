@@ -21,35 +21,42 @@ type directVolume struct {
 }
 
 func directInputVolume(a DirectApproval) directVolume {
-	files := []string{
-		workloaddelivery.ConfigFileName,
-		workloaddelivery.KanameCAFileName,
-		workloaddelivery.VaultCAFileName,
-		workloaddelivery.SigningKeyFileName,
+	federated := a.FederationTokenAudience != ""
+	files := []string{workloaddelivery.ConfigFileName}
+	if federated {
+		files = append(files, workloaddelivery.OwnerCAFileName)
+	} else {
+		files = append(files, workloaddelivery.KanameCAFileName, workloaddelivery.VaultCAFileName, workloaddelivery.SigningKeyFileName)
 	}
 	items := make([]any, 0, len(files))
 	for _, file := range files {
 		items = append(items, map[string]any{"key": file, "path": file})
 	}
+	podFields := []any{podFieldProjection(workloaddelivery.PodUIDFileName, "metadata.uid")}
+	if federated {
+		podFields = append(podFields, podFieldProjection(workloaddelivery.PodNameFileName, "metadata.name"))
+	}
+	sources := []any{
+		map[string]any{"configMap": map[string]any{"name": a.ConfigMap, "items": items}},
+		map[string]any{"downwardAPI": map[string]any{"items": podFields}},
+		serviceAccountTokenProjection(workloaddelivery.TokenFileName, a.SubjectTokenAudience),
+	}
+	if federated {
+		sources = append(sources, serviceAccountTokenProjection(workloaddelivery.FederationTokenFileName, a.FederationTokenAudience))
+	}
 	return directVolume{name: workloaddelivery.InputVolume, source: "projected", fields: map[string]any{
 		"defaultMode": json.Number(strconv.Itoa(directInputFileMode)),
-		"sources": []any{
-			map[string]any{"configMap": map[string]any{
-				"name": a.ConfigMap, "items": items,
-			}},
-			map[string]any{"downwardAPI": map[string]any{
-				"items": []any{map[string]any{
-					"path": workloaddelivery.PodUIDFileName,
-					"fieldRef": map[string]any{
-						"apiVersion": "v1", "fieldPath": "metadata.uid",
-					},
-				}},
-			}},
-			map[string]any{"serviceAccountToken": map[string]any{
-				"path": workloaddelivery.TokenFileName, "audience": a.SubjectTokenAudience,
-				"expirationSeconds": json.Number("600"),
-			}},
-		},
+		"sources":     sources,
+	}}
+}
+
+func podFieldProjection(path, field string) map[string]any {
+	return map[string]any{"path": path, "fieldRef": map[string]any{"apiVersion": "v1", "fieldPath": field}}
+}
+
+func serviceAccountTokenProjection(path, audience string) map[string]any {
+	return map[string]any{"serviceAccountToken": map[string]any{
+		"path": path, "audience": audience, "expirationSeconds": json.Number("600"),
 	}}
 }
 

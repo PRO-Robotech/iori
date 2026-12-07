@@ -29,26 +29,29 @@ var directAnnotations = [...]string{
 	workloaddelivery.ConfigMapAnnotation,
 	workloaddelivery.MaterialDigestAnnotation,
 	workloaddelivery.SubjectAudienceAnnotation,
+	workloaddelivery.FederationAudienceAnnotation,
 }
 
 // DirectApproval is installed from an independently approved workload plan.
 // ApplicationArgs are the exact Kubernetes Pod arguments for the approved app.
 type DirectApproval struct {
-	Namespace            string   `json:"namespace"`
-	ServiceAccount       string   `json:"serviceAccount"`
-	ProfileID            string   `json:"profileId"`
-	ProfileDigest        string   `json:"profileDigest"`
-	LaunchPlanDigest     string   `json:"launchPlanDigest"`
-	AssignmentGeneration string   `json:"assignmentGeneration"`
-	Revision             string   `json:"revision"`
-	ConfigMap            string   `json:"configMap"`
-	MaterialDigest       string   `json:"materialDigest"`
-	SubjectTokenAudience string   `json:"subjectTokenAudience"`
-	ApplicationImage     string   `json:"applicationImage"`
-	ApplicationArgs      []string `json:"applicationArgs"`
-	RuntimeClassName     string   `json:"runtimeClassName"`
-	RunAsUser            int64    `json:"runAsUser"`
-	RunAsGroup           int64    `json:"runAsGroup"`
+	Namespace               string   `json:"namespace"`
+	ServiceAccount          string   `json:"serviceAccount"`
+	ProfileID               string   `json:"profileId"`
+	ProfileDigest           string   `json:"profileDigest"`
+	LaunchPlanDigest        string   `json:"launchPlanDigest"`
+	AssignmentGeneration    string   `json:"assignmentGeneration"`
+	Revision                string   `json:"revision"`
+	ConfigMap               string   `json:"configMap"`
+	MaterialDigest          string   `json:"materialDigest"`
+	SubjectTokenAudience    string   `json:"subjectTokenAudience"`
+	FederationTokenAudience string   `json:"federationTokenAudience,omitempty"`
+	VaultAudience           string   `json:"vaultAudience,omitempty"`
+	ApplicationImage        string   `json:"applicationImage"`
+	ApplicationArgs         []string `json:"applicationArgs"`
+	RuntimeClassName        string   `json:"runtimeClassName"`
+	RunAsUser               int64    `json:"runAsUser"`
+	RunAsGroup              int64    `json:"runAsGroup"`
 }
 
 type directWorkloadKey struct {
@@ -78,10 +81,19 @@ func (a DirectApproval) valid() bool {
 		workloaddelivery.ValidMaterialDigest(a.LaunchPlanDigest) && positiveDecimal(a.AssignmentGeneration) &&
 		positiveDecimal(a.Revision) && workloaddelivery.ValidConfigMapName(a.ConfigMap) &&
 		workloaddelivery.ValidMaterialDigest(a.MaterialDigest) &&
-		workloaddelivery.ValidSubjectTokenAudience(a.SubjectTokenAudience) &&
+		a.validAudiences() &&
 		pinnedImage(a.ApplicationImage) && validDirectArgs(a.ApplicationArgs) &&
 		workloaddelivery.ValidConfigMapName(a.RuntimeClassName) &&
 		a.RunAsUser > 0 && a.RunAsUser <= math.MaxInt32 && a.RunAsGroup > 0 && a.RunAsGroup <= math.MaxInt32
+}
+
+func (a DirectApproval) validAudiences() bool {
+	if a.FederationTokenAudience != "" {
+		return workloaddelivery.ValidFederatedAudiences(a.SubjectTokenAudience, a.FederationTokenAudience, a.VaultAudience)
+	}
+	return workloaddelivery.ValidSubjectTokenAudience(a.SubjectTokenAudience) &&
+		(a.VaultAudience == "" || (workloaddelivery.ValidSubjectTokenAudience(a.VaultAudience) &&
+			a.VaultAudience != a.SubjectTokenAudience))
 }
 
 func positiveDecimal(s string) bool {
@@ -174,11 +186,13 @@ func (h *handler) checkPod(p pod, mutate bool) ([]patchOperation, error) {
 
 func (p pod) checkDirect(carrierImage string, approval DirectApproval, mutate bool) ([]patchOperation, error) {
 	a := p.Metadata.Annotations
+	federationAudience, federationAnnotated := a[workloaddelivery.FederationAudienceAnnotation]
 	if p.profileKey() != approval.profileKey() || p.planKey() != approval.planKey() ||
 		a[workloaddelivery.ModeAnnotation] != workloaddelivery.ModeKanameJWT ||
 		a[workloaddelivery.ConfigMapAnnotation] != approval.ConfigMap ||
 		a[workloaddelivery.MaterialDigestAnnotation] != approval.MaterialDigest ||
-		a[workloaddelivery.SubjectAudienceAnnotation] != approval.SubjectTokenAudience {
+		a[workloaddelivery.SubjectAudienceAnnotation] != approval.SubjectTokenAudience ||
+		federationAudience != approval.FederationTokenAudience || federationAnnotated != (approval.FederationTokenAudience != "") {
 		return nil, errors.New("Pod does not match the installed direct workload approval")
 	}
 	for key := range a {

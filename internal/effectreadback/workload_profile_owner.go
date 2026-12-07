@@ -115,6 +115,7 @@ func profileOwnerValue(plan *WorkloadPlan, query WorkloadProfileQuery, now time.
 	if direct := plan.DirectDelivery; direct != nil {
 		profile.DirectDelivery = &directWorkloadProfileData{
 			MaterialDigest: direct.MaterialDigest, SubjectTokenAudience: direct.SubjectTokenAudience,
+			FederationTokenAudience: direct.FederationTokenAudience,
 		}
 	}
 	data, err := json.Marshal(profile)

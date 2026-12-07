@@ -27,17 +27,40 @@ import (
 // The declaration coordinates and the Vault access profile are bound by the
 // approved WorkloadPlan record.
 func LaunchPlanDigest(image registry.LaunchImage, carrierImage string, render []effectreadback.WorkloadRenderBinding, argv []string) (string, error) {
-	return launchPlanDigest(image, carrierImage, render, argv, "")
+	return launchPlanDigest(image, carrierImage, render, argv, "", nil)
 }
 
 // DirectLaunchPlanDigest binds the direct Kaname JWT delivery mode to the v1
 // launch. The approved workload plan binds the material digest separately,
 // since the delivery configuration itself contains this launch digest.
 func DirectLaunchPlanDigest(image registry.LaunchImage, carrierImage string, render []effectreadback.WorkloadRenderBinding, argv []string) (string, error) {
-	return launchPlanDigest(image, carrierImage, render, argv, workloaddelivery.ModeKanameJWT)
+	return launchPlanDigest(image, carrierImage, render, argv, workloaddelivery.ModeKanameJWT, nil)
 }
 
-func launchPlanDigest(image registry.LaunchImage, carrierImage string, render []effectreadback.WorkloadRenderBinding, argv []string, mode string) (string, error) {
+// FederatedLaunchPlanDigest binds the native federation input and both other
+// audiences to the launch. The material digest is verified separately since
+// the private delivery configuration itself contains this launch digest.
+func FederatedLaunchPlanDigest(image registry.LaunchImage, carrierImage string, render []effectreadback.WorkloadRenderBinding,
+	argv []string, direct effectreadback.DirectDeliveryPlan, vaultAudience string,
+) (string, error) {
+	if !workloaddelivery.ValidFederatedAudiences(direct.SubjectTokenAudience, direct.FederationTokenAudience, vaultAudience) {
+		return "", registry.ErrInvalidLaunch
+	}
+	audiences := &launchAudiences{
+		SubjectTokenAudience: direct.SubjectTokenAudience, FederationTokenAudience: direct.FederationTokenAudience, VaultAudience: vaultAudience,
+	}
+	return launchPlanDigest(image, carrierImage, render, argv, workloaddelivery.ModeKanameJWT, audiences)
+}
+
+type launchAudiences struct {
+	SubjectTokenAudience    string `json:"subjectTokenAudience"`
+	FederationTokenAudience string `json:"federationTokenAudience"`
+	VaultAudience           string `json:"vaultAudience"`
+}
+
+func launchPlanDigest(image registry.LaunchImage, carrierImage string, render []effectreadback.WorkloadRenderBinding,
+	argv []string, mode string, audiences *launchAudiences,
+) (string, error) {
 	if !validImageReference(image.Reference) ||
 		image.Platform != platform || !sha256Value.MatchString(image.ManifestDigest) ||
 		!sha256Value.MatchString(image.ConfigDigest) || len(argv) == 0 || argv[0] == "" {
@@ -59,16 +82,17 @@ func launchPlanDigest(image registry.LaunchImage, carrierImage string, render []
 	entries := append([]effectreadback.WorkloadRenderBinding{}, render...)
 	slices.SortFunc(entries, compareRenderSlot)
 	raw, err := json.Marshal(struct {
-		Version        int                                    `json:"version"`
-		ImageReference string                                 `json:"imageReference"`
-		Platform       string                                 `json:"platform"`
-		ManifestDigest string                                 `json:"manifestDigest"`
-		ConfigDigest   string                                 `json:"configDigest"`
-		CarrierImage   string                                 `json:"carrierImage"`
-		Argv           []string                               `json:"argv"`
-		Render         []effectreadback.WorkloadRenderBinding `json:"render"`
-		DeliveryMode   string                                 `json:"deliveryMode,omitempty"`
-	}{1, image.Reference, image.Platform, image.ManifestDigest, image.ConfigDigest, carrierImage, argv, entries, mode})
+		Version           int                                    `json:"version"`
+		ImageReference    string                                 `json:"imageReference"`
+		Platform          string                                 `json:"platform"`
+		ManifestDigest    string                                 `json:"manifestDigest"`
+		ConfigDigest      string                                 `json:"configDigest"`
+		CarrierImage      string                                 `json:"carrierImage"`
+		Argv              []string                               `json:"argv"`
+		Render            []effectreadback.WorkloadRenderBinding `json:"render"`
+		DeliveryMode      string                                 `json:"deliveryMode,omitempty"`
+		DeliveryAudiences *launchAudiences                       `json:"deliveryAudiences,omitempty"`
+	}{1, image.Reference, image.Platform, image.ManifestDigest, image.ConfigDigest, carrierImage, argv, entries, mode, audiences})
 	if err != nil {
 		return "", err
 	}

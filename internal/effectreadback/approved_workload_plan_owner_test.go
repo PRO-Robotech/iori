@@ -138,6 +138,15 @@ func TestApprovedDirectDeliveryPlanRejectsMalformedOrMixedData(t *testing.T) {
 		{name: "missing Vault audience", edit: func(data *workloadPlanData) { data.VaultAudience = "" }},
 		{name: "shared audience", edit: func(data *workloadPlanData) { data.DirectDelivery.SubjectTokenAudience = data.VaultAudience }},
 		{name: "missing subject audience", edit: func(data *workloadPlanData) { data.DirectDelivery.SubjectTokenAudience = "" }},
+		{name: "federation audience reuses profile audience", edit: func(data *workloadPlanData) {
+			data.DirectDelivery.FederationTokenAudience = data.DirectDelivery.SubjectTokenAudience
+		}},
+		{name: "federation audience reuses Vault audience", edit: func(data *workloadPlanData) {
+			data.DirectDelivery.FederationTokenAudience = data.VaultAudience
+		}},
+		{name: "invalid federation audience", edit: func(data *workloadPlanData) {
+			data.DirectDelivery.FederationTokenAudience = "urn:first urn:second"
+		}},
 		{name: "multiple audience tokens", edit: func(data *workloadPlanData) { data.DirectDelivery.SubjectTokenAudience = "urn:first urn:second" }},
 		{name: "subject audience array", replace: [2]string{`"urn:kaname:exchange"`, `["urn:kaname:exchange"]`}},
 		{name: "uppercase ConfigMap name", edit: func(data *workloadPlanData) { data.DirectDelivery.ConfigMap = "Delivery" }},

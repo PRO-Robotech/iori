@@ -140,6 +140,9 @@ func (r *Renderer) annotations(plan *effectreadback.WorkloadPlan) map[string]str
 		annotations[workloaddelivery.ConfigMapAnnotation] = direct.ConfigMap
 		annotations[workloaddelivery.MaterialDigestAnnotation] = direct.MaterialDigest
 		annotations[workloaddelivery.SubjectAudienceAnnotation] = direct.SubjectTokenAudience
+		if direct.FederationTokenAudience != "" {
+			annotations[workloaddelivery.FederationAudienceAnnotation] = direct.FederationTokenAudience
+		}
 		return annotations
 	}
 	authPath := "auth/" + strings.TrimPrefix(plan.VaultAuthMount, "auth/")
