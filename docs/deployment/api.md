@@ -19,7 +19,7 @@
 
 Доставьте `kaname-api.pb` в формате protobuf `FileDescriptorSet` с зависимостями из точной ревизии сборки владельца Kaname. Сверьте исходный SHA и SHA-256 дескриптора по доверенной записи выпуска Kaname. Укажите их в `runtime.kanameAuthorities` как `sourceRevision` (40 символов) и `descriptorSha256` (64 символа). `descriptorFile` указывает на `/var/run/iori/api/kaname-api.pb`. Для регистрации нужен унарный `kaname.cloud.iam.v1.InternalIAMService.CheckRegistration`.
 
-Для production задайте `platform.vault.authMode: "protected-oauth"`. В `runtime.kanameAuthorities` оставьте только дескриптор и peer регистрации. Клиент и аудитория настраиваются в Kaname как обычные параметры OAuth. Настройки Vault и выпуска доказательств принадлежат внешнему контуру интеграции. [Граница Kaname](../product/production/kaname-adapter.md#d5-выдача-jwt-для-vault)
+Для production задайте `platform.vault.authMode: "protected-oauth"`. В `runtime.kanameAuthorities` оставьте только дескриптор и peer регистрации. Клиент и аудитория настраиваются в Kaname как обычные параметры OAuth. Настройки Vault и выпуска доказательств принадлежат внешнему контуру интеграции. [Граница Kaname](../product/production/kaname-adapter.md#d5-штатная-выдача-oauth-и-проверки-iam)
 
 `registration` получает `address`, точный `peerUri` и mTLS-материалы `caFile`, `certificateFile`, `keyFile`. Отсутствующий пин, несовместимость дескриптора или неверный хеш останавливают слушатели. [Проверка дескриптора](../product/production/kaname-adapter.md#дескриптор-для-установленного-api)
 
