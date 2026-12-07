@@ -130,7 +130,11 @@ func readDispatchReceipt(ctx context.Context, response *http.Response, request v
 	case http.StatusUnauthorized:
 		return vaultkv.ProtectedResponse{}, access.ErrUnauthenticated
 	case http.StatusForbidden:
-		return vaultkv.ProtectedResponse{}, vaultkv.ErrPermissionDenied
+		denied := response.Header.Values(DeniedAttemptHeader)
+		if len(denied) == 1 && denied[0] == request.AttemptID {
+			return vaultkv.ProtectedResponse{}, vaultkv.ErrPermissionDenied
+		}
+		return vaultkv.ProtectedResponse{}, vaultkv.ErrUnavailable
 	case http.StatusOK:
 	default:
 		return vaultkv.ProtectedResponse{}, vaultkv.ErrUnavailable

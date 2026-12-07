@@ -329,7 +329,12 @@ func TestProtectedHandlerFailsClosedBeforeVault(t *testing.T) {
 			tc.alter(request, fixture)
 			recorder := httptest.NewRecorder()
 			handler.ServeHTTP(recorder, request)
+			wantDenied := ""
+			if fixture.denyIAM {
+				wantDenied = handlerAttempt
+			}
 			if recorder.Code != tc.status || fixture.dispatched.Load() != 0 ||
+				recorder.Header().Get(DeniedAttemptHeader) != wantDenied ||
 				recorder.Body.String() != http.StatusText(tc.status)+"\n" || recorder.Header().Get("Cache-Control") != "no-store" {
 				t.Fatalf("invalid operation got status %d and %d Vault requests", recorder.Code, fixture.dispatched.Load())
 			}

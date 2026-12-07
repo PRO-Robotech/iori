@@ -39,10 +39,11 @@ func TestDispatchAcceptsOnlyExactGuardReceipts(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name   string
-		status int
-		reply  string
-		want   error
+		name          string
+		status        int
+		reply         string
+		want          error
+		deniedAttempt string
 	}{
 		{name: "authoritative absence", status: http.StatusOK, reply: string(receipt)},
 		{name: "unframed absence", status: http.StatusNotFound, reply: string(absent), want: vaultkv.ErrUnavailable},
@@ -51,7 +52,11 @@ func TestDispatchAcceptsOnlyExactGuardReceipts(t *testing.T) {
 		{name: "duplicate member", status: http.StatusOK, reply: `{"version":1,` + string(receipt[1:]), want: vaultkv.ErrUnavailable},
 		{name: "foreign member", status: http.StatusOK, reply: `{"other":1,` + string(receipt[1:]), want: vaultkv.ErrUnavailable},
 		{name: "credential failure", status: http.StatusUnauthorized, reply: "denied", want: access.ErrUnauthenticated},
-		{name: "guard denial", status: http.StatusForbidden, reply: "denied", want: vaultkv.ErrPermissionDenied},
+		{name: "unbound guard denial", status: http.StatusForbidden, reply: "denied", want: vaultkv.ErrUnavailable},
+		{name: "guard denial for another attempt", status: http.StatusForbidden, reply: "denied",
+			deniedAttempt: "12345678-1234-4234-8234-123456789abd", want: vaultkv.ErrUnavailable},
+		{name: "bound IAM denial", status: http.StatusForbidden, reply: "denied",
+			deniedAttempt: dispatchTestAttempt, want: vaultkv.ErrPermissionDenied},
 		{name: "replayed attempt", status: http.StatusConflict, reply: "denied", want: vaultkv.ErrUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -66,6 +71,9 @@ func TestDispatchAcceptsOnlyExactGuardReceipts(t *testing.T) {
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
+				if tc.deniedAttempt != "" {
+					w.Header().Set(DeniedAttemptHeader, tc.deniedAttempt)
+				}
 				w.WriteHeader(tc.status)
 				_, _ = w.Write([]byte(tc.reply))
 			})

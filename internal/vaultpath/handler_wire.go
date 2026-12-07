@@ -25,10 +25,12 @@ const (
 	TokenHeader     = "Authorization"
 	ProofHeader     = "X-Iori-Vault-Proof"
 	NamespaceHeader = "X-Vault-Namespace"
-	WireVersion     = 1
-	MaxTokenBytes   = 16 << 10
-	MaxProofBytes   = vaultgrant.MaxProtectedProofBytes
-	MaxBodyBytes    = 4 << 20
+	// DeniedAttemptHeader carries the exact verified attempt for an IAM denial.
+	DeniedAttemptHeader = "X-Iori-Vault-Denied-Attempt"
+	WireVersion         = 1
+	MaxTokenBytes       = 16 << 10
+	MaxProofBytes       = vaultgrant.MaxProtectedProofBytes
+	MaxBodyBytes        = 4 << 20
 
 	maxVaultResponseBytes = MaxBodyBytes + (64 << 10)
 	maxVaultErrorBytes    = 8 << 10

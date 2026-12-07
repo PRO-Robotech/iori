@@ -145,9 +145,11 @@ Kaname сравнивает вычисленные `role`, `policy`, `role_diges
 
 | Объект | Поля |
 |---|---|
-| Запрос | `version=2`, `installationId`, `attemptId`, `caller`, `metadataHash`, `startedAtMs`, `deadlineMs`, `profileDigest`, `scope`. `metadataHash` вычисляется от `iori-vault-direct-metadata+jwt`. |
+| Запрос | `version=2`, `installationId`, `attemptId`, `caller`, `metadataHash`, `startedAtMs`, `deadlineMs`, `profileDigest`, `scope`. |
 | `scope` | Общие координаты запроса роли. `subjectId` и `clientId` обязательны для каждой операции. `intentId` передаётся для `write` и `recover`. `aclPath` — точный путь ACL с KV mount, `aclDigest` — его digest с capability, `scopeDigest` — digest прямой области. |
 | Ответ HTTP 200 | `version=2`, `attemptId`, `metadataHash` и `roleJws` с подписанным `iori-vault-projection+jwt`. |
+
+Стендовый `kaname-jwt` отправляет SHA-256 от `iori-vault-direct-metadata+jwt` как `metadataHash`. В профиле `protected-oauth` Iori вычисляет SHA-256 от JCS объекта с полями `attempt_id` операции, `scope_digest` прямой области и `token_digest` исходного Vault JWT. Защищённый маршрут вычисляет этот хеш от предъявленного `iori-vault-operation+jwt`. Оба вызывающих в `protected-oauth` передают свежий UUID read-back в поле `attemptId`. Владелец связывает с подписью этот UUID, полученный дайджест и точную область. [Граница подписи Iori](../../../internal/vaultgrant/protected_executor.go) · [Проверка маршрута](../../../internal/vaultpath/handler.go)
 
 `scopeDigest` — SHA‑256 от JCS объекта с полями `auth_mode` со значением `kaname-jwt`, `vault_profile_digest`, `vault_audience`, `acl_digest`, `subject_id`, `client_id`, `installation_id`, `account_id`, `project_id`, `application_id`, `environment_id`, `vault_purpose`, `vault_op`. В ответном свидетельстве `role_digest` равен `scopeDigest`, поля `role` и `policy` содержат `iori-direct-r1-` и `iori-direct-p1-` с его hex-частью. Это имена области свидетельства. Прямой вызов KV использует JWT Kaname. Обязательная привязка к попытке и намерению сохраняется через подписанные метаданные. [Вывод прямой области](../../../internal/vaultgrant/scope.go)
 

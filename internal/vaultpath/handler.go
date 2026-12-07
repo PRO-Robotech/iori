@@ -27,6 +27,7 @@ import (
 var (
 	errRouteConfig = errors.New("invalid protected Vault route configuration")
 	errReplay      = errors.New("protected Vault operation already consumed")
+	errIAMDenied   = errors.New("Kaname denied the exact Vault operation")
 )
 
 // Authority verifies a direct-audience Kaname credential and its exact IAM rights.
@@ -172,11 +173,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer finish()
 	reply, err := h.execute(ctx, r.TLS, actor, digest, rawProof, proof, route, body)
 	defer clear(reply.Body)
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || !time.Now().Before(proof.ExpiresAt) {
 		respondError(w, http.StatusServiceUnavailable)
 		return
 	}
 	if err != nil {
+		if errors.Is(err, errIAMDenied) {
+			w.Header().Set(DeniedAttemptHeader, proof.Scope.AttemptID)
+		}
 		respondError(w, failureStatus(err))
 		return
 	}
@@ -186,7 +190,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	encoded, err := json.Marshal(reply)
 	defer clear(encoded)
-	if err != nil || len(encoded) > MaxResponseBytes || ctx.Err() != nil {
+	if err != nil || len(encoded) > MaxResponseBytes || ctx.Err() != nil || !time.Now().Before(proof.ExpiresAt) {
 		respondError(w, http.StatusServiceUnavailable)
 		return
 	}
@@ -204,7 +208,7 @@ func (h *Handler) execute(ctx context.Context, peer *tls.ConnectionState, actor 
 				return err
 			}
 			if !allowed {
-				return vaultkv.ErrPermissionDenied
+				return errIAMDenied
 			}
 		}
 		proofDigest := sha256.Sum256([]byte(rawProof))
@@ -221,7 +225,7 @@ func (h *Handler) execute(ctx context.Context, peer *tls.ConnectionState, actor 
 		}
 		return nil
 	}, func(ctx context.Context, original []byte) error {
-		if ctx.Err() != nil || !h.validCaller(peer) {
+		if ctx.Err() != nil || !time.Now().Before(proof.ExpiresAt) || !h.validCaller(peer) {
 			return vaultkv.ErrUnavailable
 		}
 		if sha256.Sum256(original) != digest {
@@ -246,7 +250,7 @@ func failureStatus(err error) int {
 	switch {
 	case errors.Is(err, access.ErrUnauthenticated):
 		return http.StatusUnauthorized
-	case errors.Is(err, vaultkv.ErrPermissionDenied):
+	case errors.Is(err, errIAMDenied):
 		return http.StatusForbidden
 	case errors.Is(err, errReplay):
 		return http.StatusConflict

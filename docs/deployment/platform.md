@@ -379,7 +379,7 @@ Iori сверяет пару из PostgreSQL с локальным профил�
 python3 scripts/render-release-components.py vault-route \
   --release "$IORI_BUNDLE/release.json" --namespace "$IORI_NAMESPACE" \
   --image-repository "$IORI_VAULT_ROUTE_IMAGE_REPOSITORY" \
-  --secret "$IORI_VAULT_ROUTE_SECRET" --peer "$IORI_NAMESPACE:app=iori-api" \
+  --secret "$IORI_VAULT_ROUTE_SECRET" --peer "$IORI_NAMESPACE:app.kubernetes.io/name=iori-api" \
   > "$IORI_VAULT_ROUTE_MANIFEST"
 kubectl apply -f "$IORI_VAULT_ROUTE_MANIFEST"
 kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-vault-route
