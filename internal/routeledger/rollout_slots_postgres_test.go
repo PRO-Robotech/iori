@@ -449,6 +449,67 @@ func TestRouteRolloutSlotsPostgres(t *testing.T) {
 	})
 }
 
+func TestRouteRolloutProgressFlushesWALPrefixPostgres(t *testing.T) {
+	admin, config := routeLedgerTestConfig(t)
+	f := newRolloutSlotsFixture(t, admin, config, routeLedgerTestScope("rollout-wal-prefix"))
+	f.enable(t)
+	version := f.seed(t)
+	routeLedgerAdmitForTest(t, f.traffic, f.scope, f.fence, "before-rollback", f.backends[0])
+
+	f.fence.Revision++
+	f.assignment.current = f.fence
+	activateRouteLedgerForTest(t, f.traffic, f.scope, f.fence)
+	f.apply(t, 1, "restore-b", f.epochs[1])
+
+	probe := &routeWALPrefixProbe{admin: admin}
+	config.ConnConfig.Tracer = probe
+	f.replica.ledger = openRouteLedgerForTest(t, config, probe)
+	upstream := f.replica.config.Authority
+	authorizations := 0
+	denyController := false
+	f.replica.config.Authority = testRolloutFenceAuthority(func(ctx context.Context, scope Scope, fence Fence, preparing bool) ([]store.FenceTarget, error) {
+		authorizations++
+		if probe.confirmed == "" {
+			t.Error("rollout authorized before confirming the snapshot boundary")
+		}
+		if denyController {
+			return nil, ErrStale
+		}
+		return upstream.AuthorizeRouteFence(ctx, scope, fence, preparing)
+	})
+
+	probe.arm()
+	progress, err := f.replica.ReadRolloutProgress(t.Context(), f.fence)
+	if errors.Is(err, ErrUnavailable) && progress.Slots == nil && authorizations == 0 {
+		t.Log("unconfirmed rollout progress was withheld before controller authorization")
+	}
+	probe.check(t, "read rollout", err)
+	if err != nil || authorizations != 1 || progress.Fence != f.fence || !progress.Open ||
+		progress.EdgeVersion != version || progress.PoolCommandID != "initial-a" || len(progress.Slots) != 2 ||
+		!progress.Slots[0].Accepting || progress.Slots[0].InFlight != 1 ||
+		progress.Slots[1].Accepting || progress.Slots[1].InFlight != 0 || progress.Slots[1].Result != SlotApplied ||
+		progress.Slots[1].Edit == nil || progress.Slots[1].Edit.Fence != f.fence {
+		t.Fatalf("rollout read lost the exact retained pool or confirmed standby edit: %+v, %v", progress, err)
+	}
+
+	probe.arm()
+	probe.denyConfirm.Store(true)
+	progress, err = f.replica.ReadRolloutProgress(t.Context(), f.fence)
+	probe.check(t, "rollout confirmation denied", err)
+	if !errors.Is(err, ErrUnavailable) || progress.Slots != nil || authorizations != 1 {
+		t.Fatalf("local flush exposed rollout progress without independent WAL confirmation: %+v, %v", progress, err)
+	}
+
+	probe.arm()
+	probe.denyConfirm.Store(false)
+	denyController = true
+	progress, err = f.replica.ReadRolloutProgress(t.Context(), f.fence)
+	probe.check(t, "rollout controller denied", err)
+	if !errors.Is(err, ErrStale) || progress.Slots != nil || authorizations != 2 {
+		t.Fatalf("confirmed WAL exposed rollout progress without current controller authorization: %+v, %v", progress, err)
+	}
+}
+
 func TestRouteRolloutSlotAdoptionPostgres(t *testing.T) {
 	admin, config := routeLedgerTestConfig(t)
 	f := newRolloutSlotsFixture(t, admin, config, routeLedgerTestScope("rollout-adoption"))

@@ -267,7 +267,7 @@ func (o *FenceOwner) ReadRolloutProgress(ctx context.Context, fence Fence) (Roll
 	if len(o.config.RolloutSlots) == 0 {
 		return RolloutProgress{}, ErrStale
 	}
-	progress, err := transactRoute(ctx, o.ledger, o.config.Scope, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx, key routeKey) (RolloutProgress, error) {
+	progress, err := transactRouteWithWAL(ctx, o.ledger, o.config.Scope, pgx.RepeatableRead, pgx.ReadOnly, store.WithWALLocalFlush, func(tx pgx.Tx, key routeKey) (RolloutProgress, error) {
 		state, err := scanRouteState(tx.QueryRow(ctx, routeStateQuery, key.id, key.scope))
 		if errors.Is(err, pgx.ErrNoRows) || (err == nil && state.Fence != fence) {
 			return RolloutProgress{}, ErrStale
