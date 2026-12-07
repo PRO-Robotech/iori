@@ -148,12 +148,17 @@ func walAuthorityFailure(phase string, err error) error {
 }
 
 func (s *Store) protected(ctx context.Context, address Address, isolation pgx.TxIsoLevel, access pgx.TxAccessMode, apply func(pgx.Tx) (bool, error)) error {
+	return s.scopedWithWAL(ctx, address, isolation, access, apply, walConfirmation{flushLocal: true})
+}
+
+func (s *Store) scopedWithWAL(ctx context.Context, address Address, isolation pgx.TxIsoLevel, access pgx.TxAccessMode,
+	apply func(pgx.Tx) (bool, error), confirmation walConfirmation) error {
 	return withWALApproval(ctx, s.requestPool(ctx), s.authority, isolation, access, func(tx pgx.Tx, _ WALApproval) (bool, error) {
 		if err := scopeTransaction(ctx, tx, address); err != nil {
 			return false, err
 		}
 		return apply(tx)
-	}, walConfirmation{flushLocal: true})
+	}, confirmation)
 }
 
 func scopeTransaction(ctx context.Context, tx pgx.Tx, address Address) error {
@@ -192,6 +197,9 @@ func WithWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAutho
 
 type walConfirmation struct {
 	flushLocal bool
+	// A successful read must confirm its captured WAL boundary when the
+	// transaction was opened after approving a separate preliminary sample.
+	openBeforeAcquire bool
 	// checkSnapshot runs after the session has sampled its WAL boundary
 	// and returned to the pool.
 	checkSnapshot func() error
@@ -199,6 +207,23 @@ type walConfirmation struct {
 
 func withWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAuthority, isolation pgx.TxIsoLevel, access pgx.TxAccessMode,
 	apply func(pgx.Tx, WALApproval) (bool, error), confirmation walConfirmation) error {
+	var approval WALApproval
+	if confirmation.openBeforeAcquire {
+		if access != pgx.ReadOnly {
+			return fmt.Errorf("%w: preliminary primary approval requires a read-only transaction", ErrWALSampleIneligible)
+		}
+		// pgxpool.QueryRow releases the preliminary session on Scan. Waiting
+		// for the external WAL owner must not occupy a serving SQL connection.
+		preliminary, err := sampleSession(ctx, pool, false)
+		if err != nil {
+			return err
+		}
+		approval, err = openWAL(ctx, authority, preliminary.Primary)
+		if err != nil {
+			return err
+		}
+	}
+
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire PostgreSQL session: %w", err)
@@ -218,9 +243,15 @@ func withWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAutho
 	if err != nil {
 		return err
 	}
-	approval, err := openWAL(ctx, authority, initial.Primary)
-	if err != nil {
-		return err
+	if confirmation.openBeforeAcquire {
+		if initial.Primary != approval.Primary {
+			return fmt.Errorf("%w: primary changed after preliminary approval", ErrWALSampleIneligible)
+		}
+	} else {
+		approval, err = openWAL(ctx, authority, initial.Primary)
+		if err != nil {
+			return err
+		}
 	}
 
 	if access == pgx.ReadWrite {
@@ -239,7 +270,7 @@ func withWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAutho
 		return fmt.Errorf("%w: finish PostgreSQL transaction: %w", ErrWALUnavailable, err)
 	}
 
-	if !confirm && access == pgx.ReadOnly {
+	if !confirm && access == pgx.ReadOnly && !confirmation.openBeforeAcquire {
 		return nil
 	}
 

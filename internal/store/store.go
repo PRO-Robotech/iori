@@ -172,10 +172,11 @@ func (s *Store) GetEnvironment(ctx context.Context, environmentID string) (Envir
 }
 
 // ReadEnvironment reads metadata and the revision pointer in a single database snapshot.
+// The external primary approval is obtained before acquiring the serving transaction.
 func (s *Store) ReadEnvironment(ctx context.Context, address Address) (Environment, *Snapshot, error) {
 	var env Environment
 	var snapshot *Snapshot
-	err := s.protected(ctx, address, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+	err := s.scopedWithWAL(ctx, address, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
 		const query = `SELECT e.account_id, e.project_id, e.application_id, e.environment_id,
 			e.name, e.created_at, e.confirmed AND a.confirmed, e.required_platforms,
 			e.creator_id, e.creator_kind, e.creator_client_id,
@@ -192,7 +193,7 @@ func (s *Store) ReadEnvironment(ctx context.Context, address Address) (Environme
 		}
 		snapshot, err = readCurrent(ctx, tx, address)
 		return true, err
-	})
+	}, walConfirmation{flushLocal: true, openBeforeAcquire: true})
 	if err != nil {
 		return Environment{}, nil, err
 	}
