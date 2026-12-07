@@ -431,7 +431,7 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-delivery-ow
 
 `iori-vault-role-owner` принимает `/v1/read-back-role` по mTLS. Он вычисляет роль и ACL из координат запроса и сверяет существующую пару в Vault. Настройте исходящий HTTPS origin именно на авторитетный активный Vault и закрепите CA, namespace и JWT mount. Для отдельного кластера Vault Community укажите пустой `namespace`. Материалы установки должны связать `profileDigest` с подтверждённым кластером, mount accessor, issuer/JWKS, KV mount и изоляцией Identity. Эти статические свойства проверяются при установке. [Контракт владельца](../product/production/kaname-adapter.md#интерфейс-владельца-роли-vault)
 
-Выдайте отдельное Vault-удостоверение с `read` на `auth/<jwt-mount>/role/iori-r1-*` и `sys/policies/acl/iori-p1-*` в согласованной области установки. Уберите default policy. Профиль полномочий удостоверения ограничивается двумя путями метаданных. Поместите токен и отдельный 32-байтовый seed Ed25519 в защищённые файлы. Для `projects` перечислите точные пары Account и Project Kaname. Укажите URI сертификата клиента в `callerUri`, URI для обмена Kaname в `exchangeCaller` и отдельные аудитории в `exchangeAudience` и `vault.audience`. Публичный ключ владельца закрепите в настройке Iori `platform.vault.roleKey` и у владельца обмена Kaname. [ACL API Vault](https://developer.hashicorp.com/vault/api-docs/system/policies#read-acl-policy)
+Выдайте отдельное Vault-удостоверение с `read` на `auth/<jwt-mount>/role/iori-r1-*` и `sys/policies/acl/iori-p1-*` в согласованной области установки. Уберите default policy. Профиль полномочий удостоверения ограничивается двумя путями метаданных. Поместите токен и отдельный 32-байтовый seed Ed25519 в защищённые файлы. Для `projects` перечислите точные пары Account и Project Kaname. Укажите URI сертификата клиента в `callerUri`, URI клиента отдельного стендового издателя в `exchangeCaller` и отдельные аудитории в `exchangeAudience` и `vault.audience`. Публичный ключ владельца закрепите в настройке Iori `platform.vault.roleKey` и у стендового издателя. [ACL API Vault](https://developer.hashicorp.com/vault/api-docs/system/policies#read-acl-policy)
 
 ```json
 {
@@ -442,10 +442,10 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-delivery-ow
     "keyFile": "/var/run/iori/vault-role-owner/server.key",
     "clientCAFile": "/var/run/iori/vault-role-owner/iori-client-ca.pem"
   },
-  "installationId": "iori-production",
+  "installationId": "iori-vault-lab",
   "callerUri": "spiffe://platform.example.org/iori/vault-role-reader",
   "exchangeCaller": "spiffe://platform.example.org/iori/vault-exchange-client",
-  "exchangeAudience": "kaname:iori-vault-exchange",
+  "exchangeAudience": "urn:iori:vault-lab:exchange",
   "projects": [{"accountId": "acc-example", "projectId": "prj-example"}],
   "signingKey": {
     "issuer": "iori-vault-role-owner",
@@ -754,7 +754,7 @@ GOWORK=off go build -buildvcs=false -mod=readonly -trimpath -o iori-portal ./cmd
 
 Для чтения значений и проверки ссылок добавьте `vaultProjectionAuthority.publishedEnrollments`. Каждый элемент указывает область в `scope` и точный SPIFFE URI провижионера в `callerUri` из списка `reconcilerUris`. В `publishedEnrollments` соответствующего субъекта каталога укажите саму область. Приватный `POST /v1/read-vault-published-projection-candidates` читает до 128 версий за страницу в одной эпохе Environment. Провижионер заново проверяет точные права и применяет политику после получения всех страниц. При смене эпохи проход прекращается, а следующая сверка начинает чтение с первой страницы. [Снимок PostgreSQL](../../internal/store/vault_projection_published.go) · [Протокол опубликованного инвентаря](../../internal/vaultgrant/projection_published_http.go)
 
-После регистрации новой записи в Kaname очередная сверка подхватывает её без изменения каталога. Для `Secret.ReadValue` проверяются опубликованные версии, для `Config.Get` со значениями — текущая, для ссылок в `ValidateSpec` и `ReplaceSpec` — точные доступные версии обоих видов. Если проверка проекции ещё не готова, повторите чтение или проверку после очередной сверки. Для повторной отправки `ReplaceSpec` сохраните исходный ключ идемпотентности. [Операции Vault](../product/production/api-contract.md) · [Проверка кандидатов](../../internal/vaultprojection/catalog.go)
+В уже настроенных областях очередная сверка подхватывает новые опубликованные версии после подтверждения их регистрации в Kaname. Изменение каталога для новых версий не требуется. Для `Secret.ReadValue` проверяются опубликованные версии, для `Config.Get` со значениями — текущая, для ссылок в `ValidateSpec` и `ReplaceSpec` — точные доступные версии обоих видов. Новые субъекты и области текущая поставка добавляет через конфигурацию. Если проекция ещё готовится, повторите запрос после очередной сверки. Для повторной отправки `ReplaceSpec` сохраните исходный ключ идемпотентности. [Операции Vault](../product/production/api-contract.md) · [Проверка кандидатов](../../internal/vaultprojection/catalog.go)
 
 Используйте образ `iori-vault-projection-owner` из того же проверенного пакета. Команды внутри контейнера используют отдельные конфигурации и монтирования секретов.
 
