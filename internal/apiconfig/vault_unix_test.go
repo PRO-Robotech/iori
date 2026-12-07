@@ -94,6 +94,18 @@ func TestLoadVaultRuntimeSelectsDirectKanameJWT(t *testing.T) {
 	}
 }
 
+func TestProtectedOAuthRejectsExchangeInKanameAuthorities(t *testing.T) {
+	for _, cfg := range []KanameAuthorities{
+		{VaultIssuerMethod: laboratoryVaultIssuer},
+		{VaultExchange: KanameScopedPeer{Address: "lab-issuer.example:443"}},
+	} {
+		registration, err := cfg.openRegistration(nil)
+		if registration != nil || err == nil || err.Error() != "protected Vault OAuth requires registration-only Kaname authorities" {
+			t.Fatalf("protected registration accepted an external exchange configuration: %v", err)
+		}
+	}
+}
+
 func TestLoadVaultRuntimeSelectsProtectedOAuthWithoutExchange(t *testing.T) {
 	cfg, dir, _ := vaultConfigFixture(t)
 	profile := &cfg.Platform.Vault

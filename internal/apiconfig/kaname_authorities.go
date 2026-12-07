@@ -28,8 +28,8 @@ var (
 	kanameDescriptorHash = regexp.MustCompile(`^[a-f0-9]{64}$`)
 )
 
-// KanameAuthorities pins the owner's compiled RPC descriptors and the two
-// narrowly scoped native gRPC clients needed by registration and Vault.
+// KanameAuthorities pins the IAM registration descriptor and its read-only
+// peer. The exchange settings are retained for the external lab issuer.
 type KanameAuthorities struct {
 	SourceRevision    string           `json:"sourceRevision"`
 	DescriptorFile    string           `json:"descriptorFile"`
