@@ -1361,6 +1361,98 @@ class ReleaseComponentsTest(unittest.TestCase):
             }],
         }])
 
+    def test_v21_renders_separate_vault_projection_proof_and_reconcile_workloads(self):
+        proof_options = ("vault-projection-proof", "--secret", "proof-material-v2")
+        closed = self.render(*proof_options)
+        self.assertEqual(closed.returncode, 0, closed.stderr)
+        self.assertEqual(json.loads(closed.stdout)["items"][0]["spec"]["ingress"], [])
+        proof = self.render(*proof_options, "--peer", "control:app.kubernetes.io/name=iori-api")
+        reconcile = self.render("vault-projection-reconcile", "--secret", "writer-material-v4", "--attempt", "pass-07")
+        self.assertEqual(proof.returncode, 0, proof.stderr)
+        self.assertEqual(reconcile.returncode, 0, reconcile.stderr)
+        proof_policy, deployment, service = json.loads(proof.stdout)["items"]
+        writer_policy, job = json.loads(reconcile.stdout)["items"]
+        self.assertEqual([item["kind"] for item in (proof_policy, deployment, service, writer_policy, job)],
+                         ["NetworkPolicy", "Deployment", "Service", "NetworkPolicy", "Job"])
+        digest = self.metadata["components"][VAULT_PROJECTION_OWNER]["digest"]
+        for mode, policy, workload, name, secret in (
+            ("proof", proof_policy, deployment, "iori-vault-projection-proof", "proof-material-v2"),
+            ("reconcile", writer_policy, job, "iori-vault-projection-reconcile-pass-07", "writer-material-v4"),
+        ):
+            with self.subTest(mode=mode):
+                mount = f"/run/iori/vault-projection-{mode}"
+                labels = {
+                    "app.kubernetes.io/name": VAULT_PROJECTION_OWNER,
+                    "app.kubernetes.io/component": f"vault-projection-{mode}",
+                    "app.kubernetes.io/instance": name,
+                }
+                self.assertEqual(workload["metadata"]["name"], name)
+                self.assertEqual(workload["metadata"]["namespace"], "platform")
+                self.assertEqual(policy["spec"]["policyTypes"], ["Ingress"])
+                self.assertEqual(policy["spec"]["podSelector"], {"matchLabels": labels})
+                template = workload["spec"]["template"]
+                self.assertEqual(template["metadata"]["labels"], {**labels, "app.kubernetes.io/version": REVISION})
+                pod = template["spec"]
+                self.assertFalse(pod["automountServiceAccountToken"])
+                self.assertFalse(pod["enableServiceLinks"])
+                self.assertTrue(pod["securityContext"]["runAsNonRoot"])
+                self.assertEqual(pod["securityContext"]["runAsUser"], 65532)
+                self.assertEqual(pod["volumes"], [{"name": "material", "secret": {
+                    "secretName": secret, "defaultMode": 0o440,
+                }}])
+                container, = pod["containers"]
+                self.assertEqual(container["image"], f"registry.example/iori-vault-projection-{mode}@{digest}")
+                self.assertEqual(container["args"], ["--mode", mode, "--config", f"{mount}/config.json"])
+                self.assertEqual(container["volumeMounts"], [{"name": "material", "mountPath": mount, "readOnly": True}])
+                self.assertEqual(container["securityContext"], {
+                    "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]},
+                })
+        self.assertEqual(service["spec"]["type"], "ClusterIP")
+        self.assertEqual(service["spec"]["selector"], proof_policy["spec"]["podSelector"]["matchLabels"])
+        self.assertEqual(service["spec"]["ports"], [{"name": "https", "port": 443, "targetPort": "https", "protocol": "TCP"}])
+        proof_container, = deployment["spec"]["template"]["spec"]["containers"]
+        self.assertEqual(proof_container["ports"], [{"name": "https", "containerPort": 8443, "protocol": "TCP"}])
+        self.assertEqual(proof_policy["spec"]["ingress"], [{
+            "ports": [{"port": 8443, "protocol": "TCP"}],
+            "from": [{
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "control"}},
+                "podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-api"}},
+            }],
+        }])
+        self.assertEqual(writer_policy["spec"]["ingress"], [])
+        for field, value in (("parallelism", 1), ("completions", 1), ("backoffLimit", 0), ("podReplacementPolicy", "Failed")):
+            self.assertEqual(job["spec"][field], value)
+        writer_pod = job["spec"]["template"]["spec"]
+        self.assertEqual(writer_pod["restartPolicy"], "Never")
+        writer_container, = writer_pod["containers"]
+        for field in ("ports", "readinessProbe", "livenessProbe"):
+            self.assertNotIn(field, writer_container)
+
+    def test_vault_projection_render_requires_v21_and_dedicated_inputs(self):
+        proof = ("vault-projection-proof",)
+        writer = ("vault-projection-reconcile", "--attempt", "pass-07")
+        secret = ("--secret", "projection-material-v1")
+        for options in (proof, writer):
+            with self.subTest(options=options):
+                result = self.render(*options)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--secret", result.stderr)
+        for options in ((*proof, "--service-type", "LoadBalancer"), (*writer, "--peer", "control:role=api"),
+                        ("vault-projection-reconcile",), ("vault-projection-reconcile", "--attempt", "bad.attempt")):
+            with self.subTest(options=options):
+                self.assertEqual(self.render(*options, *secret).returncode, 2)
+        self.metadata["components"][VAULT_PROJECTION_OWNER]["digest"] = "sha256:invalid"
+        self.update_bundle()
+        for options in (proof, writer):
+            result = self.render(*options, *secret)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(f"invalid image digest for {VAULT_PROJECTION_OWNER}", result.stderr)
+        self.downgrade_to_v20()
+        for options in (proof, writer):
+            result = self.render(*options, *secret)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(f"{VAULT_PROJECTION_OWNER} is absent from component release metadata version 20", result.stderr)
+
     def test_v19_renders_both_separate_workload_services_with_readonly_audit(self):
         self.downgrade_to_v19()
         for operation, component, flag, mount in (

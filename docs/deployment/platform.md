@@ -756,21 +756,35 @@ GOWORK=off go build -buildvcs=false -mod=readonly -trimpath -o iori-portal ./cmd
 
 В уже настроенных областях очередная сверка подхватывает новые опубликованные версии после подтверждения их регистрации в Kaname. Изменение каталога для новых версий не требуется. Для `Secret.ReadValue` проверяются опубликованные версии, для `Config.Get` со значениями — текущая, для ссылок в `ValidateSpec` и `ReplaceSpec` — точные доступные версии обоих видов. Новые субъекты и области текущая поставка добавляет через конфигурацию. Если проекция ещё готовится, повторите запрос после очередной сверки. Для повторной отправки `ReplaceSpec` сохраните исходный ключ идемпотентности. [Операции Vault](../product/production/api-contract.md) · [Проверка кандидатов](../../internal/vaultprojection/catalog.go)
 
-Используйте образ `iori-vault-projection-owner` из того же проверенного пакета. Команды внутри контейнера используют отдельные конфигурации и монтирования секретов.
+Разверните читателя и писателя из одного проверенного пакета v21. Создайте для них два разных версионированных Secret с `immutable: true` в namespace платформы. Используйте плоские имена ключей и указывайте в `config.json` абсолютные пути к файлам в `/run/iori/vault-projection-proof` и `/run/iori/vault-projection-reconcile` соответственно. Для читателя задайте `proof.listen.address` со значением `:8443`. Service слушает `443`. Политика входа разрешает трафик от Pod из списка `--peer`, а читатель проверяет их mTLS-идентичности. Укажите `--peer` для каждого клиента читателя. Vault и PostgreSQL предоставляют разные полномочия для двух процессов.
 
 ```bash
-/iori-vault-projection-owner --mode proof \
-  --config /run/iori/vault-projection-proof/config.json
+python3 scripts/render-release-components.py vault-projection-proof \
+  --release "$IORI_BUNDLE/release.json" --namespace "$PLATFORM_NS" \
+  --image-repository "$REGISTRY/iori-vault-projection-owner" \
+  --secret "$VAULT_PROJECTION_PROOF_SECRET" \
+  --peer "$PLATFORM_NS:app.kubernetes.io/name=iori-api" \
+  --peer "$PLATFORM_NS:app.kubernetes.io/instance=iori-vault-route" \
+  | kubectl apply -f -
 
-/iori-vault-projection-owner --mode reconcile \
-  --config /run/iori/vault-projection-reconcile/config.json
+python3 scripts/render-release-components.py vault-projection-reconcile \
+  --release "$IORI_BUNDLE/release.json" --namespace "$PLATFORM_NS" \
+  --image-repository "$REGISTRY/iori-vault-projection-owner" \
+  --secret "$VAULT_PROJECTION_RECONCILE_SECRET" --attempt "$ATTEMPT" \
+  | kubectl create -f -
 ```
 
-Первую команду запускают как сервис. Вторую запускает внешний провижионер при обновлении каталога и для периодической сверки. Запуски для одного профиля используют один актуальный каталог. Во время обновления журнал помечает проекцию ожидающей. Подтверждённая ревизия появляется после чтения фактической политики и повторной проверки исходных прав. При неизвестном исходе изменения Vault затронутая ревизия остаётся ожидающей. Для восстановления сначала остановите писателя, установите исход запроса на авторитетном Vault и сверяйте состояние до нового изменения. [Протокол применения](../../internal/vaultprojection/journal.go)
+Для доступа читателя и писателя к слушателю кандидатов Iori задайте `--projection-authority-peer` с селекторами `app.kubernetes.io/component=vault-projection-proof` и `app.kubernetes.io/component=vault-projection-reconcile` в namespace установки. Настройте точные mTLS-идентичности обоих процессов в конфигурации слушателя.
+
+Внешний провижионер создаёт одноразовый Job при обновлении каталога и для очередной периодической сверки. Он выделяет каждой попытке новый `ATTEMPT` и запускает следующую только после завершения предыдущей для того же профиля. При потере ответа Kubernetes на создание найдите `iori-vault-projection-reconcile-$ATTEMPT` и продолжите наблюдение той же попытки. После подтверждённого завершения Pod и сохранения результата провижионер удаляет Job и его одноимённую NetworkPolicy. Запуски для одного профиля используют один актуальный каталог.
+
+Во время обновления журнал помечает проекцию ожидающей. Подтверждённая ревизия появляется после чтения фактической политики и повторной проверки исходных прав. При неизвестном исходе изменения Vault ожидающая ревизия блокирует доступ и новую запись проекции. Владелец установки сначала останавливает писателя, устанавливает исход запроса на авторитетном Vault и разрешает существующую запись журнала. После этого он запускает новую сверку. [Протокол применения](../../internal/vaultprojection/journal.go)
 
 Пока ACL для нового намерения ещё не применена, повторите исходную мутацию с тем же `Idempotency-Key` и тем же телом после очередной сверки. CLI сохраняет ключ и проверяет исходное тело в `resume`. [Повтор CLI](../../cmd/iori/vault_write.go)
 
 #### Проекция привязок workload
+
+Для манифеста читателя доказательств D6 передайте `--peer` с селекторами экземпляров `iori-workload-delivery-owner` и `iori-vault-workload-route`.
 
 Добавьте точные `workloadEnrollments` в приватную конфигурацию Iori. В каждом элементе `identity` закрепляет Account, Project, Application, Environment, кластер, компонент, UID Namespace и ServiceAccount, ID и дайджест профиля, типизированного субъекта и ID OAuth-клиента. В `callerUris` запишите отдельные удостоверения провижионера и проверяющего D6 из списка разрешённых клиентов слушателя. Их `runtimeBindingAuthority` обращается к `/v1/check-workload-vault-bindings` только по mTLS. Метод читает метаданные опубликованной версии после WAL и сверяет регистрацию, ключ и штатное `v_usesecret` либо `v_useconfig` для данного ServiceAccount. [Настройки Iori](../../internal/apiconfig/vault_projection_authority.go) · [Проверка привязок](../../internal/vaultgrant/projection_workload_binding.go)
 

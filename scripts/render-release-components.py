@@ -90,6 +90,8 @@ REGISTRY_OWNER_MOUNT = "/var/run/iori/registry-owner"
 WAL_OWNER_MOUNT = "/var/run/iori/wal-owner"
 VAULT_ROLE_OWNER_MOUNT = "/var/run/iori/vault-role-owner"
 VAULT_ROUTE_MOUNT = "/var/run/iori/vault-route"
+VAULT_PROJECTION_PROOF_MOUNT = "/run/iori/vault-projection-proof"
+VAULT_PROJECTION_RECONCILE_MOUNT = "/run/iori/vault-projection-reconcile"
 VAULT_WORKLOAD_ROUTE_MOUNT = "/var/run/iori/vault-workload-route"
 WORKLOAD_DELIVERY_MOUNT = "/var/run/iori/workload-delivery-owner"
 POD_AUDIT_MOUNT = "/var/run/iori/pod-audit"
@@ -248,8 +250,10 @@ def pod_spec(args, component, digest, mount, command_args, secret_keys=()):
 
 
 def https_service(args, revision, digest, *, ports=(("https", 8443, 443),), replicas=1, rolling_update=False,
-                  config_option="--config"):
+                  config_option="--config", role=None):
     labels = {"app.kubernetes.io/name": args.component, "app.kubernetes.io/instance": args.name}
+    if role is not None:
+        labels["app.kubernetes.io/component"] = role
     metadata = {"name": args.name, "namespace": args.namespace, "labels": labels}
     # The configuration can refer to additional files within the Secret.
     pod = pod_spec(
@@ -295,6 +299,19 @@ def workload_service(args, revision, digest):
     return https_service(args, revision, digest, ports=(("reader", 8443, 8443), ("publisher", 9443, 9443)))
 
 
+def private_ingress_policy(metadata, labels, peers=()):
+    return {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": metadata,
+        "spec": {
+            "podSelector": {"matchLabels": labels},
+            "policyTypes": ["Ingress"],
+            "ingress": [{"ports": [{"port": 8443, "protocol": "TCP"}], "from": peers}] if peers else [],
+        },
+    }
+
+
 def vault_route_service(args, revision, digest, *, config_option="--config"):
     resources = https_service(args, revision, digest, config_option=config_option)
     deployment = resources["items"][0]
@@ -305,19 +322,50 @@ def vault_route_service(args, revision, digest, *, config_option="--config"):
             "defaultMode": 0o440, "sources": [{"secret": {"name": args.secret}}],
         }}],
     })
-    resources["items"].insert(0, {
-        "apiVersion": "networking.k8s.io/v1",
-        "kind": "NetworkPolicy",
-        "metadata": deployment["metadata"],
-        "spec": {
-            "podSelector": deployment["spec"]["selector"],
-            "policyTypes": ["Ingress"],
-            "ingress": [
-                {"ports": [{"port": 8443, "protocol": "TCP"}], "from": args.peer},
-            ] if args.peer else [],
-        },
-    })
+    policy = private_ingress_policy(deployment["metadata"], deployment["spec"]["selector"]["matchLabels"], args.peer)
+    resources["items"].insert(0, policy)
     return resources
+
+
+def vault_projection_proof(args, revision, digest):
+    resources = https_service(args, revision, digest, role=args.operation)
+    deployment = resources["items"][0]
+    pod = deployment["spec"]["template"]["spec"]
+    pod["enableServiceLinks"] = False
+    pod["containers"][0]["args"][:0] = ["--mode", "proof"]
+    policy = private_ingress_policy(deployment["metadata"], deployment["spec"]["selector"]["matchLabels"], args.peer)
+    resources["items"].insert(0, policy)
+    return resources
+
+
+def vault_projection_reconcile(args, revision, digest):
+    name = f"{args.name}-{args.attempt}"
+    labels = {
+        "app.kubernetes.io/name": args.component,
+        "app.kubernetes.io/instance": name,
+        "app.kubernetes.io/component": args.operation,
+    }
+    metadata = {"name": name, "namespace": args.namespace, "labels": labels}
+    pod = pod_spec(
+        args, args.component, digest, args.mount, ["--mode", "reconcile", "--config", f"{args.mount}/{args.config_file}"],
+    )
+    pod.update({"enableServiceLinks": False, "restartPolicy": "Never"})
+    job = {
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": metadata,
+        "spec": {
+            "parallelism": 1,
+            "completions": 1,
+            "backoffLimit": 0,
+            "podReplacementPolicy": "Failed",
+            "template": {
+                "metadata": {"labels": {**labels, "app.kubernetes.io/version": revision}},
+                "spec": pod,
+            },
+        },
+    }
+    return {"apiVersion": "v1", "kind": "List", "items": [private_ingress_policy(metadata, labels), job]}
 
 
 def protected_workload_service(args, revision, digest):
@@ -598,6 +646,34 @@ def main():
     vault_route_parser.add_argument("--secret", type=secret_name, required=True,
                                     help="operator-created versioned Secret containing config.json and referenced files")
     vault_route_parser.set_defaults(service_type="ClusterIP", mount=VAULT_ROUTE_MOUNT, config_file="config.json")
+    projection_proof_parser = subparsers.add_parser(
+        "vault-projection-proof", help="render the private Vault projection proof Deployment, Service and ingress policy",
+    )
+    projection_proof_parser.add_argument("--name", type=service_name, default="iori-vault-projection-proof")
+    projection_proof_parser.add_argument(
+        "--peer", type=network_peer, action="append", default=[], metavar="NAMESPACE:LABEL=VALUE",
+        help="allow selected pods to reach the mTLS listener configured on :8443",
+    )
+    projection_proof_parser.set_defaults(service_type="ClusterIP")
+    projection_reconcile_parser = subparsers.add_parser(
+        "vault-projection-reconcile", help="render a one-shot Vault projection reconciliation Job and deny ingress policy",
+    )
+    projection_reconcile_parser.add_argument(
+        "--name", type=lambda value: service_name(value, 50), default="iori-vault-projection-reconcile",
+        help="Job name prefix up to 50 characters",
+    )
+    projection_reconcile_parser.add_argument(
+        "--attempt", type=attempt_name, required=True, help="unique Job name suffix for this reconciliation attempt",
+    )
+    for projection_parser, mount, mode in (
+        (projection_proof_parser, VAULT_PROJECTION_PROOF_MOUNT, "proof"),
+        (projection_reconcile_parser, VAULT_PROJECTION_RECONCILE_MOUNT, "reconcile"),
+    ):
+        projection_parser.add_argument(
+            "--secret", type=secret_name, required=True,
+            help=f"dedicated immutable, versioned Secret with {mode} config.json and referenced files",
+        )
+        projection_parser.set_defaults(mount=mount, config_file="config.json", minimum_release_version=21)
     delivery_parser = subparsers.add_parser(
         "workload-delivery-owner", help="render the private bound-Pod delivery owner with read-only audit access",
     )
@@ -679,6 +755,8 @@ def main():
         (wal_parser, "iori-wal-owner", wal_owner),
         (vault_parser, "iori-vault-role-owner", https_service),
         (vault_route_parser, VAULT_ROUTE, vault_route_service),
+        (projection_proof_parser, VAULT_PROJECTION_OWNER, vault_projection_proof),
+        (projection_reconcile_parser, VAULT_PROJECTION_OWNER, vault_projection_reconcile),
         (delivery_parser, WORKLOAD_DELIVERY_OWNER, protected_workload_service),
         (workload_vault_parser, VAULT_ROUTE, protected_workload_service),
         (workload_parser, "iori-workload-readback", workload_service),
@@ -693,7 +771,7 @@ def main():
         subparser.add_argument("--namespace", type=namespace_name, required=True)
         subparser.add_argument("--image-repository", type=image_repository, required=True, metavar="REGISTRY/PATH")
         if subparser not in (api_parser, placement_parser, retired_route_parser, route_effect_parser, vault_route_parser,
-                             delivery_parser, workload_vault_parser):
+                             projection_proof_parser, projection_reconcile_parser, delivery_parser, workload_vault_parser):
             subparser.add_argument("--secret", type=secret_name, default=f"{component}-material")
         subparser.add_argument("--pull-secret", type=secret_name, help="Secret for private registry image pulls")
         subparser.set_defaults(component=component, render=render)
