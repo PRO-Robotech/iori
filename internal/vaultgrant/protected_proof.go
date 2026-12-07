@@ -114,6 +114,14 @@ func NewProtectedProofVerifier(cfg ProtectedProofConfig, key RoleKey) (*Protecte
 	return &ProtectedProofVerifier{profile: profile, key: key}, nil
 }
 
+// Endpoint identifies the only authoritative Vault endpoint accepted by this verifier.
+func (v *ProtectedProofVerifier) Endpoint() vaultkv.Endpoint {
+	if v == nil {
+		return vaultkv.Endpoint{}
+	}
+	return v.profile.endpoint
+}
+
 func newProtectedProofProfile(cfg ProtectedProofConfig) (protectedProofProfile, error) {
 	if cfg.Profile.AuthMode != vaultkv.AuthProtectedOAuth || cfg.Endpoint.AuthMode != cfg.Profile.AuthMode ||
 		cfg.Endpoint.KVMount != cfg.Profile.KVMount || cfg.Endpoint.Validate() != nil || !validScopeProfile(cfg.Profile) ||

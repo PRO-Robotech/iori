@@ -12,14 +12,23 @@ import (
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
+// resourceVerification compares claims to the independent registration owner
+// and to PostgreSQL snapshots confirmed after the WAL boundary.
+type resourceVerification struct {
+	store         SnapshotStore
+	model         ModelReader
+	modelRevision string
+	modelDigest   string
+}
+
 func scopeAddress(scope Scope) store.Address {
 	return store.Address{AccountID: scope.AccountID, ProjectID: scope.ProjectID,
 		ApplicationID: scope.ApplicationID, EnvironmentID: scope.EnvironmentID}
 }
 
-func (c *Issuer) checkModel(ctx context.Context, scope Scope) error {
+func (c *resourceVerification) checkModel(ctx context.Context, scope Scope) error {
 	query := RegistrationQuery{Address: scopeAddress(scope), Object: scope.AuthzObject,
-		SourceVersion: scope.RegistrationSourceVersion, ModelRevision: c.config.ModelRevision, ModelDigest: c.config.ModelDigest}
+		SourceVersion: scope.RegistrationSourceVersion, ModelRevision: c.modelRevision, ModelDigest: c.modelDigest}
 	fact, err := c.model.CheckRegistration(ctx, query)
 	if err != nil || ctx.Err() != nil || fact.Query != query ||
 		fact.ModelRevision != query.ModelRevision || fact.ModelDigest != query.ModelDigest {
@@ -31,10 +40,11 @@ func (c *Issuer) checkModel(ctx context.Context, scope Scope) error {
 	return nil
 }
 
-func (c *Issuer) checkSnapshot(ctx context.Context, request vaultkv.GrantRequest, scope Scope) error {
+func (c *resourceVerification) checkSnapshot(ctx context.Context, request vaultkv.GrantRequest, scope Scope) error {
 	address := scopeAddress(scope)
 	if scope.IntentID != "" {
-		return c.checkPendingIntent(ctx, request, scope, address)
+		_, err := c.readPendingIntent(ctx, request, scope, address)
+		return err
 	}
 	version := request.Target.Version
 	// Config.Get requests the current values; a reference or an explicit
@@ -51,11 +61,11 @@ func (c *Issuer) checkSnapshot(ctx context.Context, request vaultkv.GrantRequest
 	return nil
 }
 
-func (c *Issuer) checkPendingIntent(ctx context.Context, request vaultkv.GrantRequest, scope Scope, address store.Address) error {
+func (c *resourceVerification) readPendingIntent(ctx context.Context, request vaultkv.GrantRequest, scope Scope, address store.Address) (*store.VaultIntent, error) {
 	fact, err := c.store.ReadVaultGrantIntent(ctx, address, scope.Kind, scope.ResourceID, scope.IntentID)
 	if err != nil || ctx.Err() != nil || fact.State != store.VaultIntentPending || fact.Pending == nil ||
 		fact.RegistrationSourceVersion != scope.RegistrationSourceVersion {
-		return vaultkv.ErrUnavailable
+		return nil, vaultkv.ErrUnavailable
 	}
 	pending := fact.Pending
 	mutation := scopeMutations[scope.RPC]
@@ -69,11 +79,11 @@ func (c *Issuer) checkPendingIntent(ctx context.Context, request vaultkv.GrantRe
 		pending.ItemID != scope.ResourceID || pending.ID != scope.IntentID || pending.Action != mutation.Action ||
 		pending.Path != scope.VaultPath || pending.Version != request.Target.Version ||
 		pending.ExpectedVersion != request.Access.ExpectedVersion || pending.Actor != creator || pending.OwnerAccountID != ownerAccount {
-		return vaultkv.ErrUnavailable
+		return nil, vaultkv.ErrUnavailable
 	}
 	marker, err := vaultkv.MarkerName(pending.Nonce)
 	if err != nil || taggedSHA256([]byte(marker)) != scope.MarkerDigest {
-		return vaultkv.ErrUnavailable
+		return nil, vaultkv.ErrUnavailable
 	}
-	return nil
+	return pending, nil
 }

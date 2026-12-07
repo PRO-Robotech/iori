@@ -88,10 +88,9 @@ type IssuerConfig struct {
 }
 
 type Issuer struct {
+	resourceVerification
 	config IssuerConfig
 	actor  ActorExchange
-	store  SnapshotStore
-	model  ModelReader
 	roles  RoleReader
 	grants *GrantVerifier
 	now    func() time.Time
@@ -120,7 +119,10 @@ func NewIssuer(config IssuerConfig, actor ActorExchange, snapshot SnapshotStore,
 	}
 	config.MetadataKey.Key = slices.Clone(config.MetadataKey.Key)
 	config.RoleKey.Key = slices.Clone(config.RoleKey.Key)
-	return &Issuer{config: config, actor: actor, store: snapshot, model: model, roles: roles, grants: grants, now: time.Now}, nil
+	return &Issuer{
+		resourceVerification: resourceVerification{store: snapshot, model: model, modelRevision: config.ModelRevision, modelDigest: config.ModelDigest},
+		config:               config, actor: actor, roles: roles, grants: grants, now: time.Now,
+	}, nil
 }
 
 func validSigningKey(key SigningKey) bool {
