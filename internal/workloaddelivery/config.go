@@ -167,24 +167,31 @@ func positiveDecimal(value string) bool {
 	return err == nil && parsed > 0 && strconv.FormatInt(parsed, 10) == value
 }
 
-// ValidBinding applies the same rules at approval and delivery.
-func ValidBinding(binding Binding) bool {
-	if !pathSegment.MatchString(binding.FileName) || !vaultinput.ValidKey(binding.Key) ||
-		!positiveDecimal(binding.Version) || len(binding.Path) > 2048 {
+// Valid checks a literal KV v2 data path and canonical physical version.
+func (r Reference) Valid() bool {
+	if !positiveDecimal(r.Version) || len(r.Path) > 2048 {
 		return false
 	}
-	first, _, _ := strings.Cut(binding.Path, "/")
+	first, _, _ := strings.Cut(r.Path, "/")
 	if first == "auth" || first == "sys" {
 		return false
 	}
-	mount, relative, ok := strings.Cut(binding.Path, "/data/")
+	mount, relative, ok := strings.Cut(r.Path, "/data/")
 	if !ok || mount == "" || relative == "" {
 		return false
 	}
-	for part := range strings.SplitSeq(binding.Path, "/") {
+	for part := range strings.SplitSeq(r.Path, "/") {
 		if !pathSegment.MatchString(part) {
 			return false
 		}
+	}
+	return true
+}
+
+// ValidBinding applies the same rules at approval and delivery.
+func ValidBinding(binding Binding) bool {
+	if !pathSegment.MatchString(binding.FileName) || !vaultinput.ValidKey(binding.Key) || !binding.Reference.Valid() {
+		return false
 	}
 	switch binding.Kind {
 	case "secret", "config":
