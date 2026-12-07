@@ -172,6 +172,34 @@ func TestDirectWorkloadMaterialMatchesSealedScopeAndBindings(t *testing.T) {
 			}
 		})
 	}
+	t.Run("native federation pins owner CA and issuer separately from staging", func(t *testing.T) {
+		protectedAuthority := authority
+		protectedAuthority.ProtectedOwnerOrigin = "https://delivery.test"
+		protectedAuthority.ProtectedOwnerCADigest = pin(ca)
+		protectedAuthority.KanameCADigest, protectedAuthority.VaultCADigest, protectedAuthority.SigningKeyDigest = "", "", ""
+		cfg := config
+		cfg.KanameCAFile, cfg.VaultCAFile, cfg.KanamePublicKeyFile = "", "", ""
+		cfg.Protected = &workloaddelivery.ProtectedOwner{Origin: protectedAuthority.ProtectedOwnerOrigin,
+			FederationTokenAudience: authority.Issuer}
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		approved := plan
+		direct := *plan.DirectDelivery
+		direct.FederationTokenAudience = authority.Issuer
+		direct.MaterialDigest = workloaddelivery.ProtectedMaterialDigest(raw, ca)
+		approved.DirectDelivery = &direct
+		material := kubeobserve.DeliveryMaterial{Config: raw, OwnerCA: ca}
+		if !protectedAuthority.matches(installation, &approved, material) || authority.matches(installation, &approved, material) {
+			t.Fatal("native material was not confined to its installed trust profile")
+		}
+		material.OwnerCA = append(slices.Clone(ca), '\n')
+		direct.MaterialDigest = workloaddelivery.ProtectedMaterialDigest(raw, material.OwnerCA)
+		if protectedAuthority.matches(installation, &approved, material) {
+			t.Fatal("new material digest bypassed the installed owner CA pin")
+		}
+	})
 }
 
 func TestLoadDirectMaterialAuthoritiesChecksProtectedPins(t *testing.T) {

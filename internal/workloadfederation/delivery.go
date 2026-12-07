@@ -43,7 +43,8 @@ func NewDeliveryOwner(broker *Broker, observer *ApprovalObserver, routes []Prote
 		return nil, ErrApprovalUnavailable
 	}
 	token, ok := broker.token.(*TokenClient)
-	if !ok || token == nil || token.authority == nil {
+	if !ok || token == nil || token.authority == nil || observer.cfg.ClusterID != broker.clusterID ||
+		observer.cfg.Key.InstallationID != broker.installationID || observer.cfg.FederationTokenAudience != token.Issuer() {
 		return nil, ErrApprovalUnavailable
 	}
 	owner := &DeliveryOwner{broker: broker, token: token, observe: observer.ObserveDelivery, routes: make(map[string]ProtectedReadRoute, len(routes))}

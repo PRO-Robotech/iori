@@ -38,6 +38,10 @@ func decodeDeliveryRoots(raw []byte) (*x509.CertPool, error) {
 	return roots, nil
 }
 
+func DecodeProtectedOwnerRoots(raw []byte) (*x509.CertPool, error) {
+	return decodeDeliveryRoots(raw)
+}
+
 func parseDeliveryKey(raw []byte) (*rsa.PublicKey, error) {
 	raw = bytes.TrimSpace(raw)
 	block, rest := pem.Decode(raw)

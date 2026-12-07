@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/gowebpki/jcs"
 )
 
@@ -17,20 +18,34 @@ const MaxFileConfigBytes = 256 << 10
 
 // FileConfig describes the immutable delivery.json projected by admission.
 type FileConfig struct {
-	Delivery            Config `json:"delivery"`
-	KanameCAFile        string `json:"kanameCAFile"`
-	VaultCAFile         string `json:"vaultCAFile"`
-	KanamePublicKeyFile string `json:"kanamePublicKeyFile"`
-	PodUIDFile          string `json:"podUIDFile"`
-	AssertionFile       string `json:"assertionFile"`
+	Delivery            Config          `json:"delivery"`
+	KanameCAFile        string          `json:"kanameCAFile,omitempty"`
+	VaultCAFile         string          `json:"vaultCAFile,omitempty"`
+	KanamePublicKeyFile string          `json:"kanamePublicKeyFile,omitempty"`
+	PodUIDFile          string          `json:"podUIDFile"`
+	AssertionFile       string          `json:"assertionFile"`
+	Protected           *ProtectedOwner `json:"protected,omitempty"`
+}
+
+type ProtectedOwner struct {
+	Origin                  string `json:"origin"`
+	FederationTokenAudience string `json:"federationTokenAudience"`
 }
 
 func (config FileConfig) ApprovedPaths() bool {
+	if config.PodUIDFile != InputMount+"/"+PodUIDFileName || config.AssertionFile != InputMount+"/"+TokenFileName {
+		return false
+	}
+	if config.Protected != nil {
+		origin, err := ioriclient.NormalizeOrigin(config.Protected.Origin)
+		return err == nil && origin == config.Protected.Origin && config.KanameCAFile == "" &&
+			config.VaultCAFile == "" && config.KanamePublicKeyFile == "" &&
+			config.Protected.FederationTokenAudience == config.Delivery.Issuer &&
+			ValidFederatedAudiences(config.Delivery.SubjectTokenAudience, config.Protected.FederationTokenAudience, config.Delivery.VaultAudience)
+	}
 	return config.KanameCAFile == InputMount+"/"+KanameCAFileName &&
 		config.VaultCAFile == InputMount+"/"+VaultCAFileName &&
-		config.KanamePublicKeyFile == InputMount+"/"+SigningKeyFileName &&
-		config.PodUIDFile == InputMount+"/"+PodUIDFileName &&
-		config.AssertionFile == InputMount+"/"+TokenFileName
+		config.KanamePublicKeyFile == InputMount+"/"+SigningKeyFileName
 }
 
 // DecodeFileConfig validates the exact shape shared by the plan owner and launcher.
@@ -52,7 +67,10 @@ func DecodeFileConfig(raw []byte) (FileConfig, error) {
 	if err != nil || !reflect.DeepEqual(deliveryConfigObject(raw), deliveryConfigObject(encoded)) {
 		return FileConfig{}, ErrConfig
 	}
-	paths := []string{config.KanameCAFile, config.VaultCAFile, config.KanamePublicKeyFile, config.PodUIDFile, config.AssertionFile}
+	paths := []string{config.PodUIDFile, config.AssertionFile}
+	if config.Protected == nil {
+		paths = append(paths, config.KanameCAFile, config.VaultCAFile, config.KanamePublicKeyFile)
+	}
 	for _, path := range paths {
 		if !ValidInputPath(path) {
 			return FileConfig{}, ErrConfig

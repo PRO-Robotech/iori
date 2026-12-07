@@ -40,6 +40,7 @@ const (
 	ConfigFile              = InputMount + "/" + ConfigFileName
 	KanameCAFileName        = "kaname-ca.pem"
 	VaultCAFileName         = "vault-ca.pem"
+	OwnerCAFileName         = "delivery-owner-ca.pem"
 	SigningKeyFileName      = "grant.pem"
 	PodUIDFileName          = "pod.uid"
 	PodNameFileName         = "pod.name"
@@ -53,9 +54,17 @@ const (
 // MaterialDigest binds the exact config and trust bytes selected by the
 // approved plan. Kubelet's per-Pod UID and token are outside this material.
 func MaterialDigest(config, kanameCA, vaultCA, signingKey []byte) string {
+	return digestMaterial("iori-workload-direct-material/v1\x00", config, kanameCA, vaultCA, signingKey)
+}
+
+func ProtectedMaterialDigest(config, ownerCA []byte) string {
+	return digestMaterial("iori-workload-protected-material/v1\x00", config, ownerCA)
+}
+
+func digestMaterial(domain string, payloads ...[]byte) string {
 	hash := sha256.New()
-	hash.Write([]byte("iori-workload-direct-material/v1\x00"))
-	for _, payload := range [][]byte{config, kanameCA, vaultCA, signingKey} {
+	hash.Write([]byte(domain))
+	for _, payload := range payloads {
 		var size [8]byte
 		binary.BigEndian.PutUint64(size[:], uint64(len(payload)))
 		hash.Write(size[:])

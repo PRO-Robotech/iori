@@ -21,18 +21,20 @@ import (
 )
 
 type workloadPlanMaterialAuthority struct {
-	ClusterID        string                   `json:"clusterId"`
-	Kubernetes       workloadKubernetesReader `json:"kubernetes"`
-	IoriKVMount      string                   `json:"ioriKvMount"`
-	KanameOrigin     string                   `json:"kanameOrigin"`
-	VaultOrigin      string                   `json:"vaultOrigin"`
-	VaultNamespace   string                   `json:"vaultNamespace"`
-	Issuer           string                   `json:"issuer"`
-	KeyID            string                   `json:"keyId"`
-	KanameCADigest   string                   `json:"kanameCaDigest"`
-	VaultCADigest    string                   `json:"vaultCaDigest"`
-	SigningKeyDigest string                   `json:"signingKeyDigest"`
-	Subjects         map[string]string        `json:"subjects"`
+	ClusterID              string                   `json:"clusterId"`
+	Kubernetes             workloadKubernetesReader `json:"kubernetes"`
+	IoriKVMount            string                   `json:"ioriKvMount"`
+	KanameOrigin           string                   `json:"kanameOrigin"`
+	VaultOrigin            string                   `json:"vaultOrigin"`
+	VaultNamespace         string                   `json:"vaultNamespace"`
+	Issuer                 string                   `json:"issuer"`
+	KeyID                  string                   `json:"keyId"`
+	KanameCADigest         string                   `json:"kanameCaDigest"`
+	VaultCADigest          string                   `json:"vaultCaDigest"`
+	SigningKeyDigest       string                   `json:"signingKeyDigest"`
+	ProtectedOwnerOrigin   string                   `json:"protectedOwnerOrigin"`
+	ProtectedOwnerCADigest string                   `json:"protectedOwnerCaDigest"`
+	Subjects               map[string]string        `json:"subjects"`
 }
 
 func (c workloadPlanOwnerConfiguration) loadDirectMaterials(budget time.Duration) (map[string]effectreadback.WorkloadProfileVerifier, error) {
@@ -53,11 +55,20 @@ func (c workloadPlanOwnerConfiguration) loadDirectMaterials(budget time.Duration
 func (a workloadPlanMaterialAuthority) load(installation string, budget time.Duration) (effectreadback.WorkloadProfileVerifier, error) {
 	kaname, kanameErr := ioriclient.NormalizeOrigin(a.KanameOrigin)
 	vault, vaultErr := ioriclient.NormalizeOrigin(a.VaultOrigin)
-	endpoint := vaultkv.Endpoint{Origin: vault, Namespace: a.VaultNamespace, KVMount: a.IoriKVMount, AuthMode: vaultkv.AuthKanameJWT}
+	mode := vaultkv.AuthKanameJWT
+	validTrust := workloaddelivery.ValidMaterialDigest(a.KanameCADigest) && workloaddelivery.ValidMaterialDigest(a.VaultCADigest) &&
+		workloaddelivery.ValidMaterialDigest(a.SigningKeyDigest)
+	if a.ProtectedOwnerOrigin != "" || a.ProtectedOwnerCADigest != "" {
+		mode = vaultkv.AuthProtectedOAuth
+		origin, err := ioriclient.NormalizeOrigin(a.ProtectedOwnerOrigin)
+		validTrust = err == nil && origin == a.ProtectedOwnerOrigin && origin != kaname && origin != vault &&
+			workloaddelivery.ValidMaterialDigest(a.ProtectedOwnerCADigest) &&
+			a.KanameCADigest == "" && a.VaultCADigest == "" && a.SigningKeyDigest == ""
+	}
+	endpoint := vaultkv.Endpoint{Origin: vault, Namespace: a.VaultNamespace, KVMount: a.IoriKVMount, AuthMode: mode}
 	if kanameErr != nil || vaultErr != nil || endpoint.Validate() != nil ||
 		!workloaddelivery.ValidSubjectTokenAudience(a.Issuer) || !jwsv1.ValidID(a.KeyID) ||
-		!workloaddelivery.ValidMaterialDigest(a.KanameCADigest) || !workloaddelivery.ValidMaterialDigest(a.VaultCADigest) ||
-		!workloaddelivery.ValidMaterialDigest(a.SigningKeyDigest) || len(a.Subjects) == 0 {
+		!validTrust || len(a.Subjects) == 0 {
 		return nil, errors.New("invalid workload material authority or delivery trust pins")
 	}
 	for workload, subject := range a.Subjects {
@@ -94,17 +105,9 @@ func (a workloadPlanMaterialAuthority) load(installation string, budget time.Dur
 }
 
 func (a workloadPlanMaterialAuthority) matches(installation string, plan *effectreadback.WorkloadPlan, material kubeobserve.DeliveryMaterial) bool {
-	if workloaddelivery.MaterialDigest(material.Config, material.KanameCA, material.VaultCA, material.SigningKey) != plan.DirectDelivery.MaterialDigest ||
-		!workloadMaterialDigestMatches(material.KanameCA, a.KanameCADigest) ||
-		!workloadMaterialDigestMatches(material.VaultCA, a.VaultCADigest) ||
-		!workloadMaterialDigestMatches(material.SigningKey, a.SigningKeyDigest) {
-		return false
-	}
 	config, err := workloaddelivery.DecodeFileConfig(material.Config)
-	if err != nil || !config.ApprovedPaths() || config.Delivery.Validate() != nil {
-		return false
-	}
-	if _, err := workloaddelivery.DecodeTrust(material.KanameCA, material.VaultCA, material.SigningKey); err != nil {
+	if err != nil || !config.ApprovedPaths() || config.Delivery.Validate() != nil ||
+		plan.DirectDelivery == nil || !a.materialTrustMatches(*plan.DirectDelivery, config, material) {
 		return false
 	}
 
@@ -124,6 +127,29 @@ func (a workloadPlanMaterialAuthority) matches(installation string, plan *effect
 		delivery.VaultAudience == plan.VaultAudience && delivery.Issuer == a.Issuer && delivery.KeyID == a.KeyID &&
 		kanameErr == nil && vaultErr == nil && kaname == a.KanameOrigin && vault == a.VaultOrigin &&
 		workloadMaterialBindingsMatch(plan, delivery.Bindings)
+}
+
+func (a workloadPlanMaterialAuthority) materialTrustMatches(plan effectreadback.DirectDeliveryPlan, config workloaddelivery.FileConfig,
+	material kubeobserve.DeliveryMaterial) bool {
+	if plan.FederationTokenAudience != "" {
+		if config.Protected == nil || a.ProtectedOwnerOrigin == "" || config.Protected.Origin != a.ProtectedOwnerOrigin ||
+			config.Protected.FederationTokenAudience != plan.FederationTokenAudience || plan.FederationTokenAudience != a.Issuer ||
+			workloaddelivery.ProtectedMaterialDigest(material.Config, material.OwnerCA) != plan.MaterialDigest ||
+			!workloadMaterialDigestMatches(material.OwnerCA, a.ProtectedOwnerCADigest) {
+			return false
+		}
+		_, err := workloaddelivery.DecodeProtectedOwnerRoots(material.OwnerCA)
+		return err == nil
+	}
+	if config.Protected != nil || a.ProtectedOwnerOrigin != "" || len(material.OwnerCA) != 0 ||
+		workloaddelivery.MaterialDigest(material.Config, material.KanameCA, material.VaultCA, material.SigningKey) != plan.MaterialDigest ||
+		!workloadMaterialDigestMatches(material.KanameCA, a.KanameCADigest) ||
+		!workloadMaterialDigestMatches(material.VaultCA, a.VaultCADigest) ||
+		!workloadMaterialDigestMatches(material.SigningKey, a.SigningKeyDigest) {
+		return false
+	}
+	_, err := workloaddelivery.DecodeTrust(material.KanameCA, material.VaultCA, material.SigningKey)
+	return err == nil
 }
 
 func workloadMaterialDigestMatches(raw []byte, pin string) bool {

@@ -64,7 +64,7 @@ func TestProofRejectsInvalidRequest(t *testing.T) {
 		{"missing root owner UID", func(r *Request) { r.Approval.RootControllerUID = "" }},
 		{"wrong profile", func(r *Request) { r.Approval.Scope.ProfileID = "other" }},
 		{"wrong profile digest", func(r *Request) { r.Approval.Scope.ProfileDigest = digest('b') }},
-		{"disagreeing launch plan", func(r *Request) { r.Approval.Query.LaunchPlanDigest = digest('b') }},
+		{"disagreeing launch plan", func(r *Request) { r.Approval.Query.LaunchPlanDigest = digest('c') }},
 		{"invalid material digest", func(r *Request) { r.Approval.Query.MaterialDigest = "other" }},
 		{"invalid target digest", func(r *Request) { r.Approval.ProtectedTargetsDigest = "other" }},
 		{"invalid fence inventory", func(r *Request) { r.Approval.FenceInventoryDigest = "other" }},

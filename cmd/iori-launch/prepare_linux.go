@@ -47,6 +47,9 @@ func prepareValueFiles(args []string) error {
 	if err != nil || !config.ApprovedPaths() {
 		return errDeliveryConfig
 	}
+	if config.Protected != nil {
+		return prepareProtectedValueFiles(ctx, config, raw, args[1])
+	}
 	trust, err := readDeliveryTrust(config, raw, args[1])
 	if err != nil {
 		return err
@@ -70,6 +73,51 @@ func prepareValueFiles(args []string) error {
 	case workloaddelivery.ErrConfig, workloaddelivery.ErrIssuer, workloaddelivery.ErrVault:
 		return err
 	}
+	if err != nil || ctx.Err() != nil {
+		return errDelivery
+	}
+	return publishPreparedValues(volume, values)
+}
+
+func prepareProtectedValueFiles(ctx context.Context, config workloaddelivery.FileConfig, raw []byte, digest string) error {
+	ownerCA, err := readDeliveryInput(workloaddelivery.InputMount+"/"+workloaddelivery.OwnerCAFileName, maxDeliveryTrustBytes)
+	if err != nil {
+		return err
+	}
+	defer clear(ownerCA)
+	if workloaddelivery.ProtectedMaterialDigest(raw, ownerCA) != digest {
+		return errDeliveryDigest
+	}
+	roots, err := workloaddelivery.DecodeProtectedOwnerRoots(ownerCA)
+	if err != nil {
+		return errDeliveryConfig
+	}
+	volume, err := openValueVolume()
+	if err != nil {
+		return err
+	}
+	defer volume.Close()
+	podUID, err := readDeliveryInput(config.PodUIDFile, maxPodUIDBytes)
+	if err != nil {
+		return err
+	}
+	podName, err := readDeliveryInput(workloaddelivery.InputMount+"/"+workloaddelivery.PodNameFileName, 253)
+	if err != nil {
+		return err
+	}
+	profile, err := readDeliveryInput(config.AssertionFile, maxAssertionBytes)
+	if err != nil {
+		return err
+	}
+	defer clear(profile)
+	federation, err := readDeliveryInput(workloaddelivery.InputMount+"/"+workloaddelivery.FederationTokenFileName, maxAssertionBytes)
+	if err != nil {
+		return err
+	}
+	defer clear(federation)
+	values, err := workloaddelivery.PrepareProtected(ctx, config.Delivery, config.Protected.Origin, roots,
+		string(podName), string(podUID), digest, profile, federation)
+	defer clear(values)
 	if err != nil || ctx.Err() != nil {
 		return errDelivery
 	}

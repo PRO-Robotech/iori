@@ -21,6 +21,7 @@ type DeliveryMaterial struct {
 	KanameCA   []byte
 	VaultCA    []byte
 	SigningKey []byte
+	OwnerCA    []byte
 }
 
 // ReadDeliveryMaterial observes an immutable ConfigMap between live reads of
@@ -112,6 +113,16 @@ func decodeDeliveryMaterial(raw []byte, namespace, name string) (DeliveryMateria
 		}
 	}
 	config := files[workloaddelivery.ConfigFileName]
+	ownerCA := files[workloaddelivery.OwnerCAFileName]
+	if ownerCA != nil {
+		if len(files) != 2 || config == nil || *config == "" || *ownerCA == "" {
+			return DeliveryMaterial{}, ErrProfileIdentityMismatch
+		}
+		if len(*config) > workloaddelivery.MaxFileConfigBytes || len(*config)+len(*ownerCA) > maxDeliveryMaterialBytes {
+			return DeliveryMaterial{}, ErrLimit
+		}
+		return DeliveryMaterial{Config: []byte(*config), OwnerCA: []byte(*ownerCA)}, nil
+	}
 	kanameCA := files[workloaddelivery.KanameCAFileName]
 	vaultCA := files[workloaddelivery.VaultCAFileName]
 	signingKey := files[workloaddelivery.SigningKeyFileName]
