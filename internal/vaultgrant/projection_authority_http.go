@@ -31,19 +31,23 @@ const (
 )
 
 type ProjectionAuthorityHandlerConfig struct {
-	CallerURIs         []string
-	Projects           []RoleProject
-	Timeout            time.Duration
-	ReconcilerURIs     []string
-	PendingEnrollments []ProjectionIntentEnrollment
+	CallerURIs             []string
+	Projects               []RoleProject
+	Timeout                time.Duration
+	ReconcilerURIs         []string
+	PendingEnrollments     []ProjectionIntentEnrollment
+	WorkloadEnrollments    []RuntimeBindingEnrollment
+	WorkloadVaultNamespace string
 }
 
 type projectionAuthorityHandler struct {
-	authority *ProjectionAuthority
-	peers     map[string]struct{}
-	projects  map[RoleProject]struct{}
-	timeout   time.Duration
-	discovery *pendingProjectionAccess
+	authority              *ProjectionAuthority
+	peers                  map[string]struct{}
+	projects               map[RoleProject]struct{}
+	timeout                time.Duration
+	discovery              *pendingProjectionAccess
+	workloads              runtimeBindingAccess
+	workloadVaultNamespace string
 }
 
 type projectionAuthorityRequest struct {
@@ -88,23 +92,41 @@ func NewProjectionAuthorityHandler(authority *ProjectionAuthority, cfg Projectio
 	if !ok {
 		return nil, invalid
 	}
-	return &projectionAuthorityHandler{authority: authority, peers: peers, projects: projects, timeout: cfg.Timeout, discovery: discovery}, nil
+	workloads, ok := configuredRuntimeBindings(peers, projects, cfg.WorkloadEnrollments)
+	if !ok {
+		return nil, invalid
+	}
+	for _, reconciler := range cfg.ReconcilerURIs {
+		if workloads[reconciler] != nil {
+			return nil, invalid
+		}
+	}
+	return &projectionAuthorityHandler{
+		authority: authority, peers: peers, projects: projects, timeout: cfg.Timeout, discovery: discovery,
+		workloads: workloads, workloadVaultNamespace: cfg.WorkloadVaultNamespace,
+	}, nil
 }
 
 func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	peer := h.authenticatedPeer(r.TLS)
-	if peer == "" || len(r.Header.Values("Authorization")) != 0 {
+	if peer == "" || len(r.Header.Values("Authorization")) != 0 || len(r.Header.Values("X-Vault-Token")) != 0 {
 		projectionAuthorityError(w, http.StatusForbidden)
 		return
 	}
 	path := r.URL.EscapedPath()
-	if r.URL.ForceQuery || r.URL.RawQuery != "" || (path != ProjectionAuthorityPath && path != PendingProjectionPath) {
+	if r.URL.ForceQuery || r.URL.RawQuery != "" {
 		http.NotFound(w, r)
 		return
 	}
-	if path == PendingProjectionPath {
+	if h.workloads[peer] != nil && path != RuntimeBindingPath {
+		projectionAuthorityError(w, http.StatusForbidden)
+		return
+	}
+	switch path {
+	case ProjectionAuthorityPath:
+	case PendingProjectionPath:
 		if h.discovery == nil {
 			http.NotFound(w, r)
 			return
@@ -113,6 +135,18 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 			projectionAuthorityError(w, http.StatusForbidden)
 			return
 		}
+	case RuntimeBindingPath:
+		if len(h.workloads) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		if h.workloads[peer] == nil {
+			projectionAuthorityError(w, http.StatusForbidden)
+			return
+		}
+	default:
+		http.NotFound(w, r)
+		return
 	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
@@ -132,7 +166,7 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 		projectionAuthorityError(w, http.StatusServiceUnavailable)
 		return
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRoleOwnerRequest))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, projectionAuthorityRequestLimit(path)))
 	if err != nil {
 		var oversized *http.MaxBytesError
 		if errors.As(err, &oversized) {
@@ -142,11 +176,14 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 		projectionAuthorityError(w, http.StatusBadRequest)
 		return
 	}
-	if path == PendingProjectionPath {
+	switch path {
+	case PendingProjectionPath:
 		h.servePendingCandidates(ctx, w, r.TLS, raw)
-		return
+	case RuntimeBindingPath:
+		h.serveRuntimeBindings(ctx, w, r.TLS, peer, raw)
+	default:
+		h.serveCandidate(ctx, w, r.TLS, raw)
 	}
-	h.serveCandidate(ctx, w, r.TLS, raw)
 }
 
 func (h *projectionAuthorityHandler) serveCandidate(ctx context.Context, w http.ResponseWriter, tlsState *tls.ConnectionState, raw []byte) {
@@ -229,8 +266,15 @@ func newProjectionAuthorityTransport(cfg ownerhttp.Config, path string, response
 		cfg.Timeout = maxWindow
 	}
 	cfg.Path, cfg.MinTLSVersion = path, tls.VersionTLS13
-	cfg.RequestLimit, cfg.ResponseLimit = maxRoleOwnerRequest, responseLimit
+	cfg.RequestLimit, cfg.ResponseLimit = projectionAuthorityRequestLimit(path), responseLimit
 	return ownerhttp.New(cfg)
+}
+
+func projectionAuthorityRequestLimit(path string) int {
+	if path == RuntimeBindingPath {
+		return maxRuntimeBindingRequest
+	}
+	return maxRoleOwnerRequest
 }
 
 // ReadCandidate returns nil without error only for an explicit negative

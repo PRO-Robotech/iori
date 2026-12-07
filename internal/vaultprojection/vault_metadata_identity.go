@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
@@ -23,7 +24,8 @@ type VaultOAuthProfile struct {
 	ConfigID            string   `json:"configId"`
 	NamespaceID         string   `json:"namespaceId"`
 	Issuer              string   `json:"issuer"`
-	Audience            string   `json:"audience"`
+	Audience            string   `json:"audience,omitempty"`
+	Audiences           []string `json:"audiences,omitempty"`
 	JWKSURI             string   `json:"jwksUri"`
 	JWKSCAPEM           string   `json:"jwksCaPem,omitempty"`
 	SupportedAlgorithms []string `json:"supportedAlgorithms"`
@@ -32,11 +34,17 @@ type VaultOAuthProfile struct {
 }
 
 func (p VaultOAuthProfile) valid(namespace string) bool {
+	allowed := p.pinnedAudiences()
 	if !jwsv1.ValidID(p.Name) || !vaultMetadataUUID.MatchString(p.ConfigID) || !jwsv1.ValidID(p.NamespaceID) ||
 		(namespace == "") != (p.NamespaceID == "root") || p.ClockSkewLeeway < 0 ||
-		!vaultMetadataHTTPS(p.Issuer) || !vaultMetadataHTTPS(p.JWKSURI) ||
-		p.Audience == "" || strings.TrimSpace(p.Audience) != p.Audience || len(p.SupportedAlgorithms) == 0 {
+		!vaultMetadataHTTPS(p.Issuer) || !vaultMetadataHTTPS(p.JWKSURI) || len(p.SupportedAlgorithms) == 0 ||
+		len(allowed) == 0 || (p.Audience != "" && len(p.Audiences) != 0) {
 		return false
+	}
+	for i, audience := range allowed {
+		if audience == "" || strings.ContainsFunc(audience, unicode.IsSpace) || (i > 0 && audience == allowed[i-1]) {
+			return false
+		}
 	}
 	seenAlgorithms := make(map[string]bool, len(p.SupportedAlgorithms))
 	for _, algorithm := range p.SupportedAlgorithms {
@@ -51,6 +59,19 @@ func (p VaultOAuthProfile) valid(namespace string) bool {
 		}
 	}
 	return true
+}
+
+func (p VaultOAuthProfile) AllowsAudience(value string) bool {
+	return value != "" && (value == p.Audience || slices.Contains(p.Audiences, value))
+}
+
+func (p VaultOAuthProfile) pinnedAudiences() []string {
+	if p.Audience != "" {
+		return []string{p.Audience}
+	}
+	allowed := slices.Clone(p.Audiences)
+	slices.Sort(allowed)
+	return allowed
 }
 
 func vaultMetadataHTTPS(value string) bool {
@@ -98,8 +119,9 @@ func (c *VaultMetadataClient) VerifyProfile(ctx context.Context) error {
 		return err
 	}
 	slices.Sort(got.Algorithms)
+	slices.Sort(got.Audiences)
 	if !found || got.Name != want.Name || got.ConfigID != want.ConfigID || got.MountAccessor != want.mountAccessor() ||
-		got.Issuer != want.Issuer || !slices.Equal(got.Audiences, []string{want.Audience}) ||
+		got.Issuer != want.Issuer || !slices.Equal(got.Audiences, want.pinnedAudiences()) ||
 		!got.UseJWKS || got.JWKSURI != want.JWKSURI || got.JWKSCAPEM != want.JWKSCAPEM || len(got.PublicKeys) != 0 ||
 		!slices.Equal(got.Algorithms, want.SupportedAlgorithms) || got.ClockSkewLeeway == nil || *got.ClockSkewLeeway != want.ClockSkewLeeway ||
 		!got.Enabled || !got.NoDefaultPolicy || !got.OptionalAuthorizationDetails || got.Local == nil || *got.Local != want.Local ||

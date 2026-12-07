@@ -8,27 +8,32 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/vaultprojection"
+	"github.com/PRO-Robotech/iori/internal/workloadfederation"
 )
 
 type vaultProjectionOwnerConfig struct {
-	Version        int                   `json:"version"`
-	InstallationID string                `json:"installationId"`
-	Timeout        Duration              `json:"timeout"`
-	Database       Database              `json:"database"`
-	WAL            WALConfig             `json:"wal"`
-	Authority      ReadOwner             `json:"candidateAuthority"`
-	Vault          projectionOwnerVault  `json:"vault"`
-	Proof          *projectionOwnerProof `json:"proof,omitempty"`
-	CatalogFile    string                `json:"catalogFile,omitempty"`
+	Version        int                      `json:"version"`
+	InstallationID string                   `json:"installationId"`
+	Timeout        Duration                 `json:"timeout"`
+	Database       Database                 `json:"database"`
+	WAL            WALConfig                `json:"wal"`
+	Authority      ReadOwner                `json:"candidateAuthority"`
+	Runtime        *ReadOwner               `json:"runtimeBindingAuthority,omitempty"`
+	Vault          projectionOwnerVault     `json:"vault"`
+	Proof          *projectionOwnerProof    `json:"proof,omitempty"`
+	CatalogFile    string                   `json:"catalogFile,omitempty"`
+	Workloads      []projectionWorkloadSlot `json:"workloads,omitempty"`
 }
 
 type projectionOwnerVault struct {
@@ -44,10 +49,11 @@ type projectionOwnerVault struct {
 }
 
 type projectionOwnerProof struct {
-	Listen     ControllerListener `json:"listen"`
-	Audience   string             `json:"audience"`
-	Callers    []string           `json:"callers"`
-	SigningKey VaultMetadataKey   `json:"signingKey"`
+	Listen          ControllerListener `json:"listen"`
+	Audience        string             `json:"audience"`
+	Callers         []string           `json:"callers"`
+	SigningKey      VaultMetadataKey   `json:"signingKey"`
+	WorkloadCallers []string           `json:"workloadCallers,omitempty"`
 }
 
 // OpenVaultProjectionProofOwner opens only the read-only service and its
@@ -61,26 +67,21 @@ func OpenVaultProjectionProofOwner(ctx context.Context, path string) (*http.Serv
 		return nil, nil, errors.New("Vault proof owner requires only a proof listener configuration")
 	}
 	proof := cfg.Proof
+	if len(proof.Callers)+len(proof.WorkloadCallers) == 0 ||
+		(len(proof.Callers) == 0 && (proof.Audience != "" || proof.SigningKey != (VaultMetadataKey{}) || cfg.Authority != (ReadOwner{}))) ||
+		(len(proof.WorkloadCallers) == 0 && len(cfg.Workloads) != 0) || (len(proof.WorkloadCallers) != 0 && len(cfg.Workloads) != 1) {
+		return nil, nil, errors.New("Vault projection proof owner must pin its configured readers and exact workload slot")
+	}
+	for _, peer := range proof.WorkloadCallers {
+		if slices.Contains(proof.Callers, peer) {
+			return nil, nil, errors.New("Vault user and workload projection proofs require separate caller identities")
+		}
+	}
 	server, err := ownerListener(proof.Listen, "Vault projection proof owner", cfg.Timeout.Value())
 	if err != nil {
 		return nil, nil, err
 	}
 	server.TLSConfig.MinVersion = tls.VersionTLS13
-	transport, err := cfg.candidateAuthorityTransport(proof.Callers)
-	if err != nil {
-		return nil, nil, err
-	}
-	candidates, err := vaultgrant.NewProjectionAuthorityClient(transport)
-	if err != nil {
-		return nil, nil, err
-	}
-	seed, err := readMaterial(proof.SigningKey.SeedFile, ed25519.SeedSize, true)
-	defer clear(seed)
-	if err != nil || len(seed) != ed25519.SeedSize {
-		return nil, nil, errors.New("Vault projection proof requires a trusted 32-byte signing seed")
-	}
-	key := ed25519.NewKeyFromSeed(seed)
-	defer clear(key)
 	native, err := cfg.openNative()
 	if err != nil {
 		return nil, nil, err
@@ -104,17 +105,85 @@ func OpenVaultProjectionProofOwner(ctx context.Context, path string) (*http.Serv
 	}
 	closeOwner := func() { journal.Close(); native.Close() }
 	reader, err := vaultprojection.NewReader(cfg.projectionConfig(), journal, native)
-	if err == nil {
-		server.Handler, err = vaultgrant.NewProtectedProjectionHandler(vaultgrant.ProtectedProjectionHandlerConfig{
-			InstallationID: cfg.InstallationID, ProfileDigest: cfg.Vault.ProfileDigest, Audience: proof.Audience,
-			Callers: proof.Callers, SigningKey: vaultgrant.SigningKey{Issuer: proof.SigningKey.Issuer, KeyID: proof.SigningKey.KeyID, Key: key},
-		}, candidates, reader)
-	}
 	if err != nil {
 		closeOwner()
 		return nil, nil, err
 	}
-	return server, closeOwner, nil
+	handler, closeUpstreams, err := cfg.openProofHandlers(reader, &server.TLSConfig.Certificates[0])
+	if err != nil {
+		closeOwner()
+		return nil, nil, err
+	}
+	server.Handler = handler
+	return server, func() { closeUpstreams(); closeOwner() }, nil
+}
+
+func (c vaultProjectionOwnerConfig) openProofHandlers(reader *vaultprojection.Reader, listener *tls.Certificate) (http.Handler, func(), error) {
+	proof := c.Proof
+	reserved := append(slices.Clone(proof.Callers), proof.WorkloadCallers...)
+	mux := http.NewServeMux()
+	var actorTransport *ownerhttp.Config
+	if len(proof.Callers) != 0 {
+		transport, err := c.candidateAuthorityTransport(reserved)
+		if err != nil {
+			return nil, nil, err
+		}
+		actorTransport = &transport
+		handler, err := c.openActorProof(reader, transport)
+		if err != nil {
+			return nil, nil, err
+		}
+		mux.Handle("/", handler)
+	}
+	if len(proof.WorkloadCallers) == 0 {
+		if c.Runtime != nil {
+			return nil, nil, errors.New("Vault runtime binding authority requires an installed workload slot")
+		}
+		return mux, func() {}, nil
+	}
+	slots, closeSlots, err := c.openWorkloadSlots(reserved, actorTransport, listener)
+	if err != nil {
+		return nil, nil, err
+	}
+	source, err := vaultprojection.NewWorkloadReader(slots[0], reader)
+	if err != nil {
+		closeSlots()
+		return nil, nil, err
+	}
+	w := c.Workloads[0]
+	jobTarget := ""
+	if w.Job != nil {
+		jobTarget = w.TargetID
+	}
+	handler, err := workloadfederation.NewWorkloadProjectionHandler(workloadfederation.WorkloadProjectionHandlerConfig{
+		InstallationID: c.InstallationID, ClusterID: w.ClusterID, JobTargetID: jobTarget, Vault: c.projectionConfig().Endpoint,
+		Callers: proof.WorkloadCallers, Timeout: c.Timeout.Value(),
+	}, source)
+	if err != nil {
+		closeSlots()
+		return nil, nil, err
+	}
+	mux.Handle(workloadfederation.WorkloadProjectionPath, handler)
+	return mux, closeSlots, nil
+}
+
+func (c vaultProjectionOwnerConfig) openActorProof(reader *vaultprojection.Reader, transport ownerhttp.Config) (http.Handler, error) {
+	candidates, err := vaultgrant.NewProjectionAuthorityClient(transport)
+	if err != nil {
+		return nil, err
+	}
+	proof := c.Proof
+	seed, err := readMaterial(proof.SigningKey.SeedFile, ed25519.SeedSize, true)
+	defer clear(seed)
+	if err != nil || len(seed) != ed25519.SeedSize {
+		return nil, errors.New("Vault projection proof requires a trusted 32-byte signing seed")
+	}
+	key := ed25519.NewKeyFromSeed(seed)
+	defer clear(key)
+	return vaultgrant.NewProtectedProjectionHandler(vaultgrant.ProtectedProjectionHandlerConfig{
+		InstallationID: c.InstallationID, ProfileDigest: c.Vault.ProfileDigest, Audience: proof.Audience,
+		Callers: proof.Callers, SigningKey: vaultgrant.SigningKey{Issuer: proof.SigningKey.Issuer, KeyID: proof.SigningKey.KeyID, Key: key},
+	}, candidates, reader)
 }
 
 // ReconcileVaultProjection applies one complete catalog from the external
@@ -173,7 +242,19 @@ func ReconcileVaultProjection(ctx context.Context, path string) error {
 		return err
 	}
 	defer journal.Close()
-	writer, err := vaultprojection.NewReconciler(config, journal, native, source)
+	var desired vaultprojection.DesiredSource = source
+	slots, closeSlots, err := cfg.openWorkloadSlots(nil, &transport, nil)
+	if err != nil {
+		return err
+	}
+	defer closeSlots()
+	if len(slots) != 0 {
+		desired, err = vaultprojection.NewWorkloadInventory(source, slots...)
+		if err != nil {
+			return err
+		}
+	}
+	writer, err := vaultprojection.NewReconciler(config, journal, native, desired)
 	if err != nil {
 		return err
 	}
@@ -206,16 +287,78 @@ func loadVaultProjectionOwner(path string) (vaultProjectionOwnerConfig, error) {
 }
 
 func (c vaultProjectionOwnerConfig) candidateAuthorityTransport(reserved []string) (ownerhttp.Config, error) {
+	return c.projectionAuthorityTransport(c.Authority, reserved)
+}
+
+func (c vaultProjectionOwnerConfig) projectionAuthorityTransport(owner ReadOwner, reserved []string) (ownerhttp.Config, error) {
 	walTrust, err := c.WAL.Owner.TLS.Load()
 	if err != nil {
 		return ownerhttp.Config{}, errors.New("cannot load Vault projection WAL identity")
 	}
 	walCert := walTrust.Certificates[0]
 	if walCert.Leaf == nil || len(walCert.Leaf.URIs) != 1 || !ownerhttp.ValidPeerURI(walCert.Leaf.URIs[0].String()) ||
-		c.WAL.Owner.PeerURI == c.Authority.PeerURI {
+		c.WAL.Owner.PeerURI == owner.PeerURI {
 		return ownerhttp.Config{}, errors.New("Vault projection requires independent candidate authority and WAL peers")
 	}
-	return loadWorkloadOwnerTransport(c.Authority, c.Timeout.Value(), append(reserved, walCert.Leaf.URIs[0].String())...)
+	return loadWorkloadOwnerTransport(owner, c.Timeout.Value(), append(slices.Clone(reserved), walCert.Leaf.URIs[0].String())...)
+}
+
+func (c vaultProjectionOwnerConfig) openWorkloadSlots(reserved []string, actors *ownerhttp.Config, listener *tls.Certificate) ([]*vaultprojection.WorkloadSlot, func(), error) {
+	if len(c.Workloads) == 0 {
+		if c.Runtime != nil {
+			return nil, nil, errors.New("Vault runtime binding authority requires an installed workload slot")
+		}
+		return nil, func() {}, nil
+	}
+	if c.Runtime == nil || !exactHTTPSOrigin(c.Runtime.Origin) || c.Runtime.Origin == c.Vault.Origin {
+		return nil, nil, errors.New("Vault workload slots require a pinned Iori runtime binding authority")
+	}
+	peers := append(slices.Clone(reserved), c.WAL.Owner.PeerURI, c.Runtime.PeerURI)
+	transport, err := c.projectionAuthorityTransport(*c.Runtime, peers)
+	if err != nil {
+		return nil, nil, err
+	}
+	walTrust, err := c.WAL.Owner.TLS.Load()
+	if err != nil {
+		return nil, nil, errors.New("cannot load Vault workload projection WAL identity")
+	}
+	identities := []vaultRouteIdentity{
+		{&transport.ClientCertificate, x509.ExtKeyUsageClientAuth},
+		{&walTrust.Certificates[0], x509.ExtKeyUsageClientAuth},
+	}
+	if listener != nil {
+		identities = append(identities, vaultRouteIdentity{listener, x509.ExtKeyUsageServerAuth})
+	}
+	if actors != nil {
+		if !slices.Contains(peers, actors.PeerURI) {
+			peers = append(peers, actors.PeerURI)
+		}
+		identities = append(identities, vaultRouteIdentity{&actors.ClientCertificate, x509.ExtKeyUsageClientAuth})
+	}
+	if err := separateVaultRouteIdentities(peers, identities); err != nil {
+		return nil, nil, err
+	}
+	bindings, err := vaultgrant.NewRuntimeBindingClient(transport)
+	if err != nil {
+		return nil, nil, err
+	}
+	slots := make([]*vaultprojection.WorkloadSlot, 0, len(c.Workloads))
+	var closers []func()
+	closeSlots := func() {
+		for _, closeSlot := range closers {
+			closeSlot()
+		}
+	}
+	for _, w := range c.Workloads {
+		slot, closeSlot, err := c.openWorkloadSlot(w, bindings, peers, identities)
+		if err != nil {
+			closeSlots()
+			return nil, nil, err
+		}
+		closers = append(closers, closeSlot)
+		slots = append(slots, slot)
+	}
+	return slots, closeSlots, nil
 }
 
 func (c vaultProjectionOwnerConfig) projectionConfig() vaultprojection.Config {

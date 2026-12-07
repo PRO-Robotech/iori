@@ -100,6 +100,33 @@ func TestVaultMetadataRejectsUncertainProfileAndIdentity(t *testing.T) {
 	}
 }
 
+func TestVaultMetadataChecksTheExactInstalledAudienceSet(t *testing.T) {
+	key := metadataFixtureKey()
+	for _, tc := range []struct {
+		name      string
+		audiences []string
+		valid     bool
+	}{
+		{"equal reordered set", []string{"urn:vault:prod-job", "urn:vault:iori"}, true},
+		{"missing workload audience", []string{"urn:vault:iori"}, false},
+		{"unexpected audience", []string{"urn:vault:iori", "urn:vault:prod-job", "urn:vault:neighbor"}, false},
+		{"duplicate audience", []string{"urn:vault:prod-job", "urn:vault:prod-job"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			replies := metadataFixtureReplies(PolicyName(key))
+			replies[metadataFixtureProfile]["audiences"] = tc.audiences
+			client := newMetadataFixture(t, key, func(w http.ResponseWriter, r *http.Request) {
+				writeMetadataFixture(w, replies[r.URL.Path])
+			})
+			client.profile.Audience = ""
+			client.profile.Audiences = []string{"urn:vault:iori", "urn:vault:prod-job"}
+			if err := client.VerifyProfile(t.Context()); (err == nil) != tc.valid {
+				t.Fatalf("verify returned %v for %q", err, tc.audiences)
+			}
+		})
+	}
+}
+
 func TestVaultMetadataNamedPolicyRoundTrip(t *testing.T) {
 	key := metadataFixtureKey()
 	name := PolicyName(key)

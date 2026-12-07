@@ -131,20 +131,30 @@ func (c *WorkloadProjectionClient) ReadWorkloadProjection(ctx context.Context, q
 }
 
 func (c *WorkloadProjectionClient) accepts(query WorkloadProjectionQuery) bool {
-	return query.Scope.Valid() && query.Scope.InstallationID == c.installation && query.Scope.ClusterID == c.cluster &&
-		query.Vault == c.vault && query.Scope.VaultNamespace == c.vault.Namespace && jwsv1.ValidID(query.FenceTargetID) &&
+	return acceptsWorkloadProjection(query, c.installation, c.cluster, c.jobTarget, c.vault)
+}
+
+func acceptsWorkloadProjection(query WorkloadProjectionQuery, installation, cluster, jobTarget string, vault vaultkv.Endpoint) bool {
+	return query.Scope.Valid() && query.Scope.InstallationID == installation && query.Scope.ClusterID == cluster &&
+		query.Vault == vault && query.Scope.VaultNamespace == vault.Namespace && jwsv1.ValidID(query.FenceTargetID) &&
 		workloaddelivery.ValidMaterialDigest(query.ProtectedTargetsDigest) && workloaddelivery.ValidMaterialDigest(query.FenceInventoryDigest) &&
 		workloaddelivery.ValidMaterialDigest(query.MaterialDigest) && workloaddelivery.ValidMaterialDigest(query.ACLDigest) &&
 		workloaddelivery.ValidSubjectTokenAudience(query.VaultAudience) && jwsv1.ValidID(query.ServiceAccountID) &&
-		jwsv1.ValidID(query.ClientID) && c.acceptsJobProjection(query)
+		jwsv1.ValidID(query.ClientID) && acceptsJobProjection(query, jobTarget)
 }
 
-func (c *WorkloadProjectionClient) acceptsJobProjection(query WorkloadProjectionQuery) bool {
-	if c.jobTarget == "" {
+func acceptsJobProjection(query WorkloadProjectionQuery, jobTarget string) bool {
+	if jobTarget == "" {
 		return query.Job == (workloadgrant.JobProvenance{})
 	}
 	digest, ok := jobProjectionFenceDigest(query)
-	return ok && query.Job.TargetID == c.jobTarget && digest == query.FenceInventoryDigest
+	return ok && query.Job.TargetID == jobTarget && digest == query.FenceInventoryDigest
+}
+
+// WorkloadJobFenceDigest computes the protocol commitment to the exact Job
+// coordinates in query.
+func WorkloadJobFenceDigest(query WorkloadProjectionQuery) (string, bool) {
+	return jobProjectionFenceDigest(query)
 }
 
 func jobProjectionFenceDigest(query WorkloadProjectionQuery) (string, bool) {

@@ -114,6 +114,7 @@ func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, erro
 	}
 	client.profile.SupportedAlgorithms = slices.Clone(cfg.Profile.SupportedAlgorithms)
 	slices.Sort(client.profile.SupportedAlgorithms)
+	client.profile.Audiences = slices.Clone(cfg.Profile.Audiences)
 	seenEntityIDs := make(map[string]bool, len(cfg.SubjectEntityIDs))
 	seenOAuthSubjects := make(map[string]bool, len(cfg.SubjectEntityIDs))
 	for subject, entityID := range cfg.SubjectEntityIDs {

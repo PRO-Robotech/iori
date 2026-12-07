@@ -34,7 +34,9 @@ func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaul
 	if err != nil {
 		return nil, fmt.Errorf("configure Vault projection authority: %w", err)
 	}
-	handler, err := vaultgrant.NewProjectionAuthorityHandler(authority, cfg.Handler)
+	handlerConfig := cfg.Handler
+	handlerConfig.WorkloadVaultNamespace = profile.Transport.Namespace
+	handler, err := vaultgrant.NewProjectionAuthorityHandler(authority, handlerConfig)
 	if err != nil {
 		return nil, fmt.Errorf("configure Vault projection authority listener: %w", err)
 	}
