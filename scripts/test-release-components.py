@@ -41,6 +41,7 @@ RETIRED_ROUTE_MOUNT = "/var/run/iori/retired-route-owner"
 ROUTE_EFFECT_OWNER = "iori-route-effect-owner"
 VAULT_ROUTE = "iori-vault-route"
 VAULT_ROUTE_MOUNT = "/var/run/iori/vault-route"
+WORKLOAD_DELIVERY_OWNER = "iori-workload-delivery-owner"
 RUNTIME_GUARD = "iori-runtime-guard"
 RUNTIME_GUARD_PATH = "bin/iori-runtime-guard"
 JOB_CONTRACTS = {
@@ -68,6 +69,7 @@ V15_COMPONENTS = (*V14_COMPONENTS, RETIRED_ROUTE_OWNER)
 V16_COMPONENTS = (*V15_COMPONENTS, ROUTE_EFFECT_OWNER)
 V17_COMPONENTS = (*V16_COMPONENTS, RUNTIME_GUARD)
 V18_COMPONENTS = (*V17_COMPONENTS, VAULT_ROUTE)
+V19_COMPONENTS = (*V18_COMPONENTS, WORKLOAD_DELIVERY_OWNER)
 
 
 class ReleaseComponentsTest(unittest.TestCase):
@@ -82,7 +84,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         (self.bundle / "evidence").mkdir(parents=True)
         (self.bundle / "contracts").mkdir()
         (self.bundle / "contracts/iori.pb").write_bytes(b"fixture descriptor\n")
-        for name in V18_COMPONENTS:
+        for name in V19_COMPONENTS:
             if name == LAUNCH_INIT:
                 continue
             (binaries / name).write_text(f"fixture executable for {name}\n", encoding="ascii")
@@ -128,7 +130,14 @@ class ReleaseComponentsTest(unittest.TestCase):
             contract = self.metadata["contracts"].pop(name)
             (self.bundle / contract["path"]).unlink()
 
+    def downgrade_to_v18(self):
+        self.remove_component(WORKLOAD_DELIVERY_OWNER)
+        self.metadata["version"] = 18
+        self.update_bundle()
+
     def downgrade_to_v17(self):
+        if WORKLOAD_DELIVERY_OWNER in self.metadata["components"]:
+            self.downgrade_to_v18()
         self.remove_component(VAULT_ROUTE)
         del self.metadata["contracts"]["vaultRouteAttempts"]
         (self.bundle / VAULT_ROUTE_ATTEMPTS_CONTRACT).unlink()
@@ -384,6 +393,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected release components", self.render().stderr)
 
     def test_v18_includes_verified_vault_route_image_and_attempts_ddl(self):
+        self.downgrade_to_v18()
         self.assert_verified_image_without_native_install(VAULT_ROUTE, 18, V18_COMPONENTS)
         self.assert_verified_image_and_database_contract(VAULT_ROUTE, VAULT_ROUTE_ATTEMPTS_CONTRACT,
                                                          "20261207010000_vault_route_attempts.sql", "vaultRouteAttempts")
@@ -393,6 +403,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_requires_and_verifies_contract(VAULT_ROUTE_ATTEMPTS_CONTRACT, "vaultRouteAttempts")
 
     def test_v17_rejects_v18_vault_route_attempts_ddl(self):
+        self.downgrade_to_v18()
         self.remove_component(VAULT_ROUTE)
         self.metadata["version"] = 17
         self.update_bundle()
@@ -411,6 +422,10 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.metadata["version"] = 18
         self.update_bundle()
         self.assertIn("unexpected release components", self.verify().stderr)
+
+    def test_v19_includes_verified_workload_delivery_image(self):
+        self.assert_verified_image_without_native_install(WORKLOAD_DELIVERY_OWNER, 19, V19_COMPONENTS)
+        self.assert_rejects_changed_runtime_after_rehashing_oci_graph(WORKLOAD_DELIVERY_OWNER, invalid_arg="--config")
 
     def test_v14_contains_verified_placement_owner_image_without_native_install(self):
         self.downgrade_to_v14()
@@ -635,7 +650,7 @@ class ReleaseComponentsTest(unittest.TestCase):
             with self.subTest(changed=changed):
                 config["config"] = {**runtime, **changed}
                 self.update_image(component, index, manifest, config)
-                help_images = (API, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER, VAULT_ROUTE)
+                help_images = (API, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER, VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER)
                 field = "default command" if component in help_images and "Cmd" in changed else "runtime"
                 self.assertIn(f"invalid OCI {field}: {component}", self.verify().stderr)
 
@@ -903,7 +918,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (19, "18", 18.0, True):
+        for version in (20, "19", 19.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -1243,6 +1258,32 @@ class ReleaseComponentsTest(unittest.TestCase):
                 "podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-api"}},
             }],
         }])
+
+    def test_v19_renders_both_separate_workload_services_with_readonly_audit(self):
+        for operation, component, flag, mount in (
+            ("workload-delivery-owner", WORKLOAD_DELIVERY_OWNER, "--config", "/var/run/iori/workload-delivery-owner"),
+            ("vault-workload-route", VAULT_ROUTE, "--workload-config", "/var/run/iori/vault-workload-route"),
+        ):
+            with self.subTest(operation=operation):
+                result = self.render(operation, "--secret", "workload-material-v1", "--audit-claim", "cluster-a-metadata",
+                                     "--peer", "control:role=workload-reader")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                policy, deployment, service = json.loads(result.stdout)["items"]
+                pod = deployment["spec"]["template"]["spec"]
+                container, = pod["containers"]
+                digest = self.metadata["components"][component]["digest"]
+                self.assertEqual(container["image"], f"registry.example/iori-{operation}@{digest}")
+                self.assertEqual(container["args"], [flag, f"{mount}/config.json"])
+                self.assertIn({"name": "pod-audit", "mountPath": "/var/run/iori/pod-audit", "readOnly": True}, container["volumeMounts"])
+                self.assertIn({"name": "pod-audit", "persistentVolumeClaim": {"claimName": "cluster-a-metadata", "readOnly": True}},
+                              pod["volumes"])
+                self.assertFalse(pod["automountServiceAccountToken"])
+                self.assertEqual(len(policy["spec"]["ingress"]), 1)
+                self.assertEqual(service["spec"]["type"], "ClusterIP")
+        self.downgrade_to_v18()
+        result = self.render("vault-workload-route", "--secret", "workload-material-v1", "--audit-claim", "cluster-a-metadata")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("version 19 or later", result.stderr)
 
     def test_placement_owner_renders_single_private_service_and_immutable_profile_rollout(self):
         result = self.render("placement-owner", "--secret", "placement-material-v1", "--pull-secret", "registry-auth")
@@ -1598,7 +1639,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component(V17_COMPONENTS)
 
     def test_v18_signed_evidence_requires_vault_route_sbom_and_provenance(self):
+        self.downgrade_to_v18()
         self.assert_signed_evidence_requires_component(V18_COMPONENTS)
+
+    def test_v19_signed_evidence_requires_workload_delivery_owner(self):
+        self.assert_signed_evidence_requires_component(V19_COMPONENTS)
 
     def assert_provenance_binds_image_name_and_manifest_digest(self, component, other_name, other_digest):
         verify_statement = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["verify_statement"]
@@ -1737,7 +1782,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_build_scans_every_component(V17_COMPONENTS)
 
     def test_v18_sbom_build_scans_every_component(self):
+        self.downgrade_to_v18()
         self.assert_sbom_build_scans_every_component(V18_COMPONENTS)
+
+    def test_v19_sbom_build_scans_every_component(self):
+        self.assert_sbom_build_scans_every_component(V19_COMPONENTS)
 
     def assert_sbom_reconciles_go_target_under_image_subject(self, component, command):
         generate = runpy.run_path(str(SCRIPTS / "build-release-sbom.py"))["generate"]

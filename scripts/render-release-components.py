@@ -22,6 +22,7 @@ PLACEMENT_OWNER = "iori-placement-owner"
 RETIRED_ROUTE_OWNER = "iori-retired-route-owner"
 ROUTE_EFFECT_OWNER = "iori-route-effect-owner"
 VAULT_ROUTE = "iori-vault-route"
+WORKLOAD_DELIVERY_OWNER = "iori-workload-delivery-owner"
 LAUNCH_ADMISSION = "iori-launch-admission"
 WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
 WORKLOAD_EFFECT_OWNER = "iori-workload-effect-owner"
@@ -56,6 +57,7 @@ RENDERABLE_IMAGES = {
     16: V16_IMAGES,
     17: V16_IMAGES,
     18: V16_IMAGES | {VAULT_ROUTE},
+    19: V16_IMAGES | {VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER},
 }
 V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
 V17_NATIVE_COMPONENTS = V7_NATIVE_COMPONENTS | {"iori-runtime-guard"}
@@ -63,7 +65,7 @@ NATIVE_COMPONENTS = {
     6: {"iori", "iori-admin"}, 7: V7_NATIVE_COMPONENTS, 8: V7_NATIVE_COMPONENTS, 9: V7_NATIVE_COMPONENTS,
     10: V7_NATIVE_COMPONENTS, 11: V7_NATIVE_COMPONENTS, 12: V7_NATIVE_COMPONENTS, 13: V7_NATIVE_COMPONENTS,
     14: V7_NATIVE_COMPONENTS, 15: V7_NATIVE_COMPONENTS, 16: V7_NATIVE_COMPONENTS,
-    17: V17_NATIVE_COMPONENTS, 18: V17_NATIVE_COMPONENTS,
+    17: V17_NATIVE_COMPONENTS, 18: V17_NATIVE_COMPONENTS, 19: V17_NATIVE_COMPONENTS,
 }
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"
@@ -82,6 +84,9 @@ REGISTRY_OWNER_MOUNT = "/var/run/iori/registry-owner"
 WAL_OWNER_MOUNT = "/var/run/iori/wal-owner"
 VAULT_ROLE_OWNER_MOUNT = "/var/run/iori/vault-role-owner"
 VAULT_ROUTE_MOUNT = "/var/run/iori/vault-route"
+VAULT_WORKLOAD_ROUTE_MOUNT = "/var/run/iori/vault-workload-route"
+WORKLOAD_DELIVERY_MOUNT = "/var/run/iori/workload-delivery-owner"
+POD_AUDIT_MOUNT = "/var/run/iori/pod-audit"
 WORKLOAD_READBACK_MOUNT = "/var/run/iori/workload-readback"
 WORKLOAD_PLAN_OWNER_MOUNT = "/var/run/iori/workload-plan-owner"
 WORKLOAD_EFFECT_OWNER_MOUNT = "/var/run/iori/workload-effect-owner"
@@ -164,7 +169,7 @@ def image_repository(value):
     return value
 
 
-def release_image(path, component):
+def release_image(path, component, minimum_version=1):
     def unique_object(pairs):
         result = dict(pairs)
         if len(result) != len(pairs):
@@ -186,6 +191,8 @@ def release_image(path, component):
         raise ValueError("unexpected release components")
     if component not in images:
         raise ValueError(f"{component} is absent from component release metadata version {version}")
+    if version < minimum_version:
+        raise ValueError(f"service requires component release metadata version {minimum_version} or later")
 
     revision = release["sourceRevision"]
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
@@ -282,8 +289,8 @@ def workload_service(args, revision, digest):
     return https_service(args, revision, digest, ports=(("reader", 8443, 8443), ("publisher", 9443, 9443)))
 
 
-def vault_route_service(args, revision, digest):
-    resources = https_service(args, revision, digest)
+def vault_route_service(args, revision, digest, *, config_option="--config"):
+    resources = https_service(args, revision, digest, config_option=config_option)
     deployment = resources["items"][0]
     pod = deployment["spec"]["template"]["spec"]
     pod.update({
@@ -304,6 +311,19 @@ def vault_route_service(args, revision, digest):
             ] if args.peer else [],
         },
     })
+    return resources
+
+
+def protected_workload_service(args, revision, digest):
+    resources = vault_route_service(args, revision, digest, config_option=args.config_option)
+    pod = resources["items"][1]["spec"]["template"]["spec"]
+    pod["volumes"].append({"name": "pod-audit", "persistentVolumeClaim": {"claimName": args.audit_claim, "readOnly": True}})
+    container = pod["containers"][0]
+    container["volumeMounts"].append({"name": "pod-audit", "mountPath": POD_AUDIT_MOUNT, "readOnly": True})
+    container["resources"] = {
+        "requests": {"cpu": "100m", "memory": "64Mi"},
+        "limits": {"cpu": "1", "memory": "512Mi"},
+    }
     return resources
 
 
@@ -565,6 +585,25 @@ def main():
     vault_route_parser.add_argument("--secret", type=secret_name, required=True,
                                     help="operator-created versioned Secret containing config.json and referenced files")
     vault_route_parser.set_defaults(service_type="ClusterIP", mount=VAULT_ROUTE_MOUNT, config_file="config.json")
+    delivery_parser = subparsers.add_parser(
+        "workload-delivery-owner", help="render the private bound-Pod delivery owner with read-only audit access",
+    )
+    workload_vault_parser = subparsers.add_parser(
+        "vault-workload-route", help="render the private workload Vault route with read-only audit access",
+    )
+    for workload, name, mount, config_option in (
+        (delivery_parser, WORKLOAD_DELIVERY_OWNER, WORKLOAD_DELIVERY_MOUNT, "--config"),
+        (workload_vault_parser, "iori-vault-workload-route", VAULT_WORKLOAD_ROUTE_MOUNT, "--workload-config"),
+    ):
+        workload.add_argument("--name", type=service_name, default=name)
+        workload.add_argument("--peer", type=network_peer, action="append", default=[],
+                              metavar="NAMESPACE:LABEL=VALUE", help="allow selected pods to reach the private listener")
+        workload.add_argument("--secret", type=secret_name, required=True,
+                              help="operator-created versioned Secret containing configuration and credentials")
+        workload.add_argument("--audit-claim", type=secret_name, required=True,
+                              help="existing read-only claim supplied by the trusted Kubernetes Metadata audit sink")
+        workload.set_defaults(service_type="ClusterIP", mount=mount, config_file="config.json",
+                              config_option=config_option, minimum_release_version=19)
     workload_parser = subparsers.add_parser("workload-readback", help="render the private workload reader and snapshot publisher")
     workload_plans_parser = subparsers.add_parser(
         "workload-plan-owner", help="render the private workload plan reader and publisher",
@@ -627,6 +666,8 @@ def main():
         (wal_parser, "iori-wal-owner", wal_owner),
         (vault_parser, "iori-vault-role-owner", https_service),
         (vault_route_parser, VAULT_ROUTE, vault_route_service),
+        (delivery_parser, WORKLOAD_DELIVERY_OWNER, protected_workload_service),
+        (workload_vault_parser, VAULT_ROUTE, protected_workload_service),
         (workload_parser, "iori-workload-readback", workload_service),
         (workload_plans_parser, WORKLOAD_PLAN_OWNER, workload_service),
         (workload_effect_parser, WORKLOAD_EFFECT_OWNER, workload_effect_owner),
@@ -638,7 +679,8 @@ def main():
         subparser.add_argument("--release", type=Path, required=True)
         subparser.add_argument("--namespace", type=namespace_name, required=True)
         subparser.add_argument("--image-repository", type=image_repository, required=True, metavar="REGISTRY/PATH")
-        if subparser not in (api_parser, placement_parser, retired_route_parser, route_effect_parser, vault_route_parser):
+        if subparser not in (api_parser, placement_parser, retired_route_parser, route_effect_parser, vault_route_parser,
+                             delivery_parser, workload_vault_parser):
             subparser.add_argument("--secret", type=secret_name, default=f"{component}-material")
         subparser.add_argument("--pull-secret", type=secret_name, help="Secret for private registry image pulls")
         subparser.set_defaults(component=component, render=render)
@@ -647,7 +689,7 @@ def main():
     if args.operation in effect_parsers and bool(args.service_account) != bool(args.kubernetes_token_audience):
         effect_parsers[args.operation].error("--service-account and --kubernetes-token-audience must be set together")
     try:
-        revision, digest = release_image(args.release, args.component)
+        revision, digest = release_image(args.release, args.component, getattr(args, "minimum_release_version", 1))
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"invalid release metadata: {error}\n")
     json.dump(args.render(args, revision, digest), sys.stdout, indent=2)

@@ -387,6 +387,38 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-vault-route
 
 Разрешите прикладной трафик к Vault только от маршрута. Допуск к его входу закрепите за Iori API и проверьте отказ с чужим клиентским сертификатом. Приёмка также проверяет попытку обращения непосредственно к KV, потерю WAL после погашения, повтор доказательства на другой реплике и отказ сразу после отзыва права в Kaname. [Сценарии D5](../product/production/quality.md#живые-условия-d1d6-и-сквозные-прогоны)
 
+### Защищённая доставка значений в workload
+
+Пакет v19 содержит `iori-workload-delivery-owner --config` для HTTPS-запросов launcher и режим `iori-vault-route --workload-config` для отдельных mTLS-служб доступа к Vault. Слушатели используют TLS 1.3. Launcher предъявляет владельцу доставки две проекции токена конкретного Pod. Маршрут принимает сертификат владельца доставки и отдельное доказательство на каждое чтение. В Kaname зарегистрируйте штатную федеративную идентичность ServiceAccount и аудиторию ресурса. Источник применённой ACL обслуживает отдельный mTLS-протокол проекции. [Контракт доставки](../product/production/vault-contract.md#прямая-доставка-значений-в-pod)
+
+| Настройки | Что закрепить |
+|---|---|
+| Обе службы | `version=1`, `installationId`, `listen.address=:8443`, `timeout` до `3s`, `kanameIssuer` и `kaname`. Пара `kaname.serviceAccountClients` совпадает с `observation.clientId` и `observation.serviceAccountId`. Используйте отдельные TLS-удостоверения служб. |
+| `observation` | `workloadOwnerId`, `targetId`, `slot` с точными Account, Project, Application, Environment и UID Deployment, Namespace и ServiceAccount. В `controller` используйте удостоверение чтения `GetTarget`. `planOwner`, `profileOwner`, `fenceOwner` и `projectionOwner` используют отдельные клиентские сертификаты. `profileOwner` читает утверждённый план с проверкой живого материала ConfigMap. `material` закрепляет digest CA и origin владельца доставки, issuer и идентичность workload. |
+| Владелец доставки | `kanameTokenCaFile`, `tokenReview.issuer` и отдельный `tokenReview.credentialFile` с `create` для `tokenreviews`. `profileId`, `profileDigest` и `observationVault` связывают службу с планом и Vault. Каждая запись `routes` задаёт точный `kvMount`, mTLS `guard`, `proofAudience` и отдельный Ed25519 `signer`. [Схема владельца доставки](../../internal/apiconfig/workload_delivery_owner_linux.go) |
+| Маршрут workload | `callerUri` закрепляет SPIFFE URI клиента из `routes[].guard`. `vault` закрепляет точные origin, namespace, mount, CA и digest профиля. В `proof` укажите `profileId`, `audience` и открытый `key`, соответствующий `signer` владельца доставки. `database` и `wal` используют авторитетный общий журнал попыток установки. [Схема маршрута workload](../../internal/apiconfig/vault_workload_route_linux.go) |
+
+Дайте наблюдателям `list` и `get` для Pod в закреплённом Namespace, `get` для Namespace, ServiceAccount, ReplicaSet и Deployment. Читатель материала использует отдельное удостоверение с `get` для закреплённого ConfigMap и объектов идентичности. В `audit.path` укажите активный файл доверенного Metadata-аудита CREATE Pod под `/var/run/iori/pod-audit`. Владелец аудита обеспечивает retention записей CREATE активных Pod и обычный файл с владельцем root или UID наблюдателя. Службы монтируют уже подготовленный PVC только для чтения.
+
+```bash
+python3 scripts/render-release-components.py vault-workload-route \
+  --release "$IORI_BUNDLE/release.json" --namespace "$IORI_NAMESPACE" \
+  --image-repository "$IORI_VAULT_ROUTE_IMAGE_REPOSITORY" \
+  --secret "$IORI_WORKLOAD_ROUTE_SECRET" --audit-claim "$IORI_POD_AUDIT_CLAIM" \
+  --peer "$IORI_NAMESPACE:app.kubernetes.io/instance=iori-workload-delivery-owner" \
+  > "$IORI_WORKLOAD_ROUTE_MANIFEST"
+python3 scripts/render-release-components.py workload-delivery-owner \
+  --release "$IORI_BUNDLE/release.json" --namespace "$IORI_NAMESPACE" \
+  --image-repository "$IORI_WORKLOAD_DELIVERY_IMAGE_REPOSITORY" \
+  --secret "$IORI_WORKLOAD_DELIVERY_SECRET" --audit-claim "$IORI_POD_AUDIT_CLAIM" \
+  --peer "$IORI_WORKLOAD_PEER" > "$IORI_WORKLOAD_DELIVERY_MANIFEST"
+kubectl apply -f "$IORI_WORKLOAD_ROUTE_MANIFEST" -f "$IORI_WORKLOAD_DELIVERY_MANIFEST"
+kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-vault-workload-route
+kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-delivery-owner
+```
+
+Привяжите HTTPS origin и CA владельца доставки в материал утверждённого плана. Для нескольких KV mounts установите маршрут с собственным endpoint на каждый mount. Владелец ACL подтверждает одну ожидаемую пару ревизии и digest плана для каждого разрешённого endpoint отдельно. Сквозная проверка фиксирует нативный Pod, чтение точных версий и отказ другой ревизии, Vault endpoint и отозванному субъекту. [Условия D6](../product/production/quality.md#живые-условия-d1d6-и-сквозные-прогоны)
+
 ### Владелец подтверждения роли Vault
 
 Этот компонент обслуживает лабораторный JWT login. Production API использует внешнего владельца проекции на отдельном mTLS-стыке. [Прямой профиль](api.md#прямой-профиль-vault)
