@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"io"
 	"os"
 	"path/filepath"
@@ -31,9 +32,12 @@ const maxMetadataAuditFileBytes = 32 << 20
 // Each lookup scans at most 32 MiB of the active file and returns only the
 // exact matching record. Size the log rotation below this limit and retain
 // each running Pod's CREATE in the active file for as long as it is observed.
-// Concurrent file changes cause a failed lookup that may be retried. After
-// rotation or eviction, older evidence becomes unavailable. Rotated backups,
-// stdout, forwarded logs, and request/response logging are outside this profile.
+// Each lookup uses the complete prefix captured on open. Concurrent appends to
+// the same file are accepted after verifying that prefix again. A changed
+// prefix, incomplete record at the boundary or replacement fails the lookup.
+// After rotation or eviction, older evidence becomes unavailable. Rotated
+// backups, stdout, forwarded logs, and request/response logging are outside this
+// profile.
 type MetadataAuditFile struct {
 	path     string
 	selector *kubeobserve.MetadataPodCreateSelector
@@ -71,22 +75,53 @@ func (a *MetadataAuditFile) ReadPodCreateAudit(ctx context.Context, uid kubeobse
 		return nil, err
 	}
 	defer file.Close()
-	raw, err := a.readRecord(ctx, io.NewSectionReader(file, 0, before.Size), uid)
+	prefix := sha256.New()
+	section := io.NewSectionReader(file, 0, before.Size)
+	raw, err := a.readRecord(ctx, io.TeeReader(section, prefix), uid)
 	if err != nil {
 		return nil, err
 	}
-	// Reopen through the whole trusted path to detect replacement of either
-	// the file or its parent during the read. Atime may change during reading.
-	current, after, err := openMetadataAuditFile(a.path)
-	if err == nil {
-		_ = current.Close()
-	}
-	if err != nil || before.Dev != after.Dev || before.Ino != after.Ino || before.Size != after.Size ||
-		before.Mtim != after.Mtim || before.Ctim != after.Ctim || ctx.Err() != nil {
+	if !a.confirmPrefix(ctx, before, prefix.Sum(nil)) {
 		clear(raw)
 		return nil, ErrLaunchUnavailable
 	}
 	return raw, nil
+}
+
+func (a *MetadataAuditFile) confirmPrefix(ctx context.Context, before unix.Stat_t, digest []byte) bool {
+	// Reopen through the whole trusted path to detect replacement of either
+	// the file or its parent during the read. Atime may change during reading.
+	current, after, err := openMetadataAuditFile(a.path)
+	if err != nil {
+		return false
+	}
+	defer current.Close()
+	if !sameMetadataAuditInode(before, after) || after.Size < before.Size || ctx.Err() != nil {
+		return false
+	}
+	if after.Size == before.Size {
+		return before.Mtim == after.Mtim && before.Ctim == after.Ctim
+	}
+
+	// A growing file may have been overwritten as well. Confirm that the
+	// complete prefix still has the bytes used to select the evidence.
+	prefix := sha256.New()
+	count, err := io.Copy(prefix, io.NewSectionReader(current, 0, before.Size))
+	if err != nil || count != before.Size || !bytes.Equal(prefix.Sum(nil), digest) || ctx.Err() != nil {
+		return false
+	}
+	last, final, err := openMetadataAuditFile(a.path)
+	if err != nil {
+		return false
+	}
+	_ = last.Close()
+	return sameMetadataAuditInode(after, final) && final.Size >= after.Size && ctx.Err() == nil &&
+		(final.Size > after.Size || final.Mtim == after.Mtim && final.Ctim == after.Ctim)
+}
+
+func sameMetadataAuditInode(first, second unix.Stat_t) bool {
+	return first.Dev == second.Dev && first.Ino == second.Ino && first.Mode == second.Mode &&
+		first.Uid == second.Uid && first.Gid == second.Gid
 }
 
 func (a *MetadataAuditFile) readRecord(ctx context.Context, source io.Reader, uid kubeobserve.UID) ([]byte, error) {

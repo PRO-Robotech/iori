@@ -5,6 +5,7 @@ package workloadobservation
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -195,5 +196,58 @@ func TestMetadataAuditFileRequiresTrustedActivePath(t *testing.T) {
 		if got, err := NewMetadataAuditFile(unsafePath, auditFileWebhook, auditFileNamespace, auditFileCreator); got != nil || !errors.Is(err, ErrLaunchUnavailable) {
 			t.Fatalf("unsafe source path was accepted: %v", err)
 		}
+	}
+}
+
+func TestMetadataAuditFileAcceptsGrowthWithUnchangedPrefix(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		rewritePrefix bool
+		rotate        bool
+		want          bool
+	}{
+		{name: "unrelated record appended", want: true},
+		{name: "changed prefix and appended record", rewritePrefix: true},
+		{name: "replaced with same prefix and appended record", rotate: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(metadataFixtureDir(t), "active.jsonl")
+			record := metadataAuditEvent(auditFileUID)
+			prefix := record + "\n"
+			writeMetadataAudit(t, path, prefix)
+			audit := metadataAuditFile(t, path)
+			file, before, err := openMetadataAuditFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			got, err := audit.readRecord(t.Context(), file, auditFileUID)
+			if err != nil || string(got) != record {
+				t.Fatalf("capture original record: %v", err)
+			}
+			clear(got)
+			digest := sha256.Sum256([]byte(prefix))
+			if test.rotate {
+				if err := os.Rename(path, path+".old"); err != nil {
+					t.Fatal(err)
+				}
+				writeMetadataAudit(t, path, prefix)
+			}
+			if test.rewritePrefix {
+				writeMetadataAudit(t, path, strings.Replace(prefix, "34f954a8", "cdb4fa41", 1))
+			}
+			suffix := strings.Replace(metadataAuditEvent(auditFileForeignUID), "34f954a8", "9d3ae34e", 1) + "\n"
+			writer, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = writer.WriteString(suffix)
+			if closeErr := writer.Close(); err != nil || closeErr != nil {
+				t.Fatalf("append audit record: %v / %v", err, closeErr)
+			}
+			if confirmed := audit.confirmPrefix(t.Context(), before, digest[:]); confirmed != test.want {
+				t.Fatalf("confirmed = %t, want %t", confirmed, test.want)
+			}
+		})
 	}
 }
