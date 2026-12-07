@@ -6,6 +6,10 @@
 проверки по [контракту API](../../docs/product/production/api-contract.md) и
 [контракту интеграции](../../docs/product/production/integration-contracts.md).
 
+Kaname обрабатывает каталог Iori, назначения и обычных OAuth-клиентов.
+Внешний провижионер Iori связывает эти решения IAM с политиками Vault.
+[Граница интеграции](../../docs/product/production/vault-contract.md#роли-и-удостоверения)
+
 ## Локальная проверка
 
 Из корня Iori, с локальным клоном Kaname, который содержит закреплённый коммит.
@@ -74,7 +78,7 @@ Project используются для просмотра списка прил
 | Писатель Kaname | Профиль `module-writer` Iori и `fga_writer` на точном Account. Регистрация использует только структурный указатель из каталога. |
 | Создатель и поддержка | Для точных черновиков Application действуют `editor` сохранённого создателя и `admin` допущенной поддержки на Project. Для черновика Environment действуют `readdraft` сохранённого создателя и `supportdraft` допущенной поддержки на исходном Application. Поддержка проходит отдельные условия точечного доступа и аудита. |
 | Контроллер | Отдельные `readcontrollertarget`, `reportassignmentbarrier` и `reportstatus` на конкретном Environment для ServiceAccount. Приватный список требует также `v_get` на Project. Каждый вызов проходит профиль mTLS и подходящее текущее назначение. |
-| Пользователь Vault | Отдельное `readsecretvalue` на Secret, отдельное `readconfigvalues` вместе с `readconfig` на Config при `includeValues=true`. Для ссылки действуют `writespec` на Environment и точное `usesecret` или `useconfig` на объекте привязки. Решение и делегирование Vault относятся к исходному субъекту и точной версии. |
+| Пользователь Secret и Config | Отдельное `readsecretvalue` на Secret, отдельное `readconfigvalues` вместе с `readconfig` на Config при `includeValues=true`. Для ссылки действуют `writespec` на Environment и точное `usesecret` или `useconfig` на объекте привязки. Kaname проверяет право исходного субъекта на прикладной ресурс. |
 | Оператор обслуживания | `closevaultintent` на Environment и отдельное удостоверение закрытого контура для точного намерения. |
 
 Живая приёмка D2 отдельно подтверждает Plan/Apply, действующую редакцию и digest,
