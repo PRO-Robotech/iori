@@ -19,6 +19,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 // PolicyName is the stable Vault policy slot for one subject in one installed
@@ -54,13 +55,13 @@ type compiledProjection struct {
 	policy string
 }
 
-func compileProjection(desired Desired, mount string) (compiledProjection, bool) {
+func compileProjection(desired Desired, mount string, databaseMounts ...string) (compiledProjection, bool) {
 	if !desired.Key.Valid() || !jwsv1.ValidID(desired.EntityID) {
 		return compiledProjection{}, false
 	}
 	acl := aclPolicy{Paths: make(map[string]policyRule)}
 	for _, rule := range desired.Rules {
-		if !validKVRule(mount, rule) {
+		if !validProjectionRule(mount, databaseMounts, rule) {
 			return compiledProjection{}, false
 		}
 		entry := acl.Paths[rule.Path]
@@ -94,7 +95,7 @@ func canonicalPolicy(acl aclPolicy) (string, error) {
 	return string(canonical), err
 }
 
-func decodeNativePolicy(raw, mount string) (aclPolicy, bool) {
+func decodeNativePolicy(raw, mount string, databaseMounts ...string) (aclPolicy, bool) {
 	canonical, err := jcs.Transform([]byte(raw))
 	var acl aclPolicy
 	if err != nil || !jwsv1.DecodeCanonical(canonical, &acl) || acl.Paths == nil {
@@ -105,13 +106,24 @@ func decodeNativePolicy(raw, mount string) (aclPolicy, bool) {
 			return aclPolicy{}, false
 		}
 		for i, capability := range rule.Capabilities {
-			if !validKVRule(mount, vaultgrant.ACLProfile{Path: path, Capability: capability}) ||
+			if !validProjectionRule(mount, databaseMounts, vaultgrant.ACLProfile{Path: path, Capability: capability}) ||
 				(i > 0 && capability == rule.Capabilities[i-1]) {
 				return aclPolicy{}, false
 			}
 		}
 	}
 	return acl, true
+}
+
+func validProjectionRule(mount string, databaseMounts []string, rule vaultgrant.ACLProfile) bool {
+	return validKVRule(mount, rule) || validDatabaseRule(databaseMounts, rule)
+}
+
+func validDatabaseRule(mounts []string, rule vaultgrant.ACLProfile) bool {
+	mount, _, found := strings.Cut(rule.Path, "/data/")
+	// ACLs cover a literal path. The guarded operation checks the actual version.
+	return found && rule.Capability == "read" && slices.Contains(mounts, mount) &&
+		(workloaddelivery.Reference{Path: rule.Path, Version: "1"}).Valid()
 }
 
 func validKVRule(mount string, rule vaultgrant.ACLProfile) bool {

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/referencemeta"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/vaultprojection"
@@ -30,6 +31,7 @@ type vaultProjectionOwnerConfig struct {
 	WAL            WALConfig                `json:"wal"`
 	Authority      ReadOwner                `json:"candidateAuthority"`
 	Runtime        *ReadOwner               `json:"runtimeBindingAuthority,omitempty"`
+	DatabaseOwner  *ReadOwner               `json:"databaseBindingAuthority,omitempty"`
 	Vault          projectionOwnerVault     `json:"vault"`
 	Proof          *projectionOwnerProof    `json:"proof,omitempty"`
 	CatalogFile    string                   `json:"catalogFile,omitempty"`
@@ -40,6 +42,7 @@ type projectionOwnerVault struct {
 	Origin               string                            `json:"origin"`
 	Namespace            string                            `json:"namespace"`
 	KVMount              string                            `json:"kvMount"`
+	DatabaseKVMounts     []string                          `json:"databaseKvMounts,omitempty"`
 	CAFile               string                            `json:"caFile"`
 	MetadataTokenFile    string                            `json:"metadataTokenFile"`
 	ProfileReadTokenFile string                            `json:"profileReadTokenFile"`
@@ -309,8 +312,8 @@ func (c vaultProjectionOwnerConfig) projectionAuthorityTransport(owner ReadOwner
 
 func (c vaultProjectionOwnerConfig) openWorkloadSlots(reserved []string, actors *ownerhttp.Config, listener *tls.Certificate) ([]*vaultprojection.WorkloadSlot, func(), error) {
 	if len(c.Workloads) == 0 {
-		if c.Runtime != nil {
-			return nil, nil, errors.New("Vault runtime binding authority requires an installed workload slot")
+		if c.Runtime != nil || c.DatabaseOwner != nil || len(c.Vault.DatabaseKVMounts) != 0 {
+			return nil, nil, errors.New("Vault binding authorities and database mounts require an installed workload slot")
 		}
 		return nil, func() {}, nil
 	}
@@ -339,6 +342,28 @@ func (c vaultProjectionOwnerConfig) openWorkloadSlots(reserved []string, actors 
 		}
 		identities = append(identities, vaultRouteIdentity{&actors.ClientCertificate, x509.ExtKeyUsageClientAuth})
 	}
+	var database vaultprojection.DatabaseBindingAuthority
+	if (c.DatabaseOwner == nil) != (len(c.Vault.DatabaseKVMounts) == 0) {
+		return nil, nil, errors.New("Vault database mounts require a pinned database binding authority")
+	}
+	if c.DatabaseOwner != nil {
+		owner := *c.DatabaseOwner
+		if !exactHTTPSOrigin(owner.Origin) || owner.Origin == c.Runtime.Origin || owner.Origin == c.Authority.Origin || owner.Origin == c.Vault.Origin {
+			return nil, nil, errors.New("Vault database bindings require an independent owner origin")
+		}
+		peers = append(peers, owner.PeerURI)
+		dbTransport, err := c.projectionAuthorityTransport(owner, peers)
+		if err != nil {
+			return nil, nil, err
+		}
+		identities = append(identities, vaultRouteIdentity{&dbTransport.ClientCertificate, x509.ExtKeyUsageClientAuth})
+		database, err = referencemeta.NewDatabaseWorkloadClient(referencemeta.DatabaseWorkloadConfig{
+			InstallationID: c.InstallationID, Vault: c.projectionConfig().Endpoint, Mounts: c.Vault.DatabaseKVMounts, Owner: dbTransport,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	if err := separateVaultRouteIdentities(peers, identities); err != nil {
 		return nil, nil, err
 	}
@@ -354,7 +379,7 @@ func (c vaultProjectionOwnerConfig) openWorkloadSlots(reserved []string, actors 
 		}
 	}
 	for _, w := range c.Workloads {
-		slot, closeSlot, err := c.openWorkloadSlot(w, bindings, peers, identities)
+		slot, closeSlot, err := c.openWorkloadSlot(w, bindings, database, peers, identities)
 		if err != nil {
 			closeSlots()
 			return nil, nil, err
@@ -367,7 +392,8 @@ func (c vaultProjectionOwnerConfig) openWorkloadSlots(reserved []string, actors 
 
 func (c vaultProjectionOwnerConfig) projectionConfig() vaultprojection.Config {
 	return vaultprojection.Config{InstallationID: c.InstallationID, ProfileDigest: c.Vault.ProfileDigest,
-		Endpoint: vaultkv.Endpoint{Origin: c.Vault.Origin, Namespace: c.Vault.Namespace, KVMount: c.Vault.KVMount, AuthMode: vaultkv.AuthProtectedOAuth}}
+		Endpoint:       vaultkv.Endpoint{Origin: c.Vault.Origin, Namespace: c.Vault.Namespace, KVMount: c.Vault.KVMount, AuthMode: vaultkv.AuthProtectedOAuth},
+		DatabaseMounts: c.Vault.DatabaseKVMounts}
 }
 
 func (c vaultProjectionOwnerConfig) openNative() (*vaultprojection.VaultMetadataClient, error) {
@@ -387,7 +413,7 @@ func (c vaultProjectionOwnerConfig) openNative() (*vaultprojection.VaultMetadata
 		return nil, errors.New("cannot load Vault OAuth configuration read token")
 	}
 	return vaultprojection.NewVaultMetadataClient(vaultprojection.VaultMetadataConfig{
-		Endpoint: profile.Endpoint, RootCAs: ca, Timeout: c.Timeout.Value(),
+		Endpoint: profile.Endpoint, DatabaseMounts: profile.DatabaseMounts, RootCAs: ca, Timeout: c.Timeout.Value(),
 		Token: string(bytes.TrimSpace(metadataToken)), ProfileReadToken: string(bytes.TrimSpace(profileToken)),
 		InstallationID: profile.InstallationID, ProfileDigest: profile.ProfileDigest, Profile: c.Vault.Profile,
 		SubjectEntityIDs: c.Vault.SubjectEntityIDs,

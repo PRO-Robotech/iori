@@ -24,6 +24,7 @@ import (
 	"github.com/gowebpki/jcs"
 
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 const (
@@ -49,6 +50,7 @@ var (
 // Vault marks that endpoint as root-protected.
 type VaultMetadataConfig struct {
 	Endpoint         vaultkv.Endpoint
+	DatabaseMounts   []string
 	RootCAs          *x509.CertPool
 	Token            string
 	ProfileReadToken string
@@ -67,6 +69,7 @@ type VaultMetadataClient struct {
 	origin           url.URL
 	namespace        string
 	mount            string
+	databaseMounts   []string
 	token            string
 	profileReadToken string
 	timeout          time.Duration
@@ -81,6 +84,7 @@ var _ NativeWriter = (*VaultMetadataClient)(nil)
 func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, error) {
 	key := ProjectionKey{InstallationID: cfg.InstallationID, ProfileDigest: cfg.ProfileDigest, SubjectID: "user:config"}
 	if !key.Valid() || cfg.Endpoint.AuthMode != vaultkv.AuthProtectedOAuth || cfg.Endpoint.Validate() != nil ||
+		!workloaddelivery.ValidDatabaseMounts(cfg.Endpoint, cfg.DatabaseMounts) ||
 		!cfg.Profile.valid(cfg.Endpoint.Namespace) || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) ||
 		cfg.Timeout <= 0 || !validVaultMetadataToken(cfg.Token) ||
 		!validVaultMetadataToken(cfg.ProfileReadToken) || cfg.Token == cfg.ProfileReadToken {
@@ -95,7 +99,8 @@ func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, erro
 	protocols.SetHTTP1(true)
 	client := &VaultMetadataClient{
 		origin: *origin, namespace: cfg.Endpoint.Namespace, mount: cfg.Endpoint.KVMount,
-		token: cfg.Token, profileReadToken: cfg.ProfileReadToken, timeout: timeout, profile: cfg.Profile,
+		databaseMounts: slices.Clone(cfg.DatabaseMounts),
+		token:          cfg.Token, profileReadToken: cfg.ProfileReadToken, timeout: timeout, profile: cfg.Profile,
 		subjectEntityIDs: make(map[string]string, len(cfg.SubjectEntityIDs)),
 		policyNames:      make(map[string]struct{}, len(cfg.SubjectEntityIDs)),
 		http: &http.Client{
@@ -173,7 +178,7 @@ func (c *VaultMetadataClient) WritePolicy(ctx context.Context, name, policy stri
 	if !c.isManagedPolicy(name) || len(policy) > maxProjectedVaultPolicy || !utf8.ValidString(policy) {
 		return errVaultMetadataScope
 	}
-	if _, ok := decodeNativePolicy(policy, c.mount); !ok {
+	if _, ok := decodeNativePolicy(policy, c.mount, c.databaseMounts...); !ok {
 		return errVaultMetadataScope
 	}
 	payload, err := json.Marshal(map[string]string{"policy": policy})

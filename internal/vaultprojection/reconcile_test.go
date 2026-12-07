@@ -13,6 +13,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 const (
@@ -149,6 +150,43 @@ func TestProjectionRejectsOversizedDesiredBeforeFencing(t *testing.T) {
 	if _, err := reconciler.Reconcile(context.Background(), key); !errors.Is(err, ErrProjectionUnavailable) ||
 		journal.pending || journal.revision.Number != 0 || len(vault.writes) != 0 {
 		t.Fatalf("oversized desired policy entered application: %v, %+v", err, journal)
+	}
+}
+
+func TestProjectionCompilerPinsExactReadOnlyDatabaseMounts(t *testing.T) {
+	key, _, _, _, reconciler := projectionFixture(t)
+	endpoint := reconciler.reader.config.Endpoint
+	const databaseMount = "provider/credentials"
+	mounts := []string{databaseMount}
+	if !workloaddelivery.ValidDatabaseMounts(endpoint, mounts) {
+		t.Fatal("distinct external KV mount rejected")
+	}
+	for _, invalid := range [][]string{
+		{endpoint.KVMount}, {endpoint.KVMount + "/other"}, {databaseMount, databaseMount + "/nested"},
+		{"provider/data/other"}, {"provider/data"}, {"identity"}, {"cubbyhole/other"}, {"sys/other"},
+	} {
+		if workloaddelivery.ValidDatabaseMounts(endpoint, invalid) {
+			t.Errorf("accepted invalid external KV mounts %v", invalid)
+		}
+	}
+	const path = databaseMount + "/data/store/reader"
+	confirm := func(rule vaultgrant.ACLProfile, mounts []string) bool {
+		authorized := Desired{Key: key, EntityID: projectionEntity, Rules: []vaultgrant.ACLProfile{rule}}
+		_, valid := compileProjection(authorized, endpoint.KVMount, mounts...)
+		return valid
+	}
+	rule := vaultgrant.ACLProfile{Path: path, Capability: "read"}
+	if !confirm(rule, mounts) || confirm(rule, nil) {
+		t.Fatal("literal database read must require an installed mount")
+	}
+	for _, mutant := range []vaultgrant.ACLProfile{
+		{Path: path, Capability: "create"}, {Path: databaseMount + "/metadata/store/reader", Capability: "read"},
+		{Path: path + "*", Capability: "read"}, {Path: databaseMount + "/data/+/reader", Capability: "read"},
+		{Path: databaseMount + "/data/../reader", Capability: "read"}, {Path: path + "?version=1", Capability: "read"},
+	} {
+		if confirm(mutant, mounts) {
+			t.Errorf("compiled invalid database ACL %+v", mutant)
+		}
 	}
 }
 

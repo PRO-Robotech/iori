@@ -21,7 +21,9 @@ type WorkloadReader struct {
 }
 
 func NewWorkloadReader(slot *WorkloadSlot, applied *Reader) (*WorkloadReader, error) {
-	if slot == nil || applied == nil || slot.config != applied.config {
+	if slot == nil || applied == nil || slot.config.InstallationID != applied.config.InstallationID ||
+		slot.config.ProfileDigest != applied.config.ProfileDigest || slot.config.Endpoint != applied.config.Endpoint ||
+		!slices.Equal(slot.config.DatabaseMounts, applied.config.DatabaseMounts) {
 		return nil, ErrProjectionUnavailable
 	}
 	return &WorkloadReader{slot: slot, applied: applied}, nil
@@ -46,7 +48,8 @@ func (r *WorkloadReader) ReadWorkloadProjection(ctx context.Context, q workloadf
 	if valid, err := slot.active(ctx, current, q); err != nil || !valid {
 		return nil, err
 	}
-	if allowed, err := slot.authorize(ctx, current); err != nil || !allowed {
+	allowed, database, err := slot.authorize(ctx, current)
+	if err != nil || !allowed {
 		return nil, err
 	}
 	actual, err := r.applied.ReadVerified(ctx, slot.key, current.rules)
@@ -59,8 +62,12 @@ func (r *WorkloadReader) ReadWorkloadProjection(ctx context.Context, q workloadf
 	if err != nil || !current.same(newest) {
 		return nil, err
 	}
-	if allowed, err := slot.authorize(ctx, newest); err != nil || !allowed {
+	allowed, latestDatabase, err := slot.authorize(ctx, newest)
+	if err != nil || !allowed {
 		return nil, err
+	}
+	if !slices.Equal(database, latestDatabase) {
+		return nil, ErrProjectionUnavailable
 	}
 	if valid, err := slot.active(ctx, newest, q); err != nil || !valid {
 		return nil, err
@@ -75,7 +82,7 @@ func (r *WorkloadReader) ReadWorkloadProjection(ctx context.Context, q workloadf
 func (p *workloadCurrent) same(other *workloadCurrent) bool {
 	return other != nil && p.scope == other.scope && p.placement == other.placement && p.target == other.target &&
 		p.material == other.material && p.acl == other.acl && p.run == other.run &&
-		slices.Equal(p.bindings, other.bindings) && slices.Equal(p.rules, other.rules)
+		slices.Equal(p.bindings, other.bindings) && slices.Equal(p.database, other.database) && slices.Equal(p.rules, other.rules)
 }
 
 // WorkloadInventory adds installed workload slots to the existing complete
@@ -127,7 +134,7 @@ func (s *WorkloadInventory) ReadDesired(ctx context.Context, key ProjectionKey) 
 		if current == nil {
 			continue
 		}
-		allowed, err := slot.authorize(ctx, current)
+		allowed, _, err := slot.authorize(ctx, current)
 		if err != nil || ctx.Err() != nil {
 			return Desired{}, ErrProjectionUnavailable
 		}

@@ -18,22 +18,24 @@ import (
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/vaultpath"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
+	"github.com/PRO-Robotech/iori/internal/workloadfederation"
 	"github.com/PRO-Robotech/iori/internal/workloadgrant"
 )
 
 type vaultWorkloadRouteConfiguration struct {
-	Version        int                          `json:"version"`
-	InstallationID string                       `json:"installationId"`
-	Listen         ControllerListener           `json:"listen"`
-	CallerURI      string                       `json:"callerUri"`
-	Timeout        Duration                     `json:"timeout"`
-	KanameIssuer   string                       `json:"kanameIssuer"`
-	Kaname         KanameAdmission              `json:"kaname"`
-	Vault          vaultRouteUpstream           `json:"vault"`
-	Proof          vaultWorkloadRouteProof      `json:"proof"`
-	Observation    protectedWorkloadObservation `json:"observation"`
-	Database       Database                     `json:"database"`
-	WAL            WALConfig                    `json:"wal"`
+	Version            int                          `json:"version"`
+	InstallationID     string                       `json:"installationId"`
+	Listen             ControllerListener           `json:"listen"`
+	CallerURI          string                       `json:"callerUri"`
+	Timeout            Duration                     `json:"timeout"`
+	KanameIssuer       string                       `json:"kanameIssuer"`
+	Kaname             KanameAdmission              `json:"kaname"`
+	Vault              vaultRouteUpstream           `json:"vault"`
+	Proof              vaultWorkloadRouteProof      `json:"proof"`
+	Observation        protectedWorkloadObservation `json:"observation"`
+	ObservationKVMount string                       `json:"observationKvMount,omitempty"`
+	Database           Database                     `json:"database"`
+	WAL                WALConfig                    `json:"wal"`
 }
 
 type vaultWorkloadRouteProof struct {
@@ -81,6 +83,10 @@ func OpenVaultWorkloadRoute(ctx context.Context, path string) (*http.Server, fun
 	if err != nil {
 		return nil, nil, err
 	}
+	observationEndpoint, err := cfg.observationEndpoint(route.Endpoint)
+	if err != nil {
+		return nil, nil, err
+	}
 	admission, err := cfg.Kaname.load(cfg.KanameIssuer)
 	if err != nil {
 		return nil, nil, errors.New("could not load Vault workload route Kaname admission material")
@@ -113,9 +119,14 @@ func OpenVaultWorkloadRoute(ctx context.Context, path string) (*http.Server, fun
 		return nil, nil, err
 	}
 	profile := protectedObservationProfile{ID: cfg.Proof.ProfileID, Digest: cfg.Vault.ProfileDigest, VaultAudience: cfg.Kaname.Audience}
-	observer, closeObservation, err := cfg.Observation.open(cfg.InstallationID, cfg.KanameIssuer, profile, route.Endpoint,
+	observer, closeObservation, err := cfg.Observation.open(cfg.InstallationID, cfg.KanameIssuer, profile, observationEndpoint,
 		cfg.Timeout.Value(), reservedPeers, identities)
 	if err != nil {
+		return nil, nil, err
+	}
+	guardObservation, err := workloadfederation.NewWorkloadRouteObserver(route.Endpoint, observer)
+	if err != nil {
+		closeObservation()
 		return nil, nil, err
 	}
 	authority, err := access.NewDirectKaname(admission)
@@ -136,12 +147,22 @@ func OpenVaultWorkloadRoute(ctx context.Context, path string) (*http.Server, fun
 		_ = authority.Close()
 		closeObservation()
 	})
-	server.Handler, err = vaultpath.NewWorkloadHandler(route, authority, verifier, observer, ledger)
+	server.Handler, err = vaultpath.NewWorkloadHandler(route, authority, verifier, guardObservation, ledger)
 	if err != nil {
 		release()
 		return nil, nil, err
 	}
 	return server, release, nil
+}
+
+func (cfg vaultWorkloadRouteConfiguration) observationEndpoint(guard vaultkv.Endpoint) (vaultkv.Endpoint, error) {
+	if cfg.ObservationKVMount != "" {
+		guard.KVMount = cfg.ObservationKVMount
+	}
+	if err := guard.Validate(); err != nil {
+		return vaultkv.Endpoint{}, errors.New("Vault workload route requires a valid canonical observation mount")
+	}
+	return guard, nil
 }
 
 func (cfg vaultWorkloadRouteConfiguration) listener() (*http.Server, error) {

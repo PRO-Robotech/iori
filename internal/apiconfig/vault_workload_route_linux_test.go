@@ -117,6 +117,21 @@ func TestVaultWorkloadRoutePinsListenerAndProofTrust(t *testing.T) {
 	if err != nil || route.Endpoint != endpoint || verifier.Endpoint() != endpoint || route.CallerURI != callerURI || route.RootCAs == nil {
 		t.Fatalf("proof trust did not pin the workload route endpoint: %v", err)
 	}
+	observation, err := cfg.observationEndpoint(route.Endpoint)
+	if err != nil || observation != endpoint {
+		t.Fatalf("default observation did not match the guard: %+v, %v", observation, err)
+	}
+	cfg.ObservationKVMount = "kv-primary"
+	want := endpoint
+	want.KVMount = cfg.ObservationKVMount
+	observation, err = cfg.observationEndpoint(route.Endpoint)
+	if err != nil || observation != want || verifier.Endpoint() != endpoint {
+		t.Fatalf("canonical observation changed the effect mount: %+v, %v", observation, err)
+	}
+	cfg.ObservationKVMount = "sys/unsafe"
+	if _, err := cfg.observationEndpoint(route.Endpoint); err == nil {
+		t.Fatal("accepted a non-KV observation mount")
+	}
 	cfg.Proof.Audience = cfg.Kaname.Audience
 	if _, _, err := cfg.proofTrust(); err == nil {
 		t.Fatal("workload operation proof accepted the Kaname Vault resource audience")

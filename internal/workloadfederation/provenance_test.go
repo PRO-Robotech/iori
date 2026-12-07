@@ -50,6 +50,71 @@ func TestWorkloadApprovalRefusesAnotherVaultEndpoint(t *testing.T) {
 	}
 }
 
+func TestWorkloadRouteUsesCanonicalObservationAndExactGuardMount(t *testing.T) {
+	approval := brokerApproval()
+	primary := vaultkv.Endpoint{Origin: "https://vault.test", Namespace: approval.Scope.VaultNamespace,
+		KVMount: "apps", AuthMode: vaultkv.AuthProtectedOAuth}
+	guard := primary
+	guard.KVMount = "provider/db"
+	ref := workloaddelivery.Reference{Path: "provider/db/data/tenant/ready", Version: "17"}
+	observation := &routeObservationFixture{ApprovalObserver: &ApprovalObserver{cfg: ApprovalObserverConfig{Vault: primary}},
+		approval: DeliveryApproval{Approval: approval, Bindings: []workloaddelivery.Binding{
+			{Reference: ref, Key: "url"},
+			{Reference: workloaddelivery.Reference{Path: "apps/data/tenant/ready", Version: "17"}, Key: "url"},
+		}}}
+	route, err := NewWorkloadRouteObserver(guard, observation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := workloadgrant.Request{Approval: approval, Endpoint: guard, AttemptID: brokerUID("8"), Reference: ref, Keys: []string{"url"}}
+	for _, tc := range []struct {
+		name    string
+		change  func(*workloadgrant.Request)
+		allowed bool
+		observe bool
+	}{
+		{name: "approved provider version", allowed: true, observe: true},
+		{name: "proof for observation mount", change: func(r *workloadgrant.Request) { r.Endpoint = primary }},
+		{name: "other mount in proof path", change: func(r *workloadgrant.Request) { r.Reference.Path = "apps/data/tenant/ready" }},
+		{name: "other version on provider mount", change: func(r *workloadgrant.Request) { r.Reference.Version = "16" }, observe: true},
+		{name: "unselected key", change: func(r *workloadgrant.Request) { r.Keys = []string{"password"} }, observe: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempt := request
+			if tc.change != nil {
+				tc.change(&attempt)
+			}
+			observation.observed = false
+			allowed, err := route.ConfirmWorkloadRead(t.Context(), attempt, approval.Query.MaterialDigest)
+			if err != nil || allowed != tc.allowed || observation.observed != tc.observe {
+				t.Fatalf("guard allowed=%t observed=%t err=%v", allowed, observation.observed, err)
+			}
+		})
+	}
+	for _, foreign := range []vaultkv.Endpoint{
+		{Origin: "https://foreign.test", Namespace: primary.Namespace, KVMount: guard.KVMount, AuthMode: primary.AuthMode},
+		{Origin: primary.Origin, Namespace: "foreign", KVMount: guard.KVMount, AuthMode: primary.AuthMode},
+	} {
+		if _, err := NewWorkloadRouteObserver(foreign, observation); err == nil {
+			t.Fatal("accepted a guard outside the canonical Vault trust boundary")
+		}
+	}
+}
+
+type routeObservationFixture struct {
+	*ApprovalObserver
+	approval DeliveryApproval
+	observed bool
+}
+
+func (f *routeObservationFixture) ObserveDelivery(_ context.Context, query ApprovalQuery) (*DeliveryApproval, error) {
+	f.observed = true
+	if query != f.approval.Query {
+		return nil, nil
+	}
+	return &f.approval, nil
+}
+
 func TestApprovalObserverChecksExactPendingPodAndCurrentAccess(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

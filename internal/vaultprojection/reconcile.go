@@ -11,12 +11,14 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 type Config struct {
 	InstallationID string
 	ProfileDigest  string
 	Endpoint       vaultkv.Endpoint
+	DatabaseMounts []string
 }
 
 // AppliedJournal observes only WAL-confirmed completed projections.
@@ -59,9 +61,10 @@ type Reader struct {
 func NewReader(config Config, journal AppliedJournal, native NativeReader) (*Reader, error) {
 	profile := ProjectionKey{InstallationID: config.InstallationID, ProfileDigest: config.ProfileDigest, SubjectID: "user:config"}
 	if !profile.Valid() || config.Endpoint.AuthMode != vaultkv.AuthProtectedOAuth || config.Endpoint.Validate() != nil ||
-		journal == nil || native == nil {
+		!workloaddelivery.ValidDatabaseMounts(config.Endpoint, config.DatabaseMounts) || journal == nil || native == nil {
 		return nil, ErrProjectionUnavailable
 	}
+	config.DatabaseMounts = slices.Clone(config.DatabaseMounts)
 	return &Reader{config: config, journal: journal, native: native}, nil
 }
 
@@ -136,7 +139,7 @@ func (r *Reader) readNative(ctx context.Context, key ProjectionKey, entityID str
 	if err != nil || ctx.Err() != nil {
 		return aclPolicy{}, compiledProjection{}, ErrProjectionUnavailable
 	}
-	acl, ok := decodeNativePolicy(raw, r.config.Endpoint.KVMount)
+	acl, ok := decodeNativePolicy(raw, r.config.Endpoint.KVMount, r.config.DatabaseMounts...)
 	if !found || !ok {
 		return aclPolicy{}, compiledProjection{}, ErrProjectionNotReady
 	}
@@ -205,12 +208,11 @@ func (s *Reconciler) Reconcile(ctx context.Context, key ProjectionKey) (Revision
 			return "", ErrProjectionUnchanged
 		}
 		name := PolicyName(key)
-		mount := s.reader.config.Endpoint.KVMount
 		actual, found, err := s.native.ReadPolicy(ctx, name)
 		if err != nil || ctx.Err() != nil {
 			return "", ErrProjectionUnchanged
 		}
-		changed, err := s.applyPolicy(ctx, name, mount, actual, found, initial.policy)
+		changed, err := s.applyPolicy(ctx, name, actual, found, initial.policy)
 		if err != nil {
 			if errors.Is(err, errVaultMetadataScope) {
 				// These inputs failed local validation before a request was sent.
@@ -239,21 +241,23 @@ func (s *Reconciler) compileDesired(ctx context.Context, key ProjectionKey) (Des
 	if err != nil || desired.Key != key || ctx.Err() != nil {
 		return Desired{}, compiledProjection{}, ErrProjectionUnavailable
 	}
-	compiled, ok := compileProjection(desired, s.reader.config.Endpoint.KVMount)
+	config := s.reader.config
+	compiled, ok := compileProjection(desired, config.Endpoint.KVMount, config.DatabaseMounts...)
 	if !ok {
 		return Desired{}, compiledProjection{}, ErrProjectionUnavailable
 	}
 	return desired, compiled, nil
 }
 
-func (s *Reconciler) applyPolicy(ctx context.Context, name, mount, actual string, found bool, desired string) (bool, error) {
+func (s *Reconciler) applyPolicy(ctx context.Context, name, actual string, found bool, desired string) (bool, error) {
 	if found && actual == desired {
 		return false, nil
 	}
 	removed := false
 	if found {
-		nativeACL, verified := decodeNativePolicy(actual, mount)
-		desiredACL, _ := decodeNativePolicy(desired, mount)
+		config := s.reader.config
+		nativeACL, verified := decodeNativePolicy(actual, config.Endpoint.KVMount, config.DatabaseMounts...)
+		desiredACL, _ := decodeNativePolicy(desired, config.Endpoint.KVMount, config.DatabaseMounts...)
 		prior, _ := canonicalPolicy(nativeACL)
 		intersection, err := canonicalPolicy(commonPolicy(nativeACL, desiredACL))
 		if err != nil {

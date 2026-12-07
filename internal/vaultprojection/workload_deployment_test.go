@@ -168,7 +168,7 @@ func newWorkloadDeploymentFixture(t *testing.T) *workloadDeploymentFixture {
 	fixture.query.Job = workloadgrant.JobProvenance{}
 	fixture.query.FenceTargetID, fixture.query.FenceInventoryDigest = pin.TargetID, fixture.fenceDigest
 	fixture.query.ProtectedTargetsDigest = plan.Scope.ProtectedTargetsDigest
-	slot, err := NewDeploymentWorkloadSlot(config, pin, fixture, fixture, fixture, fixture, fixture)
+	slot, err := NewDeploymentWorkloadSlot(config, pin, fixture, fixture, fixture, fixture, fixture, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

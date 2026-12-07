@@ -49,6 +49,30 @@ type ObservationInstallation struct {
 	Vault                                         vaultkv.Endpoint
 }
 
+type workloadRouteObserver struct {
+	endpoint    vaultkv.Endpoint
+	observation DeliveryObservation
+}
+
+// NewWorkloadRouteObserver binds an effect guard to its exact KV mount while
+// keeping proof observations on the installation's canonical Vault endpoint.
+func NewWorkloadRouteObserver(endpoint vaultkv.Endpoint, observation DeliveryObservation) (vaultpath.WorkloadProjectionReader, error) {
+	if !installedApprovalReaders(observation) || endpoint.AuthMode != vaultkv.AuthProtectedOAuth || endpoint.Validate() != nil {
+		return nil, ErrApprovalUnavailable
+	}
+	primary := observation.Installation().Vault
+	guard := primary
+	guard.KVMount = endpoint.KVMount
+	if primary.Validate() != nil || endpoint != guard {
+		return nil, ErrApprovalUnavailable
+	}
+	return &workloadRouteObserver{endpoint: endpoint, observation: observation}, nil
+}
+
+func (o *workloadRouteObserver) ConfirmWorkloadRead(ctx context.Context, req workloadgrant.Request, proofDigest string) (bool, error) {
+	return confirmWorkloadRead(ctx, req, proofDigest, o.endpoint, o.observation.ObserveDelivery)
+}
+
 func NewDeliveryOwner(broker *Broker, observer DeliveryObservation, routes []ProtectedReadRoute) (*DeliveryOwner, error) {
 	if broker == nil || !installedApprovalReaders(observer) || len(routes) == 0 {
 		return nil, ErrApprovalUnavailable
@@ -221,7 +245,7 @@ func confirmWorkloadRead(ctx context.Context, req workloadgrant.Request, proofDi
 	if !workloaddelivery.ValidMaterialDigest(proofDigest) || !jwsv1.ValidJTI(req.AttemptID) {
 		return false, ErrApprovalUnavailable
 	}
-	if endpoint != req.Endpoint {
+	if endpoint != req.Endpoint || !req.Reference.Valid() || !strings.HasPrefix(req.Reference.Path, endpoint.KVMount+"/data/") {
 		return false, nil
 	}
 	current, err := observe(ctx, req.Approval.Query)

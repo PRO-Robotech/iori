@@ -768,7 +768,7 @@ GOWORK=off go build -buildvcs=false -mod=readonly -trimpath -o iori-portal ./cmd
 
 Пока ACL для нового намерения ещё не применена, повторите исходную мутацию с тем же `Idempotency-Key` и тем же телом после очередной сверки. CLI сохраняет ключ и проверяет исходное тело в `resume`. [Повтор CLI](../../cmd/iori/vault_write.go)
 
-#### Проекция Secret и Config для workload
+#### Проекция привязок workload
 
 Добавьте точные `workloadEnrollments` в приватную конфигурацию Iori. В каждом элементе `identity` закрепляет Account, Project, Application, Environment, кластер, компонент, UID Namespace и ServiceAccount, ID и дайджест профиля, типизированного субъекта и ID OAuth-клиента. В `callerUris` запишите отдельные удостоверения провижионера и проверяющего D6 из списка разрешённых клиентов слушателя. Их `runtimeBindingAuthority` обращается к `/v1/check-workload-vault-bindings` только по mTLS. Метод читает метаданные опубликованной версии после WAL и сверяет регистрацию, ключ и штатное `v_usesecret` либо `v_useconfig` для данного ServiceAccount. [Настройки Iori](../../internal/apiconfig/vault_projection_authority.go) · [Проверка привязок](../../internal/vaultgrant/projection_workload_binding.go)
 
@@ -776,7 +776,9 @@ GOWORK=off go build -buildvcs=false -mod=readonly -trimpath -o iori-portal ./cmd
 
 Читатель доказательств workload закрепляет один точный слот в `workloads` и SPIFFE URI владельца доставки и защищённого маршрута в `proof.workloadCallers`. У читателя D6 есть доступ на чтение журнала, профиля Vault и ACL. `proof.signingKey`, `proof.audience`, `proof.callers` и `candidateAuthority` нужны читателю доказательств CRUD. В конфигурации владельца доставки и Vault-маршрута установите этот читатель как `projectionOwner`. Совпадение ACL, подтверждение текущего профиля и живого ограждения проверяются до и после чтения фактической политики. [Сборка доказательства](../../internal/vaultprojection/workload.go) · [Приватная точка чтения](../../internal/workloadfederation/projection_handler.go)
 
-Привязки `database` требуют отдельного источника текущих разрешений и физических координат от владельца базы. До его подключения этот адаптер закрывает проекцию плана с `database`. Живая приёмка остаётся обязательной для обоих типов workload. [Контракт владельцев](../product/production/platform-adapters.md#публикация-утверждённого-плана-workload)
+Для `database` укажите точные внешние KV v2 mounts в `vault.databaseKvMounts` и закрепите `databaseBindingAuthority` как отдельный HTTPS/mTLS peer владельца базы. Настройте его раздельно для провижионера и проверяющего D6. Вызов `POST /v1/read-workload-database-bindings` передаёт идентичность установленного workload, профиль и логические привязки. Владелец базы возвращает проверенный текущий допуск и физические координаты в том же Vault origin и namespace. Маршрут получает право только на `read` точного `data`-пути. Доказательство операции дополнительно закрепляет физическую версию и ключ. [Протокол владельца базы](../../internal/referencemeta/database_workload.go) · [Проверка проекции](../../internal/vaultprojection/workload_source.go)
+
+Для каждого внешнего mount настройте отдельный экземпляр `iori-vault-workload-route`. В его `vault.kvMount` укажите внешний mount, а в `observationKvMount` — основной KV mount Iori. Владелец доставки выбирает этот маршрут по пути из утверждённого плана. При отсутствии авторитетного подтверждения привязки или живого проверяющего защищённый профиль закрывает доставку. Живую приёмку проведите для Deployment и Job, включая смену или отзыв разрешения у владельца базы и несовпадение версии. [Конфигурация Vault-маршрута](../../internal/apiconfig/vault_workload_route_linux.go) · [Контракт владельцев](../product/production/platform-adapters.md#публикация-утверждённого-плана-workload)
 
 ### Закрыть зависшее намерение Vault
 

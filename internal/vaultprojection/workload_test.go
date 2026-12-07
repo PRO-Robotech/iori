@@ -15,6 +15,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/jobplatform"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/referencemeta"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
@@ -147,6 +148,70 @@ func TestWorkloadProjectionDistinguishesIAMRevocationFromUnconfirmedACL(t *testi
 	}
 }
 
+func TestWorkloadDatabaseProjectionRequiresCurrentOwnerMapping(t *testing.T) {
+	const dbMount = "provider/credentials"
+	const dbPath = dbMount + "/data/postgres/reader"
+	for _, tc := range []struct {
+		name       string
+		change     func(*referencemeta.DatabaseWorkloadBinding) bool
+		wantProof  bool
+		wantErr    error
+		ownerReads int
+	}{
+		{name: "current ACL and matching mapping", wantProof: true, ownerReads: 2},
+		{name: "access revoked", change: func(*referencemeta.DatabaseWorkloadBinding) bool { return false }, ownerReads: 2},
+		{name: "physical version changed", change: func(f *referencemeta.DatabaseWorkloadBinding) bool { f.Reference.Version = "18"; return true }, ownerReads: 2},
+		{name: "source epoch changed", change: func(f *referencemeta.DatabaseWorkloadBinding) bool { f.SourceRevision = "3"; return true },
+			wantErr: ErrProjectionUnavailable, ownerReads: 2},
+		{name: "different Vault namespace", change: func(f *referencemeta.DatabaseWorkloadBinding) bool { f.Vault.Namespace = "other"; return true },
+			wantErr: ErrProjectionUnavailable, ownerReads: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWorkloadProjectionFixture(t)
+			slot := f.reader.slot
+			slot.config.DatabaseMounts = []string{dbMount}
+			f.reader.applied.config.DatabaseMounts = []string{dbMount}
+			plan := f.delivery.Profile
+			plan.Bindings = append(plan.Bindings, statusevidence.Binding{Kind: "database", ID: "postgres", Version: "v2", Slot: "DB_DSN"})
+			plan.Render = append(plan.Render, effectreadback.WorkloadRenderBinding{Slot: "DB_DSN", EnvName: "DB_DSN",
+				VaultDataPath: dbPath, VaultKVVersion: 17, Key: "dsn", FileName: "dsn.json"})
+			wantSelector := referencemeta.DatabaseWorkloadSelector{Slot: "DB_DSN", SourceID: "postgres", Version: "v2", Key: "dsn"}
+			calls := 0
+			slot.database = databaseBindingFunc(func(_ context.Context, q referencemeta.DatabaseWorkloadQuery) ([]referencemeta.DatabaseWorkloadBinding, error) {
+				calls++
+				if q.Scope != f.query.Scope || q.ServiceAccountID != f.query.ServiceAccountID || q.ClientID != f.query.ClientID ||
+					!slices.Equal(q.Selectors, []referencemeta.DatabaseWorkloadSelector{wantSelector}) {
+					t.Fatalf("database lookup escaped the workload and selectors: %+v", q)
+				}
+				endpoint := slot.config.Endpoint
+				endpoint.KVMount = dbMount
+				fact := referencemeta.DatabaseWorkloadBinding{Selector: wantSelector, Vault: endpoint,
+					Reference: workloaddelivery.Reference{Path: dbPath, Version: "17"}, SourceRevision: "2", SourceDigest: journalTestDigest("c")}
+				if calls == 2 && tc.change != nil && !tc.change(&fact) {
+					return nil, nil
+				}
+				return []referencemeta.DatabaseWorkloadBinding{fact}, nil
+			})
+			f.applyRules(t, []vaultgrant.ACLProfile{{Path: secondRulePath, Capability: "read"}, {Path: dbPath, Capability: "read"}})
+			got, err := f.reader.ReadWorkloadProjection(t.Context(), f.query)
+			if (got != nil) != tc.wantProof || !errors.Is(err, tc.wantErr) || calls != tc.ownerReads || len(f.requests) != calls {
+				t.Fatalf("proof=%v, err=%v, database calls=%d, IAM calls=%d", got, err, calls, len(f.requests))
+			}
+			for _, request := range f.requests {
+				if len(request.Bindings) != 1 || request.Bindings[0].Kind != "config" {
+					t.Fatalf("Iori IAM request included an external database: %+v", request.Bindings)
+				}
+			}
+		})
+	}
+}
+
+type databaseBindingFunc func(context.Context, referencemeta.DatabaseWorkloadQuery) ([]referencemeta.DatabaseWorkloadBinding, error)
+
+func (f databaseBindingFunc) ReadWorkloadBindings(ctx context.Context, q referencemeta.DatabaseWorkloadQuery) ([]referencemeta.DatabaseWorkloadBinding, error) {
+	return f(ctx, q)
+}
+
 type workloadProjectionFixture struct {
 	reader      *WorkloadReader
 	query       workloadfederation.WorkloadProjectionQuery
@@ -202,7 +267,7 @@ func newWorkloadProjectionFixture(t *testing.T) *workloadProjectionFixture {
 	slot, err := NewJobWorkloadSlot(config, pin, fixture, fixture, fixture, func(_ context.Context, selected *effectreadback.WorkloadPlan) (bool, error) {
 		fixture.steps = append(fixture.steps, "material")
 		return selected == plan, nil
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +297,8 @@ func (f *workloadProjectionFixture) bindJobFenceDigest(t *testing.T) {
 func (f *workloadProjectionFixture) applyRules(t *testing.T, rules []vaultgrant.ACLProfile) {
 	t.Helper()
 	slot := f.reader.slot
-	compiled, ok := compileProjection(Desired{Key: slot.key, EntityID: projectionEntity, Rules: rules}, slot.config.Endpoint.KVMount)
+	compiled, ok := compileProjection(Desired{Key: slot.key, EntityID: projectionEntity, Rules: rules},
+		slot.config.Endpoint.KVMount, slot.config.DatabaseMounts...)
 	if !ok {
 		t.Fatal("invalid installed ACL fixture")
 	}

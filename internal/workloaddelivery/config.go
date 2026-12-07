@@ -188,6 +188,28 @@ func (r Reference) Valid() bool {
 	return true
 }
 
+// ValidDatabaseMounts accepts distinct, unambiguous literal KV mounts in the
+// same Vault as the primary mount. Empty sets disable database delivery.
+func ValidDatabaseMounts(primary vaultkv.Endpoint, mounts []string) bool {
+	seen := []string{primary.KVMount}
+	for _, mount := range mounts {
+		endpoint := primary
+		endpoint.KVMount = mount
+		first, _, _ := strings.Cut(mount, "/")
+		literal, _, _ := strings.Cut(mount+"/data/item", "/data/")
+		if endpoint.Validate() != nil || literal != mount || first == "identity" || first == "cubbyhole" {
+			return false
+		}
+		for _, other := range seen {
+			if mount == other || strings.HasPrefix(mount, other+"/") || strings.HasPrefix(other, mount+"/") {
+				return false
+			}
+		}
+		seen = append(seen, mount)
+	}
+	return true
+}
+
 // ValidBinding applies the same rules at approval and delivery.
 func ValidBinding(binding Binding) bool {
 	if !pathSegment.MatchString(binding.FileName) || !vaultinput.ValidKey(binding.Key) || !binding.Reference.Valid() {

@@ -64,7 +64,7 @@ func (w projectionWorkloadSlot) slotPin() vaultprojection.WorkloadSlotConfig {
 }
 
 func (c vaultProjectionOwnerConfig) openWorkloadSlot(w projectionWorkloadSlot, bindings vaultprojection.RuntimeBindingAuthority,
-	reserved []string, upstreamIdentities []vaultRouteIdentity,
+	database vaultprojection.DatabaseBindingAuthority, reserved []string, upstreamIdentities []vaultRouteIdentity,
 ) (*vaultprojection.WorkloadSlot, func(), error) {
 	config, pin := c.projectionConfig(), w.slotPin()
 	material := w.Material
@@ -131,7 +131,7 @@ func (c vaultProjectionOwnerConfig) openWorkloadSlot(w projectionWorkloadSlot, b
 			plans.Close()
 			return nil, nil, err
 		}
-		slot, err := vaultprojection.NewJobWorkloadSlot(config, pin, bindings, plans, active, verify)
+		slot, err := vaultprojection.NewJobWorkloadSlot(config, pin, bindings, plans, active, verify, database)
 		if err != nil {
 			plans.Close()
 			return nil, nil, err
@@ -165,7 +165,7 @@ func (c vaultProjectionOwnerConfig) openWorkloadSlot(w projectionWorkloadSlot, b
 	if err != nil {
 		return nil, nil, err
 	}
-	slot, err := vaultprojection.NewDeploymentWorkloadSlot(config, pin, bindings, controller, plans, profiles, fence)
+	slot, err := vaultprojection.NewDeploymentWorkloadSlot(config, pin, bindings, controller, plans, profiles, fence, database)
 	if err != nil {
 		_ = controller.Close()
 		return nil, nil, err
