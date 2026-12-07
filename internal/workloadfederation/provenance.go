@@ -79,6 +79,7 @@ type ApprovalObserverConfig struct {
 	Key                        workloadfence.Key
 	ClusterID, ComponentID     string
 	ServiceAccountID, ClientID string
+	FederationTokenAudience    string // Exact Kaname OAuth issuer used by this installation.
 	Vault                      vaultkv.Endpoint
 	Kubernetes                 kubeobserve.PodProvenanceConfig
 	Renderer                   *deploymentrender.Renderer
@@ -115,7 +116,7 @@ func NewApprovalObserver(cfg ApprovalObserverConfig) (*ApprovalObserver, error) 
 		!jwsv1.ValidID(cfg.ClusterID) || !reviewLabel.MatchString(cfg.ComponentID) ||
 		!jwsv1.ValidID(address.AccountID) || !jwsv1.ValidID(address.ProjectID) ||
 		!jwsv1.ValidApplicationID(address.ApplicationID) || !jwsv1.ValidEnvironmentID(address.EnvironmentID) ||
-		!jwsv1.ValidID(cfg.ServiceAccountID) || !jwsv1.ValidID(cfg.ClientID) ||
+		!jwsv1.ValidID(cfg.ServiceAccountID) || !jwsv1.ValidID(cfg.ClientID) || !validReviewIssuer(cfg.FederationTokenAudience) ||
 		cfg.Vault.AuthMode != vaultkv.AuthProtectedOAuth || cfg.Vault.Validate() != nil ||
 		kube.Namespace != address.AccountID || !jwsv1.ValidJTI(string(kube.NamespaceUID)) || kube.Deployment == nil ||
 		kube.Deployment.ServiceAccountName != address.ApplicationID || !jwsv1.ValidJTI(string(kube.Deployment.ServiceAccountUID)) ||
@@ -213,7 +214,8 @@ func (o *ApprovalObserver) observeLaunch(ctx context.Context, query ApprovalQuer
 		plan.ClusterID != cfg.ClusterID || plan.NamespaceUID != string(cfg.Kubernetes.NamespaceUID) ||
 		plan.ServiceAccountUID != string(o.deployment.ServiceAccountUID) || plan.ProfileID != query.ProfileID ||
 		plan.LaunchPlanDigest != query.LaunchPlanDigest || !workloaddelivery.ValidMaterialDigest(plan.ACLDigest) ||
-		plan.DirectDelivery == nil || plan.DirectDelivery.MaterialDigest != query.MaterialDigest {
+		plan.DirectDelivery == nil || plan.DirectDelivery.MaterialDigest != query.MaterialDigest ||
+		plan.DirectDelivery.FederationTokenAudience != cfg.FederationTokenAudience {
 		return nil, nil
 	}
 	address := key.Address

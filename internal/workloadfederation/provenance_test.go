@@ -45,6 +45,10 @@ func TestApprovalObserverChecksExactPendingPodAndCurrentAccess(t *testing.T) {
 		{name: "approved pending Pod"},
 		{name: "caller picks another profile", change: func(f *provenanceFixture) { f.query.ProfileID = "profile-older" }},
 		{name: "caller picks another material", change: func(f *provenanceFixture) { f.query.MaterialDigest = provenanceDigest("8") }},
+		{name: "legacy plan without federation audience", change: func(f *provenanceFixture) { f.plan.DirectDelivery.FederationTokenAudience = "" }},
+		{name: "foreign sealed federation audience", change: func(f *provenanceFixture) {
+			f.plan.DirectDelivery.FederationTokenAudience = "https://other-issuer.test"
+		}},
 		{name: "Pod name reused with another UID", change: func(f *provenanceFixture) { f.query.PodUID = brokerUID("9") }},
 		{name: "SA recreated", change: func(f *provenanceFixture) { f.serviceAccountUID = brokerUID("9") }},
 		{name: "namespace recreated", change: func(f *provenanceFixture) { f.namespaceUID = brokerUID("9") }},
@@ -162,11 +166,12 @@ func newProvenanceFixture(t *testing.T) *provenanceFixture {
 	plan := &effectreadback.WorkloadPlan{Scope: statusevidence.Scope{Address: address, AssignmentGeneration: 7, SpecRevision: 11, ProtectedTargetsDigest: protected},
 		Target: slot, ComponentID: "worker", ProfileID: "profile-11", ClusterID: "cluster-a", NamespaceUID: brokerUID("2"),
 		ServiceAccountUID: brokerUID("3"), VaultAudience: "urn:vault:workload", ACLDigest: provenanceDigest("3"), ProfileDigest: provenanceDigest("4"),
-		DirectDelivery: &effectreadback.DirectDeliveryPlan{ConfigMap: "worker-delivery-11", MaterialDigest: provenanceDigest("5"), SubjectTokenAudience: "urn:iori:profile:11"},
-		Bindings:       []statusevidence.Binding{{Kind: "config", ID: "icf-0123456789abcdefg", Version: "2", Slot: "MODE"}},
+		DirectDelivery: &effectreadback.DirectDeliveryPlan{ConfigMap: "worker-delivery-11", MaterialDigest: provenanceDigest("5"),
+			SubjectTokenAudience: "urn:iori:profile:11", FederationTokenAudience: provenanceFederationIssuer},
+		Bindings: []statusevidence.Binding{{Kind: "config", ID: "icf-0123456789abcdefg", Version: "2", Slot: "MODE"}},
 		Render: []effectreadback.WorkloadRenderBinding{{Slot: "MODE", EnvName: "MODE", VaultDataPath: "iori/data/config/mode/2", VaultKVVersion: 1,
 			Key: "mode", FileName: "mode.json"}}}
-	plan.LaunchPlanDigest, err = deploymentrender.DirectLaunchPlanDigest(image, renderCfg.CarrierImage, plan.Render, []string{"/worker"})
+	plan.LaunchPlanDigest, err = deploymentrender.FederatedLaunchPlanDigest(image, renderCfg.CarrierImage, plan.Render, []string{"/worker"}, *plan.DirectDelivery, plan.VaultAudience)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,6 +192,7 @@ func newProvenanceFixture(t *testing.T) *provenanceFixture {
 	provenanceAdmit(t, pod, renderCfg.CarrierImage, launchadmission.DirectApproval{Namespace: address.AccountID, ServiceAccount: address.ApplicationID,
 		ProfileID: plan.ProfileID, ProfileDigest: plan.ProfileDigest, LaunchPlanDigest: plan.LaunchPlanDigest, AssignmentGeneration: "7", Revision: "11",
 		ConfigMap: plan.DirectDelivery.ConfigMap, MaterialDigest: query.MaterialDigest, SubjectTokenAudience: plan.DirectDelivery.SubjectTokenAudience,
+		FederationTokenAudience: provenanceFederationIssuer, VaultAudience: plan.VaultAudience,
 		ApplicationImage: image.Reference, ApplicationArgs: []string{"--value-file", "MODE=1:" + workloaddelivery.OutputDirectory + "/mode.json", "--", "/worker"},
 		RuntimeClassName: "guarded", RunAsUser: 10001, RunAsGroup: 10002})
 	pod["status"] = map[string]any{"phase": "Pending"}
@@ -197,6 +203,7 @@ func newProvenanceFixture(t *testing.T) *provenanceFixture {
 
 const provenanceWebhook = "validate.launcher.iori.example"
 const provenanceCreator = "system:serviceaccount:kube-system:replicaset-controller"
+const provenanceFederationIssuer = "https://kaname.test"
 
 func (f *provenanceFixture) config(t *testing.T) ApprovalObserverConfig {
 	t.Helper()
@@ -260,7 +267,8 @@ func (f *provenanceFixture) config(t *testing.T) ApprovalObserverConfig {
 	roots.AddCert(api.Certificate())
 	return ApprovalObserverConfig{
 		Key: f.key, ClusterID: "cluster-a", ComponentID: "worker", ServiceAccountID: "sva-a", ClientID: "federation-key-a",
-		Vault: vaultkv.Endpoint{Origin: "https://vault.test", Namespace: "site-a", KVMount: "iori", AuthMode: vaultkv.AuthProtectedOAuth},
+		FederationTokenAudience: provenanceFederationIssuer,
+		Vault:                   vaultkv.Endpoint{Origin: "https://vault.test", Namespace: "site-a", KVMount: "iori", AuthMode: vaultkv.AuthProtectedOAuth},
 		Kubernetes: kubeobserve.PodProvenanceConfig{NamespaceUID: kubeobserve.UID(brokerUID("2")), Config: kubeobserve.Config{
 			Origin: api.URL, RootCAs: roots, Namespace: address.AccountID, MatchLabels: f.labels, Timeout: 3 * time.Second,
 			Credentials: func(context.Context) (string, error) { return "read-only-kube", nil }},
