@@ -1,7 +1,7 @@
 // Copyright (c) PRO-Robotech
 // SPDX-License-Identifier: Apache-2.0
 
-// Package apiserver runs the public, controller, operations, and maintenance listeners.
+// Package apiserver runs the public, controller, operations and private owner listeners.
 package apiserver
 
 import (
@@ -35,6 +35,7 @@ type Config struct {
 	PublicCertificate, PrivateCertificate     tls.Certificate
 	ControllerRoots                           *x509.CertPool
 	Maintenance                               *http.Server
+	VaultProjectionAuthority                  *http.Server
 	ShutdownTimeout                           time.Duration
 	CeremonyAvailable                         bool
 }
@@ -113,13 +114,19 @@ func validateConfig(cfg Config) error {
 		}
 		addresses[listener.address] = struct{}{}
 	}
-	if maintenance := cfg.Maintenance; maintenance != nil {
-		trust := maintenance.TLSConfig
-		if maintenance.Handler == nil || trust == nil || trust.ClientAuth != tls.RequireAndVerifyClientCert ||
+	for _, listener := range cfg.ownerListeners() {
+		trust := listener.server.TLSConfig
+		if listener.server.Handler == nil || trust == nil || trust.ClientAuth != tls.RequireAndVerifyClientCert ||
 			trust.ClientCAs == nil || trust.ClientCAs.Equal(x509.NewCertPool()) || len(trust.Certificates) != 1 ||
 			!validServerCertificate(trust.Certificates[0]) {
-			return errors.New("maintenance API requires a handler and verified mTLS")
+			if listener.server == cfg.Maintenance {
+				return errors.New("maintenance API requires a handler and verified mTLS")
+			}
+			return fmt.Errorf("%s requires a handler and verified mTLS", listener.name)
 		}
+	}
+	if cfg.VaultProjectionAuthority != nil && cfg.VaultProjectionAuthority.TLSConfig.MinVersion < tls.VersionTLS13 {
+		return errors.New("Vault projection authority requires TLS 1.3")
 	}
 	if cfg.ShutdownTimeout <= 0 {
 		return errors.New("API listeners require a positive shutdown timeout")
@@ -152,10 +159,26 @@ type listenerAddress struct {
 
 func (cfg Config) listeners() []listenerAddress {
 	surfaces := []listenerAddress{{"public HTTPS", cfg.PublicAddress}, {"private gRPC", cfg.PrivateAddress}, {"operations HTTP", cfg.OpsAddress}}
-	if cfg.Maintenance != nil {
-		surfaces = append(surfaces, listenerAddress{"maintenance HTTPS", cfg.Maintenance.Addr})
+	for _, listener := range cfg.ownerListeners() {
+		surfaces = append(surfaces, listenerAddress{listener.name, listener.server.Addr})
 	}
 	return surfaces
+}
+
+type ownerListener struct {
+	name   string
+	server *http.Server
+}
+
+func (cfg Config) ownerListeners() []ownerListener {
+	var owners []ownerListener
+	if cfg.Maintenance != nil {
+		owners = append(owners, ownerListener{"maintenance HTTPS", cfg.Maintenance})
+	}
+	if cfg.VaultProjectionAuthority != nil {
+		owners = append(owners, ownerListener{"Vault projection authority", cfg.VaultProjectionAuthority})
+	}
+	return owners
 }
 
 // Run binds all configured surfaces before serving any. Cancellation first withdraws
@@ -201,9 +224,9 @@ func (s *Server) serve(ctx context.Context, listeners []net.Listener) error {
 	// ServeSurface v1.16.1 waits for context cancellation before returning
 	// Serve errors. This process must treat failure of any listener as terminal.
 	go func() { results <- listenerResult{surfaces[2].name, s.ops.Serve(listeners[2])} }()
-	maintenance := s.config.Maintenance
-	if maintenance != nil {
-		go func() { results <- listenerResult{surfaces[3].name, maintenance.ServeTLS(listeners[3], "", "")} }()
+	owners := s.config.ownerListeners()
+	for i, owner := range owners {
+		go func() { results <- listenerResult{owner.name, owner.server.ServeTLS(listeners[3+i], "", "")} }()
 	}
 	var failure error
 	remaining := len(listeners)
@@ -223,8 +246,8 @@ func (s *Server) serve(ctx context.Context, listeners []net.Listener) error {
 		var group sync.WaitGroup
 		group.Go(func() { _ = s.public.Shutdown(drain) })
 		group.Go(s.private.GracefulStop)
-		if maintenance != nil {
-			group.Go(func() { _ = maintenance.Shutdown(drain) })
+		for _, owner := range owners {
+			group.Go(func() { _ = owner.server.Shutdown(drain) })
 		}
 		group.Wait()
 		close(apiDone)
@@ -238,8 +261,8 @@ func (s *Server) serve(ctx context.Context, listeners []net.Listener) error {
 		_ = s.public.Close()
 		private.forceClose()
 		_ = s.ops.Close()
-		if maintenance != nil {
-			_ = maintenance.Close()
+		for _, owner := range owners {
+			_ = owner.server.Close()
 		}
 		return errors.Join(failure, ErrShutdownTimeout)
 	}

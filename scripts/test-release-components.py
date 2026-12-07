@@ -41,6 +41,7 @@ RETIRED_ROUTE_MOUNT = "/var/run/iori/retired-route-owner"
 ROUTE_EFFECT_OWNER = "iori-route-effect-owner"
 VAULT_ROUTE = "iori-vault-route"
 VAULT_ROUTE_MOUNT = "/var/run/iori/vault-route"
+VAULT_PROJECTION_OWNER = "iori-vault-projection-owner"
 WORKLOAD_DELIVERY_OWNER = "iori-workload-delivery-owner"
 RUNTIME_GUARD = "iori-runtime-guard"
 RUNTIME_GUARD_PATH = "bin/iori-runtime-guard"
@@ -55,6 +56,7 @@ WORKLOAD_FENCE_CONTRACT = "contracts/workload-fence.sql"
 PLACEMENT_BINDINGS_CONTRACT = "contracts/placement-bindings.sql"
 ROUTE_LEDGER_CONTRACT = "contracts/route-ledger.sql"
 VAULT_ROUTE_ATTEMPTS_CONTRACT = "contracts/vault-route-attempts.sql"
+VAULT_PROJECTION_JOURNAL_CONTRACT = "contracts/vault-projection-journal.sql"
 V4_COMPONENTS = ("iori", "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", OWNER)
 V5_COMPONENTS = (*V4_COMPONENTS, WORKLOAD)
 V6_COMPONENTS = (*V5_COMPONENTS, ADMIN)
@@ -71,6 +73,7 @@ V16_COMPONENTS = (*V15_COMPONENTS, ROUTE_EFFECT_OWNER)
 V17_COMPONENTS = (*V16_COMPONENTS, RUNTIME_GUARD)
 V18_COMPONENTS = (*V17_COMPONENTS, VAULT_ROUTE)
 V19_COMPONENTS = (*V18_COMPONENTS, WORKLOAD_DELIVERY_OWNER)
+V21_COMPONENTS = (*V19_COMPONENTS, VAULT_PROJECTION_OWNER)
 
 
 class ReleaseComponentsTest(unittest.TestCase):
@@ -85,7 +88,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         (self.bundle / "evidence").mkdir(parents=True)
         (self.bundle / "contracts").mkdir()
         (self.bundle / "contracts/iori.pb").write_bytes(b"fixture descriptor\n")
-        for name in V19_COMPONENTS:
+        for name in V21_COMPONENTS:
             if name == LAUNCH_INIT:
                 continue
             (binaries / name).write_text(f"fixture executable for {name}\n", encoding="ascii")
@@ -131,7 +134,16 @@ class ReleaseComponentsTest(unittest.TestCase):
             contract = self.metadata["contracts"].pop(name)
             (self.bundle / contract["path"]).unlink()
 
+    def downgrade_to_v20(self):
+        self.remove_component(VAULT_PROJECTION_OWNER)
+        del self.metadata["contracts"]["vaultProjectionJournal"]
+        (self.bundle / VAULT_PROJECTION_JOURNAL_CONTRACT).unlink()
+        self.metadata["version"] = 20
+        self.update_bundle()
+
     def downgrade_to_v19(self):
+        if VAULT_PROJECTION_OWNER in self.metadata["components"]:
+            self.downgrade_to_v20()
         del self.metadata["contracts"]["jobPlans"]
         (self.bundle / JOB_PLANS_CONTRACT).unlink()
         self.metadata["version"] = 19
@@ -438,6 +450,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_rejects_changed_runtime_after_rehashing_oci_graph(WORKLOAD_DELIVERY_OWNER, invalid_arg="--config")
 
     def test_v20_includes_verified_job_plan_database_contract(self):
+        self.downgrade_to_v20()
         self.assertEqual(self.metadata["version"], 20)
         self.assertEqual(set(self.metadata["components"]), set(V19_COMPONENTS))
         self.assert_verified_image_and_database_contract(WORKLOAD_PLAN_OWNER, JOB_PLANS_CONTRACT,
@@ -447,15 +460,41 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(rendered.returncode, 0, rendered.stderr)
 
     def test_v20_requires_and_verifies_job_plans_ddl(self):
+        self.downgrade_to_v20()
         self.assert_requires_and_verifies_contract(JOB_PLANS_CONTRACT, "jobPlans")
 
     def test_v19_rejects_v20_job_plans_ddl(self):
+        self.downgrade_to_v20()
         self.metadata["version"] = 19
         self.update_bundle()
         self.assertIn("unexpected release contract inventory", self.verify().stderr)
         del self.metadata["contracts"]["jobPlans"]
         self.update_bundle()
         self.assertIn("unexpected release contract inventory", self.verify().stderr)
+
+    def test_v21_includes_verified_vault_projection_owner_and_journal(self):
+        self.assert_verified_image_without_native_install(VAULT_PROJECTION_OWNER, 21, V21_COMPONENTS)
+        self.assert_verified_image_and_database_contract(
+            VAULT_PROJECTION_OWNER, VAULT_PROJECTION_JOURNAL_CONTRACT,
+            "20261207030000_vault_projection_journal.sql", "vaultProjectionJournal",
+        )
+        self.assertNotIn("20261207030000", {migration["version"] for migration in self.metadata["migrations"]["files"]})
+
+    def test_v21_requires_vault_projection_owner_and_v20_rejects_it(self):
+        self.metadata["version"] = 20
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+        self.remove_component(VAULT_PROJECTION_OWNER)
+        self.update_bundle()
+        self.assertIn("unexpected release contract inventory", self.verify().stderr)
+        self.metadata["version"] = 21
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+
+    def test_v21_requires_and_verifies_vault_projection_journal(self):
+        self.assert_requires_and_verifies_contract(VAULT_PROJECTION_JOURNAL_CONTRACT, "vaultProjectionJournal")
 
     def test_v14_contains_verified_placement_owner_image_without_native_install(self):
         self.downgrade_to_v14()
@@ -680,7 +719,10 @@ class ReleaseComponentsTest(unittest.TestCase):
             with self.subTest(changed=changed):
                 config["config"] = {**runtime, **changed}
                 self.update_image(component, index, manifest, config)
-                help_images = (API, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER, VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER)
+                help_images = (
+                    API, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER,
+                    VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER, VAULT_PROJECTION_OWNER,
+                )
                 field = "default command" if component in help_images and "Cmd" in changed else "runtime"
                 self.assertIn(f"invalid OCI {field}: {component}", self.verify().stderr)
 
@@ -717,6 +759,9 @@ class ReleaseComponentsTest(unittest.TestCase):
 
     def test_v18_rejects_changed_vault_route_runtime_after_rehashing_oci_graph(self):
         self.assert_rejects_changed_runtime_after_rehashing_oci_graph(VAULT_ROUTE, invalid_arg="--config")
+
+    def test_v21_rejects_changed_projection_owner_runtime_after_rehashing_oci_graph(self):
+        self.assert_rejects_changed_runtime_after_rehashing_oci_graph(VAULT_PROJECTION_OWNER, invalid_arg="--mode")
 
     def test_v8_contains_distinct_launcher_image_with_native_executable(self):
         self.downgrade_to_v8()
@@ -948,7 +993,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (21, "20", 20.0, True):
+        for version in (22, "21", 21.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -1159,6 +1204,33 @@ class ReleaseComponentsTest(unittest.TestCase):
         options = ("api", "--secret", "api-material-v7")
         self.assertEqual(self.render(*options, "--name", "a" * 55).returncode, 0)
         self.assertEqual(self.render(*options, "--name", "a" * 56).returncode, 2)
+
+    def test_api_projection_authority_requires_opt_in_and_exact_peer(self):
+        options = ("api", "--secret", "api-material-v21")
+        default = self.render(*options)
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertNotIn("11443", default.stdout)
+        result = self.render(*options, "--projection-authority-peer", "control:role=projector")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        policy, deployment, _, _, projection = json.loads(result.stdout)["items"]
+        container, = deployment["spec"]["template"]["spec"]["containers"]
+        self.assertIn({"name": "projection", "containerPort": 11443, "protocol": "TCP"}, container["ports"])
+        self.assertEqual(projection["metadata"]["name"], "iori-api-projection")
+        self.assertEqual(projection["spec"], {
+            "type": "ClusterIP",
+            "selector": deployment["spec"]["selector"]["matchLabels"],
+            "ports": [{"name": "projection", "port": 11443, "targetPort": "projection", "protocol": "TCP"}],
+        })
+        self.assertEqual(policy["spec"]["ingress"], [{"ports": [{"port": 11443, "protocol": "TCP"}], "from": [{
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "control"}},
+            "podSelector": {"matchLabels": {"role": "projector"}},
+        }]}])
+        self.assertEqual(self.render(*options, "--projection-authority-peer", "*:role=projector").returncode, 2)
+        self.assertEqual(self.render(*options, "--projection-authority-peer", "control:role=projector",
+                                     "--name", "a" * 53).returncode, 2)
+        self.downgrade_to_v20()
+        legacy = self.render(*options, "--projection-authority-peer", "control:role=projector")
+        self.assertIn("requires component release metadata version 21 or later", legacy.stderr)
 
     def test_retired_route_owner_renders_scoped_private_service_and_pinned_material(self):
         self.assertIn("--secret", self.render("retired-route-owner").stderr)
@@ -1678,7 +1750,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component(V19_COMPONENTS)
 
     def test_v20_signed_evidence_requires_same_components_as_v19(self):
+        self.downgrade_to_v20()
         self.assert_signed_evidence_requires_component(V19_COMPONENTS)
+
+    def test_v21_signed_evidence_requires_vault_projection_owner(self):
+        self.assert_signed_evidence_requires_component(V21_COMPONENTS)
 
     def assert_provenance_binds_image_name_and_manifest_digest(self, component, other_name, other_digest):
         verify_statement = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["verify_statement"]
@@ -1825,7 +1901,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_build_scans_every_component(V19_COMPONENTS)
 
     def test_v20_sbom_build_scans_every_component(self):
+        self.downgrade_to_v20()
         self.assert_sbom_build_scans_every_component(V19_COMPONENTS)
+
+    def test_v21_sbom_build_scans_every_component(self):
+        self.assert_sbom_build_scans_every_component(V21_COMPONENTS)
 
     def assert_sbom_reconciles_go_target_under_image_subject(self, component, command):
         generate = runpy.run_path(str(SCRIPTS / "build-release-sbom.py"))["generate"]

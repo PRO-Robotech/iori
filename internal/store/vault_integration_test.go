@@ -159,6 +159,9 @@ func TestW3StoreVaultIntent(t *testing.T) {
 	if grant, err := repo.ReadVaultGrantIntent(ctx, target, pending.Kind, pending.ItemID, pending.ID); grant != (VaultGrantIntent{}) || !errors.Is(err, ErrWALUnavailable) {
 		t.Fatalf("unconfirmed Vault grant read returned an intent: %v", err)
 	}
+	if grant, err := repo.ReadVaultGrantIntent(ctx, target, pending.Kind, pending.ItemID, retry.OperationID); grant != (VaultGrantIntent{}) || !errors.Is(err, ErrWALUnavailable) {
+		t.Fatalf("unconfirmed Vault grant read established intent absence: %v", err)
+	}
 	wal.reject.Store(false)
 	if item, err := repo.ReadVaultItem(ctx, target, "secret", create.ItemID, 0); item != nil || !errors.Is(err, ErrNotFound) {
 		t.Fatalf("pending create was readable: %v", err)
@@ -449,6 +452,9 @@ func TestW3StoreVaultIntent(t *testing.T) {
 	wal.reject.Store(true)
 	if item, err := repo.ReadVaultGrantItem(ctx, target, "config", configID, 0); item != nil || !errors.Is(err, ErrWALUnavailable) {
 		t.Fatalf("unconfirmed grant read returned a published Config: %v", err)
+	}
+	if item, err := repo.ReadVaultGrantItem(ctx, target, "config", configID, 3); item != nil || !errors.Is(err, ErrWALUnavailable) {
+		t.Fatalf("unconfirmed grant read established published Config absence: %v", err)
 	}
 	wal.reject.Store(false)
 	resumeVersionRead := pauseVaultGrantRead(t, repo, func(ctx context.Context, reader *Store) (*VaultItem, error) {

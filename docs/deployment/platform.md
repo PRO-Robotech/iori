@@ -110,7 +110,7 @@ GOWORK=off go test -race -mod=readonly -count=1 ./internal/apiconfig ./internal/
 
 ### Собрать и проверить пакет компонентов
 
-На Linux с Go `1.26.8` возьмите полный SHA исходной ревизии из записи сборки и откройте checkout этой ревизии. Нужны Git, Bash, GNU coreutils, tar и Python 3.11 или новее, а также доступ к тем же закреплённым зависимостям, что и при сборке контракта. Сборщик берёт файлы из Git-объекта и выдаёт четыре исполняемых файла для Linux amd64 (`bin/iori`, `bin/iori-admin`, `bin/iori-launch`, `bin/iori-runtime-guard`) и OCI layout для сервера `iori-api`, мигратора, портала, установщика launcher, webhook и владельцев эффектов. Полный инвентарь перечислен в `release.json`. Укажите ещё не существующий каталог назначения. [Сборка контракта](#1-собрать-и-проверить-контракт-локально) · [Установка узлового CRI guard](runtime-guard.md)
+На Linux с Go `1.26.8` возьмите полный SHA исходной ревизии из записи сборки и откройте checkout этой ревизии. Нужны Git, Bash, GNU coreutils, tar и Python 3.11 или новее, а также доступ к тем же закреплённым зависимостям, что и при сборке контракта. Сборщик берёт файлы из Git-объекта и выдаёт четыре исполняемых файла для Linux amd64 (`bin/iori`, `bin/iori-admin`, `bin/iori-launch`, `bin/iori-runtime-guard`) и OCI layout для сервера `iori-api`, мигратора, портала, установщика launcher, webhook и владельцев эффектов. Пакет v21 также содержит OCI-образ `iori-vault-projection-owner` и SQL-контракт `contracts/vault-projection-journal.sql`. Полный инвентарь перечислен в `release.json`. Укажите ещё не существующий каталог назначения. [Сборка контракта](#1-собрать-и-проверить-контракт-локально) · [Установка узлового CRI guard](runtime-guard.md)
 
 ```bash
 ./scripts/build-release-components.sh "$IORI_REVISION" "$IORI_BUNDLE"
@@ -131,7 +131,7 @@ python3 scripts/verify-release-components.py "$IORI_BUNDLE" --revision "$IORI_RE
 
 ### Проверить подписанные материалы выпуска
 
-Для пакетов форматов v2–v17 храните отдельный каталог доказательств. Сканер собирает SPDX 2.3 для каждого исполняемого файла и образа. Доверенная среда сборки выпускает SLSA Build Provenance для каждого из этих компонентов. Для OCI subject — SHA-256 байтов манифеста из пакета, для двоичного компонента — SHA-256 исполняемого файла. Используйте имя компонента из `release.json` и один subject в каждом in-toto Statement v1. [SLSA Build Provenance](https://slsa.dev/spec/v1.2/build-provenance)
+Для пакетов форматов v2–v21 храните отдельный каталог доказательств. Сканер собирает SPDX 2.3 для каждого исполняемого файла и образа. Доверенная среда сборки выпускает SLSA Build Provenance для каждого из этих компонентов. Для OCI subject — SHA-256 байтов манифеста из пакета, для двоичного компонента — SHA-256 исполняемого файла. Используйте имя компонента из `release.json` и один subject в каждом in-toto Statement v1. [SLSA Build Provenance](https://slsa.dev/spec/v1.2/build-provenance)
 
 Сборщик формирует `buildDefinition` и `runDetails` по фактической CI-сборке. В `resolvedDependencies` фиксируется исходный репозиторий с `digest.gitCommit`. Для Linux/amd64 используйте Syft `v1.57.2` и Cosign `v3.1.6` с проверенными контрольными суммами. Проверяющему также нужен OpenSSL для разбора открытых ключей. В `IORI_SIGNING_CONFIG` задайте утверждённый файл сервисов подписи. Для профиля `private` создайте файл без удалённых сервисов командой `"$COSIGN" signing-config create --out "$IORI_SIGNING_CONFIG"`. [Выпуск Syft](https://github.com/anchore/syft/releases/tag/v1.57.2) · [Выпуск Cosign](https://github.com/sigstore/cosign/releases/tag/v3.1.6)
 
@@ -733,6 +733,32 @@ GOWORK=off go build -buildvcs=false -mod=readonly -trimpath -o iori-portal ./cmd
 ```
 
 Трафик до процесса идёт по TLS с исходным `Host`. Исключите OAuth callback query, cookie, authorization-заголовки и тела обмена из журналов ingress и трассировок. Первый профиль запускает одну реплику с временными сессиями в памяти. Перезапуск завершает незаконченные церемонии, пользователь начинает вход заново. Лимиты создания сессий учитывают IP прямого соединения, поэтому на установке с общим прокси проверьте суммарную квоту. Сроки и границы хранилища проверяйте вместе с задержками и нагрузкой на выбранной схеме. [Загрузчик портала](../../internal/apiconfig/portal.go)
+
+### Владелец проекции ACL Vault
+
+Для этого адаптера `protected-oauth` используйте Vault Enterprise 2.2+ с OAuth Resource Server, Identity и Agent Registry. Закрепите issuer, JWKS, аудиторию, разрешённые алгоритмы и соответствие типизированного субъекта Kaname конкретному Vault entity ID. При первичной настройке прикрепите к entity его единственную управляемую политику. Имя политики выводится из `installationId`, `profileDigest` и `subjectId`. Проверьте, что эта политика назначена только закреплённому entity в данном namespace. Издатель токенов и источник IAM остаются в Kaname. [Контракт Vault](../product/production/vault-contract.md#роли-и-удостоверения) · [Профиль OAuth Resource Server](https://developer.hashicorp.com/vault/api-docs/system/config-oauth-resource-server) · [Вывод имени политики](../../internal/vaultprojection/projection.go)
+
+Примените `contracts/vault-projection-journal.sql` к выделенной БД. Предварительно создайте группы `iori_vault_projection_runtime` и `iori_vault_projection_reader` без LOGIN и административных привилегий. Используйте отдельные LOGIN для записи и чтения и предоставьте им только соответствующую группу. Дайте обеим группам `EXECUTE` на `pg_catalog.pg_control_system()` для сверки физического WAL. Выделите владельцу проекции собственные mTLS-удостоверения чтения кандидатов и доступа к WAL. Оба процесса читают один журнал, а WAL-сервис подтверждает запись на авторитетной границе установки. [Роли и журнал PostgreSQL](../../deploy/postgresql/20261207030000_vault_projection_journal.sql)
+
+Откройте приватный слушатель Iori `/v1/read-vault-projection-candidate` двум точным mTLS-идентичностям владельца. Настройте `vaultProjectionAuthority.listen`, `callerUris`, `projects`, `timeout` и выделенный `kaname` peer для штатного IAM Check. Kubernetes-рендер с `--projection-authority-peer NAMESPACE:LABEL=VALUE` публикует порт `11443` только для указанных Pod. Слушатель проверяет установленный проект, действующее решение Kaname и точное WAL-подтверждённое состояние ресурса или намерения. Слушатель доказательств `/v1/read-back-projection` открывается API Iori и защищённому маршруту Vault с их отдельными удостоверениями. В `roleOwner.owner` закрепите его origin и SPIFFE URI. Публичный KV-трафик проходит через защищённый маршрут. [Настройки API](api.md#прямой-профиль-vault)
+
+Оба конфигурационных файла владельца содержат `version`, `installationId`, `timeout`, `database`, `wal`, `candidateAuthority` и `vault`. В блоке `vault` укажите `origin` активного узла первичного кластера, `namespace`, `kvMount`, `caFile`, `profileDigest`, `profile`, `subjectEntityIds`, `metadataTokenFile` и `profileReadTokenFile`. Для чтения профиля выделите отдельное удостоверение с `read` и `sudo` на одном точном пути `sys/config/oauth-resource-server/<name>`. Metadata token читателя используется для чтения управляемых ACL, Identity и Agent Registry. Metadata token писателя дополнительно меняет только названные управляемые политики. Обоим процессам выдаются только права на метаданные. Прикладное чтение и запись KV происходят под исходным access token Kaname. [Загрузчик установки](../../internal/apiconfig/vault_projection_owner.go) · [Нативный API политики](https://developer.hashicorp.com/vault/api-docs/system/policies)
+
+В конфигурации доказательств заполните `proof.listen`, `proof.audience`, `proof.callers` и `proof.signingKey`. В конфигурации провижионера заполните `catalogFile`. Каталог версии `1` перечисляет каждый установленный `subjectId` с массивом `candidates`. Каждая запись указывает точную область, версию ресурса, RPC, назначение проверки, субъекта, OAuth-клиент и ID намерения для мутации. Каталог задаёт кандидатов на проверку. Каждое право заново подтверждается в Iori и Kaname. Чтобы снять все управляемые правила, сохраните запись субъекта с пустым массивом `candidates` до подтверждения пустой политики. [Каталог кандидатов](../../internal/vaultprojection/catalog.go)
+
+Используйте образ `iori-vault-projection-owner` из того же проверенного пакета. Команды внутри контейнера используют отдельные конфигурации и монтирования секретов.
+
+```bash
+/iori-vault-projection-owner --mode proof \
+  --config /run/iori/vault-projection-proof/config.json
+
+/iori-vault-projection-owner --mode reconcile \
+  --config /run/iori/vault-projection-reconcile/config.json
+```
+
+Первую команду запускают как сервис. Вторую запускает внешний провижионер при обновлении каталога и для периодической сверки. Запуски для одного профиля используют один актуальный каталог. Во время обновления журнал помечает проекцию ожидающей. Подтверждённая ревизия появляется после чтения фактической политики и повторной проверки исходных прав. При неизвестном исходе изменения Vault затронутая ревизия остаётся ожидающей. Для восстановления сначала остановите писателя, установите исход запроса на авторитетном Vault и сверяйте состояние до нового изменения. [Протокол применения](../../internal/vaultprojection/journal.go)
+
+Текущая команда применяет заранее известные кандидаты из каталога. Для сквозного прохода D5 требуется выдавать из Iori новые `PENDING`-намерения с точными версией и субъектом. Для D6 требуется подключить источник утверждённых профилей workload к тому же владельцу.
 
 ### Закрыть зависшее намерение Vault
 

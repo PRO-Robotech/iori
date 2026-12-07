@@ -26,6 +26,7 @@ PLACEMENT_OWNER = "iori-placement-owner"
 RETIRED_ROUTE_OWNER = "iori-retired-route-owner"
 ROUTE_EFFECT_OWNER = "iori-route-effect-owner"
 VAULT_ROUTE = "iori-vault-route"
+VAULT_PROJECTION_OWNER = "iori-vault-projection-owner"
 WORKLOAD_DELIVERY_OWNER = "iori-workload-delivery-owner"
 IMAGE_COMPONENTS = (
     "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
@@ -170,7 +171,10 @@ def main():
     }
     for name in IMAGE_COMPONENTS:
         components[name] = write_image(bundle, name, binaries / name, revision, epoch, created)
-    for name in (API_COMPONENT, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER, VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER):
+    for name in (
+        API_COMPONENT, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER, VAULT_ROUTE,
+        WORKLOAD_DELIVERY_OWNER, VAULT_PROJECTION_OWNER,
+    ):
         components[name] = write_image(bundle, name, binaries / name, revision, epoch, created, cmd=("--help",))
     # The init image packages the same launcher executable and Go build information.
     components[LAUNCH_INIT] = write_image(
@@ -184,7 +188,7 @@ def main():
     if not protobuf.is_file() or protobuf.stat().st_size == 0:
         raise ValueError("Expected the generated Iori protobuf descriptor")
     write_json(bundle / "release.json", {
-        "version": 20,
+        "version": 21,
         "artifact": "iori-release-components",
         "sourceRevision": revision,
         "goVersion": go_version,
@@ -225,6 +229,9 @@ def main():
             ),
             "vaultRouteAttempts": copy_evidence(
                 source, bundle, "deploy/postgresql/20261207010000_vault_route_attempts.sql", "contracts/vault-route-attempts.sql",
+            ),
+            "vaultProjectionJournal": copy_evidence(
+                source, bundle, "deploy/postgresql/20261207030000_vault_projection_journal.sql", "contracts/vault-projection-journal.sql",
             ),
         },
         "dependencies": {

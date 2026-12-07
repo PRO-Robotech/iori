@@ -29,6 +29,7 @@ PLACEMENT_OWNER = "iori-placement-owner"
 RETIRED_ROUTE_OWNER = "iori-retired-route-owner"
 ROUTE_EFFECT_OWNER = "iori-route-effect-owner"
 VAULT_ROUTE = "iori-vault-route"
+VAULT_PROJECTION_OWNER = "iori-vault-projection-owner"
 WORKLOAD_DELIVERY_OWNER = "iori-workload-delivery-owner"
 V5_IMAGES = (
     "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
@@ -63,6 +64,7 @@ IMAGES = {
     18: (*V16_IMAGES, VAULT_ROUTE),
     19: V19_IMAGES,
     20: V19_IMAGES,
+    21: (*V19_IMAGES, VAULT_PROJECTION_OWNER),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -71,7 +73,7 @@ NATIVE_COMPONENTS = {
     10: V7_NATIVE_COMPONENTS, 11: V7_NATIVE_COMPONENTS, 12: V7_NATIVE_COMPONENTS, 13: V7_NATIVE_COMPONENTS,
     14: V7_NATIVE_COMPONENTS, 15: V7_NATIVE_COMPONENTS, 16: V7_NATIVE_COMPONENTS,
     17: V17_NATIVE_COMPONENTS, 18: V17_NATIVE_COMPONENTS, 19: V17_NATIVE_COMPONENTS,
-    20: V17_NATIVE_COMPONENTS,
+    20: V17_NATIVE_COMPONENTS, 21: V17_NATIVE_COMPONENTS,
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -86,6 +88,7 @@ JOB_PLANS_CONTRACT = "contracts/job-plans.sql"
 PLACEMENT_BINDINGS_CONTRACT = "contracts/placement-bindings.sql"
 ROUTE_LEDGER_CONTRACT = "contracts/route-ledger.sql"
 VAULT_ROUTE_ATTEMPTS_CONTRACT = "contracts/vault-route-attempts.sql"
+VAULT_PROJECTION_JOURNAL_CONTRACT = "contracts/vault-projection-journal.sql"
 MIGRATION = r"([0-9]{14})_[a-z0-9_]+\.sql"
 
 
@@ -134,9 +137,13 @@ def verify_checksums(root):
 
 
 def verify_image(root, name, component, revision, checksums):
-    strict_image = name in (
-        LAUNCH_INIT, LAUNCH_ADMISSION, WORKLOAD_PLAN_OWNER, WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER, API_COMPONENT,
+    help_command = name in (
+        API_COMPONENT,
         PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER, VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER,
+        VAULT_PROJECTION_OWNER,
+    )
+    strict_image = help_command or name in (
+        LAUNCH_INIT, LAUNCH_ADMISSION, WORKLOAD_PLAN_OWNER, WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER,
     )
     if strict_image:
         require(isinstance(component, dict) and set(component) == {"path", "digest", "buildInfo"} and
@@ -179,7 +186,7 @@ def verify_image(root, name, component, revision, checksums):
             runtime["Labels"]["org.opencontainers.image.revision"] == revision, f"invalid OCI runtime: {name}")
     if strict_image:
         runtime_fields = {"User", "Entrypoint", "Labels"}
-        if name in (API_COMPONENT, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER, VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER):
+        if help_command:
             runtime_fields.add("Cmd")
             require(runtime.get("Cmd") == ["--help"], f"invalid OCI default command: {name}")
         require(set(runtime) == runtime_fields and
@@ -235,6 +242,8 @@ def verify_contracts(contracts, checksums, version):
             expected["vaultRouteAttempts"] = VAULT_ROUTE_ATTEMPTS_CONTRACT
         if version >= 20:
             expected["jobPlans"] = JOB_PLANS_CONTRACT
+        if version >= 21:
+            expected["vaultProjectionJournal"] = VAULT_PROJECTION_JOURNAL_CONTRACT
         actual = {name for name in checksums if name.startswith("contracts/")}
         require(isinstance(contracts, dict) and set(contracts) == set(expected) and actual == set(expected.values()),
                 "unexpected release contract inventory")
@@ -251,6 +260,7 @@ def verify_contracts(contracts, checksums, version):
             and "routeLedger" not in contracts and ROUTE_LEDGER_CONTRACT not in checksums
             and "vaultRouteAttempts" not in contracts and VAULT_ROUTE_ATTEMPTS_CONTRACT not in checksums
             and "jobPlans" not in contracts and JOB_PLANS_CONTRACT not in checksums
+            and "vaultProjectionJournal" not in contracts and VAULT_PROJECTION_JOURNAL_CONTRACT not in checksums
             and not (contracts.keys() & JOB_CONTRACTS.keys() or checksums.keys() & JOB_CONTRACTS.values()),
             "unexpected release contract inventory")
     for key, path in API_CONTRACTS.items():

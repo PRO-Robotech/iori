@@ -87,8 +87,18 @@ type Scope struct {
 
 // Derive сверяет исходный запрос с матрицей операций и выводит область v1.
 func Derive(req vaultkv.GrantRequest, profile Profile) (Scope, error) {
+	if !validScopeInstant(req.Access.Actor.ExpiresAt) {
+		return Scope{}, ErrScope
+	}
+	return deriveScope(req, profile)
+}
+
+// deriveScope computes the stable scope also used by the private projection
+// authority, which does not process the original OAuth session.
+func deriveScope(req vaultkv.GrantRequest, profile Profile) (Scope, error) {
 	if req.Endpoint.AuthMode != profile.AuthMode || !validScopeProfile(profile) ||
-		!jwsv1.ValidJTI(req.AttemptID) || !validScopeActor(req.Access) {
+		!jwsv1.ValidJTI(req.AttemptID) || !validScopeIdentity(req.Access.Actor.SubjectID, req.Access.Actor.ClientID) ||
+		!validScopeInstant(req.Access.RegistrationSourceVersion) {
 		return Scope{}, ErrScope
 	}
 	var kv vaultkv.Client
@@ -199,10 +209,10 @@ func validScopeProfile(profile Profile) bool {
 	return true
 }
 
-func validScopeActor(access vaultkv.Access) bool {
-	principal, id, ok := strings.Cut(access.Actor.SubjectID, ":")
+func validScopeIdentity(subject, client string) bool {
+	principal, id, ok := strings.Cut(subject, ":")
 	return ok && (principal == "user" || principal == "service_account") && jwsv1.ValidID(id) &&
-		jwsv1.ValidID(access.Actor.ClientID) && validScopeInstant(access.Actor.ExpiresAt) && validScopeInstant(access.RegistrationSourceVersion)
+		jwsv1.ValidID(client)
 }
 
 func validScopeInstant(value time.Time) bool {
@@ -210,22 +220,31 @@ func validScopeInstant(value time.Time) bool {
 }
 
 func scopeACL(req vaultkv.GrantRequest, mount, vaultPath string) (ACLProfile, bool) {
-	capability, endpoint := "read", "data"
-	var operation vaultkv.Operation
-	switch req.Purpose {
-	case vaultkv.PurposeWrite:
-		capability, operation = "create", vaultkv.OperationCASCreate
-	case vaultkv.PurposeRecover, vaultkv.PurposeReference:
-		endpoint, operation = "subkeys", vaultkv.OperationSubkeysRead
-	case vaultkv.PurposeRead:
-		operation = vaultkv.OperationDataRead
-	default:
+	operation := scopeOperation(req.Purpose)
+	if operation == "" || req.Operation != operation {
 		return ACLProfile{}, false
 	}
-	if req.Operation != operation {
-		return ACLProfile{}, false
+	capability, endpoint := "read", "data"
+	switch operation {
+	case vaultkv.OperationCASCreate:
+		capability = "create"
+	case vaultkv.OperationSubkeysRead:
+		endpoint = "subkeys"
 	}
 	return ACLProfile{Capability: capability, Path: mount + "/" + endpoint + "/" + vaultPath}, true
+}
+
+func scopeOperation(purpose vaultkv.Purpose) vaultkv.Operation {
+	switch purpose {
+	case vaultkv.PurposeWrite:
+		return vaultkv.OperationCASCreate
+	case vaultkv.PurposeRecover, vaultkv.PurposeReference:
+		return vaultkv.OperationSubkeysRead
+	case vaultkv.PurposeRead:
+		return vaultkv.OperationDataRead
+	default:
+		return ""
+	}
 }
 
 func isScopeMutation(purpose vaultkv.Purpose) bool {

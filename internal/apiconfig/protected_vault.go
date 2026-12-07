@@ -14,7 +14,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/vaultpath"
 )
 
-func (c Config) loadProtectedVaultAuthorities(loaded apiruntime.Config) (*vaultgrant.ProtectedProjectionOwner, *vaultpath.Client, error) {
+func (c Config) loadProtectedVaultAuthorities(loaded apiruntime.Config, effectTLS *tls.Config) (*vaultgrant.ProtectedProjectionOwner, *vaultpath.Client, error) {
 	v := c.Platform.Vault
 	projectionTrust, err := v.RoleOwner.load()
 	if err != nil {
@@ -31,6 +31,10 @@ func (c Config) loadProtectedVaultAuthorities(loaded apiruntime.Config) (*vaultg
 		return nil, nil, errors.New("protected Vault requires distinct pinned identities for projection and dispatch")
 	}
 	dispatchURI := dispatchLeaf.URIs[0].String()
+	if effectTLS != nil && (reusesKanameIdentity(effectTLS.Certificates, projectionLeaf, v.Caller) ||
+		reusesKanameIdentity(effectTLS.Certificates, dispatchLeaf, dispatchURI)) {
+		return nil, nil, errors.New("Vault projection IAM identity must be separate from projection and dispatch")
+	}
 	for _, admission := range []*tls.Config{
 		loaded.PublicKaname.TLSConfig, loaded.PublicKaname.RevocationTLSConfig,
 		loaded.PrivateKaname.TLSConfig, loaded.PrivateKaname.RevocationTLSConfig,

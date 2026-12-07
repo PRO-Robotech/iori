@@ -1,0 +1,233 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package vaultprojection
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+)
+
+const (
+	projectionEntity = "5109bf52-d02b-4af5-be60-bf6cefe901b4"
+	firstRulePath    = "secret/iori/data/acc-a/proj/ien-00000000000000000/secret/ise-00000000000000000/1"
+	secondRulePath   = "secret/iori/data/acc-b/proj/ien-00000000000000000/config/icf-00000000000000000/2"
+)
+
+func TestReconcileProjectionUpdatesExactNativeRulesInOrder(t *testing.T) {
+	ctx := context.Background()
+	key, journal, vault, source, reconciler := projectionFixture(t)
+	old := vaultgrant.ACLProfile{Path: firstRulePath, Capability: "read"}
+	next := vaultgrant.ACLProfile{Path: secondRulePath, Capability: "create"}
+	source.rules = []vaultgrant.ACLProfile{old}
+	first, err := reconciler.Reconcile(ctx, key)
+	if err != nil || first.Number != 1 || len(vault.writes) != 1 {
+		t.Fatalf("initial projection = %+v, %v; writes=%d", first, err, len(vault.writes))
+	}
+	repeat, err := reconciler.Reconcile(ctx, key)
+	if err != nil || repeat != first || len(vault.writes) != 1 {
+		t.Fatalf("unchanged projection = %+v, %v; writes=%d", repeat, err, len(vault.writes))
+	}
+	source.rules = []vaultgrant.ACLProfile{next}
+	vault.inWrite = func() {
+		if _, err := reconciler.reader.ReadVerified(ctx, key, []vaultgrant.ACLProfile{old}); !errors.Is(err, ErrProjectionNotReady) {
+			t.Fatalf("proof during pending Vault mutation returned %v", err)
+		}
+	}
+	second, err := reconciler.Reconcile(ctx, key)
+	if err != nil || second.Number != 2 || second.Digest == first.Digest || len(vault.writes) != 3 ||
+		vault.writes[1] != `{"path":{}}` || !strings.Contains(vault.writes[2], secondRulePath) ||
+		strings.Contains(vault.writes[2], firstRulePath) || journal.pending {
+		t.Fatalf("mixed projection = %+v, %v; writes=%q", second, err, vault.writes)
+	}
+	if _, err := reconciler.reader.ReadVerified(ctx, key, []vaultgrant.ACLProfile{old}); !errors.Is(err, ErrProjectionNotReady) {
+		t.Fatalf("revoked rule returned %v", err)
+	}
+	proof, err := reconciler.reader.ReadAppliedCandidate(ctx, key.InstallationID, key.ProfileDigest, key.SubjectID, next)
+	if err != nil || proof.Revision != "2" || proof.Digest != second.Digest {
+		t.Fatalf("new rule proof = %+v, %v", proof, err)
+	}
+}
+
+func TestProjectionRejectsDriftAndRetainsUnknownWrite(t *testing.T) {
+	ctx := context.Background()
+	key, journal, vault, source, reconciler := projectionFixture(t)
+	source.rules = []vaultgrant.ACLProfile{{Path: firstRulePath, Capability: "read"}}
+	if _, err := reconciler.Reconcile(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("inherited policy", func(t *testing.T) {
+		vault.subject.EffectivePolicies = append(vault.subject.EffectivePolicies, "outside-role")
+		if _, err := reconciler.reader.ReadVerified(ctx, key, nil); !errors.Is(err, ErrProjectionNotReady) {
+			t.Fatalf("extra effective ACL returned %v", err)
+		}
+		vault.subject.EffectivePolicies = vault.subject.EffectivePolicies[:1]
+	})
+	t.Run("identity changed", func(t *testing.T) {
+		vault.subject.EntityID = "c1625f01-dbbc-41b5-acbe-56ffca5673b5"
+		if _, err := reconciler.reader.ReadVerified(ctx, key, nil); !errors.Is(err, ErrProjectionNotReady) {
+			t.Fatalf("changed Vault identity returned %v", err)
+		}
+		vault.subject.EntityID = projectionEntity
+	})
+	t.Run("policy has unrecognized stanza", func(t *testing.T) {
+		clean := vault.policy
+		vault.policy = `{"path":{},"unknown":{}}`
+		if _, err := reconciler.reader.ReadVerified(ctx, key, nil); !errors.Is(err, ErrProjectionNotReady) {
+			t.Fatalf("unknown ACL stanza returned %v", err)
+		}
+		vault.policy = clean
+	})
+	t.Run("confirmed journal changes during native observation", func(t *testing.T) {
+		vault.afterRead = func() { journal.revision.Number++ }
+		if _, err := reconciler.reader.ReadVerified(ctx, key, nil); !errors.Is(err, ErrProjectionUnavailable) {
+			t.Fatalf("changing journal returned %v", err)
+		}
+		vault.afterRead = nil
+	})
+	t.Run("lost write response", func(t *testing.T) {
+		vault.failWrite = true
+		source.rules = nil
+		if _, err := reconciler.Reconcile(ctx, key); !errors.Is(err, ErrProjectionUnavailable) || !journal.pending {
+			t.Fatalf("unknown write returned %v; pending=%v", err, journal.pending)
+		}
+		vault.failWrite = false
+		writes := len(vault.writes)
+		if _, err := reconciler.Reconcile(ctx, key); !errors.Is(err, ErrProjectionPending) || len(vault.writes) != writes {
+			t.Fatalf("unknown write replay returned %v; writes=%d", err, len(vault.writes))
+		}
+	})
+}
+
+func TestProjectionCompilerRejectsNonLiteralOrNonCanonicalTargets(t *testing.T) {
+	key, _, _, _, _ := projectionFixture(t)
+	mount := "secret/iori"
+	rule := vaultgrant.ACLProfile{Path: firstRulePath, Capability: "read"}
+	clean, valid := compileProjection(Desired{Key: key, EntityID: projectionEntity, Rules: []vaultgrant.ACLProfile{rule, rule}}, mount)
+	if !valid || strings.Count(clean.policy, firstRulePath) != 1 {
+		t.Fatalf("canonical compiler rejected/doubled legitimate rule: %s", clean.policy)
+	}
+	for _, mutant := range []vaultgrant.ACLProfile{
+		{Path: firstRulePath + "*", Capability: "read"},
+		{Path: strings.Replace(firstRulePath, "acc-a", "+", 1), Capability: "read"},
+		{Path: strings.Replace(firstRulePath, "acc-a", "..", 1), Capability: "read"},
+		{Path: firstRulePath + "/", Capability: "read"},
+		{Path: strings.TrimSuffix(firstRulePath, "1") + "01", Capability: "read"},
+		{Path: strings.Replace(firstRulePath, "/data/", "/metadata/", 1), Capability: "read"},
+		{Path: strings.Replace(firstRulePath, "/data/", "/subkeys/", 1), Capability: "create"},
+		{Path: firstRulePath, Capability: "delete"},
+	} {
+		if _, valid := compileProjection(Desired{Key: key, EntityID: projectionEntity, Rules: []vaultgrant.ACLProfile{mutant}}, mount); valid {
+			t.Errorf("compiled invalid rule %+v", mutant)
+		}
+	}
+	for _, raw := range []string{
+		`{"path":{},"path":{}}`,
+		`{"path":{},"name":"other"}`,
+		`{"path":{"` + firstRulePath + `":{"capabilities":["read","read"]}}}`,
+	} {
+		if _, valid := decodeNativePolicy(raw, mount); valid {
+			t.Errorf("decoded invalid native ACL %s", raw)
+		}
+	}
+}
+
+func TestProjectionRejectsOversizedDesiredBeforeFencing(t *testing.T) {
+	key, journal, vault, source, reconciler := projectionFixture(t)
+	for version := 1; version <= 3500; version++ {
+		source.rules = append(source.rules, vaultgrant.ACLProfile{
+			Path: strings.TrimSuffix(firstRulePath, "1") + strconv.Itoa(version), Capability: "read",
+		})
+	}
+	if _, err := reconciler.Reconcile(context.Background(), key); !errors.Is(err, ErrProjectionUnavailable) ||
+		journal.pending || journal.revision.Number != 0 || len(vault.writes) != 0 {
+		t.Fatalf("oversized desired policy entered application: %v, %+v", err, journal)
+	}
+}
+
+func projectionFixture(t *testing.T) (ProjectionKey, *reconcileTestJournal, *reconcileTestVault, *reconcileTestSource, *Reconciler) {
+	t.Helper()
+	key := ProjectionKey{InstallationID: "installation", ProfileDigest: "sha256:" + strings.Repeat("5", 64), SubjectID: "user:usr-123"}
+	journal := &reconcileTestJournal{}
+	native := &reconcileTestVault{subject: VaultSubject{EntityID: projectionEntity, EffectivePolicies: []string{PolicyName(key)}}}
+	source := &reconcileTestSource{key: key}
+	sync, err := NewReconciler(Config{InstallationID: key.InstallationID, ProfileDigest: key.ProfileDigest,
+		Endpoint: vaultkv.Endpoint{Origin: "https://vault.example", KVMount: "secret/iori", AuthMode: vaultkv.AuthProtectedOAuth}}, journal, native, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key, journal, native, source, sync
+}
+
+type reconcileTestJournal struct {
+	revision Revision
+	pending  bool
+}
+
+func (j *reconcileTestJournal) ReadApplied(context.Context, ProjectionKey) (Revision, error) {
+	if j.pending || j.revision.Number == 0 {
+		return Revision{}, ErrProjectionNotReady
+	}
+	return j.revision, nil
+}
+
+func (j *reconcileTestJournal) Apply(ctx context.Context, _ ProjectionKey, expected string, apply func(context.Context) (string, error)) (Revision, error) {
+	if j.pending {
+		return Revision{}, ErrProjectionPending
+	}
+	j.pending = true
+	actual, err := apply(ctx)
+	if err != nil || actual != expected {
+		return Revision{}, err
+	}
+	j.pending = false
+	j.revision = Revision{Number: j.revision.Number + 1, Digest: actual}
+	return j.revision, nil
+}
+
+type reconcileTestVault struct {
+	subject   VaultSubject
+	policy    string
+	writes    []string
+	inWrite   func()
+	afterRead func()
+	failWrite bool
+}
+
+func (*reconcileTestVault) VerifyProfile(context.Context) error { return nil }
+func (v *reconcileTestVault) ReadSubject(context.Context, string) (VaultSubject, bool, error) {
+	return v.subject, true, nil
+}
+func (v *reconcileTestVault) ReadPolicy(context.Context, string) (string, bool, error) {
+	if v.afterRead != nil {
+		v.afterRead()
+	}
+	return v.policy, v.policy != "", nil
+}
+func (v *reconcileTestVault) WritePolicy(_ context.Context, _ string, policy string) error {
+	if v.inWrite != nil {
+		v.inWrite()
+	}
+	v.writes = append(v.writes, policy)
+	v.policy = policy
+	if v.failWrite {
+		return ErrProjectionUnavailable
+	}
+	return nil
+}
+
+type reconcileTestSource struct {
+	key   ProjectionKey
+	rules []vaultgrant.ACLProfile
+}
+
+func (s *reconcileTestSource) ReadDesired(context.Context, ProjectionKey) (Desired, error) {
+	return Desired{Key: s.key, EntityID: projectionEntity, Rules: slices.Clone(s.rules)}, nil
+}

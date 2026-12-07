@@ -22,6 +22,7 @@ PLACEMENT_OWNER = "iori-placement-owner"
 RETIRED_ROUTE_OWNER = "iori-retired-route-owner"
 ROUTE_EFFECT_OWNER = "iori-route-effect-owner"
 VAULT_ROUTE = "iori-vault-route"
+VAULT_PROJECTION_OWNER = "iori-vault-projection-owner"
 WORKLOAD_DELIVERY_OWNER = "iori-workload-delivery-owner"
 LAUNCH_ADMISSION = "iori-launch-admission"
 WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
@@ -60,6 +61,7 @@ RENDERABLE_IMAGES = {
     18: V16_IMAGES | {VAULT_ROUTE},
     19: V19_IMAGES,
     20: V19_IMAGES,
+    21: V19_IMAGES | {VAULT_PROJECTION_OWNER},
 }
 V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
 V17_NATIVE_COMPONENTS = V7_NATIVE_COMPONENTS | {"iori-runtime-guard"}
@@ -68,12 +70,13 @@ NATIVE_COMPONENTS = {
     10: V7_NATIVE_COMPONENTS, 11: V7_NATIVE_COMPONENTS, 12: V7_NATIVE_COMPONENTS, 13: V7_NATIVE_COMPONENTS,
     14: V7_NATIVE_COMPONENTS, 15: V7_NATIVE_COMPONENTS, 16: V7_NATIVE_COMPONENTS,
     17: V17_NATIVE_COMPONENTS, 18: V17_NATIVE_COMPONENTS, 19: V17_NATIVE_COMPONENTS,
-    20: V17_NATIVE_COMPONENTS,
+    20: V17_NATIVE_COMPONENTS, 21: V17_NATIVE_COMPONENTS,
 }
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"
 API_MOUNT = "/var/run/iori/api"
 API_SERVICE_PORTS = (("public", 8443, 443), ("private", 9443, 9443))
+API_PROJECTION_PORT = ("projection", 11443, 11443)
 PLACEMENT_OWNER_MOUNT = "/var/run/iori/placement-owner"
 RETIRED_ROUTE_OWNER_MOUNT = "/var/run/iori/retired-route-owner"
 ROUTE_EFFECT_OWNER_MOUNT = "/var/run/iori/route-effect-owner"
@@ -331,7 +334,10 @@ def protected_workload_service(args, revision, digest):
 
 
 def api_service(args, revision, digest):
-    resources = https_service(args, revision, digest, ports=API_SERVICE_PORTS,
+    ports = API_SERVICE_PORTS
+    if args.projection_authority_peer:
+        ports += (API_PROJECTION_PORT,)
+    resources = https_service(args, revision, digest, ports=ports,
                               replicas=args.replicas, rolling_update=True)
     deployment = resources["items"][0]
     pod = deployment["spec"]["template"]["spec"]
@@ -361,7 +367,8 @@ def api_service(args, revision, digest):
             "periodSeconds": period, "timeoutSeconds": 2, "failureThreshold": failures,
         }
 
-    peers_by_lane = {"public": args.public_peer, "private": args.private_peer}
+    peers_by_lane = {"public": args.public_peer, "private": args.private_peer,
+                     "projection": args.projection_authority_peer}
     # При первой установке политика должна появиться до Deployment.
     resources["items"].insert(0, {
         "apiVersion": "networking.k8s.io/v1",
@@ -371,7 +378,7 @@ def api_service(args, revision, digest):
             "podSelector": deployment["spec"]["selector"],
             "policyTypes": ["Ingress"],
             "ingress": [{"ports": [{"port": port, "protocol": "TCP"}], "from": peers_by_lane[lane]}
-                        for lane, port, _ in API_SERVICE_PORTS if peers_by_lane[lane]],
+                        for lane, port, _ in ports if peers_by_lane[lane]],
         },
     })
     return resources
@@ -539,6 +546,9 @@ def main():
     for lane in ("public", "private"):
         api_parser.add_argument(f"--{lane}-peer", type=network_peer, action="append", default=[],
                                 metavar="NAMESPACE:LABEL=VALUE", help=f"allow a pod selector to reach the {lane} listener")
+    api_parser.add_argument("--projection-authority-peer", type=network_peer, action="append", default=[],
+                            metavar="NAMESPACE:LABEL=VALUE",
+                            help="expose the configured Vault projection authority only to the selected pods")
     api_parser.add_argument("--with-maintenance", action="store_true",
                             help="declare the configured loopback maintenance port for pod port-forwarding")
     api_parser.add_argument("--secret", type=secret_name, required=True,
@@ -691,6 +701,10 @@ def main():
     effect_parsers = {"workload-effect-owner": workload_effect_parser, "job-effect-owner": job_effect_parser}
     if args.operation in effect_parsers and bool(args.service_account) != bool(args.kubernetes_token_audience):
         effect_parsers[args.operation].error("--service-account and --kubernetes-token-audience must be set together")
+    if args.operation == "api" and args.projection_authority_peer:
+        if len(args.name) > 63 - len("-projection"):
+            api_parser.error("--name must fit the projection authority Service name")
+        args.minimum_release_version = 21
     try:
         revision, digest = release_image(args.release, args.component, getattr(args, "minimum_release_version", 1))
     except (OSError, ValueError, KeyError, TypeError) as error:

@@ -21,19 +21,20 @@ var installationIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127
 // Config contains file references and settings. Loaded credentials and key
 // material are kept outside this structure.
 type Config struct {
-	Version          int                `json:"version"`
-	InstallationID   string             `json:"installationId"`
-	Public           HTTPSListener      `json:"public"`
-	Private          ControllerListener `json:"private"`
-	Ops              OpsListener        `json:"ops"`
-	Maintenance      *MaintenanceConfig `json:"maintenance,omitempty"`
-	ShutdownTimeout  Duration           `json:"shutdownTimeout"`
-	Database         Database           `json:"database"`
-	PreconditionKeys KeyRing            `json:"preconditionKeys"`
-	CursorKeys       KeyRing            `json:"cursorKeys"`
-	VaultDigestKeys  KeyRing            `json:"vaultDigestKeys"`
-	Runtime          RuntimeConfig      `json:"runtime"`
-	Platform         PlatformConfig     `json:"platform"`
+	Version                  int                             `json:"version"`
+	InstallationID           string                          `json:"installationId"`
+	Public                   HTTPSListener                   `json:"public"`
+	Private                  ControllerListener              `json:"private"`
+	Ops                      OpsListener                     `json:"ops"`
+	Maintenance              *MaintenanceConfig              `json:"maintenance,omitempty"`
+	VaultProjectionAuthority *VaultProjectionAuthorityConfig `json:"vaultProjectionAuthority,omitempty"`
+	ShutdownTimeout          Duration                        `json:"shutdownTimeout"`
+	Database                 Database                        `json:"database"`
+	PreconditionKeys         KeyRing                         `json:"preconditionKeys"`
+	CursorKeys               KeyRing                         `json:"cursorKeys"`
+	VaultDigestKeys          KeyRing                         `json:"vaultDigestKeys"`
+	Runtime                  RuntimeConfig                   `json:"runtime"`
+	Platform                 PlatformConfig                  `json:"platform"`
 }
 
 type HTTPSListener struct {
@@ -171,6 +172,9 @@ func (c Config) validateKubernetesProfile() error {
 	}
 	if c.Maintenance != nil && c.Maintenance.Listen.Address != "127.0.0.1:10443" {
 		return errors.New("Kubernetes API maintenance must listen on 127.0.0.1:10443")
+	}
+	if c.VaultProjectionAuthority != nil && !kubernetesPodPort(c.VaultProjectionAuthority.Listen.Address, "11443") {
+		return errors.New("Kubernetes API Vault projection authority must listen on all Pod addresses on port 11443")
 	}
 	if c.ShutdownTimeout.Value() > 25*time.Second {
 		return errors.New("Kubernetes API shutdownTimeout must be at most 25s")

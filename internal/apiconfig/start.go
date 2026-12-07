@@ -10,6 +10,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
+	"github.com/PRO-Robotech/iori/internal/kanameauthority"
 	"github.com/PRO-Robotech/iori/internal/kanameregistry"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
@@ -74,13 +75,31 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 	if loaded.Vault.Protected != nil {
 		defer clear(loaded.Vault.Protected.BodyKey)
 	}
+	projection, effectPeer, err := config.loadVaultProjectionAuthority(loaded)
+	if err != nil {
+		return nil, nil, err
+	}
+	var effectReader *kanameauthority.EffectReader
+	if projection != nil {
+		effectReader, err = kanameauthority.OpenEffectReader(effectPeer)
+		if err != nil {
+			return nil, nil, fmt.Errorf("configure Vault projection IAM: %w", err)
+		}
+		projection.Subjects = effectReader
+		loaded.VaultProjectionAuthority = projection
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, effectReader.Close())
+		}
+	}()
 	var closeKaname func() error
 	if profile := config.Runtime.KanameAuthorities; profile != nil {
 		if owners != (InstalledAuthorities{}) {
 			return nil, nil, errors.New("configure Kaname authorities from exactly one source")
 		}
 		if protected := loaded.Vault.Protected; protected != nil {
-			client, err := profile.openRegistration(loaded.PublicKaname, loaded.PrivateKaname, protected.Admission)
+			client, err := profile.openRegistration(effectPeer.TLS, loaded.PublicKaname, loaded.PrivateKaname, protected.Admission)
 			if err != nil {
 				return nil, nil, fmt.Errorf("configure native Kaname registration: %w", err)
 			}
@@ -116,7 +135,7 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 	}
 	vaultAuthority := apiruntime.VaultAuthorities{Model: owners.Vault.Model, Exchange: owners.Vault.Exchange}
 	if loaded.Vault.Protected != nil {
-		vaultAuthority.Projection, vaultAuthority.Route, err = config.loadProtectedVaultAuthorities(loaded)
+		vaultAuthority.Projection, vaultAuthority.Route, err = config.loadProtectedVaultAuthorities(loaded, effectPeer.TLS)
 	} else {
 		vaultAuthority.Roles, err = config.loadVaultRoleOwner()
 	}
@@ -140,7 +159,7 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 	}
 	return runtime, func() error {
 		defer manifests.Close()
-		err := runtime.Close()
+		err := errors.Join(runtime.Close(), effectReader.Close())
 		if closeKaname != nil {
 			err = errors.Join(err, closeKaname())
 		}

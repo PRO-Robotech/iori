@@ -79,7 +79,7 @@ func (c KanameAuthorities) open(exchangeCaller string, direct bool, admission ..
 	return kanameauthority.Open(descriptor, registration, exchange, method)
 }
 
-func (c KanameAuthorities) openRegistration(admission ...access.KanameConfig) (*kanameauthority.RegistrationClient, error) {
+func (c KanameAuthorities) openRegistration(effectTLS *tls.Config, admission ...access.KanameConfig) (*kanameauthority.RegistrationClient, error) {
 	if c.VaultExchange != (KanameScopedPeer{}) || c.VaultIssuerMethod != "" {
 		return nil, errors.New("protected Vault OAuth requires registration-only Kaname authorities")
 	}
@@ -90,6 +90,9 @@ func (c KanameAuthorities) openRegistration(admission ...access.KanameConfig) (*
 	registration, leaf, uri, err := c.Registration.load()
 	if err != nil {
 		return nil, fmt.Errorf("load registration TLS: %w", err)
+	}
+	if effectTLS != nil && reusesKanameIdentity(effectTLS.Certificates, leaf, uri) {
+		return nil, errors.New("Kaname registration and Vault projection IAM require separate client identities")
 	}
 	for _, profile := range admission {
 		for _, trust := range []*tls.Config{profile.TLSConfig, profile.RevocationTLSConfig} {

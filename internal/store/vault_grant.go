@@ -38,6 +38,7 @@ func (s *Store) ReadVaultGrantIntent(ctx context.Context, address Address, kind,
 		WHERE ` + vaultIntentScope + ` AND (w.kind, w.item_id, w.operation_id) = ($5, $6, $7)
 		AND e.confirmed AND a.confirmed`
 	var result VaultGrantIntent
+	var absent error
 	err := s.protected(ctx, address, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
 		pending := VaultIntent{Address: address, Kind: kind, ItemID: itemID, ID: operationID}
 		var itemSource, registrationSource time.Time
@@ -50,7 +51,8 @@ func (s *Store) ReadVaultGrantIntent(ctx context.Context, address Address, kind,
 			&pending.Keys, &pending.Name, &itemSource, &pending.CreatedAt,
 			&fingerprint.RuleVersion, &fingerprint.KeyID, &mac, &registrationSource, &current)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return false, ErrNotFound
+			absent = ErrNotFound
+			return true, nil
 		}
 		if err != nil {
 			return false, fmt.Errorf("read Vault grant intent: %w", err)
@@ -60,7 +62,8 @@ func (s *Store) ReadVaultGrantIntent(ctx context.Context, address Address, kind,
 			result.State = pending.State
 		case VaultIntentPending:
 			if !current {
-				return false, ErrVaultVersionConflict
+				absent = ErrVaultVersionConflict
+				return true, nil
 			}
 			if len(mac) != len(fingerprint.MAC) {
 				return false, errors.New("invalid stored Vault intent fingerprint")
@@ -80,7 +83,7 @@ func (s *Store) ReadVaultGrantIntent(ctx context.Context, address Address, kind,
 	if err != nil {
 		return VaultGrantIntent{}, err
 	}
-	return result, nil
+	return result, absent
 }
 
 // ReadVaultGrantItem читает опубликованную версию и подтверждение её родителей
@@ -91,13 +94,18 @@ func (s *Store) ReadVaultGrantItem(ctx context.Context, address Address, kind, i
 		JOIN iori.applications AS a USING (account_id, project_id, application_id)
 		WHERE ` + vaultVersionScoped + ` AND i.deleted_at IS NULL AND e.confirmed AND a.confirmed`
 	var item *VaultItem
+	var absent error
 	err := s.protected(ctx, address, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
 		var err error
 		item, err = scanVaultVersion(tx.QueryRow(ctx, query, append(address.args(), kind, itemID, version)...))
+		if errors.Is(err, ErrNotFound) {
+			absent = ErrNotFound
+			return true, nil
+		}
 		return true, err
 	})
 	if err != nil {
 		return nil, err
 	}
-	return item, nil
+	return item, absent
 }

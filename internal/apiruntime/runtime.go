@@ -58,19 +58,20 @@ type MaintenanceConfig struct {
 
 // Config carries the installed process credentials and signature verifiers.
 type Config struct {
-	Listeners       apiserver.Config
-	Database        *pgxpool.Config
-	PublicKaname    access.KanameConfig
-	PrivateKaname   access.KanameConfig
-	Controllers     apigrpc.ControllerProfileReader
-	Registration    RegistrationPolicy
-	AssignmentProof *fenceproof.Verifier
-	Preconditions   *service.PreconditionKeys
-	Cursors         *service.CursorKeys
-	VaultKeys       *vaultinput.KeyRing
-	ReferenceOwners *ReferenceOwners
-	Vault           VaultConfig
-	Maintenance     *MaintenanceConfig
+	Listeners                apiserver.Config
+	Database                 *pgxpool.Config
+	PublicKaname             access.KanameConfig
+	PrivateKaname            access.KanameConfig
+	Controllers              apigrpc.ControllerProfileReader
+	Registration             RegistrationPolicy
+	AssignmentProof          *fenceproof.Verifier
+	Preconditions            *service.PreconditionKeys
+	Cursors                  *service.CursorKeys
+	VaultKeys                *vaultinput.KeyRing
+	ReferenceOwners          *ReferenceOwners
+	Vault                    VaultConfig
+	Maintenance              *MaintenanceConfig
+	VaultProjectionAuthority *VaultProjectionAuthorityConfig
 }
 
 // Authorities supplies the scoped clients for each independent owner. The
@@ -218,6 +219,13 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 		}
 		maintenance.Listener.Handler = handler
 		cfg.Listeners.Maintenance = maintenance.Listener
+	}
+	if cfg.VaultProjectionAuthority != nil {
+		listener, err := cfg.openVaultProjectionAuthority(repository, authorities.Vault.Model)
+		if err != nil {
+			return nil, err
+		}
+		cfg.Listeners.VaultProjectionAuthority = listener
 	}
 	metrics := prometheus.NewRegistry()
 	for _, entry := range pools.entries() {
