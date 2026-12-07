@@ -28,7 +28,7 @@ type VaultRepository interface {
 	AuditVaultRead(context.Context, store.VaultReadAudit) error
 }
 
-// VaultTransport performs one operation per fresh, exact grant from Kaname.
+// VaultTransport uses the caller's authorization scoped to each Vault request.
 type VaultTransport interface {
 	Path(vaultkv.Target) (string, error)
 	Write(context.Context, vaultkv.Access, vaultkv.Target, string, map[string]string) error
