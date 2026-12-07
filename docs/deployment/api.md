@@ -47,7 +47,7 @@
 
 ### Лабораторный JWT login
 
-Для стенда с Vault Community оставьте `authMode` пустым, укажите JWT auth mount и допустимые положительные TTL. При пустом `vaultIssuerMethod` этот профиль выбирает тестовый метод `ExchangeVaultGrant`. Iori вызывает `POST /v1/read-back-role` и получает `auth.client_token` при входе в Vault. [Лабораторный профиль](../product/production/kaname-adapter.md#лабораторный-jwt-login)
+Для стенда с Vault Community оставьте `authMode` пустым, укажите JWT auth mount и допустимые положительные TTL. В `runtime.kanameAuthorities.vaultExchange` закрепите адрес и mTLS-идентичность стендового издателя JWT. При пустом `vaultIssuerMethod` Iori вызывает у этого издателя тестовый метод `ExchangeVaultGrant`. `POST /v1/read-back-role` подтверждает роль, после чего Iori получает `auth.client_token` при входе в Vault. [Лабораторный профиль](../product/production/kaname-adapter.md#лабораторный-jwt-login)
 
 ## Манифест Kubernetes
 
