@@ -70,13 +70,21 @@ func (h *handler) validateCreate(ctx context.Context, job object) *status {
 		}
 		return nil
 	}
-	if command != entry.Ticket.RunMarker || !matchesRunTemplate(template, entry.Ticket) {
+	if command != entry.Ticket.RunMarker || !h.matchesRunTemplate(template, entry.Ticket) {
 		return forbidden("the Job run requires its exact permit and application identity")
 	}
 	if err := h.cfg.RunTemplates.VerifyRunTemplate(ctx, entry.Ticket, template); err != nil {
 		return checkEvidence(err, "the approved run template")
 	}
 	return nil
+}
+
+func (h *handler) matchesRunTemplate(raw json.RawMessage, ticket jobledger.Ticket) bool {
+	if h.cfg.ProtectedLaunch {
+		_, ok := ReadProtectedTemplate(raw, ticket.Key.Address.ApplicationID)
+		return ok
+	}
+	return matchesRunTemplate(raw, ticket)
 }
 
 func (h *handler) validStatusUpdate(old, updated json.RawMessage, job object) bool {

@@ -103,7 +103,8 @@ func CheckFinalPod(raw []byte, namespace, carrierImage, vaultAgentImage string) 
 }
 
 // CheckFinalPodWithDirectApproval verifies the same final shape as validating
-// admission. A nil approval selects the legacy profile.
+// admission. A nil approval selects the legacy profile. The caller verifies
+// the creator of an admitted Job Pod using its authenticated CREATE audit.
 func CheckFinalPodWithDirectApproval(raw []byte, namespace, carrierImage, vaultAgentImage string, approval *DirectApproval) error {
 	if !namespaceName.MatchString(namespace) || !pinnedImage(carrierImage) || len(raw) > maxReviewSize {
 		return errors.New("invalid installed launch profile")
@@ -148,6 +149,7 @@ type request struct {
 	RequestKind *groupVersionKind     `json:"requestKind"`
 	RequestRes  *groupVersionResource `json:"requestResource"`
 	RequestSub  string                `json:"requestSubResource"`
+	User        podCreator            `json:"userInfo,omitzero"`
 	DryRun      bool                  `json:"dryRun"`
 	Object      json.RawMessage       `json:"object"`
 	OldObject   json.RawMessage       `json:"oldObject"`
@@ -281,7 +283,7 @@ func (h *handler) evaluate(req request, mutate bool) response {
 		out.Status = denied("direct workload Pod must be unbound at creation")
 		return out
 	}
-	patch, err := h.checkPod(p, mutate)
+	patch, err := h.checkPod(p, old, req, mutate)
 	if err != nil {
 		out.Status = denied(err.Error())
 		return out

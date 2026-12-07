@@ -1,0 +1,61 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package jobadmission
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/PRO-Robotech/iori/internal/jobledger"
+	"github.com/PRO-Robotech/iori/internal/launchadmission"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+)
+
+func TestProtectedJobCreateRequiresFederatedLauncherBeforeVerify(t *testing.T) {
+	evidence := startEvidence()
+	config := testConfig(evidence)
+	config.ProtectedLaunch = true
+	var verified int
+	selected := strings.Replace(testRunImage, testDigest, "sha256:"+strings.Repeat("9", 64), 1)
+	config.RunTemplates = protectedTemplateVerifier(func(_ context.Context, ticket jobledger.Ticket, raw json.RawMessage) error {
+		if ticket != evidence.reservation.Ticket || !bytes.Contains(raw, []byte(selected)) {
+			return jobledger.ErrDenied
+		}
+		verified++
+		return nil
+	})
+	handler := newTestHandler(t, config)
+	job := nativeJob(false)
+	checkReview(t, handler, jobRequest("CREATE", "", config.Writer, job, nil), false, 403)
+	if verified != 0 {
+		t.Fatal("unprotected template reached the authority")
+	}
+	template := objectAt(job, "spec", "template")
+	annotations := document{
+		launchadmission.ProfileAnnotation: "job-profile", launchadmission.ProfileDigestAnnotation: testDigest,
+		launchadmission.LaunchPlanAnnotation: testDigest, launchadmission.GenerationAnnotation: "3", launchadmission.RevisionAnnotation: "4",
+		workloaddelivery.ModeAnnotation: workloaddelivery.ModeKanameJWT, workloaddelivery.ConfigMapAnnotation: "job-material",
+		workloaddelivery.MaterialDigestAnnotation: testDigest, workloaddelivery.SubjectAudienceAnnotation: "https://owner.example/job-profile",
+		workloaddelivery.FederationAudienceAnnotation: "https://iam.example",
+	}
+	objectAt(template, "metadata")["annotations"] = annotations
+	app := objectAt(template, "spec")["containers"].([]any)[0].(document)
+	app["command"] = []string{"/opt/iori-launch-bin/iori-launch"}
+	app["image"] = selected
+	checkReview(t, handler, jobRequest("CREATE", "", config.Writer, job, nil), true, 0)
+	annotations[workloaddelivery.FederationAudienceAnnotation] = annotations[workloaddelivery.SubjectAudienceAnnotation]
+	checkReview(t, handler, jobRequest("CREATE", "", config.Writer, job, nil), false, 403)
+	if verified != 1 {
+		t.Fatalf("verified %d templates, want only the exact federated launcher", verified)
+	}
+}
+
+type protectedTemplateVerifier func(context.Context, jobledger.Ticket, json.RawMessage) error
+
+func (verify protectedTemplateVerifier) VerifyRunTemplate(ctx context.Context, ticket jobledger.Ticket, raw json.RawMessage) error {
+	return verify(ctx, ticket, raw)
+}

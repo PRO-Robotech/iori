@@ -64,11 +64,10 @@ func NewBroker(installationID, clusterID string, reviewer *TokenReviewer, token 
 	return &Broker{installationID: installationID, clusterID: clusterID, reviewer: reviewer, token: token, observe: observe}, nil
 }
 
-// WithCredential checks both assertions against the same Pod. It rechecks the
-// exact approval and binding set after exchanging the federation assertion.
-// The callback runs inside the credential's lifetime. Each Vault invocation
-// needs its own exact operation proof.
-func (b *Broker) WithCredential(ctx context.Context, query ApprovalQuery, profileAssertion, federationAssertion []byte,
+// withApproval checks both assertions against the Pod and rechecks its exact
+// approval and bindings before handing them to the caller. Empty approved
+// sets need no exchange, so only that callback receives a zero credential.
+func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileAssertion, federationAssertion []byte,
 	use func(context.Context, DeliveryApproval, Credential) error) error {
 	if b == nil || b.reviewer == nil || b.token == nil || b.observe == nil || use == nil || ctx == nil || ctx.Err() != nil {
 		return ErrApprovalUnavailable
@@ -115,19 +114,25 @@ func (b *Broker) WithCredential(ctx context.Context, query ApprovalQuery, profil
 	}
 	ctx, cancelAssertions := context.WithDeadline(ctx, deadline)
 	defer cancelAssertions()
-	return b.token.Exchange(ctx, federationAssertion, TokenIdentity{
-		ServiceAccountID: approved.ServiceAccountID, ClientID: approved.ClientID, AccountID: approved.Scope.AccountID,
-		Deadline: deadline, AssertionExpiresAt: federation.ExpiresAt,
-	}, func(ctx context.Context, credential Credential) error {
+	confirm := func(ctx context.Context, credential Credential, expiresAt time.Time) error {
 		current, err := b.readApproval(ctx, query)
 		if err != nil {
 			return err
 		}
 		if current.Approval != approved.Approval || !slices.Equal(current.Bindings, approved.Bindings) ||
-			!time.Now().Before(credential.ExpiresAt) {
+			!time.Now().Before(expiresAt) {
 			return ErrApprovalDenied
 		}
 		return use(ctx, current, credential)
+	}
+	if len(approved.Bindings) == 0 {
+		return confirm(ctx, Credential{}, deadline)
+	}
+	return b.token.Exchange(ctx, federationAssertion, TokenIdentity{
+		ServiceAccountID: approved.ServiceAccountID, ClientID: approved.ClientID, AccountID: approved.Scope.AccountID,
+		Deadline: deadline, AssertionExpiresAt: federation.ExpiresAt,
+	}, func(ctx context.Context, credential Credential) error {
+		return confirm(ctx, credential, credential.ExpiresAt)
 	})
 }
 
@@ -136,7 +141,7 @@ func (b *Broker) readApproval(ctx context.Context, query ApprovalQuery) (Deliver
 	if err != nil || ctx.Err() != nil {
 		return DeliveryApproval{}, ErrApprovalUnavailable
 	}
-	if approval == nil || approval.Query != query || !approval.Scope.Valid() || approval.Scope.InstallationID != b.installationID ||
+	if approval == nil || approval.Bindings == nil || approval.Query != query || !approval.Scope.Valid() || approval.Scope.InstallationID != b.installationID ||
 		approval.Scope.ClusterID != b.clusterID || approval.Scope.ProfileID != query.ProfileID ||
 		approval.Scope.LaunchPlanDigest != query.LaunchPlanDigest || !jwsv1.ValidID(approval.FenceTargetID) || !jwsv1.ValidJTI(approval.AuditID) ||
 		!jwsv1.ValidJTI(approval.PodOwnerUID) || !jwsv1.ValidJTI(approval.RootControllerUID) ||

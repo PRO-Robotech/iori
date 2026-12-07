@@ -152,7 +152,7 @@ func (r *Renderer) render(ctx context.Context, key workloadfence.Key, target *io
 	if err != nil || launchDigest != plan.LaunchPlanDigest {
 		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, denied("derived launch plan does not match the approved digest")
 	}
-	body, err := json.Marshal(r.template(component, plan, image, entries, argv))
+	body, err := json.Marshal(r.podTemplateConfig().template(component, plan, image, entries, argv))
 	if err != nil {
 		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, unavailable("cannot encode the approved Pod template")
 	}

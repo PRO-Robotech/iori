@@ -398,6 +398,11 @@ func decision(request []byte, operation string, data any) map[string]any {
 
 func authorityClient(t *testing.T, peer string, handle func([]byte) any) *Client {
 	t.Helper()
+	return authorityClientWithMode(t, peer, false, handle)
+}
+
+func authorityClientWithMode(t *testing.T, peer string, protected bool, handle func([]byte) any) *Client {
+	t.Helper()
 	now := time.Now()
 	tmpl := x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
 		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
@@ -436,7 +441,7 @@ func authorityClient(t *testing.T, peer string, handle func([]byte) any) *Client
 	server.StartTLS()
 	t.Cleanup(server.Close)
 	client, err := New(ownerhttp.Config{Origin: server.URL, Path: ownerPath, PeerURI: peer,
-		ClientCertificate: clientCert, RootCAs: roots, Timeout: 3 * time.Second, RequestLimit: 1 << 20, ResponseLimit: 1 << 20})
+		ClientCertificate: clientCert, RootCAs: roots, Timeout: 3 * time.Second, RequestLimit: 1 << 20, ResponseLimit: 1 << 20}, protected)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -32,9 +32,30 @@ const (
 	vaultAuthVolume   = "vault-auth"
 )
 
-func (r *Renderer) template(component *ioriv1.ComponentSpec, plan *effectreadback.WorkloadPlan, image registry.LaunchImage,
+type podTemplateConfig struct {
+	namespace, serviceAccount     string
+	carrierImage, vaultAgentImage string
+	vaultAddress, vaultTLSSecret  string
+	vaultTLSCAFile, runtimeClass  string
+	readOnlyRootFilesystem        bool
+	labels                        map[string]string
+	runAsUser, runAsGroup         int64
+}
+
+func (r *Renderer) podTemplateConfig() podTemplateConfig {
+	cfg := r.config
+	return podTemplateConfig{
+		namespace: cfg.Object.Namespace, serviceAccount: cfg.Key.Address.ApplicationID,
+		carrierImage: cfg.CarrierImage, vaultAgentImage: cfg.VaultAgentImage,
+		vaultAddress: cfg.VaultAddress, vaultTLSSecret: cfg.VaultTLSSecret, vaultTLSCAFile: cfg.VaultTLSCAFile,
+		runtimeClass: cfg.RuntimeClassName, readOnlyRootFilesystem: cfg.ReadOnlyRootFilesystem,
+		labels: cfg.Labels, runAsUser: cfg.RunAsUser, runAsGroup: cfg.RunAsGroup,
+	}
+}
+
+func (cfg podTemplateConfig) template(component *ioriv1.ComponentSpec, plan *effectreadback.WorkloadPlan, image registry.LaunchImage,
 	entries []effectreadback.WorkloadRenderBinding, argv []string) map[string]any {
-	annotations := r.annotations(plan)
+	annotations := cfg.annotations(plan)
 	valueDirectory := secretsDirectory
 	if plan.DirectDelivery != nil {
 		valueDirectory = workloaddelivery.OutputDirectory
@@ -57,11 +78,11 @@ func (r *Renderer) template(component *ioriv1.ComponentSpec, plan *effectreadbac
 		args = append(args, strings.ReplaceAll(arg, "$", "$$"))
 	}
 
-	application := r.application(component, image, args)
+	application := cfg.application(component, image, args)
 	carrier := map[string]any{
-		"name": carrierName, "image": r.config.CarrierImage,
+		"name": carrierName, "image": cfg.carrierImage,
 		"command": []string{"/iori-launch"}, "args": []string{"--install"},
-		"securityContext": r.securityContext(true),
+		"securityContext": cfg.securityContext(true),
 		"volumeMounts":    []any{map[string]any{"name": launcherVolume, "mountPath": "/out"}},
 	}
 	volumes := []any{map[string]any{"name": launcherVolume, "emptyDir": map[string]any{}}}
@@ -73,36 +94,39 @@ func (r *Renderer) template(component *ioriv1.ComponentSpec, plan *effectreadbac
 		}}})
 	}
 	spec := map[string]any{
-		"serviceAccountName":           r.config.Key.Address.ApplicationID,
+		"serviceAccountName":           cfg.serviceAccount,
 		"automountServiceAccountToken": false,
 		"enableServiceLinks":           false,
 		"os":                           map[string]any{"name": "linux"},
 		"nodeSelector":                 map[string]string{"kubernetes.io/os": "linux", "kubernetes.io/arch": "amd64"},
 		"securityContext": map[string]any{
-			"fsGroup":        r.config.RunAsGroup,
+			"fsGroup":        cfg.runAsGroup,
 			"seccompProfile": map[string]any{"type": "RuntimeDefault"},
 		},
 		"initContainers": []any{carrier},
 		"containers":     []any{application},
 		"volumes":        volumes,
 	}
-	if r.config.RuntimeClassName != "" {
-		spec["runtimeClassName"] = r.config.RuntimeClassName
+	if cfg.runtimeClass != "" {
+		spec["runtimeClassName"] = cfg.runtimeClass
+	}
+	if component.Kind == "job" {
+		spec["restartPolicy"] = "Never"
 	}
 	return map[string]any{
-		"metadata": map[string]any{"labels": r.config.Labels, "annotations": annotations},
+		"metadata": map[string]any{"labels": cfg.labels, "annotations": annotations},
 		"spec":     spec,
 	}
 }
 
-func (r *Renderer) application(component *ioriv1.ComponentSpec, image registry.LaunchImage, args []string) map[string]any {
+func (cfg podTemplateConfig) application(component *ioriv1.ComponentSpec, image registry.LaunchImage, args []string) map[string]any {
 	repository, _, _ := strings.Cut(image.Reference, "@")
 	application := map[string]any{
 		"name":            applicationName,
 		"image":           repository + "@" + image.ManifestDigest,
 		"command":         []string{launcherDirectory + "/iori-launch"},
 		"args":            args,
-		"securityContext": r.securityContext(r.config.ReadOnlyRootFilesystem),
+		"securityContext": cfg.securityContext(cfg.readOnlyRootFilesystem),
 		"volumeMounts": []any{map[string]any{
 			"name": launcherVolume, "mountPath": launcherDirectory, "readOnly": true,
 		}},
@@ -119,15 +143,15 @@ func (r *Renderer) application(component *ioriv1.ComponentSpec, image registry.L
 	return application
 }
 
-func (r *Renderer) securityContext(readOnlyRoot bool) map[string]any {
+func (cfg podTemplateConfig) securityContext(readOnlyRoot bool) map[string]any {
 	return map[string]any{
-		"runAsUser": r.config.RunAsUser, "runAsGroup": r.config.RunAsGroup, "runAsNonRoot": true,
+		"runAsUser": cfg.runAsUser, "runAsGroup": cfg.runAsGroup, "runAsNonRoot": true,
 		"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": readOnlyRoot,
 		"capabilities": map[string]any{"drop": []string{"ALL"}},
 	}
 }
 
-func (r *Renderer) annotations(plan *effectreadback.WorkloadPlan) map[string]string {
+func (cfg podTemplateConfig) annotations(plan *effectreadback.WorkloadPlan) map[string]string {
 	annotations := map[string]string{
 		ProfileAnnotation:       plan.ProfileID,
 		GenerationAnnotation:    strconv.FormatInt(plan.Scope.AssignmentGeneration, 10),
@@ -154,23 +178,23 @@ func (r *Renderer) annotations(plan *effectreadback.WorkloadPlan) map[string]str
 		vaultPrefix + "agent-inject-containers":                 applicationName,
 		vaultPrefix + "agent-service-account-token-volume-name": vaultAuthVolume,
 		vaultPrefix + "agent-run-as-same-user":                  "true",
-		vaultPrefix + "agent-run-as-group":                      strconv.FormatInt(r.config.RunAsGroup, 10),
+		vaultPrefix + "agent-run-as-group":                      strconv.FormatInt(cfg.runAsGroup, 10),
 		vaultPrefix + "agent-set-security-context":              "true",
 		vaultPrefix + "agent-share-process-namespace":           "false",
 		vaultPrefix + "agent-cache-enable":                      "false",
-		vaultPrefix + "agent-image":                             r.config.VaultAgentImage,
+		vaultPrefix + "agent-image":                             cfg.vaultAgentImage,
 		vaultPrefix + "auth-type":                               "kubernetes",
 		vaultPrefix + "auth-path":                               authPath,
 		vaultPrefix + "role":                                    plan.VaultRole,
-		vaultPrefix + "service":                                 r.config.VaultAddress,
+		vaultPrefix + "service":                                 cfg.vaultAddress,
 		vaultPrefix + "namespace":                               "",
 		vaultPrefix + "proxy-address":                           "",
 		vaultPrefix + "tls-skip-verify":                         "false",
 		vaultPrefix + "secret-volume-path":                      secretsDirectory,
 	})
-	if r.config.VaultTLSSecret != "" {
-		annotations[vaultPrefix+"tls-secret"] = r.config.VaultTLSSecret
-		annotations[vaultPrefix+"ca-cert"] = "/vault/tls/" + r.config.VaultTLSCAFile
+	if cfg.vaultTLSSecret != "" {
+		annotations[vaultPrefix+"tls-secret"] = cfg.vaultTLSSecret
+		annotations[vaultPrefix+"ca-cert"] = "/vault/tls/" + cfg.vaultTLSCAFile
 	}
 	return annotations
 }

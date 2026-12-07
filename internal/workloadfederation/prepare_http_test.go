@@ -7,9 +7,12 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
@@ -59,4 +62,120 @@ func TestPrepareProtectedHTTPSConfinesDeliveryToSealedFileSet(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPrepareProtectedHTTPSEmptyRequiresOwnerAuthorization(t *testing.T) {
+	approval := brokerApproval()
+	for _, test := range []struct {
+		name, reject string
+		observations int32
+	}{
+		{name: "approved empty set", observations: 2},
+		{name: "rejected federation token", reject: "token", observations: 1},
+		{name: "approval changed during authorization", reject: "approval", observations: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var requests, observations, reviews, exchanges atomic.Int32
+			broker := &Broker{
+				installationID: approval.Scope.InstallationID, clusterID: approval.Scope.ClusterID,
+				observe: func(_ context.Context, query ApprovalQuery) (*DeliveryApproval, error) {
+					current := approval
+					if query != approval.Query {
+						t.Error("empty prepare did not observe the requested Pod")
+						return nil, ErrApprovalDenied
+					}
+					if observations.Add(1) == 2 && test.reject == "approval" {
+						current.Projection.Revision = "2"
+					}
+					return &DeliveryApproval{Approval: current, Bindings: []workloaddelivery.Binding{}}, nil
+				},
+				reviewer: brokerReviewFunc(func(_ context.Context, assertion []byte, audience string, pod PodBinding) (ReviewedToken, error) {
+					index := reviews.Add(1)
+					wantPod := PodBinding{Namespace: approval.Scope.AccountID, ServiceAccount: approval.Scope.ApplicationID,
+						ServiceAccountUID: approval.Scope.ServiceAccountUID, PodName: approval.Query.PodName, PodUID: approval.Query.PodUID}
+					wantAssertion, wantAudience, id := "projected.profile.jwt", approval.ProfileTokenAudience, brokerUID("6")
+					if index == 2 {
+						wantAssertion, wantAudience, id = "projected.federation.jwt", "https://kaname.test", brokerUID("7")
+					}
+					if pod != wantPod || string(assertion) != wantAssertion || audience != wantAudience {
+						t.Error("empty prepare did not bind both assertions to its exact Pod and audiences")
+						return ReviewedToken{}, ErrTokenReviewDenied
+					}
+					if index == 2 && test.reject == "token" {
+						return ReviewedToken{}, ErrTokenReviewDenied
+					}
+					return ReviewedToken{JWTID: id, ExpiresAt: time.Now().Add(time.Minute)}, nil
+				}),
+				token: brokerExchangeFunc(func(context.Context, []byte, TokenIdentity, func(context.Context, Credential) error) error {
+					exchanges.Add(1)
+					return ErrApprovalUnavailable
+				}),
+			}
+			// The owner has no Vault credential or transport. Successful preparation
+			// depends only on the two Pod reviews and the unchanged live approval.
+			handler, err := NewPrepareHandler(&DeliveryOwner{broker: broker})
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				handler.ServeHTTP(w, r)
+			})
+			values, err := prepareEmptyOverHTTPS(t, approval, server)
+			if test.reject == "" {
+				if err != nil || values == nil || len(values) != 0 {
+					t.Fatalf("received %v, %v for approved empty set", values, err)
+				}
+			} else if err != workloaddelivery.ErrVault || values != nil {
+				t.Fatalf("received %v, %v for rejected empty set", values, err)
+			}
+			if requests.Load() != 1 || reviews.Load() != 2 || exchanges.Load() != 0 || observations.Load() != test.observations {
+				t.Fatalf("HTTP requests %d, observations %d, token reviews %d, exchanges %d",
+					requests.Load(), observations.Load(), reviews.Load(), exchanges.Load())
+			}
+		})
+	}
+}
+
+func TestPrepareProtectedHTTPSRejectsNullValuesForEmptySet(t *testing.T) {
+	var requests atomic.Int32
+	values, err := prepareEmptyOverHTTPS(t, brokerApproval(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		var request workloaddelivery.PrepareRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || !request.Valid() {
+			t.Errorf("invalid empty prepare request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		raw, err := workloaddelivery.EncodePrepare(workloaddelivery.PrepareResponse{
+			Version: workloaddelivery.PrepareWireVersion, AttemptID: request.AttemptID, Pod: request.Pod,
+		})
+		if err != nil {
+			t.Errorf("cannot write null values response: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(raw)
+	}))
+	if requests.Load() != 1 || err != workloaddelivery.ErrVault || values != nil {
+		t.Fatalf("launcher accepted null values: requests %d, values %v, error %v", requests.Load(), values, err)
+	}
+}
+
+func prepareEmptyOverHTTPS(t *testing.T, approval Approval, handler http.Handler) ([]workloaddelivery.Value, error) {
+	t.Helper()
+	server := httptest.NewUnstartedServer(handler)
+	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
+	server.StartTLS()
+	defer server.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	config := workloaddelivery.Config{Version: 1, Scope: approval.Scope, Issuer: "https://kaname.test",
+		KanameOrigin: "https://kaname.test", VaultOrigin: "https://vault.test", SubjectTokenAudience: approval.ProfileTokenAudience,
+		VaultAudience: approval.VaultAudience, SubjectID: "service_account:" + approval.ServiceAccountID, KeyID: approval.ClientID,
+		Bindings: []workloaddelivery.Binding{},
+	}
+	return workloaddelivery.PrepareProtected(t.Context(), config, server.URL, roots, approval.Query.PodName, approval.Query.PodUID,
+		approval.Query.MaterialDigest, []byte("projected.profile.jwt"), []byte("projected.federation.jwt"))
 }

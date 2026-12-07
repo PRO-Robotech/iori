@@ -78,10 +78,11 @@ type jobOwnerKubernetes struct {
 }
 
 type jobAuthorityProfile struct {
-	Origin  string `json:"origin"`
-	Path    string `json:"path"`
-	PeerURI string `json:"peerUri"`
-	TLS     MTLS   `json:"tls"`
+	Origin          string `json:"origin"`
+	Path            string `json:"path"`
+	PeerURI         string `json:"peerUri"`
+	TLS             MTLS   `json:"tls"`
+	ProtectedLaunch bool   `json:"protectedLaunch,omitempty"`
 }
 
 // OpenJobEffectOwner prepares the external Job owner and its private listeners.
@@ -222,7 +223,7 @@ func (cfg jobEffectConfiguration) install(ctx context.Context, control, reader, 
 		admission, err := jobadmission.New(jobadmission.Config{InstallationID: cfg.InstallationID, ClusterID: slot.ClusterID, Namespace: slot.AccountID,
 			NamespaceUID: slot.NamespaceUID, SentinelImage: cfg.Kubernetes.SentinelImage, MatchLabels: slot.SelectorLabels,
 			Writer: profile.Writer, StatusWriter: profile.StatusWriter, Reservations: journal,
-			NamespaceVerifier: backend, RunTemplates: platform})
+			NamespaceVerifier: backend, RunTemplates: platform, ProtectedLaunch: cfg.Authority.ProtectedLaunch})
 		if err != nil {
 			return nil, err
 		}
@@ -277,7 +278,7 @@ func (cfg jobEffectConfiguration) authorityClients(timeout time.Duration, peers 
 	transport.Path = cfg.Authority.Path
 	transport.RequestLimit = 4 << 20
 	transport.ResponseLimit = 1 << 20
-	platform, err := jobplatform.New(transport)
+	platform, err := jobplatform.New(transport, cfg.Authority.ProtectedLaunch)
 	if err != nil {
 		return nil, nil, nil, err
 	}

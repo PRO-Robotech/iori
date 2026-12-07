@@ -19,6 +19,8 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 		name          string
 		change        func(*Approval)
 		changeBinding bool
+		empty         bool
+		missing       bool
 		replayed      bool
 		swapped       bool
 		expired       bool
@@ -37,12 +39,18 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 		{name: "same credential ID", replayed: true, want: ErrApprovalDenied},
 		{name: "wrong audience", swapped: true, want: ErrTokenReviewDenied},
 		{name: "expired projection", expired: true, want: ErrApprovalDenied},
+		{name: "approved empty set", empty: true},
+		{name: "empty set differs from missing bindings", empty: true, missing: true, want: ErrApprovalDenied},
+		{name: "empty set requires unchanged ACL", empty: true, change: func(a *Approval) { a.Projection.Revision = "2" }, want: ErrApprovalDenied},
+		{name: "empty set gained a binding", empty: true, changeBinding: true, want: ErrApprovalDenied},
+		{name: "empty set with wrong audience", empty: true, swapped: true, want: ErrTokenReviewDenied},
+		{name: "empty set with expired projection", empty: true, expired: true, want: ErrApprovalDenied},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			approval := brokerApproval()
 			binding := workloaddelivery.Binding{Reference: workloaddelivery.Reference{Path: "kv/data/scoped/version", Version: "1"},
 				Kind: "config", Key: "value", FileName: "binding"}
-			reads := 0
+			reads, reviews := 0, 0
 			validUntil := time.Now().Add(time.Minute)
 			broker := &Broker{
 				installationID: "install-a", clusterID: "cluster-a",
@@ -52,15 +60,24 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 						t.Fatal("approval lookup did not select the exact Pod and launch plan")
 					}
 					current := DeliveryApproval{Approval: approval, Bindings: []workloaddelivery.Binding{binding}}
+					if test.empty {
+						current.Bindings = []workloaddelivery.Binding{}
+					}
+					if test.missing {
+						current.Bindings = nil
+					}
 					if reads == 2 && test.change != nil {
 						test.change(&current.Approval)
 					}
 					if reads == 2 && test.changeBinding {
-						current.Bindings[0].Key = "other"
+						changed := binding
+						changed.Key = "other"
+						current.Bindings = []workloaddelivery.Binding{changed}
 					}
 					return &current, nil
 				},
 				reviewer: brokerReviewFunc(func(_ context.Context, assertion []byte, audience string, pod PodBinding) (ReviewedToken, error) {
+					reviews++
 					if pod != (PodBinding{Namespace: approval.Scope.AccountID, ServiceAccount: approval.Scope.ApplicationID,
 						ServiceAccountUID: approval.Scope.ServiceAccountUID, PodName: approval.Query.PodName, PodUID: approval.Query.PodUID}) {
 						t.Fatal("review did not receive the exact Pod and ServiceAccount identity")
@@ -106,16 +123,23 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 				profile, federation = federation, profile
 			}
 			used := false
-			err := broker.WithCredential(t.Context(), approval.Query, profile, federation,
-				func(_ context.Context, current DeliveryApproval, _ Credential) error {
-					if current.Approval != approval || len(current.Bindings) != 1 || current.Bindings[0] != binding || reads != 2 {
+			err := broker.withApproval(t.Context(), approval.Query, profile, federation,
+				func(_ context.Context, current DeliveryApproval, credential Credential) error {
+					if current.Approval != approval || reads != 2 {
 						t.Fatal("delivery did not receive rechecked approval")
+					}
+					if test.empty {
+						if current.Bindings == nil || len(current.Bindings) != 0 || credential != (Credential{}) || reviews != 2 {
+							t.Fatal("empty preparation did not receive the authenticated empty set without an OAuth credential")
+						}
+					} else if len(current.Bindings) != 1 || current.Bindings[0] != binding || credential.ExpiresAt.IsZero() {
+						t.Fatal("delivery did not receive its rechecked binding and OAuth credential")
 					}
 					used = true
 					return nil
 				})
 			wantExchanges := 1
-			if test.replayed || test.swapped || test.expired {
+			if test.empty || test.replayed || test.swapped || test.expired {
 				wantExchanges = 0
 			}
 			if !errors.Is(err, test.want) || used != (test.want == nil) || exchanges != wantExchanges {

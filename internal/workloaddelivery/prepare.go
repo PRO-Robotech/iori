@@ -74,13 +74,12 @@ func EncodePrepare(value any) ([]byte, error) {
 	return jcs.Transform(raw)
 }
 
-// PrepareProtected reads the complete approved batch using the Pod's two
-// native assertions and the sealed owner's TLS trust. The owner resolves all
-// storage locators and no access token returns to the Pod.
+// PrepareProtected authorizes the Pod and reads its complete approved batch
+// using both native assertions and the sealed owner's TLS trust. The owner
+// resolves all storage locators and returns values without an access token.
 func PrepareProtected(ctx context.Context, config Config, ownerOrigin string, roots *x509.CertPool,
 	podName, podUID, materialDigest string, profileAssertion, federationAssertion []byte) ([]Value, error) {
-	refs, err := config.references()
-	if err != nil || !validTrust(roots) || !validProtectedOwnerOrigin(config, ownerOrigin) ||
+	if _, err := config.references(); err != nil || !validTrust(roots) || !validProtectedOwnerOrigin(config, ownerOrigin) ||
 		!ValidFederatedAudiences(config.SubjectTokenAudience, config.Issuer, config.VaultAudience) {
 		return nil, ErrConfig
 	}
@@ -94,9 +93,6 @@ func PrepareProtected(ctx context.Context, config Config, ownerOrigin string, ro
 	}, ProfileAssertion: profileAssertion, FederationAssertion: federationAssertion}
 	if !request.Valid() {
 		return nil, ErrConfig
-	}
-	if len(refs) == 0 {
-		return []Value{}, nil
 	}
 	wire, err := EncodePrepare(request)
 	defer clear(wire)
@@ -118,7 +114,7 @@ func PrepareProtected(ctx context.Context, config Config, ownerOrigin string, ro
 	var response PrepareResponse
 	defer func() { clear(response.Values) }()
 	if !jwsv1.DecodeCanonical(raw, &response) || response.Version != PrepareWireVersion || response.AttemptID != request.AttemptID ||
-		response.Pod != request.Pod || len(response.Values) != len(config.Bindings) || ctx.Err() != nil {
+		response.Pod != request.Pod || response.Values == nil || len(response.Values) != len(config.Bindings) || ctx.Err() != nil {
 		return nil, ErrVault
 	}
 	expected := make(map[string]string, len(config.Bindings))

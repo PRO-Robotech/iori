@@ -76,6 +76,7 @@ type Config struct {
 	InstallationID, ClusterID, Namespace, NamespaceUID string
 	SentinelImage                                      string
 	MatchLabels                                        map[string]string
+	ProtectedLaunch                                    bool
 	Writer, StatusWriter                               Identity
 	Reservations                                       ReservationReader
 	NamespaceVerifier                                  NamespaceVerifier

@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"time"
@@ -17,28 +18,34 @@ import (
 )
 
 const (
-	wireVersion   = 1
-	readJobPlan   = "readJobPlan"
-	verifyRun     = "verifyRunTemplate"
-	confirmRun    = "confirmOutcome"
-	clockSkew     = 2 * time.Second
-	maxReceiptAge = 10 * time.Second
+	wireVersion       = 1
+	readJobPlan       = "readJobPlan"
+	readProtectedPlan = "readProtectedJobPlan"
+	verifyRun         = "verifyRunTemplate"
+	verifyProtected   = "verifyProtectedRunTemplate"
+	confirmRun        = "confirmOutcome"
+	clockSkew         = 2 * time.Second
+	maxReceiptAge     = 10 * time.Second
 )
 
 // Client binds read-only Job observations to one pinned installation authority.
 type Client struct {
-	owner    *ownerhttp.Client
-	lifetime context.Context
-	cancel   context.CancelFunc
+	owner           *ownerhttp.Client
+	lifetime        context.Context
+	cancel          context.CancelFunc
+	protectedLaunch bool
 }
 
-func New(config ownerhttp.Config) (*Client, error) {
+func New(config ownerhttp.Config, protectedLaunch bool) (*Client, error) {
+	if protectedLaunch {
+		config.MinTLSVersion = tls.VersionTLS13
+	}
 	owner, err := ownerhttp.New(config)
 	if err != nil {
 		return nil, err
 	}
 	lifetime, cancel := context.WithCancel(context.Background())
-	return &Client{owner: owner, lifetime: lifetime, cancel: cancel}, nil
+	return &Client{owner: owner, lifetime: lifetime, cancel: cancel, protectedLaunch: protectedLaunch}, nil
 }
 
 // Close cancels requests and prevents new exchanges.

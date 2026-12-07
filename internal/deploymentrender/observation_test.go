@@ -177,13 +177,16 @@ func mutateApprovedDelivery(t *testing.T, pod map[string]any, launch *ApprovedLa
 	if err != nil {
 		t.Fatal(err)
 	}
+	requestBody := map[string]any{
+		"uid": "fixture", "kind": map[string]any{"version": "v1", "kind": "Pod"},
+		"resource":  map[string]any{"version": "v1", "resource": "pods"},
+		"operation": "CREATE", "namespace": launch.namespace, "object": pod,
+	}
+	if job := launch.direct.Job; job != nil {
+		requestBody["userInfo"] = map[string]string{"username": job.Creator, "uid": job.CreatorUID}
+	}
 	data, err := json.Marshal(map[string]any{
-		"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview",
-		"request": map[string]any{
-			"uid": "fixture", "kind": map[string]any{"version": "v1", "kind": "Pod"},
-			"resource":  map[string]any{"version": "v1", "resource": "pods"},
-			"operation": "CREATE", "namespace": launch.namespace, "object": pod,
-		},
+		"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "request": requestBody,
 	})
 	if err != nil {
 		t.Fatal(err)

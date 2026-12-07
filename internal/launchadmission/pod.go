@@ -38,9 +38,10 @@ type pod struct {
 	APIVersion string `json:"apiVersion"`
 	Kind       string `json:"kind"`
 	Metadata   struct {
-		Namespace   string            `json:"namespace"`
-		UID         string            `json:"uid"`
-		Annotations map[string]string `json:"annotations"`
+		Namespace   string              `json:"namespace"`
+		UID         string              `json:"uid"`
+		Annotations map[string]string   `json:"annotations"`
+		Owners      []podOwnerReference `json:"ownerReferences,omitempty"`
 	} `json:"metadata"`
 	Spec struct {
 		Containers       []container       `json:"containers"`
@@ -52,6 +53,7 @@ type pod struct {
 		ServiceAccount   string            `json:"serviceAccountName"`
 		ServiceAccountV1 string            `json:"serviceAccount"`
 		RuntimeClass     string            `json:"runtimeClassName,omitempty"`
+		RestartPolicy    string            `json:"restartPolicy,omitempty"`
 		NodeName         string            `json:"nodeName,omitempty"`
 		HostNetwork      bool              `json:"hostNetwork,omitempty"`
 		HostPID          bool              `json:"hostPID"`

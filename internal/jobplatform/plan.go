@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strconv"
 	"unicode/utf8"
 
 	"github.com/gowebpki/jcs"
@@ -47,9 +48,10 @@ type planInput struct {
 }
 
 type planReply struct {
-	Slot        json.RawMessage `json:"slot"`
-	ImageDigest string          `json:"imageDigest"`
-	PodTemplate json.RawMessage `json:"podTemplate"`
+	Slot           json.RawMessage `json:"slot"`
+	ImageDigest    string          `json:"imageDigest"`
+	ManifestDigest string          `json:"manifestDigest"`
+	PodTemplate    json.RawMessage `json:"podTemplate"`
 }
 
 // ReadJobPlan asks the installed renderer for the approval of one saved Job
@@ -60,13 +62,22 @@ func (c *Client) ReadJobPlan(ctx context.Context, query controllertarget.JobPlan
 	if !ok {
 		return nil, jobledger.ErrInvalid
 	}
-	reply, err := c.read(ctx, readJobPlan, input, true)
+	if c == nil {
+		return nil, jobledger.ErrUnavailable
+	}
+	operation := readJobPlan
+	fields := []string{"slot", "imageDigest", "podTemplate"}
+	if c.protectedLaunch {
+		operation = readProtectedPlan
+		fields = append(fields, "manifestDigest")
+	}
+	reply, err := c.read(ctx, operation, input, true)
 	if err != nil {
 		return nil, err
 	}
 	var approved planReply
 	var wireSlot slotWire
-	if !decodeObject(reply.Data, &approved, "slot", "imageDigest", "podTemplate") ||
+	if !decodeObject(reply.Data, &approved, fields...) ||
 		!decodeObject(approved.Slot, &wireSlot, "clusterId", "namespace", "namespaceUid", "name") {
 		return nil, jobledger.ErrUnavailable
 	}
@@ -76,9 +87,7 @@ func (c *Client) ReadJobPlan(ctx context.Context, query controllertarget.JobPlan
 		return nil, jobledger.ErrUnavailable
 	}
 	raw, ok := canonicalObject(approved.PodTemplate, maxPlanTemplate)
-	var shape templateShape
-	if !ok || json.Unmarshal(raw, &shape) != nil ||
-		!shape.matchesRun(query.Key.Address.ApplicationID, image.Digest, componentImage) || ctx.Err() != nil {
+	if !ok || !c.matchesPlan(raw, query, image, componentImage, approved.ManifestDigest) || ctx.Err() != nil {
 		return nil, jobledger.ErrUnavailable
 	}
 	slot.Name = jobledger.JobName(query.Key)
@@ -86,6 +95,21 @@ func (c *Client) ReadJobPlan(ctx context.Context, query controllertarget.JobPlan
 		Gate: query.Gate, Key: query.Key, DefinitionDigest: query.DefinitionDigest,
 		Plan: jobledger.Plan{Slot: slot, ImageDigest: approved.ImageDigest, PodTemplate: raw},
 	}, nil
+}
+
+func (c *Client) matchesPlan(raw json.RawMessage, query controllertarget.JobPlanQuery, declared spec.Image,
+	imageReference, manifestDigest string) bool {
+	if c.protectedLaunch {
+		launch, ok := jobadmission.ReadProtectedTemplate(raw, query.Key.Address.ApplicationID)
+		return ok && launch.Image.Registry == declared.Registry && launch.Image.Repository == declared.Repository &&
+			launch.Image.Digest == manifestDigest && protectedPair(launch, query.Gate.Pair)
+	}
+	var shape templateShape
+	return json.Unmarshal(raw, &shape) == nil && shape.matchesRun(query.Key.Address.ApplicationID, declared.Digest, imageReference)
+}
+
+func protectedPair(launch jobadmission.ProtectedTemplate, pair jobledger.Pair) bool {
+	return launch.Generation == strconv.FormatInt(pair.Generation, 10) && launch.Revision == strconv.FormatInt(pair.Revision, 10)
 }
 
 func makePlanInput(query controllertarget.JobPlanQuery) (planInput, string, bool) {
@@ -180,7 +204,7 @@ func (c *Client) VerifyRunTemplate(ctx context.Context, ticket jobledger.Ticket,
 		return jobledger.ErrDenied
 	}
 	var shape templateShape
-	if json.Unmarshal(raw, &shape) != nil || !shape.matchesRun(ticket.Key.Address.ApplicationID, ticket.ImageDigest, "") {
+	if json.Unmarshal(raw, &shape) != nil {
 		return jobledger.ErrDenied
 	}
 	uid := shape.Metadata.Labels["batch.kubernetes.io/controller-uid"]
@@ -191,8 +215,41 @@ func (c *Client) VerifyRunTemplate(ctx context.Context, ticket jobledger.Ticket,
 	if !ok {
 		return jobledger.ErrDenied
 	}
-	_, err := c.read(ctx, verifyRun, templateInput{Ticket: wireTicket(ticket), JobUID: uid, TemplateDigest: digest}, false)
+	input := templateInput{Ticket: wireTicket(ticket), JobUID: uid, TemplateDigest: digest}
+	if c != nil && c.protectedLaunch {
+		return c.verifyProtectedTemplate(ctx, ticket, raw, input)
+	}
+	if !shape.matchesRun(ticket.Key.Address.ApplicationID, ticket.ImageDigest, "") {
+		return jobledger.ErrDenied
+	}
+	_, err := c.read(ctx, verifyRun, input, false)
 	return err
+}
+
+func (c *Client) verifyProtectedTemplate(ctx context.Context, ticket jobledger.Ticket, raw json.RawMessage, input templateInput) error {
+	actual, ok := jobadmission.ReadProtectedTemplate(raw, ticket.Key.Address.ApplicationID)
+	if !ok || !protectedPair(actual, ticket.Pair) {
+		return jobledger.ErrDenied
+	}
+	reply, err := c.read(ctx, verifyProtected, input, true)
+	if err != nil {
+		return err
+	}
+	var approved struct {
+		PodTemplate json.RawMessage `json:"podTemplate"`
+	}
+	if !decodeObject(reply.Data, &approved, "podTemplate") {
+		return jobledger.ErrUnavailable
+	}
+	sealed, ok := canonicalObject(approved.PodTemplate, maxPlanTemplate)
+	if !ok || sha256Digest(sealed) != ticket.ChangeDigest {
+		return jobledger.ErrUnavailable
+	}
+	launch, ok := jobadmission.ReadProtectedTemplate(sealed, ticket.Key.Address.ApplicationID)
+	if !ok || launch != actual {
+		return jobledger.ErrDenied
+	}
+	return ctx.Err()
 }
 
 func canonicalObject(raw []byte, limit int) ([]byte, bool) {

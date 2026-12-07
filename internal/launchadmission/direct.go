@@ -52,6 +52,8 @@ type DirectApproval struct {
 	RuntimeClassName        string   `json:"runtimeClassName"`
 	RunAsUser               int64    `json:"runAsUser"`
 	RunAsGroup              int64    `json:"runAsGroup"`
+
+	Job *DirectJobApproval `json:"job,omitempty"`
 }
 
 type directWorkloadKey struct {
@@ -82,6 +84,7 @@ func (a DirectApproval) valid() bool {
 		positiveDecimal(a.Revision) && workloaddelivery.ValidConfigMapName(a.ConfigMap) &&
 		workloaddelivery.ValidMaterialDigest(a.MaterialDigest) &&
 		a.validAudiences() &&
+		(a.Job == nil || (a.FederationTokenAudience != "" && a.Job.valid())) &&
 		pinnedImage(a.ApplicationImage) && validDirectArgs(a.ApplicationArgs) &&
 		workloaddelivery.ValidConfigMapName(a.RuntimeClassName) &&
 		a.RunAsUser > 0 && a.RunAsUser <= math.MaxInt32 && a.RunAsGroup > 0 && a.RunAsGroup <= math.MaxInt32
@@ -131,6 +134,10 @@ func (h *handler) addDirectApproval(a DirectApproval) error {
 		return errors.New("duplicate installed direct workload approval")
 	}
 	a.ApplicationArgs = slices.Clone(a.ApplicationArgs)
+	if a.Job != nil {
+		job := *a.Job
+		a.Job = &job
+	}
 	h.directApprovals[profile][plan] = a
 	h.directWorkloads[profile.workload] = struct{}{}
 	return nil
@@ -168,12 +175,17 @@ func (p pod) sameDirectProfile(old pod) bool {
 	return true
 }
 
-func (h *handler) checkPod(p pod, mutate bool) ([]patchOperation, error) {
+func (h *handler) checkPod(p, old pod, req request, mutate bool) ([]patchOperation, error) {
 	profile := p.profileKey()
 	if p.requestsDirect() {
 		approval, ok := h.directApprovals[profile][p.planKey()]
 		if !ok {
 			return nil, errors.New("direct workload delivery requires an installed approval")
+		}
+		if approval.Job != nil {
+			if err := approval.Job.checkAdmission(p, old, req); err != nil {
+				return nil, err
+			}
 		}
 		return p.checkDirect(h.carrierImage, approval, mutate)
 	}
@@ -194,6 +206,9 @@ func (p pod) checkDirect(carrierImage string, approval DirectApproval, mutate bo
 		a[workloaddelivery.SubjectAudienceAnnotation] != approval.SubjectTokenAudience ||
 		federationAudience != approval.FederationTokenAudience || federationAnnotated != (approval.FederationTokenAudience != "") {
 		return nil, errors.New("Pod does not match the installed direct workload approval")
+	}
+	if !p.matchesDirectJob(approval.Job) {
+		return nil, errors.New("Pod controller does not match the installed direct workload approval")
 	}
 	for key := range a {
 		if strings.HasPrefix(key, vaultPrefix) {

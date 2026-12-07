@@ -62,9 +62,13 @@ func (o *DeliveryOwner) Prepare(ctx context.Context, query ApprovalQuery, profil
 		return nil, ErrApprovalUnavailable
 	}
 	var prepared []workloaddelivery.Value
-	err := o.broker.WithCredential(ctx, query, profileAssertion, federationAssertion,
+	err := o.broker.withApproval(ctx, query, profileAssertion, federationAssertion,
 		func(ctx context.Context, current DeliveryApproval, credential Credential) error {
-			if len(current.Bindings) == 0 || len(current.Bindings) > 32 {
+			if len(current.Bindings) == 0 {
+				prepared = []workloaddelivery.Value{}
+				return nil
+			}
+			if len(current.Bindings) > 32 {
 				return ErrApprovalDenied
 			}
 			var err error

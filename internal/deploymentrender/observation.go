@@ -13,6 +13,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
+	"github.com/PRO-Robotech/iori/internal/registry"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
@@ -36,12 +37,20 @@ func (r *Renderer) RenderApprovedLaunch(ctx context.Context, key workloadfence.K
 	if err != nil {
 		return nil, err
 	}
-	launch := &ApprovedLaunch{namespace: r.config.Object.Namespace, carrier: r.config.CarrierImage, agent: r.config.VaultAgentImage,
-		deploymentName: r.config.Object.Name, deploymentUID: r.config.Object.UID,
-		manifest: image.ManifestDigest, config: image.ConfigDigest}
-	launch.repository, _, _ = strings.Cut(image.Reference, "@")
-	if err := json.Unmarshal(change.Template, &launch.expected); err != nil {
+	launch, err := newApprovedPod(r.podTemplateConfig(), change.Template, plan, image)
+	if err != nil {
 		return nil, unavailable("could not read the approved launch shape")
+	}
+	launch.deploymentName, launch.deploymentUID = r.config.Object.Name, r.config.Object.UID
+	return launch, nil
+}
+
+func newApprovedPod(cfg podTemplateConfig, template json.RawMessage, plan *effectreadback.WorkloadPlan, image registry.LaunchImage) (*ApprovedLaunch, error) {
+	repository, _, _ := strings.Cut(image.Reference, "@")
+	launch := &ApprovedLaunch{namespace: cfg.namespace, carrier: cfg.carrierImage, agent: cfg.vaultAgentImage,
+		repository: repository, manifest: image.ManifestDigest, config: image.ConfigDigest}
+	if err := json.Unmarshal(template, &launch.expected); err != nil {
+		return nil, err
 	}
 	if direct := plan.DirectDelivery; direct != nil {
 		app := launch.expected.Spec.Containers[0]
@@ -53,7 +62,7 @@ func (r *Renderer) RenderApprovedLaunch(ctx context.Context, key workloadfence.K
 			ConfigMap: direct.ConfigMap, MaterialDigest: direct.MaterialDigest, SubjectTokenAudience: direct.SubjectTokenAudience,
 			FederationTokenAudience: direct.FederationTokenAudience, VaultAudience: plan.VaultAudience,
 			ApplicationImage: app.Image, ApplicationArgs: app.Args,
-			RuntimeClassName: r.config.RuntimeClassName, RunAsUser: r.config.RunAsUser, RunAsGroup: r.config.RunAsGroup,
+			RuntimeClassName: cfg.runtimeClass, RunAsUser: cfg.runAsUser, RunAsGroup: cfg.runAsGroup,
 		}
 	}
 	return launch, nil
@@ -83,8 +92,13 @@ func (a *ApprovedLaunch) SelectorLabels() map[string]string {
 // after matching its UID and structural admission audit record. No raw Pod
 // data, private Vault locators or arguments are returned.
 func (a *ApprovedLaunch) VerifyPod(raw json.RawMessage) error {
+	_, err := a.verifyPod(raw)
+	return err
+}
+
+func (a *ApprovedLaunch) verifyPod(raw json.RawMessage) (launchPod, error) {
 	if a == nil || a.repository == "" {
-		return denied("persisted Pod does not match the installed launch profile")
+		return launchPod{}, denied("persisted Pod does not match the installed launch profile")
 	}
 	var err error
 	if a.direct != nil {
@@ -93,13 +107,13 @@ func (a *ApprovedLaunch) VerifyPod(raw json.RawMessage) error {
 		err = launchadmission.CheckFinalPod(raw, a.namespace, a.carrier, a.agent)
 	}
 	if err != nil {
-		return denied("persisted Pod does not match the installed launch profile")
+		return launchPod{}, denied("persisted Pod does not match the installed launch profile")
 	}
 	var actual launchPod
 	if json.Unmarshal(raw, &actual) != nil || !a.expected.matches(actual) {
-		return denied("persisted Pod launch differs from the approved workload plan")
+		return launchPod{}, denied("persisted Pod launch differs from the approved workload plan")
 	}
-	return nil
+	return actual, nil
 }
 
 type launchPod struct {

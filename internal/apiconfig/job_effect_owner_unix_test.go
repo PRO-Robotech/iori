@@ -123,7 +123,7 @@ func TestJobEffectOwnerProfileSeparatesListenersAndCredentials(t *testing.T) {
 		"webhook":{"address":":9445","certificateFile":"/keys/webhook.crt","keyFile":"/keys/webhook.key","clientCAFile":"/keys/webhook-ca.crt","peerUri":"spiffe://installed.test/kubernetes/apiserver","writer":{"username":"system:serviceaccount:iori:job-writer"},"statusWriter":{"username":"system:serviceaccount:kube-system:job-controller"}},
 		"controller":{"controlPeerUri":"spiffe://installed.test/controller/job-control","connection":{"peerUri":"spiffe://installed.test/iori/private"},"bearerFile":"/keys/controller-token"},
 		"kubernetes":{"tokenFile":"/keys/kubernetes-write","readTokenFile":"/keys/kubernetes-read"},
-		"authority":{"origin":"https://job-platform.test:9443","path":"/internal/job-platform/v1:observe","peerUri":"spiffe://installed.test/platform/job-authority","tls":{"caFile":"/keys/authority-ca.crt"}},
+		"authority":{"origin":"https://job-platform.test:9443","path":"/internal/job-platform/v1:observe","peerUri":"spiffe://installed.test/platform/job-authority","tls":{"caFile":"/keys/authority-ca.crt"},"protectedLaunch":true},
 		"wal":{"owner":{"peerUri":"spiffe://installed.test/wal/authority"},"timeout":"2s"}
 	}`
 	var cfg jobEffectConfiguration
@@ -134,7 +134,7 @@ func TestJobEffectOwnerProfileSeparatesListenersAndCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.Webhook == nil || cfg.Webhook.listener().Address != ":9445" || cfg.Authority.Path != "/internal/job-platform/v1:observe" ||
-		cfg.Reader.ClientCAFile != "/keys/read-ca.crt" {
+		!cfg.Authority.ProtectedLaunch || cfg.Reader.ClientCAFile != "/keys/read-ca.crt" {
 		t.Fatalf("private owner profile was not decoded")
 	}
 	t.Run("reject listener collision", func(t *testing.T) {

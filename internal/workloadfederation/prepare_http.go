@@ -67,7 +67,7 @@ func servePrepare(w http.ResponseWriter, r *http.Request,
 	}
 	values, err := prepare(ctx, request.Pod, request.ProfileAssertion, request.FederationAssertion)
 	defer clear(values)
-	if err != nil || ctx.Err() != nil || len(values) == 0 || len(values) > 32 {
+	if err != nil || ctx.Err() != nil || values == nil || len(values) > 32 {
 		status := http.StatusServiceUnavailable
 		if errors.Is(err, ErrApprovalDenied) || errors.Is(err, ErrTokenReviewDenied) || errors.Is(err, access.ErrUnauthenticated) {
 			status = http.StatusForbidden
