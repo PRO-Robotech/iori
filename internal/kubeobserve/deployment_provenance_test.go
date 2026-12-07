@@ -10,8 +10,10 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const (
@@ -43,10 +45,10 @@ func deploymentProvenanceFixture() []provenanceResponse {
 	}
 }
 
-func TestPinnedDeploymentProvenanceReadsStableControllerChain(t *testing.T) {
+func TestPinnedDeploymentProvenanceOverlapsIndependentReads(t *testing.T) {
 	var credentialCalls atomic.Int32
 	pin := deploymentProvenancePin()
-	reader, requests := provenanceReaderFixture(t, deploymentProvenanceFixture(), func(cfg *PodProvenanceConfig) {
+	reader, requests := deploymentProvenanceReaderFixture(t, deploymentProvenanceFixture(), func(cfg *PodProvenanceConfig) {
 		cfg.Deployment = &pin
 		cfg.Credentials = func(context.Context) (string, error) {
 			credentialCalls.Add(1)
@@ -64,11 +66,49 @@ func TestPinnedDeploymentProvenanceReadsStableControllerChain(t *testing.T) {
 	}
 }
 
+func TestPinnedDeploymentProvenanceCancelsSiblingReadOnFailure(t *testing.T) {
+	namespaceStarted := make(chan struct{})
+	namespaceCanceled := make(chan struct{})
+	var requests atomic.Int32
+	reader := newProvenanceFixtureReader(t, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		switch r.URL.Path {
+		case provenanceNamespacePath:
+			close(namespaceStarted)
+			<-r.Context().Done()
+			close(namespaceCanceled)
+		case provenanceAccountPath:
+			select {
+			case <-namespaceStarted:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case <-r.Context().Done():
+			}
+		default:
+			t.Errorf("identity failure reached %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}, func(cfg *PodProvenanceConfig) {
+		pin := deploymentProvenancePin()
+		cfg.Deployment = &pin
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	got, err := reader.Get(ctx, provenanceQuery())
+	if err != ErrUnavailable || !reflect.DeepEqual(got, PodProvenance{}) || requests.Load() != 2 || ctx.Err() != nil {
+		t.Fatalf("observation = %#v, requests = %d, error = %v, context = %v", got, requests.Load(), err, ctx.Err())
+	}
+	select {
+	case <-namespaceCanceled:
+	case <-ctx.Done():
+		t.Fatal("failed ServiceAccount check left the Namespace request running")
+	}
+}
+
 func TestGetAdmittedFromAuditJoinsPinnedDeploymentProvenance(t *testing.T) {
 	query, admitted, event := admittedPodFixture(t)
 	responses := deploymentProvenanceFixture()
 	responses[4], responses[5] = admitted[2], admitted[2]
-	reader, requests := provenanceReaderFixture(t, responses, func(cfg *PodProvenanceConfig) {
+	reader, requests := deploymentProvenanceReaderFixture(t, responses, func(cfg *PodProvenanceConfig) {
 		pin := deploymentProvenancePin()
 		cfg.Deployment = &pin
 	})
@@ -90,7 +130,7 @@ func TestVerifyAdmittedDeploymentRequiresItsExactSelector(t *testing.T) {
 		}
 		deployment := strings.TrimSuffix(provenanceDeployment, "}") + `,"spec":{"selector":` + selector + "}}"
 		responses[2].body, responses[7].body = deployment, deployment
-		reader, _ := provenanceReaderFixture(t, responses, func(cfg *PodProvenanceConfig) {
+		reader, _ := deploymentProvenanceReaderFixture(t, responses, func(cfg *PodProvenanceConfig) {
 			pin := deploymentProvenancePin()
 			cfg.Deployment = &pin
 		})
@@ -112,7 +152,7 @@ func TestVerifyAdmittedLaunchRejectsParentVersionChange(t *testing.T) {
 	selector := `,"spec":{"selector":{"matchLabels":{"iori.example/component":"worker"}}}}`
 	responses[2].body = strings.TrimSuffix(provenanceDeployment, "}") + selector
 	responses[7].body = strings.Replace(responses[2].body, `"30"`, `"31"`, 1)
-	reader, requests := provenanceReaderFixture(t, responses, func(cfg *PodProvenanceConfig) {
+	reader, requests := deploymentProvenanceReaderFixture(t, responses, func(cfg *PodProvenanceConfig) {
 		pin := deploymentProvenancePin()
 		cfg.Deployment = &pin
 	})
@@ -229,14 +269,20 @@ func TestPinnedDeploymentProvenanceChecksRemainingIdentitiesAfterParentVersionCh
 
 func requireDeploymentProvenanceRejection(t *testing.T, responses []provenanceResponse, index int, want error) error {
 	t.Helper()
-	reader, requests := provenanceReaderFixture(t, responses, func(cfg *PodProvenanceConfig) {
+	reader, requests := deploymentProvenanceReaderFixture(t, responses, func(cfg *PodProvenanceConfig) {
 		pin := deploymentProvenancePin()
 		cfg.Deployment = &pin
 	})
 	got, err := reader.Get(t.Context(), provenanceQuery())
-	if !errors.Is(err, want) || !reflect.DeepEqual(got, PodProvenance{}) || int(requests.Load()) != index+1 {
-		t.Fatalf("observation = %#v, requests = %d, error = %v", got, requests.Load(), err)
+	for _, end := range deploymentReadPhaseEnds {
+		if index < end {
+			if !errors.Is(err, want) || !reflect.DeepEqual(got, PodProvenance{}) || int(requests.Load()) != end {
+				t.Fatalf("observation = %#v, requests = %d (want %d), error = %v", got, requests.Load(), end, err)
+			}
+			return err
+		}
 	}
+	t.Fatalf("unexpected deployment rejection index %d", index)
 	return err
 }
 
@@ -274,4 +320,70 @@ func TestPinnedDeploymentProvenanceConfigRejectsIncompletePin(t *testing.T) {
 			t.Fatalf("reader = %#v, error = %v", reader, err)
 		}
 	}
+}
+
+var deploymentReadPhaseEnds = [...]int{2, 4, 5, 6, 8, 10}
+
+func deploymentProvenanceReaderFixture(t *testing.T, responses []provenanceResponse, setup func(*PodProvenanceConfig)) (*PodProvenanceReader, *atomic.Int32) {
+	t.Helper()
+	if len(responses) != deploymentReadPhaseEnds[len(deploymentReadPhaseEnds)-1] {
+		t.Fatal("deployment provenance fixture requires a complete set of responses")
+	}
+	type phase struct {
+		remaining     map[string]provenanceResponse
+		allStarted    chan struct{}
+		responsesLeft int
+	}
+	var phases []phase
+	start := 0
+	for _, end := range deploymentReadPhaseEnds {
+		expected := phase{remaining: make(map[string]provenanceResponse), allStarted: make(chan struct{}), responsesLeft: end - start}
+		for _, response := range responses[start:end] {
+			expected.remaining[response.path] = response
+		}
+		phases = append(phases, expected)
+		start = end
+	}
+	var (
+		requests atomic.Int32
+		mu       sync.Mutex
+		current  int
+	)
+	reader := newProvenanceFixtureReader(t, func(w http.ResponseWriter, r *http.Request) {
+		index := requests.Add(1)
+		mu.Lock()
+		var response provenanceResponse
+		var matched *phase
+		if current < len(phases) {
+			expected := &phases[current]
+			response = expected.remaining[r.URL.Path]
+			if matchesProvenanceRequest(r, response.path) {
+				delete(expected.remaining, response.path)
+				matched = expected
+				if len(expected.remaining) == 0 {
+					close(expected.allStarted)
+				}
+			}
+		}
+		mu.Unlock()
+		if matched == nil {
+			t.Errorf("unexpected Kubernetes request %d: %s %s", index, r.Method, r.URL.RequestURI())
+			http.NotFound(w, r)
+			return
+		}
+		// Each independent pair must overlap. The two Pod reads stay separate
+		// phases, and every reading pair must finish before the next phase.
+		select {
+		case <-matched.allStarted:
+			response.write(w)
+		case <-r.Context().Done():
+		}
+		mu.Lock()
+		matched.responsesLeft--
+		if matched.responsesLeft == 0 {
+			current++
+		}
+		mu.Unlock()
+	}, setup)
+	return reader, &requests
 }

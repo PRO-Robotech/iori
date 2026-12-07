@@ -10,6 +10,8 @@ import (
 	"slices"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/sync/errgroup"
 )
 
 var errParentResourceVersionChanged = fmt.Errorf("%w: Kubernetes workload parent changed resource version", ErrPodProvenanceMismatch)
@@ -48,11 +50,7 @@ func (r *PodProvenanceReader) readDeploymentPod(ctx context.Context, credential 
 	deployment := OwnerReference{
 		APIVersion: "apps/v1", Kind: "Deployment", Name: r.deployment.Name, UID: r.deployment.UID, Controller: true,
 	}
-	deploymentVersion, _, err := r.readAppsController(ctx, credential, "deployments", deployment, verify != nil)
-	if err != nil {
-		return PodProvenance{}, err
-	}
-	replicaSetVersion, err := r.readReplicaSet(ctx, credential, query.Owner, deployment)
+	parents, err := r.readDeploymentParents(ctx, credential, deployment, query.Owner, verify != nil)
 	if err != nil {
 		return PodProvenance{}, err
 	}
@@ -61,28 +59,39 @@ func (r *PodProvenanceReader) readDeploymentPod(ctx context.Context, credential 
 		return PodProvenance{}, err
 	}
 
-	// Reverse the read order so every verified lifetime and version is stable
-	// across the same interval between the two Pod reads.
+	// Both verified parents enclose the same interval between the Pod reads.
 	query.ResourceVersion = observation.Pod.ResourceVersion
 	if _, err := r.readPod(ctx, credential, query, nil, ""); err != nil {
 		return PodProvenance{}, err
 	}
-	seenReplicaSetVersion, err := r.readReplicaSet(ctx, credential, query.Owner, deployment)
+	current, err := r.readDeploymentParents(ctx, credential, deployment, query.Owner, verify != nil)
 	if err != nil {
 		return PodProvenance{}, err
 	}
-	seenDeploymentVersion, _, err := r.readAppsController(ctx, credential, "deployments", deployment, verify != nil)
-	if err != nil {
-		return PodProvenance{}, err
-	}
-	if seenReplicaSetVersion != replicaSetVersion || seenDeploymentVersion != deploymentVersion {
+	if current != parents {
 		return PodProvenance{}, errParentResourceVersionChanged
 	}
-	observation.Deployment = DeploymentProvenance{
-		Name: deployment.Name, UID: deployment.UID,
-		ResourceVersion: deploymentVersion, ReplicaSetResourceVersion: replicaSetVersion,
-	}
+	observation.Deployment = parents
 	return observation, nil
+}
+
+func (r *PodProvenanceReader) readDeploymentParents(ctx context.Context, credential string, deployment, replicaSet OwnerReference, verifySelector bool) (DeploymentProvenance, error) {
+	parents := DeploymentProvenance{Name: deployment.Name, UID: deployment.UID}
+	checks, checking := errgroup.WithContext(ctx)
+	checks.Go(func() error {
+		version, _, err := r.readAppsController(checking, credential, "deployments", deployment, verifySelector)
+		parents.ResourceVersion = version
+		return err
+	})
+	checks.Go(func() error {
+		version, err := r.readReplicaSet(checking, credential, replicaSet, deployment)
+		parents.ReplicaSetResourceVersion = version
+		return err
+	})
+	if err := checks.Wait(); err != nil {
+		return DeploymentProvenance{}, err
+	}
+	return parents, nil
 }
 
 func (r *PodProvenanceReader) readReplicaSet(ctx context.Context, credential string, replicaSet, deployment OwnerReference) (ResourceVersion, error) {

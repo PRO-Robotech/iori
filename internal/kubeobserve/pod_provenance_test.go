@@ -200,22 +200,34 @@ func TestGetPodProvenanceJoinsFinalCreateDigest(t *testing.T) {
 func provenanceReaderFixture(t *testing.T, responses []provenanceResponse, setup func(*PodProvenanceConfig)) (*PodProvenanceReader, *atomic.Int32) {
 	t.Helper()
 	var requests atomic.Int32
-	_, config := testReader(t, func(w http.ResponseWriter, r *http.Request) {
+	reader := newProvenanceFixtureReader(t, func(w http.ResponseWriter, r *http.Request) {
 		index := int(requests.Add(1)) - 1
-		if index >= len(responses) || r.URL.Path != responses[index].path || r.URL.RawQuery != "" ||
-			r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer test-reader" ||
-			r.Header.Get("Cache-Control") != "no-cache, no-store" {
+		if index >= len(responses) || !matchesProvenanceRequest(r, responses[index].path) {
 			t.Errorf("unexpected Kubernetes request %d: %s %s", index, r.Method, r.URL.RequestURI())
 			http.NotFound(w, r)
 			return
 		}
-		response := responses[index]
-		if response.status != 0 {
-			w.WriteHeader(response.status)
-			return
-		}
-		writeJSON(w, response.body)
-	}, nil)
+		responses[index].write(w)
+	}, setup)
+	return reader, &requests
+}
+
+func matchesProvenanceRequest(r *http.Request, path string) bool {
+	return r.URL.Path == path && r.URL.RawQuery == "" && r.Method == http.MethodGet &&
+		r.Header.Get("Authorization") == "Bearer test-reader" && r.Header.Get("Cache-Control") == "no-cache, no-store"
+}
+
+func (response provenanceResponse) write(w http.ResponseWriter) {
+	if response.status != 0 {
+		w.WriteHeader(response.status)
+		return
+	}
+	writeJSON(w, response.body)
+}
+
+func newProvenanceFixtureReader(t *testing.T, handler http.HandlerFunc, setup func(*PodProvenanceConfig)) *PodProvenanceReader {
+	t.Helper()
+	_, config := testReader(t, handler, nil)
 	cfg := PodProvenanceConfig{Config: config, NamespaceUID: "namespace-a"}
 	if setup != nil {
 		setup(&cfg)
@@ -224,5 +236,5 @@ func provenanceReaderFixture(t *testing.T, responses []provenanceResponse, setup
 	if err != nil {
 		t.Fatal(err)
 	}
-	return reader, &requests
+	return reader
 }

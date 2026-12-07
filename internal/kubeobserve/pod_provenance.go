@@ -13,6 +13,8 @@ import (
 	"slices"
 	"unicode/utf8"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/PRO-Robotech/iori/internal/podshape"
 )
 
@@ -143,10 +145,7 @@ func (r *PodProvenanceReader) readProvenance(ctx context.Context, query PodProve
 	if err != nil {
 		return PodProvenance{}, err
 	}
-	if err := r.verifyNamespace(ctx, credential); err != nil {
-		return PodProvenance{}, err
-	}
-	if err := r.verifyServiceAccount(ctx, credential, query.ServiceAccountName, query.ServiceAccountUID); err != nil {
+	if err := r.verifyProvenanceScope(ctx, credential, query, false); err != nil {
 		return PodProvenance{}, err
 	}
 
@@ -160,16 +159,36 @@ func (r *PodProvenanceReader) readProvenance(ctx context.Context, query PodProve
 	if err != nil && err != errParentResourceVersionChanged {
 		return PodProvenance{}, err
 	}
-	if err := r.verifyServiceAccount(ctx, credential, query.ServiceAccountName, query.ServiceAccountUID); err != nil {
-		return PodProvenance{}, err
-	}
-	if err := r.verifyNamespace(ctx, credential); err != nil {
+	if err := r.verifyProvenanceScope(ctx, credential, query, true); err != nil {
 		return PodProvenance{}, err
 	}
 	if ctx.Err() != nil {
 		return PodProvenance{}, unavailable(ctx)
 	}
 	return observation, err
+}
+
+func (r *PodProvenanceReader) verifyProvenanceScope(ctx context.Context, credential string, query PodProvenanceQuery, closing bool) error {
+	namespace := func(ctx context.Context) error { return r.verifyNamespace(ctx, credential) }
+	account := func(ctx context.Context) error {
+		return r.verifyServiceAccount(ctx, credential, query.ServiceAccountName, query.ServiceAccountUID)
+	}
+	if r.deployment != nil {
+		checks, checking := errgroup.WithContext(ctx)
+		checks.Go(func() error { return namespace(checking) })
+		checks.Go(func() error { return account(checking) })
+		return checks.Wait()
+	}
+	if closing {
+		if err := account(ctx); err != nil {
+			return err
+		}
+		return namespace(ctx)
+	}
+	if err := namespace(ctx); err != nil {
+		return err
+	}
+	return account(ctx)
 }
 
 func (r *PodProvenanceReader) readPod(ctx context.Context, credential string, query PodProvenanceQuery, verify func(json.RawMessage) error, jobName string) (PodProvenance, error) {
