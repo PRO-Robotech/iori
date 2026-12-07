@@ -95,14 +95,14 @@ func (c *TokenClient) issueToken(ctx context.Context, assertion []byte) (tokenRe
 	}
 	contentType := response.Header.Values("Content-Type")
 	if len(contentType) != 1 || len(response.Header.Values("Content-Encoding")) != 0 ||
-		response.ContentLength > maxTokenResponseBytes {
+		response.ContentLength > int64(maxTokenResponseBytes) {
 		return tokenReply{}, access.ErrUnavailable
 	}
 	media, parameters, err := mime.ParseMediaType(contentType[0])
 	if err != nil || media != "application/json" || len(parameters) != 0 {
 		return tokenReply{}, access.ErrUnavailable
 	}
-	raw, err := io.ReadAll(io.LimitReader(response.Body, maxTokenResponseBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(response.Body, int64(maxTokenResponseBytes)+1))
 	defer clear(raw)
 	if err != nil || len(raw) > maxTokenResponseBytes || ctx.Err() != nil {
 		return tokenReply{}, access.ErrUnavailable
