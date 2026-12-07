@@ -280,8 +280,20 @@ func transact[T any](ctx context.Context, s *Store, scope Scope, apply func(pgx.
 	return transactRoute(ctx, s, scope, pgx.ReadCommitted, pgx.ReadWrite, apply)
 }
 
+func transactDispatch[T any](ctx context.Context, s *Store, scope Scope, apply func(pgx.Tx, routeKey) (T, error)) (T, error) {
+	return transactRouteWithWAL(ctx, s, scope, pgx.ReadCommitted, pgx.ReadWrite, store.WithWALLocalFlush, apply)
+}
+
 func transactRoute[T any](ctx context.Context, s *Store, scope Scope, isolation pgx.TxIsoLevel, access pgx.TxAccessMode,
 	apply func(pgx.Tx, routeKey) (T, error)) (T, error) {
+	return transactRouteWithWAL(ctx, s, scope, isolation, access, store.WithWAL, apply)
+}
+
+type routeWALTransaction func(context.Context, *pgxpool.Pool, store.WALAuthority, pgx.TxIsoLevel, pgx.TxAccessMode,
+	func(pgx.Tx) (bool, error)) error
+
+func transactRouteWithWAL[T any](ctx context.Context, s *Store, scope Scope, isolation pgx.TxIsoLevel, access pgx.TxAccessMode,
+	withWAL routeWALTransaction, apply func(pgx.Tx, routeKey) (T, error)) (T, error) {
 	var result, zero T
 	if !scope.Valid() {
 		return zero, ErrInvalid
@@ -290,7 +302,7 @@ func transactRoute[T any](ctx context.Context, s *Store, scope Scope, isolation 
 	if err != nil {
 		return zero, ErrInvalid
 	}
-	err = store.WithWAL(ctx, s.pool, s.wal, isolation, access, func(tx pgx.Tx) (bool, error) {
+	err = withWAL(ctx, s.pool, s.wal, isolation, access, func(tx pgx.Tx) (bool, error) {
 		var err error
 		result, err = apply(tx, routeKey{id: id, scope: body})
 		return err == nil, err

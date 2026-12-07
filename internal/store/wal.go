@@ -176,6 +176,14 @@ func WithWAL(ctx context.Context, pool *pgxpool.Pool, authority WALAuthority, is
 	}, walConfirmation{})
 }
 
+// WithWALLocalFlush attempts to flush the captured prefix on the serving backend
+// before independently confirming the original boundary with the WAL authority.
+func WithWALLocalFlush(ctx context.Context, pool *pgxpool.Pool, authority WALAuthority, isolation pgx.TxIsoLevel, access pgx.TxAccessMode, apply func(pgx.Tx) (bool, error)) error {
+	return withWALApproval(ctx, pool, authority, isolation, access, func(tx pgx.Tx, _ WALApproval) (bool, error) {
+		return apply(tx)
+	}, walConfirmation{flushLocal: true})
+}
+
 // WithWALApproval also exposes the approval used by the transaction. An
 // observation spanning separate transactions can require the same approval.
 func WithWALApproval(ctx context.Context, pool *pgxpool.Pool, authority WALAuthority, isolation pgx.TxIsoLevel, access pgx.TxAccessMode, apply func(pgx.Tx, WALApproval) (bool, error)) error {

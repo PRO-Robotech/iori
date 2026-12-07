@@ -28,7 +28,7 @@ func (s *Store) Admit(ctx context.Context, scope Scope, requestID string) (Claim
 	if !idPattern.MatchString(requestID) {
 		return Claim{}, ErrInvalid
 	}
-	return transact(ctx, s, scope, func(tx pgx.Tx, key routeKey) (Claim, error) {
+	return transactDispatch(ctx, s, scope, func(tx pgx.Tx, key routeKey) (Claim, error) {
 		state, err := lockRoute(ctx, tx, key)
 		if err != nil {
 			return Claim{}, err
@@ -92,7 +92,7 @@ func (s *Store) complete(ctx context.Context, scope Scope, claim Claim, outcome 
 	if outcome != nil {
 		witness = *outcome
 	}
-	_, err := transact(ctx, s, scope, func(tx pgx.Tx, key routeKey) (struct{}, error) {
+	_, err := transactDispatch(ctx, s, scope, func(tx pgx.Tx, key routeKey) (struct{}, error) {
 		state, err := lockRoute(ctx, tx, key)
 		if err != nil {
 			return struct{}{}, err
