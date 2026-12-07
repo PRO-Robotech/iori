@@ -323,7 +323,8 @@ func (f *provenanceFixture) ReadWorkloadProjection(_ context.Context, query Work
 	if query.Scope.ApplicationID != f.key.Address.ApplicationID || query.Scope.AccountID != f.key.Address.AccountID ||
 		query.ACLDigest != f.plan.ACLDigest || query.MaterialDigest != f.plan.DirectDelivery.MaterialDigest ||
 		query.ProtectedTargetsDigest != f.plan.Scope.ProtectedTargetsDigest || query.FenceInventoryDigest != provenanceDigest("7") ||
-		query.FenceTargetID != f.key.TargetID {
+		query.FenceTargetID != f.key.TargetID || query.Vault.Origin != "https://vault.test" || query.Vault.KVMount != "iori" ||
+		query.Vault.Namespace != query.Scope.VaultNamespace || query.Vault.AuthMode != vaultkv.AuthProtectedOAuth {
 		return nil, errors.New("foreign ACL query")
 	}
 	got := f.projection

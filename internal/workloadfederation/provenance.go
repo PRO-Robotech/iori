@@ -50,6 +50,7 @@ type PodCreateAuditReader interface {
 // derived by installation code and contains no request-asserted ACL data.
 type WorkloadProjectionQuery struct {
 	Scope                                    workloaddelivery.Scope
+	Vault                                    vaultkv.Endpoint
 	FenceTargetID, ProtectedTargetsDigest    string
 	FenceInventoryDigest                     string
 	MaterialDigest, ACLDigest, VaultAudience string
@@ -250,7 +251,7 @@ func (o *ApprovalObserver) observeLaunch(ctx context.Context, query ApprovalQuer
 	if err != nil || !validApprovalFence(before) {
 		return nil, ErrApprovalUnavailable
 	}
-	projectionQuery := WorkloadProjectionQuery{Scope: scope, FenceTargetID: key.TargetID, ProtectedTargetsDigest: plan.Scope.ProtectedTargetsDigest,
+	projectionQuery := WorkloadProjectionQuery{Scope: scope, Vault: cfg.Vault, FenceTargetID: key.TargetID, ProtectedTargetsDigest: plan.Scope.ProtectedTargetsDigest,
 		FenceInventoryDigest: before.InventoryDigest, MaterialDigest: plan.DirectDelivery.MaterialDigest, ACLDigest: plan.ACLDigest,
 		VaultAudience: plan.VaultAudience, ServiceAccountID: cfg.ServiceAccountID, ClientID: cfg.ClientID}
 	projection, err := o.readProjection(ctx, projectionQuery)
