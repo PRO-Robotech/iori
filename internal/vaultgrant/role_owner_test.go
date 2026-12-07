@@ -314,6 +314,11 @@ func roleOwnerTestWrite(t *testing.T, w http.ResponseWriter, reply roleOwnerResp
 
 func roleOwnerTestTLS(t *testing.T, handler http.HandlerFunc) ownerhttp.Config {
 	t.Helper()
+	return roleOwnerTestTLSClient(t, "spiffe://test.example/iori/role-reader", handler)
+}
+
+func roleOwnerTestTLSClient(t *testing.T, clientURI string, handler http.HandlerFunc) ownerhttp.Config {
+	t.Helper()
 	now := time.Now()
 	root := &x509.Certificate{
 		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "role owner test CA"}, NotBefore: now.Add(-time.Hour),
@@ -358,7 +363,7 @@ func roleOwnerTestTLS(t *testing.T, handler http.HandlerFunc) ownerhttp.Config {
 	t.Cleanup(server.Close)
 	return ownerhttp.Config{
 		Origin: server.URL, PeerURI: roleOwnerTestPeerURI, RootCAs: roots,
-		ClientCertificate: issue(3, x509.ExtKeyUsageClientAuth, "spiffe://test.example/iori/role-reader"),
+		ClientCertificate: issue(3, x509.ExtKeyUsageClientAuth, clientURI),
 		Path:              "/unconfigured", RequestLimit: 1, ResponseLimit: 1,
 	}
 }

@@ -29,6 +29,7 @@ func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaul
 		Profile: vaultgrant.Profile{AuthMode: profile.Transport.AuthMode, InstallationID: profile.InstallationID,
 			KVMount: profile.Transport.KVMount, VaultProfileDigest: profile.ProfileDigest, VaultAudience: profile.Protected.Admission.Audience},
 		ClientBindings: profile.Protected.ClientBindings, ModelRevision: c.Registration.ModelRevision, ModelDigest: c.Registration.ModelDigest,
+		PendingIntents: repository,
 	}, repository, model, cfg.Subjects)
 	if err != nil {
 		return nil, fmt.Errorf("configure Vault projection authority: %w", err)

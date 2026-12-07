@@ -31,9 +31,11 @@ const (
 )
 
 type ProjectionAuthorityHandlerConfig struct {
-	CallerURIs []string
-	Projects   []RoleProject
-	Timeout    time.Duration
+	CallerURIs         []string
+	Projects           []RoleProject
+	Timeout            time.Duration
+	ReconcilerURIs     []string
+	PendingEnrollments []ProjectionIntentEnrollment
 }
 
 type projectionAuthorityHandler struct {
@@ -41,6 +43,7 @@ type projectionAuthorityHandler struct {
 	peers     map[string]struct{}
 	projects  map[RoleProject]struct{}
 	timeout   time.Duration
+	discovery *pendingProjectionAccess
 }
 
 type projectionAuthorityRequest struct {
@@ -81,19 +84,35 @@ func NewProjectionAuthorityHandler(authority *ProjectionAuthority, cfg Projectio
 		}
 		projects[project] = struct{}{}
 	}
-	return &projectionAuthorityHandler{authority: authority, peers: peers, projects: projects, timeout: cfg.Timeout}, nil
+	discovery, ok := configuredPendingProjection(authority, peers, projects, cfg.ReconcilerURIs, cfg.PendingEnrollments)
+	if !ok {
+		return nil, invalid
+	}
+	return &projectionAuthorityHandler{authority: authority, peers: peers, projects: projects, timeout: cfg.Timeout, discovery: discovery}, nil
 }
 
 func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if !h.validPeer(r.TLS) || len(r.Header.Values("Authorization")) != 0 {
+	peer := h.authenticatedPeer(r.TLS)
+	if peer == "" || len(r.Header.Values("Authorization")) != 0 {
 		projectionAuthorityError(w, http.StatusForbidden)
 		return
 	}
-	if r.URL.EscapedPath() != ProjectionAuthorityPath || r.URL.ForceQuery || r.URL.RawQuery != "" {
+	path := r.URL.EscapedPath()
+	if r.URL.ForceQuery || r.URL.RawQuery != "" || (path != ProjectionAuthorityPath && path != PendingProjectionPath) {
 		http.NotFound(w, r)
 		return
+	}
+	if path == PendingProjectionPath {
+		if h.discovery == nil {
+			http.NotFound(w, r)
+			return
+		}
+		if _, allowed := h.discovery.peers[peer]; !allowed {
+			projectionAuthorityError(w, http.StatusForbidden)
+			return
+		}
 	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
@@ -123,6 +142,14 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 		projectionAuthorityError(w, http.StatusBadRequest)
 		return
 	}
+	if path == PendingProjectionPath {
+		h.servePendingCandidates(ctx, w, r.TLS, raw)
+		return
+	}
+	h.serveCandidate(ctx, w, r.TLS, raw)
+}
+
+func (h *projectionAuthorityHandler) serveCandidate(ctx context.Context, w http.ResponseWriter, tlsState *tls.ConnectionState, raw []byte) {
 	var packet projectionAuthorityRequest
 	if !jwsv1.DecodeCanonical(raw, &packet) || packet.Version != projectionAuthorityVersion {
 		projectionAuthorityError(w, http.StatusBadRequest)
@@ -148,8 +175,12 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 	if candidate != nil {
 		reply.Result = projectionAuthorityEligible
 	}
+	h.writeReply(ctx, w, tlsState, reply, maxRoleOwnerResponse)
+}
+
+func (h *projectionAuthorityHandler) writeReply(ctx context.Context, w http.ResponseWriter, state *tls.ConnectionState, reply any, limit int) {
 	body, err := projectionAuthorityJSON(reply)
-	if err != nil || len(body) > maxRoleOwnerResponse || ctx.Err() != nil || !h.validPeer(r.TLS) {
+	if err != nil || len(body) > limit || ctx.Err() != nil || h.authenticatedPeer(state) == "" {
 		projectionAuthorityError(w, http.StatusServiceUnavailable)
 		return
 	}
@@ -157,17 +188,19 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 	_, _ = w.Write(body)
 }
 
-func (h *projectionAuthorityHandler) validPeer(state *tls.ConnectionState) bool {
+func (h *projectionAuthorityHandler) authenticatedPeer(state *tls.ConnectionState) string {
 	if state == nil || state.Version < tls.VersionTLS13 || !ownerhttp.PeerValidAt(*state, time.Now()) {
-		return false
+		return ""
 	}
 	leaf := state.PeerCertificates[0]
 	if len(leaf.URIs) != 1 {
-		return false
+		return ""
 	}
 	peer := leaf.URIs[0].String()
-	_, allowed := h.peers[peer]
-	return allowed && ownerhttp.MatchesPeerURI(leaf, peer)
+	if _, allowed := h.peers[peer]; allowed && ownerhttp.MatchesPeerURI(leaf, peer) {
+		return peer
+	}
+	return ""
 }
 
 func projectionAuthorityError(w http.ResponseWriter, status int) {
@@ -181,19 +214,23 @@ type ProjectionAuthorityClient struct {
 }
 
 func NewProjectionAuthorityClient(cfg ownerhttp.Config) (*ProjectionAuthorityClient, error) {
+	client, err := newProjectionAuthorityTransport(cfg, ProjectionAuthorityPath, maxRoleOwnerResponse)
+	if err != nil {
+		return nil, err
+	}
+	return &ProjectionAuthorityClient{client: client}, nil
+}
+
+func newProjectionAuthorityTransport(cfg ownerhttp.Config, path string, responseLimit int) (*ownerhttp.Client, error) {
 	if cfg.Timeout < 0 || cfg.Timeout > maxWindow {
 		return nil, vaultkv.ErrInvalid
 	}
 	if cfg.Timeout == 0 {
 		cfg.Timeout = maxWindow
 	}
-	cfg.Path, cfg.MinTLSVersion = ProjectionAuthorityPath, tls.VersionTLS13
-	cfg.RequestLimit, cfg.ResponseLimit = maxRoleOwnerRequest, maxRoleOwnerResponse
-	client, err := ownerhttp.New(cfg)
-	if err != nil {
-		return nil, err
-	}
-	return &ProjectionAuthorityClient{client: client}, nil
+	cfg.Path, cfg.MinTLSVersion = path, tls.VersionTLS13
+	cfg.RequestLimit, cfg.ResponseLimit = maxRoleOwnerRequest, responseLimit
+	return ownerhttp.New(cfg)
 }
 
 // ReadCandidate returns nil without error only for an explicit negative

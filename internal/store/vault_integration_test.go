@@ -139,8 +139,17 @@ func TestW3StoreVaultIntent(t *testing.T) {
 		t.Fatal("fixture does not distinguish the Environment and Vault item source versions")
 	}
 	assertPendingVaultGrant(t, repo, pending, environmentSource, create.Fingerprint)
+	assertVaultPendingProjectionSnapshot(t, repo, target, actor, pending)
+	for _, other := range []Creator{
+		{SubjectID: actor.SubjectID, SubjectKind: actor.SubjectKind, ClientID: "other-client"},
+		{SubjectID: "user:other", SubjectKind: actor.SubjectKind, ClientID: actor.ClientID},
+		{SubjectID: actor.SubjectID, SubjectKind: "service_account", ClientID: actor.ClientID},
+	} {
+		assertVaultPendingProjectionSnapshot(t, repo, target, other)
+	}
 	otherTenant := target
 	otherTenant.AccountID = "other-account"
+	assertVaultPendingProjectionSnapshot(t, repo, otherTenant, actor)
 	for _, lookup := range []struct {
 		address                   Address
 		kind, itemID, operationID string
@@ -156,6 +165,11 @@ func TestW3StoreVaultIntent(t *testing.T) {
 		}
 	}
 	wal.reject.Store(true)
+	for _, address := range []Address{target, otherTenant} {
+		if snapshot, err := repo.ReadVaultPendingProjectionIntents(ctx, address, actor); snapshot != nil || !errors.Is(err, ErrWALUnavailable) {
+			t.Fatalf("unconfirmed pending projection snapshot escaped the WAL boundary: %v", err)
+		}
+	}
 	if grant, err := repo.ReadVaultGrantIntent(ctx, target, pending.Kind, pending.ItemID, pending.ID); grant != (VaultGrantIntent{}) || !errors.Is(err, ErrWALUnavailable) {
 		t.Fatalf("unconfirmed Vault grant read returned an intent: %v", err)
 	}
@@ -203,6 +217,7 @@ func TestW3StoreVaultIntent(t *testing.T) {
 	wal.reject.Store(false)
 
 	created := commit(pending)
+	assertVaultPendingProjectionSnapshot(t, repo, target, actor)
 	grant, err := repo.ReadVaultGrantIntent(ctx, target, pending.Kind, pending.ItemID, pending.ID)
 	if err != nil || grant != (VaultGrantIntent{State: VaultIntentCommitted}) {
 		t.Fatalf("committed intent did not return its terminal state alone: %v", err)
@@ -218,6 +233,7 @@ func TestW3StoreVaultIntent(t *testing.T) {
 	updateRequest := request("update", "vault-op-update", 1)
 	update := reserve(updateRequest)
 	assertPendingVaultGrant(t, repo, update, created.Item.SourceVersion, updateRequest.Fingerprint)
+	assertVaultPendingProjectionSnapshot(t, repo, target, actor, update)
 	abort := errors.New("roll back unpublished fixture version")
 	err = repo.protected(ctx, target, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
 		const insert = `INSERT INTO iori.vault_versions (account_id, project_id, application_id, environment_id,
@@ -278,6 +294,7 @@ func TestW3StoreVaultIntent(t *testing.T) {
 		if grant, err := resumeGrantRead(); err != nil || grant != (VaultGrantIntent{State: VaultIntentClosed}) {
 			t.Fatalf("grant read kept a PENDING snapshot across the committed close: %v", err)
 		}
+		assertVaultPendingProjectionSnapshot(t, repo, target, actor)
 		repeatedClose := closeRequest
 		repeatedClose.OperationID, repeatedClose.RequestID = "another-close", "another-close-request"
 		replayClose, err := repo.CloseVaultIntent(ctx, repeatedClose)
@@ -468,6 +485,22 @@ func TestW3StoreVaultIntent(t *testing.T) {
 		t.Fatalf("grant read accepted a historical Config version after its tombstone: %v", err)
 	}
 	assertReservationSQLState(t, Rollback(ctx, admin), "0A000")
+}
+
+func assertVaultPendingProjectionSnapshot(t *testing.T, repo *Store, address Address, actor Creator, pending ...*VaultIntent) {
+	t.Helper()
+	snapshot, err := repo.ReadVaultPendingProjectionIntents(t.Context(), address, actor)
+	if err != nil || snapshot == nil || len(snapshot) != len(pending) {
+		t.Fatalf("pending Vault projection snapshot size = %d, want %d: %v", len(snapshot), len(pending), err)
+	}
+	for i, want := range pending {
+		if got := snapshot[i]; got != (VaultPendingProjectionIntent{
+			Address: want.Address, Actor: want.Actor, Kind: want.Kind, ItemID: want.ItemID,
+			IntentID: want.ID, Action: want.Action, Version: want.Version,
+		}) {
+			t.Fatalf("pending Vault projection snapshot returned different intent coordinates: %+v", got)
+		}
+	}
 }
 
 // raceVaultIntent holds the intent row while the first operation takes the Environment lock.

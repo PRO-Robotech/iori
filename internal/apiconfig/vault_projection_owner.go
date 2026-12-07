@@ -66,7 +66,11 @@ func OpenVaultProjectionProofOwner(ctx context.Context, path string) (*http.Serv
 		return nil, nil, err
 	}
 	server.TLSConfig.MinVersion = tls.VersionTLS13
-	candidates, err := cfg.openCandidateAuthority(proof.Callers)
+	transport, err := cfg.candidateAuthorityTransport(proof.Callers)
+	if err != nil {
+		return nil, nil, err
+	}
+	candidates, err := vaultgrant.NewProjectionAuthorityClient(transport)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -132,12 +136,20 @@ func ReconcileVaultProjection(ctx context.Context, path string) error {
 	if err := decodeStrictJSON(raw, &catalog, "Vault projection candidate catalog"); err != nil {
 		return err
 	}
-	candidateAuthority, err := cfg.openCandidateAuthority(nil)
+	transport, err := cfg.candidateAuthorityTransport(nil)
+	if err != nil {
+		return err
+	}
+	candidateAuthority, err := vaultgrant.NewProjectionAuthorityClient(transport)
+	if err != nil {
+		return err
+	}
+	discovery, err := vaultgrant.NewPendingProjectionClient(transport)
 	if err != nil {
 		return err
 	}
 	config := cfg.projectionConfig()
-	source, err := vaultprojection.NewCatalogSource(config, catalog, cfg.Vault.SubjectEntityIDs, candidateAuthority)
+	source, err := vaultprojection.NewCatalogSource(config, catalog, cfg.Vault.SubjectEntityIDs, candidateAuthority, discovery)
 	if err != nil {
 		return err
 	}
@@ -193,21 +205,17 @@ func loadVaultProjectionOwner(path string) (vaultProjectionOwnerConfig, error) {
 	return cfg, nil
 }
 
-func (c vaultProjectionOwnerConfig) openCandidateAuthority(reserved []string) (*vaultgrant.ProjectionAuthorityClient, error) {
+func (c vaultProjectionOwnerConfig) candidateAuthorityTransport(reserved []string) (ownerhttp.Config, error) {
 	walTrust, err := c.WAL.Owner.TLS.Load()
 	if err != nil {
-		return nil, errors.New("cannot load Vault projection WAL identity")
+		return ownerhttp.Config{}, errors.New("cannot load Vault projection WAL identity")
 	}
 	walCert := walTrust.Certificates[0]
 	if walCert.Leaf == nil || len(walCert.Leaf.URIs) != 1 || !ownerhttp.ValidPeerURI(walCert.Leaf.URIs[0].String()) ||
 		c.WAL.Owner.PeerURI == c.Authority.PeerURI {
-		return nil, errors.New("Vault projection requires independent candidate authority and WAL peers")
+		return ownerhttp.Config{}, errors.New("Vault projection requires independent candidate authority and WAL peers")
 	}
-	transport, err := loadWorkloadOwnerTransport(c.Authority, c.Timeout.Value(), append(reserved, walCert.Leaf.URIs[0].String())...)
-	if err != nil {
-		return nil, err
-	}
-	return vaultgrant.NewProjectionAuthorityClient(transport)
+	return loadWorkloadOwnerTransport(c.Authority, c.Timeout.Value(), append(reserved, walCert.Leaf.URIs[0].String())...)
 }
 
 func (c vaultProjectionOwnerConfig) projectionConfig() vaultprojection.Config {
