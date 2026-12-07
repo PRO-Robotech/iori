@@ -34,7 +34,7 @@ func catalogFlags(flags *flag.FlagSet, page *ioriclient.CatalogPage) {
 	})
 }
 
-func parseVaultCommand(cmd command, flags *flag.FlagSet, args []string, kind, action string) (command, error) {
+func parseVaultCommand(cmd *command, flags *flag.FlagSet, args []string, kind, action string) (command, error) {
 	var version string
 	if action == "list" || action == "create" {
 		flags.StringVar(&cmd.envID, "env", "", "environment ID")
@@ -51,7 +51,7 @@ func parseVaultCommand(cmd command, flags *flag.FlagSet, args []string, kind, ac
 		}
 	case "read":
 		if kind != "secret" {
-			return cmd, errors.New("unknown Iori command")
+			return *cmd, errors.New("unknown Iori command")
 		}
 		flags.StringVar(&version, "version", "", "exact Secret version")
 		flags.StringVar(&cmd.outFile, "out-file", "", "new protected file for values")
@@ -66,12 +66,12 @@ func parseVaultCommand(cmd command, flags *flag.FlagSet, args []string, kind, ac
 			flags.StringVar(&version, "expected-version", "", "current Vault item version")
 		}
 	default:
-		return cmd, errors.New("unknown Iori command")
+		return *cmd, errors.New("unknown Iori command")
 	}
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
-		return cmd, err
+		return *cmd, err
 	} else if err != nil || flags.NArg() != 0 || cmd.output != "json" {
-		return cmd, errors.New("invalid arguments for the Iori Vault command")
+		return *cmd, errors.New("invalid arguments for the Iori Vault command")
 	}
 	var emptyFile bool
 	flags.Visit(func(f *flag.Flag) {
@@ -80,26 +80,26 @@ func parseVaultCommand(cmd command, flags *flag.FlagSet, args []string, kind, ac
 		}
 	})
 	if emptyFile {
-		return cmd, errors.New("an explicit Iori file flag requires a path")
+		return *cmd, errors.New("an explicit Iori file flag requires a path")
 	}
 	if (action == "list" || action == "create") && !validPromotionEnvironmentID(cmd.envID) {
-		return cmd, errors.New("invalid Iori environment ID")
+		return *cmd, errors.New("invalid Iori environment ID")
 	}
 	if action != "list" && action != "create" && !vaultinput.ValidItemID(kind, cmd.vaultID) {
-		return cmd, errors.New("invalid Iori Vault item ID")
+		return *cmd, errors.New("invalid Iori Vault item ID")
 	}
 	if action == "read" || action == "update" || action == "delete" {
 		number, err := strconv.ParseInt(version, 10, 64)
 		if err != nil || number <= 0 || strconv.FormatInt(number, 10) != version {
-			return cmd, errors.New("invalid Iori Vault item version")
+			return *cmd, errors.New("invalid Iori Vault item version")
 		}
 		cmd.vaultVersion = number
 	}
 	if (action == "create" || action == "update") && cmd.valuesFile == "" {
-		return cmd, errors.New("Iori Vault mutation requires a values file")
+		return *cmd, errors.New("Iori Vault mutation requires a values file")
 	}
 	if (action == "read" && cmd.outFile == "") || (action == "get" && cmd.includeValues != (cmd.outFile != "")) {
-		return cmd, errors.New("Iori Vault values require a new output file")
+		return *cmd, errors.New("Iori Vault values require a new output file")
 	}
-	return cmd, nil
+	return *cmd, nil
 }

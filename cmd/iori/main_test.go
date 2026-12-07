@@ -27,6 +27,26 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func TestReservationAndVaultCommandsRespectCommonFlags(t *testing.T) {
+	t.Setenv("IORI_PROFILE", "environment-profile")
+	for _, args := range [][]string{
+		{"app", "create", "--project", reservationProject},
+		{"env", "create", "--app", reservationApp},
+		{"secret", "list", "--env", reservationEnv},
+		{"config", "create", "--env", reservationEnv, "--values-file", "values.json"},
+	} {
+		t.Run(strings.Join(args[:2], " "), func(t *testing.T) {
+			cmd, err := parseCommand(append(args, "--profile", "selected", "--output", "json"))
+			if err != nil || cmd.profile != "selected" || cmd.output != "json" {
+				t.Fatalf("parseCommand returned profile %q, output %q and error %v", cmd.profile, cmd.output, err)
+			}
+			if _, err := parseCommand(append(args, "--output", "text")); err == nil {
+				t.Fatal("parseCommand accepted an unsupported output format")
+			}
+		})
+	}
+}
+
 func TestCommandsUseSignedFileCredential(t *testing.T) {
 	directory := protectedFixtureDir(t)
 	t.Setenv("XDG_CONFIG_HOME", directory)

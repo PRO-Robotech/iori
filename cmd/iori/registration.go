@@ -16,7 +16,7 @@ import (
 
 var errReservationWait = errors.New("Iori reservations do not wait for an application revision")
 
-func parseRegistrationCommand(cmd command, flags *flag.FlagSet, args []string) (command, error) {
+func parseRegistrationCommand(cmd *command, flags *flag.FlagSet, args []string) (command, error) {
 	var input ioriclient.ReservationInput
 	if cmd.name == "app create" {
 		flags.StringVar(&input.ProjectID, "project", "", "Kaname project ID")
@@ -27,9 +27,9 @@ func parseRegistrationCommand(cmd command, flags *flag.FlagSet, args []string) (
 	flags.StringVar(&input.Name, "name", "", "resource name")
 	flags.StringVar(&cmd.intentFile, "intent-file", "", "reservation recovery file")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
-		return cmd, err
+		return *cmd, err
 	} else if err != nil || flags.NArg() != 0 || cmd.output != "json" {
-		return cmd, errors.New("invalid arguments for the Iori reservation")
+		return *cmd, errors.New("invalid arguments for the Iori reservation")
 	}
 	var emptyIntentFlag bool
 	flags.Visit(func(f *flag.Flag) {
@@ -38,11 +38,11 @@ func parseRegistrationCommand(cmd command, flags *flag.FlagSet, args []string) (
 		}
 	})
 	if emptyIntentFlag {
-		return cmd, errors.New("an explicit Iori intent file flag requires a path")
+		return *cmd, errors.New("an explicit Iori intent file flag requires a path")
 	}
 	write, err := ioriclient.PrepareReservation(input)
 	cmd.reservation = write
-	return cmd, err
+	return *cmd, err
 }
 
 func reserve(ctx context.Context, session profileSession, cmd command, stderr io.Writer) (mutationResult, error) {

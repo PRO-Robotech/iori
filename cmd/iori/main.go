@@ -198,10 +198,10 @@ func parseCommand(args []string) (command, error) {
 		return parseProfileCommand(&cmd, flags, args)
 	}
 	if kind, action, ok := vaultCommand(cmd.name); ok {
-		return parseVaultCommand(cmd, flags, args, kind, action)
+		return parseVaultCommand(&cmd, flags, args, kind, action)
 	}
 	if cmd.name == "app create" || cmd.name == "env create" {
-		return parseRegistrationCommand(cmd, flags, args)
+		return parseRegistrationCommand(&cmd, flags, args)
 	}
 	var rollbackTo string
 	catalogList := cmd.name == "app list" || cmd.name == "env list"
