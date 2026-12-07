@@ -13,6 +13,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
 	"time"
@@ -193,34 +194,13 @@ func upstreamClient(timeout time.Duration, roots *x509.CertPool) *http.Client {
 
 func (h *Handler) forward(ctx context.Context, route vaultkv.Route, operation vaultkv.Operation,
 	original, body []byte) (int, []byte, error) {
-	origin := h.origin
-	origin.Path, origin.RawQuery = route.Path, route.RawQuery
-	request, err := http.NewRequestWithContext(ctx, route.Method, origin.String(), bytes.NewReader(body))
-	if err != nil {
-		return 0, nil, vaultkv.ErrUnavailable
-	}
-	request.GetBody = nil
-	request.Header.Set("Accept", "application/json")
-	request.Header.Set("Cache-Control", "no-store")
-	request.Header.Set("X-Vault-Token", string(original))
-	if namespace := h.config.Endpoint.Namespace; namespace != "" {
-		request.Header.Set(NamespaceHeader, namespace)
-	}
-	if route.Method == http.MethodPost {
-		request.Header.Set("Content-Type", "application/json")
-	}
-	response, err := h.upstream.Do(request)
+	response, err := requestVault(ctx, h.upstream, h.origin, h.config.Endpoint.Namespace, route, original, body)
 	if err != nil {
 		return 0, nil, vaultkv.ErrUnavailable
 	}
 	defer response.Body.Close()
 
-	contentType := response.Header.Values("Content-Type")
-	if len(contentType) != 1 || len(response.Header.Values("Content-Encoding")) != 0 {
-		return 0, nil, vaultkv.ErrUnavailable
-	}
-	media, _, err := mime.ParseMediaType(contentType[0])
-	if err != nil || media != "application/json" {
+	if !vaultJSON(response) {
 		return 0, nil, vaultkv.ErrUnavailable
 	}
 	var limit int64
@@ -242,4 +222,33 @@ func (h *Handler) forward(ctx context.Context, route vaultkv.Route, operation va
 		return 0, nil, vaultkv.ErrUnavailable
 	}
 	return response.StatusCode, raw, nil
+}
+
+func requestVault(ctx context.Context, client *http.Client, origin url.URL, namespace string,
+	route vaultkv.Route, original, body []byte) (*http.Response, error) {
+	origin.Path, origin.RawQuery = route.Path, route.RawQuery
+	request, err := http.NewRequestWithContext(ctx, route.Method, origin.String(), bytes.NewReader(body))
+	if err != nil {
+		return nil, vaultkv.ErrUnavailable
+	}
+	request.GetBody = nil
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Cache-Control", "no-store")
+	request.Header.Set("X-Vault-Token", string(original))
+	if namespace != "" {
+		request.Header.Set(NamespaceHeader, namespace)
+	}
+	if route.Method == http.MethodPost {
+		request.Header.Set("Content-Type", "application/json")
+	}
+	return client.Do(request)
+}
+
+func vaultJSON(response *http.Response) bool {
+	contentType := response.Header.Values("Content-Type")
+	if len(contentType) != 1 || len(response.Header.Values("Content-Encoding")) != 0 {
+		return false
+	}
+	media, _, err := mime.ParseMediaType(contentType[0])
+	return err == nil && media == "application/json"
 }

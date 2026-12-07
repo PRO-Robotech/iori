@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
-	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+	"github.com/PRO-Robotech/iori/internal/workloadgrant"
 )
 
 var (
@@ -21,26 +21,11 @@ var (
 
 // ApprovalQuery identifies a Pod and its sealed delivery plan. It carries no
 // tenant, Vault paths or permissions asserted by the requesting Pod.
-type ApprovalQuery struct {
-	PodName, PodUID                  string
-	ProfileID                        string
-	LaunchPlanDigest, MaterialDigest string
-}
+type ApprovalQuery = workloadgrant.ApprovalQuery
 
 // Approval records the independently observed Pod birth, immutable plan, and
 // applied ACL. All fields originate in the installed owner's trusted readers.
-type Approval struct {
-	Query                      ApprovalQuery
-	Scope                      workloaddelivery.Scope
-	AuditID, PodOwnerUID       string
-	RootControllerUID          string
-	FenceTargetID              string
-	ACLDigest                  string
-	Projection                 vaultgrant.AppliedProjection
-	ProfileTokenAudience       string
-	VaultAudience              string
-	ServiceAccountID, ClientID string
-}
+type Approval = workloadgrant.Approval
 
 // ObserveApproval checks the current fence and applied ACL, then verifies the
 // live Pod and owner chain against the sealed plan and the authenticated Pod
@@ -97,7 +82,7 @@ func (b *Broker) WithCredential(ctx context.Context, query ApprovalQuery, profil
 	federationAssertion = bytes.Clone(federationAssertion)
 	defer clear(profileAssertion)
 	defer clear(federationAssertion)
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, workloaddelivery.MaxPrepareDuration)
 	defer cancel()
 	approved, err := b.readApproval(ctx, query)
 	if err != nil {
@@ -153,6 +138,7 @@ func (b *Broker) readApproval(ctx context.Context, query ApprovalQuery) (Approva
 		approval.Scope.ClusterID != b.clusterID || approval.Scope.ProfileID != query.ProfileID ||
 		approval.Scope.LaunchPlanDigest != query.LaunchPlanDigest || !jwsv1.ValidID(approval.FenceTargetID) || !jwsv1.ValidJTI(approval.AuditID) ||
 		!jwsv1.ValidJTI(approval.PodOwnerUID) || !jwsv1.ValidJTI(approval.RootControllerUID) ||
+		!workloaddelivery.ValidMaterialDigest(approval.ProtectedTargetsDigest) || !workloaddelivery.ValidMaterialDigest(approval.FenceInventoryDigest) ||
 		!workloaddelivery.ValidMaterialDigest(approval.ACLDigest) || !approval.Projection.Valid() || !jwsv1.ValidID(approval.ServiceAccountID) ||
 		!jwsv1.ValidID(approval.ClientID) || approval.VaultAudience != b.token.Audience() || approval.ProfileTokenAudience == "" ||
 		approval.ProfileTokenAudience == b.token.Issuer() || approval.ProfileTokenAudience == approval.VaultAudience {

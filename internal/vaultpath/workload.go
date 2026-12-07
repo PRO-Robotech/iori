@@ -1,0 +1,215 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package vaultpath
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/gowebpki/jcs"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+	"github.com/PRO-Robotech/iori/internal/workloadgrant"
+)
+
+// WorkloadProofVerifier verifies only pod-bound workload reads. The CRUD route
+// has its own trust configuration and proof type.
+type WorkloadProofVerifier interface {
+	Endpoint() vaultkv.Endpoint
+	Verify(time.Time, string, vaultgrant.ProtectedToken) (workloadgrant.Request, error)
+}
+
+// WorkloadProjectionReader independently confirms the live Pod and approved
+// plan, the active placement and applied ACL, and the exact reference and keys.
+// A confirmed mismatch returns false. Missing evidence returns an error.
+type WorkloadProjectionReader interface {
+	ConfirmWorkloadRead(context.Context, workloadgrant.Request, string) (bool, error)
+}
+
+// WorkloadHandler admits one exact version read on a listener that requires the
+// configured delivery owner's mTLS identity.
+type WorkloadHandler struct {
+	config     Config
+	origin     url.URL
+	authority  Authority
+	verifier   WorkloadProofVerifier
+	projection WorkloadProjectionReader
+	attempts   AttemptConsumer
+	upstream   *http.Client
+}
+
+func NewWorkloadHandler(cfg Config, authority Authority, verifier WorkloadProofVerifier, projection WorkloadProjectionReader,
+	attempts AttemptConsumer) (*WorkloadHandler, error) {
+	if cfg.Endpoint.AuthMode != vaultkv.AuthProtectedOAuth || cfg.Endpoint.Validate() != nil ||
+		!ownerhttp.ValidPeerURI(cfg.CallerURI) || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) ||
+		cfg.Timeout <= 0 || cfg.Timeout > vaultkv.MaxOperationTime ||
+		!concrete(authority) || !concrete(verifier) || !concrete(projection) || !concrete(attempts) ||
+		authority.Issuer() == "" || authority.Audience() == "" || verifier.Endpoint() != cfg.Endpoint {
+		return nil, errRouteConfig
+	}
+	origin, err := url.Parse(cfg.Endpoint.Origin)
+	if err != nil {
+		return nil, errRouteConfig
+	}
+	return &WorkloadHandler{config: cfg, origin: *origin, authority: authority, verifier: verifier,
+		projection: projection, attempts: attempts, upstream: upstreamClient(cfg.Timeout, cfg.RootCAs)}, nil
+}
+
+type workloadReceipt struct {
+	Version      int      `json:"version"`
+	AttemptID    string   `json:"attemptId"`
+	VaultVersion string   `json:"vaultVersion"`
+	Values       []string `json:"values"`
+}
+
+func (h *WorkloadHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if !validCaller(r.TLS, h.config.CallerURI) {
+		respondError(w, http.StatusForbidden)
+		return
+	}
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		respondError(w, http.StatusMethodNotAllowed)
+		return
+	}
+	if !h.validRequest(r) {
+		respondError(w, http.StatusBadRequest)
+		return
+	}
+	original, ok := readToken(r.Header)
+	if !ok {
+		respondError(w, http.StatusUnauthorized)
+		return
+	}
+	compact, ok := singleCompact(r.Header.Values(ProofHeader), workloadgrant.MaxProofBytes)
+	if !ok {
+		respondError(w, http.StatusForbidden)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), h.config.Timeout)
+	defer cancel()
+	actor, err := h.authority.Authenticate(ctx, original)
+	if err != nil {
+		respondError(w, failureStatus(err))
+		return
+	}
+	digest := sha256.Sum256([]byte(original))
+	req, err := h.verifier.Verify(time.Now(), compact, vaultgrant.ProtectedToken{Actor: actor,
+		Issuer: h.authority.Issuer(), Audience: h.authority.Audience(), Digest: digest})
+	route, allowed := workloadRoute(h.config.Endpoint, req.Reference)
+	if err != nil || !allowed || route.Path != r.URL.Path || route.RawQuery != r.URL.RawQuery ||
+		!jwsv1.ValidJTI(req.AttemptID) || !time.Now().Before(req.Deadline) {
+		respondError(w, http.StatusForbidden)
+		return
+	}
+	ctx, finish := context.WithDeadline(ctx, req.Deadline)
+	defer finish()
+	values, err := h.read(ctx, r, req, route, compact, actor, digest)
+	defer clear(values)
+	if err != nil || ctx.Err() != nil {
+		respondError(w, failureStatus(err))
+		return
+	}
+	raw, err := json.Marshal(workloadReceipt{Version: WireVersion, AttemptID: req.AttemptID,
+		VaultVersion: req.Reference.Version, Values: values})
+	defer clear(raw)
+	if err != nil || len(raw) > MaxResponseBytes {
+		respondError(w, http.StatusServiceUnavailable)
+		return
+	}
+	encoded, err := jcs.Transform(raw)
+	defer clear(encoded)
+	if err != nil || len(encoded) > MaxResponseBytes || ctx.Err() != nil {
+		respondError(w, http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(encoded)
+}
+
+func (h *WorkloadHandler) validRequest(r *http.Request) bool {
+	u := r.URL
+	return u != nil && u.Scheme == "" && u.Host == "" && u.User == nil && u.Opaque == "" &&
+		u.RawPath == "" && !u.ForceQuery && u.Fragment == "" && u.RawFragment == "" &&
+		len(u.Path) <= maxRouteBytes+len("/v1/") && len(u.RawQuery) <= len("version=")+19 && r.RequestURI == u.RequestURI() &&
+		r.ContentLength == 0 && len(r.TransferEncoding) == 0 && len(r.Trailer) == 0 &&
+		(r.Body == nil || r.Body == http.NoBody) && len(r.Header.Values("Content-Encoding")) == 0 &&
+		len(r.Header.Values("Content-Type")) == 0 && matchesNamespace(r.Header.Values(NamespaceHeader), h.config.Endpoint.Namespace)
+}
+
+func workloadRoute(endpoint vaultkv.Endpoint, ref workloaddelivery.Reference) (vaultkv.Route, bool) {
+	if !strings.HasPrefix(ref.Path, endpoint.KVMount+"/data/") || !ref.Valid() {
+		return vaultkv.Route{}, false
+	}
+	return vaultkv.Route{Method: http.MethodGet, Path: "/v1/" + ref.Path, RawQuery: "version=" + ref.Version}, true
+}
+
+func (h *WorkloadHandler) read(ctx context.Context, request *http.Request, req workloadgrant.Request,
+	route vaultkv.Route, proof string, actor access.Actor, digest [sha256.Size]byte) ([]string, error) {
+	var values []string
+	err := h.authority.WithOriginalCredential(ctx, actor, digest, func(ctx context.Context) error {
+		proofDigest := sha256.Sum256([]byte(proof))
+		allowed, err := h.projection.ConfirmWorkloadRead(ctx, req, "sha256:"+hex.EncodeToString(proofDigest[:]))
+		if err != nil || ctx.Err() != nil || !validCaller(request.TLS, h.config.CallerURI) {
+			return vaultkv.ErrUnavailable
+		}
+		if !allowed {
+			return errIAMDenied
+		}
+		consumed, err := h.attempts.Consume(ctx, req.AttemptID, req.Deadline)
+		if err != nil {
+			return vaultkv.ErrUnavailable
+		}
+		if !consumed {
+			return errReplay
+		}
+		return nil
+	}, func(ctx context.Context, original []byte) error {
+		if ctx.Err() != nil || !time.Now().Before(req.Deadline) || !validCaller(request.TLS, h.config.CallerURI) {
+			return vaultkv.ErrUnavailable
+		}
+		if sha256.Sum256(original) != digest {
+			return access.ErrUnauthenticated
+		}
+		response, err := requestVault(ctx, h.upstream, h.origin, h.config.Endpoint.Namespace, route, original, nil)
+		if err != nil {
+			return vaultkv.ErrUnavailable
+		}
+		defer response.Body.Close()
+		if response.StatusCode != http.StatusOK || !vaultJSON(response) || response.ContentLength > maxVaultResponseBytes {
+			return vaultkv.ErrUnavailable
+		}
+		raw, err := io.ReadAll(io.LimitReader(response.Body, maxVaultResponseBytes+1))
+		defer clear(raw)
+		if err != nil || len(raw) > maxVaultResponseBytes || ctx.Err() != nil {
+			return vaultkv.ErrUnavailable
+		}
+		selected, err := vaultkv.DecodeWorkloadValues(raw, req.Reference.Version, req.Keys)
+		if err != nil {
+			return err
+		}
+		defer clear(selected)
+		values = make([]string, len(req.Keys))
+		for i, key := range req.Keys {
+			values[i] = selected[key]
+		}
+		return nil
+	})
+	return values, err
+}

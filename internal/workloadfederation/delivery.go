@@ -1,0 +1,193 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package workloadfederation
+
+import (
+	"context"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/vaultpath"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+	"github.com/PRO-Robotech/iori/internal/workloadgrant"
+)
+
+// ProtectedReadRoute selects an installed signer and pinned guard for one KV
+// mount. Deployment inputs do not select a guard origin or supply Vault paths.
+type ProtectedReadRoute struct {
+	Signer *workloadgrant.Signer
+	Client *vaultpath.Client
+}
+
+type ObserveDelivery func(context.Context, ApprovalQuery) (*DeliveryApproval, error)
+
+// DeliveryOwner authorizes one batch for an admitted Pod. Only selected values
+// are returned to the launcher after the entire approved set is available.
+type DeliveryOwner struct {
+	broker  *Broker
+	token   *TokenClient
+	observe ObserveDelivery
+	routes  map[string]ProtectedReadRoute
+}
+
+func NewDeliveryOwner(broker *Broker, observer *ApprovalObserver, routes []ProtectedReadRoute) (*DeliveryOwner, error) {
+	if broker == nil || observer == nil || len(routes) == 0 {
+		return nil, ErrApprovalUnavailable
+	}
+	token, ok := broker.token.(*TokenClient)
+	if !ok || token == nil || token.authority == nil {
+		return nil, ErrApprovalUnavailable
+	}
+	owner := &DeliveryOwner{broker: broker, token: token, observe: observer.ObserveDelivery, routes: make(map[string]ProtectedReadRoute, len(routes))}
+	for _, route := range routes {
+		endpoint := route.Signer.Endpoint()
+		if route.Client == nil || endpoint != route.Client.Endpoint() || endpoint.KVMount == "" || owner.routes[endpoint.KVMount].Signer != nil {
+			return nil, ErrApprovalUnavailable
+		}
+		owner.routes[endpoint.KVMount] = route
+	}
+	return owner, nil
+}
+
+func (o *DeliveryOwner) Prepare(ctx context.Context, query ApprovalQuery, profileAssertion, federationAssertion []byte) ([]workloaddelivery.Value, error) {
+	if o == nil || o.broker == nil || o.observe == nil {
+		return nil, ErrApprovalUnavailable
+	}
+	var prepared []workloaddelivery.Value
+	err := o.broker.WithCredential(ctx, query, profileAssertion, federationAssertion,
+		func(ctx context.Context, approval Approval, credential Credential) error {
+			current, err := o.observe(ctx, query)
+			if err != nil || ctx.Err() != nil {
+				return ErrApprovalUnavailable
+			}
+			if current == nil || current.Approval != approval || len(current.Bindings) == 0 || len(current.Bindings) > 32 {
+				return ErrApprovalDenied
+			}
+			prepared, err = o.readApproved(ctx, approval, credential, current.Bindings)
+			return err
+		})
+	if err != nil {
+		clear(prepared)
+		return nil, err
+	}
+	return prepared, nil
+}
+
+func (o *DeliveryOwner) readApproved(ctx context.Context, approval Approval, credential Credential,
+	bindings []workloaddelivery.Binding) ([]workloaddelivery.Value, error) {
+	byRef := make(map[workloaddelivery.Reference][]workloaddelivery.Binding)
+	routes := make(map[workloaddelivery.Reference]ProtectedReadRoute)
+	files := make(map[string]struct{}, len(bindings))
+	var refs []workloaddelivery.Reference
+	for _, binding := range bindings {
+		_, duplicate := files[binding.FileName]
+		if duplicate || !workloaddelivery.ValidBinding(binding) {
+			return nil, ErrApprovalDenied
+		}
+		files[binding.FileName] = struct{}{}
+		if _, exists := byRef[binding.Reference]; !exists {
+			route, ok := o.routeFor(binding.Reference)
+			if !ok {
+				return nil, ErrApprovalDenied
+			}
+			routes[binding.Reference] = route
+			refs = append(refs, binding.Reference)
+		}
+		byRef[binding.Reference] = append(byRef[binding.Reference], binding)
+	}
+	result := make([]workloaddelivery.Value, 0, len(bindings))
+	for _, ref := range refs {
+		group := byRef[ref]
+		keys := keysForReference(group, ref)
+		values, err := o.readVersion(ctx, routes[ref], approval, credential, ref, keys)
+		if err != nil || len(values) != len(keys) {
+			clear(values)
+			clear(result)
+			return nil, ErrApprovalUnavailable
+		}
+		version, _ := strconv.ParseInt(ref.Version, 10, 64)
+		for _, item := range group {
+			index, _ := slices.BinarySearch(keys, item.Key)
+			result = append(result, workloaddelivery.Value{FileName: item.FileName, Version: version, Value: values[index]})
+		}
+		clear(values)
+	}
+	return result, nil
+}
+
+func (o *DeliveryOwner) routeFor(ref workloaddelivery.Reference) (ProtectedReadRoute, bool) {
+	var selected ProtectedReadRoute
+	for mount, route := range o.routes {
+		if !strings.HasPrefix(ref.Path, mount+"/data/") {
+			continue
+		}
+		if selected.Signer != nil {
+			return ProtectedReadRoute{}, false
+		}
+		selected = route
+	}
+	return selected, selected.Signer != nil
+}
+
+func (o *DeliveryOwner) readVersion(ctx context.Context, route ProtectedReadRoute, approval Approval, credential Credential,
+	ref workloaddelivery.Reference, keys []string) ([]string, error) {
+	var values []string
+	err := o.token.authority.WithOriginalCredential(ctx, credential.Actor, credential.Digest,
+		func(ctx context.Context) error { return ctx.Err() }, func(ctx context.Context, original []byte) error {
+			attempt, err := uuid.NewRandom()
+			if err != nil {
+				return ErrApprovalUnavailable
+			}
+			now := time.Now()
+			deadline := earlierTokenDeadline(credential.ExpiresAt, now.Add(vaultkv.MaxOperationTime))
+			if inherited, ok := ctx.Deadline(); ok {
+				deadline = earlierTokenDeadline(deadline, inherited)
+			}
+			request := workloadgrant.Request{
+				AttemptID: attempt.String(), StartedAt: now.Truncate(time.Millisecond), Deadline: deadline.Truncate(time.Millisecond),
+				Approval: approval, Reference: ref, Keys: keys, Token: vaultgrant.ProtectedToken{
+					Actor: credential.Actor, Issuer: o.token.Issuer(), Audience: o.token.Audience(), Digest: credential.Digest,
+				},
+			}
+			proof, err := route.Signer.Sign(now, request)
+			if err != nil {
+				return ErrApprovalUnavailable
+			}
+			values, err = route.Client.DispatchWorkload(ctx, request, proof, original)
+			return err
+		})
+	return values, err
+}
+
+// ConfirmWorkloadRead is the guard's authority callback. Configure it with an
+// observer pinned independently of the delivery signer and its HTTP request.
+func (observe ObserveDelivery) ConfirmWorkloadRead(ctx context.Context, req workloadgrant.Request, proofDigest string) (bool, error) {
+	if observe == nil || !workloaddelivery.ValidMaterialDigest(proofDigest) || !jwsv1.ValidJTI(req.AttemptID) {
+		return false, ErrApprovalUnavailable
+	}
+	current, err := observe(ctx, req.Approval.Query)
+	if err != nil || ctx.Err() != nil {
+		return false, ErrApprovalUnavailable
+	}
+	return current != nil && current.Approval == req.Approval && len(req.Keys) > 0 &&
+		slices.Equal(keysForReference(current.Bindings, req.Reference), req.Keys), nil
+}
+
+func keysForReference(bindings []workloaddelivery.Binding, ref workloaddelivery.Reference) []string {
+	var keys []string
+	for _, binding := range bindings {
+		if binding.Reference == ref {
+			keys = append(keys, binding.Key)
+		}
+	}
+	slices.Sort(keys)
+	return slices.Compact(keys)
+}

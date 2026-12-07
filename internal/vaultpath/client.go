@@ -47,6 +47,13 @@ type Client struct {
 	http     *http.Client
 }
 
+func (c *Client) Endpoint() vaultkv.Endpoint {
+	if c == nil {
+		return vaultkv.Endpoint{}
+	}
+	return c.endpoint
+}
+
 func NewClient(config ClientConfig) (*Client, error) {
 	if config.Endpoint.AuthMode != vaultkv.AuthProtectedOAuth || config.Endpoint.Validate() != nil || config.Timeout <= 0 {
 		return nil, errDispatchConfig

@@ -242,8 +242,12 @@ func (h *Handler) execute(ctx context.Context, peer *tls.ConnectionState, actor 
 }
 
 func (h *Handler) validCaller(peer *tls.ConnectionState) bool {
+	return validCaller(peer, h.config.CallerURI)
+}
+
+func validCaller(peer *tls.ConnectionState, callerURI string) bool {
 	return peer != nil && ownerhttp.PeerValidAt(*peer, time.Now()) &&
-		ownerhttp.MatchesPeerURI(peer.PeerCertificates[0], h.config.CallerURI)
+		ownerhttp.MatchesPeerURI(peer.PeerCertificates[0], callerURI)
 }
 
 func failureStatus(err error) int {

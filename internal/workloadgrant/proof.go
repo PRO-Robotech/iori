@@ -53,13 +53,7 @@ type Config struct {
 }
 
 // ApprovalQuery identifies a Pod and its private delivery plan.
-type ApprovalQuery struct {
-	PodName          string `json:"pod_name"`
-	PodUID           string `json:"pod_uid"`
-	ProfileID        string `json:"profile_id"`
-	LaunchPlanDigest string `json:"launch_plan_digest"`
-	MaterialDigest   string `json:"material_digest"`
-}
+type ApprovalQuery = workloaddelivery.PrepareQuery
 
 // Approval binds the authenticated Pod birth, owner chain, active target and
 // applied ACL. Scope.AccountID is the Pod's namespace and Scope.ApplicationID

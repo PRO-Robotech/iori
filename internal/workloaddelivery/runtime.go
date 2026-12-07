@@ -20,26 +20,34 @@ func ValidSubjectTokenAudience(value string) bool {
 	return validTrustName(value)
 }
 
-const (
-	ModeAnnotation            = "iori.pro-robotech.io/vault-delivery"
-	ConfigMapAnnotation       = "iori.pro-robotech.io/delivery-config-map"
-	MaterialDigestAnnotation  = "iori.pro-robotech.io/delivery-material-digest"
-	SubjectAudienceAnnotation = "iori.pro-robotech.io/delivery-token-audience"
-	ModeKanameJWT             = "kaname-jwt"
+func ValidFederatedAudiences(subject, federation, vault string) bool {
+	return validTrustName(subject) && validTrustName(federation) && validTrustName(vault) &&
+		subject != federation && subject != vault && federation != vault
+}
 
-	ContainerName      = "iori-delivery"
-	InputVolume        = "iori-delivery-input"
-	InputMount         = "/run/iori/delivery"
-	ConfigFileName     = "delivery.json"
-	ConfigFile         = InputMount + "/" + ConfigFileName
-	KanameCAFileName   = "kaname-ca.pem"
-	VaultCAFileName    = "vault-ca.pem"
-	SigningKeyFileName = "grant.pem"
-	PodUIDFileName     = "pod.uid"
-	TokenFileName      = "token"
-	OutputVolume       = "vault-secrets"
-	OutputMount        = "/vault/secrets"
-	OutputDirectory    = OutputMount + "/prepared"
+const (
+	ModeAnnotation               = "iori.pro-robotech.io/vault-delivery"
+	ConfigMapAnnotation          = "iori.pro-robotech.io/delivery-config-map"
+	MaterialDigestAnnotation     = "iori.pro-robotech.io/delivery-material-digest"
+	SubjectAudienceAnnotation    = "iori.pro-robotech.io/delivery-token-audience"
+	FederationAudienceAnnotation = "iori.pro-robotech.io/delivery-federation-token-audience"
+	ModeKanameJWT                = "kaname-jwt"
+
+	ContainerName           = "iori-delivery"
+	InputVolume             = "iori-delivery-input"
+	InputMount              = "/run/iori/delivery"
+	ConfigFileName          = "delivery.json"
+	ConfigFile              = InputMount + "/" + ConfigFileName
+	KanameCAFileName        = "kaname-ca.pem"
+	VaultCAFileName         = "vault-ca.pem"
+	SigningKeyFileName      = "grant.pem"
+	PodUIDFileName          = "pod.uid"
+	PodNameFileName         = "pod.name"
+	TokenFileName           = "token"
+	FederationTokenFileName = "federation-token"
+	OutputVolume            = "vault-secrets"
+	OutputMount             = "/vault/secrets"
+	OutputDirectory         = OutputMount + "/prepared"
 )
 
 // MaterialDigest binds the exact config and trust bytes selected by the
