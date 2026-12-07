@@ -102,12 +102,20 @@ func TestBearerIsConfinedAcrossRedirects(t *testing.T) {
 			t.Error("destination did not receive the verified credential")
 		}
 		location := sink.URL + "/cross-origin"
+		wantVault := "Bearer " + testVaultJWT
 		if r.Method == http.MethodGet {
 			location = "/same-origin"
+			wantVault = ""
+		}
+		if r.Header.Get(vaultAuthorizationHeader) != wantVault {
+			t.Error("redirecting Iori endpoint received the wrong Vault credential")
 		}
 		w.Header().Set("Location", location)
 		w.WriteHeader(http.StatusTemporaryRedirect)
 	})
+	client.vaultCredentials = func(context.Context) (Credential, error) {
+		return Credential{Bearer: testVaultJWT, SubjectID: "user:usr-test", ClientID: "vault-client"}, nil
+	}
 	_, _, getErr := client.GetEnvironment(t.Context(), testEnv)
 	_, _, postErr := client.ReplaceSpec(t.Context(), &ioriv1.EnvironmentAddress{EnvironmentId: testEnv}, replaceInput(), testKey)
 	if ExitCode(getErr) != 1 || ExitCode(postErr) != 10 || !errors.Is(postErr, ErrAmbiguous) || redirected.Load() != 0 {

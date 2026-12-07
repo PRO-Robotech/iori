@@ -80,10 +80,12 @@ func (c *Client) GetVaultItem(ctx context.Context, kind, id string, includeValue
 		return nil, nil, ResponseMeta{}, inputError("invalid Iori Vault item target")
 	}
 	var query url.Values
+	do := c.do
 	if includeValues {
 		query = url.Values{"includeValues": {"true"}}
+		do = c.doVault
 	}
-	raw, meta, err := c.do(ctx, http.MethodGet, "/iori/v1/"+kind+"s/"+id, query, nil, "")
+	raw, meta, err := do(ctx, http.MethodGet, "/iori/v1/"+kind+"s/"+id, query, nil, "")
 	if err != nil {
 		return nil, nil, meta, err
 	}
@@ -125,7 +127,7 @@ func (c *Client) ReadVaultSecret(ctx context.Context, id string, version int64) 
 		return nil, nil, ResponseMeta{}, inputError("invalid Iori secret ID or version")
 	}
 	body := []byte(`{"version":"` + strconv.FormatInt(version, 10) + `"}`)
-	raw, meta, err := c.do(ctx, http.MethodPost, "/iori/v1/secrets/"+id+":readValue", nil, body, "")
+	raw, meta, err := c.doVault(ctx, http.MethodPost, "/iori/v1/secrets/"+id+":readValue", nil, body, "")
 	if err != nil {
 		return nil, nil, meta, err
 	}

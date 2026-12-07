@@ -214,11 +214,16 @@ func signedFixture(t *testing.T, key ed25519.PrivateKey) string {
 
 func signedFixtureForUser(t *testing.T, key ed25519.PrivateKey, subject string) string {
 	t.Helper()
+	return signedFixtureForAudience(t, key, subject, "fixture-cli", []string{"iori-fixture"})
+}
+
+func signedFixtureForAudience(t *testing.T, key ed25519.PrivateKey, subject, client string, audience any) string {
+	t.Helper()
 	now := time.Now().Unix()
 	claims, err := json.Marshal(map[string]any{
-		"iss": "https://kaname.invalid", "aud": []string{"iori-fixture"}, "sub": subject, "jti": "fixture-token",
+		"iss": "https://kaname.invalid", "aud": audience, "sub": subject, "jti": "fixture-token",
 		"iat": now - 10, "nbf": now - 10, "exp": now + 60,
-		"kaname_principal_type": "user", "kaname_principal_id": subject, "client_id": "fixture-cli",
+		"kaname_principal_type": "user", "kaname_principal_id": subject, "client_id": client,
 		"acr": "2", "auth_time": now - 10,
 	})
 	if err != nil {

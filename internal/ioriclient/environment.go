@@ -148,7 +148,7 @@ func (c *Client) ValidateSpec(ctx context.Context, id string, spec *ioriv1.Appli
 	if err != nil {
 		return nil, ResponseMeta{}, err
 	}
-	raw, meta, err := c.do(ctx, http.MethodPost, environmentsPath+id+":validateSpec", nil, body, "")
+	raw, meta, err := c.doVault(ctx, http.MethodPost, environmentsPath+id+":validateSpec", nil, body, "")
 	if err != nil {
 		return nil, meta, err
 	}
@@ -173,7 +173,7 @@ func (c *Client) ReplaceSpec(
 	if err != nil {
 		return nil, ResponseMeta{}, err
 	}
-	raw, meta, err := c.do(ctx, http.MethodPost, environmentsPath+target.GetEnvironmentId()+":replaceSpec", nil, body, idempotencyKey)
+	raw, meta, err := c.doVault(ctx, http.MethodPost, environmentsPath+target.GetEnvironmentId()+":replaceSpec", nil, body, idempotencyKey)
 	if err != nil {
 		return nil, meta, err
 	}

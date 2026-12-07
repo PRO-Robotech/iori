@@ -25,15 +25,17 @@ import (
 )
 
 const (
-	defaultRequestTimeout = 15 * time.Second
-	maxRequestBytes       = 256 << 10
-	maxResponseBytes      = 8 << 20
-	maxCABundleBytes      = 1 << 20
+	defaultRequestTimeout    = 15 * time.Second
+	maxRequestBytes          = 256 << 10
+	maxResponseBytes         = 8 << 20
+	maxCABundleBytes         = 1 << 20
+	vaultAuthorizationHeader = "X-Iori-Vault-Authorization"
 )
 
 var (
 	dnsLabel      = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 	bearerToken   = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
+	vaultJWT      = regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)
 	environmentID = regexp.MustCompile(`^ien-[0-9a-hjkmnp-tv-z]{17}$`)
 	applicationID = regexp.MustCompile(`^iap-[0-9a-hjkmnp-tv-z]{17}$`)
 	kanameID      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
@@ -52,19 +54,22 @@ type Credential struct {
 type CredentialProvider func(context.Context) (Credential, error)
 
 type Config struct {
-	Origin         string
-	CAFile         string
-	Credentials    CredentialProvider
-	RequestTimeout time.Duration
+	Origin      string
+	CAFile      string
+	Credentials CredentialProvider
+	// VaultCredentials is optional and is consulted only for Vault-capable calls.
+	VaultCredentials CredentialProvider
+	RequestTimeout   time.Duration
 }
 
 // Client привязан к HTTPS origin, политике TLS и провайдеру удостоверений одного профиля.
 type Client struct {
-	origin      url.URL
-	credentials CredentialProvider
-	timeout     time.Duration
-	reads       *http.Transport
-	writes      *http.Transport
+	origin           url.URL
+	credentials      CredentialProvider
+	vaultCredentials CredentialProvider
+	timeout          time.Duration
+	reads            *http.Transport
+	writes           *http.Transport
 }
 
 // NormalizeOrigin приводит HTTPS origin профиля к единственной форме для сравнения.
@@ -144,8 +149,8 @@ func New(config Config) (*Client, error) {
 	reads := newTransport(roots, false)
 	writes := newTransport(roots, true)
 	return &Client{
-		origin: origin, credentials: config.Credentials, timeout: config.RequestTimeout,
-		reads: reads, writes: writes,
+		origin: origin, credentials: config.Credentials, vaultCredentials: config.VaultCredentials,
+		timeout: config.RequestTimeout, reads: reads, writes: writes,
 	}, nil
 }
 
@@ -204,6 +209,18 @@ func (c *Client) CloseIdleConnections() {
 func (c *Client) do(
 	ctx context.Context, method, path string, query url.Values, input []byte, key string,
 ) ([]byte, ResponseMeta, error) {
+	return c.doRequest(ctx, method, path, query, input, key, nil)
+}
+
+func (c *Client) doVault(
+	ctx context.Context, method, path string, query url.Values, input []byte, key string,
+) ([]byte, ResponseMeta, error) {
+	return c.doRequest(ctx, method, path, query, input, key, c.vaultCredentials)
+}
+
+func (c *Client) doRequest(
+	ctx context.Context, method, path string, query url.Values, input []byte, key string, vaultCredentials CredentialProvider,
+) ([]byte, ResponseMeta, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
@@ -216,6 +233,19 @@ func (c *Client) do(
 	if err != nil || credential.SubjectID == "" || credential.ClientID == "" ||
 		len(credential.Bearer) > 16<<10 || !bearerToken.MatchString(credential.Bearer) {
 		return nil, ResponseMeta{}, &requestError{message: "Iori credential verification failed", code: 3}
+	}
+	var vaultBearer string
+	if vaultCredentials != nil {
+		vault, err := vaultCredentials(ctx)
+		if ctx.Err() != nil {
+			return nil, ResponseMeta{}, transportError(ctx.Err(), false)
+		}
+		if err != nil || vault.SubjectID != credential.SubjectID || vault.ClientID == "" ||
+			vault.Bearer == credential.Bearer || len(vault.Bearer) > MaxOriginalBearerBytes ||
+			!vaultJWT.MatchString(vault.Bearer) {
+			return nil, ResponseMeta{}, &requestError{message: "Iori Vault credential verification failed", code: 3}
+		}
+		vaultBearer = vault.Bearer
 	}
 	endpoint := c.origin
 	endpoint.Path = path
@@ -230,6 +260,9 @@ func (c *Client) do(
 	}
 	req.GetBody = nil
 	req.Header.Set("Authorization", "Bearer "+credential.Bearer)
+	if vaultBearer != "" {
+		req.Header.Set(vaultAuthorizationHeader, "Bearer "+vaultBearer)
+	}
 	req.Header.Set("Accept", "application/json")
 	if input != nil {
 		req.Header.Set("Content-Type", "application/json")

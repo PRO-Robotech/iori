@@ -98,7 +98,7 @@ func (c *Client) WriteVaultItem(
 	if write.method == "" || !idempotency.MatchString(idempotencyKey) {
 		return nil, ResponseMeta{}, inputError("invalid Iori Vault mutation or idempotency key")
 	}
-	raw, meta, err := c.do(ctx, write.method, write.path, write.query, write.body, idempotencyKey)
+	raw, meta, err := c.doVault(ctx, write.method, write.path, write.query, write.body, idempotencyKey)
 	if err != nil {
 		return nil, meta, err
 	}

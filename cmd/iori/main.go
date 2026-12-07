@@ -52,7 +52,9 @@ const usage = `Usage:
   iori secret delete --secret ID --expected-version N [--intent-file PATH]
   iori config delete --config ID --expected-version N [--intent-file PATH]
 
-Commands accept --profile NAME and --output json.`
+Commands accept --profile NAME and --output json.
+For protected Vault requests, set IORI_VAULT_TOKEN_FILE and IORI_VAULT_AUDIENCE.
+Set IORI_VAULT_CLIENT_ID if the Vault token uses a separate human OAuth client.`
 
 type command struct {
 	name, profile, output, envID, specFile, revision, operationID, pageToken string

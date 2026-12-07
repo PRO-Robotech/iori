@@ -51,6 +51,10 @@ func profileClient(ctx context.Context, name string, bindActor bool) (profileSes
 	if err != nil {
 		return session, 3, err
 	}
+	vaultProvider, err := configured.vaultCredentialProvider()
+	if err != nil {
+		return session, 2, err
+	}
 	tokenPath, provided := os.LookupEnv("IORI_TOKEN_FILE")
 	provider := verification.FileProvider(tokenPath)
 	if !provided {
@@ -72,7 +76,7 @@ func profileClient(ctx context.Context, name string, bindActor bool) (profileSes
 		provider = actorProvider(provider, session.actor)
 	}
 	session.client, err = ioriclient.New(ioriclient.Config{
-		Origin: configured.APIURL, CAFile: configured.CAFile, Credentials: provider,
+		Origin: configured.APIURL, CAFile: configured.CAFile, Credentials: provider, VaultCredentials: vaultProvider,
 	})
 	if err != nil {
 		return session, ioriclient.ExitCode(err), err
