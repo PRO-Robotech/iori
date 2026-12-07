@@ -21,6 +21,7 @@ API = "iori-api"
 PLACEMENT_OWNER = "iori-placement-owner"
 RETIRED_ROUTE_OWNER = "iori-retired-route-owner"
 ROUTE_EFFECT_OWNER = "iori-route-effect-owner"
+VAULT_ROUTE = "iori-vault-route"
 LAUNCH_ADMISSION = "iori-launch-admission"
 WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
 WORKLOAD_EFFECT_OWNER = "iori-workload-effect-owner"
@@ -54,13 +55,15 @@ RENDERABLE_IMAGES = {
     15: V15_IMAGES,
     16: V16_IMAGES,
     17: V16_IMAGES,
+    18: V16_IMAGES | {VAULT_ROUTE},
 }
 V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
+V17_NATIVE_COMPONENTS = V7_NATIVE_COMPONENTS | {"iori-runtime-guard"}
 NATIVE_COMPONENTS = {
     6: {"iori", "iori-admin"}, 7: V7_NATIVE_COMPONENTS, 8: V7_NATIVE_COMPONENTS, 9: V7_NATIVE_COMPONENTS,
     10: V7_NATIVE_COMPONENTS, 11: V7_NATIVE_COMPONENTS, 12: V7_NATIVE_COMPONENTS, 13: V7_NATIVE_COMPONENTS,
     14: V7_NATIVE_COMPONENTS, 15: V7_NATIVE_COMPONENTS, 16: V7_NATIVE_COMPONENTS,
-    17: V7_NATIVE_COMPONENTS | {"iori-runtime-guard"},
+    17: V17_NATIVE_COMPONENTS, 18: V17_NATIVE_COMPONENTS,
 }
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"
@@ -78,6 +81,7 @@ MIGRATION_MOUNT = "/var/run/iori/migrate"
 REGISTRY_OWNER_MOUNT = "/var/run/iori/registry-owner"
 WAL_OWNER_MOUNT = "/var/run/iori/wal-owner"
 VAULT_ROLE_OWNER_MOUNT = "/var/run/iori/vault-role-owner"
+VAULT_ROUTE_MOUNT = "/var/run/iori/vault-route"
 WORKLOAD_READBACK_MOUNT = "/var/run/iori/workload-readback"
 WORKLOAD_PLAN_OWNER_MOUNT = "/var/run/iori/workload-plan-owner"
 WORKLOAD_EFFECT_OWNER_MOUNT = "/var/run/iori/workload-effect-owner"
@@ -276,6 +280,31 @@ def https_service(args, revision, digest, *, ports=(("https", 8443, 443),), repl
 
 def workload_service(args, revision, digest):
     return https_service(args, revision, digest, ports=(("reader", 8443, 8443), ("publisher", 9443, 9443)))
+
+
+def vault_route_service(args, revision, digest):
+    resources = https_service(args, revision, digest)
+    deployment = resources["items"][0]
+    pod = deployment["spec"]["template"]["spec"]
+    pod.update({
+        "enableServiceLinks": False,
+        "volumes": [{"name": "material", "projected": {
+            "defaultMode": 0o440, "sources": [{"secret": {"name": args.secret}}],
+        }}],
+    })
+    resources["items"].insert(0, {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": deployment["metadata"],
+        "spec": {
+            "podSelector": deployment["spec"]["selector"],
+            "policyTypes": ["Ingress"],
+            "ingress": [
+                {"ports": [{"port": 8443, "protocol": "TCP"}], "from": args.peer},
+            ] if args.peer else [],
+        },
+    })
+    return resources
 
 
 def api_service(args, revision, digest):
@@ -527,6 +556,15 @@ def main():
     vault_parser = subparsers.add_parser("vault-role-owner", help="render the private Vault role proof owner")
     vault_parser.add_argument("--name", type=service_name, default="iori-vault-role-owner")
     vault_parser.set_defaults(service_type="ClusterIP", mount=VAULT_ROLE_OWNER_MOUNT, config_file="vault-role-owner.json")
+    vault_route_parser = subparsers.add_parser(
+        "vault-route", help="render the protected Vault route Deployment, ClusterIP Service and ingress policy",
+    )
+    vault_route_parser.add_argument("--name", type=service_name, default=VAULT_ROUTE)
+    vault_route_parser.add_argument("--peer", type=network_peer, action="append", default=[],
+                                    metavar="NAMESPACE:LABEL=VALUE", help="allow selected Iori pods to reach the mTLS listener")
+    vault_route_parser.add_argument("--secret", type=secret_name, required=True,
+                                    help="operator-created versioned Secret containing config.json and referenced files")
+    vault_route_parser.set_defaults(service_type="ClusterIP", mount=VAULT_ROUTE_MOUNT, config_file="config.json")
     workload_parser = subparsers.add_parser("workload-readback", help="render the private workload reader and snapshot publisher")
     workload_plans_parser = subparsers.add_parser(
         "workload-plan-owner", help="render the private workload plan reader and publisher",
@@ -588,6 +626,7 @@ def main():
         (registry_parser, "iori-registry-owner", https_service),
         (wal_parser, "iori-wal-owner", wal_owner),
         (vault_parser, "iori-vault-role-owner", https_service),
+        (vault_route_parser, VAULT_ROUTE, vault_route_service),
         (workload_parser, "iori-workload-readback", workload_service),
         (workload_plans_parser, WORKLOAD_PLAN_OWNER, workload_service),
         (workload_effect_parser, WORKLOAD_EFFECT_OWNER, workload_effect_owner),
@@ -599,7 +638,7 @@ def main():
         subparser.add_argument("--release", type=Path, required=True)
         subparser.add_argument("--namespace", type=namespace_name, required=True)
         subparser.add_argument("--image-repository", type=image_repository, required=True, metavar="REGISTRY/PATH")
-        if subparser not in (api_parser, placement_parser, retired_route_parser, route_effect_parser):
+        if subparser not in (api_parser, placement_parser, retired_route_parser, route_effect_parser, vault_route_parser):
             subparser.add_argument("--secret", type=secret_name, default=f"{component}-material")
         subparser.add_argument("--pull-secret", type=secret_name, help="Secret for private registry image pulls")
         subparser.set_defaults(component=component, render=render)

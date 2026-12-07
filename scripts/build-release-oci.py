@@ -25,6 +25,7 @@ API_COMPONENT = "iori-api"
 PLACEMENT_OWNER = "iori-placement-owner"
 RETIRED_ROUTE_OWNER = "iori-retired-route-owner"
 ROUTE_EFFECT_OWNER = "iori-route-effect-owner"
+VAULT_ROUTE = "iori-vault-route"
 IMAGE_COMPONENTS = (
     "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
     "iori-launch-admission", "iori-workload-plan-owner", "iori-workload-effect-owner", "iori-job-effect-owner",
@@ -168,7 +169,7 @@ def main():
     }
     for name in IMAGE_COMPONENTS:
         components[name] = write_image(bundle, name, binaries / name, revision, epoch, created)
-    for name in (API_COMPONENT, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER):
+    for name in (API_COMPONENT, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER, VAULT_ROUTE):
         components[name] = write_image(bundle, name, binaries / name, revision, epoch, created, cmd=("--help",))
     # The init image packages the same launcher executable and Go build information.
     components[LAUNCH_INIT] = write_image(
@@ -182,7 +183,7 @@ def main():
     if not protobuf.is_file() or protobuf.stat().st_size == 0:
         raise ValueError("Expected the generated Iori protobuf descriptor")
     write_json(bundle / "release.json", {
-        "version": 17,
+        "version": 18,
         "artifact": "iori-release-components",
         "sourceRevision": revision,
         "goVersion": go_version,
@@ -217,6 +218,9 @@ def main():
             ),
             "routeLedger": copy_evidence(
                 source, bundle, "deploy/postgresql/20261205170000_route_ledger.sql", "contracts/route-ledger.sql",
+            ),
+            "vaultRouteAttempts": copy_evidence(
+                source, bundle, "deploy/postgresql/20261207010000_vault_route_attempts.sql", "contracts/vault-route-attempts.sql",
             ),
         },
         "dependencies": {

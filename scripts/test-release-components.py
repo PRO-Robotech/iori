@@ -39,6 +39,8 @@ PLACEMENT_MOUNT = "/var/run/iori/placement-owner"
 RETIRED_ROUTE_OWNER = "iori-retired-route-owner"
 RETIRED_ROUTE_MOUNT = "/var/run/iori/retired-route-owner"
 ROUTE_EFFECT_OWNER = "iori-route-effect-owner"
+VAULT_ROUTE = "iori-vault-route"
+VAULT_ROUTE_MOUNT = "/var/run/iori/vault-route"
 RUNTIME_GUARD = "iori-runtime-guard"
 RUNTIME_GUARD_PATH = "bin/iori-runtime-guard"
 JOB_CONTRACTS = {
@@ -50,6 +52,7 @@ WORKLOAD_PLANS_CONTRACT = "contracts/workload-plans.sql"
 WORKLOAD_FENCE_CONTRACT = "contracts/workload-fence.sql"
 PLACEMENT_BINDINGS_CONTRACT = "contracts/placement-bindings.sql"
 ROUTE_LEDGER_CONTRACT = "contracts/route-ledger.sql"
+VAULT_ROUTE_ATTEMPTS_CONTRACT = "contracts/vault-route-attempts.sql"
 V4_COMPONENTS = ("iori", "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", OWNER)
 V5_COMPONENTS = (*V4_COMPONENTS, WORKLOAD)
 V6_COMPONENTS = (*V5_COMPONENTS, ADMIN)
@@ -64,6 +67,7 @@ V14_COMPONENTS = (*V13_COMPONENTS, PLACEMENT_OWNER)
 V15_COMPONENTS = (*V14_COMPONENTS, RETIRED_ROUTE_OWNER)
 V16_COMPONENTS = (*V15_COMPONENTS, ROUTE_EFFECT_OWNER)
 V17_COMPONENTS = (*V16_COMPONENTS, RUNTIME_GUARD)
+V18_COMPONENTS = (*V17_COMPONENTS, VAULT_ROUTE)
 
 
 class ReleaseComponentsTest(unittest.TestCase):
@@ -78,8 +82,9 @@ class ReleaseComponentsTest(unittest.TestCase):
         (self.bundle / "evidence").mkdir(parents=True)
         (self.bundle / "contracts").mkdir()
         (self.bundle / "contracts/iori.pb").write_bytes(b"fixture descriptor\n")
-        for name in (*V7_COMPONENTS, LAUNCH_ADMISSION, WORKLOAD_PLAN_OWNER, WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER,
-                     API, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER, RUNTIME_GUARD):
+        for name in V18_COMPONENTS:
+            if name == LAUNCH_INIT:
+                continue
             (binaries / name).write_text(f"fixture executable for {name}\n", encoding="ascii")
             (self.bundle / "evidence" / f"{name}.go-version-m.txt").write_text("fixture build info\n", encoding="ascii")
         result = self.run_script("build-release-oci.py", SCRIPTS.parent, binaries, self.bundle,
@@ -123,7 +128,16 @@ class ReleaseComponentsTest(unittest.TestCase):
             contract = self.metadata["contracts"].pop(name)
             (self.bundle / contract["path"]).unlink()
 
+    def downgrade_to_v17(self):
+        self.remove_component(VAULT_ROUTE)
+        del self.metadata["contracts"]["vaultRouteAttempts"]
+        (self.bundle / VAULT_ROUTE_ATTEMPTS_CONTRACT).unlink()
+        self.metadata["version"] = 17
+        self.update_bundle()
+
     def downgrade_to_v16(self):
+        if VAULT_ROUTE in self.metadata["components"]:
+            self.downgrade_to_v17()
         self.remove_component(RUNTIME_GUARD)
         self.metadata["version"] = 16
         self.update_bundle()
@@ -242,7 +256,10 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
 
     def assert_verified_image_and_database_contract(self, owner, contract, filename, key):
-        self.assertEqual({path.name for path in (self.bundle / "bin").iterdir()}, {"iori", ADMIN, LAUNCH})
+        native = {"iori", ADMIN, LAUNCH}
+        if self.metadata["version"] >= 17:
+            native.add(RUNTIME_GUARD)
+        self.assertEqual({path.name for path in (self.bundle / "bin").iterdir()}, native)
         component = self.metadata["components"][owner]
         self.assertEqual(component["path"], f"oci/{owner}")
         self.assertEqual(component["buildInfo"]["path"], f"evidence/{owner}.go-version-m.txt")
@@ -265,7 +282,10 @@ class ReleaseComponentsTest(unittest.TestCase):
     def assert_verified_image_without_native_install(self, name, version, components):
         self.assertEqual(self.metadata["version"], version)
         self.assertEqual(set(self.metadata["components"]), set(components))
-        self.assertEqual({path.name for path in (self.bundle / "bin").iterdir()}, {"iori", ADMIN, LAUNCH})
+        native = {"iori", ADMIN, LAUNCH}
+        if version >= 17:
+            native.add(RUNTIME_GUARD)
+        self.assertEqual({path.name for path in (self.bundle / "bin").iterdir()}, native)
         entry = self.metadata["components"][name]
         self.assertEqual(entry["path"], f"oci/{name}")
         self.assertEqual(entry["buildInfo"]["path"], f"evidence/{name}.go-version-m.txt")
@@ -333,6 +353,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected release components", self.render().stderr)
 
     def test_v17_contains_verified_native_runtime_guard(self):
+        self.downgrade_to_v17()
         self.assertEqual(self.metadata["version"], 17)
         self.assertEqual(set(self.metadata["components"]), set(V17_COMPONENTS))
         entry = self.metadata["components"][RUNTIME_GUARD]
@@ -349,6 +370,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(rendered.returncode, 0, rendered.stderr)
 
     def test_v17_requires_runtime_guard_and_v16_rejects_it(self):
+        self.downgrade_to_v17()
         self.metadata["version"] = 16
         self.update_bundle()
         self.assertIn("unexpected release components", self.verify().stderr)
@@ -360,6 +382,35 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
         self.assertIn("unexpected release components", self.verify().stderr)
         self.assertIn("unexpected release components", self.render().stderr)
+
+    def test_v18_includes_verified_vault_route_image_and_attempts_ddl(self):
+        self.assert_verified_image_without_native_install(VAULT_ROUTE, 18, V18_COMPONENTS)
+        self.assert_verified_image_and_database_contract(VAULT_ROUTE, VAULT_ROUTE_ATTEMPTS_CONTRACT,
+                                                         "20261207010000_vault_route_attempts.sql", "vaultRouteAttempts")
+        self.assertNotIn("20261207010000", {migration["version"] for migration in self.metadata["migrations"]["files"]})
+
+    def test_v18_requires_and_verifies_vault_route_attempts_ddl(self):
+        self.assert_requires_and_verifies_contract(VAULT_ROUTE_ATTEMPTS_CONTRACT, "vaultRouteAttempts")
+
+    def test_v17_rejects_v18_vault_route_attempts_ddl(self):
+        self.remove_component(VAULT_ROUTE)
+        self.metadata["version"] = 17
+        self.update_bundle()
+        self.assertIn("unexpected release contract inventory", self.verify().stderr)
+
+    def test_v18_requires_vault_route_and_v17_rejects_it(self):
+        self.metadata["version"] = 17
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+        self.downgrade_to_v17()
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{VAULT_ROUTE} is absent from component release metadata version 17",
+                      self.render("vault-route", "--secret", "vault-route-material-v1").stderr)
+        self.metadata["version"] = 18
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
 
     def test_v14_contains_verified_placement_owner_image_without_native_install(self):
         self.downgrade_to_v14()
@@ -584,7 +635,7 @@ class ReleaseComponentsTest(unittest.TestCase):
             with self.subTest(changed=changed):
                 config["config"] = {**runtime, **changed}
                 self.update_image(component, index, manifest, config)
-                help_images = (API, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER)
+                help_images = (API, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER, VAULT_ROUTE)
                 field = "default command" if component in help_images and "Cmd" in changed else "runtime"
                 self.assertIn(f"invalid OCI {field}: {component}", self.verify().stderr)
 
@@ -618,6 +669,9 @@ class ReleaseComponentsTest(unittest.TestCase):
     def test_v16_rejects_changed_route_effect_owner_runtime_after_rehashing_oci_graph(self):
         self.downgrade_to_v16()
         self.assert_rejects_changed_runtime_after_rehashing_oci_graph(ROUTE_EFFECT_OWNER, invalid_arg="--config")
+
+    def test_v18_rejects_changed_vault_route_runtime_after_rehashing_oci_graph(self):
+        self.assert_rejects_changed_runtime_after_rehashing_oci_graph(VAULT_ROUTE, invalid_arg="--config")
 
     def test_v8_contains_distinct_launcher_image_with_native_executable(self):
         self.downgrade_to_v8()
@@ -849,7 +903,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (18, "17", 17.0, True):
+        for version in (19, "18", 18.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -1154,6 +1208,41 @@ class ReleaseComponentsTest(unittest.TestCase):
         }])
         self.assertEqual(service["spec"]["type"], "ClusterIP")
         self.assertEqual(service["spec"]["ports"], [{"name": "https", "port": 443, "targetPort": "https", "protocol": "TCP"}])
+
+    def test_vault_route_renders_private_service_and_projected_configuration(self):
+        options = ("vault-route", "--secret", "vault-route-material-v1")
+        self.assertEqual(self.render(*options, "--service-type", "LoadBalancer").returncode, 2)
+        default = self.render(*options)
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertEqual(json.loads(default.stdout)["items"][0]["spec"]["ingress"], [])
+        rendered = self.render(*options, "--peer", "control:app.kubernetes.io/name=iori-api")
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        policy, deployment, service = json.loads(rendered.stdout)["items"]
+        self.assertEqual([item["kind"] for item in (policy, deployment, service)],
+                         ["NetworkPolicy", "Deployment", "Service"])
+        pod = deployment["spec"]["template"]["spec"]
+        container, = pod["containers"]
+        digest = self.metadata["components"][VAULT_ROUTE]["digest"]
+        self.assertEqual(container["image"], f"registry.example/{VAULT_ROUTE}@{digest}")
+        self.assertEqual(container["args"], ["--config", f"{VAULT_ROUTE_MOUNT}/config.json"])
+        self.assertEqual(container["volumeMounts"], [
+            {"name": "material", "mountPath": VAULT_ROUTE_MOUNT, "readOnly": True},
+        ])
+        self.assertEqual(pod["volumes"], [{"name": "material", "projected": {
+            "defaultMode": 0o440, "sources": [{"secret": {"name": "vault-route-material-v1"}}],
+        }}])
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertFalse(pod["enableServiceLinks"])
+        self.assertEqual(container["readinessProbe"]["tcpSocket"], {"port": "https"})
+        self.assertEqual(service["spec"]["type"], "ClusterIP")
+        self.assertEqual(service["spec"]["ports"], [{"name": "https", "port": 443, "targetPort": "https", "protocol": "TCP"}])
+        self.assertEqual(policy["spec"]["ingress"], [{
+            "ports": [{"port": 8443, "protocol": "TCP"}],
+            "from": [{
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "control"}},
+                "podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-api"}},
+            }],
+        }])
 
     def test_placement_owner_renders_single_private_service_and_immutable_profile_rollout(self):
         result = self.render("placement-owner", "--secret", "placement-material-v1", "--pull-secret", "registry-auth")
@@ -1505,7 +1594,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component(V16_COMPONENTS)
 
     def test_v17_signed_evidence_requires_runtime_guard_sbom_and_provenance(self):
+        self.downgrade_to_v17()
         self.assert_signed_evidence_requires_component(V17_COMPONENTS)
+
+    def test_v18_signed_evidence_requires_vault_route_sbom_and_provenance(self):
+        self.assert_signed_evidence_requires_component(V18_COMPONENTS)
 
     def assert_provenance_binds_image_name_and_manifest_digest(self, component, other_name, other_digest):
         verify_statement = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["verify_statement"]
@@ -1640,7 +1733,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_build_scans_every_component(V16_COMPONENTS)
 
     def test_v17_sbom_build_scans_every_component(self):
+        self.downgrade_to_v17()
         self.assert_sbom_build_scans_every_component(V17_COMPONENTS)
+
+    def test_v18_sbom_build_scans_every_component(self):
+        self.assert_sbom_build_scans_every_component(V18_COMPONENTS)
 
     def assert_sbom_reconciles_go_target_under_image_subject(self, component, command):
         generate = runpy.run_path(str(SCRIPTS / "build-release-sbom.py"))["generate"]
@@ -1703,6 +1800,9 @@ class ReleaseComponentsTest(unittest.TestCase):
 
     def test_v16_sbom_reconciles_route_effect_owner_target_under_image_subject(self):
         self.assert_sbom_reconciles_go_target_under_image_subject(ROUTE_EFFECT_OWNER, ROUTE_EFFECT_OWNER)
+
+    def test_v18_sbom_reconciles_vault_route_target_under_image_subject(self):
+        self.assert_sbom_reconciles_go_target_under_image_subject(VAULT_ROUTE, VAULT_ROUTE)
 
 
 if __name__ == "__main__":

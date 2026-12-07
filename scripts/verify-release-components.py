@@ -28,6 +28,7 @@ API_COMPONENT = "iori-api"
 PLACEMENT_OWNER = "iori-placement-owner"
 RETIRED_ROUTE_OWNER = "iori-retired-route-owner"
 ROUTE_EFFECT_OWNER = "iori-route-effect-owner"
+VAULT_ROUTE = "iori-vault-route"
 V5_IMAGES = (
     "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
 )
@@ -57,13 +58,15 @@ IMAGES = {
     15: V15_IMAGES,
     16: V16_IMAGES,
     17: V16_IMAGES,
+    18: (*V16_IMAGES, VAULT_ROUTE),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
+V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
 NATIVE_COMPONENTS = {
     6: ("iori", "iori-admin"), 7: V7_NATIVE_COMPONENTS, 8: V7_NATIVE_COMPONENTS, 9: V7_NATIVE_COMPONENTS,
     10: V7_NATIVE_COMPONENTS, 11: V7_NATIVE_COMPONENTS, 12: V7_NATIVE_COMPONENTS, 13: V7_NATIVE_COMPONENTS,
     14: V7_NATIVE_COMPONENTS, 15: V7_NATIVE_COMPONENTS, 16: V7_NATIVE_COMPONENTS,
-    17: (*V7_NATIVE_COMPONENTS, "iori-runtime-guard"),
+    17: V17_NATIVE_COMPONENTS, 18: V17_NATIVE_COMPONENTS,
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -76,6 +79,7 @@ WORKLOAD_FENCE_CONTRACT = "contracts/workload-fence.sql"
 JOB_CONTRACTS = {"jobLedger": "contracts/job-ledger.sql", "jobOutcomes": "contracts/job-outcomes.sql"}
 PLACEMENT_BINDINGS_CONTRACT = "contracts/placement-bindings.sql"
 ROUTE_LEDGER_CONTRACT = "contracts/route-ledger.sql"
+VAULT_ROUTE_ATTEMPTS_CONTRACT = "contracts/vault-route-attempts.sql"
 MIGRATION = r"([0-9]{14})_[a-z0-9_]+\.sql"
 
 
@@ -126,7 +130,7 @@ def verify_checksums(root):
 def verify_image(root, name, component, revision, checksums):
     strict_image = name in (
         LAUNCH_INIT, LAUNCH_ADMISSION, WORKLOAD_PLAN_OWNER, WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER, API_COMPONENT,
-        PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER,
+        PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER, VAULT_ROUTE,
     )
     if strict_image:
         require(isinstance(component, dict) and set(component) == {"path", "digest", "buildInfo"} and
@@ -169,7 +173,7 @@ def verify_image(root, name, component, revision, checksums):
             runtime["Labels"]["org.opencontainers.image.revision"] == revision, f"invalid OCI runtime: {name}")
     if strict_image:
         runtime_fields = {"User", "Entrypoint", "Labels"}
-        if name in (API_COMPONENT, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER):
+        if name in (API_COMPONENT, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER, VAULT_ROUTE):
             runtime_fields.add("Cmd")
             require(runtime.get("Cmd") == ["--help"], f"invalid OCI default command: {name}")
         require(set(runtime) == runtime_fields and
@@ -221,6 +225,8 @@ def verify_contracts(contracts, checksums, version):
             expected["placementBindings"] = PLACEMENT_BINDINGS_CONTRACT
         if version >= 15:
             expected["routeLedger"] = ROUTE_LEDGER_CONTRACT
+        if version >= 18:
+            expected["vaultRouteAttempts"] = VAULT_ROUTE_ATTEMPTS_CONTRACT
         actual = {name for name in checksums if name.startswith("contracts/")}
         require(isinstance(contracts, dict) and set(contracts) == set(expected) and actual == set(expected.values()),
                 "unexpected release contract inventory")
@@ -235,6 +241,7 @@ def verify_contracts(contracts, checksums, version):
             and "workloadFence" not in contracts and WORKLOAD_FENCE_CONTRACT not in checksums
             and "placementBindings" not in contracts and PLACEMENT_BINDINGS_CONTRACT not in checksums
             and "routeLedger" not in contracts and ROUTE_LEDGER_CONTRACT not in checksums
+            and "vaultRouteAttempts" not in contracts and VAULT_ROUTE_ATTEMPTS_CONTRACT not in checksums
             and not (contracts.keys() & JOB_CONTRACTS.keys() or checksums.keys() & JOB_CONTRACTS.values()),
             "unexpected release contract inventory")
     for key, path in API_CONTRACTS.items():
