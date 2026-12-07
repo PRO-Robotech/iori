@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -64,9 +65,7 @@ func TestW3StoreVaultIntent(t *testing.T) {
 		WHERE application_id = 'legacy-app';
 		UPDATE iori.environments SET created_at = created_at - interval '1 hour'
 		WHERE environment_id = 'legacy-environment'`)
-	if err := Migrate(ctx, admin); err != nil {
-		t.Fatal(err)
-	}
+	migrateFixtureBefore(t, admin, vaultPublishedInventoryVersion)
 	reservationFixtureExec(t, cluster, `CREATE ROLE iori_vault_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION;
 		GRANT iori_runtime TO iori_vault_runtime`)
 	t.Cleanup(func() {
@@ -217,6 +216,20 @@ func TestW3StoreVaultIntent(t *testing.T) {
 	wal.reject.Store(false)
 
 	created := commit(pending)
+	// This version was committed by the schema without an inventory epoch.
+	if err := Migrate(ctx, admin); err != nil {
+		t.Fatalf("upgrade an existing Vault inventory: %v", err)
+	}
+	initialInventory := assertVaultPublishedProjectionPage(t, repo, target, nil, 1, 0,
+		VaultPublishedProjectionVersion{Kind: created.Kind, ItemID: created.ItemID, Version: 1, Head: true})
+	if initialInventory.Next != nil {
+		t.Fatal("single existing version has a continuation")
+	}
+	_, err = runtime.Exec(ctx, `UPDATE iori.environments SET vault_inventory_epoch = 0`)
+	assertReservationSQLState(t, err, "42501")
+	commit(pending)
+	assertVaultPublishedProjectionPage(t, repo, target, nil, 1, 0,
+		VaultPublishedProjectionVersion{Kind: created.Kind, ItemID: created.ItemID, Version: 1, Head: true})
 	assertVaultPendingProjectionSnapshot(t, repo, target, actor)
 	grant, err := repo.ReadVaultGrantIntent(ctx, target, pending.Kind, pending.ItemID, pending.ID)
 	if err != nil || grant != (VaultGrantIntent{State: VaultIntentCommitted}) {
@@ -295,6 +308,8 @@ func TestW3StoreVaultIntent(t *testing.T) {
 			t.Fatalf("grant read kept a PENDING snapshot across the committed close: %v", err)
 		}
 		assertVaultPendingProjectionSnapshot(t, repo, target, actor)
+		assertVaultPublishedProjectionPage(t, repo, target, nil, 1, 0,
+			VaultPublishedProjectionVersion{Kind: created.Kind, ItemID: created.ItemID, Version: 1, Head: true})
 		repeatedClose := closeRequest
 		repeatedClose.OperationID, repeatedClose.RequestID = "another-close", "another-close-request"
 		replayClose, err := repo.CloseVaultIntent(ctx, repeatedClose)
@@ -356,6 +371,16 @@ func TestW3StoreVaultIntent(t *testing.T) {
 	}
 	if old, err := repo.ReadVaultItem(ctx, target, "secret", create.ItemID, 1); err != nil || old.Path != created.Item.Path {
 		t.Fatalf("previous published version no longer resolves: %v", err)
+	}
+	firstSecret := assertVaultPublishedProjectionPage(t, repo, target, nil, 1, 1,
+		VaultPublishedProjectionVersion{Kind: created.Kind, ItemID: created.ItemID, Version: 1})
+	if firstSecret.Next == nil {
+		t.Fatal("live historical Secret page lost its continuation")
+	}
+	lastSecret := assertVaultPublishedProjectionPage(t, repo, target, firstSecret.Next, 1, 1,
+		VaultPublishedProjectionVersion{Kind: next.Kind, ItemID: next.ItemID, Version: 3, Head: true})
+	if lastSecret.Next != nil {
+		t.Fatal("inventory included the closed gap or repeated the head")
 	}
 	receipt, err := repo.ReadVaultReceipt(ctx, target, created.ID)
 	if err != nil || receipt == nil || receipt.Item == nil || receipt.Item.Version != 1 || receipt.AuditID == "" {
@@ -466,6 +491,16 @@ func TestW3StoreVaultIntent(t *testing.T) {
 		old.Path != configV1.Path || old.SourceVersion != configV1.SourceVersion {
 		t.Fatalf("grant read could not select a live historical Config version: %v", err)
 	}
+	firstConfig := assertVaultPublishedProjectionPage(t, repo, target, nil, 1, 6,
+		VaultPublishedProjectionVersion{Kind: "config", ItemID: configID, Version: 1})
+	if firstConfig.Next == nil {
+		t.Fatal("projection inventory lost its continuation at an exact page limit")
+	}
+	assertVaultPublishedProjectionPage(t, repo, target, firstConfig.Next, 1, 6,
+		VaultPublishedProjectionVersion{Kind: "config", ItemID: configID, Version: 2, Head: true})
+	if page, err := repo.ReadVaultPublishedProjectionPage(ctx, otherTenant, nil, 1); page.Versions != nil || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a different account returned an inventory: %+v, %v", page, err)
+	}
 	wal.reject.Store(true)
 	if item, err := repo.ReadVaultGrantItem(ctx, target, "config", configID, 0); item != nil || !errors.Is(err, ErrWALUnavailable) {
 		t.Fatalf("unconfirmed grant read returned a published Config: %v", err)
@@ -477,6 +512,9 @@ func TestW3StoreVaultIntent(t *testing.T) {
 	resumeVersionRead := pauseVaultGrantRead(t, repo, func(ctx context.Context, reader *Store) (*VaultItem, error) {
 		return reader.ReadVaultGrantItem(ctx, target, "config", configID, 1)
 	})
+	resumeInventory := pauseVaultGrantRead(t, repo, func(ctx context.Context, reader *Store) (VaultPublishedProjectionPage, error) {
+		return reader.ReadVaultPublishedProjectionPage(ctx, target, firstConfig.Next, 1)
+	})
 	deletedConfig := commit(reserve(configRequest("delete", 2))).Item
 	if deletedConfig == nil || deletedConfig.DeletedAt == nil {
 		t.Fatal("fixture did not commit the Config tombstone")
@@ -484,7 +522,41 @@ func TestW3StoreVaultIntent(t *testing.T) {
 	if old, err := resumeVersionRead(); old != nil || !errors.Is(err, ErrNotFound) {
 		t.Fatalf("grant read accepted a historical Config version after its tombstone: %v", err)
 	}
+	if page, err := resumeInventory(); page.Versions != nil || !errors.Is(err, ErrVaultPublishedProjectionEpoch) {
+		t.Fatalf("inventory continued through a concurrent retirement: %+v, %v", page, err)
+	}
+	assertVaultPublishedProjectionPage(t, repo, target, nil, 2, 7,
+		VaultPublishedProjectionVersion{Kind: "secret", ItemID: another.ItemID, Version: 1},
+		VaultPublishedProjectionVersion{Kind: "secret", ItemID: another.ItemID, Version: 2, Head: true})
+	finalDelete := request("delete", "vault-op-final-delete", 2)
+	finalDelete.ItemID = another.ItemID
+	commit(reserve(finalDelete))
+	empty := assertVaultPublishedProjectionPage(t, repo, target, nil, 1, 8)
+	if empty.Next != nil {
+		t.Fatal("empty inventory has a continuation")
+	}
+	wal.reject.Store(true)
+	for _, after := range []*VaultPublishedProjectionCursor{nil, firstConfig.Next} {
+		if page, err := repo.ReadVaultPublishedProjectionPage(ctx, target, after, 1); page.Versions != nil || !errors.Is(err, ErrWALUnavailable) {
+			t.Fatalf("unconfirmed projection inventory was usable: %+v, %v", page, err)
+		}
+	}
+	if page, err := repo.ReadVaultPublishedProjectionPage(ctx, otherTenant, nil, 1); page.Versions != nil || !errors.Is(err, ErrWALUnavailable) {
+		t.Fatalf("unconfirmed inventory established foreign scope absence: %+v, %v", page, err)
+	}
+	wal.reject.Store(false)
 	assertReservationSQLState(t, Rollback(ctx, admin), "0A000")
+}
+
+func assertVaultPublishedProjectionPage(t *testing.T, repo *Store, address Address, after *VaultPublishedProjectionCursor,
+	limit int, epoch int64, expected ...VaultPublishedProjectionVersion,
+) VaultPublishedProjectionPage {
+	t.Helper()
+	result, err := repo.ReadVaultPublishedProjectionPage(t.Context(), address, after, limit)
+	if err != nil || result.Epoch != epoch || result.Versions == nil || !slices.Equal(result.Versions, expected) {
+		t.Fatalf("published inventory = %+v, %v, want epoch %d and versions %+v", result, err, epoch, expected)
+	}
+	return result
 }
 
 func assertVaultPendingProjectionSnapshot(t *testing.T, repo *Store, address Address, actor Creator, pending ...*VaultIntent) {

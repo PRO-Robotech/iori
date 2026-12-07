@@ -62,7 +62,13 @@ var workloadRetirementsSQL string
 //go:embed migrations/20261205120000_workload_retirement_settlements.sql
 var workloadRetirementSettlementsSQL string
 
-const migrationLock int64 = 0x694f52494d494752
+//go:embed migrations/20261207130000_vault_published_inventory.sql
+var vaultPublishedInventorySQL string
+
+const (
+	migrationLock                  int64 = 0x694f52494d494752
+	vaultPublishedInventoryVersion       = 20261207130000
+)
 
 type migration struct {
 	version int64
@@ -86,6 +92,7 @@ var migrations = []migration{
 	{20261205020000, operationIDsSQL},
 	{20261205030000, workloadRetirementsSQL},
 	{20261205120000, workloadRetirementSettlementsSQL},
+	{vaultPublishedInventoryVersion, vaultPublishedInventorySQL},
 }
 
 // Migrate applies pending embedded schema migrations using an administrative connection.

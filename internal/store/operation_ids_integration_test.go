@@ -44,7 +44,7 @@ func TestO08StoreOperationIDs(t *testing.T) {
 	})
 	admin := reservationFixturePool(t, socket, adminRole, database)
 	seedDL01ReservationFixture(t, admin)
-	migrateBeforeOperationIDs(t, admin)
+	migrateFixtureBefore(t, admin, operationIDsMigrationVersion)
 	reservationFixtureExec(t, cluster, `CREATE ROLE iori_o08_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION;
 		GRANT iori_runtime TO iori_o08_runtime`)
 	t.Cleanup(func() {
@@ -346,7 +346,7 @@ func holdVaultOperation(t *testing.T, ctx context.Context, repo *Store, request 
 	return 0, nil, nil
 }
 
-func migrateBeforeOperationIDs(t *testing.T, admin *pgxpool.Pool) {
+func migrateFixtureBefore(t *testing.T, admin *pgxpool.Pool, excludedVersion int64) {
 	t.Helper()
 	ctx := t.Context()
 	tx, err := admin.Begin(ctx)
@@ -355,7 +355,7 @@ func migrateBeforeOperationIDs(t *testing.T, admin *pgxpool.Pool) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	for _, m := range migrations[1:] {
-		if m.version >= operationIDsMigrationVersion {
+		if m.version >= excludedVersion {
 			break
 		}
 		if err := m.run(ctx, tx, false); err != nil {
