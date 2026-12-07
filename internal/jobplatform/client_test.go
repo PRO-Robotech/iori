@@ -422,6 +422,16 @@ func authorityClientWithMode(t *testing.T, peer string, protected bool, handle f
 
 func authorityHandlerClient(t *testing.T, peer, caller, path string, protected bool, handler http.Handler) *Client {
 	t.Helper()
+	client, err := New(authorityHandlerConfig(t, peer, caller, path, handler), protected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	return client
+}
+
+func authorityHandlerConfig(t *testing.T, peer, caller, path string, handler http.Handler) ownerhttp.Config {
+	t.Helper()
 	now := time.Now()
 	tmpl := x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
 		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
@@ -452,13 +462,8 @@ func authorityHandlerClient(t *testing.T, peer, caller, path string, protected b
 	server.TLS = &tls.Config{Certificates: []tls.Certificate{serverCert}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots}
 	server.StartTLS()
 	t.Cleanup(server.Close)
-	client, err := New(ownerhttp.Config{Origin: server.URL, Path: path, PeerURI: peer,
-		ClientCertificate: clientCert, RootCAs: roots, Timeout: 3 * time.Second, RequestLimit: 1 << 20, ResponseLimit: 1 << 20}, protected)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(client.Close)
-	return client
+	return ownerhttp.Config{Origin: server.URL, Path: path, PeerURI: peer,
+		ClientCertificate: clientCert, RootCAs: roots, Timeout: 3 * time.Second, RequestLimit: 1 << 20, ResponseLimit: 1 << 20}
 }
 
 func issue(t *testing.T, template, parent *x509.Certificate, signer ed25519.PrivateKey) (tls.Certificate, *x509.Certificate, ed25519.PrivateKey) {

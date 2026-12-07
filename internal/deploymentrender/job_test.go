@@ -120,6 +120,27 @@ func TestRenderProtectedJob(t *testing.T) {
 	if err := launch.VerifyPod(raw); err != nil {
 		t.Fatalf("federated Job pod did not match the approved launch: %v", err)
 	}
+	verifier, err := NewSealedJobPodVerifier(JobPodRuntime{CarrierImage: cfg.CarrierImage, RuntimeClassName: cfg.RuntimeClassName,
+		PodCreator: cfg.PodCreator, PodCreatorUID: cfg.PodCreatorUID, Labels: cfg.Labels, RunAsUser: cfg.RunAsUser, RunAsGroup: cfg.RunAsGroup})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := jobledger.ActiveRunQuery{Gate: query.Gate, Key: query.Key, DefinitionDigest: query.DefinitionDigest,
+		ChangeDigest: launch.ChangeDigest, Slot: launch.Plan.Slot}
+	restored, err := verifier.Open(run, input.Workload, canonical, declared.Digest, launch.ManifestDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restored.VerifyPod(raw); err != nil {
+		t.Fatalf("Job verifier did not recover the exact protected shape from its seal: %v", err)
+	}
+	changed := bytes.ReplaceAll(canonical, []byte("literal"), []byte("substituted"))
+	if _, err := verifier.Open(run, input.Workload, changed, declared.Digest, launch.ManifestDigest); !errors.Is(err, jobledger.ErrDenied) {
+		t.Fatalf("substituted sealed argv was accepted: %v", err)
+	}
+	if _, err := verifier.Open(run, input.Workload, canonical, declared.Digest, declared.Digest); !errors.Is(err, jobledger.ErrDenied) {
+		t.Fatalf("a declared OCI index was accepted as the approved manifest: %v", err)
+	}
 	podSpec["restartPolicy"] = "OnFailure"
 	raw, err = json.Marshal(pod)
 	if err != nil {

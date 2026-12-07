@@ -70,17 +70,13 @@ type ApprovedJobLaunch struct {
 func NewJobRenderer(cfg JobRendererConfig) (*JobRenderer, error) {
 	if !validJobScope(cfg.Scope) || !identifier.MatchString(cfg.ControllerID) || !dnsLabel.MatchString(cfg.ComponentID) ||
 		!identifier.MatchString(cfg.ClusterID) || !identifier.MatchString(cfg.NamespaceUID) || !identifier.MatchString(cfg.ServiceAccountUID) ||
-		!jobPodCreator.MatchString(cfg.PodCreator) || cfg.PodCreator == "system:anonymous" ||
-		(cfg.PodCreatorUID != "" && !jwsv1.ValidID(cfg.PodCreatorUID)) ||
-		!validImageReference(cfg.CarrierImage) || !workloaddelivery.ValidConfigMapName(cfg.RuntimeClassName) ||
-		cfg.RunAsUser < 1 || cfg.RunAsUser > 1<<31-1 || cfg.RunAsGroup < 1 || cfg.RunAsGroup > 1<<31-1 ||
-		cfg.ImageSource == nil || !validLabels(cfg.Labels) {
+		cfg.ImageSource == nil {
 		return nil, jobDenied("invalid installed Job scope or launcher runtime")
 	}
-	for _, label := range []string{"controller-uid", "batch.kubernetes.io/controller-uid", "job-name", "batch.kubernetes.io/job-name"} {
-		if _, exists := cfg.Labels[label]; exists {
-			return nil, jobDenied("Job labels are assigned by Kubernetes")
-		}
+	if err := validateJobPodRuntime(JobPodRuntime{CarrierImage: cfg.CarrierImage, RuntimeClassName: cfg.RuntimeClassName,
+		PodCreator: cfg.PodCreator, PodCreatorUID: cfg.PodCreatorUID, Labels: cfg.Labels,
+		RunAsUser: cfg.RunAsUser, RunAsGroup: cfg.RunAsGroup}); err != nil {
+		return nil, err
 	}
 	cfg.Labels = maps.Clone(cfg.Labels)
 	return &JobRenderer{config: cfg}, nil

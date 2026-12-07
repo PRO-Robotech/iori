@@ -133,7 +133,10 @@ func (r *PodProvenanceReader) get(ctx context.Context, query PodProvenanceQuery,
 	if !r.accepts(query) {
 		return PodProvenance{}, ErrInvalidPodProvenanceQuery
 	}
+	return r.readProvenance(ctx, query, verify, "")
+}
 
+func (r *PodProvenanceReader) readProvenance(ctx context.Context, query PodProvenanceQuery, verify func(json.RawMessage) error, jobName string) (PodProvenance, error) {
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
 	credential, err := readCredential(ctx, r.credentials)
@@ -149,7 +152,7 @@ func (r *PodProvenanceReader) get(ctx context.Context, query PodProvenanceQuery,
 
 	var observation PodProvenance
 	if r.deployment == nil {
-		observation, err = r.readPod(ctx, credential, query, verify)
+		observation, err = r.readPod(ctx, credential, query, verify, jobName)
 	} else {
 		observation, err = r.readDeploymentPod(ctx, credential, query, verify)
 	}
@@ -169,7 +172,7 @@ func (r *PodProvenanceReader) get(ctx context.Context, query PodProvenanceQuery,
 	return observation, err
 }
 
-func (r *PodProvenanceReader) readPod(ctx context.Context, credential string, query PodProvenanceQuery, verify func(json.RawMessage) error) (PodProvenance, error) {
+func (r *PodProvenanceReader) readPod(ctx context.Context, credential string, query PodProvenanceQuery, verify func(json.RawMessage) error, jobName string) (PodProvenance, error) {
 	raw, err := r.readJSON(ctx, credential, r.coreNamespacePath()+"/pods/"+query.Name)
 	if err != nil {
 		return PodProvenance{}, err
@@ -178,12 +181,23 @@ func (r *PodProvenanceReader) readPod(ctx context.Context, credential string, qu
 	if !utf8.Valid(raw) || pod.decode(raw, true) != nil {
 		return PodProvenance{}, ErrInvalidResponse
 	}
-	ownerIndex := slices.Index(pod.OwnerReferences, query.Owner)
 	if pod.Name != query.Name || pod.Namespace != r.namespace || pod.UID != query.UID ||
 		(query.ResourceVersion != "" && pod.ResourceVersion != query.ResourceVersion) ||
 		pod.DeletionTimestamp != nil || pod.ServiceAccountName != query.ServiceAccountName ||
-		ownerIndex == -1 || !matchesLabels(pod.labels, r.matchLabels) {
+		!matchesLabels(pod.labels, r.matchLabels) {
 		return PodProvenance{}, ErrPodProvenanceMismatch
+	}
+	owner := query.Owner
+	if jobName == "" {
+		if !slices.Contains(pod.OwnerReferences, owner) {
+			return PodProvenance{}, ErrPodProvenanceMismatch
+		}
+	} else {
+		var ok bool
+		owner, ok = liveJobPodController(pod.Pod, jobName)
+		if !ok {
+			return PodProvenance{}, ErrPodProvenanceMismatch
+		}
 	}
 	var digest string
 	if query.FinalCreateDigest != "" {
@@ -201,7 +215,7 @@ func (r *PodProvenanceReader) readPod(ctx context.Context, credential string, qu
 
 	return PodProvenance{
 		Pod: pod.Pod, NamespaceUID: r.namespaceUID, ServiceAccountUID: query.ServiceAccountUID,
-		Controller: pod.OwnerReferences[ownerIndex], TemplateDigest: digest,
+		Controller: owner, TemplateDigest: digest,
 	}, nil
 }
 
@@ -209,10 +223,13 @@ func (q PodProvenanceQuery) valid() bool {
 	owner := q.Owner
 	knownController := (owner.Kind == "ReplicaSet" && owner.APIVersion == "apps/v1") ||
 		(owner.Kind == "Job" && owner.APIVersion == "batch/v1")
+	return q.validIdentity() && knownController && owner.Controller && dnsSubdomain(owner.Name) && visibleASCII(string(owner.UID), 512)
+}
+
+func (q PodProvenanceQuery) validIdentity() bool {
 	return dnsSubdomain(q.Name) && visibleASCII(string(q.UID), 512) &&
 		(q.ResourceVersion == "" || validVersion(q.ResourceVersion)) &&
 		dnsSubdomain(q.ServiceAccountName) && visibleASCII(string(q.ServiceAccountUID), 512) &&
-		knownController && owner.Controller && dnsSubdomain(owner.Name) && visibleASCII(string(owner.UID), 512) &&
 		(q.FinalCreateDigest == "" || podShapeDigest.MatchString(q.FinalCreateDigest))
 }
 

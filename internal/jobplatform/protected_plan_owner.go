@@ -37,6 +37,7 @@ var ownerNonce = regexp.MustCompile("^[A-Z2-7]{26}$")
 
 type JobDefinitionReader interface {
 	ReadJobDefinition(context.Context, jobledger.Gate, jobledger.Key, string) (controllertarget.JobPlanQuery, error)
+	ReadCurrentJobDefinition(context.Context, string) (controllertarget.JobPlanQuery, error)
 }
 
 type ProtectedJobPlanStore interface {
@@ -48,6 +49,7 @@ type ProtectedPlanOwnerConfig struct {
 	Scope                     jobledger.Scope
 	ControllerID, ComponentID string
 	ReaderURI, PublisherURI   string
+	DeliveryReaderURIs        []string
 	KubernetesVersion         string
 	Timeout                   time.Duration
 	Definitions               JobDefinitionReader
@@ -57,6 +59,8 @@ type ProtectedPlanOwnerConfig struct {
 }
 
 type protectedPlanOwner struct{ config ProtectedPlanOwnerConfig }
+
+type planOperation func(context.Context, json.RawMessage) (json.RawMessage, error)
 
 type planPublication struct {
 	Plan    planInput       `json:"plan"`
@@ -70,7 +74,7 @@ func (c *Client) PublishProtectedPlan(ctx context.Context, query controllertarge
 	if !ok || c == nil || !c.protectedLaunch {
 		return jobledger.ErrInvalid
 	}
-	if _, ok := canonicalObject(profile, maxProtectedPlanRequest); !ok {
+	if _, ok := canonicalObject(profile, workloadplans.MaxJobDeliveryProfileBytes); !ok {
 		return jobledger.ErrInvalid
 	}
 	_, err := c.read(ctx, publishProtectedPlan, planPublication{Plan: plan, Profile: profile}, true)
@@ -87,10 +91,37 @@ func NewProtectedPlanOwner(cfg ProtectedPlanOwnerConfig) (reader, publisher http
 		return nil, nil, jobledger.ErrInvalid
 	}
 	o := &protectedPlanOwner{config: cfg}
-	return o.handler(ProtectedPlanPath, cfg.ReaderURI, false), o.handler(ProtectedPlanPublishPath, cfg.PublisherURI, true), nil
+	reader = o.handler(ProtectedPlanPath, []string{cfg.ReaderURI}, maxProtectedPlanRequest, map[string]planOperation{
+		readProtectedPlan: o.read, verifyProtected: o.verify,
+	})
+	publisher = o.handler(ProtectedPlanPublishPath, []string{cfg.PublisherURI}, maxProtectedPlanRequest,
+		map[string]planOperation{publishProtectedPlan: o.publish})
+	if len(cfg.DeliveryReaderURIs) == 0 {
+		return reader, publisher, nil
+	}
+	peers := slices.Clone(cfg.DeliveryReaderURIs)
+	for i, peer := range peers {
+		if !ownerhttp.ValidPeerURI(peer) || peer == cfg.ReaderURI || peer == cfg.PublisherURI || slices.Contains(peers[:i], peer) {
+			return nil, nil, jobledger.ErrInvalid
+		}
+	}
+	if !makeDeliverySelection(cfg.Scope, cfg.ControllerID, cfg.ComponentID).valid() {
+		return nil, nil, jobledger.ErrInvalid
+	}
+	plans := reader
+	delivery := o.handler(ProtectedJobDeliveryPath, peers, maxProtectedJobDeliveryRequest,
+		map[string]planOperation{readProtectedJobDelivery: o.readDelivery})
+	reader = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.EscapedPath() == ProtectedJobDeliveryPath {
+			delivery.ServeHTTP(w, r)
+			return
+		}
+		plans.ServeHTTP(w, r)
+	})
+	return reader, publisher, nil
 }
 
-func (o *protectedPlanOwner) handler(path, peer string, publisher bool) http.Handler {
+func (o *protectedPlanOwner) handler(path string, peers []string, limit int64, operations map[string]planOperation) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.URL.EscapedPath() != path || r.URL.ForceQuery || r.URL.RawQuery != "" {
@@ -103,7 +134,7 @@ func (o *protectedPlanOwner) handler(path, peer string, publisher bool) http.Han
 			return
 		}
 		if r.TLS == nil || r.TLS.Version != tls.VersionTLS13 || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) ||
-			!ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], peer) {
+			!slices.ContainsFunc(peers, func(peer string) bool { return ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], peer) }) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
@@ -112,7 +143,7 @@ func (o *protectedPlanOwner) handler(path, peer string, publisher bool) http.Han
 			http.Error(w, "unsupported media type", http.StatusUnsupportedMediaType)
 			return
 		}
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxProtectedPlanRequest))
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 		if err != nil {
 			var limit *http.MaxBytesError
 			if errors.As(err, &limit) {
@@ -135,17 +166,12 @@ func (o *protectedPlanOwner) handler(path, peer string, publisher bool) http.Han
 			http.Error(w, "invalid request", http.StatusBadRequest)
 			return
 		}
-		var data json.RawMessage
-		if publisher && packet.Operation == publishProtectedPlan {
-			data, err = o.publish(ctx, packet.Input)
-		} else if !publisher && packet.Operation == readProtectedPlan {
-			data, err = o.read(ctx, packet.Input)
-		} else if !publisher && packet.Operation == verifyProtected {
-			data, err = o.verify(ctx, packet.Input)
-		} else {
+		operation := operations[packet.Operation]
+		if operation == nil {
 			http.Error(w, "invalid operation", http.StatusBadRequest)
 			return
 		}
+		data, err := operation(ctx, packet.Input)
 		reply := receipt{Version: wireVersion, Operation: packet.Operation, RequestDigest: sha256Digest(body),
 			ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Outcome: "approved", Data: data}
 		switch {
@@ -191,7 +217,7 @@ func (o *protectedPlanOwner) publish(ctx context.Context, raw json.RawMessage) (
 		Plan    json.RawMessage `json:"plan"`
 		Profile json.RawMessage `json:"profile"`
 	}
-	if !decodeObject(raw, &input, "plan", "profile") {
+	if !decodeObject(raw, &input, "plan", "profile") || len(input.Profile) > workloadplans.MaxJobDeliveryProfileBytes {
 		return nil, jobledger.ErrInvalid
 	}
 	var plan planInput
@@ -229,6 +255,7 @@ func (o *protectedPlanOwner) publish(ctx context.Context, raw json.RawMessage) (
 	record, err := o.config.Plans.PutApprovedJobPlan(ctx, workloadplans.ApprovedJobPlan{
 		Selection: selection, Plan: launch.Plan, DefinitionDigest: plan.DefinitionDigest,
 		SnapshotDigest: plan.Snapshot.SnapshotDigest, ChangeDigest: launch.ChangeDigest, ManifestDigest: launch.ManifestDigest,
+		DeliveryProfile: input.Profile,
 	})
 	if err != nil {
 		return nil, err
@@ -285,8 +312,7 @@ func (o *protectedPlanOwner) verify(ctx context.Context, raw json.RawMessage) (j
 }
 
 func (o *protectedPlanOwner) readCurrent(ctx context.Context, input planInput) (workloadplans.JobPlanSelection, controllertarget.JobPlanQuery, error) {
-	gate := jobledger.Gate{Scope: input.Gate.Scope.ledgerScope(), Pair: jobledger.Pair(input.Gate.Pair),
-		ControllerID: input.Gate.ControllerID, Open: input.Gate.Open}
+	gate := input.Gate.ledgerGate()
 	key := input.Key.ledgerKey()
 	if !validRunIdentity(gate, key, input.DefinitionDigest) || !o.installed(gate, key) {
 		return workloadplans.JobPlanSelection{}, controllertarget.JobPlanQuery{}, jobledger.ErrDenied
@@ -309,6 +335,10 @@ func (o *protectedPlanOwner) installed(gate jobledger.Gate, key jobledger.Key) b
 
 func (s scopeWire) ledgerScope() jobledger.Scope {
 	return jobledger.Scope{InstallationID: s.InstallationID, OwnerID: s.OwnerID, TargetID: s.TargetID, Address: store.Address(s.Address)}
+}
+
+func (g gateWire) ledgerGate() jobledger.Gate {
+	return jobledger.Gate{Scope: g.Scope.ledgerScope(), Pair: jobledger.Pair(g.Pair), ControllerID: g.ControllerID, Open: g.Open}
 }
 
 func (k keyWire) ledgerKey() jobledger.Key {

@@ -382,7 +382,7 @@ func provenanceAdmit(t *testing.T, pod map[string]any, carrier string, approval 
 	}
 	data, err := json.Marshal(map[string]any{"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "request": map[string]any{
 		"uid": "fixture", "kind": map[string]any{"version": "v1", "kind": "Pod"}, "resource": map[string]any{"version": "v1", "resource": "pods"},
-		"operation": "CREATE", "namespace": approval.Namespace, "object": pod}})
+		"operation": "CREATE", "namespace": approval.Namespace, "object": pod, "userInfo": provenanceAdmissionUser(approval)}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -418,4 +418,11 @@ func provenanceAdmit(t *testing.T, pod map[string]any, carrier string, approval 
 			t.Fatalf("unexpected mutation path: %s", patch.Path)
 		}
 	}
+}
+
+func provenanceAdmissionUser(approval launchadmission.DirectApproval) map[string]string {
+	if approval.Job != nil {
+		return map[string]string{"username": approval.Job.Creator, "uid": approval.Job.CreatorUID}
+	}
+	return map[string]string{"username": provenanceCreator}
 }

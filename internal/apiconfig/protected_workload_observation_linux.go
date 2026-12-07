@@ -44,15 +44,24 @@ type protectedWorkloadObservation struct {
 	ProjectionOwner  ReadOwner                     `json:"projectionOwner"`
 	Material         workloadPlanMaterialAuthority `json:"material"`
 	ManagedRoute     *nativeWorkloadRoute          `json:"managedRoute,omitempty"`
+	Job              *protectedJobObservation      `json:"job,omitempty"`
+}
+
+type protectedObservationProfile struct {
+	ID, Digest, VaultAudience string
 }
 
 type protectedWorkloadTransports struct {
 	controller, plan, profile, fence, projection ownerhttp.Config
 }
 
-func (cfg protectedWorkloadObservation) open(installation, federationAudience string, endpoint vaultkv.Endpoint, budget time.Duration,
+func (cfg protectedWorkloadObservation) open(installation, federationAudience string, profile protectedObservationProfile,
+	endpoint vaultkv.Endpoint, budget time.Duration,
 	reservedPeers []string, identities []vaultRouteIdentity,
-) (observer *workloadfederation.ApprovalObserver, release func(), err error) {
+) (observer workloadfederation.DeliveryObservation, release func(), err error) {
+	if cfg.Job != nil {
+		return cfg.openJob(installation, federationAudience, profile, endpoint, budget, reservedPeers, identities)
+	}
 	if err := cfg.validate(installation, federationAudience, endpoint, budget); err != nil {
 		return nil, nil, err
 	}
@@ -161,6 +170,10 @@ func (cfg protectedWorkloadObservation) validate(installation, federationAudienc
 			return errors.New("protected workload observation requires separate Kubernetes and controller credential files")
 		}
 	}
+	return cfg.validateMaterialPins(federationAudience, endpoint)
+}
+
+func (cfg protectedWorkloadObservation) validateMaterialPins(federationAudience string, endpoint vaultkv.Endpoint) error {
 	kube, kubeErr := ioriclient.NormalizeOrigin(cfg.Kubernetes.Origin)
 	materialKube, materialErr := ioriclient.NormalizeOrigin(cfg.Material.Kubernetes.Origin)
 	materialVault, vaultErr := ioriclient.NormalizeOrigin(cfg.Material.VaultOrigin)

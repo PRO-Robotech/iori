@@ -100,6 +100,33 @@ func (a *JobAuthority) ReadJobDefinition(ctx context.Context, gate jobledger.Gat
 	return query, err
 }
 
+// ReadCurrentJobDefinition selects the Job run in the active Iori declaration.
+// The caller independently confirms the journal's open gate before delivery.
+func (a *JobAuthority) ReadCurrentJobDefinition(ctx context.Context, component string) (JobPlanQuery, error) {
+	if a == nil || a.cfg.Targets == nil || ctx == nil || !componentPattern.MatchString(component) {
+		return JobPlanQuery{}, jobledger.ErrInvalid
+	}
+	target, err := a.readJobTarget(ctx)
+	if err != nil {
+		return JobPlanQuery{}, err
+	}
+	summary := target.GetTarget()
+	pair := jobledger.Pair{Generation: summary.GetGeneration(), Revision: summary.GetRevision(), TargetsDigest: target.GetProtectedTargetsDigest()}
+	gate := jobledger.Gate{Scope: a.cfg.Scope, ControllerID: a.cfg.ControllerID, Pair: pair, Open: true}
+	if pair.Generation < 1 || pair.Revision < 0 || !digestPattern.MatchString(pair.TargetsDigest) {
+		return JobPlanQuery{}, jobledger.ErrUnavailable
+	}
+	current, inventory, err := verifyJobTarget(target, gate, false)
+	if err != nil {
+		return JobPlanQuery{}, err
+	}
+	if current == nil {
+		return JobPlanQuery{}, jobledger.ErrDenied
+	}
+	query, _, err := selectJobDefinition(gate, component, current, inventory)
+	return query, err
+}
+
 func (a *JobAuthority) Plan(ctx context.Context, gate jobledger.Gate, key jobledger.Key, definition string) (jobledger.Plan, error) {
 	query, imageDigest, err := a.jobDefinition(ctx, gate, key, definition)
 	if err != nil {
@@ -147,6 +174,20 @@ func (a *JobAuthority) jobDefinition(ctx context.Context, gate jobledger.Gate, k
 	if err != nil {
 		return JobPlanQuery{}, "", err
 	}
+	query, digest, err := selectJobDefinition(gate, key.ComponentID, current, inventory)
+	if err != nil {
+		return JobPlanQuery{}, "", err
+	}
+	if query.Key != key {
+		return JobPlanQuery{}, "", jobledger.ErrDenied
+	}
+	if query.DefinitionDigest != definition {
+		return JobPlanQuery{}, "", jobledger.ErrConflict
+	}
+	return query, digest, nil
+}
+
+func selectJobDefinition(gate jobledger.Gate, componentID string, current *ioriv1.SpecSnapshot, inventory []store.FenceTarget) (JobPlanQuery, string, error) {
 	normalized, err := spec.NormalizeV1(current.GetSpec(), current.GetNormalizationVersion())
 	if err != nil || normalized.Digest != current.GetSpecDigest() || !proto.Equal(normalized.Spec, current.GetSpec()) {
 		return JobPlanQuery{}, "", jobledger.ErrUnavailable
@@ -161,20 +202,20 @@ func (a *JobAuthority) jobDefinition(ctx context.Context, gate jobledger.Gate, k
 		if fingerprints[i].GetComponentId() != id || fingerprints[i].GetFingerprint() != normalized.ComponentFingerprints[id] {
 			return JobPlanQuery{}, "", jobledger.ErrUnavailable
 		}
-		if id == key.ComponentID {
+		if id == componentID {
 			selected = component
 		}
 	}
-	if selected.GetKind() != "job" || selected.GetRunKey() != key.RunKey {
+	if selected.GetKind() != "job" || !subjectPattern.MatchString(selected.GetRunKey()) {
 		return JobPlanQuery{}, "", jobledger.ErrDenied
-	}
-	if normalized.ComponentFingerprints[key.ComponentID] != definition {
-		return JobPlanQuery{}, "", jobledger.ErrConflict
 	}
 	image, err := spec.ParseImage(selected.GetImage())
 	if err != nil {
 		return JobPlanQuery{}, "", jobledger.ErrUnavailable
 	}
+	key := jobledger.Key{InstallationID: gate.Scope.InstallationID, Address: gate.Scope.Address,
+		ComponentID: componentID, RunKey: selected.GetRunKey()}
+	definition := normalized.ComponentFingerprints[componentID]
 	return JobPlanQuery{Gate: gate, Key: key, DefinitionDigest: definition, ProtectedTargets: inventory, Current: current}, image.Digest, nil
 }
 
@@ -186,22 +227,35 @@ func (a *JobAuthority) freshJobTarget(ctx context.Context, gate jobledger.Gate, 
 	if pair.Generation < 1 || pair.Revision < 0 || !digestPattern.MatchString(pair.TargetsDigest) {
 		return nil, nil, jobledger.ErrInvalid
 	}
-	controller, account := a.cfg.Targets.BoundController()
-	if controller != gate.ControllerID || account != gate.Scope.Address.AccountID {
-		return nil, nil, jobledger.ErrDenied
+	target, err := a.readJobTarget(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
-	target, err := a.cfg.Targets.GetTarget(ctx, gate.Scope.Address.EnvironmentID)
+	return verifyJobTarget(target, gate, preparing)
+}
+
+func (a *JobAuthority) readJobTarget(ctx context.Context) (*ioriv1.ControllerTarget, error) {
+	controller, account := a.cfg.Targets.BoundController()
+	if controller != a.cfg.ControllerID || account != a.cfg.Scope.Address.AccountID {
+		return nil, jobledger.ErrDenied
+	}
+	target, err := a.cfg.Targets.GetTarget(ctx, a.cfg.Scope.Address.EnvironmentID)
 	if ctx.Err() != nil {
-		return nil, nil, jobledger.ErrUnavailable
+		return nil, jobledger.ErrUnavailable
 	}
 	if err != nil {
 		switch status.Code(err) {
 		case codes.PermissionDenied, codes.NotFound, codes.Unauthenticated:
-			return nil, nil, jobledger.ErrDenied
+			return nil, jobledger.ErrDenied
 		default:
-			return nil, nil, jobledger.ErrUnavailable
+			return nil, jobledger.ErrUnavailable
 		}
 	}
+	return target, nil
+}
+
+func verifyJobTarget(target *ioriv1.ControllerTarget, gate jobledger.Gate, preparing bool) (*ioriv1.SpecSnapshot, []store.FenceTarget, error) {
+	pair := gate.Pair
 	summary := target.GetTarget()
 	address := summary.GetAddress()
 	if address == nil || (store.Address{AccountID: address.GetAccountId(), ProjectID: address.GetProjectId(),

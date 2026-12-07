@@ -58,8 +58,8 @@ func (s *MetadataPodCreateSelector) Matches(raw []byte, uid UID) (bool, error) {
 	}
 	// ObjectRef.Name is optional on generated-name CREATE. The downstream
 	// check compares any supplied name with the independently observed Pod.
-	_, err := readPodCreateAudit(raw, s.namespace, PodCreateAuditQuery{
-		WebhookName: s.webhook, Creator: s.creator, PodProvenanceQuery: PodProvenanceQuery{Name: name, UID: uid},
+	_, err := readPodCreateAudit(raw, s.namespace, podCreateAuditSubject{
+		name: name, uid: uid, webhook: s.webhook, creator: s.creator,
 	})
 	return err == nil, err
 }

@@ -36,20 +36,34 @@ type DeliveryOwner struct {
 	routes map[string]ProtectedReadRoute
 }
 
-func NewDeliveryOwner(broker *Broker, observer *ApprovalObserver, routes []ProtectedReadRoute) (*DeliveryOwner, error) {
-	if broker == nil || observer == nil || len(routes) == 0 {
+// DeliveryObservation is implemented by the independently configured observer
+// used in the delivery owner and in the Vault guard.
+type DeliveryObservation interface {
+	ObserveDelivery(context.Context, ApprovalQuery) (*DeliveryApproval, error)
+	ConfirmWorkloadRead(context.Context, workloadgrant.Request, string) (bool, error)
+	Installation() ObservationInstallation
+}
+
+type ObservationInstallation struct {
+	InstallationID, ClusterID, FederationAudience string
+	Vault                                         vaultkv.Endpoint
+}
+
+func NewDeliveryOwner(broker *Broker, observer DeliveryObservation, routes []ProtectedReadRoute) (*DeliveryOwner, error) {
+	if broker == nil || !installedApprovalReaders(observer) || len(routes) == 0 {
 		return nil, ErrApprovalUnavailable
 	}
+	installed := observer.Installation()
 	token, ok := broker.token.(*TokenClient)
-	if !ok || token == nil || token.authority == nil || observer.cfg.ClusterID != broker.clusterID ||
-		observer.cfg.Key.InstallationID != broker.installationID || observer.cfg.FederationTokenAudience != token.Issuer() {
+	if !ok || token == nil || token.authority == nil || installed.ClusterID != broker.clusterID ||
+		installed.InstallationID != broker.installationID || installed.FederationAudience != token.Issuer() {
 		return nil, ErrApprovalUnavailable
 	}
 	owner := &DeliveryOwner{broker: broker, token: token, routes: make(map[string]ProtectedReadRoute, len(routes))}
 	for _, route := range routes {
 		endpoint := route.Signer.Endpoint()
 		if route.Client == nil || endpoint != route.Client.Endpoint() || endpoint.KVMount == "" || owner.routes[endpoint.KVMount].Signer != nil ||
-			endpoint.Origin != observer.cfg.Vault.Origin || endpoint.Namespace != observer.cfg.Vault.Namespace {
+			endpoint.Origin != installed.Vault.Origin || endpoint.Namespace != installed.Vault.Namespace {
 			return nil, ErrApprovalUnavailable
 		}
 		owner.routes[endpoint.KVMount] = route
@@ -190,13 +204,27 @@ func (o *DeliveryOwner) readVersion(ctx context.Context, route ProtectedReadRout
 // ConfirmWorkloadRead independently observes the live plan and the applied ACL
 // for the same Vault origin, namespace, and mount named in the verified proof.
 func (observer *ApprovalObserver) ConfirmWorkloadRead(ctx context.Context, req workloadgrant.Request, proofDigest string) (bool, error) {
-	if observer == nil || !workloaddelivery.ValidMaterialDigest(proofDigest) || !jwsv1.ValidJTI(req.AttemptID) {
+	if observer == nil {
 		return false, ErrApprovalUnavailable
 	}
-	if observer.cfg.Vault != req.Endpoint {
+	return confirmWorkloadRead(ctx, req, proofDigest, observer.cfg.Vault, observer.ObserveDelivery)
+}
+
+func (observer *ApprovalObserver) Installation() ObservationInstallation {
+	return ObservationInstallation{InstallationID: observer.cfg.Key.InstallationID, ClusterID: observer.cfg.ClusterID,
+		FederationAudience: observer.cfg.FederationTokenAudience, Vault: observer.cfg.Vault}
+}
+
+func confirmWorkloadRead(ctx context.Context, req workloadgrant.Request, proofDigest string, endpoint vaultkv.Endpoint,
+	observe ObserveDelivery,
+) (bool, error) {
+	if !workloaddelivery.ValidMaterialDigest(proofDigest) || !jwsv1.ValidJTI(req.AttemptID) {
+		return false, ErrApprovalUnavailable
+	}
+	if endpoint != req.Endpoint {
 		return false, nil
 	}
-	current, err := observer.ObserveDelivery(ctx, req.Approval.Query)
+	current, err := observe(ctx, req.Approval.Query)
 	if err != nil || ctx.Err() != nil {
 		return false, ErrApprovalUnavailable
 	}

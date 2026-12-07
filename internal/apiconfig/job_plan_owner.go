@@ -6,6 +6,7 @@ package apiconfig
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net/http"
 	"slices"
@@ -23,16 +24,17 @@ import (
 )
 
 type protectedJobPlanOwnerConfiguration struct {
-	OwnerID           string                        `json:"ownerId"`
-	TargetID          string                        `json:"targetId"`
-	KubernetesVersion string                        `json:"kubernetesVersion"`
-	ReaderURI         string                        `json:"readerUri"`
-	PublisherURI      string                        `json:"publisherUri"`
-	Slot              protectedJobPlanSlot          `json:"slot"`
-	Render            protectedJobPlanRendering     `json:"render"`
-	Controller        effectController              `json:"controller"`
-	Registry          registryOwnerUpstream         `json:"registry"`
-	Material          workloadPlanMaterialAuthority `json:"material"`
+	OwnerID            string                        `json:"ownerId"`
+	TargetID           string                        `json:"targetId"`
+	KubernetesVersion  string                        `json:"kubernetesVersion"`
+	ReaderURI          string                        `json:"readerUri"`
+	PublisherURI       string                        `json:"publisherUri"`
+	DeliveryReaderURIs []string                      `json:"deliveryReaderUris,omitempty"`
+	Slot               protectedJobPlanSlot          `json:"slot"`
+	Render             protectedJobPlanRendering     `json:"render"`
+	Controller         effectController              `json:"controller"`
+	Registry           registryOwnerUpstream         `json:"registry"`
+	Material           workloadPlanMaterialAuthority `json:"material"`
 }
 
 type protectedJobPlanSlot struct {
@@ -62,7 +64,9 @@ func (cfg workloadPlanOwnerConfiguration) openProtectedJob(ctx context.Context, 
 	}
 	scope := jobledger.Scope{InstallationID: cfg.InstallationID, OwnerID: job.OwnerID, TargetID: job.TargetID,
 		Address: store.Address{AccountID: slot.AccountID, ProjectID: slot.ProjectID, ApplicationID: slot.ApplicationID, EnvironmentID: slot.EnvironmentID}}
-	peers := []string{job.ReaderURI, job.PublisherURI, cfg.WAL.Owner.PeerURI, job.Controller.Connection.PeerURI}
+	remotePeers := []string{job.ReaderURI, job.PublisherURI, cfg.WAL.Owner.PeerURI, job.Controller.Connection.PeerURI}
+	remotePeers = append(remotePeers, job.DeliveryReaderURIs...)
+	peers := slices.Clone(remotePeers)
 	for _, listener := range []*http.Server{reader, publisher} {
 		leaf := listener.TLSConfig.Certificates[0].Leaf
 		if leaf == nil || len(leaf.URIs) != 1 {
@@ -145,6 +149,14 @@ func (cfg workloadPlanOwnerConfiguration) openProtectedJob(ctx context.Context, 
 	if err != nil {
 		return nil, err
 	}
+	if err := separateVaultRouteIdentities(remotePeers, []vaultRouteIdentity{
+		{&reader.TLSConfig.Certificates[0], x509.ExtKeyUsageServerAuth},
+		{&publisher.TLSConfig.Certificates[0], x509.ExtKeyUsageServerAuth},
+		{&transport.ClientCertificate, x509.ExtKeyUsageClientAuth},
+		{&walTLS.ClientCertificate, x509.ExtKeyUsageClientAuth},
+	}); err != nil {
+		return nil, err
+	}
 	wal, err := walauthority.New(walauthority.Config{InstallationID: cfg.InstallationID, Origin: walTLS.Origin,
 		PeerURI: walTLS.PeerURI, ClientCertificate: walTLS.ClientCertificate, RootCAs: walTLS.RootCAs, Timeout: walTLS.Timeout})
 	if err != nil {
@@ -160,7 +172,7 @@ func (cfg workloadPlanOwnerConfiguration) openProtectedJob(ctx context.Context, 
 	reader.Handler, publisher.Handler, err = jobplatform.NewProtectedPlanOwner(jobplatform.ProtectedPlanOwnerConfig{
 		Scope: scope, ControllerID: job.Controller.ID, ComponentID: slot.ComponentID, ReaderURI: job.ReaderURI,
 		PublisherURI: job.PublisherURI, KubernetesVersion: job.KubernetesVersion, Timeout: budget, Definitions: definitions,
-		Material: material, Renderer: renderer, Plans: plans,
+		Material: material, Renderer: renderer, Plans: plans, DeliveryReaderURIs: job.DeliveryReaderURIs,
 	})
 	if err != nil {
 		return nil, err

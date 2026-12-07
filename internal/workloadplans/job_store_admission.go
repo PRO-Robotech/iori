@@ -13,7 +13,7 @@ import (
 )
 
 // Hash of pg_proc.prosrc for the installed always-enabled approval guard.
-const jobPlanGuardSHA256 = "8d4ffe3e701e88bb4ff34ca144554624906355b6eb77ca2753b92b995afa4bc9"
+const jobPlanGuardSHA256 = "4a718247d2fc9ac99c1428bc941cf26d006fe730a98a9fdf26c1e7e60b36a9d4"
 
 func checkJobPlanAdmission(ctx context.Context, conn *pgx.Conn) error {
 	const query = `SELECT current_user = session_user AND login.rolcanlogin AND NOT runtime.rolcanlogin

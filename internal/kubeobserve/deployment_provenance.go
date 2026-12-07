@@ -56,7 +56,7 @@ func (r *PodProvenanceReader) readDeploymentPod(ctx context.Context, credential 
 	if err != nil {
 		return PodProvenance{}, err
 	}
-	observation, err := r.readPod(ctx, credential, query, verify)
+	observation, err := r.readPod(ctx, credential, query, verify, "")
 	if err != nil {
 		return PodProvenance{}, err
 	}
@@ -64,7 +64,7 @@ func (r *PodProvenanceReader) readDeploymentPod(ctx context.Context, credential 
 	// Reverse the read order so every verified lifetime and version is stable
 	// across the same interval between the two Pod reads.
 	query.ResourceVersion = observation.Pod.ResourceVersion
-	if _, err := r.readPod(ctx, credential, query, nil); err != nil {
+	if _, err := r.readPod(ctx, credential, query, nil, ""); err != nil {
 		return PodProvenance{}, err
 	}
 	seenReplicaSetVersion, err := r.readReplicaSet(ctx, credential, query.Owner, deployment)

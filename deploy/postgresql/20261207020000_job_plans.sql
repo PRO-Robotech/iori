@@ -54,6 +54,14 @@ CREATE TABLE IF NOT EXISTS iori_job_plan.approved_plans (
     ELSE false END)
 );
 
+-- Earlier template-only approvals retain their original row and can still be
+-- read by the start/admission paths. New publications include the private profile.
+ALTER TABLE iori_job_plan.approved_plans ADD COLUMN IF NOT EXISTS delivery_profile bytea
+    CHECK (CASE WHEN delivery_profile IS NULL THEN true
+                WHEN octet_length(delivery_profile) BETWEEN 2 AND 256 * 1024 THEN
+                    convert_from(delivery_profile, 'UTF8') IS JSON OBJECT WITH UNIQUE KEYS
+                ELSE false END);
+
 CREATE OR REPLACE FUNCTION iori_job_plan.guard_approval()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -62,6 +70,9 @@ AS $guard$
 BEGIN
     IF TG_OP <> 'INSERT' THEN
         RAISE EXCEPTION 'protected Job plans are immutable' USING ERRCODE = 'check_violation';
+    END IF;
+    IF NEW.delivery_profile IS NULL THEN
+        RAISE EXCEPTION 'protected Job plans require a delivery profile' USING ERRCODE = 'not_null_violation';
     END IF;
     IF pg_catalog.pg_is_in_recovery() OR pg_catalog.current_setting('fsync') <> 'on'
        OR pg_catalog.current_setting('full_page_writes') <> 'on'
@@ -86,6 +97,6 @@ GRANT SELECT ON iori_job_plan.approved_plans TO iori_job_plan_runtime;
 GRANT INSERT (installation_id, account_id, project_id, application_id, environment_id, owner_id, target_id,
     controller_id, assignment_generation, spec_revision, protected_targets_digest, component_id, run_key,
     definition_digest, snapshot_digest, change_digest, image_digest, manifest_digest, cluster_id, namespace_uid,
-    job_name, pod_template) ON iori_job_plan.approved_plans TO iori_job_plan_runtime;
+    job_name, pod_template, delivery_profile) ON iori_job_plan.approved_plans TO iori_job_plan_runtime;
 
 COMMIT;

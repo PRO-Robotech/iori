@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -18,13 +19,18 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/jobadmission"
 	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 const maxJobTemplateBytes = 512 << 10
+
+// MaxJobDeliveryProfileBytes bounds the private profile, including physical KV metadata.
+const MaxJobDeliveryProfileBytes = 256 << 10
 
 var (
 	jobPlanLabel  = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -44,12 +50,14 @@ type JobPlanSelection struct {
 // ApprovedJobPlan holds the pre-default template. Plan.ImageDigest is the
 // declared reference digest and ManifestDigest is the selected OCI manifest.
 // SnapshotDigest binds the exact committed SpecSnapshot used at approval.
+// DeliveryProfile is private and can be nil on earlier template-only approvals.
 type ApprovedJobPlan struct {
 	Selection                    JobPlanSelection
 	Plan                         jobledger.Plan
 	DefinitionDigest             string
 	SnapshotDigest               string
 	ChangeDigest, ManifestDigest string
+	DeliveryProfile              json.RawMessage
 	ApprovedAt, ReadAt           time.Time
 }
 
@@ -76,7 +84,7 @@ const jobPlanKey = `installation_id, account_id, project_id, application_id, env
 	controller_id, assignment_generation, spec_revision, protected_targets_digest, component_id, run_key`
 
 const jobPlanValues = `definition_digest, snapshot_digest, change_digest, image_digest, manifest_digest,
-	cluster_id, namespace_uid, job_name, pod_template`
+	cluster_id, namespace_uid, job_name, pod_template, delivery_profile`
 
 const jobPlanPredicate = `installation_id = $1 AND account_id = $2 AND project_id = $3 AND application_id = $4
 	AND environment_id = $5 AND owner_id = $6 AND target_id = $7 AND controller_id = $8 AND assignment_generation = $9
@@ -101,7 +109,7 @@ func (s JobPlanSelection) valid() bool {
 
 func canonicalJobPlan(record ApprovedJobPlan) (ApprovedJobPlan, error) {
 	selection, plan := record.Selection, record.Plan
-	address, pair := selection.Gate.Scope.Address, selection.Gate.Pair
+	address := selection.Gate.Scope.Address
 	if !selection.valid() || !jobPlanDigest.MatchString(record.DefinitionDigest) || !jobPlanDigest.MatchString(record.SnapshotDigest) ||
 		!jobPlanDigest.MatchString(plan.ImageDigest) || !jobPlanDigest.MatchString(record.ManifestDigest) ||
 		!jwsv1.ValidID(plan.Slot.ClusterID) || !jwsv1.ValidID(plan.Slot.NamespaceUID) || plan.Slot.Namespace != address.AccountID ||
@@ -114,12 +122,65 @@ func canonicalJobPlan(record ApprovedJobPlan) (ApprovedJobPlan, error) {
 		return ApprovedJobPlan{}, jobledger.ErrInvalid
 	}
 	launch, ok := jobadmission.ReadProtectedTemplate(template, address.ApplicationID)
-	if !ok || launch.Image.Digest != record.ManifestDigest || launch.Generation != strconv.FormatInt(pair.Generation, 10) ||
-		launch.Revision != strconv.FormatInt(pair.Revision, 10) {
+	if !ok || !record.matchesTemplate(launch) {
 		return ApprovedJobPlan{}, jobledger.ErrInvalid
+	}
+	if record.DeliveryProfile != nil {
+		if _, err := record.decodeDeliveryProfile(launch); err != nil {
+			return ApprovedJobPlan{}, err
+		}
+		profile, err := jcs.Transform(record.DeliveryProfile)
+		if err != nil || len(profile) > MaxJobDeliveryProfileBytes {
+			return ApprovedJobPlan{}, jobledger.ErrInvalid
+		}
+		record.DeliveryProfile = profile
 	}
 	record.Plan.PodTemplate = template
 	return record, nil
+}
+
+// DecodeDeliveryProfile binds the private metadata to a validated Job template
+// and its exact selection. Older template-only approvals cannot authorize delivery.
+func (record ApprovedJobPlan) DecodeDeliveryProfile() (*effectreadback.WorkloadPlan, jobadmission.ProtectedTemplate, error) {
+	if !record.Selection.valid() {
+		return nil, jobadmission.ProtectedTemplate{}, jobledger.ErrInvalid
+	}
+	if record.DeliveryProfile == nil {
+		return nil, jobadmission.ProtectedTemplate{}, jobledger.ErrDenied
+	}
+	launch, ok := jobadmission.ReadProtectedTemplate(record.Plan.PodTemplate, record.Selection.Gate.Scope.Address.ApplicationID)
+	if !ok || !record.matchesTemplate(launch) {
+		return nil, jobadmission.ProtectedTemplate{}, jobledger.ErrInvalid
+	}
+	profile, err := record.decodeDeliveryProfile(launch)
+	if err != nil {
+		return nil, jobadmission.ProtectedTemplate{}, err
+	}
+	return profile, launch, nil
+}
+
+func (record ApprovedJobPlan) matchesTemplate(launch jobadmission.ProtectedTemplate) bool {
+	pair := record.Selection.Gate.Pair
+	return launch.Image.Digest == record.ManifestDigest && launch.Generation == strconv.FormatInt(pair.Generation, 10) &&
+		launch.Revision == strconv.FormatInt(pair.Revision, 10)
+}
+
+func (record ApprovedJobPlan) decodeDeliveryProfile(launch jobadmission.ProtectedTemplate) (*effectreadback.WorkloadPlan, error) {
+	if len(record.DeliveryProfile) > MaxJobDeliveryProfileBytes {
+		return nil, jobledger.ErrInvalid
+	}
+	gate := record.Selection.Gate
+	scope := statusevidence.Scope{Address: gate.Scope.Address, AssignmentGeneration: gate.Pair.Generation,
+		SpecRevision: gate.Pair.Revision, ProtectedTargetsDigest: gate.Pair.TargetsDigest}
+	profile, err := effectreadback.DecodeProtectedJobProfile(record.DeliveryProfile, scope,
+		store.FenceTarget{Kind: "jobs", TargetID: gate.Scope.TargetID}, record.Selection.Key.ComponentID)
+	if err != nil || profile.ClusterID != record.Plan.Slot.ClusterID || profile.NamespaceUID != record.Plan.Slot.NamespaceUID ||
+		profile.ProfileID != launch.ProfileID || profile.ProfileDigest != launch.ProfileDigest || profile.LaunchPlanDigest != launch.LaunchPlanDigest ||
+		profile.DirectDelivery.ConfigMap != launch.ConfigMap || profile.DirectDelivery.MaterialDigest != launch.MaterialDigest ||
+		profile.DirectDelivery.SubjectTokenAudience != launch.SubjectAudience || profile.DirectDelivery.FederationTokenAudience != launch.FederationAudience {
+		return nil, jobledger.ErrInvalid
+	}
+	return profile, nil
 }
 
 // PutApprovedJobPlan inserts exactly one approval at the selected coordinates.
@@ -128,6 +189,9 @@ func (s *JobPostgresStore) PutApprovedJobPlan(ctx context.Context, record Approv
 	if s == nil || s.pool == nil {
 		return ApprovedJobPlan{}, jobledger.ErrUnavailable
 	}
+	if record.DeliveryProfile == nil {
+		return ApprovedJobPlan{}, jobledger.ErrInvalid
+	}
 	record, err := canonicalJobPlan(record)
 	if err != nil {
 		return ApprovedJobPlan{}, err
@@ -135,11 +199,12 @@ func (s *JobPostgresStore) PutApprovedJobPlan(ctx context.Context, record Approv
 	var conflict bool
 	err = store.WithWALLocalFlush(ctx, s.pool, s.authority, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
 		const insert = `INSERT INTO iori_job_plan.approved_plans (` + jobPlanKey + `, ` + jobPlanValues + `)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
 			ON CONFLICT (` + jobPlanKey + `) DO NOTHING RETURNING approved_at, pg_catalog.clock_timestamp()`
 		plan := record.Plan
 		args := append(record.Selection.args(), record.DefinitionDigest, record.SnapshotDigest, record.ChangeDigest,
-			plan.ImageDigest, record.ManifestDigest, plan.Slot.ClusterID, plan.Slot.NamespaceUID, plan.Slot.Name, []byte(plan.PodTemplate))
+			plan.ImageDigest, record.ManifestDigest, plan.Slot.ClusterID, plan.Slot.NamespaceUID, plan.Slot.Name,
+			[]byte(plan.PodTemplate), []byte(record.DeliveryProfile))
 		err := tx.QueryRow(ctx, insert, args...).Scan(&record.ApprovedAt, &record.ReadAt)
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return true, err
@@ -190,10 +255,10 @@ func findJobPlan(ctx context.Context, tx pgx.Tx, selection JobPlanSelection) (*A
 	record := ApprovedJobPlan{Selection: selection}
 	record.Plan.Slot.Namespace = selection.Gate.Scope.Address.AccountID
 	plan := &record.Plan
-	var template []byte
+	var template, profile []byte
 	err := tx.QueryRow(ctx, lookup, selection.args()...).Scan(&record.DefinitionDigest, &record.SnapshotDigest,
 		&record.ChangeDigest, &plan.ImageDigest, &record.ManifestDigest, &plan.Slot.ClusterID, &plan.Slot.NamespaceUID,
-		&plan.Slot.Name, &template, &record.ApprovedAt, &record.ReadAt)
+		&plan.Slot.Name, &template, &profile, &record.ApprovedAt, &record.ReadAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -201,8 +266,9 @@ func findJobPlan(ctx context.Context, tx pgx.Tx, selection JobPlanSelection) (*A
 		return nil, jobledger.ErrUnavailable
 	}
 	plan.PodTemplate = template
+	record.DeliveryProfile = profile
 	canonical, err := canonicalJobPlan(record)
-	if err != nil || !bytes.Equal(canonical.Plan.PodTemplate, template) {
+	if err != nil || !bytes.Equal(canonical.Plan.PodTemplate, template) || !bytes.Equal(canonical.DeliveryProfile, profile) {
 		return nil, jobledger.ErrUnavailable
 	}
 	canonical.ApprovedAt, canonical.ReadAt = canonical.ApprovedAt.UTC(), canonical.ReadAt.UTC()
@@ -216,5 +282,6 @@ func validJobPlanTimes(record ApprovedJobPlan) bool {
 func sameJobPlan(first, second ApprovedJobPlan) bool {
 	return first.Selection == second.Selection && first.DefinitionDigest == second.DefinitionDigest && first.SnapshotDigest == second.SnapshotDigest &&
 		first.ChangeDigest == second.ChangeDigest && first.ManifestDigest == second.ManifestDigest && first.Plan.Slot == second.Plan.Slot &&
-		first.Plan.ImageDigest == second.Plan.ImageDigest && bytes.Equal(first.Plan.PodTemplate, second.Plan.PodTemplate)
+		first.Plan.ImageDigest == second.Plan.ImageDigest && bytes.Equal(first.Plan.PodTemplate, second.Plan.PodTemplate) &&
+		bytes.Equal(first.DeliveryProfile, second.DeliveryProfile)
 }

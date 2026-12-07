@@ -98,6 +98,10 @@ func (f planDefinitionFunc) ReadJobDefinition(ctx context.Context, gate jobledge
 	return f(ctx, gate, key, definition)
 }
 
+func (f planDefinitionFunc) ReadCurrentJobDefinition(context.Context, string) (controllertarget.JobPlanQuery, error) {
+	return controllertarget.JobPlanQuery{}, jobledger.ErrUnavailable
+}
+
 type planOwnerTestStore struct {
 	record *workloadplans.ApprovedJobPlan
 }

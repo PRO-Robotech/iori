@@ -68,7 +68,9 @@ func (r *PodProvenanceReader) getAdmittedFromAudit(ctx context.Context, query Po
 		!dnsSubdomain(query.WebhookName) || !visibleASCII(query.Creator, 512) {
 		return AdmittedPodProvenance{}, ErrInvalidPodProvenanceQuery
 	}
-	audit, err := readPodCreateAudit(trustedEvent, r.namespace, query)
+	audit, err := readPodCreateAudit(trustedEvent, r.namespace, podCreateAuditSubject{
+		name: query.Name, uid: query.UID, webhook: query.WebhookName, creator: query.Creator,
+	})
 	if err != nil {
 		return AdmittedPodProvenance{}, err
 	}
@@ -87,7 +89,14 @@ type podCreateAudit struct {
 	completedAt time.Time
 }
 
-func readPodCreateAudit(raw []byte, namespace string, query PodCreateAuditQuery) (podCreateAudit, error) {
+type podCreateAuditSubject struct {
+	name                         string
+	uid                          UID
+	webhook, creator, creatorUID string
+	requireScopedDigest          bool
+}
+
+func readPodCreateAudit(raw []byte, namespace string, subject podCreateAuditSubject) (podCreateAudit, error) {
 	var kind, version, level, stage, verb, requestURI string
 	var audit podCreateAudit
 	var receivedAt time.Time
@@ -107,30 +116,35 @@ func readPodCreateAudit(raw []byte, namespace string, query PodCreateAuditQuery)
 	if err != nil || id == uuid.Nil || id.String() != audit.id || !podCreateAuditURI(requestURI, namespace) {
 		return podCreateAudit{}, ErrInvalidPodCreateAudit
 	}
-	var creator, resource, group, objectVersion, subresource, refNamespace, name string
+	var creator, creatorUID, resource, group, objectVersion, subresource, refNamespace, name string
 	var refUID UID
 	var code int
-	if readObject(actor, map[string]any{"username": &creator}) != nil || creator != query.Creator ||
+	actorFields := map[string]any{"username": &creator}
+	if subject.creatorUID != "" {
+		actorFields["uid"] = &creatorUID
+	}
+	if readObject(actor, actorFields) != nil || creator != subject.creator || creatorUID != subject.creatorUID ||
 		readObject(status, map[string]any{"code": &code}) != nil || code != http.StatusCreated ||
 		readObject(object, map[string]any{
 			"resource": &resource, "apiGroup": &group, "apiVersion": &objectVersion,
 			"subresource": &subresource, "namespace": &refNamespace, "name": &name, "uid": &refUID,
 		}) != nil || resource != "pods" || group != "" || (objectVersion != "" && objectVersion != "v1") ||
-		subresource != "" || refNamespace != namespace || (name != "" && name != query.Name) ||
-		(refUID != "" && refUID != query.UID) {
+		subresource != "" || refNamespace != namespace || (name != "" && name != subject.name) ||
+		(refUID != "" && refUID != subject.uid) {
 		return podCreateAudit{}, ErrInvalidPodCreateAudit
 	}
 	var scoped json.RawMessage
-	prefix := query.WebhookName + "/"
+	prefix := subject.webhook + "/"
 	if readObject(annotations, map[string]any{
-		prefix + podshape.AuditAnnotationKey:                          &audit.digest,
-		prefix + podshape.AuditAnnotationKeyForPod(string(query.UID)): &scoped,
+		prefix + podshape.AuditAnnotationKey:                            &audit.digest,
+		prefix + podshape.AuditAnnotationKeyForPod(string(subject.uid)): &scoped,
 	}) != nil {
 		return podCreateAudit{}, ErrInvalidPodCreateAudit
 	}
 	// A generated-name collision can leave the first attempt's unscoped
 	// annotation in the final audit event. Prefer the persisted Pod's UID key.
-	if (len(scoped) != 0 && json.Unmarshal(scoped, &audit.digest) != nil) || !podShapeDigest.MatchString(audit.digest) {
+	if (subject.requireScopedDigest && len(scoped) == 0) ||
+		(len(scoped) != 0 && json.Unmarshal(scoped, &audit.digest) != nil) || !podShapeDigest.MatchString(audit.digest) {
 		return podCreateAudit{}, ErrInvalidPodCreateAudit
 	}
 	return audit, nil

@@ -6,6 +6,7 @@ package deploymentrender
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"reflect"
 	"slices"
@@ -53,6 +54,9 @@ func newApprovedPod(cfg podTemplateConfig, template json.RawMessage, plan *effec
 		return nil, err
 	}
 	if direct := plan.DirectDelivery; direct != nil {
+		if len(launch.expected.Spec.Containers) != 1 {
+			return nil, errors.New("approved direct launch must contain one application container")
+		}
 		app := launch.expected.Spec.Containers[0]
 		annotations := launch.expected.Metadata.Annotations
 		launch.direct = &launchadmission.DirectApproval{

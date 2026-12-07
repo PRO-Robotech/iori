@@ -55,6 +55,7 @@ func TestApprovedJobPlanPostgres(t *testing.T) {
 		}
 		retry := record
 		retry.Plan.PodTemplate = append([]byte(" \n"), record.Plan.PodTemplate...)
+		retry.DeliveryProfile = append([]byte(" \n"), record.DeliveryProfile...)
 		got, err := reader.PutApprovedJobPlan(t.Context(), retry)
 		assertJobPlan(t, &got, err, original)
 		gotRead, err := writer.FindApprovedJobPlan(t.Context(), record.Selection)
@@ -97,6 +98,13 @@ func TestApprovedJobPlanPostgres(t *testing.T) {
 			"wrong pre-default digest":    func(p *ApprovedJobPlan) { p.ChangeDigest = planDigest("e") },
 			"wrong template generation":   func(p *ApprovedJobPlan) { p.Selection.Gate.Pair.Generation++ },
 			"wrong template revision":     func(p *ApprovedJobPlan) { p.Selection.Gate.Pair.Revision++ },
+			"missing private profile":     func(p *ApprovedJobPlan) { p.DeliveryProfile = nil },
+			"wrong profile material": func(p *ApprovedJobPlan) {
+				p.DeliveryProfile = bytes.ReplaceAll(p.DeliveryProfile, []byte(planDigest("5")), []byte(planDigest("e")))
+			},
+			"null profile bindings": func(p *ApprovedJobPlan) {
+				p.DeliveryProfile = bytes.ReplaceAll(p.DeliveryProfile, []byte(`"bindings":[]`), []byte(`"bindings":null`))
+			},
 		} {
 			candidate := record
 			mutate(&candidate)
@@ -113,7 +121,13 @@ func TestApprovedJobPlanPostgres(t *testing.T) {
 			"definition":     func(p *ApprovedJobPlan) { p.DefinitionDigest = planDigest("e") },
 			"snapshot":       func(p *ApprovedJobPlan) { p.SnapshotDigest = planDigest("e") },
 			"declared image": func(p *ApprovedJobPlan) { p.Plan.ImageDigest = planDigest("e") },
-			"placement":      func(p *ApprovedJobPlan) { p.Plan.Slot.NamespaceUID = "other-uid" },
+			"placement": func(p *ApprovedJobPlan) {
+				p.Plan.Slot.NamespaceUID = "other-uid"
+				p.DeliveryProfile = bytes.ReplaceAll(p.DeliveryProfile, []byte(`"namespace-uid"`), []byte(`"other-uid"`))
+			},
+			"private ACL": func(p *ApprovedJobPlan) {
+				p.DeliveryProfile = bytes.ReplaceAll(p.DeliveryProfile, []byte(planDigest("9")), []byte(planDigest("e")))
+			},
 		} {
 			candidate := record
 			change(&candidate)
@@ -125,6 +139,58 @@ func TestApprovedJobPlanPostgres(t *testing.T) {
 		}
 		got, err := reader.FindApprovedJobPlan(t.Context(), record.Selection)
 		assertJobPlan(t, got, err, original)
+	})
+
+	t.Run("template-only approvals are retained and new private profiles are required", func(t *testing.T) {
+		legacy := record.Selection
+		legacy.Key.RunKey = "old-template-only"
+		const copyWithoutProfile = `INSERT INTO iori_job_plan.approved_plans
+			(installation_id, account_id, project_id, application_id, environment_id, owner_id, target_id,
+			 controller_id, assignment_generation, spec_revision, protected_targets_digest, component_id, run_key,
+			 definition_digest, snapshot_digest, change_digest, image_digest, manifest_digest, cluster_id, namespace_uid, job_name, pod_template)
+			SELECT installation_id, account_id, project_id, application_id, environment_id, owner_id, target_id,
+			 controller_id, assignment_generation, spec_revision, protected_targets_digest, component_id, $1,
+			 definition_digest, snapshot_digest, change_digest, image_digest, manifest_digest, cluster_id, namespace_uid, $2, pod_template
+			FROM iori_job_plan.approved_plans WHERE run_key = $3`
+		args := []any{legacy.Key.RunKey, jobledger.JobName(legacy.Key), record.Selection.Key.RunKey}
+		if _, err := writer.pool.Exec(t.Context(), copyWithoutProfile, args...); postgresCode(err) != "23502" {
+			t.Fatalf("new SQL insert without private profile = %v", err)
+		}
+		// The fixture imports a row written before the private profile existed.
+		// Re-enable the real guard before exposing the imported row to the reader.
+		tx, err := admin.Begin(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(t.Context())
+		for _, sql := range []string{
+			`ALTER TABLE iori_job_plan.approved_plans DISABLE TRIGGER guard_approval`,
+			copyWithoutProfile,
+			`ALTER TABLE iori_job_plan.approved_plans ENABLE ALWAYS TRIGGER guard_approval`,
+		} {
+			var sqlArgs []any
+			if sql == copyWithoutProfile {
+				sqlArgs = args
+			}
+			if _, err := tx.Exec(t.Context(), sql, sqlArgs...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tx.Commit(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		found, err := reader.FindApprovedJobPlan(t.Context(), legacy)
+		if err != nil || found == nil || !bytes.Equal(found.Plan.PodTemplate, record.Plan.PodTemplate) || found.DeliveryProfile != nil {
+			t.Fatalf("could not retain the old template without private profile: %v", err)
+		}
+		if _, _, err := found.DecodeDeliveryProfile(); !errors.Is(err, jobledger.ErrDenied) {
+			t.Fatalf("old template could authorize delivery: %v", err)
+		}
+		updated := *found
+		updated.DeliveryProfile = record.DeliveryProfile
+		if _, err := writer.PutApprovedJobPlan(t.Context(), updated); !errors.Is(err, ErrJobPlanConflict) {
+			t.Fatalf("appending to a sealed template-only row = %v", err)
+		}
 	})
 
 	t.Run("lost WAL acknowledgement closes every result and permits exact recovery", func(t *testing.T) {
@@ -358,10 +424,21 @@ func jobPlanFixture(t *testing.T, runKey string) ApprovedJobPlan {
 	if err != nil || !bytes.Equal(raw, canonical) {
 		t.Fatalf("fixture Job template must be canonical: %v", err)
 	}
+	profile, err := json.Marshal(map[string]any{
+		"profileId": "profile", "profileDigest": planDigest("3"), "launchPlanDigest": planDigest("4"),
+		"clusterId": "cluster", "namespaceUid": "namespace-uid", "serviceAccountUid": "service-account-uid",
+		"aclDigest": planDigest("9"), "vaultAudience": "https://vault.test", "bindings": []any{}, "render": []any{},
+		"directDelivery": map[string]string{"configMap": "delivery.9", "materialDigest": planDigest("5"),
+			"subjectTokenAudience": "urn:iori:job-profile", "federationTokenAudience": "https://kaname.test"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	return ApprovedJobPlan{
 		Selection:        JobPlanSelection{Gate: jobledger.Gate{Scope: scope, Pair: pair, ControllerID: "controller", Open: true}, Key: key},
 		DefinitionDigest: planDigest("6"), SnapshotDigest: planDigest("7"), ManifestDigest: manifest,
-		ChangeDigest: fmt.Sprintf("sha256:%x", sha256.Sum256(canonical)),
+		ChangeDigest:    fmt.Sprintf("sha256:%x", sha256.Sum256(canonical)),
+		DeliveryProfile: profile,
 		Plan: jobledger.Plan{ImageDigest: planDigest("8"), PodTemplate: canonical,
 			Slot: jobledger.Slot{ClusterID: "cluster", Namespace: address.AccountID, NamespaceUID: "namespace-uid", Name: jobledger.JobName(key)}},
 	}

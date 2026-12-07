@@ -112,7 +112,8 @@ func OpenVaultWorkloadRoute(ctx context.Context, path string) (*http.Server, fun
 	if err != nil {
 		return nil, nil, err
 	}
-	observer, closeObservation, err := cfg.Observation.open(cfg.InstallationID, cfg.KanameIssuer, route.Endpoint,
+	profile := protectedObservationProfile{ID: cfg.Proof.ProfileID, Digest: cfg.Vault.ProfileDigest, VaultAudience: cfg.Kaname.Audience}
+	observer, closeObservation, err := cfg.Observation.open(cfg.InstallationID, cfg.KanameIssuer, profile, route.Endpoint,
 		cfg.Timeout.Value(), reservedPeers, identities)
 	if err != nil {
 		return nil, nil, err
@@ -170,7 +171,7 @@ func (cfg vaultWorkloadRouteConfiguration) proofTrust() (vaultpath.Config, *work
 	verifier, err := workloadgrant.NewVerifier(workloadgrant.Config{
 		InstallationID: cfg.InstallationID, ClusterID: cfg.Observation.Slot.ClusterID, ProfileID: cfg.Proof.ProfileID,
 		ProfileDigest: cfg.Vault.ProfileDigest, Audience: cfg.Proof.Audience, OAuthIssuer: cfg.KanameIssuer,
-		VaultAudience: cfg.Kaname.Audience, Endpoint: endpoint,
+		VaultAudience: cfg.Kaname.Audience, Endpoint: endpoint, JobTargetID: cfg.Observation.jobTargetID(),
 	}, vaultgrant.RoleKey{Issuer: cfg.Proof.Key.Issuer, KeyID: cfg.Proof.Key.KeyID, Key: proofKey})
 	if err != nil {
 		return vaultpath.Config{}, nil, err

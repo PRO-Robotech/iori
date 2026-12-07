@@ -6,19 +6,24 @@ package workloadfederation
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/gowebpki/jcs"
 
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+	"github.com/PRO-Robotech/iori/internal/workloadgrant"
 )
 
 // WorkloadProjectionPath is the independent ACL owner's read-only endpoint.
@@ -39,6 +44,7 @@ type WorkloadProjectionClientConfig struct {
 	ClusterID      string
 	Vault          vaultkv.Endpoint
 	Owner          ownerhttp.Config
+	JobTargetID    string
 }
 
 // WorkloadProjectionClient reads the externally owned protected workload ACL.
@@ -53,13 +59,14 @@ type WorkloadProjectionClientConfig struct {
 // The query contains scope (workloaddelivery.Scope), vault (origin, jwtMount,
 // kvMount, namespace, authMode), fenceTargetId, protectedTargetsDigest,
 // fenceInventoryDigest, materialDigest, aclDigest, vaultAudience,
-// serviceAccountId and clientId. All query members are required, including
-// empty namespace or jwtMount where applicable.
+// serviceAccountId and clientId. A Job query also includes job and its
+// domain-separated fence digest. Empty namespace or jwtMount remain explicit.
 // Every other response is unavailable. The exchange carries private profile
 // metadata and no workload assertions, bearer tokens, or secret values.
 type WorkloadProjectionClient struct {
 	installation string
 	cluster      string
+	jobTarget    string
 	vault        vaultkv.Endpoint
 	owner        *ownerhttp.Client
 	timeout      time.Duration
@@ -69,7 +76,8 @@ var _ WorkloadProjectionReader = (*WorkloadProjectionClient)(nil)
 
 func NewWorkloadProjectionClient(cfg WorkloadProjectionClientConfig) (*WorkloadProjectionClient, error) {
 	if !jwsv1.ValidID(cfg.InstallationID) || !jwsv1.ValidID(cfg.ClusterID) || cfg.Vault.AuthMode != vaultkv.AuthProtectedOAuth ||
-		cfg.Vault.Validate() != nil || cfg.Owner.Timeout < 0 || cfg.Owner.Timeout > workloadProjectionBudget {
+		cfg.Vault.Validate() != nil || cfg.Owner.Timeout < 0 || cfg.Owner.Timeout > workloadProjectionBudget ||
+		(cfg.JobTargetID != "" && !jwsv1.ValidID(cfg.JobTargetID)) {
 		return nil, ErrApprovalUnavailable
 	}
 	ownerOrigin, err := ioriclient.NormalizeOrigin(cfg.Owner.Origin)
@@ -87,7 +95,7 @@ func NewWorkloadProjectionClient(cfg WorkloadProjectionClientConfig) (*WorkloadP
 	if err != nil {
 		return nil, ErrApprovalUnavailable
 	}
-	return &WorkloadProjectionClient{installation: cfg.InstallationID, cluster: cfg.ClusterID, vault: cfg.Vault,
+	return &WorkloadProjectionClient{installation: cfg.InstallationID, cluster: cfg.ClusterID, jobTarget: cfg.JobTargetID, vault: cfg.Vault,
 		owner: owner, timeout: cfg.Owner.Timeout}, nil
 }
 
@@ -127,7 +135,39 @@ func (c *WorkloadProjectionClient) accepts(query WorkloadProjectionQuery) bool {
 		query.Vault == c.vault && query.Scope.VaultNamespace == c.vault.Namespace && jwsv1.ValidID(query.FenceTargetID) &&
 		workloaddelivery.ValidMaterialDigest(query.ProtectedTargetsDigest) && workloaddelivery.ValidMaterialDigest(query.FenceInventoryDigest) &&
 		workloaddelivery.ValidMaterialDigest(query.MaterialDigest) && workloaddelivery.ValidMaterialDigest(query.ACLDigest) &&
-		workloaddelivery.ValidSubjectTokenAudience(query.VaultAudience) && jwsv1.ValidID(query.ServiceAccountID) && jwsv1.ValidID(query.ClientID)
+		workloaddelivery.ValidSubjectTokenAudience(query.VaultAudience) && jwsv1.ValidID(query.ServiceAccountID) &&
+		jwsv1.ValidID(query.ClientID) && c.acceptsJobProjection(query)
+}
+
+func (c *WorkloadProjectionClient) acceptsJobProjection(query WorkloadProjectionQuery) bool {
+	if c.jobTarget == "" {
+		return query.Job == (workloadgrant.JobProvenance{})
+	}
+	digest, ok := jobProjectionFenceDigest(query)
+	return ok && query.Job.TargetID == c.jobTarget && digest == query.FenceInventoryDigest
+}
+
+func jobProjectionFenceDigest(query WorkloadProjectionQuery) (string, bool) {
+	job, scope := query.Job, query.Scope
+	key := jobledger.Key{InstallationID: scope.InstallationID, ComponentID: scope.ComponentID, RunKey: job.RunKey,
+		Address: store.Address{AccountID: scope.AccountID, ProjectID: scope.ProjectID,
+			ApplicationID: scope.ApplicationID, EnvironmentID: scope.EnvironmentID}}
+	if !scope.Valid() || !jwsv1.ValidID(job.OwnerID) || !jwsv1.ValidID(job.TargetID) || job.TargetID != query.FenceTargetID ||
+		!jwsv1.ValidID(job.ControllerID) || !jwsv1.ValidID(job.RunKey) || !jwsv1.ValidJTI(job.UID) || job.Name != jobledger.JobName(key) ||
+		!workloaddelivery.ValidMaterialDigest(query.ProtectedTargetsDigest) ||
+		!workloaddelivery.ValidMaterialDigest(job.DefinitionDigest) || !workloaddelivery.ValidMaterialDigest(job.ChangeDigest) {
+		return "", false
+	}
+	canonical, err := canonicalProjectionJSON(struct {
+		Domain                 string                      `json:"domain"`
+		Scope                  workloaddelivery.Scope      `json:"scope"`
+		ProtectedTargetsDigest string                      `json:"protectedTargetsDigest"`
+		Job                    workloadgrant.JobProvenance `json:"job"`
+	}{"iori.protected-job-projection.v1", scope, query.ProtectedTargetsDigest, job})
+	if err != nil {
+		return "", false
+	}
+	return fmt.Sprintf("sha256:%x", sha256.Sum256(canonical)), true
 }
 
 type workloadProjectionRequest struct {
@@ -146,16 +186,17 @@ type workloadProjectionResponse struct {
 }
 
 type workloadProjectionQueryWire struct {
-	Scope                  workloaddelivery.Scope  `json:"scope"`
-	Vault                  workloadProjectionVault `json:"vault"`
-	FenceTargetID          string                  `json:"fenceTargetId"`
-	ProtectedTargetsDigest string                  `json:"protectedTargetsDigest"`
-	FenceInventoryDigest   string                  `json:"fenceInventoryDigest"`
-	MaterialDigest         string                  `json:"materialDigest"`
-	ACLDigest              string                  `json:"aclDigest"`
-	VaultAudience          string                  `json:"vaultAudience"`
-	ServiceAccountID       string                  `json:"serviceAccountId"`
-	ClientID               string                  `json:"clientId"`
+	Scope                  workloaddelivery.Scope      `json:"scope"`
+	Vault                  workloadProjectionVault     `json:"vault"`
+	FenceTargetID          string                      `json:"fenceTargetId"`
+	ProtectedTargetsDigest string                      `json:"protectedTargetsDigest"`
+	FenceInventoryDigest   string                      `json:"fenceInventoryDigest"`
+	MaterialDigest         string                      `json:"materialDigest"`
+	ACLDigest              string                      `json:"aclDigest"`
+	VaultAudience          string                      `json:"vaultAudience"`
+	ServiceAccountID       string                      `json:"serviceAccountId"`
+	ClientID               string                      `json:"clientId"`
+	Job                    workloadgrant.JobProvenance `json:"job,omitzero"`
 }
 
 type workloadProjectionVault struct {
@@ -175,7 +216,7 @@ func wireWorkloadProjectionQuery(query WorkloadProjectionQuery) workloadProjecti
 	return workloadProjectionQueryWire{Scope: query.Scope, Vault: workloadProjectionVault(query.Vault), FenceTargetID: query.FenceTargetID,
 		ProtectedTargetsDigest: query.ProtectedTargetsDigest, FenceInventoryDigest: query.FenceInventoryDigest,
 		MaterialDigest: query.MaterialDigest, ACLDigest: query.ACLDigest, VaultAudience: query.VaultAudience,
-		ServiceAccountID: query.ServiceAccountID, ClientID: query.ClientID}
+		ServiceAccountID: query.ServiceAccountID, ClientID: query.ClientID, Job: query.Job}
 }
 
 func canonicalProjectionJSON(value any) ([]byte, error) {

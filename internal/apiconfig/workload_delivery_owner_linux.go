@@ -225,7 +225,8 @@ func (cfg workloadDeliveryOwnerConfiguration) install(ctx context.Context, serve
 		return nil, err
 	}
 	endpoint := cfg.ObservationVault.endpoint(cfg.ObservationVault.KVMount)
-	observer, releaseObservation, err := cfg.Observation.open(cfg.InstallationID, cfg.KanameIssuer, endpoint, budget, peers, identities)
+	profile := protectedObservationProfile{ID: cfg.ProfileID, Digest: cfg.ProfileDigest, VaultAudience: cfg.Kaname.Audience}
+	observer, releaseObservation, err := cfg.Observation.open(cfg.InstallationID, cfg.KanameIssuer, profile, endpoint, budget, peers, identities)
 	if err != nil {
 		return nil, err
 	}
@@ -304,7 +305,7 @@ func (cfg workloadDeliveryOwnerConfiguration) openRoutes(budget time.Duration) (
 		signer, err := loadWorkloadDeliverySigner(route.Signer, workloadgrant.Config{
 			InstallationID: cfg.InstallationID, ClusterID: cfg.Observation.Slot.ClusterID,
 			ProfileID: cfg.ProfileID, ProfileDigest: cfg.ProfileDigest, Audience: route.ProofAudience,
-			OAuthIssuer: cfg.KanameIssuer, VaultAudience: cfg.Kaname.Audience, Endpoint: endpoint,
+			OAuthIssuer: cfg.KanameIssuer, VaultAudience: cfg.Kaname.Audience, Endpoint: endpoint, JobTargetID: cfg.Observation.jobTargetID(),
 		})
 		if err != nil {
 			return nil, nil, nil, err

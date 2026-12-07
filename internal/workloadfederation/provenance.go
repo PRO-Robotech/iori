@@ -21,6 +21,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
+	"github.com/PRO-Robotech/iori/internal/workloadgrant"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -55,6 +56,7 @@ type WorkloadProjectionQuery struct {
 	FenceInventoryDigest                     string
 	MaterialDigest, ACLDigest, VaultAudience string
 	ServiceAccountID, ClientID               string
+	Job                                      workloadgrant.JobProvenance
 }
 
 // WorkloadProjection joins the owner's sealed expectation and current native
@@ -245,7 +247,7 @@ func (o *ApprovalObserver) observeLaunch(ctx context.Context, query ApprovalQuer
 	projectionQuery := WorkloadProjectionQuery{Scope: scope, Vault: cfg.Vault, FenceTargetID: key.TargetID, ProtectedTargetsDigest: plan.Scope.ProtectedTargetsDigest,
 		FenceInventoryDigest: before.InventoryDigest, MaterialDigest: plan.DirectDelivery.MaterialDigest, ACLDigest: plan.ACLDigest,
 		VaultAudience: plan.VaultAudience, ServiceAccountID: cfg.ServiceAccountID, ClientID: cfg.ClientID}
-	projection, err := o.readProjection(ctx, projectionQuery)
+	projection, err := readProjection(ctx, cfg.Projection, projectionQuery)
 	if err != nil || !projection.Valid() {
 		return nil, err
 	}
@@ -253,7 +255,7 @@ func (o *ApprovalObserver) observeLaunch(ctx context.Context, query ApprovalQuer
 	if err != nil || birth == nil {
 		return nil, err
 	}
-	current, err := o.readProjection(ctx, projectionQuery)
+	current, err := readProjection(ctx, cfg.Projection, projectionQuery)
 	if err != nil || current != projection {
 		return nil, err
 	}
@@ -331,8 +333,8 @@ func (o *ApprovalObserver) observePod(ctx context.Context, query ApprovalQuery, 
 	return &birth, nil
 }
 
-func (o *ApprovalObserver) readProjection(ctx context.Context, query WorkloadProjectionQuery) (vaultgrant.AppliedProjection, error) {
-	projection, err := o.cfg.Projection.ReadWorkloadProjection(ctx, query)
+func readProjection(ctx context.Context, reader WorkloadProjectionReader, query WorkloadProjectionQuery) (vaultgrant.AppliedProjection, error) {
+	projection, err := reader.ReadWorkloadProjection(ctx, query)
 	if err != nil || ctx.Err() != nil {
 		return vaultgrant.AppliedProjection{}, ErrApprovalUnavailable
 	}

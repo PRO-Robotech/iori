@@ -22,10 +22,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/workloadgrant"
 )
 
 func TestWorkloadProjectionClientUsesPinnedMTLSAndFreshExactQuery(t *testing.T) {
@@ -154,6 +157,67 @@ func TestWorkloadProjectionReplyRequiresClosedCurrentEvidence(t *testing.T) {
 			}
 			if got, err := decodeWorkloadProjection(encoded, request, query, now, now); got != nil || !errors.Is(err, ErrApprovalUnavailable) {
 				t.Fatalf("invalid proof accepted: %#v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestJobProjectionPinsModeAndExactNativeRun(t *testing.T) {
+	deployment := projectionClientQuery()
+	legacy, err := canonicalProjectionJSON(wireWorkloadProjectionQuery(deployment))
+	if err != nil || bytes.Contains(legacy, []byte(`"job"`)) {
+		t.Fatalf("Deployment received a Job-only field: %s, %v", legacy, err)
+	}
+	query := deployment
+	scope := query.Scope
+	key := jobledger.Key{InstallationID: scope.InstallationID, ComponentID: scope.ComponentID, RunKey: "run-a",
+		Address: store.Address{AccountID: scope.AccountID, ProjectID: scope.ProjectID, ApplicationID: scope.ApplicationID, EnvironmentID: scope.EnvironmentID}}
+	query.Job = workloadgrant.JobProvenance{OwnerID: "owner-a", TargetID: query.FenceTargetID, ControllerID: "controller-a",
+		RunKey: key.RunKey, DefinitionDigest: provenanceDigest("b"), ChangeDigest: provenanceDigest("c"), Name: jobledger.JobName(key), UID: brokerUID("8")}
+	query.FenceInventoryDigest, _ = jobProjectionFenceDigest(query)
+	base := WorkloadProjectionClient{installation: scope.InstallationID, cluster: scope.ClusterID, vault: query.Vault}
+	job := base
+	job.jobTarget = query.FenceTargetID
+	if !job.accepts(query) || job.accepts(deployment) || base.accepts(query) || !base.accepts(deployment) {
+		t.Fatal("protected Job and Deployment modes were confused")
+	}
+	wrong := query
+	wrong.Job.UID = brokerUID("9")
+	if job.accepts(wrong) {
+		t.Fatal("accepted a different native Job UID under the original commitment")
+	}
+	wrong = query
+	wrong.FenceTargetID, wrong.Job.TargetID = "other-jobs", "other-jobs"
+	wrong.FenceInventoryDigest, _ = jobProjectionFenceDigest(wrong)
+	if job.accepts(wrong) {
+		t.Fatal("accepted an internally consistent projection for the wrong Job target")
+	}
+	now := time.Now().UTC()
+	request := workloadProjectionRequest{Version: 1, RequestID: brokerUID("4"), Query: wireWorkloadProjectionQuery(query)}
+	for _, tc := range []struct {
+		name   string
+		change func(*workloadProjectionQueryWire)
+	}{
+		{"exact Job and scope", nil},
+		{"UID substitution", func(q *workloadProjectionQueryWire) { q.Job.UID = brokerUID("9") }},
+		{"Job omitted", func(q *workloadProjectionQueryWire) { q.Job = workloadgrant.JobProvenance{} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reply := projectionClientResponse(request, now)
+			if tc.change != nil {
+				tc.change(&reply.Query)
+			}
+			raw, err := canonicalProjectionJSON(reply)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := decodeWorkloadProjection(raw, request, query, now, now)
+			if tc.change != nil {
+				if got != nil || !errors.Is(err, ErrApprovalUnavailable) {
+					t.Fatalf("accepted mismatched Job projection: %+v, %v", got, err)
+				}
+			} else if err != nil || got == nil || got.Query != query {
+				t.Fatalf("did not restore exact Job projection: %+v, %v", got, err)
 			}
 		})
 	}
