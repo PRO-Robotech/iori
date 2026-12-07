@@ -23,6 +23,10 @@ type AppliedProjection struct {
 	Digest   string
 }
 
+func (p AppliedProjection) Valid() bool {
+	return validModelRevision(p.Revision) && sha256Tag.MatchString(p.Digest)
+}
+
 // ProtectedProjectionOwner reads a fresh, signed projection through the
 // external owner's pinned mTLS API.
 type ProtectedProjectionOwner struct {

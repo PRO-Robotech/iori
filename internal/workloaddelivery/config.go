@@ -34,7 +34,8 @@ var (
 	compactJWT    = regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)
 )
 
-// Scope is the private plan context checked by Kaname and signed into each JWT.
+// Scope identifies the exact private delivery plan. In the production profile
+// the delivery owner verifies this context independently of the Kaname JWT.
 type Scope struct {
 	InstallationID       string `json:"installationId"`
 	ClusterID            string `json:"clusterId"`
@@ -51,6 +52,15 @@ type Scope struct {
 	VaultNamespace       string `json:"vaultNamespace"`
 	AssignmentGeneration string `json:"assignmentGeneration"`
 	Revision             string `json:"revision"`
+}
+
+// Valid checks the plan identity independently of the delivery transport.
+func (s Scope) Valid() bool {
+	return jwsv1.ValidID(s.InstallationID) && pathSegment.MatchString(s.ClusterID) && jwsv1.ValidID(s.AccountID) &&
+		jwsv1.ValidID(s.ProjectID) && jwsv1.ValidApplicationID(s.ApplicationID) && jwsv1.ValidEnvironmentID(s.EnvironmentID) &&
+		pathSegment.MatchString(s.ComponentID) && jwsv1.ValidJTI(s.NamespaceUID) && jwsv1.ValidJTI(s.ServiceAccountUID) &&
+		jwsv1.ValidID(s.ProfileID) && digestPattern.MatchString(s.ProfileDigest) && digestPattern.MatchString(s.LaunchPlanDigest) &&
+		positiveDecimal(s.AssignmentGeneration) && positiveDecimal(s.Revision)
 }
 
 // Reference addresses exactly one physical KV v2 version.
@@ -107,7 +117,7 @@ func (c Config) Validate() error {
 }
 
 func (c Config) references() ([]Reference, error) {
-	if c.Version != configVersion || !validScope(c.Scope) || !validOrigin(c.KanameOrigin, "") || !validOrigin(c.VaultOrigin, c.Scope.VaultNamespace) ||
+	if c.Version != configVersion || !c.Scope.Valid() || !validOrigin(c.KanameOrigin, "") || !validOrigin(c.VaultOrigin, c.Scope.VaultNamespace) ||
 		!validTrustName(c.SubjectTokenAudience) || !validTrustName(c.VaultAudience) || c.SubjectTokenAudience == c.VaultAudience ||
 		!validTrustName(c.Issuer) || !jwsv1.ValidID(c.KeyID) || !ValidSubjectID(c.SubjectID) ||
 		c.Bindings == nil || len(c.Bindings) > maxBindings {
@@ -131,14 +141,6 @@ func (c Config) references() ([]Reference, error) {
 		refs = append(refs, binding.Reference)
 	}
 	return refs, nil
-}
-
-func validScope(s Scope) bool {
-	return jwsv1.ValidID(s.InstallationID) && pathSegment.MatchString(s.ClusterID) && jwsv1.ValidID(s.AccountID) &&
-		jwsv1.ValidID(s.ProjectID) && jwsv1.ValidApplicationID(s.ApplicationID) && jwsv1.ValidEnvironmentID(s.EnvironmentID) &&
-		pathSegment.MatchString(s.ComponentID) && jwsv1.ValidJTI(s.NamespaceUID) && jwsv1.ValidJTI(s.ServiceAccountUID) &&
-		jwsv1.ValidID(s.ProfileID) && digestPattern.MatchString(s.ProfileDigest) && digestPattern.MatchString(s.LaunchPlanDigest) &&
-		positiveDecimal(s.AssignmentGeneration) && positiveDecimal(s.Revision)
 }
 
 // ValidSubjectID checks a Kaname service account subject.

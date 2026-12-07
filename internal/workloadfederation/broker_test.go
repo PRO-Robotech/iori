@@ -1,0 +1,150 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package workloadfederation
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+)
+
+func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		change   func(*Approval)
+		replayed bool
+		swapped  bool
+		expired  bool
+		want     error
+	}{
+		{name: "current Pod"},
+		{name: "Pod birth changed", change: func(a *Approval) { a.AuditID = brokerUID("9") }, want: ErrApprovalDenied},
+		{name: "namespace recreated", change: func(a *Approval) { a.Scope.NamespaceUID = brokerUID("9") }, want: ErrApprovalDenied},
+		{name: "ServiceAccount recreated", change: func(a *Approval) { a.Scope.ServiceAccountUID = brokerUID("9") }, want: ErrApprovalDenied},
+		{name: "environment changed", change: func(a *Approval) { a.Scope.EnvironmentID = "ien-0123456789abcdefh" }, want: ErrApprovalDenied},
+		{name: "assignment changed", change: func(a *Approval) { a.Scope.AssignmentGeneration = "3" }, want: ErrApprovalDenied},
+		{name: "cluster differs", change: func(a *Approval) { a.Scope.ClusterID = "cluster-b" }, want: ErrApprovalDenied},
+		{name: "ACL reapplied", change: func(a *Approval) { a.Projection.Revision = "2" }, want: ErrApprovalDenied},
+		{name: "same credential ID", replayed: true, want: ErrApprovalDenied},
+		{name: "wrong audience", swapped: true, want: ErrTokenReviewDenied},
+		{name: "expired projection", expired: true, want: ErrApprovalDenied},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			approval := brokerApproval()
+			reads := 0
+			validUntil := time.Now().Add(time.Minute)
+			broker := &Broker{
+				installationID: "install-a", clusterID: "cluster-a",
+				observe: func(_ context.Context, q ApprovalQuery) (*Approval, error) {
+					reads++
+					if q != approval.Query {
+						t.Fatal("approval lookup did not select the exact Pod and launch plan")
+					}
+					current := approval
+					if reads == 2 && test.change != nil {
+						test.change(&current)
+					}
+					return &current, nil
+				},
+				reviewer: brokerReviewFunc(func(_ context.Context, assertion []byte, audience string, pod PodBinding) (ReviewedToken, error) {
+					if pod != (PodBinding{Namespace: approval.Scope.AccountID, ServiceAccount: approval.Scope.ApplicationID,
+						ServiceAccountUID: approval.Scope.ServiceAccountUID, PodName: approval.Query.PodName, PodUID: approval.Query.PodUID}) {
+						t.Fatal("review did not receive the exact Pod and ServiceAccount identity")
+					}
+					switch audience {
+					case approval.ProfileTokenAudience:
+						if string(assertion) != "profile.jwt.sig" {
+							return ReviewedToken{}, ErrTokenReviewDenied
+						}
+						expires := validUntil
+						if test.expired {
+							expires = time.Now().Add(-time.Second)
+						}
+						return ReviewedToken{JWTID: brokerUID("6"), ExpiresAt: expires}, nil
+					case "https://kaname.test":
+						if string(assertion) != "federation.jwt.sig" {
+							return ReviewedToken{}, ErrTokenReviewDenied
+						}
+						id := brokerUID("7")
+						if test.replayed {
+							id = brokerUID("6")
+						}
+						return ReviewedToken{JWTID: id, ExpiresAt: validUntil}, nil
+					default:
+						t.Fatalf("unexpected audience %q", audience)
+						return ReviewedToken{}, nil
+					}
+				}),
+			}
+			exchanges := 0
+			broker.token = brokerExchangeFunc(func(ctx context.Context, assertion []byte, identity TokenIdentity, use func(context.Context, Credential) error) error {
+				exchanges++
+				deadline, _ := ctx.Deadline()
+				if string(assertion) != "federation.jwt.sig" || identity != (TokenIdentity{ServiceAccountID: approval.ServiceAccountID,
+					ClientID: approval.ClientID, AccountID: approval.Scope.AccountID, Deadline: deadline, AssertionExpiresAt: validUntil}) ||
+					!deadline.Before(validUntil) {
+					t.Fatal("exchange did not receive the pinned identity and bounded attempt")
+				}
+				return use(ctx, Credential{ExpiresAt: deadline})
+			})
+			profile, federation := []byte("profile.jwt.sig"), []byte("federation.jwt.sig")
+			if test.swapped {
+				profile, federation = federation, profile
+			}
+			used := false
+			err := broker.WithCredential(t.Context(), approval.Query, profile, federation,
+				func(_ context.Context, current Approval, _ Credential) error {
+					if current != approval || reads != 2 {
+						t.Fatal("delivery did not receive rechecked approval")
+					}
+					used = true
+					return nil
+				})
+			wantExchanges := 1
+			if test.replayed || test.swapped || test.expired {
+				wantExchanges = 0
+			}
+			if !errors.Is(err, test.want) || used != (test.want == nil) || exchanges != wantExchanges {
+				t.Fatalf("got error %v, used=%t, exchanges=%d, want error %v, used=%t, exchanges=%d",
+					err, used, exchanges, test.want, test.want == nil, wantExchanges)
+			}
+		})
+	}
+}
+
+func brokerUID(last string) string { return "00000000-0000-4000-8000-00000000000" + last }
+
+func brokerApproval() Approval {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	return Approval{
+		Query: ApprovalQuery{PodName: "app-pod", PodUID: brokerUID("1"), ProfileID: "profile-1", LaunchPlanDigest: digest, MaterialDigest: digest},
+		Scope: workloaddelivery.Scope{InstallationID: "install-a", ClusterID: "cluster-a", AccountID: "account-a", ProjectID: "project-a",
+			ApplicationID: "iap-0123456789abcdefg", EnvironmentID: "ien-0123456789abcdefg", ComponentID: "web",
+			NamespaceUID: brokerUID("2"), ServiceAccountUID: brokerUID("3"), ProfileID: "profile-1", ProfileDigest: digest,
+			LaunchPlanDigest: digest, VaultNamespace: "site-a", AssignmentGeneration: "1", Revision: "2"},
+		AuditID: brokerUID("4"), PodOwnerUID: brokerUID("5"), RootControllerUID: brokerUID("8"), FenceTargetID: "owner-a", ACLDigest: digest,
+		Projection:           vaultgrant.AppliedProjection{Revision: "1", Digest: digest},
+		ProfileTokenAudience: "https://delivery.test/profiles/profile-1", VaultAudience: "https://vault.test",
+		ServiceAccountID: "sva-a", ClientID: "federation-key-a",
+	}
+}
+
+type brokerReviewFunc func(context.Context, []byte, string, PodBinding) (ReviewedToken, error)
+
+func (f brokerReviewFunc) Review(ctx context.Context, jwt []byte, aud string, pod PodBinding) (ReviewedToken, error) {
+	return f(ctx, jwt, aud, pod)
+}
+
+type brokerExchangeFunc func(context.Context, []byte, TokenIdentity, func(context.Context, Credential) error) error
+
+func (f brokerExchangeFunc) Issuer() string   { return "https://kaname.test" }
+func (f brokerExchangeFunc) Audience() string { return "https://vault.test" }
+func (f brokerExchangeFunc) Exchange(ctx context.Context, jwt []byte, identity TokenIdentity, use func(context.Context, Credential) error) error {
+	return f(ctx, jwt, identity, use)
+}
