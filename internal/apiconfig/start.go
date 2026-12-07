@@ -66,19 +66,36 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 	if err != nil {
 		return nil, nil, err
 	}
+	loaded.Vault, err = config.LoadVaultRuntime()
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure Vault profile: %w", err)
+	}
+	defer clear(loaded.Vault.MetadataKey.Key)
+	if loaded.Vault.Protected != nil {
+		defer clear(loaded.Vault.Protected.BodyKey)
+	}
 	var closeKaname func() error
 	if profile := config.Runtime.KanameAuthorities; profile != nil {
 		if owners != (InstalledAuthorities{}) {
 			return nil, nil, errors.New("configure Kaname authorities from exactly one source")
 		}
-		directVault := config.Platform.Vault.AuthMode == vaultkv.AuthKanameJWT
-		clients, err := profile.open(config.Platform.Vault.Caller, directVault, loaded.PublicKaname, loaded.PrivateKaname)
-		if err != nil {
-			return nil, nil, fmt.Errorf("configure Kaname authorities: %w", err)
+		if protected := loaded.Vault.Protected; protected != nil {
+			client, err := profile.openRegistration(loaded.PublicKaname, loaded.PrivateKaname, protected.Admission)
+			if err != nil {
+				return nil, nil, fmt.Errorf("configure native Kaname registration: %w", err)
+			}
+			owners.KanameRegistration = client
+			closeKaname = client.Close
+		} else {
+			directVault := config.Platform.Vault.AuthMode == vaultkv.AuthKanameJWT
+			clients, err := profile.open(config.Platform.Vault.Caller, directVault, loaded.PublicKaname, loaded.PrivateKaname)
+			if err != nil {
+				return nil, nil, fmt.Errorf("configure Kaname authorities: %w", err)
+			}
+			owners.KanameRegistration = clients
+			owners.Vault.Exchange = clients
+			closeKaname = clients.Close
 		}
-		owners.KanameRegistration = clients
-		owners.Vault.Exchange = clients
-		closeKaname = clients.Close
 	}
 	defer func() {
 		if err != nil && closeKaname != nil {
@@ -97,14 +114,14 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 	if err != nil {
 		return nil, nil, err
 	}
-	loaded.Vault, err = config.LoadVaultRuntime()
-	if err != nil {
-		return nil, nil, fmt.Errorf("configure Vault profile: %w", err)
+	vaultAuthority := apiruntime.VaultAuthorities{Model: owners.Vault.Model, Exchange: owners.Vault.Exchange}
+	if loaded.Vault.Protected != nil {
+		vaultAuthority.Projection, vaultAuthority.Route, err = config.loadProtectedVaultAuthorities(loaded)
+	} else {
+		vaultAuthority.Roles, err = config.loadVaultRoleOwner()
 	}
-	defer clear(loaded.Vault.MetadataKey.Key)
-	roleOwner, err := config.loadVaultRoleOwner()
 	if err != nil {
-		return nil, nil, fmt.Errorf("configure Vault role owner: %w", err)
+		return nil, nil, fmt.Errorf("configure Vault authorities: %w", err)
 	}
 	manifests, err := config.LoadRegistry()
 	if err != nil {
@@ -115,7 +132,7 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 		KanameRegistration: owners.KanameRegistration,
 		Registration:       owners.Registration, Reservations: owners.Reservations,
 		RegistrationFacts: owners.RegistrationFacts, VaultRegistration: owners.VaultRegistration,
-		Assignments: planner, Vault: apiruntime.VaultAuthorities{Model: owners.Vault.Model, Roles: roleOwner, Exchange: owners.Vault.Exchange},
+		Assignments: planner, Vault: vaultAuthority,
 	})
 	if err != nil {
 		manifests.Close()

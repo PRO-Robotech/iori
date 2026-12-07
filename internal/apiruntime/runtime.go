@@ -32,6 +32,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
 
 type RegistrationPolicy struct {
@@ -93,6 +94,7 @@ type Runtime struct {
 	pools  *runtimePools
 	public *access.Kaname
 	worker *access.Kaname
+	vault  *access.DirectKaname
 }
 
 // New validates and assembles the dependency graph before binding any port.
@@ -173,7 +175,27 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 	if err != nil {
 		return nil, err
 	}
-	vault, err := cfg.Vault.open(cfg.Registration, authorities.Vault, public, repository)
+	var vault *vaultkv.Client
+	var vaultAuthority *access.DirectKaname
+	var vaultCredentials apihttp.VaultCredentialBinder
+	if cfg.Vault.Protected != nil {
+		vaultAuthority, err = access.NewDirectKaname(cfg.Vault.Protected.Admission)
+		if err != nil {
+			return nil, errors.New("could not configure protected Vault Kaname admission")
+		}
+		defer func() {
+			if err != nil {
+				_ = vaultAuthority.Close()
+			}
+		}()
+		var executor *vaultgrant.ProtectedExecutor
+		vault, executor, err = cfg.Vault.openProtected(cfg.Registration, authorities.Vault, public, vaultAuthority, repository)
+		if err == nil {
+			vaultCredentials = executor
+		}
+	} else {
+		vault, err = cfg.Vault.open(cfg.Registration, authorities.Vault, public, repository)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -212,20 +234,25 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 	}
 	host, err := apiserver.New(cfg.Listeners, apiserver.Dependencies{
 		Service: svc, PublicAuthority: public, PrivateAuthority: worker, ControllerVerifier: controller,
-		CheckReadiness: probeStore.CheckReadiness,
-		Metrics:        promhttp.HandlerFor(metrics, promhttp.HandlerOpts{}), PublicMetrics: publicMetrics, PrivateMetrics: privateMetrics,
+		VaultCredentials: vaultCredentials,
+		CheckReadiness:   probeStore.CheckReadiness,
+		Metrics:          promhttp.HandlerFor(metrics, promhttp.HandlerOpts{}), PublicMetrics: publicMetrics, PrivateMetrics: privateMetrics,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &Runtime{server: host, pools: pools, public: public, worker: worker}, nil
+	return &Runtime{server: host, pools: pools, public: public, worker: worker, vault: vaultAuthority}, nil
 }
 
 func (r *Runtime) Run(ctx context.Context) error { return r.server.Run(ctx) }
 
 func (r *Runtime) Close() error {
 	r.pools.close()
-	return errors.Join(r.public.Close(), r.worker.Close())
+	err := errors.Join(r.public.Close(), r.worker.Close())
+	if r.vault != nil {
+		err = errors.Join(err, r.vault.Close())
+	}
+	return err
 }
 
 func validate(cfg Config, authorities Authorities) error {

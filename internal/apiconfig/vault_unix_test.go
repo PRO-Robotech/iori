@@ -94,6 +94,48 @@ func TestLoadVaultRuntimeSelectsDirectKanameJWT(t *testing.T) {
 	}
 }
 
+func TestLoadVaultRuntimeSelectsProtectedOAuthWithoutExchange(t *testing.T) {
+	cfg, dir, _ := vaultConfigFixture(t)
+	profile := &cfg.Platform.Vault
+	cert, key := writeInstallationCertificate(t, protectedFixtureDir(t))
+	cfg.Runtime.KanameIssuer = "https://kaname.test"
+	profile.AuthMode = vaultkv.AuthProtectedOAuth
+	profile.JWTMount, profile.ExchangeAudience, profile.CAFile = "", "", ""
+	profile.TokenTTLSeconds, profile.TokenExplicitMaxTTLSeconds = 0, 0
+	profile.Grant = VaultGrantKey{}
+	profile.Protected = &ProtectedVault{
+		Kaname: KanameAdmission{IntrospectionURL: "https://kaname.test/introspect", IAMAddress: "kaname.test:9443",
+			Audience: "vault-oauth", PortalClientID: "vault-client",
+			TLS: MTLS{CertificateFile: cert, KeyFile: key, CAFile: cert}},
+		ProofAudience: "vault-path", ProjectionAudience: "vault-projection",
+		ClientBindings: map[string]string{"iori-client": "vault-client"},
+		BodyKeyID:      "body-v1", BodyKeyFile: writeFile(t, dir, "vault-body-key", vaultConfigSeed(7), 0600),
+	}
+	loaded, err := cfg.LoadVaultRuntime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(loaded.MetadataKey.Key)
+	defer clear(loaded.Protected.BodyKey)
+	if loaded.Transport.AuthMode != vaultkv.AuthProtectedOAuth || loaded.Protected.Admission.Issuer != cfg.Runtime.KanameIssuer ||
+		loaded.Protected.Admission.Audience != "vault-oauth" || !loaded.Protected.Admission.RequireDirectAudience ||
+		loaded.Grant.PublicKey != nil || loaded.Transport.RootCAs != nil || !bytes.Equal(loaded.Protected.BodyKey, vaultConfigSeed(7)) {
+		t.Fatal("loader did not select the dedicated protected profile")
+	}
+	for _, mutate := range []func(*VaultConfig){
+		func(v *VaultConfig) { v.Grant.Audience = "legacy-grant" },
+		func(v *VaultConfig) { v.ExchangeAudience = "legacy-exchange" },
+		func(v *VaultConfig) { v.TokenTTLSeconds = 1 },
+		func(v *VaultConfig) { v.Protected = nil },
+	} {
+		mixed := cfg
+		mutate(&mixed.Platform.Vault)
+		if _, err := mixed.LoadVaultRuntime(); err == nil {
+			t.Fatal("accepted a mixed protected/legacy profile")
+		}
+	}
+}
+
 func TestVaultRuntimeRejectsUnsafeUnpinnedProfile(t *testing.T) {
 	config, dir, rsaKey := vaultConfigFixture(t)
 	_, publicDER := vaultConfigRSAPEM(t, &rsaKey.PublicKey)

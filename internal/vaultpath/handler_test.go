@@ -46,6 +46,7 @@ type handlerTrust struct {
 	deadline      time.Time
 	route         vaultkv.Route
 	operation     vaultkv.Operation
+	endpoint      vaultkv.Endpoint
 	body          string
 	checks        []vaultgrant.Authorization
 	projection    vaultgrant.AppliedProjection
@@ -58,8 +59,9 @@ type handlerTrust struct {
 	badProjection bool
 }
 
-func (f *handlerTrust) Issuer() string   { return "https://kaname.example" }
-func (f *handlerTrust) Audience() string { return "https://vault.example" }
+func (f *handlerTrust) Issuer() string             { return "https://kaname.example" }
+func (f *handlerTrust) Audience() string           { return "https://vault.example" }
+func (f *handlerTrust) Endpoint() vaultkv.Endpoint { return f.endpoint }
 
 func (f *handlerTrust) Authenticate(_ context.Context, raw string) (access.Actor, error) {
 	f.seen = append(f.seen, "authenticate")
@@ -166,8 +168,9 @@ func newHandlerTest(t *testing.T, method string, status int, upstreamBody string
 	t.Cleanup(vault.Close)
 	roots := x509.NewCertPool()
 	roots.AddCert(vault.Certificate())
+	f.endpoint = vaultkv.Endpoint{Origin: vault.URL, KVMount: "kv/iori", Namespace: handlerNamespace, AuthMode: vaultkv.AuthProtectedOAuth}
 	handler, err := NewHandler(Config{
-		Endpoint:  vaultkv.Endpoint{Origin: vault.URL, KVMount: "kv/iori", Namespace: handlerNamespace, AuthMode: vaultkv.AuthProtectedOAuth},
+		Endpoint:  f.endpoint,
 		CallerURI: handlerPeer, RootCAs: roots, Timeout: 2 * time.Second,
 	}, f, f, f, f)
 	if err != nil {
@@ -175,6 +178,14 @@ func newHandlerTest(t *testing.T, method string, status int, upstreamBody string
 	}
 	f.deadline = time.Now().Add(3 * time.Second)
 	return handler, f
+}
+
+func TestProtectedHandlerRejectsDifferentVerifierEndpoint(t *testing.T) {
+	handler, f := newHandlerTest(t, http.MethodPost, http.StatusOK, handlerCASReply)
+	f.endpoint.Origin = "https://different-vault.example"
+	if _, err := NewHandler(handler.config, f, f, f, f); err == nil {
+		t.Fatal("handler accepted a verifier pinned to another Vault origin")
+	}
 }
 
 func handlerClientTLS(t *testing.T) *tls.ConnectionState {

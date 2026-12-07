@@ -45,6 +45,7 @@ type Config struct {
 type Dependencies struct {
 	Service            *service.Service
 	PublicAuthority    access.Authority
+	VaultCredentials   apihttp.VaultCredentialBinder
 	PrivateAuthority   access.Authority
 	ControllerVerifier apigrpc.ControllerVerifier
 	CheckReadiness     func(context.Context) (database, durability error)
@@ -82,7 +83,8 @@ func New(cfg Config, deps Dependencies) (*Server, error) {
 		return nil, errors.New("API requires an enabled controller service")
 	}
 	probes := newProbes(deps.CheckReadiness, deps.Metrics)
-	public, err := apihttp.NewObserved(deps.Service, deps.PublicAuthority, cfg.CeremonyAvailable, probes.accepting.Load, deps.PublicMetrics)
+	public, err := apihttp.NewObservedWithVaultCredential(deps.Service, deps.PublicAuthority, cfg.CeremonyAvailable,
+		probes.accepting.Load, deps.PublicMetrics, deps.VaultCredentials)
 	if err != nil {
 		return nil, errors.New("could not register public API")
 	}

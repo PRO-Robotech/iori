@@ -59,6 +59,14 @@ func NewWithAdmission(svc *service.Service, authority access.Authority, ceremony
 
 // NewObserved includes the whole HTTP request in the installed server's metrics.
 func NewObserved(svc *service.Service, authority access.Authority, ceremonyAvailable bool, accepting func() bool, metrics *Metrics) (http.Handler, error) {
+	return NewObservedWithVaultCredential(svc, authority, ceremonyAvailable, accepting, metrics, nil)
+}
+
+// NewObservedWithVaultCredential enables the protected Vault authorization
+// profile alongside the ordinary public credential.
+func NewObservedWithVaultCredential(svc *service.Service, authority access.Authority, ceremonyAvailable bool,
+	accepting func() bool, metrics *Metrics, vaultCredentials VaultCredentialBinder,
+) (http.Handler, error) {
 	if svc == nil || authority == nil {
 		return nil, errors.New("HTTP edge requires its service and credential authority")
 	}
@@ -90,6 +98,7 @@ func NewObserved(svc *service.Service, authority access.Authority, ceremonyAvail
 	}
 	return &edge{
 		next: mux, authority: authority, ceremonyAvailable: ceremonyAvailable, accepting: accepting, metrics: metrics,
+		vaultCredentials:    vaultCredentials,
 		reservationsEnabled: applications != nil, confirmationEnabled: svc.ConfirmationEnabled(), catalogEnabled: svc.CatalogEnabled(),
 		historyEnabled: svc.HistoryEnabled(), auditEnabled: svc.AuditEnabled(), assignmentsEnabled: svc.AssignmentsEnabled(),
 		statusEnabled: svc.StatusEnabled(), vaultEnabled: secrets != nil && configs != nil,
@@ -110,6 +119,7 @@ type edge struct {
 	assignmentsEnabled  bool
 	statusEnabled       bool
 	vaultEnabled        bool
+	vaultCredentials    VaultCredentialBinder
 }
 
 func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -151,13 +161,8 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, apierror.Detail(codes.InvalidArgument, "BAD_REQUEST", "ambiguous request address", "fix_input", false))
 		return
 	}
-	auth := r.Header.Values("Authorization")
-	if len(auth) != 1 {
-		writeError(w, apierror.Authentication())
-		return
-	}
-	scheme, bearer, found := strings.Cut(auth[0], " ")
-	if !found || !strings.EqualFold(scheme, "Bearer") || bearer == "" || strings.ContainsAny(bearer, " \t\r\n,") {
+	bearer, ok := bearerHeader(r.Header.Values("Authorization"))
+	if !ok {
 		writeError(w, apierror.Authentication())
 		return
 	}
@@ -194,6 +199,14 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	authorized, cancelAuthorization := context.WithDeadline(ctx, actor.ExpiresAt)
 	defer cancelAuthorization()
+	authorized, finishVault, err := e.attachVaultCredential(authorized, actor, r, rpc)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if finishVault != nil {
+		defer finishVault()
+	}
 	raw, err := readBody(bodyWriter, r, shape)
 	if err != nil {
 		writeError(w, err)

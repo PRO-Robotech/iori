@@ -39,6 +39,7 @@ type Authority interface {
 }
 
 type ProofVerifier interface {
+	Endpoint() vaultkv.Endpoint
 	Verify(time.Time, string, vaultgrant.ProtectedToken, vaultgrant.ProtectedProofRequest) (vaultgrant.VerifiedProtectedProof, error)
 }
 
@@ -70,7 +71,7 @@ type Handler struct {
 
 var (
 	_ http.Handler     = (*Handler)(nil)
-	_ Authority        = (*access.Kaname)(nil)
+	_ Authority        = (*access.DirectKaname)(nil)
 	_ ProofVerifier    = (*vaultgrant.ProtectedProofVerifier)(nil)
 	_ ProjectionReader = (*vaultgrant.ProtectedProjectionOwner)(nil)
 	_ AttemptConsumer  = (*vaultgrant.AttemptStore)(nil)
@@ -84,7 +85,7 @@ func NewHandler(cfg Config, authority Authority, verifier ProofVerifier, project
 		!ownerhttp.ValidPeerURI(cfg.CallerURI) || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) ||
 		cfg.Timeout <= 0 || cfg.Timeout > vaultkv.MaxOperationTime ||
 		!concrete(authority) || !concrete(verifier) || !concrete(projection) || !concrete(attempts) ||
-		authority.Issuer() == "" || authority.Audience() == "" {
+		authority.Issuer() == "" || authority.Audience() == "" || verifier.Endpoint() != cfg.Endpoint {
 		return nil, errRouteConfig
 	}
 	origin, err := url.Parse(cfg.Endpoint.Origin)

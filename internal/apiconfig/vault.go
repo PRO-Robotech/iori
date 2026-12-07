@@ -37,6 +37,19 @@ type VaultConfig struct {
 	RoleKey                    VaultRoleKey     `json:"roleKey"`
 	RoleOwner                  ReferenceOwner   `json:"roleOwner"`
 	Grant                      VaultGrantKey    `json:"grant"`
+	Protected                  *ProtectedVault  `json:"protected,omitempty"`
+}
+
+// ProtectedVault configures the Vault-audience Kaname admission and external
+// route for ordinary OAuth credentials.
+type ProtectedVault struct {
+	Kaname             KanameAdmission   `json:"kaname"`
+	Route              ReferenceOwner    `json:"route"`
+	ProofAudience      string            `json:"proofAudience"`
+	ProjectionAudience string            `json:"projectionAudience"`
+	ClientBindings     map[string]string `json:"clientBindings"`
+	BodyKeyID          string            `json:"bodyKeyId"`
+	BodyKeyFile        string            `json:"bodyKeyFile"`
 }
 
 type VaultMetadataKey struct {
@@ -71,9 +84,21 @@ func (c Config) LoadVaultRuntime() (apiruntime.VaultConfig, error) {
 		}},
 		InstallationID: c.InstallationID, ProfileDigest: v.ProfileDigest, Caller: v.Caller, ExchangeAudience: v.ExchangeAudience,
 		TokenTTLSeconds: int64(v.TokenTTLSeconds), TokenExplicitMaxTTLSeconds: int64(v.TokenExplicitMaxTTLSeconds),
-		Grant: vaultgrant.GrantVerifierConfig{
+	}
+	if v.AuthMode == vaultkv.AuthProtectedOAuth {
+		if v.Protected == nil || v.Grant != (VaultGrantKey{}) || v.CAFile != "" {
+			return apiruntime.VaultConfig{}, errors.New("protected Vault OAuth requires protected settings and a pinned route")
+		}
+		loaded.Protected = &apiruntime.ProtectedVaultConfig{
+			ProofAudience: v.Protected.ProofAudience, ClientBindings: v.Protected.ClientBindings, BodyKeyID: v.Protected.BodyKeyID,
+		}
+	} else {
+		if v.Protected != nil {
+			return apiruntime.VaultConfig{}, errors.New("protected Vault settings require protected OAuth mode")
+		}
+		loaded.Grant = vaultgrant.GrantVerifierConfig{
 			Issuer: v.Grant.Issuer, Audience: v.Grant.Audience, KeyID: v.Grant.KeyID, AuthMode: v.AuthMode,
-		},
+		}
 	}
 	if err := loaded.ValidateCredentialFlow(); err != nil {
 		return apiruntime.VaultConfig{}, err
@@ -85,17 +110,19 @@ func (c Config) LoadVaultRuntime() (apiruntime.VaultConfig, error) {
 	if timeout < 0 || timeout > vaultkv.MaxOperationTime {
 		return apiruntime.VaultConfig{}, errors.New("Vault timeout must be positive and at most 3s")
 	}
-	roots, err := LoadRoots(v.CAFile)
-	if err != nil {
-		return apiruntime.VaultConfig{}, fmt.Errorf("load Vault HTTPS trust: %w", err)
-	}
 	roleKey, err := decodeProofKey(v.RoleKey.PublicKey)
 	if err != nil {
 		return apiruntime.VaultConfig{}, fmt.Errorf("load Vault role public key: %w", err)
 	}
-	grantKey, err := loadVaultGrantPublicKey(v.Grant.PublicKeyFile)
-	if err != nil {
-		return apiruntime.VaultConfig{}, err
+	if loaded.Protected == nil {
+		loaded.Transport.RootCAs, err = LoadRoots(v.CAFile)
+		if err != nil {
+			return apiruntime.VaultConfig{}, fmt.Errorf("load Vault HTTPS trust: %w", err)
+		}
+		loaded.Grant.PublicKey, err = loadVaultGrantPublicKey(v.Grant.PublicKeyFile)
+		if err != nil {
+			return apiruntime.VaultConfig{}, err
+		}
 	}
 
 	seed, err := readMaterial(v.MetadataKey.SeedFile, ed25519.SeedSize, true)
@@ -110,11 +137,23 @@ func (c Config) LoadVaultRuntime() (apiruntime.VaultConfig, error) {
 		return apiruntime.VaultConfig{}, errors.New("Vault metadata, role, registration and assignment proofs require separate Ed25519 keys")
 	}
 
-	loaded.Transport.RootCAs = roots
 	loaded.Transport.Timeout = timeout
 	loaded.MetadataKey = vaultgrant.SigningKey{Issuer: v.MetadataKey.Issuer, KeyID: v.MetadataKey.KeyID, Key: metadataKey}
 	loaded.RoleKey = vaultgrant.RoleKey{Issuer: v.RoleKey.Issuer, KeyID: v.RoleKey.KeyID, Key: roleKey}
-	loaded.Grant.PublicKey = grantKey
+	if p := loaded.Protected; p != nil {
+		p.Admission, err = v.Protected.Kaname.load(c.Runtime.KanameIssuer)
+		if err != nil {
+			clear(metadataKey)
+			return apiruntime.VaultConfig{}, fmt.Errorf("load protected Vault admission: %w", err)
+		}
+		p.Admission.RequireDirectAudience = true
+		p.BodyKey, err = readMaterial(v.Protected.BodyKeyFile, 32, true)
+		if err != nil || len(p.BodyKey) != 32 {
+			clear(metadataKey)
+			clear(p.BodyKey)
+			return apiruntime.VaultConfig{}, errors.New("protected Vault body key requires 32 raw bytes in a trusted secret file")
+		}
+	}
 	return loaded, nil
 }
 

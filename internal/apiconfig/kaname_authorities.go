@@ -53,16 +53,9 @@ func (c KanameAuthorities) open(exchangeCaller string, direct bool, admission ..
 		}
 		method = laboratoryVaultIssuer
 	}
-	if !kanameSourceRevision.MatchString(c.SourceRevision) || !kanameDescriptorHash.MatchString(c.DescriptorSHA256) {
-		return nil, errors.New("Kaname requires a full source revision and descriptor SHA-256")
-	}
-	descriptor, err := readMaterial(c.DescriptorFile, maxKanameDescriptorSize, false)
+	descriptor, err := c.descriptor()
 	if err != nil {
-		return nil, errors.New("could not read trusted Kaname descriptors")
-	}
-	hash := sha256.Sum256(descriptor)
-	if hex.EncodeToString(hash[:]) != c.DescriptorSHA256 {
-		return nil, errors.New("Kaname descriptor SHA-256 differs from the installation pin")
+		return nil, err
 	}
 	registration, registrationLeaf, registrationURI, err := c.Registration.load()
 	if err != nil {
@@ -84,6 +77,43 @@ func (c KanameAuthorities) open(exchangeCaller string, direct bool, admission ..
 		}
 	}
 	return kanameauthority.Open(descriptor, registration, exchange, method)
+}
+
+func (c KanameAuthorities) openRegistration(admission ...access.KanameConfig) (*kanameauthority.RegistrationClient, error) {
+	if c.VaultExchange != (KanameScopedPeer{}) || c.VaultIssuerMethod != "" {
+		return nil, errors.New("protected Vault OAuth requires registration-only Kaname authorities")
+	}
+	descriptor, err := c.descriptor()
+	if err != nil {
+		return nil, err
+	}
+	registration, leaf, uri, err := c.Registration.load()
+	if err != nil {
+		return nil, fmt.Errorf("load registration TLS: %w", err)
+	}
+	for _, profile := range admission {
+		for _, trust := range []*tls.Config{profile.TLSConfig, profile.RevocationTLSConfig} {
+			if trust != nil && reusesKanameIdentity(trust.Certificates, leaf, uri) {
+				return nil, errors.New("Kaname registration requires an identity separate from API admission")
+			}
+		}
+	}
+	return kanameauthority.OpenRegistration(descriptor, registration)
+}
+
+func (c KanameAuthorities) descriptor() ([]byte, error) {
+	if !kanameSourceRevision.MatchString(c.SourceRevision) || !kanameDescriptorHash.MatchString(c.DescriptorSHA256) {
+		return nil, errors.New("Kaname requires a full source revision and descriptor SHA-256")
+	}
+	descriptor, err := readMaterial(c.DescriptorFile, maxKanameDescriptorSize, false)
+	if err != nil {
+		return nil, errors.New("could not read trusted Kaname descriptors")
+	}
+	hash := sha256.Sum256(descriptor)
+	if hex.EncodeToString(hash[:]) != c.DescriptorSHA256 {
+		return nil, errors.New("Kaname descriptor SHA-256 differs from the installation pin")
+	}
+	return descriptor, nil
 }
 
 func (p KanameScopedPeer) load() (kanameauthority.Peer, *x509.Certificate, string, error) {

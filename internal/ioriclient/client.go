@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
+	"github.com/PRO-Robotech/iori/internal/wirejson"
 )
 
 const (
@@ -29,7 +30,7 @@ const (
 	maxRequestBytes          = 256 << 10
 	maxResponseBytes         = 8 << 20
 	maxCABundleBytes         = 1 << 20
-	vaultAuthorizationHeader = "X-Iori-Vault-Authorization"
+	vaultAuthorizationHeader = wirejson.VaultAuthorizationHeader
 )
 
 var (
