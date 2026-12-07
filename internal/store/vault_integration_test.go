@@ -220,6 +220,7 @@ func TestW3StoreVaultIntent(t *testing.T) {
 	if err := Migrate(ctx, admin); err != nil {
 		t.Fatalf("upgrade an existing Vault inventory: %v", err)
 	}
+	assertPreviousVaultInventorySchemaPrefix(t, admin)
 	initialInventory := assertVaultPublishedProjectionPage(t, repo, target, nil, 1, 0,
 		VaultPublishedProjectionVersion{Kind: created.Kind, ItemID: created.ItemID, Version: 1, Head: true})
 	if initialInventory.Next != nil {
@@ -557,6 +558,29 @@ func assertVaultPublishedProjectionPage(t *testing.T, repo *Store, address Addre
 		t.Fatalf("published inventory = %+v, %v, want epoch %d and versions %+v", result, err, epoch, expected)
 	}
 	return result
+}
+
+func assertPreviousVaultInventorySchemaPrefix(t *testing.T, admin *pgxpool.Pool) {
+	t.Helper()
+	ctx := t.Context()
+	var previous int64
+	var expected int
+	for _, m := range migrations {
+		if m.version == vaultPublishedInventoryVersion {
+			break
+		}
+		previous = m.version
+		expected++
+	}
+	tx, err := admin.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	applied, err := appliedMigrations(ctx, tx, &previous)
+	if err != nil || applied != expected {
+		t.Fatalf("pre-epoch schema prefix ceased to satisfy the older binary: %d of %d, %v", applied, expected, err)
+	}
 }
 
 func assertVaultPendingProjectionSnapshot(t *testing.T, repo *Store, address Address, actor Creator, pending ...*VaultIntent) {

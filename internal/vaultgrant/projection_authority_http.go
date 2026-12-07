@@ -36,6 +36,7 @@ type ProjectionAuthorityHandlerConfig struct {
 	Timeout                time.Duration
 	ReconcilerURIs         []string
 	PendingEnrollments     []ProjectionIntentEnrollment
+	PublishedEnrollments   []PublishedProjectionEnrollment
 	WorkloadEnrollments    []RuntimeBindingEnrollment
 	WorkloadVaultNamespace string
 }
@@ -45,7 +46,8 @@ type projectionAuthorityHandler struct {
 	peers                  map[string]struct{}
 	projects               map[RoleProject]struct{}
 	timeout                time.Duration
-	discovery              *pendingProjectionAccess
+	discovery              *projectionDiscoveryAccess
+	published              publishedProjectionAccess
 	workloads              runtimeBindingAccess
 	workloadVaultNamespace string
 }
@@ -88,7 +90,16 @@ func NewProjectionAuthorityHandler(authority *ProjectionAuthority, cfg Projectio
 		}
 		projects[project] = struct{}{}
 	}
-	discovery, ok := configuredPendingProjection(authority, peers, projects, cfg.ReconcilerURIs, cfg.PendingEnrollments)
+	if (len(cfg.ReconcilerURIs) == 0) != (len(cfg.PendingEnrollments) == 0 && len(cfg.PublishedEnrollments) == 0) ||
+		(len(cfg.PendingEnrollments) != 0 && !protectedDependencies(authority.pending)) ||
+		(len(cfg.PublishedEnrollments) != 0 && !protectedDependencies(authority.published)) {
+		return nil, invalid
+	}
+	discovery, ok := configuredProjectionDiscovery(authority, peers, projects, cfg.ReconcilerURIs, cfg.PendingEnrollments)
+	if !ok {
+		return nil, invalid
+	}
+	published, ok := configuredPublishedProjection(authority, peers, projects, cfg.ReconcilerURIs, cfg.PublishedEnrollments)
 	if !ok {
 		return nil, invalid
 	}
@@ -103,7 +114,7 @@ func NewProjectionAuthorityHandler(authority *ProjectionAuthority, cfg Projectio
 	}
 	return &projectionAuthorityHandler{
 		authority: authority, peers: peers, projects: projects, timeout: cfg.Timeout, discovery: discovery,
-		workloads: workloads, workloadVaultNamespace: cfg.WorkloadVaultNamespace,
+		published: published, workloads: workloads, workloadVaultNamespace: cfg.WorkloadVaultNamespace,
 	}, nil
 }
 
@@ -144,6 +155,15 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 			projectionAuthorityError(w, http.StatusForbidden)
 			return
 		}
+	case PublishedProjectionPath:
+		if len(h.published) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		if h.published[peer] == nil {
+			projectionAuthorityError(w, http.StatusForbidden)
+			return
+		}
 	default:
 		http.NotFound(w, r)
 		return
@@ -181,6 +201,8 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 		h.servePendingCandidates(ctx, w, r.TLS, raw)
 	case RuntimeBindingPath:
 		h.serveRuntimeBindings(ctx, w, r.TLS, peer, raw)
+	case PublishedProjectionPath:
+		h.servePublishedVersions(ctx, w, r.TLS, peer, raw)
 	default:
 		h.serveCandidate(ctx, w, r.TLS, raw)
 	}

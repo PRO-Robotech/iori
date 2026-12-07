@@ -217,8 +217,12 @@ func ReconcileVaultProjection(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
+	published, err := vaultgrant.NewPublishedProjectionClient(transport)
+	if err != nil {
+		return err
+	}
 	config := cfg.projectionConfig()
-	source, err := vaultprojection.NewCatalogSource(config, catalog, cfg.Vault.SubjectEntityIDs, candidateAuthority, discovery)
+	source, err := vaultprojection.NewCatalogSource(config, catalog, cfg.Vault.SubjectEntityIDs, candidateAuthority, discovery, published)
 	if err != nil {
 		return err
 	}

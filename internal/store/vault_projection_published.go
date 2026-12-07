@@ -72,10 +72,11 @@ func (s *Store) ReadVaultPublishedProjectionPage(ctx context.Context, address Ad
 		JOIN iori.vault_intents AS w USING (account_id, project_id, application_id, environment_id, kind, item_id, operation_id)
 		WHERE (v.account_id, v.project_id, v.application_id, v.environment_id) = ($1, $2, $3, $4)
 		AND ($5::bigint IS NULL OR target.vault_inventory_epoch = $5)
-		AND ($5 IS NULL OR (v.kind, v.item_id, v.version) > ($6, $7, $8))
+		AND ($5 IS NULL OR (v.kind COLLATE "C", v.item_id COLLATE "C", v.version)
+			> ($6::text COLLATE "C", $7::text COLLATE "C", $8))
 		AND w.state = 'COMMITTED' AND i.current_version IS NOT NULL AND i.deleted_at IS NULL AND NOT i.abandoned
-		ORDER BY v.kind, v.item_id, v.version LIMIT $9
-	) AS found ON true ORDER BY found.kind, found.item_id, found.version`
+		ORDER BY v.kind COLLATE "C", v.item_id COLLATE "C", v.version LIMIT $9
+	) AS found ON true ORDER BY found.kind COLLATE "C", found.item_id COLLATE "C", found.version`
 	result := VaultPublishedProjectionPage{Versions: make([]VaultPublishedProjectionVersion, 0)}
 	var observed bool
 	err := s.protected(ctx, address, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {

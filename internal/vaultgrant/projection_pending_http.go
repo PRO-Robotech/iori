@@ -18,7 +18,7 @@ const PendingProjectionPath = "/v1/read-vault-pending-projection-candidates"
 
 const maxPendingProjectionResponse = 512 << 10
 
-type pendingProjectionAccess struct {
+type projectionDiscoveryAccess struct {
 	peers       map[string]struct{}
 	enrollments map[ProjectionIntentEnrollment]struct{}
 }
@@ -35,34 +35,43 @@ type pendingProjectionReply struct {
 	Candidates    []ProjectionCandidateSelector `json:"candidates"`
 }
 
-func configuredPendingProjection(authority *ProjectionAuthority, peers map[string]struct{}, projects map[RoleProject]struct{},
+func configuredProjectionDiscovery(authority *ProjectionAuthority, peers map[string]struct{}, projects map[RoleProject]struct{},
 	reconcilers []string, enrollments []ProjectionIntentEnrollment,
-) (*pendingProjectionAccess, bool) {
-	if len(reconcilers) == 0 && len(enrollments) == 0 {
+) (*projectionDiscoveryAccess, bool) {
+	if len(enrollments) == 0 {
 		return nil, true
 	}
-	if len(reconcilers) == 0 || len(enrollments) == 0 || !protectedDependencies(authority.pending) {
+	approved, ok := configuredProjectionReconcilers(peers, reconcilers)
+	if !ok {
 		return nil, false
 	}
-	access := &pendingProjectionAccess{
-		peers: make(map[string]struct{}, len(reconcilers)), enrollments: make(map[ProjectionIntentEnrollment]struct{}, len(enrollments)),
-	}
-	for _, reconciler := range reconcilers {
-		_, allowed := peers[reconciler]
-		if _, duplicate := access.peers[reconciler]; duplicate || !allowed {
-			return nil, false
-		}
-		access.peers[reconciler] = struct{}{}
+	access := &projectionDiscoveryAccess{
+		peers: approved, enrollments: make(map[ProjectionIntentEnrollment]struct{}, len(enrollments)),
 	}
 	for _, enrollment := range enrollments {
-		_, allowed := projects[RoleProject{AccountID: enrollment.AccountID, ProjectID: enrollment.ProjectID}]
-		if _, duplicate := access.enrollments[enrollment]; duplicate || !allowed || !enrollment.Valid() ||
-			authority.clientBindings[enrollment.PrimaryClientID] == "" {
+		if _, duplicate := access.enrollments[enrollment]; duplicate || !validProjectionEnrollment(authority, projects, enrollment) {
 			return nil, false
 		}
 		access.enrollments[enrollment] = struct{}{}
 	}
 	return access, true
+}
+
+func configuredProjectionReconcilers(peers map[string]struct{}, reconcilers []string) (map[string]struct{}, bool) {
+	approved := make(map[string]struct{}, len(reconcilers))
+	for _, reconciler := range reconcilers {
+		_, allowed := peers[reconciler]
+		if _, duplicate := approved[reconciler]; duplicate || !allowed {
+			return nil, false
+		}
+		approved[reconciler] = struct{}{}
+	}
+	return approved, true
+}
+
+func validProjectionEnrollment(authority *ProjectionAuthority, projects map[RoleProject]struct{}, scope ProjectionIntentEnrollment) bool {
+	_, allowed := projects[RoleProject{AccountID: scope.AccountID, ProjectID: scope.ProjectID}]
+	return allowed && scope.Valid() && authority.clientBindings[scope.PrimaryClientID] != ""
 }
 
 func (h *projectionAuthorityHandler) servePendingCandidates(ctx context.Context, w http.ResponseWriter, state *tls.ConnectionState, raw []byte) {

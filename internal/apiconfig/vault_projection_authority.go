@@ -19,14 +19,15 @@ import (
 // VaultProjectionAuthorityConfig declares the Iori reader used by the external
 // projector identities and explicitly installed Account and Project scopes.
 type VaultProjectionAuthorityConfig struct {
-	Listen              ControllerListener                      `json:"listen"`
-	CallerURIs          []string                                `json:"callerUris"`
-	Projects            []vaultgrant.RoleProject                `json:"projects"`
-	Timeout             Duration                                `json:"timeout"`
-	Kaname              KanameScopedPeer                        `json:"kaname"`
-	ReconcilerURIs      []string                                `json:"reconcilerUris,omitempty"`
-	PendingEnrollments  []vaultgrant.ProjectionIntentEnrollment `json:"pendingEnrollments,omitempty"`
-	WorkloadEnrollments []vaultgrant.RuntimeBindingEnrollment   `json:"workloadEnrollments,omitempty"`
+	Listen               ControllerListener                         `json:"listen"`
+	CallerURIs           []string                                   `json:"callerUris"`
+	Projects             []vaultgrant.RoleProject                   `json:"projects"`
+	Timeout              Duration                                   `json:"timeout"`
+	Kaname               KanameScopedPeer                           `json:"kaname"`
+	ReconcilerURIs       []string                                   `json:"reconcilerUris,omitempty"`
+	PendingEnrollments   []vaultgrant.ProjectionIntentEnrollment    `json:"pendingEnrollments,omitempty"`
+	PublishedEnrollments []vaultgrant.PublishedProjectionEnrollment `json:"publishedEnrollments,omitempty"`
+	WorkloadEnrollments  []vaultgrant.RuntimeBindingEnrollment      `json:"workloadEnrollments,omitempty"`
 }
 
 func (c Config) loadVaultProjectionAuthority(loaded apiruntime.Config) (*apiruntime.VaultProjectionAuthorityConfig, kanameauthority.Peer, error) {
@@ -84,6 +85,6 @@ func (c Config) loadVaultProjectionAuthority(loaded apiruntime.Config) (*apirunt
 	return &apiruntime.VaultProjectionAuthorityConfig{Listener: listener, Handler: vaultgrant.ProjectionAuthorityHandlerConfig{
 		CallerURIs: profile.CallerURIs, Projects: profile.Projects, Timeout: profile.Timeout.Value(),
 		ReconcilerURIs: profile.ReconcilerURIs, PendingEnrollments: profile.PendingEnrollments,
-		WorkloadEnrollments: profile.WorkloadEnrollments,
+		PublishedEnrollments: profile.PublishedEnrollments, WorkloadEnrollments: profile.WorkloadEnrollments,
 	}}, peer, nil
 }
