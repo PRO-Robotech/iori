@@ -17,14 +17,19 @@ import (
 
 func main() {
 	path := flag.String("config", "", "path to the protected Vault route configuration")
+	workloadPath := flag.String("workload-config", "", "path to the protected Vault workload route configuration (Linux)")
 	flag.Parse()
-	if *path == "" || flag.NArg() != 0 {
-		fmt.Fprintln(os.Stderr, "iori-vault-route requires --config")
+	if (*path == "") == (*workloadPath == "") || flag.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "iori-vault-route requires exactly one of --config or --workload-config")
 		os.Exit(2)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, *path); err != nil {
+	runRoute, config := run, *path
+	if *workloadPath != "" {
+		runRoute, config = runWorkload, *workloadPath
+	}
+	if err := runRoute(ctx, config); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
