@@ -217,8 +217,11 @@ func vaultPreflightOK(context.Context) error { return nil }
 func TestKanameWithOriginalCredentialRequiresDirectAudience(t *testing.T) {
 	config, fixture := testAuthorityConfig(t, testJWT(t, testClaims()))
 	ordinary := openTestAuthority(t, config)
-	config.RequireDirectAudience = true
-	direct := openTestAuthority(t, config)
+	direct, err := NewDirectKaname(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = direct.Close() })
 	request, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	ordinaryActor, err := ordinary.Authenticate(request, fixture.bearer)
@@ -231,7 +234,7 @@ func TestKanameWithOriginalCredentialRequiresDirectAudience(t *testing.T) {
 	}
 	digest := sha256.Sum256([]byte(fixture.bearer))
 	wrongDigest := sha256.Sum256([]byte("another credential"))
-	assertRejected := func(authority *Kaname, actor Actor, digest [sha256.Size]byte, want error) {
+	assertRejected := func(authority *DirectKaname, actor Actor, digest [sha256.Size]byte, want error) {
 		t.Helper()
 		err := authority.WithOriginalCredential(t.Context(), actor, digest, func(context.Context) error {
 			t.Error("rejected credential reached preflight")
@@ -244,7 +247,7 @@ func TestKanameWithOriginalCredentialRequiresDirectAudience(t *testing.T) {
 			t.Fatalf("credential handoff error = %v, want %v", err, want)
 		}
 	}
-	assertRejected(ordinary, ordinaryActor, digest, ErrUnavailable)
+	assertRejected(&DirectKaname{Kaname: ordinary}, ordinaryActor, digest, ErrUnavailable)
 	assertRejected(direct, ordinaryActor, digest, ErrUnauthenticated)
 	assertRejected(direct, directActor, wrongDigest, ErrUnauthenticated)
 

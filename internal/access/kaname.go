@@ -63,7 +63,7 @@ type KanameConfig struct {
 	Timeout          time.Duration
 
 	// RequireDirectAudience accepts tokens for Audience alone and rejects act
-	// claims. It also enables WithOriginalCredential for this authority.
+	// claims. NewDirectKaname enables it for the credential relay.
 	RequireDirectAudience bool
 
 	// When set, both fields select a separate mTLS channel for IsRevoked only.
@@ -359,13 +359,32 @@ func (k *Kaname) CredentialDigest(ctx context.Context, actor Actor) ([sha256.Siz
 	return verification.digest, nil
 }
 
+// DirectKaname is a dedicated direct-audience authority. Only this authority
+// exposes the temporary bearer handoff needed by the protected route.
+type DirectKaname struct {
+	*Kaname
+}
+
+// NewDirectKaname uses ordinary OAuth introspection and IAM for one audience.
+func NewDirectKaname(cfg KanameConfig) (*DirectKaname, error) {
+	if cfg.VaultExchange != nil {
+		return nil, errors.New("direct OAuth admission cannot configure an exchange")
+	}
+	cfg.RequireDirectAudience = true
+	authority, err := NewKaname(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &DirectKaname{Kaname: authority}, nil
+}
+
 // WithOriginalCredential lends a temporary copy of the request's original
 // bearer to a trusted synchronous callback, after fresh admission and preflight.
 // The authority must require a direct audience. The callback must complete
 // its use of the bytes before returning and keep them out of errors and logs.
-func (k *Kaname) WithOriginalCredential(ctx context.Context, actor Actor, digest [sha256.Size]byte,
+func (k *DirectKaname) WithOriginalCredential(ctx context.Context, actor Actor, digest [sha256.Size]byte,
 	preflight func(context.Context) error, use func(context.Context, []byte) error) error {
-	if k == nil || !k.requireDirectAudience {
+	if k == nil || k.Kaname == nil || !k.requireDirectAudience {
 		return ErrUnavailable
 	}
 	return k.withOriginalCredential(ctx, actor, digest, preflight, use)
