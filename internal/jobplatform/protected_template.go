@@ -85,7 +85,8 @@ func protectedJobNativeMetadata(raw json.RawMessage, name, uid string) (json.Raw
 		return nil, false
 	}
 	metadata["labels"] = encoded
-	metadata["creationTimestamp"] = json.RawMessage(`null`)
+	// K3s v1.34.13+k3s1 omits the zero template creation timestamp via
+	// ObjectMeta's omitzero tag. Only the Job itself is timestamped.
 	encoded, err = json.Marshal(metadata)
 	return encoded, err == nil
 }

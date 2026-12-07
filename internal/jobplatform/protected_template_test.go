@@ -49,6 +49,7 @@ func TestExpectedProtectedJobTemplateDigestRejectsUnsealedAndUnsupportedInputs(t
 		{"host network field", `"enableServiceLinks":false`, `"enableServiceLinks":false,"hostNetwork":true`, true},
 		{"extra container field", `"name":"app"`, `"name":"app","resources":{}`, true},
 		{"manually supplied Job label", `"iori":"managed"`, `"iori":"managed","job-name":"forged"`, true},
+		{"manually supplied template timestamp", `"metadata":{"annotations":`, `"metadata":{"creationTimestamp":"2026-12-07T02:31:00Z","annotations":`, true},
 		{"wrong ServiceAccount", ticket.Key.Address.ApplicationID, "default", true},
 		{"wrong initializer", `"--install"`, `"--prepare-values"`, true},
 	} {
@@ -117,7 +118,7 @@ func protectedNativeTemplateFixture(t *testing.T) (jobledger.Ticket, json.RawMes
 	// batch defaulter, Pod conversions and Job auto-selector strategy. The E3
 	// harness similarly binds both native Job name and UID label spellings.
 	native := json.RawMessage(fmt.Sprintf(`{
-		"metadata":{"creationTimestamp":null,"annotations":%s,"labels":{"iori":"managed","batch.kubernetes.io/job-name":%q,
+		"metadata":{"annotations":%s,"labels":{"iori":"managed","batch.kubernetes.io/job-name":%q,
 			"job-name":%q,"batch.kubernetes.io/controller-uid":%q,"controller-uid":%q}},
 		"spec":{
 			"automountServiceAccountToken":false,"enableServiceLinks":false,"restartPolicy":"Never",
