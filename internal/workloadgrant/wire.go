@@ -58,6 +58,7 @@ type approvalClaims struct {
 	ProfileTokenAudience   string                 `json:"profile_token_audience"`
 	ServiceAccountID       string                 `json:"service_account_id"`
 	ClientID               string                 `json:"client_id"`
+	Job                    JobProvenance          `json:"job,omitzero"`
 }
 
 type credentialClaims struct {
@@ -82,6 +83,7 @@ func makeClaims(config Config, issuer string, request Request, issued time.Time)
 			ProtectedTargetsDigest: a.ProtectedTargetsDigest, FenceInventoryDigest: a.FenceInventoryDigest, ACLDigest: a.ACLDigest,
 			ProjectionRevision: a.Projection.Revision, ProjectionDigest: a.Projection.Digest,
 			ProfileTokenAudience: a.ProfileTokenAudience, ServiceAccountID: a.ServiceAccountID, ClientID: a.ClientID,
+			Job: a.Job,
 		},
 		Credential: credentialClaims{
 			Issuer: t.Issuer, Audience: t.Audience, SubjectID: t.Actor.SubjectID, AccountID: t.Actor.AccountID,
@@ -111,6 +113,7 @@ func (c proofClaims) request(endpoint vaultkv.Endpoint, token vaultgrant.Protect
 			Projection:           vaultgrant.AppliedProjection{Revision: a.ProjectionRevision, Digest: a.ProjectionDigest},
 			ProfileTokenAudience: a.ProfileTokenAudience, VaultAudience: c.Credential.Audience,
 			ServiceAccountID: a.ServiceAccountID, ClientID: a.ClientID,
+			Job: a.Job,
 		},
 		Endpoint: endpoint, Reference: c.Reference, Keys: c.Keys, Token: token,
 	}

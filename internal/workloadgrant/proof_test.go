@@ -36,6 +36,10 @@ func TestProofRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	const deploymentProofDigest = "c8e2b51b5fe48484b5fe6fec703dcd72b4b008713deec8c6c21cc1b1c98a2df8"
+	if digest := fmt.Sprintf("%x", sha256.Sum256([]byte(proof))); digest != deploymentProofDigest {
+		t.Fatalf("existing Deployment proof bytes changed: %s", digest)
+	}
 	var claims proofClaims
 	if _, ok := jwsv1.DecodeBounded(proof, "iori-vault-workload-operation+jwt", MaxProofBytes, &claims); !ok {
 		t.Fatal("proof does not use the workload operation wire type")

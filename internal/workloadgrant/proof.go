@@ -15,7 +15,9 @@ import (
 
 	"filippo.io/edwards25519"
 
+	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
@@ -50,6 +52,7 @@ type Config struct {
 	OAuthIssuer    string
 	VaultAudience  string
 	Endpoint       vaultkv.Endpoint
+	JobTargetID    string // Empty selects Deployment proofs. A Job profile pins its exact jobs target.
 }
 
 // ApprovalQuery identifies a Pod and its private delivery plan.
@@ -71,6 +74,20 @@ type Approval struct {
 	ProfileTokenAudience       string
 	VaultAudience              string
 	ServiceAccountID, ClientID string
+	Job                        JobProvenance
+}
+
+// JobProvenance binds the native Job and approved run observed by the delivery
+// owner. The Vault guard must independently observe the same provenance.
+type JobProvenance struct {
+	OwnerID          string `json:"owner_id"`
+	TargetID         string `json:"target_id"`
+	ControllerID     string `json:"controller_id"`
+	RunKey           string `json:"run_key"`
+	DefinitionDigest string `json:"definition_digest"`
+	ChangeDigest     string `json:"change_digest"`
+	Name             string `json:"name"`
+	UID              string `json:"uid"`
 }
 
 // Request is one exact, time-limited read at the pinned KV v2 endpoint.
@@ -123,6 +140,7 @@ func NewVerifier(config Config, key vaultgrant.RoleKey) (*Verifier, error) {
 func (c Config) valid(issuer, keyID string) bool {
 	return jwsv1.ValidID(c.InstallationID) && jwsv1.ValidID(c.ClusterID) &&
 		jwsv1.ValidID(c.ProfileID) && workloaddelivery.ValidMaterialDigest(c.ProfileDigest) &&
+		(c.JobTargetID == "" || jwsv1.ValidID(c.JobTargetID)) &&
 		issuerName.MatchString(issuer) && jwsv1.ValidID(keyID) && issuerName.MatchString(c.Audience) &&
 		validOAuthIdentifier(c.OAuthIssuer) && validOAuthIdentifier(c.VaultAudience) &&
 		c.Audience != c.VaultAudience && c.Audience != c.OAuthIssuer && c.VaultAudience != c.OAuthIssuer &&
@@ -203,7 +221,25 @@ func (a Approval) valid(config Config) bool {
 		a.Projection.Valid() &&
 		validOAuthIdentifier(a.ProfileTokenAudience) && a.VaultAudience == config.VaultAudience &&
 		a.ProfileTokenAudience != a.VaultAudience && a.ProfileTokenAudience != config.OAuthIssuer &&
-		a.ProfileTokenAudience != config.Audience && jwsv1.ValidID(a.ServiceAccountID) && jwsv1.ValidID(a.ClientID)
+		a.ProfileTokenAudience != config.Audience && jwsv1.ValidID(a.ServiceAccountID) && jwsv1.ValidID(a.ClientID) &&
+		a.validJob(config.JobTargetID)
+}
+
+func (a Approval) validJob(targetID string) bool {
+	job := a.Job
+	if targetID == "" {
+		return job == (JobProvenance{})
+	}
+	scope := a.Scope
+	if job.TargetID != targetID || !jwsv1.ValidID(job.OwnerID) || !jwsv1.ValidID(job.ControllerID) ||
+		!jwsv1.ValidID(job.RunKey) || !dnsLabel.MatchString(scope.ComponentID) ||
+		!workloaddelivery.ValidMaterialDigest(job.DefinitionDigest) || !workloaddelivery.ValidMaterialDigest(job.ChangeDigest) ||
+		job.UID != a.PodOwnerUID || job.UID != a.RootControllerUID || job.UID == a.Query.PodUID {
+		return false
+	}
+	key := jobledger.Key{InstallationID: scope.InstallationID, ComponentID: scope.ComponentID, RunKey: job.RunKey,
+		Address: store.Address{AccountID: scope.AccountID, ProjectID: scope.ProjectID, ApplicationID: scope.ApplicationID, EnvironmentID: scope.EnvironmentID}}
+	return job.Name == jobledger.JobName(key)
 }
 
 func validPodName(name string) bool {
