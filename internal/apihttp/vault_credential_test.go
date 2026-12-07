@@ -32,6 +32,7 @@ func (a vaultEdgeAuthority) Check(context.Context, access.Actor, string, string)
 
 func TestProtectedVaultCredentialStopsBeforeService(t *testing.T) {
 	const path = "/iori/v1/configs/icf-00000000000000001"
+	const deletePath = path + "?expectedVersion=1"
 	const spec = "/iori/v1/environments/ien-00000000000000001:validateSpec"
 	for _, test := range []struct {
 		name         string
@@ -42,9 +43,9 @@ func TestProtectedVaultCredentialStopsBeforeService(t *testing.T) {
 		wantStatus   int
 		wantBindings int
 	}{
-		{name: "missing before delete", method: http.MethodDelete, path: path, wantStatus: http.StatusUnauthorized},
-		{name: "duplicate before delete", method: http.MethodDelete, path: path, headers: []string{"Bearer vault", "Bearer vault"}, wantStatus: http.StatusUnauthorized},
-		{name: "denied before delete", method: http.MethodDelete, path: path, headers: []string{"Bearer vault"}, bindErr: access.ErrUnauthenticated, wantStatus: http.StatusUnauthorized, wantBindings: 1},
+		{name: "missing before delete", method: http.MethodDelete, path: deletePath, wantStatus: http.StatusUnauthorized},
+		{name: "duplicate before delete", method: http.MethodDelete, path: deletePath, headers: []string{"Bearer vault", "Bearer vault"}, wantStatus: http.StatusUnauthorized},
+		{name: "denied before delete", method: http.MethodDelete, path: deletePath, headers: []string{"Bearer vault"}, bindErr: access.ErrUnauthenticated, wantStatus: http.StatusUnauthorized, wantBindings: 1},
 		{name: "missing before values", method: http.MethodGet, path: path + "?includeValues=true", wantStatus: http.StatusUnauthorized},
 		{name: "bound values", method: http.MethodGet, path: path + "?includeValues=true", headers: []string{"Bearer vault"}, wantStatus: http.StatusNoContent, wantBindings: 1},
 		{name: "ordinary metadata", method: http.MethodGet, path: path, wantStatus: http.StatusNoContent},
