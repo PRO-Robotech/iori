@@ -92,6 +92,9 @@ func checkVaultConfig(cfg Config, owners VaultAuthorities, hasNativeRegistration
 		return errors.New("API requires explicit HTTPS trust and a timeout of at most 3s for Vault")
 	}
 	if vault.Protected != nil {
+		if cfg.VaultKeys.UsesKeyMaterial(vault.Protected.BodyKey) {
+			return errors.New("protected Vault body proof requires a key distinct from durable Vault input fingerprints")
+		}
 		if (!hasNativeRegistration && !configuredAuthority(owners.Model)) || !configuredAuthority(owners.Projection) ||
 			!configuredAuthority(owners.Route) || owners.Exchange != nil || owners.Roles != nil {
 			return errors.New("protected OAuth requires registration, projection and route authorities without an exchange authority")

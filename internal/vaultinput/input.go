@@ -92,6 +92,19 @@ func NewKeyRing(active string, keys map[string][]byte) (*KeyRing, error) {
 	return &KeyRing{active: active, keys: secrets}, nil
 }
 
+// UsesKeyMaterial reports exact reuse of an active or retained key. It is
+// used to keep durable request fingerprints separate from shared wire proofs.
+func (k *KeyRing) UsesKeyMaterial(material []byte) bool {
+	if k != nil {
+		for _, key := range k.keys {
+			if hmac.Equal(key, material) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Digest fingerprints a new request with the current rules and active key.
 func (k *KeyRing) Digest(input Input) (Digest, error) {
 	if k == nil {
