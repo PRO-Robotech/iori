@@ -32,6 +32,7 @@ type jobEffectConfiguration struct {
 	Timeout        Duration             `json:"timeout"`
 	Control        ControllerListener   `json:"control"`
 	Reader         jobOwnerListener     `json:"reader"`
+	ActiveRunPeers []string             `json:"activeRunPeers,omitempty"`
 	Webhook        *jobAdmissionProfile `json:"webhook,omitempty"`
 	Controller     effectController     `json:"controller"`
 	Slot           jobOwnerSlot         `json:"slot"`
@@ -104,7 +105,7 @@ func OpenJobEffectOwner(ctx context.Context, path string) (control, reader, webh
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	reader, err = cfg.Reader.open("Job effect readback", min(budget, 3*time.Second))
+	reader, err = cfg.Reader.open("Job effect readback", min(budget, 3*time.Second), cfg.ActiveRunPeers...)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -134,6 +135,7 @@ func (cfg jobEffectConfiguration) validate() ([]string, error) {
 		}
 	}
 	peers := []string{cfg.Controller.ControlPeerURI, cfg.Reader.PeerURI}
+	peers = append(peers, cfg.ActiveRunPeers...)
 	if cfg.Webhook != nil {
 		peers = append(peers, cfg.Webhook.PeerURI)
 	}
@@ -211,8 +213,7 @@ func (cfg jobEffectConfiguration) install(ctx context.Context, control, reader, 
 	if err != nil {
 		return nil, err
 	}
-	reader.Handler, err = effectreadback.NewJobOwner(effectreadback.JobOwnerConfig{Scope: scope,
-		ReaderURI: cfg.Reader.PeerURI, Timeout: min(budget, 3*time.Second)}, journal)
+	reader.Handler, err = cfg.readbackHandler(scope, journal, owner)
 	if err != nil {
 		return nil, err
 	}
@@ -228,6 +229,28 @@ func (cfg jobEffectConfiguration) install(ctx context.Context, control, reader, 
 		webhook.Handler = jobWebhook(profile.PeerURI, admission)
 	}
 	return cleanup, nil
+}
+
+func (cfg jobEffectConfiguration) readbackHandler(scope jobledger.Scope, outcomes effectreadback.JobOutcomeReader,
+	observer jobeffectapi.ActiveRunObserver) (http.Handler, error) {
+	budget := min(cfg.Timeout.Value(), 3*time.Second)
+	readOutcome, err := effectreadback.NewJobOwner(effectreadback.JobOwnerConfig{Scope: scope,
+		ReaderURI: cfg.Reader.PeerURI, Timeout: budget}, outcomes)
+	if err != nil || len(cfg.ActiveRunPeers) == 0 {
+		return readOutcome, err
+	}
+	readActive, err := jobeffectapi.NewActiveRunReader(jobeffectapi.ActiveRunReaderConfig{Scope: scope,
+		ControllerID: cfg.Controller.ID, PeerURIs: cfg.ActiveRunPeers, Timeout: budget}, observer)
+	if err != nil {
+		return nil, err
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.EscapedPath() == jobeffectapi.ActiveRunPath {
+			readActive.ServeHTTP(w, r)
+			return
+		}
+		readOutcome.ServeHTTP(w, r)
+	}), nil
 }
 
 func (cfg jobEffectConfiguration) authorityClients(timeout time.Duration, peers []string) (*controllertarget.Client, *jobplatform.Client, *walauthority.Client, error) {

@@ -104,6 +104,73 @@ func TestPostgresJobOwnerClosesDelayedLaunchAcrossPools(t *testing.T) {
 	}
 }
 
+func TestPostgresJobOwnerRecoversActiveRunAfterUnconfirmedRecognition(t *testing.T) {
+	config, _ := postgresJobLedgerFixture(t)
+	wal := new(postgresJobLedgerWAL)
+	journal := openPostgresJobLedger(t, config, wal)
+	gate, fixture := postgresJobTestTicket("owner")
+	backend := new(fixtureBackend)
+	authority := fixtureAuthority{}
+	owner, err := NewOwner(gate.Scope, journal, backend, authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	if _, err := owner.Close(ctx, gate); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.MeasureClosed(ctx, gate); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := owner.Open(ctx, gate, BarrierSubmission{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := fixture.Key
+	plan, err := authority.Plan(ctx, opened, key, fixture.DefinitionDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket, template, err := renderTicket(opened, key, fixture.DefinitionDigest, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, dispatch, err := journal.Reserve(ctx, ticket); err != nil || !dispatch {
+		t.Fatalf("reserve = %t, %v", dispatch, err)
+	}
+	if err := backend.Create(ctx, ticket, template); err != nil {
+		t.Fatal(err)
+	}
+	query := activeRunQueryFor(ticket, opened, "original-uid")
+	owner.backend = &rejectWALOnActiveRunRead{Backend: backend, wal: wal}
+	if err := owner.ObserveActiveRun(ctx, query); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("unconfirmed native UID got %v", err)
+	}
+	wal.reject.Store(false)
+	owner.backend = backend
+	if err := owner.ObserveActiveRun(ctx, query); err != nil {
+		t.Fatalf("recover retained Job after confirmation returns: %v", err)
+	}
+	entry, err := journal.Read(ctx, key)
+	if err != nil || entry == nil || entry.State != Created || entry.Object != (Physical{Kind: PhysicalRun, UID: query.JobUID}) ||
+		backend.starts.Load() != 1 {
+		t.Fatalf("durable entry = %+v, %v, creates = %d", entry, err, backend.starts.Load())
+	}
+}
+
+type rejectWALOnActiveRunRead struct {
+	Backend
+	wal *postgresJobLedgerWAL
+}
+
+func (b *rejectWALOnActiveRunRead) Read(ctx context.Context, ticket Ticket) (Physical, error) {
+	actual, err := b.Backend.Read(ctx, ticket)
+	if err == nil {
+		b.wal.reject.Store(true)
+	}
+	return actual, err
+}
+
 func TestPostgresJobClosedCheckpointAndSignedEvidence(t *testing.T) {
 	config, admin := postgresJobLedgerFixture(t)
 	wal := new(postgresJobLedgerWAL)

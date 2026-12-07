@@ -31,7 +31,7 @@ func jobListener(profile ControllerListener, peerURI string) jobOwnerListener {
 		KeyFile: profile.KeyFile, ClientCAFile: profile.ClientCAFile, PeerURI: peerURI}
 }
 
-func (cfg jobOwnerListener) open(name string, timeout time.Duration) (*http.Server, error) {
+func (cfg jobOwnerListener) open(name string, timeout time.Duration, additionalPeers ...string) (*http.Server, error) {
 	if !ownerhttp.ValidPeerURI(cfg.PeerURI) {
 		return nil, fmt.Errorf("%s requires an exact SPIFFE peer URI", name)
 	}
@@ -41,11 +41,18 @@ func (cfg jobOwnerListener) open(name string, timeout time.Duration) (*http.Serv
 		return nil, err
 	}
 	server.TLSConfig.VerifyConnection = func(state tls.ConnectionState) error {
-		if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 ||
-			!ownerhttp.MatchesPeerURI(state.PeerCertificates[0], cfg.PeerURI) {
-			return fmt.Errorf("%s peer certificate does not match its installed SPIFFE URI", name)
+		if len(state.VerifiedChains) != 0 && len(state.PeerCertificates) != 0 {
+			leaf := state.PeerCertificates[0]
+			if ownerhttp.MatchesPeerURI(leaf, cfg.PeerURI) {
+				return nil
+			}
+			for _, peer := range additionalPeers {
+				if ownerhttp.MatchesPeerURI(leaf, peer) {
+					return nil
+				}
+			}
 		}
-		return nil
+		return fmt.Errorf("%s peer certificate does not match its installed SPIFFE URI", name)
 	}
 	server.ReadHeaderTimeout = min(timeout, 2*time.Second)
 	server.ReadTimeout = min(timeout, 5*time.Second)
