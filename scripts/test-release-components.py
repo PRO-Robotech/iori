@@ -48,6 +48,7 @@ JOB_CONTRACTS = {
     "jobLedger": ("contracts/job-ledger.sql", "20261205130000_job_ledger.sql"),
     "jobOutcomes": ("contracts/job-outcomes.sql", "20261205140000_job_outcomes.sql"),
 }
+JOB_PLANS_CONTRACT = "contracts/job-plans.sql"
 WORKLOAD_CONTRACT = "contracts/workload-readback.sql"
 WORKLOAD_PLANS_CONTRACT = "contracts/workload-plans.sql"
 WORKLOAD_FENCE_CONTRACT = "contracts/workload-fence.sql"
@@ -130,7 +131,15 @@ class ReleaseComponentsTest(unittest.TestCase):
             contract = self.metadata["contracts"].pop(name)
             (self.bundle / contract["path"]).unlink()
 
+    def downgrade_to_v19(self):
+        del self.metadata["contracts"]["jobPlans"]
+        (self.bundle / JOB_PLANS_CONTRACT).unlink()
+        self.metadata["version"] = 19
+        self.update_bundle()
+
     def downgrade_to_v18(self):
+        if "jobPlans" in self.metadata["contracts"]:
+            self.downgrade_to_v19()
         self.remove_component(WORKLOAD_DELIVERY_OWNER)
         self.metadata["version"] = 18
         self.update_bundle()
@@ -424,8 +433,29 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected release components", self.verify().stderr)
 
     def test_v19_includes_verified_workload_delivery_image(self):
+        self.downgrade_to_v19()
         self.assert_verified_image_without_native_install(WORKLOAD_DELIVERY_OWNER, 19, V19_COMPONENTS)
         self.assert_rejects_changed_runtime_after_rehashing_oci_graph(WORKLOAD_DELIVERY_OWNER, invalid_arg="--config")
+
+    def test_v20_includes_verified_job_plan_database_contract(self):
+        self.assertEqual(self.metadata["version"], 20)
+        self.assertEqual(set(self.metadata["components"]), set(V19_COMPONENTS))
+        self.assert_verified_image_and_database_contract(WORKLOAD_PLAN_OWNER, JOB_PLANS_CONTRACT,
+                                                         "20261207020000_job_plans.sql", "jobPlans")
+        self.assertNotIn("20261207020000", {migration["version"] for migration in self.metadata["migrations"]["files"]})
+        rendered = self.render("workload-plan-owner", "--secret", "job-plan-material-v1")
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+
+    def test_v20_requires_and_verifies_job_plans_ddl(self):
+        self.assert_requires_and_verifies_contract(JOB_PLANS_CONTRACT, "jobPlans")
+
+    def test_v19_rejects_v20_job_plans_ddl(self):
+        self.metadata["version"] = 19
+        self.update_bundle()
+        self.assertIn("unexpected release contract inventory", self.verify().stderr)
+        del self.metadata["contracts"]["jobPlans"]
+        self.update_bundle()
+        self.assertIn("unexpected release contract inventory", self.verify().stderr)
 
     def test_v14_contains_verified_placement_owner_image_without_native_install(self):
         self.downgrade_to_v14()
@@ -918,7 +948,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (20, "19", 19.0, True):
+        for version in (21, "20", 20.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -1260,6 +1290,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         }])
 
     def test_v19_renders_both_separate_workload_services_with_readonly_audit(self):
+        self.downgrade_to_v19()
         for operation, component, flag, mount in (
             ("workload-delivery-owner", WORKLOAD_DELIVERY_OWNER, "--config", "/var/run/iori/workload-delivery-owner"),
             ("vault-workload-route", VAULT_ROUTE, "--workload-config", "/var/run/iori/vault-workload-route"),
@@ -1643,6 +1674,10 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component(V18_COMPONENTS)
 
     def test_v19_signed_evidence_requires_workload_delivery_owner(self):
+        self.downgrade_to_v19()
+        self.assert_signed_evidence_requires_component(V19_COMPONENTS)
+
+    def test_v20_signed_evidence_requires_same_components_as_v19(self):
         self.assert_signed_evidence_requires_component(V19_COMPONENTS)
 
     def assert_provenance_binds_image_name_and_manifest_digest(self, component, other_name, other_digest):
@@ -1786,6 +1821,10 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_build_scans_every_component(V18_COMPONENTS)
 
     def test_v19_sbom_build_scans_every_component(self):
+        self.downgrade_to_v19()
+        self.assert_sbom_build_scans_every_component(V19_COMPONENTS)
+
+    def test_v20_sbom_build_scans_every_component(self):
         self.assert_sbom_build_scans_every_component(V19_COMPONENTS)
 
     def assert_sbom_reconciles_go_target_under_image_subject(self, component, command):

@@ -28,7 +28,7 @@ const (
 	maxReceiptAge     = 10 * time.Second
 )
 
-// Client binds read-only Job observations to one pinned installation authority.
+// Client binds Job evidence exchanges to one pinned installation authority.
 type Client struct {
 	owner           *ownerhttp.Client
 	lifetime        context.Context
@@ -108,6 +108,11 @@ func (c *Client) read(ctx context.Context, operation string, input any, dataRequ
 		return reply, nil
 	case "denied":
 		return receipt{}, jobledger.ErrDenied
+	case "conflict":
+		if operation == publishProtectedPlan {
+			return receipt{}, jobledger.ErrConflict
+		}
+		return receipt{}, jobledger.ErrUnavailable
 	default:
 		return receipt{}, jobledger.ErrUnavailable
 	}

@@ -93,6 +93,13 @@ func (a *JobAuthority) AuthorizeRun(ctx context.Context, gate jobledger.Gate, ke
 	return err
 }
 
+// ReadJobDefinition resolves the current declaration for an independent plan
+// producer. It uses the same assignment and fingerprint checks as Job Start.
+func (a *JobAuthority) ReadJobDefinition(ctx context.Context, gate jobledger.Gate, key jobledger.Key, definition string) (JobPlanQuery, error) {
+	query, _, err := a.jobDefinition(ctx, gate, key, definition)
+	return query, err
+}
+
 func (a *JobAuthority) Plan(ctx context.Context, gate jobledger.Gate, key jobledger.Key, definition string) (jobledger.Plan, error) {
 	query, imageDigest, err := a.jobDefinition(ctx, gate, key, definition)
 	if err != nil {

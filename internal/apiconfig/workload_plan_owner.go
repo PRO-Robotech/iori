@@ -26,6 +26,7 @@ type workloadPlanOwnerConfiguration struct {
 	Provisioners    []effectreadback.WorkloadPlanPeer        `json:"provisioners"`
 	FenceOwners     map[string]ReadOwner                     `json:"fenceOwners"`
 	DirectMaterials map[string]workloadPlanMaterialAuthority `json:"directMaterials,omitempty"`
+	ProtectedJob    *protectedJobPlanOwnerConfiguration      `json:"protectedJob,omitempty"`
 	Database        Database                                 `json:"database"`
 	WAL             WALConfig                                `json:"wal"`
 }
@@ -53,6 +54,16 @@ func OpenWorkloadPlanOwner(ctx context.Context, path string) (reader, publisher 
 	publisher, err = ownerListener(cfg.Publisher, "workload plan provisioner", budget)
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	if cfg.ProtectedJob != nil {
+		if len(cfg.Readers)+len(cfg.Provisioners)+len(cfg.FenceOwners)+len(cfg.DirectMaterials) != 0 {
+			return nil, nil, nil, errors.New("protected Job plan owner requires dedicated listeners and database credentials")
+		}
+		cleanup, err := cfg.openProtectedJob(ctx, reader, publisher)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return reader, publisher, cleanup, nil
 	}
 	fences, err := cfg.loadFenceOwners(budget)
 	if err != nil {

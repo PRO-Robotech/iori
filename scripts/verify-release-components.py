@@ -41,6 +41,7 @@ V13_IMAGES = (*V12_IMAGES, API_COMPONENT)
 V14_IMAGES = (*V13_IMAGES, PLACEMENT_OWNER)
 V15_IMAGES = (*V14_IMAGES, RETIRED_ROUTE_OWNER)
 V16_IMAGES = (*V15_IMAGES, ROUTE_EFFECT_OWNER)
+V19_IMAGES = (*V16_IMAGES, VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER)
 IMAGES = {
     1: ("iori-portal", "iori-migrate"),
     2: ("iori-portal", "iori-migrate", "iori-registry-owner"),
@@ -60,7 +61,8 @@ IMAGES = {
     16: V16_IMAGES,
     17: V16_IMAGES,
     18: (*V16_IMAGES, VAULT_ROUTE),
-    19: (*V16_IMAGES, VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER),
+    19: V19_IMAGES,
+    20: V19_IMAGES,
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -69,6 +71,7 @@ NATIVE_COMPONENTS = {
     10: V7_NATIVE_COMPONENTS, 11: V7_NATIVE_COMPONENTS, 12: V7_NATIVE_COMPONENTS, 13: V7_NATIVE_COMPONENTS,
     14: V7_NATIVE_COMPONENTS, 15: V7_NATIVE_COMPONENTS, 16: V7_NATIVE_COMPONENTS,
     17: V17_NATIVE_COMPONENTS, 18: V17_NATIVE_COMPONENTS, 19: V17_NATIVE_COMPONENTS,
+    20: V17_NATIVE_COMPONENTS,
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -79,6 +82,7 @@ WORKLOAD_CONTRACT = "contracts/workload-readback.sql"
 WORKLOAD_PLANS_CONTRACT = "contracts/workload-plans.sql"
 WORKLOAD_FENCE_CONTRACT = "contracts/workload-fence.sql"
 JOB_CONTRACTS = {"jobLedger": "contracts/job-ledger.sql", "jobOutcomes": "contracts/job-outcomes.sql"}
+JOB_PLANS_CONTRACT = "contracts/job-plans.sql"
 PLACEMENT_BINDINGS_CONTRACT = "contracts/placement-bindings.sql"
 ROUTE_LEDGER_CONTRACT = "contracts/route-ledger.sql"
 VAULT_ROUTE_ATTEMPTS_CONTRACT = "contracts/vault-route-attempts.sql"
@@ -229,6 +233,8 @@ def verify_contracts(contracts, checksums, version):
             expected["routeLedger"] = ROUTE_LEDGER_CONTRACT
         if version >= 18:
             expected["vaultRouteAttempts"] = VAULT_ROUTE_ATTEMPTS_CONTRACT
+        if version >= 20:
+            expected["jobPlans"] = JOB_PLANS_CONTRACT
         actual = {name for name in checksums if name.startswith("contracts/")}
         require(isinstance(contracts, dict) and set(contracts) == set(expected) and actual == set(expected.values()),
                 "unexpected release contract inventory")
@@ -244,6 +250,7 @@ def verify_contracts(contracts, checksums, version):
             and "placementBindings" not in contracts and PLACEMENT_BINDINGS_CONTRACT not in checksums
             and "routeLedger" not in contracts and ROUTE_LEDGER_CONTRACT not in checksums
             and "vaultRouteAttempts" not in contracts and VAULT_ROUTE_ATTEMPTS_CONTRACT not in checksums
+            and "jobPlans" not in contracts and JOB_PLANS_CONTRACT not in checksums
             and not (contracts.keys() & JOB_CONTRACTS.keys() or checksums.keys() & JOB_CONTRACTS.values()),
             "unexpected release contract inventory")
     for key, path in API_CONTRACTS.items():

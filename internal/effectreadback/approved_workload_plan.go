@@ -10,7 +10,20 @@ import (
 	"errors"
 	"slices"
 	"time"
+
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/store"
 )
+
+// DecodeProtectedJobProfile decodes the same exact delivery material as a
+// workload plan, with identity supplied by the independently read Job scope.
+func DecodeProtectedJobProfile(raw []byte, scope statusevidence.Scope, target store.FenceTarget, component string) (*WorkloadPlan, error) {
+	data, bindings, err := decodeWorkloadPlanData(raw, "")
+	if err != nil || data.DirectDelivery == nil || data.DirectDelivery.FederationTokenAudience == "" || target.Kind != "jobs" {
+		return nil, errMalformedEvidence
+	}
+	return data.workloadPlan(scope, target, component, bindings), nil
+}
 
 // ApprovedWorkloadPlan is an immutable plan and the approval time assigned by
 // its durable store. Data uses the closed workload_plan value schema.

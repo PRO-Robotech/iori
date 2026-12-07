@@ -403,6 +403,25 @@ func authorityClient(t *testing.T, peer string, handle func([]byte) any) *Client
 
 func authorityClientWithMode(t *testing.T, peer string, protected bool, handle func([]byte) any) *Client {
 	t.Helper()
+	return authorityHandlerClient(t, peer, "", ownerPath, protected, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.String() != ownerPath || r.Header.Get("Authorization") != "" ||
+			r.Header.Get("Cookie") != "" || len(r.TLS.VerifiedChains) == 0 {
+			t.Error("incorrectly addressed or authenticated authority request")
+		}
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(handle(raw)); err != nil {
+			t.Error(err)
+		}
+	}))
+}
+
+func authorityHandlerClient(t *testing.T, peer, caller, path string, protected bool, handler http.Handler) *Client {
+	t.Helper()
 	now := time.Now()
 	tmpl := x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
 		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
@@ -420,27 +439,20 @@ func authorityClientWithMode(t *testing.T, peer string, protected bool, handle f
 	leaf.SerialNumber = big.NewInt(3)
 	leaf.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
 	leaf.IPAddresses, leaf.URIs = nil, nil
+	if caller != "" {
+		identity, err := url.Parse(caller)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf.URIs = []*url.URL{identity}
+	}
 	clientCert, _, _ := issue(t, &leaf, root, signer)
 	clientCert.Certificate = append(clientCert.Certificate, ca.Certificate[0])
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.String() != ownerPath || r.Header.Get("Authorization") != "" ||
-			r.Header.Get("Cookie") != "" || len(r.TLS.VerifiedChains) == 0 {
-			t.Error("incorrectly addressed or authenticated authority request")
-		}
-		raw, err := io.ReadAll(r.Body)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(handle(raw)); err != nil {
-			t.Error(err)
-		}
-	}))
+	server := httptest.NewUnstartedServer(handler)
 	server.TLS = &tls.Config{Certificates: []tls.Certificate{serverCert}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots}
 	server.StartTLS()
 	t.Cleanup(server.Close)
-	client, err := New(ownerhttp.Config{Origin: server.URL, Path: ownerPath, PeerURI: peer,
+	client, err := New(ownerhttp.Config{Origin: server.URL, Path: path, PeerURI: peer,
 		ClientCertificate: clientCert, RootCAs: roots, Timeout: 3 * time.Second, RequestLimit: 1 << 20, ResponseLimit: 1 << 20}, protected)
 	if err != nil {
 		t.Fatal(err)

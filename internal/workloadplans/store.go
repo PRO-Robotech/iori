@@ -33,6 +33,14 @@ func OpenPostgresStore(ctx context.Context, config *pgxpool.Config, authority st
 	if config == nil || authority == nil {
 		return nil, errPlanStore
 	}
+	pool, err := openPlanPool(ctx, config, checkStoreAdmission)
+	if err != nil {
+		return nil, err
+	}
+	return &PostgresStore{pool: pool, authority: authority}, nil
+}
+
+func openPlanPool(ctx context.Context, config *pgxpool.Config, admit func(context.Context, *pgx.Conn) error) (*pgxpool.Pool, error) {
 	config = config.Copy()
 	if config.ConnConfig.RuntimeParams == nil {
 		config.ConnConfig.RuntimeParams = make(map[string]string)
@@ -55,7 +63,7 @@ func OpenPostgresStore(ctx context.Context, config *pgxpool.Config, authority st
 				return err
 			}
 		}
-		return checkStoreAdmission(ctx, conn)
+		return admit(ctx, conn)
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
@@ -65,7 +73,7 @@ func OpenPostgresStore(ctx context.Context, config *pgxpool.Config, authority st
 		pool.Close()
 		return nil, errPlanStore
 	}
-	return &PostgresStore{pool: pool, authority: authority}, nil
+	return pool, nil
 }
 
 func (s *PostgresStore) Close() { s.pool.Close() }

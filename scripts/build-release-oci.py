@@ -184,7 +184,7 @@ def main():
     if not protobuf.is_file() or protobuf.stat().st_size == 0:
         raise ValueError("Expected the generated Iori protobuf descriptor")
     write_json(bundle / "release.json", {
-        "version": 19,
+        "version": 20,
         "artifact": "iori-release-components",
         "sourceRevision": revision,
         "goVersion": go_version,
@@ -213,6 +213,9 @@ def main():
             ),
             "jobOutcomes": copy_evidence(
                 source, bundle, "deploy/postgresql/20261205140000_job_outcomes.sql", "contracts/job-outcomes.sql",
+            ),
+            "jobPlans": copy_evidence(
+                source, bundle, "deploy/postgresql/20261207020000_job_plans.sql", "contracts/job-plans.sql",
             ),
             "placementBindings": copy_evidence(
                 source, bundle, "deploy/postgresql/20261205160000_placement_bindings.sql", "contracts/placement-bindings.sql",

@@ -66,6 +66,31 @@ func NewProfileIdentityReader(cfg ProfileIdentityConfig) (*ProfileIdentityReader
 	}, nil
 }
 
+// VerifyServerVersion checks the runtime version used by a version-specific
+// native template model through the same pinned API connection as material reads.
+func (r *ProfileIdentityReader) VerifyServerVersion(ctx context.Context, expected string) error {
+	if r == nil || r.http == nil || !visibleASCII(expected, 128) {
+		return ErrInvalidConfig
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+	credential, err := readCredential(ctx, r.credentials)
+	if err != nil {
+		return err
+	}
+	endpoint := r.origin
+	endpoint.Path = "/version"
+	raw, _, err := readKubernetesJSONResponse(ctx, r.http, endpoint, credential, 16<<10, false)
+	if err != nil {
+		return err
+	}
+	var gitVersion string
+	if !utf8.Valid(raw) || readObject(raw, map[string]any{"gitVersion": &gitVersion}) != nil || gitVersion != expected {
+		return ErrProfileIdentityMismatch
+	}
+	return ctx.Err()
+}
+
 // Check verifies a live ServiceAccount between Most Recent reads of the exact
 // active Namespace. All reads share one credential and deadline. A positive
 // result is a point observation and needs a fresh check for a later decision.
