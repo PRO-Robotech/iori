@@ -37,8 +37,7 @@ func (config FileConfig) ApprovedPaths() bool {
 		return false
 	}
 	if config.Protected != nil {
-		origin, err := ioriclient.NormalizeOrigin(config.Protected.Origin)
-		return err == nil && origin == config.Protected.Origin && config.KanameCAFile == "" &&
+		return validProtectedOwnerOrigin(config.Delivery, config.Protected.Origin) && config.KanameCAFile == "" &&
 			config.VaultCAFile == "" && config.KanamePublicKeyFile == "" &&
 			config.Protected.FederationTokenAudience == config.Delivery.Issuer &&
 			ValidFederatedAudiences(config.Delivery.SubjectTokenAudience, config.Protected.FederationTokenAudience, config.Delivery.VaultAudience)
@@ -46,6 +45,13 @@ func (config FileConfig) ApprovedPaths() bool {
 	return config.KanameCAFile == InputMount+"/"+KanameCAFileName &&
 		config.VaultCAFile == InputMount+"/"+VaultCAFileName &&
 		config.KanamePublicKeyFile == InputMount+"/"+SigningKeyFileName
+}
+
+func validProtectedOwnerOrigin(config Config, origin string) bool {
+	owner, ownerErr := ioriclient.NormalizeOrigin(origin)
+	kaname, kanameErr := ioriclient.NormalizeOrigin(config.KanameOrigin)
+	vault, vaultErr := ioriclient.NormalizeOrigin(config.VaultOrigin)
+	return ownerErr == nil && kanameErr == nil && vaultErr == nil && owner == origin && owner != kaname && owner != vault
 }
 
 // DecodeFileConfig validates the exact shape shared by the plan owner and launcher.

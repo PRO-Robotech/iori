@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/google/uuid"
 	"github.com/gowebpki/jcs"
@@ -81,11 +80,8 @@ func EncodePrepare(value any) ([]byte, error) {
 func PrepareProtected(ctx context.Context, config Config, ownerOrigin string, roots *x509.CertPool,
 	podName, podUID, materialDigest string, profileAssertion, federationAssertion []byte) ([]Value, error) {
 	refs, err := config.references()
-	if err != nil || !validTrust(roots) {
-		return nil, ErrConfig
-	}
-	origin, err := ioriclient.NormalizeOrigin(ownerOrigin)
-	if err != nil || origin != ownerOrigin || origin == config.KanameOrigin || origin == config.VaultOrigin {
+	if err != nil || !validTrust(roots) || !validProtectedOwnerOrigin(config, ownerOrigin) ||
+		!ValidFederatedAudiences(config.SubjectTokenAudience, config.Issuer, config.VaultAudience) {
 		return nil, ErrConfig
 	}
 	attempt, err := uuid.NewRandom()
@@ -109,7 +105,7 @@ func PrepareProtected(ctx context.Context, config Config, ownerOrigin string, ro
 	}
 	ctx, cancel := context.WithTimeout(ctx, MaxPrepareDuration)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+PreparePath, bytes.NewReader(wire))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ownerOrigin+PreparePath, bytes.NewReader(wire))
 	if err != nil {
 		return nil, ErrConfig
 	}
