@@ -148,9 +148,11 @@ func (c *TokenClient) Exchange(ctx context.Context, assertion []byte, expected T
 		return access.ErrUnauthenticated
 	}
 
-	ctx, finish := context.WithDeadline(ctx, earlierTokenDeadline(now.Add(c.timeout), expected.Deadline))
+	ctx, finish := context.WithDeadline(ctx, expected.Deadline)
 	defer finish()
-	reply, err := c.issueToken(ctx, original)
+	requestCtx, finishRequest := context.WithTimeout(ctx, c.timeout)
+	reply, err := c.issueToken(requestCtx, original)
+	finishRequest()
 	if err != nil {
 		return err
 	}
