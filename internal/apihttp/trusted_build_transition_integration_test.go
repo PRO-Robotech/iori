@@ -92,13 +92,14 @@ func testTrustedBuildTransition(t *testing.T, admin *pgxpool.Pool, authorities *
 
 	post(assignPath, body(controllerB, generation), "d4-reject-controller-transfer").
 		fail(t, http.StatusConflict, codes.Aborted, "ASSIGNMENT_CONFLICT")
+	const successorKey = "d4-transition-successor"
 	authorities.planDown.Store(true)
-	post(assignPath, body(controllerA, generation), "d4-successor").
+	post(assignPath, body(controllerA, generation), successorKey).
 		fail(t, http.StatusServiceUnavailable, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
 	authorities.planDown.Store(false)
 	assignment, sameAssignment := new(operation.Operation), new(operation.Operation)
-	post(assignPath, body(controllerA, generation), "d4-successor").decode(t, assignment)
-	post(assignPath, body(controllerA, generation), "d4-successor").decode(t, sameAssignment)
+	post(assignPath, body(controllerA, generation), successorKey).decode(t, assignment)
+	post(assignPath, body(controllerA, generation), successorKey).decode(t, sameAssignment)
 	if !proto.Equal(assignment, sameAssignment) {
 		t.Fatal("successor replay changed its receipt")
 	}
