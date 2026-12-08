@@ -68,7 +68,7 @@ func (s *Postgres) RecordOutcome(ctx context.Context, gate Gate, ticket Ticket, 
 			result = *prior
 			return nil
 		}
-		if entry.FenceClaimed && !outcome.FenceDispatchClosed {
+		if (entry.FenceClaimed && !outcome.FenceDispatchClosed) || !entry.Admission.acceptsRuntimeImage(outcome.RuntimeImageDigest) {
 			return ErrDenied
 		}
 		microseconds := outcome.CompletedAt.Truncate(time.Microsecond)
@@ -171,6 +171,7 @@ func scanPostgresOutcome(row pgx.Row, entry *Entry) (*OutcomeRecord, error) {
 		return nil, err
 	}
 	if entry == nil || entry.State != Created || entry.Object.UID != record.JobUID || remainder < 0 || remainder > 999 ||
+		!entry.Admission.acceptsRuntimeImage(outcome.RuntimeImageDigest) ||
 		(entry.FenceClaimed && !outcome.FenceDispatchClosed) {
 		return nil, ErrUnavailable
 	}

@@ -141,7 +141,7 @@ func (o *Owner) verifyTerminal(ctx context.Context, entry Entry) (TerminalOutcom
 	if err != nil {
 		return TerminalOutcome{}, err
 	}
-	if outcome.State != state || !outcome.CompletedAt.Equal(completedAt) ||
+	if outcome.State != state || !outcome.CompletedAt.Equal(completedAt) || !entry.Admission.acceptsRuntimeImage(outcome.RuntimeImageDigest) ||
 		(entry.FenceClaimed && !outcome.FenceDispatchClosed) {
 		return TerminalOutcome{}, ErrDenied
 	}

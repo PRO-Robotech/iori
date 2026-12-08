@@ -50,6 +50,7 @@ const pendingRunPredicate = `state IN ('reserved', 'created') AND NOT EXISTS (
 	SELECT FROM iori_job_ledger.outcomes AS outcome
 	WHERE (outcome.installation_id, outcome.environment_id, outcome.component_id, outcome.run_key) =
 	      (runs.installation_id, runs.environment_id, runs.component_id, runs.run_key)
+	AND (runs.trusted_policy_generation IS NULL OR outcome.runtime_image_digest = runs.trusted_manifest_digest)
 )`
 
 const maxPostgresPending = 1024

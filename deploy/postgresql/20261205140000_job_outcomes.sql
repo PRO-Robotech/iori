@@ -51,6 +51,10 @@ BEGIN
         RAISE EXCEPTION 'terminal Job evidence requires the bound real Job and closure of each claimed fence dispatch'
             USING ERRCODE = 'check_violation';
     END IF;
+    IF bound.trusted_policy_generation IS NOT NULL
+       AND bound.trusted_manifest_digest IS DISTINCT FROM NEW.runtime_image_digest THEN
+        RAISE EXCEPTION 'terminal Job image must match the trusted native manifest' USING ERRCODE = 'check_violation';
+    END IF;
     IF NEW.completed_at > pg_catalog.clock_timestamp() THEN
         RAISE EXCEPTION 'terminal Job completion cannot be in the future' USING ERRCODE = 'check_violation';
     END IF;
@@ -122,6 +126,7 @@ BEGIN
                   SELECT FROM iori_job_ledger.outcomes AS outcome
                   WHERE (outcome.installation_id, outcome.environment_id, outcome.component_id, outcome.run_key) =
                         (run.installation_id, run.environment_id, run.component_id, run.run_key)
+                    AND (run.trusted_policy_generation IS NULL OR outcome.runtime_image_digest = run.trusted_manifest_digest)
               )
         ) THEN
             RAISE EXCEPTION 'Job gate checkpoint or opening requires a closed epoch and resolved predecessors' USING ERRCODE = 'check_violation';

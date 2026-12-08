@@ -117,6 +117,10 @@ func (a PolicyAdmission) matches(gate Gate) bool {
 // Trusted reports whether the epoch requires provenance.
 func (a PolicyAdmission) Trusted() bool { return a.PolicyID != "" }
 
+func (a PolicyAdmission) acceptsRuntimeImage(digest string) bool {
+	return !a.Trusted() || a.ManifestDigest == digest
+}
+
 // Fresh checks the lifetime of established trusted evidence before dispatch.
 func (a PolicyAdmission) Fresh(now time.Time) bool {
 	return !a.Trusted() || now.Before(a.UsableUntil)

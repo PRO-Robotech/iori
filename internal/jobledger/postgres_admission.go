@@ -60,9 +60,9 @@ func (s *Postgres) Shutdown() { s.pool.Close() }
 // The installed triggers preserve the exact ticket, require durable terminal
 // evidence and protect opening deadlines and policy admission.
 const (
-	postgresGateGuardSHA256     = "2ab48514d226ef7e6066db267155c9112d11fdad008f99872cd9ebf09e8b6b7d"
+	postgresGateGuardSHA256     = "b8d700e02a82d2e2d86b1d8c16adace4f73aebe724a4f8d4f67ef6ed0b6fcfa1"
 	postgresRunGuardSHA256      = "e4079f7bd72fdc56ca448337a76a1e5b7898c7ab84ebb9d066ba32b23bd6f852"
-	postgresOutcomeGuardSHA256  = "39afab5b45c72037bacdb837566f089ff897510eaf0ddb02afabfa3bdfefa862"
+	postgresOutcomeGuardSHA256  = "860b1bfe840f2a191c7b5ad2b4f015eb72627e4f82620e69ab5ca751c00ca95d"
 	postgresGateBaseGuardSHA256 = "cb6f810d651f030beab420660de27bde704bbb44f1cef54bf795875f08edeede"
 	postgresRunBaseGuardSHA256  = "f0ba35ee52cfaf6035b9afffa4eea52a568300e61735e4756b968e6f088c01ef"
 )

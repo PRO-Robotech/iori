@@ -61,4 +61,23 @@ func TestPostgresJobTrustedReservationRequiresExactFreshPolicy(t *testing.T) {
 	if err != nil || dispatch || replayed != entry {
 		t.Fatalf("reservation replay = %+v, %t, %v", replayed, dispatch, err)
 	}
+	const nativeUID = "run-uid"
+	if _, err := first.Resolve(ctx, ticket, Physical{UID: nativeUID, Kind: PhysicalRun}); err != nil {
+		t.Fatal(err)
+	}
+	outcome := TerminalOutcome{State: Succeeded, RuntimeImageDigest: ticket.ImageDigest,
+		ExecutionEvidenceRef: "execution", OutcomeRef: "outcome", CompletedAt: time.Now().UTC().Add(-time.Second)}
+	if _, err := second.RecordOutcome(ctx, open, ticket, nativeUID, outcome); !errors.Is(err, ErrDenied) {
+		t.Fatalf("declared image index was accepted in place of its native manifest: %v", err)
+	}
+	if pending, err := first.Pending(ctx, gate.Scope); err != nil || len(pending) != 1 || pending[0].Ticket != ticket {
+		t.Fatalf("unproved terminal runtime image released the trusted run: %+v (%v)", pending, err)
+	}
+	outcome.RuntimeImageDigest = admission.ManifestDigest
+	if _, err := second.RecordOutcome(ctx, open, ticket, nativeUID, outcome); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := first.Pending(ctx, gate.Scope); err != nil || len(pending) != 0 {
+		t.Fatalf("proved terminal runtime image did not release the trusted run: %+v (%v)", pending, err)
+	}
 }
