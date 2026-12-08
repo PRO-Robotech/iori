@@ -434,7 +434,7 @@ func comparisonHash(base int64, canonical []byte) []byte {
 func (s *Service) checkImages(ctx context.Context, env store.Environment, original, normalized *ioriv1.ApplicationSpec, prefix string) (time.Time, error) {
 	component, usableUntil, err := s.manifests.CheckWithEvidence(ctx, env, normalized)
 	if err != nil {
-		return time.Time{}, apierror.Dependency()
+		return time.Time{}, apierror.DependencyFor(apierror.SourceOCIResolver, err)
 	}
 	if component == "" {
 		proofRequired := env.TrustedBuild != (store.TrustedBuildPolicy{})

@@ -15,6 +15,7 @@ type DependencySource string
 
 const (
 	SourceKaname           DependencySource = "kaname"
+	SourceOCIResolver      DependencySource = "oci_resolver"
 	SourceRouteResolver    DependencySource = "route_resolver"
 	SourceDatabaseResolver DependencySource = "database_resolver"
 	SourcePostgreSQL       DependencySource = "postgresql"

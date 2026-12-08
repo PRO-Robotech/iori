@@ -71,7 +71,7 @@ func TestAPIRuntime(t *testing.T) {
 	publicToken := runtimeToken(t, runtimePublic)
 	privateToken := runtimeToken(t, runtimePrivate)
 	dualToken := runtimeToken(t, []string{runtimePublic, runtimePrivate})
-	var publicRevoked, kanameOffline, walOffline atomic.Bool
+	var publicRevoked, kanameOffline, walOffline, ociOffline atomic.Bool
 	introspection := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/internal/tokens/introspect" || r.ParseForm() != nil {
 			http.NotFound(w, r)
@@ -116,7 +116,7 @@ func TestAPIRuntime(t *testing.T) {
 			PublicCertificate: serverCert, PrivateCertificate: serverCert, ShutdownTimeout: 2 * time.Second,
 		},
 	}
-	owners := runtimeOwners{}
+	owners := runtimeOwners{ociOffline: &ociOffline}
 	reservation, err := vault.repository.GetRegistration(ctx, store.ConfirmEnvironmentRPC, runtimeEnv)
 	if err != nil {
 		t.Fatal(err)
@@ -300,6 +300,29 @@ func TestAPIRuntime(t *testing.T) {
 	list(publicToken, codes.Unauthenticated)
 	list(dualToken, codes.Unauthenticated)
 
+	t.Run("oci_resolver_outage", func(t *testing.T) {
+		var before struct {
+			Precondition string `json:"writePrecondition"`
+		}
+		code, body := runtimeRefRequest(t, public, http.MethodGet, path, publicToken, "", "")
+		if code != http.StatusOK || json.Unmarshal(body, &before) != nil || before.Precondition == "" {
+			t.Fatalf("could not read deployment precondition, HTTP %d (%s)", code, body)
+		}
+		ociOffline.Store(true)
+		defer ociOffline.Store(false)
+		for _, tc := range []struct{ suffix, key, body string }{
+			{":validateSpec", "", runtimeReferenceDeclaration},
+			{":replaceSpec", "runtime-o04-oci-offline", fmt.Sprintf(`{"writePrecondition":%q,"spec":%s}`, before.Precondition, runtimeReferenceDeclaration)},
+		} {
+			code, body := runtimeRefRequest(t, public, http.MethodPost, path+tc.suffix, publicToken, tc.key, tc.body)
+			if code != http.StatusServiceUnavailable || !strings.Contains(string(body), "DEPENDENCY_UNAVAILABLE") ||
+				!strings.Contains(string(body), "retry_same_request") || strings.Contains(string(body), "oci_resolver") ||
+				strings.Contains(string(body), "synthetic OCI resolver outage") {
+				t.Fatalf("%s exposed an incorrect outage response, HTTP %d (%s)", tc.suffix, code, body)
+			}
+		}
+	})
+
 	t.Run("operations_metrics", func(t *testing.T) {
 		kanameOffline.Store(true)
 		request(publicToken, http.StatusServiceUnavailable)
@@ -340,6 +363,8 @@ func TestAPIRuntime(t *testing.T) {
 			`iori_http_dependency_unavailable_total{dependency="kaname",rpc="/kacho.cloud.iori.v1.EnvironmentService/Get"} 2`,
 			`iori_http_dependency_unavailable_total{dependency="kaname",rpc="/kacho.cloud.iori.v1.EnvironmentService/ValidateSpec"} 1`,
 			`iori_http_dependency_unavailable_total{dependency="wal_authority",rpc="/kacho.cloud.iori.v1.EnvironmentService/Get"} 1`,
+			`iori_http_dependency_unavailable_total{dependency="oci_resolver",rpc="/kacho.cloud.iori.v1.EnvironmentService/ValidateSpec"} 1`,
+			`iori_http_dependency_unavailable_total{dependency="oci_resolver",rpc="/kacho.cloud.iori.v1.EnvironmentService/ReplaceSpec"} 1`,
 			`iori_http_dependency_unavailable_total{dependency="route_resolver",rpc="/kacho.cloud.iori.v1.EnvironmentService/ValidateSpec"} 2`,
 			`iori_http_dependency_unavailable_total{dependency="route_resolver",rpc="/kacho.cloud.iori.v1.EnvironmentService/ReplaceSpec"} 1`,
 			`iori_http_dependency_unavailable_total{dependency="database_resolver",rpc="/kacho.cloud.iori.v1.EnvironmentService/ValidateSpec"} 1`,
@@ -416,9 +441,13 @@ type runtimeOwners struct {
 	service.RegistrationReader
 	service.AssignmentPlanAuthority
 	statusevidence.Authority
+	ociOffline *atomic.Bool
 }
 
-func (runtimeOwners) CheckWithEvidence(context.Context, store.Environment, *ioriv1.ApplicationSpec) (string, time.Time, error) {
+func (r runtimeOwners) CheckWithEvidence(context.Context, store.Environment, *ioriv1.ApplicationSpec) (string, time.Time, error) {
+	if r.ociOffline != nil && r.ociOffline.Load() {
+		return "", time.Time{}, errors.New("synthetic OCI resolver outage")
+	}
 	return "", time.Time{}, nil
 }
 
