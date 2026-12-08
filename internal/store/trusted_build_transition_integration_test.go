@@ -67,7 +67,27 @@ func testLegacyTrustedBuildTransition(t *testing.T, repo *Store, admin, runtime 
 		t.Fatalf("stale desired revision was staged: %v", err)
 	}
 	var stagedAt time.Time
-	if err := admin.QueryRow(ctx, stage, append(address.args(), 1)...).Scan(&stagedAt); err != nil {
+	if err := pgx.BeginFunc(ctx, admin, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SET LOCAL ROLE iori_owner;`); err != nil {
+			return err
+		}
+		unrelated := Address{"unrelated-account", "unrelated-project", "unrelated-app", "unrelated-env"}
+		if err := scopeTransaction(ctx, tx, unrelated); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, stage, append(address.args(), 1)...).Scan(&stagedAt); err != nil {
+			return err
+		}
+		var account, project string
+		if err := tx.QueryRow(ctx, `SELECT current_setting('iori.account_id'), current_setting('iori.project_id')`).
+			Scan(&account, &project); err != nil {
+			return err
+		}
+		if account != unrelated.AccountID || project != unrelated.ProjectID {
+			t.Fatalf("staging changed caller scope: %q/%q", account, project)
+		}
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	for _, scope := range []Address{address, {"fixture-account", "legacy-project", "legacy-app", "legacy-environment"}} {
@@ -123,6 +143,9 @@ func testLegacyTrustedBuildTransition(t *testing.T, repo *Store, admin, runtime 
 				return false, err
 			}
 			decision.ExpectedRevision = 1
+			if err := bindManifestEvidence(ctx, tx, next, decision.TrustedBuildUsableUntil); err != nil {
+				return false, err
+			}
 			_, err = save(ctx, tx, next, current, decision)
 			return true, err
 		})

@@ -77,7 +77,6 @@ CREATE FUNCTION iori.stage_trusted_build_transition(
     old_assignment_generation bigint, desired_revision bigint, policy_id text, policy_revision text, policy_digest text
 ) RETURNS timestamptz
 LANGUAGE plpgsql STRICT SECURITY DEFINER SET search_path = pg_catalog
-SET iori.account_id = '' SET iori.project_id = ''
 AS $function$
 DECLARE
     env iori.environments%ROWTYPE;
@@ -85,14 +84,20 @@ DECLARE
     intent iori.trusted_build_transitions%ROWTYPE;
     local_confirmed boolean;
     current_revision bigint;
+    caller_account text := pg_catalog.current_setting('iori.account_id', true);
+    caller_project text := pg_catalog.current_setting('iori.project_id', true);
 BEGIN
     IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
         RAISE invalid_transaction_state USING MESSAGE = 'trusted-build staging requires READ COMMITTED';
     END IF;
+    -- Set the exact scope for the existing parent/Environment lock, then
+    -- restore the caller's transaction scope while retaining the row lock.
     PERFORM pg_catalog.set_config('iori.account_id', target_account, true),
         pg_catalog.set_config('iori.project_id', target_project, true);
     SELECT l.confirmed INTO local_confirmed
     FROM iori.lock_environment(target_account, target_project, target_application, target_environment) AS l;
+    PERFORM pg_catalog.set_config('iori.account_id', COALESCE(caller_account, ''), true),
+        pg_catalog.set_config('iori.project_id', COALESCE(caller_project, ''), true);
     IF local_confirmed IS DISTINCT FROM true THEN
         RAISE check_violation USING CONSTRAINT = 'trusted_build_transition_basis', MESSAGE = 'confirmed Environment required';
     END IF;
