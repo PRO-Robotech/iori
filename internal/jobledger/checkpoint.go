@@ -35,26 +35,52 @@ func (o *Owner) MeasureClosed(ctx context.Context, gate Gate) (ClosedFence, erro
 	return checkpoint, nil
 }
 
-// AttestClosed uses a signer installed for this owner's jobs target. The
-// installation keeps previously fenced Kubernetes names and namespaces
-// protected throughout the interval recorded by the journal.
+// AttestClosed binds the WAL-confirmed closed fence to the current assignment.
+// During a policy transition it also binds the exact authoritative intent.
 func (o *Owner) AttestClosed(ctx context.Context, gate Gate, observedAt time.Time, signer *fenceproof.Signer) (fenceproof.Proof, error) {
-	if signer == nil {
+	if !o.validGate(gate, false) {
+		return fenceproof.Proof{}, ErrInvalid
+	}
+	intent, err := o.authority.ReadFenceTransition(ctx, gate)
+	if err != nil {
+		return fenceproof.Proof{}, err
+	}
+	if (intent == nil && signer == nil) || (intent != nil && o.transitionSigner == nil) {
 		return fenceproof.Proof{}, ErrUnavailable
 	}
-	checkpoint, err := o.MeasureClosed(ctx, gate)
+	var transition fenceproof.TransitionIntent
+	if intent != nil {
+		transition = *intent
+	}
+	checkpoint, err := o.journal.ReadClosedFence(ctx, gate)
 	if err != nil {
 		return fenceproof.Proof{}, err
 	}
 	if !checkpoint.Covers(gate, observedAt) {
 		return fenceproof.Proof{}, ErrStale
 	}
+	current, err := o.authority.ReadFenceTransition(ctx, gate)
+	if err != nil {
+		return fenceproof.Proof{}, err
+	}
+	if (current == nil) != (intent == nil) || (current != nil && *current != transition) {
+		return fenceproof.Proof{}, ErrStale
+	}
+	if ctx.Err() != nil {
+		return fenceproof.Proof{}, ErrUnavailable
+	}
 	attempt := fenceproof.Attempt{
 		Address: fenceproof.Address(gate.Scope.Address), Generation: gate.Pair.Generation, Revision: gate.Pair.Revision,
 		TargetsDigest: gate.Pair.TargetsDigest, RequestedAt: checkpoint.ReadyAt, ObservedAt: observedAt,
 		Kind: "jobs", TargetID: gate.Scope.TargetID, Mechanism: FenceMechanism, EvidenceRef: checkpoint.EvidenceRef,
 	}
-	proof, err := signer.Sign(time.Now(), attempt)
+	now := time.Now()
+	var proof string
+	if intent == nil {
+		proof, err = signer.Sign(now, attempt)
+	} else {
+		proof, err = o.transitionSigner.Sign(now, transition, attempt)
+	}
 	if err != nil {
 		return fenceproof.Proof{}, ErrUnavailable
 	}
@@ -65,7 +91,10 @@ func (o *Owner) AttestClosed(ctx context.Context, gate Gate, observedAt time.Tim
 }
 
 // ReadClosedFence fixes the first ready observation of this closed epoch under
-// the same lock as the gate transitions. A later call extends only MeasuredAt.
+// the same lock as gate transitions. Each prior run must either have a retained
+// native name fence or a verified terminal outcome. Both are immutable in the
+// journal, and Kubernetes admission protects occupation of the reserved name.
+// A later call extends only MeasuredAt and requires fresh remote WAL confirmation.
 func (s *Postgres) ReadClosedFence(ctx context.Context, gate Gate) (ClosedFence, error) {
 	if !gate.valid() || gate.Open {
 		return ClosedFence{}, ErrInvalid

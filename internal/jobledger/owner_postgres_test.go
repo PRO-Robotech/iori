@@ -262,3 +262,134 @@ func TestPostgresJobClosedCheckpointAndSignedEvidence(t *testing.T) {
 		t.Fatalf("successor reused a closed checkpoint: %+v, %v", updated, err)
 	}
 }
+
+func TestPostgresJobTransitionAttestsOnlyCurrentWALConfirmedFence(t *testing.T) {
+	config, _ := postgresJobLedgerFixture(t)
+	wal := new(postgresJobLedgerWAL)
+	first := openPostgresJobLedger(t, config, wal)
+	second := openPostgresJobLedger(t, config, wal)
+	previous, fixture := postgresJobTestTicket("transition")
+	previous.Scope.Address.ApplicationID = "iap-00000000000000001"
+	previous.Scope.Address.EnvironmentID = "ien-00000000000000001"
+	fixture.Key.Address = previous.Scope.Address
+	openPostgresJobGate(t, first, previous)
+	previous.Open = true
+	base := fixtureAuthority{}
+	ctx := t.Context()
+	plan, admission, err := base.Plan(ctx, previous, fixture.Key, fixture.DefinitionDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket, _, err := renderTicket(previous, fixture.Key, fixture.DefinitionDigest, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, dispatch, err := first.Reserve(ctx, ticket, admission); err != nil || !dispatch {
+		t.Fatalf("reserve predecessor = %t, %v", dispatch, err)
+	}
+	gate := previous
+	gate.Open = false
+	gate.Pair.Generation++
+	intent := fenceproof.TransitionIntent{
+		InstallationID: gate.Scope.InstallationID, Address: fenceproof.Address(gate.Scope.Address),
+		NextPolicy:                   fenceproof.TransitionPolicy{ID: "builder", Revision: "v1", Digest: fixture.DefinitionDigest, Generation: 1},
+		PreviousAssignmentGeneration: previous.Pair.Generation, SuccessorGeneration: gate.Pair.Generation,
+		DesiredRevision: gate.Pair.Revision, TargetsDigest: gate.Pair.TargetsDigest,
+		ControllerSubjectID: gate.ControllerID, AssignmentOperationID: "ior-transition",
+	}
+	current := intent
+	reads := 0
+	authority := transitionJobAuthority{read: func(_ context.Context, requested Gate) (*fenceproof.TransitionIntent, error) {
+		if requested != gate {
+			t.Fatalf("authority read for %+v, want %+v", requested, gate)
+		}
+		reads++
+		value := current
+		return &value, nil
+	}}
+	owner, err := NewOwner(gate.Scope, second, new(fixtureBackend), authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := fenceproof.Scope{Kind: "jobs", TargetID: gate.Scope.TargetID, Mechanism: FenceMechanism}
+	ordinaryKey := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
+	ordinary, err := fenceproof.NewSigner("job-transition", "jobs", "v1", ordinaryKey, []fenceproof.Scope{scope})
+	if err != nil {
+		t.Fatal(err)
+	}
+	transition, err := fenceproof.NewTransitionSigner(gate.Scope.InstallationID, "job-transition", "jobs", "v2", private, []fenceproof.Scope{scope})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Close(ctx, gate); err != nil {
+		t.Fatal(err)
+	}
+	if proof, err := owner.AttestClosed(ctx, gate, time.Now().Truncate(time.Millisecond), ordinary); !errors.Is(err, ErrUnavailable) || proof.Attestation != "" {
+		t.Fatalf("missing transition key emitted evidence: %+v, %v", proof, err)
+	}
+	owner = owner.WithTransitionSigner(transition)
+	if proof, err := owner.AttestClosed(ctx, gate, time.Now().Truncate(time.Millisecond), ordinary); !errors.Is(err, ErrDenied) || proof.Attestation != "" {
+		t.Fatalf("unresolved predecessor emitted evidence: %+v, %v", proof, err)
+	}
+	fenced, err := owner.Seal(ctx, gate, fixture.Key)
+	if err != nil || fenced.State != Fenced || fenced.Object.Kind != PhysicalFence {
+		t.Fatalf("retained sentinel = %+v, %v", fenced, err)
+	}
+	checkpoint, err := owner.MeasureClosed(ctx, gate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed := checkpoint.ReadyAt.Truncate(time.Millisecond).Add(time.Millisecond)
+	if delay := time.Until(observed); delay > 0 {
+		time.Sleep(delay)
+	}
+	reads = 0
+	wal.reject.Store(true)
+	if proof, err := owner.AttestClosed(ctx, gate, observed, ordinary); !errors.Is(err, ErrUnavailable) || proof.Attestation != "" || reads != 1 {
+		t.Fatalf("old checkpoint bypassed current WAL: %+v, %v; target reads %d", proof, err, reads)
+	}
+	wal.reject.Store(false)
+	reads = 0
+	owner.authority = transitionJobAuthority{read: func(ctx context.Context, gate Gate) (*fenceproof.TransitionIntent, error) {
+		if reads == 1 {
+			current.AssignmentOperationID = "ior-superseded"
+		}
+		return authority.ReadFenceTransition(ctx, gate)
+	}}
+	if proof, err := owner.AttestClosed(ctx, gate, observed, ordinary); !errors.Is(err, ErrStale) || proof.Attestation != "" || reads != 2 {
+		t.Fatalf("changed intent emitted evidence: %+v, %v; target reads %d", proof, err, reads)
+	}
+	owner.authority, current = authority, intent
+	proof, err := owner.AttestClosed(ctx, gate, observed, ordinary)
+	if err != nil || proof.EvidenceRef != checkpoint.EvidenceRef {
+		t.Fatalf("transition evidence = %+v, %v", proof, err)
+	}
+	verifier, err := fenceproof.NewTransitionVerifier(gate.Scope.InstallationID, "job-transition", []fenceproof.TrustedKey{{
+		Issuer: "jobs", KeyID: "v2", PublicKey: public, Scopes: []fenceproof.Scope{scope},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempt := fenceproof.Attempt{
+		Address: intent.Address, Generation: gate.Pair.Generation, Revision: gate.Pair.Revision, TargetsDigest: gate.Pair.TargetsDigest,
+		ObservedAt: observed, RequestedAt: checkpoint.ReadyAt, Kind: scope.Kind, TargetID: scope.TargetID,
+		Mechanism: scope.Mechanism, EvidenceRef: checkpoint.EvidenceRef,
+	}
+	verified, err := verifier.Verify(proof.Attestation, time.Now(), intent, attempt)
+	if err != nil || verified.Type != fenceproof.TransitionType {
+		t.Fatalf("verify trusted-build Job proof = %+v, %v", verified, err)
+	}
+}
+
+type transitionJobAuthority struct {
+	fixtureAuthority
+	read func(context.Context, Gate) (*fenceproof.TransitionIntent, error)
+}
+
+func (a transitionJobAuthority) ReadFenceTransition(ctx context.Context, gate Gate) (*fenceproof.TransitionIntent, error) {
+	return a.read(ctx, gate)
+}

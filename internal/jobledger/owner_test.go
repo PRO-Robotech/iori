@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
@@ -442,6 +443,10 @@ func (a *failingSealAuthority) AuthorizeGate(_ context.Context, action Action, _
 }
 
 func (fixtureAuthority) AuthorizeGate(context.Context, Action, Gate) error { return nil }
+
+func (fixtureAuthority) ReadFenceTransition(context.Context, Gate) (*fenceproof.TransitionIntent, error) {
+	return nil, nil
+}
 
 func (fixtureAuthority) AuthorizeOpen(_ context.Context, gate Gate, _ BarrierSubmission) (OpeningPermit, error) {
 	return OpeningPermit{ExpiresAt: time.Now().UTC().Add(time.Minute).Truncate(time.Second),

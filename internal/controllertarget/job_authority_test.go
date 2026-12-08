@@ -304,6 +304,8 @@ func TestJobAuthorityRequiresExplicitBaseForOpeningAndNewDispatch(t *testing.T) 
 		return nil, jobledger.ErrUnavailable
 	})
 	authority := installedJobAuthority(t, cfg)
+	returnToBase := jobTransitionMessage(closed)
+	returnToBase.PreviousPolicy, returnToBase.NextPolicy = returnToBase.NextPolicy, &ioriv1.TrustedBuildPolicyEpoch{Generation: 2}
 	for _, tc := range []struct {
 		name  string
 		state *ioriv1.TrustedBuildState
@@ -314,6 +316,8 @@ func TestJobAuthorityRequiresExplicitBaseForOpeningAndNewDispatch(t *testing.T) 
 		{"pending policy", &ioriv1.TrustedBuildState{Mode: "closed", AssignmentGeneration: closed.Pair.Generation}, jobledger.ErrDenied},
 		{"published trusted policy", &ioriv1.TrustedBuildState{Mode: "trusted", PolicyId: "production", PolicyRevision: "v1",
 			Generation: 1, PolicyDigest: jobAuthorityDigest, AssignmentGeneration: closed.Pair.Generation}, jobledger.ErrDenied},
+		{"published base with a bound transition", &ioriv1.TrustedBuildState{Mode: "base", Generation: 2,
+			AssignmentGeneration: closed.Pair.Generation, Transition: returnToBase}, jobledger.ErrDenied},
 		{"wrong assignment generation", &ioriv1.TrustedBuildState{Mode: "base", AssignmentGeneration: closed.Pair.Generation + 1}, jobledger.ErrUnavailable},
 		{"negative policy generation", &ioriv1.TrustedBuildState{Mode: "base", AssignmentGeneration: closed.Pair.Generation, Generation: -1}, jobledger.ErrUnavailable},
 		{"unexpected policy identity", &ioriv1.TrustedBuildState{Mode: "base", AssignmentGeneration: closed.Pair.Generation, PolicyId: "production"}, jobledger.ErrUnavailable},
@@ -352,6 +356,69 @@ func TestJobAuthorityRequiresExplicitBaseForOpeningAndNewDispatch(t *testing.T) 
 	}
 	if err := authority.AuthorizeDispatch(t.Context(), jobledger.BaseAdmission{Gate: open}, key, definition); !errors.Is(err, jobledger.ErrStale) {
 		t.Fatalf("old base admission reached dispatch: %v", err)
+	}
+}
+
+func TestJobAuthorityReadsOnlyExactPendingFenceTransition(t *testing.T) {
+	cfg, target, gate, _, _ := jobAuthorityFixture(t)
+	authority := installedJobAuthority(t, cfg)
+	if intent, err := authority.ReadFenceTransition(t.Context(), gate); err != nil || intent != nil {
+		t.Fatalf("ordinary assignment = %+v, %v", intent, err)
+	}
+	target.Target.Mode = "pending_barrier"
+	target.TrustedBuildState.Mode = "closed"
+	target.TrustedBuildState.Transition = jobTransitionMessage(gate)
+	want := fenceproof.TransitionIntent{
+		InstallationID: gate.Scope.InstallationID, Address: fenceproof.Address(gate.Scope.Address),
+		NextPolicy:                   fenceproof.TransitionPolicy{ID: "builder", Revision: "v1", Digest: jobAuthorityDigest, Generation: 1},
+		PreviousAssignmentGeneration: gate.Pair.Generation - 1, SuccessorGeneration: gate.Pair.Generation,
+		DesiredRevision: gate.Pair.Revision, TargetsDigest: gate.Pair.TargetsDigest,
+		ControllerSubjectID: gate.ControllerID, AssignmentOperationID: "ior-binding",
+	}
+	if intent, err := authority.ReadFenceTransition(t.Context(), gate); err != nil || intent == nil || *intent != want {
+		t.Fatalf("pending assignment = %+v, %v", intent, err)
+	}
+	source := cfg.Targets.(*targetFixture)
+	for _, tc := range []struct {
+		name   string
+		change func(*ioriv1.ControllerTarget)
+	}{
+		{"foreign scope", func(c *ioriv1.ControllerTarget) { c.Target.Address.ProjectId = "another-project" }},
+		{"foreign inventory", func(c *ioriv1.ControllerTarget) { c.ProtectedTargets[0].TargetId = "different-target" }},
+		{"foreign controller", func(c *ioriv1.ControllerTarget) {
+			c.TrustedBuildState.Transition.ControllerSubjectId = "another-controller"
+		}},
+		{"foreign policy epoch", func(c *ioriv1.ControllerTarget) { c.TrustedBuildState.Transition.PreviousPolicy.Generation++ }},
+		{"foreign revision", func(c *ioriv1.ControllerTarget) { c.TrustedBuildState.Transition.Revision++ }},
+		{"missing transition", func(c *ioriv1.ControllerTarget) { c.TrustedBuildState.Transition = nil }},
+		{"already published base", func(c *ioriv1.ControllerTarget) {
+			c.Target.Mode, c.TrustedBuildState.Mode = "active", "base"
+			c.TrustedBuildState.Generation = 2
+			transition := c.TrustedBuildState.Transition
+			transition.PreviousPolicy, transition.NextPolicy = transition.NextPolicy, &ioriv1.TrustedBuildPolicyEpoch{Generation: 2}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source.reply = proto.CloneOf(target)
+			tc.change(source.reply)
+			if intent, err := authority.ReadFenceTransition(t.Context(), gate); err == nil || intent != nil {
+				t.Fatalf("altered target = %+v, %v", intent, err)
+			}
+		})
+	}
+	if err := authority.AuthorizeGate(t.Context(), jobledger.SealRun, gate); err != nil {
+		t.Fatalf("active transition blocked drain/read authority: %v", err)
+	}
+}
+
+func jobTransitionMessage(gate jobledger.Gate) *ioriv1.TrustedBuildTransition {
+	return &ioriv1.TrustedBuildTransition{
+		PreviousPolicy: &ioriv1.TrustedBuildPolicyEpoch{},
+		NextPolicy: &ioriv1.TrustedBuildPolicyEpoch{PolicyId: "builder", PolicyRevision: "v1",
+			PolicyDigest: jobAuthorityDigest, Generation: 1},
+		PredecessorAssignmentGeneration: gate.Pair.Generation - 1, SuccessorAssignmentGeneration: gate.Pair.Generation,
+		Revision: gate.Pair.Revision, ProtectedTargetsDigest: gate.Pair.TargetsDigest,
+		ControllerSubjectId: gate.ControllerID, AssignmentOperationId: "ior-binding",
 	}
 }
 

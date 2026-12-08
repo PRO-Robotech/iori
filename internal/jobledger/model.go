@@ -177,12 +177,15 @@ type Plan struct {
 }
 
 // Authority authenticates the exact controller and signed target inventory.
+// ReadFenceTransition verifies a closed fence attempt and returns the exact
+// policy transition or nil for ordinary assignment fencing.
 // AuthorizeOpen verifies the complete signed barrier for the exact current pair.
 // SealRun additionally requires authority to close the predecessor's slots.
 // Plan returns the approved render and policy admission for a new dispatch.
 // AuthorizeRun also serves readback and historical outcome authorization.
 type Authority interface {
 	AuthorizeGate(context.Context, Action, Gate) error
+	ReadFenceTransition(context.Context, Gate) (*fenceproof.TransitionIntent, error)
 	AuthorizeOpen(context.Context, Gate, BarrierSubmission) (OpeningPermit, error)
 	AuthorizeRun(context.Context, Gate, Key, string) error
 	Plan(context.Context, Gate, Key, string) (Plan, BaseAdmission, error)

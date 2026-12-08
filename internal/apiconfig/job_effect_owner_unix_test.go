@@ -7,8 +7,11 @@ package apiconfig
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +27,37 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
+
+func TestJobEffectOwnerLoadsDedicatedTransitionSigner(t *testing.T) {
+	directory := protectedFixtureDir(t)
+	public, ordinary, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, transition, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := jobEffectConfiguration{InstallationID: "installed", TargetID: "job-target",
+		Proofs: AssignmentProof{Audience: "job-audience", Keys: []ProofKey[FenceScope]{{
+			Issuer: "job-owner", KeyID: "ordinary", PublicKey: base64.RawURLEncoding.EncodeToString(public),
+			Scopes: []FenceScope{{Kind: "jobs", TargetID: "job-target", Mechanism: jobledger.FenceMechanism}},
+		}}},
+		Signer: effectSigner{Issuer: "job-owner", KeyID: "ordinary", SeedFile: writeFile(t, directory, "job-ordinary-seed", ordinary.Seed(), 0400)},
+	}
+	if verifier, signer, cutover, err := cfg.proofTrust(); err != nil || verifier == nil || signer == nil || cutover != nil {
+		t.Fatalf("ordinary profile did not load: %v", err)
+	}
+	cfg.TransitionSigner = &effectSigner{Issuer: "job-owner", KeyID: "policy-cutover",
+		SeedFile: writeFile(t, directory, "job-transition-seed", transition.Seed(), 0400)}
+	if _, _, cutover, err := cfg.proofTrust(); err != nil || cutover == nil {
+		t.Fatalf("dedicated transition profile did not load: %v", err)
+	}
+	cfg.TransitionSigner.SeedFile = writeFile(t, directory, "job-copied-seed", ordinary.Seed(), 0400)
+	if _, _, cutover, err := cfg.proofTrust(); err == nil || cutover != nil {
+		t.Fatal("ordinary key material was accepted as a transition key")
+	}
+}
 
 func TestJobAdmissionListenerPinsKubernetesAPIServer(t *testing.T) {
 	const apiServerURI = "spiffe://installed.test/kubernetes/apiserver"

@@ -24,7 +24,7 @@ func (a *JobAuthority) AuthorizeOpen(ctx context.Context, gate jobledger.Gate, s
 	if err != nil {
 		return jobledger.OpeningPermit{}, err
 	}
-	admission, err := jobBaseAdmission(gate, target.policy)
+	admission, err := jobBaseAdmission(gate, target.GetTrustedBuildState())
 	if err != nil {
 		return jobledger.OpeningPermit{}, err
 	}
@@ -69,7 +69,7 @@ func (a *JobAuthority) AuthorizeOpen(ctx context.Context, gate jobledger.Gate, s
 	if err != nil {
 		return jobledger.OpeningPermit{}, err
 	}
-	if err := confirmJobBaseAdmission(admission, readback.policy); err != nil {
+	if err := confirmJobBaseAdmission(admission, readback.GetTrustedBuildState()); err != nil {
 		return jobledger.OpeningPermit{}, err
 	}
 	if !time.Now().Before(expires) {

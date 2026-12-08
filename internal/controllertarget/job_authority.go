@@ -88,6 +88,23 @@ func (a *JobAuthority) AuthorizeGate(ctx context.Context, action jobledger.Actio
 	return err
 }
 
+// ReadFenceTransition verifies the exact fence attempt against authenticated
+// GetTarget. Only a bound pending policy transition permits a v2 attestation.
+func (a *JobAuthority) ReadFenceTransition(ctx context.Context, gate jobledger.Gate) (*fenceproof.TransitionIntent, error) {
+	if gate.Open {
+		return nil, jobledger.ErrInvalid
+	}
+	target, err := a.freshJobTarget(ctx, gate, true)
+	if err != nil {
+		return nil, err
+	}
+	intent, err := pendingTransition(target.ControllerTarget, gate.Scope.InstallationID, gate.Scope.Address, gate.ControllerID)
+	if err != nil {
+		return nil, jobledger.ErrDenied
+	}
+	return intent, nil
+}
+
 func (a *JobAuthority) AuthorizeRun(ctx context.Context, gate jobledger.Gate, key jobledger.Key, definition string) error {
 	_, _, _, err := a.jobDefinition(ctx, gate, key, definition)
 	return err
@@ -167,7 +184,7 @@ func (a *JobAuthority) Plan(ctx context.Context, gate jobledger.Gate, key jobled
 	if err != nil {
 		return jobledger.Plan{}, jobledger.BaseAdmission{}, err
 	}
-	if err := confirmJobBaseAdmission(admission, readback.policy); err != nil {
+	if err := confirmJobBaseAdmission(admission, readback.GetTrustedBuildState()); err != nil {
 		return jobledger.Plan{}, jobledger.BaseAdmission{}, err
 	}
 	if !proto.Equal(readback.current, current) {
@@ -199,7 +216,7 @@ func (a *JobAuthority) jobDefinition(ctx context.Context, gate jobledger.Gate, k
 	if query.DefinitionDigest != definition {
 		return JobPlanQuery{}, "", nil, jobledger.ErrConflict
 	}
-	return query, digest, target.policy, nil
+	return query, digest, target.GetTrustedBuildState(), nil
 }
 
 func selectJobDefinition(gate jobledger.Gate, componentID string, current *ioriv1.SpecSnapshot, inventory []store.FenceTarget) (JobPlanQuery, string, error) {
@@ -235,9 +252,9 @@ func selectJobDefinition(gate jobledger.Gate, componentID string, current *ioriv
 }
 
 type verifiedJobTarget struct {
+	*ioriv1.ControllerTarget
 	current   *ioriv1.SpecSnapshot
 	inventory []store.FenceTarget
-	policy    *ioriv1.TrustedBuildState
 }
 
 func confirmJobBaseAdmission(previous jobledger.BaseAdmission, policy *ioriv1.TrustedBuildState) error {
@@ -252,6 +269,9 @@ func confirmJobBaseAdmission(previous jobledger.BaseAdmission, policy *ioriv1.Tr
 }
 
 func jobBaseAdmission(gate jobledger.Gate, state *ioriv1.TrustedBuildState) (jobledger.BaseAdmission, error) {
+	if state.GetTransition() != nil {
+		return jobledger.BaseAdmission{}, jobledger.ErrDenied
+	}
 	switch state.GetMode() {
 	case "closed", "trusted":
 		return jobledger.BaseAdmission{}, jobledger.ErrDenied
@@ -282,7 +302,7 @@ func (a *JobAuthority) freshJobTarget(ctx context.Context, gate jobledger.Gate, 
 	if err != nil {
 		return verifiedJobTarget{}, err
 	}
-	return verifiedJobTarget{current: current, inventory: inventory, policy: target.GetTrustedBuildState()}, nil
+	return verifiedJobTarget{ControllerTarget: target, current: current, inventory: inventory}, nil
 }
 
 func (a *JobAuthority) readJobTarget(ctx context.Context) (*ioriv1.ControllerTarget, error) {

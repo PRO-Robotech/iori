@@ -25,24 +25,25 @@ import (
 )
 
 type jobEffectConfiguration struct {
-	Version        int                  `json:"version"`
-	InstallationID string               `json:"installationId"`
-	OwnerID        string               `json:"ownerId"`
-	TargetID       string               `json:"targetId"`
-	Timeout        Duration             `json:"timeout"`
-	Control        ControllerListener   `json:"control"`
-	Reader         jobOwnerListener     `json:"reader"`
-	ActiveRunPeers []string             `json:"activeRunPeers,omitempty"`
-	Webhook        *jobAdmissionProfile `json:"webhook,omitempty"`
-	Controller     effectController     `json:"controller"`
-	Slot           jobOwnerSlot         `json:"slot"`
-	Kubernetes     jobOwnerKubernetes   `json:"kubernetes"`
-	Authority      jobAuthorityProfile  `json:"authority"`
-	PlanAuthority  *ReadOwner           `json:"planAuthority,omitempty"`
-	Proofs         AssignmentProof      `json:"proofs"`
-	Signer         effectSigner         `json:"signer"`
-	Database       Database             `json:"database"`
-	WAL            WALConfig            `json:"wal"`
+	Version          int                  `json:"version"`
+	InstallationID   string               `json:"installationId"`
+	OwnerID          string               `json:"ownerId"`
+	TargetID         string               `json:"targetId"`
+	Timeout          Duration             `json:"timeout"`
+	Control          ControllerListener   `json:"control"`
+	Reader           jobOwnerListener     `json:"reader"`
+	ActiveRunPeers   []string             `json:"activeRunPeers,omitempty"`
+	Webhook          *jobAdmissionProfile `json:"webhook,omitempty"`
+	Controller       effectController     `json:"controller"`
+	Slot             jobOwnerSlot         `json:"slot"`
+	Kubernetes       jobOwnerKubernetes   `json:"kubernetes"`
+	Authority        jobAuthorityProfile  `json:"authority"`
+	PlanAuthority    *ReadOwner           `json:"planAuthority,omitempty"`
+	Proofs           AssignmentProof      `json:"proofs"`
+	Signer           effectSigner         `json:"signer"`
+	TransitionSigner *effectSigner        `json:"transitionSigner,omitempty"`
+	Database         Database             `json:"database"`
+	WAL              WALConfig            `json:"wal"`
 }
 
 type jobAdmissionProfile struct {
@@ -165,7 +166,7 @@ func (cfg jobEffectConfiguration) install(ctx context.Context, control, reader, 
 	slot := cfg.Slot
 	scope := jobledger.Scope{InstallationID: cfg.InstallationID, OwnerID: cfg.OwnerID, TargetID: cfg.TargetID,
 		Address: store.Address{AccountID: slot.AccountID, ProjectID: slot.ProjectID, ApplicationID: slot.ApplicationID, EnvironmentID: slot.EnvironmentID}}
-	verifier, signer, err := cfg.proofTrust()
+	verifier, signer, transitionSigner, err := cfg.proofTrust()
 	if err != nil {
 		return nil, err
 	}
@@ -228,6 +229,7 @@ func (cfg jobEffectConfiguration) install(ctx context.Context, control, reader, 
 	if err != nil {
 		return nil, err
 	}
+	owner = owner.WithTransitionSigner(transitionSigner)
 	control.Handler, err = jobeffectapi.New(jobeffectapi.Config{Scope: scope, ControllerID: cfg.Controller.ID,
 		PeerURI: cfg.Controller.ControlPeerURI, Signer: signer, Timeout: budget}, owner)
 	if err != nil {
@@ -365,7 +367,16 @@ func (cfg jobEffectConfiguration) nativeClients() (*jobledger.KubernetesBackend,
 	return backend, reader, nil
 }
 
-func (cfg jobEffectConfiguration) proofTrust() (*fenceproof.Verifier, *fenceproof.Signer, error) {
+func (cfg jobEffectConfiguration) proofTrust() (*fenceproof.Verifier, *fenceproof.Signer, *fenceproof.TransitionSigner, error) {
 	scope := FenceScope{Kind: "jobs", TargetID: cfg.TargetID, Mechanism: jobledger.FenceMechanism}
-	return loadEffectProofTrust(cfg.Proofs, cfg.Signer, scope, "Job")
+	verifier, signer, err := loadEffectProofTrust(cfg.Proofs, cfg.Signer, scope, "Job")
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	transition, err := loadTransitionEffectSigner(cfg.InstallationID, cfg.Proofs, cfg.Signer, cfg.TransitionSigner, scope,
+		cfg.Controller.BearerFile, cfg.Kubernetes.TokenFile, cfg.Kubernetes.ReadTokenFile)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return verifier, signer, transition, nil
 }

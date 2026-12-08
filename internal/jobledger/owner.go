@@ -17,11 +17,12 @@ import (
 const maxJobTemplate = 512 << 10
 
 type Owner struct {
-	scope     Scope
-	journal   Journal
-	backend   Backend
-	authority Authority
-	terminal  *terminalVerifier
+	scope            Scope
+	journal          Journal
+	backend          Backend
+	authority        Authority
+	terminal         *terminalVerifier
+	transitionSigner *fenceproof.TransitionSigner
 }
 
 func NewOwner(scope Scope, journal Journal, backend Backend, authority Authority) (*Owner, error) {
@@ -29,6 +30,13 @@ func NewOwner(scope Scope, journal Journal, backend Backend, authority Authority
 		return nil, ErrInvalid
 	}
 	return &Owner{scope: scope, journal: journal, backend: backend, authority: authority}, nil
+}
+
+// WithTransitionSigner installs the dedicated proof key for policy cutovers.
+func (o *Owner) WithTransitionSigner(signer *fenceproof.TransitionSigner) *Owner {
+	configured := *o
+	configured.transitionSigner = signer
+	return &configured
 }
 
 // Close records the successor floor. A successor can prepare while its Iori
