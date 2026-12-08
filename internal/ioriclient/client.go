@@ -55,8 +55,10 @@ type Credential struct {
 type CredentialProvider func(context.Context) (Credential, error)
 
 type Config struct {
-	Origin      string
-	CAFile      string
+	Origin string
+	CAFile string
+	// Roots supplies installation trust loaded by a caller. It excludes CAFile.
+	Roots       *x509.CertPool
 	Credentials CredentialProvider
 	// VaultCredentials is optional and is consulted only for Vault-capable calls.
 	VaultCredentials CredentialProvider
@@ -143,9 +145,17 @@ func New(config Config) (*Client, error) {
 	if config.RequestTimeout == 0 {
 		config.RequestTimeout = defaultRequestTimeout
 	}
-	roots, err := loadRoots(config.CAFile)
-	if err != nil {
-		return nil, err
+	roots := config.Roots
+	if roots != nil {
+		if config.CAFile != "" {
+			return nil, inputError("Iori requires a single API CA trust source")
+		}
+		roots = roots.Clone()
+	} else {
+		roots, err = loadRoots(config.CAFile)
+		if err != nil {
+			return nil, err
+		}
 	}
 	reads := newTransport(roots, false)
 	writes := newTransport(roots, true)

@@ -86,10 +86,11 @@ func newHTTPBridge(t *testing.T, api string, backend *bridgeBackend) httpBridge 
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler, err := NewHandler(origin, sessions, backend)
+	handler, err := NewHandler(origin, sessions, backend, api, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(handler.CloseIdleConnections)
 	server.Config.Handler = handler
 	server.StartTLS()
 	client := server.Client()

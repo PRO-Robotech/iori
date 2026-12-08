@@ -6,6 +6,7 @@ package apiconfig
 import (
 	"bytes"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"log"
@@ -26,6 +27,7 @@ type PortalConfig struct {
 	Version     int           `json:"version"`
 	Origin      string        `json:"origin"`
 	APIOrigin   string        `json:"apiOrigin"`
+	APICAFile   string        `json:"apiCaFile,omitempty"`
 	AllowedACRs []string      `json:"allowedAcrs"`
 	HTTPS       HTTPSListener `json:"https"`
 	Kaname      PortalKaname  `json:"kaname"`
@@ -70,6 +72,13 @@ func OpenPortal(path string) (*http.Server, func() error, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	var apiRoots *x509.CertPool
+	if cfg.APICAFile != "" {
+		apiRoots, err = LoadRoots(cfg.APICAFile)
+		if err != nil {
+			return nil, nil, errors.New("could not load trusted Iori API CA bundle")
+		}
+	}
 	store, err := cliportal.NewSessionStore(cliportal.SessionConfig{
 		PortalOrigin: cfg.Origin, APIOrigins: []string{cfg.APIOrigin}, AllowedACRs: cfg.AllowedACRs,
 	})
@@ -80,18 +89,21 @@ func OpenPortal(path string) (*http.Server, func() error, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	handler, err := cliportal.NewHandler(cfg.Origin, store, kaname)
+	handler, err := cliportal.NewHandler(cfg.Origin, store, kaname, cfg.APIOrigin, apiRoots)
 	if err != nil {
 		_ = kaname.Close()
 		return nil, nil, err
 	}
 	return &http.Server{
-		Addr: cfg.HTTPS.Address, Handler: handler,
-		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{certificate}},
-		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 25 * time.Second,
-		IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
-		ErrorLog: log.New(io.Discard, "", 0),
-	}, kaname.Close, nil
+			Addr: cfg.HTTPS.Address, Handler: handler,
+			TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{certificate}},
+			ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 25 * time.Second,
+			IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
+			ErrorLog: log.New(io.Discard, "", 0),
+		}, func() error {
+			handler.CloseIdleConnections()
+			return kaname.Close()
+		}, nil
 }
 
 func (c PortalKaname) open(redirectURI string) (*cliportal.Kaname, error) {

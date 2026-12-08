@@ -92,6 +92,7 @@ type OAuthAttempt struct {
 
 	transaction *session
 	exchange    uint8
+	revisionURL string
 }
 
 type SessionIdentity struct {
@@ -127,6 +128,7 @@ const (
 	verifyingApproval
 	waitingRedeem
 	verifyingRedeem
+	viewingRevision
 )
 
 type session struct {
@@ -144,6 +146,7 @@ type session struct {
 	codeDigest    [sha256.Size]byte
 	codeExpiresAt time.Time
 	badProofs     int
+	revisionURL   string
 }
 
 // deadline includes the shorter lifetimes of any issued credential and bridge code.
@@ -176,11 +179,13 @@ type SessionStore struct {
 	portalOrigin string
 	apiOrigins   map[string]struct{}
 	allowedACRs  map[string]struct{}
+	revisionACR  string
 	now          func() time.Time
 
 	mu        sync.Mutex
 	sessions  map[string]*session
 	oauth     map[string]*session
+	revisions map[string]*session
 	creations map[netip.Addr]creationWindow
 	total     creationWindow
 	sweeper   *time.Timer
@@ -197,6 +202,7 @@ func NewSessionStore(config SessionConfig) (*SessionStore, error) {
 		now:          time.Now,
 		sessions:     make(map[string]*session),
 		oauth:        make(map[string]*session),
+		revisions:    make(map[string]*session),
 		creations:    make(map[netip.Addr]creationWindow),
 	}
 	for _, origin := range config.APIOrigins {
@@ -210,6 +216,9 @@ func NewSessionStore(config SessionConfig) (*SessionStore, error) {
 			return nil, errors.New("invalid CLI portal ACR")
 		}
 		store.allowedACRs[acr] = struct{}{}
+		if store.revisionACR == "" || acrlevel.Rank(acr) < acrlevel.Rank(store.revisionACR) {
+			store.revisionACR = acr
+		}
 	}
 	return store, nil
 }
@@ -222,16 +231,30 @@ func (s *SessionStore) Create(request SessionRequest, rateKey string) (SessionCr
 		!validSessionCallback(request.Callback) || !isSessionToken(request.State) || !isSessionToken(request.CodeChallenge) {
 		return SessionCreated{}, ErrInvalidSessionRequest
 	}
-	peer = peer.Unmap()
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	entry, err := s.reserveSession(peer)
+	if err != nil {
+		return SessionCreated{}, err
+	}
+	entry.request = request
+	entry.userCode = newUserCode()
+	return SessionCreated{
+		SessionID: entry.id, VerificationURL: s.portalOrigin + sessionsPath + "/" + entry.id,
+		UserCode: entry.userCode, ExpiresAt: entry.expiresAt.UTC(),
+	}, nil
+}
+
+// reserveSession applies the same limits to CLI sign-in and revision sign-in.
+// The caller holds s.mu.
+func (s *SessionStore) reserveSession(peer netip.Addr) (*session, error) {
+	peer = peer.Unmap()
 	now := s.now()
 	s.pruneExpired(now)
 	total := s.total.current(now)
 	source := s.creations[peer].current(now)
 	if len(s.sessions) >= maxLiveSessions || total.count >= maxCreateTotal || source.count >= maxCreatePerPeer {
-		return SessionCreated{}, ErrSessionRateLimited
+		return nil, ErrSessionRateLimited
 	}
 	total.count++
 	source.count++
@@ -242,15 +265,10 @@ func (s *SessionStore) Create(request SessionRequest, rateKey string) (SessionCr
 	for s.sessions[id] != nil {
 		id = newSessionToken()
 	}
-	entry := &session{
-		id: id, request: request, userCode: newUserCode(), expiresAt: now.Add(sessionLifetime),
-	}
+	entry := &session{id: id, expiresAt: now.Add(sessionLifetime)}
 	s.sessions[id] = entry
 	s.scheduleSweep()
-	return SessionCreated{
-		SessionID: id, VerificationURL: s.portalOrigin + sessionsPath + "/" + id,
-		UserCode: entry.userCode, ExpiresAt: entry.expiresAt.UTC(),
-	}, nil
+	return entry, nil
 }
 
 func (s *SessionStore) OpenBrowser(id, browserID string) (BrowserSession, error) {
@@ -301,16 +319,16 @@ func (entry *session) browserView() (BrowserSession, error) {
 	return browser, nil
 }
 
-// OAuthSessionID locates the cookie name for an incoming OAuth callback.
+// oauthBrowserBinding locates the browser binding for an incoming OAuth callback.
 // The following claim must still prove browser ownership and consume the state.
-func (s *SessionStore) OAuthSessionID(state string) (string, error) {
+func (s *SessionStore) oauthBrowserBinding(state string) (string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry := s.oauthSession(state)
 	if entry == nil {
-		return "", ErrSessionNotFound
+		return "", false, ErrSessionNotFound
 	}
-	return entry.id, nil
+	return entry.id, entry.revisionURL != "", nil
 }
 
 func (s *SessionStore) ClaimOAuth(state, browserID string) (OAuthAttempt, error) {
@@ -324,7 +342,7 @@ func (s *SessionStore) ClaimOAuth(state, browserID string) (OAuthAttempt, error)
 	entry.oauthExchange++
 	attempt := OAuthAttempt{
 		SessionID: entry.id, Verifier: entry.oauthVerifier, ACR: entry.request.ACR,
-		APIOrigin: entry.request.APIOrigin, transaction: entry, exchange: entry.oauthExchange,
+		APIOrigin: entry.request.APIOrigin, transaction: entry, exchange: entry.oauthExchange, revisionURL: entry.revisionURL,
 	}
 	delete(s.oauth, entry.oauthState)
 	entry.oauthState = ""
@@ -376,6 +394,10 @@ func (s *SessionStore) Authenticate(attempt OAuthAttempt, credential SessionCred
 	entry.credential = credential
 	entry.csrf = newSessionToken()
 	entry.phase = waitingApproval
+	if entry.revisionURL != "" {
+		entry.phase = viewingRevision
+		entry.expiresAt = now.Add(revisionSessionLifetime)
+	}
 	return nil
 }
 
@@ -531,6 +553,9 @@ func (s *SessionStore) oauthSession(state string) *session {
 func (s *SessionStore) drop(entry *session) {
 	delete(s.sessions, entry.id)
 	delete(s.oauth, entry.oauthState)
+	if s.revisions[entry.browserID] == entry {
+		delete(s.revisions, entry.browserID)
+	}
 	*entry = session{}
 }
 

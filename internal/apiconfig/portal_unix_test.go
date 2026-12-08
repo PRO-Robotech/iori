@@ -128,6 +128,40 @@ func TestOpenPortalRequiresProtectedInstallation(t *testing.T) {
 		})
 	}
 
+	t.Run("projected Iori API CA", func(t *testing.T) {
+		mount := protectedFixtureDir(t)
+		generation := filepath.Join(mount, testGeneration)
+		if err := os.Mkdir(generation, 0755); err != nil {
+			t.Fatal(err)
+		}
+		link(t, testGeneration, filepath.Join(mount, "..data"))
+		ca, err := os.ReadFile(cert)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := writeFile(t, generation, "api-ca.pem", ca, 0644)
+		projected := filepath.Join(mount, "api-ca.pem")
+		link(t, filepath.Join("..data", "api-ca.pem"), projected)
+		config["apiCaFile"] = projected
+		defer delete(config, "apiCaFile")
+		encoded, err := json.Marshal(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := writeFile(t, mount, "portal.json", encoded, 0600)
+		_, closePortal, err := OpenPortal(path)
+		if err != nil || closePortal == nil {
+			t.Fatalf("portal could not load the installed API CA: %v", err)
+		}
+		_ = closePortal()
+		if err := os.Chmod(payload, 0664); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := OpenPortal(path); err == nil || !strings.Contains(err.Error(), "trusted Iori API CA") {
+			t.Fatalf("portal accepted untrusted API CA material: %v", err)
+		}
+	})
+
 	t.Run("dedicated session revocation", func(t *testing.T) {
 		revocationCert, revocationKey := writeInstallationCertificate(t, protectedFixtureDir(t))
 		profile := KanameSessionRevocation{

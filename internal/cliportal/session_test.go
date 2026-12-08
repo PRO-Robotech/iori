@@ -158,7 +158,7 @@ func TestSessionBindsBrowserAndIssuesOnlyAfterLiveVerification(t *testing.T) {
 		browser.OAuthState == browser.OAuthVerifier || browser.BrowserID == "" {
 		t.Fatal("browser and CLI ceremony secrets overlap or are missing")
 	}
-	if id, err := store.OAuthSessionID(browser.OAuthState); err != nil || id != created.SessionID {
+	if id, revision, err := store.oauthBrowserBinding(browser.OAuthState); err != nil || id != created.SessionID || revision {
 		t.Fatalf("OAuth state lookup: %v", err)
 	}
 	if _, err := store.OpenBrowser(created.SessionID, ""); !errors.Is(err, ErrSessionNotFound) {
@@ -174,7 +174,7 @@ func TestSessionBindsBrowserAndIssuesOnlyAfterLiveVerification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.OAuthSessionID(browser.OAuthState); !errors.Is(err, ErrSessionNotFound) {
+	if _, _, err := store.oauthBrowserBinding(browser.OAuthState); !errors.Is(err, ErrSessionNotFound) {
 		t.Fatalf("OAuth state replay: %v", err)
 	}
 	if err := store.Authenticate(attempt, testSessionCredential()); err != nil {

@@ -5,6 +5,7 @@ package cliportal
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"html/template"
@@ -23,24 +24,33 @@ const (
 )
 
 type Handler struct {
-	origin   string
-	sessions *SessionStore
-	kaname   Backend
+	origin    string
+	sessions  *SessionStore
+	kaname    Backend
+	revisions *ioriclient.Client
 }
 
 type kanameBrowserLogin interface {
 	BuildLoginURL(authorizationURL string) (string, error)
 }
 
-// NewHandler serves the CLI bridge on its configured HTTPS origin. It never
-// trusts request headers as an identity or as a public origin override.
-func NewHandler(origin string, sessions *SessionStore, kaname Backend) (*Handler, error) {
+// NewHandler serves the CLI bridge and revision links on the configured HTTPS origin.
+func NewHandler(origin string, sessions *SessionStore, kaname Backend, apiOrigin string, apiRoots *x509.CertPool) (*Handler, error) {
 	canonical, err := ioriclient.NormalizeOrigin(origin)
-	if err != nil || canonical != origin || sessions == nil || kaname == nil {
+	if err != nil || canonical != origin || sessions == nil || sessions.portalOrigin != origin || kaname == nil {
 		return nil, errors.New("CLI portal requires an exact HTTPS origin, session store and Kaname backend")
 	}
-	return &Handler{origin: canonical, sessions: sessions, kaname: kaname}, nil
+	if _, ok := sessions.apiOrigins[apiOrigin]; !ok {
+		return nil, errors.New("portal requires an exact configured Iori API origin")
+	}
+	revisions, err := ioriclient.New(ioriclient.Config{Origin: apiOrigin, Roots: apiRoots, Credentials: revisionRecipient})
+	if err != nil {
+		return nil, err
+	}
+	return &Handler{origin: canonical, sessions: sessions, kaname: kaname, revisions: revisions}, nil
 }
+
+func (h *Handler) CloseIdleConnections() { h.revisions.CloseIdleConnections() }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -58,6 +68,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.RawQuery != "" || r.URL.ForceQuery {
 		writeSessionError(w, ErrInvalidSessionRequest)
+		return
+	}
+	if r.URL.Path == revisionScriptPath || strings.HasPrefix(r.URL.Path, "/environments/") {
+		h.serveRevision(w, r)
 		return
 	}
 	if r.URL.Path == sessionsPath && r.Method == http.MethodPost {
@@ -139,12 +153,16 @@ func (h *Handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state := query.Get("state")
-	id, err := h.sessions.OAuthSessionID(state)
+	id, revision, err := h.sessions.oauthBrowserBinding(state)
 	if err != nil {
 		writeSessionError(w, err)
 		return
 	}
-	attempt, err := h.sessions.ClaimOAuth(state, browserID(r, id))
+	binding := browserID(r, id)
+	if revision {
+		binding = revisionBrowserID(r)
+	}
+	attempt, err := h.sessions.ClaimOAuth(state, binding)
 	if err != nil {
 		writeSessionError(w, err)
 		return
@@ -157,6 +175,10 @@ func (h *Handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
 		h.sessions.FailOAuth(attempt)
 		writeBrowserCookie(w, id, "", time.Unix(1, 0), -1)
 		if query.Get("error") == "insufficient_user_authentication" {
+			if revision {
+				http.Error(w, "Raise your authentication level in Kaname and reopen the revision link.", http.StatusUnauthorized)
+				return
+			}
 			http.Error(w, "Raise your authentication level in Kaname and start a new Iori CLI sign-in.", http.StatusUnauthorized)
 			return
 		}
@@ -169,6 +191,10 @@ func (h *Handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
 		writeBrowserCookie(w, id, "", time.Unix(1, 0), -1)
 		failure := backendError(err)
 		if errors.Is(failure, ErrSessionUnavailable) {
+			if revision {
+				http.Error(w, "Sign-in authority unavailable. Reopen the revision link to try again.", http.StatusServiceUnavailable)
+				return
+			}
 			http.Error(w, "CLI sign-in authority unavailable. Stop the waiting CLI command and run iori auth login again with the same options.", http.StatusServiceUnavailable)
 			return
 		}
@@ -181,6 +207,10 @@ func (h *Handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
 		h.sessions.FailOAuth(attempt)
 		writeBrowserCookie(w, id, "", time.Unix(1, 0), -1)
 		writeSessionError(w, err)
+		return
+	}
+	if attempt.revisionURL != "" {
+		redirectWithoutBody(w, attempt.revisionURL)
 		return
 	}
 	redirectWithoutBody(w, sessionsPath+"/"+id)

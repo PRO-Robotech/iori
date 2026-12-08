@@ -714,11 +714,14 @@ Secret содержит `sampler.json` и указанные в нём TLS-фа�
 
 `iori-portal` обслуживает одну пару origin портала и Iori API. Закрепите его версию вместе с API и CLI. До создания confidential-клиента настройте на стороне Kaname единственную аудиторию Iori. Создайте клиент с точным callback `https://portal.example.org/cli/v1/oauth/callback`, проверьте опубликованные `client_id`, issuer и аудиторию Iori. Для первого входа нужен браузерный маршрут `/login?returnTo=…` на origin издателя, который после входа возвращает браузер к `/iam/v1/authorize` того же origin. Закреплённый Kaname предоставляет JSON API входа и OAuth, а браузерный маршрут предоставляет владелец установки Kaname. Прогон v14 использовал форму Kachō. Для отдельной поставки владелец Kaname публикует вход на origin издателя и предъявляет сквозное подтверждение регистрации, приглашения и восстановления сессии. Защищённый слушатель входа остаётся за краем Kaname, включая проверку его mTLS-идентичности. Настройте защищённый путь к интроспекции и отдельный read-only путь к `IsRevoked`. Держите секрет OAuth-клиента в защищённом файле портала. [Каналы Kaname](../product/production/integration-contracts.md#d1d2-kaname-доверенный-край-и-регистрация) · [Слушатель входа Kaname](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/docs/content/api/auth-lane.mdx#кто-вправе-звать--ровно-край-и-это-судится-до-тела-запроса) · [Договор CLI](cli.md#http-контракт-портального-моста)
 
+Для чтения переданной ревизии `iori-portal` обслуживает `/environments/<environmentId>/revisions/<revision>` на том же origin. Портал проверяет текущую сессию Kaname при каждом чтении и обращается к настроенному `apiOrigin` с удостоверением получателя. Для указанного в пакете контейнерного образа положите доверенный PEM-набор CA издателя сертификата API в ключ `api-ca.pem` Secret `iori-portal-material` и укажите `apiCaFile` со значением `/var/run/iori/portal/api-ca.pem`. При запуске бинаря на хосте без `apiCaFile` используются системные корни. Портал запрашивает самый низкий уровень из `allowedAcrs` для ссылки. Если список пуст, применяется профиль входа Kaname. [Передача проверки ревизии](../product/production/release-design.md#передача-проверки-ревизии)
+
 ```json
 {
   "version": 1,
   "origin": "https://portal.example.org",
   "apiOrigin": "https://iori.example.org",
+  "apiCaFile": "/var/run/iori/portal/api-ca.pem",
   "allowedAcrs": ["1", "2", "3"],
   "https": {
     "address": "0.0.0.0:8443",
