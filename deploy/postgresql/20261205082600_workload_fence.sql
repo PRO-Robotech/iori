@@ -286,8 +286,10 @@ BEGIN
                            OR command_data #> '{Patch,Workload,Template,spec,containers,1}' IS NOT NULL
                            OR ((trusted_image ->> 'ComponentID') COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'
                                AND (trusted_image ->> 'ChangeDigest') COLLATE "C" ~ '^sha256:[0-9a-f]{64}$'
-                               AND (trusted_image ->> 'DeclaredImage') COLLATE "C" ~ '^[^@]{1,440}@sha256:[0-9a-f]{64}$'
-                               AND (trusted_image ->> 'NativeImage') COLLATE "C" ~ '^[^@]{1,440}@sha256:[0-9a-f]{64}$'
+                               AND octet_length(trusted_image ->> 'DeclaredImage') <= 512
+                               AND octet_length(trusted_image ->> 'NativeImage') <= 512
+                               AND (trusted_image ->> 'DeclaredImage') COLLATE "C" ~ '^[^@]+@sha256:[0-9a-f]{64}$'
+                               AND (trusted_image ->> 'NativeImage') COLLATE "C" ~ '^[^@]+@sha256:[0-9a-f]{64}$'
                                AND split_part(trusted_image ->> 'DeclaredImage', '@', 1) = split_part(trusted_image ->> 'NativeImage', '@', 1)
                                AND (trusted_image ->> 'ExpiresAt') COLLATE "C" ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?Z$') IS NOT TRUE THEN
                             RAISE EXCEPTION 'trusted workload reservation requires its exact OCI image decision'

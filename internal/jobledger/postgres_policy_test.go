@@ -82,7 +82,8 @@ func TestPostgresJobTrustedReservationRequiresExactFreshPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	outcome := TerminalOutcome{State: Succeeded, RuntimeImageDigest: ticket.ImageDigest,
-		ExecutionEvidenceRef: "execution", OutcomeRef: "outcome", CompletedAt: time.Now().UTC().Add(-time.Second)}
+		ExecutionEvidenceRef: "execution", OutcomeRef: "outcome", CompletedAt: time.Now().UTC().Add(-time.Second),
+		Bindings: []OutcomeBinding{}}
 	if _, err := second.RecordOutcome(ctx, open, ticket, nativeUID, outcome); !errors.Is(err, ErrDenied) {
 		t.Fatalf("declared image index was accepted in place of its native manifest: %v", err)
 	}
