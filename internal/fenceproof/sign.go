@@ -50,12 +50,20 @@ func (s *Signer) Sign(now time.Time, measured Attempt) (string, error) {
 	if s == nil || !validObservationBoundary(measured.RequestedAt, measured.ObservedAt, now) {
 		return "", ErrEvidenceInvalid
 	}
-	scope := Scope{Kind: measured.Kind, TargetID: measured.TargetID, Mechanism: measured.Mechanism}
+	scope := measured.scope()
 	if _, ok := s.scopes[scope]; !ok {
 		return "", ErrEvidenceInvalid
 	}
-	claims := payload{
-		Version: 1, Issuer: s.issuer, Audience: s.audience,
+	claims := s.claims(1, now, measured)
+	if !claims.matches(measured) || !claims.validTime(now, measured) {
+		return "", ErrEvidenceInvalid
+	}
+	return s.signCompact(Type, &claims, &claims)
+}
+
+func (s *Signer) claims(version int, now time.Time, measured Attempt) payload {
+	return payload{
+		Version: version, Issuer: s.issuer, Audience: s.audience,
 		IssuedAt: now.Unix(), ExpiresAt: now.Add(5 * time.Minute).Unix(),
 		Address: measured.Address, Generation: strconv.FormatInt(measured.Generation, 10),
 		Revision: strconv.FormatInt(measured.Revision, 10), TargetsDigest: measured.TargetsDigest,
@@ -63,19 +71,19 @@ func (s *Signer) Sign(now time.Time, measured Attempt) (string, error) {
 		Mechanism: measured.Mechanism, EvidenceRef: measured.EvidenceRef,
 		ObservedAt: measured.ObservedAt.UTC().Format(time.RFC3339Nano),
 	}
-	if !claims.matches(measured) || !claims.validTime(now, measured) {
-		return "", ErrEvidenceInvalid
-	}
+}
+
+func (s *Signer) signCompact(proofType string, common *payload, claims any) (string, error) {
 	id, err := uuid.NewRandom()
 	if err != nil {
 		return "", fmt.Errorf("generate fence evidence identifier: %w", err)
 	}
-	claims.JTI = id.String()
+	common.JTI = id.String()
 	header, err := fenceSegment(struct {
 		Algorithm string `json:"alg"`
 		KeyID     string `json:"kid"`
 		Type      string `json:"typ"`
-	}{"Ed25519", s.kid, Type})
+	}{"Ed25519", s.kid, proofType})
 	if err != nil {
 		return "", err
 	}

@@ -1,7 +1,7 @@
 // Copyright (c) PRO-Robotech
 // SPDX-License-Identifier: Apache-2.0
 
-// Package fenceproof verifies Iori v1 effect-owner attestations.
+// Package fenceproof verifies Iori effect-owner attestations.
 package fenceproof
 
 import (
@@ -62,6 +62,10 @@ type Attempt struct {
 	TargetID    string
 	Mechanism   string
 	EvidenceRef string
+}
+
+func (a Attempt) scope() Scope {
+	return Scope{Kind: a.Kind, TargetID: a.TargetID, Mechanism: a.Mechanism}
 }
 
 // Verified identifies the proof for durable replay checking. Bind
@@ -125,7 +129,14 @@ func NewVerifier(audience string, keys []TrustedKey) (*Verifier, error) {
 func (v *Verifier) Verify(raw string, now time.Time, attempt Attempt) (Verified, error) {
 	var claims payload
 	proof, ok := jwsv1.Decode(raw, Type, &claims)
-	if !ok || claims.Version != 1 || claims.Audience != v.audience || !jwsv1.ValidJTI(claims.JTI) {
+	if !ok {
+		return Verified{}, ErrEvidenceInvalid
+	}
+	return v.verifyClaims(proof, claims, 1, now, attempt)
+}
+
+func (v *Verifier) verifyClaims(proof jwsv1.Compact, claims payload, version int, now time.Time, attempt Attempt) (Verified, error) {
+	if v == nil || claims.Version != version || claims.Audience != v.audience || !jwsv1.ValidJTI(claims.JTI) {
 		return Verified{}, ErrEvidenceInvalid
 	}
 	key, ok := v.keys[keyID{issuer: claims.Issuer, id: proof.KeyID}]
