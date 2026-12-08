@@ -35,6 +35,7 @@ type BarrierRequest struct {
 	// TransitionInstallationID identifies the configured installation whose
 	// verifier authenticated a complete trusted-build transition barrier.
 	TransitionInstallationID string
+	TransitionBundleDigest   string
 }
 
 // BarrierEvidence contains a proof verified by the service for this barrier.
@@ -64,6 +65,7 @@ type barrierEvidenceRecord struct {
 
 type transitionBarrierEvidence struct {
 	InstallationID string                  `json:"transition_installation_id"`
+	BundleDigest   string                  `json:"transition_bundle_digest"`
 	Proofs         []barrierEvidenceRecord `json:"proofs"`
 }
 
@@ -120,7 +122,8 @@ func (s *Store) ActivateAssignment(ctx context.Context, request BarrierRequest) 
 	}
 	var verifiedProofs any = archive
 	if request.TransitionInstallationID != "" {
-		verifiedProofs = transitionBarrierEvidence{InstallationID: request.TransitionInstallationID, Proofs: archive}
+		verifiedProofs = transitionBarrierEvidence{InstallationID: request.TransitionInstallationID,
+			BundleDigest: request.TransitionBundleDigest, Proofs: archive}
 	}
 	const activate = `SELECT iori.activate_assignment_barrier($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`
 	args := append(intent.Address.args(), request.ControllerSubjectID, request.Generation, request.ExpectedRevision,

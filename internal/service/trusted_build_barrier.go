@@ -45,7 +45,12 @@ func (s *Service) prepareTrustedBuildBarrier(state store.AssignmentState, record
 	if err != nil {
 		return badFenceEvidence("/barrier/proofs")
 	}
+	bundleDigest, err := fenceproof.ActivationBundleDigest(intent, request.Receipt.ID, expected.ObservedAt, evidence)
+	if err != nil {
+		return badFenceEvidence("/barrier/proofs")
+	}
 	request.TransitionInstallationID = intent.InstallationID
+	request.TransitionBundleDigest = bundleDigest
 	request.Evidence = make([]store.BarrierEvidence, len(verified))
 	for i, v := range verified {
 		proof := evidence[i]

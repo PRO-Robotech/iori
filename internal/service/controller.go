@@ -7,14 +7,17 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/PRO-Robotech/corelib/pagetoken"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/store"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -343,6 +346,20 @@ func controllerTargetMessage(state store.AssignmentState, record *store.Assignme
 				SuccessorAssignmentGeneration:   transition.SuccessorGeneration, Revision: transition.Revision,
 				ProtectedTargetsDigest: transition.TargetsDigest, ControllerSubjectId: transition.ControllerSubjectID,
 				AssignmentOperationId: transition.AssignmentOperationID,
+			}
+		}
+		if mode == "active" && policy.Transition != nil && !policy.TransitionOpen {
+			activation := policy.Activation
+			if activation == nil || !jwsv1.ValidID(activation.OperationID) || !sha256DigestPattern.MatchString(activation.BundleDigest) ||
+				activation.ExpiresEpoch <= 0 {
+				return nil, apierror.Dependency()
+			}
+			expires := timestamppb.New(time.Unix(activation.ExpiresEpoch, 0))
+			if expires.CheckValid() != nil {
+				return nil, apierror.Dependency()
+			}
+			result.ActiveTrustedBuildBarrier = &ioriv1.TrustedBuildBarrierActivation{
+				OperationId: activation.OperationID, BundleDigest: activation.BundleDigest, ExpiresAt: expires,
 			}
 		}
 	}

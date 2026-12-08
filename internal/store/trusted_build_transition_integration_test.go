@@ -279,6 +279,7 @@ func testTrustedBuildOwnerFences(t *testing.T, repo *Store, cluster, admin, runt
 	request := barrierFixtureRequest(successor, assign(successor))
 	const installation = "install-a"
 	request.TransitionInstallationID = installation
+	request.TransitionBundleDigest = "sha256:" + strings.Repeat("c", 64)
 	const boundDigest = `SELECT iori.trusted_build_transition_digest($5, t)
 		FROM iori.trusted_build_transitions AS t
 		WHERE (t.account_id,t.project_id,t.application_id,t.environment_id) = ($1,$2,$3,$4)`
@@ -305,7 +306,8 @@ func testTrustedBuildOwnerFences(t *testing.T, repo *Store, cluster, admin, runt
 		if err := scopeTransaction(ctx, tx, address); err != nil {
 			return err
 		}
-		archive := transitionBarrierEvidence{InstallationID: installation, Proofs: make([]barrierEvidenceRecord, len(request.Evidence))}
+		archive := transitionBarrierEvidence{InstallationID: installation, BundleDigest: request.TransitionBundleDigest,
+			Proofs: make([]barrierEvidenceRecord, len(request.Evidence))}
 		for index, proof := range request.Evidence {
 			archive.Proofs[index] = barrierEvidenceRecord{
 				BarrierEvidence: proof, ClaimsDigest: hex.EncodeToString(proof.ClaimsDigest[:]),
@@ -329,6 +331,7 @@ func testTrustedBuildOwnerFences(t *testing.T, repo *Store, cluster, admin, runt
 		edit func(*BarrierRequest)
 	}{
 		{"another_installation", func(r *BarrierRequest) { r.TransitionInstallationID = "install-b" }},
+		{"invalid_bundle", func(r *BarrierRequest) { r.TransitionBundleDigest = "" }},
 		{"wrong_transition_digest", func(r *BarrierRequest) {
 			r.Evidence[0].TransitionDigest = "sha256:" + strings.Repeat("f", 64)
 		}},
@@ -369,10 +372,15 @@ func testTrustedBuildOwnerFences(t *testing.T, repo *Store, cluster, admin, runt
 		t.Fatalf("verified report: %+v (%v)", accepted, err)
 	}
 	state, err = repo.ReadAssignment(ctx, address)
+	pin := state.TrustedBuild.Activation
 	if err != nil || state.TrustedBuild.TransitionOpen || state.TrustedBuild.Mode != "trusted" ||
 		state.TrustedBuild.Digest != policyDigest || state.TrustedBuild.Generation != 1 ||
-		state.Active == nil || state.Active.Generation != 2 {
+		state.Active == nil || state.Active.Generation != 2 || pin == nil || pin.OperationID != accepted.ID ||
+		pin.BundleDigest != request.TransitionBundleDigest || pin.ExpiresEpoch != request.Evidence[0].ExpiresAt.Unix() {
 		t.Fatalf("accepted report did not publish the successor: %+v (%v)", state, err)
+	}
+	if _, err := runtime.Exec(ctx, `SELECT evidence FROM iori.assignment_activations LIMIT 0`); !trustedBuildDatabaseError(err, "42501", "") {
+		t.Fatalf("runtime can read original attestation bodies: %v", err)
 	}
 	const archived = `SELECT
 		(SELECT count(*) FROM iori.fence_proofs WHERE environment_id = $1 AND generation = 2 AND proof_type = 'iori-trusted-build-transition+jwt'),
@@ -384,7 +392,7 @@ func testTrustedBuildOwnerFences(t *testing.T, repo *Store, cluster, admin, runt
 		t.Fatalf("committed proof and audit counts = %d/%d/%d (%v)", physical, ordinary, audits, err)
 	}
 	replay := request
-	replay.TransitionInstallationID, replay.Evidence = "", nil
+	replay.TransitionInstallationID, replay.TransitionBundleDigest, replay.Evidence = "", "", nil
 	replay.Receipt.Key = "cutover-replay-alias"
 	if receipt, err := repo.FindBarrierReceipt(ctx, replay); err != nil || receipt == nil || receipt.ID != accepted.ID {
 		t.Fatalf("exact replay as ordinary login did not recover the transition receipt: %+v (%v)", receipt, err)

@@ -20,6 +20,14 @@ type TrustedBuildState struct {
 	TransitionOpen    bool
 	Mode              string
 	Transition        *TrustedBuildTransition
+	Activation        *TrustedBuildActivation
+}
+
+// TrustedBuildActivation exposes the durable receipt and its proof pin without
+// granting reads of the original signed evidence.
+type TrustedBuildActivation struct {
+	OperationID, BundleDigest string
+	ExpiresEpoch              int64
 }
 
 // TrustedBuildTransition identifies the immutable policy change bound to an assignment.
@@ -39,7 +47,9 @@ type TrustedBuildPolicyEpoch struct {
 func (s TrustedBuildState) Equal(other TrustedBuildState) bool {
 	sameTransition := s.Transition == other.Transition ||
 		(s.Transition != nil && other.Transition != nil && *s.Transition == *other.Transition)
-	return sameTransition && s.Policy == other.Policy && s.Generation == other.Generation && s.Digest == other.Digest &&
+	sameActivation := s.Activation == other.Activation ||
+		(s.Activation != nil && other.Activation != nil && *s.Activation == *other.Activation)
+	return sameTransition && sameActivation && s.Policy == other.Policy && s.Generation == other.Generation && s.Digest == other.Digest &&
 		s.TransitionOpen == other.TransitionOpen && s.Mode == other.Mode &&
 		slices.Equal(s.RequiredPlatforms, other.RequiredPlatforms)
 }
@@ -103,4 +113,17 @@ func readBoundTrustedBuildTransition(ctx context.Context, tx pgx.Tx, address Add
 		return nil, errors.New("trusted-build transition disagrees with the bound assignment")
 	}
 	return &transition, nil
+}
+
+func readTrustedBuildActivation(ctx context.Context, tx pgx.Tx, address Address, generation int64) (*TrustedBuildActivation, error) {
+	const query = `SELECT operation_id, trusted_build_bundle_digest, trusted_build_expires_epoch
+		FROM iori.assignment_activations
+		WHERE (account_id, project_id, application_id, environment_id, generation) = ($1, $2, $3, $4, $5)
+		AND trusted_build_bundle_digest IS NOT NULL`
+	var activation TrustedBuildActivation
+	if err := tx.QueryRow(ctx, query, append(address.args(), generation)...).
+		Scan(&activation.OperationID, &activation.BundleDigest, &activation.ExpiresEpoch); err != nil {
+		return nil, fmt.Errorf("read exact trusted-build activation proof pin: %w", err)
+	}
+	return &activation, nil
 }

@@ -220,6 +220,12 @@ func readAssignmentState(ctx context.Context, tx pgx.Tx, address Address) (Assig
 		if err != nil {
 			return AssignmentState{}, err
 		}
+		if policy.Transition != nil && !policy.TransitionOpen {
+			policy.Activation, err = readTrustedBuildActivation(ctx, tx, address, state.Latest.Generation)
+			if err != nil {
+				return AssignmentState{}, err
+			}
+		}
 	}
 	state.RouteRetirements, err = readRouteRetirements(ctx, tx, address)
 	if err != nil {

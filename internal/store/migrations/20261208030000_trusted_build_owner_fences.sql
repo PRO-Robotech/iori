@@ -44,6 +44,16 @@ ALTER TABLE iori.fence_proofs
     DROP CONSTRAINT fence_proofs_proof_type_check,
     ADD CONSTRAINT fence_proofs_proof_type_check CHECK (proof_type IN ('iori-fence+jwt', 'iori-trusted-build-transition+jwt'));
 
+ALTER TABLE iori.assignment_activations
+    ADD COLUMN trusted_build_bundle_digest text,
+    ADD COLUMN trusted_build_expires_epoch bigint,
+    ADD CONSTRAINT trusted_build_activation_pin CHECK (
+        (trusted_build_bundle_digest IS NULL AND trusted_build_expires_epoch IS NULL)
+        OR (trusted_build_bundle_digest IS NOT NULL AND trusted_build_bundle_digest COLLATE pg_catalog."C" ~ '^sha256:[0-9a-f]{64}$'
+            AND trusted_build_expires_epoch IS NOT NULL AND trusted_build_expires_epoch BETWEEN 1 AND 253402300799));
+GRANT SELECT (operation_id, trusted_build_bundle_digest, trusted_build_expires_epoch)
+    ON iori.assignment_activations TO iori_runtime;
+
 -- Match fenceproof.TransitionIntent.Digest. These coordinates have ASCII wire
 -- alphabets. Key order is JCS and all int64 coordinates are decimal strings.
 -- +goose StatementBegin
@@ -131,6 +141,7 @@ DECLARE
     targets_digest text;
     proof_targets jsonb;
     transition_installation text;
+    transition_bundle_digest text;
     activation_evidence jsonb;
     actual_observation numeric;
     proof record;
@@ -162,9 +173,12 @@ BEGIN
     IF pg_catalog.jsonb_typeof(verified_proofs) = 'object'
         AND verified_proofs ? 'transition_installation_id' THEN
         transition_installation := verified_proofs ->> 'transition_installation_id';
+        transition_bundle_digest := verified_proofs ->> 'transition_bundle_digest';
         IF (pg_catalog.jsonb_typeof(verified_proofs -> 'transition_installation_id') = 'string'
             AND transition_installation COLLATE pg_catalog."C" ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'
-            AND verified_proofs - 'transition_installation_id' - 'proofs' = '{}'::jsonb) IS DISTINCT FROM true THEN
+            AND pg_catalog.jsonb_typeof(verified_proofs -> 'transition_bundle_digest') = 'string'
+            AND transition_bundle_digest COLLATE pg_catalog."C" ~ '^sha256:[0-9a-f]{64}$'
+            AND verified_proofs - 'transition_installation_id' - 'transition_bundle_digest' - 'proofs' = '{}'::jsonb) IS DISTINCT FROM true THEN
             RAISE check_violation USING CONSTRAINT = 'barrier_evidence_valid', MESSAGE = 'invalid transition proof envelope';
         END IF;
         IF NOT iori.is_barrier_verifier() THEN
@@ -252,9 +266,11 @@ BEGIN
         activation_evidence := activation_evidence || pg_catalog.jsonb_build_object('transitionInstallationId', transition_installation);
     END IF;
     INSERT INTO iori.assignment_activations
-        (account_id, project_id, application_id, environment_id, generation, activated_at, activated_boundary, base_revision, evidence, operation_id)
+        (account_id, project_id, application_id, environment_id, generation, activated_at, activated_boundary,
+         base_revision, evidence, operation_id, trusted_build_bundle_digest, trusted_build_expires_epoch)
     VALUES (target_account, target_project, target_application, target_environment, expected_generation, activation_time,
-        activation_boundary, current_revision, activation_evidence, new_operation_id);
+        activation_boundary, current_revision, activation_evidence, new_operation_id, transition_bundle_digest,
+        CASE WHEN transition_bundle_digest IS NOT NULL THEN earliest_expiry END);
 
     UPDATE iori.assignment_heads AS h SET active_generation = expected_generation
     WHERE (h.account_id, h.project_id, h.application_id, h.environment_id) =
@@ -290,6 +306,12 @@ BEGIN
 END;
 $guard$;
 -- +goose StatementEnd
+REVOKE SELECT (operation_id, trusted_build_bundle_digest, trusted_build_expires_epoch)
+    ON iori.assignment_activations FROM iori_runtime;
+ALTER TABLE iori.assignment_activations
+    DROP CONSTRAINT trusted_build_activation_pin,
+    DROP COLUMN trusted_build_bundle_digest,
+    DROP COLUMN trusted_build_expires_epoch;
 
 -- +goose StatementBegin
 CREATE OR REPLACE FUNCTION iori.activate_assignment_barrier(
