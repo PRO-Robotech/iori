@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/gowebpki/jcs"
+
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
 )
 
 const maxJobTemplate = 512 << 10
