@@ -251,6 +251,9 @@ func TestStoreTrustedBuildPolicy(t *testing.T) {
 	t.Run("legacy_protected_to_base_requires_owner_fence", func(t *testing.T) {
 		testLegacyTrustedBuildTransition(t, repo, admin, runtime)
 	})
+	t.Run("authenticated_owner_fences_publish_cutover", func(t *testing.T) {
+		testTrustedBuildOwnerFences(t, repo, cluster, admin, runtime)
+	})
 }
 
 func trustedBuildDatabaseError(err error, code, constraint string) bool {

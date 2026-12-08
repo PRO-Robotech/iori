@@ -4,8 +4,11 @@
 package store
 
 import (
+	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -180,5 +183,198 @@ func testLegacyTrustedBuildTransition(t *testing.T, repo *Store, admin, runtime 
 		state.Active == nil || state.Active.Generation != 1 || state.TrustedBuild.Policy != policy ||
 		state.TrustedBuild.Generation != 1 || !state.TrustedBuild.TransitionOpen || state.TrustedBuild.Mode != "closed" {
 		t.Fatalf("rejected downgrade changed the active policy, assignment or declaration: %+v (%v)", state, err)
+	}
+}
+
+func testTrustedBuildOwnerFences(t *testing.T, repo *Store, cluster, admin, runtime *pgxpool.Pool) {
+	t.Helper()
+	ctx := t.Context()
+	// This vector is also checked by TestTrustedBuildTransitionDigest in
+	// fenceproof. Its int64 coordinates exceed the exact JSON number range.
+	const vector = `SELECT iori.trusted_build_transition_digest(
+		'install-a', pg_catalog.jsonb_populate_record(NULL::iori.trusted_build_transitions, '{
+			"account_id":"acc_fixture","project_id":"prj_fixture",
+			"application_id":"iap-00000000000000001","environment_id":"ien-00000000000000001",
+			"expected_policy_generation":9007199254740993,"expected_policy_id":"builder","expected_policy_revision":"p1",
+			"expected_policy_digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111",
+			"expected_assignment_generation":9007199254740995,"expected_controller":"controller-a","expected_revision":9007199254740997,
+			"new_policy_id":"builder","new_policy_revision":"p2",
+			"new_policy_digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222",
+			"successor_generation":9007199254740996,"assignment_operation_id":"ior-00000000000000001",
+			"targets_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		}'))`
+	var digest string
+	if err := admin.QueryRow(ctx, vector).Scan(&digest); err != nil ||
+		digest != "sha256:e6dadca2e9facd5bd51913018aca865116b855f9f8da1316a412093447de98ae" {
+		t.Fatalf("SQL transition JCS vector = %q (%v)", digest, err)
+	}
+
+	const verifier = "iori_trusted_build_report_fixture"
+	reservationFixtureExec(t, cluster, `CREATE ROLE iori_trusted_build_report_fixture LOGIN;
+		GRANT iori_runtime, iori_barrier_verifier TO iori_trusted_build_report_fixture`)
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := cluster.Exec(cleanup, `DROP ROLE iori_trusted_build_report_fixture`); err != nil {
+			t.Errorf("remove trusted-build report login: %v", err)
+		}
+	})
+	config := runtime.Config().ConnConfig
+	reports := reservationFixturePool(t, config.Host, verifier, config.Database)
+	verifiedRepo, err := New(reports, reservationFixtureWAL{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		pool     *pgxpool.Pool
+		required bool
+		want     bool
+	}{
+		{runtime, false, true}, {runtime, true, false},
+		{reports, false, false}, {reports, true, true},
+	} {
+		if err := CheckBarrierVerifierRole(ctx, test.pool, test.required); (err == nil) != test.want {
+			t.Fatalf("role check for %s with required=%t: %v", test.pool.Config().ConnConfig.User, test.required, err)
+		}
+	}
+	if _, err := runtime.Exec(ctx, `SET ROLE iori_barrier_verifier`); !trustedBuildDatabaseError(err, "42501", "") {
+		t.Fatalf("ordinary login adopted the verifier role: %v", err)
+	}
+
+	address := Address{"acc_cutover", "prj_cutover", "iap-00000000000000001", "ien-00000000000000001"}
+	reservationFixtureExec(t, admin, `
+		INSERT INTO iori.applications (account_id, project_id, application_id, name, confirmed)
+		VALUES ('acc_cutover','prj_cutover','iap-00000000000000001','cutover-application',true);
+		INSERT INTO iori.environments (account_id, project_id, application_id, environment_id, name, confirmed)
+		VALUES ('acc_cutover','prj_cutover','iap-00000000000000001','ien-00000000000000001','cutover-environment',true)`)
+	assign := func(request AssignmentRequest) *Receipt {
+		t.Helper()
+		pending, err := repo.RequestAssignment(ctx, request)
+		if err != nil || pending == nil {
+			t.Fatalf("request assignment: %+v (%v)", pending, err)
+		}
+		return pending
+	}
+	first := assignmentFixtureRequest(address, "controller-a", "cutover-first", 0)
+	first.Targets, first.TargetsDigest, _ = CanonicalFenceTargets(append(first.Targets, FenceTarget{Kind: "routes", TargetID: "fixture-owner-route"}))
+	if receipt, err := repo.ActivateAssignment(ctx, barrierFixtureRequest(first, assign(first))); err != nil || receipt == nil {
+		t.Fatalf("ordinary barrier: %+v (%v)", receipt, err)
+	}
+
+	policyDigest := "sha256:" + strings.Repeat("b", 64)
+	const stage = `SELECT iori.stage_trusted_build_transition($1,$2,$3,$4,'','','',0,1,0,'builder','p1',$5)`
+	if _, err := admin.Exec(ctx, stage, append(address.args(), policyDigest)...); err != nil {
+		t.Fatal(err)
+	}
+	successor := assignmentFixtureRequest(address, "controller-a", "cutover-successor", 1)
+	successor.Targets, successor.TargetsDigest = first.Targets, first.TargetsDigest
+	request := barrierFixtureRequest(successor, assign(successor))
+	const installation = "install-a"
+	request.TransitionInstallationID = installation
+	const boundDigest = `SELECT iori.trusted_build_transition_digest($5, t)
+		FROM iori.trusted_build_transitions AS t
+		WHERE (t.account_id,t.project_id,t.application_id,t.environment_id) = ($1,$2,$3,$4)`
+	if err := admin.QueryRow(ctx, boundDigest, append(address.args(), installation)...).Scan(&digest); err != nil {
+		t.Fatal(err)
+	}
+	for index := range request.Evidence {
+		proof := &request.Evidence[index]
+		switch proof.Kind {
+		case "routes":
+			proof.ProofType = "iori-fence+jwt"
+			proof.JTI = "00000000-0000-4000-8000-000000000900"
+		default:
+			// Each physical owner reuses its v1 proof ID in the v2 namespace.
+			proof.ProofType = "iori-trusted-build-transition+jwt"
+			proof.TransitionDigest = digest
+		}
+	}
+
+	// Call the legacy SQL entrypoint directly with an exact forged envelope.
+	// The report fixture below represents the trusted Go signature verifier.
+	err = pgx.BeginFunc(ctx, runtime, func(tx pgx.Tx) error {
+		if err := scopeTransaction(ctx, tx, address); err != nil {
+			return err
+		}
+		archive := transitionBarrierEvidence{InstallationID: installation, Proofs: make([]barrierEvidenceRecord, len(request.Evidence))}
+		for index, proof := range request.Evidence {
+			archive.Proofs[index] = barrierEvidenceRecord{
+				BarrierEvidence: proof, ClaimsDigest: hex.EncodeToString(proof.ClaimsDigest[:]),
+				IssuedEpoch: proof.IssuedAt.Unix(), ExpiresEpoch: proof.ExpiresAt.Unix(),
+			}
+		}
+		const activate = `SELECT iori.activate_assignment_barrier($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`
+		args := append(address.args(), request.ControllerSubjectID, request.Generation, request.ExpectedRevision,
+			request.TargetsDigest, request.ObservedAt.Unix(), request.ObservedAt.Nanosecond(), archive,
+			request.Receipt.ID, request.Receipt.SubjectID, request.Receipt.ClientID, address.AccountID,
+			request.Receipt.Key, request.Receipt.RequestHash, request.Receipt.RuleVersion, request.RequestID)
+		var operation string
+		return tx.QueryRow(ctx, activate, args...).Scan(&operation)
+	})
+	if !trustedBuildDatabaseError(err, "23514", "trusted_build_owner_fences_required") {
+		t.Fatalf("direct runtime SQL unexpectedly reached transition activation: %v", err)
+	}
+
+	for _, test := range []struct {
+		name string
+		edit func(*BarrierRequest)
+	}{
+		{"another_installation", func(r *BarrierRequest) { r.TransitionInstallationID = "install-b" }},
+		{"wrong_transition_digest", func(r *BarrierRequest) {
+			r.Evidence[0].TransitionDigest = "sha256:" + strings.Repeat("f", 64)
+		}},
+		{"legacy_physical_owner", func(r *BarrierRequest) {
+			r.Evidence[0].ProofType = "iori-fence+jwt"
+			r.Evidence[0].TransitionDigest = ""
+			r.Evidence[0].JTI = "00000000-0000-4000-8000-000000000901"
+		}},
+		{"route_transition_proof", func(r *BarrierRequest) {
+			r.Evidence[1].ProofType = "iori-trusted-build-transition+jwt"
+			r.Evidence[1].TransitionDigest = digest
+		}},
+		{"expired_proof", func(r *BarrierRequest) {
+			r.Evidence[0].IssuedAt = r.ObservedAt.Truncate(time.Second).Add(-4 * time.Second)
+			r.Evidence[0].ExpiresAt = r.Evidence[0].IssuedAt.Add(time.Second)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			bad := request
+			bad.Evidence = slices.Clone(request.Evidence)
+			test.edit(&bad)
+			if receipt, err := verifiedRepo.ActivateAssignment(t.Context(), bad); receipt != nil || !errors.Is(err, ErrBarrierEvidenceInvalid) {
+				t.Fatalf("invalid transition evidence: %+v (%v)", receipt, err)
+			}
+		})
+	}
+
+	state, err := repo.ReadAssignment(ctx, address)
+	if err != nil || !state.TrustedBuild.TransitionOpen || state.TrustedBuild.Mode != "closed" ||
+		state.TrustedBuild.Generation != 0 || state.Active == nil || state.Active.Generation != 1 {
+		t.Fatalf("rejected reports changed the predecessor: %+v (%v)", state, err)
+	}
+	accepted, err := verifiedRepo.ActivateAssignment(ctx, request)
+	if err != nil || accepted == nil || accepted.ID != request.Receipt.ID || accepted.Result != ResultActivated {
+		t.Fatalf("verified report: %+v (%v)", accepted, err)
+	}
+	state, err = repo.ReadAssignment(ctx, address)
+	if err != nil || state.TrustedBuild.TransitionOpen || state.TrustedBuild.Mode != "trusted" ||
+		state.TrustedBuild.Digest != policyDigest || state.TrustedBuild.Generation != 1 ||
+		state.Active == nil || state.Active.Generation != 2 {
+		t.Fatalf("accepted report did not publish the successor: %+v (%v)", state, err)
+	}
+	const archived = `SELECT
+		(SELECT count(*) FROM iori.fence_proofs WHERE environment_id = $1 AND generation = 2 AND proof_type = 'iori-trusted-build-transition+jwt'),
+		(SELECT count(*) FROM iori.fence_proofs WHERE environment_id = $1 AND generation = 2 AND proof_type = 'iori-fence+jwt'),
+		(SELECT count(*) FROM iori.audit_events WHERE environment_id = $1 AND operation_id = $2)`
+	var physical, ordinary, audits int
+	if err := admin.QueryRow(ctx, archived, address.EnvironmentID, accepted.ID).Scan(&physical, &ordinary, &audits); err != nil ||
+		physical != 2 || ordinary != 1 || audits != 1 {
+		t.Fatalf("committed proof and audit counts = %d/%d/%d (%v)", physical, ordinary, audits, err)
+	}
+	replay := request
+	replay.TransitionInstallationID, replay.Evidence = "", nil
+	replay.Receipt.Key = "cutover-replay-alias"
+	if receipt, err := repo.FindBarrierReceipt(ctx, replay); err != nil || receipt == nil || receipt.ID != accepted.ID {
+		t.Fatalf("exact replay as ordinary login did not recover the transition receipt: %+v (%v)", receipt, err)
 	}
 }

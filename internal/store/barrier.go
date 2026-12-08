@@ -32,22 +32,27 @@ type BarrierRequest struct {
 	TargetsDigest                  string
 	ObservedAt                     time.Time
 	Evidence                       []BarrierEvidence
+	// TransitionInstallationID identifies the configured installation whose
+	// verifier authenticated a complete trusted-build transition barrier.
+	TransitionInstallationID string
 }
 
 // BarrierEvidence contains a proof verified by the service for this barrier.
 // The signed input is archived in the activation row, outside runtime read grants.
 type BarrierEvidence struct {
-	Kind         string    `json:"kind"`
-	TargetID     string    `json:"target_id"`
-	Mechanism    string    `json:"mechanism"`
-	EvidenceRef  string    `json:"evidence_ref"`
-	Issuer       string    `json:"issuer"`
-	KeyID        string    `json:"key_id"`
-	JTI          string    `json:"jti"`
-	Attestation  string    `json:"attestation"`
-	ClaimsDigest [32]byte  `json:"-"`
-	IssuedAt     time.Time `json:"-"`
-	ExpiresAt    time.Time `json:"-"`
+	Kind             string    `json:"kind"`
+	TargetID         string    `json:"target_id"`
+	Mechanism        string    `json:"mechanism"`
+	EvidenceRef      string    `json:"evidence_ref"`
+	Issuer           string    `json:"issuer"`
+	KeyID            string    `json:"key_id"`
+	JTI              string    `json:"jti"`
+	Attestation      string    `json:"attestation"`
+	ProofType        string    `json:"proof_type,omitempty"`
+	TransitionDigest string    `json:"transition_digest,omitempty"`
+	ClaimsDigest     [32]byte  `json:"-"`
+	IssuedAt         time.Time `json:"-"`
+	ExpiresAt        time.Time `json:"-"`
 }
 
 type barrierEvidenceRecord struct {
@@ -55,6 +60,34 @@ type barrierEvidenceRecord struct {
 	ClaimsDigest string `json:"claims_digest"`
 	IssuedEpoch  int64  `json:"issued_epoch"`
 	ExpiresEpoch int64  `json:"expires_epoch"`
+}
+
+type transitionBarrierEvidence struct {
+	InstallationID string                  `json:"transition_installation_id"`
+	Proofs         []barrierEvidenceRecord `json:"proofs"`
+}
+
+// CheckBarrierVerifierRole checks the report login's transition proof authority.
+// The same check can be used on a pool or on each replacement connection.
+func CheckBarrierVerifierRole(ctx context.Context, db dbQueryRower, required bool) error {
+	query := `SELECT NOT EXISTS (
+		SELECT FROM pg_catalog.pg_roles AS r WHERE r.rolname = 'iori_barrier_verifier'
+			AND pg_catalog.pg_has_role(session_user, r.oid, 'MEMBER')
+	)`
+	if required {
+		query = `SELECT iori.is_barrier_verifier()`
+	}
+	var allowed bool
+	if err := db.QueryRow(ctx, query).Scan(&allowed); err != nil {
+		return fmt.Errorf("check PostgreSQL barrier verifier role: %w", err)
+	}
+	if !allowed {
+		if required {
+			return errors.New("controller report login requires isolated PostgreSQL barrier verifier membership")
+		}
+		return errors.New("PostgreSQL runtime login has barrier verifier membership")
+	}
+	return nil
 }
 
 // FindBarrierReceipt recovers an exact receipt while the reporting controller
@@ -85,9 +118,13 @@ func (s *Store) ActivateAssignment(ctx context.Context, request BarrierRequest) 
 			IssuedEpoch: proof.IssuedAt.Unix(), ExpiresEpoch: proof.ExpiresAt.Unix(),
 		}
 	}
+	var verifiedProofs any = archive
+	if request.TransitionInstallationID != "" {
+		verifiedProofs = transitionBarrierEvidence{InstallationID: request.TransitionInstallationID, Proofs: archive}
+	}
 	const activate = `SELECT iori.activate_assignment_barrier($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`
 	args := append(intent.Address.args(), request.ControllerSubjectID, request.Generation, request.ExpectedRevision,
-		request.TargetsDigest, request.ObservedAt.Unix(), request.ObservedAt.Nanosecond(), archive,
+		request.TargetsDigest, request.ObservedAt.Unix(), request.ObservedAt.Nanosecond(), verifiedProofs,
 		intent.ID, intent.SubjectID, intent.ClientID, receiptOwnerAccount(intent.Address, intent.OwnerAccountID),
 		intent.Key, intent.RequestHash, intent.RuleVersion, request.RequestID)
 	var receipt *Receipt
