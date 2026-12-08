@@ -83,14 +83,18 @@ func (p TransitionPolicy) valid(legacy bool) bool {
 
 func (i TransitionIntent) scopedDigest(installation string, attempt Attempt) (string, error) {
 	if i.InstallationID != installation || i.Address != attempt.Address || i.SuccessorGeneration != attempt.Generation ||
-		i.DesiredRevision != attempt.Revision || i.TargetsDigest != attempt.TargetsDigest || !validTransitionScope(attempt.scope()) {
+		i.DesiredRevision != attempt.Revision || i.TargetsDigest != attempt.TargetsDigest {
 		return "", ErrEvidenceInvalid
 	}
 	return i.Digest()
 }
 
+func physicalOwner(kind string) bool {
+	return kind == "workloads" || kind == "jobs"
+}
+
 func validTransitionScope(scope Scope) bool {
-	return (scope.Kind == "workloads" || scope.Kind == "jobs") && scope.Mechanism == "fenced_at_owner" && jwsv1.ValidID(scope.TargetID)
+	return physicalOwner(scope.Kind) && scope.Mechanism == "fenced_at_owner" && jwsv1.ValidID(scope.TargetID)
 }
 
 func checkTransitionScopes(scopes []Scope) error {
@@ -107,14 +111,9 @@ type transitionPayload struct {
 	TransitionDigest string `json:"transitionDigest"`
 }
 
-// VerifiedTransition carries the signature result and the replay namespace
-// for a trusted-build transition. The caller binds the result under its
-// authoritative mutation lock.
-type VerifiedTransition struct {
-	Verified
-	Type             string
-	TransitionDigest string
-}
+// VerifiedTransition is the signed proof identity for one trusted-build
+// transition target.
+type VerifiedTransition = VerifiedProof
 
 // TransitionVerifier holds an installation's explicit trusted-build owner key
 // pins. Ordinary fence key configurations do not populate these pins.
@@ -151,6 +150,13 @@ func (v *TransitionVerifier) Verify(raw string, now time.Time, intent Transition
 	digest, err := intent.scopedDigest(v.installation, attempt)
 	if err != nil {
 		return VerifiedTransition{}, err
+	}
+	return v.verifyDigest(raw, now, digest, attempt)
+}
+
+func (v *TransitionVerifier) verifyDigest(raw string, now time.Time, digest string, attempt Attempt) (VerifiedTransition, error) {
+	if !validTransitionScope(attempt.scope()) {
+		return VerifiedTransition{}, ErrEvidenceInvalid
 	}
 	var claims transitionPayload
 	proof, ok := jwsv1.Decode(raw, TransitionType, &claims)
