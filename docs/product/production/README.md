@@ -16,7 +16,7 @@
 | Тестировщик | [Матрица исходных и production-проверок](quality.md) |
 | Интерфейсы | [Protobuf-сервисы](../../../proto/kacho/cloud/iori/v1/iori_service.proto) · [OpenAPI v1](openapi-v1.yaml) · [Семантика методов и полей](api-contract.md) · [Подписанные свидетельства](attestations.md) |
 | Внешние владельцы | [Интеграционные контракты D1–D6](integration-contracts.md) |
-| Контракты адаптеров | [IAM и OAuth Kaname](kaname-adapter.md) · [Доступ к Vault и проекция ACL](vault-contract.md#роли-и-удостоверения) · [Реестр, наблюдения и исполнитель площадки](platform-adapters.md) |
+| Контракты адаптеров | [IAM и OAuth Kaname](kaname-adapter.md) · [Доступ к Vault и проекция ACL](vault-contract.md#роли-и-удостоверения) · [Интерфейсы владельцев Vault](vault-adapter.md) · [Реестр, наблюдения и исполнитель площадки](platform-adapters.md) |
 | Выкладка и развитие продукта | [Проверяемая выкладка, передача ревизии и допуск образа](release-design.md) |
 | Готовность к разработке и выпуску | [Статус срезов и открытые обязательства](readiness.md) |
 | Независимые проверки | [Журнал решений и отпечатки рассмотренных редакций](reviews.md) |
