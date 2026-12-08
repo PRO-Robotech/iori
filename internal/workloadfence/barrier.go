@@ -28,6 +28,49 @@ type TransitionAuthority interface {
 	AuthorizeInstalledProof(ctx context.Context, key Key, pair Pair, controller string) (*fenceproof.TransitionIntent, error)
 }
 
+// TransitionOpeningCheckpoint binds a published mixed barrier to the local
+// closed Deployment and its WAL-confirmed journal interval.
+type TransitionOpeningCheckpoint struct {
+	ClosedAt, MeasuredAt time.Time
+	EvidenceRef          string
+}
+
+type TransitionOpeningAuthority interface {
+	VerifyTransitionOpening(ctx context.Context, key Key, pair Pair, controller, activationDigest string,
+		checkpoint TransitionOpeningCheckpoint, submission BarrierSubmission) (time.Time, error)
+}
+
+func (o *Owner) verifyBaseOpening(ctx context.Context, fence Fence, admission BaseAdmission,
+	submission BarrierSubmission) (time.Time, string, error) {
+	if admission.ActivationDigest == "" {
+		return o.verifyOpeningBarrier(fence, submission, time.Now().UTC())
+	}
+	authority, ok := o.authority.(TransitionOpeningAuthority)
+	if !ok {
+		return time.Time{}, "", ErrUnavailable
+	}
+	observed, err := o.observe(ctx, fence.Pair, func(current Fence) error {
+		if current.State != Installed || current.Sequence != fence.Sequence || current.ControllerIdentity != fence.ControllerIdentity {
+			return ErrStale
+		}
+		return o.authorizeObservation(ctx, current)
+	})
+	if err != nil {
+		return time.Time{}, "", err
+	}
+	checkpoint := TransitionOpeningCheckpoint{ClosedAt: observed.InstalledAt, MeasuredAt: observed.MeasuredAt,
+		EvidenceRef: observed.evidenceRef}
+	expires, err := authority.VerifyTransitionOpening(ctx, o.key, fence.Pair, fence.ControllerIdentity,
+		admission.ActivationDigest, checkpoint, submission)
+	if err != nil {
+		return time.Time{}, "", err
+	}
+	if !time.Now().Before(expires) {
+		return time.Time{}, "", ErrStale
+	}
+	return expires, admission.ActivationDigest, nil
+}
+
 // AttestInstalled issues evidence only for this owner's physically confirmed
 // fence. The common observation point must be inside the installed interval.
 func (o *Owner) AttestInstalled(ctx context.Context, pair Pair, controller string, observedAt time.Time) (fenceproof.Proof, error) {

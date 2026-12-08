@@ -66,10 +66,7 @@ func (o *Owner) BeginOpen(ctx context.Context, expected int64, controller string
 	if err != nil {
 		return Snapshot{}, err
 	}
-	if !admission.matches(next) {
-		return Snapshot{}, ErrUnavailable
-	}
-	expires, digest, err := o.verifyOpeningBarrier(next, barrier, time.Now().UTC())
+	expires, digest, err := o.verifyBaseOpening(ctx, next, admission, barrier)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -77,6 +74,9 @@ func (o *Owner) BeginOpen(ctx context.Context, expected int64, controller string
 	next.BarrierExpiresAt = expires
 	next.BarrierDigest = digest
 	next.BaseAdmission = &admission
+	if !admission.matches(next) {
+		return Snapshot{}, ErrUnavailable
+	}
 	return o.commit(ctx, expected, next, nil)
 }
 

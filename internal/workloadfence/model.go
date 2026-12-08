@@ -128,11 +128,13 @@ type BaseAdmission struct {
 	Pair               Pair
 	ControllerIdentity string
 	PolicyGeneration   int64
+	ActivationDigest   string `json:",omitempty"`
 }
 
 func (a *BaseAdmission) matches(fence Fence) bool {
 	return a != nil && a.PolicyGeneration >= 0 && a.Key == fence.Key && a.Pair == fence.Pair &&
-		a.ControllerIdentity == fence.ControllerIdentity
+		a.ControllerIdentity == fence.ControllerIdentity &&
+		(a.ActivationDigest == "" || (digestPattern.MatchString(a.ActivationDigest) && a.ActivationDigest == fence.BarrierDigest))
 }
 
 func sameBaseAdmission(a, b *BaseAdmission) bool {

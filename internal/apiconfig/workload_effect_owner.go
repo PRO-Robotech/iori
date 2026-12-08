@@ -43,6 +43,7 @@ type workloadEffectConfiguration struct {
 	PlanOwner              ReadOwner                         `json:"planOwner"`
 	Registry               registryOwnerUpstream             `json:"registry"`
 	Proofs                 AssignmentProof                   `json:"proofs"`
+	TransitionProofs       *AssignmentProof                  `json:"transitionProofs,omitempty"`
 	Signer                 effectSigner                      `json:"signer"`
 	TransitionSigner       *effectSigner                     `json:"transitionSigner,omitempty"`
 	Database               Database                          `json:"database"`
@@ -281,8 +282,13 @@ func (cfg workloadEffectConfiguration) openOwner(ctx context.Context, key worklo
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	transitionProofs, err := loadWorkloadTransitionProofs(cfg.InstallationID, cfg.Proofs, cfg.TransitionProofs)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	authority, err := controllertarget.NewAuthority(controllertarget.AuthorityConfig{Key: key, Object: object,
-		ControllerID: cfg.Controller.ID, ComponentID: slot.ComponentID, Targets: clients.targets, Plans: clients.plans, Renderer: renderer, ManagedRoute: managedRoute})
+		ControllerID: cfg.Controller.ID, ComponentID: slot.ComponentID, Targets: clients.targets, Plans: clients.plans,
+		Renderer: renderer, ManagedRoute: managedRoute, Barrier: proofs.Verifier, TransitionBarrier: transitionProofs})
 	if err != nil {
 		return nil, nil, nil, err
 	}

@@ -157,6 +157,65 @@ type installedProofAuthority struct {
 	err    error
 }
 
+func TestWorkloadOpeningRequiresThePublishedBaseTransition(t *testing.T) {
+	f := newRoutedWorkloadFixture(t)
+	pair, controller := f.request.Pair, f.request.ControllerIdentity
+	pair.Generation++
+	f.prepare(t, pair, controller)
+	f.install(t, pair, controller)
+	installed, physical := *f.journal.head, f.backend.state
+	const pin = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	const nextPolicyGeneration = 2
+	expires := time.Now().Add(time.Minute).Truncate(time.Second)
+	authority := &publishedBaseAuthority{testFenceAuthority: f.authority, admission: BaseAdmission{Key: f.owner.key,
+		Pair: pair, ControllerIdentity: controller, PolicyGeneration: nextPolicyGeneration, ActivationDigest: pin}, expires: expires}
+	f.owner.authority = authority
+	barrier := BarrierSubmission{ObservedAt: installed.InstalledAt}
+	open := func() (Snapshot, error) {
+		return f.owner.BeginOpen(t.Context(), installed.Sequence, controller, barrier)
+	}
+	f.backend.state.ResourceVersion = ""
+	if _, err := open(); err == nil || authority.calls != 0 {
+		t.Fatalf("unconfirmed local state reached opening proof verification: %v", err)
+	}
+	f.backend.state = physical
+	authority.expires = time.Now().Add(-time.Second)
+	if _, err := open(); !errors.Is(err, ErrStale) || f.journal.head.Sequence != installed.Sequence {
+		t.Fatalf("expired mixed barrier changed the closed gate: %v", err)
+	}
+	authority.expires = expires
+	opening, err := open()
+	if err != nil || opening.Fence == nil || opening.Fence.State != Opening || opening.Fence.BarrierDigest != pin ||
+		!opening.Fence.BarrierExpiresAt.Equal(expires) || !opening.Fence.BaseAdmission.matches(*opening.Fence) ||
+		!authority.checkpoint.ClosedAt.Equal(installed.InstalledAt) || authority.checkpoint.EvidenceRef != installedEvidenceRef(installed) ||
+		authority.checkpoint.MeasuredAt.Before(installed.InstalledAt) || f.backend.state != physical {
+		t.Fatalf("mixed barrier opening did not bind its WAL checkpoint: %+v, %v", opening, err)
+	}
+}
+
+type publishedBaseAuthority struct {
+	*testFenceAuthority
+	admission  BaseAdmission
+	expires    time.Time
+	checkpoint TransitionOpeningCheckpoint
+	calls      int
+}
+
+func (a *publishedBaseAuthority) AuthorizeBaseAdmission(context.Context, Key, Pair, string) (BaseAdmission, error) {
+	return a.admission, nil
+}
+
+func (a *publishedBaseAuthority) VerifyTransitionOpening(_ context.Context, key Key, pair Pair, controller, activationDigest string,
+	checkpoint TransitionOpeningCheckpoint, _ BarrierSubmission) (time.Time, error) {
+	a.calls++
+	if key != a.admission.Key || pair != a.admission.Pair || controller != a.admission.ControllerIdentity ||
+		activationDigest != a.admission.ActivationDigest {
+		return time.Time{}, ErrDenied
+	}
+	a.checkpoint = checkpoint
+	return a.expires, nil
+}
+
 func (a *installedProofAuthority) AuthorizeInstalledProof(context.Context, Key, Pair, string) (*fenceproof.TransitionIntent, error) {
 	return a.intent, a.err
 }

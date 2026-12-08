@@ -37,14 +37,16 @@ type Renderer interface {
 }
 
 type AuthorityConfig struct {
-	Key          workloadfence.Key
-	Object       workloadfence.Object
-	ControllerID string
-	ComponentID  string
-	Targets      TargetReader // Bound to the exact controller mTLS and Kaname credentials.
-	Plans        PlanReader   // Bound to the separate workload-plan renderer credentials.
-	Renderer     Renderer
-	ManagedRoute *routeledger.Scope
+	Key               workloadfence.Key
+	Object            workloadfence.Object
+	ControllerID      string
+	ComponentID       string
+	Targets           TargetReader // Bound to the exact controller mTLS and Kaname credentials.
+	Plans             PlanReader   // Bound to the separate workload-plan renderer credentials.
+	Renderer          Renderer
+	ManagedRoute      *routeledger.Scope
+	Barrier           *fenceproof.Verifier
+	TransitionBarrier *fenceproof.TransitionVerifier
 }
 
 // Authority is installed in the trusted part of one controller. The reader
@@ -53,6 +55,7 @@ type Authority struct{ cfg AuthorityConfig }
 
 var _ workloadfence.Authority = (*Authority)(nil)
 var _ workloadfence.TransitionAuthority = (*Authority)(nil)
+var _ workloadfence.TransitionOpeningAuthority = (*Authority)(nil)
 var _ workloadfence.RetirementAuthority = (*Authority)(nil)
 
 var subjectPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
@@ -113,14 +116,27 @@ func (a *Authority) AuthorizeBaseAdmission(ctx context.Context, key workloadfenc
 	}
 	policy := target.GetTrustedBuildState()
 	if policy == nil || len(policy.ProtoReflect().GetUnknown()) != 0 || policy.GetMode() != "base" ||
-		policy.GetTransition() != nil || policy.GetTransitionOpen() ||
+		policy.GetTransitionOpen() ||
 		policy.GetAssignmentGeneration() != pair.Generation || policy.GetGeneration() < 0 ||
 		policy.GetPolicyId() != "" || policy.GetPolicyRevision() != "" || policy.GetPolicyDigest() != "" ||
 		len(policy.GetRequiredPlatforms()) == 0 {
 		return workloadfence.BaseAdmission{}, workloadfence.ErrUnavailable
 	}
-	return workloadfence.BaseAdmission{Key: key, Pair: pair, ControllerIdentity: controller,
-		PolicyGeneration: policy.GetGeneration()}, nil
+	admission := workloadfence.BaseAdmission{Key: key, Pair: pair, ControllerIdentity: controller,
+		PolicyGeneration: policy.GetGeneration()}
+	if policy.GetTransition() != nil {
+		pin := target.GetActiveTrustedBuildBarrier()
+		if a.cfg.Barrier == nil || a.cfg.TransitionBarrier == nil || !validActivationPin(pin) {
+			return workloadfence.BaseAdmission{}, workloadfence.ErrUnavailable
+		}
+		if _, err := publishedTransition(target, key.InstallationID, key.Address, controller); err != nil {
+			return workloadfence.BaseAdmission{}, workloadfence.ErrUnavailable
+		}
+		admission.ActivationDigest = pin.GetBundleDigest()
+	} else if target.GetActiveTrustedBuildBarrier() != nil {
+		return workloadfence.BaseAdmission{}, workloadfence.ErrUnavailable
+	}
+	return admission, nil
 }
 
 // AuthorizeRetirement requires the exact open episode from the same trusted
