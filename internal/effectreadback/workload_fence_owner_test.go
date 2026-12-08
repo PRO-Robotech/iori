@@ -442,6 +442,10 @@ func (fenceOwnerFixture) AuthorizeGate(context.Context, workloadfence.GateAction
 	return nil
 }
 
+func (fenceOwnerFixture) AuthorizeBaseAdmission(context.Context, workloadfence.Key, workloadfence.Pair, string) (workloadfence.BaseAdmission, error) {
+	return workloadfence.BaseAdmission{}, workloadfence.ErrDenied
+}
+
 func (fenceOwnerFixture) LoadChange(context.Context, workloadfence.Key, workloadfence.WorkRequest) (workloadfence.WorkloadChange, error) {
 	return workloadfence.WorkloadChange{}, workloadfence.ErrDenied
 }

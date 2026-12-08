@@ -38,7 +38,9 @@ func TestAuthorityChecksFreshAssignmentAndApprovedRender(t *testing.T) {
 		Target: &ioriv1.ControllerTargetSummary{Generation: 4, Mode: "active", Revision: proto.Int64(2),
 			Address: &ioriv1.EnvironmentAddress{AccountId: key.Address.AccountID, ProjectId: key.Address.ProjectID,
 				ApplicationId: key.Address.ApplicationID, EnvironmentId: key.Address.EnvironmentID}},
-		Current: &ioriv1.SpecSnapshot{Revision: 2, SpecDigest: digest, Spec: &ioriv1.ApplicationSpec{}}}
+		Current: &ioriv1.SpecSnapshot{Revision: 2, SpecDigest: digest, Spec: &ioriv1.ApplicationSpec{}},
+		TrustedBuildState: &ioriv1.TrustedBuildState{Mode: "base", Generation: 2, AssignmentGeneration: 4,
+			RequiredPlatforms: []string{"linux/amd64"}}}
 	for _, target := range inventory {
 		exact.ProtectedTargets = append(exact.ProtectedTargets, &ioriv1.FenceTarget{Kind: target.Kind, TargetId: target.TargetID})
 	}
@@ -98,6 +100,41 @@ func TestAuthorityChecksFreshAssignmentAndApprovedRender(t *testing.T) {
 				}
 			}
 		})
+	}
+	base, err := authority.AuthorizeBaseAdmission(ctx, key, pair, controller)
+	if err != nil || base != (workloadfence.BaseAdmission{Key: key, Pair: pair, ControllerIdentity: controller, PolicyGeneration: 2}) {
+		t.Fatalf("active base admission = %+v, %v", base, err)
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*ioriv1.ControllerTarget)
+	}{
+		{"missing state", func(r *ioriv1.ControllerTarget) { r.TrustedBuildState = nil }},
+		{"closed legacy policy", func(r *ioriv1.ControllerTarget) {
+			r.TrustedBuildState.Mode, r.TrustedBuildState.PolicyId, r.TrustedBuildState.PolicyRevision = "closed", "trusted", "p1"
+		}},
+		{"trusted effects not admitted", func(r *ioriv1.ControllerTarget) { r.TrustedBuildState.Mode = "trusted" }},
+		{"unknown state", func(r *ioriv1.ControllerTarget) { r.TrustedBuildState.Mode = "other" }},
+		{"different assignment", func(r *ioriv1.ControllerTarget) { r.TrustedBuildState.AssignmentGeneration++ }},
+		{"negative policy generation", func(r *ioriv1.ControllerTarget) { r.TrustedBuildState.Generation = -1 }},
+		{"policy digest in base mode", func(r *ioriv1.ControllerTarget) { r.TrustedBuildState.PolicyDigest = digest }},
+		{"missing platforms", func(r *ioriv1.ControllerTarget) { r.TrustedBuildState.RequiredPlatforms = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source.reply = proto.CloneOf(exact)
+			tc.edit(source.reply)
+			if _, err := authority.AuthorizeBaseAdmission(ctx, key, pair, controller); !errors.Is(err, workloadfence.ErrUnavailable) {
+				t.Fatalf("new admission accepted an invalid policy state: %v", err)
+			}
+			if err := authority.AuthorizeGate(ctx, workloadfence.PrepareGate, key, pair, controller); err != nil {
+				t.Fatalf("invalid admission prevented closing: %v", err)
+			}
+		})
+	}
+	source.reply = proto.CloneOf(exact)
+	source.reply.Target.Mode = "pending_barrier"
+	if _, err := authority.AuthorizeBaseAdmission(ctx, key, pair, controller); !errors.Is(err, workloadfence.ErrDenied) {
+		t.Fatalf("pending assignment could open on base policy: %v", err)
 	}
 	source.reply = exact
 	source.err = status.Error(codes.PermissionDenied, "fixture controller token revoked")

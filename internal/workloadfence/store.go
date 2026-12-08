@@ -315,6 +315,9 @@ func checkJournalTransition(current Snapshot, next Fence, command *Command) erro
 		next.ControllerIdentity != before.ControllerIdentity) {
 		return ErrConflict
 	}
+	if err := checkBaseAdmissionTransition(*before, next, command); err != nil {
+		return err
+	}
 	if command == nil {
 		if !sameJournalCommand(before.Pending, next.Pending) {
 			return ErrInvalid
@@ -354,6 +357,28 @@ func checkJournalTransition(current Snapshot, next Fence, command *Command) erro
 		}
 	default:
 		return ErrInvalid
+	}
+	return nil
+}
+
+// checkBaseAdmissionTransition binds opening and a new reservation to the
+// exact gate under the same journal lock as the head CAS.
+func checkBaseAdmissionTransition(before, next Fence, command *Command) error {
+	reserving := command != nil && command.State == Reserved
+	if next.State != Opening && !(next.State == Open && before.State == Opening) && !reserving {
+		if next.State == Open && next.BaseAdmission != nil && !sameBaseAdmission(before.BaseAdmission, next.BaseAdmission) {
+			return ErrStale
+		}
+		return nil
+	}
+	if !next.BaseAdmission.matches(next) {
+		return ErrUnavailable
+	}
+	if before.Pair != next.Pair || before.Epoch != next.Epoch || before.ControllerIdentity != next.ControllerIdentity {
+		return ErrStale
+	}
+	if before.State != Installed && !sameBaseAdmission(before.BaseAdmission, next.BaseAdmission) {
+		return ErrStale
 	}
 	return nil
 }

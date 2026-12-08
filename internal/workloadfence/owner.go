@@ -33,11 +33,12 @@ const (
 	OpenGate    GateAction = "open"
 )
 
-// Authority verifies the current assignment and complete plan for the
-// authenticated controller. LoadChange derives the exact approved template
-// and verifies that the controller may write under the requested fence.
+// Authority verifies the assignment and plan for the authenticated controller.
+// AuthorizeGate covers gate control and existing observations. A new opening
+// or workload dispatch also requires AuthorizeBaseAdmission.
 type Authority interface {
 	AuthorizeGate(ctx context.Context, action GateAction, key Key, pair Pair, controller string) error
+	AuthorizeBaseAdmission(ctx context.Context, key Key, pair Pair, controller string) (BaseAdmission, error)
 	LoadChange(ctx context.Context, key Key, request WorkRequest) (WorkloadChange, error)
 }
 
@@ -139,6 +140,20 @@ func (f Fence) hasBarrier() bool {
 	return !f.InstalledAt.IsZero() && !f.BarrierExpiresAt.IsZero() && digestPattern.MatchString(f.BarrierDigest)
 }
 
+func (o *Owner) verifyBaseAdmission(ctx context.Context, fence Fence) error {
+	if !fence.BaseAdmission.matches(fence) {
+		return ErrUnavailable
+	}
+	admission, err := o.authority.AuthorizeBaseAdmission(ctx, o.key, fence.Pair, fence.ControllerIdentity)
+	if err != nil {
+		return err
+	}
+	if admission != *fence.BaseAdmission {
+		return ErrStale
+	}
+	return nil
+}
+
 func (o *Owner) read(ctx context.Context, id string) (Snapshot, error) {
 	result, err := o.journal.Read(ctx, o.key, id)
 	if err != nil {
@@ -166,6 +181,7 @@ func (o *Owner) commit(ctx context.Context, expected int64, next Fence, command 
 	}
 	if result.ReadAt.IsZero() || result.Fence == nil || result.Fence.Key != o.key || result.Fence.Object != o.object ||
 		result.Fence.Sequence != next.Sequence || !sameRouteScope(result.Fence.RouteScope, o.routeScope()) ||
+		!sameBaseAdmission(next.BaseAdmission, result.Fence.BaseAdmission) ||
 		(command != nil && !sameJournalCommand(command, result.Command)) {
 		return Snapshot{}, ErrUnavailable
 	}

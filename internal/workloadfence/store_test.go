@@ -66,6 +66,7 @@ func TestPostgresWorkloadFenceJournal(t *testing.T) {
 			if state == Opening {
 				target.BarrierExpiresAt = time.Now().UTC().Add(time.Minute)
 				target.BarrierDigest = target.Pair.TargetsDigest
+				target.BaseAdmission = &BaseAdmission{Key: target.Key, Pair: target.Pair, ControllerIdentity: target.ControllerIdentity}
 			}
 			requireCAS(first, target, nil)
 		}
@@ -191,6 +192,7 @@ func TestPostgresWorkloadFenceJournal(t *testing.T) {
 	closing.Sequence++
 	closing.Epoch++
 	closing.State = Closing
+	closing.BaseAdmission = nil
 	closing.Pair.Generation++
 	closing.Pair.TargetsDigest = "sha256:" + strings.Repeat("e", 64)
 	closing.ControllerIdentity = "next-controller"
@@ -310,7 +312,7 @@ func TestPostgresWorkloadFenceOpeningExpiresInsideJournal(t *testing.T) {
 		AccountID: "account", ProjectID: "project", ApplicationID: "iap-00000000000000011", EnvironmentID: "ien-00000000000000021",
 	}}, Pair: Pair{Generation: 1, Revision: 1, TargetsDigest: "sha256:" + strings.Repeat("a", 64)},
 		Object: Object{ClusterID: "cluster", Namespace: "account", NamespaceUID: "namespace-uid", Name: "deployment", UID: "deployment-uid"},
-		Epoch:  1, State: Closing, Gate: "gate"}
+		Epoch:  1, State: Closing, Gate: "gate", ControllerIdentity: "controller"}
 	put := func() Snapshot {
 		t.Helper()
 		fence.Sequence++
@@ -324,6 +326,7 @@ func TestPostgresWorkloadFenceOpeningExpiresInsideJournal(t *testing.T) {
 	fence.State, fence.InstalledAt = Installed, closing.ReadAt
 	installed := put()
 	fence.State, fence.BarrierExpiresAt, fence.BarrierDigest = Opening, installed.ReadAt.Add(time.Second), fence.Pair.TargetsDigest
+	fence.BaseAdmission = &BaseAdmission{Key: fence.Key, Pair: fence.Pair, ControllerIdentity: fence.ControllerIdentity}
 	put()
 	if wait := time.Until(fence.BarrierExpiresAt.Add(10 * time.Millisecond)); wait > 0 {
 		time.Sleep(wait)
@@ -351,6 +354,100 @@ func TestPostgresWorkloadFenceOpeningExpiresInsideJournal(t *testing.T) {
 	current, err := journal.Read(ctx, fence.Key, "")
 	if err != nil || current.Fence == nil || current.Fence.State != Opening || current.Fence.Sequence != fence.Sequence-1 {
 		t.Fatalf("expired opening changed the durable state: %+v %v", current, err)
+	}
+}
+
+func TestPostgresWorkloadFenceRequiresBaseAdmission(t *testing.T) {
+	ctx := t.Context()
+	journal, err := OpenPostgresStore(ctx, journalTestConfig(t), new(journalTestWAL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+
+	fence := Fence{
+		Key: Key{InstallationID: "installation", OwnerID: "owner", TargetID: "slot", Address: store.Address{
+			AccountID: "account", ProjectID: "project", ApplicationID: "iap-00000000000000011", EnvironmentID: "ien-00000000000000021",
+		}},
+		Pair: Pair{Generation: 1, Revision: 1, TargetsDigest: "sha256:" + strings.Repeat("a", 64)},
+		Object: Object{ClusterID: "cluster", Namespace: "account", NamespaceUID: "namespace-uid",
+			Name: "deployment", UID: "deployment-uid"},
+		Epoch: 1, Sequence: 1, State: Closing, Gate: "gate", ControllerIdentity: "controller",
+	}
+	put := func(next Fence, command *Command) Snapshot {
+		t.Helper()
+		snapshot, err := journal.CompareAndSwap(ctx, next.Sequence-1, next, command)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return snapshot
+	}
+	rejectInSQL := func(next Fence, command *Command) {
+		t.Helper()
+		tx, err := journal.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		if advanced, err := advanceJournal(ctx, tx, next.Sequence-1, next, command); err != nil || !advanced {
+			t.Fatalf("unexpected failure before deferred admission guard: %v, %v", advanced, err)
+		}
+		var rejection *pgconn.PgError
+		if err := tx.Commit(ctx); !errors.As(err, &rejection) || rejection.Code != "23514" ||
+			rejection.ConstraintName != "workload_fence_base_admission" {
+			t.Fatalf("expected SQL to reject opening or reservation without exact base admission: %v", err)
+		}
+		current, err := journal.Read(ctx, next.Key, "")
+		if err != nil || current.Fence == nil || current.Fence.Sequence != next.Sequence-1 {
+			t.Fatalf("rejected admission changed the journal head: %+v, %v", current, err)
+		}
+	}
+
+	put(fence, nil)
+	fence.Sequence++
+	fence.State, fence.InstalledAt = Installed, time.Now().UTC()
+	put(fence, nil)
+	fence.Sequence++
+	fence.State, fence.BarrierExpiresAt, fence.BarrierDigest = Opening, time.Now().Add(time.Minute).UTC(), fence.Pair.TargetsDigest
+	rejectInSQL(fence, nil)
+	admission := BaseAdmission{Key: fence.Key, Pair: fence.Pair, ControllerIdentity: fence.ControllerIdentity, PolicyGeneration: 2}
+	wrongScope := admission
+	wrongScope.Key.TargetID = "wrong-slot"
+	fence.BaseAdmission = &wrongScope
+	rejectInSQL(fence, nil)
+
+	fence.BaseAdmission = &admission
+	put(fence, nil)
+	fence.Sequence++
+	fence.State = Open
+	missing := fence
+	missing.BaseAdmission = nil
+	rejectInSQL(missing, nil)
+	put(fence, nil)
+	fence.Sequence++
+	command := Command{ID: "command", ControllerIdentity: fence.ControllerIdentity, Pair: fence.Pair, State: Reserved,
+		Patch: Patch{Before: ObjectState{Object: fence.Object, ResourceVersion: "42", Gate: fence.Gate, Command: emptyCommand},
+			Gate: fence.Gate, Command: "command", Workload: &WorkloadChange{Replicas: 1, Template: json.RawMessage(`{"spec":{}}`)}}}
+	fence.Pending = &command
+	missing = fence
+	missing.BaseAdmission = nil
+	rejectInSQL(missing, &command)
+	wrongGeneration := admission
+	wrongGeneration.PolicyGeneration++
+	missing.BaseAdmission = &wrongGeneration
+	rejectInSQL(missing, &command)
+	if _, err := journal.CompareAndSwap(ctx, missing.Sequence-1, missing, &command); !errors.Is(err, ErrStale) {
+		t.Fatalf("Go journal did not reject the different policy generation: %v", err)
+	}
+	put(fence, &command)
+
+	fence.Sequence++
+	fence.Pending, fence.BaseAdmission = nil, nil
+	command.State = Stopped
+	command.Outcome = &ObjectState{Object: fence.Object, ResourceVersion: "43", Gate: fence.Gate, Command: emptyCommand}
+	outcome := put(fence, &command)
+	if !sameJournalCommand(outcome.Command, &command) {
+		t.Fatalf("could not settle a reservation with historical outcome encoding: %+v", outcome)
 	}
 }
 

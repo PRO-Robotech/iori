@@ -122,6 +122,26 @@ type SealIntent struct {
 	Patch Patch
 }
 
+// BaseAdmission is the active base policy accepted for one exact workload gate.
+type BaseAdmission struct {
+	Key                Key
+	Pair               Pair
+	ControllerIdentity string
+	PolicyGeneration   int64
+}
+
+func (a *BaseAdmission) matches(fence Fence) bool {
+	return a != nil && a.PolicyGeneration >= 0 && a.Key == fence.Key && a.Pair == fence.Pair &&
+		a.ControllerIdentity == fence.ControllerIdentity
+}
+
+func sameBaseAdmission(a, b *BaseAdmission) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
 type Fence struct {
 	Key                Key
 	Pair               Pair
@@ -136,6 +156,7 @@ type Fence struct {
 	InstalledAt        time.Time
 	BarrierExpiresAt   time.Time
 	BarrierDigest      string
+	BaseAdmission      *BaseAdmission `json:",omitempty"`
 	Pending            *Command
 	Seal               *SealIntent
 	RouteScope         *routeledger.Scope `json:",omitempty"`

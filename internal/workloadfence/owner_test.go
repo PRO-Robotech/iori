@@ -105,9 +105,24 @@ func TestPostgresWorkloadFenceOwner(t *testing.T) {
 		}
 		bundle := incomplete
 		bundle.Proofs = append(bundle.Proofs, route)
-		if _, err := owner.BeginOpen(ctx, fence.Sequence, controller, bundle); err != nil {
+		closedObject := backend.state
+		authority.admission = func() error { return ErrUnavailable }
+		if _, err := owner.BeginOpen(ctx, fence.Sequence, controller, bundle); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("unavailable base policy did not block opening: %v", err)
+		}
+		authority.admission = nil
+		opening, err := owner.BeginOpen(ctx, fence.Sequence, controller, bundle)
+		if err != nil {
 			t.Fatal(err)
 		}
+		authority.admission = func() error { return ErrUnavailable }
+		if _, err := owner.AdvanceGate(ctx, controller, fence.Pair); !errors.Is(err, ErrUnavailable) || backend.state != closedObject {
+			t.Fatalf("policy closed during opening dispatched a PATCH: %+v, %v", backend.state, err)
+		}
+		if opening.Fence == nil || !opening.Fence.BaseAdmission.matches(*opening.Fence) {
+			t.Fatalf("opening did not durably bind its base admission: %+v", opening)
+		}
+		authority.admission = nil
 		advance(owner, Open)
 		return bundle
 	}
@@ -411,9 +426,11 @@ func (j testReservationJournal) CompareAndSwap(ctx context.Context, expected int
 }
 
 type testFenceAuthority struct {
-	change WorkloadChange
-	deny   bool
-	loads  int
+	change           WorkloadChange
+	deny             bool
+	loads            int
+	policyGeneration int64
+	admission        func() error
 }
 
 func (a *testFenceAuthority) AuthorizeGate(context.Context, GateAction, Key, Pair, string) error {
@@ -421,6 +438,18 @@ func (a *testFenceAuthority) AuthorizeGate(context.Context, GateAction, Key, Pai
 		return ErrDenied
 	}
 	return nil
+}
+
+func (a *testFenceAuthority) AuthorizeBaseAdmission(ctx context.Context, key Key, pair Pair, controller string) (BaseAdmission, error) {
+	if err := a.AuthorizeGate(ctx, OpenGate, key, pair, controller); err != nil {
+		return BaseAdmission{}, err
+	}
+	if a.admission != nil {
+		if err := a.admission(); err != nil {
+			return BaseAdmission{}, err
+		}
+	}
+	return BaseAdmission{Key: key, Pair: pair, ControllerIdentity: controller, PolicyGeneration: a.policyGeneration}, nil
 }
 
 func (a *testFenceAuthority) LoadChange(context.Context, Key, WorkRequest) (WorkloadChange, error) {

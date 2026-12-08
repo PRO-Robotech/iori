@@ -53,6 +53,9 @@ func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, erro
 		return Command{}, ErrStale
 	}
 	fence := *current.Fence
+	if !fence.BaseAdmission.matches(fence) {
+		return Command{}, ErrUnavailable
+	}
 	change, err := o.loadChange(ctx, request)
 	if err != nil {
 		return Command{}, err
@@ -83,21 +86,25 @@ func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, erro
 	}
 	command := Command{ID: request.ID, ControllerIdentity: request.ControllerIdentity, ComponentID: request.ComponentID,
 		Pair: request.Pair, ChangeDigest: request.ChangeDigest, IntentDigest: intentDigest, Patch: patch, State: Reserved, Rollout: reservation}
+	if err := o.verifyBaseAdmission(ctx, fence); err != nil {
+		return Command{}, err
+	}
 	fence.Pending = &command
 	prepared, err := o.commit(ctx, fence.Sequence, fence, &command)
 	if err != nil {
 		return Command{}, err
 	}
-	// The render is immutable by this point. Recheck the assignment without
+	// The render is immutable by this point. Recheck admission without
 	// asking the plan owner for another zero-unresolved fence observation.
-	if err := o.authority.AuthorizeGate(ctx, OpenGate, o.key, request.Pair, request.ControllerIdentity); err != nil {
+	if err := o.verifyBaseAdmission(ctx, *prepared.Fence); err != nil {
 		return Command{}, err
 	}
 	verified, err := o.read(ctx, "")
 	if err != nil {
 		return Command{}, err
 	}
-	if verified.Fence == nil || verified.Fence.Sequence != prepared.Fence.Sequence {
+	if verified.Fence == nil || verified.Fence.Sequence != prepared.Fence.Sequence ||
+		!sameBaseAdmission(verified.Fence.BaseAdmission, prepared.Fence.BaseAdmission) {
 		return Command{}, ErrStale
 	}
 	// Native success, stale version and a lost response all go through the

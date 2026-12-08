@@ -3,6 +3,7 @@
 
 -- Apply as the journal's schema owner in its dedicated UTF-8 database.
 -- Provision the restricted runtime group and login before applying.
+-- Reapply this contract before starting an upgraded journal client.
 BEGIN;
 SET LOCAL search_path = pg_catalog, pg_temp;
 
@@ -115,6 +116,7 @@ AS $head$
 DECLARE
     saved jsonb;
     prior jsonb;
+    base_admission jsonb;
     command_data jsonb;
     route_scope jsonb;
     workload_address jsonb;
@@ -129,15 +131,19 @@ BEGIN
     FROM iori_workload_fence.events AS e
     WHERE (e.installation_id, e.account_id, e.project_id, e.application_id, e.environment_id, e.target_id, e.sequence) =
           (NEW.installation_id, NEW.account_id, NEW.project_id, NEW.application_id, NEW.environment_id, NEW.target_id, NEW.sequence);
+    IF TG_OP = 'INSERT' AND saved ->> 'State' IS DISTINCT FROM 'closing' THEN
+        RAISE EXCEPTION 'workload fence initially requires a closed admission'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'workload_fence_base_admission';
+    END IF;
     IF saved -> 'Object' IS DISTINCT FROM jsonb_build_object('ClusterID', NEW.cluster_id, 'Namespace', NEW.object_namespace,
         'NamespaceUID', NEW.namespace_uid, 'Name', NEW.object_name, 'UID', NEW.object_uid) THEN
         RAISE EXCEPTION 'workload fence deployment binding differs from the journal head' USING ERRCODE = 'check_violation';
     END IF;
 
+    workload_address := jsonb_build_object('AccountID', NEW.account_id, 'ProjectID', NEW.project_id,
+        'ApplicationID', NEW.application_id, 'EnvironmentID', NEW.environment_id);
     route_scope := saved -> 'RouteScope';
     IF route_scope IS NOT NULL THEN
-        workload_address := jsonb_build_object('AccountID', NEW.account_id, 'ProjectID', NEW.project_id,
-            'ApplicationID', NEW.application_id, 'EnvironmentID', NEW.environment_id);
         IF route_scope IS DISTINCT FROM jsonb_build_object('InstallationID', NEW.installation_id, 'Address', workload_address,
                 'TargetID', route_scope ->> 'TargetID', 'RouteID', route_scope ->> 'RouteID', 'RouteVersion', route_scope ->> 'RouteVersion')
            OR saved -> 'Key' IS DISTINCT FROM jsonb_build_object('InstallationID', NEW.installation_id, 'OwnerID', NEW.owner_id,
@@ -189,6 +195,40 @@ BEGIN
             IF prior ->> 'State' <> 'open' AND clock_timestamp() >= (saved ->> 'BarrierExpiresAt')::timestamptz THEN
                 RAISE EXCEPTION 'workload fence barrier expired before opening' USING ERRCODE = 'check_violation';
             END IF;
+        END IF;
+
+        -- An old writer serializes no BaseAdmission. Keep its existing
+        -- reservations readable and settleable, while rejecting new admits.
+        base_admission := saved -> 'BaseAdmission';
+        IF saved ->> 'State' = 'opening'
+           OR (saved ->> 'State' = 'open' AND prior ->> 'State' = 'opening')
+           OR command_data ->> 'State' = 'reserved' THEN
+            IF saved -> 'Key' IS DISTINCT FROM jsonb_build_object('InstallationID', NEW.installation_id,
+                    'OwnerID', NEW.owner_id, 'TargetID', NEW.target_id, 'Address', workload_address)
+               OR saved -> 'Pair' IS DISTINCT FROM prior -> 'Pair'
+               OR saved -> 'Epoch' IS DISTINCT FROM prior -> 'Epoch'
+               OR saved -> 'ControllerIdentity' IS DISTINCT FROM prior -> 'ControllerIdentity'
+               OR ((saved #>> '{Pair,Generation}') COLLATE "C" ~ '^[1-9][0-9]{0,18}$'
+                   AND (saved #>> '{Pair,Revision}') COLLATE "C" ~ '^(0|[1-9][0-9]{0,18})$'
+                   AND (saved #>> '{Pair,TargetsDigest}') COLLATE "C" ~ '^sha256:[0-9a-f]{64}$'
+                   AND (saved ->> 'ControllerIdentity') COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$') IS NOT TRUE
+               OR jsonb_typeof(base_admission -> 'PolicyGeneration') IS DISTINCT FROM 'number'
+               OR ((base_admission ->> 'PolicyGeneration') COLLATE "C" ~ '^(0|[1-9][0-9]{0,18})$'
+                   AND (base_admission ->> 'PolicyGeneration')::numeric <= 9223372036854775807) IS NOT TRUE
+               OR base_admission IS DISTINCT FROM jsonb_build_object('Key', saved -> 'Key', 'Pair', saved -> 'Pair',
+                    'ControllerIdentity', saved -> 'ControllerIdentity', 'PolicyGeneration', base_admission -> 'PolicyGeneration')
+               OR (prior ->> 'State' <> 'installed' AND base_admission IS DISTINCT FROM prior -> 'BaseAdmission')
+               OR (command_data ->> 'State' = 'reserved' AND
+                   (saved ->> 'State' <> 'open' OR prior ->> 'State' <> 'open'
+                    OR command_data -> 'Pair' IS DISTINCT FROM saved -> 'Pair'
+                    OR command_data -> 'ControllerIdentity' IS DISTINCT FROM saved -> 'ControllerIdentity')) THEN
+                RAISE EXCEPTION 'workload fence requires exact active base admission'
+                    USING ERRCODE = 'check_violation', CONSTRAINT = 'workload_fence_base_admission';
+            END IF;
+        ELSIF saved ->> 'State' = 'open' AND base_admission IS NOT NULL
+              AND base_admission IS DISTINCT FROM prior -> 'BaseAdmission' THEN
+            RAISE EXCEPTION 'workload fence cannot change its base admission'
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'workload_fence_base_admission';
         END IF;
     END IF;
     IF TG_OP = 'UPDATE' AND OLD.pending AND NEW.pending THEN

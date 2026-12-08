@@ -81,6 +81,53 @@ func TestRoutedWorkloadCommandAdmission(t *testing.T) {
 	}
 }
 
+func TestWorkloadBaseAdmissionBlocksNewDispatchAndPreservesSettlement(t *testing.T) {
+	fixture := newRoutedWorkloadFixture(t)
+	ctx := t.Context()
+	owner, journal, backend, authority := fixture.owner, fixture.journal, fixture.backend, fixture.authority
+	head := *journal.head
+
+	journal.head.BaseAdmission = nil
+	if _, err := owner.Execute(ctx, fixture.request); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("historical open gate without admission could reserve: %v", err)
+	}
+	journal.head = &head
+
+	authority.policyGeneration++
+	if _, err := owner.Execute(ctx, fixture.request); !errors.Is(err, ErrStale) {
+		t.Fatalf("a different policy generation could reserve: %v", err)
+	}
+	authority.policyGeneration = 0
+	authority.admission = func() error { return ErrUnavailable }
+	if _, err := owner.Execute(ctx, fixture.request); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("unavailable base policy could reserve: %v", err)
+	}
+	if journal.head.Sequence != head.Sequence || journal.commands[fixture.request.ID] != nil || backend.workloadAttempts != 0 {
+		t.Fatalf("rejected admission advanced the journal or sent a PATCH: %+v", journal.head)
+	}
+
+	authority.admission = func() error {
+		if journal.head.Pending != nil {
+			return ErrUnavailable
+		}
+		return nil
+	}
+	if _, err := owner.Execute(ctx, fixture.request); !errors.Is(err, ErrUnavailable) ||
+		journal.head.Pending == nil || journal.head.Pending.State != Reserved || backend.workloadAttempts != 0 {
+		t.Fatalf("policy changed after reservation: %+v, %v, PATCH attempts %d",
+			journal.head, err, backend.workloadAttempts)
+	}
+
+	authority.admission = func() error { return ErrUnavailable }
+	successor := fixture.request.Pair
+	successor.Generation++
+	fixture.prepare(t, successor, fixture.request.ControllerIdentity)
+	fixture.install(t, successor, fixture.request.ControllerIdentity)
+	if terminal := journal.commands[fixture.request.ID]; terminal == nil || terminal.State != Stopped || backend.workloadAttempts != 0 {
+		t.Fatalf("closing could not settle the original reservation: %+v, PATCH attempts %d", terminal, backend.workloadAttempts)
+	}
+}
+
 func TestRoutedWorkloadDeactivationRequiresExactReservationAndPhysicalScale(t *testing.T) {
 	f := newRoutedWorkloadFixture(t)
 	ctx := t.Context()
@@ -349,6 +396,7 @@ func newRoutedWorkloadFixture(t *testing.T) *routedWorkloadFixture {
 	head := Fence{Key: key, Object: object, Pair: request.Pair, ControllerIdentity: request.ControllerIdentity,
 		Epoch: 1, Sequence: 1, State: Opening, LastCommand: emptyCommand, RouteScope: &scope,
 		InstalledAt: now.Add(-time.Second), BarrierExpiresAt: now.Add(time.Minute), BarrierDigest: digest}
+	head.BaseAdmission = &BaseAdmission{Key: key, Pair: request.Pair, ControllerIdentity: request.ControllerIdentity}
 	head.Gate = gateMarker(head)
 	head.State = Open
 	fixture := &routedWorkloadFixture{

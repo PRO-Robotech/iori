@@ -86,6 +86,25 @@ func (a *Authority) AuthorizeGate(ctx context.Context, action workloadfence.Gate
 	return err
 }
 
+// AuthorizeBaseAdmission permits a new effect only under an explicit base
+// policy from the same active target snapshot used to authorize the gate.
+func (a *Authority) AuthorizeBaseAdmission(ctx context.Context, key workloadfence.Key, pair workloadfence.Pair,
+	controller string) (workloadfence.BaseAdmission, error) {
+	target, _, err := a.freshTarget(ctx, workloadfence.OpenGate, key, pair, controller)
+	if err != nil {
+		return workloadfence.BaseAdmission{}, err
+	}
+	policy := target.GetTrustedBuildState()
+	if policy == nil || len(policy.ProtoReflect().GetUnknown()) != 0 || policy.GetMode() != "base" ||
+		policy.GetAssignmentGeneration() != pair.Generation || policy.GetGeneration() < 0 ||
+		policy.GetPolicyId() != "" || policy.GetPolicyRevision() != "" || policy.GetPolicyDigest() != "" ||
+		len(policy.GetRequiredPlatforms()) == 0 {
+		return workloadfence.BaseAdmission{}, workloadfence.ErrUnavailable
+	}
+	return workloadfence.BaseAdmission{Key: key, Pair: pair, ControllerIdentity: controller,
+		PolicyGeneration: policy.GetGeneration()}, nil
+}
+
 // AuthorizeRetirement requires the exact open episode from the same trusted
 // target snapshot that proves current absence of the installed component.
 func (a *Authority) AuthorizeRetirement(ctx context.Context, key workloadfence.Key, pair workloadfence.Pair, controller string,

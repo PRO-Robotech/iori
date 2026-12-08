@@ -62,8 +62,12 @@ func (o *Owner) BeginOpen(ctx context.Context, expected int64, controller string
 	if next.ControllerIdentity != controller {
 		return Snapshot{}, ErrDenied
 	}
-	if err := o.authority.AuthorizeGate(ctx, OpenGate, o.key, next.Pair, controller); err != nil {
+	admission, err := o.authority.AuthorizeBaseAdmission(ctx, o.key, next.Pair, controller)
+	if err != nil {
 		return Snapshot{}, err
+	}
+	if !admission.matches(next) {
+		return Snapshot{}, ErrUnavailable
 	}
 	expires, digest, err := o.verifyOpeningBarrier(next, barrier, time.Now().UTC())
 	if err != nil {
@@ -72,6 +76,7 @@ func (o *Owner) BeginOpen(ctx context.Context, expected int64, controller string
 	next.State = Opening
 	next.BarrierExpiresAt = expires
 	next.BarrierDigest = digest
+	next.BaseAdmission = &admission
 	return o.commit(ctx, expected, next, nil)
 }
 
@@ -134,7 +139,8 @@ func (o *Owner) AdvanceGate(ctx context.Context, controller string, desired Pair
 	if verified.Fence == nil || verified.Fence.Sequence != fence.Sequence {
 		return Snapshot{}, ErrStale
 	}
-	if fence.State == Opening && !time.Now().Before(fence.BarrierExpiresAt) {
+	if fence.State == Opening && (!sameBaseAdmission(fence.BaseAdmission, verified.Fence.BaseAdmission) ||
+		!time.Now().Before(fence.BarrierExpiresAt)) {
 		return Snapshot{}, ErrStale
 	}
 	// An exact gate seal can repeat. Its UID, version and both marker tests
@@ -188,7 +194,7 @@ func (o *Owner) authorizeOpening(ctx context.Context, fence Fence) error {
 		if !fence.hasBarrier() || !time.Now().Before(fence.BarrierExpiresAt) {
 			return ErrStale
 		}
-		if err := o.authority.AuthorizeGate(ctx, OpenGate, o.key, fence.Pair, fence.ControllerIdentity); err != nil {
+		if err := o.verifyBaseAdmission(ctx, fence); err != nil {
 			return err
 		}
 		if !time.Now().Before(fence.BarrierExpiresAt) {
