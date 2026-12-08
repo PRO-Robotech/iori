@@ -65,6 +65,7 @@ type Config struct {
 	Controllers              apigrpc.ControllerProfileReader
 	Registration             RegistrationPolicy
 	AssignmentProof          *fenceproof.Verifier
+	TrustedBuildTransition   *TrustedBuildTransitionConfig
 	Preconditions            *service.PreconditionKeys
 	Cursors                  *service.CursorKeys
 	VaultKeys                *vaultinput.KeyRing
@@ -72,6 +73,14 @@ type Config struct {
 	Vault                    VaultConfig
 	Maintenance              *MaintenanceConfig
 	VaultProjectionAuthority *VaultProjectionAuthorityConfig
+}
+
+// TrustedBuildTransitionConfig separates physical owner proof keys and the
+// private report database login authorized to submit verified activations.
+type TrustedBuildTransitionConfig struct {
+	InstallationID string
+	ReportDatabase *pgxpool.Config
+	Proofs         *fenceproof.TransitionVerifier
 }
 
 // Authorities supplies the scoped clients for each independent owner. The
@@ -148,7 +157,7 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	pools, err := openRuntimePools(startup, cfg.Database, authorities.WAL)
+	pools, err := openRuntimePools(startup, cfg.Database, cfg.TrustedBuildTransition, authorities.WAL)
 	if err != nil {
 		return nil, err
 	}
@@ -281,6 +290,11 @@ func validate(cfg Config, authorities Authorities) error {
 		return errors.New("API requires dedicated precondition, cursor and Vault keyrings")
 	case cfg.Registration.Proofs == nil || cfg.AssignmentProof == nil:
 		return errors.New("API requires registration and assignment proof verifiers")
+	case cfg.TrustedBuildTransition != nil &&
+		(cfg.TrustedBuildTransition.InstallationID == "" || cfg.TrustedBuildTransition.ReportDatabase == nil ||
+			cfg.TrustedBuildTransition.Proofs == nil ||
+			cfg.TrustedBuildTransition.ReportDatabase.ConnConfig.User == cfg.Database.ConnConfig.User):
+		return errors.New("trusted-build transitions require the installed owner keys and a separate report database login")
 	case !configuredAuthority(authorities.WAL):
 		return errors.New("API requires an independent WAL authority")
 	case hasNativeRegistration && !configuredAuthority(authorities.KanameRegistration):

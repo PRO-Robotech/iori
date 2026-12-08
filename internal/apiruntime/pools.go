@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -34,7 +35,7 @@ func (p *runtimePools) entries() [4]runtimePool {
 	}
 }
 
-func openRuntimePools(ctx context.Context, config *pgxpool.Config, wal store.WALAuthority) (_ *runtimePools, err error) {
+func openRuntimePools(ctx context.Context, config *pgxpool.Config, transition *TrustedBuildTransitionConfig, wal store.WALAuthority) (_ *runtimePools, err error) {
 	total := min(config.MaxConns, maxRuntimeConnections)
 	if total < 4 {
 		return nil, errors.New("PostgreSQL runtime requires at least four connections for ordinary, heavy, report and probe pools")
@@ -48,8 +49,38 @@ func openRuntimePools(ctx context.Context, config *pgxpool.Config, wal store.WAL
 			pools.close()
 		}
 	}()
+	var database runtimeDatabaseIdentity
 	for i, entry := range pools.entries() {
-		lane := config.Copy()
+		profile := config
+		verifier := transition != nil && entry.name == "reports"
+		if verifier {
+			profile = transition.ReportDatabase
+		}
+		lane := profile.Copy()
+		if transition != nil {
+			previous := lane.AfterConnect
+			expected := database
+			lane.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+				if previous != nil {
+					if err := previous(ctx, conn); err != nil {
+						return err
+					}
+				}
+				if err := store.CheckBarrierVerifierRole(ctx, conn, verifier); err != nil {
+					return err
+				}
+				if verifier {
+					actual, err := readRuntimeDatabaseIdentity(ctx, conn)
+					if err != nil {
+						return err
+					}
+					if actual != expected {
+						return errors.New("trusted-build report login uses another PostgreSQL database")
+					}
+				}
+				return nil
+			}
+		}
 		lane.MaxConns = limits[i]
 		lane.MinConns = min(config.MinConns, total) * lane.MaxConns / total
 		lane.MinIdleConns = min(config.MinIdleConns, total) * lane.MaxConns / total
@@ -64,8 +95,33 @@ func openRuntimePools(ctx context.Context, config *pgxpool.Config, wal store.WAL
 		if err := repo.CheckSchema(ctx); err != nil {
 			return nil, fmt.Errorf("verify PostgreSQL startup schema: %w (%s pool)", err, entry.name)
 		}
+		if transition != nil && entry.name == "ordinary" {
+			database, err = readRuntimeDatabaseIdentity(ctx, *entry.pool)
+			if err != nil {
+				return nil, fmt.Errorf("verify PostgreSQL database for trusted-build reports: %w", err)
+			}
+		}
 	}
 	return pools, nil
+}
+
+type runtimeDatabaseIdentity struct {
+	SystemID    string
+	Database    string
+	DatabaseOID string
+}
+
+func readRuntimeDatabaseIdentity(ctx context.Context, db interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}) (runtimeDatabaseIdentity, error) {
+	const query = `SELECT c.system_identifier::text, d.datname, d.oid::text
+        FROM pg_catalog.pg_control_system() AS c
+        JOIN pg_catalog.pg_database AS d ON d.datname = pg_catalog.current_database()`
+	var identity runtimeDatabaseIdentity
+	if err := db.QueryRow(ctx, query).Scan(&identity.SystemID, &identity.Database, &identity.DatabaseOID); err != nil {
+		return runtimeDatabaseIdentity{}, errors.New("could not identify the PostgreSQL runtime database")
+	}
+	return identity, nil
 }
 
 func (p *runtimePools) close() {

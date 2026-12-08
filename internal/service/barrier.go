@@ -34,8 +34,10 @@ type BarrierRepository interface {
 }
 
 type assignmentBarriers struct {
-	repo   BarrierRepository
-	proofs *fenceproof.Verifier
+	repo           BarrierRepository
+	proofs         *fenceproof.Verifier
+	transition     *fenceproof.TransitionVerifier
+	installationID string
 }
 
 func (s *Service) WithAssignmentBarriers(repo BarrierRepository, proofs *fenceproof.Verifier) (*Service, error) {
@@ -44,6 +46,18 @@ func (s *Service) WithAssignmentBarriers(repo BarrierRepository, proofs *fencepr
 	}
 	enabled := *s
 	enabled.barriers = &assignmentBarriers{repo: repo, proofs: proofs}
+	return &enabled, nil
+}
+
+// WithTrustedBuildTransitionProofs installs the separate keys for physical policy fences.
+func (s *Service) WithTrustedBuildTransitionProofs(installationID string, verifier *fenceproof.TransitionVerifier) (*Service, error) {
+	if s.barriers == nil || installationID == "" || verifier == nil {
+		return nil, errors.New("trusted-build transition proofs require installed assignment barriers and scoped keys")
+	}
+	enabled := *s
+	barriers := *s.barriers
+	barriers.installationID, barriers.transition = installationID, verifier
+	enabled.barriers = &barriers
 	return &enabled, nil
 }
 
@@ -212,6 +226,12 @@ func (s *Service) prepareBarrier(ctx context.Context, state store.AssignmentStat
 	if record.Generation == request.Generation {
 		expected.RequestedAt = record.RequestedBoundary
 	}
+	if s.barriers.transition != nil && state.TrustedBuild.TransitionOpen && mode == "pending_barrier" {
+		if err := s.prepareTrustedBuildBarrier(state, record, request, proofs, expected, at); err != nil {
+			return err
+		}
+		return s.requireCurrentBarrierPlan(ctx, state)
+	}
 	request.Evidence = make([]store.BarrierEvidence, 0, len(proofs))
 	submitted := make([]store.FenceTarget, 0, len(proofs))
 	for _, item := range proofs {
@@ -233,6 +253,10 @@ func (s *Service) prepareBarrier(ctx context.Context, state store.AssignmentStat
 		record.TargetsDigest != request.TargetsDigest || !slices.Equal(record.Targets, submitted) {
 		return barrierError(store.ErrBarrierMismatch)
 	}
+	return s.requireCurrentBarrierPlan(ctx, state)
+}
+
+func (s *Service) requireCurrentBarrierPlan(ctx context.Context, state store.AssignmentState) error {
 	planState, err := s.assignmentPlanState(ctx, state)
 	if err != nil {
 		return err

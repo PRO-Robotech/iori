@@ -58,7 +58,12 @@ func assembleService(repo *store.Store, public *access.Kaname, cfg Config, owner
 			return s.WithAssignments(repo, owners.Assignments, cfg.Cursors)
 		}},
 		{"assignment barriers", func(s *service.Service) (*service.Service, error) {
-			return s.WithAssignmentBarriers(repo, cfg.AssignmentProof)
+			service, err := s.WithAssignmentBarriers(repo, cfg.AssignmentProof)
+			if err != nil || cfg.TrustedBuildTransition == nil {
+				return service, err
+			}
+			transition := cfg.TrustedBuildTransition
+			return service.WithTrustedBuildTransitionProofs(transition.InstallationID, transition.Proofs)
 		}},
 		{"status reports", func(s *service.Service) (*service.Service, error) {
 			return s.WithStatusReports(repo, owners.StatusEvidence)

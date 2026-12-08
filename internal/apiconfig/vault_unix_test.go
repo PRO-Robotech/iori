@@ -231,6 +231,16 @@ func TestVaultRuntimeRejectsReusedProofSigningKeys(t *testing.T) {
 		{"assignment role reuse", func(c *Config) {
 			c.Runtime.AssignmentProof.Keys = []ProofKey[FenceScope]{{PublicKey: rolePub}}
 		}},
+		{"transition metadata reuse", func(c *Config) {
+			c.Runtime.TrustedBuildTransition = &TrustedBuildTransition{Proofs: AssignmentProof{
+				Keys: []ProofKey[FenceScope]{{PublicKey: metadataPub}},
+			}}
+		}},
+		{"transition role reuse", func(c *Config) {
+			c.Runtime.TrustedBuildTransition = &TrustedBuildTransition{Proofs: AssignmentProof{
+				Keys: []ProofKey[FenceScope]{{PublicKey: rolePub}},
+			}}
+		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			bad := config

@@ -18,13 +18,14 @@ import (
 )
 
 type RuntimeConfig struct {
-	ControllerProfilesFile string             `json:"controllerProfilesFile"`
-	KanameIssuer           string             `json:"kanameIssuer"`
-	PublicKaname           KanameAdmission    `json:"publicKaname"`
-	PrivateKaname          KanameAdmission    `json:"privateKaname"`
-	KanameAuthorities      *KanameAuthorities `json:"kanameAuthorities,omitempty"`
-	Registration           RegistrationConfig `json:"registration"`
-	AssignmentProof        AssignmentProof    `json:"assignmentProof"`
+	ControllerProfilesFile string                  `json:"controllerProfilesFile"`
+	KanameIssuer           string                  `json:"kanameIssuer"`
+	PublicKaname           KanameAdmission         `json:"publicKaname"`
+	PrivateKaname          KanameAdmission         `json:"privateKaname"`
+	KanameAuthorities      *KanameAuthorities      `json:"kanameAuthorities,omitempty"`
+	Registration           RegistrationConfig      `json:"registration"`
+	AssignmentProof        AssignmentProof         `json:"assignmentProof"`
+	TrustedBuildTransition *TrustedBuildTransition `json:"trustedBuildTransition,omitempty"`
 }
 
 type KanameAdmission struct {
@@ -89,6 +90,11 @@ type RegistrationConfig struct {
 type AssignmentProof struct {
 	Audience string                 `json:"audience"`
 	Keys     []ProofKey[FenceScope] `json:"keys"`
+}
+
+type TrustedBuildTransition struct {
+	Proofs         AssignmentProof `json:"proofs"`
+	ReportDatabase Database        `json:"reportDatabase"`
 }
 
 type ProofKey[Scope any] struct {
@@ -157,6 +163,12 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 	if result.AssignmentProof, err = runtime.AssignmentProof.load(); err != nil {
 		return apiruntime.Config{}, fmt.Errorf("configure assignment proofs: %w", err)
 	}
+	if transition := runtime.TrustedBuildTransition; transition != nil {
+		result.TrustedBuildTransition, err = transition.load(c.InstallationID)
+		if err != nil {
+			return apiruntime.Config{}, fmt.Errorf("configure trusted-build transition proofs: %w", err)
+		}
+	}
 	if result.Preconditions, err = loadRing(c.PreconditionKeys, service.NewPreconditionKeys); err != nil {
 		return apiruntime.Config{}, fmt.Errorf("configure preconditionKeys: %w", err)
 	}
@@ -175,9 +187,23 @@ func (c RuntimeConfig) checkProofKeySeparation() error {
 	for _, key := range c.Registration.Keys {
 		registrationKeys[key.PublicKey] = struct{}{}
 	}
+	assignmentKeys := make(map[string]struct{}, len(c.AssignmentProof.Keys))
 	for _, key := range c.AssignmentProof.Keys {
 		if _, reused := registrationKeys[key.PublicKey]; reused {
 			return errors.New("registration and assignment proofs require separate Ed25519 keys")
+		}
+		assignmentKeys[key.PublicKey] = struct{}{}
+	}
+	if transition := c.TrustedBuildTransition; transition != nil {
+		if transition.Proofs.Audience != c.AssignmentProof.Audience {
+			return errors.New("trusted-build transition and assignment proofs require the same barrier audience")
+		}
+		for _, key := range transition.Proofs.Keys {
+			_, registration := registrationKeys[key.PublicKey]
+			_, assignment := assignmentKeys[key.PublicKey]
+			if registration || assignment {
+				return errors.New("trusted-build transition proofs require separate Ed25519 keys")
+			}
 		}
 	}
 	return nil
@@ -225,6 +251,30 @@ func (c RegistrationConfig) load() (apiruntime.RegistrationPolicy, error) {
 }
 
 func (c AssignmentProof) load() (*fenceproof.Verifier, error) {
+	keys, err := c.loadKeys()
+	if err != nil {
+		return nil, err
+	}
+	return fenceproof.NewVerifier(c.Audience, keys)
+}
+
+func (c TrustedBuildTransition) load(installationID string) (*apiruntime.TrustedBuildTransitionConfig, error) {
+	database, err := c.ReportDatabase.Load()
+	if err != nil {
+		return nil, fmt.Errorf("load verifier report database: %w", err)
+	}
+	keys, err := c.Proofs.loadKeys()
+	if err != nil {
+		return nil, err
+	}
+	proofs, err := fenceproof.NewTransitionVerifier(installationID, c.Proofs.Audience, keys)
+	if err != nil {
+		return nil, err
+	}
+	return &apiruntime.TrustedBuildTransitionConfig{InstallationID: installationID, ReportDatabase: database, Proofs: proofs}, nil
+}
+
+func (c AssignmentProof) loadKeys() ([]fenceproof.TrustedKey, error) {
 	keys := make([]fenceproof.TrustedKey, 0, len(c.Keys))
 	for _, key := range c.Keys {
 		public, err := decodeProofKey(key.PublicKey)
@@ -237,7 +287,7 @@ func (c AssignmentProof) load() (*fenceproof.Verifier, error) {
 		}
 		keys = append(keys, fenceproof.TrustedKey{Issuer: key.Issuer, KeyID: key.KeyID, PublicKey: public, Scopes: scopes})
 	}
-	return fenceproof.NewVerifier(c.Audience, keys)
+	return keys, nil
 }
 
 func decodeProofKey(encoded string) (ed25519.PublicKey, error) {

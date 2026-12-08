@@ -134,7 +134,7 @@ func (c Config) LoadVaultRuntime() (apiruntime.VaultConfig, error) {
 	metadataPublicKey := base64.RawURLEncoding.EncodeToString(metadataKey.Public().(ed25519.PublicKey))
 	if c.Runtime.vaultProofKeyReuse(metadataPublicKey, v.RoleKey.PublicKey) {
 		clear(metadataKey)
-		return apiruntime.VaultConfig{}, errors.New("Vault metadata, role, registration and assignment proofs require separate Ed25519 keys")
+		return apiruntime.VaultConfig{}, errors.New("Vault, registration, assignment and trusted-build proofs require separate Ed25519 keys")
 	}
 
 	loaded.Transport.Timeout = timeout
@@ -186,6 +186,13 @@ func (c RuntimeConfig) vaultProofKeyReuse(metadata, role string) bool {
 	for _, key := range c.AssignmentProof.Keys {
 		if key.PublicKey == metadata || key.PublicKey == role {
 			return true
+		}
+	}
+	if transition := c.TrustedBuildTransition; transition != nil {
+		for _, key := range transition.Proofs.Keys {
+			if key.PublicKey == metadata || key.PublicKey == role {
+				return true
+			}
 		}
 	}
 	return false
