@@ -159,7 +159,8 @@ GRANT SELECT, INSERT ON iori_job_ledger.outcomes TO iori_job_ledger_runtime;
 -- NULL is retained for historical gates and runs. An explicit base admission
 -- needs only the policy generation. Its scope and pair are the row's own.
 ALTER TABLE iori_job_ledger.gates ADD COLUMN IF NOT EXISTS base_policy_generation bigint
-    CHECK (base_policy_generation >= 0 AND is_open);
+    CONSTRAINT gates_base_policy_admission_shape
+    CHECK (base_policy_generation IS NULL OR (base_policy_generation >= 0 AND is_open));
 ALTER TABLE iori_job_ledger.runs ADD COLUMN IF NOT EXISTS base_policy_generation bigint
     CHECK (base_policy_generation >= 0);
 

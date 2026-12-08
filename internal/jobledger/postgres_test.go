@@ -474,19 +474,22 @@ func TestPostgresJobLedger(t *testing.T) {
 		if _, allowed, err := second.Reserve(ctx, otherTicket, BaseAdmission{Gate: otherTicket.openGate()}); err != nil || !allowed {
 			t.Fatalf("deadline revoked an accepted epoch: allowed=%t %v", allowed, err)
 		}
-		const readEvidence = `SELECT fence_ready_at, barrier_expires_at, barrier_digest FROM iori_job_ledger.gates WHERE ` + gateKeyPredicate
+		const readEvidence = `SELECT fence_ready_at, barrier_expires_at, barrier_digest, base_policy_generation
+			FROM iori_job_ledger.gates WHERE ` + gateKeyPredicate
 		var checkpoint, expiresAt *time.Time
 		var digest *string
-		if err := admin.QueryRow(ctx, readEvidence, postgresGateKeyArgs(otherGate.Scope)...).Scan(&checkpoint, &expiresAt, &digest); err != nil ||
-			checkpoint == nil || expiresAt == nil || !expiresAt.Equal(otherPermit.ExpiresAt) || digest == nil || *digest != otherPermit.BarrierDigest {
-			t.Fatalf("stored evidence differs from the accepted permit: %v %v %v %v", checkpoint, expiresAt, digest, err)
+		var policyGeneration *int64
+		if err := admin.QueryRow(ctx, readEvidence, postgresGateKeyArgs(otherGate.Scope)...).Scan(&checkpoint, &expiresAt, &digest, &policyGeneration); err != nil ||
+			checkpoint == nil || expiresAt == nil || !expiresAt.Equal(otherPermit.ExpiresAt) || digest == nil || *digest != otherPermit.BarrierDigest ||
+			policyGeneration == nil || *policyGeneration != otherPermit.Admission.PolicyGeneration {
+			t.Fatalf("stored evidence differs from the accepted permit: %v %v %v %v %v", checkpoint, expiresAt, digest, policyGeneration, err)
 		}
 		if _, err := second.Close(ctx, nextPostgresJobGate(otherGate)); err != nil {
 			t.Fatal(err)
 		}
-		if err := admin.QueryRow(ctx, readEvidence, postgresGateKeyArgs(otherGate.Scope)...).Scan(&checkpoint, &expiresAt, &digest); err != nil ||
-			checkpoint != nil || expiresAt != nil || digest != nil {
-			t.Fatalf("advancing close retained previous evidence: %v %v %v %v", checkpoint, expiresAt, digest, err)
+		if err := admin.QueryRow(ctx, readEvidence, postgresGateKeyArgs(otherGate.Scope)...).Scan(&checkpoint, &expiresAt, &digest, &policyGeneration); err != nil ||
+			checkpoint != nil || expiresAt != nil || digest != nil || policyGeneration != nil {
+			t.Fatalf("advancing close retained previous evidence: %v %v %v %v %v", checkpoint, expiresAt, digest, policyGeneration, err)
 		}
 	})
 
