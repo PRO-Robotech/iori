@@ -96,21 +96,24 @@ func TrustedBuildPolicyDigest(id TrustedBuildPolicy, policy AttestationPolicy) (
 }
 
 func (v *AttestationVerifier) policyDigest(id TrustedBuildPolicy, usableFor time.Duration, requirePlatforms bool) (string, error) {
+	// The verifier compares canonical encoding/json bytes, including the
+	// exact spelling of numbers. JCS must not re-encode those numbers.
+	parameters := sha256.Sum256(v.externalParameters)
 	document, err := json.Marshal(struct {
-		Version                     int             `json:"version"`
-		PolicyID                    string          `json:"policyId"`
-		PolicyRevision              string          `json:"policyRevision"`
-		SourceURI                   string          `json:"sourceUri"`
-		BuilderID                   string          `json:"builderId"`
-		BuildType                   string          `json:"buildType"`
-		KeyID                       string          `json:"keyId"`
-		ED25519PublicKey            []byte          `json:"ed25519PublicKey"`
-		ExternalParameters          json.RawMessage `json:"externalParameters"`
-		UsableFor                   string          `json:"usableFor"`
-		RequirePlatformAttestations bool            `json:"requirePlatformAttestations"`
+		Version                     int    `json:"version"`
+		PolicyID                    string `json:"policyId"`
+		PolicyRevision              string `json:"policyRevision"`
+		SourceURI                   string `json:"sourceUri"`
+		BuilderID                   string `json:"builderId"`
+		BuildType                   string `json:"buildType"`
+		KeyID                       string `json:"keyId"`
+		ED25519PublicKey            []byte `json:"ed25519PublicKey"`
+		ExternalParametersSHA256    string `json:"externalParametersSha256"`
+		UsableFor                   string `json:"usableFor"`
+		RequirePlatformAttestations bool   `json:"requirePlatformAttestations"`
 	}{
 		Version: 1, PolicyID: id.ID, PolicyRevision: id.Revision, SourceURI: v.sourceURI, BuilderID: v.builderID,
-		BuildType: v.buildType, KeyID: v.keyID, ED25519PublicKey: v.key, ExternalParameters: v.externalParameters,
+		BuildType: v.buildType, KeyID: v.keyID, ED25519PublicKey: v.key, ExternalParametersSHA256: hex.EncodeToString(parameters[:]),
 		UsableFor: usableFor.String(), RequirePlatformAttestations: requirePlatforms,
 	})
 	if err != nil {

@@ -186,6 +186,13 @@ func TestManifestOwnerVerifiesTrustedIndexAndPlatform(t *testing.T) {
 			if w.Code != scenario.wantHTTP || !slices.Equal(reads, scenario.wantProofReads) {
 				t.Fatalf("got HTTP %d and %d evidence reads, want HTTP %d and %d", w.Code, len(reads), scenario.wantHTTP, len(scenario.wantProofReads))
 			}
+			if scenario.wrongDigest {
+				sent.TrustedBuildDigest = ""
+				unpinned := serveManifestOwner(t, handler, ownerRequestJSON(t, sent), ownerVerifiedTLS(t, ownerCaller))
+				if unpinned.Code != http.StatusServiceUnavailable || len(reads) != 0 {
+					t.Fatal("pinned profile accepted a request without the fingerprint")
+				}
+			}
 			if scenario.newRevision || scenario.wrongDigest {
 				fixture.checkPaths(t)
 			}

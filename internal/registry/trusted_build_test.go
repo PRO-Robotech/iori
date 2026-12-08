@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -25,6 +26,33 @@ const (
 	buildType    = "https://builder.example.test/buildTypes/oci/v1"
 	testDSSEType = "application/vnd.in-toto+json"
 )
+
+func TestTrustedBuildPolicyDigestBindsExactParameters(t *testing.T) {
+	policy, _ := testAttestationPolicy()
+	policy.UsableFor = 5 * time.Second
+	id := TrustedBuildPolicy{ID: "trusted", Revision: "p1"}
+	fingerprint := func(raw string) string {
+		t.Helper()
+		policy.ExternalParameters = json.RawMessage(raw)
+		digest, err := TrustedBuildPolicyDigest(id, policy)
+		if err != nil || !digestPattern.MatchString(digest) {
+			t.Fatalf("invalid policy fingerprint for %s: %q, %v", raw, digest, err)
+		}
+		return digest
+	}
+	original := fingerprint(`{"large":9007199254740992,"small":1}`)
+	if got := fingerprint(`{ "small":1, "large":9007199254740992 }`); got != original {
+		t.Fatal("policy fingerprint changed for identical parameters")
+	}
+	for _, different := range []string{
+		`{"large":9007199254740993,"small":1}`,
+		`{"large":9007199254740992,"small":1.0}`,
+	} {
+		if got := fingerprint(different); got == original {
+			t.Fatalf("policy fingerprint aliases a different parameter rule: %s", different)
+		}
+	}
+}
 
 func TestAttestationVerifierVerifiesDetachedDSSE(t *testing.T) {
 	policy, private := testAttestationPolicy()

@@ -400,7 +400,7 @@ func scanOwnerRequestJSON(decoder *json.Decoder, depth int) bool {
 func recognizedOwnerRequestKey(key string) bool {
 	switch key {
 	case "version", "requestId", "installationId", "address", "registryId", "platformProfileId", "items",
-		"trustedBuild", "policyId", "policyRevision",
+		"trustedBuild", "trustedBuildDigest", "policyId", "policyRevision",
 		"accountId", "projectId", "applicationId", "environmentId", "itemId", "componentId", "repository",
 		"digest", "command", "args", "values":
 		return true
