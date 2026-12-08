@@ -121,11 +121,22 @@ func TestVaultWorkloadRoutePinsListenerAndProofTrust(t *testing.T) {
 	if err != nil || observation != endpoint {
 		t.Fatalf("default observation did not match the guard: %+v, %v", observation, err)
 	}
-	cfg.Vault.OpenBao = &vaultpath.OpenBaoInline{AuthMount: "jwt-iori", Role: "iori-workload"}
+	login := vaultpath.OpenBaoInline{AuthMount: "jwt-iori", Role: "iori-workload"}
+	cfg.Vault.OpenBao = &vaultRouteOpenBao{
+		AuthMount: login.AuthMount, Role: login.Role,
+		RevisionDigest: "sha256:" + strings.Repeat("b", 64),
+	}
+	cfg.Vault.ProfileDigest = vaultkv.OpenBaoProfileDigest(endpoint, cfg.Vault.OpenBao.AuthMount,
+		cfg.Vault.OpenBao.Role, cfg.Vault.OpenBao.RevisionDigest)
 	route, verifier, err = cfg.proofTrust()
-	if err != nil || route.OpenBao == nil || *route.OpenBao != *cfg.Vault.OpenBao || verifier.Endpoint() != endpoint {
+	if err != nil || route.OpenBao == nil || *route.OpenBao != login || verifier.Endpoint() != endpoint {
 		t.Fatalf("OpenBao did not retain the guarded workload endpoint and fixed login: %v", err)
 	}
+	cfg.Vault.OpenBao.AuthMount = "other-mount"
+	if _, _, err := cfg.proofTrust(); err == nil {
+		t.Fatal("Vault workload route accepted a different OpenBao mount under the same profile digest")
+	}
+	cfg.Vault.OpenBao.AuthMount = "jwt-iori"
 	cfg.ObservationKVMount = "kv-primary"
 	want := endpoint
 	want.KVMount = cfg.ObservationKVMount

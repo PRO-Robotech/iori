@@ -28,6 +28,7 @@ type OpenBaoJWTProfile struct {
 	Issuer              string   `json:"issuer"`
 	JWKSURL             string   `json:"jwksUrl"`
 	JWKSCAPEM           string   `json:"jwksCaPem"`
+	RevisionDigest      string   `json:"revisionDigest"`
 	Audiences           []string `json:"audiences"`
 	SupportedAlgorithms []string `json:"supportedAlgorithms"`
 	TokenTTLSeconds     int      `json:"tokenTtlSeconds"`

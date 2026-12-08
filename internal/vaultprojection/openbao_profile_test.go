@@ -127,6 +127,10 @@ func TestOpenBaoRequiresAnExplicitProfile(t *testing.T) {
 		{"ambiguous backend", func(cfg *VaultMetadataConfig) { cfg.Profile.Name = "oauth" }},
 		{"unsafe mount path", func(cfg *VaultMetadataConfig) { cfg.OpenBao.AuthMount = "nested/iori-jwt" }},
 		{"unsafe role path", func(cfg *VaultMetadataConfig) { cfg.OpenBao.Role = "../unscoped" }},
+		{"changed mount under same digest", func(cfg *VaultMetadataConfig) { cfg.OpenBao.AuthMount = "other-jwt" }},
+		{"changed role under same digest", func(cfg *VaultMetadataConfig) { cfg.OpenBao.Role = "other-inline" }},
+		{"changed revision under same digest", func(cfg *VaultMetadataConfig) { cfg.OpenBao.RevisionDigest = "sha256:" + strings.Repeat("b", 64) }},
+		{"missing revision digest", func(cfg *VaultMetadataConfig) { cfg.OpenBao.RevisionDigest = "" }},
 		{"missing JWKS roots", func(cfg *VaultMetadataConfig) { cfg.OpenBao.JWKSCAPEM = "" }},
 		{"duplicate audiences", func(cfg *VaultMetadataConfig) { cfg.OpenBao.Audiences = []string{"urn:vault:x", "urn:vault:x"} }},
 		{"duplicate algorithms", func(cfg *VaultMetadataConfig) { cfg.OpenBao.SupportedAlgorithms = []string{"RS256", "RS256"} }},
@@ -149,7 +153,6 @@ func openBaoMetadataFixture(t *testing.T, namespace, subject string, change func
 	const metadataToken, profileToken = "hvs.openbao-metadata", "hvs.openbao-profile"
 	key := metadataFixtureKey()
 	key.SubjectID = subject
-	policy := PolicyName(key)
 	var replies map[string]map[string]any
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		wantToken := metadataToken
@@ -181,9 +184,16 @@ func openBaoMetadataFixture(t *testing.T, namespace, subject string, change func
 	profile := &OpenBaoJWTProfile{
 		AuthMount: "iori-jwt", MountAccessor: "auth_jwt_f3ff9221", NamespaceID: namespaceID, Role: "iori-inline",
 		Issuer: "https://iam.example", JWKSURL: "https://iam.example/jwks",
-		JWKSCAPEM: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})),
-		Audiences: []string{"urn:vault:workload", "urn:vault:human"}, SupportedAlgorithms: []string{"RS256", "EdDSA"}, TokenTTLSeconds: 5,
+		JWKSCAPEM:      string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})),
+		RevisionDigest: "sha256:" + strings.Repeat("a", 64),
+		Audiences:      []string{"urn:vault:workload", "urn:vault:human"}, SupportedAlgorithms: []string{"RS256", "EdDSA"}, TokenTTLSeconds: 5,
 	}
+	endpoint := vaultkv.Endpoint{Origin: server.URL, Namespace: namespace, KVMount: "vault-kv", AuthMode: vaultkv.AuthProtectedOAuth}
+	key.ProfileDigest = vaultkv.OpenBaoProfileDigest(endpoint, profile.AuthMount, profile.Role, profile.RevisionDigest)
+	if !key.Valid() {
+		t.Fatal("invalid fixture profile identity")
+	}
+	policy := PolicyName(key)
 	replies = metadataFixtureReplies(policy)
 	delete(replies, metadataFixtureProfile)
 	delete(replies, metadataFixtureAgent)
@@ -219,7 +229,7 @@ func openBaoMetadataFixture(t *testing.T, namespace, subject string, change func
 		change(replies)
 	}
 	return VaultMetadataConfig{
-		Endpoint: vaultkv.Endpoint{Origin: server.URL, Namespace: namespace, KVMount: "vault-kv", AuthMode: vaultkv.AuthProtectedOAuth},
+		Endpoint: endpoint,
 		RootCAs:  roots, Token: metadataToken, ProfileReadToken: profileToken, Timeout: 3 * time.Second,
 		InstallationID: key.InstallationID, ProfileDigest: key.ProfileDigest,
 		SubjectEntityIDs: map[string]string{key.SubjectID: metadataFixtureEntityID}, OpenBao: profile,

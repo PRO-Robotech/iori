@@ -81,11 +81,22 @@ func TestVaultRouteStartupPinsTransportAndProofTrust(t *testing.T) {
 		projection.Issuer != cfg.Projection.Key.Issuer {
 		t.Fatalf("Vault route proof trust did not preserve the exact approved endpoint: %v", err)
 	}
-	cfg.Vault.OpenBao = &vaultpath.OpenBaoInline{AuthMount: "jwt-iori", Role: "iori-readwrite"}
+	login := vaultpath.OpenBaoInline{AuthMount: "jwt-iori", Role: "iori-readwrite"}
+	cfg.Vault.OpenBao = &vaultRouteOpenBao{
+		AuthMount: login.AuthMount, Role: login.Role,
+		RevisionDigest: "sha256:" + strings.Repeat("b", 64),
+	}
+	cfg.Vault.ProfileDigest = vaultkv.OpenBaoProfileDigest(expect, cfg.Vault.OpenBao.AuthMount,
+		cfg.Vault.OpenBao.Role, cfg.Vault.OpenBao.RevisionDigest)
 	route, verifier, _, err = cfg.proofTrust()
-	if err != nil || route.OpenBao == nil || *route.OpenBao != *cfg.Vault.OpenBao || verifier.Endpoint() != expect {
+	if err != nil || route.OpenBao == nil || *route.OpenBao != login || verifier.Endpoint() != expect {
 		t.Fatalf("OpenBao did not retain the protected route and fixed login: %v", err)
 	}
+	cfg.Vault.OpenBao.Role = "other-role"
+	if _, _, _, err := cfg.proofTrust(); err == nil {
+		t.Fatal("Vault route accepted a different OpenBao role under the same profile digest")
+	}
+	cfg.Vault.OpenBao.Role = "iori-readwrite"
 	cfg.Projection.Key.PublicKey = proofKey
 	if _, _, _, err := cfg.proofTrust(); err == nil {
 		t.Fatal("Vault route accepted a shared key for operation and projection evidence")

@@ -59,7 +59,7 @@ func loadVaultWorkloadRouteConfiguration(path string) (vaultWorkloadRouteConfigu
 		budget <= 0 || budget > vaultkv.MaxOperationTime {
 		return vaultWorkloadRouteConfiguration{}, errors.New("Vault workload route requires version 1, an installation, a caller URI and a timeout up to 3s")
 	}
-	if cfg.Vault.OpenBao != nil && !cfg.Vault.OpenBao.Valid() {
+	if cfg.Vault.OpenBao != nil && !cfg.Vault.OpenBao.valid() {
 		return vaultWorkloadRouteConfiguration{}, errors.New("Vault workload route OpenBao login requires a literal JWT mount and role")
 	}
 	if !jwsv1.ValidID(cfg.Observation.ClientID) || !jwsv1.ValidID(cfg.Observation.ServiceAccountID) ||
@@ -192,6 +192,10 @@ func (cfg vaultWorkloadRouteConfiguration) proofTrust() (vaultpath.Config, *work
 	}
 	endpoint := vaultkv.Endpoint{Origin: cfg.Vault.Origin, Namespace: cfg.Vault.Namespace, KVMount: cfg.Vault.KVMount,
 		AuthMode: vaultkv.AuthProtectedOAuth}
+	login, err := cfg.Vault.openBaoLogin(endpoint)
+	if err != nil {
+		return vaultpath.Config{}, nil, err
+	}
 	verifier, err := workloadgrant.NewVerifier(workloadgrant.Config{
 		InstallationID: cfg.InstallationID, ClusterID: cfg.Observation.Slot.ClusterID, ProfileID: cfg.Proof.ProfileID,
 		ProfileDigest: cfg.Vault.ProfileDigest, Audience: cfg.Proof.Audience, OAuthIssuer: cfg.KanameIssuer,
@@ -200,5 +204,5 @@ func (cfg vaultWorkloadRouteConfiguration) proofTrust() (vaultpath.Config, *work
 	if err != nil {
 		return vaultpath.Config{}, nil, err
 	}
-	return vaultpath.Config{Endpoint: endpoint, CallerURI: cfg.CallerURI, RootCAs: roots, Timeout: cfg.Timeout.Value(), OpenBao: cfg.Vault.OpenBao}, verifier, nil
+	return vaultpath.Config{Endpoint: endpoint, CallerURI: cfg.CallerURI, RootCAs: roots, Timeout: cfg.Timeout.Value(), OpenBao: login}, verifier, nil
 }

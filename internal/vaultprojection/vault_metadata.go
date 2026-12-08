@@ -84,8 +84,10 @@ var _ NativeWriter = (*VaultMetadataClient)(nil)
 func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, error) {
 	key := ProjectionKey{InstallationID: cfg.InstallationID, ProfileDigest: cfg.ProfileDigest, SubjectID: "user:config"}
 	validProfile := cfg.Profile.valid(cfg.Endpoint.Namespace)
-	if cfg.OpenBao != nil {
-		validProfile = reflect.ValueOf(cfg.Profile).IsZero() && cfg.OpenBao.valid(cfg.Endpoint.Namespace)
+	if profile := cfg.OpenBao; profile != nil {
+		digest := vaultkv.OpenBaoProfileDigest(cfg.Endpoint, profile.AuthMount, profile.Role, profile.RevisionDigest)
+		validProfile = reflect.ValueOf(cfg.Profile).IsZero() && profile.valid(cfg.Endpoint.Namespace) &&
+			digest != "" && cfg.ProfileDigest == digest
 	}
 	if !key.Valid() || cfg.Endpoint.AuthMode != vaultkv.AuthProtectedOAuth || cfg.Endpoint.Validate() != nil ||
 		!workloaddelivery.ValidDatabaseMounts(cfg.Endpoint, cfg.DatabaseMounts) ||
