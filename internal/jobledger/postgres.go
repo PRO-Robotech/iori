@@ -54,11 +54,13 @@ const maxPostgresPending = 1024
 
 func (s *Postgres) transaction(ctx context.Context, access pgx.TxAccessMode, apply func(pgx.Tx) error) error {
 	isolation := pgx.ReadCommitted
+	withWAL := store.WithWAL
 	if access == pgx.ReadOnly {
 		isolation = pgx.RepeatableRead
+		withWAL = store.WithWALLocalFlush
 	}
 	var rejected error
-	err := store.WithWAL(ctx, s.pool, s.authority, isolation, access, func(tx pgx.Tx) (bool, error) {
+	err := withWAL(ctx, s.pool, s.authority, isolation, access, func(tx pgx.Tx) (bool, error) {
 		err := apply(tx)
 		// These outcomes depend on committed state too. All rejection paths
 		// precede any mutation, and only a confirmed snapshot may report them.
