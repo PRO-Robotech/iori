@@ -55,6 +55,15 @@ type ManifestEvidence struct {
 	ImageReference string
 	MediaType      string
 	Platforms      []PlatformEvidence
+	TrustedBuild   *TrustedBuildEvidence
+}
+
+// TrustedBuildEvidence describes the verified decision for one exact OCI image.
+type TrustedBuildEvidence struct {
+	Policy            TrustedBuildPolicy
+	SubjectDigest     string
+	AttestationDigest string
+	UsableUntil       time.Time
 }
 
 // PlatformEvidence binds a platform manifest to its OCI config digest.
@@ -67,7 +76,7 @@ type PlatformEvidence struct {
 }
 
 // CheckWithPlatformEvidence returns the CheckWithEvidence decision and expiry
-// plus the verified descriptors. Descriptors are returned only when every
+// with verified descriptors and any required trusted-build decisions. Evidence is returned only when every
 // component and platform was confirmed by its configured owner.
 func (c *Client) CheckWithPlatformEvidence(ctx context.Context, env store.Environment, application *ioriv1.ApplicationSpec) (failedComponent string, usableUntil time.Time, evidence []ManifestEvidence, err error) {
 	return c.check(ctx, env, application, true)
@@ -126,10 +135,10 @@ func (c *Client) check(ctx context.Context, env store.Environment, application *
 		if err != nil {
 			return "", time.Time{}, nil, err
 		}
-		var record func(manifestItem, manifestResult)
+		var record func(manifestItem, manifestResult, time.Time)
 		if includePlatforms {
-			record = func(item manifestItem, result manifestResult) {
-				evidence = append(evidence, projectManifestEvidence(batch.host, item, result))
+			record = func(item manifestItem, result manifestResult, verifiedThrough time.Time) {
+				evidence = append(evidence, projectManifestEvidence(batch.host, item, result, verifiedThrough))
 			}
 		}
 		validThrough, err := validateReply(request, response, profile, missing, measuredFrom, time.Now(), record)
@@ -151,12 +160,20 @@ func (c *Client) check(ctx context.Context, env store.Environment, application *
 	return "", usableUntil, evidence, nil
 }
 
-func projectManifestEvidence(host string, item manifestItem, checked manifestResult) ManifestEvidence {
+func projectManifestEvidence(host string, item manifestItem, checked manifestResult, verifiedThrough time.Time) ManifestEvidence {
 	evidence := ManifestEvidence{
 		ComponentID:    item.ComponentID,
 		ImageReference: host + "/" + item.Repository + "@" + item.Digest,
 		MediaType:      *checked.MediaType,
 		Platforms:      make([]PlatformEvidence, len(checked.Platforms)),
+	}
+	if !verifiedThrough.IsZero() {
+		decision := checked.Provenance
+		evidence.TrustedBuild = &TrustedBuildEvidence{
+			Policy:        TrustedBuildPolicy{ID: decision.PolicyID, Revision: decision.PolicyRevision},
+			SubjectDigest: decision.SubjectDigest, AttestationDigest: decision.AttestationDigest,
+			UsableUntil: verifiedThrough,
+		}
 	}
 	for i, platform := range checked.Platforms {
 		evidence.Platforms[i] = PlatformEvidence{

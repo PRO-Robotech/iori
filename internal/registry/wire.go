@@ -100,7 +100,7 @@ type provenance struct {
 	VerificationRef   *string `json:"verificationRef,omitempty"`
 }
 
-func validateReply(request manifestRequest, response manifestReply, profile PlatformProfile, missing map[string]bool, requested, now time.Time, record func(manifestItem, manifestResult)) (time.Time, error) {
+func validateReply(request manifestRequest, response manifestReply, profile PlatformProfile, missing map[string]bool, requested, now time.Time, record func(manifestItem, manifestResult, time.Time)) (time.Time, error) {
 	if response.Version != request.Version || response.RequestID != request.RequestID ||
 		response.InstallationID != request.InstallationID || response.Address != request.Address ||
 		response.RegistryID != request.RegistryID || response.PlatformProfileID != request.PlatformProfileID ||
@@ -129,7 +129,7 @@ func validateReply(request manifestRequest, response manifestReply, profile Plat
 				usableUntil = validThrough
 			}
 			if record != nil {
-				record(item, result)
+				record(item, result, validThrough)
 			}
 		case "missing_or_mismatch":
 			if result.Digest != nil || result.MediaType != nil || result.MeasuredAt != nil || result.Platforms != nil || result.Provenance != nil {

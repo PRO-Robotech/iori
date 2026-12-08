@@ -140,6 +140,17 @@ func TestCheckWithPlatformEvidenceUsesCurrentTrust(t *testing.T) {
 	if failed != "" || err != nil || len(evidence) != 2 || !until.After(time.Now()) || until.UTC().After(earliest.UTC()) {
 		t.Fatalf("current trust returned %q, %s, %+v, %v", failed, until, evidence, err)
 	}
+	for i, item := range evidence {
+		decision := item.TrustedBuild
+		if decision == nil || decision.Policy != policy || decision.SubjectDigest != requestedDigest ||
+			decision.AttestationDigest != statementDigest || !decision.UsableUntil.After(now) {
+			t.Fatalf("evidence for %q lost the verified decision: %+v", item.ComponentID, decision)
+		}
+		if i == 0 && !decision.UsableUntil.Equal(until) ||
+			i == 1 && (!decision.UsableUntil.After(until) || decision.UsableUntil.After(earliest.Add(time.Minute))) {
+			t.Fatalf("evidence for %q has inconsistent expiry: %s (batch minimum %s)", item.ComponentID, decision.UsableUntil, until)
+		}
+	}
 	secondary.plan.Store(plan(now.Add(-time.Second)))
 	failed, until, evidence, err = client.CheckWithPlatformEvidence(t.Context(), env, application)
 	if failed != "" || !until.IsZero() || evidence != nil || !errors.Is(err, ErrUnavailable) {
