@@ -101,6 +101,7 @@ func TestAuthorityChecksFreshAssignmentAndApprovedRender(t *testing.T) {
 			}
 		})
 	}
+	source.reply = proto.CloneOf(exact)
 	base, err := authority.AuthorizeBaseAdmission(ctx, key, pair, controller)
 	if err != nil || base != (workloadfence.BaseAdmission{Key: key, Pair: pair, ControllerIdentity: controller, PolicyGeneration: 2}) {
 		t.Fatalf("active base admission = %+v, %v", base, err)
