@@ -31,7 +31,7 @@ HTTP-слой Iori валидирует исходную форму до пре�
 
 ## D1–D2. Kaname, доверенный край и регистрация
 
-Пин Kaname и предлагаемая форма авторитетного чтения регистрации, вызывающие идентичности и профиль делегирования разобраны в [контракте адаптера](kaname-adapter.md). Результаты живого допуска закрепляются владельцами установки.
+Контракт Kaname охватывает пин исходников, авторитетное чтение регистрации, вызывающие идентичности, штатную выдачу OAuth и проверки IAM. Результаты живого допуска закрепляются владельцами установки. [Контракт адаптера Kaname](kaname-adapter.md)
 
 На момент закрепления удалённый `main` Kaname совпал с `979a77fc8f713938e019e0b34ee5e5b16e853ab3`. Источники подтверждают first-party OAuth authorization code с PKCE, сервисные аккаунты, `RegisterResource`, внутренний `Check`, `POST /internal/tokens/introspect` для проверяемого токена и отдельную проверку отзыва JTI по `IsRevoked`. Действительная подпись сама по себе недостаточна. Подходящую аудиторию проверяет собственный транспорт Iori. Реальная доступность конкретного внутреннего вызова из доверенного deployment identity и нужных профилей Kaname — часть D1/D2. [OAuth](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/docs/content/api/oauth-ceremony.mdx) · [Интроспекция](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/internal/handler/tokenintrospecthttp/handler.go#L57-L183) · [Отзыв сессий](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/proto/kaname/cloud/iam/v1/session_revocations_service.proto#L88-L109)
 

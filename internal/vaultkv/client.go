@@ -41,7 +41,7 @@ const (
 type AuthMode string
 
 const (
-	// AuthKanameJWT presents the verified Kaname credential directly to Vault KV.
+	// AuthKanameJWT presents a JWT from the experimental issuer directly to Vault KV.
 	AuthKanameJWT AuthMode = "kaname-jwt"
 	// AuthProtectedOAuth executes KV operations through the protected OAuth route.
 	AuthProtectedOAuth AuthMode = "protected-oauth"

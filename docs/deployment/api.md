@@ -39,7 +39,7 @@
 
 Клиент передаёт основной JWT в `Authorization`, а действующий JWT Vault-аудитории в `X-Iori-Vault-Authorization`. Второй заголовок нужен при CRUD-записи Secret и Config, при чтении значений и при проверке KV-ссылок в декларации. Для режима `protected-oauth` настройки `grant`, `exchangeAudience`, `jwtMount`, `caFile` на стороне API и параметры выдачи Vault token опускаются. CA авторитетного Vault хранится у защищённого маршрута. В `runtime.kanameAuthorities` достаточно регистрации с проверенным дескриптором. [CLI и удостоверения](cli.md#профиль-и-вход) · [Конфигурация API](../../internal/apiconfig/vault.go)
 
-В `roleOwner.owner` закрепите `origin`, `peerUri` и `tls` владельца проекции. Iori вызывает `POST /v1/read-back-projection` и проверяет свидетельство. Ревизия и дайджест проекции связываются с отдельным доказательством запроса за пределами Kaname. [Интерфейс владельца проекции](../product/production/kaname-adapter.md#интерфейс-владельца-проекции-vault)
+В `roleOwner.owner` закрепите `origin`, `peerUri` и `tls` владельца проекции. Iori вызывает `POST /v1/read-back-projection` и проверяет свидетельство. Ревизия и дайджест проекции связываются с отдельным доказательством запроса за пределами Kaname. [Интерфейс владельца проекции](../product/production/vault-adapter.md#интерфейс-владельца-проекции-vault)
 
 До открытия production-доступа подтвердите на целевой установке выдачу от Kaname и ответ внешнего владельца проекции, отказ при отзыве и потере свежести на защищённом KV-маршруте, защиту тела записи, CAS и повторного предъявления. Доставку JWT и точной версии значения в Pod квалифицирует D6. [Живая приёмка D1–D6](../product/production/quality.md#живые-условия-d1d6-и-сквозные-прогоны)
 
@@ -47,11 +47,11 @@
 
 Для воспроизведения стендовой проверки настройте `platform.vault.authMode=kaname-jwt`, пустой `jwtMount` и нулевые `tokenTtlSeconds` и `tokenExplicitMaxTtlSeconds`. Укажите точные `origin`, `namespace`, `kvMount`, доверенный `caFile` и утверждённый `profileDigest`. В `grant` закрепите issuer, выделенную аудиторию, `keyId` и RSA public key стендового издателя. `exchangeAudience` задаёт аудиторию JWS для этого адаптера. [Конфигурация экспериментального профиля](../../internal/apiconfig/vault.go)
 
-`runtime.kanameAuthorities.vaultIssuerMethod` фиксирует совместимый стендовый унарный метод. В `vaultExchange` задайте адрес, `peerUri` и отдельное mTLS-удостоверение стендового издателя. URI клиента совпадает с `platform.vault.caller`. Этот издатель подписывает JWT с `authorization_details`, `projection_revision` и `projection_digest`. [Стендовый формат](../product/production/kaname-adapter.md#утверждения-и-версия-формата)
+`runtime.kanameAuthorities.vaultIssuerMethod` фиксирует совместимый стендовый унарный метод. В `vaultExchange` задайте адрес, `peerUri` и отдельное mTLS-удостоверение стендового издателя. URI клиента совпадает с `platform.vault.caller`. Этот издатель подписывает JWT с `authorization_details`, `projection_revision` и `projection_digest`. [Стендовый формат](../product/production/vault-adapter.md#утверждения-и-версия-формата)
 
 ### Лабораторный JWT login
 
-Для стенда с Vault Community оставьте `authMode` пустым, укажите JWT auth mount и допустимые положительные TTL. В `runtime.kanameAuthorities.vaultExchange` закрепите адрес и mTLS-идентичность стендового издателя JWT. При пустом `vaultIssuerMethod` Iori вызывает у этого издателя тестовый метод `ExchangeVaultGrant`. `POST /v1/read-back-role` подтверждает роль, после чего Iori получает `auth.client_token` при входе в Vault. [Лабораторный профиль](../product/production/kaname-adapter.md#лабораторный-jwt-login)
+Для стенда с Vault Community оставьте `authMode` пустым, укажите JWT auth mount и допустимые положительные TTL. В `runtime.kanameAuthorities.vaultExchange` закрепите адрес и mTLS-идентичность стендового издателя JWT. При пустом `vaultIssuerMethod` Iori вызывает у этого издателя тестовый метод `ExchangeVaultGrant`. `POST /v1/read-back-role` подтверждает роль, после чего Iori получает `auth.client_token` при входе в Vault. [Лабораторный профиль](../product/production/vault-adapter.md#лабораторный-jwt-login)
 
 ## Манифест Kubernetes
 
