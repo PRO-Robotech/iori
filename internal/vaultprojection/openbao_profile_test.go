@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	openBaoFixtureMount  = "/v1/sys/auth/iori-jwt"
+	openBaoFixtureMount  = "/v1/sys/mounts/auth/iori-jwt"
 	openBaoFixtureConfig = "/v1/auth/iori-jwt/config"
 	openBaoFixtureRole   = "/v1/auth/iori-jwt/role/iori-inline"
 )

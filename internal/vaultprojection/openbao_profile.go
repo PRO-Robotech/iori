@@ -118,7 +118,7 @@ type openBaoJWTRoleData struct {
 func (c *VaultMetadataClient) verifyOpenBaoProfile(ctx context.Context) error {
 	p := c.openBao
 	var mount openBaoAuthMountData
-	found, err := c.readData(ctx, "/v1/sys/auth/"+p.AuthMount, c.profileReadToken, &mount)
+	found, err := c.readData(ctx, "/v1/sys/mounts/auth/"+p.AuthMount, c.profileReadToken, &mount)
 	if err != nil {
 		return err
 	}
