@@ -71,6 +71,10 @@ type OpeningPermit struct {
 	BarrierDigest string
 }
 
+func (p OpeningPermit) validFor(scope Scope, fence Fence) bool {
+	return p.Scope == scope && p.Fence == fence && p.ExpiresAt.Unix() > 0 && digestPattern.MatchString(p.BarrierDigest)
+}
+
 type FenceState struct {
 	Fence             Fence
 	Open              bool

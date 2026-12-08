@@ -281,7 +281,7 @@ func TestD6RetiredRouteLedgerReportStatus(t *testing.T) {
 	public := serveAssignmentHTTPS(t, svc, auth)
 	private, _ := serveAssignmentControllers(t, svc, auth)
 	controller := ioriv1.NewInternalControllerServiceClient(private)
-	declared, err := controllertarget.NewRouteAuthority(scope, retiredRouteTargetReader{controller})
+	declared, err := controllertarget.NewRouteAuthority(scope, retiredRouteTargetReader{controller}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

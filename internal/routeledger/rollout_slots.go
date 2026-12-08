@@ -86,8 +86,8 @@ type RolloutProgress struct {
 // EnableRolloutSlots opts a virgin route into a fixed two-slot layout. Old
 // publications do not carry trusted slot provenance and cannot be adopted.
 func (o *FenceOwner) EnableRolloutSlots(ctx context.Context, fence Fence) error {
-	_, err := withCurrentFence(ctx, o, fence, false, func(tx pgx.Tx, key routeKey, state routeState, inventory []store.FenceTarget) (struct{}, error) {
-		if !state.Open || !o.hasRolloutInventory(inventory) {
+	_, err := withOpenFence(ctx, o, fence, func(tx pgx.Tx, key routeKey, state routeState, inventory []store.FenceTarget) (struct{}, error) {
+		if !o.hasRolloutInventory(inventory) {
 			return struct{}{}, ErrStale
 		}
 		slots, err := readRolloutSlots(ctx, tx, key)
@@ -152,8 +152,8 @@ func (o *FenceOwner) ReserveSlotEdit(ctx context.Context, fence Fence, change Sl
 	if !change.valid() {
 		return SlotEdit{}, ErrInvalid
 	}
-	return withCurrentFence(ctx, o, fence, false, func(tx pgx.Tx, key routeKey, state routeState, inventory []store.FenceTarget) (SlotEdit, error) {
-		if !state.Open || fence.Revision < 1 || !o.hasRolloutInventory(inventory) {
+	return withOpenFence(ctx, o, fence, func(tx pgx.Tx, key routeKey, state routeState, inventory []store.FenceTarget) (SlotEdit, error) {
+		if fence.Revision < 1 || !o.hasRolloutInventory(inventory) {
 			return SlotEdit{}, ErrStale
 		}
 		slot, err := o.currentRolloutSlot(ctx, tx, key, change.TargetID)
@@ -320,8 +320,8 @@ func (o *FenceOwner) ReadReservedSlotEdit(ctx context.Context, scope Scope, fenc
 		!digestPattern.MatchString(changeDigest) {
 		return SlotEdit{}, ErrInvalid
 	}
-	return withCurrentFence(ctx, o, fence, false, func(tx pgx.Tx, key routeKey, state routeState, inventory []store.FenceTarget) (SlotEdit, error) {
-		if !state.Open || !o.hasRolloutInventory(inventory) {
+	return withOpenFence(ctx, o, fence, func(tx pgx.Tx, key routeKey, _ routeState, inventory []store.FenceTarget) (SlotEdit, error) {
+		if !o.hasRolloutInventory(inventory) {
 			return SlotEdit{}, ErrStale
 		}
 		slot, err := o.currentRolloutSlot(ctx, tx, key, targetID)
@@ -343,8 +343,8 @@ func (o *FenceOwner) ReadAppliedSlot(ctx context.Context, fence Fence, targetID 
 	if !idPattern.MatchString(targetID) {
 		return SlotEdit{}, ErrInvalid
 	}
-	return withCurrentFence(ctx, o, fence, false, func(tx pgx.Tx, key routeKey, state routeState, inventory []store.FenceTarget) (SlotEdit, error) {
-		if !state.Open || !o.hasRolloutInventory(inventory) {
+	return withOpenFence(ctx, o, fence, func(tx pgx.Tx, key routeKey, state routeState, inventory []store.FenceTarget) (SlotEdit, error) {
+		if !o.hasRolloutInventory(inventory) {
 			return SlotEdit{}, ErrStale
 		}
 		slot, err := o.currentRolloutSlot(ctx, tx, key, targetID)

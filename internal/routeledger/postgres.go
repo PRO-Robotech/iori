@@ -435,8 +435,7 @@ func (s *Store) closeFence(ctx context.Context, scope Scope, fence Fence, author
 }
 
 func (s *Store) OpenFence(ctx context.Context, scope Scope, fence Fence, permit OpeningPermit) (FenceState, error) {
-	if !fence.valid() || permit.Scope != scope || permit.Fence != fence ||
-		permit.ExpiresAt.Unix() <= 0 || !digestPattern.MatchString(permit.BarrierDigest) {
+	if !fence.valid() || !permit.validFor(scope, fence) {
 		return FenceState{}, ErrInvalid
 	}
 	return transact(ctx, s, scope, func(tx pgx.Tx, key routeKey) (FenceState, error) {

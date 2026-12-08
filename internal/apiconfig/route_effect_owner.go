@@ -13,6 +13,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/controllertarget"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/routeeffectapi"
@@ -22,19 +23,20 @@ import (
 )
 
 type routeEffectConfiguration struct {
-	Version        int                  `json:"version"`
-	InstallationID string               `json:"installationId"`
-	TargetID       string               `json:"targetId"`
-	Timeout        Duration             `json:"timeout"`
-	Control        ControllerListener   `json:"control"`
-	Controller     effectController     `json:"controller"`
-	Slot           retiredRouteSlot     `json:"slot"`
-	Proofs         AssignmentProof      `json:"proofs"`
-	Signer         effectSigner         `json:"signer"`
-	Database       Database             `json:"database"`
-	WAL            WALConfig            `json:"wal"`
-	Pool           *routePoolProfile    `json:"pool,omitempty"`
-	Rollout        *routeRolloutProfile `json:"rollout,omitempty"`
+	Version          int                  `json:"version"`
+	InstallationID   string               `json:"installationId"`
+	TargetID         string               `json:"targetId"`
+	Timeout          Duration             `json:"timeout"`
+	Control          ControllerListener   `json:"control"`
+	Controller       effectController     `json:"controller"`
+	Slot             retiredRouteSlot     `json:"slot"`
+	Proofs           AssignmentProof      `json:"proofs"`
+	TransitionProofs *AssignmentProof     `json:"transitionProofs,omitempty"`
+	Signer           effectSigner         `json:"signer"`
+	Database         Database             `json:"database"`
+	WAL              WALConfig            `json:"wal"`
+	Pool             *routePoolProfile    `json:"pool,omitempty"`
+	Rollout          *routeRolloutProfile `json:"rollout,omitempty"`
 }
 
 type routePoolProfile struct {
@@ -119,6 +121,10 @@ func (cfg routeEffectConfiguration) install(ctx context.Context, server *http.Se
 	if err != nil {
 		return nil, err
 	}
+	transition, err := cfg.transitionVerifier()
+	if err != nil {
+		return nil, err
+	}
 	controller, err := loadWorkloadOwnerTransport(cfg.Controller.Connection, timeout, peers...)
 	if err != nil {
 		return nil, fmt.Errorf("route target client: %w", err)
@@ -153,7 +159,7 @@ func (cfg routeEffectConfiguration) install(ctx context.Context, server *http.Se
 			release()
 		}
 	}()
-	authority, err := controllertarget.NewRouteAuthority(scope, targets)
+	authority, err := controllertarget.NewRouteAuthority(scope, targets, transition)
 	if err != nil {
 		return nil, err
 	}
@@ -197,6 +203,28 @@ func (cfg routeEffectConfiguration) install(ctx context.Context, server *http.Se
 		}
 	}
 	return release, nil
+}
+
+func (cfg routeEffectConfiguration) transitionVerifier() (*fenceproof.TransitionVerifier, error) {
+	proofs := cfg.TransitionProofs
+	if proofs == nil {
+		return nil, nil
+	}
+	if proofs.Audience != cfg.Proofs.Audience {
+		return nil, errors.New("route transition proofs require the same audience as ordinary fence proofs")
+	}
+	for _, key := range proofs.Keys {
+		if slices.ContainsFunc(cfg.Proofs.Keys, func(ordinary ProofKey[FenceScope]) bool {
+			return ordinary.PublicKey == key.PublicKey || ordinary.Issuer == key.Issuer && ordinary.KeyID == key.KeyID
+		}) {
+			return nil, errors.New("route transition proofs require keys distinct from ordinary fence proofs")
+		}
+	}
+	keys, err := proofs.loadKeys()
+	if err != nil {
+		return nil, err
+	}
+	return fenceproof.NewTransitionVerifier(cfg.InstallationID, proofs.Audience, keys)
 }
 
 func (p routePoolProfile) open(installation string, authority *controllertarget.RouteAuthority, timeout time.Duration,

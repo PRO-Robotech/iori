@@ -124,7 +124,7 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 			return routeState{}, 0, err
 		}
 		if receipt.version != 0 {
-			if _, err := o.authorize(ctx, fence, false); err != nil {
+			if _, err := o.authorizeOpen(ctx, state); err != nil {
 				return routeState{}, 0, err
 			}
 			version, err := receipt.replay(intent)
@@ -189,7 +189,7 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 		if err != nil || version != 0 {
 			return version, err
 		}
-		if _, err := o.authorize(publication, fence, false); err != nil {
+		if _, err := o.authorizeOpen(publication, state); err != nil {
 			return 0, err
 		}
 		return o.ledger.writePoolChange(publication, tx, key, scope, command.CommandID, intent, action, state, change, evidence)

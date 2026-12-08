@@ -227,7 +227,7 @@ func routeAuthorityFixture(t *testing.T) (*RouteAuthority, *targetFixture, route
 		target.ProtectedTargets = append(target.ProtectedTargets, &ioriv1.FenceTarget{Kind: item.Kind, TargetId: item.TargetID})
 	}
 	source := &targetFixture{Controller: fence.ControllerID, Account: address.AccountID, reply: target}
-	authority, err := NewRouteAuthority(scope, source)
+	authority, err := NewRouteAuthority(scope, source, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

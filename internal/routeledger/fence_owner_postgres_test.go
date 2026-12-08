@@ -30,6 +30,19 @@ func (a *routeFenceAssignment) AuthorizeRouteFence(_ context.Context, _ Scope, f
 	return a.targets, nil
 }
 
+func (a *routeFenceAssignment) AuthorizeRouteOpening(ctx context.Context, scope Scope, checkpoint ClosedFence,
+	measuredAt time.Time, submission BarrierSubmission, verifier *fenceproof.Verifier) (OpeningPermit, error) {
+	targets, err := a.AuthorizeRouteFence(ctx, scope, checkpoint.Fence, false)
+	if err != nil {
+		return OpeningPermit{}, err
+	}
+	return VerifyRouteBarrier(measuredAt, scope, checkpoint, submission, targets, verifier)
+}
+
+func (a *routeFenceAssignment) AuthorizeOpenRouteFence(ctx context.Context, scope Scope, fence Fence, _ string) ([]store.FenceTarget, error) {
+	return a.AuthorizeRouteFence(ctx, scope, fence, false)
+}
+
 func testTrustedFenceOwner(t *testing.T, admin *pgxpool.Pool, first, second *Store, wal *routeLedgerTestWAL, backend Backend) {
 	t.Helper()
 	ctx := t.Context()

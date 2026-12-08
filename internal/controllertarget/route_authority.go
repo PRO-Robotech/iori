@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -23,9 +24,11 @@ type RouteAuthority struct {
 	scope      routeledger.Scope
 	controller string
 	targets    TargetReader
+	transition *fenceproof.TransitionVerifier
 }
 
 type routeTarget struct {
+	source     *ioriv1.ControllerTarget
 	inventory  []store.FenceTarget
 	current    *ioriv1.SpecSnapshot
 	normalized spec.Normalized
@@ -34,7 +37,7 @@ type routeTarget struct {
 
 var _ routeledger.DeclarationAuthority = (*RouteAuthority)(nil)
 
-func NewRouteAuthority(scope routeledger.Scope, targets TargetReader) (*RouteAuthority, error) {
+func NewRouteAuthority(scope routeledger.Scope, targets TargetReader, transition *fenceproof.TransitionVerifier) (*RouteAuthority, error) {
 	if !scope.Valid() || targets == nil {
 		return nil, routeledger.ErrInvalid
 	}
@@ -42,7 +45,7 @@ func NewRouteAuthority(scope routeledger.Scope, targets TargetReader) (*RouteAut
 	if !subjectPattern.MatchString(controller) || account != scope.Address.AccountID {
 		return nil, routeledger.ErrInvalid
 	}
-	return &RouteAuthority{scope: scope, controller: controller, targets: targets}, nil
+	return &RouteAuthority{scope: scope, controller: controller, targets: targets, transition: transition}, nil
 }
 
 func (a *RouteAuthority) AuthorizeRoute(ctx context.Context, command routeledger.DeclarationIntent) error {
@@ -138,7 +141,7 @@ func (a *RouteAuthority) freshRouteTarget(ctx context.Context, scope routeledger
 		!slices.Contains(canonical, store.FenceTarget{Kind: "routes", TargetID: scope.TargetID}) {
 		return routeTarget{}, routeledger.ErrUnavailable
 	}
-	result := routeTarget{inventory: canonical}
+	result := routeTarget{source: target, inventory: canonical}
 	if err := result.loadSnapshot(target, fence.Revision); err != nil {
 		return routeTarget{}, err
 	}

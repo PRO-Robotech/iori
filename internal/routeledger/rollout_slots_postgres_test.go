@@ -950,3 +950,16 @@ func (f *rolloutSlotsFixture) assertNoPublication(t *testing.T, command Verified
 		t.Fatalf("rejected publication %q left a receipt: %t, %v", command.CommandID, recorded, err)
 	}
 }
+
+func (f testRolloutFenceAuthority) AuthorizeRouteOpening(ctx context.Context, scope Scope, checkpoint ClosedFence,
+	measuredAt time.Time, submission BarrierSubmission, verifier *fenceproof.Verifier) (OpeningPermit, error) {
+	targets, err := f(ctx, scope, checkpoint.Fence, false)
+	if err != nil {
+		return OpeningPermit{}, err
+	}
+	return VerifyRouteBarrier(measuredAt, scope, checkpoint, submission, targets, verifier)
+}
+
+func (f testRolloutFenceAuthority) AuthorizeOpenRouteFence(ctx context.Context, scope Scope, fence Fence, _ string) ([]store.FenceTarget, error) {
+	return f(ctx, scope, fence, false)
+}

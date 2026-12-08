@@ -34,6 +34,9 @@ type FenceOwnerConfig struct {
 // assignment. Implementations must not call back into the route ledger.
 type FenceAuthority interface {
 	AuthorizeRouteFence(ctx context.Context, scope Scope, fence Fence, preparing bool) ([]store.FenceTarget, error)
+	AuthorizeRouteOpening(ctx context.Context, scope Scope, checkpoint ClosedFence, measuredAt time.Time,
+		submission BarrierSubmission, ordinary *fenceproof.Verifier) (OpeningPermit, error)
+	AuthorizeOpenRouteFence(ctx context.Context, scope Scope, fence Fence, barrierDigest string) ([]store.FenceTarget, error)
 }
 
 type BarrierSubmission struct {
@@ -123,7 +126,7 @@ func (o *FenceOwner) AttestClosed(ctx context.Context, fence Fence, observedAt t
 }
 
 func (o *FenceOwner) Open(ctx context.Context, fence Fence, submission BarrierSubmission) (FenceState, error) {
-	return withCurrentFence(ctx, o, fence, false, func(tx pgx.Tx, key routeKey, state routeState, targets []store.FenceTarget) (FenceState, error) {
+	return withLockedRouteFence(ctx, o, fence, func(tx pgx.Tx, key routeKey, state routeState) (FenceState, error) {
 		checkpoint, err := o.checkpoint(state)
 		if err != nil {
 			return FenceState{}, err
@@ -135,42 +138,54 @@ func (o *FenceOwner) Open(ctx context.Context, fence Fence, submission BarrierSu
 		if submission.ObservedAt.Before(checkpoint.ClosedAt) || submission.ObservedAt.After(now) {
 			return FenceState{}, ErrStale
 		}
-		expected := fenceproof.Barrier{
-			Address: fenceproof.Address(o.config.Scope.Address), Generation: fence.Generation, Revision: fence.Revision,
-			TargetsDigest: fence.TargetsDigest, RequestedAt: checkpoint.ClosedAt, ObservedAt: submission.ObservedAt, Targets: targets,
-		}
-		verified, err := o.config.Verifier.VerifyBarrier(now, expected, submission.Proofs)
+		permit, err := o.config.Authority.AuthorizeRouteOpening(ctx, o.config.Scope, checkpoint, now, submission, o.config.Verifier)
 		if err != nil {
+			return FenceState{}, err
+		}
+		if !permit.validFor(o.config.Scope, fence) {
 			return FenceState{}, ErrInvalid
 		}
-		target := o.target()
-		if !slices.ContainsFunc(submission.Proofs, func(proof fenceproof.Proof) bool {
-			return proof.Target == target && proof.Mechanism == FenceMechanism && proof.EvidenceRef == checkpoint.EvidenceRef
-		}) {
-			return FenceState{}, ErrInvalid
-		}
-		expires := verified[0].ExpiresAt
-		for _, proof := range verified[1:] {
-			if proof.ExpiresAt.Before(expires) {
-				expires = proof.ExpiresAt
-			}
-		}
-		proofs := slices.Clone(submission.Proofs)
-		slices.SortFunc(proofs, func(a, b fenceproof.Proof) int { return store.CompareFenceTargets(a.Target, b.Target) })
-		digest, _, err := hashedJSON("iori/route-opening-barrier/v1", proofs)
-		if err != nil {
-			return FenceState{}, ErrUnavailable
-		}
-		return writeOpenFence(ctx, tx, key, state.FenceState, digest, expires)
+		return writeOpenFence(ctx, tx, key, state.FenceState, permit.BarrierDigest, permit.ExpiresAt)
 	})
+}
+
+// VerifyRouteBarrier checks ordinary v1 opening evidence against the locked
+// local checkpoint and the inventory authenticated by the route authority.
+func VerifyRouteBarrier(now time.Time, scope Scope, checkpoint ClosedFence, submission BarrierSubmission,
+	targets []store.FenceTarget, verifier *fenceproof.Verifier) (OpeningPermit, error) {
+	fence := checkpoint.Fence
+	expected := fenceproof.Barrier{
+		Address: fenceproof.Address(scope.Address), Generation: fence.Generation, Revision: fence.Revision,
+		TargetsDigest: fence.TargetsDigest, RequestedAt: checkpoint.ClosedAt, ObservedAt: submission.ObservedAt, Targets: targets,
+	}
+	verified, err := verifier.VerifyBarrier(now, expected, submission.Proofs)
+	if err != nil {
+		return OpeningPermit{}, ErrInvalid
+	}
+	target := store.FenceTarget{Kind: "routes", TargetID: scope.TargetID}
+	if !slices.ContainsFunc(submission.Proofs, func(proof fenceproof.Proof) bool {
+		return proof.Target == target && proof.Mechanism == FenceMechanism && proof.EvidenceRef == checkpoint.EvidenceRef
+	}) {
+		return OpeningPermit{}, ErrInvalid
+	}
+	expires := verified[0].ExpiresAt
+	for _, proof := range verified[1:] {
+		if proof.ExpiresAt.Before(expires) {
+			expires = proof.ExpiresAt
+		}
+	}
+	proofs := slices.Clone(submission.Proofs)
+	slices.SortFunc(proofs, func(a, b fenceproof.Proof) int { return store.CompareFenceTargets(a.Target, b.Target) })
+	digest, _, err := hashedJSON("iori/route-opening-barrier/v1", proofs)
+	if err != nil {
+		return OpeningPermit{}, ErrUnavailable
+	}
+	return OpeningPermit{Scope: scope, Fence: fence, BarrierDigest: digest, ExpiresAt: expires}, nil
 }
 
 // ReadOpen reconciles an uncertain opening response using fresh authorization.
 func (o *FenceOwner) ReadOpen(ctx context.Context, fence Fence) (FenceState, error) {
-	return withCurrentFence(ctx, o, fence, false, func(_ pgx.Tx, _ routeKey, state routeState, _ []store.FenceTarget) (FenceState, error) {
-		if !state.Open {
-			return FenceState{}, ErrStale
-		}
+	return withOpenFence(ctx, o, fence, func(_ pgx.Tx, _ routeKey, state routeState, _ []store.FenceTarget) (FenceState, error) {
 		return state.FenceState, nil
 	})
 }
@@ -206,6 +221,21 @@ func (o *FenceOwner) authorize(ctx context.Context, fence Fence, preparing bool)
 	if err != nil {
 		return nil, err
 	}
+	return o.canonicalInventory(fence, inventory)
+}
+
+func (o *FenceOwner) authorizeOpen(ctx context.Context, state routeState) ([]store.FenceTarget, error) {
+	if !state.Open || state.barrierDigest == nil {
+		return nil, ErrStale
+	}
+	inventory, err := o.config.Authority.AuthorizeOpenRouteFence(ctx, o.config.Scope, state.Fence, *state.barrierDigest)
+	if err != nil {
+		return nil, err
+	}
+	return o.canonicalInventory(state.Fence, inventory)
+}
+
+func (o *FenceOwner) canonicalInventory(fence Fence, inventory []store.FenceTarget) ([]store.FenceTarget, error) {
 	targets, digest, valid := store.CanonicalFenceTargets(inventory)
 	if !valid || digest != fence.TargetsDigest || !slices.Contains(targets, o.target()) {
 		return nil, ErrStale
@@ -231,6 +261,30 @@ func (o *FenceOwner) checkpoint(state routeState) (ClosedFence, error) {
 
 func withCurrentFence[T any](ctx context.Context, o *FenceOwner, fence Fence, preparing bool,
 	apply func(pgx.Tx, routeKey, routeState, []store.FenceTarget) (T, error)) (T, error) {
+	return withLockedRouteFence(ctx, o, fence, func(tx pgx.Tx, key routeKey, state routeState) (T, error) {
+		var zero T
+		targets, err := o.authorize(ctx, fence, preparing)
+		if err != nil {
+			return zero, err
+		}
+		return apply(tx, key, state, targets)
+	})
+}
+
+func withOpenFence[T any](ctx context.Context, o *FenceOwner, fence Fence,
+	apply func(pgx.Tx, routeKey, routeState, []store.FenceTarget) (T, error)) (T, error) {
+	return withLockedRouteFence(ctx, o, fence, func(tx pgx.Tx, key routeKey, state routeState) (T, error) {
+		var zero T
+		targets, err := o.authorizeOpen(ctx, state)
+		if err != nil {
+			return zero, err
+		}
+		return apply(tx, key, state, targets)
+	})
+}
+
+func withLockedRouteFence[T any](ctx context.Context, o *FenceOwner, fence Fence,
+	apply func(pgx.Tx, routeKey, routeState) (T, error)) (T, error) {
 	var zero T
 	if err := o.validate(fence); err != nil {
 		return zero, err
@@ -243,10 +297,6 @@ func withCurrentFence[T any](ctx context.Context, o *FenceOwner, fence Fence, pr
 		if err != nil {
 			return zero, err
 		}
-		targets, err := o.authorize(ctx, fence, preparing)
-		if err != nil {
-			return zero, err
-		}
-		return apply(tx, key, state, targets)
+		return apply(tx, key, state)
 	})
 }
