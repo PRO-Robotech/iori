@@ -73,6 +73,15 @@ func TestTrustedBuildRuntimeReportLanes(t *testing.T) {
 	}()
 	report := ordinary.Copy()
 	report.ConnConfig.User = reportUser
+	t.Run("base profile rejects a verifier login", func(t *testing.T) {
+		base, err := openRuntimePools(t.Context(), report, nil, runtimeWAL{})
+		if base != nil {
+			base.close()
+		}
+		if err == nil {
+			t.Fatal("base runtime obtained a controller report verifier connection")
+		}
+	})
 	profile := &TrustedBuildTransitionConfig{ReportDatabase: report}
 	for _, test := range []struct {
 		name   string

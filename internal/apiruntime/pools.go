@@ -57,29 +57,27 @@ func openRuntimePools(ctx context.Context, config *pgxpool.Config, transition *T
 			profile = transition.ReportDatabase
 		}
 		lane := profile.Copy()
-		if transition != nil {
-			previous := lane.AfterConnect
-			expected := database
-			lane.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
-				if previous != nil {
-					if err := previous(ctx, conn); err != nil {
-						return err
-					}
-				}
-				if err := store.CheckBarrierVerifierRole(ctx, conn, verifier); err != nil {
+		previous := lane.AfterConnect
+		expected := database
+		lane.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+			if previous != nil {
+				if err := previous(ctx, conn); err != nil {
 					return err
 				}
-				if verifier {
-					actual, err := readRuntimeDatabaseIdentity(ctx, conn)
-					if err != nil {
-						return err
-					}
-					if actual != expected {
-						return errors.New("trusted-build report login uses another PostgreSQL database")
-					}
-				}
-				return nil
 			}
+			if err := store.CheckBarrierVerifierRole(ctx, conn, verifier); err != nil {
+				return err
+			}
+			if verifier {
+				actual, err := readRuntimeDatabaseIdentity(ctx, conn)
+				if err != nil {
+					return err
+				}
+				if actual != expected {
+					return errors.New("trusted-build report login uses another PostgreSQL database")
+				}
+			}
+			return nil
 		}
 		lane.MaxConns = limits[i]
 		lane.MinConns = min(config.MinConns, total) * lane.MaxConns / total
