@@ -330,6 +330,21 @@ func controllerTargetMessage(state store.AssignmentState, record *store.Assignme
 			PolicyDigest: policy.Digest, Mode: policy.Mode, AssignmentGeneration: record.Generation,
 			RequiredPlatforms: slices.Clone(policy.RequiredPlatforms),
 		}
+		if transition := policy.Transition; transition != nil {
+			toPolicyEpoch := func(epoch store.TrustedBuildPolicyEpoch) *ioriv1.TrustedBuildPolicyEpoch {
+				return &ioriv1.TrustedBuildPolicyEpoch{
+					PolicyId: epoch.Policy.ID, PolicyRevision: epoch.Policy.Revision,
+					PolicyDigest: epoch.Digest, Generation: epoch.Generation,
+				}
+			}
+			result.TrustedBuildState.Transition = &ioriv1.TrustedBuildTransition{
+				PreviousPolicy: toPolicyEpoch(transition.PreviousPolicy), NextPolicy: toPolicyEpoch(transition.NextPolicy),
+				PredecessorAssignmentGeneration: transition.PreviousAssignmentGeneration,
+				SuccessorAssignmentGeneration:   transition.SuccessorGeneration, Revision: transition.Revision,
+				ProtectedTargetsDigest: transition.TargetsDigest, ControllerSubjectId: transition.ControllerSubjectID,
+				AssignmentOperationId: transition.AssignmentOperationID,
+			}
+		}
 	}
 	for _, target := range record.Targets {
 		result.ProtectedTargets = append(result.ProtectedTargets, &ioriv1.FenceTarget{Kind: target.Kind, TargetId: target.TargetID})

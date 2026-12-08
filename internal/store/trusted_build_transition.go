@@ -5,6 +5,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -18,10 +19,27 @@ type TrustedBuildState struct {
 	RequiredPlatforms []string
 	TransitionOpen    bool
 	Mode              string
+	Transition        *TrustedBuildTransition
+}
+
+// TrustedBuildTransition identifies the immutable policy change bound to an assignment.
+type TrustedBuildTransition struct {
+	PreviousPolicy, NextPolicy                                TrustedBuildPolicyEpoch
+	PreviousAssignmentGeneration, SuccessorGeneration         int64
+	Revision                                                  int64
+	TargetsDigest, ControllerSubjectID, AssignmentOperationID string
+}
+
+type TrustedBuildPolicyEpoch struct {
+	Policy     TrustedBuildPolicy
+	Generation int64
+	Digest     string
 }
 
 func (s TrustedBuildState) Equal(other TrustedBuildState) bool {
-	return s.Policy == other.Policy && s.Generation == other.Generation && s.Digest == other.Digest &&
+	sameTransition := s.Transition == other.Transition ||
+		(s.Transition != nil && other.Transition != nil && *s.Transition == *other.Transition)
+	return sameTransition && s.Policy == other.Policy && s.Generation == other.Generation && s.Digest == other.Digest &&
 		s.TransitionOpen == other.TransitionOpen && s.Mode == other.Mode &&
 		slices.Equal(s.RequiredPlatforms, other.RequiredPlatforms)
 }
@@ -56,4 +74,33 @@ func readTrustedBuildState(ctx context.Context, tx pgx.Tx, address Address) (Tru
 		state.Mode = "closed"
 	}
 	return state, nil
+}
+
+func readBoundTrustedBuildTransition(ctx context.Context, tx pgx.Tx, address Address, latest *AssignmentRecord,
+	previousPolicyGeneration, revision int64, pending bool) (*TrustedBuildTransition, error) {
+	const query = `SELECT expected_policy_id, expected_policy_revision, expected_policy_digest, expected_policy_generation,
+		new_policy_id, new_policy_revision, new_policy_digest, expected_policy_generation + 1,
+		expected_assignment_generation, successor_generation, expected_revision, targets_digest, expected_controller, assignment_operation_id
+		FROM iori.trusted_build_transitions
+		WHERE (account_id, project_id, application_id, environment_id) = ($1, $2, $3, $4)
+		AND expected_policy_generation = $5 AND successor_generation = $6
+		  AND expected_revision = $7 AND (activated_at IS NULL) = $8`
+	var transition TrustedBuildTransition
+	err := tx.QueryRow(ctx, query, append(address.args(), previousPolicyGeneration, latest.Generation, revision, pending)...).
+		Scan(&transition.PreviousPolicy.Policy.ID, &transition.PreviousPolicy.Policy.Revision,
+			&transition.PreviousPolicy.Digest, &transition.PreviousPolicy.Generation,
+			&transition.NextPolicy.Policy.ID, &transition.NextPolicy.Policy.Revision, &transition.NextPolicy.Digest, &transition.NextPolicy.Generation,
+			&transition.PreviousAssignmentGeneration, &transition.SuccessorGeneration, &transition.Revision,
+			&transition.TargetsDigest, &transition.ControllerSubjectID, &transition.AssignmentOperationID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read bound trusted-build transition: %w", err)
+	}
+	if transition.TargetsDigest != latest.TargetsDigest || transition.ControllerSubjectID != latest.ControllerSubjectID ||
+		pending != (latest.ActivatedAt == nil) {
+		return nil, errors.New("trusted-build transition disagrees with the bound assignment")
+	}
+	return &transition, nil
 }

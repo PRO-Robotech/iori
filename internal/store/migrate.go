@@ -68,10 +68,14 @@ var vaultPublishedInventorySQL string
 //go:embed migrations/20261208010000_trusted_build_transitions.sql
 var trustedBuildTransitionsSQL string
 
+//go:embed migrations/20261208020000_trusted_build_evidence_scope.sql
+var trustedBuildEvidenceScopeSQL string
+
 const (
-	migrationLock                  int64 = 0x694f52494d494752
-	vaultPublishedInventoryVersion       = 20261207130000
-	trustedBuildTransitionsVersion       = 20261208010000
+	migrationLock                    int64 = 0x694f52494d494752
+	vaultPublishedInventoryVersion         = 20261207130000
+	trustedBuildTransitionsVersion         = 20261208010000
+	trustedBuildEvidenceScopeVersion       = 20261208020000
 )
 
 type migration struct {
@@ -98,6 +102,7 @@ var migrations = []migration{
 	{20261205120000, workloadRetirementSettlementsSQL},
 	{vaultPublishedInventoryVersion, vaultPublishedInventorySQL},
 	{trustedBuildTransitionsVersion, trustedBuildTransitionsSQL},
+	{trustedBuildEvidenceScopeVersion, trustedBuildEvidenceScopeSQL},
 }
 
 // Migrate applies pending embedded schema migrations using an administrative connection.

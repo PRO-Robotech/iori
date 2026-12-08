@@ -48,6 +48,9 @@ func testTrustedBuildTransition(t *testing.T, admin *pgxpool.Pool, authorities *
 		t.Fatalf("expected an active assignment and desired revision, got %v", active)
 	}
 	assertPolicy(active, "base", generation)
+	if active.GetTrustedBuildState().GetTransition() != nil {
+		t.Fatal("ordinary base assignment exposed an unrelated policy transition")
+	}
 
 	gate := newAssignmentGate(t, &authorities.planCheck)
 	readResult := make(chan error, 1)
@@ -72,13 +75,20 @@ func testTrustedBuildTransition(t *testing.T, admin *pgxpool.Pool, authorities *
 	}
 	close(gate.release)
 	checkBarrierFailure(t, <-readResult, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
-	assertPolicy(readTarget(), "closed", generation)
+	beforeBinding := readTarget()
+	assertPolicy(beforeBinding, "closed", generation)
+	if beforeBinding.GetTrustedBuildState().GetTransition() != nil {
+		t.Fatal("unbound policy intent appeared before the exact successor was committed")
+	}
 
 	other, err := a.GetTarget(barrierActor(ctx, controllerA, ""), &ioriv1.GetTargetRequest{EnvironmentId: secondEnvironment})
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertPolicy(other, "base", other.GetTarget().GetGeneration())
+	if other.GetTrustedBuildState().GetTransition() != nil {
+		t.Fatal("another Environment received the bound intent")
+	}
 
 	environment := new(ioriv1.EnvironmentView)
 	get(environmentPath).decode(t, environment)
@@ -110,6 +120,16 @@ func testTrustedBuildTransition(t *testing.T, admin *pgxpool.Pool, authorities *
 	assertPolicy(pending, "closed", generation+1)
 	if pending.GetTarget().GetMode() != "pending_barrier" || pending.GetCurrent().GetRevision() != revision {
 		t.Fatalf("expected the exact successor and frozen revision, got %v", pending)
+	}
+	transition := &ioriv1.TrustedBuildTransition{
+		PreviousPolicy:                  &ioriv1.TrustedBuildPolicyEpoch{},
+		NextPolicy:                      &ioriv1.TrustedBuildPolicyEpoch{PolicyId: "trusted-build", PolicyRevision: "p2", PolicyDigest: digest, Generation: 1},
+		PredecessorAssignmentGeneration: generation, SuccessorAssignmentGeneration: generation + 1,
+		Revision: revision, ProtectedTargetsDigest: pending.GetProtectedTargetsDigest(),
+		ControllerSubjectId: controllerA, AssignmentOperationId: assignment.GetId(),
+	}
+	if got := pending.GetTrustedBuildState().GetTransition(); !proto.Equal(got, transition) {
+		t.Fatalf("pending barrier does not expose the exact immutable policy intent: %v", got)
 	}
 	_, err = b.GetTarget(barrierActor(ctx, controllerB, ""), request)
 	checkBarrierFailure(t, err, codes.NotFound, "TARGET_NOT_FOUND")
@@ -145,5 +165,9 @@ func testTrustedBuildTransition(t *testing.T, admin *pgxpool.Pool, authorities *
 	if after := footprint(); before != after {
 		t.Fatalf("legacy proof left activation, JTI, receipt or audit rows: %v → %v", before, after)
 	}
-	assertPolicy(readTarget(), "closed", generation+1)
+	afterLegacyProof := readTarget()
+	assertPolicy(afterLegacyProof, "closed", generation+1)
+	if !proto.Equal(afterLegacyProof.GetTrustedBuildState().GetTransition(), transition) {
+		t.Fatal("a refused barrier changed the immutable policy intent")
+	}
 }

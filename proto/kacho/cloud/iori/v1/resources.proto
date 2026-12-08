@@ -261,6 +261,26 @@ message TrustedBuildState {
   string mode = 5;
   int64 assignment_generation = 6;
   repeated string required_platforms = 7;
+  // The same immutable intent is returned before and after its activation.
+  TrustedBuildTransition transition = 8;
+}
+
+message TrustedBuildPolicyEpoch {
+  string policy_id = 1;
+  string policy_revision = 2;
+  string policy_digest = 3;
+  int64 generation = 4;
+}
+
+message TrustedBuildTransition {
+  TrustedBuildPolicyEpoch previous_policy = 1;
+  TrustedBuildPolicyEpoch next_policy = 2;
+  int64 predecessor_assignment_generation = 3;
+  int64 successor_assignment_generation = 4;
+  int64 revision = 5;
+  string protected_targets_digest = 6;
+  string controller_subject_id = 7;
+  string assignment_operation_id = 8;
 }
 
 message FenceProof {

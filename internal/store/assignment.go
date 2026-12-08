@@ -206,6 +206,21 @@ func readAssignmentState(ctx context.Context, tx pgx.Tx, address Address) (Assig
 	if err != nil {
 		return AssignmentState{}, err
 	}
+	policy := &state.TrustedBuild
+	if state.Latest != nil && (policy.TransitionOpen || (policy.Generation > 0 && policy.Mode != "closed")) {
+		revision := int64(0)
+		if state.Current != nil {
+			revision = state.Current.Revision
+		}
+		policyGeneration := policy.Generation
+		if !policy.TransitionOpen {
+			policyGeneration--
+		}
+		policy.Transition, err = readBoundTrustedBuildTransition(ctx, tx, address, state.Latest, policyGeneration, revision, policy.TransitionOpen)
+		if err != nil {
+			return AssignmentState{}, err
+		}
+	}
 	state.RouteRetirements, err = readRouteRetirements(ctx, tx, address)
 	if err != nil {
 		return AssignmentState{}, err
