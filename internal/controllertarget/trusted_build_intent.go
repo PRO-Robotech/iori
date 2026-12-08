@@ -39,7 +39,24 @@ func pendingTransition(target *ioriv1.ControllerTarget, installation string, add
 		return nil, fenceproof.ErrEvidenceInvalid
 	}
 	if summary.GetMode() != "pending_barrier" || state.GetMode() != "closed" ||
-		(state.TransitionOpen != nil && !state.GetTransitionOpen()) || len(transition.ProtoReflect().GetUnknown()) != 0 {
+		(state.TransitionOpen != nil && !state.GetTransitionOpen()) {
+		return nil, fenceproof.ErrEvidenceInvalid
+	}
+	intent, err := boundTransitionIntent(target, installation, address, controller)
+	if err != nil || intent.PreviousPolicy != targetPolicyEpoch(state) {
+		return nil, fenceproof.ErrEvidenceInvalid
+	}
+	return intent, nil
+}
+
+func boundTransitionIntent(target *ioriv1.ControllerTarget, installation string, address store.Address,
+	controller string) (*fenceproof.TransitionIntent, error) {
+	state, summary := target.GetTrustedBuildState(), target.GetTarget()
+	transition := state.GetTransition()
+	scope := summary.GetAddress()
+	if transition == nil || len(transition.ProtoReflect().GetUnknown()) != 0 ||
+		(store.Address{AccountID: scope.GetAccountId(), ProjectID: scope.GetProjectId(),
+			ApplicationID: scope.GetApplicationId(), EnvironmentID: scope.GetEnvironmentId()}) != address {
 		return nil, fenceproof.ErrEvidenceInvalid
 	}
 	previous, next := transition.GetPreviousPolicy(), transition.GetNextPolicy()
@@ -62,13 +79,16 @@ func pendingTransition(target *ioriv1.ControllerTarget, installation string, add
 	}
 	if intent.SuccessorGeneration != summary.GetGeneration() || intent.SuccessorGeneration != state.GetAssignmentGeneration() ||
 		intent.DesiredRevision != summary.GetRevision() || intent.TargetsDigest != target.GetProtectedTargetsDigest() ||
-		intent.ControllerSubjectID != controller || intent.PreviousPolicy.Generation != state.GetGeneration() ||
-		intent.PreviousPolicy.ID != state.GetPolicyId() || intent.PreviousPolicy.Revision != state.GetPolicyRevision() ||
-		intent.PreviousPolicy.Digest != state.GetPolicyDigest() {
+		intent.ControllerSubjectID != controller {
 		return nil, fenceproof.ErrEvidenceInvalid
 	}
 	if _, err := intent.Digest(); err != nil {
 		return nil, err
 	}
 	return &intent, nil
+}
+
+func targetPolicyEpoch(state *ioriv1.TrustedBuildState) fenceproof.TransitionPolicy {
+	return fenceproof.TransitionPolicy{ID: state.GetPolicyId(), Revision: state.GetPolicyRevision(),
+		Digest: state.GetPolicyDigest(), Generation: state.GetGeneration()}
 }
