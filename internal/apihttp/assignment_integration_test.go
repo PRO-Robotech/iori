@@ -735,7 +735,23 @@ func TestW4Assignments(t *testing.T) {
 		}
 	})
 	t.Run("trusted_build_transition_requires_physical_owner_evidence", func(t *testing.T) {
-		testTrustedBuildTransition(t, admin, authorities, fences, a, b, get, post, body, originalSpecBody, acceptedSpec)
+		mustExec(t, admin, `CREATE ROLE iori_assignment_report_fixture LOGIN
+			IN ROLE iori_runtime, iori_barrier_verifier NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`)
+		reportRepo, err := store.NewWithRequestPools(testPoolInDB(t, socket, "iori_assignment_runtime", database),
+			testPoolInDB(t, socket, "iori_assignment_runtime", database),
+			testPoolInDB(t, socket, "iori_assignment_report_fixture", database), authorities)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signers, transitionVerifier := newTrustedTransitionSigners(t)
+		configured := assignmentService(t, reportRepo, authorities, fences, service.SpecRules{CurrentVersion: spec.Version1, Normalize: spec.NormalizeDL01})
+		configured, err = configured.WithTrustedBuildTransitionProofs(fenceAudience, transitionVerifier)
+		if err != nil {
+			t.Fatal(err)
+		}
+		verifiedA, _ := serveAssignmentControllers(t, configured, authorities)
+		testTrustedBuildTransition(t, admin, authorities, fences, signers, a, b, ioriv1.NewInternalControllerServiceClient(verifiedA),
+			get, post, body, originalSpecBody, acceptedSpec)
 	})
 
 }

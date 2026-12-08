@@ -4,6 +4,8 @@
 package apihttp_test
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"net/http"
 	"slices"
 	"strings"
@@ -15,12 +17,14 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/store"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 func testTrustedBuildTransition(t *testing.T, admin *pgxpool.Pool, authorities *assignmentAuthorities, fences barrierFixture,
-	a, b ioriv1.InternalControllerServiceClient, get func(string) httpResult, post func(string, string, string) httpResult,
+	signers map[string]*fenceproof.TransitionSigner, a, b, verified ioriv1.InternalControllerServiceClient,
+	get func(string) httpResult, post func(string, string, string) httpResult,
 	body func(string, int64) string, originalSpecBody string, originalReceipt *operation.Operation) {
 	t.Helper()
 	ctx := t.Context()
@@ -170,4 +174,109 @@ func testTrustedBuildTransition(t *testing.T, admin *pgxpool.Pool, authorities *
 	if !proto.Equal(afterLegacyProof.GetTrustedBuildState().GetTransition(), transition) {
 		t.Fatal("a refused barrier changed the immutable policy intent")
 	}
+	if pending.GetActiveTrustedBuildBarrier() != nil {
+		t.Fatal("pending intent exposed an accepted barrier pin")
+	}
+	_, err = verified.ReportAssignmentBarrier(barrierActor(ctx, controllerA, "d4-configured-legacy-proof"), proof)
+	checkBarrierFailure(t, err, codes.InvalidArgument, "EVIDENCE_INVALID")
+	if after := footprint(); before != after {
+		t.Fatalf("a configured verifier archived an all-v1 barrier: %v → %v", before, after)
+	}
+
+	intent := fenceproof.TransitionIntent{
+		InstallationID: fenceAudience, Address: fenceproof.Address{AccountID: fixtureAccount, ProjectID: fixtureProject,
+			ApplicationID: fixtureApplication, EnvironmentID: fixtureEnvironment},
+		NextPolicy:                   fenceproof.TransitionPolicy{ID: "trusted-build", Revision: "p2", Digest: digest, Generation: 1},
+		PreviousAssignmentGeneration: generation, SuccessorGeneration: generation + 1,
+		DesiredRevision: revision, TargetsDigest: pending.GetProtectedTargetsDigest(), ControllerSubjectID: controllerA,
+		AssignmentOperationID: assignment.GetId(),
+	}
+	mixed, signed := fixtureMixedTransitionBarrier(t, fences, pending, intent, signers)
+	accepted, err := verified.ReportAssignmentBarrier(barrierActor(ctx, controllerA, "d4-mixed-fence-format"), mixed)
+	checkBarrierReceipt(t, accepted, err, generation+1)
+	wantPin, err := fenceproof.ActivationBundleDigest(intent, accepted.GetId(), mixed.GetBarrier().GetObservedAt().AsTime(), signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	published := readTarget()
+	policy, pin := published.GetTrustedBuildState(), published.GetActiveTrustedBuildBarrier()
+	var proofExpiry int64
+	if err := admin.QueryRow(ctx, `SELECT pg_catalog.min((p.value->>'expires_epoch')::bigint)
+		FROM iori.assignment_activations AS a CROSS JOIN LATERAL pg_catalog.jsonb_array_elements(a.evidence->'proofs') AS p(value)
+		WHERE a.environment_id = $1 AND a.operation_id = $2`, fixtureEnvironment, accepted.GetId()).Scan(&proofExpiry); err != nil {
+		t.Fatal(err)
+	}
+	if published.GetTarget().GetMode() != "active" || policy.GetMode() != "trusted" || policy.GetTransitionOpen() ||
+		policy.GetPolicyDigest() != digest || !proto.Equal(policy.GetTransition(), transition) ||
+		pin.GetOperationId() != accepted.GetId() || pin.GetBundleDigest() != wantPin || pin.GetExpiresAt().GetSeconds() != proofExpiry {
+		t.Fatalf("the active target did not bind the accepted barrier and its policy: %+v, %+v", policy, pin)
+	}
+	written := before
+	written[0]++
+	written[1] += len(signed)
+	written[2]++
+	written[3]++
+	if after := footprint(); written != after {
+		t.Fatalf("mixed barrier did not atomically publish proof, receipt and audit: %v → %v", before, after)
+	}
+	retry, err := verified.ReportAssignmentBarrier(barrierActor(ctx, controllerA, "d4-mixed-fence-retry"), mixed)
+	if err != nil || !proto.Equal(retry, accepted) || !proto.Equal(readTarget().GetActiveTrustedBuildBarrier(), pin) || footprint() != written {
+		t.Fatalf("exact barrier replay changed its receipt or opening deadline: %v (%v)", retry, err)
+	}
+}
+
+func newTrustedTransitionSigners(t *testing.T) (map[string]*fenceproof.TransitionSigner, *fenceproof.TransitionVerifier) {
+	t.Helper()
+	const keyID = "transition-key"
+	var keys []fenceproof.TrustedKey
+	signers := make(map[string]*fenceproof.TransitionSigner)
+	for _, target := range []string{"fixture-owner-a", "fixture-owner-b"} {
+		public, private, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		issuer := "transition-" + target
+		scopes := []fenceproof.Scope{{Kind: "workloads", TargetID: target, Mechanism: fenceMechanism}}
+		keys = append(keys, fenceproof.TrustedKey{Issuer: issuer, KeyID: keyID, PublicKey: public, Scopes: scopes})
+		signers[target], err = fenceproof.NewTransitionSigner(fenceAudience, fenceAudience, issuer, keyID, private, scopes)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	verifier, err := fenceproof.NewTransitionVerifier(fenceAudience, fenceAudience, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signers, verifier
+}
+
+func fixtureMixedTransitionBarrier(t *testing.T, fixtures barrierFixture, pending *ioriv1.ControllerTarget,
+	intent fenceproof.TransitionIntent, signers map[string]*fenceproof.TransitionSigner) (*ioriv1.ReportAssignmentBarrierRequest, []fenceproof.Proof) {
+	t.Helper()
+	request := fixtures.report(t, pending, intent.DesiredRevision, time.Minute)
+	observed := request.GetBarrier().GetObservedAt().AsTime()
+	var result []fenceproof.Proof
+	for _, proof := range request.GetBarrier().GetProofs() {
+		target := store.FenceTarget{Kind: proof.GetTarget().GetKind(), TargetID: proof.GetTarget().GetTargetId()}
+		if target.Kind != "routes" {
+			signer, exists := signers[target.TargetID]
+			if !exists {
+				t.Fatalf("missing transition signer for %v", target)
+			}
+			attempt := fenceproof.Attempt{Address: intent.Address, Generation: intent.SuccessorGeneration, Revision: intent.DesiredRevision,
+				TargetsDigest: intent.TargetsDigest, RequestedAt: observed, ObservedAt: observed, Kind: target.Kind,
+				TargetID: target.TargetID, Mechanism: proof.GetMechanism(), EvidenceRef: proof.GetEvidenceRef()}
+			now := time.Now().UTC()
+			if now.Before(observed) {
+				now = observed
+			}
+			raw, err := signer.Sign(now, intent, attempt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			proof.Attestation = raw
+		}
+		result = append(result, fenceproof.Proof{Target: target, Mechanism: proof.GetMechanism(), EvidenceRef: proof.GetEvidenceRef(), Attestation: proof.GetAttestation()})
+	}
+	return request, result
 }
