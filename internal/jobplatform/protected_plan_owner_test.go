@@ -37,6 +37,7 @@ func TestProtectedPlanOwnerBindsTemplateToCurrentDeclarationOverMTLS(t *testing.
 	var changed atomic.Bool
 	var observations atomic.Int64
 	var trustedCalls atomic.Int64
+	const acceptedActivation = "sha256:3333333333333333333333333333333333333333333333333333333333333333"
 	requested := jobledger.PolicyAdmission{Gate: query.Gate, PolicyGeneration: 2, PolicyID: "builders",
 		PolicyRevision: "r1", PolicyDigest: jobDigest, ManifestDigest: testManifest,
 		UsableUntil: time.Now().Add(time.Minute).UTC().Truncate(time.Microsecond)}
@@ -57,7 +58,14 @@ func TestProtectedPlanOwnerBindsTemplateToCurrentDeclarationOverMTLS(t *testing.
 	reader, publisher, err := NewProtectedPlanOwner(ProtectedPlanOwnerConfig{
 		Scope: query.Gate.Scope, ControllerID: query.Gate.ControllerID, ComponentID: query.Key.ComponentID,
 		ReaderURI: readerURI, PublisherURI: publisherURI, KubernetesVersion: ProtectedJobTemplateKubernetesVersion,
-		Timeout: time.Second, Definitions: readDefinition, Plans: planOwnerTestStore{record: &approved}, Renderer: &deploymentrender.JobRenderer{},
+		Timeout: time.Second,
+		Definitions: activatedPlanDefinition{planDefinitionFunc: readDefinition, verify: func(_ context.Context, admission jobledger.PolicyAdmission) error {
+			if admission.ActivationBundleDigest != "" && (admission.ActivationBundleDigest != acceptedActivation || admission.PolicyGeneration != 3) {
+				return jobledger.ErrStale
+			}
+			return nil
+		}},
+		Plans: planOwnerTestStore{record: &approved}, Renderer: &deploymentrender.JobRenderer{},
 		TrustedAdmission: trustedJobVerificationFunc(func(_ context.Context, admission jobledger.PolicyAdmission,
 			key jobledger.Key, definition string, actual spec.Image) error {
 			trustedCalls.Add(1)
@@ -92,6 +100,14 @@ func TestProtectedPlanOwnerBindsTemplateToCurrentDeclarationOverMTLS(t *testing.
 	if err := client.VerifyTrustedRunTemplate(t.Context(), entry, native); !errors.Is(err, jobledger.ErrDenied) || trustedCalls.Load() != 1 {
 		t.Fatalf("different reserved manifest verified = %v; registry checks %d", err, trustedCalls.Load())
 	}
+	entry.Admission = jobledger.PolicyAdmission{Gate: query.Gate, PolicyGeneration: 3, ActivationBundleDigest: acceptedActivation}
+	if err := client.VerifyActivatedRunTemplate(t.Context(), entry, native); err != nil || trustedCalls.Load() != 1 {
+		t.Fatalf("activated base template = %v; registry checks %d", err, trustedCalls.Load())
+	}
+	entry.Admission.ActivationBundleDigest = jobDigest
+	if err := client.VerifyActivatedRunTemplate(t.Context(), entry, native); !errors.Is(err, jobledger.ErrDenied) {
+		t.Fatalf("different accepted bundle verified = %v", err)
+	}
 	modified := bytes.ReplaceAll(native, []byte("literal"), []byte("changed"))
 	if err := client.VerifyRunTemplate(t.Context(), ticket, modified); !errors.Is(err, jobledger.ErrDenied) {
 		t.Fatalf("admitted modified argv = %v", err)
@@ -111,6 +127,15 @@ func TestProtectedPlanOwnerBindsTemplateToCurrentDeclarationOverMTLS(t *testing.
 	if err := client.VerifyRunTemplate(t.Context(), ticket, native); !errors.Is(err, jobledger.ErrDenied) {
 		t.Fatalf("verified with changed snapshot = %v", err)
 	}
+}
+
+type activatedPlanDefinition struct {
+	planDefinitionFunc
+	verify func(context.Context, jobledger.PolicyAdmission) error
+}
+
+func (d activatedPlanDefinition) VerifyJobActivation(ctx context.Context, admission jobledger.PolicyAdmission) error {
+	return d.verify(ctx, admission)
 }
 
 type trustedJobVerificationFunc func(context.Context, jobledger.PolicyAdmission, jobledger.Key, string, spec.Image) error

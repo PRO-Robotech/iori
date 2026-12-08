@@ -48,6 +48,10 @@ type ReservationReader interface {
 	ReadSlot(context.Context, jobledger.Slot) (*jobledger.Entry, error)
 }
 
+type ActivationReader interface {
+	ReadOpenActivation(context.Context, jobledger.Gate) (string, error)
+}
+
 // NamespaceVerifier checks the live Namespace in the installed cluster using a
 // Most Recent read. It checks the exact name, UID, Active phase and absence of
 // deletion. A mismatch returns jobledger.ErrDenied.
@@ -67,6 +71,10 @@ type RunTemplateVerifier interface {
 // provenance for the exact protected application image at native admission.
 type TrustedRunTemplateVerifier interface {
 	VerifyTrustedRunTemplate(context.Context, jobledger.Entry, json.RawMessage) error
+}
+
+type ActivatedRunTemplateVerifier interface {
+	VerifyActivatedRunTemplate(context.Context, jobledger.Entry, json.RawMessage) error
 }
 
 // Identity is the username and UID in the API server's authenticated userInfo.

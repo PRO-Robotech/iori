@@ -173,20 +173,27 @@ ALTER TABLE iori_job_ledger.gates
     ADD COLUMN IF NOT EXISTS trusted_policy_generation bigint,
     ADD COLUMN IF NOT EXISTS trusted_policy_id text COLLATE "C",
     ADD COLUMN IF NOT EXISTS trusted_policy_revision text COLLATE "C",
-    ADD COLUMN IF NOT EXISTS trusted_policy_digest text COLLATE "C";
+    ADD COLUMN IF NOT EXISTS trusted_policy_digest text COLLATE "C",
+    ADD COLUMN IF NOT EXISTS activation_bundle_digest text COLLATE "C";
 ALTER TABLE iori_job_ledger.runs
     ADD COLUMN IF NOT EXISTS trusted_policy_generation bigint,
     ADD COLUMN IF NOT EXISTS trusted_policy_id text COLLATE "C",
     ADD COLUMN IF NOT EXISTS trusted_policy_revision text COLLATE "C",
     ADD COLUMN IF NOT EXISTS trusted_policy_digest text COLLATE "C",
     ADD COLUMN IF NOT EXISTS trusted_manifest_digest text COLLATE "C",
-    ADD COLUMN IF NOT EXISTS trusted_usable_until timestamptz;
+    ADD COLUMN IF NOT EXISTS trusted_usable_until timestamptz,
+    ADD COLUMN IF NOT EXISTS activation_bundle_digest text COLLATE "C";
 
 CREATE OR REPLACE FUNCTION iori_job_ledger.guard_gate_base_admission()
 RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
 AS $gate$
 BEGIN
     IF NEW.is_open THEN
+        IF NEW.activation_bundle_digest IS NOT NULL AND
+            (NEW.activation_bundle_digest !~ '^sha256:[0-9a-f]{64}$' OR
+             NEW.activation_bundle_digest IS DISTINCT FROM NEW.barrier_digest) THEN
+            RAISE EXCEPTION 'Job gate activation must match its accepted barrier digest' USING ERRCODE = 'check_violation';
+        END IF;
         IF NEW.trusted_policy_generation IS NOT NULL THEN
             IF NEW.base_policy_generation IS NOT NULL OR NEW.trusted_policy_generation <= 0 OR
                 NEW.trusted_policy_id IS NULL OR NEW.trusted_policy_id !~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' OR
@@ -204,6 +211,7 @@ BEGIN
         NEW.trusted_policy_id := NULL;
         NEW.trusted_policy_revision := NULL;
         NEW.trusted_policy_digest := NULL;
+        NEW.activation_bundle_digest := NULL;
     END IF;
     RETURN NEW;
 END
@@ -221,7 +229,7 @@ BEGIN
     FROM iori_job_ledger.gates AS current
     WHERE (current.installation_id, current.environment_id, current.target_id) =
           (NEW.installation_id, NEW.environment_id, NEW.target_id);
-    IF NOT FOUND THEN
+    IF NOT FOUND OR NEW.activation_bundle_digest IS DISTINCT FROM gate_policy.activation_bundle_digest THEN
         RAISE EXCEPTION 'Job reservation requires its exact policy admission' USING ERRCODE = 'check_violation';
     END IF;
     IF gate_policy.trusted_policy_generation IS NOT NULL THEN
@@ -257,9 +265,9 @@ REVOKE ALL ON FUNCTION iori_job_ledger.guard_gate_base_admission(), iori_job_led
     FROM PUBLIC, iori_job_ledger_runtime;
 GRANT UPDATE (base_policy_generation) ON iori_job_ledger.gates TO iori_job_ledger_runtime;
 GRANT INSERT (base_policy_generation) ON iori_job_ledger.runs TO iori_job_ledger_runtime;
-GRANT UPDATE (trusted_policy_generation, trusted_policy_id, trusted_policy_revision, trusted_policy_digest)
+GRANT UPDATE (trusted_policy_generation, trusted_policy_id, trusted_policy_revision, trusted_policy_digest, activation_bundle_digest)
     ON iori_job_ledger.gates TO iori_job_ledger_runtime;
 GRANT INSERT (trusted_policy_generation, trusted_policy_id, trusted_policy_revision, trusted_policy_digest,
-              trusted_manifest_digest, trusted_usable_until) ON iori_job_ledger.runs TO iori_job_ledger_runtime;
+              trusted_manifest_digest, trusted_usable_until, activation_bundle_digest) ON iori_job_ledger.runs TO iori_job_ledger_runtime;
 
 COMMIT;

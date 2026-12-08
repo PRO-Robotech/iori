@@ -46,6 +46,10 @@ type TrustedJobAdmissionVerifier interface {
 	VerifyTrustedJobAdmission(context.Context, jobledger.PolicyAdmission, jobledger.Key, string, spec.Image) error
 }
 
+type JobActivationVerifier interface {
+	VerifyJobActivation(context.Context, jobledger.PolicyAdmission) error
+}
+
 type ProtectedJobPlanStore interface {
 	PutApprovedJobPlan(context.Context, workloadplans.ApprovedJobPlan) (workloadplans.ApprovedJobPlan, error)
 	FindApprovedJobPlan(context.Context, workloadplans.JobPlanSelection) (*workloadplans.ApprovedJobPlan, error)
@@ -99,7 +103,7 @@ func NewProtectedPlanOwner(cfg ProtectedPlanOwnerConfig) (reader, publisher http
 	}
 	o := &protectedPlanOwner{config: cfg}
 	reader = o.handler(ProtectedPlanPath, []string{cfg.ReaderURI}, maxProtectedPlanRequest, map[string]planOperation{
-		readProtectedPlan: o.read, verifyProtected: o.verify, verifyTrusted: o.verifyTrusted,
+		readProtectedPlan: o.read, verifyProtected: o.verify, verifyTrusted: o.verifyTrusted, verifyActivated: o.verifyActivated,
 	})
 	publisher = o.handler(ProtectedPlanPublishPath, []string{cfg.PublisherURI}, maxProtectedPlanRequest,
 		map[string]planOperation{publishProtectedPlan: o.publish})
@@ -282,17 +286,27 @@ func (o *protectedPlanOwner) verify(ctx context.Context, raw json.RawMessage) (j
 }
 
 func (o *protectedPlanOwner) verifyTrusted(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
-	if o.config.TrustedAdmission == nil {
-		return nil, jobledger.ErrUnavailable
-	}
+	return o.verifyPolicyTemplate(ctx, raw, false)
+}
+
+func (o *protectedPlanOwner) verifyActivated(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
+	return o.verifyPolicyTemplate(ctx, raw, true)
+}
+
+func (o *protectedPlanOwner) verifyPolicyTemplate(ctx context.Context, raw json.RawMessage, activated bool) (json.RawMessage, error) {
 	var request struct {
 		Template json.RawMessage `json:"template"`
 		Policy   json.RawMessage `json:"policy"`
 	}
 	var input templateInput
 	var policy trustedPolicyWire
+	fields := []string{"generation", "id", "revision", "digest", "manifestDigest", "usableUntil"}
+	if activated {
+		fields = append(fields, "activationBundleDigest")
+	}
 	if !decodeObject(raw, &request, "template", "policy") || !decodeExactPlanInput(request.Template, &input) ||
-		!decodeObject(request.Policy, &policy, "generation", "id", "revision", "digest", "manifestDigest", "usableUntil") {
+		!decodeObject(request.Policy, &policy, fields...) || (activated && !sha256Pattern.MatchString(policy.ActivationBundleDigest)) ||
+		(!activated && policy.ID == "") {
 		return nil, jobledger.ErrInvalid
 	}
 	return o.verifyTemplate(ctx, input, &policy)
@@ -337,26 +351,52 @@ func (o *protectedPlanOwner) verifyTemplate(ctx context.Context, input templateI
 	if _, _, err := o.readCurrent(ctx, current); err != nil {
 		return nil, err
 	}
-	if policy != nil {
-		usableUntil, err := time.Parse(time.RFC3339Nano, policy.UsableUntil)
-		if err != nil || usableUntil.UTC().Format(time.RFC3339Nano) != policy.UsableUntil {
-			return nil, jobledger.ErrInvalid
-		}
-		admission := jobledger.PolicyAdmission{Gate: gate, PolicyGeneration: policy.Generation, PolicyID: policy.ID,
-			PolicyRevision: policy.Revision, PolicyDigest: policy.Digest, ManifestDigest: policy.ManifestDigest, UsableUntil: usableUntil}
-		sealed := jobledger.Entry{Ticket: ticket, Admission: admission}
-		launch, ok := jobadmission.ReadProtectedTemplate(record.Plan.PodTemplate, ticket.Key.Address.ApplicationID)
-		if !ok || !protectedPair(launch, gate.Pair) || !sealed.HasTrustedAdmission() || !admission.Fresh(time.Now()) ||
-			launch.Image.Digest != admission.ManifestDigest || record.ManifestDigest != admission.ManifestDigest {
-			return nil, jobledger.ErrDenied
-		}
-		if err := o.config.TrustedAdmission.VerifyTrustedJobAdmission(ctx, admission, ticket.Key, ticket.DefinitionDigest, launch.Image); err != nil {
-			return nil, err
-		}
+	if err := o.confirmTemplatePolicy(ctx, ticket, gate, record, policy); err != nil {
+		return nil, err
 	}
 	return json.Marshal(struct {
 		PodTemplate json.RawMessage `json:"podTemplate"`
 	}{record.Plan.PodTemplate})
+}
+
+func (o *protectedPlanOwner) confirmTemplatePolicy(ctx context.Context, ticket jobledger.Ticket, gate jobledger.Gate,
+	record *workloadplans.ApprovedJobPlan, policy *trustedPolicyWire) error {
+	activation, hasActivation := o.config.Definitions.(JobActivationVerifier)
+	admission := jobledger.PolicyAdmission{Gate: gate}
+	if policy == nil {
+		if hasActivation {
+			return activation.VerifyJobActivation(ctx, admission)
+		}
+		return nil
+	}
+	admission.PolicyGeneration, admission.PolicyID, admission.PolicyRevision = policy.Generation, policy.ID, policy.Revision
+	admission.PolicyDigest, admission.ManifestDigest, admission.ActivationBundleDigest = policy.Digest, policy.ManifestDigest, policy.ActivationBundleDigest
+	if policy.UsableUntil != "" {
+		usableUntil, err := time.Parse(time.RFC3339Nano, policy.UsableUntil)
+		if err != nil || usableUntil.UTC().Format(time.RFC3339Nano) != policy.UsableUntil {
+			return jobledger.ErrInvalid
+		}
+		admission.UsableUntil = usableUntil
+	}
+	entry := jobledger.Entry{Ticket: ticket, Admission: admission}
+	launch, ok := jobadmission.ReadProtectedTemplate(record.Plan.PodTemplate, ticket.Key.Address.ApplicationID)
+	if !ok || !protectedPair(launch, gate.Pair) {
+		return jobledger.ErrDenied
+	}
+	if !admission.Trusted() {
+		if !hasActivation || !entry.HasBaseAdmission() || admission.ActivationBundleDigest == "" {
+			return jobledger.ErrDenied
+		}
+		return activation.VerifyJobActivation(ctx, admission)
+	}
+	if o.config.TrustedAdmission == nil {
+		return jobledger.ErrUnavailable
+	}
+	if !entry.HasTrustedAdmission() || !admission.Fresh(time.Now()) || launch.Image.Digest != admission.ManifestDigest ||
+		record.ManifestDigest != admission.ManifestDigest {
+		return jobledger.ErrDenied
+	}
+	return o.config.TrustedAdmission.VerifyTrustedJobAdmission(ctx, admission, ticket.Key, ticket.DefinitionDigest, launch.Image)
 }
 
 func (o *protectedPlanOwner) readCurrent(ctx context.Context, input planInput) (workloadplans.JobPlanSelection, controllertarget.JobPlanQuery, error) {

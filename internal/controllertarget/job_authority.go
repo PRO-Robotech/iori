@@ -93,6 +93,19 @@ func (a *JobAuthority) AuthorizeGate(ctx context.Context, action jobledger.Actio
 	return err
 }
 
+// ReadOpenActivation returns the authenticated pin for the exact active gate.
+// The caller compares it to the opening already committed by the Job journal.
+func (a *JobAuthority) ReadOpenActivation(ctx context.Context, gate jobledger.Gate) (string, error) {
+	if !gate.Open {
+		return "", jobledger.ErrInvalid
+	}
+	target, err := a.freshJobTarget(ctx, gate, false)
+	if err != nil {
+		return "", err
+	}
+	return jobActivationDigest(gate, target)
+}
+
 // ReadFenceTransition verifies the exact fence attempt against authenticated
 // GetTarget. Only a bound pending policy transition permits a v2 attestation.
 func (a *JobAuthority) ReadFenceTransition(ctx context.Context, gate jobledger.Gate) (*fenceproof.TransitionIntent, error) {
@@ -116,17 +129,17 @@ func (a *JobAuthority) AuthorizeRun(ctx context.Context, gate jobledger.Gate, ke
 }
 
 func (a *JobAuthority) AuthorizeDispatch(ctx context.Context, admission jobledger.PolicyAdmission, key jobledger.Key, definition string) error {
-	_, _, policy, err := a.jobDefinition(ctx, admission.Gate, key, definition)
+	_, _, target, err := a.jobDefinition(ctx, admission.Gate, key, definition)
 	if err != nil {
 		return err
 	}
 	if !admission.Fresh(time.Now()) {
 		return jobledger.ErrStale
 	}
-	if policy.GetTransition() != nil && a.cfg.TransitionBarrier == nil {
+	if target.GetTrustedBuildState().GetTransition() != nil && a.cfg.TransitionBarrier == nil {
 		return jobledger.ErrDenied
 	}
-	return a.confirmJobPolicyAdmission(admission, policy)
+	return a.confirmJobDispatchAdmission(admission, target)
 }
 
 // ReadJobDefinition resolves the current declaration for an independent plan
@@ -164,14 +177,19 @@ func (a *JobAuthority) ReadCurrentJobDefinition(ctx context.Context, component s
 }
 
 func (a *JobAuthority) Plan(ctx context.Context, gate jobledger.Gate, key jobledger.Key, definition string) (jobledger.Plan, jobledger.PolicyAdmission, error) {
-	query, imageDigest, policy, err := a.jobDefinition(ctx, gate, key, definition)
+	query, imageDigest, target, err := a.jobDefinition(ctx, gate, key, definition)
 	if err != nil {
 		return jobledger.Plan{}, jobledger.PolicyAdmission{}, err
 	}
+	policy := target.GetTrustedBuildState()
 	if policy.GetTransition() != nil && a.cfg.TransitionBarrier == nil {
 		return jobledger.Plan{}, jobledger.PolicyAdmission{}, jobledger.ErrDenied
 	}
 	admission, err := a.jobPolicyAdmission(gate, policy)
+	if err != nil {
+		return jobledger.Plan{}, jobledger.PolicyAdmission{}, err
+	}
+	admission.ActivationBundleDigest, err = jobActivationDigest(gate, target)
 	if err != nil {
 		return jobledger.Plan{}, jobledger.PolicyAdmission{}, err
 	}
@@ -194,26 +212,25 @@ func (a *JobAuthority) Plan(ctx context.Context, gate jobledger.Gate, key jobled
 		plan.ImageDigest != imageDigest || len(plan.PodTemplate) == 0 {
 		return jobledger.Plan{}, jobledger.PolicyAdmission{}, jobledger.ErrUnavailable
 	}
-	if admission.Trusted() {
+	if admission.Trusted() || admission.ActivationBundleDigest != "" {
 		launch, ok := jobadmission.ReadProtectedTemplate(plan.PodTemplate, gate.Scope.Address.ApplicationID)
 		if !ok || launch.Generation != strconv.FormatInt(gate.Pair.Generation, 10) || launch.Revision != strconv.FormatInt(gate.Pair.Revision, 10) {
 			return jobledger.Plan{}, jobledger.PolicyAdmission{}, jobledger.ErrDenied
 		}
-		policy = proto.CloneOf(policy)
-		until, err := a.checkTrustedJobImage(ctx, key, current, policy, launch.Image)
-		if err != nil {
-			return jobledger.Plan{}, jobledger.PolicyAdmission{}, err
+		if admission.Trusted() {
+			policy = proto.CloneOf(policy)
+			until, err := a.checkTrustedJobImage(ctx, key, current, policy, launch.Image)
+			if err != nil {
+				return jobledger.Plan{}, jobledger.PolicyAdmission{}, err
+			}
+			admission.ManifestDigest, admission.UsableUntil = launch.Image.Digest, until
 		}
-		admission.ManifestDigest, admission.UsableUntil = launch.Image.Digest, until
 	}
 	readback, err := a.freshJobTarget(ctx, gate, false)
 	if err != nil {
 		return jobledger.Plan{}, jobledger.PolicyAdmission{}, err
 	}
-	if err := a.confirmJobPolicyAdmission(admission, readback.GetTrustedBuildState()); err != nil {
-		return jobledger.Plan{}, jobledger.PolicyAdmission{}, err
-	}
-	if err := a.checkJobPublishedTransition(gate, readback); err != nil {
+	if err := a.confirmJobDispatchAdmission(admission, readback); err != nil {
 		return jobledger.Plan{}, jobledger.PolicyAdmission{}, err
 	}
 	if admission.Trusted() && (!proto.Equal(policy, readback.GetTrustedBuildState()) || !admission.Fresh(time.Now())) {
@@ -226,29 +243,29 @@ func (a *JobAuthority) Plan(ctx context.Context, gate jobledger.Gate, key jobled
 	return plan, admission, nil
 }
 
-func (a *JobAuthority) jobDefinition(ctx context.Context, gate jobledger.Gate, key jobledger.Key, definition string) (JobPlanQuery, string, *ioriv1.TrustedBuildState, error) {
+func (a *JobAuthority) jobDefinition(ctx context.Context, gate jobledger.Gate, key jobledger.Key, definition string) (JobPlanQuery, string, verifiedJobTarget, error) {
 	if !gate.Open || key.InstallationID != gate.Scope.InstallationID || key.Address != gate.Scope.Address {
-		return JobPlanQuery{}, "", nil, jobledger.ErrDenied
+		return JobPlanQuery{}, "", verifiedJobTarget{}, jobledger.ErrDenied
 	}
 	if gate.Pair.Revision < 1 || !componentPattern.MatchString(key.ComponentID) ||
 		!subjectPattern.MatchString(key.RunKey) || !digestPattern.MatchString(definition) {
-		return JobPlanQuery{}, "", nil, jobledger.ErrInvalid
+		return JobPlanQuery{}, "", verifiedJobTarget{}, jobledger.ErrInvalid
 	}
 	target, err := a.freshJobTarget(ctx, gate, false)
 	if err != nil {
-		return JobPlanQuery{}, "", nil, err
+		return JobPlanQuery{}, "", verifiedJobTarget{}, err
 	}
 	query, digest, err := selectJobDefinition(gate, key.ComponentID, target.current, target.inventory)
 	if err != nil {
-		return JobPlanQuery{}, "", nil, err
+		return JobPlanQuery{}, "", verifiedJobTarget{}, err
 	}
 	if query.Key != key {
-		return JobPlanQuery{}, "", nil, jobledger.ErrDenied
+		return JobPlanQuery{}, "", verifiedJobTarget{}, jobledger.ErrDenied
 	}
 	if query.DefinitionDigest != definition {
-		return JobPlanQuery{}, "", nil, jobledger.ErrConflict
+		return JobPlanQuery{}, "", verifiedJobTarget{}, jobledger.ErrConflict
 	}
-	return query, digest, target.GetTrustedBuildState(), nil
+	return query, digest, target, nil
 }
 
 func selectJobDefinition(gate jobledger.Gate, componentID string, current *ioriv1.SpecSnapshot, inventory []store.FenceTarget) (JobPlanQuery, string, error) {

@@ -17,6 +17,44 @@ import (
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
+func TestJobOwnerReadOpenMatchesWALActivation(t *testing.T) {
+	owner, journal, backend, open, key := newJobFixture(t)
+	closed := open
+	closed.Open = false
+	activation := "sha256:" + strings.Repeat("a", 64)
+	journal.activation = activation
+	owner.authority = jobOpenActivationFixture{activation: activation}
+	if accepted, err := owner.ReadOpen(t.Context(), closed); err != nil || accepted != open {
+		t.Fatalf("exact opening = %+v, %v", accepted, err)
+	}
+	owner.authority = jobOpenActivationFixture{activation: "sha256:" + strings.Repeat("b", 64)}
+	if _, err := owner.ReadOpen(t.Context(), closed); !errors.Is(err, ErrStale) {
+		t.Fatalf("different accepted digest returned an opening: %v", err)
+	}
+	plan, _, err := (fixtureAuthority{}).Plan(t.Context(), open, key, fixtureDefinition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket, _, err := renderTicket(open, key, fixtureDefinition, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settled := Entry{Ticket: ticket, State: Created, Object: Physical{UID: "previous-job", Kind: PhysicalRun}}
+	journal.entry = &settled
+	if entry, err := owner.Start(t.Context(), open, key, fixtureDefinition); err != nil || entry != settled || backend.starts.Load() != 0 {
+		t.Fatalf("historical run was not read back: %+v, %v", entry, err)
+	}
+}
+
+type jobOpenActivationFixture struct {
+	fixtureAuthority
+	activation string
+}
+
+func (a jobOpenActivationFixture) ReadOpenActivation(context.Context, Gate) (string, error) {
+	return a.activation, nil
+}
+
 func TestOwnerSealsNameBeforeDelayedJobCreate(t *testing.T) {
 	owner, _, backend, gate, key := newJobFixture(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -243,6 +281,7 @@ func successor(gate Gate) Gate {
 type fixtureJournal struct {
 	mu                              sync.Mutex
 	gate                            Gate
+	activation                      string
 	entry                           *Entry
 	loseReservation, loseFenceClaim bool
 }
@@ -262,6 +301,15 @@ func (j *fixtureJournal) ReadGate(context.Context, Scope) (*Gate, error) {
 	defer j.mu.Unlock()
 	gate := j.gate
 	return &gate, nil
+}
+
+func (j *fixtureJournal) ReadOpenActivation(_ context.Context, gate Gate) (string, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if gate != j.gate || !gate.Open {
+		return "", ErrStale
+	}
+	return j.activation, nil
 }
 
 func (j *fixtureJournal) ReadClosedFence(_ context.Context, gate Gate) (ClosedFence, error) {
@@ -326,6 +374,7 @@ func (j *fixtureJournal) Open(_ context.Context, gate Gate, permit OpeningPermit
 	}
 	gate.Open = true
 	j.gate = gate
+	j.activation = permit.Admission.ActivationBundleDigest
 	return gate, nil
 }
 
@@ -443,6 +492,8 @@ func (a *failingSealAuthority) AuthorizeGate(_ context.Context, action Action, _
 }
 
 func (fixtureAuthority) AuthorizeGate(context.Context, Action, Gate) error { return nil }
+
+func (fixtureAuthority) ReadOpenActivation(context.Context, Gate) (string, error) { return "", nil }
 
 func (fixtureAuthority) ReadFenceTransition(context.Context, Gate) (*fenceproof.TransitionIntent, error) {
 	return nil, nil

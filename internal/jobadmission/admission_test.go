@@ -29,13 +29,22 @@ const (
 type document = map[string]any
 
 type evidence struct {
-	reservation  *jobledger.Entry
-	namespaceErr error
-	ticketErr    error
-	templateErr  error
-	reservations int
-	namespaces   int
-	templates    int
+	reservation   *jobledger.Entry
+	namespaceErr  error
+	ticketErr     error
+	templateErr   error
+	activation    string
+	activationErr error
+	reservations  int
+	namespaces    int
+	templates     int
+}
+
+func (e *evidence) ReadOpenActivation(_ context.Context, gate jobledger.Gate) (string, error) {
+	if e.reservation == nil || e.reservation.Admission.Gate != gate {
+		return "", jobledger.ErrStale
+	}
+	return e.activation, e.activationErr
 }
 
 func (e *evidence) ReadSlot(_ context.Context, s jobledger.Slot) (*jobledger.Entry, error) {

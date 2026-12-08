@@ -63,8 +63,8 @@ const (
 	postgresGateGuardSHA256     = "b8d700e02a82d2e2d86b1d8c16adace4f73aebe724a4f8d4f67ef6ed0b6fcfa1"
 	postgresRunGuardSHA256      = "e4079f7bd72fdc56ca448337a76a1e5b7898c7ab84ebb9d066ba32b23bd6f852"
 	postgresOutcomeGuardSHA256  = "860b1bfe840f2a191c7b5ad2b4f015eb72627e4f82620e69ab5ca751c00ca95d"
-	postgresGateBaseGuardSHA256 = "cb6f810d651f030beab420660de27bde704bbb44f1cef54bf795875f08edeede"
-	postgresRunBaseGuardSHA256  = "f0ba35ee52cfaf6035b9afffa4eea52a568300e61735e4756b968e6f088c01ef"
+	postgresGateBaseGuardSHA256 = "873fc43659b0510cd18ef2e6aef9e20454444aca8f557168119aee10ee3e6535"
+	postgresRunBaseGuardSHA256  = "62890b91e58c2f31bccc57f733618606af3ecc35f4864ba7ee03844510d9b8d4"
 )
 
 func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
@@ -72,7 +72,7 @@ func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
 		SELECT c.oid, c.relname, c.relowner,
 			CASE c.relname WHEN 'gates' THEN ARRAY['generation','revision','targets_digest','controller_id','is_open',
 				'fence_ready_at','barrier_expires_at','barrier_digest','base_policy_generation',
-				'trusted_policy_generation','trusted_policy_id','trusted_policy_revision','trusted_policy_digest']
+				'trusted_policy_generation','trusted_policy_id','trusted_policy_revision','trusted_policy_digest','activation_bundle_digest']
 			WHEN 'runs' THEN ARRAY['state','object_uid','fence_claimed']
 			ELSE ARRAY[]::text[] END AS writable
 		FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
@@ -87,7 +87,8 @@ func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
 		('trusted_policy_generation', 'bigint'::regtype, 0::oid),
 		('trusted_policy_id', 'text'::regtype, 'pg_catalog."C"'::regcollation::oid),
 		('trusted_policy_revision', 'text'::regtype, 'pg_catalog."C"'::regcollation::oid),
-		('trusted_policy_digest', 'text'::regtype, 'pg_catalog."C"'::regcollation::oid)
+		('trusted_policy_digest', 'text'::regtype, 'pg_catalog."C"'::regcollation::oid),
+		('activation_bundle_digest', 'text'::regtype, 'pg_catalog."C"'::regcollation::oid)
 	), expected_admission_columns(relation, name, datatype, collation_id) AS (
 		SELECT 'gates', name, datatype, collation_id FROM expected_gate_columns
 		UNION ALL SELECT 'gates', name, datatype, collation_id FROM expected_policy_columns

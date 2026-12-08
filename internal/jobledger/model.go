@@ -71,7 +71,8 @@ type OpeningPermit struct {
 }
 
 func (p OpeningPermit) valid() bool {
-	return p.ExpiresAt.Unix() > 0 && p.ExpiresAt.Nanosecond() == 0 && digestPattern.MatchString(p.BarrierDigest)
+	return p.ExpiresAt.Unix() > 0 && p.ExpiresAt.Nanosecond() == 0 && digestPattern.MatchString(p.BarrierDigest) &&
+		(p.Admission.ActivationBundleDigest == "" || p.Admission.ActivationBundleDigest == p.BarrierDigest)
 }
 
 type Key struct {
@@ -100,6 +101,7 @@ type PolicyAdmission struct {
 	Gate                                   Gate
 	PolicyGeneration                       int64
 	PolicyID, PolicyRevision, PolicyDigest string
+	ActivationBundleDigest                 string
 	ManifestDigest                         string
 	UsableUntil                            time.Time
 }
@@ -133,7 +135,8 @@ func (a PolicyAdmission) epoch() PolicyAdmission {
 }
 
 func (a PolicyAdmission) validEpoch() bool {
-	if !a.Gate.valid() || a.PolicyGeneration < 0 {
+	if !a.Gate.valid() || a.PolicyGeneration < 0 ||
+		(a.ActivationBundleDigest != "" && !digestPattern.MatchString(a.ActivationBundleDigest)) {
 		return false
 	}
 	if !a.Trusted() {
@@ -186,6 +189,7 @@ func (e Entry) HasTrustedAdmission() bool {
 type Journal interface {
 	Read(context.Context, Key) (*Entry, error)
 	ReadGate(context.Context, Scope) (*Gate, error)
+	ReadOpenActivation(context.Context, Gate) (string, error)
 	ReadClosedFence(context.Context, Gate) (ClosedFence, error)
 	Reserve(context.Context, Ticket, PolicyAdmission) (Entry, bool, error)
 	Resolve(context.Context, Ticket, Physical) (Entry, error)
@@ -230,6 +234,7 @@ type Plan struct {
 // AuthorizeRun also serves readback and historical outcome authorization.
 type Authority interface {
 	AuthorizeGate(context.Context, Action, Gate) error
+	ReadOpenActivation(context.Context, Gate) (string, error)
 	ReadFenceTransition(context.Context, Gate) (*fenceproof.TransitionIntent, error)
 	AuthorizeOpen(context.Context, Gate, BarrierSubmission) (OpeningPermit, error)
 	AuthorizeRun(context.Context, Gate, Key, string) error

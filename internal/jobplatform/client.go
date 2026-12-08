@@ -24,6 +24,7 @@ const (
 	verifyRun         = "verifyRunTemplate"
 	verifyProtected   = "verifyProtectedRunTemplate"
 	verifyTrusted     = "verifyTrustedRunTemplate"
+	verifyActivated   = "verifyActivatedRunTemplate"
 	confirmRun        = "confirmOutcome"
 	clockSkew         = 2 * time.Second
 	maxReceiptAge     = 10 * time.Second

@@ -422,7 +422,7 @@ func TestJobAuthorityVerifiesTrustedNativeManifestAndRechecksEpoch(t *testing.T)
 }
 
 func TestJobAuthorityOpensPublishedReturnToBaseWithAcceptedProofs(t *testing.T) {
-	cfg, target, gate, _, _ := jobAuthorityFixture(t)
+	cfg, target, gate, key, definition := jobAuthorityFixture(t)
 	journal, checkpoint, _ := jobBarrierFixture(t, &cfg, gate)
 	state := target.TrustedBuildState
 	state.Generation, state.TransitionOpen = 2, proto.Bool(false)
@@ -475,12 +475,28 @@ func TestJobAuthorityOpensPublishedReturnToBaseWithAcceptedProofs(t *testing.T) 
 		t.Fatalf("ordinary proofs allowed exact return-to-base opening = %v", err)
 	}
 	permit, err := authority.AuthorizeOpen(t.Context(), gate, transition)
-	if err != nil || permit.BarrierDigest != bundle || permit.Admission != (jobledger.PolicyAdmission{Gate: gate, PolicyGeneration: 2}) {
+	if err != nil || permit.BarrierDigest != bundle || permit.Admission != (jobledger.PolicyAdmission{Gate: gate, PolicyGeneration: 2, ActivationBundleDigest: bundle}) {
 		t.Fatalf("accepted transition proofs did not open exact base epoch: %+v, %v", permit, err)
 	}
 	target.ActiveTrustedBuildBarrier.ExpiresAt = timestamppb.New(now.Add(4 * time.Minute))
 	if _, err := authority.AuthorizeOpen(t.Context(), gate, transition); !errors.Is(err, jobledger.ErrDenied) {
 		t.Fatalf("different accepted expiry opened the gate = %v", err)
+	}
+	admission := permit.Admission
+	admission.Gate.Open = true
+	target.ActiveTrustedBuildBarrier.ExpiresAt = timestamppb.New(now.Add(-time.Minute))
+	if pin, err := authority.ReadOpenActivation(t.Context(), admission.Gate); err != nil || pin != bundle {
+		t.Fatalf("durable activation not readable after proof expiry = %q, %v", pin, err)
+	}
+	if err := authority.AuthorizeDispatch(t.Context(), admission, key, definition); err != nil {
+		t.Fatalf("active base dispatch with exact accepted digest = %v", err)
+	}
+	target.ActiveTrustedBuildBarrier.BundleDigest = jobAuthorityDigest
+	if err := authority.AuthorizeDispatch(t.Context(), admission, key, definition); !errors.Is(err, jobledger.ErrStale) {
+		t.Fatalf("changed accepted digest authorized dispatch = %v", err)
+	}
+	if err := authority.VerifyJobActivation(t.Context(), admission); !errors.Is(err, jobledger.ErrStale) {
+		t.Fatalf("changed accepted digest authorized webhook = %v", err)
 	}
 }
 

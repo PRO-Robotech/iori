@@ -170,12 +170,13 @@ type trustedTemplateInput struct {
 }
 
 type trustedPolicyWire struct {
-	Generation     int64  `json:"generation,string"`
-	ID             string `json:"id"`
-	Revision       string `json:"revision"`
-	Digest         string `json:"digest"`
-	ManifestDigest string `json:"manifestDigest"`
-	UsableUntil    string `json:"usableUntil"`
+	Generation             int64  `json:"generation,string"`
+	ID                     string `json:"id"`
+	Revision               string `json:"revision"`
+	Digest                 string `json:"digest"`
+	ManifestDigest         string `json:"manifestDigest"`
+	UsableUntil            string `json:"usableUntil"`
+	ActivationBundleDigest string `json:"activationBundleDigest,omitempty"`
 }
 
 type templateShape struct {
@@ -218,12 +219,31 @@ func (c *Client) VerifyRunTemplate(ctx context.Context, ticket jobledger.Ticket,
 // VerifyTrustedRunTemplate requires current policy and provenance for the exact
 // approved template. It uses a dedicated operation on the protected plan owner.
 func (c *Client) VerifyTrustedRunTemplate(ctx context.Context, entry jobledger.Entry, raw json.RawMessage) error {
+	if !entry.HasTrustedAdmission() || entry.Admission.ActivationBundleDigest != "" {
+		return jobledger.ErrDenied
+	}
+	return c.verifyPolicyTemplate(ctx, entry, raw)
+}
+
+// VerifyActivatedRunTemplate checks the approved template against the active
+// accepted mixed bundle, including protected provenance when required.
+func (c *Client) VerifyActivatedRunTemplate(ctx context.Context, entry jobledger.Entry, raw json.RawMessage) error {
+	if entry.Admission.ActivationBundleDigest == "" || (!entry.HasBaseAdmission() && !entry.HasTrustedAdmission()) {
+		return jobledger.ErrDenied
+	}
+	return c.verifyPolicyTemplate(ctx, entry, raw)
+}
+
+func (c *Client) verifyPolicyTemplate(ctx context.Context, entry jobledger.Entry, raw json.RawMessage) error {
 	a := entry.Admission
-	if c == nil || !c.protectedLaunch || !entry.HasTrustedAdmission() || !a.Fresh(time.Now()) {
+	if c == nil || !c.protectedLaunch || !a.Fresh(time.Now()) {
 		return jobledger.ErrDenied
 	}
 	policy := trustedPolicyWire{Generation: a.PolicyGeneration, ID: a.PolicyID, Revision: a.PolicyRevision,
-		Digest: a.PolicyDigest, ManifestDigest: a.ManifestDigest, UsableUntil: a.UsableUntil.UTC().Format(time.RFC3339Nano)}
+		Digest: a.PolicyDigest, ManifestDigest: a.ManifestDigest, ActivationBundleDigest: a.ActivationBundleDigest}
+	if a.Trusted() {
+		policy.UsableUntil = a.UsableUntil.UTC().Format(time.RFC3339Nano)
+	}
 	return c.verifyRunTemplate(ctx, entry.Ticket, raw, &policy)
 }
 
@@ -266,10 +286,13 @@ func (c *Client) verifyProtectedTemplate(ctx context.Context, ticket jobledger.T
 	operation := verifyProtected
 	var payload any = input
 	if policy != nil {
-		if policy.ManifestDigest != actual.Image.Digest {
+		if policy.ID != "" && policy.ManifestDigest != actual.Image.Digest {
 			return jobledger.ErrDenied
 		}
 		operation, payload = verifyTrusted, trustedTemplateInput{Template: input, Policy: *policy}
+		if policy.ActivationBundleDigest != "" {
+			operation = verifyActivated
+		}
 	}
 	reply, err := c.read(ctx, operation, payload, true)
 	if err != nil {

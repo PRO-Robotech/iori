@@ -33,6 +33,10 @@ func (a *JobAuthority) AuthorizeOpen(ctx context.Context, gate jobledger.Gate, s
 	if err != nil {
 		return jobledger.OpeningPermit{}, err
 	}
+	activation, err := jobActivationDigest(gate, target)
+	if err != nil {
+		return jobledger.OpeningPermit{}, err
+	}
 	inventory := target.inventory
 	if a.cfg.Barrier == nil || a.cfg.ClosedFences == nil {
 		return jobledger.OpeningPermit{}, jobledger.ErrUnavailable
@@ -51,10 +55,7 @@ func (a *JobAuthority) AuthorizeOpen(ctx context.Context, gate jobledger.Gate, s
 	// Bind that checkpoint as well as Iori's complete current target inventory.
 	self := store.FenceTarget{Kind: "jobs", TargetID: gate.Scope.TargetID}
 	proofPin := target.GetActiveTrustedBuildBarrier()
-	if target.GetTrustedBuildState().GetTransition() != nil {
-		if proofPin.GetExpiresAt() == nil || proofPin.GetExpiresAt().CheckValid() != nil {
-			return jobledger.OpeningPermit{}, jobledger.ErrDenied
-		}
+	if activation != "" {
 		verified, err := verifyPublishedTransitionBarrier(time.Now(), transitionOpeningRequest{
 			target: target.ControllerTarget, installation: gate.Scope.InstallationID, address: gate.Scope.Address, controller: gate.ControllerID,
 			activation: transitionActivation{operationID: proofPin.GetOperationId(), bundleDigest: proofPin.GetBundleDigest()},
@@ -73,10 +74,8 @@ func (a *JobAuthority) AuthorizeOpen(ctx context.Context, gate jobledger.Gate, s
 			!proto.Equal(proofPin, readback.GetActiveTrustedBuildBarrier()) || !time.Now().Before(verified.expiresAt) {
 			return jobledger.OpeningPermit{}, jobledger.ErrStale
 		}
+		admission.ActivationBundleDigest = verified.bundleDigest
 		return jobledger.OpeningPermit{ExpiresAt: verified.expiresAt, BarrierDigest: verified.bundleDigest, Admission: admission}, nil
-	}
-	if proofPin != nil {
-		return jobledger.OpeningPermit{}, jobledger.ErrDenied
 	}
 	proofs := slices.Clone(submission.Proofs)
 	if !slices.ContainsFunc(proofs, func(proof fenceproof.Proof) bool {

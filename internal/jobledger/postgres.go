@@ -37,8 +37,8 @@ const ticketColumns = runKeyColumns + `, account_id, project_id, application_id,
 	cluster_id, object_namespace, namespace_uid, object_name, run_marker, fence_marker`
 const insertRun = `INSERT INTO iori_job_ledger.runs (` + ticketColumns + `, base_policy_generation)
 	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)`
-const insertTrustedRun = `INSERT INTO iori_job_ledger.runs (` + ticketColumns + `, ` + policyColumns + `, trusted_manifest_digest, trusted_usable_until)
-	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29)`
+const insertPolicyRun = `INSERT INTO iori_job_ledger.runs (` + ticketColumns + `, ` + policyColumns + `, trusted_manifest_digest, trusted_usable_until)
+	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)`
 const entryColumns = ticketColumns + `, state, object_uid, fence_claimed, ` + policyColumns + `, trusted_manifest_digest, trusted_usable_until`
 const gateKeyColumns = `installation_id, environment_id, target_id`
 const gateKeyPredicate = `installation_id = $1 AND environment_id = $2 AND target_id = $3`
@@ -135,17 +135,22 @@ func (s *Postgres) Reserve(ctx context.Context, ticket Ticket, admission PolicyA
 			if opening != admission.epoch() {
 				return ErrStale
 			}
-		} else if admission.Trusted() {
+		} else if admission.Trusted() || admission.ActivationBundleDigest != "" {
 			return ErrStale
 		}
 		query := insertRun
 		args := append(postgresTicketArgs(ticket), admission.PolicyGeneration)
+		if admission.Trusted() || admission.ActivationBundleDigest != "" {
+			query = insertPolicyRun
+			args = append(postgresTicketArgs(ticket), postgresPolicyArgs(admission)...)
+			if !admission.Trusted() {
+				args = append(args, nil, nil)
+			}
+		}
 		if admission.Trusted() {
 			if err := checkPostgresTrustedDeadline(ctx, tx, admission.UsableUntil); err != nil {
 				return err
 			}
-			query = insertTrustedRun
-			args = append(postgresTicketArgs(ticket), postgresPolicyArgs(admission)...)
 			args = append(args, admission.ManifestDigest, admission.UsableUntil)
 		}
 		row, err := tx.Exec(ctx, query+` ON CONFLICT DO NOTHING`, args...)
@@ -381,7 +386,7 @@ func (s *Postgres) Open(ctx context.Context, gate Gate, permit OpeningPermit) (G
 		}
 		const query = `UPDATE iori_job_ledger.gates SET is_open = true, barrier_expires_at = $12, barrier_digest = $13,
 				base_policy_generation = $14, trusted_policy_generation = $15, trusted_policy_id = $16,
-				trusted_policy_revision = $17, trusted_policy_digest = $18
+				trusted_policy_revision = $17, trusted_policy_digest = $18, activation_bundle_digest = $19
 			WHERE ` + gateEpochPredicate + ` AND NOT is_open AND fence_ready_at IS NOT NULL
 			AND $12::timestamptz > pg_catalog.clock_timestamp()`
 		args := append(postgresGateEpochArgs(gate), permit.ExpiresAt, permit.BarrierDigest)
@@ -512,7 +517,7 @@ func readPostgresGateRecord(ctx context.Context, tx pgx.Tx, scope Scope) (*postg
 	err := tx.QueryRow(ctx, query, postgresGateKeyArgs(scope)...).Scan(&gate.Scope.InstallationID, &address.EnvironmentID,
 		&gate.Scope.TargetID, &gate.Scope.OwnerID, &address.AccountID, &address.ProjectID, &address.ApplicationID,
 		&gate.Pair.Generation, &gate.Pair.Revision, &gate.Pair.TargetsDigest, &gate.ControllerID, &gate.Open,
-		&gate.fenceReadyAt, &expiresAt, &digest, &policy.base, &policy.trusted, &policy.id, &policy.revision, &policy.digest)
+		&gate.fenceReadyAt, &expiresAt, &digest, &policy.base, &policy.trusted, &policy.id, &policy.revision, &policy.digest, &policy.activation)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -557,7 +562,7 @@ func scanPostgresEntry(row pgx.Row) (Entry, error) {
 		&ticket.Pair.Generation, &ticket.Pair.Revision, &ticket.Pair.TargetsDigest, &ticket.ControllerID,
 		&ticket.DefinitionDigest, &ticket.ChangeDigest, &ticket.ImageDigest, &slot.ClusterID, &slot.Namespace, &slot.NamespaceUID,
 		&slot.Name, &ticket.RunMarker, &ticket.FenceMarker, &entry.State, &uid, &entry.FenceClaimed,
-		&policy.base, &policy.trusted, &policy.id, &policy.revision, &policy.digest, &policy.manifest, &policy.until)
+		&policy.base, &policy.trusted, &policy.id, &policy.revision, &policy.digest, &policy.activation, &policy.manifest, &policy.until)
 	if err != nil {
 		return Entry{}, err
 	}

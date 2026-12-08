@@ -75,19 +75,29 @@ func (h *handler) validateCreate(ctx context.Context, job object) *status {
 	if command != entry.Ticket.RunMarker {
 		return forbidden("the Job run requires its exact permit and application identity")
 	}
-	if entry.Admission.Trusted() {
-		verifier, ok := h.cfg.RunTemplates.(TrustedRunTemplateVerifier)
-		if !h.cfg.ProtectedLaunch || !ok || !entry.HasTrustedAdmission() || !entry.Admission.Fresh(time.Now()) {
-			return forbidden("the Job run requires its current trusted image approval")
+	if entry.Admission.Trusted() || entry.Admission.ActivationBundleDigest != "" {
+		if !h.cfg.ProtectedLaunch || (!entry.HasTrustedAdmission() && !entry.HasBaseAdmission()) || !entry.Admission.Fresh(time.Now()) {
+			return forbidden("the Job run requires its active policy admission")
 		}
 		launch, ok := ReadProtectedTemplate(template, entry.Ticket.Key.Address.ApplicationID)
-		if !ok || launch.Image.Digest != entry.Admission.ManifestDigest ||
+		if !ok || (entry.Admission.Trusted() && launch.Image.Digest != entry.Admission.ManifestDigest) ||
 			launch.Generation != strconv.FormatInt(entry.Ticket.Pair.Generation, 10) ||
 			launch.Revision != strconv.FormatInt(entry.Ticket.Pair.Revision, 10) {
-			return forbidden("the Job run requires its current trusted image approval")
+			return forbidden("the Job run requires its active policy admission")
 		}
-		if err := verifier.VerifyTrustedRunTemplate(ctx, *entry, template); err != nil {
-			return checkEvidence(err, "the current trusted image and approved run template")
+		if err := h.verifyPolicyTemplate(ctx, *entry, template); err != nil {
+			return checkEvidence(err, "the current policy and approved run template")
+		}
+		reader, ok := h.cfg.Reservations.(ActivationReader)
+		if !ok {
+			return forbidden("the Job run requires a confirmed open gate")
+		}
+		activation, err := reader.ReadOpenActivation(ctx, entry.Admission.Gate)
+		if err != nil {
+			return checkEvidence(err, "the open Job gate")
+		}
+		if activation != entry.Admission.ActivationBundleDigest {
+			return forbidden("the Job reservation differs from its accepted activation bundle")
 		}
 		if !entry.Admission.Fresh(time.Now()) {
 			return forbidden("the Job run's trusted image approval expired")
@@ -101,6 +111,17 @@ func (h *handler) validateCreate(ctx context.Context, job object) *status {
 		return checkEvidence(err, "the approved run template")
 	}
 	return nil
+}
+
+func (h *handler) verifyPolicyTemplate(ctx context.Context, entry jobledger.Entry, template json.RawMessage) error {
+	if entry.Admission.ActivationBundleDigest != "" {
+		if verifier, ok := h.cfg.RunTemplates.(ActivatedRunTemplateVerifier); ok {
+			return verifier.VerifyActivatedRunTemplate(ctx, entry, template)
+		}
+	} else if verifier, ok := h.cfg.RunTemplates.(TrustedRunTemplateVerifier); ok {
+		return verifier.VerifyTrustedRunTemplate(ctx, entry, template)
+	}
+	return jobledger.ErrDenied
 }
 
 func (h *handler) matchesRunTemplate(raw json.RawMessage, ticket jobledger.Ticket) bool {

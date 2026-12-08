@@ -76,16 +76,21 @@ func (o *Owner) ReadOpen(ctx context.Context, gate Gate) (Gate, error) {
 	if !o.validGate(gate, false) {
 		return Gate{}, ErrInvalid
 	}
-	if err := o.authority.AuthorizeGate(ctx, ReadOpenGate, gate); err != nil {
-		return Gate{}, err
-	}
 	accepted := gate
 	accepted.Open = true
-	if err := o.checkGate(ctx, accepted); err != nil {
+	activation, err := o.authority.ReadOpenActivation(ctx, accepted)
+	if err != nil {
 		return Gate{}, err
 	}
-	if err := o.authority.AuthorizeGate(ctx, ReadOpenGate, gate); err != nil {
+	if err := o.checkOpenActivation(ctx, accepted, activation); err != nil {
 		return Gate{}, err
+	}
+	readback, err := o.authority.ReadOpenActivation(ctx, accepted)
+	if err != nil {
+		return Gate{}, err
+	}
+	if readback != activation {
+		return Gate{}, ErrStale
 	}
 	return accepted, nil
 }
@@ -160,7 +165,7 @@ func (o *Owner) Start(ctx context.Context, gate Gate, key Key, definition string
 		if err := o.authority.AuthorizeDispatch(ctx, admission, key, definition); err != nil {
 			return Entry{}, err
 		}
-		if err := o.checkGate(ctx, gate); err != nil {
+		if err := o.checkOpenActivation(ctx, gate, admission.ActivationBundleDigest); err != nil {
 			return Entry{}, err
 		}
 		if !admission.Fresh(time.Now()) {
@@ -171,6 +176,17 @@ func (o *Owner) Start(ctx context.Context, gate Gate, key Key, definition string
 		_ = o.backend.Create(ctx, ticket, pod)
 	}
 	return o.recognizeRun(ctx, gate, entry)
+}
+
+func (o *Owner) checkOpenActivation(ctx context.Context, gate Gate, expected string) error {
+	actual, err := o.journal.ReadOpenActivation(ctx, gate)
+	if err != nil {
+		return err
+	}
+	if actual != expected {
+		return ErrStale
+	}
+	return nil
 }
 
 // Seal allocates the one-way, suspended occupant of an unresolved old slot.

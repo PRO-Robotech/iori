@@ -7,6 +7,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestPostgresJobTrustedReservationRequiresExactFreshPolicy(t *testing.T) {
@@ -21,7 +23,8 @@ func TestPostgresJobTrustedReservationRequiresExactFreshPolicy(t *testing.T) {
 	}
 	checkpointPostgresJobGate(t, first, gate)
 	permit := postgresJobTestOpeningPermit(gate)
-	permit.Admission = PolicyAdmission{Gate: gate, PolicyGeneration: 3, PolicyID: "supply-chain", PolicyRevision: "p2", PolicyDigest: postgresJobTestDigest("b")}
+	permit.Admission = PolicyAdmission{Gate: gate, PolicyGeneration: 3, PolicyID: "supply-chain", PolicyRevision: "p2",
+		PolicyDigest: postgresJobTestDigest("b"), ActivationBundleDigest: permit.BarrierDigest}
 	open, err := first.Open(ctx, gate, permit)
 	if err != nil {
 		t.Fatal(err)
@@ -30,6 +33,9 @@ func TestPostgresJobTrustedReservationRequiresExactFreshPolicy(t *testing.T) {
 	admission.Gate = open
 	admission.ManifestDigest = postgresJobTestDigest("c")
 	admission.UsableUntil = time.Now().Add(time.Minute).UTC().Truncate(time.Microsecond)
+	if activation, err := second.ReadOpenActivation(ctx, open); err != nil || activation != permit.BarrierDigest {
+		t.Fatalf("WAL-visible activation = %q, %v", activation, err)
+	}
 	for _, test := range []struct {
 		name string
 		edit func(*PolicyAdmission)
@@ -37,6 +43,8 @@ func TestPostgresJobTrustedReservationRequiresExactFreshPolicy(t *testing.T) {
 		{"same generation with base admission", func(a *PolicyAdmission) { *a = PolicyAdmission{Gate: open, PolicyGeneration: a.PolicyGeneration} }},
 		{"previous activation of same policy", func(a *PolicyAdmission) { a.PolicyGeneration-- }},
 		{"different rules at same revision", func(a *PolicyAdmission) { a.PolicyDigest = postgresJobTestDigest("d") }},
+		{"missing activation", func(a *PolicyAdmission) { a.ActivationBundleDigest = "" }},
+		{"different activation", func(a *PolicyAdmission) { a.ActivationBundleDigest = postgresJobTestDigest("a") }},
 		{"expired proof", func(a *PolicyAdmission) {
 			a.UsableUntil = time.Now().Add(-time.Second).UTC().Truncate(time.Microsecond)
 		}},
@@ -48,6 +56,14 @@ func TestPostgresJobTrustedReservationRequiresExactFreshPolicy(t *testing.T) {
 				t.Fatalf("invalid admission granted dispatch: %t, %v", dispatch, err)
 			}
 		})
+	}
+	wrongPin := admission
+	wrongPin.ActivationBundleDigest = ""
+	args := append(postgresTicketArgs(ticket), postgresPolicyArgs(wrongPin)...)
+	args = append(args, wrongPin.ManifestDigest, wrongPin.UsableUntil)
+	var rejected *pgconn.PgError
+	if _, err := first.pool.Exec(ctx, insertPolicyRun, args...); !errors.As(err, &rejected) || rejected.Code != "23514" {
+		t.Fatalf("SQL accepted unpinned reservation = %v", err)
 	}
 	entry, dispatch, err := first.Reserve(ctx, ticket, admission)
 	if err != nil || !dispatch || !entry.HasTrustedAdmission() || entry.HasBaseAdmission() || entry.Admission != admission {
