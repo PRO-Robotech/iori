@@ -26,7 +26,7 @@ func TestPostgresJobOutcome(t *testing.T) {
 		gate, ticket := postgresJobTestTicket(suffix)
 		openPostgresJobGate(t, first, gate)
 		gate.Open = true
-		if _, permit, err := first.Reserve(ctx, ticket); err != nil || !permit {
+		if _, permit, err := first.Reserve(ctx, ticket, BaseAdmission{Gate: ticket.openGate()}); err != nil || !permit {
 			t.Fatalf("reserve terminal test Job: permit=%t %v", permit, err)
 		}
 		return gate, ticket
@@ -58,7 +58,7 @@ func TestPostgresJobOutcome(t *testing.T) {
 		}
 		other := ticket
 		other.Key.RunKey, other.Slot.Name = "second-run", "job-terminal-batch-second"
-		if _, permit, err := first.Reserve(ctx, other); !permit || err != nil {
+		if _, permit, err := first.Reserve(ctx, other, BaseAdmission{Gate: other.openGate()}); !permit || err != nil {
 			t.Fatalf("reserve second logical key: permit=%t %v", permit, err)
 		}
 		const otherUID = "second-bound-uid"
@@ -149,7 +149,7 @@ func TestPostgresJobOutcome(t *testing.T) {
 			t.Fatalf("record terminal result from the closed successor: %+v %v", record, err)
 		}
 		checkpointPostgresJobGate(t, first, successor)
-		opened, err := first.Open(ctx, successor, postgresJobTestOpeningPermit())
+		opened, err := first.Open(ctx, successor, postgresJobTestOpeningPermit(successor))
 		if err != nil || !opened.Open {
 			t.Fatalf("terminal Job did not release successor: %+v %v", opened, err)
 		}

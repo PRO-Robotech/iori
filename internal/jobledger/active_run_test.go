@@ -13,7 +13,7 @@ import (
 func TestObserveActiveRunRecoversNativeUIDBeforeStartConfirmsIt(t *testing.T) {
 	owner, ledger, backend, gate, key := newJobFixture(t)
 	ctx := t.Context()
-	plan, err := owner.authority.Plan(ctx, gate, key, fixtureDefinition)
+	plan, admission, err := owner.authority.Plan(ctx, gate, key, fixtureDefinition)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -21,7 +21,7 @@ func TestObserveActiveRunRecoversNativeUIDBeforeStartConfirmsIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, dispatch, err := ledger.Reserve(ctx, ticket); err != nil || !dispatch {
+	if _, dispatch, err := ledger.Reserve(ctx, ticket, admission); err != nil || !dispatch {
 		t.Fatalf("reserve = %t, %v", dispatch, err)
 	}
 	query := activeRunQueryFor(ticket, gate, "original-uid")

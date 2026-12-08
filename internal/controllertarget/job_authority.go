@@ -84,19 +84,27 @@ func (a *JobAuthority) AuthorizeGate(ctx context.Context, action jobledger.Actio
 	if gate.Open || (!preparing && action != jobledger.ReadOpenGate) {
 		return jobledger.ErrInvalid
 	}
-	_, _, err := a.freshJobTarget(ctx, gate, preparing)
+	_, err := a.freshJobTarget(ctx, gate, preparing)
 	return err
 }
 
 func (a *JobAuthority) AuthorizeRun(ctx context.Context, gate jobledger.Gate, key jobledger.Key, definition string) error {
-	_, _, err := a.jobDefinition(ctx, gate, key, definition)
+	_, _, _, err := a.jobDefinition(ctx, gate, key, definition)
 	return err
+}
+
+func (a *JobAuthority) AuthorizeDispatch(ctx context.Context, admission jobledger.BaseAdmission, key jobledger.Key, definition string) error {
+	_, _, policy, err := a.jobDefinition(ctx, admission.Gate, key, definition)
+	if err != nil {
+		return err
+	}
+	return confirmJobBaseAdmission(admission, policy)
 }
 
 // ReadJobDefinition resolves the current declaration for an independent plan
 // producer. It uses the same assignment and fingerprint checks as Job Start.
 func (a *JobAuthority) ReadJobDefinition(ctx context.Context, gate jobledger.Gate, key jobledger.Key, definition string) (JobPlanQuery, error) {
-	query, _, err := a.jobDefinition(ctx, gate, key, definition)
+	query, _, _, err := a.jobDefinition(ctx, gate, key, definition)
 	return query, err
 }
 
@@ -127,64 +135,71 @@ func (a *JobAuthority) ReadCurrentJobDefinition(ctx context.Context, component s
 	return query, err
 }
 
-func (a *JobAuthority) Plan(ctx context.Context, gate jobledger.Gate, key jobledger.Key, definition string) (jobledger.Plan, error) {
-	query, imageDigest, err := a.jobDefinition(ctx, gate, key, definition)
+func (a *JobAuthority) Plan(ctx context.Context, gate jobledger.Gate, key jobledger.Key, definition string) (jobledger.Plan, jobledger.BaseAdmission, error) {
+	query, imageDigest, policy, err := a.jobDefinition(ctx, gate, key, definition)
 	if err != nil {
-		return jobledger.Plan{}, err
+		return jobledger.Plan{}, jobledger.BaseAdmission{}, err
+	}
+	admission, err := jobBaseAdmission(gate, policy)
+	if err != nil {
+		return jobledger.Plan{}, jobledger.BaseAdmission{}, err
 	}
 	if a.cfg.Plans == nil {
-		return jobledger.Plan{}, jobledger.ErrUnavailable
+		return jobledger.Plan{}, jobledger.BaseAdmission{}, jobledger.ErrUnavailable
 	}
 	current := query.Current
 	query.Current = proto.CloneOf(current)
 	approved, err := a.cfg.Plans.ReadJobPlan(ctx, query)
 	if errors.Is(err, jobledger.ErrDenied) && ctx.Err() == nil {
-		return jobledger.Plan{}, jobledger.ErrDenied
+		return jobledger.Plan{}, jobledger.BaseAdmission{}, jobledger.ErrDenied
 	}
 	if err != nil || ctx.Err() != nil || approved == nil ||
 		approved.Gate != gate || approved.Key != key || approved.DefinitionDigest != definition {
-		return jobledger.Plan{}, jobledger.ErrUnavailable
+		return jobledger.Plan{}, jobledger.BaseAdmission{}, jobledger.ErrUnavailable
 	}
 	plan := approved.Plan
 	if plan.Slot.ClusterID != a.cfg.ClusterID || plan.Slot.Namespace != a.cfg.Scope.Address.AccountID ||
 		plan.Slot.NamespaceUID != a.cfg.NamespaceUID || (plan.Slot.Name != "" && plan.Slot.Name != jobledger.JobName(key)) ||
 		plan.ImageDigest != imageDigest || len(plan.PodTemplate) == 0 {
-		return jobledger.Plan{}, jobledger.ErrUnavailable
+		return jobledger.Plan{}, jobledger.BaseAdmission{}, jobledger.ErrUnavailable
 	}
-	readback, _, err := a.freshJobTarget(ctx, gate, false)
+	readback, err := a.freshJobTarget(ctx, gate, false)
 	if err != nil {
-		return jobledger.Plan{}, err
+		return jobledger.Plan{}, jobledger.BaseAdmission{}, err
 	}
-	if !proto.Equal(readback, current) {
-		return jobledger.Plan{}, jobledger.ErrUnavailable
+	if err := confirmJobBaseAdmission(admission, readback.policy); err != nil {
+		return jobledger.Plan{}, jobledger.BaseAdmission{}, err
+	}
+	if !proto.Equal(readback.current, current) {
+		return jobledger.Plan{}, jobledger.BaseAdmission{}, jobledger.ErrUnavailable
 	}
 	plan.PodTemplate = slices.Clone(plan.PodTemplate)
-	return plan, nil
+	return plan, admission, nil
 }
 
-func (a *JobAuthority) jobDefinition(ctx context.Context, gate jobledger.Gate, key jobledger.Key, definition string) (JobPlanQuery, string, error) {
+func (a *JobAuthority) jobDefinition(ctx context.Context, gate jobledger.Gate, key jobledger.Key, definition string) (JobPlanQuery, string, *ioriv1.TrustedBuildState, error) {
 	if !gate.Open || key.InstallationID != gate.Scope.InstallationID || key.Address != gate.Scope.Address {
-		return JobPlanQuery{}, "", jobledger.ErrDenied
+		return JobPlanQuery{}, "", nil, jobledger.ErrDenied
 	}
 	if gate.Pair.Revision < 1 || !componentPattern.MatchString(key.ComponentID) ||
 		!subjectPattern.MatchString(key.RunKey) || !digestPattern.MatchString(definition) {
-		return JobPlanQuery{}, "", jobledger.ErrInvalid
+		return JobPlanQuery{}, "", nil, jobledger.ErrInvalid
 	}
-	current, inventory, err := a.freshJobTarget(ctx, gate, false)
+	target, err := a.freshJobTarget(ctx, gate, false)
 	if err != nil {
-		return JobPlanQuery{}, "", err
+		return JobPlanQuery{}, "", nil, err
 	}
-	query, digest, err := selectJobDefinition(gate, key.ComponentID, current, inventory)
+	query, digest, err := selectJobDefinition(gate, key.ComponentID, target.current, target.inventory)
 	if err != nil {
-		return JobPlanQuery{}, "", err
+		return JobPlanQuery{}, "", nil, err
 	}
 	if query.Key != key {
-		return JobPlanQuery{}, "", jobledger.ErrDenied
+		return JobPlanQuery{}, "", nil, jobledger.ErrDenied
 	}
 	if query.DefinitionDigest != definition {
-		return JobPlanQuery{}, "", jobledger.ErrConflict
+		return JobPlanQuery{}, "", nil, jobledger.ErrConflict
 	}
-	return query, digest, nil
+	return query, digest, target.policy, nil
 }
 
 func selectJobDefinition(gate jobledger.Gate, componentID string, current *ioriv1.SpecSnapshot, inventory []store.FenceTarget) (JobPlanQuery, string, error) {
@@ -219,19 +234,55 @@ func selectJobDefinition(gate jobledger.Gate, componentID string, current *ioriv
 	return JobPlanQuery{Gate: gate, Key: key, DefinitionDigest: definition, ProtectedTargets: inventory, Current: current}, image.Digest, nil
 }
 
-func (a *JobAuthority) freshJobTarget(ctx context.Context, gate jobledger.Gate, preparing bool) (*ioriv1.SpecSnapshot, []store.FenceTarget, error) {
+type verifiedJobTarget struct {
+	current   *ioriv1.SpecSnapshot
+	inventory []store.FenceTarget
+	policy    *ioriv1.TrustedBuildState
+}
+
+func confirmJobBaseAdmission(previous jobledger.BaseAdmission, policy *ioriv1.TrustedBuildState) error {
+	fresh, err := jobBaseAdmission(previous.Gate, policy)
+	if err != nil {
+		return err
+	}
+	if fresh != previous {
+		return jobledger.ErrStale
+	}
+	return nil
+}
+
+func jobBaseAdmission(gate jobledger.Gate, state *ioriv1.TrustedBuildState) (jobledger.BaseAdmission, error) {
+	switch state.GetMode() {
+	case "closed", "trusted":
+		return jobledger.BaseAdmission{}, jobledger.ErrDenied
+	case "base":
+		if state.GetAssignmentGeneration() != gate.Pair.Generation || state.GetGeneration() < 0 ||
+			state.GetPolicyId() != "" || state.GetPolicyRevision() != "" || state.GetPolicyDigest() != "" {
+			return jobledger.BaseAdmission{}, jobledger.ErrUnavailable
+		}
+		return jobledger.BaseAdmission{Gate: gate, PolicyGeneration: state.GetGeneration()}, nil
+	default:
+		return jobledger.BaseAdmission{}, jobledger.ErrUnavailable
+	}
+}
+
+func (a *JobAuthority) freshJobTarget(ctx context.Context, gate jobledger.Gate, preparing bool) (verifiedJobTarget, error) {
 	if a == nil || a.cfg.Targets == nil || gate.Scope != a.cfg.Scope || gate.ControllerID != a.cfg.ControllerID {
-		return nil, nil, jobledger.ErrDenied
+		return verifiedJobTarget{}, jobledger.ErrDenied
 	}
 	pair := gate.Pair
 	if pair.Generation < 1 || pair.Revision < 0 || !digestPattern.MatchString(pair.TargetsDigest) {
-		return nil, nil, jobledger.ErrInvalid
+		return verifiedJobTarget{}, jobledger.ErrInvalid
 	}
 	target, err := a.readJobTarget(ctx)
 	if err != nil {
-		return nil, nil, err
+		return verifiedJobTarget{}, err
 	}
-	return verifyJobTarget(target, gate, preparing)
+	current, inventory, err := verifyJobTarget(target, gate, preparing)
+	if err != nil {
+		return verifiedJobTarget{}, err
+	}
+	return verifiedJobTarget{current: current, inventory: inventory, policy: target.GetTrustedBuildState()}, nil
 }
 
 func (a *JobAuthority) readJobTarget(ctx context.Context) (*ioriv1.ControllerTarget, error) {

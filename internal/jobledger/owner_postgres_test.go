@@ -127,7 +127,7 @@ func TestPostgresJobOwnerRecoversActiveRunAfterUnconfirmedRecognition(t *testing
 		t.Fatal(err)
 	}
 	key := fixture.Key
-	plan, err := authority.Plan(ctx, opened, key, fixture.DefinitionDigest)
+	plan, admission, err := authority.Plan(ctx, opened, key, fixture.DefinitionDigest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +135,7 @@ func TestPostgresJobOwnerRecoversActiveRunAfterUnconfirmedRecognition(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, dispatch, err := journal.Reserve(ctx, ticket); err != nil || !dispatch {
+	if _, dispatch, err := journal.Reserve(ctx, ticket, admission); err != nil || !dispatch {
 		t.Fatalf("reserve = %t, %v", dispatch, err)
 	}
 	if err := backend.Create(ctx, ticket, template); err != nil {

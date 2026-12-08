@@ -20,10 +20,15 @@ func (a *JobAuthority) AuthorizeOpen(ctx context.Context, gate jobledger.Gate, s
 	if gate.Open {
 		return jobledger.OpeningPermit{}, jobledger.ErrInvalid
 	}
-	_, inventory, err := a.freshJobTarget(ctx, gate, false)
+	target, err := a.freshJobTarget(ctx, gate, false)
 	if err != nil {
 		return jobledger.OpeningPermit{}, err
 	}
+	admission, err := jobBaseAdmission(gate, target.policy)
+	if err != nil {
+		return jobledger.OpeningPermit{}, err
+	}
+	inventory := target.inventory
 	if a.cfg.Barrier == nil || a.cfg.ClosedFences == nil {
 		return jobledger.OpeningPermit{}, jobledger.ErrUnavailable
 	}
@@ -60,7 +65,11 @@ func (a *JobAuthority) AuthorizeOpen(ctx context.Context, gate jobledger.Gate, s
 			expires = proof.ExpiresAt
 		}
 	}
-	if _, _, err := a.freshJobTarget(ctx, gate, false); err != nil {
+	readback, err := a.freshJobTarget(ctx, gate, false)
+	if err != nil {
+		return jobledger.OpeningPermit{}, err
+	}
+	if err := confirmJobBaseAdmission(admission, readback.policy); err != nil {
 		return jobledger.OpeningPermit{}, err
 	}
 	if !time.Now().Before(expires) {
@@ -74,5 +83,5 @@ func (a *JobAuthority) AuthorizeOpen(ctx context.Context, gate jobledger.Gate, s
 		return jobledger.OpeningPermit{}, jobledger.ErrUnavailable
 	}
 	digest := sha256.Sum256(canonical)
-	return jobledger.OpeningPermit{ExpiresAt: expires, BarrierDigest: "sha256:" + hex.EncodeToString(digest[:])}, nil
+	return jobledger.OpeningPermit{ExpiresAt: expires, BarrierDigest: "sha256:" + hex.EncodeToString(digest[:]), Admission: admission}, nil
 }

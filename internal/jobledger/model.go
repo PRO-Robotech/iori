@@ -62,11 +62,12 @@ func (f ClosedFence) Covers(gate Gate, observedAt time.Time) bool {
 		f.ReadyAt.Unix() > 0 && !observedAt.Before(f.ReadyAt) && !observedAt.After(f.MeasuredAt)
 }
 
-// OpeningPermit binds the opening transition to verified, complete evidence.
-// Its deadline governs the transition into an open epoch.
+// OpeningPermit binds the opening transition to complete barrier evidence and
+// base policy admission. Its deadline governs the transition into an open epoch.
 type OpeningPermit struct {
 	ExpiresAt     time.Time
 	BarrierDigest string
+	Admission     BaseAdmission
 }
 
 func (p OpeningPermit) valid() bool {
@@ -93,6 +94,17 @@ type Ticket struct {
 	RunMarker, FenceMarker                                    string
 }
 
+// BaseAdmission records the policy generation observed in an explicit base
+// target state for the exact installed gate. Generation zero is valid.
+type BaseAdmission struct {
+	Gate             Gate
+	PolicyGeneration int64
+}
+
+func (a BaseAdmission) matches(gate Gate) bool {
+	return a.Gate == gate && gate.valid() && a.PolicyGeneration >= 0
+}
+
 const (
 	PhysicalRun   = "run"
 	PhysicalFence = "fence"
@@ -115,10 +127,14 @@ const (
 
 type Entry struct {
 	Ticket       Ticket
+	Admission    BaseAdmission
 	State        State
 	Object       Physical
 	FenceClaimed bool
 }
+
+// HasBaseAdmission reports the policy admission written with this reservation.
+func (e Entry) HasBaseAdmission() bool { return e.Admission.matches(e.Ticket.openGate()) }
 
 // Journal grants each physical call only on the originating durable write.
 // All reads, including absence, are confirmed by the installed WAL authority.
@@ -126,7 +142,7 @@ type Journal interface {
 	Read(context.Context, Key) (*Entry, error)
 	ReadGate(context.Context, Scope) (*Gate, error)
 	ReadClosedFence(context.Context, Gate) (ClosedFence, error)
-	Reserve(context.Context, Ticket) (Entry, bool, error)
+	Reserve(context.Context, Ticket, BaseAdmission) (Entry, bool, error)
 	Resolve(context.Context, Ticket, Physical) (Entry, error)
 	Close(context.Context, Gate) (Gate, error)
 	Open(context.Context, Gate, OpeningPermit) (Gate, error)
@@ -163,12 +179,14 @@ type Plan struct {
 // Authority authenticates the exact controller and signed target inventory.
 // AuthorizeOpen verifies the complete signed barrier for the exact current pair.
 // SealRun additionally requires authority to close the predecessor's slots.
-// Plan returns the approved render of the exact normalized Job definition.
+// Plan returns the approved render and policy admission for a new dispatch.
+// AuthorizeRun also serves readback and historical outcome authorization.
 type Authority interface {
 	AuthorizeGate(context.Context, Action, Gate) error
 	AuthorizeOpen(context.Context, Gate, BarrierSubmission) (OpeningPermit, error)
 	AuthorizeRun(context.Context, Gate, Key, string) error
-	Plan(context.Context, Gate, Key, string) (Plan, error)
+	Plan(context.Context, Gate, Key, string) (Plan, BaseAdmission, error)
+	AuthorizeDispatch(context.Context, BaseAdmission, Key, string) error
 }
 
 var (
@@ -221,6 +239,10 @@ func (t Ticket) valid() bool {
 		referencePattern.MatchString(t.ControllerID) && t.Slot.valid() && t.Slot.Namespace == t.Key.Address.AccountID &&
 		digestPattern.MatchString(t.DefinitionDigest) && digestPattern.MatchString(t.ChangeDigest) && digestPattern.MatchString(t.ImageDigest) &&
 		runMarkerPattern.MatchString(t.RunMarker) && fenceMarkerPattern.MatchString(t.FenceMarker)
+}
+
+func (t Ticket) openGate() Gate {
+	return Gate{Scope: t.Scope, Pair: t.Pair, ControllerID: t.ControllerID, Open: true}
 }
 
 func (p Physical) valid() bool {

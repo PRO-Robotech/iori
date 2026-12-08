@@ -51,7 +51,7 @@ func (o *Owner) Open(ctx context.Context, gate Gate, barrier BarrierSubmission) 
 	if err != nil {
 		return Gate{}, err
 	}
-	if !permit.valid() {
+	if !permit.valid() || !permit.Admission.matches(gate) {
 		return Gate{}, ErrUnavailable
 	}
 	if !time.Now().Before(permit.ExpiresAt) {
@@ -122,9 +122,12 @@ func (o *Owner) Start(ctx context.Context, gate Gate, key Key, definition string
 		}
 		return o.recognizeRun(ctx, gate, *prior)
 	}
-	plan, err := o.authority.Plan(ctx, gate, key, definition)
+	plan, admission, err := o.authority.Plan(ctx, gate, key, definition)
 	if err != nil {
 		return Entry{}, err
+	}
+	if !admission.matches(gate) {
+		return Entry{}, ErrUnavailable
 	}
 	ticket, pod, err := renderTicket(gate, key, definition, plan)
 	if err != nil {
@@ -133,7 +136,7 @@ func (o *Owner) Start(ctx context.Context, gate Gate, key Key, definition string
 	if err := o.backend.ValidateRun(ticket, pod); err != nil {
 		return Entry{}, err
 	}
-	entry, dispatch, err := o.journal.Reserve(ctx, ticket)
+	entry, dispatch, err := o.journal.Reserve(ctx, ticket, admission)
 	if err != nil {
 		return Entry{}, err
 	}
@@ -141,10 +144,10 @@ func (o *Owner) Start(ctx context.Context, gate Gate, key Key, definition string
 		return Entry{}, ErrUnavailable
 	}
 	if dispatch {
-		if entry.State != Reserved || entry.FenceClaimed {
+		if entry.State != Reserved || entry.FenceClaimed || entry.Admission != admission {
 			return Entry{}, ErrUnavailable
 		}
-		if err := o.authority.AuthorizeRun(ctx, gate, key, definition); err != nil {
+		if err := o.authority.AuthorizeDispatch(ctx, admission, key, definition); err != nil {
 			return Entry{}, err
 		}
 		if err := o.checkGate(ctx, gate); err != nil {

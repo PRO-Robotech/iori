@@ -156,4 +156,58 @@ REVOKE ALL ON iori_job_ledger.outcomes FROM PUBLIC, iori_job_ledger_runtime;
 REVOKE ALL ON FUNCTION iori_job_ledger.guard_outcome() FROM PUBLIC, iori_job_ledger_runtime;
 GRANT SELECT, INSERT ON iori_job_ledger.outcomes TO iori_job_ledger_runtime;
 
+-- NULL is retained for historical gates and runs. An explicit base admission
+-- needs only the policy generation. Its scope and pair are the row's own.
+ALTER TABLE iori_job_ledger.gates ADD COLUMN IF NOT EXISTS base_policy_generation bigint
+    CHECK (base_policy_generation >= 0 AND is_open);
+ALTER TABLE iori_job_ledger.runs ADD COLUMN IF NOT EXISTS base_policy_generation bigint
+    CHECK (base_policy_generation >= 0);
+
+CREATE OR REPLACE FUNCTION iori_job_ledger.guard_gate_base_admission()
+RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+AS $gate$
+BEGIN
+    IF NEW.is_open THEN
+        IF NEW.base_policy_generation IS NULL OR NEW.base_policy_generation < 0 THEN
+            RAISE EXCEPTION 'Job gate opening requires an explicit base policy admission' USING ERRCODE = 'check_violation';
+        END IF;
+    ELSE
+        NEW.base_policy_generation := NULL;
+    END IF;
+    RETURN NEW;
+END
+$gate$;
+
+CREATE OR REPLACE FUNCTION iori_job_ledger.guard_run_base_admission()
+RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+AS $run$
+DECLARE
+    gate_policy_generation bigint;
+BEGIN
+    -- guard_run has already locked and verified the exact open gate. Keep its
+    -- original check and retain any still-pending run from before this update.
+    SELECT current.base_policy_generation INTO gate_policy_generation
+    FROM iori_job_ledger.gates AS current
+    WHERE (current.installation_id, current.environment_id, current.target_id) =
+          (NEW.installation_id, NEW.environment_id, NEW.target_id);
+    IF NOT FOUND OR NEW.base_policy_generation IS NULL OR NEW.base_policy_generation < 0 OR
+       (gate_policy_generation IS NOT NULL AND NEW.base_policy_generation <> gate_policy_generation) THEN
+        RAISE EXCEPTION 'Job reservation requires a matching explicit base policy admission' USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END
+$run$;
+
+CREATE OR REPLACE TRIGGER guard_gate_base_admission BEFORE INSERT OR UPDATE ON iori_job_ledger.gates
+    FOR EACH ROW EXECUTE FUNCTION iori_job_ledger.guard_gate_base_admission();
+CREATE OR REPLACE TRIGGER guard_run_base_admission BEFORE INSERT ON iori_job_ledger.runs
+    FOR EACH ROW EXECUTE FUNCTION iori_job_ledger.guard_run_base_admission();
+ALTER TABLE iori_job_ledger.gates ENABLE ALWAYS TRIGGER guard_gate_base_admission;
+ALTER TABLE iori_job_ledger.runs ENABLE ALWAYS TRIGGER guard_run_base_admission;
+
+REVOKE ALL ON FUNCTION iori_job_ledger.guard_gate_base_admission(), iori_job_ledger.guard_run_base_admission()
+    FROM PUBLIC, iori_job_ledger_runtime;
+GRANT UPDATE (base_policy_generation) ON iori_job_ledger.gates TO iori_job_ledger_runtime;
+GRANT INSERT (base_policy_generation) ON iori_job_ledger.runs TO iori_job_ledger_runtime;
+
 COMMIT;

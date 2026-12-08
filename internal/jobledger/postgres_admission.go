@@ -58,18 +58,20 @@ func OpenPostgres(ctx context.Context, config *pgxpool.Config, authority store.W
 func (s *Postgres) Shutdown() { s.pool.Close() }
 
 // The installed triggers preserve the exact ticket, require durable terminal
-// evidence, and protect the opening checkpoint and deadline.
+// evidence and protect both opening deadlines and base policy admission.
 const (
-	postgresGateGuardSHA256    = "2ab48514d226ef7e6066db267155c9112d11fdad008f99872cd9ebf09e8b6b7d"
-	postgresRunGuardSHA256     = "e4079f7bd72fdc56ca448337a76a1e5b7898c7ab84ebb9d066ba32b23bd6f852"
-	postgresOutcomeGuardSHA256 = "39afab5b45c72037bacdb837566f089ff897510eaf0ddb02afabfa3bdfefa862"
+	postgresGateGuardSHA256     = "2ab48514d226ef7e6066db267155c9112d11fdad008f99872cd9ebf09e8b6b7d"
+	postgresRunGuardSHA256      = "e4079f7bd72fdc56ca448337a76a1e5b7898c7ab84ebb9d066ba32b23bd6f852"
+	postgresOutcomeGuardSHA256  = "39afab5b45c72037bacdb837566f089ff897510eaf0ddb02afabfa3bdfefa862"
+	postgresGateBaseGuardSHA256 = "644fa96402c4442499086c02ab7aa842b561f355e5dd16548b2f3ece3d0f18bc"
+	postgresRunBaseGuardSHA256  = "64f5f6df3da4d6e0f4c1cf136cb5f458b4615521e877b6fdddb78a848b6e3b21"
 )
 
 func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
 	const query = `WITH relations AS (
 		SELECT c.oid, c.relname, c.relowner,
 			CASE c.relname WHEN 'gates' THEN ARRAY['generation','revision','targets_digest','controller_id','is_open',
-				'fence_ready_at','barrier_expires_at','barrier_digest']
+				'fence_ready_at','barrier_expires_at','barrier_digest','base_policy_generation']
 			WHEN 'runs' THEN ARRAY['state','object_uid','fence_claimed']
 			ELSE ARRAY[]::text[] END AS writable
 		FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
@@ -78,7 +80,14 @@ func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
 	), expected_gate_columns(name, datatype, collation_id) AS (VALUES
 		('fence_ready_at', 'timestamptz'::regtype, 0::oid),
 		('barrier_expires_at', 'timestamptz'::regtype, 0::oid),
-		('barrier_digest', 'text'::regtype, 'pg_catalog."C"'::regcollation::oid)
+		('barrier_digest', 'text'::regtype, 'pg_catalog."C"'::regcollation::oid),
+		('base_policy_generation', 'bigint'::regtype, 0::oid)
+	), expected_triggers(relation, name, events, body_hash) AS (VALUES
+		('gates', 'guard_gate', 23, $1::text),
+		('runs', 'guard_run', 23, $2::text),
+		('outcomes', 'guard_outcome', 31, $3::text),
+		('gates', 'guard_gate_base_admission', 23, $4::text),
+		('runs', 'guard_run_base_admission', 7, $5::text)
 	), expected_outcome_columns(name, datatype, collation_id) AS (
 		SELECT name, 'text'::regtype, 'pg_catalog."C"'::regcollation::oid FROM pg_catalog.unnest(ARRAY[
 			'installation_id', 'environment_id', 'component_id', 'run_key', 'job_uid', 'state',
@@ -126,15 +135,17 @@ func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
 					OR pg_catalog.has_column_privilege(session_user, r.oid, a.attnum, 'INSERT') <>
 						(r.relname = 'gates' OR a.attname <> ALL(r.writable)))
 			)
-			OR NOT EXISTS (
+		)
+		AND NOT EXISTS (
+			SELECT FROM expected_triggers AS e
+			WHERE NOT EXISTS (
 				SELECT FROM pg_catalog.pg_trigger AS t JOIN pg_catalog.pg_proc AS p ON p.oid = t.tgfoid
-				WHERE t.tgrelid = r.oid AND t.tgenabled = 'A'
-				AND t.tgtype = CASE r.relname WHEN 'outcomes' THEN 31 ELSE 23 END AND t.tgqual IS NULL
+				JOIN relations AS r ON r.oid = t.tgrelid
+				WHERE r.relname = e.relation AND t.tgenabled = 'A' AND t.tgname = e.name
+				AND t.tgtype = e.events AND t.tgqual IS NULL
 				AND t.tgnargs = 0 AND t.tgattr = ''::int2vector AND NOT t.tgisinternal
-				AND p.pronamespace = schema.oid AND p.proname =
-					CASE r.relname WHEN 'gates' THEN 'guard_gate' WHEN 'runs' THEN 'guard_run' ELSE 'guard_outcome' END
-				AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p.prosrc, 'UTF8')), 'hex') =
-					CASE r.relname WHEN 'gates' THEN $1 WHEN 'runs' THEN $2 ELSE $3 END
+				AND p.pronamespace = schema.oid AND p.proname = e.name
+				AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p.prosrc, 'UTF8')), 'hex') = e.body_hash
 			)
 		)
 		AND NOT EXISTS (
@@ -143,6 +154,12 @@ func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
 			FROM relations AS r JOIN pg_catalog.pg_attribute AS a ON a.attrelid = r.oid
 			WHERE r.relname = 'gates' AND a.attnum > 0 AND NOT a.attisdropped AND NOT a.attnotnull
 			AND a.atttypmod = -1 AND NOT a.atthasdef AND a.attgenerated = ''
+		)
+		AND EXISTS (
+			SELECT FROM relations AS r JOIN pg_catalog.pg_attribute AS a ON a.attrelid = r.oid
+			WHERE r.relname = 'runs' AND a.attname = 'base_policy_generation' AND a.atttypid = 'bigint'::regtype
+			AND a.attnum > 0 AND NOT a.attisdropped AND NOT a.attnotnull AND a.atttypmod = -1
+			AND NOT a.atthasdef AND a.attgenerated = ''
 		)
 		AND NOT EXISTS (
 			SELECT name, datatype, collation_id FROM expected_outcome_columns EXCEPT SELECT * FROM actual_outcome_columns
@@ -197,7 +214,8 @@ func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
 	FROM pg_catalog.pg_roles AS login CROSS JOIN pg_catalog.pg_roles AS runtime CROSS JOIN pg_catalog.pg_namespace AS schema
 	WHERE login.rolname = session_user AND runtime.rolname = 'iori_job_ledger_runtime' AND schema.nspname = 'iori_job_ledger'`
 	var allowed bool
-	if err := conn.QueryRow(ctx, query, postgresGateGuardSHA256, postgresRunGuardSHA256, postgresOutcomeGuardSHA256).Scan(&allowed); err != nil {
+	if err := conn.QueryRow(ctx, query, postgresGateGuardSHA256, postgresRunGuardSHA256, postgresOutcomeGuardSHA256,
+		postgresGateBaseGuardSHA256, postgresRunBaseGuardSHA256).Scan(&allowed); err != nil {
 		return fmt.Errorf("%w: check Job ledger PostgreSQL admission: %w", ErrUnavailable, err)
 	}
 	if !allowed {

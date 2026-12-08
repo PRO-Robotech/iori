@@ -70,7 +70,7 @@ func (h *handler) validateCreate(ctx context.Context, job object) *status {
 		}
 		return nil
 	}
-	if command != entry.Ticket.RunMarker || !h.matchesRunTemplate(template, entry.Ticket) {
+	if !entry.HasBaseAdmission() || command != entry.Ticket.RunMarker || !h.matchesRunTemplate(template, entry.Ticket) {
 		return forbidden("the Job run requires its exact permit and application identity")
 	}
 	if err := h.cfg.RunTemplates.VerifyRunTemplate(ctx, entry.Ticket, template); err != nil {

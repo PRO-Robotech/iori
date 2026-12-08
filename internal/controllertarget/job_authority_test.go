@@ -241,8 +241,8 @@ func TestJobAuthorityPlanChecksExactApprovedRender(t *testing.T) {
 		return approved, nil
 	})
 	authority := installedJobAuthority(t, cfg)
-	got, err := authority.Plan(t.Context(), gate, key, definition)
-	if err != nil || got.Slot != expected.Slot || got.ImageDigest != expected.ImageDigest || !slices.Equal(got.PodTemplate, expected.PodTemplate) {
+	got, admission, err := authority.Plan(t.Context(), gate, key, definition)
+	if err != nil || admission != (jobledger.BaseAdmission{Gate: gate}) || got.Slot != expected.Slot || got.ImageDigest != expected.ImageDigest || !slices.Equal(got.PodTemplate, expected.PodTemplate) {
 		t.Fatalf("approved plan = %+v, %v", got, err)
 	}
 	for name, alter := range map[string]func(*ApprovedJobPlan){
@@ -258,23 +258,100 @@ func TestJobAuthorityPlanChecksExactApprovedRender(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			mutatePlan = alter
-			if _, err := authority.Plan(t.Context(), gate, key, definition); !errors.Is(err, jobledger.ErrUnavailable) {
+			if _, _, err := authority.Plan(t.Context(), gate, key, definition); !errors.Is(err, jobledger.ErrUnavailable) {
 				t.Fatalf("inexact approved plan = %v", err)
 			}
 		})
 	}
 	mutatePlan = func(*ApprovedJobPlan) { target.Target.Revision = proto.Int64(gate.Pair.Revision + 1) }
-	if _, err := authority.Plan(t.Context(), gate, key, definition); !errors.Is(err, jobledger.ErrStale) {
+	if _, _, err := authority.Plan(t.Context(), gate, key, definition); !errors.Is(err, jobledger.ErrStale) {
 		t.Fatalf("plan after supersession during rendering = %v", err)
 	}
 	target.Target.Revision = proto.Int64(gate.Pair.Revision)
+	mutatePlan = func(*ApprovedJobPlan) { target.TrustedBuildState.Mode = "closed" }
+	if _, _, err := authority.Plan(t.Context(), gate, key, definition); !errors.Is(err, jobledger.ErrDenied) {
+		t.Fatalf("plan after policy closed during rendering = %v", err)
+	}
+	target.TrustedBuildState.Mode = "base"
+	mutatePlan = func(*ApprovedJobPlan) { target.TrustedBuildState.Generation++ }
+	if _, _, err := authority.Plan(t.Context(), gate, key, definition); !errors.Is(err, jobledger.ErrStale) {
+		t.Fatalf("plan after policy generation changed during rendering = %v", err)
+	}
+	target.TrustedBuildState.Generation--
 	before := calls
-	if _, err := authority.Plan(t.Context(), gate, key, jobAuthorityDigest); !errors.Is(err, jobledger.ErrConflict) || calls != before {
+	if _, _, err := authority.Plan(t.Context(), gate, key, jobAuthorityDigest); !errors.Is(err, jobledger.ErrConflict) || calls != before {
 		t.Fatalf("unapproved definition reached renderer: %v, calls %d -> %d", err, before, calls)
 	}
 	cfg.Plans = nil
-	if _, err := installedJobAuthority(t, cfg).Plan(t.Context(), gate, key, definition); !errors.Is(err, jobledger.ErrUnavailable) {
+	if _, _, err := installedJobAuthority(t, cfg).Plan(t.Context(), gate, key, definition); !errors.Is(err, jobledger.ErrUnavailable) {
 		t.Fatalf("plan with no renderer = %v", err)
+	}
+}
+
+func TestJobAuthorityRequiresExplicitBaseForOpeningAndNewDispatch(t *testing.T) {
+	cfg, target, closed, key, definition := jobAuthorityFixture(t)
+	open := closed
+	open.Open = true
+	original := target.TrustedBuildState
+	barrier, checkpoint, _ := jobBarrierFixture(t, &cfg, closed)
+	checkpointCalls, planCalls := 0, 0
+	cfg.ClosedFences = jobFenceFunc(func(context.Context, jobledger.Gate) (jobledger.ClosedFence, error) {
+		checkpointCalls++
+		return checkpoint, nil
+	})
+	cfg.Plans = jobPlanFunc(func(context.Context, JobPlanQuery) (*ApprovedJobPlan, error) {
+		planCalls++
+		return nil, jobledger.ErrUnavailable
+	})
+	authority := installedJobAuthority(t, cfg)
+	for _, tc := range []struct {
+		name  string
+		state *ioriv1.TrustedBuildState
+		want  error
+	}{
+		{"pre-upgrade target response", nil, jobledger.ErrUnavailable},
+		{"unknown mode", &ioriv1.TrustedBuildState{Mode: "unknown"}, jobledger.ErrUnavailable},
+		{"pending policy", &ioriv1.TrustedBuildState{Mode: "closed", AssignmentGeneration: closed.Pair.Generation}, jobledger.ErrDenied},
+		{"published trusted policy", &ioriv1.TrustedBuildState{Mode: "trusted", PolicyId: "production", PolicyRevision: "v1",
+			Generation: 1, PolicyDigest: jobAuthorityDigest, AssignmentGeneration: closed.Pair.Generation}, jobledger.ErrDenied},
+		{"wrong assignment generation", &ioriv1.TrustedBuildState{Mode: "base", AssignmentGeneration: closed.Pair.Generation + 1}, jobledger.ErrUnavailable},
+		{"negative policy generation", &ioriv1.TrustedBuildState{Mode: "base", AssignmentGeneration: closed.Pair.Generation, Generation: -1}, jobledger.ErrUnavailable},
+		{"unexpected policy identity", &ioriv1.TrustedBuildState{Mode: "base", AssignmentGeneration: closed.Pair.Generation, PolicyId: "production"}, jobledger.ErrUnavailable},
+		{"unexpected policy revision", &ioriv1.TrustedBuildState{Mode: "base", AssignmentGeneration: closed.Pair.Generation, PolicyRevision: "v1"}, jobledger.ErrUnavailable},
+		{"unexpected policy digest", &ioriv1.TrustedBuildState{Mode: "base", AssignmentGeneration: closed.Pair.Generation, PolicyDigest: jobAuthorityDigest}, jobledger.ErrUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target.TrustedBuildState = tc.state
+			if _, err := authority.AuthorizeOpen(t.Context(), closed, barrier); !errors.Is(err, tc.want) {
+				t.Fatalf("open = %v, want %v", err, tc.want)
+			}
+			if _, _, err := authority.Plan(t.Context(), open, key, definition); !errors.Is(err, tc.want) {
+				t.Fatalf("plan = %v, want %v", err, tc.want)
+			}
+			if err := authority.AuthorizeDispatch(t.Context(), jobledger.BaseAdmission{Gate: open}, key, definition); !errors.Is(err, tc.want) {
+				t.Fatalf("dispatch = %v, want %v", err, tc.want)
+			}
+			if checkpointCalls != 0 || planCalls != 0 {
+				t.Fatalf("inadmissible target reached checkpoint %d or plan reader %d", checkpointCalls, planCalls)
+			}
+			if err := authority.AuthorizeRun(t.Context(), open, key, definition); err != nil {
+				t.Fatalf("historical Job authorization = %v", err)
+			}
+			for _, action := range []jobledger.Action{jobledger.CloseGate, jobledger.SealRun, jobledger.ReadOpenGate} {
+				if err := authority.AuthorizeGate(t.Context(), action, closed); err != nil {
+					t.Fatalf("%s authorization = %v", action, err)
+				}
+			}
+		})
+	}
+	target.TrustedBuildState = original
+	original.Generation = 2
+	permit, err := authority.AuthorizeOpen(t.Context(), closed, barrier)
+	if err != nil || permit.Admission != (jobledger.BaseAdmission{Gate: closed, PolicyGeneration: 2}) {
+		t.Fatalf("explicit base after policy transition: %+v, %v", permit, err)
+	}
+	if err := authority.AuthorizeDispatch(t.Context(), jobledger.BaseAdmission{Gate: open}, key, definition); !errors.Is(err, jobledger.ErrStale) {
+		t.Fatalf("old base admission reached dispatch: %v", err)
 	}
 }
 
@@ -300,7 +377,7 @@ func jobAuthorityFixture(t *testing.T) (JobAuthorityConfig, *ioriv1.ControllerTa
 		Generation: gate.Pair.Generation, Revision: proto.Int64(gate.Pair.Revision), Mode: "active",
 		Address: &ioriv1.EnvironmentAddress{AccountId: address.AccountID, ProjectId: address.ProjectID,
 			ApplicationId: address.ApplicationID, EnvironmentId: address.EnvironmentID}},
-		PlanState: "usable",
+		PlanState: "usable", TrustedBuildState: &ioriv1.TrustedBuildState{Mode: "base", AssignmentGeneration: gate.Pair.Generation},
 		Current: &ioriv1.SpecSnapshot{Revision: gate.Pair.Revision, SpecDigest: normalized.Digest,
 			NormalizationVersion: spec.Version3, Spec: normalized.Spec},
 	}

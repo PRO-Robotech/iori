@@ -193,6 +193,31 @@ func TestOwnerRechecksGateBeforeReturningSealResult(t *testing.T) {
 
 var fixtureDefinition = "sha256:" + strings.Repeat("1", 64)
 
+func TestOwnerDeniedNewDispatchPreservesHistoricalRun(t *testing.T) {
+	owner, ledger, backend, gate, key := newJobFixture(t)
+	owner.authority = deniedNewRunAuthority{}
+	ctx := t.Context()
+	if _, err := owner.Start(ctx, gate, key, fixtureDefinition); !errors.Is(err, ErrDenied) {
+		t.Fatalf("new Job with closed admission: %v", err)
+	}
+	if got, err := ledger.Read(ctx, key); got != nil || err != nil || backend.starts.Load() != 0 {
+		t.Fatalf("denied Job caused a reservation or dispatch: %+v, %v", got, err)
+	}
+	plan, _, err := (fixtureAuthority{}).Plan(ctx, gate, key, fixtureDefinition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket, _, err := renderTicket(gate, key, fixtureDefinition, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	historical := Entry{Ticket: ticket, State: Created, Object: Physical{UID: "historical-uid", Kind: PhysicalRun}}
+	ledger.entry = &historical
+	if got, err := owner.Start(ctx, gate, key, fixtureDefinition); err != nil || got != historical || backend.starts.Load() != 0 {
+		t.Fatalf("historical run replay = %+v, %v", got, err)
+	}
+}
+
 func newJobFixture(t *testing.T) (*Owner, *fixtureJournal, *fixtureBackend, Gate, Key) {
 	t.Helper()
 	addr := store.Address{AccountID: "account", ProjectID: "project", ApplicationID: "application", EnvironmentID: "environment"}
@@ -251,7 +276,7 @@ func (j *fixtureJournal) ReadClosedFence(_ context.Context, gate Gate) (ClosedFe
 	return ClosedFence{Gate: gate, ReadyAt: now.Add(-time.Second), MeasuredAt: now, EvidenceRef: "fence-" + strings.Repeat("1", 64)}, nil
 }
 
-func (j *fixtureJournal) Reserve(_ context.Context, ticket Ticket) (Entry, bool, error) {
+func (j *fixtureJournal) Reserve(_ context.Context, ticket Ticket, admission BaseAdmission) (Entry, bool, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if !j.gate.Open || j.gate.Pair != ticket.Pair {
@@ -260,7 +285,7 @@ func (j *fixtureJournal) Reserve(_ context.Context, ticket Ticket) (Entry, bool,
 	if j.entry != nil {
 		return *j.entry, false, nil
 	}
-	j.entry = &Entry{Ticket: ticket, State: Reserved}
+	j.entry = &Entry{Ticket: ticket, State: Reserved, Admission: admission}
 	if j.loseReservation {
 		return Entry{}, false, ErrUnavailable
 	}
@@ -292,7 +317,7 @@ func (j *fixtureJournal) Close(_ context.Context, gate Gate) (Gate, error) {
 func (j *fixtureJournal) Open(_ context.Context, gate Gate, permit OpeningPermit) (Gate, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if !permit.valid() {
+	if !permit.valid() || !permit.Admission.matches(gate) {
 		return Gate{}, ErrInvalid
 	}
 	if j.entry != nil && j.entry.State != Fenced {
@@ -395,6 +420,12 @@ func (b *fixtureBackend) install(object Physical) error {
 
 type fixtureAuthority struct{}
 
+type deniedNewRunAuthority struct{ fixtureAuthority }
+
+func (deniedNewRunAuthority) Plan(context.Context, Gate, Key, string) (Plan, BaseAdmission, error) {
+	return Plan{}, BaseAdmission{}, ErrDenied
+}
+
 type failingSealAuthority struct {
 	fixtureAuthority
 	checks int
@@ -412,13 +443,18 @@ func (a *failingSealAuthority) AuthorizeGate(_ context.Context, action Action, _
 
 func (fixtureAuthority) AuthorizeGate(context.Context, Action, Gate) error { return nil }
 
-func (fixtureAuthority) AuthorizeOpen(context.Context, Gate, BarrierSubmission) (OpeningPermit, error) {
-	return OpeningPermit{ExpiresAt: time.Now().UTC().Add(time.Minute).Truncate(time.Second), BarrierDigest: fixtureDefinition}, nil
+func (fixtureAuthority) AuthorizeOpen(_ context.Context, gate Gate, _ BarrierSubmission) (OpeningPermit, error) {
+	return OpeningPermit{ExpiresAt: time.Now().UTC().Add(time.Minute).Truncate(time.Second),
+		BarrierDigest: fixtureDefinition, Admission: BaseAdmission{Gate: gate}}, nil
 }
 
 func (fixtureAuthority) AuthorizeRun(context.Context, Gate, Key, string) error { return nil }
 
-func (fixtureAuthority) Plan(_ context.Context, _ Gate, key Key, _ string) (Plan, error) {
+func (fixtureAuthority) AuthorizeDispatch(context.Context, BaseAdmission, Key, string) error {
+	return nil
+}
+
+func (fixtureAuthority) Plan(_ context.Context, gate Gate, key Key, _ string) (Plan, BaseAdmission, error) {
 	return Plan{Slot: Slot{ClusterID: "cluster", Namespace: key.Address.AccountID, NamespaceUID: "namespace-uid"},
-		ImageDigest: fixtureDefinition, PodTemplate: json.RawMessage(`{"spec":{"restartPolicy":"Never"}}`)}, nil
+		ImageDigest: fixtureDefinition, PodTemplate: json.RawMessage(`{"spec":{"restartPolicy":"Never"}}`)}, BaseAdmission{Gate: gate}, nil
 }
