@@ -27,7 +27,8 @@ func testLegacyTrustedBuildTransition(t *testing.T, repo *Store, admin, runtime 
 
 	request := ReplaceRequest{Address: address, ExpectedPlatforms: []string{"linux/amd64"}, ExpectedTrustedBuild: policy,
 		ExpectedTrustedBuildGeneration: 1, SubjectID: "user:fixture", SubjectKind: "user", ClientID: "fixture-client",
-		Key: "legacy-protected-spec", OperationID: "legacy-protected-spec-operation", RequestID: "legacy-protected-spec-request"}
+		OwnerAccountID: address.AccountID, Key: "legacy-protected-spec",
+		OperationID: "legacy-protected-spec-operation", RequestID: "legacy-protected-spec-request"}
 	snapshot := &Snapshot{NormalizationVersion: 1, Digest: "sha256:" + strings.Repeat("a", 64),
 		Spec: []byte(`{"components":[]}`), ComponentFingerprints: map[string]string{}}
 	hash := sha256.Sum256(snapshot.Spec)
@@ -107,18 +108,27 @@ func testLegacyTrustedBuildTransition(t *testing.T, repo *Store, admin, runtime 
 		t.Fatalf("replay after freeze: %+v (%v)", replayed, err)
 	}
 
-	err = repo.protected(ctx, address, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
-		// An older server that skips the Go guard cannot commit even a no-op receipt.
-		current, err := readCurrent(ctx, tx, address)
-		if err != nil {
-			return false, err
+	for _, test := range []struct {
+		isolation  pgx.TxIsoLevel
+		code       string
+		constraint string
+	}{
+		{pgx.ReadCommitted, "23514", "trusted_build_transition_open"},
+		{pgx.RepeatableRead, "25000", ""},
+	} {
+		err := repo.protected(ctx, address, test.isolation, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
+			// An older server that skips the Go guard cannot commit even a no-op receipt.
+			current, err := readCurrent(ctx, tx, address)
+			if err != nil {
+				return false, err
+			}
+			decision.ExpectedRevision = 1
+			_, err = save(ctx, tx, next, current, decision)
+			return true, err
+		})
+		if !trustedBuildDatabaseError(err, test.code, test.constraint) {
+			t.Fatalf("SQL receipt bypassed the declaration freeze at %s: %v", test.isolation, err)
 		}
-		decision.ExpectedRevision = 1
-		_, err = save(ctx, tx, next, current, decision)
-		return true, err
-	})
-	if !trustedBuildDatabaseError(err, "23514", "trusted_build_transition_open") {
-		t.Fatalf("SQL receipt bypassed the declaration freeze: %v", err)
 	}
 
 	successor := assignmentFixtureRequest(address, "controller-a", "legacy-protected-successor", 1)

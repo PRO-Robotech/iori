@@ -205,6 +205,11 @@ CREATE FUNCTION iori.guard_trusted_build_freeze() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog
 AS $function$
 BEGIN
+    -- The Environment row lock serializes writers with staging. Fixed
+    -- snapshots could still miss an intent that committed while waiting.
+    IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE invalid_transaction_state USING MESSAGE = 'declaration writes require READ COMMITTED';
+    END IF;
     PERFORM FROM iori.environments AS e
     WHERE (e.account_id, e.project_id, e.application_id, e.environment_id) =
           (NEW.account_id, NEW.project_id, NEW.application_id, NEW.environment_id)
