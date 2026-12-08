@@ -136,7 +136,7 @@ func checkJournalAdmission(ctx context.Context, conn *pgx.Conn) error {
 func checkJournalLayout(ctx context.Context, conn *pgx.Conn) error {
 	// Hash the exact prosrc from the installed workload fence contract.
 	const durableWriteHash = "8439adf8860a00657675c67135d6f273034e08677e5f5a4da0a4b0debd80ec6d"
-	const nextHeadHash = "2f702612df778c9ff24ef465ab79f9e35227a20ff8d048716f3d4d2251695a7f"
+	const nextHeadHash = "939c0174eff0082bdbcee2bdff497440142e0446ca5c6792b4d236c47c9c5375"
 	// Trigger type bits from pg_trigger encode ROW=1, BEFORE=2, INSERT=4,
 	// and UPDATE=16. The evidence trigger is an AFTER trigger.
 	const query = `WITH relations AS (

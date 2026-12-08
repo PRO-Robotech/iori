@@ -225,8 +225,7 @@ BEGIN
                 RAISE EXCEPTION 'workload fence requires exact active base admission'
                     USING ERRCODE = 'check_violation', CONSTRAINT = 'workload_fence_base_admission';
             END IF;
-        ELSIF saved ->> 'State' = 'open' AND base_admission IS NOT NULL
-              AND base_admission IS DISTINCT FROM prior -> 'BaseAdmission' THEN
+        ELSIF saved ->> 'State' = 'open' AND base_admission IS DISTINCT FROM prior -> 'BaseAdmission' THEN
             RAISE EXCEPTION 'workload fence cannot change its base admission'
                 USING ERRCODE = 'check_violation', CONSTRAINT = 'workload_fence_base_admission';
         END IF;

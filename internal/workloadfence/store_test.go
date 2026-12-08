@@ -442,13 +442,25 @@ func TestPostgresWorkloadFenceRequiresBaseAdmission(t *testing.T) {
 	put(fence, &command)
 
 	fence.Sequence++
-	fence.Pending, fence.BaseAdmission = nil, nil
+	fence.Pending = nil
 	command.State = Stopped
 	command.Outcome = &ObjectState{Object: fence.Object, ResourceVersion: "43", Gate: fence.Gate, Command: emptyCommand}
-	outcome := put(fence, &command)
-	if !sameJournalCommand(outcome.Command, &command) {
-		t.Fatalf("could not settle a reservation with historical outcome encoding: %+v", outcome)
+	legacyWriter := fence
+	legacyWriter.BaseAdmission = nil
+	rejectInSQL(legacyWriter, &command)
+	if _, err := journal.CompareAndSwap(ctx, fence.Sequence-1, legacyWriter, &command); !errors.Is(err, ErrStale) {
+		t.Fatalf("completion could erase base admission from an open gate: %v", err)
 	}
+	outcome := put(fence, &command)
+	if !sameJournalCommand(outcome.Command, &command) || !sameBaseAdmission(outcome.Fence.BaseAdmission, &admission) {
+		t.Fatalf("settlement lost its terminal outcome or base admission: %+v", outcome)
+	}
+	fence.Sequence++
+	newCommand := Command{ID: "next-command", ControllerIdentity: fence.ControllerIdentity, Pair: fence.Pair, State: Reserved,
+		Patch: Patch{Before: *command.Outcome, Gate: fence.Gate, Command: "next-command",
+			Workload: &WorkloadChange{Replicas: 1, Template: json.RawMessage(`{"spec":{}}`)}}}
+	fence.Pending = &newCommand
+	put(fence, &newCommand)
 }
 
 func (*journalTestWAL) Open(_ context.Context, primary store.Primary) (store.WALApproval, error) {

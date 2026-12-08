@@ -366,7 +366,7 @@ func checkJournalTransition(current Snapshot, next Fence, command *Command) erro
 func checkBaseAdmissionTransition(before, next Fence, command *Command) error {
 	reserving := command != nil && command.State == Reserved
 	if next.State != Opening && !(next.State == Open && before.State == Opening) && !reserving {
-		if next.State == Open && next.BaseAdmission != nil && !sameBaseAdmission(before.BaseAdmission, next.BaseAdmission) {
+		if next.State == Open && !sameBaseAdmission(before.BaseAdmission, next.BaseAdmission) {
 			return ErrStale
 		}
 		return nil
