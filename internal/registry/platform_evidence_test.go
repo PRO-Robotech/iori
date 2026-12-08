@@ -147,7 +147,7 @@ func TestCheckWithPlatformEvidenceUsesCurrentTrust(t *testing.T) {
 			t.Fatalf("evidence for %q lost the verified decision: %+v", item.ComponentID, decision)
 		}
 		if i == 0 && !decision.UsableUntil.Equal(until) ||
-			i == 1 && (!decision.UsableUntil.After(until) || decision.UsableUntil.After(earliest.Add(time.Minute))) {
+			i == 1 && (!decision.UsableUntil.After(until) || decision.UsableUntil.UTC().After(earliest.Add(time.Minute).UTC())) {
 			t.Fatalf("evidence for %q has inconsistent expiry: %s (batch minimum %s)", item.ComponentID, decision.UsableUntil, until)
 		}
 	}
