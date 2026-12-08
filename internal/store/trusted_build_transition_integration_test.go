@@ -257,7 +257,15 @@ func testTrustedBuildOwnerFences(t *testing.T, repo *Store, cluster, admin, runt
 	}
 	first := assignmentFixtureRequest(address, "controller-a", "cutover-first", 0)
 	first.Targets, first.TargetsDigest, _ = CanonicalFenceTargets(append(first.Targets, FenceTarget{Kind: "routes", TargetID: "fixture-owner-route"}))
-	if receipt, err := repo.ActivateAssignment(ctx, barrierFixtureRequest(first, assign(first))); err != nil || receipt == nil {
+	firstBarrier := barrierFixtureRequest(first, assign(first))
+	// The proof replay index is shared with earlier subtests in this database.
+	// Use this installation's issuer and keep the physical JTIs stable across
+	// the two attestation types to exercise the independent replay namespaces.
+	const issuer = "fixture-cutover-issuer"
+	for index := range firstBarrier.Evidence {
+		firstBarrier.Evidence[index].Issuer = issuer
+	}
+	if receipt, err := repo.ActivateAssignment(ctx, firstBarrier); err != nil || receipt == nil {
 		t.Fatalf("ordinary barrier: %+v (%v)", receipt, err)
 	}
 
@@ -279,6 +287,7 @@ func testTrustedBuildOwnerFences(t *testing.T, repo *Store, cluster, admin, runt
 	}
 	for index := range request.Evidence {
 		proof := &request.Evidence[index]
+		proof.Issuer = issuer
 		switch proof.Kind {
 		case "routes":
 			proof.ProofType = "iori-fence+jwt"
@@ -327,6 +336,9 @@ func testTrustedBuildOwnerFences(t *testing.T, repo *Store, cluster, admin, runt
 			r.Evidence[0].ProofType = "iori-fence+jwt"
 			r.Evidence[0].TransitionDigest = ""
 			r.Evidence[0].JTI = "00000000-0000-4000-8000-000000000901"
+		}},
+		{"replayed_route_proof", func(r *BarrierRequest) {
+			r.Evidence[1].JTI = firstBarrier.Evidence[1].JTI
 		}},
 		{"route_transition_proof", func(r *BarrierRequest) {
 			r.Evidence[1].ProofType = "iori-trusted-build-transition+jwt"
