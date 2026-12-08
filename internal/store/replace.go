@@ -16,6 +16,7 @@ import (
 var (
 	ErrRouteRetirementLimit    = errors.New("environment route retirement limit reached")
 	ErrManifestEvidenceExpired = errors.New("manifest evidence missing or expired")
+	ErrTrustedBuildTransition  = errors.New("trusted-build transition in progress")
 )
 
 // RunKeyConflictError identifies the Job component whose key is retired or
@@ -68,16 +69,15 @@ func (s *Store) Replace(ctx context.Context, request ReplaceRequest, decide func
 			return false, err
 		}
 		if existing == nil {
-			// Read the epoch in a separate statement after acquiring the row lock.
-			// A policy update may have committed while the lock query was waiting.
-			const query = `SELECT trusted_build_policy_id, trusted_build_policy_revision, trusted_build_generation FROM iori.environments
-				WHERE (account_id, project_id, application_id, environment_id) = ($1, $2, $3, $4)`
-			var currentPolicy TrustedBuildPolicy
-			var generation int64
-			if err := tx.QueryRow(ctx, query, request.Address.args()...).Scan(&currentPolicy.ID, &currentPolicy.Revision, &generation); err != nil {
-				return false, fmt.Errorf("read locked Environment image policy: %w", err)
+			// Read the policy in a new statement after acquiring the row lock.
+			state, err := readTrustedBuildState(ctx, tx, request.Address)
+			if err != nil {
+				return false, err
 			}
-			if currentPolicy != request.ExpectedTrustedBuild || generation != request.ExpectedTrustedBuildGeneration {
+			if state.TransitionOpen {
+				return false, ErrTrustedBuildTransition
+			}
+			if state.Policy != request.ExpectedTrustedBuild || state.Generation != request.ExpectedTrustedBuildGeneration {
 				return false, ErrProfileChanged
 			}
 		}
@@ -112,6 +112,8 @@ func (s *Store) Replace(ctx context.Context, request ReplaceRequest, decide func
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23514" {
 			switch pgErr.ConstraintName {
+			case "trusted_build_transition_open":
+				return nil, ErrTrustedBuildTransition
 			case "trusted_build_policy_current":
 				return nil, ErrProfileChanged
 			case "trusted_build_evidence_current":
@@ -234,6 +236,8 @@ func saveRevision(ctx context.Context, tx pgx.Tx, address Address, base, revisio
 		var dbErr *pgconn.PgError
 		if errors.As(err, &dbErr) && dbErr.Code == "23514" {
 			switch dbErr.ConstraintName {
+			case "trusted_build_transition_open":
+				return ErrTrustedBuildTransition
 			case "route_retirement_limit":
 				return ErrRouteRetirementLimit
 			case "job_run_key_conflict":

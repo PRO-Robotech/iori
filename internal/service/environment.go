@@ -506,7 +506,8 @@ func storageError(err error) error {
 		return apierror.Detail(codes.Aborted, "SPEC_CONFLICT", "environment revision changed", "reread_target", false)
 	case errors.Is(err, store.ErrRouteRetirementLimit):
 		return apierror.Detail(codes.ResourceExhausted, "RESOURCE_LIMIT", "route retirement limit reached", "contact_operator", false)
-	case errors.Is(err, store.ErrProfileChanged), errors.Is(err, store.ErrManifestEvidenceExpired), errors.Is(err, store.ErrCatalogDeadline):
+	case errors.Is(err, store.ErrProfileChanged), errors.Is(err, store.ErrManifestEvidenceExpired), errors.Is(err, store.ErrCatalogDeadline),
+		errors.Is(err, store.ErrTrustedBuildTransition), errors.Is(err, store.ErrTrustedBuildOwnerFences):
 		return apierror.Dependency()
 	case errors.Is(err, store.ErrWALUnavailable), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return postgresDependency(err)

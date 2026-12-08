@@ -734,6 +734,10 @@ func TestW4Assignments(t *testing.T) {
 			t.Fatalf("fresh target after generation change: %v (%v)", current, err)
 		}
 	})
+	t.Run("trusted_build_transition_requires_physical_owner_evidence", func(t *testing.T) {
+		testTrustedBuildTransition(t, admin, authorities, fences, a, b, get, post, body, originalSpecBody, acceptedSpec)
+	})
+
 }
 
 type assignmentFixtureRepository interface {

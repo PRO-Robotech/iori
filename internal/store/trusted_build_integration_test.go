@@ -40,6 +40,10 @@ func TestStoreTrustedBuildPolicy(t *testing.T) {
 	})
 	admin := reservationFixturePool(t, socket, adminRole, database)
 	seedDL01ReservationFixture(t, admin)
+	migrateFixtureBefore(t, admin, trustedBuildTransitionsVersion)
+	reservationFixtureExec(t, admin, `INSERT INTO iori.environments
+		(account_id, project_id, application_id, environment_id, name, confirmed, trusted_build_policy_id, trusted_build_policy_revision)
+		VALUES ('fixture-account', 'legacy-project', 'legacy-app', 'legacy-trusted-build', 'legacy-trusted-build', true, 'trusted', 'p1')`)
 	if err := Migrate(ctx, admin); err != nil {
 		t.Fatal(err)
 	}
@@ -86,8 +90,21 @@ func TestStoreTrustedBuildPolicy(t *testing.T) {
 	}
 	setPolicy := func(t *testing.T, policy TrustedBuildPolicy, generation int64) {
 		t.Helper()
-		if tag, err := admin.Exec(t.Context(), bindPolicy, append(target.args(), policy.ID, policy.Revision)...); err != nil || tag.RowsAffected() != 1 {
-			t.Fatalf("operator could not bind exact Environment policy: %v", err)
+		// Emulate a catalogue change made before the transition migration. This
+		// suite exercises declaration evidence across previously deployed epochs.
+		const legacyPolicy = `UPDATE iori.environments SET trusted_build_policy_id = $5, trusted_build_policy_revision = $6,
+			trusted_build_generation = $7 WHERE (account_id, project_id, application_id, environment_id) = ($1, $2, $3, $4)`
+		if err := pgx.BeginFunc(t.Context(), admin, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(t.Context(), `ALTER TABLE iori.environments DISABLE TRIGGER advance_trusted_build_generation`); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(t.Context(), legacyPolicy, append(target.args(), policy.ID, policy.Revision, generation)...); err != nil {
+				return err
+			}
+			_, err := tx.Exec(t.Context(), `ALTER TABLE iori.environments ENABLE TRIGGER advance_trusted_build_generation`)
+			return err
+		}); err != nil {
+			t.Fatalf("seed legacy Environment policy: %v", err)
 		}
 		readPolicy(t, policy, generation)
 	}
@@ -230,6 +247,9 @@ func TestStoreTrustedBuildPolicy(t *testing.T) {
 		if current, err := replace(t, "base-current", 1, TrustedBuildPolicy{}, 5, time.Time{}); err != nil || current == nil || current.Result != ResultAlreadyCurrent {
 			t.Fatalf("expected base receipt with the current generation, got %+v (%v)", current, err)
 		}
+	})
+	t.Run("legacy_protected_to_base_requires_owner_fence", func(t *testing.T) {
+		testLegacyTrustedBuildTransition(t, repo, admin, runtime)
 	})
 }
 

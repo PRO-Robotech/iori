@@ -45,6 +45,7 @@ type AssignmentState struct {
 	Address                 Address
 	Latest, Active          *AssignmentRecord
 	Current                 *Snapshot
+	TrustedBuild            TrustedBuildState
 	RouteRetirements        []RouteRetirement
 	WorkloadRetirements     []WorkloadRetirement
 	MoreWorkloadRetirements bool
@@ -113,7 +114,7 @@ func assignmentWriteError(err error) error {
 	var dbErr *pgconn.PgError
 	if errors.As(err, &dbErr) && dbErr.Code == "23514" {
 		switch dbErr.ConstraintName {
-		case "assignment_generation_cas":
+		case "assignment_generation_cas", "trusted_build_transition_basis":
 			return ErrAssignmentConflict
 		case "assignment_revision_cas":
 			return ErrRevisionConflict
@@ -144,7 +145,7 @@ const assignmentRecordColumns = `g.generation, g.controller_subject_id, g.reques
 	COALESCE(g.requested_boundary, g.requested_at + interval '1 second'),
 	COALESCE(a.activated_boundary, a.activated_at + interval '1 second'), g.targets, g.targets_digest`
 
-// ReadAssignment returns the assignment, current declaration, and open route retirements in one snapshot.
+// ReadAssignment returns the assignment, declaration, image policy, and open retirements in one snapshot.
 // An activation is historical whenever its generation differs from the latest request.
 func (s *Store) ReadAssignment(ctx context.Context, address Address) (AssignmentState, error) {
 	var state AssignmentState
@@ -198,6 +199,10 @@ func readAssignmentState(ctx context.Context, tx pgx.Tx, address Address) (Assig
 		}
 	}
 	state.Current, err = readCurrent(ctx, tx, address)
+	if err != nil {
+		return AssignmentState{}, err
+	}
+	state.TrustedBuild, err = readTrustedBuildState(ctx, tx, address)
 	if err != nil {
 		return AssignmentState{}, err
 	}

@@ -248,6 +248,19 @@ message ControllerTarget {
   // Oldest unresolved removals, ordered by revision and component ID.
   repeated WorkloadRetirement workload_retirements = 7;
   bool more_workload_retirements = 8;
+  // The published policy and admission state for this exact target snapshot.
+  TrustedBuildState trusted_build_state = 9;
+}
+
+message TrustedBuildState {
+  string policy_id = 1;
+  string policy_revision = 2;
+  int64 generation = 3;
+  string policy_digest = 4;
+  // base, closed, trusted. Missing or unrecognized means admission is unavailable.
+  string mode = 5;
+  int64 assignment_generation = 6;
+  repeated string required_platforms = 7;
 }
 
 message FenceProof {

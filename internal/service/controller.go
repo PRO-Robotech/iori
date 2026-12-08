@@ -5,6 +5,7 @@ package service
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/PRO-Robotech/corelib/pagetoken"
@@ -275,7 +276,7 @@ func (c *Controller) GetTarget(ctx context.Context, request *ioriv1.GetTargetReq
 	if current.Address != address || latest == nil {
 		return nil, apierror.NotFound()
 	}
-	if latestMode != mode || !sameAssignmentPlanBasis(state, current) {
+	if latestMode != mode || !sameAssignmentPlanBasis(state, current) || !state.TrustedBuild.Equal(current.TrustedBuild) {
 		return nil, apierror.Dependency()
 	}
 	return controllerTargetMessage(current, latest, latestMode, planState)
@@ -322,6 +323,13 @@ func controllerTargetMessage(state store.AssignmentState, record *store.Assignme
 		ProtectedTargetsDigest:  record.TargetsDigest,
 		ProtectedTargets:        make([]*ioriv1.FenceTarget, 0, len(record.Targets)),
 		MoreWorkloadRetirements: state.MoreWorkloadRetirements,
+	}
+	if policy := state.TrustedBuild; policy.Mode != "" {
+		result.TrustedBuildState = &ioriv1.TrustedBuildState{
+			PolicyId: policy.Policy.ID, PolicyRevision: policy.Policy.Revision, Generation: policy.Generation,
+			PolicyDigest: policy.Digest, Mode: policy.Mode, AssignmentGeneration: record.Generation,
+			RequiredPlatforms: slices.Clone(policy.RequiredPlatforms),
+		}
 	}
 	for _, target := range record.Targets {
 		result.ProtectedTargets = append(result.ProtectedTargets, &ioriv1.FenceTarget{Kind: target.Kind, TargetId: target.TargetID})

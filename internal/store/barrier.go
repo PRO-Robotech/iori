@@ -20,8 +20,9 @@ const (
 )
 
 var (
-	ErrBarrierMismatch        = errors.New("barrier does not match the current assignment")
-	ErrBarrierEvidenceInvalid = errors.New("barrier evidence is invalid")
+	ErrBarrierMismatch         = errors.New("barrier does not match the current assignment")
+	ErrBarrierEvidenceInvalid  = errors.New("barrier evidence is invalid")
+	ErrTrustedBuildOwnerFences = errors.New("trusted-build owner fence evidence is unavailable")
 )
 
 type BarrierRequest struct {
@@ -167,8 +168,10 @@ func barrierStoreError(err error) error {
 		switch dbErr.ConstraintName {
 		case "barrier_current_controller":
 			return ErrNotFound
-		case "barrier_current_prerequisites":
+		case "barrier_current_prerequisites", "trusted_build_transition_basis":
 			return ErrBarrierMismatch
+		case "trusted_build_owner_fences_required":
+			return ErrTrustedBuildOwnerFences
 		case "barrier_evidence_valid":
 			return ErrBarrierEvidenceInvalid
 		case "barrier_receipt_key":

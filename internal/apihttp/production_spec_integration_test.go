@@ -16,6 +16,7 @@ import (
 	"time"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/jackc/pgx/v5"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	rpcstatus "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc/codes"
@@ -378,9 +379,26 @@ func TestW3SpecDeclarations(t *testing.T) {
 		auth.unavailableManifest.Store(false)
 		bindings.mode.Store(0)
 		const policy = "catalog-builds"
-		const setRevision = `UPDATE iori.environments SET trusted_build_policy_id = $1, trusted_build_policy_revision = $2
-			WHERE (account_id, project_id, application_id, environment_id) = ($3, $4, $5, $6)`
-		mustExec(t, admin, setRevision, policy, "p1", fixtureAccount, fixtureProject, fixtureApplication, fixtureEnvironment)
+		// Recreate pre-transition catalogue updates to exercise the existing
+		// ValidateSpec and ReplaceSpec evidence and replay contracts.
+		setRevision := func(ctx context.Context, revision string) error {
+			const update = `UPDATE iori.environments SET trusted_build_policy_id = $1, trusted_build_policy_revision = $2,
+				trusted_build_generation = trusted_build_generation + 1
+				WHERE (account_id, project_id, application_id, environment_id) = ($3, $4, $5, $6)`
+			return pgx.BeginFunc(ctx, admin, func(tx pgx.Tx) error {
+				if _, err := tx.Exec(ctx, `ALTER TABLE iori.environments DISABLE TRIGGER advance_trusted_build_generation`); err != nil {
+					return err
+				}
+				if _, err := tx.Exec(ctx, update, policy, revision, fixtureAccount, fixtureProject, fixtureApplication, fixtureEnvironment); err != nil {
+					return err
+				}
+				_, err := tx.Exec(ctx, `ALTER TABLE iori.environments ENABLE TRIGGER advance_trusted_build_generation`)
+				return err
+			})
+		}
+		if err := setRevision(t.Context(), "p1"); err != nil {
+			t.Fatal(err)
+		}
 		precondition := read(callV3).GetWritePrecondition()
 		const protectedKey = "w3-spec-protected-new-write"
 		const catalogImage = `"componentId":"catalog","kind":"web","image":"registry.example.com/shop/catalog@sha256:`
@@ -428,15 +446,14 @@ func TestW3SpecDeclarations(t *testing.T) {
 		auth.proofTTL.Store(int64(5 * time.Second))
 		rotateDuringD5 := func(revision string) func(context.Context, string, string, string, string, string) httpResult {
 			return serveObserved(func(ctx context.Context) error {
-				_, err := admin.Exec(ctx, setRevision, policy, revision, fixtureAccount, fixtureProject, fixtureApplication, fixtureEnvironment)
-				return err
+				return setRevision(ctx, revision)
 			})
 		}
 		failDependency(rotateDuringD5("p2")(ctx, http.MethodPost, validatePath, declaration, "", fixtureToken))
 		failDependency(writeProtected(rotateDuringD5("p3")))
 		callReactivatesPolicy := serveObserved(func(ctx context.Context) error {
 			for _, revision := range []string{"p4", "p3"} {
-				if _, err := admin.Exec(ctx, setRevision, policy, revision, fixtureAccount, fixtureProject, fixtureApplication, fixtureEnvironment); err != nil {
+				if err := setRevision(ctx, revision); err != nil {
 					return err
 				}
 			}
@@ -453,7 +470,9 @@ func TestW3SpecDeclarations(t *testing.T) {
 		saved := new(operation.Operation)
 		writeProtected(callV3).decode(t, saved)
 		assertReceipt(t, saved, "saved", 9)
-		mustExec(t, admin, setRevision, policy, "p4", fixtureAccount, fixtureProject, fixtureApplication, fixtureEnvironment)
+		if err := setRevision(t.Context(), "p4"); err != nil {
+			t.Fatal(err)
+		}
 		auth.unavailableManifest.Store(true)
 		checked := auth.manifestCalls.Load()
 		replayed := new(operation.Operation)
