@@ -61,8 +61,8 @@ type WorkloadChange struct {
 }
 
 // Patch is frozen before dispatch. A nil Workload changes only the gate;
-// a workload update changes replicas and the command marker. A deactivation
-// pins the existing template in BeforeTemplateDigest.
+// a workload update changes replicas and the command marker. Deactivation
+// and protected retirement pin the existing template in BeforeTemplateDigest.
 type Patch struct {
 	Before               ObjectState
 	Gate                 string
@@ -115,7 +115,8 @@ type Command struct {
 	Patch              Patch
 	State              CommandState
 	Outcome            *ObjectState
-	Rollout            *RouteReservation `json:",omitempty"`
+	Rollout            *RouteReservation     `json:",omitempty"`
+	TrustedImage       *TrustedImageDecision `json:",omitempty"`
 }
 
 type SealIntent struct {
@@ -158,7 +159,8 @@ type Fence struct {
 	InstalledAt        time.Time
 	BarrierExpiresAt   time.Time
 	BarrierDigest      string
-	BaseAdmission      *BaseAdmission `json:",omitempty"`
+	BaseAdmission      *BaseAdmission    `json:",omitempty"`
+	TrustedAdmission   *TrustedAdmission `json:",omitempty"`
 	Pending            *Command
 	Seal               *SealIntent
 	RouteScope         *routeledger.Scope `json:",omitempty"`

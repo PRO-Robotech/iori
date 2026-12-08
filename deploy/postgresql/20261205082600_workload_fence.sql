@@ -117,6 +117,10 @@ DECLARE
     saved jsonb;
     prior jsonb;
     base_admission jsonb;
+    trusted_admission jsonb;
+    trusted_image jsonb;
+    retiring boolean;
+    deactivating boolean;
     command_data jsonb;
     route_scope jsonb;
     workload_address jsonb;
@@ -131,6 +135,12 @@ BEGIN
     FROM iori_workload_fence.events AS e
     WHERE (e.installation_id, e.account_id, e.project_id, e.application_id, e.environment_id, e.target_id, e.sequence) =
           (NEW.installation_id, NEW.account_id, NEW.project_id, NEW.application_id, NEW.environment_id, NEW.target_id, NEW.sequence);
+    base_admission := saved -> 'BaseAdmission';
+    trusted_admission := saved -> 'TrustedAdmission';
+    IF trusted_admission IS NOT NULL AND (base_admission IS NOT NULL OR saved ->> 'State' NOT IN ('opening', 'open')) THEN
+        RAISE EXCEPTION 'workload fence requires one admission profile for an opening or open gate'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'workload_fence_trusted_admission';
+    END IF;
     IF TG_OP = 'INSERT' AND saved ->> 'State' IS DISTINCT FROM 'closing' THEN
         RAISE EXCEPTION 'workload fence initially requires a closed admission'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'workload_fence_base_admission';
@@ -197,9 +207,8 @@ BEGIN
             END IF;
         END IF;
 
-        -- An old writer serializes no BaseAdmission. Keep its existing
-        -- reservations readable and settleable, while rejecting new admits.
-        base_admission := saved -> 'BaseAdmission';
+        -- Older open rows remain readable and settleable. Only a typed
+        -- admission may authorize an opening transition or a reservation.
         IF saved ->> 'State' = 'opening'
            OR (saved ->> 'State' = 'open' AND prior ->> 'State' = 'opening')
            OR command_data ->> 'State' = 'reserved' THEN
@@ -212,21 +221,88 @@ BEGIN
                    AND (saved #>> '{Pair,Revision}') COLLATE "C" ~ '^(0|[1-9][0-9]{0,18})$'
                    AND (saved #>> '{Pair,TargetsDigest}') COLLATE "C" ~ '^sha256:[0-9a-f]{64}$'
                    AND (saved ->> 'ControllerIdentity') COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$') IS NOT TRUE
-               OR jsonb_typeof(base_admission -> 'PolicyGeneration') IS DISTINCT FROM 'number'
-               OR ((base_admission ->> 'PolicyGeneration') COLLATE "C" ~ '^(0|[1-9][0-9]{0,18})$'
-                   AND (base_admission ->> 'PolicyGeneration')::numeric <= 9223372036854775807) IS NOT TRUE
-               OR base_admission IS DISTINCT FROM jsonb_build_object('Key', saved -> 'Key', 'Pair', saved -> 'Pair',
-                    'ControllerIdentity', saved -> 'ControllerIdentity', 'PolicyGeneration', base_admission -> 'PolicyGeneration')
-               OR (prior ->> 'State' <> 'installed' AND base_admission IS DISTINCT FROM prior -> 'BaseAdmission')
+               OR (prior ->> 'State' <> 'installed' AND
+                   (base_admission IS DISTINCT FROM prior -> 'BaseAdmission'
+                    OR trusted_admission IS DISTINCT FROM prior -> 'TrustedAdmission'))
                OR (command_data ->> 'State' = 'reserved' AND
                    (saved ->> 'State' <> 'open' OR prior ->> 'State' <> 'open'
                     OR command_data -> 'Pair' IS DISTINCT FROM saved -> 'Pair'
                     OR command_data -> 'ControllerIdentity' IS DISTINCT FROM saved -> 'ControllerIdentity')) THEN
-                RAISE EXCEPTION 'workload fence requires exact active base admission'
+                RAISE EXCEPTION 'workload fence requires admission for its exact current gate'
                     USING ERRCODE = 'check_violation', CONSTRAINT = 'workload_fence_base_admission';
             END IF;
-        ELSIF saved ->> 'State' = 'open' AND base_admission IS DISTINCT FROM prior -> 'BaseAdmission' THEN
-            RAISE EXCEPTION 'workload fence cannot change its base admission'
+
+            IF trusted_admission IS NULL THEN
+                IF jsonb_typeof(base_admission -> 'PolicyGeneration') IS DISTINCT FROM 'number'
+                   OR ((base_admission ->> 'PolicyGeneration') COLLATE "C" ~ '^(0|[1-9][0-9]{0,18})$'
+                       AND (base_admission ->> 'PolicyGeneration')::numeric <= 9223372036854775807) IS NOT TRUE
+                   OR base_admission - 'ActivationDigest' IS DISTINCT FROM jsonb_build_object('Key', saved -> 'Key',
+                        'Pair', saved -> 'Pair', 'ControllerIdentity', saved -> 'ControllerIdentity',
+                        'PolicyGeneration', base_admission -> 'PolicyGeneration')
+                   OR ((base_admission ? 'ActivationDigest') AND
+                       base_admission -> 'ActivationDigest' IS DISTINCT FROM saved -> 'BarrierDigest')
+                   OR (command_data ->> 'State' = 'reserved' AND command_data ? 'TrustedImage') THEN
+                    RAISE EXCEPTION 'workload fence requires exact active base admission'
+                        USING ERRCODE = 'check_violation', CONSTRAINT = 'workload_fence_base_admission';
+                END IF;
+            ELSE
+                IF jsonb_typeof(trusted_admission -> 'PolicyGeneration') IS DISTINCT FROM 'number'
+                   OR ((trusted_admission ->> 'PolicyGeneration') COLLATE "C" ~ '^[1-9][0-9]{0,18}$'
+                       AND (trusted_admission ->> 'PolicyGeneration')::numeric <= 9223372036854775807
+                       AND (trusted_admission ->> 'PolicyID') COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+                       AND (trusted_admission ->> 'PolicyRevision') COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+                       AND (trusted_admission ->> 'PolicyDigest') COLLATE "C" ~ '^sha256:[0-9a-f]{64}$'
+                       AND (trusted_admission ->> 'PlatformsDigest') COLLATE "C" ~ '^sha256:[0-9a-f]{64}$') IS NOT TRUE
+                   OR trusted_admission - 'ActivationDigest' IS DISTINCT FROM jsonb_build_object('Key', saved -> 'Key',
+                        'Pair', saved -> 'Pair', 'ControllerIdentity', saved -> 'ControllerIdentity',
+                        'PolicyGeneration', trusted_admission -> 'PolicyGeneration', 'PolicyID', trusted_admission -> 'PolicyID',
+                        'PolicyRevision', trusted_admission -> 'PolicyRevision', 'PolicyDigest', trusted_admission -> 'PolicyDigest',
+                        'PlatformsDigest', trusted_admission -> 'PlatformsDigest')
+                   OR ((trusted_admission ? 'ActivationDigest') AND
+                       trusted_admission -> 'ActivationDigest' IS DISTINCT FROM saved -> 'BarrierDigest') THEN
+                    RAISE EXCEPTION 'workload fence requires exact active trusted-build admission'
+                        USING ERRCODE = 'check_violation', CONSTRAINT = 'workload_fence_trusted_admission';
+                END IF;
+                IF command_data ->> 'State' = 'reserved' THEN
+                    trusted_image := command_data -> 'TrustedImage';
+                    retiring := command_data #> '{Patch,Workload,Retire}' IS NOT DISTINCT FROM 'true'::jsonb;
+                    deactivating := command_data #> '{Patch,Workload,Deactivate}' IS NOT DISTINCT FROM 'true'::jsonb;
+                    IF retiring OR deactivating THEN
+                        IF (retiring AND deactivating) OR trusted_image IS NOT NULL
+                           OR command_data #> '{Patch,Workload,Replicas}' IS DISTINCT FROM '0'::jsonb
+                           OR command_data #> '{Patch,Workload,Template}' IS DISTINCT FROM 'null'::jsonb
+                           OR ((command_data #>> '{Patch,BeforeTemplateDigest}') COLLATE "C" ~ '^sha256:[0-9a-f]{64}$') IS NOT TRUE THEN
+                            RAISE EXCEPTION 'trusted workload cleanup must preserve its template and scale to zero'
+                                USING ERRCODE = 'check_violation', CONSTRAINT = 'workload_fence_trusted_image';
+                        END IF;
+                    ELSE
+                        IF trusted_image -> 'Admission' IS DISTINCT FROM trusted_admission
+                           OR command_data #> '{Patch,Before,Object}' IS DISTINCT FROM saved -> 'Object'
+                           OR jsonb_typeof(command_data #> '{Patch,Workload,Template,spec,containers}') IS DISTINCT FROM 'array'
+                           OR trusted_image -> 'ComponentID' IS DISTINCT FROM command_data -> 'ComponentID'
+                           OR trusted_image -> 'ChangeDigest' IS DISTINCT FROM command_data -> 'ChangeDigest'
+                           OR trusted_image -> 'NativeImage' IS DISTINCT FROM command_data #> '{Patch,Workload,Template,spec,containers,0,image}'
+                           OR command_data #>> '{Patch,Workload,Template,spec,containers,0,name}' IS DISTINCT FROM 'app'
+                           OR command_data #> '{Patch,Workload,Template,spec,containers,1}' IS NOT NULL
+                           OR ((trusted_image ->> 'ComponentID') COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'
+                               AND (trusted_image ->> 'ChangeDigest') COLLATE "C" ~ '^sha256:[0-9a-f]{64}$'
+                               AND (trusted_image ->> 'DeclaredImage') COLLATE "C" ~ '^[^@]{1,440}@sha256:[0-9a-f]{64}$'
+                               AND (trusted_image ->> 'NativeImage') COLLATE "C" ~ '^[^@]{1,440}@sha256:[0-9a-f]{64}$'
+                               AND split_part(trusted_image ->> 'DeclaredImage', '@', 1) = split_part(trusted_image ->> 'NativeImage', '@', 1)
+                               AND (trusted_image ->> 'ExpiresAt') COLLATE "C" ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?Z$') IS NOT TRUE THEN
+                            RAISE EXCEPTION 'trusted workload reservation requires its exact OCI image decision'
+                                USING ERRCODE = 'check_violation', CONSTRAINT = 'workload_fence_trusted_image';
+                        END IF;
+                        IF clock_timestamp() >= (trusted_image ->> 'ExpiresAt')::timestamptz THEN
+                            RAISE EXCEPTION 'trusted workload image decision expired before reservation'
+                                USING ERRCODE = 'check_violation', CONSTRAINT = 'workload_fence_trusted_image';
+                        END IF;
+                    END IF;
+                END IF;
+            END IF;
+        ELSIF saved ->> 'State' = 'open' AND
+            (base_admission IS DISTINCT FROM prior -> 'BaseAdmission' OR trusted_admission IS DISTINCT FROM prior -> 'TrustedAdmission') THEN
+            RAISE EXCEPTION 'workload fence cannot change its active admission'
                 USING ERRCODE = 'check_violation', CONSTRAINT = 'workload_fence_base_admission';
         END IF;
     END IF;

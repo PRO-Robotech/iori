@@ -410,7 +410,8 @@ func TestPostgresWorkloadFenceRequiresBaseAdmission(t *testing.T) {
 	fence.Sequence++
 	fence.State, fence.BarrierExpiresAt, fence.BarrierDigest = Opening, time.Now().Add(time.Minute).UTC(), fence.Pair.TargetsDigest
 	rejectInSQL(fence, nil)
-	admission := BaseAdmission{Key: fence.Key, Pair: fence.Pair, ControllerIdentity: fence.ControllerIdentity, PolicyGeneration: 2}
+	admission := BaseAdmission{Key: fence.Key, Pair: fence.Pair, ControllerIdentity: fence.ControllerIdentity,
+		PolicyGeneration: 2, ActivationDigest: fence.BarrierDigest}
 	wrongScope := admission
 	wrongScope.Key.TargetID = "wrong-slot"
 	fence.BaseAdmission = &wrongScope
@@ -461,6 +462,85 @@ func TestPostgresWorkloadFenceRequiresBaseAdmission(t *testing.T) {
 			Workload: &WorkloadChange{Replicas: 1, Template: json.RawMessage(`{"spec":{}}`)}}}
 	fence.Pending = &newCommand
 	put(fence, &newCommand)
+}
+
+func TestPostgresWorkloadFenceRequiresFreshTrustedImageAtCommit(t *testing.T) {
+	ctx := t.Context()
+	journal, err := OpenPostgresStore(ctx, journalTestConfig(t), new(journalTestWAL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+	f, _, _ := newTrustedDeploymentFixture(t)
+	opened, err := f.owner.Execute(ctx, f.request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memory := *f.journal.head
+	fence := Fence{Key: memory.Key, Pair: memory.Pair, Object: memory.Object, Epoch: memory.Epoch, Sequence: 1,
+		State: Closing, Gate: bootstrapGate, LastCommand: emptyCommand, ControllerIdentity: memory.ControllerIdentity,
+		RouteScope: memory.RouteScope}
+	put := func(next Fence, command *Command) Snapshot {
+		t.Helper()
+		snapshot, err := journal.CompareAndSwap(ctx, next.Sequence-1, next, command)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return snapshot
+	}
+	closing := put(fence, nil)
+	fence.Sequence++
+	fence.State, fence.InstalledAt = Installed, closing.ReadAt
+	fence.Gate = gateMarker(fence)
+	put(fence, nil)
+	fence.Sequence++
+	fence.State, fence.BarrierExpiresAt, fence.BarrierDigest = Opening, memory.BarrierExpiresAt, memory.BarrierDigest
+	fence.TrustedAdmission = memory.TrustedAdmission
+	put(fence, nil)
+	fence.Sequence++
+	fence.State = Open
+	fence.Gate = memory.Gate
+	put(fence, nil)
+
+	fence.Sequence++
+	command := opened
+	command.Outcome, command.State = nil, Reserved
+	fence.Pending = &command
+	for _, tc := range []struct {
+		name string
+		edit func(*Command)
+	}{
+		{"missing decision", func(c *Command) { c.TrustedImage = nil }},
+		{"wrong native image", func(c *Command) { c.TrustedImage.NativeImage = c.TrustedImage.DeclaredImage }},
+		{"expired decision", func(c *Command) {
+			c.TrustedImage.ExpiresAt = time.Now().Add(-time.Second).UTC().Truncate(time.Microsecond)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old, edited := *command.TrustedImage, command
+			edited.TrustedImage = &old
+			tc.edit(&edited)
+			next := fence
+			next.Pending = &edited
+			tx, err := journal.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(ctx)
+			if advanced, err := advanceJournal(ctx, tx, next.Sequence-1, next, &edited); err != nil || !advanced {
+				t.Fatalf("did not reach deferred SQL validation: %t, %v", advanced, err)
+			}
+			var rejected *pgconn.PgError
+			if err := tx.Commit(ctx); !errors.As(err, &rejected) || rejected.Code != "23514" ||
+				rejected.ConstraintName != "workload_fence_trusted_image" {
+				t.Fatalf("SQL accepted the invalid decision or failed outside its guard: %v", err)
+			}
+		})
+	}
+	outcome := put(fence, &command)
+	if outcome.Command == nil || !sameJournalCommand(&command, outcome.Command) {
+		t.Fatalf("accepted reservation lost its durable proof: %+v", outcome)
+	}
 }
 
 func (*journalTestWAL) Open(_ context.Context, primary store.Primary) (store.WALApproval, error) {

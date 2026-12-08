@@ -47,6 +47,7 @@ type AuthorityConfig struct {
 	ManagedRoute      *routeledger.Scope
 	Barrier           *fenceproof.Verifier
 	TransitionBarrier *fenceproof.TransitionVerifier
+	TrustedImages     TrustedImageValidator
 }
 
 // Authority is installed in the trusted part of one controller. The reader
@@ -56,6 +57,7 @@ type Authority struct{ cfg AuthorityConfig }
 var _ workloadfence.Authority = (*Authority)(nil)
 var _ workloadfence.TransitionAuthority = (*Authority)(nil)
 var _ workloadfence.TransitionOpeningAuthority = (*Authority)(nil)
+var _ workloadfence.TrustedAuthority = (*Authority)(nil)
 var _ workloadfence.RetirementAuthority = (*Authority)(nil)
 
 var subjectPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
@@ -114,6 +116,11 @@ func (a *Authority) AuthorizeBaseAdmission(ctx context.Context, key workloadfenc
 	if err != nil {
 		return workloadfence.BaseAdmission{}, err
 	}
+	return a.baseAdmission(target, key, pair, controller)
+}
+
+func (a *Authority) baseAdmission(target *ioriv1.ControllerTarget, key workloadfence.Key, pair workloadfence.Pair,
+	controller string) (workloadfence.BaseAdmission, error) {
 	policy := target.GetTrustedBuildState()
 	if policy == nil || len(policy.ProtoReflect().GetUnknown()) != 0 || policy.GetMode() != "base" ||
 		policy.GetTransitionOpen() ||
@@ -226,26 +233,32 @@ func (a *Authority) deactivateChange(target *ioriv1.ControllerTarget, inventory 
 }
 
 func (a *Authority) retireChange(snapshot *ioriv1.SpecSnapshot) (workloadfence.WorkloadChange, error) {
-	normalized, err := spec.NormalizeV1(snapshot.GetSpec(), snapshot.GetNormalizationVersion())
-	if err != nil || normalized.Digest != snapshot.GetSpecDigest() || !proto.Equal(normalized.Spec, snapshot.GetSpec()) {
-		return workloadfence.WorkloadChange{}, workloadfence.ErrUnavailable
-	}
-	// GetTarget emits a fingerprint for every component in canonical order.
-	// Both representations must agree before an absence can authorize retirement.
-	fingerprints := snapshot.GetComponentFingerprints()
-	if len(fingerprints) != len(normalized.Spec.Components) {
-		return workloadfence.WorkloadChange{}, workloadfence.ErrUnavailable
-	}
-	for i, component := range normalized.Spec.Components {
-		id := component.GetComponentId()
-		if fingerprints[i].GetComponentId() != id || fingerprints[i].GetFingerprint() != normalized.ComponentFingerprints[id] {
-			return workloadfence.WorkloadChange{}, workloadfence.ErrUnavailable
-		}
+	normalized, err := exactWorkloadDeclaration(snapshot)
+	if err != nil {
+		return workloadfence.WorkloadChange{}, err
 	}
 	if _, present := normalized.ComponentFingerprints[a.cfg.ComponentID]; present {
 		return workloadfence.WorkloadChange{}, workloadfence.ErrDenied
 	}
 	return workloadfence.WorkloadChange{Retire: true, Replicas: 0}, nil
+}
+
+func exactWorkloadDeclaration(snapshot *ioriv1.SpecSnapshot) (spec.Normalized, error) {
+	normalized, err := spec.NormalizeV1(snapshot.GetSpec(), snapshot.GetNormalizationVersion())
+	if err != nil || normalized.Digest != snapshot.GetSpecDigest() || !proto.Equal(normalized.Spec, snapshot.GetSpec()) {
+		return spec.Normalized{}, workloadfence.ErrUnavailable
+	}
+	fingerprints := snapshot.GetComponentFingerprints()
+	if len(fingerprints) != len(normalized.Spec.Components) {
+		return spec.Normalized{}, workloadfence.ErrUnavailable
+	}
+	for i, component := range normalized.Spec.Components {
+		id := component.GetComponentId()
+		if fingerprints[i].GetComponentId() != id || fingerprints[i].GetFingerprint() != normalized.ComponentFingerprints[id] {
+			return spec.Normalized{}, workloadfence.ErrUnavailable
+		}
+	}
+	return normalized, nil
 }
 
 func (a *Authority) freshTarget(ctx context.Context, action workloadfence.GateAction, key workloadfence.Key, pair workloadfence.Pair,

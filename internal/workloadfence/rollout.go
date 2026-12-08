@@ -187,18 +187,26 @@ func validCommandRoute(key Key, object Object, scope *routeledger.Scope, command
 		if scope == nil || err != nil || digest != command.ChangeDigest || !digestPattern.MatchString(command.Patch.BeforeTemplateDigest) {
 			return false
 		}
-	} else if command.Patch.BeforeTemplateDigest != "" {
+	} else if command.Patch.BeforeTemplateDigest != "" &&
+		(command.Patch.Workload == nil || !command.Patch.Workload.Retire || !digestPattern.MatchString(command.Patch.BeforeTemplateDigest)) {
 		return false
 	}
 	reservation := command.Rollout
 	if scope == nil || reservation == nil {
-		return scope == nil && reservation == nil
+		if scope != nil || reservation != nil {
+			return false
+		}
+		if command.TrustedImage == nil {
+			return true
+		}
+		digest, err := commandIntentDigest(command.Patch, nil, command.TrustedImage)
+		return err == nil && command.IntentDigest == digest
 	}
 	edit := reservation.Edit
 	if reservation.Scope != *scope || !validSlotEdit(key, object, edit) || edit.Fence != routeFence(command.Pair, command.ControllerIdentity) ||
 		edit.Change.CommandID != command.ID || edit.Change.ChangeDigest != command.ChangeDigest || command.Patch.Workload == nil {
 		return false
 	}
-	digest, err := commandIntentDigest(command.Patch, reservation)
+	digest, err := commandIntentDigest(command.Patch, reservation, command.TrustedImage)
 	return err == nil && command.IntentDigest == digest
 }

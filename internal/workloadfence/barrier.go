@@ -40,9 +40,17 @@ type TransitionOpeningAuthority interface {
 		checkpoint TransitionOpeningCheckpoint, submission BarrierSubmission) (time.Time, error)
 }
 
-func (o *Owner) verifyBaseOpening(ctx context.Context, fence Fence, admission BaseAdmission,
+func (o *Owner) openingAdmission(ctx context.Context, pair Pair, controller string) (OpeningAdmission, error) {
+	if authority, ok := o.authority.(TrustedAuthority); ok {
+		return authority.AuthorizeWorkloadOpening(ctx, o.key, pair, controller)
+	}
+	admission, err := o.authority.AuthorizeBaseAdmission(ctx, o.key, pair, controller)
+	return OpeningAdmission{Base: &admission}, err
+}
+
+func (o *Owner) verifyGateOpening(ctx context.Context, fence Fence, activationDigest string,
 	submission BarrierSubmission) (time.Time, string, error) {
-	if admission.ActivationDigest == "" {
+	if activationDigest == "" {
 		return o.verifyOpeningBarrier(fence, submission, time.Now().UTC())
 	}
 	authority, ok := o.authority.(TransitionOpeningAuthority)
@@ -61,14 +69,14 @@ func (o *Owner) verifyBaseOpening(ctx context.Context, fence Fence, admission Ba
 	checkpoint := TransitionOpeningCheckpoint{ClosedAt: observed.InstalledAt, MeasuredAt: observed.MeasuredAt,
 		EvidenceRef: observed.evidenceRef}
 	expires, err := authority.VerifyTransitionOpening(ctx, o.key, fence.Pair, fence.ControllerIdentity,
-		admission.ActivationDigest, checkpoint, submission)
+		activationDigest, checkpoint, submission)
 	if err != nil {
 		return time.Time{}, "", err
 	}
 	if !time.Now().Before(expires) {
 		return time.Time{}, "", ErrStale
 	}
-	return expires, admission.ActivationDigest, nil
+	return expires, activationDigest, nil
 }
 
 // AttestInstalled issues evidence only for this owner's physically confirmed
@@ -91,7 +99,7 @@ func (o *Owner) AttestInstalled(ctx context.Context, pair Pair, controller strin
 			return ErrUnavailable
 		}
 		if pending != nil && (o.proofs.TransitionSigner == nil || pending.ControllerSubjectID != controller ||
-			fence.Gate != gateMarker(fence) || fence.PriorOpen != "" || fence.BaseAdmission != nil || fence.hasBarrier()) {
+			fence.Gate != gateMarker(fence) || fence.PriorOpen != "" || fence.BaseAdmission != nil || fence.TrustedAdmission != nil || fence.hasBarrier()) {
 			return ErrUnavailable
 		}
 		intent = pending

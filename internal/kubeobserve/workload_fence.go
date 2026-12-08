@@ -64,6 +64,7 @@ type ownedDeployment struct {
 
 var _ workloadfence.Backend = (*WorkloadFence)(nil)
 var _ workloadfence.DeactivationReader = (*WorkloadFence)(nil)
+var _ workloadfence.ApplicationImageReader = (*WorkloadFence)(nil)
 
 func NewWorkloadFence(cfg WorkloadFenceConfig) (*WorkloadFence, error) {
 	object := cfg.Object
@@ -94,6 +95,20 @@ func NewWorkloadFence(cfg WorkloadFenceConfig) (*WorkloadFence, error) {
 func (r *WorkloadFence) Read(ctx context.Context) (workloadfence.ObjectState, error) {
 	deployment, err := r.read(ctx)
 	return deployment.state, err
+}
+
+// ReadApplicationImage confirms the immutable application manifest on the
+// same native Kubernetes read as the owner markers.
+func (r *WorkloadFence) ReadApplicationImage(ctx context.Context) (workloadfence.ObjectState, string, error) {
+	deployment, err := r.read(ctx)
+	if err != nil {
+		return workloadfence.ObjectState{}, "", err
+	}
+	image, err := (workloadfence.WorkloadChange{Template: deployment.template}).NativeApplicationImage()
+	if err != nil {
+		return workloadfence.ObjectState{}, "", workloadFenceUnavailable(ErrInvalidResponse)
+	}
+	return deployment.state, image, nil
 }
 
 // ReadDeactivation records the exact protected template and desired replicas
@@ -379,7 +394,9 @@ func encodeWorkloadFencePatch(plan workloadfence.Patch) ([]byte, error) {
 		return nil, workloadfence.ErrInvalid
 	}
 	deactivate := plan.Workload != nil && plan.Workload.Deactivate
-	if (deactivate && !validWorkloadMarker(plan.BeforeTemplateDigest, "sha256:")) || (!deactivate && plan.BeforeTemplateDigest != "") {
+	retire := plan.Workload != nil && plan.Workload.Retire
+	if (deactivate || plan.BeforeTemplateDigest != "") &&
+		(!(deactivate || retire) || !validWorkloadMarker(plan.BeforeTemplateDigest, "sha256:")) {
 		return nil, workloadfence.ErrInvalid
 	}
 	operations := []deploymentPatchOperation{

@@ -282,7 +282,8 @@ func checkJournalTransition(current Snapshot, next Fence, command *Command) erro
 	default:
 		return ErrInvalid
 	}
-	if next.Pending != nil && next.State != Closing && next.State != Open {
+	if (next.Pending != nil && next.State != Closing && next.State != Open) ||
+		(next.TrustedAdmission != nil && (next.BaseAdmission != nil || (next.State != Opening && next.State != Open))) {
 		return ErrConflict
 	}
 	before := current.Fence
@@ -315,7 +316,7 @@ func checkJournalTransition(current Snapshot, next Fence, command *Command) erro
 		next.ControllerIdentity != before.ControllerIdentity) {
 		return ErrConflict
 	}
-	if err := checkBaseAdmissionTransition(*before, next, command); err != nil {
+	if err := checkAdmissionTransition(*before, next, command); err != nil {
 		return err
 	}
 	if command == nil {
@@ -336,6 +337,9 @@ func checkJournalTransition(current Snapshot, next Fence, command *Command) erro
 			before.State != Open || next.State != Open || next.Pair != before.Pair ||
 			command.Pair != before.Pair || command.ControllerIdentity != before.ControllerIdentity || !sameJournalCommand(command, next.Pending) {
 			return ErrInvalid
+		}
+		if err := checkTrustedReservation(current.ReadAt, next, *command); err != nil {
+			return err
 		}
 	case Committed, Stopped:
 		if next.Pending != nil || before.Pending == nil || current.Command == nil || current.Command.State != Reserved ||
@@ -361,23 +365,23 @@ func checkJournalTransition(current Snapshot, next Fence, command *Command) erro
 	return nil
 }
 
-// checkBaseAdmissionTransition binds opening and a new reservation to the
-// exact gate under the same journal lock as the head CAS.
-func checkBaseAdmissionTransition(before, next Fence, command *Command) error {
+// checkAdmissionTransition binds opening and a new reservation to the exact
+// gate under the same journal lock as the head CAS.
+func checkAdmissionTransition(before, next Fence, command *Command) error {
 	reserving := command != nil && command.State == Reserved
 	if next.State != Opening && !(next.State == Open && before.State == Opening) && !reserving {
-		if next.State == Open && !sameBaseAdmission(before.BaseAdmission, next.BaseAdmission) {
+		if next.State == Open && !sameAdmission(before, next) {
 			return ErrStale
 		}
 		return nil
 	}
-	if !next.BaseAdmission.matches(next) {
+	if !next.hasAdmission() {
 		return ErrUnavailable
 	}
 	if before.Pair != next.Pair || before.Epoch != next.Epoch || before.ControllerIdentity != next.ControllerIdentity {
 		return ErrStale
 	}
-	if before.State != Installed && !sameBaseAdmission(before.BaseAdmission, next.BaseAdmission) {
+	if before.State != Installed && !sameAdmission(before, next) {
 		return ErrStale
 	}
 	return nil

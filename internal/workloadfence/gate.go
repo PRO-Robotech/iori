@@ -62,19 +62,29 @@ func (o *Owner) BeginOpen(ctx context.Context, expected int64, controller string
 	if next.ControllerIdentity != controller {
 		return Snapshot{}, ErrDenied
 	}
-	admission, err := o.authority.AuthorizeBaseAdmission(ctx, o.key, next.Pair, controller)
+	admission, err := o.openingAdmission(ctx, next.Pair, controller)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	expires, digest, err := o.verifyBaseOpening(ctx, next, admission, barrier)
+	var activationDigest string
+	switch {
+	case admission.Base != nil && admission.Trusted == nil:
+		base := *admission.Base
+		next.BaseAdmission, activationDigest = &base, base.ActivationDigest
+	case admission.Base == nil && admission.Trusted != nil:
+		trusted := *admission.Trusted
+		next.TrustedAdmission, activationDigest = &trusted, trusted.ActivationDigest
+	default:
+		return Snapshot{}, ErrUnavailable
+	}
+	expires, digest, err := o.verifyGateOpening(ctx, next, activationDigest, barrier)
 	if err != nil {
 		return Snapshot{}, err
 	}
 	next.State = Opening
 	next.BarrierExpiresAt = expires
 	next.BarrierDigest = digest
-	next.BaseAdmission = &admission
-	if !admission.matches(next) {
+	if !next.hasAdmission() {
 		return Snapshot{}, ErrUnavailable
 	}
 	return o.commit(ctx, expected, next, nil)
@@ -139,7 +149,7 @@ func (o *Owner) AdvanceGate(ctx context.Context, controller string, desired Pair
 	if verified.Fence == nil || verified.Fence.Sequence != fence.Sequence {
 		return Snapshot{}, ErrStale
 	}
-	if fence.State == Opening && (!sameBaseAdmission(fence.BaseAdmission, verified.Fence.BaseAdmission) ||
+	if fence.State == Opening && (!sameAdmission(fence, *verified.Fence) ||
 		!time.Now().Before(fence.BarrierExpiresAt)) {
 		return Snapshot{}, ErrStale
 	}
@@ -194,7 +204,7 @@ func (o *Owner) authorizeOpening(ctx context.Context, fence Fence) error {
 		if !fence.hasBarrier() || !time.Now().Before(fence.BarrierExpiresAt) {
 			return ErrStale
 		}
-		if err := o.verifyBaseAdmission(ctx, fence); err != nil {
+		if err := o.verifyOpenAdmission(ctx, fence); err != nil {
 			return err
 		}
 		if !time.Now().Before(fence.BarrierExpiresAt) {

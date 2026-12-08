@@ -19,6 +19,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/rolloutbridge"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/trustedimage"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 	"github.com/PRO-Robotech/iori/internal/workloadeffectapi"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
@@ -42,6 +43,7 @@ type workloadEffectConfiguration struct {
 	Rollout                *effectRollout                    `json:"rollout,omitempty"`
 	PlanOwner              ReadOwner                         `json:"planOwner"`
 	Registry               registryOwnerUpstream             `json:"registry"`
+	TrustedRegistry        *RegistryConfig                   `json:"trustedRegistry,omitempty"`
 	Proofs                 AssignmentProof                   `json:"proofs"`
 	TransitionProofs       *AssignmentProof                  `json:"transitionProofs,omitempty"`
 	Signer                 effectSigner                      `json:"signer"`
@@ -286,9 +288,20 @@ func (cfg workloadEffectConfiguration) openOwner(ctx context.Context, key worklo
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	var trustedImages controllertarget.TrustedImageValidator
+	if cfg.TrustedRegistry != nil {
+		manifestConfig := Config{InstallationID: cfg.InstallationID, Platform: PlatformConfig{Registry: *cfg.TrustedRegistry}}
+		registry, err := manifestConfig.LoadRegistry()
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		closeSteps = append(closeSteps, registry.Close)
+		trustedImages = trustedimage.New(registry)
+	}
 	authority, err := controllertarget.NewAuthority(controllertarget.AuthorityConfig{Key: key, Object: object,
 		ControllerID: cfg.Controller.ID, ComponentID: slot.ComponentID, Targets: clients.targets, Plans: clients.plans,
-		Renderer: renderer, ManagedRoute: managedRoute, Barrier: proofs.Verifier, TransitionBarrier: transitionProofs})
+		Renderer: renderer, ManagedRoute: managedRoute, Barrier: proofs.Verifier, TransitionBarrier: transitionProofs,
+		TrustedImages: trustedImages})
 	if err != nil {
 		return nil, nil, nil, err
 	}

@@ -6,6 +6,7 @@ package workloadfence
 import (
 	"context"
 	"encoding/json"
+	"time"
 
 	"github.com/gowebpki/jcs"
 
@@ -53,7 +54,7 @@ func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, erro
 		return Command{}, ErrStale
 	}
 	fence := *current.Fence
-	if !fence.BaseAdmission.matches(fence) {
+	if !fence.hasAdmission() {
 		return Command{}, ErrUnavailable
 	}
 	change, err := o.loadChange(ctx, request)
@@ -70,7 +71,8 @@ func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, erro
 			return Command{}, ErrStale
 		}
 	}
-	observed, templateDigest, err := o.workloadPreconditions(ctx, request.Deactivate)
+	preserveTemplate := request.Deactivate || (request.Retire && fence.TrustedAdmission != nil)
+	observed, templateDigest, err := o.workloadPreconditions(ctx, preserveTemplate)
 	if err != nil || observed.Gate != fence.Gate || observed.Command != fence.LastCommand {
 		return Command{}, ErrUnavailable
 	}
@@ -80,36 +82,63 @@ func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, erro
 	}
 	patch := Patch{Before: observed, Gate: observed.Gate, Command: commandMarker(o.key, request, reservation),
 		Workload: &change, BeforeTemplateDigest: templateDigest}
-	intentDigest, err := commandIntentDigest(patch, reservation)
+	command := Command{ID: request.ID, ControllerIdentity: request.ControllerIdentity, ComponentID: request.ComponentID,
+		Pair: request.Pair, ChangeDigest: request.ChangeDigest, Patch: patch, State: Reserved, Rollout: reservation}
+	decision, err := o.authorizeDispatch(ctx, fence, request, command)
+	if err != nil {
+		return Command{}, err
+	}
+	command.TrustedImage = decision
+	command.IntentDigest, err = commandIntentDigest(patch, reservation, decision)
 	if err != nil {
 		return Command{}, ErrInvalid
-	}
-	command := Command{ID: request.ID, ControllerIdentity: request.ControllerIdentity, ComponentID: request.ComponentID,
-		Pair: request.Pair, ChangeDigest: request.ChangeDigest, IntentDigest: intentDigest, Patch: patch, State: Reserved, Rollout: reservation}
-	if err := o.verifyBaseAdmission(ctx, fence); err != nil {
-		return Command{}, err
 	}
 	fence.Pending = &command
 	prepared, err := o.commit(ctx, fence.Sequence, fence, &command)
 	if err != nil {
 		return Command{}, err
 	}
-	// The render is immutable by this point. Recheck admission without
-	// asking the plan owner for another zero-unresolved fence observation.
-	if err := o.verifyBaseAdmission(ctx, *prepared.Fence); err != nil {
+	// Recheck the frozen command after its reservation becomes durable.
+	// A fresh check can shorten the recorded lease but cannot extend it.
+	dispatch := ctx
+	var deadline time.Time
+	if decision != nil {
+		deadline = decision.ExpiresAt
+		if !prepared.ReadAt.Before(deadline) || !time.Now().Before(deadline) {
+			return Command{}, ErrStale
+		}
+		var cancel context.CancelFunc
+		dispatch, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	fresh, err := o.authorizeDispatch(dispatch, *prepared.Fence, request, command)
+	if err != nil {
 		return Command{}, err
 	}
-	verified, err := o.read(ctx, "")
+	if !sameTrustedImageBinding(decision, fresh) {
+		return Command{}, ErrStale
+	}
+	if fresh != nil && fresh.ExpiresAt.Before(deadline) {
+		var cancel context.CancelFunc
+		deadline = fresh.ExpiresAt
+		dispatch, cancel = context.WithDeadline(dispatch, deadline)
+		defer cancel()
+	}
+	verified, err := o.read(dispatch, "")
 	if err != nil {
 		return Command{}, err
 	}
 	if verified.Fence == nil || verified.Fence.Sequence != prepared.Fence.Sequence ||
-		!sameBaseAdmission(verified.Fence.BaseAdmission, prepared.Fence.BaseAdmission) {
+		!sameAdmission(*verified.Fence, *prepared.Fence) || !sameJournalCommand(&command, verified.Fence.Pending) ||
+		(!deadline.IsZero() && (!verified.ReadAt.Before(deadline) || !time.Now().Before(deadline))) {
 		return Command{}, ErrStale
+	}
+	if err := dispatch.Err(); err != nil {
+		return Command{}, err
 	}
 	// Native success, stale version and a lost response all go through the
 	// same point read. An existing reservation cannot dispatch again.
-	_ = o.backend.Apply(ctx, patch)
+	_ = o.backend.Apply(dispatch, patch)
 	return o.replay(ctx, command, request)
 }
 
@@ -165,7 +194,18 @@ func (o *Owner) commandOutcome(ctx context.Context, pending *Command, observed O
 	terminal := *pending
 	switch observed.Command {
 	case pending.Patch.Command:
-		if pending.Patch.Workload != nil && pending.Patch.Workload.Deactivate {
+		if pending.TrustedImage != nil {
+			reader, ok := o.backend.(ApplicationImageReader)
+			if !ok {
+				return nil, ErrUnavailable
+			}
+			state, image, err := reader.ReadApplicationImage(ctx)
+			if err != nil || state != observed || image != pending.TrustedImage.NativeImage {
+				return nil, ErrUnavailable
+			}
+		}
+		if pending.Patch.Workload != nil && (pending.Patch.Workload.Deactivate ||
+			(pending.Patch.Workload.Retire && pending.Patch.BeforeTemplateDigest != "")) {
 			state, err := o.observeDeactivation(ctx)
 			if err != nil || state.ObjectState != observed || state.Replicas != 0 ||
 				state.TemplateDigest != pending.Patch.BeforeTemplateDigest {
@@ -182,8 +222,8 @@ func (o *Owner) commandOutcome(ctx context.Context, pending *Command, observed O
 	return &terminal, nil
 }
 
-func (o *Owner) workloadPreconditions(ctx context.Context, deactivate bool) (ObjectState, string, error) {
-	if deactivate {
+func (o *Owner) workloadPreconditions(ctx context.Context, preserveTemplate bool) (ObjectState, string, error) {
+	if preserveTemplate {
 		state, err := o.observeDeactivation(ctx)
 		return state.ObjectState, state.TemplateDigest, err
 	}
@@ -250,7 +290,18 @@ func canonicalDigest(value any) (string, error) {
 	return "sha256:" + hashBytes(canonical), nil
 }
 
-func commandIntentDigest(patch Patch, reservation *RouteReservation) (string, error) {
+func commandIntentDigest(patch Patch, reservation *RouteReservation, decision *TrustedImageDecision) (string, error) {
+	if decision != nil {
+		raw, err := encodeJournal(struct {
+			Patch        Patch
+			Rollout      *RouteReservation `json:",omitempty"`
+			TrustedImage TrustedImageDecision
+		}{patch, reservation, *decision})
+		if err != nil {
+			return "", err
+		}
+		return "sha256:" + hashBytes(raw), nil
+	}
 	if reservation == nil {
 		return canonicalDigest(patch)
 	}

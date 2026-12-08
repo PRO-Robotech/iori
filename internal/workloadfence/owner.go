@@ -200,7 +200,7 @@ func (o *Owner) commit(ctx context.Context, expected int64, next Fence, command 
 	}
 	if result.ReadAt.IsZero() || result.Fence == nil || result.Fence.Key != o.key || result.Fence.Object != o.object ||
 		result.Fence.Sequence != next.Sequence || !sameRouteScope(result.Fence.RouteScope, o.routeScope()) ||
-		!sameBaseAdmission(next.BaseAdmission, result.Fence.BaseAdmission) ||
+		!sameAdmission(next, *result.Fence) ||
 		(command != nil && !sameJournalCommand(command, result.Command)) {
 		return Snapshot{}, ErrUnavailable
 	}
