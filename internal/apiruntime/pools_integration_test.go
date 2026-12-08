@@ -51,6 +51,77 @@ const (
 		`"image":"registry.example/catalog@sha256:1111111111111111111111111111111111111111111111111111111111111111"}]}`
 )
 
+func TestTrustedBuildRuntimeReportLanes(t *testing.T) {
+	ctx := t.Context()
+	admin, ordinary := runtimeDatabase(t)
+	management, err := pgxpool.NewWithConfig(ctx, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer management.Close()
+	const reportUser = "iori_verified_report_fixture"
+	if _, err := management.Exec(ctx, `CREATE ROLE iori_verified_report_fixture LOGIN
+        IN ROLE iori_runtime, iori_barrier_verifier NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := management.Exec(cleanup, `DROP ROLE iori_verified_report_fixture`); err != nil {
+			t.Errorf("clean report login: %v", err)
+		}
+	}()
+	report := ordinary.Copy()
+	report.ConnConfig.User = reportUser
+	profile := &TrustedBuildTransitionConfig{ReportDatabase: report}
+	for _, test := range []struct {
+		name   string
+		config *pgxpool.Config
+	}{
+		{"unprivileged report connection", ordinary},
+		{"other database in the same PostgreSQL system", report.Copy()},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if test.config != ordinary {
+				test.config.ConnConfig.Database = "postgres"
+			}
+			denied := &TrustedBuildTransitionConfig{ReportDatabase: test.config}
+			pools, err := openRuntimePools(ctx, ordinary, denied, runtimeWAL{})
+			if pools != nil {
+				pools.close()
+			}
+			if err == nil {
+				t.Fatal("incorrect report connection was admitted")
+			}
+		})
+	}
+
+	pools, err := openRuntimePools(ctx, ordinary, profile, runtimeWAL{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pools.close()
+	for _, entry := range pools.entries() {
+		wanted := ordinary.ConnConfig.User
+		if entry.name == "reports" {
+			wanted = reportUser
+		}
+		var username string
+		if err := (*entry.pool).QueryRow(ctx, `SELECT session_user`).Scan(&username); err != nil || username != wanted {
+			t.Fatalf("incorrect %s pool login: %q (%v)", entry.name, username, err)
+		}
+	}
+	if _, err := management.Exec(ctx, `REVOKE iori_barrier_verifier FROM iori_verified_report_fixture`); err != nil {
+		t.Fatal(err)
+	}
+	pools.reports.Reset()
+	check, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := pools.reports.Ping(check); err == nil {
+		t.Fatal("replacement report connection opened without verifier membership")
+	}
+}
+
 func TestAPIRuntimePoolIsolation(t *testing.T) {
 	_, database := runtimeDatabase(t)
 	database.MaxConns = 12
