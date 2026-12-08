@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -133,6 +134,11 @@ func (f *handlerTrust) Consume(ctx context.Context, attemptID string, expiresAt 
 
 func newHandlerTest(t *testing.T, method string, status int, upstreamBody string) (*Handler, *handlerTrust) {
 	t.Helper()
+	return newHandlerTestWithOpenBao(t, method, status, upstreamBody, nil)
+}
+
+func newHandlerTestWithOpenBao(t *testing.T, method string, status int, upstreamBody string, inline *OpenBaoInline) (*Handler, *handlerTrust) {
+	t.Helper()
 	f := &handlerTrust{t: t, route: vaultkv.Route{Method: method, Path: handlerPath},
 		actor: access.Actor{SubjectID: "user:original", ClientID: "vault-user", ExpiresAt: time.Now().Add(time.Minute)},
 		checks: []vaultgrant.Authorization{
@@ -147,15 +153,30 @@ func newHandlerTest(t *testing.T, method string, status int, upstreamBody string
 	} else {
 		f.route.RawQuery, f.operation = "version=1", vaultkv.OperationDataRead
 	}
+	wantAuth := make(http.Header)
+	if inline == nil {
+		wantAuth.Set("X-Vault-Token", handlerToken)
+	} else {
+		wantAuth.Set("X-Vault-Inline-Auth-Path", "auth/"+inline.AuthMount+"/login")
+		wantAuth.Set("X-Vault-Inline-Auth-Parameter-JWT", base64.RawURLEncoding.EncodeToString([]byte(`{"key":"jwt","value":"`+handlerToken+`"}`)))
+		wantAuth.Set("X-Vault-Inline-Auth-Parameter-Role", base64.RawURLEncoding.EncodeToString([]byte(`{"key":"role","value":"`+inline.Role+`"}`)))
+	}
 	vault := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.dispatched.Add(1)
 		body, err := io.ReadAll(r.Body)
 		if err != nil || f.admissions.Load() != 1 || r.TLS == nil || r.TLS.Version != tls.VersionTLS13 ||
 			r.Method != f.route.Method || r.URL.Path != f.route.Path || r.URL.RawQuery != f.route.RawQuery ||
-			r.Header.Get("X-Vault-Token") != handlerToken || r.Header.Get(NamespaceHeader) != handlerNamespace ||
+			r.Header.Get(NamespaceHeader) != handlerNamespace ||
 			r.Header.Get(ProofHeader) != "" || r.Header.Get(TokenHeader) != "" || r.Header.Get("X-Vault-Wrap-TTL") != "" ||
 			string(body) != f.body {
 			t.Error("Vault received an altered or unconsumed operation")
+		}
+		for _, name := range []string{"X-Vault-Token", "X-Vault-Inline-Auth-Path", "X-Vault-Inline-Auth-Parameter-JWT",
+			"X-Vault-Inline-Auth-Parameter-Role", "X-Vault-Inline-Auth-Operation", "X-Vault-Inline-Auth-Namespace",
+			"X-Vault-Inline-Auth-Parameter-Untrusted"} {
+			if !slices.Equal(r.Header.Values(name), wantAuth.Values(name)) {
+				t.Errorf("upstream received unexpected authentication header %s", name)
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if status == http.StatusTemporaryRedirect {
@@ -172,6 +193,7 @@ func newHandlerTest(t *testing.T, method string, status int, upstreamBody string
 	handler, err := NewHandler(Config{
 		Endpoint:  f.endpoint,
 		CallerURI: handlerPeer, RootCAs: roots, Timeout: 2 * time.Second,
+		OpenBao: inline,
 	}, f, f, f, f)
 	if err != nil {
 		t.Fatal(err)
@@ -248,6 +270,46 @@ func TestProtectedHandlerConsumesBeforeDispatch(t *testing.T) {
 	handler.ServeHTTP(again, handlerRequest(t, fixture))
 	if again.Code != http.StatusConflict || fixture.dispatched.Load() != 1 || strings.Contains(again.Body.String(), handlerAttempt) {
 		t.Fatalf("replay returned status %d with %d total Vault requests", again.Code, fixture.dispatched.Load())
+	}
+}
+
+func TestProtectedHandlerUsesPinnedOpenBaoInlineAuth(t *testing.T) {
+	inline := &OpenBaoInline{AuthMount: "kaname-jwt", Role: "iori-human"}
+	handler, fixture := newHandlerTestWithOpenBao(t, http.MethodPost, http.StatusOK, handlerCASReply, inline)
+	*inline = OpenBaoInline{AuthMount: "other", Role: "other-role"}
+	request := handlerRequest(t, fixture)
+	request.Header.Set("X-Vault-Inline-Auth-Path", "auth/other/login")
+	request.Header.Set("X-Vault-Inline-Auth-Operation", "delete")
+	request.Header.Set("X-Vault-Inline-Auth-Namespace", "foreign")
+	request.Header.Set("X-Vault-Inline-Auth-Parameter-Untrusted", "untrusted")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	var reply Response
+	if err := json.Unmarshal(response.Body.Bytes(), &reply); err != nil || response.Code != http.StatusOK ||
+		reply.AttemptID != handlerAttempt || reply.StatusCode != http.StatusOK || string(reply.Body) != handlerCASReply ||
+		fixture.admissions.Load() != 1 || fixture.dispatched.Load() != 1 {
+		t.Fatal("the protected OpenBao write did not return its observed KV result")
+	}
+}
+
+func TestOpenBaoInlineRejectsNonLiteralMountAndRole(t *testing.T) {
+	if !(OpenBaoInline{AuthMount: "Kaname_JWT", Role: strings.Repeat("r", 64)}).Valid() {
+		t.Fatal("valid OpenBao inline profile rejected")
+	}
+	for _, name := range []string{"", "/jwt", "nested/jwt", "jwt/", "../login", "jwt%2Fother", "jwt?x=1", "a.b",
+		"jwt\nrole", "jwt role", "jwt\u00e9", strings.Repeat("a", 65)} {
+		if (OpenBaoInline{AuthMount: name, Role: "iori-human"}).Valid() || (OpenBaoInline{AuthMount: "jwt", Role: name}).Valid() {
+			t.Errorf("accepted an invalid mount or role name %q", name)
+		}
+	}
+	base, trust := newHandlerTest(t, http.MethodGet, http.StatusOK, `{}`)
+	base.config.OpenBao = &OpenBaoInline{AuthMount: "jwt"}
+	if _, err := NewHandler(base.config, trust, trust, trust, trust); !errors.Is(err, errRouteConfig) {
+		t.Fatal("protected handler accepted an incomplete OpenBao profile")
+	}
+	workload := &workloadRouteFixture{handlerTrust: trust}
+	if _, err := NewWorkloadHandler(base.config, workload, workload, workload, workload); !errors.Is(err, errRouteConfig) {
+		t.Fatal("workload handler accepted an incomplete OpenBao profile")
 	}
 }
 

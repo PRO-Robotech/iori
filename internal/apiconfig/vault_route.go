@@ -41,11 +41,12 @@ type vaultRouteConfiguration struct {
 }
 
 type vaultRouteUpstream struct {
-	Origin        string `json:"origin"`
-	Namespace     string `json:"namespace"`
-	KVMount       string `json:"kvMount"`
-	CAFile        string `json:"caFile"`
-	ProfileDigest string `json:"profileDigest"`
+	Origin        string                   `json:"origin"`
+	Namespace     string                   `json:"namespace"`
+	KVMount       string                   `json:"kvMount"`
+	CAFile        string                   `json:"caFile"`
+	ProfileDigest string                   `json:"profileDigest"`
+	OpenBao       *vaultpath.OpenBaoInline `json:"openBao,omitempty"`
 }
 
 type vaultRouteProof struct {
@@ -75,6 +76,9 @@ func loadVaultRouteConfiguration(path string) (vaultRouteConfiguration, error) {
 	if cfg.Version != 1 || !jwsv1.ValidID(cfg.InstallationID) ||
 		!ownerhttp.ValidPeerURI(cfg.CallerURI) || cfg.Timeout.Value() <= 0 || cfg.Timeout.Value() > vaultkv.MaxOperationTime {
 		return vaultRouteConfiguration{}, errors.New("Vault route requires version 1, an installation, a caller URI and a timeout up to 3s")
+	}
+	if cfg.Vault.OpenBao != nil && !cfg.Vault.OpenBao.Valid() {
+		return vaultRouteConfiguration{}, errors.New("Vault route OpenBao login requires a literal JWT mount and role")
 	}
 	return cfg, nil
 }
@@ -196,7 +200,7 @@ func (cfg vaultRouteConfiguration) proofTrust() (vaultpath.Config, *vaultgrant.P
 	if err != nil {
 		return vaultpath.Config{}, nil, vaultgrant.RoleKey{}, err
 	}
-	return vaultpath.Config{Endpoint: endpoint, CallerURI: cfg.CallerURI, RootCAs: roots, Timeout: cfg.Timeout.Value()},
+	return vaultpath.Config{Endpoint: endpoint, CallerURI: cfg.CallerURI, RootCAs: roots, Timeout: cfg.Timeout.Value(), OpenBao: cfg.Vault.OpenBao},
 		verifier, vaultgrant.RoleKey{Issuer: cfg.Projection.Key.Issuer, KeyID: cfg.Projection.Key.KeyID, Key: projectionKey}, nil
 }
 

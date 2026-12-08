@@ -44,8 +44,18 @@ func (f *workloadRouteFixture) ConfirmWorkloadRead(ctx context.Context, req work
 }
 
 func TestWorkloadGuardUsesExactVersionAndReturnsSelectedValues(t *testing.T) {
+	t.Run("Vault", func(t *testing.T) {
+		testWorkloadGuardExactVersion(t, nil)
+	})
+	t.Run("OpenBao", func(t *testing.T) {
+		testWorkloadGuardExactVersion(t, &OpenBaoInline{AuthMount: "kaname-jwt", Role: "iori-workload"})
+	})
+}
+
+func testWorkloadGuardExactVersion(t *testing.T, inline *OpenBaoInline) {
+	t.Helper()
 	const body = `{"data":{"metadata":{"version":17,"destroyed":false,"deletion_time":""},"data":{"password":"selected","user":"","other":"unrelated"}}}`
-	base, trust := newHandlerTest(t, http.MethodGet, http.StatusOK, body)
+	base, trust := newHandlerTestWithOpenBao(t, http.MethodGet, http.StatusOK, body, inline)
 	trust.route.RawQuery = "version=17"
 	fixture := &workloadRouteFixture{handlerTrust: trust, allow: true, request: workloadgrant.Request{
 		AttemptID: handlerAttempt, Deadline: trust.deadline, Keys: []string{"password", "user"}, Endpoint: trust.endpoint,
@@ -55,12 +65,16 @@ func TestWorkloadGuardUsesExactVersionAndReturnsSelectedValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if base.config.OpenBao != nil {
+		base.config.OpenBao.Role = "other-role"
+	}
 	request := func(query string) *http.Request {
 		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, handlerPath+"?"+query, nil)
 		r.TLS = handlerClientTLS(t)
 		r.Header.Set(TokenHeader, "Bearer "+handlerToken)
 		r.Header.Set(ProofHeader, handlerProof)
 		r.Header.Set(NamespaceHeader, handlerNamespace)
+		r.Header.Set("X-Vault-Inline-Auth-Parameter-Role", "untrusted")
 		return r
 	}
 	for _, badQuery := range []string{"version=1", "version=017", "version=17&version=17"} {

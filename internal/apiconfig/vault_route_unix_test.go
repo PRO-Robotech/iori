@@ -28,6 +28,9 @@ func TestVaultRouteConfigurationRejectsAlternateCredentialAndDuplicateFields(t *
 		allowed bool
 	}{
 		{"strict", valid, true},
+		{"OpenBao inline", strings.Replace(valid, `"origin":`, `"openBao":{"authMount":"jwt-iori","role":"iori-readwrite"},"origin":`, 1), true},
+		{"OpenBao login alias", strings.Replace(valid, `"origin":`, `"openBao":{"authMount":"../jwt","role":"iori-readwrite"},"origin":`, 1), false},
+		{"OpenBao login token", strings.Replace(valid, `"origin":`, `"openBao":{"authMount":"jwt","role":"iori-readwrite","tokenFile":"/tmp/token"},"origin":`, 1), false},
 		{"bootstrap Vault token", strings.Replace(valid, `"origin":`, `"tokenFile":"/private/token","origin":`, 1), false},
 		{"duplicate timeout", strings.Replace(valid, `"timeout":"2s"`, `"timeout":"2s","timeout":"2s"`, 1), false},
 		{"unbounded timeout", strings.Replace(valid, "2s", "30s", 1), false},
@@ -74,9 +77,14 @@ func TestVaultRouteStartupPinsTransportAndProofTrust(t *testing.T) {
 	route, verifier, projection, err := cfg.proofTrust()
 	expect := vaultkv.Endpoint{Origin: cfg.Vault.Origin, Namespace: cfg.Vault.Namespace,
 		KVMount: cfg.Vault.KVMount, AuthMode: vaultkv.AuthProtectedOAuth}
-	if err != nil || route.RootCAs == nil || route.Endpoint != expect || verifier.Endpoint() != expect ||
+	if err != nil || route.OpenBao != nil || route.RootCAs == nil || route.Endpoint != expect || verifier.Endpoint() != expect ||
 		projection.Issuer != cfg.Projection.Key.Issuer {
 		t.Fatalf("Vault route proof trust did not preserve the exact approved endpoint: %v", err)
+	}
+	cfg.Vault.OpenBao = &vaultpath.OpenBaoInline{AuthMount: "jwt-iori", Role: "iori-readwrite"}
+	route, verifier, _, err = cfg.proofTrust()
+	if err != nil || route.OpenBao == nil || *route.OpenBao != *cfg.Vault.OpenBao || verifier.Endpoint() != expect {
+		t.Fatalf("OpenBao did not retain the protected route and fixed login: %v", err)
 	}
 	cfg.Projection.Key.PublicKey = proofKey
 	if _, _, _, err := cfg.proofTrust(); err == nil {

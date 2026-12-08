@@ -46,8 +46,12 @@ func (p VaultOAuthProfile) valid(namespace string) bool {
 			return false
 		}
 	}
-	seenAlgorithms := make(map[string]bool, len(p.SupportedAlgorithms))
-	for _, algorithm := range p.SupportedAlgorithms {
+	return validJWTSigningAlgorithms(p.SupportedAlgorithms)
+}
+
+func validJWTSigningAlgorithms(algorithms []string) bool {
+	seenAlgorithms := make(map[string]bool, len(algorithms))
+	for _, algorithm := range algorithms {
 		switch algorithm {
 		case "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA":
 			if seenAlgorithms[algorithm] {
@@ -112,6 +116,9 @@ func (c *VaultMetadataClient) VerifyProfile(ctx context.Context) error {
 	if c == nil {
 		return errVaultMetadataIO
 	}
+	if c.openBao != nil {
+		return c.verifyOpenBaoProfile(ctx)
+	}
 	want := c.profile
 	var got vaultOAuthProfileData
 	found, err := c.readData(ctx, vaultOAuthProfilePath+want.Name, c.profileReadToken, &got)
@@ -132,9 +139,8 @@ func (c *VaultMetadataClient) VerifyProfile(ctx context.Context) error {
 	return nil
 }
 
-// VaultSubject is the metadata-derived ACL membership of the installed Vault
-// entity for a direct OAuth JWT with the verified profile. The caller also
-// verifies the policy documents and the live authorization source.
+// VaultSubject is the ACL membership of the installed identity for the
+// verified profile. The caller also verifies the policies and live authorization.
 type VaultSubject struct {
 	EntityID          string
 	EffectivePolicies []string
@@ -177,9 +183,8 @@ type vaultIdentityGroupData struct {
 	ParentGroupIDs  json.RawMessage `json:"parent_group_ids"`
 }
 
-// ReadSubject reads the pinned entity, its single OAuth alias, direct OAuth
-// Agent Registry enrollment, and the complete group membership visible on the
-// entity. VerifyProfile establishes that this profile is still active.
+// ReadSubject reads the pinned entity, its single alias and complete group
+// membership. In Vault's OAuth profile it also checks Agent Registry enrollment.
 func (c *VaultMetadataClient) ReadSubject(ctx context.Context, subject string) (VaultSubject, bool, error) {
 	if c == nil || c.http == nil || ctx == nil || ctx.Err() != nil {
 		return VaultSubject{}, false, errVaultMetadataIO
@@ -195,14 +200,20 @@ func (c *VaultMetadataClient) ReadSubject(ctx context.Context, subject string) (
 	if err != nil || !found {
 		return VaultSubject{}, false, err
 	}
-	if entity.ID != entityID || entity.NamespaceID != c.profile.NamespaceID || entity.Disabled == nil || *entity.Disabled || len(entity.Aliases) != 1 {
+	namespaceID := c.profile.NamespaceID
+	if c.openBao != nil {
+		namespaceID = c.openBao.NamespaceID
+	}
+	if entity.ID != entityID || entity.NamespaceID != namespaceID || entity.Disabled == nil || *entity.Disabled || len(entity.Aliases) != 1 {
 		return VaultSubject{}, false, errVaultMetadataDrift
 	}
 	_, externalID, _ := strings.Cut(subject, ":")
-	if err := c.verifyAlias(ctx, entity, externalID); err != nil {
-		return VaultSubject{}, false, err
+	if c.openBao != nil {
+		err = c.verifyOpenBaoAlias(ctx, entity, externalID)
+	} else if err = c.verifyAlias(ctx, entity, externalID); err == nil {
+		err = c.verifyRegistration(ctx, entityID)
 	}
-	if err := c.verifyRegistration(ctx, entityID); err != nil {
+	if err != nil {
 		return VaultSubject{}, false, err
 	}
 	policies, err := c.readEffectivePolicies(ctx, entity)
@@ -305,7 +316,7 @@ func (c *VaultMetadataClient) readGroupPolicies(ctx context.Context, entity vaul
 	policies, havePolicies := vaultMetadataStrings(group.Policies)
 	members, haveMembers := vaultMetadataStrings(group.MemberEntityIDs)
 	parents, haveParents := vaultMetadataStrings(group.ParentGroupIDs)
-	if !found || group.ID != id || group.NamespaceID != c.profile.NamespaceID || !havePolicies || !haveMembers || !haveParents ||
+	if !found || group.ID != id || group.NamespaceID != entity.NamespaceID || !havePolicies || !haveMembers || !haveParents ||
 		slices.Contains(members, entity.ID) != slices.Contains(entity.DirectGroups, id) {
 		return nil, nil, errVaultMetadataDrift
 	}

@@ -114,12 +114,17 @@ func TestVaultWorkloadRoutePinsListenerAndProofTrust(t *testing.T) {
 	endpoint := vaultkv.Endpoint{Origin: cfg.Vault.Origin, Namespace: cfg.Vault.Namespace,
 		KVMount: cfg.Vault.KVMount, AuthMode: vaultkv.AuthProtectedOAuth}
 	route, verifier, err := cfg.proofTrust()
-	if err != nil || route.Endpoint != endpoint || verifier.Endpoint() != endpoint || route.CallerURI != callerURI || route.RootCAs == nil {
+	if err != nil || route.OpenBao != nil || route.Endpoint != endpoint || verifier.Endpoint() != endpoint || route.CallerURI != callerURI || route.RootCAs == nil {
 		t.Fatalf("proof trust did not pin the workload route endpoint: %v", err)
 	}
 	observation, err := cfg.observationEndpoint(route.Endpoint)
 	if err != nil || observation != endpoint {
 		t.Fatalf("default observation did not match the guard: %+v, %v", observation, err)
+	}
+	cfg.Vault.OpenBao = &vaultpath.OpenBaoInline{AuthMount: "jwt-iori", Role: "iori-workload"}
+	route, verifier, err = cfg.proofTrust()
+	if err != nil || route.OpenBao == nil || *route.OpenBao != *cfg.Vault.OpenBao || verifier.Endpoint() != endpoint {
+		t.Fatalf("OpenBao did not retain the guarded workload endpoint and fixed login: %v", err)
 	}
 	cfg.ObservationKVMount = "kv-primary"
 	want := endpoint

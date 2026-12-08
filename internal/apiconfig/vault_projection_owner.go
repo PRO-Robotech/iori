@@ -39,16 +39,17 @@ type vaultProjectionOwnerConfig struct {
 }
 
 type projectionOwnerVault struct {
-	Origin               string                            `json:"origin"`
-	Namespace            string                            `json:"namespace"`
-	KVMount              string                            `json:"kvMount"`
-	DatabaseKVMounts     []string                          `json:"databaseKvMounts,omitempty"`
-	CAFile               string                            `json:"caFile"`
-	MetadataTokenFile    string                            `json:"metadataTokenFile"`
-	ProfileReadTokenFile string                            `json:"profileReadTokenFile"`
-	ProfileDigest        string                            `json:"profileDigest"`
-	Profile              vaultprojection.VaultOAuthProfile `json:"profile"`
-	SubjectEntityIDs     map[string]string                 `json:"subjectEntityIds"`
+	Origin               string                             `json:"origin"`
+	Namespace            string                             `json:"namespace"`
+	KVMount              string                             `json:"kvMount"`
+	DatabaseKVMounts     []string                           `json:"databaseKvMounts,omitempty"`
+	CAFile               string                             `json:"caFile"`
+	MetadataTokenFile    string                             `json:"metadataTokenFile"`
+	ProfileReadTokenFile string                             `json:"profileReadTokenFile"`
+	ProfileDigest        string                             `json:"profileDigest"`
+	Profile              vaultprojection.VaultOAuthProfile  `json:"profile"`
+	OpenBao              *vaultprojection.OpenBaoJWTProfile `json:"openBao,omitempty"`
+	SubjectEntityIDs     map[string]string                  `json:"subjectEntityIds"`
 }
 
 type projectionOwnerProof struct {
@@ -410,12 +411,12 @@ func (c vaultProjectionOwnerConfig) openNative() (*vaultprojection.VaultMetadata
 	profileToken, err := readMaterial(c.Vault.ProfileReadTokenFile, 16<<10, true)
 	defer clear(profileToken)
 	if err != nil {
-		return nil, errors.New("cannot load Vault OAuth configuration read token")
+		return nil, errors.New("cannot load Vault authentication configuration read token")
 	}
 	return vaultprojection.NewVaultMetadataClient(vaultprojection.VaultMetadataConfig{
 		Endpoint: profile.Endpoint, DatabaseMounts: profile.DatabaseMounts, RootCAs: ca, Timeout: c.Timeout.Value(),
 		Token: string(bytes.TrimSpace(metadataToken)), ProfileReadToken: string(bytes.TrimSpace(profileToken)),
-		InstallationID: profile.InstallationID, ProfileDigest: profile.ProfileDigest, Profile: c.Vault.Profile,
+		InstallationID: profile.InstallationID, ProfileDigest: profile.ProfileDigest, Profile: c.Vault.Profile, OpenBao: c.Vault.OpenBao,
 		SubjectEntityIDs: c.Vault.SubjectEntityIDs,
 	})
 }

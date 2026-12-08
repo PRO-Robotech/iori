@@ -59,6 +59,9 @@ func loadVaultWorkloadRouteConfiguration(path string) (vaultWorkloadRouteConfigu
 		budget <= 0 || budget > vaultkv.MaxOperationTime {
 		return vaultWorkloadRouteConfiguration{}, errors.New("Vault workload route requires version 1, an installation, a caller URI and a timeout up to 3s")
 	}
+	if cfg.Vault.OpenBao != nil && !cfg.Vault.OpenBao.Valid() {
+		return vaultWorkloadRouteConfiguration{}, errors.New("Vault workload route OpenBao login requires a literal JWT mount and role")
+	}
 	if !jwsv1.ValidID(cfg.Observation.ClientID) || !jwsv1.ValidID(cfg.Observation.ServiceAccountID) ||
 		cfg.Kaname.PortalClientID != "" || len(cfg.Kaname.ServiceAccountClients) != 1 ||
 		cfg.Kaname.ServiceAccountClients[cfg.Observation.ClientID] != cfg.Observation.ServiceAccountID {
@@ -197,5 +200,5 @@ func (cfg vaultWorkloadRouteConfiguration) proofTrust() (vaultpath.Config, *work
 	if err != nil {
 		return vaultpath.Config{}, nil, err
 	}
-	return vaultpath.Config{Endpoint: endpoint, CallerURI: cfg.CallerURI, RootCAs: roots, Timeout: cfg.Timeout.Value()}, verifier, nil
+	return vaultpath.Config{Endpoint: endpoint, CallerURI: cfg.CallerURI, RootCAs: roots, Timeout: cfg.Timeout.Value(), OpenBao: cfg.Vault.OpenBao}, verifier, nil
 }

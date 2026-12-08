@@ -68,8 +68,12 @@ func (c vaultProjectionOwnerConfig) openWorkloadSlot(w projectionWorkloadSlot, b
 ) (*vaultprojection.WorkloadSlot, func(), error) {
 	config, pin := c.projectionConfig(), w.slotPin()
 	material := w.Material
+	issuer, audienceAllowed := c.Vault.Profile.Issuer, c.Vault.Profile.AllowsAudience(w.VaultAudience)
+	if c.Vault.OpenBao != nil {
+		issuer, audienceAllowed = c.Vault.OpenBao.Issuer, c.Vault.OpenBao.AllowsAudience(w.VaultAudience)
+	}
 	if (w.Job == nil) == (w.Deployment == nil) || c.Vault.SubjectEntityIDs["service_account:"+w.ServiceAccountID] == "" ||
-		c.Vault.Profile.Issuer != w.FederationAudience || !c.Vault.Profile.AllowsAudience(w.VaultAudience) ||
+		issuer != w.FederationAudience || !audienceAllowed ||
 		material.VaultOrigin != config.Endpoint.Origin || material.VaultNamespace != config.Endpoint.Namespace ||
 		material.IoriKVMount != config.Endpoint.KVMount || material.ClusterID != w.ClusterID || material.Issuer != w.FederationAudience ||
 		material.KeyID != w.ClientID || material.Subjects[w.AccountID+"/"+w.ApplicationID] != "service_account:"+w.ServiceAccountID ||

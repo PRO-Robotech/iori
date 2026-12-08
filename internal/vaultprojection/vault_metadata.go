@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -43,11 +44,10 @@ var (
 	vaultMetadataUUID      = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 )
 
-// VaultMetadataConfig pins the primary Vault cluster, namespace, and identity
-// bindings provisioned for the installation. Token has access to Identity,
-// Agent Registry and the installed ACL policies. Proof readers use a read-only
-// token. ProfileReadToken has read and sudo on the literal profile path because
-// Vault marks that endpoint as root-protected.
+// VaultMetadataConfig pins the primary secrets cluster, namespace, and identity
+// bindings provisioned for the installation. Token has scoped access to Identity
+// and the managed ACL policies, plus Agent Registry in the Vault OAuth profile.
+// ProfileReadToken has access to the metadata of the chosen authentication profile.
 type VaultMetadataConfig struct {
 	Endpoint         vaultkv.Endpoint
 	DatabaseMounts   []string
@@ -58,13 +58,12 @@ type VaultMetadataConfig struct {
 	InstallationID   string
 	ProfileDigest    string
 	Profile          VaultOAuthProfile
+	OpenBao          *OpenBaoJWTProfile
 	SubjectEntityIDs map[string]string
 }
 
 // VaultMetadataClient uses native ACL and identity management APIs for a fixed
-// OAuth installation. The origin must serve the active node of the primary
-// Vault cluster. Forwarding within an HA cluster does not fence replication lag
-// between clusters.
+// installation. The origin must serve the active node of the primary secrets cluster.
 type VaultMetadataClient struct {
 	origin           url.URL
 	namespace        string
@@ -75,6 +74,7 @@ type VaultMetadataClient struct {
 	timeout          time.Duration
 	http             *http.Client
 	profile          VaultOAuthProfile
+	openBao          *OpenBaoJWTProfile
 	subjectEntityIDs map[string]string
 	policyNames      map[string]struct{}
 }
@@ -83,9 +83,13 @@ var _ NativeWriter = (*VaultMetadataClient)(nil)
 
 func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, error) {
 	key := ProjectionKey{InstallationID: cfg.InstallationID, ProfileDigest: cfg.ProfileDigest, SubjectID: "user:config"}
+	validProfile := cfg.Profile.valid(cfg.Endpoint.Namespace)
+	if cfg.OpenBao != nil {
+		validProfile = reflect.ValueOf(cfg.Profile).IsZero() && cfg.OpenBao.valid(cfg.Endpoint.Namespace)
+	}
 	if !key.Valid() || cfg.Endpoint.AuthMode != vaultkv.AuthProtectedOAuth || cfg.Endpoint.Validate() != nil ||
 		!workloaddelivery.ValidDatabaseMounts(cfg.Endpoint, cfg.DatabaseMounts) ||
-		!cfg.Profile.valid(cfg.Endpoint.Namespace) || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) ||
+		!validProfile || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) ||
 		cfg.Timeout <= 0 || !validVaultMetadataToken(cfg.Token) ||
 		!validVaultMetadataToken(cfg.ProfileReadToken) || cfg.Token == cfg.ProfileReadToken {
 		return nil, errVaultMetadataConfig
@@ -120,6 +124,12 @@ func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, erro
 	client.profile.SupportedAlgorithms = slices.Clone(cfg.Profile.SupportedAlgorithms)
 	slices.Sort(client.profile.SupportedAlgorithms)
 	client.profile.Audiences = slices.Clone(cfg.Profile.Audiences)
+	if cfg.OpenBao != nil {
+		profile := *cfg.OpenBao
+		profile.Audiences = sortedCopy(profile.Audiences)
+		profile.SupportedAlgorithms = sortedCopy(profile.SupportedAlgorithms)
+		client.openBao = &profile
+	}
 	seenEntityIDs := make(map[string]bool, len(cfg.SubjectEntityIDs))
 	seenOAuthSubjects := make(map[string]bool, len(cfg.SubjectEntityIDs))
 	for subject, entityID := range cfg.SubjectEntityIDs {

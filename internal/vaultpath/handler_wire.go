@@ -194,7 +194,7 @@ func upstreamClient(timeout time.Duration, roots *x509.CertPool) *http.Client {
 
 func (h *Handler) forward(ctx context.Context, route vaultkv.Route, operation vaultkv.Operation,
 	original, body []byte) (int, []byte, error) {
-	response, err := requestVault(ctx, h.upstream, h.origin, h.config.Endpoint.Namespace, route, original, body)
+	response, err := requestVault(ctx, h.upstream, h.origin, h.config, route, original, body)
 	if err != nil {
 		return 0, nil, vaultkv.ErrUnavailable
 	}
@@ -224,7 +224,7 @@ func (h *Handler) forward(ctx context.Context, route vaultkv.Route, operation va
 	return response.StatusCode, raw, nil
 }
 
-func requestVault(ctx context.Context, client *http.Client, origin url.URL, namespace string,
+func requestVault(ctx context.Context, client *http.Client, origin url.URL, cfg Config,
 	route vaultkv.Route, original, body []byte) (*http.Response, error) {
 	origin.Path, origin.RawQuery = route.Path, route.RawQuery
 	request, err := http.NewRequestWithContext(ctx, route.Method, origin.String(), bytes.NewReader(body))
@@ -234,9 +234,13 @@ func requestVault(ctx context.Context, client *http.Client, origin url.URL, name
 	request.GetBody = nil
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("Cache-Control", "no-store")
-	request.Header.Set("X-Vault-Token", string(original))
-	if namespace != "" {
-		request.Header.Set(NamespaceHeader, namespace)
+	if cfg.OpenBao == nil {
+		request.Header.Set("X-Vault-Token", string(original))
+	} else {
+		cfg.OpenBao.setHeaders(request.Header, original)
+	}
+	if cfg.Endpoint.Namespace != "" {
+		request.Header.Set(NamespaceHeader, cfg.Endpoint.Namespace)
 	}
 	if route.Method == http.MethodPost {
 		request.Header.Set("Content-Type", "application/json")

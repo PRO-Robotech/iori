@@ -58,6 +58,7 @@ type Config struct {
 	CallerURI string
 	RootCAs   *x509.CertPool
 	Timeout   time.Duration
+	OpenBao   *OpenBaoInline
 }
 
 type Handler struct {
@@ -82,7 +83,8 @@ var (
 // certificates against the approved caller CA before accepting HTTP requests.
 func NewHandler(cfg Config, authority Authority, verifier ProofVerifier, projection ProjectionReader,
 	attempts AttemptConsumer) (*Handler, error) {
-	if cfg.Endpoint.AuthMode != vaultkv.AuthProtectedOAuth || cfg.Endpoint.Validate() != nil ||
+	inline, ok := cfg.OpenBao.pinned()
+	if !ok || cfg.Endpoint.AuthMode != vaultkv.AuthProtectedOAuth || cfg.Endpoint.Validate() != nil ||
 		!ownerhttp.ValidPeerURI(cfg.CallerURI) || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) ||
 		cfg.Timeout <= 0 || cfg.Timeout > vaultkv.MaxOperationTime ||
 		!concrete(authority) || !concrete(verifier) || !concrete(projection) || !concrete(attempts) ||
@@ -93,6 +95,7 @@ func NewHandler(cfg Config, authority Authority, verifier ProofVerifier, project
 	if err != nil {
 		return nil, errRouteConfig
 	}
+	cfg.OpenBao = inline
 	return &Handler{
 		config: cfg, origin: *origin, authority: authority, verifier: verifier,
 		projection: projection, attempts: attempts, upstream: upstreamClient(cfg.Timeout, cfg.RootCAs),

@@ -54,7 +54,8 @@ type WorkloadHandler struct {
 
 func NewWorkloadHandler(cfg Config, authority Authority, verifier WorkloadProofVerifier, projection WorkloadProjectionReader,
 	attempts AttemptConsumer) (*WorkloadHandler, error) {
-	if cfg.Endpoint.AuthMode != vaultkv.AuthProtectedOAuth || cfg.Endpoint.Validate() != nil ||
+	inline, ok := cfg.OpenBao.pinned()
+	if !ok || cfg.Endpoint.AuthMode != vaultkv.AuthProtectedOAuth || cfg.Endpoint.Validate() != nil ||
 		!ownerhttp.ValidPeerURI(cfg.CallerURI) || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) ||
 		cfg.Timeout <= 0 || cfg.Timeout > vaultkv.MaxOperationTime ||
 		!concrete(authority) || !concrete(verifier) || !concrete(projection) || !concrete(attempts) ||
@@ -65,6 +66,7 @@ func NewWorkloadHandler(cfg Config, authority Authority, verifier WorkloadProofV
 	if err != nil {
 		return nil, errRouteConfig
 	}
+	cfg.OpenBao = inline
 	return &WorkloadHandler{config: cfg, origin: *origin, authority: authority, verifier: verifier,
 		projection: projection, attempts: attempts, upstream: upstreamClient(cfg.Timeout, cfg.RootCAs)}, nil
 }
@@ -187,7 +189,7 @@ func (h *WorkloadHandler) read(ctx context.Context, request *http.Request, req w
 		if sha256.Sum256(original) != digest {
 			return access.ErrUnauthenticated
 		}
-		response, err := requestVault(ctx, h.upstream, h.origin, h.config.Endpoint.Namespace, route, original, nil)
+		response, err := requestVault(ctx, h.upstream, h.origin, h.config, route, original, nil)
 		if err != nil {
 			return vaultkv.ErrUnavailable
 		}
