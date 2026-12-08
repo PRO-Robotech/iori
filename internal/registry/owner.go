@@ -58,6 +58,7 @@ type ownerScope struct {
 
 type ownerAttestation struct {
 	verifier                    *AttestationVerifier
+	policyDigest                string
 	readEnvelope                func(context.Context, string, string) ([]byte, error)
 	usableFor                   time.Duration
 	requirePlatformAttestations bool
@@ -92,11 +93,11 @@ func newManifestOwner(cfg OwnerConfig, backend ownerBackend) (*manifestOwner, er
 		if !wireID.MatchString(id) || !valid {
 			return nil, errors.New("manifest owner has an invalid platform profile")
 		}
+		if !validTrustedBuildProfile(profile.TrustedBuild, profile.TrustedBuildDigest) {
+			return nil, errors.New("manifest owner has an invalid trusted-build policy")
+		}
 		if profile.TrustedBuild != nil {
 			policy := *profile.TrustedBuild
-			if !wireID.MatchString(policy.ID) || !wireID.MatchString(policy.Revision) {
-				return nil, errors.New("manifest owner has an invalid trusted-build policy")
-			}
 			profile.TrustedBuild = &policy
 		}
 		profile.Platforms = platforms
@@ -111,7 +112,11 @@ func newManifestOwner(cfg OwnerConfig, backend ownerBackend) (*manifestOwner, er
 		if err != nil {
 			return nil, err
 		}
-		attestations[id] = &ownerAttestation{verifier: verifier, readEnvelope: installed.ReadEnvelope,
+		digest, err := verifier.policyDigest(id, installed.UsableFor, installed.RequirePlatformAttestations)
+		if err != nil {
+			return nil, err
+		}
+		attestations[id] = &ownerAttestation{verifier: verifier, policyDigest: digest, readEnvelope: installed.ReadEnvelope,
 			usableFor: installed.UsableFor, requirePlatformAttestations: installed.RequirePlatformAttestations}
 	}
 	owner := &manifestOwner{
@@ -139,6 +144,10 @@ func newManifestOwner(cfg OwnerConfig, backend ownerBackend) (*manifestOwner, er
 		resolved := ownerScope{profileID: scope.PlatformProfileID, profile: profile, repositories: repositories}
 		if profile.TrustedBuild != nil {
 			resolved.attestation = attestations[*profile.TrustedBuild]
+			if profile.TrustedBuildDigest != "" && (resolved.attestation == nil ||
+				profile.TrustedBuildDigest != resolved.attestation.policyDigest) {
+				return nil, errors.New("manifest owner trusted-build materials differ from the pinned policy digest")
+			}
 		}
 		owner.environments[wire] = resolved
 	}
@@ -189,6 +198,7 @@ func (o *manifestOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !sameTrustedBuild(request.TrustedBuild, scope.profile.TrustedBuild) ||
+		request.TrustedBuildDigest != scope.profile.TrustedBuildDigest ||
 		(scope.profile.TrustedBuild != nil && scope.attestation == nil) {
 		http.Error(w, "manifest authority unavailable", http.StatusServiceUnavailable)
 		return
@@ -199,6 +209,7 @@ func (o *manifestOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	results := make([]manifestResult, 0, len(request.Items))
 	platforms := scope.profile
 	platforms.TrustedBuild = nil
+	platforms.TrustedBuildDigest = ""
 	for _, item := range request.Items {
 		if ctx.Err() != nil {
 			http.Error(w, "manifest authority unavailable", http.StatusServiceUnavailable)
@@ -217,7 +228,7 @@ func (o *manifestOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reply := manifestReply{
 		Version: request.Version, RequestID: request.RequestID, InstallationID: request.InstallationID,
 		Address: request.Address, RegistryID: request.RegistryID, PlatformProfileID: request.PlatformProfileID,
-		TrustedBuild: scope.profile.TrustedBuild, Results: results,
+		TrustedBuild: scope.profile.TrustedBuild, TrustedBuildDigest: scope.profile.TrustedBuildDigest, Results: results,
 	}
 	if _, err := validateReply(request, reply, scope.profile, make(map[string]bool), started, time.Now(), nil); err != nil || ctx.Err() != nil {
 		http.Error(w, "manifest authority unavailable", http.StatusServiceUnavailable)
@@ -293,7 +304,7 @@ func validOwnerRequest(request manifestRequest) bool {
 		len(request.Items) == 0 || len(request.Items) > maxItems {
 		return false
 	}
-	if policy := request.TrustedBuild; policy != nil && (!wireID.MatchString(policy.ID) || !wireID.MatchString(policy.Revision)) {
+	if !validTrustedBuildProfile(request.TrustedBuild, request.TrustedBuildDigest) {
 		return false
 	}
 	items := make(map[string]struct{}, len(request.Items))

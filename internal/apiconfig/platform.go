@@ -82,8 +82,9 @@ type RegistryOwner struct {
 }
 
 type PlatformProfile struct {
-	Platforms    []string            `json:"platforms"`
-	TrustedBuild *TrustedBuildPolicy `json:"trustedBuild,omitempty"`
+	Platforms          []string            `json:"platforms"`
+	TrustedBuild       *TrustedBuildPolicy `json:"trustedBuild,omitempty"`
+	TrustedBuildDigest string              `json:"trustedBuildDigest,omitempty"`
 }
 
 type TrustedBuildPolicy struct {
@@ -154,7 +155,7 @@ func (c Config) LoadRegistry() (*registry.Client, error) {
 		config.Registries[host] = registry.RegistryConfig{ID: owner.ID, Endpoint: owner.Endpoint, PeerURI: owner.PeerURI, TLSConfig: trust}
 	}
 	for id, profile := range r.Profiles {
-		configured := registry.PlatformProfile{Platforms: profile.Platforms}
+		configured := registry.PlatformProfile{Platforms: profile.Platforms, TrustedBuildDigest: profile.TrustedBuildDigest}
 		if profile.TrustedBuild != nil {
 			policy := registry.TrustedBuildPolicy(*profile.TrustedBuild)
 			configured.TrustedBuild = &policy

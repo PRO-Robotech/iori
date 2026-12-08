@@ -437,6 +437,7 @@ func (f *ownerFixture) serve(w http.ResponseWriter, r *http.Request) {
 	reply := manifestReply{
 		Version: request.Version, RequestID: request.RequestID, InstallationID: request.InstallationID, Address: request.Address,
 		RegistryID: request.RegistryID, PlatformProfileID: request.PlatformProfileID, TrustedBuild: request.TrustedBuild,
+		TrustedBuildDigest: request.TrustedBuildDigest,
 	}
 	for _, item := range request.Items {
 		reply.Results = append(reply.Results, manifestResult{

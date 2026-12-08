@@ -61,6 +61,7 @@ type ManifestEvidence struct {
 // TrustedBuildEvidence describes the verified decision for one exact OCI image.
 type TrustedBuildEvidence struct {
 	Policy            TrustedBuildPolicy
+	PolicyDigest      string
 	SubjectDigest     string
 	AttestationDigest string
 	UsableUntil       time.Time
@@ -121,14 +122,15 @@ func (c *Client) check(ctx context.Context, env store.Environment, application *
 	}
 	for _, batch := range batches {
 		request := manifestRequest{
-			Version:           1,
-			RequestID:         rand.Text(),
-			InstallationID:    c.installationID,
-			Address:           address,
-			RegistryID:        batch.owner.id,
-			PlatformProfileID: profileID,
-			TrustedBuild:      profile.TrustedBuild,
-			Items:             batch.items,
+			Version:            1,
+			RequestID:          rand.Text(),
+			InstallationID:     c.installationID,
+			Address:            address,
+			RegistryID:         batch.owner.id,
+			PlatformProfileID:  profileID,
+			TrustedBuild:       profile.TrustedBuild,
+			TrustedBuildDigest: profile.TrustedBuildDigest,
+			Items:              batch.items,
 		}
 		measuredFrom := time.Now()
 		response, err := batch.owner.check(ctx, request)
@@ -138,7 +140,7 @@ func (c *Client) check(ctx context.Context, env store.Environment, application *
 		var record func(manifestItem, manifestResult, time.Time)
 		if includePlatforms {
 			record = func(item manifestItem, result manifestResult, verifiedThrough time.Time) {
-				evidence = append(evidence, projectManifestEvidence(batch.host, item, result, verifiedThrough))
+				evidence = append(evidence, projectManifestEvidence(batch.host, item, result, profile.TrustedBuildDigest, verifiedThrough))
 			}
 		}
 		validThrough, err := validateReply(request, response, profile, missing, measuredFrom, time.Now(), record)
@@ -160,7 +162,7 @@ func (c *Client) check(ctx context.Context, env store.Environment, application *
 	return "", usableUntil, evidence, nil
 }
 
-func projectManifestEvidence(host string, item manifestItem, checked manifestResult, verifiedThrough time.Time) ManifestEvidence {
+func projectManifestEvidence(host string, item manifestItem, checked manifestResult, policyDigest string, verifiedThrough time.Time) ManifestEvidence {
 	evidence := ManifestEvidence{
 		ComponentID:    item.ComponentID,
 		ImageReference: host + "/" + item.Repository + "@" + item.Digest,
@@ -171,6 +173,7 @@ func projectManifestEvidence(host string, item manifestItem, checked manifestRes
 		decision := checked.Provenance
 		evidence.TrustedBuild = &TrustedBuildEvidence{
 			Policy:        TrustedBuildPolicy{ID: decision.PolicyID, Revision: decision.PolicyRevision},
+			PolicyDigest:  policyDigest,
 			SubjectDigest: decision.SubjectDigest, AttestationDigest: decision.AttestationDigest,
 			UsableUntil: verifiedThrough,
 		}

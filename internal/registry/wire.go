@@ -36,14 +36,15 @@ func (a wireAddress) valid() bool {
 }
 
 type manifestRequest struct {
-	Version           int                 `json:"version"`
-	RequestID         string              `json:"requestId"`
-	InstallationID    string              `json:"installationId"`
-	Address           wireAddress         `json:"address"`
-	RegistryID        string              `json:"registryId"`
-	PlatformProfileID string              `json:"platformProfileId"`
-	TrustedBuild      *TrustedBuildPolicy `json:"trustedBuild,omitempty"`
-	Items             []manifestItem      `json:"items"`
+	Version            int                 `json:"version"`
+	RequestID          string              `json:"requestId"`
+	InstallationID     string              `json:"installationId"`
+	Address            wireAddress         `json:"address"`
+	RegistryID         string              `json:"registryId"`
+	PlatformProfileID  string              `json:"platformProfileId"`
+	TrustedBuild       *TrustedBuildPolicy `json:"trustedBuild,omitempty"`
+	TrustedBuildDigest string              `json:"trustedBuildDigest,omitempty"`
+	Items              []manifestItem      `json:"items"`
 }
 
 type manifestItem struct {
@@ -60,14 +61,15 @@ type stringValues struct {
 }
 
 type manifestReply struct {
-	Version           int                 `json:"version"`
-	RequestID         string              `json:"requestId"`
-	InstallationID    string              `json:"installationId"`
-	Address           wireAddress         `json:"address"`
-	RegistryID        string              `json:"registryId"`
-	PlatformProfileID string              `json:"platformProfileId"`
-	TrustedBuild      *TrustedBuildPolicy `json:"trustedBuild,omitempty"`
-	Results           []manifestResult    `json:"results"`
+	Version            int                 `json:"version"`
+	RequestID          string              `json:"requestId"`
+	InstallationID     string              `json:"installationId"`
+	Address            wireAddress         `json:"address"`
+	RegistryID         string              `json:"registryId"`
+	PlatformProfileID  string              `json:"platformProfileId"`
+	TrustedBuild       *TrustedBuildPolicy `json:"trustedBuild,omitempty"`
+	TrustedBuildDigest string              `json:"trustedBuildDigest,omitempty"`
+	Results            []manifestResult    `json:"results"`
 }
 
 type manifestResult struct {
@@ -105,6 +107,7 @@ func validateReply(request manifestRequest, response manifestReply, profile Plat
 		response.InstallationID != request.InstallationID || response.Address != request.Address ||
 		response.RegistryID != request.RegistryID || response.PlatformProfileID != request.PlatformProfileID ||
 		!sameTrustedBuild(profile.TrustedBuild, request.TrustedBuild) || !sameTrustedBuild(request.TrustedBuild, response.TrustedBuild) ||
+		profile.TrustedBuildDigest != request.TrustedBuildDigest || request.TrustedBuildDigest != response.TrustedBuildDigest ||
 		len(response.Results) != len(request.Items) {
 		return time.Time{}, unavailable("response scope or coverage")
 	}
@@ -270,7 +273,7 @@ func scanReplyJSON(decoder *json.Decoder, depth int) bool {
 
 func recognizedReplyKey(key string) bool {
 	switch key {
-	case "version", "requestId", "installationId", "address", "registryId", "platformProfileId", "trustedBuild", "results",
+	case "version", "requestId", "installationId", "address", "registryId", "platformProfileId", "trustedBuild", "trustedBuildDigest", "results",
 		"accountId", "projectId", "applicationId", "environmentId", "itemId", "result", "digest", "mediaType",
 		"measuredAt", "platforms", "provenance", "os", "architecture", "variant", "manifestDigest", "configDigest",
 		"argvValid", "policyId", "policyRevision", "subjectDigest", "outcome", "evaluatedAt", "attestationDigest",

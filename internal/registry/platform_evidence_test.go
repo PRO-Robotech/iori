@@ -119,7 +119,7 @@ func TestCheckWithPlatformEvidenceUsesCurrentTrust(t *testing.T) {
 	secondary := newOwner(t, "registry-two")
 	cfg := testConfig(primary, secondary)
 	policy := TrustedBuildPolicy{ID: "builder", Revision: "p1"}
-	cfg.Profiles["initial"] = PlatformProfile{Platforms: []string{"linux/amd64"}, TrustedBuild: &policy}
+	cfg.Profiles["initial"] = PlatformProfile{Platforms: []string{"linux/amd64"}, TrustedBuild: &policy, TrustedBuildDigest: childDigest}
 	client := newClient(t, cfg)
 	env := testEnv()
 	env.TrustedBuild = store.TrustedBuildPolicy(policy)
@@ -142,7 +142,7 @@ func TestCheckWithPlatformEvidenceUsesCurrentTrust(t *testing.T) {
 	}
 	for i, item := range evidence {
 		decision := item.TrustedBuild
-		if decision == nil || decision.Policy != policy || decision.SubjectDigest != requestedDigest ||
+		if decision == nil || decision.Policy != policy || decision.PolicyDigest != childDigest || decision.SubjectDigest != requestedDigest ||
 			decision.AttestationDigest != statementDigest || !decision.UsableUntil.After(now) {
 			t.Fatalf("evidence for %q lost the verified decision: %+v", item.ComponentID, decision)
 		}
@@ -150,6 +150,16 @@ func TestCheckWithPlatformEvidenceUsesCurrentTrust(t *testing.T) {
 			i == 1 && (!decision.UsableUntil.After(until) || decision.UsableUntil.After(earliest.Add(time.Minute))) {
 			t.Fatalf("evidence for %q has inconsistent expiry: %s (batch minimum %s)", item.ComponentID, decision.UsableUntil, until)
 		}
+	}
+	mismatched := plan(earliest.Add(time.Minute))
+	original := mismatched.edit
+	mismatched.edit = func(reply *manifestReply) {
+		original(reply)
+		reply.TrustedBuildDigest = statementDigest
+	}
+	secondary.plan.Store(mismatched)
+	if failed, until, evidence, err = client.CheckWithPlatformEvidence(t.Context(), env, application); failed != "" || !until.IsZero() || evidence != nil || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("policy fingerprint drift returned %q, %s, %+v, %v", failed, until, evidence, err)
 	}
 	secondary.plan.Store(plan(now.Add(-time.Second)))
 	failed, until, evidence, err = client.CheckWithPlatformEvidence(t.Context(), env, application)

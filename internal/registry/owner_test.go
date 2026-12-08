@@ -109,29 +109,41 @@ func TestManifestOwnerVerifiesTrustedIndexAndPlatform(t *testing.T) {
 	}
 	wrongSubject := signedOwnerAttestation(t, policy, signingKey, repository, amd)
 	policyID := TrustedBuildPolicy{ID: "deployment", Revision: "p1"}
+	fingerprint, err := TrustedBuildPolicyDigest(policyID, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
 	request := ownerManifestRequest()
+	request.TrustedBuildDigest = fingerprint
 	request.TrustedBuild = &policyID
 	request.Items[0].Repository, request.Items[0].Digest = testOCIRepo, index
 	for _, scenario := range []struct {
 		name           string
 		replacement    []byte
 		newRevision    bool
+		wrongDigest    bool
 		wantHTTP       int
 		wantResult     string
 		wantProofReads []string
 	}{
-		{"installed revision changed and would deny the proof", wrongSubject, true, 503, "", nil},
-		{"signed index and both children", proofs[arm], false, 200, ociConfirmed, []string{index, amd, arm}},
-		{"exact child evidence unavailable", nil, false, 503, "", []string{index, amd, arm}},
-		{"child proof for a different image", wrongSubject, false, 200, ociMismatch, []string{index, amd, arm}},
+		{"installed revision changed and would deny the proof", wrongSubject, true, false, 503, "", nil},
+		{"request fingerprint does not match the installed policy", nil, false, true, 503, "", nil},
+		{"signed index and both children", proofs[arm], false, false, 200, ociConfirmed, []string{index, amd, arm}},
+		{"exact child evidence unavailable", nil, false, false, 503, "", []string{index, amd, arm}},
+		{"child proof for a different image", wrongSubject, false, false, 200, ociMismatch, []string{index, amd, arm}},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			configuration := ownerConfiguration()
-			profile := PlatformProfile{Platforms: []string{"linux/amd64", "linux/arm64/v8"}, TrustedBuild: &policyID}
+			profile := PlatformProfile{Platforms: []string{"linux/amd64", "linux/arm64/v8"}, TrustedBuild: &policyID, TrustedBuildDigest: fingerprint}
 			if scenario.newRevision {
 				revised := policyID
 				revised.Revision = "p2"
 				profile.TrustedBuild = &revised
+				var err error
+				profile.TrustedBuildDigest, err = TrustedBuildPolicyDigest(revised, policy)
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
 			configuration.Profiles[request.PlatformProfileID] = profile
 			configuration.Environments[testAddress] = OwnerScope{PlatformProfileID: request.PlatformProfileID, Repositories: []string{testOCIRepo}}
@@ -151,16 +163,30 @@ func TestManifestOwnerVerifiesTrustedIndexAndPlatform(t *testing.T) {
 					return proofs[digest], nil
 				}},
 			}
+			if scenario.wrongDigest {
+				installed := configuration.Attestations[*profile.TrustedBuild]
+				installed.RequirePlatformAttestations = false
+				configuration.Attestations[*profile.TrustedBuild] = installed
+				if _, err := NewOwner(configuration, fixture.backend); err == nil {
+					t.Fatal("owner accepted different trust rules under the pinned policy fingerprint")
+				}
+				installed.RequirePlatformAttestations = true
+				configuration.Attestations[*profile.TrustedBuild] = installed
+			}
 			handler, err := NewOwner(configuration, fixture.backend)
 			if err != nil {
 				t.Fatal(err)
 			}
 			started := time.Now()
-			w := serveManifestOwner(t, handler, ownerRequestJSON(t, request), ownerVerifiedTLS(t, ownerCaller))
+			sent := request
+			if scenario.wrongDigest {
+				sent.TrustedBuildDigest = buildDigest
+			}
+			w := serveManifestOwner(t, handler, ownerRequestJSON(t, sent), ownerVerifiedTLS(t, ownerCaller))
 			if w.Code != scenario.wantHTTP || !slices.Equal(reads, scenario.wantProofReads) {
 				t.Fatalf("got HTTP %d and %d evidence reads, want HTTP %d and %d", w.Code, len(reads), scenario.wantHTTP, len(scenario.wantProofReads))
 			}
-			if scenario.newRevision {
+			if scenario.newRevision || scenario.wrongDigest {
 				fixture.checkPaths(t)
 			}
 			if scenario.wantHTTP != http.StatusOK {

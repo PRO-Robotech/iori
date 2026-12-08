@@ -94,7 +94,7 @@ func OpenRegistryOwner(path string) (*http.Server, func(), error) {
 	}
 	profiles := make(map[string]registry.PlatformProfile, len(cfg.Profiles))
 	for id, profile := range cfg.Profiles {
-		configured := registry.PlatformProfile{Platforms: profile.Platforms}
+		configured := registry.PlatformProfile{Platforms: profile.Platforms, TrustedBuildDigest: profile.TrustedBuildDigest}
 		if profile.TrustedBuild != nil {
 			configured.TrustedBuild = &registry.TrustedBuildPolicy{ID: profile.TrustedBuild.ID, Revision: profile.TrustedBuild.Revision}
 		}

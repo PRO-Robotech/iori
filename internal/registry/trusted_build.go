@@ -82,6 +82,48 @@ func NewAttestationVerifier(policy AttestationPolicy) (*AttestationVerifier, err
 	}, nil
 }
 
+// TrustedBuildPolicyDigest returns the sha256 fingerprint of the rule set
+// applied by CheckManifest. It uses the verified public key and build parameters.
+func TrustedBuildPolicyDigest(id TrustedBuildPolicy, policy AttestationPolicy) (string, error) {
+	if !validTrustedBuildProfile(&id, "") || policy.UsableFor <= 0 {
+		return "", errors.New("invalid trusted-build scope or proof lifetime")
+	}
+	verifier, err := NewAttestationVerifier(policy)
+	if err != nil {
+		return "", err
+	}
+	return verifier.policyDigest(id, policy.UsableFor, policy.RequirePlatformAttestations)
+}
+
+func (v *AttestationVerifier) policyDigest(id TrustedBuildPolicy, usableFor time.Duration, requirePlatforms bool) (string, error) {
+	document, err := json.Marshal(struct {
+		Version                     int             `json:"version"`
+		PolicyID                    string          `json:"policyId"`
+		PolicyRevision              string          `json:"policyRevision"`
+		SourceURI                   string          `json:"sourceUri"`
+		BuilderID                   string          `json:"builderId"`
+		BuildType                   string          `json:"buildType"`
+		KeyID                       string          `json:"keyId"`
+		ED25519PublicKey            []byte          `json:"ed25519PublicKey"`
+		ExternalParameters          json.RawMessage `json:"externalParameters"`
+		UsableFor                   string          `json:"usableFor"`
+		RequirePlatformAttestations bool            `json:"requirePlatformAttestations"`
+	}{
+		Version: 1, PolicyID: id.ID, PolicyRevision: id.Revision, SourceURI: v.sourceURI, BuilderID: v.builderID,
+		BuildType: v.buildType, KeyID: v.keyID, ED25519PublicKey: v.key, ExternalParameters: v.externalParameters,
+		UsableFor: usableFor.String(), RequirePlatformAttestations: requirePlatforms,
+	})
+	if err != nil {
+		return "", errors.New("could not encode the trusted-build rule set")
+	}
+	canonical, err := jcs.Transform(document)
+	if err != nil {
+		return "", errors.New("could not canonicalize the trusted-build rule set")
+	}
+	digest := sha256.Sum256(canonical)
+	return "sha256:" + hex.EncodeToString(digest[:]), nil
+}
+
 // Verify binds an authenticated SLSA provenance statement to the exact
 // registry/repository and OCI digest. The returned digest hashes the envelope.
 func (v *AttestationVerifier) Verify(envelope []byte, subjectName, digest string) (string, bool) {

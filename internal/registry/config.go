@@ -44,8 +44,9 @@ type RegistryConfig struct {
 
 type PlatformProfile struct {
 	// Platforms is the exact set of os/architecture[/variant] values persisted for the environment.
-	Platforms    []string
-	TrustedBuild *TrustedBuildPolicy
+	Platforms          []string
+	TrustedBuild       *TrustedBuildPolicy
+	TrustedBuildDigest string
 }
 
 type TrustedBuildPolicy struct {
@@ -98,11 +99,11 @@ func New(cfg Config) (*Client, error) {
 		if !wireID.MatchString(id) || !valid {
 			return nil, errors.New("manifest authority has an invalid platform profile")
 		}
+		if !validTrustedBuildProfile(profile.TrustedBuild, profile.TrustedBuildDigest) {
+			return nil, errors.New("manifest authority has an invalid trusted-build policy")
+		}
 		if profile.TrustedBuild != nil {
 			policy := *profile.TrustedBuild
-			if !wireID.MatchString(policy.ID) || !wireID.MatchString(policy.Revision) {
-				return nil, errors.New("manifest authority has an invalid trusted-build policy")
-			}
 			profile.TrustedBuild = &policy
 		}
 		profile.Platforms = platforms
@@ -121,6 +122,14 @@ func New(cfg Config) (*Client, error) {
 		client.environmentProfiles[address] = id
 	}
 	return client, nil
+}
+
+func validTrustedBuildProfile(policy *TrustedBuildPolicy, digest string) bool {
+	if policy == nil {
+		return digest == ""
+	}
+	return wireID.MatchString(policy.ID) && wireID.MatchString(policy.Revision) &&
+		(digest == "" || digestPattern.MatchString(digest))
 }
 
 func newRegistryOwner(host string, cfg RegistryConfig, timeout time.Duration) (registryOwner, error) {
