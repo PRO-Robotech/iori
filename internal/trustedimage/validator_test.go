@@ -70,6 +70,7 @@ func TestCheckTrustedImageBindsTheNativeManifestAndEpoch(t *testing.T) {
 			validator := New(checkFunc(func(_ context.Context, env store.Environment, app *ioriv1.ApplicationSpec) (string, time.Time, []registry.ManifestEvidence, error) {
 				called = true
 				if env.Address != address || env.TrustedBuildGeneration != state.GetGeneration() ||
+					env.TrustedBuildPolicyDigest != state.GetPolicyDigest() ||
 					env.TrustedBuild != (store.TrustedBuildPolicy{ID: state.GetPolicyId(), Revision: state.GetPolicyRevision()}) ||
 					!slices.Equal(env.Platforms, state.GetRequiredPlatforms()) || !slices.Equal(app.GetComponents(), []*ioriv1.ComponentSpec{declared}) {
 					t.Fatalf("registry decision scope mismatch: %+v", env)

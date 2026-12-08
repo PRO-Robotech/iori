@@ -47,7 +47,7 @@ func (v *Validator) CheckTrustedImage(ctx context.Context, address store.Address
 	}
 	policy := store.TrustedBuildPolicy{ID: state.GetPolicyId(), Revision: state.GetPolicyRevision()}
 	environment := store.Environment{Address: address, Platforms: state.GetRequiredPlatforms(),
-		TrustedBuild: policy, TrustedBuildGeneration: state.GetGeneration()}
+		TrustedBuild: policy, TrustedBuildGeneration: state.GetGeneration(), TrustedBuildPolicyDigest: state.GetPolicyDigest()}
 	application := &ioriv1.ApplicationSpec{Components: []*ioriv1.ComponentSpec{declared}}
 	failed, expires, results, err := v.registry.CheckWithPlatformEvidence(ctx, environment, application)
 	if err != nil || ctx.Err() != nil {

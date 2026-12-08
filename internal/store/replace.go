@@ -34,6 +34,7 @@ type ReplaceRequest struct {
 	ExpectedPlatforms                                             []string
 	ExpectedTrustedBuild                                          TrustedBuildPolicy
 	ExpectedTrustedBuildGeneration                                int64
+	ExpectedTrustedBuildPolicyDigest                              string
 	SubjectID, SubjectKind, ClientID, Key, OperationID, RequestID string
 	OwnerAccountID                                                string
 }
@@ -77,7 +78,8 @@ func (s *Store) Replace(ctx context.Context, request ReplaceRequest, decide func
 			if state.TransitionOpen {
 				return false, ErrTrustedBuildTransition
 			}
-			if state.Policy != request.ExpectedTrustedBuild || state.Generation != request.ExpectedTrustedBuildGeneration {
+			if state.Policy != request.ExpectedTrustedBuild || state.Generation != request.ExpectedTrustedBuildGeneration ||
+				state.Digest != request.ExpectedTrustedBuildPolicyDigest {
 				return false, ErrProfileChanged
 			}
 		}
@@ -150,8 +152,10 @@ func bindManifestEvidence(ctx context.Context, tx pgx.Tx, request ReplaceRequest
 		pg_catalog.set_config('iori.trusted_build_policy_id', $2, true),
 		pg_catalog.set_config('iori.trusted_build_policy_revision', $3, true),
 		pg_catalog.set_config('iori.trusted_build_generation', $4::bigint::text, true),
-		pg_catalog.set_config('iori.trusted_build_usable_until', $5, true)`
-	if _, err := tx.Exec(ctx, bind, request.OperationID, policy.ID, policy.Revision, request.ExpectedTrustedBuildGeneration, databaseDeadline); err != nil {
+		pg_catalog.set_config('iori.trusted_build_usable_until', $5, true),
+		pg_catalog.set_config('iori.trusted_build_policy_digest', $6, true)`
+	if _, err := tx.Exec(ctx, bind, request.OperationID, policy.ID, policy.Revision, request.ExpectedTrustedBuildGeneration,
+		databaseDeadline, request.ExpectedTrustedBuildPolicyDigest); err != nil {
 		return fmt.Errorf("bind manifest evidence to receipt: %w", err)
 	}
 	return nil

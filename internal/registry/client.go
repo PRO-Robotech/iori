@@ -103,6 +103,9 @@ func (c *Client) check(ctx context.Context, env store.Environment, application *
 	if env.TrustedBuild != configuredPolicy {
 		return "", time.Time{}, nil, unavailable("environment trusted-build policy")
 	}
+	if env.TrustedBuildPolicyDigest != "" && env.TrustedBuildPolicyDigest != profile.TrustedBuildDigest {
+		return "", time.Time{}, nil, unavailable("environment trusted-build policy digest")
+	}
 	components := application.GetComponents()
 	batches, disallowed, err := c.prepare(components)
 	if err != nil {

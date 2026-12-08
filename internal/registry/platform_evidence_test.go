@@ -123,6 +123,7 @@ func TestCheckWithPlatformEvidenceUsesCurrentTrust(t *testing.T) {
 	client := newClient(t, cfg)
 	env := testEnv()
 	env.TrustedBuild = store.TrustedBuildPolicy(policy)
+	env.TrustedBuildPolicyDigest = childDigest
 	application := testApplication("registry1.example", "registry2.example:5443")
 	now := time.Now()
 	earliest := now.Add(time.Minute)
@@ -150,6 +151,13 @@ func TestCheckWithPlatformEvidenceUsesCurrentTrust(t *testing.T) {
 			i == 1 && (!decision.UsableUntil.After(until) || decision.UsableUntil.UTC().After(earliest.Add(time.Minute).UTC())) {
 			t.Fatalf("evidence for %q has inconsistent expiry: %s (batch minimum %s)", item.ComponentID, decision.UsableUntil, until)
 		}
+	}
+	staleEnvironment := env
+	staleEnvironment.TrustedBuildPolicyDigest = statementDigest
+	primaryRequests, secondaryRequests := len(primary.requests), len(secondary.requests)
+	if failed, until, err := client.CheckWithEvidence(t.Context(), staleEnvironment, application); failed != "" || !until.IsZero() ||
+		!errors.Is(err, ErrUnavailable) || len(primary.requests) != primaryRequests || len(secondary.requests) != secondaryRequests {
+		t.Fatalf("stale configured policy was accepted for a published Environment: %q, %s, %v", failed, until, err)
 	}
 	mismatched := plan(earliest.Add(time.Minute))
 	original := mismatched.edit

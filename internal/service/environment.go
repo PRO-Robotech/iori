@@ -330,7 +330,7 @@ func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRe
 		OwnerAccountID: ownerAccount,
 		Key:            caller.idempotencyKey, OperationID: ids.NewID("ior"), RequestID: caller.requestID,
 		ExpectedPlatforms: env.Platforms, ExpectedTrustedBuild: env.TrustedBuild,
-		ExpectedTrustedBuildGeneration: env.TrustedBuildGeneration,
+		ExpectedTrustedBuildGeneration: env.TrustedBuildGeneration, ExpectedTrustedBuildPolicyDigest: env.TrustedBuildPolicyDigest,
 	}, func(_ *store.Snapshot, currentReceipt *store.Receipt) (store.Decision, error) {
 		if currentReceipt != nil {
 			return store.Decision{}, s.compareReceipt(env.Address, input, currentReceipt)

@@ -397,4 +397,57 @@ func testTrustedBuildOwnerFences(t *testing.T, repo *Store, cluster, admin, runt
 	if receipt, err := repo.FindBarrierReceipt(ctx, replay); err != nil || receipt == nil || receipt.ID != accepted.ID {
 		t.Fatalf("exact replay as ordinary login did not recover the transition receipt: %+v (%v)", receipt, err)
 	}
+
+	t.Run("bind the published policy digest at declaration commit", func(t *testing.T) {
+		testPublishedDeclarationPolicyDigest(t, repo, address, policyDigest)
+	})
+}
+
+func testPublishedDeclarationPolicyDigest(t *testing.T, repo *Store, address Address, policyDigest string) {
+	t.Helper()
+	ctx := t.Context()
+	env, err := repo.GetEnvironment(ctx, address.EnvironmentID)
+	if err != nil || env.Address != address || env.TrustedBuildPolicyDigest != policyDigest {
+		t.Fatalf("locate published Environment policy digest: %+v (%v)", env, err)
+	}
+	snapshot := &Snapshot{NormalizationVersion: 1, Digest: "sha256:" + strings.Repeat("d", 64),
+		Spec: []byte(`{"components":[]}`), ComponentFingerprints: map[string]string{}}
+	hash := sha256.Sum256(snapshot.Spec)
+	decision := Decision{Snapshot: snapshot, RequestHash: hash[:], RuleVersion: 1, TrustedBuildUsableUntil: time.Now().Add(time.Minute)}
+	request := ReplaceRequest{Address: address, SubjectID: "fixture-user", SubjectKind: "user", ClientID: "fixture-client",
+		OwnerAccountID: address.AccountID, ExpectedPlatforms: env.Platforms, ExpectedTrustedBuild: env.TrustedBuild,
+		ExpectedTrustedBuildGeneration: env.TrustedBuildGeneration}
+	for _, attempt := range []struct{ key, digest string }{
+		{"missing-policy-digest", ""},
+		{"different-policy-digest", "sha256:" + strings.Repeat("e", 64)},
+	} {
+		request.Key, request.OperationID, request.RequestID = attempt.key, "operation-"+attempt.key, "request-"+attempt.key
+		request.ExpectedTrustedBuildPolicyDigest = attempt.digest
+		err := repo.protected(ctx, address, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
+			if _, err := tx.Exec(ctx, `SELECT confirmed FROM iori.lock_environment($1, $2, $3, $4)`, address.args()...); err != nil {
+				return false, err
+			}
+			if err := bindManifestEvidence(ctx, tx, request, decision.TrustedBuildUsableUntil); err != nil {
+				return false, err
+			}
+			_, err := save(ctx, tx, request, nil, decision)
+			return true, err
+		})
+		if !trustedBuildDatabaseError(err, "23514", "trusted_build_policy_current") {
+			t.Fatalf("commit with %s returned %v", attempt.key, err)
+		}
+		if got, err := repo.GetCurrent(ctx, address); err != nil || got != nil {
+			t.Fatalf("a rejected commit changed the declaration: %+v (%v)", got, err)
+		}
+	}
+	request.Key, request.OperationID, request.RequestID = "current-policy-digest", "operation-current-policy-digest", "request-current-policy-digest"
+	request.ExpectedTrustedBuildPolicyDigest = policyDigest
+	receipt, err := repo.Replace(ctx, request, func(*Snapshot, *Receipt) (Decision, error) { return decision, nil })
+	if err != nil || receipt == nil || receipt.Result != ResultSaved || receipt.Revision != 1 {
+		t.Fatalf("current policy digest did not publish the first revision: %+v (%v)", receipt, err)
+	}
+	got, current, err := repo.ReadEnvironment(ctx, address)
+	if err != nil || got.TrustedBuildPolicyDigest != policyDigest || current == nil || current.Revision != receipt.Revision {
+		t.Fatalf("read exact published Environment and declaration: %+v %+v (%v)", got, current, err)
+	}
 }

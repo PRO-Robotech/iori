@@ -86,7 +86,7 @@ func (s *Store) ScanEnvironments(ctx context.Context, app Address, q CatalogQuer
 		WHERE (account_id, project_id, application_id) = ($1, $2, $3)`
 	const query = `SELECT account_id, project_id, application_id, environment_id, name, created_at, confirmed,
 		required_platforms, creator_id, creator_kind, creator_client_id,
-		trusted_build_policy_id, trusted_build_policy_revision, trusted_build_generation
+		trusted_build_policy_id, trusted_build_policy_revision, trusted_build_generation, trusted_build_policy_digest
 		FROM iori.environments
 		WHERE (account_id, project_id, application_id) = ($1, $2, $3)
 		AND ($4::text = '' OR name = $4)
