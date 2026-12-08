@@ -627,6 +627,8 @@ func TestW3VaultHTTPS(t *testing.T) {
 
 	_, cfg := readMutation(create(w3Configs, "runtime-config", configValue, "w3-vault-config-create"), "created", 1)
 	configPath := w3Configs + "/" + cfg.GetId()
+	configValuesPath := configPath + "?includeValues=true"
+	call(http.MethodGet, configValuesPath, "", "").fail(t, http.StatusNotFound, codes.NotFound, "TARGET_NOT_FOUND")
 	configSource := register("config", cfg.GetId())
 	if configSource.Equal(environmentSource) {
 		t.Fatal("fixture must distinguish environment and config registration sources")
@@ -639,9 +641,21 @@ func TestW3VaultHTTPS(t *testing.T) {
 	if configMetadata.GetConfig().GetRegistration() != "registered" || len(configMetadata.GetValues()) != 0 {
 		t.Fatal("config metadata did not exclude values")
 	}
-	call(http.MethodGet, configPath+"?includeValues=true", "", "").fail(t, http.StatusNotFound, codes.NotFound, "TARGET_NOT_FOUND")
+	call(http.MethodGet, configValuesPath, "", "").fail(t, http.StatusForbidden, codes.PermissionDenied, "FORBIDDEN_ACTION")
+	authorities.mu.Lock()
+	authorities.deniedRelation = "v_readconfig"
+	authorities.mu.Unlock()
+	call(http.MethodGet, configValuesPath, "", "").fail(t, http.StatusNotFound, codes.NotFound, "TARGET_NOT_FOUND")
+	authorities.mu.Lock()
+	authorities.deniedRelation = ""
+	authorities.mu.Unlock()
 	if len(owner.snapshot()) != 5 {
 		t.Fatal("config metadata access or denied value read obtained a Vault grant")
+	}
+	var configReadAudits int
+	if err := admin.QueryRow(ctx, `SELECT count(*) FROM iori.vault_read_audit WHERE kind = 'config' AND item_id = $1`,
+		cfg.GetId()).Scan(&configReadAudits); err != nil || configReadAudits != 0 {
+		t.Fatalf("denied Config reads recorded %d value disclosures (err=%v)", configReadAudits, err)
 	}
 	patch := fmt.Sprintf(`{"expectedVersion":"1","values":{"TOKEN":%q}}`, updatedConfig)
 	readMutation(call(http.MethodPatch, configPath, patch, "w3-vault-config-update"), "updated", 2)
@@ -658,7 +672,7 @@ func TestW3VaultHTTPS(t *testing.T) {
 	authorities.readValues = true
 	authorities.mu.Unlock()
 	current := new(ioriv1.GetConfigResponse)
-	configRead := call(http.MethodGet, configPath+"?includeValues=true", "", "")
+	configRead := call(http.MethodGet, configValuesPath, "", "")
 	configReadID := configRead.decode(t, current)
 	if configRead.header.Get("Cache-Control") != "no-store" || current.GetConfig().GetVersion() != 2 ||
 		!maps.Equal(current.GetValues(), map[string]string{"TOKEN": updatedConfig}) {

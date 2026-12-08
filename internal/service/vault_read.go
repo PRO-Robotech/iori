@@ -210,15 +210,20 @@ func (s *Service) readScopedVaultItem(ctx context.Context, item store.VaultItem,
 }
 
 func (s *Service) readVaultValues(ctx context.Context, caller attempt, kind vaultKind, item store.VaultItem, rpc string) (map[string]string, error) {
-	admit := func() error {
+	admit := func(visibleRelation string) error {
 		if kind.name == "config" {
 			if err := s.checkAccess(ctx, caller, kind.object(item.ID), kind.read, ""); err != nil {
 				return err
 			}
 		}
-		return s.admitVaultItem(ctx, caller, kind, item, kind.readVal)
+		return s.admitVaultItemWithVisibility(ctx, caller, kind, item, kind.readVal, visibleRelation)
 	}
-	if err := admit(); err != nil {
+	// Only the initial Config check reports a values denial for visible metadata.
+	visibleRelation := ""
+	if kind.name == "config" {
+		visibleRelation = kind.read
+	}
+	if err := admit(visibleRelation); err != nil {
 		return nil, err
 	}
 	if err := s.chargeRequest(ctx, caller, item.Address, false); err != nil {
@@ -241,7 +246,7 @@ func (s *Service) readVaultValues(ctx context.Context, caller attempt, kind vaul
 	if len(values) == 0 || !slices.Equal(slices.Sorted(maps.Keys(values)), item.Keys) {
 		return nil, apierror.Dependency()
 	}
-	if err := admit(); err != nil {
+	if err := admit(""); err != nil {
 		return nil, err
 	}
 	actorKind, _, _ := strings.Cut(caller.actor.SubjectID, ":")
@@ -253,7 +258,7 @@ func (s *Service) readVaultValues(ctx context.Context, caller attempt, kind vaul
 	if err != nil {
 		return nil, storageError(err)
 	}
-	if err := admit(); err != nil {
+	if err := admit(""); err != nil {
 		return nil, err
 	}
 	version := item.Version

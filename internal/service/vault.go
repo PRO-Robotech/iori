@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/PRO-Robotech/iori/internal/apierror"
@@ -176,8 +177,14 @@ func vaultAddressMatches(caller attempt, address store.Address) bool {
 }
 
 func (s *Service) admitVaultItem(ctx context.Context, caller attempt, kind vaultKind, item store.VaultItem, relation string) error {
-	if err := s.checkAccess(ctx, caller, kind.object(item.ID), relation, ""); err != nil {
-		return err
+	return s.admitVaultItemWithVisibility(ctx, caller, kind, item, relation, "")
+}
+
+func (s *Service) admitVaultItemWithVisibility(ctx context.Context, caller attempt, kind vaultKind, item store.VaultItem,
+	relation, visibleRelation string) error {
+	decision := s.checkAccess(ctx, caller, kind.object(item.ID), relation, visibleRelation)
+	if decision != nil && (visibleRelation == "" || status.Code(decision) != codes.PermissionDenied) {
+		return decision
 	}
 	registration, err := s.vaultRegistration(ctx, item)
 	if err != nil {
@@ -186,7 +193,7 @@ func (s *Service) admitVaultItem(ctx context.Context, caller attempt, kind vault
 	if registration != VaultRegistered {
 		return apierror.NotFound()
 	}
-	return nil
+	return decision
 }
 
 func vaultMetadata(item store.VaultItem, registration string) *ioriv1.VaultItemMetadata {
