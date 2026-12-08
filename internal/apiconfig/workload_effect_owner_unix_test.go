@@ -55,6 +55,56 @@ func TestWorkloadEffectSignerRequiresPinnedOwnerScope(t *testing.T) {
 	}
 }
 
+func TestWorkloadEffectTransitionSignerUsesDedicatedKey(t *testing.T) {
+	directory := protectedFixtureDir(t)
+	public, ordinary, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, transition, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := FenceScope{Kind: "workloads", TargetID: "slot", Mechanism: "fenced_at_owner"}
+	legacy := ProofKey[FenceScope]{Issuer: "owner", KeyID: "legacy", PublicKey: base64.RawURLEncoding.EncodeToString(public),
+		Scopes: []FenceScope{scope}}
+	cfg := workloadEffectConfiguration{InstallationID: "installation", TargetID: scope.TargetID,
+		Proofs: AssignmentProof{Audience: "assembly", Keys: []ProofKey[FenceScope]{legacy}},
+		Signer: effectSigner{Issuer: legacy.Issuer, KeyID: legacy.KeyID, SeedFile: writeFile(t, directory, "ordinary", ordinary.Seed(), 0400)},
+	}
+	if trust, err := cfg.signerTrust(); err != nil || trust.TransitionSigner != nil {
+		t.Fatalf("unchanged ordinary configuration: %+v, %v", trust, err)
+	}
+	cfg.TransitionSigner = &effectSigner{Issuer: legacy.Issuer, KeyID: "transition",
+		SeedFile: writeFile(t, directory, "transition", transition.Seed(), 0400)}
+	if trust, err := cfg.signerTrust(); err != nil || trust.TransitionSigner == nil {
+		t.Fatalf("dedicated transition configuration: %+v, %v", trust, err)
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*workloadEffectConfiguration)
+	}{
+		{"ordinary key path", func(c *workloadEffectConfiguration) { c.TransitionSigner.SeedFile = c.Signer.SeedFile }},
+		{"ordinary key alias", func(c *workloadEffectConfiguration) {
+			c.TransitionSigner.SeedFile = writeFile(t, directory, "copied-ordinary", ordinary.Seed(), 0400)
+		}},
+		{"ordinary key identity", func(c *workloadEffectConfiguration) { c.TransitionSigner.KeyID = c.Signer.KeyID }},
+		{"controller credential", func(c *workloadEffectConfiguration) { c.Controller.BearerFile = c.TransitionSigner.SeedFile }},
+		{"invalid seed length", func(c *workloadEffectConfiguration) {
+			c.TransitionSigner.SeedFile = writeFile(t, directory, "short-transition", []byte("seed"), 0400)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			profile, signing := cfg, *cfg.TransitionSigner
+			profile.TransitionSigner = &signing
+			tc.edit(&profile)
+			if trust, err := profile.signerTrust(); err == nil || trust.TransitionSigner != nil {
+				t.Fatal("accepted non-dedicated transition signing configuration")
+			}
+		})
+	}
+}
+
 func TestWorkloadEffectRolloutPinsScopeAndDistinctIdentities(t *testing.T) {
 	directory := protectedFixtureDir(t)
 	caFile, caKey := writeTLSFiles(t, directory)

@@ -44,6 +44,7 @@ type workloadEffectConfiguration struct {
 	Registry               registryOwnerUpstream             `json:"registry"`
 	Proofs                 AssignmentProof                   `json:"proofs"`
 	Signer                 effectSigner                      `json:"signer"`
+	TransitionSigner       *effectSigner                     `json:"transitionSigner,omitempty"`
 	Database               Database                          `json:"database"`
 	WAL                    WALConfig                         `json:"wal"`
 }
@@ -411,7 +412,15 @@ func (cfg workloadEffectConfiguration) effectClients(budget time.Duration) (work
 func (cfg workloadEffectConfiguration) signerTrust() (workloadfence.BarrierTrust, error) {
 	scope := FenceScope{Kind: "workloads", TargetID: cfg.TargetID, Mechanism: "fenced_at_owner"}
 	verifier, signer, err := loadEffectProofTrust(cfg.Proofs, cfg.Signer, scope, "workload")
-	return workloadfence.BarrierTrust{Verifier: verifier, Signer: signer}, err
+	if err != nil {
+		return workloadfence.BarrierTrust{}, err
+	}
+	transition, err := loadTransitionEffectSigner(cfg.InstallationID, cfg.Proofs, cfg.Signer, cfg.TransitionSigner, scope,
+		cfg.Controller.BearerFile, cfg.Kubernetes.TokenFile, cfg.Kubernetes.RetirementReadTokenFile, cfg.Registry.PasswordFile, cfg.Database.DSNFile)
+	if err != nil {
+		return workloadfence.BarrierTrust{}, err
+	}
+	return workloadfence.BarrierTrust{Verifier: verifier, Signer: signer, TransitionSigner: transition}, nil
 }
 
 func effectTokenFile(path string, kubernetes bool) func(context.Context) (string, error) {

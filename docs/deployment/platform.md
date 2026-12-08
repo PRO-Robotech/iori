@@ -562,7 +562,12 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-plan-owner 
 | `kubernetes`, `render` | Первому задайте `origin`, `caFile`, `tokenFile`. Второму задайте образы по digest в `carrierImage` и `vaultAgentImage`, `vaultAddress`, `runAsUser`, `runAsGroup`. При необходимости добавьте `vaultTlsSecret`, `vaultTlsCaFile` и `runtimeClassName`. |
 | `planOwner`, `registry` | У `planOwner` отдельный mTLS-профиль `origin`, `peerUri`, `tls`. Для чтения метаданных образа у `registry` задайте `origin`, `caFile` и при необходимости пару `username`/`passwordFile`, ограниченную нужными репозиториями. |
 | `proofs`, `signer` | `proofs={audience,keys}` по тому же формату и с той же аудиторией, что `runtime.assignmentProof` Iori. `signer={issuer,keyId,seedFile}` с отдельным 32-байтовым Ed25519 seed. Публичный ключ должен быть закреплён за `workloads`, точным `targetId` и `fenced_at_owner`. |
+| `transitionSigner` | Для барьера смены политики trusted-build задайте `issuer`, `keyId` и `seedFile` отдельного Ed25519-ключа на 32 байта. Его публичный ключ закрепите в `runtime.trustedBuildTransition.proofs` Iori за этим `workloads`, `targetId` и `fenced_at_owner`. |
 | `database`, `wal` | Доверенные `dsnFile` и `caFile`, параметры владельца WAL по схеме `platform.wal`. |
+
+Запрос `attest` выбирает версию подписи по свежему `GetTarget`. Ожидающая смена политики требует точного `TrustedBuildState.transition`, подтверждённого WAL состояния `installed` и чтения того же Deployment по UID и версии ресурса. Назначение `pending_barrier` со статусом политики `closed` без `transition` остаётся закрытым. Прежняя мигрированная политика без digest может выглядеть так же при обычном переназначении. Для её обычного барьера нужен явный признак в ответе авторитетного Iori, различающий эти случаи.
+
+После публикации политики физический слот той же пары поколения и ревизии остаётся закрытым, пока владельцы не поддержат открытие по полному смешанному барьеру. Для запуска workload в режиме trusted-build также требуется отдельный допуск на основе актуальной OCI-аттестации и точного утверждённого плана.
 
 ```bash
 python3 scripts/render-release-components.py workload-effect-owner --release "$IORI_BUNDLE/release.json" \

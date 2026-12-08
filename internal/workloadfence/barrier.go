@@ -5,6 +5,7 @@ package workloadfence
 
 import (
 	"context"
+	"encoding/base64"
 	"slices"
 	"strings"
 	"time"
@@ -21,15 +22,40 @@ type BarrierSubmission struct {
 	Proofs     []fenceproof.Proof
 }
 
+// TransitionAuthority obtains the proof profile from the exact authenticated
+// assignment. A nil intent authorizes an ordinary barrier proof.
+type TransitionAuthority interface {
+	AuthorizeInstalledProof(ctx context.Context, key Key, pair Pair, controller string) (*fenceproof.TransitionIntent, error)
+}
+
 // AttestInstalled issues evidence only for this owner's physically confirmed
 // fence. The common observation point must be inside the installed interval.
 func (o *Owner) AttestInstalled(ctx context.Context, pair Pair, controller string, observedAt time.Time) (fenceproof.Proof, error) {
-	observed, err := o.Observe(ctx, pair)
+	var intent *fenceproof.TransitionIntent
+	observed, err := o.observe(ctx, pair, func(fence Fence) error {
+		if controller != fence.ControllerIdentity {
+			return ErrDenied
+		}
+		authority, ok := o.authority.(TransitionAuthority)
+		if !ok || fence.State != Installed {
+			if err := o.authorizeObservation(ctx, fence); err != nil {
+				return ErrUnavailable
+			}
+			return nil
+		}
+		pending, err := authority.AuthorizeInstalledProof(ctx, o.key, pair, controller)
+		if err != nil {
+			return ErrUnavailable
+		}
+		if pending != nil && (o.proofs.TransitionSigner == nil || pending.ControllerSubjectID != controller ||
+			fence.Gate != gateMarker(fence) || fence.PriorOpen != "" || fence.BaseAdmission != nil || fence.hasBarrier()) {
+			return ErrUnavailable
+		}
+		intent = pending
+		return nil
+	})
 	if err != nil {
 		return fenceproof.Proof{}, err
-	}
-	if controller != observed.controller {
-		return fenceproof.Proof{}, ErrDenied
 	}
 	if ctx.Err() != nil || observed.State != Installed || observedAt.Before(observed.InstalledAt) ||
 		observedAt.After(observed.MeasuredAt) || observed.evidenceRef == "" {
@@ -39,11 +65,20 @@ func (o *Owner) AttestInstalled(ctx context.Context, pair Pair, controller strin
 	attempt := fenceproof.Attempt{Address: fenceproof.Address(o.key.Address), Generation: pair.Generation, Revision: pair.Revision,
 		TargetsDigest: pair.TargetsDigest, ObservedAt: observedAt, RequestedAt: observed.InstalledAt,
 		Kind: target.Kind, TargetID: target.TargetID, Mechanism: installedMechanism, EvidenceRef: observed.evidenceRef}
-	encoded, err := o.proofs.Signer.Sign(time.Now().UTC(), attempt)
+	now := time.Now().UTC()
+	var encoded string
+	if intent == nil {
+		encoded, err = o.proofs.Signer.Sign(now, attempt)
+	} else {
+		// Keep the installed gate identity and bind the exact native GET
+		// result and journal checkpoint into the signed reference.
+		attempt.EvidenceRef += "." + base64.RawURLEncoding.EncodeToString(observed.checkpoint[:])
+		encoded, err = o.proofs.TransitionSigner.Sign(now, *intent, attempt)
+	}
 	if err != nil {
 		return fenceproof.Proof{}, ErrUnavailable
 	}
-	return fenceproof.Proof{Target: target, Mechanism: installedMechanism, EvidenceRef: observed.evidenceRef, Attestation: encoded}, nil
+	return fenceproof.Proof{Target: target, Mechanism: installedMechanism, EvidenceRef: attempt.EvidenceRef, Attestation: encoded}, nil
 }
 
 func (o *Owner) verifyOpeningBarrier(fence Fence, submission BarrierSubmission, now time.Time) (time.Time, string, error) {

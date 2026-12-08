@@ -14,6 +14,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
@@ -51,6 +52,7 @@ type AuthorityConfig struct {
 type Authority struct{ cfg AuthorityConfig }
 
 var _ workloadfence.Authority = (*Authority)(nil)
+var _ workloadfence.TransitionAuthority = (*Authority)(nil)
 var _ workloadfence.RetirementAuthority = (*Authority)(nil)
 
 var subjectPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
@@ -86,6 +88,21 @@ func (a *Authority) AuthorizeGate(ctx context.Context, action workloadfence.Gate
 	return err
 }
 
+// AuthorizeInstalledProof binds the proof profile to the current authenticated
+// target, including its exact pending assignment and policy epochs.
+func (a *Authority) AuthorizeInstalledProof(ctx context.Context, key workloadfence.Key, pair workloadfence.Pair,
+	controller string) (*fenceproof.TransitionIntent, error) {
+	target, _, err := a.freshTarget(ctx, workloadfence.PrepareGate, key, pair, controller)
+	if err != nil {
+		return nil, err
+	}
+	intent, err := pendingTransition(target, key.InstallationID, key.Address, controller)
+	if err != nil {
+		return nil, workloadfence.ErrUnavailable
+	}
+	return intent, nil
+}
+
 // AuthorizeBaseAdmission permits a new effect only under an explicit base
 // policy from the same active target snapshot used to authorize the gate.
 func (a *Authority) AuthorizeBaseAdmission(ctx context.Context, key workloadfence.Key, pair workloadfence.Pair,
@@ -96,6 +113,7 @@ func (a *Authority) AuthorizeBaseAdmission(ctx context.Context, key workloadfenc
 	}
 	policy := target.GetTrustedBuildState()
 	if policy == nil || len(policy.ProtoReflect().GetUnknown()) != 0 || policy.GetMode() != "base" ||
+		policy.GetTransition() != nil ||
 		policy.GetAssignmentGeneration() != pair.Generation || policy.GetGeneration() < 0 ||
 		policy.GetPolicyId() != "" || policy.GetPolicyRevision() != "" || policy.GetPolicyDigest() != "" ||
 		len(policy.GetRequiredPlatforms()) == 0 {

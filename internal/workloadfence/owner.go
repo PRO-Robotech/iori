@@ -55,14 +55,20 @@ type Owner struct {
 }
 
 type BarrierTrust struct {
-	Verifier *fenceproof.Verifier
-	Signer   *fenceproof.Signer
+	Verifier         *fenceproof.Verifier
+	Signer           *fenceproof.Signer
+	TransitionSigner *fenceproof.TransitionSigner
 }
 
 func NewOwner(key Key, object Object, journal Journal, backend Backend, authority Authority, proofs BarrierTrust) (*Owner, error) {
 	if !validKey(key) || object.Namespace != key.Address.AccountID || !validObject(object) ||
 		journal == nil || backend == nil || authority == nil || proofs.Verifier == nil || proofs.Signer == nil {
 		return nil, ErrInvalid
+	}
+	if proofs.TransitionSigner != nil {
+		if _, ok := authority.(TransitionAuthority); !ok {
+			return nil, ErrInvalid
+		}
 	}
 	return &Owner{key: key, object: object, journal: journal, backend: backend, authority: authority, proofs: proofs}, nil
 }
@@ -77,7 +83,7 @@ type Observation struct {
 	ReadAt          time.Time
 	InstalledAt     time.Time
 	evidenceRef     string
-	controller      string
+	checkpoint      [sha256.Size]byte
 }
 
 type Progress struct {
@@ -98,6 +104,15 @@ func (o *Owner) Current(ctx context.Context) (Progress, error) {
 // Observe returns a physically verified fence with zero unresolved commands.
 // Both durable snapshots must agree around the authoritative Kubernetes GET.
 func (o *Owner) Observe(ctx context.Context, pair Pair) (Observation, error) {
+	return o.observe(ctx, pair, func(fence Fence) error {
+		if err := o.authorizeObservation(ctx, fence); err != nil {
+			return ErrUnavailable
+		}
+		return nil
+	})
+}
+
+func (o *Owner) observe(ctx context.Context, pair Pair, authorize func(Fence) error) (Observation, error) {
 	if !pair.valid() {
 		return Observation{}, ErrInvalid
 	}
@@ -114,26 +129,30 @@ func (o *Owner) Observe(ctx context.Context, pair Pair) (Observation, error) {
 	if err != nil || physical.Gate != fence.Gate || physical.Command != fence.LastCommand {
 		return Observation{}, ErrUnavailable
 	}
-	action := PrepareGate
-	if fence.State == Open {
-		action = OpenGate
-	}
-	if err := o.authority.AuthorizeGate(ctx, action, o.key, pair, fence.ControllerIdentity); err != nil {
-		return Observation{}, ErrUnavailable
+	if err := authorize(*fence); err != nil {
+		return Observation{}, err
 	}
 	last, err := o.read(ctx, "")
 	if err != nil || last.Fence == nil || last.Fence.Sequence != fence.Sequence || last.ReadAt.Before(first.ReadAt) {
 		return Observation{}, ErrUnavailable
 	}
 	digest := "sha256:" + hashIdentity(fence)
-	snapshot := hashIdentity(struct {
+	snapshot := identityDigest(struct {
 		Digest      string
 		MeasuredAt  time.Time
 		ObjectState ObjectState
 	}{digest, first.ReadAt, physical})
-	return Observation{State: fence.State, InventoryDigest: digest, SnapshotID: "fence-" + snapshot,
+	return Observation{State: fence.State, InventoryDigest: digest, SnapshotID: "fence-" + hex.EncodeToString(snapshot[:]),
 		MeasuredAt: first.ReadAt, ReadAt: last.ReadAt, InstalledAt: fence.InstalledAt,
-		evidenceRef: installedEvidenceRef(*fence), controller: fence.ControllerIdentity}, nil
+		evidenceRef: installedEvidenceRef(*fence), checkpoint: snapshot}, nil
+}
+
+func (o *Owner) authorizeObservation(ctx context.Context, fence Fence) error {
+	action := PrepareGate
+	if fence.State == Open {
+		action = OpenGate
+	}
+	return o.authority.AuthorizeGate(ctx, action, o.key, fence.Pair, fence.ControllerIdentity)
 }
 
 func (f Fence) hasBarrier() bool {
@@ -232,11 +251,16 @@ func validObject(obj Object) bool {
 // Internal identities contain only typed fields. In particular the int64
 // coordinates and sequence retain their full precision in this encoding.
 func hashIdentity(value any) string {
+	digest := identityDigest(value)
+	return hex.EncodeToString(digest[:])
+}
+
+func identityDigest(value any) [sha256.Size]byte {
 	raw, err := json.Marshal(value)
 	if err != nil {
 		panic("invalid workload fence identity")
 	}
-	return hashBytes(raw)
+	return sha256.Sum256(raw)
 }
 
 func hashBytes(value []byte) string {
