@@ -269,7 +269,7 @@ func confirmJobBaseAdmission(previous jobledger.BaseAdmission, policy *ioriv1.Tr
 }
 
 func jobBaseAdmission(gate jobledger.Gate, state *ioriv1.TrustedBuildState) (jobledger.BaseAdmission, error) {
-	if state.GetTransition() != nil {
+	if state.GetTransition() != nil || state.GetTransitionOpen() {
 		return jobledger.BaseAdmission{}, jobledger.ErrDenied
 	}
 	switch state.GetMode() {

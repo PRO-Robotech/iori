@@ -263,6 +263,9 @@ message TrustedBuildState {
   repeated string required_platforms = 7;
   // The same immutable intent is returned before and after its activation.
   TrustedBuildTransition transition = 8;
+  // True while a staged policy change is still open. Explicit false permits an
+  // ordinary barrier for a closed legacy policy when no transition is bound.
+  optional bool transition_open = 9;
 }
 
 message TrustedBuildPolicyEpoch {

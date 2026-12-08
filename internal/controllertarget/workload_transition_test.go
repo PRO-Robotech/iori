@@ -71,6 +71,7 @@ func TestWorkloadProofAuthorityBindsPendingTransitionAndKeepsPublishedBaseClosed
 		{"other inventory", func(p *ioriv1.TrustedBuildState) { p.Transition.ProtectedTargetsDigest = state.PolicyDigest }},
 		{"empty operation", func(p *ioriv1.TrustedBuildState) { p.Transition.AssignmentOperationId = "" }},
 		{"unexpected state mode", func(p *ioriv1.TrustedBuildState) { p.Mode = "base" }},
+		{"pending transition marked closed", func(p *ioriv1.TrustedBuildState) { p.TransitionOpen = proto.Bool(false) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			source.reply = proto.CloneOf(snapshot)
@@ -80,10 +81,30 @@ func TestWorkloadProofAuthorityBindsPendingTransitionAndKeepsPublishedBaseClosed
 			}
 		})
 	}
+	legacy := proto.CloneOf(snapshot)
+	legacy.TrustedBuildState.PolicyDigest, legacy.TrustedBuildState.Transition = "", nil
+	source.reply = legacy
+	if present, err := profile(); present || !errors.Is(err, workloadfence.ErrUnavailable) {
+		t.Fatalf("missing discriminator selected v1 for a closed assignment: %t, %v", present, err)
+	}
+	legacy.TrustedBuildState.TransitionOpen = proto.Bool(false)
+	if present, err := profile(); present || err != nil {
+		t.Fatalf("explicitly ordinary legacy assignment failed to select v1: %t, %v", present, err)
+	}
+	legacy.TrustedBuildState.AssignmentGeneration++
+	if present, err := profile(); present || !errors.Is(err, workloadfence.ErrUnavailable) {
+		t.Fatalf("another generation selected v1 for a closed assignment: %t, %v", present, err)
+	}
+	legacy.TrustedBuildState.AssignmentGeneration--
+	legacy.TrustedBuildState.TransitionOpen = proto.Bool(true)
+	if present, err := profile(); present || !errors.Is(err, workloadfence.ErrUnavailable) {
+		t.Fatalf("open transition with missing intent selected v1: %t, %v", present, err)
+	}
 	published := proto.CloneOf(snapshot)
 	published.Target.Mode = "active"
 	policy := published.TrustedBuildState
 	policy.Mode, policy.PolicyId, policy.PolicyRevision, policy.PolicyDigest = "base", "", "", ""
+	policy.TransitionOpen = proto.Bool(false)
 	policy.Generation++
 	source.reply = published
 	if present, err := profile(); present || !errors.Is(err, workloadfence.ErrUnavailable) {
@@ -102,5 +123,12 @@ func TestWorkloadProofAuthorityBindsPendingTransitionAndKeepsPublishedBaseClosed
 	if admission, err := authority.AuthorizeBaseAdmission(t.Context(), key, pair, controller); err != nil ||
 		admission.PolicyGeneration != policy.Generation {
 		t.Fatalf("ordinary successor base admission = %+v, %v", admission, err)
+	}
+	policy.TransitionOpen = proto.Bool(true)
+	if _, err := authority.AuthorizeBaseAdmission(t.Context(), key, pair, controller); !errors.Is(err, workloadfence.ErrUnavailable) {
+		t.Fatalf("contradictory base mode permitted workload admission: %v", err)
+	}
+	if present, err := profile(); present || !errors.Is(err, workloadfence.ErrUnavailable) {
+		t.Fatalf("contradictory base mode selected ordinary attestation: %t, %v", present, err)
 	}
 }

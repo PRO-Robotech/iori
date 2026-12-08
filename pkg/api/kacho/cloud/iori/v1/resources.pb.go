@@ -2192,6 +2192,7 @@ type TrustedBuildState struct {
 	AssignmentGeneration int64                   `protobuf:"varint,6,opt,name=assignment_generation,json=assignmentGeneration,proto3" json:"assignment_generation,omitempty"`
 	RequiredPlatforms    []string                `protobuf:"bytes,7,rep,name=required_platforms,json=requiredPlatforms,proto3" json:"required_platforms,omitempty"`
 	Transition           *TrustedBuildTransition `protobuf:"bytes,8,opt,name=transition,proto3" json:"transition,omitempty"`
+	TransitionOpen       *bool                   `protobuf:"varint,9,opt,name=transition_open,json=transitionOpen,proto3,oneof" json:"transition_open,omitempty"`
 	unknownFields        protoimpl.UnknownFields
 	sizeCache            protoimpl.SizeCache
 }
@@ -2280,6 +2281,13 @@ func (x *TrustedBuildState) GetTransition() *TrustedBuildTransition {
 		return x.Transition
 	}
 	return nil
+}
+
+func (x *TrustedBuildState) GetTransitionOpen() bool {
+	if x != nil && x.TransitionOpen != nil {
+		return *x.TransitionOpen
+	}
+	return false
 }
 
 type TrustedBuildPolicyEpoch struct {
@@ -5458,7 +5466,7 @@ const file_kacho_cloud_iori_v1_resources_proto_rawDesc = "" +
 	"\acurrent\x18\x06 \x01(\v2!.kacho.cloud.iori.v1.SpecSnapshotR\acurrent\x12Z\n" +
 	"\x14workload_retirements\x18\a \x03(\v2'.kacho.cloud.iori.v1.WorkloadRetirementR\x13workloadRetirements\x12:\n" +
 	"\x19more_workload_retirements\x18\b \x01(\bR\x17moreWorkloadRetirements\x12V\n" +
-	"\x13trusted_build_state\x18\t \x01(\v2&.kacho.cloud.iori.v1.TrustedBuildStateR\x11trustedBuildState\"\xe3\x02\n" +
+	"\x13trusted_build_state\x18\t \x01(\v2&.kacho.cloud.iori.v1.TrustedBuildStateR\x11trustedBuildState\"\xa5\x03\n" +
 	"\x11TrustedBuildState\x12\x1b\n" +
 	"\tpolicy_id\x18\x01 \x01(\tR\bpolicyId\x12'\n" +
 	"\x0fpolicy_revision\x18\x02 \x01(\tR\x0epolicyRevision\x12\x1e\n" +
@@ -5471,7 +5479,9 @@ const file_kacho_cloud_iori_v1_resources_proto_rawDesc = "" +
 	"\x12required_platforms\x18\a \x03(\tR\x11requiredPlatforms\x12K\n" +
 	"\n" +
 	"transition\x18\b \x01(\v2+.kacho.cloud.iori.v1.TrustedBuildTransitionR\n" +
-	"transition\"\xa4\x01\n" +
+	"transition\x12,\n" +
+	"\x0ftransition_open\x18\t \x01(\bH\x00R\x0etransitionOpen\x88\x01\x01B\x12\n" +
+	"\x10_transition_open\"\xa4\x01\n" +
 	"\x17TrustedBuildPolicyEpoch\x12\x1b\n" +
 	"\tpolicy_id\x18\x01 \x01(\tR\bpolicyId\x12'\n" +
 	"\x0fpolicy_revision\x18\x02 \x01(\tR\x0epolicyRevision\x12#\n" +
@@ -6025,6 +6035,7 @@ func file_kacho_cloud_iori_v1_resources_proto_init() {
 	file_kacho_cloud_iori_v1_resources_proto_msgTypes[27].OneofWrappers = []any{}
 	file_kacho_cloud_iori_v1_resources_proto_msgTypes[28].OneofWrappers = []any{}
 	file_kacho_cloud_iori_v1_resources_proto_msgTypes[29].OneofWrappers = []any{}
+	file_kacho_cloud_iori_v1_resources_proto_msgTypes[34].OneofWrappers = []any{}
 	file_kacho_cloud_iori_v1_resources_proto_msgTypes[38].OneofWrappers = []any{}
 	file_kacho_cloud_iori_v1_resources_proto_msgTypes[41].OneofWrappers = []any{}
 	file_kacho_cloud_iori_v1_resources_proto_msgTypes[43].OneofWrappers = []any{}

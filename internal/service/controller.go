@@ -328,7 +328,7 @@ func controllerTargetMessage(state store.AssignmentState, record *store.Assignme
 		result.TrustedBuildState = &ioriv1.TrustedBuildState{
 			PolicyId: policy.Policy.ID, PolicyRevision: policy.Policy.Revision, Generation: policy.Generation,
 			PolicyDigest: policy.Digest, Mode: policy.Mode, AssignmentGeneration: record.Generation,
-			RequiredPlatforms: slices.Clone(policy.RequiredPlatforms),
+			RequiredPlatforms: slices.Clone(policy.RequiredPlatforms), TransitionOpen: proto.Bool(policy.TransitionOpen),
 		}
 		if transition := policy.Transition; transition != nil {
 			toPolicyEpoch := func(epoch store.TrustedBuildPolicyEpoch) *ioriv1.TrustedBuildPolicyEpoch {

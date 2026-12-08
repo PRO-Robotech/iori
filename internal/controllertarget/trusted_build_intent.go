@@ -20,22 +20,26 @@ func pendingTransition(target *ioriv1.ControllerTarget, installation string, add
 	}
 	summary := target.GetTarget()
 	transition := state.GetTransition()
-	if len(state.ProtoReflect().GetUnknown()) != 0 {
+	if len(state.ProtoReflect().GetUnknown()) != 0 ||
+		(state.TransitionOpen != nil && state.GetAssignmentGeneration() != summary.GetGeneration()) {
 		return nil, fenceproof.ErrEvidenceInvalid
 	}
 	if transition == nil {
+		if state.GetTransitionOpen() {
+			return nil, fenceproof.ErrEvidenceInvalid
+		}
 		switch state.GetMode() {
 		case "base", "trusted":
 			return nil, nil
 		case "closed":
-			if summary.GetMode() == "active" {
+			if summary.GetMode() == "active" || (summary.GetMode() == "pending_barrier" && state.TransitionOpen != nil) {
 				return nil, nil
 			}
 		}
 		return nil, fenceproof.ErrEvidenceInvalid
 	}
 	if summary.GetMode() != "pending_barrier" || state.GetMode() != "closed" ||
-		len(transition.ProtoReflect().GetUnknown()) != 0 {
+		(state.TransitionOpen != nil && !state.GetTransitionOpen()) || len(transition.ProtoReflect().GetUnknown()) != 0 {
 		return nil, fenceproof.ErrEvidenceInvalid
 	}
 	previous, next := transition.GetPreviousPolicy(), transition.GetNextPolicy()

@@ -313,6 +313,9 @@ func TestJobAuthorityRequiresExplicitBaseForOpeningAndNewDispatch(t *testing.T) 
 	}{
 		{"pre-upgrade target response", nil, jobledger.ErrUnavailable},
 		{"unknown mode", &ioriv1.TrustedBuildState{Mode: "unknown"}, jobledger.ErrUnavailable},
+		{"base mode with open transition", &ioriv1.TrustedBuildState{
+			Mode: "base", AssignmentGeneration: closed.Pair.Generation, TransitionOpen: proto.Bool(true),
+		}, jobledger.ErrDenied},
 		{"pending policy", &ioriv1.TrustedBuildState{Mode: "closed", AssignmentGeneration: closed.Pair.Generation}, jobledger.ErrDenied},
 		{"published trusted policy", &ioriv1.TrustedBuildState{Mode: "trusted", PolicyId: "production", PolicyRevision: "v1",
 			Generation: 1, PolicyDigest: jobAuthorityDigest, AssignmentGeneration: closed.Pair.Generation}, jobledger.ErrDenied},

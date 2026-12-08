@@ -113,7 +113,7 @@ func (a *Authority) AuthorizeBaseAdmission(ctx context.Context, key workloadfenc
 	}
 	policy := target.GetTrustedBuildState()
 	if policy == nil || len(policy.ProtoReflect().GetUnknown()) != 0 || policy.GetMode() != "base" ||
-		policy.GetTransition() != nil ||
+		policy.GetTransition() != nil || policy.GetTransitionOpen() ||
 		policy.GetAssignmentGeneration() != pair.Generation || policy.GetGeneration() < 0 ||
 		policy.GetPolicyId() != "" || policy.GetPolicyRevision() != "" || policy.GetPolicyDigest() != "" ||
 		len(policy.GetRequiredPlatforms()) == 0 {
