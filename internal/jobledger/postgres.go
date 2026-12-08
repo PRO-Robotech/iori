@@ -37,7 +37,9 @@ const ticketColumns = runKeyColumns + `, account_id, project_id, application_id,
 	cluster_id, object_namespace, namespace_uid, object_name, run_marker, fence_marker`
 const insertRun = `INSERT INTO iori_job_ledger.runs (` + ticketColumns + `, base_policy_generation)
 	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)`
-const entryColumns = ticketColumns + `, state, object_uid, fence_claimed, base_policy_generation`
+const insertTrustedRun = `INSERT INTO iori_job_ledger.runs (` + ticketColumns + `, ` + policyColumns + `, trusted_manifest_digest, trusted_usable_until)
+	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29)`
+const entryColumns = ticketColumns + `, state, object_uid, fence_claimed, ` + policyColumns + `, trusted_manifest_digest, trusted_usable_until`
 const gateKeyColumns = `installation_id, environment_id, target_id`
 const gateKeyPredicate = `installation_id = $1 AND environment_id = $2 AND target_id = $3`
 const scopedRunPredicate = gateKeyPredicate + ` AND owner_id = $4 AND account_id = $5 AND project_id = $6 AND application_id = $7`
@@ -95,7 +97,7 @@ func (s *Postgres) Read(ctx context.Context, key Key) (*Entry, error) {
 
 // Reserve grants a physical run dispatch only to the newly committed and
 // WAL-confirmed ticket. Exact replays reuse the durable entry.
-func (s *Postgres) Reserve(ctx context.Context, ticket Ticket, admission BaseAdmission) (Entry, bool, error) {
+func (s *Postgres) Reserve(ctx context.Context, ticket Ticket, admission PolicyAdmission) (Entry, bool, error) {
 	if !ticket.valid() {
 		return Entry{}, false, ErrInvalid
 	}
@@ -126,16 +128,35 @@ func (s *Postgres) Reserve(ctx context.Context, ticket Ticket, admission BaseAdm
 		if !admission.matches(gate.Gate) {
 			return ErrDenied
 		}
-		if gate.permit.Admission != (BaseAdmission{}) &&
-			gate.permit.Admission.PolicyGeneration != admission.PolicyGeneration {
+		opening := gate.permit.Admission
+		if opening != (PolicyAdmission{}) {
+			opening.Gate.Open = true
+			if opening != admission.epoch() {
+				return ErrStale
+			}
+		} else if admission.Trusted() {
 			return ErrStale
 		}
-		row, err := tx.Exec(ctx, insertRun+` ON CONFLICT DO NOTHING`,
-			append(postgresTicketArgs(ticket), admission.PolicyGeneration)...)
+		query := insertRun
+		args := append(postgresTicketArgs(ticket), admission.PolicyGeneration)
+		if admission.Trusted() {
+			if err := checkPostgresTrustedDeadline(ctx, tx, admission.UsableUntil); err != nil {
+				return err
+			}
+			query = insertTrustedRun
+			args = append(postgresTicketArgs(ticket), postgresPolicyArgs(admission)...)
+			args = append(args, admission.ManifestDigest, admission.UsableUntil)
+		}
+		row, err := tx.Exec(ctx, query+` ON CONFLICT DO NOTHING`, args...)
 		if err != nil {
 			return err
 		}
 		if row.RowsAffected() == 0 {
+			if admission.Trusted() {
+				if err := checkPostgresTrustedDeadline(ctx, tx, admission.UsableUntil); err != nil {
+					return err
+				}
+			}
 			// The logical key, physical name, or owner dispatch may be occupied.
 			return ErrConflict
 		}
@@ -147,6 +168,17 @@ func (s *Postgres) Reserve(ctx context.Context, ticket Ticket, admission BaseAdm
 		return Entry{}, false, err
 	}
 	return result, inserted, nil
+}
+
+func checkPostgresTrustedDeadline(ctx context.Context, tx pgx.Tx, until time.Time) error {
+	var fresh bool
+	if err := tx.QueryRow(ctx, `SELECT $1::timestamptz > pg_catalog.clock_timestamp()`, until).Scan(&fresh); err != nil {
+		return err
+	}
+	if !fresh {
+		return ErrStale
+	}
+	return nil
 }
 
 // Resolve binds the first matching observed Kubernetes identity to its exact
@@ -330,7 +362,8 @@ func (s *Postgres) Open(ctx context.Context, gate Gate, permit OpeningPermit) (G
 			if current.permit.BarrierDigest != permit.BarrierDigest || !current.permit.ExpiresAt.Equal(permit.ExpiresAt) {
 				return ErrConflict
 			}
-			if current.permit.Admission != (BaseAdmission{}) && current.permit.Admission != permit.Admission {
+			if current.permit.Admission != permit.Admission &&
+				(current.permit.Admission != (PolicyAdmission{}) || permit.Admission.Trusted()) {
 				return ErrConflict
 			}
 			return nil
@@ -346,11 +379,12 @@ func (s *Postgres) Open(ctx context.Context, gate Gate, permit OpeningPermit) (G
 			return ErrDenied
 		}
 		const query = `UPDATE iori_job_ledger.gates SET is_open = true, barrier_expires_at = $12, barrier_digest = $13,
-				base_policy_generation = $14
+				base_policy_generation = $14, trusted_policy_generation = $15, trusted_policy_id = $16,
+				trusted_policy_revision = $17, trusted_policy_digest = $18
 			WHERE ` + gateEpochPredicate + ` AND NOT is_open AND fence_ready_at IS NOT NULL
 			AND $12::timestamptz > pg_catalog.clock_timestamp()`
-		row, err := tx.Exec(ctx, query,
-			append(postgresGateEpochArgs(gate), permit.ExpiresAt, permit.BarrierDigest, permit.Admission.PolicyGeneration)...)
+		args := append(postgresGateEpochArgs(gate), permit.ExpiresAt, permit.BarrierDigest)
+		row, err := tx.Exec(ctx, query, append(args, postgresPolicyArgs(permit.Admission)...)...)
 		if err != nil {
 			return err
 		}
@@ -467,17 +501,17 @@ func readPostgresGate(ctx context.Context, tx pgx.Tx, scope Scope) (*Gate, error
 }
 
 func readPostgresGateRecord(ctx context.Context, tx pgx.Tx, scope Scope) (*postgresGate, error) {
-	const query = `SELECT ` + gateColumns + `, fence_ready_at, barrier_expires_at, barrier_digest, base_policy_generation
+	const query = `SELECT ` + gateColumns + `, fence_ready_at, barrier_expires_at, barrier_digest, ` + policyColumns + `
 		FROM iori_job_ledger.gates WHERE ` + gateKeyPredicate
 	var gate postgresGate
 	var expiresAt *time.Time
 	var digest *string
-	var basePolicyGeneration *int64
+	var policy postgresPolicy
 	address := &gate.Scope.Address
 	err := tx.QueryRow(ctx, query, postgresGateKeyArgs(scope)...).Scan(&gate.Scope.InstallationID, &address.EnvironmentID,
 		&gate.Scope.TargetID, &gate.Scope.OwnerID, &address.AccountID, &address.ProjectID, &address.ApplicationID,
 		&gate.Pair.Generation, &gate.Pair.Revision, &gate.Pair.TargetsDigest, &gate.ControllerID, &gate.Open,
-		&gate.fenceReadyAt, &expiresAt, &digest, &basePolicyGeneration)
+		&gate.fenceReadyAt, &expiresAt, &digest, &policy.base, &policy.trusted, &policy.id, &policy.revision, &policy.digest)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -490,23 +524,21 @@ func readPostgresGateRecord(ctx context.Context, tx pgx.Tx, scope Scope) (*postg
 	if gate.Scope != scope {
 		return nil, ErrConflict
 	}
+	closed := gate.Gate
+	closed.Open = false
+	admission, err := policy.admission(closed)
+	if err != nil {
+		return nil, err
+	}
 	if gate.Open {
 		if gate.fenceReadyAt == nil || expiresAt == nil || digest == nil {
 			return nil, ErrUnavailable
 		}
-		gate.permit = OpeningPermit{ExpiresAt: *expiresAt, BarrierDigest: *digest}
+		gate.permit = OpeningPermit{ExpiresAt: *expiresAt, BarrierDigest: *digest, Admission: admission}
 		if !gate.permit.valid() {
 			return nil, ErrUnavailable
 		}
-		if basePolicyGeneration != nil {
-			if *basePolicyGeneration < 0 {
-				return nil, ErrUnavailable
-			}
-			closed := gate.Gate
-			closed.Open = false
-			gate.permit.Admission = BaseAdmission{Gate: closed, PolicyGeneration: *basePolicyGeneration}
-		}
-	} else if expiresAt != nil || digest != nil || basePolicyGeneration != nil {
+	} else if expiresAt != nil || digest != nil || admission != (PolicyAdmission{}) {
 		return nil, ErrUnavailable
 	}
 	return &gate, nil
@@ -515,7 +547,7 @@ func readPostgresGateRecord(ctx context.Context, tx pgx.Tx, scope Scope) (*postg
 func scanPostgresEntry(row pgx.Row) (Entry, error) {
 	var entry Entry
 	var uid *string
-	var basePolicyGeneration *int64
+	var policy postgresPolicy
 	ticket := &entry.Ticket
 	key, slot := &ticket.Key, &ticket.Slot
 	address := &key.Address
@@ -523,7 +555,8 @@ func scanPostgresEntry(row pgx.Row) (Entry, error) {
 		&address.AccountID, &address.ProjectID, &address.ApplicationID, &ticket.Scope.OwnerID, &ticket.Scope.TargetID,
 		&ticket.Pair.Generation, &ticket.Pair.Revision, &ticket.Pair.TargetsDigest, &ticket.ControllerID,
 		&ticket.DefinitionDigest, &ticket.ChangeDigest, &ticket.ImageDigest, &slot.ClusterID, &slot.Namespace, &slot.NamespaceUID,
-		&slot.Name, &ticket.RunMarker, &ticket.FenceMarker, &entry.State, &uid, &entry.FenceClaimed, &basePolicyGeneration)
+		&slot.Name, &ticket.RunMarker, &ticket.FenceMarker, &entry.State, &uid, &entry.FenceClaimed,
+		&policy.base, &policy.trusted, &policy.id, &policy.revision, &policy.digest, &policy.manifest, &policy.until)
 	if err != nil {
 		return Entry{}, err
 	}
@@ -531,11 +564,9 @@ func scanPostgresEntry(row pgx.Row) (Entry, error) {
 	if !ticket.valid() {
 		return Entry{}, ErrUnavailable
 	}
-	if basePolicyGeneration != nil {
-		if *basePolicyGeneration < 0 {
-			return Entry{}, ErrUnavailable
-		}
-		entry.Admission = BaseAdmission{Gate: ticket.openGate(), PolicyGeneration: *basePolicyGeneration}
+	entry.Admission, err = policy.admission(ticket.openGate())
+	if err != nil {
+		return Entry{}, err
 	}
 	switch entry.State {
 	case Reserved:

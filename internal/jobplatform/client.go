@@ -23,6 +23,7 @@ const (
 	readProtectedPlan = "readProtectedJobPlan"
 	verifyRun         = "verifyRunTemplate"
 	verifyProtected   = "verifyProtectedRunTemplate"
+	verifyTrusted     = "verifyTrustedRunTemplate"
 	confirmRun        = "confirmOutcome"
 	clockSkew         = 2 * time.Second
 	maxReceiptAge     = 10 * time.Second

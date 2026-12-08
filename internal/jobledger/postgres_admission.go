@@ -58,20 +58,21 @@ func OpenPostgres(ctx context.Context, config *pgxpool.Config, authority store.W
 func (s *Postgres) Shutdown() { s.pool.Close() }
 
 // The installed triggers preserve the exact ticket, require durable terminal
-// evidence and protect both opening deadlines and base policy admission.
+// evidence and protect opening deadlines and policy admission.
 const (
 	postgresGateGuardSHA256     = "2ab48514d226ef7e6066db267155c9112d11fdad008f99872cd9ebf09e8b6b7d"
 	postgresRunGuardSHA256      = "e4079f7bd72fdc56ca448337a76a1e5b7898c7ab84ebb9d066ba32b23bd6f852"
 	postgresOutcomeGuardSHA256  = "39afab5b45c72037bacdb837566f089ff897510eaf0ddb02afabfa3bdfefa862"
-	postgresGateBaseGuardSHA256 = "644fa96402c4442499086c02ab7aa842b561f355e5dd16548b2f3ece3d0f18bc"
-	postgresRunBaseGuardSHA256  = "64f5f6df3da4d6e0f4c1cf136cb5f458b4615521e877b6fdddb78a848b6e3b21"
+	postgresGateBaseGuardSHA256 = "cb6f810d651f030beab420660de27bde704bbb44f1cef54bf795875f08edeede"
+	postgresRunBaseGuardSHA256  = "f0ba35ee52cfaf6035b9afffa4eea52a568300e61735e4756b968e6f088c01ef"
 )
 
 func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
 	const query = `WITH relations AS (
 		SELECT c.oid, c.relname, c.relowner,
 			CASE c.relname WHEN 'gates' THEN ARRAY['generation','revision','targets_digest','controller_id','is_open',
-				'fence_ready_at','barrier_expires_at','barrier_digest','base_policy_generation']
+				'fence_ready_at','barrier_expires_at','barrier_digest','base_policy_generation',
+				'trusted_policy_generation','trusted_policy_id','trusted_policy_revision','trusted_policy_digest']
 			WHEN 'runs' THEN ARRAY['state','object_uid','fence_claimed']
 			ELSE ARRAY[]::text[] END AS writable
 		FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
@@ -80,8 +81,19 @@ func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
 	), expected_gate_columns(name, datatype, collation_id) AS (VALUES
 		('fence_ready_at', 'timestamptz'::regtype, 0::oid),
 		('barrier_expires_at', 'timestamptz'::regtype, 0::oid),
-		('barrier_digest', 'text'::regtype, 'pg_catalog."C"'::regcollation::oid),
-		('base_policy_generation', 'bigint'::regtype, 0::oid)
+		('barrier_digest', 'text'::regtype, 'pg_catalog."C"'::regcollation::oid)
+	), expected_policy_columns(name, datatype, collation_id) AS (VALUES
+		('base_policy_generation', 'bigint'::regtype, 0::oid),
+		('trusted_policy_generation', 'bigint'::regtype, 0::oid),
+		('trusted_policy_id', 'text'::regtype, 'pg_catalog."C"'::regcollation::oid),
+		('trusted_policy_revision', 'text'::regtype, 'pg_catalog."C"'::regcollation::oid),
+		('trusted_policy_digest', 'text'::regtype, 'pg_catalog."C"'::regcollation::oid)
+	), expected_admission_columns(relation, name, datatype, collation_id) AS (
+		SELECT 'gates', name, datatype, collation_id FROM expected_gate_columns
+		UNION ALL SELECT 'gates', name, datatype, collation_id FROM expected_policy_columns
+		UNION ALL SELECT 'runs', name, datatype, collation_id FROM expected_policy_columns
+		UNION ALL VALUES ('runs', 'trusted_manifest_digest', 'text'::regtype, 'pg_catalog."C"'::regcollation::oid),
+			('runs', 'trusted_usable_until', 'timestamptz'::regtype, 0::oid)
 	), expected_triggers(relation, name, events, body_hash) AS (VALUES
 		('gates', 'guard_gate', 23, $1::text),
 		('runs', 'guard_run', 23, $2::text),
@@ -149,17 +161,11 @@ func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
 			)
 		)
 		AND NOT EXISTS (
-			SELECT name, datatype, collation_id FROM expected_gate_columns EXCEPT
-			SELECT a.attname::text, a.atttypid::regtype, a.attcollation
+			SELECT relation, name, datatype, collation_id FROM expected_admission_columns EXCEPT
+			SELECT r.relname::text, a.attname::text, a.atttypid::regtype, a.attcollation
 			FROM relations AS r JOIN pg_catalog.pg_attribute AS a ON a.attrelid = r.oid
-			WHERE r.relname = 'gates' AND a.attnum > 0 AND NOT a.attisdropped AND NOT a.attnotnull
+			WHERE a.attnum > 0 AND NOT a.attisdropped AND NOT a.attnotnull
 			AND a.atttypmod = -1 AND NOT a.atthasdef AND a.attgenerated = ''
-		)
-		AND EXISTS (
-			SELECT FROM relations AS r JOIN pg_catalog.pg_attribute AS a ON a.attrelid = r.oid
-			WHERE r.relname = 'runs' AND a.attname = 'base_policy_generation' AND a.atttypid = 'bigint'::regtype
-			AND a.attnum > 0 AND NOT a.attisdropped AND NOT a.attnotnull AND a.atttypmod = -1
-			AND NOT a.atthasdef AND a.attgenerated = ''
 		)
 		AND NOT EXISTS (
 			SELECT name, datatype, collation_id FROM expected_outcome_columns EXCEPT SELECT * FROM actual_outcome_columns

@@ -277,7 +277,7 @@ func (j *fixtureJournal) ReadClosedFence(_ context.Context, gate Gate) (ClosedFe
 	return ClosedFence{Gate: gate, ReadyAt: now.Add(-time.Second), MeasuredAt: now, EvidenceRef: "fence-" + strings.Repeat("1", 64)}, nil
 }
 
-func (j *fixtureJournal) Reserve(_ context.Context, ticket Ticket, admission BaseAdmission) (Entry, bool, error) {
+func (j *fixtureJournal) Reserve(_ context.Context, ticket Ticket, admission PolicyAdmission) (Entry, bool, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if !j.gate.Open || j.gate.Pair != ticket.Pair {
@@ -423,8 +423,8 @@ type fixtureAuthority struct{}
 
 type deniedNewRunAuthority struct{ fixtureAuthority }
 
-func (deniedNewRunAuthority) Plan(context.Context, Gate, Key, string) (Plan, BaseAdmission, error) {
-	return Plan{}, BaseAdmission{}, ErrDenied
+func (deniedNewRunAuthority) Plan(context.Context, Gate, Key, string) (Plan, PolicyAdmission, error) {
+	return Plan{}, PolicyAdmission{}, ErrDenied
 }
 
 type failingSealAuthority struct {
@@ -450,16 +450,16 @@ func (fixtureAuthority) ReadFenceTransition(context.Context, Gate) (*fenceproof.
 
 func (fixtureAuthority) AuthorizeOpen(_ context.Context, gate Gate, _ BarrierSubmission) (OpeningPermit, error) {
 	return OpeningPermit{ExpiresAt: time.Now().UTC().Add(time.Minute).Truncate(time.Second),
-		BarrierDigest: fixtureDefinition, Admission: BaseAdmission{Gate: gate}}, nil
+		BarrierDigest: fixtureDefinition, Admission: PolicyAdmission{Gate: gate}}, nil
 }
 
 func (fixtureAuthority) AuthorizeRun(context.Context, Gate, Key, string) error { return nil }
 
-func (fixtureAuthority) AuthorizeDispatch(context.Context, BaseAdmission, Key, string) error {
+func (fixtureAuthority) AuthorizeDispatch(context.Context, PolicyAdmission, Key, string) error {
 	return nil
 }
 
-func (fixtureAuthority) Plan(_ context.Context, gate Gate, key Key, _ string) (Plan, BaseAdmission, error) {
+func (fixtureAuthority) Plan(_ context.Context, gate Gate, key Key, _ string) (Plan, PolicyAdmission, error) {
 	return Plan{Slot: Slot{ClusterID: "cluster", Namespace: key.Address.AccountID, NamespaceUID: "namespace-uid"},
-		ImageDigest: fixtureDefinition, PodTemplate: json.RawMessage(`{"spec":{"restartPolicy":"Never"}}`)}, BaseAdmission{Gate: gate}, nil
+		ImageDigest: fixtureDefinition, PodTemplate: json.RawMessage(`{"spec":{"restartPolicy":"Never"}}`)}, PolicyAdmission{Gate: gate}, nil
 }

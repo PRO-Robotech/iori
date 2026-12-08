@@ -78,7 +78,7 @@ func startEvidence() *evidence {
 	ticket := testTicket()
 	gate := jobledger.Gate{Scope: ticket.Scope, Pair: ticket.Pair, ControllerID: ticket.ControllerID, Open: true}
 	return &evidence{reservation: &jobledger.Entry{State: jobledger.Reserved, Ticket: ticket,
-		Admission: jobledger.BaseAdmission{Gate: gate}}}
+		Admission: jobledger.PolicyAdmission{Gate: gate}}}
 }
 
 func testConfig(e *evidence) Config {
@@ -221,7 +221,7 @@ func TestReservedJobCreate(t *testing.T) {
 		}, 403},
 		{"unreserved name", func(_ document, e *evidence) { e.reservation = nil }, 403},
 		{"legacy reservation cannot authorize a new real Job", func(_ document, e *evidence) {
-			e.reservation.Admission = jobledger.BaseAdmission{}
+			e.reservation.Admission = jobledger.PolicyAdmission{}
 		}, 403},
 		{"admission from a different epoch", func(_ document, e *evidence) { e.reservation.Admission.Gate.Pair.Generation++ }, 403},
 		{"resolved reservation", func(_ document, e *evidence) { e.reservation.State = jobledger.Created }, 403},
@@ -307,7 +307,7 @@ func TestJobAdmissionPinsInstallationWhileSharingTheNamespace(t *testing.T) {
 
 func TestLegacyReservationCanStillCreateItsFence(t *testing.T) {
 	e := startEvidence()
-	e.reservation.Admission = jobledger.BaseAdmission{}
+	e.reservation.Admission = jobledger.PolicyAdmission{}
 	e.reservation.FenceClaimed = true
 	cfg := testConfig(e)
 	checkReview(t, newTestHandler(t, cfg), jobRequest("CREATE", "", cfg.Writer, nativeJob(true), nil), true, 0)

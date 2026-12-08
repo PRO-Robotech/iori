@@ -164,16 +164,41 @@ ALTER TABLE iori_job_ledger.gates ADD COLUMN IF NOT EXISTS base_policy_generatio
 ALTER TABLE iori_job_ledger.runs ADD COLUMN IF NOT EXISTS base_policy_generation bigint
     CHECK (base_policy_generation >= 0);
 
+ALTER TABLE iori_job_ledger.gates
+    ADD COLUMN IF NOT EXISTS trusted_policy_generation bigint,
+    ADD COLUMN IF NOT EXISTS trusted_policy_id text COLLATE "C",
+    ADD COLUMN IF NOT EXISTS trusted_policy_revision text COLLATE "C",
+    ADD COLUMN IF NOT EXISTS trusted_policy_digest text COLLATE "C";
+ALTER TABLE iori_job_ledger.runs
+    ADD COLUMN IF NOT EXISTS trusted_policy_generation bigint,
+    ADD COLUMN IF NOT EXISTS trusted_policy_id text COLLATE "C",
+    ADD COLUMN IF NOT EXISTS trusted_policy_revision text COLLATE "C",
+    ADD COLUMN IF NOT EXISTS trusted_policy_digest text COLLATE "C",
+    ADD COLUMN IF NOT EXISTS trusted_manifest_digest text COLLATE "C",
+    ADD COLUMN IF NOT EXISTS trusted_usable_until timestamptz;
+
 CREATE OR REPLACE FUNCTION iori_job_ledger.guard_gate_base_admission()
 RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
 AS $gate$
 BEGIN
     IF NEW.is_open THEN
-        IF NEW.base_policy_generation IS NULL OR NEW.base_policy_generation < 0 THEN
-            RAISE EXCEPTION 'Job gate opening requires an explicit base policy admission' USING ERRCODE = 'check_violation';
+        IF NEW.trusted_policy_generation IS NOT NULL THEN
+            IF NEW.base_policy_generation IS NOT NULL OR NEW.trusted_policy_generation <= 0 OR
+                NEW.trusted_policy_id IS NULL OR NEW.trusted_policy_id !~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' OR
+                NEW.trusted_policy_revision IS NULL OR NEW.trusted_policy_revision !~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' OR
+                NEW.trusted_policy_digest IS NULL OR NEW.trusted_policy_digest !~ '^sha256:[0-9a-f]{64}$' THEN
+                RAISE EXCEPTION 'Job gate opening requires an exact trusted policy admission' USING ERRCODE = 'check_violation';
+            END IF;
+        ELSIF NEW.base_policy_generation IS NULL OR NEW.base_policy_generation < 0 OR
+            pg_catalog.num_nonnulls(NEW.trusted_policy_id, NEW.trusted_policy_revision, NEW.trusted_policy_digest) <> 0 THEN
+            RAISE EXCEPTION 'Job gate opening requires an explicit policy admission' USING ERRCODE = 'check_violation';
         END IF;
     ELSE
         NEW.base_policy_generation := NULL;
+        NEW.trusted_policy_generation := NULL;
+        NEW.trusted_policy_id := NULL;
+        NEW.trusted_policy_revision := NULL;
+        NEW.trusted_policy_digest := NULL;
     END IF;
     RETURN NEW;
 END
@@ -183,16 +208,33 @@ CREATE OR REPLACE FUNCTION iori_job_ledger.guard_run_base_admission()
 RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
 AS $run$
 DECLARE
-    gate_policy_generation bigint;
+    gate_policy iori_job_ledger.gates%ROWTYPE;
 BEGIN
     -- guard_run has already locked and verified the exact open gate. Keep its
     -- original check and retain any still-pending run from before this update.
-    SELECT current.base_policy_generation INTO gate_policy_generation
+    SELECT current.* INTO gate_policy
     FROM iori_job_ledger.gates AS current
     WHERE (current.installation_id, current.environment_id, current.target_id) =
           (NEW.installation_id, NEW.environment_id, NEW.target_id);
-    IF NOT FOUND OR NEW.base_policy_generation IS NULL OR NEW.base_policy_generation < 0 OR
-       (gate_policy_generation IS NOT NULL AND NEW.base_policy_generation <> gate_policy_generation) THEN
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Job reservation requires its exact policy admission' USING ERRCODE = 'check_violation';
+    END IF;
+    IF gate_policy.trusted_policy_generation IS NOT NULL THEN
+        IF NEW.base_policy_generation IS NOT NULL OR
+            (NEW.trusted_policy_generation, NEW.trusted_policy_id, NEW.trusted_policy_revision, NEW.trusted_policy_digest)
+            IS DISTINCT FROM (gate_policy.trusted_policy_generation, gate_policy.trusted_policy_id,
+                              gate_policy.trusted_policy_revision, gate_policy.trusted_policy_digest) OR
+            NEW.trusted_manifest_digest IS NULL OR NEW.trusted_manifest_digest !~ '^sha256:[0-9a-f]{64}$' OR
+            NEW.trusted_usable_until IS NULL OR NOT pg_catalog.isfinite(NEW.trusted_usable_until) THEN
+            RAISE EXCEPTION 'Job reservation requires a matching trusted policy admission' USING ERRCODE = 'check_violation';
+        END IF;
+        IF NEW.trusted_usable_until <= pg_catalog.clock_timestamp() THEN
+            RETURN NULL;
+        END IF;
+    ELSIF NEW.base_policy_generation IS NULL OR NEW.base_policy_generation < 0 OR
+        (gate_policy.base_policy_generation IS NOT NULL AND NEW.base_policy_generation <> gate_policy.base_policy_generation) OR
+        pg_catalog.num_nonnulls(NEW.trusted_policy_generation, NEW.trusted_policy_id, NEW.trusted_policy_revision,
+                               NEW.trusted_policy_digest, NEW.trusted_manifest_digest, NEW.trusted_usable_until) <> 0 THEN
         RAISE EXCEPTION 'Job reservation requires a matching explicit base policy admission' USING ERRCODE = 'check_violation';
     END IF;
     RETURN NEW;
@@ -210,5 +252,9 @@ REVOKE ALL ON FUNCTION iori_job_ledger.guard_gate_base_admission(), iori_job_led
     FROM PUBLIC, iori_job_ledger_runtime;
 GRANT UPDATE (base_policy_generation) ON iori_job_ledger.gates TO iori_job_ledger_runtime;
 GRANT INSERT (base_policy_generation) ON iori_job_ledger.runs TO iori_job_ledger_runtime;
+GRANT UPDATE (trusted_policy_generation, trusted_policy_id, trusted_policy_revision, trusted_policy_digest)
+    ON iori_job_ledger.gates TO iori_job_ledger_runtime;
+GRANT INSERT (trusted_policy_generation, trusted_policy_id, trusted_policy_revision, trusted_policy_digest,
+              trusted_manifest_digest, trusted_usable_until) ON iori_job_ledger.runs TO iori_job_ledger_runtime;
 
 COMMIT;

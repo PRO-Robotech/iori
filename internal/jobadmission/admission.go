@@ -63,6 +63,12 @@ type RunTemplateVerifier interface {
 	VerifyRunTemplate(context.Context, jobledger.Ticket, json.RawMessage) error
 }
 
+// TrustedRunTemplateVerifier also rechecks active policy and fresh OCI
+// provenance for the exact protected application image at native admission.
+type TrustedRunTemplateVerifier interface {
+	VerifyTrustedRunTemplate(context.Context, jobledger.Entry, json.RawMessage) error
+}
+
 // Identity is the username and UID in the API server's authenticated userInfo.
 // UID is empty only when the installed authenticator supplies no UID.
 type Identity struct {

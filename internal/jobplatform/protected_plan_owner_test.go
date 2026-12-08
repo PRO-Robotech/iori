@@ -17,6 +17,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/deploymentrender"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/jobledger"
+	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/workloadplans"
 )
 
@@ -35,6 +36,10 @@ func TestProtectedPlanOwnerBindsTemplateToCurrentDeclarationOverMTLS(t *testing.
 	}
 	var changed atomic.Bool
 	var observations atomic.Int64
+	var trustedCalls atomic.Int64
+	requested := jobledger.PolicyAdmission{Gate: query.Gate, PolicyGeneration: 2, PolicyID: "builders",
+		PolicyRevision: "r1", PolicyDigest: jobDigest, ManifestDigest: testManifest,
+		UsableUntil: time.Now().Add(time.Minute).UTC().Truncate(time.Microsecond)}
 	readDefinition := planDefinitionFunc(func(_ context.Context, gate jobledger.Gate, key jobledger.Key, definition string) (controllertarget.JobPlanQuery, error) {
 		if gate != query.Gate || key != query.Key || definition != query.DefinitionDigest {
 			t.Error("read wrong Job definition")
@@ -53,6 +58,14 @@ func TestProtectedPlanOwnerBindsTemplateToCurrentDeclarationOverMTLS(t *testing.
 		Scope: query.Gate.Scope, ControllerID: query.Gate.ControllerID, ComponentID: query.Key.ComponentID,
 		ReaderURI: readerURI, PublisherURI: publisherURI, KubernetesVersion: ProtectedJobTemplateKubernetesVersion,
 		Timeout: time.Second, Definitions: readDefinition, Plans: planOwnerTestStore{record: &approved}, Renderer: &deploymentrender.JobRenderer{},
+		TrustedAdmission: trustedJobVerificationFunc(func(_ context.Context, admission jobledger.PolicyAdmission,
+			key jobledger.Key, definition string, actual spec.Image) error {
+			trustedCalls.Add(1)
+			if admission != requested || key != ticket.Key || definition != ticket.DefinitionDigest || actual.Digest != testManifest {
+				return jobledger.ErrDenied
+			}
+			return nil
+		}),
 		Material: func(context.Context, *effectreadback.WorkloadPlan) (bool, error) {
 			t.Error("unexpected publication")
 			return false, nil
@@ -70,6 +83,14 @@ func TestProtectedPlanOwnerBindsTemplateToCurrentDeclarationOverMTLS(t *testing.
 	}
 	if observations.Load() != 4 {
 		t.Fatalf("read and exact verification did not re-read the declaration, got %v", observations.Load())
+	}
+	entry := jobledger.Entry{Ticket: ticket, Admission: requested, State: jobledger.Reserved}
+	if err := client.VerifyTrustedRunTemplate(t.Context(), entry, native); err != nil || trustedCalls.Load() != 1 {
+		t.Fatalf("exact trusted native template = %v; registry checks %d", err, trustedCalls.Load())
+	}
+	entry.Admission.ManifestDigest = jobDigest
+	if err := client.VerifyTrustedRunTemplate(t.Context(), entry, native); !errors.Is(err, jobledger.ErrDenied) || trustedCalls.Load() != 1 {
+		t.Fatalf("different reserved manifest verified = %v; registry checks %d", err, trustedCalls.Load())
 	}
 	modified := bytes.ReplaceAll(native, []byte("literal"), []byte("changed"))
 	if err := client.VerifyRunTemplate(t.Context(), ticket, modified); !errors.Is(err, jobledger.ErrDenied) {
@@ -90,6 +111,13 @@ func TestProtectedPlanOwnerBindsTemplateToCurrentDeclarationOverMTLS(t *testing.
 	if err := client.VerifyRunTemplate(t.Context(), ticket, native); !errors.Is(err, jobledger.ErrDenied) {
 		t.Fatalf("verified with changed snapshot = %v", err)
 	}
+}
+
+type trustedJobVerificationFunc func(context.Context, jobledger.PolicyAdmission, jobledger.Key, string, spec.Image) error
+
+func (f trustedJobVerificationFunc) VerifyTrustedJobAdmission(ctx context.Context, admission jobledger.PolicyAdmission,
+	key jobledger.Key, definition string, actual spec.Image) error {
+	return f(ctx, admission, key, definition, actual)
 }
 
 type planDefinitionFunc func(context.Context, jobledger.Gate, jobledger.Key, string) (controllertarget.JobPlanQuery, error)

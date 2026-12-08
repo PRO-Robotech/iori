@@ -24,17 +24,18 @@ import (
 )
 
 type protectedJobPlanOwnerConfiguration struct {
-	OwnerID            string                        `json:"ownerId"`
-	TargetID           string                        `json:"targetId"`
-	KubernetesVersion  string                        `json:"kubernetesVersion"`
-	ReaderURI          string                        `json:"readerUri"`
-	PublisherURI       string                        `json:"publisherUri"`
-	DeliveryReaderURIs []string                      `json:"deliveryReaderUris,omitempty"`
-	Slot               protectedJobPlanSlot          `json:"slot"`
-	Render             protectedJobPlanRendering     `json:"render"`
-	Controller         effectController              `json:"controller"`
-	Registry           registryOwnerUpstream         `json:"registry"`
-	Material           workloadPlanMaterialAuthority `json:"material"`
+	OwnerID              string                        `json:"ownerId"`
+	TargetID             string                        `json:"targetId"`
+	KubernetesVersion    string                        `json:"kubernetesVersion"`
+	ReaderURI            string                        `json:"readerUri"`
+	PublisherURI         string                        `json:"publisherUri"`
+	DeliveryReaderURIs   []string                      `json:"deliveryReaderUris,omitempty"`
+	Slot                 protectedJobPlanSlot          `json:"slot"`
+	Render               protectedJobPlanRendering     `json:"render"`
+	Controller           effectController              `json:"controller"`
+	Registry             registryOwnerUpstream         `json:"registry"`
+	TrustedImageRegistry *RegistryConfig               `json:"trustedImageRegistry,omitempty"`
+	Material             workloadPlanMaterialAuthority `json:"material"`
 }
 
 type protectedJobPlanSlot struct {
@@ -119,8 +120,15 @@ func (cfg workloadPlanOwnerConfiguration) openProtectedJob(ctx context.Context, 
 		return nil, err
 	}
 	closeSteps = append(closeSteps, func() { _ = targets.Close() })
+	trustedImages, closeTrustedImages, err := loadJobTrustedImages(job.TrustedImageRegistry, cfg.InstallationID, scope.Address,
+		budget, peers, job.Controller.Connection.TLS, cfg.WAL.Owner.TLS)
+	if err != nil {
+		return nil, err
+	}
+	closeSteps = append(closeSteps, closeTrustedImages)
 	definitions, err := controllertarget.NewJobAuthority(controllertarget.JobAuthorityConfig{
 		Scope: scope, ControllerID: job.Controller.ID, ClusterID: slot.ClusterID, NamespaceUID: slot.NamespaceUID, Targets: targets,
+		TrustedImages: trustedImages,
 	})
 	if err != nil {
 		return nil, err
@@ -172,7 +180,7 @@ func (cfg workloadPlanOwnerConfiguration) openProtectedJob(ctx context.Context, 
 	reader.Handler, publisher.Handler, err = jobplatform.NewProtectedPlanOwner(jobplatform.ProtectedPlanOwnerConfig{
 		Scope: scope, ControllerID: job.Controller.ID, ComponentID: slot.ComponentID, ReaderURI: job.ReaderURI,
 		PublisherURI: job.PublisherURI, KubernetesVersion: job.KubernetesVersion, Timeout: budget, Definitions: definitions,
-		Material: material, Renderer: renderer, Plans: plans, DeliveryReaderURIs: job.DeliveryReaderURIs,
+		Material: material, Renderer: renderer, Plans: plans, DeliveryReaderURIs: job.DeliveryReaderURIs, TrustedAdmission: definitions,
 	})
 	if err != nil {
 		return nil, err

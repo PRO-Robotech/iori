@@ -25,25 +25,27 @@ import (
 )
 
 type jobEffectConfiguration struct {
-	Version          int                  `json:"version"`
-	InstallationID   string               `json:"installationId"`
-	OwnerID          string               `json:"ownerId"`
-	TargetID         string               `json:"targetId"`
-	Timeout          Duration             `json:"timeout"`
-	Control          ControllerListener   `json:"control"`
-	Reader           jobOwnerListener     `json:"reader"`
-	ActiveRunPeers   []string             `json:"activeRunPeers,omitempty"`
-	Webhook          *jobAdmissionProfile `json:"webhook,omitempty"`
-	Controller       effectController     `json:"controller"`
-	Slot             jobOwnerSlot         `json:"slot"`
-	Kubernetes       jobOwnerKubernetes   `json:"kubernetes"`
-	Authority        jobAuthorityProfile  `json:"authority"`
-	PlanAuthority    *ReadOwner           `json:"planAuthority,omitempty"`
-	Proofs           AssignmentProof      `json:"proofs"`
-	Signer           effectSigner         `json:"signer"`
-	TransitionSigner *effectSigner        `json:"transitionSigner,omitempty"`
-	Database         Database             `json:"database"`
-	WAL              WALConfig            `json:"wal"`
+	Version              int                  `json:"version"`
+	InstallationID       string               `json:"installationId"`
+	OwnerID              string               `json:"ownerId"`
+	TargetID             string               `json:"targetId"`
+	Timeout              Duration             `json:"timeout"`
+	Control              ControllerListener   `json:"control"`
+	Reader               jobOwnerListener     `json:"reader"`
+	ActiveRunPeers       []string             `json:"activeRunPeers,omitempty"`
+	Webhook              *jobAdmissionProfile `json:"webhook,omitempty"`
+	Controller           effectController     `json:"controller"`
+	Slot                 jobOwnerSlot         `json:"slot"`
+	Kubernetes           jobOwnerKubernetes   `json:"kubernetes"`
+	Authority            jobAuthorityProfile  `json:"authority"`
+	PlanAuthority        *ReadOwner           `json:"planAuthority,omitempty"`
+	Proofs               AssignmentProof      `json:"proofs"`
+	Signer               effectSigner         `json:"signer"`
+	TransitionSigner     *effectSigner        `json:"transitionSigner,omitempty"`
+	TransitionProofs     *AssignmentProof     `json:"transitionProofs,omitempty"`
+	TrustedImageRegistry *RegistryConfig      `json:"trustedImageRegistry,omitempty"`
+	Database             Database             `json:"database"`
+	WAL                  WALConfig            `json:"wal"`
 }
 
 type jobAdmissionProfile struct {
@@ -135,6 +137,9 @@ func (cfg jobEffectConfiguration) validate() ([]string, error) {
 	if cfg.PlanAuthority != nil && !cfg.Authority.ProtectedLaunch {
 		return nil, errors.New("separate Job plan authority requires protected launch")
 	}
+	if cfg.TrustedImageRegistry != nil && (cfg.PlanAuthority == nil || cfg.TransitionProofs == nil) {
+		return nil, errors.New("trusted Job launch requires a protected plan authority and transition proof pins")
+	}
 	if cfg.Webhook != nil && ((cfg.PlanAuthority != nil && len(cfg.Webhook.PlanAuthorities) == 0) ||
 		(len(cfg.Webhook.PlanAuthorities) > 0 && !cfg.Authority.ProtectedLaunch)) {
 		return nil, errors.New("protected namespace admission with split authority requires explicit Job plan routes")
@@ -170,6 +175,10 @@ func (cfg jobEffectConfiguration) install(ctx context.Context, control, reader, 
 	if err != nil {
 		return nil, err
 	}
+	transitionVerifier, err := cfg.loadTransitionVerifier()
+	if err != nil {
+		return nil, err
+	}
 	backend, jobReader, err := cfg.nativeClients()
 	if err != nil {
 		return nil, err
@@ -180,6 +189,7 @@ func (cfg jobEffectConfiguration) install(ctx context.Context, control, reader, 
 		return nil, err
 	}
 	var releaseRoutes func()
+	var releaseTrustedImages func()
 	var journal *jobledger.Postgres
 	cleanup := func() {
 		if journal != nil {
@@ -192,6 +202,9 @@ func (cfg jobEffectConfiguration) install(ctx context.Context, control, reader, 
 		if releaseRoutes != nil {
 			releaseRoutes()
 		}
+		if releaseTrustedImages != nil {
+			releaseTrustedImages()
+		}
 		_ = targets.Close()
 	}
 	defer func() {
@@ -199,6 +212,32 @@ func (cfg jobEffectConfiguration) install(ctx context.Context, control, reader, 
 			cleanup()
 		}
 	}()
+	var trustedImages controllertarget.JobTrustedImageChecker
+	if cfg.TrustedImageRegistry != nil {
+		reserved := slices.Clone(peers)
+		for _, listener := range []*http.Server{control, reader, webhook} {
+			if listener == nil {
+				continue
+			}
+			leaf := listener.TLSConfig.Certificates[0].Leaf
+			if leaf == nil || len(leaf.URIs) != 1 {
+				return nil, errors.New("trusted Job launch requires exact listener identities")
+			}
+			reserved = append(reserved, leaf.URIs[0].String())
+		}
+		clients := []MTLS{cfg.Controller.Connection.TLS, cfg.Authority.TLS, cfg.WAL.Owner.TLS, cfg.PlanAuthority.TLS}
+		if cfg.Webhook != nil {
+			for _, route := range cfg.Webhook.PlanAuthorities {
+				reserved = append(reserved, route.Connection.PeerURI)
+				clients = append(clients, route.Connection.TLS)
+			}
+		}
+		trustedImages, releaseTrustedImages, err = loadJobTrustedImages(cfg.TrustedImageRegistry, cfg.InstallationID, scope.Address,
+			min(budget, 3*time.Second), reserved, clients...)
+		if err != nil {
+			return nil, err
+		}
+	}
 	db, err := cfg.Database.Load()
 	if err != nil {
 		return nil, err
@@ -217,7 +256,8 @@ func (cfg jobEffectConfiguration) install(ctx context.Context, control, reader, 
 	}
 	authority, err := controllertarget.NewJobAuthority(controllertarget.JobAuthorityConfig{Scope: scope,
 		ControllerID: cfg.Controller.ID, ClusterID: slot.ClusterID, NamespaceUID: slot.NamespaceUID,
-		Targets: targets, Barrier: verifier, ClosedFences: journal, Plans: plans})
+		Targets: targets, Barrier: verifier, TransitionBarrier: transitionVerifier, TrustedImages: trustedImages,
+		ClosedFences: journal, Plans: plans})
 	if err != nil {
 		return nil, err
 	}

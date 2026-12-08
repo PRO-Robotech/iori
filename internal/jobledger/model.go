@@ -63,11 +63,11 @@ func (f ClosedFence) Covers(gate Gate, observedAt time.Time) bool {
 }
 
 // OpeningPermit binds the opening transition to complete barrier evidence and
-// base policy admission. Its deadline governs the transition into an open epoch.
+// its active policy epoch. Its deadline governs the transition into an open epoch.
 type OpeningPermit struct {
 	ExpiresAt     time.Time
 	BarrierDigest string
-	Admission     BaseAdmission
+	Admission     PolicyAdmission
 }
 
 func (p OpeningPermit) valid() bool {
@@ -94,15 +94,49 @@ type Ticket struct {
 	RunMarker, FenceMarker                                    string
 }
 
-// BaseAdmission records the policy generation observed in an explicit base
-// target state for the exact installed gate. Generation zero is valid.
-type BaseAdmission struct {
-	Gate             Gate
-	PolicyGeneration int64
+// PolicyAdmission binds the authoritative policy epoch to the exact gate.
+// Trusted dispatches also bind the native manifest and registry proof expiry.
+type PolicyAdmission struct {
+	Gate                                   Gate
+	PolicyGeneration                       int64
+	PolicyID, PolicyRevision, PolicyDigest string
+	ManifestDigest                         string
+	UsableUntil                            time.Time
 }
 
-func (a BaseAdmission) matches(gate Gate) bool {
-	return a.Gate == gate && gate.valid() && a.PolicyGeneration >= 0
+func (a PolicyAdmission) matches(gate Gate) bool {
+	if a.Gate != gate || !a.epoch().validEpoch() {
+		return false
+	}
+	if !a.Trusted() || !gate.Open {
+		return a.ManifestDigest == "" && a.UsableUntil.IsZero()
+	}
+	return digestPattern.MatchString(a.ManifestDigest) && a.UsableUntil.Unix() > 0 && a.UsableUntil.Nanosecond()%1000 == 0
+}
+
+// Trusted reports whether the epoch requires provenance.
+func (a PolicyAdmission) Trusted() bool { return a.PolicyID != "" }
+
+// Fresh checks the lifetime of established trusted evidence before dispatch.
+func (a PolicyAdmission) Fresh(now time.Time) bool {
+	return !a.Trusted() || now.Before(a.UsableUntil)
+}
+
+func (a PolicyAdmission) epoch() PolicyAdmission {
+	a.ManifestDigest = ""
+	a.UsableUntil = time.Time{}
+	return a
+}
+
+func (a PolicyAdmission) validEpoch() bool {
+	if !a.Gate.valid() || a.PolicyGeneration < 0 {
+		return false
+	}
+	if !a.Trusted() {
+		return a.PolicyRevision == "" && a.PolicyDigest == ""
+	}
+	return a.PolicyGeneration > 0 && policyPattern.MatchString(a.PolicyID) && policyPattern.MatchString(a.PolicyRevision) &&
+		digestPattern.MatchString(a.PolicyDigest)
 }
 
 const (
@@ -127,14 +161,21 @@ const (
 
 type Entry struct {
 	Ticket       Ticket
-	Admission    BaseAdmission
+	Admission    PolicyAdmission
 	State        State
 	Object       Physical
 	FenceClaimed bool
 }
 
 // HasBaseAdmission reports the policy admission written with this reservation.
-func (e Entry) HasBaseAdmission() bool { return e.Admission.matches(e.Ticket.openGate()) }
+func (e Entry) HasBaseAdmission() bool {
+	return !e.Admission.Trusted() && e.Admission.matches(e.Ticket.openGate())
+}
+
+// HasTrustedAdmission reports the exact protected admission recorded for this reservation.
+func (e Entry) HasTrustedAdmission() bool {
+	return e.Admission.Trusted() && e.Admission.matches(e.Ticket.openGate())
+}
 
 // Journal grants each physical call only on the originating durable write.
 // All reads, including absence, are confirmed by the installed WAL authority.
@@ -142,7 +183,7 @@ type Journal interface {
 	Read(context.Context, Key) (*Entry, error)
 	ReadGate(context.Context, Scope) (*Gate, error)
 	ReadClosedFence(context.Context, Gate) (ClosedFence, error)
-	Reserve(context.Context, Ticket, BaseAdmission) (Entry, bool, error)
+	Reserve(context.Context, Ticket, PolicyAdmission) (Entry, bool, error)
 	Resolve(context.Context, Ticket, Physical) (Entry, error)
 	Close(context.Context, Gate) (Gate, error)
 	Open(context.Context, Gate, OpeningPermit) (Gate, error)
@@ -188,12 +229,13 @@ type Authority interface {
 	ReadFenceTransition(context.Context, Gate) (*fenceproof.TransitionIntent, error)
 	AuthorizeOpen(context.Context, Gate, BarrierSubmission) (OpeningPermit, error)
 	AuthorizeRun(context.Context, Gate, Key, string) error
-	Plan(context.Context, Gate, Key, string) (Plan, BaseAdmission, error)
-	AuthorizeDispatch(context.Context, BaseAdmission, Key, string) error
+	Plan(context.Context, Gate, Key, string) (Plan, PolicyAdmission, error)
+	AuthorizeDispatch(context.Context, PolicyAdmission, Key, string) error
 }
 
 var (
 	referencePattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
+	policyPattern      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 	namePattern        = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 	digestPattern      = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 	runMarkerPattern   = regexp.MustCompile(`^run-[0-9a-f]{64}$`)

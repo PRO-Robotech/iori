@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"slices"
 	"strconv"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gowebpki/jcs"
@@ -163,6 +164,20 @@ type templateInput struct {
 	TemplateDigest string     `json:"templateDigest"`
 }
 
+type trustedTemplateInput struct {
+	Template templateInput     `json:"template"`
+	Policy   trustedPolicyWire `json:"policy"`
+}
+
+type trustedPolicyWire struct {
+	Generation     int64  `json:"generation,string"`
+	ID             string `json:"id"`
+	Revision       string `json:"revision"`
+	Digest         string `json:"digest"`
+	ManifestDigest string `json:"manifestDigest"`
+	UsableUntil    string `json:"usableUntil"`
+}
+
 type templateShape struct {
 	Metadata struct {
 		Labels map[string]string `json:"labels"`
@@ -197,6 +212,22 @@ func (s templateShape) matchesRun(appID, imageDigest, imageRef string) bool {
 // PodTemplate. The authority computes the expected PodTemplate after installed
 // defaults and approved mutations, including labels generated for this UID.
 func (c *Client) VerifyRunTemplate(ctx context.Context, ticket jobledger.Ticket, raw json.RawMessage) error {
+	return c.verifyRunTemplate(ctx, ticket, raw, nil)
+}
+
+// VerifyTrustedRunTemplate requires current policy and provenance for the exact
+// approved template. It uses a dedicated operation on the protected plan owner.
+func (c *Client) VerifyTrustedRunTemplate(ctx context.Context, entry jobledger.Entry, raw json.RawMessage) error {
+	a := entry.Admission
+	if c == nil || !c.protectedLaunch || !entry.HasTrustedAdmission() || !a.Fresh(time.Now()) {
+		return jobledger.ErrDenied
+	}
+	policy := trustedPolicyWire{Generation: a.PolicyGeneration, ID: a.PolicyID, Revision: a.PolicyRevision,
+		Digest: a.PolicyDigest, ManifestDigest: a.ManifestDigest, UsableUntil: a.UsableUntil.UTC().Format(time.RFC3339Nano)}
+	return c.verifyRunTemplate(ctx, entry.Ticket, raw, &policy)
+}
+
+func (c *Client) verifyRunTemplate(ctx context.Context, ticket jobledger.Ticket, raw json.RawMessage, policy *trustedPolicyWire) error {
 	if !validTicket(ticket) {
 		return jobledger.ErrDenied
 	}
@@ -217,7 +248,7 @@ func (c *Client) VerifyRunTemplate(ctx context.Context, ticket jobledger.Ticket,
 	}
 	input := templateInput{Ticket: wireTicket(ticket), JobUID: uid, TemplateDigest: digest}
 	if c != nil && c.protectedLaunch {
-		return c.verifyProtectedTemplate(ctx, ticket, raw, input)
+		return c.verifyProtectedTemplate(ctx, ticket, raw, input, policy)
 	}
 	if !shape.matchesRun(ticket.Key.Address.ApplicationID, ticket.ImageDigest, "") {
 		return jobledger.ErrDenied
@@ -226,12 +257,21 @@ func (c *Client) VerifyRunTemplate(ctx context.Context, ticket jobledger.Ticket,
 	return err
 }
 
-func (c *Client) verifyProtectedTemplate(ctx context.Context, ticket jobledger.Ticket, raw json.RawMessage, input templateInput) error {
+func (c *Client) verifyProtectedTemplate(ctx context.Context, ticket jobledger.Ticket, raw json.RawMessage,
+	input templateInput, policy *trustedPolicyWire) error {
 	actual, ok := jobadmission.ReadProtectedTemplate(raw, ticket.Key.Address.ApplicationID)
 	if !ok || !protectedPair(actual, ticket.Pair) {
 		return jobledger.ErrDenied
 	}
-	reply, err := c.read(ctx, verifyProtected, input, true)
+	operation := verifyProtected
+	var payload any = input
+	if policy != nil {
+		if policy.ManifestDigest != actual.Image.Digest {
+			return jobledger.ErrDenied
+		}
+		operation, payload = verifyTrusted, trustedTemplateInput{Template: input, Policy: *policy}
+	}
+	reply, err := c.read(ctx, operation, payload, true)
 	if err != nil {
 		return err
 	}

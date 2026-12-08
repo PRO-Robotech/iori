@@ -10,6 +10,8 @@ import (
 	"maps"
 	"regexp"
 	"slices"
+	"strconv"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
@@ -70,7 +72,29 @@ func (h *handler) validateCreate(ctx context.Context, job object) *status {
 		}
 		return nil
 	}
-	if !entry.HasBaseAdmission() || command != entry.Ticket.RunMarker || !h.matchesRunTemplate(template, entry.Ticket) {
+	if command != entry.Ticket.RunMarker {
+		return forbidden("the Job run requires its exact permit and application identity")
+	}
+	if entry.Admission.Trusted() {
+		verifier, ok := h.cfg.RunTemplates.(TrustedRunTemplateVerifier)
+		if !h.cfg.ProtectedLaunch || !ok || !entry.HasTrustedAdmission() || !entry.Admission.Fresh(time.Now()) {
+			return forbidden("the Job run requires its current trusted image approval")
+		}
+		launch, ok := ReadProtectedTemplate(template, entry.Ticket.Key.Address.ApplicationID)
+		if !ok || launch.Image.Digest != entry.Admission.ManifestDigest ||
+			launch.Generation != strconv.FormatInt(entry.Ticket.Pair.Generation, 10) ||
+			launch.Revision != strconv.FormatInt(entry.Ticket.Pair.Revision, 10) {
+			return forbidden("the Job run requires its current trusted image approval")
+		}
+		if err := verifier.VerifyTrustedRunTemplate(ctx, *entry, template); err != nil {
+			return checkEvidence(err, "the current trusted image and approved run template")
+		}
+		if !entry.Admission.Fresh(time.Now()) {
+			return forbidden("the Job run's trusted image approval expired")
+		}
+		return nil
+	}
+	if !entry.HasBaseAdmission() || !h.matchesRunTemplate(template, entry.Ticket) {
 		return forbidden("the Job run requires its exact permit and application identity")
 	}
 	if err := h.cfg.RunTemplates.VerifyRunTemplate(ctx, entry.Ticket, template); err != nil {

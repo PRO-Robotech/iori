@@ -43,6 +43,16 @@ func (routes jobAdmissionPlanRoutes) VerifyRunTemplate(ctx context.Context, tick
 	return verifier.VerifyRunTemplate(ctx, ticket, raw)
 }
 
+func (routes jobAdmissionPlanRoutes) VerifyTrustedRunTemplate(ctx context.Context, entry jobledger.Entry, raw json.RawMessage) error {
+	ticket := entry.Ticket
+	key := jobAdmissionPlanKey{ticket.Scope, ticket.ControllerID, ticket.Key.ComponentID}
+	verifier, ok := routes[key].(jobadmission.TrustedRunTemplateVerifier)
+	if !ok {
+		return jobledger.ErrDenied
+	}
+	return verifier.VerifyTrustedRunTemplate(ctx, entry, raw)
+}
+
 func (cfg jobEffectConfiguration) loadAdmissionPlanRoutes(budget time.Duration, peers []string) (_ jobAdmissionPlanRoutes, _ func(), err error) {
 	routes := make(jobAdmissionPlanRoutes, len(cfg.Webhook.PlanAuthorities))
 	var closeSteps []func()

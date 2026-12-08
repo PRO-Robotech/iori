@@ -19,8 +19,10 @@ import (
 	"github.com/PRO-Robotech/iori/internal/controllertarget"
 	"github.com/PRO-Robotech/iori/internal/deploymentrender"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/jobadmission"
 	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/workloadplans"
@@ -40,6 +42,10 @@ type JobDefinitionReader interface {
 	ReadCurrentJobDefinition(context.Context, string) (controllertarget.JobPlanQuery, error)
 }
 
+type TrustedJobAdmissionVerifier interface {
+	VerifyTrustedJobAdmission(context.Context, jobledger.PolicyAdmission, jobledger.Key, string, spec.Image) error
+}
+
 type ProtectedJobPlanStore interface {
 	PutApprovedJobPlan(context.Context, workloadplans.ApprovedJobPlan) (workloadplans.ApprovedJobPlan, error)
 	FindApprovedJobPlan(context.Context, workloadplans.JobPlanSelection) (*workloadplans.ApprovedJobPlan, error)
@@ -53,6 +59,7 @@ type ProtectedPlanOwnerConfig struct {
 	KubernetesVersion         string
 	Timeout                   time.Duration
 	Definitions               JobDefinitionReader
+	TrustedAdmission          TrustedJobAdmissionVerifier
 	Material                  effectreadback.WorkloadProfileVerifier
 	Renderer                  *deploymentrender.JobRenderer
 	Plans                     ProtectedJobPlanStore
@@ -92,7 +99,7 @@ func NewProtectedPlanOwner(cfg ProtectedPlanOwnerConfig) (reader, publisher http
 	}
 	o := &protectedPlanOwner{config: cfg}
 	reader = o.handler(ProtectedPlanPath, []string{cfg.ReaderURI}, maxProtectedPlanRequest, map[string]planOperation{
-		readProtectedPlan: o.read, verifyProtected: o.verify,
+		readProtectedPlan: o.read, verifyProtected: o.verify, verifyTrusted: o.verifyTrusted,
 	})
 	publisher = o.handler(ProtectedPlanPublishPath, []string{cfg.PublisherURI}, maxProtectedPlanRequest,
 		map[string]planOperation{publishProtectedPlan: o.publish})
@@ -268,7 +275,31 @@ func (o *protectedPlanOwner) publish(ctx context.Context, raw json.RawMessage) (
 
 func (o *protectedPlanOwner) verify(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
 	var input templateInput
-	if !decodeExactPlanInput(raw, &input) || !sha256Pattern.MatchString(input.TemplateDigest) {
+	if !decodeExactPlanInput(raw, &input) {
+		return nil, jobledger.ErrInvalid
+	}
+	return o.verifyTemplate(ctx, input, nil)
+}
+
+func (o *protectedPlanOwner) verifyTrusted(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
+	if o.config.TrustedAdmission == nil {
+		return nil, jobledger.ErrUnavailable
+	}
+	var request struct {
+		Template json.RawMessage `json:"template"`
+		Policy   json.RawMessage `json:"policy"`
+	}
+	var input templateInput
+	var policy trustedPolicyWire
+	if !decodeObject(raw, &request, "template", "policy") || !decodeExactPlanInput(request.Template, &input) ||
+		!decodeObject(request.Policy, &policy, "generation", "id", "revision", "digest", "manifestDigest", "usableUntil") {
+		return nil, jobledger.ErrInvalid
+	}
+	return o.verifyTemplate(ctx, input, &policy)
+}
+
+func (o *protectedPlanOwner) verifyTemplate(ctx context.Context, input templateInput, policy *trustedPolicyWire) (json.RawMessage, error) {
+	if !sha256Pattern.MatchString(input.TemplateDigest) {
 		return nil, jobledger.ErrInvalid
 	}
 	ticket := jobledger.Ticket{
@@ -305,6 +336,23 @@ func (o *protectedPlanOwner) verify(ctx context.Context, raw json.RawMessage) (j
 	}
 	if _, _, err := o.readCurrent(ctx, current); err != nil {
 		return nil, err
+	}
+	if policy != nil {
+		usableUntil, err := time.Parse(time.RFC3339Nano, policy.UsableUntil)
+		if err != nil || usableUntil.UTC().Format(time.RFC3339Nano) != policy.UsableUntil {
+			return nil, jobledger.ErrInvalid
+		}
+		admission := jobledger.PolicyAdmission{Gate: gate, PolicyGeneration: policy.Generation, PolicyID: policy.ID,
+			PolicyRevision: policy.Revision, PolicyDigest: policy.Digest, ManifestDigest: policy.ManifestDigest, UsableUntil: usableUntil}
+		sealed := jobledger.Entry{Ticket: ticket, Admission: admission}
+		launch, ok := jobadmission.ReadProtectedTemplate(record.Plan.PodTemplate, ticket.Key.Address.ApplicationID)
+		if !ok || !protectedPair(launch, gate.Pair) || !sealed.HasTrustedAdmission() || !admission.Fresh(time.Now()) ||
+			launch.Image.Digest != admission.ManifestDigest || record.ManifestDigest != admission.ManifestDigest {
+			return nil, jobledger.ErrDenied
+		}
+		if err := o.config.TrustedAdmission.VerifyTrustedJobAdmission(ctx, admission, ticket.Key, ticket.DefinitionDigest, launch.Image); err != nil {
+			return nil, err
+		}
 	}
 	return json.Marshal(struct {
 		PodTemplate json.RawMessage `json:"podTemplate"`

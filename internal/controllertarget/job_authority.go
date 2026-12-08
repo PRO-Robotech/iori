@@ -7,12 +7,15 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/jobadmission"
 	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -46,14 +49,16 @@ type ApprovedJobPlan struct {
 }
 
 type JobAuthorityConfig struct {
-	Scope        jobledger.Scope
-	ControllerID string
-	ClusterID    string
-	NamespaceUID string
-	Targets      TargetReader         // Bound to the controller's mTLS and Kaname credentials.
-	Barrier      *fenceproof.Verifier // Required for opening the gate.
-	ClosedFences JobFenceReader       // The installed Job journal for this target.
-	Plans        JobPlanReader        // Required for rendering a Job.
+	Scope             jobledger.Scope
+	ControllerID      string
+	ClusterID         string
+	NamespaceUID      string
+	Targets           TargetReader         // Bound to the controller's mTLS and Kaname credentials.
+	Barrier           *fenceproof.Verifier // Required for opening the gate.
+	TransitionBarrier *fenceproof.TransitionVerifier
+	TrustedImages     JobTrustedImageChecker
+	ClosedFences      JobFenceReader // The installed Job journal for this target.
+	Plans             JobPlanReader  // Required for rendering a Job.
 }
 
 // JobAuthority binds Job effect authorization to one installed owner scope,
@@ -110,12 +115,18 @@ func (a *JobAuthority) AuthorizeRun(ctx context.Context, gate jobledger.Gate, ke
 	return err
 }
 
-func (a *JobAuthority) AuthorizeDispatch(ctx context.Context, admission jobledger.BaseAdmission, key jobledger.Key, definition string) error {
+func (a *JobAuthority) AuthorizeDispatch(ctx context.Context, admission jobledger.PolicyAdmission, key jobledger.Key, definition string) error {
 	_, _, policy, err := a.jobDefinition(ctx, admission.Gate, key, definition)
 	if err != nil {
 		return err
 	}
-	return confirmJobBaseAdmission(admission, policy)
+	if !admission.Fresh(time.Now()) {
+		return jobledger.ErrStale
+	}
+	if policy.GetTransition() != nil && a.cfg.TransitionBarrier == nil {
+		return jobledger.ErrDenied
+	}
+	return a.confirmJobPolicyAdmission(admission, policy)
 }
 
 // ReadJobDefinition resolves the current declaration for an independent plan
@@ -152,43 +163,64 @@ func (a *JobAuthority) ReadCurrentJobDefinition(ctx context.Context, component s
 	return query, err
 }
 
-func (a *JobAuthority) Plan(ctx context.Context, gate jobledger.Gate, key jobledger.Key, definition string) (jobledger.Plan, jobledger.BaseAdmission, error) {
+func (a *JobAuthority) Plan(ctx context.Context, gate jobledger.Gate, key jobledger.Key, definition string) (jobledger.Plan, jobledger.PolicyAdmission, error) {
 	query, imageDigest, policy, err := a.jobDefinition(ctx, gate, key, definition)
 	if err != nil {
-		return jobledger.Plan{}, jobledger.BaseAdmission{}, err
+		return jobledger.Plan{}, jobledger.PolicyAdmission{}, err
 	}
-	admission, err := jobBaseAdmission(gate, policy)
+	if policy.GetTransition() != nil && a.cfg.TransitionBarrier == nil {
+		return jobledger.Plan{}, jobledger.PolicyAdmission{}, jobledger.ErrDenied
+	}
+	admission, err := a.jobPolicyAdmission(gate, policy)
 	if err != nil {
-		return jobledger.Plan{}, jobledger.BaseAdmission{}, err
+		return jobledger.Plan{}, jobledger.PolicyAdmission{}, err
 	}
 	if a.cfg.Plans == nil {
-		return jobledger.Plan{}, jobledger.BaseAdmission{}, jobledger.ErrUnavailable
+		return jobledger.Plan{}, jobledger.PolicyAdmission{}, jobledger.ErrUnavailable
 	}
 	current := query.Current
 	query.Current = proto.CloneOf(current)
 	approved, err := a.cfg.Plans.ReadJobPlan(ctx, query)
 	if errors.Is(err, jobledger.ErrDenied) && ctx.Err() == nil {
-		return jobledger.Plan{}, jobledger.BaseAdmission{}, jobledger.ErrDenied
+		return jobledger.Plan{}, jobledger.PolicyAdmission{}, jobledger.ErrDenied
 	}
 	if err != nil || ctx.Err() != nil || approved == nil ||
 		approved.Gate != gate || approved.Key != key || approved.DefinitionDigest != definition {
-		return jobledger.Plan{}, jobledger.BaseAdmission{}, jobledger.ErrUnavailable
+		return jobledger.Plan{}, jobledger.PolicyAdmission{}, jobledger.ErrUnavailable
 	}
 	plan := approved.Plan
 	if plan.Slot.ClusterID != a.cfg.ClusterID || plan.Slot.Namespace != a.cfg.Scope.Address.AccountID ||
 		plan.Slot.NamespaceUID != a.cfg.NamespaceUID || (plan.Slot.Name != "" && plan.Slot.Name != jobledger.JobName(key)) ||
 		plan.ImageDigest != imageDigest || len(plan.PodTemplate) == 0 {
-		return jobledger.Plan{}, jobledger.BaseAdmission{}, jobledger.ErrUnavailable
+		return jobledger.Plan{}, jobledger.PolicyAdmission{}, jobledger.ErrUnavailable
+	}
+	if admission.Trusted() {
+		launch, ok := jobadmission.ReadProtectedTemplate(plan.PodTemplate, gate.Scope.Address.ApplicationID)
+		if !ok || launch.Generation != strconv.FormatInt(gate.Pair.Generation, 10) || launch.Revision != strconv.FormatInt(gate.Pair.Revision, 10) {
+			return jobledger.Plan{}, jobledger.PolicyAdmission{}, jobledger.ErrDenied
+		}
+		policy = proto.CloneOf(policy)
+		until, err := a.checkTrustedJobImage(ctx, key, current, policy, launch.Image)
+		if err != nil {
+			return jobledger.Plan{}, jobledger.PolicyAdmission{}, err
+		}
+		admission.ManifestDigest, admission.UsableUntil = launch.Image.Digest, until
 	}
 	readback, err := a.freshJobTarget(ctx, gate, false)
 	if err != nil {
-		return jobledger.Plan{}, jobledger.BaseAdmission{}, err
+		return jobledger.Plan{}, jobledger.PolicyAdmission{}, err
 	}
-	if err := confirmJobBaseAdmission(admission, readback.GetTrustedBuildState()); err != nil {
-		return jobledger.Plan{}, jobledger.BaseAdmission{}, err
+	if err := a.confirmJobPolicyAdmission(admission, readback.GetTrustedBuildState()); err != nil {
+		return jobledger.Plan{}, jobledger.PolicyAdmission{}, err
+	}
+	if err := a.checkJobPublishedTransition(gate, readback); err != nil {
+		return jobledger.Plan{}, jobledger.PolicyAdmission{}, err
+	}
+	if admission.Trusted() && (!proto.Equal(policy, readback.GetTrustedBuildState()) || !admission.Fresh(time.Now())) {
+		return jobledger.Plan{}, jobledger.PolicyAdmission{}, jobledger.ErrStale
 	}
 	if !proto.Equal(readback.current, current) {
-		return jobledger.Plan{}, jobledger.BaseAdmission{}, jobledger.ErrUnavailable
+		return jobledger.Plan{}, jobledger.PolicyAdmission{}, jobledger.ErrUnavailable
 	}
 	plan.PodTemplate = slices.Clone(plan.PodTemplate)
 	return plan, admission, nil
@@ -257,33 +289,46 @@ type verifiedJobTarget struct {
 	inventory []store.FenceTarget
 }
 
-func confirmJobBaseAdmission(previous jobledger.BaseAdmission, policy *ioriv1.TrustedBuildState) error {
-	fresh, err := jobBaseAdmission(previous.Gate, policy)
+func (a *JobAuthority) confirmJobPolicyAdmission(previous jobledger.PolicyAdmission, policy *ioriv1.TrustedBuildState) error {
+	fresh, err := a.jobPolicyAdmission(previous.Gate, policy)
 	if err != nil {
 		return err
 	}
-	if fresh != previous {
+	if fresh.PolicyGeneration != previous.PolicyGeneration || fresh.PolicyID != previous.PolicyID ||
+		fresh.PolicyRevision != previous.PolicyRevision || fresh.PolicyDigest != previous.PolicyDigest {
 		return jobledger.ErrStale
 	}
 	return nil
 }
 
-func jobBaseAdmission(gate jobledger.Gate, state *ioriv1.TrustedBuildState) (jobledger.BaseAdmission, error) {
-	if state.GetTransition() != nil || state.GetTransitionOpen() {
-		return jobledger.BaseAdmission{}, jobledger.ErrDenied
+func (a *JobAuthority) jobPolicyAdmission(gate jobledger.Gate, state *ioriv1.TrustedBuildState) (jobledger.PolicyAdmission, error) {
+	if state.GetMode() == "closed" || state.GetTransitionOpen() {
+		return jobledger.PolicyAdmission{}, jobledger.ErrDenied
 	}
+	if state == nil || state.GetAssignmentGeneration() != gate.Pair.Generation || state.GetGeneration() < 0 ||
+		len(state.ProtoReflect().GetUnknown()) != 0 {
+		return jobledger.PolicyAdmission{}, jobledger.ErrUnavailable
+	}
+	admission := jobledger.PolicyAdmission{Gate: gate, PolicyGeneration: state.GetGeneration()}
 	switch state.GetMode() {
-	case "closed", "trusted":
-		return jobledger.BaseAdmission{}, jobledger.ErrDenied
-	case "base":
-		if state.GetAssignmentGeneration() != gate.Pair.Generation || state.GetGeneration() < 0 ||
-			state.GetPolicyId() != "" || state.GetPolicyRevision() != "" || state.GetPolicyDigest() != "" {
-			return jobledger.BaseAdmission{}, jobledger.ErrUnavailable
+	case "trusted":
+		if a.cfg.TrustedImages == nil {
+			return jobledger.PolicyAdmission{}, jobledger.ErrDenied
 		}
-		return jobledger.BaseAdmission{Gate: gate, PolicyGeneration: state.GetGeneration()}, nil
+		if state.TransitionOpen == nil || state.GetGeneration() == 0 || !jobPolicyPattern.MatchString(state.GetPolicyId()) ||
+			!jobPolicyPattern.MatchString(state.GetPolicyRevision()) || !digestPattern.MatchString(state.GetPolicyDigest()) ||
+			len(state.GetRequiredPlatforms()) == 0 {
+			return jobledger.PolicyAdmission{}, jobledger.ErrUnavailable
+		}
+		admission.PolicyID, admission.PolicyRevision, admission.PolicyDigest = state.GetPolicyId(), state.GetPolicyRevision(), state.GetPolicyDigest()
+	case "base":
+		if state.GetPolicyId() != "" || state.GetPolicyRevision() != "" || state.GetPolicyDigest() != "" {
+			return jobledger.PolicyAdmission{}, jobledger.ErrUnavailable
+		}
 	default:
-		return jobledger.BaseAdmission{}, jobledger.ErrUnavailable
+		return jobledger.PolicyAdmission{}, jobledger.ErrUnavailable
 	}
+	return admission, nil
 }
 
 func (a *JobAuthority) freshJobTarget(ctx context.Context, gate jobledger.Gate, preparing bool) (verifiedJobTarget, error) {

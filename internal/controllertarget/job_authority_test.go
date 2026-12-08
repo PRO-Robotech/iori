@@ -17,11 +17,13 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/trustedimage"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -242,7 +244,7 @@ func TestJobAuthorityPlanChecksExactApprovedRender(t *testing.T) {
 	})
 	authority := installedJobAuthority(t, cfg)
 	got, admission, err := authority.Plan(t.Context(), gate, key, definition)
-	if err != nil || admission != (jobledger.BaseAdmission{Gate: gate}) || got.Slot != expected.Slot || got.ImageDigest != expected.ImageDigest || !slices.Equal(got.PodTemplate, expected.PodTemplate) {
+	if err != nil || admission != (jobledger.PolicyAdmission{Gate: gate}) || got.Slot != expected.Slot || got.ImageDigest != expected.ImageDigest || !slices.Equal(got.PodTemplate, expected.PodTemplate) {
 		t.Fatalf("approved plan = %+v, %v", got, err)
 	}
 	for name, alter := range map[string]func(*ApprovedJobPlan){
@@ -335,7 +337,7 @@ func TestJobAuthorityRequiresExplicitBaseForOpeningAndNewDispatch(t *testing.T) 
 			if _, _, err := authority.Plan(t.Context(), open, key, definition); !errors.Is(err, tc.want) {
 				t.Fatalf("plan = %v, want %v", err, tc.want)
 			}
-			if err := authority.AuthorizeDispatch(t.Context(), jobledger.BaseAdmission{Gate: open}, key, definition); !errors.Is(err, tc.want) {
+			if err := authority.AuthorizeDispatch(t.Context(), jobledger.PolicyAdmission{Gate: open}, key, definition); !errors.Is(err, tc.want) {
 				t.Fatalf("dispatch = %v, want %v", err, tc.want)
 			}
 			if checkpointCalls != 0 || planCalls != 0 {
@@ -354,12 +356,139 @@ func TestJobAuthorityRequiresExplicitBaseForOpeningAndNewDispatch(t *testing.T) 
 	target.TrustedBuildState = original
 	original.Generation = 2
 	permit, err := authority.AuthorizeOpen(t.Context(), closed, barrier)
-	if err != nil || permit.Admission != (jobledger.BaseAdmission{Gate: closed, PolicyGeneration: 2}) {
+	if err != nil || permit.Admission != (jobledger.PolicyAdmission{Gate: closed, PolicyGeneration: 2}) {
 		t.Fatalf("explicit base after policy transition: %+v, %v", permit, err)
 	}
-	if err := authority.AuthorizeDispatch(t.Context(), jobledger.BaseAdmission{Gate: open}, key, definition); !errors.Is(err, jobledger.ErrStale) {
+	if err := authority.AuthorizeDispatch(t.Context(), jobledger.PolicyAdmission{Gate: open}, key, definition); !errors.Is(err, jobledger.ErrStale) {
 		t.Fatalf("old base admission reached dispatch: %v", err)
 	}
+}
+
+func TestJobAuthorityVerifiesTrustedNativeManifestAndRechecksEpoch(t *testing.T) {
+	cfg, target, gate, key, definition := jobAuthorityFixture(t)
+	gate.Open = true
+	state := target.TrustedBuildState
+	state.Mode, state.PolicyId, state.PolicyRevision, state.PolicyDigest = "trusted", "builder", "p2", jobAuthorityDigest
+	state.Generation, state.TransitionOpen, state.RequiredPlatforms = 3, proto.Bool(false), []string{"linux/amd64"}
+	manifest := "sha256:" + strings.Repeat("b", 64)
+	actual, err := spec.ParseImage("registry.example/team/task@" + manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admission := jobledger.PolicyAdmission{Gate: gate, PolicyGeneration: 3, PolicyID: "builder", PolicyRevision: "p2",
+		PolicyDigest: jobAuthorityDigest, ManifestDigest: manifest, UsableUntil: time.Now().Add(time.Minute).UTC().Truncate(time.Microsecond)}
+	var calls int
+	var duringCheck func()
+	var proofErr error
+	cfg.TrustedImages = jobTrustedCheckFunc(func(_ context.Context, address store.Address, policy *ioriv1.TrustedBuildState,
+		declared *ioriv1.ComponentSpec, native spec.Image) (time.Time, error) {
+		calls++
+		if address != key.Address || policy.GetGeneration() != admission.PolicyGeneration || policy.GetPolicyDigest() != admission.PolicyDigest ||
+			declared.GetComponentId() != key.ComponentID || declared.GetImage() != "registry.example/team/task@"+jobAuthorityDigest || native != actual {
+			t.Fatalf("unchecked OCI decision request for %v, %v, %v, %v", address, policy, declared, native)
+		}
+		if duringCheck != nil {
+			duringCheck()
+		}
+		return time.Now().Add(time.Minute), proofErr
+	})
+	authority := installedJobAuthority(t, cfg)
+	verify := func(reservation jobledger.PolicyAdmission, image spec.Image) error {
+		return authority.VerifyTrustedJobAdmission(t.Context(), reservation, key, definition, image)
+	}
+	old := admission
+	old.PolicyGeneration--
+	if err := verify(old, actual); !errors.Is(err, jobledger.ErrStale) || calls != 0 {
+		t.Fatalf("old activation reached registry = %v, calls %d", err, calls)
+	}
+	foreign := actual
+	foreign.Digest = jobAuthorityDigest
+	if err := verify(admission, foreign); !errors.Is(err, jobledger.ErrDenied) || calls != 0 {
+		t.Fatalf("foreign native manifest reached registry = %v, calls %d", err, calls)
+	}
+	proofErr = trustedimage.ErrDenied
+	if err := verify(admission, actual); !errors.Is(err, jobledger.ErrDenied) {
+		t.Fatalf("denied OCI approval = %v", err)
+	}
+	proofErr = nil
+	duringCheck = func() { state.TransitionOpen = proto.Bool(true) }
+	if err := verify(admission, actual); !errors.Is(err, jobledger.ErrStale) {
+		t.Fatalf("policy staged during proof = %v", err)
+	}
+	state.TransitionOpen, duringCheck = proto.Bool(false), nil
+	if err := verify(admission, actual); err != nil || calls != 3 {
+		t.Fatalf("fresh exact native approval = %v, calls %d", err, calls)
+	}
+}
+
+func TestJobAuthorityOpensPublishedReturnToBaseWithAcceptedProofs(t *testing.T) {
+	cfg, target, gate, _, _ := jobAuthorityFixture(t)
+	journal, checkpoint, _ := jobBarrierFixture(t, &cfg, gate)
+	state := target.TrustedBuildState
+	state.Generation, state.TransitionOpen = 2, proto.Bool(false)
+	state.Transition = jobTransitionMessage(gate)
+	state.Transition.PreviousPolicy, state.Transition.NextPolicy = state.Transition.NextPolicy,
+		&ioriv1.TrustedBuildPolicyEpoch{Generation: 2}
+	intent, err := publishedTransition(target, gate.Scope.InstallationID, gate.Scope.Address, gate.ControllerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	transition := jobledger.BarrierSubmission{ObservedAt: journal.ObservedAt, Proofs: slices.Clone(journal.Proofs)}
+	var keys []fenceproof.TrustedKey
+	for i := range transition.Proofs {
+		proof := &transition.Proofs[i]
+		public, private, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scopes := []fenceproof.Scope{{Kind: proof.Target.Kind, TargetID: proof.Target.TargetID, Mechanism: proof.Mechanism}}
+		key := fenceproof.TrustedKey{Issuer: proof.Target.Kind, KeyID: "transition", PublicKey: public, Scopes: scopes}
+		keys = append(keys, key)
+		signer, err := fenceproof.NewTransitionSigner(intent.InstallationID, "job-barrier-test", key.Issuer, key.KeyID, private, scopes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proof.Attestation, err = signer.Sign(now, *intent, fenceproof.Attempt{
+			Address: intent.Address, Generation: gate.Pair.Generation, Revision: gate.Pair.Revision, TargetsDigest: gate.Pair.TargetsDigest,
+			RequestedAt: checkpoint.ReadyAt, ObservedAt: transition.ObservedAt, Kind: proof.Target.Kind, TargetID: proof.Target.TargetID,
+			Mechanism: proof.Mechanism, EvidenceRef: proof.EvidenceRef,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg.TransitionBarrier, err = fenceproof.NewTransitionVerifier(intent.InstallationID, "job-barrier-test", keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ClosedFences = jobFenceFunc(func(context.Context, jobledger.Gate) (jobledger.ClosedFence, error) { return checkpoint, nil })
+	const operation = "ior-00000000000000003"
+	bundle, err := fenceproof.ActivationBundleDigest(*intent, operation, transition.ObservedAt, transition.Proofs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target.ActiveTrustedBuildBarrier = &ioriv1.TrustedBuildBarrierActivation{OperationId: operation, BundleDigest: bundle,
+		ExpiresAt: timestamppb.New(now.Add(5 * time.Minute))}
+	authority := installedJobAuthority(t, cfg)
+	if _, err := authority.AuthorizeOpen(t.Context(), gate, journal); !errors.Is(err, jobledger.ErrDenied) {
+		t.Fatalf("ordinary proofs allowed exact return-to-base opening = %v", err)
+	}
+	permit, err := authority.AuthorizeOpen(t.Context(), gate, transition)
+	if err != nil || permit.BarrierDigest != bundle || permit.Admission != (jobledger.PolicyAdmission{Gate: gate, PolicyGeneration: 2}) {
+		t.Fatalf("accepted transition proofs did not open exact base epoch: %+v, %v", permit, err)
+	}
+	target.ActiveTrustedBuildBarrier.ExpiresAt = timestamppb.New(now.Add(4 * time.Minute))
+	if _, err := authority.AuthorizeOpen(t.Context(), gate, transition); !errors.Is(err, jobledger.ErrDenied) {
+		t.Fatalf("different accepted expiry opened the gate = %v", err)
+	}
+}
+
+type jobTrustedCheckFunc func(context.Context, store.Address, *ioriv1.TrustedBuildState, *ioriv1.ComponentSpec, spec.Image) (time.Time, error)
+
+func (f jobTrustedCheckFunc) CheckTrustedImage(ctx context.Context, address store.Address, policy *ioriv1.TrustedBuildState,
+	declared *ioriv1.ComponentSpec, actual spec.Image) (time.Time, error) {
+	return f(ctx, address, policy, declared, actual)
 }
 
 func TestJobAuthorityReadsOnlyExactPendingFenceTransition(t *testing.T) {

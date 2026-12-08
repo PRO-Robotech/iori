@@ -163,6 +163,9 @@ func (o *Owner) Start(ctx context.Context, gate Gate, key Key, definition string
 		if err := o.checkGate(ctx, gate); err != nil {
 			return Entry{}, err
 		}
+		if !admission.Fresh(time.Now()) {
+			return Entry{}, ErrStale
+		}
 		// The authoritative read recovers a lost response and also reports a
 		// retained sentinel when a successor won the same-name arbitration.
 		_ = o.backend.Create(ctx, ticket, pod)

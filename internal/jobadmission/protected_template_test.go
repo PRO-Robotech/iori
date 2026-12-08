@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
@@ -47,6 +48,27 @@ func TestProtectedJobCreateRequiresFederatedLauncherBeforeVerify(t *testing.T) {
 	app["command"] = []string{"/opt/iori-launch-bin/iori-launch"}
 	app["image"] = selected
 	checkReview(t, handler, jobRequest("CREATE", "", config.Writer, job, nil), true, 0)
+	entry := evidence.reservation
+	entry.Admission.PolicyGeneration, entry.Admission.PolicyID, entry.Admission.PolicyRevision = 2, "builder", "p2"
+	entry.Admission.PolicyDigest, entry.Admission.ManifestDigest = testDigest, "sha256:"+strings.Repeat("9", 64)
+	entry.Admission.UsableUntil = time.Now().Add(time.Minute).UTC().Truncate(time.Microsecond)
+	checkReview(t, handler, jobRequest("CREATE", "", config.Writer, job, nil), false, 403)
+	var trustedCalls int
+	config.RunTemplates = bothTemplateVerifiers{protectedTemplateVerifier: config.RunTemplates.(protectedTemplateVerifier),
+		trusted: func(_ context.Context, actual jobledger.Entry, raw json.RawMessage) error {
+			trustedCalls++
+			if actual != *entry || !bytes.Contains(raw, []byte(selected)) {
+				return jobledger.ErrDenied
+			}
+			return nil
+		}}
+	handler = newTestHandler(t, config)
+	checkReview(t, handler, jobRequest("CREATE", "", config.Writer, job, nil), true, 0)
+	entry.Admission.UsableUntil = time.Now().Add(-time.Second).UTC().Truncate(time.Microsecond)
+	checkReview(t, handler, jobRequest("CREATE", "", config.Writer, job, nil), false, 403)
+	if trustedCalls != 1 {
+		t.Fatalf("trusted verifier called %d times, want 1", trustedCalls)
+	}
 	annotations[workloaddelivery.FederationAudienceAnnotation] = annotations[workloaddelivery.SubjectAudienceAnnotation]
 	checkReview(t, handler, jobRequest("CREATE", "", config.Writer, job, nil), false, 403)
 	if verified != 1 {
@@ -58,4 +80,13 @@ type protectedTemplateVerifier func(context.Context, jobledger.Ticket, json.RawM
 
 func (verify protectedTemplateVerifier) VerifyRunTemplate(ctx context.Context, ticket jobledger.Ticket, raw json.RawMessage) error {
 	return verify(ctx, ticket, raw)
+}
+
+type bothTemplateVerifiers struct {
+	protectedTemplateVerifier
+	trusted func(context.Context, jobledger.Entry, json.RawMessage) error
+}
+
+func (v bothTemplateVerifiers) VerifyTrustedRunTemplate(ctx context.Context, entry jobledger.Entry, raw json.RawMessage) error {
+	return v.trusted(ctx, entry, raw)
 }

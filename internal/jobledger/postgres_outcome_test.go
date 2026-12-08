@@ -26,7 +26,7 @@ func TestPostgresJobOutcome(t *testing.T) {
 		gate, ticket := postgresJobTestTicket(suffix)
 		openPostgresJobGate(t, first, gate)
 		gate.Open = true
-		if _, permit, err := first.Reserve(ctx, ticket, BaseAdmission{Gate: ticket.openGate()}); err != nil || !permit {
+		if _, permit, err := first.Reserve(ctx, ticket, PolicyAdmission{Gate: ticket.openGate()}); err != nil || !permit {
 			t.Fatalf("reserve terminal test Job: permit=%t %v", permit, err)
 		}
 		return gate, ticket
@@ -58,7 +58,7 @@ func TestPostgresJobOutcome(t *testing.T) {
 		}
 		other := ticket
 		other.Key.RunKey, other.Slot.Name = "second-run", "job-terminal-batch-second"
-		if _, permit, err := first.Reserve(ctx, other, BaseAdmission{Gate: other.openGate()}); !permit || err != nil {
+		if _, permit, err := first.Reserve(ctx, other, PolicyAdmission{Gate: other.openGate()}); !permit || err != nil {
 			t.Fatalf("reserve second logical key: permit=%t %v", permit, err)
 		}
 		const otherUID = "second-bound-uid"
