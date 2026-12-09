@@ -9,9 +9,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"net"
 	"net/http/httptest"
 	"net/url"
@@ -29,12 +31,14 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
 
+	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/scopedeffect"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/testobservation"
+	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
@@ -45,16 +49,19 @@ import (
 )
 
 const (
-	joinedInstallation = "installation-a"
-	joinedController   = "controller"
-	joinedAccount      = "account-a"
-	joinedSlot         = "target-a"
-	joinedComponent    = "web"
-	joinedGuard        = "spiffe://site.test/guard"
-	joinedEffect       = "spiffe://site.test/effect"
-	joinedEffectAuth   = "spiffe://site.test/effect-admission"
-	joinedAPI          = "spiffe://site.test/iori"
-	joinedReceipt      = "spiffe://site.test/effect-receipt"
+	joinedInstallation  = "installation-a"
+	joinedController    = "controller"
+	joinedAccount       = "account-a"
+	joinedSlot          = "target-a"
+	joinedComponent     = "web"
+	joinedGuard         = "spiffe://site.test/guard"
+	joinedEffect        = "spiffe://site.test/effect"
+	joinedEffectAuth    = "spiffe://site.test/effect-admission"
+	joinedAPI           = "spiffe://site.test/iori"
+	joinedReceipt       = "spiffe://site.test/effect-receipt"
+	joinedOAuthIssuer   = "https://kaname.example"
+	joinedVaultAudience = "https://vault.example"
+	joinedProfile       = "profile-a"
 )
 
 type effectTrace struct {
@@ -83,6 +90,23 @@ type effectJournalTrace struct {
 	trace *effectTrace
 }
 
+func (j effectJournalTrace) ReadEpoch(ctx context.Context) (walauthority.ObservationEpoch, error) {
+	epoch, err := j.EtcdObservationJournal.ReadEpoch(ctx)
+	if err == nil {
+		j.trace.add("opening-epoch")
+	}
+	return epoch, err
+}
+
+func (j effectJournalTrace) BeginAny(ctx context.Context, openings []walauthority.ObservationOpening,
+	epoch walauthority.ObservationEpoch) (walauthority.ObservationWindow, error) {
+	window, err := j.EtcdObservationJournal.BeginAny(ctx, openings, epoch)
+	if err == nil {
+		j.trace.add("begin")
+	}
+	return window, err
+}
+
 func (j effectJournalTrace) Claim(ctx context.Context, window walauthority.ObservationWindow, step uint16,
 	binding [32]byte, previous []walauthority.ObservationClaim,
 ) (walauthority.ObservationClaim, error) {
@@ -99,6 +123,25 @@ func (j effectJournalTrace) Confirm(ctx context.Context, window walauthority.Obs
 	err := j.EtcdObservationJournal.Confirm(ctx, window, claim)
 	if err == nil {
 		j.trace.add("confirm")
+	}
+	return err
+}
+
+func (j effectJournalTrace) SealOnce(ctx context.Context, window walauthority.ObservationWindow,
+	claims []walauthority.ObservationClaim, result [32]byte) error {
+	err := j.EtcdObservationJournal.SealOnce(ctx, window, claims, result)
+	if err == nil {
+		j.trace.add("seal")
+	} else if errors.Is(err, walauthority.ErrObservationConflict) {
+		j.trace.add("seal-conflict")
+	}
+	return err
+}
+
+func (j effectJournalTrace) CheckObservationEpoch(ctx context.Context, window walauthority.ObservationWindow) error {
+	err := j.EtcdObservationJournal.CheckObservationEpoch(ctx, window)
+	if err == nil {
+		j.trace.add("closing-epoch")
 	}
 	return err
 }
@@ -164,8 +207,8 @@ func (unusedEffectAuthority) LoadChange(context.Context, workloadfence.Key, work
 }
 
 type joinedEffectTargetReader struct {
-	targets ioriv1.InternalControllerServiceClient
-	trace   *effectTrace
+	controller *service.Controller
+	trace      *effectTrace
 }
 
 func (joinedEffectTargetReader) BoundController() (string, string) {
@@ -173,8 +216,7 @@ func (joinedEffectTargetReader) BoundController() (string, string) {
 }
 
 func (r joinedEffectTargetReader) GetTarget(ctx context.Context, environment string) (*ioriv1.ControllerTarget, error) {
-	ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+joinedEffectGuardBearer))
-	target, err := r.targets.GetTarget(ctx, &ioriv1.GetTargetRequest{EnvironmentId: environment})
+	target, err := r.controller.GetTarget(ctx, &ioriv1.GetTargetRequest{EnvironmentId: environment})
 	if err == nil {
 		r.trace.add("guard-target")
 	}
@@ -234,21 +276,30 @@ func joinedBarrierTrust(t *testing.T, target string) workloadfence.BarrierTrust 
 	return workloadfence.BarrierTrust{Signer: signer, Verifier: verifier}
 }
 
-func joinedEffectReadRequest(endpoint vaultkv.Endpoint, key workloadfence.Key, object workloadfence.Object, pair workloadfence.Pair,
-	serviceAccountUID string,
-) workloadgrant.Request {
+func joinedEffectReadRequest(endpoint vaultkv.Endpoint, key workloadfence.Key, kube *scopedEffectNativeKube,
+	target *ioriv1.ControllerTarget, token vaultgrant.ProtectedToken) workloadgrant.Request {
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	address := key.Address
 	return workloadgrant.Request{AttemptID: uuid.NewString(), StartedAt: now, Deadline: now.Add(vaultkv.MaxOperationTime),
-		Endpoint: endpoint, Reference: workloaddelivery.Reference{Path: "config/data/setting", Version: "1"}, Keys: []string{"feature"},
-		Approval: workloadgrant.Approval{FenceTargetID: key.TargetID, Scope: workloaddelivery.Scope{
-			InstallationID: joinedInstallation, ClusterID: object.ClusterID,
-			AccountID: address.AccountID, ProjectID: address.ProjectID, ApplicationID: address.ApplicationID,
-			EnvironmentID: address.EnvironmentID, ComponentID: joinedComponent, NamespaceUID: object.NamespaceUID,
-			ServiceAccountUID: serviceAccountUID, ProfileID: "profile-a", ProfileDigest: scopedTestDigest,
-			LaunchPlanDigest: scopedTestDigest, AssignmentGeneration: strconv.FormatInt(pair.Generation, 10),
-			Revision: strconv.FormatInt(pair.Revision, 10),
-		}},
+		Endpoint: endpoint, Reference: workloaddelivery.Reference{Path: "config/data/setting", Version: "1"}, Keys: []string{"feature"}, Token: token,
+		Approval: workloadgrant.Approval{
+			Query: workloadgrant.ApprovalQuery{PodName: "joined-workload-pod", PodUID: uuid.NewString(), ProfileID: joinedProfile,
+				LaunchPlanDigest: scopedTestDigest, MaterialDigest: scopedTestDigest},
+			Scope: workloaddelivery.Scope{
+				InstallationID: joinedInstallation, ClusterID: kube.Object.ClusterID,
+				AccountID: address.AccountID, ProjectID: address.ProjectID, ApplicationID: address.ApplicationID,
+				EnvironmentID: address.EnvironmentID, ComponentID: joinedComponent, NamespaceUID: kube.Object.NamespaceUID,
+				ServiceAccountUID: kube.ServiceAccountUID, ProfileID: joinedProfile, ProfileDigest: scopedTestDigest,
+				VaultNamespace: endpoint.Namespace, LaunchPlanDigest: scopedTestDigest,
+				AssignmentGeneration: strconv.FormatInt(target.GetTarget().GetGeneration(), 10),
+				Revision:             strconv.FormatInt(target.GetTarget().GetRevision(), 10),
+			},
+			AuditID: uuid.NewString(), PodOwnerUID: uuid.NewString(), RootControllerUID: kube.Object.UID,
+			FenceTargetID: key.TargetID, ProtectedTargetsDigest: target.GetProtectedTargetsDigest(),
+			FenceInventoryDigest: scopedTestDigest, ACLDigest: scopedTestDigest,
+			Projection: vaultgrant.AppliedProjection{Revision: "1", Digest: scopedTestDigest}, ProfileTokenAudience: "https://profile.example",
+			VaultAudience: joinedVaultAudience, ServiceAccountID: "joined-workload-account", ClientID: token.Actor.ClientID,
+		},
 	}
 }
 
@@ -301,6 +352,42 @@ func TestJoinedScopedEffectNative(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	endpoint := vaultkv.Endpoint{Origin: "https://vault.example", KVMount: "config", AuthMode: vaultkv.AuthProtectedOAuth}
+	proofConfig := workloadgrant.Config{InstallationID: joinedInstallation, ClusterID: kube.Object.ClusterID,
+		ProfileID: joinedProfile, ProfileDigest: scopedTestDigest, Endpoint: endpoint,
+		Audience: "https://guard.example", OAuthIssuer: joinedOAuthIssuer, VaultAudience: joinedVaultAudience}
+	deliveryKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{22}, ed25519.SeedSize))
+	deliverySigning := vaultgrant.SigningKey{Issuer: "https://delivery.example", KeyID: "delivery-key", Key: deliveryKey}
+	deliveryTrust := vaultgrant.RoleKey{Issuer: deliverySigning.Issuer, KeyID: deliverySigning.KeyID,
+		Key: deliveryKey.Public().(ed25519.PublicKey)}
+	delivery, err := workloadgrant.NewSigner(proofConfig, deliverySigning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guardProofs, err := workloadgrant.NewVerifier(proofConfig, deliveryTrust)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiProofs, err := workloadgrant.NewVerifier(proofConfig, deliveryTrust)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator, err := workloadobservation.NewGuardCoordinator(workloadobservation.GuardCoordinatorConfig{
+		Key: key, ClusterID: kube.Object.ClusterID, ComponentID: joinedComponent, ControllerID: joinedController,
+		Endpoint: endpoint, Slots: 2, Targets: joinedEffectTargetReader{controller: serviceFixture.Controller, trace: trace},
+		Journal: journal, Graph: graph,
+		Selectors: func(target workloadobservation.ObservationTarget, _ workloadobservation.GuardReadScope) ([]string, error) {
+			selection, err := scopedeffect.SelectionFor(key, target)
+			if err != nil {
+				return nil, err
+			}
+			hash, err := selection.Digest()
+			return []string{hash}, err
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	ca := issueCertificate(t, 1, nil, 0)
 	roots := x509.NewCertPool()
 	roots.AddCert(ca.Leaf)
@@ -308,7 +395,28 @@ func TestJoinedScopedEffectNative(t *testing.T) {
 	effectCert := issueCertificate(t, 3, &ca, x509.ExtKeyUsageServerAuth, joinedEffectPeer(t, joinedEffect))
 	guardCert := issueCertificate(t, 4, &ca, x509.ExtKeyUsageClientAuth, joinedEffectPeer(t, joinedGuard))
 	effectAuthCert := issueCertificate(t, 5, &ca, x509.ExtKeyUsageClientAuth, joinedEffectPeer(t, joinedEffectAuth))
-	verifier, _, effectProfile := serviceFixture.Verifier(t, joinedGuard, joinedEffectAuth)
+	verifier, guardProfile, effectProfile := serviceFixture.Verifier(t, joinedGuard, joinedEffectAuth)
+	guardSlot := &ScopedGuardSlot{
+		Profile: guardProfile,
+		Begin: func(ctx context.Context, proof string) (workloadobservation.GuardOpenings, error) {
+			verified, err := apiProofs.VerifySignedMetadata(time.Now(), proof)
+			if err != nil {
+				return workloadobservation.GuardOpenings{}, ErrObservationGuardDenied
+			}
+			opened, err := coordinator.BeginSigned(ctx, verified, signer)
+			if errors.Is(err, walauthority.ErrObservationInvalid) {
+				return workloadobservation.GuardOpenings{}, ErrObservationGuardDenied
+			}
+			return opened, err
+		},
+		Seal: func(ctx context.Context, handle string, results []workloadobservation.ObservationOutcome) (bool, error) {
+			sealed, err := coordinator.SealSigned(ctx, handle, openings, results)
+			if errors.Is(err, walauthority.ErrObservationInvalid) {
+				return false, ErrObservationGuardDenied
+			}
+			return sealed, err
+		},
+	}
 	handler, err := NewScopedObservationHandler(verifier, func(ctx context.Context, target workloadobservation.ObservationTarget) error {
 		trace.add("live-authorization")
 		return serviceFixture.Controller.ConfirmScopedWorkloadObservation(ctx, service.ScopedWorkloadObservationTarget{
@@ -318,18 +426,37 @@ func TestJoinedScopedEffectNative(t *testing.T) {
 			ProtectedTargetsDigest: target.Scope.ProtectedTargetsDigest, TrustedBuildDigest: target.TrustedBuildDigest,
 		})
 	}, []ScopedObservationSlot{{ID: joinedSlot, Profile: effectProfile, Owner: owner,
-		Openings: openings, Signer: signer, Journal: journal}})
+		Openings: openings, Signer: signer, Journal: journal, Guard: guardSlot}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	address, origin := startJoinedEffectPrivateAPI(t, apiCert, roots, serviceFixture.Controller, verifier, handler)
 	targetConn := privateClient(t, address, credentials.NewTLS(&tls.Config{RootCAs: roots, ServerName: "localhost",
 		Certificates: []tls.Certificate{guardCert}, MinVersion: tls.VersionTLS12}))
-	targets := joinedEffectTargetReader{targets: ioriv1.NewInternalControllerServiceClient(targetConn), trace: trace}
-	claims, err := NewObservationOwnerClient(ObservationOwnerClientConfig{
+	baselineTarget, err := ioriv1.NewInternalControllerServiceClient(targetConn).GetTarget(
+		metadata.AppendToOutgoingContext(t.Context(), "authorization", "Bearer "+joinedEffectGuardBearer),
+		&ioriv1.GetTargetRequest{EnvironmentId: key.Address.EnvironmentID},
+	)
+	if err != nil || baselineTarget.GetTarget().GetGeneration() != pair.Generation ||
+		baselineTarget.GetTarget().GetRevision() != pair.Revision || baselineTarget.GetProtectedTargetsDigest() != pair.TargetsDigest {
+		t.Fatalf("ordinary private gRPC target did not confirm the native fixture assignment: %v", err)
+	}
+	effectAdmission := ObservationOwnerClientConfig{
 		Owner: ownerhttp.Config{Origin: origin, PeerURI: joinedAPI, ClientCertificate: effectAuthCert, RootCAs: roots, Timeout: 2 * time.Second},
 		Slot:  joinedSlot, Credential: func(context.Context) (string, error) { return joinedEffectOwnerBearer, nil },
+	}
+	claims, err := NewObservationOwnerClient(effectAdmission)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard, err := NewObservationGuardClient(ObservationOwnerClientConfig{
+		Owner: ownerhttp.Config{Origin: origin, PeerURI: joinedAPI, ClientCertificate: guardCert, RootCAs: roots, Timeout: vaultkv.MaxOperationTime},
+		Slot:  joinedSlot, Credential: func(context.Context) (string, error) { return joinedEffectGuardBearer, nil },
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongRole, err := NewObservationGuardClient(effectAdmission)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -376,35 +503,38 @@ func TestJoinedScopedEffectNative(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	endpoint := vaultkv.Endpoint{Origin: "https://vault.example", KVMount: "config", AuthMode: vaultkv.AuthProtectedOAuth}
-	coordinator, err := workloadobservation.NewGuardCoordinator(workloadobservation.GuardCoordinatorConfig{
-		Key: key, ClusterID: kube.Object.ClusterID, ComponentID: joinedComponent, ControllerID: joinedController,
-		Endpoint: endpoint, Slots: 2, Targets: targets, Journal: journal, Graph: graph,
-		Selectors: func(target workloadobservation.ObservationTarget, _ workloadobservation.GuardReadScope) ([]string, error) {
-			selection, err := scopedeffect.SelectionFor(key, target)
-			if err != nil {
-				return nil, err
-			}
-			hash, err := selection.Digest()
-			return []string{hash}, err
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
+	workloadToken := vaultgrant.ProtectedToken{Issuer: joinedOAuthIssuer, Audience: joinedVaultAudience,
+		Digest: sha256.Sum256([]byte("joined fixture workload bearer")),
+		Actor: access.Actor{SubjectID: "service_account:joined-workload-account", ClientID: "joined-workload-client",
+			AccountID: key.Address.AccountID, ExpiresAt: time.Now().Add(time.Minute)},
 	}
-	open := func() (workloadobservation.GuardObservation, string) {
+	open := func() (workloadobservation.GuardOpenings, workloadobservation.VerifiedGuardOpenings) {
 		t.Helper()
-		req := joinedEffectReadRequest(endpoint, key, kube.Object, pair, kube.ServiceAccountUID)
-		observed, err := coordinator.Begin(t.Context(), req, scopedTestDigest)
+		req := joinedEffectReadRequest(endpoint, key, kube, baselineTarget, workloadToken)
+		proof, err := delivery.Sign(time.Now(), req)
 		if err != nil {
 			t.Fatal(err)
 		}
-		trace.expect(t, "guard-target")
-		proof, err := signer.Sign(time.Now(), observed, 1)
+		verifiedRequest, err := guardProofs.Verify(time.Now(), proof, workloadToken)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("guard failed to verify the original workload credential: %v", err)
 		}
-		return observed, proof
+		if denied, err := wrongRole.Begin(t.Context(), proof); !errors.Is(err, ownerhttp.ErrUnavailable) ||
+			denied.CloseHandle != "" || len(denied.Openings) != 0 {
+			t.Fatalf("Effect used Guard lifecycle: %v", err)
+		}
+		trace.expect(t)
+		opened, err := guard.Begin(t.Context(), proof)
+		if err != nil {
+			t.Fatalf("private Guard Begin failed: %v", err)
+		}
+		trace.expect(t, "opening-epoch", "guard-target", "begin")
+		proofDigest := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(proof)))
+		verified, err := openings.VerifyGuardOpeningsForRequest(time.Now(), opened, verifiedRequest, proofDigest)
+		if err != nil || verified.Len() != 1 {
+			t.Fatalf("guard failed to authenticate the returned exact window: %v", err)
+		}
+		return opened, verified
 	}
 
 	readQuota := func() joinedEffectQuotaSnapshot {
@@ -415,18 +545,20 @@ func TestJoinedScopedEffectNative(t *testing.T) {
 		}
 		return quota
 	}
+	readQuota()
 	start := serviceFixture.Counters()
-	before := len(kube.Requests())
-	observation, proof := open()
-	target := observation.Bound().Target()
+	baselineReads := len(kube.Requests())
+	before := baselineReads
+	opened, observation := open()
+	target, opening := observation.Target(), opened.Openings[0]
 	quota := readQuota()
-	result, outcome, err := effectClient.Read(t.Context(), proof, target, 1, nil)
+	result, outcome, err := effectClient.Read(t.Context(), opening, target, 1, nil)
 	if err != nil || result.State != workloadfence.Open || outcome.Receipt == "" {
 		t.Fatalf("native Effect observation: %+v, %v", result, err)
 	}
 	trace.expect(t, "claim", "fence", "kubernetes", "confirm", "live-authorization", "fence")
 	kube.AssertReadOrder(t, before)
-	if _, _, err := effectClient.Read(t.Context(), proof, target, 1, nil); err == nil {
+	if _, _, err := effectClient.Read(t.Context(), opening, target, 1, nil); err == nil {
 		t.Fatal("one-use opening permitted a repeated Effect read")
 	}
 	trace.expect(t, "claim-conflict")
@@ -434,26 +566,46 @@ func TestJoinedScopedEffectNative(t *testing.T) {
 	if got := readQuota(); got != quota {
 		t.Fatalf("the Effect observation or its repeat changed ordinary quota from %+v to %+v", quota, got)
 	}
-	if ok, err := coordinator.SealAndCheckTarget(t.Context(), observation, []workloadobservation.ObservationOutcome{outcome}); err != nil || !ok {
-		t.Fatalf("signed native observation failed to close: %t, %v", ok, err)
+	outcomes := []workloadobservation.ObservationOutcome{outcome}
+	if err := observation.VerifyOutcomes(time.Now(), outcomes); err != nil {
+		t.Fatalf("Guard rejected the signed Effect observation: %v", err)
 	}
-	trace.expect(t, "guard-target")
+	if ok, err := guard.Seal(t.Context(), opened.CloseHandle, outcomes); err != nil || !ok {
+		t.Fatalf("private Guard Seal failed: %t, %v", ok, err)
+	}
+	trace.expect(t, "seal", "guard-target", "closing-epoch")
+	quota = readQuota()
+	if ok, err := guard.Seal(t.Context(), opened.CloseHandle, outcomes); ok || !errors.Is(err, ownerhttp.ErrUnavailable) {
+		t.Fatalf("replayed Guard Seal confirmed a closed window: %t, %v", ok, err)
+	}
+	trace.expect(t, "seal-conflict")
+	if got := readQuota(); got != quota {
+		t.Fatalf("the replayed Seal changed ordinary quota from %+v to %+v", quota, got)
+	}
 
 	before = len(kube.Requests())
-	rejected, bad := open()
+	rejected, rejectedObservation := open()
+	bad := rejected.Openings[0]
 	quota = readQuota()
 	revokeOnRead.Store(true)
-	if current, receipt, err := effectClient.Read(t.Context(), bad, rejected.Bound().Target(), 1, nil); err == nil ||
+	if current, receipt, err := effectClient.Read(t.Context(), bad, rejectedObservation.Target(), 1, nil); err == nil ||
 		current != (scopedeffect.Result{}) || receipt != (workloadobservation.ObservationOutcome{}) {
 		t.Fatal("a live IAM revocation after Kubernetes read exposed a signed result")
 	}
 	trace.expect(t, "claim", "fence", "kubernetes", "confirm", "live-authorization")
 	kube.AssertReadOrder(t, before)
-	if _, _, err := effectClient.Read(t.Context(), bad, rejected.Bound().Target(), 1, nil); err == nil {
+	if _, _, err := effectClient.Read(t.Context(), bad, rejectedObservation.Target(), 1, nil); err == nil {
 		t.Fatal("the denied Effect window could be reopened")
 	}
 	trace.expect(t, "claim-conflict")
 	kube.AssertReadOrder(t, before)
+	if err := rejectedObservation.VerifyOutcomes(time.Now(), outcomes); !errors.Is(err, walauthority.ErrObservationInvalid) {
+		t.Fatalf("Guard accepted a signed outcome from another window: %v", err)
+	}
+	if ok, err := guard.Seal(t.Context(), rejected.CloseHandle, outcomes); ok || err != nil {
+		t.Fatalf("late-denied window closed using an authentic receipt from another window: %t, %v", ok, err)
+	}
+	trace.expect(t)
 	if got := readQuota(); got != quota {
 		t.Fatalf("late denial or its repeat changed ordinary quota from %+v to %+v", quota, got)
 	}
@@ -462,5 +614,8 @@ func TestJoinedScopedEffectNative(t *testing.T) {
 		finish.EffectChecks-start.EffectChecks != 3 {
 		t.Fatalf("unexpected guarded and scoped IAM/quota totals: before %+v after %+v", start, finish)
 	}
-	t.Log("native Kubernetes metadata reads and etcd single-use reservations; PostgreSQL assignment with controlled IAM and registration")
+	if reads := len(kube.Requests()) - baselineReads; reads != 10 {
+		t.Fatalf("joined Guard and Effect issued %d native GETs, want two five-GET observations", reads)
+	}
+	t.Log("private h2 Guard Begin/Seal with native etcd and PostgreSQL; distinct Effect transport and two native Kubernetes reads")
 }
