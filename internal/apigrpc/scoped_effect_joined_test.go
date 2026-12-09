@@ -220,7 +220,7 @@ func startJoinedEffectPrivateAPI(t *testing.T, cert tls.Certificate, roots *x509
 func joinedBarrierTrust(t *testing.T, target string) workloadfence.BarrierTrust {
 	t.Helper()
 	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{42}, ed25519.SeedSize))
-	scopes := []fenceproof.Scope{{Kind: "workloads", TargetID: target, Mechanism: "installed"}}
+	scopes := []fenceproof.Scope{{Kind: "workloads", TargetID: target, Mechanism: "fenced_at_owner"}}
 	signer, err := fenceproof.NewSigner("barrier", "effect-fixture", "barrier-key", key, scopes)
 	if err != nil {
 		t.Fatal(err)
