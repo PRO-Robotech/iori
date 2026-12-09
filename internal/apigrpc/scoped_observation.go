@@ -6,6 +6,7 @@ package apigrpc
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -69,6 +70,7 @@ type ScopedObservationSlot struct {
 	Signer   *workloadobservation.ObservationOpeningSigner
 	Journal  ScopedObservationJournal
 	Guard    *ScopedGuardSlot
+	Plan     *ScopedPlanSlot
 
 	acceptance workloadobservation.ObservationAcceptanceJournal
 }
@@ -93,6 +95,8 @@ type ScopedObservationHandler struct {
 	authorize       ScopedObservationAuthorize
 	peers           map[string]scopedObservationPeer
 	guards          map[string]scopedObservationPeer
+	plans           map[string]scopedPlanPeer
+	planPins        map[[sha256.Size]byte]string
 	inflight        chan struct{}
 }
 
@@ -102,6 +106,9 @@ func NewScopedObservationHandler(verifier ControllerVerifier, authorize ScopedOb
 	}
 	peers := make(map[string]scopedObservationPeer)
 	guards := make(map[string]scopedObservationPeer)
+	plans := make(map[string]scopedPlanPeer)
+	planPins := make(map[[sha256.Size]byte]string)
+	planReceipts := make(map[string]ScopedPlanSlot)
 	profileVerifier, canRecheckProfile := verifier.(scopedObservationProfileVerifier)
 	effectClients := make(map[string]struct{})
 	receiptProfiles := make(map[string]ControllerProfile)
@@ -136,6 +143,25 @@ func NewScopedObservationHandler(verifier ControllerVerifier, authorize ScopedOb
 		if err := installScopedObservationPeer(peers, slot.Profile, slot); err != nil {
 			return nil, err
 		}
+		if slot.Plan != nil {
+			plan := *slot.Plan
+			if slot.Guard == nil || !ownerhttp.ValidPeerURI(plan.PeerURI) || !ownerhttp.ValidPeerURI(plan.OwnerURI) ||
+				plan.PeerKeySHA256 == ([sha256.Size]byte{}) {
+				return nil, errors.New("invalid scoped Plan Claim slot or missing signed Guard lifecycle")
+			}
+			if uri, exists := planPins[plan.PeerKeySHA256]; exists && uri != plan.PeerURI {
+				return nil, errors.New("scoped Plan Claim peers require distinct TLS keys")
+			}
+			if identity, exists := planReceipts[plan.OwnerURI]; exists && identity != plan {
+				return nil, errors.New("scoped Plan receipt owner uses multiple TLS identities")
+			}
+			planPins[plan.PeerKeySHA256] = plan.PeerURI
+			planReceipts[plan.OwnerURI] = plan
+			slot.Plan = &plan
+			if err := installScopedPlanPeer(plans, plan, slot); err != nil {
+				return nil, err
+			}
+		}
 	}
 	for uri, guard := range guards {
 		_, samePeer := peers[uri]
@@ -144,8 +170,16 @@ func NewScopedObservationHandler(verifier ControllerVerifier, authorize ScopedOb
 			return nil, errors.New("scoped Guard and Effect roles require separate mTLS peers and OAuth clients")
 		}
 	}
+	for uri := range plans {
+		if _, effect := peers[uri]; effect {
+			return nil, errors.New("scoped Plan and Effect roles require separate mTLS peers")
+		}
+		if _, guard := guards[uri]; guard {
+			return nil, errors.New("scoped Plan and Guard roles require separate mTLS peers")
+		}
+	}
 	return &ScopedObservationHandler{verifier: verifier, profileVerifier: profileVerifier, authorize: authorize,
-		peers: peers, guards: guards, inflight: make(chan struct{}, 32)}, nil
+		peers: peers, guards: guards, plans: plans, planPins: planPins, inflight: make(chan struct{}, 32)}, nil
 }
 
 func installScopedObservationPeer(peers map[string]scopedObservationPeer, profile ControllerProfile, slot ScopedObservationSlot) error {
@@ -180,6 +214,14 @@ func (h *ScopedObservationHandler) ServeHTTP(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	leaf := r.TLS.PeerCertificates[0]
+	if r.RequestURI == ObservationPlanClaimPath {
+		h.servePlanClaim(w, r, leaf, started)
+		return
+	}
+	if _, planKey := h.planPins[sha256.Sum256(leaf.RawSubjectPublicKeyInfo)]; planKey {
+		observationFailure(w, http.StatusUnauthorized)
+		return
+	}
 	peer, ok := controllerPeer(leaf, started)
 	peers := h.peers
 	if guardObservationPath(r.RequestURI) {
@@ -225,25 +267,38 @@ func (h *ScopedObservationHandler) ServeHTTP(w http.ResponseWriter, r *http.Requ
 func (h *ScopedObservationHandler) serveObservation(w http.ResponseWriter, r *http.Request, ctx context.Context,
 	peer scopedObservationPeer, actor access.Actor,
 ) {
+	limit := int64(maxObservationPacket)
+	if r.RequestURI == ObservationBeginPath {
+		limit = maxObservationGuardBeginPacket
+	}
+	raw, ok := readScopedObservationPacket(w, r, ctx, limit)
+	if !ok {
+		return
+	}
+	if guardObservationPath(r.RequestURI) {
+		h.serveGuardObservation(w, r, ctx, peer, actor, raw)
+		return
+	}
+
+	h.serveEffectObservation(w, r, ctx, peer, actor, raw)
+}
+
+func readScopedObservationPacket(w http.ResponseWriter, r *http.Request, ctx context.Context, limit int64) ([]byte, bool) {
 	types := r.Header.Values("Content-Type")
 	if len(types) != 1 || len(r.Header.Values("Content-Encoding")) != 0 || len(r.Header.Values("Idempotency-Key")) != 0 {
 		observationFailure(w, http.StatusBadRequest)
-		return
+		return nil, false
 	}
 	media, params, err := mime.ParseMediaType(types[0])
 	charset, hasCharset := params["charset"]
 	if err != nil || media != "application/json" || len(params) > 1 ||
 		(len(params) == 1 && (!hasCharset || !strings.EqualFold(charset, "utf-8"))) {
 		observationFailure(w, http.StatusUnsupportedMediaType)
-		return
-	}
-	limit := int64(maxObservationPacket)
-	if r.RequestURI == ObservationBeginPath {
-		limit = maxObservationGuardBeginPacket
+		return nil, false
 	}
 	if r.ContentLength > limit {
 		observationFailure(w, http.StatusRequestEntityTooLarge)
-		return
+		return nil, false
 	}
 	body := http.MaxBytesReader(w, r.Body, limit)
 	defer body.Close()
@@ -252,19 +307,20 @@ func (h *ScopedObservationHandler) serveObservation(w http.ResponseWriter, r *ht
 	switch {
 	case ctx.Err() != nil:
 		observationFailure(w, http.StatusServiceUnavailable)
-		return
+		return nil, false
 	case errors.As(err, &overflow):
 		observationFailure(w, http.StatusRequestEntityTooLarge)
-		return
+		return nil, false
 	case err != nil:
 		observationFailure(w, http.StatusBadRequest)
-		return
+		return nil, false
 	}
-	if guardObservationPath(r.RequestURI) {
-		h.serveGuardObservation(w, r, ctx, peer, actor, raw)
-		return
-	}
+	return raw, true
+}
 
+func (h *ScopedObservationHandler) serveEffectObservation(w http.ResponseWriter, r *http.Request, ctx context.Context,
+	peer scopedObservationPeer, actor access.Actor, raw []byte,
+) {
 	var input ObservationClaimRequest
 	var reservation string
 	if r.RequestURI == ObservationClaimPath {

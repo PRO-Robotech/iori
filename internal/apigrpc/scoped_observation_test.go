@@ -130,6 +130,13 @@ func (v scopedVerifier) VerifyController(_ context.Context, leaf *x509.Certifica
 }
 
 func scopedObservationFixture(t *testing.T, profile ControllerProfile) (ScopedObservationSlot, ObservationClaimRequest) {
+	slot, claim, _ := scopedObservationFixtureWithSteps(t, profile)
+	return slot, claim
+}
+
+func scopedObservationFixtureWithSteps(t *testing.T, profile ControllerProfile, further ...workloadobservation.ObservationStep) (
+	ScopedObservationSlot, ObservationClaimRequest, workloadobservation.GuardObservation,
+) {
 	t.Helper()
 	addr := store.Address{AccountID: "account-a", ProjectID: "project-a", ApplicationID: "iap-00000000000000001",
 		EnvironmentID: "ien-00000000000000001"}
@@ -139,8 +146,8 @@ func scopedObservationFixture(t *testing.T, profile ControllerProfile) (ScopedOb
 	if err != nil {
 		t.Fatal(err)
 	}
-	graph, err := workloadobservation.NewObservationGraph("installation-a", "spiffe://site.test/guard",
-		[]workloadobservation.ObservationStep{{Verifier: receipt}})
+	steps := append([]workloadobservation.ObservationStep{{Verifier: receipt}}, further...)
+	graph, err := workloadobservation.NewObservationGraph("installation-a", "spiffe://site.test/guard", steps)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +170,11 @@ func scopedObservationFixture(t *testing.T, profile ControllerProfile) (ScopedOb
 		ClusterID: "cluster-a", ComponentID: "component-a", ControllerID: "controller", Endpoint: endpoint,
 		Slots: 1, Targets: reader, Journal: journal, Graph: graph,
 		Selectors: func(workloadobservation.ObservationTarget, workloadobservation.GuardReadScope) ([]string, error) {
-			return []string{scopedTestDigest}, nil
+			selectors := make([]string, len(steps))
+			for i := range selectors {
+				selectors[i] = scopedTestDigest
+			}
+			return selectors, nil
 		},
 	})
 	if err != nil {
@@ -202,7 +213,7 @@ func scopedObservationFixture(t *testing.T, profile ControllerProfile) (ScopedOb
 		t.Fatal(err)
 	}
 	slot := ScopedObservationSlot{ID: "effect-slot", Profile: profile, Owner: owner, Openings: openings, Signer: signer, Journal: journal}
-	return slot, ObservationClaimRequest{Slot: slot.ID, Opening: compact, Step: 1, Selector: scopedTestDigest}
+	return slot, ObservationClaimRequest{Slot: slot.ID, Opening: compact, Step: 1, Selector: scopedTestDigest}, observation
 }
 
 func TestScopedObservationOverPrivateMTLS(t *testing.T) {
