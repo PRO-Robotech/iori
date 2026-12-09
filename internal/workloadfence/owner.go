@@ -112,6 +112,52 @@ func (o *Owner) Observe(ctx context.Context, pair Pair) (Observation, error) {
 	})
 }
 
+// ScopedObservationAuthority checks the current admission of the exact
+// installed controller for this fence. The installation binds its credentials
+// to this dependency. The physical reader calls it after the Kubernetes read.
+type ScopedObservationAuthority interface {
+	AuthorizeScopedObservation(ctx context.Context, key Key, pair Pair, controller string, state FenceState) error
+}
+
+// ScopedObservationReader exposes only open-fence observations for a scoped
+// workload readback. The gate-control and installed attestation paths use Owner.
+type ScopedObservationReader struct {
+	owner      *Owner
+	controller string
+	authority  ScopedObservationAuthority
+}
+
+func NewScopedObservationReader(owner *Owner, controller string, authority ScopedObservationAuthority) (*ScopedObservationReader, error) {
+	if owner == nil || !validKey(owner.key) || !identityPattern.MatchString(controller) || authority == nil {
+		return nil, ErrInvalid
+	}
+	return &ScopedObservationReader{owner: owner, controller: controller, authority: authority}, nil
+}
+
+// Observe checks the live authority against the physical open fence before
+// accepting the matching closing WAL sequence.
+func (r *ScopedObservationReader) Observe(ctx context.Context, key Key, pair Pair) (Observation, error) {
+	if r == nil || r.owner == nil || ctx == nil || ctx.Err() != nil {
+		return Observation{}, ErrUnavailable
+	}
+	if key != r.owner.key {
+		return Observation{}, ErrDenied
+	}
+	observation, err := r.owner.observe(ctx, pair, func(fence Fence) error {
+		if fence.State != Open || fence.ControllerIdentity != r.controller || ctx.Err() != nil {
+			return ErrUnavailable
+		}
+		if err := r.authority.AuthorizeScopedObservation(ctx, fence.Key, fence.Pair, r.controller, fence.State); err != nil || ctx.Err() != nil {
+			return ErrUnavailable
+		}
+		return nil
+	})
+	if ctx.Err() != nil {
+		return Observation{}, ErrUnavailable
+	}
+	return observation, err
+}
+
 func (o *Owner) observe(ctx context.Context, pair Pair, authorize func(Fence) error) (Observation, error) {
 	if !pair.valid() {
 		return Observation{}, ErrInvalid

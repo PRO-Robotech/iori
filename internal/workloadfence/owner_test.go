@@ -224,6 +224,150 @@ func TestPostgresWorkloadFenceOwner(t *testing.T) {
 	prepare(two, next, "controller-c")
 }
 
+func TestScopedObservationReaderChecksLiveAuthorityInsidePhysicalSnapshot(t *testing.T) {
+	key := Key{InstallationID: "installation", OwnerID: "owner", TargetID: "slot",
+		Address: store.Address{AccountID: "account", ProjectID: "project", ApplicationID: "iap-00000000000000011", EnvironmentID: "ien-00000000000000021"}}
+	targets, digest, ok := store.CanonicalFenceTargets([]store.FenceTarget{{Kind: "workloads", TargetID: key.TargetID}})
+	if !ok {
+		t.Fatal("invalid fixture target")
+	}
+	proofs := testBarrierTrust(t, targets)
+	object := Object{ClusterID: "cluster", Namespace: key.Address.AccountID, NamespaceUID: "namespace-uid", Name: "deployment", UID: "deployment-uid"}
+	pair := Pair{Generation: 2, Revision: 3, TargetsDigest: digest}
+	const controller = "controller-a"
+	measured := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	checked := measured.Add(time.Second)
+
+	for _, test := range []struct {
+		name         string
+		wrongKey     bool
+		wrongPair    bool
+		wrongControl bool
+		installed    bool
+		physical     bool
+		lateError    error
+		newSequence  bool
+		wantCalls    string
+		wantErr      error
+	}{
+		{name: "complete scoped observation", wantCalls: "wal physical authority wal "},
+		{name: "foreign key", wrongKey: true, wantErr: ErrDenied},
+		{name: "different pair", wrongPair: true, wantCalls: "wal ", wantErr: ErrUnavailable},
+		{name: "different persisted controller", wrongControl: true, wantCalls: "wal physical ", wantErr: ErrUnavailable},
+		{name: "installed but closed fence", installed: true, wantCalls: "wal physical ", wantErr: ErrUnavailable},
+		{name: "different physical command marker", physical: true, wantCalls: "wal physical ", wantErr: ErrUnavailable},
+		{name: "late revoked authorization", lateError: ErrDenied, wantCalls: "wal physical authority ", wantErr: ErrUnavailable},
+		{name: "late authority unavailable", lateError: ErrUnavailable, wantCalls: "wal physical authority ", wantErr: ErrUnavailable},
+		{name: "sequence changed after live authority", newSequence: true, wantCalls: "wal physical authority wal ", wantErr: ErrUnavailable},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			first := Fence{Key: key, Pair: pair, Object: object, Sequence: 8, State: Open, Gate: "current-gate",
+				LastCommand: "current-command", ControllerIdentity: controller, InstalledAt: measured.Add(-time.Second),
+				BarrierExpiresAt: checked.Add(time.Second), BarrierDigest: digest}
+			if test.wrongControl {
+				first.ControllerIdentity = "controller-b"
+			}
+			if test.installed {
+				first.State = Installed
+			}
+			last := first
+			if test.newSequence {
+				last.Sequence++
+			}
+			state := ObjectState{Object: object, ResourceVersion: "1", Gate: first.Gate, Command: first.LastCommand}
+			if test.physical {
+				state.Command = "other-command"
+			}
+			var calls string
+			journal := scopedObservationTestJournal{read: func(gotKey Key, command string) (Snapshot, error) {
+				if gotKey != key || command != "" {
+					t.Fatal("fence read selected another scope or requested a command")
+				}
+				if calls == "" {
+					calls += "wal "
+					return Snapshot{Fence: &first, ReadAt: measured}, nil
+				}
+				calls += "wal "
+				return Snapshot{Fence: &last, ReadAt: checked}, nil
+			}}
+			backend := scopedObservationTestBackend{read: func() (ObjectState, error) {
+				calls += "physical "
+				return state, nil
+			}}
+			legacy := &testFenceAuthority{deny: true}
+			owner, err := NewOwner(key, object, journal, backend, legacy, proofs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := NewScopedObservationReader(owner, controller, nil); !errors.Is(err, ErrInvalid) {
+				t.Fatal("scoped reader accepted missing late authority")
+			}
+			reader, err := NewScopedObservationReader(owner, controller, scopedObservationTestAuthority(
+				func(gotKey Key, gotPair Pair, gotController string, gotState FenceState) error {
+					calls += "authority "
+					if gotKey != key || gotPair != pair || gotController != controller || gotState != Open {
+						t.Fatal("late authority received a different fence scope")
+					}
+					return test.lateError
+				}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			readKey, readPair := key, pair
+			if test.wrongKey {
+				readKey.TargetID = "other"
+			}
+			if test.wrongPair {
+				readPair.Revision++
+			}
+			observation, err := reader.Observe(t.Context(), readKey, readPair)
+			if calls != test.wantCalls || !errors.Is(err, test.wantErr) {
+				t.Fatalf("unexpected call order %q or observation error %v", calls, err)
+			}
+			if test.wantErr == nil {
+				if observation.State != Open || observation.MeasuredAt != measured || observation.ReadAt != checked ||
+					observation.InventoryDigest == "" || observation.SnapshotID == "" {
+					t.Fatalf("incomplete observation: %+v", observation)
+				}
+			} else if observation != (Observation{}) {
+				t.Fatal("failed scoped read returned fence evidence")
+			}
+			if test.installed {
+				calls = ""
+				legacy.deny = false
+				ordinary, err := owner.Observe(t.Context(), pair)
+				if err != nil || ordinary.State != Installed || calls != "wal physical wal " {
+					t.Fatalf("ordinary observation lost installed evidence: calls=%q, err=%v", calls, err)
+				}
+			}
+		})
+	}
+}
+
+type scopedObservationTestJournal struct {
+	Journal
+	read func(Key, string) (Snapshot, error)
+}
+
+func (j scopedObservationTestJournal) Read(_ context.Context, key Key, id string) (Snapshot, error) {
+	return j.read(key, id)
+}
+
+type scopedObservationTestBackend struct {
+	Backend
+	read func() (ObjectState, error)
+}
+
+func (b scopedObservationTestBackend) Read(context.Context) (ObjectState, error) {
+	return b.read()
+}
+
+type scopedObservationTestAuthority func(Key, Pair, string, FenceState) error
+
+func (a scopedObservationTestAuthority) AuthorizeScopedObservation(_ context.Context, key Key, pair Pair, controller string, state FenceState) error {
+	return a(key, pair, controller, state)
+}
+
 func TestPostgresWorkloadRetirementOwner(t *testing.T) {
 	ctx := t.Context()
 	config := journalTestConfig(t)
