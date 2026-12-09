@@ -127,7 +127,9 @@ func (r *ScopedWorkloadReader) Read(ctx context.Context, opening workloadobserva
 	if guard != operation.Endpoint() || approval.Job != (workloadgrant.JobProvenance{}) ||
 		target.Scope.Address != pin.Address || target.WorkloadTargetID != pin.TargetID || target.ClusterID != pin.ClusterID ||
 		target.ControllerID != pin.ControllerID || target.ComponentID != pin.ComponentID || target.ProfileID != pin.ProfileID ||
-		target.ProfileDigest != pin.ProfileDigest || !approval.Projection.Valid() {
+		target.ProfileDigest != pin.ProfileDigest || !approval.Projection.Valid() ||
+		approval.Scope.InstallationID != r.slot.key.InstallationID || approval.FenceTargetID != pin.TargetID ||
+		approval.ServiceAccountID != pin.ServiceAccountID || approval.ClientID != pin.ClientID {
 		return nil, ErrProjectionUnavailable
 	}
 	read := workloadobservation.GuardReadScope{
@@ -160,11 +162,11 @@ func (r *ScopedWorkloadReader) read(ctx context.Context, opening workloadobserva
 	if ctx.Err() != nil {
 		return nil, ErrProjectionUnavailable
 	}
-	plan, before, err := r.readPlan(ctx, ScopedWorkloadBeforeACL, opening, q, selection, profileAudience)
-	if err != nil || before == nil {
+	if allowed, err := r.authorize(ctx, ScopedWorkloadBeforeACL, opening); err != nil || !allowed {
 		return nil, err
 	}
-	if allowed, err := r.authorize(ctx, ScopedWorkloadBeforeACL, opening); err != nil || !allowed {
+	plan, before, err := r.readPlan(ctx, ScopedWorkloadBeforeACL, opening, q, selection, profileAudience)
+	if err != nil || before == nil {
 		return nil, err
 	}
 	fence, err := r.readFence(ctx, ScopedWorkloadBeforeACL, opening, q, selection)
