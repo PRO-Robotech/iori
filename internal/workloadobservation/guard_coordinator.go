@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,6 +41,40 @@ type GuardReadScope struct {
 	Endpoint  vaultkv.Endpoint
 	Reference workloaddelivery.Reference
 	Keys      []string
+}
+
+type guardOperation struct {
+	GuardReadScope
+	attemptID, proofDigest string
+	startedAt, deadline    time.Time
+}
+
+func guardOperationFromRequest(req workloadgrant.Request, proofDigest string) guardOperation {
+	return guardOperation{
+		GuardReadScope: GuardReadScope{Approval: req.Approval, Endpoint: req.Endpoint, Reference: req.Reference, Keys: slices.Clone(req.Keys)},
+		attemptID:      req.AttemptID, proofDigest: proofDigest, startedAt: req.StartedAt, deadline: req.Deadline,
+	}
+}
+
+func guardOperationFromMetadata(metadata workloadgrant.VerifiedSignedMetadata) guardOperation {
+	return guardOperation{
+		GuardReadScope: GuardReadScope{Approval: metadata.Approval(), Endpoint: metadata.Endpoint(),
+			Reference: metadata.Reference(), Keys: metadata.Keys()},
+		attemptID: metadata.AttemptID(), proofDigest: metadata.ProofDigest(),
+		startedAt: metadata.StartedAt(), deadline: metadata.Deadline(),
+	}
+}
+
+func (o guardOperation) matchesTarget(target ObservationTarget) bool {
+	scope := o.Approval.Scope
+	return scope.ClusterID == target.ClusterID &&
+		scope.AccountID == target.Scope.Address.AccountID && scope.ProjectID == target.Scope.Address.ProjectID &&
+		scope.ApplicationID == target.Scope.Address.ApplicationID && scope.EnvironmentID == target.Scope.Address.EnvironmentID &&
+		scope.ComponentID == target.ComponentID && o.Approval.FenceTargetID == target.WorkloadTargetID &&
+		scope.AssignmentGeneration == strconv.FormatInt(target.Scope.AssignmentGeneration, 10) &&
+		scope.Revision == strconv.FormatInt(target.Scope.SpecRevision, 10) &&
+		o.Approval.ProtectedTargetsDigest == target.Scope.ProtectedTargetsDigest &&
+		scope.ProfileID == target.ProfileID && scope.ProfileDigest == target.ProfileDigest
 }
 
 type GuardCoordinatorConfig struct {
@@ -77,9 +112,13 @@ func NewGuardCoordinator(config GuardCoordinatorConfig) (*GuardCoordinator, erro
 		return nil, walauthority.ErrObservationInvalid
 	}
 	// Environments and guard mounts share the controller quota partition.
-	partition := sha256.Sum256([]byte(strings.Join([]string{"iori-guard-quota/v1", key.InstallationID,
-		address.AccountID, address.ProjectID, "service_account:" + controller}, "\x00")))
+	partition := guardQuotaPartition(key.InstallationID, address, controller)
 	return &GuardCoordinator{config: config, partition: partition, now: time.Now}, nil
+}
+
+func guardQuotaPartition(installation string, address store.Address, controller string) [sha256.Size]byte {
+	return sha256.Sum256([]byte(strings.Join([]string{"iori-guard-quota/v1", installation,
+		address.AccountID, address.ProjectID, "service_account:" + controller}, "\x00")))
 }
 
 type GuardObservation struct {
@@ -96,10 +135,14 @@ func (o GuardObservation) Target() *ioriv1.ControllerTarget { return proto.Clone
 // Begin takes the original proof digest from the guard verifier, samples the
 // WAL epoch and charges the ordinary target RPC before opening the journal.
 func (c *GuardCoordinator) Begin(ctx context.Context, req workloadgrant.Request, proofDigest string) (GuardObservation, error) {
-	if c == nil || !c.admits(req, proofDigest) {
+	return c.begin(ctx, guardOperationFromRequest(req, proofDigest), false)
+}
+
+func (c *GuardCoordinator) begin(ctx context.Context, operation guardOperation, pinApproval bool) (GuardObservation, error) {
+	if c == nil || ctx == nil || !c.admits(operation) {
 		return GuardObservation{}, walauthority.ErrObservationInvalid
 	}
-	ctx, cancel := context.WithDeadline(ctx, req.Deadline)
+	ctx, cancel := context.WithDeadline(ctx, operation.deadline)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
 	deadline = deadline.Truncate(time.Millisecond)
@@ -112,21 +155,23 @@ func (c *GuardCoordinator) Begin(ctx context.Context, req workloadgrant.Request,
 		return GuardObservation{}, walauthority.ErrObservationUnavailable
 	}
 	// The Plan owner selects its live profile independently of this proof pin.
-	pin, ok := c.pinTarget(target, req.Approval.Scope.ProfileID, req.Approval.Scope.ProfileDigest)
+	pin, ok := c.pinTarget(target, operation.Approval.Scope.ProfileID, operation.Approval.Scope.ProfileDigest)
 	if !ok {
 		return GuardObservation{}, walauthority.ErrObservationUnavailable
 	}
-	read := GuardReadScope{Approval: req.Approval, Endpoint: req.Endpoint, Reference: req.Reference, Keys: slices.Clone(req.Keys)}
-	requestDigest, err := guardRequestDigest(read, req.AttemptID, req.StartedAt, req.Deadline)
+	if pinApproval && !operation.matchesTarget(pin) {
+		return GuardObservation{}, walauthority.ErrObservationInvalid
+	}
+	requestDigest, err := operation.requestDigest()
 	if err != nil {
 		return GuardObservation{}, walauthority.ErrObservationInvalid
 	}
-	selectors, err := c.config.Selectors(pin, read)
+	selectors, err := c.config.Selectors(pin, operation.GuardReadScope)
 	if err != nil || ctx.Err() != nil {
 		return GuardObservation{}, walauthority.ErrObservationUnavailable
 	}
 	now := c.now()
-	scope := ObservationScope{Target: pin, ProofDigest: proofDigest, RequestDigest: "sha256:" + hex.EncodeToString(requestDigest[:]),
+	scope := ObservationScope{Target: pin, ProofDigest: operation.proofDigest, RequestDigest: openingMaterialDigest(requestDigest),
 		OpenedAt: now.Truncate(time.Millisecond), Deadline: deadline}
 	prepared := make([]PreparedObservation, c.config.Slots)
 	openings := make([]walauthority.ObservationOpening, 0, c.config.Slots)
@@ -161,12 +206,23 @@ func (c *GuardCoordinator) Begin(ctx context.Context, req workloadgrant.Request,
 // target RPC only for the CAS winner. The installed driver must also check the
 // contents of each owner result before the guard can consume its proof.
 func (c *GuardCoordinator) SealAndCheckTarget(ctx context.Context, observation GuardObservation, outcomes []ObservationOutcome) (bool, error) {
-	if c == nil || observation.coordinator != c {
+	if c == nil || ctx == nil || observation.coordinator != c {
 		return false, walauthority.ErrObservationInvalid
 	}
-	ctx, cancel := context.WithDeadline(ctx, observation.bound.prepared.scope.Deadline)
+	return c.seal(ctx, observation.bound, outcomes, func(ctx context.Context) bool {
+		epoch, err := c.config.Journal.ReadEpoch(ctx)
+		return err == nil && epoch == observation.epoch
+	})
+}
+
+func (c *GuardCoordinator) seal(ctx context.Context, bound BoundObservation, outcomes []ObservationOutcome,
+	checkEpoch func(context.Context) bool) (bool, error) {
+	ctx, cancel := context.WithDeadline(ctx, bound.prepared.scope.Deadline)
 	defer cancel()
-	sealed, err := observation.bound.SealOnce(ctx, c.config.Journal, c.now(), c.config.Graph.coordinator, outcomes)
+	if ctx.Err() != nil {
+		return false, walauthority.ErrObservationUnavailable
+	}
+	sealed, err := bound.SealOnce(ctx, c.config.Journal, c.now(), c.config.Graph.coordinator, outcomes)
 	if err != nil {
 		return false, err
 	}
@@ -177,41 +233,40 @@ func (c *GuardCoordinator) SealAndCheckTarget(ctx context.Context, observation G
 	if err != nil || ctx.Err() != nil {
 		return false, walauthority.ErrObservationUnavailable
 	}
-	opened := observation.bound.Target()
+	opened := bound.Target()
 	current, ok := c.pinTarget(target, opened.ProfileID, opened.ProfileDigest)
 	if !ok || current != opened {
 		return false, nil
 	}
-	epoch, err := c.config.Journal.ReadEpoch(ctx)
-	if err != nil || epoch != observation.epoch || ctx.Err() != nil || !sealed.MatchesTarget(c.now(), current) {
+	if !checkEpoch(ctx) || ctx.Err() != nil || !sealed.MatchesTarget(c.now(), current) {
 		return false, walauthority.ErrObservationUnavailable
 	}
 	return true, nil
 }
 
-func (c *GuardCoordinator) admits(req workloadgrant.Request, proofDigest string) bool {
-	key, scope := c.config.Key, req.Approval.Scope
+func (c *GuardCoordinator) admits(operation guardOperation) bool {
+	key, scope := c.config.Key, operation.Approval.Scope
 	address := key.Address
 	now := c.now()
-	return req.Approval.Job == (workloadgrant.JobProvenance{}) &&
+	return operation.Approval.Job == (workloadgrant.JobProvenance{}) &&
 		scope.Valid() && scope.InstallationID == key.InstallationID && scope.ClusterID == c.config.ClusterID &&
 		scope.AccountID == address.AccountID && scope.ProjectID == address.ProjectID &&
 		scope.ApplicationID == address.ApplicationID && scope.EnvironmentID == address.EnvironmentID &&
-		scope.ComponentID == c.config.ComponentID && req.Approval.FenceTargetID == key.TargetID &&
+		scope.ComponentID == c.config.ComponentID && operation.Approval.FenceTargetID == key.TargetID &&
 		scope.VaultNamespace == c.config.Endpoint.Namespace &&
-		req.Endpoint == c.config.Endpoint && req.Reference.Valid() &&
-		strings.HasPrefix(req.Reference.Path, req.Endpoint.KVMount+"/data/") &&
-		jwsv1.ValidJTI(req.AttemptID) && workloaddelivery.ValidMaterialDigest(proofDigest) &&
-		validReceiptTime(req.StartedAt) && validReceiptTime(req.Deadline) && !now.Before(req.StartedAt) &&
-		now.Before(req.Deadline) && req.Deadline.Sub(req.StartedAt) <= vaultkv.MaxOperationTime
+		operation.Endpoint == c.config.Endpoint && operation.Reference.Valid() &&
+		strings.HasPrefix(operation.Reference.Path, operation.Endpoint.KVMount+"/data/") &&
+		jwsv1.ValidJTI(operation.attemptID) && workloaddelivery.ValidMaterialDigest(operation.proofDigest) &&
+		validReceiptTime(operation.startedAt) && validReceiptTime(operation.deadline) && !now.Before(operation.startedAt) &&
+		now.Before(operation.deadline) && operation.deadline.Sub(operation.startedAt) <= vaultkv.MaxOperationTime
 }
 
-func guardRequestDigest(read GuardReadScope, attempt string, started, deadline time.Time) ([sha256.Size]byte, error) {
+func (o guardOperation) requestDigest() ([sha256.Size]byte, error) {
 	wire, err := json.Marshal(struct {
 		Read                    GuardReadScope
 		Attempt                 string
 		StartedAtMS, DeadlineMS int64
-	}{read, attempt, started.UnixMilli(), deadline.UnixMilli()})
+	}{o.GuardReadScope, o.attemptID, o.startedAt.UnixMilli(), o.deadline.UnixMilli()})
 	if err != nil {
 		return [sha256.Size]byte{}, err
 	}

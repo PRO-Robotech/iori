@@ -106,8 +106,16 @@ func installObservationOpeningTrust(trust ObservationOpeningTrust, key ed25519.P
 // Sign выпускает начало для одного установленного владельца после
 // подтверждённого Begin координатора. Данные окна не берутся из запроса.
 func (s *ObservationOpeningSigner) Sign(now time.Time, observation GuardObservation, step uint16) (string, error) {
-	if s == nil || s.trust.Graph == nil || observation.coordinator == nil || observation.target == nil ||
-		step == 0 || int(step) > len(s.trust.Graph.steps) {
+	if s == nil || s.trust.Graph == nil || step == 0 || int(step) > len(s.trust.Graph.steps) {
+		return "", ErrObservationOpening
+	}
+	owner := s.trust.Graph.steps[step-1].Verifier.owner
+	return s.signOpening(now, observation, observationOpeningType, owner.Identity, owner.Role, step)
+}
+
+func (s *ObservationOpeningSigner) signOpening(now time.Time, observation GuardObservation, kind, recipient string,
+	role ReceiptRole, step uint16) (string, error) {
+	if observation.coordinator == nil || observation.target == nil {
 		return "", ErrObservationOpening
 	}
 	bound := observation.bound
@@ -121,10 +129,9 @@ func (s *ObservationOpeningSigner) Sign(now time.Time, observation GuardObservat
 	if !validReceiptTime(scope.OpenedAt) || !window.Deadline.Equal(scope.Deadline) || !validReceiptTime(window.Deadline) {
 		return "", ErrObservationOpening
 	}
-	owner := want.steps[step-1].Verifier.owner
 	claims := observationOpeningClaims{
 		Version: 1, Issuer: s.trust.Issuer, Coordinator: want.coordinator, Installation: want.installationID,
-		Phase: ReceiptGuardPhase, Role: owner.Role, Recipient: owner.Identity, Step: step,
+		Phase: ReceiptGuardPhase, Role: role, Recipient: recipient, Step: step,
 		GraphDigest: openingMaterialDigest(want.digest), Selectors: bound.prepared.selectors,
 		ProofDigest: scope.ProofDigest, RequestDigest: scope.RequestDigest, OpenedAtMS: scope.OpenedAt.UnixMilli(),
 		Target: openingTargetFromScope(scope.Target), Window: openingWindowFromNative(window),
@@ -132,7 +139,7 @@ func (s *ObservationOpeningSigner) Sign(now time.Time, observation GuardObservat
 	if _, err := s.trust.bind(now, claims); err != nil {
 		return "", err
 	}
-	header, err := ownerReceiptSegment(ownerReceiptHeader{"Ed25519", s.trust.KeyID, observationOpeningType})
+	header, err := ownerReceiptSegment(ownerReceiptHeader{"Ed25519", s.trust.KeyID, kind})
 	if err != nil {
 		return "", ErrObservationOpening
 	}
@@ -162,6 +169,8 @@ func (o VerifiedObservationOpening) Target() ObservationTarget { return o.bound.
 
 func (o VerifiedObservationOpening) Deadline() time.Time { return o.bound.window.Deadline }
 
+func (o VerifiedObservationOpening) Owner() ReceiptOwner { return o.owner }
+
 // VerifyOutcome checks the addressed step's signed result. The caller
 // derives the outcome digest from the complete typed owner response.
 func (o VerifiedObservationOpening) VerifyOutcome(now time.Time, outcome ObservationOutcome) error {
@@ -189,11 +198,9 @@ func (v *ObservationOpeningVerifier) Verify(now time.Time, signed string, owner 
 		owner != v.trust.Graph.steps[step-1].Verifier.owner || !workloaddelivery.ValidMaterialDigest(selector) {
 		return VerifiedObservationOpening{}, ErrObservationOpening
 	}
-	var claims observationOpeningClaims
-	proof, ok := jwsv1.DecodeBounded(signed, observationOpeningType, maxObservationOpeningSize, &claims)
-	if !ok || proof.KeyID != v.trust.KeyID || claims.Step != step || claims.Role != owner.Role ||
-		claims.Recipient != owner.Identity || len(claims.Selectors) < int(step) || claims.Selectors[step-1] != selector ||
-		!ed25519.Verify(v.key, proof.SigningInput, proof.Signature) {
+	claims, ok := v.verifyOpeningSignature(signed, observationOpeningType)
+	if !ok || claims.Step != step || claims.Role != owner.Role || claims.Recipient != owner.Identity ||
+		len(claims.Selectors) < int(step) || claims.Selectors[step-1] != selector {
 		return VerifiedObservationOpening{}, ErrObservationOpening
 	}
 	bound, err := v.trust.bind(now, claims)
@@ -203,6 +210,15 @@ func (v *ObservationOpeningVerifier) Verify(now time.Time, signed string, owner 
 	return VerifiedObservationOpening{bound: bound, owner: owner, step: step, selector: selector,
 		witness: observationOpeningWitness{Compact: sha256.Sum256([]byte(signed)), IssuerKey: sha256.Sum256(v.key),
 			Issuer: v.trust.Issuer, KeyID: v.trust.KeyID}}, nil
+}
+
+func (v *ObservationOpeningVerifier) verifyOpeningSignature(signed, kind string) (observationOpeningClaims, bool) {
+	var claims observationOpeningClaims
+	proof, ok := jwsv1.DecodeBounded(signed, kind, maxObservationOpeningSize, &claims)
+	if !ok || proof.KeyID != v.trust.KeyID || !ed25519.Verify(v.key, proof.SigningInput, proof.Signature) {
+		return observationOpeningClaims{}, false
+	}
+	return claims, true
 }
 
 func (t ObservationOpeningTrust) bind(now time.Time, claims observationOpeningClaims) (BoundObservation, error) {

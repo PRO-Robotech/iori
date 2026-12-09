@@ -130,6 +130,16 @@ func (j *EtcdObservationJournal) ReadEpoch(ctx context.Context) (ObservationEpoc
 	return ObservationEpoch{authority: j.authority, revision: admission.Revision}, nil
 }
 
+// CheckObservationEpoch checks the live admission against the epoch of an
+// authenticated observation window, including after its slot has been sealed.
+func (j *EtcdObservationJournal) CheckObservationEpoch(ctx context.Context, window ObservationWindow) error {
+	epoch, err := j.ReadEpoch(ctx)
+	if err != nil || epoch.authority != window.Authority || epoch.revision != window.AdmissionRevision {
+		return ErrObservationUnavailable
+	}
+	return nil
+}
+
 // Begin atomically occupies a quota slot under the supplied WAL admission.
 // It must follow the target authorization performed against that sample.
 func (j *EtcdObservationJournal) Begin(ctx context.Context, opening ObservationOpening, epoch ObservationEpoch) (ObservationWindow, error) {

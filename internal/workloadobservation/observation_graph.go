@@ -272,13 +272,26 @@ func (s SealedObservation) MatchesTarget(now time.Time, current ObservationTarge
 // выполняет GetTarget и сверяет назначение до штатной проверки proof и Consume.
 func (b BoundObservation) SealOnce(ctx context.Context, journal ObservationClaimJournal, now time.Time,
 	coordinator string, outcomes []ObservationOutcome) (SealedObservation, error) {
-	if journal == nil || !b.prepared.live(now) || coordinator != b.prepared.graph.coordinator ||
-		len(outcomes) != int(b.window.Steps) {
+	if journal == nil || b.prepared.graph == nil || coordinator != b.prepared.graph.coordinator {
 		return SealedObservation{}, walauthority.ErrObservationInvalid
+	}
+	claims, result, err := b.verifySeal(now, outcomes)
+	if err != nil {
+		return SealedObservation{}, err
+	}
+	if err := journal.SealOnce(ctx, b.window, claims, result); err != nil {
+		return SealedObservation{}, err
+	}
+	return SealedObservation{target: b.prepared.scope.Target, checkedAt: now, deadline: b.window.Deadline}, nil
+}
+
+func (b BoundObservation) verifySeal(now time.Time, outcomes []ObservationOutcome) ([]walauthority.ObservationClaim, [sha256.Size]byte, error) {
+	if !b.prepared.live(now) || len(outcomes) != int(b.window.Steps) {
+		return nil, [sha256.Size]byte{}, walauthority.ErrObservationInvalid
 	}
 	indexed, ok := b.indexOutcomes(outcomes)
 	if !ok {
-		return SealedObservation{}, walauthority.ErrObservationInvalid
+		return nil, [sha256.Size]byte{}, walauthority.ErrObservationInvalid
 	}
 	claims := make([]walauthority.ObservationClaim, 0, len(outcomes))
 	digests := make([][sha256.Size]byte, b.window.Steps+1)
@@ -287,25 +300,22 @@ func (b BoundObservation) SealOnce(ctx context.Context, journal ObservationClaim
 	for step := uint16(1); step <= b.window.Steps; step++ {
 		outcome := indexed[step]
 		if outcome.Claim.Binding != b.stepBinding(step, digests) {
-			return SealedObservation{}, walauthority.ErrObservationInvalid
+			return nil, [sha256.Size]byte{}, walauthority.ErrObservationInvalid
 		}
 		for _, predecessor := range b.prepared.graph.steps[step-1].Predecessors {
 			if indexed[predecessor].MeasuredAt.After(outcome.Claim.ClaimedAt) {
-				return SealedObservation{}, walauthority.ErrObservationInvalid
+				return nil, [sha256.Size]byte{}, walauthority.ErrObservationInvalid
 			}
 		}
 		digest, ok := b.verifyOutcome(now, outcome)
 		if !ok {
-			return SealedObservation{}, walauthority.ErrObservationInvalid
+			return nil, [sha256.Size]byte{}, walauthority.ErrObservationInvalid
 		}
 		digests[step] = digest
 		seal.Write(digest[:])
 		claims = append(claims, outcome.Claim)
 	}
-	if err := journal.SealOnce(ctx, b.window, claims, [sha256.Size]byte(seal.Sum(nil))); err != nil {
-		return SealedObservation{}, err
-	}
-	return SealedObservation{target: b.prepared.scope.Target, checkedAt: now, deadline: b.window.Deadline}, nil
+	return claims, [sha256.Size]byte(seal.Sum(nil)), nil
 }
 
 func (b BoundObservation) indexOutcomes(outcomes []ObservationOutcome) ([]ObservationOutcome, bool) {
