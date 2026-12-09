@@ -27,6 +27,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
 	"github.com/PRO-Robotech/iori/internal/registry"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/testworkload"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
@@ -172,8 +173,29 @@ func nativeGuardLaunch(t *testing.T) (*ApprovedLaunch, nativeGuardRelease, nativ
 	plan.ClusterID, plan.NamespaceUID, plan.ServiceAccountUID = profile.ClusterID, profile.NamespaceUID, profile.ServiceAccountUID
 	workerPath, workerMode := os.LookupEnv(nativeGuardOCIStateFile)
 	canonical := os.Getenv(nativeGuardCanonical) == "1" || workerMode
+	projectID, kanameOrigin := "project-a", "https://kaname.test"
+	deliveryKeyID := "native-fixture-issuer"
+	identity := testworkload.Identity{
+		Issuer: "https://kaname.test/federation", FederationAudience: "https://kaname.test/federation",
+		VaultAudience: plan.VaultAudience, SubjectID: "service_account:native-fixture",
+	}
+	authorityFile, hasAuthority := os.LookupEnv(testworkload.AuthorityEnv)
+	identityFile, hasIdentity := os.LookupEnv(testworkload.IdentityEnv)
+	if hasAuthority || hasIdentity {
+		authority, enrolled, err := testworkload.ReadKaname(authorityFile, identityFile)
+		if !workerMode || err != nil || authority.AccountID != profile.Namespace || authority.ApplicationID != profile.ServiceAccount {
+			t.Fatal("live Kaname enrolment does not match the installed native workload namespace and ServiceAccount")
+		}
+		if _, err := authority.ReadJWKSCA(); err != nil {
+			t.Fatal("live Kaname enrolment has no valid issuer trust pin")
+		}
+		projectID, kanameOrigin, identity = authority.ProjectID, authority.KanameIssuer, enrolled
+		deliveryKeyID = identity.OAuthClientID
+		plan.DirectDelivery.SubjectTokenAudience = testworkload.ProfileAudience
+		plan.VaultAudience = identity.VaultAudience
+	}
 	if canonical {
-		setCanonicalNativeGuardConfig(t, &cfg, target, plan)
+		setCanonicalNativeGuardConfig(t, &cfg, target, plan, projectID)
 		address = cfg.Key.Address
 	}
 
@@ -223,7 +245,7 @@ func nativeGuardLaunch(t *testing.T) (*ApprovedLaunch, nativeGuardRelease, nativ
 		worker.verifyLaunch(t, image, argv)
 	}
 	direct := plan.DirectDelivery
-	direct.FederationTokenAudience = "https://kaname.test/federation"
+	direct.FederationTokenAudience = identity.FederationAudience
 	plan.LaunchPlanDigest, err = FederatedLaunchPlanDigest(image, cfg.CarrierImage, plan.Render, argv, *direct, plan.VaultAudience)
 	if err != nil {
 		t.Fatal("cannot derive the native Guard federated launch digest")
@@ -251,9 +273,9 @@ func nativeGuardLaunch(t *testing.T) (*ApprovedLaunch, nativeGuardRelease, nativ
 				ProfileID: plan.ProfileID, ProfileDigest: plan.ProfileDigest, LaunchPlanDigest: plan.LaunchPlanDigest,
 				AssignmentGeneration: strconv.FormatInt(plan.Scope.AssignmentGeneration, 10), Revision: strconv.FormatInt(plan.Scope.SpecRevision, 10),
 			},
-			KanameOrigin: "https://kaname.test", VaultOrigin: vaultOrigin,
-			Issuer: direct.FederationTokenAudience, SubjectTokenAudience: direct.SubjectTokenAudience, VaultAudience: plan.VaultAudience,
-			KeyID: "native-fixture-issuer", SubjectID: "service_account:native-fixture",
+			KanameOrigin: kanameOrigin, VaultOrigin: vaultOrigin,
+			Issuer: identity.Issuer, SubjectTokenAudience: direct.SubjectTokenAudience, VaultAudience: plan.VaultAudience,
+			KeyID: deliveryKeyID, SubjectID: identity.SubjectID,
 			Bindings: deliveryBindings,
 		},
 		PodUIDFile:    workloaddelivery.InputMount + "/" + workloaddelivery.PodUIDFileName,
@@ -323,10 +345,10 @@ func nativeGuardLaunch(t *testing.T) (*ApprovedLaunch, nativeGuardRelease, nativ
 	}, joined
 }
 
-func setCanonicalNativeGuardConfig(t *testing.T, cfg *Config, target *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) {
+func setCanonicalNativeGuardConfig(t *testing.T, cfg *Config, target *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan, projectID string) {
 	t.Helper()
 	cfg.Key.InstallationID, cfg.Key.OwnerID, cfg.Key.TargetID = "installation-a", "effect-a", "target-a"
-	cfg.Key.Address.ProjectID, cfg.ComponentID = "project-a", "web"
+	cfg.Key.Address.ProjectID, cfg.ComponentID = projectID, "web"
 	target.Target.Address.ProjectId = cfg.Key.Address.ProjectID
 	component := target.Current.Spec.Components[0]
 	component.ComponentId = cfg.ComponentID
