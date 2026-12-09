@@ -157,6 +157,7 @@ func testJoinedScopedPlanNative(t *testing.T, includeProfile bool) {
 	coordinator, err := workloadobservation.NewGuardCoordinator(workloadobservation.GuardCoordinatorConfig{
 		Key: key, ClusterID: kube.Object.ClusterID, ComponentID: joinedComponent, ControllerID: joinedController,
 		Endpoint: endpoint, Slots: 2, Targets: joinedEffectTargetReader{controller: svc.Controller, trace: trace}, Journal: journal, Graph: graph,
+		RenderTarget: includeProfile,
 		Selectors: func(target workloadobservation.ObservationTarget, read workloadobservation.GuardReadScope) ([]string, error) {
 			selection, err := scopedeffect.SelectionFor(key, target)
 			if err != nil {
@@ -370,6 +371,13 @@ func testJoinedScopedPlanNative(t *testing.T, includeProfile bool) {
 	window, err := openings.VerifyGuardOpeningsForRequest(time.Now(), opened, verifiedReq, proofDigest)
 	if err != nil || window.Len() != len(steps) {
 		t.Fatalf("Guard cannot verify the returned bracket: %v", err)
+	}
+	if includeProfile {
+		render := window.RenderTarget()
+		if window.Target().RenderTargetDigest == "" || render.GetCurrent().GetSpec() == nil ||
+			render.GetCurrent().GetSpecDigest() != baselineTarget.GetCurrent().GetSpecDigest() {
+			t.Fatal("Profile window lost the exact signed deployment render input")
+		}
 	}
 	result, err := planClient.Read(t.Context(), compact, workloadobservation.PlanOpeningSet{
 		Before: opened.Openings[layout.Before-1], Material: opened.Openings[layout.Material-1], After: opened.Openings[layout.After-1],
