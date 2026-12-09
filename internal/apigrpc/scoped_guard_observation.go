@@ -5,6 +5,7 @@ package apigrpc
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -103,6 +104,7 @@ func (h *ScopedObservationHandler) serveGuardObservation(w http.ResponseWriter, 
 		observationFailure(w, http.StatusServiceUnavailable)
 		return
 	}
+	transportKey, _ := r.TLS.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
 	var result any
 	var err error
 	if r.RequestURI == ObservationBeginPath {
@@ -111,8 +113,9 @@ func (h *ScopedObservationHandler) serveGuardObservation(w http.ResponseWriter, 
 			observationFailure(w, http.StatusBadRequest)
 			return
 		}
-		slot := peer.slots[input.Slot].Guard
-		if slot == nil {
+		installed := peer.slots[input.Slot]
+		slot := installed.Guard
+		if slot == nil || installed.Openings.UsesSigningKey(transportKey) {
 			observationFailure(w, http.StatusForbidden)
 			return
 		}
@@ -132,8 +135,9 @@ func (h *ScopedObservationHandler) serveGuardObservation(w http.ResponseWriter, 
 			observationFailure(w, http.StatusBadRequest)
 			return
 		}
-		slot := peer.slots[input.Slot].Guard
-		if slot == nil {
+		installed := peer.slots[input.Slot]
+		slot := installed.Guard
+		if slot == nil || installed.Openings.UsesSigningKey(transportKey) {
 			observationFailure(w, http.StatusForbidden)
 			return
 		}

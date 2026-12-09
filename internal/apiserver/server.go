@@ -45,16 +45,17 @@ type Config struct {
 // PublicAuthority must be the authority used to construct Service.
 // ControllerVerifier must authenticate with PrivateAuthority.
 type Dependencies struct {
-	Service                *service.Service
-	PublicAuthority        access.Authority
-	VaultCredentials       apihttp.VaultCredentialBinder
-	PrivateAuthority       access.Authority
-	ControllerVerifier     apigrpc.ControllerVerifier
-	CheckReadiness         func(context.Context) (database, durability error)
-	Metrics                http.Handler
-	PublicMetrics          *apihttp.Metrics
-	PrivateMetrics         *grpcsrv.ServerLatency
-	ScopedObservationSlots []apigrpc.ScopedObservationSlot
+	Service                 *service.Service
+	PublicAuthority         access.Authority
+	VaultCredentials        apihttp.VaultCredentialBinder
+	PrivateAuthority        access.Authority
+	ControllerVerifier      apigrpc.ControllerVerifier
+	CheckReadiness          func(context.Context) (database, durability error)
+	Metrics                 http.Handler
+	PublicMetrics           *apihttp.Metrics
+	PrivateMetrics          *grpcsrv.ServerLatency
+	ScopedObservationSlots  []apigrpc.ScopedObservationSlot
+	ScopedObservationGuards []ScopedObservationGuard
 }
 
 // ErrShutdownTimeout reports expiry of the shared listener drain budget.
@@ -91,8 +92,12 @@ func New(cfg Config, deps Dependencies) (*Server, error) {
 	if err != nil {
 		return nil, errors.New("could not register public API")
 	}
+	slots, err := installScopedObservationGuards(controller, deps.ScopedObservationSlots, deps.ScopedObservationGuards)
+	if err != nil {
+		return nil, err
+	}
 	var scoped *apigrpc.ScopedObservationHandler
-	if len(deps.ScopedObservationSlots) != 0 {
+	if len(slots) != 0 {
 		scoped, err = apigrpc.NewScopedObservationHandler(deps.ControllerVerifier, func(ctx context.Context, target workloadobservation.ObservationTarget) error {
 			return controller.ConfirmScopedWorkloadObservation(ctx, service.ScopedWorkloadObservationTarget{
 				Address: target.Scope.Address, ControllerID: target.ControllerID, WorkloadTargetID: target.WorkloadTargetID,
@@ -100,7 +105,7 @@ func New(cfg Config, deps Dependencies) (*Server, error) {
 				NormalizationVersion: target.NormalizationVersion, SpecDigest: target.SpecDigest,
 				ProtectedTargetsDigest: target.Scope.ProtectedTargetsDigest, TrustedBuildDigest: target.TrustedBuildDigest,
 			})
-		}, deps.ScopedObservationSlots)
+		}, slots)
 		if err != nil {
 			return nil, err
 		}

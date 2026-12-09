@@ -15,6 +15,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/vaultpath"
 	"github.com/PRO-Robotech/iori/internal/workloadfederation"
 	"github.com/PRO-Robotech/iori/internal/workloadgrant"
+	"github.com/PRO-Robotech/iori/internal/workloadobservation"
 )
 
 func TestVaultWorkloadRouteConfigurationSelectsExactServiceAccount(t *testing.T) {
@@ -177,5 +178,38 @@ func TestScopedVaultWorkloadRouteRequiresDriverAndDeploymentAtStartup(t *testing
 	if server, release, err := OpenVaultWorkloadRouteWithScopedObserver(t.Context(), path, observe); server != nil || release != nil || err == nil ||
 		!strings.Contains(err.Error(), "requires a Deployment guard") {
 		t.Fatalf("Job mode did not fail before listener material was loaded: %v", err)
+	}
+}
+
+func TestRemoteVaultWorkloadRouteRequiresProfileAndCompleteReadback(t *testing.T) {
+	const base = `{
+		"version":1,
+		"installationId":"fixture",
+		"timeout":"2s",
+		"callerUri":"spiffe://fixture.test/delivery",
+		"kaname":{"serviceAccountClients":{"federation-key":"service-account"}},
+		"observation":{"serviceAccountId":"service-account","clientId":"federation-key"}
+	}`
+	dir := protectedFixtureDir(t)
+	plain := writeFile(t, dir, "base-route.json", []byte(base), 0400)
+	configured := writeFile(t, dir, "remote-route.json", []byte(strings.Replace(base,
+		`"observation":`, `"scopedObservation":{"slot":"slot-a"},"observation":`, 1)), 0400)
+	if _, _, err := OpenVaultWorkloadRoute(t.Context(), configured); err == nil ||
+		!strings.Contains(err.Error(), "both its installed profile and owner readback") {
+		t.Fatalf("requested remote scope fell back to the ordinary route: %v", err)
+	}
+	if _, _, err := OpenVaultWorkloadRouteWithRemoteScopedReadback(t.Context(), configured, nil); err == nil ||
+		!strings.Contains(err.Error(), "requires complete owner readback") {
+		t.Fatalf("remote route started without its owner readback: %v", err)
+	}
+	readback := func(context.Context, workloadobservation.VerifiedGuardOpenings, []string, workloadgrant.Request) (
+		*workloadfederation.DeliveryApproval, []workloadobservation.ObservationOutcome, error,
+	) {
+		t.Fatal("incomplete remote configuration called owner readback")
+		return nil, nil, nil
+	}
+	if _, _, err := OpenVaultWorkloadRouteWithRemoteScopedReadback(t.Context(), plain, readback); err == nil ||
+		!strings.Contains(err.Error(), "both its installed profile and owner readback") {
+		t.Fatalf("remote route started without its installed profile: %v", err)
 	}
 }

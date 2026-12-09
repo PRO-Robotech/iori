@@ -14,6 +14,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/apigrpc"
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
+	"github.com/PRO-Robotech/iori/internal/apiserver"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -104,6 +105,7 @@ type scopedObservationSlot struct {
 	OwnerURI string                         `json:"ownerUri"`
 	Target   scopedObservationTarget        `json:"target"`
 	Opening  scopedObservationOpeningConfig `json:"opening"`
+	Guard    *scopedObservationGuardConfig  `json:"guard,omitempty"`
 }
 
 type scopedObservationTarget struct {
@@ -125,37 +127,37 @@ func (t scopedObservationTarget) pin() workloadobservation.ObservationOpeningSco
 	}
 }
 
-func (c Config) loadScopedObservation(ctx context.Context, loaded apiruntime.Config) (_ []apigrpc.ScopedObservationSlot, _ func() error, err error) {
+func (c Config) loadScopedObservation(ctx context.Context, loaded apiruntime.Config) (_ []apigrpc.ScopedObservationSlot, _ []apiserver.ScopedObservationGuard, _ func() error, err error) {
 	profile := c.Runtime.ScopedObservation
 	if profile == nil {
-		return nil, func() error { return nil }, nil
+		return nil, nil, func() error { return nil }, nil
 	}
 	if loaded.Vault.Protected == nil || loaded.Controllers == nil || len(profile.Slots) == 0 ||
 		profile.Journal.Slots <= 0 || profile.Journal.Slots > walauthority.MaxObservationSlots ||
 		!jwsv1.ValidID(profile.Journal.WriterCommonName) || profile.Journal.WriterCommonName == "root" {
-		return nil, nil, errors.New("scoped observation requires a protected workload profile, a dedicated writer and installed slots")
+		return nil, nil, nil, errors.New("scoped observation requires a protected workload profile, a dedicated writer and installed slots")
 	}
 	seed, err := readMaterial(profile.OpeningSeedFile, ed25519.SeedSize, true)
 	defer clear(seed)
 	if err != nil || len(seed) != ed25519.SeedSize {
-		return nil, nil, errors.New("invalid scoped observation signing seed")
+		return nil, nil, nil, errors.New("invalid scoped observation signing seed")
 	}
 	signingKey := ed25519.NewKeyFromSeed(seed)
 	defer clear(signingKey)
 	writerConfig, err := profile.Journal.Quorum.etcdConfig(c.InstallationID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	credentials, err := c.scopedObservationTLSCredentials(loaded)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := checkScopedObservationWriter(credentials, writerConfig.ClientCertificate, profile.Journal.WriterCommonName); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	journal, err := walauthority.NewEtcdObservationJournal(writerConfig, profile.Journal.Prefix, uint8(profile.Journal.Slots))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer func() {
 		if err != nil {
@@ -166,22 +168,24 @@ func (c Config) loadScopedObservation(ctx context.Context, loaded apiruntime.Con
 	proofKeys := c.scopedObservationProofKeys(loaded, append(credentials, writerConfig.ClientCertificate))
 	receiptOwners := make(map[string]workloadobservation.ReceiptOwner)
 	slots := make([]apigrpc.ScopedObservationSlot, 0, len(profile.Slots))
+	guards := make([]apiserver.ScopedObservationGuard, 0)
+	deliveryKeys := make(map[string]VaultRoleKey)
 	firstOpening := profile.Slots[0].Opening
 	for i, slot := range profile.Slots {
 		scope := slot.Target.pin()
 		if err := slot.checkProfile(ctx, loaded); err != nil {
-			return nil, nil, fmt.Errorf("scoped observation slot %d: %w", i, err)
+			return nil, nil, nil, fmt.Errorf("scoped observation slot %d: %w", i, err)
 		}
 		trust, public, err := slot.Opening.load(c.InstallationID, scope)
 		if err != nil {
-			return nil, nil, fmt.Errorf("scoped observation slot %d: %w", i, err)
+			return nil, nil, nil, fmt.Errorf("scoped observation slot %d: %w", i, err)
 		}
 		if trust.Authority != journal.Authority() || !public.Equal(signingKey.Public()) {
-			return nil, nil, fmt.Errorf("scoped observation slot %d has a different configured journal or issuer key", i)
+			return nil, nil, nil, fmt.Errorf("scoped observation slot %d has a different configured journal or issuer key", i)
 		}
 		if trust.Issuer != firstOpening.IssuerURI || trust.KeyID != firstOpening.KeyID || trust.Issuer == slot.Profile.PeerURI ||
 			proofKeys[slot.Opening.PublicKey] {
-			return nil, nil, fmt.Errorf("scoped observation slot %d requires a dedicated opening issuer and key", i)
+			return nil, nil, nil, fmt.Errorf("scoped observation slot %d requires a dedicated opening issuer and key", i)
 		}
 
 		owner := workloadobservation.ReceiptOwner{Role: workloadobservation.ReceiptEffectRole, Identity: slot.OwnerURI}
@@ -189,38 +193,63 @@ func (c Config) loadScopedObservation(ctx context.Context, loaded apiruntime.Con
 		for _, step := range slot.Opening.Steps {
 			receiptOwner := workloadobservation.ReceiptOwner{Role: workloadobservation.ReceiptRole(step.Role), Identity: step.OwnerURI}
 			if known, exists := receiptOwners[step.PublicKey]; proofKeys[step.PublicKey] || (exists && known != receiptOwner) {
-				return nil, nil, fmt.Errorf("scoped observation slot %d requires separate receipt keys for each owner role", i)
+				return nil, nil, nil, fmt.Errorf("scoped observation slot %d requires separate receipt keys for each owner role", i)
 			}
 			receiptOwners[step.PublicKey] = receiptOwner
 			foundEffect = foundEffect || receiptOwner == owner
 		}
 		if !foundEffect {
-			return nil, nil, fmt.Errorf("scoped observation slot %d has no step for its installed Effect owner", i)
+			return nil, nil, nil, fmt.Errorf("scoped observation slot %d has no step for its installed Effect owner", i)
 		}
 		signer, err := workloadobservation.NewObservationOpeningSigner(trust, signingKey)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		verifier, err := workloadobservation.NewObservationOpeningVerifier(trust, public)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
+		}
+		if slot.Guard != nil {
+			proofKey := slot.Guard.Proof.Key
+			prior, known := deliveryKeys[proofKey.PublicKey]
+			if proofKey.PublicKey == slot.Opening.PublicKey || proofKeys[proofKey.PublicKey] || (known && prior != proofKey) {
+				return nil, nil, nil, errors.New("scoped Guard operation proof requires its own delivery signer")
+			}
+			deliveryKeys[proofKey.PublicKey] = proofKey
+			guard, err := slot.loadGuard(ctx, loaded, trust, journal, uint8(profile.Journal.Slots))
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("scoped observation Guard slot %d: %w", i, err)
+			}
+			guards = append(guards, guard)
 		}
 		slots = append(slots, apigrpc.ScopedObservationSlot{
 			ID: slot.ID, Profile: slot.Profile, Owner: owner, Openings: verifier, Signer: signer, Journal: journal,
 		})
 	}
-	return slots, journal.Close, nil
+	for key := range deliveryKeys {
+		if _, used := receiptOwners[key]; used {
+			return nil, nil, nil, errors.New("scoped Guard operation proof and owner receipts require separate signing keys")
+		}
+	}
+	return slots, guards, journal.Close, nil
 }
 
 func (s scopedObservationSlot) checkProfile(ctx context.Context, loaded apiruntime.Config) error {
-	if !jwsv1.ValidID(s.ID) || !s.Profile.Valid() || !ownerhttp.ValidPeerURI(s.Profile.PeerURI) || !ownerhttp.ValidPeerURI(s.OwnerURI) ||
-		s.Profile.AccountID != s.Target.AccountID || s.Profile.SubjectID != "service_account:"+s.Target.ControllerID ||
-		loaded.PrivateKaname.ServiceAccountClients[s.Profile.ClientID] != s.Target.ControllerID {
-		return errors.New("Effect credential requires its exact slot, account, subject and Kaname client")
+	if !jwsv1.ValidID(s.ID) || !ownerhttp.ValidPeerURI(s.OwnerURI) {
+		return errors.New("scoped Effect credential requires its exact slot and receipt owner")
 	}
-	current, found, err := loaded.Controllers.ReadControllerProfile(ctx, s.Profile.PeerURI)
-	if err != nil || !found || current != s.Profile || ctx.Err() != nil {
-		return errors.New("Effect credential does not match the installed controller profile")
+	return checkScopedObservationProfile(ctx, loaded, s.Profile, s.Target)
+}
+
+func checkScopedObservationProfile(ctx context.Context, loaded apiruntime.Config, profile apigrpc.ControllerProfile, target scopedObservationTarget) error {
+	if !profile.Valid() || !ownerhttp.ValidPeerURI(profile.PeerURI) || profile.AccountID != target.AccountID ||
+		profile.SubjectID != "service_account:"+target.ControllerID ||
+		loaded.PrivateKaname.ServiceAccountClients[profile.ClientID] != target.ControllerID {
+		return errors.New("scoped credential requires its exact account, subject and Kaname client")
+	}
+	current, found, err := loaded.Controllers.ReadControllerProfile(ctx, profile.PeerURI)
+	if err != nil || !found || current != profile || ctx.Err() != nil {
+		return errors.New("scoped credential does not match the installed controller profile")
 	}
 	return nil
 }

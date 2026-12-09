@@ -30,7 +30,7 @@ import (
 
 func TestScopedObservationLoadPinsConfiguredIdentityAndJournal(t *testing.T) {
 	config, loaded := scopedObservationTestConfig(t)
-	scoped, closeScoped, err := config.loadScopedObservation(t.Context(), loaded)
+	scoped, guards, closeScoped, err := config.loadScopedObservation(t.Context(), loaded)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +40,7 @@ func TestScopedObservationLoadPinsConfiguredIdentityAndJournal(t *testing.T) {
 		}
 	})
 	first := config.Runtime.ScopedObservation.Slots[0]
-	if len(scoped) != 1 || scoped[0].ID != first.ID || scoped[0].Profile != first.Profile || scoped[0].Owner.Identity != first.OwnerURI ||
+	if len(scoped) != 1 || len(guards) != 0 || scoped[0].ID != first.ID || scoped[0].Profile != first.Profile || scoped[0].Owner.Identity != first.OwnerURI ||
 		scoped[0].Signer == nil || scoped[0].Openings == nil {
 		t.Fatal("API lost an installed slot or credential")
 	}
@@ -50,7 +50,7 @@ func TestScopedObservationLoadPinsConfiguredIdentityAndJournal(t *testing.T) {
 	}
 
 	config.Runtime.ScopedObservation = nil
-	if slots, release, err := config.loadScopedObservation(t.Context(), apiruntime.Config{}); err != nil || len(slots) != 0 || release() != nil {
+	if slots, guards, release, err := config.loadScopedObservation(t.Context(), apiruntime.Config{}); err != nil || len(slots) != 0 || len(guards) != 0 || release() != nil {
 		t.Fatalf("disabled feature had runtime dependencies: %v", err)
 	}
 }
@@ -89,8 +89,8 @@ func TestScopedObservationLoadRejectsWrongTrustOrWriter(t *testing.T) {
 			profile.Slots[0].Opening.Steps = slices.Clone(profile.Slots[0].Opening.Steps)
 			changed.Runtime.ScopedObservation = &profile
 			tt.change(&changed, &profile.Slots[0])
-			scoped, release, err := changed.loadScopedObservation(t.Context(), loaded)
-			if err == nil || len(scoped) != 0 || release != nil {
+			scoped, guards, release, err := changed.loadScopedObservation(t.Context(), loaded)
+			if err == nil || len(scoped) != 0 || len(guards) != 0 || release != nil {
 				t.Fatalf("invalid configuration yielded a scoped authority: %v", err)
 			}
 		})

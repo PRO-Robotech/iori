@@ -74,6 +74,7 @@ type Config struct {
 	Maintenance              *MaintenanceConfig
 	VaultProjectionAuthority *VaultProjectionAuthorityConfig
 	ScopedObservationSlots   []apigrpc.ScopedObservationSlot
+	ScopedObservationGuards  []apiserver.ScopedObservationGuard
 }
 
 // TrustedBuildTransitionConfig separates physical owner proof keys and the
@@ -253,7 +254,7 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 	}
 	host, err := apiserver.New(cfg.Listeners, apiserver.Dependencies{
 		Service: svc, PublicAuthority: public, PrivateAuthority: worker, ControllerVerifier: controller,
-		VaultCredentials: vaultCredentials, ScopedObservationSlots: cfg.ScopedObservationSlots,
+		VaultCredentials: vaultCredentials, ScopedObservationSlots: cfg.ScopedObservationSlots, ScopedObservationGuards: cfg.ScopedObservationGuards,
 		CheckReadiness: probeStore.CheckReadiness,
 		Metrics:        promhttp.HandlerFor(metrics, promhttp.HandlerOpts{}), PublicMetrics: publicMetrics, PrivateMetrics: privateMetrics,
 	})

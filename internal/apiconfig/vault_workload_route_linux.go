@@ -14,7 +14,6 @@ import (
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
-	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/vaultpath"
@@ -37,6 +36,7 @@ type vaultWorkloadRouteConfiguration struct {
 	ObservationKVMount string                       `json:"observationKvMount,omitempty"`
 	Database           Database                     `json:"database"`
 	WAL                WALConfig                    `json:"wal"`
+	ScopedObservation  *vaultWorkloadRemoteScope    `json:"scopedObservation,omitempty"`
 }
 
 type vaultWorkloadRouteProof struct {
@@ -75,7 +75,7 @@ func loadVaultWorkloadRouteConfiguration(path string) (vaultWorkloadRouteConfigu
 // installs its own live observation authorities and opens the shared durable
 // attempt ledger before returning the listener.
 func OpenVaultWorkloadRoute(ctx context.Context, path string) (*http.Server, func(), error) {
-	return openVaultWorkloadRoute(ctx, path, nil)
+	return openVaultWorkloadRoute(ctx, path, nil, nil)
 }
 
 // OpenVaultWorkloadRouteWithScopedObserver explicitly installs the caller-owned
@@ -85,15 +85,31 @@ func OpenVaultWorkloadRouteWithScopedObserver(ctx context.Context, path string, 
 	if observe == nil {
 		return nil, nil, errors.New("scoped Deployment guard requires an observation driver")
 	}
-	return openVaultWorkloadRoute(ctx, path, observe)
+	return openVaultWorkloadRoute(ctx, path, observe, nil)
 }
 
-func openVaultWorkloadRoute(ctx context.Context, path string, scoped workloadfederation.ScopedGuardObserve) (*http.Server, func(), error) {
+// OpenVaultWorkloadRouteWithRemoteScopedReadback installs a Deployment Guard
+// with complete signed owner readback and a separate private Iori identity.
+func OpenVaultWorkloadRouteWithRemoteScopedReadback(ctx context.Context, path string,
+	readback workloadfederation.RemoteScopedDeploymentReadback,
+) (*http.Server, func(), error) {
+	if readback == nil {
+		return nil, nil, errors.New("remote scoped Deployment Guard requires complete owner readback")
+	}
+	return openVaultWorkloadRoute(ctx, path, nil, readback)
+}
+
+func openVaultWorkloadRoute(ctx context.Context, path string, scoped workloadfederation.ScopedGuardObserve,
+	readback workloadfederation.RemoteScopedDeploymentReadback,
+) (*http.Server, func(), error) {
 	cfg, err := loadVaultWorkloadRouteConfiguration(path)
 	if err != nil {
 		return nil, nil, err
 	}
-	if scoped != nil && cfg.Observation.Job != nil {
+	if (readback != nil) != (cfg.ScopedObservation != nil) {
+		return nil, nil, errors.New("remote scoped workload observation requires both its installed profile and owner readback")
+	}
+	if (scoped != nil || readback != nil) && cfg.Observation.Job != nil {
 		return nil, nil, errors.New("scoped workload observation requires a Deployment guard")
 	}
 	server, err := cfg.listener()
@@ -139,8 +155,14 @@ func openVaultWorkloadRoute(ctx context.Context, path string, scoped workloadfed
 	if err != nil {
 		return nil, nil, err
 	}
-	guardObservation, closeObservation, err := cfg.openGuardObservation(route.Endpoint, observationEndpoint,
-		reservedPeers, identities, scoped)
+	var guardObservation vaultpath.WorkloadProjectionReader
+	var remoteObservation vaultpath.ScopedWorkloadProjectionReader
+	closeObservation := func() {}
+	if readback != nil {
+		remoteObservation, err = cfg.openRemoteGuardObservation(route.Endpoint, observationEndpoint, reservedPeers, identities, readback)
+	} else {
+		guardObservation, closeObservation, err = cfg.openGuardObservation(route.Endpoint, observationEndpoint, reservedPeers, identities, scoped)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -162,7 +184,11 @@ func openVaultWorkloadRoute(ctx context.Context, path string, scoped workloadfed
 		_ = authority.Close()
 		closeObservation()
 	})
-	server.Handler, err = vaultpath.NewWorkloadHandler(route, authority, verifier, guardObservation, ledger)
+	if remoteObservation != nil {
+		server.Handler, err = vaultpath.NewScopedWorkloadHandler(route, authority, verifier, remoteObservation, ledger)
+	} else {
+		server.Handler, err = vaultpath.NewWorkloadHandler(route, authority, verifier, guardObservation, ledger)
+	}
 	if err != nil {
 		release()
 		return nil, nil, err
@@ -178,16 +204,7 @@ func (cfg vaultWorkloadRouteConfiguration) openGuardObservation(guard, observati
 		if err := cfg.Observation.validate(cfg.InstallationID, cfg.KanameIssuer, observation, budget); err != nil {
 			return nil, nil, err
 		}
-		slot := cfg.Observation.Slot
-		config := workloadfederation.ScopedGuardRouteConfig{
-			Observation: workloadfederation.ObservationInstallation{InstallationID: cfg.InstallationID,
-				ClusterID: slot.ClusterID, FederationAudience: cfg.KanameIssuer, Vault: observation},
-			Address: store.Address{AccountID: slot.AccountID, ProjectID: slot.ProjectID,
-				ApplicationID: slot.ApplicationID, EnvironmentID: slot.EnvironmentID},
-			TargetID: cfg.Observation.TargetID, ComponentID: slot.ComponentID,
-			NamespaceUID: slot.NamespaceUID, ServiceAccountUID: slot.ServiceAccountUID, DeploymentUID: slot.DeploymentUID,
-		}
-		observer, err := workloadfederation.NewScopedWorkloadRouteObserver(guard, config, scoped)
+		observer, err := workloadfederation.NewScopedWorkloadRouteObserver(guard, cfg.scopedRouteConfig(observation), scoped)
 		if err != nil {
 			return nil, nil, err
 		}

@@ -142,11 +142,12 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure Vault authorities: %w", err)
 	}
-	scoped, closeScoped, err := config.loadScopedObservation(ctx, loaded)
+	scoped, guards, closeScoped, err := config.loadScopedObservation(ctx, loaded)
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure scoped workload observation: %w", err)
 	}
 	loaded.ScopedObservationSlots = scoped
+	loaded.ScopedObservationGuards = guards
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, closeScoped())
