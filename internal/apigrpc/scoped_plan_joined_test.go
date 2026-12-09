@@ -29,9 +29,11 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/scopedeffect"
 	"github.com/PRO-Robotech/iori/internal/scopedplan"
+	"github.com/PRO-Robotech/iori/internal/scopedprofile"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -47,14 +49,28 @@ import (
 )
 
 const (
-	joinedPlanReader    = "spiffe://site.test/plan-reader"
-	joinedPlanEndpoint  = "spiffe://site.test/plan-owner"
-	joinedPlanClaimPeer = "spiffe://site.test/plan-claim"
-	joinedPlanEffect    = "spiffe://site.test/plan-to-effect"
-	joinedPlanReceipt   = "spiffe://site.test/plan-receipt"
+	joinedPlanReader     = "spiffe://site.test/plan-reader"
+	joinedPlanEndpoint   = "spiffe://site.test/plan-owner"
+	joinedPlanClaimPeer  = "spiffe://site.test/plan-claim"
+	joinedPlanEffect     = "spiffe://site.test/plan-to-effect"
+	joinedPlanReceipt    = "spiffe://site.test/plan-receipt"
+	joinedProfileReader  = "spiffe://site.test/profile-reader"
+	joinedProfileServer  = "spiffe://site.test/profile-owner"
+	joinedProfileClaim   = "spiffe://site.test/profile-claim"
+	joinedProfileReceipt = "spiffe://site.test/profile-receipt"
+	joinedProfileStep    = 4
 )
 
 func TestJoinedScopedPlanNative(t *testing.T) {
+	testJoinedScopedPlanNative(t, false)
+}
+
+func TestJoinedScopedProfileNative(t *testing.T) {
+	testJoinedScopedPlanNative(t, true)
+}
+
+func testJoinedScopedPlanNative(t *testing.T, includeProfile bool) {
+	t.Helper()
 	if os.Getenv("IORI_TEST_NATIVE_EFFECT_KUBE_DIR") == "" {
 		t.Skip("set IORI_TEST_NATIVE_EFFECT_KUBE_DIR to the isolated native K3s fixture")
 	}
@@ -90,11 +106,20 @@ func TestJoinedScopedPlanNative(t *testing.T) {
 	effectSigner, effectReceipt := joinedPlanReceiptPair(t, effectOwner, "effect-key", 30)
 	planSigner, planReceipt := joinedPlanReceiptPair(t, planOwner, "plan-key", 31)
 	layout := workloadobservation.PlanOpeningLayout{Before: 1, Material: 2, After: 3}
-	graph, err := workloadobservation.NewObservationGraph(joinedInstallation, joinedGuard, []workloadobservation.ObservationStep{
+	profileLayout := workloadobservation.ProfileOpeningLayout{After: layout.After, Profile: joinedProfileStep}
+	profileOwner := workloadobservation.ReceiptOwner{Role: workloadobservation.ReceiptProfileRole, Identity: joinedProfileReceipt}
+	steps := []workloadobservation.ObservationStep{
 		{Verifier: effectReceipt},
 		{Verifier: planReceipt, Predecessors: []uint16{layout.Before}},
 		{Verifier: effectReceipt, Predecessors: []uint16{layout.Material}},
-	})
+	}
+	var profileSigner *workloadobservation.OwnerReceiptSigner
+	if includeProfile {
+		var profileReceipt *workloadobservation.OwnerReceiptVerifier
+		profileSigner, profileReceipt = joinedPlanReceiptPair(t, profileOwner, "profile-key", 34)
+		steps = append(steps, workloadobservation.ObservationStep{Verifier: profileReceipt, Predecessors: []uint16{profileLayout.After}})
+	}
+	graph, err := workloadobservation.NewObservationGraph(joinedInstallation, joinedGuard, steps)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +167,12 @@ func TestJoinedScopedPlanNative(t *testing.T) {
 				return nil, err
 			}
 			material, err := workloadobservation.GuardSelectorDigest(layout.Material, planOwner, target, read)
-			return []string{effect, material, effect}, err
+			selectors := []string{effect, material, effect}
+			if err != nil || !includeProfile {
+				return selectors, err
+			}
+			profile, err := workloadobservation.GuardSelectorDigest(profileLayout.Profile, profileOwner, target, read)
+			return append(selectors, profile), err
 		},
 	})
 	if err != nil {
@@ -163,6 +193,13 @@ func TestJoinedScopedPlanNative(t *testing.T) {
 	planClaimCert := certificate(106, x509.ExtKeyUsageClientAuth, joinedPlanClaimPeer)
 	planEffectCert := certificate(107, x509.ExtKeyUsageClientAuth, joinedPlanEffect)
 	effectAuthCert := certificate(108, x509.ExtKeyUsageClientAuth, joinedEffectAuth)
+	var profileClaimCert tls.Certificate
+	var profileClaimSlot *ScopedMetadataSlot
+	if includeProfile {
+		profileClaimCert = certificate(109, x509.ExtKeyUsageClientAuth, joinedProfileClaim)
+		profileClaimSlot = &ScopedMetadataSlot{PeerURI: joinedProfileClaim, OwnerURI: joinedProfileReceipt,
+			PeerKeySHA256: sha256.Sum256(profileClaimCert.Leaf.RawSubjectPublicKeyInfo)}
+	}
 	verifier, guardProfile, effectProfile := svc.Verifier(t, joinedGuard, joinedEffectAuth)
 	guardSlot := &ScopedGuardSlot{Profile: guardProfile,
 		Begin: func(ctx context.Context, compact string) (workloadobservation.GuardOpenings, error) {
@@ -186,7 +223,7 @@ func TestJoinedScopedPlanNative(t *testing.T) {
 		})
 	}, []ScopedObservationSlot{{ID: joinedSlot, Profile: effectProfile, Owner: effectOwner, Openings: openings, Signer: openingSigner,
 		Journal: journal, Guard: guardSlot, Plan: &ScopedMetadataSlot{PeerURI: joinedPlanClaimPeer, OwnerURI: joinedPlanReceipt,
-			PeerKeySHA256: sha256.Sum256(planClaimCert.Leaf.RawSubjectPublicKeyInfo)}}})
+			PeerKeySHA256: sha256.Sum256(planClaimCert.Leaf.RawSubjectPublicKeyInfo)}, ProfileClaim: profileClaimSlot}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,6 +314,37 @@ func TestJoinedScopedPlanNative(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var profileClient *scopedprofile.Client
+	if includeProfile {
+		profileClaims, err := NewObservationProfileClient(transport(origin, joinedAPI, profileClaimCert), joinedSlot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		identity, err := kubeobserve.NewProfileIdentityReader(kubeobserve.ProfileIdentityConfig{
+			ClusterID: kube.Object.ClusterID, Origin: kube.relayURL, RootCAs: kube.relayRoots, Timeout: vaultkv.MaxOperationTime,
+			Credentials: func(ctx context.Context) (string, error) {
+				trace.add("profile-kubernetes")
+				return "native-profile-test-relay", ctx.Err()
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		profileHandler, err := scopedprofile.NewHandler(scopedprofile.HandlerConfig{Key: key, Layout: profileLayout,
+			OwnerURI: joinedProfileReceipt, CallerURI: joinedProfileReader, Proofs: newProofVerifier(), Openings: openings,
+			Identity: identity, Claims: profileClaims, Signer: profileSigner, Timeout: vaultkv.MaxOperationTime})
+		if err != nil {
+			t.Fatal(err)
+		}
+		profileOrigin := startJoinedPlanHTTPS(t, profileHandler, certificate(110, x509.ExtKeyUsageServerAuth, joinedProfileServer), roots)
+		profileClient, err = scopedprofile.NewClient(scopedprofile.ClientConfig{
+			Transport: transport(profileOrigin, joinedProfileServer, certificate(111, x509.ExtKeyUsageClientAuth, joinedProfileReader)),
+			Key:       key, Layout: profileLayout, OwnerURI: joinedProfileReceipt, Proofs: newProofVerifier(), Openings: openings,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	before, err := svc.OrdinaryQuota(t.Context())
 	if err != nil || !before.Present {
@@ -300,7 +368,7 @@ func TestJoinedScopedPlanNative(t *testing.T) {
 	trace.expect(t, "opening-epoch", "guard-target", "begin")
 	proofDigest := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(compact)))
 	window, err := openings.VerifyGuardOpeningsForRequest(time.Now(), opened, verifiedReq, proofDigest)
-	if err != nil || window.Len() != 3 {
+	if err != nil || window.Len() != len(steps) {
 		t.Fatalf("Guard cannot verify the returned bracket: %v", err)
 	}
 	result, err := planClient.Read(t.Context(), compact, workloadobservation.PlanOpeningSet{
@@ -315,16 +383,36 @@ func TestJoinedScopedPlanNative(t *testing.T) {
 		t.Fatal("Plan readback did not preserve the canonical persisted approval")
 	}
 	if len(result.Outcomes) != 3 || result.Outcomes[0].Claim.Step != layout.Before || result.Outcomes[1].Claim.Step != layout.Material ||
-		result.Outcomes[2].Claim.Step != layout.After || window.VerifyOutcomes(time.Now(), result.Outcomes) != nil {
-		t.Fatal("Guard did not receive the complete ordered and verified Plan bracket")
+		result.Outcomes[2].Claim.Step != layout.After {
+		t.Fatal("Guard did not receive the complete ordered Plan bracket")
 	}
 	trace.expect(t, "claim", "fence", "kubernetes", "confirm", "live-authorization", "accepted", "fence",
 		"plan-claim", "plan-postgres", "plan-material", "claim", "fence", "kubernetes", "confirm", "live-authorization", "accepted", "fence")
-	if ok, err := guardClient.Seal(t.Context(), opened.CloseHandle, result.Outcomes); err != nil || !ok {
+	outcomes := result.Outcomes
+	if includeProfile {
+		profileOpenings := workloadobservation.ProfileOpeningSet{After: opened.Openings[profileLayout.After-1],
+			Profile: opened.Openings[profileLayout.Profile-1]}
+		if _, outcome, err := profileClient.Read(t.Context(), compact, profileOpenings, outcomes[0]); !errors.Is(err, ownerhttp.ErrInvalidRequest) || outcome.Receipt != "" {
+			t.Fatalf("Profile accepted an opening Effect receipt in place of the closing one: %v", err)
+		}
+		trace.expect(t)
+		profile, outcome, err := profileClient.Read(t.Context(), compact, profileOpenings, outcomes[2])
+		if err != nil || !profile.Matches || outcome.Claim.Step != profileLayout.Profile || outcome.Receipt == "" ||
+			profile.Identity != (scopedprofile.Identity{ClusterID: kube.Object.ClusterID, AccountID: key.Address.AccountID,
+				ApplicationID: key.Address.ApplicationID, NamespaceUID: kube.Object.NamespaceUID, ServiceAccountUID: kube.ServiceAccountUID}) {
+			t.Fatalf("native scoped Profile identity did not match the Plan proof: %+v, %v", profile, err)
+		}
+		trace.expect(t, "profile-claim", "profile-kubernetes")
+		outcomes = append(outcomes, outcome)
+	}
+	if err := window.VerifyOutcomes(time.Now(), outcomes); err != nil {
+		t.Fatalf("Guard did not receive the complete verified observation graph: %v", err)
+	}
+	if ok, err := guardClient.Seal(t.Context(), opened.CloseHandle, outcomes); err != nil || !ok {
 		t.Fatalf("native Guard Seal after Plan observation: %t, %v", ok, err)
 	}
 	trace.expect(t, "seal", "guard-target", "closing-epoch")
-	if ok, err := guardClient.Seal(t.Context(), opened.CloseHandle, result.Outcomes); ok || !errors.Is(err, ownerhttp.ErrUnavailable) {
+	if ok, err := guardClient.Seal(t.Context(), opened.CloseHandle, outcomes); ok || !errors.Is(err, ownerhttp.ErrUnavailable) {
 		t.Fatalf("replayed Plan seal confirmed: %t, %v", ok, err)
 	}
 	trace.expect(t, "seal-conflict")
@@ -332,8 +420,11 @@ func TestJoinedScopedPlanNative(t *testing.T) {
 	if finish.QuotaDebits-counters.QuotaDebits != 2 || finish.EffectChecks-counters.EffectChecks != 4 || finish.DeniedChecks != counters.DeniedChecks {
 		t.Fatalf("unexpected Guard quota or Effect authorization totals: before %+v, after %+v", counters, finish)
 	}
-	assertJoinedPlanPhysicalReads(t, kube)
+	assertJoinedPlanPhysicalReads(t, kube, includeProfile)
 	t.Log("native Plan approval under its restricted PostgreSQL login; two physical K3s reads and a single confirmed etcd seal")
+	if includeProfile {
+		t.Log("native Profile claimed the accepted closing Effect predecessor before reading Namespace and ServiceAccount identity")
+	}
 }
 
 type joinedPlanJournal struct{ effectJournalTrace }
@@ -342,21 +433,29 @@ func (j joinedPlanJournal) ClaimAfterAcceptance(ctx context.Context, window wala
 	binding [sha256.Size]byte, predecessors []walauthority.ObservationClaim) (walauthority.ObservationClaim, error) {
 	claim, err := j.EtcdObservationJournal.ClaimAfterAcceptance(ctx, window, step, binding, predecessors)
 	if err == nil {
-		j.trace.add("plan-claim")
+		if step == joinedProfileStep {
+			j.trace.add("profile-claim")
+		} else {
+			j.trace.add("plan-claim")
+		}
 	}
 	return claim, err
 }
 
-func assertJoinedPlanPhysicalReads(t *testing.T, kube *scopedEffectNativeKube) {
+func assertJoinedPlanPhysicalReads(t *testing.T, kube *scopedEffectNativeKube, includeProfile bool) {
 	t.Helper()
 	requests := kube.Requests()
-	want := []string{kube.namespacePath, kube.serviceAccountPath, kube.deploymentPath, kube.serviceAccountPath, kube.namespacePath}
-	if len(requests) != 2*len(want) {
-		t.Fatalf("native Plan bracket issued %d Kubernetes requests, want %d", len(requests), 2*len(want))
+	effect := []string{kube.namespacePath, kube.serviceAccountPath, kube.deploymentPath, kube.serviceAccountPath, kube.namespacePath}
+	want := append(append([]string(nil), effect...), effect...)
+	if includeProfile {
+		want = append(want, kube.namespacePath, kube.serviceAccountPath, kube.namespacePath)
+	}
+	if len(requests) != len(want) {
+		t.Fatalf("native observation issued %d Kubernetes requests, want %d", len(requests), len(want))
 	}
 	for i, request := range requests {
-		if request.Method != http.MethodGet || request.Path != want[i%len(want)] || request.Status != http.StatusOK || request.AuditID == "" {
-			t.Fatalf("unexpected native Plan Kubernetes request %d: %+v", i+1, request)
+		if request.Method != http.MethodGet || request.Path != want[i] || request.Status != http.StatusOK || request.AuditID == "" {
+			t.Fatalf("unexpected native Kubernetes request %d: %+v", i+1, request)
 		}
 		t.Logf("native Effect GET %d %s status=%d auditID=%s", i+1, request.Path, request.Status, request.AuditID)
 	}

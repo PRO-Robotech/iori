@@ -63,6 +63,8 @@ type scopedEffectNativeKube struct {
 	namespacePath      string
 	serviceAccountPath string
 	deploymentPath     string
+	relayURL           string
+	relayRoots         *x509.CertPool
 	mu                 sync.Mutex
 	requests           []scopedEffectNativeKubeRequest
 }
@@ -123,6 +125,7 @@ func openScopedEffectNativeKube(t *testing.T, record func(scopedEffectNativeKube
 	t.Cleanup(relay.Close)
 	relayRoots := x509.NewCertPool()
 	relayRoots.AddCert(relay.Certificate())
+	fixture.relayURL, fixture.relayRoots = relay.URL, relayRoots
 	fixture.Backend, err = kubeobserve.NewWorkloadFence(kubeobserve.WorkloadFenceConfig{
 		Config: kubeobserve.Config{Origin: relay.URL, RootCAs: relayRoots, Namespace: profile.Namespace,
 			MatchLabels: profile.SelectorLabels, Timeout: 3 * time.Second,
