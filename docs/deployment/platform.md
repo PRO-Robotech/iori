@@ -567,7 +567,9 @@ Iori резервирует шаг Plan только после того, как
 
 В Guard укажите `scopedObservation.profile.owner` с адресом Profile и TLS-парой Guard→Profile и укажите `scopedObservation.profile.step` из `layout.profile`. Guard передаёт в Profile исходное подписанное доказательство, два адресных открытия и квитанцию заключительного Effect. Profile начинает чтение после сверки принятой записи Effect. Подтверждённое несовпадение UID закрывает операцию отказом. Ошибка чтения Kubernetes делает проверку недоступной.
 
-Пакет v22 рендерит установку командой `workload-profile-owner` в `render-release-components.py`. Передайте Secret с материалами, имя готового ServiceAccount, Kubernetes audience и сетевой источник Guard через `--secret`, `--service-account`, `--kubernetes-token-audience` и `--peer`. Материалы монтируются под `/var/run/iori/workload-profile-owner`.
+Пакет v22 рендерит установку командой `workload-profile-owner` в `render-release-components.py`. Передайте Secret с материалами, имя готового ServiceAccount, Kubernetes audience и сетевой источник Guard через `--secret`, `--service-account`, `--kubernetes-token-audience` и `--peer`.
+
+В Secret задайте `config.json`, `tls.crt`, `tls.key`, `guard-ca.crt`, `coordinator-ca.crt`, `coordinator-client.crt`, `coordinator-client.key`, `kubernetes-ca.crt` и `receipt.seed`. В конфигурации ссылайтесь на эти файлы под `/var/run/iori/workload-profile-owner`. Kubernetes проецирует токен ServiceAccount в `/var/run/iori/workload-profile-owner/kubernetes-token`.
 
 ### Внешний исполнитель Deployment D6
 
