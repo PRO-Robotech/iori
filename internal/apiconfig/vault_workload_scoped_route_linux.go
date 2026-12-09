@@ -29,10 +29,11 @@ import (
 )
 
 type vaultWorkloadRemoteScope struct {
-	Slot    string                         `json:"slot"`
-	Opening scopedObservationOpeningConfig `json:"opening"`
-	Plan    scopedRemotePlan               `json:"plan"`
-	Profile scopedRemoteProfile            `json:"profile"`
+	Slot       string                         `json:"slot"`
+	Opening    scopedObservationOpeningConfig `json:"opening"`
+	Plan       scopedRemotePlan               `json:"plan"`
+	Profile    scopedRemoteProfile            `json:"profile"`
+	Deployment *scopedRemoteDeployment        `json:"deployment,omitempty"`
 }
 
 type scopedRemotePlan struct {
@@ -67,55 +68,59 @@ func (cfg vaultWorkloadRouteConfiguration) scopedRouteConfig(observation vaultkv
 
 func (cfg vaultWorkloadRouteConfiguration) openRemoteGuardObservation(guard, observation vaultkv.Endpoint,
 	reservedPeers []string, identities []vaultRouteIdentity, proofs *workloadgrant.Verifier, readback ScopedDeploymentAfterProfileReadback,
-) (vaultpath.ScopedWorkloadProjectionReader, error) {
+) (vaultpath.ScopedWorkloadProjectionReader, func(), error) {
 	installed := cfg.ScopedObservation
 	controller := cfg.Observation.Controller
-	if installed == nil || readback == nil || proofs == nil || !validMaterialPath(controller.BearerFile) ||
+	if installed == nil || (readback != nil) == (installed.Deployment != nil) || proofs == nil || !validMaterialPath(controller.BearerFile) ||
 		controller.PrivateAudience == cfg.Kaname.Audience || controller.BearerFile == cfg.Observation.Kubernetes.TokenFile ||
 		controller.BearerFile == cfg.Observation.Material.Kubernetes.ReadTokenFile {
-		return nil, errors.New("remote scoped Guard requires a separate private API credential")
+		return nil, nil, errors.New("remote scoped Guard requires a separate private API credential")
 	}
-	origin, err := ioriclient.NormalizeOrigin(controller.Connection.Origin)
-	if err != nil || origin != controller.Connection.Origin {
-		return nil, errors.New("remote scoped Guard requires an exact private API origin")
+	var transport, planTLS, profileTLS, effectTLS, projectionTLS ownerhttp.Config
+	type upstream struct {
+		owner ReadOwner
+		dest  *ownerhttp.Config
 	}
-	planOrigin, err := ioriclient.NormalizeOrigin(installed.Plan.Owner.Origin)
-	if err != nil || planOrigin != installed.Plan.Owner.Origin {
-		return nil, errors.New("remote scoped Guard requires an exact Plan owner origin")
+	owners := []upstream{{controller.Connection, &transport}, {installed.Plan.Owner, &planTLS}, {installed.Profile.Owner, &profileTLS}}
+	if deployment := installed.Deployment; deployment != nil {
+		owners = append(owners, upstream{deployment.Effect, &effectTLS}, upstream{deployment.Projection, &projectionTLS})
 	}
-	profileOrigin, err := ioriclient.NormalizeOrigin(installed.Profile.Owner.Origin)
-	if err != nil || profileOrigin != installed.Profile.Owner.Origin {
-		return nil, errors.New("remote scoped Guard requires an exact Profile owner origin")
+	peers := slices.Clone(reservedPeers)
+	identities = slices.Clone(identities)
+	reservedKeys := []string{cfg.Listen.KeyFile, cfg.WAL.Owner.TLS.KeyFile, cfg.Kaname.TLS.KeyFile}
+	if cfg.Kaname.SessionRevocation != nil {
+		reservedKeys = append(reservedKeys, cfg.Kaname.SessionRevocation.TLS.KeyFile)
 	}
-	peers := append(slices.Clone(reservedPeers), controller.Connection.PeerURI, installed.Plan.Owner.PeerURI, installed.Profile.Owner.PeerURI)
-	transport, err := loadWorkloadOwnerTransport(controller.Connection, cfg.Timeout.Value(), peers...)
-	if err != nil {
-		return nil, err
+	for _, owner := range owners {
+		origin, err := ioriclient.NormalizeOrigin(owner.owner.Origin)
+		if err != nil || origin != owner.owner.Origin {
+			return nil, nil, errors.New("remote scoped Guard requires exact owner HTTPS origins")
+		}
+		peers = append(peers, owner.owner.PeerURI)
+		reservedKeys = append(reservedKeys, owner.owner.TLS.KeyFile)
 	}
-	planTLS, err := loadWorkloadOwnerTransport(installed.Plan.Owner, cfg.Timeout.Value(), peers...)
-	if err != nil {
-		return nil, err
+	for _, owner := range owners {
+		tlsConfig, err := loadWorkloadOwnerTransport(owner.owner, cfg.Timeout.Value(), peers...)
+		if err != nil {
+			return nil, nil, err
+		}
+		tlsConfig.MinTLSVersion = tls.VersionTLS13
+		*owner.dest = tlsConfig
+		identities = append(identities, vaultRouteIdentity{&owner.dest.ClientCertificate, x509.ExtKeyUsageClientAuth})
 	}
-	profileTLS, err := loadWorkloadOwnerTransport(installed.Profile.Owner, cfg.Timeout.Value(), peers...)
-	if err != nil {
-		return nil, err
-	}
-	transport.MinTLSVersion, planTLS.MinTLSVersion, profileTLS.MinTLSVersion = tls.VersionTLS13, tls.VersionTLS13, tls.VersionTLS13
-	identities = append(slices.Clone(identities), vaultRouteIdentity{&transport.ClientCertificate, x509.ExtKeyUsageClientAuth},
-		vaultRouteIdentity{&planTLS.ClientCertificate, x509.ExtKeyUsageClientAuth},
-		vaultRouteIdentity{&profileTLS.ClientCertificate, x509.ExtKeyUsageClientAuth})
 	if err := separateVaultRouteIdentities(peers, identities); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !ownerhttp.MatchesPeerURI(transport.ClientCertificate.Leaf, installed.Opening.CoordinatorURI) {
-		return nil, errors.New("remote scoped Guard certificate does not match the installed observation coordinator")
+		return nil, nil, errors.New("remote scoped Guard certificate does not match the installed observation coordinator")
 	}
-	for _, peer := range []*ownerhttp.Config{&transport, &planTLS, &profileTLS} {
-		if key, ok := peer.ClientCertificate.Leaf.PublicKey.(ed25519.PublicKey); ok {
+	for _, identity := range identities {
+		peers = append(peers, identity.certificate.Leaf.URIs[0].String())
+		if key, ok := identity.certificate.Leaf.PublicKey.(ed25519.PublicKey); ok {
 			encoded := base64.RawURLEncoding.EncodeToString(key)
 			if cfg.Proof.Key.PublicKey == encoded || installed.Opening.PublicKey == encoded ||
 				slices.ContainsFunc(installed.Opening.Steps, func(step scopedObservationStepConfig) bool { return step.PublicKey == encoded }) {
-				return nil, errors.New("remote scoped Guard requires a TLS key separate from proof and receipt signing")
+				return nil, nil, errors.New("remote scoped Guard requires a TLS key separate from proof and receipt signing")
 			}
 		}
 	}
@@ -125,49 +130,61 @@ func (cfg vaultWorkloadRouteConfiguration) openRemoteGuardObservation(guard, obs
 		WorkloadTargetID: route.TargetID, ComponentID: route.ComponentID,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	openings, err := workloadobservation.NewObservationOpeningVerifier(trust, public)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	proofKey, err := decodeProofKey(cfg.Proof.Key.PublicKey)
+	if err != nil || openings.UsesSigningKey(proofKey) {
+		return nil, nil, errors.New("remote scoped Guard proof issuer requires its own signing key")
 	}
 	bearer, err := controllertransport.NewCredentialCandidateReader(controller.ID, route.Address.AccountID,
 		controller.PrivateAudience, effectTokenFile(controller.BearerFile, false))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	coordinator, err := apigrpc.NewObservationGuardClient(apigrpc.ObservationOwnerClientConfig{
 		Owner: transport, Slot: installed.Slot, Credential: bearer,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	layout, validLayout := installed.Plan.Layout.signed()
-	owners, ok := openings.PlanOpeningOwners(layout)
+	planOwners, ok := openings.PlanOpeningOwners(layout)
 	if !validLayout || !ok {
-		return nil, errors.New("remote scoped Guard requires its installed Plan bracket")
+		return nil, nil, errors.New("remote scoped Guard requires its installed Plan bracket")
 	}
 	if installed.Profile.Step <= int(layout.After) || installed.Profile.Step > walauthority.MaxObservationSteps {
-		return nil, errors.New("remote scoped Guard requires a Profile step after Plan")
+		return nil, nil, errors.New("remote scoped Guard requires a Profile step after Plan")
 	}
 	profileLayout := workloadobservation.ProfileOpeningLayout{After: layout.After, Profile: uint16(installed.Profile.Step)}
 	profileOwners, ok := openings.ProfileOpeningOwners(profileLayout)
-	if !ok || profileOwners[0] != owners[2] {
-		return nil, errors.New("remote scoped Guard Profile must depend on the closing Plan fence")
+	if !ok || profileOwners[0] != planOwners[2] {
+		return nil, nil, errors.New("remote scoped Guard Profile must depend on the closing Plan fence")
 	}
 	key := workloadfence.Key{InstallationID: cfg.InstallationID, OwnerID: cfg.Observation.WorkloadOwnerID,
 		TargetID: route.TargetID, Address: route.Address}
 	plan, err := scopedplan.NewClient(scopedplan.ClientConfig{
-		Transport: planTLS, Layout: layout, OwnerURI: owners[1].Identity, Proofs: proofs, Openings: openings, Key: key,
+		Transport: planTLS, Layout: layout, OwnerURI: planOwners[1].Identity, Proofs: proofs, Openings: openings, Key: key,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	profile, err := scopedprofile.NewClient(scopedprofile.ClientConfig{
 		Transport: profileTLS, Layout: profileLayout, OwnerURI: profileOwners[1].Identity, Proofs: proofs, Openings: openings, Key: key,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	closeReadback := func() {}
+	if installed.Deployment != nil {
+		readback, closeReadback, err = cfg.openScopedDeploymentReadback(observation, openings, proofs, key, coordinator,
+			effectTLS, projectionTLS, layout, profileLayout.Profile, peers, reservedKeys)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	observer, err := workloadfederation.NewRemoteScopedDeploymentGuardDriver(coordinator, openings,
 		func(ctx context.Context, opening workloadobservation.VerifiedGuardOpenings, signed workloadobservation.GuardOpenings, request workloadgrant.Request, proof string) (
@@ -206,7 +223,13 @@ func (cfg vaultWorkloadRouteConfiguration) openRemoteGuardObservation(guard, obs
 			return approval, append(outcomes, remaining...), nil
 		})
 	if err != nil {
-		return nil, err
+		closeReadback()
+		return nil, nil, err
 	}
-	return workloadfederation.NewRemoteScopedWorkloadRouteObserver(guard, route, observer)
+	mounted, err := workloadfederation.NewRemoteScopedWorkloadRouteObserver(guard, route, observer)
+	if err != nil {
+		closeReadback()
+		return nil, nil, err
+	}
+	return mounted, closeReadback, nil
 }

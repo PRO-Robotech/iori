@@ -63,7 +63,7 @@ func (c *Client) Read(ctx context.Context, signedOpening string, target workload
 		return Result{}, workloadobservation.ObservationOutcome{}, err
 	}
 	opening, err := c.openings.Verify(time.Now(), signedOpening, c.owner, step, digest)
-	if err != nil || opening.Target() != target {
+	if err != nil || opening.Target() != target || opening.VerifyPredecessors(time.Now(), predecessors) != nil {
 		return Result{}, workloadobservation.ObservationOutcome{}, workloadobservation.ErrObservationOpening
 	}
 	payload, err := (Request{Version: Version, Opening: signedOpening, Step: step,
@@ -78,7 +78,9 @@ func (c *Client) Read(ctx context.Context, signedOpening string, target workload
 		return Result{}, workloadobservation.ObservationOutcome{}, ownerhttp.ErrUnavailable
 	}
 	response, outcome, err := DecodeResponse(raw, selection)
-	if err != nil || opening.VerifyOutcome(time.Now(), outcome) != nil || ctx.Err() != nil {
+	now := time.Now()
+	if err != nil || opening.VerifyOutcome(now, outcome) != nil ||
+		opening.VerifyClaim(now, predecessors, outcome.Claim) != nil || ctx.Err() != nil {
 		return Result{}, workloadobservation.ObservationOutcome{}, ownerhttp.ErrInvalidResponse
 	}
 	return response.Result, outcome, nil

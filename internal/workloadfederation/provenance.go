@@ -223,7 +223,7 @@ func (o *ApprovalObserver) observeLaunch(ctx context.Context, query ApprovalQuer
 	if !o.pods.MatchesLaunch(approved) {
 		return nil, ErrApprovalUnavailable
 	}
-	bindings, ok := deliveryBindings(plan)
+	bindings, ok := DeliveryBindingsForPlan(plan)
 	if !ok {
 		return nil, nil
 	}
@@ -307,8 +307,9 @@ func validApprovalFence(fence effectreadback.WorkloadFenceObservation) bool {
 		!fence.MeasuredAt.IsZero() && !fence.ReadAt.Before(fence.MeasuredAt)
 }
 
-func deliveryBindings(plan *effectreadback.WorkloadPlan) ([]workloaddelivery.Binding, bool) {
-	if len(plan.Bindings) != len(plan.Render) || plan.Render == nil || plan.Bindings == nil {
+// DeliveryBindingsForPlan derives the protected delivery bindings from the approved plan.
+func DeliveryBindingsForPlan(plan *effectreadback.WorkloadPlan) ([]workloaddelivery.Binding, bool) {
+	if plan == nil || len(plan.Bindings) != len(plan.Render) || plan.Render == nil || plan.Bindings == nil {
 		return nil, false
 	}
 	kinds := make(map[string]string, len(plan.Bindings))

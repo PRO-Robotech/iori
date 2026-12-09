@@ -84,7 +84,7 @@ func TestJobApprovalObserverJoinsBirthRunAndFreshACL(t *testing.T) {
 				f.activeReads != 1 || f.projectionReads != 2 || f.materialReads != 1 {
 				t.Fatalf("Job provenance or current proof was lost: %+v, %v", approved, err)
 			}
-			want, ok := deliveryBindings(f.delivery.Profile)
+			want, ok := DeliveryBindingsForPlan(f.delivery.Profile)
 			if !ok || !slices.Equal(approved.Bindings, want) || test.empty != (len(approved.Bindings) == 0) {
 				t.Fatal("approved bindings differ from the privately sealed profile")
 			}

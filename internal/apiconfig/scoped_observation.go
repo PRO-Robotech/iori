@@ -100,14 +100,15 @@ type scopedObservationJournal struct {
 }
 
 type scopedObservationSlot struct {
-	ID           string                           `json:"id"`
-	Profile      apigrpc.ControllerProfile        `json:"profile"`
-	OwnerURI     string                           `json:"ownerUri"`
-	Target       scopedObservationTarget          `json:"target"`
-	Opening      scopedObservationOpeningConfig   `json:"opening"`
-	Guard        *scopedObservationGuardConfig    `json:"guard,omitempty"`
-	Plan         *scopedObservationMetadataConfig `json:"plan,omitempty"`
-	ProfileClaim *scopedObservationMetadataConfig `json:"profileClaim,omitempty"`
+	ID           string                             `json:"id"`
+	Profile      apigrpc.ControllerProfile          `json:"profile"`
+	OwnerURI     string                             `json:"ownerUri"`
+	Target       scopedObservationTarget            `json:"target"`
+	Opening      scopedObservationOpeningConfig     `json:"opening"`
+	Guard        *scopedObservationGuardConfig      `json:"guard,omitempty"`
+	Plan         *scopedObservationMetadataConfig   `json:"plan,omitempty"`
+	ProfileClaim *scopedObservationMetadataConfig   `json:"profileClaim,omitempty"`
+	Projection   *scopedObservationProjectionConfig `json:"projection,omitempty"`
 }
 
 type scopedObservationDomain struct {
@@ -250,9 +251,13 @@ func (c Config) loadScopedObservation(ctx context.Context, loaded apiruntime.Con
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("scoped observation Profile slot %d: %w", i, err)
 		}
+		projectionClaim, err := slot.loadProjectionClaim(ctx, loaded, verifier)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("scoped observation Projection slot %d: %w", i, err)
+		}
 		slots = append(slots, apigrpc.ScopedObservationSlot{
 			ID: slot.ID, Profile: slot.Profile, Owner: owner, Openings: verifier, Signer: signer, Journal: journal,
-			Plan: plan, ProfileClaim: profileClaim,
+			Plan: plan, ProfileClaim: profileClaim, Projection: projectionClaim,
 		})
 	}
 	for key := range deliveryKeys {
@@ -285,6 +290,9 @@ func (c Config) loadScopedObservation(ctx context.Context, loaded apiruntime.Con
 		signingPins[pin] = true
 	}
 	for _, slot := range slots {
+		if slot.Projection != nil && signingPins[slot.Projection.PeerKeySHA256] {
+			return nil, nil, nil, errors.New("scoped Projection TLS key overlaps a signing role")
+		}
 		for _, claim := range []*apigrpc.ScopedMetadataSlot{slot.Plan, slot.ProfileClaim} {
 			if claim != nil && signingPins[claim.PeerKeySHA256] {
 				return nil, nil, nil, errors.New("scoped metadata claim TLS key overlaps a signing role")

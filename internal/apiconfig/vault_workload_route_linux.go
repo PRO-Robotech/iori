@@ -106,10 +106,12 @@ func openVaultWorkloadRoute(ctx context.Context, path string, scoped workloadfed
 	if err != nil {
 		return nil, nil, err
 	}
-	if (readback != nil) != (cfg.ScopedObservation != nil) {
+	remote := cfg.ScopedObservation != nil
+	stock := remote && cfg.ScopedObservation.Deployment != nil
+	if (readback != nil || stock) != remote || (stock && readback != nil) || (remote && scoped != nil) {
 		return nil, nil, errors.New("remote scoped workload observation requires both its installed profile and owner readback")
 	}
-	if (scoped != nil || readback != nil) && cfg.Observation.Job != nil {
+	if (scoped != nil || remote) && cfg.Observation.Job != nil {
 		return nil, nil, errors.New("scoped workload observation requires a Deployment guard")
 	}
 	server, err := cfg.listener()
@@ -158,8 +160,9 @@ func openVaultWorkloadRoute(ctx context.Context, path string, scoped workloadfed
 	var guardObservation vaultpath.WorkloadProjectionReader
 	var remoteObservation vaultpath.ScopedWorkloadProjectionReader
 	closeObservation := func() {}
-	if readback != nil {
-		remoteObservation, err = cfg.openRemoteGuardObservation(route.Endpoint, observationEndpoint, reservedPeers, identities, verifier, readback)
+	if remote {
+		remoteObservation, closeObservation, err = cfg.openRemoteGuardObservation(route.Endpoint, observationEndpoint,
+			reservedPeers, identities, verifier, readback)
 	} else {
 		guardObservation, closeObservation, err = cfg.openGuardObservation(route.Endpoint, observationEndpoint, reservedPeers, identities, scoped)
 	}
