@@ -45,14 +45,19 @@ func openJoinedEffectSignedActivation(t *testing.T, seed joinedEffectServiceSeed
 	if !valid || !slices.Equal(seed.targets, []store.FenceTarget{target}) || digest != seed.scope.ProtectedTargetsDigest {
 		t.Fatal("signed activation requires the installed single workload target")
 	}
+	return openJoinedEffectServiceFixture(t, seed, pins.verifier(t, target.TargetID))
+}
+
+func (pins joinedEffectActivationPins) verifier(t *testing.T, targetID string) *fenceproof.Verifier {
+	t.Helper()
 	verifier, err := fenceproof.NewVerifier(pins.Audience, []fenceproof.TrustedKey{{
 		Issuer: pins.Issuer, KeyID: pins.KeyID, PublicKey: pins.PublicKey,
-		Scopes: []fenceproof.Scope{{Kind: target.Kind, TargetID: target.TargetID, Mechanism: "fenced_at_owner"}},
+		Scopes: []fenceproof.Scope{{Kind: "workloads", TargetID: targetID, Mechanism: "fenced_at_owner"}},
 	}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return openJoinedEffectServiceFixture(t, seed, verifier)
+	return verifier
 }
 
 // ActivationVerifier enrolls the separately authenticated reporter on the
