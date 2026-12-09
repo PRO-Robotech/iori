@@ -51,6 +51,7 @@ func TestScopedEffectHandlerRequiresExactSignedReservationBeforePhysicalRead(t *
 		badPacket       bool
 		wrongSelector   bool
 		expire          bool
+		expirePeer      bool
 		claimError      error
 		badReservation  bool
 		physicalError   error
@@ -66,6 +67,7 @@ func TestScopedEffectHandlerRequiresExactSignedReservationBeforePhysicalRead(t *
 		{name: "duplicate field", badPacket: true, wantStatus: 400},
 		{name: "signed but inexact selector", wrongSelector: true, wantStatus: 503},
 		{name: "expired opening", expire: true, wantStatus: 503},
+		{name: "caller certificate expires during observation", expirePeer: true, wantStatus: 503, wantCalls: []string{"claim", "physical"}},
 		{name: "claim did not commit", claimError: errors.New("internal claim dependency detail"), wantStatus: 503, wantCalls: []string{"claim"}},
 		{name: "forged reservation", badReservation: true, wantStatus: 503, wantCalls: []string{"claim"}},
 		{name: "native readback unavailable", physicalError: workloadfence.ErrDenied, wantStatus: 503, wantCalls: []string{"claim", "physical"}},
@@ -73,6 +75,11 @@ func TestScopedEffectHandlerRequiresExactSignedReservationBeforePhysicalRead(t *
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newEffectFixture(t, tc.wrongSelector)
+			readDeadline := f.deadline
+			if tc.expirePeer {
+				readDeadline = f.deadline.Add(-time.Second)
+			}
+			var peerExpired bool
 			var calls []string
 			var reservation workloadobservation.ReservedObservationStep
 			var signed string
@@ -82,8 +89,8 @@ func TestScopedEffectHandlerRequiresExactSignedReservationBeforePhysicalRead(t *
 				if opening != f.packet.Opening || step != 1 || selector != f.packet.SelectorDigest || len(predecessors) != 0 {
 					t.Fatal("claim dependency received a different opening, step or selector")
 				}
-				if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(f.deadline) {
-					t.Fatal("claim did not inherit the signed opening deadline")
+				if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(readDeadline) {
+					t.Fatal("claim did not inherit the effective peer/opening deadline")
 				}
 				if tc.claimError != nil {
 					return "", tc.claimError
@@ -107,8 +114,8 @@ func TestScopedEffectHandlerRequiresExactSignedReservationBeforePhysicalRead(t *
 					key != f.config.Key || pair != f.pair {
 					t.Fatal("physical owner received a different reservation or fence scope")
 				}
-				if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(f.deadline) {
-					t.Fatal("physical reader did not inherit the signed opening deadline")
+				if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(readDeadline) {
+					t.Fatal("physical reader did not inherit the effective peer/opening deadline")
 				}
 				if tc.physicalError != nil {
 					return workloadfence.Observation{}, tc.physicalError
@@ -117,6 +124,7 @@ func TestScopedEffectHandlerRequiresExactSignedReservationBeforePhysicalRead(t *
 				if tc.readBeforeClaim {
 					measured = reservation.Claim.ClaimedAt.Add(-time.Nanosecond)
 				}
+				peerExpired = tc.expirePeer
 				return workloadfence.Observation{State: workloadfence.Open, SnapshotID: "fence-native",
 					InventoryDigest: testSelector, MeasuredAt: measured, ReadAt: time.Now().UTC(), InstalledAt: measured.Add(-time.Minute)}, nil
 			}))
@@ -125,6 +133,14 @@ func TestScopedEffectHandlerRequiresExactSignedReservationBeforePhysicalRead(t *
 			}
 			if tc.expire {
 				h.now = func() time.Time { return f.deadline.Add(time.Millisecond) }
+			}
+			if tc.expirePeer {
+				h.now = func() time.Time {
+					if peerExpired {
+						return readDeadline
+					}
+					return time.Now()
+				}
 			}
 			if tc.wrongStep {
 				f.packet.Step = 2
@@ -146,6 +162,9 @@ func TestScopedEffectHandlerRequiresExactSignedReservationBeforePhysicalRead(t *
 				peer = "spiffe://site.test/foreign"
 			}
 			r.TLS = effectPeer(t, peer)
+			if tc.expirePeer {
+				r.TLS.PeerCertificates[0].NotAfter = readDeadline
+			}
 			if tc.unverified {
 				r.TLS.VerifiedChains = nil
 			}

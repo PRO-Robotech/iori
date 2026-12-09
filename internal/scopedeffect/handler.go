@@ -154,6 +154,14 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
+	deadline := h.now().Add(h.config.Timeout)
+	if expires := r.TLS.PeerCertificates[0].NotAfter; expires.Before(deadline) {
+		deadline = expires
+	}
+	ctx, cancel := context.WithDeadline(r.Context(), deadline)
+	defer cancel()
+	deadline, _ = ctx.Deadline()
+	_ = http.NewResponseController(w).SetReadDeadline(deadline)
 	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" || len(r.Header.Values("Content-Type")) != 1 ||
 		len(r.Header.Values("Content-Encoding")) != 0 ||
@@ -162,6 +170,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBytes))
+	if ctx.Err() != nil {
+		http.Error(w, "effect observation unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	if err != nil {
 		var limit *http.MaxBytesError
 		if errors.As(err, &limit) {
@@ -180,10 +192,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), h.config.Timeout)
-	defer cancel()
+	if h.authorizedSteps(r) == nil {
+		http.Error(w, "effect observation unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	reply, err := h.read(ctx, request)
-	if err != nil || ctx.Err() != nil {
+	if err != nil || ctx.Err() != nil || h.authorizedSteps(r) == nil {
 		http.Error(w, "effect observation unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -243,9 +257,10 @@ func (h *handler) read(ctx context.Context, request Request) ([]byte, error) {
 	target := opening.Target()
 	scope := target.Scope
 	pair := workloadfence.Pair{Generation: scope.AssignmentGeneration, Revision: scope.SpecRevision, TargetsDigest: scope.ProtectedTargetsDigest}
+	deadline, _ := ctx.Deadline()
 	ctx = context.WithValue(ctx, permitKey{}, checkedPermit{
 		ScopedEffectPermit: ScopedEffectPermit{Opening: request.Opening, Reservation: signed, SelectorDigest: selector, Step: request.Step},
-		key:                h.config.Key, pair: pair, controller: target.ControllerID, deadline: opening.Deadline(),
+		key:                h.config.Key, pair: pair, controller: target.ControllerID, deadline: deadline,
 	})
 	observed, err := h.reader.Observe(ctx, h.config.Key, pair)
 	now := h.now()
