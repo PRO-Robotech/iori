@@ -8,45 +8,24 @@ package walauthority
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/sha256"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
-	"net"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"slices"
-	"strconv"
-	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/PRO-Robotech/iori/internal/testetcd"
 )
 
-const (
-	nativeObservationEnv    = "IORI_TEST_NATIVE_ETCD_DIR"
-	nativeObservationPrefix = "/iori/" + testInstallation + "/observation"
-	nativeObservationWriter = "iori-observation-writer"
-)
+const nativeObservationPrefix = "/iori/" + testInstallation + "/observation"
 
 func TestEtcdObservationJournalNative(t *testing.T) {
-	bin := os.Getenv(nativeObservationEnv)
-	if bin == "" {
-		t.Skip("set " + nativeObservationEnv + " to the pinned Linux/amd64 etcd 3.7.4 distribution")
-	}
-	cluster := startNativeObservation(t, bin)
+	cluster := startNativeObservation(t)
 	first := cluster.journal(t, []int{0, 1, 2})
 	second := cluster.journal(t, []int{1, 2, 0})
 	admin := etcdserverpb.NewKVClient(cluster.admin.members[0].conn)
@@ -60,7 +39,7 @@ func TestEtcdObservationJournalNative(t *testing.T) {
 		for index, journal := range []*EtcdObservationJournal{first, second} {
 			admission, err := journal.reader.CurrentAdmission(t.Context(), testInstallation)
 			if err != nil || admission.Revision != originalRevision || admission.Generation != original.Generation ||
-				journal.reader.members[journal.reader.preferred.Load()].id != cluster.members[index].id {
+				journal.reader.members[journal.reader.preferred.Load()].id != cluster.MemberID(index) {
 				t.Fatalf("reader %d did not reach its own pinned member and exact WAL admission: %+v, %v", index, admission, err)
 			}
 		}
@@ -270,8 +249,8 @@ func TestEtcdObservationJournalNative(t *testing.T) {
 		opening := nativeOpening(t, 1)
 		window := beginNativeObservation(t, first, opening)
 		claim := claimNativeObservation(t, second, window, 1, input)
-		cluster.stop(t, 1)
-		cluster.stop(t, 2)
+		cluster.StopMember(t, 1)
+		cluster.StopMember(t, 2)
 		if err := first.SealOnce(t.Context(), window, []ObservationClaim{claim}, result); !errors.Is(err, ErrObservationUnavailable) {
 			t.Fatalf("one surviving member acknowledged a native seal: %v", err)
 		}
@@ -281,10 +260,10 @@ func TestEtcdObservationJournalNative(t *testing.T) {
 		if got := readNativeKeys(t, admin, &etcdserverpb.RangeRequest{Key: key, Serializable: true}); got.Count != 0 {
 			t.Fatal("the minority already exposes an unacknowledged seal")
 		}
-		cluster.start(t, 1)
-		cluster.start(t, 2)
-		cluster.waitHealthy(t)
-		cluster.verifyMembers(t)
+		cluster.StartMember(t, 1)
+		cluster.StartMember(t, 2)
+		cluster.WaitHealthy(t)
+		cluster.VerifyMembers(t)
 		waitNativeWindowGone(t, admin, first, window)
 		if err := second.SealOnce(t.Context(), window, []ObservationClaim{claim}, result); !errors.Is(err, ErrObservationInvalid) {
 			t.Fatalf("the old window resurrected after restore: %v", err)
@@ -403,300 +382,30 @@ func putNativeKey(t *testing.T, kv etcdserverpb.KVClient, key string, value []by
 }
 
 type nativeObservationCluster struct {
-	etcd, etcdctl            string
-	work, caPath, peerCAPath string
-	root                     nativeObservationTLS
-	writer                   nativeObservationTLS
-	ca                       authorityTestCA
-	members                  [3]nativeObservationMember
-	clusterID                uint64
-	initial                  string
-	admin                    *EtcdAdmissionReader
+	*testetcd.Cluster
+	admin *EtcdAdmissionReader
 }
 
-type nativeObservationTLS struct {
-	cert, key string
-	tls       tls.Certificate
-}
-
-type nativeObservationMember struct {
-	clientURL, peerURL string
-	server, peer       nativeObservationTLS
-	id                 uint64
-	process            *exec.Cmd
-	done               chan error
-}
-
-func startNativeObservation(t *testing.T, dir string) *nativeObservationCluster {
+func startNativeObservation(t *testing.T) *nativeObservationCluster {
 	t.Helper()
-	if !filepath.IsAbs(dir) {
-		t.Fatal(nativeObservationEnv + " requires an absolute distribution path")
-	}
-	fixture := &nativeObservationCluster{
-		work: t.TempDir(), ca: newAuthorityTestCA(t),
-		etcd: filepath.Join(dir, "etcd"), etcdctl: filepath.Join(dir, "etcdctl"),
-	}
-	pinNativeBinary(t, fixture.etcd, "6fcf4a133e477a2340c59a287461b4988f0ed5c7559ff4750a8695ac41ae5a2a")
-	pinNativeBinary(t, fixture.etcdctl, "ff8e0deff16e6c4cb982f5b7dd473fed0d3972355363317b106ec9cd5f8666b0")
-	fixture.caPath = filepath.Join(fixture.work, "client-ca.pem")
-	writeNativePEM(t, fixture.caPath, "CERTIFICATE", fixture.ca.cert.Raw)
-	peerCA := newAuthorityTestCA(t)
-	fixture.peerCAPath = filepath.Join(fixture.work, "peer-ca.pem")
-	writeNativePEM(t, fixture.peerCAPath, "CERTIFICATE", peerCA.cert.Raw)
-	fixture.root = fixture.issue(t, fixture.ca, "root", x509.ExtKeyUsageClientAuth)
-	fixture.writer = fixture.issue(t, fixture.ca, nativeObservationWriter, x509.ExtKeyUsageClientAuth)
-	addresses := reserveNativeAddresses(t, 6)
-	initial := make([]string, len(fixture.members))
-	for i := range fixture.members {
-		member := &fixture.members[i]
-		member.clientURL, member.peerURL = "https://"+addresses[i], "https://"+addresses[i+3]
-		member.server = fixture.issue(t, fixture.ca, fmt.Sprintf("server-%d", i), x509.ExtKeyUsageServerAuth)
-		member.peer = fixture.issue(t, peerCA, fmt.Sprintf("peer-%d", i), x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth)
-		initial[i] = fmt.Sprintf("observation-%d=%s", i, member.peerURL)
-	}
-	fixture.initial = strings.Join(initial, ",")
-	t.Cleanup(func() {
-		for i := range fixture.members {
-			fixture.stop(t, i)
-		}
-		if t.Failed() {
-			for i := range fixture.members {
-				// Never print credentials or configuration. Only bounded daemon diagnostics.
-				raw, _ := os.ReadFile(filepath.Join(fixture.work, fmt.Sprintf("member-%d.log", i)))
-				t.Logf("native etcd member %d log tail:\n%s", i, raw[max(0, len(raw)-1600):])
-			}
-		}
-	})
-	for i := range fixture.members {
-		fixture.start(t, i)
-	}
-	fixture.waitHealthy(t)
-	fixture.verifyMembers(t)
-
-	fixture.mustControl(t, "user", "add", "root", "--no-password")
-	fixture.mustControl(t, "user", "grant-role", "root", "root")
-	fixture.mustControl(t, "user", "add", nativeObservationWriter, "--no-password")
-	fixture.mustControl(t, "role", "add", "observations")
-	fixture.mustControl(t, "role", "grant-permission", "observations", "read", testAdmissionKey)
-	fixture.mustControl(t, "role", "grant-permission", "observations", "readwrite", nativeObservationPrefix+"/", "--prefix")
-	fixture.mustControl(t, "user", "grant-role", nativeObservationWriter, "observations")
-	fixture.mustControl(t, "auth", "enable")
-	fixture.admin = mustTestEtcdReader(t, fixture.config(fixture.root.tls, []int{0}))
-	return fixture
-}
-
-func pinNativeBinary(t *testing.T, path, expected string) {
-	t.Helper()
-	file, err := os.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
-	hash := sha256.New()
-	if _, err := io.Copy(hash, file); err != nil || fmt.Sprintf("%x", hash.Sum(nil)) != expected {
-		t.Fatalf("unexpected digest for pinned %s: %v", filepath.Base(path), err)
-	}
-	t.Logf("pinned %s SHA-256 %s", filepath.Base(path), expected)
-}
-
-func reserveNativeAddresses(t *testing.T, count int) []string {
-	t.Helper()
-	listeners := make([]net.Listener, 0, count)
-	defer func() {
-		for _, listener := range listeners {
-			_ = listener.Close()
-		}
-	}()
-	addresses := make([]string, 0, count)
-	for range count {
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		listeners = append(listeners, listener)
-		addresses = append(addresses, listener.Addr().String())
-	}
-	return addresses
-}
-
-func (f *nativeObservationCluster) issue(t *testing.T, ca authorityTestCA, name string, usages ...x509.ExtKeyUsage) nativeObservationTLS {
-	t.Helper()
-	public, private, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	template := &x509.Certificate{
-		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
-		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: usages,
-	}
-	template.Subject.CommonName = name
-	if slices.Contains(usages, x509.ExtKeyUsageServerAuth) {
-		template.IPAddresses = []net.IP{net.ParseIP("127.0.0.1")}
-	}
-	der, err := x509.CreateCertificate(rand.Reader, template, ca.cert, public, ca.key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	key, err := x509.MarshalPKCS8PrivateKey(private)
-	if err != nil {
-		t.Fatal(err)
-	}
-	certificate := nativeObservationTLS{
-		cert: filepath.Join(f.work, name+".crt"), key: filepath.Join(f.work, name+".key"),
-		tls: tls.Certificate{Certificate: [][]byte{der, ca.cert.Raw}, PrivateKey: private},
-	}
-	writeNativePEM(t, certificate.cert, "CERTIFICATE", der)
-	writeNativePEM(t, certificate.key, "PRIVATE KEY", key)
-	return certificate
-}
-
-func writeNativePEM(t *testing.T, path, kind string, der []byte) {
-	t.Helper()
-	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: der}), 0o600); err != nil {
-		t.Fatal(err)
+	cluster := testetcd.StartObservation(t, testInstallation)
+	return &nativeObservationCluster{
+		Cluster: cluster, admin: mustTestEtcdReader(t, nativeEtcdConfig(cluster.Administrator(0))),
 	}
 }
 
-func (f *nativeObservationCluster) start(t *testing.T, i int) {
-	t.Helper()
-	m := &f.members[i]
-	name := fmt.Sprintf("observation-%d", i)
-	log, err := os.OpenFile(filepath.Join(f.work, fmt.Sprintf("member-%d.log", i)), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
-	if err != nil {
-		t.Fatal(err)
+func nativeEtcdConfig(config testetcd.ClientConfig) EtcdConfig {
+	result := EtcdConfig{InstallationID: config.InstallationID, Key: config.Key, ClusterID: config.ClusterID,
+		RootCAs: config.RootCAs, ClientCertificate: config.ClientCertificate, Timeout: config.Timeout}
+	for _, endpoint := range config.Endpoints {
+		result.Endpoints = append(result.Endpoints, EtcdEndpoint(endpoint))
 	}
-	defer log.Close()
-	cmd := exec.Command(f.etcd, "--name", name, "--data-dir", filepath.Join(f.work, name),
-		"--listen-client-urls", m.clientURL, "--advertise-client-urls", m.clientURL,
-		"--listen-peer-urls", m.peerURL, "--initial-advertise-peer-urls", m.peerURL,
-		"--initial-cluster-token", filepath.Base(f.work), "--initial-cluster", f.initial,
-		"--cert-file", m.server.cert, "--key-file", m.server.key, "--trusted-ca-file", f.caPath, "--client-cert-auth=true",
-		"--peer-cert-file", m.peer.cert, "--peer-key-file", m.peer.key, "--peer-trusted-ca-file", f.peerCAPath, "--peer-client-cert-auth=true",
-		"--enable-grpc-gateway=false")
-	cmd.Dir, cmd.Env = f.work, []string{"PATH=/usr/bin:/bin", "GOMAXPROCS=2"}
-	cmd.Stdout, cmd.Stderr = log, log
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	m.process = cmd
-	m.done = make(chan error, 1)
-	done := m.done
-	go func() { done <- cmd.Wait() }()
-}
-
-func (f *nativeObservationCluster) stop(t *testing.T, i int) {
-	t.Helper()
-	m := &f.members[i]
-	if m.process == nil {
-		return
-	}
-	if err := m.process.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
-		t.Errorf("stop owned etcd member %d: %v", i, err)
-	}
-	select {
-	case <-m.done:
-	case <-time.After(3 * time.Second):
-		t.Errorf("owned etcd member %d did not exit", i)
-	}
-	m.process = nil
-}
-
-func (f *nativeObservationCluster) control(ctx context.Context, args ...string) ([]byte, error) {
-	urls := []string{f.members[0].clientURL, f.members[1].clientURL, f.members[2].clientURL}
-	base := []string{"--endpoints", strings.Join(urls, ","), "--cacert", f.caPath,
-		"--cert", f.root.cert, "--key", f.root.key, "--dial-timeout=850ms", "--command-timeout=2s"}
-	cmd := exec.CommandContext(ctx, f.etcdctl, append(base, args...)...)
-	cmd.Dir, cmd.Env = f.work, []string{"PATH=/usr/bin:/bin", "GOMAXPROCS=2"}
-	out, err := cmd.Output()
-	var failure *exec.ExitError
-	if errors.As(err, &failure) {
-		return failure.Stderr, err
-	}
-	return out, err
-}
-
-func (f *nativeObservationCluster) mustControl(t *testing.T, args ...string) []byte {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	out, err := f.control(ctx, args...)
-	if err != nil {
-		t.Fatalf("etcdctl %s failed: %v\n%s", args, err, out)
-	}
-	return out
-}
-
-func (f *nativeObservationCluster) waitHealthy(t *testing.T) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
-	for {
-		out, err := f.control(ctx, "endpoint", "health")
-		if err == nil {
-			return
-		}
-		if ctx.Err() != nil {
-			t.Fatalf("native etcd quorum did not become healthy: %v\n%s", err, out)
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-}
-
-func (f *nativeObservationCluster) verifyMembers(t *testing.T) {
-	t.Helper()
-	var members []struct {
-		Endpoint string
-		Status   struct {
-			Header struct {
-				Cluster uint64 `json:"cluster_id"`
-				Member  uint64 `json:"member_id"`
-			}
-			Leader uint64
-		}
-	}
-	if err := json.Unmarshal(f.mustControl(t, "--write-out=json", "endpoint", "status"), &members); err != nil ||
-		len(members) != len(f.members) {
-		t.Fatalf("invalid native member list: %v", err)
-	}
-	if f.clusterID == 0 {
-		f.clusterID = members[0].Status.Header.Cluster
-	}
-	seen := make(map[uint64]bool, len(members))
-	leader := members[0].Status.Leader
-	for _, report := range members {
-		cluster, id := report.Status.Header.Cluster, report.Status.Header.Member
-		index := slices.IndexFunc(f.members[:], func(member nativeObservationMember) bool { return member.clientURL == report.Endpoint })
-		if cluster == 0 || cluster != f.clusterID || id == 0 || seen[id] || index < 0 ||
-			report.Status.Leader != leader || (f.members[index].id != 0 && f.members[index].id != id) {
-			t.Fatal("native member identity, leader or cluster pin changed")
-		}
-		seen[id], f.members[index].id = true, id
-	}
-	if !seen[leader] {
-		t.Fatal("etcd reported a leader outside the isolated cluster")
-	}
-	t.Logf("verified native mTLS quorum %x with %d distinct members", f.clusterID, len(members))
-}
-
-func (f *nativeObservationCluster) config(certificate tls.Certificate, order []int) EtcdConfig {
-	config := EtcdConfig{
-		InstallationID: testInstallation, Key: testAdmissionKey, ClusterID: strconv.FormatUint(f.clusterID, 16),
-		RootCAs: f.ca.roots, ClientCertificate: certificate, Timeout: 1500 * time.Millisecond,
-	}
-	for _, index := range order {
-		m := f.members[index]
-		config.Endpoints = append(config.Endpoints, EtcdEndpoint{
-			Address: strings.TrimPrefix(m.clientURL, "https://"), MemberID: strconv.FormatUint(m.id, 16),
-			CertificateSHA256: sha256.Sum256(m.server.tls.Certificate[0]),
-		})
-	}
-	return config
+	return result
 }
 
 func (f *nativeObservationCluster) journal(t *testing.T, order []int) *EtcdObservationJournal {
 	t.Helper()
-	journal, err := NewEtcdObservationJournal(f.config(f.writer.tls, order), nativeObservationPrefix, 2)
+	journal, err := NewEtcdObservationJournal(nativeEtcdConfig(f.Writer(order...)), f.ObservationPrefix(), 2)
 	if err != nil {
 		t.Fatal(err)
 	}
