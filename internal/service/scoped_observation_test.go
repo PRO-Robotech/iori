@@ -1,0 +1,213 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package service
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/store"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+func TestScopedWorkloadObservationAndGetTargetPreserveTheQuotaBoundary(t *testing.T) {
+	fixture, controller, expected, ctx := scopedControllerFixture(t)
+	if err := controller.ConfirmScopedWorkloadObservation(ctx, expected); err != nil {
+		t.Fatal(err)
+	}
+	scoped := []string{"check", "environment", "assignment", "registration", "placement", "environment", "registration", "check", "assignment"}
+	if !slices.Equal(fixture.calls, scoped) {
+		t.Fatalf("unexpected scoped admission: %v", fixture.calls)
+	}
+	fixture.calls = nil
+	if target, err := controller.GetTarget(ctx, &ioriv1.GetTargetRequest{EnvironmentId: expected.Address.EnvironmentID}); err != nil ||
+		target.GetPlanState() != "usable" || target.GetTarget().GetGeneration() != expected.AssignmentGeneration {
+		t.Fatalf("ordinary GetTarget failed: %v", err)
+	}
+	ordinary := []string{"check", "environment", "assignment", "registration", "check", "quota", "placement", "environment", "registration", "check", "assignment"}
+	if !slices.Equal(fixture.calls, ordinary) {
+		t.Fatalf("ordinary admission or quota order changed: %v", fixture.calls)
+	}
+}
+
+func TestScopedWorkloadObservationRejectsAnUnverifiedPrivateIdentity(t *testing.T) {
+	fixture, controller, expected, _ := scopedControllerFixture(t)
+	for _, tc := range []struct {
+		name, surface, subject, account string
+		want                            codes.Code
+	}{
+		{"missing subject", privateControllerAudience, "", expected.Address.AccountID, codes.Unauthenticated},
+		{"public surface", store.PublicAudience, fixture.actor.SubjectID, expected.Address.AccountID, codes.NotFound},
+		{"another controller", privateControllerAudience, "service_account:other", expected.Address.AccountID, codes.NotFound},
+		{"another account", privateControllerAudience, fixture.actor.SubjectID, "foreign", codes.NotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			actor := fixture.actor
+			actor.SubjectID, actor.AccountID = tc.subject, tc.account
+			ctx := WithAttempt(t.Context(), actor, "scoped-request", "", tc.surface)
+			if err := controller.ConfirmScopedWorkloadObservation(ctx, expected); status.Code(err) != tc.want || len(fixture.calls) != 0 {
+				t.Fatalf("incorrect identity reached the target: %v, %v", err, fixture.calls)
+			}
+		})
+	}
+}
+
+func TestScopedWorkloadObservationRechecksPlacementIAMAndExactBasis(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		configure func(*scopedControllerTestFixture, *ScopedWorkloadObservationTarget)
+		want      codes.Code
+	}{
+		{"generation", func(_ *scopedControllerTestFixture, expected *ScopedWorkloadObservationTarget) {
+			expected.AssignmentGeneration++
+		}, codes.NotFound},
+		{"spec revision", func(_ *scopedControllerTestFixture, expected *ScopedWorkloadObservationTarget) {
+			expected.SpecRevision++
+		}, codes.NotFound},
+		{"spec digest", func(_ *scopedControllerTestFixture, expected *ScopedWorkloadObservationTarget) {
+			expected.SpecDigest = testScopedObservationDigest("b")
+		}, codes.NotFound},
+		{"normalization", func(_ *scopedControllerTestFixture, expected *ScopedWorkloadObservationTarget) {
+			expected.NormalizationVersion++
+		}, codes.NotFound},
+		{"inventory digest", func(_ *scopedControllerTestFixture, expected *ScopedWorkloadObservationTarget) {
+			expected.ProtectedTargetsDigest = testScopedObservationDigest("b")
+		}, codes.NotFound},
+		{"missing workload target", func(_ *scopedControllerTestFixture, expected *ScopedWorkloadObservationTarget) {
+			expected.WorkloadTargetID = "other"
+		}, codes.NotFound},
+		{"trusted policy", func(f *scopedControllerTestFixture, _ *ScopedWorkloadObservationTarget) {
+			f.state.TrustedBuild.Mode = "base"
+		}, codes.NotFound},
+		{"pending controller", func(f *scopedControllerTestFixture, _ *ScopedWorkloadObservationTarget) {
+			f.state.Latest.ActivatedAt = nil
+		}, codes.NotFound},
+		{"outdated placement", func(f *scopedControllerTestFixture, _ *ScopedWorkloadObservationTarget) { f.outdated = true }, codes.NotFound},
+		{"unavailable placement", func(f *scopedControllerTestFixture, _ *ScopedWorkloadObservationTarget) {
+			f.placementErr = errors.New("unavailable")
+		}, codes.Unavailable},
+		{"registration withdrawn during placement", func(f *scopedControllerTestFixture, _ *ScopedWorkloadObservationTarget) { f.withdrawAfterPlan = true }, codes.NotFound},
+		{"IAM denied during unavailable placement", func(f *scopedControllerTestFixture, _ *ScopedWorkloadObservationTarget) {
+			f.placementErr = errors.New("unavailable")
+			f.denyAfterPlan = true
+		}, codes.NotFound},
+		{"assignment changed during placement", func(f *scopedControllerTestFixture, _ *ScopedWorkloadObservationTarget) {
+			f.onPlan = func() {
+				replacement := *f.state.Latest
+				replacement.Generation++
+				f.state.Latest, f.state.Active = &replacement, &replacement
+			}
+		}, codes.Unavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture, controller, expected, ctx := scopedControllerFixture(t)
+			tc.configure(fixture, &expected)
+			if err := controller.ConfirmScopedWorkloadObservation(ctx, expected); status.Code(err) != tc.want ||
+				!slices.Contains(fixture.calls, "placement") || slices.Contains(fixture.calls, "quota") {
+				t.Fatalf("wrong scoped admission or quota activity: %v, %v", err, fixture.calls)
+			}
+		})
+	}
+}
+
+func testScopedObservationDigest(nibble string) string { return "sha256:" + strings.Repeat(nibble, 64) }
+
+type scopedControllerTestFixture struct {
+	Repository
+	AssignmentRepository
+	access.Authority
+	t                                          *testing.T
+	actor                                      access.Actor
+	state                                      store.AssignmentState
+	calls                                      []string
+	planCalls                                  int
+	onPlan                                     func()
+	placementErr                               error
+	outdated, denyAfterPlan, withdrawAfterPlan bool
+}
+
+func scopedControllerFixture(t *testing.T) (*scopedControllerTestFixture, *Controller, ScopedWorkloadObservationTarget, context.Context) {
+	t.Helper()
+	address := store.Address{AccountID: "account", ProjectID: "project", ApplicationID: "iap-00000000000000011", EnvironmentID: "ien-00000000000000021"}
+	actor := access.Actor{SubjectID: "service_account:controller", ClientID: "reader", AccountID: address.AccountID}
+	now := time.Now().UTC()
+	targets, digest, ok := store.CanonicalFenceTargets([]store.FenceTarget{{Kind: "workloads", TargetID: "slot"}})
+	if !ok {
+		t.Fatal("invalid fixture inventory")
+	}
+	record := &store.AssignmentRecord{Generation: 2, ControllerSubjectID: "controller", ActivatedAt: &now, Targets: targets, TargetsDigest: digest}
+	snapshot := &store.Snapshot{Revision: 3, CreatedAt: now, NormalizationVersion: 1, Digest: testScopedObservationDigest("a"), Spec: []byte("{}")}
+	fixture := &scopedControllerTestFixture{t: t, actor: actor, state: store.AssignmentState{
+		Address: address, Latest: record, Active: record, Current: snapshot,
+	}}
+	svc := &Service{repo: fixture, registration: fixture, assignments: &assignments{repo: fixture, plans: fixture}, requestQuota: fixture.charge}
+	expected := ScopedWorkloadObservationTarget{Address: address, ControllerID: "controller", WorkloadTargetID: "slot",
+		AssignmentGeneration: 2, SpecRevision: 3, NormalizationVersion: 1, SpecDigest: snapshot.Digest,
+		ProtectedTargetsDigest: digest, TrustedBuildDigest: "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
+	return fixture, svc.Controller(fixture), expected, WithAttempt(t.Context(), actor, "scoped-request", "", privateControllerAudience)
+}
+
+func (f *scopedControllerTestFixture) Check(_ context.Context, actor access.Actor, object, relation string) (bool, error) {
+	f.calls = append(f.calls, "check")
+	if actor != f.actor || object != "iori_environment:"+f.state.Address.EnvironmentID || relation != readControllerTarget {
+		f.t.Fatal("incorrect controller IAM request")
+	}
+	return !f.denyAfterPlan || f.planCalls == 0, nil
+}
+
+func (f *scopedControllerTestFixture) GetEnvironment(_ context.Context, id string) (store.Environment, error) {
+	f.calls = append(f.calls, "environment")
+	if id != f.state.Address.EnvironmentID {
+		f.t.Fatal("another environment reached the repository")
+	}
+	return store.Environment{Address: f.state.Address, Confirmed: true}, nil
+}
+
+func (f *scopedControllerTestFixture) Confirmed(_ context.Context, address store.Address) (bool, error) {
+	f.calls = append(f.calls, "registration")
+	if address != f.state.Address {
+		f.t.Fatal("another environment reached the registration authority")
+	}
+	return !f.withdrawAfterPlan || f.planCalls == 0, nil
+}
+
+func (f *scopedControllerTestFixture) ReadAssignment(_ context.Context, address store.Address) (store.AssignmentState, error) {
+	f.calls = append(f.calls, "assignment")
+	if address != f.state.Address {
+		f.t.Fatal("another environment reached the assignment repository")
+	}
+	return f.state, nil
+}
+
+func (f *scopedControllerTestFixture) PlanAssignment(_ context.Context, query AssignmentPlanQuery) (AssignmentPlan, error) {
+	f.calls = append(f.calls, "placement")
+	f.planCalls++
+	record := f.state.Latest
+	if query.Address != f.state.Address || query.ControllerSubjectID != record.ControllerSubjectID ||
+		query.Generation != record.Generation || query.PinnedTargetsDigest != record.TargetsDigest ||
+		query.Revision != f.state.Current.Revision {
+		f.t.Fatal("placement did not receive the live assignment basis")
+	}
+	if f.onPlan != nil {
+		f.onPlan()
+	}
+	return AssignmentPlan{Address: query.Address, ControllerSubjectID: query.ControllerSubjectID, Generation: query.Generation,
+		Revision: query.Revision, Targets: record.Targets, Outdated: f.outdated}, f.placementErr
+}
+
+func (f *scopedControllerTestFixture) charge(_ context.Context, subject string, address store.Address, mutation bool) (time.Duration, error) {
+	f.calls = append(f.calls, "quota")
+	if subject != f.actor.SubjectID || address != (store.Address{AccountID: f.state.Address.AccountID, ProjectID: f.state.Address.ProjectID}) || mutation {
+		f.t.Fatal("ordinary quota scope changed")
+	}
+	return 0, nil
+}

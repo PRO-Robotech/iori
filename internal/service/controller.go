@@ -227,32 +227,11 @@ func (c *Controller) GetTarget(ctx context.Context, request *ioriv1.GetTargetReq
 		return nil, apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/environmentId", "FORMAT", "invalid environment ID")
 	}
 	s := c.service
-	if err := s.checkAccess(ctx, caller, "iori_environment:"+id, readControllerTarget, ""); err != nil {
+	state, mode, err := s.loadControllerTargetRead(ctx, caller, subject, id)
+	if err != nil {
 		return nil, err
 	}
-	env, err := s.repo.GetEnvironment(ctx, id)
-	if err != nil {
-		return nil, storageError(err)
-	}
-	address := env.Address
-	if !env.Confirmed || address.EnvironmentID != id || !validApplicationAddress(applicationAddress(address), address.ApplicationID) {
-		return nil, apierror.NotFound()
-	}
-	state, err := s.assignments.repo.ReadAssignment(ctx, address)
-	if err != nil {
-		return nil, storageError(err)
-	}
-	record, mode := currentControllerAssignment(state, subject)
-	if state.Address != address || record == nil {
-		return nil, apierror.NotFound()
-	}
-	registered, err := s.registration.Confirmed(ctx, address)
-	if err != nil {
-		return nil, authorityError(err)
-	}
-	if !registered {
-		return nil, apierror.NotFound()
-	}
+	address := state.Address
 	if s.requestQuota != nil {
 		if err := s.checkAccess(ctx, caller, "iori_environment:"+address.EnvironmentID, readControllerTarget, ""); err != nil {
 			return nil, err
@@ -261,28 +240,69 @@ func (c *Controller) GetTarget(ctx context.Context, request *ioriv1.GetTargetReq
 	if err := s.chargeRequest(ctx, caller, address, false); err != nil {
 		return nil, err
 	}
-	planState, planErr := s.assignmentPlanState(ctx, state)
-	if err := s.recheckPlannedEnvironment(ctx, caller, address, readControllerTarget, ""); err != nil {
+	current, planState, err := s.recheckControllerTarget(ctx, caller, subject, state, mode)
+	if err != nil {
 		return nil, err
 	}
+	return controllerTargetMessage(current, current.Latest, mode, planState)
+}
+
+func (s *Service) loadControllerTargetRead(ctx context.Context, caller attempt, subject, id string) (store.AssignmentState, string, error) {
+	if err := s.checkAccess(ctx, caller, "iori_environment:"+id, readControllerTarget, ""); err != nil {
+		return store.AssignmentState{}, "", err
+	}
+	env, err := s.repo.GetEnvironment(ctx, id)
+	if err != nil {
+		return store.AssignmentState{}, "", storageError(err)
+	}
+	address := env.Address
+	if !env.Confirmed || address.EnvironmentID != id || !validApplicationAddress(applicationAddress(address), address.ApplicationID) {
+		return store.AssignmentState{}, "", apierror.NotFound()
+	}
+	state, err := s.assignments.repo.ReadAssignment(ctx, address)
+	if err != nil {
+		return store.AssignmentState{}, "", storageError(err)
+	}
+	record, mode := currentControllerAssignment(state, subject)
+	if state.Address != address || record == nil {
+		return store.AssignmentState{}, "", apierror.NotFound()
+	}
+	registered, err := s.registration.Confirmed(ctx, address)
+	if err != nil {
+		return store.AssignmentState{}, "", authorityError(err)
+	}
+	if !registered {
+		return store.AssignmentState{}, "", apierror.NotFound()
+	}
+	return state, mode, nil
+}
+
+func (s *Service) recheckControllerTarget(ctx context.Context, caller attempt, subject string,
+	state store.AssignmentState, mode string,
+) (store.AssignmentState, string, error) {
+	address := state.Address
+	planState, planErr := s.assignmentPlanState(ctx, state)
+	if err := s.recheckPlannedEnvironment(ctx, caller, address, readControllerTarget, ""); err != nil {
+		return store.AssignmentState{}, "", err
+	}
 	if planErr != nil {
-		return nil, planErr
+		return store.AssignmentState{}, "", planErr
 	}
 	current, err := s.assignments.repo.ReadAssignment(ctx, address)
 	if err != nil {
-		return nil, storageError(err)
+		return store.AssignmentState{}, "", storageError(err)
 	}
 	if ctx.Err() != nil {
-		return nil, apierror.Dependency()
+		return store.AssignmentState{}, "", apierror.Dependency()
 	}
 	latest, latestMode := currentControllerAssignment(current, subject)
 	if current.Address != address || latest == nil {
-		return nil, apierror.NotFound()
+		return store.AssignmentState{}, "", apierror.NotFound()
 	}
 	if latestMode != mode || !sameAssignmentPlanBasis(state, current) || !state.TrustedBuild.Equal(current.TrustedBuild) {
-		return nil, apierror.Dependency()
+		return store.AssignmentState{}, "", apierror.Dependency()
 	}
-	return controllerTargetMessage(current, latest, latestMode, planState)
+	return current, planState, nil
 }
 
 func currentControllerAssignment(state store.AssignmentState, subject string) (*store.AssignmentRecord, string) {
