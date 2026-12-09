@@ -53,11 +53,12 @@ type projectionOwnerVault struct {
 }
 
 type projectionOwnerProof struct {
-	Listen          ControllerListener `json:"listen"`
-	Audience        string             `json:"audience"`
-	Callers         []string           `json:"callers"`
-	SigningKey      VaultMetadataKey   `json:"signingKey"`
-	WorkloadCallers []string           `json:"workloadCallers,omitempty"`
+	Listen            ControllerListener          `json:"listen"`
+	Audience          string                      `json:"audience"`
+	Callers           []string                    `json:"callers"`
+	SigningKey        VaultMetadataKey            `json:"signingKey"`
+	WorkloadCallers   []string                    `json:"workloadCallers,omitempty"`
+	ScopedObservation *scopedVaultProjectionOwner `json:"scopedObservation,omitempty"`
 }
 
 // OpenVaultProjectionProofOwner opens only the read-only service and its
@@ -71,9 +72,9 @@ func OpenVaultProjectionProofOwner(ctx context.Context, path string) (*http.Serv
 		return nil, nil, errors.New("Vault proof owner requires only a proof listener configuration")
 	}
 	proof := cfg.Proof
-	if len(proof.Callers)+len(proof.WorkloadCallers) == 0 ||
+	if proof.ScopedObservation == nil && (len(proof.Callers)+len(proof.WorkloadCallers) == 0 ||
 		(len(proof.Callers) == 0 && (proof.Audience != "" || proof.SigningKey != (VaultMetadataKey{}) || cfg.Authority != (ReadOwner{}))) ||
-		(len(proof.WorkloadCallers) == 0 && len(cfg.Workloads) != 0) || (len(proof.WorkloadCallers) != 0 && len(cfg.Workloads) != 1) {
+		(len(proof.WorkloadCallers) == 0 && len(cfg.Workloads) != 0) || (len(proof.WorkloadCallers) != 0 && len(cfg.Workloads) != 1)) {
 		return nil, nil, errors.New("Vault projection proof owner must pin its configured readers and exact workload slot")
 	}
 	for _, peer := range proof.WorkloadCallers {
@@ -86,6 +87,13 @@ func OpenVaultProjectionProofOwner(ctx context.Context, path string) (*http.Serv
 		return nil, nil, err
 	}
 	server.TLSConfig.MinVersion = tls.VersionTLS13
+	var scoped *installedScopedVaultProjection
+	if proof.ScopedObservation != nil {
+		scoped, err = cfg.loadScopedProjectionOwner(ctx, server)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	native, err := cfg.openNative()
 	if err != nil {
 		return nil, nil, err
@@ -112,6 +120,14 @@ func OpenVaultProjectionProofOwner(ctx context.Context, path string) (*http.Serv
 	if err != nil {
 		closeOwner()
 		return nil, nil, err
+	}
+	if scoped != nil {
+		server.Handler, err = scoped.handler(reader)
+		if err != nil {
+			closeOwner()
+			return nil, nil, err
+		}
+		return server, closeOwner, nil
 	}
 	handler, closeUpstreams, err := cfg.openProofHandlers(reader, &server.TLSConfig.Certificates[0])
 	if err != nil {

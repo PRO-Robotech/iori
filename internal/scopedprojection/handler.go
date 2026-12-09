@@ -47,12 +47,53 @@ type handler struct {
 	signer     *workloadobservation.OwnerReceiptSigner
 	timeout    time.Duration
 	inflight   chan struct{}
+	later      *handler
 }
 
 // NewHandler installs one Projection role and creates its native reader using
 // a factory of installed owner clients. Requests cannot replace the witnesses
 // or introduce a callback to the native reader.
 func NewHandler(config HandlerConfig) (http.Handler, error) {
+	h, err := newHandler(config)
+	if err != nil {
+		return nil, err
+	}
+	return h, nil
+}
+
+// LayoutForDeployment derives the exact witness bracket for one leaf of the
+// installed Deployment observation graph.
+func LayoutForDeployment(leaf workloadobservation.DeploymentProjectionOpeningLayout) Layout {
+	return Layout{Projection: leaf.Projection,
+		Before: PhaseLayout{Plan: leaf.Before.Plan, Profile: leaf.Before.Profile, Fence: leaf.Before.Fence},
+		After:  PhaseLayout{Plan: leaf.After.Plan, Profile: leaf.After.Profile, Fence: leaf.After.Fence}}
+}
+
+// NewDeploymentHandler serves the pair of Projection reads from the exact
+// installed Deployment graph using one admission check and request budget.
+func NewDeploymentHandler(earlier, later HandlerConfig) (http.Handler, error) {
+	layout, ok := earlier.Scope.Openings.DeploymentOpeningLayout()
+	shared := earlier.Scope
+	shared.Layout = later.Scope.Layout
+	if !ok || earlier.Scope.Layout != LayoutForDeployment(layout.BeforeProjection) ||
+		later.Scope.Layout != LayoutForDeployment(layout.AfterProjection) || shared != later.Scope ||
+		earlier.CallerURI != later.CallerURI || earlier.CallerSPKI != later.CallerSPKI || earlier.Timeout != later.Timeout ||
+		earlier.Native.Slot != later.Native.Slot || earlier.Native.Applied != later.Native.Applied {
+		return nil, ErrConfig
+	}
+	first, err := newHandler(earlier)
+	if err != nil {
+		return nil, err
+	}
+	second, err := newHandler(later)
+	if err != nil {
+		return nil, err
+	}
+	first.later = second
+	return first, nil
+}
+
+func newHandler(config HandlerConfig) (*handler, error) {
 	scope, err := installScope(config.Scope)
 	key, native := config.Scope.Key, config.Native
 	if err != nil || !ownerhttp.ValidPeerURI(config.CallerURI) || config.CallerURI == scope.owner.Identity ||
@@ -139,7 +180,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid Projection request", http.StatusBadRequest)
 		return
 	}
-	verified, err := h.scope.verify(time.Now(), packet)
+	selected := h
+	verified, err := selected.scope.verify(time.Now(), packet)
+	if err != nil && h.later != nil {
+		selected = h.later
+		verified, err = selected.scope.verify(time.Now(), packet)
+	}
 	if err != nil {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
@@ -152,7 +198,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		projectionUnavailable(w)
 		return
 	}
-	reply, err := h.observe(ctx, packet, verified, live)
+	reply, err := selected.observe(ctx, packet, verified, live)
 	if err != nil || !live(time.Now()) {
 		projectionUnavailable(w)
 		return
