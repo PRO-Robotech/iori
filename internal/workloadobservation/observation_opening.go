@@ -162,6 +162,18 @@ func (o VerifiedObservationOpening) Target() ObservationTarget { return o.bound.
 
 func (o VerifiedObservationOpening) Deadline() time.Time { return o.bound.window.Deadline }
 
+// VerifyOutcome checks the addressed step's signed result. The caller
+// derives the outcome digest from the complete typed owner response.
+func (o VerifiedObservationOpening) VerifyOutcome(now time.Time, outcome ObservationOutcome) error {
+	if o.step == 0 || o.step != outcome.Claim.Step || !o.bound.prepared.live(now) {
+		return ErrOwnerReceipt
+	}
+	if _, ok := o.bound.verifyOutcome(now, outcome); !ok {
+		return ErrOwnerReceipt
+	}
+	return nil
+}
+
 // Claim резервирует шаг после штатного допуска владельца. Подпись начала
 // подтверждает область окна, а действующее право проверяется отдельно.
 func (o VerifiedObservationOpening) Claim(ctx context.Context, journal ObservationClaimJournal, now time.Time,

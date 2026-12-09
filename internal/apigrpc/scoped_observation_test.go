@@ -29,6 +29,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
@@ -182,7 +183,8 @@ func scopedObservationFixture(t *testing.T, profile ControllerProfile) (ScopedOb
 
 func TestScopedObservationOverPrivateMTLS(t *testing.T) {
 	ca := issueCertificate(t, 1, nil, 0)
-	serverCert := issueCertificate(t, 2, &ca, x509.ExtKeyUsageServerAuth)
+	serverPeer, _ := url.Parse("spiffe://site.test/iori-observation")
+	serverCert := issueCertificate(t, 2, &ca, x509.ExtKeyUsageServerAuth, serverPeer)
 	peer, _ := url.Parse("spiffe://site.test/effect-authority")
 	foreign, _ := url.Parse("spiffe://site.test/uninstalled")
 	clientCert := issueCertificate(t, 3, &ca, x509.ExtKeyUsageClientAuth, peer)
@@ -203,16 +205,22 @@ func TestScopedObservationOverPrivateMTLS(t *testing.T) {
 			t.Error("scope changed before the live target check")
 			return status.Error(codes.Internal, "wrong scope")
 		}
-		check := checks.Add(1)
+		checks.Add(1)
 		if authorizerDenied.Load() {
 			return status.Error(codes.PermissionDenied, "backend diagnostic must not reach the owner")
 		}
 		journal.mu.Lock()
 		defer journal.mu.Unlock()
-		if journal.claim.Step != 1 || journal.confirmed != (check == 2) {
+		if journal.claim.Step != 1 || !journal.confirmed {
 			t.Error("live target check ran before its one-use journal entry")
 		}
 		return nil
+	}
+	duplicate := slot
+	duplicate.Profile.PeerURI = foreign.String()
+	duplicate.Profile.ClientID = "other-effect-client"
+	if _, err := NewScopedObservationHandler(verifier, authorize, []ScopedObservationSlot{slot, duplicate}); err == nil {
+		t.Fatal("a second admission profile could redeem the receipt owner's reservation")
 	}
 	handler, err := NewScopedObservationHandler(verifier, authorize, []ScopedObservationSlot{slot, deniedSlot})
 	if err != nil {
@@ -245,6 +253,18 @@ func TestScopedObservationOverPrivateMTLS(t *testing.T) {
 		return &http.Client{Transport: transport, Timeout: 2 * time.Second}
 	}
 	owner, alien := makeClient(clientCert), makeClient(foreignCert)
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveClient, err := NewObservationOwnerClient(ObservationOwnerClientConfig{
+		Owner: ownerhttp.Config{Origin: "https://" + net.JoinHostPort("localhost", port), PeerURI: serverPeer.String(),
+			RootCAs: roots, ClientCertificate: clientCert, Timeout: 2 * time.Second},
+		Slot: slot.ID, Credential: func(context.Context) (string, error) { return "effect-current", nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	post := func(c *http.Client, path string, payload any, credential string, want int) []byte {
 		t.Helper()
 		raw, err := json.Marshal(payload)
@@ -278,35 +298,49 @@ func TestScopedObservationOverPrivateMTLS(t *testing.T) {
 	if checks.Load() != 0 {
 		t.Fatal("invalid owner reached live target")
 	}
-	body := post(owner, ObservationClaimPath, claim, "effect-current", http.StatusOK)
-	var reply ObservationClaimReply
-	if !decodeObservationPacket(body, &reply) {
-		t.Fatal("claim did not return the canonical reservation")
+	signed, err := liveClient.Claim(t.Context(), claim.Opening, claim.Step, claim.Selector, nil)
+	if err != nil {
+		t.Fatalf("admitted h2 owner claim: %v", err)
+	}
+	if checks.Load() != 0 {
+		t.Fatal("claim performed the live target check before physical I/O")
 	}
 	now := time.Now()
 	verified, err := slot.Openings.Verify(now, claim.Opening, slot.Owner, claim.Step, claim.Selector)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := slot.Openings.VerifyReservation(now, reply.Reservation, verified); err != nil {
+	if _, err := slot.Openings.VerifyReservation(now, signed, verified); err != nil {
 		t.Fatal(err)
 	}
 	confirm := ObservationConfirmRequest{Slot: claim.Slot, Opening: claim.Opening,
-		Step: claim.Step, Selector: claim.Selector, Reservation: reply.Reservation}
+		Step: claim.Step, Selector: claim.Selector, Reservation: signed}
+	forged := confirm
+	forged.Reservation = claim.Opening
+	post(owner, ObservationConfirmPath, forged, "effect-current", http.StatusForbidden)
 	post(owner, ObservationConfirmPath, confirm, "revoked", http.StatusUnauthorized)
-	post(owner, ObservationConfirmPath, confirm, "effect-current", http.StatusNoContent)
+	if err := liveClient.Confirm(t.Context(), claim.Opening, signed, claim.Step, claim.Selector); err != nil {
+		t.Fatalf("admitted h2 owner late confirmation: %v", err)
+	}
 	post(owner, ObservationConfirmPath, confirm, "effect-current", http.StatusServiceUnavailable)
 	post(owner, ObservationClaimPath, claim, "effect-current", http.StatusServiceUnavailable)
-	if checks.Load() != 2 {
+	if checks.Load() != 1 {
 		t.Fatal("retry reached live target without a new successful CAS")
 	}
 	authorizerDenied.Store(true)
-	body = post(owner, ObservationClaimPath, deniedClaim, "effect-current", http.StatusForbidden)
+	body := post(owner, ObservationClaimPath, deniedClaim, "effect-current", http.StatusOK)
+	var deniedReply ObservationClaimReply
+	if !decodeObservationPacket(body, &deniedReply) {
+		t.Fatal("claim did not return a reservation for the late permission check")
+	}
+	deniedConfirm := ObservationConfirmRequest{Slot: deniedClaim.Slot, Opening: deniedClaim.Opening,
+		Step: deniedClaim.Step, Selector: deniedClaim.Selector, Reservation: deniedReply.Reservation}
+	body = post(owner, ObservationConfirmPath, deniedConfirm, "effect-current", http.StatusForbidden)
 	if bytes.Contains(body, []byte("reservation")) {
 		t.Fatal("denied live target returned a signed reservation")
 	}
-	post(owner, ObservationClaimPath, deniedClaim, "effect-current", http.StatusServiceUnavailable)
-	if checks.Load() != 3 {
+	post(owner, ObservationConfirmPath, deniedConfirm, "effect-current", http.StatusServiceUnavailable)
+	if checks.Load() != 2 {
 		t.Fatal("a denied live check could repeat its consumed CAS")
 	}
 }

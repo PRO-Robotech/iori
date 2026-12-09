@@ -86,6 +86,19 @@ func TestObservationOpeningRoundTripsBoundJournalAndStep(t *testing.T) {
 	if err != nil || reserved.Slot.Owner != owner || reserved.Claim.Step != 1 || reserved.Slot.SelectorDigest != f.selectors[0] {
 		t.Fatalf("opening did not reserve its exact proof-bound step: %v", err)
 	}
+	result := OwnerReceipt{Slot: reserved.Slot, ResultDigest: receiptTestDigest("d"), MeasuredAt: f.journal.now}
+	signed, err := f.signers[0].Sign(f.journal.now, result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcome := ObservationOutcome{Claim: reserved.Claim, ResultDigest: result.ResultDigest, MeasuredAt: result.MeasuredAt, Receipt: signed}
+	if err := verified.VerifyOutcome(f.journal.now, outcome); err != nil {
+		t.Fatalf("verified effect rejected the authentic outcome: %v", err)
+	}
+	outcome.ResultDigest = receiptTestDigest("e")
+	if err := verified.VerifyOutcome(f.journal.now, outcome); err != ErrOwnerReceipt {
+		t.Fatalf("verified effect accepted modified physical metadata: %v", err)
+	}
 	zero := VerifiedObservationOpening{}
 	if reserved, err := zero.Claim(t.Context(), f, f.journal.now, nil); reserved != (ReservedObservationStep{}) ||
 		err != walauthority.ErrObservationInvalid {

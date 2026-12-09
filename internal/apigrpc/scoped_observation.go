@@ -77,8 +77,8 @@ type scopedObservationPeer struct {
 }
 
 // ScopedObservationHandler serves metadata reservations on the existing
-// private mTLS listener. The configured authorizer runs with the exact
-// request's private admission, after the journal has bounded the read.
+// private mTLS listener. Its live target authorizer runs during the late
+// check, under the exact request's private admission and one-use reservation.
 type ScopedObservationHandler struct {
 	verifier  ControllerVerifier
 	authorize ScopedObservationAuthorize
@@ -91,12 +91,17 @@ func NewScopedObservationHandler(verifier ControllerVerifier, authorize ScopedOb
 		return nil, errors.New("scoped observation requires a controller verifier, authorizer and installed slots")
 	}
 	peers := make(map[string]scopedObservationPeer)
+	receiptProfiles := make(map[string]ControllerProfile)
 	for _, slot := range slots {
 		if !jwsv1.ValidID(slot.ID) || !slot.Profile.Valid() || !ownerhttp.ValidPeerURI(slot.Profile.PeerURI) ||
 			slot.Owner.Role != workloadobservation.ReceiptEffectRole || !ownerhttp.ValidPeerURI(slot.Owner.Identity) ||
 			slot.Openings == nil || slot.Signer == nil || slot.Journal == nil {
 			return nil, errors.New("invalid scoped Effect observation slot")
 		}
+		if profile, exists := receiptProfiles[slot.Owner.Identity]; exists && profile != slot.Profile {
+			return nil, errors.New("scoped observation receipt owner uses multiple admission profiles")
+		}
+		receiptProfiles[slot.Owner.Identity] = slot.Profile
 		peer, exists := peers[slot.Profile.PeerURI]
 		if !exists {
 			peer = scopedObservationPeer{profile: slot.Profile, slots: make(map[string]ScopedObservationSlot)}
@@ -245,15 +250,19 @@ func (h *ScopedObservationHandler) serveObservation(w http.ResponseWriter, r *ht
 	}
 	if err != nil || ctx.Err() != nil {
 		code := http.StatusServiceUnavailable
-		if ctx.Err() == nil && errors.Is(err, workloadobservation.ErrObservationOpening) {
+		if ctx.Err() == nil && (errors.Is(err, workloadobservation.ErrObservationOpening) ||
+			errors.Is(err, workloadobservation.ErrObservationReservation)) {
 			code = http.StatusForbidden
 		}
 		observationFailure(w, code)
 		return
 	}
-	// A failed live decision consumes this reservation without releasing any
-	// credential that could start or confirm the physical read.
-	err = h.authorize(ctx, target)
+	// The frame carries metadata only. The Effect owner samples its physical
+	// fence before rechecking live target permission, then rereads WAL before
+	// releasing any signed result.
+	if reservation != "" {
+		err = h.authorize(ctx, target)
+	}
 	now = time.Now()
 	if ctx.Err() != nil || !actor.ExpiresAt.After(now) || !ownerhttp.PeerValidAt(*r.TLS, now) {
 		observationFailure(w, http.StatusServiceUnavailable)
