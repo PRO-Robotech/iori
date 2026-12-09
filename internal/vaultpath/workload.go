@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -40,25 +41,58 @@ type WorkloadProjectionReader interface {
 	ConfirmWorkloadRead(context.Context, workloadgrant.Request, string) (bool, error)
 }
 
+// ScopedWorkloadProjectionReader receives the original compact proof after the
+// guard matches it to the authenticated OAuth credential and exact Vault read.
+// The checked request stays in-process. The coordinator's opening request
+// carries only the signed proof.
+type ScopedWorkloadProjectionReader interface {
+	ConfirmScopedWorkloadRead(context.Context, workloadgrant.Request, string) (bool, error)
+}
+
 // WorkloadHandler admits one exact version read on a listener that requires the
 // configured delivery owner's mTLS identity.
 type WorkloadHandler struct {
-	config     Config
-	origin     url.URL
-	authority  Authority
-	verifier   WorkloadProofVerifier
-	projection WorkloadProjectionReader
-	attempts   AttemptConsumer
-	upstream   *http.Client
+	config      Config
+	origin      url.URL
+	authority   Authority
+	verifier    WorkloadProofVerifier
+	confirmRead func(context.Context, workloadgrant.Request, string) (bool, error)
+	attempts    AttemptConsumer
+	upstream    *http.Client
 }
 
 func NewWorkloadHandler(cfg Config, authority Authority, verifier WorkloadProofVerifier, projection WorkloadProjectionReader,
 	attempts AttemptConsumer) (*WorkloadHandler, error) {
+	if !concrete(projection) {
+		return nil, errRouteConfig
+	}
+	return newWorkloadHandler(cfg, authority, verifier, func(ctx context.Context, req workloadgrant.Request, proof string) (bool, error) {
+		digest := sha256.Sum256([]byte(proof))
+		return projection.ConfirmWorkloadRead(ctx, req, "sha256:"+hex.EncodeToString(digest[:]))
+	}, attempts)
+}
+
+// NewScopedWorkloadHandler installs the scoped observation capability used by
+// this route. Consume and Vault access require a successful scoped observation.
+func NewScopedWorkloadHandler(cfg Config, authority Authority, verifier WorkloadProofVerifier, projection ScopedWorkloadProjectionReader,
+	attempts AttemptConsumer) (*WorkloadHandler, error) {
+	if !concrete(projection) {
+		return nil, errRouteConfig
+	}
+	return newWorkloadHandler(cfg, authority, verifier, func(ctx context.Context, req workloadgrant.Request, proof string) (bool, error) {
+		req.Keys = slices.Clone(req.Keys)
+		return projection.ConfirmScopedWorkloadRead(ctx, req, proof)
+	}, attempts)
+}
+
+func newWorkloadHandler(cfg Config, authority Authority, verifier WorkloadProofVerifier,
+	confirmRead func(context.Context, workloadgrant.Request, string) (bool, error), attempts AttemptConsumer,
+) (*WorkloadHandler, error) {
 	inline, ok := cfg.OpenBao.pinned()
 	if !ok || cfg.Endpoint.AuthMode != vaultkv.AuthProtectedOAuth || cfg.Endpoint.Validate() != nil ||
 		!ownerhttp.ValidPeerURI(cfg.CallerURI) || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) ||
 		cfg.Timeout <= 0 || cfg.Timeout > vaultkv.MaxOperationTime ||
-		!concrete(authority) || !concrete(verifier) || !concrete(projection) || !concrete(attempts) ||
+		!concrete(authority) || !concrete(verifier) || !concrete(attempts) ||
 		authority.Issuer() == "" || authority.Audience() == "" || verifier.Endpoint() != cfg.Endpoint {
 		return nil, errRouteConfig
 	}
@@ -68,7 +102,7 @@ func NewWorkloadHandler(cfg Config, authority Authority, verifier WorkloadProofV
 	}
 	cfg.OpenBao = inline
 	return &WorkloadHandler{config: cfg, origin: *origin, authority: authority, verifier: verifier,
-		projection: projection, attempts: attempts, upstream: upstreamClient(cfg.Timeout, cfg.RootCAs)}, nil
+		confirmRead: confirmRead, attempts: attempts, upstream: upstreamClient(cfg.Timeout, cfg.RootCAs)}, nil
 }
 
 type workloadReceipt struct {
@@ -166,8 +200,7 @@ func (h *WorkloadHandler) read(ctx context.Context, request *http.Request, req w
 	route vaultkv.Route, proof string, actor access.Actor, digest [sha256.Size]byte) ([]string, error) {
 	var values []string
 	err := h.authority.WithOriginalCredential(ctx, actor, digest, func(ctx context.Context) error {
-		proofDigest := sha256.Sum256([]byte(proof))
-		allowed, err := h.projection.ConfirmWorkloadRead(ctx, req, "sha256:"+hex.EncodeToString(proofDigest[:]))
+		allowed, err := h.confirmRead(ctx, req, proof)
 		if err != nil || ctx.Err() != nil || !validCaller(request.TLS, h.config.CallerURI) {
 			return vaultkv.ErrUnavailable
 		}
