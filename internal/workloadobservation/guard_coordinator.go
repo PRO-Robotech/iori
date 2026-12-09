@@ -29,7 +29,7 @@ import (
 type GuardObservationJournal interface {
 	ObservationClaimJournal
 	ReadEpoch(context.Context) (walauthority.ObservationEpoch, error)
-	Begin(context.Context, walauthority.ObservationOpening, walauthority.ObservationEpoch) (walauthority.ObservationWindow, error)
+	BeginAny(context.Context, []walauthority.ObservationOpening, walauthority.ObservationEpoch) (walauthority.ObservationWindow, error)
 }
 
 var _ GuardObservationJournal = (*walauthority.EtcdObservationJournal)(nil)
@@ -101,6 +101,8 @@ func (c *GuardCoordinator) Begin(ctx context.Context, req workloadgrant.Request,
 	}
 	ctx, cancel := context.WithDeadline(ctx, req.Deadline)
 	defer cancel()
+	deadline, _ := ctx.Deadline()
+	deadline = deadline.Truncate(time.Millisecond)
 	epoch, err := c.config.Journal.ReadEpoch(ctx)
 	if err != nil || ctx.Err() != nil {
 		return GuardObservation{}, walauthority.ErrObservationUnavailable
@@ -125,20 +127,30 @@ func (c *GuardCoordinator) Begin(ctx context.Context, req workloadgrant.Request,
 	}
 	now := c.now()
 	scope := ObservationScope{Target: pin, ProofDigest: proofDigest, RequestDigest: "sha256:" + hex.EncodeToString(requestDigest[:]),
-		OpenedAt: now.Truncate(time.Millisecond), Deadline: req.Deadline}
-	slot := requestDigest[0] % c.config.Slots
-	prepared, err := c.config.Graph.Prepare(now, scope, c.partition, slot, selectors)
-	if err != nil {
-		return GuardObservation{}, err
+		OpenedAt: now.Truncate(time.Millisecond), Deadline: deadline}
+	prepared := make([]PreparedObservation, c.config.Slots)
+	openings := make([]walauthority.ObservationOpening, 0, c.config.Slots)
+	first := requestDigest[0] % c.config.Slots
+	for offset := range c.config.Slots {
+		slot := (first + offset) % c.config.Slots
+		candidate, err := c.config.Graph.Prepare(now, scope, c.partition, slot, selectors)
+		if err != nil {
+			return GuardObservation{}, err
+		}
+		prepared[slot] = candidate
+		openings = append(openings, candidate.JournalOpening())
 	}
-	window, err := c.config.Journal.Begin(ctx, prepared.JournalOpening(), epoch)
+	window, err := c.config.Journal.BeginAny(ctx, openings, epoch)
 	if err != nil {
 		return GuardObservation{}, err
 	}
 	if ctx.Err() != nil {
 		return GuardObservation{}, walauthority.ErrObservationUnavailable
 	}
-	bound, err := prepared.BindAuthenticatedWindow(c.now(), window)
+	if window.Slot >= c.config.Slots {
+		return GuardObservation{}, walauthority.ErrObservationInvalid
+	}
+	bound, err := prepared[window.Slot].BindAuthenticatedWindow(c.now(), window)
 	if err != nil {
 		return GuardObservation{}, err
 	}

@@ -29,6 +29,7 @@ type guardCoordinatorFixture struct {
 	targetErr    error
 	readEpochErr error
 	deadline     time.Time
+	openings     []walauthority.ObservationOpening
 }
 
 func (f *guardCoordinatorFixture) BoundController() (string, string) {
@@ -48,11 +49,13 @@ func (f *guardCoordinatorFixture) ReadEpoch(context.Context) (walauthority.Obser
 	return walauthority.ObservationEpoch{}, f.readEpochErr
 }
 
-func (f *guardCoordinatorFixture) Begin(_ context.Context, opening walauthority.ObservationOpening,
+func (f *guardCoordinatorFixture) BeginAny(_ context.Context, openings []walauthority.ObservationOpening,
 	_ walauthority.ObservationEpoch) (walauthority.ObservationWindow, error) {
 	f.trace = append(f.trace, "begin")
+	f.openings = slices.Clone(openings)
 	f.window.ID = uuid.New()
-	f.window.ObservationOpening = opening
+	// Simulate a confirmed conflict at the first choice.
+	f.window.ObservationOpening = openings[1]
 	return f.window, nil
 }
 
@@ -141,6 +144,11 @@ func TestGuardCoordinatorOrdersEpochAndTargetAroundReceipts(t *testing.T) {
 			}
 			if req.Keys[0] != "A" || observation.Target() == f.target {
 				t.Fatal("verified keys or the admitted target share mutable storage")
+			}
+			first, chosen := f.openings[0], f.openings[1]
+			if first.Slot == chosen.Slot || first.ScopeDigest == chosen.ScopeDigest || first.Partition != chosen.Partition ||
+				observation.Bound().window.ObservationOpening != chosen {
+				t.Fatal("alternate quota slot was not bound to its own opening")
 			}
 			f.bound = observation.Bound()
 			one, two := f.claim(t, 1), f.claim(t, 2)
