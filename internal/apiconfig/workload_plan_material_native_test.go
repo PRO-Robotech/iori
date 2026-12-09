@@ -25,7 +25,42 @@ func TestNativeGuardDeploymentPlanMaterial(t *testing.T) {
 	if !filepath.IsAbs(directory) || !filepath.IsAbs(input) {
 		t.Fatal("native Plan material fixture requires absolute input paths")
 	}
+	var release struct {
+		Version int                          `json:"version"`
+		Plan    *effectreadback.WorkloadPlan `json:"plan"`
+	}
+	releaseFile, err := readMaterial(input, 1<<20, true)
+	if err != nil || json.Unmarshal(releaseFile, &release) != nil || release.Version != 1 || release.Plan == nil {
+		t.Fatal("cannot read versioned Plan from the canonical rendered release")
+	}
+	plan := release.Plan
+	installation, authority := readNativeGuardPlanMaterialAuthority(t, directory, plan)
+	verify, err := authority.load(installation, 12*time.Second)
+	if err != nil {
+		t.Fatal("cannot configure the installed Plan material authority")
+	}
+	if matched, err := verify(t.Context(), plan); err != nil || !matched {
+		t.Fatal("live Kubernetes material did not match the exact approved Plan")
+	}
 
+	// Use the same immutable ConfigMap and change only the digest in the Plan.
+	different := *plan
+	delivery := *plan.DirectDelivery
+	delivery.MaterialDigest = "sha256:" + strings.Repeat("0", 64)
+	if delivery.MaterialDigest == plan.DirectDelivery.MaterialDigest {
+		delivery.MaterialDigest = "sha256:" + strings.Repeat("1", 64)
+	}
+	different.DirectDelivery = &delivery
+	if matched, err := verify(t.Context(), &different); err != nil || matched {
+		t.Fatal("Plan material authority did not reject the mismatched digest")
+	}
+}
+
+func readNativeGuardPlanMaterialAuthority(t *testing.T, directory string, plan *effectreadback.WorkloadPlan) (string, workloadPlanMaterialAuthority) {
+	t.Helper()
+	if !filepath.IsAbs(directory) {
+		t.Fatal("native Plan material fixture directory must be absolute")
+	}
 	var pins struct {
 		Origin               string `json:"origin"`
 		ClusterID            string `json:"clusterId"`
@@ -50,22 +85,13 @@ func TestNativeGuardDeploymentPlanMaterial(t *testing.T) {
 	if err != nil || json.Unmarshal(pinsFile, &pins) != nil {
 		t.Fatal("cannot read the independently installed Plan material pins")
 	}
-	var release struct {
-		Version int                          `json:"version"`
-		Plan    *effectreadback.WorkloadPlan `json:"plan"`
-	}
-	releaseFile, err := readMaterial(input, 1<<20, true)
-	if err != nil || json.Unmarshal(releaseFile, &release) != nil || release.Version != 1 || release.Plan == nil {
-		t.Fatal("cannot read versioned Plan from the canonical rendered release")
-	}
-	plan := release.Plan
 	if plan.ClusterID != pins.ClusterID || plan.NamespaceUID != pins.NamespaceUID || plan.ServiceAccountUID != pins.ServiceAccountUID ||
 		plan.Scope.Address.AccountID != pins.Namespace || plan.Scope.Address.ApplicationID != pins.ServiceAccount ||
 		plan.DirectDelivery == nil || plan.DirectDelivery.ConfigMap != pins.ConfigMap ||
 		plan.DirectDelivery.MaterialDigest != pins.MaterialDigest || plan.DirectDelivery.FederationTokenAudience != pins.FederationIssuer {
 		t.Fatal("installed Plan material pins and canonical release disagree")
 	}
-	authority := workloadPlanMaterialAuthority{
+	return pins.InstallationID, workloadPlanMaterialAuthority{
 		ClusterID: pins.ClusterID,
 		Kubernetes: workloadKubernetesReader{
 			Origin: pins.Origin, CAFile: filepath.Join(directory, "ca.pem"),
@@ -76,24 +102,5 @@ func TestNativeGuardDeploymentPlanMaterial(t *testing.T) {
 		Issuer: pins.FederationIssuer, KeyID: pins.DeliveryKeyID,
 		ProtectedOwnerOrigin: pins.ProtectedOwnerOrigin, ProtectedOwnerCADigest: pins.OwnerCADigest,
 		Subjects: map[string]string{pins.Namespace + "/" + pins.ServiceAccount: pins.SubjectID},
-	}
-	verify, err := authority.load(pins.InstallationID, 12*time.Second)
-	if err != nil {
-		t.Fatal("cannot configure the installed Plan material authority")
-	}
-	if matched, err := verify(t.Context(), plan); err != nil || !matched {
-		t.Fatal("live Kubernetes material did not match the exact approved Plan")
-	}
-
-	// Use the same immutable ConfigMap and change only the digest in the Plan.
-	different := *plan
-	delivery := *plan.DirectDelivery
-	delivery.MaterialDigest = "sha256:" + strings.Repeat("0", 64)
-	if delivery.MaterialDigest == plan.DirectDelivery.MaterialDigest {
-		delivery.MaterialDigest = "sha256:" + strings.Repeat("1", 64)
-	}
-	different.DirectDelivery = &delivery
-	if matched, err := verify(t.Context(), &different); err != nil || matched {
-		t.Fatal("Plan material authority did not reject the mismatched digest")
 	}
 }
