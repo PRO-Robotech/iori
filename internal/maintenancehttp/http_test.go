@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
@@ -24,6 +25,8 @@ import (
 	"github.com/google/uuid"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	statuspb "google.golang.org/genproto/googleapis/rpc/status"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -324,6 +327,42 @@ func assertReason(t *testing.T, body []byte, want string) {
 		}
 	}
 	t.Fatalf("expected %s in error response %s", want, body)
+}
+
+func TestMaintenanceErrorDoesNotExposeBackendStatus(t *testing.T) {
+	const backend = "backend probe detail (SQLSTATE 53100)"
+	forged, err := status.New(codes.Internal, backend).WithDetails(&errdetails.ErrorInfo{
+		Domain: apierror.Domain, Reason: "INTERNAL",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		err, want error
+		httpCode  int
+	}{
+		{"foreign domain lookalike", forged.Err(), apierror.Internal(), http.StatusInternalServerError},
+		{"wrapped classified error", fmt.Errorf("%s: %w", backend, apierror.NotFound()), apierror.NotFound(), http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			writeError(recorder, tc.err)
+			var got statuspb.Status
+			if err := protojson.Unmarshal(recorder.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			want := status.Convert(tc.want)
+			if recorder.Code != tc.httpCode || codes.Code(got.GetCode()) != want.Code() ||
+				got.GetMessage() != want.Message() || len(got.GetDetails()) != 1 {
+				t.Fatalf("HTTP %d with response %s", recorder.Code, recorder.Body)
+			}
+			info := new(errdetails.ErrorInfo)
+			if err := got.GetDetails()[0].UnmarshalTo(info); err != nil || !proto.Equal(info, want.Details()[0].(*errdetails.ErrorInfo)) {
+				t.Fatalf("unexpected detail %v in response %s", info, recorder.Body)
+			}
+		})
+	}
 }
 
 func newCA(t *testing.T) (*x509.Certificate, ed25519.PrivateKey, *x509.CertPool) {

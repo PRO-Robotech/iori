@@ -4,9 +4,23 @@
 package apihttp
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	statuspb "google.golang.org/genproto/googleapis/rpc/status"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/apierror"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -62,5 +76,72 @@ func TestGatewayJSONArgumentPresence(t *testing.T) {
 				t.Fatalf("JSON must distinguish omitted, empty, and non-empty OCI arguments: %s", body)
 			}
 		})
+	}
+}
+
+func TestHTTPErrorDoesNotExposeBackendStatus(t *testing.T) {
+	const backend = "backend probe detail (SQLSTATE 53100)"
+	foreign, err := status.New(codes.Internal, backend).WithDetails(&errdetails.ErrorInfo{
+		Domain: apierror.Domain, Reason: "INTERNAL", Metadata: map[string]string{"private": backend},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, message, challenge string
+		err                      error
+		httpCode                 int
+		code                     codes.Code
+	}{
+		{"foreign domain lookalike", "internal error", "", foreign.Err(), http.StatusInternalServerError, codes.Internal},
+		{"bare authentication", "authentication failed", `Bearer realm="iori", error="invalid_token"`,
+			status.Error(codes.Unauthenticated, backend), http.StatusUnauthorized, codes.Unauthenticated},
+		{"wrapped classified error", "target not found", "", fmt.Errorf("%s: %w", backend, apierror.NotFound()),
+			http.StatusNotFound, codes.NotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			writeError(recorder, tc.err)
+			var decoded statuspb.Status
+			if err := protojson.Unmarshal(recorder.Body.Bytes(), &decoded); err != nil {
+				t.Fatal(err)
+			}
+			if recorder.Code != tc.httpCode || codes.Code(decoded.GetCode()) != tc.code || decoded.GetMessage() != tc.message ||
+				len(decoded.GetDetails()) != 1 || recorder.Header().Get("WWW-Authenticate") != tc.challenge ||
+				strings.Contains(recorder.Body.String(), "SQLSTATE") || strings.Contains(recorder.Body.String(), "backend probe detail") {
+				t.Fatalf("HTTP %d, WWW-Authenticate %q, response %s", recorder.Code, recorder.Header().Get("WWW-Authenticate"), recorder.Body)
+			}
+		})
+	}
+}
+
+type stepUpAuthority struct{ access.Authority }
+
+func (stepUpAuthority) Authenticate(context.Context, string) (access.Actor, error) {
+	return access.Actor{
+		SubjectID: "user:step-up", ClientID: "iori-test", ExpiresAt: time.Now().Add(time.Minute),
+	}, nil
+}
+
+func TestHTTPEdgeKeepsStepUpChallenge(t *testing.T) {
+	handler := edge{
+		authority: stepUpAuthority{}, ceremonyAvailable: true,
+		next: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			t.Error("step up must happen before dispatch")
+		}),
+	}
+	request := httptest.NewRequest(http.MethodGet, "/iori/v1/environments/ien-00000000000000001", nil)
+	request.Header.Set("Authorization", "Bearer test")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	var result statuspb.Status
+	if err := protojson.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusUnauthorized || codes.Code(result.GetCode()) != codes.Unauthenticated ||
+		result.GetMessage() != "authentication level is insufficient" || len(result.GetDetails()) != 0 ||
+		!strings.Contains(response.Body.String(), `"details":[]`) ||
+		response.Header().Get("WWW-Authenticate") != `Bearer error="insufficient_user_authentication", acr_values="1"` {
+		t.Fatalf("HTTP %d with headers %v and body %s", response.Code, response.Header(), response.Body)
 	}
 }

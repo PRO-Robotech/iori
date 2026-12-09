@@ -5,6 +5,7 @@
 package apigrpc
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -204,14 +205,20 @@ func handlerError(err error) error {
 	switch {
 	case apierror.SourceOf(err) != "":
 		return apierror.Dependency()
-	case errors.Is(err, access.ErrUnauthenticated), status.Code(err) == codes.Unauthenticated:
+	case errors.Is(err, access.ErrUnauthenticated):
 		return apierror.Authentication()
-	case errors.Is(err, access.ErrUnavailable), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), status.Code(err) == codes.Unavailable:
+	case errors.Is(err, access.ErrUnavailable), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return apierror.Dependency()
 	}
-	var typed interface{ GRPCStatus() *status.Status }
-	if errors.As(err, &typed) && typed.GRPCStatus() != nil {
-		return typed.GRPCStatus().Err()
+	classified := apierror.Exposed(err)
+	switch status.Code(cmp.Or(classified, err)) {
+	case codes.Unauthenticated:
+		return apierror.Authentication()
+	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled:
+		return apierror.Dependency()
+	}
+	if classified != nil {
+		return classified
 	}
 	return apierror.Internal()
 }

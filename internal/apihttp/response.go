@@ -132,31 +132,32 @@ func gatewayError(_ context.Context, _ *runtime.ServeMux, _ runtime.Marshaler, w
 }
 
 func writeError(w http.ResponseWriter, err error) {
-	st := status.Convert(err)
 	if source := apierror.SourceOf(err); source != "" {
 		if measured, ok := w.(*responseStatus); ok {
 			measured.dependency = source
 		}
-		// A local wrapper must not change the canonical dependency message.
-		st = status.Convert(apierror.Dependency())
 	}
+	classified := apierror.Exposed(err)
+	if classified == nil {
+		switch status.Code(err) {
+		case codes.Unauthenticated:
+			classified = apierror.Authentication()
+		case codes.InvalidArgument:
+			classified = wirejson.BadBody("", "FORMAT", "invalid request body")
+		case codes.NotFound, codes.Unimplemented:
+			classified = apierror.NotFound()
+		case codes.Canceled, codes.DeadlineExceeded, codes.Unavailable:
+			classified = apierror.Dependency()
+		default:
+			classified = apierror.Internal()
+		}
+	}
+	st := status.Convert(classified)
 	var reason string
 	for _, detail := range st.Details() {
 		if info, ok := detail.(*errdetails.ErrorInfo); ok && info.Domain == apierror.Domain {
 			reason = info.Reason
 			break
-		}
-	}
-	if reason == "" && st.Code() != codes.Unauthenticated {
-		switch st.Code() {
-		case codes.InvalidArgument:
-			st = status.Convert(wirejson.BadBody("", "FORMAT", "invalid request body"))
-		case codes.NotFound, codes.Unimplemented:
-			st = status.Convert(apierror.NotFound())
-		case codes.Canceled, codes.DeadlineExceeded, codes.Unavailable:
-			st = status.Convert(apierror.Dependency())
-		default:
-			st = status.Convert(apierror.Internal())
 		}
 	}
 	if reason == "AUTHN_REQUIRED" {

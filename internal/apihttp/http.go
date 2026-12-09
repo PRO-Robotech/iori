@@ -20,7 +20,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/PRO-Robotech/iori/internal/access"
@@ -187,7 +186,7 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_user_authentication", acr_values="1"`)
-		writeError(w, status.Error(codes.Unauthenticated, "authentication level is insufficient"))
+		writeError(w, apierror.InsufficientAuthentication())
 		return
 	}
 	if err := e.validateQuery(r); err != nil {

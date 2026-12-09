@@ -4,6 +4,7 @@
 package apierror
 
 import (
+	"errors"
 	"strconv"
 	"time"
 
@@ -17,6 +18,25 @@ const Domain = "iori.kacho.cloud"
 
 const MaxRetryDelay = 300 * time.Second
 
+type clientError struct{ status *status.Status }
+
+func (e *clientError) Error() string              { return e.status.Err().Error() }
+func (e *clientError) GRPCStatus() *status.Status { return e.status }
+
+// Exposed returns only an error classified by this package. Returning the
+// original classified value strips messages added by wrapping errors.
+func Exposed(err error) error {
+	var dependency *dependencyFailure
+	if errors.As(err, &dependency) && dependency != nil {
+		return dependency
+	}
+	var classified *clientError
+	if errors.As(err, &classified) && classified != nil {
+		return classified
+	}
+	return nil
+}
+
 func Detail(code codes.Code, reason, message, next string, retryable bool) error {
 	result, err := status.New(code, message).WithDetails(&errdetails.ErrorInfo{
 		Domain: Domain,
@@ -27,9 +47,9 @@ func Detail(code codes.Code, reason, message, next string, retryable bool) error
 		},
 	})
 	if err != nil {
-		return status.Error(codes.Internal, "internal error")
+		return &clientError{status.New(codes.Internal, "internal error")}
 	}
-	return result.Err()
+	return &clientError{result}
 }
 
 func Field(code codes.Code, reason, field, violationReason, message string) error {
@@ -40,9 +60,9 @@ func Field(code codes.Code, reason, field, violationReason, message string) erro
 		}},
 	})
 	if err != nil {
-		return status.Error(codes.Internal, "internal error")
+		return &clientError{status.New(codes.Internal, "internal error")}
 	}
-	return result.Err()
+	return &clientError{result}
 }
 
 func Authentication() error {
@@ -50,13 +70,19 @@ func Authentication() error {
 		Domain: Domain, Reason: "AUTHN_REQUIRED",
 	})
 	if err != nil {
-		return status.Error(codes.Internal, "internal error")
+		return &clientError{status.New(codes.Internal, "internal error")}
 	}
-	return result.Err()
+	return &clientError{result}
+}
+
+// InsufficientAuthentication is used after a valid user credential falls short
+// of the route's required level and the ceremony is available.
+func InsufficientAuthentication() error {
+	return &clientError{status.New(codes.Unauthenticated, "authentication level is insufficient")}
 }
 
 func Dependency() error {
-	return dependencyStatus.Err()
+	return &clientError{dependencyStatus}
 }
 
 func RateLimited(delay time.Duration) error {
@@ -65,7 +91,7 @@ func RateLimited(delay time.Duration) error {
 	if err != nil {
 		return Internal()
 	}
-	return st.Err()
+	return &clientError{st}
 }
 
 func NotFound() error {

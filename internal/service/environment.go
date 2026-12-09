@@ -512,9 +512,8 @@ func storageError(err error) error {
 	case errors.Is(err, store.ErrWALUnavailable), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return postgresDependency(err)
 	default:
-		var transport interface{ GRPCStatus() *status.Status }
-		if errors.As(err, &transport) {
-			return transport.GRPCStatus().Err()
+		if classified := apierror.Exposed(err); classified != nil {
+			return classified
 		}
 		return postgresDependency(err)
 	}

@@ -12,6 +12,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"strings"
@@ -194,6 +195,42 @@ func TestPrivateListenerKeepsBackendCredentialFailureUnavailable(t *testing.T) {
 	}
 	if code := status.Code(handlerError(access.ErrUnauthenticated)); code != codes.Unauthenticated {
 		t.Fatalf("ordinary caller credential rejection returned %s", code)
+	}
+}
+
+func TestPrivateHandlerExposesOnlyClassifiedErrors(t *testing.T) {
+	const backend = "backend probe detail (SQLSTATE 53100)"
+	foreign, err := status.New(codes.NotFound, backend).WithDetails(&errdetails.ErrorInfo{
+		Domain: apierror.Domain, Reason: "TARGET_NOT_FOUND", Metadata: map[string]string{"private": backend},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		err, want error
+	}{
+		{"foreign domain lookalike", foreign.Err(), apierror.Internal()},
+		{"wrapped classified error", fmt.Errorf("%s: %w", backend, apierror.NotFound()), apierror.NotFound()},
+		{"bare backend unavailable", status.Error(codes.Unavailable, backend), apierror.Dependency()},
+		{"bare backend deadline", status.Error(codes.DeadlineExceeded, backend), apierror.Dependency()},
+		{"bare backend cancellation", status.Error(codes.Canceled, backend), apierror.Dependency()},
+		{"wrapped quota retry", fmt.Errorf("%s: %w", backend, apierror.RateLimited(time.Second)), apierror.RateLimited(time.Second)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, want := status.Convert(handlerError(tc.err)), status.Convert(tc.want)
+			actualDetails, expectedDetails := got.Details(), want.Details()
+			if got.Code() != want.Code() || got.Message() != want.Message() || len(actualDetails) != len(expectedDetails) {
+				t.Fatalf("got %v, want %v", got.Proto(), want.Proto())
+			}
+			for i, detail := range expectedDetails {
+				expected, wantProto := detail.(proto.Message)
+				actual, gotProto := actualDetails[i].(proto.Message)
+				if !wantProto || !gotProto || !proto.Equal(actual, expected) {
+					t.Fatalf("detail %d = %v, want %v", i, actualDetails[i], detail)
+				}
+			}
+		})
 	}
 }
 

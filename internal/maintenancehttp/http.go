@@ -207,19 +207,19 @@ func unsupportedMediaType() error {
 }
 
 func writeError(w http.ResponseWriter, err error) {
-	st := status.Convert(err)
-	reason := errorReason(st)
-	if reason == "" {
-		switch st.Code() {
+	classified := apierror.Exposed(err)
+	if classified == nil {
+		switch status.Code(err) {
 		case codes.Unauthenticated:
-			st = status.Convert(apierror.Authentication())
+			classified = apierror.Authentication()
 		case codes.Canceled, codes.DeadlineExceeded, codes.Unavailable:
-			st = status.Convert(apierror.Dependency())
+			classified = apierror.Dependency()
 		default:
-			st = status.Convert(apierror.Internal())
+			classified = apierror.Internal()
 		}
-		reason = errorReason(st)
 	}
+	st := status.Convert(classified)
+	reason := errorReason(st)
 	httpCode := runtime.HTTPStatusFromCode(st.Code())
 	switch reason {
 	case "AUTHN_REQUIRED":
