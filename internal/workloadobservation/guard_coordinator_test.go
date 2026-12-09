@@ -177,3 +177,30 @@ func TestGuardCoordinatorDoesNotOpenWithoutOrdinaryTarget(t *testing.T) {
 		t.Fatalf("foreign mount reached the journal: order=%v err=%v", f.trace, err)
 	}
 }
+
+func TestGuardCoordinatorPinsSharedQuotaAndEffectiveDeadline(t *testing.T) {
+	f, c, req := newGuardCoordinatorFixture(t)
+	config := c.config
+	config.Key.Address.EnvironmentID = "ien-00000000000000002"
+	config.Endpoint.KVMount = "another"
+	otherEnvironment, err := NewGuardCoordinator(config)
+	if err != nil || otherEnvironment.partition != c.partition {
+		t.Fatalf("another Environment or mount split the same controller quota: %v", err)
+	}
+	config.Key.Address.ProjectID = "project-b"
+	otherProject, err := NewGuardCoordinator(config)
+	if err != nil || otherProject.partition == c.partition {
+		t.Fatalf("another project reused the quota: %v", err)
+	}
+	config.ControllerID = "other-controller"
+	if _, err := NewGuardCoordinator(config); err != walauthority.ErrObservationInvalid {
+		t.Fatalf("different installed controller credential admitted: %v", err)
+	}
+	f.deadline = req.Deadline.Add(-200 * time.Millisecond)
+	ctx, cancel := context.WithDeadline(t.Context(), f.deadline)
+	defer cancel()
+	observation, err := c.Begin(ctx, req, f.scope.ProofDigest)
+	if err != nil || !observation.Bound().window.Deadline.Equal(f.deadline) {
+		t.Fatalf("opening extended the caller's deadline: %v", err)
+	}
+}
