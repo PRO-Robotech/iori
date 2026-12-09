@@ -27,6 +27,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
 	"github.com/PRO-Robotech/iori/internal/registry"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
@@ -39,6 +40,8 @@ const (
 	nativeGuardJoinFile    = "IORI_TEST_NATIVE_GUARD_JOIN_INPUT_FILE"
 	nativeGuardCanonical   = "IORI_TEST_NATIVE_GUARD_CANONICAL_CONFIG"
 	nativeGuardACL         = "IORI_TEST_NATIVE_GUARD_PROJECTION_ACL_DIGEST"
+	nativeGuardProfilePin  = "IORI_D6_NATIVE_PROJECTION_PROFILE_DIGEST"
+	nativeGuardVaultOrigin = "IORI_D6_NATIVE_PROJECTION_VAULT_ORIGIN"
 )
 
 // TestEmitNativeGuardDeploymentRelease is invoked before the fixture creates
@@ -166,11 +169,22 @@ func nativeGuardLaunch(t *testing.T) (*ApprovedLaunch, nativeGuardRelease, nativ
 	}
 	setSpecDigest(t, target)
 	setFederatedLaunchDigest(t, cfg, plan)
-	if digest := os.Getenv(nativeGuardACL); digest != "" {
+	digest := os.Getenv(nativeGuardACL)
+	if digest != "" {
 		if !workloaddelivery.ValidMaterialDigest(digest) {
 			t.Fatal("invalid externally measured Projection ACL digest")
 		}
 		plan.ACLDigest = digest
+	}
+	vaultOrigin := "https://vault.test"
+	profilePin, origin := os.Getenv(nativeGuardProfilePin), os.Getenv(nativeGuardVaultOrigin)
+	if profilePin != "" || origin != "" {
+		endpoint := vaultkv.Endpoint{Origin: origin, KVMount: "iori", AuthMode: vaultkv.AuthProtectedOAuth}
+		if os.Getenv(nativeGuardCanonical) != "1" || digest == "" ||
+			!workloaddelivery.ValidMaterialDigest(profilePin) || endpoint.Validate() != nil {
+			t.Fatal("native guarded release requires the measured Vault profile and ACL together")
+		}
+		plan.ProfileDigest, vaultOrigin = profilePin, origin
 	}
 
 	deliveryBindings := make([]workloaddelivery.Binding, 0, len(plan.Render))
@@ -196,7 +210,7 @@ func nativeGuardLaunch(t *testing.T) (*ApprovedLaunch, nativeGuardRelease, nativ
 				ProfileID: plan.ProfileID, ProfileDigest: plan.ProfileDigest, LaunchPlanDigest: plan.LaunchPlanDigest,
 				AssignmentGeneration: "7", Revision: "11",
 			},
-			KanameOrigin: "https://kaname.test", VaultOrigin: "https://vault.test",
+			KanameOrigin: "https://kaname.test", VaultOrigin: vaultOrigin,
 			Issuer: direct.FederationTokenAudience, SubjectTokenAudience: direct.SubjectTokenAudience, VaultAudience: plan.VaultAudience,
 			KeyID: "native-fixture-issuer", SubjectID: "service_account:native-fixture",
 			Bindings: deliveryBindings,
