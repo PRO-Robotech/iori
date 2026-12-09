@@ -25,6 +25,7 @@ import (
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -50,6 +51,32 @@ const (
 	poolWorkerSpec     = `{"schemaVersion":"1","components":[{"componentId":"worker","kind":"worker",` +
 		`"image":"registry.example/catalog@sha256:1111111111111111111111111111111111111111111111111111111111111111"}]}`
 )
+
+func TestStartupSchemaErrorWithNativePostgres(t *testing.T) {
+	ctx := t.Context()
+	admin, ordinary := runtimeDatabase(t)
+	management, err := pgxpool.NewWithConfig(ctx, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer management.Close()
+	if _, err := management.Exec(ctx, `REVOKE SELECT ON iori.schema_migrations FROM iori_runtime`); err != nil {
+		t.Fatal(err)
+	}
+
+	pools, err := openRuntimePools(ctx, ordinary, nil, runtimeWAL{})
+	if err == nil {
+		pools.close()
+		t.Fatal("runtime startup allowed a login that cannot read the required migration ledger")
+	}
+	if got := fmt.Sprintln(err); got != "verify PostgreSQL startup schema (ordinary pool)\n" {
+		t.Fatalf("unexpected startup diagnostic: %q", got)
+	}
+	var driver *pgconn.PgError
+	if !errors.As(err, &driver) || driver.Code != "42501" {
+		t.Fatal("expected PostgreSQL permission denial in the internal error chain")
+	}
+}
 
 func TestTrustedBuildRuntimeReportLanes(t *testing.T) {
 	ctx := t.Context()
