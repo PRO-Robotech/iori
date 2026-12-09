@@ -22,6 +22,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -38,6 +39,7 @@ var (
 
 	peerPattern       = regexp.MustCompile(`^spiffe://[a-z0-9._-]{1,255}((/[A-Za-z0-9._-]+)+)$`)
 	endpointPath      = regexp.MustCompile(`^(/[A-Za-z0-9._~-]+)+(:[A-Za-z][A-Za-z0-9]*)?$`)
+	readBearer        = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
 	subjectAltNameOID = asn1.ObjectIdentifier{2, 5, 29, 17}
 )
 
@@ -53,6 +55,7 @@ type Config struct {
 	ResponseLimit     int
 	ConnectionLimit   int    // Zero uses the default of eight connections.
 	MinTLSVersion     uint16 // Zero uses TLS 1.2.
+	RequireHTTP2      bool   // Требует h2 по TLS. Без флага используется HTTP/1.1.
 }
 
 type Client struct {
@@ -97,9 +100,16 @@ func New(config Config) (*Client, error) {
 		return nil, ErrInvalidConfig
 	}
 
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(!config.RequireHTTP2)
+	protocols.SetHTTP2(config.RequireHTTP2)
+	nextProtocol := "http/1.1"
+	if config.RequireHTTP2 {
+		nextProtocol = "h2"
+	}
 	tlsConfig := &tls.Config{
 		ServerName: endpoint.Hostname(), RootCAs: config.RootCAs.Clone(),
-		MinVersion: config.MinTLSVersion, NextProtos: []string{"http/1.1"},
+		MinVersion: config.MinTLSVersion, NextProtos: []string{nextProtocol},
 		VerifyConnection: func(state tls.ConnectionState) error {
 			if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 ||
 				!MatchesPeerURI(state.PeerCertificates[0], config.PeerURI) {
@@ -109,37 +119,46 @@ func New(config Config) (*Client, error) {
 		},
 	}
 	dialer := &net.Dialer{Timeout: config.Timeout}
-	protocols := new(http.Protocols)
-	protocols.SetHTTP1(true)
+	transport := &http.Transport{
+		Protocols:              protocols,
+		DisableKeepAlives:      true, // Each request has a fresh mTLS handshake.
+		DisableCompression:     true,
+		MaxConnsPerHost:        config.ConnectionLimit,
+		MaxResponseHeaderBytes: 32 << 10,
+	}
+	transport.DialTLSContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		// NewClientConn инициализирует обработчик h2 до вызова dial. Если
+		// обработчик выключен, не отправляем данные через запасной протокол.
+		if config.RequireHTTP2 && transport.TLSNextProto["h2"] == nil {
+			return nil, ErrUnavailable
+		}
+		handshake := tlsConfig.Clone()
+		requestedClientCertificate := false
+		handshake.GetClientCertificate = func(request *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			if err := request.SupportsCertificate(&certificate); err != nil {
+				return nil, ErrUnavailable
+			}
+			requestedClientCertificate = true
+			return &certificate, nil
+		}
+		dial := tls.Dialer{NetDialer: dialer, Config: handshake}
+		conn, err := dial.DialContext(ctx, network, address)
+		if err != nil {
+			return nil, ErrUnavailable
+		}
+		if !requestedClientCertificate || (config.RequireHTTP2 && conn.(*tls.Conn).ConnectionState().NegotiatedProtocol != "h2") {
+			conn.Close()
+			return nil, ErrUnavailable
+		}
+		return conn, nil
+	}
+	var exchange http.RoundTripper = transport
+	if config.RequireHTTP2 {
+		exchange = &ownerSingleConnTransport{transport: transport, address: net.JoinHostPort(endpoint.Hostname(), endpoint.Port()),
+			slots: make(chan struct{}, config.ConnectionLimit)}
+	}
 	client := &http.Client{
-		Transport: &http.Transport{
-			DialTLSContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-				handshake := tlsConfig.Clone()
-				requestedClientCertificate := false
-				handshake.GetClientCertificate = func(request *tls.CertificateRequestInfo) (*tls.Certificate, error) {
-					if err := request.SupportsCertificate(&certificate); err != nil {
-						return nil, ErrUnavailable
-					}
-					requestedClientCertificate = true
-					return &certificate, nil
-				}
-				dial := tls.Dialer{NetDialer: dialer, Config: handshake}
-				conn, err := dial.DialContext(ctx, network, address)
-				if err != nil {
-					return nil, ErrUnavailable
-				}
-				if !requestedClientCertificate {
-					conn.Close()
-					return nil, ErrUnavailable
-				}
-				return conn, nil
-			},
-			Protocols:              protocols,
-			DisableKeepAlives:      true, // Each request has a fresh mTLS handshake.
-			DisableCompression:     true,
-			MaxConnsPerHost:        config.ConnectionLimit,
-			MaxResponseHeaderBytes: 32 << 10,
-		},
+		Transport:     exchange,
 		Timeout:       config.Timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
@@ -147,6 +166,50 @@ func New(config Config) (*Client, error) {
 		endpoint: endpoint.String(), http: client,
 		requestLimit: config.RequestLimit, responseLimit: config.ResponseLimit,
 	}, nil
+}
+
+// ownerSingleConnTransport выполняет один обмен на отдельном h2-соединении.
+// Повторная отправка бронирующего POST исключена и при ошибке потока.
+type ownerSingleConnTransport struct {
+	transport *http.Transport
+	address   string
+	slots     chan struct{}
+}
+
+func (t *ownerSingleConnTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	select {
+	case t.slots <- struct{}{}:
+	case <-req.Context().Done():
+		_ = req.Body.Close()
+		return nil, ErrUnavailable
+	}
+	conn, err := t.transport.NewClientConn(req.Context(), "https", t.address)
+	if err != nil {
+		<-t.slots
+		_ = req.Body.Close()
+		return nil, ErrUnavailable
+	}
+	finish := sync.OnceFunc(func() {
+		_ = conn.Close()
+		<-t.slots
+	})
+	resp, err := conn.RoundTrip(req)
+	if err != nil {
+		finish()
+		return nil, err
+	}
+	resp.Body = ownerConnectionBody{ReadCloser: resp.Body, finish: finish}
+	return resp, nil
+}
+
+type ownerConnectionBody struct {
+	io.ReadCloser
+	finish func()
+}
+
+func (b ownerConnectionBody) Close() error {
+	defer b.finish()
+	return b.ReadCloser.Close()
 }
 
 // ValidPeerURI reports whether raw is a canonical owner SPIFFE URI.
@@ -189,6 +252,15 @@ func (c *Client) Post(ctx context.Context, payload []byte) ([]byte, error) {
 	return raw, err
 }
 
+// PostAuthorized передаёт исходный bearer выделенному mTLS-читателю.
+func (c *Client) PostAuthorized(ctx context.Context, payload []byte, bearer string) ([]byte, error) {
+	if len(bearer) > ioriclient.MaxOriginalBearerBytes || !readBearer.MatchString(bearer) {
+		return nil, ErrInvalidRequest
+	}
+	raw, _, err := c.post(ctx, payload, bearer, "")
+	return raw, err
+}
+
 // PostMutation sends the original bearer and idempotency key in one exchange
 // with the pinned mTLS endpoint. It also returns a bounded JSON error response
 // and its status so the caller can validate the application error contract.
@@ -201,7 +273,19 @@ func (c *Client) PostMutation(ctx context.Context, payload []byte, bearer, key s
 
 // PostNoContent sends a JSON request and requires an unframed HTTP 204.
 func (c *Client) PostNoContent(ctx context.Context, payload []byte) error {
-	resp, err := c.send(ctx, payload, "", "")
+	return c.postNoContent(ctx, payload, "")
+}
+
+// PostAuthorizedNoContent передаёт исходный bearer и принимает пустой HTTP 204.
+func (c *Client) PostAuthorizedNoContent(ctx context.Context, payload []byte, bearer string) error {
+	if len(bearer) > ioriclient.MaxOriginalBearerBytes || !readBearer.MatchString(bearer) {
+		return ErrInvalidRequest
+	}
+	return c.postNoContent(ctx, payload, bearer)
+}
+
+func (c *Client) postNoContent(ctx context.Context, payload []byte, bearer string) error {
+	resp, err := c.send(ctx, payload, bearer, "")
 	if err != nil {
 		return err
 	}
@@ -233,7 +317,7 @@ func (c *Client) post(ctx context.Context, payload []byte, bearer, key string) (
 	}
 	defer resp.Body.Close()
 	status := resp.StatusCode
-	if ctx.Err() != nil || (status != http.StatusOK && (bearer == "" || status < 400 || status >= 600)) {
+	if ctx.Err() != nil || (status != http.StatusOK && (key == "" || status < 400 || status >= 600)) {
 		return nil, 0, ErrUnavailable
 	}
 	if len(resp.Header.Values("Content-Type")) != 1 || len(resp.Header.Values("Content-Encoding")) != 0 ||
@@ -272,6 +356,8 @@ func (c *Client) send(ctx context.Context, payload []byte, bearer, key string) (
 	req.Header.Set("Cache-Control", "no-store")
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	if key != "" {
 		req.Header.Set("Idempotency-Key", key)
 	}
 

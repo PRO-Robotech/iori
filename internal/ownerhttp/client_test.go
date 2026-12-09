@@ -31,7 +31,7 @@ func TestOwnerPostEnforcesEndpointAndResponseBoundary(t *testing.T) {
 	var calls atomic.Int32
 	config := testOwnerConfig(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		if r.Method != http.MethodPost || r.URL.String() != testPath ||
+		if r.Method != http.MethodPost || r.URL.String() != testPath || r.ProtoMajor != 1 ||
 			r.Header.Get("Content-Type") != "application/json" ||
 			r.Header.Get("Accept") != "application/json" ||
 			r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || r.TLS.DidResume {
@@ -116,6 +116,73 @@ func TestOwnerPostEnforcesEndpointAndResponseBoundary(t *testing.T) {
 	}
 }
 
+func TestOwnerPostAuthorizedRequiresHTTP2AndDoesNotReplay(t *testing.T) {
+	var calls atomic.Int32
+	config := testOwnerConfigFor(t, true, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.ProtoMajor != 2 || r.TLS == nil || r.TLS.NegotiatedProtocol != "h2" ||
+			len(r.TLS.VerifiedChains) == 0 || r.Header.Get("Authorization") != "Bearer effect.original" ||
+			len(r.Header.Values("Idempotency-Key")) != 0 {
+			t.Error("request did not use its original bearer and verified h2 mTLS")
+		}
+		var scenario string
+		if err := json.NewDecoder(r.Body).Decode(&scenario); err != nil {
+			t.Error("request did not contain the test scenario")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch scenario {
+		case "claim":
+			_, _ = io.WriteString(w, `{"reserved":true}`)
+		case "confirmed":
+			w.WriteHeader(http.StatusNoContent)
+		case "denied":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"reserved":true}`)
+		case "redirect":
+			w.Header().Set("Location", "/unconfigured")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		case "stream reset":
+			panic(http.ErrAbortHandler)
+		default:
+			t.Error("unexpected test scenario")
+		}
+	})
+	config.RequireHTTP2 = true
+	client, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const token = "effect.original"
+	if raw, err := client.PostAuthorized(t.Context(), []byte(`"claim"`), token); err != nil || string(raw) != `{"reserved":true}` {
+		t.Fatalf("authenticated h2 JSON call unsuccessful: %v", err)
+	}
+	if err := client.PostAuthorizedNoContent(t.Context(), []byte(`"confirmed"`), token); err != nil {
+		t.Fatalf("authenticated h2 204 call unsuccessful: %v", err)
+	}
+	for _, name := range []string{"denied", "redirect", "stream reset"} {
+		before := calls.Load()
+		payload, _ := json.Marshal(name)
+		if raw, err := client.PostAuthorized(t.Context(), payload, token); err != ErrUnavailable || raw != nil || calls.Load() != before+1 {
+			t.Fatalf("%s exposed a reply, repeated a request, or changed the error: %v", name, err)
+		}
+	}
+	if err := client.PostAuthorizedNoContent(t.Context(), []byte(`"confirmed"`), "effect\r\ninvalid"); err != ErrInvalidRequest || calls.Load() != 5 {
+		t.Fatalf("malformed bearer reached the h2 authority: %v", err)
+	}
+	config = testOwnerConfig(t, func(http.ResponseWriter, *http.Request) {
+		t.Error("h2 request fell back to HTTP/1.1")
+	})
+	config.RequireHTTP2 = true
+	client, err = New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := client.PostAuthorized(t.Context(), []byte(`"claim"`), token); err != ErrUnavailable || raw != nil {
+		t.Fatalf("HTTP/1.1 endpoint accepted an h2-only request: %v", err)
+	}
+}
+
 func TestOwnerPostRejectsInvalidConfigurationAndPayload(t *testing.T) {
 	config := testOwnerConfig(t, func(http.ResponseWriter, *http.Request) {
 		t.Error("authority received an invalid request")
@@ -157,6 +224,11 @@ func TestOwnerPostRejectsInvalidConfigurationAndPayload(t *testing.T) {
 
 func testOwnerConfig(t *testing.T, handler http.HandlerFunc) Config {
 	t.Helper()
+	return testOwnerConfigFor(t, false, handler)
+}
+
+func testOwnerConfigFor(t *testing.T, enableHTTP2 bool, handler http.HandlerFunc) Config {
+	t.Helper()
 	now := time.Now()
 	rootTemplate := &x509.Certificate{
 		SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
@@ -171,6 +243,7 @@ func testOwnerConfig(t *testing.T, handler http.HandlerFunc) Config {
 		t.Fatal(err)
 	}
 	server := httptest.NewUnstartedServer(handler)
+	server.EnableHTTP2 = enableHTTP2
 	t.Cleanup(server.Close)
 	serverCertificate := testCertificate(t, &x509.Certificate{
 		SerialNumber: big.NewInt(2), NotBefore: rootTemplate.NotBefore, NotAfter: rootTemplate.NotAfter,
