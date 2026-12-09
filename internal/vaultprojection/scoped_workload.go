@@ -118,7 +118,7 @@ func presentScopedReaders(values ...any) bool {
 func (r *ScopedWorkloadReader) Read(ctx context.Context, opening workloadobservation.VerifiedObservationOpening,
 	step uint16, operation workloadgrant.VerifiedSignedMetadata,
 ) (*workloadfederation.WorkloadProjection, error) {
-	if r == nil || ctx == nil || ctx.Err() != nil || opening.Owner() != r.owner || opening.Deadline().After(operation.Deadline()) {
+	if r == nil || ctx == nil || ctx.Err() != nil || opening.Owner() != r.owner || !opening.BindsGuardOperation(operation) {
 		return nil, ErrProjectionUnavailable
 	}
 	pin, target, approval := r.slot.pin, opening.Target(), operation.Approval()

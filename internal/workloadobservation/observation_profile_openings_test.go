@@ -84,6 +84,9 @@ func TestProfileOpeningsVerifyExactProofAndWindow(t *testing.T) {
 	other := f.request
 	other.AttemptID = uuid.NewString()
 	foreignProof := signedGuardMetadata(t, f.journal.now, other)
+	if !verified.Profile.BindsGuardOperation(f.metadata) || verified.Profile.BindsGuardOperation(foreignProof) {
+		t.Fatal("addressed Profile opening does not bind the exact proof and attempt")
+	}
 	for _, test := range []struct {
 		name     string
 		openings ProfileOpeningSet

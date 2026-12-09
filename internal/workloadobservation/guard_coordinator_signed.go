@@ -237,6 +237,12 @@ func (b BoundObservation) matchesOperation(operation guardOperation) bool {
 		b.window.Partition == guardQuotaPartition(graph.installationID, scope.Target.Scope.Address, scope.Target.ControllerID)
 }
 
+// BindsGuardOperation checks that an addressed opening belongs to the exact
+// signed proof, attempt and deadline.
+func (o VerifiedObservationOpening) BindsGuardOperation(metadata workloadgrant.VerifiedSignedMetadata) bool {
+	return o.step != 0 && o.bound.matchesOperation(guardOperationFromMetadata(metadata))
+}
+
 func (b BoundObservation) sameOpening(other BoundObservation) bool {
 	return b.window == other.window && b.prepared.scope == other.prepared.scope &&
 		slices.Equal(b.prepared.selectors, other.prepared.selectors)
