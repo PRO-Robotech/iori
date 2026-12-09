@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -18,8 +19,50 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/rolloutbridge"
+	"github.com/PRO-Robotech/iori/internal/scopedeffect"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
+
+func TestOpenWorkloadEffectOwnerWithScopedObservationRequiresInstalledDependencies(t *testing.T) {
+	reader, control, release, err := OpenWorkloadEffectOwnerWithScopedObservation(t.Context(),
+		"/missing-effect-profile", WorkloadEffectScopedObservation{})
+	if reader != nil || control != nil || release != nil || !errors.Is(err, scopedeffect.ErrConfig) {
+		t.Fatalf("missing scoped dependencies reached native owner startup: %v", err)
+	}
+}
+
+func TestWorkloadEffectScopedObservationMountSelectsExactPath(t *testing.T) {
+	existing := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	scoped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery != "" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	})
+	handler := mountScopedEffectReader(existing, scoped)
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{scopedeffect.Path, http.StatusAccepted},
+		{scopedeffect.Path + "?other=1", http.StatusNotFound},
+		{scopedeffect.Path + "/", http.StatusNoContent},
+		{"/v1/%73coped-effect-observation", http.StatusNoContent},
+		{"/v1/readback", http.StatusNoContent},
+		{rolloutbridge.SettlementPath, http.StatusNoContent},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			result := httptest.NewRecorder()
+			handler.ServeHTTP(result, httptest.NewRequest(http.MethodPost, tc.path, nil))
+			if result.Code != tc.want {
+				t.Fatalf("route response status %d, want %d", result.Code, tc.want)
+			}
+		})
+	}
+}
 
 func TestWorkloadEffectSignerRequiresPinnedOwnerScope(t *testing.T) {
 	public, private, err := ed25519.GenerateKey(rand.Reader)

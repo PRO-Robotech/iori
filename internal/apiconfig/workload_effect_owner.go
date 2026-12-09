@@ -18,11 +18,13 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/rolloutbridge"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
+	"github.com/PRO-Robotech/iori/internal/scopedeffect"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/trustedimage"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 	"github.com/PRO-Robotech/iori/internal/workloadeffectapi"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
+	"github.com/PRO-Robotech/iori/internal/workloadobservation"
 )
 
 type workloadEffectConfiguration struct {
@@ -117,7 +119,35 @@ type effectSigner struct {
 
 // OpenWorkloadEffectOwner prepares the external executor and its two private
 // listeners. The slot and journal are installed before starting this process.
-func OpenWorkloadEffectOwner(ctx context.Context, path string) (reader, control *http.Server, release func(), err error) {
+func OpenWorkloadEffectOwner(ctx context.Context, path string) (*http.Server, *http.Server, func(), error) {
+	return openWorkloadEffectOwner(ctx, path, nil)
+}
+
+// WorkloadEffectScopedObservation holds the installed metadata signing and
+// central admission dependencies for scoped Effect reads. OwnerURI identifies
+// the receipt signer. The caller owns the lifetime of Client.
+type WorkloadEffectScopedObservation struct {
+	OwnerURI string
+	Callers  []scopedeffect.Caller
+	Openings *workloadobservation.ObservationOpeningVerifier
+	Signer   *workloadobservation.OwnerReceiptSigner
+	Client   interface {
+		scopedeffect.ClaimClient
+		scopedeffect.ConfirmationClient
+	}
+}
+
+// OpenWorkloadEffectOwnerWithScopedObservation explicitly adds the scoped
+// Effect path to the existing mTLS reader and uses the same physical owner.
+func OpenWorkloadEffectOwnerWithScopedObservation(ctx context.Context, path string, scoped WorkloadEffectScopedObservation) (*http.Server, *http.Server, func(), error) {
+	if !ownerhttp.ValidPeerURI(scoped.OwnerURI) || len(scoped.Callers) == 0 ||
+		scoped.Openings == nil || scoped.Signer == nil || scoped.Client == nil {
+		return nil, nil, nil, scopedeffect.ErrConfig
+	}
+	return openWorkloadEffectOwner(ctx, path, &scoped)
+}
+
+func openWorkloadEffectOwner(ctx context.Context, path string, scoped *WorkloadEffectScopedObservation) (reader, control *http.Server, release func(), err error) {
 	raw, err := readMaterial(path, maxConfigSize, false)
 	if err != nil {
 		return nil, nil, nil, errors.New("could not read trusted workload effect owner configuration")
@@ -146,6 +176,15 @@ func OpenWorkloadEffectOwner(ctx context.Context, path string) (reader, control 
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	var scopedPeers []string
+	if scoped != nil {
+		for _, caller := range scoped.Callers {
+			if caller.PeerURI == cfg.Controller.ControlPeerURI {
+				return nil, nil, nil, errors.New("scoped workload effect readers and controller need separate identities")
+			}
+			scopedPeers = append(scopedPeers, caller.PeerURI)
+		}
+	}
 	reader, err = ownerListener(cfg.Reader, "workload fence reader", min(budget, 3*time.Second))
 	if err != nil {
 		return nil, nil, nil, err
@@ -155,7 +194,7 @@ func OpenWorkloadEffectOwner(ctx context.Context, path string) (reader, control 
 		return nil, nil, nil, err
 	}
 	readBudget := min(budget, 3*time.Second)
-	clients, err := cfg.effectClients(readBudget)
+	clients, err := cfg.effectClients(readBudget, scopedPeers...)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -172,6 +211,9 @@ func OpenWorkloadEffectOwner(ctx context.Context, path string) (reader, control 
 	if err == nil && managedRoute != nil {
 		reader.Handler, err = cfg.rolloutReader(reader.Handler, *managedRoute, owner, readBudget)
 	}
+	if err == nil && scoped != nil {
+		reader.Handler, err = cfg.scopedEffectReader(reader.Handler, owner, readBudget, *scoped)
+	}
 	if err == nil {
 		control.Handler, err = workloadeffectapi.New(workloadeffectapi.Config{
 			ControllerID: cfg.Controller.ID, ComponentID: cfg.Slot.ComponentID, PeerURI: cfg.Controller.ControlPeerURI, Timeout: budget,
@@ -182,6 +224,37 @@ func OpenWorkloadEffectOwner(ctx context.Context, path string) (reader, control 
 		return nil, nil, nil, err
 	}
 	return reader, control, release, nil
+}
+
+func (cfg workloadEffectConfiguration) scopedEffectReader(reader http.Handler, owner *workloadfence.Owner,
+	budget time.Duration, scoped WorkloadEffectScopedObservation) (http.Handler, error) {
+	key := owner.Key()
+	late, err := scopedeffect.NewLateObservationAuthority(scoped.Client, key, cfg.Controller.ID)
+	if err != nil {
+		return nil, err
+	}
+	physical, err := workloadfence.NewScopedObservationReader(owner, cfg.Controller.ID, late)
+	if err != nil {
+		return nil, err
+	}
+	handler, err := scopedeffect.NewHandler(scopedeffect.Config{
+		Key: key, OwnerURI: scoped.OwnerURI, Callers: scoped.Callers, Reader: physical, Claims: scoped.Client,
+		Openings: scoped.Openings, Signer: scoped.Signer, Timeout: budget,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return mountScopedEffectReader(reader, handler), nil
+}
+
+func mountScopedEffectReader(reader, scoped http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.EscapedPath() == scopedeffect.Path {
+			scoped.ServeHTTP(w, r)
+			return
+		}
+		reader.ServeHTTP(w, r)
+	})
 }
 
 func (cfg workloadEffectConfiguration) workloadKey() workloadfence.Key {
@@ -340,7 +413,7 @@ func (cfg workloadEffectConfiguration) openOwner(ctx context.Context, key worklo
 	return owner, authority, closed, nil
 }
 
-func (cfg workloadEffectConfiguration) effectClients(budget time.Duration) (workloadEffectClients, error) {
+func (cfg workloadEffectConfiguration) effectClients(budget time.Duration, scopedPeers ...string) (workloadEffectClients, error) {
 	var clients workloadEffectClients
 	var runtimePeer string
 	if len(cfg.RetirementReaders) != 0 {
@@ -353,7 +426,7 @@ func (cfg workloadEffectConfiguration) effectClients(budget time.Duration) (work
 	if !ownerhttp.ValidPeerURI(controlPeer) {
 		return clients, errors.New("workload controller control peer must have a pinned SPIFFE URI")
 	}
-	reserved := []string{controlPeer}
+	reserved := append([]string{controlPeer}, scopedPeers...)
 	for _, peers := range [][]effectreadback.WorkloadPlanPeer{cfg.Readers, cfg.RetirementReaders} {
 		for _, reader := range peers {
 			if reader.PeerURI == controlPeer {
