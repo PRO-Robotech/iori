@@ -46,8 +46,8 @@ const (
 
 // TestEmitNativeGuardDeploymentRelease is invoked before the fixture creates
 // its only Pod. It uses the stock renderer and binds the delivery material to
-// the live API identities. The deterministic descriptor supplies synthetic OCI
-// bytes for the admission test. No registry pull or app runtime is asserted.
+// the live API identities. The optional worker fixture reads the installed OCI
+// image through the stock registry backend.
 func TestEmitNativeGuardDeploymentRelease(t *testing.T) {
 	destination := os.Getenv(nativeGuardReleaseFile)
 	if destination == "" {
@@ -58,7 +58,11 @@ func TestEmitNativeGuardDeploymentRelease(t *testing.T) {
 	if destination := os.Getenv(nativeGuardJoinFile); destination != "" {
 		writeNativeGuardRelease(t, destination, joined)
 	}
-	t.Logf("synthetic admission source sha256 %s", release.Source)
+	if _, worker := os.LookupEnv(nativeGuardOCIStateFile); worker {
+		t.Logf("native Guard worker release source sha256 %s", release.Source)
+	} else {
+		t.Logf("synthetic admission source sha256 %s", release.Source)
+	}
 }
 
 func writeNativeGuardRelease(t *testing.T, destination string, payload any) {
@@ -146,10 +150,6 @@ func nativeGuardLaunch(t *testing.T) (*ApprovedLaunch, nativeGuardRelease, nativ
 	if err := json.Unmarshal(nativeGuardFile(t, directory, "profile.json", 16<<10), &profile); err != nil {
 		t.Fatal("invalid native release profile")
 	}
-	ca := nativeGuardFile(t, directory, "delivery-owner-ca.pem", 64<<10)
-	if _, err := workloaddelivery.DecodeProtectedOwnerRoots(ca); err != nil {
-		t.Fatal("invalid native fixture public CA")
-	}
 	cfg, target, plan := directRenderFixture(t)
 	cfg.VaultAddress, cfg.VaultAgentImage, cfg.VaultTLSSecret, cfg.VaultTLSCAFile = "", "", "", ""
 	address := cfg.Key.Address
@@ -166,31 +166,67 @@ func nativeGuardLaunch(t *testing.T) (*ApprovedLaunch, nativeGuardRelease, nativ
 		Mode: "base", AssignmentGeneration: target.GetTarget().GetGeneration(),
 		RequiredPlatforms: []string{platform}, TransitionOpen: proto.Bool(false),
 	}
-	target.Current.Spec.Components[0].Replicas = proto.Int32(1)
+	component := target.Current.Spec.Components[0]
+	component.Replicas = proto.Int32(1)
 	plan.Scope.Address = address
 	plan.ClusterID, plan.NamespaceUID, plan.ServiceAccountUID = profile.ClusterID, profile.NamespaceUID, profile.ServiceAccountUID
-	if os.Getenv(nativeGuardCanonical) == "1" {
+	workerPath, workerMode := os.LookupEnv(nativeGuardOCIStateFile)
+	canonical := os.Getenv(nativeGuardCanonical) == "1" || workerMode
+	if canonical {
 		setCanonicalNativeGuardConfig(t, &cfg, target, plan)
 		address = cfg.Key.Address
 	}
-	setSpecDigest(t, target)
-	setFederatedLaunchDigest(t, cfg, plan)
-	digest := os.Getenv(nativeGuardACL)
-	if digest != "" {
-		if !workloaddelivery.ValidMaterialDigest(digest) {
-			t.Fatal("invalid externally measured Projection ACL digest")
+
+	var ca []byte
+	var worker *nativeGuardWorkerInputs
+	ownerOrigin, vaultOrigin := "https://owner.test", "https://vault.test"
+	if workerMode {
+		worker = openNativeGuardWorkerInputs(t, workerPath)
+		cfg.ImageSource, cfg.CarrierImage = worker.backend, worker.oci.Carrier.Reference
+		component.Kind, component.Image = worker.oci.Workload.Kind, worker.oci.Payload.Reference
+		component.ContainerPort, component.ReadinessProbe = nil, nil
+		component.Command = &ioriv1.StringValues{Values: worker.oci.Workload.Command}
+		component.Args = &ioriv1.StringValues{Values: worker.oci.Workload.Args}
+		ca, ownerOrigin, vaultOrigin = worker.ownerCA, worker.ownerOrigin, worker.projection.Origin
+		plan.ProfileDigest, plan.ACLDigest = worker.projection.ProfileDigest, worker.projection.ACLDigest
+	} else {
+		ca = nativeGuardFile(t, directory, "delivery-owner-ca.pem", 64<<10)
+		digest := os.Getenv(nativeGuardACL)
+		if digest != "" {
+			if !workloaddelivery.ValidMaterialDigest(digest) {
+				t.Fatal("invalid externally measured Projection ACL digest")
+			}
+			plan.ACLDigest = digest
 		}
-		plan.ACLDigest = digest
+		profilePin, origin := os.Getenv(nativeGuardProfilePin), os.Getenv(nativeGuardVaultOrigin)
+		if profilePin != "" || origin != "" {
+			endpoint := vaultkv.Endpoint{Origin: origin, KVMount: "iori", AuthMode: vaultkv.AuthProtectedOAuth}
+			if !canonical || digest == "" || !workloaddelivery.ValidMaterialDigest(profilePin) || endpoint.Validate() != nil {
+				t.Fatal("native guarded release requires the measured Vault profile and ACL together")
+			}
+			plan.ProfileDigest, vaultOrigin = profilePin, origin
+		}
 	}
-	vaultOrigin := "https://vault.test"
-	profilePin, origin := os.Getenv(nativeGuardProfilePin), os.Getenv(nativeGuardVaultOrigin)
-	if profilePin != "" || origin != "" {
-		endpoint := vaultkv.Endpoint{Origin: origin, KVMount: "iori", AuthMode: vaultkv.AuthProtectedOAuth}
-		if os.Getenv(nativeGuardCanonical) != "1" || digest == "" ||
-			!workloaddelivery.ValidMaterialDigest(profilePin) || endpoint.Validate() != nil {
-			t.Fatal("native guarded release requires the measured Vault profile and ACL together")
-		}
-		plan.ProfileDigest, vaultOrigin = profilePin, origin
+	if _, err := workloaddelivery.DecodeProtectedOwnerRoots(ca); err != nil {
+		t.Fatal("invalid native fixture public CA")
+	}
+	setSpecDigest(t, target)
+	image, err := cfg.ImageSource.ReadLaunchImage(t.Context(), component.Image, platform)
+	if err != nil {
+		t.Fatal("cannot read native Guard OCI launch image")
+	}
+	argv, err := registry.ResolveOCIArgv(image.Config, image.ConfigDigest, component.Command, component.Args)
+	if err != nil {
+		t.Fatal("stock OCI launch resolution rejected the native Guard declaration")
+	}
+	if worker != nil {
+		worker.verifyLaunch(t, image, argv)
+	}
+	direct := plan.DirectDelivery
+	direct.FederationTokenAudience = "https://kaname.test/federation"
+	plan.LaunchPlanDigest, err = FederatedLaunchPlanDigest(image, cfg.CarrierImage, plan.Render, argv, *direct, plan.VaultAudience)
+	if err != nil {
+		t.Fatal("cannot derive the native Guard federated launch digest")
 	}
 
 	deliveryBindings := make([]workloaddelivery.Binding, 0, len(plan.Render))
@@ -205,7 +241,6 @@ func nativeGuardLaunch(t *testing.T) (*ApprovedLaunch, nativeGuardRelease, nativ
 		}
 	}
 
-	direct := plan.DirectDelivery
 	delivery := workloaddelivery.FileConfig{
 		Delivery: workloaddelivery.Config{
 			Version: 1,
@@ -214,7 +249,7 @@ func nativeGuardLaunch(t *testing.T) (*ApprovedLaunch, nativeGuardRelease, nativ
 				ProjectID: address.ProjectID, ApplicationID: address.ApplicationID, EnvironmentID: address.EnvironmentID,
 				ComponentID: cfg.ComponentID, NamespaceUID: cfg.Object.NamespaceUID, ServiceAccountUID: cfg.ServiceAccountUID,
 				ProfileID: plan.ProfileID, ProfileDigest: plan.ProfileDigest, LaunchPlanDigest: plan.LaunchPlanDigest,
-				AssignmentGeneration: "7", Revision: "11",
+				AssignmentGeneration: strconv.FormatInt(plan.Scope.AssignmentGeneration, 10), Revision: strconv.FormatInt(plan.Scope.SpecRevision, 10),
 			},
 			KanameOrigin: "https://kaname.test", VaultOrigin: vaultOrigin,
 			Issuer: direct.FederationTokenAudience, SubjectTokenAudience: direct.SubjectTokenAudience, VaultAudience: plan.VaultAudience,
@@ -223,7 +258,7 @@ func nativeGuardLaunch(t *testing.T) (*ApprovedLaunch, nativeGuardRelease, nativ
 		},
 		PodUIDFile:    workloaddelivery.InputMount + "/" + workloaddelivery.PodUIDFileName,
 		AssertionFile: workloaddelivery.InputMount + "/" + workloaddelivery.TokenFileName,
-		Protected: &workloaddelivery.ProtectedOwner{Origin: "https://owner.test",
+		Protected: &workloaddelivery.ProtectedOwner{Origin: ownerOrigin,
 			FederationTokenAudience: direct.FederationTokenAudience},
 	}
 	material, err := json.Marshal(delivery)
@@ -265,7 +300,7 @@ func nativeGuardLaunch(t *testing.T) (*ApprovedLaunch, nativeGuardRelease, nativ
 			CarrierImage: cfg.CarrierImage, RuntimeClassName: cfg.RuntimeClassName, ReadOnlyRootFilesystem: cfg.ReadOnlyRootFilesystem,
 			Labels: cfg.Labels, RunAsUser: cfg.RunAsUser, RunAsGroup: cfg.RunAsGroup,
 		},
-		Target: targetWire, Plan: plan, OCI: cfg.ImageSource.(testImageSource).image,
+		Target: targetWire, Plan: plan, OCI: image,
 		MaterialAuthority: nativeGuardMaterialAuthority{
 			KanameOrigin: delivery.Delivery.KanameOrigin, VaultOrigin: delivery.Delivery.VaultOrigin,
 			VaultNamespace: delivery.Delivery.Scope.VaultNamespace, IoriKVMount: "iori",
