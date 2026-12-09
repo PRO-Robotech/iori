@@ -1,0 +1,351 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package workloadobservation
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"slices"
+	"strconv"
+	"time"
+
+	"filippo.io/edwards25519"
+	"github.com/google/uuid"
+
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/walauthority"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+)
+
+const (
+	observationOpeningType    = "iori-workload-observation-opening+jwt"
+	maxObservationOpeningSize = 20 << 10
+)
+
+var (
+	ErrObservationOpening    = errors.New("invalid workload observation opening")
+	ErrObservationOpeningKey = errors.New("invalid workload observation opening key or scope")
+)
+
+// ObservationOpeningScopePin фиксирует установленную цель. Ревизию,
+// поколение и профиль подтверждает штатное чтение при открытии окна.
+type ObservationOpeningScopePin struct {
+	Address                                                store.Address
+	ClusterID, ControllerID, WorkloadTargetID, ComponentID string
+}
+
+type ObservationOpeningTrust struct {
+	Graph         *ObservationGraph
+	Issuer, KeyID string
+	Authority     [sha256.Size]byte
+	Scope         ObservationOpeningScopePin
+}
+
+type ObservationOpeningSigner struct {
+	trust ObservationOpeningTrust
+	key   ed25519.PrivateKey
+}
+
+func NewObservationOpeningSigner(trust ObservationOpeningTrust, key ed25519.PrivateKey) (*ObservationOpeningSigner, error) {
+	if len(key) != ed25519.PrivateKeySize || !key.Equal(ed25519.NewKeyFromSeed(key.Seed())) {
+		return nil, ErrObservationOpeningKey
+	}
+	trust, err := installObservationOpeningTrust(trust, key.Public().(ed25519.PublicKey))
+	if err != nil {
+		return nil, err
+	}
+	return &ObservationOpeningSigner{trust: trust, key: slices.Clone(key)}, nil
+}
+
+type ObservationOpeningVerifier struct {
+	trust ObservationOpeningTrust
+	key   ed25519.PublicKey
+}
+
+func NewObservationOpeningVerifier(trust ObservationOpeningTrust, key ed25519.PublicKey) (*ObservationOpeningVerifier, error) {
+	trust, err := installObservationOpeningTrust(trust, key)
+	if err != nil {
+		return nil, err
+	}
+	return &ObservationOpeningVerifier{trust: trust, key: slices.Clone(key)}, nil
+}
+
+func installObservationOpeningTrust(trust ObservationOpeningTrust, key ed25519.PublicKey) (ObservationOpeningTrust, error) {
+	pin := trust.Scope
+	if trust.Graph == nil || len(trust.Graph.steps) == 0 || !ownerhttp.ValidPeerURI(trust.Issuer) ||
+		!jwsv1.ValidID(trust.KeyID) || trust.Authority == ([sha256.Size]byte{}) ||
+		!jwsv1.ValidID(pin.Address.AccountID) || !jwsv1.ValidID(pin.Address.ProjectID) ||
+		!jwsv1.ValidApplicationID(pin.Address.ApplicationID) || !jwsv1.ValidEnvironmentID(pin.Address.EnvironmentID) ||
+		!jwsv1.ValidID(pin.ClusterID) || !jwsv1.ValidID(pin.ControllerID) ||
+		!jwsv1.ValidID(pin.WorkloadTargetID) || !jwsv1.ValidID(pin.ComponentID) {
+		return ObservationOpeningTrust{}, ErrObservationOpeningKey
+	}
+	point, err := new(edwards25519.Point).SetBytes(key)
+	if err != nil || !slices.Equal(point.Bytes(), key) ||
+		new(edwards25519.Point).MultByCofactor(point).Equal(edwards25519.NewIdentityPoint()) == 1 {
+		return ObservationOpeningTrust{}, ErrObservationOpeningKey
+	}
+	for _, step := range trust.Graph.steps {
+		if step.Verifier.owner.Identity == trust.Issuer || key.Equal(step.Verifier.key) {
+			return ObservationOpeningTrust{}, ErrObservationOpeningKey
+		}
+	}
+	graph := *trust.Graph
+	trust.Graph = &graph
+	return trust, nil
+}
+
+// Sign выпускает начало для одного установленного владельца после
+// подтверждённого Begin координатора. Данные окна не берутся из запроса.
+func (s *ObservationOpeningSigner) Sign(now time.Time, observation GuardObservation, step uint16) (string, error) {
+	if s == nil || s.trust.Graph == nil || observation.coordinator == nil || observation.target == nil ||
+		step == 0 || int(step) > len(s.trust.Graph.steps) {
+		return "", ErrObservationOpening
+	}
+	bound := observation.bound
+	graph := bound.prepared.graph
+	want := s.trust.Graph
+	if graph == nil || graph.installationID != want.installationID || graph.coordinator != want.coordinator ||
+		graph.digest != want.digest || len(bound.prepared.selectors) != len(want.steps) {
+		return "", ErrObservationOpening
+	}
+	scope, window := bound.prepared.scope, bound.window
+	if !validReceiptTime(scope.OpenedAt) || !window.Deadline.Equal(scope.Deadline) || !validReceiptTime(window.Deadline) {
+		return "", ErrObservationOpening
+	}
+	owner := want.steps[step-1].Verifier.owner
+	claims := observationOpeningClaims{
+		Version: 1, Issuer: s.trust.Issuer, Coordinator: want.coordinator, Installation: want.installationID,
+		Phase: ReceiptGuardPhase, Role: owner.Role, Recipient: owner.Identity, Step: step,
+		GraphDigest: openingMaterialDigest(want.digest), Selectors: bound.prepared.selectors,
+		ProofDigest: scope.ProofDigest, RequestDigest: scope.RequestDigest, OpenedAtMS: scope.OpenedAt.UnixMilli(),
+		Target: openingTargetFromScope(scope.Target), Window: openingWindowFromNative(window),
+	}
+	if _, err := s.trust.bind(now, claims); err != nil {
+		return "", err
+	}
+	header, err := ownerReceiptSegment(ownerReceiptHeader{"Ed25519", s.trust.KeyID, observationOpeningType})
+	if err != nil {
+		return "", ErrObservationOpening
+	}
+	body, err := ownerReceiptSegment(claims)
+	if err != nil {
+		return "", ErrObservationOpening
+	}
+	input := header + "." + body
+	encoding := base64.RawURLEncoding
+	if len(input)+1+encoding.EncodedLen(ed25519.SignatureSize) > maxObservationOpeningSize {
+		return "", ErrObservationOpening
+	}
+	return input + "." + encoding.EncodeToString(ed25519.Sign(s.key, []byte(input))), nil
+}
+
+// VerifiedObservationOpening несёт окно одного проверенного шага. Даже
+// другой корректный шаг того же окна требует своего подписанного начала.
+type VerifiedObservationOpening struct {
+	bound    BoundObservation
+	owner    ReceiptOwner
+	step     uint16
+	selector string
+}
+
+func (o VerifiedObservationOpening) Target() ObservationTarget { return o.bound.Target() }
+
+func (o VerifiedObservationOpening) Deadline() time.Time { return o.bound.window.Deadline }
+
+// Claim резервирует шаг после штатного допуска владельца. Подпись начала
+// подтверждает область окна, а действующее право проверяется отдельно.
+func (o VerifiedObservationOpening) Claim(ctx context.Context, journal ObservationClaimJournal, now time.Time,
+	predecessors []ObservationOutcome) (ReservedObservationStep, error) {
+	return o.bound.Claim(ctx, journal, now, o.owner, o.step, o.selector, predecessors)
+}
+
+// Verify принимает идентичность владельца из установленного профиля,
+// сопоставленного с проверенным TLS-запросом, и дайджест точного селектора.
+func (v *ObservationOpeningVerifier) Verify(now time.Time, signed string, owner ReceiptOwner, step uint16,
+	selector string) (VerifiedObservationOpening, error) {
+	if v == nil || v.trust.Graph == nil || step == 0 || int(step) > len(v.trust.Graph.steps) ||
+		owner != v.trust.Graph.steps[step-1].Verifier.owner || !workloaddelivery.ValidMaterialDigest(selector) {
+		return VerifiedObservationOpening{}, ErrObservationOpening
+	}
+	var claims observationOpeningClaims
+	proof, ok := jwsv1.DecodeBounded(signed, observationOpeningType, maxObservationOpeningSize, &claims)
+	if !ok || proof.KeyID != v.trust.KeyID || claims.Step != step || claims.Role != owner.Role ||
+		claims.Recipient != owner.Identity || len(claims.Selectors) < int(step) || claims.Selectors[step-1] != selector ||
+		!ed25519.Verify(v.key, proof.SigningInput, proof.Signature) {
+		return VerifiedObservationOpening{}, ErrObservationOpening
+	}
+	bound, err := v.trust.bind(now, claims)
+	if err != nil {
+		return VerifiedObservationOpening{}, err
+	}
+	return VerifiedObservationOpening{bound: bound, owner: owner, step: step, selector: selector}, nil
+}
+
+func (t ObservationOpeningTrust) bind(now time.Time, claims observationOpeningClaims) (BoundObservation, error) {
+	graph := t.Graph
+	if claims.Version != 1 || claims.Phase != ReceiptGuardPhase || claims.Issuer != t.Issuer ||
+		claims.Installation != graph.installationID || claims.Coordinator != graph.coordinator ||
+		claims.GraphDigest != openingMaterialDigest(graph.digest) {
+		return BoundObservation{}, ErrObservationOpening
+	}
+	target, ok := claims.Target.toScope()
+	if !ok || t.Scope != (ObservationOpeningScopePin{
+		Address: target.Scope.Address, ClusterID: target.ClusterID, ControllerID: target.ControllerID,
+		WorkloadTargetID: target.WorkloadTargetID, ComponentID: target.ComponentID,
+	}) {
+		return BoundObservation{}, ErrObservationOpening
+	}
+	window, ok := claims.Window.toNative()
+	if !ok || window.Authority != t.Authority {
+		return BoundObservation{}, ErrObservationOpening
+	}
+	scope := ObservationScope{Target: target, ProofDigest: claims.ProofDigest, RequestDigest: claims.RequestDigest,
+		OpenedAt: time.UnixMilli(claims.OpenedAtMS).UTC(), Deadline: window.Deadline}
+	prepared, err := graph.Prepare(now, scope, window.Partition, window.Slot, claims.Selectors)
+	if err != nil {
+		return BoundObservation{}, ErrObservationOpening
+	}
+	bound, err := prepared.BindAuthenticatedWindow(now, window)
+	if err != nil {
+		return BoundObservation{}, ErrObservationOpening
+	}
+	return bound, nil
+}
+
+type observationOpeningClaims struct {
+	Version       int                      `json:"sv"`
+	Issuer        string                   `json:"iss"`
+	Recipient     string                   `json:"aud"`
+	Coordinator   string                   `json:"coordinator"`
+	Installation  string                   `json:"installation"`
+	Phase         ReceiptPhase             `json:"phase"`
+	Role          ReceiptRole              `json:"role"`
+	Step          uint16                   `json:"step"`
+	GraphDigest   string                   `json:"graph_digest"`
+	ProofDigest   string                   `json:"proof_digest"`
+	RequestDigest string                   `json:"request_digest"`
+	OpenedAtMS    int64                    `json:"opened_at_ms"`
+	Selectors     []string                 `json:"selectors"`
+	Target        observationOpeningTarget `json:"target"`
+	Window        observationOpeningWindow `json:"window"`
+}
+
+type observationOpeningAddress struct {
+	AccountID     string `json:"account_id"`
+	ProjectID     string `json:"project_id"`
+	ApplicationID string `json:"application_id"`
+	EnvironmentID string `json:"environment_id"`
+}
+
+type observationOpeningTarget struct {
+	Address                observationOpeningAddress `json:"address"`
+	ClusterID              string                    `json:"cluster_id"`
+	ControllerID           string                    `json:"controller_id"`
+	AssignmentGeneration   string                    `json:"assignment_generation"`
+	SpecRevision           string                    `json:"spec_revision"`
+	SpecDigest             string                    `json:"spec_digest"`
+	ProtectedTargetsDigest string                    `json:"protected_targets_digest"`
+	TrustedBuildDigest     string                    `json:"trusted_build_digest"`
+	NormalizationVersion   string                    `json:"normalization_version"`
+	WorkloadTargetID       string                    `json:"workload_target_id"`
+	ComponentID            string                    `json:"component_id"`
+	ProfileID              string                    `json:"profile_id"`
+	ProfileDigest          string                    `json:"profile_digest"`
+}
+
+func openingTargetFromScope(t ObservationTarget) observationOpeningTarget {
+	return observationOpeningTarget{
+		Address: observationOpeningAddress(t.Scope.Address), ClusterID: t.ClusterID, ControllerID: t.ControllerID,
+		AssignmentGeneration: strconv.FormatInt(t.Scope.AssignmentGeneration, 10), SpecRevision: strconv.FormatInt(t.Scope.SpecRevision, 10),
+		SpecDigest: t.SpecDigest, ProtectedTargetsDigest: t.Scope.ProtectedTargetsDigest, TrustedBuildDigest: t.TrustedBuildDigest,
+		NormalizationVersion: strconv.FormatInt(t.NormalizationVersion, 10), WorkloadTargetID: t.WorkloadTargetID,
+		ComponentID: t.ComponentID, ProfileID: t.ProfileID, ProfileDigest: t.ProfileDigest,
+	}
+}
+
+func (t observationOpeningTarget) toScope() (ObservationTarget, bool) {
+	generation := openingPositiveDecimal(t.AssignmentGeneration)
+	revision := openingPositiveDecimal(t.SpecRevision)
+	normalization := openingPositiveDecimal(t.NormalizationVersion)
+	if generation == 0 || revision == 0 || normalization == 0 {
+		return ObservationTarget{}, false
+	}
+	return ObservationTarget{
+		Scope: statusevidence.Scope{Address: store.Address(t.Address), AssignmentGeneration: generation, SpecRevision: revision,
+			ProtectedTargetsDigest: t.ProtectedTargetsDigest},
+		ClusterID: t.ClusterID, ControllerID: t.ControllerID, SpecDigest: t.SpecDigest, TrustedBuildDigest: t.TrustedBuildDigest,
+		NormalizationVersion: normalization, WorkloadTargetID: t.WorkloadTargetID, ComponentID: t.ComponentID,
+		ProfileID: t.ProfileID, ProfileDigest: t.ProfileDigest,
+	}, true
+}
+
+type observationOpeningWindow struct {
+	ID                string `json:"id"`
+	Partition         string `json:"partition"`
+	ScopeDigest       string `json:"scope_digest"`
+	Authority         string `json:"authority"`
+	Slot              uint8  `json:"slot"`
+	Steps             uint16 `json:"steps"`
+	AdmissionRevision string `json:"admission_revision"`
+	LeaseID           string `json:"lease_id"`
+	DeadlineMS        int64  `json:"deadline_ms"`
+}
+
+func openingWindowFromNative(w walauthority.ObservationWindow) observationOpeningWindow {
+	return observationOpeningWindow{
+		ID: w.ID.String(), Partition: openingMaterialDigest(w.Partition), ScopeDigest: openingMaterialDigest(w.ScopeDigest),
+		Authority: openingMaterialDigest(w.Authority), Slot: w.Slot, Steps: w.Steps,
+		AdmissionRevision: strconv.FormatUint(w.AdmissionRevision, 10), LeaseID: strconv.FormatInt(w.LeaseID, 10),
+		DeadlineMS: w.Deadline.UnixMilli(),
+	}
+}
+
+func (w observationOpeningWindow) toNative() (walauthority.ObservationWindow, bool) {
+	if !jwsv1.ValidJTI(w.ID) || w.DeadlineMS <= 0 || w.DeadlineMS > jwsv1.MaxSafeEpoch {
+		return walauthority.ObservationWindow{}, false
+	}
+	id, err := uuid.Parse(w.ID)
+	partition, validPartition := parseOpeningMaterialDigest(w.Partition)
+	scope, validScope := parseOpeningMaterialDigest(w.ScopeDigest)
+	authority, validAuthority := parseOpeningMaterialDigest(w.Authority)
+	revision, lease := openingPositiveDecimal(w.AdmissionRevision), openingPositiveDecimal(w.LeaseID)
+	if err != nil || !validPartition || !validScope || !validAuthority || revision == 0 || lease == 0 {
+		return walauthority.ObservationWindow{}, false
+	}
+	return walauthority.ObservationWindow{
+		ObservationOpening: walauthority.ObservationOpening{Partition: partition, ScopeDigest: scope,
+			Slot: w.Slot, Steps: w.Steps, Deadline: time.UnixMilli(w.DeadlineMS).UTC()},
+		ID: id, Authority: authority, AdmissionRevision: uint64(revision), LeaseID: lease,
+	}, true
+}
+
+// Целочисленные координаты PostgreSQL и etcd выходят за точность числа JCS.
+func openingPositiveDecimal(value string) int64 {
+	n, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || n <= 0 || strconv.FormatInt(n, 10) != value {
+		return 0
+	}
+	return n
+}
+
+func openingMaterialDigest(sum [sha256.Size]byte) string {
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func parseOpeningMaterialDigest(value string) ([sha256.Size]byte, bool) {
+	var sum [sha256.Size]byte
+	if !workloaddelivery.ValidMaterialDigest(value) {
+		return sum, false
+	}
+	_, err := hex.Decode(sum[:], []byte(value[len("sha256:"):]))
+	return sum, err == nil
+}
