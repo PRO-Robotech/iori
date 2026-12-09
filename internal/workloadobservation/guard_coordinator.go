@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/controllertarget"
+	"github.com/PRO-Robotech/iori/internal/guardrender"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -85,6 +86,7 @@ type GuardCoordinatorConfig struct {
 	Targets                              controllertarget.TargetReader
 	Journal                              GuardObservationJournal
 	Graph                                *ObservationGraph
+	RenderTarget                         bool
 	Selectors                            func(ObservationTarget, GuardReadScope) ([]string, error)
 }
 
@@ -126,6 +128,7 @@ type GuardObservation struct {
 	epoch       walauthority.ObservationEpoch
 	bound       BoundObservation
 	target      *ioriv1.ControllerTarget
+	render      []byte
 }
 
 func (o GuardObservation) Bound() BoundObservation { return o.bound }
@@ -155,7 +158,7 @@ func (c *GuardCoordinator) begin(ctx context.Context, operation guardOperation, 
 		return GuardObservation{}, walauthority.ErrObservationUnavailable
 	}
 	// The Plan owner selects its live profile independently of this proof pin.
-	pin, ok := c.pinTarget(target, operation.Approval.Scope.ProfileID, operation.Approval.Scope.ProfileDigest)
+	pin, render, ok := c.pinTarget(target, operation.Approval.Scope.ProfileID, operation.Approval.Scope.ProfileDigest)
 	if !ok {
 		return GuardObservation{}, walauthority.ErrObservationUnavailable
 	}
@@ -199,7 +202,7 @@ func (c *GuardCoordinator) begin(ctx context.Context, operation guardOperation, 
 	if err != nil {
 		return GuardObservation{}, err
 	}
-	return GuardObservation{coordinator: c, epoch: epoch, bound: bound, target: proto.CloneOf(target)}, nil
+	return GuardObservation{coordinator: c, epoch: epoch, bound: bound, target: proto.CloneOf(target), render: render}, nil
 }
 
 // SealAndCheckTarget validates the ordered receipts and charges the closing
@@ -234,7 +237,7 @@ func (c *GuardCoordinator) seal(ctx context.Context, bound BoundObservation, out
 		return false, walauthority.ErrObservationUnavailable
 	}
 	opened := bound.Target()
-	current, ok := c.pinTarget(target, opened.ProfileID, opened.ProfileDigest)
+	current, _, ok := c.pinTarget(target, opened.ProfileID, opened.ProfileDigest)
 	if !ok || current != opened {
 		return false, nil
 	}
@@ -273,7 +276,7 @@ func (o guardOperation) requestDigest() ([sha256.Size]byte, error) {
 	return sha256.Sum256(append([]byte("iori-guard-observation-request/v1\x00"), wire...)), nil
 }
 
-func (c *GuardCoordinator) pinTarget(target *ioriv1.ControllerTarget, profileID, profileDigest string) (ObservationTarget, bool) {
+func (c *GuardCoordinator) pinTarget(target *ioriv1.ControllerTarget, profileID, profileDigest string) (ObservationTarget, []byte, bool) {
 	key := c.config.Key
 	summary, current := target.GetTarget(), target.GetCurrent()
 	address := summary.GetAddress()
@@ -282,7 +285,7 @@ func (c *GuardCoordinator) pinTarget(target *ioriv1.ControllerTarget, profileID,
 		current.GetNormalizationVersion() <= 0 || !workloaddelivery.ValidMaterialDigest(current.GetSpecDigest()) ||
 		address.GetAccountId() != key.Address.AccountID || address.GetProjectId() != key.Address.ProjectID ||
 		address.GetApplicationId() != key.Address.ApplicationID || address.GetEnvironmentId() != key.Address.EnvironmentID {
-		return ObservationTarget{}, false
+		return ObservationTarget{}, nil, false
 	}
 	protected := make([]store.FenceTarget, 0, len(target.GetProtectedTargets()))
 	for _, item := range target.GetProtectedTargets() {
@@ -290,21 +293,30 @@ func (c *GuardCoordinator) pinTarget(target *ioriv1.ControllerTarget, profileID,
 	}
 	targets, digest, ok := store.CanonicalFenceTargets(protected)
 	if !ok || digest != target.GetProtectedTargetsDigest() || !slices.Contains(targets, store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}) {
-		return ObservationTarget{}, false
+		return ObservationTarget{}, nil, false
 	}
 	policy, err := (proto.MarshalOptions{Deterministic: true}).Marshal(&ioriv1.ControllerTarget{
 		TrustedBuildState: target.GetTrustedBuildState(), ActiveTrustedBuildBarrier: target.GetActiveTrustedBuildBarrier(),
 	})
 	if err != nil {
-		return ObservationTarget{}, false
+		return ObservationTarget{}, nil, false
 	}
 	policyDigest := sha256.Sum256(policy)
+	var render []byte
+	var renderDigest string
+	if c.config.RenderTarget {
+		render, renderDigest, err = guardrender.Project(target)
+		if err != nil {
+			return ObservationTarget{}, nil, false
+		}
+	}
 	return ObservationTarget{
 		Scope: statusevidence.Scope{Address: key.Address, AssignmentGeneration: summary.GetGeneration(),
 			SpecRevision: summary.GetRevision(), ProtectedTargetsDigest: digest},
 		ClusterID: c.config.ClusterID, ControllerID: c.config.ControllerID,
 		SpecDigest: current.GetSpecDigest(), NormalizationVersion: current.GetNormalizationVersion(),
 		TrustedBuildDigest: "sha256:" + hex.EncodeToString(policyDigest[:]), WorkloadTargetID: key.TargetID,
-		ComponentID: c.config.ComponentID, ProfileID: profileID, ProfileDigest: profileDigest,
-	}, true
+		RenderTargetDigest: renderDigest,
+		ComponentID:        c.config.ComponentID, ProfileID: profileID, ProfileDigest: profileDigest,
+	}, render, true
 }

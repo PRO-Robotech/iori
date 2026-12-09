@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/guardrender"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
@@ -23,7 +24,8 @@ const (
 	ObservationBeginPath             = "/internal/v1/workload-observation/begin"
 	ObservationSealPath              = "/internal/v1/workload-observation/seal"
 	maxObservationGuardBeginPacket   = workloadgrant.MaxProofBytes + 512
-	maxObservationGuardOpeningsReply = (walauthority.MaxObservationSteps + 1) * (observationOwnerResponseLimit + 8)
+	maxObservationGuardOpeningsReply = (walauthority.MaxObservationSteps+1)*(observationOwnerResponseLimit+8) +
+		(guardrender.MaxEnvelopeBytes+2)/3*4 + 32
 )
 
 var (
@@ -82,7 +84,7 @@ func validGuardObservationOutcomes(outcomes []workloadobservation.ObservationOut
 
 func validGuardOpenings(reply workloadobservation.GuardOpenings) bool {
 	if !validGuardObservationHandle(reply.CloseHandle) || len(reply.Openings) == 0 ||
-		len(reply.Openings) > walauthority.MaxObservationSteps {
+		len(reply.Openings) > walauthority.MaxObservationSteps || len(reply.RenderTarget) > guardrender.MaxEnvelopeBytes {
 		return false
 	}
 	for _, opening := range reply.Openings {

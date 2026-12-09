@@ -84,6 +84,7 @@ type ObservationTarget struct {
 	Scope                          statusevidence.Scope
 	ClusterID, ControllerID        string
 	SpecDigest, TrustedBuildDigest string
+	RenderTargetDigest             string `json:",omitempty"`
 	NormalizationVersion           int64
 	WorkloadTargetID, ComponentID  string
 	// Профиль закреплён доказательством. Владельцы проверяют его по живому плану.
@@ -152,6 +153,7 @@ func (s ObservationScope) validAt(now time.Time) bool {
 		scope.AssignmentGeneration > 0 && scope.SpecRevision > 0 && target.NormalizationVersion > 0 &&
 		workloaddelivery.ValidMaterialDigest(scope.ProtectedTargetsDigest) && workloaddelivery.ValidMaterialDigest(target.SpecDigest) &&
 		workloaddelivery.ValidMaterialDigest(target.TrustedBuildDigest) && workloaddelivery.ValidMaterialDigest(target.ProfileDigest) &&
+		(target.RenderTargetDigest == "" || workloaddelivery.ValidMaterialDigest(target.RenderTargetDigest)) &&
 		workloaddelivery.ValidMaterialDigest(s.ProofDigest) && workloaddelivery.ValidMaterialDigest(s.RequestDigest)
 }
 

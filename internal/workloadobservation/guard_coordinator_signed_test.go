@@ -10,16 +10,20 @@ import (
 	"crypto/sha256"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 	"github.com/PRO-Robotech/iori/internal/workloadgrant"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 func (f *guardCoordinatorFixture) Authority() [sha256.Size]byte { return f.window.Authority }
@@ -204,6 +208,52 @@ func TestGuardCoordinatorSignedRequiresCurrentProofPins(t *testing.T) {
 				t.Fatalf("opening used a mismatched proof head: %v, %v", err, f.trace)
 			}
 		})
+	}
+}
+
+func TestGuardCoordinatorSignedRenderRejectsLateRouteChange(t *testing.T) {
+	f, coordinator, req, signer, verifier := signedGuardFixture(t)
+	coordinator.config.RenderTarget = true
+	declaration := &ioriv1.ApplicationSpec{SchemaVersion: "1", Components: []*ioriv1.ComponentSpec{{
+		ComponentId: "web", Kind: "web", Image: "registry.site.test/apps/web@sha256:" + strings.Repeat("a", 64),
+		ContainerPort: proto.Int32(8080), ReadinessProbe: &ioriv1.Probe{Port: 8080, Path: "/ready"},
+		Route: &ioriv1.ExternalRef{Id: "live-route", Version: "current"},
+	}}}
+	canonical, err := spec.NormalizeV1(declaration, spec.Version3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.target.Current.Spec = declaration
+	f.target.Current.SpecDigest = canonical.Digest
+	f.target.Current.NormalizationVersion = spec.Version3
+	f.target.RouteRetirements = []*ioriv1.RouteRetirement{{
+		Ref: &ioriv1.ExternalRef{Id: "old-route", Version: "prior"}, RemovedAtRevision: 6,
+	}}
+	metadata := signedGuardMetadata(t, f.journal.now, req)
+	batch, err := coordinator.BeginSigned(t.Context(), metadata, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened, err := verifier.VerifyGuardOpenings(f.journal.now, batch, metadata)
+	retirements := opened.RenderTarget().GetRouteRetirements()
+	if err != nil || opened.Target().RenderTargetDigest == "" ||
+		len(retirements) != 1 || retirements[0].GetRef().GetVersion() != "prior" {
+		t.Fatalf("opening did not bind the render envelope: %v", err)
+	}
+	tampered := batch
+	tampered.RenderTarget = bytes.Clone(batch.RenderTarget)
+	tampered.RenderTarget[0] ^= 1
+	if _, err := verifier.VerifyGuardOpenings(f.journal.now, tampered, metadata); !errors.Is(err, ErrObservationOpening) {
+		t.Fatalf("tampered envelope matched the signed window: %v", err)
+	}
+	f.bound = opened.bound
+	one, two := f.claim(t, 1), f.claim(t, 2)
+	three := f.claim(t, 3, one, two)
+	four := f.claim(t, 4, three)
+	f.accepted = map[uint16]walauthority.ObservationClaim{1: one.Claim, 4: four.Claim}
+	f.target.RouteRetirements[0].Ref.Version = "changed"
+	if ok, err := coordinator.SealSigned(t.Context(), batch.CloseHandle, verifier, []ObservationOutcome{one, two, three, four}); ok || err != nil {
+		t.Fatalf("same revision with changed route retirement closed as current: %t, %v", ok, err)
 	}
 }
 

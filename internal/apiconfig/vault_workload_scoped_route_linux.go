@@ -174,7 +174,7 @@ func (cfg vaultWorkloadRouteConfiguration) openRemoteGuardObservation(guard, obs
 			*workloadfederation.DeliveryApproval, []workloadobservation.ObservationOutcome, error,
 		) {
 			compacts := signed.Openings
-			if int(profileLayout.Profile) > len(compacts) {
+			if int(profileLayout.Profile) > len(compacts) || opening.Target().RenderTargetDigest == "" {
 				return nil, nil, workloadfederation.ErrApprovalUnavailable
 			}
 			planReadback, err := plan.Read(ctx, proof, workloadobservation.PlanOpeningSet{

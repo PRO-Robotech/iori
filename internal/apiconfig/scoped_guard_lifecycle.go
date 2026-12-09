@@ -74,7 +74,7 @@ func (s scopedObservationSlot) loadGuard(ctx context.Context, loaded apiruntime.
 		SlotID: s.ID, Profile: profile, Proofs: verifier,
 		Coordinator: workloadobservation.GuardCoordinatorConfig{
 			Key: fence, ClusterID: scope.ClusterID, ComponentID: scope.ComponentID, ControllerID: scope.ControllerID,
-			Endpoint: endpoint, Slots: slots, Journal: journal, Graph: trust.Graph,
+			Endpoint: endpoint, Slots: slots, Journal: journal, Graph: trust.Graph, RenderTarget: s.ProfileClaim != nil,
 			Selectors: func(target workloadobservation.ObservationTarget, read workloadobservation.GuardReadScope) ([]string, error) {
 				digests := make([]string, len(owners))
 				for index, owner := range owners {

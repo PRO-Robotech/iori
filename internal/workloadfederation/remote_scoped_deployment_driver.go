@@ -54,6 +54,7 @@ func NewRemoteScopedDeploymentGuardDriver(coordinator RemoteScopedDeploymentCoor
 			return 0, ErrApprovalUnavailable
 		}
 		signed.Openings = slices.Clone(signed.Openings)
+		signed.RenderTarget = slices.Clone(signed.RenderTarget)
 		opening, err := verifier.VerifyGuardOpeningsForRequest(time.Now(), signed, req, proofDigest)
 		if err != nil || !completeDeploymentGuard(opening) {
 			return 0, ErrApprovalUnavailable

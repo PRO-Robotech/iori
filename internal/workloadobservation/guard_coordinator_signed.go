@@ -9,9 +9,13 @@ import (
 	"slices"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
+	"github.com/PRO-Robotech/iori/internal/guardrender"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 	"github.com/PRO-Robotech/iori/internal/workloadgrant"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 const guardObservationCloseType = "iori-workload-observation-guard-close+jwt"
@@ -27,8 +31,9 @@ var _ guardSignedJournal = (*walauthority.EtcdObservationJournal)(nil)
 // GuardOpenings carries one signed opening per installed step and a separate
 // signed handle addressed to the Guard for closing the same window.
 type GuardOpenings struct {
-	Openings    []string `json:"openings"`
-	CloseHandle string   `json:"closeHandle"`
+	Openings     []string `json:"openings"`
+	CloseHandle  string   `json:"closeHandle"`
+	RenderTarget []byte   `json:"renderTarget,omitempty"`
 }
 
 // BeginSigned is used after the caller's Guard enrollment and the delivery
@@ -57,7 +62,7 @@ func (c *GuardCoordinator) BeginSigned(ctx context.Context, metadata workloadgra
 	if err != nil || ctx.Err() != nil || !observation.bound.prepared.live(c.now()) {
 		return GuardOpenings{}, walauthority.ErrObservationUnavailable
 	}
-	return GuardOpenings{Openings: openings, CloseHandle: closeHandle}, nil
+	return GuardOpenings{Openings: openings, CloseHandle: closeHandle, RenderTarget: observation.render}, nil
 }
 
 // SealSigned is used after authenticating the enrolled Guard. It recovers the
@@ -76,7 +81,8 @@ func (c *GuardCoordinator) SealSigned(ctx context.Context, handle string, verifi
 	if err != nil {
 		return false, err
 	}
-	if bound.window.Partition != c.partition || bound.window.Slot >= c.config.Slots {
+	if bound.window.Partition != c.partition || bound.window.Slot >= c.config.Slots ||
+		(bound.Target().RenderTargetDigest != "") != c.config.RenderTarget {
 		return false, walauthority.ErrObservationInvalid
 	}
 	var confirmedSteps []uint16
@@ -129,8 +135,9 @@ func (v *ObservationOpeningVerifier) verifyGuardClose(now time.Time, handle stri
 // VerifiedGuardOpenings carries a locally verified view of the exact remote
 // window, including all of its separately addressed step openings.
 type VerifiedGuardOpenings struct {
-	bound BoundObservation
-	steps []VerifiedObservationOpening
+	bound  BoundObservation
+	steps  []VerifiedObservationOpening
+	render *ioriv1.ControllerTarget
 }
 
 func (o VerifiedGuardOpenings) Target() ObservationTarget { return o.bound.Target() }
@@ -138,6 +145,12 @@ func (o VerifiedGuardOpenings) Target() ObservationTarget { return o.bound.Targe
 func (o VerifiedGuardOpenings) Deadline() time.Time { return o.bound.window.Deadline }
 
 func (o VerifiedGuardOpenings) Len() int { return len(o.steps) }
+
+// RenderTarget returns the canonical deployment input authenticated by the
+// signed window. The target is present on installed scoped Deployment routes.
+func (o VerifiedGuardOpenings) RenderTarget() *ioriv1.ControllerTarget {
+	return proto.CloneOf(o.render)
+}
 
 func (o VerifiedGuardOpenings) Step(step uint16) (VerifiedObservationOpening, bool) {
 	if step == 0 || int(step) > len(o.steps) {
@@ -177,6 +190,10 @@ func (v *ObservationOpeningVerifier) verifyGuardOpenings(now time.Time, signed G
 	if !bound.matchesOperation(operation) {
 		return VerifiedGuardOpenings{}, ErrObservationOpening
 	}
+	render, err := verifyGuardRenderTarget(bound.Target(), signed.RenderTarget)
+	if err != nil {
+		return VerifiedGuardOpenings{}, ErrObservationOpening
+	}
 	graph := v.trust.Graph
 	steps := make([]VerifiedObservationOpening, len(signed.Openings))
 	for i, compact := range signed.Openings {
@@ -187,7 +204,28 @@ func (v *ObservationOpeningVerifier) verifyGuardOpenings(now time.Time, signed G
 		}
 		steps[i] = step
 	}
-	return VerifiedGuardOpenings{bound: bound, steps: steps}, nil
+	return VerifiedGuardOpenings{bound: bound, steps: steps, render: render}, nil
+}
+
+func verifyGuardRenderTarget(pin ObservationTarget, envelope []byte) (*ioriv1.ControllerTarget, error) {
+	if len(envelope) == 0 && pin.RenderTargetDigest == "" {
+		return nil, nil
+	}
+	target, err := guardrender.Verify(envelope, pin.RenderTargetDigest)
+	if err != nil {
+		return nil, err
+	}
+	summary, revision := target.GetTarget(), target.GetCurrent()
+	address := summary.GetAddress()
+	scope := pin.Scope
+	if address.GetAccountId() != scope.Address.AccountID || address.GetProjectId() != scope.Address.ProjectID ||
+		address.GetApplicationId() != scope.Address.ApplicationID || address.GetEnvironmentId() != scope.Address.EnvironmentID ||
+		summary.GetGeneration() != scope.AssignmentGeneration || revision.GetRevision() != scope.SpecRevision ||
+		revision.GetSpecDigest() != pin.SpecDigest || revision.GetNormalizationVersion() != pin.NormalizationVersion ||
+		target.GetProtectedTargetsDigest() != scope.ProtectedTargetsDigest {
+		return nil, ErrObservationOpening
+	}
+	return target, nil
 }
 
 func (b BoundObservation) matchesOperation(operation guardOperation) bool {

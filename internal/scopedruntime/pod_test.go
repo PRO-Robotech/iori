@@ -94,7 +94,8 @@ func TestPodRenderInputRequiresExactPlanAndSignedTarget(t *testing.T) {
 	buildPolicyDigest := sha256.Sum256(nil)
 	pin := workloadobservation.ObservationTarget{Scope: scope, ClusterID: "cluster-a", ComponentID: "worker",
 		WorkloadTargetID: key.TargetID, SpecDigest: "spec-new", NormalizationVersion: 3,
-		TrustedBuildDigest: "sha256:" + hex.EncodeToString(buildPolicyDigest[:]), ProfileID: "profile-a", ProfileDigest: "profile-a-digest"}
+		TrustedBuildDigest: "sha256:" + hex.EncodeToString(buildPolicyDigest[:]),
+		RenderTargetDigest: "sha256:" + hex.EncodeToString(buildPolicyDigest[:]), ProfileID: "profile-a", ProfileDigest: "profile-a-digest"}
 	target := &ioriv1.ControllerTarget{ProtectedTargetsDigest: scope.ProtectedTargetsDigest,
 		Current: &ioriv1.SpecSnapshot{Revision: 7, NormalizationVersion: 3, SpecDigest: pin.SpecDigest, Spec: &ioriv1.ApplicationSpec{}}}
 	plan := &effectreadback.WorkloadPlan{Scope: scope, Target: store.FenceTarget{Kind: "workloads", TargetID: key.TargetID},
@@ -124,6 +125,9 @@ func TestPodRenderInputRequiresExactPlanAndSignedTarget(t *testing.T) {
 		}},
 		{"different trusted build", func(o *workloadobservation.ObservationTarget, _ *ioriv1.ControllerTarget, _ *effectreadback.WorkloadPlan) {
 			o.TrustedBuildDigest = "changed-policy"
+		}},
+		{"missing signed render target", func(o *workloadobservation.ObservationTarget, _ *ioriv1.ControllerTarget, _ *effectreadback.WorkloadPlan) {
+			o.RenderTargetDigest = ""
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

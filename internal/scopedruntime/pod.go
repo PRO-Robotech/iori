@@ -12,8 +12,6 @@ import (
 	"slices"
 	"time"
 
-	"google.golang.org/protobuf/proto"
-
 	"github.com/PRO-Robotech/iori/internal/deploymentrender"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -89,12 +87,12 @@ func NewPodObserver(config PodObserverConfig) (*PodObserver, error) {
 // Read runs inside the Guard after it verified the original workload token.
 // The signed proof and complete opening batch independently bind the local
 // step, including the exact compact opening sent to the claim service.
-// target and plan come from the Guard's authenticated readbacks. In
-// particular, the target must include the verified managed-route state used
-// by the renderer. Rendering and native Pod inspection follow the claim.
+// The renderer uses the target authenticated by the signed window, including
+// its managed-route state, and the checked Plan. Rendering and native Pod
+// inspection follow the claim.
 // An authenticated absence produces ErrApprovalDenied and no positive outcome.
 func (o *PodObserver) Read(ctx context.Context, signed workloadobservation.GuardOpenings, proof string,
-	predecessors []workloadobservation.ObservationOutcome, target *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan,
+	predecessors []workloadobservation.ObservationOutcome, plan *effectreadback.WorkloadPlan,
 ) (*PodReadback, error) {
 	if o == nil || ctx == nil || ctx.Err() != nil {
 		return nil, workloadfederation.ErrApprovalUnavailable
@@ -114,11 +112,11 @@ func (o *PodObserver) Read(ctx context.Context, signed workloadobservation.Guard
 		return nil, workloadfederation.ErrApprovalUnavailable
 	}
 	approval := metadata.Approval()
+	target := batch.RenderTarget()
 	if !o.matchesRenderInput(opening.Target(), approval, target, plan) {
 		return nil, workloadfederation.ErrApprovalUnavailable
 	}
 	// Retain the checked readbacks across the potentially remote Claim call.
-	target = proto.CloneOf(target)
 	saved, direct := *plan, *plan.DirectDelivery
 	saved.Bindings, saved.Render = slices.Clone(plan.Bindings), slices.Clone(plan.Render)
 	saved.DirectDelivery = &direct
@@ -203,17 +201,7 @@ func (o *PodObserver) matchesRenderInput(pin workloadobservation.ObservationTarg
 		snapshot.GetSpecDigest() != pin.SpecDigest || target.GetProtectedTargetsDigest() != pin.Scope.ProtectedTargetsDigest {
 		return false
 	}
-	// RenderApprovedLaunch then checks summary/address, active revision, actual
-	// normalized declaration, canonical protected targets and the installed
-	// route. The trusted build state is also pinned by the signed opening.
-	policy, err := (proto.MarshalOptions{Deterministic: true}).Marshal(&ioriv1.ControllerTarget{
-		TrustedBuildState: target.GetTrustedBuildState(), ActiveTrustedBuildBarrier: target.GetActiveTrustedBuildBarrier(),
-	})
-	if err != nil {
-		return false
-	}
-	digest := sha256.Sum256(policy)
-	return "sha256:"+hex.EncodeToString(digest[:]) == pin.TrustedBuildDigest
+	return workloaddelivery.ValidMaterialDigest(pin.RenderTargetDigest) && workloaddelivery.ValidMaterialDigest(pin.TrustedBuildDigest)
 }
 
 func evidenceFromBirth(birth kubeobserve.AdmittedPodProvenance) PodEvidence {

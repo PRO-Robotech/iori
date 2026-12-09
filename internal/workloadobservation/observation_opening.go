@@ -298,6 +298,7 @@ type observationOpeningTarget struct {
 	SpecDigest             string                    `json:"spec_digest"`
 	ProtectedTargetsDigest string                    `json:"protected_targets_digest"`
 	TrustedBuildDigest     string                    `json:"trusted_build_digest"`
+	RenderTargetDigest     string                    `json:"render_target_digest,omitempty"`
 	NormalizationVersion   string                    `json:"normalization_version"`
 	WorkloadTargetID       string                    `json:"workload_target_id"`
 	ComponentID            string                    `json:"component_id"`
@@ -310,6 +311,7 @@ func openingTargetFromScope(t ObservationTarget) observationOpeningTarget {
 		Address: observationOpeningAddress(t.Scope.Address), ClusterID: t.ClusterID, ControllerID: t.ControllerID,
 		AssignmentGeneration: strconv.FormatInt(t.Scope.AssignmentGeneration, 10), SpecRevision: strconv.FormatInt(t.Scope.SpecRevision, 10),
 		SpecDigest: t.SpecDigest, ProtectedTargetsDigest: t.Scope.ProtectedTargetsDigest, TrustedBuildDigest: t.TrustedBuildDigest,
+		RenderTargetDigest:   t.RenderTargetDigest,
 		NormalizationVersion: strconv.FormatInt(t.NormalizationVersion, 10), WorkloadTargetID: t.WorkloadTargetID,
 		ComponentID: t.ComponentID, ProfileID: t.ProfileID, ProfileDigest: t.ProfileDigest,
 	}
@@ -326,6 +328,7 @@ func (t observationOpeningTarget) toScope() (ObservationTarget, bool) {
 		Scope: statusevidence.Scope{Address: store.Address(t.Address), AssignmentGeneration: generation, SpecRevision: revision,
 			ProtectedTargetsDigest: t.ProtectedTargetsDigest},
 		ClusterID: t.ClusterID, ControllerID: t.ControllerID, SpecDigest: t.SpecDigest, TrustedBuildDigest: t.TrustedBuildDigest,
+		RenderTargetDigest:   t.RenderTargetDigest,
 		NormalizationVersion: normalization, WorkloadTargetID: t.WorkloadTargetID, ComponentID: t.ComponentID,
 		ProfileID: t.ProfileID, ProfileDigest: t.ProfileDigest,
 	}, true
