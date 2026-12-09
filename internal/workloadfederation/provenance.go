@@ -105,11 +105,8 @@ type DeliveryApproval struct {
 // ApprovalObserver joins current placement, ACL and pre-start Pod evidence.
 // All returned approvals are computed afresh, without a readiness dependency.
 type ApprovalObserver struct {
-	cfg        ApprovalObserverConfig
-	list       *kubeobserve.Reader
-	pods       *kubeobserve.PodProvenanceReader
-	selector   *kubeobserve.MetadataPodCreateSelector
-	deployment kubeobserve.DeploymentProvenancePin
+	cfg  ApprovalObserverConfig
+	pods *DeploymentPodObserver
 }
 
 func NewApprovalObserver(cfg ApprovalObserverConfig) (*ApprovalObserver, error) {
@@ -127,19 +124,11 @@ func NewApprovalObserver(cfg ApprovalObserverConfig) (*ApprovalObserver, error) 
 		!installedApprovalReaders(cfg.Authority, cfg.Targets, cfg.Fence, cfg.Projection, cfg.Audit) {
 		return nil, ErrApprovalUnavailable
 	}
-	list, err := kubeobserve.New(kube.Config)
+	pods, err := NewDeploymentPodObserver(kube, cfg.Audit, cfg.AuditWebhook, cfg.PodCreator)
 	if err != nil {
-		return nil, ErrApprovalUnavailable
+		return nil, err
 	}
-	pods, err := kubeobserve.NewPodProvenanceReader(kube)
-	if err != nil {
-		return nil, ErrApprovalUnavailable
-	}
-	selector, err := kubeobserve.NewMetadataPodCreateSelector(cfg.AuditWebhook, address.AccountID, cfg.PodCreator)
-	if err != nil {
-		return nil, ErrApprovalUnavailable
-	}
-	return &ApprovalObserver{cfg: cfg, list: list, pods: pods, selector: selector, deployment: *kube.Deployment}, nil
+	return &ApprovalObserver{cfg: cfg, pods: pods}, nil
 }
 
 func installedApprovalReaders(readers ...any) bool {
@@ -206,7 +195,7 @@ func (o *ApprovalObserver) observeLaunch(ctx context.Context, query ApprovalQuer
 	wantTarget := store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}
 	if plan == nil || plan.Scope != active || plan.Target != wantTarget || plan.ComponentID != cfg.ComponentID ||
 		plan.ClusterID != cfg.ClusterID || plan.NamespaceUID != string(cfg.Kubernetes.NamespaceUID) ||
-		plan.ServiceAccountUID != string(o.deployment.ServiceAccountUID) || plan.ProfileID != query.ProfileID ||
+		plan.ServiceAccountUID != string(o.pods.deployment.ServiceAccountUID) || plan.ProfileID != query.ProfileID ||
 		plan.LaunchPlanDigest != query.LaunchPlanDigest || !workloaddelivery.ValidMaterialDigest(plan.ACLDigest) ||
 		plan.DirectDelivery == nil || plan.DirectDelivery.MaterialDigest != query.MaterialDigest ||
 		plan.DirectDelivery.FederationTokenAudience != cfg.FederationTokenAudience {
@@ -231,8 +220,7 @@ func (o *ApprovalObserver) observeLaunch(ctx context.Context, query ApprovalQuer
 	if err != nil || ctx.Err() != nil {
 		return nil, ErrApprovalUnavailable
 	}
-	if !o.list.Matches(address.AccountID, approved.SelectorLabels()) ||
-		!approved.IsDeployment(o.deployment.Name, string(o.deployment.UID)) {
+	if !o.pods.MatchesLaunch(approved) {
 		return nil, ErrApprovalUnavailable
 	}
 	bindings, ok := deliveryBindings(plan)
@@ -251,7 +239,7 @@ func (o *ApprovalObserver) observeLaunch(ctx context.Context, query ApprovalQuer
 	if err != nil || !projection.Valid() {
 		return nil, err
 	}
-	birth, err := o.observePod(ctx, query, approved)
+	birth, err := o.pods.Observe(ctx, query, approved)
 	if err != nil || birth == nil {
 		return nil, err
 	}
@@ -273,64 +261,6 @@ func (o *ApprovalObserver) observeLaunch(ctx context.Context, query ApprovalQuer
 		ACLDigest: plan.ACLDigest, Projection: projection, ProfileTokenAudience: plan.DirectDelivery.SubjectTokenAudience,
 		VaultAudience: plan.VaultAudience, ServiceAccountID: cfg.ServiceAccountID, ClientID: cfg.ClientID,
 	}, Bindings: bindings}, nil
-}
-
-func (o *ApprovalObserver) observePod(ctx context.Context, query ApprovalQuery, approved *deploymentrender.ApprovedLaunch,
-) (*kubeobserve.AdmittedPodProvenance, error) {
-	population, err := o.list.List(ctx)
-	if err != nil {
-		return nil, ErrApprovalUnavailable
-	}
-	uid := kubeobserve.UID(query.PodUID)
-	index := slices.IndexFunc(population.Pods, func(p kubeobserve.Pod) bool { return p.Name == query.PodName && p.UID == uid })
-	if index < 0 {
-		return nil, nil
-	}
-	pod := population.Pods[index]
-	if pod.DeletionTimestamp != nil || pod.ServiceAccountName != o.deployment.ServiceAccountName {
-		return nil, nil
-	}
-	index = slices.IndexFunc(pod.OwnerReferences, func(owner kubeobserve.OwnerReference) bool { return owner.Controller })
-	if index < 0 {
-		return nil, nil
-	}
-	owner := pod.OwnerReferences[index]
-	if owner.APIVersion != "apps/v1" || owner.Kind != "ReplicaSet" || !validReviewDNS(owner.Name) || !jwsv1.ValidJTI(string(owner.UID)) {
-		return nil, nil
-	}
-	event, err := o.cfg.Audit.ReadPodCreateAudit(ctx, uid)
-	defer clear(event)
-	if err != nil || ctx.Err() != nil {
-		return nil, ErrApprovalUnavailable
-	}
-	if len(event) == 0 {
-		return nil, nil
-	}
-	matched, err := o.selector.Matches(event, uid)
-	if err != nil {
-		return nil, ErrApprovalUnavailable
-	}
-	if !matched {
-		return nil, nil
-	}
-	birth, err := o.pods.VerifyAdmittedLaunch(ctx, kubeobserve.PodCreateAuditQuery{
-		WebhookName: o.cfg.AuditWebhook, Creator: o.cfg.PodCreator,
-		PodProvenanceQuery: kubeobserve.PodProvenanceQuery{Name: query.PodName, UID: uid, Owner: owner,
-			ServiceAccountName: o.deployment.ServiceAccountName, ServiceAccountUID: o.deployment.ServiceAccountUID},
-	}, event, approved.VerifyPod)
-	if errors.Is(err, kubeobserve.ErrPodProvenanceMismatch) || errors.Is(err, kubeobserve.ErrPodShapeMismatch) ||
-		errors.Is(err, kubeobserve.ErrInvalidPodCreateAudit) {
-		return nil, nil
-	}
-	if err != nil || ctx.Err() != nil {
-		return nil, ErrApprovalUnavailable
-	}
-	if birth.Pod.Namespace != o.cfg.Key.Address.AccountID || birth.NamespaceUID != o.cfg.Kubernetes.NamespaceUID ||
-		birth.ServiceAccountUID != o.deployment.ServiceAccountUID || !approved.IsDeployment(birth.Deployment.Name, string(birth.Deployment.UID)) ||
-		!jwsv1.ValidJTI(birth.AuditID) || !workloaddelivery.ValidMaterialDigest(birth.TemplateDigest) {
-		return nil, nil
-	}
-	return &birth, nil
 }
 
 func readProjection(ctx context.Context, reader WorkloadProjectionReader, query WorkloadProjectionQuery) (vaultgrant.AppliedProjection, error) {
