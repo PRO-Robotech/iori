@@ -18,7 +18,10 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
-const readOperation = "read"
+const (
+	readOperation   = "read"
+	zeroTokenDigest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+)
 
 type proofHeader struct {
 	Algorithm string `json:"alg"`
@@ -93,20 +96,29 @@ func makeClaims(config Config, issuer string, request Request, issued time.Time)
 	}
 }
 
-func (c proofClaims) matches(config Config, issuer string, token vaultgrant.ProtectedToken) bool {
-	bound := c.Credential
+func (c proofClaims) matches(config Config, issuer string) bool {
 	return c.SchemaVersion == 1 && c.Operation == readOperation && c.Issuer == issuer &&
-		c.Audience == config.Audience && c.VaultOrigin == config.Endpoint.Origin && c.VaultMount == config.Endpoint.KVMount &&
-		bound.Issuer == token.Issuer && bound.Audience == token.Audience && bound.SubjectID == token.Actor.SubjectID &&
-		bound.AccountID == token.Actor.AccountID && bound.ClientID == token.Actor.ClientID &&
-		subtle.ConstantTimeCompare([]byte(bound.TokenDigest), []byte(digestString(token))) == 1
+		c.Audience == config.Audience && c.VaultOrigin == config.Endpoint.Origin && c.VaultMount == config.Endpoint.KVMount
 }
 
-func (c proofClaims) request(endpoint vaultkv.Endpoint, token vaultgrant.ProtectedToken) Request {
+func (c credentialClaims) valid(config Config, approval Approval) bool {
+	return c.Issuer == config.OAuthIssuer && c.Audience == config.VaultAudience &&
+		c.SubjectID == "service_account:"+approval.ServiceAccountID &&
+		c.ClientID == approval.ClientID && c.AccountID == approval.Scope.AccountID &&
+		c.TokenDigest != zeroTokenDigest && workloaddelivery.ValidMaterialDigest(c.TokenDigest)
+}
+
+func (c credentialClaims) matches(token vaultgrant.ProtectedToken) bool {
+	return c.Issuer == token.Issuer && c.Audience == token.Audience && c.SubjectID == token.Actor.SubjectID &&
+		c.AccountID == token.Actor.AccountID && c.ClientID == token.Actor.ClientID &&
+		subtle.ConstantTimeCompare([]byte(c.TokenDigest), []byte(digestString(token))) == 1
+}
+
+func (c proofClaims) metadata(endpoint vaultkv.Endpoint) VerifiedSignedMetadata {
 	a := c.Approval
-	return Request{
-		AttemptID: c.JTI, StartedAt: time.UnixMilli(c.StartedAtMS).UTC(), Deadline: time.UnixMilli(c.DeadlineMS).UTC(),
-		Approval: Approval{
+	return VerifiedSignedMetadata{
+		attemptID: c.JTI, startedAt: time.UnixMilli(c.StartedAtMS).UTC(), deadline: time.UnixMilli(c.DeadlineMS).UTC(),
+		approval: Approval{
 			Query: a.Query, Scope: a.Scope, AuditID: a.AuditID, PodOwnerUID: a.PodOwnerUID,
 			RootControllerUID: a.RootControllerUID, FenceTargetID: a.FenceTargetID,
 			ProtectedTargetsDigest: a.ProtectedTargetsDigest, FenceInventoryDigest: a.FenceInventoryDigest, ACLDigest: a.ACLDigest,
@@ -115,7 +127,7 @@ func (c proofClaims) request(endpoint vaultkv.Endpoint, token vaultgrant.Protect
 			ServiceAccountID: a.ServiceAccountID, ClientID: a.ClientID,
 			Job: a.Job,
 		},
-		Endpoint: endpoint, Reference: c.Reference, Keys: c.Keys, Token: token,
+		endpoint: endpoint, reference: c.Reference, keys: c.Keys,
 	}
 }
 

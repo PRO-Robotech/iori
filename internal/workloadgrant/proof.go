@@ -7,6 +7,7 @@ package workloadgrant
 import (
 	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"regexp"
 	"slices"
@@ -105,6 +106,32 @@ type Request struct {
 	Token               vaultgrant.ProtectedToken
 }
 
+// VerifiedSignedMetadata is a delivery signer's authenticated statement about
+// an operation. It is for an independently authenticated observation
+// coordinator, which still has to bind the operation to its installed slot.
+// The Vault guard must use Verify with the original credential to obtain a
+// workload Request for its independent checks before Consume and Vault access.
+type VerifiedSignedMetadata struct {
+	attemptID           string
+	startedAt, deadline time.Time
+	approval            Approval
+	endpoint            vaultkv.Endpoint
+	reference           workloaddelivery.Reference
+	keys                []string
+	proofDigest         string
+}
+
+func (m VerifiedSignedMetadata) AttemptID() string                     { return m.attemptID }
+func (m VerifiedSignedMetadata) StartedAt() time.Time                  { return m.startedAt }
+func (m VerifiedSignedMetadata) Deadline() time.Time                   { return m.deadline }
+func (m VerifiedSignedMetadata) Approval() Approval                    { return m.approval }
+func (m VerifiedSignedMetadata) Endpoint() vaultkv.Endpoint            { return m.endpoint }
+func (m VerifiedSignedMetadata) Reference() workloaddelivery.Reference { return m.reference }
+func (m VerifiedSignedMetadata) Keys() []string                        { return slices.Clone(m.keys) }
+
+// ProofDigest binds the exact signed compact proof as a canonical SHA-256 digest.
+func (m VerifiedSignedMetadata) ProofDigest() string { return m.proofDigest }
+
 type Signer struct {
 	config Config
 	key    vaultgrant.SigningKey
@@ -176,26 +203,63 @@ func (s *Signer) Sign(now time.Time, request Request) (string, error) {
 // Verify checks the exact proof and the identity and digest of the OAuth
 // credential independently authenticated by the calling guard.
 func (v *Verifier) Verify(now time.Time, compact string, token vaultgrant.ProtectedToken) (Request, error) {
-	if v == nil {
+	metadata, err := v.verifySignedMetadata(now, compact, &token)
+	if err != nil {
 		return Request{}, ErrProof
 	}
-	var claims proofClaims
-	decoded, ok := jwsv1.DecodeBounded(compact, proofType, MaxProofBytes, &claims)
-	if !ok || decoded.KeyID != v.key.KeyID || !claims.matches(v.config, v.key.Issuer, token) ||
-		!ed25519.Verify(v.key.Key, decoded.SigningInput, decoded.Signature) {
-		return Request{}, ErrProof
+	request := Request{
+		AttemptID: metadata.attemptID, StartedAt: metadata.startedAt, Deadline: metadata.deadline,
+		Approval: metadata.approval, Endpoint: metadata.endpoint, Reference: metadata.reference, Keys: metadata.keys, Token: token,
 	}
-	request := claims.request(v.config.Endpoint, token)
-	if !request.valid(v.config, time.UnixMilli(claims.IssuedAtMS), now) {
+	if !request.validToken(v.config) {
 		return Request{}, ErrProof
 	}
 	return request, nil
 }
 
+// VerifySignedMetadata verifies the bounded signed operation and its installed
+// proof profile, Vault route and time window. Live OAuth, target and key
+// approval remain independent guard and owner checks.
+func (v *Verifier) VerifySignedMetadata(now time.Time, compact string) (VerifiedSignedMetadata, error) {
+	metadata, err := v.verifySignedMetadata(now, compact, nil)
+	if err != nil {
+		return VerifiedSignedMetadata{}, err
+	}
+	digest := sha256.Sum256([]byte(compact))
+	metadata.proofDigest = "sha256:" + hex.EncodeToString(digest[:])
+	return metadata, nil
+}
+
+func (v *Verifier) verifySignedMetadata(now time.Time, compact string, token *vaultgrant.ProtectedToken) (VerifiedSignedMetadata, error) {
+	if v == nil {
+		return VerifiedSignedMetadata{}, ErrProof
+	}
+	var claims proofClaims
+	decoded, ok := jwsv1.DecodeBounded(compact, proofType, MaxProofBytes, &claims)
+	if !ok || decoded.KeyID != v.key.KeyID || !claims.matches(v.config, v.key.Issuer) ||
+		(token != nil && !claims.Credential.matches(*token)) ||
+		!ed25519.Verify(v.key.Key, decoded.SigningInput, decoded.Signature) {
+		return VerifiedSignedMetadata{}, ErrProof
+	}
+	metadata := claims.metadata(v.config.Endpoint)
+	if !metadata.valid(v.config, time.UnixMilli(claims.IssuedAtMS), now) || !claims.Credential.valid(v.config, metadata.approval) {
+		return VerifiedSignedMetadata{}, ErrProof
+	}
+	return metadata, nil
+}
+
 func (r Request) valid(config Config, issued, now time.Time) bool {
-	return jwsv1.ValidJTI(r.AttemptID) && validWindow(r.StartedAt, issued, r.Deadline, now) &&
-		r.Endpoint == config.Endpoint && r.Approval.valid(config) && r.validToken(config) &&
-		r.Reference.Valid() && strings.HasPrefix(r.Reference.Path, config.Endpoint.KVMount+"/data/") && validKeys(r.Keys)
+	metadata := VerifiedSignedMetadata{
+		attemptID: r.AttemptID, startedAt: r.StartedAt, deadline: r.Deadline,
+		approval: r.Approval, endpoint: r.Endpoint, reference: r.Reference, keys: r.Keys,
+	}
+	return metadata.valid(config, issued, now) && r.validToken(config)
+}
+
+func (m VerifiedSignedMetadata) valid(config Config, issued, now time.Time) bool {
+	return jwsv1.ValidJTI(m.attemptID) && validWindow(m.startedAt, issued, m.deadline, now) &&
+		m.endpoint == config.Endpoint && m.approval.valid(config) &&
+		m.reference.Valid() && strings.HasPrefix(m.reference.Path, config.Endpoint.KVMount+"/data/") && validKeys(m.keys)
 }
 
 func (r Request) validToken(config Config) bool {

@@ -53,6 +53,81 @@ func TestProofRoundTrip(t *testing.T) {
 	}
 }
 
+func TestProofSignedMetadataDoesNotAuthenticateCredential(t *testing.T) {
+	now, config, signingKey, roleKey, request := fixture()
+	signer, verifier := newPair(t, config, signingKey, roleKey)
+	proof, err := signer.Sign(now, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadata, err := verifier.VerifySignedMetadata(now, proof)
+	if err != nil || metadata.AttemptID() != request.AttemptID || !metadata.StartedAt().Equal(request.StartedAt) ||
+		!metadata.Deadline().Equal(request.Deadline) || metadata.Approval() != request.Approval ||
+		metadata.Endpoint() != request.Endpoint || metadata.Reference() != request.Reference ||
+		!reflect.DeepEqual(metadata.Keys(), request.Keys) || metadata.ProofDigest() != fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(proof))) {
+		t.Fatalf("signed metadata did not preserve the exact operation: %v", err)
+	}
+	keys := metadata.Keys()
+	keys[0] = "different_key"
+	if !reflect.DeepEqual(metadata.Keys(), request.Keys) {
+		t.Fatal("caller rewrote the verified selected keys")
+	}
+	shortLease := request.Token
+	shortLease.Actor.ExpiresAt = request.Deadline.Add(-time.Nanosecond)
+	wrongLevel := request.Token
+	wrongLevel.Actor.Level = 1
+	for _, token := range []vaultgrant.ProtectedToken{{}, shortLease, wrongLevel} {
+		if verified, err := verifier.Verify(now, proof, token); err != ErrProof || !reflect.DeepEqual(verified, Request{}) {
+			t.Fatal("signed metadata alone yielded a workload request")
+		}
+	}
+}
+
+func TestProofSignedMetadataRejectsInvalidSignedClaims(t *testing.T) {
+	now, config, signingKey, roleKey, request := fixture()
+	signer, verifier := newPair(t, config, signingKey, roleKey)
+	for _, test := range []struct {
+		name string
+		edit func(*proofClaims)
+	}{
+		{"foreign OAuth issuer", func(c *proofClaims) { c.Credential.Issuer = "https://foreign.test" }},
+		{"wrong signed workload account", func(c *proofClaims) { c.Credential.AccountID = "other-account" }},
+		{"zero credential digest", func(c *proofClaims) { c.Credential.TokenDigest = digest('0') }},
+		{"noncanonical credential digest", func(c *proofClaims) { c.Credential.TokenDigest = digest('A') }},
+		{"invalid target", func(c *proofClaims) { c.Approval.FenceTargetID = "" }},
+		{"wrong profile", func(c *proofClaims) { c.Approval.Scope.ProfileID = "foreign-profile" }},
+		{"wrong reference mount", func(c *proofClaims) { c.Reference.Path = "other/data/record" }},
+		{"duplicate selected keys", func(c *proofClaims) { c.Keys = []string{"password", "password"} }},
+		{"reserved key", func(c *proofClaims) { c.Keys = []string{"_iori_operation_hidden"} }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			claims := makeClaims(config, signingKey.Issuer, request, now)
+			test.edit(&claims)
+			proof, err := signProof(signingKey, claims)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := verifier.VerifySignedMetadata(now, proof); err != ErrProof {
+				t.Fatalf("invalid signed metadata accepted: %v", err)
+			}
+		})
+	}
+	proof, err := signer.Sign(now, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	separator := strings.LastIndexByte(proof, '.')
+	signature, err := base64.RawURLEncoding.DecodeString(proof[separator+1:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	signature[0] ^= 1
+	tampered := proof[:separator+1] + base64.RawURLEncoding.EncodeToString(signature)
+	if _, err := verifier.VerifySignedMetadata(now, tampered); err != ErrProof {
+		t.Fatalf("tampered signature accepted: %v", err)
+	}
+}
+
 func TestProofRejectsInvalidRequest(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -176,6 +251,9 @@ func TestProofRejectsChangedTrustAndCredential(t *testing.T) {
 			if _, err := other.Verify(now, proof, request.Token); err != ErrProof {
 				t.Fatalf("wrong installed trust accepted: %v", err)
 			}
+			if _, err := other.VerifySignedMetadata(now, proof); err != ErrProof {
+				t.Fatalf("signed metadata accepted for wrong installed trust: %v", err)
+			}
 		})
 	}
 	tampered := request.Token
@@ -186,6 +264,9 @@ func TestProofRejectsChangedTrustAndCredential(t *testing.T) {
 	for _, observedAt := range []time.Time{now.Add(-time.Nanosecond), request.Deadline, request.Deadline.Add(time.Second)} {
 		if _, err := verifier.Verify(observedAt, proof, request.Token); err != ErrProof {
 			t.Fatalf("proof accepted at %s: %v", observedAt, err)
+		}
+		if _, err := verifier.VerifySignedMetadata(observedAt, proof); err != ErrProof {
+			t.Fatalf("signed metadata accepted at %s: %v", observedAt, err)
 		}
 	}
 }
@@ -234,6 +315,9 @@ func TestProofRejectsForeignTypeNonCanonicalAndUnknownClaims(t *testing.T) {
 			forged := input + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(signingKey.Key, []byte(input)))
 			if _, err := verifier.Verify(now, forged, request.Token); err != ErrProof {
 				t.Fatalf("unsupported wire accepted: %v", err)
+			}
+			if _, err := verifier.VerifySignedMetadata(now, forged); err != ErrProof {
+				t.Fatalf("signed metadata accepted unsupported wire: %v", err)
 			}
 		})
 	}
