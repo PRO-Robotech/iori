@@ -29,22 +29,26 @@ import (
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
+const remoteGuardClosingEffectStep = 3
+
 func TestRemoteScopedDeploymentGuardDriver(t *testing.T) {
 	for _, test := range []struct {
-		name          string
-		effectOnly    bool
-		wrongProof    bool
-		shortReceipts bool
-		changeResult  bool
-		changeVersion bool
-		loseClose     bool
-		moveTarget    bool
-		expired       bool
-		cancelRead    bool
-		readErr       error
-		wantCalls     string
-		wantVerdict   ScopedGuardVerdict
-		wantErr       error
+		name              string
+		effectOnly        bool
+		wrongProof        bool
+		shortReceipts     bool
+		changeResult      bool
+		changeVersion     bool
+		loseClose         bool
+		moveTarget        bool
+		expired           bool
+		cancelRead        bool
+		missingAcceptance bool
+		foreignAcceptance bool
+		readErr           error
+		wantCalls         string
+		wantVerdict       ScopedGuardVerdict
+		wantErr           error
 	}{
 		{name: "complete signed observation", wantCalls: "begin read seal ", wantVerdict: ScopedGuardConfirmed},
 		{name: "signed Effect only installation", effectOnly: true, wantCalls: "begin ", wantErr: ErrApprovalUnavailable},
@@ -52,6 +56,8 @@ func TestRemoteScopedDeploymentGuardDriver(t *testing.T) {
 		{name: "expired proof", expired: true, wantErr: ErrApprovalUnavailable},
 		{name: "incomplete receipts", shortReceipts: true, wantCalls: "begin read ", wantErr: ErrApprovalUnavailable},
 		{name: "signed result mutation", changeResult: true, wantCalls: "begin read ", wantErr: ErrApprovalUnavailable},
+		{name: "late Effect lacks IAM acceptance", missingAcceptance: true, wantCalls: "begin read seal ", wantErr: ErrApprovalUnavailable},
+		{name: "late Effect IAM acceptance names another claim", foreignAcceptance: true, wantCalls: "begin read seal ", wantErr: ErrApprovalUnavailable},
 		{name: "confirmed denial", readErr: ErrApprovalDenied, wantCalls: "begin read ", wantVerdict: ScopedGuardDenied},
 		{name: "uncertain denial", readErr: errors.Join(ErrApprovalDenied, ErrApprovalUnavailable), wantCalls: "begin read ", wantErr: ErrApprovalUnavailable},
 		{name: "cancelled denial", cancelRead: true, readErr: ErrApprovalDenied, wantCalls: "begin read ", wantErr: ErrApprovalUnavailable},
@@ -61,6 +67,14 @@ func TestRemoteScopedDeploymentGuardDriver(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newRemoteGuardFixture(t, test.effectOnly)
+			if test.missingAcceptance {
+				delete(fixture.journal.accepted, remoteGuardClosingEffectStep)
+			}
+			if test.foreignAcceptance {
+				claim := fixture.journal.accepted[remoteGuardClosingEffectStep]
+				claim.Nonce = uuid.New()
+				fixture.journal.accepted[remoteGuardClosingEffectStep] = claim
+			}
 			req, compact := fixture.request, fixture.compact
 			if test.wrongProof {
 				compact += "x"
@@ -132,6 +146,12 @@ func TestRemoteScopedDeploymentGuardDriver(t *testing.T) {
 				t.Fatal(err)
 			}
 			verdict, err := driver(ctx, req, compact)
+			if (test.missingAcceptance || test.foreignAcceptance) && (!fixture.journal.checkedAcceptance || fixture.journal.sealed) {
+				t.Fatal("Seal did not check and reject the late Effect acceptance")
+			}
+			if test.wantVerdict == ScopedGuardConfirmed && (!fixture.journal.checkedAcceptance || !fixture.journal.sealed) {
+				t.Fatal("confirmed read lacks a Seal that checked both Effect acceptances")
+			}
 			if calls != test.wantCalls || verdict != test.wantVerdict || err != test.wantErr ||
 				req.Keys[0] != "url" || fixture.signed.Openings[0] == "" {
 				t.Fatalf("unexpected result: verdict=%d err=%v calls=%q", verdict, err, calls)
@@ -148,6 +168,7 @@ type remoteGuardFixture struct {
 	outcomes    []workloadobservation.ObservationOutcome
 	coordinator *workloadobservation.GuardCoordinator
 	verifier    *workloadobservation.ObservationOpeningVerifier
+	journal     *remoteGuardJournal
 }
 
 func newRemoteGuardFixture(t *testing.T, effectOnly bool) remoteGuardFixture {
@@ -164,9 +185,12 @@ func newRemoteGuardFixture(t *testing.T, effectOnly bool) remoteGuardFixture {
 	compact, signedProof := remoteGuardProof(t, now, req)
 
 	roles := []workloadobservation.ReceiptRole{workloadobservation.ReceiptEffectRole, workloadobservation.ReceiptPlanRole,
-		workloadobservation.ReceiptProfileRole, workloadobservation.ReceiptProjectionRole, workloadobservation.ReceiptGuardRole}
+		workloadobservation.ReceiptEffectRole, workloadobservation.ReceiptProfileRole, workloadobservation.ReceiptProjectionRole,
+		workloadobservation.ReceiptGuardRole}
+	effectSteps := []uint16{1, remoteGuardClosingEffectStep}
 	if effectOnly {
 		roles = roles[:1]
+		effectSteps = effectSteps[:1]
 	}
 	owners := make([]workloadobservation.ReceiptOwner, len(roles))
 	signers := make([]*workloadobservation.OwnerReceiptSigner, len(roles))
@@ -175,7 +199,11 @@ func newRemoteGuardFixture(t *testing.T, effectOnly bool) remoteGuardFixture {
 	for i, role := range roles {
 		owner := workloadobservation.ReceiptOwner{Role: role, Identity: "spiffe://owners.test/" + string(role)}
 		owners[i] = owner
-		key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{byte(i + 1)}, ed25519.SeedSize))
+		keySeed := byte(i + 1)
+		if role == workloadobservation.ReceiptEffectRole {
+			keySeed = 1
+		}
+		key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{keySeed}, ed25519.SeedSize))
 		signer, err := workloadobservation.NewOwnerReceiptSigner(owner, "receipt-key", key)
 		if err != nil {
 			t.Fatal(err)
@@ -195,7 +223,10 @@ func newRemoteGuardFixture(t *testing.T, effectOnly bool) remoteGuardFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	journal := &remoteGuardJournal{authority: sha256.Sum256([]byte("remote fixture authority"))}
+	journal := &remoteGuardJournal{
+		authority: sha256.Sum256([]byte("remote fixture authority")), effectSteps: effectSteps,
+		accepted: make(map[uint16]walauthority.ObservationClaim, len(effectSteps)),
+	}
 	key := workloadfence.Key{InstallationID: scope.InstallationID, OwnerID: "fixture-owner", TargetID: cfg.TargetID, Address: cfg.Address}
 	target := &ioriv1.ControllerTarget{
 		Target: &ioriv1.ControllerTargetSummary{Address: &ioriv1.EnvironmentAddress{
@@ -251,6 +282,11 @@ func newRemoteGuardFixture(t *testing.T, effectOnly bool) remoteGuardFixture {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if owners[i].Role == workloadobservation.ReceiptEffectRole {
+			// Model the separately persisted post-IAM acceptance before
+			// the owner can release its signed physical observation.
+			journal.accepted[step] = reserved.Claim
+		}
 		measurement := reserved.Claim.ClaimedAt
 		result := "sha256:" + strings.Repeat("b", 64)
 		receipt, err := signers[i].Sign(time.Now(), workloadobservation.OwnerReceipt{
@@ -263,7 +299,10 @@ func newRemoteGuardFixture(t *testing.T, effectOnly bool) remoteGuardFixture {
 			Claim: reserved.Claim, ResultDigest: result, MeasuredAt: measurement, Receipt: receipt,
 		})
 	}
-	return remoteGuardFixture{req, compact, deadline, signed, outcomes, coordinator, verifier}
+	return remoteGuardFixture{
+		request: req, compact: compact, deadline: deadline, signed: signed, outcomes: outcomes,
+		coordinator: coordinator, verifier: verifier, journal: journal,
+	}
 }
 
 func remoteGuardProof(t *testing.T, now time.Time, req workloadgrant.Request) (string, workloadgrant.VerifiedSignedMetadata) {
@@ -322,9 +361,12 @@ func (r remoteGuardTarget) GetTarget(ctx context.Context, id string) (*ioriv1.Co
 }
 
 type remoteGuardJournal struct {
-	authority [sha256.Size]byte
-	window    walauthority.ObservationWindow
-	sealed    bool
+	authority         [sha256.Size]byte
+	window            walauthority.ObservationWindow
+	effectSteps       []uint16
+	accepted          map[uint16]walauthority.ObservationClaim
+	checkedAcceptance bool
+	sealed            bool
 }
 
 func (j *remoteGuardJournal) Authority() [sha256.Size]byte { return j.authority }
@@ -355,11 +397,26 @@ func (*remoteGuardJournal) Claim(_ context.Context, _ walauthority.ObservationWi
 	return walauthority.ObservationClaim{Step: step, Binding: binding, Nonce: uuid.New(), ClaimedAt: time.Now().UTC()}, nil
 }
 
-func (j *remoteGuardJournal) SealOnce(ctx context.Context, window walauthority.ObservationWindow, claims []walauthority.ObservationClaim,
-	_ [sha256.Size]byte,
+func (*remoteGuardJournal) SealOnce(context.Context, walauthority.ObservationWindow, []walauthority.ObservationClaim, [sha256.Size]byte) error {
+	return errors.New("signed Guard bypassed Effect acceptance")
+}
+
+func (j *remoteGuardJournal) SealConfirmedOnce(ctx context.Context, window walauthority.ObservationWindow,
+	claims []walauthority.ObservationClaim, _ [sha256.Size]byte, effectSteps []uint16,
 ) error {
 	if j.sealed || window.ID != j.window.ID || len(claims) != int(j.window.Steps) {
 		return walauthority.ErrObservationConflict
+	}
+	if !slices.Equal(effectSteps, j.effectSteps) {
+		return walauthority.ErrObservationInvalid
+	}
+	j.checkedAcceptance = true
+	for _, step := range effectSteps {
+		claim := claims[step-1]
+		accepted, ok := j.accepted[step]
+		if claim.Step != step || !ok || accepted != claim {
+			return walauthority.ErrObservationConflict
+		}
 	}
 	j.sealed = true
 	return ctx.Err()
