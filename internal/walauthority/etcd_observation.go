@@ -25,8 +25,10 @@ import (
 const (
 	observationWindow = 3 * time.Second
 	observationLease  = 4
-	observationSlots  = 8
-	observationSteps  = 48
+	// MaxObservationSlots bounds concurrent openings per quota partition.
+	MaxObservationSlots = 8
+	// MaxObservationSteps bounds the number of claims in a single observation.
+	MaxObservationSteps = 48
 )
 
 var (
@@ -90,7 +92,7 @@ type EtcdObservationJournal struct {
 func NewEtcdObservationJournal(config EtcdConfig, prefix string, slots uint8) (*EtcdObservationJournal, error) {
 	if !validEtcdKey(prefix) || len(prefix)+202 > maxEtcdKeyBytes || prefix == config.Key ||
 		strings.HasPrefix(prefix, config.Key+"/") || strings.HasPrefix(config.Key, prefix+"/") ||
-		slots == 0 || slots > observationSlots {
+		slots == 0 || slots > MaxObservationSlots {
 		return nil, ErrObservationInvalid
 	}
 	reader, err := NewEtcdAdmissionReader(config)
@@ -212,7 +214,7 @@ func (j *EtcdObservationJournal) SealOnce(ctx context.Context, window Observatio
 
 func (j *EtcdObservationJournal) validOpening(opening ObservationOpening, now time.Time) bool {
 	return opening.Partition != ([sha256.Size]byte{}) && opening.ScopeDigest != ([sha256.Size]byte{}) &&
-		opening.Slot < j.slots && opening.Steps > 0 && opening.Steps <= observationSteps &&
+		opening.Slot < j.slots && opening.Steps > 0 && opening.Steps <= MaxObservationSteps &&
 		opening.Deadline.Equal(time.UnixMilli(opening.Deadline.UnixMilli())) &&
 		now.Before(opening.Deadline) && !opening.Deadline.After(now.Add(observationWindow))
 }
