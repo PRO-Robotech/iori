@@ -199,6 +199,17 @@ type controllerCredential struct {
 
 func (c controllerCredential) RequireTransportSecurity() bool { return true }
 
+// NewCredentialCandidateReader checks outgoing controller credentials against
+// the installed principal, account and private audience. The remote private API
+// still authenticates the unchanged bearer and its mTLS peer.
+func NewCredentialCandidateReader(controllerID, accountID, audience string, source func(context.Context) (string, error)) (func(context.Context) (string, error), error) {
+	if !principal.MatchString(controllerID) || !principal.MatchString(accountID) || !validPrivateAudience(audience) || source == nil {
+		return nil, errConfig
+	}
+	credential := controllerCredential{read: source, controllerID: controllerID, accountID: accountID, audience: audience}
+	return credential.readCandidate, nil
+}
+
 func (c controllerCredential) GetRequestMetadata(ctx context.Context, _ ...string) (map[string]string, error) {
 	request, ok := credentials.RequestInfoFromContext(ctx)
 	tlsInfo, isTLS := request.AuthInfo.(credentials.TLSInfo)
@@ -206,15 +217,29 @@ func (c controllerCredential) GetRequestMetadata(ctx context.Context, _ ...strin
 		!c.access.permits(request.Method) || !c.validTLS(tlsInfo.State) {
 		return nil, status.Error(codes.Unauthenticated, "private controller mTLS authentication failed")
 	}
-	credentialCtx := metadata.NewOutgoingContext(metadata.NewIncomingContext(ctx, nil), nil)
-	token, err := c.read(credentialCtx)
-	if err != nil || ctx.Err() != nil {
-		return nil, status.Error(codes.Unavailable, "private controller credential unavailable")
+	token, err := c.readCandidate(ctx)
+	if err != nil {
+		return nil, err
 	}
-	if !c.matchesCandidate(token) || !c.validTLS(tlsInfo.State) {
+	if !c.validTLS(tlsInfo.State) {
 		return nil, status.Error(codes.Unauthenticated, "private controller credential rejected")
 	}
 	return map[string]string{"authorization": "Bearer " + token}, nil
+}
+
+func (c controllerCredential) readCandidate(ctx context.Context) (string, error) {
+	if ctx == nil || ctx.Err() != nil {
+		return "", status.Error(codes.Unavailable, "private controller credential unavailable")
+	}
+	credentialCtx := metadata.NewOutgoingContext(metadata.NewIncomingContext(ctx, nil), nil)
+	token, err := c.read(credentialCtx)
+	if err != nil || ctx.Err() != nil {
+		return "", status.Error(codes.Unavailable, "private controller credential unavailable")
+	}
+	if !c.matchesCandidate(token) {
+		return "", status.Error(codes.Unauthenticated, "private controller credential rejected")
+	}
+	return token, nil
 }
 
 func (c controllerCredential) validTLS(state tls.ConnectionState) bool {
