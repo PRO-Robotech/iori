@@ -28,6 +28,19 @@ type runtimePool struct {
 	pool **pgxpool.Pool
 }
 
+// startupSchemaError keeps the database cause available without printing it
+// in the API process's startup diagnostic.
+type startupSchemaError struct {
+	pool  string
+	cause error
+}
+
+func (e *startupSchemaError) Error() string {
+	return fmt.Sprintf("verify PostgreSQL startup schema (%s pool)", e.pool)
+}
+
+func (e *startupSchemaError) Unwrap() error { return e.cause }
+
 func (p *runtimePools) entries() [4]runtimePool {
 	return [4]runtimePool{
 		{"ordinary", &p.ordinary}, {"heavy", &p.heavy},
@@ -91,7 +104,7 @@ func openRuntimePools(ctx context.Context, config *pgxpool.Config, transition *T
 			return nil, fmt.Errorf("configure PostgreSQL %s pool: %w", entry.name, err)
 		}
 		if err := repo.CheckSchema(ctx); err != nil {
-			return nil, fmt.Errorf("verify PostgreSQL startup schema: %w (%s pool)", err, entry.name)
+			return nil, &startupSchemaError{pool: entry.name, cause: err}
 		}
 		if transition != nil && entry.name == "ordinary" {
 			database, err = readRuntimeDatabaseIdentity(ctx, *entry.pool)

@@ -195,7 +195,7 @@ func TestAPIRuntime(t *testing.T) {
 		if unexpected, err := New(t.Context(), cfg, dependencies); err == nil {
 			_ = unexpected.Close()
 			t.Fatal("assembled an API runtime with an incompatible required migration")
-		} else if !strings.Contains(err.Error(), "verify PostgreSQL startup schema") {
+		} else if err.Error() != "verify PostgreSQL startup schema (ordinary pool)" || errors.Unwrap(err) == nil {
 			t.Fatalf("unexpected startup refusal: %v", err)
 		}
 	})
