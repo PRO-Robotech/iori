@@ -160,6 +160,12 @@ func nativeGuardLaunch(t *testing.T) (*ApprovedLaunch, nativeGuardRelease, nativ
 	cfg.ServiceAccountUID, cfg.Labels = profile.ServiceAccountUID, profile.SelectorLabels
 	target.Target.Address.AccountId, target.Target.Address.ApplicationId = address.AccountID, address.ApplicationID
 	target.Target.Address.EnvironmentId = address.EnvironmentID
+	// A newly seeded Iori Environment exposes the explicit base policy in
+	// GetTarget. The Guard hashes this state into its observation opening.
+	target.TrustedBuildState = &ioriv1.TrustedBuildState{
+		Mode: "base", AssignmentGeneration: target.GetTarget().GetGeneration(),
+		RequiredPlatforms: []string{platform}, TransitionOpen: proto.Bool(false),
+	}
 	target.Current.Spec.Components[0].Replicas = proto.Int32(1)
 	plan.Scope.Address = address
 	plan.ClusterID, plan.NamespaceUID, plan.ServiceAccountUID = profile.ClusterID, profile.NamespaceUID, profile.ServiceAccountUID

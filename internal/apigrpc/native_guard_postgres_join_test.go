@@ -29,7 +29,11 @@ import (
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
-const nativeGuardJoinInputFile = "IORI_TEST_NATIVE_GUARD_JOIN_INPUT_FILE"
+const (
+	nativeGuardJoinInputFile           = "IORI_TEST_NATIVE_GUARD_JOIN_INPUT_FILE"
+	nativeGuardProjectionProfileDigest = "IORI_D6_NATIVE_PROJECTION_PROFILE_DIGEST"
+	nativeGuardProjectionVaultOrigin   = "IORI_D6_NATIVE_PROJECTION_VAULT_ORIGIN"
+)
 
 type nativeGuardJoinInput struct {
 	key    workloadfence.Key
@@ -58,6 +62,10 @@ func TestNativeGuardDeploymentPostgresJoin(t *testing.T) {
 		!proto.Equal(current.GetCurrent().GetSpec(), release.seed.declaration.Spec) {
 		t.Fatal("Iori did not read back the exact rendered declaration and active assignment from PostgreSQL")
 	}
+	if !proto.Equal(current.GetTrustedBuildState(), release.target.GetTrustedBuildState()) ||
+		!proto.Equal(current.GetActiveTrustedBuildBarrier(), release.target.GetActiveTrustedBuildBarrier()) {
+		t.Fatal("Iori trusted-build state differs from the rendered target")
+	}
 	plans := openJoinedNativePlanStore(t, svc, &effectTrace{})
 	persistNativeGuardJoinedPlan(t, plans, release)
 	t.Logf("verified rendered assignment generation %d and revision %d in Iori and the restricted Plan store",
@@ -82,8 +90,11 @@ func readNativeGuardJoinInput(t *testing.T, path string) nativeGuardJoinInput {
 			ComponentID       string               `json:"componentId"`
 			ServiceAccountUID string               `json:"serviceAccountUid"`
 		} `json:"renderer"`
-		Target json.RawMessage              `json:"target"`
-		Plan   *effectreadback.WorkloadPlan `json:"plan"`
+		Target            json.RawMessage              `json:"target"`
+		Plan              *effectreadback.WorkloadPlan `json:"plan"`
+		MaterialAuthority struct {
+			VaultOrigin string `json:"vaultOrigin"`
+		} `json:"materialAuthority"`
 	}
 	if json.Unmarshal(raw, &encoded) != nil || encoded.Version != 1 || encoded.Plan == nil {
 		t.Fatal("invalid versioned native Guard join input")
@@ -93,6 +104,15 @@ func readNativeGuardJoinInput(t *testing.T, path string) nativeGuardJoinInput {
 		t.Fatal("invalid ControllerTarget in native Guard join input")
 	}
 	plan, key, object := encoded.Plan, encoded.Renderer.Key, encoded.Renderer.Object
+	profile, origin := os.Getenv(nativeGuardProjectionProfileDigest), os.Getenv(nativeGuardProjectionVaultOrigin)
+	if profile != "" || origin != "" {
+		if profile == "" || origin == "" {
+			t.Fatal("native Guard join requires both measured Vault profile and origin pins")
+		}
+		if plan.ProfileDigest != profile || encoded.MaterialAuthority.VaultOrigin != origin {
+			t.Fatal("rendered Plan and material authority disagree with the measured Vault profile or origin")
+		}
+	}
 	if plan.ACLDigest == "" {
 		t.Fatal("native Guard Plan requires the installed Projection ACL digest in the rendered join input")
 	}
