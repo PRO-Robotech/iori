@@ -25,6 +25,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
@@ -52,6 +53,8 @@ type joinedEffectServiceFixture struct {
 	Generation, Revision  int64
 	authority             *joinedEffectServiceAuthority
 	admin                 *pgxpool.Pool
+	requestedAt           time.Time
+	ActivationCredentials joinedEffectActivationCredentials
 }
 
 type joinedEffectServiceSeed struct {
@@ -65,6 +68,7 @@ type joinedEffectServiceSeed struct {
 type joinedEffectServiceCounters struct {
 	GuardChecks, EffectChecks, DeniedChecks    int64
 	Registrations, PlacementReads, QuotaDebits int64
+	MutationQuotaDebits                        int64
 }
 
 type joinedEffectQuotaSnapshot struct {
@@ -78,6 +82,11 @@ type joinedEffectQuotaSnapshot struct {
 // placement and standby confirmation are explicit test authorities. The
 // Effect process supplies the physical read and its own fence journal.
 func openJoinedEffectService(t *testing.T) *joinedEffectServiceFixture {
+	t.Helper()
+	return openJoinedEffectServiceWithSeed(t, joinedEffectDefaultSeed(t))
+}
+
+func joinedEffectDefaultSeed(t *testing.T) joinedEffectServiceSeed {
 	t.Helper()
 	address := store.Address{AccountID: "account-a", ProjectID: "project-a",
 		ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001"}
@@ -94,15 +103,20 @@ func openJoinedEffectService(t *testing.T) *joinedEffectServiceFixture {
 	if err != nil {
 		t.Fatal("cannot normalize the joined Effect declaration")
 	}
-	return openJoinedEffectServiceWithSeed(t, joinedEffectServiceSeed{
+	return joinedEffectServiceSeed{
 		scope: statusevidence.Scope{Address: address, AssignmentGeneration: joinedEffectGeneration,
 			SpecRevision: joinedEffectRevision, ProtectedTargetsDigest: digest},
 		targetID: joinedEffectTargetID, componentID: joinedEffectComponentID, targets: targets,
 		normalizationVersion: spec.Version1, declaration: normalized,
-	})
+	}
 }
 
 func openJoinedEffectServiceWithSeed(t *testing.T, seed joinedEffectServiceSeed) *joinedEffectServiceFixture {
+	t.Helper()
+	return openJoinedEffectServiceFixture(t, seed, nil)
+}
+
+func openJoinedEffectServiceFixture(t *testing.T, seed joinedEffectServiceSeed, barrier *fenceproof.Verifier) *joinedEffectServiceFixture {
 	t.Helper()
 	ctx := t.Context()
 	admin, runtime := openJoinedEffectPostgres(t)
@@ -111,6 +125,9 @@ func openJoinedEffectServiceWithSeed(t *testing.T, seed joinedEffectServiceSeed)
 		address: address, targets: seed.targets, targetsDigest: seed.scope.ProtectedTargetsDigest,
 		specDigest: seed.declaration.Digest, generation: seed.scope.AssignmentGeneration, revision: seed.scope.SpecRevision,
 	}
+	if barrier != nil {
+		authority.activation = newJoinedEffectActivationCredentials(t, address.AccountID, authority.Audience())
+	}
 	repo, err := store.New(runtime, authority)
 	if err != nil {
 		t.Fatal(err)
@@ -118,7 +135,7 @@ func openJoinedEffectServiceWithSeed(t *testing.T, seed joinedEffectServiceSeed)
 	if err := repo.CheckRuntime(ctx); err != nil {
 		t.Fatal(err)
 	}
-	seedJoinedEffectAssignment(t, admin, repo, seed)
+	requestedAt := seedJoinedEffectAssignment(t, admin, repo, seed, barrier != nil)
 
 	preconditionKey := sha256.Sum256([]byte("joined Effect fixture precondition"))
 	preconditions, err := service.NewPreconditionKeys("fixture", map[string][]byte{"fixture": preconditionKey[:]})
@@ -143,13 +160,23 @@ func openJoinedEffectServiceWithSeed(t *testing.T, seed joinedEffectServiceSeed)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if barrier != nil {
+		svc, err = svc.WithAssignmentBarriers(repo, barrier)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	svc, err = svc.WithRequestQuota(func(ctx context.Context, subject string, scope store.Address, mutation bool) (time.Duration, error) {
-		if subject != joinedEffectSubject || scope != (store.Address{AccountID: address.AccountID, ProjectID: address.ProjectID}) || mutation {
+		if subject != joinedEffectSubject || scope != (store.Address{AccountID: address.AccountID, ProjectID: address.ProjectID}) || (mutation && barrier == nil) {
 			return 0, errors.New("unexpected joined Effect quota scope")
 		}
-		delay, err := repo.SpendRequestQuota(ctx, subject, scope, false, true)
+		delay, err := repo.SpendRequestQuota(ctx, subject, scope, mutation, true)
 		if err == nil && delay == 0 {
-			authority.quotaDebits.Add(1)
+			if mutation {
+				authority.mutationQuotaDebits.Add(1)
+			} else {
+				authority.quotaDebits.Add(1)
+			}
 		}
 		return delay, err
 	})
@@ -163,17 +190,30 @@ func openJoinedEffectServiceWithSeed(t *testing.T, seed joinedEffectServiceSeed)
 	return &joinedEffectServiceFixture{
 		Controller: controller, Address: address, TargetID: seed.targetID, ComponentID: seed.componentID,
 		Generation: seed.scope.AssignmentGeneration, Revision: seed.scope.SpecRevision, authority: authority, admin: admin,
+		requestedAt: requestedAt, ActivationCredentials: authority.activation,
 	}
 }
 
 func (f *joinedEffectServiceFixture) Verifier(t *testing.T, guardURI, effectURI string) (ControllerVerifier, ControllerProfile, ControllerProfile) {
 	t.Helper()
-	if guardURI == effectURI {
+	return f.verifier(t, guardURI, effectURI, "")
+}
+
+func (f *joinedEffectServiceFixture) verifier(t *testing.T, guardURI, effectURI, reporterURI string) (ControllerVerifier, ControllerProfile, ControllerProfile) {
+	t.Helper()
+	if guardURI == effectURI || (reporterURI != "" && (reporterURI == guardURI || reporterURI == effectURI)) {
 		t.Fatal("joined Effect roles require separate TLS identities")
 	}
 	guard := ControllerProfile{PeerURI: guardURI, SubjectID: joinedEffectSubject, ClientID: joinedEffectGuardClient, AccountID: f.Address.AccountID}
 	effect := ControllerProfile{PeerURI: effectURI, SubjectID: joinedEffectSubject, ClientID: joinedEffectOwnerClient, AccountID: f.Address.AccountID}
 	profiles := joinedEffectProfiles{guardURI: guard, effectURI: effect}
+	if reporterURI != "" {
+		reporter := ControllerProfile{PeerURI: reporterURI, SubjectID: joinedEffectSubject, ClientID: joinedEffectReporterClient, AccountID: f.Address.AccountID}
+		if !reporter.Valid() {
+			t.Fatal("invalid joined Effect reporter profile")
+		}
+		profiles[reporterURI] = reporter
+	}
 	verifier, err := NewBoundControllerVerifier(f.authority, profiles, ControllerAudiences{Public: "joined-effect-public", Private: f.authority.Audience()})
 	if err != nil || !guard.Valid() || !effect.Valid() {
 		t.Fatalf("invalid joined Effect controller profiles: %v", err)
@@ -190,14 +230,19 @@ func (f *joinedEffectServiceFixture) Counters() joinedEffectServiceCounters {
 	return joinedEffectServiceCounters{
 		GuardChecks: a.guardChecks.Load(), EffectChecks: a.effectChecks.Load(), DeniedChecks: a.deniedChecks.Load(),
 		Registrations: a.registrations.Load(), PlacementReads: a.placementReads.Load(), QuotaDebits: a.quotaDebits.Load(),
+		MutationQuotaDebits: a.mutationQuotaDebits.Load(),
 	}
 }
 
 func (f *joinedEffectServiceFixture) OrdinaryQuota(ctx context.Context) (joinedEffectQuotaSnapshot, error) {
+	return f.quota(ctx, false)
+}
+
+func (f *joinedEffectServiceFixture) quota(ctx context.Context, mutation bool) (joinedEffectQuotaSnapshot, error) {
 	var quota joinedEffectQuotaSnapshot
 	err := f.admin.QueryRow(ctx, `SELECT credit, refilled_at FROM iori.request_quotas
-		WHERE account_id = $1 AND project_id = $2 AND subject_id = $3 AND NOT mutation`,
-		f.Address.AccountID, f.Address.ProjectID, joinedEffectSubject).Scan(&quota.Credit, &quota.RefilledAt)
+		WHERE account_id = $1 AND project_id = $2 AND subject_id = $3 AND mutation = $4`,
+		f.Address.AccountID, f.Address.ProjectID, joinedEffectSubject, mutation).Scan(&quota.Credit, &quota.RefilledAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return joinedEffectQuotaSnapshot{}, nil
 	}
@@ -224,10 +269,12 @@ type joinedEffectServiceAuthority struct {
 	targets                     []store.FenceTarget
 	targetsDigest, specDigest   string
 	generation, revision        int64
+	activation                  joinedEffectActivationCredentials
 	revoked                     atomic.Bool
 	guardChecks, effectChecks   atomic.Int64
 	deniedChecks, registrations atomic.Int64
 	placementReads, quotaDebits atomic.Int64
+	mutationQuotaDebits         atomic.Int64
 }
 
 func (*joinedEffectServiceAuthority) Audience() string { return "joined-effect-private" }
@@ -235,6 +282,9 @@ func (*joinedEffectServiceAuthority) Audience() string { return "joined-effect-p
 func (a *joinedEffectServiceAuthority) Authenticate(ctx context.Context, bearer string) (access.Actor, error) {
 	if ctx.Err() != nil {
 		return access.Actor{}, ctx.Err()
+	}
+	if !a.activation.expiresAt.IsZero() {
+		return a.activation.authenticate(bearer, a.address.AccountID)
 	}
 	var client string
 	switch bearer {
@@ -253,8 +303,17 @@ func (a *joinedEffectServiceAuthority) Check(ctx context.Context, actor access.A
 		return false, ctx.Err()
 	}
 	if actor.SubjectID != joinedEffectSubject || actor.AccountID != a.address.AccountID || !time.Now().Before(actor.ExpiresAt) ||
-		object != "iori_environment:"+a.address.EnvironmentID || relation != "v_readcontrollertarget" {
+		object != "iori_environment:"+a.address.EnvironmentID {
 		return false, errors.New("unexpected joined Effect permission check")
+	}
+	if !a.activation.expiresAt.IsZero() && relation == "v_reportassignmentbarrier" {
+		return actor.ClientID == joinedEffectReporterClient && !a.revoked.Load(), nil
+	}
+	if relation != "v_readcontrollertarget" {
+		return false, errors.New("unexpected joined Effect permission check")
+	}
+	if !a.activation.expiresAt.IsZero() && actor.ClientID == joinedEffectReporterClient {
+		return false, nil
 	}
 	switch actor.ClientID {
 	case joinedEffectGuardClient:
@@ -295,12 +354,18 @@ func (a *joinedEffectServiceAuthority) PlanAssignment(ctx context.Context, query
 	if ctx.Err() != nil || query.Address != a.address || query.ControllerSubjectID != joinedEffectController ||
 		query.Generation != a.generation || query.Revision != a.revision ||
 		query.PinnedTargetsDigest != a.targetsDigest || query.Current == nil || query.Current.Digest != a.specDigest ||
-		query.Latest == nil || query.Active == nil || query.Active.ActivatedAt == nil ||
-		query.Latest.Generation != a.generation || query.Active.Generation != a.generation {
+		query.Latest == nil || query.Latest.Generation != a.generation || !a.validPlacementAssignment(query.Latest, query.Active) {
 		return service.AssignmentPlan{}, errors.New("unexpected joined Effect placement query")
 	}
 	return service.AssignmentPlan{Address: query.Address, ControllerSubjectID: query.ControllerSubjectID,
 		Generation: query.Generation, Revision: query.Revision, Targets: a.targets}, nil
+}
+
+func (a *joinedEffectServiceAuthority) validPlacementAssignment(latest, active *store.AssignmentRecord) bool {
+	if !a.activation.expiresAt.IsZero() && latest.ActivatedAt == nil {
+		return active == nil
+	}
+	return active != nil && active.ActivatedAt != nil && active.Generation == a.generation
 }
 
 func (*joinedEffectServiceAuthority) Open(ctx context.Context, primary store.Primary) (store.WALApproval, error) {
@@ -379,7 +444,7 @@ func joinedEffectExec(t *testing.T, pool *pgxpool.Pool, query string, args ...an
 	}
 }
 
-func seedJoinedEffectAssignment(t *testing.T, admin *pgxpool.Pool, repo *store.Store, seed joinedEffectServiceSeed) {
+func seedJoinedEffectAssignment(t *testing.T, admin *pgxpool.Pool, repo *store.Store, seed joinedEffectServiceSeed, leavePending bool) time.Time {
 	t.Helper()
 	ctx := t.Context()
 	address := seed.scope.Address
@@ -439,8 +504,13 @@ func seedJoinedEffectAssignment(t *testing.T, admin *pgxpool.Pool, repo *store.S
 		}
 	}
 	state, err := repo.ReadAssignment(ctx, address)
-	if err != nil || state.Latest == nil || state.Latest.Generation != generation {
-		t.Fatal("joined Effect assignment did not read back from PostgreSQL")
+	if err != nil || state.Latest == nil || state.Latest.Generation != generation || state.Latest.ActivatedAt != nil ||
+		state.Active != nil || state.Latest.TargetsDigest != digest || !slices.Equal(state.Latest.Targets, seed.targets) {
+		t.Fatal("joined Effect pending assignment did not read back from PostgreSQL")
+	}
+	requestedAt := state.Latest.RequestedBoundary
+	if leavePending {
+		return requestedAt
 	}
 	observed := max(time.Now().UTC().Truncate(time.Millisecond).UnixMilli(), state.Latest.RequestedBoundary.UnixMilli())
 	observedAt := time.UnixMilli(observed).UTC()
@@ -466,6 +536,7 @@ func seedJoinedEffectAssignment(t *testing.T, admin *pgxpool.Pool, repo *store.S
 		state.Current.Revision != revision || state.Current.NormalizationVersion != seed.normalizationVersion || state.Current.Digest != seed.declaration.Digest {
 		t.Fatal("joined Effect activation and canonical spec did not read back")
 	}
+	return requestedAt
 }
 
 func joinedEffectDeclarationAt(seed joinedEffectServiceSeed, revision int64) (spec.Normalized, error) {
