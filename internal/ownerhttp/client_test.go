@@ -183,6 +183,21 @@ func TestOwnerPostAuthorizedRequiresHTTP2AndDoesNotReplay(t *testing.T) {
 	}
 }
 
+func TestOwnerHTTP2UsesDefaultHTTPSPort(t *testing.T) {
+	config := testOwnerConfig(t, func(http.ResponseWriter, *http.Request) {})
+	config.RequireHTTP2 = true
+	for _, origin := range []string{"https://authority.example", "https://authority.example:443"} {
+		config.Origin = origin
+		client, err := New(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := client.http.Transport.(*ownerSingleConnTransport).address; got != "authority.example:443" {
+			t.Fatalf("HTTPS origin %q dialed %q", origin, got)
+		}
+	}
+}
+
 func TestOwnerPostRejectsInvalidConfigurationAndPayload(t *testing.T) {
 	config := testOwnerConfig(t, func(http.ResponseWriter, *http.Request) {
 		t.Error("authority received an invalid request")

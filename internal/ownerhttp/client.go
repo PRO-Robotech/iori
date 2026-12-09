@@ -154,7 +154,11 @@ func New(config Config) (*Client, error) {
 	}
 	var exchange http.RoundTripper = transport
 	if config.RequireHTTP2 {
-		exchange = &ownerSingleConnTransport{transport: transport, address: net.JoinHostPort(endpoint.Hostname(), endpoint.Port()),
+		port := endpoint.Port()
+		if port == "" {
+			port = "443"
+		}
+		exchange = &ownerSingleConnTransport{transport: transport, address: net.JoinHostPort(endpoint.Hostname(), port),
 			slots: make(chan struct{}, config.ConnectionLimit)}
 	}
 	client := &http.Client{
