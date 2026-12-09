@@ -9,14 +9,20 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/scopedplan"
 )
 
 type unusedScopedPlanStore struct{}
@@ -116,4 +122,109 @@ func TestScopedWorkloadPlanOwnerInstallsSeparateRoleCredentials(t *testing.T) {
 			}
 		})
 	}
+	t.Run("disjoint Guard and Projection enrollment", func(t *testing.T) {
+		const projectionURI = "spiffe://site.test/projection-to-plan"
+		guard := scopedOwnerTestLeaf(t, effectTestCertificate(t, dir, ca, caKey, "guard-caller", readerURI, x509.ExtKeyUsageClientAuth, 65))
+		projection := scopedOwnerTestLeaf(t, effectTestCertificate(t, dir, ca, caKey, "projection-caller", projectionURI, x509.ExtKeyUsageClientAuth, 66))
+		wrongProjection := scopedOwnerTestLeaf(t, effectTestCertificate(t, dir, ca, caKey, "projection-alternate", projectionURI, x509.ExtKeyUsageClientAuth, 67))
+		multi := profile
+		multi.GuardPeerKeySHA256, multi.ProjectionPeerURI, multi.ProjectionPeerKeySHA256 = scopedOwnerTestPin(guard), projectionURI, scopedOwnerTestPin(projection)
+		multi.Opening.Steps = scopedOwnerTestDeployment(before, profile.Opening.Steps[1], scopedOwnerTestReceipt("profile", 221))
+		multi.Layout = scopedPlanLayout{}
+		config.ScopedObservation = &multi
+		projectionScope := config.Readers[0].Scopes[0]
+		config.Readers = append(config.Readers, effectreadback.WorkloadPlanPeer{PeerURI: projectionURI,
+			Scopes: []effectreadback.WorkloadOwnerScope{projectionScope}})
+		handler, err := config.openScopedPlanOwner(reader, publisher, unusedScopedPlanStore{}, material, time.Second)
+		if err != nil {
+			t.Fatalf("multi-phase Plan did not install: %v", err)
+		}
+		if reader.TLSConfig.VerifyConnection(scopedOwnerTestPeer(guard)) != nil ||
+			reader.TLSConfig.VerifyConnection(scopedOwnerTestPeer(projection)) != nil ||
+			reader.TLSConfig.VerifyConnection(scopedOwnerTestPeer(wrongProjection)) == nil {
+			t.Fatal("shared Plan listener did not pin both scoped readers")
+		}
+		for _, tc := range []struct {
+			leaf *x509.Certificate
+			code int
+		}{{guard, http.StatusBadRequest}, {projection, http.StatusBadRequest}, {wrongProjection, http.StatusForbidden}} {
+			req := httptest.NewRequest(http.MethodPost, scopedplan.Path, strings.NewReader("{}"))
+			req.Header.Set("Content-Type", "application/json")
+			state := scopedOwnerTestPeer(tc.leaf)
+			req.TLS = &state
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, req)
+			if response.Code != tc.code {
+				t.Fatalf("Plan reader returned HTTP %d, want %d", response.Code, tc.code)
+			}
+		}
+		for _, edit := range []func(*workloadPlanOwnerConfiguration){
+			func(c *workloadPlanOwnerConfiguration) { c.Readers = c.Readers[:1] },
+			func(c *workloadPlanOwnerConfiguration) { c.ScopedObservation.GuardPeerKeySHA256 = "" },
+			func(c *workloadPlanOwnerConfiguration) {
+				c.ScopedObservation.ProjectionPeerKeySHA256 = c.ScopedObservation.GuardPeerKeySHA256
+			},
+			func(c *workloadPlanOwnerConfiguration) {
+				c.ScopedObservation.ProjectionPeerKeySHA256 = profileOwnerTestSigningPin(t, c.ScopedObservation.Proof.Key.PublicKey)
+			},
+			func(c *workloadPlanOwnerConfiguration) {
+				c.ScopedObservation.Layout = scopedPlanLayout{Before: 7, Material: 8, After: 9}
+			},
+			func(c *workloadPlanOwnerConfiguration) { c.ScopedObservation.Opening.Steps = profile.Opening.Steps },
+		} {
+			changed := multi
+			input := config
+			input.ScopedObservation = &changed
+			edit(&input)
+			if handler, err := input.openScopedPlanOwner(reader, publisher, unusedScopedPlanStore{}, material, time.Second); err == nil || handler != nil {
+				t.Fatal("multi-phase Plan accepted a conflicting reader or partial graph")
+			}
+		}
+	})
+}
+
+func scopedOwnerTestLeaf(t *testing.T, credentials MTLS) *x509.Certificate {
+	t.Helper()
+	config, err := credentials.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return config.Certificates[0].Leaf
+}
+
+func scopedOwnerTestPin(leaf *x509.Certificate) string {
+	hash := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+	return hex.EncodeToString(hash[:])
+}
+
+func scopedOwnerTestPeer(leaf *x509.Certificate) tls.ConnectionState {
+	return tls.ConnectionState{HandshakeComplete: true, PeerCertificates: []*x509.Certificate{leaf},
+		VerifiedChains: [][]*x509.Certificate{{leaf}}}
+}
+
+func scopedOwnerTestReceipt(role string, seed byte) scopedObservationStepConfig {
+	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seed}, ed25519.SeedSize)).Public().(ed25519.PublicKey)
+	return scopedObservationStepConfig{Role: role, OwnerURI: "spiffe://site.test/receipt-" + role, KeyID: "receipt-" + role,
+		PublicKey: base64.RawURLEncoding.EncodeToString(key)}
+}
+
+func scopedOwnerTestDeployment(effect, plan, profile scopedObservationStepConfig) []scopedObservationStepConfig {
+	projection, pod := scopedOwnerTestReceipt("projection", 222), scopedOwnerTestReceipt("guard", 223)
+	var steps []scopedObservationStepConfig
+	add := func(role scopedObservationStepConfig, predecessors ...int) int {
+		role.Predecessors = predecessors
+		steps = append(steps, role)
+		return len(steps)
+	}
+	phase := func() int { return add(profile, add(effect, add(plan, add(effect)))) }
+	observe := func(predecessor int) int {
+		reserved := add(projection, predecessor)
+		add(effect, phase())
+		add(effect, phase())
+		return reserved
+	}
+	first := observe(add(effect, phase()))
+	last := observe(add(pod, first))
+	add(effect, last)
+	return steps
 }

@@ -5,6 +5,7 @@ package apiconfig
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -29,21 +30,24 @@ import (
 )
 
 type scopedWorkloadPlanConfig struct {
-	GuardPeerURI   string                         `json:"guardPeerUri"`
-	Slot           string                         `json:"slot"`
-	Target         scopedObservationTarget        `json:"target"`
-	EffectOwnerID  string                         `json:"effectOwnerId"`
-	Effect         ReadOwner                      `json:"effect"`
-	Coordinator    ReadOwner                      `json:"coordinator"`
-	Opening        scopedObservationOpeningConfig `json:"opening"`
-	Layout         scopedPlanLayout               `json:"layout"`
-	Receipt        scopedPlanReceiptConfig        `json:"receipt"`
-	Proof          scopedGuardProofConfig         `json:"proof"`
-	VaultOrigin    string                         `json:"vaultOrigin"`
-	VaultNamespace string                         `json:"vaultNamespace,omitempty"`
-	KVMount        string                         `json:"kvMount"`
-	VaultAudience  string                         `json:"vaultAudience"`
-	KanameIssuer   string                         `json:"kanameIssuer"`
+	GuardPeerURI            string                         `json:"guardPeerUri"`
+	GuardPeerKeySHA256      string                         `json:"guardPeerKeySha256,omitempty"`
+	ProjectionPeerURI       string                         `json:"projectionPeerUri,omitempty"`
+	ProjectionPeerKeySHA256 string                         `json:"projectionPeerKeySha256,omitempty"`
+	Slot                    string                         `json:"slot"`
+	Target                  scopedObservationTarget        `json:"target"`
+	EffectOwnerID           string                         `json:"effectOwnerId"`
+	Effect                  ReadOwner                      `json:"effect"`
+	Coordinator             ReadOwner                      `json:"coordinator"`
+	Opening                 scopedObservationOpeningConfig `json:"opening"`
+	Layout                  scopedPlanLayout               `json:"layout,omitempty"`
+	Receipt                 scopedPlanReceiptConfig        `json:"receipt"`
+	Proof                   scopedGuardProofConfig         `json:"proof"`
+	VaultOrigin             string                         `json:"vaultOrigin"`
+	VaultNamespace          string                         `json:"vaultNamespace,omitempty"`
+	KVMount                 string                         `json:"kvMount"`
+	VaultAudience           string                         `json:"vaultAudience"`
+	KanameIssuer            string                         `json:"kanameIssuer"`
 }
 
 type scopedPlanLayout struct {
@@ -78,6 +82,17 @@ func (cfg workloadPlanOwnerConfiguration) openScopedPlanOwner(reader, publisher 
 		!cfg.allowsScopedPlanCaller(profile.GuardPeerURI, profile.Target) {
 		return nil, errors.New("scoped Plan requires an installed reader for its exact target")
 	}
+	var peers []scopedOwnerPeer
+	if profile.ProjectionPeerURI != "" || profile.ProjectionPeerKeySHA256 != "" {
+		var err error
+		peers, err = scopedOwnerReaderPeers(profile.GuardPeerURI, profile.GuardPeerKeySHA256,
+			profile.ProjectionPeerURI, profile.ProjectionPeerKeySHA256)
+		if err != nil || !cfg.allowsScopedPlanCaller(profile.ProjectionPeerURI, profile.Target) {
+			return nil, errors.New("scoped Plan requires a separate pinned Projection reader for its exact target")
+		}
+	} else if profile.GuardPeerKeySHA256 != "" {
+		return nil, errors.New("scoped Plan Guard key pin requires the multi-phase Projection enrollment")
+	}
 	trust, openingKey, err := profile.Opening.load(cfg.InstallationID, scope)
 	if err != nil {
 		return nil, err
@@ -86,7 +101,7 @@ func (cfg workloadPlanOwnerConfiguration) openScopedPlanOwner(reader, publisher 
 	if err != nil {
 		return nil, err
 	}
-	layout, validLayout := profile.Layout.signed()
+	layout, phases, validLayout := profile.installedLayouts(openings, len(peers) != 0)
 	owners, ok := openings.PlanOpeningOwners(layout)
 	if !validLayout || !ok || owners[1].Identity != profile.Receipt.OwnerURI ||
 		profile.Opening.Steps[layout.Material-1].KeyID != profile.Receipt.KeyID {
@@ -97,11 +112,17 @@ func (cfg workloadPlanOwnerConfiguration) openScopedPlanOwner(reader, publisher 
 	if err != nil {
 		return nil, err
 	}
-	effectTLS, coordinatorTLS, err := cfg.loadScopedPlanTransports(reader, publisher, budget)
+	if len(peers) != 0 {
+		proofKey, err := decodeProofKey(profile.Proof.Key.PublicKey)
+		if err != nil || openings.UsesSigningKey(proofKey) {
+			return nil, errors.New("scoped Plan requires a separate delivery proof signing key")
+		}
+	}
+	effectTLS, coordinatorTLS, err := cfg.loadScopedPlanTransports(reader, publisher, budget, peers)
 	if err != nil {
 		return nil, err
 	}
-	signer, err := profile.loadPlanReceipt()
+	signer, err := profile.loadPlanReceipt(layout.Material)
 	if err != nil {
 		return nil, err
 	}
@@ -115,11 +136,62 @@ func (cfg workloadPlanOwnerConfiguration) openScopedPlanOwner(reader, publisher 
 	if err != nil {
 		return nil, err
 	}
-	return scopedplan.NewHandler(scopedplan.HandlerConfig{
-		Key: key, Layout: layout, OwnerURI: profile.Receipt.OwnerURI, CallerURI: profile.GuardPeerURI,
+	handler := scopedplan.HandlerConfig{
+		Key: key, OwnerURI: profile.Receipt.OwnerURI,
 		Proofs: proofs, Openings: openings, Effect: effect, Claims: claims, Plans: plans, Material: material,
 		Signer: signer, Timeout: budget,
-	})
+	}
+	if len(phases) == 0 {
+		handler.Layout, handler.CallerURI = layout, profile.GuardPeerURI
+		return scopedplan.NewHandler(handler)
+	}
+	variants := []scopedplan.HandlerVariant{{Layout: layout, CallerURI: peers[0].uri, CallerKeySHA256: peers[0].key}}
+	for _, phase := range phases {
+		variants = append(variants, scopedplan.HandlerVariant{Layout: phase.Plan, CallerURI: peers[1].uri, CallerKeySHA256: peers[1].key})
+	}
+	scoped, err := scopedplan.NewMultiHandler(handler, variants)
+	if err != nil {
+		return nil, err
+	}
+	// The reader listener also serves ordinary Plan requests. Enforce the pins
+	// for these two enrolled callers there while retaining its other readers.
+	verify := reader.TLSConfig.VerifyConnection
+	reader.TLSConfig.VerifyConnection = func(state tls.ConnectionState) error {
+		if verify != nil {
+			if err := verify(state); err != nil {
+				return err
+			}
+		}
+		if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 || state.PeerCertificates[0] == nil {
+			return errors.New("scoped Plan requires a verified reader certificate")
+		}
+		known, exact := scopedOwnerReaderPeer(peers, state.PeerCertificates[0])
+		if known && !exact {
+			return errors.New("unrecognized scoped Plan reader key or identity")
+		}
+		return nil
+	}
+	return scoped, nil
+}
+
+func (cfg scopedWorkloadPlanConfig) installedLayouts(openings *workloadobservation.ObservationOpeningVerifier, multi bool) (
+	workloadobservation.PlanOpeningLayout, []workloadobservation.DeploymentProjectionPhaseLayout, bool,
+) {
+	if !multi {
+		layout, valid := cfg.Layout.signed()
+		return layout, nil, valid
+	}
+	layout, ok := openings.DeploymentOpeningLayout()
+	if !ok {
+		return workloadobservation.PlanOpeningLayout{}, nil, false
+	}
+	if cfg.Layout != (scopedPlanLayout{}) {
+		pinned, ok := cfg.Layout.signed()
+		if !ok || pinned != layout.Plan {
+			return workloadobservation.PlanOpeningLayout{}, nil, false
+		}
+	}
+	return layout.Plan, scopedDeploymentProjectionPhases(layout), true
 }
 
 func (cfg workloadPlanOwnerConfiguration) allowsScopedPlanCaller(caller string, target scopedObservationTarget) bool {
@@ -154,9 +226,18 @@ func (cfg scopedWorkloadPlanConfig) loadProof(installation string) (*workloadgra
 	}, vaultgrant.RoleKey{Issuer: cfg.Proof.Key.Issuer, KeyID: cfg.Proof.Key.KeyID, Key: key})
 }
 
-func (cfg workloadPlanOwnerConfiguration) loadScopedPlanTransports(reader, publisher *http.Server, budget time.Duration) (effect, coordinator ownerhttp.Config, err error) {
+func (cfg workloadPlanOwnerConfiguration) loadScopedPlanTransports(reader, publisher *http.Server, budget time.Duration,
+	readers []scopedOwnerPeer,
+) (effect, coordinator ownerhttp.Config, err error) {
 	profile := cfg.ScopedObservation
 	peers := []string{profile.Effect.PeerURI, profile.Coordinator.PeerURI, cfg.WAL.Owner.PeerURI, profile.Opening.CoordinatorURI, profile.GuardPeerURI}
+	if len(readers) != 0 {
+		peers = append(peers, profile.ProjectionPeerURI, profile.Opening.IssuerURI)
+		peers, err = scopedOwnerReceiptURIs(peers, profile.Opening.Steps)
+		if err != nil {
+			return effect, coordinator, err
+		}
+	}
 	identities := []vaultRouteIdentity{
 		{&reader.TLSConfig.Certificates[0], x509.ExtKeyUsageServerAuth},
 		{&publisher.TLSConfig.Certificates[0], x509.ExtKeyUsageServerAuth},
@@ -185,6 +266,9 @@ func (cfg workloadPlanOwnerConfiguration) loadScopedPlanTransports(reader, publi
 		return effect, coordinator, err
 	}
 	for _, role := range identities {
+		if scopedOwnerPeerKey(readers, sha256.Sum256(role.certificate.Leaf.RawSubjectPublicKeyInfo)) {
+			return effect, coordinator, errors.New("scoped Plan reader keys must be distinct from local TLS keys")
+		}
 		if key, ok := role.certificate.Leaf.PublicKey.(ed25519.PublicKey); ok {
 			encoded := base64.RawURLEncoding.EncodeToString(key)
 			if encoded == profile.Proof.Key.PublicKey || encoded == profile.Opening.PublicKey ||
@@ -193,10 +277,15 @@ func (cfg workloadPlanOwnerConfiguration) loadScopedPlanTransports(reader, publi
 			}
 		}
 	}
+	if len(readers) != 0 {
+		if err := separateScopedOwnerSigningPins(readers, profile.Opening, profile.Proof.Key.PublicKey); err != nil {
+			return effect, coordinator, err
+		}
+	}
 	return effect, coordinator, nil
 }
 
-func (cfg scopedWorkloadPlanConfig) loadPlanReceipt() (*workloadobservation.OwnerReceiptSigner, error) {
+func (cfg scopedWorkloadPlanConfig) loadPlanReceipt(material uint16) (*workloadobservation.OwnerReceiptSigner, error) {
 	seed, err := readMaterial(cfg.Receipt.SeedFile, ed25519.SeedSize, true)
 	defer clear(seed)
 	if err != nil || len(seed) != ed25519.SeedSize {
@@ -205,7 +294,7 @@ func (cfg scopedWorkloadPlanConfig) loadPlanReceipt() (*workloadobservation.Owne
 	key := ed25519.NewKeyFromSeed(seed)
 	defer clear(key)
 	public := base64.RawURLEncoding.EncodeToString(key.Public().(ed25519.PublicKey))
-	if public != cfg.Opening.Steps[cfg.Layout.Material-1].PublicKey || public == cfg.Proof.Key.PublicKey {
+	if public != cfg.Opening.Steps[material-1].PublicKey || public == cfg.Proof.Key.PublicKey {
 		return nil, errors.New("scoped Plan receipt key must match its installed step and be separate from delivery signing")
 	}
 	return workloadobservation.NewOwnerReceiptSigner(workloadobservation.ReceiptOwner{

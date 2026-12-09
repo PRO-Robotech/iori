@@ -24,7 +24,7 @@ import (
 )
 
 func TestWorkloadProfileOwnerOpensFromStrictConfiguration(t *testing.T) {
-	cfg, guard, other := profileOwnerFixture(t)
+	cfg, guard, other, _ := profileOwnerFixture(t)
 	raw, err := json.Marshal(struct {
 		scopedWorkloadProfileOwnerConfiguration
 		Timeout string `json:"timeout"`
@@ -73,7 +73,7 @@ func TestWorkloadProfileOwnerOpensFromStrictConfiguration(t *testing.T) {
 }
 
 func TestWorkloadProfileOwnerRejectsConflictingEnrollment(t *testing.T) {
-	fixture, _, _ := profileOwnerFixture(t)
+	fixture, _, _, _ := profileOwnerFixture(t)
 	for _, test := range []struct {
 		name   string
 		change func(*scopedWorkloadProfileOwnerConfiguration)
@@ -102,7 +102,49 @@ func TestWorkloadProfileOwnerRejectsConflictingEnrollment(t *testing.T) {
 	}
 }
 
-func profileOwnerFixture(t *testing.T) (scopedWorkloadProfileOwnerConfiguration, *x509.Certificate, *x509.Certificate) {
+func TestWorkloadProfileOwnerInstallsMultiPhaseReaders(t *testing.T) {
+	cfg, guard, other, projection := profileOwnerFixture(t)
+	cfg.ProjectionPeerURI, cfg.ProjectionPeerKeySHA256 = projection.URIs[0].String(), scopedOwnerTestPin(projection)
+	single := cfg.Opening.Steps
+	cfg.Opening.Steps = scopedOwnerTestDeployment(single[0], single[1], single[3])
+	cfg.Layout = scopedProfileOwnerLayout{}
+	raw, err := json.Marshal(struct {
+		scopedWorkloadProfileOwnerConfiguration
+		Timeout string `json:"timeout"`
+	}{cfg, cfg.Timeout.Value().String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := OpenWorkloadProfileOwner(writeFile(t, protectedFixtureDir(t), "profile-multi.json", raw, 0400))
+	if err != nil {
+		t.Fatalf("multi-phase Profile did not install: %v", err)
+	}
+	for _, leaf := range []*x509.Certificate{guard, projection} {
+		if err := server.TLSConfig.VerifyConnection(scopedOwnerTestPeer(leaf)); err != nil {
+			t.Fatalf("Profile rejected an enrolled reader: %v", err)
+		}
+	}
+	if server.TLSConfig.VerifyConnection(scopedOwnerTestPeer(other)) == nil {
+		t.Fatal("Profile accepted an alternate key for an enrolled URI")
+	}
+	for _, edit := range []func(*scopedWorkloadProfileOwnerConfiguration){
+		func(c *scopedWorkloadProfileOwnerConfiguration) { c.ProjectionPeerKeySHA256 = "" },
+		func(c *scopedWorkloadProfileOwnerConfiguration) { c.ProjectionPeerKeySHA256 = c.ClaimPeerKeySHA256 },
+		func(c *scopedWorkloadProfileOwnerConfiguration) { c.ProjectionPeerURI = c.Opening.Steps[5].OwnerURI },
+		func(c *scopedWorkloadProfileOwnerConfiguration) {
+			c.Layout = scopedProfileOwnerLayout{After: 9, Profile: 10}
+		},
+		func(c *scopedWorkloadProfileOwnerConfiguration) { c.Opening.Steps = single },
+	} {
+		config := cfg
+		edit(&config)
+		if server, err := config.open(); err == nil || server != nil {
+			t.Fatal("multi-phase Profile accepted a conflicting reader or partial graph")
+		}
+	}
+}
+
+func profileOwnerFixture(t *testing.T) (scopedWorkloadProfileOwnerConfiguration, *x509.Certificate, *x509.Certificate, *x509.Certificate) {
 	t.Helper()
 	api, _ := scopedObservationTestConfig(t)
 	slot := api.Runtime.ScopedObservation.Slots[0]
@@ -113,19 +155,8 @@ func profileOwnerFixture(t *testing.T) (scopedWorkloadProfileOwnerConfiguration,
 	other := effectTestCertificate(t, dir, ca, caKey, "other-guard-to-profile", guardURI, x509.ExtKeyUsageClientAuth, 78)
 	server := effectTestCertificate(t, dir, ca, caKey, "profile-reader", "spiffe://site.test/profile-reader", x509.ExtKeyUsageServerAuth, 79)
 	claim := effectTestCertificate(t, dir, ca, caKey, "profile-claim", "spiffe://site.test/profile-claim", x509.ExtKeyUsageClientAuth, 80)
-	readLeaf := func(material MTLS) *x509.Certificate {
-		t.Helper()
-		identity, err := material.Load()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return identity.Certificates[0].Leaf
-	}
-	guardLeaf, otherLeaf, claimLeaf := readLeaf(guard), readLeaf(other), readLeaf(claim)
-	pin := func(leaf *x509.Certificate) string {
-		sum := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
-		return hex.EncodeToString(sum[:])
-	}
+	projection := effectTestCertificate(t, dir, ca, caKey, "projection-to-profile", "spiffe://site.test/projection-to-profile", x509.ExtKeyUsageClientAuth, 81)
+	guardLeaf, otherLeaf, claimLeaf := scopedOwnerTestLeaf(t, guard), scopedOwnerTestLeaf(t, other), scopedOwnerTestLeaf(t, claim)
 	pub := func(seedByte byte) string {
 		key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seedByte}, ed25519.SeedSize))
 		return base64.RawURLEncoding.EncodeToString(key.Public().(ed25519.PublicKey))
@@ -144,9 +175,9 @@ func profileOwnerFixture(t *testing.T) (scopedWorkloadProfileOwnerConfiguration,
 		Version: 1, InstallationID: api.InstallationID, Timeout: Duration(time.Second),
 		Reader: ControllerListener{Address: "127.0.0.1:8443", CertificateFile: server.CertificateFile,
 			KeyFile: server.KeyFile, ClientCAFile: server.CAFile},
-		GuardPeerURI: guardURI, GuardPeerKeySHA256: pin(guardLeaf), Slot: slot.ID, Target: slot.Target, EffectOwnerID: "effect-a",
+		GuardPeerURI: guardURI, GuardPeerKeySHA256: scopedOwnerTestPin(guardLeaf), Slot: slot.ID, Target: slot.Target, EffectOwnerID: "effect-a",
 		Coordinator:        ReadOwner{Origin: "https://api.site.test:9443", PeerURI: "spiffe://site.test/api-server", TLS: claim},
-		ClaimPeerKeySHA256: pin(claimLeaf), Opening: slot.Opening, Layout: scopedProfileOwnerLayout{After: 3, Profile: 4},
+		ClaimPeerKeySHA256: scopedOwnerTestPin(claimLeaf), Opening: slot.Opening, Layout: scopedProfileOwnerLayout{After: 3, Profile: 4},
 		Receipt: scopedPlanReceiptConfig{OwnerURI: receiptURI, KeyID: "profile-receipt",
 			SeedFile: writeFile(t, dir, "profile.seed", bytes.Repeat([]byte{170}, ed25519.SeedSize), 0400)},
 		Kubernetes: workloadKubernetesReader{Origin: "https://kubernetes.site.test", CAFile: ca,
@@ -156,7 +187,7 @@ func profileOwnerFixture(t *testing.T) (scopedWorkloadProfileOwnerConfiguration,
 		VaultOrigin: "https://vault.site.test", KVMount: "config", VaultAudience: "https://vault.site.test/workload",
 		KanameIssuer: "https://iam.site.test",
 	}
-	return cfg, guardLeaf, otherLeaf
+	return cfg, guardLeaf, otherLeaf, scopedOwnerTestLeaf(t, projection)
 }
 
 func profileOwnerTestSigningPin(t *testing.T, encoded string) string {
