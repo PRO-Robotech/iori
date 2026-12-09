@@ -5,7 +5,6 @@ package workloadobservation
 
 import (
 	"crypto/ed25519"
-	"crypto/sha256"
 	"slices"
 	"time"
 

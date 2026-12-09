@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -170,10 +171,18 @@ func TestScopedGuardLifecycleIsolatesPrivateAdmission(t *testing.T) {
 	}
 	post(effect, ObservationBeginPath, `!`, "effect.current", http.StatusUnauthorized)
 	post(effect, ObservationSealPath, `!`, "effect.current", http.StatusUnauthorized)
+	post(effect, ObservationGuardPodClaimPath, `!`, "effect.current", http.StatusUnauthorized)
 	post(guard, ObservationClaimPath, `!`, "guard.manual", http.StatusUnauthorized)
 	post(guard, ObservationConfirmPath, `!`, "guard.manual", http.StatusUnauthorized)
 	post(guard, ObservationBeginPath, `!`, "", http.StatusUnauthorized)
 	post(guard, ObservationSealPath, `!`, "revoked", http.StatusUnauthorized)
+	post(guard, ObservationGuardPodClaimPath, `!`, "guard.manual", http.StatusBadRequest)
+	uninstalled, err := json.Marshal(ObservationClaimRequest{Slot: slot.ID, Opening: "signed.pod", Step: 2,
+		Selector: scopedTestDigest, Predecessors: []workloadobservation.ObservationOutcome{{Receipt: "signed.projection"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	post(guard, ObservationGuardPodClaimPath, string(uninstalled), "guard.manual", http.StatusForbidden)
 	post(guard, ObservationBeginPath, `{"slot":"effect-slot","proof":"signed.begin","bearer":"raw-workload-oauth"}`, "guard.manual", http.StatusBadRequest)
 	post(guard, ObservationBeginPath, `{"slot":"effect-slot","proof":"signed.denied","proof":"signed.begin"}`, "guard.manual", http.StatusBadRequest)
 	post(guard, ObservationSealPath, `{"slot":"effect-slot","closeHandle":"signed.close","outcomes":[],"owner":"foreign"}`, "guard.manual", http.StatusBadRequest)

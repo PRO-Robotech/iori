@@ -32,7 +32,7 @@ func TestScopedGuardPodOpensExactDeploymentAndReceipt(t *testing.T) {
 		SeedFile: writeFile(t, dir, "pod.seed", bytes.Repeat([]byte{90}, ed25519.SeedSize), 0400)}}
 	config := scopedObservationOpeningConfig{CoordinatorURI: "spiffe://site.test/guard", IssuerURI: "spiffe://site.test/iori",
 		KeyID: "opening-key", PublicKey: encode(91), AuthoritySHA256: strings.Repeat("1", 64), Steps: []scopedObservationStepConfig{
-			{Role: "profile", OwnerURI: "spiffe://site.test/profile-receipt", KeyID: "profile-key", PublicKey: encode(92)},
+			{Role: "projection", OwnerURI: "spiffe://site.test/projection-receipt", KeyID: "projection-key", PublicKey: encode(92)},
 			{Role: "guard", OwnerURI: pod.Receipt.OwnerURI, KeyID: pod.Receipt.KeyID, PublicKey: encode(90), Predecessors: []int{1}},
 		}}
 	key := workloadfence.Key{InstallationID: "iori-a", OwnerID: "workload-owner", TargetID: target.WorkloadTargetID, Address: target.pin().Address}
