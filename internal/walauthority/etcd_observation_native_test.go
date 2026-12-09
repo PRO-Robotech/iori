@@ -1,6 +1,8 @@
 // Copyright (c) PRO-Robotech
 // SPDX-License-Identifier: Apache-2.0
 
+//go:build linux && amd64
+
 package walauthority
 
 import (
@@ -24,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -104,7 +107,7 @@ func TestEtcdObservationJournalNative(t *testing.T) {
 	t.Run("one durable claim and seal across replicas, then physical lease deletion", func(t *testing.T) {
 		opening := nativeOpening(t, 2)
 		window := beginNativeObservation(t, first, opening)
-		if _, err := second.Begin(t.Context(), opening); !errors.Is(err, ErrObservationConflict) {
+		if _, err := second.Begin(t.Context(), opening, readNativeEpoch(t, second)); !errors.Is(err, ErrObservationConflict) {
 			t.Fatalf("another replica took the occupied native slot: %v", err)
 		}
 		one := raceNativeObservation(t, first, second, func(journal *EtcdObservationJournal) (ObservationClaim, error) {
@@ -146,7 +149,12 @@ func TestEtcdObservationJournalNative(t *testing.T) {
 	})
 
 	t.Run("changed admission and identical restored bytes cannot authorize the old window", func(t *testing.T) {
-		window := beginNativeObservation(t, first, nativeOpening(t, 3))
+		epoch := readNativeEpoch(t, first)
+		opening := nativeOpening(t, 3)
+		window, err := first.Begin(t.Context(), opening, epoch)
+		if err != nil {
+			t.Fatal(err)
+		}
 		one := claimNativeObservation(t, first, window, 1, input)
 		two := claimNativeObservation(t, second, window, 2, input, one)
 		closed := Admission{InstallationID: testInstallation, Generation: original.Generation}
@@ -157,8 +165,8 @@ func TestEtcdObservationJournalNative(t *testing.T) {
 		if _, err := second.Claim(t.Context(), window, 3, input, []ObservationClaim{one, two}); !errors.Is(err, ErrObservationConflict) {
 			t.Fatalf("closed admission allowed an in-flight claim: %v", err)
 		}
-		if _, err := first.Begin(t.Context(), nativeOpening(t, 1)); !errors.Is(err, ErrObservationUnavailable) {
-			t.Fatalf("closed admission allowed a new native opening: %v", err)
+		if _, err := first.ReadEpoch(t.Context()); !errors.Is(err, ErrObservationUnavailable) {
+			t.Fatalf("closed admission returned a usable native epoch: %v", err)
 		}
 		restoredRevision := putNativeAdmission(t, admin, original)
 		if restoredRevision <= closedRevision {
@@ -170,7 +178,15 @@ func TestEtcdObservationJournalNative(t *testing.T) {
 		if got := readNativeKeys(t, admin, nativeWindowRange(first, window)); got.Count != 3 {
 			t.Fatalf("epoch rejection mutated the old window: %d records", got.Count)
 		}
-		readyToSeal := beginNativeObservation(t, first, nativeOpening(t, 1))
+		freshOpening := nativeOpening(t, 1)
+		freshOpening.Slot = 1
+		if _, err := first.Begin(t.Context(), freshOpening, epoch); !errors.Is(err, ErrObservationConflict) {
+			t.Fatalf("restored admission bytes let Begin adopt a different epoch: %v", err)
+		}
+		readyToSeal := beginNativeObservation(t, first, freshOpening)
+		if readyToSeal.AdmissionRevision != restoredRevision {
+			t.Fatal("the new opening did not bind the restored mod revision")
+		}
 		claim := claimNativeObservation(t, second, readyToSeal, 1, input)
 		next := original
 		next.Generation++
@@ -223,9 +239,18 @@ func nativeOpening(t *testing.T, steps uint16) ObservationOpening {
 	return opening
 }
 
+func readNativeEpoch(t *testing.T, journal *EtcdObservationJournal) ObservationEpoch {
+	t.Helper()
+	epoch, err := journal.ReadEpoch(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return epoch
+}
+
 func beginNativeObservation(t *testing.T, journal *EtcdObservationJournal, opening ObservationOpening) ObservationWindow {
 	t.Helper()
-	window, err := journal.Begin(t.Context(), opening)
+	window, err := journal.Begin(t.Context(), opening, readNativeEpoch(t, journal))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -483,6 +508,7 @@ func (f *nativeObservationCluster) start(t *testing.T, i int) {
 		"--enable-grpc-gateway=false")
 	cmd.Dir, cmd.Env = f.work, []string{"PATH=/usr/bin:/bin", "GOMAXPROCS=2"}
 	cmd.Stdout, cmd.Stderr = log, log
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
