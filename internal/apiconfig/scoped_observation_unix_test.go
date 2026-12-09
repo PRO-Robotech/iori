@@ -21,7 +21,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apigrpc"
@@ -125,12 +124,16 @@ func scopedObservationTestConfig(t *testing.T) (Config, apiruntime.Config) {
 	pub := func(seed []byte) string {
 		return base64.RawURLEncoding.EncodeToString(ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey))
 	}
-	profile := scopedObservationAPIConfig{
-		OpeningSeedFile: writeFile(t, dir, "observation.seed", seed, 0400),
-		Journal: scopedObservationJournal{Prefix: prefix, WriterCommonName: "native-observation-writer", Slots: 2,
-			Quorum: walOwnerQuorum{Key: admission, ClusterID: "2a", TLS: writer, Timeout: Duration(100 * time.Millisecond),
-				Endpoints: []walQuorumEndpoint{{Address: "127.0.0.1:1", MemberID: "1", CertificateSHA256: strings.Repeat("1", 64)}}}},
-		Slots: []scopedObservationSlot{{
+	profile := map[string]any{
+		"openingSeedFile": writeFile(t, dir, "observation.seed", seed, 0400),
+		"journal": map[string]any{
+			"prefix": prefix, "writerCommonName": "native-observation-writer", "slots": 2,
+			"quorum": map[string]any{
+				"key": admission, "clusterId": "2a", "tls": writer, "timeout": "100ms",
+				"endpoints": []walQuorumEndpoint{{Address: "127.0.0.1:1", MemberID: "1", CertificateSHA256: strings.Repeat("1", 64)}},
+			},
+		},
+		"slots": []scopedObservationSlot{{
 			ID: "effect-a", Profile: controller, OwnerURI: "spiffe://site.test/effect-receipt",
 			Target: scopedObservationTarget{AccountID: "account-a", ProjectID: "project-a", ApplicationID: "iap-00000000000000001",
 				EnvironmentID: "ien-00000000000000001", ClusterID: "cluster-a", ControllerID: "controller-a",
