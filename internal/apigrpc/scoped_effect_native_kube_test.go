@@ -31,6 +31,8 @@ const (
 	scopedEffectNativeKubeEnv     = "IORI_TEST_NATIVE_EFFECT_KUBE_DIR"
 	scopedEffectNativeKubeVersion = "v1.34.13+k3s1"
 	scopedEffectKubeMaxBody       = 1 << 20
+	nativeKubeEffectRelayBearer   = "native-effect-test-relay"
+	nativeKubeProfileRelayBearer  = "native-profile-test-relay"
 )
 
 type scopedEffectNativeKubeProfile struct {
@@ -48,6 +50,7 @@ type scopedEffectNativeKubeProfile struct {
 }
 
 type scopedEffectNativeKubeRequest struct {
+	Role    string
 	Method  string
 	Path    string
 	Status  int
@@ -63,8 +66,8 @@ type scopedEffectNativeKube struct {
 	namespacePath      string
 	serviceAccountPath string
 	deploymentPath     string
-	relayURL           string
-	relayRoots         *x509.CertPool
+	profileRelayURL    string
+	profileRelayRoots  *x509.CertPool
 	mu                 sync.Mutex
 	requests           []scopedEffectNativeKubeRequest
 }
@@ -74,6 +77,11 @@ type scopedEffectNativeKube struct {
 // private fixture directory are profile.json, ca.pem and read.token. The
 // test-local TLS relay only forwards exact GETs to the real pinned API.
 func openScopedEffectNativeKube(t *testing.T, record func(scopedEffectNativeKubeRequest)) *scopedEffectNativeKube {
+	t.Helper()
+	return openScopedNativeKube(t, record, false)
+}
+
+func openScopedNativeKube(t *testing.T, record func(scopedEffectNativeKubeRequest), withProfile bool) *scopedEffectNativeKube {
 	t.Helper()
 	directory := os.Getenv(scopedEffectNativeKubeEnv)
 	if directory == "" {
@@ -94,11 +102,13 @@ func openScopedEffectNativeKube(t *testing.T, record func(scopedEffectNativeKube
 	if !ca.AppendCertsFromPEM(readScopedEffectKubeFile(t, directory, "ca.pem", 64<<10)) {
 		t.Fatal("invalid native Effect Kubernetes CA")
 	}
-	rawToken := readScopedEffectKubeFile(t, directory, "read.token", 16<<10)
-	token := strings.TrimSpace(string(rawToken))
-	clear(rawToken)
-	if token == "" || strings.ContainsAny(token, " \r\n\t") {
-		t.Fatal("invalid native Effect Kubernetes read credential")
+	effectToken := readScopedNativeKubeToken(t, directory, "read.token")
+	var profileToken string
+	if withProfile {
+		profileToken = readScopedNativeKubeToken(t, directory, "profile-read.token")
+		if profileToken == effectToken {
+			t.Fatal("native Profile and Effect must have separate Kubernetes credentials")
+		}
 	}
 	client := &http.Client{
 		Transport: &http.Transport{
@@ -108,7 +118,7 @@ func openScopedEffectNativeKube(t *testing.T, record func(scopedEffectNativeKube
 		Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	t.Cleanup(client.CloseIdleConnections)
-	checkScopedEffectKubeVersion(t, client, profile.Origin, token)
+	checkScopedEffectKubeVersion(t, client, profile.Origin, effectToken)
 
 	fixture := &scopedEffectNativeKube{
 		Object: workloadfence.Object{ClusterID: profile.ClusterID, Namespace: profile.Namespace, NamespaceUID: profile.NamespaceUID,
@@ -119,17 +129,15 @@ func openScopedEffectNativeKube(t *testing.T, record func(scopedEffectNativeKube
 		serviceAccountPath: "/api/v1/namespaces/" + profile.Namespace + "/serviceaccounts/" + profile.ServiceAccount,
 		deploymentPath:     "/apis/apps/v1/namespaces/" + profile.Namespace + "/deployments/" + profile.Deployment,
 	}
-	relay := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fixture.forward(w, r, client, profile.Origin, token, record)
-	}))
-	t.Cleanup(relay.Close)
-	relayRoots := x509.NewCertPool()
-	relayRoots.AddCert(relay.Certificate())
-	fixture.relayURL, fixture.relayRoots = relay.URL, relayRoots
+	origin, roots := fixture.startRelay(t, client, profile.Origin, "effect", nativeKubeEffectRelayBearer, effectToken, record)
+	if withProfile {
+		fixture.profileRelayURL, fixture.profileRelayRoots = fixture.startRelay(t, client, profile.Origin, "profile",
+			nativeKubeProfileRelayBearer, profileToken, record)
+	}
 	fixture.Backend, err = kubeobserve.NewWorkloadFence(kubeobserve.WorkloadFenceConfig{
-		Config: kubeobserve.Config{Origin: relay.URL, RootCAs: relayRoots, Namespace: profile.Namespace,
+		Config: kubeobserve.Config{Origin: origin, RootCAs: roots, Namespace: profile.Namespace,
 			MatchLabels: profile.SelectorLabels, Timeout: 3 * time.Second,
-			Credentials: func(ctx context.Context) (string, error) { return "native-effect-test-relay", ctx.Err() }},
+			Credentials: func(ctx context.Context) (string, error) { return nativeKubeEffectRelayBearer, ctx.Err() }},
 		Object: fixture.Object, SlotIdentity: &kubeobserve.WorkloadSlotIdentity{
 			ServiceAccount: profile.ServiceAccount, ServiceAccountUID: profile.ServiceAccountUID, SelectorLabels: profile.SelectorLabels},
 	})
@@ -139,15 +147,40 @@ func openScopedEffectNativeKube(t *testing.T, record func(scopedEffectNativeKube
 	return fixture
 }
 
-func (f *scopedEffectNativeKube) forward(w http.ResponseWriter, r *http.Request, client *http.Client, origin, token string,
+func readScopedNativeKubeToken(t *testing.T, directory, name string) string {
+	t.Helper()
+	raw := readScopedEffectKubeFile(t, directory, name, 16<<10)
+	token := strings.TrimSpace(string(raw))
+	clear(raw)
+	if token == "" || strings.ContainsAny(token, " \r\n\t") {
+		t.Fatalf("invalid native Kubernetes credential file %s", name)
+	}
+	return token
+}
+
+func (f *scopedEffectNativeKube) startRelay(t *testing.T, client *http.Client, origin, role, relayBearer, token string,
+	record func(scopedEffectNativeKubeRequest)) (string, *x509.CertPool) {
+	t.Helper()
+	relay := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.forward(w, r, client, origin, role, relayBearer, token, record)
+	}))
+	t.Cleanup(relay.Close)
+	roots := x509.NewCertPool()
+	roots.AddCert(relay.Certificate())
+	return relay.URL, roots
+}
+
+func (f *scopedEffectNativeKube) forward(w http.ResponseWriter, r *http.Request, client *http.Client, origin, role, relayBearer, token string,
 	record func(scopedEffectNativeKubeRequest)) {
 	path := r.URL.EscapedPath()
-	if r.Method != http.MethodGet || r.URL.RawQuery != "" || r.URL.ForceQuery ||
-		(path != f.namespacePath && path != f.serviceAccountPath && path != f.deploymentPath) {
-		http.Error(w, "outside the native Effect read scope", http.StatusForbidden)
+	allowed := path == f.namespacePath || path == f.serviceAccountPath || (role == "effect" && path == f.deploymentPath)
+	authorization := r.Header.Values("Authorization")
+	if r.Method != http.MethodGet || r.URL.RawQuery != "" || r.URL.ForceQuery || !allowed ||
+		len(authorization) != 1 || authorization[0] != "Bearer "+relayBearer {
+		http.Error(w, "outside the native Kubernetes read scope", http.StatusForbidden)
 		return
 	}
-	request := scopedEffectNativeKubeRequest{Method: r.Method, Path: path}
+	request := scopedEffectNativeKubeRequest{Role: role, Method: r.Method, Path: path}
 	response, body, err := nativeScopedEffectKubeGET(r.Context(), client, origin, path, token)
 	if err == nil {
 		request.Status = response.StatusCode
@@ -182,7 +215,7 @@ func (f *scopedEffectNativeKube) AssertReadOrder(t *testing.T, after int) {
 		t.Fatalf("native Effect GETs: have %d requests after index %d, want one five-GET read", len(all), after)
 	}
 	for i, request := range all[after:] {
-		if request.Method != http.MethodGet || request.Path != want[i] || request.Status != http.StatusOK || request.AuditID == "" {
+		if request.Role != "effect" || request.Method != http.MethodGet || request.Path != want[i] || request.Status != http.StatusOK || request.AuditID == "" {
 			t.Fatalf("native Effect GET %d: got %s %s status %d with audit ID present=%t, want GET %s status 200",
 				i+1, request.Method, request.Path, request.Status, request.AuditID != "", want[i])
 		}

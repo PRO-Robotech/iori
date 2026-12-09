@@ -80,7 +80,7 @@ func testJoinedScopedPlanNative(t *testing.T, includeProfile bool) {
 	trace := &effectTrace{}
 	etcd := testobservation.Open(t, joinedInstallation, 2)
 	journal := joinedPlanJournal{effectJournalTrace{EtcdObservationJournal: etcd.Journal, trace: trace}}
-	kube := openScopedEffectNativeKube(t, nil)
+	kube := openScopedNativeKube(t, nil, includeProfile)
 	svc := openJoinedEffectService(t)
 	plans := openJoinedNativePlanStore(t, svc, trace)
 	key := workloadfence.Key{InstallationID: joinedInstallation, OwnerID: "effect-a", TargetID: svc.TargetID, Address: svc.Address}
@@ -322,10 +322,10 @@ func testJoinedScopedPlanNative(t *testing.T, includeProfile bool) {
 			t.Fatal(err)
 		}
 		identity, err := kubeobserve.NewProfileIdentityReader(kubeobserve.ProfileIdentityConfig{
-			ClusterID: kube.Object.ClusterID, Origin: kube.relayURL, RootCAs: kube.relayRoots, Timeout: vaultkv.MaxOperationTime,
+			ClusterID: kube.Object.ClusterID, Origin: kube.profileRelayURL, RootCAs: kube.profileRelayRoots, Timeout: vaultkv.MaxOperationTime,
 			Credentials: func(ctx context.Context) (string, error) {
 				trace.add("profile-kubernetes")
-				return "native-profile-test-relay", ctx.Err()
+				return nativeKubeProfileRelayBearer, ctx.Err()
 			},
 		})
 		if err != nil {
@@ -462,10 +462,14 @@ func assertJoinedPlanPhysicalReads(t *testing.T, kube *scopedEffectNativeKube, i
 		t.Fatalf("native observation issued %d Kubernetes requests, want %d", len(requests), len(want))
 	}
 	for i, request := range requests {
-		if request.Method != http.MethodGet || request.Path != want[i] || request.Status != http.StatusOK || request.AuditID == "" {
+		role, suffix := "effect", ""
+		if i >= 2*len(effect) {
+			role, suffix = "profile", " role=profile"
+		}
+		if request.Role != role || request.Method != http.MethodGet || request.Path != want[i] || request.Status != http.StatusOK || request.AuditID == "" {
 			t.Fatalf("unexpected native Kubernetes request %d: %+v", i+1, request)
 		}
-		t.Logf("native Effect GET %d %s status=%d auditID=%s", i+1, request.Path, request.Status, request.AuditID)
+		t.Logf("native Effect GET %d %s status=%d auditID=%s%s", i+1, request.Path, request.Status, request.AuditID, suffix)
 	}
 }
 
