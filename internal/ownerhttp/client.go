@@ -252,7 +252,7 @@ func MatchesPeerURI(cert *x509.Certificate, want string) bool {
 // Post sends one request to the configured endpoint. The caller validates the
 // authority-specific response schema and meaning.
 func (c *Client) Post(ctx context.Context, payload []byte) ([]byte, error) {
-	raw, _, err := c.post(ctx, payload, "", "")
+	raw, _, err := c.post(ctx, payload, "", "", false)
 	return raw, err
 }
 
@@ -261,8 +261,17 @@ func (c *Client) PostAuthorized(ctx context.Context, payload []byte, bearer stri
 	if len(bearer) > ioriclient.MaxOriginalBearerBytes || !readBearer.MatchString(bearer) {
 		return nil, ErrInvalidRequest
 	}
-	raw, _, err := c.post(ctx, payload, bearer, "")
+	raw, _, err := c.post(ctx, payload, bearer, "", false)
 	return raw, err
+}
+
+// PostAuthorizedStatus returns bounded JSON for HTTP 200 and only the status
+// for client or server errors. It sends the original bearer without a mutation key.
+func (c *Client) PostAuthorizedStatus(ctx context.Context, payload []byte, bearer string) ([]byte, int, error) {
+	if len(bearer) > ioriclient.MaxOriginalBearerBytes || !readBearer.MatchString(bearer) {
+		return nil, 0, ErrInvalidRequest
+	}
+	return c.post(ctx, payload, bearer, "", true)
 }
 
 // PostMutation sends the original bearer and idempotency key in one exchange
@@ -272,7 +281,7 @@ func (c *Client) PostMutation(ctx context.Context, payload []byte, bearer, key s
 	if !ioriclient.ValidMutationCredentials(bearer, key) {
 		return nil, 0, ErrInvalidRequest
 	}
-	return c.post(ctx, payload, bearer, key)
+	return c.post(ctx, payload, bearer, key, false)
 }
 
 // PostNoContent sends a JSON request and requires an unframed HTTP 204.
@@ -314,15 +323,18 @@ func (c *Client) postNoContent(ctx context.Context, payload []byte, bearer strin
 	return nil
 }
 
-func (c *Client) post(ctx context.Context, payload []byte, bearer, key string) ([]byte, int, error) {
+func (c *Client) post(ctx context.Context, payload []byte, bearer, key string, statusOnlyOnFailure bool) ([]byte, int, error) {
 	resp, err := c.send(ctx, payload, bearer, key)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
 	status := resp.StatusCode
-	if ctx.Err() != nil || (status != http.StatusOK && (key == "" || status < 400 || status >= 600)) {
+	if ctx.Err() != nil || (status != http.StatusOK && ((!statusOnlyOnFailure && key == "") || status < 400 || status >= 600)) {
 		return nil, 0, ErrUnavailable
+	}
+	if statusOnlyOnFailure && status != http.StatusOK {
+		return nil, status, nil
 	}
 	if len(resp.Header.Values("Content-Type")) != 1 || len(resp.Header.Values("Content-Encoding")) != 0 ||
 		resp.ContentLength > int64(c.responseLimit) {

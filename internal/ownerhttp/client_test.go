@@ -27,6 +27,59 @@ const (
 	testPath = "/v1/metadata/read"
 )
 
+func TestOwnerPostAuthorizedStatusOmitsFailureBody(t *testing.T) {
+	var calls atomic.Int32
+	config := testOwnerConfigFor(t, true, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.ProtoMajor != 2 || r.TLS == nil || len(r.TLS.VerifiedChains) == 0 ||
+			r.Header.Get("Authorization") != "Bearer guard.original" || len(r.Header.Values("Idempotency-Key")) != 0 {
+			t.Error("unexpected credentials or transport for the status call")
+		}
+		var scenario string
+		if err := json.NewDecoder(r.Body).Decode(&scenario); err != nil {
+			t.Error(err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch scenario {
+		case "conflict":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, strings.Repeat("private dependency", 100))
+		case "redirect":
+			w.Header().Set("Location", "/foreign")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		case "oversized":
+			_, _ = io.WriteString(w, strings.Repeat(" ", 100)+`{}`)
+		default:
+			_, _ = io.WriteString(w, `{"confirmed":true}`)
+		}
+	})
+	config.RequireHTTP2 = true
+	client, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		scenario string
+		code     int
+		body     string
+		err      error
+	}{
+		{"success", http.StatusOK, `{"confirmed":true}`, nil},
+		{"conflict", http.StatusConflict, "", nil},
+		{"redirect", 0, "", ErrUnavailable},
+		{"oversized", 0, "", ErrInvalidResponse},
+	} {
+		raw, code, err := client.PostAuthorizedStatus(t.Context(), []byte(`"`+test.scenario+`"`), "guard.original")
+		if code != test.code || string(raw) != test.body || err != test.err {
+			t.Fatalf("%s status response = %d, body length %d, err %v", test.scenario, code, len(raw), err)
+		}
+	}
+	if calls.Load() != 4 {
+		t.Fatal("transport repeated a request or followed a redirect")
+	}
+}
+
 func TestOwnerPostEnforcesEndpointAndResponseBoundary(t *testing.T) {
 	var calls atomic.Int32
 	config := testOwnerConfig(t, func(w http.ResponseWriter, r *http.Request) {
