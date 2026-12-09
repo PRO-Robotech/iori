@@ -142,6 +142,16 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure Vault authorities: %w", err)
 	}
+	scoped, closeScoped, err := config.loadScopedObservation(ctx, loaded)
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure scoped workload observation: %w", err)
+	}
+	loaded.ScopedObservationSlots = scoped
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, closeScoped())
+		}
+	}()
 	manifests, err := config.LoadRegistry()
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure manifest authority: %w", err)
@@ -159,7 +169,7 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 	}
 	return runtime, func() error {
 		defer manifests.Close()
-		err := errors.Join(runtime.Close(), effectReader.Close())
+		err := errors.Join(runtime.Close(), effectReader.Close(), closeScoped())
 		if closeKaname != nil {
 			err = errors.Join(err, closeKaname())
 		}

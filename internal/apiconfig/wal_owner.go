@@ -107,24 +107,32 @@ func OpenWALOwner(ctx context.Context, path string) (*http.Server, func() error,
 }
 
 func (q walOwnerQuorum) open(installationID string) (*walauthority.EtcdAdmissionReader, error) {
-	tlsConfig, err := q.TLS.Load()
+	config, err := q.etcdConfig(installationID)
 	if err != nil {
 		return nil, err
+	}
+	return walauthority.NewEtcdAdmissionReader(config)
+}
+
+func (q walOwnerQuorum) etcdConfig(installationID string) (walauthority.EtcdConfig, error) {
+	tlsConfig, err := q.TLS.Load()
+	if err != nil {
+		return walauthority.EtcdConfig{}, err
 	}
 	endpoints := make([]walauthority.EtcdEndpoint, 0, len(q.Endpoints))
 	for _, endpoint := range q.Endpoints {
 		fingerprint, err := ownerFingerprint(endpoint.CertificateSHA256)
 		if err != nil {
-			return nil, err
+			return walauthority.EtcdConfig{}, err
 		}
 		endpoints = append(endpoints, walauthority.EtcdEndpoint{
 			Address: endpoint.Address, MemberID: endpoint.MemberID, CertificateSHA256: fingerprint,
 		})
 	}
-	return walauthority.NewEtcdAdmissionReader(walauthority.EtcdConfig{
+	return walauthority.EtcdConfig{
 		InstallationID: installationID, Key: q.Key, ClusterID: q.ClusterID, Endpoints: endpoints,
 		RootCAs: tlsConfig.RootCAs, ClientCertificate: tlsConfig.Certificates[0], Timeout: q.Timeout.Value(),
-	})
+	}, nil
 }
 
 func (p walOwnerPostgres) open(ctx context.Context) (*walauthority.PostgresObserver, error) {

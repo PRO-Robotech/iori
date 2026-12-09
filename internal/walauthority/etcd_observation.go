@@ -111,6 +111,9 @@ func NewEtcdObservationJournal(config EtcdConfig, prefix string, slots uint8) (*
 
 func (j *EtcdObservationJournal) Close() error { return j.reader.Close() }
 
+// Authority возвращает пин журнала, вычисленный из установленной конфигурации.
+func (j *EtcdObservationJournal) Authority() [sha256.Size]byte { return j.authority }
+
 func observationAuthority(reader *EtcdAdmissionReader, prefix string) [sha256.Size]byte {
 	return sha256.Sum256(fmt.Appendf(nil, "iori/etcd-observation/v1\x00%s\x00%s\x00%s\x00%d",
 		reader.installationID, reader.key, prefix, reader.clusterID))
