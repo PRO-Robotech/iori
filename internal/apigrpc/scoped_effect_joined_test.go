@@ -13,7 +13,6 @@ import (
 	"crypto/x509"
 	"errors"
 	"net"
-	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -90,6 +89,8 @@ func (j effectJournalTrace) Claim(ctx context.Context, window walauthority.Obser
 	value, err := j.EtcdObservationJournal.Claim(ctx, window, step, binding, previous)
 	if err == nil {
 		j.trace.add("claim")
+	} else if errors.Is(err, walauthority.ErrObservationConflict) {
+		j.trace.add("claim-conflict")
 	}
 	return value, err
 }
@@ -428,7 +429,7 @@ func TestJoinedScopedEffectNative(t *testing.T) {
 	if _, _, err := effectClient.Read(t.Context(), proof, target, 1, nil); err == nil {
 		t.Fatal("one-use opening permitted a repeated Effect read")
 	}
-	trace.expect(t)
+	trace.expect(t, "claim-conflict")
 	kube.AssertReadOrder(t, before)
 	if got := readQuota(); got != quota {
 		t.Fatalf("the Effect observation or its repeat changed ordinary quota from %+v to %+v", quota, got)
@@ -451,7 +452,7 @@ func TestJoinedScopedEffectNative(t *testing.T) {
 	if _, _, err := effectClient.Read(t.Context(), bad, rejected.Bound().Target(), 1, nil); err == nil {
 		t.Fatal("the denied Effect window could be reopened")
 	}
-	trace.expect(t)
+	trace.expect(t, "claim-conflict")
 	kube.AssertReadOrder(t, before)
 	if got := readQuota(); got != quota {
 		t.Fatalf("late denial or its repeat changed ordinary quota from %+v to %+v", quota, got)
