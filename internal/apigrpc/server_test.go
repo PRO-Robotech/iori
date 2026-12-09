@@ -213,6 +213,7 @@ func TestPrivateHandlerExposesOnlyClassifiedErrors(t *testing.T) {
 		{"foreign domain lookalike", foreign.Err(), apierror.Internal()},
 		{"wrapped classified error", fmt.Errorf("%s: %w", backend, apierror.NotFound()), apierror.NotFound()},
 		{"bare backend unavailable", status.Error(codes.Unavailable, backend), apierror.Dependency()},
+		{"unattributed backend credential failure", apierror.DependencyFor("", access.ErrUnauthenticated), apierror.Dependency()},
 		{"bare backend deadline", status.Error(codes.DeadlineExceeded, backend), apierror.Dependency()},
 		{"bare backend cancellation", status.Error(codes.Canceled, backend), apierror.Dependency()},
 		{"wrapped quota retry", fmt.Errorf("%s: %w", backend, apierror.RateLimited(time.Second)), apierror.RateLimited(time.Second)},

@@ -202,15 +202,15 @@ func bearerToken(values []string) string {
 }
 
 func handlerError(err error) error {
+	classified := apierror.Exposed(err)
 	switch {
-	case apierror.SourceOf(err) != "":
+	case status.Code(classified) == codes.Unavailable:
 		return apierror.Dependency()
 	case errors.Is(err, access.ErrUnauthenticated):
 		return apierror.Authentication()
 	case errors.Is(err, access.ErrUnavailable), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return apierror.Dependency()
 	}
-	classified := apierror.Exposed(err)
 	switch status.Code(cmp.Or(classified, err)) {
 	case codes.Unauthenticated:
 		return apierror.Authentication()
