@@ -160,6 +160,91 @@ func TestApprovedPlanOwnerSharesLeadingFenceForProfile(t *testing.T) {
 	fixture.checkEvents(t, []string{"fence", "fence", "find", "material", "fence"})
 }
 
+func TestReadFencedApprovedWorkloadPlan(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		absent         bool
+		match          bool
+		materialError  bool
+		omitClosing    bool
+		moveFence      bool
+		wantPlan       bool
+		wantError      error
+		wantEvents     []string
+	}{
+		{name: "matching material", match: true, wantPlan: true, wantEvents: []string{"before", "find", "material", "after"}},
+		{name: "confirmed absence", absent: true, wantEvents: []string{"before", "find", "after"}},
+		{name: "material mismatch", wantEvents: []string{"before", "find", "material", "after"}},
+		{name: "material unavailable", materialError: true, wantError: errOwnerUnavailable, wantEvents: []string{"before", "find", "material"}},
+		{name: "closing fence disagrees after material mismatch", moveFence: true, wantError: errOwnerUnavailable, wantEvents: []string{"before", "find", "material", "after"}},
+		{name: "missing closing reader", omitClosing: true, wantError: errOwnerConfig},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newMaterialOwnerFixture(t, true, nil)
+			expected := fixture.record.Selection
+			selection := expected
+			selection.ProfileID = "" // The native store resolves the current profile.
+			query := selection.fenceQuery()
+			wantObservation := WorkloadPlanMaterialObservation{Selection: selection}
+			if !tc.absent {
+				fixture.store.plan = &fixture.record
+				value := approvedPlanValue(fixture.record, selection)
+				if value == nil {
+					t.Fatal("invalid native plan fixture")
+				}
+				wantObservation = WorkloadPlanMaterialObservation{
+					Selection: expected, SnapshotID: value.SnapshotID, Matches: tc.match,
+				}
+			}
+
+			before := func(_ context.Context, got WorkloadFenceQuery) (WorkloadFenceObservation, error) {
+				fixture.events = append(fixture.events, "before")
+				if got != query {
+					t.Fatalf("opening fence checked a different query: %+v", got)
+				}
+				return WorkloadFenceObservation{InventoryDigest: testPlanDigest}, nil
+			}
+			verify := func(_ context.Context, plan *WorkloadPlan) (bool, error) {
+				fixture.events = append(fixture.events, "material")
+				if plan.Scope != expected.Scope || plan.ProfileID != expected.ProfileID ||
+					plan.SnapshotID != wantObservation.SnapshotID || plan.DirectDelivery == nil {
+					t.Fatal("material verifier did not get the exact approved plan")
+				}
+				if tc.materialError {
+					return false, errors.New("material authority unavailable")
+				}
+				return tc.match, nil
+			}
+			after := func(_ context.Context, got WorkloadFenceQuery, observation WorkloadPlanMaterialObservation) (WorkloadFenceObservation, error) {
+				fixture.events = append(fixture.events, "after")
+				if got != query || observation != wantObservation {
+					t.Fatalf("closing fence received a different query or material observation: %+v, %+v", got, observation)
+				}
+				digest := testPlanDigest
+				if tc.moveFence {
+					digest = payloadTestApply
+				}
+				return WorkloadFenceObservation{InventoryDigest: digest}, nil
+			}
+			if tc.omitClosing {
+				after = nil
+			}
+
+			readback, err := ReadFencedApprovedWorkloadPlan(t.Context(), selection, fixture.store, verify, before, after)
+			if !errors.Is(err, tc.wantError) || (readback != nil) != tc.wantPlan {
+				t.Fatalf("unexpected plan readback: present=%t, error=%v", readback != nil, err)
+			}
+			fixture.checkEvents(t, tc.wantEvents)
+			if tc.wantPlan {
+				plan, err := readback.Plan()
+				if err != nil || plan.SnapshotID != wantObservation.SnapshotID || plan.ProfileID != expected.ProfileID {
+					t.Fatalf("checked readback changed the approved plan: %v", err)
+				}
+			}
+		})
+	}
+}
+
 type materialOwnerFixture struct {
 	record                 ApprovedWorkloadPlan
 	store                  *materialPlanTestStore

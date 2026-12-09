@@ -174,19 +174,20 @@ func (o *approvedWorkloadPlanOwner) publish(ctx context.Context, w http.Response
 		planOwnerUnavailable(w)
 		return
 	}
-	before, err := o.fence(ctx, selection)
+	fenceQuery := selection.fenceQuery()
+	before, err := o.fence(ctx, fenceQuery)
 	if err != nil {
 		planOwnerUnavailable(w)
 		return
 	}
 	plan := planData.workloadPlan(selection.Scope, selection.Target, selection.ComponentID, bindings)
-	matches, err := o.verifyWorkloadPlanMaterial(ctx, plan)
+	matches, err := verifyWorkloadPlanMaterial(ctx, plan, o.directMaterials[selection.Target.TargetID])
 	if err != nil {
 		planOwnerUnavailable(w)
 		return
 	}
 	if plan.DirectDelivery != nil {
-		checked, err := o.fence(ctx, selection)
+		checked, err := o.fence(ctx, fenceQuery)
 		if err != nil || before.InventoryDigest != checked.InventoryDigest {
 			planOwnerUnavailable(w)
 			return
@@ -202,7 +203,7 @@ func (o *approvedWorkloadPlanOwner) publish(ctx context.Context, w http.Response
 		planOwnerUnavailable(w)
 		return
 	}
-	after, err := o.fence(ctx, selection)
+	after, err := o.fence(ctx, fenceQuery)
 	if err != nil || before.InventoryDigest != after.InventoryDigest || ctx.Err() != nil {
 		planOwnerUnavailable(w)
 		return
@@ -246,7 +247,7 @@ func (o *approvedWorkloadPlanOwner) read(ctx context.Context, w http.ResponseWri
 	var leadingFence *WorkloadFenceObservation
 	if len(packet.Items) == 2 && packet.Items[0].ItemID == profileFenceItemID && packet.Items[0].Kind == "fence" &&
 		packet.Items[1].ItemID == profilePlanItemID && packet.Items[1].Kind == workloadPlanKind && packet.Items[0].Target == packet.Items[1].Target {
-		before, err := o.fence(ctx, selections[0])
+		before, err := o.fence(ctx, selections[0].fenceQuery())
 		if err != nil {
 			planOwnerUnavailable(w)
 			return
@@ -326,21 +327,23 @@ func planOwnerSelection(scope wireScope, target store.FenceTarget, component, pr
 			SpecRevision: int64(scope.SpecRevision), ProtectedTargetsDigest: scope.ProtectedTargetsDigest}}
 }
 
-func (o *approvedWorkloadPlanOwner) fence(ctx context.Context, selection WorkloadProfileQuery) (WorkloadFenceObservation, error) {
-	reader := o.fences[selection.Target.TargetID]
+func (selection WorkloadProfileQuery) fenceQuery() WorkloadFenceQuery {
+	return WorkloadFenceQuery{InstallationID: selection.InstallationID, Scope: selection.Scope, Target: selection.Target}
+}
+
+func (o *approvedWorkloadPlanOwner) fence(ctx context.Context, query WorkloadFenceQuery) (WorkloadFenceObservation, error) {
+	reader := o.fences[query.Target.TargetID]
 	if reader == nil {
 		return WorkloadFenceObservation{}, errUnresolvedTarget
 	}
-	state, err := reader.ReadWorkloadFence(ctx, WorkloadFenceQuery{InstallationID: selection.InstallationID,
-		Scope: selection.Scope, Target: selection.Target})
+	state, err := reader.ReadWorkloadFence(ctx, query)
 	if err != nil || !wireDigestPattern.MatchString(state.InventoryDigest) || ctx.Err() != nil {
 		return WorkloadFenceObservation{}, errOwnerUnavailable
 	}
 	return state, nil
 }
 
-func (o *approvedWorkloadPlanOwner) verifyWorkloadPlanMaterial(ctx context.Context, plan *WorkloadPlan) (bool, error) {
-	verifier := o.directMaterials[plan.Target.TargetID]
+func verifyWorkloadPlanMaterial(ctx context.Context, plan *WorkloadPlan, verifier WorkloadProfileVerifier) (bool, error) {
 	if plan.DirectDelivery == nil {
 		return verifier == nil, nil
 	}
@@ -350,59 +353,115 @@ func (o *approvedWorkloadPlanOwner) verifyWorkloadPlanMaterial(ctx context.Conte
 	return verifier(ctx, plan)
 }
 
+// WorkloadPlanMaterialObservation identifies the native approval checked inside
+// the fence bracket. An empty SnapshotID means the owner found no approval.
+// The closing reader receives metadata even when the material did not match.
+type WorkloadPlanMaterialObservation struct {
+	Selection  WorkloadProfileQuery
+	SnapshotID string
+	Matches    bool
+}
+
+// FencedApprovedWorkloadPlan contains a canonical approval and material verified
+// between two matching, independently authorized open fence observations.
+type FencedApprovedWorkloadPlan struct {
+	selection WorkloadProfileQuery
+	value     *wireValue
+}
+
+// Plan decodes the checked canonical approval for a private plan reader.
+func (p FencedApprovedWorkloadPlan) Plan() (*WorkloadPlan, error) {
+	return decodeWorkloadPlan(p.value, WorkloadPlanQuery{
+		Scope: p.selection.Scope, ComponentID: p.selection.ComponentID, ProfileID: p.selection.ProfileID,
+	}, p.selection.Target)
+}
+
+// ReadFencedApprovedWorkloadPlan reads the installed store and verifies live
+// material between two reads of the same exact fence. Callers authenticate the
+// reader and scope, and each fence callback authenticates its own open-fence
+// observation for the supplied query. A nil plan and nil error mean confirmed
+// absence or mismatch after the closing fence.
+func ReadFencedApprovedWorkloadPlan(ctx context.Context, selection WorkloadProfileQuery,
+	storage ApprovedWorkloadPlanStore, verify WorkloadProfileVerifier,
+	before func(context.Context, WorkloadFenceQuery) (WorkloadFenceObservation, error),
+	after func(context.Context, WorkloadFenceQuery, WorkloadPlanMaterialObservation) (WorkloadFenceObservation, error),
+) (*FencedApprovedWorkloadPlan, error) {
+	if ctx == nil || storage == nil || before == nil || after == nil {
+		return nil, errOwnerConfig
+	}
+	if err := ValidateWorkloadPlanSelection(selection); err != nil {
+		return nil, err
+	}
+	query := selection.fenceQuery()
+	opening, err := before(ctx, query)
+	if err != nil || !wireDigestPattern.MatchString(opening.InventoryDigest) || ctx.Err() != nil {
+		return nil, errOwnerUnavailable
+	}
+	saved, err := storage.FindApprovedWorkloadPlan(ctx, selection)
+	if err != nil {
+		return nil, errOwnerUnavailable
+	}
+	var readback FencedApprovedWorkloadPlan
+	material := WorkloadPlanMaterialObservation{Selection: selection}
+	if saved != nil {
+		value := approvedPlanValue(*saved, selection)
+		if value == nil {
+			return nil, errOwnerUnavailable
+		}
+		readback = FencedApprovedWorkloadPlan{selection: saved.Selection, value: value}
+		plan, err := readback.Plan()
+		if err != nil {
+			return nil, errOwnerUnavailable
+		}
+		matches, err := verifyWorkloadPlanMaterial(ctx, plan, verify)
+		if err != nil {
+			return nil, errOwnerUnavailable
+		}
+		material = WorkloadPlanMaterialObservation{Selection: saved.Selection, SnapshotID: value.SnapshotID, Matches: matches}
+	}
+	closing, err := after(ctx, query, material)
+	if err != nil || opening.InventoryDigest != closing.InventoryDigest || ctx.Err() != nil {
+		return nil, errOwnerUnavailable
+	}
+	if !material.Matches {
+		return nil, nil
+	}
+	return &readback, nil
+}
+
 func (o *approvedWorkloadPlanOwner) readItem(ctx context.Context, item workloadReadItem, selection WorkloadProfileQuery, leadingFence *WorkloadFenceObservation) wireResult {
 	result := wireResult{ItemID: item.ItemID, Target: item.Target, Kind: item.Kind, Result: statusevidence.Unavailable}
-	var before WorkloadFenceObservation
-	if leadingFence == nil {
-		var err error
-		before, err = o.fence(ctx, selection)
+	before := o.fence
+	if leadingFence != nil {
+		before = func(context.Context, WorkloadFenceQuery) (WorkloadFenceObservation, error) {
+			return *leadingFence, nil
+		}
+	}
+	if item.Kind == "fence" {
+		observed, err := before(ctx, selection.fenceQuery())
 		if err != nil {
 			return result
 		}
-	} else {
-		before = *leadingFence
-	}
-	if item.Kind == "fence" {
 		revision, unresolved := decimal(selection.Scope.SpecRevision), 0
 		data, err := json.Marshal(profileFenceData{InstalledFence: fenceData{Generation: decimal(selection.Scope.AssignmentGeneration), Revision: &revision},
-			State: "open", InventoryDigest: before.InventoryDigest, UnresolvedCount: &unresolved})
-		if err == nil && wireIDPattern.MatchString(before.SnapshotID) && validSnapshotTime(before.MeasuredAt) && !before.ReadAt.Before(before.MeasuredAt) {
+			State: "open", InventoryDigest: observed.InventoryDigest, UnresolvedCount: &unresolved})
+		if err == nil && wireIDPattern.MatchString(observed.SnapshotID) && validSnapshotTime(observed.MeasuredAt) && !observed.ReadAt.Before(observed.MeasuredAt) {
 			result.Result = statusevidence.Confirmed
-			result.Value = &wireValue{SnapshotID: before.SnapshotID, MeasuredAt: timestamp{before.MeasuredAt}, ReadAt: timestamp{before.ReadAt}, Data: data}
+			result.Value = &wireValue{SnapshotID: observed.SnapshotID, MeasuredAt: timestamp{observed.MeasuredAt}, ReadAt: timestamp{observed.ReadAt}, Data: data}
 		}
 		return result
 	}
-	plan, err := o.store.FindApprovedWorkloadPlan(ctx, selection)
+	readback, err := ReadFencedApprovedWorkloadPlan(ctx, selection, o.store, o.directMaterials[selection.Target.TargetID], before,
+		func(ctx context.Context, query WorkloadFenceQuery, _ WorkloadPlanMaterialObservation) (WorkloadFenceObservation, error) {
+			return o.fence(ctx, query)
+		})
 	if err != nil {
 		return result
 	}
-	var value *wireValue
-	matches := false
-	if plan != nil {
-		value = approvedPlanValue(*plan, selection)
-		if value == nil {
-			return result
-		}
-		sealed := plan.Selection
-		decoded, err := decodeWorkloadPlan(value, WorkloadPlanQuery{
-			Scope: sealed.Scope, ComponentID: sealed.ComponentID, ProfileID: sealed.ProfileID,
-		}, sealed.Target)
-		if err != nil {
-			return result
-		}
-		matches, err = o.verifyWorkloadPlanMaterial(ctx, decoded)
-		if err != nil {
-			return result
-		}
-	}
-	after, err := o.fence(ctx, selection)
-	if err != nil || before.InventoryDigest != after.InventoryDigest || ctx.Err() != nil {
-		return result
-	}
-	if !matches {
+	if readback == nil {
 		result.Result = statusevidence.MissingOrMismatch
 	} else {
-		result.Result, result.Value = statusevidence.Confirmed, value
+		result.Result, result.Value = statusevidence.Confirmed, readback.value
 	}
 	return result
 }
