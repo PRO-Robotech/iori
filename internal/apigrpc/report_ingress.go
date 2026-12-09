@@ -80,6 +80,11 @@ func (i *reportIngress) ServeHTTP(w http.ResponseWriter, request *http.Request) 
 		i.scoped.ServeHTTP(w, request)
 		return
 	}
+	if i.scoped != nil && i.scoped.metadataPeerKey(request.TLS) {
+		w.Header().Set("X-Request-Id", uuid.NewString())
+		writeIngressStatus(w, status.Convert(apierror.Authentication()))
+		return
+	}
 	ctx := request.Context()
 	if isReportRequest(request) {
 		if expiredGRPCTimeout(request.Header.Get("Grpc-Timeout")) {

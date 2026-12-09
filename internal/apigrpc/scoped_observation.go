@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -63,14 +64,15 @@ type ScopedObservationJournal interface {
 // ScopedObservationSlot binds admission to one installed peer and observer
 // role. The peer used for Kaname admission can differ from the receipt issuer.
 type ScopedObservationSlot struct {
-	ID       string
-	Profile  ControllerProfile
-	Owner    workloadobservation.ReceiptOwner
-	Openings *workloadobservation.ObservationOpeningVerifier
-	Signer   *workloadobservation.ObservationOpeningSigner
-	Journal  ScopedObservationJournal
-	Guard    *ScopedGuardSlot
-	Plan     *ScopedPlanSlot
+	ID           string
+	Profile      ControllerProfile
+	Owner        workloadobservation.ReceiptOwner
+	Openings     *workloadobservation.ObservationOpeningVerifier
+	Signer       *workloadobservation.ObservationOpeningSigner
+	Journal      ScopedObservationJournal
+	Guard        *ScopedGuardSlot
+	Plan         *ScopedMetadataSlot
+	ProfileClaim *ScopedMetadataSlot
 
 	acceptance workloadobservation.ObservationAcceptanceJournal
 }
@@ -95,8 +97,8 @@ type ScopedObservationHandler struct {
 	authorize       ScopedObservationAuthorize
 	peers           map[string]scopedObservationPeer
 	guards          map[string]scopedObservationPeer
-	plans           map[string]scopedPlanPeer
-	planPins        map[[sha256.Size]byte]string
+	metadataPeers   map[string]map[string]scopedMetadataPeer
+	metadataPins    map[[sha256.Size]byte]workloadobservation.ReceiptOwner
 	inflight        chan struct{}
 }
 
@@ -106,9 +108,13 @@ func NewScopedObservationHandler(verifier ControllerVerifier, authorize ScopedOb
 	}
 	peers := make(map[string]scopedObservationPeer)
 	guards := make(map[string]scopedObservationPeer)
-	plans := make(map[string]scopedPlanPeer)
-	planPins := make(map[[sha256.Size]byte]string)
-	planReceipts := make(map[string]ScopedPlanSlot)
+	metadataPeers := map[string]map[string]scopedMetadataPeer{
+		ObservationPlanClaimPath:    make(map[string]scopedMetadataPeer),
+		ObservationProfileClaimPath: make(map[string]scopedMetadataPeer),
+	}
+	metadataPins := make(map[[sha256.Size]byte]workloadobservation.ReceiptOwner)
+	metadataRoles := make(map[string]workloadobservation.ReceiptRole)
+	metadataReceipts := make(map[workloadobservation.ReceiptOwner]ScopedMetadataSlot)
 	profileVerifier, canRecheckProfile := verifier.(scopedObservationProfileVerifier)
 	effectClients := make(map[string]struct{})
 	receiptProfiles := make(map[string]ControllerProfile)
@@ -143,22 +149,40 @@ func NewScopedObservationHandler(verifier ControllerVerifier, authorize ScopedOb
 		if err := installScopedObservationPeer(peers, slot.Profile, slot); err != nil {
 			return nil, err
 		}
-		if slot.Plan != nil {
-			plan := *slot.Plan
-			if slot.Guard == nil || !ownerhttp.ValidPeerURI(plan.PeerURI) || !ownerhttp.ValidPeerURI(plan.OwnerURI) ||
-				plan.PeerKeySHA256 == ([sha256.Size]byte{}) {
-				return nil, errors.New("invalid scoped Plan Claim slot or missing signed Guard lifecycle")
+		if slot.ProfileClaim != nil && slot.Plan == nil {
+			return nil, errors.New("scoped Profile claim requires its installed Plan claimant")
+		}
+		for _, claim := range []struct {
+			path string
+			role workloadobservation.ReceiptRole
+			slot *ScopedMetadataSlot
+		}{
+			{ObservationPlanClaimPath, workloadobservation.ReceiptPlanRole, slot.Plan},
+			{ObservationProfileClaimPath, workloadobservation.ReceiptProfileRole, slot.ProfileClaim},
+		} {
+			if claim.slot == nil {
+				continue
 			}
-			if uri, exists := planPins[plan.PeerKeySHA256]; exists && uri != plan.PeerURI {
-				return nil, errors.New("scoped Plan Claim peers require distinct TLS keys")
+			identity := *claim.slot
+			if slot.Guard == nil || !ownerhttp.ValidPeerURI(identity.PeerURI) || !ownerhttp.ValidPeerURI(identity.OwnerURI) ||
+				identity.PeerURI == identity.OwnerURI || identity.PeerKeySHA256 == ([sha256.Size]byte{}) {
+				return nil, errors.New("invalid scoped metadata claim slot or missing signed Guard lifecycle")
 			}
-			if identity, exists := planReceipts[plan.OwnerURI]; exists && identity != plan {
-				return nil, errors.New("scoped Plan receipt owner uses multiple TLS identities")
+			peer := workloadobservation.ReceiptOwner{Role: claim.role, Identity: identity.PeerURI}
+			owner := workloadobservation.ReceiptOwner{Role: claim.role, Identity: identity.OwnerURI}
+			if previous, exists := metadataPins[identity.PeerKeySHA256]; exists && previous != peer {
+				return nil, errors.New("scoped metadata claim peers require distinct TLS keys")
 			}
-			planPins[plan.PeerKeySHA256] = plan.PeerURI
-			planReceipts[plan.OwnerURI] = plan
-			slot.Plan = &plan
-			if err := installScopedPlanPeer(plans, plan, slot); err != nil {
+			if previous, exists := metadataRoles[identity.PeerURI]; exists && previous != claim.role {
+				return nil, errors.New("scoped metadata claim roles require distinct TLS peers")
+			}
+			if previous, exists := metadataReceipts[owner]; exists && previous != identity {
+				return nil, errors.New("scoped metadata receipt owner uses multiple TLS identities")
+			}
+			metadataPins[identity.PeerKeySHA256] = peer
+			metadataRoles[identity.PeerURI] = claim.role
+			metadataReceipts[owner] = identity
+			if err := installScopedMetadataPeer(metadataPeers[claim.path], identity, claim.role, slot); err != nil {
 				return nil, err
 			}
 		}
@@ -170,16 +194,16 @@ func NewScopedObservationHandler(verifier ControllerVerifier, authorize ScopedOb
 			return nil, errors.New("scoped Guard and Effect roles require separate mTLS peers and OAuth clients")
 		}
 	}
-	for uri := range plans {
+	for uri := range metadataRoles {
 		if _, effect := peers[uri]; effect {
-			return nil, errors.New("scoped Plan and Effect roles require separate mTLS peers")
+			return nil, errors.New("scoped metadata and Effect roles require separate mTLS peers")
 		}
 		if _, guard := guards[uri]; guard {
-			return nil, errors.New("scoped Plan and Guard roles require separate mTLS peers")
+			return nil, errors.New("scoped metadata and Guard roles require separate mTLS peers")
 		}
 	}
 	return &ScopedObservationHandler{verifier: verifier, profileVerifier: profileVerifier, authorize: authorize,
-		peers: peers, guards: guards, plans: plans, planPins: planPins, inflight: make(chan struct{}, 32)}, nil
+		peers: peers, guards: guards, metadataPeers: metadataPeers, metadataPins: metadataPins, inflight: make(chan struct{}, 32)}, nil
 }
 
 func installScopedObservationPeer(peers map[string]scopedObservationPeer, profile ControllerProfile, slot ScopedObservationSlot) error {
@@ -214,11 +238,11 @@ func (h *ScopedObservationHandler) ServeHTTP(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	leaf := r.TLS.PeerCertificates[0]
-	if r.RequestURI == ObservationPlanClaimPath {
-		h.servePlanClaim(w, r, leaf, started)
+	if peers, ok := h.metadataPeers[r.RequestURI]; ok {
+		h.serveMetadataClaim(w, r, leaf, started, peers)
 		return
 	}
-	if _, planKey := h.planPins[sha256.Sum256(leaf.RawSubjectPublicKeyInfo)]; planKey {
+	if h.metadataPeerKey(r.TLS) {
 		observationFailure(w, http.StatusUnauthorized)
 		return
 	}
@@ -262,6 +286,14 @@ func (h *ScopedObservationHandler) ServeHTTP(w http.ResponseWriter, r *http.Requ
 	_ = http.NewResponseController(w).SetReadDeadline(deadline)
 	attempt := service.WithAttempt(admitted, actor, requestID, "", privateSurface)
 	h.serveObservation(w, r, attempt, installed, actor)
+}
+
+func (h *ScopedObservationHandler) metadataPeerKey(state *tls.ConnectionState) bool {
+	if state == nil || len(state.PeerCertificates) == 0 {
+		return false
+	}
+	_, found := h.metadataPins[sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo)]
+	return found
 }
 
 func (h *ScopedObservationHandler) serveObservation(w http.ResponseWriter, r *http.Request, ctx context.Context,

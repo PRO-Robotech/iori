@@ -100,13 +100,14 @@ type scopedObservationJournal struct {
 }
 
 type scopedObservationSlot struct {
-	ID       string                         `json:"id"`
-	Profile  apigrpc.ControllerProfile      `json:"profile"`
-	OwnerURI string                         `json:"ownerUri"`
-	Target   scopedObservationTarget        `json:"target"`
-	Opening  scopedObservationOpeningConfig `json:"opening"`
-	Guard    *scopedObservationGuardConfig  `json:"guard,omitempty"`
-	Plan     *scopedObservationPlanConfig   `json:"plan,omitempty"`
+	ID           string                           `json:"id"`
+	Profile      apigrpc.ControllerProfile        `json:"profile"`
+	OwnerURI     string                           `json:"ownerUri"`
+	Target       scopedObservationTarget          `json:"target"`
+	Opening      scopedObservationOpeningConfig   `json:"opening"`
+	Guard        *scopedObservationGuardConfig    `json:"guard,omitempty"`
+	Plan         *scopedObservationMetadataConfig `json:"plan,omitempty"`
+	ProfileClaim *scopedObservationMetadataConfig `json:"profileClaim,omitempty"`
 }
 
 type scopedObservationDomain struct {
@@ -245,8 +246,13 @@ func (c Config) loadScopedObservation(ctx context.Context, loaded apiruntime.Con
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("scoped observation Plan slot %d: %w", i, err)
 		}
+		profileClaim, err := slot.loadProfileClaim()
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("scoped observation Profile slot %d: %w", i, err)
+		}
 		slots = append(slots, apigrpc.ScopedObservationSlot{
-			ID: slot.ID, Profile: slot.Profile, Owner: owner, Openings: verifier, Signer: signer, Journal: journal, Plan: plan,
+			ID: slot.ID, Profile: slot.Profile, Owner: owner, Openings: verifier, Signer: signer, Journal: journal,
+			Plan: plan, ProfileClaim: profileClaim,
 		})
 	}
 	for key := range deliveryKeys {
@@ -279,8 +285,10 @@ func (c Config) loadScopedObservation(ctx context.Context, loaded apiruntime.Con
 		signingPins[pin] = true
 	}
 	for _, slot := range slots {
-		if slot.Plan != nil && signingPins[slot.Plan.PeerKeySHA256] {
-			return nil, nil, nil, errors.New("scoped Plan claim TLS key overlaps a signing role")
+		for _, claim := range []*apigrpc.ScopedMetadataSlot{slot.Plan, slot.ProfileClaim} {
+			if claim != nil && signingPins[claim.PeerKeySHA256] {
+				return nil, nil, nil, errors.New("scoped metadata claim TLS key overlaps a signing role")
+			}
 		}
 	}
 	return slots, guards, journal.Close, nil

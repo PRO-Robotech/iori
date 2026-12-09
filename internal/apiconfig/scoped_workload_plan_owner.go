@@ -22,6 +22,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/scopedplan"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/walauthority"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	"github.com/PRO-Robotech/iori/internal/workloadgrant"
 	"github.com/PRO-Robotech/iori/internal/workloadobservation"
@@ -46,9 +47,19 @@ type scopedWorkloadPlanConfig struct {
 }
 
 type scopedPlanLayout struct {
-	Before   uint16 `json:"before"`
-	Material uint16 `json:"material"`
-	After    uint16 `json:"after"`
+	Before   int `json:"before"`
+	Material int `json:"material"`
+	After    int `json:"after"`
+}
+
+func (layout scopedPlanLayout) signed() (workloadobservation.PlanOpeningLayout, bool) {
+	if layout.Before <= 0 || layout.Before >= layout.Material || layout.Material >= layout.After ||
+		layout.After > walauthority.MaxObservationSteps {
+		return workloadobservation.PlanOpeningLayout{}, false
+	}
+	return workloadobservation.PlanOpeningLayout{
+		Before: uint16(layout.Before), Material: uint16(layout.Material), After: uint16(layout.After),
+	}, true
 }
 
 type scopedPlanReceiptConfig struct {
@@ -75,9 +86,9 @@ func (cfg workloadPlanOwnerConfiguration) openScopedPlanOwner(reader, publisher 
 	if err != nil {
 		return nil, err
 	}
-	layout := workloadobservation.PlanOpeningLayout(profile.Layout)
+	layout, validLayout := profile.Layout.signed()
 	owners, ok := openings.PlanOpeningOwners(layout)
-	if !ok || owners[1].Identity != profile.Receipt.OwnerURI ||
+	if !validLayout || !ok || owners[1].Identity != profile.Receipt.OwnerURI ||
 		profile.Opening.Steps[layout.Material-1].KeyID != profile.Receipt.KeyID {
 		return nil, errors.New("scoped Plan requires its exact Effect, Material and Effect graph")
 	}

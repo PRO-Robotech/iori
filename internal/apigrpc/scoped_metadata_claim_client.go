@@ -13,19 +13,27 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloadobservation"
 )
 
-// ObservationPlanClient reserves one signed Plan step using its installed
+// ObservationMetadataClient reserves one signed step using its installed
 // role-only mTLS certificate on the private API.
-type ObservationPlanClient struct {
+type ObservationMetadataClient struct {
 	claim   *ownerhttp.Client
 	slot    string
 	timeout time.Duration
 }
 
-func NewObservationPlanClient(owner ownerhttp.Config, slot string) (*ObservationPlanClient, error) {
+func NewObservationPlanClient(owner ownerhttp.Config, slot string) (*ObservationMetadataClient, error) {
+	return newObservationMetadataClient(owner, slot, ObservationPlanClaimPath)
+}
+
+func NewObservationProfileClient(owner ownerhttp.Config, slot string) (*ObservationMetadataClient, error) {
+	return newObservationMetadataClient(owner, slot, ObservationProfileClaimPath)
+}
+
+func newObservationMetadataClient(owner ownerhttp.Config, slot, path string) (*ObservationMetadataClient, error) {
 	if !jwsv1.ValidID(slot) {
 		return nil, ownerhttp.ErrInvalidConfig
 	}
-	owner.Path = ObservationPlanClaimPath
+	owner.Path = path
 	owner.RequireHTTP2 = true
 	owner.RequestLimit = observationOwnerRequestLimit
 	owner.ResponseLimit = observationOwnerResponseLimit
@@ -33,16 +41,16 @@ func NewObservationPlanClient(owner ownerhttp.Config, slot string) (*Observation
 	if err != nil {
 		return nil, err
 	}
-	return &ObservationPlanClient{claim: claim, slot: slot, timeout: owner.Timeout}, nil
+	return &ObservationMetadataClient{claim: claim, slot: slot, timeout: owner.Timeout}, nil
 }
 
-func (c *ObservationPlanClient) Claim(ctx context.Context, opening string, step uint16, selector string,
+func (c *ObservationMetadataClient) Claim(ctx context.Context, opening string, step uint16, selector string,
 	predecessors []workloadobservation.ObservationOutcome) (string, error) {
 	if c == nil || c.claim == nil || ctx == nil {
 		return "", ownerhttp.ErrInvalidRequest
 	}
 	request := ObservationClaimRequest{Slot: c.slot, Opening: opening, Step: step, Selector: selector, Predecessors: predecessors}
-	if !validPlanClaim(request) {
+	if !validMetadataClaim(request) {
 		return "", ownerhttp.ErrInvalidRequest
 	}
 	payload, err := json.Marshal(request)

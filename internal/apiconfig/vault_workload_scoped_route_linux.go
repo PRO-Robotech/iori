@@ -124,9 +124,9 @@ func (cfg vaultWorkloadRouteConfiguration) openRemoteGuardObservation(guard, obs
 	if err != nil {
 		return nil, err
 	}
-	layout := workloadobservation.PlanOpeningLayout(installed.Plan.Layout)
+	layout, validLayout := installed.Plan.Layout.signed()
 	owners, ok := openings.PlanOpeningOwners(layout)
-	if !ok {
+	if !validLayout || !ok {
 		return nil, errors.New("remote scoped Guard requires its installed Plan bracket")
 	}
 	plan, err := scopedplan.NewClient(scopedplan.ClientConfig{

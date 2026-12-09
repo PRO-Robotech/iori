@@ -27,11 +27,16 @@ import (
 
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 	"github.com/PRO-Robotech/iori/internal/workloadobservation"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 const planFixtureOwner = "spiffe://site.test/plan-receipt"
@@ -81,7 +86,7 @@ func planClaimFixture(t *testing.T, effect ControllerProfile, planURI string, pi
 			return false, nil
 		},
 	}
-	slot.Plan = &ScopedPlanSlot{PeerURI: planURI, OwnerURI: planOwner.Identity, PeerKeySHA256: pin}
+	slot.Plan = &ScopedMetadataSlot{PeerURI: planURI, OwnerURI: planOwner.Identity, PeerKeySHA256: pin}
 	opening, err := slot.Openings.Verify(time.Now(), effectClaim.Opening, slot.Owner, 1, effectClaim.Selector)
 	if err != nil {
 		t.Fatal(err)
@@ -116,6 +121,7 @@ func TestScopedPlanClaimUsesOnlyItsPinnedMTLSAndSignedPredecessor(t *testing.T) 
 	ca := issueCertificate(t, 50, nil, 0)
 	apiURI, _ := url.Parse("spiffe://site.test/observation-api")
 	planURI, _ := url.Parse("spiffe://site.test/plan-authority")
+	profileURI, _ := url.Parse("spiffe://site.test/profile-authority")
 	effectURI, _ := url.Parse("spiffe://site.test/effect-authority")
 	guardURI, _ := url.Parse("spiffe://site.test/guard")
 	api := issueCertificate(t, 51, &ca, x509.ExtKeyUsageServerAuth, apiURI)
@@ -125,6 +131,7 @@ func TestScopedPlanClaimUsesOnlyItsPinnedMTLSAndSignedPredecessor(t *testing.T) 
 	guard := issueCertificate(t, 55, &ca, x509.ExtKeyUsageClientAuth, guardURI)
 	effectAlias := issuePlanPeerWithKey(t, ca, 56, effectURI, plan.PrivateKey.(crypto.Signer))
 	guardAlias := issuePlanPeerWithKey(t, ca, 57, guardURI, plan.PrivateKey.(crypto.Signer))
+	profile := issueCertificate(t, 59, &ca, x509.ExtKeyUsageClientAuth, profileURI)
 	roots := x509.NewCertPool()
 	roots.AddCert(ca.Leaf)
 	effectProfile := ControllerProfile{PeerURI: effectURI.String(), SubjectID: "service_account:controller",
@@ -171,6 +178,16 @@ func TestScopedPlanClaimUsesOnlyItsPinnedMTLSAndSignedPredecessor(t *testing.T) 
 	if _, err := NewScopedObservationHandler(verifier, authorize, []ScopedObservationSlot{slot, alias}); err != nil {
 		t.Fatalf("same role-only mTLS credential could not serve a second enrolled slot: %v", err)
 	}
+	profileClaim := ScopedMetadataSlot{PeerURI: profileURI.String(), OwnerURI: "spiffe://site.test/profile-receipt",
+		PeerKeySHA256: sha256.Sum256(profile.Leaf.RawSubjectPublicKeyInfo)}
+	crossRole := slot
+	wrongProfileKey := profileClaim
+	wrongProfileKey.PeerKeySHA256 = slot.Plan.PeerKeySHA256
+	crossRole.ProfileClaim = &wrongProfileKey
+	if _, err := NewScopedObservationHandler(verifier, authorize, []ScopedObservationSlot{crossRole}); err == nil {
+		t.Fatal("Profile reused the Plan TLS key")
+	}
+	slot.ProfileClaim = &profileClaim
 	handler, err := NewScopedObservationHandler(verifier, authorize, []ScopedObservationSlot{slot})
 	if err != nil {
 		t.Fatal(err)
@@ -229,11 +246,29 @@ func TestScopedPlanClaimUsesOnlyItsPinnedMTLSAndSignedPredecessor(t *testing.T) 
 	post(effect, ObservationPlanClaimPath, nil, "", http.StatusUnauthorized)
 	post(guard, ObservationPlanClaimPath, nil, "", http.StatusUnauthorized)
 	post(wrongPlanKey, ObservationPlanClaimPath, nil, "", http.StatusUnauthorized)
+	post(profile, ObservationPlanClaimPath, claim, "", http.StatusUnauthorized)
+	post(plan, ObservationProfileClaimPath, claim, "", http.StatusUnauthorized)
+	post(profile, ObservationProfileClaimPath, claim, "submitted-bearer", http.StatusUnauthorized)
+	post(profile, ObservationProfileClaimPath, claim, "", http.StatusForbidden)
 	post(plan, ObservationPlanClaimPath, claim, "submitted-bearer", http.StatusUnauthorized)
 	post(plan, ObservationClaimPath, effectClaim, "submitted-bearer", http.StatusUnauthorized)
 	post(effectAlias, ObservationConfirmPath, nil, "submitted-bearer", http.StatusUnauthorized)
 	post(guardAlias, ObservationBeginPath, nil, "submitted-bearer", http.StatusUnauthorized)
 	post(plan, ObservationSealPath, nil, "submitted-bearer", http.StatusUnauthorized)
+	grpcProfile, err := grpc.NewClient("localhost:"+port, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
+		RootCAs: roots, Certificates: []tls.Certificate{profile}, MinVersion: tls.VersionTLS12,
+	})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer grpcProfile.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	grpcCtx := metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer submitted-bearer")
+	_, err = ioriv1.NewInternalControllerServiceClient(grpcProfile).GetTarget(grpcCtx, &ioriv1.GetTargetRequest{})
+	if status.Code(err) != codes.Unauthenticated || iamCalls.Load() != 0 {
+		t.Fatalf("a Profile claim credential reached ordinary controller admission: %v", err)
+	}
 	post(plan, ObservationPlanClaimPath, effectClaim, "", http.StatusBadRequest)
 	noPrior := claim
 	noPrior.Predecessors = nil

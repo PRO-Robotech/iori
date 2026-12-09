@@ -19,71 +19,80 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloadobservation"
 )
 
-const ObservationPlanClaimPath = "/internal/v1/workload-observation/plan/claim"
+const (
+	ObservationPlanClaimPath    = "/internal/v1/workload-observation/plan/claim"
+	ObservationProfileClaimPath = "/internal/v1/workload-observation/profile/claim"
+)
 
-// ScopedPlanSlot enrolls a role-only private mTLS client for the installed Plan
-// step. PeerKeySHA256 is the SHA-256 digest of the certificate's DER SPKI.
-type ScopedPlanSlot struct {
+// ScopedMetadataSlot enrolls a role-only private mTLS peer for an installed
+// metadata step. PeerKeySHA256 covers the certificate's DER SPKI.
+type ScopedMetadataSlot struct {
 	PeerURI, OwnerURI string
 	PeerKeySHA256     [32]byte
 }
 
-type planAcceptanceJournal interface {
+type metadataAcceptanceJournal interface {
 	ClaimAfterAcceptance(context.Context, walauthority.ObservationWindow, uint16, [32]byte,
 		[]walauthority.ObservationClaim) (walauthority.ObservationClaim, error)
 }
 
-// acceptedPlanClaims retains the common signature and receipt verification
-// while requiring the native post-IAM comparison when it reserves a Plan step.
-type acceptedPlanClaims struct {
+// acceptedMetadataClaims requires native post-IAM acceptance of the Effect
+// predecessor in the same transaction that reserves the metadata step.
+type acceptedMetadataClaims struct {
 	workloadobservation.ObservationClaimJournal
-	acceptance planAcceptanceJournal
+	acceptance metadataAcceptanceJournal
 }
 
-func (j acceptedPlanClaims) Claim(ctx context.Context, window walauthority.ObservationWindow, step uint16, binding [32]byte,
+func (j acceptedMetadataClaims) Claim(ctx context.Context, window walauthority.ObservationWindow, step uint16, binding [32]byte,
 	predecessors []walauthority.ObservationClaim,
 ) (walauthority.ObservationClaim, error) {
 	return j.acceptance.ClaimAfterAcceptance(ctx, window, step, binding, predecessors)
 }
 
-type scopedPlanPeer struct {
+type scopedMetadataPeer struct {
 	key   [32]byte
-	slots map[string]scopedPlanClaimSlot
+	slots map[string]scopedMetadataClaimSlot
 }
 
-type scopedPlanClaimSlot struct {
+type scopedMetadataClaimSlot struct {
 	ScopedObservationSlot
-	claims acceptedPlanClaims
+	owner  workloadobservation.ReceiptOwner
+	claims acceptedMetadataClaims
 }
 
-func installScopedPlanPeer(peers map[string]scopedPlanPeer, identity ScopedPlanSlot, slot ScopedObservationSlot) error {
-	acceptance, ok := slot.Journal.(planAcceptanceJournal)
+func installScopedMetadataPeer(peers map[string]scopedMetadataPeer, identity ScopedMetadataSlot, role workloadobservation.ReceiptRole,
+	slot ScopedObservationSlot,
+) error {
+	acceptance, ok := slot.Journal.(metadataAcceptanceJournal)
 	if !ok {
-		return errors.New("scoped Plan Claim requires durable predecessor acceptance")
+		return errors.New("scoped metadata claim requires durable predecessor acceptance")
 	}
 	peer, found := peers[identity.PeerURI]
 	if !found {
-		peer = scopedPlanPeer{key: identity.PeerKeySHA256, slots: make(map[string]scopedPlanClaimSlot)}
+		peer = scopedMetadataPeer{key: identity.PeerKeySHA256, slots: make(map[string]scopedMetadataClaimSlot)}
 		peers[identity.PeerURI] = peer
 	}
 	if _, duplicate := peer.slots[slot.ID]; duplicate || peer.key != identity.PeerKeySHA256 {
-		return errors.New("ambiguous scoped Plan Claim peer or slot")
+		return errors.New("ambiguous scoped metadata claim peer or slot")
 	}
-	peer.slots[slot.ID] = scopedPlanClaimSlot{
+	peer.slots[slot.ID] = scopedMetadataClaimSlot{
 		ScopedObservationSlot: slot,
-		claims:                acceptedPlanClaims{ObservationClaimJournal: slot.Journal, acceptance: acceptance},
+		owner:                 workloadobservation.ReceiptOwner{Role: role, Identity: identity.OwnerURI},
+		claims:                acceptedMetadataClaims{ObservationClaimJournal: slot.Journal, acceptance: acceptance},
 	}
 	return nil
 }
 
-func validPlanClaim(input ObservationClaimRequest) bool {
+func validMetadataClaim(input ObservationClaimRequest) bool {
 	return jwsv1.ValidID(input.Slot) && validObservationOwnerRequest(input.Opening, input.Step, input.Selector) &&
 		len(input.Predecessors) > 0 && len(input.Predecessors) < int(input.Step)
 }
 
-func (h *ScopedObservationHandler) servePlanClaim(w http.ResponseWriter, r *http.Request, leaf *x509.Certificate, started time.Time) {
+func (h *ScopedObservationHandler) serveMetadataClaim(w http.ResponseWriter, r *http.Request, leaf *x509.Certificate, started time.Time,
+	peers map[string]scopedMetadataPeer,
+) {
 	uri, valid := controllerPeer(leaf, started)
-	peer, found := h.plans[uri]
+	peer, found := peers[uri]
 	if r.ProtoMajor != 2 || !valid || !found || !ownerhttp.MatchesPeerURI(leaf, uri) ||
 		len(leaf.RawSubjectPublicKeyInfo) == 0 || sha256.Sum256(leaf.RawSubjectPublicKeyInfo) != peer.key ||
 		len(r.Header.Values("Authorization")) != 0 {
@@ -110,7 +119,7 @@ func (h *ScopedObservationHandler) servePlanClaim(w http.ResponseWriter, r *http
 		return
 	}
 	var input ObservationClaimRequest
-	if !decodeObservationPacket(raw, &input) || !validPlanClaim(input) {
+	if !decodeObservationPacket(raw, &input) || !validMetadataClaim(input) {
 		observationFailure(w, http.StatusBadRequest)
 		return
 	}
@@ -128,8 +137,7 @@ func (h *ScopedObservationHandler) servePlanClaim(w http.ResponseWriter, r *http
 		observationFailure(w, http.StatusServiceUnavailable)
 		return
 	}
-	owner := workloadobservation.ReceiptOwner{Role: workloadobservation.ReceiptPlanRole, Identity: slot.Plan.OwnerURI}
-	opening, err := slot.Openings.Verify(now, input.Opening, owner, input.Step, input.Selector)
+	opening, err := slot.Openings.Verify(now, input.Opening, slot.owner, input.Step, input.Selector)
 	if err != nil {
 		observationFailure(w, http.StatusForbidden)
 		return

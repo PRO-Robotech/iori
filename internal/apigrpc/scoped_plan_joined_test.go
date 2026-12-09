@@ -185,7 +185,7 @@ func TestJoinedScopedPlanNative(t *testing.T) {
 			ProtectedTargetsDigest: target.Scope.ProtectedTargetsDigest, TrustedBuildDigest: target.TrustedBuildDigest,
 		})
 	}, []ScopedObservationSlot{{ID: joinedSlot, Profile: effectProfile, Owner: effectOwner, Openings: openings, Signer: openingSigner,
-		Journal: journal, Guard: guardSlot, Plan: &ScopedPlanSlot{PeerURI: joinedPlanClaimPeer, OwnerURI: joinedPlanReceipt,
+		Journal: journal, Guard: guardSlot, Plan: &ScopedMetadataSlot{PeerURI: joinedPlanClaimPeer, OwnerURI: joinedPlanReceipt,
 			PeerKeySHA256: sha256.Sum256(planClaimCert.Leaf.RawSubjectPublicKeyInfo)}}})
 	if err != nil {
 		t.Fatal(err)
