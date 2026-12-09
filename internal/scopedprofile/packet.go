@@ -130,11 +130,16 @@ func newProfileScope(key workloadfence.Key, layout workloadobservation.ProfileOp
 }
 
 type verifiedRead struct {
+	layout   workloadobservation.ProfileOpeningLayout
 	openings workloadobservation.VerifiedProfileOpenings
 	identity Identity
 }
 
 func (s profileScope) verify(now time.Time, packet request) (verifiedRead, error) {
+	return s.verifyLayouts(now, packet, []workloadobservation.ProfileOpeningLayout{s.layout})
+}
+
+func (s profileScope) verifyLayouts(now time.Time, packet request, layouts []workloadobservation.ProfileOpeningLayout) (verifiedRead, error) {
 	if !packet.valid() {
 		return verifiedRead{}, errEvidence
 	}
@@ -142,14 +147,19 @@ func (s profileScope) verify(now time.Time, packet request) (verifiedRead, error
 	if err != nil || metadata.Approval().Scope.InstallationID != s.key.InstallationID {
 		return verifiedRead{}, errEvidence
 	}
-	openings, err := s.openings.VerifyProfileOpenings(now, packet.Openings, metadata, s.layout, s.selectors)
+	layout, openings, err := s.openings.VerifyProfileOpeningLayouts(now, packet.Openings, metadata, layouts,
+		func(layout workloadobservation.ProfileOpeningLayout, target workloadobservation.ObservationTarget, read workloadobservation.GuardReadScope) ([2]string, error) {
+			scope := s
+			scope.layout = layout
+			return scope.selectors(target, read)
+		})
 	if err != nil || openings.After.VerifyOutcome(now, packet.ClosingEffect) != nil {
 		return verifiedRead{}, errEvidence
 	}
 	scope := metadata.Approval().Scope
 	identity := Identity{ClusterID: scope.ClusterID, AccountID: scope.AccountID, ApplicationID: scope.ApplicationID,
 		NamespaceUID: scope.NamespaceUID, ServiceAccountUID: scope.ServiceAccountUID}
-	return verifiedRead{openings: openings, identity: identity}, nil
+	return verifiedRead{layout: layout, openings: openings, identity: identity}, nil
 }
 
 func (s profileScope) selectors(target workloadobservation.ObservationTarget, read workloadobservation.GuardReadScope) ([2]string, error) {

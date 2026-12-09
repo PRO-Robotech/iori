@@ -48,10 +48,10 @@ func (r request) valid() bool {
 }
 
 type response struct {
-	Version  int                                     `json:"version"`
-	Status   string                                  `json:"status"`
-	Snapshot *effectreadback.ApprovedWorkloadPlan     `json:"snapshot,omitempty"`
-	Evidence *planEvidence                           `json:"evidence,omitempty"`
+	Version  int                                  `json:"version"`
+	Status   string                               `json:"status"`
+	Snapshot *effectreadback.ApprovedWorkloadPlan `json:"snapshot,omitempty"`
+	Evidence *planEvidence                        `json:"evidence,omitempty"`
 }
 
 type planEvidence struct {
@@ -103,12 +103,17 @@ func newPlanScope(key workloadfence.Key, layout workloadobservation.PlanOpeningL
 
 type verifiedRead struct {
 	approval  workloadgrant.Approval
+	layout    workloadobservation.PlanOpeningLayout
 	openings  workloadobservation.VerifiedPlanOpenings
 	selection effectreadback.WorkloadProfileQuery
 	fence     scopedeffect.Selection
 }
 
 func (s planScope) verify(now time.Time, packet request) (verifiedRead, error) {
+	return s.verifyLayouts(now, packet, []workloadobservation.PlanOpeningLayout{s.layout})
+}
+
+func (s planScope) verifyLayouts(now time.Time, packet request, layouts []workloadobservation.PlanOpeningLayout) (verifiedRead, error) {
 	if !packet.valid() {
 		return verifiedRead{}, errEvidence
 	}
@@ -116,7 +121,12 @@ func (s planScope) verify(now time.Time, packet request) (verifiedRead, error) {
 	if err != nil || metadata.Approval().Scope.InstallationID != s.key.InstallationID {
 		return verifiedRead{}, errEvidence
 	}
-	openings, err := s.openings.VerifyPlanOpenings(now, packet.Openings, metadata, s.layout, s.selectors)
+	layout, openings, err := s.openings.VerifyPlanOpeningLayouts(now, packet.Openings, metadata, layouts,
+		func(layout workloadobservation.PlanOpeningLayout, target workloadobservation.ObservationTarget, read workloadobservation.GuardReadScope) ([3]string, error) {
+			scope := s
+			scope.layout = layout
+			return scope.selectors(target, read)
+		})
 	if err != nil {
 		return verifiedRead{}, errEvidence
 	}
@@ -125,9 +135,9 @@ func (s planScope) verify(now time.Time, packet request) (verifiedRead, error) {
 	if err != nil {
 		return verifiedRead{}, errEvidence
 	}
-	return verifiedRead{approval: metadata.Approval(), openings: openings, fence: fence,
+	return verifiedRead{approval: metadata.Approval(), layout: layout, openings: openings, fence: fence,
 		selection: effectreadback.WorkloadProfileQuery{InstallationID: s.key.InstallationID, Scope: target.Scope,
-			Target: store.FenceTarget{Kind: "workloads", TargetID: s.key.TargetID},
+			Target:      store.FenceTarget{Kind: "workloads", TargetID: s.key.TargetID},
 			ComponentID: target.ComponentID, ProfileID: target.ProfileID}}, nil
 }
 

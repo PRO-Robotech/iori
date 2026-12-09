@@ -263,7 +263,15 @@ func (v *ObservationOpeningVerifier) verifyOpening(now time.Time, signed string,
 		return VerifiedObservationOpening{}, ErrObservationOpening
 	}
 	claims, ok := v.verifyOpeningSignature(signed, observationOpeningType)
-	if !ok || claims.Step != step || claims.Role != owner.Role || claims.Recipient != owner.Identity {
+	if !ok {
+		return VerifiedObservationOpening{}, ErrObservationOpening
+	}
+	return v.bindSignedOpening(now, signed, claims, owner, step)
+}
+
+func (v *ObservationOpeningVerifier) bindSignedOpening(now time.Time, signed string, claims observationOpeningClaims,
+	owner ReceiptOwner, step uint16) (VerifiedObservationOpening, error) {
+	if claims.Step != step || claims.Role != owner.Role || claims.Recipient != owner.Identity {
 		return VerifiedObservationOpening{}, ErrObservationOpening
 	}
 	bound, err := v.trust.bind(now, claims)

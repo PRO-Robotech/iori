@@ -42,10 +42,10 @@ import (
 )
 
 const (
-	planPeer         = "spiffe://site.test/guard-plan-reader"
+	planPeer        = "spiffe://site.test/guard-plan-reader"
 	planCoordinator = "spiffe://site.test/guard-iori-reader"
-	planOwner        = "spiffe://site.test/plan"
-	effectOwner      = "spiffe://site.test/effect"
+	planOwner       = "spiffe://site.test/plan"
+	effectOwner     = "spiffe://site.test/effect"
 )
 
 func TestScopedPlanRequiresExactSignedBracketAndLateEffect(t *testing.T) {
@@ -168,6 +168,11 @@ type planFixture struct {
 
 func newPlanFixture(t *testing.T) *planFixture {
 	t.Helper()
+	return newPlanFixtureWithLayouts(t, []workloadobservation.PlanOpeningLayout{{Before: 1, Material: 2, After: 3}})
+}
+
+func newPlanFixtureWithLayouts(t *testing.T, layouts []workloadobservation.PlanOpeningLayout) *planFixture {
+	t.Helper()
 	address := store.Address{AccountID: "account-a", ProjectID: "project-a",
 		ApplicationID: "iap-0123456789abcdefg", EnvironmentID: "ien-0123456789abcdefg"}
 	key := workloadfence.Key{InstallationID: "install-a", OwnerID: "owner-a", TargetID: "workloads-a", Address: address}
@@ -181,7 +186,7 @@ func newPlanFixture(t *testing.T) *planFixture {
 		Target: &ioriv1.ControllerTargetSummary{Mode: "active", Generation: generation, Revision: proto.Int64(3),
 			Address: &ioriv1.EnvironmentAddress{AccountId: address.AccountID, ProjectId: address.ProjectID,
 				ApplicationId: address.ApplicationID, EnvironmentId: address.EnvironmentID}},
-		Current: &ioriv1.SpecSnapshot{Revision: 3, SpecDigest: planDigest("a"), NormalizationVersion: 1},
+		Current:          &ioriv1.SpecSnapshot{Revision: 3, SpecDigest: planDigest("a"), NormalizationVersion: 1},
 		ProtectedTargets: []*ioriv1.FenceTarget{{Kind: "workloads", TargetId: key.TargetID}}, ProtectedTargetsDigest: targetsDigest}}
 	effectIdentity := workloadobservation.ReceiptOwner{Role: workloadobservation.ReceiptEffectRole, Identity: effectOwner}
 	planIdentity := workloadobservation.ReceiptOwner{Role: workloadobservation.ReceiptPlanRole, Identity: planOwner}
@@ -193,10 +198,13 @@ func newPlanFixture(t *testing.T) *planFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	graph, err := workloadobservation.NewObservationGraph(key.InstallationID, planCoordinator, []workloadobservation.ObservationStep{
-		{Verifier: effectVerifier}, {Verifier: planVerifier, Predecessors: []uint16{1}},
-		{Verifier: effectVerifier, Predecessors: []uint16{2}},
-	})
+	steps := make([]workloadobservation.ObservationStep, len(layouts)*3)
+	for _, layout := range layouts {
+		steps[layout.Before-1] = workloadobservation.ObservationStep{Verifier: effectVerifier}
+		steps[layout.Material-1] = workloadobservation.ObservationStep{Verifier: planVerifier, Predecessors: []uint16{layout.Before}}
+		steps[layout.After-1] = workloadobservation.ObservationStep{Verifier: effectVerifier, Predecessors: []uint16{layout.Material}}
+	}
+	graph, err := workloadobservation.NewObservationGraph(key.InstallationID, planCoordinator, steps)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +270,7 @@ func newPlanFixture(t *testing.T) *planFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	layout := workloadobservation.PlanOpeningLayout{Before: 1, Material: 2, After: 3}
+	layout := layouts[0]
 	local, err := newPlanScope(key, layout, planOwner, proofs, openings)
 	if err != nil {
 		t.Fatal(err)
@@ -277,8 +285,17 @@ func newPlanFixture(t *testing.T) *planFixture {
 		Key: key, ClusterID: cluster, ControllerID: controller, ComponentID: component, Endpoint: endpoint, Slots: 1,
 		Targets: f, Journal: f, Graph: graph,
 		Selectors: func(t workloadobservation.ObservationTarget, r workloadobservation.GuardReadScope) ([]string, error) {
-			selectors, err := local.selectors(t, r)
-			return selectors[:], err
+			selectors := make([]string, len(steps))
+			for _, layout := range layouts {
+				phase := local
+				phase.layout = layout
+				group, err := phase.selectors(t, r)
+				if err != nil {
+					return nil, err
+				}
+				selectors[layout.Before-1], selectors[layout.Material-1], selectors[layout.After-1] = group[0], group[1], group[2]
+			}
+			return selectors, nil
 		},
 	})
 	if err != nil {
@@ -293,8 +310,12 @@ func (f *planFixture) open() request {
 	if err != nil {
 		f.t.Fatal(err)
 	}
+	return f.packet(opened, f.config.Layout)
+}
+
+func (f *planFixture) packet(opened workloadobservation.GuardOpenings, layout workloadobservation.PlanOpeningLayout) request {
 	return request{Version: packetVersion, Proof: f.compact, Openings: workloadobservation.PlanOpeningSet{
-		Before: opened.Openings[0], Material: opened.Openings[1], After: opened.Openings[2],
+		Before: opened.Openings[layout.Before-1], Material: opened.Openings[layout.Material-1], After: opened.Openings[layout.After-1],
 	}}
 }
 

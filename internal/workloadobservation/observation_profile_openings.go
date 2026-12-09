@@ -58,27 +58,14 @@ func (v *ObservationOpeningVerifier) VerifyProfileOpenings(now time.Time, signed
 	metadata workloadgrant.VerifiedSignedMetadata, layout ProfileOpeningLayout,
 	selectors func(ObservationTarget, GuardReadScope) ([2]string, error),
 ) (VerifiedProfileOpenings, error) {
-	owners, ok := v.ProfileOpeningOwners(layout)
-	if !ok || selectors == nil {
+	if selectors == nil {
 		return VerifiedProfileOpenings{}, ErrObservationOpening
 	}
-	after, err := v.verifyOpening(now, signed.After, owners[0], layout.After)
-	if err != nil {
-		return VerifiedProfileOpenings{}, ErrObservationOpening
-	}
-	operation := guardOperationFromMetadata(metadata)
-	if !after.bound.matchesOperation(operation) {
-		return VerifiedProfileOpenings{}, ErrObservationOpening
-	}
-	profile, err := v.verifyOpening(now, signed.Profile, owners[1], layout.Profile)
-	if err != nil || !after.bound.sameOpening(profile.bound) {
-		return VerifiedProfileOpenings{}, ErrObservationOpening
-	}
-	want, err := selectors(profile.Target(), operation.GuardReadScope)
-	if err != nil || want != ([2]string{after.selector, profile.selector}) {
-		return VerifiedProfileOpenings{}, ErrObservationOpening
-	}
-	return VerifiedProfileOpenings{After: after, Profile: profile}, nil
+	_, verified, err := v.VerifyProfileOpeningLayouts(now, signed, metadata, []ProfileOpeningLayout{layout},
+		func(_ ProfileOpeningLayout, target ObservationTarget, read GuardReadScope) ([2]string, error) {
+			return selectors(target, read)
+		})
+	return verified, err
 }
 
 // VerifyClaim verifies the authenticated closing Effect outcome and the

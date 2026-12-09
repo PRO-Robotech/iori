@@ -51,31 +51,14 @@ func (v *ObservationOpeningVerifier) PlanOpeningOwners(layout PlanOpeningLayout)
 func (v *ObservationOpeningVerifier) VerifyPlanOpenings(now time.Time, signed PlanOpeningSet,
 	metadata workloadgrant.VerifiedSignedMetadata, layout PlanOpeningLayout,
 	selectors func(ObservationTarget, GuardReadScope) ([3]string, error)) (VerifiedPlanOpenings, error) {
-	owners, ok := v.PlanOpeningOwners(layout)
-	if !ok || selectors == nil {
+	if selectors == nil {
 		return VerifiedPlanOpenings{}, ErrObservationOpening
 	}
-	first, err := v.verifyOpening(now, signed.Before, owners[0], layout.Before)
-	if err != nil {
-		return VerifiedPlanOpenings{}, ErrObservationOpening
-	}
-	operation := guardOperationFromMetadata(metadata)
-	if !first.bound.matchesOperation(operation) {
-		return VerifiedPlanOpenings{}, ErrObservationOpening
-	}
-	middle, err := v.verifyOpening(now, signed.Material, owners[1], layout.Material)
-	if err != nil || !first.bound.sameOpening(middle.bound) {
-		return VerifiedPlanOpenings{}, ErrObservationOpening
-	}
-	last, err := v.verifyOpening(now, signed.After, owners[2], layout.After)
-	if err != nil || !first.bound.sameOpening(last.bound) {
-		return VerifiedPlanOpenings{}, ErrObservationOpening
-	}
-	want, err := selectors(first.Target(), operation.GuardReadScope)
-	if err != nil || want != ([3]string{first.selector, middle.selector, last.selector}) {
-		return VerifiedPlanOpenings{}, ErrObservationOpening
-	}
-	return VerifiedPlanOpenings{Before: first, Material: middle, After: last}, nil
+	_, verified, err := v.VerifyPlanOpeningLayouts(now, signed, metadata, []PlanOpeningLayout{layout},
+		func(_ PlanOpeningLayout, target ObservationTarget, read GuardReadScope) ([3]string, error) {
+			return selectors(target, read)
+		})
+	return verified, err
 }
 
 // Digest identifies the ordered installed graph and its exact receipt keys.

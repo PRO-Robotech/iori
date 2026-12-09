@@ -6,6 +6,7 @@ package scopedplan
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
@@ -51,21 +52,74 @@ type HandlerConfig struct {
 	Timeout   time.Duration
 }
 
+// HandlerVariant binds a Plan bracket to one exact caller URI and TLS SPKI.
+type HandlerVariant struct {
+	Layout          workloadobservation.PlanOpeningLayout
+	CallerURI       string
+	CallerKeySHA256 [sha256.Size]byte
+}
+
+type handlerPeer struct {
+	key     [sha256.Size]byte
+	layouts []workloadobservation.PlanOpeningLayout
+}
+
 type handler struct {
 	config HandlerConfig
 	scope  planScope
+	peers  map[string]handlerPeer
 }
 
 // NewHandler exposes the scoped Plan read on the installed mTLS reader, with
 // the original Plan reader enrollment for this slot supplied as CallerURI.
 func NewHandler(config HandlerConfig) (http.Handler, error) {
-	scope, err := newPlanScope(config.Key, config.Layout, config.OwnerURI, config.Proofs, config.Openings)
-	if err != nil || !ownerhttp.ValidPeerURI(config.CallerURI) || config.CallerURI == config.OwnerURI ||
+	return newHandler(config, []HandlerVariant{{Layout: config.Layout, CallerURI: config.CallerURI}}, false)
+}
+
+// NewMultiHandler installs disjoint Plan brackets using one reader and signer.
+// The shared config's Layout and CallerURI are supplied by variants instead.
+func NewMultiHandler(config HandlerConfig, variants []HandlerVariant) (http.Handler, error) {
+	if config.Layout != (workloadobservation.PlanOpeningLayout{}) || config.CallerURI != "" {
+		return nil, ErrConfig
+	}
+	return newHandler(config, variants, true)
+}
+
+func newHandler(config HandlerConfig, variants []HandlerVariant, pinRequired bool) (http.Handler, error) {
+	if len(variants) == 0 || len(variants) > workloadobservation.MaxObservationOwnerLayouts ||
 		config.Timeout <= 0 || config.Timeout > vaultkv.MaxOperationTime ||
 		!configured(config.Plans, config.Claims, config.Effect, config.Material, config.Signer) {
 		return nil, ErrConfig
 	}
-	return &handler{config: config, scope: scope}, nil
+	owner := &handler{config: config, peers: make(map[string]handlerPeer)}
+	steps := make(map[uint16]struct{})
+	keys := make(map[[sha256.Size]byte]string)
+	for _, variant := range variants {
+		scope, err := newPlanScope(config.Key, variant.Layout, config.OwnerURI, config.Proofs, config.Openings)
+		if err != nil || !ownerhttp.ValidPeerURI(variant.CallerURI) || variant.CallerURI == config.OwnerURI ||
+			(pinRequired && (variant.CallerKeySHA256 == [sha256.Size]byte{} ||
+				!config.Openings.MatchesReceiptSigner(variant.Layout.Material, config.Signer))) {
+			return nil, ErrConfig
+		}
+		for _, step := range []uint16{variant.Layout.Before, variant.Layout.Material, variant.Layout.After} {
+			if _, exists := steps[step]; exists {
+				return nil, ErrConfig
+			}
+			steps[step] = struct{}{}
+		}
+		peer, exists := owner.peers[variant.CallerURI]
+		if exists && peer.key != variant.CallerKeySHA256 {
+			return nil, ErrConfig
+		}
+		if uri, exists := keys[variant.CallerKeySHA256]; exists && uri != variant.CallerURI {
+			return nil, ErrConfig
+		}
+		keys[variant.CallerKeySHA256] = variant.CallerURI
+		peer.key = variant.CallerKeySHA256
+		peer.layouts = append(peer.layouts, variant.Layout)
+		owner.peers[variant.CallerURI], owner.scope = peer, scope
+	}
+	return owner, nil
 }
 
 func configured(dependencies ...any) bool {
@@ -95,7 +149,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
-	if !h.authorized(r, now) {
+	peer, ok := h.enrolledPeer(r, now)
+	if !ok {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -139,7 +194,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid Plan request", http.StatusBadRequest)
 		return
 	}
-	verified, err := h.scope.verify(time.Now(), packet)
+	verified, err := h.scope.verifyLayouts(time.Now(), packet, peer.layouts)
 	if err != nil {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
@@ -165,12 +220,23 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) authorized(r *http.Request, now time.Time) bool {
+	_, ok := h.enrolledPeer(r, now)
+	return ok
+}
+
+func (h *handler) enrolledPeer(r *http.Request, now time.Time) (handlerPeer, bool) {
 	if r.TLS == nil || len(r.Header.Values("Authorization")) != 0 || !ownerhttp.PeerValidAt(*r.TLS, now) {
-		return false
+		return handlerPeer{}, false
 	}
 	leaf := r.TLS.PeerCertificates[0]
+	if len(leaf.URIs) != 1 || leaf.URIs[0] == nil {
+		return handlerPeer{}, false
+	}
+	uri := leaf.URIs[0].String()
+	peer, found := h.peers[uri]
 	transportKey, _ := leaf.PublicKey.(ed25519.PublicKey)
-	return ownerhttp.MatchesPeerURI(leaf, h.config.CallerURI) && !h.config.Openings.UsesSigningKey(transportKey)
+	return peer, found && ownerhttp.MatchesPeerURI(leaf, uri) && !h.config.Openings.UsesSigningKey(transportKey) &&
+		(peer.key == [sha256.Size]byte{} || (len(leaf.RawSubjectPublicKeyInfo) != 0 && sha256.Sum256(leaf.RawSubjectPublicKeyInfo) == peer.key))
 }
 
 func planUnavailable(w http.ResponseWriter) {
@@ -180,7 +246,7 @@ func planUnavailable(w http.ResponseWriter) {
 func (h *handler) observe(ctx context.Context, packet request, verified verifiedRead) (response, error) {
 	var evidence planEvidence
 	var reserved workloadobservation.ReservedObservationStep
-	target, layout := verified.openings.Material.Target(), h.config.Layout
+	target, layout := verified.openings.Material.Target(), verified.layout
 	before := func(ctx context.Context, _ effectreadback.WorkloadFenceQuery) (effectreadback.WorkloadFenceObservation, error) {
 		result, outcome, err := h.config.Effect.Read(ctx, packet.Openings.Before, target, layout.Before, nil)
 		if err != nil {
