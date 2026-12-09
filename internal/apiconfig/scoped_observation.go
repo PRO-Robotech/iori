@@ -106,6 +106,16 @@ type scopedObservationSlot struct {
 	Target   scopedObservationTarget        `json:"target"`
 	Opening  scopedObservationOpeningConfig `json:"opening"`
 	Guard    *scopedObservationGuardConfig  `json:"guard,omitempty"`
+	Plan     *scopedObservationPlanConfig   `json:"plan,omitempty"`
+}
+
+type scopedObservationDomain struct {
+	scope       workloadobservation.ObservationOpeningScopePin
+	graph       [sha256.Size]byte
+	authority   [sha256.Size]byte
+	coordinator string
+	issuer      string
+	keyID       string
 }
 
 type scopedObservationTarget struct {
@@ -165,11 +175,13 @@ func (c Config) loadScopedObservation(ctx context.Context, loaded apiruntime.Con
 		}
 	}()
 
-	proofKeys := c.scopedObservationProofKeys(loaded, append(credentials, writerConfig.ClientCertificate))
+	credentials = append(credentials, writerConfig.ClientCertificate)
+	proofKeys := c.scopedObservationProofKeys(loaded, credentials)
 	receiptOwners := make(map[string]workloadobservation.ReceiptOwner)
 	slots := make([]apigrpc.ScopedObservationSlot, 0, len(profile.Slots))
 	guards := make([]apiserver.ScopedObservationGuard, 0)
 	deliveryKeys := make(map[string]VaultRoleKey)
+	signedDomains := make(map[scopedObservationDomain]bool)
 	firstOpening := profile.Slots[0].Opening
 	for i, slot := range profile.Slots {
 		scope := slot.Target.pin()
@@ -188,6 +200,13 @@ func (c Config) loadScopedObservation(ctx context.Context, loaded apiruntime.Con
 			return nil, nil, nil, fmt.Errorf("scoped observation slot %d requires a dedicated opening issuer and key", i)
 		}
 
+		domain := scopedObservationDomain{scope: scope, graph: trust.Graph.Digest(), authority: trust.Authority,
+			coordinator: slot.Opening.CoordinatorURI, issuer: trust.Issuer, keyID: trust.KeyID}
+		withGuard := slot.Guard != nil
+		if guarded, seen := signedDomains[domain]; seen && (withGuard || guarded) {
+			return nil, nil, nil, errors.New("scoped observation Guard requires an unambiguous signed slot scope")
+		}
+		signedDomains[domain] = withGuard
 		owner := workloadobservation.ReceiptOwner{Role: workloadobservation.ReceiptEffectRole, Identity: slot.OwnerURI}
 		var foundEffect bool
 		for _, step := range slot.Opening.Steps {
@@ -222,13 +241,46 @@ func (c Config) loadScopedObservation(ctx context.Context, loaded apiruntime.Con
 			}
 			guards = append(guards, guard)
 		}
+		plan, err := slot.loadPlanClaim()
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("scoped observation Plan slot %d: %w", i, err)
+		}
 		slots = append(slots, apigrpc.ScopedObservationSlot{
-			ID: slot.ID, Profile: slot.Profile, Owner: owner, Openings: verifier, Signer: signer, Journal: journal,
+			ID: slot.ID, Profile: slot.Profile, Owner: owner, Openings: verifier, Signer: signer, Journal: journal, Plan: plan,
 		})
 	}
 	for key := range deliveryKeys {
 		if _, used := receiptOwners[key]; used {
 			return nil, nil, nil, errors.New("scoped Guard operation proof and owner receipts require separate signing keys")
+		}
+	}
+	signingPins := make(map[[sha256.Size]byte]bool)
+	for _, certificate := range credentials {
+		if certificate.Leaf != nil {
+			signingPins[sha256.Sum256(certificate.Leaf.RawSubjectPublicKeyInfo)] = true
+		}
+	}
+	for encoded := range proofKeys {
+		if pin, ok := scopedObservationSigningSPKI(encoded); ok {
+			signingPins[pin] = true
+		}
+	}
+	for encoded := range receiptOwners {
+		if pin, ok := scopedObservationSigningSPKI(encoded); ok {
+			signingPins[pin] = true
+		}
+	}
+	for encoded := range deliveryKeys {
+		if pin, ok := scopedObservationSigningSPKI(encoded); ok {
+			signingPins[pin] = true
+		}
+	}
+	if pin, ok := scopedObservationSigningSPKI(firstOpening.PublicKey); ok {
+		signingPins[pin] = true
+	}
+	for _, slot := range slots {
+		if slot.Plan != nil && signingPins[slot.Plan.PeerKeySHA256] {
+			return nil, nil, nil, errors.New("scoped Plan claim TLS key overlaps a signing role")
 		}
 	}
 	return slots, guards, journal.Close, nil

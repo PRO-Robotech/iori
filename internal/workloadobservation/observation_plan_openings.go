@@ -77,3 +77,8 @@ func (v *ObservationOpeningVerifier) VerifyPlanOpenings(now time.Time, signed Pl
 	}
 	return VerifiedPlanOpenings{Before: first, Material: middle, After: last}, nil
 }
+
+// Digest identifies the ordered installed graph and its exact receipt keys.
+func (g *ObservationGraph) Digest() [32]byte {
+	return g.digest
+}

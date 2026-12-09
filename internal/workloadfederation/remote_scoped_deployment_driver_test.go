@@ -112,14 +112,14 @@ func TestRemoteScopedDeploymentGuardDriver(t *testing.T) {
 				},
 			}
 			driver, err := NewRemoteScopedDeploymentGuardDriver(remote, fixture.verifier,
-				func(ctx context.Context, opening workloadobservation.VerifiedGuardOpenings, compacts []string, checked workloadgrant.Request) (
+				func(ctx context.Context, opening workloadobservation.VerifiedGuardOpenings, compacts []string, checked workloadgrant.Request, proof string) (
 					*DeliveryApproval, []workloadobservation.ObservationOutcome, error,
 				) {
 					calls += "read "
 					deadline, ok := ctx.Deadline()
 					if !ok || !deadline.Equal(fixture.deadline) || opening.Len() != len(fixture.outcomes) ||
 						opening.Target().Scope.ProtectedTargetsDigest != req.Approval.ProtectedTargetsDigest ||
-						!slices.Equal(compacts, fixture.signed.Openings) || !slices.Equal(checked.Keys, req.Keys) ||
+						!slices.Equal(compacts, fixture.signed.Openings) || proof != compact || !slices.Equal(checked.Keys, req.Keys) ||
 						checked.Token != req.Token || checked.Approval != req.Approval || checked.Reference != req.Reference {
 						t.Fatal("readback did not receive the locally verified operation and authenticated owner steps")
 					}
@@ -232,7 +232,7 @@ func newRemoteGuardFixture(t *testing.T, effectOnly bool) remoteGuardFixture {
 		Target: &ioriv1.ControllerTargetSummary{Address: &ioriv1.EnvironmentAddress{
 			AccountId: scope.AccountID, ProjectId: scope.ProjectID, ApplicationId: scope.ApplicationID, EnvironmentId: scope.EnvironmentID,
 		}, Mode: "active", Generation: 1, Revision: proto.Int64(2)},
-		Current: &ioriv1.SpecSnapshot{Revision: 2, NormalizationVersion: 1, SpecDigest: req.Approval.Query.MaterialDigest},
+		Current:   &ioriv1.SpecSnapshot{Revision: 2, NormalizationVersion: 1, SpecDigest: req.Approval.Query.MaterialDigest},
 		PlanState: "usable", ProtectedTargetsDigest: digest,
 	}
 	for _, item := range protected {

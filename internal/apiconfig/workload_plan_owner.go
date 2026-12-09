@@ -12,23 +12,25 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/scopedplan"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/workloadplans"
 )
 
 type workloadPlanOwnerConfiguration struct {
-	Version         int                                      `json:"version"`
-	InstallationID  string                                   `json:"installationId"`
-	Timeout         Duration                                 `json:"timeout"`
-	Reader          ControllerListener                       `json:"reader"`
-	Publisher       ControllerListener                       `json:"publisher"`
-	Readers         []effectreadback.WorkloadPlanPeer        `json:"readers"`
-	Provisioners    []effectreadback.WorkloadPlanPeer        `json:"provisioners"`
-	FenceOwners     map[string]ReadOwner                     `json:"fenceOwners"`
-	DirectMaterials map[string]workloadPlanMaterialAuthority `json:"directMaterials,omitempty"`
-	ProtectedJob    *protectedJobPlanOwnerConfiguration      `json:"protectedJob,omitempty"`
-	Database        Database                                 `json:"database"`
-	WAL             WALConfig                                `json:"wal"`
+	Version           int                                      `json:"version"`
+	InstallationID    string                                   `json:"installationId"`
+	Timeout           Duration                                 `json:"timeout"`
+	Reader            ControllerListener                       `json:"reader"`
+	Publisher         ControllerListener                       `json:"publisher"`
+	Readers           []effectreadback.WorkloadPlanPeer        `json:"readers"`
+	Provisioners      []effectreadback.WorkloadPlanPeer        `json:"provisioners"`
+	FenceOwners       map[string]ReadOwner                     `json:"fenceOwners"`
+	DirectMaterials   map[string]workloadPlanMaterialAuthority `json:"directMaterials,omitempty"`
+	ProtectedJob      *protectedJobPlanOwnerConfiguration      `json:"protectedJob,omitempty"`
+	ScopedObservation *scopedWorkloadPlanConfig                `json:"scopedObservation,omitempty"`
+	Database          Database                                 `json:"database"`
+	WAL               WALConfig                                `json:"wal"`
 }
 
 // OpenWorkloadPlanOwner prepares the external authority for immutable plans.
@@ -56,7 +58,7 @@ func OpenWorkloadPlanOwner(ctx context.Context, path string) (reader, publisher 
 		return nil, nil, nil, err
 	}
 	if cfg.ProtectedJob != nil {
-		if len(cfg.Readers)+len(cfg.Provisioners)+len(cfg.FenceOwners)+len(cfg.DirectMaterials) != 0 {
+		if cfg.ScopedObservation != nil || len(cfg.Readers)+len(cfg.Provisioners)+len(cfg.FenceOwners)+len(cfg.DirectMaterials) != 0 {
 			return nil, nil, nil, errors.New("protected Job plan owner requires dedicated listeners and database credentials")
 		}
 		cleanup, err := cfg.openProtectedJob(ctx, reader, publisher)
@@ -93,6 +95,21 @@ func OpenWorkloadPlanOwner(ctx context.Context, path string) (reader, publisher 
 	if err != nil {
 		plans.Close()
 		return nil, nil, nil, err
+	}
+	if profile := cfg.ScopedObservation; profile != nil {
+		scoped, err := cfg.openScopedPlanOwner(reader, publisher, plans, directMaterials[profile.Target.WorkloadTargetID], budget)
+		if err != nil {
+			plans.Close()
+			return nil, nil, nil, err
+		}
+		ordinary := reader.Handler
+		reader.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == scopedplan.Path {
+				scoped.ServeHTTP(w, r)
+				return
+			}
+			ordinary.ServeHTTP(w, r)
+		})
 	}
 	return reader, publisher, plans.Close, nil
 }

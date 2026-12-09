@@ -547,6 +547,14 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-plan-owner 
 
 При переходе на проверку физической версии KV v2 остановите выпуск Pod по старым профилям. Подтвердите незавершённые публикации точным повтором у прежнего владельца планов и дождитесь штатного вывода Pod и завершения финализаторов под прежним admission. Обновите владельца планов, рендер, admission и launcher согласованным набором. Возобновите назначения с утверждённым `vaultKvVersion` для каждой привязки. Утверждённые ранее планы сохраняют исходные байты. Для профилей с пустым `render` дополнительное поле не требуется.
 
+#### Подписанное чтение Deployment Plan
+
+В `scopedObservation` владельца планов задайте `slot`, точный `target` и `opening` из записи API для этого слота. В `layout` укажите три номера шагов `before`, `material`, `after`. Первый и последний принадлежат одному Effect Owner. `material` зависит от `before`, а `after` от `material`. Положите отдельный 32-байтовый seed в `receipt.seedFile`. Его открытый ключ, `receipt.ownerUri` и `receipt.keyId` совпадают с настройками шага `material`. В `guardPeerUri` укажите отдельный mTLS URI Guard для соединения с Plan. Запись `readers` допускает этот URI к точным аккаунту, проекту и физической цели.
+
+В `effectOwnerId` укажите `ownerId` физического владельца. `effect` закрепляет его reader-вход, а `coordinator` — приватный mTLS-вход Iori. У каждого соединения свой клиентский TLS-профиль. В Effect Owner добавьте URI клиента Plan в `scopedObservation.callers` только для шагов `before` и `after`. В API `runtime.scopedObservation.slots[].plan` укажите URI клиента Plan из `coordinator.tls` в `peerUri`, его SHA-256 от DER SubjectPublicKeyInfo в `peerKeySha256` и URI подписанта шага в `ownerUri`. Этот профиль допускает только к `POST /internal/v1/workload-observation/plan/claim`.
+
+В `proof` укажите `profileId`, `profileDigest`, `audience` и открытый ключ подписанта доставки. Закрепите те же `vaultOrigin`, `vaultNamespace`, `kvMount`, `vaultAudience` и `kanameIssuer`, что в профиле проверяемой workload-операции. В конфигурации Vault Guard заполните `scopedObservation.plan.owner` адресом и выделенной TLS-парой Plan reader. В `scopedObservation.plan.layout` скопируйте номера трёх шагов. Guard передаёт исходное подписанное доказательство и три открытия в `POST /v1/scoped-workload-plan-observation`. Plan возвращает подтверждённый план и квитанции после второго чтения ограждения. Подмена окна, несовпадение ограждения и неопределённый readback закрывают этот запрос.
+
 ### Внешний исполнитель Deployment D6
 
 Подготовьте отдельную базу PostgreSQL с авторизованным primary, синхронной копией и владельцем границы WAL. Примените `contracts/workload-fence.sql` из проверенного пакета. Создайте login-роль в группе `iori_workload_fence_runtime` и выдайте группе `EXECUTE` на `pg_catalog.pg_control_system()` в этой базе. Исполнитель проверяет права, индексы, ссылки и триггеры при подключении.

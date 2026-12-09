@@ -62,6 +62,19 @@ func TestInstalledScopedGuardPinsDedicatedProfileAndDeliveryProof(t *testing.T) 
 		t.Fatal("Guard did not use its exact slot, verifier and stock journal")
 	}
 
+	t.Run("same signed scope under another slot", func(t *testing.T) {
+		other := *slot
+		other.ID, other.Guard = "aliased-slot", nil
+		options := *config.Runtime.ScopedObservation
+		options.Slots = []scopedObservationSlot{other, *slot}
+		input := config
+		input.Runtime.ScopedObservation = &options
+		if effects, guards, release, err := input.loadScopedObservation(t.Context(), loaded); err == nil ||
+			!strings.Contains(err.Error(), "unambiguous signed slot scope") || len(effects) != 0 || len(guards) != 0 || release != nil {
+			t.Fatalf("duplicate immutable signed scope was not rejected: %v", err)
+		}
+	})
+
 	for _, tc := range []struct {
 		name   string
 		change func(*scopedObservationGuardConfig)

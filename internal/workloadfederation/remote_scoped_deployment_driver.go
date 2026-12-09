@@ -24,10 +24,11 @@ type RemoteScopedDeploymentCoordinator interface {
 // RemoteScopedDeploymentReadback performs the installed physical reads for the
 // authenticated opening and verifies the complete typed results. The signed
 // step openings correspond to the indexed steps of the verified batch. The
-// callback constructs the current approval and signed outcomes from those
+// compact proof lets an independent owner verify the exact operation without
+// receiving the Guard's locally authenticated credential. The callback constructs the current approval and signed outcomes from those
 // reads, or returns exactly ErrApprovalDenied for a confirmed live denial.
 type RemoteScopedDeploymentReadback func(ctx context.Context, opening workloadobservation.VerifiedGuardOpenings,
-	signedSteps []string, req workloadgrant.Request,
+	signedSteps []string, req workloadgrant.Request, compactProof string,
 ) (*DeliveryApproval, []workloadobservation.ObservationOutcome, error)
 
 // NewRemoteScopedDeploymentGuardDriver installs the complete scoped Deployment
@@ -68,7 +69,7 @@ func NewRemoteScopedDeploymentGuardDriver(coordinator RemoteScopedDeploymentCoor
 		}
 		readRequest := req
 		readRequest.Keys = slices.Clone(req.Keys)
-		current, outcomes, err := readback(ctx, opening, signed.Openings, readRequest)
+		current, outcomes, err := readback(ctx, opening, signed.Openings, readRequest, compact)
 		if !live() {
 			return 0, ErrApprovalUnavailable
 		}
