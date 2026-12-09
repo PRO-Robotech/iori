@@ -1,0 +1,303 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package walauthority
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
+
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+)
+
+const (
+	observationWindow = 3 * time.Second
+	observationLease  = 4
+	observationSlots  = 8
+	observationSteps  = 48
+)
+
+var (
+	ErrObservationInvalid     = errors.New("invalid workload observation")
+	ErrObservationConflict    = errors.New("workload observation no longer available")
+	ErrObservationUnavailable = errors.New("workload observation quorum unavailable")
+)
+
+// ObservationOpening is input checked by the observation service. The scope
+// digest binds the installed step graph and authenticated target. Partition
+// is the digest of the ordinary request-quota scope within this installation.
+type ObservationOpening struct {
+	Partition   [sha256.Size]byte
+	ScopeDigest [sha256.Size]byte
+	Slot        uint8
+	Steps       uint16
+	Deadline    time.Time
+}
+
+type ObservationWindow struct {
+	ObservationOpening
+	ID                uuid.UUID
+	AdmissionRevision uint64
+	LeaseID           int64
+}
+
+// ObservationClaim is returned only after a positive quorum reply. The reader
+// must wait for that reply before doing I/O. ClaimedAt bounds the opening of
+// the CAS request and the nonce binds the receipt to its successful claim.
+type ObservationClaim struct {
+	Step      uint16
+	Nonce     uuid.UUID
+	Binding   [sha256.Size]byte
+	ClaimedAt time.Time
+}
+
+// EtcdObservationJournal needs a dedicated writer for a disjoint installation
+// prefix and read access to the exact WAL key. The deployment grants the etcd
+// privileges. After an ambiguous write, the service opens a fresh observation.
+type EtcdObservationJournal struct {
+	reader *EtcdAdmissionReader
+	prefix string
+	slots  uint8
+	now    func() time.Time
+
+	admission func(context.Context) (Admission, error)
+	grant     func(context.Context) (int64, error)
+	txn       func(context.Context, *etcdserverpb.TxnRequest, uint64) (bool, error)
+}
+
+func NewEtcdObservationJournal(config EtcdConfig, prefix string, slots uint8) (*EtcdObservationJournal, error) {
+	if !validEtcdKey(prefix) || len(prefix)+128 > maxEtcdKeyBytes || prefix == config.Key ||
+		strings.HasPrefix(prefix, config.Key+"/") || strings.HasPrefix(config.Key, prefix+"/") ||
+		slots == 0 || slots > observationSlots {
+		return nil, ErrObservationInvalid
+	}
+	reader, err := NewEtcdAdmissionReader(config)
+	if err != nil {
+		return nil, ErrObservationInvalid
+	}
+	j := &EtcdObservationJournal{reader: reader, prefix: prefix, slots: slots, now: time.Now}
+	j.admission = func(ctx context.Context) (Admission, error) {
+		return reader.CurrentAdmission(ctx, config.InstallationID)
+	}
+	j.grant, j.txn = j.grantLease, j.transact
+	return j, nil
+}
+
+func (j *EtcdObservationJournal) Close() error { return j.reader.Close() }
+
+// Begin atomically occupies a quota slot, under the current WAL admission.
+func (j *EtcdObservationJournal) Begin(ctx context.Context, opening ObservationOpening) (ObservationWindow, error) {
+	if !j.validOpening(opening, j.now()) {
+		return ObservationWindow{}, ErrObservationInvalid
+	}
+	ctx, cancel := context.WithDeadline(ctx, opening.Deadline)
+	defer cancel()
+	admission, err := j.admission(ctx)
+	if err != nil || !admission.validGrant() || !validObservationRevision(admission.Revision) {
+		return ObservationWindow{}, ErrObservationUnavailable
+	}
+	id, err := uuid.NewRandom()
+	if err != nil {
+		return ObservationWindow{}, ErrObservationUnavailable
+	}
+	lease, err := j.grant(ctx)
+	if err != nil || lease <= 0 {
+		return ObservationWindow{}, ErrObservationUnavailable
+	}
+	window := ObservationWindow{ObservationOpening: opening, ID: id,
+		AdmissionRevision: admission.Revision, LeaseID: lease}
+	slot := j.windowKey(window)
+	if err := j.commit(ctx, window, []*etcdserverpb.Compare{observationVersion(slot, 0)}, slot, openingValue(window)); err != nil {
+		return ObservationWindow{}, err
+	}
+	return window, nil
+}
+
+// Claim reserves one admitted step. The service verifies the required
+// predecessor receipts before supplying their exact persisted claims.
+func (j *EtcdObservationJournal) Claim(ctx context.Context, window ObservationWindow, step uint16,
+	binding [sha256.Size]byte, predecessors []ObservationClaim) (ObservationClaim, error) {
+	now := j.now().UTC()
+	if !j.validWindow(window, now) || step == 0 || step > window.Steps || binding == ([sha256.Size]byte{}) ||
+		len(predecessors) >= int(step) {
+		return ObservationClaim{}, ErrObservationInvalid
+	}
+	ctx, cancel := context.WithDeadline(ctx, window.Deadline)
+	defer cancel()
+	comparisons := j.windowComparisons(window)
+	seen := make(map[uint16]bool, len(predecessors))
+	for _, claim := range predecessors {
+		if !validObservationClaim(claim, window) || claim.Step >= step || seen[claim.Step] {
+			return ObservationClaim{}, ErrObservationInvalid
+		}
+		seen[claim.Step] = true
+		comparisons = append(comparisons, observationValue(j.claimKey(window, claim.Step), claimValue(claim)))
+	}
+	nonce, err := uuid.NewRandom()
+	if err != nil {
+		return ObservationClaim{}, ErrObservationUnavailable
+	}
+	claim := ObservationClaim{Step: step, Nonce: nonce, Binding: binding, ClaimedAt: now}
+	key := j.claimKey(window, step)
+	comparisons = append(comparisons, observationVersion(key, 0))
+	if err := j.commit(ctx, window, comparisons, key, claimValue(claim)); err != nil {
+		return ObservationClaim{}, err
+	}
+	return claim, nil
+}
+
+// SealOnce closes the complete ordered claims after the service has checked
+// their signed results. Only the winning attempt may proceed with a close.
+func (j *EtcdObservationJournal) SealOnce(ctx context.Context, window ObservationWindow, claims []ObservationClaim,
+	result [sha256.Size]byte) error {
+	if !j.validWindow(window, j.now()) || len(claims) != int(window.Steps) || result == ([sha256.Size]byte{}) {
+		return ErrObservationInvalid
+	}
+	ctx, cancel := context.WithDeadline(ctx, window.Deadline)
+	defer cancel()
+	comparisons := j.windowComparisons(window)
+	for i, claim := range claims {
+		if claim.Step != uint16(i+1) || !validObservationClaim(claim, window) {
+			return ErrObservationInvalid
+		}
+		comparisons = append(comparisons, observationValue(j.claimKey(window, claim.Step), claimValue(claim)))
+	}
+	return j.commit(ctx, window, comparisons, j.sealKey(window), fmt.Appendf(nil, "%x", result))
+}
+
+func (j *EtcdObservationJournal) validOpening(opening ObservationOpening, now time.Time) bool {
+	return opening.Partition != ([sha256.Size]byte{}) && opening.ScopeDigest != ([sha256.Size]byte{}) &&
+		opening.Slot < j.slots && opening.Steps > 0 && opening.Steps <= observationSteps &&
+		opening.Deadline.Equal(time.UnixMilli(opening.Deadline.UnixMilli())) &&
+		now.Before(opening.Deadline) && !opening.Deadline.After(now.Add(observationWindow))
+}
+
+func (j *EtcdObservationJournal) validWindow(window ObservationWindow, now time.Time) bool {
+	return j.validOpening(window.ObservationOpening, now) && window.ID.Version() == 4 &&
+		window.ID.Variant() == uuid.RFC4122 && validObservationRevision(window.AdmissionRevision) && window.LeaseID > 0
+}
+
+func validObservationRevision(revision uint64) bool {
+	return revision > 0 && revision <= math.MaxInt64
+}
+
+func validObservationClaim(claim ObservationClaim, window ObservationWindow) bool {
+	return claim.Step > 0 && claim.Step <= window.Steps && claim.Nonce.Version() == 4 &&
+		claim.Nonce.Variant() == uuid.RFC4122 && claim.Binding != ([sha256.Size]byte{}) &&
+		!claim.ClaimedAt.Before(window.Deadline.Add(-observationWindow)) && claim.ClaimedAt.Before(window.Deadline)
+}
+
+func (j *EtcdObservationJournal) windowKey(window ObservationWindow) string {
+	return fmt.Sprintf("%s/%x/%d", j.prefix, window.Partition, window.Slot)
+}
+
+func (j *EtcdObservationJournal) claimKey(window ObservationWindow, step uint16) string {
+	return fmt.Sprintf("%s/%s/claims/%d", j.windowKey(window), window.ID, step)
+}
+
+func (j *EtcdObservationJournal) sealKey(window ObservationWindow) string {
+	return fmt.Sprintf("%s/%s/seal", j.windowKey(window), window.ID)
+}
+
+func openingValue(window ObservationWindow) []byte {
+	return fmt.Appendf(nil, "%s/%x/%d/%d/%d/%d", window.ID, window.ScopeDigest, window.Steps,
+		window.Deadline.UnixMilli(), window.AdmissionRevision, window.LeaseID)
+}
+
+func claimValue(claim ObservationClaim) []byte {
+	return fmt.Appendf(nil, "%s/%x/%s", claim.Nonce, claim.Binding, claim.ClaimedAt.UTC().Format(time.RFC3339Nano))
+}
+
+func (j *EtcdObservationJournal) windowComparisons(window ObservationWindow) []*etcdserverpb.Compare {
+	return []*etcdserverpb.Compare{
+		observationValue(j.windowKey(window), openingValue(window)), observationVersion(j.sealKey(window), 0),
+	}
+}
+
+func observationValue(key string, value []byte) *etcdserverpb.Compare {
+	return &etcdserverpb.Compare{Key: []byte(key), Target: etcdserverpb.Compare_VALUE,
+		Result: etcdserverpb.Compare_EQUAL, TargetUnion: &etcdserverpb.Compare_Value{Value: value}}
+}
+
+func observationVersion(key string, version int64) *etcdserverpb.Compare {
+	return &etcdserverpb.Compare{Key: []byte(key), Target: etcdserverpb.Compare_VERSION,
+		Result: etcdserverpb.Compare_EQUAL, TargetUnion: &etcdserverpb.Compare_Version{Version: version}}
+}
+
+func (j *EtcdObservationJournal) commit(ctx context.Context, window ObservationWindow,
+	comparisons []*etcdserverpb.Compare, key string, value []byte) error {
+	if ctx.Err() != nil || !j.now().Before(window.Deadline) {
+		return ErrObservationUnavailable
+	}
+	comparisons = append(comparisons, &etcdserverpb.Compare{Key: []byte(j.reader.key), Target: etcdserverpb.Compare_MOD,
+		Result: etcdserverpb.Compare_EQUAL, TargetUnion: &etcdserverpb.Compare_ModRevision{ModRevision: int64(window.AdmissionRevision)}})
+	request := &etcdserverpb.TxnRequest{
+		Compare: comparisons,
+		Success: []*etcdserverpb.RequestOp{{Request: &etcdserverpb.RequestOp_RequestPut{
+			RequestPut: &etcdserverpb.PutRequest{Key: []byte(key), Value: value, Lease: window.LeaseID},
+		}}},
+	}
+	applied, err := j.txn(ctx, request, window.AdmissionRevision)
+	if err != nil || ctx.Err() != nil || !j.now().Before(window.Deadline) {
+		return ErrObservationUnavailable
+	}
+	if !applied {
+		return ErrObservationConflict
+	}
+	return nil
+}
+
+func (j *EtcdObservationJournal) grantLease(ctx context.Context) (int64, error) {
+	member := j.reader.members[j.reader.preferred.Load()]
+	ctx, stop := context.WithTimeout(metadata.NewOutgoingContext(ctx, nil), j.reader.timeout)
+	defer stop()
+	var remote peer.Peer
+	response, err := etcdserverpb.NewLeaseClient(member.conn).LeaseGrant(ctx,
+		&etcdserverpb.LeaseGrantRequest{TTL: observationLease}, grpc.Peer(&remote))
+	if err != nil || response == nil || response.ID <= 0 || response.TTL < observationLease || response.Error != "" ||
+		!j.acceptedResponse(ctx, member, response.Header, remote) {
+		return 0, ErrObservationUnavailable
+	}
+	return response.ID, nil
+}
+
+func (j *EtcdObservationJournal) transact(ctx context.Context, request *etcdserverpb.TxnRequest, revision uint64) (bool, error) {
+	member := j.reader.members[j.reader.preferred.Load()]
+	ctx, stop := context.WithTimeout(metadata.NewOutgoingContext(ctx, nil), j.reader.timeout)
+	defer stop()
+	var remote peer.Peer
+	response, err := etcdserverpb.NewKVClient(member.conn).Txn(ctx, request, grpc.Peer(&remote))
+	if err != nil || response == nil || !j.acceptedResponse(ctx, member, response.Header, remote) ||
+		response.Header.Revision < int64(revision) {
+		return false, ErrObservationUnavailable
+	}
+	if !response.Succeeded && len(response.Responses) == 0 {
+		return false, nil
+	}
+	if !response.Succeeded || len(response.Responses) != 1 || response.Responses[0].GetResponsePut() == nil ||
+		response.Header.Revision <= int64(revision) {
+		return false, ErrObservationUnavailable
+	}
+	return true, nil
+}
+
+func (j *EtcdObservationJournal) acceptedResponse(ctx context.Context, member etcdMember,
+	header *etcdserverpb.ResponseHeader, remote peer.Peer) bool {
+	now := j.now()
+	tlsInfo, ok := remote.AuthInfo.(credentials.TLSInfo)
+	return ctx.Err() == nil && header != nil && header.ClusterId == j.reader.clusterID &&
+		header.MemberId == member.id && header.RaftTerm != 0 && ok &&
+		ownerhttp.PeerValidAt(tlsInfo.State, now) && ownerhttp.CertificateChainValidAt(j.reader.clientChain, now)
+}

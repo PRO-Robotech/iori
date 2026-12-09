@@ -1,0 +1,167 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package walauthority
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
+)
+
+func testOpening() ObservationOpening {
+	return ObservationOpening{
+		Partition:   sha256.Sum256([]byte("account/project/controller")),
+		ScopeDigest: sha256.Sum256([]byte("installed guard graph")),
+		Steps:       2,
+		Deadline:    time.Now().Add(3 * time.Second).UTC().Truncate(time.Millisecond),
+	}
+}
+
+type observationQuorum struct {
+	mu        sync.Mutex
+	admission Admission
+	values    map[string][]byte
+	nextLease int64
+	loseReply bool
+}
+
+func newObservationQuorum() *observationQuorum {
+	return &observationQuorum{admission: testAdmission(), values: make(map[string][]byte)}
+}
+
+func (q *observationQuorum) journal() *EtcdObservationJournal {
+	return &EtcdObservationJournal{
+		reader: &EtcdAdmissionReader{key: testAdmissionKey}, prefix: "/iori-test/observation",
+		slots: 2, now: time.Now,
+		admission: func(context.Context) (Admission, error) {
+			q.mu.Lock()
+			defer q.mu.Unlock()
+			return q.admission, nil
+		},
+		grant: func(context.Context) (int64, error) {
+			q.mu.Lock()
+			defer q.mu.Unlock()
+			q.nextLease++
+			return q.nextLease, nil
+		},
+		txn: func(_ context.Context, request *etcdserverpb.TxnRequest, _ uint64) (bool, error) {
+			q.mu.Lock()
+			defer q.mu.Unlock()
+			for _, c := range request.Compare {
+				key := string(c.Key)
+				value, present := q.values[key]
+				switch c.Target {
+				case etcdserverpb.Compare_VALUE:
+					if !present || !bytes.Equal(value, c.GetValue()) {
+						return false, nil
+					}
+				case etcdserverpb.Compare_VERSION:
+					if present || c.GetVersion() != 0 {
+						return false, nil
+					}
+				case etcdserverpb.Compare_MOD:
+					if key != testAdmissionKey || uint64(c.GetModRevision()) != q.admission.Revision {
+						return false, nil
+					}
+				default:
+					return false, errors.New("unexpected comparison")
+				}
+			}
+			put := request.Success[0].GetRequestPut()
+			if put.Lease <= 0 {
+				return false, errors.New("record without lease")
+			}
+			q.values[string(put.Key)] = bytes.Clone(put.Value)
+			if q.loseReply {
+				q.loseReply = false
+				return false, context.DeadlineExceeded
+			}
+			return true, nil
+		},
+	}
+}
+
+func TestEtcdObservationClaimsAndSealOnce(t *testing.T) {
+	q := newObservationQuorum()
+	first, second := q.journal(), q.journal()
+	opening := testOpening()
+	window, err := first.Begin(t.Context(), opening)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.Begin(t.Context(), opening); !errors.Is(err, ErrObservationConflict) {
+		t.Fatalf("second window in the same slot: %v", err)
+	}
+	input := sha256.Sum256([]byte("typed step input"))
+	var wg sync.WaitGroup
+	winners := make(chan ObservationClaim, 2)
+	for _, journal := range []*EtcdObservationJournal{first, second} {
+		wg.Go(func() {
+			claim, err := journal.Claim(t.Context(), window, 1, input, nil)
+			if err == nil {
+				winners <- claim
+			} else if !errors.Is(err, ErrObservationConflict) {
+				t.Errorf("concurrent claim: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	if len(winners) != 1 {
+		t.Fatalf("got %d winners for one claim", len(winners))
+	}
+	one := <-winners
+	wrong := one
+	wrong.Binding = sha256.Sum256([]byte("different binding"))
+	if _, err := second.Claim(t.Context(), window, 2, input, []ObservationClaim{wrong}); !errors.Is(err, ErrObservationConflict) {
+		t.Fatalf("substituted predecessor: %v", err)
+	}
+	two, err := second.Claim(t.Context(), window, 2, input, []ObservationClaim{one})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.SealOnce(t.Context(), window, []ObservationClaim{one}, input); !errors.Is(err, ErrObservationInvalid) {
+		t.Fatalf("incomplete seal: %v", err)
+	}
+	claims := []ObservationClaim{one, two}
+	if err := second.SealOnce(t.Context(), window, claims, input); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.SealOnce(t.Context(), window, claims, input); !errors.Is(err, ErrObservationConflict) {
+		t.Fatalf("second seal: %v", err)
+	}
+}
+
+func TestEtcdObservationClosesOnUnknownWriteAndChangedAdmission(t *testing.T) {
+	q := newObservationQuorum()
+	first, second := q.journal(), q.journal()
+	opening := testOpening()
+	window, err := first.Begin(t.Context(), opening)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := sha256.Sum256([]byte("typed step input"))
+	q.loseReply = true
+	claim, err := first.Claim(t.Context(), window, 1, input, nil)
+	if !errors.Is(err, ErrObservationUnavailable) || claim != (ObservationClaim{}) {
+		t.Fatalf("unknown write returned %v, %v", claim, err)
+	}
+	if _, err := second.Claim(t.Context(), window, 1, input, nil); !errors.Is(err, ErrObservationConflict) {
+		t.Fatalf("lost confirmation could replay the claim: %v", err)
+	}
+	q.admission.Revision++
+	q.admission.Generation++
+	if _, err := second.Claim(t.Context(), window, 2, input, nil); !errors.Is(err, ErrObservationConflict) {
+		t.Fatalf("old WAL admission could advance the observation: %v", err)
+	}
+	second.now = func() time.Time { return window.Deadline }
+	if _, err := second.Claim(t.Context(), window, 2, input, nil); !errors.Is(err, ErrObservationInvalid) {
+		t.Fatalf("expired observation: %v", err)
+	}
+}
