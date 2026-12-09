@@ -223,21 +223,52 @@ func (b BoundObservation) Claim(ctx context.Context, journal ObservationClaimJou
 		return ReservedObservationStep{}, walauthority.ErrObservationInvalid
 	}
 	plan := b.prepared.graph.steps[step-1]
-	if actor != plan.Verifier.owner || selector != b.prepared.selectors[step-1] || len(predecessors) != len(plan.Predecessors) {
+	if actor != plan.Verifier.owner || selector != b.prepared.selectors[step-1] {
 		return ReservedObservationStep{}, walauthority.ErrObservationInvalid
+	}
+	required, ok := b.verifyPredecessorBinding(now, step, predecessors)
+	if !ok {
+		return ReservedObservationStep{}, walauthority.ErrObservationInvalid
+	}
+	claim, err := journal.Claim(ctx, b.window, step, required.binding, required.claims)
+	if err != nil {
+		return ReservedObservationStep{}, err
+	}
+	if claim.Step != step || claim.Binding != required.binding || !jwsv1.ValidJTI(claim.Nonce.String()) ||
+		claim.ClaimedAt.Before(required.latest) || !claim.ClaimedAt.Before(b.window.Deadline) {
+		return ReservedObservationStep{}, walauthority.ErrObservationUnavailable
+	}
+	return ReservedObservationStep{Claim: claim, Slot: b.receiptSlot(claim)}, nil
+}
+
+type observationPredecessorBinding struct {
+	binding [sha256.Size]byte
+	claims  []walauthority.ObservationClaim
+	latest  time.Time
+}
+
+func (b BoundObservation) verifyPredecessorBinding(now time.Time, step uint16,
+	predecessors []ObservationOutcome,
+) (observationPredecessorBinding, bool) {
+	if !b.prepared.live(now) || step == 0 || step > b.window.Steps {
+		return observationPredecessorBinding{}, false
+	}
+	required := b.prepared.graph.steps[step-1].Predecessors
+	if len(predecessors) != len(required) {
+		return observationPredecessorBinding{}, false
 	}
 	outcomes, ok := b.indexOutcomes(predecessors)
 	if !ok {
-		return ReservedObservationStep{}, walauthority.ErrObservationInvalid
+		return observationPredecessorBinding{}, false
 	}
 	digests := make([][sha256.Size]byte, b.window.Steps+1)
 	claims := make([]walauthority.ObservationClaim, 0, len(predecessors))
 	latest := b.prepared.scope.OpenedAt
-	for _, predecessor := range plan.Predecessors {
+	for _, predecessor := range required {
 		outcome := outcomes[predecessor]
 		digest, ok := b.verifyOutcome(now, outcome)
 		if !ok {
-			return ReservedObservationStep{}, walauthority.ErrObservationInvalid
+			return observationPredecessorBinding{}, false
 		}
 		digests[predecessor] = digest
 		claims = append(claims, outcome.Claim)
@@ -245,16 +276,7 @@ func (b BoundObservation) Claim(ctx context.Context, journal ObservationClaimJou
 			latest = outcome.MeasuredAt
 		}
 	}
-	binding := b.stepBinding(step, digests)
-	claim, err := journal.Claim(ctx, b.window, step, binding, claims)
-	if err != nil {
-		return ReservedObservationStep{}, err
-	}
-	if claim.Step != step || claim.Binding != binding || !jwsv1.ValidJTI(claim.Nonce.String()) ||
-		claim.ClaimedAt.Before(latest) || !claim.ClaimedAt.Before(b.window.Deadline) {
-		return ReservedObservationStep{}, walauthority.ErrObservationUnavailable
-	}
-	return ReservedObservationStep{Claim: claim, Slot: b.receiptSlot(claim)}, nil
+	return observationPredecessorBinding{binding: b.stepBinding(step, digests), claims: claims, latest: latest}, true
 }
 
 // SealedObservation позволяет победителю CAS сверить назначение после штатного

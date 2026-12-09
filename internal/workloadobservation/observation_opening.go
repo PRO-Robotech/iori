@@ -173,6 +173,31 @@ func (o VerifiedObservationOpening) Owner() ReceiptOwner { return o.owner }
 
 func (o VerifiedObservationOpening) SelectorDigest() string { return o.selector }
 
+// SameWindow compares the full authenticated window and its installed selectors.
+func (o VerifiedObservationOpening) SameWindow(other VerifiedObservationOpening) bool {
+	return o.step != 0 && other.step != 0 && o.bound.sameOpening(other.bound)
+}
+
+// VerifyPredecessors authenticates the complete direct dependency of the step.
+func (o VerifiedObservationOpening) VerifyPredecessors(now time.Time, predecessors []ObservationOutcome) error {
+	if _, ok := o.bound.verifyPredecessorBinding(now, o.step, predecessors); !ok {
+		return ErrObservationReservation
+	}
+	return nil
+}
+
+// VerifyClaim binds the claim to the verified step and exact predecessor receipts.
+func (o VerifiedObservationOpening) VerifyClaim(now time.Time, predecessors []ObservationOutcome,
+	claim walauthority.ObservationClaim,
+) error {
+	required, ok := o.bound.verifyPredecessorBinding(now, o.step, predecessors)
+	if !ok || claim.Step != o.step || claim.Binding != required.binding || !jwsv1.ValidJTI(claim.Nonce.String()) ||
+		claim.ClaimedAt.Before(required.latest) || claim.ClaimedAt.After(now) || !claim.ClaimedAt.Before(o.Deadline()) {
+		return ErrObservationReservation
+	}
+	return nil
+}
+
 // VerifyOutcome checks the addressed step's signed result. The caller
 // derives the outcome digest from the complete typed owner response.
 func (o VerifiedObservationOpening) VerifyOutcome(now time.Time, outcome ObservationOutcome) error {
@@ -190,6 +215,14 @@ func (o VerifiedObservationOpening) VerifyOutcome(now time.Time, outcome Observa
 func (o VerifiedObservationOpening) Claim(ctx context.Context, journal ObservationClaimJournal, now time.Time,
 	predecessors []ObservationOutcome) (ReservedObservationStep, error) {
 	return o.bound.Claim(ctx, journal, now, o.owner, o.step, o.selector, predecessors)
+}
+
+// StepOwner returns an addressed owner from the installed trusted graph.
+func (v *ObservationOpeningVerifier) StepOwner(step uint16) (ReceiptOwner, bool) {
+	if v == nil || v.trust.Graph == nil || step == 0 || int(step) > len(v.trust.Graph.steps) {
+		return ReceiptOwner{}, false
+	}
+	return v.trust.Graph.steps[step-1].Verifier.owner, true
 }
 
 // Verify принимает идентичность владельца из установленного профиля,

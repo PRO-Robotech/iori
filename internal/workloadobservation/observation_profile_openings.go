@@ -9,7 +9,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 	"github.com/PRO-Robotech/iori/internal/workloadgrant"
 )
@@ -89,22 +88,11 @@ func (o VerifiedProfileOpenings) VerifyClaim(now time.Time, after ObservationOut
 	profile := o.Profile
 	bound := profile.bound
 	if o.After.step == 0 || o.After.step != after.Claim.Step || o.After.owner.Role != ReceiptEffectRole ||
-		profile.step <= o.After.step || profile.step != claim.Step || profile.owner.Role != ReceiptProfileRole ||
-		!bound.prepared.live(now) || !bound.sameOpening(o.After.bound) ||
-		!slices.Equal(bound.prepared.graph.steps[profile.step-1].Predecessors, []uint16{o.After.step}) ||
-		!jwsv1.ValidJTI(claim.Nonce.String()) || claim.ClaimedAt.Before(after.MeasuredAt) || claim.ClaimedAt.After(now) {
+		profile.step <= o.After.step || profile.owner.Role != ReceiptProfileRole || !profile.SameWindow(o.After) ||
+		!slices.Equal(bound.prepared.graph.steps[profile.step-1].Predecessors, []uint16{o.After.step}) {
 		return ErrObservationReservation
 	}
-	digest, ok := bound.verifyOutcome(now, after)
-	if !ok {
-		return ErrObservationReservation
-	}
-	digests := make([][sha256.Size]byte, bound.window.Steps+1)
-	digests[o.After.step] = digest
-	if claim.Binding != bound.stepBinding(profile.step, digests) {
-		return ErrObservationReservation
-	}
-	return nil
+	return profile.VerifyClaim(now, []ObservationOutcome{after}, claim)
 }
 
 // MatchesReceiptSigner checks whether the signer holds the configured key and
