@@ -24,29 +24,55 @@ import (
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
 
+const (
+	nativeDeploymentInstallation  = "installation-a"
+	nativeDeploymentVaultAudience = "urn:iori:vault:profile-11"
+)
+
 // TestNativeDeploymentProjectionPostgresJoin keeps the native ACL instance
 // alive across the external rendered Deployment and PostgreSQL Plan join.
 // The projection journal uses real PostgreSQL with the isolated WAL fixture.
 func TestNativeDeploymentProjectionPostgresJoin(t *testing.T) {
 	executable := nativeProjectionJoinExecutable(t)
-	if os.Getenv("IORI_OPENBAO_NATIVE_BINARY") == "" || !filepath.IsAbs(os.Getenv("IORI_DL01_SOCKET")) {
-		t.Fatal("native Deployment projection join requires pinned OpenBao and the isolated PostgreSQL socket")
-	}
-	const (
-		installation   = "installation-a"
-		serviceAccount = "native-fixture"
-		path           = "iori/data/account-a/project-a/ien-00000000000000001/config/icf-00000000000000001/2"
-	)
-	bao := testopenbao.Open(t, testopenbao.Config{
-		KVMount: "iori", Issuer: "https://kaname.test/federation", Audience: "urn:iori:vault:profile-11",
-		ServiceAccountID: serviceAccount,
-		Target: vaultkv.Target{AccountID: "account-a", ProjectID: "project-a", ApplicationID: "iap-00000000000000001",
-			EnvironmentID: "ien-00000000000000001", Kind: vaultkv.KindConfig, ResourceID: "icf-00000000000000001", Version: 2},
-		DataPath: path, Data: map[string]string{"mode": "native-deployment-fixture"},
+	fixture := openNativeDeploymentProjection(t, testopenbao.Config{
+		Issuer: "https://kaname.test/federation", Audience: nativeDeploymentVaultAudience, ServiceAccountID: "native-fixture",
+		Target: nativeDeploymentConfigTarget("account-a", "project-a", "iap-00000000000000001"),
 	})
-	config := Config{InstallationID: installation, ProfileDigest: bao.ProfileDigest, Endpoint: bao.Endpoint}
-	key := ProjectionKey{InstallationID: installation, ProfileDigest: bao.ProfileDigest, SubjectID: "service_account:" + serviceAccount}
-	desired := Desired{Key: key, EntityID: bao.EntityID, Rules: []vaultgrant.ACLProfile{{Path: path, Capability: "read"}}}
+	runNativeProjectionJoin(t, executable, fixture.bao, fixture.measured)
+	fixture.verifyCurrent(t)
+	t.Logf("joined Deployment and PostgreSQL Plan with the measured OpenBao ACL %s at revision %d", fixture.measured.Digest, fixture.measured.Number)
+}
+
+func nativeDeploymentConfigTarget(account, project, app string) vaultkv.Target {
+	return vaultkv.Target{AccountID: account, ProjectID: project, ApplicationID: app,
+		EnvironmentID: "ien-00000000000000001", Kind: vaultkv.KindConfig, ResourceID: "icf-00000000000000001", Version: 2}
+}
+
+type nativeDeploymentProjection struct {
+	bao       *testopenbao.Fixture
+	journal   *PostgresReader
+	key       ProjectionKey
+	measured  Revision
+	clusterID string
+}
+
+func openNativeDeploymentProjection(t *testing.T, options testopenbao.Config) nativeDeploymentProjection {
+	t.Helper()
+	if os.Getenv("IORI_OPENBAO_NATIVE_BINARY") == "" || !filepath.IsAbs(os.Getenv("IORI_DL01_SOCKET")) {
+		t.Fatal("native Deployment projection requires pinned OpenBao and the isolated PostgreSQL socket")
+	}
+	var kv vaultkv.Client
+	path, err := kv.Path(options.Target)
+	if err != nil {
+		t.Fatal("invalid canonical native Deployment Config selection")
+	}
+	options.KVMount = "iori"
+	options.DataPath = options.KVMount + "/data/" + path
+	options.Data = map[string]string{"mode": "native-deployment-fixture"}
+	bao := testopenbao.Open(t, options)
+	config := Config{InstallationID: nativeDeploymentInstallation, ProfileDigest: bao.ProfileDigest, Endpoint: bao.Endpoint}
+	key := ProjectionKey{InstallationID: nativeDeploymentInstallation, ProfileDigest: bao.ProfileDigest, SubjectID: "service_account:" + options.ServiceAccountID}
+	desired := Desired{Key: key, EntityID: bao.EntityID, Rules: []vaultgrant.ACLProfile{{Path: options.DataPath, Capability: "read"}}}
 	expected, ok := compileProjection(desired, bao.Endpoint.KVMount)
 	if !ok {
 		t.Fatal("cannot compile the exact native Deployment projection")
@@ -57,7 +83,7 @@ func TestNativeDeploymentProjectionPostgresJoin(t *testing.T) {
 		t.Helper()
 		client, err := NewVaultMetadataClient(VaultMetadataConfig{
 			Endpoint: bao.Endpoint, RootCAs: bao.Roots(), Token: metadata, ProfileReadToken: profileRead,
-			Timeout: vaultkv.MaxOperationTime, InstallationID: installation, ProfileDigest: bao.ProfileDigest,
+			Timeout: vaultkv.MaxOperationTime, InstallationID: nativeDeploymentInstallation, ProfileDigest: bao.ProfileDigest,
 			OpenBao: &profile, SubjectEntityIDs: map[string]string{key.SubjectID: bao.EntityID},
 		})
 		if err != nil {
@@ -68,6 +94,8 @@ func TestNativeDeploymentProjectionPostgresJoin(t *testing.T) {
 	}
 
 	_, writerDB, readerDB := projectionJournalFixture(t)
+	// This test observes the physical journal and local WAL boundaries. The
+	// confirmation authority is the controlled test fixture.
 	wal := &journalTestWAL{}
 	wal.generation.Store(1)
 	writerJournal, err := OpenPostgresJournal(t.Context(), writerDB, wal)
@@ -102,15 +130,18 @@ func TestNativeDeploymentProjectionPostgresJoin(t *testing.T) {
 			t.Fatal("independent reader did not measure the exact applied profile and ACL", err)
 		}
 	})
-	clusterID := nativeProjectionJoinClusterID(t, bao)
-	runNativeProjectionJoin(t, executable, bao, measured)
-	if nativeProjectionJoinClusterID(t, bao) != clusterID {
+	return nativeDeploymentProjection{bao: bao, journal: readerJournal, key: key, measured: measured,
+		clusterID: nativeProjectionJoinClusterID(t, bao)}
+}
+
+func (fixture nativeDeploymentProjection) verifyCurrent(t *testing.T) {
+	t.Helper()
+	if nativeProjectionJoinClusterID(t, fixture.bao) != fixture.clusterID {
 		t.Fatal("native OpenBao instance changed during the Deployment join")
 	}
-	if current, err := readerJournal.ReadApplied(t.Context(), key); err != nil || current != measured {
+	if current, err := fixture.journal.ReadApplied(t.Context(), fixture.key); err != nil || current != fixture.measured {
 		t.Fatal("PostgreSQL projection changed during the Deployment join", err)
 	}
-	t.Logf("joined Deployment and PostgreSQL Plan with the measured OpenBao ACL %s at revision %d", measured.Digest, measured.Number)
 }
 
 type nativeDeploymentDesired struct{ value Desired }
