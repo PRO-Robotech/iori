@@ -94,6 +94,8 @@ func TestOwnerReceiptRejectsMalformedOrUntrustedProof(t *testing.T) {
 		{"duplicate field", `"step":1`, `"step":1,"step":1`},
 		{"escaped duplicate field", `"step":1`, `"st\u0065p":1,"step":1`},
 		{"different phase", `"phase":"guard"`, `"phase":"broker"`},
+		{"noncanonical UTC timestamp", receipt.MeasuredAt.Format(time.RFC3339Nano),
+			receipt.MeasuredAt.Format("2006-01-02T15:04:05.999999999-07:00")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			newHeader := strings.Replace(string(header), tc.old, tc.replacement, 1)
@@ -142,6 +144,11 @@ func TestOwnerReceiptRequiresMeasurementAfterExactClaim(t *testing.T) {
 	digest, err := verifier.Verify(now, claimedAt, compact, receipt)
 	if err != nil || digest == ([sha256.Size]byte{}) {
 		t.Fatalf("claimed native measurement did not verify: %x, %v", digest, err)
+	}
+	inLocalZone := receipt
+	inLocalZone.MeasuredAt = receipt.MeasuredAt.In(time.FixedZone("measurement-clock", 3*60*60))
+	if got, err := verifier.Verify(now, claimedAt, compact, inLocalZone); err != nil || got != digest {
+		t.Fatalf("the same measurement in another time zone did not verify: %x, %v", got, err)
 	}
 
 	for _, invalid := range []time.Time{{}, receipt.Slot.OpenedAt.Add(-time.Nanosecond), receipt.MeasuredAt.Add(time.Nanosecond)} {
