@@ -46,6 +46,7 @@ type workloadEffectConfiguration struct {
 	PlanOwner              ReadOwner                         `json:"planOwner"`
 	Registry               registryOwnerUpstream             `json:"registry"`
 	TrustedRegistry        *RegistryConfig                   `json:"trustedRegistry,omitempty"`
+	ScopedObservation      *scopedEffectOwnerConfiguration   `json:"scopedObservation,omitempty"`
 	Proofs                 AssignmentProof                   `json:"proofs"`
 	TransitionProofs       *AssignmentProof                  `json:"transitionProofs,omitempty"`
 	Signer                 effectSigner                      `json:"signer"`
@@ -63,11 +64,12 @@ type effectRollout struct {
 }
 
 type workloadEffectClients struct {
-	targets *controllertarget.Client
-	plans   *effectreadback.WorkloadPlanClient
-	runtime *effectreadback.WorkloadRetirementRuntimeClient
-	permits *rolloutbridge.PermitClient
-	wal     *walauthority.Client
+	targets             *controllertarget.Client
+	controllerTransport ownerhttp.Config
+	plans               *effectreadback.WorkloadPlanClient
+	runtime             *effectreadback.WorkloadRetirementRuntimeClient
+	permits             *rolloutbridge.PermitClient
+	wal                 *walauthority.Client
 }
 
 type effectController struct {
@@ -176,14 +178,24 @@ func openWorkloadEffectOwner(ctx context.Context, path string, scoped *WorkloadE
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	var scopedPeers []string
+	var callers []scopedeffect.Caller
 	if scoped != nil {
-		for _, caller := range scoped.Callers {
-			if caller.PeerURI == cfg.Controller.ControlPeerURI {
-				return nil, nil, nil, errors.New("scoped workload effect readers and controller need separate identities")
-			}
-			scopedPeers = append(scopedPeers, caller.PeerURI)
+		if cfg.ScopedObservation != nil {
+			return nil, nil, nil, errors.New("scoped workload effect observation has two installed configurations")
 		}
+		callers = scoped.Callers
+	} else if cfg.ScopedObservation != nil {
+		callers, err = cfg.ScopedObservation.loadCallers()
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	var scopedPeers []string
+	for _, caller := range callers {
+		if caller.PeerURI == cfg.Controller.ControlPeerURI {
+			return nil, nil, nil, errors.New("scoped workload effect readers and controller need separate identities")
+		}
+		scopedPeers = append(scopedPeers, caller.PeerURI)
 	}
 	reader, err = ownerListener(cfg.Reader, "workload fence reader", min(budget, 3*time.Second))
 	if err != nil {
@@ -197,6 +209,14 @@ func openWorkloadEffectOwner(ctx context.Context, path string, scoped *WorkloadE
 	clients, err := cfg.effectClients(readBudget, scopedPeers...)
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	if cfg.ScopedObservation != nil {
+		configured, err := cfg.loadScopedEffectObservation(key, clients.controllerTransport, callers)
+		if err != nil {
+			_ = clients.targets.Close()
+			return nil, nil, nil, err
+		}
+		scoped = &configured
 	}
 	owner, authority, release, err := cfg.openOwner(ctx, key, managedRoute, clients)
 	if err != nil {
@@ -498,6 +518,7 @@ func (cfg workloadEffectConfiguration) effectClients(budget time.Duration, scope
 	clients.targets, err = controllertarget.Open(controllertarget.Config{Origin: grpc.Origin, PeerURI: grpc.PeerURI, RootCAs: grpc.RootCAs,
 		ClientCertificate: grpc.ClientCertificate, Timeout: budget, Credential: effectTokenFile(cfg.Controller.BearerFile, false),
 		ControllerID: cfg.Controller.ID, AccountID: cfg.Slot.AccountID, PrivateAudience: cfg.Controller.PrivateAudience})
+	clients.controllerTransport = grpc
 	return clients, err
 }
 
