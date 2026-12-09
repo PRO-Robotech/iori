@@ -118,12 +118,26 @@ func TestScopedVaultProjectionProofOwnerRejectsConflictingConfiguration(t *testi
 			p.ClaimPeerKeySHA256 = strings.Repeat("d", 64)
 		}},
 		{"wrong private bearer", func(_ *vaultProjectionOwnerConfig, p *scopedVaultProjectionOwner) { p.BearerFile = wrongBearer }},
+		{"runtime binding directed to claim peer", func(cfg *vaultProjectionOwnerConfig, p *scopedVaultProjectionOwner) {
+			cfg.Runtime.Origin, cfg.Runtime.PeerURI = p.Coordinator.Origin, p.Coordinator.PeerURI
+		}},
+		{"shared claim and runtime listener", func(cfg *vaultProjectionOwnerConfig, p *scopedVaultProjectionOwner) {
+			cfg.Runtime.Origin = p.Coordinator.Origin
+		}},
+		{"shared claim and runtime server identity", func(cfg *vaultProjectionOwnerConfig, p *scopedVaultProjectionOwner) {
+			cfg.Runtime.PeerURI = p.Coordinator.PeerURI
+		}},
+		{"shared listener with explicit default port", func(cfg *vaultProjectionOwnerConfig, p *scopedVaultProjectionOwner) {
+			p.Coordinator.Origin, cfg.Runtime.Origin = "https://api.site.test", "https://api.site.test:443"
+		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := fixture
 			proof, scoped := *fixture.Proof, *fixture.Proof.ScopedObservation
+			runtime := *fixture.Runtime
 			proof.ScopedObservation = &scoped
 			cfg.Proof = &proof
+			cfg.Runtime = &runtime
 			test.change(&cfg, &scoped)
 			server, err := ownerListener(cfg.Proof.Listen, "projection test owner", cfg.Timeout.Value())
 			if err != nil {
@@ -168,7 +182,9 @@ func scopedVaultProjectionFixture(t *testing.T) (vaultProjectionOwnerConfig, *x5
 	other := leaf(identity("other-guard-to-projection", guardURI, x509.ExtKeyUsageClientAuth))
 	listener := identity("projection-listener", "spiffe://site.test/projection-listener", x509.ExtKeyUsageServerAuth)
 	coordinator := owner("projection-to-claim", "api", "private-iori")
-	runtime := owner("projection-to-runtime", "api", "private-iori")
+	coordinator.Origin += ":9443"
+	runtime := owner("projection-to-runtime", "api", "vault-projection-authority-iori")
+	runtime.Origin += ":11443"
 	const privateClaims = `{"sub":"controller-a","kaname_principal_id":"controller-a","kaname_principal_type":"service_account","kaname_account_id":"account-a","kaname_active_account":"account-a","aud":"private-iori"}`
 	bearer := "header." + base64.RawURLEncoding.EncodeToString([]byte(privateClaims)) + ".signature"
 	digest := "sha256:" + strings.Repeat("a", 64)

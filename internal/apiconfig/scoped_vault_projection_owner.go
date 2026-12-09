@@ -211,6 +211,11 @@ func (c vaultProjectionOwnerConfig) loadScopedProjectionTransports(listener *tls
 	if guardErr != nil || claimErr != nil || guardPin == ([sha256.Size]byte{}) || claimPin == ([sha256.Size]byte{}) || guardPin == claimPin {
 		return result, guardPin, errors.New("scoped Vault projection requires separate Guard and Projection claim TLS pins")
 	}
+	// The loop below requires canonical HTTPS origins, including an implicit
+	// default port, so equal origins identify the same configured listener.
+	if c.Runtime.Origin == p.Coordinator.Origin {
+		return result, guardPin, errors.New("scoped Vault projection requires separate Claim and runtime binding listener origins")
+	}
 	peers := []string{p.GuardPeerURI, p.Opening.CoordinatorURI, p.Opening.IssuerURI, c.WAL.Owner.PeerURI,
 		owners.Effect.Identity, owners.Plan.Identity, owners.Profile.Identity, owners.Projection.Identity, owners.Pod.Identity}
 	type upstream struct {
@@ -235,9 +240,6 @@ func (c vaultProjectionOwnerConfig) loadScopedProjectionTransports(listener *tls
 			return result, guardPin, errors.New("scoped Vault projection requires exact owner HTTPS origins separate from OpenBao")
 		}
 		privateFiles = append(privateFiles, owner.TLS.KeyFile)
-		if upstream.config == &result.runtime && owner.Origin == p.Coordinator.Origin && owner.PeerURI == p.Coordinator.PeerURI {
-			continue // One Iori server can serve both independent read roles.
-		}
 		peers = append(peers, owner.PeerURI)
 	}
 	for i, file := range privateFiles {
