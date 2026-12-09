@@ -72,7 +72,7 @@ func newReportIngress(next http.Handler, cert tls.Certificate, roots *x509.CertP
 }
 
 func (i *reportIngress) ServeHTTP(w http.ResponseWriter, request *http.Request) {
-	if i.scoped != nil && (request.RequestURI == ObservationClaimPath || request.RequestURI == ObservationConfirmPath) {
+	if i.scoped != nil && scopedObservationPath(request.RequestURI) {
 		if i.accepting != nil && !i.accepting() {
 			observationFailure(w, http.StatusServiceUnavailable)
 			return

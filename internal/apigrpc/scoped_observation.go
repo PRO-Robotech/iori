@@ -67,6 +67,7 @@ type ScopedObservationSlot struct {
 	Openings *workloadobservation.ObservationOpeningVerifier
 	Signer   *workloadobservation.ObservationOpeningSigner
 	Journal  ScopedObservationJournal
+	Guard    *ScopedGuardSlot
 }
 
 type ScopedObservationAuthorize func(context.Context, workloadobservation.ObservationTarget) error
@@ -83,6 +84,7 @@ type ScopedObservationHandler struct {
 	verifier  ControllerVerifier
 	authorize ScopedObservationAuthorize
 	peers     map[string]scopedObservationPeer
+	guards    map[string]scopedObservationPeer
 	inflight  chan struct{}
 }
 
@@ -91,6 +93,8 @@ func NewScopedObservationHandler(verifier ControllerVerifier, authorize ScopedOb
 		return nil, errors.New("scoped observation requires a controller verifier, authorizer and installed slots")
 	}
 	peers := make(map[string]scopedObservationPeer)
+	guards := make(map[string]scopedObservationPeer)
+	effectClients := make(map[string]struct{})
 	receiptProfiles := make(map[string]ControllerProfile)
 	for _, slot := range slots {
 		if !jwsv1.ValidID(slot.ID) || !slot.Profile.Valid() || !ownerhttp.ValidPeerURI(slot.Profile.PeerURI) ||
@@ -102,24 +106,51 @@ func NewScopedObservationHandler(verifier ControllerVerifier, authorize ScopedOb
 			return nil, errors.New("scoped observation receipt owner uses multiple admission profiles")
 		}
 		receiptProfiles[slot.Owner.Identity] = slot.Profile
-		peer, exists := peers[slot.Profile.PeerURI]
-		if !exists {
-			peer = scopedObservationPeer{profile: slot.Profile, slots: make(map[string]ScopedObservationSlot)}
-			peers[slot.Profile.PeerURI] = peer
+		effectClients[slot.Profile.ClientID] = struct{}{}
+		if slot.Guard != nil {
+			guard := *slot.Guard
+			if !guard.Profile.Valid() || !ownerhttp.ValidPeerURI(guard.Profile.PeerURI) ||
+				guard.Profile.AccountID != slot.Profile.AccountID || guard.Profile.SubjectID != slot.Profile.SubjectID ||
+				guard.Begin == nil || guard.Seal == nil {
+				return nil, errors.New("invalid scoped Guard observation slot")
+			}
+			slot.Guard = &guard
+			if err := installScopedObservationPeer(guards, guard.Profile, slot); err != nil {
+				return nil, err
+			}
 		}
-		if _, duplicate := peer.slots[slot.ID]; duplicate || peer.profile != slot.Profile {
-			return nil, errors.New("ambiguous scoped observation peer or slot")
+		if err := installScopedObservationPeer(peers, slot.Profile, slot); err != nil {
+			return nil, err
 		}
-		peer.slots[slot.ID] = slot
 	}
-	return &ScopedObservationHandler{verifier: verifier, authorize: authorize, peers: peers, inflight: make(chan struct{}, 32)}, nil
+	for uri, guard := range guards {
+		_, samePeer := peers[uri]
+		_, sameClient := effectClients[guard.profile.ClientID]
+		if samePeer || sameClient {
+			return nil, errors.New("scoped Guard and Effect roles require separate mTLS peers and OAuth clients")
+		}
+	}
+	return &ScopedObservationHandler{verifier: verifier, authorize: authorize, peers: peers, guards: guards, inflight: make(chan struct{}, 32)}, nil
+}
+
+func installScopedObservationPeer(peers map[string]scopedObservationPeer, profile ControllerProfile, slot ScopedObservationSlot) error {
+	peer, exists := peers[profile.PeerURI]
+	if !exists {
+		peer = scopedObservationPeer{profile: profile, slots: make(map[string]ScopedObservationSlot)}
+		peers[profile.PeerURI] = peer
+	}
+	if _, duplicate := peer.slots[slot.ID]; duplicate || peer.profile != profile {
+		return errors.New("ambiguous scoped observation peer or slot")
+	}
+	peer.slots[slot.ID] = slot
+	return nil
 }
 
 func (h *ScopedObservationHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	requestID := uuid.NewString()
 	w.Header().Set("X-Request-Id", requestID)
 	w.Header().Set("Cache-Control", "no-store")
-	if r.RequestURI != ObservationClaimPath && r.RequestURI != ObservationConfirmPath {
+	if !scopedObservationPath(r.RequestURI) {
 		observationFailure(w, http.StatusNotFound)
 		return
 	}
@@ -135,7 +166,11 @@ func (h *ScopedObservationHandler) ServeHTTP(w http.ResponseWriter, r *http.Requ
 	}
 	leaf := r.TLS.PeerCertificates[0]
 	peer, ok := controllerPeer(leaf, started)
-	installed, found := h.peers[peer]
+	peers := h.peers
+	if guardObservationPath(r.RequestURI) {
+		peers = h.guards
+	}
+	installed, found := peers[peer]
 	bearer := bearerToken(r.Header.Values("Authorization"))
 	if !ok || !found || !ownerhttp.MatchesPeerURI(leaf, peer) || bearer == "" || len(bearer) > maxObservationBearer {
 		observationFailure(w, http.StatusUnauthorized)
@@ -187,11 +222,15 @@ func (h *ScopedObservationHandler) serveObservation(w http.ResponseWriter, r *ht
 		observationFailure(w, http.StatusUnsupportedMediaType)
 		return
 	}
-	if r.ContentLength > maxObservationPacket {
+	limit := int64(maxObservationPacket)
+	if r.RequestURI == ObservationBeginPath {
+		limit = maxObservationGuardBeginPacket
+	}
+	if r.ContentLength > limit {
 		observationFailure(w, http.StatusRequestEntityTooLarge)
 		return
 	}
-	body := http.MaxBytesReader(w, r.Body, maxObservationPacket)
+	body := http.MaxBytesReader(w, r.Body, limit)
 	defer body.Close()
 	raw, err := io.ReadAll(body)
 	var overflow *http.MaxBytesError
@@ -204,6 +243,10 @@ func (h *ScopedObservationHandler) serveObservation(w http.ResponseWriter, r *ht
 		return
 	case err != nil:
 		observationFailure(w, http.StatusBadRequest)
+		return
+	}
+	if guardObservationPath(r.RequestURI) {
+		h.serveGuardObservation(w, r, ctx, peer, actor, raw)
 		return
 	}
 

@@ -1,0 +1,171 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apigrpc
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/walauthority"
+	"github.com/PRO-Robotech/iori/internal/workloadgrant"
+	"github.com/PRO-Robotech/iori/internal/workloadobservation"
+)
+
+const (
+	ObservationBeginPath             = "/internal/v1/workload-observation/begin"
+	ObservationSealPath              = "/internal/v1/workload-observation/seal"
+	maxObservationGuardBeginPacket   = workloadgrant.MaxProofBytes + 512
+	maxObservationGuardOpeningsReply = (walauthority.MaxObservationSteps + 1) * (observationOwnerResponseLimit + 8)
+)
+
+var (
+	// ErrObservationGuardDenied reports a checked denial on the installed slot.
+	ErrObservationGuardDenied = errors.New("scoped Guard observation denied")
+	// ErrObservationGuardConflict reports a known replay of a closed observation.
+	ErrObservationGuardConflict = errors.New("scoped Guard observation conflict")
+)
+
+// ScopedGuardSlot installs the Guard role on one existing scoped observation
+// slot. The callbacks run with the authenticated private attempt in context.
+// Begin verifies the exact workload operation proof. Seal verifies the close
+// handle, outcomes, and current target. A checked Begin denial returns
+// ErrObservationGuardDenied. A known replay returns ErrObservationGuardConflict.
+type ScopedGuardSlot struct {
+	Profile ControllerProfile
+	Begin   func(context.Context, string) (workloadobservation.GuardOpenings, error)
+	Seal    func(context.Context, string, []workloadobservation.ObservationOutcome) (bool, error)
+}
+
+type observationBeginRequest struct {
+	Slot  string `json:"slot"`
+	Proof string `json:"proof"`
+}
+
+type observationSealRequest struct {
+	Slot        string                                   `json:"slot"`
+	CloseHandle string                                   `json:"closeHandle"`
+	Outcomes    []workloadobservation.ObservationOutcome `json:"outcomes"`
+}
+
+type observationSealReply struct {
+	Confirmed bool `json:"confirmed"`
+}
+
+func scopedObservationPath(path string) bool {
+	return path == ObservationClaimPath || path == ObservationConfirmPath || guardObservationPath(path)
+}
+
+func guardObservationPath(path string) bool {
+	return path == ObservationBeginPath || path == ObservationSealPath
+}
+
+func validGuardObservationProof(proof string) bool {
+	return proof != "" && len(proof) <= workloadgrant.MaxProofBytes
+}
+
+func validGuardObservationHandle(handle string) bool {
+	return handle != "" && len(handle) <= observationOwnerResponseLimit
+}
+
+func validGuardObservationOutcomes(outcomes []workloadobservation.ObservationOutcome) bool {
+	return len(outcomes) > 0 && len(outcomes) <= walauthority.MaxObservationSteps
+}
+
+func validGuardOpenings(reply workloadobservation.GuardOpenings) bool {
+	if !validGuardObservationHandle(reply.CloseHandle) || len(reply.Openings) == 0 ||
+		len(reply.Openings) > walauthority.MaxObservationSteps {
+		return false
+	}
+	for _, opening := range reply.Openings {
+		if opening == "" || len(opening) > observationOwnerResponseLimit {
+			return false
+		}
+	}
+	return true
+}
+
+func guardObservationContextLive(ctx context.Context) bool {
+	deadline, bounded := ctx.Deadline()
+	return ctx.Err() == nil && (!bounded || time.Now().Before(deadline))
+}
+
+func (h *ScopedObservationHandler) serveGuardObservation(w http.ResponseWriter, r *http.Request, ctx context.Context,
+	peer scopedObservationPeer, actor access.Actor, raw []byte,
+) {
+	if !guardObservationContextLive(ctx) {
+		observationFailure(w, http.StatusServiceUnavailable)
+		return
+	}
+	var result any
+	var err error
+	if r.RequestURI == ObservationBeginPath {
+		var input observationBeginRequest
+		if !decodeObservationPacket(raw, &input) || !jwsv1.ValidID(input.Slot) || !validGuardObservationProof(input.Proof) {
+			observationFailure(w, http.StatusBadRequest)
+			return
+		}
+		slot := peer.slots[input.Slot].Guard
+		if slot == nil {
+			observationFailure(w, http.StatusForbidden)
+			return
+		}
+		var opened workloadobservation.GuardOpenings
+		opened, err = slot.Begin(ctx, input.Proof)
+		if err == nil {
+			if !validGuardOpenings(opened) {
+				observationFailure(w, http.StatusServiceUnavailable)
+				return
+			}
+			result = opened
+		}
+	} else {
+		var input observationSealRequest
+		if !decodeObservationPacket(raw, &input) || !jwsv1.ValidID(input.Slot) ||
+			!validGuardObservationHandle(input.CloseHandle) || !validGuardObservationOutcomes(input.Outcomes) {
+			observationFailure(w, http.StatusBadRequest)
+			return
+		}
+		slot := peer.slots[input.Slot].Guard
+		if slot == nil {
+			observationFailure(w, http.StatusForbidden)
+			return
+		}
+		var confirmed bool
+		confirmed, err = slot.Seal(ctx, input.CloseHandle, input.Outcomes)
+		if err == nil && !confirmed {
+			err = ErrObservationGuardDenied
+		}
+		result = observationSealReply{Confirmed: confirmed}
+	}
+	now := time.Now()
+	if !guardObservationContextLive(ctx) || !actor.ExpiresAt.After(now) || !ownerhttp.PeerValidAt(*r.TLS, now) {
+		observationFailure(w, http.StatusServiceUnavailable)
+		return
+	}
+	switch err {
+	case ErrObservationGuardDenied:
+		observationFailure(w, http.StatusForbidden)
+		return
+	case ErrObservationGuardConflict:
+		observationFailure(w, http.StatusConflict)
+		return
+	case nil:
+	default:
+		observationFailure(w, http.StatusServiceUnavailable)
+		return
+	}
+	reply, err := json.Marshal(result)
+	if err != nil || len(reply) > maxObservationGuardOpeningsReply || !guardObservationContextLive(ctx) {
+		observationFailure(w, http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(reply)
+}
