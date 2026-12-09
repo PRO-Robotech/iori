@@ -85,19 +85,9 @@ var (
 )
 
 func (v *boundControllerVerifier) VerifyController(ctx context.Context, leaf *x509.Certificate, bearer string) (access.Actor, error) {
-	peer, ok := controllerPeer(leaf, time.Now())
-	if !ok {
-		return access.Actor{}, access.ErrUnauthenticated
-	}
-	profile, found, err := v.profiles.ReadControllerProfile(ctx, peer)
-	if err != nil || ctx.Err() != nil {
-		return access.Actor{}, access.ErrUnavailable
-	}
-	if !found {
-		return access.Actor{}, access.ErrUnauthenticated
-	}
-	if profile.PeerURI != peer || !profile.Valid() {
-		return access.Actor{}, access.ErrUnavailable
+	profile, err := v.currentControllerProfile(ctx, leaf)
+	if err != nil {
+		return access.Actor{}, err
 	}
 	actor, err := v.credentials.Authenticate(ctx, bearer)
 	if err != nil {
@@ -110,6 +100,35 @@ func (v *boundControllerVerifier) VerifyController(ctx context.Context, leaf *x5
 		return access.Actor{}, access.ErrUnauthenticated
 	}
 	return actor, nil
+}
+
+func (v *boundControllerVerifier) currentControllerProfile(ctx context.Context, leaf *x509.Certificate) (ControllerProfile, error) {
+	peer, ok := controllerPeer(leaf, time.Now())
+	if !ok {
+		return ControllerProfile{}, access.ErrUnauthenticated
+	}
+	profile, found, err := v.profiles.ReadControllerProfile(ctx, peer)
+	if err != nil || ctx.Err() != nil {
+		return ControllerProfile{}, access.ErrUnavailable
+	}
+	if !found {
+		return ControllerProfile{}, access.ErrUnauthenticated
+	}
+	if profile.PeerURI != peer || !profile.Valid() {
+		return ControllerProfile{}, access.ErrUnavailable
+	}
+	return profile, nil
+}
+
+func (v *boundControllerVerifier) verifyScopedObservationProfile(ctx context.Context, leaf *x509.Certificate, expected ControllerProfile) error {
+	current, err := v.currentControllerProfile(ctx, leaf)
+	if err != nil {
+		return err
+	}
+	if current != expected {
+		return access.ErrUnauthenticated
+	}
+	return nil
 }
 
 func controllerPeer(leaf *x509.Certificate, now time.Time) (string, bool) {

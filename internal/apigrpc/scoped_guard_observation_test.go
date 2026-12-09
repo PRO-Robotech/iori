@@ -225,3 +225,8 @@ type scopedGuardWireVerifier func(context.Context, *x509.Certificate, string) (a
 func (v scopedGuardWireVerifier) VerifyController(ctx context.Context, cert *x509.Certificate, bearer string) (access.Actor, error) {
 	return v(ctx, cert, bearer)
 }
+
+func (scopedGuardWireVerifier) verifyScopedObservationProfile(context.Context, *x509.Certificate, ControllerProfile) error {
+	// These wire tests exercise the Guard lifecycle, never an Effect confirmation.
+	return access.ErrUnavailable
+}

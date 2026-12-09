@@ -6,6 +6,7 @@ package apigrpc
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
@@ -68,6 +69,8 @@ type ScopedObservationSlot struct {
 	Signer   *workloadobservation.ObservationOpeningSigner
 	Journal  ScopedObservationJournal
 	Guard    *ScopedGuardSlot
+
+	acceptance workloadobservation.ObservationAcceptanceJournal
 }
 
 type ScopedObservationAuthorize func(context.Context, workloadobservation.ObservationTarget) error
@@ -77,15 +80,20 @@ type scopedObservationPeer struct {
 	slots   map[string]ScopedObservationSlot
 }
 
+type scopedObservationProfileVerifier interface {
+	verifyScopedObservationProfile(context.Context, *x509.Certificate, ControllerProfile) error
+}
+
 // ScopedObservationHandler serves metadata reservations on the existing
 // private mTLS listener. Its live target authorizer runs during the late
 // check, under the exact request's private admission and one-use reservation.
 type ScopedObservationHandler struct {
-	verifier  ControllerVerifier
-	authorize ScopedObservationAuthorize
-	peers     map[string]scopedObservationPeer
-	guards    map[string]scopedObservationPeer
-	inflight  chan struct{}
+	verifier        ControllerVerifier
+	profileVerifier scopedObservationProfileVerifier
+	authorize       ScopedObservationAuthorize
+	peers           map[string]scopedObservationPeer
+	guards          map[string]scopedObservationPeer
+	inflight        chan struct{}
 }
 
 func NewScopedObservationHandler(verifier ControllerVerifier, authorize ScopedObservationAuthorize, slots []ScopedObservationSlot) (*ScopedObservationHandler, error) {
@@ -94,6 +102,7 @@ func NewScopedObservationHandler(verifier ControllerVerifier, authorize ScopedOb
 	}
 	peers := make(map[string]scopedObservationPeer)
 	guards := make(map[string]scopedObservationPeer)
+	profileVerifier, canRecheckProfile := verifier.(scopedObservationProfileVerifier)
 	effectClients := make(map[string]struct{})
 	receiptProfiles := make(map[string]ControllerProfile)
 	for _, slot := range slots {
@@ -114,6 +123,11 @@ func NewScopedObservationHandler(verifier ControllerVerifier, authorize ScopedOb
 				guard.Begin == nil || guard.Seal == nil {
 				return nil, errors.New("invalid scoped Guard observation slot")
 			}
+			acceptance, ok := slot.Journal.(workloadobservation.ObservationAcceptanceJournal)
+			if !ok || !canRecheckProfile {
+				return nil, errors.New("signed Guard observations require durable Effect acceptance and current profile verification")
+			}
+			slot.acceptance = acceptance
 			slot.Guard = &guard
 			if err := installScopedObservationPeer(guards, guard.Profile, slot); err != nil {
 				return nil, err
@@ -130,7 +144,8 @@ func NewScopedObservationHandler(verifier ControllerVerifier, authorize ScopedOb
 			return nil, errors.New("scoped Guard and Effect roles require separate mTLS peers and OAuth clients")
 		}
 	}
-	return &ScopedObservationHandler{verifier: verifier, authorize: authorize, peers: peers, guards: guards, inflight: make(chan struct{}, 32)}, nil
+	return &ScopedObservationHandler{verifier: verifier, profileVerifier: profileVerifier, authorize: authorize,
+		peers: peers, guards: guards, inflight: make(chan struct{}, 32)}, nil
 }
 
 func installScopedObservationPeer(peers map[string]scopedObservationPeer, profile ControllerProfile, slot ScopedObservationSlot) error {
@@ -321,6 +336,9 @@ func (h *ScopedObservationHandler) serveObservation(w http.ResponseWriter, r *ht
 		return
 	}
 	if reservation != "" {
+		if slot.acceptance != nil && !h.acceptEffectReservation(w, r, ctx, actor, slot, reservation, opening) {
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -335,6 +353,38 @@ func (h *ScopedObservationHandler) serveObservation(w http.ResponseWriter, r *ht
 		return
 	}
 	_, _ = w.Write(reply)
+}
+
+func (h *ScopedObservationHandler) acceptEffectReservation(w http.ResponseWriter, r *http.Request, ctx context.Context,
+	actor access.Actor, slot ScopedObservationSlot, reservation string, opening workloadobservation.VerifiedObservationOpening,
+) bool {
+	if !guardObservationContextLive(ctx) {
+		observationFailure(w, http.StatusServiceUnavailable)
+		return false
+	}
+	err := h.profileVerifier.verifyScopedObservationProfile(ctx, r.TLS.PeerCertificates[0], slot.Profile)
+	now := time.Now()
+	if !guardObservationContextLive(ctx) || !actor.ExpiresAt.After(now) || !ownerhttp.PeerValidAt(*r.TLS, now) {
+		observationFailure(w, http.StatusServiceUnavailable)
+		return false
+	}
+	if err != nil {
+		code := http.StatusServiceUnavailable
+		if errors.Is(err, access.ErrUnauthenticated) {
+			code = http.StatusForbidden
+		}
+		observationFailure(w, code)
+		return false
+	}
+	// A successful reservation before IAM only spends one late check. The
+	// signed lifecycle seals against this separate post-admission marker.
+	err = slot.Openings.AcceptReservation(ctx, slot.acceptance, now, reservation, opening)
+	now = time.Now()
+	if err != nil || !guardObservationContextLive(ctx) || !actor.ExpiresAt.After(now) || !ownerhttp.PeerValidAt(*r.TLS, now) {
+		observationFailure(w, http.StatusServiceUnavailable)
+		return false
+	}
+	return true
 }
 
 func decodeObservationPacket[T any](raw []byte, input *T) bool {

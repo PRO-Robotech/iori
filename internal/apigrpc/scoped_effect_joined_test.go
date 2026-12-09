@@ -127,9 +127,17 @@ func (j effectJournalTrace) Confirm(ctx context.Context, window walauthority.Obs
 	return err
 }
 
-func (j effectJournalTrace) SealOnce(ctx context.Context, window walauthority.ObservationWindow,
-	claims []walauthority.ObservationClaim, result [32]byte) error {
-	err := j.EtcdObservationJournal.SealOnce(ctx, window, claims, result)
+func (j effectJournalTrace) AcceptConfirmation(ctx context.Context, window walauthority.ObservationWindow, claim walauthority.ObservationClaim) error {
+	err := j.EtcdObservationJournal.AcceptConfirmation(ctx, window, claim)
+	if err == nil {
+		j.trace.add("accepted")
+	}
+	return err
+}
+
+func (j effectJournalTrace) SealConfirmedOnce(ctx context.Context, window walauthority.ObservationWindow,
+	claims []walauthority.ObservationClaim, result [32]byte, steps []uint16) error {
+	err := j.EtcdObservationJournal.SealConfirmedOnce(ctx, window, claims, result, steps)
 	if err == nil {
 		j.trace.add("seal")
 	} else if errors.Is(err, walauthority.ErrObservationConflict) {
@@ -556,7 +564,7 @@ func TestJoinedScopedEffectNative(t *testing.T) {
 	if err != nil || result.State != workloadfence.Open || outcome.Receipt == "" {
 		t.Fatalf("native Effect observation: %+v, %v", result, err)
 	}
-	trace.expect(t, "claim", "fence", "kubernetes", "confirm", "live-authorization", "fence")
+	trace.expect(t, "claim", "fence", "kubernetes", "confirm", "live-authorization", "accepted", "fence")
 	kube.AssertReadOrder(t, before)
 	if _, _, err := effectClient.Read(t.Context(), opening, target, 1, nil); err == nil {
 		t.Fatal("one-use opening permitted a repeated Effect read")

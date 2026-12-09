@@ -15,6 +15,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
@@ -43,10 +44,14 @@ import (
 const scopedTestDigest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 type scopedJournalFixture struct {
-	mu        sync.Mutex
-	window    walauthority.ObservationWindow
-	claim     walauthority.ObservationClaim
-	confirmed bool
+	mu           sync.Mutex
+	window       walauthority.ObservationWindow
+	claim        walauthority.ObservationClaim
+	confirmed    bool
+	acceptCalls  int
+	accepted     bool
+	acceptErr    error
+	applyOnError bool
 }
 
 func (j *scopedJournalFixture) ReadEpoch(context.Context) (walauthority.ObservationEpoch, error) {
@@ -80,6 +85,21 @@ func (j *scopedJournalFixture) Confirm(_ context.Context, window walauthority.Ob
 		return walauthority.ErrObservationConflict
 	}
 	j.confirmed = true
+	return nil
+}
+
+func (j *scopedJournalFixture) AcceptConfirmation(_ context.Context, window walauthority.ObservationWindow, claim walauthority.ObservationClaim) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.acceptCalls++
+	if !j.confirmed || j.accepted || window != j.window || claim != j.claim {
+		return walauthority.ErrObservationConflict
+	}
+	if j.acceptErr != nil {
+		j.accepted = j.applyOnError
+		return j.acceptErr
+	}
+	j.accepted = true
 	return nil
 }
 
@@ -343,4 +363,136 @@ func TestScopedObservationOverPrivateMTLS(t *testing.T) {
 	if checks.Load() != 2 {
 		t.Fatal("a denied live check could repeat its consumed CAS")
 	}
+}
+
+func TestSignedEffectAcceptanceFollowsLiveAuthorizationAndCurrentProfile(t *testing.T) {
+	ca := issueCertificate(t, 30, nil, 0)
+	peer, _ := url.Parse("spiffe://site.test/effect-authority")
+	cert := issueCertificate(t, 31, &ca, x509.ExtKeyUsageClientAuth, peer)
+	profile := ControllerProfile{PeerURI: peer.String(), SubjectID: "service_account:controller",
+		ClientID: "effect-client", AccountID: "account-a"}
+	guardProfile := profile
+	guardProfile.PeerURI, guardProfile.ClientID = "spiffe://site.test/guard", "guard-client"
+	guard := &ScopedGuardSlot{
+		Profile: guardProfile,
+		Begin: func(context.Context, string) (workloadobservation.GuardOpenings, error) {
+			return workloadobservation.GuardOpenings{}, ErrObservationGuardDenied
+		},
+		Seal: func(context.Context, string, []workloadobservation.ObservationOutcome) (bool, error) {
+			return false, nil
+		},
+	}
+	for _, tc := range []struct {
+		name          string
+		legacy        bool
+		authorization error
+		profileError  error
+		writeError    error
+		cancelDuring  bool
+		wantStatus    int
+		wantProfile   bool
+		wantAccept    bool
+		wantPersist   bool
+	}{
+		{name: "signed accepted", wantStatus: http.StatusNoContent, wantProfile: true, wantAccept: true, wantPersist: true},
+		{name: "legacy confirmation keeps original journal semantics", legacy: true, wantStatus: http.StatusNoContent},
+		{name: "late IAM denial", authorization: status.Error(codes.PermissionDenied, "internal IAM detail"), wantStatus: http.StatusForbidden},
+		{name: "late IAM uncertainty", authorization: status.Error(codes.Unavailable, "internal IAM detail"), wantStatus: http.StatusServiceUnavailable},
+		{name: "profile removed after IAM", profileError: access.ErrUnauthenticated, wantStatus: http.StatusForbidden, wantProfile: true},
+		{name: "profile unavailable", profileError: access.ErrUnavailable, wantStatus: http.StatusServiceUnavailable, wantProfile: true},
+		{name: "uncertain reply after acceptance write", writeError: errors.New("internal acceptance detail"), wantStatus: http.StatusServiceUnavailable, wantProfile: true, wantAccept: true, wantPersist: true},
+		{name: "attempt canceled during IAM", cancelDuring: true, wantStatus: http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slot, claim := scopedObservationFixture(t, profile)
+			journal := slot.Journal.(*scopedJournalFixture)
+			journal.acceptErr = tc.writeError
+			journal.applyOnError = tc.wantPersist
+			if !tc.legacy {
+				slot.Guard = guard
+			}
+			var checkedIAM, checkedProfile bool
+			verifier := scopedEffectAcceptanceVerifier{scopedVerifier: scopedVerifier{cert: cert.Leaf},
+				check: func(_ context.Context, leaf *x509.Certificate, expected ControllerProfile) error {
+					if !checkedIAM || journal.acceptCalls != 0 || !leaf.Equal(cert.Leaf) || expected != profile {
+						t.Fatal("profile recheck did not follow IAM for the original admitted peer")
+					}
+					checkedProfile = true
+					return tc.profileError
+				}}
+			confirmContext, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			authorize := func(context.Context, workloadobservation.ObservationTarget) error {
+				if !journal.confirmed || journal.acceptCalls != 0 || checkedProfile {
+					t.Fatal("IAM did not run between reservation and profile/acceptance")
+				}
+				checkedIAM = true
+				if tc.cancelDuring {
+					cancel()
+				}
+				return tc.authorization
+			}
+			handler, err := NewScopedObservationHandler(verifier, authorize, []ScopedObservationSlot{slot})
+			if err != nil {
+				t.Fatal(err)
+			}
+			post := func(ctx context.Context, path string, packet any) *httptest.ResponseRecorder {
+				t.Helper()
+				payload, err := json.Marshal(packet)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r := httptest.NewRequestWithContext(ctx, http.MethodPost, path, bytes.NewReader(payload))
+				r.TLS = &tls.ConnectionState{HandshakeComplete: true, PeerCertificates: []*x509.Certificate{cert.Leaf},
+					VerifiedChains: [][]*x509.Certificate{{cert.Leaf, ca.Leaf}}}
+				r.Header.Set("Content-Type", "application/json")
+				r.Header.Set("Authorization", "Bearer effect-current")
+				response := httptest.NewRecorder()
+				handler.ServeHTTP(response, r)
+				return response
+			}
+			opened := post(t.Context(), ObservationClaimPath, claim)
+			var reserved ObservationClaimReply
+			if opened.Code != http.StatusOK || !decodeObservationPacket(opened.Body.Bytes(), &reserved) {
+				t.Fatalf("initial claim failed: status %d", opened.Code)
+			}
+			confirmation := ObservationConfirmRequest{Slot: claim.Slot, Opening: claim.Opening, Step: claim.Step,
+				Selector: claim.Selector, Reservation: reserved.Reservation}
+			response := post(confirmContext, ObservationConfirmPath, confirmation)
+			wantWrites := 0
+			if tc.wantAccept {
+				wantWrites = 1
+			}
+			if response.Code != tc.wantStatus || strings.Contains(response.Body.String(), "internal") ||
+				checkedProfile != tc.wantProfile || journal.acceptCalls != wantWrites || journal.accepted != tc.wantPersist {
+				t.Fatalf("status %d, profile rechecked %t, acceptance calls %d, durable acceptance %t",
+					response.Code, checkedProfile, journal.acceptCalls, journal.accepted)
+			}
+			if replay := post(t.Context(), ObservationConfirmPath, confirmation); replay.Code != http.StatusServiceUnavailable || journal.acceptCalls != wantWrites {
+				t.Fatal("a consumed confirmation retried its acceptance")
+			}
+		})
+	}
+
+	slot, _ := scopedObservationFixture(t, profile)
+	slot.Journal = struct{ ScopedObservationJournal }{slot.Journal}
+	slot.Guard = guard
+	verifier := scopedEffectAcceptanceVerifier{scopedVerifier: scopedVerifier{cert: cert.Leaf}}
+	authorize := func(context.Context, workloadobservation.ObservationTarget) error { return nil }
+	if _, err := NewScopedObservationHandler(verifier, authorize, []ScopedObservationSlot{slot}); err == nil {
+		t.Fatal("signed slot accepted a journal without durable acceptance")
+	}
+	slot.Guard = nil
+	if _, err := NewScopedObservationHandler(verifier.scopedVerifier, authorize, []ScopedObservationSlot{slot}); err != nil {
+		t.Fatalf("legacy slot now requires signed acceptance support: %v", err)
+	}
+}
+
+type scopedEffectAcceptanceVerifier struct {
+	scopedVerifier
+	check func(context.Context, *x509.Certificate, ControllerProfile) error
+}
+
+func (v scopedEffectAcceptanceVerifier) verifyScopedObservationProfile(ctx context.Context, cert *x509.Certificate, profile ControllerProfile) error {
+	return v.check(ctx, cert, profile)
 }
