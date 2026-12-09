@@ -23,7 +23,8 @@ func TestOwnerReceiptBindsExactStepAndResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	digest, err := verifier.Verify(now, compact, receipt)
+	claimedAt := receipt.Slot.OpenedAt.Add(100 * time.Millisecond)
+	digest, err := verifier.Verify(now, claimedAt, compact, receipt)
 	if err != nil || digest == ([sha256.Size]byte{}) {
 		t.Fatalf("receipt did not verify: %x, %v", digest, err)
 	}
@@ -53,11 +54,11 @@ func TestOwnerReceiptBindsExactStepAndResult(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			newDigest, err := changedVerifier.Verify(now, newCompact, changed)
+			newDigest, err := changedVerifier.Verify(now, claimedAt, newCompact, changed)
 			if err != nil || newDigest == digest {
 				t.Fatalf("verified digest failed to bind %s: %x, %v", tc.name, newDigest, err)
 			}
-			if got, err := verifier.Verify(now, newCompact, receipt); err != ErrOwnerReceipt || got != ([sha256.Size]byte{}) {
+			if got, err := verifier.Verify(now, claimedAt, newCompact, receipt); err != ErrOwnerReceipt || got != ([sha256.Size]byte{}) {
 				t.Fatalf("changed %s was accepted against the original slot: %x, %v", tc.name, got, err)
 			}
 		})
@@ -66,6 +67,7 @@ func TestOwnerReceiptBindsExactStepAndResult(t *testing.T) {
 
 func TestOwnerReceiptRejectsMalformedOrUntrustedProof(t *testing.T) {
 	now, receipt := ownerReceiptFixture()
+	claimedAt := receipt.Slot.OpenedAt.Add(100 * time.Millisecond)
 	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, ed25519.SeedSize))
 	signer, verifier := ownerReceiptPair(t, receipt.Slot.Owner, receiptKeyID, key)
 	compact, err := signer.Sign(now, receipt)
@@ -102,14 +104,14 @@ func TestOwnerReceiptRejectsMalformedOrUntrustedProof(t *testing.T) {
 			input := encoding.EncodeToString([]byte(newHeader)) + "." + encoding.EncodeToString([]byte(newBody))
 			// A valid signature must still be rejected when the wire differs.
 			changed := input + "." + encoding.EncodeToString(ed25519.Sign(key, []byte(input)))
-			if _, err := verifier.Verify(now, changed, receipt); err != ErrOwnerReceipt {
+			if _, err := verifier.Verify(now, claimedAt, changed, receipt); err != ErrOwnerReceipt {
 				t.Fatalf("modified wire was accepted: %v", err)
 			}
 		})
 	}
 	otherKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, ed25519.SeedSize))
 	_, untrustedVerifier := ownerReceiptPair(t, receipt.Slot.Owner, receiptKeyID, otherKey)
-	if _, err := untrustedVerifier.Verify(now, compact, receipt); err != ErrOwnerReceipt {
+	if _, err := untrustedVerifier.Verify(now, claimedAt, compact, receipt); err != ErrOwnerReceipt {
 		t.Fatalf("wrong public key accepted a receipt: %v", err)
 	}
 	changed := receipt
@@ -119,11 +121,38 @@ func TestOwnerReceiptRejectsMalformedOrUntrustedProof(t *testing.T) {
 		t.Fatal("test did not alter the result digest")
 	}
 	tampered := parts[0] + "." + encoding.EncodeToString([]byte(tamperedBody)) + "." + parts[2]
-	if _, err := verifier.Verify(now, tampered, changed); err != ErrOwnerReceipt {
+	if _, err := verifier.Verify(now, claimedAt, tampered, changed); err != ErrOwnerReceipt {
 		t.Fatalf("changed result accepted the original signature: %v", err)
 	}
-	if _, err := verifier.Verify(receipt.Slot.Deadline, compact, receipt); err != ErrOwnerReceipt {
+	if _, err := verifier.Verify(receipt.Slot.Deadline, claimedAt, compact, receipt); err != ErrOwnerReceipt {
 		t.Fatalf("expired receipt was accepted at its deadline: %v", err)
+	}
+}
+
+func TestOwnerReceiptRequiresMeasurementAfterExactClaim(t *testing.T) {
+	now, receipt := ownerReceiptFixture()
+	claimedAt := receipt.MeasuredAt.Add(120 * time.Microsecond)
+	receipt.MeasuredAt = claimedAt.Add(73 * time.Nanosecond)
+	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, ed25519.SeedSize))
+	signer, verifier := ownerReceiptPair(t, receipt.Slot.Owner, receiptKeyID, key)
+	compact, err := signer.Sign(now, receipt)
+	if err != nil {
+		t.Fatalf("native measurement was rejected: %v", err)
+	}
+	digest, err := verifier.Verify(now, claimedAt, compact, receipt)
+	if err != nil || digest == ([sha256.Size]byte{}) {
+		t.Fatalf("claimed native measurement did not verify: %x, %v", digest, err)
+	}
+
+	for _, invalid := range []time.Time{{}, receipt.Slot.OpenedAt.Add(-time.Nanosecond), receipt.MeasuredAt.Add(time.Nanosecond)} {
+		if got, err := verifier.Verify(now, invalid, compact, receipt); err != ErrOwnerReceipt || got != ([sha256.Size]byte{}) {
+			t.Fatalf("an absent, out-of-window or later claim time %v was accepted: %x, %v", invalid, got, err)
+		}
+	}
+	other := receipt
+	other.MeasuredAt = receipt.MeasuredAt.Add(time.Nanosecond)
+	if got, err := verifier.Verify(now, claimedAt, compact, other); err != ErrOwnerReceipt || got != ([sha256.Size]byte{}) {
+		t.Fatalf("a different measurement in the same millisecond was accepted: %x, %v", got, err)
 	}
 }
 

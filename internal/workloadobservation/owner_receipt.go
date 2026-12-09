@@ -144,11 +144,12 @@ func (s *OwnerReceiptSigner) Sign(now time.Time, receipt OwnerReceipt) (string, 
 }
 
 // Verify returns the digest of the authenticated metadata claims for the
-// expected step. The signature authenticates the owner's reported measurement
-// time. At close the caller needs the durable claim to check that the physical
-// read followed the claim, along with the rest of the observation.
-func (v *OwnerReceiptVerifier) Verify(now time.Time, compact string, expected OwnerReceipt) ([sha256.Size]byte, error) {
-	if v == nil || expected.Slot.Owner != v.owner {
+// expected step. claimedAt must come from the journal entry for the exact
+// expected claim nonce, independent of the receipt and of the owner reply.
+// Derive expected MeasuredAt and ResultDigest from the complete typed reply.
+func (v *OwnerReceiptVerifier) Verify(now, claimedAt time.Time, compact string, expected OwnerReceipt) ([sha256.Size]byte, error) {
+	if v == nil || expected.Slot.Owner != v.owner || claimedAt.Before(expected.Slot.OpenedAt) ||
+		claimedAt.After(expected.MeasuredAt) {
 		return [sha256.Size]byte{}, ErrOwnerReceipt
 	}
 	want, ok := expected.claims(now)
@@ -183,7 +184,7 @@ type ownerReceiptClaims struct {
 	InputDigest        string       `json:"input_digest"`
 	ResultDigest       string       `json:"result_digest"`
 	OpenedAtMS         int64        `json:"opened_at_ms"`
-	MeasuredAtMS       int64        `json:"measured_at_ms"`
+	MeasuredAt         string       `json:"measured_at"`
 	DeadlineMS         int64        `json:"deadline_ms"`
 }
 
@@ -193,7 +194,7 @@ func (r OwnerReceipt) claims(now time.Time) (ownerReceiptClaims, bool) {
 		!jwsv1.ValidJTI(slot.OpeningNonce) || !jwsv1.ValidJTI(slot.ClaimNonce) ||
 		!workloaddelivery.ValidMaterialDigest(slot.OpeningScopeDigest) || !workloaddelivery.ValidMaterialDigest(slot.SelectorDigest) ||
 		!workloaddelivery.ValidMaterialDigest(slot.InputDigest) || !workloaddelivery.ValidMaterialDigest(r.ResultDigest) ||
-		!validReceiptTime(slot.OpenedAt) || !validReceiptTime(r.MeasuredAt) || !validReceiptTime(slot.Deadline) ||
+		!validReceiptTime(slot.OpenedAt) || !validReceiptTime(slot.Deadline) || r.MeasuredAt.UTC().Year() > 9999 ||
 		r.MeasuredAt.Before(slot.OpenedAt) || r.MeasuredAt.After(now) || !now.Before(slot.Deadline) ||
 		slot.Deadline.Sub(slot.OpenedAt) > vaultkv.MaxOperationTime {
 		return ownerReceiptClaims{}, false
@@ -202,7 +203,10 @@ func (r OwnerReceipt) claims(now time.Time) (ownerReceiptClaims, bool) {
 		Version: 1, OpeningScopeDigest: slot.OpeningScopeDigest, OpeningNonce: slot.OpeningNonce,
 		Phase: slot.Phase, Step: slot.Step, Role: slot.Owner.Role, Owner: slot.Owner.Identity, Recipient: slot.Recipient,
 		ClaimNonce: slot.ClaimNonce, SelectorDigest: slot.SelectorDigest, InputDigest: slot.InputDigest,
-		ResultDigest: r.ResultDigest, OpenedAtMS: slot.OpenedAt.UnixMilli(), MeasuredAtMS: r.MeasuredAt.UnixMilli(),
+		// A PostgreSQL or Kubernetes measurement may distinguish observations
+		// within one millisecond. Use a UTC string rather than a nanosecond
+		// JSON number, which JCS cannot represent exactly at current epochs.
+		ResultDigest: r.ResultDigest, OpenedAtMS: slot.OpenedAt.UnixMilli(), MeasuredAt: r.MeasuredAt.UTC().Format(time.RFC3339Nano),
 		DeadlineMS: slot.Deadline.UnixMilli(),
 	}, true
 }
