@@ -193,7 +193,7 @@ func TestReadFencedApprovedWorkloadPlan(t *testing.T) {
 					t.Fatal("invalid native plan fixture")
 				}
 				wantObservation = WorkloadPlanMaterialObservation{
-					Selection: expected, SnapshotID: value.SnapshotID, Matches: tc.match,
+					Selection: expected, SnapshotID: value.SnapshotID, ReadAt: fixture.record.ReadAt.Add(time.Millisecond), Matches: tc.match,
 				}
 			}
 

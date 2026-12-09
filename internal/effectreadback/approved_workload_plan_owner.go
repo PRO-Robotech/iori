@@ -359,6 +359,7 @@ func verifyWorkloadPlanMaterial(ctx context.Context, plan *WorkloadPlan, verifie
 type WorkloadPlanMaterialObservation struct {
 	Selection  WorkloadProfileQuery
 	SnapshotID string
+	ReadAt     time.Time
 	Matches    bool
 }
 
@@ -374,6 +375,26 @@ func (p FencedApprovedWorkloadPlan) Plan() (*WorkloadPlan, error) {
 	return decodeWorkloadPlan(p.value, WorkloadPlanQuery{
 		Scope: p.selection.Scope, ComponentID: p.selection.ComponentID, ProfileID: p.selection.ProfileID,
 	}, p.selection.Target)
+}
+
+// Snapshot returns a private copy of the canonical Plan readback. SnapshotID
+// covers the approved bytes, selection and approval time. Its receipt also
+// binds the time at which the row was read.
+func (p FencedApprovedWorkloadPlan) Snapshot() ApprovedWorkloadPlan {
+	if p.value == nil {
+		return ApprovedWorkloadPlan{}
+	}
+	return ApprovedWorkloadPlan{
+		Selection: p.selection, Data: bytes.Clone(p.value.Data), ApprovedAt: p.value.MeasuredAt.Time,
+		ReadAt: p.value.ReadAt.Time,
+	}
+}
+
+// DecodeApprovedWorkloadPlanSnapshot verifies the exact approved bytes and
+// selection, and derives the same snapshot identity as the native owner.
+func DecodeApprovedWorkloadPlanSnapshot(selection WorkloadProfileQuery, snapshot ApprovedWorkloadPlan) (*WorkloadPlan, error) {
+	readback := FencedApprovedWorkloadPlan{selection: snapshot.Selection, value: approvedPlanValue(snapshot, selection)}
+	return readback.Plan()
 }
 
 // ReadFencedApprovedWorkloadPlan reads the installed store and verifies live
@@ -417,7 +438,9 @@ func ReadFencedApprovedWorkloadPlan(ctx context.Context, selection WorkloadProfi
 		if err != nil {
 			return nil, errOwnerUnavailable
 		}
-		material = WorkloadPlanMaterialObservation{Selection: saved.Selection, SnapshotID: value.SnapshotID, Matches: matches}
+		material = WorkloadPlanMaterialObservation{
+			Selection: saved.Selection, SnapshotID: value.SnapshotID, ReadAt: value.ReadAt.Time, Matches: matches,
+		}
 	}
 	closing, err := after(ctx, query, material)
 	if err != nil || opening.InventoryDigest != closing.InventoryDigest || ctx.Err() != nil {
