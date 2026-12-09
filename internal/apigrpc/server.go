@@ -67,6 +67,15 @@ func NewWithAdmission(cert tls.Certificate, clientRoots *x509.CertPool, verifier
 
 // NewObserved also measures private RPCs with corelib's server latency metrics.
 func NewObserved(cert tls.Certificate, clientRoots *x509.CertPool, verifier ControllerVerifier, controller ioriv1.InternalControllerServiceServer, operations operation.OperationServiceServer, accepting func() bool, metrics *grpcsrv.ServerLatency) (*Server, error) {
+	return NewObservedWithScopedObservation(cert, clientRoots, verifier, controller, operations, accepting, metrics, nil)
+}
+
+// NewObservedWithScopedObservation additionally mounts the private Effect
+// observation exchange when supplied by an installed workload slot.
+func NewObservedWithScopedObservation(cert tls.Certificate, clientRoots *x509.CertPool, verifier ControllerVerifier,
+	controller ioriv1.InternalControllerServiceServer, operations operation.OperationServiceServer, accepting func() bool,
+	metrics *grpcsrv.ServerLatency, scoped *ScopedObservationHandler,
+) (*Server, error) {
 	if len(cert.Certificate) == 0 || cert.PrivateKey == nil || clientRoots == nil || clientRoots.Equal(x509.NewCertPool()) {
 		return nil, errors.New("private gRPC requires a server certificate and trusted client roots")
 	}
@@ -82,7 +91,7 @@ func NewObserved(cert tls.Certificate, clientRoots *x509.CertPool, verifier Cont
 	)
 	ioriv1.RegisterInternalControllerServiceServer(server, controller)
 	operation.RegisterOperationServiceServer(server, operations)
-	ingress := newReportIngress(server, cert, clientRoots, observe, accepting)
+	ingress := newReportIngress(server, cert, clientRoots, observe, accepting, scoped)
 	return &Server{grpc: server, ingress: ingress}, nil
 }
 

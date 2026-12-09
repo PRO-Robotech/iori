@@ -390,6 +390,28 @@ func TestEtcdObservationLostSealReplyDoesNotAuthorizeTheOldWindow(t *testing.T) 
 	}
 }
 
+func TestEtcdObservationLostConfirmationCannotBeUsedTwice(t *testing.T) {
+	q := newObservationQuorum()
+	first, second := q.journal(), q.journal()
+	epoch := mustObservationEpoch(t, first)
+	window, err := first.Begin(t.Context(), testOpening(), epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := sha256.Sum256([]byte("late read"))
+	claim, err := first.Claim(t.Context(), window, 1, binding, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.loseReply = true
+	if err := first.Confirm(t.Context(), window, claim); !errors.Is(err, ErrObservationUnavailable) {
+		t.Fatalf("unconfirmed late check was exposed as successful: %v", err)
+	}
+	if err := second.Confirm(t.Context(), window, claim); !errors.Is(err, ErrObservationConflict) {
+		t.Fatalf("a second late check accepted the consumed claim: %v", err)
+	}
+}
+
 func TestEtcdObservationChecksExactSealDeleteResponse(t *testing.T) {
 	put := &etcdserverpb.ResponseOp{Response: &etcdserverpb.ResponseOp_ResponsePut{ResponsePut: &etcdserverpb.PutResponse{}}}
 	deletion := func(count int64) *etcdserverpb.ResponseOp {

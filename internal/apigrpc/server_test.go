@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -330,7 +331,7 @@ func cancelOperation(ctx context.Context, operations operation.OperationServiceC
 	return err
 }
 
-func issueCertificate(t *testing.T, serial int64, ca *tls.Certificate, usage x509.ExtKeyUsage) tls.Certificate {
+func issueCertificate(t *testing.T, serial int64, ca *tls.Certificate, usage x509.ExtKeyUsage, identities ...*url.URL) tls.Certificate {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -339,7 +340,7 @@ func issueCertificate(t *testing.T, serial int64, ca *tls.Certificate, usage x50
 	cert := x509.Certificate{
 		SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: "fixture"},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-		KeyUsage: x509.KeyUsageDigitalSignature, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageDigitalSignature, BasicConstraintsValid: true, URIs: identities,
 	}
 	parent, signer := &cert, key
 	if ca == nil {

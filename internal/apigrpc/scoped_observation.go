@@ -1,0 +1,302 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apigrpc
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/service"
+	"github.com/PRO-Robotech/iori/internal/walauthority"
+	"github.com/PRO-Robotech/iori/internal/workloadobservation"
+)
+
+const (
+	ObservationClaimPath   = "/internal/v1/workload-observation/claim"
+	ObservationConfirmPath = "/internal/v1/workload-observation/confirm"
+	maxObservationPacket   = 512 << 10
+	maxObservationBearer   = 16 << 10
+)
+
+type ObservationClaimRequest struct {
+	Slot         string                                   `json:"slot"`
+	Opening      string                                   `json:"opening"`
+	Step         uint16                                   `json:"step"`
+	Selector     string                                   `json:"selector"`
+	Predecessors []workloadobservation.ObservationOutcome `json:"predecessors,omitempty"`
+}
+
+type ObservationClaimReply struct {
+	Reservation string `json:"reservation"`
+}
+
+type ObservationConfirmRequest struct {
+	Slot        string `json:"slot"`
+	Opening     string `json:"opening"`
+	Step        uint16 `json:"step"`
+	Selector    string `json:"selector"`
+	Reservation string `json:"reservation"`
+}
+
+type ScopedObservationJournal interface {
+	workloadobservation.ObservationClaimJournal
+	workloadobservation.ObservationConfirmationJournal
+}
+
+// ScopedObservationSlot binds admission to one installed peer and observer
+// role. The peer used for Kaname admission can differ from the receipt issuer.
+type ScopedObservationSlot struct {
+	ID       string
+	Profile  ControllerProfile
+	Owner    workloadobservation.ReceiptOwner
+	Openings *workloadobservation.ObservationOpeningVerifier
+	Signer   *workloadobservation.ObservationOpeningSigner
+	Journal  ScopedObservationJournal
+}
+
+type ScopedObservationAuthorize func(context.Context, workloadobservation.ObservationTarget) error
+
+type scopedObservationPeer struct {
+	profile ControllerProfile
+	slots   map[string]ScopedObservationSlot
+}
+
+// ScopedObservationHandler serves metadata reservations on the existing
+// private mTLS listener. The configured authorizer runs with the exact
+// request's private admission, after the journal has bounded the read.
+type ScopedObservationHandler struct {
+	verifier  ControllerVerifier
+	authorize ScopedObservationAuthorize
+	peers     map[string]scopedObservationPeer
+	inflight  chan struct{}
+}
+
+func NewScopedObservationHandler(verifier ControllerVerifier, authorize ScopedObservationAuthorize, slots []ScopedObservationSlot) (*ScopedObservationHandler, error) {
+	if verifier == nil || authorize == nil || len(slots) == 0 {
+		return nil, errors.New("scoped observation requires a controller verifier, authorizer and installed slots")
+	}
+	peers := make(map[string]scopedObservationPeer)
+	for _, slot := range slots {
+		if !jwsv1.ValidID(slot.ID) || !slot.Profile.Valid() || !ownerhttp.ValidPeerURI(slot.Profile.PeerURI) ||
+			slot.Owner.Role != workloadobservation.ReceiptEffectRole || !ownerhttp.ValidPeerURI(slot.Owner.Identity) ||
+			slot.Openings == nil || slot.Signer == nil || slot.Journal == nil {
+			return nil, errors.New("invalid scoped Effect observation slot")
+		}
+		peer, exists := peers[slot.Profile.PeerURI]
+		if !exists {
+			peer = scopedObservationPeer{profile: slot.Profile, slots: make(map[string]ScopedObservationSlot)}
+			peers[slot.Profile.PeerURI] = peer
+		}
+		if _, duplicate := peer.slots[slot.ID]; duplicate || peer.profile != slot.Profile {
+			return nil, errors.New("ambiguous scoped observation peer or slot")
+		}
+		peer.slots[slot.ID] = slot
+	}
+	return &ScopedObservationHandler{verifier: verifier, authorize: authorize, peers: peers, inflight: make(chan struct{}, 32)}, nil
+}
+
+func (h *ScopedObservationHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	requestID := uuid.NewString()
+	w.Header().Set("X-Request-Id", requestID)
+	w.Header().Set("Cache-Control", "no-store")
+	if r.RequestURI != ObservationClaimPath && r.RequestURI != ObservationConfirmPath {
+		observationFailure(w, http.StatusNotFound)
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		observationFailure(w, http.StatusMethodNotAllowed)
+		return
+	}
+	started := time.Now()
+	if r.TLS == nil || !ownerhttp.PeerValidAt(*r.TLS, started) {
+		observationFailure(w, http.StatusUnauthorized)
+		return
+	}
+	leaf := r.TLS.PeerCertificates[0]
+	peer, ok := controllerPeer(leaf, started)
+	installed, found := h.peers[peer]
+	bearer := bearerToken(r.Header.Values("Authorization"))
+	if !ok || !found || !ownerhttp.MatchesPeerURI(leaf, peer) || bearer == "" || len(bearer) > maxObservationBearer {
+		observationFailure(w, http.StatusUnauthorized)
+		return
+	}
+	select {
+	case h.inflight <- struct{}{}:
+		defer func() { <-h.inflight }()
+	default:
+		observationFailure(w, http.StatusServiceUnavailable)
+		return
+	}
+	ctx, cancel := context.WithDeadline(access.WithTraceID(r.Context(), requestID), started.Add(attemptBudget))
+	defer cancel()
+	actor, err := h.verifier.VerifyController(ctx, leaf, bearer)
+	if ctx.Err() != nil || (err != nil && !errors.Is(err, access.ErrUnauthenticated)) {
+		observationFailure(w, http.StatusServiceUnavailable)
+		return
+	}
+	if err != nil || actor.SubjectID != installed.profile.SubjectID || actor.ClientID != installed.profile.ClientID ||
+		actor.AccountID != installed.profile.AccountID || !actor.ExpiresAt.After(time.Now()) {
+		observationFailure(w, http.StatusUnauthorized)
+		return
+	}
+	expires := actor.ExpiresAt
+	if leaf.NotAfter.Before(expires) {
+		expires = leaf.NotAfter
+	}
+	admitted, release := context.WithDeadline(ctx, expires)
+	defer release()
+	deadline, _ := admitted.Deadline()
+	_ = http.NewResponseController(w).SetReadDeadline(deadline)
+	attempt := service.WithAttempt(admitted, actor, requestID, "", privateSurface)
+	h.serveObservation(w, r, attempt, installed, actor)
+}
+
+func (h *ScopedObservationHandler) serveObservation(w http.ResponseWriter, r *http.Request, ctx context.Context,
+	peer scopedObservationPeer, actor access.Actor,
+) {
+	types := r.Header.Values("Content-Type")
+	if len(types) != 1 || len(r.Header.Values("Content-Encoding")) != 0 || len(r.Header.Values("Idempotency-Key")) != 0 {
+		observationFailure(w, http.StatusBadRequest)
+		return
+	}
+	media, params, err := mime.ParseMediaType(types[0])
+	charset, hasCharset := params["charset"]
+	if err != nil || media != "application/json" || len(params) > 1 ||
+		(len(params) == 1 && (!hasCharset || !strings.EqualFold(charset, "utf-8"))) {
+		observationFailure(w, http.StatusUnsupportedMediaType)
+		return
+	}
+	if r.ContentLength > maxObservationPacket {
+		observationFailure(w, http.StatusRequestEntityTooLarge)
+		return
+	}
+	body := http.MaxBytesReader(w, r.Body, maxObservationPacket)
+	defer body.Close()
+	raw, err := io.ReadAll(body)
+	var overflow *http.MaxBytesError
+	switch {
+	case ctx.Err() != nil:
+		observationFailure(w, http.StatusServiceUnavailable)
+		return
+	case errors.As(err, &overflow):
+		observationFailure(w, http.StatusRequestEntityTooLarge)
+		return
+	case err != nil:
+		observationFailure(w, http.StatusBadRequest)
+		return
+	}
+
+	var input ObservationClaimRequest
+	var reservation string
+	if r.RequestURI == ObservationClaimPath {
+		if !decodeObservationPacket(raw, &input) || len(input.Predecessors) >= walauthority.MaxObservationSteps {
+			observationFailure(w, http.StatusBadRequest)
+			return
+		}
+	} else {
+		var confirmation ObservationConfirmRequest
+		if !decodeObservationPacket(raw, &confirmation) || confirmation.Reservation == "" {
+			observationFailure(w, http.StatusBadRequest)
+			return
+		}
+		input = ObservationClaimRequest{Slot: confirmation.Slot, Opening: confirmation.Opening,
+			Step: confirmation.Step, Selector: confirmation.Selector}
+		reservation = confirmation.Reservation
+	}
+	slot, found := peer.slots[input.Slot]
+	if !found {
+		observationFailure(w, http.StatusForbidden)
+		return
+	}
+	now := time.Now()
+	opening, err := slot.Openings.Verify(now, input.Opening, slot.Owner, input.Step, input.Selector)
+	if err != nil {
+		observationFailure(w, http.StatusForbidden)
+		return
+	}
+	target := opening.Target()
+	if target.Scope.Address.AccountID != actor.AccountID || "service_account:"+target.ControllerID != actor.SubjectID {
+		observationFailure(w, http.StatusForbidden)
+		return
+	}
+	ctx, cancel := context.WithDeadline(ctx, opening.Deadline())
+	defer cancel()
+	var signed string
+	if reservation == "" {
+		_, signed, err = slot.Signer.ClaimAndSign(ctx, slot.Journal, now, opening, input.Predecessors)
+	} else {
+		err = slot.Openings.ConfirmReservation(ctx, slot.Journal, now, reservation, opening)
+	}
+	if err != nil || ctx.Err() != nil {
+		code := http.StatusServiceUnavailable
+		if ctx.Err() == nil && errors.Is(err, workloadobservation.ErrObservationOpening) {
+			code = http.StatusForbidden
+		}
+		observationFailure(w, code)
+		return
+	}
+	// A failed live decision consumes this reservation without releasing any
+	// credential that could start or confirm the physical read.
+	err = h.authorize(ctx, target)
+	now = time.Now()
+	if ctx.Err() != nil || !actor.ExpiresAt.After(now) || !ownerhttp.PeerValidAt(*r.TLS, now) {
+		observationFailure(w, http.StatusServiceUnavailable)
+		return
+	}
+	if err != nil {
+		switch status.Code(err) {
+		case codes.NotFound, codes.PermissionDenied, codes.Unauthenticated, codes.FailedPrecondition:
+			observationFailure(w, http.StatusForbidden)
+		default:
+			observationFailure(w, http.StatusServiceUnavailable)
+		}
+		return
+	}
+	if reservation != "" {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if signed == "" {
+		observationFailure(w, http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	reply, err := json.Marshal(ObservationClaimReply{Reservation: signed})
+	if err != nil {
+		observationFailure(w, http.StatusServiceUnavailable)
+		return
+	}
+	_, _ = w.Write(reply)
+}
+
+func decodeObservationPacket[T any](raw []byte, input *T) bool {
+	if json.Unmarshal(raw, input) != nil {
+		return false
+	}
+	encoded, err := json.Marshal(input)
+	return err == nil && bytes.Equal(encoded, raw)
+}
+
+func observationFailure(w http.ResponseWriter, code int) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(struct {
+		Status string `json:"status"`
+	}{Status: http.StatusText(code)})
+}

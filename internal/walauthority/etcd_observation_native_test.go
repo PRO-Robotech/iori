@@ -120,6 +120,12 @@ func TestEtcdObservationJournalNative(t *testing.T) {
 		})
 		wrong := one
 		wrong.ClaimedAt = one.ClaimedAt.Add(time.Nanosecond)
+		if err := second.Confirm(t.Context(), window, wrong); !errors.Is(err, ErrObservationConflict) {
+			t.Fatalf("different claim time could reserve a late check: %v", err)
+		}
+		raceNativeObservation(t, first, second, func(journal *EtcdObservationJournal) (struct{}, error) {
+			return struct{}{}, journal.Confirm(t.Context(), window, one)
+		})
 		if _, err := second.Claim(t.Context(), window, 2, input, []ObservationClaim{wrong}); !errors.Is(err, ErrObservationConflict) {
 			t.Fatalf("another claim time matched the native predecessor: %v", err)
 		}
@@ -130,8 +136,9 @@ func TestEtcdObservationJournalNative(t *testing.T) {
 		})
 		records := readNativeKeys(t, admin, nativeWindowRange(first, window))
 		want := map[string][]byte{
-			first.claimKey(window, 1): claimValue(one),
-			first.claimKey(window, 2): claimValue(two), first.sealKey(window): []byte(fmt.Sprintf("%x", result)),
+			first.claimKey(window, 1):                   claimValue(one),
+			first.claimKey(window, 1) + "/confirmation": claimValue(one),
+			first.claimKey(window, 2):                   claimValue(two), first.sealKey(window): []byte(fmt.Sprintf("%x", result)),
 		}
 		if records.Count != int64(len(want)) {
 			t.Fatalf("expected %d persisted native records, got %d", len(want), records.Count)
@@ -155,6 +162,9 @@ func TestEtcdObservationJournalNative(t *testing.T) {
 		}
 		if _, err := first.Claim(t.Context(), window, 1, input, nil); !errors.Is(err, ErrObservationConflict) {
 			t.Fatalf("the old claim could use the replacement slot: %v", err)
+		}
+		if err := first.Confirm(t.Context(), window, one); !errors.Is(err, ErrObservationConflict) {
+			t.Fatalf("the old late check could use the replacement slot: %v", err)
 		}
 		if got := readNativeKeys(t, admin, &etcdserverpb.RangeRequest{Key: []byte(second.windowKey(reopened))}); got.Count != 1 ||
 			got.Kvs[0].Lease != reopened.LeaseID || !bytes.Equal(got.Kvs[0].Value, openingValue(reopened)) {

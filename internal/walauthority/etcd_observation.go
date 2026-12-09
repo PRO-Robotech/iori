@@ -214,6 +214,20 @@ func (j *EtcdObservationJournal) Claim(ctx context.Context, window ObservationWi
 	return claim, nil
 }
 
+// Confirm reserves the live check that follows a claimed physical read. It
+// succeeds once under the same window, claim and WAL admission as Claim.
+func (j *EtcdObservationJournal) Confirm(ctx context.Context, window ObservationWindow, claim ObservationClaim) error {
+	if !j.validWindow(window, j.now()) || !validObservationClaim(claim, window) {
+		return ErrObservationInvalid
+	}
+	ctx, cancel := context.WithDeadline(ctx, window.Deadline)
+	defer cancel()
+	key := j.claimKey(window, claim.Step) + "/confirmation"
+	comparisons := append(j.windowComparisons(window),
+		observationValue(j.claimKey(window, claim.Step), claimValue(claim)), observationVersion(key, 0))
+	return j.commit(ctx, window, comparisons, key, claimValue(claim), false)
+}
+
 // SealOnce records the verified result and atomically releases this window's
 // slot. The seal and its claims remain attached to the original lease.
 func (j *EtcdObservationJournal) SealOnce(ctx context.Context, window ObservationWindow, claims []ObservationClaim,

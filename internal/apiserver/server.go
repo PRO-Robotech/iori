@@ -27,6 +27,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apigrpc"
 	"github.com/PRO-Robotech/iori/internal/apihttp"
 	"github.com/PRO-Robotech/iori/internal/service"
+	"github.com/PRO-Robotech/iori/internal/workloadobservation"
 )
 
 // Config explicitly assigns each listener and its transport credentials.
@@ -44,15 +45,16 @@ type Config struct {
 // PublicAuthority must be the authority used to construct Service.
 // ControllerVerifier must authenticate with PrivateAuthority.
 type Dependencies struct {
-	Service            *service.Service
-	PublicAuthority    access.Authority
-	VaultCredentials   apihttp.VaultCredentialBinder
-	PrivateAuthority   access.Authority
-	ControllerVerifier apigrpc.ControllerVerifier
-	CheckReadiness     func(context.Context) (database, durability error)
-	Metrics            http.Handler
-	PublicMetrics      *apihttp.Metrics
-	PrivateMetrics     *grpcsrv.ServerLatency
+	Service                *service.Service
+	PublicAuthority        access.Authority
+	VaultCredentials       apihttp.VaultCredentialBinder
+	PrivateAuthority       access.Authority
+	ControllerVerifier     apigrpc.ControllerVerifier
+	CheckReadiness         func(context.Context) (database, durability error)
+	Metrics                http.Handler
+	PublicMetrics          *apihttp.Metrics
+	PrivateMetrics         *grpcsrv.ServerLatency
+	ScopedObservationSlots []apigrpc.ScopedObservationSlot
 }
 
 // ErrShutdownTimeout reports expiry of the shared listener drain budget.
@@ -89,7 +91,22 @@ func New(cfg Config, deps Dependencies) (*Server, error) {
 	if err != nil {
 		return nil, errors.New("could not register public API")
 	}
-	private, err := apigrpc.NewObserved(cfg.PrivateCertificate, cfg.ControllerRoots, deps.ControllerVerifier, controller, controller.Operations(), probes.accepting.Load, deps.PrivateMetrics)
+	var scoped *apigrpc.ScopedObservationHandler
+	if len(deps.ScopedObservationSlots) != 0 {
+		scoped, err = apigrpc.NewScopedObservationHandler(deps.ControllerVerifier, func(ctx context.Context, target workloadobservation.ObservationTarget) error {
+			return controller.ConfirmScopedWorkloadObservation(ctx, service.ScopedWorkloadObservationTarget{
+				Address: target.Scope.Address, ControllerID: target.ControllerID, WorkloadTargetID: target.WorkloadTargetID,
+				AssignmentGeneration: target.Scope.AssignmentGeneration, SpecRevision: target.Scope.SpecRevision,
+				NormalizationVersion: target.NormalizationVersion, SpecDigest: target.SpecDigest,
+				ProtectedTargetsDigest: target.Scope.ProtectedTargetsDigest, TrustedBuildDigest: target.TrustedBuildDigest,
+			})
+		}, deps.ScopedObservationSlots)
+		if err != nil {
+			return nil, err
+		}
+	}
+	private, err := apigrpc.NewObservedWithScopedObservation(cfg.PrivateCertificate, cfg.ControllerRoots, deps.ControllerVerifier,
+		controller, controller.Operations(), probes.accepting.Load, deps.PrivateMetrics, scoped)
 	if err != nil {
 		return nil, errors.New("could not register private API")
 	}

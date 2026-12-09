@@ -39,14 +39,18 @@ type reportIngress struct {
 	observe   grpc.UnaryServerInterceptor
 	accepting func() bool
 	slots     chan struct{}
+	scoped    *ScopedObservationHandler
 }
 
-func newReportIngress(next http.Handler, cert tls.Certificate, roots *x509.CertPool, observe grpc.UnaryServerInterceptor, accepting func() bool) *privateIngress {
+func newReportIngress(next http.Handler, cert tls.Certificate, roots *x509.CertPool, observe grpc.UnaryServerInterceptor,
+	accepting func() bool, scoped *ScopedObservationHandler,
+) *privateIngress {
 	protocols := new(http.Protocols)
 	protocols.SetHTTP2(true)
 	ingress := &privateIngress{pending: make(map[net.Conn]struct{})}
 	ingress.Server = &http.Server{
-		Handler:   &reportIngress{next: next, observe: observe, accepting: accepting, slots: make(chan struct{}, maxConcurrentReports)},
+		Handler: &reportIngress{next: next, observe: observe, accepting: accepting,
+			slots: make(chan struct{}, maxConcurrentReports), scoped: scoped},
 		Protocols: protocols,
 		HTTP2: &http.HTTP2Config{
 			MaxReadFrameSize:              16 << 10,
@@ -68,6 +72,14 @@ func newReportIngress(next http.Handler, cert tls.Certificate, roots *x509.CertP
 }
 
 func (i *reportIngress) ServeHTTP(w http.ResponseWriter, request *http.Request) {
+	if i.scoped != nil && (request.RequestURI == ObservationClaimPath || request.RequestURI == ObservationConfirmPath) {
+		if i.accepting != nil && !i.accepting() {
+			observationFailure(w, http.StatusServiceUnavailable)
+			return
+		}
+		i.scoped.ServeHTTP(w, request)
+		return
+	}
 	ctx := request.Context()
 	if isReportRequest(request) {
 		if expiredGRPCTimeout(request.Header.Get("Grpc-Timeout")) {
