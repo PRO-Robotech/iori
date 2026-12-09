@@ -92,7 +92,11 @@ func (j *scopedJournalFixture) AcceptConfirmation(_ context.Context, window wala
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.acceptCalls++
-	if !j.confirmed || j.accepted || window != j.window || claim != j.claim {
+	// A signed opening recreates the same deadline instant in UTC.
+	expected := j.window
+	expected.Deadline = expected.Deadline.UTC()
+	window.Deadline = window.Deadline.UTC()
+	if !j.confirmed || j.accepted || window != expected || claim != j.claim {
 		return walauthority.ErrObservationConflict
 	}
 	if j.acceptErr != nil {
