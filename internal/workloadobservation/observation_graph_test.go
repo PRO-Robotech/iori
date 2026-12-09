@@ -25,6 +25,7 @@ type graphJournal struct {
 	calls        int
 	predecessors []walauthority.ObservationClaim
 	err          error
+	sealed       bool
 }
 
 func (j *graphJournal) Claim(_ context.Context, _ walauthority.ObservationWindow, step uint16,
@@ -44,7 +45,14 @@ func (j *graphJournal) SealOnce(_ context.Context, _ walauthority.ObservationWin
 	if result == ([sha256.Size]byte{}) {
 		return errors.New("missing seal result")
 	}
-	return j.err
+	if j.err != nil {
+		return j.err
+	}
+	if j.sealed {
+		return walauthority.ErrObservationConflict
+	}
+	j.sealed = true
+	return nil
 }
 
 type graphFixture struct {
@@ -85,10 +93,11 @@ func newGraphFixture(t *testing.T) graphFixture {
 					ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001"},
 				AssignmentGeneration: 5, SpecRevision: 7, ProtectedTargetsDigest: receiptTestDigest("5"),
 			},
-			ControllerID: "controller-a", SpecDigest: receiptTestDigest("6"), WorkloadTargetID: "workloads-a",
+			ControllerID: "controller-a", SpecDigest: receiptTestDigest("6"), WorkloadTargetID: "workloads-a", NormalizationVersion: 1,
 			ComponentID: "component-a", ProfileID: "profile-a", ProfileDigest: receiptTestDigest("7"),
+			TrustedBuildDigest: receiptTestDigest("a"),
 		},
-		ProofDigest: receiptTestDigest("8"), OpenedAt: now, Deadline: now.Add(3 * time.Second),
+		ProofDigest: receiptTestDigest("8"), RequestDigest: receiptTestDigest("9"), OpenedAt: now, Deadline: now.Add(3 * time.Second),
 	}
 	prepared, err := fixture.Prepare(now, fixture.scope, sha256.Sum256([]byte("quota")), 1, fixture.selectors)
 	if err != nil {
@@ -180,16 +189,13 @@ func TestObservationGraphClaimRequiresExactPredecessors(t *testing.T) {
 	}
 }
 
-func TestObservationGraphSealRequiresCurrentScopeAndCompleteChain(t *testing.T) {
+func TestObservationGraphSealRequiresCompleteChainBeforeTargetComparison(t *testing.T) {
 	f := newGraphFixture(t)
 	one, two := f.claim(t, 1), f.claim(t, 2)
 	three := f.claim(t, 3, one, two)
 	four := f.claim(t, 4, three)
-	current := f.scope.Target
 	coordinator := "spiffe://site.test/guard"
 	all := []ObservationOutcome{four, two, three, one}
-	stale := current
-	stale.Scope.SpecRevision++
 	forged := three
 	forged.Claim.Binding = one.Claim.Binding
 	forged.Receipt, _ = f.signers[2].Sign(f.journal.now, OwnerReceipt{Slot: f.bound.receiptSlot(forged.Claim),
@@ -201,33 +207,51 @@ func TestObservationGraphSealRequiresCurrentScopeAndCompleteChain(t *testing.T) 
 		name        string
 		now         time.Time
 		coordinator string
-		target      ObservationTarget
 		outcomes    []ObservationOutcome
 	}{
-		{"wrong caller", f.journal.now, "spiffe://site.test/other-guard", current, all},
-		{"expired", f.scope.Deadline, coordinator, current, all},
-		{"changed scope", f.journal.now, coordinator, stale, all},
-		{"incomplete", f.journal.now, coordinator, current, all[:3]},
-		{"duplicate", f.journal.now, coordinator, current, []ObservationOutcome{one, two, three, three}},
-		{"signed different causal chain", f.journal.now, coordinator, current, []ObservationOutcome{one, two, forged, four}},
+		{"wrong caller", f.journal.now, "spiffe://site.test/other-guard", all},
+		{"expired", f.scope.Deadline, coordinator, all},
+		{"incomplete", f.journal.now, coordinator, all[:3]},
+		{"duplicate", f.journal.now, coordinator, []ObservationOutcome{one, two, three, three}},
+		{"signed different causal chain", f.journal.now, coordinator, []ObservationOutcome{one, two, forged, four}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			err := f.bound.SealOnce(t.Context(), f.journal, tt.now, tt.coordinator, tt.target, tt.outcomes)
-			if err != walauthority.ErrObservationInvalid || f.journal.calls != 4 {
+			sealed, err := f.bound.SealOnce(t.Context(), f.journal, tt.now, tt.coordinator, tt.outcomes)
+			if err != walauthority.ErrObservationInvalid || sealed != (SealedObservation{}) || f.journal.calls != 4 {
 				t.Fatalf("invalid seal reached CAS: calls=%d, err=%v", f.journal.calls, err)
 			}
 		})
 	}
-	if err := f.bound.SealOnce(t.Context(), f.journal, f.journal.now, coordinator, current, all); err != nil {
+	f.journal.err = walauthority.ErrObservationUnavailable
+	if sealed, err := f.bound.SealOnce(t.Context(), f.journal, f.journal.now, coordinator, all); err != f.journal.err ||
+		sealed != (SealedObservation{}) || sealed.MatchesTarget(f.journal.now, f.scope.Target) {
+		t.Fatalf("indeterminate CAS allowed closing target comparison: %v", err)
+	}
+	f.journal.err = nil
+	sealed, err := f.bound.SealOnce(t.Context(), f.journal, f.journal.now, coordinator, all)
+	if err != nil {
 		t.Fatal(err)
 	}
 	want := []walauthority.ObservationClaim{one.Claim, two.Claim, three.Claim, four.Claim}
-	if !slices.Equal(f.journal.predecessors, want) {
+	if !f.journal.sealed || !slices.Equal(f.journal.predecessors, want) {
 		t.Fatal("seal CAS did not get every exact claim in installed order")
 	}
-	f.journal.err = walauthority.ErrObservationUnavailable
-	if err := f.bound.SealOnce(t.Context(), f.journal, f.journal.now, coordinator, current, all); err != f.journal.err {
-		t.Fatalf("seal changed the backend outcome: %v", err)
+	current := f.scope.Target
+	stale := current
+	stale.Scope.SpecRevision++
+	changedNormalization := current
+	changedNormalization.NormalizationVersion++
+	changedTrustedBuild := current
+	changedTrustedBuild.TrustedBuildDigest = receiptTestDigest("b")
+	checkedAt := f.journal.now.Add(time.Millisecond)
+	if !sealed.MatchesTarget(checkedAt, current) || sealed.MatchesTarget(checkedAt, stale) ||
+		sealed.MatchesTarget(checkedAt, changedNormalization) || sealed.MatchesTarget(checkedAt, changedTrustedBuild) ||
+		sealed.MatchesTarget(f.scope.Deadline, current) || sealed.MatchesTarget(f.opened, current) {
+		t.Fatal("closing comparison did not require the exact opening target within the observation lifetime")
+	}
+	if loser, err := f.bound.SealOnce(t.Context(), f.journal, f.journal.now, coordinator, all); err != walauthority.ErrObservationConflict ||
+		loser != (SealedObservation{}) || loser.MatchesTarget(checkedAt, current) {
+		t.Fatalf("losing CAS allowed closing target comparison: %v", err)
 	}
 }
 
@@ -243,6 +267,12 @@ func TestObservationGraphBindsImmutableInstalledOpening(t *testing.T) {
 	}
 	alternateScope := f.scope
 	alternateScope.ProofDigest = receiptTestDigest("a")
+	alternateRequest := f.scope
+	alternateRequest.RequestDigest = receiptTestDigest("b")
+	alternateNormalization := f.scope
+	alternateNormalization.Target.NormalizationVersion++
+	alternateTrustedBuild := f.scope
+	alternateTrustedBuild.Target.TrustedBuildDigest = receiptTestDigest("c")
 	alternateSelectors := slices.Clone(f.selectors)
 	alternateSelectors[0] = receiptTestDigest("a")
 	alternateSteps := slices.Clone(f.steps)
@@ -253,6 +283,9 @@ func TestObservationGraphBindsImmutableInstalledOpening(t *testing.T) {
 	}
 	for _, prepared := range []PreparedObservation{
 		prepare(f.ObservationGraph, alternateScope, f.selectors),
+		prepare(f.ObservationGraph, alternateRequest, f.selectors),
+		prepare(f.ObservationGraph, alternateNormalization, f.selectors),
+		prepare(f.ObservationGraph, alternateTrustedBuild, f.selectors),
 		prepare(f.ObservationGraph, f.scope, alternateSelectors),
 		prepare(alternateGraph, f.scope, f.selectors),
 	} {
@@ -261,6 +294,22 @@ func TestObservationGraphBindsImmutableInstalledOpening(t *testing.T) {
 		}
 	}
 	prepared := prepare(f.ObservationGraph, f.scope, f.selectors)
+	copyOfTarget := prepared.Target()
+	copyOfTarget.Scope.SpecRevision++
+	if copyOfTarget == prepared.Target() || prepared.Target() != f.scope.Target || f.bound.Target() != f.scope.Target {
+		t.Fatal("target accessor changed the immutable opening")
+	}
+	missingRequest := f.scope
+	missingRequest.RequestDigest = ""
+	missingNormalization := f.scope
+	missingNormalization.Target.NormalizationVersion = 0
+	missingTrustedBuild := f.scope
+	missingTrustedBuild.Target.TrustedBuildDigest = ""
+	for _, invalid := range []ObservationScope{missingRequest, missingNormalization, missingTrustedBuild} {
+		if _, err := f.Prepare(f.opened, invalid, f.window.Partition, f.window.Slot, f.selectors); err != walauthority.ErrObservationInvalid {
+			t.Fatalf("incomplete opening scope was accepted: %v", err)
+		}
+	}
 	reorderedSteps := slices.Clone(f.steps)
 	reorderedSteps[0].Predecessors = []uint16{}
 	reorderedSteps[2].Predecessors = []uint16{2, 1}

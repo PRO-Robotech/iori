@@ -81,16 +81,19 @@ func NewObservationGraph(installationID, coordinator string, steps []Observation
 
 // ObservationTarget содержит точное назначение, полученное после штатного GetTarget.
 type ObservationTarget struct {
-	Scope                        statusevidence.Scope
-	ClusterID, ControllerID      string
-	SpecDigest, WorkloadTargetID string
-	ComponentID, ProfileID       string
-	ProfileDigest                string
+	Scope                          statusevidence.Scope
+	ClusterID, ControllerID        string
+	SpecDigest, TrustedBuildDigest string
+	NormalizationVersion           int64
+	WorkloadTargetID, ComponentID  string
+	// Профиль закреплён доказательством. Владельцы проверяют его по живому плану.
+	ProfileID, ProfileDigest string
 }
 
 type ObservationScope struct {
 	Target             ObservationTarget
 	ProofDigest        string
+	RequestDigest      string
 	OpenedAt, Deadline time.Time
 }
 
@@ -120,12 +123,12 @@ func (g *ObservationGraph) Prepare(now time.Time, scope ObservationScope, partit
 		Phase                     ReceiptPhase
 		Graph                     [sha256.Size]byte
 		Target                    ObservationTarget
-		Proof                     string
+		Proof, Request            string
 		OpenedAtMS, DeadlineMS    int64
 		Partition                 [sha256.Size]byte
 		Slot                      uint8
 		Selectors                 []string
-	}{g.installationID, g.coordinator, ReceiptGuardPhase, g.digest, scope.Target, scope.ProofDigest,
+	}{g.installationID, g.coordinator, ReceiptGuardPhase, g.digest, scope.Target, scope.ProofDigest, scope.RequestDigest,
 		scope.OpenedAt.UnixMilli(), scope.Deadline.UnixMilli(), partition, slot, selectors})
 	if err != nil {
 		return PreparedObservation{}, walauthority.ErrObservationInvalid
@@ -146,13 +149,18 @@ func (s ObservationScope) validAt(now time.Time) bool {
 		jwsv1.ValidApplicationID(address.ApplicationID) && jwsv1.ValidEnvironmentID(address.EnvironmentID) &&
 		jwsv1.ValidID(target.ClusterID) && jwsv1.ValidID(target.ControllerID) && jwsv1.ValidID(target.WorkloadTargetID) &&
 		jwsv1.ValidID(target.ComponentID) && jwsv1.ValidID(target.ProfileID) &&
-		scope.AssignmentGeneration > 0 && scope.SpecRevision > 0 &&
+		scope.AssignmentGeneration > 0 && scope.SpecRevision > 0 && target.NormalizationVersion > 0 &&
 		workloaddelivery.ValidMaterialDigest(scope.ProtectedTargetsDigest) && workloaddelivery.ValidMaterialDigest(target.SpecDigest) &&
-		workloaddelivery.ValidMaterialDigest(target.ProfileDigest) && workloaddelivery.ValidMaterialDigest(s.ProofDigest)
+		workloaddelivery.ValidMaterialDigest(target.TrustedBuildDigest) && workloaddelivery.ValidMaterialDigest(target.ProfileDigest) &&
+		workloaddelivery.ValidMaterialDigest(s.ProofDigest) && workloaddelivery.ValidMaterialDigest(s.RequestDigest)
 }
 
 func (p PreparedObservation) JournalOpening() walauthority.ObservationOpening {
 	return p.opening
+}
+
+func (p PreparedObservation) Target() ObservationTarget {
+	return p.scope.Target
 }
 
 type BoundObservation struct {
@@ -160,9 +168,13 @@ type BoundObservation struct {
 	window   walauthority.ObservationWindow
 }
 
+func (b BoundObservation) Target() ObservationTarget {
+	return b.prepared.Target()
+}
+
 // BindAuthenticatedWindow принимает окно из подтверждённого Begin либо после
 // аутентификации подписанного начала. Область пересчитывается из доверенных
-// входов до проверки; журнал сверяет идентификатор окна, эпоху и lease в CAS.
+// входов до проверки. Журнал сверяет идентификатор окна, эпоху и lease в CAS.
 func (p PreparedObservation) BindAuthenticatedWindow(now time.Time, window walauthority.ObservationWindow) (BoundObservation, error) {
 	opening := p.opening
 	if !p.live(now) || window.ScopeDigest != opening.ScopeDigest || window.Partition != opening.Partition ||
@@ -243,17 +255,30 @@ func (b BoundObservation) Claim(ctx context.Context, journal ObservationClaimJou
 	return ReservedObservationStep{Claim: claim, Slot: b.receiptSlot(claim)}, nil
 }
 
-// SealOnce вызывается после полной текущей проверки GetTarget от имени
-// координатора. Победитель CAS продолжает штатную проверку proof и Consume.
+// SealedObservation позволяет победителю CAS сверить назначение после штатного
+// GetTarget от имени координатора в пределах исходного срока наблюдения.
+type SealedObservation struct {
+	target              ObservationTarget
+	checkedAt, deadline time.Time
+}
+
+// MatchesTarget сверяет назначение из заключительного GetTarget. Время
+// берётся после его завершения.
+func (s SealedObservation) MatchesTarget(now time.Time, current ObservationTarget) bool {
+	return !s.checkedAt.IsZero() && !now.Before(s.checkedAt) && now.Before(s.deadline) && s.target == current
+}
+
+// SealOnce проверяет полный граф и закрывает окно. Победитель CAS заново
+// выполняет GetTarget и сверяет назначение до штатной проверки proof и Consume.
 func (b BoundObservation) SealOnce(ctx context.Context, journal ObservationClaimJournal, now time.Time,
-	coordinator string, current ObservationTarget, outcomes []ObservationOutcome) error {
+	coordinator string, outcomes []ObservationOutcome) (SealedObservation, error) {
 	if journal == nil || !b.prepared.live(now) || coordinator != b.prepared.graph.coordinator ||
-		current != b.prepared.scope.Target || len(outcomes) != int(b.window.Steps) {
-		return walauthority.ErrObservationInvalid
+		len(outcomes) != int(b.window.Steps) {
+		return SealedObservation{}, walauthority.ErrObservationInvalid
 	}
 	indexed, ok := b.indexOutcomes(outcomes)
 	if !ok {
-		return walauthority.ErrObservationInvalid
+		return SealedObservation{}, walauthority.ErrObservationInvalid
 	}
 	claims := make([]walauthority.ObservationClaim, 0, len(outcomes))
 	digests := make([][sha256.Size]byte, b.window.Steps+1)
@@ -262,22 +287,25 @@ func (b BoundObservation) SealOnce(ctx context.Context, journal ObservationClaim
 	for step := uint16(1); step <= b.window.Steps; step++ {
 		outcome := indexed[step]
 		if outcome.Claim.Binding != b.stepBinding(step, digests) {
-			return walauthority.ErrObservationInvalid
+			return SealedObservation{}, walauthority.ErrObservationInvalid
 		}
 		for _, predecessor := range b.prepared.graph.steps[step-1].Predecessors {
 			if indexed[predecessor].MeasuredAt.After(outcome.Claim.ClaimedAt) {
-				return walauthority.ErrObservationInvalid
+				return SealedObservation{}, walauthority.ErrObservationInvalid
 			}
 		}
 		digest, ok := b.verifyOutcome(now, outcome)
 		if !ok {
-			return walauthority.ErrObservationInvalid
+			return SealedObservation{}, walauthority.ErrObservationInvalid
 		}
 		digests[step] = digest
 		seal.Write(digest[:])
 		claims = append(claims, outcome.Claim)
 	}
-	return journal.SealOnce(ctx, b.window, claims, [sha256.Size]byte(seal.Sum(nil)))
+	if err := journal.SealOnce(ctx, b.window, claims, [sha256.Size]byte(seal.Sum(nil))); err != nil {
+		return SealedObservation{}, err
+	}
+	return SealedObservation{target: b.prepared.scope.Target, checkedAt: now, deadline: b.window.Deadline}, nil
 }
 
 func (b BoundObservation) indexOutcomes(outcomes []ObservationOutcome) ([]ObservationOutcome, bool) {
