@@ -593,7 +593,7 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-effect-owne
 
 ### Подписанное чтение ограждения Deployment
 
-Профили `runtime.scopedObservation` в `iori-api` и `scopedObservation` в `iori-workload-effect-owner` включают закрытое чтение ограждения по одноразовому окну. Для опытной установки нужен внешний Guard, который подаёт подписанное открытие и проверяет квитанцию в составе своего графа. Штатный `iori-vault-route --workload` пока использует обычное наблюдение. Готовность двух процессов подтверждает загрузку профилей. Для сквозной приёмки требуется вызов от подключённого Guard. [Конфигурация API](../../internal/apiconfig/scoped_observation.go) · [Конфигурация владельца](../../internal/apiconfig/scoped_effect_owner_config.go)
+Профили `runtime.scopedObservation` в `iori-api` и `scopedObservation` в `iori-workload-effect-owner` включают закрытое чтение ограждения по одноразовому окну. Для опытной установки нужен внешний Guard, который подаёт подписанное открытие и проверяет квитанцию в составе своего графа. Штатный `iori-vault-route --workload-config` пока использует обычное наблюдение. Готовность двух процессов подтверждает загрузку профилей. Для сквозной приёмки требуется вызов от подключённого Guard. [Конфигурация API](../../internal/apiconfig/scoped_observation.go) · [Конфигурация владельца](../../internal/apiconfig/scoped_effect_owner_config.go)
 
 | Где | Что согласовать |
 |---|---|
