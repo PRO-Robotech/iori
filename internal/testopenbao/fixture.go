@@ -18,18 +18,27 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
+)
+
+const (
+	fixtureJWTMount = "iori-jwt"
+	fixtureJWTRole  = "iori-inline"
 )
 
 type Config struct {
@@ -37,6 +46,17 @@ type Config struct {
 	Target                                      vaultkv.Target
 	DataPath                                    string
 	Data                                        map[string]string
+
+	// JWT supplies a live issuer's public pins. Nil keeps the metadata-only
+	// profile with its own disposable JWKS.
+	JWT *JWTIssuerProfile
+}
+
+// JWTIssuerProfile pins the exact public key endpoint, TLS trust, signing
+// algorithm and declared revision for a live OAuth issuer. Issuer and audience
+// come from Config. The caller retains ownership of the external issuer.
+type JWTIssuerProfile struct {
+	JWKSURL, JWKSCAPEM, SigningAlgorithm, RevisionDigest string
 }
 
 // Profile mirrors the installed JWT profile inputs. Its underlying struct
@@ -79,11 +99,14 @@ func Open(t *testing.T, cfg Config) *Fixture {
 	}
 	endpoint := vaultkv.Endpoint{Origin: "https://127.0.0.1", KVMount: cfg.KVMount, AuthMode: vaultkv.AuthProtectedOAuth}
 	var kv vaultkv.Client
-	path, err := kv.Path(cfg.Target)
+	dataPath, err := kv.Path(cfg.Target)
 	if err != nil || cfg.Target.RetireOperationID != "" || endpoint.Validate() != nil ||
-		cfg.DataPath != cfg.KVMount+"/data/"+path || !jwsv1.ValidID(cfg.ServiceAccountID) ||
+		cfg.DataPath != cfg.KVMount+"/data/"+dataPath || !jwsv1.ValidID(cfg.ServiceAccountID) ||
 		cfg.Issuer == "" || cfg.Audience == "" || len(cfg.Data) == 0 {
 		t.Fatal("native OpenBao fixture requires one exact published workload route and identity")
+	}
+	if cfg.JWT != nil && !validLiveJWTIssuerProfile(endpoint, cfg.Issuer, cfg.Audience, *cfg.JWT) {
+		t.Fatal("native OpenBao fixture requires the live issuer's exact HTTPS and public signing pins")
 	}
 	for key := range cfg.Data {
 		if !vaultinput.ValidKey(key) {
@@ -99,7 +122,7 @@ func Open(t *testing.T, cfg Config) *Fixture {
 	if data["version"] != float64(1) {
 		t.Fatal("native OpenBao fixture did not publish physical version one")
 	}
-	b.Profile = b.installProfile(cfg.Issuer, cfg.Audience)
+	b.Profile = b.installProfile(cfg.Issuer, cfg.Audience, cfg.JWT)
 	b.ProfileDigest = vaultkv.OpenBaoProfileDigest(endpoint, b.Profile.AuthMount, b.Profile.Role, b.Profile.RevisionDigest)
 	if b.ProfileDigest == "" {
 		t.Fatal("native OpenBao fixture profile digest unavailable")
@@ -211,7 +234,51 @@ func start(t *testing.T, binary string) *Fixture {
 	return nil
 }
 
-func (b *Fixture) installProfile(issuer, audience string) Profile {
+func validLiveJWTIssuerProfile(endpoint vaultkv.Endpoint, issuer, audience string, cfg JWTIssuerProfile) bool {
+	origin, err := ioriclient.NormalizeOrigin(issuer)
+	if err != nil || origin != issuer || audience == "" || strings.ContainsFunc(audience, unicode.IsSpace) ||
+		vaultkv.OpenBaoProfileDigest(endpoint, fixtureJWTMount, fixtureJWTRole, cfg.RevisionDigest) == "" {
+		return false
+	}
+	jwks, err := url.Parse(cfg.JWKSURL)
+	if err != nil || len(cfg.JWKSURL) > 4096 || jwks.Scheme != "https" || len(jwks.Path) < 2 ||
+		jwks.Path != path.Clean(jwks.Path) || jwks.EscapedPath() != jwks.Path || cfg.JWKSURL != issuer+jwks.Path ||
+		!validJWKSCertificates(cfg.JWKSCAPEM) {
+		return false
+	}
+	switch cfg.SigningAlgorithm {
+	case "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA":
+		return true
+	default:
+		return false
+	}
+}
+
+func validJWKSCertificates(raw string) bool {
+	if len(raw) == 0 || len(raw) > 128<<10 {
+		return false
+	}
+	rest := bytes.TrimSpace([]byte(raw))
+	count := 0
+	for len(rest) != 0 {
+		if !bytes.HasPrefix(rest, []byte("-----BEGIN CERTIFICATE-----")) {
+			return false
+		}
+		block, next := pem.Decode(rest)
+		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 ||
+			bytes.Count(rest[:len(rest)-len(next)], []byte("-----BEGIN ")) != 1 {
+			return false
+		}
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return false
+		}
+		rest = bytes.TrimSpace(next)
+		count++
+	}
+	return count != 0
+}
+
+func (b *Fixture) metadataJWKS() JWTIssuerProfile {
 	b.t.Helper()
 	public, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -225,9 +292,25 @@ func (b *Fixture) installProfile(issuer, audience string) Profile {
 		}}})
 	}))
 	b.t.Cleanup(jwks.Close)
-	p := Profile{AuthMount: "iori-jwt", Role: "iori-inline", NamespaceID: "root", Issuer: issuer,
+	return JWTIssuerProfile{
 		JWKSURL: jwks.URL + "/jwks", JWKSCAPEM: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: jwks.Certificate().Raw})),
-		RevisionDigest: "sha256:" + strings.Repeat("a", 64), Audiences: []string{audience}, SupportedAlgorithms: []string{"EdDSA"}, TokenTTLSeconds: 10}
+		RevisionDigest: "sha256:" + strings.Repeat("a", 64), SigningAlgorithm: "EdDSA",
+	}
+}
+
+func (b *Fixture) installProfile(issuer, audience string, live *JWTIssuerProfile) Profile {
+	b.t.Helper()
+	var pins JWTIssuerProfile
+	if live == nil {
+		pins = b.metadataJWKS()
+	} else {
+		pins = *live
+	}
+	p := Profile{
+		AuthMount: fixtureJWTMount, Role: fixtureJWTRole, NamespaceID: "root", Issuer: issuer,
+		JWKSURL: pins.JWKSURL, JWKSCAPEM: pins.JWKSCAPEM, RevisionDigest: pins.RevisionDigest,
+		Audiences: []string{audience}, SupportedAlgorithms: []string{pins.SigningAlgorithm}, TokenTTLSeconds: 10,
+	}
 	auth := "auth/" + p.AuthMount
 	b.admin(http.MethodPost, "sys/"+auth, map[string]any{"type": "jwt", "config": map[string]any{"case_sensitive_alias": true}})
 	p.MountAccessor = b.requireString(b.admin(http.MethodGet, "sys/mounts/"+auth, nil), "data", "accessor")
@@ -238,6 +321,14 @@ func (b *Fixture) installProfile(issuer, audience string) Profile {
 		"token_policies": []string{}, "token_no_default_policy": true, "token_ttl": p.TokenTTLSeconds,
 		"token_explicit_max_ttl": p.TokenTTLSeconds, "clock_skew_leeway": -1, "expiration_leeway": -1, "not_before_leeway": -1,
 	})
+	if live != nil {
+		data, _ := b.admin(http.MethodGet, auth+"/config", nil)["data"].(map[string]any)
+		algorithms, _ := data["jwt_supported_algs"].([]any)
+		if data["bound_issuer"] != p.Issuer || data["jwks_url"] != p.JWKSURL || data["jwks_ca_pem"] != p.JWKSCAPEM ||
+			len(algorithms) != 1 || algorithms[0] != pins.SigningAlgorithm {
+			b.t.Fatal("native OpenBao did not retain the exact live issuer and JWKS configuration")
+		}
+	}
 	return p
 }
 
