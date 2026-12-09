@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -22,6 +23,12 @@ func testOpening() ObservationOpening {
 		Steps:       2,
 		Deadline:    time.Now().Add(3 * time.Second).UTC().Truncate(time.Millisecond),
 	}
+}
+
+func testAlternateOpening(opening ObservationOpening, slot uint8) ObservationOpening {
+	opening.ScopeDigest = sha256.Sum256(append(opening.ScopeDigest[:], slot))
+	opening.Slot = slot
+	return opening
 }
 
 type observationQuorum struct {
@@ -82,11 +89,26 @@ func (q *observationQuorum) journal() *EtcdObservationJournal {
 					return false, errors.New("unexpected comparison")
 				}
 			}
+			if len(request.Success) == 0 || len(request.Success) > 2 {
+				return false, errors.New("unexpected observation writers")
+			}
 			put := request.Success[0].GetRequestPut()
-			if put.Lease <= 0 {
+			if put.GetLease() <= 0 {
 				return false, errors.New("record without lease")
 			}
+			var released string
+			if len(request.Success) == 2 {
+				remove := request.Success[1].GetRequestDeleteRange()
+				if remove == nil || len(remove.RangeEnd) != 0 || remove.PrevKv ||
+					!bytes.Equal(remove.Key, request.Compare[0].Key) || q.values[string(remove.Key)] == nil {
+					return false, errors.New("release does not delete exactly the compared slot")
+				}
+				released = string(remove.Key)
+			}
 			q.values[string(put.Key)] = bytes.Clone(put.Value)
+			if released != "" {
+				delete(q.values, released)
+			}
 			if q.loseReply {
 				q.loseReply = false
 				return false, context.DeadlineExceeded
@@ -157,6 +179,95 @@ func TestEtcdObservationClaimsAndSealOnce(t *testing.T) {
 	if err := first.SealOnce(t.Context(), window, claims, input); !errors.Is(err, ErrObservationConflict) {
 		t.Fatalf("second seal: %v", err)
 	}
+	if q.values[first.windowKey(window)] != nil ||
+		!bytes.Equal(q.values[first.claimKey(window, 1)], claimValue(one)) ||
+		!bytes.Equal(q.values[first.claimKey(window, 2)], claimValue(two)) || q.values[first.sealKey(window)] == nil {
+		t.Fatal("seal did not release the slot and preserve the window history")
+	}
+	reopened, err := second.Begin(t.Context(), opening, epoch)
+	if err != nil || reopened.ID == window.ID || reopened.LeaseID == window.LeaseID {
+		t.Fatalf("sealed slot did not reopen with a fresh identity: %v", err)
+	}
+	if err := first.SealOnce(t.Context(), window, claims, input); !errors.Is(err, ErrObservationConflict) {
+		t.Fatalf("old seal won after the slot reopened: %v", err)
+	}
+	if _, err := first.Claim(t.Context(), window, 1, input, nil); !errors.Is(err, ErrObservationConflict) {
+		t.Fatalf("old claim won after the slot reopened: %v", err)
+	}
+	if !bytes.Equal(q.values[first.windowKey(reopened)], openingValue(reopened)) {
+		t.Fatal("a losing operation changed the replacement slot")
+	}
+}
+
+func TestEtcdObservationBeginAnyUsesOneLeaseAndTriesSlotsInOrder(t *testing.T) {
+	q := newObservationQuorum()
+	first, second := q.journal(), q.journal()
+	opening := testOpening()
+	alternate := testAlternateOpening(opening, 1)
+	epoch := mustObservationEpoch(t, first)
+	incumbent, err := first.Begin(t.Context(), opening, epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attempts []*etcdserverpb.PutRequest
+	transact := second.txn
+	second.txn = func(ctx context.Context, request *etcdserverpb.TxnRequest, revision uint64) (bool, error) {
+		attempts = append(attempts, request.Success[0].GetRequestPut())
+		return transact(ctx, request, revision)
+	}
+
+	openings := []ObservationOpening{opening, alternate}
+	selected, err := second.BeginAny(t.Context(), openings, epoch)
+	if err != nil || selected.ObservationOpening != alternate || selected.AdmissionRevision != incumbent.AdmissionRevision ||
+		len(attempts) != 2 || q.nextLease != 2 || len(q.revoked) != 0 {
+		t.Fatalf("did not select the first free slot with one lease: slot %d, attempts %d, error %v", selected.Slot, len(attempts), err)
+	}
+	firstAttempt := selected
+	firstAttempt.ObservationOpening = opening
+	for index, window := range []ObservationWindow{firstAttempt, selected} {
+		put := attempts[index]
+		if put.Lease != selected.LeaseID || string(put.Key) != second.windowKey(window) || !bytes.Equal(put.Value, openingValue(window)) {
+			t.Fatalf("attempt %d changed the opening UUID, lease, or prepared binding", index)
+		}
+	}
+	if window, err := first.BeginAny(t.Context(), openings, epoch); !errors.Is(err, ErrObservationConflict) ||
+		window != (ObservationWindow{}) || !slices.Equal(q.revoked, []int64{3}) {
+		t.Fatalf("exhausted slots did not release exactly the rejected lease: %v, %v", err, q.revoked)
+	}
+}
+
+func TestEtcdObservationBeginAnyValidatesEveryCandidateBeforeWriting(t *testing.T) {
+	q := newObservationQuorum()
+	journal := q.journal()
+	opening := testOpening()
+	alternate := testAlternateOpening(opening, 1)
+	epoch := mustObservationEpoch(t, journal)
+	for _, test := range []struct {
+		name   string
+		change func(*ObservationOpening)
+	}{
+		{"partition", func(o *ObservationOpening) { o.Partition = sha256.Sum256([]byte("other tenant quota")) }},
+		{"deadline", func(o *ObservationOpening) { o.Deadline = o.Deadline.Add(-time.Millisecond) }},
+		{"step count", func(o *ObservationOpening) { o.Steps++ }},
+		{"duplicate slot", func(o *ObservationOpening) { o.Slot = opening.Slot }},
+		{"foreign slot", func(o *ObservationOpening) { o.Slot = journal.slots }},
+		{"missing hash", func(o *ObservationOpening) { o.ScopeDigest = [sha256.Size]byte{} }},
+		{"duplicate digest", func(o *ObservationOpening) { o.ScopeDigest = opening.ScopeDigest }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			bad := alternate
+			test.change(&bad)
+			if window, err := journal.BeginAny(t.Context(), []ObservationOpening{opening, bad}, epoch); !errors.Is(err, ErrObservationInvalid) ||
+				window != (ObservationWindow{}) || q.nextLease != 0 || len(q.values) != 0 {
+				t.Fatalf("invalid alternate reserved a lease or wrote a slot: %v", err)
+			}
+		})
+	}
+	for _, openings := range [][]ObservationOpening{nil, {opening, alternate, opening}} {
+		if _, err := journal.BeginAny(t.Context(), openings, epoch); !errors.Is(err, ErrObservationInvalid) || q.nextLease != 0 {
+			t.Fatalf("unbounded slot list reserved a lease: %v", err)
+		}
+	}
 }
 
 func TestEtcdObservationClosesOnUnknownWriteAndChangedAdmission(t *testing.T) {
@@ -207,15 +318,96 @@ func TestEtcdObservationRetainsLeaseOnUnknownOpening(t *testing.T) {
 	q := newObservationQuorum()
 	j := q.journal()
 	opening := testOpening()
+	alternate := testAlternateOpening(opening, 1)
 	epoch := mustObservationEpoch(t, j)
 	q.loseReply = true
-	if window, err := j.Begin(t.Context(), opening, epoch); !errors.Is(err, ErrObservationUnavailable) ||
-		window != (ObservationWindow{}) || len(q.revoked) != 0 {
+	if window, err := j.BeginAny(t.Context(), []ObservationOpening{opening, alternate}, epoch); !errors.Is(err, ErrObservationUnavailable) ||
+		window != (ObservationWindow{}) || len(q.revoked) != 0 || len(q.values) != 1 ||
+		q.values[j.windowKey(ObservationWindow{ObservationOpening: alternate})] != nil {
 		t.Fatalf("unknown opening exposed a window or revoked a lease: %v, %v, %v", window, err, q.revoked)
 	}
 	if _, err := j.Begin(t.Context(), opening, epoch); !errors.Is(err, ErrObservationConflict) ||
 		len(q.revoked) != 1 || q.revoked[0] == 1 {
 		t.Fatalf("later conflict released an uncertain opening: %v, %v", err, q.revoked)
+	}
+}
+
+func TestEtcdObservationBeginAnyStopsAfterAdmissionChangesBetweenCandidates(t *testing.T) {
+	q := newObservationQuorum()
+	first, second := q.journal(), q.journal()
+	opening := testOpening()
+	alternate := testAlternateOpening(opening, 1)
+	epoch := mustObservationEpoch(t, first)
+	if _, err := first.Begin(t.Context(), opening, epoch); err != nil {
+		t.Fatal(err)
+	}
+	transact := second.txn
+	attempts := 0
+	second.txn = func(ctx context.Context, request *etcdserverpb.TxnRequest, revision uint64) (bool, error) {
+		applied, err := transact(ctx, request, revision)
+		attempts++
+		q.admission.Revision++
+		return applied, err
+	}
+	if window, err := second.BeginAny(t.Context(), []ObservationOpening{opening, alternate}, epoch); !errors.Is(err, ErrObservationConflict) ||
+		window != (ObservationWindow{}) || attempts != 1 || !slices.Equal(q.revoked, []int64{2}) || len(q.values) != 1 {
+		t.Fatalf("changed WAL epoch permitted a later slot attempt: %d attempts, %v", attempts, err)
+	}
+	if newWindow, err := first.Begin(t.Context(), alternate, mustObservationEpoch(t, first)); err != nil ||
+		newWindow.AdmissionRevision == epoch.revision {
+		t.Fatalf("alternate could not open from a freshly admitted target: %v", err)
+	}
+}
+
+func TestEtcdObservationLostSealReplyDoesNotAuthorizeTheOldWindow(t *testing.T) {
+	q := newObservationQuorum()
+	first, second := q.journal(), q.journal()
+	opening := testOpening()
+	opening.Steps = 1
+	epoch := mustObservationEpoch(t, first)
+	window, err := first.Begin(t.Context(), opening, epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := sha256.Sum256([]byte("verified step"))
+	claim, err := first.Claim(t.Context(), window, 1, input, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims := []ObservationClaim{claim}
+	q.loseReply = true
+	if err := first.SealOnce(t.Context(), window, claims, input); !errors.Is(err, ErrObservationUnavailable) ||
+		q.values[first.windowKey(window)] != nil || q.values[first.sealKey(window)] == nil || len(q.revoked) != 0 {
+		t.Fatalf("lost seal acknowledgement did not leave the committed pair unconfirmed: %v", err)
+	}
+	reopened, err := second.Begin(t.Context(), opening, epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := second.SealOnce(t.Context(), window, claims, input); !errors.Is(err, ErrObservationConflict) ||
+		!bytes.Equal(q.values[second.windowKey(reopened)], openingValue(reopened)) {
+		t.Fatalf("retry of an uncertain seal affected the replacement slot: %v", err)
+	}
+}
+
+func TestEtcdObservationChecksExactSealDeleteResponse(t *testing.T) {
+	put := &etcdserverpb.ResponseOp{Response: &etcdserverpb.ResponseOp_ResponsePut{ResponsePut: &etcdserverpb.PutResponse{}}}
+	deletion := func(count int64) *etcdserverpb.ResponseOp {
+		return &etcdserverpb.ResponseOp{Response: &etcdserverpb.ResponseOp_ResponseDeleteRange{
+			ResponseDeleteRange: &etcdserverpb.DeleteRangeResponse{Deleted: count},
+		}}
+	}
+	if !validObservationWrites([]*etcdserverpb.ResponseOp{put}, 1) ||
+		!validObservationWrites([]*etcdserverpb.ResponseOp{put, deletion(1)}, 2) {
+		t.Fatal("valid transaction response was rejected")
+	}
+	for _, response := range [][]*etcdserverpb.ResponseOp{
+		{put}, {put, nil}, {put, put}, {deletion(1), put}, {put, deletion(0)}, {put, deletion(2)},
+		{put, deletion(1), deletion(1)},
+	} {
+		if validObservationWrites(response, 2) {
+			t.Fatal("accepted a seal response without exactly one slot deletion")
+		}
 	}
 }
 

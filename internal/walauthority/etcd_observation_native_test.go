@@ -104,11 +104,16 @@ func TestEtcdObservationJournalNative(t *testing.T) {
 		}
 	})
 
-	t.Run("one durable claim and seal across replicas, then physical lease deletion", func(t *testing.T) {
+	t.Run("one durable claim and seal across replicas releases a reusable slot", func(t *testing.T) {
 		opening := nativeOpening(t, 2)
 		window := beginNativeObservation(t, first, opening)
 		if _, err := second.Begin(t.Context(), opening, readNativeEpoch(t, second)); !errors.Is(err, ErrObservationConflict) {
 			t.Fatalf("another replica took the occupied native slot: %v", err)
+		}
+		alternate := testAlternateOpening(opening, 1)
+		if selected, err := second.BeginAny(t.Context(), []ObservationOpening{opening, alternate}, readNativeEpoch(t, second)); err != nil ||
+			selected.ObservationOpening != alternate {
+			t.Fatalf("the occupied native slot prevented opening a valid alternate: %v", err)
 		}
 		one := raceNativeObservation(t, first, second, func(journal *EtcdObservationJournal) (ObservationClaim, error) {
 			return journal.Claim(t.Context(), window, 1, input, nil)
@@ -125,7 +130,7 @@ func TestEtcdObservationJournalNative(t *testing.T) {
 		})
 		records := readNativeKeys(t, admin, nativeWindowRange(first, window))
 		want := map[string][]byte{
-			first.windowKey(window): openingValue(window), first.claimKey(window, 1): claimValue(one),
+			first.claimKey(window, 1): claimValue(one),
 			first.claimKey(window, 2): claimValue(two), first.sealKey(window): []byte(fmt.Sprintf("%x", result)),
 		}
 		if records.Count != int64(len(want)) {
@@ -137,14 +142,57 @@ func TestEtcdObservationJournalNative(t *testing.T) {
 				t.Fatalf("unexpected persisted native record at %s", record.Key)
 			}
 		}
-		waitNativeWindowGone(t, admin, first, window)
-		opening.Deadline = testOpening().Deadline
+		if err := first.SealOnce(t.Context(), window, claims, result); !errors.Is(err, ErrObservationConflict) {
+			t.Fatalf("the sealed native window won a second CAS: %v", err)
+		}
+		// Reopen within the old operation deadline while its history is present.
 		reopened := beginNativeObservation(t, second, opening)
 		if reopened.ID == window.ID || reopened.LeaseID == window.LeaseID {
-			t.Fatal("the freed native slot reused an expired window identity")
+			t.Fatal("the freed native slot reused the old window identity")
 		}
+		if err := first.SealOnce(t.Context(), window, claims, result); !errors.Is(err, ErrObservationConflict) {
+			t.Fatalf("the old seal could delete the replacement slot: %v", err)
+		}
+		if _, err := first.Claim(t.Context(), window, 1, input, nil); !errors.Is(err, ErrObservationConflict) {
+			t.Fatalf("the old claim could use the replacement slot: %v", err)
+		}
+		if got := readNativeKeys(t, admin, &etcdserverpb.RangeRequest{Key: []byte(second.windowKey(reopened))}); got.Count != 1 ||
+			got.Kvs[0].Lease != reopened.LeaseID || !bytes.Equal(got.Kvs[0].Value, openingValue(reopened)) {
+			t.Fatal("a losing transaction changed the replacement slot")
+		}
+		claimNativeObservation(t, second, reopened, 1, input)
+		waitNativeWindowGone(t, admin, first, window)
 		if err := first.SealOnce(t.Context(), window, claims, result); !errors.Is(err, ErrObservationInvalid) {
 			t.Fatalf("expired native seal replay: %v", err)
+		}
+	})
+
+	t.Run("lost native opening reply prevents alternate write", func(t *testing.T) {
+		journal := cluster.journal(t, []int{0, 1, 2})
+		opening := nativeOpening(t, 1)
+		alternate := testAlternateOpening(opening, 1)
+		epoch := readNativeEpoch(t, journal)
+		transact := journal.txn
+		attempts := 0
+		journal.txn = func(ctx context.Context, request *etcdserverpb.TxnRequest, revision uint64) (bool, error) {
+			attempts++
+			applied, err := transact(ctx, request, revision)
+			if applied && err == nil {
+				return false, context.DeadlineExceeded
+			}
+			return applied, err
+		}
+		if window, err := journal.BeginAny(t.Context(), []ObservationOpening{opening, alternate}, epoch); !errors.Is(err, ErrObservationUnavailable) ||
+			window != (ObservationWindow{}) || attempts != 1 {
+			t.Fatalf("lost native acknowledgement allowed an alternate attempt: %d attempts, %v", attempts, err)
+		}
+		firstSlot := journal.windowKey(ObservationWindow{ObservationOpening: opening})
+		if got := readNativeKeys(t, admin, &etcdserverpb.RangeRequest{Key: []byte(firstSlot)}); got.Count != 1 || got.Kvs[0].Lease <= 0 {
+			t.Fatal("lost acknowledgement test did not retain its real leased opening")
+		}
+		secondSlot := journal.windowKey(ObservationWindow{ObservationOpening: alternate})
+		if got := readNativeKeys(t, admin, &etcdserverpb.RangeRequest{Key: []byte(secondSlot)}); got.Count != 0 {
+			t.Fatal("an uncertain opening created a second native slot")
 		}
 	})
 
@@ -180,8 +228,17 @@ func TestEtcdObservationJournalNative(t *testing.T) {
 		}
 		freshOpening := nativeOpening(t, 1)
 		freshOpening.Slot = 1
-		if _, err := first.Begin(t.Context(), freshOpening, epoch); !errors.Is(err, ErrObservationConflict) {
-			t.Fatalf("restored admission bytes let Begin adopt a different epoch: %v", err)
+		stale := cluster.journal(t, []int{0, 1, 2})
+		transact := stale.txn
+		attempts := 0
+		stale.txn = func(ctx context.Context, request *etcdserverpb.TxnRequest, revision uint64) (bool, error) {
+			attempts++
+			return transact(ctx, request, revision)
+		}
+		alternate := testAlternateOpening(freshOpening, 0)
+		if _, err := stale.BeginAny(t.Context(), []ObservationOpening{freshOpening, alternate}, epoch); !errors.Is(err, ErrObservationConflict) ||
+			attempts != 1 {
+			t.Fatalf("restored admission bytes let BeginAny try another epoch: %d attempts, %v", attempts, err)
 		}
 		readyToSeal := beginNativeObservation(t, first, freshOpening)
 		if readyToSeal.AdmissionRevision != restoredRevision {

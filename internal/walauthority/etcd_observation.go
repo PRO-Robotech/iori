@@ -130,10 +130,16 @@ func (j *EtcdObservationJournal) ReadEpoch(ctx context.Context) (ObservationEpoc
 // Begin atomically occupies a quota slot under the supplied WAL admission.
 // It must follow the target authorization performed against that sample.
 func (j *EtcdObservationJournal) Begin(ctx context.Context, opening ObservationOpening, epoch ObservationEpoch) (ObservationWindow, error) {
-	if !j.validOpening(opening, j.now()) || epoch.authority != j.authority || !validObservationRevision(epoch.revision) {
+	return j.BeginAny(ctx, []ObservationOpening{opening}, epoch)
+}
+
+// BeginAny tries the prepared slots in order under the original WAL admission.
+// The caller prepares a scope digest for each candidate before calling BeginAny.
+func (j *EtcdObservationJournal) BeginAny(ctx context.Context, openings []ObservationOpening, epoch ObservationEpoch) (ObservationWindow, error) {
+	if !j.validOpenings(openings, j.now()) || epoch.authority != j.authority || !validObservationRevision(epoch.revision) {
 		return ObservationWindow{}, ErrObservationInvalid
 	}
-	ctx, cancel := context.WithDeadline(ctx, opening.Deadline)
+	ctx, cancel := context.WithDeadline(ctx, openings[0].Deadline)
 	defer cancel()
 	if ctx.Err() != nil {
 		return ObservationWindow{}, ErrObservationUnavailable
@@ -146,18 +152,33 @@ func (j *EtcdObservationJournal) Begin(ctx context.Context, opening ObservationO
 	if err != nil || lease <= 0 {
 		return ObservationWindow{}, ErrObservationUnavailable
 	}
-	window := ObservationWindow{ObservationOpening: opening, ID: id, Authority: j.authority,
-		AdmissionRevision: epoch.revision, LeaseID: lease}
-	slot := j.windowKey(window)
-	if err := j.commit(ctx, window, []*etcdserverpb.Compare{observationVersion(slot, 0)}, slot, openingValue(window)); err != nil {
-		// A valid failed comparison guarantees this lease owns no slot.
-		// An uncertain write keeps its lease and stops the caller.
-		if errors.Is(err, ErrObservationConflict) {
-			j.revoke(ctx, lease)
+	window := ObservationWindow{ID: id, Authority: j.authority, AdmissionRevision: epoch.revision, LeaseID: lease}
+	for index, opening := range openings {
+		if index > 0 {
+			// The last comparison definitely missed. Confirm that it did
+			// not lose the WAL admission before attempting another slot.
+			current, err := j.ReadEpoch(ctx)
+			if err != nil || current != epoch {
+				j.revoke(ctx, lease)
+				if err != nil {
+					return ObservationWindow{}, err
+				}
+				return ObservationWindow{}, ErrObservationConflict
+			}
 		}
-		return ObservationWindow{}, err
+		window.ObservationOpening = opening
+		slot := j.windowKey(window)
+		err := j.commit(ctx, window, []*etcdserverpb.Compare{observationVersion(slot, 0)}, slot, openingValue(window), false)
+		if err == nil {
+			return window, nil
+		}
+		if !errors.Is(err, ErrObservationConflict) {
+			// An uncertain write can own the slot. Leave its lease to expire.
+			return ObservationWindow{}, err
+		}
 	}
-	return window, nil
+	j.revoke(ctx, lease)
+	return ObservationWindow{}, ErrObservationConflict
 }
 
 // Claim reserves one admitted step. The service verifies the required
@@ -187,14 +208,14 @@ func (j *EtcdObservationJournal) Claim(ctx context.Context, window ObservationWi
 	claim := ObservationClaim{Step: step, Nonce: nonce, Binding: binding, ClaimedAt: now}
 	key := j.claimKey(window, step)
 	comparisons = append(comparisons, observationVersion(key, 0))
-	if err := j.commit(ctx, window, comparisons, key, claimValue(claim)); err != nil {
+	if err := j.commit(ctx, window, comparisons, key, claimValue(claim), false); err != nil {
 		return ObservationClaim{}, err
 	}
 	return claim, nil
 }
 
-// SealOnce closes the complete ordered claims after the service has checked
-// their signed results. Only the winning attempt may proceed with a close.
+// SealOnce records the verified result and atomically releases this window's
+// slot. The seal and its claims remain attached to the original lease.
 func (j *EtcdObservationJournal) SealOnce(ctx context.Context, window ObservationWindow, claims []ObservationClaim,
 	result [sha256.Size]byte) error {
 	if !j.validWindow(window, j.now()) || len(claims) != int(window.Steps) || result == ([sha256.Size]byte{}) {
@@ -209,7 +230,26 @@ func (j *EtcdObservationJournal) SealOnce(ctx context.Context, window Observatio
 		}
 		comparisons = append(comparisons, observationValue(j.claimKey(window, claim.Step), claimValue(claim)))
 	}
-	return j.commit(ctx, window, comparisons, j.sealKey(window), fmt.Appendf(nil, "%x", result))
+	return j.commit(ctx, window, comparisons, j.sealKey(window), fmt.Appendf(nil, "%x", result), true)
+}
+
+func (j *EtcdObservationJournal) validOpenings(openings []ObservationOpening, now time.Time) bool {
+	if len(openings) == 0 || len(openings) > int(j.slots) {
+		return false
+	}
+	first := openings[0]
+	slots := make(map[uint8]bool, len(openings))
+	digests := make(map[[sha256.Size]byte]bool, len(openings))
+	for _, opening := range openings {
+		if !j.validOpening(opening, now) || opening.Partition != first.Partition ||
+			opening.Steps != first.Steps || !opening.Deadline.Equal(first.Deadline) ||
+			slots[opening.Slot] || digests[opening.ScopeDigest] {
+			return false
+		}
+		slots[opening.Slot] = true
+		digests[opening.ScopeDigest] = true
+	}
+	return true
 }
 
 func (j *EtcdObservationJournal) validOpening(opening ObservationOpening, now time.Time) bool {
@@ -273,7 +313,7 @@ func observationVersion(key string, version int64) *etcdserverpb.Compare {
 }
 
 func (j *EtcdObservationJournal) commit(ctx context.Context, window ObservationWindow,
-	comparisons []*etcdserverpb.Compare, key string, value []byte) error {
+	comparisons []*etcdserverpb.Compare, key string, value []byte, releaseSlot bool) error {
 	if ctx.Err() != nil || !j.now().Before(window.Deadline) {
 		return ErrObservationUnavailable
 	}
@@ -284,6 +324,11 @@ func (j *EtcdObservationJournal) commit(ctx context.Context, window ObservationW
 		Success: []*etcdserverpb.RequestOp{{Request: &etcdserverpb.RequestOp_RequestPut{
 			RequestPut: &etcdserverpb.PutRequest{Key: []byte(key), Value: value, Lease: window.LeaseID},
 		}}},
+	}
+	if releaseSlot {
+		request.Success = append(request.Success, &etcdserverpb.RequestOp{Request: &etcdserverpb.RequestOp_RequestDeleteRange{
+			RequestDeleteRange: &etcdserverpb.DeleteRangeRequest{Key: []byte(j.windowKey(window))},
+		}})
 	}
 	applied, err := j.txn(ctx, request, window.AdmissionRevision)
 	if err != nil || ctx.Err() != nil || !j.now().Before(window.Deadline) {
@@ -338,11 +383,22 @@ func (j *EtcdObservationJournal) transact(ctx context.Context, request *etcdserv
 	if !response.Succeeded && len(response.Responses) == 0 {
 		return false, nil
 	}
-	if !response.Succeeded || len(response.Responses) != 1 || response.Responses[0].GetResponsePut() == nil ||
+	if !response.Succeeded || !validObservationWrites(response.Responses, len(request.Success)) ||
 		response.Header.Revision <= int64(revision) {
 		return false, ErrObservationUnavailable
 	}
 	return true, nil
+}
+
+func validObservationWrites(responses []*etcdserverpb.ResponseOp, writes int) bool {
+	if (writes != 1 && writes != 2) || len(responses) != writes || responses[0].GetResponsePut() == nil {
+		return false
+	}
+	if writes == 1 {
+		return true
+	}
+	deletion := responses[1].GetResponseDeleteRange()
+	return deletion.GetDeleted() == 1 && len(deletion.GetPrevKvs()) == 0
 }
 
 func (j *EtcdObservationJournal) acceptedResponse(ctx context.Context, member etcdMember,
