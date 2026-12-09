@@ -101,9 +101,6 @@ func TestScopedWorkloadGuardRejectsWrongInstalledScopeBeforeObserver(t *testing.
 		{"different environment", func(r *workloadgrant.Request) { r.Approval.Scope.EnvironmentID = "ien-0123456789abcdefh" }, nil},
 		{"different component", func(r *workloadgrant.Request) { r.Approval.Scope.ComponentID = "other" }, nil},
 		{"different workload target", func(r *workloadgrant.Request) { r.Approval.FenceTargetID = "other" }, nil},
-		{"namespace recreated", func(r *workloadgrant.Request) { r.Approval.Scope.NamespaceUID = brokerUID("9") }, nil},
-		{"service account recreated", func(r *workloadgrant.Request) { r.Approval.Scope.ServiceAccountUID = brokerUID("9") }, nil},
-		{"another deployment", func(r *workloadgrant.Request) { r.Approval.RootControllerUID = brokerUID("9") }, nil},
 		{"job proof", func(r *workloadgrant.Request) { r.Approval.Job.RunKey = "old-run" }, nil},
 		{"uninstalled issuer", func(r *workloadgrant.Request) { r.Token.Issuer = "https://elsewhere.test" }, nil},
 		{"malformed attempt", func(r *workloadgrant.Request) { r.AttemptID = "" }, ErrApprovalUnavailable},
@@ -119,6 +116,38 @@ func TestScopedWorkloadGuardRejectsWrongInstalledScopeBeforeObserver(t *testing.
 	}
 	if ok, err := observer.ConfirmWorkloadRead(t.Context(), req, "invalid"); ok || !errors.Is(err, ErrApprovalUnavailable) {
 		t.Fatalf("accepted malformed proof digest: allowed=%t, err=%v", ok, err)
+	}
+}
+
+func TestScopedWorkloadGuardChecksObservedUIDAfterLiveVerdict(t *testing.T) {
+	cfg, req := scopedGuardFixture()
+	for _, stale := range []struct {
+		name string
+		edit func(*workloadgrant.Request)
+	}{
+		{"namespace recreated", func(r *workloadgrant.Request) { r.Approval.Scope.NamespaceUID = brokerUID("9") }},
+		{"service account recreated", func(r *workloadgrant.Request) { r.Approval.Scope.ServiceAccountUID = brokerUID("9") }},
+		{"deployment recreated", func(r *workloadgrant.Request) { r.Approval.RootControllerUID = brokerUID("9") }},
+	} {
+		t.Run(stale.name, func(t *testing.T) {
+			for _, liveErr := range []error{nil, ErrApprovalUnavailable} {
+				calls := 0
+				observer, err := NewScopedWorkloadRouteObserver(req.Endpoint, cfg,
+					func(context.Context, workloadgrant.Request, string) (ScopedGuardVerdict, error) {
+						calls++
+						return ScopedGuardConfirmed, liveErr
+					})
+				if err != nil {
+					t.Fatal(err)
+				}
+				input := req
+				stale.edit(&input)
+				if ok, err := observer.ConfirmWorkloadRead(t.Context(), input, req.Approval.Query.MaterialDigest); ok ||
+					calls != 1 || !errors.Is(err, liveErr) {
+					t.Fatalf("stale UID bypassed current observation: allowed=%t calls=%d err=%v, want %v", ok, calls, err, liveErr)
+				}
+			}
+		})
 	}
 }
 

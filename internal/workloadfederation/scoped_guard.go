@@ -86,7 +86,10 @@ func (o *scopedWorkloadRouteObserver) ConfirmWorkloadRead(ctx context.Context, r
 	}
 	switch verdict {
 	case ScopedGuardConfirmed:
-		return true, nil
+		// Compare replaceable workload UIDs after the current observation.
+		scope := req.Approval.Scope
+		return scope.NamespaceUID == o.config.NamespaceUID && scope.ServiceAccountUID == o.config.ServiceAccountUID &&
+			req.Approval.RootControllerUID == o.config.DeploymentUID, nil
 	case ScopedGuardDenied:
 		return false, nil
 	default:
@@ -102,8 +105,7 @@ func (o *scopedWorkloadRouteObserver) matchesSlot(req workloadgrant.Request) boo
 	return approval.Job == (workloadgrant.JobProvenance{}) &&
 		scope.InstallationID == installation.InstallationID && scope.ClusterID == installation.ClusterID &&
 		address == cfg.Address && scope.ComponentID == cfg.ComponentID && approval.FenceTargetID == cfg.TargetID &&
-		scope.NamespaceUID == cfg.NamespaceUID && scope.ServiceAccountUID == cfg.ServiceAccountUID &&
-		approval.RootControllerUID == cfg.DeploymentUID && req.Token.Issuer == installation.FederationAudience
+		req.Token.Issuer == installation.FederationAudience
 }
 
 func matchesGuardEndpoint(endpoint, primary vaultkv.Endpoint) bool {
