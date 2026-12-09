@@ -174,23 +174,32 @@ func (v *ObservationOpeningVerifier) verifyGuardOpenings(now time.Time, signed G
 	if err != nil {
 		return VerifiedGuardOpenings{}, err
 	}
-	scope, window, graph := bound.prepared.scope, bound.window, v.trust.Graph
-	requestDigest, err := operation.requestDigest()
-	if err != nil || scope.RequestDigest != openingMaterialDigest(requestDigest) || scope.ProofDigest != operation.proofDigest ||
-		operation.Approval.Scope.InstallationID != graph.installationID || operation.Approval.Job != (workloadgrant.JobProvenance{}) ||
-		!operation.matchesTarget(scope.Target) || scope.Deadline.After(operation.deadline) || scope.OpenedAt.Before(operation.startedAt) ||
-		window.Partition != guardQuotaPartition(graph.installationID, scope.Target.Scope.Address, scope.Target.ControllerID) {
+	if !bound.matchesOperation(operation) {
 		return VerifiedGuardOpenings{}, ErrObservationOpening
 	}
+	graph := v.trust.Graph
 	steps := make([]VerifiedObservationOpening, len(signed.Openings))
 	for i, compact := range signed.Openings {
 		owner := graph.steps[i].Verifier.owner
 		step, err := v.Verify(now, compact, owner, uint16(i+1), bound.prepared.selectors[i])
-		if err != nil || step.bound.window != window || step.bound.prepared.scope != scope ||
-			!slices.Equal(step.bound.prepared.selectors, bound.prepared.selectors) {
+		if err != nil || !bound.sameOpening(step.bound) {
 			return VerifiedGuardOpenings{}, ErrObservationOpening
 		}
 		steps[i] = step
 	}
 	return VerifiedGuardOpenings{bound: bound, steps: steps}, nil
+}
+
+func (b BoundObservation) matchesOperation(operation guardOperation) bool {
+	scope, graph := b.prepared.scope, b.prepared.graph
+	requestDigest, err := operation.requestDigest()
+	return err == nil && scope.RequestDigest == openingMaterialDigest(requestDigest) && scope.ProofDigest == operation.proofDigest &&
+		operation.Approval.Scope.InstallationID == graph.installationID && operation.Approval.Job == (workloadgrant.JobProvenance{}) &&
+		operation.matchesTarget(scope.Target) && !scope.Deadline.After(operation.deadline) && !scope.OpenedAt.Before(operation.startedAt) &&
+		b.window.Partition == guardQuotaPartition(graph.installationID, scope.Target.Scope.Address, scope.Target.ControllerID)
+}
+
+func (b BoundObservation) sameOpening(other BoundObservation) bool {
+	return b.window == other.window && b.prepared.scope == other.prepared.scope &&
+		slices.Equal(b.prepared.selectors, other.prepared.selectors)
 }

@@ -171,6 +171,8 @@ func (o VerifiedObservationOpening) Deadline() time.Time { return o.bound.window
 
 func (o VerifiedObservationOpening) Owner() ReceiptOwner { return o.owner }
 
+func (o VerifiedObservationOpening) SelectorDigest() string { return o.selector }
+
 // VerifyOutcome checks the addressed step's signed result. The caller
 // derives the outcome digest from the complete typed owner response.
 func (o VerifiedObservationOpening) VerifyOutcome(now time.Time, outcome ObservationOutcome) error {
@@ -194,20 +196,30 @@ func (o VerifiedObservationOpening) Claim(ctx context.Context, journal Observati
 // сопоставленного с проверенным TLS-запросом, и дайджест точного селектора.
 func (v *ObservationOpeningVerifier) Verify(now time.Time, signed string, owner ReceiptOwner, step uint16,
 	selector string) (VerifiedObservationOpening, error) {
+	if !workloaddelivery.ValidMaterialDigest(selector) {
+		return VerifiedObservationOpening{}, ErrObservationOpening
+	}
+	opening, err := v.verifyOpening(now, signed, owner, step)
+	if err != nil || opening.selector != selector {
+		return VerifiedObservationOpening{}, ErrObservationOpening
+	}
+	return opening, nil
+}
+
+func (v *ObservationOpeningVerifier) verifyOpening(now time.Time, signed string, owner ReceiptOwner, step uint16) (VerifiedObservationOpening, error) {
 	if v == nil || v.trust.Graph == nil || step == 0 || int(step) > len(v.trust.Graph.steps) ||
-		owner != v.trust.Graph.steps[step-1].Verifier.owner || !workloaddelivery.ValidMaterialDigest(selector) {
+		owner != v.trust.Graph.steps[step-1].Verifier.owner {
 		return VerifiedObservationOpening{}, ErrObservationOpening
 	}
 	claims, ok := v.verifyOpeningSignature(signed, observationOpeningType)
-	if !ok || claims.Step != step || claims.Role != owner.Role || claims.Recipient != owner.Identity ||
-		len(claims.Selectors) < int(step) || claims.Selectors[step-1] != selector {
+	if !ok || claims.Step != step || claims.Role != owner.Role || claims.Recipient != owner.Identity {
 		return VerifiedObservationOpening{}, ErrObservationOpening
 	}
 	bound, err := v.trust.bind(now, claims)
 	if err != nil {
 		return VerifiedObservationOpening{}, err
 	}
-	return VerifiedObservationOpening{bound: bound, owner: owner, step: step, selector: selector,
+	return VerifiedObservationOpening{bound: bound, owner: owner, step: step, selector: bound.prepared.selectors[step-1],
 		witness: observationOpeningWitness{Compact: sha256.Sum256([]byte(signed)), IssuerKey: sha256.Sum256(v.key),
 			Issuer: v.trust.Issuer, KeyID: v.trust.KeyID}}, nil
 }
