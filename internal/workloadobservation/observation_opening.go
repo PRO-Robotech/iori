@@ -225,6 +225,24 @@ func (v *ObservationOpeningVerifier) StepOwner(step uint16) (ReceiptOwner, bool)
 	return v.trust.Graph.steps[step-1].Verifier.owner, true
 }
 
+// PodClaimOwner returns the Guard's owner only for a step directly following
+// its exact Projection read. The stock route pins the complete graph too.
+func (v *ObservationOpeningVerifier) PodClaimOwner(step uint16) (ReceiptOwner, bool) {
+	owner, ok := v.StepOwner(step)
+	if !ok || owner.Role != ReceiptGuardRole {
+		return ReceiptOwner{}, false
+	}
+	predecessors := v.trust.Graph.steps[step-1].Predecessors
+	if len(predecessors) != 1 {
+		return ReceiptOwner{}, false
+	}
+	projection, ok := v.StepOwner(predecessors[0])
+	if !ok || projection.Role != ReceiptProjectionRole || projection.Identity == owner.Identity {
+		return ReceiptOwner{}, false
+	}
+	return owner, true
+}
+
 // Verify принимает идентичность владельца из установленного профиля,
 // сопоставленного с проверенным TLS-запросом, и дайджест точного селектора.
 func (v *ObservationOpeningVerifier) Verify(now time.Time, signed string, owner ReceiptOwner, step uint16,

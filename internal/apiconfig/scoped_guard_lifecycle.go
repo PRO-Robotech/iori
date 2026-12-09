@@ -13,6 +13,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/scopedeffect"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/walauthority"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	"github.com/PRO-Robotech/iori/internal/workloadgrant"
 	"github.com/PRO-Robotech/iori/internal/workloadobservation"
@@ -24,6 +25,7 @@ type scopedObservationGuardConfig struct {
 	KVMount       string                    `json:"kvMount"`
 	VaultAudience string                    `json:"vaultAudience"`
 	Proof         scopedGuardProofConfig    `json:"proof"`
+	PodStep       int                       `json:"podStep,omitempty"`
 }
 
 type scopedGuardProofConfig struct {
@@ -49,6 +51,18 @@ func (s scopedObservationSlot) loadGuard(ctx context.Context, loaded apiruntime.
 	if err := checkScopedObservationProfile(ctx, loaded, profile, s.Target); err != nil {
 		return apiserver.ScopedObservationGuard{}, err
 	}
+	if guard.PodStep < 0 || guard.PodStep > walauthority.MaxObservationSteps {
+		return apiserver.ScopedObservationGuard{}, errors.New("invalid scoped Pod step")
+	}
+	if guard.PodStep != 0 {
+		if s.Plan == nil || s.ProfileClaim == nil || guard.PodStep > len(s.Opening.Steps) {
+			return apiserver.ScopedObservationGuard{}, errors.New("scoped Pod requires Plan and Profile observation")
+		}
+		step := s.Opening.Steps[guard.PodStep-1]
+		if workloadobservation.ReceiptRole(step.Role) != workloadobservation.ReceiptGuardRole {
+			return apiserver.ScopedObservationGuard{}, errors.New("scoped Pod step must belong to the Guard")
+		}
+	}
 	endpoint := loaded.Vault.Transport.Endpoint
 	endpoint.KVMount = guard.KVMount
 	key, err := decodeProofKey(guard.Proof.Key.PublicKey)
@@ -71,10 +85,11 @@ func (s scopedObservationSlot) loadGuard(ctx context.Context, loaded apiruntime.
 		owners[i] = workloadobservation.ReceiptOwner{Role: workloadobservation.ReceiptRole(step.Role), Identity: step.OwnerURI}
 	}
 	return apiserver.ScopedObservationGuard{
-		SlotID: s.ID, Profile: profile, Proofs: verifier,
+		SlotID: s.ID, Profile: profile, Proofs: verifier, PodStep: uint16(guard.PodStep),
 		Coordinator: workloadobservation.GuardCoordinatorConfig{
 			Key: fence, ClusterID: scope.ClusterID, ComponentID: scope.ComponentID, ControllerID: scope.ControllerID,
-			Endpoint: endpoint, Slots: slots, Journal: journal, Graph: trust.Graph, RenderTarget: s.ProfileClaim != nil,
+			Endpoint: endpoint, Slots: slots, Journal: journal, Graph: trust.Graph,
+			RenderTarget: s.ProfileClaim != nil, RequireProjectionAcceptance: guard.PodStep != 0,
 			Selectors: func(target workloadobservation.ObservationTarget, read workloadobservation.GuardReadScope) ([]string, error) {
 				digests := make([]string, len(owners))
 				for index, owner := range owners {

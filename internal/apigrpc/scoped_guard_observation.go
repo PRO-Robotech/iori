@@ -23,6 +23,7 @@ import (
 const (
 	ObservationBeginPath             = "/internal/v1/workload-observation/begin"
 	ObservationSealPath              = "/internal/v1/workload-observation/seal"
+	ObservationGuardPodClaimPath     = "/internal/v1/workload-observation/guard/pod/claim"
 	maxObservationGuardBeginPacket   = workloadgrant.MaxProofBytes + 512
 	maxObservationGuardOpeningsReply = (walauthority.MaxObservationSteps+1)*(observationOwnerResponseLimit+8) +
 		(guardrender.MaxEnvelopeBytes+2)/3*4 + 32
@@ -42,6 +43,7 @@ var (
 // ErrObservationGuardDenied. A known replay returns ErrObservationGuardConflict.
 type ScopedGuardSlot struct {
 	Profile ControllerProfile
+	PodStep uint16
 	Begin   func(context.Context, string) (workloadobservation.GuardOpenings, error)
 	Seal    func(context.Context, string, []workloadobservation.ObservationOutcome) (bool, error)
 }
@@ -67,7 +69,7 @@ func scopedObservationPath(path string) bool {
 }
 
 func guardObservationPath(path string) bool {
-	return path == ObservationBeginPath || path == ObservationSealPath
+	return path == ObservationBeginPath || path == ObservationSealPath || path == ObservationGuardPodClaimPath
 }
 
 func validGuardObservationProof(proof string) bool {
@@ -110,7 +112,8 @@ func (h *ScopedObservationHandler) serveGuardObservation(w http.ResponseWriter, 
 	transportKey, _ := r.TLS.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
 	var result any
 	var err error
-	if r.RequestURI == ObservationBeginPath {
+	switch r.RequestURI {
+	case ObservationBeginPath:
 		var input observationBeginRequest
 		if !decodeObservationPacket(raw, &input) || !jwsv1.ValidID(input.Slot) || !validGuardObservationProof(input.Proof) {
 			observationFailure(w, http.StatusBadRequest)
@@ -131,7 +134,21 @@ func (h *ScopedObservationHandler) serveGuardObservation(w http.ResponseWriter, 
 			}
 			result = opened
 		}
-	} else {
+	case ObservationGuardPodClaimPath:
+		var input ObservationClaimRequest
+		if !decodeObservationPacket(raw, &input) || !validGuardPodClaim(input) {
+			observationFailure(w, http.StatusBadRequest)
+			return
+		}
+		installed := peer.slots[input.Slot]
+		if installed.Guard == nil || installed.Guard.PodStep != input.Step || installed.Openings.UsesSigningKey(transportKey) {
+			observationFailure(w, http.StatusForbidden)
+			return
+		}
+		var reservation string
+		reservation, err = claimGuardPod(ctx, installed, input)
+		result = ObservationClaimReply{Reservation: reservation}
+	case ObservationSealPath:
 		var input observationSealRequest
 		if !decodeObservationPacket(raw, &input) || !jwsv1.ValidID(input.Slot) ||
 			!validGuardObservationHandle(input.CloseHandle) || !validGuardObservationOutcomes(input.Outcomes) {
@@ -150,6 +167,9 @@ func (h *ScopedObservationHandler) serveGuardObservation(w http.ResponseWriter, 
 			err = ErrObservationGuardDenied
 		}
 		result = observationSealReply{Confirmed: confirmed}
+	default:
+		observationFailure(w, http.StatusNotFound)
+		return
 	}
 	now := time.Now()
 	if !guardObservationContextLive(ctx) || !actor.ExpiresAt.After(now) || !ownerhttp.PeerValidAt(*r.TLS, now) {
@@ -175,4 +195,41 @@ func (h *ScopedObservationHandler) serveGuardObservation(w http.ResponseWriter, 
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(reply)
+}
+
+func validGuardPodClaim(input ObservationClaimRequest) bool {
+	return validMetadataClaim(input) && len(input.Predecessors) == 1
+}
+
+func claimGuardPod(ctx context.Context, slot ScopedObservationSlot, input ObservationClaimRequest) (string, error) {
+	owner, ok := slot.Openings.PodClaimOwner(input.Step)
+	if !ok {
+		return "", ErrObservationGuardDenied
+	}
+	now := time.Now()
+	opening, err := slot.Openings.Verify(now, input.Opening, owner, input.Step, input.Selector)
+	if err != nil {
+		return "", ErrObservationGuardDenied
+	}
+	target := opening.Target()
+	if target.RenderTargetDigest == "" || target.Scope.Address.AccountID != slot.Guard.Profile.AccountID ||
+		"service_account:"+target.ControllerID != slot.Guard.Profile.SubjectID {
+		return "", ErrObservationGuardDenied
+	}
+	ctx, cancel := context.WithDeadline(ctx, opening.Deadline())
+	defer cancel()
+	if !guardObservationContextLive(ctx) {
+		return "", ownerhttp.ErrUnavailable
+	}
+	_, signed, err := slot.Signer.ClaimAndSign(ctx, slot.guardClaims, now, opening, input.Predecessors)
+	if !guardObservationContextLive(ctx) {
+		return "", ownerhttp.ErrUnavailable
+	}
+	if errors.Is(err, workloadobservation.ErrObservationReservation) || errors.Is(err, walauthority.ErrObservationInvalid) {
+		return "", ErrObservationGuardDenied
+	}
+	if err != nil || signed == "" || len(signed) > observationOwnerResponseLimit {
+		return "", ownerhttp.ErrUnavailable
+	}
+	return signed, nil
 }

@@ -87,7 +87,8 @@ func (c *GuardCoordinator) SealSigned(ctx context.Context, handle string, verifi
 	}
 	var confirmedSteps []uint16
 	for i, step := range c.config.Graph.steps {
-		if step.Verifier.owner.Role == ReceiptEffectRole {
+		role := step.Verifier.owner.Role
+		if role == ReceiptEffectRole || (c.config.RequireProjectionAcceptance && role == ReceiptProjectionRole) {
 			confirmedSteps = append(confirmedSteps, uint16(i+1))
 		}
 	}

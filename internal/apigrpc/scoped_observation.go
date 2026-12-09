@@ -74,7 +74,8 @@ type ScopedObservationSlot struct {
 	Plan         *ScopedMetadataSlot
 	ProfileClaim *ScopedMetadataSlot
 
-	acceptance workloadobservation.ObservationAcceptanceJournal
+	acceptance  workloadobservation.ObservationAcceptanceJournal
+	guardClaims acceptedMetadataClaims
 }
 
 type ScopedObservationAuthorize func(context.Context, workloadobservation.ObservationTarget) error
@@ -139,6 +140,16 @@ func NewScopedObservationHandler(verifier ControllerVerifier, authorize ScopedOb
 			acceptance, ok := slot.Journal.(workloadobservation.ObservationAcceptanceJournal)
 			if !ok || !canRecheckProfile {
 				return nil, errors.New("signed Guard observations require durable Effect acceptance and current profile verification")
+			}
+			if guard.PodStep != 0 {
+				if _, ok := slot.Openings.PodClaimOwner(guard.PodStep); !ok {
+					return nil, errors.New("scoped Guard Pod claim requires its exact installed Projection predecessor")
+				}
+				acceptedClaims, ok := slot.Journal.(metadataAcceptanceJournal)
+				if !ok {
+					return nil, errors.New("scoped Guard Pod claim requires durable Projection acceptance")
+				}
+				slot.guardClaims = acceptedMetadataClaims{ObservationClaimJournal: slot.Journal, acceptance: acceptedClaims}
 			}
 			slot.acceptance = acceptance
 			slot.Guard = &guard

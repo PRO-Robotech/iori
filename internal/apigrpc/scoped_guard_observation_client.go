@@ -17,10 +17,10 @@ import (
 // ObservationGuardClient is the installed Guard's private lifecycle transport.
 // Its credential provider supplies the original Guard bearer for each call.
 type ObservationGuardClient struct {
-	begin, seal *ownerhttp.Client
-	slot        string
-	credential  func(context.Context) (string, error)
-	timeout     time.Duration
+	begin, claim, seal *ownerhttp.Client
+	slot               string
+	credential         func(context.Context) (string, error)
+	timeout            time.Duration
 }
 
 // NewObservationGuardClient pins the private API endpoint, its exact TLS peer
@@ -45,7 +45,12 @@ func NewObservationGuardClient(config ObservationOwnerClientConfig) (*Observatio
 	if err != nil {
 		return nil, err
 	}
-	return &ObservationGuardClient{begin: begin, seal: seal, slot: config.Slot, credential: config.Credential, timeout: pinned.Timeout}, nil
+	pinned.Path = ObservationGuardPodClaimPath
+	claim, err := ownerhttp.New(pinned)
+	if err != nil {
+		return nil, err
+	}
+	return &ObservationGuardClient{begin: begin, claim: claim, seal: seal, slot: config.Slot, credential: config.Credential, timeout: pinned.Timeout}, nil
 }
 
 // Begin presents the signed workload operation without a workload credential.
@@ -73,6 +78,39 @@ func (c *ObservationGuardClient) Begin(ctx context.Context, proof string) (workl
 		return workloadobservation.GuardOpenings{}, ownerhttp.ErrUnavailable
 	}
 	return opened, nil
+}
+
+// Claim reserves the Guard's Pod read after its signed Projection predecessor.
+func (c *ObservationGuardClient) Claim(ctx context.Context, opening string, step uint16, selector string,
+	predecessors []workloadobservation.ObservationOutcome,
+) (string, error) {
+	if c == nil || c.claim == nil || ctx == nil {
+		return "", ownerhttp.ErrInvalidRequest
+	}
+	input := ObservationClaimRequest{Slot: c.slot, Opening: opening, Step: step, Selector: selector, Predecessors: predecessors}
+	if !validGuardPodClaim(input) {
+		return "", ownerhttp.ErrInvalidRequest
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	raw, code, err := c.post(ctx, c.claim, input, maxObservationPacket)
+	if err != nil {
+		return "", err
+	}
+	if !guardObservationContextLive(ctx) {
+		return "", ownerhttp.ErrUnavailable
+	}
+	if err := guardObservationStatus(code); err != nil {
+		return "", err
+	}
+	var reply ObservationClaimReply
+	if !decodeObservationPacket(raw, &reply) || reply.Reservation == "" {
+		return "", ownerhttp.ErrInvalidResponse
+	}
+	if !guardObservationContextLive(ctx) {
+		return "", ownerhttp.ErrUnavailable
+	}
+	return reply.Reservation, nil
 }
 
 // Seal returns false with no error when the installed API reports a checked

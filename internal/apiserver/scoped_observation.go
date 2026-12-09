@@ -22,6 +22,7 @@ import (
 type ScopedObservationGuard struct {
 	SlotID      string
 	Profile     apigrpc.ControllerProfile
+	PodStep     uint16
 	Coordinator workloadobservation.GuardCoordinatorConfig
 	Proofs      *workloadgrant.Verifier
 }
@@ -67,6 +68,7 @@ func installScopedObservationGuards(controller *service.Controller, configured [
 		}
 		slot.Guard = &apigrpc.ScopedGuardSlot{
 			Profile: guard.Profile,
+			PodStep: guard.PodStep,
 			Begin: func(ctx context.Context, proof string) (workloadobservation.GuardOpenings, error) {
 				metadata, err := proofs.VerifySignedMetadata(time.Now(), proof)
 				if err != nil {

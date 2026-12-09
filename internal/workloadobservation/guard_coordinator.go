@@ -87,6 +87,7 @@ type GuardCoordinatorConfig struct {
 	Journal                              GuardObservationJournal
 	Graph                                *ObservationGraph
 	RenderTarget                         bool
+	RequireProjectionAcceptance          bool
 	Selectors                            func(ObservationTarget, GuardReadScope) ([]string, error)
 }
 

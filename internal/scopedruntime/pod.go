@@ -79,9 +79,11 @@ func NewPodObserver(config PodObserverConfig) (*PodObserver, error) {
 		config.Claims == nil || config.Signer == nil {
 		return nil, workloadfederation.ErrApprovalUnavailable
 	}
-	return &PodObserver{config: config, owner: workloadobservation.ReceiptOwner{
-		Role: workloadobservation.ReceiptGuardRole, Identity: config.OwnerURI,
-	}}, nil
+	owner, ok := config.Openings.PodClaimOwner(config.Step)
+	if !ok || owner.Identity != config.OwnerURI || !config.Openings.MatchesReceiptSigner(config.Step, config.Signer) {
+		return nil, workloadfederation.ErrApprovalUnavailable
+	}
+	return &PodObserver{config: config, owner: owner}, nil
 }
 
 // Read runs inside the Guard after it verified the original workload token.
@@ -137,7 +139,7 @@ func (o *PodObserver) Read(ctx context.Context, signed workloadobservation.Guard
 		return nil, workloadfederation.ErrApprovalUnavailable
 	}
 	reserved, err := o.config.Openings.VerifyReservation(time.Now(), reservation, opening)
-	if err != nil || ctx.Err() != nil {
+	if err != nil || ctx.Err() != nil || opening.VerifyClaim(time.Now(), predecessors, reserved.Claim) != nil {
 		return nil, workloadfederation.ErrApprovalUnavailable
 	}
 	approved, err := o.config.Renderer.RenderApprovedLaunch(ctx, o.config.Key, target, &saved)
