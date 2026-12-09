@@ -6,6 +6,8 @@ package vaultpath
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -21,8 +23,9 @@ import (
 
 type workloadRouteFixture struct {
 	*handlerTrust
-	request workloadgrant.Request
-	allow   bool
+	request       workloadgrant.Request
+	allow         bool
+	projectionErr error
 }
 
 func (f *workloadRouteFixture) Verify(_ time.Time, compact string, token vaultgrant.ProtectedToken) (workloadgrant.Request, error) {
@@ -31,16 +34,22 @@ func (f *workloadRouteFixture) Verify(_ time.Time, compact string, token vaultgr
 		token.Digest != sha256.Sum256([]byte(handlerToken)) {
 		return workloadgrant.Request{}, workloadgrant.ErrProof
 	}
-	return f.request, nil
+	verified := f.request
+	verified.Token = token
+	return verified, nil
 }
 
 func (f *workloadRouteFixture) ConfirmWorkloadRead(ctx context.Context, req workloadgrant.Request, digest string) (bool, error) {
 	f.seen = append(f.seen, "workload projection")
+	tokenDigest := sha256.Sum256([]byte(handlerToken))
+	proofDigest := sha256.Sum256([]byte(handlerProof))
+	verifiedToken := vaultgrant.ProtectedToken{Actor: f.actor, Issuer: f.Issuer(), Audience: f.Audience(), Digest: tokenDigest}
 	if ctx.Err() != nil || req.AttemptID != f.request.AttemptID || req.Reference != f.request.Reference ||
-		!slices.Equal(req.Keys, f.request.Keys) || !workloaddelivery.ValidMaterialDigest(digest) {
-		f.t.Fatal("guard did not check the precise signed workload reference")
+		req.Approval != f.request.Approval || req.Endpoint != f.request.Endpoint || !req.Deadline.Equal(f.request.Deadline) ||
+		req.Token != verifiedToken || !slices.Equal(req.Keys, f.request.Keys) || digest != "sha256:"+hex.EncodeToString(proofDigest[:]) {
+		f.t.Fatal("guard did not pass the complete verified proof and exact digest")
 	}
-	return f.allow, nil
+	return f.allow, f.projectionErr
 }
 
 func TestWorkloadGuardUsesExactVersionAndReturnsSelectedValues(t *testing.T) {
@@ -97,8 +106,16 @@ func testWorkloadGuardExactVersion(t *testing.T, inline *OpenBaoInline) {
 		t.Fatal("proof for another Vault reached the attempt ledger or Vault")
 	}
 	fixture.request.Endpoint = trust.endpoint
-	fixture.seen = nil
 	fixture.allow = true
+	fixture.projectionErr = errors.New("internal observation failure")
+	unavailable := httptest.NewRecorder()
+	guard.ServeHTTP(unavailable, request("version=17"))
+	if unavailable.Code != http.StatusServiceUnavailable || fixture.admissions.Load() != 0 || fixture.dispatched.Load() != 0 ||
+		strings.Contains(unavailable.Body.String(), fixture.projectionErr.Error()) {
+		t.Fatal("unavailable projection reached the attempt ledger or leaked diagnostic data")
+	}
+	fixture.projectionErr = nil
+	fixture.seen = nil
 	res := httptest.NewRecorder()
 	guard.ServeHTTP(res, request("version=17"))
 	var receipt workloadReceipt
@@ -112,5 +129,20 @@ func testWorkloadGuardExactVersion(t *testing.T, inline *OpenBaoInline) {
 	guard.ServeHTTP(replay, request("version=17"))
 	if replay.Code != http.StatusConflict || fixture.dispatched.Load() != 1 || strings.Contains(replay.Body.String(), "selected") {
 		t.Fatal("reused attempt returned data or reached Vault")
+	}
+	consumes := fixture.admissions.Load()
+	for _, test := range []struct {
+		failure error
+		status  int
+	}{
+		{status: http.StatusForbidden},
+		{failure: errors.New("observation dependency unavailable"), status: http.StatusServiceUnavailable},
+	} {
+		fixture.allow, fixture.projectionErr = false, test.failure
+		blocked := httptest.NewRecorder()
+		guard.ServeHTTP(blocked, request("version=17"))
+		if blocked.Code != test.status || fixture.admissions.Load() != consumes || fixture.dispatched.Load() != 1 {
+			t.Fatal("replay bypassed a fresh denied or unavailable observation")
+		}
 	}
 }

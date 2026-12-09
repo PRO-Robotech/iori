@@ -4,6 +4,7 @@
 package apiconfig
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/vaultpath"
+	"github.com/PRO-Robotech/iori/internal/workloadfederation"
 	"github.com/PRO-Robotech/iori/internal/workloadgrant"
 )
 
@@ -43,6 +45,7 @@ func TestVaultWorkloadRouteConfigurationSelectsExactServiceAccount(t *testing.T)
 		{"wrong client", strings.Replace(valid, admitted, `"serviceAccountClients":{"foreign":"service-account"}`, 1), false},
 		{"duplicate timeout", strings.Replace(valid, `"timeout":"2s"`, `"timeout":"2s","timeout":"1s"`, 1), false},
 		{"timeout outside the proof window", strings.Replace(valid, "2s", "4s", 1), false},
+		{"no file setting selects a scoped callback", strings.Replace(valid, `"proof":`, `"scopedObservation":true,"proof":`, 1), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := writeFile(t, dir, "vault-workload-route.json", []byte(tc.raw), 0600)
@@ -151,5 +154,28 @@ func TestVaultWorkloadRoutePinsListenerAndProofTrust(t *testing.T) {
 	cfg.Proof.Audience = cfg.Kaname.Audience
 	if _, _, err := cfg.proofTrust(); err == nil {
 		t.Fatal("workload operation proof accepted the Kaname Vault resource audience")
+	}
+}
+
+func TestScopedVaultWorkloadRouteRequiresDriverAndDeploymentAtStartup(t *testing.T) {
+	if server, release, err := OpenVaultWorkloadRouteWithScopedObserver(t.Context(), "", nil); server != nil || release != nil || err == nil ||
+		!strings.Contains(err.Error(), "requires an observation driver") {
+		t.Fatalf("missing scoped driver did not fail before configuration: %v", err)
+	}
+	path := writeFile(t, protectedFixtureDir(t), "job-vault-route.json", []byte(`{
+		"version":1,
+		"installationId":"fixture",
+		"timeout":"2s",
+		"callerUri":"spiffe://fixture.test/delivery",
+		"kaname":{"serviceAccountClients":{"federation-key":"service-account"}},
+		"observation":{"serviceAccountId":"service-account","clientId":"federation-key","job":{}}
+	}`), 0600)
+	observe := func(context.Context, workloadgrant.Request, string) (workloadfederation.ScopedGuardVerdict, error) {
+		t.Fatal("scoped driver was called for a Job guard")
+		return 0, nil
+	}
+	if server, release, err := OpenVaultWorkloadRouteWithScopedObserver(t.Context(), path, observe); server != nil || release != nil || err == nil ||
+		!strings.Contains(err.Error(), "requires a Deployment guard") {
+		t.Fatalf("Job mode did not fail before listener material was loaded: %v", err)
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/vaultpath"
@@ -74,9 +75,26 @@ func loadVaultWorkloadRouteConfiguration(path string) (vaultWorkloadRouteConfigu
 // installs its own live observation authorities and opens the shared durable
 // attempt ledger before returning the listener.
 func OpenVaultWorkloadRoute(ctx context.Context, path string) (*http.Server, func(), error) {
+	return openVaultWorkloadRoute(ctx, path, nil)
+}
+
+// OpenVaultWorkloadRouteWithScopedObserver explicitly installs the caller-owned
+// observation driver for a Deployment guard. It shares the ordinary proof and
+// attempt ledger. The driver must supply the complete live owner observation.
+func OpenVaultWorkloadRouteWithScopedObserver(ctx context.Context, path string, observe workloadfederation.ScopedGuardObserve) (*http.Server, func(), error) {
+	if observe == nil {
+		return nil, nil, errors.New("scoped Deployment guard requires an observation driver")
+	}
+	return openVaultWorkloadRoute(ctx, path, observe)
+}
+
+func openVaultWorkloadRoute(ctx context.Context, path string, scoped workloadfederation.ScopedGuardObserve) (*http.Server, func(), error) {
 	cfg, err := loadVaultWorkloadRouteConfiguration(path)
 	if err != nil {
 		return nil, nil, err
+	}
+	if scoped != nil && cfg.Observation.Job != nil {
+		return nil, nil, errors.New("scoped workload observation requires a Deployment guard")
 	}
 	server, err := cfg.listener()
 	if err != nil {
@@ -121,15 +139,9 @@ func OpenVaultWorkloadRoute(ctx context.Context, path string) (*http.Server, fun
 	if err != nil {
 		return nil, nil, err
 	}
-	profile := protectedObservationProfile{ID: cfg.Proof.ProfileID, Digest: cfg.Vault.ProfileDigest, VaultAudience: cfg.Kaname.Audience}
-	observer, closeObservation, err := cfg.Observation.open(cfg.InstallationID, cfg.KanameIssuer, profile, observationEndpoint,
-		cfg.Timeout.Value(), reservedPeers, identities)
+	guardObservation, closeObservation, err := cfg.openGuardObservation(route.Endpoint, observationEndpoint,
+		reservedPeers, identities, scoped)
 	if err != nil {
-		return nil, nil, err
-	}
-	guardObservation, err := workloadfederation.NewWorkloadRouteObserver(route.Endpoint, observer)
-	if err != nil {
-		closeObservation()
 		return nil, nil, err
 	}
 	authority, err := access.NewDirectKaname(admission)
@@ -156,6 +168,44 @@ func OpenVaultWorkloadRoute(ctx context.Context, path string) (*http.Server, fun
 		return nil, nil, err
 	}
 	return server, release, nil
+}
+
+func (cfg vaultWorkloadRouteConfiguration) openGuardObservation(guard, observation vaultkv.Endpoint,
+	reservedPeers []string, identities []vaultRouteIdentity, scoped workloadfederation.ScopedGuardObserve,
+) (vaultpath.WorkloadProjectionReader, func(), error) {
+	budget := cfg.Timeout.Value()
+	if scoped != nil {
+		if err := cfg.Observation.validate(cfg.InstallationID, cfg.KanameIssuer, observation, budget); err != nil {
+			return nil, nil, err
+		}
+		slot := cfg.Observation.Slot
+		config := workloadfederation.ScopedGuardRouteConfig{
+			Observation: workloadfederation.ObservationInstallation{InstallationID: cfg.InstallationID,
+				ClusterID: slot.ClusterID, FederationAudience: cfg.KanameIssuer, Vault: observation},
+			Address: store.Address{AccountID: slot.AccountID, ProjectID: slot.ProjectID,
+				ApplicationID: slot.ApplicationID, EnvironmentID: slot.EnvironmentID},
+			TargetID: cfg.Observation.TargetID, ComponentID: slot.ComponentID,
+			NamespaceUID: slot.NamespaceUID, ServiceAccountUID: slot.ServiceAccountUID, DeploymentUID: slot.DeploymentUID,
+		}
+		observer, err := workloadfederation.NewScopedWorkloadRouteObserver(guard, config, scoped)
+		if err != nil {
+			return nil, nil, err
+		}
+		return observer, func() {}, nil
+	}
+
+	profile := protectedObservationProfile{ID: cfg.Proof.ProfileID, Digest: cfg.Vault.ProfileDigest, VaultAudience: cfg.Kaname.Audience}
+	observer, closeObservation, err := cfg.Observation.open(cfg.InstallationID, cfg.KanameIssuer, profile, observation,
+		budget, reservedPeers, identities)
+	if err != nil {
+		return nil, nil, err
+	}
+	route, err := workloadfederation.NewWorkloadRouteObserver(guard, observer)
+	if err != nil {
+		closeObservation()
+		return nil, nil, err
+	}
+	return route, closeObservation, nil
 }
 
 func (cfg vaultWorkloadRouteConfiguration) observationEndpoint(guard vaultkv.Endpoint) (vaultkv.Endpoint, error) {
