@@ -19,17 +19,26 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
+	"github.com/PRO-Robotech/iori/internal/registry"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 const (
 	nativeGuardReleaseFile = "IORI_TEST_NATIVE_GUARD_RELEASE_FILE"
 	nativeGuardPodDir      = "IORI_TEST_NATIVE_GUARD_POD_DIR"
 	nativeGuardProfileDir  = "IORI_TEST_NATIVE_EFFECT_KUBE_DIR"
+	nativeGuardJoinFile    = "IORI_TEST_NATIVE_GUARD_JOIN_INPUT_FILE"
+	nativeGuardCanonical   = "IORI_TEST_NATIVE_GUARD_CANONICAL_CONFIG"
+	nativeGuardACL         = "IORI_TEST_NATIVE_GUARD_PROJECTION_ACL_DIGEST"
 )
 
 // TestEmitNativeGuardDeploymentRelease is invoked before the fixture creates
@@ -41,11 +50,20 @@ func TestEmitNativeGuardDeploymentRelease(t *testing.T) {
 	if destination == "" {
 		t.Skip("requires the private native Guard release output path")
 	}
+	_, release, joined := nativeGuardLaunch(t)
+	writeNativeGuardRelease(t, destination, release)
+	if destination := os.Getenv(nativeGuardJoinFile); destination != "" {
+		writeNativeGuardRelease(t, destination, joined)
+	}
+	t.Logf("synthetic admission source sha256 %s", release.Source)
+}
+
+func writeNativeGuardRelease(t *testing.T, destination string, payload any) {
+	t.Helper()
 	if !filepath.IsAbs(destination) {
 		t.Fatal("native release file must be absolute")
 	}
-	_, release := nativeGuardLaunch(t)
-	data, err := json.Marshal(release)
+	data, err := json.Marshal(payload)
 	if err != nil {
 		t.Fatal("cannot encode native Guard release")
 	}
@@ -58,7 +76,44 @@ func TestEmitNativeGuardDeploymentRelease(t *testing.T) {
 	if err != nil || closeErr != nil {
 		t.Fatal("cannot write private native Guard release file")
 	}
-	t.Logf("synthetic admission source sha256 %s", release.Source)
+}
+
+// This private test artifact is the input to the renderer. The live Plan
+// owner publishes and measures the protected record independently.
+type nativeGuardJoinInputs struct {
+	Version           int                          `json:"version"`
+	Source            string                       `json:"source"`
+	TemplateSHA256    string                       `json:"templateSha256"`
+	Renderer          nativeGuardRendererPins      `json:"renderer"`
+	Target            json.RawMessage              `json:"target"`
+	Plan              *effectreadback.WorkloadPlan `json:"plan"`
+	OCI               registry.LaunchImage         `json:"oci"`
+	MaterialAuthority nativeGuardMaterialAuthority `json:"materialAuthority"`
+}
+
+type nativeGuardRendererPins struct {
+	Key                    workloadfence.Key    `json:"key"`
+	Object                 workloadfence.Object `json:"object"`
+	ComponentID            string               `json:"componentId"`
+	ServiceAccountUID      string               `json:"serviceAccountUid"`
+	CarrierImage           string               `json:"carrierImage"`
+	RuntimeClassName       string               `json:"runtimeClassName"`
+	ReadOnlyRootFilesystem bool                 `json:"readOnlyRootFilesystem"`
+	Labels                 map[string]string    `json:"labels"`
+	RunAsUser              int64                `json:"runAsUser"`
+	RunAsGroup             int64                `json:"runAsGroup"`
+}
+
+type nativeGuardMaterialAuthority struct {
+	KanameOrigin         string `json:"kanameOrigin"`
+	VaultOrigin          string `json:"vaultOrigin"`
+	VaultNamespace       string `json:"vaultNamespace"`
+	IoriKVMount          string `json:"ioriKvMount"`
+	FederationIssuer     string `json:"federationIssuer"`
+	DeliveryKeyID        string `json:"deliveryKeyId"`
+	ProtectedOwnerOrigin string `json:"protectedOwnerOrigin"`
+	SubjectID            string `json:"subjectId"`
+	InstallationID       string `json:"installationId"`
 }
 
 type nativeGuardRelease struct {
@@ -81,7 +136,7 @@ type nativeGuardProfile struct {
 	SelectorLabels    map[string]string `json:"selectorLabels"`
 }
 
-func nativeGuardLaunch(t *testing.T) (*ApprovedLaunch, nativeGuardRelease) {
+func nativeGuardLaunch(t *testing.T) (*ApprovedLaunch, nativeGuardRelease, nativeGuardJoinInputs) {
 	t.Helper()
 	directory := os.Getenv(nativeGuardProfileDir)
 	var profile nativeGuardProfile
@@ -103,10 +158,32 @@ func nativeGuardLaunch(t *testing.T) (*ApprovedLaunch, nativeGuardRelease) {
 	target.Target.Address.AccountId, target.Target.Address.ApplicationId = address.AccountID, address.ApplicationID
 	target.Target.Address.EnvironmentId = address.EnvironmentID
 	target.Current.Spec.Components[0].Replicas = proto.Int32(1)
-	setSpecDigest(t, target)
 	plan.Scope.Address = address
 	plan.ClusterID, plan.NamespaceUID, plan.ServiceAccountUID = profile.ClusterID, profile.NamespaceUID, profile.ServiceAccountUID
+	if os.Getenv(nativeGuardCanonical) == "1" {
+		setCanonicalNativeGuardConfig(t, &cfg, target, plan)
+		address = cfg.Key.Address
+	}
+	setSpecDigest(t, target)
 	setFederatedLaunchDigest(t, cfg, plan)
+	if digest := os.Getenv(nativeGuardACL); digest != "" {
+		if !workloaddelivery.ValidMaterialDigest(digest) {
+			t.Fatal("invalid externally measured Projection ACL digest")
+		}
+		plan.ACLDigest = digest
+	}
+
+	deliveryBindings := make([]workloaddelivery.Binding, 0, len(plan.Render))
+	for _, render := range plan.Render {
+		for _, binding := range plan.Bindings {
+			if binding.Slot == render.Slot {
+				deliveryBindings = append(deliveryBindings, workloaddelivery.Binding{
+					Reference: workloaddelivery.Reference{Path: render.VaultDataPath, Version: strconv.FormatInt(int64(render.VaultKVVersion), 10)},
+					Kind:      binding.Kind, Key: render.Key, FileName: render.FileName,
+				})
+			}
+		}
+	}
 
 	direct := plan.DirectDelivery
 	delivery := workloaddelivery.FileConfig{
@@ -122,10 +199,7 @@ func nativeGuardLaunch(t *testing.T) (*ApprovedLaunch, nativeGuardRelease) {
 			KanameOrigin: "https://kaname.test", VaultOrigin: "https://vault.test",
 			Issuer: direct.FederationTokenAudience, SubjectTokenAudience: direct.SubjectTokenAudience, VaultAudience: plan.VaultAudience,
 			KeyID: "native-fixture-issuer", SubjectID: "service_account:native-fixture",
-			Bindings: []workloaddelivery.Binding{
-				{Reference: workloaddelivery.Reference{Path: plan.Render[0].VaultDataPath, Version: "7"}, Kind: "database", Key: "url", FileName: "database.json"},
-				{Reference: workloaddelivery.Reference{Path: plan.Render[1].VaultDataPath, Version: "1"}, Kind: "config", Key: "mode", FileName: "mode.json"},
-			},
+			Bindings: deliveryBindings,
 		},
 		PodUIDFile:    workloaddelivery.InputMount + "/" + workloaddelivery.PodUIDFileName,
 		AssertionFile: workloaddelivery.InputMount + "/" + workloaddelivery.TokenFileName,
@@ -155,7 +229,31 @@ func nativeGuardLaunch(t *testing.T) (*ApprovedLaunch, nativeGuardRelease) {
 
 	// The source pin binds the immutable image, carrier, OCI config and argv,
 	// private render set and audiences through the canonical launch digest.
-	source := fmt.Sprintf("%x", sha256.Sum256([]byte(plan.LaunchPlanDigest)))
+	sourceInput := plan.LaunchPlanDigest
+	if plan.ACLDigest != "" {
+		sourceInput += "\x00" + plan.ACLDigest
+	}
+	source := fmt.Sprintf("%x", sha256.Sum256([]byte(sourceInput)))
+	targetWire, err := protojson.Marshal(target)
+	if err != nil {
+		t.Fatal("cannot serialize the exact renderer target")
+	}
+	joined := nativeGuardJoinInputs{
+		Version: 1, Source: source, TemplateSHA256: fmt.Sprintf("%x", sha256.Sum256(change.Template)),
+		Renderer: nativeGuardRendererPins{
+			Key: cfg.Key, Object: cfg.Object, ComponentID: cfg.ComponentID, ServiceAccountUID: cfg.ServiceAccountUID,
+			CarrierImage: cfg.CarrierImage, RuntimeClassName: cfg.RuntimeClassName, ReadOnlyRootFilesystem: cfg.ReadOnlyRootFilesystem,
+			Labels: cfg.Labels, RunAsUser: cfg.RunAsUser, RunAsGroup: cfg.RunAsGroup,
+		},
+		Target: targetWire, Plan: plan, OCI: cfg.ImageSource.(testImageSource).image,
+		MaterialAuthority: nativeGuardMaterialAuthority{
+			KanameOrigin: delivery.Delivery.KanameOrigin, VaultOrigin: delivery.Delivery.VaultOrigin,
+			VaultNamespace: delivery.Delivery.Scope.VaultNamespace, IoriKVMount: "iori",
+			FederationIssuer: delivery.Delivery.Issuer, DeliveryKeyID: delivery.Delivery.KeyID,
+			ProtectedOwnerOrigin: delivery.Protected.Origin, SubjectID: delivery.Delivery.SubjectID,
+			InstallationID: cfg.Key.InstallationID,
+		},
+	}
 	return launch, nativeGuardRelease{
 		Source: source, CarrierImage: cfg.CarrierImage, Approval: launch.direct, Template: change.Template,
 		ConfigMap: map[string]any{
@@ -167,7 +265,33 @@ func nativeGuardLaunch(t *testing.T) (*ApprovedLaunch, nativeGuardRelease) {
 			"apiVersion": "node.k8s.io/v1", "kind": "RuntimeClass",
 			"metadata": map[string]string{"name": cfg.RuntimeClassName}, "handler": "runc",
 		},
+	}, joined
+}
+
+func setCanonicalNativeGuardConfig(t *testing.T, cfg *Config, target *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) {
+	t.Helper()
+	cfg.Key.InstallationID, cfg.Key.OwnerID, cfg.Key.TargetID = "installation-a", "effect-a", "target-a"
+	cfg.Key.Address.ProjectID, cfg.ComponentID = "project-a", "web"
+	target.Target.Address.ProjectId = cfg.Key.Address.ProjectID
+	component := target.Current.Spec.Components[0]
+	component.ComponentId = cfg.ComponentID
+	component.Bindings = component.Bindings[:1]
+	component.Bindings[0].Ref.Id = "icf-00000000000000001"
+	plan.Scope.Address = cfg.Key.Address
+	plan.Target.TargetID = cfg.Key.TargetID
+	plan.ComponentID = cfg.ComponentID
+	plan.Bindings = plan.Bindings[1:]
+	plan.Bindings[0].ID = component.Bindings[0].Ref.Id
+	plan.Render = plan.Render[1:]
+	address := cfg.Key.Address
+	plan.Render[0].VaultDataPath = fmt.Sprintf("iori/data/%s/%s/%s/config/%s/%s", address.AccountID,
+		address.ProjectID, address.EnvironmentID, plan.Bindings[0].ID, plan.Bindings[0].Version)
+	_, digest, ok := store.CanonicalFenceTargets([]store.FenceTarget{plan.Target})
+	if !ok {
+		t.Fatal("invalid canonical native Guard protected target")
 	}
+	plan.Scope.ProtectedTargetsDigest, target.ProtectedTargetsDigest = digest, digest
+	target.ProtectedTargets[0].TargetId = plan.Target.TargetID
 }
 
 type nativeGuardPodEvidence struct {
@@ -248,7 +372,7 @@ func TestNativeGuardDeploymentPod(t *testing.T) {
 	if match, err := audit.Matches(event, evidence.PodUID); err != nil || !match {
 		t.Fatal("stock audit selector did not select the exact Pod UID")
 	}
-	approved, _ := nativeGuardLaunch(t)
+	approved, _, _ := nativeGuardLaunch(t)
 	query := kubeobserve.PodCreateAuditQuery{
 		WebhookName: evidence.Webhook, Creator: evidence.Creator,
 		PodProvenanceQuery: kubeobserve.PodProvenanceQuery{
