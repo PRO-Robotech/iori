@@ -38,10 +38,17 @@ type protectedJobPlanOwnerConfiguration struct {
 	Material             workloadPlanMaterialAuthority `json:"material"`
 }
 
+// The strict configuration decoder requires explicit JSON tags for each field.
 type protectedJobPlanSlot struct {
-	jobOwnerSlot
-	ComponentID       string `json:"componentId"`
-	ServiceAccountUID string `json:"serviceAccountUid"`
+	AccountID         string            `json:"accountId"`
+	ProjectID         string            `json:"projectId"`
+	ApplicationID     string            `json:"applicationId"`
+	EnvironmentID     string            `json:"environmentId"`
+	ClusterID         string            `json:"clusterId"`
+	NamespaceUID      string            `json:"namespaceUid"`
+	SelectorLabels    map[string]string `json:"selectorLabels"`
+	ComponentID       string            `json:"componentId"`
+	ServiceAccountUID string            `json:"serviceAccountUid"`
 }
 
 type protectedJobPlanRendering struct {
