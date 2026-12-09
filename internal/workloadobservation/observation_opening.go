@@ -155,6 +155,7 @@ type VerifiedObservationOpening struct {
 	owner    ReceiptOwner
 	step     uint16
 	selector string
+	witness  observationOpeningWitness
 }
 
 func (o VerifiedObservationOpening) Target() ObservationTarget { return o.bound.Target() }
@@ -187,7 +188,9 @@ func (v *ObservationOpeningVerifier) Verify(now time.Time, signed string, owner 
 	if err != nil {
 		return VerifiedObservationOpening{}, err
 	}
-	return VerifiedObservationOpening{bound: bound, owner: owner, step: step, selector: selector}, nil
+	return VerifiedObservationOpening{bound: bound, owner: owner, step: step, selector: selector,
+		witness: observationOpeningWitness{Compact: sha256.Sum256([]byte(signed)), IssuerKey: sha256.Sum256(v.key),
+			Issuer: v.trust.Issuer, KeyID: v.trust.KeyID}}, nil
 }
 
 func (t ObservationOpeningTrust) bind(now time.Time, claims observationOpeningClaims) (BoundObservation, error) {
