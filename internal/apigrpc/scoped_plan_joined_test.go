@@ -358,6 +358,7 @@ func assertJoinedPlanPhysicalReads(t *testing.T, kube *scopedEffectNativeKube) {
 		if request.Method != http.MethodGet || request.Path != want[i%len(want)] || request.Status != http.StatusOK || request.AuditID == "" {
 			t.Fatalf("unexpected native Plan Kubernetes request %d: %+v", i+1, request)
 		}
+		t.Logf("native Effect GET %d %s status=%d auditID=%s", i+1, request.Path, request.Status, request.AuditID)
 	}
 }
 

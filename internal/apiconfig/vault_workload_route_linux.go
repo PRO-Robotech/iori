@@ -91,7 +91,7 @@ func OpenVaultWorkloadRouteWithScopedObserver(ctx context.Context, path string, 
 // OpenVaultWorkloadRouteWithRemoteScopedReadback installs a Deployment Guard
 // with complete signed owner readback and a separate private Iori identity.
 func OpenVaultWorkloadRouteWithRemoteScopedReadback(ctx context.Context, path string,
-	readback ScopedDeploymentAfterPlanReadback,
+	readback ScopedDeploymentAfterProfileReadback,
 ) (*http.Server, func(), error) {
 	if readback == nil {
 		return nil, nil, errors.New("remote scoped Deployment Guard requires complete owner readback")
@@ -100,7 +100,7 @@ func OpenVaultWorkloadRouteWithRemoteScopedReadback(ctx context.Context, path st
 }
 
 func openVaultWorkloadRoute(ctx context.Context, path string, scoped workloadfederation.ScopedGuardObserve,
-	readback ScopedDeploymentAfterPlanReadback,
+	readback ScopedDeploymentAfterProfileReadback,
 ) (*http.Server, func(), error) {
 	cfg, err := loadVaultWorkloadRouteConfiguration(path)
 	if err != nil {

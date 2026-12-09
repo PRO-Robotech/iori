@@ -112,18 +112,19 @@ func TestRemoteScopedDeploymentGuardDriver(t *testing.T) {
 				},
 			}
 			driver, err := NewRemoteScopedDeploymentGuardDriver(remote, fixture.verifier,
-				func(ctx context.Context, opening workloadobservation.VerifiedGuardOpenings, compacts []string, checked workloadgrant.Request, proof string) (
+				func(ctx context.Context, opening workloadobservation.VerifiedGuardOpenings, signed workloadobservation.GuardOpenings, checked workloadgrant.Request, proof string) (
 					*DeliveryApproval, []workloadobservation.ObservationOutcome, error,
 				) {
 					calls += "read "
 					deadline, ok := ctx.Deadline()
 					if !ok || !deadline.Equal(fixture.deadline) || opening.Len() != len(fixture.outcomes) ||
 						opening.Target().Scope.ProtectedTargetsDigest != req.Approval.ProtectedTargetsDigest ||
-						!slices.Equal(compacts, fixture.signed.Openings) || proof != compact || !slices.Equal(checked.Keys, req.Keys) ||
+						signed.CloseHandle != fixture.signed.CloseHandle || !slices.Equal(signed.Openings, fixture.signed.Openings) ||
+						proof != compact || !slices.Equal(checked.Keys, req.Keys) ||
 						checked.Token != req.Token || checked.Approval != req.Approval || checked.Reference != req.Reference {
 						t.Fatal("readback did not receive the locally verified operation and authenticated owner steps")
 					}
-					checked.Keys[0], compacts[0] = "local-only", ""
+					checked.Keys[0], signed.Openings[0] = "local-only", ""
 					current := &DeliveryApproval{Approval: checked.Approval, Bindings: []workloaddelivery.Binding{
 						{Reference: req.Reference, Key: req.Keys[0], Kind: "config", FileName: "endpoint"},
 					}}

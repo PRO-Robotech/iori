@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/scopedplan"
+	"github.com/PRO-Robotech/iori/internal/scopedprofile"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/vaultpath"
 	"github.com/PRO-Robotech/iori/internal/workloadfederation"
@@ -203,7 +204,9 @@ func TestRemoteVaultWorkloadRouteRequiresProfileAndCompleteReadback(t *testing.T
 		!strings.Contains(err.Error(), "requires complete owner readback") {
 		t.Fatalf("remote route started without its owner readback: %v", err)
 	}
-	readback := func(context.Context, workloadobservation.VerifiedGuardOpenings, []string, workloadgrant.Request, string, *scopedplan.Readback) (
+	readback := func(context.Context, workloadobservation.VerifiedGuardOpenings, workloadobservation.GuardOpenings, workloadgrant.Request,
+		string, *scopedplan.Readback, scopedprofile.Result, workloadobservation.ObservationOutcome,
+	) (
 		*workloadfederation.DeliveryApproval, []workloadobservation.ObservationOutcome, error,
 	) {
 		t.Fatal("incomplete remote configuration called owner readback")
