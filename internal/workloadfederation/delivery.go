@@ -242,8 +242,12 @@ func confirmWorkloadRead(ctx context.Context, req workloadgrant.Request, proofDi
 	if err != nil || ctx.Err() != nil {
 		return false, ErrApprovalUnavailable
 	}
+	return matchesWorkloadReadApproval(req, current), nil
+}
+
+func matchesWorkloadReadApproval(req workloadgrant.Request, current *DeliveryApproval) bool {
 	return current != nil && current.Approval == req.Approval && len(req.Keys) > 0 &&
-		slices.Equal(keysForReference(current.Bindings, req.Reference), req.Keys), nil
+		slices.Equal(keysForReference(current.Bindings, req.Reference), req.Keys)
 }
 
 func keysForReference(bindings []workloaddelivery.Binding, ref workloaddelivery.Reference) []string {
