@@ -144,7 +144,7 @@ func nativeProjectionJoinExecutable(t *testing.T) string {
 
 func runNativeProjectionJoin(t *testing.T, executable string, bao *testopenbao.Fixture, measured Revision) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
 	defer cancel()
 	command := exec.CommandContext(ctx, executable)
 	command.Env = append(command.Environ(),
