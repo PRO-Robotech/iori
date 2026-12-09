@@ -272,14 +272,24 @@ func (s SealedObservation) MatchesTarget(now time.Time, current ObservationTarge
 // выполняет GetTarget и сверяет назначение до штатной проверки proof и Consume.
 func (b BoundObservation) SealOnce(ctx context.Context, journal ObservationClaimJournal, now time.Time,
 	coordinator string, outcomes []ObservationOutcome) (SealedObservation, error) {
-	if journal == nil || b.prepared.graph == nil || coordinator != b.prepared.graph.coordinator {
+	if journal == nil {
+		return SealedObservation{}, walauthority.ErrObservationInvalid
+	}
+	return b.sealOnce(ctx, journal.SealOnce, now, coordinator, outcomes)
+}
+
+type observationSealCommit func(context.Context, walauthority.ObservationWindow, []walauthority.ObservationClaim, [sha256.Size]byte) error
+
+func (b BoundObservation) sealOnce(ctx context.Context, commit observationSealCommit, now time.Time,
+	coordinator string, outcomes []ObservationOutcome) (SealedObservation, error) {
+	if b.prepared.graph == nil || coordinator != b.prepared.graph.coordinator {
 		return SealedObservation{}, walauthority.ErrObservationInvalid
 	}
 	claims, result, err := b.verifySeal(now, outcomes)
 	if err != nil {
 		return SealedObservation{}, err
 	}
-	if err := journal.SealOnce(ctx, b.window, claims, result); err != nil {
+	if err := commit(ctx, b.window, claims, result); err != nil {
 		return SealedObservation{}, err
 	}
 	return SealedObservation{target: b.prepared.scope.Target, checkedAt: now, deadline: b.window.Deadline}, nil

@@ -110,14 +110,40 @@ func TestEtcdObservationJournalNative(t *testing.T) {
 		}
 		two := claimNativeObservation(t, second, window, 2, input, one)
 		claims := []ObservationClaim{one, two}
+		required := []uint16{1, 2}
+		if err := second.AcceptConfirmation(t.Context(), window, two); !errors.Is(err, ErrObservationConflict) {
+			t.Fatalf("an Effect claim without a reserved late check was accepted: %v", err)
+		}
+		if err := second.AcceptConfirmation(t.Context(), window, wrong); !errors.Is(err, ErrObservationConflict) {
+			t.Fatalf("a different claim time accepted the late check: %v", err)
+		}
+		if err := second.SealConfirmedOnce(t.Context(), window, claims, result, []uint16{1}); !errors.Is(err, ErrObservationConflict) {
+			t.Fatalf("a reserved but unaccepted late check released the native slot: %v", err)
+		}
 		raceNativeObservation(t, first, second, func(journal *EtcdObservationJournal) (struct{}, error) {
-			return struct{}{}, journal.SealOnce(t.Context(), window, claims, result)
+			return struct{}{}, journal.AcceptConfirmation(t.Context(), window, one)
+		})
+		if err := first.SealConfirmedOnce(t.Context(), window, claims, result, required); !errors.Is(err, ErrObservationConflict) {
+			t.Fatalf("one successful late check stood in for another Effect step: %v", err)
+		}
+		if err := second.Confirm(t.Context(), window, two); err != nil {
+			t.Fatal(err)
+		}
+		if err := first.AcceptConfirmation(t.Context(), window, two); err != nil {
+			t.Fatal(err)
+		}
+		raceNativeObservation(t, first, second, func(journal *EtcdObservationJournal) (struct{}, error) {
+			return struct{}{}, journal.SealConfirmedOnce(t.Context(), window, claims, result, required)
 		})
 		records := readNativeKeys(t, admin, nativeWindowRange(first, window))
 		want := map[string][]byte{
-			first.claimKey(window, 1):                   claimValue(one),
-			first.claimKey(window, 1) + "/confirmation": claimValue(one),
-			first.claimKey(window, 2):                   claimValue(two), first.sealKey(window): []byte(fmt.Sprintf("%x", result)),
+			first.claimKey(window, 1):        claimValue(one),
+			first.confirmationKey(window, 1): claimValue(one),
+			first.acceptanceKey(window, 1):   claimValue(one),
+			first.claimKey(window, 2):        claimValue(two),
+			first.confirmationKey(window, 2): claimValue(two),
+			first.acceptanceKey(window, 2):   claimValue(two),
+			first.sealKey(window):            []byte(fmt.Sprintf("%x", result)),
 		}
 		if records.Count != int64(len(want)) {
 			t.Fatalf("expected %d persisted native records, got %d", len(want), records.Count)
@@ -144,6 +170,9 @@ func TestEtcdObservationJournalNative(t *testing.T) {
 		}
 		if err := first.Confirm(t.Context(), window, one); !errors.Is(err, ErrObservationConflict) {
 			t.Fatalf("the old late check could use the replacement slot: %v", err)
+		}
+		if err := first.AcceptConfirmation(t.Context(), window, one); !errors.Is(err, ErrObservationConflict) {
+			t.Fatalf("the old acceptance could use the replacement slot: %v", err)
 		}
 		if got := readNativeKeys(t, admin, &etcdserverpb.RangeRequest{Key: []byte(second.windowKey(reopened))}); got.Count != 1 ||
 			got.Kvs[0].Lease != reopened.LeaseID || !bytes.Equal(got.Kvs[0].Value, openingValue(reopened)) {
@@ -234,13 +263,19 @@ func TestEtcdObservationJournalNative(t *testing.T) {
 			t.Fatal("the new opening did not bind the restored mod revision")
 		}
 		claim := claimNativeObservation(t, second, readyToSeal, 1, input)
+		if err := second.Confirm(t.Context(), readyToSeal, claim); err != nil {
+			t.Fatal(err)
+		}
 		next := original
 		next.Generation++
 		putNativeAdmission(t, admin, next)
+		if err := first.AcceptConfirmation(t.Context(), readyToSeal, claim); !errors.Is(err, ErrObservationConflict) {
+			t.Fatalf("later admitted epoch accepted a stale late check: %v", err)
+		}
 		if err := first.SealOnce(t.Context(), readyToSeal, []ObservationClaim{claim}, result); !errors.Is(err, ErrObservationConflict) {
 			t.Fatalf("later admitted epoch allowed a stale seal: %v", err)
 		}
-		if got := readNativeKeys(t, admin, nativeWindowRange(first, readyToSeal)); got.Count != 2 {
+		if got := readNativeKeys(t, admin, nativeWindowRange(first, readyToSeal)); got.Count != 3 {
 			t.Fatalf("admission change let the stale seal reach storage: %d records", got.Count)
 		}
 	})

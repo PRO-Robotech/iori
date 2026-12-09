@@ -34,10 +34,30 @@ func (f *guardCoordinatorFixture) CheckObservationEpoch(_ context.Context, windo
 	return nil
 }
 
+func (f *guardCoordinatorFixture) SealConfirmedOnce(ctx context.Context, window walauthority.ObservationWindow,
+	claims []walauthority.ObservationClaim, result [sha256.Size]byte, steps []uint16) error {
+	if !slices.Equal(steps, []uint16{1, 4}) {
+		return errors.New("signed seal did not require exactly the installed Effect ordinals")
+	}
+	for _, step := range steps {
+		if f.accepted[step] != claims[step-1] {
+			f.trace = append(f.trace, "missing-acceptance")
+			return walauthority.ErrObservationConflict
+		}
+	}
+	return f.SealOnce(ctx, window, claims, result)
+}
+
 func signedGuardFixture(t *testing.T) (*guardCoordinatorFixture, *GuardCoordinator, workloadgrant.Request,
 	*ObservationOpeningSigner, *ObservationOpeningVerifier) {
 	t.Helper()
 	f, c, req := newGuardCoordinatorFixture(t)
+	f.steps[3].Verifier, f.signers[3] = f.steps[0].Verifier, f.signers[0]
+	graph, err := NewObservationGraph(c.config.Key.InstallationID, c.config.Graph.coordinator, f.steps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.config.Graph, f.ObservationGraph = graph, graph
 	pin := f.scope.Target
 	req.Approval.ProtectedTargetsDigest = f.target.GetProtectedTargetsDigest()
 	req.Approval.FenceInventoryDigest, req.Approval.ACLDigest = receiptTestDigest("a"), receiptTestDigest("b")
@@ -146,9 +166,16 @@ func TestGuardCoordinatorSignedSealAcrossInstances(t *testing.T) {
 				t.Fatal(err)
 			}
 			closer.now = opener.now
+			f.accepted = map[uint16]walauthority.ObservationClaim{1: one.Claim}
+			if closed, err := closer.SealSigned(t.Context(), batch.CloseHandle, verifier, outcomes); closed ||
+				err != walauthority.ErrObservationConflict || f.journal.sealed ||
+				!slices.Equal(f.trace, []string{"epoch", "target", "begin", "missing-acceptance"}) {
+				t.Fatalf("an Effect receipt without late acceptance reached the closing target: %v, %v, %v", closed, err, f.trace)
+			}
+			f.accepted[4] = four.Claim
 			tt.edit(f)
 			got, err := closer.SealSigned(t.Context(), batch.CloseHandle, verifier, outcomes)
-			wantTrace := append([]string{"epoch", "target", "begin", "seal"}, tt.late...)
+			wantTrace := append([]string{"epoch", "target", "begin", "missing-acceptance", "seal"}, tt.late...)
 			if got != tt.want || err != tt.wantError || !slices.Equal(f.trace, wantTrace) {
 				t.Fatalf("sealed=%v err=%v trace=%v", got, err, f.trace)
 			}

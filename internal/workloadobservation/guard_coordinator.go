@@ -209,20 +209,20 @@ func (c *GuardCoordinator) SealAndCheckTarget(ctx context.Context, observation G
 	if c == nil || ctx == nil || observation.coordinator != c {
 		return false, walauthority.ErrObservationInvalid
 	}
-	return c.seal(ctx, observation.bound, outcomes, func(ctx context.Context) bool {
+	return c.seal(ctx, observation.bound, outcomes, c.config.Journal.SealOnce, func(ctx context.Context) bool {
 		epoch, err := c.config.Journal.ReadEpoch(ctx)
 		return err == nil && epoch == observation.epoch
 	})
 }
 
 func (c *GuardCoordinator) seal(ctx context.Context, bound BoundObservation, outcomes []ObservationOutcome,
-	checkEpoch func(context.Context) bool) (bool, error) {
+	commit observationSealCommit, checkEpoch func(context.Context) bool) (bool, error) {
 	ctx, cancel := context.WithDeadline(ctx, bound.prepared.scope.Deadline)
 	defer cancel()
 	if ctx.Err() != nil {
 		return false, walauthority.ErrObservationUnavailable
 	}
-	sealed, err := bound.SealOnce(ctx, c.config.Journal, c.now(), c.config.Graph.coordinator, outcomes)
+	sealed, err := bound.sealOnce(ctx, commit, c.now(), c.config.Graph.coordinator, outcomes)
 	if err != nil {
 		return false, err
 	}

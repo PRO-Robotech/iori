@@ -117,12 +117,34 @@ type ObservationConfirmationJournal interface {
 	Confirm(context.Context, walauthority.ObservationWindow, walauthority.ObservationClaim) error
 }
 
+type ObservationAcceptanceJournal interface {
+	AcceptConfirmation(context.Context, walauthority.ObservationWindow, walauthority.ObservationClaim) error
+}
+
 // ConfirmReservation резервирует единственную позднюю проверку допуска.
 // Вызывающий аутентифицирует владельца до CAS и проверяет текущее назначение
 // после подтверждения CAS, в пределах исходного срока наблюдения.
 func (v *ObservationOpeningVerifier) ConfirmReservation(ctx context.Context, journal ObservationConfirmationJournal, now time.Time,
 	signed string, opening VerifiedObservationOpening) error {
-	if ctx == nil || journal == nil {
+	if journal == nil {
+		return ErrObservationReservation
+	}
+	return v.applyReservation(ctx, now, signed, opening, journal.Confirm)
+}
+
+// AcceptReservation durably records a successful live authorization of the
+// reserved check. The caller invokes it after the live check on the same claim.
+func (v *ObservationOpeningVerifier) AcceptReservation(ctx context.Context, journal ObservationAcceptanceJournal, now time.Time,
+	signed string, opening VerifiedObservationOpening) error {
+	if journal == nil {
+		return ErrObservationReservation
+	}
+	return v.applyReservation(ctx, now, signed, opening, journal.AcceptConfirmation)
+}
+
+func (v *ObservationOpeningVerifier) applyReservation(ctx context.Context, now time.Time, signed string, opening VerifiedObservationOpening,
+	apply func(context.Context, walauthority.ObservationWindow, walauthority.ObservationClaim) error) error {
+	if ctx == nil {
 		return ErrObservationReservation
 	}
 	reserved, err := v.VerifyReservation(now, signed, opening)
@@ -134,7 +156,7 @@ func (v *ObservationOpeningVerifier) ConfirmReservation(ctx context.Context, jou
 	if ctx.Err() != nil {
 		return walauthority.ErrObservationUnavailable
 	}
-	if err := journal.Confirm(ctx, opening.bound.window, reserved.Claim); err != nil {
+	if err := apply(ctx, opening.bound.window, reserved.Claim); err != nil {
 		return err
 	}
 	if ctx.Err() != nil {

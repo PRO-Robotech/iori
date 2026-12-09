@@ -19,6 +19,7 @@ const guardObservationCloseType = "iori-workload-observation-guard-close+jwt"
 type guardSignedJournal interface {
 	Authority() [sha256.Size]byte
 	CheckObservationEpoch(context.Context, walauthority.ObservationWindow) error
+	SealConfirmedOnce(context.Context, walauthority.ObservationWindow, []walauthority.ObservationClaim, [sha256.Size]byte, []uint16) error
 }
 
 var _ guardSignedJournal = (*walauthority.EtcdObservationJournal)(nil)
@@ -78,7 +79,17 @@ func (c *GuardCoordinator) SealSigned(ctx context.Context, handle string, verifi
 	if bound.window.Partition != c.partition || bound.window.Slot >= c.config.Slots {
 		return false, walauthority.ErrObservationInvalid
 	}
-	return c.seal(ctx, bound, outcomes, func(ctx context.Context) bool {
+	var confirmedSteps []uint16
+	for i, step := range c.config.Graph.steps {
+		if step.Verifier.owner.Role == ReceiptEffectRole {
+			confirmedSteps = append(confirmedSteps, uint16(i+1))
+		}
+	}
+	commit := func(ctx context.Context, window walauthority.ObservationWindow, claims []walauthority.ObservationClaim,
+		result [sha256.Size]byte) error {
+		return journal.SealConfirmedOnce(ctx, window, claims, result, confirmedSteps)
+	}
+	return c.seal(ctx, bound, outcomes, commit, func(ctx context.Context) bool {
 		return journal.CheckObservationEpoch(ctx, bound.window) == nil
 	})
 }

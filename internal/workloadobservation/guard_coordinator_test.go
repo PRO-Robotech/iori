@@ -30,6 +30,7 @@ type guardCoordinatorFixture struct {
 	readEpochErr error
 	deadline     time.Time
 	openings     []walauthority.ObservationOpening
+	accepted     map[uint16]walauthority.ObservationClaim
 }
 
 func (f *guardCoordinatorFixture) BoundController() (string, string) {

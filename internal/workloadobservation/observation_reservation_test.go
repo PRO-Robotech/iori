@@ -23,6 +23,12 @@ func (f observationConfirmationFunc) Confirm(ctx context.Context, window walauth
 	return f(ctx, window, claim)
 }
 
+type observationAcceptanceFunc func(context.Context, walauthority.ObservationWindow, walauthority.ObservationClaim) error
+
+func (f observationAcceptanceFunc) AcceptConfirmation(ctx context.Context, window walauthority.ObservationWindow, claim walauthority.ObservationClaim) error {
+	return f(ctx, window, claim)
+}
+
 func reservationOpening(t *testing.T, f openingFixture, step uint16) (string, VerifiedObservationOpening) {
 	t.Helper()
 	token := f.sign(t, step)
@@ -202,5 +208,39 @@ func TestObservationReservationConfirmsExactClaimOnce(t *testing.T) {
 	}
 	if err := f.verifier.ConfirmReservation(t.Context(), confirm, f.journal.now, signed, opening); err != walauthority.ErrObservationConflict || calls != 2 {
 		t.Fatalf("replay of confirmed reservation lost the journal verdict: calls=%d, err=%v", calls, err)
+	}
+}
+
+func TestObservationReservationAcceptsOnlyTheSameLiveClaim(t *testing.T) {
+	f := newOpeningFixture(t)
+	_, opening := reservationOpening(t, f, 1)
+	_, wrong := reservationOpening(t, f, 2)
+	reserved, signed, err := f.signer.ClaimAndSign(t.Context(), f, f.journal.now, opening, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	accept := observationAcceptanceFunc(func(ctx context.Context, window walauthority.ObservationWindow, claim walauthority.ObservationClaim) error {
+		calls++
+		deadline, ok := ctx.Deadline()
+		if !ok || !deadline.Equal(opening.Deadline()) || window != opening.bound.window || claim != reserved.Claim {
+			t.Fatal("acceptance CAS did not receive the exact reserved claim, window and deadline")
+		}
+		if calls == 1 {
+			return nil
+		}
+		return walauthority.ErrObservationConflict
+	})
+	if err := f.verifier.AcceptReservation(t.Context(), accept, f.journal.now, signed, wrong); err != ErrObservationReservation || calls != 0 {
+		t.Fatalf("another opening reached acceptance CAS: calls=%d, err=%v", calls, err)
+	}
+	if err := f.verifier.AcceptReservation(t.Context(), accept, opening.Deadline(), signed, opening); err != ErrObservationReservation || calls != 0 {
+		t.Fatalf("expired reservation reached acceptance CAS: calls=%d, err=%v", calls, err)
+	}
+	if err := f.verifier.AcceptReservation(t.Context(), accept, f.journal.now, signed, opening); err != nil || calls != 1 {
+		t.Fatalf("valid reservation did not reach acceptance CAS: calls=%d, err=%v", calls, err)
+	}
+	if err := f.verifier.AcceptReservation(t.Context(), accept, f.journal.now, signed, opening); err != walauthority.ErrObservationConflict || calls != 2 {
+		t.Fatalf("replay of accepted reservation lost the journal verdict: calls=%d, err=%v", calls, err)
 	}
 }
