@@ -32,13 +32,24 @@ func TestOwnerPostAuthorizedStatusOmitsFailureBody(t *testing.T) {
 	config := testOwnerConfigFor(t, true, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		if r.ProtoMajor != 2 || r.TLS == nil || len(r.TLS.VerifiedChains) == 0 ||
-			r.Header.Get("Authorization") != "Bearer guard.original" || len(r.Header.Values("Idempotency-Key")) != 0 {
+			len(r.Header.Values("Idempotency-Key")) != 0 {
 			t.Error("unexpected credentials or transport for the status call")
 		}
 		var scenario string
 		if err := json.NewDecoder(r.Body).Decode(&scenario); err != nil {
 			t.Error(err)
 			return
+		}
+		if scenario == "owner-denied" {
+			if len(r.Header.Values("Authorization")) != 0 {
+				t.Error("mTLS-only status call forwarded a bearer")
+			}
+			w.WriteHeader(http.StatusPreconditionFailed)
+			_, _ = io.WriteString(w, strings.Repeat("private dependency", 100))
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer guard.original" {
+			t.Error("authorized status call lost its original bearer")
 		}
 		w.Header().Set("Content-Type", "application/json")
 		switch scenario {
@@ -75,7 +86,11 @@ func TestOwnerPostAuthorizedStatusOmitsFailureBody(t *testing.T) {
 			t.Fatalf("%s status response = %d, body length %d, err %v", test.scenario, code, len(raw), err)
 		}
 	}
-	if calls.Load() != 4 {
+	raw, code, err := client.PostStatus(t.Context(), []byte(`"owner-denied"`))
+	if code != http.StatusPreconditionFailed || len(raw) != 0 || err != nil {
+		t.Fatalf("mTLS-only status response = %d, body length %d, err %v", code, len(raw), err)
+	}
+	if calls.Load() != 5 {
 		t.Fatal("transport repeated a request or followed a redirect")
 	}
 }
