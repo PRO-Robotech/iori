@@ -211,7 +211,8 @@ func openWorkloadEffectOwner(ctx context.Context, path string, scoped *WorkloadE
 		return nil, nil, nil, err
 	}
 	if cfg.ScopedObservation != nil {
-		configured, err := cfg.loadScopedEffectObservation(key, clients.controllerTransport, callers)
+		configured, err := cfg.loadScopedEffectObservation(key, clients.controllerTransport, callers,
+			reader.TLSConfig.Certificates[0], control.TLSConfig.Certificates[0])
 		if err != nil {
 			_ = clients.targets.Close()
 			return nil, nil, nil, err

@@ -8,6 +8,7 @@ package apiconfig
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -32,8 +33,12 @@ func TestScopedEffectStockConfigLoadsExactStepAndSigner(t *testing.T) {
 		Connection: ReadOwner{Origin: "https://localhost:7443", PeerURI: apiURI,
 			TLS: effectTestCertificate(t, directory, ca, caKey, "effect-client", "spiffe://installed.test/client/effect", x509.ExtKeyUsageClientAuth, 2)},
 	}
+	readerTLS := effectTestCertificate(t, directory, ca, caKey, "effect-reader", "spiffe://installed.test/reader/effect", x509.ExtKeyUsageServerAuth, 3)
+	controlTLS := effectTestCertificate(t, directory, ca, caKey, "effect-control", "spiffe://installed.test/control/effect", x509.ExtKeyUsageServerAuth, 4)
 	cfg := workloadEffectConfiguration{
 		InstallationID: "installed", OwnerID: "effect-a", TargetID: "target-a", Controller: controller,
+		Reader:  ControllerListener{CertificateFile: readerTLS.CertificateFile, KeyFile: readerTLS.KeyFile, ClientCAFile: ca},
+		Control: ControllerListener{CertificateFile: controlTLS.CertificateFile, KeyFile: controlTLS.KeyFile, ClientCAFile: ca},
 		Slot: effectSlot{AccountID: effectTestAccount, ProjectID: "project-a", ApplicationID: effectTestApplication,
 			EnvironmentID: effectTestEnvironment, ClusterID: "cluster-a", ComponentID: "web"},
 		ScopedObservation: &scopedEffectOwnerConfiguration{
@@ -51,13 +56,21 @@ func TestScopedEffectStockConfigLoadsExactStepAndSigner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	reader, err := loadKeyPair(cfg.Reader.CertificateFile, cfg.Reader.KeyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	control, err := loadKeyPair(cfg.Control.CertificateFile, cfg.Control.KeyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
 	build := func(t *testing.T, cfg workloadEffectConfiguration) (WorkloadEffectScopedObservation, error) {
 		t.Helper()
 		callers, err := cfg.ScopedObservation.loadCallers()
 		if err != nil {
 			return WorkloadEffectScopedObservation{}, err
 		}
-		return cfg.loadScopedEffectObservation(cfg.workloadKey(), transport, callers)
+		return cfg.loadScopedEffectObservation(cfg.workloadKey(), transport, callers, reader, control)
 	}
 	if installed, err := build(t, cfg); err != nil || installed.OwnerURI != effectURI || len(installed.Callers) != 1 ||
 		installed.Openings == nil || installed.Signer == nil || installed.Client == nil {
@@ -76,6 +89,9 @@ func TestScopedEffectStockConfigLoadsExactStepAndSigner(t *testing.T) {
 		{"copied fence signer key", func(c *workloadEffectConfiguration) {
 			c.Proofs.Keys = []ProofKey[FenceScope]{{PublicKey: encode(receiptKey)}}
 		}},
+		{"copied transition fence signer key", func(c *workloadEffectConfiguration) {
+			c.TransitionProofs = &AssignmentProof{Keys: []ProofKey[FenceScope]{{PublicKey: encode(receiptKey)}}}
+		}},
 		{"untrusted seed", func(c *workloadEffectConfiguration) {
 			c.ScopedObservation.Receipt.SeedFile = writeFile(t, directory, "wrong-scoped-seed", openingKey.Seed(), 0400)
 		}},
@@ -91,6 +107,34 @@ func TestScopedEffectStockConfigLoadsExactStepAndSigner(t *testing.T) {
 			test.edit(&changed)
 			if _, err := build(t, changed); err == nil {
 				t.Fatal("accepted an unpinned scoped Effect profile")
+			}
+		})
+	}
+	for _, identity := range []struct {
+		name    string
+		keyFile string
+		tls     tls.Certificate
+	}{
+		{"incoming-reader", cfg.Reader.KeyFile, reader},
+		{"incoming-control", cfg.Control.KeyFile, control},
+		{"outgoing-private-api", cfg.Controller.Connection.TLS.KeyFile, transport.ClientCertificate},
+	} {
+		t.Run(identity.name+" separate PEM and seed files", func(t *testing.T) {
+			tlsKey, ok := identity.tls.PrivateKey.(ed25519.PrivateKey)
+			if !ok {
+				t.Fatal("test requires an Ed25519 certificate key")
+			}
+			changed := cfg
+			profile := *cfg.ScopedObservation
+			profile.Opening.Steps = append([]scopedObservationStepConfig(nil), profile.Opening.Steps...)
+			profile.Receipt.SeedFile = writeFile(t, directory, "copied-"+identity.name+".seed", tlsKey.Seed(), 0400)
+			if profile.Receipt.SeedFile == identity.keyFile {
+				t.Fatal("test fixture reused the TLS file path")
+			}
+			profile.Opening.Steps[0].PublicKey = encode(tlsKey)
+			changed.ScopedObservation = &profile
+			if _, err := build(t, changed); err == nil || !strings.Contains(err.Error(), "distinct from Effect TLS keys") {
+				t.Fatalf("copied TLS key in a separate receipt seed was not rejected: %v", err)
 			}
 		})
 	}

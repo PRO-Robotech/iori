@@ -5,6 +5,7 @@ package apiconfig
 
 import (
 	"crypto/ed25519"
+	"crypto/tls"
 	"errors"
 	"slices"
 
@@ -67,7 +68,7 @@ func (profile scopedEffectOwnerConfiguration) loadCallers() ([]scopedeffect.Call
 }
 
 func (cfg workloadEffectConfiguration) loadScopedEffectObservation(key workloadfence.Key, private ownerhttp.Config,
-	callers []scopedeffect.Caller) (WorkloadEffectScopedObservation, error) {
+	callers []scopedeffect.Caller, reader, control tls.Certificate) (WorkloadEffectScopedObservation, error) {
 	profile := cfg.ScopedObservation
 	scope := workloadobservation.ObservationOpeningScopePin{
 		Address: key.Address, ClusterID: cfg.Slot.ClusterID, ControllerID: cfg.Controller.ID,
@@ -81,7 +82,7 @@ func (cfg workloadEffectConfiguration) loadScopedEffectObservation(key workloadf
 	if err != nil {
 		return WorkloadEffectScopedObservation{}, err
 	}
-	signer, err := cfg.loadScopedEffectReceiptSigner(callers)
+	signer, err := cfg.loadScopedEffectReceiptSigner(callers, []tls.Certificate{reader, control, private.ClientCertificate})
 	if err != nil {
 		return WorkloadEffectScopedObservation{}, err
 	}
@@ -100,7 +101,8 @@ func (cfg workloadEffectConfiguration) loadScopedEffectObservation(key workloadf
 		Signer: signer, Client: claims}, nil
 }
 
-func (cfg workloadEffectConfiguration) loadScopedEffectReceiptSigner(callers []scopedeffect.Caller) (*workloadobservation.OwnerReceiptSigner, error) {
+func (cfg workloadEffectConfiguration) loadScopedEffectReceiptSigner(callers []scopedeffect.Caller,
+	certificates []tls.Certificate) (*workloadobservation.OwnerReceiptSigner, error) {
 	profile := cfg.ScopedObservation
 	receipt := profile.Receipt
 	otherSecrets := []string{
@@ -122,6 +124,14 @@ func (cfg workloadEffectConfiguration) loadScopedEffectReceiptSigner(callers []s
 	private := ed25519.NewKeyFromSeed(seed)
 	defer clear(private)
 	public := private.Public().(ed25519.PublicKey)
+	for _, certificate := range certificates {
+		if certificate.Leaf == nil {
+			return nil, errors.New("scoped Effect requires the loaded TLS certificate identities")
+		}
+		if public.Equal(certificate.Leaf.PublicKey) {
+			return nil, errors.New("scoped Effect receipt key must be distinct from Effect TLS keys")
+		}
+	}
 	trustSets := []AssignmentProof{cfg.Proofs}
 	if cfg.TransitionProofs != nil {
 		trustSets = append(trustSets, *cfg.TransitionProofs)
