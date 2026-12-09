@@ -70,7 +70,7 @@ fi
         iori-vault-role-owner iori-workload-readback iori-launch-admission iori-workload-plan-owner \
         iori-workload-effect-owner iori-job-effect-owner iori-api iori-placement-owner iori-retired-route-owner \
         iori-route-effect-owner iori-runtime-guard iori-vault-route iori-workload-delivery-owner \
-        iori-vault-projection-owner; do
+        iori-vault-projection-owner iori-workload-profile-owner; do
         GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -buildvcs=false -mod=readonly -trimpath -ldflags=-buildid= \
             -o "$binaries/$component" "./cmd/$component"
         go version -m "$binaries/$component" | sed '1d' > "$bundle/evidence/$component.go-version-m.txt"

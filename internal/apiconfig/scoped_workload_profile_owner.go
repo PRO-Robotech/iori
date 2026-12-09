@@ -15,6 +15,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/apigrpc"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/scopedprofile"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
@@ -131,7 +132,14 @@ func (cfg scopedWorkloadProfileOwnerConfiguration) open() (*http.Server, error) 
 	if err != nil {
 		return nil, err
 	}
-	identity, err := cfg.Kubernetes.load(scope.ClusterID, budget)
+	kubeRoots, err := LoadRoots(cfg.Kubernetes.CAFile)
+	if err != nil {
+		return nil, errors.New("cannot load workload profile owner Kubernetes CA")
+	}
+	identity, err := kubeobserve.NewProfileIdentityReader(kubeobserve.ProfileIdentityConfig{
+		ClusterID: scope.ClusterID, Origin: cfg.Kubernetes.Origin, RootCAs: kubeRoots, Timeout: budget,
+		Credentials: effectTokenFile(cfg.Kubernetes.ReadTokenFile, true),
+	})
 	if err != nil {
 		return nil, err
 	}

@@ -26,6 +26,7 @@ VAULT_PROJECTION_OWNER = "iori-vault-projection-owner"
 WORKLOAD_DELIVERY_OWNER = "iori-workload-delivery-owner"
 LAUNCH_ADMISSION = "iori-launch-admission"
 WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
+WORKLOAD_PROFILE_OWNER = "iori-workload-profile-owner"
 WORKLOAD_EFFECT_OWNER = "iori-workload-effect-owner"
 JOB_EFFECT_OWNER = "iori-job-effect-owner"
 V5_IMAGES = {
@@ -40,6 +41,7 @@ V14_IMAGES = V13_IMAGES | {PLACEMENT_OWNER}
 V15_IMAGES = V14_IMAGES | {RETIRED_ROUTE_OWNER}
 V16_IMAGES = V15_IMAGES | {ROUTE_EFFECT_OWNER}
 V19_IMAGES = V16_IMAGES | {VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER}
+V21_IMAGES = V19_IMAGES | {VAULT_PROJECTION_OWNER}
 RENDERABLE_IMAGES = {
     1: {"iori-portal", "iori-migrate"},
     2: {"iori-portal", "iori-migrate", "iori-registry-owner"},
@@ -61,7 +63,8 @@ RENDERABLE_IMAGES = {
     18: V16_IMAGES | {VAULT_ROUTE},
     19: V19_IMAGES,
     20: V19_IMAGES,
-    21: V19_IMAGES | {VAULT_PROJECTION_OWNER},
+    21: V21_IMAGES,
+    22: V21_IMAGES | {WORKLOAD_PROFILE_OWNER},
 }
 V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
 V17_NATIVE_COMPONENTS = V7_NATIVE_COMPONENTS | {"iori-runtime-guard"}
@@ -70,7 +73,7 @@ NATIVE_COMPONENTS = {
     10: V7_NATIVE_COMPONENTS, 11: V7_NATIVE_COMPONENTS, 12: V7_NATIVE_COMPONENTS, 13: V7_NATIVE_COMPONENTS,
     14: V7_NATIVE_COMPONENTS, 15: V7_NATIVE_COMPONENTS, 16: V7_NATIVE_COMPONENTS,
     17: V17_NATIVE_COMPONENTS, 18: V17_NATIVE_COMPONENTS, 19: V17_NATIVE_COMPONENTS,
-    20: V17_NATIVE_COMPONENTS, 21: V17_NATIVE_COMPONENTS,
+    20: V17_NATIVE_COMPONENTS, 21: V17_NATIVE_COMPONENTS, 22: V17_NATIVE_COMPONENTS,
 }
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"
@@ -97,6 +100,11 @@ WORKLOAD_DELIVERY_MOUNT = "/var/run/iori/workload-delivery-owner"
 POD_AUDIT_MOUNT = "/var/run/iori/pod-audit"
 WORKLOAD_READBACK_MOUNT = "/var/run/iori/workload-readback"
 WORKLOAD_PLAN_OWNER_MOUNT = "/var/run/iori/workload-plan-owner"
+WORKLOAD_PROFILE_OWNER_MOUNT = "/var/run/iori/workload-profile-owner"
+WORKLOAD_PROFILE_OWNER_MATERIAL = (
+    "config.json", "tls.crt", "tls.key", "guard-ca.crt", "coordinator-ca.crt",
+    "coordinator-client.crt", "coordinator-client.key", "kubernetes-ca.crt", "receipt.seed",
+)
 WORKLOAD_EFFECT_OWNER_MOUNT = "/var/run/iori/workload-effect-owner"
 JOB_EFFECT_OWNER_MOUNT = "/var/run/iori/job-effect-owner"
 EFFECT_OWNER_TOKEN = "kubernetes-token"
@@ -297,6 +305,32 @@ def https_service(args, revision, digest, *, ports=(("https", 8443, 443),), repl
 
 def workload_service(args, revision, digest):
     return https_service(args, revision, digest, ports=(("reader", 8443, 8443), ("publisher", 9443, 9443)))
+
+
+def workload_profile_owner(args, revision, digest):
+    resources = https_service(args, revision, digest, ports=(("reader", 8443, 8443),))
+    deployment = resources["items"][0]
+    pod = deployment["spec"]["template"]["spec"]
+    pod.update({
+        "enableServiceLinks": False,
+        "serviceAccountName": args.service_account,
+        "volumes": [{"name": "material", "projected": {
+            "defaultMode": 0o440,
+            "sources": [
+                {"secret": {"name": args.secret, "items": [
+                    {"key": key, "path": key} for key in WORKLOAD_PROFILE_OWNER_MATERIAL
+                ]}},
+                {"serviceAccountToken": {
+                    "audience": args.kubernetes_token_audience,
+                    "expirationSeconds": 600,
+                    "path": "kubernetes-token",
+                }},
+            ],
+        }}],
+    })
+    policy = private_ingress_policy(deployment["metadata"], deployment["spec"]["selector"]["matchLabels"], args.peer)
+    resources["items"].insert(0, policy)
+    return resources
 
 
 def private_ingress_policy(metadata, labels, peers=()):
@@ -704,6 +738,29 @@ def main():
         workload.add_argument("--name", type=lambda value: service_name(value, 63 - len("-publisher")),
                               default=component, help="reader Service and Deployment name, up to 53 characters")
         workload.set_defaults(service_type="ClusterIP", mount=mount, config_file="config.json")
+    workload_profiles_parser = subparsers.add_parser(
+        "workload-profile-owner", help="render the private workload Kubernetes identity reader",
+    )
+    workload_profiles_parser.add_argument("--name", type=service_name, default=WORKLOAD_PROFILE_OWNER)
+    workload_profiles_parser.add_argument(
+        "--peer", type=network_peer, action="append", required=True, metavar="NAMESPACE:LABEL=VALUE",
+        help="allow the enrolled Guard to reach the Profile reader",
+    )
+    workload_profiles_parser.add_argument(
+        "--secret", type=secret_name, required=True, help="dedicated Secret containing Profile configuration and role keys",
+    )
+    workload_profiles_parser.add_argument(
+        "--service-account", type=secret_name, required=True,
+        help="dedicated ServiceAccount with exact Namespace and ServiceAccount read permissions",
+    )
+    workload_profiles_parser.add_argument(
+        "--kubernetes-token-audience",
+        type=lambda value: checked_name(value, r"[\x21-\x7e]+", 1024, "a nonempty token audience without whitespace"),
+        required=True, help="audience for the explicitly projected Kubernetes API token",
+    )
+    workload_profiles_parser.set_defaults(
+        service_type="ClusterIP", mount=WORKLOAD_PROFILE_OWNER_MOUNT, config_file="config.json", minimum_release_version=22,
+    )
     workload_effect_parser = subparsers.add_parser(
         "workload-effect-owner", help="render the private workload fence reader and controller",
     )
@@ -761,6 +818,7 @@ def main():
         (workload_vault_parser, VAULT_ROUTE, protected_workload_service),
         (workload_parser, "iori-workload-readback", workload_service),
         (workload_plans_parser, WORKLOAD_PLAN_OWNER, workload_service),
+        (workload_profiles_parser, WORKLOAD_PROFILE_OWNER, workload_profile_owner),
         (workload_effect_parser, WORKLOAD_EFFECT_OWNER, workload_effect_owner),
         (sampler_parser, "iori-workload-readback", routed_workload_sampler),
         (job_effect_parser, JOB_EFFECT_OWNER, job_effect_owner),
@@ -771,7 +829,8 @@ def main():
         subparser.add_argument("--namespace", type=namespace_name, required=True)
         subparser.add_argument("--image-repository", type=image_repository, required=True, metavar="REGISTRY/PATH")
         if subparser not in (api_parser, placement_parser, retired_route_parser, route_effect_parser, vault_route_parser,
-                             projection_proof_parser, projection_reconcile_parser, delivery_parser, workload_vault_parser):
+                             projection_proof_parser, projection_reconcile_parser, delivery_parser, workload_vault_parser,
+                             workload_profiles_parser):
             subparser.add_argument("--secret", type=secret_name, default=f"{component}-material")
         subparser.add_argument("--pull-secret", type=secret_name, help="Secret for private registry image pulls")
         subparser.set_defaults(component=component, render=render)
