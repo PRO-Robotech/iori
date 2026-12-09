@@ -170,7 +170,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBytes))
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || !h.now().Before(deadline) {
 		http.Error(w, "effect observation unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -197,7 +197,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reply, err := h.read(ctx, request)
-	if err != nil || ctx.Err() != nil || h.authorizedSteps(r) == nil {
+	if err != nil || ctx.Err() != nil || !h.now().Before(deadline) || h.authorizedSteps(r) == nil {
 		http.Error(w, "effect observation unavailable", http.StatusServiceUnavailable)
 		return
 	}
