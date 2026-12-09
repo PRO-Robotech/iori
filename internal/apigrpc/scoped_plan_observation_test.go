@@ -42,12 +42,9 @@ type planClaimJournal struct {
 	planCalls atomic.Int32
 }
 
-func (j *planClaimJournal) Claim(ctx context.Context, window walauthority.ObservationWindow, step uint16,
+func (j *planClaimJournal) ClaimAfterAcceptance(_ context.Context, window walauthority.ObservationWindow, step uint16,
 	binding [32]byte, predecessors []walauthority.ObservationClaim,
 ) (walauthority.ObservationClaim, error) {
-	if step == 1 {
-		return j.scopedJournalFixture.Claim(ctx, window, step, binding, predecessors)
-	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.planCalls.Add(1)
@@ -94,9 +91,6 @@ func planClaimFixture(t *testing.T, effect ControllerProfile, planURI string, pi
 		t.Fatal(err)
 	}
 	if err := slot.Openings.ConfirmReservation(t.Context(), journal, time.Now(), signed, opening); err != nil {
-		t.Fatal(err)
-	}
-	if err := slot.Openings.AcceptReservation(t.Context(), journal, time.Now(), signed, opening); err != nil {
 		t.Fatal(err)
 	}
 	effectKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{10}, ed25519.SeedSize))
@@ -152,6 +146,7 @@ func TestScopedPlanClaimUsesOnlyItsPinnedMTLSAndSignedPredecessor(t *testing.T) 
 	}{
 		{"no Guard lifecycle", func(s *ScopedObservationSlot) { s.Guard = nil }},
 		{"empty pin", func(s *ScopedObservationSlot) { s.Plan.PeerKeySHA256 = [32]byte{} }},
+		{"no acceptance-aware Claim", func(s *ScopedObservationSlot) { s.Journal = journal.scopedJournalFixture }},
 		{"Effect SAN", func(s *ScopedObservationSlot) { s.Plan.PeerURI = effectURI.String() }},
 		{"Guard SAN", func(s *ScopedObservationSlot) { s.Plan.PeerURI = guardURI.String() }},
 	} {
@@ -281,6 +276,16 @@ func TestScopedPlanClaimUsesOnlyItsPinnedMTLSAndSignedPredecessor(t *testing.T) 
 		t.Fatal("a wrong peer, key, selector or predecessor reserved the Plan step")
 	}
 
+	// The Effect receipt is valid and its late check has a reservation. The
+	// successful live authorization is still missing, so Plan gets no grant.
+	post(plan, ObservationPlanClaimPath, claim, "", http.StatusServiceUnavailable)
+	if journal.planCalls.Load() != 1 {
+		t.Fatal("Plan did not take the acceptance-aware CAS path")
+	}
+	if err := journal.AcceptConfirmation(t.Context(), journal.window, claim.Predecessors[0].Claim); err != nil {
+		t.Fatal(err)
+	}
+
 	client, err := NewObservationPlanClient(ownerhttp.Config{Origin: origin, PeerURI: apiURI.String(),
 		RootCAs: roots, ClientCertificate: plan, Timeout: 2 * time.Second}, slot.ID)
 	if err != nil {
@@ -300,7 +305,7 @@ func TestScopedPlanClaimUsesOnlyItsPinnedMTLSAndSignedPredecessor(t *testing.T) 
 		t.Fatalf("returned reservation does not bind the Plan step: %v", err)
 	}
 	post(plan, ObservationPlanClaimPath, claim, "", http.StatusServiceUnavailable)
-	if iamCalls.Load() != 0 || journal.planCalls.Load() != 2 {
+	if iamCalls.Load() != 0 || journal.planCalls.Load() != 3 {
 		t.Fatalf("Plan affected IAM or did not enforce one-use CAS: IAM=%d Plan=%d", iamCalls.Load(), journal.planCalls.Load())
 	}
 }

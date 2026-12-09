@@ -28,21 +28,51 @@ type ScopedPlanSlot struct {
 	PeerKeySHA256     [32]byte
 }
 
+type planAcceptanceJournal interface {
+	ClaimAfterAcceptance(context.Context, walauthority.ObservationWindow, uint16, [32]byte,
+		[]walauthority.ObservationClaim) (walauthority.ObservationClaim, error)
+}
+
+// acceptedPlanClaims retains the common signature and receipt verification
+// while requiring the native post-IAM comparison when it reserves a Plan step.
+type acceptedPlanClaims struct {
+	workloadobservation.ObservationClaimJournal
+	acceptance planAcceptanceJournal
+}
+
+func (j acceptedPlanClaims) Claim(ctx context.Context, window walauthority.ObservationWindow, step uint16, binding [32]byte,
+	predecessors []walauthority.ObservationClaim,
+) (walauthority.ObservationClaim, error) {
+	return j.acceptance.ClaimAfterAcceptance(ctx, window, step, binding, predecessors)
+}
+
 type scopedPlanPeer struct {
 	key   [32]byte
-	slots map[string]ScopedObservationSlot
+	slots map[string]scopedPlanClaimSlot
+}
+
+type scopedPlanClaimSlot struct {
+	ScopedObservationSlot
+	claims acceptedPlanClaims
 }
 
 func installScopedPlanPeer(peers map[string]scopedPlanPeer, identity ScopedPlanSlot, slot ScopedObservationSlot) error {
+	acceptance, ok := slot.Journal.(planAcceptanceJournal)
+	if !ok {
+		return errors.New("scoped Plan Claim requires durable predecessor acceptance")
+	}
 	peer, found := peers[identity.PeerURI]
 	if !found {
-		peer = scopedPlanPeer{key: identity.PeerKeySHA256, slots: make(map[string]ScopedObservationSlot)}
+		peer = scopedPlanPeer{key: identity.PeerKeySHA256, slots: make(map[string]scopedPlanClaimSlot)}
 		peers[identity.PeerURI] = peer
 	}
 	if _, duplicate := peer.slots[slot.ID]; duplicate || peer.key != identity.PeerKeySHA256 {
 		return errors.New("ambiguous scoped Plan Claim peer or slot")
 	}
-	peer.slots[slot.ID] = slot
+	peer.slots[slot.ID] = scopedPlanClaimSlot{
+		ScopedObservationSlot: slot,
+		claims:                acceptedPlanClaims{ObservationClaimJournal: slot.Journal, acceptance: acceptance},
+	}
 	return nil
 }
 
@@ -106,7 +136,7 @@ func (h *ScopedObservationHandler) servePlanClaim(w http.ResponseWriter, r *http
 	}
 	ctx, bound := context.WithDeadline(ctx, opening.Deadline())
 	defer bound()
-	_, signed, err := slot.Signer.ClaimAndSign(ctx, slot.Journal, now, opening, input.Predecessors)
+	_, signed, err := slot.Signer.ClaimAndSign(ctx, slot.claims, now, opening, input.Predecessors)
 	if !guardObservationContextLive(ctx) || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) {
 		observationFailure(w, http.StatusServiceUnavailable)
 		return

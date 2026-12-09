@@ -199,6 +199,64 @@ func TestEtcdObservationClaimsAndSealOnce(t *testing.T) {
 	}
 }
 
+func TestEtcdObservationClaimRequiresEveryExactAcceptance(t *testing.T) {
+	q := newObservationQuorum()
+	journal := q.journal()
+	opening := testOpening()
+	opening.Steps = 3
+	window, err := journal.Begin(t.Context(), opening, mustObservationEpoch(t, journal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := sha256.Sum256([]byte("typed step input"))
+	first, err := journal.Claim(t.Context(), window, 1, input, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := journal.Claim(t.Context(), window, 2, input, []ObservationClaim{first})
+	if err != nil {
+		t.Fatalf("ordinary Claim changed without post-IAM acceptance: %v", err)
+	}
+	if _, err := journal.ClaimAfterAcceptance(t.Context(), window, 3, input, nil); !errors.Is(err, ErrObservationInvalid) {
+		t.Fatalf("acceptance-aware Claim allowed an empty predecessor list: %v", err)
+	}
+	for _, claim := range []ObservationClaim{first, second} {
+		if err := journal.Confirm(t.Context(), window, claim); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := journal.AcceptConfirmation(t.Context(), window, first); err != nil {
+		t.Fatal(err)
+	}
+	prior := []ObservationClaim{first, second}
+	if _, err := journal.ClaimAfterAcceptance(t.Context(), window, 3, input, prior); !errors.Is(err, ErrObservationConflict) {
+		t.Fatalf("one accepted and one merely confirmed predecessor authorized Plan: %v", err)
+	}
+
+	// A marker key with the wrong exact acceptance cannot substitute for the
+	// persisted claim. Otherwise a presence-only comparison would succeed.
+	wrong := second
+	wrong.ClaimedAt = second.ClaimedAt.Add(time.Nanosecond)
+	key := journal.acceptanceKey(window, second.Step)
+	q.values[key] = claimValue(wrong)
+	if _, err := journal.ClaimAfterAcceptance(t.Context(), window, 3, input, prior); !errors.Is(err, ErrObservationConflict) {
+		t.Fatalf("wrong acceptance value authorized Plan: %v", err)
+	}
+	if _, exists := q.values[journal.claimKey(window, 3)]; exists {
+		t.Fatal("an unaccepted transaction wrote the Plan claim")
+	}
+	delete(q.values, key)
+	if err := journal.AcceptConfirmation(t.Context(), window, second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := journal.ClaimAfterAcceptance(t.Context(), window, 3, input, prior); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.journal().ClaimAfterAcceptance(t.Context(), window, 3, input, prior); !errors.Is(err, ErrObservationConflict) {
+		t.Fatalf("another replica reserved the same Plan claim: %v", err)
+	}
+}
+
 func TestEtcdObservationBeginAnyUsesOneLeaseAndTriesSlotsInOrder(t *testing.T) {
 	q := newObservationQuorum()
 	first, second := q.journal(), q.journal()

@@ -198,6 +198,22 @@ func (j *EtcdObservationJournal) BeginAny(ctx context.Context, openings []Observ
 // predecessor receipts before supplying their exact persisted claims.
 func (j *EtcdObservationJournal) Claim(ctx context.Context, window ObservationWindow, step uint16,
 	binding [sha256.Size]byte, predecessors []ObservationClaim) (ObservationClaim, error) {
+	return j.claim(ctx, window, step, binding, predecessors, false)
+}
+
+// ClaimAfterAcceptance reserves a step only when every required predecessor
+// has a durable acceptance for its exact claim. Acceptance and the step's
+// one-use reservation are checked in the same WAL-bound transaction.
+func (j *EtcdObservationJournal) ClaimAfterAcceptance(ctx context.Context, window ObservationWindow, step uint16,
+	binding [sha256.Size]byte, predecessors []ObservationClaim) (ObservationClaim, error) {
+	if len(predecessors) == 0 {
+		return ObservationClaim{}, ErrObservationInvalid
+	}
+	return j.claim(ctx, window, step, binding, predecessors, true)
+}
+
+func (j *EtcdObservationJournal) claim(ctx context.Context, window ObservationWindow, step uint16,
+	binding [sha256.Size]byte, predecessors []ObservationClaim, requireAcceptance bool) (ObservationClaim, error) {
 	now := j.now().UTC()
 	if !j.validWindow(window, now) || step == 0 || step > window.Steps || binding == ([sha256.Size]byte{}) ||
 		len(predecessors) >= int(step) {
@@ -212,7 +228,11 @@ func (j *EtcdObservationJournal) Claim(ctx context.Context, window ObservationWi
 			return ObservationClaim{}, ErrObservationInvalid
 		}
 		seen[claim.Step] = true
-		comparisons = append(comparisons, observationValue(j.claimKey(window, claim.Step), claimValue(claim)))
+		value := claimValue(claim)
+		comparisons = append(comparisons, observationValue(j.claimKey(window, claim.Step), value))
+		if requireAcceptance {
+			comparisons = append(comparisons, observationValue(j.acceptanceKey(window, claim.Step), value))
+		}
 	}
 	nonce, err := uuid.NewRandom()
 	if err != nil {

@@ -185,6 +185,40 @@ func TestEtcdObservationJournalNative(t *testing.T) {
 		}
 	})
 
+	t.Run("Plan reserves only after accepting its exact Effect predecessor", func(t *testing.T) {
+		window := beginNativeObservation(t, first, nativeOpening(t, 2))
+		effect := claimNativeObservation(t, first, window, 1, input)
+		if err := second.Confirm(t.Context(), window, effect); err != nil {
+			t.Fatal(err)
+		}
+		prior := []ObservationClaim{effect}
+		if _, err := second.ClaimAfterAcceptance(t.Context(), window, 2, input, prior); !errors.Is(err, ErrObservationConflict) {
+			t.Fatalf("the reserved but unaccepted Effect check authorized Plan: %v", err)
+		}
+		key := &etcdserverpb.RangeRequest{Key: []byte(second.claimKey(window, 2))}
+		if got := readNativeKeys(t, admin, key); got.Count != 0 {
+			t.Fatal("a rejected native transaction left a Plan claim")
+		}
+		if err := first.AcceptConfirmation(t.Context(), window, effect); err != nil {
+			t.Fatal(err)
+		}
+		wrong := effect
+		wrong.ClaimedAt = effect.ClaimedAt.Add(time.Nanosecond)
+		if _, err := second.ClaimAfterAcceptance(t.Context(), window, 2, input, []ObservationClaim{wrong}); !errors.Is(err, ErrObservationConflict) {
+			t.Fatalf("an acceptance for a different claim authorized Plan: %v", err)
+		}
+		plan := raceNativeObservation(t, first, second, func(journal *EtcdObservationJournal) (ObservationClaim, error) {
+			return journal.ClaimAfterAcceptance(t.Context(), window, 2, input, prior)
+		})
+		if got := readNativeKeys(t, admin, key); got.Count != 1 || got.Kvs[0].Lease != window.LeaseID ||
+			!bytes.Equal(got.Kvs[0].Value, claimValue(plan)) || got.Kvs[0].Version != 1 {
+			t.Fatal("the successful native CAS did not persist one window-bound Plan claim")
+		}
+		if err := first.SealConfirmedOnce(t.Context(), window, []ObservationClaim{effect, plan}, result, []uint16{1}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
 	t.Run("lost native opening reply prevents alternate write", func(t *testing.T) {
 		journal := cluster.journal(t, []int{0, 1, 2})
 		opening := nativeOpening(t, 1)
