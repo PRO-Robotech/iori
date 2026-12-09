@@ -30,6 +30,7 @@ type observationQuorum struct {
 	values    map[string][]byte
 	nextLease int64
 	loseReply bool
+	revoked   []int64
 }
 
 func newObservationQuorum() *observationQuorum {
@@ -37,8 +38,10 @@ func newObservationQuorum() *observationQuorum {
 }
 
 func (q *observationQuorum) journal() *EtcdObservationJournal {
+	const prefix = "/iori-test/observation"
+	reader := &EtcdAdmissionReader{key: testAdmissionKey, installationID: testInstallation, clusterID: testEtcdClusterID}
 	return &EtcdObservationJournal{
-		reader: &EtcdAdmissionReader{key: testAdmissionKey}, prefix: "/iori-test/observation",
+		reader: reader, prefix: prefix, authority: observationAuthority(reader, prefix),
 		slots: 2, now: time.Now,
 		admission: func(context.Context) (Admission, error) {
 			q.mu.Lock()
@@ -50,6 +53,11 @@ func (q *observationQuorum) journal() *EtcdObservationJournal {
 			defer q.mu.Unlock()
 			q.nextLease++
 			return q.nextLease, nil
+		},
+		revoke: func(_ context.Context, lease int64) {
+			q.mu.Lock()
+			defer q.mu.Unlock()
+			q.revoked = append(q.revoked, lease)
 		},
 		txn: func(_ context.Context, request *etcdserverpb.TxnRequest, _ uint64) (bool, error) {
 			q.mu.Lock()
@@ -98,6 +106,9 @@ func TestEtcdObservationClaimsAndSealOnce(t *testing.T) {
 	}
 	if _, err := second.Begin(t.Context(), opening); !errors.Is(err, ErrObservationConflict) {
 		t.Fatalf("second window in the same slot: %v", err)
+	}
+	if len(q.revoked) != 1 || q.revoked[0] == window.LeaseID {
+		t.Fatalf("definite conflict must release only its own lease: %v", q.revoked)
 	}
 	input := sha256.Sum256([]byte("typed step input"))
 	var wg sync.WaitGroup
@@ -163,5 +174,36 @@ func TestEtcdObservationClosesOnUnknownWriteAndChangedAdmission(t *testing.T) {
 	second.now = func() time.Time { return window.Deadline }
 	if _, err := second.Claim(t.Context(), window, 2, input, nil); !errors.Is(err, ErrObservationInvalid) {
 		t.Fatalf("expired observation: %v", err)
+	}
+}
+
+func TestEtcdObservationOpeningIsScopedToAuthority(t *testing.T) {
+	q := newObservationQuorum()
+	first, second := q.journal(), q.journal()
+	window, err := first.Begin(t.Context(), testOpening())
+	if err != nil {
+		t.Fatal(err)
+	}
+	second.reader.clusterID++
+	second.authority = observationAuthority(second.reader, second.prefix)
+	input := sha256.Sum256([]byte("valid step binding"))
+	if claim, err := second.Claim(t.Context(), window, 1, input, nil); !errors.Is(err, ErrObservationInvalid) ||
+		claim != (ObservationClaim{}) {
+		t.Fatalf("foreign authority accepted opening: %v, %v", claim, err)
+	}
+}
+
+func TestEtcdObservationRetainsLeaseOnUnknownOpening(t *testing.T) {
+	q := newObservationQuorum()
+	j := q.journal()
+	opening := testOpening()
+	q.loseReply = true
+	if window, err := j.Begin(t.Context(), opening); !errors.Is(err, ErrObservationUnavailable) ||
+		window != (ObservationWindow{}) || len(q.revoked) != 0 {
+		t.Fatalf("unknown opening exposed a window or revoked a lease: %v, %v, %v", window, err, q.revoked)
+	}
+	if _, err := j.Begin(t.Context(), opening); !errors.Is(err, ErrObservationConflict) ||
+		len(q.revoked) != 1 || q.revoked[0] == 1 {
+		t.Fatalf("later conflict released an uncertain opening: %v, %v", err, q.revoked)
 	}
 }

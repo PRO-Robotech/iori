@@ -49,6 +49,7 @@ type ObservationOpening struct {
 type ObservationWindow struct {
 	ObservationOpening
 	ID                uuid.UUID
+	Authority         [sha256.Size]byte
 	AdmissionRevision uint64
 	LeaseID           int64
 }
@@ -67,18 +68,20 @@ type ObservationClaim struct {
 // prefix and read access to the exact WAL key. The deployment grants the etcd
 // privileges. After an ambiguous write, the service opens a fresh observation.
 type EtcdObservationJournal struct {
-	reader *EtcdAdmissionReader
-	prefix string
-	slots  uint8
-	now    func() time.Time
+	reader    *EtcdAdmissionReader
+	prefix    string
+	authority [sha256.Size]byte
+	slots     uint8
+	now       func() time.Time
 
 	admission func(context.Context) (Admission, error)
 	grant     func(context.Context) (int64, error)
+	revoke    func(context.Context, int64)
 	txn       func(context.Context, *etcdserverpb.TxnRequest, uint64) (bool, error)
 }
 
 func NewEtcdObservationJournal(config EtcdConfig, prefix string, slots uint8) (*EtcdObservationJournal, error) {
-	if !validEtcdKey(prefix) || len(prefix)+128 > maxEtcdKeyBytes || prefix == config.Key ||
+	if !validEtcdKey(prefix) || len(prefix)+202 > maxEtcdKeyBytes || prefix == config.Key ||
 		strings.HasPrefix(prefix, config.Key+"/") || strings.HasPrefix(config.Key, prefix+"/") ||
 		slots == 0 || slots > observationSlots {
 		return nil, ErrObservationInvalid
@@ -87,15 +90,22 @@ func NewEtcdObservationJournal(config EtcdConfig, prefix string, slots uint8) (*
 	if err != nil {
 		return nil, ErrObservationInvalid
 	}
-	j := &EtcdObservationJournal{reader: reader, prefix: prefix, slots: slots, now: time.Now}
+	authority := observationAuthority(reader, prefix)
+	j := &EtcdObservationJournal{reader: reader, prefix: fmt.Sprintf("%s/authority-%x", prefix, authority),
+		authority: authority, slots: slots, now: time.Now}
 	j.admission = func(ctx context.Context) (Admission, error) {
 		return reader.CurrentAdmission(ctx, config.InstallationID)
 	}
-	j.grant, j.txn = j.grantLease, j.transact
+	j.grant, j.revoke, j.txn = j.grantLease, j.revokeLease, j.transact
 	return j, nil
 }
 
 func (j *EtcdObservationJournal) Close() error { return j.reader.Close() }
+
+func observationAuthority(reader *EtcdAdmissionReader, prefix string) [sha256.Size]byte {
+	return sha256.Sum256(fmt.Appendf(nil, "iori/etcd-observation/v1\x00%s\x00%s\x00%s\x00%d",
+		reader.installationID, reader.key, prefix, reader.clusterID))
+}
 
 // Begin atomically occupies a quota slot, under the current WAL admission.
 func (j *EtcdObservationJournal) Begin(ctx context.Context, opening ObservationOpening) (ObservationWindow, error) {
@@ -116,10 +126,15 @@ func (j *EtcdObservationJournal) Begin(ctx context.Context, opening ObservationO
 	if err != nil || lease <= 0 {
 		return ObservationWindow{}, ErrObservationUnavailable
 	}
-	window := ObservationWindow{ObservationOpening: opening, ID: id,
+	window := ObservationWindow{ObservationOpening: opening, ID: id, Authority: j.authority,
 		AdmissionRevision: admission.Revision, LeaseID: lease}
 	slot := j.windowKey(window)
 	if err := j.commit(ctx, window, []*etcdserverpb.Compare{observationVersion(slot, 0)}, slot, openingValue(window)); err != nil {
+		// A valid failed comparison guarantees this lease owns no slot.
+		// An uncertain write keeps its lease and stops the caller.
+		if errors.Is(err, ErrObservationConflict) {
+			j.revoke(ctx, lease)
+		}
 		return ObservationWindow{}, err
 	}
 	return window, nil
@@ -186,7 +201,8 @@ func (j *EtcdObservationJournal) validOpening(opening ObservationOpening, now ti
 
 func (j *EtcdObservationJournal) validWindow(window ObservationWindow, now time.Time) bool {
 	return j.validOpening(window.ObservationOpening, now) && window.ID.Version() == 4 &&
-		window.ID.Variant() == uuid.RFC4122 && validObservationRevision(window.AdmissionRevision) && window.LeaseID > 0
+		window.ID.Variant() == uuid.RFC4122 && window.Authority == j.authority &&
+		validObservationRevision(window.AdmissionRevision) && window.LeaseID > 0
 }
 
 func validObservationRevision(revision uint64) bool {
@@ -212,7 +228,7 @@ func (j *EtcdObservationJournal) sealKey(window ObservationWindow) string {
 }
 
 func openingValue(window ObservationWindow) []byte {
-	return fmt.Appendf(nil, "%s/%x/%d/%d/%d/%d", window.ID, window.ScopeDigest, window.Steps,
+	return fmt.Appendf(nil, "%s/%x/%x/%d/%d/%d/%d", window.ID, window.Authority, window.ScopeDigest, window.Steps,
 		window.Deadline.UnixMilli(), window.AdmissionRevision, window.LeaseID)
 }
 
@@ -266,11 +282,18 @@ func (j *EtcdObservationJournal) grantLease(ctx context.Context) (int64, error) 
 	var remote peer.Peer
 	response, err := etcdserverpb.NewLeaseClient(member.conn).LeaseGrant(ctx,
 		&etcdserverpb.LeaseGrantRequest{TTL: observationLease}, grpc.Peer(&remote))
-	if err != nil || response == nil || response.ID <= 0 || response.TTL < observationLease || response.Error != "" ||
+	if err != nil || response == nil || response.ID <= 0 || response.TTL != observationLease || response.Error != "" ||
 		!j.acceptedResponse(ctx, member, response.Header, remote) {
 		return 0, ErrObservationUnavailable
 	}
 	return response.ID, nil
+}
+
+func (j *EtcdObservationJournal) revokeLease(ctx context.Context, lease int64) {
+	member := j.reader.members[j.reader.preferred.Load()]
+	ctx, stop := context.WithTimeout(metadata.NewOutgoingContext(ctx, nil), j.reader.timeout)
+	defer stop()
+	_, _ = etcdserverpb.NewLeaseClient(member.conn).LeaseRevoke(ctx, &etcdserverpb.LeaseRevokeRequest{ID: lease})
 }
 
 func (j *EtcdObservationJournal) transact(ctx context.Context, request *etcdserverpb.TxnRequest, revision uint64) (bool, error) {
