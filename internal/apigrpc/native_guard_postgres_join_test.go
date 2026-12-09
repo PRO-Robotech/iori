@@ -36,10 +36,13 @@ const (
 )
 
 type nativeGuardJoinInput struct {
-	key    workloadfence.Key
-	target *ioriv1.ControllerTarget
-	seed   joinedEffectServiceSeed
-	record effectreadback.ApprovedWorkloadPlan
+	key               workloadfence.Key
+	object            workloadfence.Object
+	serviceAccountUID string
+	labels            map[string]string
+	target            *ioriv1.ControllerTarget
+	seed              joinedEffectServiceSeed
+	record            effectreadback.ApprovedWorkloadPlan
 }
 
 func TestNativeGuardDeploymentPostgresJoin(t *testing.T) {
@@ -89,6 +92,7 @@ func readNativeGuardJoinInput(t *testing.T, path string) nativeGuardJoinInput {
 			Object            workloadfence.Object `json:"object"`
 			ComponentID       string               `json:"componentId"`
 			ServiceAccountUID string               `json:"serviceAccountUid"`
+			Labels            map[string]string    `json:"labels"`
 		} `json:"renderer"`
 		Target            json.RawMessage              `json:"target"`
 		Plan              *effectreadback.WorkloadPlan `json:"plan"`
@@ -149,7 +153,8 @@ func readNativeGuardJoinInput(t *testing.T, path string) nativeGuardJoinInput {
 	}
 	record := canonicalNativeGuardPlan(t, key, plan)
 	return nativeGuardJoinInput{
-		key: key, target: target, record: record,
+		key: key, object: object, serviceAccountUID: encoded.Renderer.ServiceAccountUID, labels: encoded.Renderer.Labels,
+		target: target, record: record,
 		seed: joinedEffectServiceSeed{scope: scope, targetID: selected.TargetID, componentID: plan.ComponentID, targets: targets,
 			normalizationVersion: snapshot.GetNormalizationVersion(), declaration: normalized},
 	}
