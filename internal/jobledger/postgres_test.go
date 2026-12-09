@@ -619,6 +619,30 @@ func TestPostgresJobLedgerRejectsTrialLayout(t *testing.T) {
 	}
 }
 
+func TestPostgresJobLedgerStartupRedactsConnectionError(t *testing.T) {
+	config, err := pgxpool.ParseConfig("host=127.0.0.1 user=iori_test dbname=iori_test sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cause := &pgconn.PgError{Code: "28P01", Message: "synthetic database connection detail"}
+	config.BeforeConnect = func(context.Context, *pgx.ConnConfig) error { return cause }
+
+	ledger, err := OpenPostgres(t.Context(), config, new(postgresJobLedgerWAL))
+	if ledger != nil {
+		ledger.Shutdown()
+		t.Fatal("Job ledger opened after a connection failure")
+	}
+	var pgErr *pgconn.PgError
+	if !errors.Is(err, ErrUnavailable) || !errors.Is(err, cause) || !errors.As(err, &pgErr) || pgErr != cause {
+		t.Fatal("Job ledger startup error lost the availability status or PostgreSQL cause")
+	}
+	var stderr strings.Builder
+	fmt.Fprintln(&stderr, err)
+	if stderr.String() != "job effect evidence unavailable: connect to Job ledger primary\n" {
+		t.Fatal("Job ledger startup error did not print the fixed diagnostic")
+	}
+}
+
 func postgresJobTestDigest(hex string) string { return "sha256:" + strings.Repeat(hex, 64) }
 
 func postgresJobTestOpeningPermit(gate Gate) OpeningPermit {

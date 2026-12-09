@@ -51,11 +51,11 @@ func OpenPostgresStore(ctx context.Context, config *pgxpool.Config, authority st
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
-		return nil, ErrUnavailable
+		return nil, store.WrapPostgresStartupError(ErrUnavailable, "configure journal primary", err)
 	}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
-		return nil, fmt.Errorf("%w: connect to journal primary: %w", ErrUnavailable, err)
+		return nil, store.WrapPostgresStartupError(ErrUnavailable, "connect to journal primary", err)
 	}
 	return &PostgresStore{pool: pool, authority: authority}, nil
 }

@@ -295,6 +295,30 @@ func TestPostgresWorkloadFenceAdmission(t *testing.T) {
 	}
 }
 
+func TestPostgresWorkloadFenceStartupRedactsConnectionError(t *testing.T) {
+	config, err := pgxpool.ParseConfig("host=127.0.0.1 user=iori_test dbname=iori_test sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cause := &pgconn.PgError{Code: "28P01", Message: "synthetic database connection detail"}
+	config.BeforeConnect = func(context.Context, *pgx.ConnConfig) error { return cause }
+
+	journal, err := OpenPostgresStore(t.Context(), config, new(journalTestWAL))
+	if journal != nil {
+		journal.Close()
+		t.Fatal("workload journal opened after a connection failure")
+	}
+	var pgErr *pgconn.PgError
+	if !errors.Is(err, ErrUnavailable) || !errors.Is(err, cause) || !errors.As(err, &pgErr) || pgErr != cause {
+		t.Fatal("workload journal startup error lost the availability status or PostgreSQL cause")
+	}
+	var stderr strings.Builder
+	fmt.Fprintln(&stderr, err)
+	if stderr.String() != "workload effect evidence unavailable: connect to journal primary\n" {
+		t.Fatal("workload journal startup error did not print the fixed diagnostic")
+	}
+}
+
 type journalTestWAL struct {
 	confirmed atomic.Uint32
 	reject    atomic.Bool

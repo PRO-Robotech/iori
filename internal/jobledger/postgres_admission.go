@@ -45,11 +45,11 @@ func OpenPostgres(ctx context.Context, config *pgxpool.Config, authority store.W
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
-		return nil, fmt.Errorf("%w: configure Job ledger primary: %w", ErrUnavailable, err)
+		return nil, store.WrapPostgresStartupError(ErrUnavailable, "configure Job ledger primary", err)
 	}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
-		return nil, fmt.Errorf("%w: connect to Job ledger primary: %w", ErrUnavailable, err)
+		return nil, store.WrapPostgresStartupError(ErrUnavailable, "connect to Job ledger primary", err)
 	}
 	return &Postgres{pool: pool, authority: authority}, nil
 }
