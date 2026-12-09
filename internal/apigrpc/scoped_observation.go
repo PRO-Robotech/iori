@@ -73,6 +73,7 @@ type ScopedObservationSlot struct {
 	Guard        *ScopedGuardSlot
 	Plan         *ScopedMetadataSlot
 	ProfileClaim *ScopedMetadataSlot
+	Projection   *ScopedProjectionSlot
 
 	acceptance  workloadobservation.ObservationAcceptanceJournal
 	guardClaims acceptedMetadataClaims
@@ -100,6 +101,7 @@ type ScopedObservationHandler struct {
 	guards          map[string]scopedObservationPeer
 	metadataPeers   map[string]map[string]scopedMetadataPeer
 	metadataPins    map[[sha256.Size]byte]workloadobservation.ReceiptOwner
+	projections     scopedProjectionPeers
 	inflight        chan struct{}
 }
 
@@ -109,6 +111,7 @@ func NewScopedObservationHandler(verifier ControllerVerifier, authorize ScopedOb
 	}
 	peers := make(map[string]scopedObservationPeer)
 	guards := make(map[string]scopedObservationPeer)
+	projections := newScopedProjectionPeers()
 	metadataPeers := map[string]map[string]scopedMetadataPeer{
 		ObservationPlanClaimPath:    make(map[string]scopedMetadataPeer),
 		ObservationProfileClaimPath: make(map[string]scopedMetadataPeer),
@@ -159,6 +162,11 @@ func NewScopedObservationHandler(verifier ControllerVerifier, authorize ScopedOb
 		}
 		if err := installScopedObservationPeer(peers, slot.Profile, slot); err != nil {
 			return nil, err
+		}
+		if slot.Projection != nil {
+			if err := projections.install(slot); err != nil {
+				return nil, err
+			}
 		}
 		if slot.ProfileClaim != nil && slot.Plan == nil {
 			return nil, errors.New("scoped Profile claim requires its installed Plan claimant")
@@ -213,8 +221,12 @@ func NewScopedObservationHandler(verifier ControllerVerifier, authorize ScopedOb
 			return nil, errors.New("scoped metadata and Guard roles require separate mTLS peers")
 		}
 	}
+	if err := projections.checkRoles(peers, guards, effectClients, metadataRoles, metadataPins); err != nil {
+		return nil, err
+	}
 	return &ScopedObservationHandler{verifier: verifier, profileVerifier: profileVerifier, authorize: authorize,
-		peers: peers, guards: guards, metadataPeers: metadataPeers, metadataPins: metadataPins, inflight: make(chan struct{}, 32)}, nil
+		peers: peers, guards: guards, projections: projections, metadataPeers: metadataPeers, metadataPins: metadataPins,
+		inflight: make(chan struct{}, 32)}, nil
 }
 
 func installScopedObservationPeer(peers map[string]scopedObservationPeer, profile ControllerProfile, slot ScopedObservationSlot) error {
@@ -259,7 +271,17 @@ func (h *ScopedObservationHandler) ServeHTTP(w http.ResponseWriter, r *http.Requ
 	}
 	peer, ok := controllerPeer(leaf, started)
 	peers := h.peers
-	if guardObservationPath(r.RequestURI) {
+	switch {
+	case projectionObservationPath(r.RequestURI):
+		if r.ProtoMajor != 2 || !h.projections.admittedPeer(peer, leaf) {
+			observationFailure(w, http.StatusUnauthorized)
+			return
+		}
+		peers = h.projections.peers
+	case h.projections.usesKey(leaf):
+		observationFailure(w, http.StatusUnauthorized)
+		return
+	case guardObservationPath(r.RequestURI):
 		peers = h.guards
 	}
 	installed, found := peers[peer]
@@ -320,6 +342,10 @@ func (h *ScopedObservationHandler) serveObservation(w http.ResponseWriter, r *ht
 	}
 	if guardObservationPath(r.RequestURI) {
 		h.serveGuardObservation(w, r, ctx, peer, actor, raw)
+		return
+	}
+	if projectionObservationPath(r.RequestURI) {
+		h.serveProjectionObservation(w, r, ctx, peer, actor, raw)
 		return
 	}
 

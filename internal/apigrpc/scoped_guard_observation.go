@@ -65,7 +65,8 @@ type observationSealReply struct {
 
 func scopedObservationPath(path string) bool {
 	return path == ObservationClaimPath || path == ObservationConfirmPath ||
-		path == ObservationPlanClaimPath || path == ObservationProfileClaimPath || guardObservationPath(path)
+		path == ObservationPlanClaimPath || path == ObservationProfileClaimPath ||
+		guardObservationPath(path) || projectionObservationPath(path)
 }
 
 func guardObservationPath(path string) bool {
