@@ -256,6 +256,12 @@ func (c *Client) Post(ctx context.Context, payload []byte) ([]byte, error) {
 	return raw, err
 }
 
+// PostStatus sends only the request body to a pinned mTLS endpoint. It returns
+// the response body on HTTP 200 and only the status on failure.
+func (c *Client) PostStatus(ctx context.Context, payload []byte) ([]byte, int, error) {
+	return c.post(ctx, payload, "", "", true)
+}
+
 // PostAuthorized передаёт исходный bearer выделенному mTLS-читателю.
 func (c *Client) PostAuthorized(ctx context.Context, payload []byte, bearer string) ([]byte, error) {
 	if len(bearer) > ioriclient.MaxOriginalBearerBytes || !readBearer.MatchString(bearer) {

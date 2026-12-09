@@ -6,7 +6,6 @@ package apigrpc
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"time"
 
@@ -20,7 +19,7 @@ import (
 // ErrObservationProjectionDenied is a checked current rejection by the
 // installed private authority. Transport errors and missing CAS remain
 // unavailable.
-var ErrObservationProjectionDenied = errors.New("scoped Projection authorization denied")
+var ErrObservationProjectionDenied = scopedprojection.ErrClaimDenied
 
 type ObservationProjectionClient struct {
 	claim, confirm *ownerhttp.Client

@@ -199,6 +199,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reply, err := selected.observe(ctx, packet, verified, live)
+	if errors.Is(err, ErrClaimDenied) && live(time.Now()) {
+		http.Error(w, "Projection claim denied", http.StatusPreconditionFailed)
+		return
+	}
 	if err != nil || !live(time.Now()) {
 		projectionUnavailable(w)
 		return
@@ -232,6 +236,9 @@ func (h *handler) observe(ctx context.Context, packet request, verified verified
 	opening := verified.opening
 	signed, err := h.claims.Claim(ctx, packet.Openings.Projection, step, opening.SelectorDigest(), packet.Predecessors)
 	now := time.Now()
+	if errors.Is(err, ErrClaimDenied) && live(now) {
+		return response{}, ErrClaimDenied
+	}
 	if err != nil || !live(now) {
 		return response{}, errEvidence
 	}

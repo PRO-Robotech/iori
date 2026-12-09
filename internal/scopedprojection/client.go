@@ -5,6 +5,7 @@ package scopedprojection
 
 import (
 	"context"
+	"net/http"
 	"slices"
 	"time"
 
@@ -78,8 +79,14 @@ func (c *Client) Read(ctx context.Context, proof string, opens Openings, target 
 	}
 	ctx, finish := context.WithDeadline(ctx, verified.opening.Deadline())
 	defer finish()
-	raw, err := c.transport.Post(ctx, payload)
+	raw, code, err := c.transport.PostStatus(ctx, payload)
 	if err != nil || ctx.Err() != nil {
+		return nil, ownerhttp.ErrUnavailable
+	}
+	if code == http.StatusPreconditionFailed {
+		return nil, nil
+	}
+	if code != http.StatusOK {
 		return nil, ownerhttp.ErrUnavailable
 	}
 	var reply response

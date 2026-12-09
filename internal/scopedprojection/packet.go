@@ -39,8 +39,9 @@ const (
 )
 
 var (
-	ErrConfig   = errors.New("invalid scoped workload Projection configuration")
-	errEvidence = errors.New("invalid scoped workload Projection evidence")
+	ErrConfig      = errors.New("invalid scoped workload Projection configuration")
+	ErrClaimDenied = errors.New("scoped Projection authorization denied")
+	errEvidence    = errors.New("invalid scoped workload Projection evidence")
 )
 
 // PhaseOpenings addresses a Plan bracket, its independently checked Profile,
