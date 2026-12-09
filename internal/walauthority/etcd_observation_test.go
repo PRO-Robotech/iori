@@ -96,15 +96,25 @@ func (q *observationQuorum) journal() *EtcdObservationJournal {
 	}
 }
 
+func mustObservationEpoch(t *testing.T, j *EtcdObservationJournal) ObservationEpoch {
+	t.Helper()
+	epoch, err := j.ReadEpoch(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return epoch
+}
+
 func TestEtcdObservationClaimsAndSealOnce(t *testing.T) {
 	q := newObservationQuorum()
 	first, second := q.journal(), q.journal()
 	opening := testOpening()
-	window, err := first.Begin(t.Context(), opening)
+	epoch := mustObservationEpoch(t, first)
+	window, err := first.Begin(t.Context(), opening, epoch)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := second.Begin(t.Context(), opening); !errors.Is(err, ErrObservationConflict) {
+	if _, err := second.Begin(t.Context(), opening, epoch); !errors.Is(err, ErrObservationConflict) {
 		t.Fatalf("second window in the same slot: %v", err)
 	}
 	if len(q.revoked) != 1 || q.revoked[0] == window.LeaseID {
@@ -153,7 +163,7 @@ func TestEtcdObservationClosesOnUnknownWriteAndChangedAdmission(t *testing.T) {
 	q := newObservationQuorum()
 	first, second := q.journal(), q.journal()
 	opening := testOpening()
-	window, err := first.Begin(t.Context(), opening)
+	window, err := first.Begin(t.Context(), opening, mustObservationEpoch(t, first))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +190,7 @@ func TestEtcdObservationClosesOnUnknownWriteAndChangedAdmission(t *testing.T) {
 func TestEtcdObservationOpeningIsScopedToAuthority(t *testing.T) {
 	q := newObservationQuorum()
 	first, second := q.journal(), q.journal()
-	window, err := first.Begin(t.Context(), testOpening())
+	window, err := first.Begin(t.Context(), testOpening(), mustObservationEpoch(t, first))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,13 +207,29 @@ func TestEtcdObservationRetainsLeaseOnUnknownOpening(t *testing.T) {
 	q := newObservationQuorum()
 	j := q.journal()
 	opening := testOpening()
+	epoch := mustObservationEpoch(t, j)
 	q.loseReply = true
-	if window, err := j.Begin(t.Context(), opening); !errors.Is(err, ErrObservationUnavailable) ||
+	if window, err := j.Begin(t.Context(), opening, epoch); !errors.Is(err, ErrObservationUnavailable) ||
 		window != (ObservationWindow{}) || len(q.revoked) != 0 {
 		t.Fatalf("unknown opening exposed a window or revoked a lease: %v, %v, %v", window, err, q.revoked)
 	}
-	if _, err := j.Begin(t.Context(), opening); !errors.Is(err, ErrObservationConflict) ||
+	if _, err := j.Begin(t.Context(), opening, epoch); !errors.Is(err, ErrObservationConflict) ||
 		len(q.revoked) != 1 || q.revoked[0] == 1 {
 		t.Fatalf("later conflict released an uncertain opening: %v, %v", err, q.revoked)
+	}
+}
+
+func TestEtcdObservationDoesNotRebindFirstTargetAdmission(t *testing.T) {
+	q := newObservationQuorum()
+	j := q.journal()
+	beforeTarget := mustObservationEpoch(t, j)
+	q.admission.Revision++
+	q.admission.Generation++
+	if window, err := j.Begin(t.Context(), testOpening(), beforeTarget); !errors.Is(err, ErrObservationConflict) ||
+		window != (ObservationWindow{}) {
+		t.Fatalf("opening silently accepted a newer WAL epoch: %v, %v", window, err)
+	}
+	if _, err := j.Begin(t.Context(), testOpening(), mustObservationEpoch(t, j)); err != nil {
+		t.Fatalf("a fresh epoch cannot open a distinct observation: %v", err)
 	}
 }

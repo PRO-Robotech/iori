@@ -54,6 +54,13 @@ type ObservationWindow struct {
 	LeaseID           int64
 }
 
+// ObservationEpoch is a live sample of the pinned WAL admission. The service
+// takes it before authorizing the target, then Begin compares the same sample.
+type ObservationEpoch struct {
+	authority [sha256.Size]byte
+	revision  uint64
+}
+
 // ObservationClaim is returned only after a positive quorum reply. The reader
 // must wait for that reply before doing I/O. ClaimedAt bounds the opening of
 // the CAS request and the nonce binds the receipt to its successful claim.
@@ -107,15 +114,26 @@ func observationAuthority(reader *EtcdAdmissionReader, prefix string) [sha256.Si
 		reader.installationID, reader.key, prefix, reader.clusterID))
 }
 
-// Begin atomically occupies a quota slot, under the current WAL admission.
-func (j *EtcdObservationJournal) Begin(ctx context.Context, opening ObservationOpening) (ObservationWindow, error) {
-	if !j.validOpening(opening, j.now()) {
+func (j *EtcdObservationJournal) ReadEpoch(ctx context.Context) (ObservationEpoch, error) {
+	if ctx.Err() != nil {
+		return ObservationEpoch{}, ErrObservationUnavailable
+	}
+	admission, err := j.admission(ctx)
+	if err != nil || ctx.Err() != nil || !admission.validGrant() || !validObservationRevision(admission.Revision) {
+		return ObservationEpoch{}, ErrObservationUnavailable
+	}
+	return ObservationEpoch{authority: j.authority, revision: admission.Revision}, nil
+}
+
+// Begin atomically occupies a quota slot under the supplied WAL admission.
+// It must follow the target authorization performed against that sample.
+func (j *EtcdObservationJournal) Begin(ctx context.Context, opening ObservationOpening, epoch ObservationEpoch) (ObservationWindow, error) {
+	if !j.validOpening(opening, j.now()) || epoch.authority != j.authority || !validObservationRevision(epoch.revision) {
 		return ObservationWindow{}, ErrObservationInvalid
 	}
 	ctx, cancel := context.WithDeadline(ctx, opening.Deadline)
 	defer cancel()
-	admission, err := j.admission(ctx)
-	if err != nil || !admission.validGrant() || !validObservationRevision(admission.Revision) {
+	if ctx.Err() != nil {
 		return ObservationWindow{}, ErrObservationUnavailable
 	}
 	id, err := uuid.NewRandom()
@@ -127,7 +145,7 @@ func (j *EtcdObservationJournal) Begin(ctx context.Context, opening ObservationO
 		return ObservationWindow{}, ErrObservationUnavailable
 	}
 	window := ObservationWindow{ObservationOpening: opening, ID: id, Authority: j.authority,
-		AdmissionRevision: admission.Revision, LeaseID: lease}
+		AdmissionRevision: epoch.revision, LeaseID: lease}
 	slot := j.windowKey(window)
 	if err := j.commit(ctx, window, []*etcdserverpb.Compare{observationVersion(slot, 0)}, slot, openingValue(window)); err != nil {
 		// A valid failed comparison guarantees this lease owns no slot.
@@ -276,6 +294,9 @@ func (j *EtcdObservationJournal) commit(ctx context.Context, window ObservationW
 }
 
 func (j *EtcdObservationJournal) grantLease(ctx context.Context) (int64, error) {
+	if !ownerhttp.CertificateChainValidAt(j.reader.clientChain, j.now()) {
+		return 0, ErrObservationUnavailable
+	}
 	member := j.reader.members[j.reader.preferred.Load()]
 	ctx, stop := context.WithTimeout(metadata.NewOutgoingContext(ctx, nil), j.reader.timeout)
 	defer stop()
@@ -290,6 +311,9 @@ func (j *EtcdObservationJournal) grantLease(ctx context.Context) (int64, error) 
 }
 
 func (j *EtcdObservationJournal) revokeLease(ctx context.Context, lease int64) {
+	if !ownerhttp.CertificateChainValidAt(j.reader.clientChain, j.now()) {
+		return
+	}
 	member := j.reader.members[j.reader.preferred.Load()]
 	ctx, stop := context.WithTimeout(metadata.NewOutgoingContext(ctx, nil), j.reader.timeout)
 	defer stop()
@@ -297,6 +321,9 @@ func (j *EtcdObservationJournal) revokeLease(ctx context.Context, lease int64) {
 }
 
 func (j *EtcdObservationJournal) transact(ctx context.Context, request *etcdserverpb.TxnRequest, revision uint64) (bool, error) {
+	if !ownerhttp.CertificateChainValidAt(j.reader.clientChain, j.now()) {
+		return false, ErrObservationUnavailable
+	}
 	member := j.reader.members[j.reader.preferred.Load()]
 	ctx, stop := context.WithTimeout(metadata.NewOutgoingContext(ctx, nil), j.reader.timeout)
 	defer stop()
