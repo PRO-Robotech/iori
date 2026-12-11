@@ -31,6 +31,8 @@ const (
 )
 
 type AssignmentRepository interface {
+	// ReadAssignment returns one WAL-confirmed snapshot for the exact address.
+	// A missing or unconfirmed Environment or Application returns store.ErrNotFound.
 	ReadAssignment(context.Context, store.Address) (store.AssignmentState, error)
 	FindAssignmentReceipt(context.Context, store.Address, string, string, string) (*store.Receipt, error)
 	RequestAssignment(context.Context, store.AssignmentRequest) (*store.Receipt, error)

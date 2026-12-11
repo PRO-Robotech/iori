@@ -24,7 +24,7 @@ func TestScopedWorkloadObservationAndGetTargetPreserveTheQuotaBoundary(t *testin
 	if err := controller.ConfirmScopedWorkloadObservation(ctx, expected); err != nil {
 		t.Fatal(err)
 	}
-	scoped := []string{"check", "environment", "assignment", "registration", "placement", "environment", "registration", "check", "assignment"}
+	scoped := []string{"check", "assignment", "registration", "placement", "environment", "registration", "check", "assignment"}
 	if !slices.Equal(fixture.calls, scoped) {
 		t.Fatalf("unexpected scoped admission: %v", fixture.calls)
 	}
@@ -36,6 +36,43 @@ func TestScopedWorkloadObservationAndGetTargetPreserveTheQuotaBoundary(t *testin
 	ordinary := []string{"check", "environment", "assignment", "registration", "check", "quota", "placement", "environment", "registration", "check", "assignment"}
 	if !slices.Equal(fixture.calls, ordinary) {
 		t.Fatalf("ordinary admission or quota order changed: %v", fixture.calls)
+	}
+}
+
+func TestScopedWorkloadObservationUsesOnlyTheAuthorizedExactAddressForItsFirstSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		configure func(*scopedControllerTestFixture, *ScopedWorkloadObservationTarget)
+		want      codes.Code
+		wantCalls []string
+	}{
+		{"another Project in the same Account", func(_ *scopedControllerTestFixture, expected *ScopedWorkloadObservationTarget) {
+			expected.Address.ProjectID = "sibling-project"
+		}, codes.NotFound, []string{"check", "assignment"}},
+		{"another Application in the same Project", func(_ *scopedControllerTestFixture, expected *ScopedWorkloadObservationTarget) {
+			expected.Address.ApplicationID = "iap-00000000000000012"
+		}, codes.NotFound, []string{"check", "assignment"}},
+		{"unconfirmed Environment or Application", func(f *scopedControllerTestFixture, _ *ScopedWorkloadObservationTarget) {
+			f.assignmentErr = store.ErrNotFound
+		}, codes.NotFound, []string{"check", "assignment"}},
+		{"WAL unavailable", func(f *scopedControllerTestFixture, _ *ScopedWorkloadObservationTarget) {
+			f.assignmentErr = store.ErrWALUnavailable
+		}, codes.Unavailable, []string{"check", "assignment"}},
+		{"initial IAM denial", func(f *scopedControllerTestFixture, _ *ScopedWorkloadObservationTarget) {
+			f.denyInitial = true
+		}, codes.NotFound, []string{"check"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture, controller, expected, ctx := scopedControllerFixture(t)
+			tc.configure(fixture, &expected)
+			err := controller.ConfirmScopedWorkloadObservation(ctx, expected)
+			if status.Code(err) != tc.want || !slices.Equal(fixture.calls, tc.wantCalls) {
+				t.Fatalf("wrong scoped admission result: %v, %v", err, fixture.calls)
+			}
+			if len(tc.wantCalls) > 1 && !slices.Equal(fixture.assignmentReads, []store.Address{expected.Address}) {
+				t.Fatalf("assignment used a different address: %v", fixture.assignmentReads)
+			}
+		})
 	}
 }
 
@@ -125,14 +162,16 @@ type scopedControllerTestFixture struct {
 	Repository
 	AssignmentRepository
 	access.Authority
-	t                                          *testing.T
-	actor                                      access.Actor
-	state                                      store.AssignmentState
-	calls                                      []string
-	planCalls                                  int
-	onPlan                                     func()
-	placementErr                               error
-	outdated, denyAfterPlan, withdrawAfterPlan bool
+	t                                                       *testing.T
+	actor                                                   access.Actor
+	state                                                   store.AssignmentState
+	calls                                                   []string
+	assignmentReads                                         []store.Address
+	assignmentErr                                           error
+	planCalls                                               int
+	onPlan                                                  func()
+	placementErr                                            error
+	outdated, denyInitial, denyAfterPlan, withdrawAfterPlan bool
 }
 
 func scopedControllerFixture(t *testing.T) (*scopedControllerTestFixture, *Controller, ScopedWorkloadObservationTarget, context.Context) {
@@ -161,7 +200,7 @@ func (f *scopedControllerTestFixture) Check(_ context.Context, actor access.Acto
 	if actor != f.actor || object != "iori_environment:"+f.state.Address.EnvironmentID || relation != readControllerTarget {
 		f.t.Fatal("incorrect controller IAM request")
 	}
-	return !f.denyAfterPlan || f.planCalls == 0, nil
+	return !f.denyInitial && (!f.denyAfterPlan || f.planCalls == 0), nil
 }
 
 func (f *scopedControllerTestFixture) GetEnvironment(_ context.Context, id string) (store.Environment, error) {
@@ -182,10 +221,11 @@ func (f *scopedControllerTestFixture) Confirmed(_ context.Context, address store
 
 func (f *scopedControllerTestFixture) ReadAssignment(_ context.Context, address store.Address) (store.AssignmentState, error) {
 	f.calls = append(f.calls, "assignment")
+	f.assignmentReads = append(f.assignmentReads, address)
 	if address != f.state.Address {
-		f.t.Fatal("another environment reached the assignment repository")
+		return store.AssignmentState{}, store.ErrNotFound
 	}
-	return f.state, nil
+	return f.state, f.assignmentErr
 }
 
 func (f *scopedControllerTestFixture) PlanAssignment(_ context.Context, query AssignmentPlanQuery) (AssignmentPlan, error) {

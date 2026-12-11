@@ -53,12 +53,14 @@ func (c *Controller) ConfirmScopedWorkloadObservation(ctx context.Context, expec
 	}
 
 	s := c.service
-	initial, mode, err := s.loadControllerTargetRead(ctx, caller, subject, address.EnvironmentID)
-	if err != nil {
+	if err := s.checkAccess(ctx, caller, "iori_environment:"+address.EnvironmentID, readControllerTarget, ""); err != nil {
 		return err
 	}
-	if initial.Address != address {
-		return apierror.NotFound()
+	// The signed opening already supplies the full address. ReadAssignment
+	// confirms its Environment and Application in the assignment snapshot.
+	initial, mode, err := s.readRegisteredControllerAssignment(ctx, subject, address)
+	if err != nil {
+		return err
 	}
 	current, planState, err := s.recheckControllerTarget(ctx, caller, subject, initial, mode)
 	if err != nil {

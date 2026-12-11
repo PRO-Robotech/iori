@@ -259,6 +259,10 @@ func (s *Service) loadControllerTargetRead(ctx context.Context, caller attempt, 
 	if !env.Confirmed || address.EnvironmentID != id || !validApplicationAddress(applicationAddress(address), address.ApplicationID) {
 		return store.AssignmentState{}, "", apierror.NotFound()
 	}
+	return s.readRegisteredControllerAssignment(ctx, subject, address)
+}
+
+func (s *Service) readRegisteredControllerAssignment(ctx context.Context, subject string, address store.Address) (store.AssignmentState, string, error) {
 	state, err := s.assignments.repo.ReadAssignment(ctx, address)
 	if err != nil {
 		return store.AssignmentState{}, "", storageError(err)
