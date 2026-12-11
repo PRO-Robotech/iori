@@ -12,7 +12,9 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protojson"
@@ -308,9 +310,17 @@ func readSpec(path string) (*ioriv1.ApplicationSpec, error) {
 	if err != nil || len(raw) > limit {
 		return nil, errors.New("invalid Iori declaration file")
 	}
+	specFormat := "JSON"
+	if extension := strings.ToLower(filepath.Ext(path)); extension == ".yaml" || extension == ".yml" {
+		specFormat = "YAML"
+		raw, err = readSpecYAML(raw)
+		if err != nil || len(raw) > limit {
+			return nil, errDeclarationYAML
+		}
+	}
 	value := new(ioriv1.ApplicationSpec)
 	if wirejson.Validate(raw, value.ProtoReflect().Descriptor()) != nil || (protojson.UnmarshalOptions{RecursionLimit: 32}).Unmarshal(raw, value) != nil {
-		return nil, errors.New("invalid Iori declaration JSON")
+		return nil, fmt.Errorf("invalid Iori declaration %s", specFormat)
 	}
 	return value, nil
 }

@@ -66,8 +66,8 @@ func TestNormalizeV1LegacyCompatibility(t *testing.T) {
 	if _, err := NormalizeDL01(request, Version2); err == nil || err.Error() != "normalization version 2 is unavailable" {
 		t.Fatalf("DL01 accepted version 2: %v", err)
 	}
-	if _, err := NormalizeV1(request, 4); err == nil || err.Error() != "normalization version 4 is unavailable" {
-		t.Fatalf("NormalizeV1 accepted version 4: %v", err)
+	if _, err := NormalizeV1(request, Version4+1); err == nil || err.Error() != "normalization version 5 is unavailable" {
+		t.Fatalf("NormalizeV1 accepted an unavailable version: %v", err)
 	}
 }
 

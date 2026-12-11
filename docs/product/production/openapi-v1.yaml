@@ -2219,16 +2219,43 @@ components:
           const: job
         runKey:
           $ref: '#/components/schemas/RunKey'
+    DatabaseRequest:
+      type: object
+      description: Намерение заказать базу данных по предложению установки.
+      additionalProperties: false
+      required:
+      - id
+      - class
+      properties:
+        id:
+          type: string
+          maxLength: 63
+          pattern: '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'
+        class:
+          type: string
+          const: postgres-small
     ApplicationSpec:
       type: object
       additionalProperties: false
       required:
       - schemaVersion
       - components
+      oneOf:
+      - properties:
+          schemaVersion:
+            const: '1'
+        not:
+          required:
+          - databaseRequests
+      - properties:
+          schemaVersion:
+            const: '2'
+        required:
+        - databaseRequests
       properties:
         schemaVersion:
           type: string
-          const: '1'
+          enum: ['1', '2']
         components:
           type: array
           items:
@@ -2238,6 +2265,13 @@ components:
             - $ref: '#/components/schemas/JobComponent'
           minItems: 1
           maxItems: 32
+        databaseRequests:
+          type: array
+          minItems: 1
+          maxItems: 8
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/DatabaseRequest'
     ReplaceSpecInput:
       type: object
       additionalProperties: false
@@ -3977,6 +4011,7 @@ components:
           - BARRIER_REQUIRED
           - BARRIER_MISMATCH
           - RUN_KEY_CONFLICT
+          - DATABASE_REQUESTS_IMMUTABLE
           - IMAGE_UNAVAILABLE_TO_TARGET
           - REFERENCE_UNAVAILABLE_TO_TARGET
           - OPERATION_TERMINAL
@@ -4146,6 +4181,7 @@ components:
                       - BARRIER_REQUIRED
                       - BARRIER_MISMATCH
                       - RUN_KEY_CONFLICT
+                      - DATABASE_REQUESTS_IMMUTABLE
                       - IMAGE_UNAVAILABLE_TO_TARGET
                       - REFERENCE_UNAVAILABLE_TO_TARGET
                       - OPERATION_TERMINAL

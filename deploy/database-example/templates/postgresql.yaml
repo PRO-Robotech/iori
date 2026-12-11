@@ -1,0 +1,84 @@
+{{- $cluster := include "iori-database-example.name" . -}}
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ $cluster }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  imageName: {{ include "iori-database-example.postgresImage" .Values.postgres.image | quote }}
+  instances: {{ .Values.postgres.instances }}
+  enableSuperuserAccess: false
+  bootstrap:
+    initdb:
+      database: bootstrap
+      owner: bootstrap_owner
+  storage:
+    size: {{ .Values.postgres.storageSize | quote }}
+    {{- with .Values.postgres.storageClass }}
+    storageClass: {{ . | quote }}
+    {{- end }}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: DatabaseRole
+metadata:
+  name: {{ $cluster }}-migration
+  namespace: {{ .Release.Namespace }}
+spec:
+  cluster:
+    name: {{ $cluster }}
+  name: app_migration
+  login: true
+  superuser: false
+  createdb: false
+  createrole: false
+  password:
+    mode: generate
+  databaseRoleReclaimPolicy: retain
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: DatabaseRole
+metadata:
+  name: {{ $cluster }}-runtime
+  namespace: {{ .Release.Namespace }}
+spec:
+  cluster:
+    name: {{ $cluster }}
+  name: iori_example_app
+  login: true
+  superuser: false
+  createdb: false
+  createrole: false
+  password:
+    mode: generate
+  databaseRoleReclaimPolicy: retain
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: {{ $cluster }}-application
+  namespace: {{ .Release.Namespace }}
+spec:
+  cluster:
+    name: {{ $cluster }}
+  name: application
+  owner: app_migration
+  databaseReclaimPolicy: retain
+  permissions:
+    connect:
+      - name: iori_example_app
+        type: grant
+      - name: public
+        type: revoke
+    temporary:
+      - name: public
+        type: revoke
+  schemas:
+    - name: iori_example
+      owner: app_migration
+      permissions:
+        usage:
+          - name: iori_example_app
+            type: grant
+        create:
+          - name: iori_example_app
+            type: revoke

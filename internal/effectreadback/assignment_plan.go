@@ -19,6 +19,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/service"
+	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -308,15 +309,33 @@ func projectAssignmentDesired(snapshot *store.Snapshot, revision int64) (*assign
 	if err != nil || digest != snapshot.Digest {
 		return nil, false
 	}
-	var spec ioriv1.ApplicationSpec
-	if err := protojson.Unmarshal(snapshot.Spec, &spec); err != nil || spec.GetSchemaVersion() != "1" ||
-		len(spec.GetComponents()) == 0 || len(spec.GetComponents()) > 32 {
+	var declaration ioriv1.ApplicationSpec
+	if err := protojson.Unmarshal(snapshot.Spec, &declaration); err != nil ||
+		len(declaration.GetComponents()) == 0 || len(declaration.GetComponents()) > 32 {
 		return nil, false
 	}
-	desired := &assignmentDesired{Digest: digest, Components: make([]assignmentComponent, 0, len(spec.GetComponents()))}
-	seen := make(map[string]struct{}, len(spec.GetComponents()))
+	switch declaration.GetSchemaVersion() {
+	case "1":
+		if len(declaration.GetDatabaseRequests()) != 0 {
+			return nil, false
+		}
+	case "2":
+		if snapshot.NormalizationVersion != spec.Version4 {
+			return nil, false
+		}
+		normalized, err := spec.NormalizeV1(&declaration, snapshot.NormalizationVersion)
+		if err != nil || normalized.Digest != digest {
+			return nil, false
+		}
+	default:
+		return nil, false
+	}
+	// Placement remains a projection of the workload. The full declaration
+	// digest still commits to any database request accepted in this revision.
+	desired := &assignmentDesired{Digest: digest, Components: make([]assignmentComponent, 0, len(declaration.GetComponents()))}
+	seen := make(map[string]struct{}, len(declaration.GetComponents()))
 	routes := make(map[string]struct{})
-	for _, source := range spec.GetComponents() {
+	for _, source := range declaration.GetComponents() {
 		item := assignmentComponent{ComponentID: source.GetComponentId(), Kind: source.GetKind(), RunKey: source.GetRunKey()}
 		if _, duplicate := seen[item.ComponentID]; duplicate || !componentIDPattern.MatchString(item.ComponentID) {
 			return nil, false

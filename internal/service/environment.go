@@ -63,8 +63,17 @@ type ManifestChecker interface {
 
 // SpecRules selects the rule for new writes while retaining rules used by receipts.
 type SpecRules struct {
-	CurrentVersion int64
-	Normalize      func(*ioriv1.ApplicationSpec, int64) (spec.Normalized, error)
+	CurrentVersion     int64
+	Normalize          func(*ioriv1.ApplicationSpec, int64) (spec.Normalized, error)
+	SelectWriteVersion func(*ioriv1.ApplicationSpec) int64
+	CanRequestDatabase func(access.Actor, store.Address, string) bool
+}
+
+func (r SpecRules) writeVersion(input *ioriv1.ApplicationSpec) int64 {
+	if r.SelectWriteVersion != nil {
+		return r.SelectWriteVersion(input)
+	}
+	return r.CurrentVersion
 }
 
 type Service struct {
@@ -274,7 +283,28 @@ func (s *Service) ValidateSpec(ctx context.Context, request *ioriv1.ValidateSpec
 	if err := s.chargeRequest(ctx, caller, env.Address, false); err != nil {
 		return nil, err
 	}
-	normalized, usableUntil, validationErr := s.validateSpec(ctx, caller.actor, env, request.GetSpec(), ioriv1.EnvironmentService_ValidateSpec_FullMethodName, "")
+	ruleVersion := s.rules.writeVersion(request.GetSpec())
+	normalized, err := s.rules.Normalize(request.GetSpec(), ruleVersion)
+	if err != nil {
+		return nil, specError(err, "")
+	}
+	// Validation must also detect omission of all previously saved orders.
+	// The authoritative read prevents a legacy declaration from appearing
+	// deployable on an environment that already has database orders.
+	if orders := normalized.Spec.GetDatabaseRequests(); s.rules.CurrentVersion >= spec.Version4 || len(orders) > 0 {
+		_, current, err := s.repo.ReadEnvironment(ctx, env.Address)
+		if err != nil {
+			return nil, storageError(err)
+		}
+		if err := s.checkDatabaseRequests(caller.actor, env.Address, current, orders); err != nil {
+			if errors.Is(err, store.ErrDatabaseRequestsImmutable) {
+				return nil, databaseRequestsImmutable("")
+			}
+			return nil, storageError(err)
+		}
+	}
+	usableUntil, validationErr := s.validateSpecReferences(ctx, caller.actor, env, request.GetSpec(), normalized.Spec,
+		ioriv1.EnvironmentService_ValidateSpec_FullMethodName, "")
 	if validationErr != nil && status.Code(validationErr) != codes.FailedPrecondition {
 		return nil, validationErr
 	}
@@ -290,7 +320,7 @@ func (s *Service) ValidateSpec(ctx context.Context, request *ioriv1.ValidateSpec
 	if validationErr != nil {
 		return nil, validationErr
 	}
-	return &ioriv1.ValidateSpecReply{Valid: proto.Bool(true), NormalizationVersion: s.rules.CurrentVersion, Spec: normalized.Spec}, nil
+	return &ioriv1.ValidateSpecReply{Valid: proto.Bool(true), NormalizationVersion: ruleVersion, Spec: normalized.Spec}, nil
 }
 
 func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRequest) (*operation.Operation, error) {
@@ -318,7 +348,7 @@ func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRe
 		return operationMessage(existing)
 	}
 
-	proposed, prepareErr := s.prepare(ctx, caller.actor, env, input)
+	proposed, orders, prepareErr := s.prepare(ctx, caller.actor, env, input)
 	// A dependency can reject the caller after initial authorization. A
 	// receipt committed by another attempt cannot override that rejection.
 	if status.Code(prepareErr) == codes.Unauthenticated {
@@ -331,9 +361,20 @@ func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRe
 		Key:            caller.idempotencyKey, OperationID: ids.NewID("ior"), RequestID: caller.requestID,
 		ExpectedPlatforms: env.Platforms, ExpectedTrustedBuild: env.TrustedBuild,
 		ExpectedTrustedBuildGeneration: env.TrustedBuildGeneration, ExpectedTrustedBuildPolicyDigest: env.TrustedBuildPolicyDigest,
-	}, func(_ *store.Snapshot, currentReceipt *store.Receipt) (store.Decision, error) {
+	}, func(current *store.Snapshot, currentReceipt *store.Receipt) (store.Decision, error) {
 		if currentReceipt != nil {
 			return store.Decision{}, s.compareReceipt(env.Address, input, currentReceipt)
+		}
+		if prepareErr == nil {
+			var revision int64
+			if current != nil {
+				revision = current.Revision
+			}
+			if proposed.ExpectedRevision == revision {
+				if err := s.checkDatabaseRequests(caller.actor, env.Address, current, orders); err != nil {
+					return store.Decision{}, err
+				}
+			}
 		}
 		return proposed, prepareErr
 	})
@@ -370,45 +411,75 @@ func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRe
 	return operationMessage(receipt)
 }
 
-func (s *Service) prepare(ctx context.Context, actor access.Actor, env store.Environment, input *ioriv1.ReplaceSpecInput) (store.Decision, error) {
+func (s *Service) prepare(ctx context.Context, actor access.Actor, env store.Environment, input *ioriv1.ReplaceSpecInput) (
+	store.Decision, []*ioriv1.DatabaseRequest, error,
+) {
 	base, valid := s.preconditions.open(input.GetWritePrecondition(), env.Address)
 	if !valid {
-		return store.Decision{}, apierror.Field(codes.InvalidArgument, "INVALID_PRECONDITION", "/writePrecondition", "FORMAT", "invalid write precondition")
+		return store.Decision{}, nil, apierror.Field(codes.InvalidArgument, "INVALID_PRECONDITION", "/writePrecondition", "FORMAT", "invalid write precondition")
 	}
-	normalized, usableUntil, err := s.validateSpec(ctx, actor, env, input.GetSpec(), ioriv1.EnvironmentService_ReplaceSpec_FullMethodName, "/spec")
+	ruleVersion := s.rules.writeVersion(input.GetSpec())
+	normalized, err := s.rules.Normalize(input.GetSpec(), ruleVersion)
 	if err != nil {
-		return store.Decision{}, err
+		return store.Decision{}, nil, specError(err, "/spec")
+	}
+	usableUntil, err := s.validateSpecReferences(ctx, actor, env, input.GetSpec(), normalized.Spec,
+		ioriv1.EnvironmentService_ReplaceSpec_FullMethodName, "/spec")
+	if err != nil {
+		return store.Decision{}, nil, err
 	}
 	return store.Decision{
 		ExpectedRevision: base,
 		Snapshot: &store.Snapshot{
-			NormalizationVersion: s.rules.CurrentVersion, Digest: normalized.Digest, Spec: normalized.JSON,
+			NormalizationVersion: ruleVersion, Digest: normalized.Digest, Spec: normalized.JSON,
 			ComponentFingerprints: normalized.ComponentFingerprints,
 		},
-		RequestHash: comparisonHash(base, normalized.JSON), RuleVersion: s.rules.CurrentVersion,
+		RequestHash: comparisonHash(base, normalized.JSON), RuleVersion: ruleVersion,
 		TrustedBuildUsableUntil: usableUntil,
-	}, nil
+	}, normalized.Spec.GetDatabaseRequests(), nil
 }
 
-func (s *Service) validateSpec(ctx context.Context, actor access.Actor, env store.Environment, input *ioriv1.ApplicationSpec, rpc, prefix string) (spec.Normalized, time.Time, error) {
-	normalized, err := s.rules.Normalize(input, s.rules.CurrentVersion)
-	if err != nil {
-		return spec.Normalized{}, time.Time{}, specError(err, prefix)
+func (s *Service) checkDatabaseRequests(actor access.Actor, address store.Address, current *store.Snapshot, orders []*ioriv1.DatabaseRequest) error {
+	var saved []*ioriv1.DatabaseRequest
+	if current != nil && current.NormalizationVersion >= spec.Version4 {
+		var declaration ioriv1.ApplicationSpec
+		if current.NormalizationVersion != spec.Version4 || protojson.Unmarshal(current.Spec, &declaration) != nil ||
+			declaration.GetSchemaVersion() != "2" || len(declaration.GetDatabaseRequests()) == 0 {
+			return apierror.Dependency()
+		}
+		saved = declaration.GetDatabaseRequests()
 	}
-	usableUntil, err := s.checkImages(ctx, env, input, normalized.Spec, prefix)
-	if err != nil {
-		return spec.Normalized{}, time.Time{}, err
+	for _, existing := range saved {
+		if !slices.ContainsFunc(orders, func(order *ioriv1.DatabaseRequest) bool { return proto.Equal(order, existing) }) {
+			return store.ErrDatabaseRequestsImmutable
+		}
 	}
-	if err := s.checkRouteReferences(ctx, actor, env.Address, input, normalized.Spec, rpc, prefix); err != nil {
-		return spec.Normalized{}, time.Time{}, err
+	for _, order := range orders {
+		if !slices.ContainsFunc(saved, func(existing *ioriv1.DatabaseRequest) bool { return proto.Equal(existing, order) }) &&
+			(s.rules.CanRequestDatabase == nil || !s.rules.CanRequestDatabase(actor, address, order.GetClass())) {
+			return apierror.Forbidden()
+		}
+	}
+	return nil
+}
+
+func (s *Service) validateSpecReferences(ctx context.Context, actor access.Actor, env store.Environment, input, normalized *ioriv1.ApplicationSpec,
+	rpc, prefix string,
+) (time.Time, error) {
+	usableUntil, err := s.checkImages(ctx, env, input, normalized, prefix)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if err := s.checkRouteReferences(ctx, actor, env.Address, input, normalized, rpc, prefix); err != nil {
+		return time.Time{}, err
 	}
 	if err := s.checkBindingReferences(ctx, actor, env.Address, input, rpc, prefix); err != nil {
-		return spec.Normalized{}, time.Time{}, err
+		return time.Time{}, err
 	}
 	if proofExpired(usableUntil) {
-		return spec.Normalized{}, time.Time{}, apierror.Dependency()
+		return time.Time{}, apierror.Dependency()
 	}
-	return normalized, usableUntil, nil
+	return usableUntil, nil
 }
 
 func (s *Service) compareReceipt(address store.Address, input *ioriv1.ReplaceSpecInput, receipt *store.Receipt) error {
@@ -496,6 +567,11 @@ func specError(err error, prefix string) error {
 	return apierror.Internal()
 }
 
+func databaseRequestsImmutable(prefix string) error {
+	return apierror.Field(codes.FailedPrecondition, "DATABASE_REQUESTS_IMMUTABLE", prefix+"/databaseRequests", "CONFLICT",
+		"keep all existing database request IDs and classes")
+}
+
 func storageError(err error) error {
 	switch {
 	case apierror.SourceOf(err) != "":
@@ -506,6 +582,8 @@ func storageError(err error) error {
 		return apierror.Detail(codes.Aborted, "SPEC_CONFLICT", "environment revision changed", "reread_target", false)
 	case errors.Is(err, store.ErrRouteRetirementLimit):
 		return apierror.Detail(codes.ResourceExhausted, "RESOURCE_LIMIT", "route retirement limit reached", "contact_operator", false)
+	case errors.Is(err, store.ErrDatabaseRequestsImmutable):
+		return databaseRequestsImmutable("/spec")
 	case errors.Is(err, store.ErrProfileChanged), errors.Is(err, store.ErrManifestEvidenceExpired), errors.Is(err, store.ErrCatalogDeadline),
 		errors.Is(err, store.ErrTrustedBuildTransition), errors.Is(err, store.ErrTrustedBuildOwnerFences):
 		return apierror.Dependency()

@@ -18,15 +18,16 @@ import (
 )
 
 type RuntimeConfig struct {
-	ControllerProfilesFile string                      `json:"controllerProfilesFile"`
-	KanameIssuer           string                      `json:"kanameIssuer"`
-	PublicKaname           KanameAdmission             `json:"publicKaname"`
-	PrivateKaname          KanameAdmission             `json:"privateKaname"`
-	KanameAuthorities      *KanameAuthorities          `json:"kanameAuthorities,omitempty"`
-	Registration           RegistrationConfig          `json:"registration"`
-	AssignmentProof        AssignmentProof             `json:"assignmentProof"`
-	TrustedBuildTransition *TrustedBuildTransition     `json:"trustedBuildTransition,omitempty"`
-	ScopedObservation      *scopedObservationAPIConfig `json:"scopedObservation,omitempty"`
+	ControllerProfilesFile string                             `json:"controllerProfilesFile"`
+	KanameIssuer           string                             `json:"kanameIssuer"`
+	PublicKaname           KanameAdmission                    `json:"publicKaname"`
+	PrivateKaname          KanameAdmission                    `json:"privateKaname"`
+	KanameAuthorities      *KanameAuthorities                 `json:"kanameAuthorities,omitempty"`
+	Registration           RegistrationConfig                 `json:"registration"`
+	AssignmentProof        AssignmentProof                    `json:"assignmentProof"`
+	TrustedBuildTransition *TrustedBuildTransition            `json:"trustedBuildTransition,omitempty"`
+	ScopedObservation      *scopedObservationAPIConfig        `json:"scopedObservation,omitempty"`
+	DatabaseRequests       []apiruntime.DatabaseRequestAccess `json:"databaseRequests,omitempty"`
 }
 
 type KanameAdmission struct {
@@ -141,6 +142,7 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 		return apiruntime.Config{}, err
 	}
 	runtime := c.Runtime
+	result.DatabaseRequests = runtime.DatabaseRequests
 	if runtime.KanameIssuer == "" || runtime.PublicKaname.Audience == "" || runtime.PrivateKaname.Audience == "" ||
 		runtime.PublicKaname.Audience == runtime.PrivateKaname.Audience || runtime.PrivateKaname.PortalClientID != "" ||
 		len(runtime.PrivateKaname.ServiceAccountClients) == 0 {

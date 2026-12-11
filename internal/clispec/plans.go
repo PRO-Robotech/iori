@@ -59,7 +59,11 @@ func Rollback(historical, base *ioriv1.ApplicationSpec, version int) (*ioriv1.Ap
 	slices.SortFunc(components, func(a, b *ioriv1.ComponentSpec) int {
 		return strings.Compare(a.GetComponentId(), b.GetComponentId())
 	})
-	return &ioriv1.ApplicationSpec{SchemaVersion: "1", Components: components}, nil
+	// Database requests describe durable resources of the target environment.
+	// Keep the current requests when restoring earlier workload definitions.
+	result := proto.CloneOf(base)
+	result.Components = components
+	return result, nil
 }
 
 // CheckPromotion compares the long-lived component set of a confirmed source
@@ -106,7 +110,8 @@ func longLivedComponents(value *ioriv1.ApplicationSpec) (map[string]componentIde
 }
 
 func validateComponents(value *ioriv1.ApplicationSpec) error {
-	if value.GetSchemaVersion() != "1" || len(value.GetComponents()) == 0 || len(value.GetComponents()) > maxComponents {
+	schema := value.GetSchemaVersion()
+	if (schema != "1" && schema != "2") || len(value.GetComponents()) == 0 || len(value.GetComponents()) > maxComponents {
 		return errors.New("invalid Iori application specification")
 	}
 	ids := make(map[string]bool, len(value.Components))

@@ -115,10 +115,17 @@ func protectedPair(launch jobadmission.ProtectedTemplate, pair jobledger.Pair) b
 
 func makePlanInput(query controllertarget.JobPlanQuery) (planInput, string, bool) {
 	current := query.Current
+	version := current.GetNormalizationVersion()
 	if !validRunIdentity(query.Gate, query.Key, query.DefinitionDigest) || current.GetRevision() != query.Gate.Pair.Revision ||
-		current.GetNormalizationVersion() != spec.Version3 || current.GetSpec() == nil || !sha256Pattern.MatchString(current.GetSpecDigest()) ||
+		(version != spec.Version3 && version != spec.Version4) || current.GetSpec() == nil || !sha256Pattern.MatchString(current.GetSpecDigest()) ||
 		len(current.ProtoReflect().GetUnknown()) != 0 || len(query.ProtectedTargets) > store.MaxFenceTargets {
 		return planInput{}, "", false
+	}
+	if version == spec.Version4 {
+		normalized, err := spec.NormalizeV1(current.GetSpec(), version)
+		if err != nil || normalized.Digest != current.GetSpecDigest() {
+			return planInput{}, "", false
+		}
 	}
 	targets, digest, ok := store.CanonicalFenceTargets(query.ProtectedTargets)
 	target := store.FenceTarget{Kind: "jobs", TargetID: query.Gate.Scope.TargetID}

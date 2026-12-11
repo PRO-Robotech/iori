@@ -14,9 +14,10 @@ import (
 )
 
 var (
-	ErrRouteRetirementLimit    = errors.New("environment route retirement limit reached")
-	ErrManifestEvidenceExpired = errors.New("manifest evidence missing or expired")
-	ErrTrustedBuildTransition  = errors.New("trusted-build transition in progress")
+	ErrRouteRetirementLimit      = errors.New("environment route retirement limit reached")
+	ErrManifestEvidenceExpired   = errors.New("manifest evidence missing or expired")
+	ErrTrustedBuildTransition    = errors.New("trusted-build transition in progress")
+	ErrDatabaseRequestsImmutable = errors.New("database requests cannot be removed or reassigned")
 )
 
 // RunKeyConflictError identifies the Job component whose key is retired or
@@ -28,6 +29,7 @@ type RunKeyConflictError struct {
 func (*RunKeyConflictError) Error() string { return "job run key conflict" }
 
 const jobRunRulesVersion = 3
+const databaseRequestRulesVersion = 4
 
 type ReplaceRequest struct {
 	Address                                                       Address
@@ -177,13 +179,20 @@ func save(ctx context.Context, tx pgx.Tx, request ReplaceRequest, current *Snaps
 		// Retain the migration requirement until this declaration or receipt commits.
 		const query = `SELECT EXISTS (SELECT FROM pg_catalog.pg_trigger
 			WHERE tgrelid = 'iori.spec_heads'::pg_catalog.regclass
-				AND tgname = 'track_job_runs' AND tgenabled IN ('O', 'A'))`
-		var installed bool
-		if err := tx.QueryRow(ctx, query).Scan(&installed); err != nil {
-			return nil, fmt.Errorf("check job run migration: %w", err)
+				AND tgname = 'track_job_runs' AND tgenabled IN ('O', 'A')),
+			(NOT $1::boolean OR EXISTS (SELECT FROM pg_catalog.pg_trigger
+			WHERE tgrelid = 'iori.spec_heads'::pg_catalog.regclass
+				AND tgname = 'guard_database_requests' AND tgenabled IN ('O', 'A')))`
+		requiresDatabaseRequests := decision.RuleVersion >= databaseRequestRulesVersion || decision.Snapshot.NormalizationVersion >= databaseRequestRulesVersion
+		var jobsInstalled, databaseRequestsInstalled bool
+		if err := tx.QueryRow(ctx, query, requiresDatabaseRequests).Scan(&jobsInstalled, &databaseRequestsInstalled); err != nil {
+			return nil, fmt.Errorf("check declaration migrations: %w", err)
 		}
-		if !installed {
+		if !jobsInstalled {
 			return nil, errors.New("job run migration is required")
+		}
+		if !databaseRequestsInstalled {
+			return nil, errors.New("database request migration is required")
 		}
 	}
 
@@ -246,6 +255,8 @@ func saveRevision(ctx context.Context, tx pgx.Tx, address Address, base, revisio
 				return ErrRouteRetirementLimit
 			case "job_run_key_conflict":
 				return &RunKeyConflictError{ComponentID: dbErr.Detail}
+			case "database_requests_immutable":
+				return ErrDatabaseRequestsImmutable
 			}
 		}
 		return fmt.Errorf("advance declaration pointer: %w", err)

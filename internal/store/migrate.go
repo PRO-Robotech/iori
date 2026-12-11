@@ -77,6 +77,9 @@ var trustedBuildOwnerFencesSQL string
 //go:embed migrations/20261208040000_trusted_build_policy_digest.sql
 var trustedBuildPolicyDigestSQL string
 
+//go:embed migrations/20261211010000_database_requests.sql
+var databaseRequestsSQL string
+
 const (
 	migrationLock                    int64 = 0x694f52494d494752
 	vaultPublishedInventoryVersion         = 20261207130000
@@ -113,6 +116,7 @@ var migrations = []migration{
 	{trustedBuildEvidenceScopeVersion, trustedBuildEvidenceScopeSQL},
 	{trustedBuildOwnerFencesVersion, trustedBuildOwnerFencesSQL},
 	{trustedBuildPolicyDigestVersion, trustedBuildPolicyDigestSQL},
+	{20261211010000, databaseRequestsSQL},
 }
 
 // Migrate applies pending embedded schema migrations using an administrative connection.

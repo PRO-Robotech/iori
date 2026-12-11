@@ -42,6 +42,7 @@ func readObject(decoder *json.Decoder, shape protoreflect.MessageDescriptor, pat
 		return BadBody(path, "FORMAT", "expected a JSON object")
 	}
 	seen := make(map[protoreflect.FieldNumber]struct{})
+	var declarationSchema string
 	for decoder.More() {
 		token, err := decoder.Token()
 		name, stringName := token.(string)
@@ -57,6 +58,15 @@ func readObject(decoder *json.Decoder, shape protoreflect.MessageDescriptor, pat
 			return BadBody(fieldPath, "DUPLICATE", "duplicate JSON property")
 		}
 		seen[field.Number()] = struct{}{}
+		if shape.FullName() == "kacho.cloud.iori.v1.ApplicationSpec" && name == "schemaVersion" {
+			token, err := decoder.Token()
+			version, ok := token.(string)
+			if err != nil || !ok {
+				return BadBody(fieldPath, "FORMAT", "value has an invalid JSON type or range")
+			}
+			declarationSchema = version
+			continue
+		}
 		if err := readField(decoder, field, fieldPath, depth+1); err != nil {
 			return err
 		}
@@ -64,9 +74,16 @@ func readObject(decoder *json.Decoder, shape protoreflect.MessageDescriptor, pat
 	if token, err := decoder.Token(); err != nil || token != json.Delim('}') {
 		return BadBody(path, "FORMAT", "invalid JSON object")
 	}
-	if shape.FullName() == "kacho.cloud.iori.v1.StringValues" {
+	switch shape.FullName() {
+	case "kacho.cloud.iori.v1.StringValues":
 		if _, present := seen[1]; !present {
 			return BadBody(path+"/values", "REQUIRED", "values is required")
+		}
+	case "kacho.cloud.iori.v1.ApplicationSpec":
+		// An explicitly empty repeated field is indistinguishable from an
+		// omitted field by the time the request reaches protobuf validation.
+		if _, present := seen[3]; present && declarationSchema != "2" {
+			return BadBody(path+"/databaseRequests", "UNKNOWN", "database requests require schema version 2")
 		}
 	}
 	return nil

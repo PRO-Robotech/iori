@@ -31,6 +31,21 @@ const Version2 int64 = 2
 // Version3 adds workers, jobs, and env bindings to the version 1 wire schema.
 const Version3 int64 = 3
 
+// Version4 enables database requests in declaration schema 2.
+const Version4 int64 = 4
+
+const MaxDatabaseRequests = 8
+const DatabaseClassPostgresSmall = "postgres-small"
+
+// WriteVersion preserves schema 1 normalization for new writes and opts into
+// the database request rules for schema 2.
+func WriteVersion(request *ioriv1.ApplicationSpec) int64 {
+	if request.GetSchemaVersion() == "2" {
+		return Version4
+	}
+	return Version3
+}
+
 var (
 	namePattern   = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 	imagePattern  = regexp.MustCompile(`^[a-z0-9][a-z0-9.:-]*/[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}$`)
@@ -61,10 +76,10 @@ func NormalizeDL01(request *ioriv1.ApplicationSpec, version int64) (Normalized, 
 	return normalize(request, version)
 }
 
-// NormalizeV1 normalizes the version 1 wire schema with the requested rules.
+// NormalizeV1 applies the selected rules of the v1 API to the matching declaration schema.
 func NormalizeV1(request *ioriv1.ApplicationSpec, version int64) (Normalized, error) {
 	switch version {
-	case Version1, Version2, Version3:
+	case Version1, Version2, Version3, Version4:
 		return normalize(request, version)
 	default:
 		return Normalized{}, fmt.Errorf("normalization version %d is unavailable", version)
@@ -72,13 +87,27 @@ func NormalizeV1(request *ioriv1.ApplicationSpec, version int64) (Normalized, er
 }
 
 func normalize(request *ioriv1.ApplicationSpec, version int64) (Normalized, error) {
-	if request.GetSchemaVersion() != "1" {
-		return Normalized{}, invalid("/schemaVersion", "use schema version 1")
+	if version == Version4 {
+		if request.GetSchemaVersion() != "2" {
+			return Normalized{}, invalid("/schemaVersion", "use schema version 2")
+		}
+	} else {
+		if request.GetSchemaVersion() != "1" {
+			return Normalized{}, invalid("/schemaVersion", "use schema version 1")
+		}
+		if len(request.GetDatabaseRequests()) != 0 {
+			return Normalized{}, invalid("/databaseRequests", "database requests require schema version 2")
+		}
 	}
 	if n := len(request.GetComponents()); n == 0 || n > 32 {
 		return Normalized{}, invalid("/components", "provide between one and 32 components")
 	}
 	normalized := proto.CloneOf(request)
+	if version == Version4 {
+		if err := normalizeDatabaseRequests(normalized.DatabaseRequests); err != nil {
+			return Normalized{}, err
+		}
+	}
 	seen := make(map[string]struct{}, len(normalized.Components))
 	seenRoutes := make(map[string]struct{})
 	for i, c := range normalized.Components {
@@ -100,11 +129,38 @@ func normalize(request *ioriv1.ApplicationSpec, version int64) (Normalized, erro
 	return encode(normalized)
 }
 
+func normalizeDatabaseRequests(requests []*ioriv1.DatabaseRequest) error {
+	if len(requests) == 0 || len(requests) > MaxDatabaseRequests {
+		return invalid("/databaseRequests", fmt.Sprintf("provide between one and %d database requests", MaxDatabaseRequests))
+	}
+	seen := make(map[string]struct{}, len(requests))
+	for i, request := range requests {
+		field := fmt.Sprintf("/databaseRequests/%d", i)
+		if request == nil || len(request.ProtoReflect().GetUnknown()) != 0 {
+			return invalid(field, "provide only an ID and an offered database class")
+		}
+		if !namePattern.MatchString(request.GetId()) {
+			return invalid(field+"/id", "use a valid database request ID")
+		}
+		if _, found := seen[request.GetId()]; found {
+			return &Violation{Field: field + "/id", Reason: "DUPLICATE", Description: "use a unique database request ID"}
+		}
+		if request.GetClass() != DatabaseClassPostgresSmall {
+			return invalid(field+"/class", "use the supported database class")
+		}
+		seen[request.GetId()] = struct{}{}
+	}
+	slices.SortFunc(requests, func(a, b *ioriv1.DatabaseRequest) int {
+		return strings.Compare(a.GetId(), b.GetId())
+	})
+	return nil
+}
+
 func normalizeComponent(c *ioriv1.ComponentSpec, field string, version int64, seenRoutes map[string]struct{}) error {
 	switch c.Kind {
 	case "web":
 	case "worker", "job":
-		if version != Version3 {
+		if version < Version3 {
 			return unsupported(field + "/kind")
 		}
 	default:
@@ -146,7 +202,7 @@ func normalizeReferences(c *ioriv1.ComponentSpec, field string, version int64, s
 	if len(c.Bindings) == 0 {
 		return nil
 	}
-	if version != Version3 {
+	if version < Version3 {
 		return unsupported(field + "/bindings/0")
 	}
 	return normalizeBindings(c.Bindings, field+"/bindings")
@@ -324,10 +380,19 @@ func encode(spec *ioriv1.ApplicationSpec) (Normalized, error) {
 		components = append(components, canonical)
 		fingerprints[component.ComponentId] = digest(canonical)
 	}
+	databaseRequests := make([]json.RawMessage, 0, len(spec.DatabaseRequests))
+	for _, request := range spec.DatabaseRequests {
+		raw, err := protojson.Marshal(request)
+		if err != nil {
+			return Normalized{}, err
+		}
+		databaseRequests = append(databaseRequests, raw)
+	}
 	raw, err := json.Marshal(struct {
-		SchemaVersion string            `json:"schemaVersion"`
-		Components    []json.RawMessage `json:"components"`
-	}{spec.SchemaVersion, components})
+		SchemaVersion    string            `json:"schemaVersion"`
+		Components       []json.RawMessage `json:"components"`
+		DatabaseRequests []json.RawMessage `json:"databaseRequests,omitempty"`
+	}{spec.SchemaVersion, components, databaseRequests})
 	if err != nil {
 		return Normalized{}, err
 	}

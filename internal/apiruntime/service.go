@@ -16,8 +16,14 @@ import (
 )
 
 func assembleService(repo *store.Store, public *access.Kaname, cfg Config, owners Authorities, vault *vaultkv.Client) (*service.Service, error) {
-	svc, err := service.New(repo, public, owners.Registration, owners.Manifests, cfg.Preconditions,
-		service.SpecRules{CurrentVersion: spec.Version3, Normalize: spec.NormalizeV1})
+	canRequestDatabase, err := databaseRequestAccess(cfg.DatabaseRequests)
+	if err != nil {
+		return nil, err
+	}
+	svc, err := service.New(repo, public, owners.Registration, owners.Manifests, cfg.Preconditions, service.SpecRules{
+		CurrentVersion: spec.Version4, Normalize: spec.NormalizeV1, SelectWriteVersion: spec.WriteVersion,
+		CanRequestDatabase: canRequestDatabase,
+	})
 	if err != nil {
 		return nil, err
 	}

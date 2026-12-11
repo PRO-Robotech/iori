@@ -69,7 +69,7 @@ func TestW3StoreJobRuns(t *testing.T) {
 	reservationFixtureExec(t, admin, `INSERT INTO iori.environments
 		(account_id, project_id, application_id, environment_id, name, confirmed)
 		SELECT 'fixture-account','legacy-project','legacy-app',id,id,true
-		FROM unnest(ARRAY['job-env', 'other-job-env', 'job-rules-env']) AS ids(id)`)
+		FROM unnest(ARRAY['job-env', 'other-job-env', 'job-rules-env', 'orders-env']) AS ids(id)`)
 	target := Address{"fixture-account", "legacy-project", "legacy-app", "job-env"}
 	other := Address{target.AccountID, target.ProjectID, target.ApplicationID, "other-job-env"}
 	rules := Address{target.AccountID, target.ProjectID, target.ApplicationID, "job-rules-env"}
@@ -368,6 +368,45 @@ func TestW3StoreJobRuns(t *testing.T) {
 			_ = tx.Rollback(t.Context())
 			assertReservationSQLState(t, err, "42501")
 		}
+	})
+
+	t.Run("database_orders_survive_a_fresh_legacy_write", func(t *testing.T) {
+		address := Address{target.AccountID, target.ProjectID, target.ApplicationID, "orders-env"}
+		orderSpec := func(ids ...string) *Snapshot {
+			declaration := &ioriv1.ApplicationSpec{SchemaVersion: "2", Components: []*ioriv1.ComponentSpec{jobRunsFixtureWeb("web", 1)}}
+			for _, id := range ids {
+				declaration.DatabaseRequests = append(declaration.DatabaseRequests, &ioriv1.DatabaseRequest{
+					Id: id, Class: spec.DatabaseClassPostgresSmall,
+				})
+			}
+			normalized, err := spec.NormalizeV1(declaration, spec.Version4)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return &Snapshot{Spec: normalized.JSON, Digest: normalized.Digest, ComponentFingerprints: normalized.ComponentFingerprints,
+				NormalizationVersion: spec.Version4}
+		}
+		saveFixture(t, address, 0, "orders-first", orderSpec("primary"), ResultSaved)
+		saveFixture(t, address, 1, "orders-appended", orderSpec("primary", "reporting"), ResultSaved)
+		for _, test := range []struct {
+			key      string
+			base     int64
+			snapshot *Snapshot
+			want     error
+		}{
+			{"orders-stale", 1, orderSpec("primary", "other"), ErrRevisionConflict},
+			{"orders-omitted", 2, orderSpec("reporting"), ErrDatabaseRequestsImmutable},
+			{"orders-legacy", 2, jobRunsFixtureSnapshot(t, spec.Version3, 2), ErrDatabaseRequestsImmutable},
+		} {
+			receipt, err := replace(t, address, test.base, test.key, "request-"+test.key, test.snapshot)
+			if receipt != nil || !errors.Is(err, test.want) {
+				t.Fatalf("%s: want %v, got %+v (%v)", test.key, test.want, receipt, err)
+			}
+		}
+		assertReservationCount(t, admin, 2, `SELECT count(*) FROM iori.spec_revisions WHERE environment_id = 'orders-env'`)
+		assertReservationCount(t, admin, 2, `SELECT count(*) FROM iori.operation_receipts WHERE environment_id = 'orders-env'`)
+		assertReservationCount(t, admin, 2, `SELECT count(*) FROM iori.audit_events WHERE environment_id = 'orders-env'`)
+		assertReservationCount(t, admin, 1, `SELECT count(*) FROM iori.spec_heads WHERE environment_id = 'orders-env' AND revision = 2`)
 	})
 }
 

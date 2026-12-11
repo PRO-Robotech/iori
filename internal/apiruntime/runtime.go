@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/PRO-Robotech/corelib/db"
@@ -23,12 +24,14 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apihttp"
 	"github.com/PRO-Robotech/iori/internal/apiserver"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kanameregistry"
 	"github.com/PRO-Robotech/iori/internal/maintenancehttp"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
 	"github.com/PRO-Robotech/iori/internal/regproof"
 	"github.com/PRO-Robotech/iori/internal/service"
+	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
@@ -76,6 +79,46 @@ type Config struct {
 	ScopedObservationSlots   []apigrpc.ScopedObservationSlot
 	ScopedObservationGuards  []apiserver.ScopedObservationGuard
 	ProjectionMetadataSlots  []apiserver.ProjectionMetadataSlot
+	DatabaseRequests         []DatabaseRequestAccess
+}
+
+// DatabaseRequestAccess enrolls one authenticated requester for one offered
+// class in one exact Environment. An empty actor account matches only a token
+// without an active account claim.
+type DatabaseRequestAccess struct {
+	AccountID      string `json:"accountId"`
+	ProjectID      string `json:"projectId"`
+	ApplicationID  string `json:"applicationId"`
+	EnvironmentID  string `json:"environmentId"`
+	ActorSubjectID string `json:"actorSubjectId"`
+	ActorClientID  string `json:"actorClientId"`
+	ActorAccountID string `json:"actorAccountId,omitempty"`
+	Class          string `json:"class"`
+}
+
+func databaseRequestAccess(configured []DatabaseRequestAccess) (func(access.Actor, store.Address, string) bool, error) {
+	approved := make(map[DatabaseRequestAccess]struct{}, len(configured))
+	for _, entry := range configured {
+		kind, subject, _ := strings.Cut(entry.ActorSubjectID, ":")
+		if (kind != "user" && kind != "service_account") || !jwsv1.ValidID(subject) || !jwsv1.ValidID(entry.ActorClientID) ||
+			!jwsv1.ValidID(entry.AccountID) || !jwsv1.ValidID(entry.ProjectID) ||
+			!jwsv1.ValidApplicationID(entry.ApplicationID) || !jwsv1.ValidEnvironmentID(entry.EnvironmentID) ||
+			(entry.ActorAccountID != "" && entry.ActorAccountID != entry.AccountID) ||
+			(kind == "service_account" && entry.ActorAccountID == "") || entry.Class != spec.DatabaseClassPostgresSmall {
+			return nil, errors.New("database requests require an exact environment, requester and supported class")
+		}
+		if _, duplicate := approved[entry]; duplicate {
+			return nil, errors.New("duplicate database request access enrollment")
+		}
+		approved[entry] = struct{}{}
+	}
+	return func(actor access.Actor, address store.Address, class string) bool {
+		_, allowed := approved[DatabaseRequestAccess{
+			AccountID: address.AccountID, ProjectID: address.ProjectID, ApplicationID: address.ApplicationID, EnvironmentID: address.EnvironmentID,
+			ActorSubjectID: actor.SubjectID, ActorClientID: actor.ClientID, ActorAccountID: actor.AccountID, Class: class,
+		}]
+		return allowed
+	}, nil
 }
 
 // TrustedBuildTransitionConfig separates physical owner proof keys and the

@@ -191,11 +191,12 @@ func selectedJob(q controllertarget.JobPlanQuery) (*ioriv1.ComponentSpec, error)
 		return nil, jobDenied("the current inventory does not contain the protected Job target")
 	}
 	current := q.Current
-	if current.GetRevision() != q.Gate.Pair.Revision || current.GetNormalizationVersion() != spec.Version3 ||
+	version := current.GetNormalizationVersion()
+	if current.GetRevision() != q.Gate.Pair.Revision || (version != spec.Version3 && version != spec.Version4) ||
 		len(current.ProtoReflect().GetUnknown()) != 0 {
 		return nil, jobDenied("the current snapshot differs from the selected Job revision")
 	}
-	normalized, err := spec.NormalizeV1(current.GetSpec(), spec.Version3)
+	normalized, err := spec.NormalizeV1(current.GetSpec(), version)
 	if err != nil || normalized.Digest != current.GetSpecDigest() || !proto.Equal(normalized.Spec, current.GetSpec()) ||
 		len(normalized.Spec.GetComponents()) != len(current.GetComponentFingerprints()) {
 		return nil, jobDenied("the selected Job snapshot differs from the saved specification")

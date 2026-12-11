@@ -125,10 +125,18 @@ message EnvBinding {
   string key = 4;
 }
 
+// Намерение заказать базу данных через выбранное предложение установки.
+message DatabaseRequest {
+  string id = 1;
+  string class = 2;
+}
+
 // Полная нормализованная декларация окружения. Допустимость полей зависит от kind компонента.
 message ApplicationSpec {
   string schema_version = 1;
   repeated ComponentSpec components = 2;
+  // Намерения в схеме 2. Готовность базы подтверждает её внешний владелец.
+  repeated DatabaseRequest database_requests = 3;
 }
 
 message ReplaceSpecInput {

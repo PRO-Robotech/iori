@@ -95,8 +95,9 @@ func EncodeSpec(spec *ioriv1.ApplicationSpec) ([]byte, error) {
 		return nil, inputError("cannot encode Iori application spec")
 	}
 	var document struct {
-		SchemaVersion string                       `json:"schemaVersion"`
-		Components    []map[string]json.RawMessage `json:"components"`
+		SchemaVersion    string                       `json:"schemaVersion"`
+		Components       []map[string]json.RawMessage `json:"components"`
+		DatabaseRequests []json.RawMessage            `json:"databaseRequests,omitempty"`
 	}
 	if err := json.Unmarshal(raw, &document); err != nil {
 		return nil, inputError("cannot encode Iori application spec")
