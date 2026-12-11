@@ -121,19 +121,25 @@ type CNPGWriterGuardConfig struct {
 type CNPGWriterGuard struct{ cfg CNPGWriterGuardConfig }
 
 func NewCNPGWriterGuard(cfg CNPGWriterGuardConfig) (*CNPGWriterGuard, error) {
-	if !observedNamespaceValid(cfg.Namespace) || !principal.MatchString(cfg.Writer.Username) || !jwsv1.ValidJTI(cfg.Writer.UID) ||
-		!cfg.APIServer.valid() || !objectName(cfg.VWCName) || !validCNPGWriterGuardWebhookName(cfg.WebhookName) || !cfg.Endpoint.valid() ||
+	if !validCNPGWriterGuardEnrollment(cfg) ||
 		len(cfg.LeasePublicKey) != ed25519.PublicKeySize || bytes.Equal(cfg.LeasePublicKey, make([]byte, ed25519.PublicKeySize)) ||
-		cfg.ReadVWC == nil || cfg.ReadLease == nil || cfg.Timeout <= 0 || cfg.Timeout > cnpgWriterGuardMaxExchange {
-		return nil, dborderowner.ErrInvalid
-	}
-	if cfg.Qualifier != (WriterIdentity{}) && (!qualifiedCNPGActor(cfg.Qualifier, cfg.Namespace.Namespace) ||
-		strings.HasSuffix(cfg.Qualifier.Username, ":default") || cfg.Qualifier.Username == cfg.Writer.Username ||
-		cfg.Qualifier.UID == cfg.Writer.UID || cfg.Qualifier.UID == cfg.Namespace.NamespaceUID) {
+		cfg.ReadLease == nil {
 		return nil, dborderowner.ErrInvalid
 	}
 	cfg.LeasePublicKey = bytes.Clone(cfg.LeasePublicKey)
 	return &CNPGWriterGuard{cfg}, nil
+}
+
+func validCNPGWriterGuardEnrollment(cfg CNPGWriterGuardConfig) bool {
+	if !observedNamespaceValid(cfg.Namespace) || !principal.MatchString(cfg.Writer.Username) || !jwsv1.ValidJTI(cfg.Writer.UID) ||
+		!cfg.APIServer.valid() || !objectName(cfg.VWCName) || !validCNPGWriterGuardWebhookName(cfg.WebhookName) || !cfg.Endpoint.valid() ||
+		cfg.ReadVWC == nil || cfg.Timeout <= 0 || cfg.Timeout > cnpgWriterGuardMaxExchange {
+		return false
+	}
+	qualifier := cfg.Qualifier
+	return qualifier == (WriterIdentity{}) || qualifiedCNPGActor(qualifier, cfg.Namespace.Namespace) &&
+		!strings.HasSuffix(qualifier.Username, ":default") && qualifier.Username != cfg.Writer.Username &&
+		qualifier.UID != cfg.Writer.UID && qualifier.UID != cfg.Namespace.NamespaceUID
 }
 
 // APIServer returns the authority the native writer must also pin.
@@ -204,17 +210,27 @@ func (g *CNPGWriterGuard) Confirm(ctx context.Context, namespace NamespaceTarget
 	}
 	ctx, cancelDeadline := context.WithDeadline(ctx, deadline)
 	defer cancelDeadline()
-	started := time.Now()
-	live, err := g.cfg.ReadVWC(ctx, CNPGWriterGuardVWCQuery{APIServer: g.cfg.APIServer, Name: g.cfg.VWCName, WebhookName: g.cfg.WebhookName})
-	finished := time.Now()
-	if err != nil || ctx.Err() != nil || live.APIServer != g.cfg.APIServer || !live.UniqueWebhookName ||
-		!freshMaterialRead(live.MeasuredAt, started, finished) || !finished.Before(deadline) {
+	object, err := g.readCurrentVWC(ctx)
+	if err != nil || !time.Now().Before(deadline) {
 		return time.Time{}, dborderowner.ErrUnavailable
 	}
-	if !g.matchesVWC(live.Object, lease) || ctx.Err() != nil || !time.Now().Before(deadline) {
+	if !g.matchesVWC(object, lease) || ctx.Err() != nil || !time.Now().Before(deadline) {
 		return time.Time{}, dborderowner.ErrDenied
 	}
 	return deadline, nil
+}
+
+func (g *CNPGWriterGuard) readCurrentVWC(ctx context.Context) ([]byte, error) {
+	if ctx.Err() != nil {
+		return nil, dborderowner.ErrUnavailable
+	}
+	started := time.Now()
+	live, err := g.cfg.ReadVWC(ctx, CNPGWriterGuardVWCQuery{APIServer: g.cfg.APIServer, Name: g.cfg.VWCName, WebhookName: g.cfg.WebhookName})
+	if err != nil || ctx.Err() != nil || live.APIServer != g.cfg.APIServer || !live.UniqueWebhookName ||
+		!freshMaterialRead(live.MeasuredAt, started, time.Now()) || len(live.Object) > maxReviewSize {
+		return nil, dborderowner.ErrUnavailable
+	}
+	return live.Object, nil
 }
 
 func validCNPGWriterGuardInterval(lease CNPGWriterGuardLease, deadline, now time.Time) bool {

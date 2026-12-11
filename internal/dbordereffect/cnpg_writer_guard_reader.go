@@ -41,18 +41,10 @@ func NewCNPGWriterGuardVWCReader(cfg CNPGWriterGuardVWCReaderConfig) (ReadCNPGWr
 		cfg.CAFile == "" || cfg.Timeout <= 0 || cfg.Timeout > cnpgWriterGuardMaxExchange || cfg.Credentials == nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	transport, err := ioriclient.NewSingleExchangeTransport(cfg.CAFile)
+	client, err := cnpgWriterGuardClient(cfg.Query.APIServer, cfg.CAFile)
 	if err != nil {
-		return nil, dborderowner.ErrInvalid
+		return nil, err
 	}
-	transport.TLSClientConfig.VerifyConnection = func(state tls.ConnectionState) error {
-		if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 ||
-			sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo) != cfg.Query.APIServer.SPKISHA256 {
-			return dborderowner.ErrUnavailable
-		}
-		return nil
-	}
-	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return func(ctx context.Context, query CNPGWriterGuardVWCQuery) (CNPGWriterGuardVWCRead, error) {
 		if ctx == nil || ctx.Err() != nil || query != cfg.Query {
 			return CNPGWriterGuardVWCRead{}, dborderowner.ErrUnavailable
@@ -65,6 +57,21 @@ func NewCNPGWriterGuardVWCReader(cfg CNPGWriterGuardVWCReaderConfig) (ReadCNPGWr
 		}
 		return readCNPGWriterGuardInventory(ctx, client, query, token)
 	}, nil
+}
+
+func cnpgWriterGuardClient(server CNPGWriterGuardAPIServer, caFile string) (*http.Client, error) {
+	transport, err := ioriclient.NewSingleExchangeTransport(caFile)
+	if err != nil {
+		return nil, dborderowner.ErrInvalid
+	}
+	transport.TLSClientConfig.VerifyConnection = func(state tls.ConnectionState) error {
+		if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 ||
+			sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo) != server.SPKISHA256 {
+			return dborderowner.ErrUnavailable
+		}
+		return nil
+	}
+	return &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, nil
 }
 
 func readCNPGWriterGuardInventory(ctx context.Context, client *http.Client, query CNPGWriterGuardVWCQuery,

@@ -133,7 +133,7 @@ func (c *CNPGQualificationCollector) Capture(ctx context.Context, request CNPGQu
 		return empty, dborderowner.ErrUnavailable
 	}
 	startedAt := time.Now().UTC()
-	auditID, response, err := c.postDryRun(ctx, uri, object.Object, token)
+	auditID, response, err := postCNPGDryRun(ctx, c.client, c.origin, uri, object.Object, token, http.StatusCreated)
 	finishedAt := time.Now().UTC()
 	if err != nil || ctx.Err() != nil || auditID == request.Nonce {
 		return empty, dborderowner.ErrUnavailable
@@ -162,8 +162,10 @@ func (c *CNPGQualificationCollector) Capture(ctx context.Context, request CNPGQu
 	return SignedCNPGQualificationCapture{Capture: capture, Signature: ed25519.Sign(c.signingKey, message)}, nil
 }
 
-func (c *CNPGQualificationCollector) postDryRun(ctx context.Context, uri string, body []byte, token string) (string, json.RawMessage, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.origin+uri, bytes.NewReader(body))
+func postCNPGDryRun(ctx context.Context, client *http.Client, origin, uri string, body []byte, token string,
+	wantStatus int,
+) (string, json.RawMessage, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+uri, bytes.NewReader(body))
 	if err != nil || request.URL.RequestURI() != uri {
 		return "", nil, dborderowner.ErrInvalid
 	}
@@ -172,7 +174,7 @@ func (c *CNPGQualificationCollector) postDryRun(ctx context.Context, uri string,
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Cache-Control", "no-store")
 	request.Header.Set("Authorization", "Bearer "+token)
-	response, err := c.client.Do(request)
+	response, err := client.Do(request)
 	if err != nil {
 		return "", nil, dborderowner.ErrUnavailable
 	}
@@ -180,7 +182,7 @@ func (c *CNPGQualificationCollector) postDryRun(ctx context.Context, uri string,
 	media, params, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	charset, hasCharset := params["charset"]
 	auditIDs := response.Header.Values("Audit-ID")
-	if response.StatusCode != http.StatusCreated || err != nil || media != "application/json" ||
+	if response.StatusCode != wantStatus || err != nil || media != "application/json" ||
 		len(response.Header.Values("Content-Type")) != 1 || (hasCharset && !strings.EqualFold(charset, "utf-8")) ||
 		len(response.Header.Values("Content-Encoding")) != 0 || response.ContentLength > maxReviewSize ||
 		len(auditIDs) != 1 || !jwsv1.ValidJTI(auditIDs[0]) {

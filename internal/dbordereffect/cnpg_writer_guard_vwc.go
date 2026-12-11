@@ -122,28 +122,36 @@ func cnpgWriterGuardVWCRevision(object map[string]any) (CNPGWriterGuardRevision,
 }
 
 func (g *CNPGWriterGuard) matchesVWC(raw []byte, lease CNPGWriterGuardLease) bool {
+	revision, err := g.verifyVWC(raw, lease.Probe.StartedAt)
+	return err == nil && revision == lease.Revision
+}
+
+func (g *CNPGWriterGuard) verifyVWC(raw []byte, activeBy time.Time) (CNPGWriterGuardRevision, error) {
 	object := jsonObject(raw)
 	revision, err := cnpgWriterGuardVWCRevision(object)
-	if err != nil || revision != lease.Revision {
-		return false
+	if err != nil {
+		return CNPGWriterGuardRevision{}, err
 	}
 	meta, _ := object["metadata"].(map[string]any)
 	created := auditTime(meta["creationTimestamp"])
-	if created.IsZero() || created.After(lease.Probe.StartedAt.Add(cnpgAuditClockSkew)) {
-		return false
+	if revision.Name != g.cfg.VWCName || created.IsZero() || created.After(activeBy.Add(cnpgAuditClockSkew)) {
+		return CNPGWriterGuardRevision{}, dborderowner.ErrDenied
 	}
 	hooks, _ := object["webhooks"].([]any)
 	var selected map[string]any
 	for _, item := range hooks {
 		hook, _ := item.(map[string]any)
-		if hook["name"] == lease.WebhookName {
+		if hook["name"] == g.cfg.WebhookName {
 			if selected != nil {
-				return false
+				return CNPGWriterGuardRevision{}, dborderowner.ErrDenied
 			}
 			selected = hook
 		}
 	}
-	return g.matchesWebhook(selected)
+	if !g.matchesWebhook(selected) {
+		return CNPGWriterGuardRevision{}, dborderowner.ErrDenied
+	}
+	return revision, nil
 }
 
 func (g *CNPGWriterGuard) matchesWebhook(hook map[string]any) bool {
