@@ -204,9 +204,12 @@ func (s *Store) Accept(ctx context.Context, admission Admission, proof []byte) (
 	})
 }
 
-// PinResources records the reconciler's independently observed resource UIDs.
+type orderWriteGuard func(context.Context, pgx.Tx, AcceptedOrder) error
+
+// pinResources records the reconciler's independently observed resource UIDs.
 // The admission attempt and pin are immutable. Names are not resource identity.
-func (s *Store) PinResources(ctx context.Context, key Key, attemptID string, resources Resources, proof []byte) (Resources, error) {
+func (s *Store) pinResources(ctx context.Context, observation ResourceAttestation, proof []byte, guard orderWriteGuard) (Resources, error) {
+	key, attemptID, resources := observation.Key, observation.AttemptID, observation.Resources
 	if err := s.authorize(key); err != nil {
 		return Resources{}, err
 	}
@@ -216,7 +219,6 @@ func (s *Store) PinResources(ctx context.Context, key Key, attemptID string, res
 	if resources.ClusterID != s.config.ClusterID || resources.NamespaceUID != s.config.NamespaceUID {
 		return Resources{}, ErrDenied
 	}
-	observation := ResourceAttestation{Key: key, AttemptID: attemptID, Resources: resources}
 	evidenceDigest, err := verifyEvidence(ctx, proof, func(evidence []byte) (bool, error) {
 		return s.config.VerifyResources(ctx, observation, evidence)
 	})
@@ -226,6 +228,9 @@ func (s *Store) PinResources(ctx context.Context, key Key, attemptID string, res
 	return transact(ctx, s, pgx.ReadWrite, func(tx pgx.Tx) (Resources, error) {
 		accepted, err := matchingAdmission(ctx, tx, key, attemptID)
 		if err != nil {
+			return Resources{}, err
+		}
+		if err := guard(ctx, tx, *accepted); err != nil {
 			return Resources{}, err
 		}
 		const insert = `INSERT INTO iori_db_order.resources
@@ -247,17 +252,16 @@ func (s *Store) PinResources(ctx context.Context, key Key, attemptID string, res
 	})
 }
 
-// Publish records the one initial logical version after the reconciler has
+// publish records the one initial logical version after the reconciler has
 // verified PostgreSQL and the physical Vault write for these same resources.
-func (s *Store) Publish(ctx context.Context, key Key, attemptID string, resources Resources, binding Binding, proof []byte) (Publication, error) {
+func (s *Store) publish(ctx context.Context, observation PublicationAttestation, proof []byte, guard orderWriteGuard) (Publication, error) {
+	key, attemptID, resources, binding := observation.Key, observation.AttemptID, observation.Resources, observation.Binding
 	if err := s.authorize(key); err != nil {
 		return Publication{}, err
 	}
-	if !jwsv1.ValidJTI(attemptID) || !resources.valid() || binding != s.config.expectedBinding(key) {
+	if !jwsv1.ValidJTI(attemptID) || !resources.valid() || binding != s.config.expectedBinding(key) || observation.Vault != s.config.Vault {
 		return Publication{}, ErrInvalid
 	}
-	observation := PublicationAttestation{ResourceAttestation: ResourceAttestation{Key: key, AttemptID: attemptID, Resources: resources},
-		Binding: binding, Vault: s.config.Vault}
 	evidenceDigest, err := verifyEvidence(ctx, proof, func(evidence []byte) (bool, error) {
 		return s.config.VerifyPublication(ctx, observation, evidence)
 	})
@@ -267,6 +271,9 @@ func (s *Store) Publish(ctx context.Context, key Key, attemptID string, resource
 	return transact(ctx, s, pgx.ReadWrite, func(tx pgx.Tx) (Publication, error) {
 		accepted, err := matchingAdmission(ctx, tx, key, attemptID)
 		if err != nil {
+			return Publication{}, err
+		}
+		if err := guard(ctx, tx, *accepted); err != nil {
 			return Publication{}, err
 		}
 		pinned, err := s.readResources(ctx, tx, *accepted)

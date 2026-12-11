@@ -28,6 +28,8 @@ import (
 //go:embed schema.sql
 var schemaSQL string
 
+func allowFixtureOrderWrite(context.Context, pgx.Tx, AcceptedOrder) error { return nil }
+
 func TestDatabaseOrderPostgres(t *testing.T) {
 	ctx := t.Context()
 	address := store.Address{AccountID: "account", ProjectID: "project", ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001"}
@@ -64,12 +66,14 @@ func TestDatabaseOrderPostgres(t *testing.T) {
 		return registry.Accept(ctx, input, fixtureProof("approval", input))
 	}
 	pin := func(key Key, attempt string, resources Resources) (Resources, error) {
-		return registry.PinResources(ctx, key, attempt, resources, fixtureProof("resource", ResourceAttestation{key, attempt, resources}))
+		observation := ResourceAttestation{key, attempt, resources}
+		return registry.pinResources(ctx, observation, fixtureProof("resource", observation), allowFixtureOrderWrite)
 	}
 	publish := func(key Key, attempt string, resources Resources, binding Binding) (Publication, error) {
-		return registry.Publish(ctx, key, attempt, resources, binding, fixtureProof("publication", PublicationAttestation{
+		observation := PublicationAttestation{
 			ResourceAttestation{key, attempt, resources}, binding, cfg.Vault,
-		}))
+		}
+		return registry.publish(ctx, observation, fixtureProof("publication", observation), allowFixtureOrderWrite)
 	}
 	checkError := func(err, want error) {
 		t.Helper()
@@ -140,7 +144,8 @@ func TestDatabaseOrderPostgres(t *testing.T) {
 	checkError(err, ErrNotFound)
 	_, err = pin(key, uid(7), resources)
 	checkError(err, ErrDenied)
-	_, err = registry.PinResources(ctx, key, accepted.AttemptID, resources, fixtureProof("approval", accepted.Admission))
+	observation := ResourceAttestation{key, accepted.AttemptID, resources}
+	_, err = registry.pinResources(ctx, observation, fixtureProof("approval", accepted.Admission), allowFixtureOrderWrite)
 	checkError(err, ErrDenied)
 	for range 2 {
 		pinned, err := pin(key, accepted.AttemptID, resources)
@@ -150,14 +155,15 @@ func TestDatabaseOrderPostgres(t *testing.T) {
 	}
 	wrongResources := resources
 	wrongResources.DatabaseUID = uid(8)
-	_, err = registry.PinResources(ctx, key, accepted.AttemptID, wrongResources,
-		fixtureProof("resource", ResourceAttestation{key, accepted.AttemptID, resources}))
+	_, err = registry.pinResources(ctx, ResourceAttestation{key, accepted.AttemptID, wrongResources},
+		fixtureProof("resource", observation), allowFixtureOrderWrite)
 	checkError(err, ErrDenied)
 	_, err = pin(key, accepted.AttemptID, wrongResources)
 	checkError(err, ErrConflict)
 	_, err = publish(key, accepted.AttemptID, wrongResources, binding)
 	checkError(err, ErrConflict)
-	_, err = registry.Publish(ctx, key, accepted.AttemptID, resources, binding, []byte("caller claims database is ready"))
+	_, err = registry.publish(ctx, PublicationAttestation{observation, binding, cfg.Vault},
+		[]byte("caller claims database is ready"), allowFixtureOrderWrite)
 	checkError(err, ErrDenied)
 	wrongBinding := binding
 	wrongBinding.Reference.Path = "database/data/account/staging-other/primary"
@@ -322,7 +328,7 @@ func verifyScopeIsolation(t *testing.T, registry *Store, foreignPool *pgxpool.Co
 	resources := Resources{ClusterID: cfg.ClusterID, NamespaceUID: cfg.NamespaceUID,
 		DatabaseClusterUID: uid(32), DatabaseUID: uid(33), RuntimeRoleUID: uid(34)}
 	resource := ResourceAttestation{foreign.Key, foreign.AttemptID, resources}
-	if _, err := other.PinResources(ctx, foreign.Key, foreign.AttemptID, resources, fixtureProof("resource", resource)); err != nil {
+	if _, err := other.pinResources(ctx, resource, fixtureProof("resource", resource), allowFixtureOrderWrite); err != nil {
 		t.Fatal(err)
 	}
 	binding, err := other.ExpectedBinding(foreign.Key)
@@ -330,7 +336,7 @@ func verifyScopeIsolation(t *testing.T, registry *Store, foreignPool *pgxpool.Co
 		t.Fatal(err)
 	}
 	publication := PublicationAttestation{resource, binding, cfg.Vault}
-	if _, err := other.Publish(ctx, foreign.Key, foreign.AttemptID, resources, binding, fixtureProof("publication", publication)); err != nil {
+	if _, err := other.publish(ctx, publication, fixtureProof("publication", publication), allowFixtureOrderWrite); err != nil {
 		t.Fatal(err)
 	}
 
