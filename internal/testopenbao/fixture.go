@@ -189,7 +189,7 @@ func policyRules(path, capabilities string) string {
 	return fmt.Sprintf("path %q { capabilities = [%s] }\n", path, capabilities)
 }
 
-func start(t *testing.T, binary string) *Fixture {
+func start(t *testing.T, binary string, options ...string) *Fixture {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -199,8 +199,8 @@ func start(t *testing.T, binary string) *Fixture {
 	_ = listener.Close()
 	dir := t.TempDir()
 	root := uuid.NewString()
-	command := exec.CommandContext(t.Context(), binary, "server", "-dev", "-dev-tls", "-dev-no-store-token",
-		"-dev-tls-cert-dir="+dir, "-dev-listen-address="+address)
+	args := []string{"server", "-dev", "-dev-tls", "-dev-no-store-token", "-dev-tls-cert-dir=" + dir, "-dev-listen-address=" + address}
+	command := exec.CommandContext(t.Context(), binary, append(args, options...)...)
 	command.Env = []string{"GOMAXPROCS=2", "GOMEMLIMIT=128MiB", "BAO_DEV_ROOT_TOKEN_ID=" + root}
 	if err := command.Start(); err != nil {
 		t.Fatalf("start isolated OpenBao 2.7.3: %v", err)
@@ -361,6 +361,11 @@ func (b *Fixture) admin(method, path string, input any) map[string]any {
 
 func (b *Fixture) call(method, path, token string, input any) (int, map[string]any) {
 	b.t.Helper()
+	return b.callWithHeaders(method, path, token, input, nil)
+}
+
+func (b *Fixture) callWithHeaders(method, path, token string, input any, headers http.Header) (int, map[string]any) {
+	b.t.Helper()
 	var raw []byte
 	if input != nil {
 		var err error
@@ -372,6 +377,9 @@ func (b *Fixture) call(method, path, token string, input any) (int, map[string]a
 	request, err := http.NewRequestWithContext(b.t.Context(), method, b.origin+"/v1/"+path, bytes.NewReader(raw))
 	if err != nil {
 		b.t.Fatal(err)
+	}
+	for name, values := range headers {
+		request.Header[name] = values
 	}
 	request.Header.Set("Content-Type", "application/json")
 	if token != "" {
