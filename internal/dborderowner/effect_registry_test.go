@@ -55,6 +55,9 @@ func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
 	if _, err := pin(observation); !errors.Is(err, ErrNotFound) || checked != 0 {
 		t.Fatalf("accepted an order with no native dispatches: checked=%d error=%v", checked, err)
 	}
+	if _, err := gate.FreezePlan(ctx, order); err != nil {
+		t.Fatal(err)
+	}
 	resolve := func(index int, operation EffectOperation) {
 		t.Helper()
 		permit := effectPermit(order, operation, 120+index*2)

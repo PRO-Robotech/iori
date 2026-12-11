@@ -116,6 +116,13 @@ func (r *EffectRegistry) verifyApplied(ctx context.Context, fact NativeEffectAtt
 		if current != effects {
 			return ErrConflict
 		}
+		_, _, providerPlan, err := r.fence.currentEffectPlan(ctx, order)
+		if err != nil {
+			return err
+		}
+		if providerPlan != current[0].Outcome.Intent.ProviderPlanDigest {
+			return ErrDenied
+		}
 		return nil
 	}, nil
 }
