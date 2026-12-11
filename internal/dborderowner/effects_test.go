@@ -275,7 +275,7 @@ func TestCanonicalDatabaseEffectPlan(t *testing.T) {
 
 func TestFrozenDatabaseEffectPlanPostgres(t *testing.T) {
 	ctx := t.Context()
-	owner, _, verifiers, _, scope := effectFenceFixture(t)
+	owner, peer, verifiers, wal, scope := effectFenceFixture(t)
 	var configState atomic.Int32
 	rotated := func(order EffectOrder) EffectPlan {
 		plan := effectTestPlan(order)
@@ -311,6 +311,12 @@ func TestFrozenDatabaseEffectPlanPostgres(t *testing.T) {
 		return gate.Consume(ctx, permit, EffectRequest{Intent: permit.Intent, RequestID: effectTestUID(uid)}, fixtureProof("permit", permit))
 	}
 	order := acceptEffectOrder(t, owner, scope, "primary", 50)
+	_, err = gate.FindFrozenPlan(ctx, order)
+	check(err, ErrNotFound)
+	foreign := order
+	foreign.Key.Scope = peer.config.Scope
+	_, err = gate.FindFrozenPlan(ctx, foreign)
+	check(err, ErrDenied)
 	cluster := effectPermit(order, CreateCluster, 52)
 	configState.Store(1)
 	_, err = gate.FreezePlan(ctx, order)
@@ -321,6 +327,13 @@ func TestFrozenDatabaseEffectPlanPostgres(t *testing.T) {
 	first, err := gate.FreezePlan(ctx, order)
 	if err != nil || first.Digest != cluster.Intent.ProviderPlanDigest || first.FrozenAt.IsZero() {
 		t.Fatalf("expected exact immutable plan: %+v (%v)", first, err)
+	}
+	wal.unavailable.Store(true)
+	unconfirmed, err := gate.FindFrozenPlan(ctx, order)
+	wal.unavailable.Store(false)
+	check(err, ErrUnavailable)
+	if unconfirmed.Digest != "" || !unconfirmed.FrozenAt.IsZero() || unconfirmed.Plan.Operations != nil {
+		t.Fatal("unconfirmed snapshot disclosed the frozen plan")
 	}
 	replay, err := gate.FreezePlan(ctx, order)
 	if err != nil || replay.Digest != first.Digest || replay.FrozenAt != first.FrozenAt || !slices.Equal(replay.Plan.Operations, first.Plan.Operations) {
@@ -352,6 +365,18 @@ func TestFrozenDatabaseEffectPlanPostgres(t *testing.T) {
 		t.Fatalf("rotated configuration hid the unresolved original effect: %+v (%v)", old, err)
 	}
 
+	drain, err := gate.Close(ctx, order, fixtureProof("close", order))
+	if err != nil || drain.ClosedAt.IsZero() || len(drain.Unresolved) != 1 {
+		t.Fatalf("could not close the order with its unresolved dispatch: %+v (%v)", drain, err)
+	}
+	configState.Store(1)
+	historical, err := gate.FindFrozenPlan(ctx, order)
+	if err != nil || historical.Plan.Order != order || historical.Digest != first.Digest ||
+		historical.FrozenAt != first.FrozenAt || !slices.Equal(historical.Plan.Operations, first.Plan.Operations) {
+		t.Fatalf("closed order lost its original provider evidence: %+v (%v)", historical, err)
+	}
+
+	configState.Store(2)
 	untouched := acceptEffectOrder(t, owner, scope, "untouched", 61)
 	closed, err := gate.Close(ctx, untouched, fixtureProof("close", untouched))
 	if err != nil || !closed.Drained() {
@@ -361,6 +386,8 @@ func TestFrozenDatabaseEffectPlanPostgres(t *testing.T) {
 	check(err, ErrDenied)
 	_, err = consume(effectPermitForPlan(rotated(untouched), CreateCluster, 63), 64)
 	check(err, ErrDenied)
+	_, err = gate.FindFrozenPlan(ctx, untouched)
+	check(err, ErrNotFound)
 
 	configState.Store(0)
 	during := acceptEffectOrder(t, owner, scope, "during-wal", 65)

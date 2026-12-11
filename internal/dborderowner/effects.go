@@ -305,6 +305,21 @@ func (f *EffectFence) FreezePlan(ctx context.Context, order EffectOrder) (Frozen
 	})
 }
 
+// FindFrozenPlan reads the original WAL-confirmed plan for native outcome
+// recovery. It remains available after closure and provider rotation.
+func (f *EffectFence) FindFrozenPlan(ctx context.Context, order EffectOrder) (FrozenEffectPlan, error) {
+	if err := f.authorize(order); err != nil {
+		return FrozenEffectPlan{}, err
+	}
+	return transact(ctx, f.store, pgx.ReadOnly, func(tx pgx.Tx) (FrozenEffectPlan, error) {
+		accepted, err := findEffectOrder(ctx, tx, order)
+		if err != nil {
+			return FrozenEffectPlan{}, err
+		}
+		return readFrozenEffectPlan(ctx, tx, accepted)
+	})
+}
+
 // Consume spends the exact permit at the physical request boundary. Only a
 // successful, WAL-confirmed result permits that request to continue. A repeat
 // cannot spend the same permit or send a second request for the operation.
