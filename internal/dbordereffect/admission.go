@@ -215,7 +215,7 @@ func (h *handler) evaluate(ctx context.Context, uid string, request map[string]a
 		return evidenceFailure(uid, err)
 	}
 	permit := signed.Permit
-	if permit.Intent != claim.Request.Intent || !jwsv1.ValidJTI(permit.ID) || !time.Now().Before(permit.ExpiresAt) ||
+	if permit.RequestID != uid || permit.Intent != claim.Request.Intent || !jwsv1.ValidJTI(permit.ID) || !time.Now().Before(permit.ExpiresAt) ||
 		!permit.ExpiresAt.Equal(permit.ExpiresAt.Truncate(time.Microsecond)) || len(signed.Proof) == 0 || len(signed.Proof) > maxProofSize {
 		return evidenceFailure(uid, nil)
 	}
@@ -247,7 +247,8 @@ func matchesPlan(target CreateTarget, writer WriterIdentity, body string, plan C
 }
 
 func sameDispatch(dispatch dborderowner.EffectDispatch, permit dborderowner.EffectPermit, uid, proofDigest string) bool {
-	return dispatch.Permit.ID == permit.ID && dispatch.Permit.Intent == permit.Intent && dispatch.Permit.ExpiresAt.Equal(permit.ExpiresAt) &&
+	return permit.RequestID == uid && dispatch.Permit.RequestID == uid && dispatch.Permit.ID == permit.ID &&
+		dispatch.Permit.Intent == permit.Intent && dispatch.Permit.ExpiresAt.Equal(permit.ExpiresAt) &&
 		dispatch.RequestID == uid && dispatch.ProofDigest == proofDigest && !dispatch.ConsumedAt.IsZero() &&
 		dispatch.ConsumedAt.Before(permit.ExpiresAt) && time.Now().Before(permit.ExpiresAt)
 }

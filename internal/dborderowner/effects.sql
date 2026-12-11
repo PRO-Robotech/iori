@@ -47,6 +47,10 @@ CREATE TABLE iori_db_order.effect_dispatches (
     request_id uuid NOT NULL,
     expires_at timestamptz NOT NULL,
     proof_digest text COLLATE "C" NOT NULL CHECK (proof_digest ~ '^sha256:[0-9a-f]{64}$'),
+    binding_payload_digest text COLLATE "C" NOT NULL CHECK (
+        (operation = 'create_binding' AND binding_payload_digest ~ '^sha256:[0-9a-f]{64}$')
+        OR (operation <> 'create_binding' AND binding_payload_digest = '')
+    ),
     consumed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id, operation),
     UNIQUE (installation_id, permit_id),
@@ -116,7 +120,7 @@ GRANT SELECT ON iori_db_order.effect_plans, iori_db_order.effect_dispatches, ior
 GRANT INSERT (installation_id, account_id, project_id, application_id, environment_id, attempt_id, provider_plan_digest, plan)
     ON iori_db_order.effect_plans TO iori_db_order_effect_runtime;
 GRANT INSERT (installation_id, account_id, project_id, application_id, environment_id, attempt_id, operation,
-    provider_plan_digest, target_digest, plan_digest, principal, principal_uid, permit_id, request_id, expires_at, proof_digest)
+    provider_plan_digest, target_digest, plan_digest, principal, principal_uid, permit_id, request_id, expires_at, proof_digest, binding_payload_digest)
     ON iori_db_order.effect_dispatches TO iori_db_order_effect_runtime;
 GRANT INSERT (installation_id, account_id, project_id, application_id, environment_id, attempt_id,
     operation, disposition, native_digest, proof_digest)

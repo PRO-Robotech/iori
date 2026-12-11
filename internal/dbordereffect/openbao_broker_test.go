@@ -48,7 +48,8 @@ func brokerConfig(server *httptest.Server) (OpenBaoBrokerConfig, dborderowner.Ef
 	cfg := OpenBaoBrokerConfig{
 		Scope: scope, Vault: vaultkv.Endpoint{Origin: server.URL, KVMount: "infra/binding", Namespace: "owner/fixture",
 			AuthMode: vaultkv.AuthProtectedOAuth}, VaultPathPrefix: brokerTestPrefix, RootCAs: roots, Timeout: 2 * time.Second,
-		Identity: OpenBaoBrokerIdentity{Principal: "fixture-publisher", UID: brokerTestUID(3)}, FingerprintKey: sha256.Sum256([]byte("fixture-key")),
+		Identity: OpenBaoBrokerIdentity{Principal: "fixture-publisher", UID: brokerTestUID(3)}, FingerprintKeyID: "fixture-key",
+		FingerprintKey: sha256.Sum256([]byte("fixture-key")),
 		ExpectedBinding: func(key dborderowner.Key) (dborderowner.Binding, error) {
 			if key != order.Key {
 				return dborderowner.Binding{}, dborderowner.ErrDenied
@@ -57,7 +58,8 @@ func brokerConfig(server *httptest.Server) (OpenBaoBrokerConfig, dborderowner.Ef
 		},
 		SignPermit: func(_ context.Context, claim OpenBaoBindingClaim) (SignedOpenBaoBindingPermit, error) {
 			return SignedOpenBaoBindingPermit{Permit: dborderowner.EffectPermit{Intent: claim.Request.Intent,
-				ID: brokerTestUID(4), ExpiresAt: time.Now().Add(time.Second).Truncate(time.Microsecond)}, Proof: []byte("fixture-proof")}, nil
+				ID: brokerTestUID(4), RequestID: claim.Request.RequestID, ExpiresAt: time.Now().Add(time.Second).Truncate(time.Microsecond)},
+				Proof: []byte("fixture-proof")}, nil
 		},
 		IssueCredential: func(_ context.Context, claim OpenBaoBindingClaim) (OpenBaoBindingCredential, error) {
 			return OpenBaoBindingCredential{Claim: claim, Token: brokerTestToken, ExpiresAt: time.Now().Add(time.Second)}, nil
@@ -76,7 +78,7 @@ func brokerFixture(t *testing.T, cfg OpenBaoBrokerConfig, order dborderowner.Eff
 	if err != nil {
 		t.Fatal(err)
 	}
-	binding, err := broker.Describe(order, brokerTestValues)
+	binding, err := broker.Describe(order)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,6 +89,17 @@ func brokerFixture(t *testing.T, cfg OpenBaoBrokerConfig, order dborderowner.Eff
 		op := binding
 		op.Operation = operation
 		plan.Operations = append(plan.Operations, op)
+	}
+	approvedDigest, err := broker.BindingPayloadDigest(order, brokerTestValues)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sign := cfg.SignPermit
+	broker.config.SignPermit = func(ctx context.Context, claim OpenBaoBindingClaim) (SignedOpenBaoBindingPermit, error) {
+		if claim.Request.Intent.BindingPayloadDigest != approvedDigest {
+			return SignedOpenBaoBindingPermit{}, dborderowner.ErrDenied
+		}
+		return sign(ctx, claim)
 	}
 	return broker
 }
@@ -265,24 +278,38 @@ func TestOpenBaoBrokerFingerprintBindsExactOrderAndOwnerKey(t *testing.T) {
 		return dborderowner.EffectDispatch{}, dborderowner.ErrDenied
 	}
 	broker := brokerFixture(t, cfg, order, consume)
-	first, err := broker.Describe(order, brokerTestValues)
+	first, err := broker.Describe(order)
 	if err != nil {
 		t.Fatal(err)
 	}
-	same, err := broker.Describe(order, brokerTestValues)
+	firstPayload, err := broker.BindingPayloadDigest(order, brokerTestValues)
+	if err != nil {
+		t.Fatal(err)
+	}
+	same, err := broker.Describe(order)
 	if err != nil || same != first {
 		t.Fatal("same approval produced different fingerprints")
 	}
 	order.DecisionID = brokerTestUID(55)
-	otherOrder, err := broker.Describe(order, brokerTestValues)
-	if err != nil || otherOrder.TargetDigest == first.TargetDigest || otherOrder.PlanDigest == first.PlanDigest {
-		t.Fatal("changed admission decision did not change both fingerprints")
+	otherOrder, err := broker.Describe(order)
+	if err != nil || otherOrder.TargetDigest == first.TargetDigest || otherOrder.PlanDigest != first.PlanDigest {
+		t.Fatal("changed admission decision did not change the exact target alone")
+	}
+	otherPayload, err := broker.BindingPayloadDigest(order, brokerTestValues)
+	if err != nil || otherPayload == firstPayload {
+		t.Fatal("changed admission decision did not change the payload fingerprint")
 	}
 	order.DecisionID = brokerTestUID(2)
+	cfg.FingerprintKeyID = "fixture-key-next"
 	cfg.FingerprintKey[0] ^= 0xff
-	rekeyed, err := brokerFixture(t, cfg, order, consume).Describe(order, brokerTestValues)
+	rotated := brokerFixture(t, cfg, order, consume)
+	rekeyed, err := rotated.Describe(order)
 	if err != nil || rekeyed.TargetDigest != first.TargetDigest || rekeyed.PlanDigest == first.PlanDigest {
-		t.Fatal("fingerprint was insensitive to the owner key")
+		t.Fatal("frozen template was insensitive to the owner key ID")
+	}
+	rotatedPayload, err := rotated.BindingPayloadDigest(order, brokerTestValues)
+	if err != nil || rotatedPayload == firstPayload {
+		t.Fatal("payload fingerprint was insensitive to the owner key")
 	}
 }
 

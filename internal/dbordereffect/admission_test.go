@@ -122,7 +122,7 @@ func fixtureConfig(t *testing.T, target CreateTarget, body []byte, op dborderown
 			t.Fatal("permit request lost approved native identity or plan binding")
 		}
 		ports.claim = claim
-		return SignedCreatePermit{Permit: dborderowner.EffectPermit{ID: uid(8), Intent: claim.Request.Intent,
+		return SignedCreatePermit{Permit: dborderowner.EffectPermit{ID: uid(8), RequestID: claim.Request.RequestID, Intent: claim.Request.Intent,
 			ExpiresAt: time.Now().Add(time.Minute).UTC().Truncate(time.Microsecond)}, Proof: []byte("exact-signed-proof")}, nil
 	}
 	cfg.Consume = func(_ context.Context, claim CreateClaim, permit SignedCreatePermit) (dborderowner.EffectDispatch, error) {

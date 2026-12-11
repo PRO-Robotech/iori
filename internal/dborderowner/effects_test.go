@@ -55,6 +55,7 @@ func TestDatabaseOrderEffectFencePostgres(t *testing.T) {
 		t.Fatalf("cannot bootstrap the installed plan: %+v (%v)", frozen, err)
 	}
 	for _, change := range []func(*EffectRequest){
+		func(r *EffectRequest) { r.RequestID = effectTestUID(15) },
 		func(r *EffectRequest) {
 			r.Intent.Order.Key.Scope.Address.EnvironmentID = peer.config.Scope.Address.EnvironmentID
 		},
@@ -90,10 +91,10 @@ func TestDatabaseOrderEffectFencePostgres(t *testing.T) {
 	}
 	start := make(chan struct{})
 	results := make(chan effectResult, 2)
-	for _, uid := range []string{effectTestUID(15), effectTestUID(16)} {
+	for range 2 {
 		go func() {
 			<-start
-			result, err := consume(permit, EffectRequest{Intent: permit.Intent, RequestID: uid})
+			result, err := consume(permit, request)
 			results <- effectResult{result, err}
 		}()
 	}
@@ -287,7 +288,9 @@ func TestFrozenDatabaseEffectPlanPostgres(t *testing.T) {
 	if err != nil || replay.Digest != first.Digest || replay.FrozenAt != first.FrozenAt || !slices.Equal(replay.Plan.Operations, first.Plan.Operations) {
 		t.Fatalf("freeze replay changed immutable plan: %+v (%v)", replay, err)
 	}
-	write, err := consume(cluster, 54)
+	_, err = consume(cluster, 54)
+	check(err, ErrDenied)
+	write, err := consume(cluster, 53)
 	if err != nil || write.Permit != cluster {
 		t.Fatalf("exact frozen Cluster descriptor denied: %+v (%v)", write, err)
 	}
@@ -370,9 +373,13 @@ func effectPermitForPlan(plan EffectPlan, operation EffectOperation, id int) Eff
 	planDigest, _ := CanonicalEffectPlanDigest(plan)
 	index := slices.IndexFunc(plan.Operations, func(row EffectDescriptor) bool { return row.Operation == operation })
 	descriptor := plan.Operations[index]
-	return EffectPermit{ID: effectTestUID(id), ExpiresAt: time.Now().UTC().Add(time.Minute).Truncate(time.Microsecond),
+	permit := EffectPermit{ID: effectTestUID(id), RequestID: effectTestUID(id + 1), ExpiresAt: time.Now().UTC().Add(time.Minute).Truncate(time.Microsecond),
 		Intent: EffectIntent{Order: plan.Order, Operation: operation, ProviderPlanDigest: planDigest, TargetDigest: descriptor.TargetDigest,
 			PlanDigest: descriptor.PlanDigest, Principal: descriptor.Principal, PrincipalUID: descriptor.PrincipalUID}}
+	if operation == CreateBinding {
+		permit.Intent.BindingPayloadDigest = digest([]byte("credential-bearing request fixture"))
+	}
+	return permit
 }
 
 func acceptEffectOrder(t *testing.T, registry *Store, scope Scope, request string, id int) EffectOrder {

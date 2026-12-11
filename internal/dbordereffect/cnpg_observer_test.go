@@ -46,7 +46,7 @@ func newObserverFixture(t *testing.T) *observerFixture {
 	f.plan = CreatePlan{Order: order, Operation: operation, Writer: writer,
 		TargetDigest: targetDigest, PlanDigest: planDigest, ProviderPlanDigest: providerDigest}
 	f.record.Dispatch = dborderowner.EffectDispatch{RequestID: uid(4), ConsumedAt: consumed,
-		Permit:      dborderowner.EffectPermit{ID: uid(8), Intent: intent, ExpiresAt: consumed.Add(time.Minute)},
+		Permit:      dborderowner.EffectPermit{ID: uid(8), RequestID: uid(4), Intent: intent, ExpiresAt: consumed.Add(time.Minute)},
 		ProofDigest: domainDigest("fixture/consumption", []byte("proof"))}
 	f.annotation, err = ConsumptionAuditValue(CreateClaim{Target: f.target,
 		Request: dborderowner.EffectRequest{Intent: intent, RequestID: f.record.Dispatch.RequestID}}, f.record.Dispatch)

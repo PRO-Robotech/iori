@@ -127,10 +127,19 @@ type EffectIntent struct {
 	PlanDigest         string
 	Principal          string
 	PrincipalUID       string
+	// BindingPayloadDigest commits to the final credential-bearing request.
+	// The frozen descriptor pins the binding template before CNPG runs.
+	BindingPayloadDigest string
 }
 
 func (i EffectIntent) valid() bool {
-	return workloaddelivery.ValidMaterialDigest(i.ProviderPlanDigest) && i.descriptor().valid()
+	if !workloaddelivery.ValidMaterialDigest(i.ProviderPlanDigest) || !i.descriptor().valid() {
+		return false
+	}
+	if i.Operation == CreateBinding {
+		return workloaddelivery.ValidMaterialDigest(i.BindingPayloadDigest)
+	}
+	return i.BindingPayloadDigest == ""
 }
 
 func (i EffectIntent) descriptor() EffectDescriptor {
@@ -140,6 +149,7 @@ func (i EffectIntent) descriptor() EffectDescriptor {
 
 type EffectPermit struct {
 	ID        string
+	RequestID string
 	Intent    EffectIntent
 	ExpiresAt time.Time
 }
@@ -294,7 +304,8 @@ func (f *EffectFence) Consume(ctx context.Context, permit EffectPermit, request 
 		return EffectDispatch{}, ErrInvalid
 	}
 	now := time.Now()
-	if permit.Intent != request.Intent || !now.Before(permit.ExpiresAt) || permit.ExpiresAt.After(now.Add(f.verifiers.MaxPermitLifetime)) {
+	if permit.RequestID != request.RequestID || permit.Intent != request.Intent || !now.Before(permit.ExpiresAt) ||
+		permit.ExpiresAt.After(now.Add(f.verifiers.MaxPermitLifetime)) {
 		return EffectDispatch{}, ErrDenied
 	}
 	ctx, cancel := context.WithDeadline(ctx, permit.ExpiresAt)
@@ -331,12 +342,26 @@ func (f *EffectFence) Consume(ctx context.Context, permit EffectPermit, request 
 		if frozen.Digest != fingerprint || !frozen.Plan.matches(permit.Intent) {
 			return EffectDispatch{}, ErrDenied
 		}
+		if permit.Intent.Operation == CreateBinding {
+			if _, err := appliedOrderEffects(ctx, tx, accepted, false); err != nil {
+				return EffectDispatch{}, err
+			}
+			resources, err := f.store.readResources(ctx, tx, accepted)
+			if err != nil {
+				return EffectDispatch{}, err
+			}
+			if resources == nil {
+				return EffectDispatch{}, ErrNotFound
+			}
+		}
 		const insert = `INSERT INTO iori_db_order.effect_dispatches (` + scopeColumns + `, attempt_id, operation,
-			provider_plan_digest, target_digest, plan_digest, principal, principal_uid, permit_id, request_id, expires_at, proof_digest)
-			SELECT $1,$2,$3,$4,$5,$6::text::uuid,$7,$8,$9,$10,$11,$12::text::uuid,$13::text::uuid,$14::text::uuid,$15::timestamptz,$16
+			provider_plan_digest, target_digest, plan_digest, principal, principal_uid, permit_id, request_id, expires_at, proof_digest,
+			binding_payload_digest)
+			SELECT $1,$2,$3,$4,$5,$6::text::uuid,$7,$8,$9,$10,$11,$12::text::uuid,$13::text::uuid,$14::text::uuid,$15::timestamptz,$16,$17
 			WHERE pg_catalog.clock_timestamp() < $15::timestamptz ON CONFLICT DO NOTHING RETURNING consumed_at`
 		args := append(attemptArgs(accepted), string(permit.Intent.Operation), fingerprint, permit.Intent.TargetDigest,
-			permit.Intent.PlanDigest, permit.Intent.Principal, permit.Intent.PrincipalUID, permit.ID, request.RequestID, permit.ExpiresAt.UTC(), evidence)
+			permit.Intent.PlanDigest, permit.Intent.Principal, permit.Intent.PrincipalUID, permit.ID, request.RequestID, permit.ExpiresAt.UTC(), evidence,
+			permit.Intent.BindingPayloadDigest)
 		dispatch := EffectDispatch{Permit: permit, RequestID: request.RequestID, ProofDigest: evidence}
 		err = tx.QueryRow(ctx, insert, args...).Scan(&dispatch.ConsumedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -548,14 +573,15 @@ func readFrozenEffectPlan(ctx context.Context, tx pgx.Tx, accepted AcceptedOrder
 
 func readEffectDispatch(ctx context.Context, tx pgx.Tx, accepted AcceptedOrder, op EffectOperation) (EffectDispatch, error) {
 	const query = `SELECT provider_plan_digest, target_digest, plan_digest, principal, principal_uid::text,
-		permit_id::text, request_id::text, expires_at, proof_digest, consumed_at
+		permit_id::text, request_id::text, expires_at, proof_digest, consumed_at, binding_payload_digest
 		FROM iori_db_order.effect_dispatches WHERE ` + effectPredicate
 	var dispatch EffectDispatch
 	dispatch.Permit.Intent.Order = EffectOrder{Key: accepted.Key, AttemptID: accepted.AttemptID, DecisionID: accepted.DecisionID}
 	dispatch.Permit.Intent.Operation = op
 	intent := &dispatch.Permit.Intent
 	err := tx.QueryRow(ctx, query, append(attemptArgs(accepted), string(op))...).Scan(&intent.ProviderPlanDigest, &intent.TargetDigest, &intent.PlanDigest,
-		&intent.Principal, &intent.PrincipalUID, &dispatch.Permit.ID, &dispatch.RequestID, &dispatch.Permit.ExpiresAt, &dispatch.ProofDigest, &dispatch.ConsumedAt)
+		&intent.Principal, &intent.PrincipalUID, &dispatch.Permit.ID, &dispatch.RequestID, &dispatch.Permit.ExpiresAt, &dispatch.ProofDigest,
+		&dispatch.ConsumedAt, &intent.BindingPayloadDigest)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return EffectDispatch{}, ErrNotFound
 	}
@@ -568,6 +594,7 @@ func readEffectDispatch(ctx context.Context, tx pgx.Tx, accepted AcceptedOrder, 
 	if err != nil || frozen.Digest != intent.ProviderPlanDigest || !frozen.Plan.matches(*intent) {
 		return EffectDispatch{}, ErrUnavailable
 	}
+	dispatch.Permit.RequestID = dispatch.RequestID
 	dispatch.ConsumedAt, dispatch.Permit.ExpiresAt = dispatch.ConsumedAt.UTC(), dispatch.Permit.ExpiresAt.UTC()
 	return dispatch, nil
 }

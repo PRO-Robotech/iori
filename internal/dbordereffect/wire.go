@@ -228,7 +228,7 @@ func AuditAnnotationKeyForRequest(uid string) string {
 // admission. The observer still verifies the completed native audit and UID.
 func ConsumptionAuditValue(claim CreateClaim, dispatch dborderowner.EffectDispatch) (string, error) {
 	intent := claim.Request.Intent
-	if dispatch.Permit.Intent != intent || dispatch.RequestID != claim.Request.RequestID ||
+	if dispatch.Permit.Intent != intent || dispatch.RequestID != claim.Request.RequestID || dispatch.Permit.RequestID != dispatch.RequestID ||
 		!jwsv1.ValidJTI(dispatch.RequestID) || !jwsv1.ValidJTI(dispatch.Permit.ID) ||
 		!workloaddelivery.ValidMaterialDigest(intent.ProviderPlanDigest) ||
 		!workloaddelivery.ValidMaterialDigest(dispatch.ProofDigest) || !workloaddelivery.ValidMaterialDigest(intent.PlanDigest) ||

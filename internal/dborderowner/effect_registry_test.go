@@ -58,6 +58,11 @@ func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
 	if _, err := gate.FreezePlan(ctx, order); err != nil {
 		t.Fatal(err)
 	}
+	bindingPermit := effectPermit(order, CreateBinding, 130)
+	bindingRequest := EffectRequest{Intent: bindingPermit.Intent, RequestID: bindingPermit.RequestID}
+	if _, err := gate.Consume(ctx, bindingPermit, bindingRequest, fixtureProof("permit", bindingPermit)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("permitted binding before CNPG outcomes: %v", err)
+	}
 	resolve := func(index int, operation EffectOperation) {
 		t.Helper()
 		permit := effectPermit(order, operation, 120+index*2)
@@ -76,6 +81,9 @@ func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
 	}
 	for index, operation := range [...]EffectOperation{CreateCluster, CreateDatabase, CreateMigrationRole, CreateRuntimeRole} {
 		resolve(index, operation)
+	}
+	if _, err := gate.Consume(ctx, bindingPermit, bindingRequest, fixtureProof("permit", bindingPermit)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("permitted binding before independently pinned resources: %v", err)
 	}
 	wrongObservation := observation
 	wrongObservation.Resources.DatabaseUID = effectTestUID(113)
@@ -102,6 +110,12 @@ func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
 		t.Fatalf("published before confirming the exact KV CREATE: checked=%d error=%v", checked, err)
 	}
 	resolve(4, CreateBinding)
+	otherBindingPermit := effectPermit(order, CreateBinding, 132)
+	otherBindingPermit.Intent.BindingPayloadDigest = digest([]byte("replacement credential body"))
+	otherRequest := EffectRequest{Intent: otherBindingPermit.Intent, RequestID: otherBindingPermit.RequestID}
+	if _, err := gate.Consume(ctx, otherBindingPermit, otherRequest, fixtureProof("permit", otherBindingPermit)); !errors.Is(err, ErrConflict) {
+		t.Fatalf("permitted a second credential body for the same binding: %v", err)
+	}
 	closeOnVerify = true
 	if _, err := publish(); !errors.Is(err, ErrDenied) {
 		t.Fatalf("published after a concurrent closure: %v", err)

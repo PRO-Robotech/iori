@@ -33,6 +33,7 @@ const (
 	maxOpenBaoBindingRequest = 128 << 10
 	maxOpenBaoBindingToken   = 16 << 10
 	maxOpenBaoBindingTTL     = 30 * time.Second
+	bindingTemplate          = `{"options":{"cas":0},"data":{"ca":"string","dsn":"string"}}`
 	// OpenBaoEffectRequestHeader carries the broker-generated WAL request UID.
 	// Configure the native audit device to record this header for independent
 	// outcome correlation. This header conveys no authorization.
@@ -94,22 +95,23 @@ type OpenBaoBindingReceipt struct {
 
 // OpenBaoBrokerConfig enrolls one environment and one active OpenBao origin.
 // ExpectedBinding is the enrolled registry's path resolver. CurrentPlan comes
-// from independently approved inputs and excludes the incoming credential
-// payload. FingerprintKey is an owner-only random key pinned across planning
-// and execution for this plan. Only the dedicated publisher uses this broker.
+// from independently approved inputs. SignPermit authorizes the late payload
+// fingerprint against independently proven CNPG credential material. The
+// fingerprint key belongs to the owner and its exact credential authority.
 type OpenBaoBrokerConfig struct {
-	Scope           dborderowner.Scope
-	Vault           vaultkv.Endpoint
-	VaultPathPrefix string
-	RootCAs         *x509.CertPool
-	Timeout         time.Duration
-	Identity        OpenBaoBrokerIdentity
-	FingerprintKey  [sha256.Size]byte
-	ExpectedBinding func(dborderowner.Key) (dborderowner.Binding, error)
-	CurrentPlan     func(context.Context, dborderowner.EffectOrder) (dborderowner.EffectPlan, error)
-	SignPermit      func(context.Context, OpenBaoBindingClaim) (SignedOpenBaoBindingPermit, error)
-	IssueCredential func(context.Context, OpenBaoBindingClaim) (OpenBaoBindingCredential, error)
-	Fence           *dborderowner.EffectFence
+	Scope            dborderowner.Scope
+	Vault            vaultkv.Endpoint
+	VaultPathPrefix  string
+	RootCAs          *x509.CertPool
+	Timeout          time.Duration
+	Identity         OpenBaoBrokerIdentity
+	FingerprintKeyID string
+	FingerprintKey   [sha256.Size]byte
+	ExpectedBinding  func(dborderowner.Key) (dborderowner.Binding, error)
+	CurrentPlan      func(context.Context, dborderowner.EffectOrder) (dborderowner.EffectPlan, error)
+	SignPermit       func(context.Context, OpenBaoBindingClaim) (SignedOpenBaoBindingPermit, error)
+	IssueCredential  func(context.Context, OpenBaoBindingClaim) (OpenBaoBindingCredential, error)
+	Fence            *dborderowner.EffectFence
 }
 
 type consumeOpenBaoBindingPermit func(context.Context, dborderowner.EffectPermit, dborderowner.EffectRequest, []byte) (dborderowner.EffectDispatch, error)
@@ -138,6 +140,7 @@ func newOpenBaoBroker(cfg OpenBaoBrokerConfig, consume consumeOpenBaoBindingPerm
 		mount != cfg.Vault.KVMount || mountFirst == "identity" || mountFirst == "cubbyhole" ||
 		!strings.HasPrefix(cfg.VaultPathPrefix, dataPrefix) || len(cfg.VaultPathPrefix) <= len(dataPrefix) || !validBindingCoordinate(cfg.Vault, probe) ||
 		!validBindingScope(cfg.Scope) || !openBaoBrokerPrincipal.MatchString(cfg.Identity.Principal) || !jwsv1.ValidJTI(cfg.Identity.UID) ||
+		!jwsv1.ValidID(cfg.FingerprintKeyID) ||
 		cfg.FingerprintKey == ([sha256.Size]byte{}) || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) ||
 		cfg.Timeout <= 0 || cfg.ExpectedBinding == nil || cfg.CurrentPlan == nil || cfg.SignPermit == nil || cfg.IssueCredential == nil || consume == nil {
 		return nil, dborderowner.ErrInvalid
@@ -151,12 +154,26 @@ func newOpenBaoBroker(cfg OpenBaoBrokerConfig, consume consumeOpenBaoBindingPerm
 	return &OpenBaoBroker{config: cfg, origin: *parsed, client: openBaoBindingClient(cfg), consume: consume}, nil
 }
 
-// Describe gives the approved plan builder the descriptor for the approved
-// values and the exact registry route. It performs no authorization or write.
-func (b *OpenBaoBroker) Describe(order dborderowner.EffectOrder, values OpenBaoBindingValues) (dborderowner.EffectDescriptor, error) {
-	_, descriptor, body, err := b.prepare(order, values)
-	clear(body)
+// Describe gives the plan builder the binding template and exact registry
+// route. Both are available before CNPG generates credentials.
+func (b *OpenBaoBroker) Describe(order dborderowner.EffectOrder) (dborderowner.EffectDescriptor, error) {
+	_, descriptor, err := b.prepare(order)
 	return descriptor, err
+}
+
+// BindingPayloadDigest is used by the signing authority with independently
+// obtained credential material for the approved native database and CA.
+func (b *OpenBaoBroker) BindingPayloadDigest(order dborderowner.EffectOrder, values OpenBaoBindingValues) (string, error) {
+	_, descriptor, err := b.prepare(order)
+	if err != nil {
+		return "", err
+	}
+	body, err := bindingBody(values)
+	if err != nil {
+		return "", err
+	}
+	defer clear(body)
+	return b.payloadDigest(descriptor.TargetDigest, body), nil
 }
 
 // Write sends one CAS=0 POST only after a fresh, exact WAL-confirmed dispatch.
@@ -167,7 +184,11 @@ func (b *OpenBaoBroker) Write(ctx context.Context, order dborderowner.EffectOrde
 	if ctx.Err() != nil {
 		return OpenBaoBindingReceipt{}, dborderowner.ErrUnavailable
 	}
-	target, descriptor, body, err := b.prepare(order, values)
+	target, descriptor, err := b.prepare(order)
+	if err != nil {
+		return OpenBaoBindingReceipt{}, err
+	}
+	body, err := bindingBody(values)
 	if err != nil {
 		return OpenBaoBindingReceipt{}, err
 	}
@@ -187,10 +208,10 @@ func (b *OpenBaoBroker) Write(ctx context.Context, order dborderowner.EffectOrde
 	claim := OpenBaoBindingClaim{Target: target, Request: dborderowner.EffectRequest{RequestID: id.String(),
 		Intent: dborderowner.EffectIntent{Order: order, Operation: descriptor.Operation, ProviderPlanDigest: planDigest,
 			TargetDigest: descriptor.TargetDigest, PlanDigest: descriptor.PlanDigest, Principal: descriptor.Principal,
-			PrincipalUID: descriptor.PrincipalUID}}}
+			PrincipalUID: descriptor.PrincipalUID, BindingPayloadDigest: b.payloadDigest(descriptor.TargetDigest, body)}}}
 	signed, err := b.config.SignPermit(ctx, claim)
 	permit := signed.Permit
-	if err != nil || ctx.Err() != nil || permit.Intent != claim.Request.Intent || !jwsv1.ValidJTI(permit.ID) ||
+	if err != nil || ctx.Err() != nil || permit.RequestID != claim.Request.RequestID || permit.Intent != claim.Request.Intent || !jwsv1.ValidJTI(permit.ID) ||
 		!time.Now().Before(permit.ExpiresAt) || !permit.ExpiresAt.Equal(permit.ExpiresAt.Truncate(time.Microsecond)) ||
 		len(signed.Proof) == 0 || len(signed.Proof) > maxProofSize {
 		return OpenBaoBindingReceipt{}, bindingPortError(err)
@@ -224,22 +245,18 @@ func (b *OpenBaoBroker) Write(ctx context.Context, order dborderowner.EffectOrde
 	return b.postBinding(request, claim.Request.RequestID)
 }
 
-func (b *OpenBaoBroker) prepare(order dborderowner.EffectOrder, values OpenBaoBindingValues) (OpenBaoBindingTarget, dborderowner.EffectDescriptor, []byte, error) {
+func (b *OpenBaoBroker) prepare(order dborderowner.EffectOrder) (OpenBaoBindingTarget, dborderowner.EffectDescriptor, error) {
 	if order.Key.Scope != b.config.Scope || !dnsLabel.MatchString(order.Key.RequestID) ||
 		!jwsv1.ValidJTI(order.AttemptID) || !jwsv1.ValidJTI(order.DecisionID) {
-		return OpenBaoBindingTarget{}, dborderowner.EffectDescriptor{}, nil, dborderowner.ErrDenied
+		return OpenBaoBindingTarget{}, dborderowner.EffectDescriptor{}, dborderowner.ErrDenied
 	}
 	binding, err := b.config.ExpectedBinding(order.Key)
 	if err != nil {
-		return OpenBaoBindingTarget{}, dborderowner.EffectDescriptor{}, nil, bindingPortError(err)
+		return OpenBaoBindingTarget{}, dborderowner.EffectDescriptor{}, bindingPortError(err)
 	}
 	if !bindingSourceID.MatchString(binding.SourceID) || binding.LogicalVersion != "initial" ||
 		binding.Reference.Path != b.config.VaultPathPrefix+"/"+binding.SourceID || !validBindingCoordinate(b.config.Vault, binding.Reference) {
-		return OpenBaoBindingTarget{}, dborderowner.EffectDescriptor{}, nil, dborderowner.ErrDenied
-	}
-	body, err := bindingBody(values)
-	if err != nil {
-		return OpenBaoBindingTarget{}, dborderowner.EffectDescriptor{}, nil, err
+		return OpenBaoBindingTarget{}, dborderowner.EffectDescriptor{}, dborderowner.ErrDenied
 	}
 	target := OpenBaoBindingTarget{Vault: b.config.Vault, Binding: binding}
 	a := order.Key.Scope.Address
@@ -248,12 +265,17 @@ func (b *OpenBaoBroker) prepare(order dborderowner.EffectOrder, values OpenBaoBi
 		binding.SourceID, binding.LogicalVersion, binding.Reference.Path, binding.Reference.Version, http.MethodPost}
 	raw, _ := json.Marshal(coordinates)
 	targetDigest := domainDigest("iori/database/openbao/initial-target/v1", raw)
+	descriptor := dborderowner.EffectDescriptor{Operation: dborderowner.CreateBinding, TargetDigest: targetDigest,
+		PlanDigest: domainDigest("iori/database/openbao/initial-template/v1", []byte(b.config.FingerprintKeyID+"\x00"+bindingTemplate)),
+		Principal:  b.config.Identity.Principal, PrincipalUID: b.config.Identity.UID}
+	return target, descriptor, nil
+}
+
+func (b *OpenBaoBroker) payloadDigest(targetDigest string, body []byte) string {
 	mac := hmac.New(sha256.New, b.config.FingerprintKey[:])
 	_, _ = mac.Write([]byte("iori/database/openbao/initial-body/v1\x00" + targetDigest + "\x00"))
 	_, _ = mac.Write(body)
-	descriptor := dborderowner.EffectDescriptor{Operation: dborderowner.CreateBinding, TargetDigest: targetDigest,
-		PlanDigest: fmt.Sprintf("sha256:%x", mac.Sum(nil)), Principal: b.config.Identity.Principal, PrincipalUID: b.config.Identity.UID}
-	return target, descriptor, body, nil
+	return fmt.Sprintf("sha256:%x", mac.Sum(nil))
 }
 
 func bindingBody(values OpenBaoBindingValues) ([]byte, error) {
