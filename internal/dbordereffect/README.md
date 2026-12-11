@@ -14,6 +14,10 @@ Enroll one service token role for the exact initial binding. The token has one u
 
 Provide three separate short-lived identities. The first can create tokens through the enrolled role, the second can check the resulting accessor, and the third can hash inputs on the enrolled audit device. Pin the active OpenBao origin, CA and server public key, the KV mount identity and the audit device epoch. Verify the native ACL, role and audit enrollment independently of the request. Keep the three identities inside the owner boundary. Only the broker receives the one-use binding token, after the owner confirms both the reserved mint and attested native result through WAL.
 
+## Recovery of the initial binding
+
+Use `NewOpenBaoBindingReconciler` after the four CNPG effects and the resource pin. It first reads the WAL-confirmed dispatch. When the order has no dispatch, it obtains the generated credentials inside the owner and submits one fenced CAS0 write. When a dispatch already exists, it recovers the same request through independent audit and current read-back. An uncertain write or resolution can be retried by running reconciliation again against the existing journal. Publication requires its own exact, verified attestation and remains an explicit next operation.
+
 ## OpenBao binding audit timing
 
 Enroll the broker's `AuditClock` for the observer's exact audit source and the same `AuditClockUncertainty`. Set measured bounds for how early or late the native request audit timestamp can be relative to the broker's monotonic progression, including clock offset, drift and timestamp precision. Enroll a positive `MaxSendToAudit` covering the last broker time check through the creation of the native request audit timestamp, including transport and native authentication.
