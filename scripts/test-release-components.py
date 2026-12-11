@@ -1465,6 +1465,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         policy, deployment, public, private = json.loads(result.stdout)["items"]
         self.assertEqual([resource["kind"] for resource in (policy, deployment, public, private)],
                          ["NetworkPolicy", "Deployment", "Service", "Service"])
+        self.assertEqual(deployment["spec"]["replicas"], 2)
         template = deployment["spec"]["template"]
         pod = template["spec"]
         container, = pod["containers"]
@@ -1513,6 +1514,53 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(policy["spec"], {
             "podSelector": deployment["spec"]["selector"], "policyTypes": ["Ingress"], "ingress": [],
         })
+
+    def test_api_production_ha_reserves_capacity_and_spreads_the_protected_deployment(self):
+        common = (
+            "--secret", "api-material-v7", "--name", "api-green",
+            "--public-peer", "edge:app=iori-ingress", "--private-peer", "controllers:app=iori-controller",
+            "--projection-authority-peer", "projection:app=iori-projection",
+        )
+        default = self.render("api", *common)
+        self.assertEqual(default.returncode, 0, default.stderr)
+        baseline = json.loads(default.stdout)["items"]
+        for flags, replicas in (((), 3), (("--replicas", "3"), 3), (("--replicas", "9"), 9)):
+            with self.subTest(replicas=replicas, selection=flags):
+                result = self.render("api", *common, "--profile", "production-ha", *flags)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                items = json.loads(result.stdout)["items"]
+                policy, deployment, *services, budget = items
+                self.assertEqual(policy, baseline[0])
+                self.assertEqual(services, baseline[2:])
+                spec = deployment["spec"]
+                pod = spec["template"]["spec"]
+                self.assertEqual(spec["replicas"], replicas)
+                self.assertEqual(spec["strategy"], baseline[1]["spec"]["strategy"])
+                self.assertEqual(pod.pop("topologySpreadConstraints"), [{
+                    "maxSkew": 1, "minDomains": 3, "topologyKey": "topology.kubernetes.io/zone",
+                    "whenUnsatisfiable": "DoNotSchedule", "nodeTaintsPolicy": "Honor",
+                    "labelSelector": spec["selector"], "matchLabelKeys": ["pod-template-hash"],
+                }])
+                self.assertEqual(pod["containers"][0]["resources"], {
+                    "requests": {"cpu": "4", "memory": "4Gi"},
+                    "limits": {"cpu": "4", "memory": "4Gi"},
+                })
+                baseline_pod = baseline[1]["spec"]["template"]["spec"]
+                pod["containers"][0]["resources"] = baseline_pod["containers"][0]["resources"]
+                self.assertEqual(pod, baseline_pod)
+                self.assertEqual(budget, {
+                    "apiVersion": "policy/v1", "kind": "PodDisruptionBudget", "metadata": deployment["metadata"],
+                    "spec": {"maxUnavailable": 1, "selector": spec["selector"]},
+                })
+
+    def test_api_production_ha_rejects_replica_counts_outside_supported_range(self):
+        for replicas in ("2", "10"):
+            with self.subTest(replicas=replicas):
+                result = self.render("api", "--secret", "api-material", "--profile", "production-ha",
+                                     "--replicas", replicas)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("production-ha requires 3 to 9 API replicas", result.stderr)
+                self.assertEqual(result.stdout, "")
 
     def test_api_limits_each_ingress_port_to_exact_peers_and_maintenance_has_no_service(self):
         result = self.render(

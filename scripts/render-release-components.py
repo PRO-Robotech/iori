@@ -472,6 +472,19 @@ def protected_workload_service(args, revision, digest):
     return resources
 
 
+def topology_spread(selector, topology_key, minimum_domains):
+    return {
+        "maxSkew": 1,
+        "minDomains": minimum_domains,
+        "topologyKey": topology_key,
+        "whenUnsatisfiable": "DoNotSchedule",
+        "nodeTaintsPolicy": "Honor",
+        "labelSelector": selector,
+        # Keep replicas of the incoming ReplicaSet spread during a rolling update.
+        "matchLabelKeys": ["pod-template-hash"],
+    }
+
+
 def api_service(args, revision, digest):
     ports = API_SERVICE_PORTS
     if args.projection_authority_peer:
@@ -489,10 +502,22 @@ def api_service(args, revision, digest):
     })
     container = pod["containers"][0]
     container["args"].append("--kubernetes")
-    container["resources"] = {
-        "requests": {"cpu": "100m", "memory": "128Mi"},
-        "limits": {"cpu": "1", "memory": "512Mi"},
-    }
+    if args.profile == "production-ha":
+        capacity = {"cpu": "4", "memory": "4Gi"}
+        container["resources"] = {"requests": capacity, "limits": capacity}
+        selector = deployment["spec"]["selector"]
+        pod["topologySpreadConstraints"] = [topology_spread(selector, "topology.kubernetes.io/zone", 3)]
+        resources["items"].append({
+            "apiVersion": "policy/v1",
+            "kind": "PodDisruptionBudget",
+            "metadata": deployment["metadata"],
+            "spec": {"maxUnavailable": 1, "selector": selector},
+        })
+    else:
+        container["resources"] = {
+            "requests": {"cpu": "100m", "memory": "128Mi"},
+            "limits": {"cpu": "1", "memory": "512Mi"},
+        }
     container["ports"].append({"name": "ops", "containerPort": 8081, "protocol": "TCP"})
     if args.with_maintenance:
         container["ports"].append({"name": "maintenance", "containerPort": 10443, "protocol": "TCP"})
@@ -628,16 +653,9 @@ def wal_owner(args, revision, digest):
     deployment = resources["items"][0]
     spec = deployment["spec"]
     if args.replicas > 1:
-        spec["template"]["spec"]["topologySpreadConstraints"] = [{
-            "maxSkew": 1,
-            "minDomains": 2,
-            "topologyKey": "kubernetes.io/hostname",
-            "whenUnsatisfiable": "DoNotSchedule",
-            "nodeTaintsPolicy": "Honor",
-            "labelSelector": spec["selector"],
-            # Count each ReplicaSet separately so replacement Pods stay spread after a rollout.
-            "matchLabelKeys": ["pod-template-hash"],
-        }]
+        spec["template"]["spec"]["topologySpreadConstraints"] = [
+            topology_spread(spec["selector"], "kubernetes.io/hostname", 2),
+        ]
     resources["items"].append({
         "apiVersion": "policy/v1",
         "kind": "PodDisruptionBudget",
@@ -681,7 +699,10 @@ def main():
     api_parser = subparsers.add_parser("api", help="render the API Deployment, isolated ClusterIP Services and ingress policy")
     api_parser.add_argument("--name", type=lambda value: service_name(value, 63 - len("-private")), default=API,
                             help="public Service and Deployment name, up to 55 characters")
-    api_parser.add_argument("--replicas", type=replica_count, default=2, help="number of replicas (default: 2)")
+    api_parser.add_argument("--profile", choices=("default", "production-ha"), default="default",
+                            help="API placement and capacity profile")
+    api_parser.add_argument("--replicas", type=replica_count,
+                            help="number of replicas (default: 2, or 3 for production-ha)")
     for lane in ("public", "private"):
         api_parser.add_argument(f"--{lane}-peer", type=network_peer, action="append", default=[],
                                 metavar="NAMESPACE:LABEL=VALUE", help=f"allow a pod selector to reach the {lane} listener")
@@ -914,10 +935,15 @@ def main():
     effect_parsers = {"workload-effect-owner": workload_effect_parser, "job-effect-owner": job_effect_parser}
     if args.operation in effect_parsers and bool(args.service_account) != bool(args.kubernetes_token_audience):
         effect_parsers[args.operation].error("--service-account and --kubernetes-token-audience must be set together")
-    if args.operation == "api" and args.projection_authority_peer:
-        if len(args.name) > 63 - len("-projection"):
-            api_parser.error("--name must fit the projection authority Service name")
-        args.minimum_release_version = 21
+    if args.operation == "api":
+        if args.replicas is None:
+            args.replicas = 3 if args.profile == "production-ha" else 2
+        if args.profile == "production-ha" and not 3 <= args.replicas <= 9:
+            api_parser.error("production-ha requires 3 to 9 API replicas")
+        if args.projection_authority_peer:
+            if len(args.name) > 63 - len("-projection"):
+                api_parser.error("--name must fit the projection authority Service name")
+            args.minimum_release_version = 21
     try:
         revision, digest = release_image(args.release, args.component, getattr(args, "minimum_release_version", 1))
     except (OSError, ValueError, KeyError, TypeError) as error:

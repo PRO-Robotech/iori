@@ -64,7 +64,7 @@ kubectl -n "$IORI_NAMESPACE" create secret generic "$IORI_API_SECRET" \
 
 python3 scripts/render-release-components.py api --release "$IORI_BUNDLE/release.json" \
   --namespace "$IORI_NAMESPACE" --image-repository "$IORI_API_IMAGE_REPOSITORY" \
-  --secret "$IORI_API_SECRET" \
+  --secret "$IORI_API_SECRET" --profile production-ha \
   --public-peer 'edge:app=iori-ingress' --private-peer 'controllers:app=iori-controller' \
   > "$IORI_API_MANIFEST"
 
@@ -73,7 +73,9 @@ kubectl apply -f "$IORI_API_MANIFEST"
 kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-api
 ```
 
-Манифест создаёт Deployment и сервисы `iori-api:443` для HTTPS и `iori-api-private:9443` для gRPC с mTLS. Закрепите сертификаты за именами, по которым клиенты обращаются к сервисам. Перед открытием входов подтвердите действие NetworkPolicy в используемом CNI, включая отказ из Pod без нужной метки. TLS должен доходить до процесса Iori. Для приватного канала сертификат и Kaname-удостоверение предъявляет контроллер. Служебный порт доступен для проб kubelet, Service для него отсутствует. Лимиты контейнера в манифесте служат исходными значениями для приёмки нагрузки.
+Манифест создаёт Deployment и сервисы `iori-api:443` для HTTPS и `iori-api-private:9443` для gRPC с mTLS. Закрепите сертификаты за именами, по которым клиенты обращаются к сервисам. Перед открытием входов подтвердите действие NetworkPolicy в используемом CNI, включая отказ из Pod без нужной метки. TLS должен доходить до процесса Iori. Для приватного канала сертификат и Kaname-удостоверение предъявляет контроллер. Служебный порт доступен для проб kubelet, Service для него отсутствует. Профиль `production-ha` устанавливает три API-реплики по умолчанию. Параметр `--replicas` принимает от 3 до 9. На каждую реплику выделяются 4 vCPU и 4 ГиБ памяти. Допуск планировщика требует распределения по трём доступным зонам с меткой `topology.kubernetes.io/zone`. PodDisruptionBudget допускает одну добровольную потерю реплики, а rolling update сохраняет действующие реплики и требует место для одной дополнительной. Для профиля `default` предусмотрены две реплики с запросами 100m CPU и 128 МиБ памяти.
+
+Внешний edge разворачивается площадкой в трёх зонах с тремя репликами по 2 vCPU и 2 ГиБ. TLS до публичного ClusterIP и выбор разрешённых Pod остаются частью конфигурации установки. Перед замерами HA подтвердите на целевой площадке размещение и свободную ёмкость, физические копии PostgreSQL и региональный кворум WAL. [Эксплуатационный профиль](../product/production/implementation.md#5-целевой-профиль-нагрузки-и-slo)
 
 Если нужен операторский интерфейс, настройте `maintenance.listen.address` на `127.0.0.1:10443`, отдельные TLS-материалы и узкий контур операций. `--with-maintenance` объявляет порт контейнера для доступа через разрешённый оператору port-forward к Pod. При пробросе сохраните проверку DNS-имени в сертификате API, mTLS и полномочия оператора. [Закрытие зависшего намерения Vault](platform.md#закрыть-зависшее-намерение-vault)
 
