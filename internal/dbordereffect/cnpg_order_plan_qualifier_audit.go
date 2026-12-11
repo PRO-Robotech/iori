@@ -20,14 +20,21 @@ func (v cnpgQualificationVerifier) validCapture(object CNPGCreateObject, request
 	signed SignedCNPGQualificationCapture, now time.Time,
 ) bool {
 	capture := signed.Capture
-	if capture.Request != request || !jwsv1.ValidJTI(request.Nonce) || !jwsv1.ValidJTI(capture.AuditID) ||
-		capture.AuditID == request.Nonce || capture.Status != http.StatusCreated || len(signed.Signature) != ed25519.SignatureSize ||
-		capture.StartedAt.IsZero() || capture.FinishedAt.Before(capture.StartedAt) ||
-		capture.FinishedAt.After(now.Add(cnpgAuditClockSkew)) {
+	if len(signed.Signature) != ed25519.SignatureSize {
 		return false
 	}
 	message, err := CNPGQualificationCaptureMessage(capture)
-	if err != nil || !ed25519.Verify(v.captureKey, message, signed.Signature) {
+	return err == nil && ed25519.Verify(v.captureKey, message, signed.Signature) &&
+		validCNPGQualificationCapture(object, request, capture, now)
+}
+
+func validCNPGQualificationCapture(object CNPGCreateObject, request CNPGQualificationRequest,
+	capture CNPGQualificationCapture, now time.Time,
+) bool {
+	if capture.Request != request || !jwsv1.ValidJTI(request.Nonce) || !jwsv1.ValidJTI(capture.AuditID) ||
+		capture.AuditID == request.Nonce || capture.Status != http.StatusCreated ||
+		capture.StartedAt.IsZero() || capture.FinishedAt.Before(capture.StartedAt) ||
+		capture.FinishedAt.After(now.Add(cnpgAuditClockSkew)) {
 		return false
 	}
 	event := jsonObject(capture.Audit)
@@ -67,21 +74,15 @@ func (v cnpgQualificationVerifier) validCapture(object CNPGCreateObject, request
 	}
 	auditResponse, _ := event["responseObject"].(map[string]any)
 	auditMeta, _ := auditResponse["metadata"].(map[string]any)
-	responseMeta, _ := jsonObject(capture.Response)["metadata"].(map[string]any)
 	auditUID, _ := auditMeta["uid"].(string)
-	if !jwsv1.ValidJTI(auditUID) || responseMeta["uid"] != auditUID || (!emptyString(ref["uid"]) && ref["uid"] != auditUID) {
+	auditVersion, _ := auditMeta["resourceVersion"].(string)
+	if !jwsv1.ValidJTI(auditUID) || (!emptyString(ref["uid"]) && ref["uid"] != auditUID) ||
+		(!emptyString(ref["resourceVersion"]) && ref["resourceVersion"] != auditVersion) ||
+		!reflect.DeepEqual(auditResponse, jsonObject(capture.Response)) {
 		return false
 	}
-	_, responseDigest, err := approvedCNPGOrderBody(object, capture.Response)
-	if err != nil {
-		return false
-	}
-	auditedBody, err := json.Marshal(auditResponse)
-	if err != nil {
-		return false
-	}
-	_, auditDigest, err := approvedCNPGOrderBody(object, auditedBody)
-	return err == nil && auditDigest == responseDigest
+	_, _, err := approvedCNPGOrderBody(object, capture.Response)
+	return err == nil
 }
 
 // Keep the policy identity aligned with deploy/database-qualification/render.py.
