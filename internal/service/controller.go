@@ -271,14 +271,21 @@ func (s *Service) readRegisteredControllerAssignment(ctx context.Context, subjec
 	if state.Address != address || record == nil {
 		return store.AssignmentState{}, "", apierror.NotFound()
 	}
-	registered, err := s.registration.Confirmed(ctx, address)
-	if err != nil {
-		return store.AssignmentState{}, "", authorityError(err)
-	}
-	if !registered {
-		return store.AssignmentState{}, "", apierror.NotFound()
+	if err := s.requireControllerTargetRegistration(ctx, address); err != nil {
+		return store.AssignmentState{}, "", err
 	}
 	return state, mode, nil
+}
+
+func (s *Service) requireControllerTargetRegistration(ctx context.Context, address store.Address) error {
+	registered, err := s.registration.Confirmed(ctx, address)
+	if err != nil {
+		return authorityError(err)
+	}
+	if !registered {
+		return apierror.NotFound()
+	}
+	return nil
 }
 
 func (s *Service) recheckControllerTarget(ctx context.Context, caller attempt, subject string,
@@ -286,7 +293,16 @@ func (s *Service) recheckControllerTarget(ctx context.Context, caller attempt, s
 ) (store.AssignmentState, string, error) {
 	address := state.Address
 	planState, planErr := s.assignmentPlanState(ctx, state)
-	if err := s.recheckPlannedEnvironment(ctx, caller, address, readControllerTarget, ""); err != nil {
+	if ctx.Err() != nil {
+		return store.AssignmentState{}, "", apierror.Dependency()
+	}
+	// The opening read resolved the exact address. The trailing ReadAssignment
+	// confirms its Environment and Application in the same WAL-confirmed snapshot
+	// as the assignment, after the fresh registration and permission checks.
+	if err := s.requireControllerTargetRegistration(ctx, address); err != nil {
+		return store.AssignmentState{}, "", err
+	}
+	if err := s.checkAccess(ctx, caller, "iori_environment:"+address.EnvironmentID, readControllerTarget, ""); err != nil {
 		return store.AssignmentState{}, "", err
 	}
 	if planErr != nil {
