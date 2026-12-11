@@ -52,13 +52,19 @@ func NewOpenBaoBindingReconciler(
 // A successful CAS acknowledgement still requires independent native evidence.
 // Any uncertain result returns to the caller; the next pass recovers by reading
 // the journal first. An applied observation can be published separately.
-func (r *OpenBaoBindingReconciler) Reconcile(ctx context.Context, order dborderowner.EffectOrder) (OpenBaoBindingObservation, error) {
+func (r *OpenBaoBindingReconciler) Reconcile(ctx context.Context, order dborderowner.EffectOrder,
+	expected OpenBaoBindingTarget,
+) (OpenBaoBindingObservation, error) {
 	var empty OpenBaoBindingObservation
 	if ctx.Err() != nil {
 		return empty, dborderowner.ErrUnavailable
 	}
-	if _, _, err := r.broker.prepare(order); err != nil {
+	target, _, err := r.broker.prepare(order)
+	if err != nil {
 		return empty, bindingPortError(err)
+	}
+	if target != expected {
+		return empty, dborderowner.ErrDenied
 	}
 	record, err := r.journal.Find(ctx, order, dborderowner.CreateBinding)
 	historical := err == nil

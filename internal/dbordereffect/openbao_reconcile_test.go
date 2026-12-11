@@ -86,7 +86,13 @@ func TestOpenBaoBindingReconcilerRecoversBeforeItCanWriteAgain(t *testing.T) {
 				signatures++
 				return []byte("signed native outcome"), nil
 			}}
-			result, err := reconciler.Reconcile(t.Context(), f.order)
+			wrong := f.target
+			wrong.Binding.SourceID += "-foreign"
+			if rejected, err := reconciler.Reconcile(t.Context(), f.order, wrong); rejected != (OpenBaoBindingObservation{}) ||
+				!errors.Is(err, dborderowner.ErrDenied) {
+				t.Fatalf("another binding target reached native recovery: %v", err)
+			}
+			result, err := reconciler.Reconcile(t.Context(), f.order, f.target)
 			if tc.incompleteAudit || tc.uncertainWAL {
 				if result != (OpenBaoBindingObservation{}) || !errors.Is(err, dborderowner.ErrUnavailable) {
 					t.Fatalf("unconfirmed binding was released: %v", err)

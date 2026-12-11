@@ -10,6 +10,8 @@ Installations that require the current controller assignment itself to remain ef
 
 ## Physical authorities and retries
 
+`NewNativeEffectAuthority` joins the provider's CNPG reconciler and OpenBao binding reconciler to the coordinator. The binding reconciler receives the exact registry destination. The publication signer receives the pinned Kubernetes resources and the independent, WAL-confirmed OpenBao write observation for the same order. `EffectRegistry.Publish` separately checks all five applied effects and the installed plan under the order lock before exposing the binding.
+
 `EffectAuthority` owns reconciliation against the exact accepted order and scope. It obtains a provider permit before any Kubernetes or Vault write, verifies it at the write boundary, and independently observes the resulting resource UIDs and binding. On lost responses it resolves existing effects through the original operation and authoritative reads. A matching Kubernetes name or coincidentally equal Vault values requires corroborating ownership evidence before adoption.
 
 The registry checks the independently verifiable resource proof before pinning UIDs. The binding request uses those exact pinned UIDs and the initial logical ID, Vault path, and physical version `1` from `ExpectedBinding`. The provider verifies PostgreSQL and the actual CAS0 creation or its proven prior result at that version. The registry separately verifies the publication proof. An uncertain result stops the current pass. A later pass recovers confirmed registry stages before it selects an effect. A published registry record remains historical attachment metadata. Current availability and authorization for attachment are checked independently by the installed owners.
