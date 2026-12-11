@@ -148,15 +148,17 @@ func (i EffectIntent) descriptor() EffectDescriptor {
 }
 
 type EffectPermit struct {
-	ID        string
-	RequestID string
-	Intent    EffectIntent
-	ExpiresAt time.Time
+	ID            string
+	RequestID     string
+	CNPGAttemptID string `json:",omitempty"`
+	Intent        EffectIntent
+	ExpiresAt     time.Time
 }
 
 type EffectRequest struct {
-	Intent    EffectIntent
-	RequestID string // UID assigned by Kubernetes admission or the installed Vault broker.
+	Intent        EffectIntent
+	RequestID     string // UID assigned by Kubernetes admission or the installed Vault broker.
+	CNPGAttemptID string `json:",omitempty"`
 }
 
 type EffectDispatch struct {
@@ -233,7 +235,7 @@ func OpenEffectFence(ctx context.Context, registry *Store, verifiers EffectVerif
 		return nil, ErrInvalid
 	}
 	const query = `SELECT pg_catalog.pg_has_role(session_user, 'iori_db_order_effect_runtime', 'USAGE')
-		AND (SELECT count(*) = 6 AND bool_and(r.relkind = 'r' AND r.relpersistence = 'p'
+		AND (SELECT count(*) = 8 AND bool_and(r.relkind = 'r' AND r.relpersistence = 'p'
 			AND r.relrowsecurity AND r.relforcerowsecurity
 			AND pg_catalog.has_table_privilege(session_user, r.oid, 'SELECT')
 			AND NOT EXISTS (SELECT FROM pg_catalog.pg_roles AS role
@@ -246,19 +248,26 @@ func OpenEffectFence(ctx context.Context, registry *Store, verifiers EffectVerif
 					'iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id)'
 				AND pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) = pg_catalog.pg_get_expr(p.polqual, p.polrelid))
 					FROM pg_catalog.pg_policy AS p WHERE p.polrelid = r.oid)
-				AND (r.relname <> 'effect_binding_claims' OR NOT EXISTS (
-					SELECT FROM (VALUES (ARRAY['installation_id','request_id']), (ARRAY['installation_id','permit_id'])) AS required(columns)
-					WHERE NOT EXISTS (
+			AND NOT EXISTS (
+					SELECT FROM (VALUES
+						('effect_binding_claims', 'u', ARRAY['installation_id','request_id']),
+						('effect_binding_claims', 'u', ARRAY['installation_id','permit_id']),
+						('effect_cnpg_create_claims', 'u', ARRAY['installation_id','cnpg_attempt_id']),
+						('effect_cnpg_create_claims', 'p', ARRAY['installation_id','account_id','project_id','application_id','environment_id','attempt_id','operation','generation']),
+						('effect_cnpg_create_retirements', 'p', ARRAY['installation_id','account_id','project_id','application_id','environment_id','attempt_id','operation','generation'])
+					) AS required(relation, kind, columns)
+					WHERE required.relation = r.relname::text AND NOT EXISTS (
 						SELECT FROM pg_catalog.pg_constraint AS c JOIN pg_catalog.pg_index AS i ON i.indexrelid = c.conindid
-						WHERE c.conrelid = r.oid AND c.contype = 'u' AND c.convalidated AND c.conenforced AND NOT c.condeferrable
+						WHERE c.conrelid = r.oid AND c.contype::text = required.kind AND c.convalidated AND c.conenforced AND NOT c.condeferrable
 						AND i.indrelid = r.oid AND i.indisunique AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate
 						AND i.indpred IS NULL AND i.indexprs IS NULL
 						AND ARRAY(SELECT a.attname::text FROM pg_catalog.unnest(c.conkey) WITH ORDINALITY AS k(attnum, position)
 							JOIN pg_catalog.pg_attribute AS a ON a.attrelid = r.oid AND a.attnum = k.attnum
 							ORDER BY k.position) = required.columns
-					))))
+					)))
 			FROM pg_catalog.pg_class AS r JOIN pg_catalog.pg_namespace AS n ON n.oid = r.relnamespace
-			WHERE n.nspname = 'iori_db_order' AND r.relname IN ('effect_plans','effect_dispatches','effect_resolutions','effect_closures','effect_binding_claims','effect_binding_issuances'))`
+			WHERE n.nspname = 'iori_db_order' AND r.relname IN ('effect_plans','effect_dispatches','effect_resolutions',
+				'effect_closures','effect_binding_claims','effect_binding_issuances','effect_cnpg_create_claims','effect_cnpg_create_retirements'))`
 	var allowed bool
 	if err := registry.pool.QueryRow(ctx, query).Scan(&allowed); err != nil || !allowed || ctx.Err() != nil {
 		return nil, ErrUnavailable
@@ -372,15 +381,27 @@ func (f *EffectFence) Consume(ctx context.Context, permit EffectPermit, request 
 			if issuance.ExpiresAt.Before(deadline) {
 				deadline = issuance.ExpiresAt
 			}
+		} else {
+			attempt, err := readCNPGCreateAttempt(ctx, tx, accepted, frozen, permit.Intent.Operation)
+			if errors.Is(err, ErrNotFound) {
+				return EffectDispatch{}, ErrDenied
+			}
+			if err != nil {
+				return EffectDispatch{}, err
+			}
+			if attempt.CNPGAttemptID != request.CNPGAttemptID || attempt.Intent != permit.Intent || !attempt.RetiredAt.IsZero() {
+				return EffectDispatch{}, ErrDenied
+			}
 		}
 		const insert = `INSERT INTO iori_db_order.effect_dispatches (` + scopeColumns + `, attempt_id, operation,
 			provider_plan_digest, target_digest, plan_digest, principal, principal_uid, permit_id, request_id, expires_at, proof_digest,
-			binding_payload_digest)
-			SELECT $1,$2,$3,$4,$5,$6::text::uuid,$7,$8,$9,$10,$11,$12::text::uuid,$13::text::uuid,$14::text::uuid,$15::timestamptz,$16,$17
-			WHERE pg_catalog.clock_timestamp() < $18::timestamptz ON CONFLICT DO NOTHING RETURNING consumed_at`
+			binding_payload_digest, cnpg_attempt_id)
+			SELECT $1,$2,$3,$4,$5,$6::text::uuid,$7,$8,$9,$10,$11,$12::text::uuid,$13::text::uuid,$14::text::uuid,$15::timestamptz,$16,$17,
+				NULLIF($18::text,'')::uuid
+			WHERE pg_catalog.clock_timestamp() < $19::timestamptz ON CONFLICT DO NOTHING RETURNING consumed_at`
 		args := append(attemptArgs(accepted), string(permit.Intent.Operation), fingerprint, permit.Intent.TargetDigest,
 			permit.Intent.PlanDigest, permit.Intent.Principal, permit.Intent.PrincipalUID, permit.ID, request.RequestID, permit.ExpiresAt.UTC(), evidence,
-			permit.Intent.BindingPayloadDigest, deadline.UTC())
+			permit.Intent.BindingPayloadDigest, permit.CNPGAttemptID, deadline.UTC())
 		dispatch := EffectDispatch{Permit: permit, RequestID: request.RequestID, ProofDigest: evidence}
 		err = tx.QueryRow(ctx, insert, args...).Scan(&dispatch.ConsumedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -413,12 +434,13 @@ func (f *EffectFence) validateEffectPermit(permit EffectPermit, request EffectRe
 	if err := f.authorize(permit.Intent.Order); err != nil {
 		return err
 	}
-	if !permit.Intent.valid() || !jwsv1.ValidJTI(permit.ID) || !jwsv1.ValidJTI(request.RequestID) || !validTime(permit.ExpiresAt) ||
+	if !permit.Intent.valid() || !jwsv1.ValidJTI(permit.ID) || !jwsv1.ValidJTI(request.RequestID) ||
+		!permit.Intent.Operation.validCNPGAttemptID(permit.CNPGAttemptID) || !validTime(permit.ExpiresAt) ||
 		!permit.ExpiresAt.Equal(permit.ExpiresAt.Truncate(time.Microsecond)) {
 		return ErrInvalid
 	}
 	now := time.Now()
-	if permit.RequestID != request.RequestID || permit.Intent != request.Intent || !now.Before(permit.ExpiresAt) ||
+	if permit.RequestID != request.RequestID || permit.CNPGAttemptID != request.CNPGAttemptID || permit.Intent != request.Intent || !now.Before(permit.ExpiresAt) ||
 		permit.ExpiresAt.After(now.Add(f.verifiers.MaxPermitLifetime)) {
 		return ErrDenied
 	}
@@ -623,7 +645,7 @@ func readFrozenEffectPlan(ctx context.Context, tx pgx.Tx, accepted AcceptedOrder
 
 func readEffectDispatch(ctx context.Context, tx pgx.Tx, accepted AcceptedOrder, op EffectOperation) (EffectDispatch, error) {
 	const query = `SELECT provider_plan_digest, target_digest, plan_digest, principal, principal_uid::text,
-		permit_id::text, request_id::text, expires_at, proof_digest, consumed_at, binding_payload_digest
+		permit_id::text, request_id::text, expires_at, proof_digest, consumed_at, binding_payload_digest, COALESCE(cnpg_attempt_id::text,'')
 		FROM iori_db_order.effect_dispatches WHERE ` + effectPredicate
 	var dispatch EffectDispatch
 	dispatch.Permit.Intent.Order = EffectOrder{Key: accepted.Key, AttemptID: accepted.AttemptID, DecisionID: accepted.DecisionID}
@@ -631,18 +653,25 @@ func readEffectDispatch(ctx context.Context, tx pgx.Tx, accepted AcceptedOrder, 
 	intent := &dispatch.Permit.Intent
 	err := tx.QueryRow(ctx, query, append(attemptArgs(accepted), string(op))...).Scan(&intent.ProviderPlanDigest, &intent.TargetDigest, &intent.PlanDigest,
 		&intent.Principal, &intent.PrincipalUID, &dispatch.Permit.ID, &dispatch.RequestID, &dispatch.Permit.ExpiresAt, &dispatch.ProofDigest,
-		&dispatch.ConsumedAt, &intent.BindingPayloadDigest)
+		&dispatch.ConsumedAt, &intent.BindingPayloadDigest, &dispatch.Permit.CNPGAttemptID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return EffectDispatch{}, ErrNotFound
 	}
 	if err != nil || !intent.valid() || !jwsv1.ValidJTI(dispatch.Permit.ID) || !jwsv1.ValidJTI(dispatch.RequestID) ||
 		!validTime(dispatch.ConsumedAt) || !validTime(dispatch.Permit.ExpiresAt) || !dispatch.ConsumedAt.Before(dispatch.Permit.ExpiresAt) ||
-		!workloaddelivery.ValidMaterialDigest(dispatch.ProofDigest) {
+		!op.validCNPGAttemptID(dispatch.Permit.CNPGAttemptID) || !workloaddelivery.ValidMaterialDigest(dispatch.ProofDigest) {
 		return EffectDispatch{}, ErrUnavailable
 	}
 	frozen, err := readFrozenEffectPlan(ctx, tx, accepted)
 	if err != nil || frozen.Digest != intent.ProviderPlanDigest || !frozen.Plan.matches(*intent) {
 		return EffectDispatch{}, ErrUnavailable
+	}
+	if op.cnpgCreate() {
+		attempt, err := readCNPGCreateAttempt(ctx, tx, accepted, frozen, op)
+		if err != nil || attempt.CNPGAttemptID != dispatch.Permit.CNPGAttemptID || attempt.Intent != *intent ||
+			!attempt.RetiredAt.IsZero() || dispatch.ConsumedAt.Before(attempt.ReservedAt) {
+			return EffectDispatch{}, ErrUnavailable
+		}
 	}
 	dispatch.Permit.RequestID = dispatch.RequestID
 	dispatch.ConsumedAt, dispatch.Permit.ExpiresAt = dispatch.ConsumedAt.UTC(), dispatch.Permit.ExpiresAt.UTC()

@@ -75,8 +75,10 @@ func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
 		permit := effectPermit(order, operation, 120+index*2)
 		if operation == CreateBinding {
 			permit = bindingPermit
+		} else {
+			reserveCNPGTest(t, gate, permit)
 		}
-		request := EffectRequest{Intent: permit.Intent, RequestID: permit.RequestID}
+		request := effectTestRequest(permit)
 		dispatch, err := gate.Consume(ctx, permit, request, fixtureProof("permit", permit))
 		if err != nil {
 			t.Fatal(err)

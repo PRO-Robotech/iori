@@ -83,7 +83,7 @@ func TestDatabaseOrderEffectFencePostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	permit := effectPermit(order, CreateCluster, 11)
-	request := EffectRequest{Intent: permit.Intent, RequestID: effectTestUID(12)}
+	request := effectTestRequest(permit)
 	consume := func(p EffectPermit, r EffectRequest) (EffectDispatch, error) {
 		return gate.Consume(ctx, p, r, fixtureProof("permit", p))
 	}
@@ -92,8 +92,12 @@ func TestDatabaseOrderEffectFencePostgres(t *testing.T) {
 	if frozen, err := gate.FreezePlan(ctx, order); err != nil || frozen.Digest != permit.Intent.ProviderPlanDigest || frozen.FrozenAt.IsZero() {
 		t.Fatalf("cannot bootstrap the installed plan: %+v (%v)", frozen, err)
 	}
+	_, err = consume(permit, request)
+	check(err, ErrDenied)
+	reserveCNPGTest(t, gate, permit)
 	for _, change := range []func(*EffectRequest){
 		func(r *EffectRequest) { r.RequestID = effectTestUID(15) },
+		func(r *EffectRequest) { r.CNPGAttemptID = effectTestUID(16) },
 		func(r *EffectRequest) {
 			r.Intent.Order.Key.Scope.Address.EnvironmentID = peer.config.Scope.Address.EnvironmentID
 		},
@@ -158,7 +162,7 @@ func TestDatabaseOrderEffectFencePostgres(t *testing.T) {
 	if !errors.As(err, &denied) || denied.Code != "42501" {
 		t.Fatalf("effect role crossed its SQL scope: %v", err)
 	}
-	_, err = consume(permit, EffectRequest{Intent: permit.Intent, RequestID: winner.dispatch.RequestID})
+	_, err = consume(permit, request)
 	check(err, ErrConflict)
 	closure, err := gate.Close(ctx, order, fixtureProof("close", order))
 	if err != nil || closure.Drained() || len(closure.Unresolved) != 1 || closure.Unresolved[0] != winner.dispatch {
@@ -197,7 +201,8 @@ func TestDatabaseOrderEffectFencePostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	ambiguous := effectPermit(other, CreateDatabase, 32)
-	native := EffectRequest{Intent: ambiguous.Intent, RequestID: effectTestUID(33)}
+	reserveCNPGTest(t, gate, ambiguous)
+	native := effectTestRequest(ambiguous)
 	wal.unavailable.Store(true)
 	result, err := consume(ambiguous, native)
 	if result != (EffectDispatch{}) || !errors.Is(err, ErrUnavailable) {
@@ -220,7 +225,8 @@ func TestDatabaseOrderEffectFencePostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	racePermit := effectPermit(race, CreateDatabase, 42)
-	raceRequest := EffectRequest{Intent: racePermit.Intent, RequestID: effectTestUID(43)}
+	reserveCNPGTest(t, gate, racePermit)
+	raceRequest := effectTestRequest(racePermit)
 	sent := make(chan effectResult, 1)
 	closed := make(chan EffectDrain, 1)
 	closeError := make(chan error, 1)
@@ -308,7 +314,9 @@ func TestFrozenDatabaseEffectPlanPostgres(t *testing.T) {
 		}
 	}
 	consume := func(permit EffectPermit, uid int) (EffectDispatch, error) {
-		return gate.Consume(ctx, permit, EffectRequest{Intent: permit.Intent, RequestID: effectTestUID(uid)}, fixtureProof("permit", permit))
+		request := effectTestRequest(permit)
+		request.RequestID = effectTestUID(uid)
+		return gate.Consume(ctx, permit, request, fixtureProof("permit", permit))
 	}
 	order := acceptEffectOrder(t, owner, scope, "primary", 50)
 	_, err = gate.FindFrozenPlan(ctx, order)
@@ -341,6 +349,7 @@ func TestFrozenDatabaseEffectPlanPostgres(t *testing.T) {
 	}
 	_, err = consume(cluster, 54)
 	check(err, ErrDenied)
+	reserveCNPGTest(t, gate, cluster)
 	write, err := consume(cluster, 53)
 	if err != nil || write.Permit != cluster {
 		t.Fatalf("exact frozen Cluster descriptor denied: %+v (%v)", write, err)
@@ -403,7 +412,8 @@ func TestFrozenDatabaseEffectPlanPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	candidate := effectPermit(during, CreateCluster, 67)
-	result, err := rotatingGate.Consume(ctx, candidate, EffectRequest{Intent: candidate.Intent, RequestID: effectTestUID(68)}, fixtureProof("permit", candidate))
+	reserveCNPGTest(t, gate, candidate)
+	result, err := rotatingGate.Consume(ctx, candidate, effectTestRequest(candidate), fixtureProof("permit", candidate))
 	if result != (EffectDispatch{}) || !errors.Is(err, ErrDenied) {
 		t.Fatalf("a rotated plan returned a physical grant: %+v (%v)", result, err)
 	}
@@ -443,8 +453,21 @@ func effectPermitForPlan(plan EffectPlan, operation EffectOperation, id int) Eff
 			PlanDigest: descriptor.PlanDigest, Principal: descriptor.Principal, PrincipalUID: descriptor.PrincipalUID}}
 	if operation == CreateBinding {
 		permit.Intent.BindingPayloadDigest = digest([]byte("credential-bearing request fixture"))
+	} else {
+		permit.CNPGAttemptID = effectTestUID(1000 + id)
 	}
 	return permit
+}
+
+func effectTestRequest(permit EffectPermit) EffectRequest {
+	return EffectRequest{Intent: permit.Intent, RequestID: permit.RequestID, CNPGAttemptID: permit.CNPGAttemptID}
+}
+
+func reserveCNPGTest(t *testing.T, gate *EffectFence, permit EffectPermit) {
+	t.Helper()
+	if err := gate.ReserveCNPGCreate(t.Context(), permit.Intent, permit.CNPGAttemptID); err != nil {
+		t.Fatalf("reserve exact CNPG attempt: %v", err)
+	}
 }
 
 func acceptEffectOrder(t *testing.T, registry *Store, scope Scope, request string, id int) EffectOrder {
