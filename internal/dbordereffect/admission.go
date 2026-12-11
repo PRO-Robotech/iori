@@ -74,8 +74,14 @@ type CreatePlan struct {
 	ProviderPlanDigest string
 }
 
+func (p CreatePlan) intent() dborderowner.EffectIntent {
+	return dborderowner.EffectIntent{Order: p.Order, Operation: p.Operation, ProviderPlanDigest: p.ProviderPlanDigest,
+		TargetDigest: p.TargetDigest, PlanDigest: p.PlanDigest, Principal: p.Writer.Username, PrincipalUID: p.Writer.UID}
+}
+
 // CreateClaim carries the complete native context to the installed signer and
-// journal. Request.RequestID is the AdmissionReview UID.
+// journal. Request.RequestID is the AdmissionReview UID. CNPGAttemptID comes
+// from CreateOptions forwarded by the authenticated kube-apiserver.
 type CreateClaim struct {
 	Target  CreateTarget
 	Request dborderowner.EffectRequest
@@ -95,8 +101,8 @@ type ConsumeCreatePermit func(context.Context, CreateClaim, SignedCreatePermit) 
 // kube-apiserver's client CA and require client certificates. This handler also
 // pins that verified peer's SPIFFE URI and key. VerifyNamespace must check the
 // live UID, Active phase and absence of deletion. ResolvePlan is read-only.
-// Consume must verify the signed claim, including its whole-plan pin and native
-// writer UID, and return only a WAL-confirmed EffectFence dispatch.
+// Consume verifies the signed claim, including the whole-plan pin, native
+// writer UID and pending writer-attempt ID, and returns a WAL-confirmed dispatch.
 type Config struct {
 	Namespace       NamespaceTarget
 	Writer          WriterIdentity
@@ -182,7 +188,7 @@ func (h *handler) apiserver(state *tls.ConnectionState) bool {
 }
 
 func (h *handler) evaluate(ctx context.Context, uid string, request map[string]any) admissionResponse {
-	target, writer, dryRun, object, ok := nativeCreate(h.cfg.Namespace, request)
+	target, writer, dryRun, attemptID, object, ok := nativeCreate(h.cfg.Namespace, request)
 	if !ok {
 		return rejected(uid, http.StatusBadRequest, "BadRequest", "invalid CNPG CREATE")
 	}
@@ -207,15 +213,14 @@ func (h *handler) evaluate(ctx context.Context, uid string, request map[string]a
 		return admissionResponse{UID: uid, Allowed: true}
 	}
 	claim := CreateClaim{Target: target,
-		Request: dborderowner.EffectRequest{RequestID: uid, Intent: dborderowner.EffectIntent{Order: plan.Order,
-			Operation: plan.Operation, TargetDigest: plan.TargetDigest, PlanDigest: body, Principal: writer.Username,
-			PrincipalUID: writer.UID, ProviderPlanDigest: plan.ProviderPlanDigest}}}
+		Request: dborderowner.EffectRequest{RequestID: uid, CNPGAttemptID: attemptID, Intent: plan.intent()}}
 	signed, err := h.cfg.SignPermit(ctx, claim)
 	if err != nil || ctx.Err() != nil {
 		return evidenceFailure(uid, err)
 	}
 	permit := signed.Permit
-	if permit.RequestID != uid || permit.Intent != claim.Request.Intent || !jwsv1.ValidJTI(permit.ID) || !time.Now().Before(permit.ExpiresAt) ||
+	if permit.RequestID != uid || permit.CNPGAttemptID != attemptID || permit.Intent != claim.Request.Intent ||
+		!jwsv1.ValidJTI(permit.ID) || !time.Now().Before(permit.ExpiresAt) ||
 		!permit.ExpiresAt.Equal(permit.ExpiresAt.Truncate(time.Microsecond)) || len(signed.Proof) == 0 || len(signed.Proof) > maxProofSize {
 		return evidenceFailure(uid, nil)
 	}
@@ -248,6 +253,7 @@ func matchesPlan(target CreateTarget, writer WriterIdentity, body string, plan C
 
 func sameDispatch(dispatch dborderowner.EffectDispatch, permit dborderowner.EffectPermit, uid, proofDigest string) bool {
 	return permit.RequestID == uid && dispatch.Permit.RequestID == uid && dispatch.Permit.ID == permit.ID &&
+		dispatch.Permit.CNPGAttemptID == permit.CNPGAttemptID &&
 		dispatch.Permit.Intent == permit.Intent && dispatch.Permit.ExpiresAt.Equal(permit.ExpiresAt) &&
 		dispatch.RequestID == uid && dispatch.ProofDigest == proofDigest && !dispatch.ConsumedAt.IsZero() &&
 		dispatch.ConsumedAt.Before(permit.ExpiresAt) && time.Now().Before(permit.ExpiresAt)

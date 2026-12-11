@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -22,8 +24,8 @@ import (
 
 const maxCNPGWriterBearerBytes = 16 << 10
 
-// ErrUnconfirmedCNPGCreate means the client attempted the native POST and did
-// not receive a valid CREATE response. An HTTP error can follow WAL-confirmed
+// ErrUnconfirmedCNPGCreate means the client reserved an attempt and could not
+// confirm the native CREATE response. An HTTP error can follow WAL-confirmed
 // admission. Resolve this attempt by independent evidence before proceeding.
 var ErrUnconfirmedCNPGCreate = fmt.Errorf("%w: CNPG CREATE response unconfirmed", dborderowner.ErrUnavailable)
 
@@ -33,6 +35,11 @@ var cnpgWriterBearer = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
 // the exact enrolled namespace lifetime and writer identity. The webhook still
 // independently verifies the kube-apiserver's authenticated username and UID.
 type CNPGCreateCredential func(context.Context, NamespaceTarget, WriterIdentity) (string, error)
+
+// ReserveCNPGCreate authorizes one native send only on a new WAL-confirmed
+// reservation for the exact intent and writer-attempt ID. The owner denies
+// retries of a pending or retired reservation.
+type ReserveCNPGCreate func(context.Context, dborderowner.EffectIntent, string) error
 
 // CNPGCreateClientConfig belongs to the external database owner. The installed
 // writer's RBAC only allows creation of the supported CNPG resources in the
@@ -48,6 +55,7 @@ type CNPGCreateClientConfig struct {
 	Credentials     CNPGCreateCredential
 	VerifyNamespace VerifyNamespace
 	ResolvePlan     ResolveCreatePlan
+	Reserve         ReserveCNPGCreate
 }
 
 type CNPGCreateClient struct {
@@ -60,7 +68,7 @@ func NewCNPGCreateClient(cfg CNPGCreateClientConfig) (*CNPGCreateClient, error) 
 	origin, err := ioriclient.NormalizeOrigin(cfg.Origin)
 	if err != nil || cfg.CAFile == "" || cfg.Timeout <= 0 || cfg.Timeout > 30*time.Second ||
 		!observedNamespaceValid(cfg.Namespace) || !principal.MatchString(cfg.Writer.Username) || !jwsv1.ValidJTI(cfg.Writer.UID) ||
-		cfg.Credentials == nil || cfg.VerifyNamespace == nil || cfg.ResolvePlan == nil {
+		cfg.Credentials == nil || cfg.VerifyNamespace == nil || cfg.ResolvePlan == nil || cfg.Reserve == nil {
 		return nil, dborderowner.ErrInvalid
 	}
 	endpoint, err := url.Parse(origin)
@@ -80,11 +88,11 @@ func NewCNPGCreateClient(cfg CNPGCreateClientConfig) (*CNPGCreateClient, error) 
 
 // Create makes one live native POST of an exact frozen plan object. Render the
 // object with the Kubernetes defaults required by the approved admission body.
-// This method never spends a permit. Admission performs that step. Both a valid
-// HTTP response and an unconfirmed response require an independent CNPG
-// observer before advancing the order. Following an attempted POST, the caller
-// must recover through the effect journal and native evidence. An absent record
-// or an ambiguous observation cannot authorize another POST.
+// Admission spends the permit. The client reserves the writer-attempt ID in
+// the owner journal before sending it in CreateOptions. Both a valid HTTP
+// response and an unconfirmed attempt require an independent native observer
+// before advancing the order. A reservation blocks another send even when
+// admission has no dispatch to observe yet.
 func (c *CNPGCreateClient) Create(ctx context.Context, order dborderowner.EffectOrder, target CreateTarget,
 	operation dborderowner.EffectOperation, object []byte,
 ) error {
@@ -118,10 +126,15 @@ func (c *CNPGCreateClient) Create(ctx context.Context, order dborderowner.Effect
 	if err := c.cfg.VerifyNamespace(ctx, target.NamespaceTarget); err != nil || ctx.Err() != nil {
 		return dborderowner.ErrUnavailable
 	}
+	id, err := uuid.NewRandom()
+	if err != nil {
+		return dborderowner.ErrUnavailable
+	}
+	attemptID := id.String()
 
 	endpoint := c.origin
 	endpoint.Path = "/apis/" + cnpgGroup + "/" + cnpgVersion + "/namespaces/" + target.Namespace + "/" + target.Resource
-	endpoint.RawQuery = "fieldValidation=Strict"
+	endpoint.RawQuery = cnpgCreateQuery(attemptID)
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), bytes.NewReader(body))
 	if err != nil {
 		return dborderowner.ErrInvalid
@@ -132,6 +145,12 @@ func (c *CNPGCreateClient) Create(ctx context.Context, order dborderowner.Effect
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Cache-Control", "no-store")
 	request.Header.Set("Authorization", "Bearer "+token)
+	if err := c.cfg.Reserve(ctx, plan.intent(), attemptID); err != nil {
+		return bindingPortError(err)
+	}
+	if ctx.Err() != nil {
+		return ErrUnconfirmedCNPGCreate
+	}
 	return c.postCreate(request, target, digest)
 }
 

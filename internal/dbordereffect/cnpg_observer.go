@@ -19,16 +19,20 @@ import (
 var ErrUnresolvedCNPGCreate = fmt.Errorf("%w: CNPG CREATE evidence unresolved", dborderowner.ErrUnavailable)
 
 // CNPGCreateAuditQuery is a selector for the authenticated audit source of the
-// installed Kubernetes cluster. AdmissionUID belongs to AdmissionReview.
+// installed Kubernetes cluster. The writer-attempt ID belongs to CreateOptions
+// and AdmissionUID belongs to AdmissionReview.
 type CNPGCreateAuditQuery struct {
-	Target       CreateTarget
-	WebhookName  string
-	AdmissionUID string
+	Target        CreateTarget
+	WebhookName   string
+	AdmissionUID  string
+	CNPGAttemptID string
 }
 
 // CNPGCreateAuditBatch contains all ResponseComplete candidates for the exact
-// scoped annotation key. A truncated or uncertain read must return an error.
-// Namespace identifies the reader's actual enrolled source, including cluster.
+// scoped annotation key or the field manager for CNPGAttemptID on the native
+// target route. Include failed and conflicting events for those selectors.
+// A truncated or uncertain read must return an error. Namespace identifies
+// the reader's actual enrolled source, including cluster.
 type CNPGCreateAuditBatch struct {
 	Namespace NamespaceTarget
 	Events    [][]byte
@@ -119,17 +123,17 @@ func (o *CNPGCreateObserver) ObserveApplied(ctx context.Context, target CreateTa
 	}
 	record, err := o.cfg.ReadDispatch(ctx, order, operation)
 	dispatch := record.Dispatch
-	intent := dborderowner.EffectIntent{Order: plan.Order, Operation: plan.Operation, ProviderPlanDigest: plan.ProviderPlanDigest,
-		TargetDigest: plan.TargetDigest, PlanDigest: plan.PlanDigest, Principal: plan.Writer.Username, PrincipalUID: plan.Writer.UID}
-	if err != nil || ctx.Err() != nil || dispatch.Permit.Intent != intent {
+	intent := plan.intent()
+	attemptID := dispatch.Permit.CNPGAttemptID
+	if err != nil || ctx.Err() != nil || dispatch.Permit.Intent != intent || !jwsv1.ValidJTI(attemptID) {
 		return result, ErrUnresolvedCNPGCreate
 	}
-	claim := CreateClaim{Target: target, Request: dborderowner.EffectRequest{Intent: intent, RequestID: dispatch.RequestID}}
+	claim := CreateClaim{Target: target, Request: dborderowner.EffectRequest{Intent: intent, RequestID: dispatch.RequestID, CNPGAttemptID: attemptID}}
 	annotation, err := ConsumptionAuditValue(claim, dispatch)
 	if err != nil {
 		return result, ErrUnresolvedCNPGCreate
 	}
-	query := CNPGCreateAuditQuery{Target: target, WebhookName: o.cfg.WebhookName, AdmissionUID: dispatch.RequestID}
+	query := CNPGCreateAuditQuery{Target: target, WebhookName: o.cfg.WebhookName, AdmissionUID: dispatch.RequestID, CNPGAttemptID: attemptID}
 	auditBatch, err := o.cfg.ReadAudit(ctx, query)
 	if err != nil || ctx.Err() != nil || auditBatch.Namespace != target.NamespaceTarget || len(auditBatch.Events) != 1 {
 		return result, ErrUnresolvedCNPGCreate

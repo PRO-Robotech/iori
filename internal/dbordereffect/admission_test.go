@@ -25,6 +25,8 @@ import (
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
+const cnpgFixtureAttemptID = "00000000-0000-4000-8000-000000000045"
+
 func uid(n int) string { return fmt.Sprintf("00000000-0000-4000-8000-%012d", n) }
 
 func fixturePeer(t *testing.T, uri string) *tls.ConnectionState {
@@ -70,6 +72,9 @@ func fixtureReview(target CreateTarget, writer WriterIdentity, object []byte, dr
 	options := map[string]any{"apiVersion": "meta.k8s.io/v1", "kind": "CreateOptions"}
 	if dryRun {
 		options["dryRun"] = []string{"All"}
+	} else {
+		options["fieldManager"] = "iori-db-create-v1-" + cnpgFixtureAttemptID
+		options["fieldValidation"] = "Strict"
 	}
 	raw, _ := json.Marshal(map[string]any{"apiVersion": reviewVersion, "kind": "AdmissionReview", "request": map[string]any{
 		"uid": uid(4), "kind": kind, "requestKind": kind, "resource": resource, "requestResource": resource, "name": target.Name,
@@ -116,13 +121,13 @@ func fixtureConfig(t *testing.T, target CreateTarget, body []byte, op dborderown
 	cfg.SignPermit = func(_ context.Context, claim CreateClaim) (SignedCreatePermit, error) {
 		ports.sign++
 		intent := claim.Request.Intent
-		if claim.Target != target || claim.Request.RequestID != uid(4) || intent.PlanDigest != fingerprint ||
+		if claim.Target != target || claim.Request.RequestID != uid(4) || claim.Request.CNPGAttemptID != cnpgFixtureAttemptID || intent.PlanDigest != fingerprint ||
 			intent.TargetDigest != TargetDigest(target, op) || intent.Principal != writer.Username ||
 			intent.PrincipalUID != writer.UID || intent.ProviderPlanDigest != "sha256:"+strings.Repeat("a", 64) {
 			t.Fatal("permit request lost approved native identity or plan binding")
 		}
 		ports.claim = claim
-		return SignedCreatePermit{Permit: dborderowner.EffectPermit{ID: uid(8), RequestID: claim.Request.RequestID, Intent: claim.Request.Intent,
+		return SignedCreatePermit{Permit: dborderowner.EffectPermit{ID: uid(8), RequestID: claim.Request.RequestID, CNPGAttemptID: claim.Request.CNPGAttemptID, Intent: claim.Request.Intent,
 			ExpiresAt: time.Now().Add(time.Minute).UTC().Truncate(time.Microsecond)}, Proof: []byte("exact-signed-proof")}, nil
 	}
 	cfg.Consume = func(_ context.Context, claim CreateClaim, permit SignedCreatePermit) (dborderowner.EffectDispatch, error) {
@@ -178,6 +183,17 @@ func TestCNPGCreateSpendBindsAuditToNativeUIDAndProof(t *testing.T) {
 		t.Fatal("a different AdmissionReview UID produced audit evidence")
 	}
 	other = ports.dispatch
+	other.Permit.CNPGAttemptID = uid(14)
+	if _, err := ConsumptionAuditValue(ports.claim, other); err == nil {
+		t.Fatal("a different writer-attempt ID produced audit evidence")
+	}
+	otherClaim := ports.claim
+	otherClaim.Request.CNPGAttemptID = other.Permit.CNPGAttemptID
+	withOtherAttempt, err := ConsumptionAuditValue(otherClaim, other)
+	if err != nil || withOtherAttempt == digest {
+		t.Fatal("writer-attempt ID did not affect the audit fingerprint")
+	}
+	other = ports.dispatch
 	other.ProofDigest = "sha256:" + strings.Repeat("b", 64)
 	changed, err := ConsumptionAuditValue(ports.claim, other)
 	if err != nil || changed == digest {
@@ -206,6 +222,11 @@ func TestCNPGCreateDryRunChecksPlanWithoutSpending(t *testing.T) {
 			if !result.Allowed || len(result.AuditAnnotations) != 0 || ports.namespace != 1 || ports.resolve != 1 || ports.sign != 0 || ports.consume != 0 {
 				t.Fatal("dry-run bypassed verification or spent a permit")
 			}
+			implicit := bytes.Replace(fixtureReview(target, cfg.Writer, object, true), []byte(`,"dryRun":["All"]`), nil, 1)
+			_, denied := call(t, cfg, peer, implicit)
+			if denied.Allowed || denied.Status == nil || ports.namespace != 1 || ports.resolve != 1 || ports.sign != 0 || ports.consume != 0 {
+				t.Fatal("dry-run without explicit forwarded options reached authority")
+			}
 		})
 	}
 }
@@ -220,6 +241,11 @@ func TestCNPGCreateRejectsMalformedAndOutOfScopeReviews(t *testing.T) {
 		{"missing writer UID", `,"uid":"` + uid(2) + `"`, "", 200},
 		{"case folded writer UID", `,"uid":"` + uid(2) + `"`, `,"UID":"` + uid(2) + `"`, 200},
 		{"implicit dry-run", `"dryRun":false,`, "", 200},
+		{"missing field manager", `"fieldManager":"iori-db-create-v1-` + cnpgFixtureAttemptID + `",`, "", 200},
+		{"arbitrary field manager", "iori-db-create-v1-" + cnpgFixtureAttemptID, "provider", 200},
+		{"noncanonical writer-attempt ID", cnpgFixtureAttemptID, "00000000-0000-4000-8000-0000000000AF", 200},
+		{"duplicate field manager", `"fieldManager":`, `"fieldManager":"other","fieldManager":`, 400},
+		{"unknown field validation", `"fieldValidation":"Strict"`, `"fieldValidation":"Warn"`, 200},
 		{"converted request kind", `"requestKind":{"group":"postgresql.cnpg.io"`, `"requestKind":{"group":"another.group"`, 200},
 		{"wrong object namespace", `"metadata":{"namespace":"db-infra"`, `"metadata":{"namespace":"another-ns"`, 200},
 		{"non-CREATE", `"operation":"CREATE"`, `"operation":"UPDATE"`, 200},
@@ -280,6 +306,22 @@ func TestCNPGCreateFailsClosedAtEveryAuthorityBoundary(t *testing.T) {
 				return permit, err
 			}
 		}, 200, 1, 0},
+		{"wrong signed writer attempt", func(cfg *Config, _ *tls.ConnectionState) {
+			sign := cfg.SignPermit
+			cfg.SignPermit = func(ctx context.Context, claim CreateClaim) (SignedCreatePermit, error) {
+				permit, err := sign(ctx, claim)
+				permit.Permit.CNPGAttemptID = uid(20)
+				return permit, err
+			}
+		}, 200, 1, 0},
+		{"different journal writer attempt", func(cfg *Config, _ *tls.ConnectionState) {
+			consume := cfg.Consume
+			cfg.Consume = func(ctx context.Context, claim CreateClaim, permit SignedCreatePermit) (dborderowner.EffectDispatch, error) {
+				dispatch, err := consume(ctx, claim, permit)
+				dispatch.Permit.CNPGAttemptID = uid(20)
+				return dispatch, err
+			}
+		}, 200, 1, 1},
 		{"unavailable journal", func(cfg *Config, _ *tls.ConnectionState) {
 			consume := cfg.Consume
 			cfg.Consume = func(ctx context.Context, claim CreateClaim, permit SignedCreatePermit) (dborderowner.EffectDispatch, error) {

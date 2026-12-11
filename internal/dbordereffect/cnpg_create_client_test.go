@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
 const cnpgCreateTestToken = "fixture-writer-token"
@@ -40,11 +41,19 @@ func TestCNPGCreateClientPostsOnlyExactPlanObjects(t *testing.T) {
 			body := fixtureBody(target, `{"example":"approved"}`)
 			created := cnpgCreateTestObject(t, body)
 			var calls atomic.Int32
+			var reserved atomic.Pointer[string]
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				got, err := io.ReadAll(r.Body)
-				endpoint := "/apis/postgresql.cnpg.io/v1/namespaces/db-infra/" + tc.resource + "?fieldValidation=Strict"
-				if err != nil || !bytes.Equal(got, body) || r.Method != http.MethodPost || r.ProtoMajor != 1 ||
+				attempt := reserved.Load()
+				if attempt == nil {
+					t.Error("CREATE reached Kubernetes before a reservation")
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				endpoint := "/apis/postgresql.cnpg.io/v1/namespaces/db-infra/" + tc.resource +
+					"?fieldManager=iori-db-create-v1-" + *attempt + "&fieldValidation=Strict"
+				if err != nil || !jwsv1.ValidJTI(*attempt) || !bytes.Equal(got, body) || r.Method != http.MethodPost || r.ProtoMajor != 1 ||
 					r.RequestURI != endpoint || r.Header.Get("Authorization") != "Bearer "+cnpgCreateTestToken ||
 					r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Idempotency-Key") != "" ||
 					r.Header.Get("Impersonate-User") != "" {
@@ -56,6 +65,14 @@ func TestCNPGCreateClientPostsOnlyExactPlanObjects(t *testing.T) {
 			}))
 			defer server.Close()
 			cfg, order := cnpgCreateClientTestConfig(t, server, target, tc.operation, body)
+			reserve := cfg.Reserve
+			cfg.Reserve = func(ctx context.Context, intent dborderowner.EffectIntent, attemptID string) error {
+				if err := reserve(ctx, intent, attemptID); err != nil {
+					return err
+				}
+				reserved.Store(&attemptID)
+				return nil
+			}
 			client, err := NewCNPGCreateClient(cfg)
 			if err != nil {
 				t.Fatal(err)
@@ -104,6 +121,10 @@ func TestCNPGCreateClientPreflightRejectsBeforePost(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, order := cnpgCreateClientTestConfig(t, server, target, dborderowner.CreateCluster, body)
+			cfg.Reserve = func(context.Context, dborderowner.EffectIntent, string) error {
+				t.Error("invalid preflight reached the reservation authority")
+				return dborderowner.ErrUnavailable
+			}
 			candidate, raw := target, body
 			tc.amend(&cfg, &order, &candidate, &raw)
 			client, err := NewCNPGCreateClient(cfg)
@@ -114,6 +135,42 @@ func TestCNPGCreateClientPreflightRejectsBeforePost(t *testing.T) {
 				t.Fatalf("preflight returned %v after %d requests", err, calls.Load())
 			}
 		})
+	}
+}
+
+func TestCNPGCreateClientDoesNotSendWithoutConfirmedReservation(t *testing.T) {
+	target := fixtureTarget()
+	body := fixtureBody(target, `{"example":"approved"}`)
+	var calls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+	defer server.Close()
+	cfg, order := cnpgCreateClientTestConfig(t, server, target, dborderowner.CreateCluster, body)
+	cfg.Reserve = nil
+	if client, err := NewCNPGCreateClient(cfg); client != nil || !errors.Is(err, dborderowner.ErrInvalid) {
+		t.Fatal("writer accepted installation without a reservation authority")
+	}
+	cfg.Reserve = func(context.Context, dborderowner.EffectIntent, string) error {
+		return errors.New("private uncertain reservation result")
+	}
+	client, err := NewCNPGCreateClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Create(t.Context(), order, target, dborderowner.CreateCluster, body); err != dborderowner.ErrUnavailable || calls.Load() != 0 {
+		t.Fatalf("uncertain reservation returned %v after %d requests", err, calls.Load())
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cfg.Reserve = func(context.Context, dborderowner.EffectIntent, string) error {
+		cancel()
+		return nil
+	}
+	client, err = NewCNPGCreateClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Create(ctx, order, target, dborderowner.CreateCluster, body); err != ErrUnconfirmedCNPGCreate || calls.Load() != 0 {
+		t.Fatalf("cancellation after reservation returned %v after %d requests", err, calls.Load())
 	}
 }
 
@@ -161,6 +218,9 @@ func TestCNPGCreateClientNeverFollowsOrRepeatsUnconfirmedPost(t *testing.T) {
 			if err := client.Create(t.Context(), order, target, dborderowner.CreateCluster, body); err != ErrUnconfirmedCNPGCreate || calls.Load() != 1 {
 				t.Fatalf("uncertain CREATE returned %v after %d requests", err, calls.Load())
 			}
+			if err := client.Create(t.Context(), order, target, dborderowner.CreateCluster, body); err != dborderowner.ErrConflict || calls.Load() != 1 {
+				t.Fatalf("retry of a pending reservation returned %v after %d requests", err, calls.Load())
+			}
 		})
 	}
 }
@@ -195,6 +255,7 @@ func cnpgCreateClientTestConfig(t *testing.T, server *httptest.Server, target Cr
 	if err != nil {
 		t.Fatal(err)
 	}
+	var reserved atomic.Bool
 	return CNPGCreateClientConfig{
 		Origin: server.URL, CAFile: cnpgCreateClientTestCA(t, server.Certificate()), Timeout: 3 * time.Second,
 		Namespace: target.NamespaceTarget, Writer: admission.Writer, ResolvePlan: admission.ResolvePlan,
@@ -204,6 +265,15 @@ func cnpgCreateClientTestConfig(t *testing.T, server *httptest.Server, target Cr
 				t.Fatal("credential requested for a different native identity")
 			}
 			return cnpgCreateTestToken, nil
+		},
+		Reserve: func(_ context.Context, intent dborderowner.EffectIntent, attemptID string) error {
+			if intent != plan.intent() || !jwsv1.ValidJTI(attemptID) {
+				t.Fatal("reservation lost the exact approved intent or native attempt identifier")
+			}
+			if !reserved.CompareAndSwap(false, true) {
+				return dborderowner.ErrConflict
+			}
+			return nil
 		},
 	}, plan.Order
 }

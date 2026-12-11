@@ -46,10 +46,10 @@ func newObserverFixture(t *testing.T) *observerFixture {
 	f.plan = CreatePlan{Order: order, Operation: operation, Writer: writer,
 		TargetDigest: targetDigest, PlanDigest: planDigest, ProviderPlanDigest: providerDigest}
 	f.record.Dispatch = dborderowner.EffectDispatch{RequestID: uid(4), ConsumedAt: consumed,
-		Permit:      dborderowner.EffectPermit{ID: uid(8), RequestID: uid(4), Intent: intent, ExpiresAt: consumed.Add(time.Minute)},
+		Permit:      dborderowner.EffectPermit{ID: uid(8), RequestID: uid(4), CNPGAttemptID: cnpgFixtureAttemptID, Intent: intent, ExpiresAt: consumed.Add(time.Minute)},
 		ProofDigest: domainDigest("fixture/consumption", []byte("proof"))}
 	f.annotation, err = ConsumptionAuditValue(CreateClaim{Target: f.target,
-		Request: dborderowner.EffectRequest{Intent: intent, RequestID: f.record.Dispatch.RequestID}}, f.record.Dispatch)
+		Request: dborderowner.EffectRequest{Intent: intent, RequestID: f.record.Dispatch.RequestID, CNPGAttemptID: cnpgFixtureAttemptID}}, f.record.Dispatch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,8 @@ func newObserverFixture(t *testing.T) *observerFixture {
 	meta["creationTimestamp"] = consumed.Format(time.RFC3339)
 	f.event = map[string]any{
 		"apiVersion": "audit.k8s.io/v1", "kind": "Event", "level": "RequestResponse", "stage": "ResponseComplete",
-		"auditID": uid(20), "verb": "create", "requestURI": "/apis/postgresql.cnpg.io/v1/namespaces/db-infra/clusters?fieldManager=provider",
+		"auditID": uid(20), "verb": "create", "requestURI": "/apis/postgresql.cnpg.io/v1/namespaces/db-infra/clusters?fieldManager=iori-db-create-v1-" +
+			cnpgFixtureAttemptID + "&fieldValidation=Strict",
 		"requestReceivedTimestamp": consumed.Add(-time.Second).Format(time.RFC3339Nano),
 		"stageTimestamp":           consumed.Add(time.Second).Format(time.RFC3339Nano),
 		"user":                     writer,
@@ -101,7 +102,8 @@ func newObserverFixture(t *testing.T) *observerFixture {
 		},
 		ReadAudit: func(_ context.Context, query CNPGCreateAuditQuery) (CNPGCreateAuditBatch, error) {
 			f.calls[3]++
-			if query.Target != f.target || query.WebhookName != webhook || query.AdmissionUID != f.record.Dispatch.RequestID {
+			if query.Target != f.target || query.WebhookName != webhook || query.AdmissionUID != f.record.Dispatch.RequestID ||
+				query.CNPGAttemptID != f.record.Dispatch.Permit.CNPGAttemptID {
 				t.Fatal("audit lookup did not use the exact dispatch correlation key")
 			}
 			if f.batch.Events == nil {
@@ -182,6 +184,18 @@ func TestCNPGCreateObserverRejectsAmbiguousOrInvalidAudit(t *testing.T) {
 		{"wrong verb", func(f *observerFixture) { f.event["verb"] = "patch" }},
 		{"dry-run URI", func(f *observerFixture) {
 			f.event["requestURI"] = "/apis/postgresql.cnpg.io/v1/namespaces/db-infra/clusters?dryRun=All"
+		}},
+		{"wrong writer attempt URI", func(f *observerFixture) {
+			f.event["requestURI"] = "/apis/postgresql.cnpg.io/v1/namespaces/db-infra/clusters?" + cnpgCreateQuery(uid(48))
+		}},
+		{"no writer-attempt field manager", func(f *observerFixture) {
+			f.event["requestURI"] = "/apis/postgresql.cnpg.io/v1/namespaces/db-infra/clusters?fieldValidation=Strict"
+		}},
+		{"duplicate writer-attempt field manager", func(f *observerFixture) {
+			f.event["requestURI"] = f.event["requestURI"].(string) + "&fieldManager=iori-db-create-v1-" + cnpgFixtureAttemptID
+		}},
+		{"duplicate validation query", func(f *observerFixture) {
+			f.event["requestURI"] = f.event["requestURI"].(string) + "&fieldValidation=Strict"
 		}},
 		{"incomplete audit", func(f *observerFixture) { f.event["stage"] = "ResponseStarted" }},
 		{"audit policy lacks response", func(f *observerFixture) { f.event["level"] = "Metadata" }},

@@ -29,7 +29,8 @@ func correlateCNPGCreateAudit(raw []byte, query CNPGCreateAuditQuery, dispatch d
 	uri, _ := event["requestURI"].(string)
 	if event["apiVersion"] != "audit.k8s.io/v1" || event["kind"] != "Event" || event["stage"] != "ResponseComplete" ||
 		event["level"] != "RequestResponse" || event["verb"] != "create" || event["impersonatedUser"] != nil ||
-		!jwsv1.ValidJTI(audit.id) || audit.id == query.AdmissionUID || !cnpgCreateAuditURI(uri, query.Target) {
+		!jwsv1.ValidJTI(audit.id) || audit.id == query.AdmissionUID || query.CNPGAttemptID != dispatch.Permit.CNPGAttemptID ||
+		!cnpgCreateAuditURI(uri, query.Target, query.CNPGAttemptID) {
 		return audit, false
 	}
 	receivedAt := auditTime(event["requestReceivedTimestamp"])
@@ -71,22 +72,11 @@ func correlateCNPGCreateAudit(raw []byte, query CNPGCreateAuditQuery, dispatch d
 	return audit, ok && createdBody == intent.PlanDigest
 }
 
-func cnpgCreateAuditURI(raw string, target CreateTarget) bool {
+func cnpgCreateAuditURI(raw string, target CreateTarget, attemptID string) bool {
 	uri, err := url.ParseRequestURI(raw)
-	if err != nil || uri.IsAbs() || uri.Host != "" || uri.Fragment != "" ||
-		uri.EscapedPath() != "/apis/"+cnpgGroup+"/"+cnpgVersion+"/namespaces/"+target.Namespace+"/"+target.Resource {
-		return false
-	}
-	parameters, err := url.ParseQuery(uri.RawQuery)
-	if err != nil {
-		return false
-	}
-	for name := range parameters {
-		if strings.EqualFold(name, "dryRun") {
-			return false
-		}
-	}
-	return true
+	return err == nil && !uri.IsAbs() && uri.Host == "" && uri.Fragment == "" && jwsv1.ValidJTI(attemptID) &&
+		uri.EscapedPath() == "/apis/"+cnpgGroup+"/"+cnpgVersion+"/namespaces/"+target.Namespace+"/"+target.Resource &&
+		uri.RawQuery == cnpgCreateQuery(attemptID)
 }
 
 func auditTime(value any) time.Time {

@@ -21,6 +21,7 @@ import (
 
 const cnpgGroup = "postgresql.cnpg.io"
 const cnpgVersion = "v1"
+const cnpgCreateFieldManagerPrefix = "iori-db-create-v1-"
 
 func decodeReview(raw []byte) (string, map[string]any, bool) {
 	root := jsonObject(raw)
@@ -30,13 +31,13 @@ func decodeReview(raw []byte) (string, map[string]any, bool) {
 	return uid, request, ok
 }
 
-func nativeCreate(enrolled NamespaceTarget, request map[string]any) (CreateTarget, WriterIdentity, bool, map[string]any, bool) {
+func nativeCreate(enrolled NamespaceTarget, request map[string]any) (CreateTarget, WriterIdentity, bool, string, map[string]any, bool) {
 	target := CreateTarget{NamespaceTarget: enrolled}
 	if !fields(request, "uid", "kind", "resource", "operation", "namespace", "name", "userInfo", "object", "oldObject",
 		"dryRun", "options", "requestKind", "requestResource", "requestSubResource", "subResource") ||
 		request["operation"] != "CREATE" || request["namespace"] != enrolled.Namespace || request["oldObject"] != nil ||
 		!emptyString(request["subResource"]) || !emptyString(request["requestSubResource"]) {
-		return target, WriterIdentity{}, false, nil, false
+		return target, WriterIdentity{}, false, "", nil, false
 	}
 	target.Name, _ = request["name"].(string)
 	kind, _ := request["kind"].(map[string]any)
@@ -44,13 +45,13 @@ func nativeCreate(enrolled NamespaceTarget, request map[string]any) (CreateTarge
 	target.Resource = cnpgResource(target.Kind)
 	if !objectName(target.Name) || target.Resource == "" || !resourceIdentity(request["kind"], "kind", target.Kind) ||
 		!resourceIdentity(request["resource"], "resource", target.Resource) {
-		return target, WriterIdentity{}, false, nil, false
+		return target, WriterIdentity{}, false, "", nil, false
 	}
 	if converted, supplied := request["requestKind"]; supplied && !resourceIdentity(converted, "kind", target.Kind) {
-		return target, WriterIdentity{}, false, nil, false
+		return target, WriterIdentity{}, false, "", nil, false
 	}
 	if converted, supplied := request["requestResource"]; supplied && !resourceIdentity(converted, "resource", target.Resource) {
-		return target, WriterIdentity{}, false, nil, false
+		return target, WriterIdentity{}, false, "", nil, false
 	}
 	user, _ := request["userInfo"].(map[string]any)
 	var writer WriterIdentity
@@ -58,9 +59,10 @@ func nativeCreate(enrolled NamespaceTarget, request map[string]any) (CreateTarge
 	writer.UID, _ = user["uid"].(string)
 	dryRun, dryRunSet := request["dryRun"].(bool)
 	object, _ := request["object"].(map[string]any)
+	attemptID, optionsOK := createOptionsAttempt(request["options"], dryRun)
 	ok := fields(user, "username", "uid", "groups", "extra") && validUserSupplement(user) && principal.MatchString(writer.Username) &&
-		jwsv1.ValidJTI(writer.UID) && dryRunSet && optionsMatch(request["options"], dryRun) && object != nil
-	return target, writer, dryRun, object, ok
+		jwsv1.ValidJTI(writer.UID) && dryRunSet && optionsOK && object != nil
+	return target, writer, dryRun, attemptID, object, ok
 }
 
 func validUserSupplement(user map[string]any) bool {
@@ -94,29 +96,35 @@ func stringArray(value any) bool {
 	return true
 }
 
-func optionsMatch(value any, dryRun bool) bool {
-	if value == nil {
-		return true
-	}
+func createOptionsAttempt(value any, dryRun bool) (string, bool) {
 	options, ok := value.(map[string]any)
 	if !ok || !fields(options, "apiVersion", "kind", "dryRun", "fieldManager", "fieldValidation") ||
 		(options["kind"] != nil && options["kind"] != "CreateOptions") ||
 		(options["apiVersion"] != nil && options["apiVersion"] != "v1" && options["apiVersion"] != "meta.k8s.io/v1") {
-		return false
+		return "", false
 	}
 	for _, field := range []string{"fieldManager", "fieldValidation"} {
 		if value, supplied := options[field]; supplied {
 			if _, ok := value.(string); !ok {
-				return false
+				return "", false
 			}
 		}
 	}
 	dryOption, supplied := options["dryRun"]
-	if !supplied {
-		return true
+	actions, dryOptionOK := dryOption.([]any)
+	if dryRun {
+		return "", dryOptionOK && len(actions) == 1 && actions[0] == "All"
 	}
-	actions, ok := dryOption.([]any)
-	return ok && ((!dryRun && len(actions) == 0) || (dryRun && len(actions) == 1 && actions[0] == "All"))
+	if (supplied && (!dryOptionOK || len(actions) != 0)) || options["fieldValidation"] != "Strict" {
+		return "", false
+	}
+	manager, _ := options["fieldManager"].(string)
+	attemptID, prefixed := strings.CutPrefix(manager, cnpgCreateFieldManagerPrefix)
+	return attemptID, prefixed && jwsv1.ValidJTI(attemptID)
+}
+
+func cnpgCreateQuery(attemptID string) string {
+	return "fieldManager=" + cnpgCreateFieldManagerPrefix + attemptID + "&fieldValidation=Strict"
 }
 
 func resourceIdentity(value any, key, expected string) bool {
@@ -229,7 +237,8 @@ func AuditAnnotationKeyForRequest(uid string) string {
 func ConsumptionAuditValue(claim CreateClaim, dispatch dborderowner.EffectDispatch) (string, error) {
 	intent := claim.Request.Intent
 	if dispatch.Permit.Intent != intent || dispatch.RequestID != claim.Request.RequestID || dispatch.Permit.RequestID != dispatch.RequestID ||
-		!jwsv1.ValidJTI(dispatch.RequestID) || !jwsv1.ValidJTI(dispatch.Permit.ID) ||
+		!jwsv1.ValidJTI(dispatch.RequestID) || !jwsv1.ValidJTI(dispatch.Permit.ID) || !jwsv1.ValidJTI(claim.Request.CNPGAttemptID) ||
+		dispatch.Permit.CNPGAttemptID != claim.Request.CNPGAttemptID ||
 		!workloaddelivery.ValidMaterialDigest(intent.ProviderPlanDigest) ||
 		!workloaddelivery.ValidMaterialDigest(dispatch.ProofDigest) || !workloaddelivery.ValidMaterialDigest(intent.PlanDigest) ||
 		!jwsv1.ValidJTI(intent.PrincipalUID) || !principal.MatchString(intent.Principal) ||
@@ -238,7 +247,7 @@ func ConsumptionAuditValue(claim CreateClaim, dispatch dborderowner.EffectDispat
 		dispatch.ConsumedAt.IsZero() || !dispatch.ConsumedAt.Before(dispatch.Permit.ExpiresAt) {
 		return "", dborderowner.ErrInvalid
 	}
-	raw, _ := json.Marshal([]string{dispatch.RequestID, dispatch.Permit.ID, dispatch.ProofDigest, intent.ProviderPlanDigest,
+	raw, _ := json.Marshal([]string{claim.Request.CNPGAttemptID, dispatch.RequestID, dispatch.Permit.ID, dispatch.ProofDigest, intent.ProviderPlanDigest,
 		intent.Order.Key.RequestID, intent.Order.AttemptID, intent.Order.DecisionID, intent.TargetDigest, intent.PlanDigest,
 		intent.Principal, intent.PrincipalUID, dispatch.ConsumedAt.UTC().Format(time.RFC3339Nano),
 		dispatch.Permit.ExpiresAt.UTC().Format(time.RFC3339Nano)})
