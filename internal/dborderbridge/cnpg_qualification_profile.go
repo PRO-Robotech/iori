@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -44,11 +45,12 @@ var (
 // by UID. The installation operator enrolls the guard only after the native
 // checks in deploy/database-qualification.
 type CNPGQualificationProfileConfig struct {
-	Origin, CAFile string
-	Timeout        time.Duration
-	Credentials    func(context.Context) (string, error)
-	Namespace      dbordereffect.NamespaceTarget
-	Actor          dbordereffect.WriterIdentity
+	Origin, CAFile   string
+	ServerSPKISHA256 [sha256.Size]byte
+	Timeout          time.Duration
+	Credentials      func(context.Context) (string, error)
+	Namespace        dbordereffect.NamespaceTarget
+	Actor            dbordereffect.WriterIdentity
 
 	ProfileConfigMap, ProfileConfigMapUID                    string
 	GuardName, LiveWebhookConfig                             string
@@ -64,7 +66,7 @@ type CNPGQualificationProfileReader struct {
 
 func NewCNPGQualificationProfileReader(cfg CNPGQualificationProfileConfig) (*CNPGQualificationProfileReader, error) {
 	origin, err := ioriclient.NormalizeOrigin(cfg.Origin)
-	if err != nil || cfg.CAFile == "" || cfg.Credentials == nil || cfg.Timeout <= 0 || cfg.Timeout > 30*time.Second ||
+	if err != nil || origin != cfg.Origin || cfg.CAFile == "" || cfg.ServerSPKISHA256 == ([sha256.Size]byte{}) || cfg.Credentials == nil || cfg.Timeout <= 0 || cfg.Timeout > 30*time.Second ||
 		!validQualificationNamespace(cfg.Namespace) || !jwsv1.ValidJTI(cfg.ProfileConfigMapUID) ||
 		!qualificationLabel.MatchString(cfg.OperatorNamespace) || !qualificationLabel.MatchString(cfg.OperatorContainer) {
 		return nil, dborderowner.ErrInvalid
@@ -86,6 +88,15 @@ func NewCNPGQualificationProfileReader(cfg CNPGQualificationProfileConfig) (*CNP
 	if err != nil {
 		return nil, dborderowner.ErrInvalid
 	}
+	transport.TLSClientConfig.VerifyConnection = func(connection tls.ConnectionState) error {
+		if len(connection.PeerCertificates) == 0 ||
+			sha256.Sum256(connection.PeerCertificates[0].RawSubjectPublicKeyInfo) != cfg.ServerSPKISHA256 {
+			return dborderowner.ErrDenied
+		}
+		return nil
+	}
+	// Reuse the authenticated connection for the named read-only GETs.
+	transport.DisableKeepAlives = false
 	return &CNPGQualificationProfileReader{config: cfg, api: *api, client: &http.Client{Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
@@ -202,7 +213,7 @@ func (r *CNPGQualificationProfileReader) Read(ctx context.Context) (dbordereffec
 		{"apps/v1", "Deployment", "deployments", cfg.OperatorNamespace, cfg.OperatorDeployment, ""},
 	}
 	hash := sha256.New()
-	_, _ = io.WriteString(hash, "iori/database/cnpg/live-admission-profile/v1\x00")
+	_, _ = io.WriteString(hash, "iori/database/cnpg/live-admission-profile/v1\x00"+configMap.Metadata.UID+"\x00")
 	recordQualificationResource(hash, namespace, activeNamespace)
 	recordQualificationResource(hash, policy, activePolicy)
 	for _, resource := range resources {

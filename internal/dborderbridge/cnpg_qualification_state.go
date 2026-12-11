@@ -91,6 +91,14 @@ func (r *CNPGQualificationStateReader) Read(ctx context.Context, order dborderow
 	if err != nil || profile.Namespace != cfg.Namespace {
 		return state, dborderowner.ErrDenied
 	}
+	latest, err := discoverTarget(ctx, cfg.Targets, cfg.Namespace.Scope, cfg.ControllerID)
+	if err != nil {
+		return state, err
+	}
+	current := orders[index]
+	if !slices.Contains(latest, current) {
+		return state, dborderowner.ErrDenied
+	}
 	qualification, err := r.readOrder(ctx, order)
 	if err != nil {
 		return state, err
@@ -99,7 +107,6 @@ func (r *CNPGQualificationStateReader) Read(ctx context.Context, order dborderow
 		return state, dborderowner.ErrUnavailable
 	}
 	accepted := qualification.Accepted
-	current := orders[index]
 	if sourceOrder(accepted.Admission) != current || accepted.AttemptID != order.AttemptID || accepted.DecisionID != order.DecisionID {
 		return state, dborderowner.ErrDenied
 	}
