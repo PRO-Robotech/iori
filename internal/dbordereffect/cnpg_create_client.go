@@ -6,6 +6,8 @@ package dbordereffect
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"mime"
@@ -53,16 +55,17 @@ type ReserveCNPGCreate func(context.Context, dborderowner.EffectIntent, string) 
 // ResolvePlan must use the trusted frozen plan independently of the input body.
 // Install the fail-closed validating webhook before using the client.
 type CNPGCreateClientConfig struct {
-	Origin          string
-	CAFile          string
-	Timeout         time.Duration
-	Namespace       NamespaceTarget
-	Writer          WriterIdentity
-	Credentials     CNPGCreateCredential
-	VerifyNamespace VerifyNamespace
-	ConfirmGuard    ConfirmCNPGAdmissionGuard
-	ResolvePlan     ResolveCreatePlan
-	Reserve         ReserveCNPGCreate
+	Origin           string
+	CAFile           string
+	ServerSPKISHA256 [sha256.Size]byte
+	Timeout          time.Duration
+	Namespace        NamespaceTarget
+	Writer           WriterIdentity
+	Credentials      CNPGCreateCredential
+	VerifyNamespace  VerifyNamespace
+	ConfirmGuard     ConfirmCNPGAdmissionGuard
+	ResolvePlan      ResolveCreatePlan
+	Reserve          ReserveCNPGCreate
 }
 
 type CNPGCreateClient struct {
@@ -73,7 +76,8 @@ type CNPGCreateClient struct {
 
 func NewCNPGCreateClient(cfg CNPGCreateClientConfig) (*CNPGCreateClient, error) {
 	origin, err := ioriclient.NormalizeOrigin(cfg.Origin)
-	if err != nil || cfg.CAFile == "" || cfg.Timeout <= 0 || cfg.Timeout > 30*time.Second ||
+	if err != nil || origin != cfg.Origin || cfg.CAFile == "" || cfg.ServerSPKISHA256 == ([sha256.Size]byte{}) ||
+		cfg.Timeout <= 0 || cfg.Timeout > 30*time.Second ||
 		!observedNamespaceValid(cfg.Namespace) || !principal.MatchString(cfg.Writer.Username) || !jwsv1.ValidJTI(cfg.Writer.UID) ||
 		cfg.Credentials == nil || cfg.VerifyNamespace == nil || cfg.ConfirmGuard == nil || cfg.ResolvePlan == nil || cfg.Reserve == nil {
 		return nil, dborderowner.ErrInvalid
@@ -85,6 +89,13 @@ func NewCNPGCreateClient(cfg CNPGCreateClientConfig) (*CNPGCreateClient, error) 
 	transport, err := ioriclient.NewSingleExchangeTransport(cfg.CAFile)
 	if err != nil {
 		return nil, dborderowner.ErrInvalid
+	}
+	transport.TLSClientConfig.VerifyConnection = func(state tls.ConnectionState) error {
+		if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 ||
+			sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo) != cfg.ServerSPKISHA256 {
+			return dborderowner.ErrDenied
+		}
+		return nil
 	}
 	client := &http.Client{
 		Transport:     transport,

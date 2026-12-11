@@ -6,6 +6,7 @@ package dbordereffect
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -278,15 +279,29 @@ func TestCNPGCreateClientRejectsUntrustedAPIServer(t *testing.T) {
 		w.WriteHeader(http.StatusBadRequest)
 	}))
 	defer server.Close()
-	cfg, order := cnpgCreateClientTestConfig(t, server, target, dborderowner.CreateCluster, body)
 	unrelated := fixturePeer(t, "spiffe://fixture.local/ns/control-plane/sa/unrelated")
-	cfg.CAFile = cnpgCreateClientTestCA(t, unrelated.PeerCertificates[0])
-	client, err := NewCNPGCreateClient(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := client.Create(t.Context(), order, target, dborderowner.CreateCluster, body); err != ErrUnconfirmedCNPGCreate || calls.Load() != 0 {
-		t.Fatalf("untrusted HTTPS CREATE returned %v after %d requests", err, calls.Load())
+	for _, tc := range []struct {
+		name string
+		edit func(*CNPGCreateClientConfig)
+	}{
+		{"untrusted CA", func(cfg *CNPGCreateClientConfig) {
+			cfg.CAFile = cnpgCreateClientTestCA(t, unrelated.PeerCertificates[0])
+		}},
+		{"trusted CA with different key", func(cfg *CNPGCreateClientConfig) {
+			cfg.ServerSPKISHA256 = sha256.Sum256(unrelated.PeerCertificates[0].RawSubjectPublicKeyInfo)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, order := cnpgCreateClientTestConfig(t, server, target, dborderowner.CreateCluster, body)
+			tc.edit(&cfg)
+			client, err := NewCNPGCreateClient(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := client.Create(t.Context(), order, target, dborderowner.CreateCluster, body); err != ErrUnconfirmedCNPGCreate || calls.Load() != 0 {
+				t.Fatalf("untrusted HTTPS CREATE returned %v after %d requests", err, calls.Load())
+			}
+		})
 	}
 }
 
@@ -302,7 +317,8 @@ func cnpgCreateClientTestConfig(t *testing.T, server *httptest.Server, target Cr
 	var reserved atomic.Bool
 	return CNPGCreateClientConfig{
 		Origin: server.URL, CAFile: cnpgCreateClientTestCA(t, server.Certificate()), Timeout: 3 * time.Second,
-		Namespace: target.NamespaceTarget, Writer: admission.Writer, ResolvePlan: admission.ResolvePlan,
+		ServerSPKISHA256: sha256.Sum256(server.Certificate().RawSubjectPublicKeyInfo),
+		Namespace:        target.NamespaceTarget, Writer: admission.Writer, ResolvePlan: admission.ResolvePlan,
 		VerifyNamespace: admission.VerifyNamespace,
 		ConfirmGuard: func(context.Context, NamespaceTarget, WriterIdentity) (time.Time, error) {
 			return time.Now().Add(3 * time.Second), nil
