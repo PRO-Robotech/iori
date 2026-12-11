@@ -215,9 +215,9 @@ func (r *CNPGReconciler) reconcileOperation(ctx context.Context, object cnpgReco
 	order := object.intent.Order
 	record, err := r.journal.Find(ctx, order, object.Operation)
 	if errors.Is(err, dborderowner.ErrNotFound) && ctx.Err() == nil {
-		ready, err := r.maySend(ctx, object)
-		if err != nil || !ready {
-			return nil, err
+		ready, sendErr := r.maySend(ctx, object)
+		if sendErr != nil || !ready {
+			return nil, sendErr
 		}
 		err = r.create(ctx, order, object.Target, object.Operation, object.Object)
 		if err != nil && !errors.Is(err, ErrUnconfirmedCNPGCreate) && !errors.Is(err, dborderowner.ErrConflict) {
