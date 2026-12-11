@@ -5,6 +5,8 @@ package dbordereffect
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"reflect"
@@ -51,7 +53,7 @@ func (v cnpgQualificationVerifier) validCapture(object CNPGCreateObject, request
 		return false
 	}
 	annotations, isObject := event["annotations"].(map[string]any)
-	if event["annotations"] != nil && !isObject {
+	if !isObject || annotations[cnpgQualificationGuardMarker(target.NamespaceUID, request.Actor.UID)] != request.Actor.UID {
 		return false
 	}
 	for key, value := range annotations {
@@ -80,6 +82,12 @@ func (v cnpgQualificationVerifier) validCapture(object CNPGCreateObject, request
 	}
 	_, auditDigest, err := approvedCNPGOrderBody(object, auditedBody)
 	return err == nil && auditDigest == responseDigest
+}
+
+// Keep the policy identity aligned with deploy/database-qualification/render.py.
+func cnpgQualificationGuardMarker(namespaceUID, actorUID string) string {
+	sum := sha256.Sum256([]byte(namespaceUID + "/" + actorUID))
+	return "iori-cnpg-qualify-" + hex.EncodeToString(sum[:12]) + "/dry-run-qualified-v1"
 }
 
 // Kubernetes decodes CRD schema defaults before logging requestObject, but

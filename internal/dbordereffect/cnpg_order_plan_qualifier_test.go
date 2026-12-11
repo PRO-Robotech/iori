@@ -67,8 +67,14 @@ func TestCNPGOrderQualifierRejectsMismatchedAuthenticatedAudit(t *testing.T) {
 		{"live request", func(audit map[string]any) { audit["requestURI"] = "/apis/example?fieldValidation=Strict" }},
 		{"actor mismatch", func(audit map[string]any) { audit["user"].(map[string]string)["uid"] = uid(991) }},
 		{"different namespace", func(audit map[string]any) { audit["objectRef"].(map[string]string)["namespace"] = "other" }},
+		{"missing policy result", func(audit map[string]any) { delete(audit, "annotations") }},
+		{"different policy result", func(audit map[string]any) {
+			for key := range audit["annotations"].(map[string]string) {
+				audit["annotations"].(map[string]string)[key] = uid(992)
+			}
+		}},
 		{"admission spent", func(audit map[string]any) {
-			audit["annotations"] = map[string]string{"live.iori.example/" + AuditAnnotationKey: "spent"}
+			audit["annotations"].(map[string]string)["live.iori.example/"+AuditAnnotationKey] = "spent"
 		}},
 		{"foreign request body", func(audit map[string]any) {
 			object := audit["requestObject"].(map[string]any)
@@ -191,6 +197,7 @@ func (f *cnpgQualifierFixture) capture(_ context.Context, request CNPGQualificat
 		"user": map[string]string{"username": request.Actor.Username, "uid": request.Actor.UID},
 		"objectRef": map[string]string{"name": request.Target.Name, "namespace": request.Target.Namespace, "resource": request.Target.Resource,
 			"apiGroup": cnpgGroup, "apiVersion": cnpgVersion},
+		"annotations":   map[string]string{cnpgQualificationGuardMarker(request.Target.NamespaceUID, request.Actor.UID): request.Actor.UID},
 		"requestObject": auditedRequest, "responseObject": capture.Response, "responseStatus": map[string]any{"code": 201}}
 	if f.amendAudit != nil {
 		f.amendAudit(audit)
