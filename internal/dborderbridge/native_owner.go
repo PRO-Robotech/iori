@@ -13,6 +13,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/dborderproof"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
@@ -24,14 +25,21 @@ type NativeOwnerConfig struct {
 	Database        *pgxpool.Config
 	Registry        dborderowner.Config
 	WAL             store.WALAuthority
-	Verifiers       dborderowner.EffectVerifiers
-	VerifyEffects   dborderowner.VerifyEffectCorrelation
+	Proof           NativeProofAuthorities
+	CurrentPlan     func(context.Context, dborderowner.EffectOrder) (dborderowner.EffectPlan, error)
+	MaxPermit       time.Duration
 	ControllerID    string
 	Targets         TargetReader
 	Admission       AdmissionAuthority
 	CNPG            NativeCNPGAuthorities
 	OpenBao         NativeOpenBaoAuthorities
 	SignPublication func(context.Context, dborderowner.NativeEffectAttestation) ([]byte, error)
+}
+
+type NativeProofAuthorities struct {
+	Audience string
+	Keys     map[dborderproof.Role]dborderproof.VerificationKey
+	Checks   dborderproof.Checks
 }
 
 type NativeCNPGAuthorities struct {
@@ -79,17 +87,26 @@ func OpenNativeOwner(ctx context.Context, config NativeOwnerConfig) (*NativeOwne
 	if len(signingKey) != ed25519.PrivateKeySize || !publicKey.Equal(signingKey.Public()) {
 		return nil, dborderowner.ErrInvalid
 	}
-	verifiers := config.Verifiers
+	proof, err := nativeProofVerifier(config)
+	if err != nil {
+		return nil, err
+	}
 	issuance, err := dbordereffect.NewOpenBaoBindingIssuanceVerifier(config.OpenBao.NativeIssuer.Audit, publicKey)
 	if err != nil {
 		return nil, err
 	}
-	verifiers.VerifyBindingIssuance = issuance
+	owner.VerifyAdmission = proof.VerifyAdmission
+	owner.VerifyResources = proof.VerifyResources
+	owner.VerifyPublication = proof.VerifyPublication
+	verifiers := dborderowner.EffectVerifiers{
+		MaxPermitLifetime: config.MaxPermit, CurrentPlan: config.CurrentPlan, VerifyPermit: proof.VerifyPermit,
+		VerifyBindingIssuance: issuance, VerifyOutcome: proof.VerifyOutcome, VerifyClose: proof.VerifyClose,
+	}
 	registry, err := dborderowner.Open(ctx, config.Database, owner, config.WAL)
 	if err != nil {
 		return nil, err
 	}
-	runtime, err := openNativeOwner(ctx, config, registry, verifiers)
+	runtime, err := openNativeOwner(ctx, config, registry, verifiers, proof.VerifyEffectCorrelation)
 	if err != nil {
 		registry.Close()
 		return nil, err
@@ -97,14 +114,35 @@ func OpenNativeOwner(ctx context.Context, config NativeOwnerConfig) (*NativeOwne
 	return runtime, nil
 }
 
+func nativeProofVerifier(config NativeOwnerConfig) (*dborderproof.Verifier, error) {
+	if config.CurrentPlan == nil || config.MaxPermit <= 0 || config.SignPublication == nil {
+		return nil, dborderowner.ErrInvalid
+	}
+	for _, role := range [...]dborderproof.Role{
+		dborderproof.AdmissionRole, dborderproof.PermitRole, dborderproof.OutcomeRole,
+		dborderproof.CloseRole, dborderproof.ResourcesRole, dborderproof.PublicationRole,
+	} {
+		if _, ok := config.Proof.Keys[role]; !ok {
+			return nil, dborderowner.ErrInvalid
+		}
+	}
+	cnpg, bao := config.CNPG.Writer.Writer, config.OpenBao.Broker.Identity
+	return dborderproof.NewVerifier(dborderproof.Settings{
+		Scope: config.Registry.Scope, Audience: config.Proof.Audience, ControllerSubjectID: "service_account:" + config.ControllerID,
+		CNPGWriter:    dborderproof.Principal{Name: cnpg.Username, UID: cnpg.UID},
+		BindingWriter: dborderproof.Principal{Name: bao.Principal, UID: bao.UID},
+		ClusterID:     config.Registry.ClusterID, NamespaceUID: config.Registry.NamespaceUID, Vault: config.Registry.Vault,
+	}, config.Proof.Keys, config.Proof.Checks)
+}
+
 func openNativeOwner(ctx context.Context, config NativeOwnerConfig, registry *dborderowner.Store,
-	verifiers dborderowner.EffectVerifiers,
+	verifiers dborderowner.EffectVerifiers, correlate dborderowner.VerifyEffectCorrelation,
 ) (*NativeOwner, error) {
 	fence, err := dborderowner.OpenEffectFence(ctx, registry, verifiers)
 	if err != nil {
 		return nil, err
 	}
-	effectsRegistry, err := dborderowner.NewEffectRegistry(fence, config.VerifyEffects)
+	effectsRegistry, err := dborderowner.NewEffectRegistry(fence, correlate)
 	if err != nil {
 		return nil, err
 	}
