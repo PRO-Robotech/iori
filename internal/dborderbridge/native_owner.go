@@ -42,13 +42,12 @@ type NativeProofAuthorities struct {
 }
 
 type NativeCNPGAuthorities struct {
-	Writer               dbordereffect.CNPGCreateClientConfig
-	Admission            dbordereffect.Config
-	Observer             dbordereffect.CNPGCreateObserverConfig
-	Plan                 dbordereffect.CNPGOrderPlanConfig
-	ResolveAdmittedOrder ResolveAdmittedCNPGOrder
-	SignOutcome          dbordereffect.SignCNPGOutcome
-	SignResources        dbordereffect.SignCNPGResources
+	Writer        dbordereffect.CNPGCreateClientConfig
+	Admission     dbordereffect.Config
+	Observer      dbordereffect.CNPGCreateObserverConfig
+	Plan          dbordereffect.CNPGOrderPlanConfig
+	SignOutcome   dbordereffect.SignCNPGOutcome
+	SignResources dbordereffect.SignCNPGResources
 }
 
 type NativeOpenBaoAuthorities struct {
@@ -93,7 +92,7 @@ func OpenNativeOwner(ctx context.Context, config NativeOwnerConfig) (*NativeOwne
 	}
 	plan, err := NewNativePlan(NativePlanConfig{
 		CNPG: config.CNPG.Plan, OpenBao: config.OpenBao.Broker.BindingPlanConfig(),
-		Registry: owner, ResolveAdmittedOrder: config.CNPG.ResolveAdmittedOrder,
+		Registry: owner,
 	})
 	if err != nil {
 		return nil, err
@@ -157,7 +156,11 @@ func openNativeOwner(ctx context.Context, config NativeOwnerConfig, registry *db
 	if err != nil {
 		return nil, err
 	}
-	cnpg, admission, err := openNativeCNPG(config.CNPG, fence, plan)
+	resolveTarget, err := plan.CreatePlanResolver(fence.FindFrozenPlan)
+	if err != nil {
+		return nil, err
+	}
+	cnpg, admission, err := openNativeCNPG(config.CNPG, fence, plan, resolveTarget)
 	if err != nil {
 		return nil, err
 	}
@@ -186,9 +189,11 @@ func openNativeOwner(ctx context.Context, config NativeOwnerConfig, registry *db
 	return &NativeOwner{Coordinator: coordinator, Admission: admission, registry: registry}, nil
 }
 
-func openNativeCNPG(cfg NativeCNPGAuthorities, fence *dborderowner.EffectFence, plan *NativePlan) (*dbordereffect.CNPGReconciler, http.Handler, error) {
+func openNativeCNPG(cfg NativeCNPGAuthorities, fence *dborderowner.EffectFence, plan *NativePlan,
+	resolveTarget dbordereffect.ResolveCreatePlan,
+) (*dbordereffect.CNPGReconciler, http.Handler, error) {
 	admission := cfg.Admission
-	admission.VerifyNamespace, admission.ResolvePlan = cfg.Writer.VerifyNamespace, plan.ResolveCreatePlan
+	admission.VerifyNamespace, admission.ResolvePlan = cfg.Writer.VerifyNamespace, resolveTarget
 	admission.Consume = func(ctx context.Context, claim dbordereffect.CreateClaim, signed dbordereffect.SignedCreatePermit) (dborderowner.EffectDispatch, error) {
 		return fence.Consume(ctx, signed.Permit, claim.Request, signed.Proof)
 	}
@@ -198,7 +203,7 @@ func openNativeCNPG(cfg NativeCNPGAuthorities, fence *dborderowner.EffectFence, 
 	}
 	writerCfg, observerCfg := cfg.Writer, cfg.Observer
 	writerCfg.Reserve, observerCfg.ReadDispatch = fence.ReserveCNPGCreate, fence.Find
-	writerCfg.ResolvePlan, observerCfg.ResolvePlan = plan.ResolveCreatePlan, plan.ResolveCreatePlan
+	writerCfg.ResolvePlan, observerCfg.ResolvePlan = resolveTarget, resolveTarget
 	writer, err := dbordereffect.NewCNPGCreateClient(writerCfg)
 	if err != nil {
 		return nil, nil, err

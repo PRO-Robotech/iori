@@ -14,26 +14,19 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
-// ResolveAdmittedCNPGOrder reads the exact accepted order for a literal
-// target from an enrolled, read-only authority. The authority derives the
-// order from native coordinates independently of the AdmissionReview body.
-type ResolveAdmittedCNPGOrder func(context.Context, dbordereffect.CreateTarget) (dborderowner.EffectOrder, error)
-
 type NativePlanConfig struct {
-	CNPG                 dbordereffect.CNPGOrderPlanConfig
-	OpenBao              dbordereffect.OpenBaoBindingPlanConfig
-	Registry             dborderowner.Config
-	ResolveAdmittedOrder ResolveAdmittedCNPGOrder
+	CNPG     dbordereffect.CNPGOrderPlanConfig
+	OpenBao  dbordereffect.OpenBaoBindingPlanConfig
+	Registry dborderowner.Config
 }
 
 // NativePlan composes the same independently approved CNPG artifact and exact
 // initial KV descriptor for the fence, reconciler, admission and material reader.
 type NativePlan struct {
-	renderer     *dbordereffect.CNPGOrderPlanRenderer
-	binding      *dbordereffect.OpenBaoBindingPlan
-	namespace    dbordereffect.NamespaceTarget
-	writer       dbordereffect.WriterIdentity
-	resolveOrder ResolveAdmittedCNPGOrder
+	renderer  *dbordereffect.CNPGOrderPlanRenderer
+	binding   *dbordereffect.OpenBaoBindingPlan
+	namespace dbordereffect.NamespaceTarget
+	writer    dbordereffect.WriterIdentity
 }
 
 func NewNativePlan(cfg NativePlanConfig) (*NativePlan, error) {
@@ -54,8 +47,7 @@ func NewNativePlan(cfg NativePlanConfig) (*NativePlan, error) {
 	if err != nil {
 		return nil, safeError(err)
 	}
-	return &NativePlan{renderer: renderer, binding: binding, namespace: profile.Namespace, writer: profile.Writer,
-		resolveOrder: cfg.ResolveAdmittedOrder}, nil
+	return &NativePlan{renderer: renderer, binding: binding, namespace: profile.Namespace, writer: profile.Writer}, nil
 }
 
 // CurrentPlan implements the fence's current provider plan port. Its only
@@ -101,31 +93,6 @@ func (p *NativePlan) CreatePlanResolver(readFrozenPlan ReadFrozenNativePlan) (db
 		return dbordereffect.CreatePlan{Order: approved.Order, Operation: descriptor.Operation, Writer: writer,
 			TargetDigest: descriptor.TargetDigest, PlanDigest: descriptor.PlanDigest, ProviderPlanDigest: digest}, nil
 	}, nil
-}
-
-func (p *NativePlan) ResolveCreatePlan(ctx context.Context, target dbordereffect.CreateTarget, writer dbordereffect.WriterIdentity) (dbordereffect.CreatePlan, error) {
-	if target.NamespaceTarget != p.namespace || writer != p.writer {
-		return dbordereffect.CreatePlan{}, dborderowner.ErrDenied
-	}
-	if p.resolveOrder == nil {
-		return dbordereffect.CreatePlan{}, dborderowner.ErrUnavailable
-	}
-	order, err := p.resolveOrder(ctx, target)
-	if err != nil {
-		return dbordereffect.CreatePlan{}, planReadError(err)
-	}
-	cnpg, _, digest, err := p.load(ctx, order)
-	if err != nil {
-		return dbordereffect.CreatePlan{}, err
-	}
-	for i, object := range cnpg.Objects {
-		if object.Target == target {
-			descriptor := cnpg.Descriptors[i]
-			return dbordereffect.CreatePlan{Order: order, Operation: descriptor.Operation, Writer: writer,
-				TargetDigest: descriptor.TargetDigest, PlanDigest: descriptor.PlanDigest, ProviderPlanDigest: digest}, nil
-		}
-	}
-	return dbordereffect.CreatePlan{}, dborderowner.ErrDenied
 }
 
 // NativePlanJournal reads the existing WAL-confirmed order and frozen plan.
