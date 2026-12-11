@@ -147,6 +147,9 @@ func (r *ScopedObservationReader) Observe(ctx context.Context, key Key, pair Pai
 		if fence.State != Open || fence.ControllerIdentity != r.controller || ctx.Err() != nil {
 			return ErrUnavailable
 		}
+		if mark, _ := ctx.Value(observationStageObserverKey{}).(func(ObservationStage)); mark != nil {
+			mark(ObservationLateAuthority)
+		}
 		if err := r.authority.AuthorizeScopedObservation(ctx, fence.Key, fence.Pair, r.controller, fence.State); err != nil || ctx.Err() != nil {
 			return ErrUnavailable
 		}
@@ -181,9 +184,6 @@ func (o *Owner) observe(ctx context.Context, pair Pair, authorize func(Fence) er
 	physical, err := o.observeObject(ctx)
 	if err != nil || physical.Gate != fence.Gate || physical.Command != fence.LastCommand {
 		return Observation{}, ErrUnavailable
-	}
-	if mark != nil {
-		mark(ObservationLateAuthority)
 	}
 	if err := authorize(*fence); err != nil {
 		return Observation{}, err

@@ -281,6 +281,7 @@ func TestScopedObservationReaderChecksLiveAuthorityInsidePhysicalSnapshot(t *tes
 				state.Command = "other-command"
 			}
 			var calls string
+			var stages []ObservationStage
 			journal := scopedObservationTestJournal{read: func(gotKey Key, command string) (Snapshot, error) {
 				if gotKey != key || command != "" {
 					t.Fatal("fence read selected another scope or requested a command")
@@ -307,6 +308,9 @@ func TestScopedObservationReaderChecksLiveAuthorityInsidePhysicalSnapshot(t *tes
 			reader, err := NewScopedObservationReader(owner, controller, scopedObservationTestAuthority(
 				func(gotKey Key, gotPair Pair, gotController string, gotState FenceState) error {
 					calls += "authority "
+					if len(stages) == 0 || stages[len(stages)-1] != ObservationLateAuthority {
+						t.Fatal("late authority call did not start its timing stage")
+					}
 					if gotKey != key || gotPair != pair || gotController != controller || gotState != Open {
 						t.Fatal("late authority received a different fence scope")
 					}
@@ -322,7 +326,6 @@ func TestScopedObservationReaderChecksLiveAuthorityInsidePhysicalSnapshot(t *tes
 			if test.wrongPair {
 				readPair.Revision++
 			}
-			var stages []ObservationStage
 			ctx := WithObservationStageObserver(t.Context(), func(stage ObservationStage) { stages = append(stages, stage) })
 			observation, err := reader.Observe(ctx, readKey, readPair)
 			wantStages := []ObservationStage{ObservationOpeningWAL, ObservationKubernetes, ObservationLateAuthority, ObservationClosingWAL}
