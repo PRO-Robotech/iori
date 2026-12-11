@@ -1,0 +1,230 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package dbordereffect
+
+import (
+	"bytes"
+	"context"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
+)
+
+const cnpgCreateTestToken = "fixture-writer-token"
+
+func TestCNPGCreateClientPostsOnlyExactPlanObjects(t *testing.T) {
+	for _, tc := range []struct {
+		kind, resource, name string
+		operation            dborderowner.EffectOperation
+	}{
+		{"Cluster", "clusters", "notes", dborderowner.CreateCluster},
+		{"DatabaseRole", "databaseroles", "notes-migration", dborderowner.CreateMigrationRole},
+		{"DatabaseRole", "databaseroles", "notes-runtime", dborderowner.CreateRuntimeRole},
+		{"Database", "databases", "notes-application", dborderowner.CreateDatabase},
+	} {
+		t.Run(string(tc.operation), func(t *testing.T) {
+			target := fixtureTarget()
+			target.Kind, target.Resource, target.Name = tc.kind, tc.resource, tc.name
+			body := fixtureBody(target, `{"example":"approved"}`)
+			created := cnpgCreateTestObject(t, body)
+			var calls atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				got, err := io.ReadAll(r.Body)
+				endpoint := "/apis/postgresql.cnpg.io/v1/namespaces/db-infra/" + tc.resource + "?fieldValidation=Strict"
+				if err != nil || !bytes.Equal(got, body) || r.Method != http.MethodPost || r.ProtoMajor != 1 ||
+					r.RequestURI != endpoint || r.Header.Get("Authorization") != "Bearer "+cnpgCreateTestToken ||
+					r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Idempotency-Key") != "" ||
+					r.Header.Get("Impersonate-User") != "" {
+					t.Error("CREATE request differs from the enrolled plan or native writer route")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write(created)
+			}))
+			defer server.Close()
+			cfg, order := cnpgCreateClientTestConfig(t, server, target, tc.operation, body)
+			client, err := NewCNPGCreateClient(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := client.Create(t.Context(), order, target, tc.operation, body); err != nil || calls.Load() != 1 {
+				t.Fatalf("exact plan CREATE returned %v after %d requests", err, calls.Load())
+			}
+		})
+	}
+}
+
+func TestCNPGCreateClientPreflightRejectsBeforePost(t *testing.T) {
+	target := fixtureTarget()
+	body := fixtureBody(target, `{"example":"approved"}`)
+	var calls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	for _, tc := range []struct {
+		name    string
+		amend   func(*CNPGCreateClientConfig, *dborderowner.EffectOrder, *CreateTarget, *[]byte)
+		wantErr error
+	}{
+		{"replacement namespace", func(_ *CNPGCreateClientConfig, _ *dborderowner.EffectOrder, target *CreateTarget, _ *[]byte) {
+			target.NamespaceUID = uid(99)
+		}, dborderowner.ErrInvalid},
+		{"different order", func(_ *CNPGCreateClientConfig, order *dborderowner.EffectOrder, _ *CreateTarget, _ *[]byte) {
+			order.DecisionID = uid(99)
+		}, dborderowner.ErrDenied},
+		{"different body", func(_ *CNPGCreateClientConfig, _ *dborderowner.EffectOrder, _ *CreateTarget, raw *[]byte) {
+			*raw = fixtureBody(target, `{"example":"unapproved"}`)
+		}, dborderowner.ErrDenied},
+		{"injected UID", func(_ *CNPGCreateClientConfig, _ *dborderowner.EffectOrder, _ *CreateTarget, raw *[]byte) {
+			*raw = cnpgCreateTestObject(t, body)
+		}, dborderowner.ErrInvalid},
+		{"inactive namespace", func(cfg *CNPGCreateClientConfig, _ *dborderowner.EffectOrder, _ *CreateTarget, _ *[]byte) {
+			cfg.VerifyNamespace = func(context.Context, NamespaceTarget) error { return errors.New("sensitive namespace detail") }
+		}, dborderowner.ErrUnavailable},
+		{"invalid credential", func(cfg *CNPGCreateClientConfig, _ *dborderowner.EffectOrder, _ *CreateTarget, _ *[]byte) {
+			cfg.Credentials = func(context.Context, NamespaceTarget, WriterIdentity) (string, error) {
+				return "unexpected token format", nil
+			}
+		}, dborderowner.ErrUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, order := cnpgCreateClientTestConfig(t, server, target, dborderowner.CreateCluster, body)
+			candidate, raw := target, body
+			tc.amend(&cfg, &order, &candidate, &raw)
+			client, err := NewCNPGCreateClient(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := client.Create(t.Context(), order, candidate, dborderowner.CreateCluster, raw); err != tc.wantErr || calls.Load() != 0 {
+				t.Fatalf("preflight returned %v after %d requests", err, calls.Load())
+			}
+		})
+	}
+}
+
+func TestCNPGCreateClientNeverFollowsOrRepeatsUnconfirmedPost(t *testing.T) {
+	target := fixtureTarget()
+	body := fixtureBody(target, `{"example":"approved"}`)
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   []byte
+	}{
+		{"redirect", http.StatusSeeOther, nil},
+		{"lost response", 0, nil},
+		{"conflict", http.StatusConflict, []byte(`{"message":"private upstream detail"}`)},
+		{"created wrong spec", http.StatusCreated, cnpgCreateTestObject(t, fixtureBody(target, `{"example":"changed"}`))},
+		{"created malformed JSON", http.StatusCreated, []byte(`{"metadata":`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if calls.Add(1) != 1 {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if tc.status == 0 {
+					conn, _, err := http.NewResponseController(w).Hijack()
+					if err != nil {
+						t.Error("could not simulate a lost native response")
+						return
+					}
+					_ = conn.Close()
+					return
+				}
+				w.Header().Set("Location", "/unexpected-fallback")
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write(tc.body)
+			}))
+			defer server.Close()
+			cfg, order := cnpgCreateClientTestConfig(t, server, target, dborderowner.CreateCluster, body)
+			client, err := NewCNPGCreateClient(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := client.Create(t.Context(), order, target, dborderowner.CreateCluster, body); err != ErrUnconfirmedCNPGCreate || calls.Load() != 1 {
+				t.Fatalf("uncertain CREATE returned %v after %d requests", err, calls.Load())
+			}
+		})
+	}
+}
+
+func TestCNPGCreateClientRejectsUntrustedAPIServer(t *testing.T) {
+	target := fixtureTarget()
+	body := fixtureBody(target, `{"example":"approved"}`)
+	var calls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer server.Close()
+	cfg, order := cnpgCreateClientTestConfig(t, server, target, dborderowner.CreateCluster, body)
+	unrelated := fixturePeer(t, "spiffe://fixture.local/ns/control-plane/sa/unrelated")
+	cfg.CAFile = cnpgCreateClientTestCA(t, unrelated.PeerCertificates[0])
+	client, err := NewCNPGCreateClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Create(t.Context(), order, target, dborderowner.CreateCluster, body); err != ErrUnconfirmedCNPGCreate || calls.Load() != 0 {
+		t.Fatalf("untrusted HTTPS CREATE returned %v after %d requests", err, calls.Load())
+	}
+}
+
+func cnpgCreateClientTestConfig(t *testing.T, server *httptest.Server, target CreateTarget,
+	operation dborderowner.EffectOperation, body []byte,
+) (CNPGCreateClientConfig, dborderowner.EffectOrder) {
+	t.Helper()
+	admission, _, _ := fixtureConfig(t, target, body, operation)
+	plan, err := admission.ResolvePlan(t.Context(), target, admission.Writer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return CNPGCreateClientConfig{
+		Origin: server.URL, CAFile: cnpgCreateClientTestCA(t, server.Certificate()), Timeout: 3 * time.Second,
+		Namespace: target.NamespaceTarget, Writer: admission.Writer, ResolvePlan: admission.ResolvePlan,
+		VerifyNamespace: admission.VerifyNamespace,
+		Credentials: func(_ context.Context, namespace NamespaceTarget, writer WriterIdentity) (string, error) {
+			if namespace != target.NamespaceTarget || writer != admission.Writer {
+				t.Fatal("credential requested for a different native identity")
+			}
+			return cnpgCreateTestToken, nil
+		},
+	}, plan.Order
+}
+
+func cnpgCreateClientTestCA(t *testing.T, certificate *x509.Certificate) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "kubernetes-ca.pem")
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func cnpgCreateTestObject(t *testing.T, body []byte) []byte {
+	t.Helper()
+	object := jsonObject(body)
+	meta := object["metadata"].(map[string]any)
+	meta["uid"], meta["resourceVersion"] = uid(27), "438"
+	created, err := json.Marshal(object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return created
+}

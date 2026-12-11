@@ -1,0 +1,180 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package dbordereffect
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+)
+
+const maxCNPGWriterBearerBytes = 16 << 10
+
+// ErrUnconfirmedCNPGCreate means the client attempted the native POST and did
+// not receive a valid CREATE response. An HTTP error can follow WAL-confirmed
+// admission. Resolve this attempt by independent evidence before proceeding.
+var ErrUnconfirmedCNPGCreate = fmt.Errorf("%w: CNPG CREATE response unconfirmed", dborderowner.ErrUnavailable)
+
+var cnpgWriterBearer = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
+
+// CNPGCreateCredential supplies a dedicated Kubernetes writer credential for
+// the exact enrolled namespace lifetime and writer identity. The webhook still
+// independently verifies the kube-apiserver's authenticated username and UID.
+type CNPGCreateCredential func(context.Context, NamespaceTarget, WriterIdentity) (string, error)
+
+// CNPGCreateClientConfig belongs to the external database owner. The installed
+// writer's RBAC only allows creation of the supported CNPG resources in the
+// enrolled namespace. VerifyNamespace must read the live active namespace UID.
+// ResolvePlan must use the trusted frozen plan independently of the input body.
+// Install the fail-closed validating webhook before using the client.
+type CNPGCreateClientConfig struct {
+	Origin          string
+	CAFile          string
+	Timeout         time.Duration
+	Namespace       NamespaceTarget
+	Writer          WriterIdentity
+	Credentials     CNPGCreateCredential
+	VerifyNamespace VerifyNamespace
+	ResolvePlan     ResolveCreatePlan
+}
+
+type CNPGCreateClient struct {
+	cfg    CNPGCreateClientConfig
+	origin url.URL
+	client *http.Client
+}
+
+func NewCNPGCreateClient(cfg CNPGCreateClientConfig) (*CNPGCreateClient, error) {
+	origin, err := ioriclient.NormalizeOrigin(cfg.Origin)
+	if err != nil || cfg.CAFile == "" || cfg.Timeout <= 0 || cfg.Timeout > 30*time.Second ||
+		!observedNamespaceValid(cfg.Namespace) || !principal.MatchString(cfg.Writer.Username) || !jwsv1.ValidJTI(cfg.Writer.UID) ||
+		cfg.Credentials == nil || cfg.VerifyNamespace == nil || cfg.ResolvePlan == nil {
+		return nil, dborderowner.ErrInvalid
+	}
+	endpoint, err := url.Parse(origin)
+	if err != nil {
+		return nil, dborderowner.ErrInvalid
+	}
+	transport, err := ioriclient.NewSingleExchangeTransport(cfg.CAFile)
+	if err != nil {
+		return nil, dborderowner.ErrInvalid
+	}
+	client := &http.Client{
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return &CNPGCreateClient{cfg: cfg, origin: *endpoint, client: client}, nil
+}
+
+// Create makes one live native POST of an exact frozen plan object. Render the
+// object with the Kubernetes defaults required by the approved admission body.
+// This method never spends a permit. Admission performs that step. Both a valid
+// HTTP response and an unconfirmed response require an independent CNPG
+// observer before advancing the order. Following an attempted POST, the caller
+// must recover through the effect journal and native evidence. An absent record
+// or an ambiguous observation cannot authorize another POST.
+func (c *CNPGCreateClient) Create(ctx context.Context, order dborderowner.EffectOrder, target CreateTarget,
+	operation dborderowner.EffectOperation, object []byte,
+) error {
+	if c == nil || c.client == nil || target.NamespaceTarget != c.cfg.Namespace || order.Key.Scope != target.Scope ||
+		!objectName(target.Name) || target.Resource == "" || cnpgResource(target.Kind) != target.Resource ||
+		!allowsOperation(target.Kind, operation) || len(object) > maxReviewSize ||
+		!dnsLabel.MatchString(order.Key.RequestID) || !jwsv1.ValidJTI(order.AttemptID) || !jwsv1.ValidJTI(order.DecisionID) {
+		return dborderowner.ErrInvalid
+	}
+	body := bytes.Clone(object)
+	digest, ok := cnpgCreateSubmissionDigest(target, body)
+	if !ok {
+		return dborderowner.ErrInvalid
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
+	defer cancel()
+	if ctx.Err() != nil {
+		return dborderowner.ErrUnavailable
+	}
+	plan, err := c.cfg.ResolvePlan(ctx, target, c.cfg.Writer)
+	if err != nil || ctx.Err() != nil {
+		return dborderowner.ErrUnavailable
+	}
+	if plan.Order != order || plan.Operation != operation || !matchesPlan(target, c.cfg.Writer, digest, plan) {
+		return dborderowner.ErrDenied
+	}
+	token, err := c.cfg.Credentials(ctx, target.NamespaceTarget, c.cfg.Writer)
+	if err != nil || ctx.Err() != nil || len(token) > maxCNPGWriterBearerBytes || !cnpgWriterBearer.MatchString(token) {
+		return dborderowner.ErrUnavailable
+	}
+	if err := c.cfg.VerifyNamespace(ctx, target.NamespaceTarget); err != nil || ctx.Err() != nil {
+		return dborderowner.ErrUnavailable
+	}
+
+	endpoint := c.origin
+	endpoint.Path = "/apis/" + cnpgGroup + "/" + cnpgVersion + "/namespaces/" + target.Namespace + "/" + target.Resource
+	endpoint.RawQuery = "fieldValidation=Strict"
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), bytes.NewReader(body))
+	if err != nil {
+		return dborderowner.ErrInvalid
+	}
+	// POST on a fresh connection, with no automatic replay or redirect.
+	request.GetBody = nil
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Cache-Control", "no-store")
+	request.Header.Set("Authorization", "Bearer "+token)
+	return c.postCreate(request, target, digest)
+}
+
+func cnpgCreateSubmissionDigest(target CreateTarget, raw []byte) (string, bool) {
+	object := jsonObject(raw)
+	metadata, _ := object["metadata"].(map[string]any)
+	if _, exists := object["status"]; exists {
+		return "", false
+	}
+	// The shared admission fingerprint ignores server-generated metadata. The
+	// client requires those fields to be absent on the outgoing object.
+	for _, field := range []string{"uid", "resourceVersion", "managedFields", "creationTimestamp", "generation"} {
+		if _, exists := metadata[field]; exists {
+			return "", false
+		}
+	}
+	return bodyDigest(target, object)
+}
+
+func (c *CNPGCreateClient) postCreate(request *http.Request, target CreateTarget, digest string) error {
+	response, err := c.client.Do(request)
+	if err != nil {
+		return ErrUnconfirmedCNPGCreate
+	}
+	defer response.Body.Close()
+	mediaType, parameters, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	charset, hasCharset := parameters["charset"]
+	if response.StatusCode != http.StatusCreated || err != nil || mediaType != "application/json" ||
+		(hasCharset && !strings.EqualFold(charset, "utf-8")) || len(response.Header.Values("Content-Type")) != 1 ||
+		len(response.Header.Values("Content-Encoding")) != 0 || response.ContentLength > maxReviewSize {
+		return ErrUnconfirmedCNPGCreate
+	}
+	raw, err := io.ReadAll(io.LimitReader(response.Body, maxReviewSize+1))
+	defer clear(raw)
+	if err != nil || request.Context().Err() != nil {
+		return ErrUnconfirmedCNPGCreate
+	}
+	object := jsonObject(raw)
+	if _, _, ok := nativeCNPGObject(object, target); !ok {
+		return ErrUnconfirmedCNPGCreate
+	}
+	if actual, ok := bodyDigest(target, object); !ok || actual != digest {
+		return ErrUnconfirmedCNPGCreate
+	}
+	return nil
+}
