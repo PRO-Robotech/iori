@@ -17,6 +17,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/PRO-Robotech/iori/internal/referencemeta"
+	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
@@ -187,6 +189,7 @@ func TestDatabaseOrderPostgres(t *testing.T) {
 	if err != nil || read != published {
 		t.Fatalf("logical lookup returned a different publication: %+v (%v)", read, err)
 	}
+	verifyPublishedMetadata(t, registry, published, wal)
 	_, err = registry.FindBinding(ctx, foreign.Key.Scope, binding.SourceID, binding.LogicalVersion)
 	checkError(err, ErrDenied)
 	_, err = registry.FindBinding(ctx, scope, binding.SourceID, "other-version")
@@ -229,6 +232,67 @@ func TestDatabaseOrderPostgres(t *testing.T) {
 	var denied *pgconn.PgError
 	if !errors.As(err, &denied) || denied.Code != "42501" {
 		t.Fatalf("owner runtime can mutate an immutable admission: %v", err)
+	}
+}
+
+func verifyPublishedMetadata(t *testing.T, registry *Store, publication Publication, wal *fixtureWAL) {
+	t.Helper()
+	ctx := t.Context()
+	var observations int
+	authority, err := registry.Metadata(declarationDecision(func(_ context.Context, request referencemeta.DatabaseDeclarationCheck) ([]service.BindingResult, error) {
+		results := make([]service.BindingResult, len(request.Queries))
+		for i, query := range request.Queries {
+			results[i] = service.BindingResult{Query: query, Available: request.Actor.SubjectID == "user:app-owner"}
+		}
+		return results, nil
+	}), func(_ context.Context, request referencemeta.DatabaseWorkloadCheck) (DatabaseWorkloadApproval, error) {
+		now := time.Now().UTC()
+		query := request.Query
+		return DatabaseWorkloadApproval{Scope: query.Scope, ClientID: query.ClientID, ServiceAccountID: query.ServiceAccountID,
+			Vault: publication.Vault, MeasuredAt: now, ExpiresAt: now.Add(time.Second),
+			Slots: []ApprovedDatabaseSlot{{Selector: query.Selectors[0], Reference: publication.Binding.Reference}}}, nil
+	}, func(_ context.Context, pub Publication) (DatabaseBindingObservation, error) {
+		if pub != publication {
+			t.Fatal("the live liveness check did not use the committed publication")
+		}
+		observations++
+		return liveMetadata(pub), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := publication.Key.Scope
+	logical := publication.Binding
+	request := referencemeta.DatabaseDeclarationCheck{InstallationID: scope.InstallationID,
+		Peer:  referencemeta.DatabaseOwnerPeer{Role: referencemeta.DatabaseDeclarationRole},
+		Actor: referencemeta.DatabaseDeclarationActor{SubjectID: "user:app-owner", ExpiresAt: time.Now().Add(time.Minute)},
+		Queries: []service.BindingQuery{{Address: scope.Address, Kind: "database", ComponentID: "notes", EnvName: "DATABASE_URL",
+			SourceID: logical.SourceID, Version: logical.LogicalVersion, Key: "dsn"}}}
+	decisions, err := authority.CheckDatabaseDeclarations(ctx, request)
+	if err != nil || len(decisions) != 1 || !decisions[0].Available || observations != 1 {
+		t.Fatalf("expected the exact published version at D5: %v (%v), live reads %d", decisions, err, observations)
+	}
+	workload := referencemeta.DatabaseWorkloadCheck{
+		Peer: referencemeta.DatabaseOwnerPeer{Role: referencemeta.DatabaseVerifierRole},
+		Query: referencemeta.DatabaseWorkloadQuery{ServiceAccountID: "app", ClientID: "launcher",
+			Scope: workloaddelivery.Scope{InstallationID: scope.InstallationID, AccountID: scope.Address.AccountID,
+				ProjectID: scope.Address.ProjectID, ApplicationID: scope.Address.ApplicationID, EnvironmentID: scope.Address.EnvironmentID},
+			Selectors: []referencemeta.DatabaseWorkloadSelector{{Slot: "DATABASE_URL", SourceID: logical.SourceID, Version: logical.LogicalVersion, Key: "dsn"}}},
+	}
+	seen, err := authority.ReadApprovedDatabaseBindings(ctx, workload)
+	if err != nil || len(seen.Bindings) != 1 || seen.Bindings[0].SourceDigest != publication.SourceDigest ||
+		seen.Bindings[0].Reference != logical.Reference || observations != 2 {
+		t.Fatalf("expected the exact published version at D6: %v (%v), live reads %d", seen, err, observations)
+	}
+	wal.unavailable.Store(true)
+	defer wal.unavailable.Store(false)
+	decisions, err = authority.CheckDatabaseDeclarations(ctx, request)
+	if decisions != nil || !errors.Is(err, ErrUnavailable) || observations != 2 {
+		t.Fatalf("an unconfirmed PostgreSQL lookup produced a D5 result: %v (%v), live reads %d", decisions, err, observations)
+	}
+	seen, err = authority.ReadApprovedDatabaseBindings(ctx, workload)
+	if seen.Bindings != nil || !errors.Is(err, ErrUnavailable) || observations != 2 {
+		t.Fatalf("an unconfirmed PostgreSQL lookup produced D6 metadata: %v (%v), live reads %d", seen, err, observations)
 	}
 }
 
