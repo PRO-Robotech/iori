@@ -290,7 +290,13 @@ func TestProjectionMetadataCoordinatorChargesBothAnchorsAndSealsOnce(t *testing.
 	if err := c.SealSigned(ctx, request.Digest, signed.CloseHandle, verifier, outcomes, currentProjectionMetadataProfile); !errors.Is(err, walauthority.ErrObservationConflict) {
 		t.Fatalf("the successful window sealed a second time: %v", err)
 	}
-	if strings.Count(strings.Join(fixture.trace, " "), "target") != 2 || confirmedTarget != 1 {
+	targetChecks := 0
+	for _, step := range fixture.trace {
+		if step == "target" {
+			targetChecks++
+		}
+	}
+	if targetChecks != 2 || confirmedTarget != 1 {
 		t.Fatalf("wrong quota or sealed-target admission count: %v / %d", fixture.trace, confirmedTarget)
 	}
 	fixture.trace = nil
