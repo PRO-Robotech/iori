@@ -21,6 +21,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
 
 const cnpgCreateTestToken = "fixture-writer-token"
@@ -280,9 +281,23 @@ func cnpgCreateClientTestConfig(t *testing.T, server *httptest.Server, target Cr
 
 func cnpgCreateClientTestCA(t *testing.T, certificate *x509.Certificate) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "kubernetes-ca.pem")
+	// The credential loader checks each physical directory component. A Go
+	// test runner may set TMPDIR below a symlink or a group-writable checkout.
+	directory, err := os.MkdirTemp("/tmp", "iori-cnpg-client-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(directory) })
+	physical, err := filepath.EvalSymlinks(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(physical, "kubernetes-ca.pem")
 	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Raw}), 0600); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := trustedfile.Read(path, 16<<10, false); err != nil {
+		t.Fatalf("CNPG client fixture CA failed the trusted-file check: %v", err)
 	}
 	return path
 }
