@@ -27,6 +27,44 @@ import (
 //go:embed effects.sql
 var effectsSQL string
 
+func TestDatabaseOrderBindingClaimConstraintsPostgres(t *testing.T) {
+	ctx := t.Context()
+	owner, _, verifiers, _, _ := effectFenceFixture(t)
+	operatorConfig := owner.pool.Config()
+	operatorConfig.ConnConfig.User = "iori_dl01_admin"
+	operatorConfig.AfterConnect = nil
+	operator, err := pgxpool.NewWithConfig(ctx, operatorConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(operator.Close)
+	execute := func(statement string) {
+		t.Helper()
+		if _, err := operator.Exec(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if gate, err := OpenEffectFence(ctx, owner, verifiers); gate == nil || err != nil {
+		t.Fatalf("installed claim constraints rejected: %v", err)
+	}
+
+	execute(`ALTER TABLE iori_db_order.effect_binding_claims DROP CONSTRAINT effect_binding_claims_installation_id_request_id_key`)
+	if gate, err := OpenEffectFence(ctx, owner, verifiers); gate != nil || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("opened with no installation-wide request constraint: %v", err)
+	}
+	execute(`ALTER TABLE iori_db_order.effect_binding_claims ADD UNIQUE (installation_id, request_id)`)
+	if gate, err := OpenEffectFence(ctx, owner, verifiers); gate == nil || err != nil {
+		t.Fatalf("restored claim constraints rejected: %v", err)
+	}
+
+	execute(`ALTER TABLE iori_db_order.effect_binding_claims
+		DROP CONSTRAINT effect_binding_claims_installation_id_permit_id_key,
+		ADD UNIQUE (installation_id, permit_id) DEFERRABLE INITIALLY IMMEDIATE`)
+	if gate, err := OpenEffectFence(ctx, owner, verifiers); gate != nil || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("opened with a deferrable permit constraint: %v", err)
+	}
+}
+
 func TestDatabaseOrderEffectFencePostgres(t *testing.T) {
 	ctx := t.Context()
 	owner, peer, verifiers, wal, scope := effectFenceFixture(t)

@@ -245,7 +245,18 @@ func OpenEffectFence(ctx context.Context, registry *Store, verifiers EffectVerif
 				AND pg_catalog.pg_get_expr(p.polqual, p.polrelid) =
 					'iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id)'
 				AND pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) = pg_catalog.pg_get_expr(p.polqual, p.polrelid))
-				FROM pg_catalog.pg_policy AS p WHERE p.polrelid = r.oid))
+					FROM pg_catalog.pg_policy AS p WHERE p.polrelid = r.oid)
+				AND (r.relname <> 'effect_binding_claims' OR NOT EXISTS (
+					SELECT FROM (VALUES (ARRAY['installation_id','request_id']), (ARRAY['installation_id','permit_id'])) AS required(columns)
+					WHERE NOT EXISTS (
+						SELECT FROM pg_catalog.pg_constraint AS c JOIN pg_catalog.pg_index AS i ON i.indexrelid = c.conindid
+						WHERE c.conrelid = r.oid AND c.contype = 'u' AND c.convalidated AND c.conenforced AND NOT c.condeferrable
+						AND i.indrelid = r.oid AND i.indisunique AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate
+						AND i.indpred IS NULL AND i.indexprs IS NULL
+						AND ARRAY(SELECT a.attname::text FROM pg_catalog.unnest(c.conkey) WITH ORDINALITY AS k(attnum, position)
+							JOIN pg_catalog.pg_attribute AS a ON a.attrelid = r.oid AND a.attnum = k.attnum
+							ORDER BY k.position) = required.columns
+					))))
 			FROM pg_catalog.pg_class AS r JOIN pg_catalog.pg_namespace AS n ON n.oid = r.relnamespace
 			WHERE n.nspname = 'iori_db_order' AND r.relname IN ('effect_plans','effect_dispatches','effect_resolutions','effect_closures','effect_binding_claims','effect_binding_issuances'))`
 	var allowed bool
