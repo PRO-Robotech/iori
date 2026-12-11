@@ -1,0 +1,63 @@
+# Copyright (c) PRO-Robotech
+# SPDX-License-Identifier: Apache-2.0
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify source and package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      GOENV: 'off'
+      GOTOOLCHAIN: local
+      GOWORK: 'off'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26.12'
+          cache: false
+
+      - name: Verify generated API
+        run: ./scripts/generate-api.sh --check
+
+      - name: Vet Go packages
+        run: go vet -mod=readonly ./...
+
+      - name: Test Go packages with the race detector
+        run: go test -mod=readonly -race -short ./...
+
+      - name: Test release component tooling
+        run: python3 -IB scripts/test-release-components.py
+
+      - name: Verify reproducible component archives
+        run: |
+          revision=$(git rev-parse --verify HEAD)
+          test "$revision" = "$GITHUB_SHA"
+          epoch=$(git show -s --format=%ct "$revision")
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+
+          for attempt in first second; do
+            bundle="$work/$attempt"
+            GOCACHE="$work/cache-$attempt" ./scripts/build-release-components.sh "$revision" "$bundle"
+            python3 -IB scripts/verify-release-components.py "$bundle" --revision "$revision"
+            tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner -C "$bundle" -cf - . |
+              gzip -n > "$work/$attempt.tar.gz"
+          done
+
+          cmp -- "$work/first.tar.gz" "$work/second.tar.gz"
+          sha256sum "$work/first.tar.gz"
