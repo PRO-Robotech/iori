@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -102,7 +103,7 @@ func TestDatabaseOrderEffectFencePostgres(t *testing.T) {
 		winner, loser = loser, winner
 	}
 	if winner.err != nil || !errors.Is(loser.err, ErrConflict) || winner.dispatch.Permit != permit || winner.dispatch.ConsumedAt.IsZero() {
-		t.Fatalf("expected one admission and one conflict: %+v / %+v", winner, loser)
+		t.Fatalf("expected one admission and one conflict: winner error %v, loser error %v", winner.err, loser.err)
 	}
 	foreign := order
 	foreign.Key.Scope = peer.config.Scope
@@ -357,7 +358,8 @@ func effectTestPlan(order EffectOrder) EffectPlan {
 			PlanDigest: digest([]byte("exact request " + operation)), Principal: "system:serviceaccount:database-infra:writer",
 			PrincipalUID: effectTestUID(90)}
 		if operation == CreateBinding {
-			descriptor.Principal, descriptor.PrincipalUID = "system:serviceaccount:database-infra:broker", effectTestUID(91)
+			// Exercise the SQL constraint at the maximum supported name length.
+			descriptor.Principal, descriptor.PrincipalUID = strings.Repeat("b", 256), effectTestUID(91)
 		}
 		plan.Operations = append(plan.Operations, descriptor)
 	}

@@ -41,7 +41,7 @@ CREATE TABLE iori_db_order.effect_dispatches (
     operation text COLLATE "C" NOT NULL CHECK (operation IN ('create_cluster', 'create_database', 'create_migration_role', 'create_runtime_role', 'create_binding')),
     target_digest text COLLATE "C" NOT NULL CHECK (target_digest ~ '^sha256:[0-9a-f]{64}$'),
     plan_digest text COLLATE "C" NOT NULL CHECK (plan_digest ~ '^sha256:[0-9a-f]{64}$'),
-    principal text COLLATE "C" NOT NULL CHECK (principal ~ '^[!-~]{1,256}$'),
+    principal text COLLATE "C" NOT NULL CHECK (octet_length(principal) BETWEEN 1 AND 256 AND principal !~ '[^!-~]'),
     principal_uid uuid NOT NULL,
     permit_id uuid NOT NULL,
     request_id uuid NOT NULL,
