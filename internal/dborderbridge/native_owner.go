@@ -26,7 +26,6 @@ type NativeOwnerConfig struct {
 	Registry        dborderowner.Config
 	WAL             store.WALAuthority
 	Proof           NativeProofAuthorities
-	CurrentPlan     func(context.Context, dborderowner.EffectOrder) (dborderowner.EffectPlan, error)
 	MaxPermit       time.Duration
 	ControllerID    string
 	Targets         TargetReader
@@ -43,12 +42,13 @@ type NativeProofAuthorities struct {
 }
 
 type NativeCNPGAuthorities struct {
-	Writer         dbordereffect.CNPGCreateClientConfig
-	Admission      dbordereffect.Config
-	Observer       dbordereffect.CNPGCreateObserverConfig
-	ResolveObjects dbordereffect.ResolveCNPGCreateObjects
-	SignOutcome    dbordereffect.SignCNPGOutcome
-	SignResources  dbordereffect.SignCNPGResources
+	Writer               dbordereffect.CNPGCreateClientConfig
+	Admission            dbordereffect.Config
+	Observer             dbordereffect.CNPGCreateObserverConfig
+	Plan                 dbordereffect.CNPGOrderPlanConfig
+	ResolveAdmittedOrder ResolveAdmittedCNPGOrder
+	SignOutcome          dbordereffect.SignCNPGOutcome
+	SignResources        dbordereffect.SignCNPGResources
 }
 
 type NativeOpenBaoAuthorities struct {
@@ -87,6 +87,17 @@ func OpenNativeOwner(ctx context.Context, config NativeOwnerConfig) (*NativeOwne
 	if len(signingKey) != ed25519.PrivateKeySize || !publicKey.Equal(signingKey.Public()) {
 		return nil, dborderowner.ErrInvalid
 	}
+	profile := config.CNPG.Plan.Profile
+	if profile.Namespace != ns || profile.Writer != config.CNPG.Writer.Writer {
+		return nil, dborderowner.ErrDenied
+	}
+	plan, err := NewNativePlan(NativePlanConfig{
+		CNPG: config.CNPG.Plan, OpenBao: config.OpenBao.Broker.BindingPlanConfig(),
+		Registry: owner, ResolveAdmittedOrder: config.CNPG.ResolveAdmittedOrder,
+	})
+	if err != nil {
+		return nil, err
+	}
 	proof, err := nativeProofVerifier(config)
 	if err != nil {
 		return nil, err
@@ -99,14 +110,14 @@ func OpenNativeOwner(ctx context.Context, config NativeOwnerConfig) (*NativeOwne
 	owner.VerifyResources = proof.VerifyResources
 	owner.VerifyPublication = proof.VerifyPublication
 	verifiers := dborderowner.EffectVerifiers{
-		MaxPermitLifetime: config.MaxPermit, CurrentPlan: config.CurrentPlan, VerifyPermit: proof.VerifyPermit,
+		MaxPermitLifetime: config.MaxPermit, CurrentPlan: plan.CurrentPlan, VerifyPermit: proof.VerifyPermit,
 		VerifyBindingIssuance: issuance, VerifyOutcome: proof.VerifyOutcome, VerifyClose: proof.VerifyClose,
 	}
 	registry, err := dborderowner.Open(ctx, config.Database, owner, config.WAL)
 	if err != nil {
 		return nil, err
 	}
-	runtime, err := openNativeOwner(ctx, config, registry, verifiers, proof.VerifyEffectCorrelation)
+	runtime, err := openNativeOwner(ctx, config, registry, verifiers, proof.VerifyEffectCorrelation, plan)
 	if err != nil {
 		registry.Close()
 		return nil, err
@@ -115,7 +126,7 @@ func OpenNativeOwner(ctx context.Context, config NativeOwnerConfig) (*NativeOwne
 }
 
 func nativeProofVerifier(config NativeOwnerConfig) (*dborderproof.Verifier, error) {
-	if config.CurrentPlan == nil || config.MaxPermit <= 0 || config.SignPublication == nil {
+	if config.MaxPermit <= 0 || config.SignPublication == nil {
 		return nil, dborderowner.ErrInvalid
 	}
 	for _, role := range [...]dborderproof.Role{
@@ -136,7 +147,7 @@ func nativeProofVerifier(config NativeOwnerConfig) (*dborderproof.Verifier, erro
 }
 
 func openNativeOwner(ctx context.Context, config NativeOwnerConfig, registry *dborderowner.Store,
-	verifiers dborderowner.EffectVerifiers, correlate dborderowner.VerifyEffectCorrelation,
+	verifiers dborderowner.EffectVerifiers, correlate dborderowner.VerifyEffectCorrelation, plan *NativePlan,
 ) (*NativeOwner, error) {
 	fence, err := dborderowner.OpenEffectFence(ctx, registry, verifiers)
 	if err != nil {
@@ -146,11 +157,16 @@ func openNativeOwner(ctx context.Context, config NativeOwnerConfig, registry *db
 	if err != nil {
 		return nil, err
 	}
-	cnpg, admission, err := openNativeCNPG(config.CNPG, fence)
+	cnpg, admission, err := openNativeCNPG(config.CNPG, fence, plan)
 	if err != nil {
 		return nil, err
 	}
-	bao, err := openNativeOpenBao(config.OpenBao, config.Registry, registry, fence, verifiers)
+	baoConfig := config.OpenBao
+	baoConfig.Material.ReadOrder, err = plan.MaterialReader(NativePlanJournal{ReadOrder: registry.Find, ReadFrozenPlan: fence.FindFrozenPlan})
+	if err != nil {
+		return nil, err
+	}
+	bao, err := openNativeOpenBao(baoConfig, config.Registry, registry, fence, verifiers)
 	if err != nil {
 		return nil, err
 	}
@@ -170,9 +186,9 @@ func openNativeOwner(ctx context.Context, config NativeOwnerConfig, registry *db
 	return &NativeOwner{Coordinator: coordinator, Admission: admission, registry: registry}, nil
 }
 
-func openNativeCNPG(cfg NativeCNPGAuthorities, fence *dborderowner.EffectFence) (*dbordereffect.CNPGReconciler, http.Handler, error) {
+func openNativeCNPG(cfg NativeCNPGAuthorities, fence *dborderowner.EffectFence, plan *NativePlan) (*dbordereffect.CNPGReconciler, http.Handler, error) {
 	admission := cfg.Admission
-	admission.VerifyNamespace, admission.ResolvePlan = cfg.Writer.VerifyNamespace, cfg.Writer.ResolvePlan
+	admission.VerifyNamespace, admission.ResolvePlan = cfg.Writer.VerifyNamespace, plan.ResolveCreatePlan
 	admission.Consume = func(ctx context.Context, claim dbordereffect.CreateClaim, signed dbordereffect.SignedCreatePermit) (dborderowner.EffectDispatch, error) {
 		return fence.Consume(ctx, signed.Permit, claim.Request, signed.Proof)
 	}
@@ -182,6 +198,7 @@ func openNativeCNPG(cfg NativeCNPGAuthorities, fence *dborderowner.EffectFence) 
 	}
 	writerCfg, observerCfg := cfg.Writer, cfg.Observer
 	writerCfg.Reserve, observerCfg.ReadDispatch = fence.ReserveCNPGCreate, fence.Find
+	writerCfg.ResolvePlan, observerCfg.ResolvePlan = plan.ResolveCreatePlan, plan.ResolveCreatePlan
 	writer, err := dbordereffect.NewCNPGCreateClient(writerCfg)
 	if err != nil {
 		return nil, nil, err
@@ -191,7 +208,7 @@ func openNativeCNPG(cfg NativeCNPGAuthorities, fence *dborderowner.EffectFence) 
 		return nil, nil, err
 	}
 	reconciler, err := dbordereffect.NewCNPGReconciler(dbordereffect.CNPGReconcilerConfig{Writer: writer, Observer: observer, Journal: fence,
-		ResolveObjects: cfg.ResolveObjects, SignOutcome: cfg.SignOutcome, SignResources: cfg.SignResources})
+		ResolveObjects: plan.ResolveObjects, SignOutcome: cfg.SignOutcome, SignResources: cfg.SignResources})
 	return reconciler, handler, err
 }
 
