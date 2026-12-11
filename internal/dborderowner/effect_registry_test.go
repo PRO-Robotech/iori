@@ -26,12 +26,12 @@ func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
 	}
 	var checked int
 	var closeOnVerify bool
-	var receipts [5]EffectResolution
+	var receipts [5]AppliedEffect
 	registry, err := NewEffectRegistry(gate, func(ctx context.Context, fact NativeEffectAttestation, proof []byte) (bool, error) {
 		checked++
 		expected := receipts
 		if fact.Publication == (PublicationAttestation{}) {
-			expected[4] = EffectResolution{}
+			expected[4] = AppliedEffect{}
 		}
 		if fact.Effects != expected || fact.Resources.Resources.DatabaseUID != effectTestUID(111) {
 			return false, nil
@@ -62,7 +62,8 @@ func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
 		t.Helper()
 		permit := effectPermit(order, operation, 120+index*2)
 		request := EffectRequest{Intent: permit.Intent, RequestID: effectTestUID(121 + index*2)}
-		if _, err := gate.Consume(ctx, permit, request, fixtureProof("permit", permit)); err != nil {
+		dispatch, err := gate.Consume(ctx, permit, request, fixtureProof("permit", permit))
+		if err != nil {
 			t.Fatal(err)
 		}
 		outcome := EffectOutcome{Intent: permit.Intent, PermitID: permit.ID, RequestID: request.RequestID,
@@ -71,7 +72,7 @@ func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		receipts[index] = resolution
+		receipts[index] = AppliedEffect{Dispatch: dispatch, Resolution: resolution}
 	}
 	for index, operation := range [...]EffectOperation{CreateCluster, CreateDatabase, CreateMigrationRole, CreateRuntimeRole} {
 		resolve(index, operation)

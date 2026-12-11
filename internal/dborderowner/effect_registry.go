@@ -17,7 +17,12 @@ import (
 type NativeEffectAttestation struct {
 	Resources   ResourceAttestation
 	Publication PublicationAttestation
-	Effects     [5]EffectResolution
+	Effects     [5]AppliedEffect
+}
+
+type AppliedEffect struct {
+	Dispatch   EffectDispatch
+	Resolution EffectResolution
 }
 
 // VerifyEffectCorrelation matches native evidence to every populated receipt,
@@ -87,10 +92,10 @@ func (r *EffectRegistry) verifyApplied(ctx context.Context, fact NativeEffectAtt
 		return nil, ErrDenied
 	}
 	includeBinding := fact.Publication != (PublicationAttestation{})
-	effects, err := transact(ctx, registry, pgx.ReadOnly, func(tx pgx.Tx) ([5]EffectResolution, error) {
+	effects, err := transact(ctx, registry, pgx.ReadOnly, func(tx pgx.Tx) ([5]AppliedEffect, error) {
 		accepted, err := matchingAdmission(ctx, tx, key, attemptID)
 		if err != nil {
-			return [5]EffectResolution{}, err
+			return [5]AppliedEffect{}, err
 		}
 		return appliedOrderEffects(ctx, tx, *accepted, includeBinding)
 	})
@@ -120,15 +125,15 @@ func (r *EffectRegistry) verifyApplied(ctx context.Context, fact NativeEffectAtt
 		if err != nil {
 			return err
 		}
-		if providerPlan != current[0].Outcome.Intent.ProviderPlanDigest {
+		if providerPlan != current[0].Dispatch.Permit.Intent.ProviderPlanDigest {
 			return ErrDenied
 		}
 		return nil
 	}, nil
 }
 
-func appliedOrderEffects(ctx context.Context, tx pgx.Tx, order AcceptedOrder, includeBinding bool) ([5]EffectResolution, error) {
-	var applied [5]EffectResolution
+func appliedOrderEffects(ctx context.Context, tx pgx.Tx, order AcceptedOrder, includeBinding bool) ([5]AppliedEffect, error) {
+	var applied [5]AppliedEffect
 	closed, err := effectClosedAt(ctx, tx, order)
 	if err != nil {
 		return applied, err
@@ -156,7 +161,7 @@ func appliedOrderEffects(ctx context.Context, tx pgx.Tx, order AcceptedOrder, in
 		if resolution.Outcome.Disposition != EffectApplied {
 			return applied, ErrDenied
 		}
-		applied[index] = *resolution
+		applied[index] = AppliedEffect{Dispatch: dispatch, Resolution: *resolution}
 	}
 	return applied, nil
 }
