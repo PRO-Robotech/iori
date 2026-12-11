@@ -36,6 +36,10 @@ const (
 var brokerTestValues = OpenBaoBindingValues{CA: "fixture certificate", DSN: "fixture credential"}
 
 func brokerConfig(server *httptest.Server) (OpenBaoBrokerConfig, dborderowner.EffectOrder, dborderowner.Binding) {
+	return brokerConfigForOrigin(server.URL, server.Certificate())
+}
+
+func brokerConfigForOrigin(origin string, cert *x509.Certificate) (OpenBaoBrokerConfig, dborderowner.EffectOrder, dborderowner.Binding) {
 	scope := dborderowner.Scope{InstallationID: "fixture", Address: store.Address{AccountID: "account", ProjectID: "project",
 		ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001"}}
 	order := dborderowner.EffectOrder{Key: dborderowner.Key{Scope: scope, RequestID: "primary"},
@@ -44,10 +48,19 @@ func brokerConfig(server *httptest.Server) (OpenBaoBrokerConfig, dborderowner.Ef
 	binding := dborderowner.Binding{SourceID: sourceID, LogicalVersion: "initial",
 		Reference: workloaddelivery.Reference{Path: brokerTestPrefix + "/" + sourceID, Version: "1"}}
 	roots := x509.NewCertPool()
-	roots.AddCert(server.Certificate())
+	roots.AddCert(cert)
+	vault := vaultkv.Endpoint{Origin: origin, KVMount: "infra/binding", Namespace: "owner/fixture", AuthMode: vaultkv.AuthProtectedOAuth}
 	cfg := OpenBaoBrokerConfig{
-		Scope: scope, Vault: vaultkv.Endpoint{Origin: server.URL, KVMount: "infra/binding", Namespace: "owner/fixture",
-			AuthMode: vaultkv.AuthProtectedOAuth}, VaultPathPrefix: brokerTestPrefix, RootCAs: roots, Timeout: 2 * time.Second,
+		Scope: scope, Vault: vault, VaultPathPrefix: brokerTestPrefix, RootCAs: roots, Timeout: 2 * time.Second,
+		AuditClock: OpenBaoAuditClockPolicy{
+			Source: OpenBaoAuditSource{Vault: vault, DeviceID: "binding-audit", DeviceEpoch: brokerTestUID(78),
+				NamespaceID: "owner-fixture", MountAccessor: "binding-mount"},
+			MaxSendToAudit: time.Millisecond,
+		},
+		AttestAuditClock: func(_ context.Context, query OpenBaoAuditClockQuery) (OpenBaoAuditClockProof, error) {
+			now := time.Now()
+			return OpenBaoAuditClockProof{Query: query, MeasuredAt: now, ExpiresAt: now.Add(2 * time.Second)}, nil
+		},
 		Identity: OpenBaoBrokerIdentity{Principal: "fixture-publisher", UID: brokerTestUID(3)}, FingerprintKeyID: "fixture-key",
 		FingerprintKey: sha256.Sum256([]byte("fixture-key")),
 		ExpectedBinding: func(key dborderowner.Key) (dborderowner.Binding, error) {
