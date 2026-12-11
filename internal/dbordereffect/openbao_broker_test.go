@@ -61,7 +61,10 @@ func brokerConfig(server *httptest.Server) (OpenBaoBrokerConfig, dborderowner.Ef
 				ID: brokerTestUID(4), RequestID: claim.Request.RequestID, ExpiresAt: time.Now().Add(time.Second).Truncate(time.Microsecond)},
 				Proof: []byte("fixture-proof")}, nil
 		},
-		IssueCredential: func(_ context.Context, claim OpenBaoBindingClaim) (OpenBaoBindingCredential, error) {
+		IssueCredential: func(_ context.Context, claim OpenBaoBindingClaim, signed SignedOpenBaoBindingPermit) (OpenBaoBindingCredential, error) {
+			if signed.Permit.Intent != claim.Request.Intent || signed.Permit.RequestID != claim.Request.RequestID || string(signed.Proof) != "fixture-proof" {
+				return OpenBaoBindingCredential{}, dborderowner.ErrDenied
+			}
 			return OpenBaoBindingCredential{Claim: claim, Token: brokerTestToken, ExpiresAt: time.Now().Add(time.Second)}, nil
 		},
 	}
@@ -131,13 +134,13 @@ func TestOpenBaoBrokerPostsExactlyOneCASZeroAfterWAL(t *testing.T) {
 	defer server.Close()
 	cfg, order, binding := brokerConfig(server)
 	issue := cfg.IssueCredential
-	cfg.IssueCredential = func(ctx context.Context, claim OpenBaoBindingClaim) (OpenBaoBindingCredential, error) {
+	cfg.IssueCredential = func(ctx context.Context, claim OpenBaoBindingClaim, permit SignedOpenBaoBindingPermit) (OpenBaoBindingCredential, error) {
 		if claim.Target != (OpenBaoBindingTarget{Vault: cfg.Vault, Binding: binding}) ||
 			claim.Request.Intent.Order != order || claim.Request.Intent.Operation != dborderowner.CreateBinding ||
 			claim.Request.Intent.PrincipalUID != cfg.Identity.UID {
 			t.Fatal("different credential target")
 		}
-		return issue(ctx, claim)
+		return issue(ctx, claim, permit)
 	}
 	broker := brokerFixture(t, cfg, order, func(_ context.Context, permit dborderowner.EffectPermit, request dborderowner.EffectRequest, proof []byte) (dborderowner.EffectDispatch, error) {
 		if !requestID.CompareAndSwap(nil, &request.RequestID) {
@@ -191,7 +194,7 @@ func TestOpenBaoBrokerRejectsWrongAuthorityOrExactBodyBeforeWrite(t *testing.T) 
 			case "different content":
 				values.DSN += "-different"
 			case "credential claim", "credential TTL":
-				broker.config.IssueCredential = func(_ context.Context, claim OpenBaoBindingClaim) (OpenBaoBindingCredential, error) {
+				broker.config.IssueCredential = func(_ context.Context, claim OpenBaoBindingClaim, _ SignedOpenBaoBindingPermit) (OpenBaoBindingCredential, error) {
 					expires := time.Now().Add(time.Second)
 					if testCase == "credential claim" {
 						claim.Target.Binding.Reference.Path += "/wrong"

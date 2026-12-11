@@ -44,11 +44,13 @@ type OpenBaoBindingIssuanceQuery struct {
 // hashes use the installed audit device's salt. No raw accessor or token is
 // needed by the observer.
 type OpenBaoBindingIssuance struct {
-	Query           OpenBaoBindingIssuanceQuery
-	AccessorHash    string
-	CorrelationHash string
-	IssuedAt        time.Time
-	ExpiresAt       time.Time
+	Query             OpenBaoBindingIssuanceQuery
+	PermitID          string
+	PermitProofDigest string
+	AccessorHash      string
+	CorrelationHash   string
+	IssuedAt          time.Time
+	ExpiresAt         time.Time
 }
 
 type OpenBaoBindingAuditQuery struct {
@@ -149,8 +151,7 @@ func NewOpenBaoBindingObserver(cfg OpenBaoBindingObserverConfig) (*OpenBaoBindin
 		mount != vault.KVMount || mountFirst == "identity" || mountFirst == "cubbyhole" ||
 		!strings.HasPrefix(cfg.VaultPathPrefix, dataPrefix) || len(cfg.VaultPathPrefix) <= len(dataPrefix) || !validBindingCoordinate(vault, ref) ||
 		!validBindingScope(cfg.Scope) || !openBaoBrokerPrincipal.MatchString(cfg.Identity.Principal) || !jwsv1.ValidJTI(cfg.Identity.UID) ||
-		!jwsv1.ValidID(cfg.FingerprintKeyID) || !jwsv1.ValidID(cfg.Audit.DeviceID) || !jwsv1.ValidJTI(cfg.Audit.DeviceEpoch) ||
-		!jwsv1.ValidID(cfg.Audit.MountAccessor) || !jwsv1.ValidID(cfg.Audit.NamespaceID) || (vault.Namespace == "") != (cfg.Audit.NamespaceID == "root") ||
+		!jwsv1.ValidID(cfg.FingerprintKeyID) || !validOpenBaoBindingAudit(cfg.Audit) ||
 		cfg.Timeout <= 0 || cfg.AuditClockUncertainty < 0 || cfg.ExpectedBinding == nil || cfg.ResolvePlan == nil || cfg.ReadDispatch == nil ||
 		cfg.ReadIssuance == nil || cfg.ReadAudit == nil || cfg.ReadCurrent == nil {
 		return nil, dborderowner.ErrInvalid
@@ -197,7 +198,8 @@ func (o *OpenBaoBindingObserver) ObserveApplied(ctx context.Context, order dbord
 	claim := OpenBaoBindingClaim{Target: target, Request: dborderowner.EffectRequest{Intent: intent, RequestID: dispatch.RequestID}}
 	issuanceQuery := OpenBaoBindingIssuanceQuery{Claim: claim, Source: o.cfg.Audit}
 	issuance, err := o.cfg.ReadIssuance(ctx, issuanceQuery)
-	if err != nil || ctx.Err() != nil || issuance.Query != issuanceQuery || !auditHMAC(issuance.AccessorHash) ||
+	if err != nil || ctx.Err() != nil || issuance.Query != issuanceQuery || issuance.PermitID != dispatch.Permit.ID ||
+		issuance.PermitProofDigest != dispatch.ProofDigest || !auditHMAC(issuance.AccessorHash) ||
 		!auditHMAC(issuance.CorrelationHash) || !bindingIssuanceTime(issuance, dispatch) {
 		return result, ErrUnresolvedOpenBaoBinding
 	}

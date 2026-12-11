@@ -8,11 +8,14 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
 	ctx := t.Context()
-	owner, _, verifiers, wal, scope := effectFenceFixture(t)
+	owner, peer, verifiers, wal, scope := effectFenceFixture(t)
 	order := acceptEffectOrder(t, owner, scope, "verified", 100)
 	owner.config.VerifyResources = func(_ context.Context, value ResourceAttestation, proof []byte) (bool, error) {
 		return bytes.Equal(proof, fixtureProof("resource", value)), nil
@@ -63,10 +66,16 @@ func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
 	if _, err := gate.Consume(ctx, bindingPermit, bindingRequest, fixtureProof("permit", bindingPermit)); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("permitted binding before CNPG outcomes: %v", err)
 	}
+	if err := gate.VerifyBindingIssuePermit(ctx, bindingPermit, bindingRequest, fixtureProof("permit", bindingPermit)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("allowed credential mint before CNPG outcomes: %v", err)
+	}
 	resolve := func(index int, operation EffectOperation) {
 		t.Helper()
 		permit := effectPermit(order, operation, 120+index*2)
-		request := EffectRequest{Intent: permit.Intent, RequestID: effectTestUID(121 + index*2)}
+		if operation == CreateBinding {
+			permit = bindingPermit
+		}
+		request := EffectRequest{Intent: permit.Intent, RequestID: permit.RequestID}
 		dispatch, err := gate.Consume(ctx, permit, request, fixtureProof("permit", permit))
 		if err != nil {
 			t.Fatal(err)
@@ -109,16 +118,101 @@ func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
 	if _, err := publish(); !errors.Is(err, ErrNotFound) || checked != 2 {
 		t.Fatalf("published before confirming the exact KV CREATE: checked=%d error=%v", checked, err)
 	}
-	resolve(4, CreateBinding)
+	if _, err := gate.Consume(ctx, bindingPermit, bindingRequest, fixtureProof("permit", bindingPermit)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("permitted binding without durable issuance: %v", err)
+	}
+	if err := gate.VerifyBindingIssuePermit(ctx, bindingPermit, bindingRequest, []byte("self-issued permit")); !errors.Is(err, ErrDenied) {
+		t.Fatalf("accepted an unauthenticated mint permit: %v", err)
+	}
+	if err := gate.VerifyBindingIssuePermit(ctx, bindingPermit, bindingRequest, fixtureProof("permit", bindingPermit)); err != nil {
+		t.Fatalf("denied authenticated mint after resource pin: %v", err)
+	}
+	issuance := effectTestIssuance(bindingPermit)
+	record := func(value BindingIssuance) (BindingIssuance, error) {
+		return gate.RecordBindingIssuance(ctx, value, fixtureProof("issuance", value))
+	}
+	if _, err := gate.RecordBindingIssuance(ctx, issuance, []byte("self-issued credential evidence")); !errors.Is(err, ErrDenied) {
+		t.Fatalf("accepted unauthenticated issuance evidence: %v", err)
+	}
+	wal.unavailable.Store(true)
+	got, err := record(issuance)
+	wal.unavailable.Store(false)
+	if got != (BindingIssuance{}) || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("exposed issuance without WAL confirmation: %v", err)
+	}
+	if got, err := gate.FindBindingIssuance(ctx, order, issuance.RequestID); err != nil || got != issuance {
+		t.Fatalf("lost committed issuance after uncertain WAL reply: %v", err)
+	}
+	if got, err := record(issuance); err != nil || got != issuance {
+		t.Fatalf("exact authenticated retry changed issuance: %v", err)
+	}
+	verifiers.VerifyBindingIssuance = func(_ context.Context, value BindingIssuance, proof []byte) (bool, error) {
+		return bytes.Equal(proof, fixtureProof("another authenticated issuance proof", value)), nil
+	}
+	alternateAuthority, err := OpenEffectFence(ctx, owner, verifiers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := alternateAuthority.RecordBindingIssuance(ctx, issuance, fixtureProof("another authenticated issuance proof", issuance)); !errors.Is(err, ErrConflict) {
+		t.Fatalf("replaced the original credential authority proof: %v", err)
+	}
+	if err := gate.VerifyBindingIssuePermit(ctx, bindingPermit, bindingRequest, fixtureProof("permit", bindingPermit)); !errors.Is(err, ErrConflict) {
+		t.Fatalf("permitted mint replay for an already recorded request: %v", err)
+	}
+	if _, err := peer.pool.Exec(ctx, `SELECT request_id FROM iori_db_order.effect_binding_issuances`); err == nil {
+		t.Fatal("ordinary registry role accessed binding issuance")
+	} else {
+		var denied *pgconn.PgError
+		if !errors.As(err, &denied) || denied.Code != "42501" {
+			t.Fatalf("unexpected ordinary registry read failure: %v", err)
+		}
+	}
+	foreign := order
+	foreign.Key.Scope = peer.config.Scope
+	if _, err := gate.FindBindingIssuance(ctx, foreign, issuance.RequestID); !errors.Is(err, ErrDenied) {
+		t.Fatalf("read binding issuance across an environment: %v", err)
+	}
+	conflict := issuance
+	conflict.SourceDigest = digest([]byte("another audit source"))
+	if _, err := record(conflict); !errors.Is(err, ErrConflict) {
+		t.Fatalf("replaced the committed audit source: %v", err)
+	}
+	reissued := bindingPermit
+	reissued.ExpiresAt = reissued.ExpiresAt.Add(time.Second)
+	if _, err := gate.Consume(ctx, reissued, bindingRequest, fixtureProof("permit", reissued)); !errors.Is(err, ErrDenied) {
+		t.Fatalf("consumed a different signed proof under the same permit ID: %v", err)
+	}
 	otherBindingPermit := effectPermit(order, CreateBinding, 132)
 	otherBindingPermit.Intent.BindingPayloadDigest = digest([]byte("replacement credential body"))
 	otherRequest := EffectRequest{Intent: otherBindingPermit.Intent, RequestID: otherBindingPermit.RequestID}
+	if err := gate.VerifyBindingIssuePermit(ctx, otherBindingPermit, otherRequest, fixtureProof("permit", otherBindingPermit)); err != nil {
+		t.Fatalf("denied a fresh request before any dispatch: %v", err)
+	}
+	otherIssuance := effectTestIssuance(otherBindingPermit)
+	duplicateToken := otherIssuance
+	duplicateToken.AccessorHash = issuance.AccessorHash
+	if _, err := record(duplicateToken); !errors.Is(err, ErrConflict) {
+		t.Fatalf("assigned the same native token to distinct requests: %v", err)
+	}
+	if got, err := record(otherIssuance); err != nil || got != otherIssuance {
+		t.Fatalf("failed issuance for a fresh unspent request: %v", err)
+	}
+	resolve(4, CreateBinding)
 	if _, err := gate.Consume(ctx, otherBindingPermit, otherRequest, fixtureProof("permit", otherBindingPermit)); !errors.Is(err, ErrConflict) {
 		t.Fatalf("permitted a second credential body for the same binding: %v", err)
+	}
+	if _, err := record(otherIssuance); !errors.Is(err, ErrConflict) {
+		t.Fatalf("released an issuance retry after binding dispatch: %v", err)
 	}
 	closeOnVerify = true
 	if _, err := publish(); !errors.Is(err, ErrDenied) {
 		t.Fatalf("published after a concurrent closure: %v", err)
+	}
+	if got, err := gate.FindBindingIssuance(ctx, order, issuance.RequestID); err != nil || got != issuance {
+		t.Fatalf("closure hid the historical winning issuance: %v", err)
+	}
+	if _, err := record(issuance); !errors.Is(err, ErrDenied) {
+		t.Fatalf("released an issuance retry on a closed order: %v", err)
 	}
 	if snapshot, err := registry.Find(ctx, order.Key); err != nil || snapshot.Publication != nil {
 		t.Fatalf("a closed order published a binding: %+v %v", snapshot, err)

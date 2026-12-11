@@ -450,6 +450,9 @@ func effectFenceFixture(t *testing.T) (owner, peer *Store, verifiers EffectVerif
 		VerifyPermit: func(_ context.Context, value EffectPermit, proof []byte) (bool, error) {
 			return bytes.Equal(proof, fixtureProof("permit", value)), nil
 		},
+		VerifyBindingIssuance: func(_ context.Context, value BindingIssuance, proof []byte) (bool, error) {
+			return bytes.Equal(proof, fixtureProof("issuance", value)), nil
+		},
 		VerifyOutcome: func(_ context.Context, value EffectOutcome, proof []byte) (bool, error) {
 			return bytes.Equal(proof, fixtureProof("outcome", value)), nil
 		},

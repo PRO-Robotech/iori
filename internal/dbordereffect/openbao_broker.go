@@ -110,7 +110,7 @@ type OpenBaoBrokerConfig struct {
 	ExpectedBinding  func(dborderowner.Key) (dborderowner.Binding, error)
 	CurrentPlan      func(context.Context, dborderowner.EffectOrder) (dborderowner.EffectPlan, error)
 	SignPermit       func(context.Context, OpenBaoBindingClaim) (SignedOpenBaoBindingPermit, error)
-	IssueCredential  func(context.Context, OpenBaoBindingClaim) (OpenBaoBindingCredential, error)
+	IssueCredential  func(context.Context, OpenBaoBindingClaim, SignedOpenBaoBindingPermit) (OpenBaoBindingCredential, error)
 	Fence            *dborderowner.EffectFence
 }
 
@@ -223,7 +223,7 @@ func (b *OpenBaoBroker) Write(ctx context.Context, order dborderowner.EffectOrde
 	ctx, cancelPermit := context.WithDeadline(ctx, permit.ExpiresAt)
 	defer cancelPermit()
 	started := time.Now()
-	credential, err := b.config.IssueCredential(ctx, claim)
+	credential, err := b.config.IssueCredential(ctx, claim, SignedOpenBaoBindingPermit{Permit: permit, Proof: proof})
 	if err != nil || ctx.Err() != nil || credential.Claim != claim || !time.Now().Before(credential.ExpiresAt) ||
 		credential.ExpiresAt.After(started.Add(maxOpenBaoBindingTTL)) ||
 		len(credential.Token) > maxOpenBaoBindingToken || !openBaoBindingToken.MatchString(credential.Token) {

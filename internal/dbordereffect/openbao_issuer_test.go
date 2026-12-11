@@ -1,0 +1,159 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package dbordereffect
+
+import (
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
+)
+
+type testBindingIssuanceJournal struct {
+	permitChecked bool
+	confirmed     bool
+	verification  func(context.Context, dborderowner.BindingIssuance, []byte) (bool, error)
+	verifyError   error
+	writeError    error
+	record        dborderowner.BindingIssuance
+	proof         []byte
+}
+
+func (j *testBindingIssuanceJournal) VerifyBindingIssuePermit(_ context.Context, permit dborderowner.EffectPermit,
+	request dborderowner.EffectRequest, proof []byte,
+) error {
+	if j.verifyError != nil {
+		return j.verifyError
+	}
+	if permit.Intent != request.Intent || permit.RequestID != request.RequestID || string(proof) != "signed permit" {
+		return dborderowner.ErrDenied
+	}
+	j.permitChecked = true
+	return nil
+}
+
+func (j *testBindingIssuanceJournal) RecordBindingIssuance(ctx context.Context, record dborderowner.BindingIssuance, proof []byte) (dborderowner.BindingIssuance, error) {
+	if j.writeError != nil {
+		return dborderowner.BindingIssuance{}, j.writeError
+	}
+	if j.confirmed {
+		return dborderowner.BindingIssuance{}, dborderowner.ErrConflict
+	}
+	valid, err := j.verification(ctx, record, proof)
+	if err != nil || !valid || !j.permitChecked {
+		return dborderowner.BindingIssuance{}, dborderowner.ErrDenied
+	}
+	j.record, j.proof, j.confirmed = record, proof, true
+	return record, nil
+}
+
+func (j *testBindingIssuanceJournal) FindBindingIssuance(_ context.Context, order dborderowner.EffectOrder, requestID string) (dborderowner.BindingIssuance, error) {
+	if !j.confirmed || order != j.record.Intent.Order || requestID != j.record.RequestID {
+		return dborderowner.BindingIssuance{}, dborderowner.ErrNotFound
+	}
+	return j.record, nil
+}
+
+func setupOpenBaoBindingIssuer(t *testing.T) (*OpenBaoBindingIssuer, *testBindingIssuanceJournal, OpenBaoBindingClaim, SignedOpenBaoBindingPermit) {
+	t.Helper()
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) }))
+	t.Cleanup(server.Close)
+	brokerCfg, order, _ := brokerConfig(server)
+	audit := OpenBaoAuditSource{Vault: brokerCfg.Vault, DeviceID: "fixture", DeviceEpoch: brokerTestUID(7),
+		NamespaceID: "ns-fixture", MountAccessor: "kv_fixture"}
+	public, private, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := NewOpenBaoBindingIssuanceVerifier(audit, public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal := &testBindingIssuanceJournal{verification: verifier}
+	issuer, err := newOpenBaoBindingIssuer(OpenBaoBindingIssuerConfig{Scope: order.Key.Scope, Audit: audit,
+		VaultPathPrefix: brokerTestPrefix, Identity: brokerCfg.Identity, ExpectedBinding: brokerCfg.ExpectedBinding,
+		FingerprintKeyID: brokerCfg.FingerprintKeyID, SigningKey: private,
+		Mint: func(_ context.Context, claim OpenBaoBindingClaim) (OpenBaoBindingCredential, OpenBaoBindingIssuance, error) {
+			if !journal.permitChecked {
+				t.Fatal("mint happened before verified permit")
+			}
+			now := time.Now().UTC().Truncate(time.Microsecond)
+			issuance := OpenBaoBindingIssuance{Query: OpenBaoBindingIssuanceQuery{Source: audit, Claim: claim},
+				AccessorHash: testAuditHash("a"), CorrelationHash: testAuditHash("b"), IssuedAt: now, ExpiresAt: now.Add(time.Second)}
+			return OpenBaoBindingCredential{Claim: claim, Token: brokerTestToken, ExpiresAt: issuance.ExpiresAt}, issuance, nil
+		}}, journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, descriptor, err := issuer.describer.prepare(order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent := dborderowner.EffectIntent{Order: order, Operation: descriptor.Operation, TargetDigest: descriptor.TargetDigest,
+		PlanDigest: descriptor.PlanDigest, Principal: descriptor.Principal, PrincipalUID: descriptor.PrincipalUID,
+		ProviderPlanDigest: domainDigest("fixture", []byte("provider")), BindingPayloadDigest: domainDigest("fixture", []byte("binding"))}
+	permit := dborderowner.EffectPermit{ID: brokerTestUID(8), RequestID: brokerTestUID(9), Intent: intent,
+		ExpiresAt: time.Now().UTC().Add(5 * time.Second).Truncate(time.Microsecond)}
+	return issuer, journal, OpenBaoBindingClaim{Target: target, Request: dborderowner.EffectRequest{Intent: intent, RequestID: permit.RequestID}},
+		SignedOpenBaoBindingPermit{Permit: permit, Proof: []byte("signed permit")}
+}
+
+func TestOpenBaoBindingIssuerReleasesOnlyWALConfirmedToken(t *testing.T) {
+	issuer, journal, claim, signed := setupOpenBaoBindingIssuer(t)
+	credential, err := issuer.IssueCredential(t.Context(), claim, signed)
+	if err != nil || !journal.confirmed || credential.Token != brokerTestToken || credential.Claim != claim ||
+		!credential.ExpiresAt.Equal(journal.record.ExpiresAt) {
+		t.Fatalf("issuance unconfirmed: %v", err)
+	}
+	query := OpenBaoBindingIssuanceQuery{Source: issuer.cfg.Audit, Claim: claim}
+	evidence, err := issuer.ReadIssuance(t.Context(), query)
+	if err != nil || evidence.Query != query || evidence.PermitID != signed.Permit.ID ||
+		evidence.PermitProofDigest != journal.record.PermitProofDigest || evidence.AccessorHash != journal.record.AccessorHash ||
+		evidence.CorrelationHash != journal.record.CorrelationHash {
+		t.Fatalf("observer evidence not bound to the spent permit: %v", err)
+	}
+	query.Source.DeviceEpoch = brokerTestUID(10)
+	if _, err := issuer.ReadIssuance(t.Context(), query); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatal("issuance evidence crossed audit epochs")
+	}
+	tampered := journal.record
+	tampered.CorrelationHash = testAuditHash("c")
+	if accepted, err := journal.verification(t.Context(), tampered, journal.proof); accepted || err != nil {
+		t.Fatal("changed record accepted with original signature")
+	}
+	if result, err := issuer.IssueCredential(t.Context(), claim, signed); !errors.Is(err, dborderowner.ErrConflict) || result.Token != "" {
+		t.Fatal("second request released a token despite immutable journal")
+	}
+}
+
+func TestOpenBaoBindingIssuerWithholdsTokenOnRejectOrUncertainWAL(t *testing.T) {
+	for _, scenario := range []string{"wrong signed request", "authorization denied", "audit epoch changed", "uncertain WAL"} {
+		t.Run(scenario, func(t *testing.T) {
+			issuer, journal, claim, signed := setupOpenBaoBindingIssuer(t)
+			switch scenario {
+			case "wrong signed request":
+				signed.Permit.RequestID = brokerTestUID(10)
+			case "authorization denied":
+				journal.verifyError = dborderowner.ErrDenied
+			case "audit epoch changed":
+				originalMint := issuer.cfg.Mint
+				issuer.cfg.Mint = func(ctx context.Context, claim OpenBaoBindingClaim) (OpenBaoBindingCredential, OpenBaoBindingIssuance, error) {
+					credential, issuance, err := originalMint(ctx, claim)
+					issuance.Query.Source.DeviceEpoch = brokerTestUID(10)
+					return credential, issuance, err
+				}
+			case "uncertain WAL":
+				journal.writeError = dborderowner.ErrUnavailable
+			}
+			if credential, err := issuer.IssueCredential(t.Context(), claim, signed); err == nil || credential.Token != "" || journal.confirmed {
+				t.Fatalf("unconfirmed token released: %v", err)
+			}
+		})
+	}
+}

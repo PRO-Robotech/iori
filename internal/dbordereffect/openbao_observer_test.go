@@ -122,6 +122,7 @@ func newBindingObserverFixture(t *testing.T) *bindingObserverFixture {
 		ProofDigest: domainDigest("fixture", []byte("permit proof"))}
 	claim := OpenBaoBindingClaim{Target: f.target, Request: dborderowner.EffectRequest{RequestID: permit.RequestID, Intent: intent}}
 	f.issuance = OpenBaoBindingIssuance{Query: OpenBaoBindingIssuanceQuery{Source: f.auditSource, Claim: claim},
+		PermitID: permit.ID, PermitProofDigest: f.record.Dispatch.ProofDigest,
 		AccessorHash: testAuditHash("a"), CorrelationHash: testAuditHash("b"),
 		IssuedAt: consumed.Add(-time.Second), ExpiresAt: consumed.Add(time.Second)}
 	f.requestedAt = consumed.Add(100 * time.Millisecond)

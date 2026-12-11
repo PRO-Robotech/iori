@@ -211,10 +211,13 @@ type EffectVerifiers struct {
 	// CurrentPlan derives the exact native plan from independently enrolled
 	// provider configuration, including current namespace and principal UIDs.
 	// It does not take configuration from the permit or request body.
-	CurrentPlan   func(context.Context, EffectOrder) (EffectPlan, error)
-	VerifyPermit  func(context.Context, EffectPermit, []byte) (bool, error)
-	VerifyOutcome func(context.Context, EffectOutcome, []byte) (bool, error)
-	VerifyClose   func(context.Context, EffectOrder, []byte) (bool, error)
+	CurrentPlan  func(context.Context, EffectOrder) (EffectPlan, error)
+	VerifyPermit func(context.Context, EffectPermit, []byte) (bool, error)
+	// VerifyBindingIssuance authenticates the credential authority's exact,
+	// redacted issuance record. An installation without it can read history.
+	VerifyBindingIssuance func(context.Context, BindingIssuance, []byte) (bool, error)
+	VerifyOutcome         func(context.Context, EffectOutcome, []byte) (bool, error)
+	VerifyClose           func(context.Context, EffectOrder, []byte) (bool, error)
 }
 
 type EffectFence struct {
@@ -230,7 +233,7 @@ func OpenEffectFence(ctx context.Context, registry *Store, verifiers EffectVerif
 		return nil, ErrInvalid
 	}
 	const query = `SELECT pg_catalog.pg_has_role(session_user, 'iori_db_order_effect_runtime', 'USAGE')
-		AND (SELECT count(*) = 4 AND bool_and(r.relkind = 'r' AND r.relpersistence = 'p'
+		AND (SELECT count(*) = 5 AND bool_and(r.relkind = 'r' AND r.relpersistence = 'p'
 			AND r.relrowsecurity AND r.relforcerowsecurity
 			AND pg_catalog.has_table_privilege(session_user, r.oid, 'SELECT')
 			AND NOT EXISTS (SELECT FROM pg_catalog.pg_roles AS role
@@ -244,7 +247,7 @@ func OpenEffectFence(ctx context.Context, registry *Store, verifiers EffectVerif
 				AND pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) = pg_catalog.pg_get_expr(p.polqual, p.polrelid))
 				FROM pg_catalog.pg_policy AS p WHERE p.polrelid = r.oid))
 			FROM pg_catalog.pg_class AS r JOIN pg_catalog.pg_namespace AS n ON n.oid = r.relnamespace
-			WHERE n.nspname = 'iori_db_order' AND r.relname IN ('effect_plans','effect_dispatches','effect_resolutions','effect_closures'))`
+			WHERE n.nspname = 'iori_db_order' AND r.relname IN ('effect_plans','effect_dispatches','effect_resolutions','effect_closures','effect_binding_issuances'))`
 	var allowed bool
 	if err := registry.pool.QueryRow(ctx, query).Scan(&allowed); err != nil || !allowed || ctx.Err() != nil {
 		return nil, ErrUnavailable
@@ -296,33 +299,16 @@ func (f *EffectFence) FreezePlan(ctx context.Context, order EffectOrder) (Frozen
 // cannot spend the same permit or send a second request for the operation.
 func (f *EffectFence) Consume(ctx context.Context, permit EffectPermit, request EffectRequest, proof []byte) (EffectDispatch, error) {
 	order := permit.Intent.Order
-	if err := f.authorize(order); err != nil {
+	if err := f.validateEffectPermit(permit, request); err != nil {
 		return EffectDispatch{}, err
-	}
-	if !permit.Intent.valid() || !jwsv1.ValidJTI(permit.ID) || !jwsv1.ValidJTI(request.RequestID) || !validTime(permit.ExpiresAt) ||
-		!permit.ExpiresAt.Equal(permit.ExpiresAt.Truncate(time.Microsecond)) {
-		return EffectDispatch{}, ErrInvalid
-	}
-	now := time.Now()
-	if permit.RequestID != request.RequestID || permit.Intent != request.Intent || !now.Before(permit.ExpiresAt) ||
-		permit.ExpiresAt.After(now.Add(f.verifiers.MaxPermitLifetime)) {
-		return EffectDispatch{}, ErrDenied
 	}
 	ctx, cancel := context.WithDeadline(ctx, permit.ExpiresAt)
 	defer cancel()
-	current, _, fingerprint, err := f.currentEffectPlan(ctx, order)
+	fingerprint, evidence, err := f.verifyEffectPermit(ctx, permit, proof)
 	if err != nil {
 		return EffectDispatch{}, err
 	}
-	if fingerprint != permit.Intent.ProviderPlanDigest || !current.matches(permit.Intent) {
-		return EffectDispatch{}, ErrDenied
-	}
-	evidence, err := verifyEvidence(ctx, proof, func(evidence []byte) (bool, error) {
-		return f.verifiers.VerifyPermit(ctx, permit, evidence)
-	})
-	if err != nil {
-		return EffectDispatch{}, err
-	}
+	deadline := permit.ExpiresAt
 	dispatch, err := transact(ctx, f.store, pgx.ReadWrite, func(tx pgx.Tx) (EffectDispatch, error) {
 		accepted, err := lockEffectOrder(ctx, tx, order)
 		if err != nil {
@@ -342,32 +328,40 @@ func (f *EffectFence) Consume(ctx context.Context, permit EffectPermit, request 
 		if frozen.Digest != fingerprint || !frozen.Plan.matches(permit.Intent) {
 			return EffectDispatch{}, ErrDenied
 		}
+		var issuance bindingIssuanceRecord
 		if permit.Intent.Operation == CreateBinding {
-			if _, err := appliedOrderEffects(ctx, tx, accepted, false); err != nil {
+			if err := f.bindingPrerequisites(ctx, tx, accepted); err != nil {
 				return EffectDispatch{}, err
 			}
-			resources, err := f.store.readResources(ctx, tx, accepted)
+			if err := bindingUndispatched(ctx, tx, accepted); err != nil {
+				return EffectDispatch{}, err
+			}
+			issuance, err = readBindingIssuance(ctx, tx, accepted, frozen, request.RequestID)
 			if err != nil {
 				return EffectDispatch{}, err
 			}
-			if resources == nil {
-				return EffectDispatch{}, ErrNotFound
+			if !issuance.matches(permit, evidence) || !time.Now().Before(issuance.ExpiresAt) {
+				return EffectDispatch{}, ErrDenied
+			}
+			if issuance.ExpiresAt.Before(deadline) {
+				deadline = issuance.ExpiresAt
 			}
 		}
 		const insert = `INSERT INTO iori_db_order.effect_dispatches (` + scopeColumns + `, attempt_id, operation,
 			provider_plan_digest, target_digest, plan_digest, principal, principal_uid, permit_id, request_id, expires_at, proof_digest,
 			binding_payload_digest)
 			SELECT $1,$2,$3,$4,$5,$6::text::uuid,$7,$8,$9,$10,$11,$12::text::uuid,$13::text::uuid,$14::text::uuid,$15::timestamptz,$16,$17
-			WHERE pg_catalog.clock_timestamp() < $15::timestamptz ON CONFLICT DO NOTHING RETURNING consumed_at`
+			WHERE pg_catalog.clock_timestamp() < $18::timestamptz ON CONFLICT DO NOTHING RETURNING consumed_at`
 		args := append(attemptArgs(accepted), string(permit.Intent.Operation), fingerprint, permit.Intent.TargetDigest,
 			permit.Intent.PlanDigest, permit.Intent.Principal, permit.Intent.PrincipalUID, permit.ID, request.RequestID, permit.ExpiresAt.UTC(), evidence,
-			permit.Intent.BindingPayloadDigest)
+			permit.Intent.BindingPayloadDigest, deadline.UTC())
 		dispatch := EffectDispatch{Permit: permit, RequestID: request.RequestID, ProofDigest: evidence}
 		err = tx.QueryRow(ctx, insert, args...).Scan(&dispatch.ConsumedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return EffectDispatch{}, ErrConflict
 		}
-		if err != nil || !validTime(dispatch.ConsumedAt) || !dispatch.ConsumedAt.Before(permit.ExpiresAt) {
+		if err != nil || !validTime(dispatch.ConsumedAt) || !dispatch.ConsumedAt.Before(deadline) ||
+			(permit.Intent.Operation == CreateBinding && !issuance.usableAt(dispatch.ConsumedAt)) {
 			return EffectDispatch{}, ErrUnavailable
 		}
 		dispatch.ConsumedAt = dispatch.ConsumedAt.UTC()
@@ -383,10 +377,40 @@ func (f *EffectFence) Consume(ctx context.Context, permit EffectPermit, request 
 	if after != fingerprint {
 		return EffectDispatch{}, ErrDenied
 	}
-	if ctx.Err() != nil || !time.Now().Before(permit.ExpiresAt) {
+	if ctx.Err() != nil || !time.Now().Before(deadline) {
 		return EffectDispatch{}, ErrUnavailable
 	}
 	return dispatch, nil
+}
+
+func (f *EffectFence) validateEffectPermit(permit EffectPermit, request EffectRequest) error {
+	if err := f.authorize(permit.Intent.Order); err != nil {
+		return err
+	}
+	if !permit.Intent.valid() || !jwsv1.ValidJTI(permit.ID) || !jwsv1.ValidJTI(request.RequestID) || !validTime(permit.ExpiresAt) ||
+		!permit.ExpiresAt.Equal(permit.ExpiresAt.Truncate(time.Microsecond)) {
+		return ErrInvalid
+	}
+	now := time.Now()
+	if permit.RequestID != request.RequestID || permit.Intent != request.Intent || !now.Before(permit.ExpiresAt) ||
+		permit.ExpiresAt.After(now.Add(f.verifiers.MaxPermitLifetime)) {
+		return ErrDenied
+	}
+	return nil
+}
+
+func (f *EffectFence) verifyEffectPermit(ctx context.Context, permit EffectPermit, proof []byte) (string, string, error) {
+	current, _, fingerprint, err := f.currentEffectPlan(ctx, permit.Intent.Order)
+	if err != nil {
+		return "", "", err
+	}
+	if fingerprint != permit.Intent.ProviderPlanDigest || !current.matches(permit.Intent) {
+		return "", "", ErrDenied
+	}
+	evidence, err := verifyEvidence(ctx, proof, func(proof []byte) (bool, error) {
+		return f.verifiers.VerifyPermit(ctx, permit, proof)
+	})
+	return fingerprint, evidence, err
 }
 
 func (f *EffectFence) currentEffectPlan(ctx context.Context, order EffectOrder) (EffectPlan, []byte, string, error) {
