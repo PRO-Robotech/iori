@@ -147,35 +147,55 @@ func TestPrepareFailureDiagnosticUsesOnlyStageAndOutcome(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 
-	wire, err := workloaddelivery.EncodePrepare(workloaddelivery.PrepareRequest{
-		Version:             workloaddelivery.PrepareWireVersion,
-		AttemptID:           brokerUID("8"),
-		Pod:                 brokerApproval().Query,
-		ProfileAssertion:    []byte("projected.profile.jwt"),
-		FederationAssertion: []byte("projected.federation.jwt"),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	for _, test := range []struct {
-		err     error
-		status  int
-		outcome string
-		stage   string
-		marked  bool
+		err                error
+		status             int
+		outcome            string
+		stage              string
+		marked             bool
+		failOpenProjection bool
 	}{
-		{ErrApprovalUnavailable, http.StatusServiceUnavailable, "unavailable", "closing-projection", true},
-		{ErrApprovalDenied, http.StatusForbidden, "denied", "closing-projection", true},
-		{ErrApprovalUnavailable, http.StatusServiceUnavailable, "unavailable", "prepare-unclassified", false},
+		{ErrApprovalUnavailable, http.StatusServiceUnavailable, "unavailable", "closing-projection", true, false},
+		{ErrApprovalDenied, http.StatusForbidden, "denied", "closing-projection", true, false},
+		{ErrApprovalUnavailable, http.StatusServiceUnavailable, "unavailable", "prepare-unclassified", false, false},
+		{ErrApprovalUnavailable, http.StatusServiceUnavailable, "unavailable", "opening-projection", false, true},
 	} {
 		t.Run(test.stage+"/"+test.outcome, func(t *testing.T) {
+			query := brokerApproval().Query
+			var observer *ApprovalObserver
+			if test.failOpenProjection {
+				fixture := newProvenanceFixture(t)
+				query = fixture.query
+				cfg := fixture.config(t)
+				cfg.Projection = workloadProjectionSourceFunc(func(context.Context, WorkloadProjectionQuery) (*WorkloadProjection, error) {
+					return nil, fmt.Errorf("%w: private projection dependency", test.err)
+				})
+				var err error
+				observer, err = NewApprovalObserver(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			wire, err := workloaddelivery.EncodePrepare(workloaddelivery.PrepareRequest{
+				Version:             workloaddelivery.PrepareWireVersion,
+				AttemptID:           brokerUID("8"),
+				Pod:                 query,
+				ProfileAssertion:    []byte("projected.profile.jwt"),
+				FederationAssertion: []byte("projected.federation.jwt"),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
 			logs.Reset()
 			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, workloaddelivery.PreparePath, bytes.NewReader(wire))
 			request.TLS = &tls.ConnectionState{HandshakeComplete: true, Version: tls.VersionTLS13}
 			request.Header.Set("Content-Type", "application/json")
 			response := httptest.NewRecorder()
-			servePrepare(response, request, func(ctx context.Context, _ ApprovalQuery, _, federation []byte) ([]workloaddelivery.Value, error) {
+			servePrepare(response, request, func(ctx context.Context, query ApprovalQuery, _, federation []byte) ([]workloaddelivery.Value, error) {
+				if observer != nil {
+					_, err := observer.ObserveDelivery(ctx, query)
+					return nil, err
+				}
 				if test.marked {
 					recordPrepareFailure(ctx, prepareStageClosingProjection)
 					recordPrepareFailure(ctx, prepareStageClosingFence)

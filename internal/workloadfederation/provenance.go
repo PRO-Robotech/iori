@@ -239,8 +239,12 @@ func (o *ApprovalObserver) observeLaunch(ctx context.Context, query ApprovalQuer
 		FenceInventoryDigest: before.InventoryDigest, MaterialDigest: plan.DirectDelivery.MaterialDigest, ACLDigest: plan.ACLDigest,
 		VaultAudience: plan.VaultAudience, ServiceAccountID: cfg.ServiceAccountID, ClientID: cfg.ClientID}
 	projection, err := readProjection(ctx, cfg.Projection, projectionQuery)
-	if err != nil || !projection.Valid() {
+	if err != nil {
+		recordPrepareFailure(ctx, prepareStageOpeningProjection)
 		return nil, err
+	}
+	if !projection.Valid() {
+		return nil, nil
 	}
 	birth, err := o.pods.Observe(ctx, query, approved)
 	if err != nil || birth == nil {

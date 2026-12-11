@@ -21,6 +21,7 @@ import (
 type prepareStage string
 
 const (
+	prepareStageOpeningProjection prepareStage = "opening-projection"
 	prepareStagePod               prepareStage = "pod-observation"
 	prepareStageClosingProjection prepareStage = "closing-projection"
 	prepareStageClosingFence      prepareStage = "closing-fence"

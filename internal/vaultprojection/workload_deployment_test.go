@@ -4,8 +4,12 @@
 package vaultprojection
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
+	"maps"
 	"reflect"
 	"slices"
 	"testing"
@@ -127,6 +131,64 @@ func TestWorkloadDeploymentProjectionRechecksActiveTargetAndFence(t *testing.T) 
 				if fence != fenceQuery || fixture.profilesRead[i] != liveQuery || !reflect.DeepEqual(fixture.plansRead[i], planQuery) {
 					t.Fatalf("foreign scope on observation %d", i)
 				}
+			}
+		})
+	}
+}
+
+func TestWorkloadDeploymentProjectionLogsOnlyFailureStageAndReason(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	for _, tc := range []struct {
+		name      string
+		edit      func(*workloadDeploymentFixture, context.CancelFunc)
+		wantProof bool
+		wantErr   error
+		stage     string
+		reason    string
+	}{
+		{name: "confirmed", wantProof: true},
+		{name: "authoritatively missing", edit: func(f *workloadDeploymentFixture, _ context.CancelFunc) { f.live = nil }},
+		{name: "applied ACL missing", edit: func(f *workloadDeploymentFixture, _ context.CancelFunc) { f.native.policy = "" },
+			wantErr: ErrProjectionNotReady, stage: "applied-acl", reason: "not-ready"},
+		{name: "target unavailable after reading ACL", edit: func(f *workloadDeploymentFixture, _ context.CancelFunc) {
+			f.native.afterRead = func() { f.targetErr = errors.New("private target URL and DSN") }
+		}, wantErr: ErrProjectionUnavailable, stage: "closing-snapshot", reason: "unavailable"},
+		{name: "canceled during ACL read", edit: func(f *workloadDeploymentFixture, cancel context.CancelFunc) {
+			f.native.afterRead = cancel
+		}, wantErr: ErrProjectionUnavailable, stage: "applied-acl", reason: "canceled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newWorkloadDeploymentFixture(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.edit != nil {
+				tc.edit(fixture, cancel)
+			}
+			logs.Reset()
+			proof, err := fixture.reader.ReadWorkloadProjection(ctx, fixture.query)
+			if !errors.Is(err, tc.wantErr) || (proof != nil) != tc.wantProof {
+				t.Fatalf("projection = %v, err = %v", proof, err)
+			}
+			if tc.wantErr == nil {
+				if logs.Len() != 0 {
+					t.Fatal("verified or missing projection logged a failure")
+				}
+				return
+			}
+			var event map[string]string
+			if err := json.Unmarshal(logs.Bytes(), &event); err != nil {
+				t.Fatalf("expected one structured projection diagnostic: %v", err)
+			}
+			delete(event, slog.TimeKey)
+			want := map[string]string{
+				slog.LevelKey: "WARN", slog.MessageKey: "Iori legacy workload projection failed",
+				"stage": tc.stage, "reason": tc.reason,
+			}
+			if !maps.Equal(event, want) {
+				t.Fatalf("projection diagnostic fields did not match the allowlist: want %v", want)
 			}
 		})
 	}

@@ -5,6 +5,8 @@ package vaultprojection
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"slices"
 	"strconv"
 
@@ -20,6 +22,17 @@ type WorkloadReader struct {
 	applied *Reader
 }
 
+type workloadProjectionStage string
+
+const (
+	workloadProjectionOpeningSnapshot  workloadProjectionStage = "opening-snapshot"
+	workloadProjectionOpeningAuthority workloadProjectionStage = "opening-authority"
+	workloadProjectionAppliedACL       workloadProjectionStage = "applied-acl"
+	workloadProjectionClosingSnapshot  workloadProjectionStage = "closing-snapshot"
+	workloadProjectionClosingAuthority workloadProjectionStage = "closing-authority"
+	workloadProjectionConfirmApplied   workloadProjectionStage = "confirming-applied"
+)
+
 func NewWorkloadReader(slot *WorkloadSlot, applied *Reader) (*WorkloadReader, error) {
 	if slot == nil || applied == nil || slot.config.InstallationID != applied.config.InstallationID ||
 		slot.config.ProfileDigest != applied.config.ProfileDigest || slot.config.Endpoint != applied.config.Endpoint ||
@@ -29,7 +42,7 @@ func NewWorkloadReader(slot *WorkloadSlot, applied *Reader) (*WorkloadReader, er
 	return &WorkloadReader{slot: slot, applied: applied}, nil
 }
 
-func (r *WorkloadReader) ReadWorkloadProjection(ctx context.Context, q workloadfederation.WorkloadProjectionQuery) (*workloadfederation.WorkloadProjection, error) {
+func (r *WorkloadReader) ReadWorkloadProjection(ctx context.Context, q workloadfederation.WorkloadProjectionQuery) (_ *workloadfederation.WorkloadProjection, err error) {
 	if r == nil || ctx == nil || ctx.Err() != nil {
 		return nil, ErrProjectionUnavailable
 	}
@@ -41,10 +54,17 @@ func (r *WorkloadReader) ReadWorkloadProjection(ctx context.Context, q workloadf
 		q.Scope.ComponentID != pin.ComponentID || q.ServiceAccountID != pin.ServiceAccountID || q.ClientID != pin.ClientID {
 		return nil, nil
 	}
+	stage := workloadProjectionOpeningSnapshot
+	defer func() {
+		if err != nil {
+			slog.Warn("Iori legacy workload projection failed", "stage", string(stage), "reason", workloadProjectionFailureReason(err, ctx.Err()))
+		}
+	}()
 	current, err := slot.current(ctx)
 	if err != nil || current == nil {
 		return nil, err
 	}
+	stage = workloadProjectionOpeningAuthority
 	if valid, err := slot.active(ctx, current, q); err != nil || !valid {
 		return nil, err
 	}
@@ -52,16 +72,19 @@ func (r *WorkloadReader) ReadWorkloadProjection(ctx context.Context, q workloadf
 	if err != nil || !allowed {
 		return nil, err
 	}
+	stage = workloadProjectionAppliedACL
 	actual, err := r.applied.ReadVerified(ctx, slot.key, current.rules)
 	if err != nil {
 		return nil, err
 	}
 	// Re-read the chosen plan after the independently observed ACL so a plan
 	// replacement or changed reservation cannot be confirmed with stale rules.
+	stage = workloadProjectionClosingSnapshot
 	newest, err := slot.current(ctx)
 	if err != nil || !current.same(newest) {
 		return nil, err
 	}
+	stage = workloadProjectionClosingAuthority
 	allowed, latestDatabase, err := slot.authorize(ctx, newest)
 	if err != nil || !allowed {
 		return nil, err
@@ -73,10 +96,28 @@ func (r *WorkloadReader) ReadWorkloadProjection(ctx context.Context, q workloadf
 		return nil, err
 	}
 	applied := vaultgrant.AppliedProjection{Revision: strconv.FormatInt(actual.Number, 10), Digest: actual.Digest}
+	stage = workloadProjectionConfirmApplied
 	if err := r.applied.ConfirmAppliedCandidate(ctx, slot.key.InstallationID, slot.key.ProfileDigest, slot.key.SubjectID, applied); err != nil {
 		return nil, err
 	}
 	return &workloadfederation.WorkloadProjection{Query: q, Expected: applied, Applied: applied}, nil
+}
+
+func workloadProjectionFailureReason(err, contextErr error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, ErrProjectionNotReady):
+		return "not-ready"
+	case contextErr == context.DeadlineExceeded:
+		return "deadline"
+	case contextErr == context.Canceled:
+		return "canceled"
+	default:
+		return "unavailable"
+	}
 }
 
 func (p *workloadCurrent) same(other *workloadCurrent) bool {
