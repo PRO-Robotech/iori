@@ -1,0 +1,102 @@
+-- Copyright (c) PRO-Robotech
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Install after schema.sql in the external database owner's database.
+BEGIN;
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+DO $roles$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'iori_db_order_effect_runtime'
+        AND NOT (rolcanlogin OR rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)) THEN
+        RAISE EXCEPTION 'a restricted iori_db_order_effect_runtime group is required';
+    END IF;
+END
+$roles$;
+
+CREATE TABLE iori_db_order.effect_dispatches (
+    installation_id text COLLATE "C" NOT NULL,
+    account_id text COLLATE "C" NOT NULL,
+    project_id text COLLATE "C" NOT NULL,
+    application_id text COLLATE "C" NOT NULL,
+    environment_id text COLLATE "C" NOT NULL,
+    attempt_id uuid NOT NULL,
+    operation text COLLATE "C" NOT NULL CHECK (operation IN ('create_cluster', 'create_database', 'create_migration_role', 'create_runtime_role', 'create_binding')),
+    target_digest text COLLATE "C" NOT NULL CHECK (target_digest ~ '^sha256:[0-9a-f]{64}$'),
+    plan_digest text COLLATE "C" NOT NULL CHECK (plan_digest ~ '^sha256:[0-9a-f]{64}$'),
+    principal text COLLATE "C" NOT NULL CHECK (principal ~ '^[!-~]{1,256}$'),
+    permit_id uuid NOT NULL,
+    request_id uuid NOT NULL,
+    expires_at timestamptz NOT NULL,
+    proof_digest text COLLATE "C" NOT NULL CHECK (proof_digest ~ '^sha256:[0-9a-f]{64}$'),
+    consumed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id, operation),
+    UNIQUE (installation_id, permit_id),
+    UNIQUE (installation_id, request_id),
+    FOREIGN KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id)
+        REFERENCES iori_db_order.orders (installation_id, account_id, project_id, application_id, environment_id, attempt_id),
+    CHECK (consumed_at < expires_at)
+);
+
+CREATE TABLE iori_db_order.effect_resolutions (
+    installation_id text COLLATE "C" NOT NULL,
+    account_id text COLLATE "C" NOT NULL,
+    project_id text COLLATE "C" NOT NULL,
+    application_id text COLLATE "C" NOT NULL,
+    environment_id text COLLATE "C" NOT NULL,
+    attempt_id uuid NOT NULL,
+    operation text COLLATE "C" NOT NULL,
+    disposition text COLLATE "C" NOT NULL CHECK (disposition IN ('applied', 'rejected')),
+    native_digest text COLLATE "C" NOT NULL CHECK (native_digest ~ '^sha256:[0-9a-f]{64}$'),
+    proof_digest text COLLATE "C" NOT NULL CHECK (proof_digest ~ '^sha256:[0-9a-f]{64}$'),
+    resolved_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id, operation),
+    FOREIGN KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id, operation)
+        REFERENCES iori_db_order.effect_dispatches (installation_id, account_id, project_id, application_id, environment_id, attempt_id, operation)
+);
+
+CREATE TABLE iori_db_order.effect_closures (
+    installation_id text COLLATE "C" NOT NULL,
+    account_id text COLLATE "C" NOT NULL,
+    project_id text COLLATE "C" NOT NULL,
+    application_id text COLLATE "C" NOT NULL,
+    environment_id text COLLATE "C" NOT NULL,
+    attempt_id uuid NOT NULL,
+    proof_digest text COLLATE "C" NOT NULL CHECK (proof_digest ~ '^sha256:[0-9a-f]{64}$'),
+    closed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id),
+    FOREIGN KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id)
+        REFERENCES iori_db_order.orders (installation_id, account_id, project_id, application_id, environment_id, attempt_id)
+);
+
+ALTER TABLE iori_db_order.effect_dispatches ENABLE ROW LEVEL SECURITY;
+ALTER TABLE iori_db_order.effect_dispatches FORCE ROW LEVEL SECURITY;
+ALTER TABLE iori_db_order.effect_resolutions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE iori_db_order.effect_resolutions FORCE ROW LEVEL SECURITY;
+ALTER TABLE iori_db_order.effect_closures ENABLE ROW LEVEL SECURITY;
+ALTER TABLE iori_db_order.effect_closures FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY scoped_runtime ON iori_db_order.effect_dispatches TO iori_db_order_effect_runtime
+    USING (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id))
+    WITH CHECK (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id));
+CREATE POLICY scoped_runtime ON iori_db_order.effect_resolutions TO iori_db_order_effect_runtime
+    USING (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id))
+    WITH CHECK (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id));
+CREATE POLICY scoped_runtime ON iori_db_order.effect_closures TO iori_db_order_effect_runtime
+    USING (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id))
+    WITH CHECK (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id));
+
+REVOKE ALL ON iori_db_order.effect_dispatches, iori_db_order.effect_resolutions, iori_db_order.effect_closures
+    FROM PUBLIC, iori_db_order_runtime, iori_db_order_effect_runtime;
+GRANT SELECT ON iori_db_order.effect_dispatches, iori_db_order.effect_resolutions, iori_db_order.effect_closures
+    TO iori_db_order_effect_runtime;
+GRANT INSERT (installation_id, account_id, project_id, application_id, environment_id, attempt_id, operation,
+    target_digest, plan_digest, principal, permit_id, request_id, expires_at, proof_digest)
+    ON iori_db_order.effect_dispatches TO iori_db_order_effect_runtime;
+GRANT INSERT (installation_id, account_id, project_id, application_id, environment_id, attempt_id,
+    operation, disposition, native_digest, proof_digest)
+    ON iori_db_order.effect_resolutions TO iori_db_order_effect_runtime;
+GRANT INSERT (installation_id, account_id, project_id, application_id, environment_id, attempt_id, proof_digest)
+    ON iori_db_order.effect_closures TO iori_db_order_effect_runtime;
+
+COMMIT;
