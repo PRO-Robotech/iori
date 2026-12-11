@@ -44,6 +44,7 @@ jobs:
         run: python3 -IB scripts/test-release-components.py
 
       - name: Verify reproducible component archives
+        id: component-archive
         run: |
           revision=$(git rev-parse --verify HEAD)
           test "$revision" = "$GITHUB_SHA"
@@ -60,4 +61,22 @@ jobs:
           done
 
           cmp -- "$work/first.tar.gz" "$work/second.tar.gz"
-          sha256sum "$work/first.tar.gz"
+          artifact_name="iori-components-linux-amd64-$revision-attempt-$GITHUB_RUN_ATTEMPT"
+          archive_dir=$(mktemp -d "$RUNNER_TEMP/iori-components.XXXXXXXX")
+          archive="$archive_dir/$artifact_name.tar.gz"
+          mv -- "$work/first.tar.gz" "$archive"
+          checksum=$(sha256sum < "$archive")
+          checksum=${checksum%% *}
+          printf 'Component archive SHA-256 %s\n' "$checksum"
+          printf 'name=%s\npath=%s\n' "$artifact_name" "$archive" >> "$GITHUB_OUTPUT"
+          printf '### Reproducible Iori component archive\n\n- File %s\n- Git revision %s\n- SHA-256 %s\n' \
+            "$artifact_name.tar.gz" "$revision" "$checksum" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload verified component archive
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.component-archive.outputs.name }}
+          path: ${{ steps.component-archive.outputs.path }}
+          compression-level: 0
+          if-no-files-found: error
