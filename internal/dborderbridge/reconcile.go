@@ -1,0 +1,282 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+// Package dborderbridge reconciles externally admitted, immutable database orders.
+package dborderbridge
+
+import (
+	"context"
+	"errors"
+	"strings"
+
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+)
+
+// Registry persists independently verified evidence in the external owner.
+type Registry interface {
+	Find(context.Context, dborderowner.Key) (dborderowner.Order, error)
+	Accept(context.Context, dborderowner.Admission, []byte) (dborderowner.AcceptedOrder, error)
+	ExpectedBinding(dborderowner.Key) (dborderowner.Binding, error)
+	PinResources(context.Context, dborderowner.Key, string, dborderowner.Resources, []byte) (dborderowner.Resources, error)
+	Publish(context.Context, dborderowner.Key, string, dborderowner.Resources, dborderowner.Binding, []byte) (dborderowner.Publication, error)
+}
+
+// AdmissionAuthority issues a separately authorized durable order decision.
+// The registry independently verifies its proof before accepting the order.
+type AdmissionAuthority interface {
+	Admit(context.Context, SourceOrder) (dborderowner.Admission, []byte, error)
+}
+
+type ResourceReport struct {
+	Attestation dborderowner.ResourceAttestation
+	Proof       []byte
+}
+
+type BindingRequest struct {
+	Accepted  dborderowner.AcceptedOrder
+	Resources dborderowner.Resources
+	Binding   dborderowner.Binding
+	Vault     vaultkv.Endpoint
+}
+
+type PublicationReport struct {
+	Attestation dborderowner.PublicationAttestation
+	Proof       []byte
+}
+
+// EffectAuthority reconciles the exact accepted order under the provider's
+// authority at the physical write boundary. Each call first recovers any
+// prior attempt through a live point read. Unknown outcomes remain pending
+// or unavailable until the provider can establish provenance and safety.
+// A nil report with no error means work is pending. A report carries
+// independently verifiable evidence from a completed physical observation.
+type EffectAuthority interface {
+	ReconcileResources(context.Context, dborderowner.AcceptedOrder) (*ResourceReport, error)
+	ReconcileBinding(context.Context, BindingRequest) (*PublicationReport, error)
+}
+
+type Config struct {
+	Scope        dborderowner.Scope
+	ControllerID string
+	ClusterID    string
+	NamespaceUID string
+	Vault        vaultkv.Endpoint
+	Targets      TargetReader
+	Admission    AdmissionAuthority
+	Registry     Registry
+	Effects      EffectAuthority
+}
+
+type Coordinator struct{ config Config }
+
+// NewAdmittedOrderCoordinator selects the durable order model. An order's
+// recorded admission remains the provider's intent across later assignments.
+// The installed effect authority controls permission at each physical write.
+func NewAdmittedOrderCoordinator(config Config) (*Coordinator, error) {
+	address := config.Scope.Address
+	if config.Targets == nil || config.Admission == nil || config.Registry == nil || config.Effects == nil ||
+		!jwsv1.ValidID(config.Scope.InstallationID) || !jwsv1.ValidID(address.AccountID) || !jwsv1.ValidID(address.ProjectID) ||
+		!jwsv1.ValidApplicationID(address.ApplicationID) || !jwsv1.ValidEnvironmentID(address.EnvironmentID) ||
+		!jwsv1.ValidID(config.ControllerID) || !jwsv1.ValidID(config.ClusterID) || !jwsv1.ValidJTI(config.NamespaceUID) ||
+		config.Vault.AuthMode != vaultkv.AuthProtectedOAuth || config.Vault.Validate() != nil {
+		return nil, dborderowner.ErrInvalid
+	}
+	controller, account := config.Targets.BoundController()
+	if controller != config.ControllerID || account != address.AccountID {
+		return nil, dborderowner.ErrDenied
+	}
+	return &Coordinator{config: config}, nil
+}
+
+type Stage string
+
+const (
+	AcceptedStage        Stage = "accepted"
+	ResourcesPinnedStage Stage = "resources_pinned"
+	PublishedStage       Stage = "published"
+)
+
+// Result describes a durable registry milestone. Publication is private owner
+// metadata. Database health and workload attachment have independent evidence.
+type Result struct {
+	Stage       Stage
+	Publication *dborderowner.Publication
+}
+
+// Reconcile advances one authorized order. An ambiguous write ends this pass.
+// The next pass reads the confirmed registry before it selects a phase.
+func (c *Coordinator) Reconcile(ctx context.Context, requestID string) (Result, error) {
+	source, err := c.readOrderSource(ctx, requestID)
+	if err != nil {
+		return Result{}, err
+	}
+	order, err := c.config.Registry.Find(ctx, source.Key)
+	if ctx.Err() != nil {
+		return Result{}, dborderowner.ErrUnavailable
+	}
+	if errors.Is(err, dborderowner.ErrNotFound) {
+		saved, acceptErr := c.accept(ctx, source)
+		order, err = dborderowner.Order{Accepted: saved}, acceptErr
+	}
+	if err != nil || ctx.Err() != nil {
+		return Result{}, safeError(err)
+	}
+	if !matchesAccepted(source, order.Accepted) {
+		return Result{}, dborderowner.ErrConflict
+	}
+	return c.reconcileAccepted(ctx, order)
+}
+
+func (c *Coordinator) accept(ctx context.Context, source SourceOrder) (dborderowner.AcceptedOrder, error) {
+	admission, proof, err := c.config.Admission.Admit(ctx, source)
+	if err != nil || ctx.Err() != nil {
+		return dborderowner.AcceptedOrder{}, safeError(err)
+	}
+	if sourceOrder(admission) != source || !jwsv1.ValidJTI(admission.AttemptID) || !jwsv1.ValidJTI(admission.DecisionID) || len(proof) == 0 {
+		return dborderowner.AcceptedOrder{}, dborderowner.ErrDenied
+	}
+	closing, err := c.readOrderSource(ctx, source.Key.RequestID)
+	if err != nil {
+		return dborderowner.AcceptedOrder{}, err
+	}
+	if closing != source {
+		return dborderowner.AcceptedOrder{}, dborderowner.ErrConflict
+	}
+	saved, err := c.config.Registry.Accept(ctx, admission, proof)
+	if err != nil || ctx.Err() != nil {
+		return dborderowner.AcceptedOrder{}, safeError(err)
+	}
+	if saved.Admission != admission {
+		return dborderowner.AcceptedOrder{}, dborderowner.ErrConflict
+	}
+	return saved, nil
+}
+
+func matchesAccepted(source SourceOrder, accepted dborderowner.AcceptedOrder) bool {
+	a := accepted.Admission
+	subject, validSubject := strings.CutPrefix(a.ControllerSubjectID, "service_account:")
+	return a.Key == source.Key && a.Class == source.Class && validSubject && jwsv1.ValidID(subject) &&
+		jwsv1.ValidJTI(a.AttemptID) && jwsv1.ValidJTI(a.DecisionID) &&
+		!accepted.AcceptedAt.IsZero() && workloaddelivery.ValidMaterialDigest(accepted.EvidenceDigest) &&
+		a.AssignmentGeneration > 0 && a.AssignmentGeneration <= source.AssignmentGeneration &&
+		a.SpecRevision > 0 && a.SpecRevision <= source.SpecRevision && workloaddelivery.ValidMaterialDigest(a.SpecDigest) &&
+		workloaddelivery.ValidMaterialDigest(a.ProtectedTargetsDigest) &&
+		(a.AssignmentGeneration != source.AssignmentGeneration ||
+			a.ControllerSubjectID == source.ControllerSubjectID && a.ProtectedTargetsDigest == source.ProtectedTargetsDigest) &&
+		(a.SpecRevision != source.SpecRevision || a.SpecDigest == source.SpecDigest)
+}
+
+func (c *Coordinator) reconcileAccepted(ctx context.Context, order dborderowner.Order) (Result, error) {
+	accepted := order.Accepted
+	binding, err := c.config.Registry.ExpectedBinding(accepted.Key)
+	if err != nil || ctx.Err() != nil {
+		return Result{}, safeError(err)
+	}
+	if !jwsv1.ValidID(binding.SourceID) || binding.LogicalVersion != "initial" || binding.Reference.Version != "1" ||
+		!binding.Reference.Valid() || !strings.HasPrefix(binding.Reference.Path, c.config.Vault.KVMount+"/data/") {
+		return Result{}, dborderowner.ErrConflict
+	}
+	if order.Resources != nil {
+		if !c.validResources(*order.Resources) || !workloaddelivery.ValidMaterialDigest(order.ResourceEvidenceDigest) {
+			return Result{}, dborderowner.ErrConflict
+		}
+	} else if order.Publication != nil || order.ResourceEvidenceDigest != "" {
+		return Result{}, dborderowner.ErrConflict
+	}
+	if order.Publication != nil {
+		return verifiedPublication(accepted, *order.Resources, binding, c.config.Vault, *order.Publication)
+	}
+	resources := order.Resources
+	if resources == nil {
+		resources, err = c.pinResources(ctx, accepted)
+		if err != nil {
+			return Result{}, err
+		}
+		if resources == nil {
+			return Result{Stage: AcceptedStage}, nil
+		}
+	}
+	return c.publishBinding(ctx, accepted, *resources, binding)
+}
+
+func (c *Coordinator) pinResources(ctx context.Context, accepted dborderowner.AcceptedOrder) (*dborderowner.Resources, error) {
+	if ctx.Err() != nil {
+		return nil, dborderowner.ErrUnavailable
+	}
+	report, err := c.config.Effects.ReconcileResources(ctx, accepted)
+	if err != nil || ctx.Err() != nil {
+		return nil, safeError(err)
+	}
+	if report == nil {
+		return nil, nil
+	}
+	fact := report.Attestation
+	if fact.Key != accepted.Key || fact.AttemptID != accepted.AttemptID || !c.validResources(fact.Resources) || len(report.Proof) == 0 {
+		return nil, dborderowner.ErrDenied
+	}
+	pinned, err := c.config.Registry.PinResources(ctx, accepted.Key, accepted.AttemptID, fact.Resources, report.Proof)
+	if err != nil || ctx.Err() != nil {
+		return nil, safeError(err)
+	}
+	if pinned != fact.Resources {
+		return nil, dborderowner.ErrConflict
+	}
+	return &pinned, nil
+}
+
+func (c *Coordinator) publishBinding(ctx context.Context, accepted dborderowner.AcceptedOrder, resources dborderowner.Resources,
+	binding dborderowner.Binding,
+) (Result, error) {
+	if ctx.Err() != nil {
+		return Result{}, dborderowner.ErrUnavailable
+	}
+	vault := c.config.Vault
+	report, err := c.config.Effects.ReconcileBinding(ctx, BindingRequest{Accepted: accepted, Resources: resources, Binding: binding, Vault: vault})
+	if err != nil || ctx.Err() != nil {
+		return Result{}, safeError(err)
+	}
+	if report == nil {
+		return Result{Stage: ResourcesPinnedStage}, nil
+	}
+	want := dborderowner.PublicationAttestation{ResourceAttestation: dborderowner.ResourceAttestation{
+		Key: accepted.Key, AttemptID: accepted.AttemptID, Resources: resources,
+	}, Binding: binding, Vault: vault}
+	if report.Attestation != want || len(report.Proof) == 0 {
+		return Result{}, dborderowner.ErrDenied
+	}
+	published, err := c.config.Registry.Publish(ctx, accepted.Key, accepted.AttemptID, resources, binding, report.Proof)
+	if err != nil || ctx.Err() != nil {
+		return Result{}, safeError(err)
+	}
+	return verifiedPublication(accepted, resources, binding, vault, published)
+}
+
+func (c *Coordinator) validResources(r dborderowner.Resources) bool {
+	return r.ClusterID == c.config.ClusterID && r.NamespaceUID == c.config.NamespaceUID &&
+		jwsv1.ValidJTI(r.DatabaseClusterUID) && jwsv1.ValidJTI(r.DatabaseUID) && jwsv1.ValidJTI(r.RuntimeRoleUID) &&
+		r.DatabaseClusterUID != r.DatabaseUID && r.DatabaseClusterUID != r.RuntimeRoleUID && r.DatabaseUID != r.RuntimeRoleUID
+}
+
+func verifiedPublication(order dborderowner.AcceptedOrder, resources dborderowner.Resources, binding dborderowner.Binding,
+	vault vaultkv.Endpoint, published dborderowner.Publication,
+) (Result, error) {
+	if published.Key != order.Key || published.AttemptID != order.AttemptID || published.Resources != resources ||
+		published.Binding != binding || published.Vault != vault || published.SourceRevision != "1" || published.PublishedAt.IsZero() ||
+		published.PublishedAt.Before(order.AcceptedAt) || !workloaddelivery.ValidMaterialDigest(published.SourceDigest) ||
+		!workloaddelivery.ValidMaterialDigest(published.EvidenceDigest) {
+		return Result{}, dborderowner.ErrConflict
+	}
+	return Result{Stage: PublishedStage, Publication: &published}, nil
+}
+
+func safeError(err error) error {
+	for _, public := range []error{dborderowner.ErrDenied, dborderowner.ErrConflict, dborderowner.ErrNotFound, dborderowner.ErrInvalid} {
+		if errors.Is(err, public) {
+			return public
+		}
+	}
+	return dborderowner.ErrUnavailable
+}
