@@ -87,9 +87,10 @@ func (c scopedObservationOpeningConfig) load(installation string, scope workload
 }
 
 type scopedObservationAPIConfig struct {
-	OpeningSeedFile string                   `json:"openingSeedFile"`
-	Journal         scopedObservationJournal `json:"journal"`
-	Slots           []scopedObservationSlot  `json:"slots"`
+	OpeningSeedFile    string                      `json:"openingSeedFile"`
+	Journal            scopedObservationJournal    `json:"journal"`
+	Slots              []scopedObservationSlot     `json:"slots"`
+	ProjectionMetadata []projectionMetadataAPISlot `json:"projectionMetadata,omitempty"`
 }
 
 type scopedObservationJournal struct {
@@ -139,37 +140,37 @@ func (t scopedObservationTarget) pin() workloadobservation.ObservationOpeningSco
 	}
 }
 
-func (c Config) loadScopedObservation(ctx context.Context, loaded apiruntime.Config) (_ []apigrpc.ScopedObservationSlot, _ []apiserver.ScopedObservationGuard, _ func() error, err error) {
+func (c Config) loadScopedObservation(ctx context.Context, loaded apiruntime.Config) (_ []apigrpc.ScopedObservationSlot, _ []apiserver.ScopedObservationGuard, _ []apiserver.ProjectionMetadataSlot, _ func() error, err error) {
 	profile := c.Runtime.ScopedObservation
 	if profile == nil {
-		return nil, nil, func() error { return nil }, nil
+		return nil, nil, nil, func() error { return nil }, nil
 	}
 	if loaded.Vault.Protected == nil || loaded.Controllers == nil || len(profile.Slots) == 0 ||
 		profile.Journal.Slots <= 0 || profile.Journal.Slots > walauthority.MaxObservationSlots ||
 		!jwsv1.ValidID(profile.Journal.WriterCommonName) || profile.Journal.WriterCommonName == "root" {
-		return nil, nil, nil, errors.New("scoped observation requires a protected workload profile, a dedicated writer and installed slots")
+		return nil, nil, nil, nil, errors.New("scoped observation requires a protected workload profile, a dedicated writer and installed slots")
 	}
 	seed, err := readMaterial(profile.OpeningSeedFile, ed25519.SeedSize, true)
 	defer clear(seed)
 	if err != nil || len(seed) != ed25519.SeedSize {
-		return nil, nil, nil, errors.New("invalid scoped observation signing seed")
+		return nil, nil, nil, nil, errors.New("invalid scoped observation signing seed")
 	}
 	signingKey := ed25519.NewKeyFromSeed(seed)
 	defer clear(signingKey)
 	writerConfig, err := profile.Journal.Quorum.etcdConfig(c.InstallationID)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	credentials, err := c.scopedObservationTLSCredentials(loaded)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	if err := checkScopedObservationWriter(credentials, writerConfig.ClientCertificate, profile.Journal.WriterCommonName); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	journal, err := walauthority.NewEtcdObservationJournal(writerConfig, profile.Journal.Prefix, uint8(profile.Journal.Slots))
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	defer func() {
 		if err != nil {
@@ -188,25 +189,25 @@ func (c Config) loadScopedObservation(ctx context.Context, loaded apiruntime.Con
 	for i, slot := range profile.Slots {
 		scope := slot.Target.pin()
 		if err := slot.checkProfile(ctx, loaded); err != nil {
-			return nil, nil, nil, fmt.Errorf("scoped observation slot %d: %w", i, err)
+			return nil, nil, nil, nil, fmt.Errorf("scoped observation slot %d: %w", i, err)
 		}
 		trust, public, err := slot.Opening.load(c.InstallationID, scope)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("scoped observation slot %d: %w", i, err)
+			return nil, nil, nil, nil, fmt.Errorf("scoped observation slot %d: %w", i, err)
 		}
 		if trust.Authority != journal.Authority() || !public.Equal(signingKey.Public()) {
-			return nil, nil, nil, fmt.Errorf("scoped observation slot %d has a different configured journal or issuer key", i)
+			return nil, nil, nil, nil, fmt.Errorf("scoped observation slot %d has a different configured journal or issuer key", i)
 		}
 		if trust.Issuer != firstOpening.IssuerURI || trust.KeyID != firstOpening.KeyID || trust.Issuer == slot.Profile.PeerURI ||
 			proofKeys[slot.Opening.PublicKey] {
-			return nil, nil, nil, fmt.Errorf("scoped observation slot %d requires a dedicated opening issuer and key", i)
+			return nil, nil, nil, nil, fmt.Errorf("scoped observation slot %d requires a dedicated opening issuer and key", i)
 		}
 
 		domain := scopedObservationDomain{scope: scope, graph: trust.Graph.Digest(), authority: trust.Authority,
 			coordinator: slot.Opening.CoordinatorURI, issuer: trust.Issuer, keyID: trust.KeyID}
 		withGuard := slot.Guard != nil
 		if guarded, seen := signedDomains[domain]; seen && (withGuard || guarded) {
-			return nil, nil, nil, errors.New("scoped observation Guard requires an unambiguous signed slot scope")
+			return nil, nil, nil, nil, errors.New("scoped observation Guard requires an unambiguous signed slot scope")
 		}
 		signedDomains[domain] = withGuard
 		owner := workloadobservation.ReceiptOwner{Role: workloadobservation.ReceiptEffectRole, Identity: slot.OwnerURI}
@@ -214,55 +215,74 @@ func (c Config) loadScopedObservation(ctx context.Context, loaded apiruntime.Con
 		for _, step := range slot.Opening.Steps {
 			receiptOwner := workloadobservation.ReceiptOwner{Role: workloadobservation.ReceiptRole(step.Role), Identity: step.OwnerURI}
 			if known, exists := receiptOwners[step.PublicKey]; proofKeys[step.PublicKey] || (exists && known != receiptOwner) {
-				return nil, nil, nil, fmt.Errorf("scoped observation slot %d requires separate receipt keys for each owner role", i)
+				return nil, nil, nil, nil, fmt.Errorf("scoped observation slot %d requires separate receipt keys for each owner role", i)
 			}
 			receiptOwners[step.PublicKey] = receiptOwner
 			foundEffect = foundEffect || receiptOwner == owner
 		}
 		if !foundEffect {
-			return nil, nil, nil, fmt.Errorf("scoped observation slot %d has no step for its installed Effect owner", i)
+			return nil, nil, nil, nil, fmt.Errorf("scoped observation slot %d has no step for its installed Effect owner", i)
 		}
 		signer, err := workloadobservation.NewObservationOpeningSigner(trust, signingKey)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		verifier, err := workloadobservation.NewObservationOpeningVerifier(trust, public)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		if slot.Guard != nil {
 			proofKey := slot.Guard.Proof.Key
 			prior, known := deliveryKeys[proofKey.PublicKey]
 			if proofKey.PublicKey == slot.Opening.PublicKey || proofKeys[proofKey.PublicKey] || (known && prior != proofKey) {
-				return nil, nil, nil, errors.New("scoped Guard operation proof requires its own delivery signer")
+				return nil, nil, nil, nil, errors.New("scoped Guard operation proof requires its own delivery signer")
 			}
 			deliveryKeys[proofKey.PublicKey] = proofKey
 			guard, err := slot.loadGuard(ctx, loaded, trust, journal, uint8(profile.Journal.Slots))
 			if err != nil {
-				return nil, nil, nil, fmt.Errorf("scoped observation Guard slot %d: %w", i, err)
+				return nil, nil, nil, nil, fmt.Errorf("scoped observation Guard slot %d: %w", i, err)
 			}
 			guards = append(guards, guard)
 		}
 		plan, err := slot.loadPlanClaim()
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("scoped observation Plan slot %d: %w", i, err)
+			return nil, nil, nil, nil, fmt.Errorf("scoped observation Plan slot %d: %w", i, err)
 		}
 		profileClaim, err := slot.loadProfileClaim()
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("scoped observation Profile slot %d: %w", i, err)
+			return nil, nil, nil, nil, fmt.Errorf("scoped observation Profile slot %d: %w", i, err)
 		}
 		projectionClaim, err := slot.loadProjectionClaim(ctx, loaded, verifier)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("scoped observation Projection slot %d: %w", i, err)
+			return nil, nil, nil, nil, fmt.Errorf("scoped observation Projection slot %d: %w", i, err)
 		}
 		slots = append(slots, apigrpc.ScopedObservationSlot{
 			ID: slot.ID, Profile: slot.Profile, Owner: owner, Openings: verifier, Signer: signer, Journal: journal,
 			Plan: plan, ProfileClaim: profileClaim, Projection: projectionClaim,
 		})
 	}
+	metadata := make([]apiserver.ProjectionMetadataSlot, 0, len(profile.ProjectionMetadata))
+	metadataKeys := make(map[string]workloadobservation.ReceiptOwner)
+	for i, slot := range profile.ProjectionMetadata {
+		installed, err := slot.load(ctx, loaded, firstOpening, signingKey, journal, uint8(profile.Journal.Slots))
+		if err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("Projection metadata slot %d: %w", i, err)
+		}
+		for _, step := range slot.Opening.Steps {
+			owner := workloadobservation.ReceiptOwner{Role: workloadobservation.ReceiptRole(step.Role), Identity: step.OwnerURI}
+			prior, reused := metadataKeys[step.PublicKey]
+			_, scopedReceipt := receiptOwners[step.PublicKey]
+			_, deliverySigner := deliveryKeys[step.PublicKey]
+			if proofKeys[step.PublicKey] || scopedReceipt || deliverySigner || (reused && prior != owner) {
+				return nil, nil, nil, nil, errors.New("Projection metadata requires separate receipt signing keys")
+			}
+			metadataKeys[step.PublicKey] = owner
+		}
+		metadata = append(metadata, installed)
+	}
 	for key := range deliveryKeys {
 		if _, used := receiptOwners[key]; used {
-			return nil, nil, nil, errors.New("scoped Guard operation proof and owner receipts require separate signing keys")
+			return nil, nil, nil, nil, errors.New("scoped Guard operation proof and owner receipts require separate signing keys")
 		}
 	}
 	signingPins := make(map[[sha256.Size]byte]bool)
@@ -281,6 +301,11 @@ func (c Config) loadScopedObservation(ctx context.Context, loaded apiruntime.Con
 			signingPins[pin] = true
 		}
 	}
+	for encoded := range metadataKeys {
+		if pin, ok := scopedObservationSigningSPKI(encoded); ok {
+			signingPins[pin] = true
+		}
+	}
 	for encoded := range deliveryKeys {
 		if pin, ok := scopedObservationSigningSPKI(encoded); ok {
 			signingPins[pin] = true
@@ -291,15 +316,23 @@ func (c Config) loadScopedObservation(ctx context.Context, loaded apiruntime.Con
 	}
 	for _, slot := range slots {
 		if slot.Projection != nil && signingPins[slot.Projection.PeerKeySHA256] {
-			return nil, nil, nil, errors.New("scoped Projection TLS key overlaps a signing role")
+			return nil, nil, nil, nil, errors.New("scoped Projection TLS key overlaps a signing role")
 		}
 		for _, claim := range []*apigrpc.ScopedMetadataSlot{slot.Plan, slot.ProfileClaim} {
 			if claim != nil && signingPins[claim.PeerKeySHA256] {
-				return nil, nil, nil, errors.New("scoped metadata claim TLS key overlaps a signing role")
+				return nil, nil, nil, nil, errors.New("scoped metadata claim TLS key overlaps a signing role")
 			}
 		}
 	}
-	return slots, guards, journal.Close, nil
+	for _, entry := range metadata {
+		slot := entry.Lifecycle
+		for _, pin := range [][sha256.Size]byte{slot.PeerKeySHA256, slot.Participants.EffectPeerKey, slot.Participants.Plan.PeerKeySHA256} {
+			if signingPins[pin] {
+				return nil, nil, nil, nil, errors.New("Projection metadata TLS key overlaps an installed signing role")
+			}
+		}
+	}
+	return slots, guards, metadata, journal.Close, nil
 }
 
 func (s scopedObservationSlot) checkProfile(ctx context.Context, loaded apiruntime.Config) error {

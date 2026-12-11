@@ -92,6 +92,65 @@ func TestScopedVaultProjectionProofOwnerInstallsBothDeploymentLeaves(t *testing.
 	}
 }
 
+func TestStockVaultProjectionOwnerInstallsDedicatedMetadataClients(t *testing.T) {
+	cfg, _, _ := scopedVaultProjectionFixture(t)
+	guard := cfg.Proof.ScopedObservation
+	cfg.Proof.ScopedObservation = nil
+	cfg.Proof.WorkloadCallers = []string{"spiffe://site.test/delivery-caller"}
+	opening := guard.Opening
+	opening.CoordinatorURI = guard.Receipt.OwnerURI
+	opening.Steps = nil
+	for i, role := range []string{"effect", "plan", "effect", "projection", "effect", "plan", "effect"} {
+		index := slices.IndexFunc(guard.Opening.Steps, func(s scopedObservationStepConfig) bool { return s.Role == role })
+		step := guard.Opening.Steps[index]
+		step.Predecessors = nil
+		if i > 0 {
+			step.Predecessors = []int{i}
+		}
+		opening.Steps = append(opening.Steps, step)
+	}
+	proof := &vaultProjectionMetadataOwner{Slot: guard.Slot, Coordinator: guard.Coordinator, Plan: guard.Plan,
+		PrivateClientID: "projection-metadata-client", PrivateAudience: guard.PrivateAudience, BearerFile: guard.BearerFile,
+		Opening: opening, Receipt: guard.Receipt}
+	cfg.Proof.ProjectionMetadata = proof
+	w := cfg.Workloads[0]
+	w.Deployment.Controller.Connection = guard.Coordinator
+	w.Deployment.Controller.Connection.TLS = guard.Effect.TLS
+	w.Deployment.Controller.PrivateAudience = guard.PrivateAudience
+	w.PlanOwner = guard.Plan
+	w.PlanOwner.TLS = guard.Profile.TLS
+	installed, err := cfg.loadProjectionMetadataClients(t.Context(), w)
+	if err != nil || installed == nil || installed.lifecycle == nil || installed.plans == nil {
+		t.Fatalf("exact stock Projection metadata installation rejected: %v", err)
+	}
+	legacy, err := w.Deployment.Controller.Connection.TLS.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peers := []string{guard.Coordinator.PeerURI, guard.Plan.PeerURI}
+	identities := []vaultRouteIdentity{{&legacy.Certificates[0], x509.ExtKeyUsageClientAuth}}
+	if err := installed.checkSeparation(w, peers, identities); err != nil {
+		t.Fatalf("independent role keys were rejected: %v", err)
+	}
+	if err := installed.checkSeparation(w, peers,
+		[]vaultRouteIdentity{{&installed.plan.ClientCertificate, x509.ExtKeyUsageClientAuth}}); err == nil {
+		t.Fatal("same Plan TLS key accepted on a second role")
+	}
+	for _, change := range []func(*vaultProjectionMetadataOwner){
+		func(p *vaultProjectionMetadataOwner) { p.PrivateClientID = w.ClientID },
+		func(p *vaultProjectionMetadataOwner) { p.PrivateAudience = w.VaultAudience },
+		func(p *vaultProjectionMetadataOwner) { p.Receipt.OwnerURI = "spiffe://site.test/unknown-owner" },
+		func(p *vaultProjectionMetadataOwner) { p.Plan.TLS = p.Coordinator.TLS },
+	} {
+		bad := *proof
+		change(&bad)
+		cfg.Proof.ProjectionMetadata = &bad
+		if rejected, err := cfg.loadProjectionMetadataClients(t.Context(), w); err == nil || rejected != nil {
+			t.Error("wrong Projection metadata enrollment was installed")
+		}
+	}
+}
+
 func TestScopedVaultProjectionProofOwnerRejectsConflictingConfiguration(t *testing.T) {
 	fixture, _, _ := scopedVaultProjectionFixture(t)
 	wrongBearer := writeFile(t, protectedFixtureDir(t), "wrong.bearer", []byte("unrelated-token"), 0400)

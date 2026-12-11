@@ -65,9 +65,11 @@ type handlerPeer struct {
 }
 
 type handler struct {
-	config HandlerConfig
-	scope  planScope
-	peers  map[string]handlerPeer
+	config             HandlerConfig
+	scope              planScope
+	peers              map[string]handlerPeer
+	projectionMetadata *projectionMetadataPlanScope
+	metadataEffect     ProjectionMetadataEffectReader
 }
 
 // NewHandler exposes the scoped Plan read on the installed mTLS reader, with
@@ -139,7 +141,11 @@ func configured(dependencies ...any) bool {
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if r.URL == nil || r.RequestURI != Path || r.URL.EscapedPath() != Path || r.URL.ForceQuery || r.URL.RawQuery != "" {
+	path, limit := Path, maxRequestBytes
+	if h.projectionMetadata != nil {
+		path, limit = ProjectionMetadataPath, maxProjectionMetadataPlanBytes
+	}
+	if r.URL == nil || r.RequestURI != path || r.URL.EscapedPath() != path || r.URL.ForceQuery || r.URL.RawQuery != "" {
 		http.NotFound(w, r)
 		return
 	}
@@ -165,7 +171,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid Plan request", http.StatusBadRequest)
 		return
 	}
-	if r.ContentLength > maxRequestBytes {
+	if r.ContentLength > int64(limit) {
 		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
 		return
 	}
@@ -177,7 +183,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	deadline, _ = ctx.Deadline()
 	_ = http.NewResponseController(w).SetReadDeadline(deadline)
-	bounded := http.MaxBytesReader(w, r.Body, maxRequestBytes)
+	bounded := http.MaxBytesReader(w, r.Body, int64(limit))
 	defer bounded.Close()
 	raw, err := io.ReadAll(bounded)
 	var overflow *http.MaxBytesError
@@ -189,12 +195,15 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
 		return
 	}
-	var packet request
-	if err != nil || !decodePacket(raw, &packet) || !packet.valid() {
+	if err != nil {
 		http.Error(w, "invalid Plan request", http.StatusBadRequest)
 		return
 	}
-	verified, err := h.scope.verifyLayouts(time.Now(), packet, peer.layouts)
+	openings, verified, err := h.verifyRead(time.Now(), raw, peer)
+	if err == ownerhttp.ErrInvalidRequest {
+		http.Error(w, "invalid Plan request", http.StatusBadRequest)
+		return
+	}
 	if err != nil {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
@@ -205,7 +214,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		planUnavailable(w)
 		return
 	}
-	reply, err := h.observe(ctx, packet, verified)
+	reply, err := h.observe(ctx, openings, verified)
 	if err != nil || ctx.Err() != nil || !h.authorized(r, time.Now()) {
 		planUnavailable(w)
 		return
@@ -243,27 +252,55 @@ func planUnavailable(w http.ResponseWriter) {
 	http.Error(w, "Plan observation unavailable", http.StatusServiceUnavailable)
 }
 
-func (h *handler) observe(ctx context.Context, packet request, verified verifiedRead) (response, error) {
+func (h *handler) verifyRead(now time.Time, raw []byte, peer handlerPeer) (workloadobservation.PlanOpeningSet, planRead, error) {
+	if h.projectionMetadata != nil {
+		var packet projectionMetadataPlanRequest
+		if !decodePacket(raw, &packet) || !packet.valid() {
+			return workloadobservation.PlanOpeningSet{}, planRead{}, ownerhttp.ErrInvalidRequest
+		}
+		read, err := h.projectionMetadata.verify(now, packet)
+		return packet.Openings, read, err
+	}
+	var packet request
+	if !decodePacket(raw, &packet) || !packet.valid() {
+		return workloadobservation.PlanOpeningSet{}, planRead{}, ownerhttp.ErrInvalidRequest
+	}
+	read, err := h.scope.verifyLayouts(now, packet, peer.layouts)
+	return packet.Openings, read, err
+}
+
+func (h *handler) observe(ctx context.Context, openings workloadobservation.PlanOpeningSet, verified planRead) (response, error) {
+	readEffect := h.readEffectFunc()
+	verifyReservation := h.config.Openings.VerifyReservation
+	if h.projectionMetadata != nil {
+		verifyReservation = h.config.Openings.VerifyProjectionMetadataReservation
+	}
 	var evidence planEvidence
 	var reserved workloadobservation.ReservedObservationStep
 	target, layout := verified.openings.Material.Target(), verified.layout
 	before := func(ctx context.Context, _ effectreadback.WorkloadFenceQuery) (effectreadback.WorkloadFenceObservation, error) {
-		result, outcome, err := h.config.Effect.Read(ctx, packet.Openings.Before, target, layout.Before, nil)
+		result, outcome, err := readEffect(ctx, openings.Before, target, layout.Before, verified.predecessors)
 		if err != nil {
 			return effectreadback.WorkloadFenceObservation{}, err
 		}
 		evidence.Before = fenceEvidence{Result: result, Outcome: outcome}
 		fence, err := checkFence(time.Now(), verified.openings.Before, verified.fence, evidence.Before)
+		if err != nil || ctx.Err() != nil ||
+			verified.checkClaim(time.Now(), verified.openings.Before, verified.predecessors, outcome.Claim) != nil {
+			return effectreadback.WorkloadFenceObservation{}, errEvidence
+		}
+		predecessors := []workloadobservation.ObservationOutcome{outcome}
+		signed, err := h.config.Claims.Claim(ctx, openings.Material, layout.Material,
+			verified.openings.Material.SelectorDigest(), predecessors)
 		if err != nil || ctx.Err() != nil {
 			return effectreadback.WorkloadFenceObservation{}, errEvidence
 		}
-		signed, err := h.config.Claims.Claim(ctx, packet.Openings.Material, layout.Material,
-			verified.openings.Material.SelectorDigest(), []workloadobservation.ObservationOutcome{outcome})
-		if err != nil || ctx.Err() != nil {
+		now := time.Now()
+		reserved, err = verifyReservation(now, signed, verified.openings.Material)
+		if err != nil || verified.checkClaim(now, verified.openings.Material, predecessors, reserved.Claim) != nil {
 			return effectreadback.WorkloadFenceObservation{}, errEvidence
 		}
-		reserved, err = h.config.Openings.VerifyReservation(time.Now(), signed, verified.openings.Material)
-		return fence, err
+		return fence, nil
 	}
 	after := func(ctx context.Context, _ effectreadback.WorkloadFenceQuery,
 		material effectreadback.WorkloadPlanMaterialObservation,
@@ -284,16 +321,16 @@ func (h *handler) observe(ctx context.Context, packet request, verified verified
 
 		// Only the closing Effect peer receives this prerequisite before the
 		// fence bracket is complete. Its step depends on this Plan outcome.
-		result, outcome, err := h.config.Effect.Read(ctx, packet.Openings.After, target, layout.After,
-			[]workloadobservation.ObservationOutcome{evidence.Material})
-		if err != nil {
-			return effectreadback.WorkloadFenceObservation{}, err
+		predecessors := []workloadobservation.ObservationOutcome{evidence.Material}
+		result, outcome, err := readEffect(ctx, openings.After, target, layout.After, predecessors)
+		if err != nil || verified.checkClaim(time.Now(), verified.openings.After, predecessors, outcome.Claim) != nil {
+			return effectreadback.WorkloadFenceObservation{}, errEvidence
 		}
 		evidence.After = fenceEvidence{Result: result, Outcome: outcome}
 		return checkFence(time.Now(), verified.openings.After, verified.fence, evidence.After)
 	}
 	verify := func(ctx context.Context, plan *effectreadback.WorkloadPlan) (bool, error) {
-		if !verified.matchesPlan(plan) {
+		if !verified.matchPlan(plan) {
 			return false, nil
 		}
 		return h.config.Material(ctx, plan)
@@ -302,9 +339,18 @@ func (h *handler) observe(ctx context.Context, packet request, verified verified
 	if err != nil {
 		return response{}, err
 	}
-	if readback == nil || evidence.Before.Result.InventoryDigest != verified.approval.FenceInventoryDigest {
-		return response{Version: packetVersion, Status: missingOrMismatch}, nil
+	if readback == nil || evidence.Before.Result.InventoryDigest != verified.inventory {
+		return response{Version: verified.version, Status: missingOrMismatch}, nil
 	}
 	snapshot := readback.Snapshot()
-	return response{Version: packetVersion, Status: confirmed, Snapshot: &snapshot, Evidence: &evidence}, nil
+	return response{Version: verified.version, Status: confirmed, Snapshot: &snapshot, Evidence: &evidence}, nil
+}
+
+func (h *handler) readEffectFunc() func(context.Context, string, workloadobservation.ObservationTarget, uint16, []workloadobservation.ObservationOutcome) (
+	scopedeffect.Result, workloadobservation.ObservationOutcome, error,
+) {
+	if h.projectionMetadata != nil {
+		return h.metadataEffect.ReadProjectionMetadata
+	}
+	return h.config.Effect.Read
 }

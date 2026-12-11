@@ -6,6 +6,8 @@ package workloadobservation
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
+	"slices"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -13,10 +15,15 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/controllertarget"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
+
+// ErrProjectionMetadataAbsent identifies a verified negative at the opening target read.
+var ErrProjectionMetadataAbsent = errors.New("projection metadata target is missing or does not match")
 
 // ProjectionMetadataJournal maintains each read-only window and the single
 // transition across its independently measured applied ACL.
@@ -99,8 +106,8 @@ func ProjectionMetadataProofDigest(requestDigest string) string {
 // Projection lifecycle. It charges the opening GetTarget before asking the
 // journal to allocate one short window in the shared controller partition.
 func (c *ProjectionMetadataCoordinator) BeginSigned(ctx context.Context, request ProjectionMetadataRequest,
-	signer *ObservationOpeningSigner) (ProjectionMetadataOpenings, error) {
-	if c == nil || ctx == nil || signer == nil || !c.matchesTrust(signer.trust) || !validReceiptTime(request.Deadline) {
+	signer *ObservationOpeningSigner, recheck func(context.Context) error) (ProjectionMetadataOpenings, error) {
+	if c == nil || ctx == nil || signer == nil || recheck == nil || !c.matchesTrust(signer.trust) || !validReceiptTime(request.Deadline) {
 		return ProjectionMetadataOpenings{}, walauthority.ErrObservationInvalid
 	}
 	query, pin := request.Query, c.config.Pin
@@ -123,12 +130,23 @@ func (c *ProjectionMetadataCoordinator) BeginSigned(ctx context.Context, request
 	if err != nil || ctx.Err() != nil {
 		return ProjectionMetadataOpenings{}, walauthority.ErrObservationUnavailable
 	}
-	target, err := c.readTarget(ctx)
+	target, err := c.readTarget(ctx, true)
 	if err != nil {
+		if err == ErrProjectionMetadataAbsent {
+			if err := recheck(ctx); err != nil {
+				return ProjectionMetadataOpenings{}, err
+			}
+			if ctx.Err() != nil {
+				return ProjectionMetadataOpenings{}, walauthority.ErrObservationUnavailable
+			}
+		}
 		return ProjectionMetadataOpenings{}, err
 	}
 	if target.Scope != placement {
 		return ProjectionMetadataOpenings{}, walauthority.ErrObservationConflict
+	}
+	if err := recheck(ctx); err != nil {
+		return ProjectionMetadataOpenings{}, err
 	}
 	selectors, err := c.config.Selectors(target, request)
 	if err != nil || ctx.Err() != nil {
@@ -182,8 +200,8 @@ func (c *ProjectionMetadataCoordinator) open(ctx context.Context, now time.Time,
 // check complete. Each call requires fresh private ingress authentication.
 func (c *ProjectionMetadataCoordinator) AdvanceAcrossACL(ctx context.Context,
 	requestDigest, signedOpening, signedReservation, selector string, outcome ObservationOutcome,
-	verifier *ObservationOpeningVerifier) error {
-	if c == nil || ctx == nil || verifier == nil || !c.matchesTrust(verifier.trust) {
+	verifier *ObservationOpeningVerifier, recheck func(context.Context) error) error {
+	if c == nil || ctx == nil || verifier == nil || recheck == nil || !c.matchesTrust(verifier.trust) {
 		return walauthority.ErrObservationInvalid
 	}
 	now := c.now()
@@ -210,7 +228,7 @@ func (c *ProjectionMetadataCoordinator) AdvanceAcrossACL(ctx context.Context,
 	if err := journal.Confirm(ctx, window, reserved.Claim); err != nil {
 		return err
 	}
-	target, err := c.readTarget(ctx)
+	target, err := c.readTarget(ctx, false)
 	if err != nil {
 		return err
 	}
@@ -219,6 +237,9 @@ func (c *ProjectionMetadataCoordinator) AdvanceAcrossACL(ctx context.Context,
 	}
 	if journal.CheckObservationEpoch(ctx, window) != nil || ctx.Err() != nil {
 		return walauthority.ErrObservationUnavailable
+	}
+	if err := recheck(ctx); err != nil {
+		return err
 	}
 	if err := journal.AcceptObservationResult(ctx, window, reserved.Claim, result); err != nil {
 		return err
@@ -233,8 +254,8 @@ func (c *ProjectionMetadataCoordinator) AdvanceAcrossACL(ctx context.Context,
 // durable acceptances. The caller rechecks the applied ACL head before using
 // the result. The second quota-charged target check belongs to step four.
 func (c *ProjectionMetadataCoordinator) SealSigned(ctx context.Context, requestDigest, handle string,
-	verifier *ObservationOpeningVerifier, outcomes []ObservationOutcome) error {
-	if c == nil || ctx == nil || verifier == nil || !c.matchesTrust(verifier.trust) {
+	verifier *ObservationOpeningVerifier, outcomes []ObservationOutcome, recheck func(context.Context) error) error {
+	if c == nil || ctx == nil || verifier == nil || recheck == nil || !c.matchesTrust(verifier.trust) {
 		return walauthority.ErrObservationInvalid
 	}
 	bound, err := verifier.verifyProjectionMetadataClose(c.now(), handle)
@@ -269,13 +290,16 @@ func (c *ProjectionMetadataCoordinator) SealSigned(ctx context.Context, requestD
 	if err := c.config.ConfirmSealedTarget(ctx, bound.Target()); err != nil {
 		return err
 	}
+	if err := recheck(ctx); err != nil {
+		return err
+	}
 	if journal.CheckObservationEpoch(ctx, bound.window) != nil || ctx.Err() != nil || !sealed.MatchesTarget(c.now(), bound.Target()) {
 		return walauthority.ErrObservationUnavailable
 	}
 	return nil
 }
 
-func (c *ProjectionMetadataCoordinator) readTarget(ctx context.Context) (ObservationTarget, error) {
+func (c *ProjectionMetadataCoordinator) readTarget(ctx context.Context, allowAbsence bool) (ObservationTarget, error) {
 	target, err := c.config.Targets.GetTarget(ctx, c.config.Pin.Address.EnvironmentID)
 	if ctx.Err() == nil && status.Code(err) == codes.ResourceExhausted {
 		return ObservationTarget{}, err
@@ -283,11 +307,39 @@ func (c *ProjectionMetadataCoordinator) readTarget(ctx context.Context) (Observa
 	if err != nil || ctx.Err() != nil {
 		return ObservationTarget{}, walauthority.ErrObservationUnavailable
 	}
+	if allowAbsence && projectionMetadataTargetAbsent(target, c.config.Pin) {
+		return ObservationTarget{}, ErrProjectionMetadataAbsent
+	}
 	pin, _, ok := pinObservationTarget(target, c.config.Pin, c.config.ProfileID, c.config.ProfileDigest, false)
 	if !ok {
 		return ObservationTarget{}, walauthority.ErrObservationUnavailable
 	}
 	return pin, nil
+}
+
+// Match the verified absence cases of the stock Deployment target read.
+func projectionMetadataTargetAbsent(target *ioriv1.ControllerTarget, pin ObservationOpeningScopePin) bool {
+	summary := target.GetTarget()
+	addr := summary.GetAddress()
+	mode, state := summary.GetMode(), target.GetPlanState()
+	address := pin.Address
+	if addr.GetAccountId() != address.AccountID || addr.GetProjectId() != address.ProjectID ||
+		addr.GetApplicationId() != address.ApplicationID || addr.GetEnvironmentId() != address.EnvironmentID ||
+		summary.GetGeneration() < 1 || (mode != "active" && mode != "pending_barrier") ||
+		(state != "usable" && state != "outdated") {
+		return false
+	}
+	targets := make([]store.FenceTarget, 0, len(target.GetProtectedTargets()))
+	for _, item := range target.GetProtectedTargets() {
+		targets = append(targets, store.FenceTarget{Kind: item.GetKind(), TargetID: item.GetTargetId()})
+	}
+	canonical, digest, ok := store.CanonicalFenceTargets(targets)
+	if !ok || digest != target.GetProtectedTargetsDigest() || !slices.Equal(canonical, targets) {
+		return false
+	}
+	want := store.FenceTarget{Kind: "workloads", TargetID: pin.WorkloadTargetID}
+	return mode == "pending_barrier" || state == "outdated" || !slices.Contains(targets, want) ||
+		(summary.Revision == nil && target.GetCurrent() == nil)
 }
 
 func (c *ProjectionMetadataCoordinator) matchesTrust(trust ObservationOpeningTrust) bool {

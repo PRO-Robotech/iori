@@ -56,6 +56,7 @@ type Dependencies struct {
 	PrivateMetrics          *grpcsrv.ServerLatency
 	ScopedObservationSlots  []apigrpc.ScopedObservationSlot
 	ScopedObservationGuards []ScopedObservationGuard
+	ProjectionMetadataSlots []ProjectionMetadataSlot
 }
 
 // ErrShutdownTimeout reports expiry of the shared listener drain budget.
@@ -96,22 +97,27 @@ func New(cfg Config, deps Dependencies) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	confirm := func(ctx context.Context, target workloadobservation.ObservationTarget) error {
+		return controller.ConfirmScopedWorkloadObservation(ctx, service.ScopedWorkloadObservationTarget{
+			Address: target.Scope.Address, ControllerID: target.ControllerID, WorkloadTargetID: target.WorkloadTargetID,
+			AssignmentGeneration: target.Scope.AssignmentGeneration, SpecRevision: target.Scope.SpecRevision,
+			NormalizationVersion: target.NormalizationVersion, SpecDigest: target.SpecDigest,
+			ProtectedTargetsDigest: target.Scope.ProtectedTargetsDigest, TrustedBuildDigest: target.TrustedBuildDigest,
+		})
+	}
 	var scoped *apigrpc.ScopedObservationHandler
 	if len(slots) != 0 {
-		scoped, err = apigrpc.NewScopedObservationHandler(deps.ControllerVerifier, func(ctx context.Context, target workloadobservation.ObservationTarget) error {
-			return controller.ConfirmScopedWorkloadObservation(ctx, service.ScopedWorkloadObservationTarget{
-				Address: target.Scope.Address, ControllerID: target.ControllerID, WorkloadTargetID: target.WorkloadTargetID,
-				AssignmentGeneration: target.Scope.AssignmentGeneration, SpecRevision: target.Scope.SpecRevision,
-				NormalizationVersion: target.NormalizationVersion, SpecDigest: target.SpecDigest,
-				ProtectedTargetsDigest: target.Scope.ProtectedTargetsDigest, TrustedBuildDigest: target.TrustedBuildDigest,
-			})
-		}, slots)
+		scoped, err = apigrpc.NewScopedObservationHandler(deps.ControllerVerifier, confirm, slots)
 		if err != nil {
 			return nil, err
 		}
 	}
-	private, err := apigrpc.NewObservedWithScopedObservation(cfg.PrivateCertificate, cfg.ControllerRoots, deps.ControllerVerifier,
-		controller, controller.Operations(), probes.accepting.Load, deps.PrivateMetrics, scoped)
+	projection, err := installProjectionMetadata(controller, deps.ControllerVerifier, confirm, deps.ProjectionMetadataSlots)
+	if err != nil {
+		return nil, err
+	}
+	private, err := apigrpc.NewObservedWithObservationHandlers(cfg.PrivateCertificate, cfg.ControllerRoots, deps.ControllerVerifier,
+		controller, controller.Operations(), probes.accepting.Load, deps.PrivateMetrics, scoped, projection)
 	if err != nil {
 		return nil, errors.New("could not register private API")
 	}

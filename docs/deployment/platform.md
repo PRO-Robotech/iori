@@ -662,6 +662,21 @@ Guard обращается на тот же приватный HTTP/2 mTLS-вх�
 
 `proof.scopedObservation.coordinator` подключается к приватному входу Iori на порту `9443` в Kubernetes. `runtimeBindingAuthority` подключается к отдельному входу `vaultProjectionAuthority` на порту `11443`. Укажите разные `origin` и `peerUri` для этих входов и выделите каждому соединению свой клиентский сертификат. URI клиента `runtimeBindingAuthority` входит в `vaultProjectionAuthority.workloadEnrollments[].callerUris` нужного workload. [Конфигурация входов Iori](../../internal/apiconfig/vault_projection_authority.go)
 
+### Подписанное окно чтения ACL для Deployment
+
+Включайте профиль одновременно в `iori-api`, `iori-workload-plan-owner`, `iori-workload-effect-owner` и отдельном `iori-vault-projection-owner`, который обслуживает запросы чтения Deployment из `proof.workloadCallers`. Используйте один закреплённый выпуск. Этот экземпляр Projection обслуживает один `workloads[].deployment`. Для чтения Guard используется экземпляр с `proof.scopedObservation`.
+
+| Компонент | Конфигурация |
+|---|---|
+| Iori API | В `runtime.scopedObservation.projectionMetadata[]` закрепите `id`, `target`, `opening`, `effectOwnerId`, профиль workload, UID Namespace и ServiceAccount, а также `serviceAccountId`, `clientId`, `kvMount` и `vaultAudience`. `projection` и `effect` задают `profile` и `peerKeySha256` своих соединений с приватным API. В `plan` укажите `peerUri`, `peerKeySha256` и `ownerUri` для запроса резервации Plan. |
+| Plan | В `scopedObservation.projectionMetadata` укажите `slot`, `opening`, `receipt`, `effect`, `coordinator` и `serviceAccountId`/`clientId` workload. `peerUri` и `peerKeySha256` закрепляют TLS-клиента Projection→Plan. `lifecyclePeerUri`, `lifecyclePeerKeySha256` и `privateClientId` повторяют профиль Projection→Iori, к которому привязан запрос открытия. |
+| Effect | В `projectionMetadata` укажите `slot`, `opening`, `receipt`, `coordinator` и `bearerFile`. `planPeerUri` и `planPeerKeySha256` закрепляют клиентский сертификат из соединения Plan→Effect. `coordinator` и `bearerFile` используют отдельную регистрацию Effect→Iori. |
+| Projection | В `proof.projectionMetadata` укажите `slot`, `opening`, `receipt`, `coordinator`, `plan`, `privateAudience`, `privateClientId` и `bearerFile`. Укажите отдельные клиентские TLS-пары для `coordinator` и `plan`. `coordinator` использует тот же закрытый адрес и URI сервера Iori, что чтение цели этого Deployment. |
+
+Скопируйте один `opening` во все четыре конфигурации. `coordinatorUri` закрепляет URI подписанта Projection. Задайте семь ролей в порядке `effect, plan, effect, projection, effect, plan, effect`. Каждый шаг со второго зависит от предыдущего. Для каждой из трёх ролей закрепите постоянные URI, ID ключа и публичный ключ, соответствующие её `receipt`. Корень окна использует установленный ключ Iori. Записи Claim, принятия ACL и Seal хранятся в том же ограниченном журнале etcd, что окна Guard. Идентификаторы TLS, ключи подписания и идентификаторы OAuth сверяются при запуске.
+
+Проверьте успешное чтение из OpenBao для точной ревизии, цепочку из семи квитанций и принятие шагов `1, 3, 4, 5, 7` в журнале. Повторите с заменой ACL между окнами чтения, отзывом профиля и повторной отправкой Seal. Для успешного результата Projection должен после Seal подтвердить тот же снимок применённой ACL. [Конфигурация Iori API](../../internal/apiconfig/projection_metadata_lifecycle.go) · [Чтение Projection](../../internal/vaultprojection/workload_metadata.go)
+
 ### Подключение узлового relay маршрута D6
 
 Модуль `kubeobserve.SandboxRelay` выполняется на том же Linux-узле, что и доверенный containerd. Выделите узловому процессу доступ к закрытому Unix-сокету CRI и закрепите UID процесса runtime. Kubernetes-удостоверению relay нужны точечные `get` закреплённых Namespace, Pod и ServiceAccount. Оператор передаёт точный namespace UID, метки workload, имя контейнера и один порт приложения из доверенного профиля. CRI-доступ и streaming URL остаются внутри узла. Контроллер и приложения получают свои рабочие удостоверения.

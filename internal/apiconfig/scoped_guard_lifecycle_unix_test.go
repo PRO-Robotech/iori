@@ -46,7 +46,7 @@ func TestInstalledScopedGuardPinsDedicatedProfileAndDeliveryProof(t *testing.T) 
 				PublicKey: base64.RawURLEncoding.EncodeToString(key.Public().(ed25519.PublicKey))},
 		},
 	}
-	effects, guards, closeScoped, err := config.loadScopedObservation(t.Context(), loaded)
+	effects, guards, _, closeScoped, err := config.loadScopedObservation(t.Context(), loaded)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +69,7 @@ func TestInstalledScopedGuardPinsDedicatedProfileAndDeliveryProof(t *testing.T) 
 		options.Slots = []scopedObservationSlot{other, *slot}
 		input := config
 		input.Runtime.ScopedObservation = &options
-		if effects, guards, release, err := input.loadScopedObservation(t.Context(), loaded); err == nil ||
+		if effects, guards, _, release, err := input.loadScopedObservation(t.Context(), loaded); err == nil ||
 			!strings.Contains(err.Error(), "unambiguous signed slot scope") || len(effects) != 0 || len(guards) != 0 || release != nil {
 			t.Fatalf("duplicate immutable signed scope was not rejected: %v", err)
 		}
@@ -95,7 +95,7 @@ func TestInstalledScopedGuardPinsDedicatedProfileAndDeliveryProof(t *testing.T) 
 			options.Slots = []scopedObservationSlot{slotCopy}
 			input := config
 			input.Runtime.ScopedObservation = &options
-			if effects, guards, release, err := input.loadScopedObservation(t.Context(), loaded); err == nil ||
+			if effects, guards, _, release, err := input.loadScopedObservation(t.Context(), loaded); err == nil ||
 				len(effects) != 0 || len(guards) != 0 || release != nil {
 				t.Fatalf("accepted invalid Guard profile: %v", err)
 			}

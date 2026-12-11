@@ -6,6 +6,7 @@ package apiconfig
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"net/http"
 	"slices"
@@ -47,6 +48,7 @@ type workloadEffectConfiguration struct {
 	Registry               registryOwnerUpstream             `json:"registry"`
 	TrustedRegistry        *RegistryConfig                   `json:"trustedRegistry,omitempty"`
 	ScopedObservation      *scopedEffectOwnerConfiguration   `json:"scopedObservation,omitempty"`
+	ProjectionMetadata     *projectionMetadataEffectConfig   `json:"projectionMetadata,omitempty"`
 	Proofs                 AssignmentProof                   `json:"proofs"`
 	TransitionProofs       *AssignmentProof                  `json:"transitionProofs,omitempty"`
 	Signer                 effectSigner                      `json:"signer"`
@@ -206,6 +208,15 @@ func openWorkloadEffectOwner(ctx context.Context, path string, scoped *WorkloadE
 		return nil, nil, nil, err
 	}
 	readBudget := min(budget, 3*time.Second)
+	var metadataPeer scopedOwnerPeer
+	var metadataTransport ownerhttp.Config
+	if cfg.ProjectionMetadata != nil {
+		metadataPeer, metadataTransport, err = cfg.loadProjectionMetadataEffectTransport(readBudget, scopedPeers)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		scopedPeers = append(scopedPeers, metadataPeer.uri, metadataTransport.ClientCertificate.Leaf.URIs[0].String())
+	}
 	clients, err := cfg.effectClients(readBudget, scopedPeers...)
 	if err != nil {
 		return nil, nil, nil, err
@@ -218,6 +229,16 @@ func openWorkloadEffectOwner(ctx context.Context, path string, scoped *WorkloadE
 			return nil, nil, nil, err
 		}
 		scoped = &configured
+	}
+	var metadata *WorkloadEffectScopedObservation
+	if cfg.ProjectionMetadata != nil {
+		configured, err := cfg.loadProjectionMetadataEffect(key, metadataPeer, metadataTransport,
+			[]tls.Certificate{reader.TLSConfig.Certificates[0], control.TLSConfig.Certificates[0], clients.controllerTransport.ClientCertificate}, scoped)
+		if err != nil {
+			_ = clients.targets.Close()
+			return nil, nil, nil, err
+		}
+		metadata = &configured
 	}
 	owner, authority, release, err := cfg.openOwner(ctx, key, managedRoute, clients)
 	if err != nil {
@@ -234,6 +255,9 @@ func openWorkloadEffectOwner(ctx context.Context, path string, scoped *WorkloadE
 	}
 	if err == nil && scoped != nil {
 		reader.Handler, err = cfg.scopedEffectReader(reader.Handler, owner, readBudget, *scoped)
+	}
+	if err == nil && metadata != nil {
+		reader.Handler, err = cfg.projectionMetadataEffectReader(reader.Handler, owner, readBudget, metadataPeer, *metadata)
 	}
 	if err == nil {
 		control.Handler, err = workloadeffectapi.New(workloadeffectapi.Config{
@@ -269,8 +293,12 @@ func (cfg workloadEffectConfiguration) scopedEffectReader(reader http.Handler, o
 }
 
 func mountScopedEffectReader(reader, scoped http.Handler) http.Handler {
+	return mountEffectReaderPath(reader, scopedeffect.Path, scoped)
+}
+
+func mountEffectReaderPath(reader http.Handler, path string, scoped http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.EscapedPath() == scopedeffect.Path {
+		if r.URL.EscapedPath() == path {
 			scoped.ServeHTTP(w, r)
 			return
 		}

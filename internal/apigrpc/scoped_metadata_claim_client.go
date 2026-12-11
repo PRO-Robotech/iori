@@ -29,6 +29,12 @@ func NewObservationProfileClient(owner ownerhttp.Config, slot string) (*Observat
 	return newObservationMetadataClient(owner, slot, ObservationProfileClaimPath)
 }
 
+// NewProjectionMetadataPlanClaimClient uses only the installed Plan mTLS role
+// on the Projection metadata owner-claim path.
+func NewProjectionMetadataPlanClaimClient(owner ownerhttp.Config, slot string) (*ObservationMetadataClient, error) {
+	return newObservationMetadataClient(owner, slot, ProjectionMetadataClaimPath)
+}
+
 func newObservationMetadataClient(owner ownerhttp.Config, slot, path string) (*ObservationMetadataClient, error) {
 	if !jwsv1.ValidID(slot) {
 		return nil, ownerhttp.ErrInvalidConfig

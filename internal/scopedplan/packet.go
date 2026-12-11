@@ -16,6 +16,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/scopedeffect"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/walauthority"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	"github.com/PRO-Robotech/iori/internal/workloadgrant"
 	"github.com/PRO-Robotech/iori/internal/workloadobservation"
@@ -86,11 +87,7 @@ type planScope struct {
 func newPlanScope(key workloadfence.Key, layout workloadobservation.PlanOpeningLayout, ownerURI string,
 	proofs *workloadgrant.Verifier, openings *workloadobservation.ObservationOpeningVerifier,
 ) (planScope, error) {
-	address := key.Address
-	if proofs == nil || openings == nil || !ownerhttp.ValidPeerURI(ownerURI) ||
-		!jwsv1.ValidID(key.InstallationID) || !jwsv1.ValidID(key.OwnerID) || !jwsv1.ValidID(key.TargetID) ||
-		!jwsv1.ValidID(address.AccountID) || !jwsv1.ValidID(address.ProjectID) ||
-		!jwsv1.ValidApplicationID(address.ApplicationID) || !jwsv1.ValidEnvironmentID(address.EnvironmentID) {
+	if proofs == nil || openings == nil || !ownerhttp.ValidPeerURI(ownerURI) || !validPlanKey(key) {
 		return planScope{}, ErrConfig
 	}
 	owners, ok := openings.PlanOpeningOwners(layout)
@@ -101,25 +98,49 @@ func newPlanScope(key workloadfence.Key, layout workloadobservation.PlanOpeningL
 	return planScope{key: key, layout: layout, owner: owner, proofs: proofs, openings: openings}, nil
 }
 
-type verifiedRead struct {
-	approval  workloadgrant.Approval
-	layout    workloadobservation.PlanOpeningLayout
-	openings  workloadobservation.VerifiedPlanOpenings
-	selection effectreadback.WorkloadProfileQuery
-	fence     scopedeffect.Selection
+func validPlanKey(key workloadfence.Key) bool {
+	address := key.Address
+	return jwsv1.ValidID(key.InstallationID) && jwsv1.ValidID(key.OwnerID) && jwsv1.ValidID(key.TargetID) &&
+		jwsv1.ValidID(address.AccountID) && jwsv1.ValidID(address.ProjectID) &&
+		jwsv1.ValidApplicationID(address.ApplicationID) && jwsv1.ValidEnvironmentID(address.EnvironmentID)
 }
 
-func (s planScope) verify(now time.Time, packet request) (verifiedRead, error) {
+type planRead struct {
+	version      int
+	layout       workloadobservation.PlanOpeningLayout
+	openings     workloadobservation.VerifiedPlanOpenings
+	selection    effectreadback.WorkloadProfileQuery
+	fence        scopedeffect.Selection
+	inventory    string
+	matchPlan    func(*effectreadback.WorkloadPlan) bool
+	predecessors []workloadobservation.ObservationOutcome
+}
+
+func planSelection(key workloadfence.Key, target workloadobservation.ObservationTarget) effectreadback.WorkloadProfileQuery {
+	return effectreadback.WorkloadProfileQuery{InstallationID: key.InstallationID, Scope: target.Scope,
+		Target: store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}, ComponentID: target.ComponentID, ProfileID: target.ProfileID}
+}
+
+func (r planRead) checkClaim(now time.Time, opening workloadobservation.VerifiedObservationOpening,
+	predecessors []workloadobservation.ObservationOutcome, claim walauthority.ObservationClaim,
+) error {
+	if r.version == projectionMetadataPacketVersion {
+		return opening.VerifyClaim(now, predecessors, claim)
+	}
+	return nil
+}
+
+func (s planScope) verify(now time.Time, packet request) (planRead, error) {
 	return s.verifyLayouts(now, packet, []workloadobservation.PlanOpeningLayout{s.layout})
 }
 
-func (s planScope) verifyLayouts(now time.Time, packet request, layouts []workloadobservation.PlanOpeningLayout) (verifiedRead, error) {
+func (s planScope) verifyLayouts(now time.Time, packet request, layouts []workloadobservation.PlanOpeningLayout) (planRead, error) {
 	if !packet.valid() {
-		return verifiedRead{}, errEvidence
+		return planRead{}, errEvidence
 	}
 	metadata, err := s.proofs.VerifySignedMetadata(now, packet.Proof)
 	if err != nil || metadata.Approval().Scope.InstallationID != s.key.InstallationID {
-		return verifiedRead{}, errEvidence
+		return planRead{}, errEvidence
 	}
 	layout, openings, err := s.openings.VerifyPlanOpeningLayouts(now, packet.Openings, metadata, layouts,
 		func(layout workloadobservation.PlanOpeningLayout, target workloadobservation.ObservationTarget, read workloadobservation.GuardReadScope) ([3]string, error) {
@@ -128,17 +149,19 @@ func (s planScope) verifyLayouts(now time.Time, packet request, layouts []worklo
 			return scope.selectors(target, read)
 		})
 	if err != nil {
-		return verifiedRead{}, errEvidence
+		return planRead{}, errEvidence
 	}
 	target := openings.Material.Target()
 	fence, err := scopedeffect.SelectionFor(s.key, target)
 	if err != nil {
-		return verifiedRead{}, errEvidence
+		return planRead{}, errEvidence
 	}
-	return verifiedRead{approval: metadata.Approval(), layout: layout, openings: openings, fence: fence,
-		selection: effectreadback.WorkloadProfileQuery{InstallationID: s.key.InstallationID, Scope: target.Scope,
-			Target:      store.FenceTarget{Kind: "workloads", TargetID: s.key.TargetID},
-			ComponentID: target.ComponentID, ProfileID: target.ProfileID}}, nil
+	approval := metadata.Approval()
+	selection := planSelection(s.key, target)
+	return planRead{
+		version: packetVersion, layout: layout, openings: openings, fence: fence, selection: selection, inventory: approval.FenceInventoryDigest,
+		matchPlan: func(plan *effectreadback.WorkloadPlan) bool { return matchesGuardPlan(selection, approval, plan) },
+	}, nil
 }
 
 func (s planScope) selectors(target workloadobservation.ObservationTarget, read workloadobservation.GuardReadScope) ([3]string, error) {
@@ -157,10 +180,9 @@ func (s planScope) selectors(target workloadobservation.ObservationTarget, read 
 	return [3]string{effect, material, effect}, nil
 }
 
-func (r verifiedRead) matchesPlan(plan *effectreadback.WorkloadPlan) bool {
-	approval := r.approval
-	return plan != nil && plan.Scope == r.selection.Scope && plan.Target == r.selection.Target &&
-		plan.ComponentID == r.selection.ComponentID && plan.ClusterID == approval.Scope.ClusterID &&
+func matchesGuardPlan(selection effectreadback.WorkloadProfileQuery, approval workloadgrant.Approval, plan *effectreadback.WorkloadPlan) bool {
+	return plan != nil && plan.Scope == selection.Scope && plan.Target == selection.Target &&
+		plan.ComponentID == selection.ComponentID && plan.ClusterID == approval.Scope.ClusterID &&
 		plan.NamespaceUID == approval.Scope.NamespaceUID && plan.ServiceAccountUID == approval.Scope.ServiceAccountUID &&
 		plan.ProfileID == approval.Scope.ProfileID && plan.ProfileDigest == approval.Scope.ProfileDigest &&
 		plan.LaunchPlanDigest == approval.Scope.LaunchPlanDigest && plan.ACLDigest == approval.ACLDigest &&

@@ -105,6 +105,29 @@ func (cfg workloadEffectConfiguration) loadScopedEffectReceiptSigner(callers []s
 	certificates []tls.Certificate) (*workloadobservation.OwnerReceiptSigner, error) {
 	profile := cfg.ScopedObservation
 	receipt := profile.Receipt
+	private, err := cfg.loadEffectReceiptPrivateKey(receipt, certificates)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(private)
+	public := private.Public().(ed25519.PublicKey)
+	for _, caller := range callers {
+		for _, number := range caller.Steps {
+			step := profile.Opening.Steps[number-1]
+			pinned, err := decodeProofKey(step.PublicKey)
+			if err != nil || !public.Equal(pinned) {
+				return nil, errors.New("scoped Effect receipt seed does not match the installed graph key")
+			}
+		}
+	}
+	return workloadobservation.NewOwnerReceiptSigner(workloadobservation.ReceiptOwner{
+		Role: workloadobservation.ReceiptEffectRole, Identity: receipt.OwnerURI,
+	}, receipt.KeyID, private)
+}
+
+func (cfg workloadEffectConfiguration) loadEffectReceiptPrivateKey(receipt scopedEffectReceiptConfig,
+	certificates []tls.Certificate, reservedFiles ...string,
+) (_ ed25519.PrivateKey, err error) {
 	otherSecrets := []string{
 		cfg.Signer.SeedFile, cfg.Reader.KeyFile, cfg.Control.KeyFile, cfg.Controller.Connection.TLS.KeyFile,
 		cfg.Controller.BearerFile, cfg.Kubernetes.TokenFile, cfg.Kubernetes.RetirementReadTokenFile,
@@ -113,7 +136,7 @@ func (cfg workloadEffectConfiguration) loadScopedEffectReceiptSigner(callers []s
 	if cfg.TransitionSigner != nil {
 		otherSecrets = append(otherSecrets, cfg.TransitionSigner.SeedFile)
 	}
-	if slices.Contains(otherSecrets, receipt.SeedFile) {
+	if slices.Contains(otherSecrets, receipt.SeedFile) || slices.Contains(reservedFiles, receipt.SeedFile) {
 		return nil, errors.New("scoped Effect receipt requires a dedicated Ed25519 seed file")
 	}
 	seed, err := readMaterial(receipt.SeedFile, ed25519.SeedSize, true)
@@ -122,7 +145,11 @@ func (cfg workloadEffectConfiguration) loadScopedEffectReceiptSigner(callers []s
 		return nil, errors.New("could not load the protected scoped Effect Ed25519 receipt seed")
 	}
 	private := ed25519.NewKeyFromSeed(seed)
-	defer clear(private)
+	defer func() {
+		if err != nil {
+			clear(private)
+		}
+	}()
 	public := private.Public().(ed25519.PublicKey)
 	for _, certificate := range certificates {
 		if certificate.Leaf == nil {
@@ -144,16 +171,5 @@ func (cfg workloadEffectConfiguration) loadScopedEffectReceiptSigner(callers []s
 			}
 		}
 	}
-	for _, caller := range callers {
-		for _, number := range caller.Steps {
-			step := profile.Opening.Steps[number-1]
-			pinned, err := decodeProofKey(step.PublicKey)
-			if err != nil || !public.Equal(pinned) {
-				return nil, errors.New("scoped Effect receipt seed does not match the installed graph key")
-			}
-		}
-	}
-	return workloadobservation.NewOwnerReceiptSigner(workloadobservation.ReceiptOwner{
-		Role: workloadobservation.ReceiptEffectRole, Identity: receipt.OwnerURI,
-	}, receipt.KeyID, private)
+	return private, nil
 }

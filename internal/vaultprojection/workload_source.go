@@ -216,12 +216,19 @@ func (s *WorkloadSlot) currentDeployment(ctx context.Context) (*workloadCurrent,
 	if approved == nil || live == nil {
 		return nil, nil
 	}
-	first, second := *approved, *live
-	first.MeasuredAt, first.ReadAt, second.MeasuredAt, second.ReadAt = time.Time{}, time.Time{}, time.Time{}, time.Time{}
-	if first.Scope != scope || !reflect.DeepEqual(first, second) {
+	if approved.Scope != scope || !sameWorkloadPlans(approved, live) {
 		return nil, ErrProjectionUnavailable
 	}
 	return s.fromPlan(live, "workloads")
+}
+
+func sameWorkloadPlans(approved, live *effectreadback.WorkloadPlan) bool {
+	if approved == nil || live == nil {
+		return false
+	}
+	first, second := *approved, *live
+	first.MeasuredAt, first.ReadAt, second.MeasuredAt, second.ReadAt = time.Time{}, time.Time{}, time.Time{}, time.Time{}
+	return reflect.DeepEqual(first, second)
 }
 
 func (s *WorkloadSlot) currentJob(ctx context.Context) (*workloadCurrent, error) {

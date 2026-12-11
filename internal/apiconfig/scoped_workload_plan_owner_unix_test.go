@@ -181,6 +181,113 @@ func TestScopedWorkloadPlanOwnerInstallsSeparateRoleCredentials(t *testing.T) {
 			}
 		}
 	})
+	t.Run("Projection metadata requires exact independent credentials", func(t *testing.T) {
+		const callerURI = "spiffe://site.test/projection-metadata-plan-client"
+		const lifecycleURI = "spiffe://site.test/projection-metadata-lifecycle-client"
+		guard := scopedOwnerTestLeaf(t, effectTestCertificate(t, dir, ca, caKey, "guard-metadata-case", readerURI, x509.ExtKeyUsageClientAuth, 71))
+		caller := scopedOwnerTestLeaf(t, effectTestCertificate(t, dir, ca, caKey, "metadata-caller", callerURI, x509.ExtKeyUsageClientAuth, 72))
+		lifecycle := scopedOwnerTestLeaf(t, effectTestCertificate(t, dir, ca, caKey, "metadata-lifecycle", lifecycleURI, x509.ExtKeyUsageClientAuth, 73))
+		wrongCaller := scopedOwnerTestLeaf(t, effectTestCertificate(t, dir, ca, caKey, "metadata-caller-other-key", callerURI, x509.ExtKeyUsageClientAuth, 74))
+		metadataSeed := bytes.Repeat([]byte{75}, ed25519.SeedSize)
+		effectReceipt, planReceipt, aclReceipt := scopedOwnerTestReceipt("effect", 76), scopedOwnerTestReceipt("plan", 75),
+			scopedOwnerTestReceipt("projection", 77)
+		effectReceipt.OwnerURI, planReceipt.OwnerURI, aclReceipt.OwnerURI = "spiffe://site.test/effect-metadata-receipt",
+			"spiffe://site.test/plan-metadata-receipt", "spiffe://site.test/acl-metadata-receipt"
+		graph := profile.Opening
+		graph.CoordinatorURI = aclReceipt.OwnerURI
+		graph.Steps = []scopedObservationStepConfig{effectReceipt, planReceipt, effectReceipt, aclReceipt, effectReceipt, planReceipt, effectReceipt}
+		for i := 1; i < len(graph.Steps); i++ {
+			graph.Steps[i].Predecessors = []int{i}
+		}
+		metadata := scopedWorkloadPlanProjectionMetadataConfig{
+			Slot: "projection-metadata", PeerURI: callerURI, PeerKeySHA256: scopedOwnerTestPin(caller),
+			LifecyclePeerURI: lifecycleURI, LifecyclePeerKeySHA256: scopedOwnerTestPin(lifecycle), PrivateClientID: "metadata-oauth",
+			ServiceAccountID: "workload-service-account", ClientID: "workload-client",
+			Effect:      upstream("metadata-effect", "plan-to-metadata-effect", "effect-server", 78),
+			Coordinator: upstream("metadata-api", "plan-to-metadata-api", "api-server", 79),
+			Opening:     graph, Receipt: scopedPlanReceiptConfig{OwnerURI: planReceipt.OwnerURI, KeyID: planReceipt.KeyID,
+				SeedFile: writeFile(t, dir, "metadata-plan.seed", metadataSeed, 0400)},
+		}
+		installed := profile
+		installed.GuardPeerKeySHA256 = scopedOwnerTestPin(guard)
+		installed.ProjectionMetadata = &metadata
+		input := config
+		input.ScopedObservation = &installed
+		input.DirectMaterials = map[string]workloadPlanMaterialAuthority{profile.Target.WorkloadTargetID: {
+			ClusterID: profile.Target.ClusterID, VaultOrigin: profile.VaultOrigin, VaultNamespace: profile.VaultNamespace,
+			IoriKVMount: profile.KVMount, ProtectedOwnerOrigin: "https://protected.site.test",
+			Subjects: map[string]string{profile.Target.AccountID + "/" + profile.Target.ApplicationID: "service_account:" + metadata.ServiceAccountID},
+		}}
+		reader, err := ownerListener(readerCfg, "metadata Plan reader", time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		handler, err := input.openScopedPlanOwner(reader, publisher, unusedScopedPlanStore{}, material, time.Second)
+		if err != nil {
+			t.Fatalf("projection metadata Plan startup: %v", err)
+		}
+		for _, tc := range []struct {
+			path string
+			leaf *x509.Certificate
+			want int
+		}{
+			{scopedplan.Path, guard, http.StatusBadRequest},
+			{scopedplan.Path, caller, http.StatusForbidden},
+			{scopedplan.ProjectionMetadataPath, caller, http.StatusBadRequest},
+			{scopedplan.ProjectionMetadataPath, guard, http.StatusForbidden},
+			{scopedplan.ProjectionMetadataPath, lifecycle, http.StatusForbidden},
+			{scopedplan.ProjectionMetadataPath, wrongCaller, http.StatusForbidden},
+		} {
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader("{}"))
+			req.Header.Set("Content-Type", "application/json")
+			state := scopedOwnerTestPeer(tc.leaf)
+			req.TLS = &state
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, req)
+			if response.Code != tc.want {
+				t.Fatalf("%s returned HTTP %d, want %d", tc.path, response.Code, tc.want)
+			}
+		}
+		if reader.TLSConfig.VerifyConnection(scopedOwnerTestPeer(caller)) != nil ||
+			reader.TLSConfig.VerifyConnection(scopedOwnerTestPeer(wrongCaller)) == nil {
+			t.Fatal("Plan listener accepted the metadata caller URI without its key")
+		}
+
+		for _, tc := range []struct {
+			name   string
+			mutate func(*workloadPlanOwnerConfiguration)
+		}{
+			{"missing Guard pin", func(cfg *workloadPlanOwnerConfiguration) { cfg.ScopedObservation.GuardPeerKeySHA256 = "" }},
+			{"ordinary reader fallback", func(cfg *workloadPlanOwnerConfiguration) {
+				cfg.Readers = append(cfg.Readers, effectreadback.WorkloadPlanPeer{PeerURI: callerURI})
+			}},
+			{"lifecycle TLS used for Plan", func(cfg *workloadPlanOwnerConfiguration) {
+				cfg.ScopedObservation.ProjectionMetadata.PeerKeySHA256 = scopedOwnerTestPin(lifecycle)
+			}},
+			{"Guard claim TLS reused", func(cfg *workloadPlanOwnerConfiguration) {
+				cfg.ScopedObservation.ProjectionMetadata.Coordinator.TLS = profile.Coordinator.TLS
+			}},
+			{"metadata signer used as transport", func(cfg *workloadPlanOwnerConfiguration) {
+				cfg.ScopedObservation.ProjectionMetadata.PeerKeySHA256 = profileOwnerTestSigningPin(t, planReceipt.PublicKey)
+			}},
+			{"missing exact material authority", func(cfg *workloadPlanOwnerConfiguration) { cfg.DirectMaterials = nil }},
+			{"Guard graph reused", func(cfg *workloadPlanOwnerConfiguration) {
+				cfg.ScopedObservation.ProjectionMetadata.Opening = profile.Opening
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bad := input
+				config := installed
+				graph := metadata
+				config.ProjectionMetadata = &graph
+				bad.ScopedObservation = &config
+				tc.mutate(&bad)
+				if handler, err := bad.openScopedPlanOwner(reader, publisher, unusedScopedPlanStore{}, material, time.Second); err == nil || handler != nil {
+					t.Fatal("Plan started with incomplete or reused metadata credentials")
+				}
+			})
+		}
+	})
 }
 
 func scopedOwnerTestLeaf(t *testing.T, credentials MTLS) *x509.Certificate {

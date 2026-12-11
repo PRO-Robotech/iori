@@ -15,8 +15,11 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 type projectionMetadataTestJournal struct {
@@ -91,6 +94,8 @@ func (j *projectionMetadataTestJournal) SealConfirmedOnce(ctx context.Context, w
 	return j.SealOnce(ctx, window, claims, result)
 }
 
+func currentProjectionMetadataProfile(context.Context) error { return nil }
+
 func TestProjectionMetadataCoordinatorChargesBothAnchorsAndSealsOnce(t *testing.T) {
 	fixture, guard, delivery := newGuardCoordinatorFixture(t)
 	fixture.journal.now = fixture.journal.now.UTC()
@@ -160,7 +165,7 @@ func TestProjectionMetadataCoordinatorChargesBothAnchorsAndSealsOnce(t *testing.
 		VaultAudience: "vault-audience", ServiceAccountID: "workload-account", ClientID: "workload-client"}
 	request := ProjectionMetadataRequest{Digest: receiptTestDigest("a"), Query: query, Deadline: fixture.deadline.UTC()}
 	ctx := t.Context()
-	signed, err := c.BeginSigned(ctx, request, signer)
+	signed, err := c.BeginSigned(ctx, request, signer, currentProjectionMetadataProfile)
 	if err != nil || !slices.Equal(fixture.trace, []string{"epoch", "target", "begin"}) {
 		t.Fatalf("metadata begin: %v, order %v", err, fixture.trace)
 	}
@@ -190,13 +195,13 @@ func TestProjectionMetadataCoordinatorChargesBothAnchorsAndSealsOnce(t *testing.
 		outcome := ObservationOutcome{Claim: reserved.Claim, Receipt: signature, MeasuredAt: now, ResultDigest: receipt.ResultDigest}
 		outcomes = append(outcomes, outcome)
 		if step == ProjectionMetadataTransitionStep {
-			if err := c.AdvanceAcrossACL(ctx, receiptTestDigest("b"), signed.Openings[i], reservation, selectors[i], outcome, verifier); !errors.Is(err, walauthority.ErrObservationInvalid) {
+			if err := c.AdvanceAcrossACL(ctx, receiptTestDigest("b"), signed.Openings[i], reservation, selectors[i], outcome, verifier, currentProjectionMetadataProfile); !errors.Is(err, walauthority.ErrObservationInvalid) {
 				t.Fatalf("another request used the ACL transition: %v", err)
 			}
-			if err := c.AdvanceAcrossACL(ctx, request.Digest, signed.Openings[i], reservation, selectors[i], outcome, verifier); err != nil {
+			if err := c.AdvanceAcrossACL(ctx, request.Digest, signed.Openings[i], reservation, selectors[i], outcome, verifier, currentProjectionMetadataProfile); err != nil {
 				t.Fatal(err)
 			}
-			if err := c.AdvanceAcrossACL(ctx, request.Digest, signed.Openings[i], reservation, selectors[i], outcome, verifier); !errors.Is(err, walauthority.ErrObservationConflict) {
+			if err := c.AdvanceAcrossACL(ctx, request.Digest, signed.Openings[i], reservation, selectors[i], outcome, verifier, currentProjectionMetadataProfile); !errors.Is(err, walauthority.ErrObservationConflict) {
 				t.Fatalf("repeat ACL transition reached a second closing read: %v", err)
 			}
 		} else if ownerIndex == 0 {
@@ -210,17 +215,17 @@ func TestProjectionMetadataCoordinatorChargesBothAnchorsAndSealsOnce(t *testing.
 	}
 	last := fixture.accepted[7]
 	delete(fixture.accepted, 7)
-	if err := c.SealSigned(ctx, request.Digest, signed.CloseHandle, verifier, outcomes); !errors.Is(err, walauthority.ErrObservationConflict) {
+	if err := c.SealSigned(ctx, request.Digest, signed.CloseHandle, verifier, outcomes, currentProjectionMetadataProfile); !errors.Is(err, walauthority.ErrObservationConflict) {
 		t.Fatalf("incomplete effect observations sealed: %v", err)
 	}
 	if confirmedTarget != 0 {
 		t.Fatal("the failed seal reached fresh authority admission")
 	}
 	fixture.accepted[7] = last
-	if err := c.SealSigned(ctx, request.Digest, signed.CloseHandle, verifier, outcomes); err != nil {
+	if err := c.SealSigned(ctx, request.Digest, signed.CloseHandle, verifier, outcomes, currentProjectionMetadataProfile); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.SealSigned(ctx, request.Digest, signed.CloseHandle, verifier, outcomes); !errors.Is(err, walauthority.ErrObservationConflict) {
+	if err := c.SealSigned(ctx, request.Digest, signed.CloseHandle, verifier, outcomes, currentProjectionMetadataProfile); !errors.Is(err, walauthority.ErrObservationConflict) {
 		t.Fatalf("the successful window sealed a second time: %v", err)
 	}
 	if strings.Count(strings.Join(fixture.trace, " "), "target") != 2 || confirmedTarget != 1 {
@@ -228,8 +233,67 @@ func TestProjectionMetadataCoordinatorChargesBothAnchorsAndSealsOnce(t *testing.
 	}
 	fixture.trace = nil
 	fixture.targetErr = status.Error(codes.ResourceExhausted, "request rate limit exceeded")
-	if _, err := c.BeginSigned(ctx, request, signer); status.Code(err) != codes.ResourceExhausted ||
+	if _, err := c.BeginSigned(ctx, request, signer, currentProjectionMetadataProfile); status.Code(err) != codes.ResourceExhausted ||
 		!slices.Equal(fixture.trace, []string{"epoch", "target"}) {
 		t.Fatalf("exhausted quota lost its status or opened a window: %v, order %v", err, fixture.trace)
+	}
+	fixture.targetErr = nil
+	original := fixture.target
+	for _, tc := range []struct {
+		name   string
+		edit   func(*ioriv1.ControllerTarget)
+		absent bool
+	}{
+		{"pending barrier", func(target *ioriv1.ControllerTarget) { target.Target.Mode = "pending_barrier" }, true},
+		{"outdated plan", func(target *ioriv1.ControllerTarget) { target.PlanState = "outdated" }, true},
+		{"no workload target", func(target *ioriv1.ControllerTarget) {
+			target.ProtectedTargets = []*ioriv1.FenceTarget{{Kind: "jobs", TargetId: "another-target"}}
+			_, target.ProtectedTargetsDigest, _ = store.CanonicalFenceTargets([]store.FenceTarget{{Kind: "jobs", TargetID: "another-target"}})
+		}, true},
+		{"no current revision", func(target *ioriv1.ControllerTarget) { target.Target.Revision, target.Current = nil, nil }, true},
+		{"incorrect address", func(target *ioriv1.ControllerTarget) {
+			target.Target.Mode, target.Target.Address.ProjectId = "pending_barrier", "other-project"
+		}, false},
+		{"incorrect digest", func(target *ioriv1.ControllerTarget) {
+			target.PlanState, target.ProtectedTargetsDigest = "outdated", receiptTestDigest("7")
+		}, false},
+		{"noncanonical target order", func(target *ioriv1.ControllerTarget) {
+			target.PlanState = "outdated"
+			target.ProtectedTargets = []*ioriv1.FenceTarget{
+				{Kind: "workloads", TargetId: pin.WorkloadTargetID}, {Kind: "jobs", TargetId: "another-target"},
+			}
+			_, target.ProtectedTargetsDigest, _ = store.CanonicalFenceTargets([]store.FenceTarget{
+				{Kind: "jobs", TargetID: "another-target"}, {Kind: "workloads", TargetID: pin.WorkloadTargetID},
+			})
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture.trace = nil
+			fixture.target = proto.Clone(original).(*ioriv1.ControllerTarget)
+			tc.edit(fixture.target)
+			var rechecked bool
+			reply, err := c.BeginSigned(ctx, request, signer, func(context.Context) error {
+				rechecked = true
+				return nil
+			})
+			want := walauthority.ErrObservationUnavailable
+			if tc.absent {
+				want = ErrProjectionMetadataAbsent
+			}
+			if err != want || rechecked != tc.absent || reply.CloseHandle != "" || len(reply.Openings) != 0 ||
+				!slices.Equal(fixture.trace, []string{"epoch", "target"}) {
+				t.Fatalf("Begin absence=%t returned %+v, %v, after %v, profile checked=%t", tc.absent, reply, err, fixture.trace, rechecked)
+			}
+			if tc.absent {
+				if _, err := c.BeginSigned(ctx, request, signer, func(context.Context) error {
+					return walauthority.ErrObservationConflict
+				}); err != walauthority.ErrObservationConflict {
+					t.Fatalf("withdrawn profile received a verified absence: %v", err)
+				}
+				if _, err := c.readTarget(ctx, false); err != walauthority.ErrObservationUnavailable {
+					t.Fatalf("loss of a previously installed target returned absence: %v", err)
+				}
+			}
+		})
 	}
 }

@@ -37,6 +37,16 @@ type ObservationOwnerClient struct {
 }
 
 func NewObservationOwnerClient(config ObservationOwnerClientConfig) (*ObservationOwnerClient, error) {
+	return newObservationOwnerClient(config, ObservationClaimPath, ObservationConfirmPath)
+}
+
+// NewProjectionMetadataOwnerClient serves only the dedicated Projection metadata
+// lifecycle. The server reserves both paths for enrolled owner roles.
+func NewProjectionMetadataOwnerClient(config ObservationOwnerClientConfig) (*ObservationOwnerClient, error) {
+	return newObservationOwnerClient(config, ProjectionMetadataClaimPath, ProjectionMetadataConfirmPath)
+}
+
+func newObservationOwnerClient(config ObservationOwnerClientConfig, claimPath, confirmPath string) (*ObservationOwnerClient, error) {
 	if !jwsv1.ValidID(config.Slot) || config.Credential == nil {
 		return nil, ownerhttp.ErrInvalidConfig
 	}
@@ -44,12 +54,12 @@ func NewObservationOwnerClient(config ObservationOwnerClientConfig) (*Observatio
 	pinned.RequireHTTP2 = true
 	pinned.RequestLimit = observationOwnerRequestLimit
 	pinned.ResponseLimit = observationOwnerResponseLimit
-	pinned.Path = ObservationClaimPath
+	pinned.Path = claimPath
 	claim, err := ownerhttp.New(pinned)
 	if err != nil {
 		return nil, err
 	}
-	pinned.Path = ObservationConfirmPath
+	pinned.Path = confirmPath
 	confirm, err := ownerhttp.New(pinned)
 	if err != nil {
 		return nil, err

@@ -6,6 +6,8 @@ package scopedeffect
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"mime"
@@ -65,10 +67,12 @@ type fenceReader interface {
 }
 
 type handler struct {
-	config Config
-	reader fenceReader
-	peers  map[string]map[uint16]struct{}
-	now    func() time.Time
+	config     Config
+	reader     fenceReader
+	peers      map[string]map[uint16]struct{}
+	now        func() time.Time
+	path       string
+	callerSPKI [sha256.Size]byte
 }
 
 func newHandler(config Config, reader fenceReader) (*handler, error) {
@@ -96,7 +100,7 @@ func newHandler(config Config, reader fenceReader) (*handler, error) {
 		}
 		peers[caller.PeerURI] = steps
 	}
-	return &handler{config: config, reader: reader, peers: peers, now: time.Now}, nil
+	return &handler{config: config, reader: reader, peers: peers, now: time.Now, path: Path}, nil
 }
 
 func validOwnerKey(key workloadfence.Key) bool {
@@ -123,6 +127,7 @@ type checkedPermit struct {
 	pair       workloadfence.Pair
 	controller string
 	deadline   time.Time
+	metadata   bool
 }
 
 func ScopedEffectPermitFromContext(ctx context.Context) (ScopedEffectPermit, bool) {
@@ -140,7 +145,7 @@ func checkedPermitFromContext(ctx context.Context) (checkedPermit, bool) {
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if r.URL.EscapedPath() != Path || r.URL.RawQuery != "" || r.URL.ForceQuery {
+	if r.URL.EscapedPath() != h.path || r.URL.RawQuery != "" || r.URL.ForceQuery {
 		http.NotFound(w, r)
 		return
 	}
@@ -218,6 +223,12 @@ func (h *handler) authorizedSteps(r *http.Request) map[uint16]struct{} {
 	if steps == nil || !ownerhttp.MatchesPeerURI(leaf, uri) {
 		return nil
 	}
+	if h.path == ProjectionMetadataPath {
+		key, _ := leaf.PublicKey.(ed25519.PublicKey)
+		if sha256.Sum256(leaf.RawSubjectPublicKeyInfo) != h.callerSPKI || h.config.Openings.UsesSigningKey(key) {
+			return nil
+		}
+	}
 	return steps
 }
 
@@ -226,15 +237,20 @@ func (h *handler) read(ctx context.Context, request Request) ([]byte, error) {
 		return nil, workloadfence.ErrUnavailable
 	}
 	owner := workloadobservation.ReceiptOwner{Role: workloadobservation.ReceiptEffectRole, Identity: h.config.OwnerURI}
-	opening, err := h.config.Openings.Verify(h.now(), request.Opening, owner, request.Step, request.SelectorDigest)
+	metadata := h.path == ProjectionMetadataPath
+	now := h.now()
+	opening, err := verifyOpening(h.config.Openings, metadata, now, request.Opening, owner, request.Step, request.SelectorDigest)
 	if err != nil {
 		return nil, err
+	}
+	if metadata && opening.VerifyPredecessors(now, request.Predecessors) != nil {
+		return nil, workloadobservation.ErrObservationReservation
 	}
 	selection, err := SelectionFor(h.config.Key, opening.Target())
 	if err != nil {
 		return nil, err
 	}
-	selector, err := selection.Digest()
+	selector, err := selection.selectorDigest(metadata, request.Step)
 	if err != nil || selector != request.SelectorDigest {
 		return nil, errPacket
 	}
@@ -247,9 +263,13 @@ func (h *handler) read(ctx context.Context, request Request) ([]byte, error) {
 	if err != nil || ctx.Err() != nil {
 		return nil, workloadfence.ErrUnavailable
 	}
-	reserved, err := h.config.Openings.VerifyReservation(h.now(), signed, opening)
+	now = h.now()
+	reserved, err := verifyReservation(h.config.Openings, metadata, now, signed, opening)
 	if err != nil {
 		return nil, err
+	}
+	if metadata && opening.VerifyClaim(now, request.Predecessors, reserved.Claim) != nil {
+		return nil, workloadobservation.ErrObservationReservation
 	}
 	if ctx.Err() != nil {
 		return nil, workloadfence.ErrUnavailable
@@ -260,10 +280,10 @@ func (h *handler) read(ctx context.Context, request Request) ([]byte, error) {
 	deadline, _ := ctx.Deadline()
 	ctx = context.WithValue(ctx, permitKey{}, checkedPermit{
 		ScopedEffectPermit: ScopedEffectPermit{Opening: request.Opening, Reservation: signed, SelectorDigest: selector, Step: request.Step},
-		key:                h.config.Key, pair: pair, controller: target.ControllerID, deadline: deadline,
+		key:                h.config.Key, pair: pair, controller: target.ControllerID, deadline: deadline, metadata: metadata,
 	})
 	observed, err := h.reader.Observe(ctx, h.config.Key, pair)
-	now := h.now()
+	now = h.now()
 	if err != nil || ctx.Err() != nil || !now.Before(opening.Deadline()) ||
 		observed.MeasuredAt.Before(reserved.Claim.ClaimedAt) || observed.ReadAt.After(now) {
 		return nil, workloadfence.ErrUnavailable

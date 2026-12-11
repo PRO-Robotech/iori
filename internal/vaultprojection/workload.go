@@ -18,8 +18,9 @@ import (
 // WorkloadReader corroborates the projection against an independently selected
 // plan, runtime IAM, current effect fence and the actual native ACL.
 type WorkloadReader struct {
-	slot    *WorkloadSlot
-	applied *Reader
+	slot     *WorkloadSlot
+	applied  *Reader
+	metadata *projectionMetadataDependencies
 }
 
 type workloadProjectionStage string
@@ -60,6 +61,9 @@ func (r *WorkloadReader) ReadWorkloadProjection(ctx context.Context, q workloadf
 			slog.Warn("Iori legacy workload projection failed", "stage", string(stage), "reason", workloadProjectionFailureReason(err, ctx.Err()))
 		}
 	}()
+	if r.metadata != nil {
+		return r.readProjectionMetadata(ctx, q, &stage)
+	}
 	current, err := slot.current(ctx)
 	if err != nil || current == nil {
 		return nil, err

@@ -45,14 +45,54 @@ func TestProjectionMetadataLifecycleRequiresFreshAuthenticationAtEveryPhase(t *t
 	f.profile.SubjectID = "service_account:replacement-controller"
 	f.assert(t, ProjectionMetadataSealPath, seal, nil, http.StatusUnauthorized)
 
-	want := []string{"profile", "oauth", "begin", "profile", "oauth", "profile", "oauth", "advance",
-		"profile", "oauth", "profile", "oauth", "seal", "profile", "oauth"}
+	want := []string{"profile", "oauth", "begin", "profile", "profile", "oauth", "profile", "oauth", "advance", "profile",
+		"profile", "oauth", "profile", "oauth", "seal", "profile", "profile", "oauth"}
 	if !slices.Equal(f.trace, want) {
 		t.Fatalf("phase trace %v, want %v", f.trace, want)
 	}
 	if f.begin.Query != f.request.Query || f.begin.Digest == "" || f.begin.Digest != f.advanceDigest ||
 		f.begin.Digest != f.sealDigest || !f.begin.Deadline.Equal(begin.Deadline) {
 		t.Fatalf("phases did not share the exact authenticated request and caller deadline")
+	}
+}
+
+func TestProjectionMetadataBeginReturnsOnlyRequestBoundAuthenticatedAbsence(t *testing.T) {
+	f := newProjectionMetadataLifecycleFixture(t)
+	f.absentBegin = true
+	begin, _, _ := f.packets(t)
+	response := f.assert(t, ProjectionMetadataBeginPath, begin, nil, http.StatusOK)
+	var reply projectionMetadataAbsentReply
+	if !decodeObservationPacket(response.Body.Bytes(), &reply) || reply.Version != f.request.Version ||
+		reply.Status != projectionMetadataAbsent || reply.RequestDigest == "" || reply.RequestDigest != f.begin.Digest ||
+		!slices.Equal(f.trace, []string{"profile", "oauth", "begin", "profile"}) {
+		t.Fatalf("Begin returned an unauthenticated absence or changed its request binding: %s, %v", response.Body, f.trace)
+	}
+	f.withdrawDuringBegin = true
+	response = f.assert(t, ProjectionMetadataBeginPath, begin, nil, http.StatusForbidden)
+	if strings.Contains(response.Body.String(), reply.RequestDigest) {
+		t.Fatal("withdrawn profile received a request-bound absence")
+	}
+}
+
+func TestProjectionMetadataLifecycleRechecksEnrollmentBeforeAdvance(t *testing.T) {
+	f := newProjectionMetadataLifecycleFixture(t)
+	_, advance, _ := f.packets(t)
+	f.withdrawDuringAdvance = true
+	f.assert(t, ProjectionMetadataAdvancePath, advance, nil, http.StatusForbidden)
+	if f.advanceDigest != "" || !slices.Equal(f.trace, []string{"profile", "oauth", "advance", "profile"}) {
+		t.Fatalf("late withdrawal did not stop acceptance: %v", f.trace)
+	}
+}
+
+func TestProjectionMetadataLifecycleRejectsAnAliasedSignedScope(t *testing.T) {
+	f := newProjectionMetadataLifecycleFixture(t)
+	other := f.slot
+	other.ID = "second-deployment"
+	other.Profile.PeerURI = "spiffe://site.test/second-projection"
+	other.Profile.ClientID = "second-projection-client"
+	other.PeerKeySHA256 = [sha256.Size]byte{3}
+	if _, err := NewProjectionMetadataLifecycleHandler(f.handler.verifier, []ProjectionMetadataLifecycleSlot{f.slot, other}); err == nil {
+		t.Fatal("separate private identities can select the same signed scope")
 	}
 }
 
@@ -162,6 +202,9 @@ type projectionMetadataLifecycleFixture struct {
 	begin                     workloadobservation.ProjectionMetadataRequest
 	advanceDigest, sealDigest string
 	trace                     []string
+	absentBegin               bool
+	withdrawDuringBegin       bool
+	withdrawDuringAdvance     bool
 }
 
 func newProjectionMetadataLifecycleFixture(t *testing.T) *projectionMetadataLifecycleFixture {
@@ -324,28 +367,46 @@ func (f *projectionMetadataLifecycleFixture) ReadControllerProfile(_ context.Con
 	return f.profile, f.profile.PeerURI == peer, nil
 }
 
-func (f *projectionMetadataLifecycleFixture) BeginSigned(_ context.Context, request workloadobservation.ProjectionMetadataRequest,
-	_ *workloadobservation.ObservationOpeningSigner,
+func (f *projectionMetadataLifecycleFixture) BeginSigned(ctx context.Context, request workloadobservation.ProjectionMetadataRequest,
+	_ *workloadobservation.ObservationOpeningSigner, recheck func(context.Context) error,
 ) (workloadobservation.ProjectionMetadataOpenings, error) {
 	f.trace = append(f.trace, "begin")
+	if f.withdrawDuringBegin {
+		f.profile.ClientID = "withdrawn"
+	}
+	if err := recheck(ctx); err != nil {
+		return workloadobservation.ProjectionMetadataOpenings{}, err
+	}
 	f.begin = request
+	if f.absentBegin {
+		return workloadobservation.ProjectionMetadataOpenings{}, workloadobservation.ErrProjectionMetadataAbsent
+	}
 	return workloadobservation.ProjectionMetadataOpenings{
 		Openings: []string{"one", "two", "three", "four", "five", "six", "seven"}, CloseHandle: "close",
 	}, nil
 }
 
-func (f *projectionMetadataLifecycleFixture) AdvanceAcrossACL(_ context.Context, digest, _, _, _ string,
-	_ workloadobservation.ObservationOutcome, _ *workloadobservation.ObservationOpeningVerifier,
+func (f *projectionMetadataLifecycleFixture) AdvanceAcrossACL(ctx context.Context, digest, _, _, _ string,
+	_ workloadobservation.ObservationOutcome, _ *workloadobservation.ObservationOpeningVerifier, recheck func(context.Context) error,
 ) error {
 	f.trace = append(f.trace, "advance")
+	if f.withdrawDuringAdvance {
+		f.profile.ClientID = "withdrawn"
+	}
+	if err := recheck(ctx); err != nil {
+		return err
+	}
 	f.advanceDigest = digest
 	return nil
 }
 
-func (f *projectionMetadataLifecycleFixture) SealSigned(_ context.Context, digest, _ string,
-	_ *workloadobservation.ObservationOpeningVerifier, _ []workloadobservation.ObservationOutcome,
+func (f *projectionMetadataLifecycleFixture) SealSigned(ctx context.Context, digest, _ string,
+	_ *workloadobservation.ObservationOpeningVerifier, _ []workloadobservation.ObservationOutcome, recheck func(context.Context) error,
 ) error {
 	f.trace = append(f.trace, "seal")
+	if err := recheck(ctx); err != nil {
+		return err
+	}
 	f.sealDigest = digest
 	return nil
 }

@@ -50,6 +50,7 @@ func TestWorkloadEffectScopedObservationMountSelectsExactPath(t *testing.T) {
 		{scopedeffect.Path, http.StatusAccepted},
 		{scopedeffect.Path + "?other=1", http.StatusNotFound},
 		{scopedeffect.Path + "/", http.StatusNoContent},
+		{scopedeffect.ProjectionMetadataPath, http.StatusNoContent},
 		{"/v1/%73coped-effect-observation", http.StatusNoContent},
 		{"/v1/readback", http.StatusNoContent},
 		{rolloutbridge.SettlementPath, http.StatusNoContent},
@@ -61,6 +62,26 @@ func TestWorkloadEffectScopedObservationMountSelectsExactPath(t *testing.T) {
 				t.Fatalf("route response status %d, want %d", result.Code, tc.want)
 			}
 		})
+	}
+}
+
+func TestWorkloadEffectProjectionMetadataMountKeepsGuardRoute(t *testing.T) {
+	withStatus := func(status int) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) })
+	}
+	guard := mountScopedEffectReader(withStatus(http.StatusNoContent), withStatus(http.StatusAccepted))
+	reader := mountEffectReaderPath(guard, scopedeffect.ProjectionMetadataPath, withStatus(http.StatusOK))
+	for path, want := range map[string]int{
+		scopedeffect.Path:                         http.StatusAccepted,
+		scopedeffect.ProjectionMetadataPath:       http.StatusOK,
+		scopedeffect.ProjectionMetadataPath + "/": http.StatusNoContent,
+		rolloutbridge.SettlementPath:              http.StatusNoContent,
+	} {
+		result := httptest.NewRecorder()
+		reader.ServeHTTP(result, httptest.NewRequest(http.MethodPost, path, nil))
+		if result.Code != want {
+			t.Errorf("route %s status %d, want %d", path, result.Code, want)
+		}
 	}
 }
 

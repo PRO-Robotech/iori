@@ -30,7 +30,7 @@ import (
 
 func TestScopedObservationLoadPinsConfiguredIdentityAndJournal(t *testing.T) {
 	config, loaded := scopedObservationTestConfig(t)
-	scoped, guards, closeScoped, err := config.loadScopedObservation(t.Context(), loaded)
+	scoped, guards, _, closeScoped, err := config.loadScopedObservation(t.Context(), loaded)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func TestScopedObservationLoadPinsConfiguredIdentityAndJournal(t *testing.T) {
 	}
 
 	config.Runtime.ScopedObservation = nil
-	if slots, guards, release, err := config.loadScopedObservation(t.Context(), apiruntime.Config{}); err != nil || len(slots) != 0 || len(guards) != 0 || release() != nil {
+	if slots, guards, _, release, err := config.loadScopedObservation(t.Context(), apiruntime.Config{}); err != nil || len(slots) != 0 || len(guards) != 0 || release() != nil {
 		t.Fatalf("disabled feature had runtime dependencies: %v", err)
 	}
 }
@@ -89,7 +89,7 @@ func TestScopedObservationLoadRejectsWrongTrustOrWriter(t *testing.T) {
 			profile.Slots[0].Opening.Steps = slices.Clone(profile.Slots[0].Opening.Steps)
 			changed.Runtime.ScopedObservation = &profile
 			tt.change(&changed, &profile.Slots[0])
-			scoped, guards, release, err := changed.loadScopedObservation(t.Context(), loaded)
+			scoped, guards, _, release, err := changed.loadScopedObservation(t.Context(), loaded)
 			if err == nil || len(scoped) != 0 || len(guards) != 0 || release != nil {
 				t.Fatalf("invalid configuration yielded a scoped authority: %v", err)
 			}

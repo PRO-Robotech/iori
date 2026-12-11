@@ -213,6 +213,8 @@ func TestLateObservationAuthorityOnlyConfirmsTheCheckedPhysicalScope(t *testing.
 		wrongPair    bool
 		wrongControl bool
 		installed    bool
+		metadata     bool
+		wrongPhase   bool
 		confirmError error
 		wantErr      error
 		wantConfirms int
@@ -224,6 +226,9 @@ func TestLateObservationAuthorityOnlyConfirmsTheCheckedPhysicalScope(t *testing.
 		{name: "different pair", wrongPair: true, wantErr: workloadfence.ErrDenied},
 		{name: "different controller", wrongControl: true, wantErr: workloadfence.ErrDenied},
 		{name: "installed fence", installed: true, wantErr: workloadfence.ErrDenied},
+		{name: "metadata fence", metadata: true, wantConfirms: 1},
+		{name: "metadata permit with Guard authority", wrongPhase: true, wantErr: workloadfence.ErrDenied},
+		{name: "Guard permit with metadata authority", metadata: true, wrongPhase: true, wantErr: workloadfence.ErrDenied},
 		{name: "confirmation denied", confirmError: workloadfence.ErrDenied, wantErr: workloadfence.ErrUnavailable, wantConfirms: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -233,13 +238,20 @@ func TestLateObservationAuthorityOnlyConfirmsTheCheckedPhysicalScope(t *testing.
 			}
 			ctx := t.Context()
 			permit := ScopedEffectPermit{Opening: "signed-opening", Reservation: "signed-claim", Step: 4, SelectorDigest: testSelector}
+			if tc.metadata != tc.wrongPhase {
+				permit.Step = 5
+			}
 			if !tc.noPermit {
 				ctx = context.WithValue(ctx, permitKey{}, checkedPermit{
-					ScopedEffectPermit: permit, key: key, pair: pair, controller: controller, deadline: deadline,
+					ScopedEffectPermit: permit, key: key, pair: pair, controller: controller, deadline: deadline, metadata: permit.Step == 5,
 				})
 			}
 			var confirms int
-			late, err := NewLateObservationAuthority(testConfirmationClient(
+			newAuthority := NewLateObservationAuthority
+			if tc.metadata {
+				newAuthority = NewProjectionMetadataLateObservationAuthority
+			}
+			late, err := newAuthority(testConfirmationClient(
 				func(ctx context.Context, opening, reservation string, step uint16, selector string) error {
 					confirms++
 					if opening != permit.Opening || reservation != permit.Reservation || step != permit.Step || selector != permit.SelectorDigest {
@@ -270,6 +282,28 @@ func TestLateObservationAuthorityOnlyConfirmsTheCheckedPhysicalScope(t *testing.
 				t.Fatalf("confirm calls=%d err=%v, want %d %v", confirms, err, tc.wantConfirms, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestProjectionMetadataSelectorsBindPhaseAndStep(t *testing.T) {
+	f := newEffectFixture(t, false)
+	owner := workloadobservation.ReceiptOwner{Role: workloadobservation.ReceiptEffectRole, Identity: f.config.OwnerURI}
+	opening, err := f.config.Openings.Verify(time.Now(), f.packet.Opening, owner, f.packet.Step, f.packet.SelectorDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{f.packet.SelectorDigest: true}
+	for _, step := range []uint16{1, 3, 5, 7} {
+		digest, err := ProjectionMetadataSelectorDigest(f.config.Key, opening.Target(), step)
+		if err != nil || seen[digest] {
+			t.Fatalf("metadata step %d selector %q reused another step or phase: %v", step, digest, err)
+		}
+		seen[digest] = true
+	}
+	for _, step := range []uint16{0, 2, 4, 6, 8} {
+		if _, err := ProjectionMetadataSelectorDigest(f.config.Key, opening.Target(), step); err == nil {
+			t.Fatalf("accepted non-Effect metadata step %d", step)
+		}
 	}
 }
 

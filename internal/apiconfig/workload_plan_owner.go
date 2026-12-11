@@ -104,7 +104,7 @@ func OpenWorkloadPlanOwner(ctx context.Context, path string) (reader, publisher 
 		}
 		ordinary := reader.Handler
 		reader.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == scopedplan.Path {
+			if r.URL.Path == scopedplan.Path || r.URL.Path == scopedplan.ProjectionMetadataPath {
 				scoped.ServeHTTP(w, r)
 				return
 			}

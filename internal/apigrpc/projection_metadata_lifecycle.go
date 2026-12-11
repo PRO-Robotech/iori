@@ -36,6 +36,7 @@ const (
 	ProjectionMetadataAdvancePath     = projectionMetadataLifecyclePrefix + "advance"
 	ProjectionMetadataSealPath        = projectionMetadataLifecyclePrefix + "seal"
 
+	projectionMetadataAbsent      = "missing_or_mismatch"
 	projectionMetadataSteps       = 7
 	maxProjectionMetadataOpenings = (projectionMetadataSteps+1)*(observationOwnerResponseLimit+8) + 64
 )
@@ -50,6 +51,12 @@ type ProjectionMetadataLifecycleRequest struct {
 type ProjectionMetadataBeginRequest struct {
 	ProjectionMetadataLifecycleRequest
 	Deadline time.Time `json:"deadline"`
+}
+
+type projectionMetadataAbsentReply struct {
+	Version       int    `json:"version"`
+	Status        string `json:"status"`
+	RequestDigest string `json:"requestDigest"`
 }
 
 type ProjectionMetadataAdvanceRequest struct {
@@ -69,9 +76,9 @@ type ProjectionMetadataSealRequest struct {
 }
 
 type projectionMetadataLifecycleCoordinator interface {
-	BeginSigned(context.Context, workloadobservation.ProjectionMetadataRequest, *workloadobservation.ObservationOpeningSigner) (workloadobservation.ProjectionMetadataOpenings, error)
-	AdvanceAcrossACL(context.Context, string, string, string, string, workloadobservation.ObservationOutcome, *workloadobservation.ObservationOpeningVerifier) error
-	SealSigned(context.Context, string, string, *workloadobservation.ObservationOpeningVerifier, []workloadobservation.ObservationOutcome) error
+	BeginSigned(context.Context, workloadobservation.ProjectionMetadataRequest, *workloadobservation.ObservationOpeningSigner, func(context.Context) error) (workloadobservation.ProjectionMetadataOpenings, error)
+	AdvanceAcrossACL(context.Context, string, string, string, string, workloadobservation.ObservationOutcome, *workloadobservation.ObservationOpeningVerifier, func(context.Context) error) error
+	SealSigned(context.Context, string, string, *workloadobservation.ObservationOpeningVerifier, []workloadobservation.ObservationOutcome, func(context.Context) error) error
 }
 
 var _ projectionMetadataLifecycleCoordinator = (*workloadobservation.ProjectionMetadataCoordinator)(nil)
@@ -91,6 +98,7 @@ type ProjectionMetadataLifecycleSlot struct {
 	Signer                          *workloadobservation.ObservationOpeningSigner
 	Openings                        *workloadobservation.ObservationOpeningVerifier
 	Coordinator                     projectionMetadataLifecycleCoordinator
+	Participants                    *ProjectionMetadataParticipants
 }
 
 type projectionMetadataLifecyclePeer struct {
@@ -100,26 +108,41 @@ type projectionMetadataLifecyclePeer struct {
 }
 
 type ProjectionMetadataLifecycleHandler struct {
-	verifier ControllerVerifier
-	peers    map[string]projectionMetadataLifecyclePeer
-	keys     map[[sha256.Size]byte]string
-	inflight chan struct{}
+	verifier        ControllerVerifier
+	profileVerifier scopedObservationProfileVerifier
+	peers           map[string]projectionMetadataLifecyclePeer
+	keys            map[[sha256.Size]byte]string
+	owners          map[string]projectionMetadataOwnerPeer
+	inflight        chan struct{}
 }
 
 func NewProjectionMetadataLifecycleHandler(verifier ControllerVerifier, slots []ProjectionMetadataLifecycleSlot) (*ProjectionMetadataLifecycleHandler, error) {
-	if verifier == nil || len(slots) == 0 {
+	profileVerifier, canRecheck := verifier.(scopedObservationProfileVerifier)
+	if !canRecheck || len(slots) == 0 {
 		return nil, errors.New("projection metadata lifecycle requires a controller verifier and installed slots")
 	}
 	h := &ProjectionMetadataLifecycleHandler{
-		verifier: verifier, peers: make(map[string]projectionMetadataLifecyclePeer),
+		verifier: verifier, profileVerifier: profileVerifier, peers: make(map[string]projectionMetadataLifecyclePeer), owners: make(map[string]projectionMetadataOwnerPeer),
 		keys: make(map[[sha256.Size]byte]string), inflight: make(chan struct{}, maxConcurrentReports),
 	}
 	clients := make(map[string]string)
+	// Claim and Confirm carry signed openings instead of the full query. The
+	// signed target and profile must select a single enrollment.
+	type signedScope struct {
+		installation, profileID, profileDigest string
+		target                                 workloadobservation.ObservationOpeningScopePin
+	}
+	domains := make(map[signedScope]struct{}, len(slots))
 	for _, slot := range slots {
 		uri, key := slot.Profile.PeerURI, slot.PeerKeySHA256
 		if !slot.valid() {
 			return nil, errors.New("invalid projection metadata lifecycle slot")
 		}
+		domain := signedScope{slot.InstallationID, slot.ProfileID, slot.ProfileDigest, slot.Target}
+		if _, duplicate := domains[domain]; duplicate {
+			return nil, errors.New("Projection metadata requires an unambiguous signed target and profile")
+		}
+		domains[domain] = struct{}{}
 		peer, installed := h.peers[uri]
 		if !installed {
 			peer = projectionMetadataLifecyclePeer{profile: slot.Profile, key: key, slots: make(map[string]ProjectionMetadataLifecycleSlot)}
@@ -132,6 +155,13 @@ func NewProjectionMetadataLifecycleHandler(verifier ControllerVerifier, slots []
 		}
 		peer.slots[slot.ID] = slot
 		h.peers[uri], h.keys[key], clients[slot.Profile.ClientID] = peer, uri, uri
+	}
+	for _, slot := range slots {
+		if slot.Participants != nil {
+			if err := h.installProjectionMetadataParticipants(slot, clients); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return h, nil
 }
@@ -169,6 +199,9 @@ func (h *ProjectionMetadataLifecycleHandler) ReservesPeer(state *tls.ConnectionS
 			if _, found := h.peers[uri.String()]; found {
 				return true
 			}
+			if _, found := h.owners[uri.String()]; found {
+				return true
+			}
 		}
 	}
 	_, found := h.keys[sha256.Sum256(leaf.RawSubjectPublicKeyInfo)]
@@ -186,7 +219,8 @@ func reservesProjectionMetadataLifecyclePath(r *http.Request) bool {
 }
 
 func projectionMetadataLifecyclePath(path string) bool {
-	return path == ProjectionMetadataBeginPath || path == ProjectionMetadataAdvancePath || path == ProjectionMetadataSealPath
+	return path == ProjectionMetadataBeginPath || path == ProjectionMetadataAdvancePath || path == ProjectionMetadataSealPath ||
+		projectionMetadataOwnerPath(path)
 }
 
 func (h *ProjectionMetadataLifecycleHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -201,6 +235,10 @@ func (h *ProjectionMetadataLifecycleHandler) ServeHTTP(w http.ResponseWriter, r 
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		observationFailure(w, http.StatusMethodNotAllowed)
+		return
+	}
+	if projectionMetadataOwnerPath(r.RequestURI) {
+		h.serveProjectionMetadataOwner(w, r, requestID)
 		return
 	}
 	started := time.Now()
@@ -339,20 +377,35 @@ func (h *ProjectionMetadataLifecycleHandler) servePhase(w http.ResponseWriter, r
 	}
 	// The coordinator checks live target access within the charged anchors
 	// and after the winning seal CAS, where a replay cannot spend another check.
+	recheck := func(ctx context.Context) error {
+		if err := h.profileVerifier.verifyScopedObservationProfile(ctx, r.TLS.PeerCertificates[0], peer.profile); err != nil {
+			return err
+		}
+		if !projectionObservationLive(ctx, r, actor, time.Now()) {
+			return walauthority.ErrObservationUnavailable
+		}
+		return nil
+	}
 	var reply workloadobservation.ProjectionMetadataOpenings
 	switch r.RequestURI {
 	case ProjectionMetadataBeginPath:
 		deadline, _ := ctx.Deadline()
 		reply, err = slot.Coordinator.BeginSigned(ctx, workloadobservation.ProjectionMetadataRequest{
 			Digest: requestDigest, Query: request.Query, Deadline: deadline.UTC().Truncate(time.Millisecond),
-		}, slot.Signer)
+		}, slot.Signer, recheck)
 	case ProjectionMetadataAdvancePath:
-		err = slot.Coordinator.AdvanceAcrossACL(ctx, requestDigest, advance.Opening, advance.Reservation, advance.Selector, advance.Outcome, slot.Openings)
+		err = slot.Coordinator.AdvanceAcrossACL(ctx, requestDigest, advance.Opening, advance.Reservation, advance.Selector, advance.Outcome, slot.Openings, recheck)
 	case ProjectionMetadataSealPath:
-		err = slot.Coordinator.SealSigned(ctx, requestDigest, seal.CloseHandle, slot.Openings, seal.Outcomes)
+		err = slot.Coordinator.SealSigned(ctx, requestDigest, seal.CloseHandle, slot.Openings, seal.Outcomes, recheck)
 	}
 	if !projectionObservationLive(ctx, r, actor, time.Now()) {
 		observationFailure(w, http.StatusServiceUnavailable)
+		return
+	}
+	if r.RequestURI == ProjectionMetadataBeginPath && err == workloadobservation.ErrProjectionMetadataAbsent {
+		writeProjectionMetadataBeginReply(w, r, ctx, actor, projectionMetadataAbsentReply{
+			Version: workloadobservation.ProjectionMetadataLifecycleVersion, Status: projectionMetadataAbsent, RequestDigest: requestDigest,
+		})
 		return
 	}
 	if err != nil {
@@ -363,9 +416,16 @@ func (h *ProjectionMetadataLifecycleHandler) servePhase(w http.ResponseWriter, r
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	if !validProjectionMetadataOpenings(reply) {
+		observationFailure(w, http.StatusServiceUnavailable)
+		return
+	}
+	writeProjectionMetadataBeginReply(w, r, ctx, actor, reply)
+}
+
+func writeProjectionMetadataBeginReply(w http.ResponseWriter, r *http.Request, ctx context.Context, actor access.Actor, reply any) {
 	body, err := json.Marshal(reply)
-	if err != nil || len(body) > maxProjectionMetadataOpenings || !validProjectionMetadataOpenings(reply) ||
-		!projectionObservationLive(ctx, r, actor, time.Now()) {
+	if err != nil || len(body) > maxProjectionMetadataOpenings || !projectionObservationLive(ctx, r, actor, time.Now()) {
 		observationFailure(w, http.StatusServiceUnavailable)
 		return
 	}

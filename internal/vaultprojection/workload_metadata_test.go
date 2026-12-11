@@ -1,0 +1,169 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package vaultprojection
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/scopedplan"
+	"github.com/PRO-Robotech/iori/internal/walauthority"
+	"github.com/PRO-Robotech/iori/internal/workloadobservation"
+)
+
+func TestWorkloadProjectionMetadataRequiresItsWholeRequestWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		edit      func(*workloadMetadataFixture)
+		want      []string
+		wantErr   error
+		confirmed bool
+	}{
+		{name: "both independent halves and stable ACL",
+			want:      []string{"begin", "plan-1", "claim-acl", "iam", "journal", "native", "journal", "advance", "plan-5", "iam", "journal", "seal", "journal"},
+			confirmed: true},
+		{name: "missing independent physical profile", edit: func(f *workloadMetadataFixture) { f.live = nil },
+			want: []string{"begin", "plan-1"}},
+		{name: "projection reservation unavailable", edit: func(f *workloadMetadataFixture) { f.claimErr = ErrProjectionUnavailable },
+			want: []string{"begin", "plan-1", "claim-acl"}, wantErr: ErrProjectionUnavailable},
+		{name: "missing native policy", edit: func(f *workloadMetadataFixture) { f.native.policy = "" },
+			want: []string{"begin", "plan-1", "claim-acl", "iam", "journal", "native"}, wantErr: ErrProjectionNotReady},
+		{name: "ACL transition unavailable", edit: func(f *workloadMetadataFixture) { f.advanceErr = ErrProjectionUnavailable },
+			want: []string{"begin", "plan-1", "claim-acl", "iam", "journal", "native", "journal", "advance"}, wantErr: ErrProjectionUnavailable},
+		{name: "runtime access revoked after ACL", edit: func(f *workloadMetadataFixture) { f.denyIAMRead = 2 },
+			want: []string{"begin", "plan-1", "claim-acl", "iam", "journal", "native", "journal", "advance", "plan-5", "iam"}},
+		{name: "applied head changes during seal", edit: func(f *workloadMetadataFixture) {
+			f.onSeal = func() { f.journal.revision.Number++ }
+		}, want: []string{"begin", "plan-1", "claim-acl", "iam", "journal", "native", "journal", "advance", "plan-5", "iam", "journal", "seal", "journal"},
+			wantErr: ErrProjectionNotReady},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &workloadMetadataFixture{workloadDeploymentFixture: newWorkloadDeploymentFixture(t), t: t, deadline: time.Now().Add(time.Second)}
+			f.targetErr = errors.New("legacy target reader unavailable")
+			if tc.edit != nil {
+				tc.edit(f)
+			}
+			reader, err := NewWorkloadReaderWithProjectionMetadata(f.reader.slot, f.reader.applied, f, f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			projection, err := reader.ReadWorkloadProjection(t.Context(), f.query)
+			if !errors.Is(err, tc.wantErr) || (projection != nil) != tc.confirmed || !slices.Equal(f.steps, tc.want) {
+				t.Fatalf("metadata Projection confirmed=%t, err=%v, trace=%v, want %v", projection != nil, err, f.steps, tc.want)
+			}
+			wantProfiles := 1
+			if slices.Contains(tc.want, "plan-5") {
+				wantProfiles = 2
+			}
+			if len(f.plansRead) != 0 || len(f.profilesRead) != wantProfiles {
+				t.Fatalf("legacy Plan reads=%d, independent Profile reads=%d", len(f.plansRead), len(f.profilesRead))
+			}
+			if projection != nil && (projection.Query != f.query || projection.Expected != projection.Applied ||
+				projection.Applied.Revision != "5" || projection.Applied.Digest != f.journal.revision.Digest || len(f.fencesRead) != 2) {
+				t.Fatalf("confirmed projection differed from the exact native result: %+v", projection)
+			}
+		})
+	}
+}
+
+type workloadMetadataFixture struct {
+	*workloadDeploymentFixture
+	t                    *testing.T
+	deadline             time.Time
+	querySent            workloadobservation.ProjectionMetadataQuery
+	applied              workloadobservation.ProjectionMetadataAppliedACL
+	claimErr, advanceErr error
+	onSeal               func()
+}
+
+func (f *workloadMetadataFixture) Begin(_ context.Context, q workloadobservation.ProjectionMetadataQuery) (ProjectionMetadataWindow, error) {
+	f.steps = append(f.steps, "begin")
+	f.querySent = q
+	want := f.query
+	if q.Scope != want.Scope || q.Vault != workloadobservation.ProjectionMetadataVault(want.Vault) ||
+		q.FenceTargetID != want.FenceTargetID || q.ProtectedTargetsDigest != want.ProtectedTargetsDigest ||
+		q.FenceInventoryDigest != want.FenceInventoryDigest || q.MaterialDigest != want.MaterialDigest || q.ACLDigest != want.ACLDigest ||
+		q.VaultAudience != want.VaultAudience || q.ServiceAccountID != want.ServiceAccountID || q.ClientID != want.ClientID {
+		f.t.Error("Begin omitted fields from the legacy query")
+	}
+	return f, nil
+}
+
+func (f *workloadMetadataFixture) Deadline() time.Time { return f.deadline }
+
+func (f *workloadMetadataFixture) Target() workloadobservation.ObservationTarget {
+	pin := f.reader.slot.pin
+	return workloadobservation.ObservationTarget{Scope: f.approved.Scope, ClusterID: pin.ClusterID, ComponentID: pin.ComponentID,
+		WorkloadTargetID: pin.TargetID, ProfileID: pin.ProfileID, ProfileDigest: pin.ProfileDigest}
+}
+
+func (*workloadMetadataFixture) PlanOpenings() (string, workloadobservation.ProjectionMetadataOpenings) {
+	return "challenge", workloadobservation.ProjectionMetadataOpenings{CloseHandle: "signed-close"}
+}
+
+func (f *workloadMetadataFixture) ReadProjectionMetadata(ctx context.Context, query workloadobservation.ProjectionMetadataQuery,
+	challenge string, signed workloadobservation.ProjectionMetadataOpenings, start uint16, predecessors []workloadobservation.ObservationOutcome,
+) (*scopedplan.Readback, error) {
+	deadline, _ := ctx.Deadline()
+	if query != f.querySent || challenge != "challenge" || signed.CloseHandle != "signed-close" || !deadline.Equal(f.deadline) {
+		f.t.Error("Plan read escaped the request window")
+	}
+	switch start {
+	case 1:
+		f.steps = append(f.steps, "plan-1")
+		if len(predecessors) != 0 {
+			f.t.Error("first Plan unexpectedly has a predecessor")
+		}
+	case 5:
+		f.steps = append(f.steps, "plan-5")
+		if len(predecessors) != 1 || predecessors[0].Receipt != "accepted-acl" {
+			f.t.Error("second Plan did not use the exact ACL confirmation")
+		}
+	default:
+		return nil, ErrProjectionUnavailable
+	}
+	result := &scopedplan.Readback{Plan: f.approved}
+	for step := start; step < start+3; step++ {
+		result.Outcomes = append(result.Outcomes, workloadobservation.ObservationOutcome{Claim: walauthority.ObservationClaim{Step: step}})
+	}
+	return result, nil
+}
+
+func (f *workloadMetadataFixture) ClaimACL(_ context.Context, prior workloadobservation.ObservationOutcome) (ProjectionMetadataACLClaim, error) {
+	f.steps = append(f.steps, "claim-acl")
+	if prior.Claim.Step != 3 || len(f.profilesRead) != 1 || len(f.fencesRead) != 0 {
+		f.t.Error("ACL claimed outside the opening Plan and physical Profile bracket")
+	}
+	return f, f.claimErr
+}
+
+func (f *workloadMetadataFixture) Advance(_ context.Context, applied workloadobservation.ProjectionMetadataAppliedACL) (workloadobservation.ObservationOutcome, error) {
+	f.steps = append(f.steps, "advance")
+	f.applied = applied
+	if applied.Revision != "5" || applied.Digest != f.journal.revision.Digest || len(f.fencesRead) != 1 {
+		f.t.Error("Advance omitted the exact applied ACL observation with opening active check")
+	}
+	return workloadobservation.ObservationOutcome{Receipt: "accepted-acl", Claim: walauthority.ObservationClaim{Step: 4}}, f.advanceErr
+}
+
+func (f *workloadMetadataFixture) Seal(_ context.Context, applied workloadobservation.ProjectionMetadataAppliedACL,
+	outcomes []workloadobservation.ObservationOutcome,
+) error {
+	f.steps = append(f.steps, "seal")
+	if applied != f.applied || len(outcomes) != 7 || len(f.fencesRead) != 2 || len(f.profilesRead) != 2 {
+		f.t.Error("Seal omitted part of the rechecked Deployment")
+	}
+	for i, outcome := range outcomes {
+		if outcome.Claim.Step != uint16(i+1) {
+			f.t.Error("Seal changed receipt order")
+		}
+	}
+	if f.onSeal != nil {
+		f.onSeal()
+	}
+	return nil
+}

@@ -23,15 +23,30 @@ type LateObservationAuthority struct {
 	client     ConfirmationClient
 	key        workloadfence.Key
 	controller string
+	metadata   bool
 }
 
 var _ workloadfence.ScopedObservationAuthority = (*LateObservationAuthority)(nil)
 
 func NewLateObservationAuthority(client ConfirmationClient, key workloadfence.Key, controller string) (*LateObservationAuthority, error) {
+	return newLateObservationAuthority(client, key, controller, false)
+}
+
+// NewProjectionMetadataLateObservationAuthority uses the installed metadata
+// Effect slot to confirm only reads opened for this phase.
+func NewProjectionMetadataLateObservationAuthority(client ConfirmationClient, key workloadfence.Key,
+	controller string,
+) (*LateObservationAuthority, error) {
+	return newLateObservationAuthority(client, key, controller, true)
+}
+
+func newLateObservationAuthority(client ConfirmationClient, key workloadfence.Key, controller string,
+	metadata bool,
+) (*LateObservationAuthority, error) {
 	if client == nil || !validOwnerKey(key) || !jwsv1.ValidID(controller) {
 		return nil, ErrConfig
 	}
-	return &LateObservationAuthority{client: client, key: key, controller: controller}, nil
+	return &LateObservationAuthority{client: client, key: key, controller: controller, metadata: metadata}, nil
 }
 
 func (a *LateObservationAuthority) AuthorizeScopedObservation(ctx context.Context, key workloadfence.Key, pair workloadfence.Pair,
@@ -41,7 +56,7 @@ func (a *LateObservationAuthority) AuthorizeScopedObservation(ctx context.Contex
 		return workloadfence.ErrUnavailable
 	}
 	if key != a.key || key != permit.key || pair != permit.pair ||
-		controller != a.controller || controller != permit.controller || state != workloadfence.Open {
+		controller != a.controller || controller != permit.controller || state != workloadfence.Open || permit.metadata != a.metadata {
 		return workloadfence.ErrDenied
 	}
 	ctx, cancel := context.WithDeadline(ctx, permit.deadline)

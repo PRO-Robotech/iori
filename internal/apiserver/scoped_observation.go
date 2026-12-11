@@ -91,3 +91,40 @@ func installScopedObservationGuards(controller *service.Controller, configured [
 	}
 	return slots, nil
 }
+
+// ProjectionMetadataSlot holds the private enrollment and the fixed metadata
+// observation graph. Only the installed controller supplies live admission.
+type ProjectionMetadataSlot struct {
+	Lifecycle apigrpc.ProjectionMetadataLifecycleSlot
+	Graph     *workloadobservation.ObservationGraph
+	Slots     uint8
+	Selectors func(workloadobservation.ObservationTarget, workloadobservation.ProjectionMetadataRequest) ([]string, error)
+}
+
+func installProjectionMetadata(controller *service.Controller, verifier apigrpc.ControllerVerifier,
+	confirm apigrpc.ScopedObservationAuthorize, configured []ProjectionMetadataSlot,
+) (*apigrpc.ProjectionMetadataLifecycleHandler, error) {
+	if len(configured) == 0 {
+		return nil, nil
+	}
+	slots := make([]apigrpc.ProjectionMetadataLifecycleSlot, 0, len(configured))
+	for _, entry := range configured {
+		slot := entry.Lifecycle
+		if slot.Participants == nil || slot.Participants.AuthorizeEffect != nil || slot.Coordinator != nil {
+			return nil, errors.New("Projection metadata requires all installed participants and the normal controller admission")
+		}
+		participants := *slot.Participants
+		participants.AuthorizeEffect = confirm
+		targets := guardTargetReader{controller: controller, controllerID: slot.Target.ControllerID, account: slot.Target.Address.AccountID}
+		coordinator, err := workloadobservation.NewProjectionMetadataCoordinator(workloadobservation.ProjectionMetadataCoordinatorConfig{
+			Pin: slot.Target, ProfileID: slot.ProfileID, ProfileDigest: slot.ProfileDigest, Slots: entry.Slots,
+			Targets: targets, Journal: participants.Journal, Graph: entry.Graph, Selectors: entry.Selectors, ConfirmSealedTarget: confirm,
+		})
+		if err != nil {
+			return nil, err
+		}
+		slot.Participants, slot.Coordinator = &participants, coordinator
+		slots = append(slots, slot)
+	}
+	return apigrpc.NewProjectionMetadataLifecycleHandler(verifier, slots)
+}

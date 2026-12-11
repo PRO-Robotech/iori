@@ -108,20 +108,30 @@ func NewObservedWithObservationHandlers(cert tls.Certificate, clientRoots *x509.
 }
 
 func projectionMetadataPeerOverlap(projection *ProjectionMetadataLifecycleHandler, scoped *ScopedObservationHandler) bool {
-	metadataClients := make(map[string]bool, len(projection.peers))
+	metadataClients := make(map[string]bool, len(projection.peers)+len(projection.owners))
 	for _, peer := range projection.peers {
 		metadataClients[peer.profile.ClientID] = true
 	}
+	for _, peer := range projection.owners {
+		if peer.profile.ClientID != "" {
+			metadataClients[peer.profile.ClientID] = true
+		}
+	}
+	overlapsURI := func(uri string) bool {
+		_, lifecycle := projection.peers[uri]
+		_, participant := projection.owners[uri]
+		return lifecycle || participant
+	}
 	for _, peers := range []map[string]scopedObservationPeer{scoped.peers, scoped.guards, scoped.projections.peers} {
 		for uri, peer := range peers {
-			if _, overlap := projection.peers[uri]; overlap || metadataClients[peer.profile.ClientID] {
+			if overlapsURI(uri) || metadataClients[peer.profile.ClientID] {
 				return true
 			}
 		}
 	}
 	for _, peers := range scoped.metadataPeers {
 		for uri := range peers {
-			if _, overlap := projection.peers[uri]; overlap {
+			if overlapsURI(uri) {
 				return true
 			}
 		}

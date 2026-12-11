@@ -26,12 +26,13 @@ type ClientConfig struct {
 }
 
 type Client struct {
-	transport *ownerhttp.Client
-	scope     planScope
+	transport          *ownerhttp.Client
+	scope              planScope
+	projectionMetadata *projectionMetadataPlanScope
 }
 
 // Readback carries the approved Plan and the exact ordered owner outcomes.
-// It is evidence for Guard's closing checks and carries no Vault authority.
+// It is evidence for the caller's closing checks and carries no Vault authority.
 type Readback struct {
 	Plan     *effectreadback.WorkloadPlan
 	Outcomes []workloadobservation.ObservationOutcome
@@ -57,7 +58,7 @@ func NewClient(config ClientConfig) (*Client, error) {
 // Read sends the original signed proof and only the three Plan openings.
 // A nil readback with nil error is an authenticated absence or mismatch.
 func (c *Client) Read(ctx context.Context, compact string, openings workloadobservation.PlanOpeningSet) (*Readback, error) {
-	if c == nil || ctx == nil || ctx.Err() != nil {
+	if c == nil || c.projectionMetadata != nil || ctx == nil || ctx.Err() != nil {
 		return nil, ownerhttp.ErrUnavailable
 	}
 	packet := request{Version: packetVersion, Proof: compact, Openings: openings}
@@ -65,8 +66,12 @@ func (c *Client) Read(ctx context.Context, compact string, openings workloadobse
 	if err != nil {
 		return nil, ownerhttp.ErrInvalidRequest
 	}
+	return c.postReadback(ctx, packet, verified, maxRequestBytes)
+}
+
+func (c *Client) postReadback(ctx context.Context, packet any, verified planRead, limit int) (*Readback, error) {
 	payload, err := json.Marshal(packet)
-	if err != nil || len(payload) > maxRequestBytes {
+	if err != nil || len(payload) > limit {
 		return nil, ownerhttp.ErrInvalidRequest
 	}
 	ctx, stop := context.WithDeadline(ctx, verified.openings.Material.Deadline())
@@ -86,8 +91,8 @@ func (c *Client) Read(ctx context.Context, compact string, openings workloadobse
 	return readback, err
 }
 
-func checkedReadback(now time.Time, verified verifiedRead, reply response) (*Readback, error) {
-	if reply.Version != packetVersion || !now.Before(verified.openings.Material.Deadline()) {
+func checkedReadback(now time.Time, verified planRead, reply response) (*Readback, error) {
+	if reply.Version != verified.version || !now.Before(verified.openings.Material.Deadline()) {
 		return nil, ownerhttp.ErrInvalidResponse
 	}
 	if reply.Status == missingOrMismatch && reply.Snapshot == nil && reply.Evidence == nil {
@@ -97,24 +102,26 @@ func checkedReadback(now time.Time, verified verifiedRead, reply response) (*Rea
 		return nil, ownerhttp.ErrInvalidResponse
 	}
 	plan, err := effectreadback.DecodeApprovedWorkloadPlanSnapshot(verified.selection, *reply.Snapshot)
-	if err != nil || !verified.matchesPlan(plan) {
+	if err != nil || !verified.matchPlan(plan) {
 		return nil, ownerhttp.ErrInvalidResponse
 	}
 	evidence := reply.Evidence
 	before, err := checkFence(now, verified.openings.Before, verified.fence, evidence.Before)
-	if err != nil {
+	if err != nil || verified.checkClaim(now, verified.openings.Before, verified.predecessors, evidence.Before.Outcome.Claim) != nil {
 		return nil, ownerhttp.ErrInvalidResponse
 	}
 	after, err := checkFence(now, verified.openings.After, verified.fence, evidence.After)
 	if err != nil || before.InventoryDigest != after.InventoryDigest ||
-		before.InventoryDigest != verified.approval.FenceInventoryDigest {
+		before.InventoryDigest != verified.inventory ||
+		verified.checkClaim(now, verified.openings.After, []workloadobservation.ObservationOutcome{evidence.Material}, evidence.After.Outcome.Claim) != nil {
 		return nil, ownerhttp.ErrInvalidResponse
 	}
 	digest, err := materialDigest(effectreadback.WorkloadPlanMaterialObservation{
 		Selection: reply.Snapshot.Selection, SnapshotID: plan.SnapshotID, ReadAt: plan.ReadAt, Matches: true,
 	})
 	if err != nil || evidence.Material.ResultDigest != digest ||
-		verified.openings.Material.VerifyOutcome(now, evidence.Material) != nil {
+		verified.openings.Material.VerifyOutcome(now, evidence.Material) != nil ||
+		verified.checkClaim(now, verified.openings.Material, []workloadobservation.ObservationOutcome{evidence.Before.Outcome}, evidence.Material.Claim) != nil {
 		return nil, ownerhttp.ErrInvalidResponse
 	}
 	return &Readback{Plan: plan, Outcomes: []workloadobservation.ObservationOutcome{
