@@ -175,6 +175,49 @@ func TestCNPGCreateClientDoesNotSendWithoutConfirmedReservation(t *testing.T) {
 	}
 }
 
+func TestCNPGCreateClientRequiresCurrentNativeGuardBeforeSending(t *testing.T) {
+	target := fixtureTarget()
+	body := fixtureBody(target, `{"example":"approved"}`)
+	var requests atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	cfg, order := cnpgCreateClientTestConfig(t, server, target, dborderowner.CreateCluster, body)
+	cfg.ConfirmGuard = nil
+	if client, err := NewCNPGCreateClient(cfg); client != nil || !errors.Is(err, dborderowner.ErrInvalid) {
+		t.Fatal("native writer accepted an installation without a guard authority")
+	}
+	reports, reservations := 0, 0
+	cfg.ConfirmGuard = func(_ context.Context, namespace NamespaceTarget, writer WriterIdentity) (time.Time, error) {
+		if namespace != target.NamespaceTarget || writer != cfg.Writer {
+			t.Fatal("queried the native guard for another namespace or writer")
+		}
+		reports++
+		if reports == 1 {
+			return time.Now().Add(time.Second), nil
+		}
+		return time.Time{}, dborderowner.ErrDenied
+	}
+	cfg.Reserve = func(context.Context, dborderowner.EffectIntent, string) error {
+		reservations++
+		return nil
+	}
+	client, err := NewCNPGCreateClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = client.Create(t.Context(), order, target, dborderowner.CreateCluster, body)
+	if !errors.Is(err, ErrUnconfirmedCNPGCreate) || reports != 2 || reservations != 1 || requests.Load() != 0 {
+		t.Fatalf("guard disappeared after reservation: err=%v guards=%d reservations=%d requests=%d", err, reports, reservations, requests.Load())
+	}
+	err = client.Create(t.Context(), order, target, dborderowner.CreateCluster, body)
+	if !errors.Is(err, dborderowner.ErrUnavailable) || reports != 3 || reservations != 1 || requests.Load() != 0 {
+		t.Fatalf("guard remained withdrawn: err=%v guards=%d reservations=%d requests=%d", err, reports, reservations, requests.Load())
+	}
+}
+
 func TestCNPGCreateClientNeverFollowsOrRepeatsUnconfirmedPost(t *testing.T) {
 	target := fixtureTarget()
 	body := fixtureBody(target, `{"example":"approved"}`)
@@ -261,6 +304,9 @@ func cnpgCreateClientTestConfig(t *testing.T, server *httptest.Server, target Cr
 		Origin: server.URL, CAFile: cnpgCreateClientTestCA(t, server.Certificate()), Timeout: 3 * time.Second,
 		Namespace: target.NamespaceTarget, Writer: admission.Writer, ResolvePlan: admission.ResolvePlan,
 		VerifyNamespace: admission.VerifyNamespace,
+		ConfirmGuard: func(context.Context, NamespaceTarget, WriterIdentity) (time.Time, error) {
+			return time.Now().Add(3 * time.Second), nil
+		},
 		Credentials: func(_ context.Context, namespace NamespaceTarget, writer WriterIdentity) (string, error) {
 			if namespace != target.NamespaceTarget || writer != admission.Writer {
 				t.Fatal("credential requested for a different native identity")

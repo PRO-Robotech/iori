@@ -36,6 +36,12 @@ var cnpgWriterBearer = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
 // independently verifies the kube-apiserver's authenticated username and UID.
 type CNPGCreateCredential func(context.Context, NamespaceTarget, WriterIdentity) (string, error)
 
+// ConfirmCNPGAdmissionGuard confirms current fail-closed CREATE coverage for
+// the installed writer and namespace. The returned deadline is the latest time
+// covered by the installation's active enrollment. A webhook listener alone
+// does not establish API-server invocation or identify the active policy.
+type ConfirmCNPGAdmissionGuard func(context.Context, NamespaceTarget, WriterIdentity) (time.Time, error)
+
 // ReserveCNPGCreate authorizes one native send only on a new WAL-confirmed
 // reservation for the exact intent and writer-attempt ID. The owner denies
 // retries of a pending or retired reservation.
@@ -54,6 +60,7 @@ type CNPGCreateClientConfig struct {
 	Writer          WriterIdentity
 	Credentials     CNPGCreateCredential
 	VerifyNamespace VerifyNamespace
+	ConfirmGuard    ConfirmCNPGAdmissionGuard
 	ResolvePlan     ResolveCreatePlan
 	Reserve         ReserveCNPGCreate
 }
@@ -68,7 +75,7 @@ func NewCNPGCreateClient(cfg CNPGCreateClientConfig) (*CNPGCreateClient, error) 
 	origin, err := ioriclient.NormalizeOrigin(cfg.Origin)
 	if err != nil || cfg.CAFile == "" || cfg.Timeout <= 0 || cfg.Timeout > 30*time.Second ||
 		!observedNamespaceValid(cfg.Namespace) || !principal.MatchString(cfg.Writer.Username) || !jwsv1.ValidJTI(cfg.Writer.UID) ||
-		cfg.Credentials == nil || cfg.VerifyNamespace == nil || cfg.ResolvePlan == nil || cfg.Reserve == nil {
+		cfg.Credentials == nil || cfg.VerifyNamespace == nil || cfg.ConfirmGuard == nil || cfg.ResolvePlan == nil || cfg.Reserve == nil {
 		return nil, dborderowner.ErrInvalid
 	}
 	endpoint, err := url.Parse(origin)
@@ -119,6 +126,12 @@ func (c *CNPGCreateClient) Create(ctx context.Context, order dborderowner.Effect
 	if plan.Order != order || plan.Operation != operation || !matchesPlan(target, c.cfg.Writer, digest, plan) {
 		return dborderowner.ErrDenied
 	}
+	guardUntil, err := c.cfg.ConfirmGuard(ctx, target.NamespaceTarget, c.cfg.Writer)
+	if err != nil || ctx.Err() != nil || !time.Now().Before(guardUntil) {
+		return dborderowner.ErrUnavailable
+	}
+	ctx, cancelGuard := context.WithDeadline(ctx, guardUntil)
+	defer cancelGuard()
 	token, err := c.cfg.Credentials(ctx, target.NamespaceTarget, c.cfg.Writer)
 	if err != nil || ctx.Err() != nil || len(token) > maxCNPGWriterBearerBytes || !cnpgWriterBearer.MatchString(token) {
 		return dborderowner.ErrUnavailable
@@ -151,7 +164,13 @@ func (c *CNPGCreateClient) Create(ctx context.Context, order dborderowner.Effect
 	if ctx.Err() != nil {
 		return ErrUnconfirmedCNPGCreate
 	}
-	return c.postCreate(request, target, digest)
+	freshGuardUntil, err := c.cfg.ConfirmGuard(ctx, target.NamespaceTarget, c.cfg.Writer)
+	if err != nil || ctx.Err() != nil || !time.Now().Before(freshGuardUntil) {
+		return ErrUnconfirmedCNPGCreate
+	}
+	send, cancelSend := context.WithDeadline(ctx, freshGuardUntil)
+	defer cancelSend()
+	return c.postCreate(request.WithContext(send), target, digest)
 }
 
 func cnpgCreateSubmissionDigest(target CreateTarget, raw []byte) (string, bool) {

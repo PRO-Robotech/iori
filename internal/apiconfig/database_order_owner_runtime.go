@@ -92,8 +92,17 @@ type databaseOrderCoordinator interface {
 }
 
 func runDatabaseOrderPoll(ctx context.Context, owner databaseOrderCoordinator, config NativeDatabaseOrderRuntime) {
+	writer := config.Owner.CNPG.Writer
 	for ctx.Err() == nil {
-		pollDatabaseOrders(ctx, owner, config)
+		read, cancel := context.WithTimeout(ctx, config.DiscoveryTimeout)
+		validUntil, err := writer.ConfirmGuard(read, writer.Namespace, writer.Writer)
+		confirmed := err == nil && read.Err() == nil && time.Now().Before(validUntil)
+		cancel()
+		if confirmed {
+			pollDatabaseOrders(ctx, owner, config)
+		} else if ctx.Err() == nil {
+			slog.Warn("database order admission guard unavailable")
+		}
 		timer := time.NewTimer(config.PollInterval)
 		select {
 		case <-ctx.Done():
