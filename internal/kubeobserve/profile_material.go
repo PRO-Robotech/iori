@@ -25,8 +25,10 @@ type DeliveryMaterial struct {
 }
 
 // ReadDeliveryMaterial observes an immutable ConfigMap between live reads of
-// the exact active Namespace and ServiceAccount. The reader credential needs
-// get access to the named ConfigMap as well as the profile's identity objects.
+// the exact active Namespace and ServiceAccount. An HTTP 500 on a ServiceAccount
+// GET permits one retry per material read within the same deadline. The reader
+// credential needs get access to the named ConfigMap and the profile's identity
+// objects.
 func (r *ProfileIdentityReader) ReadDeliveryMaterial(ctx context.Context, query ProfileIdentityQuery, configMap string) (DeliveryMaterial, error) {
 	if r == nil || r.http == nil {
 		return DeliveryMaterial{}, ErrInvalidConfig
@@ -50,20 +52,33 @@ func (r *ProfileIdentityReader) ReadDeliveryMaterial(ctx context.Context, query 
 	account := profileIdentityResource{
 		kind: "ServiceAccount", resource: "serviceaccounts", name: query.ApplicationID, namespace: query.AccountID, uid: query.ServiceAccountUID,
 	}
-	if err := r.checkResource(ctx, credential, namespacePath, namespace); err != nil {
+	retriedAccount := false
+	checkAccount := func() error {
+		status, err := r.checkResource(ctx, credential, accountPath, account)
+		if status != http.StatusInternalServerError || retriedAccount {
+			return err
+		}
+		if ctx.Err() != nil {
+			return unavailable(ctx)
+		}
+		retriedAccount = true
+		_, err = r.checkResource(ctx, credential, accountPath, account)
+		return err
+	}
+	if _, err := r.checkResource(ctx, credential, namespacePath, namespace); err != nil {
 		return DeliveryMaterial{}, err
 	}
-	if err := r.checkResource(ctx, credential, accountPath, account); err != nil {
+	if err := checkAccount(); err != nil {
 		return DeliveryMaterial{}, err
 	}
 	material, err := r.readConfigMapMaterial(ctx, credential, namespacePath, query.AccountID, configMap)
 	if err != nil {
 		return DeliveryMaterial{}, err
 	}
-	if err := r.checkResource(ctx, credential, accountPath, account); err != nil {
+	if err := checkAccount(); err != nil {
 		return DeliveryMaterial{}, err
 	}
-	if err := r.checkResource(ctx, credential, namespacePath, namespace); err != nil {
+	if _, err := r.checkResource(ctx, credential, namespacePath, namespace); err != nil {
 		return DeliveryMaterial{}, err
 	}
 	return material, nil

@@ -4,8 +4,10 @@
 package kubeobserve
 
 import (
+	"context"
 	"errors"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -31,6 +33,147 @@ func TestReadDeliveryMaterialPreservesExactConfigMapFiles(t *testing.T) {
 		string(material.VaultCA) != "vault\n" || string(material.SigningKey) != "signing\n" {
 		t.Fatal("immutable ConfigMap file bytes changed")
 	}
+}
+
+func TestReadDeliveryMaterialServiceAccountRetry(t *testing.T) {
+	namespace := provenanceResponse{path: provenanceNamespacePath, body: profileNamespace}
+	namespace500 := provenanceResponse{path: provenanceNamespacePath, status: http.StatusInternalServerError}
+	account := provenanceResponse{path: provenanceAccountPath, body: provenanceAccount}
+	account500 := provenanceResponse{path: provenanceAccountPath, status: http.StatusInternalServerError}
+	recreatedAccount := provenanceResponse{path: provenanceAccountPath, body: strings.Replace(provenanceAccount, "sa-a", "sa-b", 1)}
+	configMap := provenanceResponse{path: profileConfigMapPath, body: profileConfigMap}
+	configMap500 := provenanceResponse{path: profileConfigMapPath, status: http.StatusInternalServerError}
+	for _, test := range []struct {
+		name      string
+		responses []provenanceResponse
+		want      error
+	}{
+		{
+			name:      "recovers before ConfigMap",
+			responses: []provenanceResponse{namespace, account500, account, configMap, account, namespace},
+		},
+		{
+			name:      "recovers after ConfigMap",
+			responses: []provenanceResponse{namespace, account, configMap, account500, account, namespace},
+		},
+		{
+			name:      "stops after a second HTTP 500 at the same ServiceAccount read",
+			responses: []provenanceResponse{namespace, account500, account500},
+			want:      ErrUnavailable,
+		},
+		{
+			name:      "shares one retry across both ServiceAccount reads",
+			responses: []provenanceResponse{namespace, account500, account, configMap, account500},
+			want:      ErrUnavailable,
+		},
+		{
+			name:      "rejects a replacement UID before ConfigMap",
+			responses: []provenanceResponse{namespace, account500, recreatedAccount},
+			want:      ErrProfileIdentityMismatch,
+		},
+		{
+			name:      "rejects a replacement UID after ConfigMap",
+			responses: []provenanceResponse{namespace, account, configMap, account500, recreatedAccount},
+			want:      ErrProfileIdentityMismatch,
+		},
+		{
+			name:      "does not retry Namespace HTTP 500",
+			responses: []provenanceResponse{namespace, account, configMap, account, namespace500},
+			want:      ErrUnavailable,
+		},
+		{
+			name:      "does not retry ConfigMap HTTP 500",
+			responses: []provenanceResponse{namespace, account, configMap500},
+			want:      ErrUnavailable,
+		},
+		{
+			name:      "does not retry other ServiceAccount server errors",
+			responses: []provenanceResponse{namespace, {path: provenanceAccountPath, status: http.StatusServiceUnavailable}},
+			want:      ErrUnavailable,
+		},
+		{
+			name:      "does not retry unauthorized ServiceAccount",
+			responses: []provenanceResponse{namespace, {path: provenanceAccountPath, status: http.StatusUnauthorized}},
+			want:      ErrUnavailable,
+		},
+		{
+			name:      "does not retry forbidden ServiceAccount",
+			responses: []provenanceResponse{namespace, {path: provenanceAccountPath, status: http.StatusForbidden}},
+			want:      ErrUnavailable,
+		},
+		{
+			name:      "does not retry missing ServiceAccount",
+			responses: []provenanceResponse{namespace, {path: provenanceAccountPath, status: http.StatusNotFound, body: profileSA404}},
+			want:      ErrProfileIdentityMismatch,
+		},
+		{
+			name:      "does not retry a forged ServiceAccount response",
+			responses: []provenanceResponse{namespace, {path: provenanceAccountPath, body: profileSA404}},
+			want:      ErrInvalidResponse,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reader, requests, credentials := profileIdentityFixture(t, test.responses)
+			material, err := reader.ReadDeliveryMaterial(t.Context(), profileIdentityQuery(), profileConfigMapName)
+			if !errors.Is(err, test.want) || requests.Load() != int32(len(test.responses)) || credentials.Load() != 1 {
+				t.Fatalf("material error = %v, want %v, requests = %d, want %d, credential reads = %d",
+					err, test.want, requests.Load(), len(test.responses), credentials.Load())
+			}
+			if test.want == nil && len(material.Config) == 0 {
+				t.Fatal("successful retry did not return material")
+			}
+			if test.want != nil && !reflect.DeepEqual(material, DeliveryMaterial{}) {
+				t.Fatal("failed material read returned data")
+			}
+		})
+	}
+}
+
+func TestReadDeliveryMaterialDoesNotRetryTransportFailureOrCancellation(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		cancelOnReply  bool
+		serverRequests int32
+	}{
+		{name: "transport error with no status", serverRequests: 1},
+		{name: "cancelled while receiving HTTP 500", cancelOnReply: true, serverRequests: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			responses := profileMaterialResponses()[:2]
+			responses[1].status = http.StatusInternalServerError
+			reader, requests, credentials := profileIdentityFixture(t, responses)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			transport := reader.http.Transport
+			accountAttempts := 0
+			reader.http.Transport = materialTestTransport(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path != provenanceAccountPath {
+					return transport.RoundTrip(req)
+				}
+				accountAttempts++
+				if !test.cancelOnReply {
+					return nil, errors.New("Kubernetes transport interrupted")
+				}
+				response, err := transport.RoundTrip(req)
+				cancel()
+				return response, err
+			})
+
+			material, err := reader.ReadDeliveryMaterial(ctx, profileIdentityQuery(), profileConfigMapName)
+			if !errors.Is(err, ErrUnavailable) || accountAttempts != 1 || requests.Load() != test.serverRequests ||
+				credentials.Load() != 1 || !reflect.DeepEqual(material, DeliveryMaterial{}) {
+				t.Fatalf("material error = %v, ServiceAccount attempts = %d, requests = %d, credential reads = %d",
+					err, accountAttempts, requests.Load(), credentials.Load())
+			}
+		})
+	}
+}
+
+type materialTestTransport func(*http.Request) (*http.Response, error)
+
+func (f materialTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
 }
 
 func TestReadDeliveryMaterialRejectsUnboundOrUnsuitableConfigMap(t *testing.T) {

@@ -116,13 +116,14 @@ func (r *ProfileIdentityReader) Check(ctx context.Context, query ProfileIdentity
 	account := profileIdentityResource{
 		kind: "ServiceAccount", resource: "serviceaccounts", name: query.ApplicationID, namespace: query.AccountID, uid: query.ServiceAccountUID,
 	}
-	if err := r.checkResource(ctx, credential, namespacePath, namespace); err != nil {
+	if _, err := r.checkResource(ctx, credential, namespacePath, namespace); err != nil {
 		return err
 	}
-	if err := r.checkResource(ctx, credential, namespacePath+"/serviceaccounts/"+query.ApplicationID, account); err != nil {
+	if _, err := r.checkResource(ctx, credential, namespacePath+"/serviceaccounts/"+query.ApplicationID, account); err != nil {
 		return err
 	}
-	return r.checkResource(ctx, credential, namespacePath, namespace)
+	_, err = r.checkResource(ctx, credential, namespacePath, namespace)
+	return err
 }
 
 type profileIdentityResource struct {
@@ -130,44 +131,44 @@ type profileIdentityResource struct {
 	uid                             UID
 }
 
-func (r *ProfileIdentityReader) checkResource(ctx context.Context, credential, path string, want profileIdentityResource) error {
+func (r *ProfileIdentityReader) checkResource(ctx context.Context, credential, path string, want profileIdentityResource) (int, error) {
 	endpoint := r.origin
 	endpoint.Path = path
 	raw, status, err := readKubernetesJSONResponse(ctx, r.http, endpoint, credential, maxPageBytes, true)
 	if err != nil {
-		return err
+		return status, err
 	}
 	if ctx.Err() != nil {
-		return unavailable(ctx)
+		return status, unavailable(ctx)
 	}
 	if status == http.StatusNotFound {
-		return profileNotFound(raw, want)
+		return status, profileNotFound(raw, want)
 	}
 	identity, err := decodeCoreIdentity(raw, want.kind)
 	if err != nil {
-		return err
+		return status, err
 	}
 	if identity.name != want.name || identity.namespace != want.namespace {
-		return ErrInvalidResponse
+		return status, ErrInvalidResponse
 	}
 	terminating := false
 	if want.kind == "Namespace" {
-		var status json.RawMessage
+		var namespaceStatus json.RawMessage
 		var phase string
-		if readObject(raw, map[string]any{"status": &status}) != nil ||
-			readObject(status, map[string]any{"phase": &phase}) != nil ||
+		if readObject(raw, map[string]any{"status": &namespaceStatus}) != nil ||
+			readObject(namespaceStatus, map[string]any{"phase": &phase}) != nil ||
 			(phase != "Active" && phase != "Terminating") {
-			return ErrInvalidResponse
+			return status, ErrInvalidResponse
 		}
 		terminating = phase == "Terminating"
 	}
 	if ctx.Err() != nil {
-		return unavailable(ctx)
+		return status, unavailable(ctx)
 	}
 	if identity.uid != want.uid || identity.deletionTimestamp != nil || terminating {
-		return ErrProfileIdentityMismatch
+		return status, ErrProfileIdentityMismatch
 	}
-	return nil
+	return status, nil
 }
 
 func profileNotFound(raw []byte, want profileIdentityResource) error {
