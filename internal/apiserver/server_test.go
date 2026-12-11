@@ -93,7 +93,7 @@ func TestSurfacesDrainAcceptedRequest(t *testing.T) {
 	noClientCert := privateTLS.Clone()
 	noClientCert.Certificates = nil
 	requirePrivateCode(t, listeners[1].Addr().String(), noClientCert, codes.Unavailable)
-	requirePrivateCode(t, listeners[1].Addr().String(), privateTLS, codes.Unimplemented)
+	requirePrivateCode(t, listeners[1].Addr().String(), privateTLS, codes.OK)
 
 	response := make(chan struct {
 		code int
@@ -241,15 +241,14 @@ func TestPrivateHandshakeCannotHoldShutdown(t *testing.T) {
 	}
 	defer controllerConn.Close()
 	controller := ioriv1.NewInternalControllerServiceClient(controllerConn)
-	report := func() error {
+	report := func() (*operation.Operation, error) {
 		callCtx, release := context.WithTimeout(t.Context(), time.Second)
 		defer release()
 		callCtx = metadata.AppendToOutgoingContext(callCtx, "authorization", "Bearer fixture")
-		_, err := controller.ReportStatus(callCtx, &ioriv1.ReportStatusRequest{})
-		return err
+		return controller.ReportStatus(callCtx, &ioriv1.ReportStatusRequest{})
 	}
-	if err := report(); status.Code(err) != codes.Unimplemented {
-		t.Fatalf("established transport did not reach test handler: %v", err)
+	if response, err := report(); err != nil || response.GetId() != fixtureReportID || !response.GetDone() {
+		t.Fatalf("established transport did not reach test handler: %v, %v", response, err)
 	}
 	select {
 	case <-handshake:
@@ -269,7 +268,8 @@ func TestPrivateHandshakeCannotHoldShutdown(t *testing.T) {
 	}
 	cancel()
 	waitReadinessCode(t, ops, opsURL, http.StatusServiceUnavailable)
-	rejected := status.Convert(report())
+	_, err = report()
+	rejected := status.Convert(err)
 	details := rejected.Details()
 	if rejected.Code() != codes.Unavailable || len(details) != 1 {
 		t.Fatalf("draining private API did not return a canonical refusal: %v", rejected)
@@ -315,6 +315,24 @@ type verifiedController struct{}
 
 func (verifiedController) VerifyController(context.Context, *x509.Certificate, string) (access.Actor, error) {
 	return access.Actor{SubjectID: "service_account:controller", ClientID: "client", ExpiresAt: time.Now().Add(time.Minute)}, nil
+}
+
+const (
+	fixtureTargetPage = "fixture-target-page"
+	fixtureReportID   = "fixture-report-status"
+)
+
+type shutdownController struct {
+	ioriv1.UnimplementedInternalControllerServiceServer
+}
+
+func (shutdownController) ListTargets(context.Context, *ioriv1.ListTargetsRequest) (*ioriv1.ListTargetsResponse, error) {
+	page := fixtureTargetPage
+	return &ioriv1.ListTargetsResponse{NextPageToken: &page}, nil
+}
+
+func (shutdownController) ReportStatus(context.Context, *ioriv1.ReportStatusRequest) (*operation.Operation, error) {
+	return &operation.Operation{Id: fixtureReportID, Done: true}, nil
 }
 
 type handshakeListener struct {
@@ -383,7 +401,7 @@ func testServer(t *testing.T, authority access.Authority, database, mutation fun
 	if err != nil {
 		t.Fatal(err)
 	}
-	private, err := apigrpc.NewWithAdmission(privateCert, roots(clientCert), verifiedController{}, &ioriv1.UnimplementedInternalControllerServiceServer{}, &operation.UnimplementedOperationServiceServer{}, probes.accepting.Load)
+	private, err := apigrpc.NewWithAdmission(privateCert, roots(clientCert), verifiedController{}, shutdownController{}, &operation.UnimplementedOperationServiceServer{}, probes.accepting.Load)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -432,9 +450,12 @@ func requirePrivateCode(t *testing.T, address string, tlsConfig *tls.Config, cod
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer fixture")
-	_, err = ioriv1.NewInternalControllerServiceClient(conn).ListTargets(ctx, &ioriv1.ListTargetsRequest{})
+	response, err := ioriv1.NewInternalControllerServiceClient(conn).ListTargets(ctx, &ioriv1.ListTargetsRequest{})
 	if status.Code(err) != code {
 		t.Fatalf("private response = %v, want %s", err, code)
+	}
+	if code == codes.OK && response.GetNextPageToken() != fixtureTargetPage {
+		t.Fatalf("established transport did not reach ListTargets test handler: %v", response)
 	}
 }
 
