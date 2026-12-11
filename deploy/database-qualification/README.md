@@ -1,0 +1,96 @@
+# CNPG qualification admission
+
+This installation gives one dedicated ServiceAccount in the database infrastructure namespace access to the three CNPG API collections used to qualify the `postgres-small` profile. Kubernetes RBAC grants collection `create`, including for dry-run. A `ValidatingAdmissionPolicy` with a `Deny` binding constrains that grant to `CREATE` with `dryRun=All`, `fieldValidation=Strict`, and the qualifier's exact `fieldManager` format. The policy also checks the ServiceAccount username and UID, the active namespace's UID, the original CNPG v1 kind and resource, and the deterministic order object name. It matches the enrolled username or UID so that a recreated service account with the same name fails validation. [Kubernetes dry-run authorization](https://kubernetes.io/docs/reference/using-api/api-concepts/#dry-run-authorization), [ValidatingAdmissionPolicy](https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/)
+
+Use a Kubernetes release supported by the installed CNPG operator with `admissionregistration.k8s.io/v1` ValidatingAdmissionPolicy and webhook match conditions enabled on every API server. Install and verify CNPG's own v1 schema, mutators and validators before qualification. The existing Iori live-effects webhook must be installed separately, use `failurePolicy: Fail`, `matchPolicy: Exact`, `sideEffects: NoneOnDryRun` and AdmissionReview v1, and cover `CREATE` on `clusters`, `databases` and `databaseroles` at `/validate-cnpg-create`. Its native writer must use a separate ServiceAccount and UID. [Dynamic Admission Control](https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#matching-requests-matchconditions), [CNPG releases](https://cloudnative-pg.io/docs/1.31/supported_releases/)
+
+`render.py` takes local JSON inputs and emits JSON. An installation operator applies the manifests and collects authenticated readbacks from the same Kubernetes context. Keep the approval/capture reader and the qualification actor separate. The Role grants the actor only `create` on these three namespaced resources. Use an explicitly issued short-lived credential with the API server audience for the qualifier and its separate, enrolled read authority for namespace/profile and audit evidence.
+
+## Install in order
+
+Set `context`, `namespace` and `qualifier` to the enrolled names. Set `webhook_configuration` to the existing `ValidatingWebhookConfiguration` object name and `webhook_name` to the Iori handler entry within it. Run the following from this directory with Python 3.9 or later, `kubectl` and `jq`.
+
+```bash
+set -eu
+umask 077
+stage=$(mktemp -d)
+k() { kubectl --context "$context" "$@"; }
+
+python3 render.py account "$namespace" "$qualifier" > "$stage/account.json"
+k apply -f "$stage/account.json"
+k get namespace "$namespace" -o json > "$stage/namespace.json"
+k -n "$namespace" get serviceaccount "$qualifier" -o json > "$stage/sa.json"
+
+jq -n --arg namespace "$namespace" \
+  --arg namespace_uid "$(jq -er .metadata.uid "$stage/namespace.json")" \
+  --arg service_account "$qualifier" \
+  --arg service_account_uid "$(jq -er .metadata.uid "$stage/sa.json")" \
+  --arg webhook_configuration "$webhook_configuration" \
+  --arg webhook_name "$webhook_name" \
+  '{$namespace,$namespace_uid,$service_account,$service_account_uid,$webhook_configuration,$webhook_name}' \
+  > "$stage/enrollment.json"
+
+name=$(python3 render.py names "$stage/enrollment.json" | jq -er .guard)
+python3 render.py guard "$stage/enrollment.json" > "$stage/guard.json"
+k apply -f "$stage/guard.json"
+
+read_guard() {
+  k get namespace "$namespace" -o json > "$stage/namespace.json"
+  k -n "$namespace" get serviceaccount "$qualifier" -o json > "$stage/sa.json"
+  k get validatingadmissionpolicy "$name" -o json > "$stage/policy.json"
+  k get validatingadmissionpolicybinding "$name" -o json > "$stage/policy-binding.json"
+}
+
+render_verified() {
+  python3 render.py "$1" "$stage/enrollment.json" \
+    --namespace-readback "$stage/namespace.json" \
+    --service-account-readback "$stage/sa.json" \
+    --policy-readback "$stage/policy.json" \
+    --policy-binding-readback "$stage/policy-binding.json" "${@:2}"
+}
+```
+
+After Kubernetes reports `status.observedGeneration` equal to the policy generation and a populated `status.typeChecking` with no warnings, render and apply access. Kubernetes's asynchronous CEL type checking has limitations for CRDs and wildcard matches. Verify enforcement from a fresh, deliberately denied Kubernetes server dry-run while the original Iori webhook remains in place. Kubernetes runs native ValidatingAdmissionPolicy before validating admission webhooks in the standard admission chain. [CEL type checking](https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/#type-checking), [Kubernetes admission order](https://github.com/kubernetes/kubernetes/blob/v1.36.7/pkg/kubeapiserver/options/plugins.go#L106-L110)
+
+```bash
+read_guard
+render_verified access > "$stage/access.json"
+k apply -f "$stage/access.json"
+
+python3 render.py probe "$stage/enrollment.json" > "$stage/probe.json"
+nonce=$(python3 -c 'import uuid; print(uuid.uuid4())')
+if kubectl --kubeconfig "$qualifier_kubeconfig" create -f "$stage/probe.json" \
+  --dry-run=server --validate=strict --field-manager="iori-db-guard-probe-v1-$nonce"; then
+  exit 1
+fi
+```
+
+Use the scope-pinned qualification credential in `qualifier_kubeconfig`. Collect the unique `RequestResponse` audit event at `ResponseComplete` for the probe nonce through the installation's trusted audit collector. Save the authenticated event as `$stage/probe-audit.json`. The renderer verifies the dry-run options, actor and target, the `Forbidden` decision, and confirms that the named policy and binding rejected the probe field manager alone. This also exercises the namespace UID and exact-request checks. A current policy and binding readback and a fresh probe are both required.
+
+```bash
+read_guard
+k -n "$namespace" get role "$name" -o json > "$stage/role.json"
+k -n "$namespace" get rolebinding "$name" -o json > "$stage/role-binding.json"
+k get validatingwebhookconfiguration "$webhook_configuration" -o json > "$stage/webhook.json"
+render_verified webhook-patch \
+  --role-readback "$stage/role.json" \
+  --role-binding-readback "$stage/role-binding.json" \
+  --webhook-readback "$stage/webhook.json" \
+  --guard-probe-audit "$stage/probe-audit.json" > "$stage/webhook-patch.json"
+if jq -e 'length > 0' "$stage/webhook-patch.json" >/dev/null; then
+  k patch validatingwebhookconfiguration "$webhook_configuration" \
+    --type=json --patch-file "$stage/webhook-patch.json"
+fi
+```
+
+The JSON Patch tests the webhook UID and resourceVersion and preserves existing conditions, rules and TLS settings. The added condition skips Iori only when the request is an exact native dry-run from the enrolled actor. A live request from that actor remains in scope of the original webhook and triggers native denial. Keep the policy and binding installed while the qualification RoleBinding and exception exist, and restrict modification of all four to the installation operator. Give the qualifier no additional modifying roles. To rotate or retire the actor, remove its RoleBinding and exact webhook exception before retiring its policy. After namespace or ServiceAccount recreation, use new UID readbacks and install a fresh enrollment.
+
+For native acceptance, use the enrolled qualifier's exact dry-run client and check its successful `ResponseComplete` audit event for `$(python3 render.py names "$stage/enrollment.json" | jq -er .auditAnnotation)` with the enrolled ServiceAccount UID as the value. This marker comes from the successfully evaluated policy and can be pinned by the trusted capture adapter alongside the owner request and response evidence. Verify a wrong resource name remains denied using Kubernetes dry-run. Preserve the policy readback and native audit from the selected cluster separately from local renderer checks. [Admission policy audit annotations](https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/#audit-annotations)
+
+## Offline checks
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s deploy/database-qualification -p 'test_render.py'
+```
+
+Run this from the repository root. The checks verify the rendered authorization and match boundaries, stale or mismatched readback rejection, and the scoped JSON Patch. Native CEL type checking and admission behavior are verified on the enrolled Kubernetes API server during installation and acceptance.
