@@ -110,7 +110,7 @@ CREATE POLICY scoped_runtime ON iori_db_order.effect_closures TO iori_db_order_e
     WITH CHECK (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id));
 
 REVOKE ALL ON iori_db_order.effect_plans, iori_db_order.effect_dispatches, iori_db_order.effect_resolutions, iori_db_order.effect_closures
-    FROM PUBLIC, iori_db_order_runtime, iori_db_order_effect_runtime;
+    FROM PUBLIC, iori_db_order_runtime, iori_db_order_metadata, iori_db_order_effect_runtime;
 GRANT SELECT ON iori_db_order.effect_plans, iori_db_order.effect_dispatches, iori_db_order.effect_resolutions, iori_db_order.effect_closures
     TO iori_db_order_effect_runtime;
 GRANT INSERT (installation_id, account_id, project_id, application_id, environment_id, attempt_id, provider_plan_digest, plan)

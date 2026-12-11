@@ -1,19 +1,18 @@
 -- Copyright (c) PRO-Robotech
 -- SPDX-License-Identifier: Apache-2.0
 
--- Install in the database owner's database. The operator creates and grants
--- the restricted NOLOGIN group iori_db_order_runtime to the owner's login.
+-- Install in the database owner's database. The operator creates the
+-- restricted NOLOGIN groups and enrolls separate writer and metadata logins.
 BEGIN;
 SET LOCAL search_path = pg_catalog, pg_temp;
 
 DO $roles$
 BEGIN
-    IF NOT EXISTS (
-        SELECT FROM pg_catalog.pg_roles
-        WHERE rolname = 'iori_db_order_runtime'
+    IF (SELECT count(*) FROM pg_catalog.pg_roles
+        WHERE rolname IN ('iori_db_order_runtime', 'iori_db_order_metadata')
             AND NOT (rolcanlogin OR rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)
-    ) THEN
-        RAISE EXCEPTION 'a restricted iori_db_order_runtime group is required';
+    ) <> 2 THEN
+        RAISE EXCEPTION 'restricted database order runtime and metadata groups are required';
     END IF;
 END
 $roles$;
@@ -141,13 +140,19 @@ CREATE POLICY scoped_runtime ON iori_db_order.resources TO iori_db_order_runtime
 CREATE POLICY scoped_runtime ON iori_db_order.publications TO iori_db_order_runtime
     USING (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id))
     WITH CHECK (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id));
+CREATE POLICY scoped_metadata ON iori_db_order.orders FOR SELECT TO iori_db_order_metadata
+    USING (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id));
+CREATE POLICY scoped_metadata ON iori_db_order.resources FOR SELECT TO iori_db_order_metadata
+    USING (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id));
+CREATE POLICY scoped_metadata ON iori_db_order.publications FOR SELECT TO iori_db_order_metadata
+    USING (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id));
 
-REVOKE ALL ON SCHEMA iori_db_order FROM PUBLIC, iori_db_order_runtime;
-REVOKE ALL ON ALL TABLES IN SCHEMA iori_db_order FROM PUBLIC, iori_db_order_runtime;
-REVOKE ALL ON ALL FUNCTIONS IN SCHEMA iori_db_order FROM PUBLIC, iori_db_order_runtime;
-GRANT USAGE ON SCHEMA iori_db_order TO iori_db_order_runtime;
-GRANT EXECUTE ON FUNCTION iori_db_order.scope_matches(text, text, text, text, text) TO iori_db_order_runtime;
-GRANT SELECT ON iori_db_order.orders, iori_db_order.resources, iori_db_order.publications TO iori_db_order_runtime;
+REVOKE ALL ON SCHEMA iori_db_order FROM PUBLIC, iori_db_order_runtime, iori_db_order_metadata;
+REVOKE ALL ON ALL TABLES IN SCHEMA iori_db_order FROM PUBLIC, iori_db_order_runtime, iori_db_order_metadata;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA iori_db_order FROM PUBLIC, iori_db_order_runtime, iori_db_order_metadata;
+GRANT USAGE ON SCHEMA iori_db_order TO iori_db_order_runtime, iori_db_order_metadata;
+GRANT EXECUTE ON FUNCTION iori_db_order.scope_matches(text, text, text, text, text) TO iori_db_order_runtime, iori_db_order_metadata;
+GRANT SELECT ON iori_db_order.orders, iori_db_order.resources, iori_db_order.publications TO iori_db_order_runtime, iori_db_order_metadata;
 GRANT INSERT (installation_id, account_id, project_id, application_id, environment_id, request_id,
     class, attempt_id, decision_id, controller_subject_id, assignment_generation, spec_revision, spec_digest, targets_digest, evidence_digest)
     ON iori_db_order.orders TO iori_db_order_runtime;

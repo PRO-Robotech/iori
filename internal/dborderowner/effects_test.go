@@ -393,7 +393,7 @@ func effectFenceFixture(t *testing.T) (owner, peer *Store, verifiers EffectVerif
 		AccountID: "account", ProjectID: "project", ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001"}}
 	foreign := scope
 	foreign.Address.EnvironmentID = "ien-00000000000000002"
-	ownerConfig, peerConfig := ownerFixture(t, scope, foreign)
+	ownerConfig, peerConfig, _ := ownerFixture(t, scope, foreign)
 	ctx := t.Context()
 	operatorConfig := ownerConfig.Copy()
 	operatorConfig.ConnConfig.User = "iori_dl01_admin"

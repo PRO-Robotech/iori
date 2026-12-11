@@ -36,7 +36,7 @@ func TestDatabaseOrderPostgres(t *testing.T) {
 	scope := Scope{InstallationID: "installation", Address: address}
 	foreignScope := scope
 	foreignScope.Address.EnvironmentID = "ien-00000000000000002"
-	poolConfig, foreignPoolConfig := ownerFixture(t, scope, foreignScope)
+	poolConfig, foreignPoolConfig, metadataPoolConfig := ownerFixture(t, scope, foreignScope)
 	uid := func(n int) string { return fmt.Sprintf("00000000-0000-4000-8000-%012d", n) }
 	var expired atomic.Bool
 	cfg := Config{Scope: scope, ClusterID: "database-infra", NamespaceUID: uid(1),
@@ -59,6 +59,17 @@ func TestDatabaseOrderPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(registry.Close)
+	metadata, err := OpenMetadataReader(ctx, metadataPoolConfig, cfg, wal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(metadata.Close)
+	if unsafe, err := OpenMetadataReader(ctx, poolConfig, cfg, wal); unsafe != nil || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("writer login opened a metadata reader: %v", err)
+	}
+	if unsafe, err := Open(ctx, metadataPoolConfig, cfg, wal); unsafe != nil || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("metadata login opened a writer: %v", err)
+	}
 	key := Key{Scope: scope, RequestID: "primary"}
 	first := Admission{Key: key, Class: spec.DatabaseClassPostgresSmall, AttemptID: uid(2), DecisionID: uid(20), ControllerSubjectID: "service_account:controller",
 		AssignmentGeneration: 1, SpecRevision: 1, SpecDigest: digest([]byte("spec")), ProtectedTargetsDigest: digest([]byte("targets"))}
@@ -195,7 +206,7 @@ func TestDatabaseOrderPostgres(t *testing.T) {
 	if err != nil || read != published {
 		t.Fatalf("logical lookup returned a different publication: %+v (%v)", read, err)
 	}
-	verifyPublishedMetadata(t, registry, published, wal)
+	verifyPublishedMetadata(t, metadata, published, wal)
 	_, err = registry.FindBinding(ctx, foreign.Key.Scope, binding.SourceID, binding.LogicalVersion)
 	checkError(err, ErrDenied)
 	_, err = registry.FindBinding(ctx, scope, binding.SourceID, "other-version")
@@ -233,6 +244,16 @@ func TestDatabaseOrderPostgres(t *testing.T) {
 	checkError(err, ErrInvalid)
 
 	verifyScopeIsolation(t, registry, foreignPoolConfig, foreign, uid)
+	var foreignCount int
+	if err := metadata.store.pool.QueryRow(ctx, `SELECT count(*) FROM iori_db_order.publications WHERE environment_id = $1`,
+		foreignScope.Address.EnvironmentID).Scan(&foreignCount); err != nil || foreignCount != 0 {
+		t.Fatalf("metadata login accessed another environment: count %d, error %v", foreignCount, err)
+	}
+	_, err = metadata.store.pool.Exec(ctx, `INSERT INTO iori_db_order.publications (installation_id) VALUES ($1)`, scope.InstallationID)
+	var metadataDenied *pgconn.PgError
+	if !errors.As(err, &metadataDenied) || metadataDenied.Code != "42501" {
+		t.Fatalf("metadata login was not denied a physical append: %v", err)
+	}
 
 	_, err = registry.pool.Exec(ctx, `UPDATE iori_db_order.orders SET class = 'postgres-small'`)
 	var denied *pgconn.PgError
@@ -241,29 +262,32 @@ func TestDatabaseOrderPostgres(t *testing.T) {
 	}
 }
 
-func verifyPublishedMetadata(t *testing.T, registry *Store, publication Publication, wal *fixtureWAL) {
+func verifyPublishedMetadata(t *testing.T, registry *MetadataReader, publication Publication, wal *fixtureWAL) {
 	t.Helper()
 	ctx := t.Context()
 	var observations int
-	authority, err := registry.Metadata(declarationDecision(func(_ context.Context, request referencemeta.DatabaseDeclarationCheck) ([]service.BindingResult, error) {
+	declaration := declarationDecision(func(_ context.Context, request referencemeta.DatabaseDeclarationCheck) ([]service.BindingResult, error) {
 		results := make([]service.BindingResult, len(request.Queries))
 		for i, query := range request.Queries {
 			results[i] = service.BindingResult{Query: query, Available: request.Actor.SubjectID == "user:app-owner"}
 		}
 		return results, nil
-	}), func(_ context.Context, request referencemeta.DatabaseWorkloadCheck) (DatabaseWorkloadApproval, error) {
+	})
+	approve := func(_ context.Context, request referencemeta.DatabaseWorkloadCheck) (DatabaseWorkloadApproval, error) {
 		now := time.Now().UTC()
 		query := request.Query
 		return DatabaseWorkloadApproval{Scope: query.Scope, ClientID: query.ClientID, ServiceAccountID: query.ServiceAccountID,
 			Vault: publication.Vault, MeasuredAt: now, ExpiresAt: now.Add(time.Second),
 			Slots: []ApprovedDatabaseSlot{{Selector: query.Selectors[0], Reference: publication.Binding.Reference}}}, nil
-	}, func(_ context.Context, pub Publication) (DatabaseBindingObservation, error) {
+	}
+	observe := func(_ context.Context, pub Publication) (DatabaseBindingObservation, error) {
 		if pub != publication {
 			t.Fatal("the live liveness check did not use the committed publication")
 		}
 		observations++
 		return liveMetadata(pub), nil
-	})
+	}
+	authority, err := registry.Metadata(declaration, approve, observe)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,6 +323,13 @@ func verifyPublishedMetadata(t *testing.T, registry *Store, publication Publicat
 	seen, err = authority.ReadApprovedDatabaseBindings(ctx, workload)
 	if seen.Bindings != nil || !errors.Is(err, ErrUnavailable) || observations != 2 {
 		t.Fatalf("an unconfirmed PostgreSQL lookup produced D6 metadata: %v (%v), live reads %d", seen, err, observations)
+	}
+	declarationOnly, err := registry.Metadata(declaration, nil, observe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := declarationOnly.ReadApprovedDatabaseBindings(ctx, workload); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("declaration-only installation accepted a workload request: %v", err)
 	}
 }
 
@@ -410,7 +441,7 @@ func (w *fixtureWAL) Confirm(_ context.Context, approval store.WALApproval, boun
 	return nil
 }
 
-func ownerFixture(t *testing.T, scope, otherScope Scope) (*pgxpool.Config, *pgxpool.Config) {
+func ownerFixture(t *testing.T, scope, otherScope Scope) (*pgxpool.Config, *pgxpool.Config, *pgxpool.Config) {
 	t.Helper()
 	socket := os.Getenv("IORI_DL01_SOCKET")
 	if socket == "" {
@@ -418,6 +449,7 @@ func ownerFixture(t *testing.T, scope, otherScope Scope) (*pgxpool.Config, *pgxp
 	}
 	const admin, database, login = "iori_dl01_admin", "iori_database_order_store_test", "iori_database_order_fixture_login"
 	const otherLogin = "iori_database_order_fixture_other_login"
+	const metadataLogin = "iori_database_order_fixture_metadata_login"
 	parse := func(user, db string) *pgxpool.Config {
 		config, err := pgxpool.ParseConfig(fmt.Sprintf("host=%s port=5432 user=%s dbname=%s sslmode=disable", socket, user, db))
 		if err != nil {
@@ -450,14 +482,18 @@ func ownerFixture(t *testing.T, scope, otherScope Scope) (*pgxpool.Config, *pgxp
 		IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'iori_db_order_runtime') THEN
 			CREATE ROLE iori_db_order_runtime NOLOGIN;
 		END IF;
+		IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'iori_db_order_metadata') THEN
+			CREATE ROLE iori_db_order_metadata NOLOGIN;
+		END IF;
 	END $$`)
 	execute(cluster, `CREATE ROLE iori_database_order_fixture_login LOGIN IN ROLE iori_db_order_runtime`)
 	execute(cluster, `CREATE ROLE iori_database_order_fixture_other_login LOGIN IN ROLE iori_db_order_runtime`)
+	execute(cluster, `CREATE ROLE iori_database_order_fixture_metadata_login LOGIN IN ROLE iori_db_order_metadata`)
 	execute(cluster, `CREATE DATABASE iori_database_order_store_test`)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		for _, statement := range []string{"DROP DATABASE " + database, "DROP ROLE " + login, "DROP ROLE " + otherLogin} {
+		for _, statement := range []string{"DROP DATABASE " + database, "DROP ROLE " + login, "DROP ROLE " + otherLogin, "DROP ROLE " + metadataLogin} {
 			if _, err := cluster.Exec(ctx, statement); err != nil {
 				t.Error(err)
 			}
@@ -465,14 +501,14 @@ func ownerFixture(t *testing.T, scope, otherScope Scope) (*pgxpool.Config, *pgxp
 	})
 	owner := connect(admin, database)
 	execute(owner, schemaSQL, pgx.QueryExecModeSimpleProtocol)
-	execute(owner, `GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_db_order_runtime`)
+	execute(owner, `GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_db_order_runtime, iori_db_order_metadata`)
 	for _, enrolled := range []struct {
 		login string
 		scope Scope
-	}{{login, scope}, {otherLogin, otherScope}} {
+	}{{login, scope}, {otherLogin, otherScope}, {metadataLogin, scope}} {
 		args := append(scopeArgs(enrolled.scope), enrolled.login)
 		execute(owner, `INSERT INTO iori_db_order.runtime_scopes (login_oid, login_name, `+scopeColumns+`)
 			SELECT oid, rolname, $1, $2, $3, $4, $5 FROM pg_catalog.pg_roles WHERE rolname = $6`, args...)
 	}
-	return parse(login, database), parse(otherLogin, database)
+	return parse(login, database), parse(otherLogin, database), parse(metadataLogin, database)
 }

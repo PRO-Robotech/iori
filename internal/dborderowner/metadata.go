@@ -71,20 +71,22 @@ type observedBinding struct {
 	observation DatabaseBindingObservation
 }
 
-// Metadata attaches the live IAM and Plan decisions to this store. The caller
-// installs the returned authority on the separately enrolled mTLS handler.
-func (s *Store) Metadata(declaration referencemeta.DatabaseDeclarationAuthority, workload ApproveDatabaseWorkload,
+// Metadata attaches the live IAM and Plan decisions needed by the roles on
+// the separately enrolled mTLS handler. Either decision can be omitted when
+// the corresponding route is absent. Both routes need current KV metadata.
+func (r *MetadataReader) Metadata(declaration referencemeta.DatabaseDeclarationAuthority, workload ApproveDatabaseWorkload,
 	observe ObserveDatabaseBinding,
 ) (*MetadataAuthority, error) {
-	if s == nil || s.pool == nil || declaration == nil || workload == nil || observe == nil {
+	if r == nil || r.store == nil || (declaration == nil && workload == nil) || observe == nil {
 		return nil, ErrInvalid
 	}
+	s := r.store
 	return &MetadataAuthority{scope: s.config.Scope, vault: s.config.Vault, declaration: declaration,
 		workload: workload, observe: observe, find: s.FindBinding}, nil
 }
 
 func (a *MetadataAuthority) CheckDatabaseDeclarations(ctx context.Context, request referencemeta.DatabaseDeclarationCheck) ([]service.BindingResult, error) {
-	if a == nil || ctx.Err() != nil {
+	if a == nil || a.declaration == nil || ctx.Err() != nil {
 		return nil, ErrUnavailable
 	}
 	if !time.Now().Before(request.Actor.ExpiresAt) {
@@ -140,7 +142,7 @@ func (a *MetadataAuthority) CheckDatabaseDeclarations(ctx context.Context, reque
 
 func (a *MetadataAuthority) ReadApprovedDatabaseBindings(ctx context.Context, request referencemeta.DatabaseWorkloadCheck) (referencemeta.DatabaseWorkloadObservation, error) {
 	var result referencemeta.DatabaseWorkloadObservation
-	if a == nil || ctx.Err() != nil {
+	if a == nil || a.workload == nil || ctx.Err() != nil {
 		return result, ErrUnavailable
 	}
 	started := time.Now().UTC()
