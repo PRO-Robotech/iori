@@ -30,6 +30,13 @@ type WorkloadProfileReader interface {
 	ReadWorkloadProfile(context.Context, WorkloadProfileQuery) (*WorkloadPlan, error)
 }
 
+// CurrentWorkloadProfileReader independently reads the one current profile for
+// an exact protected scope. Explicit status profile reads use WorkloadProfileReader.
+type CurrentWorkloadProfileReader interface {
+	WorkloadProfileReader
+	ReadCurrentWorkloadProfile(context.Context, WorkloadProfileQuery) (*WorkloadPlan, error)
+}
+
 // WorkloadProfileVerifier compares a sealed plan to the platform's current
 // native identity and Vault metadata. It returns false only on a proven
 // mismatch. The upstream owner remains responsible for plan issuance and fence.
@@ -43,7 +50,7 @@ type workloadProfileReader struct {
 
 // NewWorkloadProfileReader pins a separate read-only credential for the
 // platform plan and fence owner. Neither lookup authorizes a write.
-func NewWorkloadProfileReader(config WorkloadPlanConfig, verify WorkloadProfileVerifier) (WorkloadProfileReader, error) {
+func NewWorkloadProfileReader(config WorkloadPlanConfig, verify WorkloadProfileVerifier) (CurrentWorkloadProfileReader, error) {
 	if verify == nil {
 		return nil, errOwnerConfig
 	}
@@ -55,8 +62,22 @@ func NewWorkloadProfileReader(config WorkloadPlanConfig, verify WorkloadProfileV
 }
 
 func (r *workloadProfileReader) ReadWorkloadProfile(ctx context.Context, query WorkloadProfileQuery) (*WorkloadPlan, error) {
+	if !wireIDPattern.MatchString(query.ProfileID) {
+		return nil, errUnresolvedTarget
+	}
+	return r.readProfile(ctx, query)
+}
+
+func (r *workloadProfileReader) ReadCurrentWorkloadProfile(ctx context.Context, query WorkloadProfileQuery) (*WorkloadPlan, error) {
+	if query.ProfileID != "" {
+		return nil, errUnresolvedTarget
+	}
+	return r.readProfile(ctx, query)
+}
+
+func (r *workloadProfileReader) readProfile(ctx context.Context, query WorkloadProfileQuery) (*WorkloadPlan, error) {
 	if query.InstallationID != r.upstream.installation || query.Target != r.upstream.target ||
-		!componentIDPattern.MatchString(query.ComponentID) || !wireIDPattern.MatchString(query.ProfileID) {
+		!componentIDPattern.MatchString(query.ComponentID) {
 		return nil, errUnresolvedTarget
 	}
 	scope, err := newWireScope(query.InstallationID, query.Scope)

@@ -95,6 +95,46 @@ func TestClosingLaunchObservationRequiresIndependentCorroboration(t *testing.T) 
 	}
 }
 
+func TestCurrentLaunchCorroboratesParallelOpenings(t *testing.T) {
+	approved := &effectreadback.WorkloadPlan{SnapshotID: "approval-a", ProfileID: "profile-a"}
+	foreign := &effectreadback.WorkloadPlan{SnapshotID: "approval-a", ProfileID: "profile-b"}
+	for _, tc := range []struct {
+		name string
+		live *effectreadback.WorkloadPlan
+		want error
+	}{
+		{"matching", approved, nil},
+		{"mismatch", foreign, ErrLaunchUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			liveStarted := make(chan struct{})
+			approvedReady := make(chan struct{})
+			observed, err := corroborateCurrentLaunch(ctx, func(ctx context.Context) (*effectreadback.WorkloadPlan, error) {
+				select {
+				case <-liveStarted:
+					close(approvedReady)
+					return approved, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}, func(ctx context.Context) (*effectreadback.WorkloadPlan, error) {
+				close(liveStarted)
+				select {
+				case <-approvedReady:
+					return tc.live, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			})
+			if ctx.Err() != nil || !errors.Is(err, tc.want) || (observed != nil) != (tc.want == nil) {
+				t.Fatalf("opening returned %v, %v with context %v", observed, err, ctx.Err())
+			}
+		})
+	}
+}
+
 func TestSameApprovedPlanComparesIdentityAndPayload(t *testing.T) {
 	measured := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	approved := effectreadback.WorkloadPlan{

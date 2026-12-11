@@ -66,6 +66,15 @@ func (a VerifiedLaunchAuthority) ObserveActiveLaunch(ctx context.Context, key wo
 		return a.Profiles.ReadWorkloadProfile(ctx, profileQuery)
 	}
 	if profileHint == "" {
+		if current, ok := a.Profiles.(effectreadback.CurrentWorkloadProfileReader); ok {
+			live, err := corroborateCurrentLaunch(ctx, readPlan, func(ctx context.Context) (*effectreadback.WorkloadPlan, error) {
+				return current.ReadCurrentWorkloadProfile(ctx, profileQuery)
+			})
+			if err != nil {
+				return err
+			}
+			return observe(ctx, target, live)
+		}
 		plan, err := readPlan(ctx)
 		if err != nil {
 			return ErrLaunchUnavailable
@@ -80,6 +89,34 @@ func (a VerifiedLaunchAuthority) ObserveActiveLaunch(ctx context.Context, key wo
 	return observeCorroboratedLaunch(ctx, readPlan, readProfile, func(ctx context.Context, plan *effectreadback.WorkloadPlan) error {
 		return observe(ctx, target, plan)
 	})
+}
+
+// Neither independent opening read may start an observation on its own.
+func corroborateCurrentLaunch(ctx context.Context,
+	readApproved, readLive func(context.Context) (*effectreadback.WorkloadPlan, error),
+) (*effectreadback.WorkloadPlan, error) {
+	var approved, live *effectreadback.WorkloadPlan
+	proofs, reading := errgroup.WithContext(ctx)
+	proofs.Go(func() error {
+		var err error
+		approved, err = readApproved(reading)
+		if err != nil || approved == nil {
+			return ErrLaunchUnavailable
+		}
+		return nil
+	})
+	proofs.Go(func() error {
+		var err error
+		live, err = readLive(reading)
+		if err != nil || live == nil {
+			return ErrLaunchUnavailable
+		}
+		return nil
+	})
+	if proofs.Wait() != nil || ctx.Err() != nil || !sameApprovedPlan(approved, live) {
+		return nil, ErrLaunchUnavailable
+	}
+	return live, nil
 }
 
 // The opening profile is only a selector. Start the closing observation with

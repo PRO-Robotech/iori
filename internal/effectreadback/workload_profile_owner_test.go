@@ -151,6 +151,7 @@ func TestWorkloadProfileReaderOptInUsesOrderedProfileBatch(t *testing.T) {
 		Target: target, ComponentID: query.ComponentID, ProfileID: query.ProfileID}
 	for _, tc := range []struct {
 		name           string
+		current        bool
 		editBatch      func(*wireResponse)
 		rejectBatch    bool
 		cancelInBatch  bool
@@ -162,6 +163,8 @@ func TestWorkloadProfileReaderOptInUsesOrderedProfileBatch(t *testing.T) {
 		wantError      error
 	}{
 		{name: "verified within two request bracket", wantRequests: 2, wantVerify: true, wantPlan: true},
+		{name: "current profile is selected by the owner", current: true, wantRequests: 2, wantVerify: true, wantPlan: true},
+		{name: "current profile still needs closing inventory", current: true, changeFence: true, wantRequests: 2, wantVerify: true, wantError: errOwnerUnavailable},
 		{name: "changed trailing inventory", changeFence: true, wantRequests: 2, wantVerify: true, wantError: errOwnerUnavailable},
 		{name: "authoritatively missing", editBatch: func(r *wireResponse) {
 			r.Results[1].Result, r.Results[1].Value = statusevidence.MissingOrMismatch, nil
@@ -240,8 +243,12 @@ func TestWorkloadProfileReaderOptInUsesOrderedProfileBatch(t *testing.T) {
 				if leading {
 					planItem := packet.Items[1]
 					selector, ok := planItem.Selector.(map[string]any)
+					selectionMatches := len(selector) == 2 && selector["profileId"] == query.ProfileID
+					if tc.current {
+						selectionMatches = len(selector) == 1
+					}
 					if planItem.ItemID != profilePlanItemID || planItem.Kind != workloadPlanKind || planItem.Target != target ||
-						!ok || len(selector) != 2 || selector["componentId"] != query.ComponentID || selector["profileId"] != query.ProfileID {
+						!ok || !selectionMatches || selector["componentId"] != query.ComponentID {
 						t.Error("unexpected exact plan row")
 						w.WriteHeader(http.StatusBadRequest)
 						return
@@ -281,7 +288,20 @@ func TestWorkloadProfileReaderOptInUsesOrderedProfileBatch(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			plan, err := reader.ReadWorkloadProfile(ctx, profileQuery)
+			var plan *WorkloadPlan
+			if tc.current {
+				if unlike, err := reader.ReadCurrentWorkloadProfile(ctx, profileQuery); unlike != nil || !errors.Is(err, errUnresolvedTarget) {
+					t.Fatal("current profile read accepted an explicit profile selector")
+				}
+				current := profileQuery
+				current.ProfileID = ""
+				if unlike, err := reader.ReadWorkloadProfile(ctx, current); unlike != nil || !errors.Is(err, errUnresolvedTarget) {
+					t.Fatal("explicit profile read selected a current profile")
+				}
+				plan, err = reader.ReadCurrentWorkloadProfile(ctx, current)
+			} else {
+				plan, err = reader.ReadWorkloadProfile(ctx, profileQuery)
+			}
 			if !errors.Is(err, tc.wantError) || (plan != nil) != tc.wantPlan || verified != tc.wantVerify || calls.Load() != tc.wantRequests {
 				t.Fatalf("plan=%t verify=%t calls=%d error=%v, want plan=%t verify=%t calls=%d error=%v",
 					plan != nil, verified, calls.Load(), err, tc.wantPlan, tc.wantVerify, tc.wantRequests, tc.wantError)
