@@ -133,7 +133,7 @@ func New(cfg Config) (http.Handler, error) {
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if r.URL.RequestURI() != AdmissionPath {
+	if !ownerhttp.MatchesKubernetesWebhookURL(r.URL, AdmissionPath) {
 		http.NotFound(w, r)
 		return
 	}

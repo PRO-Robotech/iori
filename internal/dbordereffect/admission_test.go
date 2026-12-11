@@ -147,11 +147,16 @@ func fixtureConfig(t *testing.T, target CreateTarget, body []byte, op dborderown
 
 func call(t *testing.T, cfg Config, peer *tls.ConnectionState, review []byte) (*httptest.ResponseRecorder, admissionResponse) {
 	t.Helper()
+	return callReviewAt(t, cfg, peer, AdmissionPath, review)
+}
+
+func callReviewAt(t *testing.T, cfg Config, peer *tls.ConnectionState, uri string, review []byte) (*httptest.ResponseRecorder, admissionResponse) {
+	t.Helper()
 	h, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := httptest.NewRequest(http.MethodPost, AdmissionPath, bytes.NewReader(review))
+	request := httptest.NewRequest(http.MethodPost, uri, bytes.NewReader(review))
 	request.Header.Set("Content-Type", "application/json")
 	request.TLS = peer
 	response := httptest.NewRecorder()
@@ -163,6 +168,32 @@ func call(t *testing.T, cfg Config, peer *tls.ConnectionState, review []byte) (*
 		}
 	}
 	return response, result.Response
+}
+
+func TestCNPGCreateAcceptsOnlyCanonicalWebhookTimeout(t *testing.T) {
+	for _, uri := range []string{AdmissionPath + "?timeout=1s", AdmissionPath + "?timeout=5s", AdmissionPath + "?timeout=30s"} {
+		target := fixtureTarget()
+		body := fixtureBody(target, `{"instances":1}`)
+		cfg, peer, ports := fixtureConfig(t, target, body, dborderowner.CreateCluster)
+		response, allowed := callReviewAt(t, cfg, peer, uri, fixtureReview(target, cfg.Writer, body, false))
+		if response.Code != http.StatusOK || !allowed.Allowed || len(allowed.AuditAnnotations) != 2 || ports.consume != 1 {
+			t.Fatalf("canonical webhook URL %q failed real admission", uri)
+		}
+	}
+	for _, uri := range []string{
+		"/validate%2dcnpg-create?timeout=5s", AdmissionPath + "/?timeout=5s", AdmissionPath + "?",
+		AdmissionPath + "?timeout=0s", AdmissionPath + "?timeout=31s", AdmissionPath + "?timeout=2500ms",
+		AdmissionPath + "?timeout=5000ms", AdmissionPath + "?timeout=05s", AdmissionPath + "?timeout=5%73",
+		AdmissionPath + "?timeout=5s&timeout=5s", AdmissionPath + "?timeout=5s&other=1", AdmissionPath + "?other=5s",
+	} {
+		target := fixtureTarget()
+		body := fixtureBody(target, `{"instances":1}`)
+		cfg, peer, ports := fixtureConfig(t, target, body, dborderowner.CreateCluster)
+		response, _ := callReviewAt(t, cfg, peer, uri, fixtureReview(target, cfg.Writer, body, false))
+		if response.Code != http.StatusNotFound || ports.namespace != 0 || ports.resolve != 0 || ports.sign != 0 || ports.consume != 0 {
+			t.Fatalf("unexpected webhook URL %q reached admission", uri)
+		}
+	}
 }
 
 func TestCNPGCreateSpendBindsAuditToNativeUIDAndProof(t *testing.T) {
