@@ -292,7 +292,7 @@ def verify(root, revision):
     release = read_json(root / "release.json")
     version = release["version"]
     require(type(version) is int and version in IMAGES and release["artifact"] == "iori-release-components" and
-            release["sourceRevision"] == revision and release["goVersion"] == "go1.26.8" and
+            release["sourceRevision"] == revision and release["goVersion"] == "go1.26.12" and
             release["platform"] == PLATFORM, "release metadata does not match requested component profile")
     components = release["components"]
     images = IMAGES[version]

@@ -96,7 +96,7 @@ class ReleaseComponentsTest(unittest.TestCase):
             (binaries / name).write_text(f"fixture executable for {name}\n", encoding="ascii")
             (self.bundle / "evidence" / f"{name}.go-version-m.txt").write_text("fixture build info\n", encoding="ascii")
         result = self.run_script("build-release-oci.py", SCRIPTS.parent, binaries, self.bundle,
-                                 REVISION, "1796360000", "go1.26.8")
+                                 REVISION, "1796360000", "go1.26.12")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.metadata = json.loads(self.release.read_bytes())
 
@@ -2001,7 +2001,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         def generate(_scanner, _config, _environment, _bundle, name, entry, revision, go_version, _timestamp):
             self.assertEqual(entry, self.metadata["components"][name])
             self.assertEqual(revision, REVISION)
-            self.assertEqual(go_version, "go1.26.8")
+            self.assertEqual(go_version, "go1.26.12")
             scanned.append(name)
             return json.dumps({"fixture": name})
 
@@ -2097,13 +2097,13 @@ class ReleaseComponentsTest(unittest.TestCase):
         def validate_subject(_document, name, digest, modules):
             self.assertEqual((name, digest), (component, manifest_digest))
             self.assertEqual(modules, {("github.com/PRO-Robotech/iori", "UNKNOWN"),
-                                       ("stdlib", "go1.26.8"), ("golang.org/x/sys", "v0.49.0")})
+                                       ("stdlib", "go1.26.12"), ("golang.org/x/sys", "v0.49.0")})
             return "SPDXRef-IMAGE"
 
         with (patch.dict(generate.__globals__, {"validate_subject": validate_subject}),
               patch.object(subprocess, "run", return_value=scanner_output) as scan):
             output = generate("syft", "syft.yaml", {}, self.bundle, component, entry, REVISION,
-                              "go1.26.8", "2026-12-04T00:00:00Z")
+                              "go1.26.12", "2026-12-04T00:00:00Z")
             self.assertEqual(scan.call_args.args[0][:8], [
                 "syft", "scan", f"oci/{component}", "--from", "oci-dir", "--source-name", component, "--config",
             ])

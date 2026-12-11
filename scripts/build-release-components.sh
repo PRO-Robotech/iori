@@ -41,8 +41,8 @@ export GOWORK=off GOTOOLCHAIN=local GOENV=off GOFLAGS= GOEXPERIMENT= GOFIPS140=o
 export SOURCE_DATE_EPOCH="$source_epoch" LC_ALL=C TZ=UTC
 unset GOOS GOARCH GOAMD64 TAR_OPTIONS
 go_version=$(go env GOVERSION)
-if [[ $go_version != go1.26.8 ]]; then
-    echo "Go 1.26.8 is required to build release components" >&2
+if [[ $go_version != go1.26.12 ]]; then
+    echo "Go 1.26.12 is required to build release components" >&2
     exit 2
 fi
 

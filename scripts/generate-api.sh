@@ -12,7 +12,7 @@ repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 api_path=kacho/cloud/iori/v1
-export GOWORK=off GOTOOLCHAIN=go1.26.8
+export GOWORK=off GOTOOLCHAIN=go1.26.12
 
 "$repo/scripts/build-proto.sh" "$scratch/contracts.binpb"
 
