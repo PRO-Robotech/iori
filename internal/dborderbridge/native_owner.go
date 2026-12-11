@@ -43,6 +43,7 @@ type NativeProofAuthorities struct {
 
 type NativeCNPGAuthorities struct {
 	Writer        dbordereffect.CNPGCreateClientConfig
+	Guard         *dbordereffect.CNPGWriterGuard
 	Admission     dbordereffect.Config
 	Observer      dbordereffect.CNPGCreateObserverConfig
 	Plan          dbordereffect.CNPGOrderPlanConfig
@@ -85,6 +86,9 @@ func OpenNativeOwner(ctx context.Context, config NativeOwnerConfig) (*NativeOwne
 	signingKey, publicKey := config.OpenBao.IssuanceSigningKey, config.OpenBao.IssuanceVerificationKey
 	if len(signingKey) != ed25519.PrivateKeySize || !publicKey.Equal(signingKey.Public()) {
 		return nil, dborderowner.ErrInvalid
+	}
+	if !config.CNPG.Guard.CoversWriter(config.CNPG.Writer, config.CNPG.Observer.WebhookName) {
+		return nil, dborderowner.ErrDenied
 	}
 	profile := config.CNPG.Plan.Profile
 	if profile.Namespace != ns || profile.Writer != config.CNPG.Writer.Writer {
@@ -202,6 +206,7 @@ func openNativeCNPG(cfg NativeCNPGAuthorities, fence *dborderowner.EffectFence, 
 		return nil, nil, err
 	}
 	writerCfg, observerCfg := cfg.Writer, cfg.Observer
+	writerCfg.ConfirmGuard = cfg.Guard.Confirm
 	writerCfg.Reserve, observerCfg.ReadDispatch = fence.ReserveCNPGCreate, fence.Find
 	writerCfg.ResolvePlan, observerCfg.ResolvePlan = resolveTarget, resolveTarget
 	writer, err := dbordereffect.NewCNPGCreateClient(writerCfg)

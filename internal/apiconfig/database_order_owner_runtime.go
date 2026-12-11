@@ -92,10 +92,10 @@ type databaseOrderCoordinator interface {
 }
 
 func runDatabaseOrderPoll(ctx context.Context, owner databaseOrderCoordinator, config NativeDatabaseOrderRuntime) {
-	writer := config.Owner.CNPG.Writer
+	cnpg := config.Owner.CNPG
 	for ctx.Err() == nil {
 		read, cancel := context.WithTimeout(ctx, config.DiscoveryTimeout)
-		validUntil, err := writer.ConfirmGuard(read, writer.Namespace, writer.Writer)
+		validUntil, err := cnpg.Guard.Confirm(read, cnpg.Writer.Namespace, cnpg.Writer.Writer)
 		confirmed := err == nil && read.Err() == nil && time.Now().Before(validUntil)
 		cancel()
 		if confirmed {

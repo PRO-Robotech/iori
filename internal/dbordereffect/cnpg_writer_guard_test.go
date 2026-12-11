@@ -134,8 +134,12 @@ func TestCNPGWriterGuardRejectsWebhookCoverageDrift(t *testing.T) {
 		{"object selector isolates probe", func(hook map[string]any) {
 			hook["objectSelector"] = map[string]any{"matchLabels": map[string]string{"writer": "probe"}}
 		}},
-		{"namespace selector", func(hook map[string]any) {
+		{"unscoped namespace selector", func(hook map[string]any) { delete(hook, "namespaceSelector") }},
+		{"namespace selector on mutable label", func(hook map[string]any) {
 			hook["namespaceSelector"] = map[string]any{"matchLabels": map[string]string{"guard": "on"}}
+		}},
+		{"different namespace", func(hook map[string]any) {
+			hook["namespaceSelector"] = map[string]any{"matchLabels": map[string]string{"kubernetes.io/metadata.name": "foreign"}}
 		}},
 		{"missing CNPG kind", func(hook map[string]any) {
 			hook["rules"].([]any)[0].(map[string]any)["resources"] = []string{"clusters", "databases"}
@@ -165,6 +169,34 @@ func TestCNPGWriterGuardRejectsWebhookCoverageDrift(t *testing.T) {
 				t.Fatalf("an operator signature alone authorized unsafe admission coverage: %v, %v", until, err)
 			}
 		})
+	}
+}
+
+func TestCNPGWriterGuardBindsNativeWriter(t *testing.T) {
+	f := newCNPGWriterGuardFixture(t)
+	guard, err := NewCNPGWriterGuard(f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := CNPGCreateClientConfig{Origin: f.cfg.APIServer.Origin, ServerSPKISHA256: f.cfg.APIServer.SPKISHA256,
+		Namespace: f.cfg.Namespace, Writer: f.cfg.Writer}
+	if !guard.CoversWriter(writer, f.cfg.WebhookName) {
+		t.Fatal("guard rejected its enrolled native writer")
+	}
+	if guard.CoversWriter(writer, "different.iori.test") {
+		t.Fatal("guard accepted a different observer webhook")
+	}
+	for _, change := range []func(*CNPGCreateClientConfig){
+		func(w *CNPGCreateClientConfig) { w.Origin = "https://other.iori.test" },
+		func(w *CNPGCreateClientConfig) { w.ServerSPKISHA256[0] ^= 1 },
+		func(w *CNPGCreateClientConfig) { w.Namespace.NamespaceUID = uid(901) },
+		func(w *CNPGCreateClientConfig) { w.Writer.UID = uid(902) },
+	} {
+		drift := writer
+		change(&drift)
+		if guard.CoversWriter(drift, f.cfg.WebhookName) {
+			t.Fatal("guard accepted a different writer or Kubernetes endpoint")
+		}
 	}
 }
 
@@ -266,6 +298,7 @@ func newCNPGWriterGuardFixture(t *testing.T) *cnpgWriterGuardFixture {
 		"metadata": map[string]any{"name": f.cfg.VWCName, "uid": uid(814), "generation": 4, "resourceVersion": "502", "creationTimestamp": now.Add(-time.Hour)},
 		"webhooks": []any{map[string]any{"name": f.cfg.WebhookName, "failurePolicy": "Fail", "matchPolicy": "Exact", "sideEffects": "NoneOnDryRun",
 			"admissionReviewVersions": []string{"v1"}, "timeoutSeconds": 5,
+			"namespaceSelector": map[string]any{"matchLabels": map[string]string{"kubernetes.io/metadata.name": f.cfg.Namespace.Namespace}},
 			"clientConfig": map[string]any{"service": map[string]any{"name": "admission", "namespace": "db-infra", "path": AdmissionPath, "port": 443},
 				"caBundle": base64.StdEncoding.EncodeToString(ca)},
 			"rules": []any{map[string]any{"operations": []string{"CREATE"}, "apiGroups": []string{cnpgGroup}, "apiVersions": []string{cnpgVersion},

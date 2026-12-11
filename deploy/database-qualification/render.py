@@ -292,29 +292,14 @@ def verify_guard_probe(enrollment, installed_policy, installed_binding, event):
             and selected[0].get("message") == MANAGER_DENIAL, "guard probe lacks the exact Deny/Audit policy witness")
 
 
-def namespace_selected(selector, namespace):
-    labels = namespace["metadata"].get("labels", {})
-    require(isinstance(selector, dict) and set(selector) <= {"matchLabels", "matchExpressions"}, "invalid live webhook namespace selector")
-    if any(labels.get(key) != value for key, value in selector.get("matchLabels", {}).items()):
-        return False
-    for expression in selector.get("matchExpressions", []):
-        key, op = expression["key"], expression["operator"]
-        values = expression.get("values", [])
-        valid = {"In": lambda: key in labels and labels[key] in values,
-                 "NotIn": lambda: key not in labels or labels[key] not in values,
-                 "Exists": lambda: key in labels, "DoesNotExist": lambda: key not in labels}
-        require(op in valid, "unknown live webhook namespace selection operator")
-        if not valid[op]():
-            return False
-    return True
-
-
 def verify_live_hook(hook, namespace):
     require(hook.get("failurePolicy") == "Fail" and hook.get("matchPolicy") == "Exact"
             and hook.get("sideEffects") == "NoneOnDryRun" and "v1" in hook.get("admissionReviewVersions", []),
             "live webhook must explicitly use Fail, Exact and NoneOnDryRun with AdmissionReview v1")
-    require(not hook.get("objectSelector") and namespace_selected(hook.get("namespaceSelector", {}), namespace),
-            "live webhook does not protect every object in the qualification namespace")
+    namespace_name = namespace["metadata"]["name"]
+    require(not hook.get("objectSelector") and
+            hook.get("namespaceSelector") == {"matchLabels": {"kubernetes.io/metadata.name": namespace_name}},
+            "live webhook must cover all objects in only the enrolled namespace")
     client = hook.get("clientConfig", {})
     service = client.get("service")
     endpoint = urlsplit(client.get("url", ""))
@@ -351,19 +336,15 @@ def webhook_patch(enrollment, namespace, document):
     name = enrollment.name.removeprefix("iori-cnpg-")
     condition = {"name": name, "expression": "!(" + exact_dry_run(enrollment) + ")"}
     prior = hook.get("matchConditions", [])
-    require(isinstance(prior, list), "live webhook has malformed match conditions")
-    matching = [item for item in prior if item.get("name") == name]
-    if matching:
-        require(matching == [condition], "live webhook has a conflicting qualification condition")
+    require(prior in ([], [condition]), "live webhook has an unexpected or conflicting match condition")
+    if prior:
         return []
-    require(len(prior) < 64, "live webhook has no free match-condition slot")
     current = f"/webhooks/{index}"
     return [
         {"op": "test", "path": "/metadata/uid", "value": metadata["uid"]},
         {"op": "test", "path": "/metadata/resourceVersion", "value": rv},
         {"op": "test", "path": current + "/name", "value": enrollment.webhook_name},
-        {"op": "add", "path": current + "/matchConditions" + ("/-" if "matchConditions" in hook else ""),
-         "value": condition if "matchConditions" in hook else [condition]},
+        {"op": "add", "path": current + "/matchConditions", "value": [condition]},
     ]
 
 

@@ -154,8 +154,15 @@ func (g *CNPGWriterGuard) matchesWebhook(hook map[string]any) bool {
 		"namespaceSelector", "objectSelector", "rules", "matchConditions") && hook["failurePolicy"] == "Fail" && hook["matchPolicy"] == "Exact" &&
 		hook["sideEffects"] == "NoneOnDryRun" && exactCNPGWriterGuardString(hook["admissionReviewVersions"], "v1") &&
 		(hook["timeoutSeconds"] == nil || err == nil && seconds >= 1 && seconds <= 30) &&
-		emptyCNPGWriterGuardSelector(hook["namespaceSelector"]) && emptyCNPGWriterGuardSelector(hook["objectSelector"]) &&
+		exactCNPGWriterGuardNamespace(hook["namespaceSelector"], g.cfg.Namespace.Namespace) &&
+		emptyCNPGWriterGuardSelector(hook["objectSelector"]) &&
 		g.cfg.Endpoint.matches(client) && validCNPGWriterGuardRules(hook["rules"]) && g.matchesConditions(hook["matchConditions"])
+}
+
+func exactCNPGWriterGuardNamespace(value any, namespace string) bool {
+	selector, _ := value.(map[string]any)
+	labels, _ := selector["matchLabels"].(map[string]any)
+	return len(selector) == 1 && len(labels) == 1 && labels["kubernetes.io/metadata.name"] == namespace
 }
 
 func emptyCNPGWriterGuardSelector(value any) bool {

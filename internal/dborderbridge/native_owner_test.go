@@ -30,4 +30,9 @@ func TestNativeOwnerRejectsMixedEnrollmentBeforeDatabaseOpen(t *testing.T) {
 	if _, err := OpenNativeOwner(t.Context(), cfg); !errors.Is(err, dborderowner.ErrInvalid) {
 		t.Fatalf("startup did not reject mismatched issuance keys: %v", err)
 	}
+
+	cfg.OpenBao.IssuanceVerificationKey = key.Public().(ed25519.PublicKey)
+	if _, err := OpenNativeOwner(t.Context(), cfg); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatalf("startup did not require the installed CNPG writer guard: %v", err)
+	}
 }

@@ -144,6 +144,13 @@ func (g *CNPGWriterGuard) APIServer() CNPGWriterGuardAPIServer {
 	return g.cfg.APIServer
 }
 
+// CoversWriter checks the native write destination and the observer's audit selector.
+func (g *CNPGWriterGuard) CoversWriter(writer CNPGCreateClientConfig, webhookName string) bool {
+	return g != nil && g.cfg.Namespace == writer.Namespace && g.cfg.Writer == writer.Writer &&
+		g.cfg.APIServer.Origin == writer.Origin && g.cfg.APIServer.SPKISHA256 == writer.ServerSPKISHA256 &&
+		g.cfg.WebhookName == webhookName
+}
+
 // CNPGWriterGuardLeaseProofBody gives the installation signatory its exact
 // domain-separated Ed25519 message. The signatory must enforce the operational
 // fence and collect the native probe before signing.

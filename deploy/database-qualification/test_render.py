@@ -126,23 +126,24 @@ class QualificationRenderTest(unittest.TestCase):
 
     def test_patch_is_revision_checked_exact_dry_run_only_and_idempotent(self):
         hook = self.webhooks["webhooks"][1]
-        hook["matchConditions"] = [{"name": "existing-condition", "expression": "true"}]
         patches = render.webhook_patch(self.enrollment, self.namespace, self.webhooks)
         self.assertEqual(patches[:3], [{"op": "test", "path": "/metadata/uid", "value": uid(7)},
                                       {"op": "test", "path": "/metadata/resourceVersion", "value": "7"},
                                       {"op": "test", "path": "/webhooks/1/name", "value": self.enrollment.webhook_name}])
-        self.assertEqual(patches[3]["path"], "/webhooks/1/matchConditions/-")
-        self.assertEqual(patches[3]["value"]["expression"], "!(" + render.exact_dry_run(self.enrollment) + ")")
-        hook["matchConditions"].append(patches[3]["value"])
+        self.assertEqual(patches[3]["path"], "/webhooks/1/matchConditions")
+        self.assertEqual(patches[3]["value"][0]["expression"], "!(" + render.exact_dry_run(self.enrollment) + ")")
+        hook["matchConditions"] = patches[3]["value"]
         self.assertEqual(render.webhook_patch(self.enrollment, self.namespace, self.webhooks), [])
-        hook["matchConditions"][1]["expression"] = "false"
+        hook["matchConditions"][0]["expression"] = "false"
         with self.assertRaises(render.Invalid):
             render.webhook_patch(self.enrollment, self.namespace, self.webhooks)
 
     def test_patch_refuses_unrelated_or_unprotected_webhook(self):
         for field, value in (("failurePolicy", "Ignore"), ("matchPolicy", "Equivalent"),
                              ("objectSelector", {"matchLabels": {"skip": "1"}}),
+                             ("namespaceSelector", {}),
                              ("namespaceSelector", {"matchExpressions": [{"key": "skip", "operator": "Exists"}]}),
+                             ("matchConditions", [{"name": "existing-condition", "expression": "true"}]),
                              ("rules", []), ("clientConfig", {"url": "https://unused/some-other-path"})):
             with self.subTest(field=field):
                 readback = copy.deepcopy(self.webhooks)
