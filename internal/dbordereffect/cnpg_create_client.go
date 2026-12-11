@@ -24,11 +24,13 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
-const maxCNPGWriterBearerBytes = 16 << 10
+const (
+	maxCNPGWriterBearerBytes    = 16 << 10
+	cnpgUnsentRetirementTimeout = 5 * time.Second
+)
 
-// ErrUnconfirmedCNPGCreate means the client reserved an attempt and could not
-// confirm the native CREATE response. An HTTP error can follow WAL-confirmed
-// admission. Resolve this attempt by independent evidence before proceeding.
+// ErrUnconfirmedCNPGCreate means a reserved attempt has an unresolved native
+// outcome or retirement. Resolve the attempt from independent evidence.
 var ErrUnconfirmedCNPGCreate = fmt.Errorf("%w: CNPG CREATE response unconfirmed", dborderowner.ErrUnavailable)
 
 var cnpgWriterBearer = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
@@ -49,6 +51,10 @@ type ConfirmCNPGAdmissionGuard func(context.Context, NamespaceTarget, WriterIden
 // retries of a pending or retired reservation.
 type ReserveCNPGCreate func(context.Context, dborderowner.EffectIntent, string) error
 
+// RetireCNPGCreate permanently closes the exact unspent attempt in the
+// reservation journal. A nil result confirms the retirement through WAL.
+type RetireCNPGCreate func(context.Context, dborderowner.EffectIntent, string) error
+
 // CNPGCreateClientConfig belongs to the external database owner. The installed
 // writer's RBAC only allows creation of the supported CNPG resources in the
 // enrolled namespace. VerifyNamespace must read the live active namespace UID.
@@ -66,6 +72,7 @@ type CNPGCreateClientConfig struct {
 	ConfirmGuard     ConfirmCNPGAdmissionGuard
 	ResolvePlan      ResolveCreatePlan
 	Reserve          ReserveCNPGCreate
+	Retire           RetireCNPGCreate
 }
 
 type CNPGCreateClient struct {
@@ -79,7 +86,8 @@ func NewCNPGCreateClient(cfg CNPGCreateClientConfig) (*CNPGCreateClient, error) 
 	if err != nil || origin != cfg.Origin || cfg.CAFile == "" || cfg.ServerSPKISHA256 == ([sha256.Size]byte{}) ||
 		cfg.Timeout <= 0 || cfg.Timeout > 30*time.Second ||
 		!observedNamespaceValid(cfg.Namespace) || !principal.MatchString(cfg.Writer.Username) || !jwsv1.ValidJTI(cfg.Writer.UID) ||
-		cfg.Credentials == nil || cfg.VerifyNamespace == nil || cfg.ConfirmGuard == nil || cfg.ResolvePlan == nil || cfg.Reserve == nil {
+		cfg.Credentials == nil || cfg.VerifyNamespace == nil || cfg.ConfirmGuard == nil || cfg.ResolvePlan == nil ||
+		cfg.Reserve == nil || cfg.Retire == nil {
 		return nil, dborderowner.ErrInvalid
 	}
 	endpoint, err := url.Parse(origin)
@@ -169,19 +177,34 @@ func (c *CNPGCreateClient) Create(ctx context.Context, order dborderowner.Effect
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Cache-Control", "no-store")
 	request.Header.Set("Authorization", "Bearer "+token)
-	if err := c.cfg.Reserve(ctx, plan.intent(), attemptID); err != nil {
+	intent := plan.intent()
+	if err := c.cfg.Reserve(ctx, intent, attemptID); err != nil {
 		return bindingPortError(err)
 	}
 	if ctx.Err() != nil {
-		return ErrUnconfirmedCNPGCreate
+		return c.retireUnsent(ctx, intent, attemptID)
 	}
 	freshGuardUntil, err := c.cfg.ConfirmGuard(ctx, target.NamespaceTarget, c.cfg.Writer)
-	if err != nil || ctx.Err() != nil || !time.Now().Before(freshGuardUntil) {
-		return ErrUnconfirmedCNPGCreate
+	if err != nil {
+		return c.retireUnsent(ctx, intent, attemptID)
 	}
 	send, cancelSend := context.WithDeadline(ctx, freshGuardUntil)
 	defer cancelSend()
+	if send.Err() != nil {
+		return c.retireUnsent(ctx, intent, attemptID)
+	}
 	return c.postCreate(request.WithContext(send), target, digest)
+}
+
+func (c *CNPGCreateClient) retireUnsent(ctx context.Context, intent dborderowner.EffectIntent, attemptID string) error {
+	// The reservation is confirmed and the HTTP client has yet to run. Close
+	// the attempt even when the original request or guard deadline expired.
+	retire, cancel := context.WithTimeout(context.WithoutCancel(ctx), cnpgUnsentRetirementTimeout)
+	defer cancel()
+	if err := c.cfg.Retire(retire, intent, attemptID); err != nil || retire.Err() != nil {
+		return ErrUnconfirmedCNPGCreate
+	}
+	return dborderowner.ErrUnavailable
 }
 
 func cnpgCreateSubmissionDigest(target CreateTarget, raw []byte) (string, bool) {

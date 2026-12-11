@@ -147,10 +147,17 @@ func TestCNPGCreateClientDoesNotSendWithoutConfirmedReservation(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
 	defer server.Close()
 	cfg, order := cnpgCreateClientTestConfig(t, server, target, dborderowner.CreateCluster, body)
+	reserve := cfg.Reserve
 	cfg.Reserve = nil
 	if client, err := NewCNPGCreateClient(cfg); client != nil || !errors.Is(err, dborderowner.ErrInvalid) {
 		t.Fatal("writer accepted installation without a reservation authority")
 	}
+	retire := cfg.Retire
+	cfg.Reserve, cfg.Retire = reserve, nil
+	if client, err := NewCNPGCreateClient(cfg); client != nil || !errors.Is(err, dborderowner.ErrInvalid) {
+		t.Fatal("writer accepted installation without a retirement authority")
+	}
+	cfg.Retire = retire
 	cfg.Reserve = func(context.Context, dborderowner.EffectIntent, string) error {
 		return errors.New("private uncertain reservation result")
 	}
@@ -161,18 +168,46 @@ func TestCNPGCreateClientDoesNotSendWithoutConfirmedReservation(t *testing.T) {
 	if err := client.Create(t.Context(), order, target, dborderowner.CreateCluster, body); err != dborderowner.ErrUnavailable || calls.Load() != 0 {
 		t.Fatalf("uncertain reservation returned %v after %d requests", err, calls.Load())
 	}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	cfg.Reserve = func(context.Context, dborderowner.EffectIntent, string) error {
-		cancel()
+}
+
+func TestCNPGCreateClientRetiresUnsentReservationAfterCallerDeadline(t *testing.T) {
+	target := fixtureTarget()
+	body := fixtureBody(target, `{"example":"approved"}`)
+	var calls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+	defer server.Close()
+	cfg, order := cnpgCreateClientTestConfig(t, server, target, dborderowner.CreateCluster, body)
+	var intent dborderowner.EffectIntent
+	var attemptID string
+	reserve := cfg.Reserve
+	cfg.Reserve = func(ctx context.Context, reserved dborderowner.EffectIntent, attempt string) error {
+		if err := reserve(ctx, reserved, attempt); err != nil {
+			return err
+		}
+		intent, attemptID = reserved, attempt
+		<-ctx.Done()
 		return nil
 	}
-	client, err = NewCNPGCreateClient(cfg)
+	retired := false
+	cfg.Retire = func(ctx context.Context, retiredIntent dborderowner.EffectIntent, retiredAttempt string) error {
+		if retiredIntent != intent || retiredAttempt != attemptID || !jwsv1.ValidJTI(retiredAttempt) {
+			t.Fatal("retirement did not close the confirmed reservation")
+		}
+		deadline, bounded := ctx.Deadline()
+		if !bounded || ctx.Err() != nil || deadline.After(time.Now().Add(cnpgUnsentRetirementTimeout)) {
+			t.Fatal("retirement lacks an independent bounded context")
+		}
+		retired = true
+		return nil
+	}
+	client, err := NewCNPGCreateClient(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := client.Create(ctx, order, target, dborderowner.CreateCluster, body); err != ErrUnconfirmedCNPGCreate || calls.Load() != 0 {
-		t.Fatalf("cancellation after reservation returned %v after %d requests", err, calls.Load())
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	if err := client.Create(ctx, order, target, dborderowner.CreateCluster, body); err != dborderowner.ErrUnavailable || !retired || calls.Load() != 0 {
+		t.Fatalf("deadline after reservation returned %v, retired=%v, requests=%d", err, retired, calls.Load())
 	}
 }
 
@@ -185,37 +220,67 @@ func TestCNPGCreateClientRequiresCurrentNativeGuardBeforeSending(t *testing.T) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer server.Close()
-	cfg, order := cnpgCreateClientTestConfig(t, server, target, dborderowner.CreateCluster, body)
+	cfg, _ := cnpgCreateClientTestConfig(t, server, target, dborderowner.CreateCluster, body)
 	cfg.ConfirmGuard = nil
 	if client, err := NewCNPGCreateClient(cfg); client != nil || !errors.Is(err, dborderowner.ErrInvalid) {
 		t.Fatal("native writer accepted an installation without a guard authority")
 	}
-	reports, reservations := 0, 0
-	cfg.ConfirmGuard = func(_ context.Context, namespace NamespaceTarget, writer WriterIdentity) (time.Time, error) {
-		if namespace != target.NamespaceTarget || writer != cfg.Writer {
-			t.Fatal("queried the native guard for another namespace or writer")
-		}
-		reports++
-		if reports == 1 {
-			return time.Now().Add(time.Second), nil
-		}
-		return time.Time{}, dborderowner.ErrDenied
-	}
-	cfg.Reserve = func(context.Context, dborderowner.EffectIntent, string) error {
-		reservations++
-		return nil
-	}
-	client, err := NewCNPGCreateClient(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = client.Create(t.Context(), order, target, dborderowner.CreateCluster, body)
-	if !errors.Is(err, ErrUnconfirmedCNPGCreate) || reports != 2 || reservations != 1 || requests.Load() != 0 {
-		t.Fatalf("guard disappeared after reservation: err=%v guards=%d reservations=%d requests=%d", err, reports, reservations, requests.Load())
-	}
-	err = client.Create(t.Context(), order, target, dborderowner.CreateCluster, body)
-	if !errors.Is(err, dborderowner.ErrUnavailable) || reports != 3 || reservations != 1 || requests.Load() != 0 {
-		t.Fatalf("guard remained withdrawn: err=%v guards=%d reservations=%d requests=%d", err, reports, reservations, requests.Load())
+	for _, tc := range []struct {
+		name      string
+		guardErr  error
+		retireErr error
+		want      error
+	}{
+		{"withdrawn guard", dborderowner.ErrDenied, nil, dborderowner.ErrUnavailable},
+		{"expired guard", nil, nil, dborderowner.ErrUnavailable},
+		{"unconfirmed retirement", dborderowner.ErrDenied, dborderowner.ErrUnavailable, ErrUnconfirmedCNPGCreate},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, order := cnpgCreateClientTestConfig(t, server, target, dborderowner.CreateCluster, body)
+			reports, reservations, retirements := 0, 0, 0
+			cfg.ConfirmGuard = func(_ context.Context, namespace NamespaceTarget, writer WriterIdentity) (time.Time, error) {
+				if namespace != target.NamespaceTarget || writer != cfg.Writer {
+					t.Fatal("queried the native guard for another namespace or writer")
+				}
+				reports++
+				if reports == 1 {
+					return time.Now().Add(time.Second), nil
+				}
+				return time.Now().Add(-time.Second), tc.guardErr
+			}
+			var intent dborderowner.EffectIntent
+			var attemptID string
+			reserve := cfg.Reserve
+			cfg.Reserve = func(ctx context.Context, reserved dborderowner.EffectIntent, attempt string) error {
+				if err := reserve(ctx, reserved, attempt); err != nil {
+					return err
+				}
+				intent, attemptID = reserved, attempt
+				reservations++
+				return nil
+			}
+			cfg.Retire = func(_ context.Context, retiredIntent dborderowner.EffectIntent, retiredAttempt string) error {
+				if retiredIntent != intent || retiredAttempt != attemptID || !jwsv1.ValidJTI(retiredAttempt) {
+					t.Fatal("retirement did not close the confirmed reservation")
+				}
+				retirements++
+				return tc.retireErr
+			}
+			client, err := NewCNPGCreateClient(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = client.Create(t.Context(), order, target, dborderowner.CreateCluster, body)
+			if err != tc.want || reports != 2 || reservations != 1 || retirements != 1 || requests.Load() != 0 {
+				t.Fatalf("guard disappeared after reservation: err=%v guards=%d reservations=%d retirements=%d requests=%d",
+					err, reports, reservations, retirements, requests.Load())
+			}
+			err = client.Create(t.Context(), order, target, dborderowner.CreateCluster, body)
+			if err != dborderowner.ErrUnavailable || reports != 3 || reservations != 1 || retirements != 1 || requests.Load() != 0 {
+				t.Fatalf("guard remained withdrawn: err=%v guards=%d reservations=%d retirements=%d requests=%d",
+					err, reports, reservations, retirements, requests.Load())
+			}
+		})
 	}
 }
 
@@ -337,6 +402,10 @@ func cnpgCreateClientTestConfig(t *testing.T, server *httptest.Server, target Cr
 				return dborderowner.ErrConflict
 			}
 			return nil
+		},
+		Retire: func(context.Context, dborderowner.EffectIntent, string) error {
+			t.Error("unexpected CNPG CREATE retirement")
+			return dborderowner.ErrUnavailable
 		},
 	}, plan.Order
 }
