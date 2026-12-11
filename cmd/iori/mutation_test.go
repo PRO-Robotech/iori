@@ -88,6 +88,17 @@ func TestDeployAndResumePinnedTLSMutation(t *testing.T) {
 			if err != nil || !bytes.Contains(body, []byte(writePrecondition)) {
 				t.Error("mutation did not include the saved precondition")
 			}
+			var request struct {
+				Spec struct {
+					SchemaVersion    string
+					DatabaseRequests []struct{ ID, Class string }
+				}
+			}
+			if err := json.Unmarshal(body, &request); err != nil || request.Spec.SchemaVersion != "2" ||
+				len(request.Spec.DatabaseRequests) != 1 || request.Spec.DatabaseRequests[0].ID != "notes-db" ||
+				request.Spec.DatabaseRequests[0].Class != "postgres-small" {
+				t.Error("YAML declaration lost its database request in the deployed JSON")
+			}
 			if mutations.Add(1) == 1 {
 				firstKey, firstBody = key, body
 				conn, _, err := w.(http.Hijacker).Hijack()
@@ -129,8 +140,15 @@ func TestDeployAndResumePinnedTLSMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFixture(t, filepath.Join(profileDir, "fixture.json"), profileJSON)
-	specPath := filepath.Join(directory, "spec.json")
-	writeFixture(t, specPath, []byte(`{"schemaVersion":"1","components":[{"componentId":"web","kind":"web"}]}`))
+	specPath := filepath.Join(directory, "iori.yaml")
+	writeFixture(t, specPath, []byte(`schemaVersion: "2"
+databaseRequests:
+  - id: notes-db
+    class: postgres-small
+components:
+  - componentId: web
+    kind: web
+`))
 	preconditionPath := filepath.Join(directory, "precondition.json")
 	writeFixture(t, preconditionPath, fmt.Appendf(nil, `{"apiOrigin":%q,"environmentId":%q,"writePrecondition":%q}`, server.URL, environmentID, writePrecondition))
 
