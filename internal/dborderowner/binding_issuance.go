@@ -64,10 +64,10 @@ func (i bindingIssuanceRecord) usableAt(at time.Time) bool {
 	return !at.Before(i.RecordedAt) && at.Before(i.ExpiresAt)
 }
 
-// VerifyBindingIssuePermit checks the installed signed permit and open order
-// before OpenBao credential issuance. The subsequent authenticated record
-// commits the mint result. A repeated check does not reserve a request ID.
-func (f *EffectFence) VerifyBindingIssuePermit(ctx context.Context, permit EffectPermit, request EffectRequest, proof []byte) error {
+// ClaimBindingIssuePermit reserves the exact signed permit and request before
+// the native credential call. Only the first WAL-confirmed claim may mint.
+// An ambiguous claim or mint cannot be retried with either of the same IDs.
+func (f *EffectFence) ClaimBindingIssuePermit(ctx context.Context, permit EffectPermit, request EffectRequest, proof []byte) error {
 	if permit.Intent.Operation != CreateBinding {
 		return ErrInvalid
 	}
@@ -79,25 +79,29 @@ func (f *EffectFence) VerifyBindingIssuePermit(ctx context.Context, permit Effec
 	}
 	ctx, cancel := context.WithDeadline(ctx, permit.ExpiresAt)
 	defer cancel()
-	fingerprint, _, err := f.verifyEffectPermit(ctx, permit, proof)
+	fingerprint, proofDigest, err := f.verifyEffectPermit(ctx, permit, proof)
 	if err != nil {
 		return err
 	}
 	order := permit.Intent.Order
 	_, err = transact(ctx, f.store, pgx.ReadWrite, func(tx pgx.Tx) (struct{}, error) {
-		accepted, frozen, err := f.lockOpenBinding(ctx, tx, permit.Intent, fingerprint)
+		accepted, _, err := f.lockOpenBinding(ctx, tx, permit.Intent, fingerprint)
 		if err != nil {
 			return struct{}{}, err
 		}
-		if !time.Now().Before(permit.ExpiresAt) {
-			return struct{}{}, ErrDenied
-		}
-		_, err = readBindingIssuance(ctx, tx, accepted, frozen, request.RequestID)
-		if err == nil {
-			return struct{}{}, ErrConflict
-		}
-		if !errors.Is(err, ErrNotFound) {
+		const insert = `INSERT INTO iori_db_order.effect_binding_claims (` + scopeColumns + `, attempt_id,
+			provider_plan_digest, binding_payload_digest, request_id, permit_id, permit_proof_digest, permit_expires_at)
+			SELECT $1,$2,$3,$4,$5,$6::text::uuid,$7,$8,$9::text::uuid,$10::text::uuid,$11,$12::timestamptz
+			WHERE pg_catalog.clock_timestamp() < $12::timestamptz
+			ON CONFLICT DO NOTHING`
+		args := append(attemptArgs(accepted), fingerprint, permit.Intent.BindingPayloadDigest, request.RequestID,
+			permit.ID, proofDigest, permit.ExpiresAt)
+		inserted, err := tx.Exec(ctx, insert, args...)
+		if err != nil {
 			return struct{}{}, err
+		}
+		if inserted.RowsAffected() != 1 {
+			return struct{}{}, ErrConflict
 		}
 		return struct{}{}, nil
 	})
@@ -146,6 +150,9 @@ func (f *EffectFence) RecordBindingIssuance(ctx context.Context, issuance Bindin
 		}
 		if issuance.IssuedAt.Before(frozen.FrozenAt) || !time.Now().Before(issuance.ExpiresAt) {
 			return BindingIssuance{}, ErrDenied
+		}
+		if err := requireBindingIssueClaim(ctx, tx, accepted, issuance); err != nil {
+			return BindingIssuance{}, err
 		}
 		const insert = `INSERT INTO iori_db_order.effect_binding_issuances (` + scopeColumns + `, attempt_id,
 			provider_plan_digest, target_digest, plan_digest, principal, principal_uid, binding_payload_digest,
@@ -239,8 +246,28 @@ func readBindingIssuance(ctx context.Context, tx pgx.Tx, accepted AcceptedOrder,
 		record.RecordedAt.Before(record.IssuedAt) || !record.RecordedAt.Before(record.ExpiresAt) {
 		return bindingIssuanceRecord{}, ErrUnavailable
 	}
+	if err := requireBindingIssueClaim(ctx, tx, accepted, record.BindingIssuance); err != nil {
+		return bindingIssuanceRecord{}, ErrUnavailable
+	}
 	record.IssuedAt, record.ExpiresAt, record.RecordedAt = record.IssuedAt.UTC(), record.ExpiresAt.UTC(), record.RecordedAt.UTC()
 	return record, nil
+}
+
+func requireBindingIssueClaim(ctx context.Context, tx pgx.Tx, accepted AcceptedOrder, issuance BindingIssuance) error {
+	const query = `SELECT EXISTS (SELECT FROM iori_db_order.effect_binding_claims WHERE ` + attemptPredicate + `
+		AND request_id = $7::text::uuid AND permit_id = $8::text::uuid AND permit_proof_digest = $9
+		AND provider_plan_digest = $10 AND binding_payload_digest = $11
+		AND claimed_at <= $12::timestamptz AND $13::timestamptz <= permit_expires_at)`
+	args := append(attemptArgs(accepted), issuance.RequestID, issuance.PermitID, issuance.PermitProofDigest,
+		issuance.Intent.ProviderPlanDigest, issuance.Intent.BindingPayloadDigest, issuance.IssuedAt, issuance.ExpiresAt)
+	var matched bool
+	if err := tx.QueryRow(ctx, query, args...).Scan(&matched); err != nil {
+		return err
+	}
+	if !matched {
+		return ErrDenied
+	}
+	return nil
 }
 
 func (f *EffectFence) lockOpenBinding(ctx context.Context, tx pgx.Tx, intent EffectIntent, fingerprint string) (AcceptedOrder, FrozenEffectPlan, error) {

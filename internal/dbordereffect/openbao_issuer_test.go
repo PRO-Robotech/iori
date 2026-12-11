@@ -17,6 +17,7 @@ import (
 
 type testBindingIssuanceJournal struct {
 	permitChecked bool
+	mintCalls     int
 	confirmed     bool
 	verification  func(context.Context, dborderowner.BindingIssuance, []byte) (bool, error)
 	verifyError   error
@@ -25,7 +26,7 @@ type testBindingIssuanceJournal struct {
 	proof         []byte
 }
 
-func (j *testBindingIssuanceJournal) VerifyBindingIssuePermit(_ context.Context, permit dborderowner.EffectPermit,
+func (j *testBindingIssuanceJournal) ClaimBindingIssuePermit(_ context.Context, permit dborderowner.EffectPermit,
 	request dborderowner.EffectRequest, proof []byte,
 ) error {
 	if j.verifyError != nil {
@@ -33,6 +34,9 @@ func (j *testBindingIssuanceJournal) VerifyBindingIssuePermit(_ context.Context,
 	}
 	if permit.Intent != request.Intent || permit.RequestID != request.RequestID || string(proof) != "signed permit" {
 		return dborderowner.ErrDenied
+	}
+	if j.permitChecked {
+		return dborderowner.ErrConflict
 	}
 	j.permitChecked = true
 	return nil
@@ -83,6 +87,7 @@ func setupOpenBaoBindingIssuer(t *testing.T) (*OpenBaoBindingIssuer, *testBindin
 			if !journal.permitChecked {
 				t.Fatal("mint happened before verified permit")
 			}
+			journal.mintCalls++
 			now := time.Now().UTC().Truncate(time.Microsecond)
 			issuance := OpenBaoBindingIssuance{Query: OpenBaoBindingIssuanceQuery{Source: audit, Claim: claim},
 				AccessorHash: testAuditHash("a"), CorrelationHash: testAuditHash("b"), IssuedAt: now, ExpiresAt: now.Add(time.Second)}
@@ -127,8 +132,8 @@ func TestOpenBaoBindingIssuerReleasesOnlyWALConfirmedToken(t *testing.T) {
 	if accepted, err := journal.verification(t.Context(), tampered, journal.proof); accepted || err != nil {
 		t.Fatal("changed record accepted with original signature")
 	}
-	if result, err := issuer.IssueCredential(t.Context(), claim, signed); !errors.Is(err, dborderowner.ErrConflict) || result.Token != "" {
-		t.Fatal("second request released a token despite immutable journal")
+	if result, err := issuer.IssueCredential(t.Context(), claim, signed); !errors.Is(err, dborderowner.ErrConflict) || result.Token != "" || journal.mintCalls != 1 {
+		t.Fatal("second request minted a token despite immutable claim")
 	}
 }
 
@@ -153,6 +158,12 @@ func TestOpenBaoBindingIssuerWithholdsTokenOnRejectOrUncertainWAL(t *testing.T) 
 			}
 			if credential, err := issuer.IssueCredential(t.Context(), claim, signed); err == nil || credential.Token != "" || journal.confirmed {
 				t.Fatalf("unconfirmed token released: %v", err)
+			}
+			if journal.mintCalls != 0 {
+				result, err := issuer.IssueCredential(t.Context(), claim, signed)
+				if !errors.Is(err, dborderowner.ErrConflict) || result.Token != "" || journal.mintCalls != 1 {
+					t.Fatal("uncertain issuance could mint again with the same claim")
+				}
 			}
 		})
 	}

@@ -62,11 +62,12 @@ func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	bindingPermit := effectPermit(order, CreateBinding, 130)
+	bindingPermit.ExpiresAt = time.Now().UTC().Add(29 * time.Second).Truncate(time.Microsecond)
 	bindingRequest := EffectRequest{Intent: bindingPermit.Intent, RequestID: bindingPermit.RequestID}
 	if _, err := gate.Consume(ctx, bindingPermit, bindingRequest, fixtureProof("permit", bindingPermit)); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("permitted binding before CNPG outcomes: %v", err)
 	}
-	if err := gate.VerifyBindingIssuePermit(ctx, bindingPermit, bindingRequest, fixtureProof("permit", bindingPermit)); !errors.Is(err, ErrNotFound) {
+	if err := gate.ClaimBindingIssuePermit(ctx, bindingPermit, bindingRequest, fixtureProof("permit", bindingPermit)); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("allowed credential mint before CNPG outcomes: %v", err)
 	}
 	resolve := func(index int, operation EffectOperation) {
@@ -121,15 +122,77 @@ func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
 	if _, err := gate.Consume(ctx, bindingPermit, bindingRequest, fixtureProof("permit", bindingPermit)); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("permitted binding without durable issuance: %v", err)
 	}
-	if err := gate.VerifyBindingIssuePermit(ctx, bindingPermit, bindingRequest, []byte("self-issued permit")); !errors.Is(err, ErrDenied) {
+	if err := gate.ClaimBindingIssuePermit(ctx, bindingPermit, bindingRequest, []byte("self-issued permit")); !errors.Is(err, ErrDenied) {
 		t.Fatalf("accepted an unauthenticated mint permit: %v", err)
 	}
-	if err := gate.VerifyBindingIssuePermit(ctx, bindingPermit, bindingRequest, fixtureProof("permit", bindingPermit)); err != nil {
-		t.Fatalf("denied authenticated mint after resource pin: %v", err)
-	}
-	issuance := effectTestIssuance(bindingPermit)
 	record := func(value BindingIssuance) (BindingIssuance, error) {
 		return gate.RecordBindingIssuance(ctx, value, fixtureProof("issuance", value))
+	}
+	if _, err := record(effectTestIssuance(bindingPermit)); !errors.Is(err, ErrDenied) {
+		t.Fatalf("accepted evidence without a committed mint claim: %v", err)
+	}
+	mintClaim := func(permit EffectPermit) error {
+		request := EffectRequest{Intent: permit.Intent, RequestID: permit.RequestID}
+		return gate.ClaimBindingIssuePermit(ctx, permit, request, fixtureProof("permit", permit))
+	}
+	uncertainClaim := effectPermit(order, CreateBinding, 136)
+	wal.unavailable.Store(true)
+	err = mintClaim(uncertainClaim)
+	wal.unavailable.Store(false)
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("granted mint after uncertain WAL: %v", err)
+	}
+	if err := mintClaim(uncertainClaim); !errors.Is(err, ErrConflict) {
+		t.Fatalf("regranted an indeterminate claim after it committed: %v", err)
+	}
+
+	start := make(chan struct{})
+	claims := make(chan error, 2)
+	for range 2 {
+		go func() {
+			<-start
+			claims <- mintClaim(bindingPermit)
+		}()
+	}
+	close(start)
+	winners := 0
+	for range 2 {
+		switch err := <-claims; err {
+		case nil:
+			winners++
+		case ErrConflict:
+		default:
+			t.Fatalf("unexpected concurrent mint claim result: %v", err)
+		}
+	}
+	if winners != 1 {
+		t.Fatalf("concurrent mint claims authorized %d mints, want one", winners)
+	}
+	alternate := bindingPermit
+	alternate.ID = effectTestUID(140)
+	if err := mintClaim(alternate); !errors.Is(err, ErrConflict) {
+		t.Fatalf("accepted a new permit for an already claimed request: %v", err)
+	}
+	alternate = bindingPermit
+	alternate.RequestID = effectTestUID(141)
+	if err := mintClaim(alternate); !errors.Is(err, ErrConflict) {
+		t.Fatalf("accepted a new request for an already claimed permit: %v", err)
+	}
+	issuance := effectTestIssuance(bindingPermit)
+	mismatched := issuance
+	mismatched.PermitProofDigest = digest([]byte("different signed permit"))
+	if _, err := record(mismatched); !errors.Is(err, ErrDenied) {
+		t.Fatalf("accepted issuance for another signed proof: %v", err)
+	}
+	mismatched = issuance
+	mismatched.Intent.BindingPayloadDigest = digest([]byte("different binding payload"))
+	if _, err := record(mismatched); !errors.Is(err, ErrDenied) {
+		t.Fatalf("accepted issuance for another binding body: %v", err)
+	}
+	mismatched = issuance
+	mismatched.ExpiresAt = bindingPermit.ExpiresAt.Add(time.Microsecond)
+	if _, err := record(mismatched); !errors.Is(err, ErrDenied) {
+		t.Fatalf("accepted issuance beyond the claimed permit: %v", err)
 	}
 	if _, err := gate.RecordBindingIssuance(ctx, issuance, []byte("self-issued credential evidence")); !errors.Is(err, ErrDenied) {
 		t.Fatalf("accepted unauthenticated issuance evidence: %v", err)
@@ -156,7 +219,7 @@ func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
 	if _, err := alternateAuthority.RecordBindingIssuance(ctx, issuance, fixtureProof("another authenticated issuance proof", issuance)); !errors.Is(err, ErrConflict) {
 		t.Fatalf("replaced the original credential authority proof: %v", err)
 	}
-	if err := gate.VerifyBindingIssuePermit(ctx, bindingPermit, bindingRequest, fixtureProof("permit", bindingPermit)); !errors.Is(err, ErrConflict) {
+	if err := gate.ClaimBindingIssuePermit(ctx, bindingPermit, bindingRequest, fixtureProof("permit", bindingPermit)); !errors.Is(err, ErrConflict) {
 		t.Fatalf("permitted mint replay for an already recorded request: %v", err)
 	}
 	if _, err := peer.pool.Exec(ctx, `SELECT request_id FROM iori_db_order.effect_binding_issuances`); err == nil {
@@ -185,7 +248,7 @@ func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
 	otherBindingPermit := effectPermit(order, CreateBinding, 132)
 	otherBindingPermit.Intent.BindingPayloadDigest = digest([]byte("replacement credential body"))
 	otherRequest := EffectRequest{Intent: otherBindingPermit.Intent, RequestID: otherBindingPermit.RequestID}
-	if err := gate.VerifyBindingIssuePermit(ctx, otherBindingPermit, otherRequest, fixtureProof("permit", otherBindingPermit)); err != nil {
+	if err := gate.ClaimBindingIssuePermit(ctx, otherBindingPermit, otherRequest, fixtureProof("permit", otherBindingPermit)); err != nil {
 		t.Fatalf("denied a fresh request before any dispatch: %v", err)
 	}
 	otherIssuance := effectTestIssuance(otherBindingPermit)

@@ -233,7 +233,7 @@ func OpenEffectFence(ctx context.Context, registry *Store, verifiers EffectVerif
 		return nil, ErrInvalid
 	}
 	const query = `SELECT pg_catalog.pg_has_role(session_user, 'iori_db_order_effect_runtime', 'USAGE')
-		AND (SELECT count(*) = 5 AND bool_and(r.relkind = 'r' AND r.relpersistence = 'p'
+		AND (SELECT count(*) = 6 AND bool_and(r.relkind = 'r' AND r.relpersistence = 'p'
 			AND r.relrowsecurity AND r.relforcerowsecurity
 			AND pg_catalog.has_table_privilege(session_user, r.oid, 'SELECT')
 			AND NOT EXISTS (SELECT FROM pg_catalog.pg_roles AS role
@@ -247,7 +247,7 @@ func OpenEffectFence(ctx context.Context, registry *Store, verifiers EffectVerif
 				AND pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) = pg_catalog.pg_get_expr(p.polqual, p.polrelid))
 				FROM pg_catalog.pg_policy AS p WHERE p.polrelid = r.oid))
 			FROM pg_catalog.pg_class AS r JOIN pg_catalog.pg_namespace AS n ON n.oid = r.relnamespace
-			WHERE n.nspname = 'iori_db_order' AND r.relname IN ('effect_plans','effect_dispatches','effect_resolutions','effect_closures','effect_binding_issuances'))`
+			WHERE n.nspname = 'iori_db_order' AND r.relname IN ('effect_plans','effect_dispatches','effect_resolutions','effect_closures','effect_binding_claims','effect_binding_issuances'))`
 	var allowed bool
 	if err := registry.pool.QueryRow(ctx, query).Scan(&allowed); err != nil || !allowed || ctx.Err() != nil {
 		return nil, ErrUnavailable

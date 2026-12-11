@@ -36,7 +36,7 @@ type OpenBaoBindingIssuerConfig struct {
 }
 
 type bindingIssuanceJournal interface {
-	VerifyBindingIssuePermit(context.Context, dborderowner.EffectPermit, dborderowner.EffectRequest, []byte) error
+	ClaimBindingIssuePermit(context.Context, dborderowner.EffectPermit, dborderowner.EffectRequest, []byte) error
 	RecordBindingIssuance(context.Context, dborderowner.BindingIssuance, []byte) (dborderowner.BindingIssuance, error)
 	FindBindingIssuance(context.Context, dborderowner.EffectOrder, string) (dborderowner.BindingIssuance, error)
 }
@@ -89,7 +89,7 @@ func (i *OpenBaoBindingIssuer) IssueCredential(ctx context.Context, claim OpenBa
 	defer cancel()
 	proof := bytes.Clone(signed.Proof)
 	defer clear(proof)
-	if err := i.journal.VerifyBindingIssuePermit(ctx, permit, claim.Request, proof); err != nil || ctx.Err() != nil {
+	if err := i.journal.ClaimBindingIssuePermit(ctx, permit, claim.Request, proof); err != nil || ctx.Err() != nil {
 		return OpenBaoBindingCredential{}, bindingPortError(err)
 	}
 	started := time.Now().UTC().Truncate(time.Microsecond)

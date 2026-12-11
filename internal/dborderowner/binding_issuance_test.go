@@ -13,11 +13,15 @@ import (
 
 func effectTestIssuance(permit EffectPermit) BindingIssuance {
 	now := time.Now().UTC().Truncate(time.Microsecond)
+	expiresAt := now.Add(maxBindingIssuanceLifetime)
+	if permit.ExpiresAt.Before(expiresAt) {
+		expiresAt = permit.ExpiresAt
+	}
 	return BindingIssuance{Intent: permit.Intent, RequestID: permit.RequestID, PermitID: permit.ID,
 		PermitProofDigest: digest(fixtureProof("permit", permit)), SourceDigest: digest([]byte("enrolled audit source")),
 		AccessorHash:    "hmac-" + digest([]byte("accessor "+permit.RequestID)),
 		CorrelationHash: "hmac-" + digest([]byte("correlation "+permit.RequestID)),
-		IssuedAt:        now, ExpiresAt: now.Add(maxBindingIssuanceLifetime)}
+		IssuedAt:        now, ExpiresAt: expiresAt}
 }
 
 func TestBindingIssuanceShapeAndUseWindow(t *testing.T) {
