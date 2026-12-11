@@ -87,6 +87,42 @@ The JSON Patch tests the webhook UID and resourceVersion and preserves existing 
 
 For native acceptance, use the enrolled qualifier's exact dry-run client and check its successful `ResponseComplete` audit event for `$(python3 render.py names "$stage/enrollment.json" | jq -er .auditAnnotation)` with the enrolled ServiceAccount UID as the value. This marker comes from the successfully evaluated policy and can be pinned by the trusted capture adapter alongside the owner request and response evidence. Verify a wrong resource name remains denied using Kubernetes dry-run. Preserve the policy readback and native audit from the selected cluster separately from local renderer checks. [Admission policy audit annotations](https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/#audit-annotations)
 
+## Install a signed approval
+
+Apply `qualification.sql` from the external registry after `effects.sql`.
+Enroll a separate login with the `iori_db_order_qualification` role and the
+exact Installation, Account, Project, Application and Environment. The
+installer uses that login to read the accepted order, the frozen plan state
+and the close state in one WAL-confirmed snapshot. Give the controller and
+WAL connections separate mTLS identities. [Registry enrollment](../../internal/dborderowner/README.md)
+
+Use [the installer configuration](installer.example.json) as a template. Pin
+the direct Kubernetes API serving key and the UID of an immutable ConfigMap in
+the CNPG infrastructure namespace. Its `profile.json` contains the enrolled
+`CNPGOrderPlanProfile`. The installer derives the admission profile digest
+from the active namespace and actual installed Kubernetes objects. Give its
+read-only credential named `get` on the namespace, ConfigMap, qualifier and
+writer ServiceAccounts, guard Policy, Binding, Role and RoleBinding, the
+configured Iori and CNPG webhooks, the three CNPG CRDs and the enrolled
+operator Deployment. The installation operator owns the complete set of
+admission rules that can modify or deny the qualified requests.
+
+The qualification signer produces the canonical signed artifact. Deliver it
+as an owner-only file. Install with the approval and capture public keys,
+encoded as unpadded base64url Ed25519 keys. Run as the owner of the private
+approval directory. The native writer mounts the directory read-only.
+
+```bash
+iori-admin database-qualification install \
+  --config /etc/iori/qualification/installer.json \
+  --evidence /run/iori/qualification/signed-order-approval.json
+```
+
+The installer rereads the live target, profile and registry and checks the
+capture and approval signatures. A successful run records the evidence and
+then makes the corresponding approval available to the native writer. A
+retry uses the same signed artifact.
+
 ## Offline checks
 
 ```sh

@@ -30,6 +30,7 @@ const (
   iori-admin vault-intent close --env ID --intent ID --reason CODE --ticket ID --idempotency-key KEY
     --api-url HTTPS_ORIGIN --peer-uri SPIFFE_URI --ca-file PATH
     --client-cert-file PATH --client-key-file PATH --token-file PATH
+  iori-admin database-qualification install --config PATH --evidence PATH
 
 Reasons: initiator_unavailable, outcome_unverifiable, incident_stop.`
 
@@ -53,6 +54,9 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) != 0 && args[0] == "database-qualification" {
+		return runDatabaseQualification(ctx, args[1:], stdout, stderr)
+	}
 	opts, err := parseOptions(args)
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(stdout, usage)

@@ -33,6 +33,17 @@ func TestCNPGOrderQualifierInstallsExactEvidenceAndApproval(t *testing.T) {
 	if _, err := f.renderer.Load(t.Context(), f.draft.Order); !errors.Is(err, dborderowner.ErrUnavailable) {
 		t.Fatalf("qualification unexpectedly installed an approval: %v", err)
 	}
+	wire, err := EncodeCNPGQualifiedOrderApproval(qualification)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qualification, err = DecodeCNPGQualifiedOrderApproval(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeCNPGQualifiedOrderApproval(append(append([]byte(nil), wire...), '\n')); !errors.Is(err, dborderowner.ErrInvalid) {
+		t.Fatalf("accepted noncanonical qualification wire: %v", err)
+	}
 	for range 2 {
 		if err := f.installer.Install(t.Context(), qualification); err != nil {
 			t.Fatal(err)
@@ -43,7 +54,7 @@ func TestCNPGOrderQualifierInstallsExactEvidenceAndApproval(t *testing.T) {
 	}
 	evidencePath := filepath.Join(f.renderer.directory, f.draft.ApprovalFile+".evidence")
 	stored, err := os.ReadFile(evidencePath)
-	if err != nil || !bytes.Contains(stored, []byte(qualification.Captures[0].Capture.AuditID)) {
+	if err != nil || !bytes.Equal(stored, wire) {
 		t.Fatal("signed native evidence was not installed beside the approval")
 	}
 	second, err := f.qualifier.Qualify(t.Context(), f.draft.Order)
