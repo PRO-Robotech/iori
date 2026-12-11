@@ -159,12 +159,39 @@ func TestContainerdMetadataPinsPeerAndDeadline(t *testing.T) {
 		t.Cleanup(func() { _ = reader.Close() })
 		ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
 		defer cancel()
+		wantDeadline, _ := ctx.Deadline()
+		var readDeadline time.Time
+		stream := &containerdMetadataDeadlineStream{}
+		readContent := reader.readContent
+		reader.readContent = func(ctx context.Context, req *content.ReadContentRequest, opts ...grpc.CallOption) (content.Content_ReadClient, error) {
+			readDeadline, _ = ctx.Deadline()
+			client, err := readContent(ctx, req, opts...)
+			if err != nil {
+				return nil, err
+			}
+			stream.Content_ReadClient = client
+			return stream, nil
+		}
 		got, err := reader.Observe(ctx, fixture.runtime, fixture.expected)
-		if !errors.Is(err, ErrRuntimeUnavailable) || !errors.Is(ctx.Err(), context.DeadlineExceeded) ||
-			got != (ContainerdMetadataObservation{}) || fixture.calls.Load() != 3 {
-			t.Fatalf("observation = %+v, calls = %d, error = %v, context = %v", got, fixture.calls.Load(), err, ctx.Err())
+		if !errors.Is(err, ErrRuntimeUnavailable) || got != (ContainerdMetadataObservation{}) || fixture.calls.Load() != 3 {
+			t.Fatalf("observation = %+v, calls = %d, error = %v", got, fixture.calls.Load(), err)
+		}
+		// gRPC and the caller can observe the same deadline in different orders.
+		if !readDeadline.Equal(wantDeadline) || status.Code(stream.recvErr) != codes.DeadlineExceeded {
+			t.Fatalf("content deadline = %v, want %v, receive error = %v", readDeadline, wantDeadline, stream.recvErr)
 		}
 	})
+}
+
+type containerdMetadataDeadlineStream struct {
+	content.Content_ReadClient
+	recvErr error
+}
+
+func (s *containerdMetadataDeadlineStream) Recv() (*content.ReadContentResponse, error) {
+	reply, err := s.Content_ReadClient.Recv()
+	s.recvErr = err
+	return reply, err
 }
 
 func TestContainerdMetadataObservesTheExactCreatedContainerBeforeTaskCreation(t *testing.T) {
