@@ -92,23 +92,31 @@ type CNPGOrderPlan struct {
 }
 
 func NewCNPGOrderPlanRenderer(cfg CNPGOrderPlanConfig) (*CNPGOrderPlanRenderer, error) {
-	p := cfg.Profile
+	profileDigest, err := CNPGOrderPlanProfileDigest(cfg.Profile)
+	if err != nil || !filepath.IsAbs(cfg.ApprovedDirectory) || filepath.Clean(cfg.ApprovedDirectory) != cfg.ApprovedDirectory ||
+		len(cfg.ApprovalKey) != ed25519.PublicKeySize || bytes.Equal(cfg.ApprovalKey, make([]byte, ed25519.PublicKeySize)) {
+		return nil, dborderowner.ErrInvalid
+	}
+	return &CNPGOrderPlanRenderer{profile: cfg.Profile, profileDigest: profileDigest,
+		directory: cfg.ApprovedDirectory, approvalKey: bytes.Clone(cfg.ApprovalKey)}, nil
+}
+
+// CNPGOrderPlanProfileDigest fingerprints the complete canonical profile used
+// by a renderer or independently observed by the qualification authority.
+func CNPGOrderPlanProfileDigest(p CNPGOrderPlanProfile) (string, error) {
 	operatorTag, operatorOK := cnpgOrderPlanImageTag(p.OperatorImage)
 	postgresTag, postgresOK := cnpgOrderPlanImageTag(p.PostgresImage)
 	if !observedNamespaceValid(p.Namespace) || !principal.MatchString(p.Writer.Username) || !jwsv1.ValidJTI(p.Writer.UID) ||
 		!operatorOK || operatorTag != cnpgOrderPlanVersion || !postgresOK || !cnpgPostgresImageTag.MatchString(postgresTag) ||
 		!workloaddelivery.ValidMaterialDigest(p.AdmissionProfileDigest) || !objectName(p.StorageClass) || p.StorageGiB == 0 ||
-		p.CPURequestMilli == 0 || p.CPULimitMilli < p.CPURequestMilli || p.MemoryRequestMiB == 0 || p.MemoryLimitMiB < p.MemoryRequestMiB ||
-		!filepath.IsAbs(cfg.ApprovedDirectory) || filepath.Clean(cfg.ApprovedDirectory) != cfg.ApprovedDirectory ||
-		len(cfg.ApprovalKey) != ed25519.PublicKeySize || bytes.Equal(cfg.ApprovalKey, make([]byte, ed25519.PublicKeySize)) {
-		return nil, dborderowner.ErrInvalid
+		p.CPURequestMilli == 0 || p.CPULimitMilli < p.CPURequestMilli || p.MemoryRequestMiB == 0 || p.MemoryLimitMiB < p.MemoryRequestMiB {
+		return "", dborderowner.ErrInvalid
 	}
 	encoded, err := json.Marshal(p)
 	if err != nil {
-		return nil, dborderowner.ErrInvalid
+		return "", dborderowner.ErrInvalid
 	}
-	return &CNPGOrderPlanRenderer{profile: p, profileDigest: domainDigest("iori/database/cnpg/postgres-small-profile/v1", encoded),
-		directory: cfg.ApprovedDirectory, approvalKey: bytes.Clone(cfg.ApprovalKey)}, nil
+	return domainDigest("iori/database/cnpg/postgres-small-profile/v1", encoded), nil
 }
 
 func cnpgOrderPlanImageTag(image string) (string, bool) {

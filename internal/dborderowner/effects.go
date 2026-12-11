@@ -242,12 +242,15 @@ func OpenEffectFence(ctx context.Context, registry *Store, verifiers EffectVerif
 				WHERE pg_catalog.pg_has_role(session_user, role.oid, 'MEMBER')
 				AND (role.oid = r.relowner OR pg_catalog.has_table_privilege(role.oid, r.oid, 'UPDATE, DELETE, TRUNCATE, TRIGGER')
 					OR pg_catalog.has_any_column_privilege(role.oid, r.oid, 'UPDATE')))
-			AND (SELECT count(*) = 1 AND bool_and(p.polname = 'scoped_runtime' AND p.polcmd = '*' AND p.polpermissive
-				AND p.polroles = ARRAY[('iori_db_order_effect_runtime'::pg_catalog.regrole)::oid]
-				AND pg_catalog.pg_get_expr(p.polqual, p.polrelid) =
-					'iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id)'
-				AND pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) = pg_catalog.pg_get_expr(p.polqual, p.polrelid))
-					FROM pg_catalog.pg_policy AS p WHERE p.polrelid = r.oid)
+			AND (SELECT count(*) FILTER (WHERE p.polname <> 'scoped_qualification') = 1
+				AND bool_and(p.polpermissive
+					AND pg_catalog.pg_get_expr(p.polqual, p.polrelid) =
+						'iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id)'
+					AND ((p.polname = 'scoped_runtime' AND p.polcmd = '*'
+						AND p.polroles = ARRAY[('iori_db_order_effect_runtime'::pg_catalog.regrole)::oid]
+						AND pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) = pg_catalog.pg_get_expr(p.polqual, p.polrelid))
+						OR (r.relname IN ('effect_plans','effect_closures') AND (` + qualificationPolicy + `))))
+				FROM pg_catalog.pg_policy AS p WHERE p.polrelid = r.oid)
 			AND NOT EXISTS (
 					SELECT FROM (VALUES
 						('effect_binding_claims', 'u', ARRAY['installation_id','request_id']),

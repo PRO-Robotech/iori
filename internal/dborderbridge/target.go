@@ -45,11 +45,14 @@ func sourceOrder(admission dborderowner.Admission) SourceOrder {
 
 // Discover returns immutable order candidates from the exact current target.
 func (c *Coordinator) Discover(ctx context.Context) ([]SourceOrder, error) {
+	return discoverTarget(ctx, c.config.Targets, c.config.Scope, c.config.ControllerID)
+}
+
+func discoverTarget(ctx context.Context, targets TargetReader, scope dborderowner.Scope, controller string) ([]SourceOrder, error) {
 	if ctx.Err() != nil {
 		return nil, dborderowner.ErrUnavailable
 	}
-	address := c.config.Scope.Address
-	target, err := c.config.Targets.GetTarget(ctx, address.EnvironmentID)
+	target, err := targets.GetTarget(ctx, scope.Address.EnvironmentID)
 	if ctx.Err() != nil {
 		return nil, dborderowner.ErrUnavailable
 	}
@@ -61,7 +64,7 @@ func (c *Coordinator) Discover(ctx context.Context) ([]SourceOrder, error) {
 			return nil, dborderowner.ErrUnavailable
 		}
 	}
-	return projectTarget(target, c.config.Scope, "service_account:"+c.config.ControllerID)
+	return projectTarget(target, scope, "service_account:"+controller)
 }
 
 func projectTarget(target *ioriv1.ControllerTarget, scope dborderowner.Scope, subject string) ([]SourceOrder, error) {

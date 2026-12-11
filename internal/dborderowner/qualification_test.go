@@ -1,0 +1,149 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package dborderowner
+
+import (
+	"context"
+	_ "embed"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+//go:embed qualification.sql
+var qualificationSQL string
+
+func TestDatabaseOrderQualificationPostgres(t *testing.T) {
+	ctx := t.Context()
+	owner, peer, verifiers, wal, scope := effectFenceFixture(t)
+	operatorConfig := owner.pool.Config()
+	operatorConfig.ConnConfig.User = "iori_dl01_admin"
+	operatorConfig.AfterConnect = nil
+	operator, err := pgxpool.NewWithConfig(ctx, operatorConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(operator.Close)
+	execute := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := operator.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const login = "iori_database_order_qualification_test_login"
+	execute(`CREATE ROLE iori_db_order_qualification NOLOGIN`)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := operator.Exec(ctx, `DROP POLICY IF EXISTS scoped_qualification ON iori_db_order.orders;
+			DROP POLICY IF EXISTS scoped_qualification ON iori_db_order.effect_plans;
+			DROP POLICY IF EXISTS scoped_qualification ON iori_db_order.effect_closures;
+			DROP OWNED BY iori_db_order_qualification;
+			DROP ROLE IF EXISTS `+login+`; DROP ROLE iori_db_order_qualification`, pgx.QueryExecModeSimpleProtocol); err != nil {
+			t.Error(err)
+		}
+	})
+	execute(qualificationSQL, pgx.QueryExecModeSimpleProtocol)
+	execute(`CREATE ROLE ` + login + ` LOGIN IN ROLE iori_db_order_qualification`)
+	execute(`INSERT INTO iori_db_order.runtime_scopes (login_oid, login_name, `+scopeColumns+`)
+		SELECT oid, rolname, $1, $2, $3, $4, $5 FROM pg_catalog.pg_roles WHERE rolname = $6`,
+		append(scopeArgs(scope), login)...)
+
+	writer, err := Open(ctx, owner.pool.Config(), owner.config, wal)
+	if err != nil {
+		t.Fatalf("existing writer rejected after enrollment: %v", err)
+	}
+	t.Cleanup(writer.Close)
+	gate, err := OpenEffectFence(ctx, writer, verifiers)
+	if err != nil {
+		t.Fatalf("existing fence rejected after enrollment: %v", err)
+	}
+	metadataConfig := operatorConfig.Copy()
+	metadataConfig.ConnConfig.User = "iori_database_order_fixture_metadata_login"
+	metadata, err := OpenMetadataReader(ctx, metadataConfig, owner.config, wal)
+	if err != nil {
+		t.Fatalf("existing metadata reader rejected after enrollment: %v", err)
+	}
+	t.Cleanup(metadata.Close)
+	for _, wrong := range []*pgxpool.Config{writer.pool.Config(), metadataConfig} {
+		if r, err := OpenQualificationReader(ctx, wrong, scope, wal); r != nil || !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("qualification opened with another role: %v", err)
+		}
+	}
+	readerConfig := operatorConfig.Copy()
+	readerConfig.ConnConfig.User = login
+	if r, err := OpenQualificationReader(ctx, readerConfig, peer.config.Scope, wal); r != nil || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("qualification opened outside enrolled scope: %v", err)
+	}
+	reader, err := OpenQualificationReader(ctx, readerConfig, scope, wal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(reader.Close)
+
+	order := acceptEffectOrder(t, writer, scope, "primary", 1)
+	accepted, err := writer.Find(ctx, order.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertState := func(frozen, closed bool) {
+		t.Helper()
+		state, err := reader.Read(ctx, order)
+		want := QualificationOrder{Accepted: accepted.Accepted, Frozen: frozen, Closed: closed}
+		if state != want || err != nil {
+			t.Fatalf("want %+v, got %+v (%v)", want, state, err)
+		}
+	}
+	assertState(false, false)
+	if _, err := gate.FreezePlan(ctx, order); err != nil {
+		t.Fatal(err)
+	}
+	assertState(true, false)
+	if _, err := gate.Close(ctx, order, fixtureProof("close", order)); err != nil {
+		t.Fatal(err)
+	}
+	assertState(true, true)
+
+	closedBeforeFreeze := acceptEffectOrder(t, writer, scope, "closed-before-freeze", 10)
+	if _, err := gate.Close(ctx, closedBeforeFreeze, fixtureProof("close", closedBeforeFreeze)); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := reader.Read(ctx, closedBeforeFreeze); err != nil || !state.Closed || state.Frozen {
+		t.Fatalf("closure without plan lost: %+v (%v)", state, err)
+	}
+
+	for _, change := range []func(*EffectOrder){
+		func(order *EffectOrder) { order.AttemptID = effectTestUID(80) },
+		func(order *EffectOrder) { order.DecisionID = effectTestUID(81) },
+		func(order *EffectOrder) { order.Key.Scope = peer.config.Scope },
+	} {
+		wrong := order
+		change(&wrong)
+		if state, err := reader.Read(ctx, wrong); state != (QualificationOrder{}) || !errors.Is(err, ErrDenied) {
+			t.Fatalf("wrong order released state: %+v (%v)", state, err)
+		}
+	}
+	for _, statement := range []string{
+		`SELECT plan FROM iori_db_order.effect_plans`,
+		`SELECT proof_digest FROM iori_db_order.effect_closures`,
+		`SELECT * FROM iori_db_order.publications`,
+		`DELETE FROM iori_db_order.effect_closures`,
+	} {
+		if _, err := reader.registry.pool.Exec(ctx, statement); err == nil {
+			t.Fatalf("reader could execute %s", statement)
+		}
+	}
+	wal.unavailable.Store(true)
+	if state, err := reader.Read(ctx, order); state != (QualificationOrder{}) || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("unconfirmed WAL released state: %+v (%v)", state, err)
+	}
+	wal.unavailable.Store(false)
+	execute(`DROP POLICY scoped_qualification ON iori_db_order.effect_closures`)
+	if state, err := reader.Read(ctx, order); state != (QualificationOrder{}) || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("missing RLS could look like an open fence: %+v (%v)", state, err)
+	}
+}

@@ -79,7 +79,9 @@ func Open(ctx context.Context, configuration *pgxpool.Config, cfg Config, wal st
 	if !cfg.valid() {
 		return nil, ErrInvalid
 	}
-	return openRegistry(ctx, configuration, cfg, wal, false)
+	return openRegistry(ctx, configuration, cfg, wal, func(ctx context.Context, conn *pgx.Conn) error {
+		return checkRegistryRole(ctx, conn, cfg.Scope, false)
+	})
 }
 
 // MetadataReader is the read side of the owner's registry. It uses a separate
@@ -93,7 +95,9 @@ func OpenMetadataReader(ctx context.Context, configuration *pgxpool.Config, cfg 
 		return nil, ErrInvalid
 	}
 	cfg.VerifyAdmission, cfg.VerifyResources, cfg.VerifyPublication = nil, nil, nil
-	registry, err := openRegistry(ctx, configuration, cfg, wal, true)
+	registry, err := openRegistry(ctx, configuration, cfg, wal, func(ctx context.Context, conn *pgx.Conn) error {
+		return checkRegistryRole(ctx, conn, cfg.Scope, true)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +106,9 @@ func OpenMetadataReader(ctx context.Context, configuration *pgxpool.Config, cfg 
 
 func (r *MetadataReader) Close() { r.store.Close() }
 
-func openRegistry(ctx context.Context, configuration *pgxpool.Config, cfg Config, wal store.WALAuthority, metadataOnly bool) (*Store, error) {
+func openRegistry(ctx context.Context, configuration *pgxpool.Config, cfg Config, wal store.WALAuthority,
+	checkRole func(context.Context, *pgx.Conn) error,
+) (*Store, error) {
 	if configuration == nil || wal == nil {
 		return nil, ErrInvalid
 	}
@@ -128,7 +134,7 @@ func openRegistry(ctx context.Context, configuration *pgxpool.Config, cfg Config
 				return err
 			}
 		}
-		return checkRegistryRole(ctx, conn, cfg.Scope, metadataOnly)
+		return checkRole(ctx, conn)
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	if err != nil {
@@ -164,13 +170,15 @@ func checkRegistryRole(ctx context.Context, conn *pgx.Conn, scope Scope, metadat
 				AND (role.oid = rel.relowner OR pg_catalog.has_table_privilege(role.oid, rel.oid, 'UPDATE, DELETE, TRUNCATE, TRIGGER')
 					OR pg_catalog.has_any_column_privilege(role.oid, rel.oid, 'UPDATE')
 					OR ($6 AND pg_catalog.has_any_column_privilege(role.oid, rel.oid, 'INSERT'))))
-			AND (SELECT count(*) = 2 AND bool_and(p.polpermissive AND pg_catalog.pg_get_expr(p.polqual, p.polrelid) =
+			AND (SELECT count(*) FILTER (WHERE p.polname <> 'scoped_qualification') = 2
+				AND bool_and(p.polpermissive AND pg_catalog.pg_get_expr(p.polqual, p.polrelid) =
 					'iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id)'
 				AND ((p.polname = 'scoped_runtime' AND p.polcmd = '*'
 					AND p.polroles = ARRAY[('iori_db_order_runtime'::pg_catalog.regrole)::oid]
 					AND pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) = pg_catalog.pg_get_expr(p.polqual, p.polrelid))
 				OR (p.polname = 'scoped_metadata' AND p.polcmd = 'r'
-					AND p.polroles = ARRAY[('iori_db_order_metadata'::pg_catalog.regrole)::oid] AND p.polwithcheck IS NULL)))
+					AND p.polroles = ARRAY[('iori_db_order_metadata'::pg_catalog.regrole)::oid] AND p.polwithcheck IS NULL)
+				OR (rel.relname = 'orders' AND (` + qualificationPolicy + `))))
 				FROM pg_catalog.pg_policy AS p WHERE p.polrelid = rel.oid))
 			FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace
 			WHERE ns.nspname = 'iori_db_order' AND rel.relname IN ('orders','resources','publications'))
