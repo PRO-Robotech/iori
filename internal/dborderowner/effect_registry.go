@@ -28,7 +28,7 @@ type AppliedEffect struct {
 // VerifyEffectCorrelation matches native evidence to every populated receipt,
 // including the original request correlation and current pinned UID or KV
 // version. A matching object name or stored value alone establishes neither.
-type VerifyEffectCorrelation func(context.Context, NativeEffectAttestation, []byte) (bool, error)
+type VerifyEffectCorrelation func(context.Context, NativeEffectAttestation, []byte) (ProofVerification, error)
 
 // EffectRegistry is the writable registry used by the external coordinator.
 // A metadata reader can open a Store without obtaining this writer.
@@ -107,26 +107,27 @@ func (r *EffectRegistry) verifyApplied(ctx context.Context, fact NativeEffectAtt
 	registry := r.fence.store
 	key, attemptID, resources := fact.Resources.Key, fact.Resources.AttemptID, fact.Resources.Resources
 	if err := registry.authorize(key); err != nil {
-		return nil, err
+		return orderWriteGuard{}, err
 	}
 	if !jwsv1.ValidJTI(attemptID) || !resources.valid() {
-		return nil, ErrInvalid
+		return orderWriteGuard{}, ErrInvalid
 	}
 	if resources.ClusterID != registry.config.ClusterID || resources.NamespaceUID != registry.config.NamespaceUID {
-		return nil, ErrDenied
+		return orderWriteGuard{}, ErrDenied
 	}
 	includeBinding := fact.Publication != (PublicationAttestation{})
 	effects, err := r.readAppliedEffects(ctx, key, attemptID, "", includeBinding)
 	if err != nil {
-		return nil, err
+		return orderWriteGuard{}, err
 	}
 	fact.Effects = effects
-	if _, err := verifyEvidence(ctx, proof, func(evidence []byte) (bool, error) {
+	_, deadline, err := verifyMutationEvidence(ctx, proof, func(evidence []byte) (ProofVerification, error) {
 		return r.verify(ctx, fact, evidence)
-	}); err != nil {
-		return nil, err
+	})
+	if err != nil {
+		return orderWriteGuard{}, err
 	}
-	return func(ctx context.Context, tx pgx.Tx, accepted AcceptedOrder) error {
+	check := func(ctx context.Context, tx pgx.Tx, accepted AcceptedOrder) error {
 		order := EffectOrder{Key: accepted.Key, AttemptID: accepted.AttemptID, DecisionID: accepted.DecisionID}
 		locked, err := lockEffectOrder(ctx, tx, order)
 		if err != nil {
@@ -147,7 +148,8 @@ func (r *EffectRegistry) verifyApplied(ctx context.Context, fact NativeEffectAtt
 			return ErrDenied
 		}
 		return nil
-	}, nil
+	}
+	return orderWriteGuard{validUntil: deadline, check: check}, nil
 }
 
 func appliedOrderEffects(ctx context.Context, tx pgx.Tx, order AcceptedOrder, includeBinding bool) ([5]AppliedEffect, error) {

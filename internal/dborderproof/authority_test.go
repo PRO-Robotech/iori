@@ -39,17 +39,19 @@ func TestDatabaseOrderProofRolesAndNativeCorrelation(t *testing.T) {
 		read func([]byte) (bool, error)
 	}{
 		{AdmissionRole, func(s *Signer) ([]byte, error) { return s.SignAdmission(ctx, admission) },
-			func(raw []byte) (bool, error) { return v.VerifyAdmission(ctx, admission, raw) }},
+			func(raw []byte) (bool, error) { return hasProof(v.VerifyAdmission(ctx, admission, raw)) }},
 		{PermitRole, func(s *Signer) ([]byte, error) { return s.SignPermit(ctx, permit) },
 			func(raw []byte) (bool, error) { return v.VerifyPermit(ctx, permit, raw) }},
 		{OutcomeRole, func(s *Signer) ([]byte, error) { return s.SignAppliedOutcome(ctx, outcome) },
-			func(raw []byte) (bool, error) { return v.VerifyOutcome(ctx, outcome, raw) }},
+			func(raw []byte) (bool, error) { return hasProof(v.VerifyOutcome(ctx, outcome, raw)) }},
 		{CloseRole, func(s *Signer) ([]byte, error) { return s.SignClose(ctx, order) },
-			func(raw []byte) (bool, error) { return v.VerifyClose(ctx, order, raw) }},
+			func(raw []byte) (bool, error) { return hasProof(v.VerifyClose(ctx, order, raw)) }},
 		{ResourcesRole, func(s *Signer) ([]byte, error) { return s.SignResources(ctx, resources) },
-			func(raw []byte) (bool, error) { return v.VerifyResources(ctx, resources.Resources, raw) }},
+			func(raw []byte) (bool, error) { return hasProof(v.VerifyResources(ctx, resources.Resources, raw)) }},
 		{PublicationRole, func(s *Signer) ([]byte, error) { return s.SignPublication(ctx, publication) },
-			func(raw []byte) (bool, error) { return v.VerifyPublication(ctx, publication.Publication, raw) }},
+			func(raw []byte) (bool, error) {
+				return hasProof(v.VerifyPublication(ctx, publication.Publication, raw))
+			}},
 	} {
 		t.Run(string(tc.role), func(t *testing.T) {
 			s, err := NewSigner(settings, tc.role, private[tc.role], checks)
@@ -67,7 +69,7 @@ func TestDatabaseOrderProofRolesAndNativeCorrelation(t *testing.T) {
 				if _, err := s.SignClose(ctx, order); !errors.Is(err, dborderowner.ErrDenied) {
 					t.Fatal("foreign role signed a closure")
 				}
-				if ok, err := v.VerifyClose(ctx, order, raw); ok || err != nil {
+				if verified, err := v.VerifyClose(ctx, order, raw); !verified.ValidUntil.IsZero() || err != nil {
 					t.Fatal("foreign role verified as a closure")
 				}
 			}
@@ -79,11 +81,11 @@ func TestDatabaseOrderProofRolesAndNativeCorrelation(t *testing.T) {
 				native = publication
 			}
 			if native != (dborderowner.NativeEffectAttestation{}) {
-				if ok, err := v.VerifyEffectCorrelation(ctx, native, raw); !ok || err != nil {
+				if verified, err := v.VerifyEffectCorrelation(ctx, native, raw); verified.ValidUntil.IsZero() || err != nil {
 					t.Fatalf("whole native correlation rejected: %v", err)
 				}
 				native.Effects[0].Resolution.Outcome.NativeDigest = fixtureDigest('b')
-				if ok, err := v.VerifyEffectCorrelation(ctx, native, raw); ok || err != nil {
+				if verified, err := v.VerifyEffectCorrelation(ctx, native, raw); !verified.ValidUntil.IsZero() || err != nil {
 					t.Fatal("different journal outcome verified with the original native evidence")
 				}
 			}
@@ -110,12 +112,12 @@ func TestDatabaseOrderProofRejectsWrongScopePrincipalTimeAndKey(t *testing.T) {
 	}
 	foreign := admission
 	foreign.Key.Scope.Address.EnvironmentID = "ien-00000000000000002"
-	if ok, err := v.VerifyAdmission(ctx, foreign, raw); ok || err != nil {
+	if verified, err := v.VerifyAdmission(ctx, foreign, raw); !verified.ValidUntil.IsZero() || err != nil {
 		t.Fatal("another Environment accepted the signed decision")
 	}
 	changed := admission
 	changed.SpecRevision-- // Exact integers above the JCS double range remain distinct.
-	if ok, err := v.VerifyAdmission(ctx, changed, raw); ok || err != nil {
+	if verified, err := v.VerifyAdmission(ctx, changed, raw); !verified.ValidUntil.IsZero() || err != nil {
 		t.Fatal("adjacent high revision accepted the signed decision")
 	}
 	permitSigner, err := NewSigner(settings, PermitRole, private[PermitRole], checks)
@@ -137,7 +139,7 @@ func TestDatabaseOrderProofRejectsWrongScopePrincipalTimeAndKey(t *testing.T) {
 	}
 	for _, now := range []time.Time{time.Now().Add(time.Minute), time.Now().Add(-time.Minute)} {
 		forgedTime := signedFixtureTime(t, raw, private[AdmissionRole].PrivateKey, now)
-		if ok, err := v.VerifyAdmission(ctx, admission, forgedTime); ok || err != nil {
+		if verified, err := v.VerifyAdmission(ctx, admission, forgedTime); !verified.ValidUntil.IsZero() || err != nil {
 			t.Fatal("future or expired signed statement verified")
 		}
 	}
@@ -177,13 +179,51 @@ func TestDatabaseOrderProofRequiresIndependentCurrentAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := v.VerifyAdmission(t.Context(), admission, raw); ok || err != dborderowner.ErrUnavailable {
+	if verified, err := v.VerifyAdmission(t.Context(), admission, raw); !verified.ValidUntil.IsZero() || err != dborderowner.ErrUnavailable {
 		t.Fatal("valid signature replaced the current authority or exposed its error")
 	}
 	checks.Admission = nil
 	if _, err := NewVerifier(settings, public, checks); !errors.Is(err, dborderowner.ErrInvalid) {
 		t.Fatal("installed verifier without its current authority")
 	}
+}
+
+func TestDatabaseOrderProofReturnsShortestAuthenticatedDeadline(t *testing.T) {
+	settings, admission, _, _, _ := proofFacts()
+	private, public := proofKeys()
+	checks := proofChecks()
+	s, err := NewSigner(settings, AdmissionRole, private[AdmissionRole], checks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := s.SignAdmission(t.Context(), admission)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire claims
+	if _, ok := jwsv1.Decode(string(raw), string(AdmissionRole), &wire); !ok {
+		t.Fatal("cannot identify fixture proof expiry")
+	}
+	signedUntil := proofTime(wire.ExpiresAt)
+	currentUntil := signedUntil.Add(-5 * time.Second)
+	checks.Admission = func(context.Context, dborderowner.Admission) (bool, time.Time, error) {
+		return true, currentUntil, nil
+	}
+	v, err := NewVerifier(settings, public, checks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []time.Time{currentUntil, signedUntil} {
+		verified, err := v.VerifyAdmission(t.Context(), admission, raw)
+		if err != nil || !verified.ValidUntil.Equal(want) {
+			t.Fatalf("verified deadline = %v, want %v (%v)", verified.ValidUntil, want, err)
+		}
+		currentUntil = signedUntil.Add(5 * time.Second)
+	}
+}
+
+func hasProof(verified dborderowner.ProofVerification, err error) (bool, error) {
+	return !verified.ValidUntil.IsZero(), err
 }
 
 func signedFixtureTime(t *testing.T, raw []byte, key ed25519.PrivateKey, at time.Time) []byte {

@@ -514,11 +514,15 @@ func effectFenceFixture(t *testing.T) (owner, peer *Store, verifiers EffectVerif
 	config := Config{Scope: scope, ClusterID: "cnpg", NamespaceUID: effectTestUID(99),
 		Vault:           vaultkv.Endpoint{Origin: "https://vault.example", KVMount: "database", AuthMode: vaultkv.AuthProtectedOAuth},
 		VaultPathPrefix: "database/data/account/staging",
-		VerifyAdmission: func(_ context.Context, value Admission, proof []byte) (bool, error) {
-			return bytes.Equal(proof, fixtureProof("order", value)), nil
+		VerifyAdmission: func(_ context.Context, value Admission, proof []byte) (ProofVerification, error) {
+			return fixtureProofVerification(bytes.Equal(proof, fixtureProof("order", value)))
 		},
-		VerifyResources:   func(context.Context, ResourceAttestation, []byte) (bool, error) { return false, ErrUnavailable },
-		VerifyPublication: func(context.Context, PublicationAttestation, []byte) (bool, error) { return false, ErrUnavailable },
+		VerifyResources: func(context.Context, ResourceAttestation, []byte) (ProofVerification, error) {
+			return ProofVerification{}, ErrUnavailable
+		},
+		VerifyPublication: func(context.Context, PublicationAttestation, []byte) (ProofVerification, error) {
+			return ProofVerification{}, ErrUnavailable
+		},
 	}
 	wal = new(fixtureWAL)
 	owner, err = Open(ctx, ownerConfig, config, wal)
@@ -541,11 +545,11 @@ func effectFenceFixture(t *testing.T) (owner, peer *Store, verifiers EffectVerif
 		VerifyBindingIssuance: func(_ context.Context, value BindingIssuance, proof []byte) (bool, error) {
 			return bytes.Equal(proof, fixtureProof("issuance", value)), nil
 		},
-		VerifyOutcome: func(_ context.Context, value EffectOutcome, proof []byte) (bool, error) {
-			return bytes.Equal(proof, fixtureProof("outcome", value)), nil
+		VerifyOutcome: func(_ context.Context, value EffectOutcome, proof []byte) (ProofVerification, error) {
+			return fixtureProofVerification(bytes.Equal(proof, fixtureProof("outcome", value)))
 		},
-		VerifyClose: func(_ context.Context, value EffectOrder, proof []byte) (bool, error) {
-			return bytes.Equal(proof, fixtureProof("close", value)), nil
+		VerifyClose: func(_ context.Context, value EffectOrder, proof []byte) (ProofVerification, error) {
+			return fixtureProofVerification(bytes.Equal(proof, fixtureProof("close", value)))
 		},
 	}
 	return owner, peer, verifiers, wal, scope

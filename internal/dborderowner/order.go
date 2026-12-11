@@ -75,7 +75,14 @@ func (a Admission) valid() bool {
 // exact immutable order. A fresh controller target read alone cannot attest
 // admission. The verifier checks the stable signed DecisionID as well as each
 // fresh evidence envelope. An error is an unavailable decision; false is a denial.
-type VerifyAdmission func(context.Context, Admission, []byte) (bool, error)
+type VerifyAdmission func(context.Context, Admission, []byte) (ProofVerification, error)
+
+// ProofVerification carries the shortest verified proof and current authority
+// deadline. The authority guarantees the decision through ValidUntil. A zero
+// result with no error denies the exact fact.
+type ProofVerification struct {
+	ValidUntil time.Time
+}
 
 type AcceptedOrder struct {
 	Admission
@@ -120,11 +127,11 @@ type PublicationAttestation struct {
 // VerifyResources verifies independent, current evidence for the exact
 // resource observation. It records identities after the external provider
 // applies its own fence to the first physical effect.
-type VerifyResources func(context.Context, ResourceAttestation, []byte) (bool, error)
+type VerifyResources func(context.Context, ResourceAttestation, []byte) (ProofVerification, error)
 
 // VerifyPublication verifies independent PostgreSQL and Vault facts, including
 // the first CAS0 write and exact version-1 read-back under the owner's fence.
-type VerifyPublication func(context.Context, PublicationAttestation, []byte) (bool, error)
+type VerifyPublication func(context.Context, PublicationAttestation, []byte) (ProofVerification, error)
 
 // Publication is the terminal registry fact for the initial credential
 // version of the order. Live SQL, attachment, and grants are proved elsewhere.
@@ -184,4 +191,20 @@ func verifyEvidence(ctx context.Context, evidence []byte, verify func([]byte) (b
 		return "", ErrDenied
 	}
 	return fingerprint, nil
+}
+
+func verifyMutationEvidence(ctx context.Context, evidence []byte, verify func([]byte) (ProofVerification, error)) (string, time.Time, error) {
+	var deadline time.Time
+	fingerprint, err := verifyEvidence(ctx, evidence, func(proof []byte) (bool, error) {
+		verified, err := verify(proof)
+		if err != nil || verified.ValidUntil.IsZero() {
+			return false, err
+		}
+		deadline = verified.ValidUntil
+		if !validTime(deadline) || !time.Now().Before(deadline) {
+			return false, ErrUnavailable
+		}
+		return true, nil
+	})
+	return fingerprint, deadline, err
 }

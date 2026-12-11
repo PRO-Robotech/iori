@@ -156,34 +156,37 @@ func (s *Signer) SignPublication(ctx context.Context, fact dborderowner.NativeEf
 		both(checkFact(s.checks.Publication, fact.Publication), checkFact(s.checks.Correlation, fact)))
 }
 
-func (v *Verifier) VerifyAdmission(ctx context.Context, fact dborderowner.Admission, raw []byte) (bool, error) {
+func (v *Verifier) VerifyAdmission(ctx context.Context, fact dborderowner.Admission, raw []byte) (dborderowner.ProofVerification, error) {
 	return verify(ctx, v, AdmissionRole, raw, evidence{fact: digest(fact)}, v.settings.admission(fact), checkFact(v.checks.Admission, fact))
 }
 
 func (v *Verifier) VerifyPermit(ctx context.Context, fact dborderowner.EffectPermit, raw []byte) (bool, error) {
-	return verify(ctx, v, PermitRole, raw, permitEvidence(fact), v.settings.permit(fact), checkFact(v.checks.Permit, fact))
+	verified, err := verify(ctx, v, PermitRole, raw, permitEvidence(fact), v.settings.permit(fact), checkFact(v.checks.Permit, fact))
+	// The verifier requires this bound to equal the permit's typed expiry,
+	// which the existing journal path carries through SQL and WAL itself.
+	return !verified.ValidUntil.IsZero(), err
 }
 
-func (v *Verifier) VerifyOutcome(ctx context.Context, fact dborderowner.EffectOutcome, raw []byte) (bool, error) {
+func (v *Verifier) VerifyOutcome(ctx context.Context, fact dborderowner.EffectOutcome, raw []byte) (dborderowner.ProofVerification, error) {
 	return verify(ctx, v, OutcomeRole, raw, evidence{fact: digest(fact)}, v.settings.applied(fact), checkFact(v.checks.Outcome, fact))
 }
 
-func (v *Verifier) VerifyClose(ctx context.Context, fact dborderowner.EffectOrder, raw []byte) (bool, error) {
+func (v *Verifier) VerifyClose(ctx context.Context, fact dborderowner.EffectOrder, raw []byte) (dborderowner.ProofVerification, error) {
 	return verify(ctx, v, CloseRole, raw, evidence{fact: digest(fact)}, v.settings.order(fact), checkFact(v.checks.Close, fact))
 }
 
 // VerifyResources and VerifyPublication check the relevant projection of the
 // signed evidence. EffectRegistry also passes these same bytes to the mandatory
 // VerifyEffectCorrelation callback with the complete trusted journal snapshot.
-func (v *Verifier) VerifyResources(ctx context.Context, fact dborderowner.ResourceAttestation, raw []byte) (bool, error) {
+func (v *Verifier) VerifyResources(ctx context.Context, fact dborderowner.ResourceAttestation, raw []byte) (dborderowner.ProofVerification, error) {
 	return verify(ctx, v, ResourcesRole, raw, evidence{fact: digest(fact)}, v.settings.resources(fact), checkFact(v.checks.Resources, fact))
 }
 
-func (v *Verifier) VerifyPublication(ctx context.Context, fact dborderowner.PublicationAttestation, raw []byte) (bool, error) {
+func (v *Verifier) VerifyPublication(ctx context.Context, fact dborderowner.PublicationAttestation, raw []byte) (dborderowner.ProofVerification, error) {
 	return verify(ctx, v, PublicationRole, raw, evidence{fact: digest(fact)}, v.settings.publication(fact), checkFact(v.checks.Publication, fact))
 }
 
-func (v *Verifier) VerifyEffectCorrelation(ctx context.Context, fact dborderowner.NativeEffectAttestation, raw []byte) (bool, error) {
+func (v *Verifier) VerifyEffectCorrelation(ctx context.Context, fact dborderowner.NativeEffectAttestation, raw []byte) (dborderowner.ProofVerification, error) {
 	role := ResourcesRole
 	if fact.Publication != (dborderowner.PublicationAttestation{}) {
 		role = PublicationRole

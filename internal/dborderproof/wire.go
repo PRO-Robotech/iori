@@ -98,13 +98,14 @@ func sign(ctx context.Context, signer *Signer, role Role, expected evidence, val
 	return []byte(proof), nil
 }
 
-func verify(ctx context.Context, verifier *Verifier, role Role, raw []byte, expected evidence, valid bool, check currentCheck) (bool, error) {
+func verify(ctx context.Context, verifier *Verifier, role Role, raw []byte, expected evidence, valid bool, check currentCheck) (dborderowner.ProofVerification, error) {
+	var none dborderowner.ProofVerification
 	if ctx == nil || ctx.Err() != nil {
-		return false, dborderowner.ErrUnavailable
+		return none, dborderowner.ErrUnavailable
 	}
 	key, enrolled := verifier.keys[role]
 	if !enrolled || !valid || expected.fact == "" || len(raw) > jwsv1.MaxProofBytes {
-		return false, nil
+		return none, nil
 	}
 	var c claims
 	parsed, ok := jwsv1.Decode(string(raw), string(role), &c)
@@ -113,28 +114,31 @@ func verify(ctx context.Context, verifier *Verifier, role Role, raw []byte, expe
 		(!nativeRole(role) && c.Correlation != "") || (nativeRole(role) && !workloaddelivery.ValidMaterialDigest(c.Correlation)) ||
 		(expected.correlation != "" && c.Correlation != expected.correlation) ||
 		!ed25519.Verify(key.PublicKey, parsed.SigningInput, parsed.Signature) {
-		return false, nil
+		return none, nil
 	}
 	now := time.Now()
 	issued, expires := proofTime(c.IssuedAt), proofTime(c.ExpiresAt)
 	if issued.IsZero() || issued.After(now) || !now.Before(expires) || !issued.Before(expires) || expires.Sub(issued) > maxValidity ||
 		(role == PermitRole && !expires.Equal(expected.permitExpires)) {
-		return false, nil
+		return none, nil
 	}
 	ctx, cancel := context.WithDeadline(ctx, expires)
 	defer cancel()
 	allowed, until, err := check(ctx)
 	now = time.Now()
 	if err != nil || ctx.Err() != nil || !now.Before(expires) {
-		return false, dborderowner.ErrUnavailable
+		return none, dborderowner.ErrUnavailable
 	}
 	if !allowed {
-		return false, nil
+		return none, nil
 	}
 	if !validTime(until) || !now.Before(until) {
-		return false, dborderowner.ErrUnavailable
+		return none, dborderowner.ErrUnavailable
 	}
-	return role != PermitRole || !until.Before(expires), nil
+	if role == PermitRole && until.Before(expires) {
+		return none, nil
+	}
+	return dborderowner.ProofVerification{ValidUntil: earlier(until, expires)}, nil
 }
 
 func nativeRole(role Role) bool { return role == ResourcesRole || role == PublicationRole }

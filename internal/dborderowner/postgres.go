@@ -221,13 +221,13 @@ func (s *Store) Accept(ctx context.Context, admission Admission, proof []byte) (
 	if !admission.valid() {
 		return AcceptedOrder{}, ErrInvalid
 	}
-	evidenceDigest, err := verifyEvidence(ctx, proof, func(evidence []byte) (bool, error) {
+	evidenceDigest, deadline, err := verifyMutationEvidence(ctx, proof, func(evidence []byte) (ProofVerification, error) {
 		return s.config.VerifyAdmission(ctx, admission, evidence)
 	})
 	if err != nil {
 		return AcceptedOrder{}, err
 	}
-	return transact(ctx, s, pgx.ReadWrite, func(tx pgx.Tx) (AcceptedOrder, error) {
+	return transactWithProof(ctx, s, deadline, func(ctx context.Context, tx pgx.Tx) (AcceptedOrder, error) {
 		const insert = `INSERT INTO iori_db_order.orders (` + keyColumns + `, class, attempt_id, decision_id, controller_subject_id,
 			assignment_generation, spec_revision, spec_digest, targets_digest, evidence_digest)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8::text::uuid,$9::text::uuid,$10,$11,$12,$13,$14,$15) ON CONFLICT DO NOTHING`
@@ -247,7 +247,10 @@ func (s *Store) Accept(ctx context.Context, admission Admission, proof []byte) (
 	})
 }
 
-type orderWriteGuard func(context.Context, pgx.Tx, AcceptedOrder) error
+type orderWriteGuard struct {
+	validUntil time.Time
+	check      func(context.Context, pgx.Tx, AcceptedOrder) error
+}
 
 // pinResources records the reconciler's independently observed resource UIDs.
 // The admission attempt and pin are immutable. Names are not resource identity.
@@ -262,18 +265,23 @@ func (s *Store) pinResources(ctx context.Context, observation ResourceAttestatio
 	if resources.ClusterID != s.config.ClusterID || resources.NamespaceUID != s.config.NamespaceUID {
 		return Resources{}, ErrDenied
 	}
-	evidenceDigest, err := verifyEvidence(ctx, proof, func(evidence []byte) (bool, error) {
+	ctx, cancel := context.WithDeadline(ctx, guard.validUntil)
+	defer cancel()
+	evidenceDigest, deadline, err := verifyMutationEvidence(ctx, proof, func(evidence []byte) (ProofVerification, error) {
 		return s.config.VerifyResources(ctx, observation, evidence)
 	})
 	if err != nil {
 		return Resources{}, err
 	}
-	return transact(ctx, s, pgx.ReadWrite, func(tx pgx.Tx) (Resources, error) {
+	if guard.validUntil.Before(deadline) {
+		deadline = guard.validUntil
+	}
+	return transactWithProof(ctx, s, deadline, func(ctx context.Context, tx pgx.Tx) (Resources, error) {
 		accepted, err := matchingAdmission(ctx, tx, key, attemptID)
 		if err != nil {
 			return Resources{}, err
 		}
-		if err := guard(ctx, tx, *accepted); err != nil {
+		if err := guard.check(ctx, tx, *accepted); err != nil {
 			return Resources{}, err
 		}
 		const insert = `INSERT INTO iori_db_order.resources
@@ -305,18 +313,23 @@ func (s *Store) publish(ctx context.Context, observation PublicationAttestation,
 	if !jwsv1.ValidJTI(attemptID) || !resources.valid() || binding != s.config.expectedBinding(key) || observation.Vault != s.config.Vault {
 		return Publication{}, ErrInvalid
 	}
-	evidenceDigest, err := verifyEvidence(ctx, proof, func(evidence []byte) (bool, error) {
+	ctx, cancel := context.WithDeadline(ctx, guard.validUntil)
+	defer cancel()
+	evidenceDigest, deadline, err := verifyMutationEvidence(ctx, proof, func(evidence []byte) (ProofVerification, error) {
 		return s.config.VerifyPublication(ctx, observation, evidence)
 	})
 	if err != nil {
 		return Publication{}, err
 	}
-	return transact(ctx, s, pgx.ReadWrite, func(tx pgx.Tx) (Publication, error) {
+	if guard.validUntil.Before(deadline) {
+		deadline = guard.validUntil
+	}
+	return transactWithProof(ctx, s, deadline, func(ctx context.Context, tx pgx.Tx) (Publication, error) {
 		accepted, err := matchingAdmission(ctx, tx, key, attemptID)
 		if err != nil {
 			return Publication{}, err
 		}
-		if err := guard(ctx, tx, *accepted); err != nil {
+		if err := guard.check(ctx, tx, *accepted); err != nil {
 			return Publication{}, err
 		}
 		pinned, err := s.readResources(ctx, tx, *accepted)
@@ -509,6 +522,42 @@ func validTime(value time.Time) bool {
 	return !value.IsZero() && value.Year() >= 1 && value.Year() <= 9999
 }
 
+// transactWithProof keeps the deadline on lock acquisition, SQL, COMMIT and
+// independent WAL confirmation. The PostgreSQL clock check runs after any
+// blocked writes and before permitting COMMIT. A COMMIT already submitted
+// can still be indeterminate. Its result is recovered through the journal.
+func transactWithProof[T any](ctx context.Context, s *Store, deadline time.Time, apply func(context.Context, pgx.Tx) (T, error)) (T, error) {
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	result, err := transact(ctx, s, pgx.ReadWrite, func(tx pgx.Tx) (T, error) {
+		result, err := apply(ctx, tx)
+		if !confirmRegistryOutcome(err) {
+			return result, err
+		}
+		var live bool
+		if err := tx.QueryRow(ctx, `SELECT pg_catalog.clock_timestamp() < $1::timestamptz`, deadline.UTC()).Scan(&live); err != nil || !live ||
+			!time.Now().Before(deadline) {
+			var zero T
+			return zero, ErrUnavailable
+		}
+		return result, err
+	})
+	if ctx.Err() != nil || !time.Now().Before(deadline) {
+		var zero T
+		return zero, ErrUnavailable
+	}
+	return result, err
+}
+
+func confirmRegistryOutcome(err error) bool {
+	switch err {
+	case nil, ErrConflict, ErrDenied, ErrNotFound:
+		return true
+	default:
+		return false
+	}
+}
+
 func transact[T any](ctx context.Context, s *Store, mode pgx.TxAccessMode, apply func(pgx.Tx) (T, error)) (T, error) {
 	isolation := pgx.ReadCommitted
 	if mode == pgx.ReadOnly {
@@ -518,12 +567,10 @@ func transact[T any](ctx context.Context, s *Store, mode pgx.TxAccessMode, apply
 	var outcome error
 	err := store.WithWAL(ctx, s.pool, s.wal, isolation, mode, func(tx pgx.Tx) (bool, error) {
 		result, outcome = apply(tx)
-		switch outcome {
-		case nil, ErrConflict, ErrDenied, ErrNotFound:
+		if confirmRegistryOutcome(outcome) {
 			return true, nil
-		default:
-			return false, outcome
 		}
+		return false, outcome
 	})
 	if err != nil {
 		var zero T

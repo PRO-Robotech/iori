@@ -218,8 +218,8 @@ type EffectVerifiers struct {
 	// VerifyBindingIssuance authenticates the credential authority's exact,
 	// redacted issuance record. An installation without it can read history.
 	VerifyBindingIssuance func(context.Context, BindingIssuance, []byte) (bool, error)
-	VerifyOutcome         func(context.Context, EffectOutcome, []byte) (bool, error)
-	VerifyClose           func(context.Context, EffectOrder, []byte) (bool, error)
+	VerifyOutcome         func(context.Context, EffectOutcome, []byte) (ProofVerification, error)
+	VerifyClose           func(context.Context, EffectOrder, []byte) (ProofVerification, error)
 }
 
 type EffectFence struct {
@@ -490,13 +490,13 @@ func (f *EffectFence) Resolve(ctx context.Context, outcome EffectOutcome, proof 
 		(outcome.Disposition != EffectApplied && outcome.Disposition != EffectRejected) {
 		return EffectResolution{}, ErrInvalid
 	}
-	evidence, err := verifyEvidence(ctx, proof, func(evidence []byte) (bool, error) {
+	evidence, deadline, err := verifyMutationEvidence(ctx, proof, func(evidence []byte) (ProofVerification, error) {
 		return f.verifiers.VerifyOutcome(ctx, outcome, evidence)
 	})
 	if err != nil {
 		return EffectResolution{}, err
 	}
-	return transact(ctx, f.store, pgx.ReadWrite, func(tx pgx.Tx) (EffectResolution, error) {
+	return transactWithProof(ctx, f.store, deadline, func(ctx context.Context, tx pgx.Tx) (EffectResolution, error) {
 		accepted, err := lockEffectOrder(ctx, tx, order)
 		if err != nil {
 			return EffectResolution{}, err
@@ -533,13 +533,13 @@ func (f *EffectFence) Close(ctx context.Context, order EffectOrder, proof []byte
 	if err := f.authorize(order); err != nil {
 		return EffectDrain{}, err
 	}
-	evidence, err := verifyEvidence(ctx, proof, func(evidence []byte) (bool, error) {
+	evidence, deadline, err := verifyMutationEvidence(ctx, proof, func(evidence []byte) (ProofVerification, error) {
 		return f.verifiers.VerifyClose(ctx, order, evidence)
 	})
 	if err != nil {
 		return EffectDrain{}, err
 	}
-	return transact(ctx, f.store, pgx.ReadWrite, func(tx pgx.Tx) (EffectDrain, error) {
+	return transactWithProof(ctx, f.store, deadline, func(ctx context.Context, tx pgx.Tx) (EffectDrain, error) {
 		accepted, err := lockEffectOrder(ctx, tx, order)
 		if err != nil {
 			return EffectDrain{}, err

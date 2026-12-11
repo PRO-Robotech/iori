@@ -28,7 +28,16 @@ import (
 //go:embed schema.sql
 var schemaSQL string
 
-func allowFixtureOrderWrite(context.Context, pgx.Tx, AcceptedOrder) error { return nil }
+func fixtureOrderWriteGuard() orderWriteGuard {
+	return orderWriteGuard{validUntil: time.Now().Add(30 * time.Second), check: func(context.Context, pgx.Tx, AcceptedOrder) error { return nil }}
+}
+
+func fixtureProofVerification(allowed bool) (ProofVerification, error) {
+	if !allowed {
+		return ProofVerification{}, nil
+	}
+	return ProofVerification{ValidUntil: time.Now().Add(30 * time.Second)}, nil
+}
 
 func TestDatabaseOrderPostgres(t *testing.T) {
 	ctx := t.Context()
@@ -42,15 +51,15 @@ func TestDatabaseOrderPostgres(t *testing.T) {
 	cfg := Config{Scope: scope, ClusterID: "database-infra", NamespaceUID: uid(1),
 		Vault:           vaultkv.Endpoint{Origin: "https://vault.example", KVMount: "database", AuthMode: vaultkv.AuthProtectedOAuth},
 		VaultPathPrefix: "database/data/account/staging",
-		VerifyAdmission: func(_ context.Context, decision Admission, proof []byte) (bool, error) {
-			return string(proof) == string(fixtureProof("renewed", decision)) ||
-				!expired.Load() && string(proof) == string(fixtureProof("approval", decision)), nil
+		VerifyAdmission: func(_ context.Context, decision Admission, proof []byte) (ProofVerification, error) {
+			return fixtureProofVerification(string(proof) == string(fixtureProof("renewed", decision)) ||
+				!expired.Load() && string(proof) == string(fixtureProof("approval", decision)))
 		},
-		VerifyResources: func(_ context.Context, observation ResourceAttestation, proof []byte) (bool, error) {
-			return string(proof) == string(fixtureProof("resource", observation)), nil
+		VerifyResources: func(_ context.Context, observation ResourceAttestation, proof []byte) (ProofVerification, error) {
+			return fixtureProofVerification(string(proof) == string(fixtureProof("resource", observation)))
 		},
-		VerifyPublication: func(_ context.Context, observation PublicationAttestation, proof []byte) (bool, error) {
-			return string(proof) == string(fixtureProof("publication", observation)), nil
+		VerifyPublication: func(_ context.Context, observation PublicationAttestation, proof []byte) (ProofVerification, error) {
+			return fixtureProofVerification(string(proof) == string(fixtureProof("publication", observation)))
 		},
 	}
 	wal := new(fixtureWAL)
@@ -78,13 +87,13 @@ func TestDatabaseOrderPostgres(t *testing.T) {
 	}
 	pin := func(key Key, attempt string, resources Resources) (Resources, error) {
 		observation := ResourceAttestation{key, attempt, resources}
-		return registry.pinResources(ctx, observation, fixtureProof("resource", observation), allowFixtureOrderWrite)
+		return registry.pinResources(ctx, observation, fixtureProof("resource", observation), fixtureOrderWriteGuard())
 	}
 	publish := func(key Key, attempt string, resources Resources, binding Binding) (Publication, error) {
 		observation := PublicationAttestation{
 			ResourceAttestation{key, attempt, resources}, binding, cfg.Vault,
 		}
-		return registry.publish(ctx, observation, fixtureProof("publication", observation), allowFixtureOrderWrite)
+		return registry.publish(ctx, observation, fixtureProof("publication", observation), fixtureOrderWriteGuard())
 	}
 	checkError := func(err, want error) {
 		t.Helper()
@@ -156,7 +165,7 @@ func TestDatabaseOrderPostgres(t *testing.T) {
 	_, err = pin(key, uid(7), resources)
 	checkError(err, ErrDenied)
 	observation := ResourceAttestation{key, accepted.AttemptID, resources}
-	_, err = registry.pinResources(ctx, observation, fixtureProof("approval", accepted.Admission), allowFixtureOrderWrite)
+	_, err = registry.pinResources(ctx, observation, fixtureProof("approval", accepted.Admission), fixtureOrderWriteGuard())
 	checkError(err, ErrDenied)
 	for range 2 {
 		pinned, err := pin(key, accepted.AttemptID, resources)
@@ -167,14 +176,14 @@ func TestDatabaseOrderPostgres(t *testing.T) {
 	wrongResources := resources
 	wrongResources.DatabaseUID = uid(8)
 	_, err = registry.pinResources(ctx, ResourceAttestation{key, accepted.AttemptID, wrongResources},
-		fixtureProof("resource", observation), allowFixtureOrderWrite)
+		fixtureProof("resource", observation), fixtureOrderWriteGuard())
 	checkError(err, ErrDenied)
 	_, err = pin(key, accepted.AttemptID, wrongResources)
 	checkError(err, ErrConflict)
 	_, err = publish(key, accepted.AttemptID, wrongResources, binding)
 	checkError(err, ErrConflict)
 	_, err = registry.publish(ctx, PublicationAttestation{observation, binding, cfg.Vault},
-		[]byte("caller claims database is ready"), allowFixtureOrderWrite)
+		[]byte("caller claims database is ready"), fixtureOrderWriteGuard())
 	checkError(err, ErrDenied)
 	wrongBinding := binding
 	wrongBinding.Reference.Path = "database/data/account/staging-other/primary"
@@ -359,7 +368,7 @@ func verifyScopeIsolation(t *testing.T, registry *Store, foreignPool *pgxpool.Co
 	resources := Resources{ClusterID: cfg.ClusterID, NamespaceUID: cfg.NamespaceUID,
 		DatabaseClusterUID: uid(32), DatabaseUID: uid(33), RuntimeRoleUID: uid(34)}
 	resource := ResourceAttestation{foreign.Key, foreign.AttemptID, resources}
-	if _, err := other.pinResources(ctx, resource, fixtureProof("resource", resource), allowFixtureOrderWrite); err != nil {
+	if _, err := other.pinResources(ctx, resource, fixtureProof("resource", resource), fixtureOrderWriteGuard()); err != nil {
 		t.Fatal(err)
 	}
 	binding, err := other.ExpectedBinding(foreign.Key)
@@ -367,7 +376,7 @@ func verifyScopeIsolation(t *testing.T, registry *Store, foreignPool *pgxpool.Co
 		t.Fatal(err)
 	}
 	publication := PublicationAttestation{resource, binding, cfg.Vault}
-	if _, err := other.publish(ctx, publication, fixtureProof("publication", publication), allowFixtureOrderWrite); err != nil {
+	if _, err := other.publish(ctx, publication, fixtureProof("publication", publication), fixtureOrderWriteGuard()); err != nil {
 		t.Fatal(err)
 	}
 

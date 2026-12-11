@@ -17,11 +17,11 @@ func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
 	ctx := t.Context()
 	owner, peer, verifiers, wal, scope := effectFenceFixture(t)
 	order := acceptEffectOrder(t, owner, scope, "verified", 100)
-	owner.config.VerifyResources = func(_ context.Context, value ResourceAttestation, proof []byte) (bool, error) {
-		return bytes.Equal(proof, fixtureProof("resource", value)), nil
+	owner.config.VerifyResources = func(_ context.Context, value ResourceAttestation, proof []byte) (ProofVerification, error) {
+		return fixtureProofVerification(bytes.Equal(proof, fixtureProof("resource", value)))
 	}
-	owner.config.VerifyPublication = func(_ context.Context, value PublicationAttestation, proof []byte) (bool, error) {
-		return bytes.Equal(proof, fixtureProof("publication", value)), nil
+	owner.config.VerifyPublication = func(_ context.Context, value PublicationAttestation, proof []byte) (ProofVerification, error) {
+		return fixtureProofVerification(bytes.Equal(proof, fixtureProof("publication", value)))
 	}
 	gate, err := OpenEffectFence(ctx, owner, verifiers)
 	if err != nil {
@@ -30,21 +30,21 @@ func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
 	var checked int
 	var closeOnVerify bool
 	var receipts [5]AppliedEffect
-	registry, err := NewEffectRegistry(gate, func(ctx context.Context, fact NativeEffectAttestation, proof []byte) (bool, error) {
+	registry, err := NewEffectRegistry(gate, func(ctx context.Context, fact NativeEffectAttestation, proof []byte) (ProofVerification, error) {
 		checked++
 		expected := receipts
 		if fact.Publication == (PublicationAttestation{}) {
 			expected[4] = AppliedEffect{}
 		}
 		if fact.Effects != expected || fact.Resources.Resources.DatabaseUID != effectTestUID(111) {
-			return false, nil
+			return ProofVerification{}, nil
 		}
 		if closeOnVerify {
 			if _, err := gate.Close(ctx, order, fixtureProof("close", order)); err != nil {
-				return false, err
+				return ProofVerification{}, err
 			}
 		}
-		return true, nil
+		return fixtureProofVerification(true)
 	})
 	if err != nil {
 		t.Fatal(err)
