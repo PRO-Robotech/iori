@@ -164,7 +164,8 @@ func TestOpenBaoBrokerAuditClockEnrollmentAndProofRequired(t *testing.T) {
 }
 
 func brokerClockFixture() (OpenBaoBrokerConfig, dborderowner.EffectOrder) {
-	cfg, order, _ := brokerConfigForOrigin("https://binding.example.test", &x509.Certificate{Raw: []byte{1}, RawSubject: []byte{1}})
+	cert := &x509.Certificate{Raw: []byte{1}, RawSubject: []byte{1}, RawSubjectPublicKeyInfo: []byte{1}}
+	cfg, order, _ := brokerConfigForOrigin("https://binding.example.test", cert)
 	cfg.AuditClock.AuditClockUncertainty = 100 * time.Millisecond
 	cfg.AuditClock.MaxAuditEarly = 100 * time.Millisecond
 	cfg.AuditClock.MaxAuditLate = 100 * time.Millisecond

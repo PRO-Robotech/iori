@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -94,6 +95,8 @@ type OpenBaoBindingReceipt struct {
 }
 
 // OpenBaoBrokerConfig enrolls one environment and one active OpenBao origin.
+// ServerSPKISHA256 comes from the same active enrollment as the issuer and
+// current observer. Each binding POST also requires CA and hostname validation.
 // ExpectedBinding is the enrolled registry's path resolver. CurrentPlan comes
 // from independently approved inputs. SignPermit authorizes the late payload
 // fingerprint against independently proven CNPG credential material. The
@@ -105,6 +108,7 @@ type OpenBaoBrokerConfig struct {
 	Vault            vaultkv.Endpoint
 	VaultPathPrefix  string
 	RootCAs          *x509.CertPool
+	ServerSPKISHA256 [sha256.Size]byte
 	Timeout          time.Duration
 	AuditClock       OpenBaoAuditClockPolicy
 	AttestAuditClock func(context.Context, OpenBaoAuditClockQuery) (OpenBaoAuditClockProof, error)
@@ -146,6 +150,7 @@ func newOpenBaoBroker(cfg OpenBaoBrokerConfig, consume consumeOpenBaoBindingPerm
 		!validBindingScope(cfg.Scope) || !openBaoBrokerPrincipal.MatchString(cfg.Identity.Principal) || !jwsv1.ValidJTI(cfg.Identity.UID) ||
 		!jwsv1.ValidID(cfg.FingerprintKeyID) ||
 		cfg.FingerprintKey == ([sha256.Size]byte{}) || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) ||
+		cfg.ServerSPKISHA256 == ([sha256.Size]byte{}) ||
 		cfg.Timeout <= 0 || !cfg.AuditClock.valid(cfg.Vault) || cfg.AttestAuditClock == nil ||
 		cfg.ExpectedBinding == nil || cfg.CurrentPlan == nil || cfg.SignPermit == nil || cfg.IssueCredential == nil || consume == nil {
 		return nil, dborderowner.ErrInvalid
@@ -156,7 +161,15 @@ func newOpenBaoBroker(cfg OpenBaoBrokerConfig, consume consumeOpenBaoBindingPerm
 	}
 	cfg.Timeout = min(cfg.Timeout, vaultkv.MaxOperationTime)
 	cfg.RootCAs = cfg.RootCAs.Clone()
-	return &OpenBaoBroker{config: cfg, origin: *parsed, client: openBaoBindingClient(cfg), consume: consume}, nil
+	client := openBaoBindingClient(cfg)
+	client.Transport.(*http.Transport).TLSClientConfig.VerifyConnection = func(state tls.ConnectionState) error {
+		if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 ||
+			sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo) != cfg.ServerSPKISHA256 {
+			return dborderowner.ErrUnavailable
+		}
+		return nil
+	}
+	return &OpenBaoBroker{config: cfg, origin: *parsed, client: client, consume: consume}, nil
 }
 
 // Describe gives the plan builder the binding template and exact registry

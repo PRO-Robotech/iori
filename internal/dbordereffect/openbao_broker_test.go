@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -52,6 +53,7 @@ func brokerConfigForOrigin(origin string, cert *x509.Certificate) (OpenBaoBroker
 	vault := vaultkv.Endpoint{Origin: origin, KVMount: "infra/binding", Namespace: "owner/fixture", AuthMode: vaultkv.AuthProtectedOAuth}
 	cfg := OpenBaoBrokerConfig{
 		Scope: scope, Vault: vault, VaultPathPrefix: brokerTestPrefix, RootCAs: roots, Timeout: 2 * time.Second,
+		ServerSPKISHA256: sha256.Sum256(cert.RawSubjectPublicKeyInfo),
 		AuditClock: OpenBaoAuditClockPolicy{
 			Source: OpenBaoAuditSource{Vault: vault, DeviceID: "binding-audit", DeviceEpoch: brokerTestUID(78),
 				NamespaceID: "owner-fixture", MountAccessor: "binding-mount"},
@@ -173,6 +175,38 @@ func TestOpenBaoBrokerPostsExactlyOneCASZeroAfterWAL(t *testing.T) {
 	receipt, err = broker.Write(ctx, order, brokerTestValues)
 	if !errors.Is(err, dborderowner.ErrConflict) || receipt != (OpenBaoBindingReceipt{}) || calls.Load() != 1 {
 		t.Fatalf("unexpected replay outcome: %+v, %v, count=%d", receipt, err, calls.Load())
+	}
+}
+
+func TestOpenBaoBrokerRequiresEnrolledSPKI(t *testing.T) {
+	var connects, requests atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connects.Add(1)
+		}
+	}
+	server.StartTLS()
+	defer server.Close()
+
+	cfg, order, _ := brokerConfig(server)
+	cfg.ServerSPKISHA256[0] ^= 1 // The server certificate remains valid under the configured CA.
+	var consumes int
+	broker := brokerFixture(t, cfg, order, func(_ context.Context, permit dborderowner.EffectPermit, request dborderowner.EffectRequest, proof []byte) (dborderowner.EffectDispatch, error) {
+		consumes++
+		return brokerTestDispatch(permit, request, proof), nil
+	})
+	receipt, err := broker.Write(t.Context(), order, brokerTestValues)
+	if !errors.Is(err, ErrOpenBaoBindingUnconfirmed) || receipt != (OpenBaoBindingReceipt{}) ||
+		consumes != 1 || connects.Load() != 1 || requests.Load() != 0 {
+		t.Fatalf("unexpected key mismatch outcome: %v, consumes=%d, connections=%d, HTTP requests=%d",
+			err, consumes, connects.Load(), requests.Load())
+	}
+
+	missing := broker.config
+	missing.ServerSPKISHA256 = [sha256.Size]byte{}
+	if broker, err := newOpenBaoBroker(missing, broker.consume); broker != nil || !errors.Is(err, dborderowner.ErrInvalid) {
+		t.Fatalf("constructed broker without a server key pin: %v", err)
 	}
 }
 
