@@ -1622,7 +1622,7 @@ components:
       description: Число секунд до рекомендуемого повтора, когда источник его предоставил.
   responses:
     Status400:
-      description: Ошибка формата запроса, предпосылки или курсора.
+      description: Ошибка формата запроса, предпосылки, курсора или состояния операции.
       headers:
         X-Request-Id:
           $ref: '#/components/headers/RequestId'
@@ -4050,7 +4050,6 @@ components:
             type: object
             additionalProperties: false
             required:
-            - field
             - description
             - reason
             properties:
@@ -4058,7 +4057,7 @@ components:
                 type: string
                 maxLength: 256
                 pattern: ^(?:/[^\r\n]*)?$
-                description: JSON Pointer в теле запроса.
+                description: JSON Pointer к полю запроса. Пустой или опущенный указатель относится ко всему вводу.
               description:
                 type: string
                 maxLength: 512
@@ -4684,20 +4683,33 @@ x-shared-operation-service:
     rpc: Get
     result: corelib.operation.Operation
     errors:
+      '400': {$ref: '#/components/responses/Status400', reasons: [BAD_REQUEST, INVALID_BODY]}
       '401': {$ref: '#/components/responses/Status401'}
       '404': {$ref: '#/components/responses/Status404', reason: TARGET_NOT_FOUND}
+      '413': {$ref: '#/components/responses/Status413', reason: PAYLOAD_TOO_LARGE}
+      '415': {$ref: '#/components/responses/Status415', reason: UNSUPPORTED_MEDIA_TYPE}
       '429': {$ref: '#/components/responses/Status429', reason: RATE_LIMITED}
+      '500': {$ref: '#/components/responses/Status500', reason: INTERNAL}
       '503': {$ref: '#/components/responses/Status503', reason: DEPENDENCY_UNAVAILABLE}
   - method: POST
     path: /operations/{operation_id}:cancel
     rpc: Cancel
     errors:
-      '400': {$ref: '#/components/responses/Status400', reason: OPERATION_TERMINAL}
+      '400': {$ref: '#/components/responses/Status400', reasons: [BAD_REQUEST, INVALID_BODY, OPERATION_TERMINAL]}
       '401': {$ref: '#/components/responses/Status401'}
       '404': {$ref: '#/components/responses/Status404', reason: TARGET_NOT_FOUND}
+      '413': {$ref: '#/components/responses/Status413', reason: PAYLOAD_TOO_LARGE}
+      '415': {$ref: '#/components/responses/Status415', reason: UNSUPPORTED_MEDIA_TYPE}
       '429': {$ref: '#/components/responses/Status429', reason: RATE_LIMITED}
+      '500': {$ref: '#/components/responses/Status500', reason: INTERNAL}
       '503': {$ref: '#/components/responses/Status503', reason: DEPENDENCY_UNAVAILABLE}
   outcomes:
+    BAD_REQUEST:
+      grpcCode: 3
+      metadata: {nextAction: fix_input, retryable: 'false'}
+      invalidOperationId:
+        message: invalid operation ID
+        fieldViolation: {field: /operationId, reason: FORMAT, description: invalid operation ID}
     OPERATION_TERMINAL:
       grpcCode: 9
       message: operation is already complete

@@ -25,6 +25,8 @@ Iori регистрирует поставляемый `corelib.operation.Operat
 
 Общий `Cancel` доступен в том же контракте через `POST /operations/{operation_id}:cancel` либо приватный gRPC. После тех же проверок попытка отменить терминальную операцию даёт `FAILED_PRECONDITION/OPERATION_TERMINAL` без изменений. Обработчик Iori переводит отказы общего сервиса в тот же `google.rpc.Status` с `ErrorInfo`, что и для прикладного API. У `OPERATION_TERMINAL` сообщение `operation is already complete`, `nextAction=reread_target` и `retryable=false`. У общего закрытого `NOT_FOUND/TARGET_NOT_FOUND` сообщение `target not found`, `nextAction=choose_context` и `retryable=false`. Метаданные обоих отказов ограничены этими двумя полями. Методы общего сервиса входят в контракт corelib. Список операций Iori по-прежнему состоит из 31 собственный RPC и 27 HTTP-привязок под `/iori/v1`. [Контракт общего OperationService](https://github.com/PRO-Robotech/kacho/blob/41d7edad9b9f5a65e8a77135b13d0d986999ce22/proto/corelib/operation/operation_service.proto#L14-L39)
 
+После допуска запроса к `Get` или `Cancel` Iori проверяет формат ID до поиска квитанции. Некорректный ID даёт `INVALID_ARGUMENT/BAD_REQUEST` (3), на HTTP 400. В `google.rpc.BadRequest` указаны поле `/operationId`, причина `FORMAT` и описание `invalid operation ID`. В `ErrorInfo` передаются `nextAction=fix_input` и `retryable=false`. Обе HTTP-привязки также используют общие отказы входа для адреса, параметров запроса и тела.
+
 ## Методы и HTTP-привязки
 
 Полное имя RPC начинается с `kacho.cloud.iori.v1`. Пути в таблице приведены после публичного префикса `/iori/v1`.
