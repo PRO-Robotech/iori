@@ -16,21 +16,25 @@ import (
 type NativeEffectConfig struct {
 	Resources       *dbordereffect.CNPGReconciler
 	Binding         *dbordereffect.OpenBaoBindingReconciler
-	SignPublication func(context.Context, dborderowner.PublicationAttestation,
-		dbordereffect.OpenBaoBindingObservation) ([]byte, error)
+	Registry        *dborderowner.EffectRegistry
+	SignPublication func(context.Context, dborderowner.NativeEffectAttestation) ([]byte, error)
 }
 
 type nativeEffectAuthority struct {
 	resources func(context.Context, dborderowner.AcceptedOrder) (*dborderowner.ResourceAttestation, []byte, error)
 	binding   func(context.Context, dborderowner.EffectOrder, dbordereffect.OpenBaoBindingTarget) (dbordereffect.OpenBaoBindingObservation, error)
-	sign      func(context.Context, dborderowner.PublicationAttestation, dbordereffect.OpenBaoBindingObservation) ([]byte, error)
+	read      func(context.Context, dborderowner.EffectOrder, bool) ([5]dborderowner.AppliedEffect, error)
+	sign      func(context.Context, dborderowner.NativeEffectAttestation) ([]byte, error)
 }
 
 func NewNativeEffectAuthority(cfg NativeEffectConfig) (EffectAuthority, error) {
-	if cfg.Resources == nil || cfg.Binding == nil || cfg.SignPublication == nil {
+	if cfg.Resources == nil || cfg.Binding == nil || cfg.Registry == nil || cfg.SignPublication == nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	return &nativeEffectAuthority{resources: cfg.Resources.Reconcile, binding: cfg.Binding.Reconcile, sign: cfg.SignPublication}, nil
+	return &nativeEffectAuthority{
+		resources: cfg.Resources.Reconcile, binding: cfg.Binding.Reconcile,
+		read: cfg.Registry.ReadAppliedEffects, sign: cfg.SignPublication,
+	}, nil
 }
 
 func (a *nativeEffectAuthority) ReconcileResources(ctx context.Context, order dborderowner.AcceptedOrder) (*ResourceReport, error) {
@@ -65,7 +69,14 @@ func (a *nativeEffectAuthority) ReconcileBinding(ctx context.Context, request Bi
 		Binding:             target.Binding,
 		Vault:               target.Vault,
 	}
-	proof, err := a.sign(ctx, fact, observation)
+	effects, err := a.read(ctx, order, true)
+	if err != nil || ctx.Err() != nil {
+		return nil, safeError(err)
+	}
+	if effects[4].Resolution.Outcome != outcome {
+		return nil, dborderowner.ErrDenied
+	}
+	proof, err := a.sign(ctx, dborderowner.NativeEffectAttestation{Resources: fact.ResourceAttestation, Publication: fact, Effects: effects})
 	if err != nil || ctx.Err() != nil {
 		return nil, safeError(err)
 	}

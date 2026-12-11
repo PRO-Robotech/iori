@@ -31,8 +31,7 @@ type NativeOwnerConfig struct {
 	Admission       AdmissionAuthority
 	CNPG            NativeCNPGAuthorities
 	OpenBao         NativeOpenBaoAuthorities
-	SignPublication func(context.Context, dborderowner.PublicationAttestation,
-		dbordereffect.OpenBaoBindingObservation) ([]byte, error)
+	SignPublication func(context.Context, dborderowner.NativeEffectAttestation) ([]byte, error)
 }
 
 type NativeCNPGAuthorities struct {
@@ -117,7 +116,9 @@ func openNativeOwner(ctx context.Context, config NativeOwnerConfig, registry *db
 	if err != nil {
 		return nil, err
 	}
-	effects, err := NewNativeEffectAuthority(NativeEffectConfig{Resources: cnpg, Binding: bao, SignPublication: config.SignPublication})
+	effects, err := NewNativeEffectAuthority(NativeEffectConfig{
+		Resources: cnpg, Binding: bao, Registry: effectsRegistry, SignPublication: config.SignPublication,
+	})
 	if err != nil {
 		return nil, err
 	}
