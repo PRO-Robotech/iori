@@ -7,7 +7,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -26,6 +28,7 @@ type projectionMetadataTestJournal struct {
 	*guardCoordinatorFixture
 	confirmed       map[uint16]walauthority.ObservationClaim
 	acceptedResults map[uint16][32]byte
+	sealErr         error
 }
 
 func (j *projectionMetadataTestJournal) ClaimAfterAcceptedObservationResult(ctx context.Context, window walauthority.ObservationWindow,
@@ -77,6 +80,9 @@ func (j *projectionMetadataTestJournal) SealConfirmedWithObservationResultOnce(c
 	claims []walauthority.ObservationClaim, result [32]byte, steps []uint16, acceptedStep uint16, acceptedResult [32]byte) error {
 	if acceptedStep != ProjectionMetadataTransitionStep || j.acceptedResults[acceptedStep] != acceptedResult {
 		return walauthority.ErrObservationConflict
+	}
+	if j.sealErr != nil {
+		return j.sealErr
 	}
 	return j.SealConfirmedOnce(ctx, window, claims, result, steps)
 }
@@ -222,8 +228,39 @@ func TestProjectionMetadataCoordinatorChargesBothAnchorsAndSealsOnce(t *testing.
 		t.Fatal("the failed seal reached fresh authority admission")
 	}
 	fixture.accepted[7] = last
+
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	journal.sealErr = errors.Join(context.DeadlineExceeded, errors.New("private-wal-message"))
+	if err := c.SealSigned(ctx, request.Digest, signed.CloseHandle, verifier, outcomes, currentProjectionMetadataProfile); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("seal changed the journal error: %v", err)
+	}
+	if confirmedTarget != 0 {
+		t.Fatal("an unconfirmed seal reached fresh authority admission")
+	}
+	var event map[string]any
+	if err := json.Unmarshal(logs.Bytes(), &event); err != nil || len(event) != 9 ||
+		event[slog.MessageKey] != "Iori projection metadata seal failed" || event[slog.LevelKey] != "WARN" ||
+		event["stage"] != "seal-cas" || event["reason"] != "deadline" || event["seal_cas"] != "unconfirmed" {
+		t.Fatalf("unexpected seal diagnostic: %s", logs.Bytes())
+	}
+	for _, field := range []string{"elapsed_ms", "stage_ms", "remaining_at_start_ms"} {
+		if value, ok := event[field].(float64); !ok || value < 0 || value > 60_000 {
+			t.Fatalf("invalid timing %s: %v", field, event[field])
+		}
+	}
+	if strings.Contains(logs.String(), "private-wal-message") || strings.Contains(logs.String(), request.Digest) || strings.Contains(logs.String(), signed.CloseHandle) {
+		t.Fatal("diagnostic exposed private Seal material")
+	}
+	journal.sealErr = nil
+	logs.Reset()
 	if err := c.SealSigned(ctx, request.Digest, signed.CloseHandle, verifier, outcomes, currentProjectionMetadataProfile); err != nil {
 		t.Fatal(err)
+	}
+	if logs.Len() != 0 {
+		t.Fatal("successful Seal emitted a diagnostic")
 	}
 	if err := c.SealSigned(ctx, request.Digest, signed.CloseHandle, verifier, outcomes, currentProjectionMetadataProfile); !errors.Is(err, walauthority.ErrObservationConflict) {
 		t.Fatalf("the successful window sealed a second time: %v", err)

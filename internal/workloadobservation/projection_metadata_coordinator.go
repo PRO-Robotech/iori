@@ -254,7 +254,7 @@ func (c *ProjectionMetadataCoordinator) AdvanceAcrossACL(ctx context.Context,
 // durable acceptances. The caller rechecks the applied ACL head before using
 // the result. The second quota-charged target check belongs to step four.
 func (c *ProjectionMetadataCoordinator) SealSigned(ctx context.Context, requestDigest, handle string,
-	verifier *ObservationOpeningVerifier, outcomes []ObservationOutcome, recheck func(context.Context) error) error {
+	verifier *ObservationOpeningVerifier, outcomes []ObservationOutcome, recheck func(context.Context) error) (err error) {
 	if c == nil || ctx == nil || verifier == nil || recheck == nil || !c.matchesTrust(verifier.trust) {
 		return walauthority.ErrObservationInvalid
 	}
@@ -267,32 +267,47 @@ func (c *ProjectionMetadataCoordinator) SealSigned(ctx context.Context, requestD
 	}
 	ctx, cancel := context.WithDeadline(ctx, bound.window.Deadline)
 	defer cancel()
+	started := time.Now()
+	diagnostic := projectionMetadataSealDiagnostic{
+		started: started, stageStarted: started, stage: projectionSealPreEpoch, cas: projectionSealCASNotInvoked,
+	}
+	defer func() { diagnostic.logFailure(ctx, err) }()
 	journal := c.config.Journal
 	if ctx.Err() != nil || journal.CheckObservationEpoch(ctx, bound.window) != nil {
 		return walauthority.ErrObservationUnavailable
 	}
+	diagnostic.enter(projectionSealVerifyOutcomes)
 	transition, result, err := bound.projectionMetadataTransitionOutcome(c.now(), outcomes)
 	if err != nil {
 		return err
 	}
 	commit := func(ctx context.Context, window walauthority.ObservationWindow, claims []walauthority.ObservationClaim,
 		sealedResult [sha256.Size]byte) error {
-		return journal.SealConfirmedWithObservationResultOnce(ctx, window, claims, sealedResult, projectionMetadataAcceptedSteps(),
+		diagnostic.enter(projectionSealCAS)
+		diagnostic.cas = projectionSealCASUnconfirmed
+		err := journal.SealConfirmedWithObservationResultOnce(ctx, window, claims, sealedResult, projectionMetadataAcceptedSteps(),
 			transition.Step, result)
+		if err == nil {
+			diagnostic.cas = projectionSealCASAcknowledged
+		}
+		return err
 	}
 	sealed, err := bound.sealOnce(ctx, commit, c.now(), c.config.Graph.coordinator, outcomes)
 	if err != nil {
 		return err
 	}
+	diagnostic.enter(projectionSealCurrentTarget)
 	if ctx.Err() != nil {
 		return walauthority.ErrObservationUnavailable
 	}
 	if err := c.config.ConfirmSealedTarget(ctx, bound.Target()); err != nil {
 		return err
 	}
+	diagnostic.enter(projectionSealProfile)
 	if err := recheck(ctx); err != nil {
 		return err
 	}
+	diagnostic.enter(projectionSealPostEpoch)
 	if journal.CheckObservationEpoch(ctx, bound.window) != nil || ctx.Err() != nil || !sealed.MatchesTarget(c.now(), bound.Target()) {
 		return walauthority.ErrObservationUnavailable
 	}
