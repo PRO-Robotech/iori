@@ -75,13 +75,10 @@ type CreatePlan struct {
 }
 
 // CreateClaim carries the complete native context to the installed signer and
-// journal. Request.RequestID is the AdmissionReview UID. The native user UID
-// and whole-provider plan pin accompany the e9 EffectRequest for the bridge.
+// journal. Request.RequestID is the AdmissionReview UID.
 type CreateClaim struct {
-	Target             CreateTarget
-	Writer             WriterIdentity
-	ProviderPlanDigest string
-	Request            dborderowner.EffectRequest
+	Target  CreateTarget
+	Request dborderowner.EffectRequest
 }
 
 type SignedCreatePermit struct {
@@ -209,9 +206,10 @@ func (h *handler) evaluate(ctx context.Context, uid string, request map[string]a
 	if dryRun {
 		return admissionResponse{UID: uid, Allowed: true}
 	}
-	claim := CreateClaim{Target: target, Writer: writer, ProviderPlanDigest: plan.ProviderPlanDigest,
+	claim := CreateClaim{Target: target,
 		Request: dborderowner.EffectRequest{RequestID: uid, Intent: dborderowner.EffectIntent{Order: plan.Order,
-			Operation: plan.Operation, TargetDigest: plan.TargetDigest, PlanDigest: body, Principal: writer.Username}}}
+			Operation: plan.Operation, TargetDigest: plan.TargetDigest, PlanDigest: body, Principal: writer.Username,
+			PrincipalUID: writer.UID, ProviderPlanDigest: plan.ProviderPlanDigest}}}
 	signed, err := h.cfg.SignPermit(ctx, claim)
 	if err != nil || ctx.Err() != nil {
 		return evidenceFailure(uid, err)

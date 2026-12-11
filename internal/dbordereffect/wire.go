@@ -230,17 +230,17 @@ func ConsumptionAuditValue(claim CreateClaim, dispatch dborderowner.EffectDispat
 	intent := claim.Request.Intent
 	if dispatch.Permit.Intent != intent || dispatch.RequestID != claim.Request.RequestID ||
 		!jwsv1.ValidJTI(dispatch.RequestID) || !jwsv1.ValidJTI(dispatch.Permit.ID) ||
-		!workloaddelivery.ValidMaterialDigest(claim.ProviderPlanDigest) ||
+		!workloaddelivery.ValidMaterialDigest(intent.ProviderPlanDigest) ||
 		!workloaddelivery.ValidMaterialDigest(dispatch.ProofDigest) || !workloaddelivery.ValidMaterialDigest(intent.PlanDigest) ||
-		!jwsv1.ValidJTI(claim.Writer.UID) || intent.Principal != claim.Writer.Username ||
+		!jwsv1.ValidJTI(intent.PrincipalUID) || !principal.MatchString(intent.Principal) ||
 		intent.Order.Key.Scope != claim.Target.Scope || !allowsOperation(claim.Target.Kind, intent.Operation) ||
 		intent.TargetDigest != TargetDigest(claim.Target, intent.Operation) ||
 		dispatch.ConsumedAt.IsZero() || !dispatch.ConsumedAt.Before(dispatch.Permit.ExpiresAt) {
 		return "", dborderowner.ErrInvalid
 	}
-	raw, _ := json.Marshal([]string{dispatch.RequestID, dispatch.Permit.ID, dispatch.ProofDigest, claim.ProviderPlanDigest,
+	raw, _ := json.Marshal([]string{dispatch.RequestID, dispatch.Permit.ID, dispatch.ProofDigest, intent.ProviderPlanDigest,
 		intent.Order.Key.RequestID, intent.Order.AttemptID, intent.Order.DecisionID, intent.TargetDigest, intent.PlanDigest,
-		claim.Writer.Username, claim.Writer.UID, dispatch.ConsumedAt.UTC().Format(time.RFC3339Nano),
+		intent.Principal, intent.PrincipalUID, dispatch.ConsumedAt.UTC().Format(time.RFC3339Nano),
 		dispatch.Permit.ExpiresAt.UTC().Format(time.RFC3339Nano)})
 	return domainDigest("iori/database/kubernetes/create-consumption/v1", raw), nil
 }

@@ -115,9 +115,10 @@ func fixtureConfig(t *testing.T, target CreateTarget, body []byte, op dborderown
 	}
 	cfg.SignPermit = func(_ context.Context, claim CreateClaim) (SignedCreatePermit, error) {
 		ports.sign++
-		if claim.Target != target || claim.Writer != writer || claim.Request.RequestID != uid(4) ||
-			claim.Request.Intent.PlanDigest != fingerprint || claim.Request.Intent.TargetDigest != TargetDigest(target, op) ||
-			claim.Request.Intent.Principal != writer.Username || claim.ProviderPlanDigest != "sha256:"+strings.Repeat("a", 64) {
+		intent := claim.Request.Intent
+		if claim.Target != target || claim.Request.RequestID != uid(4) || intent.PlanDigest != fingerprint ||
+			intent.TargetDigest != TargetDigest(target, op) || intent.Principal != writer.Username ||
+			intent.PrincipalUID != writer.UID || intent.ProviderPlanDigest != "sha256:"+strings.Repeat("a", 64) {
 			t.Fatal("permit request lost approved native identity or plan binding")
 		}
 		ports.claim = claim
