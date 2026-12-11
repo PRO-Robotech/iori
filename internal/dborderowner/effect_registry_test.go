@@ -94,6 +94,17 @@ func TestDatabaseOrderEffectRegistryPostgres(t *testing.T) {
 	for index, operation := range [...]EffectOperation{CreateCluster, CreateDatabase, CreateMigrationRole, CreateRuntimeRole} {
 		resolve(index, operation)
 	}
+	if got, err := registry.ReadAppliedEffects(ctx, order, false); err != nil || got != receipts {
+		t.Fatalf("resource signature snapshot lost exact WAL receipts: %v", err)
+	}
+	if _, err := registry.ReadAppliedEffects(ctx, order, true); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("publication signature snapshot accepted a missing binding: %v", err)
+	}
+	wrongDecision := order
+	wrongDecision.DecisionID = effectTestUID(114)
+	if _, err := registry.ReadAppliedEffects(ctx, wrongDecision, false); !errors.Is(err, ErrDenied) {
+		t.Fatalf("signature snapshot accepted a foreign decision: %v", err)
+	}
 	if _, err := gate.Consume(ctx, bindingPermit, bindingRequest, fixtureProof("permit", bindingPermit)); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("permitted binding before independently pinned resources: %v", err)
 	}

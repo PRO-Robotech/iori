@@ -56,6 +56,30 @@ func (r *EffectRegistry) ExpectedBinding(key Key) (Binding, error) {
 	return r.fence.store.ExpectedBinding(key)
 }
 
+// ReadAppliedEffects gives the native evidence signer one WAL-confirmed
+// receipt set for the exact admitted order. A resource snapshot contains the
+// four CNPG receipts and leaves the binding entry empty. A publication
+// snapshot also requires the applied OpenBao outcome.
+func (r *EffectRegistry) ReadAppliedEffects(ctx context.Context, order EffectOrder, includeBinding bool) ([5]AppliedEffect, error) {
+	if err := r.fence.authorize(order); err != nil {
+		return [5]AppliedEffect{}, err
+	}
+	return r.readAppliedEffects(ctx, order.Key, order.AttemptID, order.DecisionID, includeBinding)
+}
+
+func (r *EffectRegistry) readAppliedEffects(ctx context.Context, key Key, attemptID, decisionID string, includeBinding bool) ([5]AppliedEffect, error) {
+	return transact(ctx, r.fence.store, pgx.ReadOnly, func(tx pgx.Tx) ([5]AppliedEffect, error) {
+		accepted, err := matchingAdmission(ctx, tx, key, attemptID)
+		if err != nil {
+			return [5]AppliedEffect{}, err
+		}
+		if decisionID != "" && accepted.DecisionID != decisionID {
+			return [5]AppliedEffect{}, ErrDenied
+		}
+		return appliedOrderEffects(ctx, tx, *accepted, includeBinding)
+	})
+}
+
 func (r *EffectRegistry) PinResources(ctx context.Context, key Key, attemptID string, resources Resources, proof []byte) (Resources, error) {
 	observation := ResourceAttestation{Key: key, AttemptID: attemptID, Resources: resources}
 	guard, err := r.verifyApplied(ctx, NativeEffectAttestation{Resources: observation}, proof)
@@ -92,13 +116,7 @@ func (r *EffectRegistry) verifyApplied(ctx context.Context, fact NativeEffectAtt
 		return nil, ErrDenied
 	}
 	includeBinding := fact.Publication != (PublicationAttestation{})
-	effects, err := transact(ctx, registry, pgx.ReadOnly, func(tx pgx.Tx) ([5]AppliedEffect, error) {
-		accepted, err := matchingAdmission(ctx, tx, key, attemptID)
-		if err != nil {
-			return [5]AppliedEffect{}, err
-		}
-		return appliedOrderEffects(ctx, tx, *accepted, includeBinding)
-	})
+	effects, err := r.readAppliedEffects(ctx, key, attemptID, "", includeBinding)
 	if err != nil {
 		return nil, err
 	}
