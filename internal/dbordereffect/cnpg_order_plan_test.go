@@ -65,6 +65,62 @@ func TestCNPGOrderPlanLoadsExactApprovedNativeBodies(t *testing.T) {
 	}
 }
 
+func TestCNPGOrderPlanLoadsTargetOnlyFromItsSignedArchive(t *testing.T) {
+	cfg, renderer, draft, key := cnpgOrderPlanFixture(t)
+	ctx := t.Context()
+	target := draft.Objects[cnpgClusterIndex].Target
+	if got, err := renderer.LoadTarget(ctx, target); !errors.Is(err, dborderowner.ErrUnavailable) || got.Plan.Objects != nil {
+		t.Fatalf("missing signed archive: %v", err)
+	}
+	writeCNPGOrderTestApproval(t, cfg, draft, cnpgOrderTestApproval(t, draft), key)
+	for _, object := range draft.Objects {
+		got, err := renderer.LoadTarget(ctx, object.Target)
+		if err != nil || got.Order != draft.Order || got.Descriptor.Operation != object.Operation ||
+			got.Descriptor.TargetDigest != TargetDigest(object.Target, object.Operation) || len(got.Plan.Objects) != len(draft.Objects) {
+			t.Fatalf("target does not resolve its signed order and descriptor: %v", err)
+		}
+	}
+	for _, mutate := range []func(*CreateTarget){
+		func(t *CreateTarget) { t.Name = "../" + t.Name },
+		func(t *CreateTarget) { t.Name = strings.ToUpper(t.Name) },
+		func(t *CreateTarget) { t.Name += "-runtime" },
+		func(t *CreateTarget) { t.Kind = "Database" },
+		func(t *CreateTarget) { t.Resource = "" },
+		func(t *CreateTarget) { t.NamespaceUID = uid(999) },
+		func(t *CreateTarget) { t.Scope.Address.ProjectID = "foreign-project" },
+	} {
+		changed := target
+		mutate(&changed)
+		if got, err := renderer.LoadTarget(ctx, changed); !errors.Is(err, dborderowner.ErrDenied) || got.Plan.Objects != nil {
+			t.Fatalf("malformed or out-of-scope target reached its archive: %v", err)
+		}
+	}
+	otherOrder := draft.Order
+	otherOrder.DecisionID = uid(999)
+	other, err := renderer.Draft(otherOrder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approval := cnpgOrderTestApproval(t, other)
+	writeCNPGOrderTestApproval(t, cfg, other, approval, key)
+	if _, err := renderer.LoadTarget(ctx, other.Objects[cnpgClusterIndex].Target); err != nil {
+		t.Fatalf("other archive is invalid at its own filename: %v", err)
+	}
+	other.ApprovalFile = draft.ApprovalFile
+	writeCNPGOrderTestApproval(t, cfg, other, approval, key)
+	if got, err := renderer.LoadTarget(ctx, target); !errors.Is(err, dborderowner.ErrDenied) || got.Plan.Objects != nil {
+		t.Fatalf("valid signature on another order at this filename authorized the target: %v", err)
+	}
+	_, wrongKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeCNPGOrderTestApproval(t, cfg, draft, cnpgOrderTestApproval(t, draft), wrongKey)
+	if got, err := renderer.LoadTarget(ctx, target); !errors.Is(err, dborderowner.ErrDenied) || got.Plan.Objects != nil {
+		t.Fatalf("correct filename with untrusted signature authorized the target: %v", err)
+	}
+}
+
 func TestCNPGOrderPlanDeniesMismatchedApprovalAndPrivilegeChange(t *testing.T) {
 	cfg, renderer, draft, key := cnpgOrderPlanFixture(t)
 	for _, tc := range []struct {

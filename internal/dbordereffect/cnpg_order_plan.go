@@ -24,9 +24,15 @@ const (
 	cnpgMigrationUser     = "app_migration"
 	cnpgRuntimeUser       = "iori_example_app"
 	cnpgApplicationSchema = "iori_example"
+	cnpgDatabaseSuffix    = "-application"
+	cnpgMigrationSuffix   = "-migration"
+	cnpgRuntimeSuffix     = "-runtime"
 )
 
-var cnpgPostgresImageTag = regexp.MustCompile(`^18\.[0-9]+([._-][A-Za-z0-9._-]+)?$`)
+var (
+	cnpgPostgresImageTag = regexp.MustCompile(`^18\.[0-9]+([._-][A-Za-z0-9._-]+)?$`)
+	cnpgOrderClusterName = regexp.MustCompile(`^iori-[0-9a-f]{24}-pg$`)
+)
 
 // CNPGOrderPlanProfile is the installed postgres-small profile. The two OCI
 // references include both tag and digest. AdmissionProfileDigest identifies
@@ -131,7 +137,7 @@ func (r *CNPGOrderPlanRenderer) Draft(order dborderowner.EffectOrder) (CNPGOrder
 	cluster := "iori-" + nameDigest[:24] + "-pg"
 	draft := CNPGOrderPlanDraft{Order: order, ProfileDigest: r.profileDigest, ApprovalFile: cluster + ".json",
 		Objects: make([]CNPGCreateObject, cnpgResourceCount), MaterialTarget: CNPGMaterialTarget{
-			ClusterName: cluster, DatabaseName: cluster + "-application", RuntimeRoleName: cluster + "-runtime",
+			ClusterName: cluster, DatabaseName: cluster + cnpgDatabaseSuffix, RuntimeRoleName: cluster + cnpgRuntimeSuffix,
 			Database: cnpgApplicationDB, DatabaseOwner: cnpgMigrationUser, RuntimeRole: cnpgRuntimeUser,
 		}}
 	submissions := [cnpgResourceCount]struct {
@@ -140,7 +146,7 @@ func (r *CNPGOrderPlanRenderer) Draft(order dborderowner.EffectOrder) (CNPGOrder
 	}{
 		{kind: "Cluster", name: cluster, spec: r.clusterSpec()},
 		{kind: "Database", name: draft.MaterialTarget.DatabaseName, spec: cnpgOrderDatabaseSpec(cluster)},
-		{kind: "DatabaseRole", name: cluster + "-migration", spec: cnpgOrderRoleSpec(cluster, cnpgMigrationUser)},
+		{kind: "DatabaseRole", name: cluster + cnpgMigrationSuffix, spec: cnpgOrderRoleSpec(cluster, cnpgMigrationUser)},
 		{kind: "DatabaseRole", name: draft.MaterialTarget.RuntimeRoleName, spec: cnpgOrderRoleSpec(cluster, cnpgRuntimeUser)},
 	}
 	for i, item := range submissions {

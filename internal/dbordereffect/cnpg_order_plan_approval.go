@@ -10,6 +10,7 @@ import (
 	"maps"
 	"path/filepath"
 	"reflect"
+	"strings"
 
 	"github.com/gowebpki/jcs"
 
@@ -77,24 +78,102 @@ func canonicalCNPGOrderArtifact(value any) ([]byte, error) {
 // Load resolves an exact order to approved native bodies without a Kubernetes
 // write, including a dry run. An absent artifact leaves the order unavailable.
 func (r *CNPGOrderPlanRenderer) Load(ctx context.Context, order dborderowner.EffectOrder) (CNPGOrderPlan, error) {
-	var empty CNPGOrderPlan
 	if ctx.Err() != nil {
-		return empty, dborderowner.ErrUnavailable
+		return CNPGOrderPlan{}, dborderowner.ErrUnavailable
 	}
 	draft, err := r.Draft(order)
 	if err != nil {
-		return empty, err
+		return CNPGOrderPlan{}, err
 	}
-	raw, err := trustedfile.Read(filepath.Join(r.directory, draft.ApprovalFile), maxReviewSize, false)
+	bundle, err := r.readBundle(ctx, draft.ApprovalFile)
+	if err != nil {
+		return CNPGOrderPlan{}, err
+	}
+	return r.verifyBundle(ctx, draft, bundle)
+}
+
+// CNPGTargetPlan contains an order recovered from an independently signed
+// archive and its exact target descriptor. A live caller must still match
+// the complete approved plan against the owner's WAL-confirmed frozen plan.
+type CNPGTargetPlan struct {
+	Order      dborderowner.EffectOrder
+	Plan       CNPGOrderPlan
+	Descriptor dborderowner.EffectDescriptor
+}
+
+// LoadTarget resolves one literal CNPG target using its deterministic approval
+// filename. It uses a single bounded read and trusts the decoded order only
+// after checking the signature, derived filename, profile and target.
+func (r *CNPGOrderPlanRenderer) LoadTarget(ctx context.Context, target CreateTarget) (CNPGTargetPlan, error) {
+	if r == nil || target.NamespaceTarget != r.profile.Namespace {
+		return CNPGTargetPlan{}, dborderowner.ErrDenied
+	}
+	file, ok := cnpgTargetApprovalFile(target)
+	if !ok {
+		return CNPGTargetPlan{}, dborderowner.ErrDenied
+	}
+	bundle, err := r.readBundle(ctx, file)
+	if err != nil {
+		return CNPGTargetPlan{}, err
+	}
+	draft, err := r.Draft(bundle.Approval.Order)
+	if err != nil || draft.ApprovalFile != file {
+		return CNPGTargetPlan{}, dborderowner.ErrDenied
+	}
+	plan, err := r.verifyBundle(ctx, draft, bundle)
+	if err != nil {
+		return CNPGTargetPlan{}, err
+	}
+	for i, object := range plan.Objects {
+		if object.Target == target {
+			return CNPGTargetPlan{Order: draft.Order, Plan: plan, Descriptor: plan.Descriptors[i]}, nil
+		}
+	}
+	return CNPGTargetPlan{}, dborderowner.ErrDenied
+}
+
+func cnpgTargetApprovalFile(target CreateTarget) (string, bool) {
+	if target.Resource == "" || target.Resource != cnpgResource(target.Kind) {
+		return "", false
+	}
+	cluster := target.Name
+	var ok bool
+	switch target.Kind {
+	case "Cluster":
+		ok = true
+	case "Database":
+		cluster, ok = strings.CutSuffix(target.Name, cnpgDatabaseSuffix)
+	case "DatabaseRole":
+		cluster, ok = strings.CutSuffix(target.Name, cnpgRuntimeSuffix)
+		if !ok {
+			cluster, ok = strings.CutSuffix(target.Name, cnpgMigrationSuffix)
+		}
+	}
+	if !ok || !cnpgOrderClusterName.MatchString(cluster) {
+		return "", false
+	}
+	return cluster + ".json", true
+}
+
+func (r *CNPGOrderPlanRenderer) readBundle(ctx context.Context, file string) (cnpgOrderPlanBundle, error) {
+	if ctx.Err() != nil {
+		return cnpgOrderPlanBundle{}, dborderowner.ErrUnavailable
+	}
+	raw, err := trustedfile.Read(filepath.Join(r.directory, file), maxReviewSize, false)
 	if err != nil || ctx.Err() != nil {
-		return empty, dborderowner.ErrUnavailable
+		return cnpgOrderPlanBundle{}, dborderowner.ErrUnavailable
 	}
 	var bundle cnpgOrderPlanBundle
 	if !jwsv1.DecodeCanonical(raw, &bundle) || len(bundle.Signature) != ed25519.SignatureSize {
-		return empty, dborderowner.ErrDenied
+		return cnpgOrderPlanBundle{}, dborderowner.ErrDenied
 	}
+	return bundle, nil
+}
+
+func (r *CNPGOrderPlanRenderer) verifyBundle(ctx context.Context, draft CNPGOrderPlanDraft, bundle cnpgOrderPlanBundle) (CNPGOrderPlan, error) {
+	var empty CNPGOrderPlan
 	approval := bundle.Approval
-	if approval.Order != order || approval.ProfileDigest != draft.ProfileDigest || approval.DraftDigests != draft.DraftDigests {
+	if approval.Order != draft.Order || approval.ProfileDigest != draft.ProfileDigest || approval.DraftDigests != draft.DraftDigests {
 		return empty, dborderowner.ErrDenied
 	}
 	message, err := CNPGOrderPlanApprovalMessage(approval)

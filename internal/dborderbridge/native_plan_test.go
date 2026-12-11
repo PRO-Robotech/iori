@@ -25,13 +25,8 @@ import (
 func TestNativePlanResolvesSameApprovedOperations(t *testing.T) {
 	cfg, draft := nativePlanFixture(t)
 	ctx := context.Background()
-	resolved := draft.Order
 	var lookupErr error
 	var lookups int
-	cfg.ResolveAdmittedOrder = func(_ context.Context, _ dbordereffect.CreateTarget) (dborderowner.EffectOrder, error) {
-		lookups++
-		return resolved, lookupErr
-	}
 	plan, err := NewNativePlan(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -42,9 +37,20 @@ func TestNativePlanResolvesSameApprovedOperations(t *testing.T) {
 	}
 	objects, err := plan.ResolveObjects(ctx, draft.Order)
 	if err != nil || len(objects) != 4 || lookups != 0 {
-		t.Fatalf("objects = %d, err = %v, admission lookups = %d", len(objects), err, lookups)
+		t.Fatalf("objects = %d, err = %v, WAL reads = %d", len(objects), err, lookups)
 	}
 	providerDigest, err := dborderowner.CanonicalEffectPlanDigest(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frozen := dborderowner.FrozenEffectPlan{Plan: current, Digest: providerDigest, FrozenAt: time.Now()}
+	resolve, err := plan.CreatePlanResolver(func(_ context.Context, order dborderowner.EffectOrder) (dborderowner.FrozenEffectPlan, error) {
+		lookups++
+		if order != draft.Order {
+			t.Fatalf("looked up unverified order: %v", order)
+		}
+		return frozen, lookupErr
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +60,7 @@ func TestNativePlanResolvesSameApprovedOperations(t *testing.T) {
 		if err != nil || body != descriptor.PlanDigest {
 			t.Fatalf("object %d does not match approved body: %v", i, err)
 		}
-		created, err := plan.ResolveCreatePlan(ctx, object.Target, cfg.CNPG.Profile.Writer)
+		created, err := resolve(ctx, object.Target, cfg.CNPG.Profile.Writer)
 		if err != nil || created.Order != draft.Order || created.Operation != descriptor.Operation || created.PlanDigest != body ||
 			created.TargetDigest != descriptor.TargetDigest || created.ProviderPlanDigest != providerDigest {
 			t.Fatalf("operation %d did not resolve to the same plan: %v", i, err)
@@ -71,30 +77,49 @@ func TestNativePlanResolvesSameApprovedOperations(t *testing.T) {
 	target := objects[0].Target
 	writer := cfg.CNPG.Profile.Writer
 	writer.UID = nativePlanUID(99)
-	if _, err := plan.ResolveCreatePlan(ctx, target, writer); !errors.Is(err, dborderowner.ErrDenied) {
+	if _, err := resolve(ctx, target, writer); !errors.Is(err, dborderowner.ErrDenied) {
 		t.Fatalf("wrong writer: %v", err)
 	}
 	foreign := target
 	foreign.NamespaceUID = nativePlanUID(99)
-	if _, err := plan.ResolveCreatePlan(ctx, foreign, cfg.CNPG.Profile.Writer); !errors.Is(err, dborderowner.ErrDenied) {
+	if _, err := resolve(ctx, foreign, cfg.CNPG.Profile.Writer); !errors.Is(err, dborderowner.ErrDenied) {
 		t.Fatalf("wrong namespace epoch: %v", err)
 	}
 	if lookups != 4 {
-		t.Fatalf("invalid writer or namespace reached admission lookup: %d lookups", lookups)
+		t.Fatalf("invalid writer or namespace reached the WAL reader: %d lookups", lookups)
 	}
 	foreign = target
 	foreign.Name += "-other"
-	if _, err := plan.ResolveCreatePlan(ctx, foreign, cfg.CNPG.Profile.Writer); !errors.Is(err, dborderowner.ErrDenied) {
+	if _, err := resolve(ctx, foreign, cfg.CNPG.Profile.Writer); !errors.Is(err, dborderowner.ErrDenied) {
 		t.Fatalf("unapproved object: %v", err)
 	}
+	if lookups != 4 {
+		t.Fatalf("malformed target reached the WAL reader: %d lookups", lookups)
+	}
 	lookupErr = dborderowner.ErrNotFound
-	if _, err := plan.ResolveCreatePlan(ctx, target, cfg.CNPG.Profile.Writer); !errors.Is(err, dborderowner.ErrDenied) {
-		t.Fatalf("missing admitted order: %v", err)
+	if _, err := resolve(ctx, target, cfg.CNPG.Profile.Writer); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatalf("missing frozen plan: %v", err)
+	}
+	lookupErr = dborderowner.ErrUnavailable
+	if _, err := resolve(ctx, target, cfg.CNPG.Profile.Writer); !errors.Is(err, dborderowner.ErrUnavailable) {
+		t.Fatalf("unconfirmed WAL read: %v", err)
 	}
 	lookupErr = nil
-	resolved.DecisionID = nativePlanUID(99)
-	if _, err := plan.ResolveCreatePlan(ctx, target, cfg.CNPG.Profile.Writer); !errors.Is(err, dborderowner.ErrUnavailable) {
-		t.Fatalf("unapproved decision: %v", err)
+	frozen.Plan.Order.DecisionID = nativePlanUID(99)
+	if _, err := resolve(ctx, target, cfg.CNPG.Profile.Writer); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatalf("wrong frozen decision: %v", err)
+	}
+	frozen.Plan.Order = draft.Order
+	frozen.Plan.Operations[4].TargetDigest = "sha256:" + strings.Repeat("0", 64)
+	frozen.Digest, err = dborderowner.CanonicalEffectPlanDigest(frozen.Plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolve(ctx, target, cfg.CNPG.Profile.Writer); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatalf("unrelated frozen OpenBao target: %v", err)
+	}
+	if _, err := plan.CreatePlanResolver(nil); !errors.Is(err, dborderowner.ErrInvalid) {
+		t.Fatalf("missing WAL reader: %v", err)
 	}
 	cfg.OpenBao.VaultPathPrefix += "-other"
 	if _, err := NewNativePlan(cfg); !errors.Is(err, dborderowner.ErrInvalid) {
@@ -201,7 +226,6 @@ func nativePlanFixture(t *testing.T) (NativePlanConfig, dbordereffect.CNPGOrderP
 			Vault: vault, VaultPathPrefix: "kv/data/database/orders"},
 	}
 	order := dborderowner.EffectOrder{Key: dborderowner.Key{Scope: scope, RequestID: "notes"}, AttemptID: nativePlanUID(4), DecisionID: nativePlanUID(5)}
-	cfg.ResolveAdmittedOrder = func(context.Context, dbordereffect.CreateTarget) (dborderowner.EffectOrder, error) { return order, nil }
 	renderer, err := dbordereffect.NewCNPGOrderPlanRenderer(cfg.CNPG)
 	if err != nil {
 		t.Fatal(err)

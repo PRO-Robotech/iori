@@ -40,7 +40,7 @@ func NewNativePlan(cfg NativePlanConfig) (*NativePlan, error) {
 	profile := cfg.CNPG.Profile
 	if profile.Namespace.Scope != cfg.Registry.Scope || profile.Namespace.ClusterID != cfg.Registry.ClusterID ||
 		profile.Namespace.NamespaceUID != cfg.Registry.NamespaceUID || cfg.OpenBao.Scope != cfg.Registry.Scope ||
-		cfg.OpenBao.Vault != cfg.Registry.Vault || cfg.OpenBao.VaultPathPrefix != cfg.Registry.VaultPathPrefix || cfg.ResolveAdmittedOrder == nil {
+		cfg.OpenBao.Vault != cfg.Registry.Vault || cfg.OpenBao.VaultPathPrefix != cfg.Registry.VaultPathPrefix {
 		return nil, dborderowner.ErrInvalid
 	}
 	renderer, err := dbordereffect.NewCNPGOrderPlanRenderer(cfg.CNPG)
@@ -70,9 +70,45 @@ func (p *NativePlan) ResolveObjects(ctx context.Context, order dborderowner.Effe
 	return cnpg.Objects, err
 }
 
+// ReadFrozenNativePlan reads an existing, WAL-confirmed frozen provider plan
+// after startup has installed the scoped fence.
+type ReadFrozenNativePlan func(context.Context, dborderowner.EffectOrder) (dborderowner.FrozenEffectPlan, error)
+
+// CreatePlanResolver obtains the order from the one signed archive selected
+// by the native target and confirms the complete plan with the scoped fence.
+// The read supports historical observations. The fence still gates live
+// mutations, including reservation and permit consumption.
+func (p *NativePlan) CreatePlanResolver(readFrozenPlan ReadFrozenNativePlan) (dbordereffect.ResolveCreatePlan, error) {
+	if readFrozenPlan == nil {
+		return nil, dborderowner.ErrInvalid
+	}
+	return func(ctx context.Context, target dbordereffect.CreateTarget, writer dbordereffect.WriterIdentity) (dbordereffect.CreatePlan, error) {
+		if target.NamespaceTarget != p.namespace || writer != p.writer {
+			return dbordereffect.CreatePlan{}, dborderowner.ErrDenied
+		}
+		approved, err := p.renderer.LoadTarget(ctx, target)
+		if err != nil {
+			return dbordereffect.CreatePlan{}, planReadError(err)
+		}
+		_, digest, err := p.compose(approved.Order, approved.Plan)
+		if err != nil {
+			return dbordereffect.CreatePlan{}, err
+		}
+		if err := requireFrozenNativePlan(ctx, readFrozenPlan, approved.Order, digest); err != nil {
+			return dbordereffect.CreatePlan{}, err
+		}
+		descriptor := approved.Descriptor
+		return dbordereffect.CreatePlan{Order: approved.Order, Operation: descriptor.Operation, Writer: writer,
+			TargetDigest: descriptor.TargetDigest, PlanDigest: descriptor.PlanDigest, ProviderPlanDigest: digest}, nil
+	}, nil
+}
+
 func (p *NativePlan) ResolveCreatePlan(ctx context.Context, target dbordereffect.CreateTarget, writer dbordereffect.WriterIdentity) (dbordereffect.CreatePlan, error) {
 	if target.NamespaceTarget != p.namespace || writer != p.writer {
 		return dbordereffect.CreatePlan{}, dborderowner.ErrDenied
+	}
+	if p.resolveOrder == nil {
+		return dbordereffect.CreatePlan{}, dborderowner.ErrUnavailable
 	}
 	order, err := p.resolveOrder(ctx, target)
 	if err != nil {
@@ -96,7 +132,7 @@ func (p *NativePlan) ResolveCreatePlan(ctx context.Context, target dbordereffect
 // Bind the journal after owner startup. CurrentPlan never waits on these reads.
 type NativePlanJournal struct {
 	ReadOrder      func(context.Context, dborderowner.Key) (dborderowner.Order, error)
-	ReadFrozenPlan func(context.Context, dborderowner.EffectOrder) (dborderowner.FrozenEffectPlan, error)
+	ReadFrozenPlan ReadFrozenNativePlan
 }
 
 // MaterialReader resolves exact CNPG material coordinates from an admitted,
@@ -126,37 +162,52 @@ func (p *NativePlan) resolveMaterial(ctx context.Context, order dborderowner.Eff
 		accepted.Resources == nil || !matchesNativePlanResources(p.namespace, *accepted.Resources) {
 		return dbordereffect.CNPGMaterialOrder{}, dborderowner.ErrDenied
 	}
-	frozen, err := journal.ReadFrozenPlan(ctx, order)
-	if err != nil {
-		return dbordereffect.CNPGMaterialOrder{}, planReadError(err)
-	}
-	frozenDigest, err := dborderowner.CanonicalEffectPlanDigest(frozen.Plan)
-	if err != nil || frozen.Plan.Order != order || frozen.FrozenAt.IsZero() || frozen.Digest != digest || frozenDigest != digest {
-		return dbordereffect.CNPGMaterialOrder{}, dborderowner.ErrDenied
-	}
-	if ctx.Err() != nil {
-		return dbordereffect.CNPGMaterialOrder{}, dborderowner.ErrUnavailable
+	if err := requireFrozenNativePlan(ctx, journal.ReadFrozenPlan, order, digest); err != nil {
+		return dbordereffect.CNPGMaterialOrder{}, err
 	}
 	return dbordereffect.CNPGMaterialOrder{Accepted: accepted.Accepted, ProviderPlanDigest: digest, Target: cnpg.MaterialTarget,
 		Pin: dborderowner.ResourceAttestation{Key: order.Key, AttemptID: order.AttemptID, Resources: *accepted.Resources}}, nil
 }
 
 func (p *NativePlan) load(ctx context.Context, order dborderowner.EffectOrder) (dbordereffect.CNPGOrderPlan, dborderowner.EffectPlan, string, error) {
-	binding, err := p.binding.Describe(order)
-	if err != nil {
-		return dbordereffect.CNPGOrderPlan{}, dborderowner.EffectPlan{}, "", planReadError(err)
-	}
 	cnpg, err := p.renderer.Load(ctx, order)
 	if err != nil {
 		return dbordereffect.CNPGOrderPlan{}, dborderowner.EffectPlan{}, "", planReadError(err)
+	}
+	plan, digest, err := p.compose(order, cnpg)
+	if err != nil {
+		return dbordereffect.CNPGOrderPlan{}, dborderowner.EffectPlan{}, "", err
+	}
+	return cnpg, plan, digest, nil
+}
+
+func (p *NativePlan) compose(order dborderowner.EffectOrder, cnpg dbordereffect.CNPGOrderPlan) (dborderowner.EffectPlan, string, error) {
+	binding, err := p.binding.Describe(order)
+	if err != nil {
+		return dborderowner.EffectPlan{}, "", planReadError(err)
 	}
 	operations := append(slices.Clone(cnpg.Descriptors[:]), binding)
 	plan := dborderowner.EffectPlan{Order: order, Operations: operations}
 	digest, err := dborderowner.CanonicalEffectPlanDigest(plan)
 	if err != nil {
-		return dbordereffect.CNPGOrderPlan{}, dborderowner.EffectPlan{}, "", dborderowner.ErrDenied
+		return dborderowner.EffectPlan{}, "", dborderowner.ErrDenied
 	}
-	return cnpg, plan, digest, nil
+	return plan, digest, nil
+}
+
+func requireFrozenNativePlan(ctx context.Context, read ReadFrozenNativePlan, order dborderowner.EffectOrder, digest string) error {
+	frozen, err := read(ctx, order)
+	if err != nil {
+		return planReadError(err)
+	}
+	frozenDigest, err := dborderowner.CanonicalEffectPlanDigest(frozen.Plan)
+	if err != nil || frozen.Plan.Order != order || frozen.FrozenAt.IsZero() || frozen.Digest != digest || frozenDigest != digest {
+		return dborderowner.ErrDenied
+	}
+	if ctx.Err() != nil {
+		return dborderowner.ErrUnavailable
+	}
+	return nil
 }
 
 func matchesNativePlanResources(namespace dbordereffect.NamespaceTarget, resources dborderowner.Resources) bool {
