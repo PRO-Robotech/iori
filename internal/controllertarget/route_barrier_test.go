@@ -72,6 +72,23 @@ func TestRouteOpeningRequiresExactPublishedMixedBarrier(t *testing.T) {
 	if _, err := authority.AuthorizeOpenRouteFence(t.Context(), scope, fence, fence.TargetsDigest); !errors.Is(err, routeledger.ErrStale) {
 		t.Fatalf("read differently opened route: %v", err)
 	}
+	fusedAuthority := *authority
+	reader := &countedRouteTargetReader{TargetReader: source}
+	fusedAuthority.targets = reader
+	command := routeledger.DeclarationIntent{Scope: scope, Fence: fence, Action: routeledger.DeclareRoute}
+	if _, err := fusedAuthority.AuthorizeVerifiedPoolWrite(t.Context(), command, digest); err != nil || reader.reads != 1 {
+		t.Fatalf("open barrier and declaration in one target read: %v, reads %d", err, reader.reads)
+	}
+	if _, err := fusedAuthority.AuthorizeVerifiedPoolWrite(t.Context(), command, fence.TargetsDigest); !errors.Is(err, routeledger.ErrStale) || reader.reads != 2 {
+		t.Fatalf("pool write with different barrier: %v, reads %d", err, reader.reads)
+	}
+	missingPin := *source
+	missingPin.reply = proto.CloneOf(target)
+	missingPin.reply.ActiveTrustedBuildBarrier = nil
+	reader.TargetReader = &missingPin
+	if _, err := fusedAuthority.AuthorizeVerifiedPoolWrite(t.Context(), command, digest); !errors.Is(err, routeledger.ErrUnavailable) || reader.reads != 3 {
+		t.Fatalf("pool write with unconfirmed release barrier: %v, reads %d", err, reader.reads)
+	}
 
 	type scenario struct {
 		authority  RouteAuthority

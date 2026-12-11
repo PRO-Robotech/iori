@@ -6,6 +6,7 @@ package routeledger
 import (
 	"context"
 	"errors"
+	"reflect"
 	"slices"
 	"time"
 
@@ -61,6 +62,14 @@ type PoolEvidence struct {
 // current readiness of the exact selected Pods for this route and fence.
 type PoolAuthority interface {
 	AuthorizeRoutePool(context.Context, PoolQuery) (*PoolEvidence, error)
+}
+
+// VerifiedPoolWriteAuthority checks the installed open barrier and exact pool
+// declaration against one freshly read current target. It runs under the
+// locked route row, independently of the workload evidence reads.
+type VerifiedPoolWriteAuthority interface {
+	DeclarationAuthority
+	AuthorizeVerifiedPoolWrite(ctx context.Context, intent DeclarationIntent, barrierDigest string) ([]store.FenceTarget, error)
 }
 
 type VerifiedPoolCommand struct {
@@ -189,10 +198,27 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 		if err != nil || version != 0 {
 			return version, err
 		}
-		if _, err := o.authorizeOpen(publication, state); err != nil {
+		authorizeDeclaration := o.ledger.declarations.AuthorizeRoute
+		fused, supported := o.config.Authority.(VerifiedPoolWriteAuthority)
+		// Only one installed authority can speak for both policies. Restrict
+		// the comparison to pointers so unrelated or value implementations
+		// keep the existing separate authorization path.
+		if supported && reflect.ValueOf(fused).Kind() == reflect.Pointer && fused == o.ledger.declarations {
+			if state.barrierDigest == nil {
+				return 0, ErrStale
+			}
+			authorizeDeclaration = func(ctx context.Context, intent DeclarationIntent) error {
+				inventory, err := fused.AuthorizeVerifiedPoolWrite(ctx, intent, *state.barrierDigest)
+				if err != nil {
+					return err
+				}
+				_, err = o.canonicalInventory(state.Fence, inventory)
+				return err
+			}
+		} else if _, err := o.authorizeOpen(publication, state); err != nil {
 			return 0, err
 		}
-		return o.ledger.writePoolChange(publication, tx, key, scope, command.CommandID, intent, action, state, change, evidence)
+		return o.ledger.writePoolChange(publication, tx, key, scope, command.CommandID, intent, action, state, change, evidence, authorizeDeclaration)
 	})
 	if err == ErrUnavailable {
 		return recoverReceipt(err)

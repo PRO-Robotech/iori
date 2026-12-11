@@ -4,6 +4,7 @@
 package controllertarget
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -197,6 +198,68 @@ func TestRouteAuthorityDeclarationUsesExactCurrentReferenceAndRetirement(t *test
 	if err := authority.AuthorizeRoute(t.Context(), command); !errors.Is(err, routeledger.ErrStale) {
 		t.Fatalf("restore with outdated plan: %v", err)
 	}
+}
+
+func TestRouteAuthorityVerifiedPoolWriteRequiresCurrentDeclaration(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*testing.T, *targetFixture, *routeledger.DeclarationIntent)
+		want   error
+		reads  int
+	}{
+		{name: "publish current route", reads: 1},
+		{name: "restore current route", reads: 1, change: func(_ *testing.T, _ *targetFixture, intent *routeledger.DeclarationIntent) {
+			intent.Action, intent.RemovedAtRevision = routeledger.RestoreRoute, 2
+		}},
+		{name: "pending assignment", want: routeledger.ErrStale, reads: 1, change: func(_ *testing.T, source *targetFixture, _ *routeledger.DeclarationIntent) {
+			source.reply.Target.Mode = "pending_barrier"
+		}},
+		{name: "new revision", want: routeledger.ErrStale, reads: 1, change: func(_ *testing.T, source *targetFixture, _ *routeledger.DeclarationIntent) {
+			source.reply.Target.Revision = proto.Int64(source.reply.Target.GetRevision() + 1)
+		}},
+		{name: "noncanonical inventory", want: routeledger.ErrUnavailable, reads: 1, change: func(_ *testing.T, source *targetFixture, _ *routeledger.DeclarationIntent) {
+			slices.Reverse(source.reply.ProtectedTargets)
+		}},
+		{name: "foreign controller", want: routeledger.ErrStale, change: func(_ *testing.T, _ *targetFixture, intent *routeledger.DeclarationIntent) {
+			intent.Fence.ControllerID = "foreign-controller"
+		}},
+		{name: "revoked target read", want: routeledger.ErrStale, reads: 1, change: func(_ *testing.T, source *targetFixture, _ *routeledger.DeclarationIntent) {
+			source.err = status.Error(codes.PermissionDenied, "revoked")
+		}},
+		{name: "restore still withdrawn route", want: routeledger.ErrStale, reads: 1, change: func(t *testing.T, source *targetFixture, intent *routeledger.DeclarationIntent) {
+			intent.Action, intent.RemovedAtRevision = routeledger.RestoreRoute, 2
+			source.reply.Current = routeAuthoritySnapshot(t, intent.Fence.Revision, &ioriv1.ExternalRef{Id: intent.Scope.RouteID, Version: "v2"})
+			source.reply.RouteRetirements = []*ioriv1.RouteRetirement{{Ref: &ioriv1.ExternalRef{Id: intent.Scope.RouteID, Version: intent.Scope.RouteVersion}, RemovedAtRevision: 2}}
+		}},
+		{name: "withdraw command", want: routeledger.ErrInvalid, change: func(_ *testing.T, _ *targetFixture, intent *routeledger.DeclarationIntent) {
+			intent.Action, intent.RemovedAtRevision = routeledger.RetireRoute, 2
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			authority, source, scope, fence, inventory := routeAuthorityFixture(t)
+			reader := &countedRouteTargetReader{TargetReader: source}
+			authority.targets = reader
+			intent := routeledger.DeclarationIntent{Scope: scope, Fence: fence, Action: routeledger.DeclareRoute}
+			if tc.change != nil {
+				tc.change(t, source, &intent)
+			}
+			got, err := authority.AuthorizeVerifiedPoolWrite(t.Context(), intent, fence.TargetsDigest)
+			if !errors.Is(err, tc.want) || reader.reads != tc.reads ||
+				(tc.want == nil && !slices.Equal(got, inventory)) || (tc.want != nil && got != nil) {
+				t.Fatalf("locked authorization returned %v, %v after %d reads, want %v and %d reads", got, err, reader.reads, tc.want, tc.reads)
+			}
+		})
+	}
+}
+
+type countedRouteTargetReader struct {
+	TargetReader
+	reads int
+}
+
+func (r *countedRouteTargetReader) GetTarget(ctx context.Context, environmentID string) (*ioriv1.ControllerTarget, error) {
+	r.reads++
+	return r.TargetReader.GetTarget(ctx, environmentID)
 }
 
 func routeAuthorityFixture(t *testing.T) (*RouteAuthority, *targetFixture, routeledger.Scope, routeledger.Fence, []store.FenceTarget) {

@@ -35,7 +35,7 @@ type routeTarget struct {
 	references map[[2]string]int64
 }
 
-var _ routeledger.DeclarationAuthority = (*RouteAuthority)(nil)
+var _ routeledger.VerifiedPoolWriteAuthority = (*RouteAuthority)(nil)
 
 func NewRouteAuthority(scope routeledger.Scope, targets TargetReader, transition *fenceproof.TransitionVerifier) (*RouteAuthority, error) {
 	if !scope.Valid() || targets == nil {
@@ -49,6 +49,41 @@ func NewRouteAuthority(scope routeledger.Scope, targets TargetReader, transition
 }
 
 func (a *RouteAuthority) AuthorizeRoute(ctx context.Context, command routeledger.DeclarationIntent) error {
+	if err := validateRouteDeclaration(command); err != nil {
+		return err
+	}
+	target, err := a.freshRouteTarget(ctx, command.Scope, command.Fence, false)
+	if err != nil {
+		return err
+	}
+	return target.matchRouteDeclaration(command)
+}
+
+// AuthorizeVerifiedPoolWrite checks both final publication predicates against
+// the same live controller target. Withdrawal keeps its own authorization.
+func (a *RouteAuthority) AuthorizeVerifiedPoolWrite(ctx context.Context, command routeledger.DeclarationIntent,
+	barrierDigest string,
+) ([]store.FenceTarget, error) {
+	if command.Action == routeledger.RetireRoute {
+		return nil, routeledger.ErrInvalid
+	}
+	if err := validateRouteDeclaration(command); err != nil {
+		return nil, err
+	}
+	target, err := a.freshRouteTarget(ctx, command.Scope, command.Fence, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.matchRoutePublishedBarrier(target.source, barrierDigest); err != nil {
+		return nil, err
+	}
+	if err := target.matchRouteDeclaration(command); err != nil {
+		return nil, err
+	}
+	return target.inventory, nil
+}
+
+func validateRouteDeclaration(command routeledger.DeclarationIntent) error {
 	fence := command.Fence
 	if fence.Revision < 1 {
 		return routeledger.ErrInvalid
@@ -65,11 +100,11 @@ func (a *RouteAuthority) AuthorizeRoute(ctx context.Context, command routeledger
 	default:
 		return routeledger.ErrInvalid
 	}
-	target, err := a.freshRouteTarget(ctx, command.Scope, fence, false)
-	if err != nil {
-		return err
-	}
-	removedAt, found := target.references[[2]string{command.Scope.RouteID, command.Scope.RouteVersion}]
+	return nil
+}
+
+func (t routeTarget) matchRouteDeclaration(command routeledger.DeclarationIntent) error {
+	removedAt, found := t.references[[2]string{command.Scope.RouteID, command.Scope.RouteVersion}]
 	if found && (command.Action == routeledger.RetireRoute && removedAt == command.RemovedAtRevision ||
 		command.Action != routeledger.RetireRoute && removedAt == 0) {
 		return nil

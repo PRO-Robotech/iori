@@ -22,6 +22,8 @@ import (
 
 func TestRoutePoolAuthorityReadsExactCurrentWorkload(t *testing.T) {
 	f := newRoutePoolFixture(t)
+	targets := &countedRouteTargetReader{TargetReader: f.source}
+	f.authority.route.targets = targets
 	got, err := f.authority.AuthorizeRoutePool(t.Context(), f.query)
 	row := f.result.Items[0]
 	if err != nil || got == nil || got.TargetID != row.Target.TargetID || got.ComponentID != "web" ||
@@ -39,9 +41,9 @@ func TestRoutePoolAuthorityReadsExactCurrentWorkload(t *testing.T) {
 		}
 	}
 	request := f.request
-	if f.reads != 1 || request.Historical || request.Scope != f.result.Scope ||
+	if targets.reads != 2 || f.reads != 1 || request.Historical || request.Scope != f.result.Scope ||
 		!slices.Equal(request.ProtectedTargets, f.inventory) || len(request.Items) != 1 {
-		t.Fatalf("evidence read count = %d, request = %+v", f.reads, request)
+		t.Fatalf("target reads = %d, evidence reads = %d, request = %+v", targets.reads, f.reads, request)
 	}
 	item := request.Items[0]
 	if item.Kind != statusevidence.KindInstances || item.ID != f.result.Items[0].ID || item.ComponentID != "web" ||

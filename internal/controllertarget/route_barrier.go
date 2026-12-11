@@ -78,14 +78,21 @@ func (a *RouteAuthority) AuthorizeOpenRouteFence(ctx context.Context, scope rout
 	if err != nil {
 		return nil, err
 	}
-	pin, err := a.routePublishedBarrier(target.source)
-	if err != nil {
+	if err := a.matchRoutePublishedBarrier(target.source, barrierDigest); err != nil {
 		return nil, err
 	}
-	if pin != nil && pin.activation.bundleDigest != barrierDigest {
-		return nil, routeledger.ErrStale
-	}
 	return target.inventory, nil
+}
+
+func (a *RouteAuthority) matchRoutePublishedBarrier(target *ioriv1.ControllerTarget, digest string) error {
+	pin, err := a.routePublishedBarrier(target)
+	if err != nil {
+		return err
+	}
+	if pin != nil && pin.activation.bundleDigest != digest {
+		return routeledger.ErrStale
+	}
+	return nil
 }
 
 func (a *RouteAuthority) routePublishedBarrier(target *ioriv1.ControllerTarget) (*routeTransitionBarrier, error) {

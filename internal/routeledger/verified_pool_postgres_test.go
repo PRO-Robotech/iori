@@ -325,4 +325,77 @@ func testVerifiedPoolOwner(t *testing.T, admin *pgxpool.Pool, config *pgxpool.Co
 	assertFailure(successor, later, wrongEpisode, ErrConflict, 0)
 	checkRouteLedgerDestinations(t, routeLedgerSnapshotForTest(t, traffic, scope), Destination{Backend: a, Accepting: true},
 		Destination{Backend: b, Accepting: true}, Destination{Backend: seed, InFlight: 1})
+
+	authority := &testVerifiedPoolWriteAuthority{routeFenceAssignment: assignment, fusedErr: ErrStale}
+	successor.config.Authority = authority
+	ledger.declarations = authority
+	verified := command("publish-with-combined-authorization", restored)
+	assertFailure(successor, later, verified, ErrStale, 1)
+	if !slices.Equal(authority.calls, []string{"fence", "combined"}) ||
+		routeLedgerSnapshotForTest(t, traffic, scope).EdgeVersion != restored {
+		t.Fatalf("failed combined authorization reached a fallback or changed the pool: %v", authority.calls)
+	}
+	authority.calls, authority.fusedErr = nil, nil
+	combinedVersion, err := successor.ChangeVerifiedPool(ctx, later, verified)
+	if err != nil || combinedVersion != restored+1 || !slices.Equal(authority.calls, []string{"fence", "combined"}) ||
+		authority.intent != (DeclarationIntent{Scope: scope, Fence: later, Action: DeclareRoute}) ||
+		authority.barrierDigest != routeLedgerTestPermit(scope, later).BarrierDigest {
+		t.Fatalf("combined publication = %d, %v, calls %v, intent %+v", combinedVersion, err, authority.calls, authority.intent)
+	}
+
+	authority.calls, authority.fusedErr = nil, ErrUnavailable
+	before = observations
+	if got, err := successor.ChangeVerifiedPool(ctx, later, verified); err != nil || got != combinedVersion || observations != before ||
+		!slices.Equal(authority.calls, []string{"fence", "open"}) {
+		t.Fatalf("exact replay = %d, %v, calls %v, workload reads %d", got, err, authority.calls, observations-before)
+	}
+	authority.calls, authority.openErr = nil, ErrStale
+	assertFailure(successor, later, verified, ErrStale, 0)
+	if !slices.Equal(authority.calls, []string{"fence", "open"}) {
+		t.Fatalf("denied replay consulted declaration or combined policy: %v", authority.calls)
+	}
+
+	authority.calls, authority.openErr = nil, nil
+	otherDeclaration := &testVerifiedPoolWriteAuthority{routeFenceAssignment: assignment}
+	ledger.declarations = otherDeclaration
+	distinct := command("publish-with-separate-declaration-authority", combinedVersion)
+	if got, err := successor.ChangeVerifiedPool(ctx, later, distinct); err != nil || got != combinedVersion+1 ||
+		!slices.Equal(authority.calls, []string{"fence", "open"}) || !slices.Equal(otherDeclaration.calls, []string{"declaration"}) {
+		t.Fatalf("separate authorities publication = %d, %v, fence calls %v, declaration calls %v", got, err, authority.calls, otherDeclaration.calls)
+	}
+}
+
+type testVerifiedPoolWriteAuthority struct {
+	*routeFenceAssignment
+	calls             []string
+	fusedErr, openErr error
+	intent            DeclarationIntent
+	barrierDigest     string
+}
+
+func (a *testVerifiedPoolWriteAuthority) AuthorizeRouteFence(ctx context.Context, scope Scope, fence Fence, preparing bool) ([]store.FenceTarget, error) {
+	a.calls = append(a.calls, "fence")
+	return a.routeFenceAssignment.AuthorizeRouteFence(ctx, scope, fence, preparing)
+}
+
+func (a *testVerifiedPoolWriteAuthority) AuthorizeOpenRouteFence(ctx context.Context, scope Scope, fence Fence, barrierDigest string) ([]store.FenceTarget, error) {
+	a.calls = append(a.calls, "open")
+	if a.openErr != nil {
+		return nil, a.openErr
+	}
+	return a.routeFenceAssignment.AuthorizeOpenRouteFence(ctx, scope, fence, barrierDigest)
+}
+
+func (a *testVerifiedPoolWriteAuthority) AuthorizeRoute(context.Context, DeclarationIntent) error {
+	a.calls = append(a.calls, "declaration")
+	return nil
+}
+
+func (a *testVerifiedPoolWriteAuthority) AuthorizeVerifiedPoolWrite(ctx context.Context, intent DeclarationIntent, barrierDigest string) ([]store.FenceTarget, error) {
+	a.calls = append(a.calls, "combined")
+	a.intent, a.barrierDigest = intent, barrierDigest
+	if a.fusedErr != nil {
+		return nil, a.fusedErr
+	}
+	return a.routeFenceAssignment.AuthorizeOpenRouteFence(ctx, intent.Scope, intent.Fence, barrierDigest)
 }
