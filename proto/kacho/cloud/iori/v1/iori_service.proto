@@ -13,8 +13,8 @@ import "kacho/cloud/iori/v1/resources.proto";
 
 option go_package = "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1;ioriv1";
 
-// Заглушки общих расширений и Operation берутся из corelib v1.16.1
-// (3fb1dbcc275a2e2f71bdb8330ff432a26142fdef). Дескрипторы сверены с Kachō
+// Заглушки общих расширений и Operation берутся из corelib v1.16.2
+// (726481e57b3521b1590b7c39218126f1706637dd). Дескрипторы сверены с Kachō
 // 41d7edad9b9f5a65e8a77135b13d0d986999ce22 и Kaname 979a77fc8f713938e019e0b34ee5e5b16e853ab3.
 // HTTP и gRPC привязки регистрирует собственный транспорт Iori.
 // Владелец разрешает каноническую область и проверяет решение Kaname после допуска удостоверения.

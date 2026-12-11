@@ -20,7 +20,7 @@ fi
 
 cd "$repo"
 if [[ $(go list -mod=readonly -m -f '{{if not .Replace}}{{.Version}}{{end}}' github.com/PRO-Robotech/kaname) != *-${kaname_pin:0:12} ]] ||
-   [[ $(go list -mod=readonly -m -f '{{if not .Replace}}{{.Version}}{{end}}' github.com/PRO-Robotech/corelib) != v1.16.1 ]]; then
+   [[ $(go list -mod=readonly -m -f '{{if not .Replace}}{{.Version}}{{end}}' github.com/PRO-Robotech/corelib) != v1.16.2 ]]; then
     echo "The Iori Go module pins differ from the reviewed Kaname/corelib revisions" >&2
     exit 1
 fi

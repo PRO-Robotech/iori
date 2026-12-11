@@ -22,7 +22,7 @@
 )
 ```
 
-Ожидайте `corelib v1.16.1`, успешную компиляцию `protocontract` и одинаковые SHA-256 двух дескрипторов. Дескрипторы остаются по путям в выводе. Они объединяют собственные `.proto` Iori, контракты Kaname на `979a77fc8f713938e019e0b34ee5e5b16e853ab3` и общие дескрипторы `corelib v1.16.1` на `3fb1dbcc275a2e2f71bdb8330ff432a26142fdef`. Сверяйте **31 RPC Iori, 27 публичных HTTP-привязок, 4 приватных gRPC и 14 мутаций**. Общий `corelib.operation.OperationService` учитывается отдельно. Результат этого шага — собранный контракт для CI и клиентов. [Владение protobuf](../product/production/README.md#владение-protobuf-и-сборка) · [OpenAPI v1](../product/production/openapi-v1.yaml)
+Ожидайте `corelib v1.16.2`, успешную компиляцию `protocontract` и одинаковые SHA-256 двух дескрипторов. Дескрипторы остаются по путям в выводе. Они объединяют собственные `.proto` Iori, контракты Kaname на `979a77fc8f713938e019e0b34ee5e5b16e853ab3` и общие дескрипторы `corelib v1.16.2` на `726481e57b3521b1590b7c39218126f1706637dd`. Сверяйте **31 RPC Iori, 27 публичных HTTP-привязок, 4 приватных gRPC и 14 мутаций**. Общий `corelib.operation.OperationService` учитывается отдельно. Результат этого шага — собранный контракт для CI и клиентов. [Владение protobuf](../product/production/README.md#владение-protobuf-и-сборка) · [OpenAPI v1](../product/production/openapi-v1.yaml)
 
 Дескриптор поставки включает `google.rpc.Status` и типы подробностей ошибки, включая `google.rpc.ErrorInfo` и `google.rpc.BadRequest`. Клиенты, которые читают набор дескрипторов во время выполнения, могут декодировать причину отказа и указания по повтору из `grpc-status-details-bin`.
 

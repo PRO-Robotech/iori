@@ -8,6 +8,8 @@ github.com/Microsoft/go-winio v0.6.2 h1:F2VQgta7ecxGYO8k3ZZz3RS8fVIXVxONVUPlNERo
 github.com/Microsoft/go-winio v0.6.2/go.mod h1:yd8OoFMLzJbo9gZq8j5qaps8bJ9aShtEA8Ipt1oGCvU=
 github.com/PRO-Robotech/corelib v1.16.1 h1:mRhsPyn64h0e7J+CXuI16MYWJ0b0rCMKLnOsBCFkD64=
 github.com/PRO-Robotech/corelib v1.16.1/go.mod h1:x1oeTSjMQthPvFJIneDJOLjWJpXMEbvAt0AHgkMPJSQ=
+github.com/PRO-Robotech/corelib v1.16.2 h1:Na+3zkj6+ntsmcYJcTS25C6gxzaLD/7tLwrw8+BCD50=
+github.com/PRO-Robotech/corelib v1.16.2/go.mod h1:VjPmxyT1C+a54fFtI7QLsSQOq/x9UZ/tTpa+3085XaU=
 github.com/PRO-Robotech/kaname v0.7.1-0.20261125005545-979a77fc8f71 h1:B+FLOu3Rdi7sCGAyV2BCLwRUtdkDI4l8nmylhrziuNk=
 github.com/PRO-Robotech/kaname v0.7.1-0.20261125005545-979a77fc8f71/go.mod h1:sWXgQa5bZScdHtPH1Nk2Z5H3FQo+FWqtjLKL7R98aow=
 github.com/beorn7/perks v1.0.1 h1:VlbKKnNfV8bJzeqoa4cOKqO6bYr3WgKZxO8Z16+hsOM=
