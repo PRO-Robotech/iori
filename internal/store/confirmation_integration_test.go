@@ -20,7 +20,7 @@ func TestW2StoreConfirmationBoundaries(t *testing.T) {
 		t.Skip("requires the isolated PostgreSQL fixture (IORI_DL01_SOCKET)")
 	}
 	ctx := t.Context()
-	const adminRole, runtimeRole, database = "iori_dl01_admin", "iori_w2_confirm_runtime", "iori_w2_confirm_test"
+	const adminRole, runtimeRole, database = "iori_dl01_admin", "iori_w2_store_confirm_runtime", "iori_w2_confirm_test"
 	cluster := reservationFixturePool(t, socket, adminRole, "postgres")
 	var isolated bool
 	if err := cluster.QueryRow(ctx, `SELECT current_setting('cluster_name') = 'iori-dl01'
@@ -36,15 +36,15 @@ func TestW2StoreConfirmationBoundaries(t *testing.T) {
 			t.Errorf("remove fixture database: %v", err)
 		}
 	})
-	reservationFixtureExec(t, cluster, `CREATE ROLE iori_w2_confirm_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`)
+	reservationFixtureExec(t, cluster, `CREATE ROLE iori_w2_store_confirm_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`)
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if _, err := cluster.Exec(cleanup, `DROP ROLE iori_w2_confirm_runtime`); err != nil {
+		if _, err := cluster.Exec(cleanup, `DROP ROLE iori_w2_store_confirm_runtime`); err != nil {
 			t.Errorf("remove fixture runtime role: %v", err)
 		}
 	})
-	reservationFixtureExec(t, cluster, `GRANT iori_runtime TO iori_w2_confirm_runtime`)
+	reservationFixtureExec(t, cluster, `GRANT iori_runtime TO iori_w2_store_confirm_runtime`)
 	admin := reservationFixturePool(t, socket, adminRole, database)
 	beforeAudit, err := admin.Begin(ctx)
 	if err != nil {

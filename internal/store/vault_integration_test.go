@@ -59,12 +59,17 @@ func TestW3StoreVaultIntent(t *testing.T) {
 		}
 	})
 	admin := reservationFixturePool(t, socket, adminRole, database)
+	target := Address{"fixture-account", "legacy-project", "legacy-app", "legacy-environment"}
 	seedDL01ReservationFixture(t, admin)
 	// The environment and its first Vault item must have distinct source versions.
 	reservationFixtureExec(t, admin, `UPDATE iori.applications SET created_at = created_at - interval '1 hour'
-		WHERE application_id = 'legacy-app';
-		UPDATE iori.environments SET created_at = created_at - interval '1 hour'
-		WHERE environment_id = 'legacy-environment'`)
+		WHERE application_id = 'legacy-app'`)
+	var legacyCreatedAt time.Time
+	if err := admin.QueryRow(ctx, `UPDATE iori.environments SET created_at = created_at - interval '1 hour'
+		WHERE (account_id, project_id, application_id, environment_id) = ($1, $2, $3, $4)
+		RETURNING created_at`, target.args()...).Scan(&legacyCreatedAt); err != nil {
+		t.Fatalf("set legacy Environment source time: %v", err)
+	}
 	migrateFixtureBefore(t, admin, vaultPublishedInventoryVersion)
 	reservationFixtureExec(t, cluster, `CREATE ROLE iori_vault_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION;
 		GRANT iori_runtime TO iori_vault_runtime`)
@@ -81,7 +86,6 @@ func TestW3StoreVaultIntent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	target := Address{"fixture-account", "legacy-project", "legacy-app", "legacy-environment"}
 	actor := Creator{SubjectID: "user:initiator", SubjectKind: "user", ClientID: "client-a"}
 	fingerprint := func(text string) VaultFingerprint {
 		mac := hmac.New(sha256.New, []byte("test-only-hmac-key"))
@@ -129,11 +133,7 @@ func TestW3StoreVaultIntent(t *testing.T) {
 	if pending.ID != create.OperationID || pending.ItemID != create.ItemID || pending.Nonce != create.Nonce || pending.State != "PENDING" {
 		t.Fatal("retry lost reservation identity")
 	}
-	environment, err := repo.GetEnvironment(ctx, target.EnvironmentID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	environmentSource := environment.CreatedAt.UTC().Format(time.RFC3339)
+	environmentSource := legacyCreatedAt.UTC().Format(time.RFC3339)
 	if environmentSource == pending.SourceVersion {
 		t.Fatal("fixture does not distinguish the Environment and Vault item source versions")
 	}
@@ -221,6 +221,10 @@ func TestW3StoreVaultIntent(t *testing.T) {
 		t.Fatalf("upgrade an existing Vault inventory: %v", err)
 	}
 	assertPreviousVaultInventorySchemaPrefix(t, admin)
+	environment, err := repo.GetEnvironment(ctx, target.EnvironmentID)
+	if err != nil || environment.Address != target || !environment.CreatedAt.Equal(legacyCreatedAt) {
+		t.Fatalf("read the same Environment after inventory migration: %v", err)
+	}
 	initialInventory := assertVaultPublishedProjectionPage(t, repo, target, nil, 1, 0,
 		VaultPublishedProjectionVersion{Kind: created.Kind, ItemID: created.ItemID, Version: 1, Head: true})
 	if initialInventory.Next != nil {
