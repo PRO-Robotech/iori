@@ -92,9 +92,8 @@ func (c *GuardCoordinator) SealSigned(ctx context.Context, handle string, verifi
 			confirmedSteps = append(confirmedSteps, uint16(i+1))
 		}
 	}
-	commit := func(ctx context.Context, window walauthority.ObservationWindow, claims []walauthority.ObservationClaim,
-		result [sha256.Size]byte) error {
-		return journal.SealConfirmedOnce(ctx, window, claims, result, confirmedSteps)
+	commit := func(ctx context.Context, window walauthority.ObservationWindow, seal verifiedObservationSeal) error {
+		return journal.SealConfirmedOnce(ctx, window, seal.claims, seal.digest, confirmedSteps)
 	}
 	return c.seal(ctx, bound, outcomes, commit, func(ctx context.Context) bool {
 		return journal.CheckObservationEpoch(ctx, bound.window) == nil
@@ -166,7 +165,7 @@ func (o VerifiedGuardOpenings) Step(step uint16) (VerifiedObservationOpening, bo
 
 // VerifyOutcomes checks the full graph before Guard asks Iori to close it.
 func (o VerifiedGuardOpenings) VerifyOutcomes(now time.Time, outcomes []ObservationOutcome) error {
-	_, _, err := o.bound.verifySeal(now, outcomes)
+	_, err := o.bound.verifySeal(now, outcomes)
 	return err
 }
 

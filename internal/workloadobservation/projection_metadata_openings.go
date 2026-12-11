@@ -152,7 +152,7 @@ func (o VerifiedProjectionMetadataOpenings) Step(step uint16) (VerifiedObservati
 }
 
 func (o VerifiedProjectionMetadataOpenings) VerifyOutcomes(now time.Time, outcomes []ObservationOutcome) error {
-	_, _, err := o.bound.verifySeal(now, outcomes)
+	_, err := o.bound.verifySeal(now, outcomes)
 	return err
 }
 
@@ -198,23 +198,6 @@ func (b BoundObservation) matchesProjectionMetadata(requestDigest, proofDigest s
 	return graph != nil && graph.phase == ReceiptProjectionMetadataPhase &&
 		scope.RequestDigest == requestDigest && scope.ProofDigest == proofDigest &&
 		b.window.Partition == guardQuotaPartition(graph.installationID, scope.Target.Scope.Address, scope.Target.ControllerID)
-}
-
-func (b BoundObservation) projectionMetadataTransitionOutcome(now time.Time, outcomes []ObservationOutcome) (
-	walauthority.ObservationClaim, [sha256.Size]byte, error) {
-	if !b.prepared.live(now) || b.prepared.graph.phase != ReceiptProjectionMetadataPhase {
-		return walauthority.ObservationClaim{}, [sha256.Size]byte{}, walauthority.ErrObservationInvalid
-	}
-	indexed, ok := b.indexOutcomes(outcomes)
-	if !ok {
-		return walauthority.ObservationClaim{}, [sha256.Size]byte{}, walauthority.ErrObservationInvalid
-	}
-	outcome := indexed[ProjectionMetadataTransitionStep]
-	digest, ok := b.verifyOutcome(now, outcome)
-	if !ok {
-		return walauthority.ObservationClaim{}, [sha256.Size]byte{}, walauthority.ErrObservationInvalid
-	}
-	return outcome.Claim, digest, nil
 }
 
 // BindsProjectionMetadata compares the exact metadata request and authorized

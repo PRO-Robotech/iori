@@ -29,6 +29,7 @@ type projectionMetadataTestJournal struct {
 	confirmed       map[uint16]walauthority.ObservationClaim
 	acceptedResults map[uint16][32]byte
 	sealErr         error
+	sealAttempts    int
 }
 
 func (j *projectionMetadataTestJournal) ClaimAfterAcceptedObservationResult(ctx context.Context, window walauthority.ObservationWindow,
@@ -78,6 +79,7 @@ func (j *projectionMetadataTestJournal) AcceptObservationResult(ctx context.Cont
 
 func (j *projectionMetadataTestJournal) SealConfirmedWithObservationResultOnce(ctx context.Context, window walauthority.ObservationWindow,
 	claims []walauthority.ObservationClaim, result [32]byte, steps []uint16, acceptedStep uint16, acceptedResult [32]byte) error {
+	j.sealAttempts++
 	if acceptedStep != ProjectionMetadataTransitionStep || j.acceptedResults[acceptedStep] != acceptedResult {
 		return walauthority.ErrObservationConflict
 	}
@@ -140,6 +142,7 @@ func TestProjectionMetadataCoordinatorChargesBothAnchorsAndSealsOnce(t *testing.
 		Selectors: func(ObservationTarget, ProjectionMetadataRequest) ([]string, error) { return selectors, nil },
 		ConfirmSealedTarget: func(ctx context.Context, target ObservationTarget) error {
 			confirmedTarget++
+			fixture.trace = append(fixture.trace, "sealed-target")
 			if ctx.Err() != nil || target.Scope != pinned.Scope || target.ProfileID != pinned.ProfileID {
 				return errors.New("wrong sealed target")
 			}
@@ -219,6 +222,20 @@ func TestProjectionMetadataCoordinatorChargesBothAnchorsAndSealsOnce(t *testing.
 			}
 		}
 	}
+	tampered := slices.Clone(outcomes)
+	tampered[ProjectionMetadataTransitionStep-1].ResultDigest = receiptTestDigest("b")
+	if err := c.SealSigned(ctx, request.Digest, signed.CloseHandle, verifier, tampered, currentProjectionMetadataProfile); !errors.Is(err, walauthority.ErrObservationInvalid) ||
+		journal.sealAttempts != 0 {
+		t.Fatalf("a modified transition reached the seal CAS: %v, %d attempts", err, journal.sealAttempts)
+	}
+	fixture.readEpochErr = walauthority.ErrObservationUnavailable
+	if err := c.SealSigned(ctx, request.Digest, signed.CloseHandle, verifier, outcomes, currentProjectionMetadataProfile); !errors.Is(err, walauthority.ErrObservationUnavailable) ||
+		journal.sealAttempts != 0 {
+		t.Fatalf("an unconfirmed epoch reached the seal CAS: %v, %d attempts", err, journal.sealAttempts)
+	}
+	fixture.readEpochErr = nil
+	slices.Reverse(outcomes)
+
 	last := fixture.accepted[7]
 	delete(fixture.accepted, 7)
 	if err := c.SealSigned(ctx, request.Digest, signed.CloseHandle, verifier, outcomes, currentProjectionMetadataProfile); !errors.Is(err, walauthority.ErrObservationConflict) {
@@ -256,8 +273,16 @@ func TestProjectionMetadataCoordinatorChargesBothAnchorsAndSealsOnce(t *testing.
 	}
 	journal.sealErr = nil
 	logs.Reset()
-	if err := c.SealSigned(ctx, request.Digest, signed.CloseHandle, verifier, outcomes, currentProjectionMetadataProfile); err != nil {
+	traceStart := len(fixture.trace)
+	recheck := func(context.Context) error {
+		fixture.trace = append(fixture.trace, "profile")
+		return nil
+	}
+	if err := c.SealSigned(ctx, request.Digest, signed.CloseHandle, verifier, outcomes, recheck); err != nil {
 		t.Fatal(err)
+	}
+	if want := []string{"epoch", "seal", "sealed-target", "profile", "epoch"}; !slices.Equal(fixture.trace[traceStart:], want) {
+		t.Fatalf("unexpected successful seal sequence: %v", fixture.trace[traceStart:])
 	}
 	if logs.Len() != 0 {
 		t.Fatal("successful Seal emitted a diagnostic")

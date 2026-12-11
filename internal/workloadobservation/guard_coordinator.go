@@ -213,7 +213,7 @@ func (c *GuardCoordinator) SealAndCheckTarget(ctx context.Context, observation G
 	if c == nil || ctx == nil || observation.coordinator != c {
 		return false, walauthority.ErrObservationInvalid
 	}
-	return c.seal(ctx, observation.bound, outcomes, c.config.Journal.SealOnce, func(ctx context.Context) bool {
+	return c.seal(ctx, observation.bound, outcomes, observationJournalSealCommit(c.config.Journal), func(ctx context.Context) bool {
 		epoch, err := c.config.Journal.ReadEpoch(ctx)
 		return err == nil && epoch == observation.epoch
 	})

@@ -360,8 +360,9 @@ func TestProjectionMetadataGraphKeepsExactPredecessorAcceptances(t *testing.T) {
 		t.Fatalf("complete metadata graph failed to verify: %v", err)
 	}
 	slices.Reverse(outcomes)
-	claim, digest, err := f.bound.projectionMetadataTransitionOutcome(j.now, outcomes)
-	if err != nil || claim != j.accepted[ProjectionMetadataTransitionStep] || digest != j.acceptedDigest {
+	seal, err := f.bound.verifySeal(j.now, outcomes)
+	if err != nil || seal.claims[ProjectionMetadataTransitionStep-1] != j.accepted[ProjectionMetadataTransitionStep] ||
+		seal.outcomeDigests[ProjectionMetadataTransitionStep] != j.acceptedDigest {
 		t.Fatalf("seal selected the wrong transition claim or signed outcome digest: %v", err)
 	}
 	if _, err := f.bound.SealOnce(t.Context(), j, j.now, f.graph.coordinator, outcomes); err != walauthority.ErrObservationInvalid {

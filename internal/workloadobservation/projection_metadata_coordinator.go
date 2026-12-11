@@ -277,16 +277,11 @@ func (c *ProjectionMetadataCoordinator) SealSigned(ctx context.Context, requestD
 		return walauthority.ErrObservationUnavailable
 	}
 	diagnostic.enter(projectionSealVerifyOutcomes)
-	transition, result, err := bound.projectionMetadataTransitionOutcome(c.now(), outcomes)
-	if err != nil {
-		return err
-	}
-	commit := func(ctx context.Context, window walauthority.ObservationWindow, claims []walauthority.ObservationClaim,
-		sealedResult [sha256.Size]byte) error {
+	commit := func(ctx context.Context, window walauthority.ObservationWindow, seal verifiedObservationSeal) error {
 		diagnostic.enter(projectionSealCAS)
 		diagnostic.cas = projectionSealCASUnconfirmed
-		err := journal.SealConfirmedWithObservationResultOnce(ctx, window, claims, sealedResult, projectionMetadataAcceptedSteps(),
-			transition.Step, result)
+		err := journal.SealConfirmedWithObservationResultOnce(ctx, window, seal.claims, seal.digest, projectionMetadataAcceptedSteps(),
+			ProjectionMetadataTransitionStep, seal.outcomeDigests[ProjectionMetadataTransitionStep])
 		if err == nil {
 			diagnostic.cas = projectionSealCASAcknowledged
 		}

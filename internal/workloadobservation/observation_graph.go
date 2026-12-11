@@ -332,33 +332,45 @@ func (b BoundObservation) SealOnce(ctx context.Context, journal ObservationClaim
 	if journal == nil || b.prepared.graph == nil || b.prepared.graph.phase != ReceiptGuardPhase {
 		return SealedObservation{}, walauthority.ErrObservationInvalid
 	}
-	return b.sealOnce(ctx, journal.SealOnce, now, coordinator, outcomes)
+	return b.sealOnce(ctx, observationJournalSealCommit(journal), now, coordinator, outcomes)
 }
 
-type observationSealCommit func(context.Context, walauthority.ObservationWindow, []walauthority.ObservationClaim, [sha256.Size]byte) error
+type verifiedObservationSeal struct {
+	claims         []walauthority.ObservationClaim
+	outcomeDigests [][sha256.Size]byte // Indexed by the verified step ordinal.
+	digest         [sha256.Size]byte
+}
+
+type observationSealCommit func(context.Context, walauthority.ObservationWindow, verifiedObservationSeal) error
+
+func observationJournalSealCommit(journal ObservationClaimJournal) observationSealCommit {
+	return func(ctx context.Context, window walauthority.ObservationWindow, seal verifiedObservationSeal) error {
+		return journal.SealOnce(ctx, window, seal.claims, seal.digest)
+	}
+}
 
 func (b BoundObservation) sealOnce(ctx context.Context, commit observationSealCommit, now time.Time,
 	coordinator string, outcomes []ObservationOutcome) (SealedObservation, error) {
 	if b.prepared.graph == nil || coordinator != b.prepared.graph.coordinator {
 		return SealedObservation{}, walauthority.ErrObservationInvalid
 	}
-	claims, result, err := b.verifySeal(now, outcomes)
+	seal, err := b.verifySeal(now, outcomes)
 	if err != nil {
 		return SealedObservation{}, err
 	}
-	if err := commit(ctx, b.window, claims, result); err != nil {
+	if err := commit(ctx, b.window, seal); err != nil {
 		return SealedObservation{}, err
 	}
 	return SealedObservation{target: b.prepared.scope.Target, checkedAt: now, deadline: b.window.Deadline}, nil
 }
 
-func (b BoundObservation) verifySeal(now time.Time, outcomes []ObservationOutcome) ([]walauthority.ObservationClaim, [sha256.Size]byte, error) {
+func (b BoundObservation) verifySeal(now time.Time, outcomes []ObservationOutcome) (verifiedObservationSeal, error) {
 	if !b.prepared.live(now) || len(outcomes) != int(b.window.Steps) {
-		return nil, [sha256.Size]byte{}, walauthority.ErrObservationInvalid
+		return verifiedObservationSeal{}, walauthority.ErrObservationInvalid
 	}
 	indexed, ok := b.indexOutcomes(outcomes)
 	if !ok {
-		return nil, [sha256.Size]byte{}, walauthority.ErrObservationInvalid
+		return verifiedObservationSeal{}, walauthority.ErrObservationInvalid
 	}
 	claims := make([]walauthority.ObservationClaim, 0, len(outcomes))
 	digests := make([][sha256.Size]byte, b.window.Steps+1)
@@ -367,22 +379,22 @@ func (b BoundObservation) verifySeal(now time.Time, outcomes []ObservationOutcom
 	for step := uint16(1); step <= b.window.Steps; step++ {
 		outcome := indexed[step]
 		if outcome.Claim.Binding != b.stepBinding(step, digests) {
-			return nil, [sha256.Size]byte{}, walauthority.ErrObservationInvalid
+			return verifiedObservationSeal{}, walauthority.ErrObservationInvalid
 		}
 		for _, predecessor := range b.prepared.graph.steps[step-1].Predecessors {
 			if indexed[predecessor].MeasuredAt.After(outcome.Claim.ClaimedAt) {
-				return nil, [sha256.Size]byte{}, walauthority.ErrObservationInvalid
+				return verifiedObservationSeal{}, walauthority.ErrObservationInvalid
 			}
 		}
 		digest, ok := b.verifyOutcome(now, outcome)
 		if !ok {
-			return nil, [sha256.Size]byte{}, walauthority.ErrObservationInvalid
+			return verifiedObservationSeal{}, walauthority.ErrObservationInvalid
 		}
 		digests[step] = digest
 		seal.Write(digest[:])
 		claims = append(claims, outcome.Claim)
 	}
-	return claims, [sha256.Size]byte(seal.Sum(nil)), nil
+	return verifiedObservationSeal{claims: claims, outcomeDigests: digests, digest: [sha256.Size]byte(seal.Sum(nil))}, nil
 }
 
 func (b BoundObservation) indexOutcomes(outcomes []ObservationOutcome) ([]ObservationOutcome, bool) {
