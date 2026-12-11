@@ -76,11 +76,23 @@ func NewObservedWithScopedObservation(cert tls.Certificate, clientRoots *x509.Ce
 	controller ioriv1.InternalControllerServiceServer, operations operation.OperationServiceServer, accepting func() bool,
 	metrics *grpcsrv.ServerLatency, scoped *ScopedObservationHandler,
 ) (*Server, error) {
+	return NewObservedWithObservationHandlers(cert, clientRoots, verifier, controller, operations, accepting, metrics, scoped, nil)
+}
+
+// NewObservedWithObservationHandlers installs purpose-specific observation
+// handlers on the private listener before the ordinary gRPC transport.
+func NewObservedWithObservationHandlers(cert tls.Certificate, clientRoots *x509.CertPool, verifier ControllerVerifier,
+	controller ioriv1.InternalControllerServiceServer, operations operation.OperationServiceServer, accepting func() bool,
+	metrics *grpcsrv.ServerLatency, scoped *ScopedObservationHandler, projection *ProjectionMetadataLifecycleHandler,
+) (*Server, error) {
 	if len(cert.Certificate) == 0 || cert.PrivateKey == nil || clientRoots == nil || clientRoots.Equal(x509.NewCertPool()) {
 		return nil, errors.New("private gRPC requires a server certificate and trusted client roots")
 	}
 	if verifier == nil || controller == nil || operations == nil {
 		return nil, errors.New("private gRPC requires a controller verifier and both service handlers")
+	}
+	if projection != nil && scoped != nil && projectionMetadataPeerOverlap(projection, scoped) {
+		return nil, errors.New("projection metadata lifecycle requires peers and OAuth clients distinct from scoped Guard observations")
 	}
 	observe := metrics.UnaryServerInterceptor(grpcsrv.ListenerInternal)
 	server := grpc.NewServer(
@@ -91,8 +103,38 @@ func NewObservedWithScopedObservation(cert tls.Certificate, clientRoots *x509.Ce
 	)
 	ioriv1.RegisterInternalControllerServiceServer(server, controller)
 	operation.RegisterOperationServiceServer(server, operations)
-	ingress := newReportIngress(server, cert, clientRoots, observe, accepting, scoped)
+	ingress := newReportIngress(server, cert, clientRoots, observe, accepting, scoped, projection)
 	return &Server{grpc: server, ingress: ingress}, nil
+}
+
+func projectionMetadataPeerOverlap(projection *ProjectionMetadataLifecycleHandler, scoped *ScopedObservationHandler) bool {
+	metadataClients := make(map[string]bool, len(projection.peers))
+	for _, peer := range projection.peers {
+		metadataClients[peer.profile.ClientID] = true
+	}
+	for _, peers := range []map[string]scopedObservationPeer{scoped.peers, scoped.guards, scoped.projections.peers} {
+		for uri, peer := range peers {
+			if _, overlap := projection.peers[uri]; overlap || metadataClients[peer.profile.ClientID] {
+				return true
+			}
+		}
+	}
+	for _, peers := range scoped.metadataPeers {
+		for uri := range peers {
+			if _, overlap := projection.peers[uri]; overlap {
+				return true
+			}
+		}
+	}
+	for key := range projection.keys {
+		if _, overlap := scoped.metadataPins[key]; overlap {
+			return true
+		}
+		if _, overlap := scoped.projections.pins[key]; overlap {
+			return true
+		}
+	}
+	return false
 }
 
 // Serve accepts private gRPC connections on the supplied listener.

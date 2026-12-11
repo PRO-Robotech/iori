@@ -49,7 +49,7 @@ type deploymentOpeningStep struct {
 // Plan protocol. The Projection transport verifies their order and includes
 // their exact outcomes in the signed Projection result.
 func (v *ObservationOpeningVerifier) DeploymentOpeningLayout() (DeploymentOpeningLayout, bool) {
-	if v == nil || v.trust.Graph == nil {
+	if v == nil || !v.trust.hasPhase(ReceiptGuardPhase) {
 		return DeploymentOpeningLayout{}, false
 	}
 	var expected []deploymentOpeningStep

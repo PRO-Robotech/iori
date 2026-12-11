@@ -22,9 +22,11 @@ import (
 )
 
 const (
-	ownerReceiptType    = "iori-workload-observation-owner-receipt+jwt"
-	ownerOutcomeDomain  = "iori-workload-observation-owner-outcome/v1\x00"
-	maxOwnerReceiptSize = 8 << 10 // Includes two SPIFFE URIs of up to 2048 bytes each.
+	ownerReceiptType                = "iori-workload-observation-owner-receipt+jwt"
+	ownerOutcomeDomain              = "iori-workload-observation-owner-outcome/v1\x00"
+	projectionMetadataReceiptType   = "iori-workload-observation-projection-metadata-receipt+jwt"
+	projectionMetadataOutcomeDomain = "iori-workload-observation-projection-metadata-outcome/v1\x00"
+	maxOwnerReceiptSize             = 8 << 10 // Includes two SPIFFE URIs of up to 2048 bytes each.
 )
 
 var (
@@ -34,7 +36,10 @@ var (
 
 type ReceiptPhase string
 
-const ReceiptGuardPhase ReceiptPhase = "guard"
+const (
+	ReceiptGuardPhase              ReceiptPhase = "guard"
+	ReceiptProjectionMetadataPhase ReceiptPhase = "projection-metadata"
+)
 
 type ReceiptRole string
 
@@ -87,25 +92,35 @@ type OwnerReceipt struct {
 
 type OwnerReceiptSigner struct {
 	owner ReceiptOwner
+	phase ReceiptPhase
 	kid   string
 	key   ed25519.PrivateKey
 }
 
 func NewOwnerReceiptSigner(owner ReceiptOwner, kid string, key ed25519.PrivateKey) (*OwnerReceiptSigner, error) {
+	return newOwnerReceiptSigner(ReceiptGuardPhase, owner, kid, key)
+}
+
+func newOwnerReceiptSigner(phase ReceiptPhase, owner ReceiptOwner, kid string, key ed25519.PrivateKey) (*OwnerReceiptSigner, error) {
 	if !owner.valid() || !jwsv1.ValidID(kid) || len(key) != ed25519.PrivateKeySize ||
 		!key.Equal(ed25519.NewKeyFromSeed(key.Seed())) {
 		return nil, ErrOwnerReceiptKey
 	}
-	return &OwnerReceiptSigner{owner: owner, kid: kid, key: slices.Clone(key)}, nil
+	return &OwnerReceiptSigner{owner: owner, phase: phase, kid: kid, key: slices.Clone(key)}, nil
 }
 
 type OwnerReceiptVerifier struct {
 	owner ReceiptOwner
+	phase ReceiptPhase
 	kid   string
 	key   ed25519.PublicKey
 }
 
 func NewOwnerReceiptVerifier(owner ReceiptOwner, kid string, key ed25519.PublicKey) (*OwnerReceiptVerifier, error) {
+	return newOwnerReceiptVerifier(ReceiptGuardPhase, owner, kid, key)
+}
+
+func newOwnerReceiptVerifier(phase ReceiptPhase, owner ReceiptOwner, kid string, key ed25519.PublicKey) (*OwnerReceiptVerifier, error) {
 	if !owner.valid() || !jwsv1.ValidID(kid) || len(key) != ed25519.PublicKeySize {
 		return nil, ErrOwnerReceiptKey
 	}
@@ -114,20 +129,21 @@ func NewOwnerReceiptVerifier(owner ReceiptOwner, kid string, key ed25519.PublicK
 		new(edwards25519.Point).MultByCofactor(point).Equal(edwards25519.NewIdentityPoint()) == 1 {
 		return nil, ErrOwnerReceiptKey
 	}
-	return &OwnerReceiptVerifier{owner: owner, kid: kid, key: slices.Clone(key)}, nil
+	return &OwnerReceiptVerifier{owner: owner, phase: phase, kid: kid, key: slices.Clone(key)}, nil
 }
 
 // Sign records metadata after the owner has authenticated and executed the
 // claimed read-only step. It grants no authority for a subsequent effect.
 func (s *OwnerReceiptSigner) Sign(now time.Time, receipt OwnerReceipt) (string, error) {
-	if s == nil || receipt.Slot.Owner != s.owner {
+	if s == nil || receipt.Slot.Owner != s.owner || receipt.Slot.Phase != s.phase {
 		return "", ErrOwnerReceipt
 	}
 	claims, ok := receipt.claims(now)
 	if !ok {
 		return "", ErrOwnerReceipt
 	}
-	header, err := ownerReceiptSegment(ownerReceiptHeader{"Ed25519", s.kid, ownerReceiptType})
+	kind, _ := ownerReceiptDomains(s.phase)
+	header, err := ownerReceiptSegment(ownerReceiptHeader{"Ed25519", s.kid, kind})
 	if err != nil {
 		return "", ErrOwnerReceipt
 	}
@@ -148,7 +164,7 @@ func (s *OwnerReceiptSigner) Sign(now time.Time, receipt OwnerReceipt) (string, 
 // expected claim nonce, independent of the receipt and of the owner reply.
 // Derive expected MeasuredAt and ResultDigest from the complete typed reply.
 func (v *OwnerReceiptVerifier) Verify(now, claimedAt time.Time, compact string, expected OwnerReceipt) ([sha256.Size]byte, error) {
-	if v == nil || expected.Slot.Owner != v.owner || claimedAt.Before(expected.Slot.OpenedAt) ||
+	if v == nil || expected.Slot.Owner != v.owner || expected.Slot.Phase != v.phase || claimedAt.Before(expected.Slot.OpenedAt) ||
 		claimedAt.After(expected.MeasuredAt) {
 		return [sha256.Size]byte{}, ErrOwnerReceipt
 	}
@@ -157,11 +173,12 @@ func (v *OwnerReceiptVerifier) Verify(now, claimedAt time.Time, compact string, 
 		return [sha256.Size]byte{}, ErrOwnerReceipt
 	}
 	var claims ownerReceiptClaims
-	proof, ok := jwsv1.DecodeBounded(compact, ownerReceiptType, maxOwnerReceiptSize, &claims)
+	kind, outcomeDomain := ownerReceiptDomains(v.phase)
+	proof, ok := jwsv1.DecodeBounded(compact, kind, maxOwnerReceiptSize, &claims)
 	if !ok || proof.KeyID != v.kid || claims != want || !ed25519.Verify(v.key, proof.SigningInput, proof.Signature) {
 		return [sha256.Size]byte{}, ErrOwnerReceipt
 	}
-	return sha256.Sum256(append([]byte(ownerOutcomeDomain), proof.Payload...)), nil
+	return sha256.Sum256(append([]byte(outcomeDomain), proof.Payload...)), nil
 }
 
 type ownerReceiptHeader struct {
@@ -190,7 +207,8 @@ type ownerReceiptClaims struct {
 
 func (r OwnerReceipt) claims(now time.Time) (ownerReceiptClaims, bool) {
 	slot := r.Slot
-	if slot.Phase != ReceiptGuardPhase || slot.Step == 0 || !slot.Owner.valid() || !ownerhttp.ValidPeerURI(slot.Recipient) ||
+	if (slot.Phase != ReceiptGuardPhase && !(slot.Phase == ReceiptProjectionMetadataPhase && projectionMetadataRoleAt(slot.Step, slot.Owner.Role))) ||
+		slot.Step == 0 || !slot.Owner.valid() || !ownerhttp.ValidPeerURI(slot.Recipient) ||
 		!jwsv1.ValidJTI(slot.OpeningNonce) || !jwsv1.ValidJTI(slot.ClaimNonce) ||
 		!workloaddelivery.ValidMaterialDigest(slot.OpeningScopeDigest) || !workloaddelivery.ValidMaterialDigest(slot.SelectorDigest) ||
 		!workloaddelivery.ValidMaterialDigest(slot.InputDigest) || !workloaddelivery.ValidMaterialDigest(r.ResultDigest) ||
@@ -209,6 +227,13 @@ func (r OwnerReceipt) claims(now time.Time) (ownerReceiptClaims, bool) {
 		ResultDigest: r.ResultDigest, OpenedAtMS: slot.OpenedAt.UnixMilli(), MeasuredAt: r.MeasuredAt.UTC().Format(time.RFC3339Nano),
 		DeadlineMS: slot.Deadline.UnixMilli(),
 	}, true
+}
+
+func ownerReceiptDomains(phase ReceiptPhase) (kind, outcome string) {
+	if phase == ReceiptProjectionMetadataPhase {
+		return projectionMetadataReceiptType, projectionMetadataOutcomeDomain
+	}
+	return ownerReceiptType, ownerOutcomeDomain
 }
 
 func validReceiptTime(value time.Time) bool {

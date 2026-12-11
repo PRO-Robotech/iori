@@ -55,10 +55,14 @@ type ObservationOpeningSigner struct {
 }
 
 func NewObservationOpeningSigner(trust ObservationOpeningTrust, key ed25519.PrivateKey) (*ObservationOpeningSigner, error) {
+	return newObservationOpeningSigner(ReceiptGuardPhase, trust, key)
+}
+
+func newObservationOpeningSigner(phase ReceiptPhase, trust ObservationOpeningTrust, key ed25519.PrivateKey) (*ObservationOpeningSigner, error) {
 	if len(key) != ed25519.PrivateKeySize || !key.Equal(ed25519.NewKeyFromSeed(key.Seed())) {
 		return nil, ErrObservationOpeningKey
 	}
-	trust, err := installObservationOpeningTrust(trust, key.Public().(ed25519.PublicKey))
+	trust, err := installObservationOpeningTrust(phase, trust, key.Public().(ed25519.PublicKey))
 	if err != nil {
 		return nil, err
 	}
@@ -71,16 +75,20 @@ type ObservationOpeningVerifier struct {
 }
 
 func NewObservationOpeningVerifier(trust ObservationOpeningTrust, key ed25519.PublicKey) (*ObservationOpeningVerifier, error) {
-	trust, err := installObservationOpeningTrust(trust, key)
+	return newObservationOpeningVerifier(ReceiptGuardPhase, trust, key)
+}
+
+func newObservationOpeningVerifier(phase ReceiptPhase, trust ObservationOpeningTrust, key ed25519.PublicKey) (*ObservationOpeningVerifier, error) {
+	trust, err := installObservationOpeningTrust(phase, trust, key)
 	if err != nil {
 		return nil, err
 	}
 	return &ObservationOpeningVerifier{trust: trust, key: slices.Clone(key)}, nil
 }
 
-func installObservationOpeningTrust(trust ObservationOpeningTrust, key ed25519.PublicKey) (ObservationOpeningTrust, error) {
+func installObservationOpeningTrust(phase ReceiptPhase, trust ObservationOpeningTrust, key ed25519.PublicKey) (ObservationOpeningTrust, error) {
 	pin := trust.Scope
-	if trust.Graph == nil || len(trust.Graph.steps) == 0 || !ownerhttp.ValidPeerURI(trust.Issuer) ||
+	if !trust.hasPhase(phase) || len(trust.Graph.steps) == 0 || !ownerhttp.ValidPeerURI(trust.Issuer) ||
 		!jwsv1.ValidID(trust.KeyID) || trust.Authority == ([sha256.Size]byte{}) ||
 		!jwsv1.ValidID(pin.Address.AccountID) || !jwsv1.ValidID(pin.Address.ProjectID) ||
 		!jwsv1.ValidApplicationID(pin.Address.ApplicationID) || !jwsv1.ValidEnvironmentID(pin.Address.EnvironmentID) ||
@@ -103,26 +111,33 @@ func installObservationOpeningTrust(trust ObservationOpeningTrust, key ed25519.P
 	return trust, nil
 }
 
+func (t ObservationOpeningTrust) hasPhase(phase ReceiptPhase) bool {
+	return t.Graph != nil && t.Graph.phase == phase
+}
+
 // Sign выпускает начало для одного установленного владельца после
 // подтверждённого Begin координатора. Данные окна не берутся из запроса.
 func (s *ObservationOpeningSigner) Sign(now time.Time, observation GuardObservation, step uint16) (string, error) {
-	if s == nil || s.trust.Graph == nil || step == 0 || int(step) > len(s.trust.Graph.steps) {
+	if s == nil || !s.trust.hasPhase(ReceiptGuardPhase) || observation.coordinator == nil || observation.target == nil {
+		return "", ErrObservationOpening
+	}
+	return s.signStepOpening(now, observation.bound, observationOpeningType, step)
+}
+
+func (s *ObservationOpeningSigner) signStepOpening(now time.Time, bound BoundObservation, kind string, step uint16) (string, error) {
+	if step == 0 || int(step) > len(s.trust.Graph.steps) {
 		return "", ErrObservationOpening
 	}
 	owner := s.trust.Graph.steps[step-1].Verifier.owner
-	return s.signOpening(now, observation, observationOpeningType, owner.Identity, owner.Role, step)
+	return s.signBoundOpening(now, bound, kind, owner.Identity, owner.Role, step)
 }
 
-func (s *ObservationOpeningSigner) signOpening(now time.Time, observation GuardObservation, kind, recipient string,
+func (s *ObservationOpeningSigner) signBoundOpening(now time.Time, bound BoundObservation, kind, recipient string,
 	role ReceiptRole, step uint16) (string, error) {
-	if observation.coordinator == nil || observation.target == nil {
-		return "", ErrObservationOpening
-	}
-	bound := observation.bound
 	graph := bound.prepared.graph
 	want := s.trust.Graph
 	if graph == nil || graph.installationID != want.installationID || graph.coordinator != want.coordinator ||
-		graph.digest != want.digest || len(bound.prepared.selectors) != len(want.steps) {
+		graph.phase != want.phase || graph.digest != want.digest || len(bound.prepared.selectors) != len(want.steps) {
 		return "", ErrObservationOpening
 	}
 	scope, window := bound.prepared.scope, bound.window
@@ -131,7 +146,7 @@ func (s *ObservationOpeningSigner) signOpening(now time.Time, observation GuardO
 	}
 	claims := observationOpeningClaims{
 		Version: 1, Issuer: s.trust.Issuer, Coordinator: want.coordinator, Installation: want.installationID,
-		Phase: ReceiptGuardPhase, Role: role, Recipient: recipient, Step: step,
+		Phase: want.phase, Role: role, Recipient: recipient, Step: step,
 		GraphDigest: openingMaterialDigest(want.digest), Selectors: bound.prepared.selectors,
 		ProofDigest: scope.ProofDigest, RequestDigest: scope.RequestDigest, OpenedAtMS: scope.OpenedAt.UnixMilli(),
 		Target: openingTargetFromScope(scope.Target), Window: openingWindowFromNative(window),
@@ -201,13 +216,19 @@ func (o VerifiedObservationOpening) VerifyClaim(now time.Time, predecessors []Ob
 // VerifyOutcome checks the addressed step's signed result. The caller
 // derives the outcome digest from the complete typed owner response.
 func (o VerifiedObservationOpening) VerifyOutcome(now time.Time, outcome ObservationOutcome) error {
+	_, err := o.verifyOutcomeDigest(now, outcome)
+	return err
+}
+
+func (o VerifiedObservationOpening) verifyOutcomeDigest(now time.Time, outcome ObservationOutcome) ([sha256.Size]byte, error) {
 	if o.step == 0 || o.step != outcome.Claim.Step || !o.bound.prepared.live(now) {
-		return ErrOwnerReceipt
+		return [sha256.Size]byte{}, ErrOwnerReceipt
 	}
-	if _, ok := o.bound.verifyOutcome(now, outcome); !ok {
-		return ErrOwnerReceipt
+	digest, ok := o.bound.verifyOutcome(now, outcome)
+	if !ok {
+		return [sha256.Size]byte{}, ErrOwnerReceipt
 	}
-	return nil
+	return digest, nil
 }
 
 // Claim резервирует шаг после штатного допуска владельца. Подпись начала
@@ -219,7 +240,11 @@ func (o VerifiedObservationOpening) Claim(ctx context.Context, journal Observati
 
 // StepOwner returns an addressed owner from the installed trusted graph.
 func (v *ObservationOpeningVerifier) StepOwner(step uint16) (ReceiptOwner, bool) {
-	if v == nil || v.trust.Graph == nil || step == 0 || int(step) > len(v.trust.Graph.steps) {
+	return v.stepOwner(ReceiptGuardPhase, step)
+}
+
+func (v *ObservationOpeningVerifier) stepOwner(phase ReceiptPhase, step uint16) (ReceiptOwner, bool) {
+	if v == nil || !v.trust.hasPhase(phase) || step == 0 || int(step) > len(v.trust.Graph.steps) {
 		return ReceiptOwner{}, false
 	}
 	return v.trust.Graph.steps[step-1].Verifier.owner, true
@@ -247,22 +272,27 @@ func (v *ObservationOpeningVerifier) PodClaimOwner(step uint16) (ReceiptOwner, b
 // сопоставленного с проверенным TLS-запросом, и дайджест точного селектора.
 func (v *ObservationOpeningVerifier) Verify(now time.Time, signed string, owner ReceiptOwner, step uint16,
 	selector string) (VerifiedObservationOpening, error) {
+	return v.verifyStep(now, signed, ReceiptGuardPhase, observationOpeningType, owner, step, selector)
+}
+
+func (v *ObservationOpeningVerifier) verifyStep(now time.Time, signed string, phase ReceiptPhase, kind string,
+	owner ReceiptOwner, step uint16, selector string) (VerifiedObservationOpening, error) {
 	if !workloaddelivery.ValidMaterialDigest(selector) {
 		return VerifiedObservationOpening{}, ErrObservationOpening
 	}
-	opening, err := v.verifyOpening(now, signed, owner, step)
+	opening, err := v.verifyOpening(now, signed, phase, kind, owner, step)
 	if err != nil || opening.selector != selector {
 		return VerifiedObservationOpening{}, ErrObservationOpening
 	}
 	return opening, nil
 }
 
-func (v *ObservationOpeningVerifier) verifyOpening(now time.Time, signed string, owner ReceiptOwner, step uint16) (VerifiedObservationOpening, error) {
-	if v == nil || v.trust.Graph == nil || step == 0 || int(step) > len(v.trust.Graph.steps) ||
-		owner != v.trust.Graph.steps[step-1].Verifier.owner {
+func (v *ObservationOpeningVerifier) verifyOpening(now time.Time, signed string, phase ReceiptPhase, kind string,
+	owner ReceiptOwner, step uint16) (VerifiedObservationOpening, error) {
+	if expected, ok := v.stepOwner(phase, step); !ok || owner != expected {
 		return VerifiedObservationOpening{}, ErrObservationOpening
 	}
-	claims, ok := v.verifyOpeningSignature(signed, observationOpeningType)
+	claims, ok := v.verifyOpeningSignature(signed, kind)
 	if !ok {
 		return VerifiedObservationOpening{}, ErrObservationOpening
 	}
@@ -294,7 +324,7 @@ func (v *ObservationOpeningVerifier) verifyOpeningSignature(signed, kind string)
 
 func (t ObservationOpeningTrust) bind(now time.Time, claims observationOpeningClaims) (BoundObservation, error) {
 	graph := t.Graph
-	if claims.Version != 1 || claims.Phase != ReceiptGuardPhase || claims.Issuer != t.Issuer ||
+	if claims.Version != 1 || claims.Phase != graph.phase || claims.Issuer != t.Issuer ||
 		claims.Installation != graph.installationID || claims.Coordinator != graph.coordinator ||
 		claims.GraphDigest != openingMaterialDigest(graph.digest) {
 		return BoundObservation{}, ErrObservationOpening

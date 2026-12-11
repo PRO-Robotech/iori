@@ -107,7 +107,7 @@ func NewGuardCoordinator(config GuardCoordinatorConfig) (*GuardCoordinator, erro
 		config.Endpoint.AuthMode != vaultkv.AuthProtectedOAuth || config.Endpoint.Validate() != nil ||
 		config.Slots == 0 || config.Slots > walauthority.MaxObservationSlots ||
 		config.Targets == nil || config.Journal == nil || config.Graph == nil ||
-		config.Graph.installationID != key.InstallationID || config.Selectors == nil {
+		config.Graph.phase != ReceiptGuardPhase || config.Graph.installationID != key.InstallationID || config.Selectors == nil {
 		return nil, walauthority.ErrObservationInvalid
 	}
 	controller, account := config.Targets.BoundController()
@@ -279,13 +279,21 @@ func (o guardOperation) requestDigest() ([sha256.Size]byte, error) {
 
 func (c *GuardCoordinator) pinTarget(target *ioriv1.ControllerTarget, profileID, profileDigest string) (ObservationTarget, []byte, bool) {
 	key := c.config.Key
+	return pinObservationTarget(target, ObservationOpeningScopePin{
+		Address: key.Address, ClusterID: c.config.ClusterID, ControllerID: c.config.ControllerID,
+		WorkloadTargetID: key.TargetID, ComponentID: c.config.ComponentID,
+	}, profileID, profileDigest, c.config.RenderTarget)
+}
+
+func pinObservationTarget(target *ioriv1.ControllerTarget, pin ObservationOpeningScopePin,
+	profileID, profileDigest string, renderTarget bool) (ObservationTarget, []byte, bool) {
 	summary, current := target.GetTarget(), target.GetCurrent()
 	address := summary.GetAddress()
 	if target.GetPlanState() != "usable" || summary.GetMode() != "active" || summary.GetGeneration() <= 0 ||
 		summary.GetRevision() <= 0 || summary.GetRevision() != current.GetRevision() ||
 		current.GetNormalizationVersion() <= 0 || !workloaddelivery.ValidMaterialDigest(current.GetSpecDigest()) ||
-		address.GetAccountId() != key.Address.AccountID || address.GetProjectId() != key.Address.ProjectID ||
-		address.GetApplicationId() != key.Address.ApplicationID || address.GetEnvironmentId() != key.Address.EnvironmentID {
+		address.GetAccountId() != pin.Address.AccountID || address.GetProjectId() != pin.Address.ProjectID ||
+		address.GetApplicationId() != pin.Address.ApplicationID || address.GetEnvironmentId() != pin.Address.EnvironmentID {
 		return ObservationTarget{}, nil, false
 	}
 	protected := make([]store.FenceTarget, 0, len(target.GetProtectedTargets()))
@@ -293,7 +301,7 @@ func (c *GuardCoordinator) pinTarget(target *ioriv1.ControllerTarget, profileID,
 		protected = append(protected, store.FenceTarget{Kind: item.GetKind(), TargetID: item.GetTargetId()})
 	}
 	targets, digest, ok := store.CanonicalFenceTargets(protected)
-	if !ok || digest != target.GetProtectedTargetsDigest() || !slices.Contains(targets, store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}) {
+	if !ok || digest != target.GetProtectedTargetsDigest() || !slices.Contains(targets, store.FenceTarget{Kind: "workloads", TargetID: pin.WorkloadTargetID}) {
 		return ObservationTarget{}, nil, false
 	}
 	policy, err := (proto.MarshalOptions{Deterministic: true}).Marshal(&ioriv1.ControllerTarget{
@@ -305,19 +313,19 @@ func (c *GuardCoordinator) pinTarget(target *ioriv1.ControllerTarget, profileID,
 	policyDigest := sha256.Sum256(policy)
 	var render []byte
 	var renderDigest string
-	if c.config.RenderTarget {
+	if renderTarget {
 		render, renderDigest, err = guardrender.Project(target)
 		if err != nil {
 			return ObservationTarget{}, nil, false
 		}
 	}
 	return ObservationTarget{
-		Scope: statusevidence.Scope{Address: key.Address, AssignmentGeneration: summary.GetGeneration(),
+		Scope: statusevidence.Scope{Address: pin.Address, AssignmentGeneration: summary.GetGeneration(),
 			SpecRevision: summary.GetRevision(), ProtectedTargetsDigest: digest},
-		ClusterID: c.config.ClusterID, ControllerID: c.config.ControllerID,
+		ClusterID: pin.ClusterID, ControllerID: pin.ControllerID,
 		SpecDigest: current.GetSpecDigest(), NormalizationVersion: current.GetNormalizationVersion(),
-		TrustedBuildDigest: "sha256:" + hex.EncodeToString(policyDigest[:]), WorkloadTargetID: key.TargetID,
+		TrustedBuildDigest: "sha256:" + hex.EncodeToString(policyDigest[:]), WorkloadTargetID: pin.WorkloadTargetID,
 		RenderTargetDigest: renderDigest,
-		ComponentID:        c.config.ComponentID, ProfileID: profileID, ProfileDigest: profileDigest,
+		ComponentID:        pin.ComponentID, ProfileID: profileID, ProfileDigest: profileDigest,
 	}, render, true
 }

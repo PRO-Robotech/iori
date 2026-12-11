@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	observationReservationType    = "iori-workload-observation-reservation+jwt"
-	maxObservationReservationSize = 8 << 10
+	observationReservationType        = "iori-workload-observation-reservation+jwt"
+	projectionMetadataReservationType = "iori-workload-observation-projection-metadata-reservation+jwt"
+	maxObservationReservationSize     = 8 << 10
 )
 
 var ErrObservationReservation = errors.New("invalid workload observation reservation")
@@ -33,8 +34,13 @@ type observationOpeningWitness struct {
 // Вызывающий проверяет действующее удостоверение владельца перед резервированием.
 func (s *ObservationOpeningSigner) ClaimAndSign(ctx context.Context, journal ObservationClaimJournal, now time.Time,
 	opening VerifiedObservationOpening, predecessors []ObservationOutcome) (ReservedObservationStep, string, error) {
+	return s.claimAndSign(ctx, journal, now, ReceiptGuardPhase, observationReservationType, opening, predecessors)
+}
+
+func (s *ObservationOpeningSigner) claimAndSign(ctx context.Context, journal ObservationClaimJournal, now time.Time,
+	phase ReceiptPhase, kind string, opening VerifiedObservationOpening, predecessors []ObservationOutcome) (ReservedObservationStep, string, error) {
 	if s == nil || ctx == nil || len(s.key) != ed25519.PrivateKeySize ||
-		!opening.matchesReservationTrust(now, s.trust, s.key.Public().(ed25519.PublicKey)) {
+		!opening.matchesReservationTrust(now, phase, s.trust, s.key.Public().(ed25519.PublicKey)) {
 		return ReservedObservationStep{}, "", ErrObservationReservation
 	}
 	ctx, cancel := context.WithDeadline(ctx, opening.Deadline())
@@ -49,13 +55,13 @@ func (s *ObservationOpeningSigner) ClaimAndSign(ctx context.Context, journal Obs
 	reserved.Claim.ClaimedAt = reserved.Claim.ClaimedAt.UTC()
 	claims := observationReservationClaims{
 		Version: 1, Issuer: s.trust.Issuer, Recipient: opening.owner.Identity, Role: opening.owner.Role,
-		Phase: ReceiptGuardPhase, Step: opening.step, SelectorDigest: opening.selector,
+		Phase: phase, Step: opening.step, SelectorDigest: opening.selector,
 		OpeningDigest: openingMaterialDigest(opening.witness.Compact), ScopeDigest: reserved.Slot.OpeningScopeDigest,
 		WindowID: reserved.Slot.OpeningNonce, ClaimNonce: reserved.Claim.Nonce.String(),
 		ClaimBinding: openingMaterialDigest(reserved.Claim.Binding), InputDigest: reserved.Slot.InputDigest,
 		ClaimedAt: reserved.Claim.ClaimedAt.Format(time.RFC3339Nano), DeadlineMS: opening.Deadline().UnixMilli(),
 	}
-	header, err := ownerReceiptSegment(ownerReceiptHeader{"Ed25519", s.trust.KeyID, observationReservationType})
+	header, err := ownerReceiptSegment(ownerReceiptHeader{"Ed25519", s.trust.KeyID, kind})
 	if err != nil {
 		return ReservedObservationStep{}, "", ErrObservationReservation
 	}
@@ -78,14 +84,19 @@ func (s *ObservationOpeningSigner) ClaimAndSign(ctx context.Context, journal Obs
 // VerifyReservation проверяет ответ на запрос резервирования текущего чтения.
 // Для нового чтения требуется отдельный CAS. Свежий допуск проверяется у владельца.
 func (v *ObservationOpeningVerifier) VerifyReservation(now time.Time, signed string, opening VerifiedObservationOpening) (ReservedObservationStep, error) {
-	if v == nil || !opening.matchesReservationTrust(now, v.trust, v.key) {
+	return v.verifyReservation(now, ReceiptGuardPhase, observationReservationType, signed, opening)
+}
+
+func (v *ObservationOpeningVerifier) verifyReservation(now time.Time, phase ReceiptPhase, kind, signed string,
+	opening VerifiedObservationOpening) (ReservedObservationStep, error) {
+	if v == nil || !opening.matchesReservationTrust(now, phase, v.trust, v.key) {
 		return ReservedObservationStep{}, ErrObservationReservation
 	}
 	var claims observationReservationClaims
-	proof, ok := jwsv1.DecodeBounded(signed, observationReservationType, maxObservationReservationSize, &claims)
+	proof, ok := jwsv1.DecodeBounded(signed, kind, maxObservationReservationSize, &claims)
 	window := opening.bound.window
 	if !ok || proof.KeyID != v.trust.KeyID || claims.Version != 1 || claims.Issuer != v.trust.Issuer ||
-		claims.Phase != ReceiptGuardPhase || claims.Recipient != opening.owner.Identity || claims.Role != opening.owner.Role ||
+		claims.Phase != phase || claims.Recipient != opening.owner.Identity || claims.Role != opening.owner.Role ||
 		claims.Step != opening.step || claims.SelectorDigest != opening.selector ||
 		claims.OpeningDigest != openingMaterialDigest(opening.witness.Compact) ||
 		claims.ScopeDigest != openingMaterialDigest(window.ScopeDigest) || claims.WindowID != window.ID.String() ||
@@ -129,7 +140,7 @@ func (v *ObservationOpeningVerifier) ConfirmReservation(ctx context.Context, jou
 	if journal == nil {
 		return ErrObservationReservation
 	}
-	return v.applyReservation(ctx, now, signed, opening, journal.Confirm)
+	return v.applyReservation(ctx, now, ReceiptGuardPhase, observationReservationType, signed, opening, journal.Confirm)
 }
 
 // AcceptReservation durably records a successful live authorization of the
@@ -139,15 +150,15 @@ func (v *ObservationOpeningVerifier) AcceptReservation(ctx context.Context, jour
 	if journal == nil {
 		return ErrObservationReservation
 	}
-	return v.applyReservation(ctx, now, signed, opening, journal.AcceptConfirmation)
+	return v.applyReservation(ctx, now, ReceiptGuardPhase, observationReservationType, signed, opening, journal.AcceptConfirmation)
 }
 
-func (v *ObservationOpeningVerifier) applyReservation(ctx context.Context, now time.Time, signed string, opening VerifiedObservationOpening,
+func (v *ObservationOpeningVerifier) applyReservation(ctx context.Context, now time.Time, phase ReceiptPhase, kind, signed string, opening VerifiedObservationOpening,
 	apply func(context.Context, walauthority.ObservationWindow, walauthority.ObservationClaim) error) error {
 	if ctx == nil {
 		return ErrObservationReservation
 	}
-	reserved, err := v.VerifyReservation(now, signed, opening)
+	reserved, err := v.verifyReservation(now, phase, kind, signed, opening)
 	if err != nil {
 		return err
 	}
@@ -165,8 +176,8 @@ func (v *ObservationOpeningVerifier) applyReservation(ctx context.Context, now t
 	return nil
 }
 
-func (o VerifiedObservationOpening) matchesReservationTrust(now time.Time, trust ObservationOpeningTrust, key ed25519.PublicKey) bool {
-	if trust.Graph == nil || len(key) != ed25519.PublicKeySize || !o.bound.prepared.live(now) ||
+func (o VerifiedObservationOpening) matchesReservationTrust(now time.Time, phase ReceiptPhase, trust ObservationOpeningTrust, key ed25519.PublicKey) bool {
+	if !trust.hasPhase(phase) || len(key) != ed25519.PublicKeySize || !o.bound.prepared.live(now) ||
 		o.witness.Compact == ([sha256.Size]byte{}) || o.witness.Issuer != trust.Issuer ||
 		o.witness.KeyID != trust.KeyID || o.witness.IssuerKey != sha256.Sum256(key) ||
 		o.bound.window.Authority != trust.Authority || o.step == 0 || int(o.step) > len(trust.Graph.steps) ||
@@ -174,7 +185,7 @@ func (o VerifiedObservationOpening) matchesReservationTrust(now time.Time, trust
 		return false
 	}
 	graph, target := o.bound.prepared.graph, o.bound.Target()
-	return graph.digest == trust.Graph.digest && graph.installationID == trust.Graph.installationID &&
+	return graph.phase == phase && graph.digest == trust.Graph.digest && graph.installationID == trust.Graph.installationID &&
 		graph.coordinator == trust.Graph.coordinator && trust.Scope == (ObservationOpeningScopePin{
 		Address: target.Scope.Address, ClusterID: target.ClusterID, ControllerID: target.ControllerID,
 		WorkloadTargetID: target.WorkloadTargetID, ComponentID: target.ComponentID,

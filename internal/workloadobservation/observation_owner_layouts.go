@@ -19,7 +19,7 @@ func (v *ObservationOpeningVerifier) VerifyPlanOpeningLayouts(now time.Time, sig
 	metadata workloadgrant.VerifiedSignedMetadata, layouts []PlanOpeningLayout,
 	selectors func(PlanOpeningLayout, ObservationTarget, GuardReadScope) ([3]string, error),
 ) (PlanOpeningLayout, VerifiedPlanOpenings, error) {
-	if v == nil || v.trust.Graph == nil || len(layouts) == 0 || len(layouts) > MaxObservationOwnerLayouts || selectors == nil {
+	if v == nil || !v.trust.hasPhase(ReceiptGuardPhase) || len(layouts) == 0 || len(layouts) > MaxObservationOwnerLayouts || selectors == nil {
 		return PlanOpeningLayout{}, VerifiedPlanOpenings{}, ErrObservationOpening
 	}
 	claims, ok := v.verifyOpeningSignature(signed.Material, observationOpeningType)
@@ -44,11 +44,11 @@ func (v *ObservationOpeningVerifier) VerifyPlanOpeningLayouts(now time.Time, sig
 	if err != nil || !middle.bound.matchesOperation(operation) {
 		return PlanOpeningLayout{}, VerifiedPlanOpenings{}, ErrObservationOpening
 	}
-	first, err := v.verifyOpening(now, signed.Before, owners[0], layout.Before)
+	first, err := v.verifyOpening(now, signed.Before, ReceiptGuardPhase, observationOpeningType, owners[0], layout.Before)
 	if err != nil || !middle.bound.sameOpening(first.bound) {
 		return PlanOpeningLayout{}, VerifiedPlanOpenings{}, ErrObservationOpening
 	}
-	last, err := v.verifyOpening(now, signed.After, owners[2], layout.After)
+	last, err := v.verifyOpening(now, signed.After, ReceiptGuardPhase, observationOpeningType, owners[2], layout.After)
 	if err != nil || !middle.bound.sameOpening(last.bound) {
 		return PlanOpeningLayout{}, VerifiedPlanOpenings{}, ErrObservationOpening
 	}
@@ -65,7 +65,7 @@ func (v *ObservationOpeningVerifier) VerifyProfileOpeningLayouts(now time.Time, 
 	metadata workloadgrant.VerifiedSignedMetadata, layouts []ProfileOpeningLayout,
 	selectors func(ProfileOpeningLayout, ObservationTarget, GuardReadScope) ([2]string, error),
 ) (ProfileOpeningLayout, VerifiedProfileOpenings, error) {
-	if v == nil || v.trust.Graph == nil || len(layouts) == 0 || len(layouts) > MaxObservationOwnerLayouts || selectors == nil {
+	if v == nil || !v.trust.hasPhase(ReceiptGuardPhase) || len(layouts) == 0 || len(layouts) > MaxObservationOwnerLayouts || selectors == nil {
 		return ProfileOpeningLayout{}, VerifiedProfileOpenings{}, ErrObservationOpening
 	}
 	claims, ok := v.verifyOpeningSignature(signed.Profile, observationOpeningType)
@@ -90,7 +90,7 @@ func (v *ObservationOpeningVerifier) VerifyProfileOpeningLayouts(now time.Time, 
 	if err != nil || !profile.bound.matchesOperation(operation) {
 		return ProfileOpeningLayout{}, VerifiedProfileOpenings{}, ErrObservationOpening
 	}
-	after, err := v.verifyOpening(now, signed.After, owners[0], layout.After)
+	after, err := v.verifyOpening(now, signed.After, ReceiptGuardPhase, observationOpeningType, owners[0], layout.After)
 	if err != nil || !profile.bound.sameOpening(after.bound) {
 		return ProfileOpeningLayout{}, VerifiedProfileOpenings{}, ErrObservationOpening
 	}

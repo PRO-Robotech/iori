@@ -35,22 +35,23 @@ const (
 )
 
 type reportIngress struct {
-	next      http.Handler
-	observe   grpc.UnaryServerInterceptor
-	accepting func() bool
-	slots     chan struct{}
-	scoped    *ScopedObservationHandler
+	next               http.Handler
+	observe            grpc.UnaryServerInterceptor
+	accepting          func() bool
+	slots              chan struct{}
+	scoped             *ScopedObservationHandler
+	projectionMetadata *ProjectionMetadataLifecycleHandler
 }
 
 func newReportIngress(next http.Handler, cert tls.Certificate, roots *x509.CertPool, observe grpc.UnaryServerInterceptor,
-	accepting func() bool, scoped *ScopedObservationHandler,
+	accepting func() bool, scoped *ScopedObservationHandler, projectionMetadata *ProjectionMetadataLifecycleHandler,
 ) *privateIngress {
 	protocols := new(http.Protocols)
 	protocols.SetHTTP2(true)
 	ingress := &privateIngress{pending: make(map[net.Conn]struct{})}
 	ingress.Server = &http.Server{
 		Handler: &reportIngress{next: next, observe: observe, accepting: accepting,
-			slots: make(chan struct{}, maxConcurrentReports), scoped: scoped},
+			slots: make(chan struct{}, maxConcurrentReports), scoped: scoped, projectionMetadata: projectionMetadata},
 		Protocols: protocols,
 		HTTP2: &http.HTTP2Config{
 			MaxReadFrameSize:              16 << 10,
@@ -72,6 +73,23 @@ func newReportIngress(next http.Handler, cert tls.Certificate, roots *x509.CertP
 }
 
 func (i *reportIngress) ServeHTTP(w http.ResponseWriter, request *http.Request) {
+	if reservesProjectionMetadataLifecyclePath(request) {
+		if i.projectionMetadata == nil {
+			observationFailure(w, http.StatusNotFound)
+			return
+		}
+		if i.accepting != nil && !i.accepting() {
+			observationFailure(w, http.StatusServiceUnavailable)
+			return
+		}
+		i.projectionMetadata.ServeHTTP(w, request)
+		return
+	}
+	if i.projectionMetadata != nil && i.projectionMetadata.ReservesPeer(request.TLS) {
+		w.Header().Set("X-Request-Id", uuid.NewString())
+		writeIngressStatus(w, status.Convert(apierror.Authentication()))
+		return
+	}
 	if i.scoped != nil && scopedObservationPath(request.RequestURI) {
 		if i.accepting != nil && !i.accepting() {
 			observationFailure(w, http.StatusServiceUnavailable)

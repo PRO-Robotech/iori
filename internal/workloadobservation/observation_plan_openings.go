@@ -29,7 +29,7 @@ type VerifiedPlanOpenings struct {
 // PlanOpeningOwners identifies the owners in the installed Effect, Plan,
 // Effect bracket and checks its exact predecessor chain.
 func (v *ObservationOpeningVerifier) PlanOpeningOwners(layout PlanOpeningLayout) ([3]ReceiptOwner, bool) {
-	if v == nil || v.trust.Graph == nil || layout.Before == 0 || layout.Before >= layout.Material ||
+	if v == nil || !v.trust.hasPhase(ReceiptGuardPhase) || layout.Before == 0 || layout.Before >= layout.Material ||
 		layout.Material >= layout.After || int(layout.After) > len(v.trust.Graph.steps) {
 		return [3]ReceiptOwner{}, false
 	}

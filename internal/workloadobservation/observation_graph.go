@@ -28,15 +28,20 @@ type ObservationStep struct {
 	Predecessors []uint16
 }
 
-// ObservationGraph хранит неизменяемую схему фазы guard из конфигурации установки.
+// ObservationGraph хранит неизменяемую схему наблюдения из конфигурации установки.
 type ObservationGraph struct {
 	installationID string
 	coordinator    string
+	phase          ReceiptPhase
 	steps          []ObservationStep
 	digest         [sha256.Size]byte
 }
 
 func NewObservationGraph(installationID, coordinator string, steps []ObservationStep) (*ObservationGraph, error) {
+	return newObservationGraph(installationID, coordinator, ReceiptGuardPhase, steps)
+}
+
+func newObservationGraph(installationID, coordinator string, phase ReceiptPhase, steps []ObservationStep) (*ObservationGraph, error) {
 	if !jwsv1.ValidID(installationID) || !ownerhttp.ValidPeerURI(coordinator) ||
 		len(steps) == 0 || len(steps) > walauthority.MaxObservationSteps {
 		return nil, walauthority.ErrObservationInvalid
@@ -51,7 +56,7 @@ func NewObservationGraph(installationID, coordinator string, steps []Observation
 	identity := make([]stepIdentity, len(steps))
 	owners := make(map[[sha256.Size]byte]ReceiptOwner, len(steps))
 	for i, step := range steps {
-		if step.Verifier == nil || !step.Verifier.owner.valid() ||
+		if step.Verifier == nil || step.Verifier.phase != phase || !step.Verifier.owner.valid() ||
 			len(step.Predecessors) > i {
 			return nil, walauthority.ErrObservationInvalid
 		}
@@ -75,8 +80,11 @@ func NewObservationGraph(installationID, coordinator string, steps []Observation
 	if err != nil {
 		return nil, walauthority.ErrObservationInvalid
 	}
+	if phase == ReceiptProjectionMetadataPhase {
+		wire = append([]byte("iori-workload-observation-projection-metadata-graph/v1\x00"), wire...)
+	}
 	return &ObservationGraph{installationID: installationID, coordinator: coordinator,
-		steps: installed, digest: sha256.Sum256(wire)}, nil
+		phase: phase, steps: installed, digest: sha256.Sum256(wire)}, nil
 }
 
 // ObservationTarget содержит точное назначение, полученное после штатного GetTarget.
@@ -114,6 +122,10 @@ func (g *ObservationGraph) Prepare(now time.Time, scope ObservationScope, partit
 		partition == ([sha256.Size]byte{}) || slot >= walauthority.MaxObservationSlots {
 		return PreparedObservation{}, walauthority.ErrObservationInvalid
 	}
+	if g.phase == ReceiptProjectionMetadataPhase && (scope.Target.RenderTargetDigest != "" ||
+		partition != guardQuotaPartition(g.installationID, scope.Target.Scope.Address, scope.Target.ControllerID)) {
+		return PreparedObservation{}, walauthority.ErrObservationInvalid
+	}
 	for _, selector := range selectors {
 		if !workloaddelivery.ValidMaterialDigest(selector) {
 			return PreparedObservation{}, walauthority.ErrObservationInvalid
@@ -129,7 +141,7 @@ func (g *ObservationGraph) Prepare(now time.Time, scope ObservationScope, partit
 		Partition                 [sha256.Size]byte
 		Slot                      uint8
 		Selectors                 []string
-	}{g.installationID, g.coordinator, ReceiptGuardPhase, g.digest, scope.Target, scope.ProofDigest, scope.RequestDigest,
+	}{g.installationID, g.coordinator, g.phase, g.digest, scope.Target, scope.ProofDigest, scope.RequestDigest,
 		scope.OpenedAt.UnixMilli(), scope.Deadline.UnixMilli(), partition, slot, selectors})
 	if err != nil {
 		return PreparedObservation{}, walauthority.ErrObservationInvalid
@@ -230,7 +242,7 @@ func (b BoundObservation) Claim(ctx context.Context, journal ObservationClaimJou
 	if !ok {
 		return ReservedObservationStep{}, walauthority.ErrObservationInvalid
 	}
-	claim, err := journal.Claim(ctx, b.window, step, required.binding, required.claims)
+	claim, err := b.reserveStep(ctx, journal, step, required)
 	if err != nil {
 		return ReservedObservationStep{}, err
 	}
@@ -241,10 +253,31 @@ func (b BoundObservation) Claim(ctx context.Context, journal ObservationClaimJou
 	return ReservedObservationStep{Claim: claim, Slot: b.receiptSlot(claim)}, nil
 }
 
+func (b BoundObservation) reserveStep(ctx context.Context, journal ObservationClaimJournal, step uint16,
+	required observationPredecessorBinding) (walauthority.ObservationClaim, error) {
+	if b.prepared.graph.phase != ReceiptProjectionMetadataPhase || !projectionMetadataRequiresAcceptedPredecessor(step) {
+		return journal.Claim(ctx, b.window, step, required.binding, required.claims)
+	}
+	if step == ProjectionMetadataTransitionStep+1 {
+		accepted, ok := journal.(observationAcceptedResultJournal)
+		if !ok || len(required.claims) != 1 || required.claims[0].Step != ProjectionMetadataTransitionStep {
+			return walauthority.ObservationClaim{}, walauthority.ErrObservationInvalid
+		}
+		return accepted.ClaimAfterAcceptedObservationResult(ctx, b.window, step, required.binding,
+			required.claims[0], required.outcomeDigests[ProjectionMetadataTransitionStep])
+	}
+	accepted, ok := journal.(observationAcceptedPredecessorJournal)
+	if !ok {
+		return walauthority.ObservationClaim{}, walauthority.ErrObservationInvalid
+	}
+	return accepted.ClaimAfterAcceptance(ctx, b.window, step, required.binding, required.claims)
+}
+
 type observationPredecessorBinding struct {
-	binding [sha256.Size]byte
-	claims  []walauthority.ObservationClaim
-	latest  time.Time
+	binding        [sha256.Size]byte
+	claims         []walauthority.ObservationClaim
+	outcomeDigests [][sha256.Size]byte
+	latest         time.Time
 }
 
 func (b BoundObservation) verifyPredecessorBinding(now time.Time, step uint16,
@@ -276,7 +309,7 @@ func (b BoundObservation) verifyPredecessorBinding(now time.Time, step uint16,
 			latest = outcome.MeasuredAt
 		}
 	}
-	return observationPredecessorBinding{binding: b.stepBinding(step, digests), claims: claims, latest: latest}, true
+	return observationPredecessorBinding{binding: b.stepBinding(step, digests), claims: claims, outcomeDigests: digests, latest: latest}, true
 }
 
 // SealedObservation позволяет победителю CAS сверить назначение после штатного
@@ -296,7 +329,7 @@ func (s SealedObservation) MatchesTarget(now time.Time, current ObservationTarge
 // выполняет GetTarget и сверяет назначение до штатной проверки proof и Consume.
 func (b BoundObservation) SealOnce(ctx context.Context, journal ObservationClaimJournal, now time.Time,
 	coordinator string, outcomes []ObservationOutcome) (SealedObservation, error) {
-	if journal == nil {
+	if journal == nil || b.prepared.graph == nil || b.prepared.graph.phase != ReceiptGuardPhase {
 		return SealedObservation{}, walauthority.ErrObservationInvalid
 	}
 	return b.sealOnce(ctx, journal.SealOnce, now, coordinator, outcomes)
@@ -385,7 +418,7 @@ func (b BoundObservation) receiptSlot(claim walauthority.ObservationClaim) Recei
 	input.Write([]byte(claim.ClaimedAt.UTC().Format(time.RFC3339Nano)))
 	return ReceiptSlot{
 		OpeningScopeDigest: fmt.Sprintf("sha256:%x", b.window.ScopeDigest), OpeningNonce: b.window.ID.String(),
-		Phase: ReceiptGuardPhase, Step: claim.Step, Owner: b.prepared.graph.steps[claim.Step-1].Verifier.owner,
+		Phase: b.prepared.graph.phase, Step: claim.Step, Owner: b.prepared.graph.steps[claim.Step-1].Verifier.owner,
 		Recipient: b.prepared.graph.coordinator, ClaimNonce: claim.Nonce.String(),
 		SelectorDigest: b.prepared.selectors[claim.Step-1], InputDigest: fmt.Sprintf("sha256:%x", input.Sum(nil)),
 		OpenedAt: scope.OpenedAt, Deadline: scope.Deadline,

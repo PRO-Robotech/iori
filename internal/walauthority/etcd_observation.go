@@ -198,7 +198,7 @@ func (j *EtcdObservationJournal) BeginAny(ctx context.Context, openings []Observ
 // predecessor receipts before supplying their exact persisted claims.
 func (j *EtcdObservationJournal) Claim(ctx context.Context, window ObservationWindow, step uint16,
 	binding [sha256.Size]byte, predecessors []ObservationClaim) (ObservationClaim, error) {
-	return j.claim(ctx, window, step, binding, predecessors, false)
+	return j.claim(ctx, window, step, binding, predecessors, false, observationAcceptedResult{})
 }
 
 // ClaimAfterAcceptance reserves a step only when every required predecessor
@@ -209,11 +209,23 @@ func (j *EtcdObservationJournal) ClaimAfterAcceptance(ctx context.Context, windo
 	if len(predecessors) == 0 {
 		return ObservationClaim{}, ErrObservationInvalid
 	}
-	return j.claim(ctx, window, step, binding, predecessors, true)
+	return j.claim(ctx, window, step, binding, predecessors, true, observationAcceptedResult{})
+}
+
+// ClaimAfterAcceptedObservationResult reserves a dependent step only for the
+// exact authenticated owner outcome that won the preceding acceptance CAS.
+func (j *EtcdObservationJournal) ClaimAfterAcceptedObservationResult(ctx context.Context, window ObservationWindow, step uint16,
+	binding [sha256.Size]byte, predecessor ObservationClaim, result [sha256.Size]byte) (ObservationClaim, error) {
+	if result == ([sha256.Size]byte{}) {
+		return ObservationClaim{}, ErrObservationInvalid
+	}
+	return j.claim(ctx, window, step, binding, []ObservationClaim{predecessor}, true,
+		observationAcceptedResult{step: predecessor.Step, digest: result})
 }
 
 func (j *EtcdObservationJournal) claim(ctx context.Context, window ObservationWindow, step uint16,
-	binding [sha256.Size]byte, predecessors []ObservationClaim, requireAcceptance bool) (ObservationClaim, error) {
+	binding [sha256.Size]byte, predecessors []ObservationClaim, requireAcceptance bool,
+	accepted observationAcceptedResult) (ObservationClaim, error) {
 	now := j.now().UTC()
 	if !j.validWindow(window, now) || step == 0 || step > window.Steps || binding == ([sha256.Size]byte{}) ||
 		len(predecessors) >= int(step) {
@@ -231,7 +243,7 @@ func (j *EtcdObservationJournal) claim(ctx context.Context, window ObservationWi
 		value := claimValue(claim)
 		comparisons = append(comparisons, observationValue(j.claimKey(window, claim.Step), value))
 		if requireAcceptance {
-			comparisons = append(comparisons, observationValue(j.acceptanceKey(window, claim.Step), value))
+			comparisons = append(comparisons, observationValue(j.acceptanceKey(window, claim.Step), accepted.value(claim)))
 		}
 	}
 	nonce, err := uuid.NewRandom()
@@ -264,6 +276,22 @@ func (j *EtcdObservationJournal) Confirm(ctx context.Context, window Observation
 // AcceptConfirmation records a successful late authorization. Only the exact
 // reserved check under the live window and WAL admission can be accepted.
 func (j *EtcdObservationJournal) AcceptConfirmation(ctx context.Context, window ObservationWindow, claim ObservationClaim) error {
+	return j.acceptConfirmation(ctx, window, claim, observationAcceptedResult{})
+}
+
+// AcceptObservationResult records the authenticated outcome digest in the
+// one-use acceptance. A different outcome cannot replace it using the same
+// reserved claim or succeed as a predecessor of a dependent step.
+func (j *EtcdObservationJournal) AcceptObservationResult(ctx context.Context, window ObservationWindow, claim ObservationClaim,
+	result [sha256.Size]byte) error {
+	if result == ([sha256.Size]byte{}) {
+		return ErrObservationInvalid
+	}
+	return j.acceptConfirmation(ctx, window, claim, observationAcceptedResult{step: claim.Step, digest: result})
+}
+
+func (j *EtcdObservationJournal) acceptConfirmation(ctx context.Context, window ObservationWindow, claim ObservationClaim,
+	accepted observationAcceptedResult) error {
 	if !j.validWindow(window, j.now()) || !validObservationClaim(claim, window) {
 		return ErrObservationInvalid
 	}
@@ -272,27 +300,39 @@ func (j *EtcdObservationJournal) AcceptConfirmation(ctx context.Context, window 
 	key, value := j.acceptanceKey(window, claim.Step), claimValue(claim)
 	comparisons := append(j.windowComparisons(window), observationValue(j.claimKey(window, claim.Step), value),
 		observationValue(j.confirmationKey(window, claim.Step), value), observationVersion(key, 0))
-	return j.commit(ctx, window, comparisons, key, value, false)
+	return j.commit(ctx, window, comparisons, key, accepted.value(claim), false)
 }
 
 // SealOnce records the verified result and atomically releases this window's
 // slot. The seal and its claims remain attached to the original lease.
 func (j *EtcdObservationJournal) SealOnce(ctx context.Context, window ObservationWindow, claims []ObservationClaim,
 	result [sha256.Size]byte) error {
-	return j.sealOnce(ctx, window, claims, result, nil)
+	return j.sealOnce(ctx, window, claims, result, nil, observationAcceptedResult{})
 }
 
 // SealConfirmedOnce also requires successful late authorization for the exact
 // claims at the installed step ordinals, in the same CAS as releasing the slot.
 func (j *EtcdObservationJournal) SealConfirmedOnce(ctx context.Context, window ObservationWindow, claims []ObservationClaim,
 	result [sha256.Size]byte, confirmedSteps []uint16) error {
-	return j.sealOnce(ctx, window, claims, result, confirmedSteps)
+	return j.sealOnce(ctx, window, claims, result, confirmedSteps, observationAcceptedResult{})
+}
+
+// SealConfirmedWithObservationResultOnce requires the exact accepted owner
+// outcome at acceptedStep together with the other installed acceptances.
+func (j *EtcdObservationJournal) SealConfirmedWithObservationResultOnce(ctx context.Context, window ObservationWindow,
+	claims []ObservationClaim, result [sha256.Size]byte, confirmedSteps []uint16, acceptedStep uint16,
+	acceptedResult [sha256.Size]byte) error {
+	if acceptedStep == 0 || acceptedResult == ([sha256.Size]byte{}) {
+		return ErrObservationInvalid
+	}
+	return j.sealOnce(ctx, window, claims, result, confirmedSteps,
+		observationAcceptedResult{step: acceptedStep, digest: acceptedResult})
 }
 
 func (j *EtcdObservationJournal) sealOnce(ctx context.Context, window ObservationWindow, claims []ObservationClaim,
-	result [sha256.Size]byte, confirmedSteps []uint16) error {
+	result [sha256.Size]byte, confirmedSteps []uint16, accepted observationAcceptedResult) error {
 	if !j.validWindow(window, j.now()) || len(claims) != int(window.Steps) || len(confirmedSteps) > len(claims) ||
-		result == ([sha256.Size]byte{}) {
+		result == ([sha256.Size]byte{}) || accepted.step > window.Steps {
 		return ErrObservationInvalid
 	}
 	ctx, cancel := context.WithDeadline(ctx, window.Deadline)
@@ -310,7 +350,10 @@ func (j *EtcdObservationJournal) sealOnce(ctx context.Context, window Observatio
 			return ErrObservationInvalid
 		}
 		seen[step] = true
-		comparisons = append(comparisons, observationValue(j.acceptanceKey(window, step), claimValue(claims[step-1])))
+		comparisons = append(comparisons, observationValue(j.acceptanceKey(window, step), accepted.value(claims[step-1])))
+	}
+	if accepted.step != 0 && !seen[accepted.step] {
+		return ErrObservationInvalid
 	}
 	return j.commit(ctx, window, comparisons, j.sealKey(window), fmt.Appendf(nil, "%x", result), true)
 }
@@ -384,6 +427,19 @@ func openingValue(window ObservationWindow) []byte {
 
 func claimValue(claim ObservationClaim) []byte {
 	return fmt.Appendf(nil, "%s/%x/%s", claim.Nonce, claim.Binding, claim.ClaimedAt.UTC().Format(time.RFC3339Nano))
+}
+
+type observationAcceptedResult struct {
+	step   uint16
+	digest [sha256.Size]byte
+}
+
+func (r observationAcceptedResult) value(claim ObservationClaim) []byte {
+	value := claimValue(claim)
+	if r.step == claim.Step && r.step != 0 {
+		return fmt.Appendf(value, "/result/v1/%x", r.digest)
+	}
+	return value
 }
 
 func (j *EtcdObservationJournal) windowComparisons(window ObservationWindow) []*etcdserverpb.Compare {

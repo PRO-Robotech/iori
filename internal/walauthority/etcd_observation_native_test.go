@@ -219,6 +219,37 @@ func TestEtcdObservationJournalNative(t *testing.T) {
 		}
 	})
 
+	t.Run("dependent read and seal require the same accepted ACL result", func(t *testing.T) {
+		window := beginNativeObservation(t, first, nativeOpening(t, 2))
+		acl := claimNativeObservation(t, first, window, 1, input)
+		if err := second.Confirm(t.Context(), window, acl); err != nil {
+			t.Fatal(err)
+		}
+		accepted := sha256.Sum256([]byte("the authenticated ACL outcome"))
+		mismatch := sha256.Sum256([]byte("another outcome for the same claim"))
+		if err := first.AcceptObservationResult(t.Context(), window, acl, accepted); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := second.ClaimAfterAcceptedObservationResult(t.Context(), window, 2, input, acl, mismatch); !errors.Is(err, ErrObservationConflict) {
+			t.Fatalf("a different ACL result authorized Plan on another member: %v", err)
+		}
+		plan := raceNativeObservation(t, first, second, func(journal *EtcdObservationJournal) (ObservationClaim, error) {
+			return journal.ClaimAfterAcceptedObservationResult(t.Context(), window, 2, input, acl, accepted)
+		})
+		claims := []ObservationClaim{acl, plan}
+		if err := second.SealConfirmedWithObservationResultOnce(t.Context(), window, claims, result, []uint16{1}, 1, mismatch); !errors.Is(err, ErrObservationConflict) {
+			t.Fatalf("a different ACL result sealed the native window: %v", err)
+		}
+		if err := second.SealConfirmedWithObservationResultOnce(t.Context(), window, claims, result, []uint16{1}, 1, accepted); err != nil {
+			t.Fatal(err)
+		}
+		records := readNativeKeys(t, admin, &etcdserverpb.RangeRequest{Key: []byte(second.acceptanceKey(window, 1))})
+		if records.Count != 1 || records.Kvs[0].Version != 1 || records.Kvs[0].Lease != window.LeaseID ||
+			!bytes.Equal(records.Kvs[0].Value, (observationAcceptedResult{step: 1, digest: accepted}).value(acl)) {
+			t.Fatal("accepted ACL result did not retain its exact claim and lease")
+		}
+	})
+
 	t.Run("lost native opening reply prevents alternate write", func(t *testing.T) {
 		journal := cluster.journal(t, []int{0, 1, 2})
 		opening := nativeOpening(t, 1)

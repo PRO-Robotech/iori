@@ -58,7 +58,7 @@ func (c *GuardCoordinator) BeginSigned(ctx context.Context, metadata workloadgra
 			return GuardOpenings{}, walauthority.ErrObservationUnavailable
 		}
 	}
-	closeHandle, err := signer.signOpening(c.now(), observation, guardObservationCloseType, c.config.Graph.coordinator, "", 0)
+	closeHandle, err := signer.signBoundOpening(c.now(), observation.bound, guardObservationCloseType, c.config.Graph.coordinator, "", 0)
 	if err != nil || ctx.Err() != nil || !observation.bound.prepared.live(c.now()) {
 		return GuardOpenings{}, walauthority.ErrObservationUnavailable
 	}
@@ -106,7 +106,7 @@ func (c *GuardCoordinator) signedJournal(trust ObservationOpeningTrust) (guardSi
 	scope := ObservationOpeningScopePin{Address: c.config.Key.Address, ClusterID: c.config.ClusterID, ControllerID: c.config.ControllerID,
 		WorkloadTargetID: c.config.Key.TargetID, ComponentID: c.config.ComponentID}
 	journal, ok := c.config.Journal.(guardSignedJournal)
-	if !ok || graph == nil || installed == nil || graph.installationID != installed.installationID ||
+	if !ok || !trust.hasPhase(ReceiptGuardPhase) || installed == nil || graph.installationID != installed.installationID ||
 		graph.coordinator != installed.coordinator || trust.Issuer == installed.coordinator || graph.digest != installed.digest ||
 		trust.Scope != scope || trust.Authority != journal.Authority() {
 		return nil, false
@@ -115,10 +115,14 @@ func (c *GuardCoordinator) signedJournal(trust ObservationOpeningTrust) (guardSi
 }
 
 func (v *ObservationOpeningVerifier) verifyGuardClose(now time.Time, handle string) (BoundObservation, error) {
-	if v == nil || v.trust.Graph == nil || v.trust.Issuer == v.trust.Graph.coordinator {
+	return v.verifyClose(now, handle, ReceiptGuardPhase, guardObservationCloseType)
+}
+
+func (v *ObservationOpeningVerifier) verifyClose(now time.Time, handle string, phase ReceiptPhase, kind string) (BoundObservation, error) {
+	if v == nil || !v.trust.hasPhase(phase) || v.trust.Issuer == v.trust.Graph.coordinator {
 		return BoundObservation{}, walauthority.ErrObservationInvalid
 	}
-	claims, ok := v.verifyOpeningSignature(handle, guardObservationCloseType)
+	claims, ok := v.verifyOpeningSignature(handle, kind)
 	if !ok || claims.Recipient != v.trust.Graph.coordinator || claims.Role != "" || claims.Step != 0 ||
 		claims.Window.DeadlineMS <= 0 || claims.Window.DeadlineMS > jwsv1.MaxSafeEpoch {
 		return BoundObservation{}, walauthority.ErrObservationInvalid
@@ -181,7 +185,7 @@ func (v *ObservationOpeningVerifier) VerifyGuardOpeningsForRequest(now time.Time
 
 func (v *ObservationOpeningVerifier) verifyGuardOpenings(now time.Time, signed GuardOpenings,
 	operation guardOperation) (VerifiedGuardOpenings, error) {
-	if v == nil || v.trust.Graph == nil || len(signed.Openings) != len(v.trust.Graph.steps) {
+	if v == nil || !v.trust.hasPhase(ReceiptGuardPhase) || len(signed.Openings) != len(v.trust.Graph.steps) {
 		return VerifiedGuardOpenings{}, ErrObservationOpening
 	}
 	bound, err := v.verifyGuardClose(now, signed.CloseHandle)
@@ -231,6 +235,9 @@ func verifyGuardRenderTarget(pin ObservationTarget, envelope []byte) (*ioriv1.Co
 
 func (b BoundObservation) matchesOperation(operation guardOperation) bool {
 	scope, graph := b.prepared.scope, b.prepared.graph
+	if graph == nil || graph.phase != ReceiptGuardPhase {
+		return false
+	}
 	requestDigest, err := operation.requestDigest()
 	return err == nil && scope.RequestDigest == openingMaterialDigest(requestDigest) && scope.ProofDigest == operation.proofDigest &&
 		operation.Approval.Scope.InstallationID == graph.installationID && operation.Approval.Job == (workloadgrant.JobProvenance{}) &&
@@ -245,6 +252,8 @@ func (o VerifiedObservationOpening) BindsGuardOperation(metadata workloadgrant.V
 }
 
 func (b BoundObservation) sameOpening(other BoundObservation) bool {
-	return b.window == other.window && b.prepared.scope == other.prepared.scope &&
+	graph, otherGraph := b.prepared.graph, other.prepared.graph
+	return graph != nil && otherGraph != nil && graph.phase == otherGraph.phase && graph.digest == otherGraph.digest &&
+		b.window == other.window && b.prepared.scope == other.prepared.scope &&
 		slices.Equal(b.prepared.selectors, other.prepared.selectors)
 }

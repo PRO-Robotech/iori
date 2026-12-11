@@ -257,6 +257,59 @@ func TestEtcdObservationClaimRequiresEveryExactAcceptance(t *testing.T) {
 	}
 }
 
+func TestEtcdObservationResultMustMatchAcceptanceForClaimAndSeal(t *testing.T) {
+	q := newObservationQuorum()
+	first, second := q.journal(), q.journal()
+	ctx := t.Context()
+	window, err := first.Begin(ctx, testOpening(), mustObservationEpoch(t, first))
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := sha256.Sum256([]byte("typed step input"))
+	acceptedResult := sha256.Sum256([]byte("accepted owner receipt"))
+	otherResult := sha256.Sum256([]byte("other receipt for the same claim"))
+	seal := sha256.Sum256([]byte("complete signed result"))
+	predecessor, err := first.Claim(ctx, window, 1, input, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Confirm(ctx, window, predecessor); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.ClaimAfterAcceptedObservationResult(ctx, window, 2, input, predecessor, acceptedResult); !errors.Is(err, ErrObservationConflict) {
+		t.Fatalf("unaccepted result authorized a dependent step: %v", err)
+	}
+	if err := first.AcceptObservationResult(ctx, window, predecessor, acceptedResult); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.AcceptObservationResult(ctx, window, predecessor, otherResult); !errors.Is(err, ErrObservationConflict) {
+		t.Fatalf("the same reservation accepted another result: %v", err)
+	}
+	if _, err := second.ClaimAfterAcceptance(ctx, window, 2, input, []ObservationClaim{predecessor}); !errors.Is(err, ErrObservationConflict) {
+		t.Fatalf("claim-only acceptance was interchangeable with result acceptance: %v", err)
+	}
+	if _, err := second.ClaimAfterAcceptedObservationResult(ctx, window, 2, input, predecessor, otherResult); !errors.Is(err, ErrObservationConflict) {
+		t.Fatalf("a different result authorized a dependent step: %v", err)
+	}
+	dependent, err := second.ClaimAfterAcceptedObservationResult(ctx, window, 2, input, predecessor, acceptedResult)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims := []ObservationClaim{predecessor, dependent}
+	if err := second.SealConfirmedWithObservationResultOnce(ctx, window, claims, seal, []uint16{1}, 1, otherResult); !errors.Is(err, ErrObservationConflict) {
+		t.Fatalf("another accepted result sealed the observed window: %v", err)
+	}
+	if err := second.SealConfirmedWithObservationResultOnce(ctx, window, claims, seal, nil, 1, acceptedResult); !errors.Is(err, ErrObservationInvalid) {
+		t.Fatalf("seal omitted the result acceptance step: %v", err)
+	}
+	if err := second.SealConfirmedWithObservationResultOnce(ctx, window, claims, seal, []uint16{1}, 1, acceptedResult); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := q.values[second.windowKey(window)]; exists {
+		t.Fatal("the verified seal did not release its slot")
+	}
+}
+
 func TestEtcdObservationBeginAnyUsesOneLeaseAndTriesSlotsInOrder(t *testing.T) {
 	q := newObservationQuorum()
 	first, second := q.journal(), q.journal()

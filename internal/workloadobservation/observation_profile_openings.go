@@ -29,7 +29,7 @@ type VerifiedProfileOpenings struct {
 // ProfileOpeningOwners verifies that Profile depends on the closing Effect
 // step of an installed Plan bracket.
 func (v *ObservationOpeningVerifier) ProfileOpeningOwners(layout ProfileOpeningLayout) ([2]ReceiptOwner, bool) {
-	if v == nil || v.trust.Graph == nil || layout.After < 3 || layout.After >= layout.Profile ||
+	if v == nil || !v.trust.hasPhase(ReceiptGuardPhase) || layout.After < 3 || layout.After >= layout.Profile ||
 		int(layout.Profile) > len(v.trust.Graph.steps) {
 		return [2]ReceiptOwner{}, false
 	}
@@ -84,8 +84,11 @@ func (o VerifiedProfileOpenings) VerifyClaim(now time.Time, after ObservationOut
 // MatchesReceiptSigner checks whether the signer holds the configured key and
 // identity of the addressed graph step.
 func (v *ObservationOpeningVerifier) MatchesReceiptSigner(step uint16, signer *OwnerReceiptSigner) bool {
-	if v == nil || v.trust.Graph == nil || step == 0 || int(step) > len(v.trust.Graph.steps) ||
-		signer == nil || len(signer.key) != ed25519.PrivateKeySize {
+	return v.matchesReceiptSigner(ReceiptGuardPhase, step, signer)
+}
+
+func (v *ObservationOpeningVerifier) matchesReceiptSigner(phase ReceiptPhase, step uint16, signer *OwnerReceiptSigner) bool {
+	if _, ok := v.stepOwner(phase, step); !ok || signer == nil || signer.phase != phase || len(signer.key) != ed25519.PrivateKeySize {
 		return false
 	}
 	verifier := v.trust.Graph.steps[step-1].Verifier
