@@ -1,0 +1,273 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package dborderbridge
+
+import (
+	"context"
+	"crypto/ed25519"
+	"net/http"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/store"
+)
+
+// NativeOwnerConfig supplies the external provider's enrolled authorities for
+// one Environment. The owner opens the scoped registry and its effect fence,
+// then binds the Kubernetes webhook, CNPG and OpenBao ports to that same
+// journal. The caller owns TLS listeners and the controller target connection.
+type NativeOwnerConfig struct {
+	Database        *pgxpool.Config
+	Registry        dborderowner.Config
+	WAL             store.WALAuthority
+	Verifiers       dborderowner.EffectVerifiers
+	VerifyEffects   dborderowner.VerifyEffectCorrelation
+	ControllerID    string
+	Targets         TargetReader
+	Admission       AdmissionAuthority
+	CNPG            NativeCNPGAuthorities
+	OpenBao         NativeOpenBaoAuthorities
+	SignPublication func(context.Context, dborderowner.PublicationAttestation,
+		dbordereffect.OpenBaoBindingObservation) ([]byte, error)
+}
+
+type NativeCNPGAuthorities struct {
+	Writer         dbordereffect.CNPGCreateClientConfig
+	Admission      dbordereffect.Config
+	Observer       dbordereffect.CNPGCreateObserverConfig
+	ResolveObjects dbordereffect.ResolveCNPGCreateObjects
+	SignOutcome    dbordereffect.SignCNPGOutcome
+	SignResources  dbordereffect.SignCNPGResources
+}
+
+type NativeOpenBaoAuthorities struct {
+	Broker                  dbordereffect.OpenBaoBrokerConfig
+	NativeIssuer            dbordereffect.OpenBaoBindingNativeIssuerConfig
+	Enrollment              dbordereffect.OpenBaoBindingEnrollmentReaderConfig
+	Material                dbordereffect.CNPGMaterialConfig
+	Current                 dbordereffect.OpenBaoCurrentConfig
+	Observer                dbordereffect.OpenBaoBindingObserverConfig
+	IssuanceSigningKey      ed25519.PrivateKey
+	IssuanceVerificationKey ed25519.PublicKey
+	ConfirmAuditEnrollment  func(context.Context, dbordereffect.OpenBaoBindingEnrollmentReadback) (time.Time, error)
+	SignOutcome             func(context.Context, dbordereffect.OpenBaoBindingObservation) ([]byte, error)
+}
+
+// NativeOwner exposes protected write-side entry points. The metadata listener
+// uses a separately opened MetadataReader and its own mTLS profile.
+type NativeOwner struct {
+	Coordinator *Coordinator
+	Admission   http.Handler
+	registry    *dborderowner.Store
+}
+
+func (o *NativeOwner) Close() { o.registry.Close() }
+
+func OpenNativeOwner(ctx context.Context, config NativeOwnerConfig) (*NativeOwner, error) {
+	owner := config.Registry
+	ns := config.CNPG.Writer.Namespace
+	if ns.Scope != owner.Scope || ns.ClusterID != owner.ClusterID || ns.NamespaceUID != owner.NamespaceUID ||
+		config.CNPG.Admission.Namespace != ns || config.CNPG.Observer.Namespace != ns ||
+		config.CNPG.Writer.Writer != config.CNPG.Admission.Writer || config.CNPG.Writer.Writer != config.CNPG.Observer.Writer ||
+		config.OpenBao.Material.Namespace != ns {
+		return nil, dborderowner.ErrDenied
+	}
+	signingKey, publicKey := config.OpenBao.IssuanceSigningKey, config.OpenBao.IssuanceVerificationKey
+	if len(signingKey) != ed25519.PrivateKeySize || !publicKey.Equal(signingKey.Public()) {
+		return nil, dborderowner.ErrInvalid
+	}
+	verifiers := config.Verifiers
+	issuance, err := dbordereffect.NewOpenBaoBindingIssuanceVerifier(config.OpenBao.NativeIssuer.Audit, publicKey)
+	if err != nil {
+		return nil, err
+	}
+	verifiers.VerifyBindingIssuance = issuance
+	registry, err := dborderowner.Open(ctx, config.Database, owner, config.WAL)
+	if err != nil {
+		return nil, err
+	}
+	runtime, err := openNativeOwner(ctx, config, registry, verifiers)
+	if err != nil {
+		registry.Close()
+		return nil, err
+	}
+	return runtime, nil
+}
+
+func openNativeOwner(ctx context.Context, config NativeOwnerConfig, registry *dborderowner.Store,
+	verifiers dborderowner.EffectVerifiers,
+) (*NativeOwner, error) {
+	fence, err := dborderowner.OpenEffectFence(ctx, registry, verifiers)
+	if err != nil {
+		return nil, err
+	}
+	effectsRegistry, err := dborderowner.NewEffectRegistry(fence, config.VerifyEffects)
+	if err != nil {
+		return nil, err
+	}
+	cnpg, admission, err := openNativeCNPG(config.CNPG, fence)
+	if err != nil {
+		return nil, err
+	}
+	bao, err := openNativeOpenBao(config.OpenBao, config.Registry, registry, fence, verifiers)
+	if err != nil {
+		return nil, err
+	}
+	effects, err := NewNativeEffectAuthority(NativeEffectConfig{Resources: cnpg, Binding: bao, SignPublication: config.SignPublication})
+	if err != nil {
+		return nil, err
+	}
+	owner := config.Registry
+	coordinator, err := NewAdmittedOrderCoordinator(Config{Scope: owner.Scope, ControllerID: config.ControllerID,
+		ClusterID: owner.ClusterID, NamespaceUID: owner.NamespaceUID, Vault: owner.Vault,
+		Targets: config.Targets, Admission: config.Admission, Registry: effectsRegistry, Effects: effects})
+	if err != nil {
+		return nil, err
+	}
+	return &NativeOwner{Coordinator: coordinator, Admission: admission, registry: registry}, nil
+}
+
+func openNativeCNPG(cfg NativeCNPGAuthorities, fence *dborderowner.EffectFence) (*dbordereffect.CNPGReconciler, http.Handler, error) {
+	admission := cfg.Admission
+	admission.VerifyNamespace, admission.ResolvePlan = cfg.Writer.VerifyNamespace, cfg.Writer.ResolvePlan
+	admission.Consume = func(ctx context.Context, claim dbordereffect.CreateClaim, signed dbordereffect.SignedCreatePermit) (dborderowner.EffectDispatch, error) {
+		return fence.Consume(ctx, signed.Permit, claim.Request, signed.Proof)
+	}
+	handler, err := dbordereffect.New(admission)
+	if err != nil {
+		return nil, nil, err
+	}
+	writerCfg, observerCfg := cfg.Writer, cfg.Observer
+	writerCfg.Reserve, observerCfg.ReadDispatch = fence.ReserveCNPGCreate, fence.Find
+	writer, err := dbordereffect.NewCNPGCreateClient(writerCfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	observer, err := dbordereffect.NewCNPGCreateObserver(observerCfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	reconciler, err := dbordereffect.NewCNPGReconciler(dbordereffect.CNPGReconcilerConfig{Writer: writer, Observer: observer, Journal: fence,
+		ResolveObjects: cfg.ResolveObjects, SignOutcome: cfg.SignOutcome, SignResources: cfg.SignResources})
+	return reconciler, handler, err
+}
+
+func openNativeOpenBao(cfg NativeOpenBaoAuthorities, owner dborderowner.Config, registry *dborderowner.Store,
+	fence *dborderowner.EffectFence, verifiers dborderowner.EffectVerifiers,
+) (*dbordereffect.OpenBaoBindingReconciler, error) {
+	brokerCfg, audit := cfg.Broker, cfg.NativeIssuer.Audit
+	if cfg.ConfirmAuditEnrollment == nil || brokerCfg.SignPermit == nil {
+		return nil, dborderowner.ErrInvalid
+	}
+	if brokerCfg.Scope != owner.Scope || brokerCfg.Vault != owner.Vault || brokerCfg.VaultPathPrefix != owner.VaultPathPrefix ||
+		cfg.NativeIssuer.Scope != owner.Scope || cfg.NativeIssuer.VaultPathPrefix != owner.VaultPathPrefix ||
+		cfg.Enrollment.Scope != owner.Scope || cfg.Enrollment.VaultPathPrefix != owner.VaultPathPrefix ||
+		cfg.Enrollment.Audit != audit || cfg.Observer.Audit != audit || cfg.Current.Audit != audit ||
+		audit != brokerCfg.AuditClock.Source || audit.Vault != owner.Vault ||
+		cfg.NativeIssuer.ServerSPKISHA256 != brokerCfg.ServerSPKISHA256 || cfg.Enrollment.ServerSPKISHA256 != brokerCfg.ServerSPKISHA256 {
+		return nil, dborderowner.ErrDenied
+	}
+	material, err := dbordereffect.NewCNPGMaterialAuthority(cfg.Material)
+	if err != nil {
+		return nil, err
+	}
+	nativeIssuer, err := openNativeIssuer(cfg, registry, fence)
+	if err != nil {
+		return nil, err
+	}
+	brokerCfg.Fence, brokerCfg.ExpectedBinding, brokerCfg.CurrentPlan = fence, registry.ExpectedBinding, verifiers.CurrentPlan
+	brokerCfg.IssueCredential = nativeIssuer.IssueCredential
+	var broker *dbordereffect.OpenBaoBroker
+	signPermit := brokerCfg.SignPermit
+	brokerCfg.SignPermit = func(ctx context.Context, claim dbordereffect.OpenBaoBindingClaim) (dbordereffect.SignedOpenBaoBindingPermit, error) {
+		if _, err := material.VerifyClaim(ctx, broker, claim); err != nil {
+			return dbordereffect.SignedOpenBaoBindingPermit{}, err
+		}
+		return signPermit(ctx, claim)
+	}
+	broker, err = dbordereffect.NewOpenBaoBroker(brokerCfg)
+	if err != nil {
+		return nil, err
+	}
+	observer, err := openNativeBindingObserver(cfg, registry, fence, material, nativeIssuer)
+	if err != nil {
+		return nil, err
+	}
+	return dbordereffect.NewOpenBaoBindingReconciler(broker, material, observer, cfg.SignOutcome)
+}
+
+func openNativeIssuer(cfg NativeOpenBaoAuthorities, registry *dborderowner.Store,
+	fence *dborderowner.EffectFence,
+) (*dbordereffect.OpenBaoBindingIssuer, error) {
+	readerCfg := cfg.Enrollment
+	readerCfg.ExpectedBinding = registry.ExpectedBinding
+	reader, err := dbordereffect.NewOpenBaoBindingEnrollmentReader(readerCfg)
+	if err != nil {
+		return nil, err
+	}
+	issueCfg := cfg.NativeIssuer
+	issueCfg.VerifyEnrollment = func(ctx context.Context, query dbordereffect.OpenBaoBindingIssuanceQuery) (dbordereffect.OpenBaoBindingNativeEnrollment, error) {
+		readback, err := reader.ReadRolePolicyMount(ctx, query)
+		if err != nil {
+			return dbordereffect.OpenBaoBindingNativeEnrollment{}, err
+		}
+		auditUntil, err := cfg.ConfirmAuditEnrollment(ctx, readback)
+		if err != nil || ctx.Err() != nil || !time.Now().Before(auditUntil) {
+			return dbordereffect.OpenBaoBindingNativeEnrollment{}, dborderowner.ErrUnavailable
+		}
+		until := readback.Lease.ValidUntil
+		if auditUntil.Before(until) {
+			until = auditUntil
+		}
+		return dbordereffect.OpenBaoBindingNativeEnrollment{Query: query, Role: readback.Lease.Role, Policy: readback.Lease.Policy, ValidUntil: until}, nil
+	}
+	native, err := dbordereffect.NewOpenBaoBindingNativeIssuer(issueCfg)
+	if err != nil {
+		return nil, err
+	}
+	return dbordereffect.NewOpenBaoBindingIssuer(dbordereffect.OpenBaoBindingIssuerConfig{Scope: issueCfg.Scope, Audit: issueCfg.Audit,
+		VaultPathPrefix: issueCfg.VaultPathPrefix, Identity: cfg.Broker.Identity,
+		FingerprintKeyID: cfg.Broker.FingerprintKeyID, SigningKey: cfg.IssuanceSigningKey,
+		ExpectedBinding: registry.ExpectedBinding, Mint: native.Issue, Fence: fence})
+}
+
+func openNativeBindingObserver(cfg NativeOpenBaoAuthorities, registry *dborderowner.Store, fence *dborderowner.EffectFence,
+	material *dbordereffect.CNPGMaterialAuthority, issuer *dbordereffect.OpenBaoBindingIssuer,
+) (*dbordereffect.OpenBaoBindingObserver, error) {
+	resolveFrozen := func(ctx context.Context, order dborderowner.EffectOrder) (dborderowner.EffectPlan, error) {
+		result, err := fence.FindFrozenPlan(ctx, order)
+		return result.Plan, err
+	}
+	current, observer := cfg.Current, cfg.Observer
+	if current.Scope != cfg.Broker.Scope || current.VaultPathPrefix != cfg.Broker.VaultPathPrefix ||
+		current.Broker != cfg.Broker.Identity || current.FingerprintKeyID != cfg.Broker.FingerprintKeyID ||
+		current.FingerprintKey != cfg.Broker.FingerprintKey {
+		return nil, dborderowner.ErrDenied
+	}
+	if current.AttestSource == nil {
+		return nil, dborderowner.ErrInvalid
+	}
+	attest := current.AttestSource
+	current.AttestSource = func(ctx context.Context, source dbordereffect.OpenBaoAuditSource) (dbordereffect.OpenBaoCurrentSource, error) {
+		result, err := attest(ctx, source)
+		if err != nil || ctx.Err() != nil {
+			return dbordereffect.OpenBaoCurrentSource{}, safeError(err)
+		}
+		if result.Audit != source || result.ServerSPKI != cfg.Broker.ServerSPKISHA256 {
+			return dbordereffect.OpenBaoCurrentSource{}, dborderowner.ErrDenied
+		}
+		return result, nil
+	}
+	current.ExpectedBinding, current.ResolvePlan, current.Material = registry.ExpectedBinding, resolveFrozen, material
+	reader, err := dbordereffect.NewOpenBaoCurrentBindingReader(current)
+	if err != nil {
+		return nil, err
+	}
+	observer.ExpectedBinding, observer.ResolvePlan = registry.ExpectedBinding, resolveFrozen
+	observer.ReadDispatch, observer.ReadIssuance, observer.ReadCurrent = fence.Find, issuer.ReadIssuance, reader
+	return dbordereffect.NewOpenBaoBindingObserver(observer)
+}

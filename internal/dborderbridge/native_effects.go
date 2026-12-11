@@ -14,7 +14,7 @@ import (
 // external coordinator. Signing a publication is a provider-owned decision
 // distinct from acknowledging an OpenBao response or persisting a resolution.
 type NativeEffectConfig struct {
-	Resources       func(context.Context, dborderowner.AcceptedOrder) (*dborderowner.ResourceAttestation, []byte, error)
+	Resources       *dbordereffect.CNPGReconciler
 	Binding         *dbordereffect.OpenBaoBindingReconciler
 	SignPublication func(context.Context, dborderowner.PublicationAttestation,
 		dbordereffect.OpenBaoBindingObservation) ([]byte, error)
@@ -30,7 +30,7 @@ func NewNativeEffectAuthority(cfg NativeEffectConfig) (EffectAuthority, error) {
 	if cfg.Resources == nil || cfg.Binding == nil || cfg.SignPublication == nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	return &nativeEffectAuthority{resources: cfg.Resources, binding: cfg.Binding.Reconcile, sign: cfg.SignPublication}, nil
+	return &nativeEffectAuthority{resources: cfg.Resources.Reconcile, binding: cfg.Binding.Reconcile, sign: cfg.SignPublication}, nil
 }
 
 func (a *nativeEffectAuthority) ReconcileResources(ctx context.Context, order dborderowner.AcceptedOrder) (*ResourceReport, error) {
