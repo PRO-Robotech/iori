@@ -94,7 +94,9 @@ func TestCNPGQualificationProfileReadsLiveKubernetes(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(object)
 	}))
 	defer api.Close()
-	cfg.Origin, cfg.CAFile = api.URL, filepath.Join(t.TempDir(), "ca.pem")
+	// The CA loader verifies physical ancestry. The approved plan fixture
+	// already creates an isolated trusted directory independently of TMPDIR.
+	cfg.Origin, cfg.CAFile = api.URL, filepath.Join(plan.CNPG.ApprovedDirectory, "kubernetes-ca.pem")
 	cfg.ServerSPKISHA256 = sha256.Sum256(api.Certificate().RawSubjectPublicKeyInfo)
 	if err := os.WriteFile(cfg.CAFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: api.Certificate().Raw}), 0o600); err != nil {
 		t.Fatal(err)
