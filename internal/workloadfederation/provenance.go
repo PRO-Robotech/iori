@@ -173,6 +173,7 @@ func (o *ApprovalObserver) ObserveDelivery(ctx context.Context, query ApprovalQu
 			return err
 		})
 	if err != nil || ctx.Err() != nil {
+		recordPrepareFailure(ctx, prepareStageLaunchAuthority)
 		return nil, ErrApprovalUnavailable
 	}
 	if result == nil {
@@ -180,9 +181,11 @@ func (o *ApprovalObserver) ObserveDelivery(ctx context.Context, query ApprovalQu
 	}
 	current, err := o.cfg.Targets.GetTarget(ctx, o.cfg.Key.Address.EnvironmentID)
 	if err != nil || ctx.Err() != nil {
+		recordPrepareFailure(ctx, prepareStageClosingTarget)
 		return nil, ErrApprovalUnavailable
 	}
 	if seen, ok := currentApprovalTarget(current, o.cfg.Key); !ok || seen != targetPin {
+		recordPrepareFailure(ctx, prepareStageClosingTarget)
 		return nil, nil
 	}
 	return result, nil
@@ -241,17 +244,21 @@ func (o *ApprovalObserver) observeLaunch(ctx context.Context, query ApprovalQuer
 	}
 	birth, err := o.pods.Observe(ctx, query, approved)
 	if err != nil || birth == nil {
+		recordPrepareFailure(ctx, prepareStagePod)
 		return nil, err
 	}
 	current, err := readProjection(ctx, cfg.Projection, projectionQuery)
 	if err != nil || current != projection {
+		recordPrepareFailure(ctx, prepareStageClosingProjection)
 		return nil, err
 	}
 	after, err := cfg.Fence.ReadWorkloadFence(ctx, fenceQuery)
 	if err != nil || ctx.Err() != nil || !validApprovalFence(after) {
+		recordPrepareFailure(ctx, prepareStageClosingFence)
 		return nil, ErrApprovalUnavailable
 	}
 	if before.InventoryDigest != after.InventoryDigest {
+		recordPrepareFailure(ctx, prepareStageClosingFence)
 		return nil, nil
 	}
 	return &DeliveryApproval{Approval: Approval{

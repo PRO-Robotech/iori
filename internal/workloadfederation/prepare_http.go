@@ -8,13 +8,39 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
+	"sync/atomic"
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
+
+type prepareStage string
+
+const (
+	prepareStagePod               prepareStage = "pod-observation"
+	prepareStageClosingProjection prepareStage = "closing-projection"
+	prepareStageClosingFence      prepareStage = "closing-fence"
+	prepareStageClosingTarget     prepareStage = "closing-target"
+	prepareStageLaunchAuthority   prepareStage = "launch-authority"
+	prepareStageCredentialRecheck prepareStage = "credential-recheck"
+	prepareStageGuardProof        prepareStage = "guard-proof"
+	prepareStageGuardDispatch     prepareStage = "guard-dispatch"
+	prepareStageUnclassified      prepareStage = "prepare-unclassified"
+)
+
+type prepareFailureKey struct{}
+
+// Only the HTTP Prepare request records a stage. Keep the first failure when
+// protected reads run concurrently.
+func recordPrepareFailure(ctx context.Context, stage prepareStage) {
+	if failure, ok := ctx.Value(prepareFailureKey{}).(*atomic.Pointer[prepareStage]); ok {
+		failure.CompareAndSwap(nil, &stage)
+	}
+}
 
 // NewPrepareHandler serves the delivery owner's protected HTTPS endpoint.
 func NewPrepareHandler(owner *DeliveryOwner) (http.Handler, error) {
@@ -65,14 +91,22 @@ func servePrepare(w http.ResponseWriter, r *http.Request,
 		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return
 	}
-	values, err := prepare(ctx, request.Pod, request.ProfileAssertion, request.FederationAssertion)
+	failure := new(atomic.Pointer[prepareStage])
+	values, err := prepare(context.WithValue(ctx, prepareFailureKey{}, failure), request.Pod, request.ProfileAssertion, request.FederationAssertion)
 	defer clear(values)
 	if err != nil || ctx.Err() != nil || values == nil || len(values) > 32 {
 		status := http.StatusServiceUnavailable
+		outcome := "unavailable"
 		if errors.Is(err, ErrApprovalDenied) || errors.Is(err, ErrTokenReviewDenied) || errors.Is(err, access.ErrUnauthenticated) {
 			status = http.StatusForbidden
+			outcome = "denied"
 		}
 		http.Error(w, http.StatusText(status), status)
+		stage := prepareStageUnclassified
+		if recorded := failure.Load(); recorded != nil {
+			stage = *recorded
+		}
+		slog.Warn("Iori workload Prepare failed", "stage", string(stage), "outcome", outcome)
 		return
 	}
 	prepared := make([]workloaddelivery.PreparedValue, len(values))

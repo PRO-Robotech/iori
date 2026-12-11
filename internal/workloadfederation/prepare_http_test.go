@@ -4,10 +4,14 @@
 package workloadfederation
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
+	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -132,6 +136,68 @@ func TestPrepareProtectedHTTPSEmptyRequiresOwnerAuthorization(t *testing.T) {
 			if requests.Load() != 1 || reviews.Load() != 2 || exchanges.Load() != 0 || observations.Load() != test.observations {
 				t.Fatalf("HTTP requests %d, observations %d, token reviews %d, exchanges %d",
 					requests.Load(), observations.Load(), reviews.Load(), exchanges.Load())
+			}
+		})
+	}
+}
+
+func TestPrepareFailureDiagnosticUsesOnlyStageAndOutcome(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	wire, err := workloaddelivery.EncodePrepare(workloaddelivery.PrepareRequest{
+		Version:             workloaddelivery.PrepareWireVersion,
+		AttemptID:           brokerUID("8"),
+		Pod:                 brokerApproval().Query,
+		ProfileAssertion:    []byte("projected.profile.jwt"),
+		FederationAssertion: []byte("projected.federation.jwt"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, test := range []struct {
+		err     error
+		status  int
+		outcome string
+		stage   string
+		marked  bool
+	}{
+		{ErrApprovalUnavailable, http.StatusServiceUnavailable, "unavailable", "closing-projection", true},
+		{ErrApprovalDenied, http.StatusForbidden, "denied", "closing-projection", true},
+		{ErrApprovalUnavailable, http.StatusServiceUnavailable, "unavailable", "prepare-unclassified", false},
+	} {
+		t.Run(test.stage+"/"+test.outcome, func(t *testing.T) {
+			logs.Reset()
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, workloaddelivery.PreparePath, bytes.NewReader(wire))
+			request.TLS = &tls.ConnectionState{HandshakeComplete: true, Version: tls.VersionTLS13}
+			request.Header.Set("Content-Type", "application/json")
+			response := httptest.NewRecorder()
+			servePrepare(response, request, func(ctx context.Context, _ ApprovalQuery, _, federation []byte) ([]workloaddelivery.Value, error) {
+				if test.marked {
+					recordPrepareFailure(ctx, prepareStageClosingProjection)
+					recordPrepareFailure(ctx, prepareStageClosingFence)
+				}
+				return nil, fmt.Errorf("%w: https://private.invalid/prepare?assertion=%s", test.err, federation)
+			})
+			if response.Code != test.status || response.Body.String() != http.StatusText(test.status)+"\n" {
+				t.Fatalf("unexpected Prepare response %d %q", response.Code, response.Body.String())
+			}
+			var event map[string]string
+			if err := json.Unmarshal(logs.Bytes(), &event); err != nil {
+				t.Fatalf("expected one structured Prepare diagnostic: %v", err)
+			}
+			delete(event, slog.TimeKey)
+			want := map[string]string{
+				slog.LevelKey:   "WARN",
+				slog.MessageKey: "Iori workload Prepare failed",
+				"stage":         test.stage,
+				"outcome":       test.outcome,
+			}
+			if !maps.Equal(event, want) {
+				t.Fatalf("unexpected Prepare diagnostic fields: want %v, got %v", want, event)
 			}
 		})
 	}

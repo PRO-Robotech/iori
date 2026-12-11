@@ -191,8 +191,10 @@ func (o *DeliveryOwner) routeFor(ref workloaddelivery.Reference) (ProtectedReadR
 func (o *DeliveryOwner) readVersion(ctx context.Context, route ProtectedReadRoute, approval Approval, credential Credential,
 	ref workloaddelivery.Reference, keys []string) ([]string, error) {
 	var values []string
+	stage := prepareStageCredentialRecheck
 	err := o.token.authority.WithOriginalCredential(ctx, credential.Actor, credential.Digest,
 		func(ctx context.Context) error { return ctx.Err() }, func(ctx context.Context, original []byte) error {
+			stage = prepareStageGuardProof
 			attempt, err := uuid.NewRandom()
 			if err != nil {
 				return ErrApprovalUnavailable
@@ -212,9 +214,13 @@ func (o *DeliveryOwner) readVersion(ctx context.Context, route ProtectedReadRout
 			if err != nil {
 				return ErrApprovalUnavailable
 			}
+			stage = prepareStageGuardDispatch
 			values, err = route.Client.DispatchWorkload(ctx, request, proof, original)
 			return err
 		})
+	if err != nil {
+		recordPrepareFailure(ctx, stage)
+	}
 	return values, err
 }
 
