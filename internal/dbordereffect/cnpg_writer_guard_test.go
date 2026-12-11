@@ -210,6 +210,8 @@ func TestCNPGWriterGuardVWCReaderPinsAuthorityAndRequiresCompleteInventory(t *te
 		{"complete inventory", "", true, 1},
 		{"uncovered continuation", "continue", false, 1},
 		{"duplicate hook across configurations", "duplicate", false, 1},
+		{"duplicate destination under a different name", "same-destination", false, 1},
+		{"independent webhook destination", "other-destination", true, 1},
 		{"untrusted serving key", "key", false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -224,6 +226,15 @@ func TestCNPGWriterGuardVWCReaderPinsAuthorityAndRequiresCompleteInventory(t *te
 				metadata["continue"] = "more"
 			case "duplicate":
 				items = append(items, map[string]any{"metadata": map[string]string{"name": "other"}, "webhooks": item["webhooks"]})
+			case "same-destination", "other-destination":
+				other := jsonObject(f.object)["webhooks"].([]any)[0].(map[string]any)
+				other["name"] = "other.iori.test"
+				service := other["clientConfig"].(map[string]any)["service"].(map[string]any)
+				delete(service, "port")
+				if tc.variant == "other-destination" {
+					service["name"] = "another-service"
+				}
+				items = append(items, map[string]any{"metadata": map[string]string{"name": "other"}, "webhooks": []any{other}})
 			}
 			inventory := f.encode(map[string]any{"apiVersion": cnpgVWCVersion, "kind": "ValidatingWebhookConfigurationList",
 				"metadata": metadata, "items": items})

@@ -120,6 +120,8 @@ func cnpgWriterGuardInventoryObject(query CNPGWriterGuardVWCQuery, list map[stri
 	}
 	var selected map[string]any
 	occurrences := 0
+	destinations := make(map[cnpgWriterGuardDestination]int)
+	var selectedDestination cnpgWriterGuardDestination
 	for _, item := range items {
 		object, _ := item.(map[string]any)
 		meta, _ := object["metadata"].(map[string]any)
@@ -141,12 +143,17 @@ func cnpgWriterGuardInventoryObject(query CNPGWriterGuardVWCQuery, list map[stri
 			if !validCNPGWriterGuardWebhookName(name) {
 				return nil, dborderowner.ErrDenied
 			}
+			destination := cnpgWriterGuardDestinationOf(hook["clientConfig"])
+			if destination != (cnpgWriterGuardDestination{}) {
+				destinations[destination]++
+			}
 			if name == query.WebhookName {
 				occurrences++
+				selectedDestination = destination
 			}
 		}
 	}
-	if occurrences != 1 || selected == nil {
+	if occurrences != 1 || selected == nil || destinations[selectedDestination] != 1 {
 		return nil, dborderowner.ErrDenied
 	}
 	hooks, _ := selected["webhooks"].([]any)
@@ -159,6 +166,32 @@ func cnpgWriterGuardInventoryObject(query CNPGWriterGuardVWCQuery, list map[stri
 		}
 	}
 	return nil, dborderowner.ErrDenied
+}
+
+type cnpgWriterGuardDestination struct {
+	url, namespace, name, path, port string
+}
+
+// A second registration of the same endpoint could invoke the same
+// permit-spending handler under a different AdmissionReview UID. The operator
+// separately attests coverage across aliases and static admission rules.
+func cnpgWriterGuardDestinationOf(config any) cnpgWriterGuardDestination {
+	client, _ := config.(map[string]any)
+	if address, _ := client["url"].(string); address != "" {
+		return cnpgWriterGuardDestination{url: address}
+	}
+	service, _ := client["service"].(map[string]any)
+	namespace, _ := service["namespace"].(string)
+	name, _ := service["name"].(string)
+	if namespace == "" || name == "" {
+		return cnpgWriterGuardDestination{}
+	}
+	path, _ := service["path"].(string)
+	port, _ := service["port"].(json.Number)
+	if port == "" && service["port"] == nil {
+		port = "443"
+	}
+	return cnpgWriterGuardDestination{namespace: namespace, name: name, path: path, port: string(port)}
 }
 
 // NewCNPGWriterGuardLeaseFile loads the installation signatory's protected
