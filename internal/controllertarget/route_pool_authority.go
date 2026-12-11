@@ -61,7 +61,9 @@ func (a *RoutePoolAuthority) AuthorizeRoutePool(ctx context.Context, query route
 	ctx, cancel := context.WithDeadline(ctx, expiresAt)
 	defer cancel()
 
+	done := routeledger.MeasureVerifiedPoolEvidenceStage(ctx, routeledger.VerifiedPoolTargetBeforeEvidence)
 	target, err := a.route.freshRouteTarget(ctx, query.Scope, query.Fence, false)
+	done()
 	if err != nil {
 		return nil, err
 	}
@@ -89,11 +91,13 @@ func (a *RoutePoolAuthority) AuthorizeRoutePool(ctx context.Context, query route
 		Address: query.Scope.Address, AssignmentGeneration: query.Fence.Generation,
 		SpecRevision: query.Fence.Revision, ProtectedTargetsDigest: query.Fence.TargetsDigest,
 	}
+	done = routeledger.MeasureVerifiedPoolEvidenceStage(ctx, routeledger.VerifiedPoolInstanceProfile)
 	result, err := a.evidence.ReadStatusEvidence(ctx, statusevidence.ReadRequest{
 		Scope: scope, ProtectedTargets: slices.Clone(target.inventory),
 		Items: []statusevidence.ReadItem{{ID: routePoolEvidenceID, Kind: statusevidence.KindInstances,
 			ComponentID: component.GetComponentId(), ObservedAt: observedAt, InstanceIDs: ids}},
 	})
+	done()
 	if err != nil || ctx.Err() != nil || result.Scope != scope || len(result.Items) != 1 {
 		return nil, routeledger.ErrUnavailable
 	}
@@ -117,7 +121,9 @@ func (a *RoutePoolAuthority) AuthorizeRoutePool(ctx context.Context, query route
 	}
 
 	// A target change during evidence read-back invalidates the decision.
+	done = routeledger.MeasureVerifiedPoolEvidenceStage(ctx, routeledger.VerifiedPoolTargetAfterEvidence)
 	confirmed, err := a.route.freshRouteTarget(ctx, query.Scope, query.Fence, false)
+	done()
 	if err != nil {
 		return nil, err
 	}

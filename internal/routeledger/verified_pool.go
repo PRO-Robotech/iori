@@ -82,7 +82,7 @@ type VerifiedPoolCommand struct {
 
 // ChangeVerifiedPool publishes a verified selection on the open fence. A
 // positive RemovedAtRevision restores that exact withdrawal episode.
-func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, command VerifiedPoolCommand) (int64, error) {
+func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, command VerifiedPoolCommand) (_ int64, resultErr error) {
 	if err := o.validate(fence); err != nil {
 		return 0, err
 	}
@@ -91,6 +91,10 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 	if !valid || fence.Revision == 0 || command.ExpectedEdgeVersion < 1 || !idPattern.MatchString(command.CommandID) ||
 		(removedAt != 0 && (removedAt < 2 || removedAt > fence.Revision)) {
 		return 0, ErrInvalid
+	}
+	ctx, timing := beginVerifiedPoolTiming(ctx, selection.ObservedAt)
+	if timing != nil {
+		defer func() { timing.log(resultErr) }()
 	}
 	action := switchPool
 	if removedAt != 0 {
@@ -108,7 +112,9 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 	if err != nil {
 		return 0, ErrInvalid
 	}
+	done := timing.measure(poolStageInitialAuthorize)
 	inventory, err := o.authorize(ctx, fence, false)
+	done()
 	if err != nil {
 		return 0, err
 	}
@@ -150,6 +156,7 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 		if ctx.Err() != nil {
 			return 0, cause
 		}
+		defer timing.measure(poolStageReceiptRecovery)()
 		// An identical request may have won while this one was outside the
 		// lock or waiting for commit. Only read its receipt here.
 		version, err := transact(ctx, o.ledger, scope, func(tx pgx.Tx, key routeKey) (int64, error) {
@@ -162,6 +169,7 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 		return 0, cause
 	}
 	var allowPartial bool
+	done = timing.measure(poolStagePrecheck)
 	version, err := transact(ctx, o.ledger, scope, func(tx pgx.Tx, key routeKey) (int64, error) {
 		state, version, err := check(ctx, tx, key, true)
 		if err != nil || version != 0 {
@@ -173,6 +181,7 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 		allowPartial = action == switchPool && o.hasRolloutInventory(inventory) && state.poolCommandID != nil
 		return 0, checkPoolObservation(ctx, tx, selection.ObservedAt)
 	})
+	done()
 	if err != nil || version != 0 {
 		return version, err
 	}
@@ -184,7 +193,9 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 	}}
 	publication, cancel := context.WithDeadline(ctx, selection.ObservedAt.Add(PoolObservationLifetime))
 	defer cancel()
+	done = timing.measure(poolStageAuthority)
 	evidence, err := o.config.PoolAuthority.AuthorizeRoutePool(publication, query)
+	done()
 	if err != nil {
 		return recoverReceipt(err)
 	}
@@ -195,8 +206,16 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 	if !valid {
 		return recoverReceipt(ErrUnavailable)
 	}
+	doneSetup := timing.measure(poolStageFinalSetup)
+	var finalCallbackEnded time.Time
 	version, err = transact(publication, o.ledger, scope, func(tx pgx.Tx, key routeKey) (int64, error) {
+		doneSetup()
+		if timing != nil {
+			defer func() { finalCallbackEnded = time.Now() }()
+		}
+		done := timing.measure(poolStageFinalChecks)
 		state, version, err := check(publication, tx, key, true)
+		done()
 		if err != nil || version != 0 {
 			return version, err
 		}
@@ -217,11 +236,32 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 				_, err = o.canonicalInventory(state.Fence, inventory)
 				return err
 			}
-		} else if _, err := o.authorizeOpen(publication, state); err != nil {
-			return 0, err
+		} else {
+			done := timing.measure(poolStageFinalOpenFence)
+			_, err := o.authorizeOpen(publication, state)
+			done()
+			if err != nil {
+				return 0, err
+			}
 		}
-		return o.ledger.writePoolChange(publication, tx, key, scope, command.CommandID, intent, action, state, change, evidence, authorizeDeclaration)
+		authorize := authorizeDeclaration
+		if timing != nil {
+			authorize = func(ctx context.Context, intent DeclarationIntent) error {
+				defer timing.measure(poolStageFinalAuthorize)()
+				return authorizeDeclaration(ctx, intent)
+			}
+		}
+		// This span includes the locked declaration authorization.
+		defer timing.measure(poolStageFinalWrite)()
+		return o.ledger.writePoolChange(publication, tx, key, scope, command.CommandID, intent, action, state, change, evidence, authorize)
 	})
+	if timing != nil {
+		if finalCallbackEnded.IsZero() {
+			doneSetup()
+		} else {
+			timing.since(poolStageFinalAfterCallback, finalCallbackEnded)
+		}
+	}
 	if err == ErrUnavailable {
 		return recoverReceipt(err)
 	}
