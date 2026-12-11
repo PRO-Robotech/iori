@@ -9,6 +9,8 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,6 +48,11 @@ func TestDatabaseOrderEffectFencePostgres(t *testing.T) {
 	consume := func(p EffectPermit, r EffectRequest) (EffectDispatch, error) {
 		return gate.Consume(ctx, p, r, fixtureProof("permit", p))
 	}
+	_, err = consume(permit, request)
+	check(err, ErrNotFound)
+	if frozen, err := gate.FreezePlan(ctx, order); err != nil || frozen.Digest != permit.Intent.ProviderPlanDigest || frozen.FrozenAt.IsZero() {
+		t.Fatalf("cannot bootstrap the installed plan: %+v (%v)", frozen, err)
+	}
 	for _, change := range []func(*EffectRequest){
 		func(r *EffectRequest) {
 			r.Intent.Order.Key.Scope.Address.EnvironmentID = peer.config.Scope.Address.EnvironmentID
@@ -56,6 +63,7 @@ func TestDatabaseOrderEffectFencePostgres(t *testing.T) {
 		func(r *EffectRequest) { r.Intent.TargetDigest = digest([]byte("another destination")) },
 		func(r *EffectRequest) { r.Intent.PlanDigest = digest([]byte("another plan")) },
 		func(r *EffectRequest) { r.Intent.Principal = "system:serviceaccount:foreign:writer" },
+		func(r *EffectRequest) { r.Intent.PrincipalUID = effectTestUID(17) },
 	} {
 		wrong := request
 		change(&wrong)
@@ -145,6 +153,9 @@ func TestDatabaseOrderEffectFencePostgres(t *testing.T) {
 	}
 
 	other := acceptEffectOrder(t, owner, scope, "reporting", 30)
+	if _, err := gate.FreezePlan(ctx, other); err != nil {
+		t.Fatal(err)
+	}
 	ambiguous := effectPermit(other, CreateDatabase, 32)
 	native := EffectRequest{Intent: ambiguous.Intent, RequestID: effectTestUID(33)}
 	wal.unavailable.Store(true)
@@ -165,6 +176,9 @@ func TestDatabaseOrderEffectFencePostgres(t *testing.T) {
 	}
 
 	race := acceptEffectOrder(t, owner, scope, "race", 40)
+	if _, err := gate.FreezePlan(ctx, race); err != nil {
+		t.Fatal(err)
+	}
 	racePermit := effectPermit(race, CreateDatabase, 42)
 	raceRequest := EffectRequest{Intent: racePermit.Intent, RequestID: effectTestUID(43)}
 	sent := make(chan effectResult, 1)
@@ -196,12 +210,167 @@ func TestDatabaseOrderEffectFencePostgres(t *testing.T) {
 	}
 }
 
+func TestCanonicalDatabaseEffectPlan(t *testing.T) {
+	order := EffectOrder{Key: Key{Scope: Scope{InstallationID: "installation", Address: store.Address{
+		AccountID: "account", ProjectID: "project", ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001",
+	}}, RequestID: "primary"}, AttemptID: effectTestUID(1), DecisionID: effectTestUID(2)}
+	plan := effectTestPlan(order)
+	want, err := CanonicalEffectPlanDigest(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Reverse(plan.Operations)
+	if got, err := CanonicalEffectPlanDigest(plan); err != nil || got != want {
+		t.Fatalf("ordering changed the plan digest: %q (%v)", got, err)
+	}
+	plan.Order.DecisionID = effectTestUID(3)
+	if got, err := CanonicalEffectPlanDigest(plan); err != nil || got == want {
+		t.Fatalf("the admitted decision was absent from the plan digest: %q (%v)", got, err)
+	}
+	plan.Operations[1] = plan.Operations[0]
+	if _, err := CanonicalEffectPlanDigest(plan); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("duplicate descriptor accepted: %v", err)
+	}
+}
+
+func TestFrozenDatabaseEffectPlanPostgres(t *testing.T) {
+	ctx := t.Context()
+	owner, _, verifiers, _, scope := effectFenceFixture(t)
+	var configState atomic.Int32
+	rotated := func(order EffectOrder) EffectPlan {
+		plan := effectTestPlan(order)
+		for i := range plan.Operations {
+			if plan.Operations[i].Operation == CreateDatabase {
+				plan.Operations[i].TargetDigest = digest([]byte("same name, replacement namespace UID"))
+				plan.Operations[i].PrincipalUID = effectTestUID(95)
+			}
+		}
+		return plan
+	}
+	verifiers.CurrentPlan = func(_ context.Context, order EffectOrder) (EffectPlan, error) {
+		switch configState.Load() {
+		case 1:
+			return EffectPlan{}, ErrNotFound
+		case 2:
+			return rotated(order), nil
+		default:
+			return effectTestPlan(order), nil
+		}
+	}
+	gate, err := OpenEffectFence(ctx, owner, verifiers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(err, want error) {
+		t.Helper()
+		if !errors.Is(err, want) {
+			t.Fatalf("want %v, got %v", want, err)
+		}
+	}
+	consume := func(permit EffectPermit, uid int) (EffectDispatch, error) {
+		return gate.Consume(ctx, permit, EffectRequest{Intent: permit.Intent, RequestID: effectTestUID(uid)}, fixtureProof("permit", permit))
+	}
+	order := acceptEffectOrder(t, owner, scope, "primary", 50)
+	cluster := effectPermit(order, CreateCluster, 52)
+	configState.Store(1)
+	_, err = gate.FreezePlan(ctx, order)
+	check(err, ErrUnavailable)
+	_, err = consume(cluster, 53)
+	check(err, ErrUnavailable)
+	configState.Store(0)
+	first, err := gate.FreezePlan(ctx, order)
+	if err != nil || first.Digest != cluster.Intent.ProviderPlanDigest || first.FrozenAt.IsZero() {
+		t.Fatalf("expected exact immutable plan: %+v (%v)", first, err)
+	}
+	replay, err := gate.FreezePlan(ctx, order)
+	if err != nil || replay.Digest != first.Digest || replay.FrozenAt != first.FrozenAt || !slices.Equal(replay.Plan.Operations, first.Plan.Operations) {
+		t.Fatalf("freeze replay changed immutable plan: %+v (%v)", replay, err)
+	}
+	write, err := consume(cluster, 54)
+	if err != nil || write.Permit != cluster {
+		t.Fatalf("exact frozen Cluster descriptor denied: %+v (%v)", write, err)
+	}
+	split := effectPermit(order, CreateDatabase, 55)
+	split.Intent.TargetDigest = cluster.Intent.TargetDigest
+	split.Intent.PrincipalUID = effectTestUID(95)
+	_, err = consume(split, 56)
+	check(err, ErrDenied)
+
+	configState.Store(2)
+	_, err = gate.FreezePlan(ctx, order)
+	check(err, ErrConflict)
+	_, err = consume(effectPermit(order, CreateMigrationRole, 57), 58)
+	check(err, ErrDenied) // This descriptor is unchanged but the installed whole plan differs.
+	_, err = consume(effectPermitForPlan(rotated(order), CreateDatabase, 59), 60)
+	check(err, ErrDenied) // A newly signed current plan cannot move a remaining effect.
+	_, err = gate.Find(ctx, order, CreateDatabase)
+	check(err, ErrNotFound)
+	old, err := gate.Find(ctx, order, CreateCluster)
+	if err != nil || old.Dispatch != write {
+		t.Fatalf("rotated configuration hid the unresolved original effect: %+v (%v)", old, err)
+	}
+
+	untouched := acceptEffectOrder(t, owner, scope, "untouched", 61)
+	closed, err := gate.Close(ctx, untouched, fixtureProof("close", untouched))
+	if err != nil || !closed.Drained() {
+		t.Fatalf("a zero-effect admitted order cannot close: %+v (%v)", closed, err)
+	}
+	_, err = gate.FreezePlan(ctx, untouched)
+	check(err, ErrDenied)
+	_, err = consume(effectPermitForPlan(rotated(untouched), CreateCluster, 63), 64)
+	check(err, ErrDenied)
+
+	configState.Store(0)
+	during := acceptEffectOrder(t, owner, scope, "during-wal", 65)
+	if _, err := gate.FreezePlan(ctx, during); err != nil {
+		t.Fatal(err)
+	}
+	verifiers.VerifyPermit = func(_ context.Context, value EffectPermit, proof []byte) (bool, error) {
+		configState.Store(2)
+		return bytes.Equal(proof, fixtureProof("permit", value)), nil
+	}
+	rotatingGate, err := OpenEffectFence(ctx, owner, verifiers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate := effectPermit(during, CreateCluster, 67)
+	result, err := rotatingGate.Consume(ctx, candidate, EffectRequest{Intent: candidate.Intent, RequestID: effectTestUID(68)}, fixtureProof("permit", candidate))
+	if result != (EffectDispatch{}) || !errors.Is(err, ErrDenied) {
+		t.Fatalf("a rotated plan returned a physical grant: %+v (%v)", result, err)
+	}
+	unknown, err := rotatingGate.Find(ctx, during, CreateCluster)
+	if err != nil || unknown.Dispatch.Permit != candidate || unknown.Resolution != nil {
+		t.Fatalf("an uncertain dispatch was lost on provider rotation: %+v (%v)", unknown, err)
+	}
+}
+
 func effectTestUID(n int) string { return fmt.Sprintf("00000000-0000-4000-8000-%012d", n) }
 
 func effectPermit(order EffectOrder, operation EffectOperation, id int) EffectPermit {
+	return effectPermitForPlan(effectTestPlan(order), operation, id)
+}
+
+func effectTestPlan(order EffectOrder) EffectPlan {
+	plan := EffectPlan{Order: order}
+	for _, operation := range effectOperations {
+		descriptor := EffectDescriptor{Operation: operation, TargetDigest: digest([]byte("native target " + operation)),
+			PlanDigest: digest([]byte("exact request " + operation)), Principal: "system:serviceaccount:database-infra:writer",
+			PrincipalUID: effectTestUID(90)}
+		if operation == CreateBinding {
+			descriptor.Principal, descriptor.PrincipalUID = "system:serviceaccount:database-infra:broker", effectTestUID(91)
+		}
+		plan.Operations = append(plan.Operations, descriptor)
+	}
+	return plan
+}
+
+func effectPermitForPlan(plan EffectPlan, operation EffectOperation, id int) EffectPermit {
+	planDigest, _ := CanonicalEffectPlanDigest(plan)
+	index := slices.IndexFunc(plan.Operations, func(row EffectDescriptor) bool { return row.Operation == operation })
+	descriptor := plan.Operations[index]
 	return EffectPermit{ID: effectTestUID(id), ExpiresAt: time.Now().UTC().Add(time.Minute).Truncate(time.Microsecond),
-		Intent: EffectIntent{Order: order, Operation: operation, TargetDigest: digest([]byte("native target")),
-			PlanDigest: digest([]byte("exact native plan")), Principal: "system:serviceaccount:database-infra:writer"}}
+		Intent: EffectIntent{Order: plan.Order, Operation: operation, ProviderPlanDigest: planDigest, TargetDigest: descriptor.TargetDigest,
+			PlanDigest: descriptor.PlanDigest, Principal: descriptor.Principal, PrincipalUID: descriptor.PrincipalUID}}
 }
 
 func acceptEffectOrder(t *testing.T, registry *Store, scope Scope, request string, id int) EffectOrder {
@@ -268,6 +437,7 @@ func effectFenceFixture(t *testing.T) (owner, peer *Store, verifiers EffectVerif
 	t.Cleanup(peer.Close)
 	verifiers = EffectVerifiers{
 		MaxPermitLifetime: 2 * time.Minute,
+		CurrentPlan:       func(_ context.Context, order EffectOrder) (EffectPlan, error) { return effectTestPlan(order), nil },
 		VerifyPermit: func(_ context.Context, value EffectPermit, proof []byte) (bool, error) {
 			return bytes.Equal(proof, fixtureProof("permit", value)), nil
 		},

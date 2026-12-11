@@ -14,6 +14,22 @@ BEGIN
 END
 $roles$;
 
+CREATE TABLE iori_db_order.effect_plans (
+    installation_id text COLLATE "C" NOT NULL,
+    account_id text COLLATE "C" NOT NULL,
+    project_id text COLLATE "C" NOT NULL,
+    application_id text COLLATE "C" NOT NULL,
+    environment_id text COLLATE "C" NOT NULL,
+    attempt_id uuid NOT NULL,
+    provider_plan_digest text COLLATE "C" NOT NULL CHECK (provider_plan_digest ~ '^sha256:[0-9a-f]{64}$'),
+    plan bytea NOT NULL CHECK (octet_length(plan) BETWEEN 1 AND 8192),
+    frozen_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id),
+    UNIQUE (installation_id, account_id, project_id, application_id, environment_id, attempt_id, provider_plan_digest),
+    FOREIGN KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id)
+        REFERENCES iori_db_order.orders (installation_id, account_id, project_id, application_id, environment_id, attempt_id)
+);
+
 CREATE TABLE iori_db_order.effect_dispatches (
     installation_id text COLLATE "C" NOT NULL,
     account_id text COLLATE "C" NOT NULL,
@@ -21,10 +37,12 @@ CREATE TABLE iori_db_order.effect_dispatches (
     application_id text COLLATE "C" NOT NULL,
     environment_id text COLLATE "C" NOT NULL,
     attempt_id uuid NOT NULL,
+    provider_plan_digest text COLLATE "C" NOT NULL,
     operation text COLLATE "C" NOT NULL CHECK (operation IN ('create_cluster', 'create_database', 'create_migration_role', 'create_runtime_role', 'create_binding')),
     target_digest text COLLATE "C" NOT NULL CHECK (target_digest ~ '^sha256:[0-9a-f]{64}$'),
     plan_digest text COLLATE "C" NOT NULL CHECK (plan_digest ~ '^sha256:[0-9a-f]{64}$'),
     principal text COLLATE "C" NOT NULL CHECK (principal ~ '^[!-~]{1,256}$'),
+    principal_uid uuid NOT NULL,
     permit_id uuid NOT NULL,
     request_id uuid NOT NULL,
     expires_at timestamptz NOT NULL,
@@ -33,8 +51,8 @@ CREATE TABLE iori_db_order.effect_dispatches (
     PRIMARY KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id, operation),
     UNIQUE (installation_id, permit_id),
     UNIQUE (installation_id, request_id),
-    FOREIGN KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id)
-        REFERENCES iori_db_order.orders (installation_id, account_id, project_id, application_id, environment_id, attempt_id),
+    FOREIGN KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id, provider_plan_digest)
+        REFERENCES iori_db_order.effect_plans (installation_id, account_id, project_id, application_id, environment_id, attempt_id, provider_plan_digest),
     CHECK (consumed_at < expires_at)
 );
 
@@ -69,6 +87,8 @@ CREATE TABLE iori_db_order.effect_closures (
         REFERENCES iori_db_order.orders (installation_id, account_id, project_id, application_id, environment_id, attempt_id)
 );
 
+ALTER TABLE iori_db_order.effect_plans ENABLE ROW LEVEL SECURITY;
+ALTER TABLE iori_db_order.effect_plans FORCE ROW LEVEL SECURITY;
 ALTER TABLE iori_db_order.effect_dispatches ENABLE ROW LEVEL SECURITY;
 ALTER TABLE iori_db_order.effect_dispatches FORCE ROW LEVEL SECURITY;
 ALTER TABLE iori_db_order.effect_resolutions ENABLE ROW LEVEL SECURITY;
@@ -76,6 +96,9 @@ ALTER TABLE iori_db_order.effect_resolutions FORCE ROW LEVEL SECURITY;
 ALTER TABLE iori_db_order.effect_closures ENABLE ROW LEVEL SECURITY;
 ALTER TABLE iori_db_order.effect_closures FORCE ROW LEVEL SECURITY;
 
+CREATE POLICY scoped_runtime ON iori_db_order.effect_plans TO iori_db_order_effect_runtime
+    USING (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id))
+    WITH CHECK (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id));
 CREATE POLICY scoped_runtime ON iori_db_order.effect_dispatches TO iori_db_order_effect_runtime
     USING (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id))
     WITH CHECK (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id));
@@ -86,12 +109,14 @@ CREATE POLICY scoped_runtime ON iori_db_order.effect_closures TO iori_db_order_e
     USING (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id))
     WITH CHECK (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id));
 
-REVOKE ALL ON iori_db_order.effect_dispatches, iori_db_order.effect_resolutions, iori_db_order.effect_closures
+REVOKE ALL ON iori_db_order.effect_plans, iori_db_order.effect_dispatches, iori_db_order.effect_resolutions, iori_db_order.effect_closures
     FROM PUBLIC, iori_db_order_runtime, iori_db_order_effect_runtime;
-GRANT SELECT ON iori_db_order.effect_dispatches, iori_db_order.effect_resolutions, iori_db_order.effect_closures
+GRANT SELECT ON iori_db_order.effect_plans, iori_db_order.effect_dispatches, iori_db_order.effect_resolutions, iori_db_order.effect_closures
     TO iori_db_order_effect_runtime;
+GRANT INSERT (installation_id, account_id, project_id, application_id, environment_id, attempt_id, provider_plan_digest, plan)
+    ON iori_db_order.effect_plans TO iori_db_order_effect_runtime;
 GRANT INSERT (installation_id, account_id, project_id, application_id, environment_id, attempt_id, operation,
-    target_digest, plan_digest, principal, permit_id, request_id, expires_at, proof_digest)
+    provider_plan_digest, target_digest, plan_digest, principal, principal_uid, permit_id, request_id, expires_at, proof_digest)
     ON iori_db_order.effect_dispatches TO iori_db_order_effect_runtime;
 GRANT INSERT (installation_id, account_id, project_id, application_id, environment_id, attempt_id,
     operation, disposition, native_digest, proof_digest)
