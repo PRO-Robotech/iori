@@ -2147,5 +2147,87 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_reconciles_go_target_under_image_subject(VAULT_ROUTE, VAULT_ROUTE)
 
 
+class SignedArchiveOpenTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.opener = runpy.run_path(str(SCRIPTS / "open-release-archive.py"))["open_bundle"]
+        self.archive = self.root / "release.tar.gz"
+        self.destination = self.root / "installed"
+
+    def arguments(self, names=("./bin/iori",)):
+        content = b"fixture executable\n"
+        with tarfile.open(self.archive, "w:gz") as archive:
+            for name in names:
+                member = tarfile.TarInfo(name)
+                member.mode = 0o755
+                member.size = len(content)
+                archive.addfile(member, io.BytesIO(content))
+        return argparse.Namespace(
+            archive=self.archive, destination=self.destination, revision=REVISION,
+            archive_sha256=hashlib.sha256(self.archive.read_bytes()).hexdigest(),
+            evidence=self.root / "evidence", policy=self.root / "policy.json", cosign=self.root / "cosign",
+        )
+
+    def assert_stage_removed(self):
+        self.assertEqual(list(self.root.glob(".iori-install-*")), [])
+
+    def test_archive_digest_failure_leaves_destination_absent(self):
+        def unexpected_call(*_args):
+            self.fail("digest failure must precede archive parsing and signature verification")
+
+        args = self.arguments()
+        args.archive_sha256 = "0" * 64
+        with patch.dict(self.opener.__globals__, {
+            "extract_archive": unexpected_call, "verify_signature": unexpected_call,
+        }):
+            with self.assertRaisesRegex(ValueError, "archive SHA-256 mismatch"):
+                self.opener(args)
+        self.assertFalse(self.destination.exists())
+        self.assert_stage_removed()
+
+    def test_verified_bundle_keeps_executable_mode(self):
+        def verify(args, bundle):
+            self.assertEqual(args.destination, self.destination)
+            self.assertFalse(self.destination.exists())
+            self.assertEqual((bundle / "bin/iori").read_bytes(), b"fixture executable\n")
+
+        with patch.dict(self.opener.__globals__, {"verify_signature": verify}):
+            self.assertEqual(self.opener(self.arguments()), self.destination)
+        self.assertEqual((self.destination / "bin").stat().st_mode & 0o777, 0o755)
+        self.assertEqual((self.destination / "bin/iori").stat().st_mode & 0o777, 0o755)
+        self.assert_stage_removed()
+
+    def test_verifier_failure_leaves_destination_absent(self):
+        def reject(_args, _bundle):
+            raise subprocess.CalledProcessError(1, "release-evidence")
+
+        with patch.dict(self.opener.__globals__, {"verify_signature": reject}):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.opener(self.arguments())
+        self.assertFalse(self.destination.exists())
+        self.assert_stage_removed()
+
+    def test_duplicate_archive_path_rejected_before_verification(self):
+        args = self.arguments(("./bin/iori", "bin/iori"))
+        with patch.dict(self.opener.__globals__, {"verify_signature": lambda *_: self.fail("unexpected verifier call")}):
+            with self.assertRaisesRegex(ValueError, "invalid or duplicate archive path"):
+                self.opener(args)
+        self.assertFalse(self.destination.exists())
+        self.assert_stage_removed()
+
+    def test_destination_created_during_verification_is_preserved(self):
+        def verify(_args, _bundle):
+            self.destination.mkdir()
+
+        with patch.dict(self.opener.__globals__, {"verify_signature": verify}):
+            with self.assertRaises(FileExistsError):
+                self.opener(self.arguments())
+        self.assertTrue(self.destination.is_dir())
+        self.assertEqual(list(self.destination.iterdir()), [])
+        self.assert_stage_removed()
+
+
 if __name__ == "__main__":
     unittest.main()

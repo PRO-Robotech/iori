@@ -121,13 +121,15 @@ python3 scripts/verify-release-components.py "$IORI_BUNDLE" --revision "$IORI_RE
 
 В `release.json` записаны ревизия, digest образов, SHA-256 исполняемых файлов и материалов сборки. `SHA256SUMS` охватывает файлы пакета. Перед использованием пакета с внешнего носителя сверьте подписанное происхождение из доверенного канала выпуска и исходный SHA. Проверка содержимого сверяет байты с паспортом, включая OCI-граф каждого образа. Инвентарь Go-модулей помогает собрать SBOM полного кандидата.
 
-Для ранее собранного архива используйте проверяющий скрипт из его исходной ревизии. Укажите путь к проверенному установочному архиву в `IORI_ARCHIVE` и распакуйте его в новый каталог обычным пользователем. Сохраните режимы файлов архива, чтобы исполняемые файлы получили `0755` и при `umask 077`.
+Для установки из архива возьмите из доверенного канала полный `IORI_REVISION`, `IORI_ARCHIVE_SHA256` и утверждённую `IORI_RELEASE_POLICY`. Укажите локальный архив в `IORI_ARCHIVE`, новый каталог назначения в `IORI_BUNDLE` и отдельный каталог подписанных материалов в `IORI_EVIDENCE`. Родитель `IORI_BUNDLE` должен уже существовать и находиться на локальной Linux-файловой системе с поддержкой `renameat2(RENAME_NOREPLACE)`, например ext4. Путь `COSIGN` должен указывать на проверенный бинарник. Запустите команду от обычного пользователя из доверенного checkout указанной ревизии.
 
 ```bash
-mkdir -- "$IORI_BUNDLE"
-tar -xzf "$IORI_ARCHIVE" --no-same-owner --same-permissions -C "$IORI_BUNDLE"
-python3 scripts/verify-release-components.py "$IORI_BUNDLE" --revision "$IORI_REVISION"
+python3 scripts/open-release-archive.py "$IORI_ARCHIVE" "$IORI_BUNDLE" \
+  --revision "$IORI_REVISION" --archive-sha256 "$IORI_ARCHIVE_SHA256" \
+  --evidence "$IORI_EVIDENCE" --policy "$IORI_RELEASE_POLICY" --cosign "$COSIGN"
 ```
+
+Команда проверяет SHA-256 собственной копии архива до распаковки и проверяет подписанную опись, происхождение и состав компонентов в закрытом временном каталоге. Проверенный пакет появляется на месте `IORI_BUNDLE` одним переименованием. Имеющийся каталог назначения защищён от перезаписи.
 
 Начиная с v4 пакеты включают `contracts/kaname-installation.iam.yaml` для начальной доставки и `contracts/kaname-catalog.iam.yaml` для Plan/Apply. Начиная с v5 они включают `contracts/workload-readback.sql` для отдельной базы истории workload, с v7 — `bin/iori-launch`, с v8 — OCI `iori-launch-init`. Проверяющий сверяет байты внутри init-образа с `bin/iori-launch` и точку входа с `/iori-launch --install`. Пакет v9 добавляет OCI `iori-launch-admission`, v10 добавляет OCI `iori-workload-plan-owner` и `contracts/workload-plans.sql`. Для ранее собранного пакета без манифестов Kaname возьмите их из точной исходной редакции и проверьте по паспорту установки. [Манифесты Kaname](../../deploy/kaname/README.md) · [Установка webhook launcher](launcher-admission.md)
 
