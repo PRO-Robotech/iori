@@ -207,7 +207,8 @@ func openNativeCNPG(cfg NativeCNPGAuthorities, fence *dborderowner.EffectFence, 
 	}
 	writerCfg, observerCfg := cfg.Writer, cfg.Observer
 	writerCfg.ConfirmGuard = cfg.Guard.Confirm
-	writerCfg.Reserve, observerCfg.ReadDispatch = fence.ReserveCNPGCreate, fence.Find
+	writerCfg.Reserve, writerCfg.Retire = fence.ReserveCNPGCreate, fence.RetireCNPGCreate
+	observerCfg.ReadDispatch = fence.Find
 	writerCfg.ResolvePlan, observerCfg.ResolvePlan = resolveTarget, resolveTarget
 	writer, err := dbordereffect.NewCNPGCreateClient(writerCfg)
 	if err != nil {
