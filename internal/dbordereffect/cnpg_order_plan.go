@@ -1,0 +1,213 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package dbordereffect
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/json"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/spec"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+)
+
+const (
+	cnpgOrderPlanVersion  = "1.31.0"
+	cnpgApplicationDB     = "application"
+	cnpgMigrationUser     = "app_migration"
+	cnpgRuntimeUser       = "iori_example_app"
+	cnpgApplicationSchema = "iori_example"
+)
+
+var cnpgPostgresImageTag = regexp.MustCompile(`^18\.[0-9]+([._-][A-Za-z0-9._-]+)?$`)
+
+// CNPGOrderPlanProfile is the installed postgres-small profile. The two OCI
+// references include both tag and digest. AdmissionProfileDigest identifies
+// the qualified Kubernetes and CNPG defaulting chain, including the installed
+// CRDs, operator configuration and matching webhook policy. The installer
+// must enroll that identity independently of the database request.
+// The renderer has one PostgreSQL 18 instance per order, with an explicitly
+// selected storage class, PVC size and CPU/memory requests and limits.
+type CNPGOrderPlanProfile struct {
+	Namespace              NamespaceTarget
+	Writer                 WriterIdentity
+	OperatorImage          string
+	PostgresImage          string
+	AdmissionProfileDigest string
+	StorageClass           string
+	StorageGiB             uint32
+	CPURequestMilli        uint32
+	CPULimitMilli          uint32
+	MemoryRequestMiB       uint32
+	MemoryLimitMiB         uint32
+}
+
+// CNPGOrderPlanConfig installs a public-only approval verifier. ApprovedDirectory
+// is a trusted directory of signed per-order artifacts. The approval signer is
+// responsible for validating the independently enrolled native dry-run capture.
+type CNPGOrderPlanConfig struct {
+	Profile           CNPGOrderPlanProfile
+	ApprovedDirectory string
+	ApprovalKey       ed25519.PublicKey
+}
+
+type CNPGOrderPlanRenderer struct {
+	profile       CNPGOrderPlanProfile
+	profileDigest string
+	directory     string
+	approvalKey   ed25519.PublicKey
+}
+
+// CNPGOrderPlanDraft is the bounded submission for independent qualification.
+// Its objects are in EffectRegistry order (Cluster, Database, MigrationRole,
+// RuntimeRole). They are not approved post-default manifests.
+type CNPGOrderPlanDraft struct {
+	Order          dborderowner.EffectOrder
+	ProfileDigest  string
+	ApprovalFile   string
+	DraftDigests   [cnpgResourceCount]string
+	Objects        []CNPGCreateObject
+	MaterialTarget CNPGMaterialTarget
+}
+
+// CNPGOrderPlan holds only the verified CNPG portion of the existing provider
+// plan. The provider obtains its OpenBao descriptor independently.
+type CNPGOrderPlan struct {
+	Objects        []CNPGCreateObject
+	MaterialTarget CNPGMaterialTarget
+	Descriptors    [cnpgResourceCount]dborderowner.EffectDescriptor
+}
+
+func NewCNPGOrderPlanRenderer(cfg CNPGOrderPlanConfig) (*CNPGOrderPlanRenderer, error) {
+	p := cfg.Profile
+	operatorTag, operatorOK := cnpgOrderPlanImageTag(p.OperatorImage)
+	postgresTag, postgresOK := cnpgOrderPlanImageTag(p.PostgresImage)
+	if !observedNamespaceValid(p.Namespace) || !principal.MatchString(p.Writer.Username) || !jwsv1.ValidJTI(p.Writer.UID) ||
+		!operatorOK || operatorTag != cnpgOrderPlanVersion || !postgresOK || !cnpgPostgresImageTag.MatchString(postgresTag) ||
+		!workloaddelivery.ValidMaterialDigest(p.AdmissionProfileDigest) || !objectName(p.StorageClass) || p.StorageGiB == 0 ||
+		p.CPURequestMilli == 0 || p.CPULimitMilli < p.CPURequestMilli || p.MemoryRequestMiB == 0 || p.MemoryLimitMiB < p.MemoryRequestMiB ||
+		!filepath.IsAbs(cfg.ApprovedDirectory) || filepath.Clean(cfg.ApprovedDirectory) != cfg.ApprovedDirectory ||
+		len(cfg.ApprovalKey) != ed25519.PublicKeySize || bytes.Equal(cfg.ApprovalKey, make([]byte, ed25519.PublicKeySize)) {
+		return nil, dborderowner.ErrInvalid
+	}
+	encoded, err := json.Marshal(p)
+	if err != nil {
+		return nil, dborderowner.ErrInvalid
+	}
+	return &CNPGOrderPlanRenderer{profile: p, profileDigest: domainDigest("iori/database/cnpg/postgres-small-profile/v1", encoded),
+		directory: cfg.ApprovedDirectory, approvalKey: bytes.Clone(cfg.ApprovalKey)}, nil
+}
+
+func cnpgOrderPlanImageTag(image string) (string, bool) {
+	name, digest, hasDigest := strings.Cut(image, "@")
+	tagSeparator := strings.LastIndexByte(name, ':')
+	if !hasDigest || tagSeparator <= strings.LastIndexByte(name, '/') || tagSeparator < 0 {
+		return "", false
+	}
+	_, err := spec.ParseImage(name[:tagSeparator] + "@" + digest)
+	return name[tagSeparator+1:], err == nil
+}
+
+func (r *CNPGOrderPlanRenderer) Draft(order dborderowner.EffectOrder) (CNPGOrderPlanDraft, error) {
+	if r == nil || order.Key.Scope != r.profile.Namespace.Scope || !dnsLabel.MatchString(order.Key.RequestID) ||
+		!jwsv1.ValidJTI(order.AttemptID) || !jwsv1.ValidJTI(order.DecisionID) {
+		return CNPGOrderPlanDraft{}, dborderowner.ErrInvalid
+	}
+	coordinates, err := json.Marshal(struct {
+		Namespace NamespaceTarget
+		Order     dborderowner.EffectOrder
+	}{r.profile.Namespace, order})
+	if err != nil {
+		return CNPGOrderPlanDraft{}, dborderowner.ErrInvalid
+	}
+	nameDigest := strings.TrimPrefix(domainDigest("iori/database/cnpg/order-name/v1", coordinates), "sha256:")
+	cluster := "iori-" + nameDigest[:24] + "-pg"
+	draft := CNPGOrderPlanDraft{Order: order, ProfileDigest: r.profileDigest, ApprovalFile: cluster + ".json",
+		Objects: make([]CNPGCreateObject, cnpgResourceCount), MaterialTarget: CNPGMaterialTarget{
+			ClusterName: cluster, DatabaseName: cluster + "-application", RuntimeRoleName: cluster + "-runtime",
+			Database: cnpgApplicationDB, DatabaseOwner: cnpgMigrationUser, RuntimeRole: cnpgRuntimeUser,
+		}}
+	submissions := [cnpgResourceCount]struct {
+		kind, name string
+		spec       map[string]any
+	}{
+		{kind: "Cluster", name: cluster, spec: r.clusterSpec()},
+		{kind: "Database", name: draft.MaterialTarget.DatabaseName, spec: cnpgOrderDatabaseSpec(cluster)},
+		{kind: "DatabaseRole", name: cluster + "-migration", spec: cnpgOrderRoleSpec(cluster, cnpgMigrationUser)},
+		{kind: "DatabaseRole", name: draft.MaterialTarget.RuntimeRoleName, spec: cnpgOrderRoleSpec(cluster, cnpgRuntimeUser)},
+	}
+	for i, item := range submissions {
+		target := CreateTarget{NamespaceTarget: r.profile.Namespace, Kind: item.kind, Resource: cnpgResource(item.kind), Name: item.name}
+		body, err := json.Marshal(map[string]any{"apiVersion": cnpgGroup + "/" + cnpgVersion, "kind": item.kind,
+			"metadata": map[string]string{"name": item.name, "namespace": target.Namespace}, "spec": item.spec})
+		if err != nil {
+			return CNPGOrderPlanDraft{}, dborderowner.ErrInvalid
+		}
+		digest, err := CreateBodyDigest(target, body)
+		if err != nil {
+			return CNPGOrderPlanDraft{}, err
+		}
+		draft.Objects[i] = CNPGCreateObject{Operation: cnpgRegistryOrder[i], Target: target, Object: body}
+		draft.DraftDigests[i] = digest
+	}
+	return draft, nil
+}
+
+func (r *CNPGOrderPlanRenderer) clusterSpec() map[string]any {
+	p := r.profile
+	return map[string]any{"imageName": p.PostgresImage, "instances": 1, "enableSuperuserAccess": false,
+		"bootstrap": map[string]any{"initdb": map[string]string{"database": "bootstrap", "owner": "bootstrap_owner",
+			"encoding": "UTF8", "localeCollate": "C", "localeCType": "C"}},
+		"storage":    map[string]any{"size": cnpgBinaryQuantity(uint64(p.StorageGiB) * 1024), "storageClass": p.StorageClass, "resizeInUseVolumes": true},
+		"monitoring": map[string]bool{"disableDefaultQueries": true},
+		"resources": map[string]any{
+			"requests": map[string]string{"cpu": cnpgCPUQuantity(p.CPURequestMilli), "memory": cnpgBinaryQuantity(uint64(p.MemoryRequestMiB))},
+			"limits":   map[string]string{"cpu": cnpgCPUQuantity(p.CPULimitMilli), "memory": cnpgBinaryQuantity(uint64(p.MemoryLimitMiB))},
+		},
+	}
+}
+
+func cnpgOrderRoleSpec(cluster, user string) map[string]any {
+	return map[string]any{"cluster": map[string]string{"name": cluster}, "name": user, "login": true, "superuser": false,
+		"createdb": false, "createrole": false, "replication": false, "bypassrls": false,
+		"password": map[string]any{"mode": "generate", "criteria": map[string]int{"length": 24}},
+		"ensure":   "present", "databaseRoleReclaimPolicy": "retain"}
+}
+
+func cnpgOrderDatabaseSpec(cluster string) map[string]any {
+	runtimeGrant := map[string]string{"name": cnpgRuntimeUser, "type": "grant"}
+	publicRevoke := map[string]string{"name": "public", "type": "revoke"}
+	return map[string]any{"cluster": map[string]string{"name": cluster}, "name": cnpgApplicationDB, "owner": cnpgMigrationUser,
+		"ensure": "present", "databaseReclaimPolicy": "retain", "permissions": map[string]any{
+			"connect": []any{runtimeGrant, publicRevoke}, "temporary": []any{publicRevoke},
+		}, "schemas": []any{map[string]any{"name": cnpgApplicationSchema, "owner": cnpgMigrationUser, "ensure": "present",
+			"permissions": map[string]any{"usage": []any{runtimeGrant},
+				"create": []any{map[string]string{"name": cnpgRuntimeUser, "type": "revoke"}}},
+		}}}
+}
+
+func cnpgCPUQuantity(milli uint32) string {
+	if milli%1000 == 0 {
+		return strconv.FormatUint(uint64(milli/1000), 10)
+	}
+	return strconv.FormatUint(uint64(milli), 10) + "m"
+}
+
+func cnpgBinaryQuantity(mebi uint64) string {
+	for _, unit := range []struct {
+		mebi   uint64
+		suffix string
+	}{{1 << 40, "Ei"}, {1 << 30, "Pi"}, {1 << 20, "Ti"}, {1 << 10, "Gi"}, {1, "Mi"}} {
+		if mebi%unit.mebi == 0 {
+			return strconv.FormatUint(mebi/unit.mebi, 10) + unit.suffix
+		}
+	}
+	return ""
+}
