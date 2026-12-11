@@ -1,0 +1,227 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package deploymentrender
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+	"reflect"
+	"slices"
+	"strings"
+
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/launchadmission"
+	"github.com/PRO-Robotech/iori/internal/registry"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+// ApprovedLaunch is the launch shape independently derived from the active
+// Iori revision, sealed workload plan and pinned OCI metadata on this slot.
+type ApprovedLaunch struct {
+	expected                      launchPod
+	direct                        *launchadmission.DirectApproval
+	namespace, carrier, agent     string
+	deploymentName, deploymentUID string
+	repository, manifest, config  string
+}
+
+func (r *Renderer) RenderApprovedLaunch(ctx context.Context, key workloadfence.Key, target *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) (*ApprovedLaunch, error) {
+	if r == nil || !r.config.ReadOnlyRootFilesystem || r.config.RuntimeClassName == "" {
+		return nil, denied("launch observation requires the protected read-only runtime class")
+	}
+	change, image, err := r.render(ctx, key, target, plan)
+	if err != nil {
+		return nil, err
+	}
+	launch, err := newApprovedPod(r.podTemplateConfig(), change.Template, plan, image)
+	if err != nil {
+		return nil, unavailable("could not read the approved launch shape")
+	}
+	launch.deploymentName, launch.deploymentUID = r.config.Object.Name, r.config.Object.UID
+	return launch, nil
+}
+
+func newApprovedPod(cfg podTemplateConfig, template json.RawMessage, plan *effectreadback.WorkloadPlan, image registry.LaunchImage) (*ApprovedLaunch, error) {
+	repository, _, _ := strings.Cut(image.Reference, "@")
+	launch := &ApprovedLaunch{namespace: cfg.namespace, carrier: cfg.carrierImage, agent: cfg.vaultAgentImage,
+		repository: repository, manifest: image.ManifestDigest, config: image.ConfigDigest}
+	if err := json.Unmarshal(template, &launch.expected); err != nil {
+		return nil, err
+	}
+	if direct := plan.DirectDelivery; direct != nil {
+		if len(launch.expected.Spec.Containers) != 1 {
+			return nil, errors.New("approved direct launch must contain one application container")
+		}
+		app := launch.expected.Spec.Containers[0]
+		annotations := launch.expected.Metadata.Annotations
+		launch.direct = &launchadmission.DirectApproval{
+			Namespace: launch.namespace, ServiceAccount: launch.expected.Spec.ServiceAccount,
+			ProfileID: plan.ProfileID, ProfileDigest: plan.ProfileDigest, LaunchPlanDigest: plan.LaunchPlanDigest,
+			AssignmentGeneration: annotations[GenerationAnnotation], Revision: annotations[RevisionAnnotation],
+			ConfigMap: direct.ConfigMap, MaterialDigest: direct.MaterialDigest, SubjectTokenAudience: direct.SubjectTokenAudience,
+			FederationTokenAudience: direct.FederationTokenAudience, VaultAudience: plan.VaultAudience,
+			ApplicationImage: app.Image, ApplicationArgs: app.Args,
+			RuntimeClassName: cfg.runtimeClass, RunAsUser: cfg.runAsUser, RunAsGroup: cfg.runAsGroup,
+		}
+	}
+	return launch, nil
+}
+
+// OCI returns only the immutable platform descriptor used to render the Pod.
+func (a *ApprovedLaunch) OCI() (repository, manifest, config string) {
+	if a == nil {
+		return "", "", ""
+	}
+	return a.repository, a.manifest, a.config
+}
+
+func (a *ApprovedLaunch) IsDeployment(name, uid string) bool {
+	return a != nil && uid != "" && a.deploymentName == name && a.deploymentUID == uid
+}
+
+// SelectorLabels returns the exact installed Deployment matchLabels.
+func (a *ApprovedLaunch) SelectorLabels() map[string]string {
+	if a == nil {
+		return nil
+	}
+	return maps.Clone(a.expected.Metadata.Labels)
+}
+
+// VerifyPod is called on the persisted Pod from the trusted Kubernetes API,
+// after matching its UID and structural admission audit record. No raw Pod
+// data, private Vault locators or arguments are returned.
+func (a *ApprovedLaunch) VerifyPod(raw json.RawMessage) error {
+	_, err := a.verifyPod(raw)
+	return err
+}
+
+func (a *ApprovedLaunch) verifyPod(raw json.RawMessage) (launchPod, error) {
+	if a == nil || a.repository == "" {
+		return launchPod{}, denied("persisted Pod does not match the installed launch profile")
+	}
+	var err error
+	if a.direct != nil {
+		err = launchadmission.CheckFinalPodWithDirectApproval(raw, a.namespace, a.carrier, a.agent, a.direct)
+	} else {
+		err = launchadmission.CheckFinalPod(raw, a.namespace, a.carrier, a.agent)
+	}
+	if err != nil {
+		return launchPod{}, denied("persisted Pod does not match the installed launch profile")
+	}
+	var actual launchPod
+	if json.Unmarshal(raw, &actual) != nil || !a.expected.matches(actual) {
+		return launchPod{}, denied("persisted Pod launch differs from the approved workload plan")
+	}
+	return actual, nil
+}
+
+type launchPod struct {
+	Metadata struct {
+		Annotations map[string]string `json:"annotations"`
+		Labels      map[string]string `json:"labels"`
+	} `json:"metadata"`
+	Spec struct {
+		ServiceAccount string            `json:"serviceAccountName"`
+		RuntimeClass   string            `json:"runtimeClassName"`
+		Automount      *bool             `json:"automountServiceAccountToken"`
+		EnableLinks    *bool             `json:"enableServiceLinks"`
+		HostNetwork    bool              `json:"hostNetwork"`
+		NodeSelector   map[string]string `json:"nodeSelector"`
+		Security       map[string]any    `json:"securityContext"`
+		Containers     []launchContainer `json:"containers"`
+		Volumes        []struct {
+			Name      string `json:"name"`
+			Projected *struct {
+				Sources []map[string]any `json:"sources"`
+			} `json:"projected"`
+		} `json:"volumes"`
+	} `json:"spec"`
+}
+
+type launchContainer struct {
+	Name, Image, WorkingDir, RestartPolicy string
+	Command, Args                          []string
+	Environment                            []json.RawMessage `json:"env"`
+	EnvironmentFrom                        []json.RawMessage `json:"envFrom"`
+	VolumeMounts                           []json.RawMessage
+	RestartRules                           []json.RawMessage `json:"restartPolicyRules"`
+	Stdin, StdinOnce, TTY                  bool
+	Lifecycle                              *json.RawMessage
+	Security                               map[string]any `json:"securityContext"`
+	Ports                                  []map[string]any
+	ReadinessProbe                         map[string]any
+	StartupProbe                           *json.RawMessage
+	LivenessProbe                          *json.RawMessage
+}
+
+func (p launchPod) matches(observed launchPod) bool {
+	want, seen := p.Spec, observed.Spec
+	if want.ServiceAccount != seen.ServiceAccount || want.RuntimeClass != seen.RuntimeClass || seen.HostNetwork ||
+		seen.Automount == nil || *seen.Automount || seen.EnableLinks == nil || *seen.EnableLinks ||
+		!reflect.DeepEqual(want.Security, seen.Security) ||
+		len(want.Containers) != 1 || len(seen.Containers) != 1 || !want.Containers[0].matches(seen.Containers[0]) {
+		return false
+	}
+	// RuntimeClass admission can add scheduling constraints. The persisted
+	// selector must still contain each approved platform constraint.
+	for label, value := range want.NodeSelector {
+		if seen.NodeSelector[label] != value {
+			return false
+		}
+	}
+	for key, value := range p.Metadata.Annotations {
+		if got, exists := observed.Metadata.Annotations[key]; !exists || got != value {
+			return false
+		}
+	}
+	direct := p.Metadata.Annotations[workloaddelivery.ModeAnnotation] == workloaddelivery.ModeKanameJWT
+	for key := range observed.Metadata.Annotations {
+		_, expected := p.Metadata.Annotations[key]
+		if !expected && strings.HasPrefix(key, vaultPrefix) && (direct || key != vaultPrefix+"agent-inject-status") {
+			return false
+		}
+	}
+	// The direct admission check verifies the exact injected topology, including
+	// the private projected sources bound by the approved material.
+	if direct {
+		return true
+	}
+	expectedAuth, observedAuth := p.vaultTokenSources(), observed.vaultTokenSources()
+	volumeCount := 4 // launcher-bin, vault-auth, injected vault-secrets and home-init
+	if p.Metadata.Annotations[vaultPrefix+"tls-secret"] != "" {
+		volumeCount++
+	}
+	// CheckFinalPod already verifies the required volume names and sources.
+	return len(seen.Volumes) == volumeCount && len(expectedAuth) == 1 && reflect.DeepEqual(expectedAuth, observedAuth)
+}
+
+func (p launchPod) vaultTokenSources() []map[string]any {
+	for _, volume := range p.Spec.Volumes {
+		if volume.Name == vaultAuthVolume && volume.Projected != nil {
+			return volume.Projected.Sources
+		}
+	}
+	return nil
+}
+
+func (want launchContainer) matches(seen launchContainer) bool {
+	if want.Name != seen.Name || want.Image != seen.Image || !slices.Equal(want.Command, seen.Command) ||
+		!slices.Equal(want.Args, seen.Args) || seen.WorkingDir != "" || seen.RestartPolicy != "" ||
+		len(seen.Environment) != 0 || len(seen.EnvironmentFrom) != 0 || seen.Stdin || seen.StdinOnce || seen.TTY ||
+		len(seen.VolumeMounts) != 2 || len(seen.RestartRules) != 0 ||
+		seen.Lifecycle != nil || seen.LivenessProbe != nil || seen.StartupProbe != nil {
+		return false
+	}
+	probe := maps.Clone(seen.ReadinessProbe)
+	// The API defaults these fields on a rendered HTTP readiness probe.
+	if probe["successThreshold"] == float64(1) {
+		delete(probe, "successThreshold")
+	}
+	return reflect.DeepEqual(want.Security, seen.Security) && reflect.DeepEqual(want.Ports, seen.Ports) &&
+		reflect.DeepEqual(want.ReadinessProbe, probe)
+}

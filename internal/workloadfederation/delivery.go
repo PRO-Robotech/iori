@@ -1,0 +1,268 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package workloadfederation
+
+import (
+	"context"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
+
+	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/vaultpath"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+	"github.com/PRO-Robotech/iori/internal/workloadgrant"
+)
+
+// ProtectedReadRoute selects an installed signer and pinned guard for one KV
+// mount. Deployment inputs do not select a guard origin or supply Vault paths.
+type ProtectedReadRoute struct {
+	Signer *workloadgrant.Signer
+	Client *vaultpath.Client
+}
+
+// DeliveryOwner authorizes one batch for an admitted Pod. Only selected values
+// are returned to the launcher after the entire approved set is available.
+type DeliveryOwner struct {
+	broker *Broker
+	token  *TokenClient
+	routes map[string]ProtectedReadRoute
+}
+
+// DeliveryObservation is implemented by the independently configured observer
+// used in the delivery owner and in the Vault guard.
+type DeliveryObservation interface {
+	ObserveDelivery(context.Context, ApprovalQuery) (*DeliveryApproval, error)
+	ConfirmWorkloadRead(context.Context, workloadgrant.Request, string) (bool, error)
+	Installation() ObservationInstallation
+}
+
+type ObservationInstallation struct {
+	InstallationID, ClusterID, FederationAudience string
+	Vault                                         vaultkv.Endpoint
+}
+
+type workloadRouteObserver struct {
+	endpoint    vaultkv.Endpoint
+	observation DeliveryObservation
+}
+
+// NewWorkloadRouteObserver binds an effect guard to its exact KV mount while
+// keeping proof observations on the installation's canonical Vault endpoint.
+func NewWorkloadRouteObserver(endpoint vaultkv.Endpoint, observation DeliveryObservation) (vaultpath.WorkloadProjectionReader, error) {
+	if !installedApprovalReaders(observation) || !matchesGuardEndpoint(endpoint, observation.Installation().Vault) {
+		return nil, ErrApprovalUnavailable
+	}
+	return &workloadRouteObserver{endpoint: endpoint, observation: observation}, nil
+}
+
+func (o *workloadRouteObserver) ConfirmWorkloadRead(ctx context.Context, req workloadgrant.Request, proofDigest string) (bool, error) {
+	return confirmWorkloadRead(ctx, req, proofDigest, o.endpoint, o.observation.ObserveDelivery)
+}
+
+func NewDeliveryOwner(broker *Broker, observer DeliveryObservation, routes []ProtectedReadRoute) (*DeliveryOwner, error) {
+	if broker == nil || !installedApprovalReaders(observer) || len(routes) == 0 {
+		return nil, ErrApprovalUnavailable
+	}
+	installed := observer.Installation()
+	token, ok := broker.token.(*TokenClient)
+	if !ok || token == nil || token.authority == nil || installed.ClusterID != broker.clusterID ||
+		installed.InstallationID != broker.installationID || installed.FederationAudience != token.Issuer() {
+		return nil, ErrApprovalUnavailable
+	}
+	owner := &DeliveryOwner{broker: broker, token: token, routes: make(map[string]ProtectedReadRoute, len(routes))}
+	for _, route := range routes {
+		endpoint := route.Signer.Endpoint()
+		if route.Client == nil || endpoint != route.Client.Endpoint() || endpoint.KVMount == "" || owner.routes[endpoint.KVMount].Signer != nil ||
+			endpoint.Origin != installed.Vault.Origin || endpoint.Namespace != installed.Vault.Namespace {
+			return nil, ErrApprovalUnavailable
+		}
+		owner.routes[endpoint.KVMount] = route
+	}
+	return owner, nil
+}
+
+func (o *DeliveryOwner) Prepare(ctx context.Context, query ApprovalQuery, profileAssertion, federationAssertion []byte) ([]workloaddelivery.Value, error) {
+	if o == nil || o.broker == nil {
+		return nil, ErrApprovalUnavailable
+	}
+	var prepared []workloaddelivery.Value
+	err := o.broker.withApproval(ctx, query, profileAssertion, federationAssertion,
+		func(ctx context.Context, current DeliveryApproval, credential Credential) error {
+			if len(current.Bindings) == 0 {
+				prepared = []workloaddelivery.Value{}
+				return nil
+			}
+			if len(current.Bindings) > 32 {
+				return ErrApprovalDenied
+			}
+			var err error
+			prepared, err = o.readApproved(ctx, current.Approval, credential, current.Bindings)
+			return err
+		})
+	if err != nil {
+		clear(prepared)
+		return nil, err
+	}
+	return prepared, nil
+}
+
+func (o *DeliveryOwner) readApproved(ctx context.Context, approval Approval, credential Credential,
+	bindings []workloaddelivery.Binding) ([]workloaddelivery.Value, error) {
+	byRef := make(map[workloaddelivery.Reference][]workloaddelivery.Binding)
+	routes := make(map[workloaddelivery.Reference]ProtectedReadRoute)
+	files := make(map[string]struct{}, len(bindings))
+	var refs []workloaddelivery.Reference
+	for _, binding := range bindings {
+		_, duplicate := files[binding.FileName]
+		if duplicate || !workloaddelivery.ValidBinding(binding) {
+			return nil, ErrApprovalDenied
+		}
+		files[binding.FileName] = struct{}{}
+		if _, exists := byRef[binding.Reference]; !exists {
+			route, ok := o.routeFor(binding.Reference)
+			if !ok {
+				return nil, ErrApprovalDenied
+			}
+			routes[binding.Reference] = route
+			refs = append(refs, binding.Reference)
+		}
+		byRef[binding.Reference] = append(byRef[binding.Reference], binding)
+	}
+	reads, readCtx := errgroup.WithContext(ctx)
+	reads.SetLimit(4)
+	batches := make([][]workloaddelivery.Value, len(refs))
+	for i, ref := range refs {
+		reads.Go(func() error {
+			if readCtx.Err() != nil {
+				return ErrApprovalUnavailable
+			}
+			group := byRef[ref]
+			keys := keysForReference(group, ref)
+			values, err := o.readVersion(readCtx, routes[ref], approval, credential, ref, keys)
+			defer clear(values)
+			if err != nil || len(values) != len(keys) {
+				return ErrApprovalUnavailable
+			}
+			version, _ := strconv.ParseInt(ref.Version, 10, 64)
+			batch := make([]workloaddelivery.Value, len(group))
+			for j, item := range group {
+				index, _ := slices.BinarySearch(keys, item.Key)
+				batch[j] = workloaddelivery.Value{FileName: item.FileName, Version: version, Value: values[index]}
+			}
+			batches[i] = batch
+			return nil
+		})
+	}
+	if err := reads.Wait(); err != nil || ctx.Err() != nil {
+		for _, batch := range batches {
+			clear(batch)
+		}
+		return nil, ErrApprovalUnavailable
+	}
+	result := make([]workloaddelivery.Value, 0, len(bindings))
+	for _, batch := range batches {
+		result = append(result, batch...)
+		clear(batch)
+	}
+	return result, nil
+}
+
+func (o *DeliveryOwner) routeFor(ref workloaddelivery.Reference) (ProtectedReadRoute, bool) {
+	var selected ProtectedReadRoute
+	for mount, route := range o.routes {
+		if !strings.HasPrefix(ref.Path, mount+"/data/") {
+			continue
+		}
+		if selected.Signer != nil {
+			return ProtectedReadRoute{}, false
+		}
+		selected = route
+	}
+	return selected, selected.Signer != nil
+}
+
+func (o *DeliveryOwner) readVersion(ctx context.Context, route ProtectedReadRoute, approval Approval, credential Credential,
+	ref workloaddelivery.Reference, keys []string) ([]string, error) {
+	var values []string
+	stage := prepareStageCredentialRecheck
+	err := o.token.authority.WithOriginalCredential(ctx, credential.Actor, credential.Digest,
+		func(ctx context.Context) error { return ctx.Err() }, func(ctx context.Context, original []byte) error {
+			stage = prepareStageGuardProof
+			attempt, err := uuid.NewRandom()
+			if err != nil {
+				return ErrApprovalUnavailable
+			}
+			now := time.Now()
+			deadline := earlierTokenDeadline(credential.ExpiresAt, now.Add(vaultkv.MaxOperationTime))
+			if inherited, ok := ctx.Deadline(); ok {
+				deadline = earlierTokenDeadline(deadline, inherited)
+			}
+			request := workloadgrant.Request{
+				AttemptID: attempt.String(), StartedAt: now.Truncate(time.Millisecond), Deadline: deadline.Truncate(time.Millisecond),
+				Approval: approval, Endpoint: route.Signer.Endpoint(), Reference: ref, Keys: keys, Token: vaultgrant.ProtectedToken{
+					Actor: credential.Actor, Issuer: o.token.Issuer(), Audience: o.token.Audience(), Digest: credential.Digest,
+				},
+			}
+			proof, err := route.Signer.Sign(now, request)
+			if err != nil {
+				return ErrApprovalUnavailable
+			}
+			stage = prepareStageGuardDispatch
+			values, err = route.Client.DispatchWorkload(ctx, request, proof, original)
+			return err
+		})
+	if err != nil {
+		recordPrepareFailure(ctx, stage)
+	}
+	return values, err
+}
+
+// ConfirmWorkloadRead independently observes the live plan and the applied ACL
+// for the same Vault origin, namespace, and mount named in the verified proof.
+func (observer *ApprovalObserver) ConfirmWorkloadRead(ctx context.Context, req workloadgrant.Request, proofDigest string) (bool, error) {
+	if observer == nil {
+		return false, ErrApprovalUnavailable
+	}
+	return confirmWorkloadRead(ctx, req, proofDigest, observer.cfg.Vault, observer.ObserveDelivery)
+}
+
+func (observer *ApprovalObserver) Installation() ObservationInstallation {
+	return ObservationInstallation{InstallationID: observer.cfg.Key.InstallationID, ClusterID: observer.cfg.ClusterID,
+		FederationAudience: observer.cfg.FederationTokenAudience, Vault: observer.cfg.Vault}
+}
+
+func confirmWorkloadRead(ctx context.Context, req workloadgrant.Request, proofDigest string, endpoint vaultkv.Endpoint,
+	observe ObserveDelivery,
+) (bool, error) {
+	if valid, err := checkGuardRead(req, proofDigest, endpoint); !valid {
+		return false, err
+	}
+	current, err := observe(ctx, req.Approval.Query)
+	if err != nil || ctx.Err() != nil {
+		return false, ErrApprovalUnavailable
+	}
+	return matchesWorkloadReadApproval(req, current), nil
+}
+
+func matchesWorkloadReadApproval(req workloadgrant.Request, current *DeliveryApproval) bool {
+	return current != nil && current.Approval == req.Approval && len(req.Keys) > 0 &&
+		slices.Equal(keysForReference(current.Bindings, req.Reference), req.Keys)
+}
+
+func keysForReference(bindings []workloaddelivery.Binding, ref workloaddelivery.Reference) []string {
+	var keys []string
+	for _, binding := range bindings {
+		if binding.Reference == ref {
+			keys = append(keys, binding.Key)
+		}
+	}
+	slices.Sort(keys)
+	return slices.Compact(keys)
+}

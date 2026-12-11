@@ -1,0 +1,88 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package effectreadback
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/store"
+)
+
+// DecodeProtectedJobProfile decodes the same exact delivery material as a
+// workload plan, with identity supplied by the independently read Job scope.
+func DecodeProtectedJobProfile(raw []byte, scope statusevidence.Scope, target store.FenceTarget, component string) (*WorkloadPlan, error) {
+	data, bindings, err := decodeWorkloadPlanData(raw, "")
+	if err != nil || data.DirectDelivery == nil || data.DirectDelivery.FederationTokenAudience == "" || target.Kind != "jobs" {
+		return nil, errMalformedEvidence
+	}
+	return data.workloadPlan(scope, target, component, bindings), nil
+}
+
+// ApprovedWorkloadPlan is an immutable plan and the approval time assigned by
+// its durable store. Data uses the closed workload_plan value schema.
+type ApprovedWorkloadPlan struct {
+	Selection  WorkloadProfileQuery
+	Data       json.RawMessage
+	ApprovedAt time.Time
+	ReadAt     time.Time
+}
+
+// ErrWorkloadPlanConflict means a different plan already occupies the exact
+// scope and component. Retry can only recover the identical approval.
+var ErrWorkloadPlanConflict = errors.New("approved workload plan conflicts with the saved scope")
+
+type ApprovedWorkloadPlanStore interface {
+	PutApprovedWorkloadPlan(context.Context, ApprovedWorkloadPlan) (ApprovedWorkloadPlan, error)
+	FindApprovedWorkloadPlan(context.Context, WorkloadProfileQuery) (*ApprovedWorkloadPlan, error)
+}
+
+// ValidateWorkloadPlanSelection accepts an optional profile ID for a lookup.
+func ValidateWorkloadPlanSelection(query WorkloadProfileQuery) error {
+	if validateWorkloadPlanScope(query) != nil || !componentIDPattern.MatchString(query.ComponentID) ||
+		(query.ProfileID != "" && !wireIDPattern.MatchString(query.ProfileID)) {
+		return errMalformedEvidence
+	}
+	return nil
+}
+
+func validateWorkloadPlanScope(query WorkloadProfileQuery) error {
+	if _, err := newWireScope(query.InstallationID, query.Scope); err != nil || !wireIDPattern.MatchString(query.InstallationID) ||
+		query.Target.Kind != "workloads" || !referencePattern.MatchString(query.Target.TargetID) {
+		return errMalformedEvidence
+	}
+	return nil
+}
+
+// CanonicalApprovedWorkloadPlan compares plans by their exact logical data.
+// The binding and render arrays are sets keyed by slot. The store's timestamp
+// is separate from the caller's immutable publication intent.
+func CanonicalApprovedWorkloadPlan(record ApprovedWorkloadPlan) ([]byte, error) {
+	return canonicalWorkloadPlan(record, true)
+}
+
+// CanonicalStoredWorkloadPlan preserves the canonical bytes of older approvals.
+// A plan without pinned versions cannot authorize a new launch or current readiness.
+func CanonicalStoredWorkloadPlan(record ApprovedWorkloadPlan) ([]byte, error) {
+	return canonicalWorkloadPlan(record, false)
+}
+
+func canonicalWorkloadPlan(record ApprovedWorkloadPlan, requirePinnedRender bool) ([]byte, error) {
+	if err := ValidateWorkloadPlanSelection(record.Selection); err != nil || record.Selection.ProfileID == "" ||
+		len(record.Data) == 0 || len(record.Data) > maxOwnerBodyBytes {
+		return nil, errMalformedEvidence
+	}
+	data, _, err := decodeWorkloadPlanData(record.Data, record.Selection.ProfileID)
+	if err != nil || requirePinnedRender && !pinnedWorkloadRender(data.Render) {
+		return nil, errMalformedEvidence
+	}
+	slices.SortFunc(data.Bindings, func(left, right bindingData) int { return cmp.Compare(left.Slot, right.Slot) })
+	slices.SortFunc(data.Render, func(left, right WorkloadRenderBinding) int { return cmp.Compare(left.Slot, right.Slot) })
+	return json.Marshal(data)
+}

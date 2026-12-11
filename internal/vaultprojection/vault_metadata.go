@@ -1,0 +1,323 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package vaultprojection
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"net/url"
+	"reflect"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/gowebpki/jcs"
+
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+)
+
+const (
+	vaultACLPolicyPath       = "/v1/sys/policies/acl/"
+	vaultOAuthProfilePath    = "/v1/sys/config/oauth-resource-server/"
+	maxVaultMetadataResponse = 1 << 20
+	maxProjectedVaultPolicy  = 256 << 10
+)
+
+var (
+	errVaultMetadataConfig = errors.New("invalid Vault metadata client configuration")
+	errVaultMetadataScope  = errors.New("Vault ACL policy is outside the installed projection scope")
+	errVaultMetadataIO     = errors.New("Vault metadata request unavailable")
+	errVaultMetadataDrift  = errors.New("Vault profile or identity differs from installed projection")
+	vaultMetadataToken     = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	vaultMetadataUUID      = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+)
+
+// VaultMetadataConfig pins the primary secrets cluster, namespace, and identity
+// bindings provisioned for the installation. Token has scoped access to Identity
+// and the managed ACL policies, plus Agent Registry in the Vault OAuth profile.
+// ProfileReadToken has access to the metadata of the chosen authentication profile.
+type VaultMetadataConfig struct {
+	Endpoint         vaultkv.Endpoint
+	DatabaseMounts   []string
+	RootCAs          *x509.CertPool
+	Token            string
+	ProfileReadToken string
+	Timeout          time.Duration
+	InstallationID   string
+	ProfileDigest    string
+	Profile          VaultOAuthProfile
+	OpenBao          *OpenBaoJWTProfile
+	SubjectEntityIDs map[string]string
+}
+
+// VaultMetadataClient uses native ACL and identity management APIs for a fixed
+// installation. The origin must serve the active node of the primary secrets cluster.
+type VaultMetadataClient struct {
+	origin           url.URL
+	namespace        string
+	mount            string
+	databaseMounts   []string
+	token            string
+	profileReadToken string
+	timeout          time.Duration
+	http             *http.Client
+	profile          VaultOAuthProfile
+	openBao          *OpenBaoJWTProfile
+	subjectEntityIDs map[string]string
+	policyNames      map[string]struct{}
+}
+
+var _ NativeWriter = (*VaultMetadataClient)(nil)
+
+func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, error) {
+	key := ProjectionKey{InstallationID: cfg.InstallationID, ProfileDigest: cfg.ProfileDigest, SubjectID: "user:config"}
+	validProfile := cfg.Profile.valid(cfg.Endpoint.Namespace)
+	if profile := cfg.OpenBao; profile != nil {
+		digest := vaultkv.OpenBaoProfileDigest(cfg.Endpoint, profile.AuthMount, profile.Role, profile.RevisionDigest)
+		validProfile = reflect.ValueOf(cfg.Profile).IsZero() && profile.valid(cfg.Endpoint.Namespace) &&
+			digest != "" && cfg.ProfileDigest == digest
+	}
+	if !key.Valid() || cfg.Endpoint.AuthMode != vaultkv.AuthProtectedOAuth || cfg.Endpoint.Validate() != nil ||
+		!workloaddelivery.ValidDatabaseMounts(cfg.Endpoint, cfg.DatabaseMounts) ||
+		!validProfile || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) ||
+		cfg.Timeout <= 0 || !validVaultMetadataToken(cfg.Token) ||
+		!validVaultMetadataToken(cfg.ProfileReadToken) || cfg.Token == cfg.ProfileReadToken {
+		return nil, errVaultMetadataConfig
+	}
+	origin, err := url.Parse(cfg.Endpoint.Origin)
+	if err != nil {
+		return nil, errVaultMetadataConfig
+	}
+	timeout := min(cfg.Timeout, vaultkv.MaxOperationTime)
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	client := &VaultMetadataClient{
+		origin: *origin, namespace: cfg.Endpoint.Namespace, mount: cfg.Endpoint.KVMount,
+		databaseMounts: slices.Clone(cfg.DatabaseMounts),
+		token:          cfg.Token, profileReadToken: cfg.ProfileReadToken, timeout: timeout, profile: cfg.Profile,
+		subjectEntityIDs: make(map[string]string, len(cfg.SubjectEntityIDs)),
+		policyNames:      make(map[string]struct{}, len(cfg.SubjectEntityIDs)),
+		http: &http.Client{
+			Timeout: timeout,
+			Transport: &http.Transport{
+				DialContext:            (&net.Dialer{Timeout: timeout}).DialContext,
+				TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: cfg.RootCAs.Clone()},
+				TLSHandshakeTimeout:    timeout,
+				ResponseHeaderTimeout:  timeout,
+				MaxResponseHeaderBytes: 32 << 10,
+				DisableCompression:     true,
+				Protocols:              protocols,
+			},
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
+	client.profile.SupportedAlgorithms = slices.Clone(cfg.Profile.SupportedAlgorithms)
+	slices.Sort(client.profile.SupportedAlgorithms)
+	client.profile.Audiences = slices.Clone(cfg.Profile.Audiences)
+	if cfg.OpenBao != nil {
+		profile := *cfg.OpenBao
+		profile.Audiences = sortedCopy(profile.Audiences)
+		profile.SupportedAlgorithms = sortedCopy(profile.SupportedAlgorithms)
+		client.openBao = &profile
+	}
+	seenEntityIDs := make(map[string]bool, len(cfg.SubjectEntityIDs))
+	seenOAuthSubjects := make(map[string]bool, len(cfg.SubjectEntityIDs))
+	for subject, entityID := range cfg.SubjectEntityIDs {
+		key.SubjectID = subject
+		name := PolicyName(key)
+		_, oauthSubject, _ := strings.Cut(subject, ":")
+		if name == "" || !vaultMetadataUUID.MatchString(entityID) || seenEntityIDs[entityID] || seenOAuthSubjects[oauthSubject] {
+			return nil, errVaultMetadataConfig
+		}
+		client.subjectEntityIDs[subject] = entityID
+		client.policyNames[name] = struct{}{}
+		seenEntityIDs[entityID], seenOAuthSubjects[oauthSubject] = true, true
+	}
+	return client, nil
+}
+
+func validVaultMetadataToken(token string) bool {
+	return len(token) <= 16<<10 && vaultMetadataToken.MatchString(token)
+}
+
+func (c *VaultMetadataClient) Close() {
+	if c != nil && c.http != nil {
+		c.http.CloseIdleConnections()
+	}
+}
+
+// ReadPolicy returns the stored Vault policy document verbatim for drift checks.
+func (c *VaultMetadataClient) ReadPolicy(ctx context.Context, name string) (string, bool, error) {
+	if !c.isManagedPolicy(name) {
+		return "", false, errVaultMetadataScope
+	}
+	fields, found, err := c.read(ctx, vaultACLPolicyPath+name, c.token)
+	if err != nil || !found {
+		return "", false, err
+	}
+	// The REST reference also shows bare name/policy. Reject simultaneous
+	// representations to keep the observed policy's provenance unambiguous.
+	if data, enclosed := fields["data"]; enclosed {
+		_, hasName := fields["name"]
+		_, hasPolicy := fields["policy"]
+		fields, found = vaultMetadataObject(data)
+		if !found || hasName || hasPolicy {
+			return "", false, errVaultMetadataIO
+		}
+	}
+	var foundName string
+	var policy *string
+	if json.Unmarshal(fields["name"], &foundName) != nil || foundName != name ||
+		json.Unmarshal(fields["policy"], &policy) != nil || policy == nil {
+		return "", false, errVaultMetadataIO
+	}
+	return *policy, true, nil
+}
+
+func (c *VaultMetadataClient) WritePolicy(ctx context.Context, name, policy string) error {
+	if !c.isManagedPolicy(name) || len(policy) > maxProjectedVaultPolicy || !utf8.ValidString(policy) {
+		return errVaultMetadataScope
+	}
+	if _, ok := decodeNativePolicy(policy, c.mount, c.databaseMounts...); !ok {
+		return errVaultMetadataScope
+	}
+	payload, err := json.Marshal(map[string]string{"policy": policy})
+	if err != nil {
+		return errVaultMetadataScope
+	}
+	return c.mutatePolicy(ctx, http.MethodPost, name, payload)
+}
+
+func (c *VaultMetadataClient) DeletePolicy(ctx context.Context, name string) error {
+	if !c.isManagedPolicy(name) {
+		return errVaultMetadataScope
+	}
+	return c.mutatePolicy(ctx, http.MethodDelete, name, nil)
+}
+
+func (c *VaultMetadataClient) isManagedPolicy(name string) bool {
+	if c == nil {
+		return false
+	}
+	_, ok := c.policyNames[name]
+	return ok
+}
+
+func (c *VaultMetadataClient) mutatePolicy(ctx context.Context, method, name string, payload []byte) error {
+	resp, err := c.request(ctx, method, vaultACLPolicyPath+name, c.token, payload)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent || resp.Header.Get("Content-Encoding") != "" || ctx.Err() != nil {
+		return errVaultMetadataIO
+	}
+	return nil
+}
+
+func (c *VaultMetadataClient) request(ctx context.Context, method, path, token string, payload []byte) (*http.Response, error) {
+	if c == nil || c.http == nil || ctx == nil || ctx.Err() != nil {
+		return nil, errVaultMetadataIO
+	}
+	endpoint := c.origin
+	endpoint.Path = path
+	req, err := http.NewRequestWithContext(ctx, method, endpoint.String(), bytes.NewReader(payload))
+	if err != nil {
+		return nil, errVaultMetadataIO
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Cache-Control", "no-cache, no-store")
+	req.Header.Set("X-Vault-Token", token)
+	req.Header.Set("X-Vault-Forward", "active-node")
+	if c.namespace != "" {
+		req.Header.Set("X-Vault-Namespace", c.namespace)
+	}
+	if len(payload) != 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, errVaultMetadataIO
+	}
+	return resp, nil
+}
+
+func (c *VaultMetadataClient) read(ctx context.Context, path, token string) (map[string]json.RawMessage, bool, error) {
+	resp, err := c.request(ctx, http.MethodGet, path, token, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer resp.Body.Close()
+	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" || resp.ContentLength > maxVaultMetadataResponse ||
+		resp.Header.Get("Content-Encoding") != "" || (resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound) {
+		return nil, false, errVaultMetadataIO
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxVaultMetadataResponse+1))
+	if err != nil || len(raw) > maxVaultMetadataResponse || ctx.Err() != nil || !utf8.Valid(raw) {
+		return nil, false, errVaultMetadataIO
+	}
+	// JCS rejects duplicate members throughout the document. The original
+	// bytes retain the server's exact integer and string types for decoding.
+	if _, err := jcs.Transform(raw); err != nil {
+		return nil, false, errVaultMetadataIO
+	}
+	fields, ok := vaultMetadataObject(raw)
+	if !ok {
+		return nil, false, errVaultMetadataIO
+	}
+	if resp.StatusCode == http.StatusNotFound && len(fields) == 1 && vaultMetadataEmptyArray(fields["errors"]) {
+		return nil, false, nil
+	}
+	if _, hasErrors := fields["errors"]; resp.StatusCode != http.StatusOK || hasErrors ||
+		vaultMetadataPresent(fields["auth"]) || vaultMetadataPresent(fields["wrap_info"]) ||
+		(vaultMetadataPresent(fields["warnings"]) && !vaultMetadataEmptyArray(fields["warnings"])) {
+		return nil, false, errVaultMetadataIO
+	}
+	return fields, true, nil
+}
+
+func (c *VaultMetadataClient) readData(ctx context.Context, path, token string, out any) (bool, error) {
+	fields, found, err := c.read(ctx, path, token)
+	if err != nil || !found {
+		return false, err
+	}
+	if _, ok := vaultMetadataObject(fields["data"]); !ok || json.Unmarshal(fields["data"], out) != nil {
+		return false, errVaultMetadataIO
+	}
+	return true, nil
+}
+
+func vaultMetadataObject(raw []byte) (map[string]json.RawMessage, bool) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+		return nil, false
+	}
+	for name := range fields {
+		if name != strings.ToLower(name) {
+			return nil, false
+		}
+	}
+	return fields, true
+}
+
+func vaultMetadataPresent(raw json.RawMessage) bool {
+	return len(raw) != 0 && string(raw) != "null"
+}
+
+func vaultMetadataEmptyArray(raw json.RawMessage) bool {
+	var values []json.RawMessage
+	return json.Unmarshal(raw, &values) == nil && values != nil && len(values) == 0
+}

@@ -1,0 +1,548 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package service
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/PRO-Robotech/corelib/ids"
+	"github.com/jackc/pgx/v5/pgconn"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/spec"
+	"github.com/PRO-Robotech/iori/internal/store"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+const (
+	readEnvironment = "v_readenvironment"
+	writeSpec       = "v_writespec"
+)
+
+var (
+	environmentIDPattern = regexp.MustCompile(`^ien-[0-9a-hjkmnp-tv-z]{17}$`)
+	idempotencyPattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{15,127}$`)
+)
+
+type Repository interface {
+	GetEnvironment(context.Context, string) (store.Environment, error)
+	ReadEnvironment(context.Context, store.Address) (store.Environment, *store.Snapshot, error)
+	FindReceipt(context.Context, store.Address, string, string, string) (*store.Receipt, error)
+	LocateReceipt(context.Context, string) (*store.ReceiptScope, error)
+	GetReceipt(context.Context, string) (*store.Receipt, error)
+	Replace(context.Context, store.ReplaceRequest, func(*store.Snapshot, *store.Receipt) (store.Decision, error)) (*store.Receipt, error)
+}
+
+// Registration confirms the exact registered hierarchy and active Kaname parents.
+type Registration interface {
+	Confirmed(context.Context, store.Address) (bool, error)
+}
+
+// ManifestChecker returns the first definitively unavailable component. If all
+// components pass, a trusted profile also returns the earliest proof expiration.
+type ManifestChecker interface {
+	CheckWithEvidence(context.Context, store.Environment, *ioriv1.ApplicationSpec) (string, time.Time, error)
+}
+
+// SpecRules selects the rule for new writes while retaining rules used by receipts.
+type SpecRules struct {
+	CurrentVersion int64
+	Normalize      func(*ioriv1.ApplicationSpec, int64) (spec.Normalized, error)
+}
+
+type Service struct {
+	ioriv1.UnimplementedEnvironmentServiceServer
+	repo          Repository
+	authority     access.Authority
+	registration  Registration
+	manifests     ManifestChecker
+	routes        RouteAuthority
+	bindings      BindingAuthority
+	preconditions *PreconditionKeys
+	rules         SpecRules
+	reservations  *reservations
+	confirmation  *confirmation
+	catalog       *catalog
+	history       *history
+	audit         *audit
+	assignments   *assignments
+	barriers      *assignmentBarriers
+	statuses      *statusReports
+	vault         *vaultResources
+	requestQuota  RequestQuota
+}
+
+func New(repo Repository, authority access.Authority, registration Registration, manifests ManifestChecker, keys *PreconditionKeys, rules SpecRules) (*Service, error) {
+	if repo == nil || authority == nil || registration == nil || manifests == nil || keys == nil || rules.CurrentVersion < 1 || rules.Normalize == nil {
+		return nil, errors.New("deployment service requires storage, authorities, precondition keys, and versioned spec rules")
+	}
+	return &Service{repo: repo, authority: authority, registration: registration, manifests: manifests, preconditions: keys, rules: rules}, nil
+}
+
+type attemptKey struct{}
+
+type attempt struct {
+	actor          access.Actor
+	requestID      string
+	idempotencyKey string
+	surface        string
+}
+
+func WithAttempt(ctx context.Context, actor access.Actor, requestID, key, surface string) context.Context {
+	ctx = access.WithTraceID(ctx, requestID)
+	return context.WithValue(ctx, attemptKey{}, attempt{actor, requestID, key, surface})
+}
+
+func publicAttempt(ctx context.Context) (attempt, error) {
+	caller, ok := ctx.Value(attemptKey{}).(attempt)
+	if !ok || caller.actor.SubjectID == "" || caller.actor.ClientID == "" {
+		return attempt{}, apierror.Authentication()
+	}
+	if caller.surface != store.PublicAudience {
+		return attempt{}, apierror.NotFound()
+	}
+	return caller, nil
+}
+
+func publicMutationAttempt(ctx context.Context) (attempt, error) {
+	caller, err := publicAttempt(ctx)
+	if err == nil && !idempotencyPattern.MatchString(caller.idempotencyKey) {
+		err = apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/idempotencyKey", "FORMAT", "provide a valid idempotency key")
+	}
+	return caller, err
+}
+
+func (a attempt) ownerAccount(targetAccount string) string {
+	if a.actor.AccountID != "" {
+		return a.actor.AccountID
+	}
+	// The pinned interactive profile binds the user but omits an active
+	// Account claim. Its effective scope is the authoritatively resolved target.
+	return targetAccount
+}
+
+func (s *Service) checkAccess(ctx context.Context, caller attempt, object, relation, visibleRelation string) error {
+	allowed, err := s.authority.Check(ctx, caller.actor, object, relation)
+	if err != nil {
+		return authorityErrorFrom(err, apierror.SourceKaname)
+	}
+	if allowed {
+		return nil
+	}
+	if visibleRelation != "" {
+		visible, err := s.authority.Check(ctx, caller.actor, object, visibleRelation)
+		if err != nil {
+			return authorityErrorFrom(err, apierror.SourceKaname)
+		}
+		if visible {
+			return apierror.Forbidden()
+		}
+	}
+	return apierror.NotFound()
+}
+
+func (s *Service) authorizedEnvironment(ctx context.Context, caller attempt, id, relation string, reportWriteProblems bool) (store.Environment, error) {
+	if !environmentIDPattern.MatchString(id) {
+		return store.Environment{}, apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/environmentId", "FORMAT", "invalid environment ID")
+	}
+	var visibleRelation string
+	if reportWriteProblems {
+		visibleRelation = readEnvironment
+	}
+	decision := s.checkAccess(ctx, caller, "iori_environment:"+id, relation, visibleRelation)
+	if decision != nil && status.Code(decision) != codes.PermissionDenied {
+		return store.Environment{}, decision
+	}
+	env, err := s.repo.GetEnvironment(ctx, id)
+	if err != nil {
+		return store.Environment{}, storageError(err)
+	}
+	if !env.Confirmed && (!reportWriteProblems || decision != nil) {
+		return store.Environment{}, apierror.NotFound()
+	}
+	registered, err := s.registration.Confirmed(ctx, env.Address)
+	if err != nil {
+		return store.Environment{}, authorityError(err)
+	}
+	if !registered {
+		return store.Environment{}, apierror.NotFound()
+	}
+	if !env.Confirmed {
+		return store.Environment{}, apierror.Detail(codes.FailedPrecondition, "PROVISIONING_INCOMPLETE",
+			"environment registration is incomplete", "complete_registration", false)
+	}
+	return env, decision
+}
+
+func (s *Service) Get(ctx context.Context, request *ioriv1.GetEnvironmentRequest) (*ioriv1.EnvironmentView, error) {
+	caller, err := publicAttempt(ctx)
+	if err != nil {
+		return nil, err
+	}
+	env, err := s.authorizedEnvironment(ctx, caller, request.GetEnvironmentId(), readEnvironment, false)
+	if err != nil {
+		if s.catalog != nil && status.Code(err) == codes.NotFound {
+			return s.readEnvironmentDraft(ctx, caller, request.GetEnvironmentId())
+		}
+		return nil, err
+	}
+	if err := s.chargeRequest(ctx, caller, env.Address, false); err != nil {
+		return nil, err
+	}
+	env, current, err := s.repo.ReadEnvironment(ctx, env.Address)
+	if err != nil {
+		return nil, storageError(err)
+	}
+	if !env.Confirmed {
+		return nil, apierror.NotFound()
+	}
+	result := &ioriv1.EnvironmentView{
+		Environment: environmentMessage(env),
+		SpecState:   proto.String("absent"),
+	}
+	var revision int64
+	if current != nil {
+		revision = current.Revision
+		result.SpecState = proto.String("present")
+		result.Current, err = snapshotMessage(current)
+		if err != nil {
+			return nil, apierror.Internal()
+		}
+	}
+	key, err := s.preconditions.sign(env.Address, revision)
+	if err != nil {
+		return nil, apierror.Internal()
+	}
+	result.WritePrecondition = proto.String(key)
+	return result, nil
+}
+
+func (s *Service) readEnvironmentDraft(ctx context.Context, caller attempt, id string) (*ioriv1.EnvironmentView, error) {
+	env, err := s.repo.GetEnvironment(ctx, id)
+	if err != nil {
+		return nil, storageError(err)
+	}
+	if env.Confirmed {
+		return nil, apierror.NotFound()
+	}
+	allowed, err := s.authorizedApplicationDraftEnvironment(ctx, caller, env)
+	if err != nil {
+		return nil, err
+	}
+	if !allowed {
+		return nil, apierror.NotFound()
+	}
+	if err := s.chargeRequest(ctx, caller, env.Address, false); err != nil {
+		return nil, err
+	}
+	env, _, err = s.repo.ReadEnvironment(ctx, env.Address)
+	if err != nil {
+		return nil, storageError(err)
+	}
+	if env.Confirmed {
+		return nil, apierror.NotFound()
+	}
+	return &ioriv1.EnvironmentView{Environment: environmentMessage(env)}, nil
+}
+
+func (s *Service) ValidateSpec(ctx context.Context, request *ioriv1.ValidateSpecRequest) (*ioriv1.ValidateSpecReply, error) {
+	caller, err := publicAttempt(ctx)
+	if err != nil {
+		return nil, err
+	}
+	env, err := s.authorizedEnvironment(ctx, caller, request.GetEnvironmentId(), writeSpec, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.chargeRequest(ctx, caller, env.Address, false); err != nil {
+		return nil, err
+	}
+	normalized, usableUntil, validationErr := s.validateSpec(ctx, caller.actor, env, request.GetSpec(), ioriv1.EnvironmentService_ValidateSpec_FullMethodName, "")
+	if validationErr != nil && status.Code(validationErr) != codes.FailedPrecondition {
+		return nil, validationErr
+	}
+	current, err := s.repo.GetEnvironment(ctx, env.Address.EnvironmentID)
+	if err != nil {
+		return nil, storageError(err)
+	}
+	if !current.Confirmed || current.Address != env.Address || current.TrustedBuild != env.TrustedBuild ||
+		current.TrustedBuildGeneration != env.TrustedBuildGeneration ||
+		!slices.Equal(current.Platforms, env.Platforms) || proofExpired(usableUntil) {
+		return nil, apierror.Dependency()
+	}
+	if validationErr != nil {
+		return nil, validationErr
+	}
+	return &ioriv1.ValidateSpecReply{Valid: proto.Bool(true), NormalizationVersion: s.rules.CurrentVersion, Spec: normalized.Spec}, nil
+}
+
+func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRequest) (*operation.Operation, error) {
+	caller, err := publicMutationAttempt(ctx)
+	if err != nil {
+		return nil, err
+	}
+	env, err := s.authorizedEnvironment(ctx, caller, request.GetEnvironmentId(), writeSpec, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.chargeRequest(ctx, caller, env.Address, true); err != nil {
+		return nil, err
+	}
+	input := request.GetInput()
+	ownerAccount := caller.ownerAccount(env.Address.AccountID)
+	existing, err := s.repo.FindReceipt(ctx, env.Address, caller.actor.SubjectID, caller.idempotencyKey, ownerAccount)
+	if err != nil {
+		return nil, storageError(err)
+	}
+	if existing != nil {
+		if err := s.compareReceipt(env.Address, input, existing); err != nil {
+			return nil, err
+		}
+		return operationMessage(existing)
+	}
+
+	proposed, prepareErr := s.prepare(ctx, caller.actor, env, input)
+	// A dependency can reject the caller after initial authorization. A
+	// receipt committed by another attempt cannot override that rejection.
+	if status.Code(prepareErr) == codes.Unauthenticated {
+		return nil, prepareErr
+	}
+	kind, _, _ := strings.Cut(caller.actor.SubjectID, ":")
+	receipt, err := s.repo.Replace(ctx, store.ReplaceRequest{
+		Address: env.Address, SubjectID: caller.actor.SubjectID, ClientID: caller.actor.ClientID, SubjectKind: kind,
+		OwnerAccountID: ownerAccount,
+		Key:            caller.idempotencyKey, OperationID: ids.NewID("ior"), RequestID: caller.requestID,
+		ExpectedPlatforms: env.Platforms, ExpectedTrustedBuild: env.TrustedBuild,
+		ExpectedTrustedBuildGeneration: env.TrustedBuildGeneration, ExpectedTrustedBuildPolicyDigest: env.TrustedBuildPolicyDigest,
+	}, func(_ *store.Snapshot, currentReceipt *store.Receipt) (store.Decision, error) {
+		if currentReceipt != nil {
+			return store.Decision{}, s.compareReceipt(env.Address, input, currentReceipt)
+		}
+		return proposed, prepareErr
+	})
+	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) && apierror.SourceOf(prepareErr) != "" {
+			// The receipt lookup remains mandatory to recover a concurrent
+			// commit. A spent request budget cannot yield such a receipt.
+			return nil, prepareErr
+		}
+		var binding *store.VaultBindingUnavailableError
+		if errors.As(err, &binding) {
+			for i, component := range input.GetSpec().GetComponents() {
+				for j, ref := range component.GetBindings() {
+					if ref.GetKind() == binding.Kind && ref.GetRef().GetId() == binding.ItemID &&
+						ref.GetRef().GetVersion() == binding.Version && ref.GetKey() == binding.Key {
+						return nil, bindingUnavailable(fmt.Sprintf("/spec/components/%d/bindings/%d", i, j))
+					}
+				}
+			}
+			return nil, apierror.Dependency()
+		}
+		var conflict *store.RunKeyConflictError
+		if errors.As(err, &conflict) {
+			for index, component := range input.GetSpec().GetComponents() {
+				if component.GetComponentId() == conflict.ComponentID {
+					return nil, apierror.Field(codes.FailedPrecondition, "RUN_KEY_CONFLICT",
+						fmt.Sprintf("/spec/components/%d/runKey", index), "CONFLICT", "job run key has a different definition or has been replaced")
+				}
+			}
+			return nil, apierror.Dependency()
+		}
+		return nil, storageError(err)
+	}
+	return operationMessage(receipt)
+}
+
+func (s *Service) prepare(ctx context.Context, actor access.Actor, env store.Environment, input *ioriv1.ReplaceSpecInput) (store.Decision, error) {
+	base, valid := s.preconditions.open(input.GetWritePrecondition(), env.Address)
+	if !valid {
+		return store.Decision{}, apierror.Field(codes.InvalidArgument, "INVALID_PRECONDITION", "/writePrecondition", "FORMAT", "invalid write precondition")
+	}
+	normalized, usableUntil, err := s.validateSpec(ctx, actor, env, input.GetSpec(), ioriv1.EnvironmentService_ReplaceSpec_FullMethodName, "/spec")
+	if err != nil {
+		return store.Decision{}, err
+	}
+	return store.Decision{
+		ExpectedRevision: base,
+		Snapshot: &store.Snapshot{
+			NormalizationVersion: s.rules.CurrentVersion, Digest: normalized.Digest, Spec: normalized.JSON,
+			ComponentFingerprints: normalized.ComponentFingerprints,
+		},
+		RequestHash: comparisonHash(base, normalized.JSON), RuleVersion: s.rules.CurrentVersion,
+		TrustedBuildUsableUntil: usableUntil,
+	}, nil
+}
+
+func (s *Service) validateSpec(ctx context.Context, actor access.Actor, env store.Environment, input *ioriv1.ApplicationSpec, rpc, prefix string) (spec.Normalized, time.Time, error) {
+	normalized, err := s.rules.Normalize(input, s.rules.CurrentVersion)
+	if err != nil {
+		return spec.Normalized{}, time.Time{}, specError(err, prefix)
+	}
+	usableUntil, err := s.checkImages(ctx, env, input, normalized.Spec, prefix)
+	if err != nil {
+		return spec.Normalized{}, time.Time{}, err
+	}
+	if err := s.checkRouteReferences(ctx, actor, env.Address, input, normalized.Spec, rpc, prefix); err != nil {
+		return spec.Normalized{}, time.Time{}, err
+	}
+	if err := s.checkBindingReferences(ctx, actor, env.Address, input, rpc, prefix); err != nil {
+		return spec.Normalized{}, time.Time{}, err
+	}
+	if proofExpired(usableUntil) {
+		return spec.Normalized{}, time.Time{}, apierror.Dependency()
+	}
+	return normalized, usableUntil, nil
+}
+
+func (s *Service) compareReceipt(address store.Address, input *ioriv1.ReplaceSpecInput, receipt *store.Receipt) error {
+	base, valid := s.preconditions.open(input.GetWritePrecondition(), address)
+	normalized, err := s.rules.Normalize(input.GetSpec(), receipt.RuleVersion)
+	var violation *spec.Violation
+	if err != nil && !errors.As(err, &violation) {
+		return apierror.Dependency()
+	}
+	if !valid || err != nil || !bytes.Equal(receipt.RequestHash, comparisonHash(base, normalized.JSON)) {
+		return apierror.Detail(codes.Aborted, "IDEMPOTENCY_CONFLICT", "idempotency key refers to another request", "use_new_key", false)
+	}
+	return nil
+}
+
+func comparisonHash(base int64, canonical []byte) []byte {
+	hash := sha256.New()
+	_, _ = hash.Write([]byte("iori/replace-spec/v1\x00" + strconv.FormatInt(base, 10) + "\x00"))
+	_, _ = hash.Write(canonical)
+	return hash.Sum(nil)
+}
+
+func (s *Service) checkImages(ctx context.Context, env store.Environment, original, normalized *ioriv1.ApplicationSpec, prefix string) (time.Time, error) {
+	component, usableUntil, err := s.manifests.CheckWithEvidence(ctx, env, normalized)
+	if err != nil {
+		return time.Time{}, apierror.DependencyFor(apierror.SourceOCIResolver, err)
+	}
+	if component == "" {
+		proofRequired := env.TrustedBuild != (store.TrustedBuildPolicy{})
+		hasProof := !usableUntil.IsZero()
+		if proofRequired != hasProof || proofExpired(usableUntil) {
+			return time.Time{}, apierror.Dependency()
+		}
+		return usableUntil, nil
+	}
+	for i, candidate := range original.Components {
+		if candidate.ComponentId == component {
+			return time.Time{}, apierror.Field(codes.FailedPrecondition, "IMAGE_UNAVAILABLE_TO_TARGET",
+				fmt.Sprintf("%s/components/%d/image", prefix, i), "NOT_AVAILABLE", "image is unavailable for this environment")
+		}
+	}
+	return time.Time{}, apierror.Dependency()
+}
+
+func proofExpired(usableUntil time.Time) bool {
+	return !usableUntil.IsZero() && !time.Now().Before(usableUntil)
+}
+
+func environmentMessage(env store.Environment) *ioriv1.Environment {
+	registration := "pending"
+	if env.Confirmed {
+		registration = "confirmed"
+	}
+	return &ioriv1.Environment{
+		Id: env.Address.EnvironmentID, AccountId: env.Address.AccountID, ProjectId: env.Address.ProjectID,
+		ApplicationId: env.Address.ApplicationID, Name: env.Name, Registration: registration,
+		CreatedAt: timestamppb.New(env.CreatedAt.Truncate(time.Second)),
+	}
+}
+
+func snapshotMessage(snapshot *store.Snapshot) (*ioriv1.SpecSnapshot, error) {
+	spec := new(ioriv1.ApplicationSpec)
+	if err := protojson.Unmarshal(snapshot.Spec, spec); err != nil {
+		return nil, err
+	}
+	fingerprints := make([]*ioriv1.ComponentFingerprint, 0, len(snapshot.ComponentFingerprints))
+	for id, digest := range snapshot.ComponentFingerprints {
+		fingerprints = append(fingerprints, &ioriv1.ComponentFingerprint{ComponentId: id, Fingerprint: digest})
+	}
+	slices.SortFunc(fingerprints, func(a, b *ioriv1.ComponentFingerprint) int {
+		return strings.Compare(a.ComponentId, b.ComponentId)
+	})
+	return &ioriv1.SpecSnapshot{
+		Revision: snapshot.Revision, CreatedAt: timestamppb.New(snapshot.CreatedAt),
+		SpecDigest: snapshot.Digest, NormalizationVersion: snapshot.NormalizationVersion,
+		Spec: spec, ComponentFingerprints: fingerprints,
+	}, nil
+}
+
+func specError(err error, prefix string) error {
+	var violation *spec.Violation
+	if errors.As(err, &violation) {
+		return apierror.Field(codes.InvalidArgument, "SPEC_INVALID", prefix+violation.Field, violation.Reason, violation.Description)
+	}
+	return apierror.Internal()
+}
+
+func storageError(err error) error {
+	switch {
+	case apierror.SourceOf(err) != "":
+		return apierror.DependencyFor("", err)
+	case errors.Is(err, store.ErrNotFound):
+		return apierror.NotFound()
+	case errors.Is(err, store.ErrRevisionConflict):
+		return apierror.Detail(codes.Aborted, "SPEC_CONFLICT", "environment revision changed", "reread_target", false)
+	case errors.Is(err, store.ErrRouteRetirementLimit):
+		return apierror.Detail(codes.ResourceExhausted, "RESOURCE_LIMIT", "route retirement limit reached", "contact_operator", false)
+	case errors.Is(err, store.ErrProfileChanged), errors.Is(err, store.ErrManifestEvidenceExpired), errors.Is(err, store.ErrCatalogDeadline),
+		errors.Is(err, store.ErrTrustedBuildTransition), errors.Is(err, store.ErrTrustedBuildOwnerFences):
+		return apierror.Dependency()
+	case errors.Is(err, store.ErrWALUnavailable), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return postgresDependency(err)
+	default:
+		if classified := apierror.Exposed(err); classified != nil {
+			return classified
+		}
+		return postgresDependency(err)
+	}
+}
+
+func postgresDependency(err error) error {
+	if errors.Is(err, store.ErrWALAuthorityUnavailable) {
+		return apierror.DependencyFor(apierror.SourceWALAuthority, err)
+	}
+	var pgError *pgconn.PgError
+	if errors.As(err, &pgError) && pgError.Code == "53100" {
+		return apierror.DependencyFor(apierror.SourceStorageCapacity, err)
+	}
+	return apierror.DependencyFor(apierror.SourcePostgreSQL, err)
+}
+
+func authorityError(err error) error {
+	return authorityErrorFrom(err, "")
+}
+
+func authorityErrorFrom(err error, source apierror.DependencySource) error {
+	if apierror.SourceOf(err) != "" {
+		return apierror.DependencyFor(source, err)
+	}
+	if errors.Is(err, access.ErrUnauthenticated) {
+		return apierror.Authentication()
+	}
+	if source == "" {
+		return apierror.Dependency()
+	}
+	return apierror.DependencyFor(source, err)
+}

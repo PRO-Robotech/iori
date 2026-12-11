@@ -482,6 +482,7 @@ paths:
       - F11
       x-acceptance-case: V11
       parameters:
+      - $ref: '#/components/parameters/VaultBearer'
       - $ref: '#/components/parameters/environment_id'
       requestBody:
         required: true
@@ -535,6 +536,7 @@ paths:
       x-acceptance-case: V12
       x-operation-response: kacho.cloud.iori.v1.ReplaceSpecReceipt
       parameters:
+      - $ref: '#/components/parameters/VaultBearer'
       - $ref: '#/components/parameters/environment_id'
       - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -906,6 +908,7 @@ paths:
         в Kaname подтверждается отдельно.
       x-operation-response: kacho.cloud.iori.v1.VaultItemMutationReceipt
       parameters:
+      - $ref: '#/components/parameters/VaultBearer'
       - $ref: '#/components/parameters/IdempotencyKey'
       x-sensitive-request-fields:
       - values
@@ -1015,6 +1018,7 @@ paths:
         которые уже ссылаются декларации, сохраняют свою идентичность.
       x-operation-response: kacho.cloud.iori.v1.VaultItemMutationReceipt
       parameters:
+      - $ref: '#/components/parameters/VaultBearer'
       - $ref: '#/components/parameters/secret_id'
       - $ref: '#/components/parameters/IdempotencyKey'
       x-sensitive-request-fields:
@@ -1084,6 +1088,7 @@ paths:
         VAULT_ITEM_IN_USE. Хранение исторических версий следует политике Vault.
       x-operation-response: kacho.cloud.iori.v1.VaultItemMutationReceipt
       parameters:
+      - $ref: '#/components/parameters/VaultBearer'
       - $ref: '#/components/parameters/secret_id'
       - $ref: '#/components/parameters/expectedVersionQuery'
       - $ref: '#/components/parameters/IdempotencyKey'
@@ -1145,6 +1150,7 @@ paths:
         указанной версии. Решение и доступ к версии проверяются заново при каждом чтении. Значения исключены из
         журналов, аудита и квитанций.
       parameters:
+      - $ref: '#/components/parameters/VaultBearer'
       - $ref: '#/components/parameters/secret_id'
       requestBody:
         required: true
@@ -1245,6 +1251,7 @@ paths:
         в Kaname подтверждается отдельно.
       x-operation-response: kacho.cloud.iori.v1.VaultItemMutationReceipt
       parameters:
+      - $ref: '#/components/parameters/VaultBearer'
       - $ref: '#/components/parameters/IdempotencyKey'
       x-sensitive-request-fields:
       - values
@@ -1317,6 +1324,7 @@ paths:
         на том же зарегистрированном объекте и ограниченное полномочие инициатора на чтение его версии в Vault.
         При отказе одной из проверок ответ закрыт целиком.
       parameters:
+      - $ref: '#/components/parameters/VaultBearer'
       - $ref: '#/components/parameters/config_id'
       - $ref: '#/components/parameters/includeValues'
       responses:
@@ -1361,6 +1369,7 @@ paths:
         которые уже ссылаются декларации, сохраняют свою идентичность.
       x-operation-response: kacho.cloud.iori.v1.VaultItemMutationReceipt
       parameters:
+      - $ref: '#/components/parameters/VaultBearer'
       - $ref: '#/components/parameters/config_id'
       - $ref: '#/components/parameters/IdempotencyKey'
       x-sensitive-request-fields:
@@ -1430,6 +1439,7 @@ paths:
         VAULT_ITEM_IN_USE. Хранение исторических версий следует политике Vault.
       x-operation-response: kacho.cloud.iori.v1.VaultItemMutationReceipt
       parameters:
+      - $ref: '#/components/parameters/VaultBearer'
       - $ref: '#/components/parameters/config_id'
       - $ref: '#/components/parameters/expectedVersionQuery'
       - $ref: '#/components/parameters/IdempotencyKey'
@@ -1478,6 +1488,15 @@ components:
       scheme: bearer
       description: Удостоверение Kaname с проверяемой актуальной действительностью и назначением токена. HTTPS обязателен.
   parameters:
+    VaultBearer:
+      in: header
+      name: X-Iori-Vault-Authorization
+      required: false
+      schema:
+        type: string
+      description: Значение Bearer с OAuth JWT Kaname для выделенной Vault-аудитории того же субъекта.
+        В профиле protected-oauth заголовок обязателен для мутаций Secret и Config, чтения значений
+        и проверки KV-ссылок в декларации.
     application_id:
       in: path
       name: application_id
@@ -1603,7 +1622,7 @@ components:
       description: Число секунд до рекомендуемого повтора, когда источник его предоставил.
   responses:
     Status400:
-      description: Ошибка формата запроса, предпосылки или курсора.
+      description: Ошибка формата запроса, предпосылки, курсора или состояния операции.
       headers:
         X-Request-Id:
           $ref: '#/components/headers/RequestId'
@@ -1684,7 +1703,7 @@ components:
             $ref: '#/components/schemas/Status415'
       x-response-producer: iori-http-edge
     Status429:
-      description: Превышена входная частота запросов.
+      description: RATE_LIMITED для исчерпанного бюджета частоты или RESOURCE_LIMIT для фиксированного предела ресурса.
       headers:
         X-Request-Id:
           $ref: '#/components/headers/RequestId'
@@ -2092,6 +2111,9 @@ components:
           properties:
             ref:
               $ref: '#/components/schemas/ConfigVersionRef'
+            envName:
+              not:
+                const: DATABASE_URL
       description: Ссылки secret и config используют ID и точную зафиксированную версию объекта Iori в Vault. database
         сохраняет ссылку своего провайдера.
     RunKey:
@@ -2532,6 +2554,23 @@ components:
           $ref: '#/components/schemas/ExternalRef'
         removedAtRevision:
           $ref: '#/components/schemas/PositiveNumber'
+    WorkloadRetirement:
+      type: object
+      additionalProperties: false
+      required:
+      - componentId
+      - componentKind
+      - removedAtRevision
+      properties:
+        componentId:
+          $ref: '#/components/schemas/Name'
+        componentKind:
+          type: string
+          enum:
+          - web
+          - worker
+        removedAtRevision:
+          $ref: '#/components/schemas/PositiveNumber'
     ControllerTarget:
       type: object
       additionalProperties: false
@@ -2566,6 +2605,13 @@ components:
           pattern: ^sha256:[0-9a-f]{64}$
         current:
           $ref: '#/components/schemas/SpecSnapshot'
+        workloadRetirements:
+          type: array
+          maxItems: 128
+          items:
+            $ref: '#/components/schemas/WorkloadRetirement'
+        moreWorkloadRetirements:
+          type: boolean
       allOf:
       - if:
           properties:
@@ -2751,6 +2797,7 @@ components:
           - JOB_FAILED
           - JOB_OUTCOME_UNKNOWN
           - ROUTE_RETIREMENT_PENDING
+          - WORKLOAD_RETIREMENT_PENDING
           - CONTROLLER_FAILURE
           - CAUSE_UNKNOWN
         componentId:
@@ -3005,6 +3052,21 @@ components:
               maxItems: 0
             unattributedDestinationCount:
               const: 0
+    WorkloadRetirementObservation:
+      type: object
+      additionalProperties: false
+      required:
+      - componentId
+      - removedAtRevision
+      - placementSnapshotId
+      properties:
+        componentId:
+          $ref: '#/components/schemas/Name'
+        removedAtRevision:
+          $ref: '#/components/schemas/PositiveNumber'
+        placementSnapshotId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
     StatusReport:
       type: object
       additionalProperties: false
@@ -3048,6 +3110,11 @@ components:
             $ref: '#/components/schemas/RouteRetirementObservation'
           minItems: 0
           maxItems: 128
+        workloadRetirements:
+          type: array
+          items:
+            $ref: '#/components/schemas/WorkloadRetirementObservation'
+          maxItems: 64
     StatusReceipt:
       type: object
       additionalProperties: false
@@ -3529,7 +3596,6 @@ components:
       additionalProperties: false
       required:
       - eventId
-      - operationId
       - requestId
       - eventAt
       - subjectId
@@ -3569,6 +3635,9 @@ components:
           - CreateConfig
           - UpdateConfig
           - DeleteConfig
+          - ReadSecretValue
+          - ReadConfigValues
+          - CloseVaultIntent
         outcome:
           type: string
           enum:
@@ -3585,12 +3654,22 @@ components:
           - created
           - updated
           - deleted
+          - closed
         address:
           $ref: '#/components/schemas/EnvironmentAddress'
         revision:
           $ref: '#/components/schemas/PositiveNumber'
         assignmentGeneration:
           $ref: '#/components/schemas/PositiveNumber'
+      if:
+        properties:
+          action:
+            enum: [ReadSecretValue, ReadConfigValues]
+      then:
+        not:
+          required: [operationId]
+      else:
+        required: [operationId]
     ListAuditEventsResponse:
       type: object
       additionalProperties: false
@@ -3971,7 +4050,6 @@ components:
             type: object
             additionalProperties: false
             required:
-            - field
             - description
             - reason
             properties:
@@ -3979,7 +4057,7 @@ components:
                 type: string
                 maxLength: 256
                 pattern: ^(?:/[^\r\n]*)?$
-                description: JSON Pointer в теле запроса.
+                description: JSON Pointer к полю запроса. Пустой или опущенный указатель относится ко всему вводу.
               description:
                 type: string
                 maxLength: 512
@@ -4299,9 +4377,7 @@ components:
     VaultItemKey:
       type: string
       pattern: ^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$
-      not:
-        pattern: ^__iori_
-      description: Имя пользовательского ключа. Префикс __iori_ зарезервирован для служебных маркеров.
+      description: Имя пользовательского ключа. Служебные маркеры Vault используют префикс _iori_operation_, недопустимый в имени пользовательского ключа.
     VaultItemValues:
       type: object
       minProperties: 1
@@ -4607,18 +4683,33 @@ x-shared-operation-service:
     rpc: Get
     result: corelib.operation.Operation
     errors:
+      '400': {$ref: '#/components/responses/Status400', reasons: [BAD_REQUEST, INVALID_BODY]}
       '401': {$ref: '#/components/responses/Status401'}
       '404': {$ref: '#/components/responses/Status404', reason: TARGET_NOT_FOUND}
+      '413': {$ref: '#/components/responses/Status413', reason: PAYLOAD_TOO_LARGE}
+      '415': {$ref: '#/components/responses/Status415', reason: UNSUPPORTED_MEDIA_TYPE}
+      '429': {$ref: '#/components/responses/Status429', reason: RATE_LIMITED}
+      '500': {$ref: '#/components/responses/Status500', reason: INTERNAL}
       '503': {$ref: '#/components/responses/Status503', reason: DEPENDENCY_UNAVAILABLE}
   - method: POST
     path: /operations/{operation_id}:cancel
     rpc: Cancel
     errors:
-      '400': {$ref: '#/components/responses/Status400', reason: OPERATION_TERMINAL}
+      '400': {$ref: '#/components/responses/Status400', reasons: [BAD_REQUEST, INVALID_BODY, OPERATION_TERMINAL]}
       '401': {$ref: '#/components/responses/Status401'}
       '404': {$ref: '#/components/responses/Status404', reason: TARGET_NOT_FOUND}
+      '413': {$ref: '#/components/responses/Status413', reason: PAYLOAD_TOO_LARGE}
+      '415': {$ref: '#/components/responses/Status415', reason: UNSUPPORTED_MEDIA_TYPE}
+      '429': {$ref: '#/components/responses/Status429', reason: RATE_LIMITED}
+      '500': {$ref: '#/components/responses/Status500', reason: INTERNAL}
       '503': {$ref: '#/components/responses/Status503', reason: DEPENDENCY_UNAVAILABLE}
   outcomes:
+    BAD_REQUEST:
+      grpcCode: 3
+      metadata: {nextAction: fix_input, retryable: 'false'}
+      invalidOperationId:
+        message: invalid operation ID
+        fieldViolation: {field: /operationId, reason: FORMAT, description: invalid operation ID}
     OPERATION_TERMINAL:
       grpcCode: 9
       message: operation is already complete
@@ -4627,6 +4718,11 @@ x-shared-operation-service:
       grpcCode: 5
       message: target not found
       metadata: {nextAction: choose_context, retryable: 'false'}
+    RATE_LIMITED:
+      grpcCode: 8
+      message: request rate limit exceeded
+      metadata: {nextAction: retry_same_request, retryable: 'true'}
+      retry: HTTP передаёт Retry-After в секундах, приватный gRPC передаёт google.rpc.RetryInfo.
   privateRpc:
   - Get
   - Cancel

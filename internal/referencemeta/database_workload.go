@@ -1,0 +1,283 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package referencemeta
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/gowebpki/jcs"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/vaultinput"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+)
+
+// DatabaseWorkloadPath is the external database owner's runtime metadata endpoint.
+const DatabaseWorkloadPath = "/v1/read-workload-database-bindings"
+
+const (
+	databaseWorkloadVersion     = 1
+	databaseWorkloadItems       = 32
+	databaseWorkloadRequestMax  = 32 << 10
+	databaseWorkloadResponseMax = 128 << 10
+	databaseWorkloadBudget      = 3 * time.Second
+	databaseWorkloadTTL         = 3 * time.Second
+	databaseWorkloadClockSkew   = 5 * time.Second
+)
+
+// DatabaseWorkloadConfig pins the owner and the external Vault KV v2 mounts
+// where it may resolve references. Vault is the primary observation endpoint.
+type DatabaseWorkloadConfig struct {
+	InstallationID string
+	Vault          vaultkv.Endpoint
+	Mounts         []string
+	Owner          ownerhttp.Config
+}
+
+// DatabaseWorkloadSelector identifies a logical database binding from the
+// sealed plan. Version belongs to the database owner and is opaque to Iori.
+type DatabaseWorkloadSelector struct {
+	Slot     string `json:"slot"`
+	SourceID string `json:"sourceId"`
+	Version  string `json:"version"`
+	Key      string `json:"key"`
+}
+
+type DatabaseWorkloadQuery struct {
+	Scope            workloaddelivery.Scope     `json:"scope"`
+	ServiceAccountID string                     `json:"serviceAccountId"`
+	ClientID         string                     `json:"clientId"`
+	Selectors        []DatabaseWorkloadSelector `json:"selectors"`
+}
+
+// DatabaseWorkloadBinding carries the owner's applied mapping and its stable
+// durable source witness. The caller compares the physical reference to the
+// sealed plan before granting access.
+type DatabaseWorkloadBinding struct {
+	Selector       DatabaseWorkloadSelector
+	Vault          vaultkv.Endpoint
+	Reference      workloaddelivery.Reference
+	SourceRevision string
+	SourceDigest   string
+}
+
+// DatabaseWorkloadClient obtains authoritative runtime metadata over a separate
+// TLS 1.3 mTLS channel. The external responder verifies the caller role, selects
+// the mapping from its durable live registry, and authorizes the installed
+// workload identity for every exact selector. This channel carries metadata.
+// The request contains version, requestId and query. The canonical response
+// echoes version and requestId, binds the SHA-256 digest of the exact request,
+// and includes UTC measuredAt, readAt, expiresAt and one result per selector.
+type DatabaseWorkloadClient struct {
+	installation string
+	vault        vaultkv.Endpoint
+	mounts       []string
+	owner        *ownerhttp.Client
+	timeout      time.Duration
+}
+
+func NewDatabaseWorkloadClient(cfg DatabaseWorkloadConfig) (*DatabaseWorkloadClient, error) {
+	if !jwsv1.ValidID(cfg.InstallationID) || cfg.Vault.AuthMode != vaultkv.AuthProtectedOAuth || cfg.Vault.Validate() != nil ||
+		(cfg.Owner.Path != "" && cfg.Owner.Path != DatabaseWorkloadPath) ||
+		cfg.Owner.Timeout < 0 || cfg.Owner.Timeout > databaseWorkloadBudget {
+		return nil, errInvalidConfig
+	}
+	ownerOrigin, err := ioriclient.NormalizeOrigin(cfg.Owner.Origin)
+	vaultOrigin, vaultErr := ioriclient.NormalizeOrigin(cfg.Vault.Origin)
+	if err != nil || vaultErr != nil || ownerOrigin != cfg.Owner.Origin || vaultOrigin != cfg.Vault.Origin || ownerOrigin == vaultOrigin ||
+		len(cfg.Mounts) == 0 || !workloaddelivery.ValidDatabaseMounts(cfg.Vault, cfg.Mounts) {
+		return nil, errInvalidConfig
+	}
+	if cfg.Owner.Timeout == 0 {
+		cfg.Owner.Timeout = databaseWorkloadBudget
+	}
+	cfg.Owner.Path = DatabaseWorkloadPath
+	cfg.Owner.MinTLSVersion = tls.VersionTLS13
+	cfg.Owner.RequestLimit, cfg.Owner.ResponseLimit = databaseWorkloadRequestMax, databaseWorkloadResponseMax
+	owner, err := ownerhttp.New(cfg.Owner)
+	if err != nil {
+		return nil, errInvalidConfig
+	}
+	return &DatabaseWorkloadClient{installation: cfg.InstallationID, vault: cfg.Vault, mounts: slices.Clone(cfg.Mounts),
+		owner: owner, timeout: cfg.Owner.Timeout}, nil
+}
+
+// ReadWorkloadBindings returns a complete set in selector order. A complete,
+// fresh, authoritative denial returns nil with no error. An unverified
+// response returns an error with no facts.
+func (c *DatabaseWorkloadClient) ReadWorkloadBindings(ctx context.Context, query DatabaseWorkloadQuery) ([]DatabaseWorkloadBinding, error) {
+	if c == nil || c.owner == nil || ctx == nil || ctx.Err() != nil || !c.acceptsWorkloadBindings(query) {
+		return nil, access.ErrUnavailable
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	id, err := uuid.NewRandom()
+	if err != nil {
+		return nil, access.ErrUnavailable
+	}
+	request := databaseWorkloadRequest{Version: databaseWorkloadVersion, RequestID: id.String(), Query: query}
+	body, err := encodeDatabaseWorkload(request)
+	if err != nil || ctx.Err() != nil {
+		return nil, access.ErrUnavailable
+	}
+	started := time.Now()
+	raw, err := c.owner.Post(ctx, body)
+	if err != nil || ctx.Err() != nil {
+		return nil, access.ErrUnavailable
+	}
+	defer clear(raw)
+	result, err := c.decodeWorkloadBindings(raw, request, databaseWorkloadDigest(body), started)
+	if ctx.Err() != nil {
+		return nil, access.ErrUnavailable
+	}
+	return result, err
+}
+
+func (c *DatabaseWorkloadClient) acceptsWorkloadBindings(query DatabaseWorkloadQuery) bool {
+	if !query.Scope.Valid() || query.Scope.InstallationID != c.installation || query.Scope.VaultNamespace != c.vault.Namespace ||
+		!jwsv1.ValidID(query.ServiceAccountID) || !jwsv1.ValidID(query.ClientID) ||
+		len(query.Selectors) == 0 || len(query.Selectors) > databaseWorkloadItems {
+		return false
+	}
+	seen := make(map[string]struct{}, len(query.Selectors))
+	for _, selector := range query.Selectors {
+		if !envName.MatchString(selector.Slot) || !opaqueID.MatchString(selector.SourceID) || !opaqueID.MatchString(selector.Version) || !vaultinput.ValidKey(selector.Key) {
+			return false
+		}
+		if _, exists := seen[selector.Slot]; exists {
+			return false
+		}
+		seen[selector.Slot] = struct{}{}
+	}
+	return true
+}
+
+type databaseWorkloadRequest struct {
+	Version   int                   `json:"version"`
+	RequestID string                `json:"requestId"`
+	Query     DatabaseWorkloadQuery `json:"query"`
+}
+
+type databaseWorkloadResponse struct {
+	Version       int                    `json:"version"`
+	RequestID     string                 `json:"requestId"`
+	RequestDigest string                 `json:"requestDigest"`
+	MeasuredAt    time.Time              `json:"measuredAt"`
+	ReadAt        time.Time              `json:"readAt"`
+	ExpiresAt     time.Time              `json:"expiresAt"`
+	Items         []databaseWorkloadItem `json:"items"`
+}
+
+type databaseWorkloadItem struct {
+	Selector DatabaseWorkloadSelector `json:"selector"`
+	Result   string                   `json:"result"`
+	Binding  *databaseWorkloadBinding `json:"binding,omitempty"`
+}
+
+type databaseWorkloadBinding struct {
+	Vault          databaseWorkloadVault      `json:"vault"`
+	Reference      workloaddelivery.Reference `json:"reference"`
+	SourceRevision string                     `json:"sourceRevision"`
+	SourceDigest   string                     `json:"sourceDigest"`
+}
+
+type databaseWorkloadVault struct {
+	Origin    string           `json:"origin"`
+	JWTMount  string           `json:"jwtMount"`
+	KVMount   string           `json:"kvMount"`
+	Namespace string           `json:"namespace"`
+	AuthMode  vaultkv.AuthMode `json:"authMode"`
+}
+
+func encodeDatabaseWorkload(value any) ([]byte, error) {
+	jsonBody, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	return jcs.Transform(jsonBody)
+}
+
+func databaseWorkloadDigest(raw []byte) string {
+	return fmt.Sprintf("sha256:%x", sha256.Sum256(raw))
+}
+
+func (c *DatabaseWorkloadClient) decodeWorkloadBindings(raw []byte, request databaseWorkloadRequest, digest string,
+	started time.Time,
+) ([]DatabaseWorkloadBinding, error) {
+	var reply databaseWorkloadResponse
+	if len(raw) > databaseWorkloadResponseMax || !jwsv1.DecodeCanonical(raw, &reply) || reply.Version != request.Version ||
+		reply.RequestID != request.RequestID || reply.RequestDigest != digest ||
+		len(reply.Items) != len(request.Query.Selectors) {
+		return nil, access.ErrUnavailable
+	}
+	bindings, err := c.matchWorkloadBindings(request.Query.Selectors, reply.Items)
+	if err != nil || !reply.fresh(started, time.Now()) {
+		return nil, access.ErrUnavailable
+	}
+	return bindings, nil
+}
+
+func (reply databaseWorkloadResponse) fresh(started, completed time.Time) bool {
+	return reply.MeasuredAt.Location() == time.UTC && reply.ReadAt.Location() == time.UTC && reply.ExpiresAt.Location() == time.UTC &&
+		!reply.MeasuredAt.IsZero() && !reply.MeasuredAt.Before(started.Add(-databaseWorkloadClockSkew)) &&
+		!reply.ReadAt.Before(reply.MeasuredAt) && !reply.ReadAt.After(completed.Add(databaseWorkloadClockSkew)) &&
+		reply.ReadAt.Before(reply.ExpiresAt) && !reply.ExpiresAt.After(reply.MeasuredAt.Add(databaseWorkloadTTL)) && completed.Before(reply.ExpiresAt)
+}
+
+func (c *DatabaseWorkloadClient) matchWorkloadBindings(selectors []DatabaseWorkloadSelector, items []databaseWorkloadItem) ([]DatabaseWorkloadBinding, error) {
+	positions := make(map[DatabaseWorkloadSelector]int, len(selectors))
+	for i, selector := range selectors {
+		positions[selector] = i
+	}
+	bindings := make([]DatabaseWorkloadBinding, len(selectors))
+	denied := false
+	for _, item := range items {
+		position, found := positions[item.Selector]
+		if !found {
+			return nil, access.ErrUnavailable
+		}
+		delete(positions, item.Selector)
+		if item.Result == missingOrMismatch && item.Binding == nil {
+			denied = true
+			continue
+		}
+		if item.Result != confirmed || !c.validWorkloadBinding(item.Binding) {
+			return nil, access.ErrUnavailable
+		}
+		binding := item.Binding
+		bindings[position] = DatabaseWorkloadBinding{Selector: item.Selector, Vault: vaultkv.Endpoint(binding.Vault), Reference: binding.Reference,
+			SourceRevision: binding.SourceRevision, SourceDigest: binding.SourceDigest}
+	}
+	if denied {
+		return nil, nil
+	}
+	return bindings, nil
+}
+
+func (c *DatabaseWorkloadClient) validWorkloadBinding(binding *databaseWorkloadBinding) bool {
+	if binding == nil {
+		return false
+	}
+	endpoint := vaultkv.Endpoint(binding.Vault)
+	expected := c.vault
+	expected.KVMount = endpoint.KVMount
+	revision, err := strconv.ParseInt(binding.SourceRevision, 10, 64)
+	return slices.Contains(c.mounts, endpoint.KVMount) && endpoint == expected && binding.Reference.Valid() &&
+		strings.HasPrefix(binding.Reference.Path, endpoint.KVMount+"/data/") &&
+		err == nil && revision > 0 && strconv.FormatInt(revision, 10) == binding.SourceRevision &&
+		workloaddelivery.ValidMaterialDigest(binding.SourceDigest)
+}

@@ -1,0 +1,128 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package workloadfederation
+
+import (
+	"context"
+	"errors"
+	"slices"
+
+	"github.com/PRO-Robotech/iori/internal/deploymentrender"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+)
+
+// DeploymentPodObserver joins the installed Kubernetes LIST and point readers
+// with the independently trusted Metadata CREATE audit source.
+type DeploymentPodObserver struct {
+	namespace        string
+	namespaceUID     kubeobserve.UID
+	deployment       kubeobserve.DeploymentProvenancePin
+	list             *kubeobserve.Reader
+	pods             *kubeobserve.PodProvenanceReader
+	audit            PodCreateAuditReader
+	selector         *kubeobserve.MetadataPodCreateSelector
+	webhook, creator string
+}
+
+func NewDeploymentPodObserver(kube kubeobserve.PodProvenanceConfig, audit PodCreateAuditReader, webhook, creator string) (*DeploymentPodObserver, error) {
+	if kube.Deployment == nil || !jwsv1.ValidJTI(string(kube.NamespaceUID)) ||
+		!jwsv1.ValidApplicationID(kube.Deployment.ServiceAccountName) ||
+		!jwsv1.ValidJTI(string(kube.Deployment.ServiceAccountUID)) ||
+		!jwsv1.ValidJTI(string(kube.Deployment.UID)) || !installedApprovalReaders(audit) {
+		return nil, ErrApprovalUnavailable
+	}
+	list, err := kubeobserve.New(kube.Config)
+	if err != nil {
+		return nil, ErrApprovalUnavailable
+	}
+	pods, err := kubeobserve.NewPodProvenanceReader(kube)
+	if err != nil || !pods.SameCollection(list) {
+		return nil, ErrApprovalUnavailable
+	}
+	selector, err := kubeobserve.NewMetadataPodCreateSelector(webhook, kube.Namespace, creator)
+	if err != nil {
+		return nil, ErrApprovalUnavailable
+	}
+	return &DeploymentPodObserver{namespace: kube.Namespace, namespaceUID: kube.NamespaceUID, deployment: *kube.Deployment,
+		list: list, pods: pods, audit: audit, selector: selector, webhook: webhook, creator: creator}, nil
+}
+
+// MatchesLaunch checks that the renderer selected this exact collection and
+// Deployment. The broker also checks it before beginning projection reads.
+func (o *DeploymentPodObserver) MatchesLaunch(approved *deploymentrender.ApprovedLaunch) bool {
+	return o != nil && o.list != nil && o.list.Matches(o.namespace, approved.SelectorLabels()) &&
+		approved.IsDeployment(o.deployment.Name, string(o.deployment.UID))
+}
+
+// Observe checks the current Pod selected from the installed collection
+// against its authentic CREATE event and the independently rendered launch.
+// A missing or mismatched Pod returns nil. An uncertain read returns an error.
+func (o *DeploymentPodObserver) Observe(ctx context.Context, query ApprovalQuery, approved *deploymentrender.ApprovedLaunch,
+) (*kubeobserve.AdmittedPodProvenance, error) {
+	if ctx == nil || ctx.Err() != nil || !o.MatchesLaunch(approved) {
+		return nil, ErrApprovalUnavailable
+	}
+	if !validReviewDNS(query.PodName) || !jwsv1.ValidJTI(query.PodUID) {
+		return nil, nil
+	}
+	population, err := o.list.List(ctx)
+	if err != nil || ctx.Err() != nil {
+		return nil, ErrApprovalUnavailable
+	}
+	uid := kubeobserve.UID(query.PodUID)
+	index := slices.IndexFunc(population.Pods, func(p kubeobserve.Pod) bool { return p.Name == query.PodName && p.UID == uid })
+	if index < 0 {
+		return nil, nil
+	}
+	pod := population.Pods[index]
+	if pod.DeletionTimestamp != nil || pod.ServiceAccountName != o.deployment.ServiceAccountName {
+		return nil, nil
+	}
+	index = slices.IndexFunc(pod.OwnerReferences, func(owner kubeobserve.OwnerReference) bool { return owner.Controller })
+	if index < 0 {
+		return nil, nil
+	}
+	owner := pod.OwnerReferences[index]
+	if owner.APIVersion != "apps/v1" || owner.Kind != "ReplicaSet" || !validReviewDNS(owner.Name) || !jwsv1.ValidJTI(string(owner.UID)) {
+		return nil, nil
+	}
+	event, err := o.audit.ReadPodCreateAudit(ctx, uid)
+	defer clear(event)
+	if err != nil || ctx.Err() != nil {
+		return nil, ErrApprovalUnavailable
+	}
+	if len(event) == 0 {
+		return nil, nil
+	}
+	matched, err := o.selector.Matches(event, uid)
+	if err != nil {
+		return nil, ErrApprovalUnavailable
+	}
+	if !matched {
+		return nil, nil
+	}
+	birth, err := o.pods.VerifyAdmittedLaunch(ctx, kubeobserve.PodCreateAuditQuery{
+		WebhookName: o.webhook, Creator: o.creator,
+		PodProvenanceQuery: kubeobserve.PodProvenanceQuery{Name: query.PodName, UID: uid, Owner: owner,
+			ServiceAccountName: o.deployment.ServiceAccountName, ServiceAccountUID: o.deployment.ServiceAccountUID},
+	}, event, approved.VerifyPod)
+	if ctx.Err() != nil {
+		return nil, ErrApprovalUnavailable
+	}
+	if errors.Is(err, kubeobserve.ErrPodProvenanceMismatch) || errors.Is(err, kubeobserve.ErrPodShapeMismatch) ||
+		errors.Is(err, kubeobserve.ErrInvalidPodCreateAudit) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, ErrApprovalUnavailable
+	}
+	if birth.Pod.Namespace != o.namespace || birth.NamespaceUID != o.namespaceUID ||
+		birth.ServiceAccountUID != o.deployment.ServiceAccountUID || !approved.IsDeployment(birth.Deployment.Name, string(birth.Deployment.UID)) ||
+		!jwsv1.ValidJTI(birth.AuditID) || !workloaddelivery.ValidMaterialDigest(birth.TemplateDigest) {
+		return nil, nil
+	}
+	return &birth, nil
+}

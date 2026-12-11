@@ -1,0 +1,387 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strconv"
+	"time"
+
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/PRO-Robotech/iori/internal/cliwait"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/wirejson"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+const usage = `Usage:
+  iori profile set NAME --api-url HTTPS_ORIGIN --portal-url HTTPS_ORIGIN [--ca-file PATH] [--trust-file PATH]
+  iori auth login [--profile NAME] [--acr ACR] [--no-browser]
+  iori app list --project ID [--page-size N] [--page-token TOKEN] [--output json]
+  iori env list --app ID [--page-size N] [--page-token TOKEN] [--output json]
+  iori app create --project ID [--name NAME] [--env-name NAME] [--intent-file PATH]
+  iori env create --app ID [--name NAME] [--intent-file PATH]
+  iori spec validate --env ID --spec FILE
+  iori spec history --env ID [--page-size N] [--page-token TOKEN]
+  iori spec show --env ID --revision N
+  iori operation get --id ID
+  iori status --env ID [--revision N] [--watch --timeout 10m]
+  iori deploy --env ID --spec FILE [--intent-file PATH] [--write-precondition-file PATH] [--wait --timeout 10m]
+  iori rollback --env ID --to N [--intent-file PATH] [--wait --timeout 10m]
+  iori promote --from-env SRC --revision R --env DST --spec FILE [--intent-file PATH] [--wait --timeout 10m]
+  iori resume --intent-file PATH [--wait --timeout 10m]
+  iori secret list --env ID [--page-size N] [--page-token TOKEN]
+  iori secret get --secret ID
+  iori secret read --secret ID --version N --out-file PATH
+  iori config list --env ID [--page-size N] [--page-token TOKEN]
+  iori config get --config ID [--include-values --out-file PATH]
+  iori secret create --env ID [--name NAME] --values-file FILE [--intent-file PATH]
+  iori config create --env ID [--name NAME] --values-file FILE [--intent-file PATH]
+  iori secret update --secret ID --expected-version N --values-file FILE [--intent-file PATH]
+  iori config update --config ID --expected-version N --values-file FILE [--intent-file PATH]
+  iori secret delete --secret ID --expected-version N [--intent-file PATH]
+  iori config delete --config ID --expected-version N [--intent-file PATH]
+
+Commands accept --profile NAME and --output json.
+For protected Vault requests, set IORI_VAULT_TOKEN_FILE and IORI_VAULT_AUDIENCE.
+Set IORI_VAULT_CLIENT_ID if the Vault token uses a separate human OAuth client.`
+
+type command struct {
+	name, profile, output, envID, specFile, revision, operationID, pageToken string
+	intentFile, preconditionFile, fromEnv, parentID                          string
+	vaultID, vaultName, valuesFile, outFile                                  string
+	reservation                                                              ioriclient.ReservationWrite
+	catalogPage                                                              ioriclient.CatalogPage
+	rollbackTo, sourceRevision, vaultVersion                                 int64
+	pageSize                                                                 int
+	watch, wait, includeValues                                               bool
+	timeout                                                                  time.Duration
+	login                                                                    loginOptions
+	profileUpdate                                                            profileOptions
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	cmd, err := parseCommand(args)
+	if errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintln(stdout, usage)
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	switch cmd.name {
+	case "auth login":
+		return runAuthLogin(ctx, cmd, stdout, stderr)
+	case "profile set":
+		return runProfileSet(cmd, stdout, stderr)
+	case "deploy", "rollback", "promote", "resume", "app create", "env create":
+		return runMutation(ctx, cmd, stdout, stderr)
+	case "secret list", "config list", "secret get", "config get", "secret read":
+		return runVaultRead(ctx, cmd, stdout, stderr)
+	case "secret create", "config create", "secret update", "config update", "secret delete", "config delete":
+		return runVaultWrite(ctx, cmd, stdout, stderr)
+	}
+	var revision *int64
+	if cmd.revision != "" {
+		number, err := strconv.ParseInt(cmd.revision, 10, 64)
+		if err != nil || number < 1 || strconv.FormatInt(number, 10) != cmd.revision {
+			fmt.Fprintln(stderr, "invalid Iori revision")
+			return 2
+		}
+		revision = &number
+	}
+	var spec *ioriv1.ApplicationSpec
+	if cmd.name == "spec validate" {
+		spec, err = readSpec(cmd.specFile)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+	}
+	session, code, err := profileClient(ctx, cmd.profile, cmd.watch)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return code
+	}
+	client := session.client
+	defer client.CloseIdleConnections()
+	var result proto.Message
+	var metadata ioriclient.ResponseMeta
+	code = 0
+	switch cmd.name {
+	case "app list":
+		result, metadata, err = client.ListApplications(ctx, cmd.parentID, cmd.catalogPage)
+	case "env list":
+		result, metadata, err = client.ListEnvironments(ctx, cmd.parentID, cmd.catalogPage)
+	case "spec validate":
+		result, metadata, err = client.ValidateSpec(ctx, cmd.envID, spec)
+	case "spec history":
+		result, metadata, err = client.ListSpecRevisions(ctx, cmd.envID, int32(cmd.pageSize), cmd.pageToken)
+	case "spec show":
+		result, metadata, err = client.GetSpecRevision(ctx, cmd.envID, *revision)
+	case "operation get":
+		result, metadata, err = client.GetOperation(ctx, cmd.operationID)
+	case "status":
+		if !cmd.watch {
+			result, metadata, err = client.GetRevisionStatus(ctx, cmd.envID, revision)
+			break
+		}
+		var previous string
+		watched, watchErr := cliwait.Wait(ctx, client, cmd.envID, revision, cliwait.Options{Timeout: cmd.timeout, OnStatus: func(current cliwait.Result) {
+			status := current.Status.GetState()
+			if status != previous {
+				fmt.Fprintf(stderr, "Revision %d is %s\n", current.Revision, status)
+				previous = status
+			}
+		}})
+		metadata, err, code = watched.Meta, watchErr, cliwait.ExitCode(watchErr)
+		if watched.Status != nil {
+			result = watched.Status
+		}
+	}
+	if err != nil {
+		writeRequestError(stderr, metadata, err)
+		if code == 0 {
+			return ioriclient.ExitCode(err)
+		}
+	}
+	if result != nil {
+		if err := writeResult(stdout, cmd.name, result); err != nil {
+			fmt.Fprintln(stderr, "cannot write the Iori response")
+			return 1
+		}
+	}
+	return code
+}
+
+func parseCommand(args []string) (command, error) {
+	var cmd command
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
+		return cmd, flag.ErrHelp
+	}
+	cmd.name = args[0]
+	args = args[1:]
+	switch cmd.name {
+	case "app", "env", "spec", "operation", "secret", "config", "auth", "profile":
+		if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
+			return cmd, flag.ErrHelp
+		}
+		cmd.name += " " + args[0]
+		args = args[1:]
+	}
+	profile := os.Getenv("IORI_PROFILE")
+	if profile == "" {
+		profile = "default"
+	}
+	flags := flag.NewFlagSet(cmd.name, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.StringVar(&cmd.profile, "profile", profile, "Iori profile")
+	flags.StringVar(&cmd.output, "output", "json", "output format")
+	if cmd.name == "auth login" || cmd.name == "profile set" {
+		return parseProfileCommand(&cmd, flags, args)
+	}
+	if kind, action, ok := vaultCommand(cmd.name); ok {
+		return parseVaultCommand(&cmd, flags, args, kind, action)
+	}
+	if cmd.name == "app create" || cmd.name == "env create" {
+		return parseRegistrationCommand(&cmd, flags, args)
+	}
+	var rollbackTo string
+	catalogList := cmd.name == "app list" || cmd.name == "env list"
+	requiresEnv := !catalogList && cmd.name != "operation get" && cmd.name != "resume"
+	if requiresEnv {
+		flags.StringVar(&cmd.envID, "env", "", "environment ID")
+	}
+	switch cmd.name {
+	case "app list", "env list":
+		if cmd.name == "app list" {
+			flags.StringVar(&cmd.parentID, "project", "", "project ID")
+		} else {
+			flags.StringVar(&cmd.parentID, "app", "", "application ID")
+		}
+		catalogFlags(flags, &cmd.catalogPage)
+	case "spec validate":
+		flags.StringVar(&cmd.specFile, "spec", "", "declaration file")
+	case "spec history":
+		flags.IntVar(&cmd.pageSize, "page-size", 0, "page size")
+		flags.StringVar(&cmd.pageToken, "page-token", "", "page cursor")
+	case "spec show":
+		flags.StringVar(&cmd.revision, "revision", "", "revision number")
+	case "operation get":
+		flags.StringVar(&cmd.operationID, "id", "", "operation ID")
+	case "status":
+		flags.StringVar(&cmd.revision, "revision", "", "revision number")
+		flags.BoolVar(&cmd.watch, "watch", false, "wait for the exact revision")
+		flags.DurationVar(&cmd.timeout, "timeout", 10*time.Minute, "watch timeout")
+	case "deploy", "rollback", "promote", "resume":
+		flags.StringVar(&cmd.intentFile, "intent-file", "", "mutation recovery file")
+		flags.BoolVar(&cmd.wait, "wait", false, "wait for the committed revision")
+		flags.DurationVar(&cmd.timeout, "timeout", cliwait.DefaultTimeout, "wait timeout")
+		switch cmd.name {
+		case "deploy":
+			flags.StringVar(&cmd.specFile, "spec", "", "declaration file")
+			flags.StringVar(&cmd.preconditionFile, "write-precondition-file", "", "trusted write precondition file")
+		case "rollback":
+			flags.StringVar(&rollbackTo, "to", "", "historical revision number")
+		case "promote":
+			flags.StringVar(&cmd.fromEnv, "from-env", "", "source environment ID")
+			flags.StringVar(&cmd.revision, "revision", "", "source revision number")
+			flags.StringVar(&cmd.specFile, "spec", "", "target declaration file")
+		}
+	default:
+		return cmd, errors.New("unknown Iori command")
+	}
+	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+		return cmd, err
+	} else if err != nil || flags.NArg() != 0 || cmd.output != "json" ||
+		(catalogList && cmd.parentID == "") || cmd.pageSize < 0 || cmd.pageSize > 100 || cmd.timeout < 0 ||
+		(cmd.name == "operation get" && cmd.operationID == "") || (requiresEnv && cmd.envID == "") ||
+		((cmd.name == "spec validate" || cmd.name == "deploy" || cmd.name == "promote") && cmd.specFile == "") ||
+		(cmd.name == "spec show" && cmd.revision == "") || (cmd.name == "resume" && cmd.intentFile == "") {
+		return cmd, errors.New("invalid arguments for the Iori command")
+	}
+	var emptyPathFlag bool
+	flags.Visit(func(f *flag.Flag) {
+		if (f.Name == "intent-file" || f.Name == "write-precondition-file") && f.Value.String() == "" {
+			emptyPathFlag = true
+		}
+	})
+	if emptyPathFlag {
+		return cmd, errors.New("an explicit Iori file flag requires a path")
+	}
+	if cmd.name == "rollback" {
+		number, err := strconv.ParseInt(rollbackTo, 10, 64)
+		if err != nil || number < 1 || strconv.FormatInt(number, 10) != rollbackTo {
+			return cmd, errors.New("invalid Iori rollback revision")
+		}
+		cmd.rollbackTo = number
+	}
+	if cmd.name == "promote" {
+		if !validPromotionEnvironmentID(cmd.fromEnv) || !validPromotionEnvironmentID(cmd.envID) || cmd.fromEnv == cmd.envID {
+			return cmd, errors.New("Iori promotion requires two different environment IDs")
+		}
+		number, err := strconv.ParseInt(cmd.revision, 10, 64)
+		if err != nil || number < 1 || strconv.FormatInt(number, 10) != cmd.revision {
+			return cmd, errors.New("invalid Iori promotion source revision")
+		}
+		cmd.sourceRevision = number
+	}
+	return cmd, nil
+}
+
+func readSpec(path string) (*ioriv1.ApplicationSpec, error) {
+	const limit = 256 << 10
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, errors.New("cannot read the Iori declaration")
+	}
+	if !info.Mode().IsRegular() || info.Size() > limit {
+		return nil, errors.New("invalid Iori declaration file")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, errors.New("cannot read the Iori declaration")
+	}
+	defer file.Close()
+	info, err = file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
+		return nil, errors.New("invalid Iori declaration file")
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil || len(raw) > limit {
+		return nil, errors.New("invalid Iori declaration file")
+	}
+	value := new(ioriv1.ApplicationSpec)
+	if wirejson.Validate(raw, value.ProtoReflect().Descriptor()) != nil || (protojson.UnmarshalOptions{RecursionLimit: 32}).Unmarshal(raw, value) != nil {
+		return nil, errors.New("invalid Iori declaration JSON")
+	}
+	return value, nil
+}
+
+func writeResult(out io.Writer, commandName string, result proto.Message) error {
+	data, err := commandJSON(result)
+	if err != nil {
+		return err
+	}
+	if commandName == "operation get" {
+		return json.NewEncoder(out).Encode(struct {
+			Operation json.RawMessage `json:"operation"`
+		}{Operation: data})
+	}
+	_, err = out.Write(append(data, '\n'))
+	return err
+}
+
+func commandJSON(result proto.Message) ([]byte, error) {
+	if status, ok := result.(*ioriv1.RevisionStatus); ok {
+		return revisionStatusJSON(status)
+	}
+	switch result.(type) {
+	case *ioriv1.ListApplicationsResponse, *ioriv1.ListEnvironmentsResponse, *ioriv1.ListSecretsResponse, *ioriv1.ListConfigsResponse:
+		return (protojson.MarshalOptions{EmitDefaultValues: true}).Marshal(result)
+	}
+	data, err := protojson.Marshal(result)
+	if err != nil {
+		return nil, err
+	}
+	var requiredArray string
+	switch result.(type) {
+	case *ioriv1.ListSpecRevisionsResponse:
+		requiredArray = "specRevisions"
+	case *ioriv1.SpecSnapshot:
+		requiredArray = "componentFingerprints"
+	}
+	withSpec, hasSpec := result.(interface {
+		GetSpec() *ioriv1.ApplicationSpec
+	})
+	if !hasSpec && requiredArray == "" {
+		return data, nil
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(data, &object); err != nil {
+		return nil, err
+	}
+	if requiredArray != "" && object[requiredArray] == nil {
+		object[requiredArray] = json.RawMessage(`[]`)
+	}
+	if hasSpec {
+		encoded, err := ioriclient.EncodeSpec(withSpec.GetSpec())
+		if err != nil {
+			return nil, err
+		}
+		object["spec"] = encoded
+	}
+	return json.Marshal(object)
+}
+
+func revisionStatusJSON(status *ioriv1.RevisionStatus) ([]byte, error) {
+	// Diagnostics and arrays nested in present observations are required by
+	// the wire contract, even when the protobuf lists are empty.
+	data, err := (protojson.MarshalOptions{EmitDefaultValues: true}).Marshal(status)
+	if err != nil || len(status.GetLatestServingObservations()) != 0 {
+		return data, err
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(data, &object); err != nil {
+		return nil, err
+	}
+	delete(object, "latestServingObservations")
+	return json.Marshal(object)
+}

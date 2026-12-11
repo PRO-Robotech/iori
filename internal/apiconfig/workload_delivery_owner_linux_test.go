@@ -1,0 +1,172 @@
+//go:build linux
+
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+)
+
+func TestWorkloadDeliveryOwnerConfigurationPinsAuthorityAndMounts(t *testing.T) {
+	dir := protectedFixtureDir(t)
+	const valid = `{
+		"version":1,"installationId":"installation-a","timeout":"2s",
+		"kanameIssuer":"https://kaname.test","kanameTokenCaFile":"/opt/cas/token.pem",
+		"kaname":{"audience":"https://vault.test","serviceAccountClients":{"client-a":"sa-a"},"timeout":"2s"},
+		"profileId":"profile-a","profileDigest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"tokenReview":{"issuer":"https://cluster.test","credentialFile":"/opt/kube/review"},
+		"observation":{"slot":{"clusterId":"cluster-a"},"serviceAccountId":"sa-a","clientId":"client-a",
+			"kubernetes":{"tokenFile":"/opt/kube/read"},"material":{"kubernetes":{"readTokenFile":"/opt/kube/material"}}},
+		"observationVault":{"origin":"https://vault.test","namespace":"team/iori","kvMount":"iori-kv"},
+		"routes":[{"kvMount":"iori-kv","guard":{"origin":"https://guard-a.test","peerUri":"spiffe://test/guard/a"},
+			"proofAudience":"iori:guard:a","signer":{"issuer":"delivery-a","keyId":"proof-a","seedFile":"/opt/keys/guard-a"}}]
+	}`
+	for _, tc := range []struct {
+		name     string
+		from, to string
+	}{
+		{name: "installed route"},
+		{name: "unknown additional credential", from: `"tokenReview":{`, to: `"tokenReview":{"vaultTokenFile":"/opt/token",`},
+		{name: "duplicate scope", from: `"profileId":"profile-a"`, to: `"profileId":"profile-a","profileId":"profile-a"`},
+		{name: "unbounded owner read", from: `"timeout":"2s"`, to: `"timeout":"4s"`},
+		{name: "Kaname portal admission", from: `"kaname":{`, to: `"kaname":{"portalClientId":"portal",`},
+		{name: "wrong federation client mapping", from: `"client-a":"sa-a"`, to: `"client-a":"sa-b"`},
+		{name: "extra federation client", from: `"client-a":"sa-a"`, to: `"client-a":"sa-a","client-b":"sa-a"`},
+		{name: "TokenReview shares observation file", from: `/opt/kube/review`, to: `/opt/kube/read`},
+		{name: "TokenReview shares material reader file", from: `/opt/kube/review`, to: `/opt/kube/material`},
+		{name: "unguarded primary mount", from: `"routes":[{"kvMount":"iori-kv"`, to: `"routes":[{"kvMount":"other"`},
+		{name: "guard points directly to Vault", from: `https://guard-a.test`, to: `https://vault.test`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := valid
+			if tc.from != "" {
+				body = strings.Replace(valid, tc.from, tc.to, 1)
+			}
+			path := writeFile(t, dir, "delivery.json", []byte(body), 0600)
+			_, err := loadWorkloadDeliveryOwnerConfiguration(path)
+			if (err == nil) != (tc.from == "") {
+				t.Fatalf("configuration admitted = %t, error = %v", err == nil, err)
+			}
+		})
+	}
+}
+
+func TestWorkloadDeliveryOwnerPodListenerUsesServerOnlyTLS13(t *testing.T) {
+	dir := protectedFixtureDir(t)
+	ca, caKey := writeTLSFiles(t, dir)
+	identity := effectTestCertificate(t, dir, ca, caKey, "delivery-listener",
+		"spiffe://fixture.test/delivery/listener", x509.ExtKeyUsageServerAuth, 21)
+	cfg := workloadDeliveryOwnerConfiguration{Listen: HTTPSListener{Address: ":8443", CertificateFile: identity.CertificateFile, KeyFile: identity.KeyFile}}
+	server, err := cfg.listener()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if server.TLSConfig.MinVersion != tls.VersionTLS13 || server.TLSConfig.ClientAuth != tls.NoClientCert ||
+		server.TLSConfig.ClientCAs != nil || !server.TLSConfig.SessionTicketsDisabled ||
+		!server.Protocols.HTTP1() || server.Protocols.HTTP2() || server.Protocols.UnencryptedHTTP2() ||
+		server.MaxHeaderBytes != 8<<10 || server.ReadHeaderTimeout <= 0 || server.ReadTimeout != workloaddelivery.MaxPrepareDuration ||
+		server.WriteTimeout <= server.ReadTimeout {
+		t.Fatal("unexpected workload delivery listener bounds")
+	}
+	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(r.TLS.PeerCertificates) != 0 {
+			t.Error("delivery listener requested a client certificate")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	listener := effectTestListener(t)
+	effectTestServe(t, server, listener)
+	roots, err := LoadRoots(ca)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, version := range []uint16{tls.VersionTLS13, tls.VersionTLS12} {
+		transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: version, MaxVersion: version}}
+		client := &http.Client{Transport: transport, Timeout: 2 * time.Second}
+		response, err := client.Get("https://" + listener.Addr().String())
+		if response != nil {
+			_ = response.Body.Close()
+		}
+		transport.CloseIdleConnections()
+		if version == tls.VersionTLS13 && (err != nil || response == nil || response.StatusCode != http.StatusNoContent) {
+			t.Fatalf("Pod TLS 1.3 failed without a client certificate: %v", err)
+		}
+		if version == tls.VersionTLS12 && err == nil {
+			t.Fatal("Pod TLS 1.2 was accepted")
+		}
+	}
+}
+
+func TestWorkloadDeliveryOwnerRoutesPinMountAndSeparateClientIdentity(t *testing.T) {
+	dir := protectedFixtureDir(t)
+	ca, caKey := writeTLSFiles(t, dir)
+	clientA := effectTestCertificate(t, dir, ca, caKey, "dispatch-a", "spiffe://fixture.test/delivery/dispatch-a", x509.ExtKeyUsageClientAuth, 31)
+	clientB := effectTestCertificate(t, dir, ca, caKey, "dispatch-b", "spiffe://fixture.test/delivery/dispatch-b", x509.ExtKeyUsageClientAuth, 32)
+	seedA := writeFile(t, dir, "seed-a", bytes.Repeat([]byte{1}, ed25519.SeedSize), 0600)
+	seedB := writeFile(t, dir, "seed-b", bytes.Repeat([]byte{2}, ed25519.SeedSize), 0600)
+	cfg := workloadDeliveryOwnerConfiguration{InstallationID: "installation-a", ProfileID: "profile-a",
+		ProfileDigest: "sha256:" + strings.Repeat("a", 64), KanameIssuer: "https://kaname.test", Kaname: KanameAdmission{Audience: "https://vault.test"},
+		Observation:      protectedWorkloadObservation{Slot: effectSlot{ClusterID: "cluster-a"}},
+		ObservationVault: workloadDeliveryVault{Origin: "https://vault.test", Namespace: "team/iori", KVMount: "iori-kv"},
+		Routes: []workloadDeliveryGuardRoute{
+			{KVMount: "iori-kv", Guard: ReadOwner{Origin: "https://guard-a.test", PeerURI: "spiffe://fixture.test/guard/a", TLS: clientA},
+				ProofAudience: "iori:guard:a", Signer: effectSigner{Issuer: "delivery-a", KeyID: "proof-a", SeedFile: seedA}},
+			{KVMount: "database", Guard: ReadOwner{Origin: "https://guard-b.test", PeerURI: "spiffe://fixture.test/guard/b", TLS: clientB},
+				ProofAudience: "iori:guard:b", Signer: effectSigner{Issuer: "delivery-b", KeyID: "proof-b", SeedFile: seedB}},
+		}}
+	if err := cfg.validateRoutes(); err != nil {
+		t.Fatal(err)
+	}
+	routes, peers, identities, err := cfg.openRoutes(time.Second)
+	if err != nil || len(routes) != 2 {
+		t.Fatalf("could not load both mount routes: %v", err)
+	}
+	for i, route := range routes {
+		want := vaultkv.Endpoint{Origin: "https://vault.test", Namespace: "team/iori", KVMount: cfg.Routes[i].KVMount, AuthMode: vaultkv.AuthProtectedOAuth}
+		if route.Client.Endpoint() != want || route.Signer.Endpoint() != want {
+			t.Fatal("route lost its installed Vault scope")
+		}
+	}
+	if err := separateVaultRouteIdentities(peers, identities); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Routes[1].Guard.TLS = clientA
+	_, peers, identities, err = cfg.openRoutes(time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if separateVaultRouteIdentities(peers, identities) == nil {
+		t.Fatal("accepted a dispatch certificate shared by two guard routes")
+	}
+	cfg.Routes[1].Guard.Origin = cfg.Routes[0].Guard.Origin
+	if cfg.validateRoutes() == nil {
+		t.Fatal("accepted two route mounts on the same guard origin")
+	}
+}
+
+func TestWorkloadDeliveryOwnerTokenReviewChecksRotatingCredentialSeparation(t *testing.T) {
+	dir := protectedFixtureDir(t)
+	review := writeFile(t, dir, "review", []byte("review-fixture\n"), 0600)
+	observe := writeFile(t, dir, "observe", []byte("observe-fixture"), 0600)
+	material := writeFile(t, dir, "material", []byte("material-fixture"), 0600)
+	credential := distinctWorkloadReviewCredential(review, observe, material)
+	if got, err := credential(t.Context()); err != nil || got != "review-fixture" {
+		t.Fatal("dedicated review credential could not be read")
+	}
+	writeFile(t, dir, "material", []byte("review-fixture"), 0600)
+	if got, err := credential(t.Context()); got != "" || err == nil || strings.Contains(err.Error(), "review-fixture") {
+		t.Fatal("shared review credential was accepted or exposed")
+	}
+}

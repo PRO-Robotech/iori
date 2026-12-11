@@ -230,6 +230,13 @@ message RouteRetirement {
   int64 removed_at_revision = 2;
 }
 
+// One workload removal. A later removal of the same component is a separate episode.
+message WorkloadRetirement {
+  string component_id = 1;
+  string component_kind = 2;
+  int64 removed_at_revision = 3;
+}
+
 message ControllerTarget {
   ControllerTargetSummary target = 1;
   // usable, outdated.
@@ -238,6 +245,47 @@ message ControllerTarget {
   repeated FenceTarget protected_targets = 4;
   string protected_targets_digest = 5;
   SpecSnapshot current = 6;
+  // Oldest unresolved removals, ordered by revision and component ID.
+  repeated WorkloadRetirement workload_retirements = 7;
+  bool more_workload_retirements = 8;
+  // The published policy and admission state for this exact target snapshot.
+  TrustedBuildState trusted_build_state = 9;
+  // The accepted proof set for the exact active trusted-build transition.
+  TrustedBuildBarrierActivation active_trusted_build_barrier = 10;
+}
+
+message TrustedBuildState {
+  string policy_id = 1;
+  string policy_revision = 2;
+  int64 generation = 3;
+  string policy_digest = 4;
+  // base, closed, trusted. Missing or unrecognized means admission is unavailable.
+  string mode = 5;
+  int64 assignment_generation = 6;
+  repeated string required_platforms = 7;
+  // The same immutable intent is returned before and after its activation.
+  TrustedBuildTransition transition = 8;
+  // True while a staged policy change is still open. Explicit false permits an
+  // ordinary barrier for a closed legacy policy when no transition is bound.
+  optional bool transition_open = 9;
+}
+
+message TrustedBuildPolicyEpoch {
+  string policy_id = 1;
+  string policy_revision = 2;
+  string policy_digest = 3;
+  int64 generation = 4;
+}
+
+message TrustedBuildTransition {
+  TrustedBuildPolicyEpoch previous_policy = 1;
+  TrustedBuildPolicyEpoch next_policy = 2;
+  int64 predecessor_assignment_generation = 3;
+  int64 successor_assignment_generation = 4;
+  int64 revision = 5;
+  string protected_targets_digest = 6;
+  string controller_subject_id = 7;
+  string assignment_operation_id = 8;
 }
 
 message FenceProof {
@@ -287,7 +335,7 @@ message DiagnosticBinding {
 }
 
 message Diagnostic {
-  // IMAGE_UNAVAILABLE, BINDING_NOT_AVAILABLE, BINDING_VERSION_MISMATCH, SCHEDULING_BLOCKED, PROBE_FAILED, INSUFFICIENT_READY_INSTANCES, MIXED_TRAFFIC, ROUTE_UNVERIFIED, APPLIED_CONFIG_MISMATCH, UNVERIFIED_FENCE, JOB_FAILED, JOB_OUTCOME_UNKNOWN, ROUTE_RETIREMENT_PENDING, CONTROLLER_FAILURE, CAUSE_UNKNOWN.
+  // IMAGE_UNAVAILABLE, BINDING_NOT_AVAILABLE, BINDING_VERSION_MISMATCH, SCHEDULING_BLOCKED, PROBE_FAILED, INSUFFICIENT_READY_INSTANCES, MIXED_TRAFFIC, ROUTE_UNVERIFIED, APPLIED_CONFIG_MISMATCH, UNVERIFIED_FENCE, JOB_FAILED, JOB_OUTCOME_UNKNOWN, ROUTE_RETIREMENT_PENDING, WORKLOAD_RETIREMENT_PENDING, CONTROLLER_FAILURE, CAUSE_UNKNOWN.
   string code = 1;
   optional string component_id = 2;
   // resolve_artifact, resolve_binding, apply, verify_instances, verify_route, verify_job, reconcile.
@@ -331,6 +379,7 @@ message StatusReport {
   repeated ComponentObservation components = 5;
   repeated Diagnostic diagnostics = 6;
   repeated RouteRetirementObservation route_retirements = 7;
+  repeated WorkloadRetirementObservation workload_retirements = 8;
 }
 
 message StatusReceipt {
@@ -566,4 +615,31 @@ message VaultItemMutationReceipt {
   // created, updated, deleted.
   string result = 2;
   google.protobuf.Timestamp committed_at = 3;
+}
+
+// Квитанция отдельного контура обслуживания. Содержит только метаданные.
+message VaultIntentCloseReceipt {
+  EnvironmentAddress address = 1;
+  string intent_id = 2;
+  string kind = 3;
+  string item_id = 4;
+  string action = 5;
+  int64 version = 6;
+  string result = 7;
+  string audit_id = 8;
+  string reason = 9;
+  string ticket_id = 10;
+}
+
+// References an authoritative placement snapshot for one open removal.
+message WorkloadRetirementObservation {
+  string component_id = 1;
+  int64 removed_at_revision = 2;
+  string placement_snapshot_id = 3;
+}
+
+message TrustedBuildBarrierActivation {
+  string operation_id = 1;
+  string bundle_digest = 2;
+  google.protobuf.Timestamp expires_at = 3;
 }

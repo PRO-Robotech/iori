@@ -1,0 +1,282 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package vaultprojection
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strconv"
+
+	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+)
+
+type Config struct {
+	InstallationID string
+	ProfileDigest  string
+	Endpoint       vaultkv.Endpoint
+	DatabaseMounts []string
+}
+
+// AppliedJournal observes only WAL-confirmed completed projections.
+type AppliedJournal interface {
+	ReadApplied(context.Context, ProjectionKey) (Revision, error)
+}
+
+// ApplyJournal confirms a durable fence before performing effects, then
+// publishes the new revision only for a successful native read-back.
+type ApplyJournal interface {
+	AppliedJournal
+	Apply(context.Context, ProjectionKey, string, func(context.Context) (string, error)) (Revision, error)
+}
+
+type NativeReader interface {
+	VerifyProfile(context.Context) error
+	ReadSubject(context.Context, string) (VaultSubject, bool, error)
+	ReadPolicy(context.Context, string) (string, bool, error)
+}
+
+type NativeWriter interface {
+	NativeReader
+	WritePolicy(context.Context, string, string) error
+}
+
+// DesiredSource enumerates the entire managed subject inventory and confirms
+// current authorization for each rule. Partial results must return an error.
+type DesiredSource interface {
+	ReadDesired(context.Context, ProjectionKey) (Desired, error)
+}
+
+// Reader verifies the native state bracketed by matching journal observations.
+// Its caller independently authorizes the exact candidate on the IAM source.
+type Reader struct {
+	config  Config
+	journal AppliedJournal
+	native  NativeReader
+}
+
+func NewReader(config Config, journal AppliedJournal, native NativeReader) (*Reader, error) {
+	profile := ProjectionKey{InstallationID: config.InstallationID, ProfileDigest: config.ProfileDigest, SubjectID: "user:config"}
+	if !profile.Valid() || config.Endpoint.AuthMode != vaultkv.AuthProtectedOAuth || config.Endpoint.Validate() != nil ||
+		!workloaddelivery.ValidDatabaseMounts(config.Endpoint, config.DatabaseMounts) || journal == nil || native == nil {
+		return nil, ErrProjectionUnavailable
+	}
+	config.DatabaseMounts = slices.Clone(config.DatabaseMounts)
+	return &Reader{config: config, journal: journal, native: native}, nil
+}
+
+func (r *Reader) ReadVerified(ctx context.Context, key ProjectionKey, required []vaultgrant.ACLProfile) (Revision, error) {
+	if !r.accepts(ctx, key) {
+		return Revision{}, ErrProjectionUnavailable
+	}
+	before, err := r.journal.ReadApplied(ctx, key)
+	if err != nil {
+		return Revision{}, err
+	}
+	acl, actual, err := r.readNative(ctx, key, "")
+	if err != nil {
+		return Revision{}, err
+	}
+	if before.Number < 1 || before.Digest != actual.digest {
+		return Revision{}, ErrProjectionNotReady
+	}
+	for _, rule := range required {
+		if !slices.Contains(acl.Paths[rule.Path].Capabilities, rule.Capability) {
+			return Revision{}, ErrProjectionNotReady
+		}
+	}
+	after, err := r.journal.ReadApplied(ctx, key)
+	if err != nil {
+		return Revision{}, err
+	}
+	if after != before || ctx.Err() != nil {
+		return Revision{}, ErrProjectionUnavailable
+	}
+	return after, nil
+}
+
+func (r *Reader) ReadAppliedCandidate(ctx context.Context, installation, profile, subject string, acl vaultgrant.ACLProfile) (vaultgrant.AppliedProjection, error) {
+	key := ProjectionKey{InstallationID: installation, ProfileDigest: profile, SubjectID: subject}
+	revision, err := r.ReadVerified(ctx, key, []vaultgrant.ACLProfile{acl})
+	if err != nil {
+		return vaultgrant.AppliedProjection{}, err
+	}
+	return vaultgrant.AppliedProjection{Revision: strconv.FormatInt(revision.Number, 10), Digest: revision.Digest}, nil
+}
+
+// ConfirmAppliedCandidate excludes a change or a pending update during the
+// proof owner's final IAM recheck. Logical revisions cannot come back once a
+// writer has crossed its durable pending fence.
+func (r *Reader) ConfirmAppliedCandidate(ctx context.Context, installation, profile, subject string, expected vaultgrant.AppliedProjection) error {
+	key := ProjectionKey{InstallationID: installation, ProfileDigest: profile, SubjectID: subject}
+	if !r.accepts(ctx, key) || !expected.Valid() {
+		return ErrProjectionUnavailable
+	}
+	current, err := r.journal.ReadApplied(ctx, key)
+	if err != nil {
+		return err
+	}
+	if strconv.FormatInt(current.Number, 10) != expected.Revision || current.Digest != expected.Digest || ctx.Err() != nil {
+		return ErrProjectionNotReady
+	}
+	return nil
+}
+
+func (r *Reader) accepts(ctx context.Context, key ProjectionKey) bool {
+	return r != nil && ctx != nil && ctx.Err() == nil && key.Valid() &&
+		key.InstallationID == r.config.InstallationID && key.ProfileDigest == r.config.ProfileDigest
+}
+
+func (r *Reader) readNative(ctx context.Context, key ProjectionKey, entityID string) (aclPolicy, compiledProjection, error) {
+	subject, err := r.readSubject(ctx, key, entityID)
+	if err != nil {
+		return aclPolicy{}, compiledProjection{}, err
+	}
+	raw, found, err := r.native.ReadPolicy(ctx, PolicyName(key))
+	if err != nil || ctx.Err() != nil {
+		return aclPolicy{}, compiledProjection{}, ErrProjectionUnavailable
+	}
+	acl, ok := decodeNativePolicy(raw, r.config.Endpoint.KVMount, r.config.DatabaseMounts...)
+	if !found || !ok {
+		return aclPolicy{}, compiledProjection{}, ErrProjectionNotReady
+	}
+	compiled, ok := encodeProjection(key, subject.EntityID, acl)
+	if !ok {
+		return aclPolicy{}, compiledProjection{}, ErrProjectionUnavailable
+	}
+	return acl, compiled, nil
+}
+
+func (r *Reader) readSubject(ctx context.Context, key ProjectionKey, entityID string) (VaultSubject, error) {
+	if r.native.VerifyProfile(ctx) != nil {
+		return VaultSubject{}, ErrProjectionUnavailable
+	}
+	subject, found, err := r.native.ReadSubject(ctx, key.SubjectID)
+	if err != nil || ctx.Err() != nil {
+		return VaultSubject{}, ErrProjectionUnavailable
+	}
+	if !found || subject.EntityID == "" || (entityID != "" && entityID != subject.EntityID) ||
+		!slices.Equal(subject.EffectivePolicies, []string{PolicyName(key)}) {
+		return VaultSubject{}, ErrProjectionNotReady
+	}
+	return subject, nil
+}
+
+// Reconciler changes only the installed subject's managed policy. It is
+// invoked by the external owner. Iori request handlers only read projections.
+type Reconciler struct {
+	reader  *Reader
+	journal ApplyJournal
+	native  NativeWriter
+	source  DesiredSource
+}
+
+func NewReconciler(config Config, journal ApplyJournal, native NativeWriter, source DesiredSource) (*Reconciler, error) {
+	reader, err := NewReader(config, journal, native)
+	if err != nil || source == nil {
+		return nil, ErrProjectionUnavailable
+	}
+	return &Reconciler{reader: reader, journal: journal, native: native, source: source}, nil
+}
+
+func (s *Reconciler) Reconcile(ctx context.Context, key ProjectionKey) (Revision, error) {
+	if s == nil || !s.reader.accepts(ctx, key) {
+		return Revision{}, ErrProjectionUnavailable
+	}
+	desired, initial, err := s.compileDesired(ctx, key)
+	if err != nil {
+		return Revision{}, err
+	}
+	// A healthy unchanged policy keeps its revision so that a concurrent
+	// admission can still verify two identical observations of that revision.
+	applied, err := s.reader.ReadVerified(ctx, key, nil)
+	if err == nil && applied.Digest == initial.digest {
+		return applied, nil
+	}
+	if err != nil && !errors.Is(err, ErrProjectionNotReady) {
+		return Revision{}, err
+	}
+	return s.journal.Apply(ctx, key, initial.digest, func(ctx context.Context) (string, error) {
+		_, current, err := s.compileDesired(ctx, key)
+		if err != nil || current != initial {
+			return "", ErrProjectionUnchanged
+		}
+		if _, err := s.reader.readSubject(ctx, key, desired.EntityID); err != nil {
+			return "", ErrProjectionUnchanged
+		}
+		name := PolicyName(key)
+		actual, found, err := s.native.ReadPolicy(ctx, name)
+		if err != nil || ctx.Err() != nil {
+			return "", ErrProjectionUnchanged
+		}
+		changed, err := s.applyPolicy(ctx, name, actual, found, initial.policy)
+		if err != nil {
+			if errors.Is(err, errVaultMetadataScope) {
+				// These inputs failed local validation before a request was sent.
+				if changed {
+					return "", ErrProjectionSettledWithoutProof
+				}
+				return "", ErrProjectionUnchanged
+			}
+			// A write may have reached Vault. The journal retains the fence.
+			return "", ErrProjectionUnavailable
+		}
+		_, compared, readErr := s.reader.readNative(ctx, key, desired.EntityID)
+		_, newest, sourceErr := s.compileDesired(ctx, key)
+		if readErr != nil || sourceErr != nil || compared != initial || newest != initial || ctx.Err() != nil {
+			if changed {
+				return "", ErrProjectionSettledWithoutProof
+			}
+			return "", ErrProjectionUnchanged
+		}
+		return compared.digest, nil
+	})
+}
+
+func (s *Reconciler) compileDesired(ctx context.Context, key ProjectionKey) (Desired, compiledProjection, error) {
+	desired, err := s.source.ReadDesired(ctx, key)
+	if err != nil || desired.Key != key || ctx.Err() != nil {
+		return Desired{}, compiledProjection{}, ErrProjectionUnavailable
+	}
+	config := s.reader.config
+	compiled, ok := compileProjection(desired, config.Endpoint.KVMount, config.DatabaseMounts...)
+	if !ok {
+		return Desired{}, compiledProjection{}, ErrProjectionUnavailable
+	}
+	return desired, compiled, nil
+}
+
+func (s *Reconciler) applyPolicy(ctx context.Context, name, actual string, found bool, desired string) (bool, error) {
+	if found && actual == desired {
+		return false, nil
+	}
+	removed := false
+	if found {
+		config := s.reader.config
+		nativeACL, verified := decodeNativePolicy(actual, config.Endpoint.KVMount, config.DatabaseMounts...)
+		desiredACL, _ := decodeNativePolicy(desired, config.Endpoint.KVMount, config.DatabaseMounts...)
+		prior, _ := canonicalPolicy(nativeACL)
+		intersection, err := canonicalPolicy(commonPolicy(nativeACL, desiredACL))
+		if err != nil {
+			return false, errVaultMetadataScope
+		}
+		// Remove obsolete rules first. For an unrecognized native policy, no
+		// retained rule has been proven, so the intersection is empty.
+		if !verified || (intersection != prior && intersection != desired) {
+			if err := s.native.WritePolicy(ctx, name, intersection); err != nil {
+				return false, err
+			}
+			if intersection == desired {
+				return true, nil
+			}
+			removed = true
+		}
+	}
+	if err := s.native.WritePolicy(ctx, name, desired); err != nil {
+		return removed, err
+	}
+	return true, nil
+}

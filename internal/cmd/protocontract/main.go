@@ -11,6 +11,8 @@ import (
 	_ "github.com/PRO-Robotech/corelib/api/corelib/authz/v1"
 	_ "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	"github.com/bufbuild/protocompile"
+	_ "google.golang.org/genproto/googleapis/rpc/errdetails"
+	_ "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -53,6 +55,9 @@ func build(ioriDir, kanameDir, output string) error {
 		"kaname/cloud/iam/v1/membership_service.proto",
 		"kaname/cloud/iam/v1/project_service.proto",
 		"corelib/operation/operation_service.proto",
+		// Dynamic clients need the types carried in grpc-status-details-bin.
+		"google/rpc/error_details.proto",
+		"google/rpc/status.proto",
 	)
 	if err != nil {
 		return fmt.Errorf("compile protobuf contracts: %w", err)

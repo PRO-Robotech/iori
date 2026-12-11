@@ -1,0 +1,152 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kubeobserve
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+
+	"github.com/gowebpki/jcs"
+
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+)
+
+const maxDeliveryMaterialBytes = 1 << 20 // Kubernetes ConfigMap data limit.
+
+// DeliveryMaterial holds the exact text bytes projected into the delivery init.
+type DeliveryMaterial struct {
+	Config     []byte
+	KanameCA   []byte
+	VaultCA    []byte
+	SigningKey []byte
+	OwnerCA    []byte
+}
+
+// ReadDeliveryMaterial observes an immutable ConfigMap between live reads of
+// the exact active Namespace and ServiceAccount. An HTTP 500 on a ServiceAccount
+// GET permits one retry per material read within the same deadline. The reader
+// credential needs get access to the named ConfigMap and the profile's identity
+// objects.
+func (r *ProfileIdentityReader) ReadDeliveryMaterial(ctx context.Context, query ProfileIdentityQuery, configMap string) (DeliveryMaterial, error) {
+	if r == nil || r.http == nil {
+		return DeliveryMaterial{}, ErrInvalidConfig
+	}
+	if query.ClusterID != r.clusterID || !dnsLabel.MatchString(query.AccountID) ||
+		!dnsSubdomain(query.ApplicationID) || !visibleASCII(string(query.NamespaceUID), 512) ||
+		!visibleASCII(string(query.ServiceAccountUID), 512) || !workloaddelivery.ValidConfigMapName(configMap) {
+		return DeliveryMaterial{}, ErrInvalidProfileIdentityQuery
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+	credential, err := readCredential(ctx, r.credentials)
+	if err != nil {
+		return DeliveryMaterial{}, err
+	}
+	namespacePath := "/api/v1/namespaces/" + query.AccountID
+	accountPath := namespacePath + "/serviceaccounts/" + query.ApplicationID
+	namespace := profileIdentityResource{
+		kind: "Namespace", resource: "namespaces", name: query.AccountID, uid: query.NamespaceUID,
+	}
+	account := profileIdentityResource{
+		kind: "ServiceAccount", resource: "serviceaccounts", name: query.ApplicationID, namespace: query.AccountID, uid: query.ServiceAccountUID,
+	}
+	retriedAccount := false
+	checkAccount := func() error {
+		status, err := r.checkResource(ctx, credential, accountPath, account)
+		if status != http.StatusInternalServerError || retriedAccount {
+			return err
+		}
+		if ctx.Err() != nil {
+			return unavailable(ctx)
+		}
+		retriedAccount = true
+		_, err = r.checkResource(ctx, credential, accountPath, account)
+		return err
+	}
+	if _, err := r.checkResource(ctx, credential, namespacePath, namespace); err != nil {
+		return DeliveryMaterial{}, err
+	}
+	if err := checkAccount(); err != nil {
+		return DeliveryMaterial{}, err
+	}
+	material, err := r.readConfigMapMaterial(ctx, credential, namespacePath, query.AccountID, configMap)
+	if err != nil {
+		return DeliveryMaterial{}, err
+	}
+	if err := checkAccount(); err != nil {
+		return DeliveryMaterial{}, err
+	}
+	if _, err := r.checkResource(ctx, credential, namespacePath, namespace); err != nil {
+		return DeliveryMaterial{}, err
+	}
+	return material, nil
+}
+
+func (r *ProfileIdentityReader) readConfigMapMaterial(ctx context.Context, credential, namespacePath, namespace, name string) (DeliveryMaterial, error) {
+	endpoint := r.origin
+	endpoint.Path = namespacePath + "/configmaps/" + name
+	raw, status, err := readKubernetesJSONResponse(ctx, r.http, endpoint, credential, maxPageBytes, true)
+	if err != nil {
+		return DeliveryMaterial{}, err
+	}
+	if ctx.Err() != nil {
+		return DeliveryMaterial{}, unavailable(ctx)
+	}
+	if status == http.StatusNotFound {
+		return DeliveryMaterial{}, profileNotFound(raw, profileIdentityResource{resource: "configmaps", name: name})
+	}
+	return decodeDeliveryMaterial(raw, namespace, name)
+}
+
+func decodeDeliveryMaterial(raw []byte, namespace, name string) (DeliveryMaterial, error) {
+	identity, err := decodeCoreIdentity(raw, "ConfigMap")
+	if err != nil || identity.name != name || identity.namespace != namespace {
+		return DeliveryMaterial{}, ErrInvalidResponse
+	}
+	var immutable bool
+	var data json.RawMessage
+	var binaryData map[string][]byte
+	if err := readObject(raw, map[string]any{"immutable": &immutable, "data": &data, "binaryData": &binaryData}); err != nil {
+		return DeliveryMaterial{}, err
+	}
+	if identity.deletionTimestamp != nil || !immutable || len(binaryData) != 0 || len(data) == 0 {
+		return DeliveryMaterial{}, ErrProfileIdentityMismatch
+	}
+	// Reject duplicate filenames and invalid Unicode without changing the bytes
+	// of any file that will be hashed by the caller.
+	canonical, err := jcs.Transform(data)
+	clear(canonical)
+	var files map[string]*string
+	if err != nil || json.Unmarshal(data, &files) != nil {
+		return DeliveryMaterial{}, ErrInvalidResponse
+	}
+	for _, file := range files {
+		if file == nil {
+			return DeliveryMaterial{}, ErrInvalidResponse
+		}
+	}
+	config := files[workloaddelivery.ConfigFileName]
+	ownerCA := files[workloaddelivery.OwnerCAFileName]
+	if ownerCA != nil {
+		if len(files) != 2 || config == nil || *config == "" || *ownerCA == "" {
+			return DeliveryMaterial{}, ErrProfileIdentityMismatch
+		}
+		if len(*config) > workloaddelivery.MaxFileConfigBytes || len(*config)+len(*ownerCA) > maxDeliveryMaterialBytes {
+			return DeliveryMaterial{}, ErrLimit
+		}
+		return DeliveryMaterial{Config: []byte(*config), OwnerCA: []byte(*ownerCA)}, nil
+	}
+	kanameCA := files[workloaddelivery.KanameCAFileName]
+	vaultCA := files[workloaddelivery.VaultCAFileName]
+	signingKey := files[workloaddelivery.SigningKeyFileName]
+	if len(files) != 4 || config == nil || kanameCA == nil || vaultCA == nil || signingKey == nil ||
+		*config == "" || *kanameCA == "" || *vaultCA == "" || *signingKey == "" {
+		return DeliveryMaterial{}, ErrProfileIdentityMismatch
+	}
+	if len(*config) > workloaddelivery.MaxFileConfigBytes || len(*config)+len(*kanameCA)+len(*vaultCA)+len(*signingKey) > maxDeliveryMaterialBytes {
+		return DeliveryMaterial{}, ErrLimit
+	}
+	return DeliveryMaterial{Config: []byte(*config), KanameCA: []byte(*kanameCA), VaultCA: []byte(*vaultCA), SigningKey: []byte(*signingKey)}, nil
+}

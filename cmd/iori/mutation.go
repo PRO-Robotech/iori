@@ -1,0 +1,326 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strconv"
+
+	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/gowebpki/jcs"
+
+	"github.com/PRO-Robotech/iori/internal/cliintent"
+	"github.com/PRO-Robotech/iori/internal/cliwait"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/trustedfile"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+var (
+	errPrecondition    = errors.New("invalid Iori write precondition file or target")
+	errResumeSource    = errors.New("cannot reconstruct the original Iori declaration")
+	errUnsupportedKind = errors.New("this Iori intent kind is unsupported by resume")
+	errSavedConflict   = errors.New("Iori intent has a recorded terminal conflict")
+)
+
+type mutationResult struct {
+	operation    *operation.Operation
+	receipt      *ioriv1.ReplaceSpecReceipt
+	vaultReceipt *ioriv1.VaultItemMutationReceipt
+	meta         ioriclient.ResponseMeta
+}
+
+func runMutation(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
+	var spec *ioriv1.ApplicationSpec
+	if cmd.name == "deploy" || cmd.name == "promote" {
+		var err error
+		spec, err = readSpec(cmd.specFile)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+	}
+	session, code, err := profileClient(ctx, cmd.profile, true)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return code
+	}
+	defer session.client.CloseIdleConnections()
+
+	var result mutationResult
+	switch cmd.name {
+	case "app create", "env create":
+		result, err = reserve(ctx, session, cmd, stderr)
+	case "deploy":
+		result, err = deploy(ctx, session, cmd, spec, stderr)
+	case "rollback":
+		result, err = rollback(ctx, session, cmd, stderr)
+	case "promote":
+		result, err = promote(ctx, session, cmd, spec, stderr)
+	case "resume":
+		result, err = resume(ctx, session, cmd.intentFile, cmd.wait, stderr)
+	}
+	code = mutationExitCode(err)
+	if err != nil {
+		writeRequestError(stderr, result.meta, err)
+	}
+	if result.vaultReceipt != nil {
+		return writeVaultResult(stdout, stderr, result, code)
+	}
+	if result.receipt == nil {
+		if result.operation != nil {
+			if err := writeResult(stdout, "operation get", result.operation); err != nil {
+				fmt.Fprintln(stderr, "cannot write the Iori response")
+				return 1
+			}
+		}
+		return code
+	}
+
+	var status *ioriv1.RevisionStatus
+	if err == nil && cmd.wait {
+		address := result.receipt.GetAddress()
+		revision := result.receipt.GetRevision()
+		var previous string
+		waited, waitErr := cliwait.Wait(ctx, session.client, address.GetEnvironmentId(), &revision, cliwait.Options{
+			Timeout: cmd.timeout, ExpectedAddress: address,
+			OnStatus: func(current cliwait.Result) {
+				state := current.Status.GetState()
+				if state != previous {
+					fmt.Fprintf(stderr, "Revision %d is %s\n", current.Revision, state)
+					previous = state
+				}
+			},
+		})
+		status, code = waited.Status, cliwait.ExitCode(waitErr)
+		if waitErr != nil {
+			writeRequestError(stderr, waited.Meta, waitErr)
+		}
+	}
+	if err := writeMutationResult(stdout, result, status); err != nil {
+		fmt.Fprintln(stderr, "cannot write the Iori response")
+		return 1
+	}
+	return code
+}
+
+func deploy(ctx context.Context, session profileSession, cmd command, spec *ioriv1.ApplicationSpec, stderr io.Writer) (mutationResult, error) {
+	var result mutationResult
+	source := cliintent.Source{SpecPath: cmd.specFile, PreconditionOnly: cmd.preconditionFile != ""}
+	var address *ioriv1.EnvironmentAddress
+	var precondition string
+	if source.PreconditionOnly {
+		var err error
+		precondition, err = loadWritePrecondition(cmd.preconditionFile, session.client.Origin(), cmd.envID)
+		if err != nil {
+			return result, err
+		}
+		address = &ioriv1.EnvironmentAddress{EnvironmentId: cmd.envID}
+	} else {
+		view, meta, err := session.client.GetEnvironment(ctx, cmd.envID)
+		result.meta = meta
+		if err != nil {
+			return result, err
+		}
+		environment := view.GetEnvironment()
+		if environment.GetRegistration() != "confirmed" {
+			return result, errors.New("Iori deploy requires a confirmed environment")
+		}
+		address = &ioriv1.EnvironmentAddress{
+			AccountId: environment.GetAccountId(), ProjectId: environment.GetProjectId(),
+			ApplicationId: environment.GetApplicationId(), EnvironmentId: environment.GetId(),
+		}
+		precondition = view.GetWritePrecondition()
+	}
+	input := &ioriv1.ReplaceSpecInput{WritePrecondition: precondition, Spec: spec}
+	journal, err := createSpecIntent(ctx, session, cmd.intentFile, cliintent.Deploy, address, input, source)
+	if err != nil {
+		return result, err
+	}
+	defer journal.Close()
+	return applyIntent(ctx, session.client, journal, input, stderr)
+}
+
+func createSpecIntent(ctx context.Context, session profileSession, path string, kind cliintent.Kind,
+	address *ioriv1.EnvironmentAddress, input *ioriv1.ReplaceSpecInput, source cliintent.Source,
+) (*cliintent.Journal, error) {
+	body, err := ioriclient.EncodeReplaceSpec(input)
+	if err != nil {
+		return nil, err
+	}
+	intent, err := cliintent.New(kind, session.client.Origin(), session.actor, address, input.GetWritePrecondition(), body, source)
+	if err != nil {
+		return nil, err
+	}
+	return cliintent.Create(ctx, path, intent)
+}
+
+func resume(ctx context.Context, session profileSession, path string, wait bool, stderr io.Writer) (mutationResult, error) {
+	var result mutationResult
+	journal, err := cliintent.Open(ctx, path)
+	if err != nil {
+		return result, err
+	}
+	defer journal.Close()
+	record := journal.Record()
+	if err := record.CheckIdentity(session.client.Origin(), session.actor); err != nil {
+		return result, err
+	}
+	if record.Vault != nil {
+		if wait {
+			return result, errVaultWait
+		}
+		return resumeVault(ctx, session, journal, record, stderr)
+	}
+	if record.Reservation != nil {
+		if wait {
+			return result, errReservationWait
+		}
+		return resumeReservation(ctx, session, journal, record, stderr)
+	}
+	if record.Kind != cliintent.Deploy && record.Kind != cliintent.Rollback && record.Kind != cliintent.Promote {
+		return result, errUnsupportedKind
+	}
+	if record.Receipt != nil {
+		op, meta, err := session.client.GetOperation(ctx, record.Receipt.OperationID)
+		result.meta = meta
+		if err != nil {
+			return result, err
+		}
+		receipt, err := ioriclient.DecodeReplaceSpecReceipt(op, record.Target.Address())
+		if err != nil {
+			return result, err
+		}
+		if receipt.GetRevision() != record.Receipt.Revision {
+			return result, errors.New("Iori operation revision differs from the saved receipt")
+		}
+		return mutationResult{operation: op, receipt: receipt, meta: meta}, nil
+	}
+	if record.Attempt != nil && record.Attempt.Conflict != "" {
+		result.meta.RequestID = record.Attempt.RequestID
+		return result, fmt.Errorf("%w (%s)", errSavedConflict, record.Attempt.Conflict)
+	}
+	var spec *ioriv1.ApplicationSpec
+	switch record.Kind {
+	case cliintent.Deploy, cliintent.Promote:
+		spec, err = readSpec(record.Source.SpecPath)
+		if err != nil {
+			return result, errResumeSource
+		}
+	case cliintent.Rollback:
+		spec, result.meta, err = resumeRollback(ctx, session.client, record)
+	}
+	if err != nil {
+		return result, err
+	}
+	input := &ioriv1.ReplaceSpecInput{WritePrecondition: record.WritePrecondition, Spec: spec}
+	body, err := ioriclient.EncodeReplaceSpec(input)
+	if err != nil {
+		return result, errResumeSource
+	}
+	if err := record.CheckBody(record.Target, body); err != nil {
+		return result, err
+	}
+	return applyIntent(ctx, session.client, journal, input, stderr)
+}
+
+func applyIntent(ctx context.Context, client *ioriclient.Client, journal *cliintent.Journal,
+	input *ioriv1.ReplaceSpecInput, stderr io.Writer,
+) (mutationResult, error) {
+	if _, err := fmt.Fprintln(stderr, "Iori intent file", journal.Path()); err != nil {
+		return mutationResult{}, errors.New("cannot report the Iori intent path")
+	}
+	intent := journal.Record().Intent
+	address := intent.Target.Address()
+	op, meta, err := client.ReplaceSpec(ctx, address, input, intent.IdempotencyKey)
+	if err != nil {
+		observeFailedAttempt(journal, meta, err, stderr)
+		return mutationResult{meta: meta}, err
+	}
+	receipt, err := ioriclient.DecodeReplaceSpecReceipt(op, address)
+	if err != nil {
+		return mutationResult{meta: meta}, ioriclient.ErrAmbiguous
+	}
+	result := mutationResult{operation: op, receipt: receipt, meta: meta}
+	err = journal.SaveReceipt(cliintent.Receipt{OperationID: op.GetId(), Revision: receipt.GetRevision(), RequestID: meta.RequestID})
+	return result, err
+}
+
+func observeFailedAttempt(journal *cliintent.Journal, meta ioriclient.ResponseMeta, requestErr error, stderr io.Writer) {
+	var remote *ioriclient.APIError
+	attempt := cliintent.Attempt{RequestID: meta.RequestID}
+	if errors.As(requestErr, &remote) && journal.Record().AllowsConflict(remote.Reason) {
+		attempt.Conflict = remote.Reason
+	}
+	if attempt.Conflict != "" || (attempt.RequestID != "" && errors.Is(requestErr, ioriclient.ErrAmbiguous)) {
+		if err := journal.SaveAttempt(attempt); err != nil {
+			fmt.Fprintln(stderr, err)
+		}
+	}
+}
+
+func loadWritePrecondition(path, origin, environment string) (string, error) {
+	raw, err := trustedfile.Read(path, 8<<10, false)
+	if err != nil {
+		return "", errPrecondition
+	}
+	data, err := jcs.Transform(raw)
+	if err != nil {
+		return "", errPrecondition
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil || len(fields) != 3 {
+		return "", errPrecondition
+	}
+	var fileOrigin, envID, precondition string
+	if json.Unmarshal(fields["apiOrigin"], &fileOrigin) != nil || json.Unmarshal(fields["environmentId"], &envID) != nil ||
+		json.Unmarshal(fields["writePrecondition"], &precondition) != nil || envID != environment || precondition == "" {
+		return "", errPrecondition
+	}
+	canonical, err := ioriclient.NormalizeOrigin(fileOrigin)
+	if err != nil || canonical != origin {
+		return "", errPrecondition
+	}
+	return precondition, nil
+}
+
+func mutationExitCode(err error) int {
+	switch {
+	case errors.Is(err, cliintent.ErrIdentityMismatch):
+		return 3
+	case errors.Is(err, errSavedConflict):
+		return 6
+	case errors.Is(err, errPrecondition), errors.Is(err, errResumeSource), errors.Is(err, errUnsupportedKind),
+		errors.Is(err, errRollbackPlan), errors.Is(err, errPromotionPlan),
+		errors.Is(err, cliintent.ErrExists), errors.Is(err, cliintent.ErrNotFound), errors.Is(err, cliintent.ErrUnsafeFile),
+		errors.Is(err, cliintent.ErrInvalidRecord), errors.Is(err, cliintent.ErrBodyMismatch),
+		errors.Is(err, cliintent.ErrIntegrity), errors.Is(err, errVaultValues), errors.Is(err, errVaultWait), errors.Is(err, errReservationWait):
+		return 2
+	default:
+		return cliwait.ExitCode(err)
+	}
+}
+
+func writeMutationResult(stdout io.Writer, result mutationResult, status *ioriv1.RevisionStatus) error {
+	operation, err := commandJSON(result.operation)
+	if err != nil {
+		return err
+	}
+	var statusJSON json.RawMessage
+	if status != nil {
+		statusJSON, err = commandJSON(status)
+		if err != nil {
+			return err
+		}
+	}
+	return json.NewEncoder(stdout).Encode(struct {
+		Operation json.RawMessage `json:"operation"`
+		Revision  string          `json:"revision"`
+		Status    json.RawMessage `json:"status,omitempty"`
+	}{Operation: operation, Revision: strconv.FormatInt(result.receipt.GetRevision(), 10), Status: statusJSON})
+}

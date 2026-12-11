@@ -1,0 +1,60 @@
+apiVersion: iam/v1
+module: iori
+revision: 1
+resources:
+  - name: application
+    objectType: iori_application
+    parents: [project]
+    producer: authored
+    permanentProject: true
+    verbs:
+      - {name: confirmApplicationRegistration, class: confirmapplicationregistration, from: [project], subjects: [user, service_account]}
+      - {name: confirmEnvironmentRegistration, class: confirmenvironmentregistration, from: [project], subjects: [user, service_account]}
+      - {name: listEnvironments, class: listenvironments, from: [project]}
+      - {name: readApplication, class: readapplication, from: [project]}
+      - {name: readDraft, class: readdraft, from: [project]}
+      - {name: reserveEnvironment, class: reserveenvironment, from: [project]}
+      - {name: supportDraft, class: supportdraft, from: [project]}
+  - name: environment
+    objectType: iori_environment
+    parents: [{name: parent, type: iori_application}]
+    producer: authored
+    permanentProject: true
+    verbs:
+      - {name: assignController, class: assigncontroller, from: [parent]}
+      - {name: closeVaultIntent, class: closevaultintent, from: [parent]}
+      - {name: createConfig, class: createconfig, from: [parent]}
+      - {name: createSecret, class: createsecret, from: [parent]}
+      - {name: listConfigs, class: listconfigs, from: [parent]}
+      - {name: listSecrets, class: listsecrets, from: [parent]}
+      - {name: readAssignment, class: readassignment, from: [parent]}
+      - {name: readAudit, class: readaudit, from: [parent]}
+      - {name: readControllerTarget, class: readcontrollertarget, from: [parent], subjects: [service_account]}
+      - {name: readEnvironment, class: readenvironment, from: [parent]}
+      - {name: readRevisionStatus, class: readrevisionstatus, from: [parent]}
+      - {name: readSpecHistory, class: readspechistory, from: [parent]}
+      - {name: reportAssignmentBarrier, class: reportassignmentbarrier, from: [parent], subjects: [service_account]}
+      - {name: reportStatus, class: reportstatus, from: [parent], subjects: [service_account]}
+      - {name: writeSpec, class: writespec, from: [parent]}
+  - name: secret
+    objectType: iori_secret
+    parents: [{name: parent, type: iori_environment}]
+    producer: authored
+    permanentProject: true
+    verbs:
+      - {name: deleteSecret, class: deletesecret, from: [parent]}
+      - {name: readSecret, class: readsecret, from: [parent]}
+      - {name: readSecretValue, class: readsecretvalue, from: [parent]}
+      - {name: updateSecret, class: updatesecret, from: [parent]}
+      - {name: useSecret, class: usesecret, from: [parent]}
+  - name: config
+    objectType: iori_config
+    parents: [{name: parent, type: iori_environment}]
+    producer: authored
+    permanentProject: true
+    verbs:
+      - {name: deleteConfig, class: deleteconfig, from: [parent]}
+      - {name: readConfig, class: readconfig, from: [parent]}
+      - {name: readConfigValues, class: readconfigvalues, from: [parent]}
+      - {name: updateConfig, class: updateconfig, from: [parent]}
+      - {name: useConfig, class: useconfig, from: [parent]}

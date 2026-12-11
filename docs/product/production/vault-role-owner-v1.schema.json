@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Iori Vault role owner read-back v1 envelopes",
+  "description": "POST /v1/read-back-role over mTLS with RFC 8785 canonical JSON in both directions. The owner maps the authenticated role-reader to the installation, exchange caller and approved Vault profile, derives the role and ACL independently, and signs after read-back. Iori correlates the reply and independently verifies the signed proof.",
+  "oneOf": [{"$ref": "#/$defs/request"}, {"$ref": "#/$defs/response"}],
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$"},
+    "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "uuid": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},
+    "decimal": {"type": "string", "pattern": "^[1-9][0-9]{0,18}$"},
+    "scope": {
+      "type": "object",
+      "required": ["accountId", "projectId", "applicationId", "environmentId", "kind", "resourceId", "resourceVersion", "rpc", "purpose", "operation"],
+      "additionalProperties": false,
+      "properties": {
+        "accountId": {"$ref": "#/$defs/id"},
+        "projectId": {"$ref": "#/$defs/id"},
+        "applicationId": {"type": "string", "pattern": "^iap-[0-9a-hjkmnp-tv-z]{17}$"},
+        "environmentId": {"type": "string", "pattern": "^ien-[0-9a-hjkmnp-tv-z]{17}$"},
+        "kind": {"enum": ["secret", "config"]},
+        "resourceId": {"type": "string", "pattern": "^(ise|icf)-[0-9a-hjkmnp-tv-z]{17}$"},
+        "resourceVersion": {"$ref": "#/$defs/decimal"},
+        "rpc": {"enum": ["/kacho.cloud.iori.v1.SecretService/Create", "/kacho.cloud.iori.v1.SecretService/Update", "/kacho.cloud.iori.v1.SecretService/Delete", "/kacho.cloud.iori.v1.SecretService/ReadValue", "/kacho.cloud.iori.v1.ConfigService/Create", "/kacho.cloud.iori.v1.ConfigService/Update", "/kacho.cloud.iori.v1.ConfigService/Delete", "/kacho.cloud.iori.v1.ConfigService/Get", "/kacho.cloud.iori.v1.EnvironmentService/ValidateSpec", "/kacho.cloud.iori.v1.EnvironmentService/ReplaceSpec"]},
+        "purpose": {"enum": ["read", "reference", "write", "recover"]},
+        "operation": {"enum": ["data_read", "subkeys_read", "cas_create"]},
+        "subjectId": {"type": "string", "pattern": "^(user|service_account):[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$"},
+        "clientId": {"$ref": "#/$defs/id"},
+        "intentId": {"type": "string", "pattern": "^ior[0-9a-hjkmnp-tv-z]{17}$"}
+      },
+      "allOf": [
+        {"if": {"properties": {"kind": {"const": "secret"}}}, "then": {"properties": {"resourceId": {"pattern": "^ise-"}, "rpc": {"not": {"pattern": "ConfigService/"}}}}, "else": {"properties": {"resourceId": {"pattern": "^icf-"}, "rpc": {"not": {"pattern": "SecretService/"}}}}},
+        {"if": {"properties": {"purpose": {"enum": ["write", "recover"]}}}, "then": {"required": ["subjectId", "clientId", "intentId"], "properties": {"rpc": {"pattern": "/(Create|Update|Delete)$"}}}, "else": {"not": {"anyOf": [{"required": ["subjectId"]}, {"required": ["clientId"]}, {"required": ["intentId"]}]}}},
+        {"if": {"properties": {"purpose": {"const": "write"}}}, "then": {"properties": {"operation": {"const": "cas_create"}}}},
+        {"if": {"properties": {"purpose": {"enum": ["reference", "recover"]}}}, "then": {"properties": {"operation": {"const": "subkeys_read"}}}},
+        {"if": {"properties": {"purpose": {"const": "read"}}}, "then": {"properties": {"operation": {"const": "data_read"}, "rpc": {"pattern": "/(Get|ReadValue)$"}}}},
+        {"if": {"properties": {"purpose": {"const": "reference"}}}, "then": {"properties": {"rpc": {"pattern": "/(ValidateSpec|ReplaceSpec)$"}}}},
+        {"if": {"properties": {"rpc": {"pattern": "/Create$"}}}, "then": {"properties": {"resourceVersion": {"const": "1"}}}}
+      ]
+    },
+    "request": {
+      "type": "object",
+      "required": ["version", "installationId", "attemptId", "caller", "metadataHash", "startedAtMs", "deadlineMs", "profileDigest", "scope"],
+      "additionalProperties": false,
+      "properties": {
+        "version": {"const": 1},
+        "installationId": {"$ref": "#/$defs/id"},
+        "attemptId": {"$ref": "#/$defs/uuid"},
+        "caller": {"type": "string", "pattern": "^spiffe://[a-z0-9._-]{1,255}(/[A-Za-z0-9._-]+)+$"},
+        "metadataHash": {"$ref": "#/$defs/digest"},
+        "startedAtMs": {"$ref": "#/$defs/decimal"},
+        "deadlineMs": {"$ref": "#/$defs/decimal"},
+        "profileDigest": {"$ref": "#/$defs/digest"},
+        "scope": {"$ref": "#/$defs/scope"}
+      }
+    },
+    "response": {
+      "type": "object",
+      "required": ["version", "attemptId", "metadataHash", "roleJws"],
+      "additionalProperties": false,
+      "properties": {
+        "version": {"const": 1},
+        "attemptId": {"$ref": "#/$defs/uuid"},
+        "metadataHash": {"$ref": "#/$defs/digest"},
+        "roleJws": {"type": "string", "maxLength": 8192, "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$"}
+      }
+    }
+  }
+}

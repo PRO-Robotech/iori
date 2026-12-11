@@ -1,0 +1,329 @@
+//go:build linux
+
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/vaultpath"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+	"github.com/PRO-Robotech/iori/internal/workloadfederation"
+	"github.com/PRO-Robotech/iori/internal/workloadgrant"
+)
+
+type workloadDeliveryOwnerConfiguration struct {
+	Version           int                          `json:"version"`
+	InstallationID    string                       `json:"installationId"`
+	Timeout           Duration                     `json:"timeout"`
+	Listen            HTTPSListener                `json:"listen"`
+	KanameIssuer      string                       `json:"kanameIssuer"`
+	Kaname            KanameAdmission              `json:"kaname"`
+	KanameTokenCAFile string                       `json:"kanameTokenCaFile"`
+	TokenReview       workloadDeliveryTokenReview  `json:"tokenReview"`
+	ProfileID         string                       `json:"profileId"`
+	ProfileDigest     string                       `json:"profileDigest"`
+	ObservationVault  workloadDeliveryVault        `json:"observationVault"`
+	Observation       protectedWorkloadObservation `json:"observation"`
+	Routes            []workloadDeliveryGuardRoute `json:"routes"`
+}
+
+type workloadDeliveryTokenReview struct {
+	Issuer         string `json:"issuer"`
+	CredentialFile string `json:"credentialFile"`
+}
+
+type workloadDeliveryVault struct {
+	Origin    string `json:"origin"`
+	Namespace string `json:"namespace"`
+	KVMount   string `json:"kvMount"`
+}
+
+type workloadDeliveryGuardRoute struct {
+	KVMount       string       `json:"kvMount"`
+	Guard         ReadOwner    `json:"guard"`
+	ProofAudience string       `json:"proofAudience"`
+	Signer        effectSigner `json:"signer"`
+}
+
+// OpenWorkloadDeliveryOwner assembles the external Pod HTTPS listener and
+// returns its upstream cleanup. Requests use native Kubernetes TokenReview,
+// Kaname OAuth and the installed guarded Vault routes.
+func OpenWorkloadDeliveryOwner(ctx context.Context, path string) (*http.Server, func(), error) {
+	cfg, err := loadWorkloadDeliveryOwnerConfiguration(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	server, err := cfg.listener()
+	if err != nil {
+		return nil, nil, err
+	}
+	release, err := cfg.install(ctx, server)
+	if err != nil {
+		return nil, nil, err
+	}
+	return server, release, nil
+}
+
+func loadWorkloadDeliveryOwnerConfiguration(path string) (workloadDeliveryOwnerConfiguration, error) {
+	raw, err := readMaterial(path, maxConfigSize, false)
+	if err != nil {
+		return workloadDeliveryOwnerConfiguration{}, errors.New("could not read trusted workload delivery owner configuration")
+	}
+	defer clear(raw)
+	var cfg workloadDeliveryOwnerConfiguration
+	if err := decodeStrictJSON(raw, &cfg, "workload delivery owner configuration"); err != nil {
+		return workloadDeliveryOwnerConfiguration{}, err
+	}
+	if err := cfg.validate(); err != nil {
+		return workloadDeliveryOwnerConfiguration{}, err
+	}
+	return cfg, nil
+}
+
+func (cfg workloadDeliveryOwnerConfiguration) validate() error {
+	if cfg.Version != 1 || !jwsv1.ValidID(cfg.InstallationID) || !jwsv1.ValidID(cfg.Observation.Slot.ClusterID) ||
+		!jwsv1.ValidID(cfg.ProfileID) || !workloaddelivery.ValidMaterialDigest(cfg.ProfileDigest) ||
+		cfg.Timeout.Value() <= 0 || cfg.Timeout.Value() > vaultkv.MaxOperationTime {
+		return errors.New("workload delivery owner requires version 1, exact installation and profile pins, and an upstream timeout up to 3s")
+	}
+	if !exactHTTPSOrigin(cfg.KanameIssuer) || !validMaterialPath(cfg.KanameTokenCAFile) ||
+		!workloaddelivery.ValidSubjectTokenAudience(cfg.Kaname.Audience) || cfg.Kaname.Audience == cfg.KanameIssuer ||
+		cfg.Kaname.Timeout.Value() <= 0 || cfg.Kaname.Timeout.Value() > vaultkv.MaxOperationTime || cfg.Kaname.PortalClientID != "" ||
+		!jwsv1.ValidID(cfg.Observation.ClientID) || !jwsv1.ValidID(cfg.Observation.ServiceAccountID) ||
+		len(cfg.Kaname.ServiceAccountClients) != 1 || cfg.Kaname.ServiceAccountClients[cfg.Observation.ClientID] != cfg.Observation.ServiceAccountID {
+		return errors.New("workload delivery requires a dedicated Kaname OAuth audience, issuer and exact service account client")
+	}
+	if !validMaterialPath(cfg.TokenReview.CredentialFile) || !validMaterialPath(cfg.Observation.Kubernetes.TokenFile) ||
+		cfg.TokenReview.CredentialFile == cfg.Observation.Kubernetes.TokenFile ||
+		cfg.TokenReview.CredentialFile == cfg.Observation.Kubernetes.RetirementReadTokenFile ||
+		cfg.TokenReview.CredentialFile == cfg.Observation.Material.Kubernetes.ReadTokenFile ||
+		cfg.TokenReview.CredentialFile == cfg.Observation.Controller.BearerFile {
+		return errors.New("workload delivery requires separate Kubernetes TokenReview and observation credentials")
+	}
+	return cfg.validateRoutes()
+}
+
+func (cfg workloadDeliveryOwnerConfiguration) validateRoutes() error {
+	primary := cfg.ObservationVault.endpoint(cfg.ObservationVault.KVMount)
+	if !exactHTTPSOrigin(primary.Origin) || primary.Validate() != nil {
+		return errors.New("workload delivery requires an exact protected Vault observation endpoint")
+	}
+	mounts := make(map[string]bool, len(cfg.Routes))
+	guardOrigins := make(map[string]bool, len(cfg.Routes))
+	for _, route := range cfg.Routes {
+		if cfg.ObservationVault.endpoint(route.KVMount).Validate() != nil || mounts[route.KVMount] ||
+			!exactHTTPSOrigin(route.Guard.Origin) || route.Guard.Origin == primary.Origin || guardOrigins[route.Guard.Origin] ||
+			!ownerhttp.ValidPeerURI(route.Guard.PeerURI) || !validMaterialPath(route.Signer.SeedFile) {
+			return errors.New("workload delivery routes require unique Vault mounts and pinned independent guard receivers")
+		}
+		mounts[route.KVMount] = true
+		guardOrigins[route.Guard.Origin] = true
+	}
+	if !mounts[primary.KVMount] {
+		return errors.New("workload delivery requires a route for the Vault observation mount")
+	}
+	return nil
+}
+
+func (vault workloadDeliveryVault) endpoint(mount string) vaultkv.Endpoint {
+	return vaultkv.Endpoint{Origin: vault.Origin, Namespace: vault.Namespace, KVMount: mount, AuthMode: vaultkv.AuthProtectedOAuth}
+}
+
+func (cfg workloadDeliveryOwnerConfiguration) listener() (*http.Server, error) {
+	host, port, splitErr := net.SplitHostPort(cfg.Listen.Address)
+	number, portErr := strconv.ParseUint(port, 10, 16)
+	if splitErr != nil || portErr != nil || number == 0 || strings.ContainsAny(host, " \t\r\n/?#@") {
+		return nil, errors.New("workload delivery owner requires an explicit TCP address and port")
+	}
+	certificate, err := loadKeyPair(cfg.Listen.CertificateFile, cfg.Listen.KeyFile)
+	if err != nil {
+		return nil, errors.New("could not load the workload delivery listener certificate and key")
+	}
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	server := &http.Server{
+		Addr: cfg.Listen.Address, Protocols: protocols,
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS13,
+			ClientAuth: tls.NoClientCert, SessionTicketsDisabled: true},
+		ReadHeaderTimeout: 2 * time.Second, ReadTimeout: workloaddelivery.MaxPrepareDuration,
+		WriteTimeout: workloaddelivery.MaxPrepareDuration + 2*time.Second, MaxHeaderBytes: 8 << 10,
+		ErrorLog: log.New(io.Discard, "", 0),
+	}
+	server.SetKeepAlivesEnabled(false)
+	return server, nil
+}
+
+func (cfg workloadDeliveryOwnerConfiguration) install(ctx context.Context, server *http.Server) (_ func(), err error) {
+	budget := cfg.Timeout.Value()
+	admission, err := cfg.Kaname.load(cfg.KanameIssuer)
+	if err != nil {
+		return nil, errors.New("could not load dedicated workload delivery Kaname admission material")
+	}
+	identities := []vaultRouteIdentity{
+		{&server.TLSConfig.Certificates[0], x509.ExtKeyUsageServerAuth},
+		{&admission.TLSConfig.Certificates[0], x509.ExtKeyUsageClientAuth},
+	}
+	if admission.RevocationTLSConfig != nil {
+		identities = append(identities, vaultRouteIdentity{&admission.RevocationTLSConfig.Certificates[0], x509.ExtKeyUsageClientAuth})
+	}
+	routes, peers, routesTLS, err := cfg.openRoutes(budget)
+	if err != nil {
+		return nil, err
+	}
+	identities = append(identities, routesTLS...)
+	if err := separateVaultRouteIdentities(peers, identities); err != nil {
+		return nil, err
+	}
+	reviewer, err := cfg.openTokenReview(ctx, budget)
+	if err != nil {
+		return nil, err
+	}
+	kanameRoots, err := LoadRoots(cfg.KanameTokenCAFile)
+	if err != nil {
+		return nil, errors.New("could not load pinned Kaname OAuth token endpoint trust")
+	}
+	authority, err := access.NewDirectKaname(admission)
+	if err != nil {
+		return nil, errors.New("invalid workload delivery Kaname admission configuration")
+	}
+	var releaseObservation func()
+	release := sync.OnceFunc(func() {
+		if releaseObservation != nil {
+			releaseObservation()
+		}
+		_ = authority.Close()
+	})
+	defer func() {
+		if err != nil {
+			release()
+		}
+	}()
+	tokens, err := workloadfederation.NewTokenClient(workloadfederation.TokenConfig{
+		Origin: cfg.KanameIssuer, Audience: cfg.Kaname.Audience, RootCAs: kanameRoots, Timeout: budget,
+	}, authority)
+	if err != nil {
+		return nil, err
+	}
+	endpoint := cfg.ObservationVault.endpoint(cfg.ObservationVault.KVMount)
+	profile := protectedObservationProfile{ID: cfg.ProfileID, Digest: cfg.ProfileDigest, VaultAudience: cfg.Kaname.Audience}
+	observer, releaseObservation, err := cfg.Observation.open(cfg.InstallationID, cfg.KanameIssuer, profile, endpoint, budget, peers, identities)
+	if err != nil {
+		return nil, err
+	}
+	broker, err := workloadfederation.NewBroker(cfg.InstallationID, cfg.Observation.Slot.ClusterID, reviewer, tokens, observer.ObserveDelivery)
+	if err != nil {
+		return nil, err
+	}
+	owner, err := workloadfederation.NewDeliveryOwner(broker, observer, routes)
+	if err != nil {
+		return nil, err
+	}
+	server.Handler, err = workloadfederation.NewPrepareHandler(owner)
+	if err != nil {
+		return nil, err
+	}
+	return release, nil
+}
+
+func (cfg workloadDeliveryOwnerConfiguration) openTokenReview(ctx context.Context, budget time.Duration) (*workloadfederation.TokenReviewer, error) {
+	if ctx == nil || ctx.Err() != nil {
+		return nil, errors.New("workload delivery TokenReview startup interrupted")
+	}
+	kubernetes := cfg.Observation.Kubernetes
+	roots, err := LoadRoots(kubernetes.CAFile)
+	if err != nil {
+		return nil, errors.New("could not load the pinned Kubernetes TokenReview CA")
+	}
+	credential := distinctWorkloadReviewCredential(cfg.TokenReview.CredentialFile, kubernetes.TokenFile,
+		cfg.Observation.Material.Kubernetes.ReadTokenFile)
+	if _, err := credential(ctx); err != nil {
+		return nil, err
+	}
+	return workloadfederation.NewTokenReviewer(workloadfederation.TokenReviewConfig{
+		Origin: kubernetes.Origin, Issuer: cfg.TokenReview.Issuer, RootCAs: roots, Credential: credential, Timeout: budget,
+	})
+}
+
+func distinctWorkloadReviewCredential(reviewFile string, readFiles ...string) func(context.Context) (string, error) {
+	review := effectTokenFile(reviewFile, true)
+	readers := make([]func(context.Context) (string, error), 0, len(readFiles))
+	for _, file := range readFiles {
+		readers = append(readers, effectTokenFile(file, true))
+	}
+	return func(ctx context.Context) (string, error) {
+		reviewToken, err := review(ctx)
+		if err != nil || reviewToken == "" {
+			return "", errors.New("could not load the dedicated Kubernetes TokenReview credential")
+		}
+		for _, read := range readers {
+			readToken, err := read(ctx)
+			if err != nil || readToken == "" || readToken == reviewToken {
+				return "", errors.New("workload delivery requires distinct Kubernetes TokenReview and observation credentials")
+			}
+		}
+		return reviewToken, nil
+	}
+}
+
+func (cfg workloadDeliveryOwnerConfiguration) openRoutes(budget time.Duration) ([]workloadfederation.ProtectedReadRoute, []string, []vaultRouteIdentity, error) {
+	routes := make([]workloadfederation.ProtectedReadRoute, 0, len(cfg.Routes))
+	peers := make([]string, 0, len(cfg.Routes))
+	identities := make([]vaultRouteIdentity, 0, len(cfg.Routes))
+	for _, route := range cfg.Routes {
+		transport, err := loadWorkloadOwnerTransport(route.Guard, budget)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		endpoint := cfg.ObservationVault.endpoint(route.KVMount)
+		client, err := vaultpath.NewClient(vaultpath.ClientConfig{
+			Endpoint: endpoint, Origin: transport.Origin, PeerURI: transport.PeerURI,
+			ClientCertificate: transport.ClientCertificate, RootCAs: transport.RootCAs, Timeout: transport.Timeout,
+		})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		signer, err := loadWorkloadDeliverySigner(route.Signer, workloadgrant.Config{
+			InstallationID: cfg.InstallationID, ClusterID: cfg.Observation.Slot.ClusterID,
+			ProfileID: cfg.ProfileID, ProfileDigest: cfg.ProfileDigest, Audience: route.ProofAudience,
+			OAuthIssuer: cfg.KanameIssuer, VaultAudience: cfg.Kaname.Audience, Endpoint: endpoint, JobTargetID: cfg.Observation.jobTargetID(),
+		})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		routes = append(routes, workloadfederation.ProtectedReadRoute{Signer: signer, Client: client})
+		peers = append(peers, transport.PeerURI)
+		identities = append(identities, vaultRouteIdentity{&transport.ClientCertificate, x509.ExtKeyUsageClientAuth})
+	}
+	return routes, peers, identities, nil
+}
+
+func loadWorkloadDeliverySigner(signing effectSigner, profile workloadgrant.Config) (*workloadgrant.Signer, error) {
+	seed, err := readMaterial(signing.SeedFile, ed25519.SeedSize, true)
+	defer clear(seed)
+	if err != nil || len(seed) != ed25519.SeedSize {
+		return nil, errors.New("could not load the trusted workload delivery operation proof seed")
+	}
+	private := ed25519.NewKeyFromSeed(seed)
+	defer clear(private)
+	return workloadgrant.NewSigner(profile, vaultgrant.SigningKey{Issuer: signing.Issuer, KeyID: signing.KeyID, Key: private})
+}

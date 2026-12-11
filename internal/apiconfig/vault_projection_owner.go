@@ -1,0 +1,438 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/referencemeta"
+	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/vaultprojection"
+	"github.com/PRO-Robotech/iori/internal/workloadfederation"
+)
+
+type vaultProjectionOwnerConfig struct {
+	Version        int                      `json:"version"`
+	InstallationID string                   `json:"installationId"`
+	Timeout        Duration                 `json:"timeout"`
+	Database       Database                 `json:"database"`
+	WAL            WALConfig                `json:"wal"`
+	Authority      ReadOwner                `json:"candidateAuthority"`
+	Runtime        *ReadOwner               `json:"runtimeBindingAuthority,omitempty"`
+	DatabaseOwner  *ReadOwner               `json:"databaseBindingAuthority,omitempty"`
+	Vault          projectionOwnerVault     `json:"vault"`
+	Proof          *projectionOwnerProof    `json:"proof,omitempty"`
+	CatalogFile    string                   `json:"catalogFile,omitempty"`
+	Workloads      []projectionWorkloadSlot `json:"workloads,omitempty"`
+}
+
+type projectionOwnerVault struct {
+	Origin               string                             `json:"origin"`
+	Namespace            string                             `json:"namespace"`
+	KVMount              string                             `json:"kvMount"`
+	DatabaseKVMounts     []string                           `json:"databaseKvMounts,omitempty"`
+	CAFile               string                             `json:"caFile"`
+	MetadataTokenFile    string                             `json:"metadataTokenFile"`
+	ProfileReadTokenFile string                             `json:"profileReadTokenFile"`
+	ProfileDigest        string                             `json:"profileDigest"`
+	Profile              vaultprojection.VaultOAuthProfile  `json:"profile"`
+	OpenBao              *vaultprojection.OpenBaoJWTProfile `json:"openBao,omitempty"`
+	SubjectEntityIDs     map[string]string                  `json:"subjectEntityIds"`
+}
+
+type projectionOwnerProof struct {
+	Listen            ControllerListener          `json:"listen"`
+	Audience          string                      `json:"audience"`
+	Callers           []string                    `json:"callers"`
+	SigningKey        VaultMetadataKey            `json:"signingKey"`
+	WorkloadCallers   []string                    `json:"workloadCallers,omitempty"`
+	ScopedObservation *scopedVaultProjectionOwner `json:"scopedObservation,omitempty"`
+}
+
+// OpenVaultProjectionProofOwner opens only the read-only service and its
+// dedicated database role. It never initiates native Vault changes.
+func OpenVaultProjectionProofOwner(ctx context.Context, path string) (*http.Server, func(), error) {
+	cfg, err := loadVaultProjectionOwner(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if cfg.Proof == nil || cfg.CatalogFile != "" {
+		return nil, nil, errors.New("Vault proof owner requires only a proof listener configuration")
+	}
+	proof := cfg.Proof
+	if proof.ScopedObservation == nil && (len(proof.Callers)+len(proof.WorkloadCallers) == 0 ||
+		(len(proof.Callers) == 0 && (proof.Audience != "" || proof.SigningKey != (VaultMetadataKey{}) || cfg.Authority != (ReadOwner{}))) ||
+		(len(proof.WorkloadCallers) == 0 && len(cfg.Workloads) != 0) || (len(proof.WorkloadCallers) != 0 && len(cfg.Workloads) != 1)) {
+		return nil, nil, errors.New("Vault projection proof owner must pin its configured readers and exact workload slot")
+	}
+	for _, peer := range proof.WorkloadCallers {
+		if slices.Contains(proof.Callers, peer) {
+			return nil, nil, errors.New("Vault user and workload projection proofs require separate caller identities")
+		}
+	}
+	server, err := ownerListener(proof.Listen, "Vault projection proof owner", cfg.Timeout.Value())
+	if err != nil {
+		return nil, nil, err
+	}
+	server.TLSConfig.MinVersion = tls.VersionTLS13
+	var scoped *installedScopedVaultProjection
+	if proof.ScopedObservation != nil {
+		scoped, err = cfg.loadScopedProjectionOwner(ctx, server)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	native, err := cfg.openNative()
+	if err != nil {
+		return nil, nil, err
+	}
+	database, err := cfg.Database.Load()
+	if err != nil {
+		native.Close()
+		return nil, nil, err
+	}
+	wal, err := cfg.WAL.load(cfg.InstallationID)
+	if err != nil {
+		native.Close()
+		return nil, nil, err
+	}
+	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	journal, err := vaultprojection.OpenPostgresReader(startup, database, wal)
+	if err != nil {
+		native.Close()
+		return nil, nil, err
+	}
+	closeOwner := func() { journal.Close(); native.Close() }
+	reader, err := vaultprojection.NewReader(cfg.projectionConfig(), journal, native)
+	if err != nil {
+		closeOwner()
+		return nil, nil, err
+	}
+	if scoped != nil {
+		server.Handler, err = scoped.handler(reader)
+		if err != nil {
+			closeOwner()
+			return nil, nil, err
+		}
+		return server, closeOwner, nil
+	}
+	handler, closeUpstreams, err := cfg.openProofHandlers(reader, &server.TLSConfig.Certificates[0])
+	if err != nil {
+		closeOwner()
+		return nil, nil, err
+	}
+	server.Handler = handler
+	return server, func() { closeUpstreams(); closeOwner() }, nil
+}
+
+func (c vaultProjectionOwnerConfig) openProofHandlers(reader *vaultprojection.Reader, listener *tls.Certificate) (http.Handler, func(), error) {
+	proof := c.Proof
+	reserved := append(slices.Clone(proof.Callers), proof.WorkloadCallers...)
+	mux := http.NewServeMux()
+	var actorTransport *ownerhttp.Config
+	if len(proof.Callers) != 0 {
+		transport, err := c.candidateAuthorityTransport(reserved)
+		if err != nil {
+			return nil, nil, err
+		}
+		actorTransport = &transport
+		handler, err := c.openActorProof(reader, transport)
+		if err != nil {
+			return nil, nil, err
+		}
+		mux.Handle("/", handler)
+	}
+	if len(proof.WorkloadCallers) == 0 {
+		if c.Runtime != nil {
+			return nil, nil, errors.New("Vault runtime binding authority requires an installed workload slot")
+		}
+		return mux, func() {}, nil
+	}
+	slots, closeSlots, err := c.openWorkloadSlots(reserved, actorTransport, listener)
+	if err != nil {
+		return nil, nil, err
+	}
+	source, err := vaultprojection.NewWorkloadReader(slots[0], reader)
+	if err != nil {
+		closeSlots()
+		return nil, nil, err
+	}
+	w := c.Workloads[0]
+	jobTarget := ""
+	if w.Job != nil {
+		jobTarget = w.TargetID
+	}
+	handler, err := workloadfederation.NewWorkloadProjectionHandler(workloadfederation.WorkloadProjectionHandlerConfig{
+		InstallationID: c.InstallationID, ClusterID: w.ClusterID, JobTargetID: jobTarget, Vault: c.projectionConfig().Endpoint,
+		Callers: proof.WorkloadCallers, Timeout: c.Timeout.Value(),
+	}, source)
+	if err != nil {
+		closeSlots()
+		return nil, nil, err
+	}
+	mux.Handle(workloadfederation.WorkloadProjectionPath, handler)
+	return mux, closeSlots, nil
+}
+
+func (c vaultProjectionOwnerConfig) openActorProof(reader *vaultprojection.Reader, transport ownerhttp.Config) (http.Handler, error) {
+	candidates, err := vaultgrant.NewProjectionAuthorityClient(transport)
+	if err != nil {
+		return nil, err
+	}
+	proof := c.Proof
+	seed, err := readMaterial(proof.SigningKey.SeedFile, ed25519.SeedSize, true)
+	defer clear(seed)
+	if err != nil || len(seed) != ed25519.SeedSize {
+		return nil, errors.New("Vault projection proof requires a trusted 32-byte signing seed")
+	}
+	key := ed25519.NewKeyFromSeed(seed)
+	defer clear(key)
+	return vaultgrant.NewProtectedProjectionHandler(vaultgrant.ProtectedProjectionHandlerConfig{
+		InstallationID: c.InstallationID, ProfileDigest: c.Vault.ProfileDigest, Audience: proof.Audience,
+		Callers: proof.Callers, SigningKey: vaultgrant.SigningKey{Issuer: proof.SigningKey.Issuer, KeyID: proof.SigningKey.KeyID, Key: key},
+	}, candidates, reader)
+}
+
+// ReconcileVaultProjection applies one complete catalog from the external
+// provisioner. Failure for one identity leaves its proof closed and the pass
+// continues for the other declared identities.
+func ReconcileVaultProjection(ctx context.Context, path string) error {
+	cfg, err := loadVaultProjectionOwner(path)
+	if err != nil {
+		return err
+	}
+	if cfg.Proof != nil || cfg.CatalogFile == "" {
+		return errors.New("Vault projection writer requires a candidate catalog and no proof listener")
+	}
+	var catalog vaultprojection.Catalog
+	raw, err := readMaterial(cfg.CatalogFile, 1<<20, false)
+	if err != nil {
+		return errors.New("could not read the Vault projection candidate catalog")
+	}
+	if err := decodeStrictJSON(raw, &catalog, "Vault projection candidate catalog"); err != nil {
+		return err
+	}
+	transport, err := cfg.candidateAuthorityTransport(nil)
+	if err != nil {
+		return err
+	}
+	candidateAuthority, err := vaultgrant.NewProjectionAuthorityClient(transport)
+	if err != nil {
+		return err
+	}
+	discovery, err := vaultgrant.NewPendingProjectionClient(transport)
+	if err != nil {
+		return err
+	}
+	published, err := vaultgrant.NewPublishedProjectionClient(transport)
+	if err != nil {
+		return err
+	}
+	config := cfg.projectionConfig()
+	source, err := vaultprojection.NewCatalogSource(config, catalog, cfg.Vault.SubjectEntityIDs, candidateAuthority, discovery, published)
+	if err != nil {
+		return err
+	}
+	database, err := cfg.Database.Load()
+	if err != nil {
+		return err
+	}
+	wal, err := cfg.WAL.load(cfg.InstallationID)
+	if err != nil {
+		return err
+	}
+	native, err := cfg.openNative()
+	if err != nil {
+		return err
+	}
+	defer native.Close()
+	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
+	journal, err := vaultprojection.OpenPostgresJournal(startup, database, wal)
+	cancel()
+	if err != nil {
+		return err
+	}
+	defer journal.Close()
+	var desired vaultprojection.DesiredSource = source
+	slots, closeSlots, err := cfg.openWorkloadSlots(nil, &transport, nil)
+	if err != nil {
+		return err
+	}
+	defer closeSlots()
+	if len(slots) != 0 {
+		desired, err = vaultprojection.NewWorkloadInventory(source, slots...)
+		if err != nil {
+			return err
+		}
+	}
+	writer, err := vaultprojection.NewReconciler(config, journal, native, desired)
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, key := range source.Keys() {
+		if ctx.Err() != nil {
+			return errors.Join(append(failures, ctx.Err())...)
+		}
+		if _, err := writer.Reconcile(ctx, key); err != nil {
+			failures = append(failures, fmt.Errorf("Vault projection for %s: %w", key.SubjectID, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func loadVaultProjectionOwner(path string) (vaultProjectionOwnerConfig, error) {
+	var cfg vaultProjectionOwnerConfig
+	raw, err := readMaterial(path, maxConfigSize, false)
+	if err != nil {
+		return cfg, errors.New("could not read trusted Vault projection owner configuration")
+	}
+	defer clear(raw)
+	if err := decodeStrictJSON(raw, &cfg, "Vault projection owner configuration"); err != nil {
+		return cfg, err
+	}
+	if cfg.Version != 1 || cfg.Timeout.Value() <= 0 || cfg.Timeout.Value() > 3*time.Second {
+		return cfg, errors.New("Vault projection owner requires version 1 and a timeout up to 3s")
+	}
+	return cfg, nil
+}
+
+func (c vaultProjectionOwnerConfig) candidateAuthorityTransport(reserved []string) (ownerhttp.Config, error) {
+	return c.projectionAuthorityTransport(c.Authority, reserved)
+}
+
+func (c vaultProjectionOwnerConfig) projectionAuthorityTransport(owner ReadOwner, reserved []string) (ownerhttp.Config, error) {
+	walTrust, err := c.WAL.Owner.TLS.Load()
+	if err != nil {
+		return ownerhttp.Config{}, errors.New("cannot load Vault projection WAL identity")
+	}
+	walCert := walTrust.Certificates[0]
+	if walCert.Leaf == nil || len(walCert.Leaf.URIs) != 1 || !ownerhttp.ValidPeerURI(walCert.Leaf.URIs[0].String()) ||
+		c.WAL.Owner.PeerURI == owner.PeerURI {
+		return ownerhttp.Config{}, errors.New("Vault projection requires independent candidate authority and WAL peers")
+	}
+	return loadWorkloadOwnerTransport(owner, c.Timeout.Value(), append(slices.Clone(reserved), walCert.Leaf.URIs[0].String())...)
+}
+
+func (c vaultProjectionOwnerConfig) openWorkloadSlots(reserved []string, actors *ownerhttp.Config, listener *tls.Certificate) ([]*vaultprojection.WorkloadSlot, func(), error) {
+	if len(c.Workloads) == 0 {
+		if c.Runtime != nil || c.DatabaseOwner != nil || len(c.Vault.DatabaseKVMounts) != 0 {
+			return nil, nil, errors.New("Vault binding authorities and database mounts require an installed workload slot")
+		}
+		return nil, func() {}, nil
+	}
+	if c.Runtime == nil || !exactHTTPSOrigin(c.Runtime.Origin) || c.Runtime.Origin == c.Vault.Origin {
+		return nil, nil, errors.New("Vault workload slots require a pinned Iori runtime binding authority")
+	}
+	peers := append(slices.Clone(reserved), c.WAL.Owner.PeerURI, c.Runtime.PeerURI)
+	transport, err := c.projectionAuthorityTransport(*c.Runtime, peers)
+	if err != nil {
+		return nil, nil, err
+	}
+	walTrust, err := c.WAL.Owner.TLS.Load()
+	if err != nil {
+		return nil, nil, errors.New("cannot load Vault workload projection WAL identity")
+	}
+	identities := []vaultRouteIdentity{
+		{&transport.ClientCertificate, x509.ExtKeyUsageClientAuth},
+		{&walTrust.Certificates[0], x509.ExtKeyUsageClientAuth},
+	}
+	if listener != nil {
+		identities = append(identities, vaultRouteIdentity{listener, x509.ExtKeyUsageServerAuth})
+	}
+	if actors != nil {
+		if !slices.Contains(peers, actors.PeerURI) {
+			peers = append(peers, actors.PeerURI)
+		}
+		identities = append(identities, vaultRouteIdentity{&actors.ClientCertificate, x509.ExtKeyUsageClientAuth})
+	}
+	var database vaultprojection.DatabaseBindingAuthority
+	if (c.DatabaseOwner == nil) != (len(c.Vault.DatabaseKVMounts) == 0) {
+		return nil, nil, errors.New("Vault database mounts require a pinned database binding authority")
+	}
+	if c.DatabaseOwner != nil {
+		owner := *c.DatabaseOwner
+		if !exactHTTPSOrigin(owner.Origin) || owner.Origin == c.Runtime.Origin || owner.Origin == c.Authority.Origin || owner.Origin == c.Vault.Origin {
+			return nil, nil, errors.New("Vault database bindings require an independent owner origin")
+		}
+		peers = append(peers, owner.PeerURI)
+		dbTransport, err := c.projectionAuthorityTransport(owner, peers)
+		if err != nil {
+			return nil, nil, err
+		}
+		identities = append(identities, vaultRouteIdentity{&dbTransport.ClientCertificate, x509.ExtKeyUsageClientAuth})
+		database, err = referencemeta.NewDatabaseWorkloadClient(referencemeta.DatabaseWorkloadConfig{
+			InstallationID: c.InstallationID, Vault: c.projectionConfig().Endpoint, Mounts: c.Vault.DatabaseKVMounts, Owner: dbTransport,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := separateVaultRouteIdentities(peers, identities); err != nil {
+		return nil, nil, err
+	}
+	bindings, err := vaultgrant.NewRuntimeBindingClient(transport)
+	if err != nil {
+		return nil, nil, err
+	}
+	slots := make([]*vaultprojection.WorkloadSlot, 0, len(c.Workloads))
+	var closers []func()
+	closeSlots := func() {
+		for _, closeSlot := range closers {
+			closeSlot()
+		}
+	}
+	for _, w := range c.Workloads {
+		slot, closeSlot, err := c.openWorkloadSlot(w, bindings, database, peers, identities)
+		if err != nil {
+			closeSlots()
+			return nil, nil, err
+		}
+		closers = append(closers, closeSlot)
+		slots = append(slots, slot)
+	}
+	return slots, closeSlots, nil
+}
+
+func (c vaultProjectionOwnerConfig) projectionConfig() vaultprojection.Config {
+	return vaultprojection.Config{InstallationID: c.InstallationID, ProfileDigest: c.Vault.ProfileDigest,
+		Endpoint:       vaultkv.Endpoint{Origin: c.Vault.Origin, Namespace: c.Vault.Namespace, KVMount: c.Vault.KVMount, AuthMode: vaultkv.AuthProtectedOAuth},
+		DatabaseMounts: c.Vault.DatabaseKVMounts}
+}
+
+func (c vaultProjectionOwnerConfig) openNative() (*vaultprojection.VaultMetadataClient, error) {
+	profile := c.projectionConfig()
+	ca, err := LoadRoots(c.Vault.CAFile)
+	if err != nil {
+		return nil, errors.New("cannot load Vault projection upstream CA")
+	}
+	metadataToken, err := readMaterial(c.Vault.MetadataTokenFile, 16<<10, true)
+	defer clear(metadataToken)
+	if err != nil {
+		return nil, errors.New("cannot load Vault projection metadata token")
+	}
+	profileToken, err := readMaterial(c.Vault.ProfileReadTokenFile, 16<<10, true)
+	defer clear(profileToken)
+	if err != nil {
+		return nil, errors.New("cannot load Vault authentication configuration read token")
+	}
+	return vaultprojection.NewVaultMetadataClient(vaultprojection.VaultMetadataConfig{
+		Endpoint: profile.Endpoint, DatabaseMounts: profile.DatabaseMounts, RootCAs: ca, Timeout: c.Timeout.Value(),
+		Token: string(bytes.TrimSpace(metadataToken)), ProfileReadToken: string(bytes.TrimSpace(profileToken)),
+		InstallationID: profile.InstallationID, ProfileDigest: profile.ProfileDigest, Profile: c.Vault.Profile, OpenBao: c.Vault.OpenBao,
+		SubjectEntityIDs: c.Vault.SubjectEntityIDs,
+	})
+}

@@ -1,0 +1,231 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kubeobserve
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/PRO-Robotech/iori/internal/podshape"
+)
+
+const (
+	jobProvenanceName       = "iori-job-e7e3434cd5836230079d2fe18cff871d63cd27fca491722fe3c4"
+	jobProvenanceUID        = "af9b74c2-e9a3-4ba8-9abc-6f4127d10481"
+	jobProvenanceOtherUID   = "b4cfba02-2537-4ef4-ad39-ecea0568f5bf"
+	jobProvenanceCreator    = "system:serviceaccount:kube-system:job-controller"
+	jobProvenanceCreatorUID = "job-controller-service-account"
+)
+
+func TestVerifyAdmittedJobLaunchUsesOneBoundPodReadDuringInit(t *testing.T) {
+	for _, test := range []struct {
+		phase      PodPhase
+		creatorUID string
+	}{
+		{phase: PodPending, creatorUID: jobProvenanceCreatorUID},
+		{phase: PodRunning},
+	} {
+		t.Run(string(test.phase), func(t *testing.T) {
+			query, responses, event := admittedJobPodFixture(t)
+			query.CreatorUID = test.creatorUID
+			if test.phase == PodRunning {
+				mutateJobFixture(t, &responses[2].body, `"phase":"Pending"`, `"phase":"Running"`)
+				mutateJobFixture(t, &responses[2].body, `"running":{}`, `"terminated":{"exitCode":0}`)
+			}
+			if test.creatorUID == "" {
+				mutateJobFixture(t, &event, fmt.Sprintf(`"uid":%q,`, jobProvenanceCreatorUID), "")
+			}
+			var credentials atomic.Int32
+			reader, requests := provenanceReaderFixture(t, responses, func(cfg *PodProvenanceConfig) {
+				cfg.Credentials = func(context.Context) (string, error) {
+					credentials.Add(1)
+					return "test-reader", nil
+				}
+			})
+			verified := 0
+			got, err := reader.VerifyAdmittedJobLaunch(t.Context(), query, []byte(event), func(raw json.RawMessage) error {
+				verified++
+				if string(raw) != responses[2].body || requests.Load() != 3 {
+					t.Fatal("launch verifier must receive the one persisted Pod before the closing identity reads")
+				}
+				return nil
+			})
+			wantOwner := OwnerReference{APIVersion: "batch/v1", Kind: "Job", Name: query.JobName, UID: jobProvenanceUID, Controller: true}
+			if err != nil || requests.Load() != 5 || credentials.Load() != 1 || verified != 1 || got.Controller != wantOwner ||
+				got.Pod.Name != query.Name || got.Pod.UID != query.UID || got.Pod.Phase != test.phase ||
+				got.Pod.Ready != "" || got.Pod.ResourceVersion != query.ResourceVersion || got.Pod.NodeName != "node-a" ||
+				got.NamespaceUID != "namespace-a" || got.ServiceAccountUID != query.ServiceAccountUID || got.AuditID != admittedTestAuditID ||
+				got.CompletedAt.IsZero() || !podShapeDigest.MatchString(got.TemplateDigest) || !strings.Contains(event, got.TemplateDigest) {
+				t.Fatalf("admitted Job Pod = %#v, requests=%d credentials=%d verified=%d err=%v", got, requests.Load(), credentials.Load(), verified, err)
+			}
+		})
+	}
+}
+
+func TestVerifyAdmittedJobLaunchRejectsWrongCreatorAndUnscopedBirth(t *testing.T) {
+	for _, test := range []struct{ name, old, replacement string }{
+		{"wrong username", jobProvenanceCreator, "system:serviceaccount:kube-system:replicaset-controller"},
+		{"wrong authenticated UID", jobProvenanceCreatorUID, "another-controller-uid"},
+		{"missing pinned UID", fmt.Sprintf(`"uid":%q,`, jobProvenanceCreatorUID), ""},
+		{"duplicate UID", `"user":{`, `"user":{"uid":"another-controller-uid",`},
+		{"impersonation", `"user":`, fmt.Sprintf(`"impersonatedUser":{"username":%q},"user":`, jobProvenanceCreator)},
+		{"missing scoped evidence", podshape.AuditAnnotationKeyForPod(admittedTestUID), podshape.AuditAnnotationKeyForPod(jobProvenanceOtherUID)},
+		{"dry run", "fieldManager=", "dryRun=All&fieldManager="},
+		{"wrong webhook", "validate.launcher.iori.example", "foreign.launcher.iori.example"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			query, _, event := admittedJobPodFixture(t)
+			changed := strings.ReplaceAll(event, test.old, test.replacement)
+			if changed == event {
+				t.Fatalf("fixture does not contain %q", test.old)
+			}
+			reader, requests := provenanceReaderFixture(t, nil, nil)
+			got, err := reader.VerifyAdmittedJobLaunch(t.Context(), query, []byte(changed), func(json.RawMessage) error {
+				t.Fatal("invalid audit event reached approved launch verification")
+				return nil
+			})
+			if !errors.Is(err, ErrInvalidPodCreateAudit) || requests.Load() != 0 || got.AuditID != "" || got.Controller.UID != "" {
+				t.Fatalf("invalid evidence was selected: %#v, requests=%d, error=%v", got, requests.Load(), err)
+			}
+		})
+	}
+}
+
+func TestVerifyAdmittedJobLaunchRejectsIneligibleOrChangedLivePod(t *testing.T) {
+	for _, test := range []struct {
+		name, old, replacement string
+		status                 int
+		want                   error
+	}{
+		{name: "wrong owner version", old: `"batch/v1"`, replacement: `"batch/v1beta1"`, want: ErrPodProvenanceMismatch},
+		{name: "wrong owner kind", old: `"kind":"Job"`, replacement: `"kind":"ReplicaSet"`, want: ErrPodProvenanceMismatch},
+		{name: "wrong deterministic Job name", old: jobProvenanceName, replacement: "iori-job-" + strings.Repeat("a", 52), want: ErrPodProvenanceMismatch},
+		{name: "noncontrolling Job owner", old: `"controller":true`, replacement: `"controller":false`, want: ErrPodProvenanceMismatch},
+		{name: "malformed native Job UID", old: jobProvenanceUID, replacement: "invalid-job-uid", want: ErrPodProvenanceMismatch},
+		{name: "Job UID equals Pod UID", old: jobProvenanceUID, replacement: admittedTestUID, want: ErrPodProvenanceMismatch},
+		{name: "new Job UID with old birth digest", old: jobProvenanceUID, replacement: jobProvenanceOtherUID, want: ErrPodShapeMismatch},
+		{name: "new Pod UID", old: admittedTestUID, replacement: jobProvenanceOtherUID, want: ErrPodProvenanceMismatch},
+		{name: "changed Pod resource version", old: `"resourceVersion":"40"`, replacement: `"resourceVersion":"41"`, want: ErrPodProvenanceMismatch},
+		{name: "changed ServiceAccount", old: `"serviceAccountName":"app-a"`, replacement: `"serviceAccountName":"app-b"`, want: ErrPodProvenanceMismatch},
+		{name: "changed scope", old: `"worker"`, replacement: `"other"`, want: ErrPodProvenanceMismatch},
+		{name: "multiple controllers", old: `"ownerReferences":[`, replacement: `"ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"other","uid":"other-owner","controller":true},`, want: ErrInvalidResponse},
+		{name: "terminating Pod", old: `"deletionTimestamp":null`, replacement: `"deletionTimestamp":"2026-12-05T10:30:00Z"`, want: ErrPodProvenanceMismatch},
+		{name: "succeeded Pod", old: `"Pending"`, replacement: `"Succeeded"`, want: ErrPodProvenanceMismatch},
+		{name: "failed Pod", old: `"Pending"`, replacement: `"Failed"`, want: ErrPodProvenanceMismatch},
+		{name: "unknown Pod", old: `"Pending"`, replacement: `"Unknown"`, want: ErrPodProvenanceMismatch},
+		{name: "missing Pod phase", old: `"phase":"Pending",`, replacement: "", want: ErrPodProvenanceMismatch},
+		{name: "absent Pod", status: http.StatusNotFound, want: ErrUnavailable},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			query, responses, event := admittedJobPodFixture(t)
+			if test.old != "" {
+				mutateJobFixture(t, &responses[2].body, test.old, test.replacement)
+			}
+			responses[2].status = test.status
+			reader, requests := provenanceReaderFixture(t, responses[:3], nil)
+			got, err := reader.VerifyAdmittedJobLaunch(t.Context(), query, []byte(event), func(json.RawMessage) error {
+				t.Fatal("unproven Job Pod reached approved launch verification")
+				return nil
+			})
+			if !errors.Is(err, test.want) || requests.Load() != 3 || got.AuditID != "" || got.Controller.UID != "" {
+				t.Fatalf("unexpected admitted Job Pod: %#v, requests=%d, error=%v", got, requests.Load(), err)
+			}
+		})
+	}
+}
+
+func TestVerifyAdmittedJobLaunchChecksLaunchAndClosingIdentity(t *testing.T) {
+	for _, test := range []struct {
+		name, old, replacement string
+		index                  int
+		want                   error
+	}{
+		{name: "approved render rejects bound bytes", index: 2, want: ErrPodShapeMismatch},
+		{name: "ServiceAccount replaced after Pod read", index: 3, old: "sa-a", replacement: "new-sa", want: ErrPodProvenanceMismatch},
+		{name: "Namespace replaced after Pod read", index: 4, old: "namespace-a", replacement: "new-namespace", want: ErrPodProvenanceMismatch},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			query, responses, event := admittedJobPodFixture(t)
+			if test.old != "" {
+				mutateJobFixture(t, &responses[test.index].body, test.old, test.replacement)
+			}
+			reader, requests := provenanceReaderFixture(t, responses[:test.index+1], nil)
+			verified := false
+			got, err := reader.VerifyAdmittedJobLaunch(t.Context(), query, []byte(event), func(raw json.RawMessage) error {
+				verified = true
+				if string(raw) != responses[2].body {
+					t.Fatal("launch was not bound to the persisted Pod")
+				}
+				if test.index == 2 {
+					return errors.New("unapproved launch")
+				}
+				return nil
+			})
+			if !verified || !errors.Is(err, test.want) || int(requests.Load()) != test.index+1 || got.AuditID != "" || got.Controller.UID != "" {
+				t.Fatalf("unexpected admitted Job Pod: %#v, requests=%d, verified=%v, error=%v", got, requests.Load(), verified, err)
+			}
+		})
+	}
+}
+
+func TestVerifyAdmittedJobLaunchRequiresJobReaderAndPinnedQuery(t *testing.T) {
+	q, _, event := admittedJobPodFixture(t)
+	verify := func(json.RawMessage) error {
+		t.Fatal("invalid query reached the verifier")
+		return nil
+	}
+	for _, change := range []func(*JobPodProvenanceQuery){
+		func(q *JobPodProvenanceQuery) { q.JobName = "other" },
+		func(q *JobPodProvenanceQuery) { q.UID = "not-a-uid" },
+		func(q *JobPodProvenanceQuery) { q.Creator = "system:anonymous" },
+		func(q *JobPodProvenanceQuery) { q.CreatorUID = "not canonical" },
+	} {
+		query := q
+		change(&query)
+		reader, calls := provenanceReaderFixture(t, nil, nil)
+		if _, err := reader.VerifyAdmittedJobLaunch(t.Context(), query, []byte(event), verify); !errors.Is(err, ErrInvalidPodProvenanceQuery) || calls.Load() != 0 {
+			t.Fatalf("invalid query was not denied: %+v, requests=%d, error=%v", query, calls.Load(), err)
+		}
+	}
+	reader, calls := provenanceReaderFixture(t, nil, func(cfg *PodProvenanceConfig) {
+		cfg.Deployment = &DeploymentProvenancePin{Name: "deployment-a", UID: "deployment-uid", ServiceAccountName: "app-a", ServiceAccountUID: "sa-a"}
+	})
+	if _, err := reader.VerifyAdmittedJobLaunch(t.Context(), q, []byte(event), verify); !errors.Is(err, ErrInvalidPodProvenanceQuery) || calls.Load() != 0 {
+		t.Fatalf("Deployment reader checked a Job: requests=%d, error=%v", calls.Load(), err)
+	}
+}
+
+func admittedJobPodFixture(t *testing.T) (JobPodProvenanceQuery, []provenanceResponse, string) {
+	t.Helper()
+	base, responses, event := admittedPodFixture(t)
+	query := JobPodProvenanceQuery{Name: base.Name, UID: base.UID, ResourceVersion: "40", ServiceAccountName: base.ServiceAccountName,
+		ServiceAccountUID: base.ServiceAccountUID, JobName: jobProvenanceName, WebhookName: base.WebhookName,
+		Creator: jobProvenanceCreator, CreatorUID: jobProvenanceCreatorUID}
+	responses[2].body = strings.NewReplacer(`"apps/v1"`, `"batch/v1"`, `"ReplicaSet"`, `"Job"`,
+		`"owner-a"`, fmt.Sprintf(`%q`, query.JobName), `"owner-uid"`, fmt.Sprintf(`%q`, jobProvenanceUID),
+		`"status":{}`, `"status":{"phase":"Pending","initContainerStatuses":[{"name":"iori-delivery","ready":false,"restartCount":0,"state":{"running":{}}}]}`).Replace(responses[2].body)
+	digest, err := podshape.Persisted([]byte(responses[2].body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	event = strings.ReplaceAll(event, "replicaset-controller", "job-controller")
+	mutateJobFixture(t, &event, `"user":{`, fmt.Sprintf(`"user":{"uid":%q,`, query.CreatorUID))
+	mutateJobFixture(t, &event, `"annotations":{`, fmt.Sprintf(`"annotations":{%q:%q,`,
+		query.WebhookName+"/"+podshape.AuditAnnotationKeyForPod(string(query.UID)), digest))
+	return query, responses, event
+}
+
+func mutateJobFixture(t *testing.T, input *string, old, replacement string) {
+	t.Helper()
+	if !strings.Contains(*input, old) {
+		t.Fatalf("fixture does not contain %q", old)
+	}
+	*input = strings.Replace(*input, old, replacement, 1)
+}

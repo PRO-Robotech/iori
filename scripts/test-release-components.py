@@ -1,0 +1,2233 @@
+#!/usr/bin/env python3
+# Copyright (c) PRO-Robotech
+# SPDX-License-Identifier: Apache-2.0
+
+"""Exercise release inventories and rendered Kubernetes resources with synthetic binaries."""
+
+import argparse
+import base64
+import hashlib
+import io
+import json
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+SCRIPTS = Path(__file__).resolve().parent
+REVISION = "a" * 40
+OWNER = "iori-vault-role-owner"
+WORKLOAD = "iori-workload-readback"
+ADMIN = "iori-admin"
+ADMIN_PATH = "bin/iori-admin"
+LAUNCH = "iori-launch"
+LAUNCH_PATH = "bin/iori-launch"
+LAUNCH_INIT = "iori-launch-init"
+LAUNCH_ADMISSION = "iori-launch-admission"
+WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
+WORKLOAD_PROFILE_OWNER = "iori-workload-profile-owner"
+WORKLOAD_EFFECT_OWNER = "iori-workload-effect-owner"
+JOB_EFFECT_OWNER = "iori-job-effect-owner"
+API = "iori-api"
+PLACEMENT_OWNER = "iori-placement-owner"
+PLACEMENT_MOUNT = "/var/run/iori/placement-owner"
+RETIRED_ROUTE_OWNER = "iori-retired-route-owner"
+RETIRED_ROUTE_MOUNT = "/var/run/iori/retired-route-owner"
+ROUTE_EFFECT_OWNER = "iori-route-effect-owner"
+VAULT_ROUTE = "iori-vault-route"
+VAULT_ROUTE_MOUNT = "/var/run/iori/vault-route"
+VAULT_PROJECTION_OWNER = "iori-vault-projection-owner"
+WORKLOAD_DELIVERY_OWNER = "iori-workload-delivery-owner"
+RUNTIME_GUARD = "iori-runtime-guard"
+RUNTIME_GUARD_PATH = "bin/iori-runtime-guard"
+JOB_CONTRACTS = {
+    "jobLedger": ("contracts/job-ledger.sql", "20261205130000_job_ledger.sql"),
+    "jobOutcomes": ("contracts/job-outcomes.sql", "20261205140000_job_outcomes.sql"),
+}
+JOB_PLANS_CONTRACT = "contracts/job-plans.sql"
+WORKLOAD_CONTRACT = "contracts/workload-readback.sql"
+WORKLOAD_PLANS_CONTRACT = "contracts/workload-plans.sql"
+WORKLOAD_FENCE_CONTRACT = "contracts/workload-fence.sql"
+PLACEMENT_BINDINGS_CONTRACT = "contracts/placement-bindings.sql"
+ROUTE_LEDGER_CONTRACT = "contracts/route-ledger.sql"
+VAULT_ROUTE_ATTEMPTS_CONTRACT = "contracts/vault-route-attempts.sql"
+VAULT_PROJECTION_JOURNAL_CONTRACT = "contracts/vault-projection-journal.sql"
+V4_COMPONENTS = ("iori", "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", OWNER)
+V5_COMPONENTS = (*V4_COMPONENTS, WORKLOAD)
+V6_COMPONENTS = (*V5_COMPONENTS, ADMIN)
+V7_COMPONENTS = (*V6_COMPONENTS, LAUNCH)
+V8_COMPONENTS = (*V7_COMPONENTS, LAUNCH_INIT)
+V9_COMPONENTS = (*V8_COMPONENTS, LAUNCH_ADMISSION)
+V10_COMPONENTS = (*V9_COMPONENTS, WORKLOAD_PLAN_OWNER)
+V11_COMPONENTS = (*V10_COMPONENTS, WORKLOAD_EFFECT_OWNER)
+V12_COMPONENTS = (*V11_COMPONENTS, JOB_EFFECT_OWNER)
+V13_COMPONENTS = (*V12_COMPONENTS, API)
+V14_COMPONENTS = (*V13_COMPONENTS, PLACEMENT_OWNER)
+V15_COMPONENTS = (*V14_COMPONENTS, RETIRED_ROUTE_OWNER)
+V16_COMPONENTS = (*V15_COMPONENTS, ROUTE_EFFECT_OWNER)
+V17_COMPONENTS = (*V16_COMPONENTS, RUNTIME_GUARD)
+V18_COMPONENTS = (*V17_COMPONENTS, VAULT_ROUTE)
+V19_COMPONENTS = (*V18_COMPONENTS, WORKLOAD_DELIVERY_OWNER)
+V21_COMPONENTS = (*V19_COMPONENTS, VAULT_PROJECTION_OWNER)
+V22_COMPONENTS = (*V21_COMPONENTS, WORKLOAD_PROFILE_OWNER)
+
+
+class ReleaseComponentsTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.bundle = self.root / "bundle"
+        self.release = self.bundle / "release.json"
+        binaries = self.root / "binaries"
+        binaries.mkdir()
+        (self.bundle / "evidence").mkdir(parents=True)
+        (self.bundle / "contracts").mkdir()
+        (self.bundle / "contracts/iori.pb").write_bytes(b"fixture descriptor\n")
+        for name in V22_COMPONENTS:
+            if name == LAUNCH_INIT:
+                continue
+            (binaries / name).write_text(f"fixture executable for {name}\n", encoding="ascii")
+            (self.bundle / "evidence" / f"{name}.go-version-m.txt").write_text("fixture build info\n", encoding="ascii")
+        result = self.run_script("build-release-oci.py", SCRIPTS.parent, binaries, self.bundle,
+                                 REVISION, "1796360000", "go1.26.12")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.metadata = json.loads(self.release.read_bytes())
+
+    def run_script(self, script, *arguments):
+        return subprocess.run([sys.executable, "-IB", SCRIPTS / script, *arguments],
+                              capture_output=True, text=True, check=False)
+
+    def render(self, operation="vault-role-owner", *options):
+        return self.run_script("render-release-components.py", operation, "--release", self.release,
+                               "--namespace", "platform", "--image-repository", f"registry.example/iori-{operation}", *options)
+
+    def verify(self):
+        return self.run_script("verify-release-components.py", self.bundle, "--revision", REVISION)
+
+    def update_bundle(self):
+        self.release.write_text(json.dumps(self.metadata), encoding="utf-8")
+        checksums = self.bundle / "SHA256SUMS"
+        checksums.unlink()
+        entries = []
+        for path in sorted(self.bundle.rglob("*")):
+            if path.is_file():
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                entries.append(f"{digest}  {path.relative_to(self.bundle)}\n")
+        checksums.write_text("".join(entries), encoding="ascii")
+
+    def remove_component(self, name):
+        component = self.metadata["components"].pop(name)
+        artifact = self.bundle / component["path"]
+        if "digest" in component:
+            shutil.rmtree(artifact)
+        else:
+            artifact.unlink()
+        (self.bundle / component["buildInfo"]["path"]).unlink()
+
+    def remove_kaname_contracts(self):
+        for name in ("kanameCatalog", "kanameInstallation"):
+            contract = self.metadata["contracts"].pop(name)
+            (self.bundle / contract["path"]).unlink()
+
+    def downgrade_to_v21(self):
+        self.remove_component(WORKLOAD_PROFILE_OWNER)
+        self.metadata["version"] = 21
+        self.update_bundle()
+
+    def downgrade_to_v20(self):
+        if WORKLOAD_PROFILE_OWNER in self.metadata["components"]:
+            self.downgrade_to_v21()
+        self.remove_component(VAULT_PROJECTION_OWNER)
+        del self.metadata["contracts"]["vaultProjectionJournal"]
+        (self.bundle / VAULT_PROJECTION_JOURNAL_CONTRACT).unlink()
+        self.metadata["version"] = 20
+        self.update_bundle()
+
+    def downgrade_to_v19(self):
+        if VAULT_PROJECTION_OWNER in self.metadata["components"]:
+            self.downgrade_to_v20()
+        del self.metadata["contracts"]["jobPlans"]
+        (self.bundle / JOB_PLANS_CONTRACT).unlink()
+        self.metadata["version"] = 19
+        self.update_bundle()
+
+    def downgrade_to_v18(self):
+        if "jobPlans" in self.metadata["contracts"]:
+            self.downgrade_to_v19()
+        self.remove_component(WORKLOAD_DELIVERY_OWNER)
+        self.metadata["version"] = 18
+        self.update_bundle()
+
+    def downgrade_to_v17(self):
+        if WORKLOAD_DELIVERY_OWNER in self.metadata["components"]:
+            self.downgrade_to_v18()
+        self.remove_component(VAULT_ROUTE)
+        del self.metadata["contracts"]["vaultRouteAttempts"]
+        (self.bundle / VAULT_ROUTE_ATTEMPTS_CONTRACT).unlink()
+        self.metadata["version"] = 17
+        self.update_bundle()
+
+    def downgrade_to_v16(self):
+        if VAULT_ROUTE in self.metadata["components"]:
+            self.downgrade_to_v17()
+        self.remove_component(RUNTIME_GUARD)
+        self.metadata["version"] = 16
+        self.update_bundle()
+
+    def downgrade_to_v15(self):
+        if RUNTIME_GUARD in self.metadata["components"]:
+            self.downgrade_to_v16()
+        self.remove_component(ROUTE_EFFECT_OWNER)
+        self.metadata["version"] = 15
+        self.update_bundle()
+
+    def downgrade_to_v14(self):
+        if ROUTE_EFFECT_OWNER in self.metadata["components"]:
+            self.downgrade_to_v15()
+        self.remove_component(RETIRED_ROUTE_OWNER)
+        del self.metadata["contracts"]["routeLedger"]
+        (self.bundle / ROUTE_LEDGER_CONTRACT).unlink()
+        self.metadata["version"] = 14
+        self.update_bundle()
+
+    def downgrade_to_v13(self):
+        if RETIRED_ROUTE_OWNER in self.metadata["components"]:
+            self.downgrade_to_v14()
+        self.remove_component(PLACEMENT_OWNER)
+        del self.metadata["contracts"]["placementBindings"]
+        (self.bundle / PLACEMENT_BINDINGS_CONTRACT).unlink()
+        self.metadata["version"] = 13
+        self.update_bundle()
+
+    def downgrade_to_v12(self):
+        if self.metadata["version"] > 13:
+            self.downgrade_to_v13()
+        self.remove_component(API)
+        self.metadata["version"] = 12
+        self.update_bundle()
+
+    def downgrade_to_v11(self):
+        if self.metadata["version"] > 12:
+            self.downgrade_to_v12()
+        self.remove_component(JOB_EFFECT_OWNER)
+        for key, (path, _) in JOB_CONTRACTS.items():
+            del self.metadata["contracts"][key]
+            (self.bundle / path).unlink()
+        self.metadata["version"] = 11
+        self.update_bundle()
+
+    def downgrade_to_v10(self):
+        if JOB_EFFECT_OWNER in self.metadata["components"]:
+            self.downgrade_to_v11()
+        self.remove_component(WORKLOAD_EFFECT_OWNER)
+        del self.metadata["contracts"]["workloadFence"]
+        (self.bundle / WORKLOAD_FENCE_CONTRACT).unlink()
+        self.metadata["version"] = 10
+        self.update_bundle()
+
+    def downgrade_to_v9(self):
+        if self.metadata["version"] > 10:
+            self.downgrade_to_v10()
+        self.remove_component(WORKLOAD_PLAN_OWNER)
+        del self.metadata["contracts"]["workloadPlans"]
+        (self.bundle / WORKLOAD_PLANS_CONTRACT).unlink()
+        self.metadata["version"] = 9
+        self.update_bundle()
+
+    def downgrade_to_v8(self):
+        self.downgrade_to_v9()
+        self.remove_component(LAUNCH_ADMISSION)
+        self.metadata["version"] = 8
+        self.update_bundle()
+
+    def downgrade_to_v7(self):
+        self.downgrade_to_v8()
+        self.remove_component(LAUNCH_INIT)
+        self.metadata["version"] = 7
+        self.update_bundle()
+
+    def downgrade_to_v6(self):
+        if self.metadata["version"] > 7:
+            self.downgrade_to_v7()
+        self.remove_component(LAUNCH)
+        self.metadata["version"] = 6
+        self.update_bundle()
+
+    def downgrade_to_v5(self):
+        self.downgrade_to_v6()
+        self.remove_component(ADMIN)
+        self.metadata["version"] = 5
+        self.update_bundle()
+
+    def downgrade_to_v4(self):
+        self.downgrade_to_v5()
+        self.remove_component(WORKLOAD)
+        del self.metadata["contracts"]["workloadReadback"]
+        (self.bundle / WORKLOAD_CONTRACT).unlink()
+        self.metadata["version"] = 4
+        self.update_bundle()
+
+    def image_index(self, name):
+        return json.loads((self.bundle / "oci" / name / "index.json").read_bytes())
+
+    def image_blob(self, name, descriptor):
+        return self.bundle / "oci" / name / "blobs/sha256" / descriptor["digest"].removeprefix("sha256:")
+
+    def replace_image_blob(self, name, descriptor, content):
+        self.image_blob(name, descriptor).unlink()
+        descriptor["digest"] = "sha256:" + hashlib.sha256(content).hexdigest()
+        descriptor["size"] = len(content)
+        self.image_blob(name, descriptor).write_bytes(content)
+
+    def update_image(self, name, index, manifest, config):
+        self.replace_image_blob(name, manifest["config"], json.dumps(config).encode())
+        descriptor, = index["manifests"]
+        self.replace_image_blob(name, descriptor, json.dumps(manifest).encode())
+        self.metadata["components"][name]["digest"] = descriptor["digest"]
+        (self.bundle / "oci" / name / "index.json").write_text(json.dumps(index), encoding="utf-8")
+        self.update_bundle()
+
+    def assert_verified_image_and_database_contract(self, owner, contract, filename, key):
+        native = {"iori", ADMIN, LAUNCH}
+        if self.metadata["version"] >= 17:
+            native.add(RUNTIME_GUARD)
+        self.assertEqual({path.name for path in (self.bundle / "bin").iterdir()}, native)
+        component = self.metadata["components"][owner]
+        self.assertEqual(component["path"], f"oci/{owner}")
+        self.assertEqual(component["buildInfo"]["path"], f"evidence/{owner}.go-version-m.txt")
+        descriptor, = self.image_index(owner)["manifests"]
+        self.assertEqual(component["digest"], descriptor["digest"])
+        manifest = json.loads(self.image_blob(owner, descriptor).read_bytes())
+        config = json.loads(self.image_blob(owner, manifest["config"]).read_bytes())
+        self.assertEqual(config["config"]["Entrypoint"], [f"/{owner}"])
+        self.assertEqual(config["config"]["User"], "65532:65532")
+        data = (self.bundle / contract).read_bytes()
+        source = SCRIPTS.parent / "deploy/postgresql" / filename
+        self.assertEqual(data, source.read_bytes())
+        self.assertEqual(self.metadata["contracts"][key], {
+            "path": contract, "sha256": hashlib.sha256(data).hexdigest(),
+        })
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{owner} {component['digest']}", result.stdout)
+
+    def assert_verified_image_without_native_install(self, name, version, components):
+        self.assertEqual(self.metadata["version"], version)
+        self.assertEqual(set(self.metadata["components"]), set(components))
+        native = {"iori", ADMIN, LAUNCH}
+        if version >= 17:
+            native.add(RUNTIME_GUARD)
+        self.assertEqual({path.name for path in (self.bundle / "bin").iterdir()}, native)
+        entry = self.metadata["components"][name]
+        self.assertEqual(entry["path"], f"oci/{name}")
+        self.assertEqual(entry["buildInfo"]["path"], f"evidence/{name}.go-version-m.txt")
+        descriptor, = self.image_index(name)["manifests"]
+        self.assertEqual(entry["digest"], descriptor["digest"])
+        manifest = json.loads(self.image_blob(name, descriptor).read_bytes())
+        config = json.loads(self.image_blob(name, manifest["config"]).read_bytes())
+        self.assertEqual(config["config"]["Entrypoint"], [f"/{name}"])
+        self.assertEqual(config["config"]["Cmd"], ["--help"])
+        self.assertEqual(config["config"]["User"], "65532:65532")
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{name} {entry['digest']}", result.stdout)
+
+    def test_v15_contains_verified_retired_route_owner_image_and_ledger_contract(self):
+        self.downgrade_to_v15()
+        self.assert_verified_image_without_native_install(RETIRED_ROUTE_OWNER, 15, V15_COMPONENTS)
+        self.assert_verified_image_and_database_contract(RETIRED_ROUTE_OWNER, ROUTE_LEDGER_CONTRACT,
+                                                         "20261205170000_route_ledger.sql", "routeLedger")
+
+    def test_v15_requires_and_verifies_route_ledger_contract(self):
+        self.assert_requires_and_verifies_contract(ROUTE_LEDGER_CONTRACT, "routeLedger")
+
+    def test_v14_rejects_v15_route_ledger_contract(self):
+        self.downgrade_to_v15()
+        self.remove_component(RETIRED_ROUTE_OWNER)
+        self.metadata["version"] = 14
+        self.update_bundle()
+        self.assertIn("unexpected release contract inventory", self.verify().stderr)
+
+    def test_v15_requires_retired_route_owner_and_v14_rejects_it(self):
+        self.downgrade_to_v15()
+        self.metadata["version"] = 14
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+        self.downgrade_to_v14()
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{RETIRED_ROUTE_OWNER} is absent from component release metadata version 14",
+                      self.render("retired-route-owner", "--secret", "route-a-material-v1").stderr)
+        self.metadata["version"] = 15
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+
+    def test_v16_contains_verified_route_effect_owner_and_ledger_contract(self):
+        self.downgrade_to_v16()
+        self.assert_verified_image_without_native_install(ROUTE_EFFECT_OWNER, 16, V16_COMPONENTS)
+        self.assert_verified_image_and_database_contract(ROUTE_EFFECT_OWNER, ROUTE_LEDGER_CONTRACT,
+                                                         "20261205170000_route_ledger.sql", "routeLedger")
+
+    def test_v16_requires_route_effect_owner_and_v15_rejects_it(self):
+        self.downgrade_to_v16()
+        self.metadata["version"] = 15
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+        self.downgrade_to_v15()
+        self.assertEqual(self.verify().returncode, 0)
+        self.assertIn(f"{ROUTE_EFFECT_OWNER} is absent from component release metadata version 15",
+                      self.render("route-effect-owner", "--secret", "route-a-material-v1").stderr)
+        self.metadata["version"] = 16
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+
+    def test_v17_contains_verified_native_runtime_guard(self):
+        self.downgrade_to_v17()
+        self.assertEqual(self.metadata["version"], 17)
+        self.assertEqual(set(self.metadata["components"]), set(V17_COMPONENTS))
+        entry = self.metadata["components"][RUNTIME_GUARD]
+        executable = self.bundle / RUNTIME_GUARD_PATH
+        self.assertEqual(entry["path"], RUNTIME_GUARD_PATH)
+        self.assertEqual(entry["sha256"], hashlib.sha256(executable.read_bytes()).hexdigest())
+        self.assertEqual(executable.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(entry["buildInfo"]["path"], f"evidence/{RUNTIME_GUARD}.go-version-m.txt")
+        self.assertFalse((self.bundle / "oci" / RUNTIME_GUARD).exists())
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{RUNTIME_GUARD} sha256:{entry['sha256']}", result.stdout)
+        rendered = self.render("route-effect-owner", "--secret", "route-a-material-v1")
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+
+    def test_v17_requires_runtime_guard_and_v16_rejects_it(self):
+        self.downgrade_to_v17()
+        self.metadata["version"] = 16
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+        self.downgrade_to_v16()
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.metadata["version"] = 17
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+
+    def test_v18_includes_verified_vault_route_image_and_attempts_ddl(self):
+        self.downgrade_to_v18()
+        self.assert_verified_image_without_native_install(VAULT_ROUTE, 18, V18_COMPONENTS)
+        self.assert_verified_image_and_database_contract(VAULT_ROUTE, VAULT_ROUTE_ATTEMPTS_CONTRACT,
+                                                         "20261207010000_vault_route_attempts.sql", "vaultRouteAttempts")
+        self.assertNotIn("20261207010000", {migration["version"] for migration in self.metadata["migrations"]["files"]})
+
+    def test_v18_requires_and_verifies_vault_route_attempts_ddl(self):
+        self.assert_requires_and_verifies_contract(VAULT_ROUTE_ATTEMPTS_CONTRACT, "vaultRouteAttempts")
+
+    def test_v17_rejects_v18_vault_route_attempts_ddl(self):
+        self.downgrade_to_v18()
+        self.remove_component(VAULT_ROUTE)
+        self.metadata["version"] = 17
+        self.update_bundle()
+        self.assertIn("unexpected release contract inventory", self.verify().stderr)
+
+    def test_v18_requires_vault_route_and_v17_rejects_it(self):
+        self.metadata["version"] = 17
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+        self.downgrade_to_v17()
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{VAULT_ROUTE} is absent from component release metadata version 17",
+                      self.render("vault-route", "--secret", "vault-route-material-v1").stderr)
+        self.metadata["version"] = 18
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+
+    def test_v19_includes_verified_workload_delivery_image(self):
+        self.downgrade_to_v19()
+        self.assert_verified_image_without_native_install(WORKLOAD_DELIVERY_OWNER, 19, V19_COMPONENTS)
+        self.assert_rejects_changed_runtime_after_rehashing_oci_graph(WORKLOAD_DELIVERY_OWNER, invalid_arg="--config")
+
+    def test_v20_includes_verified_job_plan_database_contract(self):
+        self.downgrade_to_v20()
+        self.assertEqual(self.metadata["version"], 20)
+        self.assertEqual(set(self.metadata["components"]), set(V19_COMPONENTS))
+        self.assert_verified_image_and_database_contract(WORKLOAD_PLAN_OWNER, JOB_PLANS_CONTRACT,
+                                                         "20261207020000_job_plans.sql", "jobPlans")
+        self.assertNotIn("20261207020000", {migration["version"] for migration in self.metadata["migrations"]["files"]})
+        rendered = self.render("workload-plan-owner", "--secret", "job-plan-material-v1")
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+
+    def test_v20_requires_and_verifies_job_plans_ddl(self):
+        self.downgrade_to_v20()
+        self.assert_requires_and_verifies_contract(JOB_PLANS_CONTRACT, "jobPlans")
+
+    def test_v19_rejects_v20_job_plans_ddl(self):
+        self.downgrade_to_v20()
+        self.metadata["version"] = 19
+        self.update_bundle()
+        self.assertIn("unexpected release contract inventory", self.verify().stderr)
+        del self.metadata["contracts"]["jobPlans"]
+        self.update_bundle()
+        self.assertIn("unexpected release contract inventory", self.verify().stderr)
+
+    def test_v21_includes_verified_vault_projection_owner_and_journal(self):
+        self.downgrade_to_v21()
+        self.assert_verified_image_without_native_install(VAULT_PROJECTION_OWNER, 21, V21_COMPONENTS)
+        self.assert_verified_image_and_database_contract(
+            VAULT_PROJECTION_OWNER, VAULT_PROJECTION_JOURNAL_CONTRACT,
+            "20261207030000_vault_projection_journal.sql", "vaultProjectionJournal",
+        )
+        self.assertNotIn("20261207030000", {migration["version"] for migration in self.metadata["migrations"]["files"]})
+
+    def test_v21_requires_vault_projection_owner_and_v20_rejects_it(self):
+        self.downgrade_to_v21()
+        self.metadata["version"] = 20
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+        self.remove_component(VAULT_PROJECTION_OWNER)
+        self.update_bundle()
+        self.assertIn("unexpected release contract inventory", self.verify().stderr)
+        self.metadata["version"] = 21
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+
+    def test_v21_requires_and_verifies_vault_projection_journal(self):
+        self.downgrade_to_v21()
+        self.assert_requires_and_verifies_contract(VAULT_PROJECTION_JOURNAL_CONTRACT, "vaultProjectionJournal")
+
+    def test_v22_includes_verified_workload_profile_owner(self):
+        self.assert_verified_image_without_native_install(WORKLOAD_PROFILE_OWNER, 22, V22_COMPONENTS)
+        self.assert_rejects_changed_runtime_after_rehashing_oci_graph(WORKLOAD_PROFILE_OWNER, invalid_arg="--config")
+
+    def test_v22_requires_workload_profile_owner_and_v21_rejects_it(self):
+        self.metadata["version"] = 21
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+        self.downgrade_to_v21()
+        self.assertEqual(self.verify().returncode, 0)
+        legacy = self.render(
+            "workload-profile-owner", "--secret", "profile-material", "--service-account", "profile-reader",
+            "--kubernetes-token-audience", "kube-api", "--peer", "control:app=guard",
+        )
+        self.assertIn(f"{WORKLOAD_PROFILE_OWNER} is absent from component release metadata version 21", legacy.stderr)
+        self.metadata["version"] = 22
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+
+    def test_v14_contains_verified_placement_owner_image_without_native_install(self):
+        self.downgrade_to_v14()
+        self.assert_verified_image_without_native_install(PLACEMENT_OWNER, 14, V14_COMPONENTS)
+
+    def test_v14_contains_verified_placement_bindings_contract(self):
+        self.downgrade_to_v14()
+        self.assert_verified_image_and_database_contract(PLACEMENT_OWNER, PLACEMENT_BINDINGS_CONTRACT,
+                                                         "20261205160000_placement_bindings.sql", "placementBindings")
+
+    def test_v14_requires_and_verifies_placement_bindings_contract(self):
+        self.downgrade_to_v14()
+        self.assert_requires_and_verifies_contract(PLACEMENT_BINDINGS_CONTRACT, "placementBindings")
+
+    def test_v13_rejects_v14_placement_bindings_contract(self):
+        self.downgrade_to_v14()
+        self.remove_component(PLACEMENT_OWNER)
+        self.metadata["version"] = 13
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected release contract inventory", result.stderr)
+
+    def test_v14_requires_placement_owner_and_v13_rejects_it(self):
+        self.downgrade_to_v14()
+        self.metadata["version"] = 13
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+        self.downgrade_to_v13()
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{PLACEMENT_OWNER} is absent from component release metadata version 13",
+                      self.render("placement-owner", "--secret", "placement-material-v1").stderr)
+        self.metadata["version"] = 14
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+
+    def test_v13_contains_verified_api_image_without_native_install(self):
+        self.downgrade_to_v13()
+        self.assert_verified_image_without_native_install(API, 13, V13_COMPONENTS)
+
+    def test_v13_requires_api_and_v12_rejects_it(self):
+        self.downgrade_to_v13()
+        self.metadata["version"] = 12
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+        self.downgrade_to_v12()
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{API} is absent from component release metadata version 12",
+                      self.render("api", "--secret", "api-material-v7").stderr)
+        self.metadata["version"] = 13
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+
+    def test_v12_contains_verified_job_effect_owner_image_and_both_database_contracts(self):
+        self.downgrade_to_v12()
+        self.assertEqual(self.metadata["version"], 12)
+        self.assertEqual(set(self.metadata["components"]), set(V12_COMPONENTS))
+        for key, (contract, source) in JOB_CONTRACTS.items():
+            with self.subTest(contract=contract):
+                self.assert_verified_image_and_database_contract(JOB_EFFECT_OWNER, contract, source, key)
+
+    def test_v12_requires_job_effect_owner_and_v11_rejects_it(self):
+        self.downgrade_to_v12()
+        self.metadata["version"] = 11
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+        self.downgrade_to_v11()
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{JOB_EFFECT_OWNER} is absent from component release metadata version 11",
+                      self.render("job-effect-owner").stderr)
+        self.metadata["version"] = 12
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+
+    def test_v11_contains_verified_workload_effect_owner_image_and_database_contract(self):
+        self.downgrade_to_v11()
+        self.assertEqual(self.metadata["version"], 11)
+        self.assertEqual(set(self.metadata["components"]), set(V11_COMPONENTS))
+        self.assert_verified_image_and_database_contract(WORKLOAD_EFFECT_OWNER, WORKLOAD_FENCE_CONTRACT,
+                                                         "20261205082600_workload_fence.sql", "workloadFence")
+
+    def test_v10_contains_verified_workload_plan_owner_image_and_database_contract(self):
+        self.downgrade_to_v10()
+        self.assertEqual(set(self.metadata["components"]), set(V10_COMPONENTS))
+        self.assert_verified_image_and_database_contract(WORKLOAD_PLAN_OWNER, WORKLOAD_PLANS_CONTRACT,
+                                                         "20261205075400_workload_plans.sql", "workloadPlans")
+
+    def test_v11_requires_workload_effect_owner_and_v10_rejects_it(self):
+        self.downgrade_to_v11()
+        self.metadata["version"] = 10
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+        self.downgrade_to_v10()
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{WORKLOAD_EFFECT_OWNER} is absent from component release metadata version 10",
+                      self.render("workload-effect-owner").stderr)
+        self.metadata["version"] = 11
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+
+    def test_v10_requires_workload_plan_owner_and_v9_rejects_it(self):
+        self.downgrade_to_v10()
+        self.metadata["version"] = 9
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+        self.downgrade_to_v9()
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{WORKLOAD_PLAN_OWNER} is absent from component release metadata version 9",
+                      self.render("workload-plan-owner").stderr)
+        self.metadata["version"] = 10
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+
+    def assert_requires_and_verifies_contract(self, path, key):
+        contract = self.bundle / path
+        contract.write_bytes(contract.read_bytes() + b"-- changed after release evidence was generated\n")
+        self.update_bundle()
+        self.assertIn(f"release evidence does not match bundle: {path}", self.verify().stderr)
+        del self.metadata["contracts"][key]
+        contract.unlink()
+        self.update_bundle()
+        self.assertIn("unexpected release contract inventory", self.verify().stderr)
+
+    def test_v12_requires_and_verifies_job_ledger_contract(self):
+        self.downgrade_to_v12()
+        self.assert_requires_and_verifies_contract(JOB_CONTRACTS["jobLedger"][0], "jobLedger")
+
+    def test_v12_requires_and_verifies_job_outcomes_contract(self):
+        self.downgrade_to_v12()
+        self.assert_requires_and_verifies_contract(JOB_CONTRACTS["jobOutcomes"][0], "jobOutcomes")
+
+    def test_v11_rejects_v12_job_contracts(self):
+        self.downgrade_to_v12()
+        self.remove_component(JOB_EFFECT_OWNER)
+        self.metadata["version"] = 11
+        self.update_bundle()
+        self.assertIn("unexpected release contract inventory", self.verify().stderr)
+
+    def test_v11_requires_and_verifies_workload_fence_contract(self):
+        self.downgrade_to_v11()
+        self.assert_requires_and_verifies_contract(WORKLOAD_FENCE_CONTRACT, "workloadFence")
+
+    def test_v10_requires_and_verifies_workload_plans_contract(self):
+        self.downgrade_to_v10()
+        self.assert_requires_and_verifies_contract(WORKLOAD_PLANS_CONTRACT, "workloadPlans")
+
+    def test_v10_rejects_v11_workload_fence_contract(self):
+        self.downgrade_to_v11()
+        self.remove_component(WORKLOAD_EFFECT_OWNER)
+        self.metadata["version"] = 10
+        self.update_bundle()
+        self.assertIn("unexpected release contract inventory", self.verify().stderr)
+
+    def test_v9_rejects_v10_workload_plans_contract(self):
+        self.downgrade_to_v10()
+        self.remove_component(WORKLOAD_PLAN_OWNER)
+        self.metadata["version"] = 9
+        self.update_bundle()
+        self.assertIn("unexpected release contract inventory", self.verify().stderr)
+
+    def test_v9_contains_verified_admission_image_without_native_install(self):
+        self.downgrade_to_v9()
+        self.assertEqual(self.metadata["version"], 9)
+        self.assertEqual(set(self.metadata["components"]), set(V9_COMPONENTS))
+        self.assertEqual({path.name for path in (self.bundle / "bin").iterdir()}, {"iori", ADMIN, LAUNCH})
+        component = self.metadata["components"][LAUNCH_ADMISSION]
+        self.assertEqual(component["path"], f"oci/{LAUNCH_ADMISSION}")
+        self.assertEqual(component["buildInfo"]["path"], f"evidence/{LAUNCH_ADMISSION}.go-version-m.txt")
+        descriptor, = self.image_index(LAUNCH_ADMISSION)["manifests"]
+        self.assertEqual(component["digest"], descriptor["digest"])
+        manifest = json.loads(self.image_blob(LAUNCH_ADMISSION, descriptor).read_bytes())
+        config = json.loads(self.image_blob(LAUNCH_ADMISSION, manifest["config"]).read_bytes())
+        self.assertEqual(config["config"]["Entrypoint"], [f"/{LAUNCH_ADMISSION}"])
+        self.assertEqual(config["config"]["User"], "65532:65532")
+        layer, = manifest["layers"]
+        with tarfile.open(self.image_blob(LAUNCH_ADMISSION, layer), "r:") as archive:
+            executable, = archive.getmembers()
+            self.assertEqual((executable.name, executable.mode), (LAUNCH_ADMISSION, 0o755))
+            with archive.extractfile(executable) as stream:
+                self.assertEqual(stream.read(), f"fixture executable for {LAUNCH_ADMISSION}\n".encode())
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{LAUNCH_ADMISSION} {component['digest']}", result.stdout)
+
+    def test_v9_requires_admission_and_v8_rejects_admission(self):
+        self.downgrade_to_v9()
+        self.metadata["version"] = 8
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+        self.remove_component(LAUNCH_ADMISSION)
+        self.update_bundle()
+        self.assertEqual(self.verify().returncode, 0)
+        self.assertIn(f"{LAUNCH_ADMISSION} is absent from component release metadata version 8",
+                      self.render("launch-admission").stderr)
+        self.metadata["version"] = 9
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+
+    def assert_rejects_changed_runtime_after_rehashing_oci_graph(self, component, invalid_arg="--help"):
+        index = self.image_index(component)
+        manifest = json.loads(self.image_blob(component, index["manifests"][0]).read_bytes())
+        config = json.loads(self.image_blob(component, manifest["config"]).read_bytes())
+        runtime = config["config"]
+        for changed in ({"Entrypoint": ["/iori"]}, {"Cmd": [invalid_arg]}, {"User": "0:0"}):
+            with self.subTest(changed=changed):
+                config["config"] = {**runtime, **changed}
+                self.update_image(component, index, manifest, config)
+                help_images = (
+                    API, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER,
+                    VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER, VAULT_PROJECTION_OWNER, WORKLOAD_PROFILE_OWNER,
+                )
+                field = "default command" if component in help_images and "Cmd" in changed else "runtime"
+                self.assertIn(f"invalid OCI {field}: {component}", self.verify().stderr)
+
+    def test_v9_rejects_changed_admission_runtime_after_rehashing_oci_graph(self):
+        self.downgrade_to_v9()
+        self.assert_rejects_changed_runtime_after_rehashing_oci_graph(LAUNCH_ADMISSION)
+
+    def test_v10_rejects_changed_workload_plan_owner_runtime_after_rehashing_oci_graph(self):
+        self.downgrade_to_v10()
+        self.assert_rejects_changed_runtime_after_rehashing_oci_graph(WORKLOAD_PLAN_OWNER)
+
+    def test_v11_rejects_changed_workload_effect_owner_runtime_after_rehashing_oci_graph(self):
+        self.downgrade_to_v11()
+        self.assert_rejects_changed_runtime_after_rehashing_oci_graph(WORKLOAD_EFFECT_OWNER)
+
+    def test_v12_rejects_changed_job_effect_owner_runtime_after_rehashing_oci_graph(self):
+        self.downgrade_to_v12()
+        self.assert_rejects_changed_runtime_after_rehashing_oci_graph(JOB_EFFECT_OWNER)
+
+    def test_v13_rejects_changed_api_runtime_after_rehashing_oci_graph(self):
+        self.downgrade_to_v13()
+        self.assert_rejects_changed_runtime_after_rehashing_oci_graph(API, invalid_arg="--config")
+
+    def test_v14_rejects_changed_placement_owner_runtime_after_rehashing_oci_graph(self):
+        self.downgrade_to_v14()
+        self.assert_rejects_changed_runtime_after_rehashing_oci_graph(PLACEMENT_OWNER, invalid_arg="--config")
+
+    def test_v15_rejects_changed_retired_route_owner_runtime_after_rehashing_oci_graph(self):
+        self.assert_rejects_changed_runtime_after_rehashing_oci_graph(RETIRED_ROUTE_OWNER, invalid_arg="--config")
+
+    def test_v16_rejects_changed_route_effect_owner_runtime_after_rehashing_oci_graph(self):
+        self.downgrade_to_v16()
+        self.assert_rejects_changed_runtime_after_rehashing_oci_graph(ROUTE_EFFECT_OWNER, invalid_arg="--config")
+
+    def test_v18_rejects_changed_vault_route_runtime_after_rehashing_oci_graph(self):
+        self.assert_rejects_changed_runtime_after_rehashing_oci_graph(VAULT_ROUTE, invalid_arg="--config")
+
+    def test_v21_rejects_changed_projection_owner_runtime_after_rehashing_oci_graph(self):
+        self.downgrade_to_v21()
+        self.assert_rejects_changed_runtime_after_rehashing_oci_graph(VAULT_PROJECTION_OWNER, invalid_arg="--mode")
+
+    def test_v8_contains_distinct_launcher_image_with_native_executable(self):
+        self.downgrade_to_v8()
+        self.assertEqual(self.metadata["version"], 8)
+        self.assertEqual(set(self.metadata["components"]), set(V8_COMPONENTS))
+        self.assertEqual({path.name for path in (self.bundle / "bin").iterdir()}, {"iori", ADMIN, LAUNCH})
+        expected_images = (set(V5_COMPONENTS) - {"iori"}) | {LAUNCH_INIT}
+        self.assertEqual({path.name for path in (self.bundle / "oci").iterdir()}, expected_images)
+        carrier = self.metadata["components"][LAUNCH_INIT]
+        descriptor, = self.image_index(LAUNCH_INIT)["manifests"]
+        manifest = json.loads(self.image_blob(LAUNCH_INIT, descriptor).read_bytes())
+        config = json.loads(self.image_blob(LAUNCH_INIT, manifest["config"]).read_bytes())
+        self.assertEqual(carrier["digest"], descriptor["digest"])
+        self.assertEqual(descriptor["annotations"]["org.opencontainers.image.ref.name"], LAUNCH_INIT)
+        self.assertEqual(config["config"]["Entrypoint"], ["/iori-launch", "--install"])
+        self.assertEqual(config["config"]["User"], "65532:65532")
+        self.assertEqual(carrier["buildInfo"]["sha256"], self.metadata["components"][LAUNCH]["buildInfo"]["sha256"])
+        layer, = manifest["layers"]
+        with tarfile.open(self.image_blob(LAUNCH_INIT, layer), "r:") as archive:
+            executable, = archive.getmembers()
+            self.assertEqual((executable.name, executable.mode), (LAUNCH, 0o755))
+            with archive.extractfile(executable) as stream:
+                self.assertEqual(stream.read(), (self.bundle / LAUNCH_PATH).read_bytes())
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{LAUNCH_INIT} {carrier['digest']}", result.stdout)
+        self.assertEqual(self.render("workload-readback").returncode, 0)
+        self.assertEqual(self.render("launch-init").returncode, 2)
+        release_image = runpy.run_path(str(SCRIPTS / "render-release-components.py"))["release_image"]
+        with self.assertRaisesRegex(ValueError, f"{LAUNCH_INIT} is absent"):
+            release_image(self.release, LAUNCH_INIT)
+
+    def test_v8_requires_carrier_and_v7_rejects_carrier(self):
+        self.downgrade_to_v8()
+        self.metadata["version"] = 7
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+        self.remove_component(LAUNCH_INIT)
+        self.metadata["version"] = 8
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+
+    def test_v8_rejects_changed_launcher_layer_after_rehashing_oci_graph(self):
+        self.downgrade_to_v8()
+        index = self.image_index(LAUNCH_INIT)
+        manifest = json.loads(self.image_blob(LAUNCH_INIT, index["manifests"][0]).read_bytes())
+        config = json.loads(self.image_blob(LAUNCH_INIT, manifest["config"]).read_bytes())
+        layer, = manifest["layers"]
+        with tarfile.open(self.image_blob(LAUNCH_INIT, layer), "r:") as archive:
+            executable, = archive.getmembers()
+        replacement = b"a" * executable.size
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+            archive.addfile(executable, io.BytesIO(replacement))
+        self.replace_image_blob(LAUNCH_INIT, layer, data.getvalue())
+        config["rootfs"]["diff_ids"] = [layer["digest"]]
+        self.update_image(LAUNCH_INIT, index, manifest, config)
+        self.assertIn("launcher image executable does not match native launcher", self.verify().stderr)
+
+    def test_v8_rejects_changed_launcher_runtime_after_rehashing_oci_graph(self):
+        self.downgrade_to_v8()
+        index = self.image_index(LAUNCH_INIT)
+        manifest = json.loads(self.image_blob(LAUNCH_INIT, index["manifests"][0]).read_bytes())
+        config = json.loads(self.image_blob(LAUNCH_INIT, manifest["config"]).read_bytes())
+        runtime = config["config"]
+        for changed in ({"Entrypoint": ["/iori-launch"]}, {"Cmd": ["--install"]}, {"User": "0:0"}):
+            with self.subTest(changed=changed):
+                config["config"] = {**runtime, **changed}
+                self.update_image(LAUNCH_INIT, index, manifest, config)
+                self.assertIn(f"invalid OCI runtime: {LAUNCH_INIT}", self.verify().stderr)
+
+    def test_v8_rejects_different_launcher_build_info_after_rehashing(self):
+        self.downgrade_to_v8()
+        carrier_info = self.metadata["components"][LAUNCH_INIT]["buildInfo"]
+        content = b"different build info\n"
+        (self.bundle / carrier_info["path"]).write_bytes(content)
+        carrier_info["sha256"] = hashlib.sha256(content).hexdigest()
+        self.update_bundle()
+        self.assertIn("launcher image build information does not match native launcher", self.verify().stderr)
+
+    def test_v7_includes_verified_native_launcher(self):
+        self.downgrade_to_v7()
+        self.assertEqual(self.metadata["version"], 7)
+        self.assertEqual(set(self.metadata["components"]), set(V7_COMPONENTS))
+        self.assertEqual({path.name for path in (self.bundle / "bin").iterdir()}, {"iori", ADMIN, LAUNCH})
+        self.assertEqual({path.name for path in (self.bundle / "oci").iterdir()}, set(V5_COMPONENTS) - {"iori"})
+        launcher = self.bundle / LAUNCH_PATH
+        self.assertEqual(launcher.stat().st_mode & 0o777, 0o755)
+        digest = hashlib.sha256(launcher.read_bytes()).hexdigest()
+        build_info_path = f"evidence/{LAUNCH}.go-version-m.txt"
+        build_info = (self.bundle / build_info_path).read_bytes()
+        self.assertEqual(self.metadata["components"][LAUNCH], {
+            "path": LAUNCH_PATH, "sha256": digest,
+            "buildInfo": {"path": build_info_path, "sha256": hashlib.sha256(build_info).hexdigest()},
+        })
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{LAUNCH} sha256:{digest}", result.stdout)
+
+        workload = self.render("workload-readback")
+        self.assertEqual(workload.returncode, 0, workload.stderr)
+        self.downgrade_to_v6()
+        self.assertEqual(workload.stdout, self.render("workload-readback").stdout)
+
+    def test_v7_requires_launcher_in_component_and_binary_inventories(self):
+        self.downgrade_to_v7()
+        launcher = self.bundle / LAUNCH_PATH
+        original = self.root / LAUNCH
+        launcher.rename(original)
+        self.update_bundle()
+        self.assertIn("unexpected native binary inventory", self.verify().stderr)
+        original.rename(launcher)
+        self.remove_component(LAUNCH)
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+
+    def test_v7_rejects_launcher_without_executable_mode(self):
+        self.downgrade_to_v7()
+        (self.bundle / LAUNCH_PATH).chmod(0o644)
+        self.assertIn(f"invalid CLI mode: {LAUNCH}", self.verify().stderr)
+
+    def test_v7_rejects_changed_native_launcher_and_build_info(self):
+        self.downgrade_to_v7()
+        build_info_path = self.metadata["components"][LAUNCH]["buildInfo"]["path"]
+        for name in (LAUNCH_PATH, build_info_path):
+            with self.subTest(name=name):
+                path = self.bundle / name
+                original = path.read_bytes()
+                path.write_bytes(b"different content\n")
+                self.assertIn(f"checksum mismatch: {name}", self.verify().stderr)
+                self.update_bundle()
+                self.assertIn(f"release evidence does not match bundle: {name}", self.verify().stderr)
+                path.write_bytes(original)
+                self.update_bundle()
+
+    def test_v7_rejects_mismatched_native_launcher_metadata(self):
+        self.downgrade_to_v7()
+        entry = self.metadata["components"][LAUNCH]
+        for changed in ({**entry, "path": ADMIN_PATH},
+                        {**entry, "buildInfo": self.metadata["components"][ADMIN]["buildInfo"]}):
+            with self.subTest(changed=changed):
+                self.metadata["components"][LAUNCH] = changed
+                self.update_bundle()
+                self.assertIn("release evidence does not match bundle", self.verify().stderr)
+
+    def test_v6_includes_verified_native_admin(self):
+        self.downgrade_to_v6()
+        self.assertEqual(self.metadata["version"], 6)
+        self.assertEqual(set(self.metadata["components"]), set(V6_COMPONENTS))
+        self.assertEqual({path.name for path in (self.bundle / "bin").iterdir()}, {"iori", ADMIN})
+        admin = self.bundle / ADMIN_PATH
+        self.assertEqual(admin.stat().st_mode & 0o777, 0o755)
+        self.assertFalse((self.bundle / "oci" / ADMIN).exists())
+        build_info = self.bundle / "evidence/iori-admin.go-version-m.txt"
+        digest = hashlib.sha256(admin.read_bytes()).hexdigest()
+        self.assertEqual(self.metadata["components"][ADMIN], {
+            "path": ADMIN_PATH, "sha256": digest,
+            "buildInfo": {
+                "path": "evidence/iori-admin.go-version-m.txt", "sha256": hashlib.sha256(build_info.read_bytes()).hexdigest(),
+            },
+        })
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{ADMIN} sha256:{digest}", result.stdout)
+        self.assertEqual(self.render("workload-readback").returncode, 0)
+
+    def test_v6_rejects_missing_native_admin(self):
+        self.downgrade_to_v6()
+        self.assertEqual(self.metadata["version"], 6)
+        self.remove_component(ADMIN)
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected release components", result.stderr)
+        self.assertEqual(self.render().returncode, 1)
+
+    def test_v6_rejects_tampered_native_admin_even_if_checksums_are_updated(self):
+        self.downgrade_to_v6()
+        self.assertEqual(self.metadata["version"], 6)
+        admin = self.bundle / ADMIN_PATH
+        admin.write_bytes(b"different native admin\n")
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("checksum mismatch: bin/iori-admin", result.stderr)
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("release evidence does not match bundle: bin/iori-admin", result.stderr)
+
+    def test_v6_requires_the_exact_native_binary_inventory(self):
+        self.downgrade_to_v6()
+        admin = self.bundle / ADMIN_PATH
+        original = self.root / ADMIN
+        admin.rename(original)
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected native binary inventory", result.stderr)
+        original.rename(admin)
+        (admin.parent / "other-cli").write_bytes(b"undeclared executable\n")
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected native binary inventory", result.stderr)
+
+    def test_v6_rejects_native_admin_without_executable_mode(self):
+        self.downgrade_to_v6()
+        self.assertEqual(self.metadata["version"], 6)
+        (self.bundle / ADMIN_PATH).chmod(0o644)
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("invalid CLI mode: iori-admin", result.stderr)
+
+    def test_v6_rejects_mismatched_native_admin_metadata(self):
+        self.downgrade_to_v6()
+        self.assertEqual(self.metadata["version"], 6)
+        exact = self.metadata["components"][ADMIN]
+        for entry in ({**exact, "path": "bin/iori"}, {**exact, "sha256": "b" * 64},
+                      {**exact, "digest": "sha256:" + exact["sha256"]},
+                      {**exact, "buildInfo": self.metadata["components"]["iori"]["buildInfo"]}):
+            with self.subTest(entry=entry):
+                self.metadata["components"][ADMIN] = entry
+                self.update_bundle()
+                result = self.verify()
+                self.assertEqual(result.returncode, 1)
+                self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
+
+    def test_rejects_unknown_or_noninteger_versions(self):
+        for version in (23, "22", 22.0, True):
+            with self.subTest(version=version):
+                self.metadata["version"] = version
+                self.update_bundle()
+                self.assertIn("release metadata does not match requested component profile", self.verify().stderr)
+                self.assertIn("unsupported component release metadata", self.render().stderr)
+
+    def test_v5_includes_verified_workload_reader_and_database_contract(self):
+        self.downgrade_to_v5()
+        self.assertEqual(set(self.metadata["components"]), set(V5_COMPONENTS))
+        data = (self.bundle / WORKLOAD_CONTRACT).read_bytes()
+        source = SCRIPTS.parent / "deploy/postgresql/20261204090000_workload_readback.sql"
+        self.assertEqual(data, source.read_bytes())
+        self.assertEqual(self.metadata["contracts"]["workloadReadback"], {
+            "path": WORKLOAD_CONTRACT, "sha256": hashlib.sha256(data).hexdigest(),
+        })
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{WORKLOAD} {self.metadata['components'][WORKLOAD]['digest']}", result.stdout)
+
+    def test_v5_requires_exact_workload_reader_inventory(self):
+        self.downgrade_to_v5()
+        self.remove_component(WORKLOAD)
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected release components", result.stderr)
+        self.assertEqual(self.render("workload-readback").returncode, 1)
+
+    def test_v5_rejects_invalid_database_contract_metadata(self):
+        self.downgrade_to_v5()
+        contracts = self.metadata["contracts"]
+        exact = contracts["workloadReadback"]
+        for entry in (None, {**exact, "path": "contracts/other.sql"}, {**exact, "sha256": "b" * 64},
+                      {**exact, "unrecognized": True}):
+            with self.subTest(entry=entry):
+                if entry is None:
+                    del contracts["workloadReadback"]
+                else:
+                    contracts["workloadReadback"] = entry
+                self.update_bundle()
+                result = self.verify()
+                self.assertEqual(result.returncode, 1)
+                self.assertRegex(result.stderr, "unexpected release contract|release evidence does not match bundle")
+
+    def test_v5_rejects_unlisted_contract_and_changed_database_contract_contents(self):
+        self.downgrade_to_v5()
+        unexpected = self.bundle / "contracts/unlisted.sql"
+        unexpected.write_text("unlisted\n", encoding="ascii")
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected release contract inventory", result.stderr)
+        unexpected.unlink()
+        with (self.bundle / WORKLOAD_CONTRACT).open("ab") as contract:
+            contract.write(b"-- changed after release evidence was generated\n")
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("release evidence does not match bundle", result.stderr)
+
+    def test_v4_includes_verified_vault_role_owner(self):
+        self.downgrade_to_v4()
+        self.assertEqual(self.metadata["version"], 4)
+        self.assertEqual(set(self.metadata["components"]), set(V4_COMPONENTS))
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{OWNER} {self.metadata['components'][OWNER]['digest']}", result.stdout)
+        result = self.render("workload-readback")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{WORKLOAD} is absent from component release metadata version 4", result.stderr)
+
+    def test_v4_rejects_v5_database_contract(self):
+        self.downgrade_to_v5()
+        self.remove_component(WORKLOAD)
+        self.metadata["version"] = 4
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected release contract inventory", result.stderr)
+
+    def test_v4_rejects_absent_owner(self):
+        self.downgrade_to_v4()
+        self.remove_component(OWNER)
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected release components", result.stderr)
+        self.assertEqual(self.render().returncode, 1)
+
+    def test_v4_requires_both_kaname_contracts(self):
+        self.downgrade_to_v4()
+        self.remove_kaname_contracts()
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Kaname installation and catalog contracts must be present together", result.stderr)
+
+    def test_v1_to_v3_keep_their_component_inventories(self):
+        # Early v3 packages and their predecessors did not contain the Kaname contracts.
+        self.downgrade_to_v4()
+        self.remove_kaname_contracts()
+        for version, absent in ((3, OWNER), (2, "iori-wal-owner"), (1, "iori-registry-owner")):
+            with self.subTest(version=version):
+                self.remove_component(absent)
+                self.metadata["version"] = version
+                self.update_bundle()
+                result = self.verify()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.render("portal").returncode, 0)
+                result = self.render()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"{OWNER} is absent from component release metadata version {version}", result.stderr)
+
+    def test_api_renders_only_public_and_private_services_and_protected_pod(self):
+        result = self.render("api", "--secret", "api-material-v7", "--pull-secret", "registry-auth")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        policy, deployment, public, private = json.loads(result.stdout)["items"]
+        self.assertEqual([resource["kind"] for resource in (policy, deployment, public, private)],
+                         ["NetworkPolicy", "Deployment", "Service", "Service"])
+        template = deployment["spec"]["template"]
+        pod = template["spec"]
+        container, = pod["containers"]
+        self.assertEqual(template["metadata"]["labels"]["app.kubernetes.io/version"], REVISION)
+        self.assertEqual(container["image"], f"registry.example/{API}@{self.metadata['components'][API]['digest']}")
+        self.assertEqual(container["args"], ["--config", "/var/run/iori/api/config.json", "--kubernetes"])
+        self.assertNotIn("env", container)
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertFalse(pod["enableServiceLinks"])
+        self.assertEqual(pod["terminationGracePeriodSeconds"], 30)
+        self.assertEqual(pod["imagePullSecrets"], [{"name": "registry-auth"}])
+        self.assertEqual(pod["securityContext"], {
+            "runAsNonRoot": True,
+            "runAsUser": 65532,
+            "runAsGroup": 65532,
+            "fsGroup": 65532,
+            "seccompProfile": {"type": "RuntimeDefault"},
+        })
+        self.assertEqual(container["securityContext"], {
+            "allowPrivilegeEscalation": False,
+            "readOnlyRootFilesystem": True,
+            "capabilities": {"drop": ["ALL"]},
+        })
+        self.assertEqual(container["resources"], {
+            "requests": {"cpu": "100m", "memory": "128Mi"},
+            "limits": {"cpu": "1", "memory": "512Mi"},
+        })
+        self.assertEqual(container["volumeMounts"], [{
+            "name": "material", "mountPath": "/var/run/iori/api", "readOnly": True,
+        }])
+        self.assertEqual(pod["volumes"], [{
+            "name": "material",
+            "projected": {"defaultMode": 0o440, "sources": [{"secret": {"name": "api-material-v7"}}]},
+        }])
+        self.assertEqual({port["name"]: port["containerPort"] for port in container["ports"]},
+                         {"public": 8443, "private": 9443, "ops": 8081})
+        for probe, path in (("startupProbe", "/livez"), ("livenessProbe", "/livez"), ("readinessProbe", "/readyz")):
+            self.assertEqual(container[probe]["httpGet"], {"port": "ops", "path": path, "scheme": "HTTP"})
+        for service, name, lane, port in ((public, API, "public", 443), (private, f"{API}-private", "private", 9443)):
+            self.assertEqual(service["metadata"]["name"], name)
+            self.assertEqual(service["spec"], {
+                "type": "ClusterIP",
+                "selector": deployment["spec"]["selector"]["matchLabels"],
+                "ports": [{"name": lane, "port": port, "targetPort": lane, "protocol": "TCP"}],
+            })
+        self.assertEqual(policy["spec"], {
+            "podSelector": deployment["spec"]["selector"], "policyTypes": ["Ingress"], "ingress": [],
+        })
+
+    def test_api_limits_each_ingress_port_to_exact_peers_and_maintenance_has_no_service(self):
+        result = self.render(
+            "api", "--secret", "api-material-v7", "--name", "api-green", "--replicas", "3", "--with-maintenance",
+            "--public-peer", "edge:app.kubernetes.io/name=ingress",
+            "--private-peer", "control:app.iori.example/id=controllerA",
+            "--private-peer", "observers:role=observer-2",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        policy, deployment, public, private = json.loads(result.stdout)["items"]
+        self.assertEqual(deployment["spec"]["replicas"], 3)
+        self.assertEqual(public["metadata"]["name"], "api-green")
+        self.assertEqual(private["metadata"]["name"], "api-green-private")
+        self.assertEqual(policy["spec"]["podSelector"]["matchLabels"]["app.kubernetes.io/instance"], "api-green")
+        container, = deployment["spec"]["template"]["spec"]["containers"]
+        self.assertIn({"name": "maintenance", "containerPort": 10443, "protocol": "TCP"}, container["ports"])
+        self.assertEqual(public["spec"]["ports"][0]["targetPort"], "public")
+        self.assertEqual(private["spec"]["ports"][0]["targetPort"], "private")
+        self.assertEqual(policy["spec"]["ingress"], [
+            {"ports": [{"port": 8443, "protocol": "TCP"}], "from": [{
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "edge"}},
+                "podSelector": {"matchLabels": {"app.kubernetes.io/name": "ingress"}},
+            }]},
+            {"ports": [{"port": 9443, "protocol": "TCP"}], "from": [{
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "control"}},
+                "podSelector": {"matchLabels": {"app.iori.example/id": "controllerA"}},
+            }, {
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "observers"}},
+                "podSelector": {"matchLabels": {"role": "observer-2"}},
+            }]},
+        ])
+
+    def test_api_rejects_open_peers_and_requires_material_secret_name(self):
+        self.assertIn("--secret", self.render("api").stderr)
+        for peer in ("*:role=controller", "control", "control:role", "control:role=",
+                     "control:role=*", "control:*=controller", "control:role=controller,admin"):
+            with self.subTest(peer=peer):
+                result = self.render("api", "--secret", "api-material-v7", "--private-peer", peer)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+        options = ("api", "--secret", "api-material-v7")
+        self.assertEqual(self.render(*options, "--name", "a" * 55).returncode, 0)
+        self.assertEqual(self.render(*options, "--name", "a" * 56).returncode, 2)
+
+    def test_api_projection_authority_requires_opt_in_and_exact_peer(self):
+        options = ("api", "--secret", "api-material-v21")
+        default = self.render(*options)
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertNotIn("11443", default.stdout)
+        result = self.render(*options, "--projection-authority-peer", "control:role=projector")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        policy, deployment, _, _, projection = json.loads(result.stdout)["items"]
+        container, = deployment["spec"]["template"]["spec"]["containers"]
+        self.assertIn({"name": "projection", "containerPort": 11443, "protocol": "TCP"}, container["ports"])
+        self.assertEqual(projection["metadata"]["name"], "iori-api-projection")
+        self.assertEqual(projection["spec"], {
+            "type": "ClusterIP",
+            "selector": deployment["spec"]["selector"]["matchLabels"],
+            "ports": [{"name": "projection", "port": 11443, "targetPort": "projection", "protocol": "TCP"}],
+        })
+        self.assertEqual(policy["spec"]["ingress"], [{"ports": [{"port": 11443, "protocol": "TCP"}], "from": [{
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "control"}},
+            "podSelector": {"matchLabels": {"role": "projector"}},
+        }]}])
+        self.assertEqual(self.render(*options, "--projection-authority-peer", "*:role=projector").returncode, 2)
+        self.assertEqual(self.render(*options, "--projection-authority-peer", "control:role=projector",
+                                     "--name", "a" * 53).returncode, 2)
+        self.downgrade_to_v20()
+        legacy = self.render(*options, "--projection-authority-peer", "control:role=projector")
+        self.assertIn("requires component release metadata version 21 or later", legacy.stderr)
+
+    def test_retired_route_owner_renders_scoped_private_service_and_pinned_material(self):
+        self.assertIn("--secret", self.render("retired-route-owner").stderr)
+        options = ("retired-route-owner", "--name", "route-a-owner", "--secret", "route-a-material-v1")
+        self.assertEqual(self.render(*options, "--service-type", "LoadBalancer").returncode, 2)
+        default = self.render(*options)
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertEqual(json.loads(default.stdout)["items"][0]["spec"]["ingress"], [])
+        result = self.render(*options, "--peer", "control:app.kubernetes.io/name=iori-api")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        policy, deployment, service = json.loads(result.stdout)["items"]
+        for resource, kind in zip((policy, deployment, service), ("NetworkPolicy", "Deployment", "Service"), strict=True):
+            self.assertEqual(resource["kind"], kind)
+            self.assertEqual(resource["metadata"]["name"], "route-a-owner")
+        spec = deployment["spec"]
+        pod = spec["template"]["spec"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertFalse(pod["enableServiceLinks"])
+        self.assertEqual(spec["replicas"], 1)
+        self.assertEqual(spec["strategy"], {"type": "Recreate"})
+        container, = pod["containers"]
+        digest = self.metadata["components"][RETIRED_ROUTE_OWNER]["digest"]
+        self.assertEqual(container["image"], f"registry.example/{RETIRED_ROUTE_OWNER}@{digest}")
+        self.assertEqual(container["args"], ["--config", f"{RETIRED_ROUTE_MOUNT}/config.json", "--kubernetes"])
+        self.assertEqual(container["volumeMounts"], [{"name": "material", "mountPath": RETIRED_ROUTE_MOUNT, "readOnly": True}])
+        self.assertEqual(pod["volumes"], [{
+            "name": "material", "projected": {"defaultMode": 0o440, "sources": [
+                {"secret": {
+                    "name": "route-a-material-v1",
+                    "items": [{"key": key, "path": key} for key in (
+                        "config.json", "tls.crt", "tls.key", "ca.crt", "postgres-dsn", "postgres-ca.crt",
+                        "wal-ca.crt", "wal-client.crt", "wal-client.key",
+                    )],
+                }},
+                {"secret": {
+                    "name": "route-a-material-v1", "optional": True,
+                    "items": [
+                        {"key": "capture-postgres-dsn", "path": "capture-postgres-dsn"},
+                        {"key": "probe-ca.crt", "path": "probe-ca.crt"},
+                    ],
+                }},
+            ]},
+        }])
+        self.assertEqual(container["ports"], [{"name": "https", "containerPort": 8443, "protocol": "TCP"}])
+        self.assertEqual(service["spec"], {
+            "type": "ClusterIP", "selector": spec["selector"]["matchLabels"],
+            "ports": [{"name": "https", "port": 443, "targetPort": "https", "protocol": "TCP"}],
+        })
+        self.assertEqual(policy["spec"], {
+            "podSelector": spec["selector"], "policyTypes": ["Ingress", "Egress"], "egress": [], "ingress": [{
+                "ports": [{"port": 8443, "protocol": "TCP"}],
+                "from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "control"}},
+                          "podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-api"}}}],
+            }],
+        })
+
+    def test_route_effect_owner_renders_private_control_with_exact_material(self):
+        options = ("route-effect-owner", "--name", "route-a-control", "--secret", "route-a-control-v1")
+        self.assertEqual(self.render(*options, "--service-type", "LoadBalancer").returncode, 2)
+        default = self.render(*options)
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertEqual(json.loads(default.stdout)["items"][0]["spec"]["ingress"], [])
+        rendered = self.render(*options, "--peer", "control:role=controller")
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        policy, deployment, service = json.loads(rendered.stdout)["items"]
+        self.assertEqual([item["kind"] for item in (policy, deployment, service)], ["NetworkPolicy", "Deployment", "Service"])
+        pod = deployment["spec"]["template"]["spec"]
+        container, = pod["containers"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertFalse(pod["enableServiceLinks"])
+        self.assertEqual(container["image"], f"registry.example/{ROUTE_EFFECT_OWNER}@{self.metadata['components'][ROUTE_EFFECT_OWNER]['digest']}")
+        self.assertEqual(container["args"], ["--config", "/var/run/iori/route-effect-owner/config.json", "--kubernetes"])
+        volume, = pod["volumes"]
+        projection, optional = volume["projected"]["sources"]
+        self.assertEqual(projection["secret"]["name"], "route-a-control-v1")
+        self.assertEqual({item["key"] for item in projection["secret"]["items"]}, {
+            "config.json", "tls.crt", "tls.key", "ca.crt", "postgres-dsn", "postgres-ca.crt",
+            "wal-ca.crt", "wal-client.crt", "wal-client.key", "iori-target-ca.crt",
+            "iori-target-client.crt", "iori-target-client.key", "controller-bearer", "fence-signing-seed",
+        })
+        self.assertTrue(optional["secret"]["optional"])
+        self.assertEqual(optional["secret"]["name"], "route-a-control-v1")
+        self.assertEqual({item["key"] for item in optional["secret"]["items"]}, {
+            "pool-placement-ca.crt", "pool-placement-client.crt", "pool-placement-client.key",
+            "pool-workload-ca.crt", "pool-workload-client.crt", "pool-workload-client.key",
+        })
+        self.assertEqual(policy["spec"]["egress"], [])
+        self.assertEqual(policy["spec"]["ingress"], [{
+            "ports": [{"port": 8443, "protocol": "TCP"}],
+            "from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "control"}},
+                      "podSelector": {"matchLabels": {"role": "controller"}}}],
+        }])
+        self.assertEqual(service["spec"]["type"], "ClusterIP")
+        self.assertEqual(service["spec"]["ports"], [{"name": "https", "port": 443, "targetPort": "https", "protocol": "TCP"}])
+
+    def test_vault_route_renders_private_service_and_projected_configuration(self):
+        options = ("vault-route", "--secret", "vault-route-material-v1")
+        self.assertEqual(self.render(*options, "--service-type", "LoadBalancer").returncode, 2)
+        default = self.render(*options)
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertEqual(json.loads(default.stdout)["items"][0]["spec"]["ingress"], [])
+        rendered = self.render(*options, "--peer", "control:app.kubernetes.io/name=iori-api")
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        policy, deployment, service = json.loads(rendered.stdout)["items"]
+        self.assertEqual([item["kind"] for item in (policy, deployment, service)],
+                         ["NetworkPolicy", "Deployment", "Service"])
+        pod = deployment["spec"]["template"]["spec"]
+        container, = pod["containers"]
+        digest = self.metadata["components"][VAULT_ROUTE]["digest"]
+        self.assertEqual(container["image"], f"registry.example/{VAULT_ROUTE}@{digest}")
+        self.assertEqual(container["args"], ["--config", f"{VAULT_ROUTE_MOUNT}/config.json"])
+        self.assertEqual(container["volumeMounts"], [
+            {"name": "material", "mountPath": VAULT_ROUTE_MOUNT, "readOnly": True},
+        ])
+        self.assertEqual(pod["volumes"], [{"name": "material", "projected": {
+            "defaultMode": 0o440, "sources": [{"secret": {"name": "vault-route-material-v1"}}],
+        }}])
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertFalse(pod["enableServiceLinks"])
+        self.assertEqual(container["readinessProbe"]["tcpSocket"], {"port": "https"})
+        self.assertEqual(service["spec"]["type"], "ClusterIP")
+        self.assertEqual(service["spec"]["ports"], [{"name": "https", "port": 443, "targetPort": "https", "protocol": "TCP"}])
+        self.assertEqual(policy["spec"]["ingress"], [{
+            "ports": [{"port": 8443, "protocol": "TCP"}],
+            "from": [{
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "control"}},
+                "podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-api"}},
+            }],
+        }])
+
+    def test_v21_renders_separate_vault_projection_proof_and_reconcile_workloads(self):
+        proof_options = ("vault-projection-proof", "--secret", "proof-material-v2")
+        closed = self.render(*proof_options)
+        self.assertEqual(closed.returncode, 0, closed.stderr)
+        self.assertEqual(json.loads(closed.stdout)["items"][0]["spec"]["ingress"], [])
+        proof = self.render(*proof_options, "--peer", "control:app.kubernetes.io/name=iori-api")
+        reconcile = self.render("vault-projection-reconcile", "--secret", "writer-material-v4", "--attempt", "pass-07")
+        self.assertEqual(proof.returncode, 0, proof.stderr)
+        self.assertEqual(reconcile.returncode, 0, reconcile.stderr)
+        proof_policy, deployment, service = json.loads(proof.stdout)["items"]
+        writer_policy, job = json.loads(reconcile.stdout)["items"]
+        self.assertEqual([item["kind"] for item in (proof_policy, deployment, service, writer_policy, job)],
+                         ["NetworkPolicy", "Deployment", "Service", "NetworkPolicy", "Job"])
+        digest = self.metadata["components"][VAULT_PROJECTION_OWNER]["digest"]
+        for mode, policy, workload, name, secret in (
+            ("proof", proof_policy, deployment, "iori-vault-projection-proof", "proof-material-v2"),
+            ("reconcile", writer_policy, job, "iori-vault-projection-reconcile-pass-07", "writer-material-v4"),
+        ):
+            with self.subTest(mode=mode):
+                mount = f"/run/iori/vault-projection-{mode}"
+                labels = {
+                    "app.kubernetes.io/name": VAULT_PROJECTION_OWNER,
+                    "app.kubernetes.io/component": f"vault-projection-{mode}",
+                    "app.kubernetes.io/instance": name,
+                }
+                self.assertEqual(workload["metadata"]["name"], name)
+                self.assertEqual(workload["metadata"]["namespace"], "platform")
+                self.assertEqual(policy["spec"]["policyTypes"], ["Ingress"])
+                self.assertEqual(policy["spec"]["podSelector"], {"matchLabels": labels})
+                template = workload["spec"]["template"]
+                self.assertEqual(template["metadata"]["labels"], {**labels, "app.kubernetes.io/version": REVISION})
+                pod = template["spec"]
+                self.assertFalse(pod["automountServiceAccountToken"])
+                self.assertFalse(pod["enableServiceLinks"])
+                self.assertTrue(pod["securityContext"]["runAsNonRoot"])
+                self.assertEqual(pod["securityContext"]["runAsUser"], 65532)
+                self.assertEqual(pod["volumes"], [{"name": "material", "secret": {
+                    "secretName": secret, "defaultMode": 0o440,
+                }}])
+                container, = pod["containers"]
+                self.assertEqual(container["image"], f"registry.example/iori-vault-projection-{mode}@{digest}")
+                self.assertEqual(container["args"], ["--mode", mode, "--config", f"{mount}/config.json"])
+                self.assertEqual(container["volumeMounts"], [{"name": "material", "mountPath": mount, "readOnly": True}])
+                self.assertEqual(container["securityContext"], {
+                    "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]},
+                })
+        self.assertEqual(service["spec"]["type"], "ClusterIP")
+        self.assertEqual(service["spec"]["selector"], proof_policy["spec"]["podSelector"]["matchLabels"])
+        self.assertEqual(service["spec"]["ports"], [{"name": "https", "port": 443, "targetPort": "https", "protocol": "TCP"}])
+        proof_container, = deployment["spec"]["template"]["spec"]["containers"]
+        self.assertEqual(proof_container["ports"], [{"name": "https", "containerPort": 8443, "protocol": "TCP"}])
+        self.assertEqual(proof_policy["spec"]["ingress"], [{
+            "ports": [{"port": 8443, "protocol": "TCP"}],
+            "from": [{
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "control"}},
+                "podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-api"}},
+            }],
+        }])
+        self.assertEqual(writer_policy["spec"]["ingress"], [])
+        for field, value in (("parallelism", 1), ("completions", 1), ("backoffLimit", 0), ("podReplacementPolicy", "Failed")):
+            self.assertEqual(job["spec"][field], value)
+        writer_pod = job["spec"]["template"]["spec"]
+        self.assertEqual(writer_pod["restartPolicy"], "Never")
+        writer_container, = writer_pod["containers"]
+        for field in ("ports", "readinessProbe", "livenessProbe"):
+            self.assertNotIn(field, writer_container)
+
+    def test_vault_projection_render_requires_v21_and_dedicated_inputs(self):
+        proof = ("vault-projection-proof",)
+        writer = ("vault-projection-reconcile", "--attempt", "pass-07")
+        secret = ("--secret", "projection-material-v1")
+        for options in (proof, writer):
+            with self.subTest(options=options):
+                result = self.render(*options)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--secret", result.stderr)
+        for options in ((*proof, "--service-type", "LoadBalancer"), (*writer, "--peer", "control:role=api"),
+                        ("vault-projection-reconcile",), ("vault-projection-reconcile", "--attempt", "bad.attempt")):
+            with self.subTest(options=options):
+                self.assertEqual(self.render(*options, *secret).returncode, 2)
+        self.metadata["components"][VAULT_PROJECTION_OWNER]["digest"] = "sha256:invalid"
+        self.update_bundle()
+        for options in (proof, writer):
+            result = self.render(*options, *secret)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(f"invalid image digest for {VAULT_PROJECTION_OWNER}", result.stderr)
+        self.downgrade_to_v20()
+        for options in (proof, writer):
+            result = self.render(*options, *secret)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(f"{VAULT_PROJECTION_OWNER} is absent from component release metadata version 20", result.stderr)
+
+    def test_v19_renders_both_separate_workload_services_with_readonly_audit(self):
+        self.downgrade_to_v19()
+        for operation, component, flag, mount in (
+            ("workload-delivery-owner", WORKLOAD_DELIVERY_OWNER, "--config", "/var/run/iori/workload-delivery-owner"),
+            ("vault-workload-route", VAULT_ROUTE, "--workload-config", "/var/run/iori/vault-workload-route"),
+        ):
+            with self.subTest(operation=operation):
+                result = self.render(operation, "--secret", "workload-material-v1", "--audit-claim", "cluster-a-metadata",
+                                     "--peer", "control:role=workload-reader")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                policy, deployment, service = json.loads(result.stdout)["items"]
+                pod = deployment["spec"]["template"]["spec"]
+                container, = pod["containers"]
+                digest = self.metadata["components"][component]["digest"]
+                self.assertEqual(container["image"], f"registry.example/iori-{operation}@{digest}")
+                self.assertEqual(container["args"], [flag, f"{mount}/config.json"])
+                self.assertIn({"name": "pod-audit", "mountPath": "/var/run/iori/pod-audit", "readOnly": True}, container["volumeMounts"])
+                self.assertIn({"name": "pod-audit", "persistentVolumeClaim": {"claimName": "cluster-a-metadata", "readOnly": True}},
+                              pod["volumes"])
+                self.assertFalse(pod["automountServiceAccountToken"])
+                self.assertEqual(len(policy["spec"]["ingress"]), 1)
+                self.assertEqual(service["spec"]["type"], "ClusterIP")
+        self.downgrade_to_v18()
+        result = self.render("vault-workload-route", "--secret", "workload-material-v1", "--audit-claim", "cluster-a-metadata")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("version 19 or later", result.stderr)
+
+    def test_placement_owner_renders_single_private_service_and_immutable_profile_rollout(self):
+        result = self.render("placement-owner", "--secret", "placement-material-v1", "--pull-secret", "registry-auth")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        policy, deployment, service = json.loads(result.stdout)["items"]
+        self.assertEqual([resource["kind"] for resource in (policy, deployment, service)],
+                         ["NetworkPolicy", "Deployment", "Service"])
+        for resource in (policy, deployment, service):
+            self.assertEqual(resource["metadata"]["name"], PLACEMENT_OWNER)
+            self.assertEqual(resource["metadata"]["namespace"], "platform")
+        spec = deployment["spec"]
+        self.assertEqual(spec["replicas"], 1)
+        self.assertEqual(spec["strategy"], {"type": "Recreate"})
+        template = spec["template"]
+        self.assertEqual(template["metadata"]["labels"]["app.kubernetes.io/version"], REVISION)
+        pod = template["spec"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertFalse(pod["enableServiceLinks"])
+        self.assertNotIn("serviceAccountName", pod)
+        self.assertEqual(pod["imagePullSecrets"], [{"name": "registry-auth"}])
+        self.assertTrue(pod["securityContext"]["runAsNonRoot"])
+        self.assertEqual(pod["securityContext"]["fsGroup"], 65532)
+        self.assertEqual(pod["volumes"], [{
+            "name": "material", "projected": {"defaultMode": 0o440, "sources": [{"secret": {
+                "name": "placement-material-v1",
+                "items": [{"key": key, "path": key} for key in (
+                    "config.json", "policy.json", "tls.crt", "tls.key", "ca.crt", "postgres-dsn", "postgres-ca.crt",
+                    "wal-ca.crt", "wal-client.crt", "wal-client.key",
+                )],
+            }}]},
+        }])
+        container, = pod["containers"]
+        digest = self.metadata["components"][PLACEMENT_OWNER]["digest"]
+        self.assertEqual(container["image"], f"registry.example/{PLACEMENT_OWNER}@{digest}")
+        self.assertEqual(container["args"], ["--config", f"{PLACEMENT_MOUNT}/config.json", "--kubernetes"])
+        self.assertEqual(container["volumeMounts"], [{"name": "material", "mountPath": PLACEMENT_MOUNT, "readOnly": True}])
+        self.assertEqual(container["securityContext"], {
+            "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]},
+        })
+        self.assertEqual(container["ports"], [{"name": "https", "containerPort": 8443, "protocol": "TCP"}])
+        for probe in ("readinessProbe", "livenessProbe"):
+            self.assertEqual(container[probe]["tcpSocket"], {"port": "https"})
+            self.assertNotIn("httpGet", container[probe])
+        self.assertEqual(service["spec"], {
+            "type": "ClusterIP", "selector": spec["selector"]["matchLabels"],
+            "ports": [{"name": "https", "port": 443, "targetPort": "https", "protocol": "TCP"}],
+        })
+        self.assertEqual(policy["spec"], {
+            "podSelector": spec["selector"], "policyTypes": ["Ingress", "Egress"], "ingress": [], "egress": [],
+        })
+
+    def test_placement_owner_allows_only_explicit_peer_selectors_and_requires_secret(self):
+        result = self.render("placement-owner")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--secret", result.stderr)
+        options = ("placement-owner", "--secret", "placement-material-v2")
+        result = self.render(*options, "--peer", "control:app.kubernetes.io/name=iori-api", "--peer", "other:role=controller")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        policy, deployment, _ = json.loads(result.stdout)["items"]
+        self.assertEqual(policy["spec"]["ingress"], [{
+            "ports": [{"port": 8443, "protocol": "TCP"}], "from": [
+                {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "control"}},
+                 "podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-api"}}},
+                {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "other"}},
+                 "podSelector": {"matchLabels": {"role": "controller"}}},
+            ],
+        }])
+        volume, = deployment["spec"]["template"]["spec"]["volumes"]
+        self.assertEqual(volume["projected"]["sources"][0]["secret"]["name"], "placement-material-v2")
+        for invalid in ("*:role=controller", "control:role=", "control:role=*", "control:*=controller", "control"):
+            with self.subTest(invalid=invalid):
+                result = self.render(*options, "--peer", invalid)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+
+    def test_vault_role_owner_mounts_only_its_protected_secret(self):
+        result = self.render()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deployment, service = json.loads(result.stdout)["items"]
+        self.assertEqual((deployment["kind"], service["kind"]), ("Deployment", "Service"))
+        self.assertEqual(deployment["metadata"]["name"], OWNER)
+        self.assertEqual(service["spec"]["type"], "ClusterIP")
+        self.assertEqual(service["spec"]["selector"], deployment["spec"]["selector"]["matchLabels"])
+        self.assertEqual(service["spec"]["ports"], [{"name": "https", "port": 443, "targetPort": "https", "protocol": "TCP"}])
+        pod = deployment["spec"]["template"]["spec"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertTrue(pod["securityContext"]["runAsNonRoot"])
+        self.assertEqual(pod["securityContext"]["fsGroup"], 65532)
+        self.assertEqual(pod["volumes"], [{"name": "material", "secret": {
+            "secretName": f"{OWNER}-material", "defaultMode": 0o440,
+        }}])
+        container, = pod["containers"]
+        digest = self.metadata["components"][OWNER]["digest"]
+        self.assertEqual(container["image"], f"registry.example/{OWNER}@{digest}")
+        self.assertEqual(container["ports"], [{"name": "https", "containerPort": 8443, "protocol": "TCP"}])
+        mount = "/var/run/iori/vault-role-owner"
+        self.assertEqual(container["args"], ["--config", f"{mount}/vault-role-owner.json"])
+        self.assertEqual(container["volumeMounts"], [{"name": "material", "mountPath": mount, "readOnly": True}])
+        self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
+
+    def test_launch_admission_renders_private_digest_pinned_service_and_rolling_deployment(self):
+        result = self.render("launch-admission")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deployment, service = json.loads(result.stdout)["items"]
+        self.assertEqual((deployment["kind"], service["kind"]), ("Deployment", "Service"))
+        self.assertEqual(deployment["metadata"]["name"], LAUNCH_ADMISSION)
+        self.assertEqual(service["metadata"]["name"], LAUNCH_ADMISSION)
+        self.assertEqual(deployment["spec"]["replicas"], 2)
+        self.assertEqual(deployment["spec"]["strategy"], {
+            "type": "RollingUpdate", "rollingUpdate": {"maxUnavailable": 0, "maxSurge": 1},
+        })
+        self.assertEqual(service["spec"]["type"], "ClusterIP")
+        self.assertEqual(service["spec"]["selector"], deployment["spec"]["selector"]["matchLabels"])
+        self.assertEqual(service["spec"]["ports"], [{"name": "https", "port": 443, "targetPort": "https", "protocol": "TCP"}])
+        pod = deployment["spec"]["template"]["spec"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertTrue(pod["securityContext"]["runAsNonRoot"])
+        self.assertEqual(pod["volumes"], [{"name": "material", "secret": {
+            "secretName": f"{LAUNCH_ADMISSION}-material", "defaultMode": 0o440,
+        }}])
+        container, = pod["containers"]
+        digest = self.metadata["components"][LAUNCH_ADMISSION]["digest"]
+        self.assertEqual(container["image"], f"registry.example/{LAUNCH_ADMISSION}@{digest}")
+        self.assertEqual(container["ports"], [{"name": "https", "containerPort": 8443, "protocol": "TCP"}])
+        mount = "/var/run/iori/launch-admission"
+        self.assertEqual(container["args"], ["--config", f"{mount}/launch-admission.json"])
+        self.assertEqual(container["volumeMounts"], [{"name": "material", "mountPath": mount, "readOnly": True}])
+        self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
+
+    def assert_workload_services(self, operation, component, other_port="publisher"):
+        result = self.render(operation)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deployment, reader, secondary = json.loads(result.stdout)["items"]
+        self.assertEqual((deployment["kind"], reader["kind"], secondary["kind"]), ("Deployment", "Service", "Service"))
+        self.assertEqual(deployment["metadata"]["name"], component)
+        selector = {"app.kubernetes.io/name": component, "app.kubernetes.io/instance": component}
+        self.assertEqual(deployment["spec"]["selector"]["matchLabels"], selector)
+        for service, name, port_name, port in ((reader, component, "reader", 8443),
+                                                (secondary, f"{component}-{other_port}", other_port, 9443)):
+            self.assertEqual(service["metadata"]["name"], name)
+            self.assertEqual(service["spec"]["type"], "ClusterIP")
+            self.assertEqual(service["spec"]["selector"], selector)
+            self.assertEqual(service["spec"]["ports"], [{"name": port_name, "port": port, "targetPort": port_name, "protocol": "TCP"}])
+        pod = deployment["spec"]["template"]["spec"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertTrue(pod["securityContext"]["runAsNonRoot"])
+        self.assertEqual(pod["securityContext"]["fsGroup"], 65532)
+        container, = pod["containers"]
+        digest = self.metadata["components"][component]["digest"]
+        self.assertEqual(container["image"], f"registry.example/{component}@{digest}")
+        self.assertEqual(container["ports"], [{"name": "reader", "containerPort": 8443, "protocol": "TCP"},
+                                              {"name": other_port, "containerPort": 9443, "protocol": "TCP"}])
+        mount = f"/var/run/iori/{operation}"
+        self.assertEqual(container["args"], ["--config", f"{mount}/config.json"])
+        self.assertEqual(container["volumeMounts"], [{"name": "material", "mountPath": mount, "readOnly": True}])
+        self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
+        return pod
+
+    def assert_secret_material(self, pod, component):
+        self.assertEqual(pod["volumes"], [{"name": "material", "secret": {
+            "secretName": f"{component}-material", "defaultMode": 0o440,
+        }}])
+
+    def test_workload_reader_renders_two_private_services_and_protected_material(self):
+        pod = self.assert_workload_services("workload-readback", WORKLOAD)
+        self.assert_secret_material(pod, WORKLOAD)
+
+    def test_routed_workload_sampler_has_one_private_listener_and_projected_read_token(self):
+        result = self.render("routed-workload-sampler", "--name", "sampler-slot-b", "--secret", "sampler-material",
+                             "--service-account", "sampler", "--kubernetes-token-audience", "kube-api",
+                             "--peer", "controllers:app=iori-controller")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        policy, deployment, service = json.loads(result.stdout)["items"]
+        self.assertEqual([policy["kind"], deployment["kind"], service["kind"]], ["NetworkPolicy", "Deployment", "Service"])
+        self.assertEqual(service["spec"]["type"], "ClusterIP")
+        self.assertEqual(policy["spec"]["egress"], [])
+        source, = policy["spec"]["ingress"][0]["from"]
+        self.assertEqual(source["namespaceSelector"]["matchLabels"], {"kubernetes.io/metadata.name": "controllers"})
+        pod = deployment["spec"]["template"]["spec"]
+        self.assertEqual(pod["serviceAccountName"], "sampler")
+        self.assertFalse(pod["automountServiceAccountToken"])
+        container, = pod["containers"]
+        self.assertEqual(container["args"], ["--sampler-config", "/var/run/iori/workload-readback/sampler.json"])
+        self.assertTrue(container["image"].endswith(self.metadata["components"][WORKLOAD]["digest"]))
+        volume, = pod["volumes"]
+        self.assertEqual(volume["projected"]["sources"], [
+            {"secret": {"name": "sampler-material"}},
+            {"serviceAccountToken": {"audience": "kube-api", "expirationSeconds": 600, "path": "kubernetes-token"}},
+        ])
+
+    def test_workload_plan_owner_renders_two_private_services_and_protected_material(self):
+        pod = self.assert_workload_services("workload-plan-owner", WORKLOAD_PLAN_OWNER)
+        self.assert_secret_material(pod, WORKLOAD_PLAN_OWNER)
+        self.assertEqual(self.render("workload-plan-owner", "--service-type", "LoadBalancer").returncode, 2)
+
+    def test_workload_profile_owner_renders_one_private_service_and_dedicated_token(self):
+        options = ("--secret", "profile-material", "--service-account", "profile-reader",
+                   "--kubernetes-token-audience", "kube-api", "--peer", "control:app=guard")
+        result = self.render("workload-profile-owner", *options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        policy, deployment, service = json.loads(result.stdout)["items"]
+        self.assertEqual([policy["kind"], deployment["kind"], service["kind"]], ["NetworkPolicy", "Deployment", "Service"])
+        self.assertEqual(service["spec"], {
+            "type": "ClusterIP",
+            "selector": deployment["spec"]["selector"]["matchLabels"],
+            "ports": [{"name": "reader", "port": 8443, "targetPort": "reader", "protocol": "TCP"}],
+        })
+        self.assertEqual(policy["spec"]["ingress"], [{"ports": [{"port": 8443, "protocol": "TCP"}], "from": [{
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "control"}},
+            "podSelector": {"matchLabels": {"app": "guard"}},
+        }]}])
+        pod = deployment["spec"]["template"]["spec"]
+        self.assertEqual(pod["serviceAccountName"], "profile-reader")
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertFalse(pod["enableServiceLinks"])
+        container, = pod["containers"]
+        self.assertEqual(container["args"], ["--config", "/var/run/iori/workload-profile-owner/config.json"])
+        self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
+        self.assertEqual(container["ports"], [{"name": "reader", "containerPort": 8443, "protocol": "TCP"}])
+        volume, = pod["volumes"]
+        secret, token = volume["projected"]["sources"]
+        self.assertEqual(secret["secret"]["name"], "profile-material")
+        self.assertEqual({item["key"] for item in secret["secret"]["items"]}, {
+            "config.json", "tls.crt", "tls.key", "guard-ca.crt", "coordinator-ca.crt",
+            "coordinator-client.crt", "coordinator-client.key", "kubernetes-ca.crt", "receipt.seed",
+        })
+        self.assertEqual(token["serviceAccountToken"], {
+            "audience": "kube-api", "expirationSeconds": 600, "path": "kubernetes-token",
+        })
+        for index in range(0, len(options), 2):
+            partial = self.render("workload-profile-owner", *options[:index], *options[index + 2:])
+            self.assertEqual(partial.returncode, 2)
+            self.assertIn(options[index], partial.stderr)
+        self.assertEqual(self.render("workload-profile-owner", *options, "--service-type", "LoadBalancer").returncode, 2)
+
+    def test_workload_effect_owner_renders_two_private_services_and_protected_material(self):
+        pod = self.assert_workload_services("workload-effect-owner", WORKLOAD_EFFECT_OWNER, other_port="controller")
+        self.assertNotIn("serviceAccountName", pod)
+        self.assertEqual(pod["volumes"], [{"name": "material", "projected": {
+            "defaultMode": 0o440, "sources": [{"secret": {"name": f"{WORKLOAD_EFFECT_OWNER}-material"}}],
+        }}])
+        self.assertEqual(pod["securityContext"]["runAsUser"], 65532)
+        self.assertEqual(pod["securityContext"]["runAsGroup"], 65532)
+        container, = pod["containers"]
+        self.assertFalse(container["securityContext"]["allowPrivilegeEscalation"])
+        self.assertEqual(container["securityContext"]["capabilities"], {"drop": ["ALL"]})
+        for service_type in ("LoadBalancer", "NodePort"):
+            self.assertEqual(self.render("workload-effect-owner", "--service-type", service_type).returncode, 2)
+
+    def test_workload_effect_owner_projects_token_only_for_explicit_account_and_audience(self):
+        service_account = ("--service-account", "workload-slot-operator")
+        audience = ("--kubernetes-token-audience", "https://kubernetes.default.svc")
+        for incomplete in (service_account, audience):
+            with self.subTest(incomplete=incomplete):
+                result = self.render("workload-effect-owner", *incomplete)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("must be set together", result.stderr)
+        result = self.render("workload-effect-owner", *service_account, *audience,
+                             "--name", "a" * 52, "--secret", "owner-profile")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deployment, _, controller = json.loads(result.stdout)["items"]
+        self.assertEqual(controller["metadata"]["name"], "a" * 52 + "-controller")
+        pod = deployment["spec"]["template"]["spec"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertEqual(pod["serviceAccountName"], service_account[1])
+        self.assertEqual(pod["volumes"], [{"name": "material", "projected": {
+            "defaultMode": 0o440, "sources": [
+                {"secret": {"name": "owner-profile"}},
+                {"serviceAccountToken": {"audience": audience[1], "expirationSeconds": 600, "path": "kubernetes-token"}},
+            ],
+        }}])
+        self.assertEqual(self.render("workload-effect-owner", "--name", "a" * 53).returncode, 2)
+
+    def test_job_effect_owner_renders_private_services_and_optional_webhook(self):
+        pod = self.assert_workload_services("job-effect-owner", JOB_EFFECT_OWNER, other_port="controller")
+        self.assertNotIn("serviceAccountName", pod)
+        self.assertEqual(pod["volumes"], [{"name": "material", "projected": {
+            "defaultMode": 0o440, "sources": [{"secret": {"name": f"{JOB_EFFECT_OWNER}-material"}}],
+        }}])
+        result = self.render("job-effect-owner", "--with-webhook", "--name", "job-arbiter")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deployment, reader, controller, webhook = json.loads(result.stdout)["items"]
+        self.assertEqual([item["metadata"]["name"] for item in (deployment, reader, controller, webhook)],
+                         ["job-arbiter", "job-arbiter", "job-arbiter-controller", "job-arbiter-webhook"])
+        self.assertEqual(webhook["spec"]["type"], "ClusterIP")
+        self.assertEqual(webhook["spec"]["selector"], deployment["spec"]["selector"]["matchLabels"])
+        self.assertEqual(webhook["spec"]["ports"], [{"name": "webhook", "port": 443, "targetPort": "webhook", "protocol": "TCP"}])
+        container, = deployment["spec"]["template"]["spec"]["containers"]
+        self.assertEqual(container["ports"][-1], {"name": "webhook", "containerPort": 10443, "protocol": "TCP"})
+        for service_type in ("LoadBalancer", "NodePort"):
+            self.assertEqual(self.render("job-effect-owner", "--service-type", service_type).returncode, 2)
+
+    def test_job_effect_owner_projects_writer_token_only_for_explicit_account_and_audience(self):
+        service_account = ("--service-account", "job-writer")
+        audience = ("--kubernetes-token-audience", "https://kubernetes.default.svc")
+        for incomplete in (service_account, audience):
+            with self.subTest(incomplete=incomplete):
+                result = self.render("job-effect-owner", *incomplete)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("must be set together", result.stderr)
+        result = self.render("job-effect-owner", *service_account, *audience, "--name", "a" * 52)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deployment, _, controller = json.loads(result.stdout)["items"]
+        self.assertEqual(controller["metadata"]["name"], "a" * 52 + "-controller")
+        pod = deployment["spec"]["template"]["spec"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertEqual(pod["serviceAccountName"], service_account[1])
+        self.assertEqual(pod["volumes"][0]["projected"]["sources"][1], {"serviceAccountToken": {
+            "audience": audience[1], "expirationSeconds": 600, "path": "kubernetes-token",
+        }})
+        self.assertEqual(self.render("job-effect-owner", "--name", "a" * 53).returncode, 2)
+
+    def test_workload_service_names_have_space_for_publisher_service(self):
+        for operation in ("workload-readback", "workload-plan-owner"):
+            with self.subTest(operation=operation):
+                result = self.render(operation, "--name", "a" * 53, "--secret", "owner-tls")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                deployment, reader, publisher = json.loads(result.stdout)["items"]
+                self.assertEqual(reader["metadata"]["name"], "a" * 53)
+                self.assertEqual(publisher["metadata"]["name"], "a" * 53 + "-publisher")
+                pod = deployment["spec"]["template"]["spec"]
+                self.assertEqual(pod["volumes"][0]["secret"]["secretName"], "owner-tls")
+                self.assertEqual(self.render(operation, "--name", "a" * 54).returncode, 2)
+
+    def assert_signed_evidence_requires_component(self, components):
+        prepare_index = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["prepare_index"]
+        evidence = self.root / "release-evidence"
+        (evidence / "sbom").mkdir(parents=True)
+        (evidence / "provenance").mkdir()
+        args = argparse.Namespace(bundle=self.bundle, evidence=evidence, revision=REVISION)
+        for directory, suffix in (("sbom", ".spdx.json"), ("provenance", ".sigstore.json")):
+            with self.subTest(directory=directory):
+                for name in components[:-1]:
+                    (evidence / directory / (name + suffix)).touch()
+                with self.assertRaisesRegex(ValueError, f"unexpected {directory} inventory"):
+                    prepare_index(args, None, None, [], self.root)
+                (evidence / directory / (components[-1] + suffix)).touch()
+
+    def test_v4_signed_evidence_requires_owner_sbom_and_provenance(self):
+        self.downgrade_to_v4()
+        self.assert_signed_evidence_requires_component(V4_COMPONENTS)
+
+    def test_v5_signed_evidence_requires_workload_reader_sbom_and_provenance(self):
+        self.downgrade_to_v5()
+        self.assert_signed_evidence_requires_component(V5_COMPONENTS)
+
+    def test_v6_signed_evidence_requires_admin_sbom_and_provenance(self):
+        self.downgrade_to_v6()
+        self.assert_signed_evidence_requires_component(V6_COMPONENTS)
+
+    def test_v7_signed_evidence_requires_launcher_sbom_and_provenance(self):
+        self.downgrade_to_v7()
+        self.assert_signed_evidence_requires_component(V7_COMPONENTS)
+
+    def test_v8_signed_evidence_requires_launcher_image_sbom_and_provenance(self):
+        self.downgrade_to_v8()
+        self.assert_signed_evidence_requires_component(V8_COMPONENTS)
+
+    def test_v9_signed_evidence_requires_admission_sbom_and_provenance(self):
+        self.downgrade_to_v9()
+        self.assert_signed_evidence_requires_component(V9_COMPONENTS)
+
+    def test_v10_signed_evidence_requires_workload_plan_owner_sbom_and_provenance(self):
+        self.downgrade_to_v10()
+        self.assert_signed_evidence_requires_component(V10_COMPONENTS)
+
+    def test_v11_signed_evidence_requires_workload_effect_owner_sbom_and_provenance(self):
+        self.downgrade_to_v11()
+        self.assert_signed_evidence_requires_component(V11_COMPONENTS)
+
+    def test_v12_signed_evidence_requires_job_effect_owner_sbom_and_provenance(self):
+        self.downgrade_to_v12()
+        self.assert_signed_evidence_requires_component(V12_COMPONENTS)
+
+    def test_v13_signed_evidence_requires_api_sbom_and_provenance(self):
+        self.downgrade_to_v13()
+        self.assert_signed_evidence_requires_component(V13_COMPONENTS)
+
+    def test_v14_signed_evidence_requires_placement_owner_sbom_and_provenance(self):
+        self.downgrade_to_v14()
+        self.assert_signed_evidence_requires_component(V14_COMPONENTS)
+
+    def test_v15_signed_evidence_requires_retired_route_owner_sbom_and_provenance(self):
+        self.downgrade_to_v15()
+        self.assert_signed_evidence_requires_component(V15_COMPONENTS)
+
+    def test_v16_signed_evidence_requires_route_effect_owner_sbom_and_provenance(self):
+        self.downgrade_to_v16()
+        self.assert_signed_evidence_requires_component(V16_COMPONENTS)
+
+    def test_v17_signed_evidence_requires_runtime_guard_sbom_and_provenance(self):
+        self.downgrade_to_v17()
+        self.assert_signed_evidence_requires_component(V17_COMPONENTS)
+
+    def test_v18_signed_evidence_requires_vault_route_sbom_and_provenance(self):
+        self.downgrade_to_v18()
+        self.assert_signed_evidence_requires_component(V18_COMPONENTS)
+
+    def test_v19_signed_evidence_requires_workload_delivery_owner(self):
+        self.downgrade_to_v19()
+        self.assert_signed_evidence_requires_component(V19_COMPONENTS)
+
+    def test_v20_signed_evidence_requires_same_components_as_v19(self):
+        self.downgrade_to_v20()
+        self.assert_signed_evidence_requires_component(V19_COMPONENTS)
+
+    def test_v21_signed_evidence_requires_vault_projection_owner(self):
+        self.downgrade_to_v21()
+        self.assert_signed_evidence_requires_component(V21_COMPONENTS)
+
+    def test_v22_signed_evidence_requires_workload_profile_owner(self):
+        self.assert_signed_evidence_requires_component(V22_COMPONENTS)
+
+    def assert_provenance_binds_image_name_and_manifest_digest(self, component, other_name, other_digest):
+        verify_statement = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["verify_statement"]
+        digest = self.metadata["components"][component]["digest"].removeprefix("sha256:")
+        policy = {"builderId": "builder", "buildType": "build", "externalParameters": {}, "sourceUri": "source"}
+        statement = {
+            "_type": "https://in-toto.io/Statement/v1", "predicateType": "https://slsa.dev/provenance/v1",
+            "predicate": {
+                "buildDefinition": {"buildType": "build", "externalParameters": {}, "resolvedDependencies": [
+                    {"uri": "source", "digest": {"gitCommit": REVISION}},
+                ]},
+                "runDetails": {"builder": {"id": "builder"}},
+            },
+        }
+        envelope = {"payloadType": "application/vnd.in-toto+json", "signatures": [{}]}
+        for name, sha in ((component, digest), (other_name, digest), (component, other_digest)):
+            with self.subTest(name=name, digest=sha):
+                statement["subject"] = [{"name": name, "digest": {"sha256": sha}}]
+                envelope["payload"] = base64.b64encode(json.dumps(statement).encode())
+                if (name, sha) == (component, digest):
+                    verify_statement(envelope, component, digest, REVISION, policy)
+                else:
+                    with self.assertRaisesRegex(ValueError, f"provenance subject mismatch: {component}"):
+                        verify_statement(envelope, component, digest, REVISION, policy)
+
+    def test_v8_provenance_binds_launcher_image_name_and_manifest_digest(self):
+        self.downgrade_to_v8()
+        self.assert_provenance_binds_image_name_and_manifest_digest(
+            LAUNCH_INIT, LAUNCH, self.metadata["components"][LAUNCH]["sha256"],
+        )
+
+    def test_v9_provenance_binds_admission_image_name_and_manifest_digest(self):
+        self.downgrade_to_v9()
+        self.assert_provenance_binds_image_name_and_manifest_digest(
+            LAUNCH_ADMISSION, LAUNCH_INIT, self.metadata["components"][LAUNCH_INIT]["digest"].removeprefix("sha256:"),
+        )
+
+    def test_v10_provenance_binds_workload_plan_owner_image_name_and_manifest_digest(self):
+        self.downgrade_to_v10()
+        self.assert_provenance_binds_image_name_and_manifest_digest(
+            WORKLOAD_PLAN_OWNER, WORKLOAD, self.metadata["components"][WORKLOAD]["digest"].removeprefix("sha256:"),
+        )
+
+    def test_v11_provenance_binds_workload_effect_owner_image_name_and_manifest_digest(self):
+        self.downgrade_to_v11()
+        plan_owner = self.metadata["components"][WORKLOAD_PLAN_OWNER]
+        self.assert_provenance_binds_image_name_and_manifest_digest(
+            WORKLOAD_EFFECT_OWNER, WORKLOAD_PLAN_OWNER, plan_owner["digest"].removeprefix("sha256:"),
+        )
+
+    def test_v12_provenance_binds_job_effect_owner_image_name_and_manifest_digest(self):
+        self.downgrade_to_v12()
+        previous_owner = self.metadata["components"][WORKLOAD_EFFECT_OWNER]
+        self.assert_provenance_binds_image_name_and_manifest_digest(
+            JOB_EFFECT_OWNER, WORKLOAD_EFFECT_OWNER, previous_owner["digest"].removeprefix("sha256:"),
+        )
+
+    def test_v13_provenance_binds_api_image_name_and_manifest_digest(self):
+        self.downgrade_to_v13()
+        self.assert_provenance_binds_image_name_and_manifest_digest(
+            API, "iori", self.metadata["components"]["iori"]["sha256"],
+        )
+
+    def test_v14_provenance_binds_placement_owner_image_name_and_manifest_digest(self):
+        self.assert_provenance_binds_image_name_and_manifest_digest(
+            PLACEMENT_OWNER, API, self.metadata["components"][API]["digest"].removeprefix("sha256:"),
+        )
+
+    def assert_sbom_build_scans_every_component(self, components):
+        build = runpy.run_path(str(SCRIPTS / "build-release-sbom.py"))["build"]
+        output = self.root / "sbom-output"
+        scanned = []
+
+        def generate(_scanner, _config, _environment, _bundle, name, entry, revision, go_version, _timestamp):
+            self.assertEqual(entry, self.metadata["components"][name])
+            self.assertEqual(revision, REVISION)
+            self.assertEqual(go_version, "go1.26.12")
+            scanned.append(name)
+            return json.dumps({"fixture": name})
+
+        with patch.dict(build.__globals__, {"install_scanner": lambda *_: (None, None, None), "generate": generate}):
+            self.assertEqual(build(self.bundle, REVISION, None, output), output)
+        self.assertEqual(scanned, sorted(components))
+        self.assertEqual({path.name for path in output.iterdir()}, {f"{name}.spdx.json" for name in components})
+
+    def test_v5_sbom_build_scans_every_component(self):
+        self.downgrade_to_v5()
+        self.assert_sbom_build_scans_every_component(V5_COMPONENTS)
+
+    def test_v6_sbom_build_scans_every_component(self):
+        self.downgrade_to_v6()
+        self.assert_sbom_build_scans_every_component(V6_COMPONENTS)
+
+    def test_v7_sbom_build_scans_every_component(self):
+        self.downgrade_to_v7()
+        self.assert_sbom_build_scans_every_component(V7_COMPONENTS)
+
+    def test_v8_sbom_build_scans_every_component(self):
+        self.downgrade_to_v8()
+        self.assert_sbom_build_scans_every_component(V8_COMPONENTS)
+
+    def test_v9_sbom_build_scans_every_component(self):
+        self.downgrade_to_v9()
+        self.assert_sbom_build_scans_every_component(V9_COMPONENTS)
+
+    def test_v10_sbom_build_scans_every_component(self):
+        self.downgrade_to_v10()
+        self.assert_sbom_build_scans_every_component(V10_COMPONENTS)
+
+    def test_v11_sbom_build_scans_every_component(self):
+        self.downgrade_to_v11()
+        self.assert_sbom_build_scans_every_component(V11_COMPONENTS)
+
+    def test_v12_sbom_build_scans_every_component(self):
+        self.downgrade_to_v12()
+        self.assert_sbom_build_scans_every_component(V12_COMPONENTS)
+
+    def test_v13_sbom_build_scans_every_component(self):
+        self.downgrade_to_v13()
+        self.assert_sbom_build_scans_every_component(V13_COMPONENTS)
+
+    def test_v14_sbom_build_scans_every_component(self):
+        self.downgrade_to_v14()
+        self.assert_sbom_build_scans_every_component(V14_COMPONENTS)
+
+    def test_v15_sbom_build_scans_every_component(self):
+        self.downgrade_to_v15()
+        self.assert_sbom_build_scans_every_component(V15_COMPONENTS)
+
+    def test_v16_sbom_build_scans_every_component(self):
+        self.downgrade_to_v16()
+        self.assert_sbom_build_scans_every_component(V16_COMPONENTS)
+
+    def test_v17_sbom_build_scans_every_component(self):
+        self.downgrade_to_v17()
+        self.assert_sbom_build_scans_every_component(V17_COMPONENTS)
+
+    def test_v18_sbom_build_scans_every_component(self):
+        self.downgrade_to_v18()
+        self.assert_sbom_build_scans_every_component(V18_COMPONENTS)
+
+    def test_v19_sbom_build_scans_every_component(self):
+        self.downgrade_to_v19()
+        self.assert_sbom_build_scans_every_component(V19_COMPONENTS)
+
+    def test_v20_sbom_build_scans_every_component(self):
+        self.downgrade_to_v20()
+        self.assert_sbom_build_scans_every_component(V19_COMPONENTS)
+
+    def test_v21_sbom_build_scans_every_component(self):
+        self.downgrade_to_v21()
+        self.assert_sbom_build_scans_every_component(V21_COMPONENTS)
+
+    def test_v22_sbom_build_scans_every_component(self):
+        self.assert_sbom_build_scans_every_component(V22_COMPONENTS)
+
+    def assert_sbom_reconciles_go_target_under_image_subject(self, component, command):
+        generate = runpy.run_path(str(SCRIPTS / "build-release-sbom.py"))["generate"]
+        entry = self.metadata["components"][component]
+        build_info = self.bundle / entry["buildInfo"]["path"]
+        build_info.write_text(
+            f"\tpath\tgithub.com/PRO-Robotech/iori/cmd/{command}\n"
+            "\tmod\tgithub.com/PRO-Robotech/iori\t(devel)\n"
+            "\tdep\tgolang.org/x/sys\tv0.49.0\n", encoding="utf-8",
+        )
+        spdx = {"documentNamespace": "scanner namespace", "creationInfo": {}}
+        scanner_output = argparse.Namespace(stdout=json.dumps(spdx).encode())
+        manifest_digest = entry["digest"].removeprefix("sha256:")
+
+        def validate_subject(_document, name, digest, modules):
+            self.assertEqual((name, digest), (component, manifest_digest))
+            self.assertEqual(modules, {("github.com/PRO-Robotech/iori", "UNKNOWN"),
+                                       ("stdlib", "go1.26.12"), ("golang.org/x/sys", "v0.49.0")})
+            return "SPDXRef-IMAGE"
+
+        with (patch.dict(generate.__globals__, {"validate_subject": validate_subject}),
+              patch.object(subprocess, "run", return_value=scanner_output) as scan):
+            output = generate("syft", "syft.yaml", {}, self.bundle, component, entry, REVISION,
+                              "go1.26.12", "2026-12-04T00:00:00Z")
+            self.assertEqual(scan.call_args.args[0][:8], [
+                "syft", "scan", f"oci/{component}", "--from", "oci-dir", "--source-name", component, "--config",
+            ])
+        self.assertIn(f"/{component}/{manifest_digest}/", json.loads(output)["documentNamespace"])
+
+    def test_v8_sbom_reconciles_launcher_target_under_image_subject(self):
+        self.downgrade_to_v8()
+        self.assert_sbom_reconciles_go_target_under_image_subject(LAUNCH_INIT, LAUNCH)
+
+    def test_v9_sbom_reconciles_admission_target_under_image_subject(self):
+        self.downgrade_to_v9()
+        self.assert_sbom_reconciles_go_target_under_image_subject(LAUNCH_ADMISSION, LAUNCH_ADMISSION)
+
+    def test_v10_sbom_reconciles_workload_plan_owner_target_under_image_subject(self):
+        self.downgrade_to_v10()
+        self.assert_sbom_reconciles_go_target_under_image_subject(WORKLOAD_PLAN_OWNER, WORKLOAD_PLAN_OWNER)
+
+    def test_v11_sbom_reconciles_workload_effect_owner_target_under_image_subject(self):
+        self.downgrade_to_v11()
+        self.assert_sbom_reconciles_go_target_under_image_subject(WORKLOAD_EFFECT_OWNER, WORKLOAD_EFFECT_OWNER)
+
+
+    def test_v12_sbom_reconciles_job_effect_owner_target_under_image_subject(self):
+        self.downgrade_to_v12()
+        self.assert_sbom_reconciles_go_target_under_image_subject(JOB_EFFECT_OWNER, JOB_EFFECT_OWNER)
+
+    def test_v13_sbom_reconciles_api_target_under_image_subject(self):
+        self.downgrade_to_v13()
+        self.assert_sbom_reconciles_go_target_under_image_subject(API, API)
+
+    def test_v14_sbom_reconciles_placement_owner_target_under_image_subject(self):
+        self.assert_sbom_reconciles_go_target_under_image_subject(PLACEMENT_OWNER, PLACEMENT_OWNER)
+
+    def test_v15_sbom_reconciles_retired_route_owner_target_under_image_subject(self):
+        self.assert_sbom_reconciles_go_target_under_image_subject(RETIRED_ROUTE_OWNER, RETIRED_ROUTE_OWNER)
+
+    def test_v16_sbom_reconciles_route_effect_owner_target_under_image_subject(self):
+        self.assert_sbom_reconciles_go_target_under_image_subject(ROUTE_EFFECT_OWNER, ROUTE_EFFECT_OWNER)
+
+    def test_v18_sbom_reconciles_vault_route_target_under_image_subject(self):
+        self.assert_sbom_reconciles_go_target_under_image_subject(VAULT_ROUTE, VAULT_ROUTE)
+
+
+class SignedArchiveOpenTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.opener = runpy.run_path(str(SCRIPTS / "open-release-archive.py"))["open_bundle"]
+        self.archive = self.root / "release.tar.gz"
+        self.destination = self.root / "installed"
+
+    def arguments(self, names=("./bin/iori",)):
+        content = b"fixture executable\n"
+        with tarfile.open(self.archive, "w:gz") as archive:
+            for name in names:
+                member = tarfile.TarInfo(name)
+                member.mode = 0o755
+                member.size = len(content)
+                archive.addfile(member, io.BytesIO(content))
+        return argparse.Namespace(
+            archive=self.archive, destination=self.destination, revision=REVISION,
+            archive_sha256=hashlib.sha256(self.archive.read_bytes()).hexdigest(),
+            evidence=self.root / "evidence", policy=self.root / "policy.json", cosign=self.root / "cosign",
+        )
+
+    def assert_stage_removed(self):
+        self.assertEqual(list(self.root.glob(".iori-install-*")), [])
+
+    def test_archive_digest_failure_leaves_destination_absent(self):
+        def unexpected_call(*_args):
+            self.fail("digest failure must precede archive parsing and signature verification")
+
+        args = self.arguments()
+        args.archive_sha256 = "0" * 64
+        with patch.dict(self.opener.__globals__, {
+            "extract_archive": unexpected_call, "verify_signature": unexpected_call,
+        }):
+            with self.assertRaisesRegex(ValueError, "archive SHA-256 mismatch"):
+                self.opener(args)
+        self.assertFalse(self.destination.exists())
+        self.assert_stage_removed()
+
+    def test_verified_bundle_keeps_executable_mode(self):
+        def verify(args, bundle):
+            self.assertEqual(args.destination, self.destination)
+            self.assertFalse(self.destination.exists())
+            self.assertEqual((bundle / "bin/iori").read_bytes(), b"fixture executable\n")
+
+        with patch.dict(self.opener.__globals__, {"verify_signature": verify}):
+            self.assertEqual(self.opener(self.arguments()), self.destination)
+        self.assertEqual((self.destination / "bin").stat().st_mode & 0o777, 0o755)
+        self.assertEqual((self.destination / "bin/iori").stat().st_mode & 0o777, 0o755)
+        self.assert_stage_removed()
+
+    def test_verifier_failure_leaves_destination_absent(self):
+        def reject(_args, _bundle):
+            raise subprocess.CalledProcessError(1, "release-evidence")
+
+        with patch.dict(self.opener.__globals__, {"verify_signature": reject}):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.opener(self.arguments())
+        self.assertFalse(self.destination.exists())
+        self.assert_stage_removed()
+
+    def test_duplicate_archive_path_rejected_before_verification(self):
+        args = self.arguments(("./bin/iori", "bin/iori"))
+        with patch.dict(self.opener.__globals__, {"verify_signature": lambda *_: self.fail("unexpected verifier call")}):
+            with self.assertRaisesRegex(ValueError, "invalid or duplicate archive path"):
+                self.opener(args)
+        self.assertFalse(self.destination.exists())
+        self.assert_stage_removed()
+
+    def test_destination_created_during_verification_is_preserved(self):
+        def verify(_args, _bundle):
+            self.destination.mkdir()
+
+        with patch.dict(self.opener.__globals__, {"verify_signature": verify}):
+            with self.assertRaises(FileExistsError):
+                self.opener(self.arguments())
+        self.assertTrue(self.destination.is_dir())
+        self.assertEqual(list(self.destination.iterdir()), [])
+        self.assert_stage_removed()
+
+
+if __name__ == "__main__":
+    unittest.main()

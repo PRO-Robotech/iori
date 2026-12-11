@@ -1,0 +1,190 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+// Package walauthority reads current PostgreSQL configuration and remote WAL
+// evidence from the installation's independent operations authority.
+package walauthority
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"regexp"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/store"
+)
+
+const (
+	defaultTimeout = 2 * time.Second
+	maxTimeout     = 3 * time.Second
+	clockSkew      = 250 * time.Millisecond
+
+	// Ordinary and heavy requests share the default eight connections.
+	// A WAL client can use up to thirteen connections across these budgets.
+	reportConnections = 3
+	probeConnections  = 2
+)
+
+var (
+	errInvalidConfig   = errors.New("invalid WAL authority configuration")
+	errUnavailable     = errors.New("WAL authority unavailable")
+	errInvalidResponse = errors.New("invalid WAL authority response")
+	errApprovalChanged = errors.New("WAL authority approval is absent or changed")
+	errFlushUnproven   = errors.New("designated standby flush is unproven")
+	utcInstant         = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?Z$`)
+)
+
+// Config pins the installation's WAL authority origin, TLS peer URI and trust
+// roots. The authority authenticates the read-only Iori client certificate.
+type Config struct {
+	InstallationID    string
+	Origin            string
+	PeerURI           string
+	ClientCertificate tls.Certificate
+	RootCAs           *x509.CertPool
+	Timeout           time.Duration
+}
+
+type Client struct {
+	installationID string
+	timeout        time.Duration
+	transport      *ownerhttp.Client
+	reports        *ownerhttp.Client
+	probes         *ownerhttp.Client
+
+	mu         sync.Mutex
+	generation uint64
+	latest     wireApproval
+	conflicted bool
+}
+
+var _ store.WALAuthority = (*Client)(nil)
+
+func New(config Config) (*Client, error) {
+	if config.Timeout == 0 {
+		config.Timeout = defaultTimeout
+	}
+	if !wireID.MatchString(config.InstallationID) || config.Timeout < 0 || config.Timeout > maxTimeout {
+		return nil, errInvalidConfig
+	}
+	transport, err := newTransport(config, 0)
+	if err != nil {
+		return nil, err
+	}
+	reports, err := newTransport(config, reportConnections)
+	if err != nil {
+		return nil, err
+	}
+	probes, err := newTransport(config, probeConnections)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{
+		installationID: config.InstallationID, timeout: config.Timeout,
+		transport: transport, reports: reports, probes: probes,
+	}, nil
+}
+
+func (c *Client) Open(ctx context.Context, primary store.Primary) (store.WALApproval, error) {
+	return c.verify(ctx, wireRequest{Phase: openPhase, Primary: wirePrimary(primary)}, 0)
+}
+
+func (c *Client) Confirm(ctx context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
+	insert := parseLSN(boundary.InsertLSN)
+	if approval.Generation == 0 || !wireID.MatchString(approval.Standby) || approval.Primary != boundary.Primary || insert == 0 {
+		return store.ErrWALSampleIneligible
+	}
+	_, err := c.verify(ctx, wireRequest{
+		Phase: confirmPhase, Primary: wirePrimary(boundary.Primary),
+		Generation: strconv.FormatUint(approval.Generation, 10), StandbyChannel: approval.Standby, InsertLSN: boundary.InsertLSN,
+	}, insert)
+	return err
+}
+
+func (c *Client) verify(ctx context.Context, packet wireRequest, insert uint64) (store.WALApproval, error) {
+	if c == nil || c.transport == nil {
+		return store.WALApproval{}, errUnavailable
+	}
+	if packet.Primary.standbyName() == "" {
+		return store.WALApproval{}, store.ErrWALSampleIneligible
+	}
+	call, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	if call.Err() != nil {
+		return store.WALApproval{}, errUnavailable
+	}
+	id, err := uuid.NewRandom()
+	if err != nil {
+		return store.WALApproval{}, errUnavailable
+	}
+	packet.Version, packet.RequestID, packet.InstallationID = wireVersion, id.String(), c.installationID
+
+	started := time.Now()
+	raw, err := c.read(call, packet)
+	if err != nil {
+		return store.WALApproval{}, err
+	}
+	response, err := decodeResponse(raw, packet.Phase)
+	if err != nil {
+		return store.WALApproval{}, err
+	}
+	observed, err := time.Parse(time.RFC3339Nano, response.ObservedAt)
+	if err != nil || !utcInstant.MatchString(response.ObservedAt) || observed.Before(started.Add(-clockSkew)) ||
+		observed.After(time.Now().Add(clockSkew)) || response.Version != packet.Version || response.RequestID != packet.RequestID ||
+		response.InstallationID != packet.InstallationID || response.Phase != packet.Phase {
+		return store.WALApproval{}, errInvalidResponse
+	}
+
+	approval := response.Approval
+	generation := approval.generation()
+	if generation == 0 {
+		return store.WALApproval{}, errInvalidResponse
+	}
+	if err := c.observe(call, generation, approval); err != nil {
+		return store.WALApproval{}, err
+	}
+	if approval.Primary != packet.Primary {
+		return store.WALApproval{}, errApprovalChanged
+	}
+	if packet.Phase == confirmPhase {
+		if approval.Generation != packet.Generation || approval.Standby.Channel != packet.StandbyChannel {
+			return store.WALApproval{}, errApprovalChanged
+		}
+		if !response.Flush.proves(approval, insert) {
+			return store.WALApproval{}, errFlushUnproven
+		}
+	}
+	if call.Err() != nil {
+		return store.WALApproval{}, errUnavailable
+	}
+	return store.WALApproval{Generation: generation, Primary: store.Primary(packet.Primary), Standby: approval.Standby.Channel}, nil
+}
+
+// The high-water mark only vetoes stale or equivocal live responses. A newer
+// valid quorum record advances it even if that record rejects this request.
+func (c *Client) observe(ctx context.Context, generation uint64, approval wireApproval) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ctx.Err() != nil {
+		return errUnavailable
+	}
+	if generation < c.generation {
+		return errApprovalChanged
+	}
+	if generation > c.generation {
+		c.generation, c.latest, c.conflicted = generation, approval, false
+	} else if c.latest != approval {
+		c.conflicted = true
+	}
+	if c.conflicted {
+		return errApprovalChanged
+	}
+	return nil
+}

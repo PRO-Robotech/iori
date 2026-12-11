@@ -1,0 +1,278 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"context"
+	"crypto/x509"
+	"errors"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/vaultpath"
+	"github.com/PRO-Robotech/iori/internal/walauthority"
+	"github.com/PRO-Robotech/iori/internal/workloadfederation"
+	"github.com/PRO-Robotech/iori/internal/workloadgrant"
+)
+
+type vaultWorkloadRouteConfiguration struct {
+	Version            int                          `json:"version"`
+	InstallationID     string                       `json:"installationId"`
+	Listen             ControllerListener           `json:"listen"`
+	CallerURI          string                       `json:"callerUri"`
+	Timeout            Duration                     `json:"timeout"`
+	KanameIssuer       string                       `json:"kanameIssuer"`
+	Kaname             KanameAdmission              `json:"kaname"`
+	Vault              vaultRouteUpstream           `json:"vault"`
+	Proof              vaultWorkloadRouteProof      `json:"proof"`
+	Observation        protectedWorkloadObservation `json:"observation"`
+	ObservationKVMount string                       `json:"observationKvMount,omitempty"`
+	Database           Database                     `json:"database"`
+	WAL                WALConfig                    `json:"wal"`
+	ScopedObservation  *vaultWorkloadRemoteScope    `json:"scopedObservation,omitempty"`
+}
+
+type vaultWorkloadRouteProof struct {
+	ProfileID string       `json:"profileId"`
+	Audience  string       `json:"audience"`
+	Key       VaultRoleKey `json:"key"`
+}
+
+func loadVaultWorkloadRouteConfiguration(path string) (vaultWorkloadRouteConfiguration, error) {
+	raw, err := readMaterial(path, maxConfigSize, false)
+	if err != nil {
+		return vaultWorkloadRouteConfiguration{}, errors.New("could not read trusted Vault workload route configuration")
+	}
+	defer clear(raw)
+	var cfg vaultWorkloadRouteConfiguration
+	if err := decodeStrictJSON(raw, &cfg, "Vault workload route configuration"); err != nil {
+		return vaultWorkloadRouteConfiguration{}, err
+	}
+	budget := cfg.Timeout.Value()
+	if cfg.Version != 1 || !jwsv1.ValidID(cfg.InstallationID) || !ownerhttp.ValidPeerURI(cfg.CallerURI) ||
+		budget <= 0 || budget > vaultkv.MaxOperationTime {
+		return vaultWorkloadRouteConfiguration{}, errors.New("Vault workload route requires version 1, an installation, a caller URI and a timeout up to 3s")
+	}
+	if cfg.Vault.OpenBao != nil && !cfg.Vault.OpenBao.valid() {
+		return vaultWorkloadRouteConfiguration{}, errors.New("Vault workload route OpenBao login requires a literal JWT mount and role")
+	}
+	if !jwsv1.ValidID(cfg.Observation.ClientID) || !jwsv1.ValidID(cfg.Observation.ServiceAccountID) ||
+		cfg.Kaname.PortalClientID != "" || len(cfg.Kaname.ServiceAccountClients) != 1 ||
+		cfg.Kaname.ServiceAccountClients[cfg.Observation.ClientID] != cfg.Observation.ServiceAccountID {
+		return vaultWorkloadRouteConfiguration{}, errors.New("Vault workload route requires the exact observed service account and its admitted Kaname client")
+	}
+	return cfg, nil
+}
+
+// OpenVaultWorkloadRoute prepares a dedicated read-only workload guard. It
+// installs its own live observation authorities and opens the shared durable
+// attempt ledger before returning the listener.
+func OpenVaultWorkloadRoute(ctx context.Context, path string) (*http.Server, func(), error) {
+	return openVaultWorkloadRoute(ctx, path, nil, nil)
+}
+
+// OpenVaultWorkloadRouteWithScopedObserver explicitly installs the caller-owned
+// observation driver for a Deployment guard. It shares the ordinary proof and
+// attempt ledger. The driver must supply the complete live owner observation.
+func OpenVaultWorkloadRouteWithScopedObserver(ctx context.Context, path string, observe workloadfederation.ScopedGuardObserve) (*http.Server, func(), error) {
+	if observe == nil {
+		return nil, nil, errors.New("scoped Deployment guard requires an observation driver")
+	}
+	return openVaultWorkloadRoute(ctx, path, observe, nil)
+}
+
+// OpenVaultWorkloadRouteWithRemoteScopedReadback installs a Deployment Guard
+// with complete signed owner readback and a separate private Iori identity.
+func OpenVaultWorkloadRouteWithRemoteScopedReadback(ctx context.Context, path string,
+	readback ScopedDeploymentAfterProfileReadback,
+) (*http.Server, func(), error) {
+	if readback == nil {
+		return nil, nil, errors.New("remote scoped Deployment Guard requires complete owner readback")
+	}
+	return openVaultWorkloadRoute(ctx, path, nil, readback)
+}
+
+func openVaultWorkloadRoute(ctx context.Context, path string, scoped workloadfederation.ScopedGuardObserve,
+	readback ScopedDeploymentAfterProfileReadback,
+) (*http.Server, func(), error) {
+	cfg, err := loadVaultWorkloadRouteConfiguration(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	remote := cfg.ScopedObservation != nil
+	stock := remote && cfg.ScopedObservation.Deployment != nil
+	if (readback != nil || stock) != remote || (stock && readback != nil) || (remote && scoped != nil) {
+		return nil, nil, errors.New("remote scoped workload observation requires both its installed profile and owner readback")
+	}
+	if (scoped != nil || remote) && cfg.Observation.Job != nil {
+		return nil, nil, errors.New("scoped workload observation requires a Deployment guard")
+	}
+	server, err := cfg.listener()
+	if err != nil {
+		return nil, nil, err
+	}
+	route, verifier, err := cfg.proofTrust()
+	if err != nil {
+		return nil, nil, err
+	}
+	observationEndpoint, err := cfg.observationEndpoint(route.Endpoint)
+	if err != nil {
+		return nil, nil, err
+	}
+	admission, err := cfg.Kaname.load(cfg.KanameIssuer)
+	if err != nil {
+		return nil, nil, errors.New("could not load Vault workload route Kaname admission material")
+	}
+	walTLS, err := (ReferenceOwner{Owner: cfg.WAL.Owner, Timeout: cfg.WAL.Timeout}).load()
+	if err != nil {
+		return nil, nil, errors.New("could not load Vault workload route WAL TLS material")
+	}
+	reservedPeers := []string{cfg.CallerURI, walTLS.PeerURI}
+	identities := []vaultRouteIdentity{
+		{&server.TLSConfig.Certificates[0], x509.ExtKeyUsageServerAuth},
+		{&admission.TLSConfig.Certificates[0], x509.ExtKeyUsageClientAuth},
+		{&walTLS.ClientCertificate, x509.ExtKeyUsageClientAuth},
+	}
+	if admission.RevocationTLSConfig != nil {
+		identities = append(identities, vaultRouteIdentity{&admission.RevocationTLSConfig.Certificates[0], x509.ExtKeyUsageClientAuth})
+	}
+	if err := separateVaultRouteIdentities(reservedPeers, identities); err != nil {
+		return nil, nil, err
+	}
+	wal, err := walauthority.New(walauthority.Config{
+		InstallationID: cfg.InstallationID, Origin: walTLS.Origin, PeerURI: walTLS.PeerURI,
+		ClientCertificate: walTLS.ClientCertificate, RootCAs: walTLS.RootCAs, Timeout: walTLS.Timeout,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	database, err := cfg.Database.Load()
+	if err != nil {
+		return nil, nil, err
+	}
+	var guardObservation vaultpath.WorkloadProjectionReader
+	var remoteObservation vaultpath.ScopedWorkloadProjectionReader
+	closeObservation := func() {}
+	if remote {
+		remoteObservation, closeObservation, err = cfg.openRemoteGuardObservation(route.Endpoint, observationEndpoint,
+			reservedPeers, identities, verifier, readback)
+	} else {
+		guardObservation, closeObservation, err = cfg.openGuardObservation(route.Endpoint, observationEndpoint, reservedPeers, identities, scoped)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	authority, err := access.NewDirectKaname(admission)
+	if err != nil {
+		closeObservation()
+		return nil, nil, errors.New("invalid Vault workload route Kaname admission configuration")
+	}
+	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ledger, err := vaultgrant.OpenAttemptStore(startup, database, wal, cfg.InstallationID)
+	if err != nil {
+		_ = authority.Close()
+		closeObservation()
+		return nil, nil, err
+	}
+	release := sync.OnceFunc(func() {
+		ledger.Close()
+		_ = authority.Close()
+		closeObservation()
+	})
+	if remoteObservation != nil {
+		server.Handler, err = vaultpath.NewScopedWorkloadHandler(route, authority, verifier, remoteObservation, ledger)
+	} else {
+		server.Handler, err = vaultpath.NewWorkloadHandler(route, authority, verifier, guardObservation, ledger)
+	}
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	return server, release, nil
+}
+
+func (cfg vaultWorkloadRouteConfiguration) openGuardObservation(guard, observation vaultkv.Endpoint,
+	reservedPeers []string, identities []vaultRouteIdentity, scoped workloadfederation.ScopedGuardObserve,
+) (vaultpath.WorkloadProjectionReader, func(), error) {
+	budget := cfg.Timeout.Value()
+	if scoped != nil {
+		if err := cfg.Observation.validate(cfg.InstallationID, cfg.KanameIssuer, observation, budget); err != nil {
+			return nil, nil, err
+		}
+		observer, err := workloadfederation.NewScopedWorkloadRouteObserver(guard, cfg.scopedRouteConfig(observation), scoped)
+		if err != nil {
+			return nil, nil, err
+		}
+		return observer, func() {}, nil
+	}
+
+	profile := protectedObservationProfile{ID: cfg.Proof.ProfileID, Digest: cfg.Vault.ProfileDigest, VaultAudience: cfg.Kaname.Audience}
+	observer, closeObservation, err := cfg.Observation.open(cfg.InstallationID, cfg.KanameIssuer, profile, observation,
+		budget, reservedPeers, identities)
+	if err != nil {
+		return nil, nil, err
+	}
+	route, err := workloadfederation.NewWorkloadRouteObserver(guard, observer)
+	if err != nil {
+		closeObservation()
+		return nil, nil, err
+	}
+	return route, closeObservation, nil
+}
+
+func (cfg vaultWorkloadRouteConfiguration) observationEndpoint(guard vaultkv.Endpoint) (vaultkv.Endpoint, error) {
+	if cfg.ObservationKVMount != "" {
+		guard.KVMount = cfg.ObservationKVMount
+	}
+	if err := guard.Validate(); err != nil {
+		return vaultkv.Endpoint{}, errors.New("Vault workload route requires a valid canonical observation mount")
+	}
+	return guard, nil
+}
+
+func (cfg vaultWorkloadRouteConfiguration) listener() (*http.Server, error) {
+	common := vaultRouteConfiguration{Listen: cfg.Listen, CallerURI: cfg.CallerURI, Timeout: cfg.Timeout}
+	server, err := common.listener()
+	if err != nil {
+		return nil, err
+	}
+	server.MaxHeaderBytes = vaultpath.MaxTokenBytes + workloadgrant.MaxProofBytes + (4 << 10)
+	return server, nil
+}
+
+func (cfg vaultWorkloadRouteConfiguration) proofTrust() (vaultpath.Config, *workloadgrant.Verifier, error) {
+	if !exactHTTPSOrigin(cfg.Vault.Origin) {
+		return vaultpath.Config{}, nil, errors.New("Vault workload route requires an exact Vault HTTPS origin")
+	}
+	roots, err := LoadRoots(cfg.Vault.CAFile)
+	if err != nil {
+		return vaultpath.Config{}, nil, errors.New("could not load trusted Vault workload route server CA")
+	}
+	proofKey, err := decodeProofKey(cfg.Proof.Key.PublicKey)
+	if err != nil {
+		return vaultpath.Config{}, nil, errors.New("invalid Vault workload operation proof public key")
+	}
+	endpoint := vaultkv.Endpoint{Origin: cfg.Vault.Origin, Namespace: cfg.Vault.Namespace, KVMount: cfg.Vault.KVMount,
+		AuthMode: vaultkv.AuthProtectedOAuth}
+	login, err := cfg.Vault.openBaoLogin(endpoint)
+	if err != nil {
+		return vaultpath.Config{}, nil, err
+	}
+	verifier, err := workloadgrant.NewVerifier(workloadgrant.Config{
+		InstallationID: cfg.InstallationID, ClusterID: cfg.Observation.Slot.ClusterID, ProfileID: cfg.Proof.ProfileID,
+		ProfileDigest: cfg.Vault.ProfileDigest, Audience: cfg.Proof.Audience, OAuthIssuer: cfg.KanameIssuer,
+		VaultAudience: cfg.Kaname.Audience, Endpoint: endpoint, JobTargetID: cfg.Observation.jobTargetID(),
+	}, vaultgrant.RoleKey{Issuer: cfg.Proof.Key.Issuer, KeyID: cfg.Proof.Key.KeyID, Key: proofKey})
+	if err != nil {
+		return vaultpath.Config{}, nil, err
+	}
+	return vaultpath.Config{Endpoint: endpoint, CallerURI: cfg.CallerURI, RootCAs: roots, Timeout: cfg.Timeout.Value(), OpenBao: login}, verifier, nil
+}

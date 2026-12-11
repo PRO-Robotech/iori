@@ -1,0 +1,179 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/apiruntime"
+	"github.com/PRO-Robotech/iori/internal/kanameauthority"
+	"github.com/PRO-Robotech/iori/internal/kanameregistry"
+	"github.com/PRO-Robotech/iori/internal/service"
+	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+)
+
+// InstalledAuthorities are the externally supplied registration and Vault
+// grant authorities.
+type InstalledAuthorities struct {
+	// KanameRegistration supplies all registration reads via the shared adapter.
+	// Configure it without the direct readers or Vault.Model.
+	KanameRegistration kanameregistry.Reader
+	Registration       service.Registration
+	Reservations       service.ReservationAuthority
+	RegistrationFacts  service.RegistrationReader
+	VaultRegistration  service.VaultRegistrationReader
+	Vault              VaultKanameAuthorities
+}
+
+type VaultKanameAuthorities struct {
+	Model    vaultgrant.ModelReader
+	Exchange access.VaultExchangeTransport
+}
+
+// OpenRuntime assembles the installation without accepting traffic. Call close
+// after Run returns to retire the listeners' dependencies and idle transports.
+func OpenRuntime(ctx context.Context, path string, owners InstalledAuthorities) (*apiruntime.Runtime, func() error, error) {
+	config, err := Load(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	return config.openRuntime(ctx, owners)
+}
+
+// OpenInstalledRuntime uses only the configured installation authorities.
+func OpenInstalledRuntime(ctx context.Context, path string, kubernetes bool) (*apiruntime.Runtime, func() error, error) {
+	config, err := Load(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if config.Runtime.KanameAuthorities == nil {
+		return nil, nil, errors.New("runtime.kanameAuthorities is required for the installed API")
+	}
+	if kubernetes {
+		if err := config.validateKubernetesProfile(); err != nil {
+			return nil, nil, err
+		}
+	}
+	return config.openRuntime(ctx, InstalledAuthorities{})
+}
+
+func (config Config) openRuntime(ctx context.Context, owners InstalledAuthorities) (_ *apiruntime.Runtime, _ func() error, err error) {
+	loaded, err := config.LoadRuntime()
+	if err != nil {
+		return nil, nil, err
+	}
+	loaded.Vault, err = config.LoadVaultRuntime()
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure Vault profile: %w", err)
+	}
+	defer clear(loaded.Vault.MetadataKey.Key)
+	if loaded.Vault.Protected != nil {
+		defer clear(loaded.Vault.Protected.BodyKey)
+	}
+	projection, effectPeer, err := config.loadVaultProjectionAuthority(loaded)
+	if err != nil {
+		return nil, nil, err
+	}
+	var effectReader *kanameauthority.EffectReader
+	if projection != nil {
+		effectReader, err = kanameauthority.OpenEffectReader(effectPeer)
+		if err != nil {
+			return nil, nil, fmt.Errorf("configure Vault projection IAM: %w", err)
+		}
+		projection.Subjects = effectReader
+		loaded.VaultProjectionAuthority = projection
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, effectReader.Close())
+		}
+	}()
+	var closeKaname func() error
+	if profile := config.Runtime.KanameAuthorities; profile != nil {
+		if owners != (InstalledAuthorities{}) {
+			return nil, nil, errors.New("configure Kaname authorities from exactly one source")
+		}
+		if protected := loaded.Vault.Protected; protected != nil {
+			client, err := profile.openRegistration(effectPeer.TLS, loaded.PublicKaname, loaded.PrivateKaname, protected.Admission)
+			if err != nil {
+				return nil, nil, fmt.Errorf("configure native Kaname registration: %w", err)
+			}
+			owners.KanameRegistration = client
+			closeKaname = client.Close
+		} else {
+			directVault := config.Platform.Vault.AuthMode == vaultkv.AuthKanameJWT
+			clients, err := profile.open(config.Platform.Vault.Caller, directVault, loaded.PublicKaname, loaded.PrivateKaname)
+			if err != nil {
+				return nil, nil, fmt.Errorf("configure Kaname authorities: %w", err)
+			}
+			owners.KanameRegistration = clients
+			owners.Vault.Exchange = clients
+			closeKaname = clients.Close
+		}
+	}
+	defer func() {
+		if err != nil && closeKaname != nil {
+			err = errors.Join(err, closeKaname())
+		}
+	}()
+	wal, err := config.LoadWAL()
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure WAL authority: %w", err)
+	}
+	evidence, planner, err := config.LoadEffectAuthorities()
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure effect evidence: %w", err)
+	}
+	loaded.ReferenceOwners, err = config.loadReferenceOwners()
+	if err != nil {
+		return nil, nil, err
+	}
+	vaultAuthority := apiruntime.VaultAuthorities{Model: owners.Vault.Model, Exchange: owners.Vault.Exchange}
+	if loaded.Vault.Protected != nil {
+		vaultAuthority.Projection, vaultAuthority.Route, err = config.loadProtectedVaultAuthorities(loaded, effectPeer.TLS)
+	} else {
+		vaultAuthority.Roles, err = config.loadVaultRoleOwner()
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure Vault authorities: %w", err)
+	}
+	scoped, guards, closeScoped, err := config.loadScopedObservation(ctx, loaded)
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure scoped workload observation: %w", err)
+	}
+	loaded.ScopedObservationSlots = scoped
+	loaded.ScopedObservationGuards = guards
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, closeScoped())
+		}
+	}()
+	manifests, err := config.LoadRegistry()
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure manifest authority: %w", err)
+	}
+	runtime, err := apiruntime.New(ctx, loaded, apiruntime.Authorities{
+		WAL: wal, Manifests: manifests, StatusEvidence: evidence,
+		KanameRegistration: owners.KanameRegistration,
+		Registration:       owners.Registration, Reservations: owners.Reservations,
+		RegistrationFacts: owners.RegistrationFacts, VaultRegistration: owners.VaultRegistration,
+		Assignments: planner, Vault: vaultAuthority,
+	})
+	if err != nil {
+		manifests.Close()
+		return nil, nil, err
+	}
+	return runtime, func() error {
+		defer manifests.Close()
+		err := errors.Join(runtime.Close(), effectReader.Close(), closeScoped())
+		if closeKaname != nil {
+			err = errors.Join(err, closeKaname())
+		}
+		return err
+	}, nil
+}

@@ -1,0 +1,353 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package cliportal
+
+import (
+	"context"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"html/template"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
+)
+
+const (
+	sessionsPath  = "/cli/v1/sessions"
+	browserCookie = "__Host-iori-cli-"
+)
+
+type Handler struct {
+	origin    string
+	sessions  *SessionStore
+	kaname    Backend
+	revisions *ioriclient.Client
+}
+
+type kanameBrowserLogin interface {
+	BuildLoginURL(authorizationURL string) (string, error)
+}
+
+// NewHandler serves the CLI bridge and revision links on the configured HTTPS origin.
+func NewHandler(origin string, sessions *SessionStore, kaname Backend, apiOrigin string, apiRoots *x509.CertPool) (*Handler, error) {
+	canonical, err := ioriclient.NormalizeOrigin(origin)
+	if err != nil || canonical != origin || sessions == nil || sessions.portalOrigin != origin || kaname == nil {
+		return nil, errors.New("CLI portal requires an exact HTTPS origin, session store and Kaname backend")
+	}
+	if _, ok := sessions.apiOrigins[apiOrigin]; !ok {
+		return nil, errors.New("portal requires an exact configured Iori API origin")
+	}
+	revisions, err := ioriclient.New(ioriclient.Config{Origin: apiOrigin, Roots: apiRoots, Credentials: revisionRecipient})
+	if err != nil {
+		return nil, err
+	}
+	return &Handler{origin: canonical, sessions: sessions, kaname: kaname, revisions: revisions}, nil
+}
+
+func (h *Handler) CloseIdleConnections() { h.revisions.CloseIdleConnections() }
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; form-action 'self' http://127.0.0.1:*; base-uri 'none'; frame-ancestors 'none'")
+	requestOrigin, err := ioriclient.NormalizeOrigin("https://" + r.Host)
+	if r.TLS == nil || err != nil || requestOrigin != h.origin || r.URL.RawPath != "" {
+		writeSessionError(w, ErrSessionNotFound)
+		return
+	}
+	if r.URL.Path == KanameOAuthCallbackPath && r.Method == http.MethodGet {
+		h.oauthCallback(w, r)
+		return
+	}
+	if r.URL.RawQuery != "" || r.URL.ForceQuery {
+		writeSessionError(w, ErrInvalidSessionRequest)
+		return
+	}
+	if r.URL.Path == revisionScriptPath || strings.HasPrefix(r.URL.Path, "/environments/") {
+		h.serveRevision(w, r)
+		return
+	}
+	if r.URL.Path == sessionsPath && r.Method == http.MethodPost {
+		h.create(w, r)
+		return
+	}
+	resource, ok := strings.CutPrefix(r.URL.Path, sessionsPath+"/")
+	id, action, _ := strings.Cut(resource, ":")
+	if !ok || !isSessionToken(id) {
+		writeSessionError(w, ErrSessionNotFound)
+		return
+	}
+	switch {
+	case resource == id && r.Method == http.MethodGet:
+		h.browser(w, r, id)
+	case action == "approve" && r.Method == http.MethodPost:
+		h.approve(w, r, id)
+	case action == "redeem" && r.Method == http.MethodPost:
+		h.redeem(w, r, id)
+	default:
+		writeSessionError(w, ErrSessionNotFound)
+	}
+}
+
+func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
+	form, err := readSessionJSON(w, r, "apiOrigin", "callback", "state", "codeChallenge", "acr")
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+	peer, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil || net.ParseIP(peer) == nil {
+		writeSessionError(w, ErrInvalidSessionRequest)
+		return
+	}
+	created, err := h.sessions.Create(SessionRequest{
+		APIOrigin: form["apiOrigin"], Callback: form["callback"], State: form["state"],
+		CodeChallenge: form["codeChallenge"], ACR: form["acr"],
+	}, peer)
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+	writeSessionJSON(w, http.StatusCreated, struct {
+		SessionID       string    `json:"sessionId"`
+		VerificationURL string    `json:"verificationUrl"`
+		UserCode        string    `json:"userCode"`
+		ExpiresAt       time.Time `json:"expiresAt"`
+	}{created.SessionID, created.VerificationURL, created.UserCode, created.ExpiresAt.UTC()})
+}
+
+func (h *Handler) browser(w http.ResponseWriter, r *http.Request, id string) {
+	browser, err := h.sessions.OpenBrowser(id, browserID(r, id))
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+	if browser.Authenticated {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = approvalPage.Execute(w, browserApproval{
+			Action: sessionsPath + "/" + id + ":approve", APIOrigin: browser.APIOrigin, UserCode: browser.UserCode,
+			SubjectID: browser.SubjectID, AccountID: browser.AccountID, CSRF: browser.CSRF,
+		})
+		return
+	}
+	target, err := h.kaname.BuildAuthorizationURL(browser.OAuthState, s256(browser.OAuthVerifier), browser.ACR)
+	if err != nil {
+		writeSessionError(w, ErrSessionUnavailable)
+		return
+	}
+	writeBrowserCookie(w, id, browser.BrowserID, browser.ExpiresAt, 0)
+	redirectWithoutBody(w, target)
+}
+
+func (h *Handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
+	query, err := readOAuthCallback(r.URL.RawQuery)
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+	state := query.Get("state")
+	id, revision, err := h.sessions.oauthBrowserBinding(state)
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+	binding := browserID(r, id)
+	if revision {
+		binding = revisionBrowserID(r)
+	}
+	attempt, err := h.sessions.ClaimOAuth(state, binding)
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+	if query.Has("error") {
+		if login, ok := h.kaname.(kanameBrowserLogin); ok && query.Get("error") == "login_required" {
+			h.restartBrowserLogin(w, id, login, attempt)
+			return
+		}
+		h.sessions.FailOAuth(attempt)
+		writeBrowserCookie(w, id, "", time.Unix(1, 0), -1)
+		if query.Get("error") == "insufficient_user_authentication" {
+			if revision {
+				http.Error(w, "Raise your authentication level in Kaname and reopen the revision link.", http.StatusUnauthorized)
+				return
+			}
+			http.Error(w, "Raise your authentication level in Kaname and start a new Iori CLI sign-in.", http.StatusUnauthorized)
+			return
+		}
+		writeSessionError(w, ErrSessionNotFound)
+		return
+	}
+	grant, err := h.kaname.Exchange(r.Context(), query.Get("code"), attempt.Verifier, attempt.ACR)
+	if err != nil {
+		h.sessions.FailOAuth(attempt)
+		writeBrowserCookie(w, id, "", time.Unix(1, 0), -1)
+		failure := backendError(err)
+		if errors.Is(failure, ErrSessionUnavailable) {
+			if revision {
+				http.Error(w, "Sign-in authority unavailable. Reopen the revision link to try again.", http.StatusServiceUnavailable)
+				return
+			}
+			http.Error(w, "CLI sign-in authority unavailable. Stop the waiting CLI command and run iori auth login again with the same options.", http.StatusServiceUnavailable)
+			return
+		}
+		writeSessionError(w, failure)
+		return
+	}
+	if err := h.sessions.Authenticate(attempt, SessionCredential{
+		AccessToken: grant.AccessToken, Identity: sessionIdentity(grant.Identity), ExpiresAt: grant.Identity.ExpiresAt,
+	}); err != nil {
+		h.sessions.FailOAuth(attempt)
+		writeBrowserCookie(w, id, "", time.Unix(1, 0), -1)
+		writeSessionError(w, err)
+		return
+	}
+	if attempt.revisionURL != "" {
+		redirectWithoutBody(w, attempt.revisionURL)
+		return
+	}
+	redirectWithoutBody(w, sessionsPath+"/"+id)
+}
+
+func (h *Handler) restartBrowserLogin(w http.ResponseWriter, id string, login kanameBrowserLogin, attempt OAuthAttempt) {
+	browser, err := h.sessions.RetryOAuth(attempt)
+	if err != nil {
+		writeBrowserCookie(w, id, "", time.Unix(1, 0), -1)
+		writeSessionError(w, err)
+		return
+	}
+	authorization, err := h.kaname.BuildAuthorizationURL(browser.OAuthState, s256(browser.OAuthVerifier), browser.ACR)
+	if err != nil {
+		writeSessionError(w, ErrSessionUnavailable)
+		return
+	}
+	location, err := login.BuildLoginURL(authorization)
+	if err != nil {
+		writeSessionError(w, ErrSessionUnavailable)
+		return
+	}
+	redirectWithoutBody(w, location)
+}
+
+func (h *Handler) approve(w http.ResponseWriter, r *http.Request, id string) {
+	form, err := readApproval(w, r)
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+	target, err := h.sessions.Approve(r.Context(), id, browserID(r, id), form.Get("csrf"), form.Get("decision") == "approve", h.verify)
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+	writeBrowserCookie(w, id, "", time.Unix(1, 0), -1)
+	if target == "" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte("Iori CLI sign-in declined.\n"))
+		return
+	}
+	redirectWithoutBody(w, target)
+}
+
+func (h *Handler) redeem(w http.ResponseWriter, r *http.Request, id string) {
+	form, err := readSessionJSON(w, r, "code", "codeVerifier")
+	if err != nil || form["code"] == "" || form["codeVerifier"] == "" {
+		writeSessionError(w, ErrInvalidSessionRequest)
+		return
+	}
+	grant, err := h.sessions.Redeem(r.Context(), id, form["code"], form["codeVerifier"], h.verify)
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+	writeSessionJSON(w, http.StatusOK, struct {
+		AccessToken string    `json:"accessToken"`
+		ExpiresAt   time.Time `json:"expiresAt"`
+	}{grant.AccessToken, grant.ExpiresAt.UTC()})
+}
+
+func (h *Handler) verify(ctx context.Context, credential SessionCredential) (SessionIdentity, error) {
+	identity, err := h.kaname.Verify(ctx, credential.AccessToken, credential.Identity.ACR)
+	if err != nil {
+		return SessionIdentity{}, backendError(err)
+	}
+	if !identity.ExpiresAt.Equal(credential.ExpiresAt) {
+		return SessionIdentity{}, ErrSessionNotFound
+	}
+	return sessionIdentity(identity), nil
+}
+
+func sessionIdentity(identity Identity) SessionIdentity {
+	return SessionIdentity{SubjectID: identity.SubjectID, ClientID: identity.ClientID,
+		AccountID: identity.AccountID, Audience: identity.Audience, ACR: identity.ACR}
+}
+
+func backendError(err error) error {
+	if errors.Is(err, ErrInvalidCredential) {
+		return ErrSessionNotFound
+	}
+	return ErrSessionUnavailable
+}
+
+func browserID(r *http.Request, id string) string {
+	cookies := r.CookiesNamed(browserCookie + id)
+	if len(cookies) != 1 {
+		return ""
+	}
+	return cookies[0].Value
+}
+
+func writeBrowserCookie(w http.ResponseWriter, id, value string, expires time.Time, maxAge int) {
+	http.SetCookie(w, &http.Cookie{Name: browserCookie + id, Value: value, Path: "/", Expires: expires,
+		MaxAge: maxAge, Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+}
+
+func redirectWithoutBody(w http.ResponseWriter, location string) {
+	w.Header().Set("Location", location)
+	w.WriteHeader(http.StatusSeeOther)
+}
+
+func writeSessionJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeSessionError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrInvalidSessionRequest):
+		http.Error(w, "invalid CLI sign-in request", http.StatusBadRequest)
+	case errors.Is(err, ErrSessionRateLimited):
+		w.Header().Set("Retry-After", strconv.Itoa(int(SessionCreateRetryAfter/time.Second)))
+		http.Error(w, "CLI sign-in rate limited", http.StatusTooManyRequests)
+	case errors.Is(err, ErrSessionUnavailable):
+		http.Error(w, "CLI sign-in authority unavailable", http.StatusServiceUnavailable)
+	default:
+		http.Error(w, "CLI sign-in session unavailable", http.StatusNotFound)
+	}
+}
+
+type browserApproval struct {
+	Action, APIOrigin, UserCode, SubjectID, AccountID, CSRF string
+}
+
+var approvalPage = template.Must(template.New("approval").Parse(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Iori CLI sign-in</title></head>
+<body><main><h1>Sign in to the Iori CLI</h1>
+<p>Approve only if this code matches the code in your terminal.</p>
+<p>Code <strong>{{.UserCode}}</strong></p>
+<dl><dt>Account identity</dt><dd>{{.SubjectID}}</dd>
+{{if .AccountID}}<dt>Account</dt><dd>{{.AccountID}}</dd>{{end}}
+<dt>Iori API</dt><dd>{{.APIOrigin}}</dd></dl>
+<form method="post" action="{{.Action}}">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<button name="decision" value="deny">Decline</button>
+<button name="decision" value="approve">Approve</button>
+</form></main></body></html>`))

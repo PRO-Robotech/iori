@@ -1,0 +1,315 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package workloadfence
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"math"
+	"regexp"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/routeledger"
+)
+
+const (
+	bootstrapGate = "bootstrap"
+	emptyCommand  = "none"
+)
+
+var (
+	identityPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
+	digestPattern   = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+)
+
+type GateAction string
+
+const (
+	PrepareGate GateAction = "prepare"
+	OpenGate    GateAction = "open"
+)
+
+// Authority verifies the assignment and plan for the authenticated controller.
+// AuthorizeGate covers gate control and existing observations. A new opening
+// or workload dispatch also requires AuthorizeBaseAdmission.
+type Authority interface {
+	AuthorizeGate(ctx context.Context, action GateAction, key Key, pair Pair, controller string) error
+	AuthorizeBaseAdmission(ctx context.Context, key Key, pair Pair, controller string) (BaseAdmission, error)
+	LoadChange(ctx context.Context, key Key, request WorkRequest) (WorkloadChange, error)
+}
+
+// Owner coordinates one pre-provisioned slot. Every replica shares the same
+// journal and backend pin. Its caller authenticates the controller identity.
+type Owner struct {
+	key       Key
+	object    Object
+	journal   Journal
+	backend   Backend
+	authority Authority
+	proofs    BarrierTrust
+	routed    *RoutedSlotConfig
+}
+
+type BarrierTrust struct {
+	Verifier         *fenceproof.Verifier
+	Signer           *fenceproof.Signer
+	TransitionSigner *fenceproof.TransitionSigner
+}
+
+func NewOwner(key Key, object Object, journal Journal, backend Backend, authority Authority, proofs BarrierTrust) (*Owner, error) {
+	if !validKey(key) || object.Namespace != key.Address.AccountID || !validObject(object) ||
+		journal == nil || backend == nil || authority == nil || proofs.Verifier == nil || proofs.Signer == nil {
+		return nil, ErrInvalid
+	}
+	if proofs.TransitionSigner != nil {
+		if _, ok := authority.(TransitionAuthority); !ok {
+			return nil, ErrInvalid
+		}
+	}
+	return &Owner{key: key, object: object, journal: journal, backend: backend, authority: authority, proofs: proofs}, nil
+}
+
+func (o *Owner) Key() Key { return o.key }
+
+type Observation struct {
+	State           FenceState
+	InventoryDigest string
+	SnapshotID      string
+	MeasuredAt      time.Time
+	ReadAt          time.Time
+	InstalledAt     time.Time
+	evidenceRef     string
+	checkpoint      [sha256.Size]byte
+}
+
+type Progress struct {
+	Pair     Pair
+	State    FenceState
+	Sequence int64
+}
+
+// Current retrieves the transition cursor without exposing command payloads.
+func (o *Owner) Current(ctx context.Context) (Progress, error) {
+	current, err := o.read(ctx, "")
+	if err != nil || current.Fence == nil {
+		return Progress{}, err
+	}
+	return Progress{Pair: current.Fence.Pair, State: current.Fence.State, Sequence: current.Fence.Sequence}, nil
+}
+
+// Observe returns a physically verified fence with zero unresolved commands.
+// Both durable snapshots must agree around the authoritative Kubernetes GET.
+func (o *Owner) Observe(ctx context.Context, pair Pair) (Observation, error) {
+	return o.observe(ctx, pair, func(fence Fence) error {
+		if err := o.authorizeObservation(ctx, fence); err != nil {
+			return ErrUnavailable
+		}
+		return nil
+	})
+}
+
+// ScopedObservationAuthority checks the current admission of the exact
+// installed controller for this fence. The installation binds its credentials
+// to this dependency. The physical reader calls it after the Kubernetes read.
+type ScopedObservationAuthority interface {
+	AuthorizeScopedObservation(ctx context.Context, key Key, pair Pair, controller string, state FenceState) error
+}
+
+// ScopedObservationReader exposes only open-fence observations for a scoped
+// workload readback. The gate-control and installed attestation paths use Owner.
+type ScopedObservationReader struct {
+	owner      *Owner
+	controller string
+	authority  ScopedObservationAuthority
+}
+
+func NewScopedObservationReader(owner *Owner, controller string, authority ScopedObservationAuthority) (*ScopedObservationReader, error) {
+	if owner == nil || !validKey(owner.key) || !identityPattern.MatchString(controller) || authority == nil {
+		return nil, ErrInvalid
+	}
+	return &ScopedObservationReader{owner: owner, controller: controller, authority: authority}, nil
+}
+
+// Observe checks the live authority against the physical open fence before
+// accepting the matching closing WAL sequence.
+func (r *ScopedObservationReader) Observe(ctx context.Context, key Key, pair Pair) (Observation, error) {
+	if r == nil || r.owner == nil || ctx == nil || ctx.Err() != nil {
+		return Observation{}, ErrUnavailable
+	}
+	if key != r.owner.key {
+		return Observation{}, ErrDenied
+	}
+	observation, err := r.owner.observe(ctx, pair, func(fence Fence) error {
+		if fence.State != Open || fence.ControllerIdentity != r.controller || ctx.Err() != nil {
+			return ErrUnavailable
+		}
+		if err := r.authority.AuthorizeScopedObservation(ctx, fence.Key, fence.Pair, r.controller, fence.State); err != nil || ctx.Err() != nil {
+			return ErrUnavailable
+		}
+		return nil
+	})
+	if ctx.Err() != nil {
+		return Observation{}, ErrUnavailable
+	}
+	return observation, err
+}
+
+func (o *Owner) observe(ctx context.Context, pair Pair, authorize func(Fence) error) (Observation, error) {
+	if !pair.valid() {
+		return Observation{}, ErrInvalid
+	}
+	first, err := o.read(ctx, "")
+	if err != nil {
+		return Observation{}, err
+	}
+	fence := first.Fence
+	if fence == nil || fence.Pair != pair || (fence.State != Open && fence.State != Installed) || fence.Pending != nil || fence.Seal != nil ||
+		fence.InstalledAt.IsZero() || first.ReadAt.Before(fence.InstalledAt) || (fence.State == Open && !fence.hasBarrier()) {
+		return Observation{}, ErrUnavailable
+	}
+	physical, err := o.observeObject(ctx)
+	if err != nil || physical.Gate != fence.Gate || physical.Command != fence.LastCommand {
+		return Observation{}, ErrUnavailable
+	}
+	if err := authorize(*fence); err != nil {
+		return Observation{}, err
+	}
+	last, err := o.read(ctx, "")
+	if err != nil || last.Fence == nil || last.Fence.Sequence != fence.Sequence || last.ReadAt.Before(first.ReadAt) {
+		return Observation{}, ErrUnavailable
+	}
+	digest := "sha256:" + hashIdentity(fence)
+	snapshot := identityDigest(struct {
+		Digest      string
+		MeasuredAt  time.Time
+		ObjectState ObjectState
+	}{digest, first.ReadAt, physical})
+	return Observation{State: fence.State, InventoryDigest: digest, SnapshotID: "fence-" + hex.EncodeToString(snapshot[:]),
+		MeasuredAt: first.ReadAt, ReadAt: last.ReadAt, InstalledAt: fence.InstalledAt,
+		evidenceRef: installedEvidenceRef(*fence), checkpoint: snapshot}, nil
+}
+
+func (o *Owner) authorizeObservation(ctx context.Context, fence Fence) error {
+	action := PrepareGate
+	if fence.State == Open {
+		action = OpenGate
+	}
+	return o.authority.AuthorizeGate(ctx, action, o.key, fence.Pair, fence.ControllerIdentity)
+}
+
+func (f Fence) hasBarrier() bool {
+	return !f.InstalledAt.IsZero() && !f.BarrierExpiresAt.IsZero() && digestPattern.MatchString(f.BarrierDigest)
+}
+
+func (o *Owner) verifyBaseAdmission(ctx context.Context, fence Fence) error {
+	if !fence.BaseAdmission.matches(fence) {
+		return ErrUnavailable
+	}
+	admission, err := o.authority.AuthorizeBaseAdmission(ctx, o.key, fence.Pair, fence.ControllerIdentity)
+	if err != nil {
+		return err
+	}
+	if admission != *fence.BaseAdmission {
+		return ErrStale
+	}
+	return nil
+}
+
+func (o *Owner) read(ctx context.Context, id string) (Snapshot, error) {
+	result, err := o.journal.Read(ctx, o.key, id)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if result.ReadAt.IsZero() ||
+		(result.Fence != nil && (result.Fence.Key != o.key || result.Fence.Object != o.object || result.Fence.Sequence <= 0)) ||
+		(result.Command != nil && (result.Command.ID != id || id == "" || result.Fence == nil)) {
+		return Snapshot{}, ErrUnavailable
+	}
+	if result.Fence != nil && !sameRouteScope(result.Fence.RouteScope, o.routeScope()) {
+		return Snapshot{}, ErrDenied
+	}
+	return result, nil
+}
+
+func (o *Owner) commit(ctx context.Context, expected int64, next Fence, command *Command) (Snapshot, error) {
+	if expected == math.MaxInt64 {
+		return Snapshot{}, ErrUnavailable
+	}
+	next.Sequence = expected + 1
+	result, err := o.journal.CompareAndSwap(ctx, expected, next, command)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if result.ReadAt.IsZero() || result.Fence == nil || result.Fence.Key != o.key || result.Fence.Object != o.object ||
+		result.Fence.Sequence != next.Sequence || !sameRouteScope(result.Fence.RouteScope, o.routeScope()) ||
+		!sameAdmission(next, *result.Fence) ||
+		(command != nil && !sameJournalCommand(command, result.Command)) {
+		return Snapshot{}, ErrUnavailable
+	}
+	return result, nil
+}
+
+func (o *Owner) routeScope() *routeledger.Scope {
+	if o.routed == nil {
+		return nil
+	}
+	return &o.routed.Scope
+}
+
+func (o *Owner) observeObject(ctx context.Context) (ObjectState, error) {
+	result, err := o.backend.Read(ctx)
+	if err != nil || !o.validObjectState(result) {
+		return ObjectState{}, ErrUnavailable
+	}
+	return result, nil
+}
+
+func (o *Owner) validObjectState(state ObjectState) bool {
+	return state.Object == o.object && state.ResourceVersion != "" && len(state.ResourceVersion) <= 128 &&
+		identityPattern.MatchString(state.Gate) && identityPattern.MatchString(state.Command)
+}
+
+func (p Pair) valid() bool {
+	return p.Generation > 0 && p.Revision >= 0 && digestPattern.MatchString(p.TargetsDigest)
+}
+
+func (p Pair) succeeds(previous Pair) bool {
+	return p.Generation >= previous.Generation && p.Revision >= previous.Revision &&
+		(p.Generation != previous.Generation || p.TargetsDigest == previous.TargetsDigest)
+}
+
+func validKey(key Key) bool {
+	return identityPattern.MatchString(key.InstallationID) && identityPattern.MatchString(key.OwnerID) &&
+		identityPattern.MatchString(key.TargetID) && identityPattern.MatchString(key.Address.AccountID) &&
+		identityPattern.MatchString(key.Address.ProjectID) && identityPattern.MatchString(key.Address.ApplicationID) &&
+		identityPattern.MatchString(key.Address.EnvironmentID)
+}
+
+func validObject(obj Object) bool {
+	return identityPattern.MatchString(obj.ClusterID) && identityPattern.MatchString(obj.Namespace) &&
+		identityPattern.MatchString(obj.NamespaceUID) && identityPattern.MatchString(obj.Name) && identityPattern.MatchString(obj.UID)
+}
+
+// Internal identities contain only typed fields. In particular the int64
+// coordinates and sequence retain their full precision in this encoding.
+func hashIdentity(value any) string {
+	digest := identityDigest(value)
+	return hex.EncodeToString(digest[:])
+}
+
+func identityDigest(value any) [sha256.Size]byte {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		panic("invalid workload fence identity")
+	}
+	return sha256.Sum256(raw)
+}
+
+func hashBytes(value []byte) string {
+	digest := sha256.Sum256(value)
+	return hex.EncodeToString(digest[:])
+}
