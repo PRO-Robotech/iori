@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"reflect"
@@ -269,16 +270,24 @@ func (h *handler) verifyRead(now time.Time, raw []byte, peer handlerPeer) (workl
 	return packet.Openings, read, err
 }
 
-func (h *handler) observe(ctx context.Context, openings workloadobservation.PlanOpeningSet, verified planRead) (response, error) {
+func (h *handler) observe(ctx context.Context, openings workloadobservation.PlanOpeningSet, verified planRead) (_ response, err error) {
 	readEffect := h.readEffectFunc()
 	verifyReservation := h.config.Openings.VerifyReservation
+	var timing *workloadobservation.ProjectionMetadataTiming
 	if h.projectionMetadata != nil {
 		verifyReservation = h.config.Openings.VerifyProjectionMetadataReservation
+		phase := "opening"
+		if verified.layout.Before == workloadobservation.ProjectionMetadataTransitionStep+1 {
+			phase = "closing"
+		}
+		timing = workloadobservation.NewProjectionMetadataTiming(ctx)
+		defer func() { timing.Log(ctx, "Iori projection metadata Plan timing", err, slog.String("phase", phase)) }()
 	}
 	var evidence planEvidence
 	var reserved workloadobservation.ReservedObservationStep
 	target, layout := verified.openings.Material.Target(), verified.layout
 	before := func(ctx context.Context, _ effectreadback.WorkloadFenceQuery) (effectreadback.WorkloadFenceObservation, error) {
+		timing.Enter("before_effect")
 		result, outcome, err := readEffect(ctx, openings.Before, target, layout.Before, verified.predecessors)
 		if err != nil {
 			return effectreadback.WorkloadFenceObservation{}, err
@@ -290,6 +299,7 @@ func (h *handler) observe(ctx context.Context, openings workloadobservation.Plan
 			return effectreadback.WorkloadFenceObservation{}, errEvidence
 		}
 		predecessors := []workloadobservation.ObservationOutcome{outcome}
+		timing.Enter("material_claim")
 		signed, err := h.config.Claims.Claim(ctx, openings.Material, layout.Material,
 			verified.openings.Material.SelectorDigest(), predecessors)
 		if err != nil || ctx.Err() != nil {
@@ -300,6 +310,7 @@ func (h *handler) observe(ctx context.Context, openings workloadobservation.Plan
 		if err != nil || verified.checkClaim(now, verified.openings.Material, predecessors, reserved.Claim) != nil {
 			return effectreadback.WorkloadFenceObservation{}, errEvidence
 		}
+		timing.Enter("material")
 		return fence, nil
 	}
 	after := func(ctx context.Context, _ effectreadback.WorkloadFenceQuery,
@@ -322,6 +333,7 @@ func (h *handler) observe(ctx context.Context, openings workloadobservation.Plan
 		// Only the closing Effect peer receives this prerequisite before the
 		// fence bracket is complete. Its step depends on this Plan outcome.
 		predecessors := []workloadobservation.ObservationOutcome{evidence.Material}
+		timing.Enter("after_effect")
 		result, outcome, err := readEffect(ctx, openings.After, target, layout.After, predecessors)
 		if err != nil || verified.checkClaim(time.Now(), verified.openings.After, predecessors, outcome.Claim) != nil {
 			return effectreadback.WorkloadFenceObservation{}, errEvidence

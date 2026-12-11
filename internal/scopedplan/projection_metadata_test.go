@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -110,6 +111,34 @@ func TestProjectionMetadataPlanNegativeRequiresClosingEffect(t *testing.T) {
 	f.serve(packet, http.StatusServiceUnavailable)
 	if !slices.Equal(f.calls, []string{"before", "claim", "store", "after"}) {
 		t.Fatalf("closing Effect failure was not checked on a missing Plan: %v", f.calls)
+	}
+}
+
+func TestProjectionMetadataPlanTimingRecordsFailedClosingEffect(t *testing.T) {
+	f := newMetadataPlanFixture(t)
+	packet := f.packet(1, nil)
+	f.lateError = true
+	var output bytes.Buffer
+	prior := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
+	t.Cleanup(func() { slog.SetDefault(prior) })
+
+	f.serve(packet, http.StatusServiceUnavailable)
+	var row map[string]any
+	if err := json.Unmarshal(output.Bytes(), &row); err != nil || len(row) != 13 ||
+		row[slog.MessageKey] != "Iori projection metadata Plan timing" ||
+		row["phase"] != "opening" || row["stage"] != "after_effect" || row["outcome"] != "unavailable" {
+		t.Fatal("failed Plan read did not emit the expected bounded stage timing")
+	}
+	for _, field := range []string{"before_effect_ms", "material_claim_ms", "material_ms", "after_effect_ms",
+		"elapsed_ms", "remaining_at_start_ms", "remaining_ms"} {
+		if ms, ok := row[field].(float64); !ok || ms < 0 || ms > 60_000 {
+			t.Fatalf("invalid timing field %s", field)
+		}
+	}
+	if bytes.Contains(output.Bytes(), []byte(packet.Challenge)) || bytes.Contains(output.Bytes(), []byte(f.digest)) ||
+		bytes.Contains(output.Bytes(), []byte(packet.Openings.Before)) {
+		t.Fatal("Plan timing disclosed signed graph input")
 	}
 }
 

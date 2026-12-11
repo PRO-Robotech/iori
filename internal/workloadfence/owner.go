@@ -162,6 +162,10 @@ func (o *Owner) observe(ctx context.Context, pair Pair, authorize func(Fence) er
 	if !pair.valid() {
 		return Observation{}, ErrInvalid
 	}
+	mark, _ := ctx.Value(observationStageObserverKey{}).(func(ObservationStage))
+	if mark != nil {
+		mark(ObservationOpeningWAL)
+	}
 	first, err := o.read(ctx, "")
 	if err != nil {
 		return Observation{}, err
@@ -171,12 +175,21 @@ func (o *Owner) observe(ctx context.Context, pair Pair, authorize func(Fence) er
 		fence.InstalledAt.IsZero() || first.ReadAt.Before(fence.InstalledAt) || (fence.State == Open && !fence.hasBarrier()) {
 		return Observation{}, ErrUnavailable
 	}
+	if mark != nil {
+		mark(ObservationKubernetes)
+	}
 	physical, err := o.observeObject(ctx)
 	if err != nil || physical.Gate != fence.Gate || physical.Command != fence.LastCommand {
 		return Observation{}, ErrUnavailable
 	}
+	if mark != nil {
+		mark(ObservationLateAuthority)
+	}
 	if err := authorize(*fence); err != nil {
 		return Observation{}, err
+	}
+	if mark != nil {
+		mark(ObservationClosingWAL)
 	}
 	last, err := o.read(ctx, "")
 	if err != nil || last.Fence == nil || last.Fence.Sequence != fence.Sequence || last.ReadAt.Before(first.ReadAt) {

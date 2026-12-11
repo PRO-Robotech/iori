@@ -54,9 +54,9 @@ func (d projectionMetadataSealDiagnostic) logFailure(ctx context.Context, err er
 	// validated success reply can mark the CAS acknowledged.
 	slog.Warn("Iori projection metadata seal failed",
 		"stage", string(d.stage), "reason", projectionMetadataSealFailureReason(ctx.Err(), err), "seal_cas", string(d.cas),
-		"elapsed_ms", projectionMetadataSealMillis(ended.Sub(d.started)),
-		"stage_ms", projectionMetadataSealMillis(ended.Sub(d.stageStarted)),
-		"remaining_at_start_ms", projectionMetadataSealMillis(deadline.Sub(d.started)))
+		"elapsed_ms", ProjectionMetadataMilliseconds(ended.Sub(d.started)),
+		"stage_ms", ProjectionMetadataMilliseconds(ended.Sub(d.stageStarted)),
+		"remaining_at_start_ms", ProjectionMetadataMilliseconds(deadline.Sub(d.started)))
 }
 
 func projectionMetadataSealFailureReason(ctxErr, err error) string {
@@ -72,8 +72,4 @@ func projectionMetadataSealFailureReason(ctxErr, err error) string {
 	default:
 		return "unavailable"
 	}
-}
-
-func projectionMetadataSealMillis(duration time.Duration) int64 {
-	return min(max(0, duration), time.Minute).Milliseconds()
 }

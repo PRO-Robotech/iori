@@ -4,9 +4,13 @@
 package vaultprojection
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -70,6 +74,54 @@ func TestWorkloadProjectionMetadataRequiresItsWholeRequestWindow(t *testing.T) {
 	}
 }
 
+func TestProjectionMetadataHalfTimingSeparatesPlanAndProfile(t *testing.T) {
+	var output bytes.Buffer
+	prior := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
+	t.Cleanup(func() { slog.SetDefault(prior) })
+	f := &workloadMetadataFixture{workloadDeploymentFixture: newWorkloadDeploymentFixture(t), t: t, deadline: time.Now().Add(time.Second)}
+	f.closingPlanErr = errors.Join(context.DeadlineExceeded, errors.New("private-plan-upstream-error"))
+	reader, err := NewWorkloadReaderWithProjectionMetadata(f.reader.slot, f.reader.applied, f, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := reader.ReadWorkloadProjection(t.Context(), f.query)
+	if result != nil || !errors.Is(err, ErrProjectionUnavailable) || !slices.Equal(f.steps,
+		[]string{"begin", "plan-1", "claim-acl", "iam", "journal", "native", "journal", "advance", "plan-5"}) {
+		t.Fatal("timing changed the failed closing read")
+	}
+	if strings.Contains(output.String(), "private-plan-upstream-error") || strings.Contains(output.String(), f.query.MaterialDigest) ||
+		strings.Contains(output.String(), "signed-close") {
+		t.Fatal("diagnostic disclosed protected request or dependency detail")
+	}
+	var halves []map[string]any
+	decoder := json.NewDecoder(&output)
+	for decoder.More() {
+		var row map[string]any
+		if err := decoder.Decode(&row); err != nil {
+			t.Fatal(err)
+		}
+		if row[slog.MessageKey] == "Iori projection metadata half timing" {
+			halves = append(halves, row)
+		}
+	}
+	if len(halves) != 2 || halves[0]["phase"] != "opening" || halves[0]["plan_outcome"] != "ok" || halves[0]["profile_outcome"] != "ok" ||
+		halves[1]["phase"] != "closing" || halves[1]["plan_outcome"] != "deadline" ||
+		(halves[1]["profile_outcome"] != "ok" && halves[1]["profile_outcome"] != "canceled") {
+		t.Fatal("expected one bounded timing record for each Plan/Profile half")
+	}
+	for _, row := range halves {
+		if len(row) != 12 {
+			t.Fatal("unexpected diagnostic fields")
+		}
+		for _, field := range []string{"elapsed_ms", "remaining_at_start_ms", "remaining_ms", "plan_ms", "profile_ms"} {
+			if ms, ok := row[field].(float64); !ok || ms < 0 || ms > 60_000 {
+				t.Fatalf("invalid timing field %s", field)
+			}
+		}
+	}
+}
+
 type workloadMetadataFixture struct {
 	*workloadDeploymentFixture
 	t                    *testing.T
@@ -77,6 +129,7 @@ type workloadMetadataFixture struct {
 	querySent            workloadobservation.ProjectionMetadataQuery
 	applied              workloadobservation.ProjectionMetadataAppliedACL
 	claimErr, advanceErr error
+	closingPlanErr       error
 	onSeal               func()
 }
 
@@ -122,6 +175,9 @@ func (f *workloadMetadataFixture) ReadProjectionMetadata(ctx context.Context, qu
 		f.steps = append(f.steps, "plan-5")
 		if len(predecessors) != 1 || predecessors[0].Receipt != "accepted-acl" {
 			f.t.Error("second Plan did not use the exact ACL confirmation")
+		}
+		if f.closingPlanErr != nil {
+			return nil, f.closingPlanErr
 		}
 	default:
 		return nil, ErrProjectionUnavailable

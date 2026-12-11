@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"strings"
@@ -232,7 +233,7 @@ func (h *handler) authorizedSteps(r *http.Request) map[uint16]struct{} {
 	return steps
 }
 
-func (h *handler) read(ctx context.Context, request Request) ([]byte, error) {
+func (h *handler) read(ctx context.Context, request Request) (_ []byte, err error) {
 	if ctx.Err() != nil {
 		return nil, workloadfence.ErrUnavailable
 	}
@@ -259,6 +260,18 @@ func (h *handler) read(ctx context.Context, request Request) ([]byte, error) {
 	if ctx.Err() != nil || !h.now().Before(opening.Deadline()) {
 		return nil, workloadfence.ErrUnavailable
 	}
+	var timing *workloadobservation.ProjectionMetadataTiming
+	if metadata {
+		phase, fence := projectionEffectTimingLabels(request.Step)
+		timing = workloadobservation.NewProjectionMetadataTiming(ctx)
+		ctx = workloadfence.WithObservationStageObserver(ctx, func(stage workloadfence.ObservationStage) {
+			timing.Enter(projectionEffectObservationStage(stage))
+		})
+		defer func() {
+			timing.Log(ctx, "Iori projection metadata Effect timing", err, slog.String("phase", phase), slog.String("fence", fence))
+		}()
+	}
+	timing.Enter("claim")
 	signed, err := h.config.Claims.Claim(ctx, request.Opening, request.Step, selector, request.Predecessors)
 	if err != nil || ctx.Err() != nil {
 		return nil, workloadfence.ErrUnavailable
@@ -282,12 +295,14 @@ func (h *handler) read(ctx context.Context, request Request) ([]byte, error) {
 		ScopedEffectPermit: ScopedEffectPermit{Opening: request.Opening, Reservation: signed, SelectorDigest: selector, Step: request.Step},
 		key:                h.config.Key, pair: pair, controller: target.ControllerID, deadline: deadline, metadata: metadata,
 	})
+	timing.Enter("physical")
 	observed, err := h.reader.Observe(ctx, h.config.Key, pair)
 	now = h.now()
 	if err != nil || ctx.Err() != nil || !now.Before(opening.Deadline()) ||
 		observed.MeasuredAt.Before(reserved.Claim.ClaimedAt) || observed.ReadAt.After(now) {
 		return nil, workloadfence.ErrUnavailable
 	}
+	timing.Enter("receipt")
 	result := Result{Selection: selection, State: observed.State, InventoryDigest: observed.InventoryDigest,
 		SnapshotID: observed.SnapshotID, MeasuredAt: observed.MeasuredAt.UTC(), ReadAt: observed.ReadAt.UTC(),
 		InstalledAt: observed.InstalledAt.UTC()}

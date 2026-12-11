@@ -5,6 +5,7 @@ package vaultprojection
 
 import (
 	"context"
+	"log/slog"
 	"slices"
 	"strconv"
 	"time"
@@ -176,7 +177,20 @@ func (r *WorkloadReader) readProjectionMetadata(ctx context.Context, q workloadf
 
 func (r *WorkloadReader) readProjectionMetadataHalf(ctx context.Context, window ProjectionMetadataWindow,
 	query workloadobservation.ProjectionMetadataQuery, firstStep uint16, predecessors []workloadobservation.ObservationOutcome,
-) (*workloadCurrent, *scopedplan.Readback, error) {
+) (_ *workloadCurrent, _ *scopedplan.Readback, err error) {
+	timing := workloadobservation.NewProjectionMetadataTiming(ctx)
+	phase := "opening"
+	if firstStep == workloadobservation.ProjectionMetadataTransitionStep+1 {
+		phase = "closing"
+	}
+	var planTime, profileTime time.Duration
+	var planOutcome, profileOutcome string
+	defer func() {
+		timing.Log(ctx, "Iori projection metadata half timing", err,
+			slog.String("phase", phase),
+			slog.String("plan_outcome", planOutcome), slog.Int64("plan_ms", workloadobservation.ProjectionMetadataMilliseconds(planTime)),
+			slog.String("profile_outcome", profileOutcome), slog.Int64("profile_ms", workloadobservation.ProjectionMetadataMilliseconds(profileTime)))
+	}()
 	slot := r.slot
 	target := window.Target()
 	challenge, signed := window.PlanOpenings()
@@ -184,16 +198,28 @@ func (r *WorkloadReader) readProjectionMetadataHalf(ctx context.Context, window 
 	var live *effectreadback.WorkloadPlan
 	group, read := errgroup.WithContext(ctx)
 	group.Go(func() error {
+		started := time.Now()
 		var err error
 		approved, err = r.metadata.plans.ReadProjectionMetadata(read, query, challenge, signed, firstStep, predecessors)
+		planTime = time.Since(started)
+		planOutcome = workloadobservation.ProjectionMetadataTimingOutcome(read.Err(), err)
+		if planOutcome == "ok" && approved == nil {
+			planOutcome = "missing"
+		}
 		return err
 	})
 	group.Go(func() error {
+		started := time.Now()
 		var err error
 		live, err = slot.deploy.profiles.ReadWorkloadProfile(read, effectreadback.WorkloadProfileQuery{
 			InstallationID: slot.key.InstallationID, Scope: target.Scope, Target: store.FenceTarget{Kind: "workloads", TargetID: target.WorkloadTargetID},
 			ComponentID: target.ComponentID, ProfileID: target.ProfileID,
 		})
+		profileTime = time.Since(started)
+		profileOutcome = workloadobservation.ProjectionMetadataTimingOutcome(read.Err(), err)
+		if profileOutcome == "ok" && live == nil {
+			profileOutcome = "missing"
+		}
 		return err
 	})
 	if group.Wait() != nil || ctx.Err() != nil {

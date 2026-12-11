@@ -9,7 +9,9 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -320,7 +322,13 @@ func TestScopedObservationReaderChecksLiveAuthorityInsidePhysicalSnapshot(t *tes
 			if test.wrongPair {
 				readPair.Revision++
 			}
-			observation, err := reader.Observe(t.Context(), readKey, readPair)
+			var stages []ObservationStage
+			ctx := WithObservationStageObserver(t.Context(), func(stage ObservationStage) { stages = append(stages, stage) })
+			observation, err := reader.Observe(ctx, readKey, readPair)
+			wantStages := []ObservationStage{ObservationOpeningWAL, ObservationKubernetes, ObservationLateAuthority, ObservationClosingWAL}
+			if !slices.Equal(stages, wantStages[:len(strings.Fields(test.wantCalls))]) {
+				t.Fatalf("unexpected diagnostic stages: %v", stages)
+			}
 			if calls != test.wantCalls || !errors.Is(err, test.wantErr) {
 				t.Fatalf("unexpected call order %q or observation error %v", calls, err)
 			}
