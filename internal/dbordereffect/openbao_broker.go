@@ -17,14 +17,12 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
-	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
-	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
@@ -139,23 +137,14 @@ func NewOpenBaoBroker(cfg OpenBaoBrokerConfig) (*OpenBaoBroker, error) {
 }
 
 func newOpenBaoBroker(cfg OpenBaoBrokerConfig, consume consumeOpenBaoBindingPermit) (*OpenBaoBroker, error) {
-	origin, err := ioriclient.NormalizeOrigin(cfg.Vault.Origin)
-	mount, _, _ := strings.Cut(cfg.Vault.KVMount+"/data/", "/data/")
-	mountFirst, _, _ := strings.Cut(mount, "/")
-	dataPrefix := mount + "/data/"
-	probe := workloaddelivery.Reference{Path: cfg.VaultPathPrefix + "/db-" + strings.Repeat("0", 64), Version: "1"}
-	if err != nil || origin != cfg.Vault.Origin || cfg.Vault.Validate() != nil || cfg.Vault.AuthMode != vaultkv.AuthProtectedOAuth ||
-		mount != cfg.Vault.KVMount || mountFirst == "identity" || mountFirst == "cubbyhole" ||
-		!strings.HasPrefix(cfg.VaultPathPrefix, dataPrefix) || len(cfg.VaultPathPrefix) <= len(dataPrefix) || !validBindingCoordinate(cfg.Vault, probe) ||
-		!validBindingScope(cfg.Scope) || !openBaoBrokerPrincipal.MatchString(cfg.Identity.Principal) || !jwsv1.ValidJTI(cfg.Identity.UID) ||
-		!jwsv1.ValidID(cfg.FingerprintKeyID) ||
-		cfg.FingerprintKey == ([sha256.Size]byte{}) || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) ||
+	_, err := NewOpenBaoBindingPlan(cfg.BindingPlanConfig(), cfg.ExpectedBinding)
+	if err != nil || cfg.FingerprintKey == ([sha256.Size]byte{}) || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) ||
 		cfg.ServerSPKISHA256 == ([sha256.Size]byte{}) ||
 		cfg.Timeout <= 0 || !cfg.AuditClock.valid(cfg.Vault) || cfg.AttestAuditClock == nil ||
-		cfg.ExpectedBinding == nil || cfg.CurrentPlan == nil || cfg.SignPermit == nil || cfg.IssueCredential == nil || consume == nil {
+		cfg.CurrentPlan == nil || cfg.SignPermit == nil || cfg.IssueCredential == nil || consume == nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	parsed, err := url.Parse(origin)
+	parsed, err := url.Parse(cfg.Vault.Origin)
 	if err != nil {
 		return nil, dborderowner.ErrInvalid
 	}
@@ -282,29 +271,8 @@ func (b *OpenBaoBroker) Write(ctx context.Context, order dborderowner.EffectOrde
 }
 
 func (b *OpenBaoBroker) prepare(order dborderowner.EffectOrder) (OpenBaoBindingTarget, dborderowner.EffectDescriptor, error) {
-	if order.Key.Scope != b.config.Scope || !dnsLabel.MatchString(order.Key.RequestID) ||
-		!jwsv1.ValidJTI(order.AttemptID) || !jwsv1.ValidJTI(order.DecisionID) {
-		return OpenBaoBindingTarget{}, dborderowner.EffectDescriptor{}, dborderowner.ErrDenied
-	}
-	binding, err := b.config.ExpectedBinding(order.Key)
-	if err != nil {
-		return OpenBaoBindingTarget{}, dborderowner.EffectDescriptor{}, bindingPortError(err)
-	}
-	if !bindingSourceID.MatchString(binding.SourceID) || binding.LogicalVersion != "initial" ||
-		binding.Reference.Path != b.config.VaultPathPrefix+"/"+binding.SourceID || !validBindingCoordinate(b.config.Vault, binding.Reference) {
-		return OpenBaoBindingTarget{}, dborderowner.EffectDescriptor{}, dborderowner.ErrDenied
-	}
-	target := OpenBaoBindingTarget{Vault: b.config.Vault, Binding: binding}
-	a := order.Key.Scope.Address
-	coordinates := []string{order.Key.Scope.InstallationID, a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID,
-		order.Key.RequestID, order.AttemptID, order.DecisionID, target.Vault.Origin, target.Vault.Namespace, target.Vault.KVMount,
-		binding.SourceID, binding.LogicalVersion, binding.Reference.Path, binding.Reference.Version, http.MethodPost}
-	raw, _ := json.Marshal(coordinates)
-	targetDigest := domainDigest("iori/database/openbao/initial-target/v1", raw)
-	descriptor := dborderowner.EffectDescriptor{Operation: dborderowner.CreateBinding, TargetDigest: targetDigest,
-		PlanDigest: domainDigest("iori/database/openbao/initial-template/v1", []byte(b.config.FingerprintKeyID+"\x00"+bindingTemplate)),
-		Principal:  b.config.Identity.Principal, PrincipalUID: b.config.Identity.UID}
-	return target, descriptor, nil
+	plan := OpenBaoBindingPlan{config: b.config.BindingPlanConfig(), expectedBinding: b.config.ExpectedBinding}
+	return plan.prepare(order)
 }
 
 func (b *OpenBaoBroker) payloadDigest(targetDigest string, body []byte) string {

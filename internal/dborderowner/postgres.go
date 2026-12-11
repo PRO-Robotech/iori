@@ -193,15 +193,29 @@ func checkRegistryRole(ctx context.Context, conn *pgx.Conn, scope Scope, metadat
 
 func (s *Store) Close() { s.pool.Close() }
 
-func (s *Store) authorize(key Key) error {
+func (c Config) authorizeKey(key Key) error {
 	if !key.Scope.valid() || !requestIDPattern.MatchString(key.RequestID) {
 		return ErrInvalid
 	}
-	if key.Scope != s.config.Scope {
+	if key.Scope != c.Scope {
 		return ErrDenied
 	}
 	return nil
 }
+
+// ExpectedBinding derives the same logical ID and literal initial KV route as
+// the registry. It validates the installed scope and needs no registry login.
+func (c Config) ExpectedBinding(key Key) (Binding, error) {
+	if !c.validEnrollment() {
+		return Binding{}, ErrInvalid
+	}
+	if err := c.authorizeKey(key); err != nil {
+		return Binding{}, err
+	}
+	return c.expectedBinding(key), nil
+}
+
+func (s *Store) authorize(key Key) error { return s.config.authorizeKey(key) }
 
 // ExpectedBinding gives the owner bridge the one logical ID and physical KV
 // location for its initial CAS0 publication. It carries no credentials.
