@@ -1,0 +1,251 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package dborderowner
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/referencemeta"
+	"github.com/PRO-Robotech/iori/internal/service"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+)
+
+// ApprovedDatabaseSlot is a database binding in the independently approved
+// workload plan. It names the exact physical destination the plan allows.
+type ApprovedDatabaseSlot struct {
+	Selector  referencemeta.DatabaseWorkloadSelector
+	Reference workloaddelivery.Reference
+}
+
+// DatabaseWorkloadApproval is a fresh decision based on the active workload
+// profile, approved Plan and current workload grants. A nil Slots slice is
+// a definitive denial. Approval must cover the complete set of database slots.
+type DatabaseWorkloadApproval struct {
+	Scope                      workloaddelivery.Scope
+	ServiceAccountID, ClientID string
+	MeasuredAt, ExpiresAt      time.Time
+	Vault                      vaultkv.Endpoint
+	Slots                      []ApprovedDatabaseSlot
+}
+
+// ApproveDatabaseWorkload reads independent live evidence. An implementation
+// derives approval and physical coordinates from the installed authority. The
+// query's workload identity and digests are selectors, not proof of approval.
+type ApproveDatabaseWorkload func(context.Context, referencemeta.DatabaseWorkloadCheck) (DatabaseWorkloadApproval, error)
+
+// DatabaseBindingObservation reports the metadata of the exact live Vault KV
+// version, including only the approved field names that still exist there.
+// Empty Fields with a fresh observation is a definitive missing result.
+type DatabaseBindingObservation struct {
+	Vault                 vaultkv.Endpoint
+	Reference             workloaddelivery.Reference
+	Fields                []string
+	MeasuredAt, ExpiresAt time.Time
+}
+
+// ObserveDatabaseBinding reads current field presence on the pinned active
+// Vault from metadata only. It must check the physical version and its deletion
+// state. A historical publication or an inaccessible Vault is not evidence.
+type ObserveDatabaseBinding func(context.Context, Publication) (DatabaseBindingObservation, error)
+
+// MetadataAuthority combines exact permission decisions with WAL-confirmed
+// bindings for the single Environment enrolled in this owner Store.
+type MetadataAuthority struct {
+	scope       Scope
+	vault       vaultkv.Endpoint
+	declaration referencemeta.DatabaseDeclarationAuthority
+	workload    ApproveDatabaseWorkload
+	observe     ObserveDatabaseBinding
+	find        func(context.Context, Scope, string, string) (Publication, error)
+}
+
+type observedBinding struct {
+	publication Publication
+	observation DatabaseBindingObservation
+}
+
+// Metadata attaches the live IAM and Plan decisions to this store. The caller
+// installs the returned authority on the separately enrolled mTLS handler.
+func (s *Store) Metadata(declaration referencemeta.DatabaseDeclarationAuthority, workload ApproveDatabaseWorkload,
+	observe ObserveDatabaseBinding,
+) (*MetadataAuthority, error) {
+	if s == nil || s.pool == nil || declaration == nil || workload == nil || observe == nil {
+		return nil, ErrInvalid
+	}
+	return &MetadataAuthority{scope: s.config.Scope, vault: s.config.Vault, declaration: declaration,
+		workload: workload, observe: observe, find: s.FindBinding}, nil
+}
+
+func (a *MetadataAuthority) CheckDatabaseDeclarations(ctx context.Context, request referencemeta.DatabaseDeclarationCheck) ([]service.BindingResult, error) {
+	if a == nil || ctx.Err() != nil {
+		return nil, ErrUnavailable
+	}
+	if !time.Now().Before(request.Actor.ExpiresAt) {
+		return nil, access.ErrUnauthenticated
+	}
+	results := make([]service.BindingResult, len(request.Queries))
+	scoped := request.InstallationID == a.scope.InstallationID && request.Peer.Role == referencemeta.DatabaseDeclarationRole
+	for i, q := range request.Queries {
+		results[i].Query = q
+		scoped = scoped && q.Address == a.scope.Address && q.Kind == "database"
+	}
+	if !scoped || len(results) == 0 {
+		return results, nil
+	}
+	request.Queries = slices.Clone(request.Queries)
+	permission, err := a.declaration.CheckDatabaseDeclarations(ctx, request)
+	if errors.Is(err, access.ErrUnauthenticated) {
+		return nil, access.ErrUnauthenticated
+	}
+	if err != nil || ctx.Err() != nil || len(permission) != len(results) {
+		return nil, ErrUnavailable
+	}
+	for i, p := range permission {
+		if p.Query != results[i].Query {
+			return nil, ErrUnavailable
+		}
+	}
+	cache := make(map[[2]string]observedBinding)
+	for i, p := range permission {
+		if !p.Available {
+			continue
+		}
+		_, found, err := a.binding(ctx, cache, p.Query.SourceID, p.Query.Version, p.Query.Key, nil)
+		if err != nil {
+			return nil, err
+		}
+		results[i].Available = found
+	}
+	if !time.Now().Before(request.Actor.ExpiresAt) {
+		return nil, access.ErrUnauthenticated
+	}
+	if ctx.Err() != nil {
+		return nil, ErrUnavailable
+	}
+	now := time.Now()
+	for _, fact := range cache {
+		if !now.Before(fact.observation.ExpiresAt) {
+			return nil, ErrUnavailable
+		}
+	}
+	return results, nil
+}
+
+func (a *MetadataAuthority) ReadApprovedDatabaseBindings(ctx context.Context, request referencemeta.DatabaseWorkloadCheck) (referencemeta.DatabaseWorkloadObservation, error) {
+	var result referencemeta.DatabaseWorkloadObservation
+	if a == nil || ctx.Err() != nil {
+		return result, ErrUnavailable
+	}
+	started := time.Now().UTC()
+	q := request.Query
+	address := store.Address{AccountID: q.Scope.AccountID, ProjectID: q.Scope.ProjectID,
+		ApplicationID: q.Scope.ApplicationID, EnvironmentID: q.Scope.EnvironmentID}
+	if q.Scope.InstallationID != a.scope.InstallationID || address != a.scope.Address || q.Scope.VaultNamespace != a.vault.Namespace ||
+		(request.Peer.Role != referencemeta.DatabaseProvisionerRole && request.Peer.Role != referencemeta.DatabaseVerifierRole) {
+		return referencemeta.DatabaseWorkloadObservation{MeasuredAt: started, ExpiresAt: started.Add(time.Second)}, nil
+	}
+	request.Query.Selectors = slices.Clone(q.Selectors)
+	approval, err := a.workload(ctx, request)
+	now := time.Now().UTC()
+	if err != nil || ctx.Err() != nil || approval.Scope != q.Scope || approval.ServiceAccountID != q.ServiceAccountID ||
+		approval.ClientID != q.ClientID || approval.MeasuredAt.Before(started) || approval.MeasuredAt.After(now) ||
+		!now.Before(approval.ExpiresAt) {
+		return result, ErrUnavailable
+	}
+	result.MeasuredAt, result.ExpiresAt = approval.MeasuredAt, approval.ExpiresAt
+	if approval.Slots == nil {
+		return result, nil
+	}
+	if approval.Vault != a.vault || len(approval.Slots) != len(q.Selectors) || len(approval.Slots) == 0 {
+		return result, ErrUnavailable
+	}
+	approved := make(map[referencemeta.DatabaseWorkloadSelector]workloaddelivery.Reference, len(approval.Slots))
+	for _, slot := range approval.Slots {
+		if _, duplicate := approved[slot.Selector]; duplicate || !slot.Reference.Valid() {
+			return result, ErrUnavailable
+		}
+		approved[slot.Selector] = slot.Reference
+	}
+	bindings := make([]referencemeta.DatabaseWorkloadBinding, 0, len(q.Selectors))
+	cache := make(map[[2]string]observedBinding)
+	for _, selector := range q.Selectors {
+		planned, ok := approved[selector]
+		if !ok {
+			return result, ErrUnavailable
+		}
+		delete(approved, selector)
+		binding, found, err := a.binding(ctx, cache, selector.SourceID, selector.Version, selector.Key, &planned)
+		if err != nil {
+			return result, err
+		}
+		if until := binding.observation.ExpiresAt; !until.IsZero() && until.Before(result.ExpiresAt) {
+			result.ExpiresAt = until
+		}
+		if !found {
+			return result, nil
+		}
+		publication := binding.publication
+		bindings = append(bindings, referencemeta.DatabaseWorkloadBinding{Selector: selector, Vault: publication.Vault,
+			Reference: publication.Binding.Reference, SourceRevision: publication.SourceRevision, SourceDigest: publication.SourceDigest})
+	}
+	if ctx.Err() != nil || !time.Now().Before(result.ExpiresAt) {
+		return result, ErrUnavailable
+	}
+	result.Bindings = bindings
+	return result, nil
+}
+
+func (a *MetadataAuthority) binding(ctx context.Context, cache map[[2]string]observedBinding,
+	source, version, key string, planned *workloaddelivery.Reference,
+) (observedBinding, bool, error) {
+	if ctx.Err() != nil {
+		return observedBinding{}, false, ErrUnavailable
+	}
+	identity := [2]string{source, version}
+	binding, cached := cache[identity]
+	if !cached {
+		publication, err := a.find(ctx, a.scope, source, version)
+		switch {
+		case errors.Is(err, ErrNotFound):
+			return observedBinding{}, false, nil
+		case err != nil || ctx.Err() != nil || publication.Key.Scope != a.scope || publication.Binding.SourceID != source ||
+			publication.Binding.LogicalVersion != version || publication.Vault != a.vault || !publication.Binding.Reference.Valid() ||
+			!workloaddelivery.ValidMaterialDigest(publication.SourceDigest):
+			return observedBinding{}, false, ErrUnavailable
+		}
+		keys := publication.Keys()
+		if !slices.Contains(keys[:], key) || (planned != nil && publication.Binding.Reference != *planned) {
+			return observedBinding{}, false, nil
+		}
+		started := time.Now().UTC()
+		fact, err := a.observe(ctx, publication)
+		now := time.Now().UTC()
+		if err != nil || ctx.Err() != nil || fact.Vault != publication.Vault || fact.Reference != publication.Binding.Reference ||
+			fact.MeasuredAt.Before(started) || fact.MeasuredAt.After(now) || !now.Before(fact.ExpiresAt) || len(fact.Fields) > len(keys) ||
+			(len(fact.Fields) == 2 && fact.Fields[0] == fact.Fields[1]) {
+			return observedBinding{}, false, ErrUnavailable
+		}
+		for _, field := range fact.Fields {
+			if !slices.Contains(keys[:], field) {
+				return observedBinding{}, false, ErrUnavailable
+			}
+		}
+		fact.Fields = slices.Clone(fact.Fields)
+		binding = observedBinding{publication: publication, observation: fact}
+		cache[identity] = binding
+	}
+	if planned != nil && binding.publication.Binding.Reference != *planned {
+		return observedBinding{}, false, nil
+	}
+	if !time.Now().Before(binding.observation.ExpiresAt) {
+		return observedBinding{}, false, ErrUnavailable
+	}
+	return binding, slices.Contains(binding.observation.Fields, key), nil
+}

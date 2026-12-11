@@ -148,7 +148,11 @@ func (c *DatabaseWorkloadClient) ReadWorkloadBindings(ctx context.Context, query
 }
 
 func (c *DatabaseWorkloadClient) acceptsWorkloadBindings(query DatabaseWorkloadQuery) bool {
-	if !query.Scope.Valid() || query.Scope.InstallationID != c.installation || query.Scope.VaultNamespace != c.vault.Namespace ||
+	return acceptsDatabaseWorkloadBindings(query, c.installation, c.vault.Namespace)
+}
+
+func acceptsDatabaseWorkloadBindings(query DatabaseWorkloadQuery, installation, vaultNamespace string) bool {
+	if !query.Scope.Valid() || query.Scope.InstallationID != installation || query.Scope.VaultNamespace != vaultNamespace ||
 		!jwsv1.ValidID(query.ServiceAccountID) || !jwsv1.ValidID(query.ClientID) ||
 		len(query.Selectors) == 0 || len(query.Selectors) > databaseWorkloadItems {
 		return false
@@ -255,12 +259,16 @@ func (c *DatabaseWorkloadClient) matchWorkloadBindings(selectors []DatabaseWorkl
 			denied = true
 			continue
 		}
-		if item.Result != confirmed || !c.validWorkloadBinding(item.Binding) {
+		if item.Result != confirmed || item.Binding == nil {
 			return nil, access.ErrUnavailable
 		}
 		binding := item.Binding
-		bindings[position] = DatabaseWorkloadBinding{Selector: item.Selector, Vault: vaultkv.Endpoint(binding.Vault), Reference: binding.Reference,
+		fact := DatabaseWorkloadBinding{Selector: item.Selector, Vault: vaultkv.Endpoint(binding.Vault), Reference: binding.Reference,
 			SourceRevision: binding.SourceRevision, SourceDigest: binding.SourceDigest}
+		if !validDatabaseWorkloadBinding(fact, c.vault, c.mounts) {
+			return nil, access.ErrUnavailable
+		}
+		bindings[position] = fact
 	}
 	if denied {
 		return nil, nil
@@ -268,15 +276,11 @@ func (c *DatabaseWorkloadClient) matchWorkloadBindings(selectors []DatabaseWorkl
 	return bindings, nil
 }
 
-func (c *DatabaseWorkloadClient) validWorkloadBinding(binding *databaseWorkloadBinding) bool {
-	if binding == nil {
-		return false
-	}
-	endpoint := vaultkv.Endpoint(binding.Vault)
-	expected := c.vault
+func validDatabaseWorkloadBinding(binding DatabaseWorkloadBinding, expected vaultkv.Endpoint, mounts []string) bool {
+	endpoint := binding.Vault
 	expected.KVMount = endpoint.KVMount
 	revision, err := strconv.ParseInt(binding.SourceRevision, 10, 64)
-	return slices.Contains(c.mounts, endpoint.KVMount) && endpoint == expected && binding.Reference.Valid() &&
+	return slices.Contains(mounts, endpoint.KVMount) && endpoint == expected && binding.Reference.Valid() &&
 		strings.HasPrefix(binding.Reference.Path, endpoint.KVMount+"/data/") &&
 		err == nil && revision > 0 && strconv.FormatInt(revision, 10) == binding.SourceRevision &&
 		workloaddelivery.ValidMaterialDigest(binding.SourceDigest)

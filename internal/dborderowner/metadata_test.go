@@ -1,0 +1,174 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package dborderowner
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/referencemeta"
+	"github.com/PRO-Robotech/iori/internal/service"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+)
+
+type declarationDecision func(context.Context, referencemeta.DatabaseDeclarationCheck) ([]service.BindingResult, error)
+
+func (f declarationDecision) CheckDatabaseDeclarations(ctx context.Context, request referencemeta.DatabaseDeclarationCheck) ([]service.BindingResult, error) {
+	return f(ctx, request)
+}
+
+func metadataFixture() (*MetadataAuthority, Publication) {
+	scope := Scope{InstallationID: "test", Address: store.Address{AccountID: "account", ProjectID: "project",
+		ApplicationID: "app", EnvironmentID: "db-env"}}
+	vault := vaultkv.Endpoint{Origin: "https://vault.test", KVMount: "database", AuthMode: vaultkv.AuthProtectedOAuth}
+	fact := Publication{Key: Key{Scope: scope, RequestID: "notes-db"}, Vault: vault,
+		Binding: Binding{SourceID: "db-source", LogicalVersion: "initial",
+			Reference: workloaddelivery.Reference{Path: "database/data/test/db-source", Version: "1"}},
+		SourceRevision: "1", SourceDigest: "sha256:" + strings.Repeat("a", 64)}
+	return &MetadataAuthority{scope: scope, vault: vault, observe: func(_ context.Context, pub Publication) (DatabaseBindingObservation, error) {
+		return liveMetadata(pub), nil
+	}}, fact
+}
+
+func liveMetadata(pub Publication) DatabaseBindingObservation {
+	now := time.Now().UTC()
+	return DatabaseBindingObservation{Vault: pub.Vault, Reference: pub.Binding.Reference,
+		Fields: []string{"ca", "dsn"}, MeasuredAt: now, ExpiresAt: now.Add(time.Second)}
+}
+
+func TestDatabaseMetadataChecksDeclarationBeforeReadingExactVersion(t *testing.T) {
+	a, fact := metadataFixture()
+	request := referencemeta.DatabaseDeclarationCheck{InstallationID: a.scope.InstallationID,
+		Peer:  referencemeta.DatabaseOwnerPeer{Role: referencemeta.DatabaseDeclarationRole},
+		Actor: referencemeta.DatabaseDeclarationActor{SubjectID: "user:actor", ExpiresAt: time.Now().Add(time.Minute)}}
+	base := service.BindingQuery{Address: a.scope.Address, Kind: "database", SourceID: fact.Binding.SourceID, Version: fact.Binding.LogicalVersion}
+	for _, key := range []string{"dsn", "ca", "password", "denied"} {
+		q := base
+		q.Key = key
+		request.Queries = append(request.Queries, q)
+	}
+	checks, reads, observations := 0, 0, 0
+	a.declaration = declarationDecision(func(_ context.Context, got referencemeta.DatabaseDeclarationCheck) ([]service.BindingResult, error) {
+		checks++
+		if !reflect.DeepEqual(got, request) {
+			t.Fatal("the original actor or selector batch changed")
+		}
+		results := make([]service.BindingResult, len(got.Queries))
+		for i, query := range got.Queries {
+			results[i] = service.BindingResult{Query: query, Available: query.Key != "denied"}
+		}
+		return results, nil
+	})
+	a.find = func(_ context.Context, scope Scope, source, version string) (Publication, error) {
+		reads++
+		if checks != 1 || scope != a.scope || source != fact.Binding.SourceID || version != fact.Binding.LogicalVersion {
+			t.Fatal("the registry was read outside an authorized exact logical version")
+		}
+		return fact, nil
+	}
+	a.observe = func(_ context.Context, pub Publication) (DatabaseBindingObservation, error) {
+		observations++
+		if pub != fact {
+			t.Fatal("live lookup was outside the exact published occurrence")
+		}
+		return liveMetadata(pub), nil
+	}
+	got, err := a.CheckDatabaseDeclarations(t.Context(), request)
+	if err != nil || len(got) != 4 || !got[0].Available || !got[1].Available || got[2].Available || got[3].Available || reads != 1 || observations != 1 {
+		t.Fatalf("declaration result or request-scoped deduplication is wrong: %v %v reads=%d observations=%d", got, err, reads, observations)
+	}
+	request.Queries[0].Address.EnvironmentID = "different"
+	got, err = a.CheckDatabaseDeclarations(t.Context(), request)
+	if err != nil || checks != 1 || reads != 1 || slices.ContainsFunc(got, func(result service.BindingResult) bool { return result.Available }) {
+		t.Fatal("a foreign declaration reached the policy or the registry")
+	}
+}
+
+func TestDatabaseMetadataRequiresCompleteCurrentWorkloadApproval(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		change     func(*DatabaseWorkloadApproval)
+		changeLive func(*DatabaseBindingObservation)
+		want       int
+		wantErr    bool
+		reads      int
+		observed   int
+	}{
+		{name: "complete exact approval", want: 2, reads: 1, observed: 1},
+		{name: "denied", change: func(p *DatabaseWorkloadApproval) { p.Slots = nil }},
+		{name: "only one slot", change: func(p *DatabaseWorkloadApproval) { p.Slots = p.Slots[:1] }, wantErr: true},
+		{name: "foreign peer identity in approval", change: func(p *DatabaseWorkloadApproval) { p.ClientID = "different" }, wantErr: true},
+		{name: "different launch digest", change: func(p *DatabaseWorkloadApproval) { p.Scope.LaunchPlanDigest = "sha256:" + strings.Repeat("b", 64) }, wantErr: true},
+		{name: "previous assignment", change: func(p *DatabaseWorkloadApproval) { p.Scope.AssignmentGeneration = "1" }, wantErr: true},
+		{name: "outdated observation", change: func(p *DatabaseWorkloadApproval) { p.MeasuredAt = p.MeasuredAt.Add(-time.Minute) }, wantErr: true},
+		{name: "expired approval", change: func(p *DatabaseWorkloadApproval) { p.ExpiresAt = p.MeasuredAt }, wantErr: true},
+		{name: "different physical version", change: func(p *DatabaseWorkloadApproval) { p.Slots[1].Reference.Version = "2" }, reads: 1},
+		{name: "duplicate slot", change: func(p *DatabaseWorkloadApproval) { p.Slots[1] = p.Slots[0] }, wantErr: true},
+		{name: "deleted physical record", changeLive: func(p *DatabaseBindingObservation) { p.Fields = nil }, reads: 1, observed: 1},
+		{name: "wrong physical record observed", changeLive: func(p *DatabaseBindingObservation) { p.Reference.Version = "2" }, reads: 1, observed: 1, wantErr: true},
+		{name: "expired live metadata", changeLive: func(p *DatabaseBindingObservation) { p.ExpiresAt = p.MeasuredAt }, reads: 1, observed: 1, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, fact := metadataFixture()
+			scope := workloaddelivery.Scope{InstallationID: a.scope.InstallationID, AccountID: a.scope.Address.AccountID,
+				ProjectID: a.scope.Address.ProjectID, ApplicationID: a.scope.Address.ApplicationID,
+				EnvironmentID: a.scope.Address.EnvironmentID, VaultNamespace: a.vault.Namespace,
+				AssignmentGeneration: "2", Revision: "3", LaunchPlanDigest: "sha256:" + strings.Repeat("a", 64)}
+			query := referencemeta.DatabaseWorkloadQuery{Scope: scope, ServiceAccountID: "app", ClientID: "launcher"}
+			for _, key := range []string{"dsn", "ca"} {
+				query.Selectors = append(query.Selectors, referencemeta.DatabaseWorkloadSelector{
+					Slot: strings.ToUpper(key), SourceID: fact.Binding.SourceID, Version: fact.Binding.LogicalVersion, Key: key})
+			}
+			request := referencemeta.DatabaseWorkloadCheck{Query: query, Peer: referencemeta.DatabaseOwnerPeer{Role: referencemeta.DatabaseVerifierRole}}
+			a.workload = func(_ context.Context, check referencemeta.DatabaseWorkloadCheck) (DatabaseWorkloadApproval, error) {
+				if !reflect.DeepEqual(check, request) {
+					t.Fatal("the workload identity or slot batch changed")
+				}
+				now := time.Now().UTC()
+				approval := DatabaseWorkloadApproval{Scope: scope, ServiceAccountID: query.ServiceAccountID, ClientID: query.ClientID,
+					MeasuredAt: now, ExpiresAt: now.Add(time.Second), Vault: fact.Vault, Slots: []ApprovedDatabaseSlot{
+						{Selector: query.Selectors[1], Reference: fact.Binding.Reference},
+						{Selector: query.Selectors[0], Reference: fact.Binding.Reference},
+					}}
+				if tc.change != nil {
+					tc.change(&approval)
+				}
+				return approval, nil
+			}
+			reads, observed := 0, 0
+			a.find = func(_ context.Context, scope Scope, source, version string) (Publication, error) {
+				reads++
+				if scope != a.scope || source != fact.Binding.SourceID || version != fact.Binding.LogicalVersion {
+					t.Fatal("registry read used a different logical version")
+				}
+				return fact, nil
+			}
+			a.observe = func(_ context.Context, pub Publication) (DatabaseBindingObservation, error) {
+				observed++
+				observation := liveMetadata(pub)
+				if tc.changeLive != nil {
+					tc.changeLive(&observation)
+				}
+				return observation, nil
+			}
+			got, err := a.ReadApprovedDatabaseBindings(t.Context(), request)
+			if len(got.Bindings) != tc.want || reads != tc.reads || observed != tc.observed || errors.Is(err, ErrUnavailable) != tc.wantErr || (!tc.wantErr && err != nil) {
+				t.Fatalf("unexpected bounded workload result: %v %v reads=%d observations=%d", got, err, reads, observed)
+			}
+			for i, binding := range got.Bindings {
+				if binding.Selector != query.Selectors[i] || binding.Vault != fact.Vault || binding.Reference != fact.Binding.Reference ||
+					binding.SourceRevision != fact.SourceRevision || binding.SourceDigest != fact.SourceDigest {
+					t.Fatalf("unexpected binding at index %d", i)
+				}
+			}
+		})
+	}
+}

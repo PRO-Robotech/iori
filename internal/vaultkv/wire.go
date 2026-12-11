@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gowebpki/jcs"
@@ -203,6 +204,79 @@ func DecodeWorkloadValues(raw []byte, version string, keys []string) (map[string
 		values[key] = *value
 	}
 	return values, nil
+}
+
+// DecodeOpenBaoVersionSubkeys returns the selected null-leaf field names and
+// a future scheduled deletion, if present. A native 404 with the exact
+// version's deletion or destruction metadata is a confirmed absence. An
+// unqualified 404 cannot establish absence, even if its errors array is empty.
+func DecodeOpenBaoVersionSubkeys(raw []byte, status int, version string, keys []string, observedAt time.Time) ([]string, time.Time, error) {
+	var zero time.Time
+	physical, err := strconv.ParseInt(version, 10, 64)
+	if err != nil || physical <= 0 || strconv.FormatInt(physical, 10) != version || observedAt.IsZero() || len(keys) == 0 {
+		return nil, zero, ErrUnavailable
+	}
+	reply, ok := decodeObject(raw)
+	if !ok || hasAuthResponse(reply) || reply["errors"] != nil ||
+		(reply["wrap_info"] != nil && !bytes.Equal(reply["wrap_info"], []byte("null"))) {
+		return nil, zero, ErrUnavailable
+	}
+	var warnings []string
+	if raw := reply["warnings"]; raw != nil && (json.Unmarshal(raw, &warnings) != nil || len(warnings) != 0) {
+		return nil, zero, ErrUnavailable
+	}
+	data, ok := decodeObject(reply["data"])
+	if !ok || len(data) != 2 || data["subkeys"] == nil {
+		return nil, zero, ErrUnavailable
+	}
+	metadata, ok := decodeObject(data["metadata"])
+	if !ok || !bytes.Equal(metadata["version"], []byte(version)) ||
+		(!bytes.Equal(metadata["destroyed"], []byte("true")) && !bytes.Equal(metadata["destroyed"], []byte("false"))) {
+		return nil, zero, ErrUnavailable
+	}
+	var created, deletion *string
+	if json.Unmarshal(metadata["created_time"], &created) != nil || created == nil ||
+		json.Unmarshal(metadata["deletion_time"], &deletion) != nil || deletion == nil {
+		return nil, zero, ErrUnavailable
+	}
+	createdAt, err := time.Parse(time.RFC3339Nano, *created)
+	if err != nil || createdAt.IsZero() {
+		return nil, zero, ErrUnavailable
+	}
+	var deletionTime time.Time
+	if *deletion != "" {
+		deletionTime, err = time.Parse(time.RFC3339Nano, *deletion)
+		if err != nil || deletionTime.Before(createdAt) {
+			return nil, zero, ErrUnavailable
+		}
+	}
+	missing := bytes.Equal(metadata["destroyed"], []byte("true")) ||
+		(!deletionTime.IsZero() && !observedAt.Before(deletionTime))
+	if status == http.StatusNotFound && missing && bytes.Equal(data["subkeys"], []byte("null")) {
+		return nil, zero, nil
+	}
+	if status != http.StatusOK || missing {
+		return nil, zero, ErrUnavailable
+	}
+	subkeys, ok := decodeObject(data["subkeys"])
+	if !ok {
+		return nil, zero, ErrUnavailable
+	}
+	for _, leaf := range subkeys {
+		if !bytes.Equal(leaf, []byte("null")) {
+			return nil, zero, ErrUnavailable
+		}
+	}
+	fields := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if !vaultinput.ValidKey(key) {
+			return nil, zero, ErrUnavailable
+		}
+		if subkeys[key] != nil {
+			fields = append(fields, key)
+		}
+	}
+	return fields, deletionTime, nil
 }
 
 func readSubkeys(reply jsonObject) (map[string]struct{}, string, error) {
