@@ -5,6 +5,7 @@ package dborderbridge
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"slices"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/dborderproof"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
@@ -103,6 +105,67 @@ func TestDatabaseOrderRequiresCurrentExactAdmission(t *testing.T) {
 	if _, err := NewAdmittedOrderCoordinator(config); !errors.Is(err, dborderowner.ErrDenied) {
 		t.Fatalf("accepted a foreign controller client: %v", err)
 	}
+}
+
+func TestAdmitOrderReturnsConfirmedAdmissionWithoutEffects(t *testing.T) {
+	for _, scenario := range []string{"confirmed", "lost WAL confirmation"} {
+		t.Run(scenario, func(t *testing.T) {
+			bridge, f := newBridgeFixture(t)
+			settings := dborderproof.Settings{Scope: f.scope, Audience: "database-owner", ControllerSubjectID: "service_account:" + f.controller,
+				CNPGWriter:    dborderproof.Principal{Name: "system:serviceaccount:db-infra:writer", UID: f.resources.DatabaseUID},
+				BindingWriter: dborderproof.Principal{Name: "broker", UID: f.resources.RuntimeRoleUID},
+				ClusterID:     bridge.config.ClusterID, NamespaceUID: bridge.config.NamespaceUID, Vault: bridge.config.Vault}
+			key := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
+			checks := dborderproof.Checks{Admission: func(context.Context, dborderowner.Admission) (bool, time.Time, error) {
+				return true, time.Now().Add(15 * time.Second), nil
+			}}
+			signer, err := dborderproof.NewSigner(settings, dborderproof.AdmissionRole,
+				dborderproof.SigningKey{Issuer: "provider", KeyID: "admission", PrivateKey: key}, checks)
+			if err != nil {
+				t.Fatal(err)
+			}
+			verifier, err := dborderproof.NewVerifier(settings, map[dborderproof.Role]dborderproof.VerificationKey{
+				dborderproof.AdmissionRole: {Issuer: "provider", KeyID: "admission", PublicKey: key.Public().(ed25519.PublicKey)},
+			}, checks)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.admissionSigner, f.admissionVerifier = signer, verifier
+			if scenario == "lost WAL confirmation" {
+				f.loseWrite = "accept"
+				f.admitOrder(t, bridge, dborderowner.ErrUnavailable)
+			} else if accepted := f.admitOrder(t, bridge, nil); accepted != f.order.Accepted || accepted.DecisionID != bridgeDecision {
+				t.Fatalf("unexpected confirmed admission: %+v", accepted)
+			}
+			f.assertCalls(t, "target", "find", "admit", "target", "accept")
+
+			f.findErr = dborderowner.ErrUnavailable
+			f.admitOrder(t, bridge, dborderowner.ErrUnavailable)
+			f.assertCalls(t, "target", "find")
+			f.findErr = nil
+			if replay := f.admitOrder(t, bridge, nil); replay != f.order.Accepted || replay.AttemptID != bridgeAttempt {
+				t.Fatalf("replay did not return the original WAL-confirmed admission: %+v", replay)
+			}
+			f.assertCalls(t, "target", "find")
+		})
+	}
+}
+
+func TestAdmitOrderRejectsSpecChangeDuringDecision(t *testing.T) {
+	bridge, f := newBridgeFixture(t)
+	f.alterAdmission = func(*dborderowner.Admission) {
+		current := f.target.Current
+		current.Spec.Components[0].ReadinessProbe.Path = "/changed"
+		normalized, err := spec.NormalizeV1(current.Spec, current.NormalizationVersion)
+		if err != nil {
+			t.Fatal(err)
+		}
+		current.Spec, current.SpecDigest = normalized.Spec, normalized.Digest
+		current.Revision++
+		f.target.Target.Revision = proto.Int64(current.Revision)
+	}
+	f.admitOrder(t, bridge, dborderowner.ErrConflict)
+	f.assertCalls(t, "target", "find", "admit", "target")
 }
 
 func TestDatabaseOrderReplaysAcrossTargetUpdates(t *testing.T) {
@@ -226,6 +289,9 @@ type bridgeFixture struct {
 	physicalCreates      int
 	physicalPublications int
 	admissionErr         error
+	findErr              error
+	admissionSigner      *dborderproof.Signer
+	admissionVerifier    *dborderproof.Verifier
 	alterAdmission       func(*dborderowner.Admission)
 	alterResource        func(*ResourceReport)
 	alterBinding         func(*PublicationReport)
@@ -277,7 +343,7 @@ func (f *bridgeFixture) GetTarget(context.Context, string) (*ioriv1.ControllerTa
 	return proto.CloneOf(f.target), f.targetErr
 }
 
-func (f *bridgeFixture) Admit(_ context.Context, source SourceOrder) (dborderowner.Admission, []byte, error) {
+func (f *bridgeFixture) Admit(ctx context.Context, source SourceOrder) (dborderowner.Admission, []byte, error) {
 	f.calls = append(f.calls, "admit")
 	admission := dborderowner.Admission{Key: source.Key, Class: source.Class, ControllerSubjectID: source.ControllerSubjectID,
 		AssignmentGeneration: source.AssignmentGeneration, SpecRevision: source.SpecRevision, SpecDigest: source.SpecDigest,
@@ -285,11 +351,18 @@ func (f *bridgeFixture) Admit(_ context.Context, source SourceOrder) (dborderown
 	if f.alterAdmission != nil {
 		f.alterAdmission(&admission)
 	}
+	if f.admissionSigner != nil {
+		proof, err := f.admissionSigner.SignAdmission(ctx, admission)
+		return admission, proof, err
+	}
 	return admission, []byte("signed order"), f.admissionErr
 }
 
 func (f *bridgeFixture) Find(context.Context, dborderowner.Key) (dborderowner.Order, error) {
 	f.calls = append(f.calls, "find")
+	if f.findErr != nil {
+		return dborderowner.Order{}, f.findErr
+	}
 	if f.order.Accepted.AttemptID == "" {
 		return dborderowner.Order{}, dborderowner.ErrNotFound
 	}
@@ -301,8 +374,14 @@ func (f *bridgeFixture) ExpectedBinding(dborderowner.Key) (dborderowner.Binding,
 	return f.binding, nil
 }
 
-func (f *bridgeFixture) Accept(_ context.Context, admission dborderowner.Admission, _ []byte) (dborderowner.AcceptedOrder, error) {
+func (f *bridgeFixture) Accept(ctx context.Context, admission dborderowner.Admission, proof []byte) (dborderowner.AcceptedOrder, error) {
 	f.calls = append(f.calls, "accept")
+	if f.admissionVerifier != nil {
+		verified, err := f.admissionVerifier.VerifyAdmission(ctx, admission, proof)
+		if err != nil || !time.Now().Before(verified.ValidUntil) {
+			return dborderowner.AcceptedOrder{}, dborderowner.ErrDenied
+		}
+	}
 	f.order.Accepted = dborderowner.AcceptedOrder{Admission: admission, AcceptedAt: time.Unix(1, 0), EvidenceDigest: bridgeDigest}
 	if f.loseWrite == "accept" {
 		return dborderowner.AcceptedOrder{}, dborderowner.ErrUnavailable
@@ -380,6 +459,15 @@ func (f *bridgeFixture) reconcile(t *testing.T, bridge *Coordinator, want error)
 		t.Fatalf("reconciliation got %+v and %v, want error %v", result, err, want)
 	}
 	return result
+}
+
+func (f *bridgeFixture) admitOrder(t *testing.T, bridge *Coordinator, want error) dborderowner.AcceptedOrder {
+	t.Helper()
+	accepted, err := bridge.AdmitOrder(t.Context(), "primary")
+	if !errors.Is(err, want) || (want != nil && accepted != (dborderowner.AcceptedOrder{})) {
+		t.Fatalf("admission got %+v and %v, want error %v", accepted, err, want)
+	}
+	return accepted
 }
 
 func (f *bridgeFixture) assertCalls(t *testing.T, want ...string) {

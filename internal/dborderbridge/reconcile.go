@@ -16,6 +16,7 @@ import (
 )
 
 // Registry persists independently verified evidence in the external owner.
+// Find and Accept return only WAL-confirmed order state.
 type Registry interface {
 	Find(context.Context, dborderowner.Key) (dborderowner.Order, error)
 	Accept(context.Context, dborderowner.Admission, []byte) (dborderowner.AcceptedOrder, error)
@@ -109,25 +110,40 @@ type Result struct {
 // Reconcile advances one authorized order. An ambiguous write ends this pass.
 // The next pass reads the confirmed registry before it selects a phase.
 func (c *Coordinator) Reconcile(ctx context.Context, requestID string) (Result, error) {
-	source, err := c.readOrderSource(ctx, requestID)
+	order, err := c.findOrAdmit(ctx, requestID)
 	if err != nil {
 		return Result{}, err
 	}
+	return c.reconcileAccepted(ctx, order)
+}
+
+// AdmitOrder returns the durable admission for provider qualification. It
+// verifies the current declaration and leaves effect execution to Reconcile.
+func (c *Coordinator) AdmitOrder(ctx context.Context, requestID string) (dborderowner.AcceptedOrder, error) {
+	order, err := c.findOrAdmit(ctx, requestID)
+	return order.Accepted, err
+}
+
+func (c *Coordinator) findOrAdmit(ctx context.Context, requestID string) (dborderowner.Order, error) {
+	source, err := c.readOrderSource(ctx, requestID)
+	if err != nil {
+		return dborderowner.Order{}, err
+	}
 	order, err := c.config.Registry.Find(ctx, source.Key)
 	if ctx.Err() != nil {
-		return Result{}, dborderowner.ErrUnavailable
+		return dborderowner.Order{}, dborderowner.ErrUnavailable
 	}
 	if errors.Is(err, dborderowner.ErrNotFound) {
 		saved, acceptErr := c.accept(ctx, source)
 		order, err = dborderowner.Order{Accepted: saved}, acceptErr
 	}
 	if err != nil || ctx.Err() != nil {
-		return Result{}, safeError(err)
+		return dborderowner.Order{}, safeError(err)
 	}
 	if !matchesAccepted(source, order.Accepted) {
-		return Result{}, dborderowner.ErrConflict
+		return dborderowner.Order{}, dborderowner.ErrConflict
 	}
-	return c.reconcileAccepted(ctx, order)
+	return order, nil
 }
 
 func (c *Coordinator) accept(ctx context.Context, source SourceOrder) (dborderowner.AcceptedOrder, error) {
