@@ -1,0 +1,159 @@
+-- Copyright (c) PRO-Robotech
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Install in the database owner's database. The operator creates and grants
+-- the restricted NOLOGIN group iori_db_order_runtime to the owner's login.
+BEGIN;
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+DO $roles$
+BEGIN
+    IF NOT EXISTS (
+        SELECT FROM pg_catalog.pg_roles
+        WHERE rolname = 'iori_db_order_runtime'
+            AND NOT (rolcanlogin OR rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)
+    ) THEN
+        RAISE EXCEPTION 'a restricted iori_db_order_runtime group is required';
+    END IF;
+END
+$roles$;
+
+CREATE SCHEMA iori_db_order;
+
+-- An operator enrolls a dedicated runtime login by its current pg_roles OID
+-- and name. Rotation creates a new login and enrollment; dropping/reusing a
+-- login name does not inherit the old scope.
+CREATE TABLE iori_db_order.runtime_scopes (
+    login_oid oid PRIMARY KEY,
+    login_name name NOT NULL UNIQUE,
+    installation_id text COLLATE "C" NOT NULL,
+    account_id text COLLATE "C" NOT NULL,
+    project_id text COLLATE "C" NOT NULL,
+    application_id text COLLATE "C" NOT NULL,
+    environment_id text COLLATE "C" NOT NULL
+);
+
+CREATE FUNCTION iori_db_order.protect_scope_enrollment() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+AS $immutable$
+BEGIN
+    RAISE check_violation USING MESSAGE = 'database order runtime scope enrollments are immutable';
+END
+$immutable$;
+CREATE TRIGGER protect_scope_enrollment BEFORE UPDATE OR DELETE ON iori_db_order.runtime_scopes
+    FOR EACH ROW EXECUTE FUNCTION iori_db_order.protect_scope_enrollment();
+ALTER TABLE iori_db_order.runtime_scopes ENABLE ALWAYS TRIGGER protect_scope_enrollment;
+
+CREATE FUNCTION iori_db_order.scope_matches(text, text, text, text, text) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $scope$
+    SELECT EXISTS (
+        SELECT FROM iori_db_order.runtime_scopes AS enrolled
+        JOIN pg_catalog.pg_roles AS login ON login.oid = enrolled.login_oid AND login.rolname = enrolled.login_name
+        WHERE login.rolname = session_user AND login.rolcanlogin
+            AND (enrolled.installation_id, enrolled.account_id, enrolled.project_id, enrolled.application_id, enrolled.environment_id)
+                = ($1, $2, $3, $4, $5)
+    );
+$scope$;
+
+CREATE TABLE iori_db_order.orders (
+    installation_id text COLLATE "C" NOT NULL CHECK (installation_id ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'),
+    account_id text COLLATE "C" NOT NULL CHECK (account_id ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'),
+    project_id text COLLATE "C" NOT NULL CHECK (project_id ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'),
+    application_id text COLLATE "C" NOT NULL CHECK (application_id ~ '^iap-[0-9a-hjkmnp-tv-z]{17}$'),
+    environment_id text COLLATE "C" NOT NULL CHECK (environment_id ~ '^ien-[0-9a-hjkmnp-tv-z]{17}$'),
+    request_id text COLLATE "C" NOT NULL CHECK (request_id ~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'),
+    class text COLLATE "C" NOT NULL CHECK (class = 'postgres-small'),
+    attempt_id uuid NOT NULL,
+    decision_id uuid NOT NULL,
+    controller_subject_id text COLLATE "C" NOT NULL CHECK (controller_subject_id ~ '^service_account:[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'),
+    assignment_generation bigint NOT NULL CHECK (assignment_generation > 0),
+    spec_revision bigint NOT NULL CHECK (spec_revision > 0),
+    spec_digest text COLLATE "C" NOT NULL CHECK (spec_digest ~ '^sha256:[0-9a-f]{64}$'),
+    targets_digest text COLLATE "C" NOT NULL CHECK (targets_digest ~ '^sha256:[0-9a-f]{64}$'),
+    evidence_digest text COLLATE "C" NOT NULL CHECK (evidence_digest ~ '^sha256:[0-9a-f]{64}$'),
+    accepted_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (installation_id, account_id, project_id, application_id, environment_id, request_id),
+    UNIQUE (installation_id, attempt_id),
+    UNIQUE (installation_id, decision_id),
+    UNIQUE (installation_id, account_id, project_id, application_id, environment_id, attempt_id)
+);
+
+CREATE TABLE iori_db_order.resources (
+    installation_id text COLLATE "C" NOT NULL,
+    account_id text COLLATE "C" NOT NULL,
+    project_id text COLLATE "C" NOT NULL,
+    application_id text COLLATE "C" NOT NULL,
+    environment_id text COLLATE "C" NOT NULL,
+    attempt_id uuid NOT NULL,
+    cluster_id text COLLATE "C" NOT NULL CHECK (cluster_id ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'),
+    namespace_uid uuid NOT NULL,
+    database_cluster_uid uuid NOT NULL,
+    database_uid uuid NOT NULL,
+    runtime_role_uid uuid NOT NULL,
+    evidence_digest text COLLATE "C" NOT NULL CHECK (evidence_digest ~ '^sha256:[0-9a-f]{64}$'),
+    PRIMARY KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id),
+    FOREIGN KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id)
+        REFERENCES iori_db_order.orders (installation_id, account_id, project_id, application_id, environment_id, attempt_id),
+    UNIQUE (installation_id, cluster_id, database_cluster_uid),
+    UNIQUE (installation_id, cluster_id, database_uid),
+    UNIQUE (installation_id, cluster_id, runtime_role_uid),
+    CHECK (database_cluster_uid <> database_uid AND database_cluster_uid <> runtime_role_uid AND database_uid <> runtime_role_uid)
+);
+
+CREATE TABLE iori_db_order.publications (
+    installation_id text COLLATE "C" NOT NULL,
+    account_id text COLLATE "C" NOT NULL,
+    project_id text COLLATE "C" NOT NULL,
+    application_id text COLLATE "C" NOT NULL,
+    environment_id text COLLATE "C" NOT NULL,
+    attempt_id uuid NOT NULL,
+    source_id text COLLATE "C" NOT NULL CHECK (source_id ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'),
+    logical_version text COLLATE "C" NOT NULL CHECK (logical_version = 'initial'),
+    vault_origin text COLLATE "C" NOT NULL CHECK (octet_length(vault_origin) BETWEEN 1 AND 2048),
+    vault_namespace text COLLATE "C" NOT NULL CHECK (octet_length(vault_namespace) <= 1024),
+    vault_kv_mount text COLLATE "C" NOT NULL CHECK (octet_length(vault_kv_mount) BETWEEN 1 AND 1024),
+    vault_path text COLLATE "C" NOT NULL CHECK (octet_length(vault_path) BETWEEN 1 AND 2048),
+    kv_version bigint NOT NULL CHECK (kv_version = 1),
+    evidence_digest text COLLATE "C" NOT NULL CHECK (evidence_digest ~ '^sha256:[0-9a-f]{64}$'),
+    published_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id),
+    FOREIGN KEY (installation_id, account_id, project_id, application_id, environment_id, attempt_id)
+        REFERENCES iori_db_order.resources (installation_id, account_id, project_id, application_id, environment_id, attempt_id),
+    UNIQUE (installation_id, source_id),
+    UNIQUE (installation_id, vault_origin, vault_namespace, vault_path, kv_version),
+    CHECK (octet_length(vault_origin) + octet_length(vault_namespace) + octet_length(vault_path) <= 1024)
+);
+
+ALTER TABLE iori_db_order.orders ENABLE ROW LEVEL SECURITY;
+ALTER TABLE iori_db_order.orders FORCE ROW LEVEL SECURITY;
+ALTER TABLE iori_db_order.resources ENABLE ROW LEVEL SECURITY;
+ALTER TABLE iori_db_order.resources FORCE ROW LEVEL SECURITY;
+ALTER TABLE iori_db_order.publications ENABLE ROW LEVEL SECURITY;
+ALTER TABLE iori_db_order.publications FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY scoped_runtime ON iori_db_order.orders TO iori_db_order_runtime
+    USING (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id))
+    WITH CHECK (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id));
+CREATE POLICY scoped_runtime ON iori_db_order.resources TO iori_db_order_runtime
+    USING (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id))
+    WITH CHECK (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id));
+CREATE POLICY scoped_runtime ON iori_db_order.publications TO iori_db_order_runtime
+    USING (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id))
+    WITH CHECK (iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id));
+
+REVOKE ALL ON SCHEMA iori_db_order FROM PUBLIC, iori_db_order_runtime;
+REVOKE ALL ON ALL TABLES IN SCHEMA iori_db_order FROM PUBLIC, iori_db_order_runtime;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA iori_db_order FROM PUBLIC, iori_db_order_runtime;
+GRANT USAGE ON SCHEMA iori_db_order TO iori_db_order_runtime;
+GRANT EXECUTE ON FUNCTION iori_db_order.scope_matches(text, text, text, text, text) TO iori_db_order_runtime;
+GRANT SELECT ON iori_db_order.orders, iori_db_order.resources, iori_db_order.publications TO iori_db_order_runtime;
+GRANT INSERT (installation_id, account_id, project_id, application_id, environment_id, request_id,
+    class, attempt_id, decision_id, controller_subject_id, assignment_generation, spec_revision, spec_digest, targets_digest, evidence_digest)
+    ON iori_db_order.orders TO iori_db_order_runtime;
+GRANT INSERT ON iori_db_order.resources TO iori_db_order_runtime;
+GRANT INSERT (installation_id, account_id, project_id, application_id, environment_id, attempt_id,
+    source_id, logical_version, vault_origin, vault_namespace, vault_kv_mount, vault_path, kv_version, evidence_digest)
+    ON iori_db_order.publications TO iori_db_order_runtime;
+
+COMMIT;
