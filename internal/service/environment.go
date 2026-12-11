@@ -34,6 +34,7 @@ import (
 const (
 	readEnvironment = "v_readenvironment"
 	writeSpec       = "v_writespec"
+	requestDatabase = "v_requestdatabase"
 )
 
 var (
@@ -66,7 +67,7 @@ type SpecRules struct {
 	CurrentVersion     int64
 	Normalize          func(*ioriv1.ApplicationSpec, int64) (spec.Normalized, error)
 	SelectWriteVersion func(*ioriv1.ApplicationSpec) int64
-	CanRequestDatabase func(access.Actor, store.Address, string) bool
+	OffersDatabase     func(store.Address, string) bool
 }
 
 func (r SpecRules) writeVersion(input *ioriv1.ApplicationSpec) int64 {
@@ -296,7 +297,7 @@ func (s *Service) ValidateSpec(ctx context.Context, request *ioriv1.ValidateSpec
 		if err != nil {
 			return nil, storageError(err)
 		}
-		if err := s.checkDatabaseRequests(caller.actor, env.Address, current, orders); err != nil {
+		if err := s.authorizeDatabaseRequests(ctx, caller.actor, env.Address, current, orders); err != nil {
 			if errors.Is(err, store.ErrDatabaseRequestsImmutable) {
 				return nil, databaseRequestsImmutable("")
 			}
@@ -349,10 +350,29 @@ func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRe
 	}
 
 	proposed, orders, prepareErr := s.prepare(ctx, caller.actor, env, input)
+	var orderErr error
+	if prepareErr == nil && len(orders) != 0 {
+		// Read the exact CAS base before asking Kaname. The write transaction
+		// uses this result only if its locked head still has that revision.
+		observed, current, err := s.repo.ReadEnvironment(ctx, env.Address)
+		switch {
+		case err != nil:
+			orderErr = storageError(err)
+		case !observed.Confirmed || observed.Address != env.Address:
+			orderErr = apierror.Dependency()
+		case databaseRequestBase(current) != proposed.ExpectedRevision:
+			orderErr = store.ErrRevisionConflict
+		default:
+			orderErr = s.authorizeDatabaseRequests(ctx, caller.actor, env.Address, current, orders)
+		}
+	}
 	// A dependency can reject the caller after initial authorization. A
 	// receipt committed by another attempt cannot override that rejection.
 	if status.Code(prepareErr) == codes.Unauthenticated {
 		return nil, prepareErr
+	}
+	if status.Code(orderErr) == codes.Unauthenticated {
+		return nil, orderErr
 	}
 	kind, _, _ := strings.Cut(caller.actor.SubjectID, ":")
 	receipt, err := s.repo.Replace(ctx, store.ReplaceRequest{
@@ -365,13 +385,12 @@ func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRe
 		if currentReceipt != nil {
 			return store.Decision{}, s.compareReceipt(env.Address, input, currentReceipt)
 		}
-		if prepareErr == nil {
-			var revision int64
-			if current != nil {
-				revision = current.Revision
+		if prepareErr == nil && proposed.ExpectedRevision == databaseRequestBase(current) {
+			if orderErr != nil {
+				return store.Decision{}, orderErr
 			}
-			if proposed.ExpectedRevision == revision {
-				if err := s.checkDatabaseRequests(caller.actor, env.Address, current, orders); err != nil {
+			if len(orders) == 0 {
+				if _, err := appendedDatabaseRequests(current, orders); err != nil {
 					return store.Decision{}, err
 				}
 			}
@@ -383,6 +402,9 @@ func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRe
 			// The receipt lookup remains mandatory to recover a concurrent
 			// commit. A spent request budget cannot yield such a receipt.
 			return nil, prepareErr
+		}
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) && apierror.SourceOf(orderErr) != "" {
+			return nil, orderErr
 		}
 		var binding *store.VaultBindingUnavailableError
 		if errors.As(err, &binding) {
@@ -439,26 +461,55 @@ func (s *Service) prepare(ctx context.Context, actor access.Actor, env store.Env
 	}, normalized.Spec.GetDatabaseRequests(), nil
 }
 
-func (s *Service) checkDatabaseRequests(actor access.Actor, address store.Address, current *store.Snapshot, orders []*ioriv1.DatabaseRequest) error {
+func databaseRequestBase(current *store.Snapshot) int64 {
+	if current == nil {
+		return 0
+	}
+	return current.Revision
+}
+
+func appendedDatabaseRequests(current *store.Snapshot, orders []*ioriv1.DatabaseRequest) ([]*ioriv1.DatabaseRequest, error) {
 	var saved []*ioriv1.DatabaseRequest
 	if current != nil && current.NormalizationVersion >= spec.Version4 {
 		var declaration ioriv1.ApplicationSpec
 		if current.NormalizationVersion != spec.Version4 || protojson.Unmarshal(current.Spec, &declaration) != nil ||
 			declaration.GetSchemaVersion() != "2" || len(declaration.GetDatabaseRequests()) == 0 {
-			return apierror.Dependency()
+			return nil, apierror.Dependency()
 		}
 		saved = declaration.GetDatabaseRequests()
 	}
 	for _, existing := range saved {
 		if !slices.ContainsFunc(orders, func(order *ioriv1.DatabaseRequest) bool { return proto.Equal(order, existing) }) {
-			return store.ErrDatabaseRequestsImmutable
+			return nil, store.ErrDatabaseRequestsImmutable
 		}
 	}
+	var added []*ioriv1.DatabaseRequest
 	for _, order := range orders {
-		if !slices.ContainsFunc(saved, func(existing *ioriv1.DatabaseRequest) bool { return proto.Equal(existing, order) }) &&
-			(s.rules.CanRequestDatabase == nil || !s.rules.CanRequestDatabase(actor, address, order.GetClass())) {
+		if !slices.ContainsFunc(saved, func(existing *ioriv1.DatabaseRequest) bool { return proto.Equal(existing, order) }) {
+			added = append(added, order)
+		}
+	}
+	return added, nil
+}
+
+func (s *Service) authorizeDatabaseRequests(ctx context.Context, actor access.Actor, address store.Address,
+	current *store.Snapshot, orders []*ioriv1.DatabaseRequest,
+) error {
+	added, err := appendedDatabaseRequests(current, orders)
+	if err != nil || len(added) == 0 {
+		return err
+	}
+	for _, order := range added {
+		if s.rules.OffersDatabase == nil || !s.rules.OffersDatabase(address, order.GetClass()) {
 			return apierror.Forbidden()
 		}
+	}
+	allowed, err := s.authority.Check(ctx, actor, "iori_environment:"+address.EnvironmentID, requestDatabase)
+	if err != nil {
+		return authorityErrorFrom(err, apierror.SourceKaname)
+	}
+	if !allowed {
+		return apierror.Forbidden()
 	}
 	return nil
 }

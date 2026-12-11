@@ -51,22 +51,25 @@ const (
 )
 
 type testAuthorities struct {
-	unavailableIdentity atomic.Bool
-	unavailableDecision atomic.Bool
-	unavailableRegister atomic.Bool
-	lateIdentityRefusal atomic.Bool
-	ciRead              atomic.Bool
-	denyWrite           atomic.Bool
-	unconfirmed         atomic.Bool
-	insufficientACR     atomic.Bool
-	unavailableManifest atomic.Bool
-	retirementFixture   atomic.Bool
-	unavailableWAL      atomic.Bool
-	manifestCalls       atomic.Int32
-	permissionCalls     atomic.Int32
-	registrationCalls   atomic.Int32
-	manifestGate        atomic.Pointer[manifestGate]
-	walGate             atomic.Pointer[walGate]
+	unavailableIdentity      atomic.Bool
+	unavailableDecision      atomic.Bool
+	unavailableRegister      atomic.Bool
+	lateIdentityRefusal      atomic.Bool
+	ciRead                   atomic.Bool
+	denyWrite                atomic.Bool
+	allowDatabaseOrder       atomic.Bool
+	unavailableDatabaseOrder atomic.Bool
+	databaseOrderChecks      atomic.Int32
+	unconfirmed              atomic.Bool
+	insufficientACR          atomic.Bool
+	unavailableManifest      atomic.Bool
+	retirementFixture        atomic.Bool
+	unavailableWAL           atomic.Bool
+	manifestCalls            atomic.Int32
+	permissionCalls          atomic.Int32
+	registrationCalls        atomic.Int32
+	manifestGate             atomic.Pointer[manifestGate]
+	walGate                  atomic.Pointer[walGate]
 }
 
 type manifestGate struct {
@@ -113,6 +116,12 @@ func (a *testAuthorities) Check(_ context.Context, actor access.Actor, object, r
 		return actor.SubjectID != ciSubject || a.ciRead.Load(), nil
 	case "v_writespec":
 		return !a.denyWrite.Load(), nil
+	case "v_requestdatabase":
+		a.databaseOrderChecks.Add(1)
+		if a.unavailableDatabaseOrder.Load() {
+			return false, access.ErrUnavailable
+		}
+		return a.allowDatabaseOrder.Load() && actor.SubjectID == "user:dl01" && actor.ClientID == "dl01" && actor.AccountID == "", nil
 	default:
 		return false, nil
 	}

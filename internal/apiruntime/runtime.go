@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
-	"strings"
 	"time"
 
 	"github.com/PRO-Robotech/corelib/db"
@@ -79,45 +78,37 @@ type Config struct {
 	ScopedObservationSlots   []apigrpc.ScopedObservationSlot
 	ScopedObservationGuards  []apiserver.ScopedObservationGuard
 	ProjectionMetadataSlots  []apiserver.ProjectionMetadataSlot
-	DatabaseRequests         []DatabaseRequestAccess
+	DatabaseRequests         []DatabaseRequestOffer
 }
 
-// DatabaseRequestAccess enrolls one authenticated requester for one offered
-// class in one exact Environment. An empty actor account matches only a token
-// without an active account claim.
-type DatabaseRequestAccess struct {
-	AccountID      string `json:"accountId"`
-	ProjectID      string `json:"projectId"`
-	ApplicationID  string `json:"applicationId"`
-	EnvironmentID  string `json:"environmentId"`
-	ActorSubjectID string `json:"actorSubjectId"`
-	ActorClientID  string `json:"actorClientId"`
-	ActorAccountID string `json:"actorAccountId,omitempty"`
-	Class          string `json:"class"`
+// DatabaseRequestOffer advertises one installed class in one exact Environment.
+type DatabaseRequestOffer struct {
+	AccountID     string `json:"accountId"`
+	ProjectID     string `json:"projectId"`
+	ApplicationID string `json:"applicationId"`
+	EnvironmentID string `json:"environmentId"`
+	Class         string `json:"class"`
 }
 
-func databaseRequestAccess(configured []DatabaseRequestAccess) (func(access.Actor, store.Address, string) bool, error) {
-	approved := make(map[DatabaseRequestAccess]struct{}, len(configured))
+func databaseRequestOffers(configured []DatabaseRequestOffer) (func(store.Address, string) bool, error) {
+	offers := make(map[DatabaseRequestOffer]struct{}, len(configured))
 	for _, entry := range configured {
-		kind, subject, _ := strings.Cut(entry.ActorSubjectID, ":")
-		if (kind != "user" && kind != "service_account") || !jwsv1.ValidID(subject) || !jwsv1.ValidID(entry.ActorClientID) ||
-			!jwsv1.ValidID(entry.AccountID) || !jwsv1.ValidID(entry.ProjectID) ||
+		if !jwsv1.ValidID(entry.AccountID) || !jwsv1.ValidID(entry.ProjectID) ||
 			!jwsv1.ValidApplicationID(entry.ApplicationID) || !jwsv1.ValidEnvironmentID(entry.EnvironmentID) ||
-			(entry.ActorAccountID != "" && entry.ActorAccountID != entry.AccountID) ||
-			(kind == "service_account" && entry.ActorAccountID == "") || entry.Class != spec.DatabaseClassPostgresSmall {
-			return nil, errors.New("database requests require an exact environment, requester and supported class")
+			entry.Class != spec.DatabaseClassPostgresSmall {
+			return nil, errors.New("database offers require an exact environment and supported class")
 		}
-		if _, duplicate := approved[entry]; duplicate {
-			return nil, errors.New("duplicate database request access enrollment")
+		if _, duplicate := offers[entry]; duplicate {
+			return nil, errors.New("duplicate database offer")
 		}
-		approved[entry] = struct{}{}
+		offers[entry] = struct{}{}
 	}
-	return func(actor access.Actor, address store.Address, class string) bool {
-		_, allowed := approved[DatabaseRequestAccess{
+	return func(address store.Address, class string) bool {
+		_, offered := offers[DatabaseRequestOffer{
 			AccountID: address.AccountID, ProjectID: address.ProjectID, ApplicationID: address.ApplicationID, EnvironmentID: address.EnvironmentID,
-			ActorSubjectID: actor.SubjectID, ActorClientID: actor.ClientID, ActorAccountID: actor.AccountID, Class: class,
+			Class: class,
 		}]
-		return allowed
+		return offered
 	}, nil
 }
 

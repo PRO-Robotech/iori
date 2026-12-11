@@ -54,6 +54,7 @@ type openAPIOperation struct {
 	DraftCreator  string `yaml:"x-kaname-draft-owner-relation"`
 	DraftSupport  string `yaml:"x-kaname-draft-support-relation"`
 	IncludeValues string `yaml:"x-kaname-include-values-action"`
+	DatabaseOrder string `yaml:"x-kaname-new-database-request-action"`
 }
 
 type openAPIDocument struct {
@@ -96,6 +97,9 @@ func TestIoriPublication(t *testing.T) {
 	module, err := modulecatalog.ParseCatalogPublicationDocument("iori", data, 1<<20)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if revision, declared := module.Revision(); !declared || revision != 2 {
+		t.Fatalf("expected Iori action catalog revision 2, got %d", revision)
 	}
 	rowset, err := modulecatalog.RowsOf(module)
 	if err != nil {
@@ -222,6 +226,9 @@ func checkOpenAPI(t *testing.T, policy policyDocument, api openAPIDocument) {
 		if contexts["item"].Action != "" && row.RPC != "kacho.cloud.iori.v1.EnvironmentService/List" && op.Item == "" {
 			t.Errorf("%s OpenAPI is missing the per-item action", row.RPC)
 		}
+		if want := contexts["new_database_request"].Action; op.DatabaseOrder != want {
+			t.Errorf("%s OpenAPI database request action = %q, policy = %q", row.RPC, op.DatabaseOrder, want)
+		}
 		for _, ext := range []struct{ action, context string }{
 			{op.Item, "item"}, {op.DraftCreator, "draft_creator"}, {op.DraftSupport, "draft_support"},
 			{op.IncludeValues, "include_values"},
@@ -265,9 +272,11 @@ func checkContextualTargets(t *testing.T, policy policyDocument) {
 		},
 		"EnvironmentService/ValidateSpec": {
 			{"secret_reference", "iori_secret", "useSecret"}, {"config_reference", "iori_config", "useConfig"},
+			{"new_database_request", "iori_environment", "requestDatabase"},
 		},
 		"EnvironmentService/ReplaceSpec": {
 			{"secret_reference", "iori_secret", "useSecret"}, {"config_reference", "iori_config", "useConfig"},
+			{"new_database_request", "iori_environment", "requestDatabase"},
 		},
 		"SecretService/List":                    {{"item", "iori_secret", "readSecret"}},
 		"ConfigService/List":                    {{"item", "iori_config", "readConfig"}},

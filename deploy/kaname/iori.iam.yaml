@@ -1,6 +1,6 @@
 apiVersion: iam/v1
 module: iori
-revision: 1
+revision: 2
 resources:
   - name: application
     objectType: iori_application
@@ -35,6 +35,7 @@ resources:
       - {name: readSpecHistory, class: readspechistory, from: [parent]}
       - {name: reportAssignmentBarrier, class: reportassignmentbarrier, from: [parent], subjects: [service_account]}
       - {name: reportStatus, class: reportstatus, from: [parent], subjects: [service_account]}
+      - {name: requestDatabase, class: requestdatabase, from: [parent]}
       - {name: writeSpec, class: writespec, from: [parent]}
   - name: secret
     objectType: iori_secret

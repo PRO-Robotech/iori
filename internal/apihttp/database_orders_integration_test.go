@@ -16,7 +16,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -46,8 +45,11 @@ func TestDatabaseOrdersHTTPS(t *testing.T) {
 		address.AccountID, address.ProjectID, address.ApplicationID)
 	mustExec(t, admin, `INSERT INTO iori.environments (account_id, project_id, application_id, environment_id, name, confirmed)
 		VALUES ($1,$2,$3,$4,'staging',true)`, address.AccountID, address.ProjectID, address.ApplicationID, address.EnvironmentID)
+	mustExec(t, admin, `INSERT INTO iori.environments (account_id, project_id, application_id, environment_id, name, confirmed)
+		VALUES ($1,$2,$3,$4,'production',true)`, address.AccountID, address.ProjectID, address.ApplicationID, secondEnvironment)
 
 	authorities := new(testAuthorities)
+	authorities.allowDatabaseOrder.Store(true)
 	repo, err := store.New(testPoolInDB(t, socket, login, database), authorities)
 	if err != nil {
 		t.Fatal(err)
@@ -58,9 +60,8 @@ func TestDatabaseOrdersHTTPS(t *testing.T) {
 	}
 	request := serveDL01(t, repo, authorities, keys, service.SpecRules{
 		CurrentVersion: spec.Version4, Normalize: spec.NormalizeV1, SelectWriteVersion: spec.WriteVersion,
-		CanRequestDatabase: func(actor access.Actor, target store.Address, class string) bool {
-			return actor.SubjectID == "user:dl01" && actor.ClientID == "dl01" && actor.AccountID == "" &&
-				target == address && class == spec.DatabaseClassPostgresSmall
+		OffersDatabase: func(target store.Address, class string) bool {
+			return target == address && class == spec.DatabaseClassPostgresSmall
 		},
 	})
 	get := func() *ioriv1.EnvironmentView {
@@ -91,6 +92,20 @@ func TestDatabaseOrdersHTTPS(t *testing.T) {
 
 	const firstKey = "orders-first-replace"
 	firstBody, firstBase := withOrders(8080, primary), get().GetWritePrecondition()
+	request(ctx, http.MethodPost, secondPath+":validateSpec", firstBody, "", fixtureToken).
+		fail(t, http.StatusForbidden, codes.PermissionDenied, "FORBIDDEN_ACTION")
+	neighbor := new(ioriv1.EnvironmentView)
+	request(ctx, http.MethodGet, secondPath, "", "", fixtureToken).decode(t, neighbor)
+	request(ctx, http.MethodPost, secondPath+":replaceSpec", replaceBody(firstBody, neighbor.GetWritePrecondition()),
+		"orders-no-neighbor-offer", fixtureToken).fail(t, http.StatusForbidden, codes.PermissionDenied, "FORBIDDEN_ACTION")
+	if authorities.databaseOrderChecks.Load() != 0 {
+		t.Fatal("missing platform offer reached the database order IAM check")
+	}
+	authorities.unavailableDatabaseOrder.Store(true)
+	validate(fixtureToken, firstBody).fail(t, http.StatusServiceUnavailable, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+	replace(fixtureToken, firstBody, firstBase, "orders-kaname-unavailable").
+		fail(t, http.StatusServiceUnavailable, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+	authorities.unavailableDatabaseOrder.Store(false)
 	validated := new(ioriv1.ValidateSpecReply)
 	validate(fixtureToken, firstBody).decode(t, validated)
 	if !validated.GetValid() || validated.GetNormalizationVersion() != spec.Version4 {
@@ -117,6 +132,8 @@ func TestDatabaseOrdersHTTPS(t *testing.T) {
 	appendOrder := withOrders(8081, primary+","+reporting)
 	validate(ciToken, appendOrder).fail(t, http.StatusForbidden, codes.PermissionDenied, "FORBIDDEN_ACTION")
 	replace(ciToken, appendOrder, base, "orders-append-forbidden").fail(t, http.StatusForbidden, codes.PermissionDenied, "FORBIDDEN_ACTION")
+	checks := authorities.databaseOrderChecks.Load()
+	authorities.unavailableDatabaseOrder.Store(true)
 	preserve := withOrders(8081, primary)
 	kept := new(ioriv1.ValidateSpecReply)
 	validate(ciToken, preserve).decode(t, kept)
@@ -125,17 +142,22 @@ func TestDatabaseOrdersHTTPS(t *testing.T) {
 	replace(ciToken, preserve, base, "orders-preserve-replace").decode(t, updated)
 	assertReceipt(t, updated, "saved", 2)
 	if updated.GetPrincipalType() != "service_account" || updated.GetPrincipalId() != "dl01-ci" {
-		t.Fatalf("expected the writer without database order enrollment, got %v", updated)
+		t.Fatalf("expected the writer without the database order grant, got %v", updated)
 	}
 	if snapshot := get().GetCurrent(); snapshot.GetRevision() != 2 || !proto.Equal(snapshot.GetSpec(), kept.GetSpec()) {
 		t.Fatalf("the ordinary writer did not keep the order in the new revision: %v", snapshot)
 	}
+	replace(fixtureToken, appendOrder, base, "orders-stale-base-replace").
+		fail(t, http.StatusConflict, codes.Aborted, "SPEC_CONFLICT")
 
 	authorities.unavailableManifest.Store(true)
 	replayed := new(operation.Operation)
 	replace(fixtureToken, firstBody, firstBase, firstKey).decode(t, replayed)
 	if !proto.Equal(saved, replayed) {
 		t.Fatalf("replay returned a different operation: %v", replayed)
+	}
+	if count := authorities.databaseOrderChecks.Load(); count != checks {
+		t.Fatalf("preserve, stale CAS or receipt replay called database order IAM: %d extra calls", count-checks)
 	}
 	assertCounts(t, admin, 2, 2, 2)
 }

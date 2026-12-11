@@ -18,16 +18,16 @@ import (
 )
 
 type RuntimeConfig struct {
-	ControllerProfilesFile string                             `json:"controllerProfilesFile"`
-	KanameIssuer           string                             `json:"kanameIssuer"`
-	PublicKaname           KanameAdmission                    `json:"publicKaname"`
-	PrivateKaname          KanameAdmission                    `json:"privateKaname"`
-	KanameAuthorities      *KanameAuthorities                 `json:"kanameAuthorities,omitempty"`
-	Registration           RegistrationConfig                 `json:"registration"`
-	AssignmentProof        AssignmentProof                    `json:"assignmentProof"`
-	TrustedBuildTransition *TrustedBuildTransition            `json:"trustedBuildTransition,omitempty"`
-	ScopedObservation      *scopedObservationAPIConfig        `json:"scopedObservation,omitempty"`
-	DatabaseRequests       []apiruntime.DatabaseRequestAccess `json:"databaseRequests,omitempty"`
+	ControllerProfilesFile string                            `json:"controllerProfilesFile"`
+	KanameIssuer           string                            `json:"kanameIssuer"`
+	PublicKaname           KanameAdmission                   `json:"publicKaname"`
+	PrivateKaname          KanameAdmission                   `json:"privateKaname"`
+	KanameAuthorities      *KanameAuthorities                `json:"kanameAuthorities,omitempty"`
+	Registration           RegistrationConfig                `json:"registration"`
+	AssignmentProof        AssignmentProof                   `json:"assignmentProof"`
+	TrustedBuildTransition *TrustedBuildTransition           `json:"trustedBuildTransition,omitempty"`
+	ScopedObservation      *scopedObservationAPIConfig       `json:"scopedObservation,omitempty"`
+	DatabaseRequests       []apiruntime.DatabaseRequestOffer `json:"databaseRequests,omitempty"`
 }
 
 type KanameAdmission struct {

@@ -1,6 +1,6 @@
 # Каталог Iori для Kaname
 
-[`iori.iam.yaml`](iori.iam.yaml) — документ модуля `iori` редакции 1 для Kaname
+[`iori.iam.yaml`](iori.iam.yaml) — документ модуля `iori` редакции 2 для Kaname
 `979a77fc8f713938e019e0b34ee5e5b16e853ab3`. [`policy-targets.json`](policy-targets.json)
 содержит публичные и приватные RPC, точные типы целей и дополнительные
 проверки по [контракту API](../../docs/product/production/api-contract.md) и
@@ -81,6 +81,7 @@ Project используются для просмотра списка прил
 | Создатель и поддержка | Для точных черновиков Application действуют `editor` сохранённого создателя и `admin` допущенной поддержки на Project. Для черновика Environment действуют `readdraft` сохранённого создателя и `supportdraft` допущенной поддержки на исходном Application. Поддержка проходит отдельные условия точечного доступа и аудита. |
 | Контроллер | Отдельные `readcontrollertarget`, `reportassignmentbarrier` и `reportstatus` на конкретном Environment для ServiceAccount. Приватный список требует также `v_get` на Project. Каждый вызов проходит профиль mTLS и подходящее текущее назначение. |
 | Пользователь Secret и Config | Отдельное `readsecretvalue` на Secret, отдельное `readconfigvalues` вместе с `readconfig` на Config при `includeValues=true`. Для ссылки действуют `writespec` на Environment и точное `usesecret` или `useconfig` на объекте привязки. Kaname проверяет право исходного субъекта на прикладной ресурс. |
+| Заказчик базы данных | `writespec` и `requestdatabase` на точном Environment. Iori проверяет `v_requestdatabase` у исходного субъекта при добавлении новой заявки. Для сохранения ранее принятых заявок достаточно `writespec`. |
 | Оператор обслуживания | `closevaultintent` на Environment и отдельное удостоверение закрытого контура для точного намерения. |
 
 Живая приёмка D2 отдельно подтверждает Plan/Apply, действующую редакцию и digest,
