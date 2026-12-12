@@ -12,9 +12,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/scopedplan"
+	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 	"github.com/PRO-Robotech/iori/internal/workloadobservation"
 )
@@ -46,7 +48,7 @@ func TestWorkloadProjectionMetadataRequiresItsWholeRequestWindow(t *testing.T) {
 			wantErr: ErrProjectionNotReady},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := &workloadMetadataFixture{workloadDeploymentFixture: newWorkloadDeploymentFixture(t), t: t, deadline: time.Now().Add(time.Second)}
+			f := newWorkloadMetadataFixture(t)
 			f.targetErr = errors.New("legacy target reader unavailable")
 			if tc.edit != nil {
 				tc.edit(f)
@@ -79,7 +81,7 @@ func TestProjectionMetadataHalfTimingSeparatesPlanAndProfile(t *testing.T) {
 	prior := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
 	t.Cleanup(func() { slog.SetDefault(prior) })
-	f := &workloadMetadataFixture{workloadDeploymentFixture: newWorkloadDeploymentFixture(t), t: t, deadline: time.Now().Add(time.Second)}
+	f := newWorkloadMetadataFixture(t)
 	f.closingPlanErr = errors.Join(context.DeadlineExceeded, errors.New("private-plan-upstream-error"))
 	reader, err := NewWorkloadReaderWithProjectionMetadata(f.reader.slot, f.reader.applied, f, f)
 	if err != nil {
@@ -131,6 +133,104 @@ type workloadMetadataFixture struct {
 	claimErr, advanceErr error
 	closingPlanErr       error
 	onSeal               func()
+	openingHeadObserved  bool
+	openingHead          func(context.Context, ProjectionKey) (Revision, error)
+}
+
+func newWorkloadMetadataFixture(t *testing.T) *workloadMetadataFixture {
+	return &workloadMetadataFixture{workloadDeploymentFixture: newWorkloadDeploymentFixture(t), t: t, deadline: time.Now().Add(time.Second)}
+}
+
+// The prefetched head is recorded separately so tests can require the order
+// of the remaining steps without ordering the two independent reads.
+func (f *workloadMetadataFixture) ReadAppliedWithoutLocalFlush(ctx context.Context, key ProjectionKey) (Revision, error) {
+	f.openingHeadObserved = true
+	if f.openingHead != nil {
+		return f.openingHead(ctx, key)
+	}
+	return f.journal.ReadApplied(ctx, key)
+}
+
+func (f *workloadMetadataFixture) ReadApplied(ctx context.Context, key ProjectionKey) (Revision, error) {
+	f.steps = append(f.steps, "journal")
+	return f.journal.ReadApplied(ctx, key)
+}
+
+type metadataOpeningAuthority func(context.Context, vaultgrant.RuntimeBindingRequest) (bool, error)
+
+func (f metadataOpeningAuthority) AuthorizeRuntimeBindings(ctx context.Context, request vaultgrant.RuntimeBindingRequest) (bool, error) {
+	return f(ctx, request)
+}
+
+func TestProjectionMetadataOpeningJournalOverlapsAuthorization(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		allowed, releasePassiveHead bool
+	}{
+		{name: "authorized", allowed: true, releasePassiveHead: true},
+		{name: "authorized with passive read waiting for WAL", allowed: true},
+		{name: "denied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newWorkloadMetadataFixture(t)
+				f.reader.applied.journal = f
+				started, mayComplete, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				f.openingHead = func(ctx context.Context, key ProjectionKey) (Revision, error) {
+					defer close(finished)
+					close(started)
+					select {
+					case <-mayComplete:
+						return f.journal.revision, nil
+					case <-ctx.Done():
+						return Revision{}, ctx.Err()
+					}
+				}
+				base := f.reader.slot.bindings
+				f.reader.slot.bindings = metadataOpeningAuthority(func(ctx context.Context, request vaultgrant.RuntimeBindingRequest) (bool, error) {
+					if len(f.requests) != 0 {
+						return base.AuthorizeRuntimeBindings(ctx, request)
+					}
+					select {
+					case <-started:
+					case <-ctx.Done():
+						return false, errors.New("opening head was not started concurrently")
+					}
+					if !tc.allowed {
+						return false, nil
+					}
+					if tc.releasePassiveHead {
+						close(mayComplete)
+						synctest.Wait()
+					}
+					return base.AuthorizeRuntimeBindings(ctx, request)
+				})
+				reader, err := NewWorkloadReaderWithProjectionMetadata(f.reader.slot, f.reader.applied, f, f)
+				if err != nil {
+					t.Fatal(err)
+				}
+				result, err := reader.ReadWorkloadProjection(t.Context(), f.query)
+				if err != nil || (result != nil) != tc.allowed {
+					t.Fatalf("projection present=%t, error=%v, allowed=%t", result != nil, err, tc.allowed)
+				}
+				select {
+				case <-finished:
+				default:
+					t.Fatal("projection returned before the prefetched journal read stopped")
+				}
+				if !f.openingHeadObserved || slices.Contains(f.steps, "journal") != tc.allowed ||
+					slices.Contains(f.steps, "native") != tc.allowed || slices.Contains(f.steps, "seal") != tc.allowed {
+					t.Fatalf("denial or allowance reached incorrect stages: %v", f.steps)
+				}
+				if tc.allowed {
+					ordinaryHead := slices.Contains(f.steps[:slices.Index(f.steps, "native")], "journal")
+					if ordinaryHead == tc.releasePassiveHead {
+						t.Fatalf("opening head did not follow the expected reuse or fallback: %v", f.steps)
+					}
+				}
+			})
+		})
+	}
 }
 
 func (f *workloadMetadataFixture) Begin(_ context.Context, q workloadobservation.ProjectionMetadataQuery) (ProjectionMetadataWindow, error) {

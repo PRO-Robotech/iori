@@ -45,6 +45,10 @@ type ProjectionMetadataPlanReader interface {
 		workloadobservation.ProjectionMetadataOpenings, uint16, []workloadobservation.ObservationOutcome) (*scopedplan.Readback, error)
 }
 
+type readOnlyAppliedJournal interface {
+	ReadAppliedWithoutLocalFlush(context.Context, ProjectionKey) (Revision, error)
+}
+
 type projectionMetadataDependencies struct {
 	lifecycle ProjectionMetadataLifecycle
 	plans     ProjectionMetadataPlanReader
@@ -73,7 +77,7 @@ func NewWorkloadReaderWithProjectionMetadata(slot *WorkloadSlot, applied *Reader
 
 func (r *WorkloadReader) readProjectionMetadata(ctx context.Context, q workloadfederation.WorkloadProjectionQuery,
 	stage *workloadProjectionStage,
-) (*workloadfederation.WorkloadProjection, error) {
+) (projection *workloadfederation.WorkloadProjection, err error) {
 	slot, pin := r.slot, r.slot.pin
 	if q.Job != (workloadgrant.JobProvenance{}) || q.Scope.NamespaceUID != pin.NamespaceUID ||
 		q.Scope.ServiceAccountUID != pin.ServiceAccountUID || q.Scope.ProfileID != pin.ProfileID ||
@@ -121,12 +125,58 @@ func (r *WorkloadReader) readProjectionMetadata(ctx context.Context, q workloadf
 	if valid, err := slot.active(ctx, current, q); err != nil || !valid {
 		return nil, err
 	}
+	if !r.applied.accepts(ctx, slot.key) {
+		return nil, ErrProjectionUnavailable
+	}
+	// Only the non-flushing journal capability can run before live
+	// authorization. Native policy reads wait for the positive decision.
+	type appliedHead struct {
+		revision Revision
+		err      error
+	}
+	var prefetched chan appliedHead
+	var cancelHead context.CancelFunc
+	if journal, ok := r.applied.journal.(readOnlyAppliedJournal); ok {
+		headCtx, cancel := context.WithCancel(ctx)
+		cancelHead = cancel
+		defer cancelHead()
+		prefetched = make(chan appliedHead, 1)
+		go func() {
+			head, err := journal.ReadAppliedWithoutLocalFlush(headCtx, slot.key)
+			prefetched <- appliedHead{revision: head, err: err}
+		}()
+	}
 	allowed, database, err := slot.authorize(ctx, current)
 	if err != nil || !allowed {
+		if prefetched != nil {
+			cancelHead()
+			<-prefetched
+		}
 		return nil, err
 	}
 	*stage = workloadProjectionAppliedACL
-	actual, err := r.applied.ReadVerified(ctx, slot.key, current.rules)
+	head := appliedHead{err: ErrProjectionUnavailable}
+	pendingHead := false
+	if prefetched != nil {
+		select {
+		case head = <-prefetched:
+		default:
+			// Do not wait on a remote flush that the authorized read
+			// can advance. Cancel the passive read before starting it.
+			cancelHead()
+			pendingHead = true
+		}
+	}
+	if head.err != nil {
+		head.revision, head.err = r.applied.journal.ReadApplied(ctx, slot.key)
+	}
+	if pendingHead {
+		<-prefetched
+	}
+	if head.err != nil {
+		return nil, head.err
+	}
+	actual, err := r.applied.readVerifiedFromApplied(ctx, slot.key, current.rules, head.revision)
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +195,13 @@ func (r *WorkloadReader) readProjectionMetadata(ctx context.Context, q workloadf
 	if !sameWorkloadPlans(opening.Plan, closing.Plan) {
 		return nil, ErrProjectionUnavailable
 	}
+	completion := workloadobservation.NewProjectionMetadataTiming(ctx)
+	defer func() {
+		completion.Log(ctx, "Iori projection metadata completion timing", err,
+			slog.Bool("returned_projection", projection != nil))
+	}()
 	*stage = workloadProjectionClosingAuthority
+	completion.Enter("closing_authorization")
 	allowed, latestDatabase, err := slot.authorize(ctx, newest)
 	if err != nil || !allowed {
 		return nil, err
@@ -153,14 +209,17 @@ func (r *WorkloadReader) readProjectionMetadata(ctx context.Context, q workloadf
 	if !slices.Equal(database, latestDatabase) {
 		return nil, ErrProjectionUnavailable
 	}
+	completion.Enter("closing_fence")
 	if valid, err := slot.active(ctx, newest, q); err != nil || !valid {
 		return nil, err
 	}
 	*stage = workloadProjectionConfirmApplied
+	completion.Enter("pre_seal_journal")
 	if err := r.applied.ConfirmAppliedCandidate(ctx, slot.key.InstallationID, slot.key.ProfileDigest, slot.key.SubjectID, applied); err != nil {
 		return nil, err
 	}
 	*stage = workloadProjectionSealMetadata
+	completion.Enter("seal")
 	outcomes := make([]workloadobservation.ObservationOutcome, 0, 7)
 	outcomes = append(outcomes, opening.Outcomes...)
 	outcomes = append(outcomes, transition)
@@ -169,6 +228,7 @@ func (r *WorkloadReader) readProjectionMetadata(ctx context.Context, q workloadf
 		return nil, ErrProjectionUnavailable
 	}
 	*stage = workloadProjectionReconfirmApplied
+	completion.Enter("post_seal_journal")
 	if err := r.applied.ConfirmAppliedCandidate(ctx, slot.key.InstallationID, slot.key.ProfileDigest, slot.key.SubjectID, applied); err != nil {
 		return nil, err
 	}

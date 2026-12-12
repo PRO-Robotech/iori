@@ -152,11 +152,25 @@ func (j *PostgresJournal) finishApplication(ctx context.Context, key ProjectionK
 // ReadApplied reads the current head. A disabled or pending head closes
 // access even when older revisions still show successful applications.
 func (j *postgresJournalReader) ReadApplied(ctx context.Context, key ProjectionKey) (Revision, error) {
+	return j.readApplied(ctx, key, true)
+}
+
+// ReadAppliedWithoutLocalFlush confirms the exact head without emitting the
+// nontransactional WAL marker used to advance an idle local flush boundary.
+func (j *postgresJournalReader) ReadAppliedWithoutLocalFlush(ctx context.Context, key ProjectionKey) (Revision, error) {
+	return j.readApplied(ctx, key, false)
+}
+
+func (j *postgresJournalReader) readApplied(ctx context.Context, key ProjectionKey, flushLocal bool) (Revision, error) {
 	if j == nil || j.pool == nil || !key.Valid() {
 		return Revision{}, ErrProjectionUnavailable
 	}
+	withWAL := store.WithWAL
+	if flushLocal {
+		withWAL = store.WithWALLocalFlush
+	}
 	var current Revision
-	err := store.WithWALLocalFlush(ctx, j.pool, j.authority, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+	err := withWAL(ctx, j.pool, j.authority, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
 		const query = `SELECT revision, digest FROM iori_vault_projection.read_applied($1, $2, $3)`
 		err := tx.QueryRow(ctx, query, key.InstallationID, key.ProfileDigest, key.SubjectID).Scan(&current.Number, &current.Digest)
 		if errors.Is(err, pgx.ErrNoRows) {

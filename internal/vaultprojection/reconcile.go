@@ -76,6 +76,16 @@ func (r *Reader) ReadVerified(ctx context.Context, key ProjectionKey, required [
 	if err != nil {
 		return Revision{}, err
 	}
+	return r.readVerifiedFromApplied(ctx, key, required, before)
+}
+
+// readVerifiedFromApplied still brackets the native policy with two exact
+// journal observations. Callers must supply the first head for this same key
+// and request before reading any native material.
+func (r *Reader) readVerifiedFromApplied(ctx context.Context, key ProjectionKey, required []vaultgrant.ACLProfile, before Revision) (Revision, error) {
+	if ctx.Err() != nil {
+		return Revision{}, ErrProjectionUnavailable
+	}
 	acl, actual, err := r.readNative(ctx, key, "")
 	if err != nil {
 		return Revision{}, err
