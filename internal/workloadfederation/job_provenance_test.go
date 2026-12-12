@@ -160,7 +160,7 @@ func newJobProvenanceFixture(t *testing.T, empty bool) *jobProvenanceFixture {
 		Scope: g.Scope, ControllerID: g.ControllerID, ComponentID: key.ComponentID, ClusterID: plan.ClusterID, NamespaceUID: plan.NamespaceUID,
 		ServiceAccountUID: plan.ServiceAccountUID, PodCreator: job.runtime.PodCreator, PodCreatorUID: job.runtime.PodCreatorUID,
 		CarrierImage: job.runtime.CarrierImage, RuntimeClassName: job.runtime.RuntimeClassName, Labels: job.runtime.Labels,
-		RunAsUser: job.runtime.RunAsUser, RunAsGroup: job.runtime.RunAsGroup, ImageSource: provenanceImageSource{image},
+		RunAsUser: job.runtime.RunAsUser, RunAsGroup: job.runtime.RunAsGroup, ImageSource: &provenanceImageSource{image: image},
 	})
 	if err != nil {
 		t.Fatal(err)
