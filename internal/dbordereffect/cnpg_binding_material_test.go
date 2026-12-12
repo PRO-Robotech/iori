@@ -49,6 +49,9 @@ type materialFixture struct {
 	change                                          func(*CNPGMaterialCurrent)
 	readErr                                         error
 	leafForDNS                                      func(string) (tls.Certificate, []byte, *x509.Certificate)
+	accountWriterCalls                              int
+	accountWriterAttestation                        CNPGAccountPKIWriterAttestation
+	accountWriterErr                                error
 }
 
 func setupMaterial(t *testing.T) *materialFixture {
@@ -91,6 +94,8 @@ func setupMaterialForTrust(t *testing.T, useAccountCA bool) *materialFixture {
 		target.ServerTrust = CNPGAccountServerTrust{
 			CNPGAccountCAEnrollment: CNPGAccountCAEnrollment{
 				AccountID: ns.Scope.Address.AccountID, RootDERSHA256: cnpgCertificateDigest(root), CASecret: ca.Revision.Item,
+				CASecretWriter:  WriterIdentity{Username: "system:serviceaccount:infrastructure:account-ca-writer", UID: uid(113)},
+				TLSSecretWriter: WriterIdentity{Username: "system:serviceaccount:infrastructure:account-tls-writer", UID: uid(114)},
 			},
 			ServerDNS: materialTestHost, TLSSecret: tlsSecret.Revision.Item,
 		}
@@ -198,6 +203,20 @@ func setupMaterialForTrust(t *testing.T, useAccountCA bool) *materialFixture {
 			}
 			return f.probeResult, f.probeErr
 		},
+	}
+	if useAccountCA {
+		f.accountWriterAttestation = CNPGAccountPKIWriterAttestation{
+			CASecret: ca.Revision, TLSSecret: tlsSecret.Revision,
+			CASecretWriter: target.ServerTrust.CASecretWriter, TLSSecretWriter: target.ServerTrust.TLSSecretWriter,
+		}
+		f.cfg.VerifyAccountPKIWriters = func(_ context.Context, proof CNPGMaterialSourceProof) (CNPGAccountPKIWriterAttestation, error) {
+			f.accountWriterCalls++
+			if proof.Order != order || proof.Namespace != ns || proof.Reader != reader || proof.ProviderPlanDigest != materialTestPlan ||
+				proof.Target.ServerTrust != target.ServerTrust || proof.CASecret != ca.Revision || proof.TLSSecret != tlsSecret.Revision {
+				t.Fatal("account PKI writer evidence did not cover the sealed target and exact source revisions")
+			}
+			return f.accountWriterAttestation, f.accountWriterErr
+		}
 	}
 
 	source := "db-" + strings.Repeat("a", 64)
@@ -309,8 +328,36 @@ func TestCNPGMaterialConfirmsAccountTLSAndPinsNativeRevisions(t *testing.T) {
 	}
 	if proof.Target.ServerTrust != f.accepted.Target.ServerTrust || proof.CASecret != f.material.Query.CASecret ||
 		proof.TLSSecret != f.material.Query.TLSSecret || !proof.ValidUntil.Equal(f.probeResult.ServerTLSValidUntil) ||
-		f.namespaceCalls != 2 || f.currentCalls != 2 || f.tlsCalls != 1 {
+		f.namespaceCalls != 2 || f.currentCalls != 2 || f.tlsCalls != 1 || f.accountWriterCalls != 1 {
 		t.Fatal("account trust proof did not bind the enrolled source revisions and observed TLS expiry")
+	}
+}
+
+func TestCNPGMaterialRequiresExactAccountPKIWriterEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*materialFixture)
+		calls  int
+	}{
+		{"unconfigured independent verifier", func(f *materialFixture) { f.cfg.VerifyAccountPKIWriters = nil }, 0},
+		{"independent verifier refusal", func(f *materialFixture) { f.accountWriterErr = errors.New("writer proof unavailable") }, 1},
+		{"other CA writer", func(f *materialFixture) { f.accountWriterAttestation.CASecretWriter.UID = uid(201) }, 1},
+		{"other TLS writer", func(f *materialFixture) { f.accountWriterAttestation.TLSSecretWriter.UID = uid(202) }, 1},
+		{"other TLS revision", func(f *materialFixture) { f.accountWriterAttestation.TLSSecret.ResourceVersion = "stale" }, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setupMaterialForTrust(t, true)
+			tc.change(f)
+			authority, err := NewCNPGMaterialAuthority(f.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			proof, err := authority.VerifyClaim(context.Background(), f.broker, f.claim)
+			if !errors.Is(err, ErrUnresolvedCNPGMaterial) || proof != (CNPGMaterialSourceProof{}) ||
+				f.accountWriterCalls != tc.calls || f.secrets != 0 || f.tlsCalls != 0 {
+				t.Fatal("valid CNPG writer evidence authorized account PKI without its own exact writer evidence")
+			}
+		})
 	}
 }
 

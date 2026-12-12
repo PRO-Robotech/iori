@@ -179,6 +179,13 @@ type CNPGMaterialSourceProof struct {
 	ObservedAt, ValidUntil              time.Time
 }
 
+// CNPGAccountPKIWriterAttestation identifies the authenticated source of the
+// exact account CA and server TLS Secret revisions.
+type CNPGAccountPKIWriterAttestation struct {
+	CASecret, TLSSecret             CNPGMaterialRevision
+	CASecretWriter, TLSSecretWriter WriterIdentity
+}
+
 // CNPGMaterialConfig enrolls authority ports. ReadCurrent and ReadSecrets
 // originate on the authenticated installed API server and return fresh,
 // uncached reads. They decode native kind, namespace, deletion, status and
@@ -186,22 +193,23 @@ type CNPGMaterialSourceProof struct {
 // unique True PasswordSecretChange condition, whose message is the observed
 // Secret resourceVersion. Privileged includes any administrative role
 // attributes forbidden by the frozen runtime role.
-// VerifyWriters must independently establish that every exact item revision
-// comes from its enrolled writer and is protected against other writers. On
-// the account path this includes both CA and TLS Secret revisions from the
-// installed PKI policy for the frozen account and names. An installation can
-// enforce exclusive, authenticated writer admission or attest exact revisions
-// with a trusted native audit reader. Owner references, labels and Kubernetes
-// managedFields managers alone do not authenticate a writer.
+// VerifyWriters authenticates and protects the exact CNPG Cluster, Database,
+// RuntimeRole, generated password and, when applicable, generated CA
+// revisions. VerifyAccountPKIWriters is required for account trust. It
+// independently authenticates and protects the CA and TLS Secret revisions
+// under the installed PKI policy for the frozen account and names. Return an
+// error if exact source or writer protection cannot be established. Owner
+// references, labels and managedFields alone do not authenticate a writer.
 type CNPGMaterialConfig struct {
-	Namespace       NamespaceTarget
-	Reader          WriterIdentity
-	VerifyNamespace VerifyNamespace
-	ReadOrder       func(context.Context, dborderowner.EffectOrder) (CNPGMaterialOrder, error)
-	ReadCurrent     func(context.Context, CNPGMaterialQuery) (CNPGMaterialCurrent, error)
-	ReadSecrets     func(context.Context, CNPGMaterialSecretQuery) (CNPGMaterialSecrets, error)
-	VerifyWriters   func(context.Context, CNPGMaterialSourceProof) (bool, error)
-	VerifyPostgres  func(context.Context, CNPGMaterialProbe) (CNPGMaterialSQLIdentity, error)
+	Namespace               NamespaceTarget
+	Reader                  WriterIdentity
+	VerifyNamespace         VerifyNamespace
+	ReadOrder               func(context.Context, dborderowner.EffectOrder) (CNPGMaterialOrder, error)
+	ReadCurrent             func(context.Context, CNPGMaterialQuery) (CNPGMaterialCurrent, error)
+	ReadSecrets             func(context.Context, CNPGMaterialSecretQuery) (CNPGMaterialSecrets, error)
+	VerifyWriters           func(context.Context, CNPGMaterialSourceProof) (bool, error)
+	VerifyAccountPKIWriters func(context.Context, CNPGMaterialSourceProof) (CNPGAccountPKIWriterAttestation, error)
+	VerifyPostgres          func(context.Context, CNPGMaterialProbe) (CNPGMaterialSQLIdentity, error)
 }
 
 type CNPGMaterialAuthority struct{ cfg CNPGMaterialConfig }
@@ -262,6 +270,11 @@ func (a *CNPGMaterialAuthority) read(ctx context.Context, order dborderowner.Eff
 	if !ok {
 		return noValues, noProof, dborderowner.ErrDenied
 	}
+	trust := enrolled.Target.ServerTrust
+	accountPKI := trust != (CNPGAccountServerTrust{})
+	if accountPKI && cfg.VerifyAccountPKIWriters == nil {
+		return noValues, noProof, ErrUnresolvedCNPGMaterial
+	}
 	if err := cfg.VerifyNamespace(ctx, cfg.Namespace); err != nil || ctx.Err() != nil {
 		return noValues, noProof, ErrUnresolvedCNPGMaterial
 	}
@@ -283,6 +296,16 @@ func (a *CNPGMaterialAuthority) read(ctx context.Context, order dborderowner.Eff
 	if err != nil || !protected || ctx.Err() != nil {
 		return noValues, noProof, ErrUnresolvedCNPGMaterial
 	}
+	if accountPKI {
+		expected := CNPGAccountPKIWriterAttestation{
+			CASecret: proof.CASecret, TLSSecret: proof.TLSSecret,
+			CASecretWriter: trust.CASecretWriter, TLSSecretWriter: trust.TLSSecretWriter,
+		}
+		attested, err := cfg.VerifyAccountPKIWriters(ctx, proof)
+		if err != nil || attested != expected || ctx.Err() != nil {
+			return noValues, noProof, ErrUnresolvedCNPGMaterial
+		}
+	}
 
 	secretQuery := CNPGMaterialSecretQuery{Namespace: query.Namespace,
 		PasswordSecret: proof.PasswordSecret, CASecret: proof.CASecret, TLSSecret: proof.TLSSecret}
@@ -302,10 +325,9 @@ func (a *CNPGMaterialAuthority) read(ctx context.Context, order dborderowner.Eff
 	host := query.Cluster.Name + "-rw." + query.Namespace.Namespace + ".svc"
 	roots := x509.NewCertPool()
 	roots.AddCert(cert)
-	trust := enrolled.Target.ServerTrust
 	var leafDigest string
 	var leafExpiry time.Time
-	if trust == (CNPGAccountServerTrust{}) {
+	if !accountPKI {
 		if len(material.PublicTLSCertificate) != 0 {
 			return noValues, noProof, ErrUnresolvedCNPGMaterial
 		}
