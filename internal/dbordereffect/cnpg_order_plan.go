@@ -53,6 +53,8 @@ type CNPGOrderPlanProfile struct {
 	CPULimitMilli          uint32
 	MemoryRequestMiB       uint32
 	MemoryLimitMiB         uint32
+	// AccountCA is set only by the installation for an account-root scope.
+	AccountCA CNPGAccountCAEnrollment `json:",omitzero"`
 }
 
 // CNPGOrderPlanConfig installs a public-only approval verifier. ApprovedDirectory
@@ -81,6 +83,7 @@ type CNPGOrderPlanDraft struct {
 	DraftDigests   [cnpgResourceCount]string
 	Objects        []CNPGCreateObject
 	MaterialTarget CNPGMaterialTarget
+	ServerTrust    CNPGAccountServerTrust `json:",omitzero"`
 }
 
 // CNPGOrderPlan holds only the verified CNPG portion of the existing provider
@@ -88,6 +91,7 @@ type CNPGOrderPlanDraft struct {
 type CNPGOrderPlan struct {
 	Objects        []CNPGCreateObject
 	MaterialTarget CNPGMaterialTarget
+	ServerTrust    CNPGAccountServerTrust `json:",omitzero"`
 	Descriptors    [cnpgResourceCount]dborderowner.EffectDescriptor
 }
 
@@ -109,7 +113,8 @@ func CNPGOrderPlanProfileDigest(p CNPGOrderPlanProfile) (string, error) {
 	if !observedNamespaceValid(p.Namespace) || !principal.MatchString(p.Writer.Username) || !jwsv1.ValidJTI(p.Writer.UID) ||
 		!operatorOK || operatorTag != cnpgOrderPlanVersion || !postgresOK || !cnpgPostgresImageTag.MatchString(postgresTag) ||
 		!workloaddelivery.ValidMaterialDigest(p.AdmissionProfileDigest) || !objectName(p.StorageClass) || p.StorageGiB == 0 ||
-		p.CPURequestMilli == 0 || p.CPULimitMilli < p.CPURequestMilli || p.MemoryRequestMiB == 0 || p.MemoryLimitMiB < p.MemoryRequestMiB {
+		p.CPURequestMilli == 0 || p.CPULimitMilli < p.CPURequestMilli || p.MemoryRequestMiB == 0 || p.MemoryLimitMiB < p.MemoryRequestMiB ||
+		(p.AccountCA != (CNPGAccountCAEnrollment{}) && !p.AccountCA.valid(p.Namespace)) {
 		return "", dborderowner.ErrInvalid
 	}
 	encoded, err := json.Marshal(p)
@@ -129,38 +134,77 @@ func cnpgOrderPlanImageTag(image string) (string, bool) {
 	return name[tagSeparator+1:], err == nil
 }
 
-func (r *CNPGOrderPlanRenderer) Draft(order dborderowner.EffectOrder) (CNPGOrderPlanDraft, error) {
-	if r == nil || order.Key.Scope != r.profile.Namespace.Scope || !dnsLabel.MatchString(order.Key.RequestID) ||
+func cnpgOrderPlanClusterName(namespace NamespaceTarget, order dborderowner.EffectOrder) (string, error) {
+	if order.Key.Scope != namespace.Scope || !dnsLabel.MatchString(order.Key.RequestID) ||
 		!jwsv1.ValidJTI(order.AttemptID) || !jwsv1.ValidJTI(order.DecisionID) {
-		return CNPGOrderPlanDraft{}, dborderowner.ErrInvalid
+		return "", dborderowner.ErrInvalid
 	}
 	coordinates, err := json.Marshal(struct {
 		Namespace NamespaceTarget
 		Order     dborderowner.EffectOrder
-	}{r.profile.Namespace, order})
+	}{namespace, order})
 	if err != nil {
-		return CNPGOrderPlanDraft{}, dborderowner.ErrInvalid
+		return "", dborderowner.ErrInvalid
 	}
 	nameDigest := strings.TrimPrefix(domainDigest("iori/database/cnpg/order-name/v1", coordinates), "sha256:")
-	cluster := "iori-" + nameDigest[:24] + "-pg"
+	return "iori-" + nameDigest[:24] + "-pg", nil
+}
+
+// Draft renders the order's deterministic coordinates. Account-root drafts
+// require an independent TLS Secret UID read before qualification can submit
+// them for dry-run or seal them in a signed approval.
+func (r *CNPGOrderPlanRenderer) Draft(order dborderowner.EffectOrder) (CNPGOrderPlanDraft, error) {
+	return r.draft(order, "")
+}
+
+func (r *CNPGOrderPlanRenderer) draft(order dborderowner.EffectOrder, tlsSecretUID string) (CNPGOrderPlanDraft, error) {
+	if r == nil {
+		return CNPGOrderPlanDraft{}, dborderowner.ErrInvalid
+	}
+	cluster, err := cnpgOrderPlanClusterName(r.profile.Namespace, order)
+	if err != nil {
+		return CNPGOrderPlanDraft{}, err
+	}
 	draft := CNPGOrderPlanDraft{Order: order, ProfileDigest: r.profileDigest, ApprovalFile: cluster + ".json",
 		Objects: make([]CNPGCreateObject, cnpgResourceCount), MaterialTarget: CNPGMaterialTarget{
 			ClusterName: cluster, DatabaseName: cluster + cnpgDatabaseSuffix, RuntimeRoleName: cluster + cnpgRuntimeSuffix,
 			Database: cnpgApplicationDB, DatabaseOwner: cnpgMigrationUser, RuntimeRole: cnpgRuntimeUser,
 		}}
+	clusterSpec := r.clusterSpec()
+	var trustAnnotation string
+	if r.profile.AccountCA != (CNPGAccountCAEnrollment{}) {
+		trust, err := CNPGAccountServerTrustCoordinates(r.profile, order)
+		if err != nil || (tlsSecretUID != "" && !trust.validTLSSecretUID(tlsSecretUID, r.profile.Namespace)) {
+			return CNPGOrderPlanDraft{}, dborderowner.ErrInvalid
+		}
+		trust.TLSSecret.UID = tlsSecretUID
+		draft.ServerTrust = trust
+		clusterSpec["certificates"] = map[string]string{"serverCASecret": trust.CASecret.Name, "serverTLSSecret": trust.TLSSecret.Name}
+		encodedTrust, err := json.Marshal(trust)
+		if err != nil {
+			return CNPGOrderPlanDraft{}, dborderowner.ErrInvalid
+		}
+		trustAnnotation = string(encodedTrust)
+	} else if tlsSecretUID != "" {
+		return CNPGOrderPlanDraft{}, dborderowner.ErrInvalid
+	}
 	submissions := [cnpgResourceCount]struct {
 		kind, name string
 		spec       map[string]any
 	}{
-		{kind: "Cluster", name: cluster, spec: r.clusterSpec()},
+		{kind: "Cluster", name: cluster, spec: clusterSpec},
 		{kind: "Database", name: draft.MaterialTarget.DatabaseName, spec: cnpgOrderDatabaseSpec(cluster)},
 		{kind: "DatabaseRole", name: cluster + cnpgMigrationSuffix, spec: cnpgOrderRoleSpec(cluster, cnpgMigrationUser)},
 		{kind: "DatabaseRole", name: draft.MaterialTarget.RuntimeRoleName, spec: cnpgOrderRoleSpec(cluster, cnpgRuntimeUser)},
 	}
 	for i, item := range submissions {
 		target := CreateTarget{NamespaceTarget: r.profile.Namespace, Kind: item.kind, Resource: cnpgResource(item.kind), Name: item.name}
+		metadata := map[string]any{"name": item.name, "namespace": target.Namespace}
+		if i == cnpgClusterIndex && trustAnnotation != "" {
+			metadata["annotations"] = map[string]string{cnpgAccountServerTrustAnnotation: trustAnnotation}
+		}
 		body, err := json.Marshal(map[string]any{"apiVersion": cnpgGroup + "/" + cnpgVersion, "kind": item.kind,
-			"metadata": map[string]string{"name": item.name, "namespace": target.Namespace}, "spec": item.spec})
+			"metadata": metadata, "spec": item.spec})
 		if err != nil {
 			return CNPGOrderPlanDraft{}, dborderowner.ErrInvalid
 		}

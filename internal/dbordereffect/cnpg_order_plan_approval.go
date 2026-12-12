@@ -36,6 +36,7 @@ type CNPGOrderPlanApproval struct {
 	DraftDigests  [cnpgResourceCount]string
 	AuditIDs      [cnpgResourceCount]string
 	Objects       [cnpgResourceCount]json.RawMessage
+	TLSSecretUID  string `json:",omitempty"`
 }
 
 type cnpgOrderPlanBundle struct {
@@ -173,14 +174,28 @@ func (r *CNPGOrderPlanRenderer) readBundle(ctx context.Context, file string) (cn
 func (r *CNPGOrderPlanRenderer) verifyBundle(ctx context.Context, draft CNPGOrderPlanDraft, bundle cnpgOrderPlanBundle) (CNPGOrderPlan, error) {
 	var empty CNPGOrderPlan
 	approval := bundle.Approval
-	if approval.Order != draft.Order || approval.ProfileDigest != draft.ProfileDigest || approval.DraftDigests != draft.DraftDigests {
+	if approval.Order != draft.Order || approval.ProfileDigest != draft.ProfileDigest {
 		return empty, dborderowner.ErrDenied
 	}
 	message, err := CNPGOrderPlanApprovalMessage(approval)
 	if err != nil || !ed25519.Verify(r.approvalKey, message, bundle.Signature) {
 		return empty, dborderowner.ErrDenied
 	}
-	plan := CNPGOrderPlan{Objects: draft.Objects, MaterialTarget: draft.MaterialTarget}
+	if draft.ServerTrust != (CNPGAccountServerTrust{}) {
+		if !draft.ServerTrust.validTLSSecretUID(approval.TLSSecretUID, r.profile.Namespace) {
+			return empty, dborderowner.ErrDenied
+		}
+		draft, err = r.draft(draft.Order, approval.TLSSecretUID)
+		if err != nil {
+			return empty, dborderowner.ErrDenied
+		}
+	} else if approval.TLSSecretUID != "" {
+		return empty, dborderowner.ErrDenied
+	}
+	if approval.DraftDigests != draft.DraftDigests {
+		return empty, dborderowner.ErrDenied
+	}
+	plan := CNPGOrderPlan{Objects: draft.Objects, MaterialTarget: draft.MaterialTarget, ServerTrust: draft.ServerTrust}
 	seenAudits := make(map[string]bool, cnpgResourceCount)
 	for i, object := range plan.Objects {
 		id := approval.AuditIDs[i]
@@ -211,9 +226,18 @@ func (r *CNPGOrderPlanRenderer) ResolveObjects(ctx context.Context, order dborde
 func approvedCNPGOrderBody(draft CNPGCreateObject, raw []byte) ([]byte, string, error) {
 	object := jsonObject(raw)
 	metadata, _ := object["metadata"].(map[string]any)
-	expectedSpec, _ := jsonObject(draft.Object)["spec"].(map[string]any)
+	expectedObject := jsonObject(draft.Object)
+	expectedMeta, _ := expectedObject["metadata"].(map[string]any)
+	expectedSpec, _ := expectedObject["spec"].(map[string]any)
 	actualSpec, _ := object["spec"].(map[string]any)
-	if !fields(metadata, "name", "namespace", "uid", "resourceVersion", "managedFields", "creationTimestamp", "generation") ||
+	allowedMetadata := []string{"name", "namespace", "uid", "resourceVersion", "managedFields", "creationTimestamp", "generation"}
+	if annotations, exists := expectedMeta["annotations"]; exists {
+		if !reflect.DeepEqual(annotations, metadata["annotations"]) {
+			return nil, "", dborderowner.ErrDenied
+		}
+		allowedMetadata = append(allowedMetadata, "annotations")
+	}
+	if !fields(metadata, allowedMetadata...) ||
 		!approvedCNPGOrderSpec(draft.Operation, expectedSpec, actualSpec) {
 		return nil, "", dborderowner.ErrDenied
 	}
@@ -318,8 +342,12 @@ func approvedCNPGClusterSpec(expected, actual map[string]any) bool {
 	}
 	// Only the native defaulting roots supported by this profile are allowed.
 	// The signer also authenticates the exact default values as installed.
-	return fields(actual, "imageName", "instances", "enableSuperuserAccess", "bootstrap", "storage", "monitoring", "resources",
+	allowed := []string{"imageName", "instances", "enableSuperuserAccess", "bootstrap", "storage", "monitoring", "resources",
 		"affinity", "enablePDB", "failoverDelay", "immediateShutdownTimeout", "logLevel", "maxSyncReplicas", "minSyncReplicas",
 		"postgresGID", "postgresUID", "postgresql", "primaryUpdateMethod", "primaryUpdateStrategy", "probes", "replicationSlots",
-		"smartShutdownTimeout", "startDelay", "stopDelay", "switchoverDelay")
+		"smartShutdownTimeout", "startDelay", "stopDelay", "switchoverDelay"}
+	if _, enrolled := expected["certificates"]; enrolled {
+		allowed = append(allowed, "certificates")
+	}
+	return fields(actual, allowed...)
 }
