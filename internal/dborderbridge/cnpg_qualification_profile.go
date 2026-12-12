@@ -254,7 +254,59 @@ func (r *CNPGQualificationProfileReader) Read(ctx context.Context) (dbordereffec
 	return profile, nil
 }
 
+// ReadServerTLSSecretUID confirms the enrolled CA Secret lifetime and reads the
+// dedicated server Secret UID from the authenticated Kubernetes API. A separate
+// installed read credential needs named GET grants for both Secret names.
+// PartialObjectMetadata keeps the private material outside qualification.
+func (r *CNPGQualificationProfileReader) ReadServerTLSSecretUID(ctx context.Context, profile dbordereffect.CNPGOrderPlanProfile,
+	order dborderowner.EffectOrder,
+) (string, error) {
+	if r == nil || r.client == nil || profile.Namespace != r.config.Namespace {
+		return "", dborderowner.ErrInvalid
+	}
+	trust, err := dbordereffect.CNPGAccountServerTrustCoordinates(profile, order)
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.config.Timeout)
+	defer cancel()
+	token, err := r.config.Credentials(ctx)
+	if err != nil || ctx.Err() != nil || len(token) > 16<<10 || !qualificationToken.MatchString(token) {
+		return "", dborderowner.ErrUnavailable
+	}
+	const accept = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
+	ns := profile.Namespace.Namespace
+	read := func(item dbordereffect.CNPGMaterialItem) (qualificationMetadata, error) {
+		resource := qualificationResource{"v1", "Secret", "secrets", ns, item.Name, item.UID}
+		observed, err := r.readAs(ctx, token, resource, accept, "meta.k8s.io/v1", "PartialObjectMetadata")
+		if err != nil {
+			return qualificationMetadata{}, err
+		}
+		if len(observed.Material) != 0 || len(observed.Status) != 0 || observed.Metadata.ResourceVersion == "0" {
+			return qualificationMetadata{}, dborderowner.ErrDenied
+		}
+		return observed.Metadata, nil
+	}
+	if _, err := read(trust.CASecret); err != nil {
+		return "", err
+	}
+	tls, err := read(trust.TLSSecret)
+	if err != nil {
+		return "", err
+	}
+	if tls.UID == trust.CASecret.UID || tls.UID == profile.Namespace.NamespaceUID {
+		return "", dborderowner.ErrDenied
+	}
+	return tls.UID, nil
+}
+
 func (r *CNPGQualificationProfileReader) read(ctx context.Context, token string, resource qualificationResource) (qualificationObservation, error) {
+	return r.readAs(ctx, token, resource, "application/json", resource.version, resource.kind)
+}
+
+func (r *CNPGQualificationProfileReader) readAs(ctx context.Context, token string, resource qualificationResource,
+	accept, version, kind string,
+) (qualificationObservation, error) {
 	var result qualificationObservation
 	endpoint := r.api
 	endpoint.Path = resource.path()
@@ -263,7 +315,8 @@ func (r *CNPGQualificationProfileReader) read(ctx context.Context, token string,
 		return result, dborderowner.ErrUnavailable
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept", accept)
+	req.Header.Set("Cache-Control", "no-store")
 	response, err := r.client.Do(req)
 	if err != nil {
 		return result, dborderowner.ErrUnavailable
@@ -279,8 +332,8 @@ func (r *CNPGQualificationProfileReader) read(ctx context.Context, token string,
 	}
 	canonical, err := jcs.Transform(raw)
 	var fields map[string]json.RawMessage
-	if err != nil || json.Unmarshal(canonical, &fields) != nil || !jsonFieldsEqual(fields, "apiVersion", resource.version) ||
-		!jsonFieldsEqual(fields, "kind", resource.kind) || json.Unmarshal(fields["metadata"], &result.Metadata) != nil {
+	if err != nil || json.Unmarshal(canonical, &fields) != nil || !jsonFieldsEqual(fields, "apiVersion", version) ||
+		!jsonFieldsEqual(fields, "kind", kind) || json.Unmarshal(fields["metadata"], &result.Metadata) != nil {
 		return qualificationObservation{}, dborderowner.ErrUnavailable
 	}
 	meta := result.Metadata

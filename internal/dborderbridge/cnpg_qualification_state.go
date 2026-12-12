@@ -20,10 +20,11 @@ import (
 type ReadCNPGQualificationProfile func(context.Context) (dbordereffect.CNPGOrderPlanProfile, error)
 
 type CNPGQualificationStateConfig struct {
-	Namespace    dbordereffect.NamespaceTarget
-	ControllerID string
-	Targets      TargetReader
-	ReadProfile  ReadCNPGQualificationProfile
+	Namespace              dbordereffect.NamespaceTarget
+	ControllerID           string
+	Targets                TargetReader
+	ReadProfile            ReadCNPGQualificationProfile
+	ReadServerTLSSecretUID func(context.Context, dbordereffect.CNPGOrderPlanProfile, dborderowner.EffectOrder) (string, error)
 }
 
 type CNPGQualificationStateReader struct {
@@ -110,9 +111,26 @@ func (r *CNPGQualificationStateReader) Read(ctx context.Context, order dborderow
 	if sourceOrder(accepted.Admission) != current || accepted.AttemptID != order.AttemptID || accepted.DecisionID != order.DecisionID {
 		return state, dborderowner.ErrDenied
 	}
+	var tlsSecretUID string
+	if profile.AccountCA != (dbordereffect.CNPGAccountCAEnrollment{}) {
+		if cfg.ReadServerTLSSecretUID == nil {
+			return state, dborderowner.ErrUnavailable
+		}
+		tlsSecretUID, err = cfg.ReadServerTLSSecretUID(ctx, profile, order)
+		if ctx.Err() != nil {
+			return state, dborderowner.ErrUnavailable
+		}
+		if err != nil {
+			return state, safeError(err)
+		}
+		if !jwsv1.ValidJTI(tlsSecretUID) || tlsSecretUID == profile.AccountCA.CASecret.UID || tlsSecretUID == cfg.Namespace.NamespaceUID {
+			return state, dborderowner.ErrDenied
+		}
+	}
 	return dbordereffect.CNPGQualificationState{Accepted: accepted, Current: dborderowner.Admission{
 		Key: current.Key, Class: current.Class, AttemptID: accepted.AttemptID, DecisionID: accepted.DecisionID,
 		ControllerSubjectID: current.ControllerSubjectID, AssignmentGeneration: current.AssignmentGeneration,
 		SpecRevision: current.SpecRevision, SpecDigest: current.SpecDigest, ProtectedTargetsDigest: current.ProtectedTargetsDigest,
-	}, Namespace: profile.Namespace, ProfileDigest: profileDigest, Frozen: qualification.Frozen, Closed: qualification.Closed}, nil
+	}, Namespace: profile.Namespace, ProfileDigest: profileDigest, Frozen: qualification.Frozen, Closed: qualification.Closed,
+		TLSSecretUID: tlsSecretUID}, nil
 }

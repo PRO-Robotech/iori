@@ -115,17 +115,18 @@ func (c *CNPGQualificationCollector) Capture(ctx context.Context, request CNPGQu
 		return empty, err
 	}
 	index := slices.Index(cnpgRegistryOrder[:], request.Operation)
-	if index < 0 || request.Target != draft.Objects[index].Target || !bytes.Equal(raw, draft.Objects[index].Object) {
+	if index < 0 || request.Target != draft.Objects[index].Target ||
+		request.RequestDigest != domainDigest("iori/database/cnpg/qualification-request/v1", raw) {
 		return empty, dborderowner.ErrDenied
 	}
-	object := draft.Objects[index]
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
-	state, err := c.verifier.currentState(ctx, draft)
+	draft, state, err := c.verifier.currentDraft(ctx, draft)
 	if err != nil {
 		return empty, err
 	}
-	if request != c.verifier.dryRunRequest(draft, state, index, request.Nonce) {
+	object := draft.Objects[index]
+	if !bytes.Equal(raw, object.Object) || request != c.verifier.dryRunRequest(draft, state, index, request.Nonce) {
 		return empty, dborderowner.ErrDenied
 	}
 	token, err := c.credentials(ctx, state.Namespace, c.verifier.actor)

@@ -44,7 +44,7 @@ func (e CNPGAccountCAEnrollment) valid(namespace NamespaceTarget) bool {
 // based on independent readback from that namespace.
 func CNPGAccountServerTrustCoordinates(profile CNPGOrderPlanProfile, order dborderowner.EffectOrder) (CNPGAccountServerTrust, error) {
 	cluster, err := cnpgOrderPlanClusterName(profile.Namespace, order)
-	if err != nil || !profile.AccountCA.valid(profile.Namespace) {
+	if err != nil || !observedNamespaceValid(profile.Namespace) || !profile.AccountCA.valid(profile.Namespace) {
 		return CNPGAccountServerTrust{}, dborderowner.ErrInvalid
 	}
 	trust := CNPGAccountServerTrust{

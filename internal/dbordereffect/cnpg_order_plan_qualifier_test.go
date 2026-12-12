@@ -70,6 +70,34 @@ func TestCNPGOrderQualifierInstallsExactEvidenceAndApproval(t *testing.T) {
 	}
 }
 
+func TestCNPGOrderQualifierPinsAccountServerSecretBeforeDryRun(t *testing.T) {
+	f := newCNPGQualifierFixtureWithTrust(t, true)
+	tlsUID := f.state.TLSSecretUID
+	f.state.TLSSecretUID = ""
+	if _, err := f.qualifier.Qualify(t.Context(), f.draft.Order); !errors.Is(err, dborderowner.ErrDenied) || f.calls != 0 {
+		t.Fatalf("an unresolved server Secret reached native dry-run: %v", err)
+	}
+	f.state.TLSSecretUID = tlsUID
+	qualification, err := f.qualifier.Qualify(t.Context(), f.draft.Order)
+	if err != nil || qualification.Approval.TLSSecretUID != tlsUID || qualification.State.TLSSecretUID != tlsUID {
+		t.Fatalf("the approval did not seal the independently read UID: %v", err)
+	}
+	f.state.TLSSecretUID = uid(430)
+	if err := f.installer.Install(t.Context(), qualification); !errors.Is(err, dborderowner.ErrDenied) {
+		t.Fatalf("a replaced server Secret passed installation: %v", err)
+	}
+	if runtime.GOOS == "linux" {
+		f.state.TLSSecretUID = tlsUID
+		if err := f.installer.Install(t.Context(), qualification); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := f.renderer.Load(t.Context(), f.draft.Order)
+		if err != nil || loaded.ServerTrust.TLSSecret.UID != tlsUID {
+			t.Fatalf("installed approval failed to load the exact Secret UID: %v", err)
+		}
+	}
+}
+
 func TestCNPGOrderQualifierRejectsMismatchedAuthenticatedAudit(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -161,7 +189,24 @@ type cnpgQualifierFixture struct {
 
 func newCNPGQualifierFixture(t *testing.T) *cnpgQualifierFixture {
 	t.Helper()
-	_, renderer, draft, approvalKey := cnpgOrderPlanFixture(t)
+	return newCNPGQualifierFixtureWithTrust(t, false)
+}
+
+func newCNPGQualifierFixtureWithTrust(t *testing.T, accountRoot bool) *cnpgQualifierFixture {
+	t.Helper()
+	cfg, renderer, draft, approvalKey := cnpgOrderPlanFixture(t)
+	if accountRoot {
+		cfg.Profile.AccountCA = testCNPGAccountCA(cfg.Profile.Namespace)
+		var err error
+		renderer, err = NewCNPGOrderPlanRenderer(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		draft, err = renderer.draft(draft.Order, uid(420))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -172,7 +217,7 @@ func newCNPGQualifierFixture(t *testing.T) *cnpgQualifierFixture {
 	fixture := &cnpgQualifierFixture{t: t, renderer: renderer, draft: draft, collectorKey: key, native: cnpgOrderTestApproval(t, draft),
 		state: CNPGQualificationState{Accepted: dborderowner.AcceptedOrder{Admission: admission, AcceptedAt: time.Now().UTC().Add(-time.Minute),
 			EvidenceDigest: domainDigest("fixture", []byte("order acceptance"))}, Current: admission,
-			Namespace: renderer.profile.Namespace, ProfileDigest: draft.ProfileDigest}}
+			Namespace: renderer.profile.Namespace, ProfileDigest: draft.ProfileDigest, TLSSecretUID: draft.ServerTrust.TLSSecret.UID}}
 	actor := WriterIdentity{Username: "system:serviceaccount:db-infra:dry-run-qualifier", UID: uid(400)}
 	readState := func(_ context.Context, _ dborderowner.EffectOrder) (CNPGQualificationState, error) {
 		return fixture.state, nil

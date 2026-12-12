@@ -159,6 +159,7 @@ func (cfg databaseQualificationInstallerConfig) install(ctx context.Context, evi
 	defer target.Close()
 	state, err := dborderbridge.OpenCNPGQualificationState(ctx, database, wal, dborderbridge.CNPGQualificationStateConfig{
 		Namespace: ns, ControllerID: cfg.Controller.ID, Targets: target, ReadProfile: profiles.Read,
+		ReadServerTLSSecretUID: profiles.ReadServerTLSSecretUID,
 	})
 	if err != nil {
 		return err

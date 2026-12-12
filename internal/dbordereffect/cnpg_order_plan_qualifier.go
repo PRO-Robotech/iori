@@ -40,6 +40,8 @@ type CNPGQualificationState struct {
 	ProfileDigest string
 	Frozen        bool
 	Closed        bool
+	// TLSSecretUID is fresh readback of the order's external server Secret.
+	TLSSecretUID string `json:",omitempty"`
 }
 
 type ReadCNPGQualificationState func(context.Context, dborderowner.EffectOrder) (CNPGQualificationState, error)
@@ -189,7 +191,7 @@ func (q *CNPGOrderPlanQualifier) Qualify(ctx context.Context, order dborderowner
 	if err != nil {
 		return empty, err
 	}
-	state, err := q.verifier.currentState(ctx, draft)
+	draft, state, err := q.verifier.currentDraft(ctx, draft)
 	if err != nil {
 		return empty, err
 	}
@@ -233,6 +235,20 @@ func (q *CNPGOrderPlanQualifier) Qualify(ctx context.Context, order dborderowner
 	return result, nil
 }
 
+func (v cnpgQualificationVerifier) currentDraft(ctx context.Context, draft CNPGOrderPlanDraft) (CNPGOrderPlanDraft, CNPGQualificationState, error) {
+	state, err := v.currentState(ctx, draft)
+	if err != nil {
+		return CNPGOrderPlanDraft{}, CNPGQualificationState{}, err
+	}
+	if state.TLSSecretUID != "" {
+		draft, err = v.renderer.draft(draft.Order, state.TLSSecretUID)
+		if err != nil {
+			return CNPGOrderPlanDraft{}, CNPGQualificationState{}, err
+		}
+	}
+	return draft, state, nil
+}
+
 func (v cnpgQualificationVerifier) currentState(ctx context.Context, draft CNPGOrderPlanDraft) (CNPGQualificationState, error) {
 	if ctx.Err() != nil {
 		return CNPGQualificationState{}, dborderowner.ErrUnavailable
@@ -251,6 +267,15 @@ func (v cnpgQualificationVerifier) currentState(ctx context.Context, draft CNPGO
 		state.Accepted.AcceptedAt.IsZero() || state.Accepted.AcceptedAt.After(time.Now()) {
 		return CNPGQualificationState{}, dborderowner.ErrDenied
 	}
+	trust := draft.ServerTrust
+	if trust == (CNPGAccountServerTrust{}) {
+		if state.TLSSecretUID != "" {
+			return CNPGQualificationState{}, dborderowner.ErrDenied
+		}
+	} else if !trust.validTLSSecretUID(state.TLSSecretUID, state.Namespace) ||
+		(trust.TLSSecret.UID != "" && trust.TLSSecret.UID != state.TLSSecretUID) {
+		return CNPGQualificationState{}, dborderowner.ErrDenied
+	}
 	state.Accepted.AcceptedAt = state.Accepted.AcceptedAt.UTC()
 	return state, nil
 }
@@ -266,7 +291,8 @@ func (v cnpgQualificationVerifier) dryRunRequest(draft CNPGOrderPlanDraft, state
 }
 
 func (v cnpgQualificationVerifier) approvalFromCaptures(draft CNPGOrderPlanDraft, result CNPGQualifiedOrderApproval) (CNPGOrderPlanApproval, error) {
-	approval := CNPGOrderPlanApproval{Order: draft.Order, ProfileDigest: draft.ProfileDigest, DraftDigests: draft.DraftDigests}
+	approval := CNPGOrderPlanApproval{Order: draft.Order, ProfileDigest: draft.ProfileDigest, DraftDigests: draft.DraftDigests,
+		TLSSecretUID: draft.ServerTrust.TLSSecret.UID}
 	seenAudit, seenNonce := make(map[string]bool, cnpgResourceCount), make(map[string]bool, cnpgResourceCount)
 	for index, signed := range result.Captures {
 		capture := signed.Capture

@@ -8,19 +8,22 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dbordereffect"
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
 )
 
 func TestCNPGQualificationProfileReadsLiveKubernetes(t *testing.T) {
-	plan, _ := nativePlanFixture(t)
+	plan, draft := nativePlanFixture(t)
 	profile := plan.CNPG.Profile
 	profile.AdmissionProfileDigest = ""
 	cfg := CNPGQualificationProfileConfig{
@@ -75,6 +78,21 @@ func TestCNPGQualificationProfileReadsLiveKubernetes(t *testing.T) {
 			"containers": []map[string]string{{"name": cfg.OperatorContainer, "image": profile.OperatorImage}},
 		}}},
 	})
+	enrolled := profile
+	enrolled.AccountCA = dbordereffect.CNPGAccountCAEnrollment{
+		AccountID: profile.Namespace.Scope.Address.AccountID, RootDERSHA256: "sha256:" + strings.Repeat("d", 64),
+		CASecret: dbordereffect.CNPGMaterialItem{Name: "account-server-ca", UID: nativePlanUID(60)},
+	}
+	serverTrust, err := dbordereffect.CNPGAccountServerTrustCoordinates(enrolled, draft.Order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := add("v1", "secrets", "Secret", ns, serverTrust.CASecret.Name, serverTrust.CASecret.UID, nil)
+	leafUID := nativePlanUID(61)
+	leaf := add("v1", "secrets", "Secret", ns, serverTrust.TLSSecret.Name, leafUID, nil)
+	for _, secret := range []map[string]any{root, leaf} {
+		secret["apiVersion"], secret["kind"] = "meta.k8s.io/v1", "PartialObjectMetadata"
+	}
 	var mu sync.Mutex
 	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		mu.Lock()
@@ -82,6 +100,12 @@ func TestCNPGQualificationProfileReadsLiveKubernetes(t *testing.T) {
 		if req.Method != http.MethodGet || req.URL.RawQuery != "" || req.Header.Get("Authorization") != "Bearer read-only-fixture" {
 			t.Errorf("unexpected native request %s %s", req.Method, req.URL)
 			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if strings.Contains(req.URL.Path, "/secrets/") &&
+			req.Header.Get("Accept") != "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1" {
+			t.Error("read requested Secret values")
+			w.WriteHeader(http.StatusNotAcceptable)
 			return
 		}
 		object := fixture[req.URL.Path]
@@ -121,6 +145,22 @@ func TestCNPGQualificationProfileReadsLiveKubernetes(t *testing.T) {
 	repeat, err := reader.Read(t.Context())
 	if err != nil || repeat != initial {
 		t.Fatalf("unchanged Kubernetes enrollment moved: %+v (%v)", repeat, err)
+	}
+	if got, err := reader.ReadServerTLSSecretUID(t.Context(), enrolled, draft.Order); err != nil || got != leafUID {
+		t.Fatalf("read failed to confirm the two distinct Secret lifetimes: %v", err)
+	}
+	mu.Lock()
+	leaf["apiVersion"], leaf["kind"] = "v1", "Secret"
+	mu.Unlock()
+	if got, err := reader.ReadServerTLSSecretUID(t.Context(), enrolled, draft.Order); err == nil || got != "" {
+		t.Fatal("read accepted a full Secret as the UID witness")
+	}
+	mu.Lock()
+	leaf["apiVersion"], leaf["kind"] = "meta.k8s.io/v1", "PartialObjectMetadata"
+	root["metadata"].(map[string]any)["uid"] = nativePlanUID(62)
+	mu.Unlock()
+	if got, err := reader.ReadServerTLSSecretUID(t.Context(), enrolled, draft.Order); !errors.Is(err, dborderowner.ErrDenied) || got != "" {
+		t.Fatalf("read accepted a replacement root Secret: %v", err)
 	}
 	mu.Lock()
 	guard["metadata"].(map[string]any)["generation"] = 3

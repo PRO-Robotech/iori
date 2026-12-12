@@ -43,7 +43,7 @@ func (i *CNPGOrderPlanInstaller) Install(ctx context.Context, result CNPGQualifi
 	if err != nil {
 		return err
 	}
-	state, err := i.verifier.currentState(ctx, draft)
+	draft, state, err := i.verifier.currentDraft(ctx, draft)
 	if err != nil {
 		return err
 	}
