@@ -361,7 +361,7 @@ func TestEtcdAdmissionReaderFailsOverTransportOnly(t *testing.T) {
 
 func TestEtcdAdmissionReaderRejectsInvalidResponse(t *testing.T) {
 	record := testEtcdRecord(t, testAdmission())
-	reader := EtcdAdmissionReader{installationID: testInstallation, clusterID: testEtcdClusterID, key: testAdmissionKey}
+	reader := etcdExactReader{installationID: testInstallation, clusterID: testEtcdClusterID, key: testAdmissionKey}
 	for _, tt := range []struct {
 		name   string
 		change func(*etcdserverpb.RangeResponse)
@@ -430,7 +430,7 @@ func TestEtcdAdmissionRecordStrictFields(t *testing.T) {
 }
 
 func TestEtcdAdmissionReaderVetoesRevisionRegression(t *testing.T) {
-	r := new(EtcdAdmissionReader)
+	r := new(etcdExactReader)
 	firstDigest := sha256.Sum256([]byte("initial-record"))
 	secondDigest := sha256.Sum256([]byte("next-record"))
 	for _, tt := range []struct {

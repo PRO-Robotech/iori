@@ -46,7 +46,7 @@ func newObservationQuorum() *observationQuorum {
 
 func (q *observationQuorum) journal() *EtcdObservationJournal {
 	const prefix = "/iori-test/observation"
-	reader := &EtcdAdmissionReader{key: testAdmissionKey, installationID: testInstallation, clusterID: testEtcdClusterID}
+	reader := &EtcdAdmissionReader{&etcdExactReader{key: testAdmissionKey, installationID: testInstallation, clusterID: testEtcdClusterID}}
 	return &EtcdObservationJournal{
 		reader: reader, prefix: prefix, authority: observationAuthority(reader, prefix),
 		slots: 2, now: time.Now,

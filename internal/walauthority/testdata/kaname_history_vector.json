@@ -1,0 +1,5 @@
+{
+  "publicKey":"A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+  "challenge":{"installationId":"test-installation","nonce":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX","primary":{"systemIdentifier":"987654321","databaseOid":16385,"bootstrapTimeline":"00000001","bootstrappedAt":"2026-11-26T10:20:30.123456Z","timeline":"00000002","startedAt":"2026-11-26T12:30:40.654321Z"}},
+  "proof":{"fence":{"active":true,"generation":"7","revision":"89","primary":{"systemIdentifier":"987654321","databaseOid":16385,"bootstrapTimeline":"00000001","bootstrappedAt":"2026-11-26T10:20:30.123456Z","timeline":"00000002","startedAt":"2026-11-26T12:30:40.654321Z"},"checkpointDigest":"sha256:1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a","minimumFlushLsn":"1/80"},"observedAt":"2026-11-26T12:45:00.123456789Z","signature":"XQ0UwnfA-sRZwIxX8Tqskzkctlzh3xn7tMfU8KP1CVs5FzyVeqYN2nCD59X5W8DJQq3mLC_37YO7Rp1T89-sCQ"}
+}

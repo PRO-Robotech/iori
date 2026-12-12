@@ -66,7 +66,9 @@ type etcdMember struct {
 
 // EtcdAdmissionReader reads a persistent admission via the native etcd KV
 // service. Each call asks the current quorum for a new linearizable read.
-type EtcdAdmissionReader struct {
+type EtcdAdmissionReader struct{ *etcdExactReader }
+
+type etcdExactReader struct {
 	installationID string
 	key            string
 	clusterID      uint64
@@ -93,6 +95,14 @@ var _ AdmissionReader = (*EtcdAdmissionReader)(nil)
 // NewEtcdAdmissionReader configures the pinned connections without making a
 // read. The returned reader owns those connections.
 func NewEtcdAdmissionReader(config EtcdConfig) (*EtcdAdmissionReader, error) {
+	reader, err := newEtcdExactReader(config)
+	if err != nil {
+		return nil, err
+	}
+	return &EtcdAdmissionReader{reader}, nil
+}
+
+func newEtcdExactReader(config EtcdConfig) (*etcdExactReader, error) {
 	if config.Timeout == 0 {
 		config.Timeout = defaultTimeout
 	}
@@ -106,7 +116,7 @@ func NewEtcdAdmissionReader(config EtcdConfig) (*EtcdAdmissionReader, error) {
 	if err != nil {
 		return nil, err
 	}
-	reader := &EtcdAdmissionReader{
+	reader := &etcdExactReader{
 		installationID: config.InstallationID, key: config.Key, clusterID: clusterID, timeout: config.Timeout,
 		clientChain: chain, now: time.Now,
 	}
@@ -138,7 +148,10 @@ func NewEtcdAdmissionReader(config EtcdConfig) (*EtcdAdmissionReader, error) {
 }
 
 // Close releases the member connections.
-func (r *EtcdAdmissionReader) Close() error {
+func (r *etcdExactReader) Close() error {
+	if r == nil {
+		return nil
+	}
 	var err error
 	for _, member := range r.members {
 		err = errors.Join(err, member.conn.Close())
@@ -254,8 +267,27 @@ func etcdEndpointHost(address string) (string, bool) {
 }
 
 func (r *EtcdAdmissionReader) CurrentAdmission(ctx context.Context, installationID string) (Admission, error) {
-	if r == nil || len(r.members) == 0 || installationID != r.installationID {
+	if r == nil {
 		return Admission{}, errUnavailable
+	}
+	var admission Admission
+	err := r.readRecord(ctx, installationID, func(value []byte, revision int64) bool {
+		var valid bool
+		admission, valid = decodeEtcdRecord(value, installationID)
+		admission.Revision = uint64(revision)
+		return valid
+	})
+	if err != nil {
+		return Admission{}, err
+	}
+	return admission, nil
+}
+
+// readRecord only advances the high-water mark after the calling admission
+// decoder has accepted the persistent record's own typed schema.
+func (r *etcdExactReader) readRecord(ctx context.Context, installationID string, decode func([]byte, int64) bool) error {
+	if r == nil || len(r.members) == 0 || installationID != r.installationID {
+		return errUnavailable
 	}
 	// Certificate authentication is scoped to this reader's credential.
 	ctx, cancel := context.WithTimeout(metadata.NewOutgoingContext(ctx, nil), r.timeout)
@@ -281,49 +313,44 @@ func (r *EtcdAdmissionReader) CurrentAdmission(ctx context.Context, installation
 			case codes.OK, codes.Unavailable, codes.DeadlineExceeded:
 				continue
 			default:
-				return Admission{}, errUnavailable
+				return errUnavailable
 			}
 		}
 		now := r.now()
 		if !ownerhttp.CertificateChainValidAt(r.clientChain, now) {
-			return Admission{}, errUnavailable
+			return errUnavailable
 		}
 		tlsInfo, ok := remote.AuthInfo.(credentials.TLSInfo)
 		if !ok || !ownerhttp.PeerValidAt(tlsInfo.State, now) {
 			continue
 		}
-		admission, revision, valid := r.decodeResponse(member.id, response)
-		if !valid || !r.observeRevision(ctx, revision) {
-			return Admission{}, errInvalidResponse
+		value, revision, valid := r.decodeResponse(member.id, response)
+		if !valid || !decode(value, revision.mod) || !r.observeRevision(ctx, revision) {
+			return errInvalidResponse
 		}
 		r.preferred.Store(uint32(index))
-		return admission, nil
+		return nil
 	}
-	return Admission{}, errUnavailable
+	return errUnavailable
 }
 
-func (r *EtcdAdmissionReader) decodeResponse(memberID uint64, response *etcdserverpb.RangeResponse) (Admission, etcdRecordRevision, bool) {
+func (r *etcdExactReader) decodeResponse(memberID uint64, response *etcdserverpb.RangeResponse) ([]byte, etcdRecordRevision, bool) {
 	if response == nil || response.Header == nil || response.Header.ClusterId != r.clusterID ||
 		response.Header.MemberId != memberID || response.Header.RaftTerm == 0 ||
 		response.Count != 1 || response.More || len(response.Kvs) != 1 {
-		return Admission{}, etcdRecordRevision{}, false
+		return nil, etcdRecordRevision{}, false
 	}
 	record := response.Kvs[0]
 	if record == nil || string(record.Key) != r.key || record.Lease != 0 || record.Version <= 0 ||
 		record.CreateRevision <= 0 || record.ModRevision < record.CreateRevision || response.Header.Revision < record.ModRevision {
-		return Admission{}, etcdRecordRevision{}, false
+		return nil, etcdRecordRevision{}, false
 	}
-	admission, valid := decodeEtcdRecord(record.Value, r.installationID)
-	if !valid {
-		return Admission{}, etcdRecordRevision{}, false
-	}
-	admission.Revision = uint64(record.ModRevision)
-	return admission, etcdRecordRevision{
+	return record.Value, etcdRecordRevision{
 		created: record.CreateRevision, mod: record.ModRevision, version: record.Version, digest: sha256.Sum256(record.Value),
 	}, true
 }
 
-func (r *EtcdAdmissionReader) observeRevision(ctx context.Context, revision etcdRecordRevision) bool {
+func (r *etcdExactReader) observeRevision(ctx context.Context, revision etcdRecordRevision) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if verificationExpired(ctx) || revision.mod < r.latest.mod {
