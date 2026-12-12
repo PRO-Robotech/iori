@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
 
 func TestCNPGWriterGuardAuditFileReturnsEveryCandidateFromItsCut(t *testing.T) {
@@ -152,9 +153,28 @@ func cnpgWriterGuardAuditFileEvent(stage, id, uri string) []byte {
 
 func cnpgWriterGuardAuditFileConfig(t *testing.T, query CNPGWriterGuardProbeAuditQuery, raw []byte) (CNPGWriterGuardAuditFileConfig, ed25519.PrivateKey) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "native-audit.jsonl")
+	// testing.TempDir can return a group-writable child under the runner's
+	// umask. The audit reader requires a protected physical path.
+	directory, err := os.MkdirTemp("/tmp", "iori-cnpg-writer-audit-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(directory); err != nil {
+			t.Error(err)
+		}
+	})
+	physical, err := filepath.EvalSymlinks(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(physical, "native-audit.jsonl")
 	if err := os.WriteFile(path, raw, 0600); err != nil {
 		t.Fatal(err)
+	}
+	got, err := trustedfile.Read(path, cnpgWriterGuardMaxAuditFile, false)
+	if err != nil || !bytes.Equal(got, raw) {
+		t.Fatalf("native audit fixture failed the trusted-file check: %v", err)
 	}
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
