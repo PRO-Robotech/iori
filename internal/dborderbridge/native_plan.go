@@ -132,7 +132,9 @@ func (p *NativePlan) resolveMaterial(ctx context.Context, order dborderowner.Eff
 	if err := requireFrozenNativePlan(ctx, journal.ReadFrozenPlan, order, digest); err != nil {
 		return dbordereffect.CNPGMaterialOrder{}, err
 	}
-	return dbordereffect.CNPGMaterialOrder{Accepted: accepted.Accepted, ProviderPlanDigest: digest, Target: cnpg.MaterialTarget,
+	target := cnpg.MaterialTarget
+	target.ServerTrust = cnpg.ServerTrust
+	return dbordereffect.CNPGMaterialOrder{Accepted: accepted.Accepted, ProviderPlanDigest: digest, Target: target,
 		Pin: dborderowner.ResourceAttestation{Key: order.Key, AttemptID: order.AttemptID, Resources: *accepted.Resources}}, nil
 }
 
