@@ -257,7 +257,9 @@ func (r *CNPGQualificationProfileReader) Read(ctx context.Context) (dbordereffec
 // ReadServerTLSSecretUID confirms the enrolled CA Secret lifetime and reads the
 // dedicated server Secret UID from the authenticated Kubernetes API. A separate
 // installed read credential needs named GET grants for both Secret names.
-// PartialObjectMetadata keeps the private material outside qualification.
+// PartialObjectMetadata keeps private data out of this response. Kubernetes
+// authorizes full Secret reads with the same credential, so keep it in the
+// trusted installation reader and separate it from the dry-run identity.
 func (r *CNPGQualificationProfileReader) ReadServerTLSSecretUID(ctx context.Context, profile dbordereffect.CNPGOrderPlanProfile,
 	order dborderowner.EffectOrder,
 ) (string, error) {

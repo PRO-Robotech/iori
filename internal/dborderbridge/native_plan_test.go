@@ -142,29 +142,9 @@ func TestNativePlanMaterialRequiresExactWALConfirmedPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now()
-	frozen := dborderowner.FrozenEffectPlan{Plan: current, Digest: providerDigest, FrozenAt: now}
-	accepted := dborderowner.Order{
-		Accepted: dborderowner.AcceptedOrder{Admission: dborderowner.Admission{Key: draft.Order.Key, AttemptID: draft.Order.AttemptID,
-			DecisionID: draft.Order.DecisionID, Class: spec.DatabaseClassPostgresSmall}, AcceptedAt: now, EvidenceDigest: providerDigest},
-		Resources: &dborderowner.Resources{ClusterID: cfg.Registry.ClusterID, NamespaceUID: cfg.Registry.NamespaceUID,
-			DatabaseClusterUID: nativePlanUID(31), DatabaseUID: nativePlanUID(32), RuntimeRoleUID: nativePlanUID(33)},
-		ResourceEvidenceDigest: providerDigest,
-	}
-	read, err := plan.MaterialReader(NativePlanJournal{
-		ReadOrder: func(_ context.Context, key dborderowner.Key) (dborderowner.Order, error) {
-			if key != draft.Order.Key {
-				return dborderowner.Order{}, dborderowner.ErrDenied
-			}
-			return accepted, nil
-		},
-		ReadFrozenPlan: func(_ context.Context, order dborderowner.EffectOrder) (dborderowner.FrozenEffectPlan, error) {
-			if order != draft.Order {
-				return dborderowner.FrozenEffectPlan{}, dborderowner.ErrDenied
-			}
-			return frozen, nil
-		},
-	})
+	frozen := dborderowner.FrozenEffectPlan{Plan: current, Digest: providerDigest, FrozenAt: time.Now()}
+	journal, accepted := nativePlanMaterialJournal(cfg, &frozen)
+	read, err := plan.MaterialReader(journal)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +173,119 @@ func TestNativePlanMaterialRequiresExactWALConfirmedPlan(t *testing.T) {
 	}
 }
 
+func TestNativePlanMaterialPinsAccountServerTrust(t *testing.T) {
+	ctx := context.Background()
+	cfg, order, key := nativePlanFixtureConfig(t)
+	cfg.CNPG.Profile.AccountCA = dbordereffect.CNPGAccountCAEnrollment{
+		AccountID:     order.Key.Scope.Address.AccountID,
+		RootDERSHA256: "sha256:" + strings.Repeat("d", 64),
+		CASecret:      dbordereffect.CNPGMaterialItem{Name: "account-root", UID: nativePlanUID(61)},
+		CASecretWriter: dbordereffect.WriterIdentity{
+			Username: "system:serviceaccount:db-infra:ca-writer", UID: nativePlanUID(62),
+		},
+		TLSSecretWriter: dbordereffect.WriterIdentity{
+			Username: "system:serviceaccount:db-infra:tls-writer", UID: nativePlanUID(63),
+		},
+	}
+	tlsSecretUID := nativePlanUID(64)
+	draft := writeNativePlanApproval(t, cfg, order, key, tlsSecretUID)
+	plan, err := NewNativePlan(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := plan.CurrentPlan(ctx, order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := dborderowner.CanonicalEffectPlanDigest(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frozen := dborderowner.FrozenEffectPlan{Plan: current, Digest: digest, FrozenAt: time.Now()}
+	journal, accepted := nativePlanMaterialJournal(cfg, &frozen)
+	read, err := plan.MaterialReader(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := draft.MaterialTarget
+	target.ServerTrust = dbordereffect.CNPGAccountServerTrust{
+		CNPGAccountCAEnrollment: cfg.CNPG.Profile.AccountCA,
+		ServerDNS:               target.ClusterName + "-rw.db-infra.svc",
+		TLSSecret:               dbordereffect.CNPGMaterialItem{Name: target.ClusterName + "-server-tls", UID: tlsSecretUID},
+	}
+	want := dbordereffect.CNPGMaterialOrder{Accepted: accepted.Accepted, Target: target, ProviderPlanDigest: digest,
+		Pin: dborderowner.ResourceAttestation{Key: order.Key, AttemptID: order.AttemptID, Resources: *accepted.Resources}}
+	if material, err := read(ctx, order); err != nil || material != want {
+		t.Fatalf("resolved material = %+v, err = %v, want %+v", material, err, want)
+	}
+
+	newRoot := cfg
+	newRoot.CNPG.Profile.AccountCA.RootDERSHA256 = "sha256:" + strings.Repeat("e", 64)
+	for _, change := range []struct {
+		name         string
+		config       NativePlanConfig
+		tlsSecretUID string
+	}{
+		{name: "account root replacement", config: newRoot, tlsSecretUID: tlsSecretUID},
+		{name: "TLS Secret replacement", config: cfg, tlsSecretUID: nativePlanUID(65)},
+	} {
+		t.Run(change.name, func(t *testing.T) {
+			writeNativePlanApproval(t, change.config, order, key, change.tlsSecretUID)
+			replacement, err := NewNativePlan(change.config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			current, err := replacement.CurrentPlan(ctx, order)
+			if err != nil {
+				t.Fatalf("replacement approval could not load: %v", err)
+			}
+			digest, err := dborderowner.CanonicalEffectPlanDigest(current)
+			if err != nil || digest == frozen.Digest {
+				t.Fatalf("replacement plan digest = %q, previous = %q, err = %v", digest, frozen.Digest, err)
+			}
+			read, err := replacement.MaterialReader(journal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if material, err := read(ctx, order); !errors.Is(err, dborderowner.ErrDenied) || material != (dbordereffect.CNPGMaterialOrder{}) {
+				t.Fatalf("replacement against original frozen plan returned material %+v, err = %v", material, err)
+			}
+		})
+	}
+}
+
+func nativePlanMaterialJournal(cfg NativePlanConfig, frozen *dborderowner.FrozenEffectPlan) (NativePlanJournal, *dborderowner.Order) {
+	order := frozen.Plan.Order
+	accepted := &dborderowner.Order{
+		Accepted: dborderowner.AcceptedOrder{Admission: dborderowner.Admission{Key: order.Key, AttemptID: order.AttemptID,
+			DecisionID: order.DecisionID, Class: spec.DatabaseClassPostgresSmall}, AcceptedAt: frozen.FrozenAt, EvidenceDigest: frozen.Digest},
+		Resources: &dborderowner.Resources{ClusterID: cfg.Registry.ClusterID, NamespaceUID: cfg.Registry.NamespaceUID,
+			DatabaseClusterUID: nativePlanUID(31), DatabaseUID: nativePlanUID(32), RuntimeRoleUID: nativePlanUID(33)},
+		ResourceEvidenceDigest: frozen.Digest,
+	}
+	return NativePlanJournal{
+		ReadOrder: func(_ context.Context, key dborderowner.Key) (dborderowner.Order, error) {
+			if key != order.Key {
+				return dborderowner.Order{}, dborderowner.ErrDenied
+			}
+			return *accepted, nil
+		},
+		ReadFrozenPlan: func(_ context.Context, candidate dborderowner.EffectOrder) (dborderowner.FrozenEffectPlan, error) {
+			if candidate != order {
+				return dborderowner.FrozenEffectPlan{}, dborderowner.ErrDenied
+			}
+			return *frozen, nil
+		},
+	}, accepted
+}
+
 func nativePlanFixture(t *testing.T) (NativePlanConfig, dbordereffect.CNPGOrderPlanDraft) {
+	t.Helper()
+	cfg, order, key := nativePlanFixtureConfig(t)
+	return cfg, writeNativePlanApproval(t, cfg, order, key, "")
+}
+
+func nativePlanFixtureConfig(t *testing.T) (NativePlanConfig, dborderowner.EffectOrder, ed25519.PrivateKey) {
 	t.Helper()
 	public, private, err := ed25519.GenerateKey(nil)
 	if err != nil {
@@ -226,6 +318,11 @@ func nativePlanFixture(t *testing.T) (NativePlanConfig, dbordereffect.CNPGOrderP
 			Vault: vault, VaultPathPrefix: "kv/data/database/orders"},
 	}
 	order := dborderowner.EffectOrder{Key: dborderowner.Key{Scope: scope, RequestID: "notes"}, AttemptID: nativePlanUID(4), DecisionID: nativePlanUID(5)}
+	return cfg, order, private
+}
+
+func writeNativePlanApproval(t *testing.T, cfg NativePlanConfig, order dborderowner.EffectOrder, private ed25519.PrivateKey, tlsSecretUID string) dbordereffect.CNPGOrderPlanDraft {
+	t.Helper()
 	renderer, err := dbordereffect.NewCNPGOrderPlanRenderer(cfg.CNPG)
 	if err != nil {
 		t.Fatal(err)
@@ -234,7 +331,8 @@ func nativePlanFixture(t *testing.T) (NativePlanConfig, dbordereffect.CNPGOrderP
 	if err != nil {
 		t.Fatal(err)
 	}
-	approval := dbordereffect.CNPGOrderPlanApproval{Order: order, ProfileDigest: draft.ProfileDigest, DraftDigests: draft.DraftDigests}
+	approval := dbordereffect.CNPGOrderPlanApproval{Order: order, ProfileDigest: draft.ProfileDigest, DraftDigests: draft.DraftDigests,
+		TLSSecretUID: tlsSecretUID}
 	for i, object := range draft.Objects {
 		approval.AuditIDs[i] = nativePlanUID(40 + i)
 		approval.Objects[i] = object.Object
@@ -242,13 +340,31 @@ func nativePlanFixture(t *testing.T) (NativePlanConfig, dbordereffect.CNPGOrderP
 			continue
 		}
 		var body struct {
-			APIVersion string          `json:"apiVersion"`
-			Kind       string          `json:"kind"`
-			Metadata   json.RawMessage `json:"metadata"`
-			Spec       map[string]any  `json:"spec"`
+			APIVersion string         `json:"apiVersion"`
+			Kind       string         `json:"kind"`
+			Metadata   map[string]any `json:"metadata"`
+			Spec       map[string]any `json:"spec"`
 		}
 		if err := json.Unmarshal(object.Object, &body); err != nil {
 			t.Fatal(err)
+		}
+		if tlsSecretUID != "" {
+			// Qualification adds the independently read TLS Secret UID before dry-run.
+			trust := draft.ServerTrust
+			trust.TLSSecret.UID = tlsSecretUID
+			encoded, err := json.Marshal(trust)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body.Metadata["annotations"] = map[string]string{"iori.pro-robotech.io/account-server-trust": string(encoded)}
+			submitted, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			approval.DraftDigests[i], err = dbordereffect.CreateBodyDigest(object.Target, submitted)
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
 		body.Spec["postgresql"] = map[string]any{"parameters": map[string]string{"ssl": "on"}}
 		body.Spec["probes"] = map[string]any{"liveness": map[string]bool{"enabled": true}}
@@ -266,10 +382,10 @@ func nativePlanFixture(t *testing.T) (NativePlanConfig, dbordereffect.CNPGOrderP
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(directory, draft.ApprovalFile), bundle, 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(cfg.CNPG.ApprovedDirectory, draft.ApprovalFile), bundle, 0600); err != nil {
 		t.Fatal(err)
 	}
-	return cfg, draft
+	return draft
 }
 
 func nativePlanUID(n int) string { return fmt.Sprintf("00000000-0000-4000-8000-%012d", n) }
