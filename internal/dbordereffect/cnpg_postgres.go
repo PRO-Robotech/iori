@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -40,6 +41,19 @@ func VerifyCNPGPostgres(ctx context.Context, probe CNPGMaterialProbe) (CNPGMater
 				OR role.rolname = 'pg_database_owner' OR role.oid = db.datdba))
 		FROM pg_catalog.pg_database AS db WHERE db.datname = current_database()`
 	var identity CNPGMaterialSQLIdentity
+	if probe.ServerLeafDERSHA256 != "" {
+		peer, ok := connection.PgConn().Conn().(*tls.Conn)
+		if !ok {
+			return CNPGMaterialSQLIdentity{}, ErrUnresolvedCNPGMaterial
+		}
+		state := peer.ConnectionState()
+		if !state.HandshakeComplete || verifyCNPGPeer(state, probe.ServerLeafDERSHA256) != nil {
+			return CNPGMaterialSQLIdentity{}, ErrUnresolvedCNPGMaterial
+		}
+		leaf := state.PeerCertificates[0]
+		identity.ServerLeafDERSHA256 = cnpgCertificateDigest(leaf)
+		identity.ServerTLSValidUntil = earliestCNPGCertificateExpiry(state.VerifiedChains, leaf.NotAfter)
+	}
 	var restricted bool
 	err = connection.QueryRow(ctx, query).Scan(&identity.Database, &identity.SessionUser, &identity.CurrentUser, &identity.Primary, &restricted)
 	if err != nil || ctx.Err() != nil || !identity.Primary || !restricted || identity.Database != config.Database ||
@@ -51,7 +65,8 @@ func VerifyCNPGPostgres(ctx context.Context, probe CNPGMaterialProbe) (CNPGMater
 
 func cnpgPostgresConfig(probe CNPGMaterialProbe) (*pgx.ConnConfig, error) {
 	if probe.RequireAuth != "scram-sha-256" || probe.TLS == nil || probe.TLS.InsecureSkipVerify || probe.TLS.RootCAs == nil ||
-		probe.TLS.RootCAs.Equal(x509.NewCertPool()) || probe.TLS.MinVersion < tls.VersionTLS12 {
+		probe.TLS.RootCAs.Equal(x509.NewCertPool()) || probe.TLS.MinVersion < tls.VersionTLS12 ||
+		(probe.ServerLeafDERSHA256 != "" && !workloaddelivery.ValidMaterialDigest(probe.ServerLeafDERSHA256)) {
 		return nil, ErrUnresolvedCNPGMaterial
 	}
 	endpoint, err := url.Parse(probe.DSN)
@@ -80,5 +95,17 @@ func cnpgPostgresConfig(probe CNPGMaterialProbe) (*pgx.ConnConfig, error) {
 	config.RuntimeParams = map[string]string{"search_path": "pg_catalog, pg_temp"}
 	config.ConnectTimeout = 5 * time.Second
 	config.TLSConfig = &tls.Config{ServerName: host, RootCAs: probe.TLS.RootCAs.Clone(), MinVersion: probe.TLS.MinVersion}
+	if probe.ServerLeafDERSHA256 != "" {
+		config.TLSConfig.VerifyConnection = func(state tls.ConnectionState) error {
+			return verifyCNPGPeer(state, probe.ServerLeafDERSHA256)
+		}
+	}
 	return config, nil
+}
+
+func verifyCNPGPeer(state tls.ConnectionState, leafDigest string) error {
+	if len(state.PeerCertificates) == 0 || len(state.VerifiedChains) == 0 || cnpgCertificateDigest(state.PeerCertificates[0]) != leafDigest {
+		return ErrUnresolvedCNPGMaterial
+	}
+	return nil
 }

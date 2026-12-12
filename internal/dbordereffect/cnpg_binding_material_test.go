@@ -48,9 +48,15 @@ type materialFixture struct {
 	probeErr                                        error
 	change                                          func(*CNPGMaterialCurrent)
 	readErr                                         error
+	leafForDNS                                      func(string) (tls.Certificate, []byte, *x509.Certificate)
 }
 
 func setupMaterial(t *testing.T) *materialFixture {
+	t.Helper()
+	return setupMaterialForTrust(t, false)
+}
+
+func setupMaterialForTrust(t *testing.T, useAccountCA bool) *materialFixture {
 	t.Helper()
 	scope := dborderowner.Scope{InstallationID: "installation", Address: store.Address{AccountID: "account", ProjectID: "project",
 		ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001"}}
@@ -74,7 +80,23 @@ func setupMaterial(t *testing.T) *materialFixture {
 		Type: "kubernetes.io/basic-auth", Controller: role.Revision.Item, ControllerAPIVersion: "postgresql.cnpg.io/v1", ControllerKind: "DatabaseRole"}
 	ca := CNPGMaterialSecret{Revision: item("example-ca", uid(110), "1015"), Namespace: ns.Namespace,
 		Type: "Opaque", Controller: cluster.Revision.Item, ControllerAPIVersion: "postgresql.cnpg.io/v1", ControllerKind: "Cluster"}
-	cert := testMaterialCA(t)
+	cert, root, rootKey := testMaterialRoot(t, time.Now().Add(time.Hour))
+	var tlsSecret CNPGMaterialSecret
+	var serverLeafDER string
+	var serverPEM []byte
+	var serverExpiry time.Time
+	if useAccountCA {
+		ca = CNPGMaterialSecret{Revision: item("account-postgres-ca", uid(110), "1015"), Namespace: ns.Namespace, Type: "Opaque"}
+		tlsSecret = CNPGMaterialSecret{Revision: item("example-server-tls", uid(112), "1016"), Namespace: ns.Namespace, Type: "kubernetes.io/tls"}
+		target.ServerTrust = CNPGAccountServerTrust{
+			CNPGAccountCAEnrollment: CNPGAccountCAEnrollment{
+				AccountID: ns.Scope.Address.AccountID, RootDERSHA256: cnpgCertificateDigest(root), CASecret: ca.Revision.Item,
+			},
+			ServerDNS: materialTestHost, TLSSecret: tlsSecret.Revision.Item,
+		}
+		_, pem, leaf := testMaterialLeaf(t, root, rootKey, materialTestHost, time.Now().Add(20*time.Second))
+		serverPEM, serverLeafDER, serverExpiry = pem, cnpgCertificateDigest(leaf), leaf.NotAfter
+	}
 	f := &materialFixture{
 		order: order,
 		accepted: CNPGMaterialOrder{Accepted: dborderowner.AcceptedOrder{
@@ -84,17 +106,27 @@ func setupMaterial(t *testing.T) *materialFixture {
 			ProviderPlanDigest: materialTestPlan, Target: target},
 		current: CNPGMaterialCurrent{Namespace: ns, Reader: reader,
 			Cluster: CNPGMaterialCluster{CNPGMaterialObject: cluster, Ready: true, ReadyGeneration: 1, Primary: "example-1",
-				ServerCASecret: ca.Revision.Item.Name, OperatorGeneratedServerCA: true},
+				ServerCASecret: ca.Revision.Item.Name, OperatorGeneratedServerCA: !useAccountCA},
 			Database: CNPGMaterialDatabase{CNPGMaterialObject: database, ClusterName: target.ClusterName, Name: target.Database,
 				Owner: target.DatabaseOwner, Applied: true, ObservedGeneration: 1},
 			RuntimeRole: CNPGMaterialRole{CNPGMaterialObject: role, ClusterName: target.ClusterName, Name: target.RuntimeRole,
 				Login: true, Applied: true, Generated: true, ObservedGeneration: 1, PasswordSecret: password.Revision.Item.Name,
 				PasswordVersion: password.Revision.ResourceVersion},
-			PasswordSecret: password, CASecret: ca},
-		material: CNPGMaterialSecrets{Query: CNPGMaterialSecretQuery{Namespace: ns, PasswordSecret: password.Revision, CASecret: ca.Revision},
-			Reader: reader, Username: []byte(target.RuntimeRole), Password: []byte(materialTestPassword), PublicCA: cert},
-		probeResult:  CNPGMaterialSQLIdentity{Database: target.Database, SessionUser: target.RuntimeRole, CurrentUser: target.RuntimeRole, Primary: true},
+			PasswordSecret: password, CASecret: ca, TLSSecret: tlsSecret},
+		material: CNPGMaterialSecrets{Query: CNPGMaterialSecretQuery{
+			Namespace: ns, PasswordSecret: password.Revision, CASecret: ca.Revision, TLSSecret: tlsSecret.Revision},
+			Reader: reader, Username: []byte(target.RuntimeRole), Password: []byte(materialTestPassword), PublicCA: cert, PublicTLSCertificate: serverPEM},
+		probeResult: CNPGMaterialSQLIdentity{Database: target.Database, SessionUser: target.RuntimeRole, CurrentUser: target.RuntimeRole,
+			Primary: true, ServerLeafDERSHA256: serverLeafDER, ServerTLSValidUntil: serverExpiry},
 		allowWriters: true,
+	}
+	if useAccountCA {
+		f.current.Cluster.SpecServerCASecret = ca.Revision.Item.Name
+		f.current.Cluster.SpecServerTLSSecret = tlsSecret.Revision.Item.Name
+		f.current.Cluster.ServerTLSSecret = tlsSecret.Revision.Item.Name
+		f.leafForDNS = func(dns string) (tls.Certificate, []byte, *x509.Certificate) {
+			return testMaterialLeaf(t, root, rootKey, dns, time.Now().Add(time.Hour))
+		}
 	}
 	f.cfg = CNPGMaterialConfig{
 		Namespace: ns,
@@ -115,7 +147,8 @@ func setupMaterial(t *testing.T) *materialFixture {
 		ReadCurrent: func(_ context.Context, got CNPGMaterialQuery) (CNPGMaterialCurrent, error) {
 			f.currentCalls++
 			if got != (CNPGMaterialQuery{Namespace: ns, Cluster: cluster.Revision.Item, Database: database.Revision.Item,
-				RuntimeRole: role.Revision.Item, PasswordSecret: password.Revision.Item.Name, CASecret: ca.Revision.Item.Name}) {
+				RuntimeRole: role.Revision.Item, PasswordSecret: password.Revision.Item.Name, CASecret: ca.Revision.Item.Name,
+				CASecretUID: target.ServerTrust.CASecret.UID, TLSSecret: tlsSecret.Revision.Item}) {
 				t.Fatal("queried status beyond the frozen target")
 			}
 			c := f.current
@@ -129,7 +162,7 @@ func setupMaterial(t *testing.T) *materialFixture {
 		},
 		ReadSecrets: func(_ context.Context, got CNPGMaterialSecretQuery) (CNPGMaterialSecrets, error) {
 			f.secrets++
-			if got.Namespace != ns || got.PasswordSecret != password.Revision || got.CASecret != ca.Revision {
+			if got.Namespace != ns || got.PasswordSecret != password.Revision || got.CASecret != ca.Revision || got.TLSSecret != tlsSecret.Revision {
 				t.Fatal("looked up secret bytes outside the approved revisions")
 			}
 			m := f.material
@@ -138,7 +171,8 @@ func setupMaterial(t *testing.T) *materialFixture {
 		},
 		VerifyWriters: func(_ context.Context, proof CNPGMaterialSourceProof) (bool, error) {
 			if proof.Order != order || proof.Namespace != ns || proof.Reader != reader || proof.ProviderPlanDigest != materialTestPlan ||
-				proof.RuntimeRole != role.Revision || proof.PasswordSecret != password.Revision || proof.CASecret != ca.Revision {
+				proof.Target != target || proof.Cluster != cluster.Revision || proof.Database != database.Revision || proof.RuntimeRole != role.Revision ||
+				proof.PasswordSecret != password.Revision || proof.CASecret != ca.Revision || proof.TLSSecret != tlsSecret.Revision {
 				t.Fatal("writer evidence did not cover the exact material")
 			}
 			return f.allowWriters, nil
@@ -154,7 +188,8 @@ func setupMaterial(t *testing.T) *materialFixture {
 				endpoint.Scheme != "postgresql" || endpoint.Host != materialTestHost+":5432" || endpoint.Path != "/"+target.Database ||
 				endpoint.Query().Get("sslmode") != "verify-full" || endpoint.Query().Has("sslrootcert") ||
 				probe.TLS == nil || probe.TLS.ServerName != materialTestHost || probe.TLS.InsecureSkipVerify ||
-				probe.TLS.MinVersion != tls.VersionTLS12 || probe.TLS.RootCAs == nil || probe.RequireAuth != "scram-sha-256" {
+				probe.TLS.MinVersion != tls.VersionTLS12 || probe.TLS.RootCAs == nil || probe.RequireAuth != "scram-sha-256" ||
+				probe.ServerLeafDERSHA256 != serverLeafDER {
 				t.Fatal("wrong SQL identity or TLS constraints")
 			}
 			roots := x509.NewCertPool()
@@ -193,17 +228,47 @@ func setupMaterial(t *testing.T) *materialFixture {
 
 func testMaterialCA(t *testing.T) []byte {
 	t.Helper()
+	cert, _, _ := testMaterialRoot(t, time.Now().Add(time.Hour))
+	return cert
+}
+
+func testMaterialRoot(t *testing.T, expiry time.Time) ([]byte, *x509.Certificate, *ecdsa.PrivateKey) {
+	t.Helper()
 	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	template := &x509.Certificate{SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
-		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour)}
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: expiry}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &k.PublicKey, k)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), cert, k
+}
+
+func testMaterialLeaf(t *testing.T, root *x509.Certificate, signer *ecdsa.PrivateKey, dns string, expiry time.Time) (tls.Certificate, []byte, *x509.Certificate) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{SerialNumber: big.NewInt(2), KeyUsage: x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, DNSNames: []string{dns},
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: expiry}
+	der, err := x509.CreateCertificate(rand.Reader, template, root, &key.PublicKey, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), leaf
 }
 
 func TestCNPGMaterialConfirmsGeneratedCredentialAndExactHMAC(t *testing.T) {
@@ -229,6 +294,76 @@ func TestCNPGMaterialConfirmsGeneratedCredentialAndExactHMAC(t *testing.T) {
 	text, err := json.Marshal(proof)
 	if err != nil || strings.Contains(string(text), materialTestPassword) || strings.Contains(string(text), "BEGIN CERTIFICATE") {
 		t.Fatal("native material escaped redacted evidence")
+	}
+}
+
+func TestCNPGMaterialConfirmsAccountTLSAndPinsNativeRevisions(t *testing.T) {
+	f := setupMaterialForTrust(t, true)
+	authority, err := NewCNPGMaterialAuthority(f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := authority.VerifyClaim(context.Background(), f.broker, f.claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proof.Target.ServerTrust != f.accepted.Target.ServerTrust || proof.CASecret != f.material.Query.CASecret ||
+		proof.TLSSecret != f.material.Query.TLSSecret || !proof.ValidUntil.Equal(f.probeResult.ServerTLSValidUntil) ||
+		f.namespaceCalls != 2 || f.currentCalls != 2 || f.tlsCalls != 1 {
+		t.Fatal("account trust proof did not bind the enrolled source revisions and observed TLS expiry")
+	}
+}
+
+func TestCNPGMaterialDeniesUnprovenAccountTLS(t *testing.T) {
+	cases := []struct {
+		name          string
+		change        func(*testing.T, *materialFixture)
+		reads, probes int
+	}{
+		{"other account", func(_ *testing.T, f *materialFixture) { f.accepted.Target.ServerTrust.AccountID = "other" }, 0, 0},
+		{"other plan DNS", func(_ *testing.T, f *materialFixture) {
+			f.accepted.Target.ServerTrust.ServerDNS = "other-rw.infrastructure.svc"
+		}, 0, 0},
+		{"other CA UID", func(_ *testing.T, f *materialFixture) { f.current.CASecret.Revision.Item.UID = uid(201) }, 0, 0},
+		{"other TLS UID", func(_ *testing.T, f *materialFixture) { f.current.TLSSecret.Revision.Item.UID = uid(202) }, 0, 0},
+		{"other TLS type", func(_ *testing.T, f *materialFixture) { f.current.TLSSecret.Type = "Opaque" }, 0, 0},
+		{"other CA spec", func(_ *testing.T, f *materialFixture) { f.current.Cluster.SpecServerCASecret = "example-ca" }, 0, 0},
+		{"other CA status", func(_ *testing.T, f *materialFixture) { f.current.Cluster.ServerCASecret = "example-ca" }, 0, 0},
+		{"other TLS spec", func(_ *testing.T, f *materialFixture) { f.current.Cluster.SpecServerTLSSecret = "other-tls" }, 0, 0},
+		{"other TLS status", func(_ *testing.T, f *materialFixture) { f.current.Cluster.ServerTLSSecret = "other-tls" }, 0, 0},
+		{"operator-generated CA", func(_ *testing.T, f *materialFixture) { f.current.Cluster.OperatorGeneratedServerCA = true }, 0, 0},
+		{"unproven writer", func(_ *testing.T, f *materialFixture) { f.allowWriters = false }, 0, 0},
+		{"other account root", func(t *testing.T, f *materialFixture) { f.material.PublicCA = testMaterialCA(t) }, 1, 0},
+		{"mixed TLS snapshot", func(_ *testing.T, f *materialFixture) { f.material.Query.TLSSecret.ResourceVersion = "stale" }, 1, 0},
+		{"unexpected TLS private key", func(_ *testing.T, f *materialFixture) {
+			f.material.PublicTLSCertificate = append(f.material.PublicTLSCertificate, []byte("-----BEGIN PRIVATE KEY-----")...)
+		}, 1, 0},
+		{"wrong leaf SAN", func(_ *testing.T, f *materialFixture) {
+			_, f.material.PublicTLSCertificate, _ = f.leafForDNS("other-rw.infrastructure.svc")
+		}, 1, 0},
+		{"wildcard leaf SAN", func(_ *testing.T, f *materialFixture) {
+			_, f.material.PublicTLSCertificate, _ = f.leafForDNS("*.infrastructure.svc")
+		}, 1, 0},
+		{"other peer leaf", func(_ *testing.T, f *materialFixture) { f.probeResult.ServerLeafDERSHA256 = materialTestPlan }, 1, 1},
+		{"missing peer expiry", func(_ *testing.T, f *materialFixture) { f.probeResult.ServerTLSValidUntil = time.Time{} }, 1, 1},
+		{"TLS rotation during probe", func(_ *testing.T, f *materialFixture) {
+			f.change = func(current *CNPGMaterialCurrent) { current.TLSSecret.Revision.ResourceVersion = "updated" }
+		}, 1, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setupMaterialForTrust(t, true)
+			tc.change(t, f)
+			authority, err := NewCNPGMaterialAuthority(f.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			proof, err := authority.VerifyClaim(context.Background(), f.broker, f.claim)
+			if err == nil || strings.Contains(err.Error(), materialTestPassword) || proof != (CNPGMaterialSourceProof{}) ||
+				f.secrets != tc.reads || f.tlsCalls != tc.probes {
+				t.Fatalf("invalid account trust reached an unintended stage (reads %d, probes %d)", f.secrets, f.tlsCalls)
+			}
+		})
 	}
 }
 
@@ -260,6 +395,7 @@ func TestCNPGMaterialRejectsUntrustedOrChangedNativeEvidence(t *testing.T) {
 		{"CA contains private key", func(f *materialFixture) {
 			f.material.PublicCA = append(f.material.PublicCA, []byte("-----BEGIN PRIVATE KEY-----")...)
 		}, 1, 0},
+		{"unexpected TLS bytes without account trust", func(f *materialFixture) { f.material.PublicTLSCertificate = []byte("surprise") }, 1, 0},
 		{"wrong SQL SessionUser", func(f *materialFixture) { f.probeResult.SessionUser = "postgres" }, 1, 1},
 		{"standby SQL connection", func(f *materialFixture) { f.probeResult.Primary = false }, 1, 1},
 		{"unverified TLS", func(f *materialFixture) { f.probeErr = errors.New(materialTestPassword) }, 1, 1},
