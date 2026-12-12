@@ -135,6 +135,9 @@ func TestApprovalObserverChecksExactPendingPodAndCurrentAccess(t *testing.T) {
 		{name: "unscoped CREATE audit", change: func(f *provenanceFixture) { f.unscopedAudit = true }},
 		{name: "audit outage", change: func(f *provenanceFixture) { f.auditUnavailable = true }, unavailable: true},
 		{name: "audited but unapproved app image", change: func(f *provenanceFixture) { f.unapprovedImage = true }},
+		{name: "opening fence unavailable", change: func(f *provenanceFixture) {
+			f.beforeFence = func(context.Context) error { return errors.New("fence unavailable") }
+		}, unavailable: true},
 		{name: "applied ACL differs from approval", change: func(f *provenanceFixture) { f.projectionMismatch = true }},
 		{name: "foreign applied ACL scope", change: func(f *provenanceFixture) { f.foreignProjection = true }},
 		{name: "ACL projection advances during native proof", change: func(f *provenanceFixture) { f.projectionChanges = true }},
@@ -180,6 +183,35 @@ func TestApprovalObserverChecksExactPendingPodAndCurrentAccess(t *testing.T) {
 	}
 }
 
+func TestApprovalObserverOverlapsOpeningRenderAndFence(t *testing.T) {
+	fixture := newProvenanceFixture(t)
+	renderStarted, fenceStarted := make(chan struct{}), make(chan struct{})
+	awaitOtherRead := func(started chan<- struct{}, other <-chan struct{}) func(context.Context) error {
+		return func(ctx context.Context) error {
+			close(started)
+			select {
+			case <-other:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+	fixture.images.beforeRead = awaitOtherRead(renderStarted, fenceStarted)
+	fixture.beforeFence = awaitOtherRead(fenceStarted, renderStarted)
+	observer, err := NewApprovalObserver(fixture.config(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	approved, err := observer.ObserveDelivery(ctx, fixture.query)
+	if err != nil || approved == nil || fixture.fenceReads != 2 || fixture.projectionReads != 2 {
+		t.Fatalf("opening render and fence must overlap before both projection reads, got %v (fences: %d, projections: %d)",
+			err, fixture.fenceReads, fixture.projectionReads)
+	}
+}
+
 func TestApprovalObserverRequiresInstalledRootAndTrustedSources(t *testing.T) {
 	fixture := newProvenanceFixture(t)
 	cfg := fixture.config(t)
@@ -200,6 +232,8 @@ type provenanceFixture struct {
 	plan                                                                                  *effectreadback.WorkloadPlan
 	query                                                                                 ApprovalQuery
 	renderer                                                                              *deploymentrender.Renderer
+	images                                                                                *provenanceImageSource
+	beforeFence                                                                           func(context.Context) error
 	pod                                                                                   map[string]any
 	labels                                                                                map[string]string
 	projection                                                                            vaultgrant.AppliedProjection
@@ -221,11 +255,12 @@ func newProvenanceFixture(t *testing.T) *provenanceFixture {
 	image := registry.LaunchImage{Reference: "registry.test/apps/worker@" + provenanceDigest("1"), Platform: "linux/amd64",
 		ManifestDigest: provenanceDigest("1"), Config: []byte(`{"config":{"Entrypoint":["/worker"]}}`)}
 	image.ConfigDigest = fmt.Sprintf("sha256:%x", sha256.Sum256(image.Config))
+	images := &provenanceImageSource{image: image}
 	labels := map[string]string{"component": "worker", "slot": "blue"}
 	renderCfg := deploymentrender.Config{Key: key, ComponentID: "worker", RuntimeClassName: "guarded",
 		ReadOnlyRootFilesystem: true, RunAsUser: 10001, RunAsGroup: 10002, ServiceAccountUID: brokerUID("3"),
 		Object: workloadfence.Object{Namespace: address.AccountID, NamespaceUID: brokerUID("2"), ClusterID: "cluster-a", Name: "worker-blue", UID: brokerUID("8")},
-		Labels: labels, CarrierImage: "registry.test/tools/launcher@" + provenanceDigest("2"), ImageSource: provenanceImageSource{image}}
+		Labels: labels, CarrierImage: "registry.test/tools/launcher@" + provenanceDigest("2"), ImageSource: images}
 	renderer, err := deploymentrender.New(renderCfg)
 	if err != nil {
 		t.Fatal(err)
@@ -275,7 +310,7 @@ func newProvenanceFixture(t *testing.T) *provenanceFixture {
 		ApplicationImage: image.Reference, ApplicationArgs: []string{"--value-file", "MODE=1:" + workloaddelivery.OutputDirectory + "/mode.json", "--", "/worker"},
 		RuntimeClassName: "guarded", RunAsUser: 10001, RunAsGroup: 10002})
 	pod["status"] = map[string]any{"phase": "Pending"}
-	return &provenanceFixture{key: key, target: target, plan: plan, query: query, renderer: renderer, pod: pod, labels: labels,
+	return &provenanceFixture{key: key, target: target, plan: plan, query: query, renderer: renderer, images: images, pod: pod, labels: labels,
 		projection:   vaultgrant.AppliedProjection{Revision: "17", Digest: provenanceDigest("6")},
 		namespaceUID: brokerUID("2"), serviceAccountUID: brokerUID("3"), replicaSetParentUID: brokerUID("8")}
 }
@@ -384,10 +419,15 @@ func (f *provenanceFixture) GetTarget(_ context.Context, _ string) (*ioriv1.Cont
 	return f.target, nil
 }
 
-func (f *provenanceFixture) ReadWorkloadFence(_ context.Context, query effectreadback.WorkloadFenceQuery) (effectreadback.WorkloadFenceObservation, error) {
+func (f *provenanceFixture) ReadWorkloadFence(ctx context.Context, query effectreadback.WorkloadFenceQuery) (effectreadback.WorkloadFenceObservation, error) {
 	f.fenceReads++
 	if query.Scope != f.plan.Scope || query.Target != f.plan.Target || query.InstallationID != f.key.InstallationID {
 		return effectreadback.WorkloadFenceObservation{}, errors.New("foreign fence query")
+	}
+	if f.fenceReads == 1 && f.beforeFence != nil {
+		if err := f.beforeFence(ctx); err != nil {
+			return effectreadback.WorkloadFenceObservation{}, err
+		}
 	}
 	digest := provenanceDigest("7")
 	if f.fenceChanges && f.fenceReads == 2 {
@@ -426,9 +466,17 @@ func (a provenanceAuditRead) ReadPodCreateAudit(ctx context.Context, uid kubeobs
 	return a(ctx, uid)
 }
 
-type provenanceImageSource struct{ image registry.LaunchImage }
+type provenanceImageSource struct {
+	image      registry.LaunchImage
+	beforeRead func(context.Context) error
+}
 
-func (source provenanceImageSource) ReadLaunchImage(_ context.Context, _, _ string) (registry.LaunchImage, error) {
+func (source *provenanceImageSource) ReadLaunchImage(ctx context.Context, _, _ string) (registry.LaunchImage, error) {
+	if source.beforeRead != nil {
+		if err := source.beforeRead(ctx); err != nil {
+			return registry.LaunchImage{}, err
+		}
+	}
 	return source.image, nil
 }
 

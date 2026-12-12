@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/PRO-Robotech/iori/internal/deploymentrender"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -216,23 +218,39 @@ func (o *ApprovalObserver) observeLaunch(ctx context.Context, query ApprovalQuer
 	if !scope.Valid() {
 		return nil, nil
 	}
-	approved, err := cfg.Renderer.RenderApprovedLaunch(ctx, key, target, plan)
-	if errors.Is(err, workloadfence.ErrDenied) {
+	fenceQuery := effectreadback.WorkloadFenceQuery{InstallationID: key.InstallationID, Scope: plan.Scope, Target: wantTarget}
+	var approved *deploymentrender.ApprovedLaunch
+	var before effectreadback.WorkloadFenceObservation
+	var fenceErr error
+	opening, reading := errgroup.WithContext(ctx)
+	opening.Go(func() error {
+		launch, err := cfg.Renderer.RenderApprovedLaunch(reading, key, target, plan)
+		if err != nil {
+			return err
+		}
+		if !o.pods.MatchesLaunch(launch) {
+			return ErrApprovalUnavailable
+		}
+		approved = launch
+		return nil
+	})
+	opening.Go(func() error {
+		before, fenceErr = cfg.Fence.ReadWorkloadFence(reading, fenceQuery)
+		// The renderer determines whether the requested launch is denied.
+		return nil
+	})
+	openingErr := opening.Wait()
+	if errors.Is(openingErr, workloadfence.ErrDenied) {
 		return nil, nil
 	}
-	if err != nil || ctx.Err() != nil {
-		return nil, ErrApprovalUnavailable
-	}
-	if !o.pods.MatchesLaunch(approved) {
+	if openingErr != nil || ctx.Err() != nil {
 		return nil, ErrApprovalUnavailable
 	}
 	bindings, ok := DeliveryBindingsForPlan(plan)
 	if !ok {
 		return nil, nil
 	}
-	fenceQuery := effectreadback.WorkloadFenceQuery{InstallationID: key.InstallationID, Scope: plan.Scope, Target: wantTarget}
-	before, err := cfg.Fence.ReadWorkloadFence(ctx, fenceQuery)
-	if err != nil || !validApprovalFence(before) {
+	if fenceErr != nil || !validApprovalFence(before) {
 		return nil, ErrApprovalUnavailable
 	}
 	projectionQuery := WorkloadProjectionQuery{Scope: scope, Vault: cfg.Vault, FenceTargetID: key.TargetID, ProtectedTargetsDigest: plan.Scope.ProtectedTargetsDigest,

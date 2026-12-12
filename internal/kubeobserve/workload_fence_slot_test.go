@@ -24,6 +24,8 @@ const (
 
 func TestWorkloadFencePinsNamespaceAndServiceAccountAroundDeployment(t *testing.T) {
 	requests := make(chan string, 12)
+	namespaceStarted, accountStarted := make(chan struct{}), make(chan struct{})
+	var namespaceReads, accountReads atomic.Int32
 	plan := pinnedFencePlan()
 	backend := newPinnedTestWorkloadFence(t, func(w http.ResponseWriter, r *http.Request) {
 		requests <- r.Method + " " + r.URL.Path
@@ -31,6 +33,27 @@ func TestWorkloadFencePinsNamespaceAndServiceAccountAroundDeployment(t *testing.
 			checkWorkloadFenceRequest(t, r, http.MethodPatch, workloadFenceDeployPath)
 			writeJSON(w, pinnedFenceDeployment(workloadFenceApplied(plan)))
 			return
+		}
+		var other <-chan struct{}
+		switch r.URL.Path {
+		case workloadFenceNamespacePath:
+			if namespaceReads.Add(1) == 1 {
+				close(namespaceStarted)
+				other = accountStarted
+			}
+		case pinnedFenceAccountPath:
+			if accountReads.Add(1) == 1 {
+				close(accountStarted)
+				other = namespaceStarted
+			}
+		}
+		if other != nil {
+			select {
+			case <-other:
+			case <-r.Context().Done():
+				t.Error("opening Namespace and ServiceAccount reads must overlap")
+				return
+			}
 		}
 		servePinnedFenceRead(t, w, r, pinnedFenceAccount, pinnedFenceDeployment(workloadFenceInitial))
 	}, nil)
@@ -45,6 +68,9 @@ func TestWorkloadFencePinsNamespaceAndServiceAccountAroundDeployment(t *testing.
 		"GET " + workloadFenceNamespacePath, "GET " + pinnedFenceAccountPath, "GET " + workloadFenceDeployPath,
 		"GET " + pinnedFenceAccountPath, "GET " + workloadFenceNamespacePath, "PATCH " + workloadFenceDeployPath,
 		"GET " + pinnedFenceAccountPath, "GET " + workloadFenceNamespacePath,
+	}
+	if len(actual) == len(want) {
+		slices.Sort(actual[:2])
 	}
 	if !slices.Equal(actual, want) {
 		t.Fatalf("unexpected order of Deployment and identity checks: %v", actual)

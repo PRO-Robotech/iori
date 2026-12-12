@@ -20,6 +20,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	"github.com/gowebpki/jcs"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -232,10 +233,7 @@ func (r *WorkloadFence) Apply(ctx context.Context, plan workloadfence.Patch) err
 }
 
 func (r *WorkloadFence) readOwnedDeployment(ctx context.Context, credential string) (ownedDeployment, error) {
-	if err := r.verifyNamespace(ctx, credential); err != nil {
-		return ownedDeployment{}, err
-	}
-	if err := r.verifyServiceAccount(ctx, credential); err != nil {
+	if err := r.verifyOpeningIdentity(ctx, credential); err != nil {
 		return ownedDeployment{}, err
 	}
 	raw, err := r.scope.readJSON(ctx, credential, r.path)
@@ -253,6 +251,18 @@ func (r *WorkloadFence) readOwnedDeployment(ctx context.Context, credential stri
 		return ownedDeployment{}, err
 	}
 	return deployment, nil
+}
+
+func (r *WorkloadFence) verifyOpeningIdentity(ctx context.Context, credential string) error {
+	if r.slot == nil {
+		return r.verifyNamespace(ctx, credential)
+	}
+	// Both paths and expected UIDs are fixed by the installation. Complete
+	// both fresh reads before reading the Deployment with this credential.
+	checks, reading := errgroup.WithContext(ctx)
+	checks.Go(func() error { return r.verifyNamespace(reading, credential) })
+	checks.Go(func() error { return r.verifyServiceAccount(reading, credential) })
+	return checks.Wait()
 }
 
 func (r *WorkloadFence) verifyNamespace(ctx context.Context, credential string) error {
