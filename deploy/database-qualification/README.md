@@ -132,6 +132,73 @@ capture and approval signatures. A successful run records the evidence and
 then makes the corresponding approval available to the native writer. A
 retry uses the same signed artifact.
 
+## Install the native writer guard
+
+Set `GuardConfigFile` on the external provider's
+`apiconfig.NativeDatabaseOrderRuntime` to the absolute path of a trusted JSON
+file. The installed provider supplies the direct API origin, CA and serving key
+pin, namespace UID, writer identity and observed webhook name. Enroll the
+selected API-server lifetime UUID separately. Use a dedicated, short-lived
+credential with `list` on `validatingwebhookconfigurations` for the complete
+live inventory check. Restrict the native writer's credential to its exact
+CREATE role.
+
+```json
+{
+  "version": 1,
+  "apiServerUid": "REPLACE_ENROLLED_API_SERVER_LIFETIME_UUID",
+  "validatingWebhookConfiguration": "iori-cnpg-create",
+  "timeout": "5s",
+  "endpoint": {
+    "serviceNamespace": "db-infra",
+    "serviceName": "iori-cnpg-admission",
+    "servicePort": 443,
+    "caBundleSha256": "REPLACE_SHA256_OF_DECODED_ADMISSION_CA_BUNDLE"
+  },
+  "qualifier": {
+    "username": "system:serviceaccount:db-infra:cnpg-qualifier",
+    "uid": "REPLACE_QUALIFIER_UID"
+  },
+  "vwcReadTokenFile": "/run/iori/database-order/vwc-reader.token",
+  "leaseFile": "/run/iori/database-order/writer-guard.lease.json",
+  "leasePublicKey": "REPLACE_LEASE_SIGNER_ED25519_PUBLIC_KEY_BASE64URL"
+}
+```
+
+For a URL-based webhook, use `endpoint.url` with the exact HTTPS
+`/validate-cnpg-create` URL and keep `endpoint.caBundleSha256`. Use lowercase
+hex for the SHA-256 digest. The provider can start the webhook while the lease
+is absent. Polling and native CREATE require current signed evidence.
+
+Call `apiconfig.CollectCNPGWriterGuardLease` inside the protected installation
+operator. Supply the exact writer probe configuration, an independent
+namespace reader, the live webhook inventory reader and the operator's
+challenged `ReadFence` port. Enroll the separate audit authority with a trusted
+JSON file.
+
+```json
+{
+  "version": 1,
+  "auditFile": "/var/lib/iori/audit/cnpg-writer-probe.jsonl",
+  "cutPublicKey": "REPLACE_AUDIT_CUT_ED25519_PUBLIC_KEY_BASE64URL"
+}
+```
+
+Use distinct unpadded base64url Ed25519 public keys for the fence, audit cut and
+lease roles. The audit authority's external `ReadCut` port signs each fresh
+challenge only after it establishes complete native `RequestResponse` audit
+coverage on the selected API-server lifetime. The collector verifies its
+signature and reads the signed prefix of the protected JSONL. Restrict that
+audit file to the enrolled probe coverage and protect it as sensitive
+material. On success, publish the returned signed lease atomically to the
+provider's enrolled file path through a trusted installer. The provider mounts
+the lease read-only and rereads the lease and live webhook inventory before it
+allows a native CREATE.
+
+Live acceptance requires the installed direct API-server path, its invocation
+of the protected mTLS webhook, the independent audit authority and proof of the
+operator's disable, revoke and drain sequence during reconfiguration.
+
 ## Offline checks
 
 ```sh

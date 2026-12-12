@@ -27,6 +27,7 @@ import (
 type NativeDatabaseOrderRuntime struct {
 	Owner            dborderbridge.NativeOwnerConfig
 	Admission        ControllerListener
+	GuardConfigFile  string // Trusted writer guard configuration, or supply Owner.CNPG.Guard.
 	PollInterval     time.Duration
 	DiscoveryTimeout time.Duration
 	ReconcileTimeout time.Duration
@@ -39,6 +40,9 @@ type NativeDatabaseOrderRuntime struct {
 func RunNativeDatabaseOrderOwner(ctx context.Context, config NativeDatabaseOrderRuntime) error {
 	if config.PollInterval <= 0 || config.DiscoveryTimeout <= 0 || config.ReconcileTimeout <= 0 {
 		return errors.New("database order owner requires explicit positive polling and operation durations")
+	}
+	if err := config.loadWriterGuard(); err != nil {
+		return err
 	}
 	server, err := databaseOrderAdmissionListener(config)
 	if err != nil {
@@ -62,6 +66,25 @@ func RunNativeDatabaseOrderOwner(ctx context.Context, config NativeDatabaseOrder
 		return nil
 	})
 	return group.Wait()
+}
+
+func (config *NativeDatabaseOrderRuntime) loadWriterGuard() error {
+	cnpg := &config.Owner.CNPG
+	if config.GuardConfigFile == "" {
+		if cnpg.Guard == nil {
+			return errors.New("database order owner requires an enrolled CNPG writer guard")
+		}
+		return nil
+	}
+	if cnpg.Guard != nil {
+		return errors.New("database order owner received multiple CNPG writer guards")
+	}
+	guard, err := loadNativeCNPGWriterGuard(config.GuardConfigFile, *cnpg)
+	if err != nil {
+		return err
+	}
+	cnpg.Guard = guard
+	return nil
 }
 
 func databaseOrderAdmissionListener(config NativeDatabaseOrderRuntime) (*http.Server, error) {
