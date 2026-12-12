@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
@@ -87,7 +88,8 @@ func TestCNPGAccountServerTrustSealsExactOrderAndTLSSecret(t *testing.T) {
 	clusterBody := loaded.Objects[cnpgClusterIndex].Object
 	digest, err := CreateBodyDigest(loaded.Objects[cnpgClusterIndex].Target, clusterBody)
 	if err != nil || digest != loaded.Descriptors[cnpgClusterIndex].PlanDigest ||
-		!bytes.Contains(clusterBody, []byte(trust.TLSSecret.UID)) || !bytes.Contains(clusterBody, []byte(trust.RootDERSHA256)) {
+		!bytes.Contains(clusterBody, []byte(trust.TLSSecret.UID)) || !bytes.Contains(clusterBody, []byte(trust.RootDERSHA256)) ||
+		!bytes.Contains(clusterBody, []byte(trust.CASecretWriter.UID)) || !bytes.Contains(clusterBody, []byte(trust.TLSSecretWriter.UID)) {
 		t.Fatalf("native digest did not seal the exact trust coordinates: %v", err)
 	}
 	for _, tc := range []struct {
@@ -96,6 +98,13 @@ func TestCNPGAccountServerTrustSealsExactOrderAndTLSSecret(t *testing.T) {
 	}{
 		{"missing signed UID", func(a *CNPGOrderPlanApproval) { a.TLSSecretUID = "" }},
 		{"changed signed UID", func(a *CNPGOrderPlanApproval) { a.TLSSecretUID = uid(404) }},
+		{"changed TLS Secret writer", func(a *CNPGOrderPlanApproval) {
+			amendCNPGOrderTestBody(t, a, cnpgClusterIndex, func(body map[string]any) {
+				annotations := body["metadata"].(map[string]any)["annotations"].(map[string]any)
+				value := annotations[cnpgAccountServerTrustAnnotation].(string)
+				annotations[cnpgAccountServerTrustAnnotation] = strings.Replace(value, trust.TLSSecretWriter.UID, uid(405), 1)
+			})
+		}},
 		{"removed trust annotation", func(a *CNPGOrderPlanApproval) {
 			amendCNPGOrderTestBody(t, a, cnpgClusterIndex, func(body map[string]any) {
 				delete(body["metadata"].(map[string]any), "annotations")
@@ -118,9 +127,44 @@ func TestCNPGAccountServerTrustSealsExactOrderAndTLSSecret(t *testing.T) {
 	}
 }
 
+func TestCNPGAccountServerTrustRequiresExactWritersForBothSecrets(t *testing.T) {
+	cfg, _, legacy, _ := cnpgOrderPlanFixture(t)
+	enrollment := testCNPGAccountCA(cfg.Profile.Namespace)
+	cfg.Profile.AccountCA = enrollment
+	valid, err := NewCNPGOrderPlanRenderer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	draft, err := valid.draft(legacy.Order, uid(406))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, writer := range []*WriterIdentity{&cfg.Profile.AccountCA.CASecretWriter, &cfg.Profile.AccountCA.TLSSecretWriter} {
+		original := *writer
+		for _, invalid := range []WriterIdentity{{}, {Username: original.Username}, {Username: "issuer", UID: original.UID}} {
+			*writer = invalid
+			if _, err := NewCNPGOrderPlanRenderer(cfg); !errors.Is(err, dborderowner.ErrInvalid) {
+				t.Fatalf("profile accepted an incomplete PKI Secret writer: %v", err)
+			}
+		}
+		*writer = original
+	}
+	cfg.Profile.AccountCA.TLSSecretWriter = enrollment.CASecretWriter
+	singleWriter, err := NewCNPGOrderPlanRenderer(cfg)
+	if err != nil {
+		t.Fatalf("one exact writer can publish both Secrets: %v", err)
+	}
+	changed, err := singleWriter.draft(legacy.Order, uid(406))
+	if err != nil || changed.ProfileDigest == draft.ProfileDigest || changed.DraftDigests[cnpgClusterIndex] == draft.DraftDigests[cnpgClusterIndex] {
+		t.Fatalf("changing the pinned writer did not update the profile and Cluster digests: %v", err)
+	}
+}
+
 func testCNPGAccountCA(namespace NamespaceTarget) CNPGAccountCAEnrollment {
 	return CNPGAccountCAEnrollment{
 		AccountID: namespace.Scope.Address.AccountID, RootDERSHA256: domainDigest("fixture", []byte("account root DER")),
-		CASecret: CNPGMaterialItem{Name: "account-server-ca", UID: uid(395)},
+		CASecret:        CNPGMaterialItem{Name: "account-server-ca", UID: uid(395)},
+		CASecretWriter:  WriterIdentity{Username: "system:serviceaccount:pki:root-publisher", UID: uid(396)},
+		TLSSecretWriter: WriterIdentity{Username: "system:serviceaccount:cert-manager:issuer", UID: uid(397)},
 	}
 }

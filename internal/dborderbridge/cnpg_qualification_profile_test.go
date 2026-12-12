@@ -81,7 +81,9 @@ func TestCNPGQualificationProfileReadsLiveKubernetes(t *testing.T) {
 	enrolled := profile
 	enrolled.AccountCA = dbordereffect.CNPGAccountCAEnrollment{
 		AccountID: profile.Namespace.Scope.Address.AccountID, RootDERSHA256: "sha256:" + strings.Repeat("d", 64),
-		CASecret: dbordereffect.CNPGMaterialItem{Name: "account-server-ca", UID: nativePlanUID(60)},
+		CASecret:        dbordereffect.CNPGMaterialItem{Name: "account-server-ca", UID: nativePlanUID(60)},
+		CASecretWriter:  dbordereffect.WriterIdentity{Username: "system:serviceaccount:pki:root-publisher", UID: nativePlanUID(64)},
+		TLSSecretWriter: dbordereffect.WriterIdentity{Username: "system:serviceaccount:cert-manager:issuer", UID: nativePlanUID(65)},
 	}
 	serverTrust, err := dbordereffect.CNPGAccountServerTrustCoordinates(enrolled, draft.Order)
 	if err != nil {

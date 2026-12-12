@@ -19,10 +19,13 @@ const (
 // CNPGAccountCAEnrollment selects an operator-enrolled account root. DNS,
 // namespace and the per-order server Secret come from the native target.
 // RootDERSHA256 is sha256: followed by the digest of the root certificate DER.
+// Each Secret has an independently enrolled Kubernetes writer identity.
 type CNPGAccountCAEnrollment struct {
-	AccountID     string
-	RootDERSHA256 string
-	CASecret      CNPGMaterialItem
+	AccountID       string
+	RootDERSHA256   string
+	CASecret        CNPGMaterialItem
+	CASecretWriter  WriterIdentity
+	TLSSecretWriter WriterIdentity
 }
 
 // CNPGAccountServerTrust is the authorization carried by an approved Cluster
@@ -34,9 +37,20 @@ type CNPGAccountServerTrust struct {
 }
 
 func (e CNPGAccountCAEnrollment) valid(namespace NamespaceTarget) bool {
+	sameWriterName := e.CASecretWriter.Username == e.TLSSecretWriter.Username
+	sameWriterUID := e.CASecretWriter.UID == e.TLSSecretWriter.UID
 	return e.AccountID == namespace.Scope.Address.AccountID && jwsv1.ValidID(e.AccountID) &&
 		workloaddelivery.ValidMaterialDigest(e.RootDERSHA256) && objectName(e.CASecret.Name) &&
-		jwsv1.ValidJTI(e.CASecret.UID) && e.CASecret.UID != namespace.NamespaceUID
+		jwsv1.ValidJTI(e.CASecret.UID) && e.CASecret.UID != namespace.NamespaceUID &&
+		validCNPGAccountSecretWriter(e.CASecretWriter) && validCNPGAccountSecretWriter(e.TLSSecretWriter) &&
+		sameWriterName == sameWriterUID
+}
+
+func validCNPGAccountSecretWriter(writer WriterIdentity) bool {
+	account, ok := strings.CutPrefix(writer.Username, "system:serviceaccount:")
+	namespace, name, _ := strings.Cut(account, ":")
+	return ok && dnsLabel.MatchString(namespace) && objectName(name) &&
+		principal.MatchString(writer.Username) && jwsv1.ValidJTI(writer.UID)
 }
 
 // CNPGAccountServerTrustCoordinates derives the external server-certificate
