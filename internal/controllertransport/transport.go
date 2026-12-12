@@ -41,18 +41,30 @@ var (
 	principal = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
 )
 
+// RedactStatus replaces a peer error message while retaining its typed gRPC
+// details, including the server's retry and authorization signals.
+func RedactStatus(err error, message string) error {
+	failure := status.Convert(err).Proto()
+	failure.Message = message
+	return status.FromProto(failure).Err()
+}
+
 // Access limits the RPCs a connection may authenticate.
 type Access uint8
 
 const (
 	ReadTarget Access = iota + 1
 	WriteReports
+	ReadAssignedTargets
 )
 
 func (a Access) permits(method string) bool {
 	switch a {
 	case ReadTarget:
 		return method == ioriv1.InternalControllerService_GetTarget_FullMethodName
+	case ReadAssignedTargets:
+		return method == ioriv1.InternalControllerService_GetTarget_FullMethodName ||
+			method == ioriv1.InternalControllerService_ListTargets_FullMethodName
 	case WriteReports:
 		return method == ioriv1.InternalControllerService_ReportAssignmentBarrier_FullMethodName ||
 			method == ioriv1.InternalControllerService_ReportStatus_FullMethodName
@@ -82,7 +94,8 @@ func Open(cfg Config, access Access) (*grpc.ClientConn, error) {
 	origin, err := ioriclient.NormalizeOrigin(cfg.Origin)
 	if err != nil || !ownerhttp.ValidPeerURI(cfg.PeerURI) || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) ||
 		!principal.MatchString(cfg.ControllerID) || !principal.MatchString(cfg.AccountID) || !validPrivateAudience(cfg.PrivateAudience) ||
-		cfg.Credential == nil || cfg.Timeout <= 0 || cfg.Timeout > maxTimeout || (access != ReadTarget && access != WriteReports) {
+		cfg.Credential == nil || cfg.Timeout <= 0 || cfg.Timeout > maxTimeout ||
+		(access != ReadTarget && access != ReadAssignedTargets && access != WriteReports) {
 		return nil, errConfig
 	}
 	endpoint, err := url.Parse(origin)

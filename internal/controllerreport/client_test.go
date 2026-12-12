@@ -36,6 +36,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/controllerreport"
 	"github.com/PRO-Robotech/iori/internal/controllertransport"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+	"github.com/PRO-Robotech/iori/pkg/controllerclient"
 )
 
 const (
@@ -75,7 +76,11 @@ func TestReportClientPreservesRequestKeyAndOperation(t *testing.T) {
 		}
 		return second, nil
 	}
-	client := open(t, config)
+	client, err := controllerclient.OpenReporter(controllerclient.Config(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
 	ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs("authorization", "Bearer ignored"))
 	ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer ignored",
 		"idempotency-key", "unrelated-first-key", "idempotency-key", "unrelated-second-key", "x-forwarded-for", "127.0.0.2"))

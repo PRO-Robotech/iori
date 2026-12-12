@@ -139,9 +139,7 @@ func reportError(ctx context.Context, err error) error {
 	}
 	// Preserve Iori's typed status details for the controller's retry and access
 	// decisions, while keeping transport error text out of the caller's logs.
-	failure := status.Convert(err).Proto()
-	failure.Message = "private Iori report failed"
-	return status.FromProto(failure).Err()
+	return controllertransport.RedactStatus(err, "private Iori report failed")
 }
 
 func (c *Client) decodeReceipt(op *operation.Operation, receipt proto.Message) bool {

@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -27,9 +28,12 @@ import (
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/PRO-Robotech/iori/internal/controllertarget"
+	"github.com/PRO-Robotech/iori/internal/controllertransport"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+	"github.com/PRO-Robotech/iori/pkg/controllerclient"
 )
 
 const (
@@ -86,6 +90,105 @@ func TestGetTargetUsesOnlyTheRotatingControllerCredential(t *testing.T) {
 	}
 	if issued.Load() != 2 {
 		t.Fatal("rotation source was not called once per GetTarget")
+	}
+}
+
+func TestPublicReaderListsOnlyWithItsCoordinatorCredential(t *testing.T) {
+	fixture := newTransportFixture(t, tls.RequireAndVerifyClientCert)
+	pageToken := "opaque-page"
+	projectID := "project-a"
+	request := &ioriv1.ListTargetsRequest{ProjectId: projectID, PageSize: proto.Int32(3), PageToken: &pageToken}
+	target := validTarget()
+	target.Target.Address.ProjectId = projectID
+	target.Target.Address.AccountId = "account-of-project"
+	target.Target.Address.ApplicationId = "iap-0123456789abcdefg"
+	expected := &ioriv1.ListTargetsResponse{
+		Targets: []*ioriv1.ControllerTargetSummary{target.Target}, NextPageToken: proto.String("opaque-next"),
+	}
+	fixture.reply.Store(&testReply{target: target, list: expected})
+	reader, err := controllerclient.OpenReader(controllerclient.Config(fixture.config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reader.Close() })
+	ctx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer other", "idempotency-key", "other-key"))
+	page, err := reader.ListTargets(ctx, request)
+	if err != nil || !proto.Equal(page, expected) || len(fixture.requests) != 1 {
+		t.Fatalf("coordinator did not receive the requested page: %v", err)
+	}
+	sent := <-fixture.requests
+	if sent.method != ioriv1.InternalControllerService_ListTargets_FullMethodName ||
+		!proto.Equal(sent.request, request) || len(sent.auth) != 1 ||
+		sent.auth[0] != "Bearer "+testJWT(t, testClaims(audience), "default") ||
+		sent.otherMetadata || sent.clientURI != controllerURI {
+		t.Fatal("ListTargets did not use the exact request and its dedicated mTLS credential")
+	}
+	got, err := reader.GetTarget(ctx, environmentID)
+	if err != nil || !proto.Equal(got, target) || len(fixture.requests) != 1 {
+		t.Fatalf("coordinator could not fetch the listed Environment: %v", err)
+	}
+	<-fixture.requests
+
+	otherAccount := proto.CloneOf(target.Target)
+	otherAccount.Address.AccountId = "account-other"
+	otherAccount.Address.EnvironmentId = "ien-0123456789abcdefh"
+	fixture.reply.Store(&testReply{list: &ioriv1.ListTargetsResponse{
+		Targets: []*ioriv1.ControllerTargetSummary{target.Target, otherAccount},
+	}})
+	if page, err = reader.ListTargets(ctx, request); page != nil || status.Code(err) != codes.DataLoss {
+		t.Fatalf("ListTargets accepted a different Account in the same Project page: %v", err)
+	}
+	<-fixture.requests
+
+	wrongProject := validTarget().Target
+	wrongProject.Address.ProjectId = "project-b"
+	fixture.reply.Store(&testReply{list: &ioriv1.ListTargetsResponse{Targets: []*ioriv1.ControllerTargetSummary{wrongProject}}})
+	if page, err = reader.ListTargets(ctx, request); page != nil || status.Code(err) != codes.DataLoss {
+		t.Fatalf("ListTargets accepted a target in another Project: %v", err)
+	}
+	<-fixture.requests
+
+	var deniedReads atomic.Int32
+	effectConfig := fixture.config
+	effectConfig.Credential = func(ctx context.Context) (string, error) {
+		deniedReads.Add(1)
+		return fixture.config.Credential(ctx)
+	}
+	effectConn, err := controllertransport.Open(effectConfig, controllertransport.ReadTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = effectConn.Close() })
+	_, err = ioriv1.NewInternalControllerServiceClient(effectConn).ListTargets(ctx, request)
+	if status.Code(err) != codes.Unauthenticated || deniedReads.Load() != 0 || len(fixture.requests) != 0 {
+		t.Fatalf("effect-owner transport allowed a listing or exposed its credential: %v", err)
+	}
+}
+
+func TestPublicReaderRetainsTypedRetryInstructions(t *testing.T) {
+	fixture := newTransportFixture(t, tls.RequireAndVerifyClientCert)
+	retry := &errdetails.RetryInfo{RetryDelay: durationpb.New(time.Second)}
+	reason := &errdetails.ErrorInfo{Reason: "RATE_LIMITED", Domain: "iori.kacho.cloud"}
+	failure, err := status.New(codes.ResourceExhausted, "private peer message").WithDetails(retry, reason)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.reply.Store(&testReply{err: failure.Err()})
+	client, err := controllerclient.OpenReader(controllerclient.Config(fixture.config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	_, listErr := client.ListTargets(t.Context(), &ioriv1.ListTargetsRequest{ProjectId: "project-a"})
+	_, getErr := client.GetTarget(t.Context(), environmentID)
+	expected := failure.Proto().GetDetails()
+	for _, readErr := range []error{listErr, getErr} {
+		result := status.Convert(readErr)
+		details := result.Proto().GetDetails()
+		if result.Code() != codes.ResourceExhausted || strings.Contains(result.Message(), "private peer message") ||
+			len(details) != 2 || !proto.Equal(details[0], expected[0]) || !proto.Equal(details[1], expected[1]) {
+			t.Fatalf("public read did not safely preserve the typed quota error: %v", readErr)
+		}
 	}
 }
 
@@ -303,8 +406,14 @@ type requestRecord struct {
 
 type testReply struct {
 	target *ioriv1.ControllerTarget
+	list   *ioriv1.ListTargetsResponse
 	err    error
 	wait   bool
+}
+
+func (f *transportFixture) ListTargets(_ context.Context, _ *ioriv1.ListTargetsRequest) (*ioriv1.ListTargetsResponse, error) {
+	reply := f.reply.Load()
+	return reply.list, reply.err
 }
 
 type transportFixture struct {
