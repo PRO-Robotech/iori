@@ -222,9 +222,9 @@ func TestKanameHistoryOwnerReadsLiveExactKey(t *testing.T) {
 		t.Fatalf("each valid challenge must read the live key: got %d reads, want 8", count)
 	}
 	current.Store(withRecord(advanced, 90, 3))
-	if response := confirm(t, challenge, http.StatusOK); !testKanameProofSignature(t, public, challenge, response, "90", advanced.MinimumFlushLSN) {
-		t.Fatal("advancing WAL floor must be bound to the key modification revision")
-	}
+	// The reader could have missed a closure at an intermediate revision.
+	confirm(t, challenge, http.StatusServiceUnavailable)
+	confirm(t, challenge, http.StatusServiceUnavailable)
 	for _, tc := range []struct {
 		name  string
 		reply *etcdserverpb.RangeResponse

@@ -132,8 +132,8 @@ func (r *EtcdKanameHistoryReader) current(ctx context.Context, installationID st
 	return fence, nil
 }
 
-// Only the current read authorizes a proof. Retained state can veto generation
-// regression, reuse after closure and WAL floor regression within a generation.
+// Only the current read authorizes a proof. An active generation is immutable:
+// a revision jump could have skipped a closure, even for the same primary.
 func (r *EtcdKanameHistoryReader) observe(ctx context.Context, fence kanameHistoryFence, revision uint64) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -144,10 +144,8 @@ func (r *EtcdKanameHistoryReader) observe(ctx context.Context, fence kanameHisto
 		return r.latest == fence && fence.Active
 	}
 	generation := decimalID(fence.Generation)
-	continuing := generation == r.generation && r.latest.Active && fence.Primary == r.latest.Primary &&
-		parseLSN(fence.MinimumFlushLSN) >= parseLSN(r.latest.MinimumFlushLSN)
 	r.revision = revision
-	if !fence.Active || (!continuing && generation <= r.generation) {
+	if !fence.Active || generation <= r.generation {
 		r.latest = kanameHistoryFence{}
 		r.generation = max(r.generation, generation)
 		return false
