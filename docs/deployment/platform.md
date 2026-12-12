@@ -267,6 +267,26 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-wal-owner --timeout=
 
 По умолчанию рендерер размещает две реплики владельца на разных узлах и выполняет rolling update без планового отключения доступной реплики. PodDisruptionBudget сохраняет одну доступную реплику при добровольных нарушениях. Для одновузловой изолированной пробы передайте рендереру `--replicas 1`. Для эксплуатации закрепите одинаковый профиль доверия у всех реплик и включите разнесение площадки в проверку отказа узла.
 
+### Владелец допуска истории регистрации Kaname
+
+Компонент `iori-kaname-history-owner` входит в пакет v23. Оператор установки запускает его отдельным процессом для Kaname. Владелец обслуживает `POST /v1/kaname/iori-history/confirm` по mTLS 1.3 и подписывает подтверждение точной записи из etcd. Для запуска подготовьте отдельный ключ допуска с правами чтения, сертификат Kaname с точным SPIFFE URI и независимый ключ подписи Ed25519. [Профиль, запись и процедура перевода допуска](../product/production/postgresql-authority.md#допуск-истории-регистрации-kaname)
+
+Используйте проверенный пакет и версионированный Secret с файлами `config.json`, `tls.crt`, `tls.key`, `kaname-client-ca.pem`, `etcd-ca.pem`, `etcd-reader.crt`, `etcd-reader.key` и `signing.key`. Укажите в `config.json` адрес `0.0.0.0:8443` и абсолютные пути к этим файлам под `/var/run/iori/kaname-history-owner`. Сертификат listener покрывает DNS-имя Service, выбранное для `authn.ioriHistory.origin` в Kaname. Укажите существующее место хранения образа в `IORI_KANAME_HISTORY_OWNER_REPOSITORY`, имя Secret в `IORI_KANAME_HISTORY_OWNER_SECRET` и селектор вызывающих Pod Kaname формата `NAMESPACE:LABEL=VALUE` в `KANAME_HISTORY_CALLER_PEER`.
+
+```bash
+python3 scripts/verify-release-components.py "$IORI_BUNDLE" --revision "$IORI_REVISION"
+skopeo copy --preserve-digests \
+  "oci:$IORI_BUNDLE/oci/iori-kaname-history-owner:iori-kaname-history-owner" \
+  "docker://$IORI_KANAME_HISTORY_OWNER_REPOSITORY:$IORI_REVISION"
+python3 scripts/render-release-components.py kaname-history-owner --release "$IORI_BUNDLE/release.json" \
+  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_KANAME_HISTORY_OWNER_REPOSITORY" \
+  --secret "$IORI_KANAME_HISTORY_OWNER_SECRET" --peer "$KANAME_HISTORY_CALLER_PEER" > kaname-history-owner-k8s.json
+kubectl apply -f kaname-history-owner-k8s.json
+kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-kaname-history-owner --timeout=2m
+```
+
+Рендерер закрепляет digest образа, создаёт внутренний Service на 443 и разрешает вход на listener для заданных Pod Kaname. TCP-готовность Pod подтверждает доступность listener. Проверку истории выполняйте вызовом `CheckRegistration` из штатного профиля Kaname после независимой публикации допуска. Сверьте положительный результат на точной первичной БД и закрытый отказ при остановленном кворуме, закрытом допуске или отставании относительно границы WAL. [Договор D2](../product/production/integration-contracts.md#d1d2-kaname-доверенный-край-и-регистрация)
+
 ### Владелец метаданных OCI
 
 Для базового профиля D4 оператор реестра может запустить `iori-registry-owner`. Сервис отвечает на входящий `/v1/check-manifest` по mTLS. Он сверяет URI сертификата Iori, `installationId`, `registryId`, точные Environment, профиль платформ и разрешённые пути репозиториев. Upstream задаётся одним доверенным HTTPS origin. Сервис запрашивает у него манифесты и связанные image config по SHA-256. За загрузку слоёв и допуск к запуску отвечает отдельный runtime-профиль. [Договор D4](../product/production/platform-adapters.md#d4-checkmanifest-и-runtime)

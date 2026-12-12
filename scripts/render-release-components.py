@@ -27,6 +27,7 @@ WORKLOAD_DELIVERY_OWNER = "iori-workload-delivery-owner"
 LAUNCH_ADMISSION = "iori-launch-admission"
 WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
 WORKLOAD_PROFILE_OWNER = "iori-workload-profile-owner"
+KANAME_HISTORY_OWNER = "iori-kaname-history-owner"
 WORKLOAD_EFFECT_OWNER = "iori-workload-effect-owner"
 JOB_EFFECT_OWNER = "iori-job-effect-owner"
 V5_IMAGES = {
@@ -65,6 +66,7 @@ RENDERABLE_IMAGES = {
     20: V19_IMAGES,
     21: V21_IMAGES,
     22: V21_IMAGES | {WORKLOAD_PROFILE_OWNER},
+    23: V21_IMAGES | {WORKLOAD_PROFILE_OWNER, KANAME_HISTORY_OWNER},
 }
 V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
 V17_NATIVE_COMPONENTS = V7_NATIVE_COMPONENTS | {"iori-runtime-guard"}
@@ -74,6 +76,7 @@ NATIVE_COMPONENTS = {
     14: V7_NATIVE_COMPONENTS, 15: V7_NATIVE_COMPONENTS, 16: V7_NATIVE_COMPONENTS,
     17: V17_NATIVE_COMPONENTS, 18: V17_NATIVE_COMPONENTS, 19: V17_NATIVE_COMPONENTS,
     20: V17_NATIVE_COMPONENTS, 21: V17_NATIVE_COMPONENTS, 22: V17_NATIVE_COMPONENTS,
+    23: V17_NATIVE_COMPONENTS,
 }
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"
@@ -91,6 +94,11 @@ POSTGRES_OWNER_MATERIAL = (
 MIGRATION_MOUNT = "/var/run/iori/migrate"
 REGISTRY_OWNER_MOUNT = "/var/run/iori/registry-owner"
 WAL_OWNER_MOUNT = "/var/run/iori/wal-owner"
+KANAME_HISTORY_OWNER_MOUNT = "/var/run/iori/kaname-history-owner"
+KANAME_HISTORY_OWNER_MATERIAL = (
+    "config.json", "tls.crt", "tls.key", "kaname-client-ca.pem",
+    "etcd-ca.pem", "etcd-reader.crt", "etcd-reader.key", "signing.key",
+)
 VAULT_ROLE_OWNER_MOUNT = "/var/run/iori/vault-role-owner"
 VAULT_ROUTE_MOUNT = "/var/run/iori/vault-route"
 VAULT_PROJECTION_PROOF_MOUNT = "/run/iori/vault-projection-proof"
@@ -346,19 +354,26 @@ def private_ingress_policy(metadata, labels, peers=()):
     }
 
 
-def vault_route_service(args, revision, digest, *, config_option="--config"):
+def private_mtls_service(args, revision, digest, *, config_option="--config", secret_keys=()):
     resources = https_service(args, revision, digest, config_option=config_option)
     deployment = resources["items"][0]
     pod = deployment["spec"]["template"]["spec"]
+    secret = {"name": args.secret}
+    if secret_keys:
+        secret["items"] = [{"key": key, "path": key} for key in secret_keys]
     pod.update({
         "enableServiceLinks": False,
         "volumes": [{"name": "material", "projected": {
-            "defaultMode": 0o440, "sources": [{"secret": {"name": args.secret}}],
+            "defaultMode": 0o440, "sources": [{"secret": secret}],
         }}],
     })
     policy = private_ingress_policy(deployment["metadata"], deployment["spec"]["selector"]["matchLabels"], args.peer)
     resources["items"].insert(0, policy)
     return resources
+
+
+def kaname_history_owner(args, revision, digest):
+    return private_mtls_service(args, revision, digest, secret_keys=KANAME_HISTORY_OWNER_MATERIAL)
 
 
 def vault_projection_proof(args, revision, digest):
@@ -403,7 +418,7 @@ def vault_projection_reconcile(args, revision, digest):
 
 
 def protected_workload_service(args, revision, digest):
-    resources = vault_route_service(args, revision, digest, config_option=args.config_option)
+    resources = private_mtls_service(args, revision, digest, config_option=args.config_option)
     pod = resources["items"][1]["spec"]["template"]["spec"]
     pod["volumes"].append({"name": "pod-audit", "persistentVolumeClaim": {"claimName": args.audit_claim, "readOnly": True}})
     container = pod["containers"][0]
@@ -668,6 +683,15 @@ def main():
     wal_parser.add_argument("--name", type=service_name, default="iori-wal-owner")
     wal_parser.add_argument("--replicas", type=replica_count, default=2, help="number of replicas (default: 2)")
     wal_parser.set_defaults(service_type="ClusterIP", mount=WAL_OWNER_MOUNT, config_file="wal-owner.json")
+    kaname_history_parser = subparsers.add_parser(
+        "kaname-history-owner", help="render the private Kaname registration history confirmation owner",
+    )
+    kaname_history_parser.add_argument("--name", type=service_name, default=KANAME_HISTORY_OWNER)
+    kaname_history_parser.add_argument("--secret", type=secret_name, required=True,
+                                       help="operator-created versioned Secret with quorum, listener and signature material")
+    kaname_history_parser.add_argument("--peer", type=network_peer, action="append", required=True,
+                                       metavar="NAMESPACE:LABEL=VALUE", help="allow the exact Kaname caller pods")
+    kaname_history_parser.set_defaults(service_type="ClusterIP", mount=KANAME_HISTORY_OWNER_MOUNT, config_file="config.json")
     vault_parser = subparsers.add_parser("vault-role-owner", help="render the private Vault role proof owner")
     vault_parser.add_argument("--name", type=service_name, default="iori-vault-role-owner")
     vault_parser.set_defaults(service_type="ClusterIP", mount=VAULT_ROLE_OWNER_MOUNT, config_file="vault-role-owner.json")
@@ -810,8 +834,9 @@ def main():
         (portal_parser, "iori-portal", https_service),
         (registry_parser, "iori-registry-owner", https_service),
         (wal_parser, "iori-wal-owner", wal_owner),
+        (kaname_history_parser, KANAME_HISTORY_OWNER, kaname_history_owner),
         (vault_parser, "iori-vault-role-owner", https_service),
-        (vault_route_parser, VAULT_ROUTE, vault_route_service),
+        (vault_route_parser, VAULT_ROUTE, private_mtls_service),
         (projection_proof_parser, VAULT_PROJECTION_OWNER, vault_projection_proof),
         (projection_reconcile_parser, VAULT_PROJECTION_OWNER, vault_projection_reconcile),
         (delivery_parser, WORKLOAD_DELIVERY_OWNER, protected_workload_service),
@@ -830,7 +855,7 @@ def main():
         subparser.add_argument("--image-repository", type=image_repository, required=True, metavar="REGISTRY/PATH")
         if subparser not in (api_parser, placement_parser, retired_route_parser, route_effect_parser, vault_route_parser,
                              projection_proof_parser, projection_reconcile_parser, delivery_parser, workload_vault_parser,
-                             workload_profiles_parser):
+                             workload_profiles_parser, kaname_history_parser):
             subparser.add_argument("--secret", type=secret_name, default=f"{component}-material")
         subparser.add_argument("--pull-secret", type=secret_name, help="Secret for private registry image pulls")
         subparser.set_defaults(component=component, render=render)

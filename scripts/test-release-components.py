@@ -32,6 +32,7 @@ LAUNCH_INIT = "iori-launch-init"
 LAUNCH_ADMISSION = "iori-launch-admission"
 WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
 WORKLOAD_PROFILE_OWNER = "iori-workload-profile-owner"
+KANAME_HISTORY_OWNER = "iori-kaname-history-owner"
 WORKLOAD_EFFECT_OWNER = "iori-workload-effect-owner"
 JOB_EFFECT_OWNER = "iori-job-effect-owner"
 API = "iori-api"
@@ -76,6 +77,7 @@ V18_COMPONENTS = (*V17_COMPONENTS, VAULT_ROUTE)
 V19_COMPONENTS = (*V18_COMPONENTS, WORKLOAD_DELIVERY_OWNER)
 V21_COMPONENTS = (*V19_COMPONENTS, VAULT_PROJECTION_OWNER)
 V22_COMPONENTS = (*V21_COMPONENTS, WORKLOAD_PROFILE_OWNER)
+V23_COMPONENTS = (*V22_COMPONENTS, KANAME_HISTORY_OWNER)
 
 
 class ReleaseComponentsTest(unittest.TestCase):
@@ -90,7 +92,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         (self.bundle / "evidence").mkdir(parents=True)
         (self.bundle / "contracts").mkdir()
         (self.bundle / "contracts/iori.pb").write_bytes(b"fixture descriptor\n")
-        for name in V22_COMPONENTS:
+        for name in V23_COMPONENTS:
             if name == LAUNCH_INIT:
                 continue
             (binaries / name).write_text(f"fixture executable for {name}\n", encoding="ascii")
@@ -136,7 +138,14 @@ class ReleaseComponentsTest(unittest.TestCase):
             contract = self.metadata["contracts"].pop(name)
             (self.bundle / contract["path"]).unlink()
 
+    def downgrade_to_v22(self):
+        self.remove_component(KANAME_HISTORY_OWNER)
+        self.metadata["version"] = 22
+        self.update_bundle()
+
     def downgrade_to_v21(self):
+        if KANAME_HISTORY_OWNER in self.metadata["components"]:
+            self.downgrade_to_v22()
         self.remove_component(WORKLOAD_PROFILE_OWNER)
         self.metadata["version"] = 21
         self.update_bundle()
@@ -509,10 +518,12 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_requires_and_verifies_contract(VAULT_PROJECTION_JOURNAL_CONTRACT, "vaultProjectionJournal")
 
     def test_v22_includes_verified_workload_profile_owner(self):
+        self.downgrade_to_v22()
         self.assert_verified_image_without_native_install(WORKLOAD_PROFILE_OWNER, 22, V22_COMPONENTS)
         self.assert_rejects_changed_runtime_after_rehashing_oci_graph(WORKLOAD_PROFILE_OWNER, invalid_arg="--config")
 
     def test_v22_requires_workload_profile_owner_and_v21_rejects_it(self):
+        self.downgrade_to_v22()
         self.metadata["version"] = 21
         self.update_bundle()
         self.assertIn("unexpected release components", self.verify().stderr)
@@ -528,6 +539,26 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
         self.assertIn("unexpected release components", self.verify().stderr)
         self.assertIn("unexpected release components", self.render().stderr)
+
+    def test_v23_includes_verified_kaname_history_owner(self):
+        self.assert_verified_image_without_native_install(KANAME_HISTORY_OWNER, 23, V23_COMPONENTS)
+        self.assert_rejects_changed_runtime_after_rehashing_oci_graph(KANAME_HISTORY_OWNER, invalid_arg="--config")
+
+    def test_v23_requires_kaname_history_owner_and_v22_rejects_it(self):
+        operation = "kaname-history-owner"
+        options = ("--secret", "history-material-v1", "--peer", "iam:app=kaname")
+        self.metadata["version"] = 22
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render(operation, *options).stderr)
+        self.downgrade_to_v22()
+        self.assertEqual(self.verify().returncode, 0)
+        self.assertIn(f"{KANAME_HISTORY_OWNER} is absent from component release metadata version 22",
+                      self.render(operation, *options).stderr)
+        self.metadata["version"] = 23
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render(operation, *options).stderr)
 
     def test_v14_contains_verified_placement_owner_image_without_native_install(self):
         self.downgrade_to_v14()
@@ -755,6 +786,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 help_images = (
                     API, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER,
                     VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER, VAULT_PROJECTION_OWNER, WORKLOAD_PROFILE_OWNER,
+                    KANAME_HISTORY_OWNER,
                 )
                 field = "default command" if component in help_images and "Cmd" in changed else "runtime"
                 self.assertIn(f"invalid OCI {field}: {component}", self.verify().stderr)
@@ -1027,7 +1059,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (23, "22", 22.0, True):
+        for version in (24, "23", 23.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -1708,6 +1740,42 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_secret_material(pod, WORKLOAD_PLAN_OWNER)
         self.assertEqual(self.render("workload-plan-owner", "--service-type", "LoadBalancer").returncode, 2)
 
+    def test_kaname_history_owner_renders_private_service_and_dedicated_material(self):
+        operation = "kaname-history-owner"
+        options = ("--secret", "history-material-v1", "--peer", "iam:app=kaname")
+        result = self.render(operation, *options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        policy, deployment, service = json.loads(result.stdout)["items"]
+        self.assertEqual([policy["kind"], deployment["kind"], service["kind"]], ["NetworkPolicy", "Deployment", "Service"])
+        selector = deployment["spec"]["selector"]["matchLabels"]
+        self.assertEqual(service["spec"], {"type": "ClusterIP", "selector": selector,
+                          "ports": [{"name": "https", "port": 443, "targetPort": "https", "protocol": "TCP"}]})
+        self.assertEqual(policy["spec"]["podSelector"], {"matchLabels": selector})
+        self.assertEqual(policy["spec"]["ingress"], [{"ports": [{"port": 8443, "protocol": "TCP"}], "from": [{
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "iam"}},
+            "podSelector": {"matchLabels": {"app": "kaname"}},
+        }]}])
+        pod = deployment["spec"]["template"]["spec"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertFalse(pod["enableServiceLinks"])
+        container, = pod["containers"]
+        self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
+        self.assertTrue(container["image"].endswith(self.metadata["components"][KANAME_HISTORY_OWNER]["digest"]))
+        self.assertEqual(container["args"], ["--config", "/var/run/iori/kaname-history-owner/config.json"])
+        volume, = pod["volumes"]
+        self.assertEqual(volume["projected"]["defaultMode"], 0o440)
+        source, = volume["projected"]["sources"]
+        self.assertEqual(source["secret"]["name"], "history-material-v1")
+        self.assertEqual({item["key"] for item in source["secret"]["items"]}, {
+            "config.json", "tls.crt", "tls.key", "kaname-client-ca.pem",
+            "etcd-ca.pem", "etcd-reader.crt", "etcd-reader.key", "signing.key",
+        })
+        for index in range(0, len(options), 2):
+            partial = self.render(operation, *options[:index], *options[index + 2:])
+            self.assertEqual(partial.returncode, 2)
+            self.assertIn(options[index], partial.stderr)
+        self.assertEqual(self.render(operation, *options, "--service-type", "LoadBalancer").returncode, 2)
+
     def test_workload_profile_owner_renders_one_private_service_and_dedicated_token(self):
         options = ("--secret", "profile-material", "--service-account", "profile-reader",
                    "--kubernetes-token-audience", "kube-api", "--peer", "control:app=guard")
@@ -1924,7 +1992,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component(V21_COMPONENTS)
 
     def test_v22_signed_evidence_requires_workload_profile_owner(self):
+        self.downgrade_to_v22()
         self.assert_signed_evidence_requires_component(V22_COMPONENTS)
+
+    def test_v23_signed_evidence_requires_kaname_history_owner(self):
+        self.assert_signed_evidence_requires_component(V23_COMPONENTS)
 
     def assert_provenance_binds_image_name_and_manifest_digest(self, component, other_name, other_digest):
         verify_statement = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["verify_statement"]
@@ -2079,7 +2151,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_build_scans_every_component(V21_COMPONENTS)
 
     def test_v22_sbom_build_scans_every_component(self):
+        self.downgrade_to_v22()
         self.assert_sbom_build_scans_every_component(V22_COMPONENTS)
+
+    def test_v23_sbom_build_scans_every_component(self):
+        self.assert_sbom_build_scans_every_component(V23_COMPONENTS)
 
     def assert_sbom_reconciles_go_target_under_image_subject(self, component, command):
         generate = runpy.run_path(str(SCRIPTS / "build-release-sbom.py"))["generate"]
