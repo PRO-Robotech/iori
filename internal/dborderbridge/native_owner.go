@@ -251,10 +251,11 @@ func openNativeOpenBao(cfg NativeOpenBaoAuthorities, owner dborderowner.Config, 
 	var broker *dbordereffect.OpenBaoBroker
 	signPermit := brokerCfg.SignPermit
 	brokerCfg.SignPermit = func(ctx context.Context, claim dbordereffect.OpenBaoBindingClaim) (dbordereffect.SignedOpenBaoBindingPermit, error) {
-		if _, err := material.VerifyClaim(ctx, broker, claim); err != nil {
+		proof, err := material.VerifyClaim(ctx, broker, claim)
+		if err != nil {
 			return dbordereffect.SignedOpenBaoBindingPermit{}, err
 		}
-		return signPermit(ctx, claim)
+		return signBindingPermitUntil(ctx, claim, proof.ValidUntil, signPermit)
 	}
 	broker, err = dbordereffect.NewOpenBaoBroker(brokerCfg)
 	if err != nil {
@@ -265,6 +266,33 @@ func openNativeOpenBao(cfg NativeOpenBaoAuthorities, owner dborderowner.Config, 
 		return nil, err
 	}
 	return dbordereffect.NewOpenBaoBindingReconciler(broker, material, observer, cfg.SignOutcome)
+}
+
+// The signing callback may use the request context to cap its permit. Check
+// the result as well because the permit travels independently of that context.
+func signBindingPermitUntil(
+	ctx context.Context,
+	claim dbordereffect.OpenBaoBindingClaim,
+	validUntil time.Time,
+	sign func(context.Context, dbordereffect.OpenBaoBindingClaim) (dbordereffect.SignedOpenBaoBindingPermit, error),
+) (dbordereffect.SignedOpenBaoBindingPermit, error) {
+	var empty dbordereffect.SignedOpenBaoBindingPermit
+	ctx, cancel := context.WithDeadline(ctx, validUntil)
+	defer cancel()
+	if ctx.Err() != nil {
+		return empty, dborderowner.ErrUnavailable
+	}
+	signed, err := sign(ctx, claim)
+	if err != nil {
+		return empty, err
+	}
+	if ctx.Err() != nil {
+		return empty, dborderowner.ErrUnavailable
+	}
+	if signed.Permit.ExpiresAt.After(validUntil) {
+		return empty, dborderowner.ErrDenied
+	}
+	return signed, nil
 }
 
 func openNativeIssuer(cfg NativeOpenBaoAuthorities, registry *dborderowner.Store,
