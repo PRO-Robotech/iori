@@ -111,17 +111,27 @@ func profileIdentityResponses() []provenanceResponse {
 
 func profileIdentityFixture(t *testing.T, responses []provenanceResponse) (*ProfileIdentityReader, *atomic.Int32, *atomic.Int32) {
 	t.Helper()
+	return profileReadFixture(t, func(index int, path string) (provenanceResponse, bool) {
+		if index >= len(responses) || path != responses[index].path {
+			return provenanceResponse{}, false
+		}
+		return responses[index], true
+	})
+}
+
+func profileReadFixture(t *testing.T, next func(int, string) (provenanceResponse, bool)) (*ProfileIdentityReader, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
 	var requests, credentials atomic.Int32
 	_, config := testReader(t, func(w http.ResponseWriter, r *http.Request) {
 		index := int(requests.Add(1)) - 1
-		if index >= len(responses) || r.URL.Path != responses[index].path || r.URL.RawQuery != "" ||
+		response, expected := next(index, r.URL.Path)
+		if !expected || r.URL.RawQuery != "" ||
 			r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer profile-reader" ||
 			r.Header.Get("Cache-Control") != "no-cache, no-store" {
 			t.Errorf("unexpected Kubernetes request %d: %s %s", index, r.Method, r.URL.RequestURI())
 			http.NotFound(w, r)
 			return
 		}
-		response := responses[index]
 		w.Header().Set("Content-Type", "application/json")
 		if response.status != 0 {
 			w.WriteHeader(response.status)

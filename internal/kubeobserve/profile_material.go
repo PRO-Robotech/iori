@@ -53,7 +53,7 @@ func (r *ProfileIdentityReader) ReadDeliveryMaterial(ctx context.Context, query 
 		kind: "ServiceAccount", resource: "serviceaccounts", name: query.ApplicationID, namespace: query.AccountID, uid: query.ServiceAccountUID,
 	}
 	retriedAccount := false
-	checkAccount := func() error {
+	checkAccount := func(ctx context.Context) error {
 		status, err := r.checkResource(ctx, credential, accountPath, account)
 		if status != http.StatusInternalServerError || retriedAccount {
 			return err
@@ -65,17 +65,28 @@ func (r *ProfileIdentityReader) ReadDeliveryMaterial(ctx context.Context, query 
 		_, err = r.checkResource(ctx, credential, accountPath, account)
 		return err
 	}
-	if _, err := r.checkResource(ctx, credential, namespacePath, namespace); err != nil {
-		return DeliveryMaterial{}, err
+	// Both opening identities are pinned. Keep the Namespace error first and
+	// drain the ServiceAccount check before reading material.
+	opening, cancelOpening := context.WithCancel(ctx)
+	accountResult := make(chan error, 1)
+	go func() { accountResult <- checkAccount(opening) }()
+	_, namespaceErr := r.checkResource(ctx, credential, namespacePath, namespace)
+	if namespaceErr != nil {
+		cancelOpening()
 	}
-	if err := checkAccount(); err != nil {
-		return DeliveryMaterial{}, err
+	accountErr := <-accountResult
+	cancelOpening()
+	if namespaceErr != nil {
+		return DeliveryMaterial{}, namespaceErr
+	}
+	if accountErr != nil {
+		return DeliveryMaterial{}, accountErr
 	}
 	material, err := r.readConfigMapMaterial(ctx, credential, namespacePath, query.AccountID, configMap)
 	if err != nil {
 		return DeliveryMaterial{}, err
 	}
-	if err := checkAccount(); err != nil {
+	if err := checkAccount(ctx); err != nil {
 		return DeliveryMaterial{}, err
 	}
 	if _, err := r.checkResource(ctx, credential, namespacePath, namespace); err != nil {

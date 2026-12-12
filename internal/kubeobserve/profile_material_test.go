@@ -8,7 +8,10 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
@@ -24,7 +27,7 @@ const (
 func TestReadDeliveryMaterialPreservesExactConfigMapFiles(t *testing.T) {
 	responses := profileMaterialResponses()
 	responses[4].body = strings.Replace(profileNamespace, `"16"`, `"18"`, 1)
-	reader, requests, credentials := profileIdentityFixture(t, responses)
+	reader, requests, credentials := profileMaterialFixture(t, responses)
 	material, err := reader.ReadDeliveryMaterial(t.Context(), profileIdentityQuery(), profileConfigMapName)
 	if err != nil || requests.Load() != 5 || credentials.Load() != 1 {
 		t.Fatalf("material error = %v, requests = %d, credential reads = %d", err, requests.Load(), credentials.Load())
@@ -32,6 +35,77 @@ func TestReadDeliveryMaterialPreservesExactConfigMapFiles(t *testing.T) {
 	if string(material.Config) != "{\n  \"key\": \"väl😀\"\n}\n" || string(material.KanameCA) != "kaname\r\n" ||
 		string(material.VaultCA) != "vault\n" || string(material.SigningKey) != "signing\n" {
 		t.Fatal("immutable ConfigMap file bytes changed")
+	}
+}
+
+func TestReadDeliveryMaterialOverlapsOpeningIdentities(t *testing.T) {
+	reader, requests, credentials := profileMaterialFixture(t, profileMaterialResponses())
+	transport := reader.http.Transport
+	namespaceStarted, accountStarted := make(chan struct{}), make(chan struct{})
+	var namespaceReads, accountReads atomic.Int32
+	reader.http.Transport = materialTestTransport(func(req *http.Request) (*http.Response, error) {
+		var other <-chan struct{}
+		switch req.URL.Path {
+		case provenanceNamespacePath:
+			if namespaceReads.Add(1) == 1 {
+				close(namespaceStarted)
+				other = accountStarted
+			}
+		case provenanceAccountPath:
+			if accountReads.Add(1) == 1 {
+				close(accountStarted)
+				other = namespaceStarted
+			}
+		}
+		if other != nil {
+			select {
+			case <-other:
+			case <-req.Context().Done():
+				return nil, req.Context().Err()
+			}
+		}
+		return transport.RoundTrip(req)
+	})
+	material, err := reader.ReadDeliveryMaterial(t.Context(), profileIdentityQuery(), profileConfigMapName)
+	if err != nil || material.Config == nil || requests.Load() != 5 || credentials.Load() != 1 {
+		t.Fatalf("opening identity checks did not overlap or changed the material sequence: %v", err)
+	}
+}
+
+func TestReadDeliveryMaterialDrainsAccountOnOpeningNamespaceFailure(t *testing.T) {
+	reader, requests, credentials := profileMaterialFixture(t, []provenanceResponse{
+		{path: provenanceNamespacePath, status: http.StatusNotFound, body: profileNS404},
+	})
+	transport := reader.http.Transport
+	accountStarted, accountCanceled := make(chan struct{}), make(chan struct{})
+	var accountAttempts atomic.Int32
+	reader.http.Transport = materialTestTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == provenanceAccountPath {
+			if accountAttempts.Add(1) != 1 {
+				t.Error("retried the canceled opening ServiceAccount request")
+				return nil, context.Canceled
+			}
+			close(accountStarted)
+			<-req.Context().Done()
+			close(accountCanceled)
+			return nil, req.Context().Err()
+		}
+		select {
+		case <-accountStarted:
+			return transport.RoundTrip(req)
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		}
+	})
+	material, err := reader.ReadDeliveryMaterial(t.Context(), profileIdentityQuery(), profileConfigMapName)
+	if !errors.Is(err, ErrProfileIdentityMismatch) || !reflect.DeepEqual(material, DeliveryMaterial{}) ||
+		requests.Load() != 1 || credentials.Load() != 1 {
+		t.Fatalf("opening Namespace failure did not prevent material or take precedence: %v", err)
+	}
+	select {
+	case <-accountCanceled:
+	default:
+		t.Error("opening ServiceAccount request was still active after return")
 	}
 }
 
@@ -113,7 +187,7 @@ func TestReadDeliveryMaterialServiceAccountRetry(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			reader, requests, credentials := profileIdentityFixture(t, test.responses)
+			reader, requests, credentials := profileMaterialFixture(t, test.responses)
 			material, err := reader.ReadDeliveryMaterial(t.Context(), profileIdentityQuery(), profileConfigMapName)
 			if !errors.Is(err, test.want) || requests.Load() != int32(len(test.responses)) || credentials.Load() != 1 {
 				t.Fatalf("material error = %v, want %v, requests = %d, want %d, credential reads = %d",
@@ -141,17 +215,27 @@ func TestReadDeliveryMaterialDoesNotRetryTransportFailureOrCancellation(t *testi
 		t.Run(test.name, func(t *testing.T) {
 			responses := profileMaterialResponses()[:2]
 			responses[1].status = http.StatusInternalServerError
-			reader, requests, credentials := profileIdentityFixture(t, responses)
+			reader, requests, credentials := profileMaterialFixture(t, responses)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 
 			transport := reader.http.Transport
 			accountAttempts := 0
+			namespaceServed := make(chan struct{})
 			reader.http.Transport = materialTestTransport(func(req *http.Request) (*http.Response, error) {
 				if req.URL.Path != provenanceAccountPath {
-					return transport.RoundTrip(req)
+					response, err := transport.RoundTrip(req)
+					if req.URL.Path == provenanceNamespacePath {
+						close(namespaceServed)
+					}
+					return response, err
 				}
 				accountAttempts++
+				select {
+				case <-namespaceServed:
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				}
 				if !test.cancelOnReply {
 					return nil, errors.New("Kubernetes transport interrupted")
 				}
@@ -211,7 +295,7 @@ func TestReadDeliveryMaterialRejectsUnboundOrUnsuitableConfigMap(t *testing.T) {
 			responses := profileMaterialResponses()
 			responses[test.index].body = test.body
 			responses[test.index].status = test.status
-			reader, requests, credentials := profileIdentityFixture(t, responses)
+			reader, requests, credentials := profileMaterialFixture(t, responses)
 			material, err := reader.ReadDeliveryMaterial(t.Context(), profileIdentityQuery(), profileConfigMapName)
 			if !errors.Is(err, test.want) || int(requests.Load()) != test.index+1 || credentials.Load() != 1 ||
 				material.Config != nil || material.KanameCA != nil || material.VaultCA != nil || material.SigningKey != nil {
@@ -222,7 +306,7 @@ func TestReadDeliveryMaterialRejectsUnboundOrUnsuitableConfigMap(t *testing.T) {
 }
 
 func TestReadDeliveryMaterialRejectsInvalidScopeBeforeCredentialRead(t *testing.T) {
-	reader, requests, credentials := profileIdentityFixture(t, nil)
+	reader, requests, credentials := profileMaterialFixture(t, nil)
 	query := profileIdentityQuery()
 	if _, err := reader.ReadDeliveryMaterial(t.Context(), query, "../other"); !errors.Is(err, ErrInvalidProfileIdentityQuery) {
 		t.Fatalf("invalid ConfigMap error = %v", err)
@@ -244,4 +328,34 @@ func profileMaterialResponses() []provenanceResponse {
 		{path: provenanceAccountPath, body: provenanceAccount},
 		{path: provenanceNamespacePath, body: profileNamespace},
 	}
+}
+
+func profileMaterialFixture(t *testing.T, responses []provenanceResponse) (*ProfileIdentityReader, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
+	materialIndex := slices.IndexFunc(responses, func(r provenanceResponse) bool { return r.path == profileConfigMapPath })
+	if materialIndex < 0 {
+		materialIndex = len(responses)
+	}
+	opening := slices.Clone(responses[:materialIndex])
+	closing := responses[materialIndex:]
+	var mu sync.Mutex
+	return profileReadFixture(t, func(_ int, path string) (provenanceResponse, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(opening) > 0 {
+			index := slices.IndexFunc(opening, func(r provenanceResponse) bool { return r.path == path })
+			if index < 0 {
+				return provenanceResponse{}, false
+			}
+			response := opening[index]
+			opening = slices.Delete(opening, index, index+1)
+			return response, true
+		}
+		if len(closing) == 0 || path != closing[0].path {
+			return provenanceResponse{}, false
+		}
+		response := closing[0]
+		closing = closing[1:]
+		return response, true
+	})
 }
