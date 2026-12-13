@@ -186,10 +186,11 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 	if publication.Err() != nil {
 		return recoverReceipt(ErrUnavailable)
 	}
-	change.Pool, valid = verifiedBackends(evidence, query)
+	backends, valid := verifiedBackends(evidence, query)
 	if !valid {
 		return recoverReceipt(ErrUnavailable)
 	}
+	change.Pool = backends
 	doneSetup := timing.measure(poolStageFinalSetup)
 	var finalCallbackEnded time.Time
 	version, err = transact(publication, o.ledger, scope, func(tx pgx.Tx, key routeKey) (int64, error) {
