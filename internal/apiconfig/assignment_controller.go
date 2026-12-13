@@ -46,9 +46,10 @@ type assignmentControllerEnvironment struct {
 }
 
 type assignmentControllerOwner struct {
-	Kind     string    `json:"kind"`
-	TargetID string    `json:"targetId"`
-	Control  ReadOwner `json:"control"`
+	Kind                string    `json:"kind"`
+	TargetID            string    `json:"targetId"`
+	WorkloadComponentID string    `json:"workloadComponentId,omitempty"`
+	Control             ReadOwner `json:"control"`
 }
 
 type controllerEndpointPin struct {
@@ -117,6 +118,18 @@ func OpenAssignmentController(path string) (*assignmentcontroller.Controller, ti
 		closeAll()
 		return nil, 0, nil, err
 	}
+	for _, enrollment := range enrollments {
+		if slices.ContainsFunc(enrollment.Owners, func(owner assignmentcontroller.Owner) bool {
+			return owner.OrdinaryWorkloadComponentID != ""
+		}) {
+			controller, err = controller.WithActiveRevisionReconciler(journal.ReconcileOrdinaryWorkloads)
+			if err != nil {
+				closeAll()
+				return nil, 0, nil, err
+			}
+			break
+		}
+	}
 	return controller, cfg.PollInterval.Value(), closeAll, nil
 }
 
@@ -155,7 +168,8 @@ func (cfg assignmentControllerConfig) loadEnrollments(iori controllerEndpointPin
 			}
 			scope := ownercontrol.Scope{InstallationID: cfg.InstallationID, ControllerID: cfg.Iori.ControllerID,
 				Address: env.Address, Target: target}
-			enrollment.Owners = append(enrollment.Owners, assignmentcontroller.Owner{Scope: scope, Transport: client})
+			enrollment.Owners = append(enrollment.Owners, assignmentcontroller.Owner{Scope: scope, Transport: client,
+				OrdinaryWorkloadComponentID: owner.WorkloadComponentID})
 			pin.Target = target
 			pins = append(pins, pin)
 		}

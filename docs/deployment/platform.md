@@ -655,7 +655,7 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-effect-owne
 
 ### Установить контроллер базового назначения
 
-`iori-controller` читает назначение по приватному gRPC Iori и подтверждает открытие полной группы ограждений у владельцев для политики `base`. Вызовы владельцев используют `POST /v2/control` с точным `installationId`, `controllerId`, адресом Environment и `kind/targetId`. Фактическое применение Deployment и Job, переход trusted-build и подтверждение готовности приложения выполняются отдельными профилями площадки. [Клиенты и область контроллера](../../internal/apiconfig/assignment_controller.go) · [Протокол владельца](../../internal/ownercontrol/protocol.go)
+`iori-controller` читает назначение по приватному gRPC Iori и подтверждает открытие полной группы ограждений у владельцев для политики `base`. Вызовы владельцев используют `POST /v2/control` с точным `installationId`, `controllerId`, адресом Environment и `kind/targetId`. После открытия ограждений контроллер может применять обычные Deployment через явно назначенных владельцев компонентов. Job, переключение HTTPS-пула, trusted-build и подтверждение готовности приложения используют собственные протоколы площадки. [Клиенты и область контроллера](../../internal/apiconfig/assignment_controller.go) · [Протокол владельца](../../internal/ownercontrol/protocol.go)
 
 В namespace контроллера подготовьте Secret с `config.json` и плоским набором указанных в нём файлов. Контроллер читает их из `/var/run/iori/controller`. Укажите точные адреса и закреплённые удостоверения установленного Iori и каждого владельца.
 
@@ -665,6 +665,8 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-effect-owne
 | `iori` | Точные `controllerId`, `accountId`, `privateAudience`, абсолютный `bearerFile` и `connection` с `origin`, `peerUri` и `tls` с полями `caFile`, `certificateFile` и `keyFile`. |
 | `proofs` | `audience` и `keys` с открытыми ключами Ed25519 в формате `runtime.assignmentProof`. Установите точные области `kind/targetId/fenced_at_owner` по составу ограждений. |
 | `environments` | Для каждого окружения укажите `address` с `accountId`, `projectId`, `applicationId`, `environmentId` и всех `owners` с `kind`, `targetId` и `control` в формате `iori.connection`. Выделите каждому владельцу отдельные origin и серверное и клиентское SPIFFE-удостоверения. |
+
+Для обычного Deployment укажите у соответствующего владельца `kind: workloads` и `workloadComponentId` из утверждённой спецификации. Владелец сверяет этот компонент с установленным профилем до рендера и применения. Укажите его ровно у одного владельца в Environment. Контроллер перечитывает открытые ограждения и точную ревизию при каждом проходе. Он сохраняет параметры команды до отправки и при повторе использует ту же команду. Для workload, которым управляет HTTPS-роллаут, оставьте это поле пустым.
 
 Обновляйте `bearerFile` короткоживущим токеном того же контроллера Kaname с теми же `controllerId`, Account и private audience. Клиенты перечитывают файл при запросах. Для неизменяемого Secret укажите новую версию через `--secret` и сохраните тот же PVC. Разрешите egress к приватному Iori, управляющим портам владельцев и DNS при использовании имён. В правилах этих сервисов укажите namespace контроллера и метку `app=iori-controller`.
 

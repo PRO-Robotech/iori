@@ -95,10 +95,18 @@ func New(reader Reader, reporter Reporter, journal *Journal, verifier *fenceproo
 		}
 		enrollment.Owners = slices.Clone(enrollment.Owners)
 		slices.SortFunc(enrollment.Owners, func(a, b Owner) int { return store.CompareFenceTargets(a.Target, b.Target) })
+		components := make(map[string]bool)
 		for _, owner := range enrollment.Owners {
 			if owner.Transport == nil || owner.Address != address ||
 				!jwsv1.ValidID(owner.InstallationID) || !jwsv1.ValidID(owner.ControllerID) {
 				return nil, errors.New("assignment controller owner requires a protected transport with an exact scope")
+			}
+			component := owner.OrdinaryWorkloadComponentID
+			if component != "" {
+				if owner.Target.Kind != "workloads" || !componentPattern.MatchString(component) || components[component] {
+					return nil, errors.New("ordinary workload reconciliation requires a unique enrolled workloads owner for the component")
+				}
+				components[component] = true
 			}
 		}
 		seen[address.EnvironmentID] = true
