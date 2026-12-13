@@ -1,0 +1,287 @@
+//go:build unix
+
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package assignmentcontroller
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"testing"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/rolloutbridge"
+	"github.com/PRO-Robotech/iori/internal/rolloutsampler"
+	"github.com/PRO-Robotech/iori/internal/routeledger"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/store"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+func TestRoutedStatusUsesAllBoundReadyInstances(t *testing.T) {
+	for _, tt := range []struct {
+		name, state    string
+		ready, serving int
+	}{
+		{name: "three ready with a smaller accepting pool", state: "ready", ready: 3, serving: 2},
+		{name: "one ready with a successful HTTPS probe", state: "pending", ready: 1, serving: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newRoutedStatusFixture(t, tt.ready, tt.serving, nil)
+			at, row, err := f.collect()
+			if err != nil || !at.Equal(f.query.ObservedAt) || row.GetKind() != "web" ||
+				row.GetComponentId() != f.query.ComponentID || row.GetState() != tt.state ||
+				len(row.GetReadyInstances()) != tt.ready || len(row.GetRoute().GetActiveDestinations()) != tt.serving {
+				t.Fatalf("collection = %v, %v, %v", at, row, err)
+			}
+			for i, claim := range row.GetReadyInstances() {
+				if claim.GetInstanceId() != f.query.InstanceIDs[i] || claim.GetRevision() != f.query.Scope.SpecRevision ||
+					claim.GetRuntimeImageDigest() != testWorkloadDigest("b") {
+					t.Fatalf("Ready claim %d = %v", i, claim)
+				}
+			}
+			route := row.GetRoute()
+			if route.GetProbeHttpStatus() != 204 || route.GetProbeVerifiedRevision() != f.query.Scope.SpecRevision ||
+				route.GetDestinationSnapshotId() != f.observed.Route.SnapshotID || route.GetEndpoint() != f.profile.Endpoint {
+				t.Fatalf("HTTPS claim = %v", route)
+			}
+		})
+	}
+}
+
+func TestRoutedStatusPreservesDrainingDestinations(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		previous bool
+	}{
+		{name: "unmatched current"},
+		{name: "previous revision", previous: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newRoutedStatusFixture(t, 3, 2, nil)
+			dest := f.observed.Route.Route.Destinations[0]
+			instance := *dest.Instance
+			instance.InstanceID = "pod-draining"
+			instance.Backend.PodUID = instance.InstanceID
+			if tt.previous {
+				instance.Generation--
+				instance.Revision--
+				instance.ImageDigest = testWorkloadDigest("d")
+				instance.AppliedFingerprint = testWorkloadDigest("e")
+			}
+			dest.ID, dest.Accepting, dest.InFlight = "destination-draining", false, 1
+			dest.Backend, dest.Instance = instance.Backend, &instance
+			route := f.observed.Route.Route
+			route.Destinations = append(route.Destinations, dest)
+			_, row, err := f.collect()
+			destinations := row.GetRoute().GetActiveDestinations()
+			if err != nil || row.GetState() != "pending" || len(row.GetReadyInstances()) != 3 || len(destinations) != 3 {
+				t.Fatalf("draining collection = %v, %v", row, err)
+			}
+			if !proto.Equal(destinations[2], routedInstanceClaim(instance)) || row.GetRoute().GetProbeVerifiedRevision() != f.query.Scope.SpecRevision {
+				t.Fatalf("draining or probe attribution changed: %v", row)
+			}
+		})
+	}
+}
+
+func TestRoutedStatusRejectsMismatchedEvidence(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		changeFacts func(*effectreadback.NativeWorkloadSnapshotInput)
+		change      func(*routedStatusFixture)
+	}{
+		{name: "different snapshot", change: func(f *routedStatusFixture) { f.bound.SnapshotID = "other-snapshot" }},
+		{name: "different point", change: func(f *routedStatusFixture) { f.bound.ValidFrom = f.bound.ValidFrom.Add(-time.Millisecond) }},
+		{name: "different scope", change: func(f *routedStatusFixture) { f.bound.Scope.AssignmentGeneration++ }},
+		{name: "different evidence target", change: func(f *routedStatusFixture) { f.bound.TargetID = f.settings.BootstrapTargetID }},
+		{name: "different Pod set", change: func(f *routedStatusFixture) { f.bound.InstanceIDs = []string{"pod-other"} }},
+		{name: "missing slot epoch", change: func(f *routedStatusFixture) { f.bound.Data = f.native.Data }},
+		{name: "foreign Deployment UID", changeFacts: func(in *effectreadback.NativeWorkloadSnapshotInput) {
+			in.Instances[0].WorkloadUID = "another-deployment"
+		}},
+		{name: "foreign cluster", changeFacts: func(in *effectreadback.NativeWorkloadSnapshotInput) {
+			in.ClusterID = "another-cluster"
+			in.Instances[0].Backend.ClusterID = in.ClusterID
+		}},
+		{name: "different binding version", changeFacts: func(in *effectreadback.NativeWorkloadSnapshotInput) {
+			in.Instances[0].Bindings[0].Version = "3"
+		}},
+		{name: "different declaration digest", changeFacts: func(in *effectreadback.NativeWorkloadSnapshotInput) {
+			in.Instances[0].ImageDigest = testWorkloadDigest("f")
+		}},
+		{name: "different applied fingerprint", changeFacts: func(in *effectreadback.NativeWorkloadSnapshotInput) {
+			in.Instances[0].AppliedFingerprint = testWorkloadDigest("f")
+		}},
+		{name: "inconsistent runtime image", change: func(f *routedStatusFixture) {
+			f.observed.Route.Route.Destinations[0].Instance.RuntimeImageDigest = testWorkloadDigest("d")
+		}},
+		{name: "unrecorded probe snapshot", change: func(f *routedStatusFixture) {
+			f.observed.Route.Route.Probe.SnapshotID = "other-snapshot"
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newRoutedStatusFixture(t, 1, 1, tt.changeFacts)
+			if tt.change != nil {
+				tt.change(f)
+			}
+			at, row, err := f.collect()
+			if !errors.Is(err, errRoutedStatusEvidence) || !at.IsZero() || row != nil {
+				t.Fatalf("invalid evidence returned %v, %v, %v", at, row, err)
+			}
+		})
+	}
+}
+
+type routedStatusFixture struct {
+	*routedFixture
+	profile       RoutedStatusProfile
+	query         effectreadback.WorkloadSnapshotQuery
+	native, bound effectreadback.WorkloadSnapshot
+	observed      rolloutbridge.CoordinatedObservation
+}
+
+func newRoutedStatusFixture(t *testing.T, ready, serving int, changeFacts func(*effectreadback.NativeWorkloadSnapshotInput)) *routedStatusFixture {
+	t.Helper()
+	f := &routedStatusFixture{routedFixture: newRoutedFixture(t)}
+	owner := f.enrollment.Owners[2]
+	owner.Target.TargetID = "routed-evidence"
+	f.enrollment.Owners = append(f.enrollment.Owners, owner)
+	desired := proto.CloneOf(f.live.GetCurrent().GetSpec())
+	f.setTarget(activeMode, 2, 7)
+	component := desired.Components[0]
+	component.Replicas = proto.Int32(3)
+	binding := statusevidence.Binding{Kind: "config", ID: "icf-00000000000000001", Version: "2", Slot: "LOG_LEVEL"}
+	component.Bindings = []*ioriv1.EnvBinding{{Kind: binding.Kind, EnvName: binding.Slot, Key: "log.level",
+		Ref: &ioriv1.ExternalRef{Id: binding.ID, Version: binding.Version}}}
+	declaration := ordinaryWorkloadFixture{t: t, target: f.live}
+	declaration.setDeclaration(desired)
+	b, intent, err := selectRoutedBootstrap(f.live, f.enrollment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	physical := b.Slots[b.chosen]
+	at := time.Now().UTC().Truncate(time.Millisecond)
+	f.query = effectreadback.WorkloadSnapshotQuery{
+		WorkloadSelection: effectreadback.WorkloadSelection{
+			InstallationID: b.scope.InstallationID, ComponentID: b.ComponentID, TargetID: owner.Target.TargetID,
+			Scope: statusevidence.Scope{Address: b.scope.Address, AssignmentGeneration: intent.Pair.Generation,
+				SpecRevision: intent.Pair.Revision, ProtectedTargetsDigest: intent.Pair.Digest},
+			InstanceIDs: []string{"pod-1", "pod-2", "pod-3"}[:ready],
+		},
+		ObservedAt: at,
+	}
+	input := effectreadback.NativeWorkloadSnapshotInput{
+		WorkloadSelection: f.query.WorkloadSelection, SnapshotID: "native-snapshot", ClusterID: physical.ClusterID,
+		NamespaceUID: physical.NamespaceUID, ResourceVersion: "list-1",
+		MeasuredAt: at, ValidFrom: at.Add(-time.Millisecond), ValidThrough: at,
+	}
+	destinations := make([]statusevidence.Destination, 0, serving)
+	for i, uid := range f.query.InstanceIDs {
+		instance := statusevidence.Instance{
+			InstanceID: uid, Generation: intent.Pair.Generation, Revision: intent.Pair.Revision,
+			ImageDigest: testWorkloadDigest("a"), RuntimeImageDigest: testWorkloadDigest("b"), AppliedFingerprint: intent.Fingerprint,
+			ProfileID: "native-profile", LaunchPlanDigest: testWorkloadDigest("c"), Ready: true, RuntimeImageVerified: true,
+			Backend:  statusevidence.Backend{ClusterID: physical.ClusterID, NamespaceUID: physical.NamespaceUID, PodUID: uid},
+			Bindings: []statusevidence.Binding{binding}, WorkloadUID: physical.DeploymentUID,
+		}
+		input.Instances = append(input.Instances, effectreadback.NativeWorkloadInstance{
+			Instance: instance, PodResourceVersion: "pod-rv", NodeUID: "node-1",
+			ContainerID: "containerd://container-" + uid, RuntimeStateVersion: "runtime-rv",
+		})
+		if i < serving {
+			destinations = append(destinations, statusevidence.Destination{ID: "destination-" + uid,
+				Accepting: true, Backend: instance.Backend, Instance: &instance})
+		}
+	}
+	if changeFacts != nil {
+		changeFacts(&input)
+	}
+	f.native, err = effectreadback.NewNativeWorkloadSnapshot(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := input.Instances[0]
+	slot := effectreadback.WorkloadSnapshotSlot{ClusterID: input.ClusterID, NamespaceUID: input.NamespaceUID,
+		DeploymentUID: first.WorkloadUID, Epoch: 3, ConfirmedAt: at.Add(time.Millisecond),
+		Plan: effectreadback.WorkloadPlan{Scope: input.Scope, ComponentID: input.ComponentID,
+			ClusterID: input.ClusterID, NamespaceUID: input.NamespaceUID, ProfileID: first.ProfileID,
+			LaunchPlanDigest: first.LaunchPlanDigest, Bindings: first.Bindings}}
+	for _, pod := range input.Instances {
+		slot.Pods = append(slot.Pods, effectreadback.SlotPodIdentity{
+			UID: pod.InstanceID, ResourceVersion: pod.PodResourceVersion, ContainerID: pod.ContainerID,
+		})
+	}
+	f.bound, err = effectreadback.BindWorkloadSnapshotSlot(f.native, f.query, slot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const endpoint = "https://web.example.test/"
+	f.observed = rolloutbridge.CoordinatedObservation{
+		ObservedAt: at, Workload: rolloutsampler.Observation{
+			SnapshotID: f.bound.SnapshotID,
+			Selection:  routeledger.PoolSelection{ObservedAt: at, InstanceIDs: slices.Clone(f.query.InstanceIDs)},
+		},
+		Route: statusevidence.ReadEvidence{
+			Kind: statusevidence.KindRoute, Result: statusevidence.Confirmed, SnapshotID: "edge-snapshot",
+			Target:    store.FenceTarget{Kind: "routes", TargetID: b.RouteTargetID},
+			ValidFrom: at.Add(-time.Second), ValidThrough: at, MeasuredAt: at, ReadAt: at,
+			Route: &statusevidence.Route{
+				RouteID: b.RouteID, RouteVersion: b.RouteVersion, ComponentID: b.ComponentID,
+				Endpoint: endpoint, EdgeConfigVersion: "edge-version", Destinations: destinations,
+				InstalledFence: &statusevidence.Fence{Generation: intent.Pair.Generation, Revision: intent.Pair.Revision},
+				Probe: &statusevidence.Probe{ID: "https-probe", SnapshotID: "edge-snapshot", EdgeConfigVersion: "edge-version",
+					Backend: destinations[0].Backend, TLSVerified: true, HTTPStatus: 204, StartedAt: at.Add(-time.Millisecond), CompletedAt: at},
+			},
+		},
+	}
+	f.profile = RoutedStatusProfile{Endpoint: endpoint, EvidenceTargetID: f.query.TargetID, Capture: f, Readback: f}
+	f.enrollment.RoutedBootstrap.Sampler = f
+	return f
+}
+
+func (f *routedStatusFixture) CaptureActive(context.Context, routeledger.ActiveQuery, string, string) (statusevidence.ReadEvidence, error) {
+	return f.observed.Route, nil
+}
+
+func (f *routedStatusFixture) ObserveStatus(ctx context.Context, capture rolloutbridge.ActiveRouteCapturer,
+	request rolloutbridge.CoordinatedSampleRequest) (rolloutbridge.CoordinatedObservation, error) {
+	f.t.Helper()
+	scope := f.query.Scope
+	fence := request.Sampling.Fence
+	if request.Scope.Address != scope.Address || request.Scope.InstallationID != f.query.InstallationID ||
+		request.Scope.TargetID != f.settings.RouteTargetID || request.Scope.RouteID != f.settings.RouteID ||
+		request.Scope.RouteVersion != f.settings.RouteVersion || request.WorkloadTargetID != f.settings.BootstrapTargetID ||
+		request.ComponentID != f.query.ComponentID || request.Sampling.Replicas != 3 ||
+		fence.Generation != scope.AssignmentGeneration || fence.Revision != scope.SpecRevision ||
+		fence.TargetsDigest != scope.ProtectedTargetsDigest || fence.ControllerID != f.owners[1].scope.ControllerID ||
+		!slices.Equal(request.Sampling.ProtectedTargets, targets(f.enrollment)) {
+		f.t.Fatalf("routed request = %+v", request)
+	}
+	query := routeledger.ActiveQuery{Scope: request.Scope, Generation: fence.Generation, Revision: fence.Revision,
+		TargetsDigest: fence.TargetsDigest, ComponentID: request.ComponentID}
+	result := f.observed
+	var err error
+	result.Route, err = capture.CaptureActive(ctx, query, fence.ControllerID, "capture-request")
+	return result, err
+}
+
+func (f *routedStatusFixture) ReadWorkloadSnapshot(_ context.Context, query effectreadback.WorkloadSnapshotQuery) (*effectreadback.WorkloadSnapshot, error) {
+	f.t.Helper()
+	if !query.ObservedAt.Equal(f.query.ObservedAt) || query.Scope != f.query.Scope ||
+		query.InstallationID != f.query.InstallationID || query.TargetID != f.query.TargetID ||
+		query.ComponentID != f.query.ComponentID || !slices.Equal(query.InstanceIDs, f.query.InstanceIDs) {
+		f.t.Fatalf("workload query = %+v, want %+v", query, f.query)
+	}
+	return &f.bound, nil
+}
+
+func (f *routedStatusFixture) collect() (time.Time, *ioriv1.ComponentObservation, error) {
+	f.t.Helper()
+	return f.profile.collect(f.t.Context(), f.live, f.enrollment)
+}
