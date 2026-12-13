@@ -93,6 +93,54 @@ func TestJobArbiterAuthoritativeEmpty(t *testing.T) {
 	}
 }
 
+func TestJobArbiterReadsRunTemplateOnlyForTheBoundNativeJob(t *testing.T) {
+	claim := arbiterClaim()
+	template := strings.Replace(trustedJobPod, `"component":"migrate"`,
+		`"component":"migrate","batch.kubernetes.io/controller-uid":"job-uid","batch.kubernetes.io/job-name":"migrate-54"`, 1)
+	stored := `{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"migrate-54","namespace":"account-a","uid":"job-uid",` +
+		`"resourceVersion":"42","annotations":{"` + JobCommandAnnotation + `":"` + claim.RunMarker + `","` +
+		JobNamespaceUIDAnnotation + `":"namespace-a","` + JobKindAnnotation + `":"run"},"labels":{"scope":"migration"},` +
+		`"finalizers":["` + JobRetentionFinalizer + `"]},"spec":{"parallelism":1,"completions":1,"backoffLimit":0,"suspend":false,` +
+		`"completionMode":"NonIndexed","podReplacementPolicy":"Failed","template":` + template + `}}`
+	for _, test := range []struct {
+		name, job, namespaceAfter string
+		uid                       UID
+		want                      error
+	}{
+		{name: "exact Job", job: stored, uid: "job-uid"},
+		{name: "wrong bound UID", job: stored, uid: "foreign-uid", want: ErrJobIdentityMismatch},
+		{name: "wrong template UID", job: strings.Replace(stored, `controller-uid":"job-uid"`, `controller-uid":"other"`, 1),
+			uid: "job-uid", want: ErrJobIdentityMismatch},
+		{name: "foreign generated Job name", job: strings.Replace(stored, `job-name":"migrate-54`, `job-name":"some-other-job`, 1),
+			uid: "job-uid", want: ErrJobIdentityMismatch},
+		{name: "replaced namespace", job: stored, uid: "job-uid", want: ErrJobIdentityMismatch,
+			namespaceAfter: strings.Replace(arbiterNamespace, "namespace-a", "namespace-b", 1)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var namespaceReads atomic.Int32
+			arbiter := newTestJobArbiter(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case jobNamespacePath:
+					body := arbiterNamespace
+					if namespaceReads.Add(1) == 2 && test.namespaceAfter != "" {
+						body = test.namespaceAfter
+					}
+					writeJSON(w, body)
+				case jobPath:
+					writeJSON(w, test.job)
+				default:
+					t.Errorf("unexpected read of %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}, nil)
+			got, err := arbiter.ReadRunTemplate(t.Context(), claim, test.uid)
+			if !errors.Is(err, test.want) || (err != nil && got != nil) || (err == nil && string(got) != template) || namespaceReads.Load() != 2 {
+				t.Fatalf("template read = %s, %v; Namespace GETs = %d", got, err, namespaceReads.Load())
+			}
+		})
+	}
+}
+
 func TestJobArbiterChecksThePinnedNamespaceForAdmission(t *testing.T) {
 	for _, tc := range []struct {
 		name, response string
@@ -456,7 +504,7 @@ func TestJobArbiterRejectsForeignOrChangedNativeObjects(t *testing.T) {
 				}
 				raw = strings.Replace(raw, tt.old, tt.replacement, 1)
 			}
-			got, err := arbiter.decodeJob([]byte(raw), claim)
+			got, err := arbiter.decodeJob([]byte(raw), claim, nil)
 			want := JobObject{UID: "job-uid", Kind: JobKindFence}
 			if tt.want != nil {
 				want = JobObject{}

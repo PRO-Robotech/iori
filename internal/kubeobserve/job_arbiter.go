@@ -101,6 +101,37 @@ func (a *JobArbiter) CheckNamespace(ctx context.Context) error {
 // pinned active Namespace on both sides of the read, including before
 // accepting an exact not-found response.
 func (a *JobArbiter) Read(ctx context.Context, claim JobClaim) (JobObject, error) {
+	return a.read(ctx, claim, nil)
+}
+
+// ReadRunTemplate returns the retained template for a previously bound Job UID.
+// Both namespace reads and the native run identity precede release of the data.
+func (a *JobArbiter) ReadRunTemplate(ctx context.Context, claim JobClaim, uid UID) (json.RawMessage, error) {
+	if !visibleASCII(string(uid), 512) {
+		return nil, ErrInvalidJobQuery
+	}
+	var nativeSpec json.RawMessage
+	object, err := a.read(ctx, claim, &nativeSpec)
+	if err != nil {
+		return nil, err
+	}
+	if object != (JobObject{UID: uid, Kind: JobKindRun}) {
+		return nil, ErrJobIdentityMismatch
+	}
+	var template, metadata json.RawMessage
+	var labels podLabels
+	if readObject(nativeSpec, map[string]any{"template": &template}) != nil ||
+		readObject(template, map[string]any{"metadata": &metadata}) != nil ||
+		readObject(metadata, map[string]any{"labels": &labels}) != nil {
+		return nil, ErrInvalidResponse
+	}
+	if !matchesJobPodLabels(labels, claim.Name, uid) {
+		return nil, ErrJobIdentityMismatch
+	}
+	return template, nil
+}
+
+func (a *JobArbiter) read(ctx context.Context, claim JobClaim, jobSpec *json.RawMessage) (JobObject, error) {
 	if err := a.validate(claim); err != nil {
 		return JobObject{}, err
 	}
@@ -122,7 +153,7 @@ func (a *JobArbiter) Read(ctx context.Context, claim JobClaim) (JobObject, error
 			return JobObject{}, ErrInvalidResponse
 		}
 	} else {
-		object, err = a.decodeJob(raw, claim)
+		object, err = a.decodeJob(raw, claim, jobSpec)
 		if err != nil {
 			return JobObject{}, err
 		}
@@ -263,7 +294,7 @@ func exactJobNotFound(raw []byte, wantName string) bool {
 		name == wantName && resource == "jobs" && group == "batch"
 }
 
-func (a *JobArbiter) decodeJob(raw []byte, claim JobClaim) (JobObject, error) {
+func (a *JobArbiter) decodeJob(raw []byte, claim JobClaim, jobSpecOut *json.RawMessage) (JobObject, error) {
 	job, err := decodeJobObservation(raw, JobCommandAnnotation)
 	if err != nil {
 		return JobObject{}, err
@@ -305,6 +336,9 @@ func (a *JobArbiter) decodeJob(raw []byte, claim JobClaim) (JobObject, error) {
 	}
 	if !a.matchesJobSpec(jobSpec, kind) {
 		return JobObject{}, ErrJobIdentityMismatch
+	}
+	if jobSpecOut != nil {
+		*jobSpecOut = jobSpec
 	}
 	return JobObject{UID: job.UID, Kind: kind}, nil
 }

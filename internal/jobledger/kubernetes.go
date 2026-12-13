@@ -62,6 +62,23 @@ func (b *KubernetesBackend) Read(ctx context.Context, ticket Ticket) (Physical, 
 	return Physical{Kind: object.Kind, UID: string(object.UID)}, nil
 }
 
+// ReadRunTemplate inspects the protected native Job bound to an existing WAL
+// ticket. A fence, another UID or another namespace lifetime cannot supply it.
+func (b *KubernetesBackend) ReadRunTemplate(ctx context.Context, ticket Ticket, uid string) (json.RawMessage, error) {
+	claim, err := b.claim(ticket)
+	if err != nil {
+		return nil, err
+	}
+	template, err := b.arbiter.ReadRunTemplate(ctx, claim, kubeobserve.UID(uid))
+	if errors.Is(err, kubeobserve.ErrJobSlotEmpty) || errors.Is(err, kubeobserve.ErrJobIdentityMismatch) {
+		return nil, ErrDenied
+	}
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	return template, nil
+}
+
 func validateRunTemplate(ticket Ticket, pod json.RawMessage) error {
 	if ticket.ChangeDigest != "sha256:"+hashBytes(pod) {
 		return ErrDenied
