@@ -22,12 +22,19 @@ import (
 
 func TestScopedWorkloadObservationAndGetTargetPreserveTheQuotaBoundary(t *testing.T) {
 	fixture, controller, expected, ctx := scopedControllerFixture(t)
-	if err := controller.ConfirmScopedWorkloadObservation(ctx, expected); err != nil {
+	var stages []string
+	diagnostic := WithScopedObservationTiming(ctx, func(stage string) { stages = append(stages, stage) })
+	if err := controller.ConfirmScopedWorkloadObservation(diagnostic, expected); err != nil {
 		t.Fatal(err)
 	}
 	scoped := []string{"check", "assignment", "registration", "placement", "registration", "check", "assignment"}
 	if !slices.Equal(fixture.calls, scoped) {
 		t.Fatalf("unexpected scoped admission: %v", fixture.calls)
+	}
+	wantStages := []string{"initial_iam", "initial_assignment", "initial_registration", "placement",
+		"closing_registration", "closing_iam", "closing_assignment", "exact_target"}
+	if !slices.Equal(stages, wantStages) {
+		t.Fatalf("unexpected scoped timing stages: %v", stages)
 	}
 	fixture.calls = nil
 	if target, err := controller.GetTarget(ctx, &ioriv1.GetTargetRequest{EnvironmentId: expected.Address.EnvironmentID}); err != nil ||

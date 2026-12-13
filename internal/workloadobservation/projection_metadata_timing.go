@@ -15,13 +15,23 @@ import (
 type ProjectionMetadataTiming struct {
 	started, deadline, stageStarted time.Time
 	stage                           string
-	samples                         [8]slog.Attr
+	samples                         [18]slog.Attr
 	count                           int
 }
 
 func NewProjectionMetadataTiming(ctx context.Context) *ProjectionMetadataTiming {
 	deadline, _ := ctx.Deadline()
 	return &ProjectionMetadataTiming{started: time.Now(), deadline: deadline}
+}
+
+// LimitDeadline учитывает фактический срок из проверенного допуска в журнале.
+func (d *ProjectionMetadataTiming) LimitDeadline(ctx context.Context) {
+	if d == nil {
+		return
+	}
+	if deadline, ok := ctx.Deadline(); ok && (d.deadline.IsZero() || deadline.Before(d.deadline)) {
+		d.deadline = deadline
+	}
 }
 
 // Enter starts a statically named stage and closes any previous stage.
@@ -52,7 +62,7 @@ func (d *ProjectionMetadataTiming) Log(ctx context.Context, message string, err 
 		fields = append(fields, slog.String("stage", d.stage))
 	}
 	fields = append(fields, d.samples[:d.count]...)
-	slog.LogAttrs(ctx, slog.LevelInfo, message, fields...)
+	slog.LogAttrs(context.Background(), slog.LevelInfo, message, fields...)
 }
 
 func (d *ProjectionMetadataTiming) sample(now time.Time) {

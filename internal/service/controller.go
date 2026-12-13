@@ -263,6 +263,8 @@ func (s *Service) loadControllerTargetRead(ctx context.Context, caller attempt, 
 }
 
 func (s *Service) readRegisteredControllerAssignment(ctx context.Context, subject string, address store.Address) (store.AssignmentState, string, error) {
+	timing := scopedObservationTimingFrom(ctx)
+	timing.enter("initial_assignment")
 	state, err := s.assignments.repo.ReadAssignment(ctx, address)
 	if err != nil {
 		return store.AssignmentState{}, "", storageError(err)
@@ -271,6 +273,7 @@ func (s *Service) readRegisteredControllerAssignment(ctx context.Context, subjec
 	if state.Address != address || record == nil {
 		return store.AssignmentState{}, "", apierror.NotFound()
 	}
+	timing.enter("initial_registration")
 	if err := s.requireControllerTargetRegistration(ctx, address); err != nil {
 		return store.AssignmentState{}, "", err
 	}
@@ -292,6 +295,8 @@ func (s *Service) recheckControllerTarget(ctx context.Context, caller attempt, s
 	state store.AssignmentState, mode string,
 ) (store.AssignmentState, string, error) {
 	address := state.Address
+	timing := scopedObservationTimingFrom(ctx)
+	timing.enter("placement")
 	planState, planErr := s.assignmentPlanState(ctx, state)
 	if ctx.Err() != nil {
 		return store.AssignmentState{}, "", apierror.Dependency()
@@ -299,15 +304,18 @@ func (s *Service) recheckControllerTarget(ctx context.Context, caller attempt, s
 	// The opening read resolved the exact address. The trailing ReadAssignment
 	// confirms its Environment and Application in the same WAL-confirmed snapshot
 	// as the assignment, after the fresh registration and permission checks.
+	timing.enter("closing_registration")
 	if err := s.requireControllerTargetRegistration(ctx, address); err != nil {
 		return store.AssignmentState{}, "", err
 	}
+	timing.enter("closing_iam")
 	if err := s.checkAccess(ctx, caller, "iori_environment:"+address.EnvironmentID, readControllerTarget, ""); err != nil {
 		return store.AssignmentState{}, "", err
 	}
 	if planErr != nil {
 		return store.AssignmentState{}, "", planErr
 	}
+	timing.enter("closing_assignment")
 	current, err := s.assignments.repo.ReadAssignment(ctx, address)
 	if err != nil {
 		return store.AssignmentState{}, "", storageError(err)

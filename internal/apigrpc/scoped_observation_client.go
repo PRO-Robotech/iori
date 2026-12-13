@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -17,8 +18,9 @@ import (
 )
 
 const (
-	observationOwnerRequestLimit  = 512 << 10
-	observationOwnerResponseLimit = 32 << 10
+	observationOwnerRequestLimit                 = 512 << 10
+	observationOwnerResponseLimit                = 32 << 10
+	projectionMetadataEffectConfirmTimingMessage = "Iori projection metadata Effect Confirm timing"
 )
 
 // ObservationOwnerClientConfig закрепляет приватный Iori и установленный слот.
@@ -34,6 +36,7 @@ type ObservationOwnerClient struct {
 	slot           string
 	credential     func(context.Context) (string, error)
 	timeout        time.Duration
+	metadata       bool
 }
 
 func NewObservationOwnerClient(config ObservationOwnerClientConfig) (*ObservationOwnerClient, error) {
@@ -65,7 +68,7 @@ func newObservationOwnerClient(config ObservationOwnerClientConfig, claimPath, c
 		return nil, err
 	}
 	return &ObservationOwnerClient{claim: claim, confirm: confirm, slot: config.Slot,
-		credential: config.Credential, timeout: pinned.Timeout}, nil
+		credential: config.Credential, timeout: pinned.Timeout, metadata: confirmPath == ProjectionMetadataConfirmPath}, nil
 }
 
 // Claim резервирует шаг и получает квитанцию для текущего чтения.
@@ -105,7 +108,7 @@ func (c *ObservationOwnerClient) Claim(ctx context.Context, opening string, step
 }
 
 // Confirm проверяет текущий допуск к зарезервированному шагу.
-func (c *ObservationOwnerClient) Confirm(ctx context.Context, opening, reservation string, step uint16, selector string) error {
+func (c *ObservationOwnerClient) Confirm(ctx context.Context, opening, reservation string, step uint16, selector string) (err error) {
 	if c == nil || c.confirm == nil || ctx == nil || reservation == "" || len(reservation) > observationOwnerResponseLimit ||
 		!validObservationOwnerRequest(opening, step, selector) {
 		return ownerhttp.ErrInvalidRequest
@@ -117,10 +120,20 @@ func (c *ObservationOwnerClient) Confirm(ctx context.Context, opening, reservati
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
+	var timing *workloadobservation.ProjectionMetadataTiming
+	if c.metadata && slog.Default().Enabled(ctx, slog.LevelInfo) {
+		timing = workloadobservation.NewProjectionMetadataTiming(ctx)
+		timing.Enter("credential")
+		defer func() {
+			timing.Log(ctx, projectionMetadataEffectConfirmTimingMessage, err,
+				slog.String("role", "effect"), slog.String("modality", "client"), slog.Int("step", int(step)))
+		}()
+	}
 	bearer, err := c.credential(ctx)
 	if err != nil || ctx.Err() != nil {
 		return ownerhttp.ErrUnavailable
 	}
+	timing.Enter("authenticated_transport")
 	return c.confirm.PostAuthorizedNoContent(ctx, request, bearer)
 }
 

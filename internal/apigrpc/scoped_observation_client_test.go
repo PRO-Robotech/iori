@@ -4,6 +4,7 @@
 package apigrpc
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -13,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
@@ -129,6 +131,54 @@ func TestObservationOwnerClientRejectsUnconfirmedOrNoncanonicalReplies(t *testin
 	}
 	if err := client.Confirm(t.Context(), "opening", "reservation", 1, selector); err != ownerhttp.ErrUnavailable {
 		t.Fatalf("Confirm accepted a status other than 204: %v", err)
+	}
+}
+
+func TestProjectionMetadataEffectConfirmTimingRedactsTransport(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	config := observationClientTestConfig(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != ProjectionMetadataConfirmPath && r.URL.Path != ObservationConfirmPath {
+			t.Error("unexpected Confirm endpoint")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	config.Slot = "private-slot"
+	config.Credential = func(context.Context) (string, error) { return "private-bearer", nil }
+	selector := "sha256:" + strings.Repeat("a", 64)
+	for _, newClient := range []func(ObservationOwnerClientConfig) (*ObservationOwnerClient, error){
+		NewObservationOwnerClient, NewProjectionMetadataOwnerClient,
+	} {
+		client, err := newClient(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := client.Confirm(t.Context(), "private-opening", "private-reservation", 1, selector); err != nil {
+			t.Fatal(err)
+		}
+	}
+	decoder := json.NewDecoder(&logs)
+	var record map[string]any
+	if err := decoder.Decode(&record); err != nil {
+		t.Fatal(err)
+	}
+	if record[slog.MessageKey] != projectionMetadataEffectConfirmTimingMessage ||
+		record["role"] != "effect" || record["modality"] != "client" || record["outcome"] != "ok" ||
+		record["step"] != float64(1) || record["stage"] != "authenticated_transport" {
+		t.Fatalf("unexpected Confirm diagnostic labels: %#v", record)
+	}
+	for _, key := range []string{"elapsed_ms", "remaining_at_start_ms", "remaining_ms", "credential_ms", "authenticated_transport_ms"} {
+		if value, ok := record[key].(float64); !ok || value < 0 {
+			t.Fatalf("invalid %s timing", key)
+		}
+	}
+	if len(record) != 13 {
+		t.Fatal("Confirm diagnostic carries unexpected fields")
+	}
+	if err := decoder.Decode(&record); err != io.EOF {
+		t.Fatal("non-metadata Confirm emitted a diagnostic")
 	}
 }
 

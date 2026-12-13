@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/service"
+	"github.com/PRO-Robotech/iori/internal/walauthority"
 	"github.com/PRO-Robotech/iori/internal/workloadobservation"
 )
 
@@ -127,6 +129,17 @@ func (h *ProjectionMetadataLifecycleHandler) serveProjectionMetadataOwner(w http
 	}
 	ctx, cancel := context.WithDeadline(access.WithTraceID(r.Context(), requestID), deadline)
 	defer cancel()
+	var timing *workloadobservation.ProjectionMetadataTiming
+	var timingStep uint16
+	timingErr := ownerhttp.ErrUnavailable
+	if r.RequestURI == ProjectionMetadataConfirmPath && slog.Default().Enabled(ctx, slog.LevelInfo) {
+		timing = workloadobservation.NewProjectionMetadataTiming(ctx)
+		timing.Enter("authenticate")
+		defer func(logCtx context.Context) {
+			timing.Log(logCtx, projectionMetadataEffectConfirmTimingMessage, timingErr,
+				slog.String("role", "effect"), slog.String("modality", "server"), slog.Int("step", int(timingStep)))
+		}(ctx)
+	}
 	deadline, _ = ctx.Deadline()
 	if err := http.NewResponseController(w).SetReadDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		observationFailure(w, http.StatusServiceUnavailable)
@@ -158,105 +171,143 @@ func (h *ProjectionMetadataLifecycleHandler) serveProjectionMetadataOwner(w http
 		defer release()
 		ctx = service.WithAttempt(ctx, actor, requestID, "", privateSurface)
 	}
-	h.handleProjectionMetadataOwner(w, r, ctx, peer)
+	timing.LimitDeadline(ctx)
+	timingStep, timingErr = h.handleProjectionMetadataOwner(w, r, ctx, peer, timing)
+	if timing != nil && timingErr != nil && ctx.Err() != nil {
+		timingErr = ctx.Err()
+	}
 }
 
 func (h *ProjectionMetadataLifecycleHandler) handleProjectionMetadataOwner(w http.ResponseWriter, r *http.Request,
-	ctx context.Context, peer projectionMetadataOwnerPeer) {
+	ctx context.Context, peer projectionMetadataOwnerPeer, timing *workloadobservation.ProjectionMetadataTiming) (uint16, error) {
+	timing.Enter("request_body")
 	raw, ok := readScopedObservationPacket(w, r, ctx, observationOwnerRequestLimit)
 	if !ok {
-		return
+		return 0, ownerhttp.ErrUnavailable
 	}
 	var input ObservationClaimRequest
 	var signedReservation string
 	if r.RequestURI == ProjectionMetadataClaimPath {
 		if !decodeObservationPacket(raw, &input) || !validProjectionMetadataPredecessor(input) {
 			observationFailure(w, http.StatusBadRequest)
-			return
+			return 0, walauthority.ErrObservationInvalid
 		}
 	} else {
 		var confirm ObservationConfirmRequest
 		if !decodeObservationPacket(raw, &confirm) || !validGuardObservationHandle(confirm.Reservation) {
 			observationFailure(w, http.StatusBadRequest)
-			return
+			return 0, walauthority.ErrObservationInvalid
 		}
 		input = ObservationClaimRequest{Slot: confirm.Slot, Opening: confirm.Opening, Step: confirm.Step, Selector: confirm.Selector}
 		signedReservation = confirm.Reservation
 	}
 	if !jwsv1.ValidID(input.Slot) || !validObservationOwnerRequest(input.Opening, input.Step, input.Selector) {
 		observationFailure(w, http.StatusBadRequest)
-		return
+		return 0, walauthority.ErrObservationInvalid
 	}
 	slot, installed := peer.slots[input.Slot]
 	if !installed {
 		observationFailure(w, http.StatusForbidden)
-		return
+		return 0, workloadobservation.ErrObservationOpening
 	}
 	key, _ := r.TLS.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
 	owner, found := slot.Openings.ProjectionMetadataStepOwner(input.Step)
 	if !found || owner.Role != peer.role || slot.Openings.UsesSigningKey(key) {
 		observationFailure(w, http.StatusForbidden)
-		return
+		return 0, workloadobservation.ErrObservationOpening
 	}
 	if !projectionMetadataOwnerLive(ctx, r) {
 		observationFailure(w, http.StatusServiceUnavailable)
-		return
+		return 0, ownerhttp.ErrUnavailable
 	}
+	timing.Enter("signed_opening")
 	now := time.Now()
 	opening, err := slot.Openings.VerifyProjectionMetadata(now, input.Opening, owner, input.Step, input.Selector)
 	if err != nil || opening.Target().ProfileID != slot.ProfileID || opening.Target().ProfileDigest != slot.ProfileDigest {
 		observationFailure(w, http.StatusForbidden)
-		return
+		return 0, workloadobservation.ErrObservationOpening
 	}
 	ctx, cancel := context.WithDeadline(ctx, opening.Deadline())
 	defer cancel()
 	if signedReservation != "" {
-		h.confirmProjectionMetadataEffect(w, r, ctx, peer, slot, signedReservation, opening)
-		return
+		timing.LimitDeadline(ctx)
+		err := h.confirmProjectionMetadataEffect(w, r, ctx, peer, slot, signedReservation, opening, timing)
+		if timing != nil && err != nil && ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		return input.Step, err
 	}
 	_, signed, err := slot.Signer.ClaimAndSignProjectionMetadata(ctx, slot.Participants.Journal, now, opening, input.Predecessors)
 	if err != nil {
 		observationFailure(w, projectionMetadataLifecycleStatus(err))
-		return
+		return 0, err
 	}
 	reply, err := json.Marshal(ObservationClaimReply{Reservation: signed})
 	if err != nil || !validGuardObservationHandle(signed) || len(reply) > observationOwnerResponseLimit || !projectionMetadataOwnerLive(ctx, r) {
 		observationFailure(w, http.StatusServiceUnavailable)
-		return
+		return 0, ownerhttp.ErrUnavailable
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(reply)
+	return input.Step, nil
 }
 
 func (h *ProjectionMetadataLifecycleHandler) confirmProjectionMetadataEffect(w http.ResponseWriter, r *http.Request, ctx context.Context,
 	peer projectionMetadataOwnerPeer, slot ProjectionMetadataLifecycleSlot, signed string,
-	opening workloadobservation.VerifiedObservationOpening) {
+	opening workloadobservation.VerifiedObservationOpening, timing *workloadobservation.ProjectionMetadataTiming) error {
 	journal, authorize := slot.Participants.Journal, slot.Participants.AuthorizeEffect
+	if timing != nil && journal != nil {
+		journal = projectionMetadataConfirmJournal{ProjectionMetadataJournal: journal, timing: timing}
+	}
+	timing.Enter("confirm_reservation_verify")
 	if err := slot.Openings.ConfirmProjectionMetadataEffect(ctx, journal, time.Now(), signed, opening); err != nil {
 		observationFailure(w, projectionMetadataLifecycleStatus(err))
-		return
+		return err
+	}
+	timing.Enter("target_admission")
+	if timing != nil {
+		ctx = service.WithScopedObservationTiming(ctx, timing.Enter)
 	}
 	if err := authorize(ctx, opening.Target()); err != nil {
 		observationFailure(w, projectionMetadataLifecycleStatus(err))
-		return
+		return err
 	}
+	timing.Enter("exact_profile_recheck")
 	if err := h.profileVerifier.verifyScopedObservationProfile(ctx, r.TLS.PeerCertificates[0], peer.profile); err != nil {
 		observationFailure(w, projectionMetadataLifecycleStatus(err))
-		return
+		return err
 	}
 	if !projectionMetadataOwnerLive(ctx, r) {
 		observationFailure(w, http.StatusServiceUnavailable)
-		return
+		return ownerhttp.ErrUnavailable
 	}
+	timing.Enter("accept_reservation_verify")
 	if err := slot.Openings.AcceptProjectionMetadataEffect(ctx, journal, time.Now(), signed, opening); err != nil {
 		observationFailure(w, projectionMetadataLifecycleStatus(err))
-		return
+		return err
 	}
 	if !projectionMetadataOwnerLive(ctx, r) {
 		observationFailure(w, http.StatusServiceUnavailable)
-		return
+		return ownerhttp.ErrUnavailable
 	}
+	timing.Enter("response")
 	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+type projectionMetadataConfirmJournal struct {
+	workloadobservation.ProjectionMetadataJournal
+	timing *workloadobservation.ProjectionMetadataTiming
+}
+
+func (j projectionMetadataConfirmJournal) Confirm(ctx context.Context, window walauthority.ObservationWindow, claim walauthority.ObservationClaim) error {
+	j.timing.Enter("confirm_cas")
+	return j.ProjectionMetadataJournal.Confirm(ctx, window, claim)
+}
+
+func (j projectionMetadataConfirmJournal) AcceptConfirmation(ctx context.Context, window walauthority.ObservationWindow, claim walauthority.ObservationClaim) error {
+	j.timing.Enter("result_cas")
+	return j.ProjectionMetadataJournal.AcceptConfirmation(ctx, window, claim)
 }
 
 func validProjectionMetadataPredecessor(input ObservationClaimRequest) bool {

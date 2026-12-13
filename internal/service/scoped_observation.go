@@ -28,6 +28,27 @@ type ScopedWorkloadObservationTarget struct {
 	TrustedBuildDigest                 string
 }
 
+type scopedObservationTimingKey struct{}
+
+type scopedObservationTiming func(stage string)
+
+// WithScopedObservationTiming передаёт локальному допуску приёмник меток
+// этапов из фиксированного набора. Приёмник получает только имена этапов.
+func WithScopedObservationTiming(ctx context.Context, observe func(stage string)) context.Context {
+	return context.WithValue(ctx, scopedObservationTimingKey{}, scopedObservationTiming(observe))
+}
+
+func scopedObservationTimingFrom(ctx context.Context) scopedObservationTiming {
+	observe, _ := ctx.Value(scopedObservationTimingKey{}).(scopedObservationTiming)
+	return observe
+}
+
+func (observe scopedObservationTiming) enter(stage string) {
+	if observe != nil {
+		observe(stage)
+	}
+}
+
 // ConfirmScopedWorkloadObservation is the read-only admission check for an
 // installed owner step. The caller authenticates the private controller attempt,
 // verifies the owner profile and exact signed opening or reservation, and wins
@@ -53,6 +74,8 @@ func (c *Controller) ConfirmScopedWorkloadObservation(ctx context.Context, expec
 	}
 
 	s := c.service
+	timing := scopedObservationTimingFrom(ctx)
+	timing.enter("initial_iam")
 	if err := s.checkAccess(ctx, caller, "iori_environment:"+address.EnvironmentID, readControllerTarget, ""); err != nil {
 		return err
 	}
@@ -66,6 +89,7 @@ func (c *Controller) ConfirmScopedWorkloadObservation(ctx context.Context, expec
 	if err != nil {
 		return err
 	}
+	timing.enter("exact_target")
 	record := current.Latest
 	if mode != "active" || planState != "usable" || record.Generation != expected.AssignmentGeneration ||
 		record.TargetsDigest != expected.ProtectedTargetsDigest ||
