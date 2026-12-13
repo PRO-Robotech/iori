@@ -132,10 +132,12 @@ func matchesTerminalJobContainer(lineage *TerminalJobLineage, native kubeobserve
 }
 
 func matchesTerminalJobBirth(lineage *TerminalJobLineage, native kubeobserve.TerminalJobRuntimeObservation, birth kubeobserve.ManifestBirth) bool {
+	// Containerd writes the metadata CreatedAt before the CRI plugin samples
+	// its own CreatedAt. Both precede the Guard's CREATE journal and Start.
 	return birth.ImageReference != "" && birth.ImageReference == lineage.Launch.DirectApproval().ApplicationImage &&
 		birth.ImageReference == native.RequestedImage && birth.ManifestDigest == lineage.Launch.ManifestDigest &&
 		workloaddelivery.ValidMaterialDigest(native.ConfigDigest) && native.ConfigDigest != birth.ManifestDigest &&
-		birth.ConfigDigest == native.ConfigDigest && native.ContainerCreatedAt.Unix() > 0 &&
-		birth.ContainerCreatedAt.Equal(native.ContainerCreatedAt) &&
-		!birth.RecordedAt.Before(birth.ContainerCreatedAt) && !birth.RecordedAt.After(native.StartedAt)
+		birth.ConfigDigest == native.ConfigDigest && birth.ContainerCreatedAt.Unix() > 0 &&
+		!native.ContainerCreatedAt.Before(birth.ContainerCreatedAt) &&
+		!birth.RecordedAt.Before(native.ContainerCreatedAt) && !birth.RecordedAt.After(native.StartedAt)
 }

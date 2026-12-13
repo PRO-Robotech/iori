@@ -108,6 +108,32 @@ func TestGuardPreservesSandboxEffectsWithoutCgroupEvidence(t *testing.T) {
 	}
 }
 
+func TestGuardKeepsAcceptedSandboxMutationAfterCallerCancelsDuringObservation(t *testing.T) {
+	f := newJobPodCgroupFixture(t, "", nil)
+	ctx, cancel := context.WithCancel(f.ctx)
+	defer cancel()
+	observed := false
+	observation := &lifecycleObservation{
+		before: func(ctx context.Context) bool {
+			cancel()
+			if ctx.Err() != nil {
+				t.Fatalf("the Guard lost its observation context: %v", ctx.Err())
+			}
+			return true
+		},
+		after: func(_ context.Context, _ any, err error) {
+			observed = err == nil
+		},
+	}
+	got, err := f.guard.withLifecycleObservation(ctx, f.config.MutationTimeout, func(ctx context.Context) (any, error) {
+		return f.guard.runtime.RunPodSandbox(ctx, f.run)
+	}, observation)
+	reply, ok := got.(*cri.RunPodSandboxResponse)
+	if err != nil || !ok || reply.GetPodSandboxId() != f.key.SandboxID || f.upstream.runs.Load() != 1 || !observed {
+		t.Fatalf("accepted native mutation was lost: reply=%v err=%v calls=%d observed=%t", got, err, f.upstream.runs.Load(), observed)
+	}
+}
+
 type jobPodCgroupFixture struct {
 	guardTestFixture
 	policy   *policyTestFixture

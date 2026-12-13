@@ -73,7 +73,7 @@ func TestConfirmTerminalJobPrepareRequiresNodeAndOriginalPlan(t *testing.T) {
 	createdAt := time.Now().UTC().Truncate(time.Millisecond).Add(-time.Minute)
 	native := kubeobserve.TerminalJobRuntimeObservation{Key: key, PodResourceVersion: pod.ResourceVersion,
 		RequestedImage: launch.DirectApproval().ApplicationImage, ConfigDigest: "sha256:" + strings.Repeat("9", 64),
-		ContainerCreatedAt: createdAt, StartedAt: createdAt.Add(2 * time.Second), FinishedAt: createdAt.Add(3 * time.Second)}
+		ContainerCreatedAt: createdAt.Add(time.Millisecond), StartedAt: createdAt.Add(2 * time.Second), FinishedAt: createdAt.Add(3 * time.Second)}
 	marker := workloaddelivery.PrepareMarker{
 		Version: workloaddelivery.PrepareWireVersion, AttemptID: "9b0a56f1-63a4-4cb1-86f1-51dcbabbbcdd",
 		ReceiptDigest: testManifest,
@@ -118,7 +118,10 @@ func TestConfirmTerminalJobPrepareRequiresNodeAndOriginalPlan(t *testing.T) {
 		{name: "runtime requested a different repository with the same digest", alterRuntime: func(r *kubeobserve.TerminalJobRuntimeObservation) {
 			r.RequestedImage = "registry.example/team/another@" + launch.ManifestDigest
 		}},
-		{name: "same app different native CREATE time", alterRuntime: func(r *kubeobserve.TerminalJobRuntimeObservation) {
+		{name: "CRI CREATE before container metadata", alterRuntime: func(r *kubeobserve.TerminalJobRuntimeObservation) {
+			r.ContainerCreatedAt = createdAt.Add(-time.Nanosecond)
+		}},
+		{name: "CRI CREATE after Guard journal", alterRuntime: func(r *kubeobserve.TerminalJobRuntimeObservation) {
 			r.ContainerCreatedAt = r.ContainerCreatedAt.Add(time.Second)
 		}},
 		{name: "CREATE witness recorded after container start", alter: func(_ *TerminalJobLineage, p *kubeobserve.TerminalContainerExec, _ *jobissuance.Receipt) {

@@ -241,14 +241,9 @@ func (g *Guard) withLifecycleObservation(ctx context.Context, budget time.Durati
 	// failed observation cannot consume the backend mutation's deadline.
 	observed := false
 	if observation != nil {
-		before, cancel := context.WithTimeout(ctx, g.cfg.Runtime.Timeout)
-		stopOnGuardClose := context.AfterFunc(g.ctx, cancel)
+		before, cancel := context.WithTimeout(g.ctx, g.cfg.Runtime.Timeout)
 		observed = observation.before(before)
-		stopOnGuardClose()
 		cancel()
-		if observed && ctx.Err() != nil {
-			return nil, status.FromContextError(ctx.Err()).Err()
-		}
 	}
 	// Complete or retire a dispatched mutation even if kubelet loses its
 	// response. Its cancellation must not release this guard prematurely.
