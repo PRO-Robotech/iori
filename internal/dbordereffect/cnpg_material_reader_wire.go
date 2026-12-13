@@ -91,7 +91,7 @@ func decodeCNPGMaterialRole(object CNPGMaterialObject, raw map[string]any, q CNP
 		!unprivilegedCNPGMaterialRole(spec) || spec["passwordSecret"] != nil || password["mode"] != "generate" ||
 		!passwordNameOK || (passwordName != "" && passwordName != q.PasswordSecret) || passwordState["secretName"] != q.PasswordSecret ||
 		(passwordState["pendingRevocation"] != nil && passwordState["pendingRevocation"] != false) ||
-		status["applied"] != true || generation != object.Generation {
+		status["clientCertificate"] != nil || status["applied"] != true || generation != object.Generation {
 		return CNPGMaterialRole{}, false
 	}
 
@@ -113,6 +113,14 @@ func decodeCNPGMaterialRole(object CNPGMaterialObject, raw map[string]any, q CNP
 func unprivilegedCNPGMaterialRole(spec map[string]any) bool {
 	for _, field := range []string{"superuser", "createdb", "createrole", "replication", "bypassrls", "disablePassword"} {
 		if spec[field] != nil && spec[field] != false {
+			return false
+		}
+	}
+	// CNPG defaults an existing certificate block to enabled. The admitted
+	// runtime role uses a generated password and may not issue a client key.
+	if certificate := spec["clientCertificate"]; certificate != nil {
+		settings, ok := certificate.(map[string]any)
+		if !ok || settings["enabled"] != false {
 			return false
 		}
 	}

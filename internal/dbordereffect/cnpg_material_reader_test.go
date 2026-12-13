@@ -95,6 +95,16 @@ func TestCNPGMaterialReaderRejectsUnqualifiedOrAmbiguousCurrent(t *testing.T) {
 		{"role has membership", "DatabaseRole", func(obj map[string]any) {
 			materialReaderTestMap(obj, "spec")["inRoles"] = []string{"pg_read_all_data"}
 		}},
+		{"role issues a client certificate", "DatabaseRole", func(obj map[string]any) {
+			materialReaderTestMap(obj, "spec")["clientCertificate"] = map[string]any{"enabled": true}
+		}},
+		{"client certificate enables issuance by default", "DatabaseRole", func(obj map[string]any) {
+			materialReaderTestMap(obj, "spec")["clientCertificate"] = map[string]any{}
+		}},
+		{"client certificate issuance has not been removed", "DatabaseRole", func(obj map[string]any) {
+			materialReaderTestMap(obj, "spec")["clientCertificate"] = map[string]any{"enabled": false}
+			materialReaderTestMap(obj, "status")["clientCertificate"] = map[string]any{"expiration": "2027-01-01T00:00:00Z"}
+		}},
 		{"password change never observed", "DatabaseRole", func(obj map[string]any) {
 			delete(materialReaderTestMap(obj, "status"), "conditions")
 		}},
