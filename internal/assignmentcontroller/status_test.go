@@ -120,6 +120,56 @@ func TestRoutedStatusReplaysFrozenReportBeforeAnotherObservation(t *testing.T) {
 	}
 }
 
+func TestRoutedStatusReportsConfirmedFailedJobWhenHTTPSIsUnavailable(t *testing.T) {
+	f := newRoutedStatusFixture(t, 3, 2, nil)
+	attachOpenJobs(t, f.fixture)
+	const runKey = "Run.v1"
+	web := proto.CloneOf(f.live.GetCurrent().GetSpec().GetComponents()[0])
+	definition := setJobDeclaration(t, f.live, runKey, web)
+	f.enrollment.RoutedStatus = &f.profile
+	f.observed.Workload.SnapshotID = ""
+	calls := 0
+	f.enrollment.StatusReporter = statusReportFunc(func(_ context.Context, request *ioriv1.ReportStatusRequest, _ string) (*operation.Operation, error) {
+		calls++
+		rows := request.GetReport().GetComponents()
+		if len(rows) != 3 {
+			t.Fatalf("failure did not carry the full declaration: %v", rows)
+		}
+		for _, row := range rows {
+			if row.GetComponentId() == "migrate" {
+				if row.GetState() != "failed" || row.GetRunKey() != runKey ||
+					row.GetRunDefinitionDigest() != definition || row.GetExecutionEvidenceRef() != "evidence-failed" {
+					t.Fatalf("confirmed Job failure was replaced: %v", row)
+				}
+			} else if row.GetState() != "pending" || len(row.GetReadyInstances()) != 0 || row.GetRoute() != nil {
+				t.Fatalf("report invented evidence for another component: %v", row)
+			}
+		}
+		return statusReply(t, f.fixture, request, time.Now().UTC().Truncate(time.Millisecond), store.ResultAccepted, nil), nil
+	})
+	f.restart()
+	active, err := f.controller.readTarget(t.Context(), f.enrollment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := active
+	pending.mode = pendingMode
+	pending.target = proto.CloneOf(active.target)
+	pending.target.Target.Mode = pendingMode
+	if err := f.journal.prepareStatusGeneration(t.Context(), f.enrollment, pending); err != nil {
+		t.Fatal(err)
+	}
+	outcome := JobOutcome{Scope: f.enrollment.Owners[0].Scope, AssignmentGeneration: active.pair.Generation,
+		SpecRevision: active.pair.Revision, ProtectedTargetsDigest: active.pair.Digest,
+		ComponentID: "migrate", RunKey: runKey, RunDefinitionDigest: definition, State: "failed",
+		ExecutionEvidenceRef: "evidence-failed", ImageDigest: testWorkloadDigest("a"), RuntimeImageDigest: testWorkloadDigest("b"),
+		CompletedAt: time.Now().UTC().Truncate(time.Millisecond).Add(-time.Second)}
+	err = f.controller.reportObservations(t.Context(), f.enrollment, active, []JobOutcome{outcome})
+	if !errors.Is(err, errRoutedStatusEvidence) || calls != 1 {
+		t.Fatalf("unavailable HTTPS hid a Job failure: calls=%d err=%v", calls, err)
+	}
+}
+
 func TestStatusJournalUsesGenerationCursorAcrossRevisions(t *testing.T) {
 	for _, result := range []string{store.ResultAccepted, store.ResultAcceptedHistory} {
 		t.Run(result, func(t *testing.T) {

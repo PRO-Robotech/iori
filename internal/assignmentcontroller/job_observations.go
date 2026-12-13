@@ -5,6 +5,7 @@ package assignmentcontroller
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"time"
 
@@ -24,15 +25,20 @@ func (c *Controller) reportObservations(ctx context.Context, enrollment Enrollme
 	}
 	at := c.now().UTC().Truncate(time.Millisecond)
 	var web *ioriv1.ComponentObservation
+	var routedErr error
 	if enrollment.RoutedStatus != nil {
 		if _, attempted, err := c.journal.reportStatus(ctx, enrollment.StatusReporter, enrollment, fresh, nil, c.now()); attempted || err != nil {
 			return err
 		}
-		at, web, err = enrollment.RoutedStatus.collect(ctx, fresh.target, enrollment)
-		if err != nil {
-			return err
-		}
-		if web.GetKind() != "web" || web.GetComponentId() != enrollment.RoutedBootstrap.ComponentID {
+		at, web, routedErr = enrollment.RoutedStatus.collect(ctx, fresh.target, enrollment)
+		if routedErr != nil {
+			// A failed Job is already terminal for this pair. Keep web
+			// pending without active-destination or Ready claims.
+			if !slices.ContainsFunc(outcomes, func(job JobOutcome) bool { return job.State == "failed" }) {
+				return routedErr
+			}
+			at, web = c.now().UTC().Truncate(time.Millisecond), nil
+		} else if web.GetKind() != "web" || web.GetComponentId() != enrollment.RoutedBootstrap.ComponentID {
 			return errOwnerResponse
 		}
 		fresh, err = c.readSameActiveRevision(ctx, enrollment, fresh)
@@ -59,7 +65,7 @@ func (c *Controller) reportObservations(ctx context.Context, enrollment Enrollme
 	// A nil candidate still allows replay of a durable report. When we do
 	// have a candidate, the journal retries any prior exact intent first.
 	_, _, err = c.journal.reportStatus(ctx, enrollment.StatusReporter, enrollment, fresh, report, c.now())
-	return err
+	return errors.Join(routedErr, err)
 }
 
 func jobObservation(target *ioriv1.ControllerTarget, enrollment Enrollment, outcomes []JobOutcome, observedAt time.Time) (*ioriv1.StatusReport, error) {

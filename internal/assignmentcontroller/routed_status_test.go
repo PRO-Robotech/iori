@@ -152,6 +152,9 @@ func newRoutedStatusFixture(t *testing.T, ready, serving int, changeFacts func(*
 	owner := f.enrollment.Owners[2]
 	owner.Target.TargetID = "routed-evidence"
 	f.enrollment.Owners = append(f.enrollment.Owners, owner)
+	slices.SortFunc(f.enrollment.Owners, func(a, b Owner) int {
+		return store.CompareFenceTargets(a.Target, b.Target)
+	})
 	desired := proto.CloneOf(f.live.GetCurrent().GetSpec())
 	f.setTarget(activeMode, 2, 7)
 	component := desired.Components[0]
