@@ -148,11 +148,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	request, err := decodeRequest(body)
-	if err != nil || len(r.Trailer) != 0 {
+	if err != nil || len(r.Trailer) != 0 || (!scoped && request.componentID != "") {
 		fail(w, workloadfence.ErrInvalid)
 		return
 	}
-	if !h.authenticated(r) {
+	if !h.authenticated(r) || (request.componentID != "" && request.componentID != h.config.ComponentID) {
 		fail(w, workloadfence.ErrDenied)
 		return
 	}
@@ -214,6 +214,9 @@ func fail(w http.ResponseWriter, err error) {
 
 func (h *handler) dispatch(ctx context.Context, r request) (response, error) {
 	reply := response{Version: version, Action: r.action}
+	if r.componentID != "" {
+		reply.ComponentID, reply.Pair = h.config.ComponentID, &r.pair
+	}
 	pair, controller := r.pair.domain(), h.config.ControllerID
 	if r.action == "current" || r.action == "measure" {
 		if err := h.renderer.AuthorizeGate(ctx, workloadfence.PrepareGate, h.key, pair, controller); err != nil {
@@ -256,6 +259,10 @@ func (h *handler) dispatch(ctx context.Context, r request) (response, error) {
 		default:
 			var result workloadfence.Command
 			result, err = h.owner.Execute(ctx, work)
+			if err == nil && r.componentID != "" &&
+				(result.Pair != work.Pair || result.ComponentID != work.ComponentID || result.ControllerIdentity != work.ControllerIdentity) {
+				return response{}, workloadfence.ErrUnavailable
+			}
 			if err == nil {
 				reply.Command, err = commandStatus(work, result)
 			}
@@ -267,6 +274,8 @@ func (h *handler) dispatch(ctx context.Context, r request) (response, error) {
 type response struct {
 	Version      int              `json:"version"`
 	Action       string           `json:"action"`
+	ComponentID  string           `json:"componentId,omitempty"`
+	Pair         *pairWire        `json:"pair,omitempty"`
 	Progress     *progressWire    `json:"progress,omitempty"`
 	Measurement  *measurementWire `json:"measurement,omitempty"`
 	Proof        *proofWire       `json:"proof,omitempty"`

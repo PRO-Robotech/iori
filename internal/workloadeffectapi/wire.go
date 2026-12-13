@@ -36,6 +36,7 @@ type request struct {
 	observedAt   observationTime
 	targets      targetList[targetWire]
 	proofs       targetList[proofWire]
+	componentID  string
 	commandID    string
 	changeDigest string
 }
@@ -52,8 +53,10 @@ func decodeRequest(raw []byte) (request, error) {
 	}
 	var valid bool
 	switch r.action {
-	case "current", "advance", "measure", "preview", "preview-retirement", "measure-retirement", "preview-deactivation":
+	case "current", "advance", "measure", "preview-retirement", "measure-retirement", "preview-deactivation":
 		valid = len(fields) == 3 && fields.decode("pair", &r.pair)
+	case "preview":
+		valid = r.ordinaryComponent(fields, 3) && fields.decode("pair", &r.pair)
 	case "prepare":
 		valid = len(fields) == 4 && fields.decode("pair", &r.pair) && fields.decode("expectedSequence", &r.sequence)
 	case "attest":
@@ -62,15 +65,26 @@ func decodeRequest(raw []byte) (request, error) {
 		valid = len(fields) == 6 && fields.decode("expectedSequence", &r.sequence) && r.sequence > 0 &&
 			fields.decode("observedAt", &r.observedAt) && fields.decode("targets", &r.targets) &&
 			fields.decode("proofs", &r.proofs) && len(r.targets) == len(r.proofs)
-	case "execute", "retire", "deactivate":
-		valid = len(fields) == 5 && fields.decode("pair", &r.pair) && fields.decode("commandId", &r.commandID) &&
-			identityPattern.MatchString(r.commandID) && fields.decode("changeDigest", &r.changeDigest) &&
-			digestPattern.MatchString(r.changeDigest)
+	case "execute":
+		valid = r.ordinaryComponent(fields, 5) && r.decodeCommand(fields)
+	case "retire", "deactivate":
+		valid = len(fields) == 5 && r.decodeCommand(fields)
 	}
 	if !valid || ((r.action == "preview" || r.action == "execute" || r.isRetirement() || r.isDeactivation()) && r.pair.Revision == 0) {
 		return request{}, workloadfence.ErrInvalid
 	}
 	return r, nil
+}
+
+func (r *request) ordinaryComponent(fields jsonFields, legacyFields int) bool {
+	return len(fields) == legacyFields || (len(fields) == legacyFields+1 &&
+		fields.decode("componentId", &r.componentID) && componentPattern.MatchString(r.componentID))
+}
+
+func (r *request) decodeCommand(fields jsonFields) bool {
+	return fields.decode("pair", &r.pair) && fields.decode("commandId", &r.commandID) &&
+		identityPattern.MatchString(r.commandID) && fields.decode("changeDigest", &r.changeDigest) &&
+		digestPattern.MatchString(r.changeDigest)
 }
 
 func (r request) isRetirement() bool {

@@ -436,6 +436,7 @@ func (f *fakeOwner) Execute(_ context.Context, command workloadfence.WorkRequest
 		return workloadfence.Command{}, workloadfence.ErrConflict
 	}
 	return workloadfence.Command{ID: command.ID, ChangeDigest: command.ChangeDigest, State: workloadfence.Committed,
+		Pair: command.Pair, ComponentID: command.ComponentID, ControllerIdentity: command.ControllerIdentity,
 		Patch: workloadfence.Patch{Gate: "private-marker"}}, nil
 }
 
@@ -514,5 +515,57 @@ func TestScopedControlRejectsCrossedWorkloadBeforeReadOrMutation(t *testing.T) {
 	if current.Code != http.StatusOK || legacy.Code != http.StatusOK || err != nil ||
 		string(inner) != legacy.Body.String() || strings.Join(f.calls, " ") != "prepare prepare" {
 		t.Fatalf("scoped or legacy request failed: %d %d %v %v", current.Code, legacy.Code, err, f.calls)
+	}
+}
+
+func TestScopedOrdinaryControlBindsComponentAndPair(t *testing.T) {
+	peer := verifiedPeer(t, controllerURI)
+	scope := ownercontrol.Scope{InstallationID: key.InstallationID, ControllerID: config().ControllerID,
+		Address: fenceproof.Address(key.Address), Target: store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}}
+
+	fields := `,"pair":` + pairJSON + `,"componentId":"` + config().ComponentID + `"`
+	executeFields := fields + `,"commandId":"exact-1","changeDigest":"` + digest + `"`
+	tests := []struct {
+		name, action, fields, wantCall, responseField string
+		legacy                                        bool
+		wantStatus                                    int
+	}{
+		{"exact preview", "preview", fields, "preview", "changeDigest", false, 200},
+		{"exact execute", "execute", executeFields, "execute", "command", false, 200},
+		{"wrong preview component", "preview", strings.Replace(fields, config().ComponentID, "other-component", 1), "", "", false, 403},
+		{"wrong execute component", "execute", strings.Replace(executeFields, config().ComponentID, "other-component", 1), "", "", false, 403},
+		{"component field on legacy path", "preview", fields, "", "", true, 400},
+		{"component field on retirement", "preview-retirement", fields, "", "", false, 400},
+		{"invalid component", "preview", strings.Replace(fields, config().ComponentID, "invalid.component", 1), "", "", false, 400},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			owner := &fakeOwner{t: t}
+			handler := testHandler(t, owner)
+			body := packet(test.action, test.fields)
+			var response *httptest.ResponseRecorder
+			if test.legacy {
+				response = post(handler, peer, body, nil)
+			} else {
+				raw, err := ownercontrol.Wrap(scope, json.RawMessage(body))
+				if err != nil {
+					t.Fatal(err)
+				}
+				response = post(handler, peer, string(raw), func(r *http.Request) { r.URL.Path = ownercontrol.Path })
+			}
+			if response.Code != test.wantStatus || strings.Join(owner.calls, " ") != test.wantCall {
+				t.Fatalf("status %d, calls %v, body %s", response.Code, owner.calls, response.Body)
+			}
+			if response.Code != http.StatusOK {
+				return
+			}
+			inner, err := ownercontrol.Unwrap(response.Body.Bytes(), scope)
+			var payload map[string]json.RawMessage
+			if err != nil || json.Unmarshal(inner, &payload) != nil || len(payload) != 5 ||
+				string(payload["componentId"]) != `"`+config().ComponentID+`"` || string(payload["pair"]) != pairJSON ||
+				len(payload[test.responseField]) == 0 || strings.Contains(string(inner), "private-marker") {
+				t.Fatalf("response = %s, unwrap error = %v", response.Body, err)
+			}
+		})
 	}
 }

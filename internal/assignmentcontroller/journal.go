@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sync"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
@@ -31,6 +32,7 @@ var (
 type Journal struct {
 	directory string
 	lock      *os.File
+	workloads sync.Mutex
 }
 
 func OpenJournal(directory string) (*Journal, error) {

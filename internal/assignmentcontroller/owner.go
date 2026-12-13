@@ -37,6 +37,8 @@ type OwnerTransport interface {
 type Owner struct {
 	ownercontrol.Scope
 	Transport OwnerTransport
+	// OrdinaryWorkloadComponentID enables only ordinary Preview and Execute for this installed component.
+	OrdinaryWorkloadComponentID string
 }
 
 type pair struct {
@@ -72,6 +74,8 @@ type ownerRequest struct {
 	Targets          []store.FenceTarget `json:"targets,omitempty"`
 	Proofs           []proof             `json:"proofs,omitempty"`
 	ComponentID      string              `json:"componentId,omitempty"`
+	CommandID        string              `json:"commandId,omitempty"`
+	ChangeDigest     string              `json:"changeDigest,omitempty"`
 	RunKey           string              `json:"runKey,omitempty"`
 	Open             *bool               `json:"open,omitempty"`
 }
@@ -104,13 +108,24 @@ func ownerCall[T any](ctx context.Context, owner Owner, request ownerRequest, fi
 	var fields map[string]json.RawMessage
 	var version int
 	var gotAction string
-	if json.Unmarshal(canonical, &fields) != nil || len(fields) != 3 ||
+	if json.Unmarshal(canonical, &fields) != nil || !ownerReplyScope(fields, owner, request) ||
 		json.Unmarshal(fields["version"], &version) != nil || version != 1 ||
 		json.Unmarshal(fields["action"], &gotAction) != nil || gotAction != request.Action ||
 		!jwsv1.DecodeCanonical(fields[field], &reply) {
 		return reply, fmt.Errorf("%s %s: %w", owner.Target.TargetID, request.Action, errOwnerResponse)
 	}
 	return reply, nil
+}
+
+func ownerReplyScope(fields map[string]json.RawMessage, owner Owner, request ownerRequest) bool {
+	if owner.Target.Kind != "workloads" || request.ComponentID == "" || (request.Action != "preview" && request.Action != "execute") {
+		return len(fields) == 3
+	}
+	var component string
+	var echoedPair pair
+	return len(fields) == 5 && request.Pair != nil &&
+		jwsv1.DecodeCanonical(fields["componentId"], &component) && component == request.ComponentID &&
+		jwsv1.DecodeCanonical(fields["pair"], &echoedPair) && echoedPair == *request.Pair
 }
 
 type progress struct {
