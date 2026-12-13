@@ -37,7 +37,7 @@ type OwnerTransport interface {
 type Owner struct {
 	ownercontrol.Scope
 	Transport OwnerTransport
-	// OrdinaryWorkloadComponentID enables only ordinary Preview and Execute for this installed component.
+	// OrdinaryWorkloadComponentID enables ordinary effects and recovery for this installed component.
 	OrdinaryWorkloadComponentID string
 }
 
@@ -118,7 +118,8 @@ func ownerCall[T any](ctx context.Context, owner Owner, request ownerRequest, fi
 }
 
 func ownerReplyScope(fields map[string]json.RawMessage, owner Owner, request ownerRequest) bool {
-	if owner.Target.Kind != "workloads" || request.ComponentID == "" || (request.Action != "preview" && request.Action != "execute") {
+	if owner.Target.Kind != "workloads" || request.ComponentID == "" ||
+		(request.Action != "preview" && request.Action != "execute" && request.Action != "recover") {
 		return len(fields) == 3
 	}
 	var component string

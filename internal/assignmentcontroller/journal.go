@@ -48,6 +48,18 @@ func OpenJournal(directory string) (*Journal, error) {
 
 func (j *Journal) Close() error { return j.lock.Close() }
 
+func (j *Journal) syncDirectory() error {
+	dir, err := trustedfile.OpenDirectory(j.directory)
+	if err != nil {
+		return errJournal
+	}
+	defer dir.Close()
+	if dir.Sync() != nil {
+		return errJournal
+	}
+	return nil
+}
+
 type journalEntry struct {
 	Version       int       `json:"version"`
 	Binding       string    `json:"binding"`

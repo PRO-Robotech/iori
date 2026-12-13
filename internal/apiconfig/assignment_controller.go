@@ -118,6 +118,7 @@ func OpenAssignmentController(path string) (*assignmentcontroller.Controller, ti
 			return owner.OrdinaryWorkloadComponentID != ""
 		}) {
 			enrollments[i].ActiveRevision = journal.ReconcileOrdinaryWorkloads
+			enrollments[i].RecoverWorkloads = journal.RecoverOrdinaryWorkloads
 		}
 	}
 	controller, err := assignmentcontroller.New(reader, reporter, journal, verifier, enrollments)

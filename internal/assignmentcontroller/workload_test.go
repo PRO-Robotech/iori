@@ -1,3 +1,5 @@
+//go:build unix
+
 // Copyright (c) PRO-Robotech
 // SPDX-License-Identifier: Apache-2.0
 
@@ -58,6 +60,38 @@ func TestOrdinaryWorkloadReplayUsesFrozenPreviewAfterRestart(t *testing.T) {
 		f.owner.requests[4].CommandID == execute.CommandID || f.owner.requests[4].ChangeDigest != f.owner.digest ||
 		f.owner.dispatches != 2 {
 		t.Fatalf("new revision calls = %+v, native dispatches = %d", f.owner.requests, f.owner.dispatches)
+	}
+}
+
+func TestOrdinaryWorkloadRecoveryRequiresAnExactPreviouslyFrozenIntent(t *testing.T) {
+	f := newOrdinaryWorkloadFixture(t)
+	recover := func() (bool, error) {
+		return f.journal.RecoverOrdinaryWorkloads(t.Context(), f.target, f.enrollment)
+	}
+	if found, err := recover(); found || err != nil || len(f.owner.requests) != 0 {
+		t.Fatalf("recovery without a frozen intent contacted the owner: %v, %v, %+v", found, err, f.owner.requests)
+	}
+	if err := f.reconcile(); err != nil {
+		t.Fatal(err)
+	}
+	execute := f.owner.requests[1]
+	delete(f.owner.commands, execute.CommandID)
+	f.restartJournal()
+	if found, err := recover(); found || err != nil || len(f.owner.requests) != 3 ||
+		f.owner.requests[2].Action != "recover" || f.owner.dispatches != 1 {
+		t.Fatalf("recovery reserved a command absent from the owner journal: %v, %v, %+v", found, err, f.owner.requests)
+	}
+	f.owner.modifyAction = "recover"
+	f.owner.modifyReply = func(_ *ownercontrol.Scope, reply map[string]any) {
+		reply["recovery"].(map[string]any)["found"] = true
+	}
+	if found, err := recover(); found || !errors.Is(err, errOwnerResponse) {
+		t.Fatalf("malformed recovery was accepted: %v, %v", found, err)
+	}
+	f.target.Target.Revision = proto.Int64(8)
+	f.target.Current.Revision = 8
+	if found, err := recover(); found || err != nil || len(f.owner.requests) != 4 {
+		t.Fatalf("recovery reused an earlier pair's intent: %v, %v, %+v", found, err, f.owner.requests)
 	}
 }
 
@@ -340,6 +374,19 @@ func (f *ordinaryOwnerTransport) PostStatus(_ context.Context, raw []byte) ([]by
 			return nil, 0, err
 		}
 		reply["command"] = map[string]any{"commandId": request.CommandID, "changeDigest": request.ChangeDigest, "state": workloadfence.Committed}
+	case "recover":
+		if len(fields) != 6 || request.ComponentID != "worker" || request.CommandID == "" || request.ChangeDigest == "" {
+			return nil, 0, errors.New("unexpected Recover arguments")
+		}
+		digest, found := f.commands[request.CommandID]
+		recovery := map[string]any{"found": found}
+		if found {
+			if digest != request.ChangeDigest {
+				return nil, http.StatusConflict, nil
+			}
+			recovery["command"] = map[string]any{"commandId": request.CommandID, "changeDigest": digest, "state": workloadfence.Committed}
+		}
+		reply["recovery"] = recovery
 	default:
 		return nil, 0, errors.New("unexpected workload effect action")
 	}

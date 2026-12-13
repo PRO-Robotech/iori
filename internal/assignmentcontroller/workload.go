@@ -42,24 +42,38 @@ type ordinaryWorkload struct {
 // has rechecked every owner gate. The effect owner independently authorizes
 // the pair and confirms the native outcome of each exact command.
 func (j *Journal) ReconcileOrdinaryWorkloads(ctx context.Context, target *ioriv1.ControllerTarget, enrollment Enrollment) error {
+	_, err := j.reconcileWorkloads(ctx, target, enrollment, false)
+	return err
+}
+
+// RecoverOrdinaryWorkloads only sends the exact intent already durable in the
+// journal. Missing intents and older pairs leave the owner untouched.
+func (j *Journal) RecoverOrdinaryWorkloads(ctx context.Context, target *ioriv1.ControllerTarget, enrollment Enrollment) (bool, error) {
+	return j.reconcileWorkloads(ctx, target, enrollment, true)
+}
+
+func (j *Journal) reconcileWorkloads(ctx context.Context, target *ioriv1.ControllerTarget, enrollment Enrollment, recoverOnly bool) (bool, error) {
 	p, selected, err := selectOrdinaryWorkloads(target, enrollment)
 	if err != nil || len(selected) == 0 {
-		return err
+		return false, err
 	}
 
 	j.workloads.Lock()
 	defer j.workloads.Unlock()
+	recovered := false
 	var errs []error
 	for _, workload := range selected {
 		if err := ctx.Err(); err != nil {
 			errs = append(errs, err)
 			break
 		}
-		if err := j.reconcileOrdinaryWorkload(ctx, p, enrollment.Binding, workload); err != nil {
+		found, err := j.reconcileOrdinaryWorkload(ctx, p, enrollment.Binding, workload, recoverOnly)
+		recovered = recovered || found
+		if err != nil {
 			errs = append(errs, fmt.Errorf("workload %s: %w", workload.owner.OrdinaryWorkloadComponentID, err))
 		}
 	}
-	return errors.Join(errs...)
+	return recovered, errors.Join(errs...)
 }
 
 func selectOrdinaryWorkloads(target *ioriv1.ControllerTarget, enrollment Enrollment) (pair, []ordinaryWorkload, error) {
@@ -147,38 +161,45 @@ type workloadIntentRecord struct {
 	ChangeDigest string         `json:"changeDigest"`
 }
 
-func (j *Journal) reconcileOrdinaryWorkload(ctx context.Context, p pair, binding string, workload ordinaryWorkload) error {
+func (j *Journal) reconcileOrdinaryWorkload(ctx context.Context, p pair, binding string, workload ordinaryWorkload, recoverOnly bool) (bool, error) {
 	owner := workload.owner
 	intent := workloadIntent{Version: workloadIntentVersion, Binding: binding, Scope: owner.Scope, Pair: p,
 		ComponentID: owner.OrdinaryWorkloadComponentID, Fingerprint: workload.fingerprint}
 	command, err := json.Marshal(intent)
 	if err != nil {
-		return errJournal
+		return false, errJournal
 	}
 	commandID := fmt.Sprintf("iori-workload-%x", sha256.Sum256(command))
-	changeDigest, err := j.freezeWorkloadPreview(ctx, owner, intent)
+	slot := sha256.Sum256([]byte(owner.Target.TargetID))
+	path := filepath.Join(j.directory, fmt.Sprintf("%s-workload-%x.json", owner.Address.EnvironmentID, slot))
+	changeDigest, err := j.frozenWorkloadPreview(path, intent)
 	if err != nil {
-		return err
+		return false, err
+	}
+	if recoverOnly {
+		if changeDigest == "" {
+			return false, nil
+		}
+		receipt, err := owner.recoverOrdinaryWorkload(ctx, intent, commandID, changeDigest)
+		if err != nil || receipt == nil {
+			return false, err
+		}
+		return true, receipt.confirmed(commandID, changeDigest)
+	}
+	if changeDigest == "" {
+		changeDigest, err = freezeWorkloadPreview(ctx, owner, path, intent)
+		if err != nil {
+			return false, err
+		}
 	}
 	receipt, err := owner.executeOrdinaryWorkload(ctx, intent, commandID, changeDigest)
 	if err != nil {
-		return err
+		return false, err
 	}
-	switch receipt.State {
-	case workloadfence.Committed:
-		return nil
-	case workloadfence.Stopped:
-		return errWorkloadStopped
-	default:
-		return errWorkloadUnsettled
-	}
+	return false, receipt.confirmed(commandID, changeDigest)
 }
 
-// The record remains immutable for a pair. Advancing the authoritative pair
-// replaces the cursor for this slot and bounds the journal to one file per owner.
-func (j *Journal) freezeWorkloadPreview(ctx context.Context, owner Owner, intent workloadIntent) (string, error) {
-	slot := sha256.Sum256([]byte(owner.Target.TargetID))
-	path := filepath.Join(j.directory, fmt.Sprintf("%s-workload-%x.json", owner.Address.EnvironmentID, slot))
+func (j *Journal) frozenWorkloadPreview(path string, intent workloadIntent) (string, error) {
 	old, err := loadWorkloadIntent(path)
 	if err != nil {
 		return "", err
@@ -194,6 +215,11 @@ func (j *Journal) freezeWorkloadPreview(ctx context.Context, owner Owner, intent
 			if previous != intent {
 				return "", errTargetChanged
 			}
+			// The previous writer may have stopped after rename and before
+			// syncing the directory. A visible file alone is insufficient.
+			if err := j.syncDirectory(); err != nil {
+				return "", err
+			}
 			return old.ChangeDigest, nil
 		}
 		if !intent.Pair.advances(previous.Pair) {
@@ -201,6 +227,12 @@ func (j *Journal) freezeWorkloadPreview(ctx context.Context, owner Owner, intent
 		}
 	}
 
+	return "", nil
+}
+
+// The record remains immutable for a pair. Advancing the authoritative pair
+// replaces the cursor for this slot and bounds the journal to one file per owner.
+func freezeWorkloadPreview(ctx context.Context, owner Owner, path string, intent workloadIntent) (string, error) {
 	request := action("preview", intent.Pair)
 	request.ComponentID = intent.ComponentID
 	digest, err := ownerCall[string](ctx, owner, request, "changeDigest")
@@ -245,21 +277,48 @@ type workloadReceipt struct {
 	State        workloadfence.CommandState `json:"state"`
 }
 
+func (r workloadReceipt) confirmed(id, digest string) error {
+	if r.ID != id || r.ChangeDigest != digest {
+		return errOwnerResponse
+	}
+	switch r.State {
+	case workloadfence.Committed:
+		return nil
+	case workloadfence.Stopped:
+		return errWorkloadStopped
+	case workloadfence.Reserved:
+		return errWorkloadUnsettled
+	default:
+		return errOwnerResponse
+	}
+}
+
 func (o Owner) executeOrdinaryWorkload(ctx context.Context, intent workloadIntent, id, digest string) (workloadReceipt, error) {
 	if err := ctx.Err(); err != nil {
 		return workloadReceipt{}, err
 	}
 	request := action("execute", intent.Pair)
 	request.ComponentID, request.CommandID, request.ChangeDigest = intent.ComponentID, id, digest
-	receipt, err := ownerCall[workloadReceipt](ctx, o, request, "command")
+	return ownerCall[workloadReceipt](ctx, o, request, "command")
+}
+
+type workloadRecovery struct {
+	Found   bool             `json:"found"`
+	Command *workloadReceipt `json:"command,omitempty"`
+}
+
+func (o Owner) recoverOrdinaryWorkload(ctx context.Context, intent workloadIntent, id, digest string) (*workloadReceipt, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	request := action("recover", intent.Pair)
+	request.ComponentID, request.CommandID, request.ChangeDigest = intent.ComponentID, id, digest
+	result, err := ownerCall[workloadRecovery](ctx, o, request, "recovery")
 	if err != nil {
-		return workloadReceipt{}, err
+		return nil, err
 	}
-	switch receipt.State {
-	case workloadfence.Committed, workloadfence.Stopped, workloadfence.Reserved:
-		if receipt.ID == id && receipt.ChangeDigest == digest {
-			return receipt, nil
-		}
+	if result.Found != (result.Command != nil) {
+		return nil, errOwnerResponse
 	}
-	return workloadReceipt{}, errOwnerResponse
+	return result.Command, nil
 }

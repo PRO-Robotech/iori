@@ -44,6 +44,9 @@ type Enrollment struct {
 	Binding        string
 	Owners         []Owner
 	ActiveRevision ActiveRevisionReconciler
+	// RecoverWorkloads can settle a previously submitted ordinary command by
+	// reading the native outcome. It must never initiate a native mutation.
+	RecoverWorkloads func(context.Context, *ioriv1.ControllerTarget, Enrollment) (bool, error)
 }
 
 type Reader interface {
@@ -280,7 +283,10 @@ func (c *Controller) reconcile(ctx context.Context, enrollment Enrollment) (pair
 		if enrollment.ActiveRevision == nil || p.Revision == 0 {
 			return p, false, nil
 		}
-		fresh, err := c.readOpenTarget(ctx, enrollment, active)
+		if err := c.journal.syncDirectory(); err != nil {
+			return p, false, err
+		}
+		fresh, err := c.readOpenTarget(ctx, enrollment, active, true)
 		if err != nil {
 			return p, false, err
 		}
@@ -403,7 +409,7 @@ func mayBeginCycle(current snapshot, saved *journalEntry) bool {
 }
 
 func (c *Controller) confirmOpen(ctx context.Context, enrollment Enrollment, active snapshot, saved *journalEntry) (bool, error) {
-	fresh, err := c.readOpenTarget(ctx, enrollment, active)
+	fresh, err := c.readOpenTarget(ctx, enrollment, active, false)
 	if err != nil {
 		return false, err
 	}
@@ -414,16 +420,47 @@ func (c *Controller) confirmOpen(ctx context.Context, enrollment Enrollment, act
 	return true, c.applyActiveRevision(ctx, enrollment, fresh)
 }
 
-func (c *Controller) readOpenTarget(ctx context.Context, enrollment Enrollment, active snapshot) (snapshot, error) {
+func (c *Controller) readOpenTarget(ctx context.Context, enrollment Enrollment, active snapshot, resume bool) (snapshot, error) {
 	if err := c.recheck(ctx, enrollment, active); err != nil {
 		return snapshot{}, err
 	}
+	if err := readOpenOwners(ctx, enrollment, active.pair); err != nil {
+		if !resume || enrollment.RecoverWorkloads == nil {
+			return snapshot{}, err
+		}
+		fresh, readErr := c.readSameActiveRevision(ctx, enrollment, active)
+		if readErr != nil {
+			return snapshot{}, readErr
+		}
+		enrollment.Owners = slices.Clone(enrollment.Owners)
+		found, recoveryErr := enrollment.RecoverWorkloads(ctx, proto.CloneOf(fresh.target), enrollment)
+		if recoveryErr != nil {
+			return snapshot{}, recoveryErr
+		}
+		if !found {
+			return snapshot{}, err
+		}
+		if err := readOpenOwners(ctx, enrollment, fresh.pair); err != nil {
+			return snapshot{}, err
+		}
+	}
+	return c.readSameActiveRevision(ctx, enrollment, active)
+}
+
+func readOpenOwners(ctx context.Context, enrollment Enrollment, p pair) error {
 	// Readbacks do not spend a proof. A restart can read an already opened
 	// vector after the barrier expired, without replaying a gate transition.
 	for _, owner := range enrollment.Owners {
-		if err := owner.readOpen(ctx, active.pair); err != nil {
-			return snapshot{}, err
+		if err := owner.readOpen(ctx, p); err != nil {
+			return err
 		}
+	}
+	return nil
+}
+
+func (c *Controller) readSameActiveRevision(ctx context.Context, enrollment Enrollment, active snapshot) (snapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return snapshot{}, err
 	}
 	fresh, err := c.readTarget(ctx, enrollment)
 	if err != nil {
