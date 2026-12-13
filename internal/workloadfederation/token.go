@@ -33,6 +33,7 @@ type TokenAuthority interface {
 	Issuer() string
 	Audience() string
 	Authenticate(context.Context, string) (access.Actor, error)
+	Revalidate(context.Context, access.Actor) error
 	WithOriginalCredential(context.Context, access.Actor, [sha256.Size]byte,
 		func(context.Context) error, func(context.Context, []byte) error) error
 }

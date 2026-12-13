@@ -28,13 +28,23 @@ import (
 
 const deliveryBearer = "workload.native.jwt"
 
-type deliveryTestAuthority struct{ actor access.Actor }
+type deliveryTestAuthority struct {
+	actor   access.Actor
+	revoked *atomic.Bool
+}
 
 func (a deliveryTestAuthority) Issuer() string   { return "https://kaname.test" }
 func (a deliveryTestAuthority) Audience() string { return "https://vault.test" }
 func (a deliveryTestAuthority) Authenticate(context.Context, string) (access.Actor, error) {
 	return a.actor, nil
 }
+func (a deliveryTestAuthority) Revalidate(ctx context.Context, actor access.Actor) error {
+	if actor != a.actor || a.revoked.Load() {
+		return access.ErrUnauthenticated
+	}
+	return ctx.Err()
+}
+
 func (a deliveryTestAuthority) WithOriginalCredential(ctx context.Context, actor access.Actor, digest [32]byte,
 	preflight func(context.Context) error, use func(context.Context, []byte) error) error {
 	if actor != a.actor || digest != sha256.Sum256([]byte(deliveryBearer)) {
@@ -48,7 +58,8 @@ func (a deliveryTestAuthority) WithOriginalCredential(ctx context.Context, actor
 
 func TestDeliveryReadsACompleteBatchWithBoundedParallelism(t *testing.T) {
 	approval := issuanceJobApproval()
-	authority := deliveryTestAuthority{actor: access.Actor{SubjectID: "service_account:" + approval.ServiceAccountID,
+	var revoked atomic.Bool
+	authority := deliveryTestAuthority{revoked: &revoked, actor: access.Actor{SubjectID: "service_account:" + approval.ServiceAccountID,
 		ClientID: approval.ClientID, AccountID: approval.Scope.AccountID, ExpiresAt: time.Now().Add(time.Minute)}}
 	endpoint := vaultkv.Endpoint{Origin: "https://vault.test", KVMount: "kv", Namespace: approval.Scope.VaultNamespace,
 		AuthMode: vaultkv.AuthProtectedOAuth}
@@ -108,11 +119,14 @@ func TestDeliveryReadsACompleteBatchWithBoundedParallelism(t *testing.T) {
 	}
 	recordedAt := time.Now().UTC()
 	var recorded []jobissuance.Attempt
-	var rejectStore bool
+	var rejectStore, revokeDuringWAL bool
 	recorder := issuanceRecorderFunc(func(_ context.Context, attempt jobissuance.Attempt) (jobissuance.Receipt, error) {
 		recorded = append(recorded, attempt)
 		if rejectStore {
 			return jobissuance.Receipt{}, errors.New("private PostgreSQL details")
+		}
+		if revokeDuringWAL {
+			revoked.Store(true)
 		}
 		return jobissuance.Receipt{Digest: attempt.Digest(), RecordedAt: recordedAt}, nil
 	})
@@ -165,5 +179,10 @@ func TestDeliveryReadsACompleteBatchWithBoundedParallelism(t *testing.T) {
 	rejectStore = true
 	if values, receipt, err := prepare("a"); err != ErrApprovalUnavailable || values != nil || receipt != nil || len(recorded) != 3 {
 		t.Fatal("an unavailable receipt store exposed a successful batch")
+	}
+	rejectStore = false
+	revokeDuringWAL = true
+	if values, receipt, err := prepare("b"); !errors.Is(err, access.ErrUnauthenticated) || values != nil || receipt != nil || len(recorded) != 4 {
+		t.Fatal("revocation during WAL confirmation exposed the prepared batch")
 	}
 }

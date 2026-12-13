@@ -50,6 +50,13 @@ func (a *federatedTokenAuthority) Authenticate(ctx context.Context, token string
 	return a.actor, nil
 }
 
+func (a *federatedTokenAuthority) Revalidate(ctx context.Context, actor access.Actor) error {
+	if ctx.Err() != nil || actor != a.actor {
+		return access.ErrUnauthenticated
+	}
+	return nil
+}
+
 func (a *federatedTokenAuthority) WithOriginalCredential(ctx context.Context, actor access.Actor, digest [sha256.Size]byte,
 	preflight func(context.Context) error, use func(context.Context, []byte) error) error {
 	if a.source.Err() != nil || ctx.Err() != nil || actor != a.actor || digest != sha256.Sum256([]byte(federatedTestBearer)) {

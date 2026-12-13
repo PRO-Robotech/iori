@@ -146,6 +146,14 @@ func (o *DeliveryOwner) Prepare(ctx context.Context, request workloaddelivery.Pr
 				recordPrepareFailure(ctx, prepareStageJobIssuance)
 				return err
 			}
+			if len(prepared) != 0 {
+				// Issuance records the completed reads. The caller still needs
+				// access at the point where those values will be returned.
+				if err := o.token.authority.Revalidate(ctx, credential.Actor); err != nil {
+					recordPrepareFailure(ctx, prepareStageCredentialRecheck)
+					return err
+				}
+			}
 			acknowledgement, err = workloaddelivery.NewJobPrepareAcknowledgement(
 				current.Scope, current.Query, request.AttemptID, committed.Digest)
 			if err != nil {
