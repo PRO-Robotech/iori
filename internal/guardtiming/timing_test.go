@@ -37,6 +37,9 @@ func TestGuardTimingRecordAndFullQueue(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("busy timing writer blocked a Guard request")
 	}
+	if sink.dropped.Load() != 1 {
+		t.Fatal("a sample lost to queue capacity was not counted")
+	}
 	var output bytes.Buffer
 	var row sample
 	select {

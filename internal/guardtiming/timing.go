@@ -7,6 +7,7 @@ package guardtiming
 import (
 	"context"
 	"log/slog"
+	"sync/atomic"
 	"time"
 )
 
@@ -71,7 +72,8 @@ type sample struct {
 // Sink owns one writer and a fixed queue. A busy or blocked writer drops new
 // samples without delaying workload reads or shutdown.
 type Sink struct {
-	queue chan sample
+	queue   chan sample
+	dropped atomic.Uint64
 }
 
 // NewSink starts a writer tied to the Guard's lifetime.
@@ -83,6 +85,10 @@ func NewSink(ctx context.Context, logger *slog.Logger) *Sink {
 			case <-ctx.Done():
 				return
 			case row := <-sink.queue:
+				if lost := sink.dropped.Swap(0); lost != 0 {
+					logger.LogAttrs(context.Background(), slog.LevelInfo, "Iori HTTP timing samples dropped",
+						slog.Uint64("count", lost), slog.Int64("reported_unix_ns", time.Now().UnixNano()))
+				}
 				row.log(logger)
 			}
 		}
@@ -141,6 +147,7 @@ func (t *Request) Finish(outcome Outcome) {
 	select {
 	case t.sink.queue <- t.sample:
 	default:
+		t.sink.dropped.Add(1)
 	}
 }
 
