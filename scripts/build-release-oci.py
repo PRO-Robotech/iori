@@ -244,6 +244,9 @@ def main():
             "jobOutcomes": copy_evidence(
                 source, bundle, "deploy/postgresql/20261205140000_job_outcomes.sql", "contracts/job-outcomes.sql",
             ),
+            "jobIssuance": copy_evidence(
+                source, bundle, "deploy/postgresql/20261213010000_job_issuance.sql", "contracts/job-issuance.sql",
+            ),
             "jobPlans": copy_evidence(
                 source, bundle, "deploy/postgresql/20261207020000_job_plans.sql", "contracts/job-plans.sql",
             ),

@@ -469,7 +469,7 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-delivery-ow
 
 #### Журнал выдачи для защищённых Job
 
-Чтобы включить учёт выдачи в установленном профиле `observation.job`, добавьте в конфигурацию `iori-workload-delivery-owner` блок `jobIssuance`. В `jobIssuance.database` укажите отдельные `dsnFile` и `caFile`. DSN использует отдельный логин и TLS с `sslmode=verify-full`. В `jobIssuance.wal` задайте `timeout` до `3s` и `owner` с `origin`, `peerUri` и `tls` (`certificateFile`, `keyFile`, `caFile`). Зарегистрируйте отдельный клиентский сертификат службы в настроенном владельце WAL. Для конфигураций без `jobIssuance` запись выдачи отключена. Deployment не принимает этот блок.
+Установленный профиль `observation.job` требует журнала выдачи. Добавьте в конфигурацию `iori-workload-delivery-owner` блок `jobIssuance`. В `jobIssuance.database` укажите отдельные `dsnFile` и `caFile`. DSN использует отдельный логин и TLS с `sslmode=verify-full`. В `jobIssuance.wal` задайте `timeout` до `3s` и `owner` с `origin`, `peerUri` и `tls` (`certificateFile`, `keyFile`, `caFile`). Зарегистрируйте отдельный клиентский сертификат службы в настроенном владельце WAL. Владелец защищённого Job отклоняет конфигурацию без `jobIssuance`. Для Deployment этот блок отсутствует.
 
 В отдельной базе под владельцем схемы создайте группу `iori_job_issuance_runtime` с `NOLOGIN`, выдайте членство выделенному логину с наследованием и дайте группе `EXECUTE` на `pg_catalog.pg_control_system()`. Примените [SQL-контракт журнала](../../deploy/postgresql/20261213010000_job_issuance.sql). Группа получает чтение и добавление записей без прав изменения таблицы. Путь Prepare использует существующий бюджет в 15 секунд и ждёт подтверждения позиции WAL назначенной репликой.
 

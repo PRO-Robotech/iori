@@ -128,6 +128,9 @@ func (cfg workloadDeliveryOwnerConfiguration) validate() error {
 		cfg.TokenReview.CredentialFile == cfg.Observation.Controller.BearerFile {
 		return errors.New("workload delivery requires separate Kubernetes TokenReview and observation credentials")
 	}
+	if (cfg.Observation.Job == nil) != (cfg.JobIssuance == nil) {
+		return errors.New("an installed protected Job requires a dedicated issuance journal")
+	}
 	if issuance := cfg.JobIssuance; issuance != nil {
 		if cfg.Observation.jobTargetID() == "" || !validMaterialPath(issuance.Database.DSNFile) ||
 			!validMaterialPath(issuance.Database.CAFile) || issuance.Database.DSNFile == issuance.Database.CAFile ||

@@ -53,6 +53,7 @@ JOB_CONTRACTS = {
     "jobOutcomes": ("contracts/job-outcomes.sql", "20261205140000_job_outcomes.sql"),
 }
 JOB_PLANS_CONTRACT = "contracts/job-plans.sql"
+JOB_ISSUANCE_CONTRACT = "contracts/job-issuance.sql"
 WORKLOAD_CONTRACT = "contracts/workload-readback.sql"
 WORKLOAD_PLANS_CONTRACT = "contracts/workload-plans.sql"
 WORKLOAD_FENCE_CONTRACT = "contracts/workload-fence.sql"
@@ -142,6 +143,8 @@ class ReleaseComponentsTest(unittest.TestCase):
 
     def downgrade_to_v24(self):
         self.remove_component(CONTROLLER)
+        del self.metadata["contracts"]["jobIssuance"]
+        (self.bundle / JOB_ISSUANCE_CONTRACT).unlink()
         self.metadata["version"] = 24
         self.update_bundle()
 
@@ -656,6 +659,13 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
         self.assertIn("unexpected release components", self.verify().stderr)
         self.assertIn("unexpected release components", self.render("controller", *options).stderr)
+
+    def test_v25_requires_and_verifies_protected_job_issuance_contract(self):
+        self.assert_verified_image_and_database_contract(
+            WORKLOAD_DELIVERY_OWNER, JOB_ISSUANCE_CONTRACT,
+            "20261213010000_job_issuance.sql", "jobIssuance",
+        )
+        self.assert_requires_and_verifies_contract(JOB_ISSUANCE_CONTRACT, "jobIssuance")
 
     def test_v25_requires_v24_site_assets(self):
         self.assertEqual(len(self.metadata["siteAssets"]), 17)

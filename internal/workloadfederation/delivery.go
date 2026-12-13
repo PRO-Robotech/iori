@@ -83,7 +83,7 @@ func NewDeliveryOwner(broker *Broker, observer DeliveryObservation, routes []Pro
 		installed.InstallationID != broker.installationID || installed.FederationAudience != token.Issuer() {
 		return nil, ErrApprovalUnavailable
 	}
-	if issuance != nil && (installed.JobTargetID == "" || !installedApprovalReaders(issuance)) {
+	if (installed.JobTargetID != "") != installedApprovalReaders(issuance) {
 		return nil, ErrApprovalUnavailable
 	}
 	owner := &DeliveryOwner{broker: broker, token: token, routes: make(map[string]ProtectedReadRoute, len(routes)),
@@ -112,6 +112,11 @@ func (o *DeliveryOwner) Prepare(ctx context.Context, attemptID string, query App
 	var receipt *jobissuance.Receipt
 	err := o.broker.withApproval(ctx, query, profileAssertion, federationAssertion,
 		func(ctx context.Context, current DeliveryApproval, credential Credential) error {
+			if !current.Approval.MatchesJob(o.jobTargetID) ||
+				(o.jobTargetID != "") != installedApprovalReaders(o.jobIssuance) {
+				recordPrepareFailure(ctx, prepareStageJobIssuance)
+				return ErrApprovalUnavailable
+			}
 			switch {
 			case len(current.Bindings) > 32:
 				return ErrApprovalDenied

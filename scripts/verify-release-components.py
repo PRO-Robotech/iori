@@ -95,6 +95,7 @@ WORKLOAD_PLANS_CONTRACT = "contracts/workload-plans.sql"
 WORKLOAD_FENCE_CONTRACT = "contracts/workload-fence.sql"
 JOB_CONTRACTS = {"jobLedger": "contracts/job-ledger.sql", "jobOutcomes": "contracts/job-outcomes.sql"}
 JOB_PLANS_CONTRACT = "contracts/job-plans.sql"
+JOB_ISSUANCE_CONTRACT = "contracts/job-issuance.sql"
 PLACEMENT_BINDINGS_CONTRACT = "contracts/placement-bindings.sql"
 ROUTE_LEDGER_CONTRACT = "contracts/route-ledger.sql"
 VAULT_ROUTE_ATTEMPTS_CONTRACT = "contracts/vault-route-attempts.sql"
@@ -288,6 +289,8 @@ def verify_contracts(contracts, checksums, version):
             expected["jobPlans"] = JOB_PLANS_CONTRACT
         if version >= 21:
             expected["vaultProjectionJournal"] = VAULT_PROJECTION_JOURNAL_CONTRACT
+        if version >= 25:
+            expected["jobIssuance"] = JOB_ISSUANCE_CONTRACT
         actual = {name for name in checksums if name.startswith("contracts/")}
         require(isinstance(contracts, dict) and set(contracts) == set(expected) and actual == set(expected.values()),
                 "unexpected release contract inventory")
@@ -304,6 +307,7 @@ def verify_contracts(contracts, checksums, version):
             and "routeLedger" not in contracts and ROUTE_LEDGER_CONTRACT not in checksums
             and "vaultRouteAttempts" not in contracts and VAULT_ROUTE_ATTEMPTS_CONTRACT not in checksums
             and "jobPlans" not in contracts and JOB_PLANS_CONTRACT not in checksums
+            and "jobIssuance" not in contracts and JOB_ISSUANCE_CONTRACT not in checksums
             and "vaultProjectionJournal" not in contracts and VAULT_PROJECTION_JOURNAL_CONTRACT not in checksums
             and not (contracts.keys() & JOB_CONTRACTS.keys() or checksums.keys() & JOB_CONTRACTS.values()),
             "unexpected release contract inventory")
