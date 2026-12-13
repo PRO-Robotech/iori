@@ -1,6 +1,6 @@
 apiVersion: iam/v1
 module: iori
-revision: 2
+revision: 3
 resources:
   - name: application
     objectType: iori_application
@@ -31,6 +31,7 @@ resources:
       - {name: readAudit, class: readaudit, from: [parent]}
       - {name: readControllerTarget, class: readcontrollertarget, from: [parent], subjects: [service_account]}
       - {name: readEnvironment, class: readenvironment, from: [parent]}
+      - {name: readIngressLogs, class: readingresslogs, from: [parent], subjects: [user]}
       - {name: readRevisionStatus, class: readrevisionstatus, from: [parent]}
       - {name: readSpecHistory, class: readspechistory, from: [parent]}
       - {name: reportAssignmentBarrier, class: reportassignmentbarrier, from: [parent], subjects: [service_account]}

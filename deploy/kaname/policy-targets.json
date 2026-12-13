@@ -34,6 +34,7 @@
   ],
   "supplemental": [
     {"context": "vault_intent_maintenance", "target": "iori_environment", "action": "closeVaultIntent"},
-    {"context": "register_module_footprints", "target": "account", "action": "fga_writer"}
+    {"context": "register_module_footprints", "target": "account", "action": "fga_writer"},
+    {"context": "application_ingress_logs", "target": "iori_environment", "action": "readIngressLogs"}
   ]
 }

@@ -28,7 +28,7 @@ func (e *edge) serveApplicationMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	environmentID := applicationMetricsPath.FindStringSubmatch(r.URL.Path)[1]
-	series, err := e.applicationMetrics.ReadApplicationMetrics(r.Context(), environmentID, query)
+	series, err := e.observability.ReadApplicationMetrics(r.Context(), environmentID, query)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -52,11 +52,19 @@ func parseApplicationMetricsQuery(raw string) (appmetrics.Query, bool) {
 	}{
 		{"start", &query.Start}, {"end", &query.End}, {"step", &query.Step},
 	} {
-		values := params[field.key]
-		if len(values) != 1 || !positiveDecimal(values[0]) {
+		value, ok := positiveQueryInteger(params[field.key])
+		if !ok {
 			return appmetrics.Query{}, false
 		}
-		*field.value, _ = strconv.ParseInt(values[0], 10, 64)
+		*field.value = value
 	}
 	return query, true
+}
+
+func positiveQueryInteger(values []string) (int64, bool) {
+	if len(values) != 1 || !positiveDecimal(values[0]) {
+		return 0, false
+	}
+	value, _ := strconv.ParseInt(values[0], 10, 64)
+	return value, true
 }

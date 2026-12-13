@@ -13,6 +13,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
 	"github.com/PRO-Robotech/iori/internal/appmetrics"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/ingresslogs"
 	"github.com/PRO-Robotech/iori/internal/regproof"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
@@ -30,6 +31,7 @@ type RuntimeConfig struct {
 	ScopedObservation      *scopedObservationAPIConfig       `json:"scopedObservation,omitempty"`
 	DatabaseRequests       []apiruntime.DatabaseRequestOffer `json:"databaseRequests,omitempty"`
 	ApplicationMetrics     *applicationMetricsConfig         `json:"applicationMetrics,omitempty"`
+	IngressLogs            *ingressLogsConfig                `json:"ingressLogs,omitempty"`
 }
 
 type applicationMetricsConfig struct {
@@ -43,6 +45,19 @@ func (c applicationMetricsConfig) load() (*appmetrics.Client, error) {
 		return nil, err
 	}
 	return appmetrics.New(c.QueryRangeURL, credentials)
+}
+
+type ingressLogsConfig struct {
+	QueryURL string `json:"queryUrl"`
+	TLS      MTLS   `json:"tls"`
+}
+
+func (c ingressLogsConfig) load() (*ingresslogs.Client, error) {
+	credentials, err := c.TLS.Load()
+	if err != nil {
+		return nil, err
+	}
+	return ingresslogs.New(c.QueryURL, credentials)
 }
 
 type KanameAdmission struct {
@@ -161,6 +176,11 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 	if runtime.ApplicationMetrics != nil {
 		if result.ApplicationMetrics, err = runtime.ApplicationMetrics.load(); err != nil {
 			return apiruntime.Config{}, fmt.Errorf("load runtime.applicationMetrics: %w", err)
+		}
+	}
+	if runtime.IngressLogs != nil {
+		if result.IngressLogs, err = runtime.IngressLogs.load(); err != nil {
+			return apiruntime.Config{}, fmt.Errorf("load runtime.ingressLogs: %w", err)
 		}
 	}
 	if runtime.KanameIssuer == "" || runtime.PublicKaname.Audience == "" || runtime.PrivateKaname.Audience == "" ||

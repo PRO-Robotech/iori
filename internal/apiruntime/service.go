@@ -85,7 +85,13 @@ func assembleService(repo *store.Store, public *access.Kaname, cfg Config, owner
 		}
 	}
 	if cfg.ApplicationMetrics != nil {
-		return svc.WithApplicationMetrics(cfg.ApplicationMetrics)
+		svc, err = svc.WithApplicationMetrics(cfg.ApplicationMetrics)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if cfg.IngressLogs != nil {
+		return svc.WithIngressLogs(cfg.IngressLogs)
 	}
 	return svc, nil
 }

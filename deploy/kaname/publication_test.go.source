@@ -99,8 +99,8 @@ func TestIoriPublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if revision, declared := module.Revision(); !declared || revision != 2 {
-		t.Fatalf("expected Iori action catalog revision 2, got %d", revision)
+	if revision, declared := module.Revision(); !declared || revision != 3 {
+		t.Fatalf("expected Iori action catalog revision 3, got %d", revision)
 	}
 	rowset, err := modulecatalog.RowsOf(module)
 	if err != nil {
@@ -186,20 +186,23 @@ func checkOpenAPI(t *testing.T, policy policyDocument, api openAPIDocument) {
 			endpoint string
 		}{op, endpoint}
 	}
-	metricsFound := false
+	httpOnly := map[string]struct{ permission, action string }{
+		"GET /environments/{environment_id}/metrics":     {"iori.environments.getRevisionStatus", "readRevisionStatus"},
+		"GET /environments/{environment_id}/ingressLogs": {"iori.environments.readIngressLogs", "readIngressLogs"},
+	}
 	for path, methods := range api.Paths {
 		for method, op := range methods {
 			endpoint := strings.ToUpper(method) + " " + path
-			if endpoint == "GET /environments/{environment_id}/metrics" {
-				if !op.HTTPOnly || op.RPC != "" || op.Permission != "iori.environments.getRevisionStatus" ||
-					op.Lane != "scope_filtered" || op.Target != "iori_environment" || op.Action != "readRevisionStatus" {
-					t.Errorf("%s must be HTTP-only with the exact Environment revision status permission", endpoint)
+			if want, ok := httpOnly[endpoint]; ok {
+				if !op.HTTPOnly || op.RPC != "" || op.Permission != want.permission ||
+					op.Lane != "scope_filtered" || op.Target != "iori_environment" || op.Action != want.action {
+					t.Errorf("%s must be HTTP-only with the exact Environment permission %s", endpoint, want.action)
 				}
-				metricsFound = true
+				delete(httpOnly, endpoint)
 				continue
 			}
 			if op.HTTPOnly {
-				t.Errorf("%s cannot declare an HTTP-only operation outside the metrics binding", endpoint)
+				t.Errorf("%s cannot declare an HTTP-only operation outside the approved observability bindings", endpoint)
 			}
 			add(op, endpoint)
 		}
@@ -210,8 +213,8 @@ func checkOpenAPI(t *testing.T, policy policyDocument, api openAPIDocument) {
 		}
 		add(op, "private-grpc")
 	}
-	if !metricsFound {
-		t.Error("OpenAPI is missing the application metrics HTTP binding")
+	for endpoint := range httpOnly {
+		t.Errorf("OpenAPI is missing the observability HTTP binding %s", endpoint)
 	}
 	if len(api.Paths) == 0 || len(api.Private) == 0 {
 		t.Fatal("must compare both HTTP and private gRPC surfaces")
@@ -327,6 +330,7 @@ func checkContextualTargets(t *testing.T, policy policyDocument) {
 	supplemental := []target{
 		{"vault_intent_maintenance", "iori_environment", "closeVaultIntent"},
 		{"register_module_footprints", "account", "fga_writer"},
+		{"application_ingress_logs", "iori_environment", "readIngressLogs"},
 	}
 	if !slices.Equal(policy.Supplemental, supplemental) {
 		t.Errorf("supplemental coordinates = %v, want %v", policy.Supplemental, supplemental)
@@ -403,6 +407,8 @@ func checkCatalog(t *testing.T, module *manifest.Manifest, rows modulecatalog.De
 				subjects = []string{"user", "service_account"}
 			case "readControllerTarget", "reportAssignmentBarrier", "reportStatus":
 				subjects = []string{"service_account"}
+			case "readIngressLogs":
+				subjects = []string{"user"}
 			}
 			declaredSubjects := verb.Subjects
 			if len(declaredSubjects) == 0 {

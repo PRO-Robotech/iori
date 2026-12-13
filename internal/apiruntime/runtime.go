@@ -24,6 +24,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apiserver"
 	"github.com/PRO-Robotech/iori/internal/appmetrics"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/ingresslogs"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kanameregistry"
 	"github.com/PRO-Robotech/iori/internal/maintenancehttp"
@@ -77,6 +78,7 @@ type Config struct {
 	Maintenance              *MaintenanceConfig
 	VaultProjectionAuthority *VaultProjectionAuthorityConfig
 	ApplicationMetrics       *appmetrics.Client
+	IngressLogs              *ingresslogs.Client
 	ScopedObservationSlots   []apigrpc.ScopedObservationSlot
 	ScopedObservationGuards  []apiserver.ScopedObservationGuard
 	ProjectionMetadataSlots  []apiserver.ProjectionMetadataSlot

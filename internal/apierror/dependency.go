@@ -22,6 +22,7 @@ const (
 	SourceStorageCapacity  DependencySource = "postgresql_capacity"
 	SourceWALAuthority     DependencySource = "wal_authority"
 	SourceVictoriaMetrics  DependencySource = "victoria_metrics"
+	SourceVictoriaLogs     DependencySource = "victoria_logs"
 )
 
 type dependencyFailure struct {

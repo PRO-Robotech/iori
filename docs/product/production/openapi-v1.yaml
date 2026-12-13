@@ -2,7 +2,7 @@ openapi: 3.1.1
 info:
   title: Iori Public API
   version: 1.0.0
-  description: 27 публичных HTTP/JSON операций Iori по protobuf-привязкам и отдельный HTTP-запрос метрик приложения. Четыре внутренних RPC и общий OperationService
+  description: 27 публичных HTTP/JSON операций Iori по protobuf-привязкам и отдельные HTTP-запросы метрик и журналов ingress. Четыре внутренних RPC и общий OperationService
     перечислены отдельно. Приложения принадлежат нативным Project Kaname. Каждый вызов Vault для секрета или конфигурации
     использует краткоживущее полномочие проверенного инициатора на точное действие, объект и версию.
 servers:
@@ -771,6 +771,86 @@ paths:
                       properties:
                         timestamp: {type: integer, format: int64}
                         value: {type: number, minimum: 0}
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '413':
+          $ref: '#/components/responses/Status413'
+        '415':
+          $ref: '#/components/responses/Status415'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /environments/{environment_id}/ingressLogs:
+    get:
+      operationId: IngressLogs_Read
+      summary: Прочитать журнал HTTP-запросов в окружении приложения
+      description: Требует отдельного права readIngressLogs на точное зарегистрированное окружение в Kaname. Iori выбирает только записи обработчика ingress из подтверждённого адреса окружения и проверяет право повторно перед выдачей. Возвращает до limit последних записей за полуоткрытый диапазон от start включительно до end исключительно. Диапазон ограничен 15 минутами в пределах последних суток.
+      x-iori-http-only: true
+      x-kaname-action: readIngressLogs
+      x-kaname-permission: iori.environments.readIngressLogs
+      x-kaname-resource: iori_environment
+      x-authz-lane: scope_filtered
+      parameters:
+      - $ref: '#/components/parameters/environment_id'
+      - name: start
+        in: query
+        required: true
+        description: Начало диапазона в секундах Unix UTC.
+        schema: {type: integer, format: int64, minimum: 1}
+      - name: end
+        in: query
+        required: true
+        description: Конец диапазона в секундах Unix UTC.
+        schema: {type: integer, format: int64, minimum: 1}
+      - name: limit
+        in: query
+        required: true
+        schema: {type: integer, minimum: 1, maximum: 100}
+      responses:
+        '200':
+          description: Записи HTTP-запросов с ограниченным набором полей.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [start, end, limit, events]
+                additionalProperties: false
+                properties:
+                  start: {type: integer, format: int64}
+                  end: {type: integer, format: int64}
+                  limit: {type: integer, minimum: 1, maximum: 100}
+                  events:
+                    type: array
+                    maxItems: 100
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [timestamp, method, status, durationMs, bytesReceived, bytesSent]
+                      properties:
+                        timestamp: {type: string, format: date-time}
+                        method:
+                          type: string
+                          enum: [GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS, CONNECT, TRACE, OTHER]
+                        status:
+                          description: Ноль означает, что ingress не получил HTTP-ответ.
+                          oneOf:
+                          - {const: 0}
+                          - {type: integer, minimum: 100, maximum: 599}
+                        durationMs: {type: integer, format: int64, minimum: 0}
+                        bytesReceived: {type: integer, format: int64, minimum: 0}
+                        bytesSent: {type: integer, format: int64, minimum: 0}
         '400':
           $ref: '#/components/responses/Status400'
         '401':
