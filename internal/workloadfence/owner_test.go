@@ -166,6 +166,20 @@ func TestPostgresWorkloadFenceOwner(t *testing.T) {
 		t.Fatalf("revoked controller recovery exposed a result: %+v, %v", hidden, err)
 	}
 	authority.deny = false
+	two.routed = &RoutedSlotConfig{}
+	if hidden, err := two.RecoverExisting(ctx, request); !errors.Is(err, ErrDenied) || hidden != nil {
+		t.Fatalf("ordinary recovery reached a routed workload: %+v, %v", hidden, err)
+	}
+	two.routed = nil
+	backend.beforeRead = func() { authority.deny = true }
+	if hidden, err := two.RecoverExisting(ctx, request); !errors.Is(err, ErrDenied) || hidden != nil {
+		t.Fatalf("revocation after native read exposed an outcome: %+v, %v", hidden, err)
+	}
+	backend.beforeRead = nil
+	authority.deny = false
+	if _, err := two.Observe(ctx, pair); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("revoked recovery settled the pending command: %v", err)
+	}
 	committed, err := two.RecoverExisting(ctx, request)
 	if err != nil || committed == nil || committed.State != Committed || committed.Outcome == nil ||
 		*committed.Outcome != backend.state || backend.workloadAttempts != 1 || backend.workloadWrites != 1 || authority.loads != 1 {
@@ -663,6 +677,7 @@ func (a *testFenceAuthority) LoadChange(context.Context, Key, WorkRequest) (Work
 
 type testFenceBackend struct {
 	state            ObjectState
+	beforeRead       func()
 	beforeWorkload   func()
 	loseResponse     bool
 	workloadAttempts int
@@ -689,7 +704,12 @@ func (b *testRetirementBackend) ReadDrain(_ context.Context, expected ObjectStat
 	return b.state, nil
 }
 
-func (b *testFenceBackend) Read(context.Context) (ObjectState, error) { return b.state, nil }
+func (b *testFenceBackend) Read(context.Context) (ObjectState, error) {
+	if b.beforeRead != nil {
+		b.beforeRead()
+	}
+	return b.state, nil
+}
 
 func (b *testFenceBackend) Apply(_ context.Context, plan Patch) error {
 	if plan.Workload != nil {

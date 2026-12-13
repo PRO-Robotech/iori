@@ -148,7 +148,13 @@ func (o *Owner) RecoverExisting(ctx context.Context, request WorkRequest) (*Comm
 	if !request.valid() || request.Retire || request.Deactivate {
 		return nil, ErrInvalid
 	}
-	if err := o.authority.AuthorizeGate(ctx, OpenGate, o.key, request.Pair, request.ControllerIdentity); err != nil {
+	if o.routed != nil {
+		return nil, ErrDenied
+	}
+	authorize := func() error {
+		return o.authority.AuthorizeGate(ctx, OpenGate, o.key, request.Pair, request.ControllerIdentity)
+	}
+	if err := authorize(); err != nil {
 		return nil, err
 	}
 	current, err := o.read(ctx, request.ID)
@@ -164,16 +170,19 @@ func (o *Owner) RecoverExisting(ctx context.Context, request WorkRequest) (*Comm
 		if fence.Pending != nil && fence.Pending.ID == request.ID {
 			return nil, ErrUnavailable
 		}
-		return nil, nil
+		return nil, authorize()
 	}
 	if err := o.validateReplay(*current.Command, request); err != nil {
 		return nil, err
 	}
 	switch current.Command.State {
 	case Committed, Stopped:
+		if err := authorize(); err != nil {
+			return nil, err
+		}
 		return current.Command, nil
 	case Reserved:
-		terminal, err := o.settleReservation(ctx, current)
+		terminal, err := o.settleReservation(ctx, current, authorize)
 		if err != nil {
 			return nil, err
 		}
@@ -212,10 +221,10 @@ func (o *Owner) replay(ctx context.Context, command Command, request WorkRequest
 	if current.Command.State != Reserved {
 		return *current.Command, nil
 	}
-	return o.settleReservation(ctx, current)
+	return o.settleReservation(ctx, current, nil)
 }
 
-func (o *Owner) settleReservation(ctx context.Context, current Snapshot) (Command, error) {
+func (o *Owner) settleReservation(ctx context.Context, current Snapshot, authorize func() error) (Command, error) {
 	fence := *current.Fence
 	if fence.Pending == nil || fence.State != Open || !sameJournalCommand(fence.Pending, current.Command) {
 		return Command{}, ErrUnavailable
@@ -227,6 +236,11 @@ func (o *Owner) settleReservation(ctx context.Context, current Snapshot) (Comman
 	terminal, err := o.commandOutcome(ctx, fence.Pending, observed)
 	if err != nil {
 		return Command{}, err
+	}
+	if authorize != nil {
+		if err := authorize(); err != nil {
+			return Command{}, err
+		}
 	}
 	fence.LastCommand, fence.Pending = observed.Command, nil
 	result, err := o.commit(ctx, fence.Sequence, fence, terminal)
