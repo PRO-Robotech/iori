@@ -44,6 +44,9 @@ type Enrollment struct {
 	Binding        string
 	Owners         []Owner
 	ActiveRevision ActiveRevisionReconciler
+	// StatusReporter submits observations for the explicitly enrolled Job
+	// cycle over the private Iori connection.
+	StatusReporter StatusReporter
 	// RecoverWorkloads can settle a previously submitted ordinary command by
 	// reading the native outcome. It must never initiate a native mutation.
 	RecoverWorkloads func(context.Context, *ioriv1.ControllerTarget, Enrollment) (bool, error)
@@ -334,6 +337,11 @@ func (c *Controller) reconcile(ctx context.Context, enrollment Enrollment) (pair
 		if err := c.recheck(openCtx, enrollment, current); err != nil {
 			return p, false, err
 		}
+		if current.mode == pendingMode && enrollment.StatusReporter != nil {
+			if err := c.journal.prepareStatusGeneration(openCtx, enrollment, current); err != nil {
+				return p, false, err
+			}
+		}
 		if !saved.ReportStarted {
 			saved.ReportStarted = true
 			if err := c.journal.save(enrollment, saved); err != nil {
@@ -495,19 +503,17 @@ func (c *Controller) applyActiveRevision(ctx context.Context, enrollment Enrollm
 	if fresh.target.GetCurrent().GetSpec() == nil {
 		return errTargetChanged
 	}
-	_, jobErr := reconcileJobs(ctx, fresh.target, enrollment)
-	if enrollment.ActiveRevision == nil {
-		return jobErr
-	}
+	outcomes, jobErr := reconcileJobs(ctx, fresh.target, enrollment)
 	if err := ctx.Err(); err != nil {
 		return errors.Join(jobErr, err)
 	}
-	enrollment.Owners = slices.Clone(enrollment.Owners)
-	workloadErr := enrollment.ActiveRevision(ctx, proto.CloneOf(fresh.target), enrollment)
-	if jobErr == nil {
-		return workloadErr
+	var workloadErr error
+	if enrollment.ActiveRevision != nil {
+		enrollment.Owners = slices.Clone(enrollment.Owners)
+		workloadErr = enrollment.ActiveRevision(ctx, proto.CloneOf(fresh.target), enrollment)
 	}
-	return errors.Join(jobErr, workloadErr)
+	reportErr := c.reportJobObservations(ctx, enrollment, fresh, outcomes)
+	return errors.Join(jobErr, workloadErr, reportErr)
 }
 
 func (c *Controller) collect(ctx context.Context, enrollment Enrollment, current snapshot, entry *journalEntry) error {

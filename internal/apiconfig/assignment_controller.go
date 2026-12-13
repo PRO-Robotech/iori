@@ -117,6 +117,11 @@ func OpenAssignmentController(path string) (*assignmentcontroller.Controller, ti
 	}
 	for i := range enrollments {
 		if slices.ContainsFunc(enrollments[i].Owners, func(owner assignmentcontroller.Owner) bool {
+			return owner.JobComponentID != ""
+		}) {
+			enrollments[i].StatusReporter = reporter
+		}
+		if slices.ContainsFunc(enrollments[i].Owners, func(owner assignmentcontroller.Owner) bool {
 			return owner.OrdinaryWorkloadComponentID != ""
 		}) {
 			enrollments[i].ActiveRevision = journal.ReconcileOrdinaryWorkloads
