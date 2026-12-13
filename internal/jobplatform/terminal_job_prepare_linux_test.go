@@ -64,7 +64,7 @@ func TestConfirmTerminalJobPrepareRequiresNodeAndOriginalPlan(t *testing.T) {
 	}{
 		{name: "verified exact issuance"},
 		{name: "receipt belongs to another attempt", alter: func(_ *TerminalJobLineage, _ *kubeobserve.TerminalContainerExec, r *jobissuance.Receipt) {
-			r.Digest = "sha256:" + strings.Repeat("b", 64)
+			r.Digest = "sha256:" + strings.Repeat("f", 64)
 		}},
 		{name: "different native Job", alter: func(_ *TerminalJobLineage, p *kubeobserve.TerminalContainerExec, _ *jobissuance.Receipt) {
 			p.JobUID = terminalPodUID
