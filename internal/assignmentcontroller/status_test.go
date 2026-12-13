@@ -120,6 +120,62 @@ func TestRoutedStatusReplaysFrozenReportBeforeAnotherObservation(t *testing.T) {
 	}
 }
 
+func TestRoutedStatusReportsAcceptingSuccessorAndExactJobOutcome(t *testing.T) {
+	f := newRoutedStatusFixtureSlot(t, 3, 3, true, nil)
+	attachOpenJobs(t, f.fixture)
+	const runKey = "Run.v1"
+	web := proto.CloneOf(f.live.GetCurrent().GetSpec().GetComponents()[0])
+	definition := setJobDeclaration(t, f.live, runKey, web)
+	f.enrollment.RoutedStatus = &f.profile
+	at := f.query.ObservedAt
+	calls := 0
+	f.enrollment.StatusReporter = statusReportFunc(func(_ context.Context, request *ioriv1.ReportStatusRequest, _ string) (*operation.Operation, error) {
+		calls++
+		report := request.GetReport()
+		web := routedReportComponent(t, report, f.query.ComponentID)
+		job := routedReportComponent(t, report, "migrate")
+		if !report.GetObservedAt().AsTime().Equal(at) || web.GetState() != "ready" || len(web.GetReadyInstances()) != 3 ||
+			len(web.GetRoute().GetActiveDestinations()) != 3 || report.GetAssignmentGeneration() != f.query.Scope.AssignmentGeneration ||
+			report.GetSpecRevision() != f.query.Scope.SpecRevision || job.GetState() != "succeeded" || job.GetRunKey() != runKey ||
+			job.GetRunDefinitionDigest() != definition || job.GetExecutionEvidenceRef() != "confirmed-job" {
+			t.Fatalf("incomplete successor report: %v", report)
+		}
+		return statusReply(t, f.fixture, request, at.Add(time.Millisecond), store.ResultAccepted, nil), nil
+	})
+	f.restart()
+	active, err := f.controller.readTarget(t.Context(), f.enrollment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := active
+	pending.mode = pendingMode
+	pending.target = proto.CloneOf(active.target)
+	pending.target.Target.Mode = pendingMode
+	if err := f.journal.prepareStatusGeneration(t.Context(), f.enrollment, pending); err != nil {
+		t.Fatal(err)
+	}
+	outcome := JobOutcome{Scope: f.enrollment.Owners[0].Scope, AssignmentGeneration: active.pair.Generation,
+		SpecRevision: active.pair.Revision, ProtectedTargetsDigest: active.pair.Digest,
+		ComponentID: "migrate", RunKey: runKey, RunDefinitionDigest: definition, State: "succeeded",
+		ExecutionEvidenceRef: "confirmed-job", ImageDigest: testWorkloadDigest("a"), RuntimeImageDigest: testWorkloadDigest("b"),
+		CompletedAt: at.Add(-time.Millisecond)}
+	err = f.controller.reportObservations(t.Context(), f.enrollment, active, []JobOutcome{outcome})
+	if err != nil || calls != 1 || f.routeReads != 2 || f.snapshotReads != 1 {
+		t.Fatalf("successor report calls = %d, route reads = %d, snapshot reads = %d, error = %v", calls, f.routeReads, f.snapshotReads, err)
+	}
+}
+
+func routedReportComponent(t *testing.T, report *ioriv1.StatusReport, id string) *ioriv1.ComponentObservation {
+	t.Helper()
+	for _, component := range report.GetComponents() {
+		if component.GetComponentId() == id {
+			return component
+		}
+	}
+	t.Fatalf("report did not include component %s", id)
+	return nil
+}
+
 func TestRoutedStatusReportsConfirmedFailedJobWhenHTTPSIsUnavailable(t *testing.T) {
 	f := newRoutedStatusFixture(t, 3, 2, nil)
 	attachOpenJobs(t, f.fixture)

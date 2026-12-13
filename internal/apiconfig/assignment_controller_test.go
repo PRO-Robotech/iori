@@ -18,7 +18,8 @@ func TestAssignmentControllerDecodesRoutedBootstrap(t *testing.T) {
 		"successor":{"targetId":"slot-b","sampler":{"origin":"https://slot-b.example","peerUri":"spiffe://iori.example/sampler-b"},
 		"nativeSampler":{"origin":"https://native-b.example","peerUri":"spiffe://iori.example/native-b"}},
 		"status":{"endpoint":"https://app.example/ready","capture":{"origin":"https://capture.example","peerUri":"spiffe://iori.example/capture"},
-		"readback":{"origin":"https://readback.example","peerUri":"spiffe://iori.example/readback"}}
+		"readback":{"origin":"https://readback.example","peerUri":"spiffe://iori.example/readback"},
+		"successorReadback":{"origin":"https://readback-b.example","peerUri":"spiffe://iori.example/readback-b"}}
 	}}]}`
 	var cfg assignmentControllerConfig
 	if err := decodeStrictJSON([]byte(input), &cfg, "assignment controller configuration"); err != nil {
@@ -34,7 +35,8 @@ func TestAssignmentControllerDecodesRoutedBootstrap(t *testing.T) {
 		routed.Successor.Sampler.PeerURI != "spiffe://iori.example/sampler-b" ||
 		routed.Successor.NativeSampler.Origin != "https://native-b.example" ||
 		routed.Status == nil || routed.Status.Endpoint != "https://app.example/ready" ||
-		routed.Status.Capture.Origin != "https://capture.example" || routed.Status.Readback.Origin != "https://readback.example" {
+		routed.Status.Capture.Origin != "https://capture.example" || routed.Status.Readback.Origin != "https://readback.example" ||
+		routed.Status.SuccessorReadback == nil || routed.Status.SuccessorReadback.PeerURI != "spiffe://iori.example/readback-b" {
 		t.Fatalf("routed configuration differs from the enrollment: %+v", routed)
 	}
 	wrongCase := strings.Replace(input, "deploymentUid", "deploymentUID", 1)
@@ -44,5 +46,9 @@ func TestAssignmentControllerDecodesRoutedBootstrap(t *testing.T) {
 	wrongCase = strings.Replace(input, `"successor":{"targetId"`, `"successor":{"targetID"`, 1)
 	if err := decodeStrictJSON([]byte(wrongCase), &cfg, "assignment controller configuration"); err == nil {
 		t.Fatal("strict enrollment accepted a different successor slot wire property")
+	}
+	wrongCase = strings.Replace(input, "successorReadback", "successorReadBack", 1)
+	if err := decodeStrictJSON([]byte(wrongCase), &cfg, "assignment controller configuration"); err == nil {
+		t.Fatal("strict enrollment accepted a different successor readback wire property")
 	}
 }

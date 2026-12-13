@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
+	"strconv"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -27,10 +29,11 @@ var errRoutedStatusEvidence = errors.New("routed status requires matching HTTPS 
 // RoutedStatusProfile reads the owner's HTTPS capture and the bound workload
 // snapshot published by the installed routed sampler.
 type RoutedStatusProfile struct {
-	EvidenceTargetID string
-	Endpoint         string
-	Capture          rolloutbridge.ActiveRouteCapturer
-	Readback         rolloutsampler.RuntimeReader
+	EvidenceTargetID  string
+	Endpoint          string
+	Capture           rolloutbridge.ActiveRouteCapturer
+	Readback          rolloutsampler.RuntimeReader
+	SuccessorReadback rolloutsampler.RuntimeReader
 }
 
 type routedStatusSampler interface {
@@ -46,8 +49,7 @@ func (p RoutedStatusProfile) collect(ctx context.Context, target *ioriv1.Control
 	if err != nil {
 		return time.Time{}, nil, err
 	}
-	sampler, supported := b.Sampler.(routedStatusSampler)
-	if !supported || intent.Pair.Revision == 0 {
+	if intent.Pair.Revision == 0 {
 		return time.Time{}, nil, errRoutedStatusEvidence
 	}
 	components := target.GetCurrent().GetSpec().GetComponents()
@@ -65,8 +67,32 @@ func (p RoutedStatusProfile) collect(ctx context.Context, target *ioriv1.Control
 
 	fence := routeledger.Fence{Generation: intent.Pair.Generation, Revision: intent.Pair.Revision,
 		TargetsDigest: intent.Pair.Digest, ControllerID: b.route.ControllerID}
+	opening, err := b.readRollout(ctx, intent.Pair)
+	if err != nil {
+		return time.Time{}, nil, fmt.Errorf("read active route before observation: %w", err)
+	}
+	active := slices.IndexFunc(opening.Slots, func(slot rolloutSlot) bool { return *slot.Accepting })
+	if active < 0 {
+		return time.Time{}, nil, errRoutedStatusEvidence
+	}
+	slot := opening.Slots[active]
+	if slot.Edit == nil || slot.Edit.Pair != intent.Pair || slot.Edit.ControllerID != fence.ControllerID ||
+		slot.Result != routeledger.SlotApplied {
+		return time.Time{}, nil, errRoutedStatusEvidence
+	}
+	configuredSampler, readback := b.Sampler, p.Readback
+	if active != b.chosen {
+		if b.Successor == nil || slot.TargetID != b.Successor.TargetID || p.SuccessorReadback == nil {
+			return time.Time{}, nil, errRoutedStatusEvidence
+		}
+		configuredSampler, readback = b.Successor.Sampler, p.SuccessorReadback
+	}
+	sampler, supported := configuredSampler.(routedStatusSampler)
+	if !supported {
+		return time.Time{}, nil, errRoutedStatusEvidence
+	}
 	observed, err := sampler.ObserveStatus(ctx, p.Capture, rolloutbridge.CoordinatedSampleRequest{
-		Scope: b.scope, ComponentID: b.ComponentID, WorkloadTargetID: b.BootstrapTargetID,
+		Scope: b.scope, ComponentID: b.ComponentID, WorkloadTargetID: slot.TargetID,
 		Sampling: rolloutsampler.Request{Fence: fence, ProtectedTargets: targets(enrollment), Replicas: intent.Replicas},
 	})
 	if err != nil {
@@ -75,10 +101,19 @@ func (p RoutedStatusProfile) collect(ctx context.Context, target *ioriv1.Control
 	at := observed.ObservedAt.UTC()
 	route, workload := observed.Route.Route, observed.Workload
 	if at.Unix() <= 0 || !at.Equal(at.Truncate(time.Millisecond)) ||
+		at.After(time.Now().Add(statusevidence.MaxFutureSkew)) ||
 		route == nil || route.Endpoint != p.Endpoint || at.Before(observed.Route.ValidFrom) || at.After(observed.Route.ValidThrough) ||
+		route.EdgeConfigVersion != "edge-"+strconv.FormatInt(opening.EdgeVersion, 10) ||
 		!workload.Selection.ObservedAt.Equal(at) || !jwsv1.ValidID(workload.SnapshotID) ||
 		len(workload.Selection.InstanceIDs) > int(intent.Replicas) {
 		return time.Time{}, nil, errRoutedStatusEvidence
+	}
+	// The captured point must still be fresh after independent readback and
+	// the closing route-owner read. The coordinated sampler bounds capture.
+	readCtx, cancel := context.WithDeadline(ctx, at.Add(routeledger.PoolObservationLifetime))
+	defer cancel()
+	if err := readCtx.Err(); err != nil {
+		return time.Time{}, nil, err
 	}
 	selection, err := effectreadback.CanonicalWorkloadSelection(effectreadback.WorkloadSelection{
 		InstallationID: b.scope.InstallationID, TargetID: p.EvidenceTargetID, ComponentID: b.ComponentID,
@@ -89,16 +124,16 @@ func (p RoutedStatusProfile) collect(ctx context.Context, target *ioriv1.Control
 	if err != nil {
 		return time.Time{}, nil, errRoutedStatusEvidence
 	}
-	snapshot, err := p.Readback.ReadWorkloadSnapshot(ctx, effectreadback.WorkloadSnapshotQuery{
+	snapshot, err := readback.ReadWorkloadSnapshot(readCtx, effectreadback.WorkloadSnapshotQuery{
 		WorkloadSelection: selection, ObservedAt: at,
 	})
 	if err != nil {
 		return time.Time{}, nil, fmt.Errorf("read bound workload snapshot: %w", err)
 	}
-	if err := ctx.Err(); err != nil {
+	if err := readCtx.Err(); err != nil {
 		return time.Time{}, nil, err
 	}
-	instances, err := routedStatusInstances(snapshot, workload.SnapshotID, selection, at, b.Slots[b.chosen], intent, component, image.Digest)
+	instances, err := routedStatusInstances(snapshot, workload.SnapshotID, selection, at, slot, intent, component, image.Digest)
 	if err != nil {
 		return time.Time{}, nil, err
 	}
@@ -106,18 +141,32 @@ func (p RoutedStatusProfile) collect(ctx context.Context, target *ioriv1.Control
 	if err != nil {
 		return time.Time{}, nil, err
 	}
+	closing, err := b.readRollout(readCtx, intent.Pair)
+	if err != nil {
+		return time.Time{}, nil, fmt.Errorf("read active route after observation: %w", err)
+	}
+	if err := readCtx.Err(); err != nil {
+		return time.Time{}, nil, err
+	}
+	confirmed := closing.Slots[active]
+	if closing.EdgeVersion != opening.EdgeVersion || closing.PoolCommandID != opening.PoolCommandID ||
+		!*confirmed.Accepting || confirmed.Epoch != slot.Epoch || confirmed.Edit == nil || *confirmed.Edit != *slot.Edit ||
+		confirmed.Result != slot.Result || confirmed.SettledAt != slot.SettledAt {
+		return time.Time{}, nil, errRoutedStatusEvidence
+	}
 	row := &ioriv1.ComponentObservation{ComponentId: b.ComponentID, Kind: "web", State: "pending", Route: claim}
 	for _, instance := range instances {
 		row.ReadyInstances = append(row.ReadyInstances, routedInstanceClaim(instance))
 	}
-	if allDestinationsReady && len(instances) == int(intent.Replicas) {
+	if allDestinationsReady && len(instances) == int(intent.Replicas) &&
+		opening.Slots[1-active].InFlight == 0 && closing.Slots[1-active].InFlight == 0 {
 		row.State = "ready"
 	}
 	return at, row, nil
 }
 
 func routedStatusInstances(snapshot *effectreadback.WorkloadSnapshot, snapshotID string, selection effectreadback.WorkloadSelection,
-	at time.Time, slot RoutedBootstrapSlot, intent routedIntent, component *ioriv1.ComponentSpec, image string) ([]statusevidence.Instance, error) {
+	at time.Time, slot rolloutSlot, intent routedIntent, component *ioriv1.ComponentSpec, image string) ([]statusevidence.Instance, error) {
 	if snapshot == nil || snapshot.SnapshotID != snapshotID ||
 		!snapshot.ValidFrom.Equal(at) || !snapshot.ValidThrough.Equal(at) {
 		return nil, errRoutedStatusEvidence
@@ -129,7 +178,7 @@ func routedStatusInstances(snapshot *effectreadback.WorkloadSnapshot, snapshotID
 		return nil, errRoutedStatusEvidence
 	}
 	instances, slotEpoch, err := bound.InstanceEvidence()
-	if err != nil || slotEpoch <= 0 {
+	if err != nil || slotEpoch != slot.Epoch {
 		return nil, errRoutedStatusEvidence
 	}
 	for _, instance := range instances {
@@ -149,7 +198,8 @@ func routedStatusRoute(evidence statusevidence.ReadEvidence, instances []statuse
 	image string) (*ioriv1.RouteEvidence, bool, error) {
 	route := evidence.Route
 	probe := route.Probe
-	if probe == nil || probe.SnapshotID != evidence.SnapshotID {
+	if probe == nil || probe.SnapshotID != evidence.SnapshotID || probe.EdgeConfigVersion != route.EdgeConfigVersion ||
+		!probe.TLSVerified || probe.HTTPStatus < http.StatusOK || probe.HTTPStatus >= http.StatusMultipleChoices {
 		return nil, false, errRoutedStatusEvidence
 	}
 	claim := &ioriv1.RouteEvidence{
@@ -163,7 +213,9 @@ func routedStatusRoute(evidence statusevidence.ReadEvidence, instances []statuse
 	allReady := true
 	for _, destination := range route.Destinations {
 		instance := destination.Instance
-		if instance == nil || instance.Generation <= 0 || instance.Generation > intent.Pair.Generation ||
+		if instance == nil || instance.Backend != destination.Backend || destination.InFlight < 0 ||
+			(!destination.Accepting && destination.InFlight == 0) ||
+			instance.Generation <= 0 || instance.Generation > intent.Pair.Generation ||
 			instance.Revision <= 0 || instance.Revision > intent.Pair.Revision ||
 			!digestPattern.MatchString(instance.AppliedFingerprint) ||
 			!statusevidence.ValidRuntimeImage(instance.ImageDigest, instance.RuntimeImageDigest, instance.RuntimeImageVerified) ||
@@ -171,6 +223,9 @@ func routedStatusRoute(evidence statusevidence.ReadEvidence, instances []statuse
 			return nil, false, errRoutedStatusEvidence
 		}
 		ready, matched := byUID[instance.InstanceID]
+		if destination.Accepting && !matched {
+			return nil, false, errRoutedStatusEvidence
+		}
 		if matched && (ready.Backend != instance.Backend || ready.Generation != instance.Generation ||
 			ready.Revision != instance.Revision || ready.ImageDigest != instance.ImageDigest ||
 			ready.RuntimeImageDigest != instance.RuntimeImageDigest || ready.AppliedFingerprint != instance.AppliedFingerprint) {

@@ -74,9 +74,10 @@ type assignmentControllerNativeSampler struct {
 }
 
 type assignmentControllerRoutedStatus struct {
-	Endpoint string    `json:"endpoint"`
-	Capture  ReadOwner `json:"capture"`
-	Readback ReadOwner `json:"readback"`
+	Endpoint          string     `json:"endpoint"`
+	Capture           ReadOwner  `json:"capture"`
+	Readback          ReadOwner  `json:"readback"`
+	SuccessorReadback *ReadOwner `json:"successorReadback,omitempty"`
 }
 
 type assignmentControllerOwner struct {
@@ -316,6 +317,23 @@ func (cfg assignmentControllerConfig) loadEnrollments(iori controllerEndpointPin
 					}
 					enrollment.RoutedStatus = &assignmentcontroller.RoutedStatusProfile{
 						EvidenceTargetID: native.EvidenceTargetID, Endpoint: observed.Endpoint, Capture: capture, Readback: readback,
+					}
+					if observed.SuccessorReadback != nil {
+						if bootstrap.Successor == nil {
+							return nil, errors.New("routed successor readback requires a configured successor slot")
+						}
+						trust, pin, err := loadControllerEndpoint(*observed.SuccessorReadback, min(cfg.Timeout.Value(), 3*time.Second))
+						if err != nil {
+							return nil, err
+						}
+						if !claimControllerEndpoint(pin, origins, identities) {
+							return nil, errors.New("routed successor readback requires a distinct pinned endpoint and mTLS identities")
+						}
+						enrollment.RoutedStatus.SuccessorReadback, err = effectreadback.NewWorkloadSnapshotClient(
+							cfg.InstallationID, native.EvidenceTargetID, trust)
+						if err != nil {
+							return nil, err
+						}
 					}
 				}
 			}
