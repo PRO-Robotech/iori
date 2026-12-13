@@ -95,8 +95,10 @@ type Service struct {
 	assignments   *assignments
 	barriers      *assignmentBarriers
 	statuses      *statusReports
-	vault         *vaultResources
-	requestQuota  RequestQuota
+
+	applicationMetrics ApplicationMetricsReader
+	vault              *vaultResources
+	requestQuota       RequestQuota
 }
 
 func New(repo Repository, authority access.Authority, registration Registration, manifests ManifestChecker, keys *PreconditionKeys, rules SpecRules) (*Service, error) {

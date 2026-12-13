@@ -11,6 +11,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
+	"github.com/PRO-Robotech/iori/internal/appmetrics"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/regproof"
 	"github.com/PRO-Robotech/iori/internal/service"
@@ -28,6 +29,20 @@ type RuntimeConfig struct {
 	TrustedBuildTransition *TrustedBuildTransition           `json:"trustedBuildTransition,omitempty"`
 	ScopedObservation      *scopedObservationAPIConfig       `json:"scopedObservation,omitempty"`
 	DatabaseRequests       []apiruntime.DatabaseRequestOffer `json:"databaseRequests,omitempty"`
+	ApplicationMetrics     *applicationMetricsConfig         `json:"applicationMetrics,omitempty"`
+}
+
+type applicationMetricsConfig struct {
+	QueryRangeURL string `json:"queryRangeUrl"`
+	TLS           MTLS   `json:"tls"`
+}
+
+func (c applicationMetricsConfig) load() (*appmetrics.Client, error) {
+	credentials, err := c.TLS.Load()
+	if err != nil {
+		return nil, err
+	}
+	return appmetrics.New(c.QueryRangeURL, credentials)
 }
 
 type KanameAdmission struct {
@@ -143,6 +158,11 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 	}
 	runtime := c.Runtime
 	result.DatabaseRequests = runtime.DatabaseRequests
+	if runtime.ApplicationMetrics != nil {
+		if result.ApplicationMetrics, err = runtime.ApplicationMetrics.load(); err != nil {
+			return apiruntime.Config{}, fmt.Errorf("load runtime.applicationMetrics: %w", err)
+		}
+	}
 	if runtime.KanameIssuer == "" || runtime.PublicKaname.Audience == "" || runtime.PrivateKaname.Audience == "" ||
 		runtime.PublicKaname.Audience == runtime.PrivateKaname.Audience || runtime.PrivateKaname.PortalClientID != "" ||
 		len(runtime.PrivateKaname.ServiceAccountClients) == 0 {

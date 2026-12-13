@@ -2,7 +2,7 @@ openapi: 3.1.1
 info:
   title: Iori Public API
   version: 1.0.0
-  description: 27 публичных HTTP/JSON операций Iori по protobuf-привязкам. Четыре внутренних RPC и общий OperationService
+  description: 27 публичных HTTP/JSON операций Iori по protobuf-привязкам и отдельный HTTP-запрос метрик приложения. Четыре внутренних RPC и общий OperationService
     перечислены отдельно. Приложения принадлежат нативным Project Kaname. Каждый вызов Vault для секрета или конфигурации
     использует краткоживущее полномочие проверенного инициатора на точное действие, объект и версию.
 servers:
@@ -708,6 +708,83 @@ paths:
           $ref: '#/components/responses/Status429'
         '500':
           $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /environments/{environment_id}/metrics:
+    get:
+      operationId: ApplicationMetrics_Read
+      summary: Прочитать агрегированные HTTP-метрики приложения в окружении
+      description: Доступно при настроенном приватном соединении с VictoriaMetrics. Для запроса требуется readRevisionStatus на точном зарегистрированном окружении. Iori получает четыре идентификатора из подтверждённого адреса окружения и проверяет доступ повторно перед ответом. Временной диапазон задаётся в секундах Unix UTC. Начало должно предшествовать концу, находиться в пределах последних семи суток, а диапазон ограничен 24 часами и 1441 точкой. Пустой ряд означает отсутствие наблюдений.
+      x-iori-http-only: true
+      x-kaname-action: readRevisionStatus
+      x-kaname-permission: iori.environments.getRevisionStatus
+      x-kaname-resource: iori_environment
+      x-authz-lane: scope_filtered
+      parameters:
+      - $ref: '#/components/parameters/environment_id'
+      - name: metric
+        in: query
+        required: true
+        description: Запросы в секунду по совпавшему HTTPRoute или только его ответы 5xx. Скорость вычисляется за пять минут.
+        schema:
+          type: string
+          enum: [request-rate, http-5xx-rate]
+      - name: start
+        in: query
+        required: true
+        schema: {type: integer, format: int64, minimum: 1}
+      - name: end
+        in: query
+        required: true
+        schema: {type: integer, format: int64, minimum: 1}
+      - name: step
+        in: query
+        required: true
+        description: Шаг измерений в секундах.
+        schema: {type: integer, minimum: 15, maximum: 3600}
+      responses:
+        '200':
+          description: Один агрегированный временной ряд.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [metric, start, end, step, samples]
+                additionalProperties: false
+                properties:
+                  metric: {type: string, enum: [request-rate, http-5xx-rate]}
+                  start: {type: integer, format: int64}
+                  end: {type: integer, format: int64}
+                  step: {type: integer, minimum: 15, maximum: 3600}
+                  samples:
+                    type: array
+                    maxItems: 1441
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [timestamp, value]
+                      properties:
+                        timestamp: {type: integer, format: int64}
+                        value: {type: number, minimum: 0}
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '413':
+          $ref: '#/components/responses/Status413'
+        '415':
+          $ref: '#/components/responses/Status415'
+        '429':
+          $ref: '#/components/responses/Status429'
         '503':
           $ref: '#/components/responses/Status503'
   /environments/{environment_id}/auditEvents:
