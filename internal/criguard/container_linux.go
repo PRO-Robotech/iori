@@ -128,12 +128,8 @@ func (g *Guard) startContainer(ctx context.Context, request *cri.StartContainerR
 func (g *Guard) startAuthorizedContainer(ctx context.Context, request *cri.StartContainerRequest, grant startGrant) (*cri.StartContainerResponse, error) {
 	id := request.GetContainerId()
 	attempt := g.beginExecStart(ctx, grant)
-	var accepted bool
-	if attempt != nil && attempt.terminalOutcome != nil {
-		defer func() {
-			attempt.terminalOutcome <- accepted
-			close(attempt.terminalOutcome)
-		}()
+	if attempt != nil {
+		g.terminalStartOutcome = attempt.terminalOutcome
 	}
 	result, err := mutate(ctx, g, request, g.runtime.StartContainer)
 	grant.execAuthorizedAt = g.finishExecStart(attempt)
@@ -150,7 +146,6 @@ func (g *Guard) startAuthorizedContainer(ctx context.Context, request *cri.Start
 	}
 	grant.started = true
 	g.starts[id] = grant
-	accepted = true
 	return result, nil
 }
 

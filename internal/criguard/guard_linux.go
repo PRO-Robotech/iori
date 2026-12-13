@@ -64,6 +64,8 @@ type Guard struct {
 	starts     map[string]startGrant
 	execMu     sync.Mutex // The hook calls into this slot while the lifecycle is held by Start.
 	execStart  *pendingExecStart
+	// The mutation holds lifecycle from the pending Start through settlement.
+	terminalStartOutcome chan bool
 }
 
 func New(ctx context.Context, config Config) (*Guard, error) {
@@ -227,10 +229,20 @@ func (g *Guard) withLifecycle(ctx context.Context, budget time.Duration, op func
 	}
 	result, err := op(work)
 	if !g.current(work) {
+		g.settleTerminalStart(false)
 		g.retire()
 		return nil, status.Error(codes.Unavailable, "CRI guard epoch unavailable")
 	}
+	g.settleTerminalStart(err == nil)
 	return result, err
+}
+
+func (g *Guard) settleTerminalStart(accepted bool) {
+	if outcome := g.terminalStartOutcome; outcome != nil {
+		g.terminalStartOutcome = nil
+		outcome <- accepted
+		close(outcome)
+	}
 }
 
 func mutate[Request any, Response any](ctx context.Context, g *Guard, request *Request,

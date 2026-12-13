@@ -34,13 +34,15 @@ func (r *terminalStartRuntime) StartContainer(ctx context.Context, _ *cri.StartC
 
 func TestGuardTerminalJobExecStartPublishesTheActualStartVerdict(t *testing.T) {
 	for _, test := range []struct {
-		name    string
-		jobUID  kubeobserve.UID
-		verdict codes.Code
+		name                string
+		jobUID              kubeobserve.UID
+		verdict             codes.Code
+		retireAfterMutation bool
 	}{
-		{"accepted Job", terminalJobTestUID, codes.OK},
-		{"definitively rejected Job", terminalJobTestUID, codes.PermissionDenied},
-		{"ordinary live exec", "", codes.OK},
+		{"accepted Job", terminalJobTestUID, codes.OK, false},
+		{"definitively rejected Job", terminalJobTestUID, codes.PermissionDenied, false},
+		{"successful mutation in a retired epoch", terminalJobTestUID, codes.OK, true},
+		{"ordinary live exec", "", codes.OK, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			upstream := &terminalStartRuntime{start: make(chan func(context.Context) error, 1)}
@@ -67,10 +69,18 @@ func TestGuardTerminalJobExecStartPublishesTheActualStartVerdict(t *testing.T) {
 				return nil
 			}
 			_, err := f.guard.withLifecycle(f.ctx, 3*time.Second, func(work context.Context) (any, error) {
-				return f.guard.startAuthorizedContainer(work, &cri.StartContainerRequest{ContainerId: guardExecContainer}, grant)
+				result, err := f.guard.startAuthorizedContainer(work, &cri.StartContainerRequest{ContainerId: guardExecContainer}, grant)
+				if test.retireAfterMutation {
+					f.guard.cancel()
+				}
+				return result, err
 			})
-			if status.Code(err) != test.verdict {
-				t.Fatalf("Start result = %v, want %s", err, test.verdict)
+			want := test.verdict
+			if test.retireAfterMutation {
+				want = codes.Unavailable
+			}
+			if status.Code(err) != want {
+				t.Fatalf("Start result = %v, want %s", err, want)
 			}
 			var auth kubeobserve.ExecStartAuthorization
 			select {
@@ -86,14 +96,14 @@ func TestGuardTerminalJobExecStartPublishesTheActualStartVerdict(t *testing.T) {
 			}
 			select {
 			case accepted, ok := <-auth.TerminalOutcome:
-				if !ok || accepted != (test.verdict == codes.OK) {
-					t.Fatalf("terminal accepted = %v, ok = %v, want Start status %v", accepted, ok, test.verdict)
+				if !ok || accepted != (want == codes.OK) {
+					t.Fatalf("terminal accepted = %v, ok = %v, want Start status %v", accepted, ok, want)
 				}
 			case <-f.ctx.Done():
 				t.Fatal("Start verdict unavailable")
 			}
-			if !f.guard.journal.Active() {
-				t.Fatal("terminal Start verdict changed the healthy runtime epoch")
+			if f.guard.journal.Active() == test.retireAfterMutation {
+				t.Fatal("terminal Start verdict did not follow the guard epoch")
 			}
 		})
 	}
