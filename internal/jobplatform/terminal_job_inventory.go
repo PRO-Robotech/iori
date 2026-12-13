@@ -54,7 +54,7 @@ func (r *TerminalJobLineageReader) ObserveInventory(ctx context.Context, ticket 
 	}
 	var fenceDispatch *kubeobserve.JobFenceCreateAuditEvidence
 	if r.fenceAudit != nil && entry.FenceClaimed {
-		fenceDispatch, err = r.fenceAudit.confirmRunCollision(ctx, entry)
+		fenceDispatch, err = r.fenceAudit.confirmRetainedRun(ctx, entry)
 		if err != nil {
 			return nil, err
 		}

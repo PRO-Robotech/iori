@@ -41,7 +41,7 @@ func newTerminalJobFenceAudit(kube kubeobserve.PodProvenanceConfig, cfg Terminal
 		writerUID: cfg.WriterUID, webhook: cfg.WebhookName}, nil
 }
 
-func (v *terminalJobFenceAudit) confirmRunCollision(ctx context.Context, entry jobledger.Entry) (*kubeobserve.JobFenceCreateAuditEvidence, error) {
+func (v *terminalJobFenceAudit) confirmRetainedRun(ctx context.Context, entry jobledger.Entry) (*kubeobserve.JobFenceCreateAuditEvidence, error) {
 	if !entry.HasAuditableFenceDispatch() {
 		return nil, jobledger.ErrUnavailable
 	}
@@ -51,7 +51,7 @@ func (v *terminalJobFenceAudit) confirmRunCollision(ctx context.Context, entry j
 		AuditID: entry.FenceDispatch.AuditID, Writer: v.writer, WriterUID: v.writerUID, WebhookName: v.webhook,
 		Retained: kubeobserve.JobObject{Kind: kubeobserve.JobKindRun, UID: kubeobserve.UID(entry.Object.UID)},
 	}, v.source)
-	if err != nil || evidence.Result != kubeobserve.JobFenceCreateCollision {
+	if err != nil || (evidence.Result != kubeobserve.JobFenceCreateCollision && evidence.Result != kubeobserve.JobFenceCreateDeniedRetainedRun) {
 		return nil, jobledger.ErrUnavailable
 	}
 	return &evidence, nil

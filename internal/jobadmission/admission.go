@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/jobledger"
-	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/distribution/reference"
 )
@@ -58,6 +57,12 @@ type ActivationReader interface {
 // deletion. A mismatch returns jobledger.ErrDenied.
 type NamespaceVerifier interface {
 	VerifyNamespace(context.Context, jobledger.Slot) error
+}
+
+// retainedJobReader is the installed Kubernetes backend's read-only view
+// of a protected Job in the pinned namespace lifetime.
+type retainedJobReader interface {
+	Read(context.Context, jobledger.Ticket) (jobledger.Physical, error)
 }
 
 // RunTemplateVerifier checks the complete post-mutation PodTemplate against
@@ -220,28 +225,25 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "admission request expired", http.StatusRequestTimeout)
 		return
 	}
-	out := response{UID: in.Request.UID, Allowed: rejected == nil, Status: rejected}
-	if out.Allowed && audit != "" {
-		out.AuditAnnotations = map[string]string{kubeobserve.JobFenceCreateAuditAnnotation: audit}
-	}
+	out := response{UID: in.Request.UID, Allowed: rejected == nil, Status: rejected, AuditAnnotations: audit}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(review{APIVersion: reviewVersion, Kind: "AdmissionReview", Response: &out})
 }
 
-func (h *handler) evaluate(ctx context.Context, req request) (string, *status) {
+func (h *handler) evaluate(ctx context.Context, req request) (map[string]string, *status) {
 	switch {
 	case req.RequestKind != nil && *req.RequestKind != req.Kind,
 		req.RequestRes != nil && *req.RequestRes != req.Resource,
 		req.RequestSub != "" && req.RequestSub != req.SubResource:
-		return "", badRequest("converted admission operation")
+		return nil, badRequest("converted admission operation")
 	case req.Kind == (groupVersionKind{"batch", "v1", "Job"}) &&
 		req.Resource == (groupVersionResource{"batch", "v1", "jobs"}):
 		return h.validateJob(ctx, req)
 	case req.Kind == (groupVersionKind{"", "v1", "Namespace"}) &&
 		req.Resource == (groupVersionResource{"", "v1", "namespaces"}):
-		return "", h.validateNamespace(req)
+		return nil, h.validateNamespace(req)
 	default:
-		return "", badRequest("unsupported admission resource")
+		return nil, badRequest("unsupported admission resource")
 	}
 }
 

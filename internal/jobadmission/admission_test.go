@@ -35,11 +35,14 @@ type evidence struct {
 	namespaceErr  error
 	ticketErr     error
 	templateErr   error
+	retainedJob   jobledger.Physical
+	retainedErr   error
 	activation    string
 	activationErr error
 	reservations  int
 	namespaces    int
 	templates     int
+	retainedReads int
 }
 
 func (e *evidence) ReadOpenActivation(_ context.Context, gate jobledger.Gate) (string, error) {
@@ -63,6 +66,14 @@ func (e *evidence) VerifyNamespace(_ context.Context, slot jobledger.Slot) error
 		return jobledger.ErrDenied
 	}
 	return e.namespaceErr
+}
+
+func (e *evidence) Read(_ context.Context, ticket jobledger.Ticket) (jobledger.Physical, error) {
+	e.retainedReads++
+	if e.reservation == nil || ticket != e.reservation.Ticket {
+		return jobledger.Physical{}, jobledger.ErrDenied
+	}
+	return e.retainedJob, e.retainedErr
 }
 
 func (e *evidence) VerifyRunTemplate(_ context.Context, ticket jobledger.Ticket, template json.RawMessage) error {
@@ -209,9 +220,13 @@ func checkReview(t *testing.T, h http.Handler, req document, allowed bool, statu
 		APIVersion string
 		Kind       string
 		Response   struct {
-			UID              string
-			Allowed          bool
-			Status           struct{ Code int }
+			UID     string
+			Allowed bool
+			Status  struct {
+				Code    int
+				Reason  string
+				Message string
+			}
 			AuditAnnotations map[string]string
 		}
 	}
@@ -219,6 +234,10 @@ func checkReview(t *testing.T, h http.Handler, req document, allowed bool, statu
 		review.APIVersion != "admission.k8s.io/v1" || review.Kind != "AdmissionReview" ||
 		review.Response.UID != "review-101" || review.Response.Allowed != allowed || review.Response.Status.Code != status {
 		t.Fatalf("want allowed=%v status=%d, HTTP status %d, body %s", allowed, status, recorder.Code, recorder.Body.String())
+	}
+	if review.Response.AuditAnnotations[kubeobserve.JobFenceCreateDenialAuditAnnotation] != "" &&
+		(review.Response.Status.Reason != "Forbidden" || review.Response.Status.Message != kubeobserve.JobFenceCreateRetainedRunDenialMessage) {
+		t.Fatalf("unexpected audit-bearing denial: %s", recorder.Body.String())
 	}
 	return review.Response.AuditAnnotations
 }
@@ -382,7 +401,7 @@ func TestFenceJobCreateAndStatus(t *testing.T) {
 			}
 			audit := checkReview(t, newTestHandler(t, cfg), jobRequest("CREATE", "", cfg.Writer, fence, nil), tc.status == 0, tc.status)
 			if tc.status == 0 {
-				assertFenceAudit(t, audit, e.reservation.Ticket)
+				assertFenceAudit(t, audit, kubeobserve.JobFenceCreateAuditAnnotation, e.reservation.Ticket, "")
 			} else if len(audit) != 0 {
 				t.Fatalf("denied sentinel produced audit annotations: %v", audit)
 			}
@@ -409,15 +428,18 @@ func TestFenceJobCreateAndStatus(t *testing.T) {
 	checkReview(t, h, jobRequest("UPDATE", "status", cfg.StatusWriter, fence, nativeJob(true)), false, 403)
 }
 
-func assertFenceAudit(t *testing.T, audit map[string]string, ticket jobledger.Ticket) {
+func assertFenceAudit(t *testing.T, audit map[string]string, key string, ticket jobledger.Ticket, retainedUID string) {
 	t.Helper()
 	want := document{
 		"namespace": testNamespace, "namespaceUID": testUID, "name": ticket.Slot.Name,
 		"fenceMarker": ticket.FenceMarker, "candidateUID": testJobUID,
 		"sentinelImage": testImage, "matchLabels": document{"scope": "migration"},
 	}
+	if retainedUID != "" {
+		want["retainedRunUID"] = retainedUID
+	}
 	var got document
-	if len(audit) != 1 || json.Unmarshal([]byte(audit[kubeobserve.JobFenceCreateAuditAnnotation]), &got) != nil || !reflect.DeepEqual(got, want) {
+	if len(audit) != 1 || json.Unmarshal([]byte(audit[key]), &got) != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("expected exact sentinel and API server object UID in audit proof, got %v", audit)
 	}
 }
@@ -439,6 +461,9 @@ func TestFenceCreateAuditRequiresExactLiveContext(t *testing.T) {
 			cfg.Writer.UID = ""
 			r["userInfo"] = cfg.Writer
 		}, 0},
+		{"incoming writer UID without configured UID pin", func(_ document, cfg *Config, _ *evidence) {
+			cfg.Writer.UID = ""
+		}, 403},
 		{"missing request name", func(r document, _ *Config, _ *evidence) { delete(r, "name") }, 0},
 		{"generated name", func(r document, _ *Config, _ *evidence) {
 			objectAt(r, "object", "metadata")["generateName"] = "iori-job-"
@@ -471,6 +496,69 @@ func TestFenceCreateAuditRequiresExactLiveContext(t *testing.T) {
 			tc.change(r, &cfg, e)
 			if audit := checkReview(t, newTestHandler(t, cfg), r, tc.status == 0, tc.status); len(audit) != 0 {
 				t.Fatalf("unexpected audit annotations: %v", audit)
+			}
+		})
+	}
+}
+
+func TestFenceCreateDenialAuditRequiresTheExactRetainedRun(t *testing.T) {
+	const retainedUID = "retained-run-uid"
+	for _, tc := range []struct {
+		name   string
+		change func(document, *Config, *evidence)
+		status int
+		reads  int
+		proof  bool
+	}{
+		{name: "run bound before the fence reached admission", status: 403, reads: 1, proof: true},
+		{name: "historical Boolean claim", change: func(_ document, _ *Config, e *evidence) {
+			e.reservation.FenceDispatch = jobledger.FenceDispatch{}
+		}, status: 403},
+		{name: "unpinned writer UID", change: func(r document, cfg *Config, _ *evidence) {
+			cfg.Writer.UID = ""
+			r["userInfo"] = cfg.Writer
+		}, status: 403},
+		{name: "different writer UID", change: func(r document, cfg *Config, _ *evidence) {
+			r["userInfo"] = Identity{Username: cfg.Writer.Username, UID: "other-writer-uid"}
+		}, status: 403},
+		{name: "run contender", change: func(r document, _ *Config, _ *evidence) {
+			r["object"] = nativeJob(false)
+		}, status: 403},
+		{name: "missing retained UID in ledger", change: func(_ document, _ *Config, e *evidence) {
+			e.reservation.Object.UID = ""
+		}, status: 403},
+		{name: "candidate UID equals retained UID", change: func(_ document, _ *Config, e *evidence) {
+			e.reservation.Object.UID = testJobUID
+			e.retainedJob = e.reservation.Object
+		}, status: 403},
+		{name: "live Job unavailable", change: func(_ document, _ *Config, e *evidence) {
+			e.retainedErr = jobledger.ErrUnavailable
+		}, status: 503, reads: 1},
+		{name: "live retained Job missing", change: func(_ document, _ *Config, e *evidence) {
+			e.retainedErr = jobledger.ErrSlotEmpty
+		}, status: 503, reads: 1},
+		{name: "live Job UID changed", change: func(_ document, _ *Config, e *evidence) {
+			e.retainedJob.UID = "replacement"
+		}, status: 403, reads: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := startFenceEvidence()
+			e.reservation.State = jobledger.Created
+			e.reservation.Object = jobledger.Physical{UID: retainedUID, Kind: jobledger.PhysicalRun}
+			e.retainedJob = e.reservation.Object
+			cfg := testConfig(e)
+			r := jobRequest("CREATE", "", cfg.Writer, nativeJob(true), nil)
+			if tc.change != nil {
+				tc.change(r, &cfg, e)
+			}
+			audit := checkReview(t, newTestHandler(t, cfg), r, false, tc.status)
+			if tc.proof {
+				assertFenceAudit(t, audit, kubeobserve.JobFenceCreateDenialAuditAnnotation, e.reservation.Ticket, retainedUID)
+			} else if len(audit) != 0 {
+				t.Fatalf("unexpected fence denial audit annotations: %v", audit)
+			}
+			if e.retainedReads != tc.reads {
+				t.Fatalf("read retained Job %d times, want %d", e.retainedReads, tc.reads)
 			}
 		})
 	}

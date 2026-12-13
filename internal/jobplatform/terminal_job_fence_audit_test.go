@@ -31,13 +31,18 @@ func TestObserveTerminalJobInventoryJoinsTheDurableFenceDispatch(t *testing.T) {
 		changeClaim func(*terminalLineageFixture)
 		changeAudit func(map[string]any)
 		wantReads   int
-		confirmed   bool
+		deny        bool
+		wantResult  kubeobserve.JobFenceCreateAuditResult
 	}{
-		{name: "retained run won the audited CREATE race", wantReads: 1, confirmed: true},
+		{name: "retained run won the audited CREATE race", wantReads: 1, wantResult: kubeobserve.JobFenceCreateCollision},
+		{name: "run was bound before exact fence admission denial", wantReads: 1, deny: true, wantResult: kubeobserve.JobFenceCreateDeniedRetainedRun},
 		{name: "historical boolean claim has no audit identity", changeClaim: func(f *terminalLineageFixture) {
 			f.entry.FenceDispatch = jobledger.FenceDispatch{}
 		}},
 		{name: "audit belongs to another dispatch", changeAudit: func(event map[string]any) {
+			event["auditID"] = candidateUID
+		}, wantReads: 1},
+		{name: "retained-run denial belongs to a previous dispatch", deny: true, changeAudit: func(event map[string]any) {
 			event["auditID"] = candidateUID
 		}, wantReads: 1},
 		{name: "audit reports timeout rather than native collision", changeAudit: func(event map[string]any) {
@@ -70,6 +75,16 @@ func TestObserveTerminalJobInventoryJoinsTheDurableFenceDispatch(t *testing.T) {
 				annotation := map[string]any{"namespace": ticket.Slot.Namespace, "namespaceUID": ticket.Slot.NamespaceUID,
 					"name": ticket.Slot.Name, "fenceMarker": ticket.FenceMarker, "candidateUID": candidateUID,
 					"sentinelImage": image, "matchLabels": runtime.Labels}
+				annotationKey := kubeobserve.JobFenceCreateAuditAnnotation
+				status := map[string]any{"code": http.StatusConflict, "status": "Failure", "reason": "AlreadyExists",
+					"message": "jobs.batch \"" + ticket.Slot.Name + "\" already exists",
+					"details": map[string]string{"group": "batch", "kind": "jobs", "name": ticket.Slot.Name}}
+				if test.deny {
+					annotationKey = kubeobserve.JobFenceCreateDenialAuditAnnotation
+					annotation["retainedRunUID"] = f.job.UID
+					status = map[string]any{"code": http.StatusForbidden, "status": "Failure", "reason": "Forbidden",
+						"message": "admission webhook \"" + webhook + "\" denied the request: " + kubeobserve.JobFenceCreateRetainedRunDenialMessage}
+				}
 				event := map[string]any{
 					"kind": "Event", "apiVersion": "audit.k8s.io/v1", "level": "Metadata", "stage": "ResponseComplete", "verb": "create",
 					"auditID": auditID, "requestURI": "/apis/batch/v1/namespaces/" + ticket.Slot.Namespace + "/jobs",
@@ -77,10 +92,8 @@ func TestObserveTerminalJobInventoryJoinsTheDurableFenceDispatch(t *testing.T) {
 					"user": map[string]string{"username": writer, "uid": writerUID},
 					"objectRef": map[string]string{"resource": "jobs", "namespace": ticket.Slot.Namespace, "name": ticket.Slot.Name,
 						"apiGroup": "batch", "apiVersion": "v1"},
-					"annotations": map[string]string{webhook + "/" + kubeobserve.JobFenceCreateAuditAnnotation: string(mustJSON(t, annotation))},
-					"responseStatus": map[string]any{"code": http.StatusConflict, "status": "Failure", "reason": "AlreadyExists",
-						"message": "jobs.batch \"" + ticket.Slot.Name + "\" already exists",
-						"details": map[string]string{"group": "batch", "kind": "jobs", "name": ticket.Slot.Name}},
+					"annotations":    map[string]string{webhook + "/" + annotationKey: string(mustJSON(t, annotation))},
+					"responseStatus": status,
 				}
 				if test.changeAudit != nil {
 					test.changeAudit(event)
@@ -94,9 +107,10 @@ func TestObserveTerminalJobInventoryJoinsTheDurableFenceDispatch(t *testing.T) {
 			if reads != test.wantReads {
 				t.Fatalf("read audit %d times, want %d", reads, test.wantReads)
 			}
-			if test.confirmed {
+			if test.wantResult != "" {
 				if err != nil || result == nil || result.FenceDispatch == nil ||
-					result.FenceDispatch.AuditID != auditID || result.FenceDispatch.Retained.UID != f.job.UID {
+					result.FenceDispatch.AuditID != auditID || result.FenceDispatch.Retained.UID != f.job.UID ||
+					result.FenceDispatch.Result != test.wantResult {
 					t.Fatalf("failed to confirm the durable dispatch: %+v, %v", result, err)
 				}
 				return
