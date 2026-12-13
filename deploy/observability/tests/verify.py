@@ -190,6 +190,35 @@ def test_vector(vector, conf, edge, temp):
     print(run(str(vector), "test", str(config_path)), end="")
 
 
+def verify_query_tenant_uniqueness(profile_args, temp):
+    values = yaml.safe_load(VALUES.read_text())
+    front, duplicate = values["routeBindings"][:2]
+    assert front["accountId"] == duplicate["accountId"]
+    duplicate["applicationId"] = front["applicationId"]
+    duplicate["projectId"] = "ipr-other-project"
+    file = temp / "query-tenant.yaml"
+    file.write_text(yaml.safe_dump(values))
+    args = (*profile_args, "-f", str(file), "-f", str(CHART / "values.query-proxy.example.yaml"))
+    render(*args, succeeds=False, error="acc-example/iap-landing has inconsistent Project ownership")
+
+    duplicate["projectId"] = front["projectId"]
+    duplicate["logsTenant"] = front["logsTenant"]
+    assert duplicate["environmentId"] != front["environmentId"]
+    file.write_text(yaml.safe_dump(values))
+    query = next(obj for obj in documents(render(*args))
+                 if obj["kind"] == "ConfigMap" and "envoy.yaml" in obj["data"])
+    config = yaml.safe_load(query["data"]["envoy.yaml"])
+    listener = config["static_resources"]["listeners"][0]["filter_chains"][0]
+    routes = listener["filters"][0]["typed_config"]["route_config"]["virtual_hosts"][0]["routes"]
+    app_match = {"name": "x-iori-application-id", "string_match": {"exact": front["applicationId"]}}
+    matches = [route for route in routes if route["match"].get("path") == "/select/logsql/query"
+               and app_match in route["match"]["headers"]]
+    assert len(matches) == 1
+    assert any(header["header"] == {"key": "ProjectID", "value": str(front["logsTenant"]["projectId"])}
+               for header in matches[0]["request_headers_to_add"])
+    print("Cross-Project Account/Application rejected; two Environments share one query matcher")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vector", type=Path, required=True)
@@ -242,6 +271,8 @@ def main():
         invalid_file = temp / "duplicate.yaml"
         invalid_file.write_text(yaml.safe_dump(invalid))
         render(*profile_args, "-f", str(invalid_file), succeeds=False, error="bound to distinct applications")
+
+        verify_query_tenant_uniqueness(profile_args, temp)
 
         vector_text = next(obj["data"]["vector.yaml"] for obj in objects if obj["kind"] == "ConfigMap")
         config_path = temp / "vector.yaml"
