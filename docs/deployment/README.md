@@ -46,6 +46,21 @@ scripts/build-project-image.sh "$PROJECT_CHECKOUT" "$GIT_SHA" "$IMAGE_TAG" "$IMA
 
 Укажите локальный checkout, полный SHA коммита, тег для сборки и новый каталог результата. Внешний сборщик запишет `image.oci.tar` и `receipt.json` с коммитом, способом сборки и OCI digest. Опубликуйте архив в настроенном реестре с сохранением digest и сверьте digest публикации с квитанцией. Для декларации используйте полную ссылку вида `registry.example.com/shop/catalog@sha256:…`. Готовый образ из действующего CI можно передать тем же способом. В примере ниже приложение слушает 8080 и отвечает на `GET /healthz`.
 
+Чтобы в локальном терминале или CI одновременно видеть ход сборки и сохранить диагностику, запустите сборщик с текстовым прогрессом. Путь к журналу выводится до запуска. С `pipefail` ошибка сборщика даёт ненулевой код команды. Каталог журнала доступен только текущему пользователю.
+
+```bash
+(
+  set -o pipefail
+  build_log_dir=$(mktemp -d) || exit 1
+  printf 'Путь к журналу сборки %s\n' "$build_log_dir/build.log"
+  BUILDKIT_PROGRESS=plain scripts/build-project-image.sh \
+    "$PROJECT_CHECKOUT" "$GIT_SHA" "$IMAGE_TAG" "$IMAGE_OUTPUT" \
+    2>&1 | tee "$build_log_dir/build.log"
+)
+```
+
+Этот файл предназначен для диагностики у владельца сборки. Журнал в кабинете и CLI описан в [клиентском сценарии сборки](project-file.md#клиентские-логи-сборки-образа). [Режимы прогресса Buildx](https://docs.docker.com/reference/cli/docker/buildx/build/#set-type-of-progress-output---progress)
+
 Для Node.js приложение может закрепить версию в своём репозитории. На отдельном CI-сборщике `IORI_RAILPACK_NODE_VERSION` задаёт совместимый точный релиз в автоматической ветке. Квитанция сохраняет запрошенную и разрешённую версию. [Выбор версии Node.js в Railpack](https://railpack.com/languages/node/#nodejs-1)
 
 Запишите значения в Vault через API Iori под своим удостоверением Kaname. `CONFIG_INPUT` содержит JSON-объект с ключом `LOG_LEVEL`, `SECRET_INPUT` содержит JSON-объект с ключом `CATALOG_API_KEY`. Передавайте значения из защищённых файлов или потока CI. Декларация содержит только ID, версии и имена ключей.
