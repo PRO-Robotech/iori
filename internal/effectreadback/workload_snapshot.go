@@ -39,6 +39,17 @@ type WorkloadSnapshot struct {
 	Data                                json.RawMessage
 }
 
+// InstanceEvidence decodes the canonical workload payload used by status
+// readers, including the applied slot epoch when present.
+func (s WorkloadSnapshot) InstanceEvidence() ([]statusevidence.Instance, int64, error) {
+	item := statusevidence.ReadItem{Kind: statusevidence.KindInstances, ComponentID: s.ComponentID, InstanceIDs: s.InstanceIDs}
+	var evidence statusevidence.ReadEvidence
+	if err := decodeInstances(s.Data, item, &evidence); err != nil {
+		return nil, 0, err
+	}
+	return evidence.Instances, evidence.SlotEpoch, nil
+}
+
 func CanonicalWorkloadSelection(input WorkloadSelection) (WorkloadSelection, error) {
 	if _, err := newWireScope(input.InstallationID, input.Scope); err != nil || !wireIDPattern.MatchString(input.InstallationID) ||
 		!referencePattern.MatchString(input.TargetID) || !componentIDPattern.MatchString(input.ComponentID) ||

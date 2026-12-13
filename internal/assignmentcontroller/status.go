@@ -101,53 +101,53 @@ func (j *Journal) prepareStatusGeneration(ctx context.Context, enrollment Enroll
 // journal supplying the sequence. A nil candidate only recovers a pending
 // report. Any pending report takes precedence over newly collected evidence.
 //
-// A returned receipt acknowledges a report for the supplied pair. Readiness
-// and whether the pair remains current are independently evaluated by Iori.
-// A receipt for a superseded revision only advances the generation cursor.
+// An attempt is reported even when a historical receipt only advances the
+// generation cursor. Readiness is independently evaluated by Iori.
 func (j *Journal) reportStatus(ctx context.Context, reporter StatusReporter, enrollment Enrollment, fresh snapshot,
-	candidate *ioriv1.StatusReport, now time.Time) (*ioriv1.StatusReceipt, error) {
+	candidate *ioriv1.StatusReport, now time.Time) (*ioriv1.StatusReceipt, bool, error) {
 	controller, err := statusController(enrollment, fresh, activeMode)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if reporter == nil {
-		return nil, errStatusRecovery
+		return nil, false, errStatusRecovery
 	}
 	j.statusReports.Lock()
 	defer j.statusReports.Unlock()
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	saved, err := j.loadStatus(enrollment)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	p := fresh.pair
 	if saved == nil || saved.Controller != controller || saved.Pair.Generation != p.Generation ||
 		(p != saved.Pair && !p.advances(saved.Pair)) {
-		return nil, errStatusRecovery
+		return nil, false, errStatusRecovery
 	}
 	if saved.Pending == nil {
 		if candidate == nil {
-			return nil, nil
+			return nil, false, nil
 		}
 		if err := freezeStatus(enrollment, fresh, saved, candidate, now); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if err := j.saveStatus(enrollment, saved); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	} else if err := j.syncDirectory(); err != nil {
 		// The original rename might have succeeded even if its directory
 		// sync returned an error. Make it durable before any replay.
-		return nil, err
+		return nil, false, err
 	}
 	request, err := saved.request()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return j.sendStatus(ctx, reporter, enrollment, p, saved, request)
+	receipt, err := j.sendStatus(ctx, reporter, enrollment, p, saved, request)
+	return receipt, true, err
 }
 
 func (j *Journal) sendStatus(ctx context.Context, reporter StatusReporter, enrollment Enrollment, current pair,

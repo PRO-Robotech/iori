@@ -5,6 +5,7 @@ package assignmentcontroller
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -13,7 +14,7 @@ import (
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
-func (c *Controller) reportJobObservations(ctx context.Context, enrollment Enrollment, active snapshot, outcomes []JobOutcome) error {
+func (c *Controller) reportObservations(ctx context.Context, enrollment Enrollment, active snapshot, outcomes []JobOutcome) error {
 	if enrollment.StatusReporter == nil {
 		return nil
 	}
@@ -21,16 +22,43 @@ func (c *Controller) reportJobObservations(ctx context.Context, enrollment Enrol
 	if err != nil {
 		return err
 	}
-	var report *ioriv1.StatusReport
-	if len(outcomes) > 0 {
-		report, err = jobObservation(fresh.target, enrollment, outcomes, c.now().UTC().Truncate(time.Millisecond))
+	at := c.now().UTC().Truncate(time.Millisecond)
+	var web *ioriv1.ComponentObservation
+	if enrollment.RoutedStatus != nil {
+		if _, attempted, err := c.journal.reportStatus(ctx, enrollment.StatusReporter, enrollment, fresh, nil, c.now()); attempted || err != nil {
+			return err
+		}
+		at, web, err = enrollment.RoutedStatus.collect(ctx, fresh.target, enrollment)
+		if err != nil {
+			return err
+		}
+		if web.GetKind() != "web" || web.GetComponentId() != enrollment.RoutedBootstrap.ComponentID {
+			return errOwnerResponse
+		}
+		fresh, err = c.readSameActiveRevision(ctx, enrollment, fresh)
 		if err != nil {
 			return err
 		}
 	}
+	var report *ioriv1.StatusReport
+	if len(outcomes) > 0 || web != nil {
+		report, err = jobObservation(fresh.target, enrollment, outcomes, at)
+		if err != nil {
+			return err
+		}
+	}
+	if web != nil {
+		index := slices.IndexFunc(report.Components, func(row *ioriv1.ComponentObservation) bool {
+			return row.GetComponentId() == web.GetComponentId() && row.GetKind() == "web"
+		})
+		if index < 0 {
+			return errTargetChanged
+		}
+		report.Components[index] = web
+	}
 	// A nil candidate still allows replay of a durable report. When we do
 	// have a candidate, the journal retries any prior exact intent first.
-	_, err = c.journal.reportStatus(ctx, enrollment.StatusReporter, enrollment, fresh, report, c.now())
+	_, _, err = c.journal.reportStatus(ctx, enrollment.StatusReporter, enrollment, fresh, report, c.now())
 	return err
 }
 

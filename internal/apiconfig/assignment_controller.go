@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
@@ -57,11 +58,18 @@ type assignmentControllerRouted struct {
 	BootstrapTargetID string                                     `json:"bootstrapTargetId"`
 	Sampler           ReadOwner                                  `json:"sampler"`
 	NativeSampler     *assignmentControllerNativeSampler         `json:"nativeSampler,omitempty"`
+	Status            *assignmentControllerRoutedStatus          `json:"status,omitempty"`
 }
 
 type assignmentControllerNativeSampler struct {
 	EvidenceTargetID string    `json:"evidenceTargetId"`
 	Connection       ReadOwner `json:"connection"`
+}
+
+type assignmentControllerRoutedStatus struct {
+	Endpoint string    `json:"endpoint"`
+	Capture  ReadOwner `json:"capture"`
+	Readback ReadOwner `json:"readback"`
 }
 
 type assignmentControllerOwner struct {
@@ -135,7 +143,7 @@ func OpenAssignmentController(path string) (*assignmentcontroller.Controller, ti
 		_ = journal.Close()
 	}
 	for i := range enrollments {
-		if slices.ContainsFunc(enrollments[i].Owners, func(owner assignmentcontroller.Owner) bool {
+		if enrollments[i].RoutedStatus != nil || slices.ContainsFunc(enrollments[i].Owners, func(owner assignmentcontroller.Owner) bool {
 			return owner.JobComponentID != ""
 		}) {
 			enrollments[i].StatusReporter = reporter
@@ -207,6 +215,9 @@ func (cfg assignmentControllerConfig) loadEnrollments(iori controllerEndpointPin
 		}
 		enrollment.Binding = fmt.Sprintf("sha256:%x", sha256.Sum256(binding))
 		if routed := env.RoutedBootstrap; routed != nil {
+			if routed.Status != nil && routed.NativeSampler == nil {
+				return nil, errors.New("routed status requires a pinned native workload sampler")
+			}
 			trust, pin, err := loadControllerEndpoint(routed.Sampler, min(cfg.Timeout.Value(), 3*time.Second))
 			if err != nil {
 				return nil, err
@@ -264,6 +275,30 @@ func (cfg assignmentControllerConfig) loadEnrollments(iori controllerEndpointPin
 					return nil, err
 				}
 				bootstrap.SamplerBinding = fmt.Sprintf("sha256:%x", sha256.Sum256(both))
+				if observed := routed.Status; observed != nil {
+					captureTrust, capturePin, err := loadControllerEndpoint(observed.Capture, min(cfg.Timeout.Value(), 10*time.Second))
+					if err != nil {
+						return nil, err
+					}
+					readbackTrust, readbackPin, err := loadControllerEndpoint(observed.Readback, min(cfg.Timeout.Value(), 3*time.Second))
+					if err != nil {
+						return nil, err
+					}
+					if !claimControllerEndpoint(capturePin, origins, identities) || !claimControllerEndpoint(readbackPin, origins, identities) {
+						return nil, errors.New("routed status requires separate capture and workload readback origins and mTLS identities")
+					}
+					capture, err := effectreadback.NewActiveRouteClient(scope.Route, observed.Endpoint, captureTrust)
+					if err != nil {
+						return nil, err
+					}
+					readback, err := effectreadback.NewWorkloadSnapshotClient(cfg.InstallationID, native.EvidenceTargetID, readbackTrust)
+					if err != nil {
+						return nil, err
+					}
+					enrollment.RoutedStatus = &assignmentcontroller.RoutedStatusProfile{
+						EvidenceTargetID: native.EvidenceTargetID, Endpoint: observed.Endpoint, Capture: capture, Readback: readback,
+					}
+				}
 			}
 			enrollment.RoutedBootstrap = bootstrap
 		}

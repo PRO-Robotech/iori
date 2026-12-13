@@ -45,8 +45,9 @@ type Enrollment struct {
 	Owners          []Owner
 	ActiveRevision  ActiveRevisionReconciler
 	RoutedBootstrap *RoutedBootstrap
-	// StatusReporter submits observations for the explicitly enrolled Job
-	// cycle over the private Iori connection.
+	RoutedStatus    *RoutedStatusProfile
+	// StatusReporter submits Job and routed workload observations over the
+	// private Iori connection.
 	StatusReporter StatusReporter
 	// RecoverWorkloads can settle a previously submitted ordinary command by
 	// reading the native outcome. It must never initiate a native mutation.
@@ -123,6 +124,14 @@ func New(reader Reader, reporter Reporter, journal *Journal, verifier *fenceproo
 				return nil, err
 			}
 			enrollment.RoutedBootstrap = &bootstrap
+		}
+		if routed := enrollment.RoutedStatus; routed != nil {
+			if enrollment.RoutedBootstrap == nil || enrollment.StatusReporter == nil ||
+				!jwsv1.ValidID(routed.EvidenceTargetID) || routed.Endpoint == "" || routed.Capture == nil || routed.Readback == nil {
+				return nil, errors.New("routed status requires a protected bootstrap, evidence readers and a status reporter")
+			}
+			profile := *routed
+			enrollment.RoutedStatus = &profile
 		}
 		if _, err := installedJobOwners(enrollment); err != nil {
 			return nil, err
@@ -529,7 +538,7 @@ func (c *Controller) applyActiveRevision(ctx context.Context, enrollment Enrollm
 		workloadErr = enrollment.ActiveRevision(ctx, proto.CloneOf(fresh.target), enrollment)
 	}
 	routedErr := c.journal.reconcileRoutedBootstrap(ctx, fresh.target, enrollment, c.now)
-	reportErr := c.reportJobObservations(ctx, enrollment, fresh, outcomes)
+	reportErr := c.reportObservations(ctx, enrollment, fresh, outcomes)
 	return errors.Join(jobErr, workloadErr, routedErr, reportErr)
 }
 
