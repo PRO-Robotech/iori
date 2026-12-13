@@ -76,7 +76,7 @@ func (j *Journal) reconcileWorkloads(ctx context.Context, target *ioriv1.Control
 	return recovered, errors.Join(errs...)
 }
 
-func selectOrdinaryWorkloads(target *ioriv1.ControllerTarget, enrollment Enrollment) (pair, []ordinaryWorkload, error) {
+func activeRevisionSpec(target *ioriv1.ControllerTarget, enrollment Enrollment) (pair, *spec.Normalized, error) {
 	summary, current := target.GetTarget(), target.GetCurrent()
 	address := enrollment.Address
 	p := pair{Generation: summary.GetGeneration(), Revision: summary.GetRevision(), Digest: target.GetProtectedTargetsDigest()}
@@ -113,11 +113,29 @@ func selectOrdinaryWorkloads(target *ioriv1.ControllerTarget, enrollment Enrollm
 		return pair{}, nil, errTargetChanged
 	}
 
-	byComponent := make(map[string]Owner)
 	for _, owner := range enrollment.Owners {
 		if owner.Address != address || !jwsv1.ValidID(owner.InstallationID) || !jwsv1.ValidID(owner.ControllerID) || owner.Transport == nil {
 			return pair{}, nil, errTargetChanged
 		}
+	}
+	for i, component := range normalized.Spec.GetComponents() {
+		id := component.GetComponentId()
+		row := current.GetComponentFingerprints()[i]
+		if row.GetComponentId() != id || row.GetFingerprint() != normalized.ComponentFingerprints[id] ||
+			len(row.ProtoReflect().GetUnknown()) != 0 || len(component.ProtoReflect().GetUnknown()) != 0 {
+			return pair{}, nil, errTargetChanged
+		}
+	}
+	return p, &normalized, nil
+}
+
+func selectOrdinaryWorkloads(target *ioriv1.ControllerTarget, enrollment Enrollment) (pair, []ordinaryWorkload, error) {
+	p, normalized, err := activeRevisionSpec(target, enrollment)
+	if err != nil || normalized == nil {
+		return p, nil, err
+	}
+	byComponent := make(map[string]Owner)
+	for _, owner := range enrollment.Owners {
 		id := owner.OrdinaryWorkloadComponentID
 		if id == "" {
 			continue
@@ -129,19 +147,13 @@ func selectOrdinaryWorkloads(target *ioriv1.ControllerTarget, enrollment Enrollm
 	}
 
 	var selected []ordinaryWorkload
-	for i, component := range normalized.Spec.GetComponents() {
+	for _, component := range normalized.Spec.GetComponents() {
 		id := component.GetComponentId()
-		fingerprint := normalized.ComponentFingerprints[id]
-		row := current.GetComponentFingerprints()[i]
-		if row.GetComponentId() != id || row.GetFingerprint() != fingerprint || len(row.ProtoReflect().GetUnknown()) != 0 ||
-			len(component.ProtoReflect().GetUnknown()) != 0 {
-			return pair{}, nil, errTargetChanged
-		}
 		if component.GetRoute() != nil || (component.GetKind() != "web" && component.GetKind() != "worker") {
 			continue
 		}
 		if owner, found := byComponent[id]; found {
-			selected = append(selected, ordinaryWorkload{owner: owner, fingerprint: fingerprint})
+			selected = append(selected, ordinaryWorkload{owner: owner, fingerprint: normalized.ComponentFingerprints[id]})
 		}
 	}
 	return p, selected, nil

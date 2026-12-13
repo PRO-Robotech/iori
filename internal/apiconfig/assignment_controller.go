@@ -49,14 +49,16 @@ type assignmentControllerOwner struct {
 	Kind                string    `json:"kind"`
 	TargetID            string    `json:"targetId"`
 	WorkloadComponentID string    `json:"workloadComponentId,omitempty"`
+	JobComponentID      string    `json:"jobComponentId,omitempty"`
 	Control             ReadOwner `json:"control"`
 }
 
 type controllerEndpointPin struct {
-	Target    store.FenceTarget `json:"target"`
-	Origin    string            `json:"origin"`
-	PeerURI   string            `json:"peerUri"`
-	ClientURI string            `json:"clientUri"`
+	Target         store.FenceTarget `json:"target"`
+	Origin         string            `json:"origin"`
+	PeerURI        string            `json:"peerUri"`
+	ClientURI      string            `json:"clientUri"`
+	JobComponentID string            `json:"jobComponentId,omitempty"`
 }
 
 // OpenAssignmentController loads the operator's enrollment and starts no
@@ -165,8 +167,8 @@ func (cfg assignmentControllerConfig) loadEnrollments(iori controllerEndpointPin
 			scope := ownercontrol.Scope{InstallationID: cfg.InstallationID, ControllerID: cfg.Iori.ControllerID,
 				Address: env.Address, Target: target}
 			enrollment.Owners = append(enrollment.Owners, assignmentcontroller.Owner{Scope: scope, Transport: client,
-				OrdinaryWorkloadComponentID: owner.WorkloadComponentID})
-			pin.Target = target
+				OrdinaryWorkloadComponentID: owner.WorkloadComponentID, JobComponentID: owner.JobComponentID})
+			pin.Target, pin.JobComponentID = target, owner.JobComponentID
 			pins = append(pins, pin)
 		}
 		slices.SortFunc(pins, func(a, b controllerEndpointPin) int { return store.CompareFenceTargets(a.Target, b.Target) })

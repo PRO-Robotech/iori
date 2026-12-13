@@ -39,6 +39,8 @@ type Owner struct {
 	Transport OwnerTransport
 	// OrdinaryWorkloadComponentID enables ordinary effects and recovery for this installed component.
 	OrdinaryWorkloadComponentID string
+	// JobComponentID enables start and settlement for this exact installed Job component.
+	JobComponentID string
 }
 
 type pair struct {
@@ -77,6 +79,7 @@ type ownerRequest struct {
 	CommandID        string              `json:"commandId,omitempty"`
 	ChangeDigest     string              `json:"changeDigest,omitempty"`
 	RunKey           string              `json:"runKey,omitempty"`
+	DefinitionDigest string              `json:"definitionDigest,omitempty"`
 	Open             *bool               `json:"open,omitempty"`
 }
 
@@ -292,14 +295,8 @@ func (o Owner) settleJobs(ctx context.Context, p pair) error {
 		if err != nil {
 			return err
 		}
-		_, validTime := parseOwnerTime(outcome.CompletedAt)
-		if outcome.ComponentID != entry.ComponentID || outcome.RunKey != entry.RunKey ||
-			outcome.SourceGeneration <= 0 || outcome.SourceGeneration > p.Generation ||
-			outcome.SourceRevision <= 0 || outcome.SourceRevision > p.Revision ||
-			(outcome.SourceGeneration == p.Generation && outcome.SourceRevision == p.Revision) ||
-			(outcome.State != "succeeded" && outcome.State != "failed") ||
-			!digestPattern.MatchString(outcome.RunDefinitionDigest) || !digestPattern.MatchString(outcome.ImageDigest) ||
-			!digestPattern.MatchString(outcome.RuntimeImageDigest) || !jwsv1.ValidID(outcome.ExecutionEvidenceRef) || !validTime {
+		if _, valid := outcome.validate(p, entry.ComponentID, entry.RunKey); !valid ||
+			(outcome.SourceGeneration == p.Generation && outcome.SourceRevision == p.Revision) {
 			return errOwnerResponse
 		}
 	}

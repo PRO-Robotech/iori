@@ -38,7 +38,7 @@ var (
 )
 
 // Enrollment pins one complete inventory to a single installed environment.
-// Binding identifies the Iori and owner endpoint identities used in this enrollment.
+// Binding identifies the Iori and owner endpoints and installed Job capabilities.
 type Enrollment struct {
 	Address        fenceproof.Address
 	Binding        string
@@ -111,6 +111,9 @@ func New(reader Reader, reporter Reporter, journal *Journal, verifier *fenceproo
 				}
 				components[component] = true
 			}
+		}
+		if _, err := installedJobOwners(enrollment); err != nil {
+			return nil, err
 		}
 		seen[address.EnvironmentID] = true
 		config = append(config, enrollment)
@@ -280,7 +283,7 @@ func (c *Controller) reconcile(ctx context.Context, enrollment Enrollment) (pair
 		if current.mode != activeMode {
 			return p, false, errRecoveryRequired
 		}
-		if enrollment.ActiveRevision == nil || p.Revision == 0 {
+		if !enrollment.hasActiveEffects() || p.Revision == 0 {
 			return p, false, nil
 		}
 		if err := c.journal.syncDirectory(); err != nil {
@@ -476,8 +479,14 @@ func (c *Controller) readSameActiveRevision(ctx context.Context, enrollment Enro
 	return fresh, nil
 }
 
+func (e Enrollment) hasActiveEffects() bool {
+	return e.ActiveRevision != nil || slices.ContainsFunc(e.Owners, func(owner Owner) bool {
+		return owner.JobComponentID != ""
+	})
+}
+
 func (c *Controller) applyActiveRevision(ctx context.Context, enrollment Enrollment, fresh snapshot) error {
-	if enrollment.ActiveRevision == nil || fresh.pair.Revision == 0 {
+	if !enrollment.hasActiveEffects() || fresh.pair.Revision == 0 {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -486,8 +495,19 @@ func (c *Controller) applyActiveRevision(ctx context.Context, enrollment Enrollm
 	if fresh.target.GetCurrent().GetSpec() == nil {
 		return errTargetChanged
 	}
+	_, jobErr := reconcileJobs(ctx, fresh.target, enrollment)
+	if enrollment.ActiveRevision == nil {
+		return jobErr
+	}
+	if err := ctx.Err(); err != nil {
+		return errors.Join(jobErr, err)
+	}
 	enrollment.Owners = slices.Clone(enrollment.Owners)
-	return enrollment.ActiveRevision(ctx, proto.CloneOf(fresh.target), enrollment)
+	workloadErr := enrollment.ActiveRevision(ctx, proto.CloneOf(fresh.target), enrollment)
+	if jobErr == nil {
+		return workloadErr
+	}
+	return errors.Join(jobErr, workloadErr)
 }
 
 func (c *Controller) collect(ctx context.Context, enrollment Enrollment, current snapshot, entry *journalEntry) error {
