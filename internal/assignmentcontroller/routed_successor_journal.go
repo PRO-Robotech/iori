@@ -1,0 +1,127 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package assignmentcontroller
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/routeledger"
+	"github.com/PRO-Robotech/iori/internal/trustedfile"
+)
+
+type routedSuccessorPhase int
+
+const (
+	reserveSuccessor routedSuccessorPhase = iota + 1
+	executeSuccessor
+	settleSuccessor
+	settledSuccessor
+)
+
+// Keep the accepting publication attached to the inactive-slot intent.
+// A drain-only edge advance can change the version without changing this pool.
+type routedServingPool struct {
+	TargetID  string         `json:"targetId"`
+	CommandID string         `json:"commandId"`
+	Edge      int64          `json:"edgeVersion,string"`
+	Epoch     int64          `json:"epoch,string"`
+	Edit      routedSlotEdit `json:"edit"`
+}
+
+type routedSuccessorIntent struct {
+	routedIntent
+	Serving       routedServingPool `json:"serving"`
+	TargetID      string            `json:"targetId"`
+	PreviousEpoch int64             `json:"previousEpoch,string"`
+	ChangeDigest  string            `json:"changeDigest"`
+}
+
+type routedSuccessorEntry struct {
+	Intent routedSuccessorIntent      `json:"intent"`
+	Phase  routedSuccessorPhase       `json:"phase"`
+	Result routeledger.SlotEditResult `json:"result,omitempty"`
+}
+
+func (i routedSuccessorIntent) edit(controller string) routedSlotEdit {
+	body, _ := json.Marshal(i)
+	return routedSlotEdit{Pair: i.Pair, ControllerID: controller, ChangeDigest: i.ChangeDigest,
+		CommandID: fmt.Sprintf("iori-routed-successor-%x", sha256.Sum256(body))}
+}
+
+func (e routedSuccessorEntry) valid(b installedRoutedBootstrap) bool {
+	i := e.Intent
+	pool := i.Serving
+	if b.Successor == nil || i.Version != routedJournalVersion || i.Binding != b.successorBinding ||
+		!i.Pair.valid() || i.Pair.Revision <= 0 || !digestPattern.MatchString(i.Fingerprint) ||
+		i.Replicas < 1 || i.Replicas > routeledger.MaxPoolInstances ||
+		!jwsv1.ValidID(pool.CommandID) || pool.Edge <= initialEdgeVersion || pool.Epoch < 1 ||
+		!i.Pair.advances(pool.Edit.Pair) || !pool.Edit.Pair.valid() || pool.Edit.Pair.Revision <= 0 ||
+		(pool.Edit.Pair.Generation == i.Pair.Generation && pool.Edit.ControllerID != b.route.ControllerID) ||
+		!jwsv1.ValidID(pool.Edit.ControllerID) || !jwsv1.ValidID(pool.Edit.CommandID) ||
+		!digestPattern.MatchString(pool.Edit.ChangeDigest) ||
+		i.PreviousEpoch < 0 || i.PreviousEpoch == math.MaxInt64 || !digestPattern.MatchString(i.ChangeDigest) {
+		return false
+	}
+	index := slices.IndexFunc(b.Slots, func(slot RoutedBootstrapSlot) bool { return slot.TargetID == i.TargetID })
+	if index < 0 || b.Slots[1-index].TargetID != pool.TargetID {
+		return false
+	}
+	switch e.Phase {
+	case reserveSuccessor, executeSuccessor:
+		return e.Result == ""
+	case settleSuccessor, settledSuccessor:
+		return e.Result == routeledger.SlotApplied || e.Result == routeledger.SlotStopped
+	default:
+		return false
+	}
+}
+
+func (j *Journal) successorPath(b installedRoutedBootstrap) string {
+	return filepath.Join(j.directory, b.scope.Address.EnvironmentID+"-routed-successor.json")
+}
+
+func (j *Journal) loadRoutedSuccessor(b installedRoutedBootstrap) (*routedSuccessorEntry, error) {
+	path := j.successorPath(b)
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, errJournal
+	}
+	raw, err := trustedfile.Read(path, maxJournalBytes, true)
+	if err != nil {
+		return nil, errJournal
+	}
+	var entry routedSuccessorEntry
+	if json.Unmarshal(raw, &entry) != nil || !entry.valid(b) {
+		return nil, errRecoveryRequired
+	}
+	encoded, err := json.Marshal(entry)
+	if err != nil || !bytes.Equal(raw, encoded) {
+		return nil, errRecoveryRequired
+	}
+	if err := j.syncDirectory(); err != nil {
+		return nil, err
+	}
+	return &entry, nil
+}
+
+func (j *Journal) saveRoutedSuccessor(b installedRoutedBootstrap, entry *routedSuccessorEntry) error {
+	if !entry.valid(b) {
+		return errRecoveryRequired
+	}
+	raw, err := json.Marshal(entry)
+	if err != nil || len(raw) > maxJournalBytes || trustedfile.WritePrivate(j.successorPath(b), raw) != nil {
+		return errJournal
+	}
+	return nil
+}

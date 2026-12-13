@@ -75,7 +75,18 @@ func (j *Journal) reconcileRoutedBootstrap(ctx context.Context, target *ioriv1.C
 		if !b.confirmedServingPool(progress, *entry) {
 			return errRoutedState
 		}
-		return nil
+		return j.prepareRoutedSuccessor(ctx, b, intent, progress)
+	}
+	if entry == nil && b.Successor != nil {
+		// A different controller can own the new fence without the former
+		// controller's local bootstrap journal. Read the inherited pool.
+		inherited, err := b.readInheritedRollout(ctx, intent.Pair)
+		if err != nil {
+			return err
+		}
+		if inherited != nil {
+			return j.prepareRoutedSuccessor(ctx, b, intent, *inherited)
+		}
 	}
 	if entry == nil {
 		entry = &routedEntry{Intent: intent, Phase: enableRoutedSlots}
@@ -348,9 +359,18 @@ func (j *Journal) recoverRoutedBootstrap(ctx context.Context, target *ioriv1.Con
 	}
 	j.routed.Lock()
 	defer j.routed.Unlock()
-	entry, err := j.loadRouted(b, intent)
-	if err != nil || entry == nil || entry.Phase != executeRoutedWorkload {
+	entry, err := j.readRouted(b)
+	if err != nil {
 		return false, err
+	}
+	if entry == nil || entry.Phase == publishedRoutedPool {
+		return j.recoverRoutedSuccessor(ctx, b, intent)
+	}
+	if entry.Intent != intent {
+		return false, errRecoveryRequired
+	}
+	if entry.Phase != executeRoutedWorkload {
+		return false, nil
 	}
 	progress, err := b.readRollout(ctx, intent.Pair)
 	if err != nil {

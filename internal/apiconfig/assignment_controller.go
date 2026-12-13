@@ -59,6 +59,13 @@ type assignmentControllerRouted struct {
 	Sampler           ReadOwner                                  `json:"sampler"`
 	NativeSampler     *assignmentControllerNativeSampler         `json:"nativeSampler,omitempty"`
 	Status            *assignmentControllerRoutedStatus          `json:"status,omitempty"`
+	Successor         *assignmentControllerRoutedSuccessor       `json:"successor,omitempty"`
+}
+
+type assignmentControllerRoutedSuccessor struct {
+	TargetID      string    `json:"targetId"`
+	Sampler       ReadOwner `json:"sampler"`
+	NativeSampler ReadOwner `json:"nativeSampler"`
 }
 
 type assignmentControllerNativeSampler struct {
@@ -215,8 +222,8 @@ func (cfg assignmentControllerConfig) loadEnrollments(iori controllerEndpointPin
 		}
 		enrollment.Binding = fmt.Sprintf("sha256:%x", sha256.Sum256(binding))
 		if routed := env.RoutedBootstrap; routed != nil {
-			if routed.Status != nil && routed.NativeSampler == nil {
-				return nil, errors.New("routed status requires a pinned native workload sampler")
+			if (routed.Status != nil || routed.Successor != nil) && routed.NativeSampler == nil {
+				return nil, errors.New("routed status and successor profiles require a pinned native workload sampler")
 			}
 			trust, pin, err := loadControllerEndpoint(routed.Sampler, min(cfg.Timeout.Value(), 3*time.Second))
 			if err != nil {
@@ -246,35 +253,47 @@ func (cfg assignmentControllerConfig) loadEnrollments(iori controllerEndpointPin
 				}) {
 					return nil, errors.New("native workload sampler requires its evidence target in the protected owner inventory")
 				}
-				nativeTrust, nativePin, err := loadControllerEndpoint(native.Connection, min(cfg.Timeout.Value(), 3*time.Second))
-				if err != nil {
-					return nil, err
-				}
-				if !claimControllerEndpoint(nativePin, origins, identities) {
-					return nil, errors.New("native workload sampler requires a distinct pinned endpoint and mTLS identities")
-				}
 				scope := rolloutbridge.NativeSampleScope{
 					Route: routeledger.Scope{InstallationID: cfg.InstallationID, TargetID: routed.RouteTargetID,
 						RouteID: routed.RouteID, RouteVersion: routed.RouteVersion, Address: store.Address(env.Address)},
 					SlotTargetID: routed.BootstrapTargetID, EvidenceTargetID: native.EvidenceTargetID,
 					ComponentID: routed.ComponentID, ControllerID: cfg.Iori.ControllerID,
 				}
-				nativeSampler, err := rolloutbridge.NewNativeSampleClient(nativeTrust, scope)
+				budget := min(cfg.Timeout.Value(), 3*time.Second)
+				bootstrap.Sampler, bootstrap.SamplerBinding, err = bindControllerNativeSampler(sampler, pin,
+					native.Connection, scope, budget, origins, identities)
 				if err != nil {
 					return nil, err
 				}
-				bootstrap.Sampler, err = rolloutbridge.NewNativeBoundPoolSampler(sampler, nativeSampler)
-				if err != nil {
-					return nil, err
+				if next := routed.Successor; next != nil {
+					if next.TargetID == routed.BootstrapTargetID ||
+						!slices.ContainsFunc(routed.Slots, func(slot assignmentcontroller.RoutedBootstrapSlot) bool {
+							return slot.TargetID == next.TargetID
+						}) {
+						return nil, errors.New("routed successor requires the other enrolled physical slot")
+					}
+					boundTrust, boundPin, err := loadControllerEndpoint(next.Sampler, budget)
+					if err != nil {
+						return nil, err
+					}
+					if !claimControllerEndpoint(boundPin, origins, identities) {
+						return nil, errors.New("routed successor requires a distinct bound sampler and mTLS identities")
+					}
+					bound, err := rolloutbridge.NewSampleClient(boundTrust)
+					if err != nil {
+						return nil, err
+					}
+					nextScope := scope
+					nextScope.SlotTargetID = next.TargetID
+					combined, binding, err := bindControllerNativeSampler(bound, boundPin, next.NativeSampler,
+						nextScope, budget, origins, identities)
+					if err != nil {
+						return nil, err
+					}
+					bootstrap.Successor = &assignmentcontroller.RoutedSuccessor{
+						TargetID: next.TargetID, Sampler: combined, SamplerBinding: binding,
+					}
 				}
-				both, err := json.Marshal(struct {
-					Bound, Native    controllerEndpointPin
-					EvidenceTargetID string
-				}{pin, nativePin, native.EvidenceTargetID})
-				if err != nil {
-					return nil, err
-				}
-				bootstrap.SamplerBinding = fmt.Sprintf("sha256:%x", sha256.Sum256(both))
 				if observed := routed.Status; observed != nil {
 					captureTrust, capturePin, err := loadControllerEndpoint(observed.Capture, min(cfg.Timeout.Value(), 10*time.Second))
 					if err != nil {
@@ -305,6 +324,34 @@ func (cfg assignmentControllerConfig) loadEnrollments(iori controllerEndpointPin
 		result = append(result, enrollment)
 	}
 	return result, nil
+}
+
+func bindControllerNativeSampler(bound *rolloutbridge.SampleClient, boundPin controllerEndpointPin, native ReadOwner,
+	scope rolloutbridge.NativeSampleScope, budget time.Duration, origins, identities map[string]bool,
+) (*rolloutbridge.NativeBoundPoolSampler, string, error) {
+	trust, pin, err := loadControllerEndpoint(native, budget)
+	if err != nil {
+		return nil, "", err
+	}
+	if !claimControllerEndpoint(pin, origins, identities) {
+		return nil, "", errors.New("native workload sampler requires a distinct pinned endpoint and mTLS identities")
+	}
+	nativeSampler, err := rolloutbridge.NewNativeSampleClient(trust, scope)
+	if err != nil {
+		return nil, "", err
+	}
+	combined, err := rolloutbridge.NewNativeBoundPoolSampler(bound, nativeSampler)
+	if err != nil {
+		return nil, "", err
+	}
+	both, err := json.Marshal(struct {
+		Bound, Native    controllerEndpointPin
+		EvidenceTargetID string
+	}{boundPin, pin, scope.EvidenceTargetID})
+	if err != nil {
+		return nil, "", err
+	}
+	return combined, fmt.Sprintf("sha256:%x", sha256.Sum256(both)), nil
 }
 
 func claimControllerEndpoint(pin controllerEndpointPin, origins, identities map[string]bool) bool {

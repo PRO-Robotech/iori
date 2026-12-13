@@ -46,21 +46,33 @@ type routedSampler interface {
 }
 
 // RoutedBootstrap opts one Environment into initial publication of one HTTPS
-// pool. The separately pinned sampler confirms readiness independently of the
-// route and workload control endpoints.
+// pool and optionally prepares later revisions on the inactive slot. The
+// separately pinned sampler confirms readiness independently of the route and
+// workload control endpoints.
 type RoutedBootstrap struct {
 	RoutedBootstrapSettings
+	Sampler        routedSampler
+	SamplerBinding string
+	Successor      *RoutedSuccessor
+}
+
+// RoutedSuccessor pins the other physical slot's independent native and
+// bound observation path. An installed successor never inherits the bootstrap sampler.
+type RoutedSuccessor struct {
+	TargetID       string
 	Sampler        routedSampler
 	SamplerBinding string
 }
 
 type installedRoutedBootstrap struct {
 	RoutedBootstrap
-	binding  string
-	route    Owner
-	workload Owner
-	scope    routeledger.Scope
-	chosen   int
+	binding          string
+	successorBinding string
+	route            Owner
+	workload         Owner
+	workloads        [2]Owner
+	scope            routeledger.Scope
+	chosen           int
 }
 
 func (b RoutedBootstrap) installed(enrollment Enrollment) (installedRoutedBootstrap, error) {
@@ -82,7 +94,7 @@ func (b RoutedBootstrap) installed(enrollment Enrollment) (installedRoutedBootst
 	if !scope.Valid() {
 		return installedRoutedBootstrap{}, errRoutedEnrollment
 	}
-	var workload Owner
+	var workloads [2]Owner
 	for i, slot := range b.Slots {
 		index := ownerIndex(enrollment, "workloads", slot.TargetID)
 		if index < 0 {
@@ -92,9 +104,7 @@ func (b RoutedBootstrap) installed(enrollment Enrollment) (installedRoutedBootst
 		if owner.InstallationID != route.InstallationID || owner.ControllerID != route.ControllerID || owner.OrdinaryWorkloadComponentID != "" {
 			return installedRoutedBootstrap{}, errRoutedEnrollment
 		}
-		if i == chosen {
-			workload = owner
-		}
+		workloads[i] = owner
 	}
 	if slices.ContainsFunc(enrollment.Owners, func(o Owner) bool {
 		return o.OrdinaryWorkloadComponentID == b.ComponentID || o.JobComponentID == b.ComponentID
@@ -110,8 +120,22 @@ func (b RoutedBootstrap) installed(enrollment Enrollment) (installedRoutedBootst
 	if err != nil {
 		return installedRoutedBootstrap{}, errRoutedEnrollment
 	}
-	return installedRoutedBootstrap{RoutedBootstrap: b, binding: fmt.Sprintf("sha256:%x", sha256.Sum256(body)),
-		route: route, workload: workload, scope: scope, chosen: chosen}, nil
+	installed := installedRoutedBootstrap{RoutedBootstrap: b, binding: fmt.Sprintf("sha256:%x", sha256.Sum256(body)),
+		route: route, workload: workloads[chosen], workloads: workloads, scope: scope, chosen: chosen}
+	if next := b.Successor; next != nil {
+		if next.TargetID != b.Slots[1-chosen].TargetID || next.Sampler == nil ||
+			!digestPattern.MatchString(next.SamplerBinding) || next.SamplerBinding == b.SamplerBinding {
+			return installedRoutedBootstrap{}, errRoutedEnrollment
+		}
+		binding, err := json.Marshal(struct {
+			Bootstrap, TargetID, Sampler string
+		}{installed.binding, next.TargetID, next.SamplerBinding})
+		if err != nil {
+			return installedRoutedBootstrap{}, errRoutedEnrollment
+		}
+		installed.successorBinding = fmt.Sprintf("sha256:%x", sha256.Sum256(binding))
+	}
+	return installed, nil
 }
 
 func ownerIndex(e Enrollment, kind, targetID string) int {

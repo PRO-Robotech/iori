@@ -120,6 +120,10 @@ func New(reader Reader, reporter Reporter, journal *Journal, verifier *fenceproo
 		if enrollment.RoutedBootstrap != nil {
 			bootstrap := *enrollment.RoutedBootstrap
 			bootstrap.Slots = slices.Clone(bootstrap.Slots)
+			if bootstrap.Successor != nil {
+				successor := *bootstrap.Successor
+				bootstrap.Successor = &successor
+			}
 			if _, err := bootstrap.installed(enrollment); err != nil {
 				return nil, err
 			}
