@@ -25,8 +25,6 @@ import (
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
-const snapshotWindowLifetime = 15 * time.Second
-
 // LaunchAuthority authorizes observation against the active revision and its
 // sealed workload profile. The callback treats the target and plan as immutable
 // and collects private evidence for use after both owners confirm the approval.
@@ -81,6 +79,9 @@ func (w SnapshotWindow) ExpiresAt() time.Time { return w.expiresAt }
 // Scope identifies the active declaration measured by the first native read.
 func (w SnapshotWindow) Scope() statusevidence.Scope { return w.first.selection.Scope }
 
+// InstanceIDs returns the Ready population attested by the first native read.
+func (w SnapshotWindow) InstanceIDs() []string { return slices.Clone(w.first.selection.InstanceIDs) }
+
 type snapshotRead struct {
 	selection               effectreadback.WorkloadSelection
 	clusterID, namespaceUID string
@@ -97,7 +98,7 @@ type snapshotPod struct {
 }
 
 func (s *SnapshotSampler) Begin(ctx context.Context) (SnapshotWindow, error) {
-	ctx, cancel := context.WithTimeout(ctx, snapshotWindowLifetime)
+	ctx, cancel := context.WithTimeout(ctx, SnapshotWindowLifetime)
 	defer cancel()
 	first, err := s.read(ctx, "", nil)
 	if err != nil {
@@ -109,7 +110,7 @@ func (s *SnapshotSampler) Begin(ctx context.Context) (SnapshotWindow, error) {
 	now := time.Now().UTC()
 	// ReportStatus represents times at millisecond precision.
 	notBefore := now.Truncate(time.Millisecond).Add(time.Millisecond)
-	expiresAt := now.Add(snapshotWindowLifetime)
+	expiresAt := now.Add(SnapshotWindowLifetime)
 	return SnapshotWindow{owner: s, kubernetes: s.Kubernetes, watchContinuity: s.ProvePodCollectionContinuity,
 		first: first, notBefore: notBefore, expiresAt: expiresAt}, nil
 }

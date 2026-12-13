@@ -246,7 +246,7 @@ func TestClosingSnapshotCancelsHistoryWhenFreshLaunchFails(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	window := SnapshotWindow{owner: sampler, kubernetes: reader, watchContinuity: true,
 		first:     snapshotRead{resourceVersion: "101", profileID: "opening-profile"},
-		notBefore: now.Add(-time.Millisecond), expiresAt: now.Add(snapshotWindowLifetime)}
+		notBefore: now.Add(-time.Millisecond), expiresAt: now.Add(SnapshotWindowLifetime)}
 	if _, err := sampler.Finish(t.Context(), window, now); !errors.Is(err, ErrLaunchUnavailable) || !overlapped {
 		t.Fatalf("closing observation did not fail while history overlapped fresh launch lookup: %v (overlap=%v)", err, overlapped)
 	}

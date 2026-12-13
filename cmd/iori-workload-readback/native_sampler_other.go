@@ -13,3 +13,7 @@ import (
 func runNativeSampler(context.Context, string, bool) error {
 	return errors.New("native workload sampling requires Linux")
 }
+
+func serveNativeSampler(context.Context, string) error {
+	return errors.New("native workload sampling requires Linux")
+}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/apiconfig"
+	"github.com/PRO-Robotech/iori/internal/apiserver"
 	"github.com/PRO-Robotech/iori/internal/workloadobservation"
 )
 
@@ -43,4 +44,13 @@ func runNativeSampler(ctx context.Context, path string, coordinated bool) error 
 		return fmt.Errorf("write native workload snapshot receipt for %s: %w", receipt.SnapshotID, err)
 	}
 	return nil
+}
+
+func serveNativeSampler(ctx context.Context, path string) error {
+	server, release, err := apiconfig.OpenNativeWorkloadSamplerServer(path)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return apiserver.ServeOwner(ctx, server, "native workload sampler")
 }

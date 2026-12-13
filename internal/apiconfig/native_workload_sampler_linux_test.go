@@ -4,6 +4,7 @@
 package apiconfig
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"maps"
 	"strings"
@@ -82,6 +83,37 @@ func TestOpenNativeWorkloadSampler(t *testing.T) {
 		t.Fatal("native sampler enabled Pod continuity without an explicit installation opt-in")
 	}
 	closeSampler()
+
+	t.Run("protected managed route listener", func(t *testing.T) {
+		changed := maps.Clone(config)
+		changed["managedRoute"] = nativeWorkloadRoute{TargetID: "route-target", RouteID: "route-a", RouteVersion: "version-a"}
+		cert, key := writeProfilePlanIdentity(t, "spiffe://installed.test/server/native-sampler")
+		listener := workloadReadbackListener{CallerURI: "spiffe://installed.test/client/trigger-native",
+			Listen: ControllerListener{Address: "127.0.0.1:14443", CertificateFile: cert, KeyFile: key, ClientCAFile: ca}}
+		changed["listener"] = listener
+		server, release, err := OpenNativeWorkloadSamplerServer(writeConfig(t, changed))
+		if release != nil {
+			release()
+		}
+		if err != nil || server == nil || server.Handler == nil || release == nil || server.Addr != listener.Listen.Address ||
+			server.TLSConfig.MinVersion != tls.VersionTLS13 || server.TLSConfig.ClientAuth != tls.RequireAndVerifyClientCert {
+			t.Fatalf("open native mTLS listener = %v", err)
+		}
+		listener.CallerURI = publisher.PeerURI
+		changed["listener"] = listener
+		if _, release, err := OpenNativeWorkloadSamplerServer(writeConfig(t, changed)); err == nil {
+			release()
+			t.Fatal("native listener accepted the publisher server identity as its caller")
+		}
+
+		listener.CallerURI = "spiffe://installed.test/client/trigger-native"
+		changed["listener"] = listener
+		delete(changed, "managedRoute")
+		if _, release, err := OpenNativeWorkloadSamplerServer(writeConfig(t, changed)); err == nil {
+			release()
+			t.Fatal("native listener accepted an unbound route")
+		}
+	})
 
 	t.Run("direct Kaname profile without Vault credentials", func(t *testing.T) {
 		changed := maps.Clone(config)

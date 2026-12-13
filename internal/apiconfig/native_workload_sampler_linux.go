@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"math"
+	"net/http"
 	"regexp"
 	"slices"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/rolloutbridge"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -28,24 +30,25 @@ import (
 )
 
 type nativeWorkloadSamplerConfig struct {
-	Version             int                      `json:"version"`
-	InstallationID      string                   `json:"installationId"`
-	WorkloadOwnerID     string                   `json:"workloadOwnerId"`
-	SlotTargetID        string                   `json:"slotTargetId"`
-	EvidenceTargetID    string                   `json:"evidenceTargetId"`
-	Timeout             Duration                 `json:"timeout"`
-	Slot                effectSlot               `json:"slot"`
-	Render              effectRendering          `json:"render"`
-	Kubernetes          samplerKubernetes        `json:"kubernetes"`
-	PodResourceVersions string                   `json:"podResourceVersions,omitempty"`
-	Registry            registryOwnerUpstream    `json:"registry"`
-	Controller          effectController         `json:"controller"`
-	PlanOwner           ReadOwner                `json:"planOwner"`
-	ProfileAuthority    workloadProfileAuthority `json:"profileAuthority"`
-	Publisher           ReadOwner                `json:"publisher"`
-	Runtime             nativeWorkloadRuntime    `json:"runtime"`
-	Audit               nativeWorkloadAudit      `json:"audit"`
-	ManagedRoute        *nativeWorkloadRoute     `json:"managedRoute,omitempty"`
+	Version             int                       `json:"version"`
+	InstallationID      string                    `json:"installationId"`
+	WorkloadOwnerID     string                    `json:"workloadOwnerId"`
+	SlotTargetID        string                    `json:"slotTargetId"`
+	EvidenceTargetID    string                    `json:"evidenceTargetId"`
+	Timeout             Duration                  `json:"timeout"`
+	Slot                effectSlot                `json:"slot"`
+	Render              effectRendering           `json:"render"`
+	Kubernetes          samplerKubernetes         `json:"kubernetes"`
+	PodResourceVersions string                    `json:"podResourceVersions,omitempty"`
+	Registry            registryOwnerUpstream     `json:"registry"`
+	Controller          effectController          `json:"controller"`
+	PlanOwner           ReadOwner                 `json:"planOwner"`
+	ProfileAuthority    workloadProfileAuthority  `json:"profileAuthority"`
+	Publisher           ReadOwner                 `json:"publisher"`
+	Runtime             nativeWorkloadRuntime     `json:"runtime"`
+	Audit               nativeWorkloadAudit       `json:"audit"`
+	ManagedRoute        *nativeWorkloadRoute      `json:"managedRoute,omitempty"`
+	Listener            *workloadReadbackListener `json:"listener,omitempty"`
 }
 
 type nativeWorkloadRuntime struct {
@@ -80,21 +83,68 @@ var nativeExecutableHash = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // OpenNativeWorkloadSampler loads the external observation process for a fixed
 // Deployment and one guarded node. Network calls begin during sampling.
-func OpenNativeWorkloadSampler(path string) (sampler *workloadobservation.SnapshotSampler, publisher *effectreadback.WorkloadPublishClient, release func(), err error) {
-	raw, err := readMaterial(path, maxConfigSize, false)
+func OpenNativeWorkloadSampler(path string) (*workloadobservation.SnapshotSampler, *effectreadback.WorkloadPublishClient, func(), error) {
+	cfg, err := loadNativeWorkloadSamplerConfig(path)
 	if err != nil {
-		return nil, nil, nil, errors.New("could not read trusted native workload sampler configuration")
-	}
-	defer clear(raw)
-	var cfg nativeWorkloadSamplerConfig
-	if err := decodeStrictJSON(raw, &cfg, "native workload sampler configuration"); err != nil {
 		return nil, nil, nil, err
+	}
+	return cfg.open()
+}
+
+// OpenNativeWorkloadSamplerServer installs the protected coordination endpoint
+// for one managed route and one native observation process.
+func OpenNativeWorkloadSamplerServer(path string) (*http.Server, func(), error) {
+	cfg, err := loadNativeWorkloadSamplerConfig(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if cfg.Listener == nil || cfg.ManagedRoute == nil {
+		return nil, nil, errors.New("native workload sampler server requires a listener and a managed route")
 	}
 	budget := cfg.Timeout.Value()
-	if err := cfg.validate(budget); err != nil {
-		return nil, nil, nil, err
+	server, err := ownerListener(cfg.Listener.Listen, "native workload sampler", budget)
+	if err != nil {
+		return nil, nil, err
 	}
-	transports, err := cfg.loadTransports(budget)
+	server.TLSConfig.MinVersion = tls.VersionTLS13
+	leaf := server.TLSConfig.Certificates[0].Leaf
+	callerURI := cfg.Listener.CallerURI
+	if leaf == nil || len(leaf.URIs) != 1 || !ownerhttp.ValidPeerURI(callerURI) ||
+		!ownerhttp.MatchesPeerURI(leaf, leaf.URIs[0].String()) || leaf.URIs[0].String() == callerURI {
+		return nil, nil, errors.New("native workload sampler requires distinct exact listener and caller identities")
+	}
+	sampler, publisher, release, err := cfg.open(callerURI, leaf.URIs[0].String())
+	if err != nil {
+		return nil, nil, err
+	}
+	binding := rolloutbridge.NativeSampleScope{Route: *cfg.routeScope(sampler.Key), SlotTargetID: sampler.Key.TargetID,
+		EvidenceTargetID: sampler.EvidenceTarget, ComponentID: sampler.ComponentID, ControllerID: cfg.Controller.ID}
+	server.Handler, err = rolloutbridge.NewNativeSampleHandler(binding, callerURI, budget, sampler, publisher)
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	return server, release, nil
+}
+
+func loadNativeWorkloadSamplerConfig(path string) (nativeWorkloadSamplerConfig, error) {
+	var cfg nativeWorkloadSamplerConfig
+	raw, err := readMaterial(path, maxConfigSize, false)
+	if err != nil {
+		return cfg, errors.New("could not read trusted native workload sampler configuration")
+	}
+	defer clear(raw)
+	if err := decodeStrictJSON(raw, &cfg, "native workload sampler configuration"); err != nil {
+		return cfg, err
+	}
+	return cfg, cfg.validate(cfg.Timeout.Value())
+}
+
+func (cfg nativeWorkloadSamplerConfig) open(reserved ...string) (sampler *workloadobservation.SnapshotSampler,
+	publisher *effectreadback.WorkloadPublishClient, release func(), err error,
+) {
+	budget := cfg.Timeout.Value()
+	transports, err := cfg.loadTransports(budget, reserved...)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -223,7 +273,7 @@ func (cfg nativeWorkloadSamplerConfig) validate(budget time.Duration) error {
 	return nil
 }
 
-func (cfg nativeWorkloadSamplerConfig) loadTransports(budget time.Duration) (nativeWorkloadTransports, error) {
+func (cfg nativeWorkloadSamplerConfig) loadTransports(budget time.Duration, reserved ...string) (nativeWorkloadTransports, error) {
 	var result nativeWorkloadTransports
 	type upstream struct {
 		owner  ReadOwner
@@ -243,10 +293,9 @@ func (cfg nativeWorkloadSamplerConfig) loadTransports(budget time.Duration) (nat
 	if err != nil {
 		return nativeWorkloadTransports{}, err
 	}
-	var reserved []string
 	if peer := cfg.Controller.ControlPeerURI; peer != "" {
-		if !ownerhttp.ValidPeerURI(peer) {
-			return nativeWorkloadTransports{}, errors.New("native workload sampler requires an exact controller control peer URI when set")
+		if !ownerhttp.ValidPeerURI(peer) || slices.Contains(reserved, peer) {
+			return nativeWorkloadTransports{}, errors.New("native workload sampler requires a distinct exact controller control peer URI when set")
 		}
 		reserved = append(reserved, peer)
 	}
@@ -280,13 +329,17 @@ func (cfg nativeWorkloadSamplerConfig) loadTransports(budget time.Duration) (nat
 	return result, nil
 }
 
+func (cfg nativeWorkloadSamplerConfig) routeScope(key workloadfence.Key) *routeledger.Scope {
+	if cfg.ManagedRoute == nil {
+		return nil
+	}
+	installed := cfg.ManagedRoute
+	return &routeledger.Scope{InstallationID: key.InstallationID, Address: key.Address,
+		TargetID: installed.TargetID, RouteID: installed.RouteID, RouteVersion: installed.RouteVersion}
+}
+
 func (cfg nativeWorkloadSamplerConfig) renderer(key workloadfence.Key, images deploymentrender.ImageSource) (*deploymentrender.Renderer, error) {
 	slot, render := cfg.Slot, cfg.Render
-	var route *routeledger.Scope
-	if installed := cfg.ManagedRoute; installed != nil {
-		route = &routeledger.Scope{InstallationID: key.InstallationID, Address: key.Address,
-			TargetID: installed.TargetID, RouteID: installed.RouteID, RouteVersion: installed.RouteVersion}
-	}
 	return deploymentrender.New(deploymentrender.Config{
 		Key: key, ComponentID: slot.ComponentID, ServiceAccountUID: slot.ServiceAccountUID,
 		Object: workloadfence.Object{ClusterID: slot.ClusterID, Namespace: slot.AccountID, NamespaceUID: slot.NamespaceUID,
@@ -295,7 +348,7 @@ func (cfg nativeWorkloadSamplerConfig) renderer(key workloadfence.Key, images de
 		VaultTLSSecret: render.VaultTLSSecret, VaultTLSCAFile: render.VaultTLSCAFile,
 		RuntimeClassName: render.RuntimeClassName, ReadOnlyRootFilesystem: render.ReadOnlyRootFilesystem,
 		Labels: slot.SelectorLabels, RunAsUser: int64(render.RunAsUser), RunAsGroup: int64(render.RunAsGroup),
-		ImageSource: images, ManagedRoute: route,
+		ImageSource: images, ManagedRoute: cfg.routeScope(key),
 	})
 }
 
