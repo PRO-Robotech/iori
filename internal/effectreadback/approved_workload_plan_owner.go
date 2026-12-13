@@ -171,10 +171,7 @@ func NewWorkloadPlanOwner(config WorkloadPlanOwnerConfig, storage ApprovedWorklo
 			ctx, cancel := context.WithDeadline(r.Context(), deadline)
 			defer cancel()
 			deadline, _ = ctx.Deadline()
-			controller := http.NewResponseController(w)
-			if controller.SetReadDeadline(deadline) == nil {
-				defer func() { _ = controller.SetReadDeadline(time.Time{}) }()
-			}
+			_ = http.NewResponseController(w).SetReadDeadline(deadline)
 			proposal.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}

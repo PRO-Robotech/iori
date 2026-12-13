@@ -26,6 +26,31 @@ import (
 
 const profileProposalTestURI = "spiffe://d6.test/profile-proposal-verifier"
 
+func TestApprovedPlanOwnerProfileProposalKeepsReadDeadlineOnRejection(t *testing.T) {
+	f := newPlanProposalFixture(t)
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, workloadProfileProposalPath,
+		bytes.NewReader(workloadTestBodyJSON(t, f.packet())))
+	request.TLS = f.peer
+	request.Header.Set("Content-Type", "text/plain")
+	response := &proposalDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	before := time.Now()
+	f.read.ServeHTTP(response, request)
+	if response.Code != http.StatusUnsupportedMediaType || len(response.deadlines) != 1 ||
+		!response.deadlines[0].After(before) || len(f.events) != 0 {
+		t.Fatalf("unread rejected body lost its read deadline: status=%d deadlines=%v events=%v", response.Code, response.deadlines, f.events)
+	}
+}
+
+type proposalDeadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadlines []time.Time
+}
+
+func (w *proposalDeadlineRecorder) SetReadDeadline(deadline time.Time) error {
+	w.deadlines = append(w.deadlines, deadline)
+	return nil
+}
+
 func TestApprovedPlanOwnerProfileProposalAdmission(t *testing.T) {
 	fixture := newPlanProposalFixture(t)
 	ordinary := workloadTestVerifiedPeer(t, fixture.ca, workloadTestCaller)
