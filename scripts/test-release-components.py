@@ -138,7 +138,15 @@ class ReleaseComponentsTest(unittest.TestCase):
             contract = self.metadata["contracts"].pop(name)
             (self.bundle / contract["path"]).unlink()
 
+    def downgrade_to_v23(self):
+        for name in self.metadata.pop("siteAssets"):
+            (self.bundle / name).unlink()
+        self.metadata["version"] = 23
+        self.update_bundle()
+
     def downgrade_to_v22(self):
+        if "siteAssets" in self.metadata:
+            self.downgrade_to_v23()
         self.remove_component(KANAME_HISTORY_OWNER)
         self.metadata["version"] = 22
         self.update_bundle()
@@ -541,10 +549,12 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected release components", self.render().stderr)
 
     def test_v23_includes_verified_kaname_history_owner(self):
+        self.downgrade_to_v23()
         self.assert_verified_image_without_native_install(KANAME_HISTORY_OWNER, 23, V23_COMPONENTS)
         self.assert_rejects_changed_runtime_after_rehashing_oci_graph(KANAME_HISTORY_OWNER, invalid_arg="--config")
 
     def test_v23_requires_kaname_history_owner_and_v22_rejects_it(self):
+        self.downgrade_to_v23()
         operation = "kaname-history-owner"
         options = ("--secret", "history-material-v1", "--peer", "iam:app=kaname")
         self.metadata["version"] = 22
@@ -559,6 +569,59 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
         self.assertIn("unexpected release components", self.verify().stderr)
         self.assertIn("unexpected release components", self.render(operation, *options).stderr)
+
+    def test_v24_includes_verified_site_assets(self):
+        self.assertEqual(self.metadata["version"], 24)
+        self.assertEqual(set(self.metadata["components"]), set(V23_COMPONENTS))
+        assets = self.metadata["siteAssets"]
+        self.assertEqual(len(assets), 17)
+        self.assertIn("deploy/envoy-gateway/templates/routes.yaml", assets)
+        self.assertIn("deploy/database-example/templates/postgresql.yaml", assets)
+        self.assertIn("docs/deployment/project-file.md", assets)
+        for name, entry in assets.items():
+            with self.subTest(name=name):
+                content = (SCRIPTS.parent / name).read_bytes()
+                self.assertEqual((self.bundle / name).read_bytes(), content)
+                self.assertEqual(entry, {"path": name, "sha256": hashlib.sha256(content).hexdigest()})
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.render("kaname-history-owner", "--secret", "history-material-v1", "--peer", "iam:app=kaname")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_v24_requires_site_asset_and_metadata_after_rechecksumming(self):
+        name = "deploy/envoy-gateway/templates/gateway.yaml"
+        (self.bundle / name).unlink()
+        self.update_bundle()
+        self.assertIn(f"release evidence does not match bundle: {name}", self.verify().stderr)
+        del self.metadata["siteAssets"][name]
+        self.update_bundle()
+        self.assertIn("unexpected release site asset inventory", self.verify().stderr)
+        del self.metadata["siteAssets"]
+        self.update_bundle()
+        self.assertIn("unexpected release site asset inventory", self.verify().stderr)
+
+    def test_v24_rejects_tampered_site_asset_after_rechecksumming(self):
+        name = "deploy/database-example/templates/postgresql.yaml"
+        asset = self.bundle / name
+        asset.write_bytes(asset.read_bytes() + b"\n# changed site asset\n")
+        self.update_bundle()
+        self.assertIn(f"release evidence does not match bundle: {name}", self.verify().stderr)
+
+    def test_v24_rejects_wrong_site_asset_path_after_rechecksumming(self):
+        name = "docs/deployment/project-file.md"
+        self.metadata["siteAssets"][name]["path"] = "deploy/envoy-gateway/README.md"
+        self.update_bundle()
+        self.assertIn(f"release evidence does not match bundle: {name}", self.verify().stderr)
+
+    def test_v24_rejects_extra_site_asset_paths_after_rechecksumming(self):
+        extra_file = self.bundle / "deploy/database-example/templates/unexpected.yaml"
+        extra_file.write_bytes(b"extra site asset\n")
+        self.update_bundle()
+        self.assertIn("unexpected release site asset inventory: deploy/database-example", self.verify().stderr)
+        extra_file.unlink()
+        (self.bundle / "deploy/envoy-gateway/unexpected").mkdir()
+        self.update_bundle()
+        self.assertIn("unexpected release site asset inventory: deploy/envoy-gateway", self.verify().stderr)
 
     def test_v14_contains_verified_placement_owner_image_without_native_install(self):
         self.downgrade_to_v14()
@@ -1059,7 +1122,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (24, "23", 23.0, True):
+        for version in (25, "24", 24.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -1996,6 +2059,10 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component(V22_COMPONENTS)
 
     def test_v23_signed_evidence_requires_kaname_history_owner(self):
+        self.downgrade_to_v23()
+        self.assert_signed_evidence_requires_component(V23_COMPONENTS)
+
+    def test_v24_signed_evidence_requires_same_components_as_v23(self):
         self.assert_signed_evidence_requires_component(V23_COMPONENTS)
 
     def assert_provenance_binds_image_name_and_manifest_digest(self, component, other_name, other_digest):
@@ -2155,6 +2222,10 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_build_scans_every_component(V22_COMPONENTS)
 
     def test_v23_sbom_build_scans_every_component(self):
+        self.downgrade_to_v23()
+        self.assert_sbom_build_scans_every_component(V23_COMPONENTS)
+
+    def test_v24_sbom_build_scans_same_components_as_v23(self):
         self.assert_sbom_build_scans_every_component(V23_COMPONENTS)
 
     def assert_sbom_reconciles_go_target_under_image_subject(self, component, command):

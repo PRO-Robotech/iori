@@ -51,7 +51,7 @@ COMPONENTS = {
     10: V10_COMPONENTS, 11: V11_COMPONENTS, 12: V12_COMPONENTS, 13: V13_COMPONENTS,
     14: V14_COMPONENTS, 15: V15_COMPONENTS, 16: V16_COMPONENTS,
     17: V17_COMPONENTS, 18: V18_COMPONENTS, 19: V19_COMPONENTS, 20: V19_COMPONENTS,
-    21: V21_COMPONENTS, 22: V22_COMPONENTS, 23: V23_COMPONENTS,
+    21: V21_COMPONENTS, 22: V22_COMPONENTS, 23: V23_COMPONENTS, 24: V23_COMPONENTS,
 }
 NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch", "iori-runtime-guard"}
 POLICY_FIELDS = {
@@ -199,7 +199,7 @@ def prepare_index(args, policy, build_key, cosign_flags, stage):
     version = release["version"]
     components = release["components"]
     require(type(version) is int and version in COMPONENTS and isinstance(components, dict)
-            and set(components) == COMPONENTS[version], "signed evidence requires a version 2 through 23 component inventory")
+            and set(components) == COMPONENTS[version], "signed evidence requires a version 2 through 24 component inventory")
     for directory, suffix in (("sbom", ".spdx.json"), ("provenance", ".sigstore.json")):
         expected = {name + suffix for name in components}
         actual = {path.name for path in (args.evidence / directory).glob("*" + suffix)}

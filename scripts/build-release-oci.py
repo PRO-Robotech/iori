@@ -34,6 +34,26 @@ IMAGE_COMPONENTS = (
     "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
     "iori-launch-admission", "iori-workload-plan-owner", "iori-workload-effect-owner", "iori-job-effect-owner",
 )
+# Keep the v24 source and bundle paths in sync with verify-release-components.py.
+SITE_ASSETS = (
+    "deploy/database-example/Chart.yaml",
+    "deploy/database-example/README.md",
+    "deploy/database-example/publisher/Dockerfile",
+    "deploy/database-example/publisher/main.go",
+    "deploy/database-example/templates/_helpers.tpl",
+    "deploy/database-example/templates/postgresql.yaml",
+    "deploy/database-example/templates/publisher.yaml",
+    "deploy/database-example/values.schema.json",
+    "deploy/database-example/values.yaml",
+    "deploy/envoy-gateway/Chart.yaml",
+    "deploy/envoy-gateway/README.md",
+    "deploy/envoy-gateway/templates/gateway.yaml",
+    "deploy/envoy-gateway/templates/routes.yaml",
+    "deploy/envoy-gateway/values.example.yaml",
+    "deploy/envoy-gateway/values.schema.json",
+    "deploy/envoy-gateway/values.yaml",
+    "docs/deployment/project-file.md",
+)
 
 
 def sha256(path):
@@ -54,9 +74,12 @@ def evidence(bundle, path):
 
 def copy_evidence(source, bundle, source_name, artifact_name):
     original = source / source_name
-    if not original.is_file() or original.is_symlink():
+    if not original.is_file() or any(
+        path.is_symlink() for path in (original, *original.parents) if path.is_relative_to(source)
+    ):
         raise ValueError(f"Missing regular source evidence: {source_name}")
     copied = bundle / artifact_name
+    copied.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(original, copied)
     return evidence(bundle, copied)
 
@@ -190,7 +213,7 @@ def main():
     if not protobuf.is_file() or protobuf.stat().st_size == 0:
         raise ValueError("Expected the generated Iori protobuf descriptor")
     write_json(bundle / "release.json", {
-        "version": 23,
+        "version": 24,
         "artifact": "iori-release-components",
         "sourceRevision": revision,
         "goVersion": go_version,
@@ -241,6 +264,7 @@ def main():
             "goSum": copy_evidence(source, bundle, "go.sum", "evidence/go.sum"),
         },
         "migrations": copy_migrations(source, bundle),
+        "siteAssets": {name: copy_evidence(source, bundle, name, name) for name in SITE_ASSETS},
     })
     write_checksums(bundle, epoch)
 

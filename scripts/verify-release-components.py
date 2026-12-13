@@ -46,6 +46,7 @@ V15_IMAGES = (*V14_IMAGES, RETIRED_ROUTE_OWNER)
 V16_IMAGES = (*V15_IMAGES, ROUTE_EFFECT_OWNER)
 V19_IMAGES = (*V16_IMAGES, VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER)
 V21_IMAGES = (*V19_IMAGES, VAULT_PROJECTION_OWNER)
+V23_IMAGES = (*V21_IMAGES, WORKLOAD_PROFILE_OWNER, KANAME_HISTORY_OWNER)
 IMAGES = {
     1: ("iori-portal", "iori-migrate"),
     2: ("iori-portal", "iori-migrate", "iori-registry-owner"),
@@ -69,7 +70,8 @@ IMAGES = {
     20: V19_IMAGES,
     21: V21_IMAGES,
     22: (*V21_IMAGES, WORKLOAD_PROFILE_OWNER),
-    23: (*V21_IMAGES, WORKLOAD_PROFILE_OWNER, KANAME_HISTORY_OWNER),
+    23: V23_IMAGES,
+    24: V23_IMAGES,
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -79,7 +81,7 @@ NATIVE_COMPONENTS = {
     14: V7_NATIVE_COMPONENTS, 15: V7_NATIVE_COMPONENTS, 16: V7_NATIVE_COMPONENTS,
     17: V17_NATIVE_COMPONENTS, 18: V17_NATIVE_COMPONENTS, 19: V17_NATIVE_COMPONENTS,
     20: V17_NATIVE_COMPONENTS, 21: V17_NATIVE_COMPONENTS, 22: V17_NATIVE_COMPONENTS,
-    23: V17_NATIVE_COMPONENTS,
+    23: V17_NATIVE_COMPONENTS, 24: V17_NATIVE_COMPONENTS,
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -96,6 +98,26 @@ ROUTE_LEDGER_CONTRACT = "contracts/route-ledger.sql"
 VAULT_ROUTE_ATTEMPTS_CONTRACT = "contracts/vault-route-attempts.sql"
 VAULT_PROJECTION_JOURNAL_CONTRACT = "contracts/vault-projection-journal.sql"
 MIGRATION = r"([0-9]{14})_[a-z0-9_]+\.sql"
+# Keep the v24 bundle paths in sync with build-release-oci.py.
+SITE_ASSETS = {
+    "deploy/database-example/Chart.yaml",
+    "deploy/database-example/README.md",
+    "deploy/database-example/publisher/Dockerfile",
+    "deploy/database-example/publisher/main.go",
+    "deploy/database-example/templates/_helpers.tpl",
+    "deploy/database-example/templates/postgresql.yaml",
+    "deploy/database-example/templates/publisher.yaml",
+    "deploy/database-example/values.schema.json",
+    "deploy/database-example/values.yaml",
+    "deploy/envoy-gateway/Chart.yaml",
+    "deploy/envoy-gateway/README.md",
+    "deploy/envoy-gateway/templates/gateway.yaml",
+    "deploy/envoy-gateway/templates/routes.yaml",
+    "deploy/envoy-gateway/values.example.yaml",
+    "deploy/envoy-gateway/values.schema.json",
+    "deploy/envoy-gateway/values.yaml",
+    "docs/deployment/project-file.md",
+}
 
 
 def require(condition, message):
@@ -219,6 +241,20 @@ def verify_evidence(entry, name, checksums):
             f"release evidence does not match bundle: {name}")
 
 
+def verify_site_assets(root, assets, checksums):
+    require(isinstance(assets, dict) and set(assets) == SITE_ASSETS, "unexpected release site asset inventory")
+    for name, entry in assets.items():
+        require(isinstance(entry, dict) and set(entry) == {"path", "sha256"},
+                f"unexpected release site asset metadata: {name}")
+        verify_evidence(entry, name, checksums)
+
+    files = {root / name for name in SITE_ASSETS}
+    directories = {parent for path in files for parent in path.parents}
+    for chart in ("deploy/database-example", "deploy/envoy-gateway"):
+        require(all(path in files or path in directories for path in (root / chart).rglob("*")),
+                f"unexpected release site asset inventory: {chart}")
+
+
 def verify_kaname_contracts(contracts, checksums, version):
     declared = KANAME_CONTRACTS.keys() & contracts.keys()
     present = checksums.keys() & KANAME_CONTRACTS.values()
@@ -328,6 +364,8 @@ def verify(root, revision):
     verify_evidence(release["dependencies"]["goMod"], "evidence/go.mod", checksums)
     verify_evidence(release["dependencies"]["goSum"], "evidence/go.sum", checksums)
     verify_migrations(root, release["migrations"], checksums)
+    if version == 24:
+        verify_site_assets(root, release.get("siteAssets"), checksums)
     return components
 
 
