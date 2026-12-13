@@ -156,7 +156,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v26(self):
-        if self.metadata["version"] == 28:
+        if "docs/product/production/ingress-logs.md" in self.metadata["siteAssets"]:
             self.downgrade_to_v27()
         del self.metadata["contracts"]["jobPodAttempts"]
         (self.bundle / JOB_POD_ATTEMPTS_CONTRACT).unlink()
@@ -753,13 +753,18 @@ class ReleaseComponentsTest(unittest.TestCase):
         }
         self.assertEqual({name for name in assets if name.startswith("deploy/observability/")}, paths)
         paths.add("docs/product/production/ingress-logs.md")
+        executables = {
+            "deploy/observability/render-envoy.py",
+            "deploy/observability/smoke/run.py",
+            "deploy/observability/tests/verify.py",
+        }
         for name in paths:
             with self.subTest(name=name):
                 original = source / name
                 expected = original.read_bytes()
                 artifact = self.bundle / name
                 self.assertEqual(artifact.read_bytes(), expected)
-                self.assertEqual(artifact.stat().st_mode & 0o777, original.stat().st_mode & 0o777)
+                self.assertEqual(artifact.stat().st_mode & 0o777, 0o755 if name in executables else 0o644)
                 self.assertEqual(assets[name], {"path": name, "sha256": hashlib.sha256(expected).hexdigest()})
         result = self.verify()
         self.assertEqual(result.returncode, 0, result.stderr)
