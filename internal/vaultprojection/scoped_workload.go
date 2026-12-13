@@ -173,6 +173,12 @@ func (r *ScopedWorkloadReader) read(ctx context.Context, opening workloadobserva
 	if err != nil || fence == nil {
 		return nil, err
 	}
+	key := r.slot.key
+	if !r.applied.accepts(ctx, key) {
+		return nil, ErrProjectionUnavailable
+	}
+	prefetched := r.applied.prefetchAppliedHead(ctx, key)
+	defer prefetched.stop()
 	allowed, database, err := r.slot.authorize(ctx, before)
 	if ctx.Err() != nil {
 		return nil, ErrProjectionUnavailable
@@ -181,7 +187,11 @@ func (r *ScopedWorkloadReader) read(ctx context.Context, opening workloadobserva
 		return nil, err
 	}
 	database = slices.Clone(database)
-	actual, err := r.applied.ReadVerified(ctx, r.slot.key, before.rules)
+	head, err := prefetched.readAuthorized(ctx)
+	if err != nil {
+		return nil, err
+	}
+	actual, err := r.applied.readVerifiedFromApplied(ctx, key, before.rules, head)
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +223,6 @@ func (r *ScopedWorkloadReader) read(ctx context.Context, opening workloadobserva
 		return nil, err
 	}
 	applied := vaultgrant.AppliedProjection{Revision: strconv.FormatInt(actual.Number, 10), Digest: actual.Digest}
-	key := r.slot.key
 	if err := r.applied.ConfirmAppliedCandidate(ctx, key.InstallationID, key.ProfileDigest, key.SubjectID, applied); err != nil {
 		return nil, err
 	}

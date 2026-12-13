@@ -45,10 +45,6 @@ type ProjectionMetadataPlanReader interface {
 		workloadobservation.ProjectionMetadataOpenings, uint16, []workloadobservation.ObservationOutcome) (*scopedplan.Readback, error)
 }
 
-type readOnlyAppliedJournal interface {
-	ReadAppliedWithoutLocalFlush(context.Context, ProjectionKey) (Revision, error)
-}
-
 type projectionMetadataDependencies struct {
 	lifecycle ProjectionMetadataLifecycle
 	plans     ProjectionMetadataPlanReader
@@ -128,55 +124,18 @@ func (r *WorkloadReader) readProjectionMetadata(ctx context.Context, q workloadf
 	if !r.applied.accepts(ctx, slot.key) {
 		return nil, ErrProjectionUnavailable
 	}
-	// Only the non-flushing journal capability can run before live
-	// authorization. Native policy reads wait for the positive decision.
-	type appliedHead struct {
-		revision Revision
-		err      error
-	}
-	var prefetched chan appliedHead
-	var cancelHead context.CancelFunc
-	if journal, ok := r.applied.journal.(readOnlyAppliedJournal); ok {
-		headCtx, cancel := context.WithCancel(ctx)
-		cancelHead = cancel
-		defer cancelHead()
-		prefetched = make(chan appliedHead, 1)
-		go func() {
-			head, err := journal.ReadAppliedWithoutLocalFlush(headCtx, slot.key)
-			prefetched <- appliedHead{revision: head, err: err}
-		}()
-	}
+	prefetched := r.applied.prefetchAppliedHead(ctx, slot.key)
+	defer prefetched.stop()
 	allowed, database, err := slot.authorize(ctx, current)
 	if err != nil || !allowed {
-		if prefetched != nil {
-			cancelHead()
-			<-prefetched
-		}
 		return nil, err
 	}
 	*stage = workloadProjectionAppliedACL
-	head := appliedHead{err: ErrProjectionUnavailable}
-	pendingHead := false
-	if prefetched != nil {
-		select {
-		case head = <-prefetched:
-		default:
-			// Do not wait on a remote flush that the authorized read
-			// can advance. Cancel the passive read before starting it.
-			cancelHead()
-			pendingHead = true
-		}
+	head, err := prefetched.readAuthorized(ctx)
+	if err != nil {
+		return nil, err
 	}
-	if head.err != nil {
-		head.revision, head.err = r.applied.journal.ReadApplied(ctx, slot.key)
-	}
-	if pendingHead {
-		<-prefetched
-	}
-	if head.err != nil {
-		return nil, head.err
-	}
-	actual, err := r.applied.readVerifiedFromApplied(ctx, slot.key, current.rules, head.revision)
+	actual, err := r.applied.readVerifiedFromApplied(ctx, slot.key, current.rules, head)
 	if err != nil {
 		return nil, err
 	}

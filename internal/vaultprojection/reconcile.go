@@ -26,6 +26,10 @@ type AppliedJournal interface {
 	ReadApplied(context.Context, ProjectionKey) (Revision, error)
 }
 
+type readOnlyAppliedJournal interface {
+	ReadAppliedWithoutLocalFlush(context.Context, ProjectionKey) (Revision, error)
+}
+
 // ApplyJournal confirms a durable fence before performing effects, then
 // publishes the new revision only for a successful native read-back.
 type ApplyJournal interface {
@@ -77,6 +81,65 @@ func (r *Reader) ReadVerified(ctx context.Context, key ProjectionKey, required [
 		return Revision{}, err
 	}
 	return r.readVerifiedFromApplied(ctx, key, required, before)
+}
+
+type appliedHeadResult struct {
+	revision Revision
+	err      error
+}
+
+type appliedHeadPrefetch struct {
+	journal AppliedJournal
+	key     ProjectionKey
+	cancel  context.CancelFunc
+	result  chan appliedHeadResult
+}
+
+// prefetchAppliedHead starts a non-flushing sample for this key and request.
+// The caller must stop it on every exit and wait for live authorization before
+// reading the native ACL or falling back to the standard journal read.
+func (r *Reader) prefetchAppliedHead(ctx context.Context, key ProjectionKey) appliedHeadPrefetch {
+	prefetch := appliedHeadPrefetch{journal: r.journal, key: key}
+	if journal, ok := r.journal.(readOnlyAppliedJournal); ok {
+		readCtx, cancel := context.WithCancel(ctx)
+		result := make(chan appliedHeadResult, 1)
+		prefetch.cancel, prefetch.result = cancel, result
+		go func() {
+			head, err := journal.ReadAppliedWithoutLocalFlush(readCtx, key)
+			result <- appliedHeadResult{revision: head, err: err}
+		}()
+	}
+	return prefetch
+}
+
+func (p *appliedHeadPrefetch) stop() {
+	if p.result != nil {
+		p.cancel()
+		<-p.result
+		p.result = nil
+	}
+}
+
+func (p *appliedHeadPrefetch) readAuthorized(ctx context.Context) (Revision, error) {
+	defer p.stop()
+	if ctx.Err() != nil {
+		return Revision{}, ErrProjectionUnavailable
+	}
+	if p.result != nil {
+		select {
+		case head := <-p.result:
+			p.cancel()
+			p.result = nil
+			if head.err == nil {
+				return head.revision, nil
+			}
+		default:
+			// The authorized read can advance a flush boundary the passive
+			// read is waiting on. Start it before joining the canceled read.
+			p.cancel()
+		}
+	}
+	return p.journal.ReadApplied(ctx, p.key)
 }
 
 // readVerifiedFromApplied still brackets the native policy with two exact

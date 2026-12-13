@@ -156,9 +156,9 @@ func (f *workloadMetadataFixture) ReadApplied(ctx context.Context, key Projectio
 	return f.journal.ReadApplied(ctx, key)
 }
 
-type metadataOpeningAuthority func(context.Context, vaultgrant.RuntimeBindingRequest) (bool, error)
+type openingBindingAuthorityFunc func(context.Context, vaultgrant.RuntimeBindingRequest) (bool, error)
 
-func (f metadataOpeningAuthority) AuthorizeRuntimeBindings(ctx context.Context, request vaultgrant.RuntimeBindingRequest) (bool, error) {
+func (f openingBindingAuthorityFunc) AuthorizeRuntimeBindings(ctx context.Context, request vaultgrant.RuntimeBindingRequest) (bool, error) {
 	return f(ctx, request)
 }
 
@@ -187,7 +187,7 @@ func TestProjectionMetadataOpeningJournalOverlapsAuthorization(t *testing.T) {
 					}
 				}
 				base := f.reader.slot.bindings
-				f.reader.slot.bindings = metadataOpeningAuthority(func(ctx context.Context, request vaultgrant.RuntimeBindingRequest) (bool, error) {
+				f.reader.slot.bindings = openingBindingAuthorityFunc(func(ctx context.Context, request vaultgrant.RuntimeBindingRequest) (bool, error) {
 					if len(f.requests) != 0 {
 						return base.AuthorizeRuntimeBindings(ctx, request)
 					}

@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/scopedeffect"
@@ -40,6 +42,125 @@ func TestScopedProjectionOrdersFreshWitnessesAroundNativeACL(t *testing.T) {
 			t.Fatal("runtime authorization did not check the exact compiled workload binding")
 		}
 	}
+}
+
+func TestScopedProjectionOverlapsAppliedHeadWithOpeningBindingAuthorization(t *testing.T) {
+	opening := []string{"before-owner-IAM", "before-plan", "before-fence", "iam"}
+	closing := []string{"native", "journal", "after-plan", "iam", "after-fence", "after-owner-IAM", "journal"}
+	reusedHead := slices.Concat(opening, closing)
+	ordinaryHead := slices.Concat(opening, []string{"journal"}, closing)
+	for _, tc := range []struct {
+		name                            string
+		headReady, waitForFallback      bool
+		headErr, authorizationErr       error
+		deny, cancelRequest, changeHead bool
+		wantProjection                  bool
+		wantErr                         error
+		wantSteps                       []string
+	}{
+		{name: "ready head", headReady: true, wantProjection: true, wantSteps: reusedHead},
+		{name: "head waits for WAL", waitForFallback: true, wantProjection: true, wantSteps: ordinaryHead},
+		{name: "prefetch failed", headReady: true, headErr: ErrProjectionUnavailable, wantProjection: true, wantSteps: ordinaryHead},
+		{name: "authorization denied", deny: true, wantSteps: opening},
+		{name: "authorization unavailable", authorizationErr: ErrProjectionUnavailable, wantErr: ErrProjectionUnavailable, wantSteps: opening},
+		{name: "request canceled during authorization", cancelRequest: true, wantErr: ErrProjectionUnavailable, wantSteps: opening},
+		{name: "applied head changes during ACL read", headReady: true, changeHead: true, wantErr: ErrProjectionUnavailable,
+			wantSteps: slices.Concat(opening, []string{"native", "journal"})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fixture, reader := scopedProjectionFixtureForTest(t)
+				requestCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				started, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				ordinaryStarted := make(chan struct{})
+				initialHead := fixture.journal.revision
+				reader.applied.journal = scopedProjectionOpeningJournal{
+					AppliedJournal: reader.applied.journal,
+					onRead:         sync.OnceFunc(func() { close(ordinaryStarted) }),
+					prefetch: func(ctx context.Context, key ProjectionKey) (Revision, error) {
+						defer close(finished)
+						if key != reader.slot.key {
+							t.Errorf("prefetched applied head for %v, want %v", key, reader.slot.key)
+						}
+						close(started)
+						select {
+						case <-release:
+							return initialHead, tc.headErr
+						case <-ctx.Done():
+							if tc.waitForFallback {
+								select {
+								case <-ordinaryStarted:
+								case <-requestCtx.Done():
+								}
+							}
+							return Revision{}, ctx.Err()
+						}
+					},
+				}
+				bindings := reader.slot.bindings
+				reader.slot.bindings = openingBindingAuthorityFunc(func(ctx context.Context, request vaultgrant.RuntimeBindingRequest) (bool, error) {
+					allowed, err := bindings.AuthorizeRuntimeBindings(ctx, request)
+					if len(fixture.requests) != 1 {
+						return allowed, err
+					}
+					select {
+					case <-started:
+					case <-ctx.Done():
+						t.Error("the passive head did not start during opening authorization")
+						return false, ctx.Err()
+					}
+					if tc.headReady {
+						close(release)
+						synctest.Wait()
+					}
+					if tc.cancelRequest {
+						cancel()
+					}
+					if tc.deny || tc.authorizationErr != nil {
+						return false, tc.authorizationErr
+					}
+					return allowed, err
+				})
+				if tc.changeHead {
+					afterRead := fixture.native.afterRead
+					fixture.native.afterRead = func() {
+						afterRead()
+						fixture.journal.revision.Number++
+					}
+				}
+
+				got, err := reader.read(requestCtx, workloadobservation.VerifiedObservationOpening{}, fixture.query,
+					fixture.selection, fixture.approved.DirectDelivery.SubjectTokenAudience, fixture.expected)
+				if (got != nil) != tc.wantProjection || !errors.Is(err, tc.wantErr) {
+					t.Fatalf("projection present=%t, error=%v, want present=%t, error=%v", got != nil, err, tc.wantProjection, tc.wantErr)
+				}
+				select {
+				case <-finished:
+				default:
+					t.Fatal("projection returned before the passive journal read stopped")
+				}
+				if !slices.Equal(fixture.steps, tc.wantSteps) {
+					t.Fatalf("read order = %v, want %v", fixture.steps, tc.wantSteps)
+				}
+			})
+		})
+	}
+}
+
+type scopedProjectionOpeningJournal struct {
+	AppliedJournal
+	onRead   func()
+	prefetch func(context.Context, ProjectionKey) (Revision, error)
+}
+
+func (j scopedProjectionOpeningJournal) ReadApplied(ctx context.Context, key ProjectionKey) (Revision, error) {
+	j.onRead()
+	return j.AppliedJournal.ReadApplied(ctx, key)
+}
+
+func (j scopedProjectionOpeningJournal) ReadAppliedWithoutLocalFlush(ctx context.Context, key ProjectionKey) (Revision, error) {
+	return j.prefetch(ctx, key)
 }
 
 func TestScopedProjectionDeniesOrClosesUncertainReadSpans(t *testing.T) {
