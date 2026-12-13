@@ -286,10 +286,12 @@ func (a Approval) valid(config Config) bool {
 		validOAuthIdentifier(a.ProfileTokenAudience) && a.VaultAudience == config.VaultAudience &&
 		a.ProfileTokenAudience != a.VaultAudience && a.ProfileTokenAudience != config.OAuthIssuer &&
 		a.ProfileTokenAudience != config.Audience && jwsv1.ValidID(a.ServiceAccountID) && jwsv1.ValidID(a.ClientID) &&
-		a.validJob(config.JobTargetID)
+		a.MatchesJob(config.JobTargetID)
 }
 
-func (a Approval) validJob(targetID string) bool {
+// MatchesJob binds the approval to its installed Job target and native owner
+// chain. An empty target selects the Deployment profile.
+func (a Approval) MatchesJob(targetID string) bool {
 	job := a.Job
 	if targetID == "" {
 		return job == (JobProvenance{})

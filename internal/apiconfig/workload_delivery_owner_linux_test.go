@@ -21,6 +21,9 @@ import (
 
 func TestWorkloadDeliveryOwnerConfigurationPinsAuthorityAndMounts(t *testing.T) {
 	dir := protectedFixtureDir(t)
+	const jobIssuance = `"jobIssuance":{"database":{"dsnFile":"/opt/job-issuance/dsn","caFile":"/opt/job-issuance/database.pem"},
+		"wal":{"owner":{"origin":"https://wal.test","peerUri":"spiffe://test/wal/owner"},"timeout":"2s"}},`
+	const jobScope = `"observation":{"targetId":"job-target","job":{"ownerId":"job-owner","controllerId":"job-controller"},`
 	const valid = `{
 		"version":1,"installationId":"installation-a","timeout":"2s",
 		"kanameIssuer":"https://kaname.test","kanameTokenCaFile":"/opt/cas/token.pem",
@@ -36,8 +39,12 @@ func TestWorkloadDeliveryOwnerConfigurationPinsAuthorityAndMounts(t *testing.T) 
 	for _, tc := range []struct {
 		name     string
 		from, to string
+		valid    bool
 	}{
-		{name: "installed route"},
+		{name: "installed route", valid: true},
+		{name: "separate Job issuance store", from: `"observation":{`, to: jobIssuance + jobScope, valid: true},
+		{name: "Deployment cannot install Job issuance", from: `"observation":{`, to: jobIssuance + `"observation":{`},
+		{name: "Job issuance requires WAL trust", from: `"observation":{`, to: strings.Replace(jobIssuance, "spiffe://test/wal/owner", "", 1) + jobScope},
 		{name: "unknown additional credential", from: `"tokenReview":{`, to: `"tokenReview":{"vaultTokenFile":"/opt/token",`},
 		{name: "duplicate scope", from: `"profileId":"profile-a"`, to: `"profileId":"profile-a","profileId":"profile-a"`},
 		{name: "unbounded owner read", from: `"timeout":"2s"`, to: `"timeout":"4s"`},
@@ -56,7 +63,7 @@ func TestWorkloadDeliveryOwnerConfigurationPinsAuthorityAndMounts(t *testing.T) 
 			}
 			path := writeFile(t, dir, "delivery.json", []byte(body), 0600)
 			_, err := loadWorkloadDeliveryOwnerConfiguration(path)
-			if (err == nil) != (tc.from == "") {
+			if (err == nil) != tc.valid {
 				t.Fatalf("configuration admitted = %t, error = %v", err == nil, err)
 			}
 		})

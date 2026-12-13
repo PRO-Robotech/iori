@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/jobissuance"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
@@ -30,6 +31,7 @@ const (
 	prepareStageCredentialRecheck prepareStage = "credential-recheck"
 	prepareStageGuardProof        prepareStage = "guard-proof"
 	prepareStageGuardDispatch     prepareStage = "guard-dispatch"
+	prepareStageJobIssuance       prepareStage = "job-issuance"
 	prepareStageUnclassified      prepareStage = "prepare-unclassified"
 )
 
@@ -54,7 +56,7 @@ func NewPrepareHandler(owner *DeliveryOwner) (http.Handler, error) {
 }
 
 func servePrepare(w http.ResponseWriter, r *http.Request,
-	prepare func(context.Context, ApprovalQuery, []byte, []byte) ([]workloaddelivery.Value, error)) {
+	prepare func(context.Context, string, ApprovalQuery, []byte, []byte) ([]workloaddelivery.Value, *jobissuance.Receipt, error)) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if r.TLS == nil || !r.TLS.HandshakeComplete || r.TLS.Version != tls.VersionTLS13 ||
@@ -93,7 +95,8 @@ func servePrepare(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	failure := new(atomic.Pointer[prepareStage])
-	values, err := prepare(context.WithValue(ctx, prepareFailureKey{}, failure), request.Pod, request.ProfileAssertion, request.FederationAssertion)
+	values, _, err := prepare(context.WithValue(ctx, prepareFailureKey{}, failure), request.AttemptID, request.Pod,
+		request.ProfileAssertion, request.FederationAssertion)
 	defer clear(values)
 	if err != nil || ctx.Err() != nil || values == nil || len(values) > 32 {
 		status := http.StatusServiceUnavailable

@@ -5,6 +5,7 @@ package workloadfederation
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/PRO-Robotech/iori/internal/jobissuance"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/vaultpath"
@@ -30,9 +32,11 @@ type ProtectedReadRoute struct {
 // DeliveryOwner authorizes one batch for an admitted Pod. Only selected values
 // are returned to the launcher after the entire approved set is available.
 type DeliveryOwner struct {
-	broker *Broker
-	token  *TokenClient
-	routes map[string]ProtectedReadRoute
+	broker      *Broker
+	token       *TokenClient
+	routes      map[string]ProtectedReadRoute
+	jobTargetID string
+	jobIssuance jobissuance.Recorder
 }
 
 // DeliveryObservation is implemented by the independently configured observer
@@ -46,6 +50,7 @@ type DeliveryObservation interface {
 type ObservationInstallation struct {
 	InstallationID, ClusterID, FederationAudience string
 	Vault                                         vaultkv.Endpoint
+	JobTargetID                                   string
 }
 
 type workloadRouteObserver struct {
@@ -66,7 +71,9 @@ func (o *workloadRouteObserver) ConfirmWorkloadRead(ctx context.Context, req wor
 	return confirmWorkloadRead(ctx, req, proofDigest, o.endpoint, o.observation.ObserveDelivery)
 }
 
-func NewDeliveryOwner(broker *Broker, observer DeliveryObservation, routes []ProtectedReadRoute) (*DeliveryOwner, error) {
+func NewDeliveryOwner(broker *Broker, observer DeliveryObservation, routes []ProtectedReadRoute,
+	issuance jobissuance.Recorder,
+) (*DeliveryOwner, error) {
 	if broker == nil || !installedApprovalReaders(observer) || len(routes) == 0 {
 		return nil, ErrApprovalUnavailable
 	}
@@ -76,7 +83,11 @@ func NewDeliveryOwner(broker *Broker, observer DeliveryObservation, routes []Pro
 		installed.InstallationID != broker.installationID || installed.FederationAudience != token.Issuer() {
 		return nil, ErrApprovalUnavailable
 	}
-	owner := &DeliveryOwner{broker: broker, token: token, routes: make(map[string]ProtectedReadRoute, len(routes))}
+	if issuance != nil && (installed.JobTargetID == "" || !installedApprovalReaders(issuance)) {
+		return nil, ErrApprovalUnavailable
+	}
+	owner := &DeliveryOwner{broker: broker, token: token, routes: make(map[string]ProtectedReadRoute, len(routes)),
+		jobTargetID: installed.JobTargetID, jobIssuance: issuance}
 	for _, route := range routes {
 		endpoint := route.Signer.Endpoint()
 		if route.Client == nil || endpoint != route.Client.Endpoint() || endpoint.KVMount == "" || owner.routes[endpoint.KVMount].Signer != nil ||
@@ -88,29 +99,62 @@ func NewDeliveryOwner(broker *Broker, observer DeliveryObservation, routes []Pro
 	return owner, nil
 }
 
-func (o *DeliveryOwner) Prepare(ctx context.Context, query ApprovalQuery, profileAssertion, federationAssertion []byte) ([]workloaddelivery.Value, error) {
+// Prepare returns received values and, for an enrolled Job, the durable
+// issuance receipt for this exact attempt. Each retry runs authorization and
+// guarded Vault reads afresh.
+func (o *DeliveryOwner) Prepare(ctx context.Context, attemptID string, query ApprovalQuery, profileAssertion,
+	federationAssertion []byte,
+) ([]workloaddelivery.Value, *jobissuance.Receipt, error) {
 	if o == nil || o.broker == nil {
-		return nil, ErrApprovalUnavailable
+		return nil, nil, ErrApprovalUnavailable
 	}
 	var prepared []workloaddelivery.Value
+	var receipt *jobissuance.Receipt
 	err := o.broker.withApproval(ctx, query, profileAssertion, federationAssertion,
 		func(ctx context.Context, current DeliveryApproval, credential Credential) error {
-			if len(current.Bindings) == 0 {
+			switch {
+			case len(current.Bindings) > 32:
+				return ErrApprovalDenied
+			case len(current.Bindings) == 0:
 				prepared = []workloaddelivery.Value{}
+			default:
+				var err error
+				prepared, err = o.readApproved(ctx, current.Approval, credential, current.Bindings)
+				if err != nil {
+					return err
+				}
+			}
+			if o.jobIssuance == nil {
 				return nil
 			}
-			if len(current.Bindings) > 32 {
-				return ErrApprovalDenied
+			committed, err := o.recordIssuance(ctx, attemptID, current)
+			if err != nil {
+				recordPrepareFailure(ctx, prepareStageJobIssuance)
+				return err
 			}
-			var err error
-			prepared, err = o.readApproved(ctx, current.Approval, credential, current.Bindings)
-			return err
+			receipt = &committed
+			return nil
 		})
 	if err != nil {
 		clear(prepared)
-		return nil, err
+		return nil, nil, err
 	}
-	return prepared, nil
+	return prepared, receipt, nil
+}
+
+func (o *DeliveryOwner) recordIssuance(ctx context.Context, attemptID string, current DeliveryApproval) (jobissuance.Receipt, error) {
+	attempt, err := jobissuance.NewAttempt(attemptID, o.jobTargetID, current.Approval, current.Bindings)
+	if err != nil || ctx.Err() != nil {
+		return jobissuance.Receipt{}, ErrApprovalUnavailable
+	}
+	receipt, err := o.jobIssuance.Record(ctx, attempt)
+	if errors.Is(err, jobissuance.ErrConflict) {
+		return jobissuance.Receipt{}, ErrApprovalDenied
+	}
+	if err != nil || ctx.Err() != nil || !receipt.Matches(attempt) {
+		return jobissuance.Receipt{}, ErrApprovalUnavailable
+	}
+	return receipt, nil
 }
 
 func (o *DeliveryOwner) readApproved(ctx context.Context, approval Approval, credential Credential,

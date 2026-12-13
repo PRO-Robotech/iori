@@ -21,11 +21,13 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/jobissuance"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/vaultpath"
+	"github.com/PRO-Robotech/iori/internal/walauthority"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadfederation"
 	"github.com/PRO-Robotech/iori/internal/workloadgrant"
@@ -45,6 +47,12 @@ type workloadDeliveryOwnerConfiguration struct {
 	ObservationVault  workloadDeliveryVault        `json:"observationVault"`
 	Observation       protectedWorkloadObservation `json:"observation"`
 	Routes            []workloadDeliveryGuardRoute `json:"routes"`
+	JobIssuance       *jobIssuanceConfiguration    `json:"jobIssuance,omitempty"`
+}
+
+type jobIssuanceConfiguration struct {
+	Database Database  `json:"database"`
+	WAL      WALConfig `json:"wal"`
 }
 
 type workloadDeliveryTokenReview struct {
@@ -120,6 +128,14 @@ func (cfg workloadDeliveryOwnerConfiguration) validate() error {
 		cfg.TokenReview.CredentialFile == cfg.Observation.Controller.BearerFile {
 		return errors.New("workload delivery requires separate Kubernetes TokenReview and observation credentials")
 	}
+	if issuance := cfg.JobIssuance; issuance != nil {
+		if cfg.Observation.jobTargetID() == "" || !validMaterialPath(issuance.Database.DSNFile) ||
+			!validMaterialPath(issuance.Database.CAFile) || issuance.Database.DSNFile == issuance.Database.CAFile ||
+			!exactHTTPSOrigin(issuance.WAL.Owner.Origin) || !ownerhttp.ValidPeerURI(issuance.WAL.Owner.PeerURI) ||
+			issuance.WAL.Timeout.Value() <= 0 || issuance.WAL.Timeout.Value() > vaultkv.MaxOperationTime {
+			return errors.New("Job issuance requires an installed protected Job, dedicated database and pinned WAL authority")
+		}
+	}
 	return cfg.validateRoutes()
 }
 
@@ -191,6 +207,16 @@ func (cfg workloadDeliveryOwnerConfiguration) install(ctx context.Context, serve
 		return nil, err
 	}
 	identities = append(identities, routesTLS...)
+	var walTLS ownerhttp.Config
+	if cfg.JobIssuance != nil {
+		wal := cfg.JobIssuance.WAL
+		peers = append(peers, wal.Owner.PeerURI)
+		walTLS, err = loadWorkloadOwnerTransport(wal.Owner, wal.Timeout.Value(), peers...)
+		if err != nil {
+			return nil, err
+		}
+		identities = append(identities, vaultRouteIdentity{&walTLS.ClientCertificate, x509.ExtKeyUsageClientAuth})
+	}
 	if err := separateVaultRouteIdentities(peers, identities); err != nil {
 		return nil, err
 	}
@@ -207,7 +233,11 @@ func (cfg workloadDeliveryOwnerConfiguration) install(ctx context.Context, serve
 		return nil, errors.New("invalid workload delivery Kaname admission configuration")
 	}
 	var releaseObservation func()
+	var receiptStore *jobissuance.Postgres
 	release := sync.OnceFunc(func() {
+		if receiptStore != nil {
+			receiptStore.Close()
+		}
 		if releaseObservation != nil {
 			releaseObservation()
 		}
@@ -234,7 +264,15 @@ func (cfg workloadDeliveryOwnerConfiguration) install(ctx context.Context, serve
 	if err != nil {
 		return nil, err
 	}
-	owner, err := workloadfederation.NewDeliveryOwner(broker, observer, routes)
+	var recorder jobissuance.Recorder
+	if cfg.JobIssuance != nil {
+		receiptStore, err = cfg.openJobIssuance(ctx, walTLS)
+		if err != nil {
+			return nil, err
+		}
+		recorder = receiptStore
+	}
+	owner, err := workloadfederation.NewDeliveryOwner(broker, observer, routes, recorder)
 	if err != nil {
 		return nil, err
 	}
@@ -243,6 +281,24 @@ func (cfg workloadDeliveryOwnerConfiguration) install(ctx context.Context, serve
 		return nil, err
 	}
 	return release, nil
+}
+
+func (cfg workloadDeliveryOwnerConfiguration) openJobIssuance(ctx context.Context, wal ownerhttp.Config) (*jobissuance.Postgres, error) {
+	database, err := cfg.JobIssuance.Database.Load()
+	if err != nil {
+		return nil, err
+	}
+	authority, err := walauthority.New(walauthority.Config{InstallationID: cfg.InstallationID, Origin: wal.Origin,
+		PeerURI: wal.PeerURI, ClientCertificate: wal.ClientCertificate, RootCAs: wal.RootCAs, Timeout: wal.Timeout})
+	if err != nil {
+		return nil, err
+	}
+	slot := cfg.Observation.Slot
+	startup, cancel := context.WithTimeout(ctx, cfg.Timeout.Value())
+	defer cancel()
+	return jobissuance.OpenPostgres(startup, database, authority, jobissuance.Slot{InstallationID: cfg.InstallationID,
+		AccountID: slot.AccountID, ProjectID: slot.ProjectID, ApplicationID: slot.ApplicationID,
+		EnvironmentID: slot.EnvironmentID, ComponentID: slot.ComponentID})
 }
 
 func (cfg workloadDeliveryOwnerConfiguration) openTokenReview(ctx context.Context, budget time.Duration) (*workloadfederation.TokenReviewer, error) {

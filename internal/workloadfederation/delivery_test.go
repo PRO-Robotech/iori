@@ -8,13 +8,17 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net/http"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/jobissuance"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/vaultpath"
@@ -43,14 +47,14 @@ func (a deliveryTestAuthority) WithOriginalCredential(ctx context.Context, actor
 }
 
 func TestDeliveryReadsACompleteBatchWithBoundedParallelism(t *testing.T) {
-	approval := brokerApproval()
+	approval := issuanceJobApproval()
 	authority := deliveryTestAuthority{actor: access.Actor{SubjectID: "service_account:" + approval.ServiceAccountID,
 		ClientID: approval.ClientID, AccountID: approval.Scope.AccountID, ExpiresAt: time.Now().Add(time.Minute)}}
 	endpoint := vaultkv.Endpoint{Origin: "https://vault.test", KVMount: "kv", Namespace: approval.Scope.VaultNamespace,
 		AuthMode: vaultkv.AuthProtectedOAuth}
 	config := workloadgrant.Config{InstallationID: approval.Scope.InstallationID, ClusterID: approval.Scope.ClusterID,
 		ProfileID: approval.Scope.ProfileID, ProfileDigest: approval.Scope.ProfileDigest, Audience: "https://guard.test",
-		OAuthIssuer: authority.Issuer(), VaultAudience: authority.Audience(), Endpoint: endpoint}
+		OAuthIssuer: authority.Issuer(), VaultAudience: authority.Audience(), Endpoint: endpoint, JobTargetID: approval.Job.TargetID}
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -66,6 +70,7 @@ func TestDeliveryReadsACompleteBatchWithBoundedParallelism(t *testing.T) {
 	credential := Credential{Actor: authority.actor, Digest: sha256.Sum256([]byte(deliveryBearer)), ExpiresAt: authority.actor.ExpiresAt}
 	var active, firstWave atomic.Int32
 	var failRead atomic.Bool
+	var exchanges atomic.Int32
 	started := make(chan struct{})
 	guard := projectionTestOwner(t, func(w http.ResponseWriter, r *http.Request) {
 		if active.Add(1) > 4 {
@@ -101,15 +106,36 @@ func TestDeliveryReadsACompleteBatchWithBoundedParallelism(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	owner := DeliveryOwner{token: &TokenClient{authority: authority, issuer: authority.Issuer(), audience: authority.Audience()},
+	recordedAt := time.Now().UTC()
+	var recorded []jobissuance.Attempt
+	var rejectStore bool
+	recorder := issuanceRecorderFunc(func(_ context.Context, attempt jobissuance.Attempt) (jobissuance.Receipt, error) {
+		recorded = append(recorded, attempt)
+		if rejectStore {
+			return jobissuance.Receipt{}, errors.New("private PostgreSQL details")
+		}
+		return jobissuance.Receipt{Digest: attempt.Digest(), RecordedAt: recordedAt}, nil
+	})
+	owner := DeliveryOwner{jobTargetID: approval.Job.TargetID, jobIssuance: recorder,
+		token:  &TokenClient{authority: authority, issuer: authority.Issuer(), audience: authority.Audience()},
 		routes: map[string]ProtectedReadRoute{"kv": {Signer: signer, Client: client}}}
 	bindings := make([]workloaddelivery.Binding, 8)
 	for i := range bindings {
 		bindings[i] = workloaddelivery.Binding{Reference: workloaddelivery.Reference{Path: fmt.Sprintf("kv/data/ref-%d", i), Version: "1"},
 			Kind: "config", Key: "value", FileName: fmt.Sprintf("file-%d", i)}
 	}
-	result, err := owner.readApproved(t.Context(), approval, credential, bindings)
-	if err != nil || len(result) != len(bindings) {
+	owner.broker = issuanceBroker(approval, &bindings, brokerExchangeFunc(func(ctx context.Context, _ []byte,
+		_ TokenIdentity, use func(context.Context, Credential) error,
+	) error {
+		exchanges.Add(1)
+		return use(ctx, credential)
+	}))
+	prepare := func(id string) ([]workloaddelivery.Value, *jobissuance.Receipt, error) {
+		return owner.Prepare(t.Context(), brokerUID(id), approval.Query, []byte("profile.jwt.sig"), []byte("federation.jwt.sig"))
+	}
+	result, receipt, err := prepare("8")
+	if err != nil || len(result) != len(bindings) || len(recorded) != 1 || receipt == nil ||
+		!receipt.Matches(recorded[0]) || firstWave.Load() != int32(len(bindings)) {
 		t.Fatalf("parallel approved read failed: %v", err)
 	}
 	for i, item := range result {
@@ -117,8 +143,23 @@ func TestDeliveryReadsACompleteBatchWithBoundedParallelism(t *testing.T) {
 			t.Fatal("delivery did not preserve the complete approved file set")
 		}
 	}
+	for _, private := range []string{deliveryBearer, "profile.jwt.sig", "federation.jwt.sig", "ready", "kv/data/ref-3", "site-a", `"key":"value"`} {
+		if strings.Contains(recorded[0].CanonicalMetadata(), private) {
+			t.Fatalf("receipt disclosed private material %q", private)
+		}
+	}
+	slices.Reverse(bindings)
+	if values, retry, err := prepare("8"); err != nil || len(values) != len(bindings) || retry == nil || *retry != *receipt ||
+		firstWave.Load() != 2*int32(len(bindings)) || exchanges.Load() != 2 || recorded[0].Digest() != recorded[1].Digest() {
+		t.Fatal("an exact issuance replay failed to reauthorize and read the complete guarded binding set")
+	}
 	failRead.Store(true)
-	if partial, err := owner.readApproved(t.Context(), approval, credential, bindings); err == nil || partial != nil {
-		t.Fatal("delivery returned a partial file set after one guarded read failed")
+	if partial, receipt, err := prepare("9"); err != ErrApprovalUnavailable || partial != nil || receipt != nil || len(recorded) != 2 {
+		t.Fatal("one failed guarded read exposed a partial batch or recorded issuance")
+	}
+	failRead.Store(false)
+	rejectStore = true
+	if values, receipt, err := prepare("a"); err != ErrApprovalUnavailable || values != nil || receipt != nil || len(recorded) != 3 {
+		t.Fatal("an unavailable receipt store exposed a successful batch")
 	}
 }

@@ -86,7 +86,7 @@ func NewJobApprovalObserver(cfg JobApprovalObserverConfig) (*JobApprovalObserver
 
 func (o *JobApprovalObserver) Installation() ObservationInstallation {
 	return ObservationInstallation{InstallationID: o.cfg.Scope.InstallationID, ClusterID: o.cfg.ClusterID,
-		FederationAudience: o.cfg.FederationTokenAudience, Vault: o.cfg.Vault}
+		FederationAudience: o.cfg.FederationTokenAudience, Vault: o.cfg.Vault, JobTargetID: o.cfg.Scope.TargetID}
 }
 
 func (o *JobApprovalObserver) ConfirmWorkloadRead(ctx context.Context, req workloadgrant.Request, proofDigest string) (bool, error) {
