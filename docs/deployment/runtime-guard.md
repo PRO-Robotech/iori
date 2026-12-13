@@ -137,3 +137,23 @@ Guard сериализует изменение образов и жизненн
 Для чтения завершившегося защищённого Job задайте `execObservation.terminalReaderUri` с отдельным удостоверением владельца Job. Его точный SPIFFE URI должен отличаться от `birthListener.callerUri` и `birthListener.peerUri`, а CA сертификата должен входить в `birthListener.listen.clientCAFile`. В управляемом namespace выдайте узловому удостоверению Kubernetes право `get` на `jobs` группы `batch`. Guard сопоставляет контролирующую ссылку Pod с UID существующего Job, его защищённым шаблоном Prepare v1 и закреплённым RuntimeClass.
 
 Владелец запрашивает `POST /v1/container-exec-terminal:read` по точному ключу CREATE текущей эпохи и сверяет UID Job. Запись становится доступна после подтверждения Start, наблюдения двух закреплённых exec и выхода init-группы. Журнал сохраняет её после очистки задач runtime. При ошибке сохранения терминального доказательства этот маршрут закрывается до смены эпохи.
+
+## Включить наблюдение cgroup защищённого Job Pod
+
+Добавьте в конфигурацию guard объект `jobPodCgroup`. Без этого объекта режим выключен. Укажите тот же RuntimeClass, что в `execObservation.runtimeClass`, и настройте `execObservation.terminalReaderUri` по предыдущему разделу. В `runtimeHandler` укажите точное значение поля `handler` объекта RuntimeClass. [Контракт Kubernetes RuntimeClass](https://github.com/kubernetes/kubernetes/blob/v1.34.13/staging/src/k8s.io/api/node/v1/types.go#L25-L47)
+
+```json
+{
+  "jobPodCgroup": {
+    "driver": "systemd",
+    "runtimeClass": "iori-job",
+    "runtimeHandler": "iori-job-runc"
+  }
+}
+```
+
+Используйте штатный sandbox controller `podsandbox` и runtime type `io.containerd.runc.v2` на выделенном handler. Явно задайте `SystemdCgroup = true` для `"driver": "systemd"` или `SystemdCgroup = false` для `"driver": "cgroupfs"`. Согласуйте выбранный драйвер с драйвером kubelet и общим значением, которое публикует CRI. Используйте иерархию kubelet `kubepods` с cgroup для каждого Pod. Guard должен видеть хостовые `/sys/fs/cgroup` и `/proc` из пространств имён runtime. Для профиля требуется cgroup v2 и поддержка `openat2`, идентификатора монтирования в `statx` и `pidfd`. [Настройки K3s containerd](https://github.com/k3s-io/k3s/blob/v1.34.13%2Bk3s1/pkg/agent/templates/templates.go#L216-L235) · [Общий драйвер CRI](https://github.com/k3s-io/containerd/blob/203605655a9ab5f95ef12485464f9b0ec78f634d/internal/cri/server/runtime_config_linux.go#L27-L63) · [Иерархия cgroup v2](https://docs.kernel.org/6.6/admin-guide/cgroup-v2.html#un-populated-notification)
+
+Добавьте узловому Kubernetes-удостоверению `get` на `runtimeclasses` группы `node.k8s.io` через ClusterRole и ClusterRoleBinding. Ограничьте правило `resourceNames` точным именем из `jobPodCgroup.runtimeClass`. Guard использует уже настроенный доступ к Node, namespace, Pod и Job. Перед публикацией нового `scopeFile` guard проверяет UID Node и указанную пару RuntimeClass и handler по доверенному Kubernetes API. Через закрытый Unix-сокет он сверяет общий драйвер CRI, наличие выбранного handler и его фактическую настройку `SystemdCgroup`. При несоответствии запуск завершается ошибкой до открытия frontend. [Права Kubernetes RBAC](https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources) · [Status закреплённого containerd](https://github.com/k3s-io/containerd/blob/203605655a9ab5f95ef12485464f9b0ec78f634d/internal/cri/server/status.go)
+
+После успешного `RunPodSandbox` привязка требует живую задачу песочницы и сверку точного Pod, Job, ServiceAccount и `status.qosClass` из Kubernetes. Локальный читатель Guard `ReadJobPodCgroup` возвращает `empty` или `populated` для закреплённого поддерева после подтверждённого `StopPodSandbox`. Для чтения песочница должна оставаться доступной в CRI в состоянии `NOTREADY`. `RemovePodSandbox` освобождает привязку, после Stop она доступна до двух минут. Для запуска и остановки сохраняется результат нативного CRI. Снимок фиксирует состояние одного поддерева в момент чтения. Закрытие Job и долговременное доказательство требуют отдельного барьера.

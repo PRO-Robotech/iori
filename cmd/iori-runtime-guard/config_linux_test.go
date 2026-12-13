@@ -39,6 +39,7 @@ func TestLoadProtectedRuntimeGuardConfig(t *testing.T) {
 			RuntimeClass: "iori-exec", TerminalReaderURI: "spiffe://fixture.iori/node/job-exec-reader", LauncherSHA256: strings.Repeat("a", 64),
 			Applications: map[string]execApplication{image: {Path: "/usr/bin/application", SHA256: strings.Repeat("b", 64)}},
 		},
+		JobPodCgroup: &jobPodCgroupConfig{Driver: "systemd", RuntimeClass: "iori-exec", RuntimeHandler: "iori-runc"},
 	}
 	raw, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
@@ -57,6 +58,21 @@ func TestLoadProtectedRuntimeGuardConfig(t *testing.T) {
 		loaded.ExecObservation.observerConfig().Applications[image].SHA256 != cfg.ExecObservation.Applications[image].SHA256 {
 		t.Fatalf("load protected exec configuration: %+v", loaded.ExecObservation)
 	}
+	if loaded.JobPodCgroup == nil || *loaded.JobPodCgroup != *cfg.JobPodCgroup {
+		t.Fatalf("load protected Job Pod cgroup configuration: %+v", loaded.JobPodCgroup)
+	}
+	disabled := cfg
+	disabled.JobPodCgroup = nil
+	defaultConfig, err := json.Marshal(disabled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, defaultConfig, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := loadConfig(path); err != nil || got.JobPodCgroup != nil {
+		t.Fatalf("cgroup observation was not disabled by default: %+v, %v", got.JobPodCgroup, err)
+	}
 
 	for _, test := range []struct {
 		name, old, replacement string
@@ -71,6 +87,12 @@ func TestLoadProtectedRuntimeGuardConfig(t *testing.T) {
 		{"invalid exec digest", cfg.ExecObservation.LauncherSHA256, "sha256:fake"},
 		{"terminal reader aliases live reader", cfg.ExecObservation.TerminalReaderURI, cfg.BirthListener.CallerURI},
 		{"invalid terminal reader URI", cfg.ExecObservation.TerminalReaderURI, "https://fixture.iori/reader"},
+		{"different terminal runtime class", `"runtimeClass": "iori-exec"`, `"runtimeClass": "another-class"`},
+		{"invalid cgroup driver", `"driver": "systemd"`, `"driver": "unified"`},
+		{"implicit cgroup driver", `"driver": "systemd"`, `"driver": ""`},
+		{"non-label runtime handler", `"runtimeHandler": "iori-runc"`, `"runtimeHandler": "iori.runc"`},
+		{"ambiguous runtime handler", `"runtimeHandler": "iori-runc"`, `"runtimeHandler": "a", "runtimeHandler": "iori-runc"`},
+		{"cgroup without terminal profile", "\n    \"terminalReaderUri\": \"spiffe://fixture.iori/node/job-exec-reader\",", ""},
 		{"unpinned application", image, "registry.fixture/approved:latest"},
 		{"scope points at config", cfg.ScopeFile, path},
 		{"scope inside journal", cfg.ScopeFile, filepath.Join(cfg.JournalDirectory, "scope.json")},

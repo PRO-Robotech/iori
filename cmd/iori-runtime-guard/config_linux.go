@@ -54,6 +54,7 @@ type config struct {
 	BirthListener    birthListenerConfig    `json:"birthListener"`
 	Kubernetes       kubernetesPolicyConfig `json:"kubernetes"`
 	ExecObservation  *execObservationConfig `json:"execObservation,omitempty"`
+	JobPodCgroup     *jobPodCgroupConfig    `json:"jobPodCgroup,omitempty"`
 
 	timeout, mutationTimeout time.Duration
 }
@@ -67,12 +68,19 @@ type execObservationConfig struct {
 	Applications      map[string]execApplication `json:"applications"`
 }
 
+type jobPodCgroupConfig struct {
+	Driver         string `json:"driver"`
+	RuntimeClass   string `json:"runtimeClass"`
+	RuntimeHandler string `json:"runtimeHandler"`
+}
+
 type execApplication struct {
 	Path   string `json:"path"`
 	SHA256 string `json:"sha256"`
 }
 
 var runtimeClassName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
+var runtimeHandlerName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 var executableSHA = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 func (e execObservationConfig) observerConfig() workloadexec.Config {
@@ -177,6 +185,11 @@ func (c *config) validate(path string) error {
 			}
 		}
 	}
+	if c.JobPodCgroup != nil {
+		if err := c.JobPodCgroup.validate(c.ExecObservation); err != nil {
+			return err
+		}
+	}
 	var err error
 	c.timeout, err = time.ParseDuration(c.Timeout)
 	if err != nil || c.timeout <= 0 || c.timeout > 30*time.Second {
@@ -188,6 +201,16 @@ func (c *config) validate(path string) error {
 		if err != nil || c.mutationTimeout < c.timeout || c.mutationTimeout > 10*time.Minute {
 			return errors.New("runtime guard mutationTimeout must be at least timeout and at most 10m")
 		}
+	}
+	return nil
+}
+
+func (c jobPodCgroupConfig) validate(exec *execObservationConfig) error {
+	if c.Driver != "systemd" && c.Driver != "cgroupfs" {
+		return errors.New("Job Pod cgroup observation requires driver systemd or cgroupfs")
+	}
+	if exec == nil || exec.TerminalReaderURI == "" || c.RuntimeClass != exec.RuntimeClass || !runtimeHandlerName.MatchString(c.RuntimeHandler) {
+		return errors.New("Job Pod cgroup observation requires an explicit handler for the installed terminal Job RuntimeClass")
 	}
 	return nil
 }
@@ -249,26 +272,27 @@ func (k kubernetesPolicyConfig) policy(ctx context.Context, nodeName, nodeUID, t
 	if err != nil {
 		return nil, errors.New("could not load runtime guard Kubernetes trust roots")
 	}
-	credentials := func(ctx context.Context) (string, error) {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		raw, err := trustedfile.Read(k.TokenFile, maxTokenSize, true)
-		if err != nil {
-			return "", errors.New("could not read protected runtime guard Kubernetes token")
-		}
-		defer clear(raw)
-		token := bytes.TrimSpace(raw)
-		if len(token) == 0 {
-			return "", errors.New("runtime guard Kubernetes token is empty")
-		}
-		return string(token), nil
-	}
-	if _, err := credentials(ctx); err != nil {
+	if _, err := k.credential(ctx); err != nil {
 		return nil, err
 	}
-	return criguard.NewKubernetesPolicy(criguard.KubernetesPolicyConfig{Origin: k.Origin, RootCAs: roots, Credentials: credentials,
+	return criguard.NewKubernetesPolicy(criguard.KubernetesPolicyConfig{Origin: k.Origin, RootCAs: roots, Credentials: k.credential,
 		Timeout: timeout, NodeName: nodeName, NodeUID: kubeobserve.UID(nodeUID), Namespaces: k.Namespaces, TerminalJobRuntimeClass: terminalJobRuntimeClass})
+}
+
+func (k kubernetesPolicyConfig) credential(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	raw, err := trustedfile.Read(k.TokenFile, maxTokenSize, true)
+	if err != nil {
+		return "", errors.New("could not read protected runtime guard Kubernetes token")
+	}
+	defer clear(raw)
+	token := bytes.TrimSpace(raw)
+	if len(token) == 0 {
+		return "", errors.New("runtime guard Kubernetes token is empty")
+	}
+	return string(token), nil
 }
 
 func readRoots(path string) (*x509.CertPool, error) {

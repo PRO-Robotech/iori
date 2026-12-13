@@ -74,6 +74,13 @@ func run(ctx context.Context, path string) error {
 	if err != nil {
 		return errors.New("could not verify the guarded runtime incarnation")
 	}
+	var jobPodCgroup *criguard.JobPodCgroupConfig
+	if profile := cfg.JobPodCgroup; profile != nil {
+		if err := checkJobPodCgroupReadiness(ctx, cfg, runtime); err != nil {
+			return err
+		}
+		jobPodCgroup = &criguard.JobPodCgroupConfig{Driver: profile.Driver, RuntimeHandler: profile.RuntimeHandler}
+	}
 	epoch, err := uuid.NewRandom()
 	if err != nil {
 		return errors.New("could not allocate a runtime epoch")
@@ -93,7 +100,7 @@ func run(ctx context.Context, path string) error {
 	}
 	defer frontend.Close()
 	guardConfig := criguard.Config{Runtime: runtime, Scope: scope, JournalDirectory: cfg.JournalDirectory,
-		PodPolicy: policy, MutationTimeout: cfg.mutationTimeout}
+		PodPolicy: policy, MutationTimeout: cfg.mutationTimeout, JobPodCgroup: jobPodCgroup}
 	if cfg.ExecObservation != nil {
 		guardConfig.ExecRuntimeClass = cfg.ExecObservation.RuntimeClass
 	}
