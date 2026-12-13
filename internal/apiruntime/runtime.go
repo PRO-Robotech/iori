@@ -22,6 +22,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apigrpc"
 	"github.com/PRO-Robotech/iori/internal/apihttp"
 	"github.com/PRO-Robotech/iori/internal/apiserver"
+	"github.com/PRO-Robotech/iori/internal/appmetrics"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/kanameregistry"
 	"github.com/PRO-Robotech/iori/internal/maintenancehttp"
@@ -72,6 +73,7 @@ type Config struct {
 	Vault                    VaultConfig
 	Maintenance              *MaintenanceConfig
 	VaultProjectionAuthority *VaultProjectionAuthorityConfig
+	ApplicationMetrics       *appmetrics.Client
 }
 
 // Authorities supplies the scoped clients for each independent owner. The

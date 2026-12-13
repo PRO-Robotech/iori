@@ -43,6 +43,7 @@ type policyDocument struct {
 }
 
 type openAPIOperation struct {
+	HTTPOnly      bool   `yaml:"x-iori-http-only"`
 	RPC           string `yaml:"x-proto-rpc"`
 	Permission    string `yaml:"x-kaname-permission"`
 	Lane          string `yaml:"x-authz-lane"`
@@ -181,13 +182,32 @@ func checkOpenAPI(t *testing.T, policy policyDocument, api openAPIDocument) {
 			endpoint string
 		}{op, endpoint}
 	}
+	metricsFound := false
 	for path, methods := range api.Paths {
 		for method, op := range methods {
-			add(op, strings.ToUpper(method)+" "+path)
+			endpoint := strings.ToUpper(method) + " " + path
+			if endpoint == "GET /environments/{environment_id}/metrics" {
+				if !op.HTTPOnly || op.RPC != "" || op.Permission != "iori.environments.getRevisionStatus" ||
+					op.Lane != "scope_filtered" || op.Target != "iori_environment" || op.Action != "readRevisionStatus" {
+					t.Errorf("%s must be HTTP-only with the exact Environment revision status permission", endpoint)
+				}
+				metricsFound = true
+				continue
+			}
+			if op.HTTPOnly {
+				t.Errorf("%s cannot declare an HTTP-only operation outside the metrics binding", endpoint)
+			}
+			add(op, endpoint)
 		}
 	}
 	for _, op := range api.Private {
+		if op.HTTPOnly {
+			t.Errorf("private gRPC operation %s cannot be HTTP-only", op.RPC)
+		}
 		add(op, "private-grpc")
+	}
+	if !metricsFound {
+		t.Error("OpenAPI is missing the application metrics HTTP binding")
 	}
 	if len(api.Paths) == 0 || len(api.Private) == 0 {
 		t.Fatal("must compare both HTTP and private gRPC surfaces")

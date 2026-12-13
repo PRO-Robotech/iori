@@ -98,7 +98,7 @@ func NewObservedWithVaultCredential(svc *service.Service, authority access.Autho
 	}
 	return &edge{
 		next: mux, authority: authority, ceremonyAvailable: ceremonyAvailable, accepting: accepting, metrics: metrics,
-		vaultCredentials:    vaultCredentials,
+		vaultCredentials: vaultCredentials, applicationMetrics: svc,
 		reservationsEnabled: applications != nil, confirmationEnabled: svc.ConfirmationEnabled(), catalogEnabled: svc.CatalogEnabled(),
 		historyEnabled: svc.HistoryEnabled(), auditEnabled: svc.AuditEnabled(), assignmentsEnabled: svc.AssignmentsEnabled(),
 		statusEnabled: svc.StatusEnabled(), vaultEnabled: secrets != nil && configs != nil,
@@ -107,6 +107,7 @@ func NewObservedWithVaultCredential(svc *service.Service, authority access.Autho
 
 type edge struct {
 	next                http.Handler
+	applicationMetrics  *service.Service
 	authority           access.Authority
 	accepting           func() bool
 	metrics             *Metrics
@@ -190,6 +191,16 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status.Error(codes.Unauthenticated, "authentication level is insufficient"))
 		return
 	}
+	if rpc == applicationMetricsOperation {
+		if _, err := readBody(bodyWriter, r, nil); err != nil {
+			writeError(w, err)
+			return
+		}
+		authorized, cancelAuthorization := context.WithDeadline(ctx, actor.ExpiresAt)
+		defer cancelAuthorization()
+		e.serveApplicationMetrics(w, r.WithContext(service.WithAttempt(authorized, actor, requestID, "", store.PublicAudience)))
+		return
+	}
 	if err := e.validateQuery(r); err != nil {
 		writeError(w, err)
 		return
@@ -245,6 +256,10 @@ func usesHeavyQueryPool(rpc, query string) bool {
 }
 
 func (e *edge) route(method, path string) (protoreflect.MessageDescriptor, string, bool) {
+	if method == http.MethodGet && e.applicationMetrics != nil &&
+		e.applicationMetrics.ApplicationMetricsEnabled() && applicationMetricsPath.MatchString(path) {
+		return nil, applicationMetricsOperation, true
+	}
 	if e.vaultEnabled {
 		if shape, rpc, matched := vaultRoute(method, path); matched {
 			return shape, rpc, true

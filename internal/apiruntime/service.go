@@ -73,5 +73,8 @@ func assembleService(repo *store.Store, public *access.Kaname, cfg Config, owner
 			return nil, fmt.Errorf("configure %s: %w", stage.name, err)
 		}
 	}
+	if cfg.ApplicationMetrics != nil {
+		return svc.WithApplicationMetrics(cfg.ApplicationMetrics)
+	}
 	return svc, nil
 }

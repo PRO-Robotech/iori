@@ -11,6 +11,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
+	"github.com/PRO-Robotech/iori/internal/appmetrics"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/regproof"
 	"github.com/PRO-Robotech/iori/internal/service"
@@ -25,6 +26,21 @@ type RuntimeConfig struct {
 	KanameAuthorities      *KanameAuthorities `json:"kanameAuthorities,omitempty"`
 	Registration           RegistrationConfig `json:"registration"`
 	AssignmentProof        AssignmentProof    `json:"assignmentProof"`
+
+	ApplicationMetrics *applicationMetricsConfig `json:"applicationMetrics,omitempty"`
+}
+
+type applicationMetricsConfig struct {
+	QueryRangeURL string `json:"queryRangeUrl"`
+	TLS           MTLS   `json:"tls"`
+}
+
+func (c applicationMetricsConfig) load() (*appmetrics.Client, error) {
+	credentials, err := c.TLS.Load()
+	if err != nil {
+		return nil, err
+	}
+	return appmetrics.New(c.QueryRangeURL, credentials)
 }
 
 type KanameAdmission struct {
@@ -134,6 +150,11 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 		return apiruntime.Config{}, err
 	}
 	runtime := c.Runtime
+	if runtime.ApplicationMetrics != nil {
+		if result.ApplicationMetrics, err = runtime.ApplicationMetrics.load(); err != nil {
+			return apiruntime.Config{}, fmt.Errorf("load runtime.applicationMetrics: %w", err)
+		}
+	}
 	if runtime.KanameIssuer == "" || runtime.PublicKaname.Audience == "" || runtime.PrivateKaname.Audience == "" ||
 		runtime.PublicKaname.Audience == runtime.PrivateKaname.Audience || runtime.PrivateKaname.PortalClientID != "" ||
 		len(runtime.PrivateKaname.ServiceAccountClients) == 0 {
