@@ -15,46 +15,62 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloadgrant"
 )
 
-// TerminalJobPrepareVerifier joins one terminal Pod's authenticated node
-// evidence to the exact issuance on the approved PostgreSQL history. Inventory,
-// exit outcome and drain are the responsibility of the terminal owner.
+// TerminalJobPrepareVerifier joins the retained Pod's CRI exit, guarded exec
+// and Prepare receipt to its original approval. Complete inventory and drain
+// are the responsibility of the terminal owner.
 type TerminalJobPrepareVerifier struct {
+	runtime        TerminalJobRuntimeObserver
 	execs          kubeobserve.TerminalContainerExecHistory
 	receipts       IssuanceReceiptConfirmer
 	vaultNamespace string
+}
+
+// TerminalJobRuntimeObserver is pinned to the node serving the retained Pod.
+type TerminalJobRuntimeObserver interface {
+	Observe(context.Context, kubeobserve.Pod, kubeobserve.UID) (kubeobserve.TerminalJobRuntimeObservation, error)
 }
 
 type IssuanceReceiptConfirmer interface {
 	ConfirmReceipt(context.Context, jobissuance.ReceiptLookup) (jobissuance.Receipt, error)
 }
 
-func NewTerminalJobPrepareVerifier(execs kubeobserve.TerminalContainerExecHistory,
-	receipts IssuanceReceiptConfirmer, vaultNamespace string,
-) (*TerminalJobPrepareVerifier, error) {
-	if execs == nil || receipts == nil {
-		return nil, jobledger.ErrInvalid
-	}
-	return &TerminalJobPrepareVerifier{execs: execs, receipts: receipts, vaultNamespace: vaultNamespace}, nil
+// TerminalJobPrepareConfirmation is evidence for one observed container
+// attempt and its exact Prepare. The Job may still have other effects.
+type TerminalJobPrepareConfirmation struct {
+	Runtime kubeobserve.TerminalJobRuntimeObservation
+	Receipt jobissuance.Receipt
 }
 
-// Confirm binds the retained Kubernetes attempt and sealed plan to the
-// marker observed on its actual mounted volume. key identifies the sandbox
-// and container recorded by the installed runtime authority for that Pod.
-func (v *TerminalJobPrepareVerifier) Confirm(ctx context.Context, lineage *TerminalJobLineage,
-	key kubeobserve.ManifestBirthKey,
-) (jobissuance.Receipt, error) {
-	if v == nil || ctx == nil || ctx.Err() != nil || !matchesTerminalJobContainer(lineage, key) {
-		return jobissuance.Receipt{}, jobledger.ErrUnavailable
+func NewTerminalJobPrepareVerifier(runtime TerminalJobRuntimeObserver, execs kubeobserve.TerminalContainerExecHistory,
+	receipts IssuanceReceiptConfirmer, vaultNamespace string,
+) (*TerminalJobPrepareVerifier, error) {
+	if runtime == nil || execs == nil || receipts == nil {
+		return nil, jobledger.ErrInvalid
+	}
+	return &TerminalJobPrepareVerifier{runtime: runtime, execs: execs, receipts: receipts, vaultNamespace: vaultNamespace}, nil
+}
+
+// Confirm derives the attempt key from the native runtime before reading the
+// guarded CREATE, exec and Prepare marker for that same container.
+func (v *TerminalJobPrepareVerifier) Confirm(ctx context.Context, lineage *TerminalJobLineage) (TerminalJobPrepareConfirmation, error) {
+	if v == nil || ctx == nil || ctx.Err() != nil || lineage == nil || lineage.Profile == nil ||
+		lineage.Profile.DirectDelivery == nil || lineage.Launch == nil {
+		return TerminalJobPrepareConfirmation{}, jobledger.ErrUnavailable
 	}
 	ticket, pod, profile := lineage.Ticket, lineage.Birth.Pod, lineage.Profile
 	bindings, ok := profile.DeliveryBindings()
 	if !ok {
-		return jobissuance.Receipt{}, jobledger.ErrUnavailable
+		return TerminalJobPrepareConfirmation{}, jobledger.ErrUnavailable
 	}
-	proof, err := v.execs.ReadTerminalContainerExec(ctx, key)
+	native, err := v.runtime.Observe(ctx, pod, lineage.Birth.NamespaceUID)
+	if err != nil || ctx.Err() != nil || !matchesTerminalJobContainer(lineage, native) {
+		return TerminalJobPrepareConfirmation{}, jobledger.ErrUnavailable
+	}
+	proof, err := v.execs.ReadTerminalContainerExec(ctx, native.Key)
 	if err != nil || ctx.Err() != nil || proof.JobUID != lineage.Job.UID ||
-		proof.Birth.Key != key || proof.Exec.Key != key || proof.Birth.ManifestDigest != lineage.Launch.ManifestDigest {
-		return jobissuance.Receipt{}, jobledger.ErrUnavailable
+		proof.Birth.Key != native.Key || proof.Exec.Key != native.Key ||
+		!matchesTerminalJobBirth(lineage, native, proof.Birth) {
+		return TerminalJobPrepareConfirmation{}, jobledger.ErrUnavailable
 	}
 
 	address := ticket.Scope.Address
@@ -69,7 +85,7 @@ func (v *TerminalJobPrepareVerifier) Confirm(ctx context.Context, lineage *Termi
 	marker := proof.Prepare.Marker
 	if !scope.Valid() || marker.Version != workloaddelivery.PrepareWireVersion ||
 		marker.Pod != expectedPod || !workloaddelivery.ValidMaterialDigest(marker.ReceiptDigest) {
-		return jobissuance.Receipt{}, jobledger.ErrUnavailable
+		return TerminalJobPrepareConfirmation{}, jobledger.ErrUnavailable
 	}
 	receipt, err := v.receipts.ConfirmReceipt(ctx, jobissuance.ReceiptLookup{
 		Scope: scope, Marker: marker, Pod: expectedPod,
@@ -83,16 +99,14 @@ func (v *TerminalJobPrepareVerifier) Confirm(ctx context.Context, lineage *Termi
 	})
 	if err != nil || ctx.Err() != nil || receipt.Digest != marker.ReceiptDigest ||
 		receipt.RecordedAt.IsZero() {
-		return jobissuance.Receipt{}, jobledger.ErrUnavailable
+		return TerminalJobPrepareConfirmation{}, jobledger.ErrUnavailable
 	}
-	return receipt, nil
+	return TerminalJobPrepareConfirmation{Runtime: native, Receipt: receipt}, nil
 }
 
-func matchesTerminalJobContainer(lineage *TerminalJobLineage, key kubeobserve.ManifestBirthKey) bool {
-	if lineage == nil || lineage.Profile == nil || lineage.Profile.DirectDelivery == nil || lineage.Launch == nil {
-		return false
-	}
+func matchesTerminalJobContainer(lineage *TerminalJobLineage, native kubeobserve.TerminalJobRuntimeObservation) bool {
 	ticket, pod, profile := lineage.Ticket, lineage.Birth.Pod, lineage.Profile
+	key := native.Key
 	expectedScope := statusevidence.Scope{Address: ticket.Scope.Address, AssignmentGeneration: ticket.Pair.Generation,
 		SpecRevision: ticket.Pair.Revision, ProtectedTargetsDigest: ticket.Pair.TargetsDigest}
 	if !validTicket(ticket) || profile.Scope != expectedScope || profile.ComponentID != ticket.Key.ComponentID ||
@@ -103,6 +117,8 @@ func matchesTerminalJobContainer(lineage *TerminalJobLineage, key kubeobserve.Ma
 		lineage.Birth.NamespaceUID != key.NamespaceUID || lineage.Birth.ServiceAccountUID != kubeobserve.UID(profile.ServiceAccountUID) ||
 		pod.Namespace != ticket.Slot.Namespace || pod.ServiceAccountName != ticket.Scope.Address.ApplicationID ||
 		(pod.Phase != kubeobserve.PodSucceeded && pod.Phase != kubeobserve.PodFailed) ||
+		native.PodResourceVersion == "" || native.PodResourceVersion != pod.ResourceVersion ||
+		(native.ExitCode == 0) != (pod.Phase == kubeobserve.PodSucceeded) ||
 		lineage.Launch.ChangeDigest != ticket.ChangeDigest || lineage.Launch.Plan.ImageDigest != ticket.ImageDigest ||
 		key.Scope.InstallationID != ticket.Scope.InstallationID || key.Scope.ClusterID != ticket.Slot.ClusterID ||
 		key.NamespaceUID != kubeobserve.UID(ticket.Slot.NamespaceUID) || key.PodUID != pod.UID || key.ContainerName != "app" ||
@@ -111,5 +127,15 @@ func matchesTerminalJobContainer(lineage *TerminalJobLineage, key kubeobserve.Ma
 	}
 	app := pod.ContainerStatuses[0]
 	return app.Name == key.ContainerName && app.State == kubeobserve.ContainerTerminated && app.RestartCount == 0 &&
-		app.ContainerID == "containerd://"+key.ContainerID
+		app.ContainerID == "containerd://"+key.ContainerID && app.Termination != nil && app.Termination.ContainerID == app.ContainerID &&
+		app.Termination.ExitCode != nil && native.ExitCode == *app.Termination.ExitCode
+}
+
+func matchesTerminalJobBirth(lineage *TerminalJobLineage, native kubeobserve.TerminalJobRuntimeObservation, birth kubeobserve.ManifestBirth) bool {
+	return birth.ImageReference != "" && birth.ImageReference == lineage.Launch.DirectApproval().ApplicationImage &&
+		birth.ImageReference == native.RequestedImage && birth.ManifestDigest == lineage.Launch.ManifestDigest &&
+		workloaddelivery.ValidMaterialDigest(native.ConfigDigest) && native.ConfigDigest != birth.ManifestDigest &&
+		birth.ConfigDigest == native.ConfigDigest && native.ContainerCreatedAt.Unix() > 0 &&
+		birth.ContainerCreatedAt.Equal(native.ContainerCreatedAt) &&
+		!birth.RecordedAt.Before(birth.ContainerCreatedAt) && !birth.RecordedAt.After(native.StartedAt)
 }

@@ -22,6 +22,12 @@ func (f terminalExecReaderFunc) ReadTerminalContainerExec(ctx context.Context, k
 	return f(ctx, key)
 }
 
+type terminalJobRuntimeFunc func(context.Context, kubeobserve.Pod, kubeobserve.UID) (kubeobserve.TerminalJobRuntimeObservation, error)
+
+func (f terminalJobRuntimeFunc) Observe(ctx context.Context, pod kubeobserve.Pod, namespace kubeobserve.UID) (kubeobserve.TerminalJobRuntimeObservation, error) {
+	return f(ctx, pod, namespace)
+}
+
 type issuanceConfirmerFunc func(context.Context, jobissuance.ReceiptLookup) (jobissuance.Receipt, error)
 
 func (f issuanceConfirmerFunc) ConfirmReceipt(ctx context.Context, lookup jobissuance.ReceiptLookup) (jobissuance.Receipt, error) {
@@ -29,7 +35,7 @@ func (f issuanceConfirmerFunc) ConfirmReceipt(ctx context.Context, lookup jobiss
 }
 
 func TestConfirmTerminalJobPrepareRequiresNodeAndOriginalPlan(t *testing.T) {
-	ticket, approved, _, _ := terminalApprovalFixture(t)
+	ticket, approved, _, platform := terminalApprovalFixture(t)
 	profile, _, err := approved.DecodeDeliveryProfile()
 	if err != nil {
 		t.Fatal(err)
@@ -38,6 +44,16 @@ func TestConfirmTerminalJobPrepareRequiresNodeAndOriginalPlan(t *testing.T) {
 	ticket.Slot.NamespaceUID = "38cfbc0a-f137-4409-8c34-42032dfcf4ce"
 	profile.NamespaceUID = ticket.Slot.NamespaceUID
 	profile.ServiceAccountUID = "aea2f583-249d-4be7-bc45-c89bd3a6eca2"
+	sealed, err := deploymentrender.NewSealedJobPodVerifier(platform)
+	if err != nil {
+		t.Fatal(err)
+	}
+	launch, err := sealed.Open(jobledger.ActiveRunQuery{Gate: approved.Selection.Gate, Key: ticket.Key, Slot: ticket.Slot,
+		DefinitionDigest: ticket.DefinitionDigest, ChangeDigest: ticket.ChangeDigest}, profile, approved.Plan.PodTemplate,
+		ticket.ImageDigest, approved.ManifestDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
 	key := kubeobserve.ManifestBirthKey{
 		Scope: kubeobserve.ManifestBirthScope{
 			InstallationID: ticket.Scope.InstallationID, ClusterID: ticket.Slot.ClusterID,
@@ -45,12 +61,19 @@ func TestConfirmTerminalJobPrepareRequiresNodeAndOriginalPlan(t *testing.T) {
 		NamespaceUID: kubeobserve.UID(ticket.Slot.NamespaceUID), PodUID: terminalPodUID,
 		ContainerName: "app", ContainerID: strings.Repeat("a", 64), SandboxID: strings.Repeat("b", 64),
 	}
+	exitCode := int32(0)
+	containerID := "containerd://" + key.ContainerID
 	pod := kubeobserve.Pod{
-		Name: "terminal-pod", UID: key.PodUID, Namespace: ticket.Slot.Namespace, Phase: kubeobserve.PodSucceeded,
+		Name: "terminal-pod", UID: key.PodUID, Namespace: ticket.Slot.Namespace, ResourceVersion: "50", Phase: kubeobserve.PodSucceeded,
 		ServiceAccountName: ticket.Scope.Address.ApplicationID, ContainerStatuses: []kubeobserve.ContainerStatus{
-			{Name: "app", ContainerID: "containerd://" + key.ContainerID, State: kubeobserve.ContainerTerminated},
+			{Name: "app", ContainerID: containerID, State: kubeobserve.ContainerTerminated,
+				Termination: &kubeobserve.ContainerTermination{ContainerID: containerID, ExitCode: &exitCode}},
 		},
 	}
+	createdAt := time.Now().UTC().Truncate(time.Millisecond).Add(-time.Minute)
+	native := kubeobserve.TerminalJobRuntimeObservation{Key: key, PodResourceVersion: pod.ResourceVersion,
+		RequestedImage: launch.DirectApproval().ApplicationImage, ConfigDigest: "sha256:" + strings.Repeat("9", 64),
+		ContainerCreatedAt: createdAt, StartedAt: createdAt.Add(2 * time.Second), FinishedAt: createdAt.Add(3 * time.Second)}
 	marker := workloaddelivery.PrepareMarker{
 		Version: workloaddelivery.PrepareWireVersion, AttemptID: "9b0a56f1-63a4-4cb1-86f1-51dcbabbbcdd",
 		ReceiptDigest: testManifest,
@@ -59,13 +82,15 @@ func TestConfirmTerminalJobPrepareRequiresNodeAndOriginalPlan(t *testing.T) {
 	}
 	receipt := jobissuance.Receipt{Digest: marker.ReceiptDigest, RecordedAt: time.Now().UTC()}
 	for _, test := range []struct {
-		name  string
-		alter func(*TerminalJobLineage, *kubeobserve.TerminalContainerExec, *jobissuance.Receipt)
+		name         string
+		alter        func(*TerminalJobLineage, *kubeobserve.TerminalContainerExec, *jobissuance.Receipt)
+		alterRuntime func(*kubeobserve.TerminalJobRuntimeObservation)
+		wantRead     bool
 	}{
-		{name: "verified exact issuance"},
+		{name: "verified exact issuance", wantRead: true},
 		{name: "receipt belongs to another attempt", alter: func(_ *TerminalJobLineage, _ *kubeobserve.TerminalContainerExec, r *jobissuance.Receipt) {
 			r.Digest = "sha256:" + strings.Repeat("f", 64)
-		}},
+		}, wantRead: true},
 		{name: "different native Job", alter: func(_ *TerminalJobLineage, p *kubeobserve.TerminalContainerExec, _ *jobissuance.Receipt) {
 			p.JobUID = terminalPodUID
 		}},
@@ -78,6 +103,27 @@ func TestConfirmTerminalJobPrepareRequiresNodeAndOriginalPlan(t *testing.T) {
 		{name: "container restarted", alter: func(l *TerminalJobLineage, _ *kubeobserve.TerminalContainerExec, _ *jobissuance.Receipt) {
 			l.Birth.Pod.ContainerStatuses[0].RestartCount++
 		}},
+		{name: "same Pod different Kubernetes version", alterRuntime: func(r *kubeobserve.TerminalJobRuntimeObservation) {
+			r.PodResourceVersion = "51"
+		}},
+		{name: "different sandbox", alterRuntime: func(r *kubeobserve.TerminalJobRuntimeObservation) {
+			r.Key.SandboxID = strings.Repeat("c", 64)
+		}},
+		{name: "exit disagrees with retained Pod", alterRuntime: func(r *kubeobserve.TerminalJobRuntimeObservation) {
+			r.ExitCode = 1
+		}},
+		{name: "runtime reused a different image config", alterRuntime: func(r *kubeobserve.TerminalJobRuntimeObservation) {
+			r.ConfigDigest = "sha256:" + strings.Repeat("7", 64)
+		}},
+		{name: "runtime requested a different repository with the same digest", alterRuntime: func(r *kubeobserve.TerminalJobRuntimeObservation) {
+			r.RequestedImage = "registry.example/team/another@" + launch.ManifestDigest
+		}},
+		{name: "same app different native CREATE time", alterRuntime: func(r *kubeobserve.TerminalJobRuntimeObservation) {
+			r.ContainerCreatedAt = r.ContainerCreatedAt.Add(time.Second)
+		}},
+		{name: "CREATE witness recorded after container start", alter: func(_ *TerminalJobLineage, p *kubeobserve.TerminalContainerExec, _ *jobissuance.Receipt) {
+			p.Birth.RecordedAt = native.StartedAt.Add(time.Nanosecond)
+		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			lineage := TerminalJobLineage{
@@ -87,12 +133,13 @@ func TestConfirmTerminalJobPrepareRequiresNodeAndOriginalPlan(t *testing.T) {
 					Pod: pod, Controller: kubeobserve.OwnerReference{UID: nativeTemplateJobUID},
 					NamespaceUID: key.NamespaceUID, ServiceAccountUID: kubeobserve.UID(profile.ServiceAccountUID),
 				}, AuditID: terminalAuditID},
-				Profile: profile, Launch: &deploymentrender.ApprovedJobLaunch{Plan: approved.Plan,
-					ManifestDigest: approved.ManifestDigest, ChangeDigest: approved.ChangeDigest},
+				Profile: profile, Launch: launch,
 			}
 			lineage.Birth.Pod.ContainerStatuses = append([]kubeobserve.ContainerStatus(nil), pod.ContainerStatuses...)
 			proof := kubeobserve.TerminalContainerExec{
-				JobUID: nativeTemplateJobUID, Birth: kubeobserve.ManifestBirth{Key: key, ManifestDigest: approved.ManifestDigest},
+				JobUID: nativeTemplateJobUID, Birth: kubeobserve.ManifestBirth{Key: key, ManifestDigest: launch.ManifestDigest,
+					ImageReference: native.RequestedImage, ConfigDigest: native.ConfigDigest, ContainerCreatedAt: createdAt,
+					RecordedAt: createdAt.Add(time.Second)},
 				Exec:    kubeobserve.ContainerExec{Key: key},
 				Prepare: kubeobserve.ContainerPrepareObservation{Marker: marker},
 			}
@@ -100,29 +147,39 @@ func TestConfirmTerminalJobPrepareRequiresNodeAndOriginalPlan(t *testing.T) {
 			if test.alter != nil {
 				test.alter(&lineage, &proof, &returned)
 			}
+			observed := native
+			if test.alterRuntime != nil {
+				test.alterRuntime(&observed)
+			}
+			runtime := terminalJobRuntimeFunc(func(_ context.Context, selected kubeobserve.Pod, namespace kubeobserve.UID) (kubeobserve.TerminalJobRuntimeObservation, error) {
+				if selected.UID != pod.UID || selected.ResourceVersion != pod.ResourceVersion || namespace != key.NamespaceUID {
+					t.Fatal("did not independently observe the retained Pod and namespace")
+				}
+				return observed, nil
+			})
 			execs := terminalExecReaderFunc(func(_ context.Context, got kubeobserve.ManifestBirthKey) (kubeobserve.TerminalContainerExec, error) {
-				if got != key {
-					t.Fatal("used a different physical app attempt")
+				if got != observed.Key {
+					t.Fatal("did not read the guarded journal using the native attempt")
 				}
 				return proof, nil
 			})
 			receipts := issuanceConfirmerFunc(func(_ context.Context, q jobissuance.ReceiptLookup) (jobissuance.Receipt, error) {
-				if q.Marker != marker || q.Pod != marker.Pod || q.AuditID != terminalAuditID ||
+				if !test.wantRead || q.Marker != marker || q.Pod != marker.Pod || q.AuditID != terminalAuditID ||
 					q.Job.UID != nativeTemplateJobUID || q.Job.RunKey != ticket.Key.RunKey || q.Bindings == nil {
 					t.Fatal("did not use the independently bound original issued attempt")
 				}
 				return returned, nil
 			})
-			verifier, err := NewTerminalJobPrepareVerifier(execs, receipts, "site-a")
+			verifier, err := NewTerminalJobPrepareVerifier(runtime, execs, receipts, "site-a")
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := verifier.Confirm(t.Context(), &lineage, key)
-			if test.alter == nil {
-				if err != nil || got != receipt {
+			got, err := verifier.Confirm(t.Context(), &lineage)
+			if test.alter == nil && test.alterRuntime == nil {
+				if err != nil || got.Receipt != receipt || got.Runtime != native {
 					t.Fatalf("exact node marker and approval did not confirm issuance: %+v, %v", got, err)
 				}
-			} else if err != jobledger.ErrUnavailable || got != (jobissuance.Receipt{}) {
+			} else if err != jobledger.ErrUnavailable || got != (TerminalJobPrepareConfirmation{}) {
 				t.Fatalf("altered evidence confirmed issuance: %+v, %v", got, err)
 			}
 		})
