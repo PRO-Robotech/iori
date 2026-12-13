@@ -152,6 +152,11 @@ func (f *terminalLineageFixture) ReadPodCreateAudit(_ context.Context, uid kubeo
 
 func (f *terminalLineageFixture) reader(t *testing.T, runtime deploymentrender.JobPodRuntime) *TerminalJobLineageReader {
 	t.Helper()
+	return f.readerWithFenceAudit(t, runtime, nil)
+}
+
+func (f *terminalLineageFixture) readerWithFenceAudit(t *testing.T, runtime deploymentrender.JobPodRuntime, fenceAudit *TerminalJobFenceAuditConfig) *TerminalJobLineageReader {
+	t.Helper()
 	ticket := f.entry.Ticket
 	account := ticket.Scope.Address.AccountID
 	namespace := "/api/v1/namespaces/" + account
@@ -166,7 +171,8 @@ func (f *terminalLineageFixture) reader(t *testing.T, runtime deploymentrender.J
 		switch req.URL.Path {
 		case namespace:
 			_, _ = w.Write(mustJSON(t, map[string]any{"apiVersion": "v1", "kind": "Namespace",
-				"metadata": map[string]any{"name": account, "uid": ticket.Slot.NamespaceUID, "resourceVersion": "10"}}))
+				"metadata": map[string]any{"name": account, "uid": ticket.Slot.NamespaceUID, "resourceVersion": "10"},
+				"status":   map[string]string{"phase": "Active"}}))
 		case namespace + "/serviceaccounts/" + ticket.Scope.Address.ApplicationID:
 			_, _ = w.Write(mustJSON(t, map[string]any{"apiVersion": "v1", "kind": "ServiceAccount",
 				"metadata": map[string]any{"name": ticket.Scope.Address.ApplicationID, "namespace": account, "uid": "service-account-uid", "resourceVersion": "12"}}))
@@ -191,8 +197,11 @@ func (f *terminalLineageFixture) reader(t *testing.T, runtime deploymentrender.J
 			}
 			_, _ = w.Write(mustJSON(t, map[string]any{"apiVersion": "batch/v1", "kind": "Job",
 				"metadata": map[string]any{"name": job.Name, "namespace": account, "uid": job.UID, "resourceVersion": job.ResourceVersion,
-					"annotations": map[string]string{kubeobserve.JobCommandAnnotation: ticket.RunMarker}, "labels": runtime.Labels},
-				"spec": map[string]any{"suspend": job.Suspend}, "status": status,
+					"annotations": map[string]string{kubeobserve.JobCommandAnnotation: ticket.RunMarker,
+						kubeobserve.JobKindAnnotation: kubeobserve.JobKindRun, kubeobserve.JobNamespaceUIDAnnotation: ticket.Slot.NamespaceUID},
+					"finalizers": []string{kubeobserve.JobRetentionFinalizer}, "labels": runtime.Labels},
+				"spec": map[string]any{"suspend": job.Suspend, "parallelism": 1, "completions": 1, "backoffLimit": 0, "completionMode": "NonIndexed",
+					"podReplacementPolicy": "Failed", "template": f.plan.Plan.PodTemplate}, "status": status,
 			}))
 		case namespace + "/pods":
 			if f.list == nil {
@@ -219,7 +228,7 @@ func (f *terminalLineageFixture) reader(t *testing.T, runtime deploymentrender.J
 			Namespace: account, Origin: server.URL, RootCAs: roots, MatchLabels: runtime.Labels, Timeout: 3 * time.Second,
 			Credentials: func(context.Context) (string, error) { return "terminal-reader", nil },
 		}},
-		Runtime: runtime, AuditWebhook: terminalWebhook, Runs: f, Plans: f, Audit: f,
+		Runtime: runtime, AuditWebhook: terminalWebhook, Runs: f, Plans: f, Audit: f, FenceAudit: fenceAudit,
 	})
 	if err != nil {
 		t.Fatal(err)

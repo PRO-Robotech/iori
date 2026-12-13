@@ -20,6 +20,7 @@ type TerminalJobPodInventory struct {
 	OpeningPodListVersion kubeobserve.ResourceVersion
 	ClosingPodListVersion kubeobserve.ResourceVersion
 	FenceClaimed          bool
+	FenceDispatch         *kubeobserve.JobFenceCreateAuditEvidence
 	Lineage               *TerminalJobLineage
 }
 
@@ -51,6 +52,13 @@ func (r *TerminalJobLineageReader) ObserveInventory(ctx context.Context, ticket 
 		(entry.Admission.Trusted() && (!entry.HasTrustedAdmission() || entry.Admission.ManifestDigest != lineage.Launch.ManifestDigest)) {
 		return nil, jobledger.ErrUnavailable
 	}
+	var fenceDispatch *kubeobserve.JobFenceCreateAuditEvidence
+	if r.fenceAudit != nil && entry.FenceClaimed {
+		fenceDispatch, err = r.fenceAudit.confirmRunCollision(ctx, entry)
+		if err != nil {
+			return nil, err
+		}
+	}
 	closing, err := r.pods.ListJobPods(ctx, job.Name, job.UID)
 	if err != nil {
 		return nil, jobledger.ErrUnavailable
@@ -69,7 +77,7 @@ func (r *TerminalJobLineageReader) ObserveInventory(ctx context.Context, ticket 
 	}
 	lineage.Job = latest
 	return &TerminalJobPodInventory{OpeningPodListVersion: opening.ResourceVersion, ClosingPodListVersion: closing.ResourceVersion,
-		FenceClaimed: entry.FenceClaimed, Lineage: lineage}, nil
+		FenceClaimed: entry.FenceClaimed, FenceDispatch: fenceDispatch, Lineage: lineage}, nil
 }
 
 func singleTerminalJobPodPhase(job kubeobserve.JobObservation) kubeobserve.PodPhase {

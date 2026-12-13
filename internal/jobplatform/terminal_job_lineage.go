@@ -39,6 +39,7 @@ type TerminalJobLineageConfig struct {
 	Runs                   terminalJobJournal
 	Plans                  terminalJobPlanStore
 	Audit                  terminalJobAudit
+	FenceAudit             *TerminalJobFenceAuditConfig
 }
 
 type TerminalJobLineageReader struct {
@@ -50,6 +51,7 @@ type TerminalJobLineageReader struct {
 	runs                   terminalJobJournal
 	plans                  terminalJobPlanStore
 	audit                  terminalJobAudit
+	fenceAudit             *terminalJobFenceAudit
 	jobs                   *kubeobserve.JobReader
 	pods                   *kubeobserve.PodProvenanceReader
 	verifier               *deploymentrender.SealedJobPodVerifier
@@ -100,10 +102,17 @@ func NewTerminalJobLineageReader(cfg TerminalJobLineageConfig) (*TerminalJobLine
 	if err != nil {
 		return nil, jobledger.ErrInvalid
 	}
+	var fenceAudit *terminalJobFenceAudit
+	if cfg.FenceAudit != nil {
+		fenceAudit, err = newTerminalJobFenceAudit(kube, *cfg.FenceAudit)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return &TerminalJobLineageReader{
 		scope: scope, componentID: cfg.ComponentID, clusterID: cfg.ClusterID, namespaceUID: kube.NamespaceUID,
 		webhook: cfg.AuditWebhook, creator: runtime.PodCreator, creatorUID: runtime.PodCreatorUID,
-		runs: cfg.Runs, plans: cfg.Plans, audit: cfg.Audit, jobs: jobs, pods: pods, verifier: verifier,
+		runs: cfg.Runs, plans: cfg.Plans, audit: cfg.Audit, fenceAudit: fenceAudit, jobs: jobs, pods: pods, verifier: verifier,
 	}, nil
 }
 
