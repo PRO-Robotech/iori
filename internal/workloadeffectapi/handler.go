@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
@@ -56,6 +57,7 @@ type Previewer interface {
 }
 
 type handler struct {
+	scope    ownercontrol.Scope
 	config   Config
 	key      workloadfence.Key
 	owner    Owner
@@ -79,7 +81,9 @@ func New(config Config, owner Owner, renderer Previewer) (http.Handler, error) {
 	if config.Timeout == 0 {
 		config.Timeout = defaultTimeout
 	}
-	return &handler{config: config, key: key, owner: owner, renderer: renderer}, nil
+	return &handler{config: config, key: key, owner: owner, renderer: renderer, scope: ownercontrol.Scope{
+		InstallationID: key.InstallationID, ControllerID: config.ControllerID, Address: fenceproof.Address(key.Address),
+		Target: store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}}}, nil
 }
 
 func nilPort(port any) bool {
@@ -88,7 +92,9 @@ func nilPort(port any) bool {
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if r.URL.EscapedPath() != Path || r.URL.Opaque != "" {
+	path := r.URL.EscapedPath()
+	scoped := path == ownercontrol.Path
+	if (path != Path && !scoped) || r.URL.Opaque != "" {
 		http.NotFound(w, r)
 		return
 	}
@@ -101,7 +107,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, workloadfence.ErrDenied)
 		return
 	}
-	if r.URL.ForceQuery || r.URL.RawQuery != "" || r.URL.Fragment != "" || r.URL.User != nil ||
+	if (scoped && (r.URL.IsAbs() || r.URL.Host != "")) || r.URL.ForceQuery || r.URL.RawQuery != "" || r.URL.Fragment != "" || r.URL.User != nil ||
 		len(r.Header.Values("Authorization")) != 0 || len(r.Header.Values("Proxy-Authorization")) != 0 ||
 		len(r.Header.Values("Cookie")) != 0 || len(r.Header.Values("Content-Encoding")) != 0 || len(r.Trailer) != 0 {
 		fail(w, workloadfence.ErrInvalid)
@@ -134,6 +140,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if scoped {
+		body, err = ownercontrol.Unwrap(body, h.scope)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+	}
 	request, err := decodeRequest(body)
 	if err != nil || len(r.Trailer) != 0 {
 		fail(w, workloadfence.ErrInvalid)
@@ -156,7 +169,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	payload, err := json.Marshal(reply)
+	var payload []byte
+	if scoped {
+		payload, err = ownercontrol.Wrap(h.scope, reply)
+	} else {
+		payload, err = json.Marshal(reply)
+	}
 	if err != nil {
 		fail(w, err)
 		return
@@ -181,9 +199,9 @@ func jsonRequest(headers []string) bool {
 
 func fail(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, workloadfence.ErrInvalid):
+	case errors.Is(err, ownercontrol.ErrInvalid), errors.Is(err, workloadfence.ErrInvalid):
 		http.Error(w, "invalid workload effect request", http.StatusBadRequest)
-	case errors.Is(err, workloadfence.ErrDenied):
+	case errors.Is(err, ownercontrol.ErrScope), errors.Is(err, workloadfence.ErrDenied):
 		http.Error(w, "forbidden", http.StatusForbidden)
 	case errors.Is(err, workloadfence.ErrStale):
 		http.Error(w, "stale workload effect state", http.StatusConflict)

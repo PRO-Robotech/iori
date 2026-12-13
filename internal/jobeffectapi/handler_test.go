@@ -27,6 +27,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/jobledger"
+	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
@@ -548,4 +549,39 @@ func (f *fakeOwner) entry(state jobledger.State) jobledger.Entry {
 		entry.Ticket.Scope.OwnerID = "foreign"
 	}
 	return entry
+}
+
+func TestScopedControlRejectsCrossedJobBeforeCloseOrSettlement(t *testing.T) {
+	cfg := testConfig(t)
+	f := &fakeOwner{}
+	handler := newHandler(t, cfg, f)
+	peer := testTLS(t, testPeer)
+	scope := ownercontrol.Scope{InstallationID: cfg.Scope.InstallationID, ControllerID: cfg.ControllerID,
+		Address: fenceproof.Address(cfg.Scope.Address), Target: store.FenceTarget{Kind: "jobs", TargetID: cfg.Scope.TargetID}}
+	crossed := scope
+	crossed.Address.EnvironmentID = "ien-00000000000000002"
+	scoped := func(scope ownercontrol.Scope, payload string) *httptest.ResponseRecorder {
+		raw, err := ownercontrol.Wrap(scope, json.RawMessage(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return post(handler, peer, string(raw), func(r *http.Request) { r.URL.Path = ownercontrol.Path })
+	}
+	for _, payload := range []string{
+		packet("close", ""),
+		packet("pending", ""),
+		packet("settle", `,"componentId":"once","runKey":"run_42","open":false`),
+	} {
+		if w := scoped(crossed, payload); w.Code != http.StatusForbidden || f.calls.Load() != 0 {
+			t.Fatalf("crossed scope: status %d, calls %d", w.Code, f.calls.Load())
+		}
+	}
+	payload := packet("close", "")
+	current := scoped(scope, payload)
+	inner, err := ownercontrol.Unwrap(current.Body.Bytes(), scope)
+	legacy := post(handler, peer, payload, nil)
+	if current.Code != http.StatusOK || legacy.Code != http.StatusOK || err != nil ||
+		string(inner) != legacy.Body.String() || f.calls.Load() != 2 {
+		t.Fatalf("scoped or legacy request failed: %d %d %v %d", current.Code, legacy.Code, err, f.calls.Load())
+	}
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/pkg/controllerclient"
@@ -147,22 +148,25 @@ func (cfg assignmentControllerConfig) loadEnrollments(iori controllerEndpointPin
 				return nil, errors.New("effect owners require distinct pinned endpoints and mTLS identities")
 			}
 			origins[pin.Origin], identities[pin.PeerURI], identities[pin.ClientURI] = true, true, true
-			trust.Path, trust.RequestLimit, trust.ResponseLimit = "/v1/control", 4<<20, 4<<20
+			trust.Path, trust.RequestLimit, trust.ResponseLimit = ownercontrol.Path, 4<<20, 4<<20
 			client, err := ownerhttp.New(trust)
 			if err != nil {
 				return nil, err
 			}
-			enrollment.Owners = append(enrollment.Owners, assignmentcontroller.Owner{Target: target, Transport: client})
+			scope := ownercontrol.Scope{InstallationID: cfg.InstallationID, ControllerID: cfg.Iori.ControllerID,
+				Address: env.Address, Target: target}
+			enrollment.Owners = append(enrollment.Owners, assignmentcontroller.Owner{Scope: scope, Transport: client})
 			pin.Target = target
 			pins = append(pins, pin)
 		}
 		slices.SortFunc(pins, func(a, b controllerEndpointPin) int { return store.CompareFenceTargets(a.Target, b.Target) })
 		binding, err := json.Marshal(struct {
+			OwnerControlVersion                                      int
 			InstallationID, ControllerID, AccountID, PrivateAudience string
 			Address                                                  fenceproof.Address
 			Iori                                                     controllerEndpointPin
 			Owners                                                   []controllerEndpointPin
-		}{cfg.InstallationID, cfg.Iori.ControllerID, cfg.Iori.AccountID, cfg.Iori.PrivateAudience, env.Address, iori, pins})
+		}{ownercontrol.Version, cfg.InstallationID, cfg.Iori.ControllerID, cfg.Iori.AccountID, cfg.Iori.PrivateAudience, env.Address, iori, pins})
 		if err != nil {
 			return nil, err
 		}

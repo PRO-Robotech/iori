@@ -15,7 +15,10 @@ import (
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
 
-const maxJournalBytes = 4 << 20
+const (
+	maxJournalBytes = 4 << 20
+	journalVersion  = 2
+)
 
 var (
 	errJournal       = errors.New("cannot access protected assignment controller state")
@@ -62,7 +65,7 @@ type journalEntry struct {
 
 func (entry *journalEntry) valid(enrollment Enrollment) bool {
 	count := len(enrollment.Owners)
-	if entry.Version != 1 || entry.Binding != enrollment.Binding || !entry.Pair.valid() ||
+	if entry.Version != journalVersion || entry.Binding != enrollment.Binding || !entry.Pair.valid() ||
 		!digestPattern.MatchString(entry.PolicyDigest) || entry.Next < 0 || entry.Next > count ||
 		(entry.Attempted && entry.Next == count) || (entry.Done && entry.Next != count) ||
 		(entry.Activated && !entry.NeedsReport) ||

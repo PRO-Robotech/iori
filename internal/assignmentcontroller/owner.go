@@ -16,6 +16,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
@@ -34,7 +35,7 @@ type OwnerTransport interface {
 
 // Owner binds a protected control endpoint to its exact enrolled target.
 type Owner struct {
-	Target    store.FenceTarget
+	ownercontrol.Scope
 	Transport OwnerTransport
 }
 
@@ -81,7 +82,7 @@ func action(name string, p pair) ownerRequest {
 
 func ownerCall[T any](ctx context.Context, owner Owner, request ownerRequest, field string) (T, error) {
 	var reply T
-	body, err := json.Marshal(request)
+	body, err := ownercontrol.Wrap(owner.Scope, request)
 	if err != nil {
 		return reply, err
 	}
@@ -92,7 +93,11 @@ func ownerCall[T any](ctx context.Context, owner Owner, request ownerRequest, fi
 	if status != http.StatusOK {
 		return reply, fmt.Errorf("%s %s: HTTP %d", owner.Target.TargetID, request.Action, status)
 	}
-	canonical, err := jcs.Transform(raw)
+	payload, err := ownercontrol.Unwrap(raw, owner.Scope)
+	if err != nil {
+		return reply, fmt.Errorf("%s %s: %w", owner.Target.TargetID, request.Action, err)
+	}
+	canonical, err := jcs.Transform(payload)
 	if err != nil {
 		return reply, errOwnerResponse
 	}

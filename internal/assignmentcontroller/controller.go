@@ -90,8 +90,9 @@ func New(reader Reader, reporter Reporter, journal *Journal, verifier *fenceproo
 		enrollment.Owners = slices.Clone(enrollment.Owners)
 		slices.SortFunc(enrollment.Owners, func(a, b Owner) int { return store.CompareFenceTargets(a.Target, b.Target) })
 		for _, owner := range enrollment.Owners {
-			if owner.Transport == nil {
-				return nil, errors.New("assignment controller owner requires a protected transport")
+			if owner.Transport == nil || owner.Address != address ||
+				!jwsv1.ValidID(owner.InstallationID) || !jwsv1.ValidID(owner.ControllerID) {
+				return nil, errors.New("assignment controller owner requires a protected transport with an exact scope")
 			}
 		}
 		seen[address.EnvironmentID] = true
@@ -246,7 +247,7 @@ func (c *Controller) reconcile(ctx context.Context, enrollment Enrollment) (pair
 		if current.mode == activeMode && (saved == nil || !saved.Done || p.Generation != saved.Pair.Generation) {
 			return p, false, errRecoveryRequired
 		}
-		saved = &journalEntry{Version: 1, Binding: enrollment.Binding, Pair: p, PolicyDigest: policyDigest, NeedsReport: current.mode == pendingMode}
+		saved = &journalEntry{Version: journalVersion, Binding: enrollment.Binding, Pair: p, PolicyDigest: policyDigest, NeedsReport: current.mode == pendingMode}
 		if err := c.journal.save(enrollment, saved); err != nil {
 			return p, false, err
 		}

@@ -24,6 +24,7 @@ import (
 	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/store"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -164,10 +165,11 @@ func newFixture(t *testing.T) *fixture {
 		if err != nil {
 			t.Fatal(err)
 		}
-		owner := &fakeOwner{t: t, target: target, signer: signer, addr: f.enrollment.Address,
+		scope := ownercontrol.Scope{InstallationID: "installed", ControllerID: "controller-1", Address: f.enrollment.Address, Target: target}
+		owner := &fakeOwner{t: t, target: target, signer: signer, addr: f.enrollment.Address, scope: scope,
 			ready: time.Now().UTC().Truncate(time.Millisecond).Add(-time.Second)}
 		f.owners = append(f.owners, owner)
-		f.enrollment.Owners = append(f.enrollment.Owners, Owner{Target: target, Transport: owner})
+		f.enrollment.Owners = append(f.enrollment.Owners, Owner{Scope: scope, Transport: owner})
 		keys = append(keys, fenceproof.TrustedKey{Issuer: target.TargetID, KeyID: "key", Scopes: scopes, PublicKey: pub})
 	}
 	var err error
@@ -282,6 +284,7 @@ func (f *fixture) ReportAssignmentBarrier(_ context.Context, request *ioriv1.Rep
 type fakeOwner struct {
 	t                       *testing.T
 	target                  store.FenceTarget
+	scope                   ownercontrol.Scope
 	addr                    fenceproof.Address
 	signer                  *fenceproof.Signer
 	ready                   time.Time
@@ -298,16 +301,20 @@ type fakeOwner struct {
 
 func (f *fakeOwner) PostStatus(_ context.Context, raw []byte) ([]byte, int, error) {
 	f.t.Helper()
+	payload, err := ownercontrol.Unwrap(raw, f.scope)
+	if err != nil {
+		f.t.Fatalf("unscoped owner request: %v", err)
+	}
 	var request ownerRequest
-	if err := json.Unmarshal(raw, &request); err != nil || request.Version != 1 {
-		f.t.Fatalf("invalid owner request %q: %v", raw, err)
+	if err := json.Unmarshal(payload, &request); err != nil || request.Version != 1 {
+		f.t.Fatalf("invalid owner request %q: %v", payload, err)
 	}
 	f.actions = append(f.actions, request.Action)
 	ref := "fence-" + strings.Repeat("c", 64)
 	stamp := f.ready.Format(ownerTimeLayout)
 	const jobDigest = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
 	reply := func(field string, value any) ([]byte, int, error) {
-		result, err := json.Marshal(map[string]any{"version": 1, "action": request.Action, field: value})
+		result, err := ownercontrol.Wrap(f.scope, map[string]any{"version": 1, "action": request.Action, field: value})
 		return result, http.StatusOK, err
 	}
 	gateReply := func() ([]byte, int, error) {
@@ -404,7 +411,7 @@ func (f *fakeOwner) PostStatus(_ context.Context, raw []byte) ([]byte, int, erro
 		f.openWrites++
 		if f.target.Kind == "workloads" {
 			var fields map[string]json.RawMessage
-			if json.Unmarshal(raw, &fields) != nil || len(fields) != 6 || fields["pair"] != nil ||
+			if json.Unmarshal(payload, &fields) != nil || len(fields) != 6 || fields["pair"] != nil ||
 				request.ExpectedSequence == nil || *request.ExpectedSequence != f.sequence || len(request.Targets) != 3 {
 				f.t.Fatalf("bad workload open wire %s", raw)
 			}

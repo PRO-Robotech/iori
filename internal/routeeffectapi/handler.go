@@ -17,8 +17,10 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 const (
@@ -52,6 +54,7 @@ type Owner interface {
 var _ Owner = (*routeledger.FenceOwner)(nil)
 
 type handler struct {
+	scope   ownercontrol.Scope
 	config  Config
 	owner   Owner
 	rollout rolloutOwner
@@ -68,7 +71,9 @@ func New(config Config, owner Owner) (http.Handler, error) {
 	if config.Timeout == 0 {
 		config.Timeout = defaultTimeout
 	}
-	h := &handler{config: config, owner: owner}
+	h := &handler{config: config, owner: owner, scope: ownercontrol.Scope{InstallationID: config.Scope.InstallationID,
+		ControllerID: config.ControllerID, Address: fenceproof.Address(config.Scope.Address),
+		Target: store.FenceTarget{Kind: "routes", TargetID: config.Scope.TargetID}}}
 	if config.Rollout {
 		var ok bool
 		h.rollout, ok = owner.(rolloutOwner)
@@ -81,7 +86,9 @@ func New(config Config, owner Owner) (http.Handler, error) {
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if r.URL.EscapedPath() != Path || r.URL.Opaque != "" {
+	path := r.URL.EscapedPath()
+	scoped := path == ownercontrol.Path
+	if (path != Path && !scoped) || r.URL.Opaque != "" {
 		http.NotFound(w, r)
 		return
 	}
@@ -107,7 +114,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), h.config.Timeout)
 	defer cancel()
-	request, err := readRequest(ctx, w, r)
+	request, err := readRequest(ctx, w, r, h.scope, scoped)
 	if err != nil {
 		fail(w, err)
 		return
@@ -129,7 +136,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	payload, err := json.Marshal(reply)
+	var payload []byte
+	if scoped {
+		payload, err = ownercontrol.Wrap(h.scope, reply)
+	} else {
+		payload, err = json.Marshal(reply)
+	}
 	if err != nil {
 		fail(w, err)
 		return
@@ -152,7 +164,7 @@ func jsonRequest(headers []string) bool {
 		(len(params) == 0 || (len(params) == 1 && strings.EqualFold(params["charset"], "utf-8")))
 }
 
-func readRequest(ctx context.Context, w http.ResponseWriter, r *http.Request) (request, error) {
+func readRequest(ctx context.Context, w http.ResponseWriter, r *http.Request, scope ownercontrol.Scope, scoped bool) (request, error) {
 	if r.ContentLength > maxBodyBytes {
 		return request{}, &http.MaxBytesError{Limit: maxBodyBytes}
 	}
@@ -170,6 +182,12 @@ func readRequest(ctx context.Context, w http.ResponseWriter, r *http.Request) (r
 	if len(r.Trailer) != 0 {
 		return request{}, routeledger.ErrInvalid
 	}
+	if scoped {
+		body, err = ownercontrol.Unwrap(body, scope)
+		if err != nil {
+			return request{}, err
+		}
+	}
 	return decodeRequest(body)
 }
 
@@ -178,8 +196,10 @@ func fail(w http.ResponseWriter, err error) {
 	switch {
 	case errors.As(err, &limit):
 		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
-	case errors.Is(err, routeledger.ErrInvalid):
+	case errors.Is(err, ownercontrol.ErrInvalid), errors.Is(err, routeledger.ErrInvalid):
 		http.Error(w, "invalid route effect request", http.StatusBadRequest)
+	case errors.Is(err, ownercontrol.ErrScope):
+		http.Error(w, "forbidden", http.StatusForbidden)
 	case errors.Is(err, routeledger.ErrStale):
 		http.Error(w, "stale route effect state", http.StatusConflict)
 	case errors.Is(err, routeledger.ErrConflict), errors.Is(err, routeledger.ErrDrainRequired):
