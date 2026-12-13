@@ -1,7 +1,7 @@
 # Каталог Iori для Kaname
 
 [`iori.iam.yaml`](iori.iam.yaml) — документ модуля `iori` редакции 2 для Kaname
-`979a77fc8f713938e019e0b34ee5e5b16e853ab3`. [`policy-targets.json`](policy-targets.json)
+`db688fe64b3e1fc447a643dab4179af32147893f`. [`policy-targets.json`](policy-targets.json)
 содержит публичные и приватные RPC, точные типы целей и дополнительные
 проверки по [контракту API](../../docs/product/production/api-contract.md) и
 [контракту интеграции](../../docs/product/production/integration-contracts.md).
@@ -21,7 +21,7 @@ Vault настраиваются в интеграции Iori.
 ```
 
 Команда сверяет исходные и сгенерированные protobuf-дескрипторы, вывод
-`catalogderive.Derive` из corelib `v1.16.1` и карту политики. Затем она проверяет
+`catalogderive.Derive` из corelib `v1.16.3` и карту политики. Затем она проверяет
 OpenAPI, разбирает публикацию парсером Kaname, строит каталог и проверяет планы
 решения по модели Kaname из временной копии закреплённого коммита. Проверка
 читает локальные файлы и не требует запущенного Kaname, Vault или базы данных.
@@ -41,7 +41,7 @@ ServiceAccount `kacho-iori` с детерминированным ID. После
 На закреплённой ревизии участник с активной опубликованной моделью пропускает
 применение доставленных посевов. Для уже работающей установки владелец Kaname
 предъявляет поддерживаемый путь добавления идентичности и сверяет её наличие до
-настройки писателя. [Загрузка посева в Kaname](https://github.com/PRO-Robotech/kaname/blob/979a77fc8f713938e019e0b34ee5e5b16e853ab3/cmd/kaname/serve.go#L592-L642)
+настройки писателя. [Загрузка посева в Kaname](https://github.com/PRO-Robotech/kaname/blob/db688fe64b3e1fc447a643dab4179af32147893f/cmd/kaname/serve.go#L592-L642)
 
 Для выпуска после применения посева владелец Kaname включает проверенную
 SPIFFE-идентичность процесса регистрации в реестр с профилем `module-writer`
