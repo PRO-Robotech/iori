@@ -157,23 +157,87 @@ func TestRoutedSuccessorWaitsForAdmittedTrafficBeforeReusingSlot(t *testing.T) {
 
 func TestRoutedSuccessorInheritsActivePoolWithNewAssignmentJournal(t *testing.T) {
 	f := newRoutedSuccessorFixture(t)
-	f.directory = t.TempDir()
-	if err := os.Chmod(f.directory, 0700); err != nil {
-		t.Fatal(err)
-	}
-	spec := proto.CloneOf(f.live.Current)
-	f.setTarget(pendingMode, 2, 2)
-	f.live.Current = spec
-	for i, owner := range f.owners {
-		owner.scope.ControllerID = "controller-2"
-		f.enrollment.Owners[i].Scope = owner.scope
-	}
-	f.restart()
+	f.startFreshAssignment()
 	f.poll(nil)
 	entry := f.entry()
 	if entry.Phase != settledSuccessor || entry.Intent.Pair.Generation != 2 || entry.Intent.Serving.Edit.Pair.Generation != 1 ||
 		f.sampleCalls != 1 || f.dispatches != 1 || f.candidate().Epoch != 1 || f.edge != 2 {
 		t.Fatal("new assignment tried first bootstrap over the inherited serving pool")
+	}
+}
+
+func TestRoutedSuccessorDoesNotPrepareBootstrapSlotWhenSuccessorServes(t *testing.T) {
+	f := newRoutedSuccessorFixture(t)
+	standby := f.candidate()
+	edit := *f.slot().Edit
+	edit.CommandID = "persisted-successor-edit"
+	standby.Epoch, standby.Edit, standby.Result, standby.SettledAt = 1, &edit, routeledger.SlotApplied, f.slot().SettledAt
+	*f.slot().Accepting, *standby.Accepting = false, true
+	f.pool, f.edge = "persisted-successor-pool", 3
+	f.enrollment.Owners[2].Transport = ordinaryOwnerTransportFunc(func(ctx context.Context, raw []byte) ([]byte, int, error) {
+		owner := f.owners[2]
+		request := f.request(raw, owner)
+		switch request.Action {
+		case "preview", "execute", "recover":
+			t.Fatalf("inherited accepting successor sent %s to the bootstrap Deployment", request.Action)
+		}
+		return owner.PostStatus(ctx, raw)
+	})
+	f.startFreshAssignment()
+	f.poll(errRoutedState)
+	f.restart()
+	f.poll(errRoutedState)
+	installed, _, err := selectRoutedBootstrap(f.live, f.enrollment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := f.journal.loadRoutedSuccessor(installed)
+	if err != nil || entry != nil || f.preparations != 0 || f.reservations != 0 || f.executions != 0 || f.settlements != 0 ||
+		f.pool != "persisted-successor-pool" || !*standby.Accepting || *f.slot().Accepting {
+		t.Fatalf("unsupported direction wrote state or changed the persisted pool: intent=%+v error=%v", entry, err)
+	}
+}
+
+func TestRoutedSuccessorJournalRejectsReverseDirection(t *testing.T) {
+	f := newRoutedSuccessorFixture(t)
+	f.setRevision(3)
+	f.lose = "reserve-slot"
+	f.poll(errTransportLost)
+	entry := *f.entry()
+	installed, _, err := selectRoutedBootstrap(f.live, f.enrollment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry.Intent.TargetID, entry.Intent.Serving.TargetID = entry.Intent.Serving.TargetID, entry.Intent.TargetID
+	if entry.valid(installed) {
+		t.Fatal("successor pins authenticated a frozen intent for the bootstrap Deployment")
+	}
+}
+
+func TestRoutedSuccessorSettlesPriorEditAfterLostNativeReplyAndNewAssignment(t *testing.T) {
+	f := newRoutedSuccessorFixture(t)
+	f.setRevision(3)
+	f.lose = "execute"
+	f.poll(errTransportLost)
+	previous := *f.entry()
+	if previous.Phase != executeSuccessor || !f.pendingEffect {
+		t.Fatal("lost native reply did not leave an unresolved exact predecessor edit")
+	}
+	// The native owner can confirm the predecessor's terminal command when
+	// closing the workload fence for the new assignment.
+	f.pendingEffect = false
+	spec := proto.CloneOf(f.live.Current)
+	spec.Revision = 4
+	f.setTarget(pendingMode, 2, 4)
+	f.live.Current = spec
+	f.restart()
+	f.poll(nil)
+	confirmed := *f.entry()
+	standby := f.candidate()
+	if confirmed != previous || f.owners[1].pair.Generation != 2 || f.owners[1].pair.Revision != 4 ||
+		standby.Edit == nil || *standby.Edit != previous.Intent.edit(f.owners[1].scope.ControllerID) || standby.Result != routeledger.SlotApplied ||
+		f.executions != 1 || f.reservations != 1 || f.preparations != 1 || f.settlements != 1 || f.pool != f.priorPool {
+		t.Fatal("new fence did not settle the exact predecessor or repeated its native write")
 	}
 }
 
@@ -219,6 +283,22 @@ func (f *routedSuccessorFixture) setRevision(revision int64) {
 	f.live.Current.Revision = revision
 }
 
+func (f *routedSuccessorFixture) startFreshAssignment() {
+	f.t.Helper()
+	f.directory = f.t.TempDir()
+	if err := os.Chmod(f.directory, 0700); err != nil {
+		f.t.Fatal(err)
+	}
+	spec := proto.CloneOf(f.live.Current)
+	f.setTarget(pendingMode, 2, spec.Revision)
+	f.live.Current = spec
+	for i, owner := range f.owners {
+		owner.scope.ControllerID = "controller-2"
+		f.enrollment.Owners[i].Scope = owner.scope
+	}
+	f.restart()
+}
+
 func (f *routedSuccessorFixture) candidate() *rolloutSlot { return &f.slots[1] }
 
 func (f *routedSuccessorFixture) entry() *routedSuccessorEntry {
@@ -256,7 +336,8 @@ func (f *routedSuccessorFixture) routeControl(ctx context.Context, raw []byte) (
 	b := f.candidate()
 	entry := f.entry()
 	edit := entry.Intent.edit(owner.scope.ControllerID)
-	if request.Pair == nil || *request.Pair != owner.pair || *request.Pair != edit.Pair ||
+	priorSettlement := request.Action == "settle-slot" && request.Pair != nil && request.Pair.advances(edit.Pair)
+	if request.Pair == nil || *request.Pair != owner.pair || (*request.Pair != edit.Pair && !priorSettlement) ||
 		request.TargetID != b.TargetID || request.CommandID != edit.CommandID || request.ChangeDigest != edit.ChangeDigest {
 		f.t.Fatalf("route write did not carry the exact successor slot, phase or fence: %+v", request)
 	}
@@ -271,7 +352,11 @@ func (f *routedSuccessorFixture) routeControl(ctx context.Context, raw []byte) (
 		b.Edit, b.Result, b.SettledAt = &edit, "", ""
 		reply["slot"] = b.routedSlot
 	case "settle-slot":
-		if b.Edit == nil || *b.Edit != edit || request.Epoch != b.Epoch || entry.Phase != settleSuccessor ||
+		wantPhase := settleSuccessor
+		if priorSettlement {
+			wantPhase = executeSuccessor
+		}
+		if b.Edit == nil || *b.Edit != edit || request.Epoch != b.Epoch || entry.Phase != wantPhase ||
 			f.executions != 1 || f.pendingEffect {
 			f.t.Fatalf("settle lacked precise native terminal evidence: %+v", request)
 		}

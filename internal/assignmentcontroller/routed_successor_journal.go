@@ -12,7 +12,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"slices"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
@@ -62,6 +61,7 @@ func (e routedSuccessorEntry) valid(b installedRoutedBootstrap) bool {
 	i := e.Intent
 	pool := i.Serving
 	if b.Successor == nil || i.Version != routedJournalVersion || i.Binding != b.successorBinding ||
+		i.TargetID != b.Successor.TargetID || pool.TargetID != b.BootstrapTargetID ||
 		!i.Pair.valid() || i.Pair.Revision <= 0 || !digestPattern.MatchString(i.Fingerprint) ||
 		i.Replicas < 1 || i.Replicas > routeledger.MaxPoolInstances ||
 		!jwsv1.ValidID(pool.CommandID) || pool.Edge <= initialEdgeVersion || pool.Epoch < 1 ||
@@ -70,10 +70,6 @@ func (e routedSuccessorEntry) valid(b installedRoutedBootstrap) bool {
 		!jwsv1.ValidID(pool.Edit.ControllerID) || !jwsv1.ValidID(pool.Edit.CommandID) ||
 		!digestPattern.MatchString(pool.Edit.ChangeDigest) ||
 		i.PreviousEpoch < 0 || i.PreviousEpoch == math.MaxInt64 || !digestPattern.MatchString(i.ChangeDigest) {
-		return false
-	}
-	index := slices.IndexFunc(b.Slots, func(slot RoutedBootstrapSlot) bool { return slot.TargetID == i.TargetID })
-	if index < 0 || b.Slots[1-index].TargetID != pool.TargetID {
 		return false
 	}
 	switch e.Phase {

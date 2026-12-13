@@ -32,18 +32,17 @@ func (b installedRoutedBootstrap) readInheritedRollout(ctx context.Context, curr
 	return &progress, nil
 }
 
-// prepareRoutedSuccessor advances only the inactive Deployment. The owner
-// retains the old pool through reservation, Kubernetes CAS and settlement.
+// prepareRoutedSuccessor advances the configured successor while the bootstrap
+// slot serves. The owner retains that pool through reservation, Kubernetes CAS
+// and settlement.
 func (j *Journal) prepareRoutedSuccessor(ctx context.Context, b installedRoutedBootstrap, desired routedIntent, progress rolloutProgress) error {
 	if b.Successor == nil {
 		return nil
 	}
-	active := slices.IndexFunc(progress.Slots, func(slot rolloutSlot) bool { return *slot.Accepting })
-	if active < 0 || progress.PoolCommandID == "" {
-		return errRoutedState
-	}
-	serving, candidate := progress.Slots[active], progress.Slots[1-active]
-	if serving.Edit == nil {
+	next := 1 - b.chosen
+	serving, candidate := progress.Slots[b.chosen], progress.Slots[next]
+	if serving.TargetID != b.BootstrapTargetID || candidate.TargetID != b.Successor.TargetID ||
+		!*serving.Accepting || *candidate.Accepting || progress.PoolCommandID == "" || serving.Edit == nil {
 		return errRoutedState
 	}
 	desired.Binding = b.successorBinding
@@ -84,7 +83,7 @@ func (j *Journal) prepareRoutedSuccessor(ctx context.Context, b installedRoutedB
 		}
 	}
 
-	change, err := b.workloads[1-active].previewWorkload(ctx, desired.Pair, b.ComponentID)
+	change, err := b.workloads[next].previewWorkload(ctx, desired.Pair, b.ComponentID)
 	if err != nil {
 		return err
 	}
