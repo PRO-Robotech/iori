@@ -38,7 +38,7 @@ helm upgrade --install account-edge deploy/envoy-gateway -n acc-example \
 
 ## Логи приложения в VictoriaLogs
 
-EnvoyProxy пишет JSON access log совпавшего маршрута в stdout. Идентификатор берётся из xDS-метаданных маршрута и представлен парой `route_namespace` и `route_name`. Запись содержит метод, статус, задержку, объём ответа, признаки ошибки и ID запроса. Query string, тела, Cookie и Authorization в формат не входят. `upstream_address` оставляйте в операторской копии для сверки маршрута. [Метаданные в access log Envoy Gateway](https://gateway.envoyproxy.io/v1.10/tasks/observability/proxy-accesslog/#gateway-api-metadata)
+EnvoyProxy пишет JSON access log совпавшего маршрута в stdout. Идентификатор берётся из xDS-метаданных маршрута и представлен парой `route_namespace` и `route_name`. Запись содержит метод, статус, задержку, объём ответа и признаки ошибки. Для клиентского потока формат исключает адрес backend, произвольные заголовки запроса и параметры URL. [Метаданные в access log Envoy Gateway](https://gateway.envoyproxy.io/v1.10/tasks/observability/proxy-accesslog/#gateway-api-metadata)
 
 Доставка в VictoriaLogs и клиентский доступ описаны ниже как отложенная схема.
 

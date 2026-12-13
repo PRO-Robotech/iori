@@ -66,8 +66,6 @@ spec:
               duration_ms: "%DURATION%"
               bytes_sent: "%BYTES_SENT%"
               response_flags: "%RESPONSE_FLAGS%"
-              request_id: "%REQ(X-REQUEST-ID)%"
-              upstream_address: "%UPSTREAM_HOST%"
           sinks:
             - type: File
               file:
