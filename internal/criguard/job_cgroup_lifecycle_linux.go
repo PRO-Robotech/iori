@@ -29,13 +29,7 @@ type JobPodCgroupConfig struct {
 }
 
 // JobPodCgroupKey identifies one enrolled sandbox of one protected Job Pod.
-type JobPodCgroupKey struct {
-	Scope        kubeobserve.ManifestBirthScope
-	NamespaceUID kubeobserve.UID
-	JobUID       kubeobserve.UID
-	PodUID       kubeobserve.UID
-	SandboxID    string
-}
+type JobPodCgroupKey = kubeobserve.JobPodCgroupKey
 
 type JobPodCgroupState string
 
@@ -159,6 +153,10 @@ func (g *Guard) observeJobPodStop(id string) *lifecycleObservation {
 			if record == nil {
 				return false
 			}
+			if record.expiry != nil && !time.Now().Before(record.expiresAt) {
+				_ = mode.forget(id)
+				return false
+			}
 			existed = g.sameJobPodSandbox(ctx, record, false) && record.witness.pathCurrent()
 			return true
 		},
@@ -177,6 +175,15 @@ func (g *Guard) observeJobPodStop(id string) *lifecycleObservation {
 			}
 			if record.expiry == nil {
 				g.limitStoppedJobPodCgroup(record)
+			}
+			sample, sampleErr := g.sampleStoppedJobPodCgroup(ctx, record)
+			if sampleErr == nil && sample.State == JobPodCgroupEmpty {
+				sandbox := record.witness.sandbox
+				// This observation is independent of the native Stop result.
+				_ = g.journal.RecordJobPodCgroupStopSample(ctx, kubeobserve.JobPodCgroupStopSample{
+					Key: sample.Key, SandboxCreatedAt: time.Unix(0, sandbox.createdAt).UTC(),
+					SandboxAttempt: sandbox.attempt, SampledAt: sample.SampledAt,
+				})
 			}
 		},
 	}
@@ -265,17 +272,22 @@ func (g *Guard) ReadJobPodCgroup(ctx context.Context, key JobPodCgroupKey) (JobP
 		g.ctx.Err() != nil || !g.sameJobPodSandbox(ctx, record, true) {
 		return JobPodCgroupObservation{}, kubeobserve.ErrRuntimeUnavailable
 	}
+	return g.sampleStoppedJobPodCgroup(ctx, record)
+}
+
+// The caller holds lifecycle and has checked the exact stopped sandbox.
+func (g *Guard) sampleStoppedJobPodCgroup(ctx context.Context, record *jobPodCgroupRecord) (JobPodCgroupObservation, error) {
 	state := JobPodCgroupEmpty
-	switch err := record.witness.requireEmpty(ctx, record.witness.key); {
+	sampled, err := record.witness.requireEmpty(ctx, record.witness.key)
+	switch {
 	case errors.Is(err, errPodCgroupPopulated):
 		state = JobPodCgroupPopulated
 	case err != nil:
 		return JobPodCgroupObservation{}, kubeobserve.ErrRuntimeUnavailable
 	}
-	sampled := time.Now()
 	if !g.sameJobPodSandbox(ctx, record, true) || !g.current(ctx) || !record.witness.pathCurrent() ||
 		ctx.Err() != nil || !time.Now().Before(record.expiresAt) {
 		return JobPodCgroupObservation{}, kubeobserve.ErrRuntimeUnavailable
 	}
-	return JobPodCgroupObservation{Key: key, State: state, SampledAt: sampled.UTC()}, nil
+	return JobPodCgroupObservation{Key: record.key, State: state, SampledAt: sampled}, nil
 }

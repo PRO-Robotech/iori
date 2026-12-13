@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	tasks "github.com/containerd/containerd/api/services/tasks/v1"
 	task "github.com/containerd/containerd/api/types/task"
@@ -177,35 +178,37 @@ func sandboxCgroupMember(proc, leaf *os.File, expected, pid string) bool {
 // requireEmpty observes the enrolled subtree during the active runtime epoch.
 // The caller must serialize the observation with the Guard lifecycle mutations.
 // A successful sample is scoped to this key and this instant.
-func (w *podCgroupWitness) requireEmpty(ctx context.Context, key podCgroupKey) error {
+func (w *podCgroupWitness) requireEmpty(ctx context.Context, key podCgroupKey) (time.Time, error) {
 	if w == nil || w.guard == nil || w.key != key || !w.guard.current(ctx) {
-		return kubeobserve.ErrRuntimeUnavailable
+		return time.Time{}, kubeobserve.ErrRuntimeUnavailable
 	}
-	if err := w.observeEmpty(); err != nil {
-		return err
+	sampled, err := w.observeEmpty()
+	if err != nil {
+		return sampled, err
 	}
 	if !w.guard.current(ctx) {
-		return kubeobserve.ErrRuntimeUnavailable
+		return time.Time{}, kubeobserve.ErrRuntimeUnavailable
 	}
-	return nil
+	return sampled, nil
 }
 
 func (w *podCgroupWitness) pathCurrent() bool {
 	return w.tree.samePodDirectory(w.relative, w.dir)
 }
 
-func (w *podCgroupWitness) observeEmpty() error {
+func (w *podCgroupWitness) observeEmpty() (time.Time, error) {
 	if !w.pathCurrent() {
-		return kubeobserve.ErrRuntimeUnavailable
+		return time.Time{}, kubeobserve.ErrRuntimeUnavailable
 	}
 	populated, err := cgroupPopulated(w.dir)
+	sampled := time.Now().UTC()
 	if err != nil || !w.pathCurrent() {
-		return kubeobserve.ErrRuntimeUnavailable
+		return time.Time{}, kubeobserve.ErrRuntimeUnavailable
 	}
 	if populated {
-		return errPodCgroupPopulated
+		return sampled, errPodCgroupPopulated
 	}
-	return nil
+	return sampled, nil
 }
 
 func (w *podCgroupWitness) Close() error {

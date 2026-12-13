@@ -31,8 +31,10 @@ func TestGuardReadsJobPodCgroupAfterEnrolledNativeStop(t *testing.T) {
 		}
 	})
 	f.readState(t, JobPodCgroupPopulated)
+	f.requireNoStopSample(t)
 	writePodCgroupFixture(t, f.events, "populated 0\nfrozen 0\n")
 	f.readState(t, JobPodCgroupEmpty)
+	f.requireNoStopSample(t)
 
 	wrong := f.key
 	wrong.JobUID = "another-job"
@@ -59,6 +61,52 @@ func TestGuardReadsJobPodCgroupAfterEnrolledNativeStop(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestGuardPersistsExactEmptyJobPodCgroupSampleBeforeSandboxRemoval(t *testing.T) {
+	f := newJobPodCgroupFixture(t, "drain-on-stop", nil)
+	f.runAndStop(t, func() {
+		f.requireNoStopSample(t)
+	})
+	first, err := kubeobserve.ReadJobPodCgroupStopSample(f.ctx, f.config.JournalDirectory, f.key)
+	if err != nil || first.Key != f.key || first.SampledAt.IsZero() ||
+		first.SandboxCreatedAt.UnixNano() != f.upstream.createdAt.Load() || first.SandboxAttempt != f.run.Config.Metadata.Attempt {
+		t.Fatalf("Stop did not persist its exact cgroup sample: %+v, %v", first, err)
+	}
+	if reply, err := f.runtime.StopPodSandbox(f.ctx, &cri.StopPodSandboxRequest{PodSandboxId: f.key.SandboxID}); err != nil || reply == nil {
+		t.Fatalf("repeated Stop = %v, %v", reply, err)
+	}
+	writePodCgroupFixture(t, f.events, "populated 1\nfrozen 0\n")
+	f.readState(t, JobPodCgroupPopulated)
+	if _, err := f.runtime.RemovePodSandbox(f.ctx, &cri.RemovePodSandboxRequest{PodSandboxId: f.key.SandboxID}); err != nil {
+		t.Fatal(err)
+	}
+	f.requireUnavailable(t)
+	if err := f.guard.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := kubeobserve.ReadJobPodCgroupStopSample(f.ctx, f.config.JournalDirectory, f.key)
+	if err != nil || stored != first {
+		t.Fatalf("historical sample after Remove and Guard exit = %+v, %v, want %+v", stored, err, first)
+	}
+}
+
+func TestGuardPreservesAcceptedStopWhenEmptyCgroupSampleCannotBeRecorded(t *testing.T) {
+	f := newJobPodCgroupFixture(t, "drain-on-stop", nil)
+	blocker := filepath.Join(f.config.JournalDirectory, f.key.Scope.RuntimeIncarnation, f.key.SandboxID+".stop-cgroup.json")
+	if err := os.Mkdir(blocker, 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.runAndStop(t, func() {})
+	f.readState(t, JobPodCgroupEmpty)
+	f.requireNoStopSample(t)
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	f.requireNoStopSample(t)
+	if _, err := f.runtime.RemovePodSandbox(f.ctx, &cri.RemovePodSandboxRequest{PodSandboxId: f.key.SandboxID}); err != nil {
+		t.Fatalf("sample write failure stopped CRI forwarding: %v", err)
 	}
 }
 
@@ -101,6 +149,7 @@ func TestGuardPreservesSandboxEffectsWithoutCgroupEvidence(t *testing.T) {
 				t.Fatalf("Stop effect was masked: err=%v count=%d", err, f.upstream.stops.Load())
 			}
 			f.requireUnavailable(t)
+			f.requireNoStopSample(t)
 			if tt.mode == "ordinary" && (len(f.policy.paths()) != 0 || f.upstream.statusReads.Load() != 0) {
 				t.Fatalf("ordinary handler incurred witness lookup: Kubernetes=%v sandbox reads=%d", f.policy.paths(), f.upstream.statusReads.Load())
 			}
@@ -167,7 +216,7 @@ func newJobPodCgroupFixture(t *testing.T, mode string, change func(*policyTestFi
 	writePodCgroupFixture(t, events, "populated 1\nfrozen 0\n")
 	writePodCgroupFixture(t, filepath.Join(tree.rootPath, strings.TrimPrefix(leaf, "/"), "cgroup.procs"), pid+"\n")
 	writePodCgroupFixture(t, filepath.Join(tree.proc.Name(), pid, "cgroup"), "0::"+leaf+"\n")
-	upstream := &jobPodCgroupTestRuntime{id: id, metadata: api.sandbox, handler: handler, mode: mode}
+	upstream := &jobPodCgroupTestRuntime{id: id, metadata: api.sandbox, handler: handler, mode: mode, events: events}
 	upstream.createdAt.Store(12)
 	native := &podCgroupTestTasks{id: id, pid: uint32(os.Getpid())}
 	native.running.Store(mode != "no-task")
@@ -213,11 +262,20 @@ func (f *jobPodCgroupFixture) requireUnavailable(t *testing.T) {
 	}
 }
 
+func (f *jobPodCgroupFixture) requireNoStopSample(t *testing.T) {
+	t.Helper()
+	if got, err := kubeobserve.ReadJobPodCgroupStopSample(f.ctx, f.config.JournalDirectory, f.key); !errors.Is(err, kubeobserve.ErrRuntimeUnavailable) ||
+		got != (kubeobserve.JobPodCgroupStopSample{}) {
+		t.Fatalf("unexpected historical cgroup sample: %+v, %v", got, err)
+	}
+}
+
 type jobPodCgroupTestRuntime struct {
 	guardTestRuntime
 	id, handler string
 	metadata    *cri.PodSandboxMetadata
 	mode        string
+	events      string
 	present     atomic.Bool
 	stopped     atomic.Bool
 	createdAt   atomic.Int64
@@ -241,6 +299,10 @@ func (r *jobPodCgroupTestRuntime) StopPodSandbox(context.Context, *cri.StopPodSa
 		r.present.Store(false)
 	case "recreate-on-stop":
 		r.createdAt.Add(1)
+	case "drain-on-stop":
+		if err := os.WriteFile(r.events, []byte("populated 0\nfrozen 0\n"), 0600); err != nil {
+			return nil, status.Error(codes.Internal, "fixture could not drain cgroup")
+		}
 	}
 	r.stopped.Store(true)
 	return &cri.StopPodSandboxResponse{}, nil

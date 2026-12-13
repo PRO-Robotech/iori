@@ -61,8 +61,7 @@ func OpenManifestBirthJournal(ctx context.Context, path string, scope ManifestBi
 	journal := &ManifestBirthJournal{dir: dir, scope: scope, runtime: runtime,
 		writeRecord: commitBirthJournalFile, writeTerminalRecord: commitBirthJournalFile}
 	journal.runtime.Incarnation = scope.RuntimeIncarnation
-	var stat unix.Stat_t
-	if unix.Fstat(int(dir.Fd()), &stat) != nil || stat.Mode != unix.S_IFDIR|0700 || int(stat.Uid) != os.Geteuid() {
+	if !privateBirthJournalDirectory(dir) {
 		_ = dir.Close()
 		return nil, fmt.Errorf("%w: CREATE journal directory must be owned by its process with mode 0700", ErrRuntimeConfig)
 	}
@@ -78,6 +77,11 @@ func OpenManifestBirthJournal(ctx context.Context, path string, scope ManifestBi
 		return nil, ErrRuntimeUnavailable
 	}
 	return journal, nil
+}
+
+func privateBirthJournalDirectory(dir *os.File) bool {
+	var stat unix.Stat_t
+	return unix.Fstat(int(dir.Fd()), &stat) == nil && stat.Mode == unix.S_IFDIR|0700 && stat.Uid == uint32(os.Geteuid())
 }
 
 // RecordCreatedContainer captures and persists the descriptor while the node

@@ -73,7 +73,7 @@ func TestPodCgroupEmptyRequiresTheOriginalDirectoryAndWellFormedEvents(t *testin
 	events := filepath.Join(dir, "cgroup.events")
 	requireObservation := func(want error) {
 		t.Helper()
-		if err := w.observeEmpty(); !errors.Is(err, want) {
+		if _, err := w.observeEmpty(); !errors.Is(err, want) {
 			t.Fatalf("observed %v, want %v", err, want)
 		}
 	}
@@ -203,16 +203,16 @@ func TestPodCgroupEnrollmentRequiresExactAdmissionAndLiveSandbox(t *testing.T) {
 		}
 		defer w.Close()
 		key := podCgroupKey{Scope: f.config.Scope, NamespaceUID: admitted.NamespaceUID, PodUID: admitted.Pod.UID, SandboxID: sandboxID}
-		if err := w.requireEmpty(ctx, key); !errors.Is(err, errPodCgroupPopulated) {
+		if _, err := w.requireEmpty(ctx, key); !errors.Is(err, errPodCgroupPopulated) {
 			t.Fatalf("empty direct process file hid a populated subtree: %v", err)
 		}
 		writePodCgroupFixture(t, events, "populated 0\n")
-		if err := w.requireEmpty(ctx, key); err != nil {
+		if _, err := w.requireEmpty(ctx, key); err != nil {
 			t.Fatalf("empty enrolled cgroup: %v", err)
 		}
 		wrong := key
 		wrong.Scope.NodeUID = "another-node"
-		if err := w.requireEmpty(ctx, wrong); !errors.Is(err, kubeobserve.ErrRuntimeUnavailable) {
+		if _, err := w.requireEmpty(ctx, wrong); !errors.Is(err, kubeobserve.ErrRuntimeUnavailable) {
 			t.Fatalf("accepted the cgroup for another scope: %v", err)
 		}
 		return nil, nil
