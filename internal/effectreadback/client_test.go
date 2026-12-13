@@ -50,8 +50,13 @@ func testReadScope(t *testing.T, targets []store.FenceTarget) statusevidence.Sco
 
 func readTestPacket(t *testing.T, r *http.Request) wireRequest {
 	t.Helper()
+	return readTestPacketAt(t, r, workloadReadbackPath)
+}
+
+func readTestPacketAt(t *testing.T, r *http.Request, path string) wireRequest {
+	t.Helper()
 	var request wireRequest
-	if r.Method != http.MethodPost || r.URL.RequestURI() != "/v1/readback" || r.Header.Get("Content-Type") != "application/json" ||
+	if r.Method != http.MethodPost || r.URL.RequestURI() != path || r.Header.Get("Content-Type") != "application/json" ||
 		r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || json.NewDecoder(r.Body).Decode(&request) != nil || request.Version != 1 {
 		t.Error("invalid readback packet")
 	}

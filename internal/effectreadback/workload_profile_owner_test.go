@@ -232,7 +232,7 @@ func TestWorkloadProfileReaderOptInUsesOrderedProfileBatch(t *testing.T) {
 				path, kind = workloadProfileProposalPath, workloadProfileProposalKind
 			}
 			owner := ownerConfigForTest(t, ca, "ordered-profile-plan", func(w http.ResponseWriter, req *http.Request) {
-				packet := readTestPacket(t, req)
+				packet := readTestPacketAt(t, req, path)
 				n := calls.Add(1)
 				leading := n == 1
 				fenceID, count := "plan", 1
