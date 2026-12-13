@@ -157,6 +157,15 @@ func (c vaultProjectionOwnerConfig) openWorkloadSlot(w projectionWorkloadSlot, b
 		return slot, plans.Close, nil
 	}
 	target := store.FenceTarget{Kind: "workloads", TargetID: pin.TargetID}
+	if metadata != nil && metadata.proposal != nil {
+		metadata.profiles, err = effectreadback.NewWorkloadProfileReader(effectreadback.WorkloadPlanConfig{
+			InstallationID: config.InstallationID, Target: target, Owner: *metadata.proposal,
+			OrderedProfileRead: true, ProfileProposal: true,
+		}, verify)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	plans, err := effectreadback.NewWorkloadPlanClient(effectreadback.WorkloadPlanConfig{
 		InstallationID: config.InstallationID, Target: target, Owner: connections[0]})
 	if err != nil {
@@ -195,6 +204,7 @@ type vaultProjectionMetadataOwner struct {
 	Slot            string                         `json:"slot"`
 	Coordinator     ReadOwner                      `json:"coordinator"`
 	Plan            ReadOwner                      `json:"plan"`
+	ProfileProposal *ReadOwner                     `json:"profileProposal,omitempty"`
 	PrivateClientID string                         `json:"privateClientId"`
 	PrivateAudience string                         `json:"privateAudience"`
 	BearerFile      string                         `json:"bearerFile"`
@@ -207,6 +217,8 @@ type installedVaultProjectionMetadata struct {
 	plans             *scopedplan.Client
 	coordinator, plan ownerhttp.Config
 	openings          *workloadobservation.ObservationOpeningVerifier
+	proposal          *ownerhttp.Config
+	profiles          effectreadback.WorkloadProfileReader
 }
 
 func (c vaultProjectionOwnerConfig) loadProjectionMetadataClients(ctx context.Context, w projectionWorkloadSlot) (*installedVaultProjectionMetadata, error) {
@@ -277,7 +289,22 @@ func (c vaultProjectionOwnerConfig) loadProjectionMetadataClients(ctx context.Co
 	if err != nil {
 		return nil, err
 	}
-	return &installedVaultProjectionMetadata{lifecycle: lifecycle, plans: plans, coordinator: coordinator, plan: plan, openings: openings}, nil
+	metadata := &installedVaultProjectionMetadata{lifecycle: lifecycle, plans: plans, coordinator: coordinator, plan: plan, openings: openings}
+	if p.ProfileProposal != nil {
+		if p.ProfileProposal.Origin != p.Plan.Origin || p.ProfileProposal.PeerURI != p.Plan.PeerURI {
+			return nil, errors.New("Vault projection profile proposal requires the same installed Plan owner as the signed reader")
+		}
+		proposal, err := loadWorkloadOwnerTransport(*p.ProfileProposal, c.Timeout.Value())
+		if err != nil {
+			return nil, err
+		}
+		if !proposal.RootCAs.Equal(plan.RootCAs) {
+			return nil, errors.New("Vault projection profile proposal and signed Plan require the same server trust")
+		}
+		proposal.MinTLSVersion = tls.VersionTLS13
+		metadata.proposal = &proposal
+	}
+	return metadata, nil
 }
 
 func (p vaultProjectionMetadataOwner) loadReceipt(openings *workloadobservation.ObservationOpeningVerifier) (*workloadobservation.OwnerReceiptSigner, error) {
@@ -310,7 +337,11 @@ func (c vaultProjectionOwnerConfig) checkProjectionMetadataFiles(p *vaultProject
 			protectedFiles = append(protectedFiles, upstream.TLS.KeyFile)
 		}
 	}
-	for _, file := range []string{p.BearerFile, p.Receipt.SeedFile, p.Coordinator.TLS.KeyFile, p.Plan.TLS.KeyFile} {
+	privateFiles := []string{p.BearerFile, p.Receipt.SeedFile, p.Coordinator.TLS.KeyFile, p.Plan.TLS.KeyFile}
+	if p.ProfileProposal != nil {
+		privateFiles = append(privateFiles, p.ProfileProposal.TLS.KeyFile)
+	}
+	for _, file := range privateFiles {
 		if !validMaterialPath(file) || slices.Contains(protectedFiles, file) {
 			return errors.New("Vault projection metadata requires distinct protected private credential files")
 		}
@@ -330,6 +361,9 @@ func (m *installedVaultProjectionMetadata) checkSeparation(w projectionWorkloadS
 	}
 	identities = append(identities, vaultRouteIdentity{&m.coordinator.ClientCertificate, x509.ExtKeyUsageClientAuth},
 		vaultRouteIdentity{&m.plan.ClientCertificate, x509.ExtKeyUsageClientAuth})
+	if m.proposal != nil {
+		identities = append(identities, vaultRouteIdentity{&m.proposal.ClientCertificate, x509.ExtKeyUsageClientAuth})
+	}
 	if err := separateVaultRouteIdentities(peers, identities); err != nil {
 		return err
 	}

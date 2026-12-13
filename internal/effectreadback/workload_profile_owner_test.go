@@ -152,7 +152,12 @@ func TestWorkloadProfileReaderOptInUsesOrderedProfileBatch(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		current        bool
+		proposal       bool
+		expected       string
+		unfederated    bool
+		materialDiff   bool
 		editBatch      func(*wireResponse)
+		editClosing    func(*wireValue)
 		rejectBatch    bool
 		cancelInBatch  bool
 		cancelInVerify bool
@@ -196,12 +201,34 @@ func TestWorkloadProfileReaderOptInUsesOrderedProfileBatch(t *testing.T) {
 		{name: "unsupported batch", rejectBatch: true, wantRequests: 1, wantError: errOwnerUnavailable},
 		{name: "canceled batch", cancelInBatch: true, wantRequests: 1, wantError: errOwnerUnavailable},
 		{name: "canceled before closing fence", cancelInVerify: true, wantRequests: 1, wantVerify: true, wantError: errOwnerUnavailable},
+		{name: "signed inventory brackets independent proposal verification", proposal: true, expected: payloadTestPlan,
+			wantRequests: 2, wantVerify: true, wantPlan: true},
+		{name: "proposal requires signed inventory", proposal: true, wantError: errUnresolvedTarget},
+		{name: "proposal disagrees with signed inventory", proposal: true, expected: payloadTestImage,
+			wantRequests: 1, wantError: errOwnerUnavailable},
+		{name: "proposal without federation", proposal: true, expected: payloadTestPlan, unfederated: true,
+			wantRequests: 1, wantError: errOwnerUnavailable},
+		{name: "proposal mismatch still closes", proposal: true, expected: payloadTestPlan, materialDiff: true,
+			wantRequests: 2, wantVerify: true},
+		{name: "proposal absence still closes", proposal: true, expected: payloadTestPlan, editBatch: func(r *wireResponse) {
+			r.Results[1].Result, r.Results[1].Value = statusevidence.MissingOrMismatch, nil
+		}, wantRequests: 2},
+		{name: "proposal rejects repeated snapshot despite a fresh request ID", proposal: true, expected: payloadTestPlan,
+			editClosing:  func(fence *wireValue) { fence.SnapshotID = "opening-proposal-fence" },
+			wantRequests: 2, wantVerify: true, wantError: errOwnerUnavailable},
+		{name: "proposal rejects a regressed read time", proposal: true, expected: payloadTestPlan,
+			editClosing:  func(fence *wireValue) { fence.ReadAt = timestamp{fence.ReadAt.Add(-time.Second)} },
+			wantRequests: 2, wantVerify: true, wantError: errOwnerUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			var calls atomic.Int32
 			requestIDs := make(chan string, 2)
+			path, kind := workloadReadbackPath, workloadPlanKind
+			if tc.proposal {
+				path, kind = workloadProfileProposalPath, workloadProfileProposalKind
+			}
 			owner := ownerConfigForTest(t, ca, "ordered-profile-plan", func(w http.ResponseWriter, req *http.Request) {
 				packet := readTestPacket(t, req)
 				n := calls.Add(1)
@@ -210,7 +237,7 @@ func TestWorkloadProfileReaderOptInUsesOrderedProfileBatch(t *testing.T) {
 				if leading {
 					fenceID, count = profileFenceItemID, 2
 				}
-				if n > 2 || len(packet.Items) != count || packet.Scope != scope ||
+				if req.URL.Path != path || n > 2 || len(packet.Items) != count || packet.Scope != scope ||
 					!ownerhttp.MatchesPeerURI(req.TLS.PeerCertificates[0], inspector) {
 					t.Error("unexpected ordered profile request or reader identity")
 					w.WriteHeader(http.StatusBadRequest)
@@ -238,6 +265,12 @@ func TestWorkloadProfileReaderOptInUsesOrderedProfileBatch(t *testing.T) {
 					reply.Results[0], reply.Results[1] = reply.Results[1], reply.Results[0]
 				}
 				fenceValue := &wireValue{SnapshotID: "fence-" + packet.RequestID, MeasuredAt: timestamp{now.Add(-time.Minute)}, ReadAt: timestamp{now}}
+				if leading && tc.proposal {
+					fenceValue.SnapshotID = "opening-proposal-fence"
+				}
+				if !leading && tc.editClosing != nil {
+					tc.editClosing(fenceValue)
+				}
 				fenceValue.Data, _ = json.Marshal(fence)
 				reply.Results[0].Result, reply.Results[0].Value = statusevidence.Confirmed, fenceValue
 				if leading {
@@ -247,7 +280,7 @@ func TestWorkloadProfileReaderOptInUsesOrderedProfileBatch(t *testing.T) {
 					if tc.current {
 						selectionMatches = len(selector) == 1
 					}
-					if planItem.ItemID != profilePlanItemID || planItem.Kind != workloadPlanKind || planItem.Target != target ||
+					if planItem.ItemID != profilePlanItemID || planItem.Kind != kind || planItem.Target != target ||
 						!ok || !selectionMatches || selector["componentId"] != query.ComponentID {
 						t.Error("unexpected exact plan row")
 						w.WriteHeader(http.StatusBadRequest)
@@ -258,7 +291,17 @@ func TestWorkloadProfileReaderOptInUsesOrderedProfileBatch(t *testing.T) {
 						return
 					}
 					planValue := &wireValue{SnapshotID: "measured-plan", MeasuredAt: timestamp{now}, ReadAt: timestamp{now}}
-					planValue.Data, _ = json.Marshal(profileOwnerTestPlan(query.ProfileID))
+					data := profileOwnerTestPlan(query.ProfileID)
+					if tc.proposal {
+						data.VaultAuthMount, data.VaultRole = "", ""
+						data.DirectDelivery = &DirectDeliveryPlan{
+							ConfigMap: "workload.delivery", MaterialDigest: testPlanDigest, SubjectTokenAudience: "urn:kaname:exchange",
+						}
+						if !tc.unfederated {
+							data.DirectDelivery.FederationTokenAudience = "urn:kaname:federation"
+						}
+					}
+					planValue.Data, _ = json.Marshal(data)
 					reply.Results[1].Result, reply.Results[1].Value = statusevidence.Confirmed, planValue
 					if tc.editBatch != nil {
 						tc.editBatch(&reply)
@@ -272,7 +315,7 @@ func TestWorkloadProfileReaderOptInUsesOrderedProfileBatch(t *testing.T) {
 			})
 			verified := false
 			reader, err := NewWorkloadProfileReader(WorkloadPlanConfig{InstallationID: installation, Target: target,
-				OrderedProfileRead: true, Owner: ownerhttp.Config{Origin: owner.Origin, PeerURI: owner.PeerURI,
+				OrderedProfileRead: true, ProfileProposal: tc.proposal, Owner: ownerhttp.Config{Origin: owner.Origin, PeerURI: owner.PeerURI,
 					RootCAs: owner.RootCAs, ClientCertificate: credential}},
 				func(_ context.Context, plan *WorkloadPlan) (bool, error) {
 					if verified || calls.Load() != 1 || plan.Scope != query.Scope || plan.Target != target ||
@@ -283,7 +326,7 @@ func TestWorkloadProfileReaderOptInUsesOrderedProfileBatch(t *testing.T) {
 					if tc.cancelInVerify {
 						cancel()
 					}
-					return true, nil
+					return !tc.materialDiff, nil
 				})
 			if err != nil {
 				t.Fatal(err)
@@ -300,7 +343,9 @@ func TestWorkloadProfileReaderOptInUsesOrderedProfileBatch(t *testing.T) {
 				}
 				plan, err = reader.ReadCurrentWorkloadProfile(ctx, current)
 			} else {
-				plan, err = reader.ReadWorkloadProfile(ctx, profileQuery)
+				selection := profileQuery
+				selection.ExpectedFenceInventoryDigest = tc.expected
+				plan, err = reader.ReadWorkloadProfile(ctx, selection)
 			}
 			if !errors.Is(err, tc.wantError) || (plan != nil) != tc.wantPlan || verified != tc.wantVerify || calls.Load() != tc.wantRequests {
 				t.Fatalf("plan=%t verify=%t calls=%d error=%v, want plan=%t verify=%t calls=%d error=%v",
@@ -308,6 +353,9 @@ func TestWorkloadProfileReaderOptInUsesOrderedProfileBatch(t *testing.T) {
 			}
 			if len(requestIDs) != int(tc.wantRequests) {
 				t.Fatalf("recorded %d validated requests, want %d", len(requestIDs), tc.wantRequests)
+			}
+			if tc.wantRequests == 0 {
+				return
 			}
 			if first := <-requestIDs; !wireIDPattern.MatchString(first) {
 				t.Fatal("invalid leading request identity")

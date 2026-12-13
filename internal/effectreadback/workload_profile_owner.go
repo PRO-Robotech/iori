@@ -22,6 +22,9 @@ type WorkloadProfileQuery struct {
 	Target         store.FenceTarget
 	ComponentID    string
 	ProfileID      string
+	// ExpectedFenceInventoryDigest pins the native Effect inventory in the
+	// independently signed Projection Metadata window.
+	ExpectedFenceInventoryDigest string
 }
 
 // WorkloadProfileReader returns nil only for an authoritative missing or
@@ -46,19 +49,25 @@ type workloadProfileReader struct {
 	upstream           *WorkloadPlanClient
 	verify             WorkloadProfileVerifier
 	orderedProfileRead bool
+	profileProposal    bool
 }
 
 // NewWorkloadProfileReader pins a separate read-only credential for the
 // platform plan and fence owner. Neither lookup authorizes a write.
 func NewWorkloadProfileReader(config WorkloadPlanConfig, verify WorkloadProfileVerifier) (CurrentWorkloadProfileReader, error) {
-	if verify == nil {
+	if verify == nil || (config.ProfileProposal && !config.OrderedProfileRead) {
 		return nil, errOwnerConfig
 	}
-	upstream, err := NewWorkloadPlanClient(config)
+	path := "/v1/readback"
+	if config.ProfileProposal {
+		path = workloadProfileProposalPath
+	}
+	upstream, err := newWorkloadPlanClient(config, path)
 	if err != nil {
 		return nil, err
 	}
-	return &workloadProfileReader{upstream: upstream, verify: verify, orderedProfileRead: config.OrderedProfileRead}, nil
+	return &workloadProfileReader{upstream: upstream, verify: verify,
+		orderedProfileRead: config.OrderedProfileRead, profileProposal: config.ProfileProposal}, nil
 }
 
 func (r *workloadProfileReader) ReadWorkloadProfile(ctx context.Context, query WorkloadProfileQuery) (*WorkloadPlan, error) {
@@ -69,7 +78,7 @@ func (r *workloadProfileReader) ReadWorkloadProfile(ctx context.Context, query W
 }
 
 func (r *workloadProfileReader) ReadCurrentWorkloadProfile(ctx context.Context, query WorkloadProfileQuery) (*WorkloadPlan, error) {
-	if query.ProfileID != "" {
+	if query.ProfileID != "" || r.profileProposal {
 		return nil, errUnresolvedTarget
 	}
 	return r.readProfile(ctx, query)
@@ -77,7 +86,8 @@ func (r *workloadProfileReader) ReadCurrentWorkloadProfile(ctx context.Context, 
 
 func (r *workloadProfileReader) readProfile(ctx context.Context, query WorkloadProfileQuery) (*WorkloadPlan, error) {
 	if query.InstallationID != r.upstream.installation || query.Target != r.upstream.target ||
-		!componentIDPattern.MatchString(query.ComponentID) {
+		!componentIDPattern.MatchString(query.ComponentID) ||
+		(r.profileProposal && !wireDigestPattern.MatchString(query.ExpectedFenceInventoryDigest)) {
 		return nil, errUnresolvedTarget
 	}
 	scope, err := newWireScope(query.InstallationID, query.Scope)
@@ -88,7 +98,11 @@ func (r *workloadProfileReader) readProfile(ctx context.Context, query WorkloadP
 	var before WorkloadFenceObservation
 	var plan *WorkloadPlan
 	if r.orderedProfileRead {
-		plan, before, err = r.upstream.readPlanWithFence(ctx, scope, selection)
+		kind := workloadPlanKind
+		if r.profileProposal {
+			kind = workloadProfileProposalKind
+		}
+		plan, before, err = r.upstream.readPlanWithFence(ctx, scope, selection, kind)
 	} else {
 		before, err = r.upstream.readOpenWorkloadFence(ctx, scope)
 		if err != nil {
@@ -99,10 +113,13 @@ func (r *workloadProfileReader) readProfile(ctx context.Context, query WorkloadP
 	if err != nil {
 		return nil, err
 	}
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || (r.profileProposal && before.InventoryDigest != query.ExpectedFenceInventoryDigest) {
 		return nil, errOwnerUnavailable
 	}
 	if plan != nil {
+		if r.profileProposal && (plan.DirectDelivery == nil || plan.DirectDelivery.FederationTokenAudience == "") {
+			return nil, errOwnerUnavailable
+		}
 		matches, err := r.verify(ctx, plan)
 		if err != nil {
 			return nil, err
@@ -113,6 +130,9 @@ func (r *workloadProfileReader) readProfile(ctx context.Context, query WorkloadP
 	}
 	after, err := r.upstream.readOpenWorkloadFence(ctx, scope)
 	if err != nil || before.InventoryDigest != after.InventoryDigest || ctx.Err() != nil {
+		return nil, errOwnerUnavailable
+	}
+	if r.profileProposal && (after.SnapshotID == before.SnapshotID || !after.ReadAt.After(before.ReadAt)) {
 		return nil, errOwnerUnavailable
 	}
 	return plan, nil

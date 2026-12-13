@@ -425,6 +425,18 @@ func (cfg workloadPlanOwnerConfiguration) loadScopedPlanTransports(reader, publi
 			return transports, err
 		}
 	}
+	proposals, err := cfg.loadProfileProposalReaders()
+	if err != nil {
+		return transports, err
+	}
+	if len(proposals) != 0 {
+		proposal := proposals[0]
+		if slices.Contains(peers, proposal.PeerURI) || scopedOwnerPeerKey(readers, proposal.PeerKeySHA256) {
+			return transports, errors.New("workload profile proposal requires a distinct scoped Plan reader identity")
+		}
+		peers = append(peers, proposal.PeerURI)
+		readers = append(slices.Clone(readers), scopedOwnerPeer{uri: proposal.PeerURI, key: proposal.PeerKeySHA256})
+	}
 
 	identities := []vaultRouteIdentity{
 		{&reader.TLSConfig.Certificates[0], x509.ExtKeyUsageServerAuth},

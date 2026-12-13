@@ -48,6 +48,7 @@ type ProjectionMetadataPlanReader interface {
 type projectionMetadataDependencies struct {
 	lifecycle ProjectionMetadataLifecycle
 	plans     ProjectionMetadataPlanReader
+	profiles  effectreadback.WorkloadProfileReader
 }
 
 const (
@@ -61,13 +62,16 @@ const (
 // NewWorkloadReaderWithProjectionMetadata enrolls only this Deployment reader.
 // The slot continues to use its independently configured inventory readers.
 func NewWorkloadReaderWithProjectionMetadata(slot *WorkloadSlot, applied *Reader, lifecycle ProjectionMetadataLifecycle,
-	plans ProjectionMetadataPlanReader,
+	plans ProjectionMetadataPlanReader, corroborator effectreadback.WorkloadProfileReader,
 ) (*WorkloadReader, error) {
 	reader, err := NewWorkloadReader(slot, applied)
 	if err != nil || slot.deploy == nil || lifecycle == nil || plans == nil {
 		return nil, ErrProjectionUnavailable
 	}
-	reader.metadata = &projectionMetadataDependencies{lifecycle: lifecycle, plans: plans}
+	if corroborator == nil {
+		corroborator = slot.deploy.profiles
+	}
+	reader.metadata = &projectionMetadataDependencies{lifecycle: lifecycle, plans: plans, profiles: corroborator}
 	return reader, nil
 }
 
@@ -230,9 +234,9 @@ func (r *WorkloadReader) readProjectionMetadataHalf(ctx context.Context, window 
 	group.Go(func() error {
 		started := time.Now()
 		var err error
-		live, err = slot.deploy.profiles.ReadWorkloadProfile(read, effectreadback.WorkloadProfileQuery{
+		live, err = r.metadata.profiles.ReadWorkloadProfile(read, effectreadback.WorkloadProfileQuery{
 			InstallationID: slot.key.InstallationID, Scope: target.Scope, Target: store.FenceTarget{Kind: "workloads", TargetID: target.WorkloadTargetID},
-			ComponentID: target.ComponentID, ProfileID: target.ProfileID,
+			ComponentID: target.ComponentID, ProfileID: target.ProfileID, ExpectedFenceInventoryDigest: query.FenceInventoryDigest,
 		})
 		profileTime = time.Since(started)
 		profileOutcome = workloadobservation.ProjectionMetadataTimingOutcome(read.Err(), err)

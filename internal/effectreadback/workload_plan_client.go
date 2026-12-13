@@ -22,9 +22,11 @@ import (
 )
 
 const (
-	workloadPlanKind   = "workload_plan"
-	profileFenceItemID = "profile-fence"
-	profilePlanItemID  = "profile-plan"
+	workloadPlanKind            = "workload_plan"
+	workloadProfileProposalKind = "workload_profile_proposal"
+	workloadProfileProposalPath = "/v1/workload-profile-proposal"
+	profileFenceItemID          = "profile-fence"
+	profilePlanItemID           = "profile-plan"
 )
 
 // WorkloadPlanConfig pins the exact target and peer of a profile owner already
@@ -38,6 +40,10 @@ type WorkloadPlanConfig struct {
 	// OrderedProfileRead opts into the ordered fence-and-plan request for
 	// a workload profile owner that supports it.
 	OrderedProfileRead bool
+
+	// ProfileProposal is only for a profile verifier that checks the material
+	// itself, closes the fence, and has a separate live Plan observer.
+	ProfileProposal bool
 }
 
 type WorkloadPlanClient struct {
@@ -112,6 +118,13 @@ type workloadPlanData struct {
 }
 
 func NewWorkloadPlanClient(config WorkloadPlanConfig) (*WorkloadPlanClient, error) {
+	if config.ProfileProposal {
+		return nil, errOwnerConfig
+	}
+	return newWorkloadPlanClient(config, "/v1/readback")
+}
+
+func newWorkloadPlanClient(config WorkloadPlanConfig, path string) (*WorkloadPlanClient, error) {
 	if config.Owner.Timeout == 0 {
 		config.Owner.Timeout = 2 * time.Second
 	}
@@ -119,7 +132,7 @@ func NewWorkloadPlanClient(config WorkloadPlanConfig) (*WorkloadPlanClient, erro
 		!referencePattern.MatchString(config.Target.TargetID) || config.Owner.Timeout > 3*time.Second {
 		return nil, errOwnerConfig
 	}
-	config.Owner.Path = "/v1/readback"
+	config.Owner.Path = path
 	config.Owner.RequestLimit, config.Owner.ResponseLimit = maxOwnerBodyBytes, maxOwnerBodyBytes
 	owner, err := ownerhttp.New(config.Owner)
 	if err != nil {
@@ -155,11 +168,11 @@ func (c *WorkloadPlanClient) readPlan(ctx context.Context, scope wireScope, quer
 	return decodeWorkloadPlanResult(result, query, c.target)
 }
 
-func (c *WorkloadPlanClient) readPlanWithFence(ctx context.Context, scope wireScope, query WorkloadPlanQuery) (*WorkloadPlan, WorkloadFenceObservation, error) {
+func (c *WorkloadPlanClient) readPlanWithFence(ctx context.Context, scope wireScope, query WorkloadPlanQuery, planKind string) (*WorkloadPlan, WorkloadFenceObservation, error) {
 	started := time.Now()
 	results, err := c.readItems(ctx, scope,
 		wireItem{ItemID: profileFenceItemID, Target: c.target, Kind: "fence", Selector: struct{}{}},
-		wireItem{ItemID: profilePlanItemID, Target: c.target, Kind: workloadPlanKind,
+		wireItem{ItemID: profilePlanItemID, Target: c.target, Kind: planKind,
 			Selector: workloadPlanSelector{ComponentID: query.ComponentID, ProfileID: query.ProfileID}},
 	)
 	if err != nil {

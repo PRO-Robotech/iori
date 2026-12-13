@@ -53,7 +53,7 @@ func TestWorkloadProjectionMetadataRequiresItsWholeRequestWindow(t *testing.T) {
 			if tc.edit != nil {
 				tc.edit(f)
 			}
-			reader, err := NewWorkloadReaderWithProjectionMetadata(f.reader.slot, f.reader.applied, f, f)
+			reader, err := NewWorkloadReaderWithProjectionMetadata(f.reader.slot, f.reader.applied, f, f, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -83,7 +83,7 @@ func TestProjectionMetadataHalfTimingSeparatesPlanAndProfile(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(prior) })
 	f := newWorkloadMetadataFixture(t)
 	f.closingPlanErr = errors.Join(context.DeadlineExceeded, errors.New("private-plan-upstream-error"))
-	reader, err := NewWorkloadReaderWithProjectionMetadata(f.reader.slot, f.reader.applied, f, f)
+	reader, err := NewWorkloadReaderWithProjectionMetadata(f.reader.slot, f.reader.applied, f, f, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +205,7 @@ func TestProjectionMetadataOpeningJournalOverlapsAuthorization(t *testing.T) {
 					}
 					return base.AuthorizeRuntimeBindings(ctx, request)
 				})
-				reader, err := NewWorkloadReaderWithProjectionMetadata(f.reader.slot, f.reader.applied, f, f)
+				reader, err := NewWorkloadReaderWithProjectionMetadata(f.reader.slot, f.reader.applied, f, f, nil)
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
@@ -31,12 +32,27 @@ type WorkloadPlanPeer struct {
 	Scopes  []WorkloadOwnerScope `json:"scopes"`
 }
 
+// WorkloadPlanProfileProposalReader enrolls one corroborator for one explicit
+// protected direct-delivery profile. Its URI and key are reserved for this role.
+type WorkloadPlanProfileProposalReader struct {
+	PeerURI       string
+	PeerKeySHA256 [sha256.Size]byte
+	AccountID     string
+	ProjectID     string
+	ApplicationID string
+	EnvironmentID string
+	TargetID      string
+	ComponentID   string
+	ProfileID     string
+}
+
 type WorkloadPlanOwnerConfig struct {
-	InstallationID string
-	Timeout        time.Duration
-	Readers        []WorkloadPlanPeer
-	Provisioners   []WorkloadPlanPeer
-	Fences         map[string]WorkloadFenceReader // Keyed by workload target ID.
+	InstallationID         string
+	Timeout                time.Duration
+	Readers                []WorkloadPlanPeer
+	Provisioners           []WorkloadPlanPeer
+	ProfileProposalReaders []WorkloadPlanProfileProposalReader
+	Fences                 map[string]WorkloadFenceReader // Keyed by workload target ID.
 	// DirectMaterials independently checks the Kubernetes identity and delivery
 	// material. Its keys identify the targets that require direct delivery.
 	DirectMaterials map[string]WorkloadProfileVerifier
@@ -97,13 +113,82 @@ func NewWorkloadPlanOwner(config WorkloadPlanOwnerConfig, storage ApprovedWorklo
 			group.access[peer.PeerURI] = access
 		}
 	}
+	proposalReaders := make(map[string]WorkloadPlanProfileProposalReader, len(config.ProfileProposalReaders))
+	proposalKeys := make(map[[sha256.Size]byte]struct{}, len(config.ProfileProposalReaders))
+	for _, peer := range config.ProfileProposalReaders {
+		_, duplicateURI := proposalReaders[peer.PeerURI]
+		_, duplicateKey := proposalKeys[peer.PeerKeySHA256]
+		if duplicateURI || duplicateKey || readers[peer.PeerURI] != nil || provisioners[peer.PeerURI] != nil ||
+			!validOwnerPeerURI(peer.PeerURI) || peer.PeerKeySHA256 == ([sha256.Size]byte{}) ||
+			!referencePattern.MatchString(peer.AccountID) || !referencePattern.MatchString(peer.ProjectID) ||
+			!applicationIDPattern.MatchString(peer.ApplicationID) || !environmentIDPattern.MatchString(peer.EnvironmentID) ||
+			directMaterials[peer.TargetID] == nil || !componentIDPattern.MatchString(peer.ComponentID) ||
+			!wireIDPattern.MatchString(peer.ProfileID) {
+			return nil, nil, errOwnerConfig
+		}
+		proposalReaders[peer.PeerURI], proposalKeys[peer.PeerKeySHA256] = peer, struct{}{}
+	}
 	owner := &approvedWorkloadPlanOwner{store: storage, fences: fences, directMaterials: directMaterials}
-	return workloadAuthorityHandler(workloadReadbackPath, config.Timeout, readers, owner.read),
-		workloadAuthorityHandler(approvedPlanPublishPath, config.Timeout, provisioners, owner.publish), nil
+	ordinary := func(path string, peers map[string]*workloadAccess,
+		handle func(context.Context, http.ResponseWriter, *workloadAccess, []byte)) http.Handler {
+		return workloadAuthorityRequestHandler(path, config.Timeout, func(r *http.Request) (*workloadAccess, bool) {
+			access, ok := authenticateWorkloadAuthorityPeer(r, peers)
+			if ok && len(proposalKeys) != 0 {
+				_, proposalKey := proposalKeys[sha256.Sum256(r.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo)]
+				ok = !proposalKey
+			}
+			return access, ok
+		}, handle)
+	}
+	read := ordinary(workloadReadbackPath, readers, owner.read)
+	publish := ordinary(approvedPlanPublishPath, provisioners, owner.publish)
+	if len(proposalReaders) == 0 {
+		return read, publish, nil
+	}
+	proposal := workloadAuthorityRequestHandler(workloadProfileProposalPath, config.Timeout, func(r *http.Request) (WorkloadPlanProfileProposalReader, bool) {
+		if len(r.Header.Values("Authorization")) != 0 || r.TLS == nil || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) {
+			return WorkloadPlanProfileProposalReader{}, false
+		}
+		leaf := r.TLS.PeerCertificates[0]
+		if len(leaf.URIs) != 1 || leaf.URIs[0] == nil || len(leaf.RawSubjectPublicKeyInfo) == 0 {
+			return WorkloadPlanProfileProposalReader{}, false
+		}
+		peer, enrolled := proposalReaders[leaf.URIs[0].String()]
+		return peer, enrolled && matchesOwnerPeer(leaf, peer.PeerURI) &&
+			sha256.Sum256(leaf.RawSubjectPublicKeyInfo) == peer.PeerKeySHA256
+	}, func(ctx context.Context, w http.ResponseWriter, peer WorkloadPlanProfileProposalReader, body []byte) {
+		owner.readProposal(ctx, w, config.InstallationID, peer, body)
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == workloadProfileProposalPath {
+			proposal.ServeHTTP(w, r)
+			return
+		}
+		read.ServeHTTP(w, r)
+	}), publish, nil
 }
 
 func workloadAuthorityHandler(path string, budget time.Duration, peers map[string]*workloadAccess,
 	handle func(context.Context, http.ResponseWriter, *workloadAccess, []byte)) http.Handler {
+	return workloadAuthorityRequestHandler(path, budget, func(r *http.Request) (*workloadAccess, bool) {
+		return authenticateWorkloadAuthorityPeer(r, peers)
+	}, handle)
+}
+
+func authenticateWorkloadAuthorityPeer(r *http.Request, peers map[string]*workloadAccess) (*workloadAccess, bool) {
+	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 || r.TLS.PeerCertificates[0] == nil {
+		return nil, false
+	}
+	leaf := r.TLS.PeerCertificates[0]
+	if len(leaf.URIs) != 1 || leaf.URIs[0] == nil {
+		return nil, false
+	}
+	access := peers[leaf.URIs[0].String()]
+	return access, access != nil && access.authenticated(r)
+}
+
+func workloadAuthorityRequestHandler[Peer any](path string, budget time.Duration, authenticate func(*http.Request) (Peer, bool),
+	handle func(context.Context, http.ResponseWriter, Peer, []byte)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.URL.EscapedPath() != path || r.URL.ForceQuery || r.URL.RawQuery != "" {
@@ -115,11 +200,8 @@ func workloadAuthorityHandler(path string, budget time.Duration, peers map[strin
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		var access *workloadAccess
-		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 && len(r.TLS.PeerCertificates[0].URIs) == 1 {
-			access = peers[r.TLS.PeerCertificates[0].URIs[0].String()]
-		}
-		if access == nil || !access.authenticated(r) {
+		peer, ok := authenticate(r)
+		if !ok {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
@@ -139,7 +221,7 @@ func workloadAuthorityHandler(path string, budget time.Duration, peers map[strin
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), budget)
 		defer cancel()
-		handle(ctx, w, access, body)
+		handle(ctx, w, peer, body)
 	})
 }
 
@@ -280,9 +362,100 @@ func (o *approvedWorkloadPlanOwner) read(ctx context.Context, w http.ResponseWri
 		}
 		response.Results = append(response.Results, row)
 	}
+	writePlanReadback(ctx, w, response)
+}
+
+func (o *approvedWorkloadPlanOwner) readProposal(ctx context.Context, w http.ResponseWriter, installation string,
+	peer WorkloadPlanProfileProposalReader, body []byte) {
+	var packet workloadReadRequest
+	if decodeObject(body, &packet) != nil || packet.Version != 1 || !wireIDPattern.MatchString(packet.RequestID) ||
+		(len(packet.Items) != 1 && len(packet.Items) != 2) || packet.Items[0].Kind != "fence" {
+		http.Error(w, "invalid profile proposal read", http.StatusBadRequest)
+		return
+	}
+	opening := packet.Items[0]
+	fence, err := parsePlanOwnerReadItem(packet.Scope, opening)
+	if err != nil {
+		http.Error(w, "invalid profile proposal read", http.StatusBadRequest)
+		return
+	}
+	selection := fence
+	if len(packet.Items) == 1 {
+		if opening.ItemID != "plan" {
+			http.Error(w, "invalid profile proposal read", http.StatusBadRequest)
+			return
+		}
+	} else {
+		proposal := packet.Items[1]
+		if opening.ItemID != profileFenceItemID || proposal.ItemID != profilePlanItemID || proposal.Kind != workloadProfileProposalKind ||
+			proposal.Target != opening.Target {
+			http.Error(w, "invalid profile proposal read", http.StatusBadRequest)
+			return
+		}
+		proposal.Kind = workloadPlanKind
+		selection, err = parsePlanOwnerReadItem(packet.Scope, proposal)
+		if err != nil || selection.ProfileID == "" {
+			http.Error(w, "invalid profile proposal read", http.StatusBadRequest)
+			return
+		}
+	}
+	address := wireAddress{AccountID: peer.AccountID, ProjectID: peer.ProjectID, ApplicationID: peer.ApplicationID, EnvironmentID: peer.EnvironmentID}
+	if packet.Scope.InstallationID != installation || packet.Scope.Address != address || opening.Target.TargetID != peer.TargetID ||
+		(len(packet.Items) == 2 && (selection.ComponentID != peer.ComponentID || selection.ProfileID != peer.ProfileID)) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if ctx.Err() != nil {
+		planOwnerUnavailable(w)
+		return
+	}
+	started := time.Now()
+	observed := o.readItem(ctx, opening, fence, nil)
+	if _, err := decodeOpenWorkloadFence(ctx, observed, packet.Scope, started); err != nil {
+		planOwnerUnavailable(w)
+		return
+	}
+	response := wireResponse{Version: packet.Version, RequestID: packet.RequestID, Scope: packet.Scope, Results: []wireResult{observed}}
+	if len(packet.Items) == 2 {
+		response.Results = append(response.Results, o.readApprovedProfileProposal(ctx, packet.Items[1], selection))
+	}
+	writePlanReadback(ctx, w, response)
+}
+
+// readApprovedProfileProposal returns immutable evidence to the enrolled
+// corroborator, which verifies live material and reads its own closing fence.
+func (o *approvedWorkloadPlanOwner) readApprovedProfileProposal(ctx context.Context, item workloadReadItem, selection WorkloadProfileQuery) wireResult {
+	row := wireResult{ItemID: item.ItemID, Target: item.Target, Kind: item.Kind, Result: statusevidence.Unavailable}
+	if ctx.Err() != nil {
+		return row
+	}
+	saved, err := o.store.FindApprovedWorkloadPlan(ctx, selection)
+	if err != nil || ctx.Err() != nil {
+		return row
+	}
+	if saved == nil {
+		row.Result = statusevidence.MissingOrMismatch
+		return row
+	}
+	value := approvedPlanValue(*saved, selection)
+	if value == nil {
+		return row
+	}
+	plan, _, err := decodeWorkloadPlanData(value.Data, selection.ProfileID)
+	if err == nil && plan.DirectDelivery != nil && plan.DirectDelivery.FederationTokenAudience != "" {
+		row.Result, row.Value = statusevidence.Confirmed, value
+	}
+	return row
+}
+
+func writePlanReadback(ctx context.Context, w http.ResponseWriter, response wireResponse) {
 	encoded, err := json.Marshal(response)
 	if err != nil || ctx.Err() != nil {
 		planOwnerUnavailable(w)
+		return
+	}
+	if len(encoded) > maxOwnerBodyBytes {
+		http.Error(w, "readback response too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
