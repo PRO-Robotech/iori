@@ -127,9 +127,12 @@ $close_lifetime$;
 CREATE OR REPLACE FUNCTION iori_job_ledger.guard_pod_attempt()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $attempt$
+DECLARE
+    proof_deadline timestamptz;
 BEGIN
     PERFORM iori_job_ledger.require_durable_write();
-    PERFORM 1 FROM iori_job_ledger.pod_admission_lifetimes AS lifetime
+    SELECT run.trusted_usable_until INTO proof_deadline
+    FROM iori_job_ledger.pod_admission_lifetimes AS lifetime
     JOIN iori_job_ledger.pod_admission_activations AS activation USING (activation_id)
     JOIN iori_job_ledger.runs AS run ON
         (run.installation_id, run.environment_id, run.component_id, run.run_key) =
@@ -155,6 +158,11 @@ BEGIN
         FROM iori_job_ledger.pod_attempts AS attempt
         WHERE (attempt.installation_id, attempt.environment_id, attempt.component_id, attempt.run_key) =
               (NEW.installation_id, NEW.environment_id, NEW.component_id, NEW.run_key);
+    END IF;
+    -- A registration or exact replay can wait for the activation lock after
+    -- the caller's initial check. Sample the primary clock after the wait.
+    IF proof_deadline IS NOT NULL AND proof_deadline <= pg_catalog.clock_timestamp() THEN
+        RAISE EXCEPTION 'Job Pod admission requires fresh trusted proof' USING ERRCODE = 'check_violation';
     END IF;
     RETURN NEW;
 END

@@ -159,18 +159,10 @@ func TestPostgresPodAdmissionRequiresPreregistrationAndKeepsTheFirstCut(t *testi
 	if err := first.RegisterPodAttempt(ctx, retiring, conflict); err != nil {
 		t.Fatalf("register before retirement: %v", err)
 	}
-	retirement, err := admin.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer retirement.Rollback(context.Background())
-	if _, err := retirement.Exec(ctx, `UPDATE iori_job_ledger.pod_admission_activations SET retired_at = pg_catalog.clock_timestamp()
-		WHERE activation_id = $1::text::uuid`, activation); err != nil {
-		t.Fatalf("retire admission profile: %v", err)
-	}
+	retirement := holdPostgresPodAdmissionRetirement(t, admin, activation)
 	retry := make(chan error, 1)
 	go func() { retry <- second.RegisterPodAttempt(ctx, retiring, conflict) }()
-	awaitPostgresJobLock(t, ctx, admin, admin.PgConn().PID(), time.Now().Add(10*time.Second))
+	awaitPostgresJobLock(t, ctx, admin, retirement.Conn().PgConn().PID(), time.Now().Add(10*time.Second))
 	if err := retirement.Commit(ctx); err != nil {
 		t.Fatalf("commit retirement: %v", err)
 	}
@@ -289,7 +281,97 @@ func TestPostgresPodAdmissionCapacityPreservesExactReplayAndCut(t *testing.T) {
 	}
 }
 
+func TestPostgresPodAdmissionChecksTrustedDeadlineAfterActivationLock(t *testing.T) {
+	config, admin := postgresPodAdmissionFixture(t)
+	journal := openPostgresPodAdmission(t, config, new(postgresJobLedgerWAL))
+	const creator = "system:serviceaccount:kube-system:job-controller"
+	const creatorUID = "job-controller-uid"
+	profile, activation := postgresJobTestDigest("1"), uuid.NewString()
+	_, ticket := postgresJobTestTicket("trusted-pod")
+	slot := ticket.Slot
+	if _, err := admin.Exec(t.Context(), activatePostgresPodAdmission, activation, ticket.Scope.InstallationID,
+		slot.ClusterID, slot.Namespace, slot.NamespaceUID, profile, creator, creatorUID); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, test := range []struct {
+		name   string
+		suffix string
+		replay bool
+	}{
+		{name: "first registration", suffix: "trusted-pod-create"},
+		{name: "exact replay", suffix: "trusted-pod-replay", replay: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			gate, ticket := postgresJobTestTicket(test.suffix)
+			if _, err := journal.Close(ctx, gate); err != nil {
+				t.Fatal(err)
+			}
+			checkpointPostgresJobGate(t, journal, gate)
+			permit := postgresJobTestOpeningPermit(gate)
+			permit.Admission = PolicyAdmission{Gate: gate, PolicyGeneration: 3, PolicyID: "supply-chain", PolicyRevision: "p2",
+				PolicyDigest: postgresJobTestDigest("b"), ActivationBundleDigest: permit.BarrierDigest}
+			open, err := journal.Open(ctx, gate, permit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			admission := permit.Admission
+			admission.Gate, admission.ManifestDigest = open, postgresJobTestDigest("c")
+			if err := admin.QueryRow(ctx, `SELECT pg_catalog.clock_timestamp() + interval '3 seconds'`).Scan(&admission.UsableUntil); err != nil {
+				t.Fatal(err)
+			}
+			if _, dispatch, err := journal.Reserve(ctx, ticket, admission); err != nil || !dispatch {
+				t.Fatalf("reserve trusted Job: dispatch=%t, %v", dispatch, err)
+			}
+			job := PodAdmissionJob{Ticket: ticket, JobUID: uuid.NewString(), ActivationID: activation, ProfileDigest: profile}
+			resolvePodAdmissionJob(t, journal, job)
+			candidate := PodAttemptCandidate{PodUID: uuid.NewString(), PodName: "trusted-pod", AdmissionUID: uuid.NewString(),
+				ShapeDigest: postgresJobTestDigest("2"), CreatorName: creator, CreatorUID: creatorUID}
+			var want []PodAttemptCandidate
+			if test.replay {
+				if err := journal.RegisterPodAttempt(ctx, job, candidate); err != nil {
+					t.Fatalf("register while trusted proof is fresh: %v", err)
+				}
+				want = []PodAttemptCandidate{candidate}
+			}
+
+			retirement := holdPostgresPodAdmissionRetirement(t, admin, activation)
+			result := make(chan error, 1)
+			go func() { result <- journal.RegisterPodAttempt(ctx, job, candidate) }()
+			awaitPostgresJobLock(t, ctx, admin, retirement.Conn().PgConn().PID(), admission.UsableUntil)
+			if _, err := retirement.Exec(ctx, `SELECT pg_catalog.pg_sleep_until($1::timestamptz)`, admission.UsableUntil); err != nil {
+				t.Fatal(err)
+			}
+			if err := retirement.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var expired *pgconn.PgError
+			if err := <-result; !errors.Is(err, ErrUnavailable) || !errors.As(err, &expired) ||
+				expired.Code != "23514" || expired.Message != "Job Pod admission requires fresh trusted proof" {
+				t.Fatalf("expired attempt passed the lock wait: %v", err)
+			}
+			cut, err := journal.ClosePodAdmission(ctx, job)
+			if err != nil || cut.ClosedAt.IsZero() || !slices.Equal(cut.Candidates, want) {
+				t.Fatalf("unexpected candidates after deadline: %+v, %v", cut, err)
+			}
+		})
+	}
+}
+
 func TestPostgresPodAdmissionRejectsPrivilegeAndContractDrift(t *testing.T) {
+	t.Run("missing Pod admission contract", func(t *testing.T) {
+		config, _ := postgresJobLedgerFixture(t)
+		wal := new(postgresJobLedgerWAL)
+		openPostgresJobLedger(t, config, wal)
+		if journal, err := OpenPodAdmissionPostgres(t.Context(), config, wal); journal != nil || !errors.Is(err, ErrUnavailable) {
+			if journal != nil {
+				journal.Shutdown()
+			}
+			t.Fatalf("startup accepted a missing Pod admission contract: %v", err)
+		}
+	})
 	config, admin := postgresPodAdmissionFixture(t)
 	wal := new(postgresJobLedgerWAL)
 	openPostgresPodAdmission(t, config, wal)
@@ -380,6 +462,27 @@ func openPostgresPodAdmission(t *testing.T, config *pgxpool.Config, wal *postgre
 	}
 	t.Cleanup(journal.Shutdown)
 	return journal
+}
+
+func holdPostgresPodAdmissionRetirement(t *testing.T, admin *pgx.Conn, activation string) pgx.Tx {
+	t.Helper()
+	ctx := t.Context()
+	// Keep the observer in autocommit so each poll gets fresh backend activity.
+	blocker, err := pgx.ConnectConfig(ctx, admin.Config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blocker.Close(context.Background()) })
+	retirement, err := blocker.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = retirement.Rollback(context.Background()) })
+	if _, err := retirement.Exec(ctx, `UPDATE iori_job_ledger.pod_admission_activations SET retired_at = pg_catalog.clock_timestamp()
+		WHERE activation_id = $1::text::uuid`, activation); err != nil {
+		t.Fatalf("retire admission profile: %v", err)
+	}
+	return retirement
 }
 
 func reservePodAdmissionJob(t *testing.T, ledger *Postgres, suffix string) PodAdmissionJob {

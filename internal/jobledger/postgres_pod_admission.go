@@ -43,7 +43,7 @@ func checkPostgresPodAdmission(ctx context.Context, conn *pgx.Conn) error {
 	const activationGuard = "8303f033613bc1af35c616ed0e7d2b824d87a7dcb6e03daa924b8f392ee611c8"
 	const preregistrationGuard = "cc9d725374774e086c62eaa24f0ded0ac21f175260c6f300e02beda4b5cc11df"
 	const closeGuard = "4f4c6635e964fdc2bc0fbb9c964bb4bb86623f8353001cc1591fbf357db31c3f"
-	const attemptGuard = "b0a38212f241deba834588e878bb8917165a637c2b98a2c5a0383fe51ebf92aa"
+	const attemptGuard = "1199b0e43ef2e6fe9fe5148f634d824124d7099c26e4d1131265e0a080394622"
 	const durableGuard = "761c5801c8bfbb50bc496641848a1013d9b33b44ecb1e5665584d7d3255ae3cb"
 	const query = `WITH schema AS (
 		SELECT oid, nspowner FROM pg_catalog.pg_namespace WHERE nspname = 'iori_job_ledger'
