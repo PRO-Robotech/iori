@@ -30,6 +30,7 @@ const (
 	readOpen             = "read-open"
 	withdraw             = "withdraw"
 	publishPool          = "publish-pool"
+	resolvePublishPool   = "resolve-publish-pool"
 	restorePool          = "restore-pool"
 	enableRollout        = "enable-rollout"
 	enableRolloutChecked = "enable-rollout-checked"
@@ -59,6 +60,7 @@ type request struct {
 	rolloutRouteID      string
 	rolloutRouteVersion string
 	rolloutSlots        []routeledger.DeploymentSlot
+	intentDigest        string
 }
 
 func decodeRequest(raw []byte) (request, error) {
@@ -89,7 +91,7 @@ func decodeRequest(raw []byte) (request, error) {
 			r.proofs = decodeProofs(fields["proofs"])
 			valid = len(fields) == 5 && len(r.proofs) != 0
 		}
-	case withdraw, publishPool, restorePool:
+	case withdraw, publishPool, restorePool, resolvePublishPool:
 		valid = r.decodePoolChange(fields)
 	case readSlot, reserveSlot, settleSlot:
 		valid = r.decodeSlotChange(fields)
@@ -122,7 +124,7 @@ func (r *request) decodePoolChange(fields jsonFields) bool {
 		!fields.decode("commandId", &r.commandID) || !jwsv1.ValidID(r.commandID) {
 		return false
 	}
-	if r.action != publishPool && (!fields.decode("removedAtRevision", &r.removedAtRevision) ||
+	if (r.action == withdraw || r.action == restorePool) && (!fields.decode("removedAtRevision", &r.removedAtRevision) ||
 		r.removedAtRevision < 2 || r.removedAtRevision > r.pair.Revision) {
 		return false
 	}
@@ -130,8 +132,12 @@ func (r *request) decodePoolChange(fields jsonFields) bool {
 		return len(fields) == 6
 	}
 	required := 7
-	if r.action == restorePool {
+	if r.action == restorePool || r.action == resolvePublishPool {
 		required++
+	}
+	if r.action == resolvePublishPool && (r.expectedEdgeVersion != 1 || !fields.decode("intentDigest", &r.intentDigest) ||
+		!digestPattern.MatchString(r.intentDigest)) {
+		return false
 	}
 	if len(fields) != required {
 		return false
@@ -318,14 +324,15 @@ func (f jsonFields) decode(name string, destination any) bool {
 }
 
 type response struct {
-	Version     int              `json:"version"`
-	Action      string           `json:"action"`
-	Gate        *gateWire        `json:"gate,omitempty"`
-	Measurement *measurementWire `json:"measurement,omitempty"`
-	Proof       *proofWire       `json:"proof,omitempty"`
-	EdgeVersion decimal          `json:"edgeVersion,omitempty"`
-	Slot        *slotWire        `json:"slot,omitempty"`
-	Rollout     *rolloutWire     `json:"rollout,omitempty"`
+	Version     int                 `json:"version"`
+	Action      string              `json:"action"`
+	Gate        *gateWire           `json:"gate,omitempty"`
+	Measurement *measurementWire    `json:"measurement,omitempty"`
+	Proof       *proofWire          `json:"proof,omitempty"`
+	EdgeVersion decimal             `json:"edgeVersion,omitempty"`
+	Slot        *slotWire           `json:"slot,omitempty"`
+	Rollout     *rolloutWire        `json:"rollout,omitempty"`
+	Resolution  *poolResolutionWire `json:"resolution,omitempty"`
 }
 
 type gateWire struct {

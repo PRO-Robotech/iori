@@ -87,9 +87,9 @@ func (j *Journal) advanceRoutedBootstrap(ctx context.Context, enrollment Enrollm
 		if entry.Phase == publishedRoutedPool {
 			return nil
 		}
-		// The readback identifies the current command. An exact replay also
-		// checks its durable receipt against the complete frozen payload.
-		return j.publishRoutedPool(ctx, b, entry)
+		// The readback identifies the current command. Resolve checks its
+		// durable receipt against the complete frozen payload.
+		return j.resolveRoutedPool(ctx, b, entry, false)
 	}
 	if entry.Phase == publishedRoutedPool || !b.emptyPool(progress) {
 		return errRoutedState
@@ -165,10 +165,16 @@ func (j *Journal) advanceRoutedBootstrap(ctx context.Context, enrollment Enrollm
 	if !slot.matches(b.Slots[b.chosen], edit) || slot.Result != routeledger.SlotApplied {
 		return errRoutedState
 	}
+	if entry.Phase == attemptedRoutedPool && entry.Pool.expired(now()) {
+		return j.resolveRoutedPool(ctx, b, entry, true)
+	}
 	if entry.Phase == sampleRoutedSlot || (entry.Phase == readyRoutedPool && !entry.Pool.fresh(now())) {
 		pool, err := b.sample(ctx, enrollment, *entry, edit, now)
 		if err != nil {
 			return err
+		}
+		if entry.LastExpired != nil && !entry.LastExpired.allows(pool) {
+			return errRoutedSample
 		}
 		entry.Pool, entry.Phase = &pool, readyRoutedPool
 		if err := j.saveRouted(b, entry); err != nil {
@@ -195,7 +201,11 @@ func (j *Journal) publishRoutedPool(ctx context.Context, b installedRoutedBootst
 	if err := b.publish(ctx, p, *entry.Pool); err != nil {
 		return errors.Join(errRoutedPoolUnknown, err)
 	}
-	progress, err := b.readRollout(ctx, p)
+	return j.confirmRoutedPublication(ctx, b, entry)
+}
+
+func (j *Journal) confirmRoutedPublication(ctx context.Context, b installedRoutedBootstrap, entry *routedEntry) error {
+	progress, err := b.readRollout(ctx, entry.Intent.Pair)
 	if err != nil {
 		return err
 	}

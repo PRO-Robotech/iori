@@ -42,10 +42,11 @@ type routedIntent struct {
 }
 
 type routedEntry struct {
-	Intent       routedIntent `json:"intent"`
-	Phase        routedPhase  `json:"phase"`
-	ChangeDigest string       `json:"changeDigest,omitempty"`
-	Pool         *routedPool  `json:"pool,omitempty"`
+	Intent       routedIntent          `json:"intent"`
+	Phase        routedPhase           `json:"phase"`
+	ChangeDigest string                `json:"changeDigest,omitempty"`
+	Pool         *routedPool           `json:"pool,omitempty"`
+	LastExpired  *expiredRoutedAttempt `json:"lastExpired,omitempty"`
 }
 
 type routedSelection struct {
@@ -58,6 +59,22 @@ type routedSelection struct {
 type routedPool struct {
 	routedSelection
 	CommandID string `json:"commandId"`
+}
+
+type expiredRoutedAttempt struct {
+	CommandID   string `json:"commandId"`
+	ObservedAt  string `json:"observedAt"`
+	ConfirmedAt string `json:"expiredUnappliedAt"`
+}
+
+func (r expiredRoutedAttempt) valid() bool {
+	observed, observedOK := parseOwnerTime(r.ObservedAt)
+	confirmed, confirmedOK := parseOwnerTime(r.ConfirmedAt)
+	return jwsv1.ValidID(r.CommandID) && observedOK && confirmedOK && !confirmed.Before(observed.Add(routeledger.PoolObservationLifetime))
+}
+
+func (r expiredRoutedAttempt) allows(pool routedPool) bool {
+	return pool.CommandID != r.CommandID && pool.ObservedAt > r.ObservedAt
 }
 
 func (e routedEntry) workloadCommandID() string {
@@ -83,6 +100,9 @@ func (e routedEntry) valid() bool {
 		e.Phase < enableRoutedSlots || e.Phase > publishedRoutedPool {
 		return false
 	}
+	if e.LastExpired != nil && (e.Phase < sampleRoutedSlot || !e.LastExpired.valid()) {
+		return false
+	}
 	if e.Phase == enableRoutedSlots {
 		return e.ChangeDigest == "" && e.Pool == nil
 	}
@@ -92,7 +112,8 @@ func (e routedEntry) valid() bool {
 	if e.Phase < readyRoutedPool {
 		return e.Pool == nil
 	}
-	return e.Pool != nil && e.Pool.routedSelection.valid(i.Replicas) && e.Pool.CommandID == e.poolCommandID(e.Pool.routedSelection)
+	return e.Pool != nil && e.Pool.routedSelection.valid(i.Replicas) && e.Pool.CommandID == e.poolCommandID(e.Pool.routedSelection) &&
+		(e.LastExpired == nil || e.LastExpired.allows(*e.Pool))
 }
 
 func (s routedSelection) valid(replicas int32) bool {
@@ -112,6 +133,11 @@ func (s routedSelection) valid(replicas int32) bool {
 func (s routedSelection) fresh(now time.Time) bool {
 	at, ok := parseOwnerTime(s.ObservedAt)
 	return ok && !at.After(now) && now.Before(at.Add(routeledger.PoolObservationLifetime))
+}
+
+func (s routedSelection) expired(now time.Time) bool {
+	at, ok := parseOwnerTime(s.ObservedAt)
+	return ok && !now.Before(at.Add(routeledger.PoolObservationLifetime))
 }
 
 func (j *Journal) routedPath(b installedRoutedBootstrap) string {

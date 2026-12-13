@@ -233,6 +233,16 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 					WHERE col.attrelid = relation.oid AND col.attname = 'workload_provenance'
 					AND col.attnum > 0 AND NOT col.attisdropped AND NOT col.attnotnull AND col.atttypid = 'jsonb'::regtype
 				))
+				AND (relation.relname <> 'commands' OR (
+					(SELECT count(*) = 2 FROM pg_catalog.pg_attribute AS col
+						WHERE col.attrelid = relation.oid AND col.attnum > 0 AND NOT col.attisdropped AND NOT col.attnotnull
+							AND NOT col.atthasdef AND ((col.attname = 'edge_version' AND col.atttypid = 'bigint'::regtype)
+								OR (col.attname = 'expired_unapplied_at' AND col.atttypid = 'timestamptz'::regtype)))
+					AND EXISTS (SELECT FROM pg_catalog.pg_constraint AS outcome
+						WHERE outcome.conrelid = relation.oid AND outcome.conname = 'commands_outcome' AND outcome.contype = 'c'
+						AND outcome.convalidated AND pg_catalog.pg_get_expr(outcome.conbin, relation.oid) =
+							'(((edge_version IS NOT NULL) AND (expired_unapplied_at IS NULL)) OR ((edge_version IS NULL) AND (workload_provenance IS NULL) AND (expired_unapplied_at IS NOT NULL) AND isfinite(expired_unapplied_at)))')
+				))
 				AND (relation.relname NOT IN ('routes', 'requests') OR EXISTS (
 					SELECT FROM pg_catalog.pg_constraint AS link
 					WHERE link.conrelid = relation.oid AND link.confrelid = pg_catalog.to_regclass('iori_route.commands')

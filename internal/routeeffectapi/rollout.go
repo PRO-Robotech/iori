@@ -122,6 +122,10 @@ func (h *handler) dispatchRollout(ctx context.Context, fence routeledger.Fence, 
 		return response{}, routeledger.ErrInvalid
 	}
 	switch request.action {
+	case resolvePublishPool:
+		resolved, err := h.resolveInitialPool(ctx, fence, request)
+		reply.Resolution = resolved
+		return reply, err
 	case enableRollout:
 		return reply, h.rollout.EnableRolloutSlots(ctx, fence)
 	case enableRolloutChecked:

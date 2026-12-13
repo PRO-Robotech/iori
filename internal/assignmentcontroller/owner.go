@@ -89,6 +89,7 @@ type ownerRequest struct {
 	RouteID          string                `json:"routeId,omitempty"`
 	RouteVersion     string                `json:"routeVersion,omitempty"`
 	Slots            []RoutedBootstrapSlot `json:"slots,omitempty"`
+	IntentDigest     string                `json:"intentDigest,omitempty"`
 }
 
 func action(name string, p pair) ownerRequest {

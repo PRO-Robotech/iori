@@ -118,6 +118,27 @@ ALTER TABLE iori_route.commands ADD COLUMN IF NOT EXISTS workload_provenance jso
             THEN jsonb_array_length(workload_provenance->'Instances') BETWEEN 1 AND 50 ELSE false END
     ));
 
+-- An expired, unapplied attempt occupies the original command key without
+-- creating an edge version. Version-based readers only see applied receipts.
+-- Keeping that key blocks delayed writers, including
+-- processes that predate this outcome and only understand applied receipts.
+ALTER TABLE iori_route.commands
+    ADD COLUMN IF NOT EXISTS expired_unapplied_at timestamptz,
+    ALTER COLUMN edge_version DROP NOT NULL;
+
+DO $command_outcome$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_catalog.pg_constraint
+        WHERE conrelid = 'iori_route.commands'::regclass AND conname = 'commands_outcome') THEN
+        ALTER TABLE iori_route.commands ADD CONSTRAINT commands_outcome CHECK (
+            (edge_version IS NOT NULL AND expired_unapplied_at IS NULL)
+            OR (edge_version IS NULL AND workload_provenance IS NULL
+                AND expired_unapplied_at IS NOT NULL AND pg_catalog.isfinite(expired_unapplied_at))
+        );
+    END IF;
+END
+$command_outcome$;
+
 ALTER TABLE iori_route.routes ADD COLUMN IF NOT EXISTS pool_command_id text COLLATE "C";
 ALTER TABLE iori_route.requests ADD COLUMN IF NOT EXISTS pool_command_id text COLLATE "C";
 
@@ -1015,7 +1036,7 @@ REVOKE ALL (scope_key, target_key, scope, generation, revision, targets_digest, 
     barrier_digest, edge_version, pool, removed_at_revision, withdrawn_fence_revision, closed_at, pool_command_id) ON iori_route.routes
     FROM PUBLIC, iori_route_snapshot_reader, iori_route_snapshot_collector CASCADE;
 REVOKE ALL (closed_at, pool_command_id) ON iori_route.routes FROM iori_route_runtime CASCADE;
-REVOKE ALL (scope_key, command_id, intent_digest, edge_version, workload_provenance) ON iori_route.commands
+REVOKE ALL (scope_key, command_id, intent_digest, edge_version, workload_provenance, expired_unapplied_at) ON iori_route.commands
     FROM PUBLIC, iori_route_snapshot_reader, iori_route_snapshot_collector CASCADE;
 REVOKE ALL (scope_key, request_id, backend, dispatch, completed, http_outcome, pool_command_id) ON iori_route.requests
     FROM PUBLIC, iori_route_snapshot_reader, iori_route_snapshot_collector CASCADE;
@@ -1046,7 +1067,7 @@ BEGIN
         REVOKE ALL (scope_key, target_key, scope, generation, revision, targets_digest, controller_id, opened,
             barrier_digest, edge_version, pool, removed_at_revision, withdrawn_fence_revision, closed_at, pool_command_id)
             ON iori_route.routes FROM iori_route_active_reader, iori_route_active_collector CASCADE;
-        REVOKE ALL (scope_key, command_id, intent_digest, edge_version, workload_provenance) ON iori_route.commands
+        REVOKE ALL (scope_key, command_id, intent_digest, edge_version, workload_provenance, expired_unapplied_at) ON iori_route.commands
             FROM iori_route_active_reader, iori_route_active_collector CASCADE;
         REVOKE ALL (scope_key, request_id, backend, dispatch, completed, http_outcome, pool_command_id) ON iori_route.requests
             FROM iori_route_active_reader, iori_route_active_collector CASCADE;

@@ -109,7 +109,7 @@ func (s *Store) changePoolAuthorized(ctx context.Context, scope Scope, commandID
 		if err != nil {
 			return 0, err
 		}
-		if receipt.version != 0 {
+		if receipt.found() {
 			return receipt.replay(intent)
 		}
 		if err := checkPoolTransition(command, change, state); err != nil {
@@ -120,25 +120,35 @@ func (s *Store) changePoolAuthorized(ctx context.Context, scope Scope, commandID
 }
 
 type poolReceipt struct {
-	intent  string
-	version int64
+	intent    string
+	version   *int64
+	expiredAt *time.Time
 }
 
 func readPoolReceipt(ctx context.Context, tx pgx.Tx, key routeKey, commandID string) (poolReceipt, error) {
-	const lookup = `SELECT intent_digest, edge_version FROM ONLY iori_route.commands WHERE scope_key = $1 AND command_id = $2`
+	const lookup = `SELECT intent_digest, edge_version, expired_unapplied_at FROM ONLY iori_route.commands WHERE scope_key = $1 AND command_id = $2`
 	var receipt poolReceipt
-	err := tx.QueryRow(ctx, lookup, key.id, commandID).Scan(&receipt.intent, &receipt.version)
+	err := tx.QueryRow(ctx, lookup, key.id, commandID).Scan(&receipt.intent, &receipt.version, &receipt.expiredAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return poolReceipt{}, nil
 	}
-	return receipt, err
+	if err != nil {
+		return poolReceipt{}, err
+	}
+	if !digestPattern.MatchString(receipt.intent) || (receipt.version == nil) == (receipt.expiredAt == nil) ||
+		(receipt.version != nil && *receipt.version <= 0) || (receipt.expiredAt != nil && receipt.expiredAt.Unix() <= 0) {
+		return poolReceipt{}, ErrUnavailable
+	}
+	return receipt, nil
 }
 
+func (r poolReceipt) found() bool { return r.intent != "" }
+
 func (r poolReceipt) replay(intent string) (int64, error) {
-	if r.intent != intent {
+	if r.intent != intent || r.version == nil {
 		return 0, ErrConflict
 	}
-	return r.version, nil
+	return *r.version, nil
 }
 
 func checkPoolTransition(command poolCommand, change poolChange, state routeState) error {

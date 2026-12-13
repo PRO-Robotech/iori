@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -65,7 +66,7 @@ func TestRoutedBootstrapConfirmsFirstPoolAfterLostReplies(t *testing.T) {
 	f.restart()
 	f.pollQuietly()
 	if f.committedPhase() != publishedRoutedPool || f.dispatches != 1 || f.previews != 1 ||
-		f.sampleCalls != 1 || len(f.publishBodies) != 2 || !bytes.Equal(f.publishBodies[0], f.publishBodies[1]) || len(f.reports) != 1 {
+		f.sampleCalls != 1 || len(f.publishBodies) != 1 || len(f.resolveBodies) != 1 || len(f.reports) != 1 {
 		t.Fatal("restart repeated an already confirmed effect or failed to confirm the pool")
 	}
 }
@@ -78,9 +79,41 @@ func TestRoutedBootstrapNeverReplacesAnAttemptedExpiredSample(t *testing.T) {
 	f.restart()
 	f.controller.now = func() time.Time { return time.Now().Add(time.Minute) }
 	f.poll(errRoutedPoolUnknown)
-	if f.sampleCalls != 1 || len(f.publishBodies) != 2 || !bytes.Equal(f.publishBodies[0], f.publishBodies[1]) ||
+	if f.sampleCalls != 1 || len(f.publishBodies) != 1 || len(f.resolveBodies) != 1 ||
 		f.committedPhase() != attemptedRoutedPool || f.dispatches != 1 || f.pool != "" {
 		t.Fatal("an ambiguous expired attempt did not preserve all exact publication fields")
+	}
+}
+
+func TestRoutedBootstrapResamplesOnlyAfterDurableExpiredResolution(t *testing.T) {
+	f := newRoutedFixture(t)
+	f.sampleTime = time.Now().UTC().Truncate(time.Millisecond).Add(-time.Minute)
+	f.controller.now = func() time.Time { return f.sampleTime }
+	for _, owner := range f.owners {
+		owner.now = f.controller.now
+		owner.ready = f.sampleTime.Add(-time.Second)
+	}
+	f.skipPublish, f.lose = true, "publish-pool"
+	f.poll(errTransportLost)
+	f.restart()
+	f.sealExpired, f.lose = true, "resolve-publish-pool"
+	f.poll(errTransportLost)
+	if f.sampleCalls != 1 || f.committedPhase() != attemptedRoutedPool {
+		t.Fatal("an unconfirmed durable route resolution replaced the frozen attempt")
+	}
+	f.restart()
+	f.pollQuietly()
+	if f.sampleCalls != 1 || f.committedPhase() != sampleRoutedSlot || len(f.resolveBodies) != 2 ||
+		!bytes.Equal(f.resolveBodies[0], f.resolveBodies[1]) {
+		t.Fatal("resolution did not retry the exact frozen packet and fsync before sampling")
+	}
+	f.restart()
+	f.sampleTime = time.Time{}
+	f.skipPublish = false
+	f.pollQuietly()
+	if f.committedPhase() != publishedRoutedPool || f.sampleCalls != 2 || f.dispatches != 1 ||
+		len(f.publishBodies) != 2 || bytes.Equal(f.publishBodies[0], f.publishBodies[1]) || f.pool == f.sealedID {
+		t.Fatal("restart did not publish a new exact sample while retaining the applied workload")
 	}
 }
 
@@ -140,7 +173,7 @@ func TestRoutedBootstrapRequiresTheExactPoolReceiptDuringReplay(t *testing.T) {
 	f.restart()
 	f.skipPublish = true
 	f.poll(errRoutedPoolUnknown)
-	if f.committedPhase() != attemptedRoutedPool || len(f.publishBodies) != 2 || !bytes.Equal(f.publishBodies[0], f.publishBodies[1]) {
+	if f.committedPhase() != attemptedRoutedPool || len(f.publishBodies) != 1 || len(f.resolveBodies) != 1 {
 		t.Fatal("the pool ID alone confirmed a publication with an incompatible receipt")
 	}
 }
@@ -172,12 +205,16 @@ type routedFixture struct {
 	nativeUnknown     bool
 	closeAfterRecover bool
 	skipPublish       bool
+	sealExpired       bool
+	sealedID          string
+	sampleTime        time.Time
 	previews          int
 	dispatches        int
 	sampleCalls       int
 	observedIDs       []string
 	observation       rolloutsampler.Observation
 	publishBodies     [][]byte
+	resolveBodies     [][]byte
 }
 
 func newRoutedFixture(t *testing.T) *routedFixture {
@@ -285,6 +322,27 @@ func (f *routedFixture) routeControl(ctx context.Context, raw []byte) ([]byte, i
 			return nil, http.StatusConflict, nil
 		}
 		reply["edgeVersion"] = "2"
+	case "resolve-publish-pool":
+		f.resolveBodies = append(f.resolveBodies, bytes.Clone(raw))
+		if len(f.publishBodies) != 1 || f.committedPhase() != attemptedRoutedPool || !digestPattern.MatchString(request.IntentDigest) {
+			f.t.Fatal("resolution did not carry its durable original command")
+		}
+		original := f.request(f.publishBodies[0], owner)
+		original.Action, original.IntentDigest = request.Action, request.IntentDigest
+		if !reflect.DeepEqual(original, request) {
+			f.t.Fatalf("resolution changed its original packet: %+v", request)
+		}
+		resolution := routedPoolResolution{CommandID: request.CommandID, IntentDigest: request.IntentDigest}
+		if f.pool == request.CommandID && !f.skipPublish {
+			resolution.State, resolution.EdgeVersion = routeledger.PoolApplied, 2
+		} else if f.sealExpired {
+			f.sealedID = request.CommandID
+			resolution.State = routeledger.PoolExpiredUnapplied
+			resolution.ExpiredAt = f.observation.Selection.ObservedAt.Add(routeledger.PoolObservationLifetime).Format(ownerTimeLayout)
+		} else {
+			return nil, http.StatusConflict, nil
+		}
+		reply["resolution"] = resolution
 	default:
 		return owner.PostStatus(ctx, raw)
 	}
@@ -374,7 +432,11 @@ func (f *routedFixture) Sample(_ context.Context, scope routeledger.Scope, targe
 		return rolloutsampler.Observation{}, errors.New("sample escaped the exact confirmed slot scope")
 	}
 	f.sampleCalls++
+	at := f.sampleTime
+	if at.IsZero() {
+		at = time.Now().UTC().Truncate(time.Millisecond)
+	}
 	f.observation = rolloutsampler.Observation{SnapshotID: "independent-snapshot",
-		Selection: routeledger.PoolSelection{ObservedAt: time.Now().UTC().Truncate(time.Millisecond), InstanceIDs: f.observedIDs}}
+		Selection: routeledger.PoolSelection{ObservedAt: at, InstanceIDs: f.observedIDs}}
 	return f.observation, nil
 }

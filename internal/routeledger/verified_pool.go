@@ -86,32 +86,16 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 	if err := o.validate(fence); err != nil {
 		return 0, err
 	}
-	selection, valid := canonicalPoolSelection(command.Selection)
-	removedAt := command.RemovedAtRevision
-	if !valid || fence.Revision == 0 || command.ExpectedEdgeVersion < 1 || !idPattern.MatchString(command.CommandID) ||
-		(removedAt != 0 && (removedAt < 2 || removedAt > fence.Revision)) {
-		return 0, ErrInvalid
+	scope := o.config.Scope
+	selection, action, intent, err := verifiedPoolIntent(scope, fence, command)
+	if err != nil {
+		return 0, err
 	}
 	ctx, timing := beginVerifiedPoolTiming(ctx, selection.ObservedAt)
 	if timing != nil {
 		defer func() { timing.log(resultErr) }()
 	}
-	action := switchPool
-	if removedAt != 0 {
-		action = restoreRoute
-	}
-	scope := o.config.Scope
-	change := poolChange{Fence: fence, ExpectedVersion: command.ExpectedEdgeVersion, RemovedAtRevision: removedAt}
-	intent, _, err := hashedJSON("iori/route-verified-pool-command/v1", struct {
-		Scope                                  Scope
-		Fence                                  Fence
-		Action                                 poolCommand
-		Selection                              PoolSelection
-		RemovedAtRevision, ExpectedEdgeVersion int64
-	}{scope, fence, action, selection, removedAt, change.ExpectedVersion})
-	if err != nil {
-		return 0, ErrInvalid
-	}
+	change := poolChange{Fence: fence, ExpectedVersion: command.ExpectedEdgeVersion, RemovedAtRevision: command.RemovedAtRevision}
 	done := timing.measure(poolStageInitialAuthorize)
 	inventory, err := o.authorize(ctx, fence, false)
 	done()
@@ -140,7 +124,7 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 		if err != nil {
 			return routeState{}, 0, err
 		}
-		if receipt.version != 0 {
+		if receipt.found() {
 			if _, err := o.authorizeOpen(ctx, state); err != nil {
 				return routeState{}, 0, err
 			}
@@ -266,6 +250,37 @@ func (o *FenceOwner) ChangeVerifiedPool(ctx context.Context, fence Fence, comman
 		return recoverReceipt(err)
 	}
 	return version, err
+}
+
+// VerifiedPoolIntentDigest binds resolution and publication to the same exact
+// route, fence, CAS and canonical selection. It does not grant authority.
+func VerifiedPoolIntentDigest(scope Scope, fence Fence, command VerifiedPoolCommand) (string, error) {
+	_, _, intent, err := verifiedPoolIntent(scope, fence, command)
+	return intent, err
+}
+
+func verifiedPoolIntent(scope Scope, fence Fence, command VerifiedPoolCommand) (PoolSelection, poolCommand, string, error) {
+	selection, valid := canonicalPoolSelection(command.Selection)
+	removedAt := command.RemovedAtRevision
+	if !scope.Valid() || !fence.valid() || !valid || fence.Revision == 0 || command.ExpectedEdgeVersion < 1 ||
+		!idPattern.MatchString(command.CommandID) || (removedAt != 0 && (removedAt < 2 || removedAt > fence.Revision)) {
+		return PoolSelection{}, "", "", ErrInvalid
+	}
+	action := switchPool
+	if removedAt != 0 {
+		action = restoreRoute
+	}
+	intent, _, err := hashedJSON("iori/route-verified-pool-command/v1", struct {
+		Scope                                  Scope
+		Fence                                  Fence
+		Action                                 poolCommand
+		Selection                              PoolSelection
+		RemovedAtRevision, ExpectedEdgeVersion int64
+	}{scope, fence, action, selection, removedAt, command.ExpectedEdgeVersion})
+	if err != nil {
+		return PoolSelection{}, "", "", ErrInvalid
+	}
+	return selection, action, intent, nil
 }
 
 func checkPoolObservation(ctx context.Context, tx pgx.Tx, observedAt time.Time) error {
