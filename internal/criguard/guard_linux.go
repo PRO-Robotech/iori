@@ -38,7 +38,8 @@ type Config struct {
 	JournalDirectory string // Durable, private state root for this runtime installation.
 	PodPolicy        CreatePolicy
 	MutationTimeout  time.Duration
-	ExecRuntimeClass string // Optional Kubernetes RuntimeClass with the installed exec hook.
+	ExecRuntimeClass string              // Optional Kubernetes RuntimeClass with the installed exec hook.
+	JobPodCgroup     *JobPodCgroupConfig // Nil keeps cgroup observation disabled.
 }
 
 // Guard is the trusted node's single typed CRI v1 frontend. All backend
@@ -66,6 +67,8 @@ type Guard struct {
 	execStart  *pendingExecStart
 	// The mutation holds lifecycle from the pending Start through settlement.
 	terminalStartOutcome chan bool
+
+	jobPodCgroups *jobPodCgroups
 }
 
 func New(ctx context.Context, config Config) (*Guard, error) {
@@ -94,6 +97,15 @@ func New(ctx context.Context, config Config) (*Guard, error) {
 	if err != nil {
 		return nil, err
 	}
+	jobPods, err := openJobPodCgroups(config)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if !accepted && jobPods != nil {
+			_ = jobPods.tree.Close()
+		}
+	}()
 	metadata, err := kubeobserve.NewContainerdMetadataReader(config.Runtime)
 	if err != nil {
 		return nil, err
@@ -112,7 +124,7 @@ func New(ctx context.Context, config Config) (*Guard, error) {
 		return nil, err
 	}
 	life, stop := context.WithCancel(context.Background())
-	g := &Guard{cfg: config, ctx: life, cancel: stop, connection: upstream, backend: backend, metadata: metadata, journal: journal,
+	g := &Guard{cfg: config, ctx: life, cancel: stop, connection: upstream, backend: backend, metadata: metadata, journal: journal, jobPodCgroups: jobPods,
 		runtime: cri.NewRuntimeServiceClient(upstream), images: cri.NewImageServiceClient(upstream), tasks: tasks.NewTasksClient(upstream),
 		lifecycle: make(chan struct{}, 1), starts: make(map[string]startGrant)}
 	g.server = grpc.NewServer(grpc.MaxRecvMsgSize(maxMessage), grpc.MaxSendMsgSize(maxMessage), grpc.UnaryInterceptor(g.forward))
@@ -185,7 +197,7 @@ func (g *Guard) Close() error {
 	g.closeOnce.Do(func() {
 		g.cancel()
 		g.server.Stop()
-		g.closeErr = errors.Join(g.journal.Close(), g.metadata.Close(), g.connection.Close(), g.backend.Close())
+		g.closeErr = errors.Join(g.closeJobPodCgroups(), g.journal.Close(), g.metadata.Close(), g.connection.Close(), g.backend.Close())
 	})
 	return g.closeErr
 }
@@ -208,6 +220,12 @@ func (g *Guard) current(ctx context.Context) bool {
 }
 
 func (g *Guard) withLifecycle(ctx context.Context, budget time.Duration, op func(context.Context) (any, error)) (any, error) {
+	return g.withLifecycleObservation(ctx, budget, op, nil)
+}
+
+func (g *Guard) withLifecycleObservation(ctx context.Context, budget time.Duration, op func(context.Context) (any, error),
+	observation *lifecycleObservation,
+) (any, error) {
 	select {
 	case <-g.ctx.Done():
 		return nil, status.Error(codes.Unavailable, "CRI guard epoch unavailable")
@@ -218,6 +236,19 @@ func (g *Guard) withLifecycle(ctx context.Context, budget time.Duration, op func
 	}
 	if ctx.Err() != nil {
 		return nil, status.FromContextError(ctx.Err()).Err()
+	}
+	// Observations use separate budgets on the same lifecycle cut. A
+	// failed observation cannot consume the backend mutation's deadline.
+	observed := false
+	if observation != nil {
+		before, cancel := context.WithTimeout(ctx, g.cfg.Runtime.Timeout)
+		stopOnGuardClose := context.AfterFunc(g.ctx, cancel)
+		observed = observation.before(before)
+		stopOnGuardClose()
+		cancel()
+		if observed && ctx.Err() != nil {
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
 	}
 	// Complete or retire a dispatched mutation even if kubelet loses its
 	// response. Its cancellation must not release this guard prematurely.
@@ -234,6 +265,11 @@ func (g *Guard) withLifecycle(ctx context.Context, budget time.Duration, op func
 		return nil, status.Error(codes.Unavailable, "CRI guard epoch unavailable")
 	}
 	g.settleTerminalStart(err == nil)
+	if observed {
+		after, cancel := context.WithTimeout(g.ctx, g.cfg.Runtime.Timeout)
+		observation.after(after, result, err)
+		cancel()
+	}
 	return result, err
 }
 

@@ -268,6 +268,13 @@ func newGuardTestFixture(t *testing.T, upstream *guardTestRuntime, options ...gr
 
 func newGuardTestFixtureForClass(t *testing.T, upstream guardTestBackend, runtimeClass string, taskServer tasks.TasksServer, options ...grpc.DialOption) guardTestFixture {
 	t.Helper()
+	return newGuardTestFixtureWithSetup(t, upstream, runtimeClass, taskServer, nil, nil, options...)
+}
+
+func newGuardTestFixtureWithSetup(t *testing.T, upstream guardTestBackend, runtimeClass string, taskServer tasks.TasksServer,
+	configure func(*Config), setup func(*Guard), options ...grpc.DialOption,
+) guardTestFixture {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	t.Cleanup(cancel)
 	root, err := os.MkdirTemp("", "iori-crig-")
@@ -303,11 +310,17 @@ func newGuardTestFixtureForClass(t *testing.T, upstream guardTestBackend, runtim
 	config := Config{Runtime: runtime, PodPolicy: guardTestDenyCreate{}, MutationTimeout: 5 * time.Second, ExecRuntimeClass: runtimeClass,
 		JournalDirectory: filepath.Join(root, "state"), Scope: kubeobserve.ManifestBirthScope{InstallationID: "fixture-install",
 			ClusterID: "fixture-cluster", NodeUID: "fixture-node-uid", RuntimeEpoch: "fixture-epoch", RuntimeIncarnation: runtime.Incarnation}}
+	if configure != nil {
+		configure(&config)
+	}
 	guard, err := New(ctx, config)
 	if err != nil {
 		t.Fatalf("start guard with a private runtime: %v", err)
 	}
 	t.Cleanup(func() { _ = guard.Close() })
+	if setup != nil {
+		setup(guard)
+	}
 	frontendPath := filepath.Join(root, "frontend", "cri.sock")
 	frontend, err := ListenUnix(frontendPath, uid)
 	if err != nil {

@@ -68,7 +68,11 @@ func (g *Guard) forward(ctx context.Context, request any, _ *grpc.UnaryServerInf
 		if err != nil {
 			return nil, err
 		}
-		return g.withLifecycle(ctx, budget, func(work context.Context) (any, error) { return g.change(work, request) })
+		change := func(work context.Context) (any, error) { return g.change(work, request) }
+		if observation := g.jobPodCgroupLifecycle(request); observation != nil {
+			return g.withLifecycleObservation(ctx, budget, change, observation)
+		}
+		return g.withLifecycle(ctx, budget, change)
 	}
 }
 
@@ -108,6 +112,9 @@ func (g *Guard) change(ctx context.Context, request any) (any, error) {
 		result, err := mutate(ctx, g, r, g.runtime.RemovePodSandbox)
 		if err == nil || status.Code(err) == codes.NotFound {
 			g.forgetSandbox(r.GetPodSandboxId())
+			if g.jobPodCgroups != nil {
+				_ = g.jobPodCgroups.forget(r.GetPodSandboxId())
+			}
 		}
 		return result, err
 	case *cri.StopContainerRequest:

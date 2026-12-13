@@ -186,35 +186,19 @@ func (p *KubernetesPolicy) ResolveCreate(ctx context.Context, request *cri.Creat
 	}
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
-	token, err := p.credentials(ctx)
-	if err != nil || ctx.Err() != nil || len(token) > maxPolicyTokenBytes || !policyBearer.MatchString(token) {
-		return CreateDecision{}, ErrPolicyUnavailable
-	}
-	if err := p.checkNode(ctx, token); err != nil {
+	token, err := p.policyToken(ctx)
+	if err != nil {
 		return CreateDecision{}, err
 	}
-	namespacePath := "/api/v1/namespaces/" + sandbox.GetNamespace()
-	if err := p.checkNamespace(ctx, namespacePath, token, sandbox.GetNamespace(), profile.UID); err != nil {
+	pod, err := p.readSandboxPod(ctx, token, sandbox, profile.UID)
+	if err != nil {
 		return CreateDecision{}, err
-	}
-	var pod policyPod
-	if err := p.read(ctx, namespacePath+"/pods/"+sandbox.GetName(), token, &pod); err != nil {
-		return CreateDecision{}, err
-	}
-	if pod.APIVersion != "v1" || pod.Kind != "Pod" || pod.Metadata.Name != sandbox.GetName() ||
-		pod.Metadata.Namespace != sandbox.GetNamespace() || string(pod.Metadata.UID) != sandbox.GetUid() ||
-		pod.Metadata.DeletionTimestamp != nil || !jwsv1.ValidID(string(pod.Metadata.ResourceVersion)) ||
-		pod.Spec.NodeName != p.nodeName {
-		return CreateDecision{}, ErrCreateDenied
 	}
 	decision, err := profile.classify(pod, name, image)
 	if err != nil {
 		return CreateDecision{}, err
 	}
-	if err := p.checkNamespace(ctx, namespacePath, token, sandbox.GetNamespace(), profile.UID); err != nil {
-		return CreateDecision{}, err
-	}
-	if err := p.checkNode(ctx, token); err != nil {
+	if err := p.confirmSandboxScope(ctx, token, sandbox.GetNamespace(), profile.UID); err != nil {
 		return CreateDecision{}, err
 	}
 	if !decision.Exempt {
@@ -224,6 +208,44 @@ func (p *KubernetesPolicy) ResolveCreate(ctx context.Context, request *cri.Creat
 		}
 	}
 	return decision, nil
+}
+
+func (p *KubernetesPolicy) policyToken(ctx context.Context) (string, error) {
+	token, err := p.credentials(ctx)
+	if err != nil || ctx.Err() != nil || len(token) > maxPolicyTokenBytes || !policyBearer.MatchString(token) {
+		return "", ErrPolicyUnavailable
+	}
+	return token, nil
+}
+
+func (p *KubernetesPolicy) readSandboxPod(ctx context.Context, token string, sandbox *cri.PodSandboxMetadata,
+	namespaceUID kubeobserve.UID,
+) (policyPod, error) {
+	if err := p.checkNode(ctx, token); err != nil {
+		return policyPod{}, err
+	}
+	namespacePath := "/api/v1/namespaces/" + sandbox.GetNamespace()
+	if err := p.checkNamespace(ctx, namespacePath, token, sandbox.GetNamespace(), namespaceUID); err != nil {
+		return policyPod{}, err
+	}
+	var pod policyPod
+	if err := p.read(ctx, namespacePath+"/pods/"+sandbox.GetName(), token, &pod); err != nil {
+		return policyPod{}, err
+	}
+	if pod.APIVersion != "v1" || pod.Kind != "Pod" || pod.Metadata.Name != sandbox.GetName() ||
+		pod.Metadata.Namespace != sandbox.GetNamespace() || string(pod.Metadata.UID) != sandbox.GetUid() ||
+		pod.Metadata.DeletionTimestamp != nil || !jwsv1.ValidID(string(pod.Metadata.ResourceVersion)) ||
+		pod.Spec.NodeName != p.nodeName {
+		return policyPod{}, ErrCreateDenied
+	}
+	return pod, nil
+}
+
+func (p *KubernetesPolicy) confirmSandboxScope(ctx context.Context, token, namespace string, uid kubeobserve.UID) error {
+	if err := p.checkNamespace(ctx, "/api/v1/namespaces/"+namespace, token, namespace, uid); err != nil {
+		return err
+	}
+	return p.checkNode(ctx, token)
 }
 
 func (profile NamespacePolicy) classify(pod policyPod, name string, image *cri.ImageSpec) (CreateDecision, error) {
@@ -316,6 +338,9 @@ type policyPod struct {
 		EphemeralContainers []policyContainer `json:"ephemeralContainers"`
 		Volumes             []policyVolume    `json:"volumes"`
 	} `json:"spec"`
+	Status struct {
+		QoSClass podCgroupQoS `json:"qosClass"`
+	} `json:"status"`
 }
 
 func (p *KubernetesPolicy) checkNode(ctx context.Context, token string) error {

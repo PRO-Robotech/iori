@@ -43,6 +43,7 @@ type podCgroupWitness struct {
 	key      podCgroupKey
 	relative string
 	dir      *os.File
+	sandbox  podCgroupSandbox
 }
 
 // enrollPodCgroup runs under the Guard lifecycle lock after a successful native
@@ -117,6 +118,8 @@ func (g *Guard) enrollPodCgroup(ctx context.Context, tree *podCgroupTree, admitt
 	return &podCgroupWitness{
 		guard: g, tree: tree, relative: relative, dir: dir,
 		key: podCgroupKey{Scope: g.cfg.Scope, NamespaceUID: admitted.NamespaceUID, PodUID: pod.UID, SandboxID: sandboxID},
+		sandbox: podCgroupSandbox{name: pod.Name, namespace: pod.Namespace, handler: admitted.RuntimeHandler,
+			attempt: requested.GetAttempt(), createdAt: first.createdAt},
 	}, nil
 }
 
@@ -187,12 +190,16 @@ func (w *podCgroupWitness) requireEmpty(ctx context.Context, key podCgroupKey) e
 	return nil
 }
 
+func (w *podCgroupWitness) pathCurrent() bool {
+	return w.tree.samePodDirectory(w.relative, w.dir)
+}
+
 func (w *podCgroupWitness) observeEmpty() error {
-	if !w.tree.samePodDirectory(w.relative, w.dir) {
+	if !w.pathCurrent() {
 		return kubeobserve.ErrRuntimeUnavailable
 	}
 	populated, err := cgroupPopulated(w.dir)
-	if err != nil || !w.tree.samePodDirectory(w.relative, w.dir) {
+	if err != nil || !w.pathCurrent() {
 		return kubeobserve.ErrRuntimeUnavailable
 	}
 	if populated {
