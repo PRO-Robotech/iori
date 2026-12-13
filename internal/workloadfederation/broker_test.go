@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -50,7 +51,8 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 			approval := brokerApproval()
 			binding := workloaddelivery.Binding{Reference: workloaddelivery.Reference{Path: "kv/data/scoped/version", Version: "1"},
 				Kind: "config", Key: "value", FileName: "binding"}
-			reads, reviews := 0, 0
+			reads := 0
+			var reviews atomic.Int32
 			validUntil := time.Now().Add(time.Minute)
 			broker := &Broker{
 				installationID: "install-a", clusterID: "cluster-a",
@@ -77,10 +79,11 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 					return &current, nil
 				},
 				reviewer: brokerReviewFunc(func(_ context.Context, assertion []byte, audience string, pod PodBinding) (ReviewedToken, error) {
-					reviews++
+					reviews.Add(1)
 					if pod != (PodBinding{Namespace: approval.Scope.AccountID, ServiceAccount: approval.Scope.ApplicationID,
 						ServiceAccountUID: approval.Scope.ServiceAccountUID, PodName: approval.Query.PodName, PodUID: approval.Query.PodUID}) {
-						t.Fatal("review did not receive the exact Pod and ServiceAccount identity")
+						t.Error("review did not receive the exact Pod and ServiceAccount identity")
+						return ReviewedToken{}, ErrTokenReviewDenied
 					}
 					switch audience {
 					case approval.ProfileTokenAudience:
@@ -102,8 +105,8 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 						}
 						return ReviewedToken{JWTID: id, ExpiresAt: validUntil}, nil
 					default:
-						t.Fatalf("unexpected audience %q", audience)
-						return ReviewedToken{}, nil
+						t.Errorf("unexpected audience %q", audience)
+						return ReviewedToken{}, ErrTokenReviewDenied
 					}
 				}),
 			}
@@ -129,7 +132,7 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 						t.Fatal("delivery did not receive rechecked approval")
 					}
 					if test.empty {
-						if current.Bindings == nil || len(current.Bindings) != 0 || credential != (Credential{}) || reviews != 2 {
+						if current.Bindings == nil || len(current.Bindings) != 0 || credential != (Credential{}) || reviews.Load() != 2 {
 							t.Fatal("empty preparation did not receive the authenticated empty set without an OAuth credential")
 						}
 					} else if len(current.Bindings) != 1 || current.Bindings[0] != binding || credential.ExpiresAt.IsZero() {
@@ -147,6 +150,37 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 					err, used, exchanges, test.want, test.want == nil, wantExchanges)
 			}
 		})
+	}
+}
+
+func TestBrokerTokenReviewsOverlapAndDrainOnDenial(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	started, drained := make(chan struct{}), make(chan struct{})
+	b := &Broker{token: brokerExchangeFunc(nil), reviewer: brokerReviewFunc(func(ctx context.Context, _ []byte,
+		audience string, _ PodBinding,
+	) (ReviewedToken, error) {
+		if audience == "https://kaname.test" {
+			close(started)
+			<-ctx.Done()
+			close(drained)
+			return ReviewedToken{}, ErrTokenReviewUnavailable
+		}
+		select {
+		case <-started:
+			return ReviewedToken{}, ErrTokenReviewDenied
+		case <-ctx.Done():
+			return ReviewedToken{}, ErrTokenReviewUnavailable
+		}
+	})}
+	profile, federation, err := b.reviewAssertions(ctx, PodBinding{}, "https://profile.test", nil, nil)
+	if !errors.Is(err, ErrTokenReviewDenied) || profile != (ReviewedToken{}) || federation != (ReviewedToken{}) {
+		t.Fatalf("reviews returned %v, %v, %v", profile, federation, err)
+	}
+	select {
+	case <-drained:
+	default:
+		t.Fatal("reviewAssertions returned with the federation review still running")
 	}
 }
 

@@ -92,11 +92,7 @@ func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileA
 		Namespace: approved.Scope.AccountID, ServiceAccount: approved.Scope.ApplicationID,
 		ServiceAccountUID: approved.Scope.ServiceAccountUID, PodName: query.PodName, PodUID: query.PodUID,
 	}
-	profile, err := b.reviewer.Review(ctx, profileAssertion, approved.ProfileTokenAudience, pod)
-	if err != nil {
-		return err
-	}
-	federation, err := b.reviewer.Review(ctx, federationAssertion, b.token.Issuer(), pod)
+	profile, federation, err := b.reviewAssertions(ctx, pod, approved.ProfileTokenAudience, profileAssertion, federationAssertion)
 	if err != nil {
 		return err
 	}
@@ -134,6 +130,33 @@ func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileA
 	}, func(ctx context.Context, credential Credential) error {
 		return confirm(ctx, credential, credential.ExpiresAt)
 	})
+}
+
+func (b *Broker) reviewAssertions(ctx context.Context, pod PodBinding, profileAudience string,
+	profileAssertion, federationAssertion []byte,
+) (ReviewedToken, ReviewedToken, error) {
+	type reviewResult struct {
+		token ReviewedToken
+		err   error
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	federationAudience := b.token.Issuer()
+	federation := make(chan reviewResult, 1)
+	go func() {
+		token, err := b.reviewer.Review(ctx, federationAssertion, federationAudience, pod)
+		federation <- reviewResult{token: token, err: err}
+	}()
+	profile, err := b.reviewer.Review(ctx, profileAssertion, profileAudience, pod)
+	if err != nil {
+		cancel()
+	}
+	// Join even on denial so both reviews finish before their input is cleared.
+	result := <-federation
+	if err != nil {
+		return ReviewedToken{}, ReviewedToken{}, err
+	}
+	return profile, result.token, result.err
 }
 
 func (b *Broker) readApproval(ctx context.Context, query ApprovalQuery) (DeliveryApproval, error) {

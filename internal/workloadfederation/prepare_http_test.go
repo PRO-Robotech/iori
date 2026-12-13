@@ -96,18 +96,18 @@ func TestPrepareProtectedHTTPSEmptyRequiresOwnerAuthorization(t *testing.T) {
 					return &DeliveryApproval{Approval: current, Bindings: []workloaddelivery.Binding{}}, nil
 				},
 				reviewer: brokerReviewFunc(func(_ context.Context, assertion []byte, audience string, pod PodBinding) (ReviewedToken, error) {
-					index := reviews.Add(1)
+					reviews.Add(1)
 					wantPod := PodBinding{Namespace: approval.Scope.AccountID, ServiceAccount: approval.Scope.ApplicationID,
 						ServiceAccountUID: approval.Scope.ServiceAccountUID, PodName: approval.Query.PodName, PodUID: approval.Query.PodUID}
 					wantAssertion, wantAudience, id := "projected.profile.jwt", approval.ProfileTokenAudience, brokerUID("6")
-					if index == 2 {
+					if audience == "https://kaname.test" {
 						wantAssertion, wantAudience, id = "projected.federation.jwt", "https://kaname.test", brokerUID("7")
 					}
 					if pod != wantPod || string(assertion) != wantAssertion || audience != wantAudience {
 						t.Error("empty prepare did not bind both assertions to its exact Pod and audiences")
 						return ReviewedToken{}, ErrTokenReviewDenied
 					}
-					if index == 2 && test.reject == "token" {
+					if audience == "https://kaname.test" && test.reject == "token" {
 						return ReviewedToken{}, ErrTokenReviewDenied
 					}
 					return ReviewedToken{JWTID: id, ExpiresAt: time.Now().Add(time.Minute)}, nil
