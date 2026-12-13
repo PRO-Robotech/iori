@@ -48,9 +48,10 @@ func (c *Client) Read(ctx context.Context, address store.Address, query Query) (
 	if !ok {
 		return nil, ErrUnavailable
 	}
+	// VictoriaMetrics can round the requested time bounds for its rollup cache.
 	input := url.Values{
 		"query": {selectExpr}, "start": {strconv.FormatInt(query.Start, 10)}, "end": {strconv.FormatInt(query.End, 10)},
-		"step": {strconv.FormatInt(query.Step, 10)},
+		"step": {strconv.FormatInt(query.Step, 10)}, "nocache": {"1"},
 	}
 	raw, err := c.transport.PostForm(ctx, input, nil)
 	if err != nil {

@@ -69,6 +69,8 @@ func metricsPeer(t *testing.T, handler http.HandlerFunc) (*httptest.Server, *tls
 func TestReadSendsOnlyFixedMTLSQueryAndCanonicalFourLabelScope(t *testing.T) {
 	query := testQuery()
 	query.Metric = HTTP5xxRate
+	query.End = query.End - query.End%query.Step - query.Step + 1
+	query.Start = query.End - 3600
 	requests := make(chan url.Values, 1)
 	peer, credentials := metricsPeer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.RequestURI() != "/prometheus/api/v1/query_range" ||
@@ -80,8 +82,13 @@ func TestReadSendsOnlyFixedMTLSQueryAndCanonicalFourLabelScope(t *testing.T) {
 			t.Error(err)
 		}
 		requests <- r.PostForm
+		timestamp := query.Start
+		if r.PostForm.Get("nocache") != "1" {
+			// VictoriaMetrics aligns long cached range queries to epoch-based steps.
+			timestamp -= timestamp % query.Step
+		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[%d,"1.25"]]}]}}`, query.Start)
+		fmt.Fprintf(w, `{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[%d,"1.25"]]}]}}`, timestamp)
 	})
 	client, err := New(peer.URL+"/prometheus/api/v1/query_range", credentials)
 	if err != nil {
@@ -92,8 +99,9 @@ func TestReadSendsOnlyFixedMTLSQueryAndCanonicalFourLabelScope(t *testing.T) {
 		t.Fatalf("unexpected aggregate: %+v, %v", samples, err)
 	}
 	seen := <-requests
-	if len(seen) != 4 || seen.Get("query") != `sum(rate(iori_gateway_http_requests_total{account_id="acc-00000000000000001",project_id="prj-00000000000000002",application_id="iap-00000000000000003",environment_id="ien-00000000000000004",status_class="5xx"}[5m]))` ||
-		seen.Get("start") != fmt.Sprint(query.Start) || seen.Get("end") != fmt.Sprint(query.End) || seen.Get("step") != "30" {
+	if len(seen) != 5 || seen.Get("query") != `sum(rate(iori_gateway_http_requests_total{account_id="acc-00000000000000001",project_id="prj-00000000000000002",application_id="iap-00000000000000003",environment_id="ien-00000000000000004",status_class="5xx"}[5m]))` ||
+		seen.Get("start") != fmt.Sprint(query.Start) || seen.Get("end") != fmt.Sprint(query.End) || seen.Get("step") != "30" ||
+		seen.Get("nocache") != "1" {
 		t.Fatalf("unexpected bounded server-generated query: %v", seen)
 	}
 	base, ok := expression(testQuery(), address)
