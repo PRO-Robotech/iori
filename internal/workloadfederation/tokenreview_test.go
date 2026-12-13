@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -123,6 +124,65 @@ func TestTokenReviewerBindsExactNativeResponse(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTokenReviewerClearsBodyAfterEarlyResponse(t *testing.T) {
+	const assertion = "profile.jwt.sig"
+	transport := &earlyTokenReviewResponse{}
+	reviewer := &TokenReviewer{endpoint: "https://kubernetes.example" + tokenReviewPath, transport: transport}
+	if _, err := reviewer.exchange(t.Context(), testReviewBearer, assertion, testReviewAudience); !errors.Is(err, ErrTokenReviewUnavailable) {
+		t.Fatalf("early response error = %v, want %v", err, ErrTokenReviewUnavailable)
+	}
+	request := transport.request
+	if request == nil {
+		t.Fatal("TokenReview did not reach the transport")
+	}
+	defer request.Body.Close()
+	var first [1]byte
+	if n, err := request.Body.Read(first[:]); n != 1 || err != nil || first[0] != '{' {
+		t.Fatal("request body was modified before transport Close")
+	}
+	body, ok := request.Body.(*tokenReviewBody)
+	if !ok {
+		t.Fatal("request body does not own the TokenReview payload")
+	}
+	payload := body.data
+	if request.ContentLength <= 0 || request.ContentLength != int64(len(payload)) || request.GetBody != nil || !request.Close {
+		t.Fatal("TokenReview changed request length, replay or connection behavior")
+	}
+
+	read := make(chan struct{})
+	go func() {
+		defer close(read)
+		_, _ = request.Body.Read(make([]byte, 1))
+	}()
+	err := request.Body.Close()
+	<-read
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range payload {
+		if value != 0 {
+			t.Fatal("transport Close did not clear the request payload")
+		}
+	}
+	if n, err := request.Body.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+		t.Fatal("request body remained readable after transport Close")
+	}
+}
+
+// The transport can return a rejection before it finishes with the request.
+type earlyTokenReviewResponse struct {
+	request *http.Request
+}
+
+func (r *earlyTokenReviewResponse) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.request = req
+	return &http.Response{
+		StatusCode: http.StatusTooManyRequests,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       http.NoBody,
+	}, nil
 }
 
 func TestTokenReviewerPinsOriginAndAuthorizesTransportSeparately(t *testing.T) {

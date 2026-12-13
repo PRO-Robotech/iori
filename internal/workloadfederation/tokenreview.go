@@ -4,7 +4,6 @@
 package workloadfederation
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -17,6 +16,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
@@ -72,7 +72,7 @@ type TokenReviewer struct {
 	issuer     string
 	credential func(context.Context) (string, error)
 	timeout    time.Duration
-	transport  *http.Transport
+	transport  http.RoundTripper
 }
 
 func NewTokenReviewer(config TokenReviewConfig) (*TokenReviewer, error) {
@@ -134,11 +134,13 @@ func (r *TokenReviewer) exchange(ctx context.Context, credential, assertion, aud
 	if err != nil {
 		return tokenReviewStatus{}, ErrTokenReviewUnavailable
 	}
-	defer clear(input)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.endpoint, bytes.NewReader(input))
+	body := &tokenReviewBody{data: input}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.endpoint, body)
 	if err != nil {
+		_ = body.Close()
 		return tokenReviewStatus{}, ErrTokenReviewUnavailable
 	}
+	req.ContentLength = int64(len(input))
 	req.Close = true
 	req.GetBody = nil
 	req.Header.Set("Authorization", "Bearer "+credential)
@@ -163,6 +165,34 @@ func (r *TokenReviewer) exchange(ctx context.Context, credential, assertion, aud
 		return tokenReviewStatus{}, ErrTokenReviewUnavailable
 	}
 	return receipt.Status, nil
+}
+
+// The transport can still be reading the request after returning a response.
+// Wipe the payload only when the transport closes the request body.
+type tokenReviewBody struct {
+	mu     sync.Mutex
+	data   []byte
+	offset int
+}
+
+func (b *tokenReviewBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.offset == len(b.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, b.data[b.offset:])
+	b.offset += n
+	return n, nil
+}
+
+func (b *tokenReviewBody) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	clear(b.data)
+	b.data = nil
+	b.offset = 0
+	return nil
 }
 
 func (p PodBinding) valid() bool {
