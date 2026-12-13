@@ -122,11 +122,18 @@ type terminalLineageFixture struct {
 	podBody, event    []byte
 	closingJobVersion kubeobserve.ResourceVersion
 	jobReads          atomic.Int32
+	list              func(http.ResponseWriter, *http.Request)
+	closingEntry      *jobledger.Entry
+	entryReads        int
 }
 
 func (f *terminalLineageFixture) Read(_ context.Context, key jobledger.Key) (*jobledger.Entry, error) {
 	if key != f.entry.Ticket.Key {
 		return nil, nil
+	}
+	f.entryReads++
+	if f.entryReads > 1 && f.closingEntry != nil {
+		return f.closingEntry, nil
 	}
 	return &f.entry, nil
 }
@@ -150,7 +157,8 @@ func (f *terminalLineageFixture) reader(t *testing.T, runtime deploymentrender.J
 	namespace := "/api/v1/namespaces/" + account
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if req.Method != http.MethodGet || req.URL.RawQuery != "" || req.Header.Get("Authorization") != "Bearer terminal-reader" {
+		if req.Method != http.MethodGet || req.Header.Get("Authorization") != "Bearer terminal-reader" ||
+			(req.URL.RawQuery != "" && req.URL.Path != namespace+"/pods") {
 			t.Error("unexpected native request")
 			w.WriteHeader(http.StatusForbidden)
 			return
@@ -171,12 +179,27 @@ func (f *terminalLineageFixture) reader(t *testing.T, runtime deploymentrender.J
 			if f.jobReads.Add(1) > 1 && f.closingJobVersion != "" {
 				job.ResourceVersion = f.closingJobVersion
 			}
+			conditions := make([]map[string]any, 0, len(job.Conditions))
+			for _, condition := range job.Conditions {
+				conditions = append(conditions, map[string]any{"type": condition.Type, "status": condition.Status,
+					"lastTransitionTime": condition.LastTransitionTime})
+			}
+			status := map[string]any{"active": job.Active, "terminating": job.Terminating,
+				"succeeded": job.Succeeded, "failed": job.Failed, "completionTime": job.CompletionTime, "conditions": conditions}
+			if job.UncountedPods != 0 {
+				status["uncountedTerminatedPods"] = map[string][]kubeobserve.UID{"failed": {otherInventoryPod}}
+			}
 			_, _ = w.Write(mustJSON(t, map[string]any{"apiVersion": "batch/v1", "kind": "Job",
 				"metadata": map[string]any{"name": job.Name, "namespace": account, "uid": job.UID, "resourceVersion": job.ResourceVersion,
 					"annotations": map[string]string{kubeobserve.JobCommandAnnotation: ticket.RunMarker}, "labels": runtime.Labels},
-				"spec": map[string]any{"suspend": false}, "status": map[string]any{"succeeded": 1, "completionTime": job.CompletionTime,
-					"conditions": []map[string]string{{"type": "Complete", "status": "True"}}},
+				"spec": map[string]any{"suspend": job.Suspend}, "status": status,
 			}))
+		case namespace + "/pods":
+			if f.list == nil {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			f.list(w, req)
 		case namespace + "/pods/" + f.pod.Name:
 			if len(f.podBody) == 0 {
 				w.WriteHeader(http.StatusNotFound)

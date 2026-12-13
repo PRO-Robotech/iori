@@ -22,6 +22,8 @@ type JobObservation struct {
 	Active            int32
 	Succeeded         int32
 	Failed            int32
+	Terminating       int32
+	UncountedPods     int
 	StartTime         *time.Time
 	CompletionTime    *time.Time
 	Conditions        []JobCondition
@@ -90,11 +92,20 @@ func (j *jobJSON) readMetadata(raw []byte, commandAnnotation string) error {
 
 func (j *jobJSON) readStatus(raw []byte) error {
 	var conditions []jobConditionJSON
+	var uncounted json.RawMessage
 	if err := readObject(raw, map[string]any{
 		"active": &j.Active, "succeeded": &j.Succeeded, "failed": &j.Failed,
+		"terminating": &j.Terminating, "uncountedTerminatedPods": &uncounted,
 		"startTime": &j.StartTime, "completionTime": &j.CompletionTime, "conditions": &conditions,
-	}); err != nil || j.Active < 0 || j.Succeeded < 0 || j.Failed < 0 {
+	}); err != nil || j.Active < 0 || j.Succeeded < 0 || j.Failed < 0 || j.Terminating < 0 {
 		return ErrInvalidResponse
+	}
+	if len(uncounted) != 0 {
+		var succeeded, failed []UID
+		if err := readObject(uncounted, map[string]any{"succeeded": &succeeded, "failed": &failed}); err != nil {
+			return err
+		}
+		j.UncountedPods = len(succeeded) + len(failed)
 	}
 	seen := make(map[string]struct{}, len(conditions))
 	for _, condition := range conditions {

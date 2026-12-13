@@ -172,6 +172,10 @@ func (r *Reader) List(ctx context.Context) (Snapshot, error) {
 }
 
 func (r *Reader) list(ctx context.Context, credential string, exact ResourceVersion) (Snapshot, error) {
+	return r.listMatching(ctx, credential, exact, nil)
+}
+
+func (r *Reader) listMatching(ctx context.Context, credential string, exact ResourceVersion, retain func(podJSON) bool) (Snapshot, error) {
 	result := Snapshot{ResourceVersion: exact, Pods: []Pod{}}
 	seenUIDs := make(map[UID]struct{})
 	seenNames := make(map[string]struct{})
@@ -193,7 +197,7 @@ func (r *Reader) list(ctx context.Context, credential string, exact ResourceVers
 		if result.ResourceVersion != page.ResourceVersion {
 			return Snapshot{}, ErrInvalidResponse
 		}
-		if len(result.Pods)+len(page.Items) > maxPods {
+		if len(seenUIDs)+len(page.Items) > maxPods {
 			return Snapshot{}, ErrLimit
 		}
 		for _, item := range page.Items {
@@ -204,7 +208,9 @@ func (r *Reader) list(ctx context.Context, credential string, exact ResourceVers
 			}
 			seenUIDs[item.UID] = struct{}{}
 			seenNames[item.Name] = struct{}{}
-			result.Pods = append(result.Pods, item.Pod)
+			if retain == nil || retain(item) {
+				result.Pods = append(result.Pods, item.Pod)
+			}
 		}
 		if ctx.Err() != nil {
 			return Snapshot{}, unavailable(ctx)
@@ -235,7 +241,10 @@ func matchesLabels(labels, wanted map[string]string) bool {
 }
 
 func (r *Reader) readPage(ctx context.Context, credential, token string, exact ResourceVersion, maxBytes int) (podListJSON, int, error) {
-	query := url.Values{"labelSelector": {r.selector}, "limit": {strconv.Itoa(pageSize)}}
+	query := url.Values{"limit": {strconv.Itoa(pageSize)}}
+	if r.selector != "" {
+		query.Set("labelSelector", r.selector)
+	}
 	if token != "" {
 		query.Set("continue", token)
 	} else if exact != "" {

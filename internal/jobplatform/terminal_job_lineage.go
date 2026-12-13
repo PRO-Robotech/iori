@@ -6,7 +6,6 @@ package jobplatform
 import (
 	"context"
 	"maps"
-	"time"
 
 	"github.com/PRO-Robotech/iori/internal/deploymentrender"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
@@ -118,27 +117,62 @@ func (r *TerminalJobLineageReader) Observe(ctx context.Context, ticket jobledger
 	if r == nil || r.jobs == nil || ctx == nil || ctx.Err() != nil {
 		return nil, jobledger.ErrUnavailable
 	}
-	if !validTicket(ticket) || ticket.Scope != r.scope || ticket.Key.ComponentID != r.componentID ||
-		ticket.Slot.ClusterID != r.clusterID || ticket.Slot.NamespaceUID != string(r.namespaceUID) ||
-		physical.Kind != jobledger.PhysicalRun || !jwsv1.ValidJTI(physical.UID) ||
-		pod.Name == "" || !jwsv1.ValidJTI(string(pod.UID)) || string(pod.UID) == physical.UID ||
+	if pod.Name == "" || !jwsv1.ValidJTI(string(pod.UID)) || string(pod.UID) == physical.UID ||
 		pod.ResourceVersion == "0" || !nativeToken.MatchString(string(pod.ResourceVersion)) {
 		return nil, jobledger.ErrDenied
 	}
+	_, job, err := r.openTerminalJob(ctx, ticket, physical, observation)
+	if err != nil {
+		return nil, err
+	}
+	lineage, err := r.verifyTerminalPod(ctx, ticket, job, pod)
+	if err != nil {
+		return nil, err
+	}
+	latest, err := r.jobs.Get(ctx, terminalJobQuery(ticket, physical))
+	if err != nil || !sameTerminalJob(latest, job) {
+		return nil, jobledger.ErrUnavailable
+	}
+	_, enrolled := r.readEnrolled(ctx, ticket, physical)
+	if !enrolled {
+		return nil, jobledger.ErrUnavailable
+	}
+	lineage.Job = latest
+	return lineage, nil
+}
+
+func (r *TerminalJobLineageReader) openTerminalJob(ctx context.Context, ticket jobledger.Ticket, physical jobledger.Physical,
+	observation kubeobserve.JobObservation,
+) (jobledger.Entry, kubeobserve.JobObservation, error) {
+	if r == nil || r.jobs == nil || ctx == nil || ctx.Err() != nil {
+		return jobledger.Entry{}, kubeobserve.JobObservation{}, jobledger.ErrUnavailable
+	}
+	if !validTicket(ticket) || ticket.Scope != r.scope || ticket.Key.ComponentID != r.componentID ||
+		ticket.Slot.ClusterID != r.clusterID || ticket.Slot.NamespaceUID != string(r.namespaceUID) ||
+		physical.Kind != jobledger.PhysicalRun || !jwsv1.ValidJTI(physical.UID) {
+		return jobledger.Entry{}, kubeobserve.JobObservation{}, jobledger.ErrDenied
+	}
 	if observation.Name != ticket.Slot.Name || observation.Namespace != ticket.Slot.Namespace ||
 		observation.NamespaceUID != r.namespaceUID || string(observation.UID) != physical.UID {
-		return nil, jobledger.ErrUnavailable
+		return jobledger.Entry{}, kubeobserve.JobObservation{}, jobledger.ErrUnavailable
 	}
-	state, completedAt, err := jobledger.NativeOutcome(observation)
-	if err != nil || !r.enrolled(ctx, ticket, physical) {
-		return nil, jobledger.ErrUnavailable
+	if _, _, err := jobledger.NativeOutcome(observation); err != nil {
+		return jobledger.Entry{}, kubeobserve.JobObservation{}, jobledger.ErrUnavailable
 	}
-	query := kubeobserve.JobQuery{Name: ticket.Slot.Name, UID: kubeobserve.UID(physical.UID), CommandMarker: ticket.RunMarker}
-	job, err := r.jobs.Get(ctx, query)
-	if err != nil || !sameTerminalJob(job, observation.ResourceVersion, state, completedAt) {
-		return nil, jobledger.ErrUnavailable
+	entry, ok := r.readEnrolled(ctx, ticket, physical)
+	if !ok {
+		return jobledger.Entry{}, kubeobserve.JobObservation{}, jobledger.ErrUnavailable
 	}
+	job, err := r.jobs.Get(ctx, terminalJobQuery(ticket, physical))
+	if err != nil || !sameTerminalJob(job, observation) {
+		return jobledger.Entry{}, kubeobserve.JobObservation{}, jobledger.ErrUnavailable
+	}
+	return entry, job, nil
+}
 
+func (r *TerminalJobLineageReader) verifyTerminalPod(ctx context.Context, ticket jobledger.Ticket,
+	job kubeobserve.JobObservation, pod TerminalJobPodIdentity,
+) (*TerminalJobLineage, error) {
 	gate := jobledger.Gate{Scope: ticket.Scope, Pair: ticket.Pair, ControllerID: ticket.ControllerID, Open: true}
 	selection := workloadplans.JobPlanSelection{Gate: gate, Key: ticket.Key}
 	record, err := r.plans.FindApprovedJobPlan(ctx, selection)
@@ -151,7 +185,7 @@ func (r *TerminalJobLineageReader) Observe(ctx context.Context, ticket jobledger
 	if err != nil {
 		return nil, jobledger.ErrUnavailable
 	}
-	run := jobledger.ActiveRunQuery{Gate: gate, Key: ticket.Key, Slot: ticket.Slot, JobUID: physical.UID,
+	run := jobledger.ActiveRunQuery{Gate: gate, Key: ticket.Key, Slot: ticket.Slot, JobUID: string(job.UID),
 		DefinitionDigest: ticket.DefinitionDigest, ChangeDigest: ticket.ChangeDigest}
 	launch, err := r.verifier.Open(run, profile, record.Plan.PodTemplate, ticket.ImageDigest, record.ManifestDigest)
 	if err != nil {
@@ -173,20 +207,25 @@ func (r *TerminalJobLineageReader) Observe(ctx context.Context, ticket jobledger
 	if err != nil {
 		return nil, jobledger.ErrUnavailable
 	}
-	latest, err := r.jobs.Get(ctx, query)
-	if err != nil || !sameTerminalJob(latest, job.ResourceVersion, state, completedAt) || !r.enrolled(ctx, ticket, physical) {
-		return nil, jobledger.ErrUnavailable
-	}
-	return &TerminalJobLineage{Ticket: ticket, Job: latest, Birth: birth, Profile: profile, Launch: launch}, nil
+	return &TerminalJobLineage{Ticket: ticket, Job: job, Birth: birth, Profile: profile, Launch: launch}, nil
 }
 
-func (r *TerminalJobLineageReader) enrolled(ctx context.Context, ticket jobledger.Ticket, physical jobledger.Physical) bool {
+func (r *TerminalJobLineageReader) readEnrolled(ctx context.Context, ticket jobledger.Ticket, physical jobledger.Physical) (jobledger.Entry, bool) {
 	entry, err := r.runs.Read(ctx, ticket.Key)
-	return err == nil && ctx.Err() == nil && entry != nil && entry.State == jobledger.Created &&
-		entry.Ticket == ticket && entry.Object == physical
+	if err != nil || ctx.Err() != nil || entry == nil || entry.State != jobledger.Created ||
+		entry.Ticket != ticket || entry.Object != physical {
+		return jobledger.Entry{}, false
+	}
+	return *entry, true
 }
 
-func sameTerminalJob(job kubeobserve.JobObservation, version kubeobserve.ResourceVersion, state jobledger.State, completedAt time.Time) bool {
-	gotState, gotCompletedAt, err := jobledger.NativeOutcome(job)
-	return err == nil && job.ResourceVersion == version && gotState == state && gotCompletedAt.Equal(completedAt)
+func terminalJobQuery(ticket jobledger.Ticket, physical jobledger.Physical) kubeobserve.JobQuery {
+	return kubeobserve.JobQuery{Name: ticket.Slot.Name, UID: kubeobserve.UID(physical.UID), CommandMarker: ticket.RunMarker}
+}
+
+func sameTerminalJob(job, expected kubeobserve.JobObservation) bool {
+	state, completedAt, err := jobledger.NativeOutcome(job)
+	wantState, wantCompletedAt, wantErr := jobledger.NativeOutcome(expected)
+	return err == nil && wantErr == nil && job.ResourceVersion == expected.ResourceVersion &&
+		state == wantState && completedAt.Equal(wantCompletedAt)
 }
