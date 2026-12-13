@@ -23,21 +23,22 @@ const (
 	version    = 1
 	timeLayout = routeledger.ObservationTimeLayout
 
-	closeGate            = "close-gate"
-	measureClosed        = "measure-closed"
-	attestClosed         = "attest-closed"
-	openGate             = "open-gate"
-	readOpen             = "read-open"
-	withdraw             = "withdraw"
-	publishPool          = "publish-pool"
-	resolvePublishPool   = "resolve-publish-pool"
-	restorePool          = "restore-pool"
-	enableRollout        = "enable-rollout"
-	enableRolloutChecked = "enable-rollout-checked"
-	readRollout          = "read-rollout"
-	readSlot             = "read-slot"
-	reserveSlot          = "reserve-slot"
-	settleSlot           = "settle-slot"
+	closeGate               = "close-gate"
+	measureClosed           = "measure-closed"
+	attestClosed            = "attest-closed"
+	openGate                = "open-gate"
+	readOpen                = "read-open"
+	withdraw                = "withdraw"
+	publishPool             = "publish-pool"
+	resolvePublishPool      = "resolve-publish-pool"
+	resolvePriorPublishPool = "resolve-prior-publish-pool"
+	restorePool             = "restore-pool"
+	enableRollout           = "enable-rollout"
+	enableRolloutChecked    = "enable-rollout-checked"
+	readRollout             = "read-rollout"
+	readSlot                = "read-slot"
+	reserveSlot             = "reserve-slot"
+	settleSlot              = "settle-slot"
 )
 
 var (
@@ -61,13 +62,14 @@ type request struct {
 	rolloutRouteVersion string
 	rolloutSlots        []routeledger.DeploymentSlot
 	intentDigest        string
+	priorFence          priorFenceWire
 }
 
 func decodeRequest(raw []byte) (request, error) {
 	if !utf8.Valid(raw) {
 		return request{}, routeledger.ErrInvalid
 	}
-	fields := decodeObject(raw, 8)
+	fields := decodeObject(raw, 9)
 	var r request
 	var protocol int
 	if !fields.decode("version", &protocol) || protocol != version ||
@@ -91,7 +93,7 @@ func decodeRequest(raw []byte) (request, error) {
 			r.proofs = decodeProofs(fields["proofs"])
 			valid = len(fields) == 5 && len(r.proofs) != 0
 		}
-	case withdraw, publishPool, restorePool, resolvePublishPool:
+	case withdraw, publishPool, restorePool, resolvePublishPool, resolvePriorPublishPool:
 		valid = r.decodePoolChange(fields)
 	case readSlot, reserveSlot, settleSlot:
 		valid = r.decodeSlotChange(fields)
@@ -132,12 +134,19 @@ func (r *request) decodePoolChange(fields jsonFields) bool {
 		return len(fields) == 6
 	}
 	required := 7
-	if r.action == restorePool || r.action == resolvePublishPool {
+	resolution := r.action == resolvePublishPool || r.action == resolvePriorPublishPool
+	if r.action == restorePool || resolution {
 		required++
 	}
-	if r.action == resolvePublishPool && (!fields.decode("intentDigest", &r.intentDigest) ||
+	if resolution && (!fields.decode("intentDigest", &r.intentDigest) ||
 		!digestPattern.MatchString(r.intentDigest)) {
 		return false
+	}
+	if r.action == resolvePriorPublishPool {
+		required++
+		if !fields.decode("priorFence", &r.priorFence) {
+			return false
+		}
 	}
 	if len(fields) != required {
 		return false
@@ -222,6 +231,20 @@ func (p *pairWire) UnmarshalJSON(raw []byte) error {
 func (p pairWire) fence(controllerID string) routeledger.Fence {
 	return routeledger.Fence{Generation: int64(p.Generation), Revision: int64(p.Revision),
 		TargetsDigest: p.TargetsDigest, ControllerID: controllerID}
+}
+
+type priorFenceWire struct {
+	Pair         pairWire `json:"pair"`
+	ControllerID string   `json:"controllerId"`
+}
+
+func (f *priorFenceWire) UnmarshalJSON(raw []byte) error {
+	fields := decodeObject(raw, 2)
+	if len(fields) != 2 || !fields.decode("pair", &f.Pair) || f.Pair.Revision <= 0 ||
+		!fields.decode("controllerId", &f.ControllerID) || !jwsv1.ValidID(f.ControllerID) {
+		return routeledger.ErrInvalid
+	}
+	return nil
 }
 
 type targetWire store.FenceTarget

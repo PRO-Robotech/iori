@@ -189,7 +189,7 @@ func readRequest(ctx context.Context, w http.ResponseWriter, r *http.Request, sc
 		}
 	}
 	request, err := decodeRequest(body)
-	if err == nil && (request.action == enableRolloutChecked || request.action == resolvePublishPool) && !scoped {
+	if err == nil && !scoped && (request.action == enableRolloutChecked || request.action == resolvePublishPool || request.action == resolvePriorPublishPool) {
 		return request, routeledger.ErrInvalid
 	}
 	return request, err
@@ -261,7 +261,7 @@ func (h *handler) dispatch(ctx context.Context, r request) (response, error) {
 			}
 			reply.EdgeVersion = decimal(edgeVersion)
 		}
-	case enableRollout, enableRolloutChecked, readRollout, readSlot, reserveSlot, settleSlot, resolvePublishPool:
+	case enableRollout, enableRolloutChecked, readRollout, readSlot, reserveSlot, settleSlot, resolvePublishPool, resolvePriorPublishPool:
 		return h.dispatchRollout(ctx, fence, r, reply)
 	default:
 		return response{}, routeledger.ErrInvalid

@@ -6,6 +6,7 @@ package routeledger
 import (
 	"context"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -18,6 +19,7 @@ type PoolResolutionState string
 const (
 	PoolApplied          PoolResolutionState = "applied"
 	PoolExpiredUnapplied PoolResolutionState = "expired-unapplied"
+	PoolFencedUnapplied  PoolResolutionState = "fenced-unapplied"
 )
 
 type PoolResolution struct {
@@ -46,39 +48,10 @@ func (o *FenceOwner) ResolvePoolPublication(ctx context.Context, fence Fence, co
 		return PoolResolution{}, ErrConflict
 	}
 	expires := selection.ObservedAt.Add(PoolObservationLifetime)
-	return withOpenFence(ctx, o, fence, func(tx pgx.Tx, key routeKey, state routeState, inventory []store.FenceTarget) (PoolResolution, error) {
-		if !o.hasRolloutInventory(inventory) {
-			return PoolResolution{}, ErrStale
-		}
-		slots, err := readRolloutSlots(ctx, tx, key)
-		if err != nil {
-			return PoolResolution{}, err
-		}
-		if !o.matchesRollout(slots) {
-			return PoolResolution{}, ErrConflict
-		}
-		receipt, err := readPoolReceipt(ctx, tx, key, command.CommandID)
-		if err != nil {
-			return PoolResolution{}, err
-		}
-		if receipt.found() && receipt.intent != intent {
-			return PoolResolution{}, ErrConflict
-		}
-		result := PoolResolution{CommandID: command.CommandID, IntentDigest: intent}
-		if receipt.version != nil {
-			if *receipt.version != command.ExpectedEdgeVersion+1 {
-				return PoolResolution{}, ErrConflict
-			}
-			result.State, result.EdgeVersion = PoolApplied, *receipt.version
-			return result, nil
-		}
-		result.State = PoolExpiredUnapplied
-		if receipt.expiredAt != nil {
-			if receipt.expiredAt.Before(expires) {
-				return PoolResolution{}, ErrUnavailable
-			}
-			result.ExpiredAt = receipt.expiredAt.UTC()
-			return result, nil
+	return withPoolResolutionFence(ctx, o, fence, func(tx pgx.Tx, key routeKey, state routeState) (PoolResolution, error) {
+		result, err := readExactPoolResolution(ctx, tx, key, command, intent, expires)
+		if err != nil || result.State != "" {
+			return result, err
 		}
 		if state.RemovedAtRevision != 0 || state.EdgeVersion < command.ExpectedEdgeVersion {
 			return PoolResolution{}, ErrStale
@@ -106,7 +79,93 @@ func (o *FenceOwner) ResolvePoolPublication(ctx context.Context, fence Fence, co
 		if err != nil {
 			return PoolResolution{}, err
 		}
+		result.State = PoolExpiredUnapplied
 		result.ExpiredAt = result.ExpiredAt.UTC()
 		return result, nil
 	})
+}
+
+// ResolvePriorPoolPublication reads one historical receipt under the current
+// open fence. The route lock serializes the read with the publisher's final
+// CAS. A WAL-confirmed absence with a strictly later durable fence excludes
+// both an earlier commit and a future commit of the supplied prior command.
+func (o *FenceOwner) ResolvePriorPoolPublication(ctx context.Context, fence, prior Fence, command VerifiedPoolCommand, expectedIntent string) (PoolResolution, error) {
+	if err := o.validate(fence); err != nil {
+		return PoolResolution{}, err
+	}
+	if !prior.valid() || prior.Revision < 1 || command.ExpectedEdgeVersion < 1 || command.ExpectedEdgeVersion == math.MaxInt64 ||
+		command.RemovedAtRevision != 0 || !digestPattern.MatchString(expectedIntent) {
+		return PoolResolution{}, ErrInvalid
+	}
+	if prior.Generation > fence.Generation || prior.Revision > fence.Revision ||
+		(prior.Generation == fence.Generation && (prior.Revision == fence.Revision ||
+			prior.ControllerID != fence.ControllerID || prior.TargetsDigest != fence.TargetsDigest)) {
+		return PoolResolution{}, ErrStale
+	}
+	selection, _, intent, err := verifiedPoolIntent(o.config.Scope, prior, command)
+	if err != nil {
+		return PoolResolution{}, err
+	}
+	if intent != expectedIntent {
+		return PoolResolution{}, ErrConflict
+	}
+	expires := selection.ObservedAt.Add(PoolObservationLifetime)
+	return withPoolResolutionFence(ctx, o, fence, func(tx pgx.Tx, key routeKey, state routeState) (PoolResolution, error) {
+		if state.EdgeVersion < command.ExpectedEdgeVersion {
+			return PoolResolution{}, ErrStale
+		}
+		result, err := readExactPoolResolution(ctx, tx, key, command, intent, expires)
+		if err != nil {
+			return PoolResolution{}, err
+		}
+		if result.EdgeVersion > state.EdgeVersion {
+			return PoolResolution{}, ErrUnavailable
+		}
+		if result.State == "" {
+			result.State = PoolFencedUnapplied
+		}
+		return result, nil
+	})
+}
+
+func withPoolResolutionFence(ctx context.Context, o *FenceOwner, fence Fence,
+	resolve func(pgx.Tx, routeKey, routeState) (PoolResolution, error),
+) (PoolResolution, error) {
+	return withOpenFence(ctx, o, fence, func(tx pgx.Tx, key routeKey, state routeState, inventory []store.FenceTarget) (PoolResolution, error) {
+		if !o.hasRolloutInventory(inventory) {
+			return PoolResolution{}, ErrStale
+		}
+		slots, err := readRolloutSlots(ctx, tx, key)
+		if err != nil {
+			return PoolResolution{}, err
+		}
+		if !o.matchesRollout(slots) {
+			return PoolResolution{}, ErrConflict
+		}
+		return resolve(tx, key, state)
+	})
+}
+
+func readExactPoolResolution(ctx context.Context, tx pgx.Tx, key routeKey, command VerifiedPoolCommand, intent string, expires time.Time) (PoolResolution, error) {
+	receipt, err := readPoolReceipt(ctx, tx, key, command.CommandID)
+	if err != nil {
+		return PoolResolution{}, err
+	}
+	if receipt.found() && receipt.intent != intent {
+		return PoolResolution{}, ErrConflict
+	}
+	result := PoolResolution{CommandID: command.CommandID, IntentDigest: intent}
+	switch {
+	case receipt.version != nil:
+		if *receipt.version != command.ExpectedEdgeVersion+1 {
+			return PoolResolution{}, ErrConflict
+		}
+		result.State, result.EdgeVersion = PoolApplied, *receipt.version
+	case receipt.expiredAt != nil:
+		if receipt.expiredAt.Before(expires) {
+			return PoolResolution{}, ErrUnavailable
+		}
+		result.State, result.ExpiredAt = PoolExpiredUnapplied, receipt.expiredAt.UTC()
+	}
+	return result, nil
 }
