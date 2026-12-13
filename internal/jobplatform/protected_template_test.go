@@ -94,6 +94,7 @@ func protectedNativeTemplateFixture(t *testing.T) (jobledger.Ticket, json.RawMes
 		workloaddelivery.ModeAnnotation: workloaddelivery.ModeKanameJWT, workloaddelivery.ConfigMapAnnotation: "once-config",
 		workloaddelivery.MaterialDigestAnnotation: jobDigest, workloaddelivery.SubjectAudienceAnnotation: "https://delivery.example/once",
 		workloaddelivery.FederationAudienceAnnotation: "https://iam.example",
+		workloaddelivery.DurableJobPrepareAnnotation:  workloaddelivery.DurableJobPrepareProfile,
 	})
 	sealed := json.RawMessage(fmt.Sprintf(`{
 		"metadata":{"annotations":%s,"labels":{"iori":"managed"}},

@@ -119,6 +119,8 @@ func TestDeploymentApprovalRejectsProtectedJobOwner(t *testing.T) {
 	}
 	final.Metadata.Owners[0].APIVersion, final.Metadata.Owners[0].Kind = "apps/v1", "ReplicaSet"
 	final.Spec.RestartPolicy = "Always"
+	delete(final.Metadata.Annotations, workloaddelivery.DurableJobPrepareAnnotation)
+	final.Spec.InitContainers[1].Args = approval.deliveryArgs()
 	if out := call(t, deploymentHandler, "/validate", namedDirectRequest(final)); !out.Allowed {
 		t.Fatalf("existing Deployment profile rejected its ReplicaSet Pod: %+v", out)
 	}
@@ -170,6 +172,7 @@ func testProtectedJobApproval() DirectApproval {
 func protectedJobPod(approval DirectApproval) pod {
 	p := directPodFixture(approval)
 	p.Metadata.Annotations[workloaddelivery.FederationAudienceAnnotation] = approval.FederationTokenAudience
+	p.Metadata.Annotations[workloaddelivery.DurableJobPrepareAnnotation] = workloaddelivery.DurableJobPrepareProfile
 	p.Metadata.Owners = []podOwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: approval.Job.Name, UID: testJobUID, Controller: true}}
 	p.Spec.RestartPolicy = "Never"
 	return p
@@ -188,4 +191,53 @@ func injectProtectedJobPod(t *testing.T, h http.Handler, approval DirectApproval
 		t.Fatalf("could not inject the approved Job Pod: %+v", out)
 	}
 	return applyDirectPatch(t, p, out.Patch)
+}
+
+func TestProtectedJobAdmissionRequiresDurablePrepare(t *testing.T) {
+	approval := testProtectedJobApproval()
+	handler := newDirectHandler(t, "", approval)
+	creator := installedJobCreator(approval)
+	base := protectedJobPod(approval)
+	admitted := injectProtectedJobPod(t, handler, approval, base)
+	args := admitted.Spec.InitContainers[1].Args
+	if len(args) != 4 || args[0] != "--prepare-values" || args[1] != workloaddelivery.ConfigFile || args[2] != approval.MaterialDigest ||
+		args[3] != workloaddelivery.DurableJobPrepareArg {
+		t.Fatalf("durable Prepare requirement missing from injected argv: %q", args)
+	}
+	for _, test := range []struct {
+		name string
+		edit func(*pod)
+		hook string
+	}{
+		{name: "legacy template at mutation", hook: "/mutate", edit: func(p *pod) {
+			delete(p.Metadata.Annotations, workloaddelivery.DurableJobPrepareAnnotation)
+			p.Spec.InitContainers = p.Spec.InitContainers[:1]
+		}},
+		{name: "legacy template at validation", hook: "/validate", edit: func(p *pod) {
+			delete(p.Metadata.Annotations, workloaddelivery.DurableJobPrepareAnnotation)
+		}},
+		{name: "unsupported sealed version", hook: "/validate", edit: func(p *pod) {
+			p.Metadata.Annotations[workloaddelivery.DurableJobPrepareAnnotation] = "v2"
+		}},
+		{name: "old delivery init at mutation", hook: "/mutate", edit: func(p *pod) {
+			p.Spec.InitContainers[1].Args = p.Spec.InitContainers[1].Args[:3]
+		}},
+		{name: "old delivery init at validation", hook: "/validate", edit: func(p *pod) {
+			p.Spec.InitContainers[1].Args = p.Spec.InitContainers[1].Args[:3]
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p := injectProtectedJobPod(t, handler, approval, protectedJobPod(approval))
+			test.edit(&p)
+			req := namedDirectRequest(p)
+			req.User = creator
+			assertDeniedDirect(t, handler, test.hook, req)
+			if err := CheckFinalPodWithDirectApproval(req.Object, approval.Namespace, testCarrier, "", &approval); err == nil {
+				t.Fatal("delivery observation accepted a Pod without the approved durable Prepare requirement")
+			}
+		})
+	}
+	unmutated := namedDirectRequest(protectedJobPod(approval))
+	unmutated.User = creator
+	assertDeniedDirect(t, handler, "/validate", unmutated)
 }

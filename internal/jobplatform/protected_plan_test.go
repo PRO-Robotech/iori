@@ -107,6 +107,7 @@ func protectedTemplateFixture(t *testing.T, ticket jobledger.Ticket, image strin
 		launchadmission.RevisionAnnotation: strconv.FormatInt(ticket.Pair.Revision, 10), workloaddelivery.ModeAnnotation: workloaddelivery.ModeKanameJWT,
 		workloaddelivery.ConfigMapAnnotation: "job-config", workloaddelivery.MaterialDigestAnnotation: jobDigest,
 		workloaddelivery.SubjectAudienceAnnotation: "https://delivery.example/profile-one", workloaddelivery.FederationAudienceAnnotation: "https://iam.example",
+		workloaddelivery.DurableJobPrepareAnnotation: workloaddelivery.DurableJobPrepareProfile,
 	}}
 	if native {
 		meta["labels"] = map[string]string{"batch.kubernetes.io/controller-uid": "exact-job-uid"}

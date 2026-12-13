@@ -25,6 +25,11 @@ const (
 	MaxPrepareResponse = 64 << 20
 	MaxPrepareDuration = 15 * time.Second
 
+	DurableJobPrepareVersion    = 1
+	DurableJobPrepareAnnotation = "iori.pro-robotech.io/job-prepare"
+	DurableJobPrepareProfile    = "v1"
+	DurableJobPrepareArg        = "--durable-job-prepare-v1"
+
 	// PrepareMarkerFileName is reserved by the leading dot, which is outside
 	// the approved delivery binding filename grammar.
 	PrepareMarkerFileName = ".iori-prepare.json"
@@ -52,10 +57,12 @@ type PrepareRequest struct {
 	Pod                 PrepareQuery `json:"pod"`
 	ProfileAssertion    []byte       `json:"profileAssertion"`
 	FederationAssertion []byte       `json:"federationAssertion"`
+	JobPrepareVersion   int          `json:"jobPrepareVersion,omitempty"`
 }
 
 func (r PrepareRequest) Valid() bool {
 	return r.Version == PrepareWireVersion && jwsv1.ValidJTI(r.AttemptID) && r.Pod.valid() &&
+		(r.JobPrepareVersion == 0 || r.JobPrepareVersion == DurableJobPrepareVersion) &&
 		len(r.ProfileAssertion) <= 16<<10 && compactJWT.Match(r.ProfileAssertion) &&
 		len(r.FederationAssertion) <= 16<<10 && compactJWT.Match(r.FederationAssertion)
 }
@@ -67,10 +74,47 @@ type PreparedValue struct {
 }
 
 type PrepareResponse struct {
-	Version   int             `json:"version"`
-	AttemptID string          `json:"attemptId"`
-	Pod       PrepareQuery    `json:"pod"`
-	Values    []PreparedValue `json:"values"`
+	Version            int                        `json:"version"`
+	AttemptID          string                     `json:"attemptId"`
+	Pod                PrepareQuery               `json:"pod"`
+	Values             []PreparedValue            `json:"values"`
+	JobAcknowledgement *JobPrepareAcknowledgement `json:"jobAcknowledgement,omitempty"`
+}
+
+// JobPrepareAcknowledgement binds the confirmed issuance receipt to the exact
+// scope, Pod and attempt authenticated by the delivery owner.
+type JobPrepareAcknowledgement struct {
+	Version       int    `json:"version"`
+	ReceiptDigest string `json:"receiptDigest"`
+	BindingDigest string `json:"bindingDigest"`
+}
+
+func NewJobPrepareAcknowledgement(scope Scope, pod PrepareQuery, attemptID, receiptDigest string) (*JobPrepareAcknowledgement, error) {
+	if !scope.Valid() || !pod.valid() || scope.ProfileID != pod.ProfileID || scope.LaunchPlanDigest != pod.LaunchPlanDigest ||
+		!jwsv1.ValidJTI(attemptID) || !ValidMaterialDigest(receiptDigest) {
+		return nil, ErrConfig
+	}
+	payload, err := EncodePrepare(struct {
+		Scope         Scope        `json:"scope"`
+		Pod           PrepareQuery `json:"pod"`
+		AttemptID     string       `json:"attemptId"`
+		ReceiptDigest string       `json:"receiptDigest"`
+	}{Scope: scope, Pod: pod, AttemptID: attemptID, ReceiptDigest: receiptDigest})
+	if err != nil {
+		return nil, ErrConfig
+	}
+	return &JobPrepareAcknowledgement{
+		Version: DurableJobPrepareVersion, ReceiptDigest: receiptDigest,
+		BindingDigest: digestMaterial("iori-durable-job-prepare/v1\x00", payload),
+	}, nil
+}
+
+func (a *JobPrepareAcknowledgement) Matches(scope Scope, pod PrepareQuery, attemptID string) bool {
+	if a == nil {
+		return false
+	}
+	expected, err := NewJobPrepareAcknowledgement(scope, pod, attemptID, a.ReceiptDigest)
+	return err == nil && *a == *expected
 }
 
 // PrepareMarker binds a batch to its authenticated Prepare response. The
@@ -136,6 +180,18 @@ type ProtectedBatch struct {
 // still requires assertions accepted by the owner for this request.
 func PrepareProtectedBatch(ctx context.Context, config Config, ownerOrigin string, roots *x509.CertPool,
 	pod PrepareQuery, attemptID string, profileAssertion, federationAssertion []byte) (ProtectedBatch, error) {
+	return prepareProtectedBatch(ctx, config, ownerOrigin, roots, pod, attemptID, 0, profileAssertion, federationAssertion)
+}
+
+// PrepareProtectedJobBatch requires the authenticated delivery owner to
+// acknowledge durable issuance before the launcher accepts any batch.
+func PrepareProtectedJobBatch(ctx context.Context, config Config, ownerOrigin string, roots *x509.CertPool,
+	pod PrepareQuery, attemptID string, profileAssertion, federationAssertion []byte) (ProtectedBatch, error) {
+	return prepareProtectedBatch(ctx, config, ownerOrigin, roots, pod, attemptID, DurableJobPrepareVersion, profileAssertion, federationAssertion)
+}
+
+func prepareProtectedBatch(ctx context.Context, config Config, ownerOrigin string, roots *x509.CertPool,
+	pod PrepareQuery, attemptID string, jobPrepareVersion int, profileAssertion, federationAssertion []byte) (ProtectedBatch, error) {
 	if _, err := config.references(); err != nil || !validTrust(roots) || !validProtectedOwnerOrigin(config, ownerOrigin) ||
 		!ValidFederatedAudiences(config.SubjectTokenAudience, config.Issuer, config.VaultAudience) ||
 		pod.ProfileID != config.Scope.ProfileID || pod.LaunchPlanDigest != config.Scope.LaunchPlanDigest {
@@ -149,7 +205,7 @@ func PrepareProtectedBatch(ctx context.Context, config Config, ownerOrigin strin
 		attemptID = attempt.String()
 	}
 	request := PrepareRequest{Version: PrepareWireVersion, AttemptID: attemptID, Pod: pod,
-		ProfileAssertion: profileAssertion, FederationAssertion: federationAssertion}
+		ProfileAssertion: profileAssertion, FederationAssertion: federationAssertion, JobPrepareVersion: jobPrepareVersion}
 	if !request.Valid() {
 		return ProtectedBatch{}, ErrConfig
 	}
@@ -173,7 +229,9 @@ func PrepareProtectedBatch(ctx context.Context, config Config, ownerOrigin strin
 	var response PrepareResponse
 	defer func() { clear(response.Values) }()
 	if !jwsv1.DecodeCanonical(raw, &response) || response.Version != PrepareWireVersion || response.AttemptID != request.AttemptID ||
-		response.Pod != request.Pod || response.Values == nil || len(response.Values) != len(config.Bindings) || ctx.Err() != nil {
+		response.Pod != request.Pod || response.Values == nil || len(response.Values) != len(config.Bindings) || ctx.Err() != nil ||
+		(response.JobAcknowledgement != nil) != (jobPrepareVersion == DurableJobPrepareVersion) ||
+		(jobPrepareVersion == DurableJobPrepareVersion && !response.JobAcknowledgement.Matches(config.Scope, pod, attemptID)) {
 		return ProtectedBatch{}, ErrVault
 	}
 	expected := make(map[string]string, len(config.Bindings))

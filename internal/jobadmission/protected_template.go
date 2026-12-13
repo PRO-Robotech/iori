@@ -58,7 +58,8 @@ func ReadProtectedTemplate(raw json.RawMessage, applicationID string) (Protected
 		MaterialDigest: annotations[workloaddelivery.MaterialDigestAnnotation], SubjectAudience: annotations[workloaddelivery.SubjectAudienceAnnotation],
 		FederationAudience: annotations[workloaddelivery.FederationAudienceAnnotation],
 	}
-	if annotations[workloaddelivery.ModeAnnotation] != workloaddelivery.ModeKanameJWT || !jwsv1.ValidID(proof.ProfileID) ||
+	if annotations[workloaddelivery.DurableJobPrepareAnnotation] != workloaddelivery.DurableJobPrepareProfile ||
+		annotations[workloaddelivery.ModeAnnotation] != workloaddelivery.ModeKanameJWT || !jwsv1.ValidID(proof.ProfileID) ||
 		!workloaddelivery.ValidMaterialDigest(proof.ProfileDigest) || !workloaddelivery.ValidMaterialDigest(proof.LaunchPlanDigest) ||
 		!workloaddelivery.ValidMaterialDigest(proof.MaterialDigest) || proof.Generation == "" || proof.Revision == "" ||
 		!workloaddelivery.ValidConfigMapName(proof.ConfigMap) || !workloaddelivery.ValidSubjectTokenAudience(proof.SubjectAudience) ||

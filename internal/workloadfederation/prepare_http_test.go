@@ -18,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/PRO-Robotech/iori/internal/jobissuance"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
@@ -45,8 +44,9 @@ func TestPrepareProtectedHTTPSConfinesDeliveryToSealedFileSet(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				servePrepare(w, r, func(_ context.Context, attemptID string, query ApprovalQuery, profile, federation []byte) ([]workloaddelivery.Value, *jobissuance.Receipt, error) {
-					if !jwsv1.ValidJTI(attemptID) || query != approval.Query || string(profile) != "projected.profile.jwt" || string(federation) != "projected.federation.jwt" {
+				servePrepare(w, r, func(_ context.Context, req workloaddelivery.PrepareRequest) ([]workloaddelivery.Value, *workloaddelivery.JobPrepareAcknowledgement, error) {
+					if !jwsv1.ValidJTI(req.AttemptID) || req.Pod != approval.Query || req.JobPrepareVersion != 0 ||
+						string(req.ProfileAssertion) != "projected.profile.jwt" || string(req.FederationAssertion) != "projected.federation.jwt" {
 						t.Error("delivery owner did not receive its exact locator and two assertions")
 						return nil, nil, ErrApprovalDenied
 					}
@@ -193,19 +193,19 @@ func TestPrepareFailureDiagnosticUsesOnlyStageAndOutcome(t *testing.T) {
 			request.TLS = &tls.ConnectionState{HandshakeComplete: true, Version: tls.VersionTLS13}
 			request.Header.Set("Content-Type", "application/json")
 			response := httptest.NewRecorder()
-			servePrepare(response, request, func(ctx context.Context, attemptID string, query ApprovalQuery, _, federation []byte) ([]workloaddelivery.Value, *jobissuance.Receipt, error) {
-				if attemptID != brokerUID("8") {
+			servePrepare(response, request, func(ctx context.Context, req workloaddelivery.PrepareRequest) ([]workloaddelivery.Value, *workloaddelivery.JobPrepareAcknowledgement, error) {
+				if req.AttemptID != brokerUID("8") || req.JobPrepareVersion != 0 {
 					t.Fatal("owner did not receive the exact Prepare attempt")
 				}
 				if observer != nil {
-					_, err := observer.ObserveDelivery(ctx, query)
+					_, err := observer.ObserveDelivery(ctx, req.Pod)
 					return nil, nil, err
 				}
 				if test.marked {
 					recordPrepareFailure(ctx, prepareStageClosingProjection)
 					recordPrepareFailure(ctx, prepareStageClosingFence)
 				}
-				return nil, nil, fmt.Errorf("%w: https://private.invalid/prepare?assertion=%s", test.err, federation)
+				return nil, nil, fmt.Errorf("%w: https://private.invalid/prepare?assertion=%s", test.err, req.FederationAssertion)
 			})
 			if response.Code != test.status || response.Body.String() != http.StatusText(test.status)+"\n" {
 				t.Fatalf("unexpected Prepare response %d %q", response.Code, response.Body.String())

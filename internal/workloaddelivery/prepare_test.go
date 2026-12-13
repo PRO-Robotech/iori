@@ -120,3 +120,76 @@ func TestPrepareMarkerRequiresClosedCanonicalBinding(t *testing.T) {
 		}
 	}
 }
+
+func TestPrepareProtectedJobBatchRequiresDurableAcknowledgement(t *testing.T) {
+	config := deliveryFixture()
+	config.KanameOrigin = "https://kaname.example"
+	config.VaultOrigin = "https://vault.example"
+	config.Bindings = config.Bindings[:1]
+	pod := PrepareQuery{PodName: "job-run-pod", PodUID: testPod, ProfileID: config.Scope.ProfileID,
+		LaunchPlanDigest: config.Scope.LaunchPlanDigest, MaterialDigest: "sha256:" + strings.Repeat("c", 64)}
+	const federation = "federation.workload.assertion"
+	receiptDigest := "sha256:" + strings.Repeat("d", 64)
+	for _, test := range []struct {
+		name  string
+		alter func(*PrepareResponse)
+	}{
+		{name: "exact acknowledgement"},
+		{name: "legacy owner echoes the attempt", alter: func(r *PrepareResponse) { r.JobAcknowledgement = nil }},
+		{name: "different version", alter: func(r *PrepareResponse) { r.JobAcknowledgement.Version++ }},
+		{name: "different receipt digest", alter: func(r *PrepareResponse) { r.JobAcknowledgement.ReceiptDigest = pod.MaterialDigest }},
+		{name: "different scope", alter: func(r *PrepareResponse) {
+			scope := config.Scope
+			scope.Revision = "9"
+			r.JobAcknowledgement, _ = NewJobPrepareAcknowledgement(scope, r.Pod, r.AttemptID, receiptDigest)
+		}},
+		{name: "different attempt", alter: func(r *PrepareResponse) {
+			r.JobAcknowledgement, _ = NewJobPrepareAcknowledgement(config.Scope, r.Pod, testPod, receiptDigest)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := isolatedTestHTTPS(t, func(w http.ResponseWriter, r *http.Request) {
+				raw, err := io.ReadAll(r.Body)
+				var request PrepareRequest
+				if err != nil || !jwsv1.DecodeCanonical(raw, &request) || !request.Valid() ||
+					request.JobPrepareVersion != DurableJobPrepareVersion || request.Pod != pod || request.AttemptID != testForeignPod {
+					t.Error("launcher did not request durable Job Prepare for the exact attempt")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				ack, err := NewJobPrepareAcknowledgement(config.Scope, request.Pod, request.AttemptID, receiptDigest)
+				if err != nil {
+					t.Errorf("could not create the receipt acknowledgement fixture: %v", err)
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				response := PrepareResponse{Version: PrepareWireVersion, AttemptID: request.AttemptID, Pod: request.Pod,
+					Values: []PreparedValue{{FileName: "first", Version: "1", Value: "selected value"}}, JobAcknowledgement: ack}
+				if test.alter != nil {
+					test.alter(&response)
+				}
+				encoded, err := EncodePrepare(response)
+				if err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(encoded)
+			})
+			batch, err := PrepareProtectedJobBatch(t.Context(), config, server.URL, rootsForTest(server), pod, testForeignPod,
+				[]byte(testAssertion), []byte(federation))
+			if test.alter != nil {
+				if err != ErrVault || batch.Marker != (PrepareMarker{}) || batch.Values != nil {
+					t.Fatalf("invalid acknowledgement made a batch available: %v", err)
+				}
+				return
+			}
+			wantMarker := PrepareMarker{Version: PrepareWireVersion, AttemptID: testForeignPod, Pod: pod}
+			wantValue := Value{FileName: "first", Version: 1, Value: "selected value"}
+			if err != nil || batch.Marker != wantMarker || len(batch.Values) != 1 || batch.Values[0] != wantValue {
+				t.Fatalf("durable Job acknowledgement did not authorize the exact batch: %v", err)
+			}
+		})
+	}
+}

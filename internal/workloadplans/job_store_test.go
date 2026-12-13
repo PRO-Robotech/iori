@@ -407,6 +407,7 @@ func jobPlanFixture(t *testing.T, runKey string) ApprovedJobPlan {
 		launchadmission.RevisionAnnotation: strconv.FormatInt(pair.Revision, 10), workloaddelivery.ModeAnnotation: workloaddelivery.ModeKanameJWT,
 		workloaddelivery.ConfigMapAnnotation: "delivery.9", workloaddelivery.MaterialDigestAnnotation: planDigest("5"),
 		workloaddelivery.SubjectAudienceAnnotation: "urn:iori:job-profile", workloaddelivery.FederationAudienceAnnotation: "https://kaname.test",
+		workloaddelivery.DurableJobPrepareAnnotation: workloaddelivery.DurableJobPrepareProfile,
 	}
 	raw, err := json.Marshal(map[string]any{
 		"metadata": map[string]any{"annotations": annotations},

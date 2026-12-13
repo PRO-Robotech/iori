@@ -80,6 +80,7 @@ func TestRenderProtectedJob(t *testing.T) {
 	if podSpec["serviceAccountName"] != cfg.Scope.Address.ApplicationID || podSpec["automountServiceAccountToken"] != false ||
 		podSpec["restartPolicy"] != "Never" || annotations[workloaddelivery.MaterialDigestAnnotation] != input.Workload.DirectDelivery.MaterialDigest ||
 		annotations[workloaddelivery.FederationAudienceAnnotation] != input.Workload.DirectDelivery.FederationTokenAudience ||
+		annotations[workloaddelivery.DurableJobPrepareAnnotation] != workloaddelivery.DurableJobPrepareProfile ||
 		annotations[LaunchPlanAnnotation] != input.Workload.LaunchPlanDigest || app["image"] != repository+"@"+image.ManifestDigest ||
 		!slices.Equal(app["command"].([]any), []any{"/opt/iori-launch-bin/iori-launch"}) ||
 		installer["name"] != carrierName || installer["image"] != cfg.CarrierImage || len(podSpec["volumes"].([]any)) != 1 {
@@ -133,6 +134,15 @@ func TestRenderProtectedJob(t *testing.T) {
 	}
 	if err := restored.VerifyPod(raw); err != nil {
 		t.Fatalf("Job verifier did not recover the exact protected shape from its seal: %v", err)
+	}
+	legacy, err := jcs.Transform(bytes.Replace(canonical, []byte(`"iori.pro-robotech.io/job-prepare":"v1",`), nil, 1))
+	if err != nil || bytes.Equal(legacy, canonical) {
+		t.Fatalf("could not reconstruct the older sealed template: %v", err)
+	}
+	legacyRun := run
+	legacyRun.ChangeDigest = fmt.Sprintf("sha256:%x", sha256.Sum256(legacy))
+	if _, err := verifier.Open(legacyRun, input.Workload, legacy, declared.Digest, launch.ManifestDigest); !errors.Is(err, jobledger.ErrDenied) {
+		t.Fatalf("legacy Job template was accepted with its original seal: %v", err)
 	}
 	changed := bytes.ReplaceAll(canonical, []byte("literal"), []byte("substituted"))
 	if _, err := verifier.Open(run, input.Workload, changed, declared.Digest, launch.ManifestDigest); !errors.Is(err, jobledger.ErrDenied) {

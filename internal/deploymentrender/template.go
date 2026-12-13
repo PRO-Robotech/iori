@@ -167,6 +167,9 @@ func (cfg podTemplateConfig) annotations(plan *effectreadback.WorkloadPlan) map[
 		if direct.FederationTokenAudience != "" {
 			annotations[workloaddelivery.FederationAudienceAnnotation] = direct.FederationTokenAudience
 		}
+		if plan.Target.Kind == jobTargetKind {
+			annotations[workloaddelivery.DurableJobPrepareAnnotation] = workloaddelivery.DurableJobPrepareProfile
+		}
 		return annotations
 	}
 	authPath := "auth/" + strings.TrimPrefix(plan.VaultAuthMount, "auth/")

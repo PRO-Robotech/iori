@@ -99,21 +99,30 @@ func NewDeliveryOwner(broker *Broker, observer DeliveryObservation, routes []Pro
 	return owner, nil
 }
 
-// Prepare returns received values and, for an enrolled Job, the durable
-// issuance receipt for this exact attempt. Each retry runs authorization and
-// guarded Vault reads afresh.
-func (o *DeliveryOwner) Prepare(ctx context.Context, attemptID string, query ApprovalQuery, profileAssertion,
-	federationAssertion []byte,
-) ([]workloaddelivery.Value, *jobissuance.Receipt, error) {
+// Prepare returns received values and, for an enrolled Job, acknowledges its
+// confirmed durable issuance. Each retry runs authorization and guarded Vault
+// reads afresh.
+func (o *DeliveryOwner) Prepare(ctx context.Context, request workloaddelivery.PrepareRequest,
+) ([]workloaddelivery.Value, *workloaddelivery.JobPrepareAcknowledgement, error) {
 	if o == nil || o.broker == nil {
 		return nil, nil, ErrApprovalUnavailable
 	}
+	job := o.jobTargetID != ""
+	requiredVersion := 0
+	if job {
+		requiredVersion = workloaddelivery.DurableJobPrepareVersion
+	}
+	if request.JobPrepareVersion != requiredVersion {
+		recordPrepareFailure(ctx, prepareStageJobIssuance)
+		return nil, nil, ErrApprovalDenied
+	}
 	var prepared []workloaddelivery.Value
-	var receipt *jobissuance.Receipt
-	err := o.broker.withApproval(ctx, query, profileAssertion, federationAssertion,
+	var acknowledgement *workloaddelivery.JobPrepareAcknowledgement
+	err := o.broker.withApproval(ctx, request.Pod, request.ProfileAssertion, request.FederationAssertion,
 		func(ctx context.Context, current DeliveryApproval, credential Credential) error {
 			if !current.Approval.MatchesJob(o.jobTargetID) ||
-				(o.jobTargetID != "") != installedApprovalReaders(o.jobIssuance) {
+				(job && current.Approval.FenceTargetID != o.jobTargetID) ||
+				job != installedApprovalReaders(o.jobIssuance) {
 				recordPrepareFailure(ctx, prepareStageJobIssuance)
 				return ErrApprovalUnavailable
 			}
@@ -129,22 +138,27 @@ func (o *DeliveryOwner) Prepare(ctx context.Context, attemptID string, query App
 					return err
 				}
 			}
-			if o.jobIssuance == nil {
+			if !job {
 				return nil
 			}
-			committed, err := o.recordIssuance(ctx, attemptID, current)
+			committed, err := o.recordIssuance(ctx, request.AttemptID, current)
 			if err != nil {
 				recordPrepareFailure(ctx, prepareStageJobIssuance)
 				return err
 			}
-			receipt = &committed
+			acknowledgement, err = workloaddelivery.NewJobPrepareAcknowledgement(
+				current.Scope, current.Query, request.AttemptID, committed.Digest)
+			if err != nil {
+				recordPrepareFailure(ctx, prepareStageJobIssuance)
+				return ErrApprovalUnavailable
+			}
 			return nil
 		})
 	if err != nil {
 		clear(prepared)
 		return nil, nil, err
 	}
-	return prepared, receipt, nil
+	return prepared, acknowledgement, nil
 }
 
 func (o *DeliveryOwner) recordIssuance(ctx context.Context, attemptID string, current DeliveryApproval) (jobissuance.Receipt, error) {

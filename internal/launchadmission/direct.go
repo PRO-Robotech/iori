@@ -30,6 +30,7 @@ var directAnnotations = [...]string{
 	workloaddelivery.MaterialDigestAnnotation,
 	workloaddelivery.SubjectAudienceAnnotation,
 	workloaddelivery.FederationAudienceAnnotation,
+	workloaddelivery.DurableJobPrepareAnnotation,
 }
 
 // DirectApproval is installed from an independently approved workload plan.
@@ -207,7 +208,10 @@ func (p pod) checkDirect(carrierImage string, approval DirectApproval, mutate bo
 		federationAudience != approval.FederationTokenAudience || federationAnnotated != (approval.FederationTokenAudience != "") {
 		return nil, errors.New("Pod does not match the installed direct workload approval")
 	}
-	if !p.matchesDirectJob(approval.Job) {
+	jobPrepareProfile, jobPrepareAnnotated := a[workloaddelivery.DurableJobPrepareAnnotation]
+	if (approval.Job != nil) != jobPrepareAnnotated ||
+		(jobPrepareAnnotated && jobPrepareProfile != workloaddelivery.DurableJobPrepareProfile) ||
+		!p.matchesDirectJob(approval.Job) {
 		return nil, errors.New("Pod controller does not match the installed direct workload approval")
 	}
 	for key := range a {
@@ -314,5 +318,9 @@ func (c container) directDelivery(carrierImage, seccomp string, identity securit
 }
 
 func (a DirectApproval) deliveryArgs() []string {
-	return []string{"--prepare-values", workloaddelivery.ConfigFile, a.MaterialDigest}
+	args := []string{"--prepare-values", workloaddelivery.ConfigFile, a.MaterialDigest}
+	if a.Job != nil {
+		args = append(args, workloaddelivery.DurableJobPrepareArg)
+	}
+	return args
 }

@@ -14,7 +14,6 @@ import (
 	"sync/atomic"
 
 	"github.com/PRO-Robotech/iori/internal/access"
-	"github.com/PRO-Robotech/iori/internal/jobissuance"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
@@ -56,7 +55,7 @@ func NewPrepareHandler(owner *DeliveryOwner) (http.Handler, error) {
 }
 
 func servePrepare(w http.ResponseWriter, r *http.Request,
-	prepare func(context.Context, string, ApprovalQuery, []byte, []byte) ([]workloaddelivery.Value, *jobissuance.Receipt, error)) {
+	prepare func(context.Context, workloaddelivery.PrepareRequest) ([]workloaddelivery.Value, *workloaddelivery.JobPrepareAcknowledgement, error)) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if r.TLS == nil || !r.TLS.HandshakeComplete || r.TLS.Version != tls.VersionTLS13 ||
@@ -95,10 +94,10 @@ func servePrepare(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	failure := new(atomic.Pointer[prepareStage])
-	values, _, err := prepare(context.WithValue(ctx, prepareFailureKey{}, failure), request.AttemptID, request.Pod,
-		request.ProfileAssertion, request.FederationAssertion)
+	values, acknowledgement, err := prepare(context.WithValue(ctx, prepareFailureKey{}, failure), request)
 	defer clear(values)
-	if err != nil || ctx.Err() != nil || values == nil || len(values) > 32 {
+	if err != nil || ctx.Err() != nil || values == nil || len(values) > 32 ||
+		(acknowledgement != nil) != (request.JobPrepareVersion == workloaddelivery.DurableJobPrepareVersion) {
 		status := http.StatusServiceUnavailable
 		outcome := "unavailable"
 		if errors.Is(err, ErrApprovalDenied) || errors.Is(err, ErrTokenReviewDenied) || errors.Is(err, access.ErrUnauthenticated) {
@@ -121,6 +120,7 @@ func servePrepare(w http.ResponseWriter, r *http.Request,
 	}
 	response, err := workloaddelivery.EncodePrepare(workloaddelivery.PrepareResponse{
 		Version: workloaddelivery.PrepareWireVersion, AttemptID: request.AttemptID, Pod: request.Pod, Values: prepared,
+		JobAcknowledgement: acknowledgement,
 	})
 	defer clear(response)
 	if err != nil || len(response) > workloaddelivery.MaxPrepareResponse || ctx.Err() != nil {

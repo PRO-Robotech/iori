@@ -130,12 +130,16 @@ func TestDeliveryReadsACompleteBatchWithBoundedParallelism(t *testing.T) {
 		exchanges.Add(1)
 		return use(ctx, credential)
 	}))
-	prepare := func(id string) ([]workloaddelivery.Value, *jobissuance.Receipt, error) {
-		return owner.Prepare(t.Context(), brokerUID(id), approval.Query, []byte("profile.jwt.sig"), []byte("federation.jwt.sig"))
+	prepare := func(id string) ([]workloaddelivery.Value, *workloaddelivery.JobPrepareAcknowledgement, error) {
+		return owner.Prepare(t.Context(), workloaddelivery.PrepareRequest{
+			Version: workloaddelivery.PrepareWireVersion, AttemptID: brokerUID(id), Pod: approval.Query,
+			ProfileAssertion: []byte("profile.jwt.sig"), FederationAssertion: []byte("federation.jwt.sig"),
+			JobPrepareVersion: workloaddelivery.DurableJobPrepareVersion,
+		})
 	}
 	result, receipt, err := prepare("8")
 	if err != nil || len(result) != len(bindings) || len(recorded) != 1 || receipt == nil ||
-		!receipt.Matches(recorded[0]) || firstWave.Load() != int32(len(bindings)) {
+		receipt.ReceiptDigest != recorded[0].Digest() || !receipt.Matches(approval.Scope, approval.Query, brokerUID("8")) || firstWave.Load() != int32(len(bindings)) {
 		t.Fatalf("parallel approved read failed: %v", err)
 	}
 	for i, item := range result {

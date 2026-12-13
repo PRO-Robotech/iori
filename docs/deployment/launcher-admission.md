@@ -41,6 +41,12 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-launch-admission --t
 
 При ротации сертификатов выпустите новый Secret и передайте его имя в `--secret` при повторном рендере. Новые реплики загружают материалы при старте. Держите обе реплики на доступных узлах и проверьте создание Pod во время замены одной реплики.
 
+## Обновить защищённые Job
+
+Приостановите выпуск защищённых Job и дождитесь завершения уже запущенных экземпляров на прежнем комплекте сервисов. Разверните владельца доставки с подключённым журналом выдачи и проверьте доступность его подтверждения WAL. Обновите проверку нативных Job, обе точки допуска Pod и наблюдателя. Для нового утверждения закрепите проверенный digest нового образа launcher в renderer, настройках допуска и наблюдателя, затем заново сформируйте и утвердите Job PodTemplate. Новый шаблон включает аннотацию `iori.pro-robotech.io/job-prepare: v1` и имеет новый `ChangeDigest`. После обновления всех обслуживающих реплик проверьте пробный Job и возобновите выпуск.
+
+Допуск Pod добавляет `--durable-job-prepare-v1` к точным аргументам `iori-delivery` утверждённого Job. Init публикует комплект только после того, как владелец доставки подтвердил сохранение записи для этой области и попытки. Job ждёт успешного прохождения init при несовпадении версий или недоступном подтверждении. Оба webhook должны оставаться в режиме `failurePolicy: Fail`. Для Deployment веб-сервисов и воркеров действуют прежние аргументы init и формат ответа Prepare.
+
 ## Зарегистрировать webhooks
 
 Настройте на каждом kube-apiserver отдельное клиентское удостоверение для `iori-launch-admission.<namespace>.svc` в kubeconfig обоих admission plugins, `MutatingAdmissionWebhook` и `ValidatingAdmissionWebhook`. Подключите конфигурацию штатным `--admission-control-config-file`. В `IORI_ADMISSION_SERVER_CA` укажите локальный путь к PEM CA серверного сертификата webhook. [Настройка клиентского удостоверения kube-apiserver](https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#authenticate-api-servers)

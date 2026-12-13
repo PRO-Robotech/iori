@@ -42,11 +42,17 @@ func TestProtectedJobCreateRequiresFederatedLauncherBeforeVerify(t *testing.T) {
 		workloaddelivery.ModeAnnotation: workloaddelivery.ModeKanameJWT, workloaddelivery.ConfigMapAnnotation: "job-material",
 		workloaddelivery.MaterialDigestAnnotation: testDigest, workloaddelivery.SubjectAudienceAnnotation: "https://owner.example/job-profile",
 		workloaddelivery.FederationAudienceAnnotation: "https://iam.example",
+		workloaddelivery.DurableJobPrepareAnnotation:  workloaddelivery.DurableJobPrepareProfile,
 	}
 	objectAt(template, "metadata")["annotations"] = annotations
 	app := objectAt(template, "spec")["containers"].([]any)[0].(document)
 	app["command"] = []string{"/opt/iori-launch-bin/iori-launch"}
 	app["image"] = selected
+	checkReview(t, handler, jobRequest("CREATE", "", config.Writer, job, nil), false, 403)
+	if verified != 0 {
+		t.Fatal("legacy Job template reached the authority")
+	}
+	annotations[workloaddelivery.DurableJobPrepareAnnotation] = workloaddelivery.DurableJobPrepareProfile
 	checkReview(t, handler, jobRequest("CREATE", "", config.Writer, job, nil), true, 0)
 	entry := evidence.reservation
 	entry.Admission.PolicyGeneration, entry.Admission.PolicyID, entry.Admission.PolicyRevision = 2, "builder", "p2"

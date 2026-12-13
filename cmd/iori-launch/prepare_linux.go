@@ -32,7 +32,8 @@ var (
 )
 
 func prepareValueFiles(args []string) error {
-	if len(args) != 2 || args[0] != workloaddelivery.ConfigFile || !workloaddelivery.ValidMaterialDigest(args[1]) {
+	durableJob := len(args) == 3 && args[2] == workloaddelivery.DurableJobPrepareArg
+	if (len(args) != 2 && !durableJob) || args[0] != workloaddelivery.ConfigFile || !workloaddelivery.ValidMaterialDigest(args[1]) {
 		return errDeliveryConfig
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, unix.SIGTERM)
@@ -48,7 +49,10 @@ func prepareValueFiles(args []string) error {
 		return errDeliveryConfig
 	}
 	if config.Protected != nil {
-		return prepareProtectedValueFiles(ctx, config, raw, args[1])
+		return prepareProtectedValueFiles(ctx, config, raw, args[1], durableJob)
+	}
+	if durableJob {
+		return errDeliveryConfig
 	}
 	trust, err := readDeliveryTrust(config, raw, args[1])
 	if err != nil {
@@ -79,7 +83,7 @@ func prepareValueFiles(args []string) error {
 	return publishPreparedValues(volume, values)
 }
 
-func prepareProtectedValueFiles(ctx context.Context, config workloaddelivery.FileConfig, raw []byte, digest string) error {
+func prepareProtectedValueFiles(ctx context.Context, config workloaddelivery.FileConfig, raw []byte, digest string, durableJob bool) error {
 	ownerCA, err := readDeliveryInput(workloaddelivery.InputMount+"/"+workloaddelivery.OwnerCAFileName, maxDeliveryTrustBytes)
 	if err != nil {
 		return err
@@ -122,7 +126,11 @@ func prepareProtectedValueFiles(ctx context.Context, config workloaddelivery.Fil
 	if err != nil {
 		return err
 	}
-	batch, err := workloaddelivery.PrepareProtectedBatch(ctx, config.Delivery, config.Protected.Origin, roots,
+	prepare := workloaddelivery.PrepareProtectedBatch
+	if durableJob {
+		prepare = workloaddelivery.PrepareProtectedJobBatch
+	}
+	batch, err := prepare(ctx, config.Delivery, config.Protected.Origin, roots,
 		pod, attemptID, profile, federation)
 	defer clear(batch.Values)
 	if err != nil || ctx.Err() != nil {
