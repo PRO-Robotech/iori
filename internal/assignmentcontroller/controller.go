@@ -62,13 +62,19 @@ type Event struct {
 	Err        error
 }
 
+// ActiveRevisionReconciler drives the owners for a fresh revision whose
+// assignment and complete owner gate vector have already been confirmed.
+// Each owner independently fences its effects again when it applies them.
+type ActiveRevisionReconciler func(context.Context, *ioriv1.ControllerTarget, Enrollment) error
+
 type Controller struct {
-	reader      Reader
-	reporter    Reporter
-	journal     *Journal
-	verifier    *fenceproof.Verifier
-	enrollments []Enrollment
-	now         func() time.Time
+	reader         Reader
+	reporter       Reporter
+	journal        *Journal
+	verifier       *fenceproof.Verifier
+	enrollments    []Enrollment
+	now            func() time.Time
+	activeRevision ActiveRevisionReconciler
 }
 
 func New(reader Reader, reporter Reporter, journal *Journal, verifier *fenceproof.Verifier, enrollments []Enrollment) (*Controller, error) {
@@ -100,6 +106,16 @@ func New(reader Reader, reporter Reporter, journal *Journal, verifier *fenceproo
 	}
 	return &Controller{reader: reader, reporter: reporter, journal: journal, verifier: verifier,
 		enrollments: config, now: time.Now}, nil
+}
+
+// WithActiveRevisionReconciler attaches effect reconciliation before polling.
+func (c *Controller) WithActiveRevisionReconciler(reconcile ActiveRevisionReconciler) (*Controller, error) {
+	if c == nil || reconcile == nil {
+		return nil, errors.New("active revision reconciliation requires a controller and an effect reconciler")
+	}
+	configured := *c
+	configured.activeRevision = reconcile
+	return &configured, nil
 }
 
 func targets(enrollment Enrollment) []store.FenceTarget {
@@ -170,6 +186,7 @@ type snapshot struct {
 	pair   pair
 	mode   string
 	policy *ioriv1.TrustedBuildState
+	target *ioriv1.ControllerTarget
 }
 
 func (s snapshot) policyDigest() (string, error) {
@@ -216,7 +233,7 @@ func (c *Controller) readTarget(ctx context.Context, enrollment Enrollment) (sna
 		return snapshot{}, errors.New("assignment controller requires an ordinary base admission policy")
 	}
 	return snapshot{pair: pair{Generation: target.GetGeneration(), Revision: revision, Digest: digest},
-		mode: target.GetMode(), policy: policy}, nil
+		mode: target.GetMode(), policy: policy, target: result}, nil
 }
 
 func (c *Controller) recheck(ctx context.Context, enrollment Enrollment, expected snapshot) error {
@@ -262,11 +279,18 @@ func (c *Controller) reconcile(ctx context.Context, enrollment Enrollment) (pair
 		if current.mode != activeMode {
 			return p, false, errRecoveryRequired
 		}
-		return p, false, nil
+		if c.activeRevision == nil || p.Revision == 0 {
+			return p, false, nil
+		}
+		fresh, err := c.readOpenTarget(ctx, enrollment, active)
+		if err != nil {
+			return p, false, err
+		}
+		return p, false, c.applyActiveRevision(ctx, enrollment, fresh)
 	}
 	if saved.Next == len(enrollment.Owners) {
-		err := c.confirmOpen(ctx, enrollment, active, saved)
-		return p, err == nil, err
+		completed, err := c.confirmOpen(ctx, enrollment, active, saved)
+		return p, completed, err
 	}
 	if len(saved.ReportBody) != 0 && !c.now().Before(saved.ExpiresAt) {
 		if saved.ReportStarted || saved.Next != 0 || saved.Attempted {
@@ -355,8 +379,8 @@ func (c *Controller) reconcile(ctx context.Context, enrollment Enrollment) (pair
 			return p, false, err
 		}
 	}
-	err = c.confirmOpen(ctx, enrollment, active, saved)
-	return p, err == nil, err
+	completed, err := c.confirmOpen(ctx, enrollment, active, saved)
+	return p, completed, err
 }
 
 func mayBeginCycle(current snapshot, saved *journalEntry) bool {
@@ -380,27 +404,55 @@ func mayBeginCycle(current snapshot, saved *journalEntry) bool {
 	return saved.NeedsReport && !saved.ReportStarted && !saved.Done && saved.Next == 0 && !saved.Attempted
 }
 
-func (c *Controller) confirmOpen(ctx context.Context, enrollment Enrollment, active snapshot, saved *journalEntry) error {
-	if err := c.recheck(ctx, enrollment, active); err != nil {
-		return err
+func (c *Controller) confirmOpen(ctx context.Context, enrollment Enrollment, active snapshot, saved *journalEntry) (bool, error) {
+	fresh, err := c.readOpenTarget(ctx, enrollment, active)
+	if err != nil {
+		return false, err
 	}
-	// Confirm the complete vector by exact active-pair readback. These owners
-	// report current open state, and their readbacks do not spend a proof.
-	// In particular, a restart can confirm an already opened vector after
-	// the barrier expired without issuing any new gate transition.
+	saved.Done = true
+	if err := c.journal.save(enrollment, saved); err != nil {
+		return false, err
+	}
+	return true, c.applyActiveRevision(ctx, enrollment, fresh)
+}
+
+func (c *Controller) readOpenTarget(ctx context.Context, enrollment Enrollment, active snapshot) (snapshot, error) {
+	if err := c.recheck(ctx, enrollment, active); err != nil {
+		return snapshot{}, err
+	}
+	// Readbacks do not spend a proof. A restart can read an already opened
+	// vector after the barrier expired, without replaying a gate transition.
 	for _, owner := range enrollment.Owners {
 		if err := owner.readOpen(ctx, active.pair); err != nil {
-			return err
+			return snapshot{}, err
 		}
 	}
-	if err := c.recheck(ctx, enrollment, active); err != nil {
-		return err
+	fresh, err := c.readTarget(ctx, enrollment)
+	if err != nil {
+		return snapshot{}, err
+	}
+	if fresh.mode != activeMode || fresh.pair != active.pair || !proto.Equal(fresh.policy, active.policy) ||
+		!proto.Equal(fresh.target.GetCurrent(), active.target.GetCurrent()) {
+		return snapshot{}, errTargetChanged
+	}
+	if err := ctx.Err(); err != nil {
+		return snapshot{}, err
+	}
+	return fresh, nil
+}
+
+func (c *Controller) applyActiveRevision(ctx context.Context, enrollment Enrollment, fresh snapshot) error {
+	if c.activeRevision == nil || fresh.pair.Revision == 0 {
+		return nil
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	saved.Done = true
-	return c.journal.save(enrollment, saved)
+	if fresh.target.GetCurrent().GetSpec() == nil {
+		return errTargetChanged
+	}
+	enrollment.Owners = slices.Clone(enrollment.Owners)
+	return c.activeRevision(ctx, proto.CloneOf(fresh.target), enrollment)
 }
 
 func (c *Controller) collect(ctx context.Context, enrollment Enrollment, current snapshot, entry *journalEntry) error {
