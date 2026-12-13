@@ -192,7 +192,7 @@ func (j *Journal) reconcileOrdinaryWorkload(ctx context.Context, p pair, binding
 		if changeDigest == "" {
 			return false, nil
 		}
-		receipt, err := owner.recoverOrdinaryWorkload(ctx, intent, commandID, changeDigest)
+		receipt, err := owner.recoverWorkload(ctx, intent.Pair, intent.ComponentID, commandID, changeDigest)
 		if err != nil || receipt == nil {
 			return false, err
 		}
@@ -204,7 +204,7 @@ func (j *Journal) reconcileOrdinaryWorkload(ctx context.Context, p pair, binding
 			return false, err
 		}
 	}
-	receipt, err := owner.executeOrdinaryWorkload(ctx, intent, commandID, changeDigest)
+	receipt, err := owner.executeWorkload(ctx, intent.Pair, intent.ComponentID, commandID, changeDigest)
 	if err != nil {
 		return false, err
 	}
@@ -245,14 +245,9 @@ func (j *Journal) frozenWorkloadPreview(path string, intent workloadIntent) (str
 // The record remains immutable for a pair. Advancing the authoritative pair
 // replaces the cursor for this slot and bounds the journal to one file per owner.
 func freezeWorkloadPreview(ctx context.Context, owner Owner, path string, intent workloadIntent) (string, error) {
-	request := action("preview", intent.Pair)
-	request.ComponentID = intent.ComponentID
-	digest, err := ownerCall[string](ctx, owner, request, "changeDigest")
+	digest, err := owner.previewWorkload(ctx, intent.Pair, intent.ComponentID)
 	if err != nil {
 		return "", err
-	}
-	if !digestPattern.MatchString(digest) {
-		return "", errOwnerResponse
 	}
 	raw, err := json.Marshal(workloadIntentRecord{Intent: intent, ChangeDigest: digest})
 	if err != nil || trustedfile.WritePrivate(path, raw) != nil {
@@ -305,12 +300,22 @@ func (r workloadReceipt) confirmed(id, digest string) error {
 	}
 }
 
-func (o Owner) executeOrdinaryWorkload(ctx context.Context, intent workloadIntent, id, digest string) (workloadReceipt, error) {
+func (o Owner) previewWorkload(ctx context.Context, p pair, component string) (string, error) {
+	request := action("preview", p)
+	request.ComponentID = component
+	digest, err := ownerCall[string](ctx, o, request, "changeDigest")
+	if err == nil && !digestPattern.MatchString(digest) {
+		return "", errOwnerResponse
+	}
+	return digest, err
+}
+
+func (o Owner) executeWorkload(ctx context.Context, p pair, component, id, digest string) (workloadReceipt, error) {
 	if err := ctx.Err(); err != nil {
 		return workloadReceipt{}, err
 	}
-	request := action("execute", intent.Pair)
-	request.ComponentID, request.CommandID, request.ChangeDigest = intent.ComponentID, id, digest
+	request := action("execute", p)
+	request.ComponentID, request.CommandID, request.ChangeDigest = component, id, digest
 	return ownerCall[workloadReceipt](ctx, o, request, "command")
 }
 
@@ -319,12 +324,12 @@ type workloadRecovery struct {
 	Command *workloadReceipt `json:"command,omitempty"`
 }
 
-func (o Owner) recoverOrdinaryWorkload(ctx context.Context, intent workloadIntent, id, digest string) (*workloadReceipt, error) {
+func (o Owner) recoverWorkload(ctx context.Context, p pair, component, id, digest string) (*workloadReceipt, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	request := action("recover", intent.Pair)
-	request.ComponentID, request.CommandID, request.ChangeDigest = intent.ComponentID, id, digest
+	request := action("recover", p)
+	request.ComponentID, request.CommandID, request.ChangeDigest = component, id, digest
 	result, err := ownerCall[workloadRecovery](ctx, o, request, "recovery")
 	if err != nil {
 		return nil, err

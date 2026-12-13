@@ -144,7 +144,7 @@ type fixture struct {
 	driftReport      bool
 }
 
-func newFixture(t *testing.T) *fixture {
+func newFixture(t *testing.T, additional ...store.FenceTarget) *fixture {
 	t.Helper()
 	f := &fixture{t: t, directory: t.TempDir(), enrollment: Enrollment{
 		Address: fenceproof.Address{AccountID: "test-account", ProjectID: "test-project",
@@ -155,8 +155,9 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	var keys []fenceproof.TrustedKey
-	for _, kind := range []string{"jobs", "routes", "workloads"} {
-		target := store.FenceTarget{Kind: kind, TargetID: "test-" + kind}
+	installed := append([]store.FenceTarget{{Kind: "jobs", TargetID: "test-jobs"},
+		{Kind: "routes", TargetID: "test-routes"}, {Kind: "workloads", TargetID: "test-workloads"}}, additional...)
+	for _, target := range installed {
 		pub, priv, err := ed25519.GenerateKey(nil)
 		if err != nil {
 			t.Fatal(err)
@@ -167,7 +168,7 @@ func newFixture(t *testing.T) *fixture {
 			t.Fatal(err)
 		}
 		scope := ownercontrol.Scope{InstallationID: "installed", ControllerID: "controller-1", Address: f.enrollment.Address, Target: target}
-		owner := &fakeOwner{t: t, target: target, signer: signer, addr: f.enrollment.Address, scope: scope,
+		owner := &fakeOwner{t: t, target: target, signer: signer, addr: f.enrollment.Address, scope: scope, targetCount: len(installed),
 			ready: time.Now().UTC().Truncate(time.Millisecond).Add(-time.Second), now: time.Now}
 		f.owners = append(f.owners, owner)
 		f.enrollment.Owners = append(f.enrollment.Owners, Owner{Scope: scope, Transport: owner})
@@ -289,6 +290,7 @@ func (f *fixture) ReportAssignmentBarrier(_ context.Context, request *ioriv1.Rep
 type fakeOwner struct {
 	t                       *testing.T
 	target                  store.FenceTarget
+	targetCount             int
 	scope                   ownercontrol.Scope
 	addr                    fenceproof.Address
 	signer                  *fenceproof.Signer
@@ -415,14 +417,14 @@ func (f *fakeOwner) PostStatus(_ context.Context, raw []byte) ([]byte, int, erro
 		}
 		return reply("proof", proof{Target: f.target, Mechanism: "fenced_at_owner", EvidenceRef: ref, Attestation: signed})
 	case "open", "open-gate":
-		if len(request.Proofs) != 3 || f.open {
+		if len(request.Proofs) != f.targetCount || f.open {
 			f.t.Fatal("open submitted an incomplete bundle or repeated an accepted opening")
 		}
 		f.openWrites++
 		if f.target.Kind == "workloads" {
 			var fields map[string]json.RawMessage
 			if json.Unmarshal(payload, &fields) != nil || len(fields) != 6 || fields["pair"] != nil ||
-				request.ExpectedSequence == nil || *request.ExpectedSequence != f.sequence || len(request.Targets) != 3 {
+				request.ExpectedSequence == nil || *request.ExpectedSequence != f.sequence || len(request.Targets) != f.targetCount {
 				f.t.Fatalf("bad workload open wire %s", raw)
 			}
 			f.state, f.sequence = "opening", f.sequence+1

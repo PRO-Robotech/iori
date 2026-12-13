@@ -40,10 +40,11 @@ var (
 // Enrollment pins one complete inventory to a single installed environment.
 // Binding identifies the Iori and owner endpoints and installed Job capabilities.
 type Enrollment struct {
-	Address        fenceproof.Address
-	Binding        string
-	Owners         []Owner
-	ActiveRevision ActiveRevisionReconciler
+	Address         fenceproof.Address
+	Binding         string
+	Owners          []Owner
+	ActiveRevision  ActiveRevisionReconciler
+	RoutedBootstrap *RoutedBootstrap
 	// StatusReporter submits observations for the explicitly enrolled Job
 	// cycle over the private Iori connection.
 	StatusReporter StatusReporter
@@ -114,6 +115,14 @@ func New(reader Reader, reporter Reporter, journal *Journal, verifier *fenceproo
 				}
 				components[component] = true
 			}
+		}
+		if enrollment.RoutedBootstrap != nil {
+			bootstrap := *enrollment.RoutedBootstrap
+			bootstrap.Slots = slices.Clone(bootstrap.Slots)
+			if _, err := bootstrap.installed(enrollment); err != nil {
+				return nil, err
+			}
+			enrollment.RoutedBootstrap = &bootstrap
 		}
 		if _, err := installedJobOwners(enrollment); err != nil {
 			return nil, err
@@ -436,7 +445,7 @@ func (c *Controller) readOpenTarget(ctx context.Context, enrollment Enrollment, 
 		return snapshot{}, err
 	}
 	if err := readOpenOwners(ctx, enrollment, active.pair); err != nil {
-		if !resume || enrollment.RecoverWorkloads == nil {
+		if !resume || (enrollment.RecoverWorkloads == nil && enrollment.RoutedBootstrap == nil) {
 			return snapshot{}, err
 		}
 		fresh, readErr := c.readSameActiveRevision(ctx, enrollment, active)
@@ -444,15 +453,22 @@ func (c *Controller) readOpenTarget(ctx context.Context, enrollment Enrollment, 
 			return snapshot{}, readErr
 		}
 		enrollment.Owners = slices.Clone(enrollment.Owners)
-		found, recoveryErr := enrollment.RecoverWorkloads(ctx, proto.CloneOf(fresh.target), enrollment)
-		if recoveryErr != nil {
-			return snapshot{}, recoveryErr
+		found, routedErr := c.journal.recoverRoutedBootstrap(ctx, fresh.target, enrollment)
+		if !found && enrollment.RecoverWorkloads != nil {
+			var recoveryErr error
+			found, recoveryErr = enrollment.RecoverWorkloads(ctx, proto.CloneOf(fresh.target), enrollment)
+			if recoveryErr != nil {
+				return snapshot{}, errors.Join(routedErr, recoveryErr)
+			}
 		}
 		if !found {
+			if routedErr != nil {
+				return snapshot{}, routedErr
+			}
 			return snapshot{}, err
 		}
 		if err := readOpenOwners(ctx, enrollment, fresh.pair); err != nil {
-			return snapshot{}, err
+			return snapshot{}, errors.Join(routedErr, err)
 		}
 	}
 	return c.readSameActiveRevision(ctx, enrollment, active)
@@ -488,7 +504,7 @@ func (c *Controller) readSameActiveRevision(ctx context.Context, enrollment Enro
 }
 
 func (e Enrollment) hasActiveEffects() bool {
-	return e.ActiveRevision != nil || slices.ContainsFunc(e.Owners, func(owner Owner) bool {
+	return e.ActiveRevision != nil || e.RoutedBootstrap != nil || slices.ContainsFunc(e.Owners, func(owner Owner) bool {
 		return owner.JobComponentID != ""
 	})
 }
@@ -512,8 +528,9 @@ func (c *Controller) applyActiveRevision(ctx context.Context, enrollment Enrollm
 		enrollment.Owners = slices.Clone(enrollment.Owners)
 		workloadErr = enrollment.ActiveRevision(ctx, proto.CloneOf(fresh.target), enrollment)
 	}
+	routedErr := c.journal.reconcileRoutedBootstrap(ctx, fresh.target, enrollment, c.now)
 	reportErr := c.reportJobObservations(ctx, enrollment, fresh, outcomes)
-	return errors.Join(jobErr, workloadErr, reportErr)
+	return errors.Join(jobErr, workloadErr, routedErr, reportErr)
 }
 
 func (c *Controller) collect(ctx context.Context, enrollment Enrollment, current snapshot, entry *journalEntry) error {

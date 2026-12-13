@@ -17,6 +17,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/rolloutbridge"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/pkg/controllerclient"
 )
@@ -41,8 +42,19 @@ type assignmentControllerIori struct {
 }
 
 type assignmentControllerEnvironment struct {
-	Address fenceproof.Address          `json:"address"`
-	Owners  []assignmentControllerOwner `json:"owners"`
+	Address         fenceproof.Address          `json:"address"`
+	Owners          []assignmentControllerOwner `json:"owners"`
+	RoutedBootstrap *assignmentControllerRouted `json:"routedBootstrap,omitempty"`
+}
+
+type assignmentControllerRouted struct {
+	ComponentID       string                                     `json:"componentId"`
+	RouteTargetID     string                                     `json:"routeTargetId"`
+	RouteID           string                                     `json:"routeId"`
+	RouteVersion      string                                     `json:"routeVersion"`
+	Slots             []assignmentcontroller.RoutedBootstrapSlot `json:"slots"`
+	BootstrapTargetID string                                     `json:"bootstrapTargetId"`
+	Sampler           ReadOwner                                  `json:"sampler"`
 }
 
 type assignmentControllerOwner struct {
@@ -160,10 +172,9 @@ func (cfg assignmentControllerConfig) loadEnrollments(iori controllerEndpointPin
 			if err != nil {
 				return nil, err
 			}
-			if origins[pin.Origin] || identities[pin.PeerURI] || identities[pin.ClientURI] {
+			if !claimControllerEndpoint(pin, origins, identities) {
 				return nil, errors.New("effect owners require distinct pinned endpoints and mTLS identities")
 			}
-			origins[pin.Origin], identities[pin.PeerURI], identities[pin.ClientURI] = true, true, true
 			trust.Path, trust.RequestLimit, trust.ResponseLimit = ownercontrol.Path, 4<<20, 4<<20
 			client, err := ownerhttp.New(trust)
 			if err != nil {
@@ -188,9 +199,40 @@ func (cfg assignmentControllerConfig) loadEnrollments(iori controllerEndpointPin
 			return nil, err
 		}
 		enrollment.Binding = fmt.Sprintf("sha256:%x", sha256.Sum256(binding))
+		if routed := env.RoutedBootstrap; routed != nil {
+			trust, pin, err := loadControllerEndpoint(routed.Sampler, min(cfg.Timeout.Value(), 3*time.Second))
+			if err != nil {
+				return nil, err
+			}
+			if !claimControllerEndpoint(pin, origins, identities) {
+				return nil, errors.New("routed sampler requires a distinct pinned endpoint and mTLS identities")
+			}
+			sampler, err := rolloutbridge.NewSampleClient(trust)
+			if err != nil {
+				return nil, err
+			}
+			encoded, err := json.Marshal(pin)
+			if err != nil {
+				return nil, err
+			}
+			enrollment.RoutedBootstrap = &assignmentcontroller.RoutedBootstrap{
+				RoutedBootstrapSettings: assignmentcontroller.RoutedBootstrapSettings{ComponentID: routed.ComponentID,
+					RouteTargetID: routed.RouteTargetID, RouteID: routed.RouteID, RouteVersion: routed.RouteVersion,
+					Slots: routed.Slots, BootstrapTargetID: routed.BootstrapTargetID},
+				Sampler: sampler, SamplerBinding: fmt.Sprintf("sha256:%x", sha256.Sum256(encoded)),
+			}
+		}
 		result = append(result, enrollment)
 	}
 	return result, nil
+}
+
+func claimControllerEndpoint(pin controllerEndpointPin, origins, identities map[string]bool) bool {
+	if origins[pin.Origin] || identities[pin.PeerURI] || identities[pin.ClientURI] {
+		return false
+	}
+	origins[pin.Origin], identities[pin.PeerURI], identities[pin.ClientURI] = true, true, true
+	return true
 }
 
 func loadControllerEndpoint(endpoint ReadOwner, budget time.Duration) (ownerhttp.Config, controllerEndpointPin, error) {

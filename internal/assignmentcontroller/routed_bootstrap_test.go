@@ -1,0 +1,349 @@
+//go:build unix
+
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package assignmentcontroller
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/PRO-Robotech/iori/internal/ownercontrol"
+	"github.com/PRO-Robotech/iori/internal/rolloutsampler"
+	"github.com/PRO-Robotech/iori/internal/routeledger"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+func TestRoutedBootstrapConfirmsFirstPoolAfterLostReplies(t *testing.T) {
+	f := newRoutedFixture(t)
+	for _, action := range []string{"enable-rollout", "reserve-slot", "execute"} {
+		f.lose = action
+		f.restart()
+		f.poll(errTransportLost)
+	}
+	if f.dispatches != 1 || !f.pending || f.slot().Edit == nil || f.slot().Result != "" {
+		t.Fatal("execute did not leave one exact pending native command")
+	}
+	f.nativeUnknown = true
+	f.restart()
+	f.poll(errWorkloadUnsettled)
+	if f.dispatches != 1 || !f.pending || f.sampleCalls != 0 || f.slot().Result != "" {
+		t.Fatal("unknown native outcome reached a write, settlement or sampling")
+	}
+	f.nativeUnknown = false
+	f.closeAfterRecover = true
+	f.restart()
+	f.pollGateConflict("test-jobs read_open: HTTP 409")
+	if f.pending || f.dispatches != 1 || f.sampleCalls != 0 || f.slot().Result != "" {
+		t.Fatal("successful recovery bypassed the full owner gate readback")
+	}
+	f.owners[0].open = true
+	f.lose = "settle-slot"
+	f.restart()
+	f.poll(errTransportLost)
+	if f.slot().Result != routeledger.SlotApplied || f.sampleCalls != 0 {
+		t.Fatal("settlement did not reach the independent owner, or sampled before readback")
+	}
+	f.lose = "publish-pool"
+	f.restart()
+	f.poll(errTransportLost)
+	if f.pool == "" || f.edge != 2 || f.sampleCalls != 1 || len(f.publishBodies) != 1 {
+		t.Fatal("publish did not reach the authoritative route owner exactly once")
+	}
+	f.restart()
+	f.pollQuietly()
+	if f.committedPhase() != publishedRoutedPool || f.dispatches != 1 || f.previews != 1 ||
+		f.sampleCalls != 1 || len(f.publishBodies) != 1 || len(f.reports) != 1 {
+		t.Fatal("restart repeated an already confirmed effect or failed to confirm the pool")
+	}
+}
+
+func TestRoutedBootstrapNeverReplacesAnAttemptedExpiredSample(t *testing.T) {
+	f := newRoutedFixture(t)
+	f.skipPublish = true
+	f.lose = "publish-pool"
+	f.poll(errTransportLost)
+	f.restart()
+	f.controller.now = func() time.Time { return time.Now().Add(time.Minute) }
+	f.poll(errRoutedPoolUnknown)
+	if f.sampleCalls != 1 || len(f.publishBodies) != 2 || !bytes.Equal(f.publishBodies[0], f.publishBodies[1]) ||
+		f.committedPhase() != attemptedRoutedPool || f.dispatches != 1 || f.pool != "" {
+		t.Fatal("an ambiguous expired attempt did not preserve all exact publication fields")
+	}
+}
+
+func TestRoutedBootstrapWaitsForAllReadyAndRejectsForeignSlot(t *testing.T) {
+	f := newRoutedFixture(t)
+	f.observedIDs = []string{"pod-1"}
+	f.poll(errRoutedSample)
+	if len(f.publishBodies) != 0 || f.committedPhase() != sampleRoutedSlot {
+		t.Fatal("a partial Ready set reached the route owner")
+	}
+	f.restart()
+	f.observedIDs = []string{"pod-1", "pod-2"}
+	f.slots[1].DeploymentUID = "replacement-deployment"
+	f.poll(errOwnerResponse)
+	if f.sampleCalls != 1 || len(f.publishBodies) != 0 {
+		t.Fatal("routed publication ignored the installed standby Deployment UID")
+	}
+	f.restart()
+	f.slots[1].DeploymentUID = "deployment-b"
+	f.pollQuietly()
+	if f.sampleCalls != 2 || f.dispatches != 1 || f.committedPhase() != publishedRoutedPool {
+		t.Fatal("valid full observation did not publish from the already applied slot")
+	}
+}
+
+func TestRoutedBootstrapRejectsACompetingPoolAfterRestart(t *testing.T) {
+	f := newRoutedFixture(t)
+	f.skipPublish = true
+	f.lose = "publish-pool"
+	f.poll(errTransportLost)
+	f.edge, f.pool = 2, "foreign-pool-command"
+	*f.slot().Accepting = true
+	f.restart()
+	f.poll(errRoutedState)
+	if f.committedPhase() != attemptedRoutedPool || len(f.publishBodies) != 1 || f.sampleCalls != 1 {
+		t.Fatal("a competing pool replaced or confirmed the controller's exact frozen attempt")
+	}
+}
+
+func TestRoutedBootstrapJournalBindsTheInstalledSampler(t *testing.T) {
+	f := newRoutedFixture(t)
+	f.skipPublish = true
+	f.lose = "publish-pool"
+	f.poll(errTransportLost)
+	f.enrollment.RoutedBootstrap.SamplerBinding = testWorkloadDigest("b")
+	f.restart()
+	f.poll(errRecoveryRequired)
+	if len(f.publishBodies) != 1 || f.sampleCalls != 1 || f.dispatches != 1 {
+		t.Fatal("reopening with a different sampler pin replayed or replaced a frozen effect")
+	}
+}
+
+type routedFixture struct {
+	*fixture
+	settings          RoutedBootstrapSettings
+	slots             []rolloutSlot
+	edge              int64
+	pool              string
+	registered        bool
+	lose              string
+	pending           bool
+	nativeUnknown     bool
+	closeAfterRecover bool
+	skipPublish       bool
+	previews          int
+	dispatches        int
+	sampleCalls       int
+	observedIDs       []string
+	observation       rolloutsampler.Observation
+	publishBodies     [][]byte
+}
+
+func newRoutedFixture(t *testing.T) *routedFixture {
+	t.Helper()
+	f := newFixture(t, store.FenceTarget{Kind: "workloads", TargetID: "test-workloads-next"})
+	settings := RoutedBootstrapSettings{ComponentID: "routed", RouteTargetID: f.owners[1].target.TargetID,
+		RouteID: "public-route", RouteVersion: "v1", BootstrapTargetID: f.owners[2].target.TargetID,
+		Slots: []RoutedBootstrapSlot{
+			{TargetID: f.owners[2].target.TargetID, ClusterID: "cluster", NamespaceUID: "account-namespace", DeploymentUID: "deployment-a"},
+			{TargetID: f.owners[3].target.TargetID, ClusterID: "cluster", NamespaceUID: "account-namespace", DeploymentUID: "deployment-b"},
+		}}
+	routed := &routedFixture{fixture: f, settings: settings, edge: 1, observedIDs: []string{"pod-1", "pod-2"}}
+	for _, physical := range settings.Slots {
+		routed.slots = append(routed.slots, rolloutSlot{routedSlot: routedSlot{RoutedBootstrapSlot: physical}, Accepting: new(bool)})
+	}
+	image := "registry.example/workload@sha256:" + strings.Repeat("a", 64)
+	declaration := ordinaryWorkloadFixture{t: t, target: f.live}
+	declaration.setDeclaration(&ioriv1.ApplicationSpec{SchemaVersion: "1", Components: []*ioriv1.ComponentSpec{
+		{ComponentId: "routed", Kind: "web", Image: image, Replicas: proto.Int32(2),
+			Route: &ioriv1.ExternalRef{Id: settings.RouteID, Version: settings.RouteVersion}, ContainerPort: proto.Int32(8080),
+			ReadinessProbe: &ioriv1.Probe{Path: "/ready", Port: 8080}},
+	}})
+	f.enrollment.RoutedBootstrap = &RoutedBootstrap{RoutedBootstrapSettings: settings, Sampler: routed, SamplerBinding: testWorkloadDigest("a")}
+	f.enrollment.Owners[1].Transport = ordinaryOwnerTransportFunc(routed.routeControl)
+	f.enrollment.Owners[2].Transport = ordinaryOwnerTransportFunc(routed.workloadControl)
+	f.restart()
+	return routed
+}
+
+func (f *routedFixture) slot() *rolloutSlot { return &f.slots[0] }
+
+func (f *routedFixture) pollQuietly() {
+	f.t.Helper()
+	f.controller.Poll(f.t.Context(), func(event Event) { f.t.Fatalf("unexpected poll event %+v", event) })
+}
+
+func (f *routedFixture) committedPhase() routedPhase {
+	f.t.Helper()
+	b, intent, err := selectRoutedBootstrap(f.live, f.enrollment)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	entry, err := f.journal.loadRouted(b, intent)
+	if err != nil || entry == nil {
+		f.t.Fatalf("cannot read durable routed state %v", err)
+	}
+	return entry.Phase
+}
+
+func (f *routedFixture) routeControl(ctx context.Context, raw []byte) ([]byte, int, error) {
+	f.t.Helper()
+	owner := f.owners[1]
+	request := f.request(raw, owner)
+	reply := map[string]any{"version": 1, "action": request.Action}
+	switch request.Action {
+	case "enable-rollout":
+		for _, enrolled := range f.owners {
+			if !enrolled.open {
+				f.t.Fatal("enabled the route before the full gate vector was open")
+			}
+		}
+		f.registered = true
+	case "read-rollout":
+		if !f.registered || !owner.open {
+			return nil, http.StatusConflict, nil
+		}
+		reply["gate"] = gate{Pair: owner.pair, Open: &owner.open, EdgeVersion: f.edge}
+		reply["rollout"] = routeRollout{PoolCommandID: f.pool, Slots: f.slots}
+	case "reserve-slot":
+		if f.committedPhase() != reserveRoutedSlot || request.PreviousEpoch == nil || *request.PreviousEpoch != 0 ||
+			request.TargetID != f.settings.BootstrapTargetID || !f.slot().virgin() || request.ChangeDigest != testWorkloadDigest("c") {
+			f.t.Fatalf("reserve without a frozen exact intent: %+v", request)
+		}
+		f.slot().Epoch = 1
+		f.slot().Edit = &routedSlotEdit{Pair: *request.Pair, ControllerID: owner.scope.ControllerID,
+			CommandID: request.CommandID, ChangeDigest: request.ChangeDigest}
+		reply["slot"] = f.slot().routedSlot
+	case "settle-slot":
+		if f.committedPhase() != settleRoutedSlot || request.Epoch != 1 || !f.exactSlotRequest(request) || f.pending || f.dispatches != 1 {
+			f.t.Fatalf("settle without authoritative workload confirmation: %+v", request)
+		}
+		f.slot().Result = routeledger.SlotApplied
+		f.slot().SettledAt = f.owners[2].now().UTC().Format(ownerTimeLayout)
+	case "read-slot":
+		if request.TargetID != f.settings.BootstrapTargetID {
+			f.t.Fatalf("read the incorrect physical slot: %+v", request)
+		}
+		reply["slot"] = f.slot().routedSlot
+	case "publish-pool":
+		f.publishBodies = append(f.publishBodies, bytes.Clone(raw))
+		if f.committedPhase() != attemptedRoutedPool || f.slot().Result != routeledger.SlotApplied ||
+			request.ExpectedEdge != 1 || !slices.Equal(request.InstanceIDs, f.observation.Selection.InstanceIDs) ||
+			request.ObservedAt != f.observation.Selection.ObservedAt.Format(ownerTimeLayout) || request.CommandID == f.slot().Edit.CommandID {
+			f.t.Fatalf("publish without the exact full observation or its durable intent: %+v", request)
+		}
+		if !f.skipPublish {
+			f.pool, f.edge = request.CommandID, 2
+			*f.slot().Accepting = true
+		}
+		if f.lose == "" && f.skipPublish {
+			return nil, http.StatusConflict, nil
+		}
+		reply["edgeVersion"] = "2"
+	default:
+		return owner.PostStatus(ctx, raw)
+	}
+	if f.lose == request.Action {
+		f.lose = ""
+		return nil, 0, errTransportLost
+	}
+	response, err := ownercontrol.Wrap(owner.scope, reply)
+	return response, http.StatusOK, err
+}
+
+func (f *routedFixture) workloadControl(ctx context.Context, raw []byte) ([]byte, int, error) {
+	f.t.Helper()
+	owner := f.owners[2]
+	request := f.request(raw, owner)
+	reply := map[string]any{"version": 1, "action": request.Action, "componentId": request.ComponentID, "pair": request.Pair}
+	if request.Action == "measure" && f.pending {
+		return nil, http.StatusServiceUnavailable, nil
+	}
+	switch request.Action {
+	case "preview":
+		if !f.slot().virgin() || *f.slot().Accepting || f.slot().InFlight != 0 {
+			f.t.Fatal("preview on a non-virgin or accepting slot")
+		}
+		f.previews++
+		reply["changeDigest"] = testWorkloadDigest("c")
+	case "execute", "recover":
+		if !f.exactSlotRequest(request) || f.committedPhase() != executeRoutedWorkload || f.slot().Result != "" {
+			f.t.Fatalf("workload called without the exact pending slot: %+v", request)
+		}
+		command := workloadReceipt{ID: request.CommandID, ChangeDigest: request.ChangeDigest, State: workloadfence.Committed}
+		if request.Action == "execute" {
+			f.dispatches++
+			reply["command"] = command
+			if f.lose == "execute" {
+				f.lose = ""
+				f.pending = true
+				return nil, 0, errTransportLost
+			}
+		} else {
+			if f.nativeUnknown {
+				return nil, 0, errWorkloadUnsettled
+			}
+			f.pending = false
+			recovery := workloadRecovery{Found: f.dispatches != 0}
+			if recovery.Found {
+				recovery.Command = &command
+				if f.closeAfterRecover {
+					f.owners[0].open = false
+				}
+			}
+			reply["recovery"] = recovery
+		}
+	default:
+		return owner.PostStatus(ctx, raw)
+	}
+	if request.ComponentID != f.settings.ComponentID {
+		f.t.Fatal("incorrect component on the physical workload endpoint")
+	}
+	response, err := ownercontrol.Wrap(owner.scope, reply)
+	return response, http.StatusOK, err
+}
+
+func (f *routedFixture) request(raw []byte, owner *fakeOwner) ownerRequest {
+	f.t.Helper()
+	payload, err := ownercontrol.Unwrap(raw, owner.scope)
+	var r ownerRequest
+	if err != nil || json.Unmarshal(payload, &r) != nil || r.Version != 1 {
+		f.t.Fatalf("invalid scoped owner request: %v", err)
+	}
+	return r
+}
+
+func (f *routedFixture) exactSlotRequest(r ownerRequest) bool {
+	e := f.slot().Edit
+	return e != nil && r.Pair != nil && e.Pair == *r.Pair && e.CommandID == r.CommandID && e.ChangeDigest == r.ChangeDigest
+}
+
+func (f *routedFixture) Sample(_ context.Context, scope routeledger.Scope, target string, request rolloutsampler.Request) (rolloutsampler.Observation, error) {
+	f.t.Helper()
+	b, _, err := selectRoutedBootstrap(f.live, f.enrollment)
+	e := f.slot().Edit
+	if err != nil || b.scope != scope || target != f.settings.BootstrapTargetID || request.Replicas != 2 ||
+		!slices.Equal(request.ProtectedTargets, targets(f.enrollment)) || e == nil || f.slot().Result != routeledger.SlotApplied ||
+		request.Fence != (routeledger.Fence{Generation: e.Pair.Generation, Revision: e.Pair.Revision,
+			ControllerID: e.ControllerID, TargetsDigest: e.Pair.Digest}) {
+		return rolloutsampler.Observation{}, errors.New("sample escaped the exact confirmed slot scope")
+	}
+	f.sampleCalls++
+	f.observation = rolloutsampler.Observation{SnapshotID: "independent-snapshot",
+		Selection: routeledger.PoolSelection{ObservedAt: time.Now().UTC().Truncate(time.Millisecond), InstanceIDs: f.observedIDs}}
+	return f.observation, nil
+}

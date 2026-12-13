@@ -81,6 +81,11 @@ type ownerRequest struct {
 	RunKey           string              `json:"runKey,omitempty"`
 	DefinitionDigest string              `json:"definitionDigest,omitempty"`
 	Open             *bool               `json:"open,omitempty"`
+	TargetID         string              `json:"targetId,omitempty"`
+	PreviousEpoch    *int64              `json:"previousEpoch,string,omitempty"`
+	Epoch            int64               `json:"epoch,string,omitempty"`
+	ExpectedEdge     int64               `json:"expectedEdgeVersion,string,omitempty"`
+	InstanceIDs      []string            `json:"instanceIds,omitempty"`
 }
 
 func action(name string, p pair) ownerRequest {
@@ -89,35 +94,52 @@ func action(name string, p pair) ownerRequest {
 
 func ownerCall[T any](ctx context.Context, owner Owner, request ownerRequest, field string) (T, error) {
 	var reply T
-	body, err := ownercontrol.Wrap(owner.Scope, request)
+	fields, err := owner.call(ctx, request)
 	if err != nil {
 		return reply, err
 	}
-	raw, status, err := owner.Transport.PostStatus(ctx, body)
+	if !ownerReplyScope(fields, owner, request) || !jwsv1.DecodeCanonical(fields[field], &reply) {
+		return reply, owner.replyError(request, errOwnerResponse)
+	}
+	return reply, nil
+}
+
+func (o Owner) call(ctx context.Context, request ownerRequest) (map[string]json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	body, err := ownercontrol.Wrap(o.Scope, request)
 	if err != nil {
-		return reply, fmt.Errorf("%s %s: %w", owner.Target.TargetID, request.Action, err)
+		return nil, err
+	}
+	raw, status, err := o.Transport.PostStatus(ctx, body)
+	if err != nil {
+		return nil, o.replyError(request, err)
 	}
 	if status != http.StatusOK {
-		return reply, fmt.Errorf("%s %s: HTTP %d", owner.Target.TargetID, request.Action, status)
+		return nil, fmt.Errorf("%s %s: HTTP %d", o.Target.TargetID, request.Action, status)
 	}
-	payload, err := ownercontrol.Unwrap(raw, owner.Scope)
+	payload, err := ownercontrol.Unwrap(raw, o.Scope)
 	if err != nil {
-		return reply, fmt.Errorf("%s %s: %w", owner.Target.TargetID, request.Action, err)
+		return nil, o.replyError(request, err)
 	}
 	canonical, err := jcs.Transform(payload)
 	if err != nil {
-		return reply, errOwnerResponse
+		return nil, errOwnerResponse
 	}
 	var fields map[string]json.RawMessage
 	var version int
 	var gotAction string
-	if json.Unmarshal(canonical, &fields) != nil || !ownerReplyScope(fields, owner, request) ||
+	if json.Unmarshal(canonical, &fields) != nil ||
 		json.Unmarshal(fields["version"], &version) != nil || version != 1 ||
-		json.Unmarshal(fields["action"], &gotAction) != nil || gotAction != request.Action ||
-		!jwsv1.DecodeCanonical(fields[field], &reply) {
-		return reply, fmt.Errorf("%s %s: %w", owner.Target.TargetID, request.Action, errOwnerResponse)
+		json.Unmarshal(fields["action"], &gotAction) != nil || gotAction != request.Action {
+		return nil, o.replyError(request, errOwnerResponse)
 	}
-	return reply, nil
+	return fields, nil
+}
+
+func (o Owner) replyError(request ownerRequest, err error) error {
+	return fmt.Errorf("%s %s: %w", o.Target.TargetID, request.Action, err)
 }
 
 func ownerReplyScope(fields map[string]json.RawMessage, owner Owner, request ownerRequest) bool {

@@ -33,6 +33,7 @@ type Journal struct {
 	directory     string
 	lock          *os.File
 	workloads     sync.Mutex
+	routed        sync.Mutex
 	statusReports sync.Mutex
 }
 
