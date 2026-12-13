@@ -143,8 +143,14 @@ func readPodCreateAudit(raw []byte, namespace string, subject podCreateAuditSubj
 	}
 	// A generated-name collision can leave the first attempt's unscoped
 	// annotation in the final audit event. Prefer the persisted Pod's UID key.
-	if (subject.requireScopedDigest && len(scoped) == 0) ||
-		(len(scoped) != 0 && json.Unmarshal(scoped, &audit.digest) != nil) || !podShapeDigest.MatchString(audit.digest) {
+	if len(scoped) != 0 {
+		var digest *string
+		if json.Unmarshal(scoped, &digest) != nil || digest == nil {
+			return podCreateAudit{}, ErrInvalidPodCreateAudit
+		}
+		audit.digest = *digest
+	}
+	if (subject.requireScopedDigest && len(scoped) == 0) || !podShapeDigest.MatchString(audit.digest) {
 		return podCreateAudit{}, ErrInvalidPodCreateAudit
 	}
 	return audit, nil
