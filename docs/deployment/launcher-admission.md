@@ -53,6 +53,8 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-launch-admission --t
 
 Следующая команда берёт перечень namespace из защищённого профиля и создаёт две конфигурации webhook. При пустом `vaultAgentImage` webhook проверяет все Pod в этих namespace. В смешанном профиле он выбирает Pod с launcher и одним из признаков доставки. Подбор учитывает проекцию `vault-auth`, аннотацию инъекции, аннотацию прямой доставки или первый аргумент `--value-file`. Валидатор также проверяет предыдущий Pod при обновлении. Имена объектов в примере относятся к одному профилю площадки. [Подбор и повторный вызов Kubernetes](https://v1-34.docs.kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#matching-requests-matchconditions)
 
+Профиль с `jobPodRegistrations` связывает каждую утверждённую пару `namespace` и `jobName` с приватным владельцем Job. Установите отдельный клиентский сертификат регистрации и закрепите URI владельца в `connection`. Включайте профиль после установки принимающего владельца и проверки совпадения настроек на всех API server и репликах webhook. Для такого профиля валидатор объявляет `NoneOnDryRun`, охватывает все CREATE в выбранных namespace и ждёт подтверждения журнала перед Allow. Мутатор объявляет `None`. Оба webhook сохраняют `failurePolicy: Fail`.
+
 ```bash
 python3 - "$IORI_NAMESPACE" launch-admission.json "$IORI_ADMISSION_SERVER_CA" <<'PY' > launch-admission-webhooks.json
 import base64
@@ -64,6 +66,9 @@ service_namespace, profile_path, ca_path = sys.argv[1:]
 configuration = json.loads(Path(profile_path).read_text())
 namespaces = configuration["namespaces"]
 direct_only = not configuration.get("vaultAgentImage")
+register_job_pods = bool(configuration.get("jobPodRegistrations"))
+if register_job_pods and not direct_only:
+    raise SystemExit("Job Pod registration requires a direct-only profile")
 ca_bundle = base64.b64encode(Path(ca_path).read_bytes()).decode("ascii")
 items = []
 for mode in ("mutate", "validate"):
@@ -83,7 +88,8 @@ for mode in ("mutate", "validate"):
         match = f"({match}) || ({profile.format(obj='oldObject')})"
     webhook = {
         "name": f"{mode}.launcher.iori.example",
-        "admissionReviewVersions": ["v1"], "sideEffects": "None",
+        "admissionReviewVersions": ["v1"],
+        "sideEffects": "NoneOnDryRun" if register_job_pods and not mutating else "None",
         "failurePolicy": "Fail", "matchPolicy": "Exact", "timeoutSeconds": 3,
         "clientConfig": {
             "service": {"name": "iori-launch-admission", "namespace": service_namespace, "path": "/" + mode},

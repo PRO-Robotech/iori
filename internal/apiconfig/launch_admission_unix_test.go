@@ -108,6 +108,64 @@ func TestLaunchAdmissionLoadsDirectOnlyProfile(t *testing.T) {
 	}
 }
 
+func TestLaunchAdmissionRequiresAnExactRegistrationOwnerForEachJob(t *testing.T) {
+	dir := protectedFixtureDir(t)
+	ca, key := writeTLSFiles(t, dir)
+	const listenerPeer = "spiffe://fixture.test/installation/launcher-webhook"
+	const caller = "spiffe://fixture.test/installation/kube-apiserver"
+	const outboundPeer = "spiffe://fixture.test/installation/launcher-registration"
+	const ownerPeer = "spiffe://fixture.test/installation/job-effect-owner"
+	listener := effectTestCertificate(t, dir, ca, key, "launcher", listenerPeer, x509.ExtKeyUsageServerAuth, 7)
+	outbound := effectTestCertificate(t, dir, ca, key, "outbound", outboundPeer, x509.ExtKeyUsageClientAuth, 8)
+	digest := "sha256:" + strings.Repeat("a", 64)
+	job := "iori-job-" + strings.Repeat("a", 52)
+	approval := launchadmission.DirectApproval{
+		Namespace: "fixture-account", ServiceAccount: "iap-0123456789abcdefg", ProfileID: "approved",
+		ProfileDigest: digest, LaunchPlanDigest: digest, AssignmentGeneration: "1", Revision: "5",
+		ConfigMap: "delivery.approved", MaterialDigest: digest, SubjectTokenAudience: "kaname:workload",
+		FederationTokenAudience: "https://kaname.test/federation", VaultAudience: "https://vault.test",
+		RuntimeClassName: "iori-protected", RunAsUser: 65532, RunAsGroup: 65532,
+		ApplicationImage: "registry.fixture.test/tenant/worker@" + digest,
+		ApplicationArgs:  []string{"--value-file", "SECRET=1:" + workloaddelivery.OutputDirectory + "/value.json", "--", "/app"},
+		Job: &launchadmission.DirectJobApproval{Name: job,
+			Creator: "system:serviceaccount:kube-system:job-controller", CreatorUID: "native-job-controller"},
+	}
+	connection := ReadOwner{Origin: "https://127.0.0.1:8443", PeerURI: ownerPeer, TLS: outbound}
+	route := launchJobPodRegistration{Namespace: approval.Namespace, JobName: job, Connection: connection}
+	for _, test := range []struct {
+		name  string
+		alter func(*launchAdmissionConfiguration)
+	}{
+		{name: "exact route"},
+		{name: "unapproved Job", alter: func(c *launchAdmissionConfiguration) { c.JobPodRegistrations[0].JobName += "0" }},
+		{name: "duplicate owner", alter: func(c *launchAdmissionConfiguration) {
+			c.JobPodRegistrations = append(c.JobPodRegistrations, route)
+		}},
+		{name: "same caller on both sides", alter: func(c *launchAdmissionConfiguration) { c.CallerURI = outboundPeer }},
+		{name: "owner distinct from launcher listener", alter: func(c *launchAdmissionConfiguration) {
+			c.JobPodRegistrations[0].Connection.PeerURI = listenerPeer
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := launchAdmissionConfiguration{Version: 1, CallerURI: caller,
+				Listen:     ControllerListener{Address: ":8443", CertificateFile: listener.CertificateFile, KeyFile: listener.KeyFile, ClientCAFile: ca},
+				Namespaces: []string{approval.Namespace}, CarrierImage: "registry.fixture.test/platform/iori-launch-init@" + digest,
+				DirectApprovals: []launchadmission.DirectApproval{approval}, JobPodRegistrations: []launchJobPodRegistration{route}}
+			if test.alter != nil {
+				test.alter(&cfg)
+			}
+			raw, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = OpenLaunchAdmission(writeFile(t, dir, "launcher-job-owners.json", raw, 0600))
+			if (err != nil) != (test.alter != nil) {
+				t.Fatalf("installed Job Pod routes yielded %v", err)
+			}
+		})
+	}
+}
+
 func launchAdmissionTestPeer(t *testing.T, uri string, expires time.Time) *x509.Certificate {
 	t.Helper()
 	identity, err := url.Parse(uri)
