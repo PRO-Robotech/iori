@@ -18,7 +18,7 @@ func issuanceLookup(t *testing.T, approval workloadgrant.Approval, bindings []wo
 		t.Fatal(err)
 	}
 	return attempt, ReceiptLookup{
-		Scope: approval.Scope, Job: approval.Job, AuditID: approval.AuditID,
+		Scope: approval.Scope, Job: approval.Job, Pod: approval.Query, AuditID: approval.AuditID,
 		ProtectedTargetsDigest: approval.ProtectedTargetsDigest, ACLDigest: approval.ACLDigest, Bindings: bindings,
 		Marker: workloaddelivery.PrepareMarker{
 			Version: workloaddelivery.PrepareWireVersion, AttemptID: attempt.attemptID, Pod: approval.Query,
@@ -55,6 +55,7 @@ func TestConfirmReceiptRequiresOriginalBinding(t *testing.T) {
 		{"other vault namespace", func(q *ReceiptLookup) { q.Scope.VaultNamespace = "another/namespace" }},
 		{"other binding", func(q *ReceiptLookup) { q.Bindings = []workloaddelivery.Binding{} }},
 		{"other approved material", func(q *ReceiptLookup) { q.Marker.Pod.MaterialDigest = "sha256:" + strings.Repeat("b", 64) }},
+		{"other expected sealed material", func(q *ReceiptLookup) { q.Pod.MaterialDigest = "sha256:" + strings.Repeat("c", 64) }},
 		{"other confirmed receipt", func(q *ReceiptLookup) { q.Marker.ReceiptDigest = "sha256:" + strings.Repeat("b", 64) }},
 		{"unversioned deployment marker", func(q *ReceiptLookup) { q.Marker.ReceiptDigest = "" }},
 	} {
