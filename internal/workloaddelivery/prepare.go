@@ -24,6 +24,11 @@ const (
 	MaxPrepareRequest  = 48 << 10
 	MaxPrepareResponse = 64 << 20
 	MaxPrepareDuration = 15 * time.Second
+
+	// PrepareMarkerFileName is reserved by the leading dot, which is outside
+	// the approved delivery binding filename grammar.
+	PrepareMarkerFileName = ".iori-prepare.json"
+	MaxPrepareMarkerBytes = 1 << 10
 )
 
 // PrepareQuery identifies one admitted Pod and its sealed plan. The owner
@@ -36,6 +41,11 @@ type PrepareQuery struct {
 	MaterialDigest   string `json:"material_digest"`
 }
 
+func (p PrepareQuery) valid() bool {
+	return ValidConfigMapName(p.PodName) && jwsv1.ValidJTI(p.PodUID) && jwsv1.ValidID(p.ProfileID) &&
+		ValidMaterialDigest(p.LaunchPlanDigest) && ValidMaterialDigest(p.MaterialDigest)
+}
+
 type PrepareRequest struct {
 	Version             int          `json:"version"`
 	AttemptID           string       `json:"attemptId"`
@@ -45,9 +55,8 @@ type PrepareRequest struct {
 }
 
 func (r PrepareRequest) Valid() bool {
-	return r.Version == PrepareWireVersion && jwsv1.ValidJTI(r.AttemptID) && ValidConfigMapName(r.Pod.PodName) &&
-		jwsv1.ValidJTI(r.Pod.PodUID) && jwsv1.ValidID(r.Pod.ProfileID) && ValidMaterialDigest(r.Pod.LaunchPlanDigest) &&
-		ValidMaterialDigest(r.Pod.MaterialDigest) && len(r.ProfileAssertion) <= 16<<10 && compactJWT.Match(r.ProfileAssertion) &&
+	return r.Version == PrepareWireVersion && jwsv1.ValidJTI(r.AttemptID) && r.Pod.valid() &&
+		len(r.ProfileAssertion) <= 16<<10 && compactJWT.Match(r.ProfileAssertion) &&
 		len(r.FederationAssertion) <= 16<<10 && compactJWT.Match(r.FederationAssertion)
 }
 
@@ -62,6 +71,38 @@ type PrepareResponse struct {
 	AttemptID string          `json:"attemptId"`
 	Pod       PrepareQuery    `json:"pod"`
 	Values    []PreparedValue `json:"values"`
+}
+
+// PrepareMarker binds a batch to its authenticated Prepare response. The
+// digests identify the approved plan and configuration material. The marker
+// carries no value data and does not attest to application execution.
+type PrepareMarker struct {
+	Version   int          `json:"version"`
+	AttemptID string       `json:"attemptId"`
+	Pod       PrepareQuery `json:"pod"`
+}
+
+func (m PrepareMarker) valid() bool {
+	return m.Version == PrepareWireVersion && jwsv1.ValidJTI(m.AttemptID) && m.Pod.valid()
+}
+
+func EncodePrepareMarker(marker PrepareMarker) ([]byte, error) {
+	if !marker.valid() {
+		return nil, ErrConfig
+	}
+	raw, err := EncodePrepare(marker)
+	if err != nil || len(raw) > MaxPrepareMarkerBytes {
+		return nil, ErrConfig
+	}
+	return raw, nil
+}
+
+func DecodePrepareMarker(raw []byte) (PrepareMarker, error) {
+	var marker PrepareMarker
+	if len(raw) > MaxPrepareMarkerBytes || !jwsv1.DecodeCanonical(raw, &marker) || !marker.valid() {
+		return PrepareMarker{}, ErrConfig
+	}
+	return marker, nil
 }
 
 // EncodePrepare uses the same closed canonical JSON for both protected legs.
@@ -79,31 +120,49 @@ func EncodePrepare(value any) ([]byte, error) {
 // resolves all storage locators and returns values without an access token.
 func PrepareProtected(ctx context.Context, config Config, ownerOrigin string, roots *x509.CertPool,
 	podName, podUID, materialDigest string, profileAssertion, federationAssertion []byte) ([]Value, error) {
+	pod := PrepareQuery{PodName: podName, PodUID: podUID, ProfileID: config.Scope.ProfileID,
+		LaunchPlanDigest: config.Scope.LaunchPlanDigest, MaterialDigest: materialDigest}
+	batch, err := PrepareProtectedBatch(ctx, config, ownerOrigin, roots, pod, "", profileAssertion, federationAssertion)
+	return batch.Values, err
+}
+
+type ProtectedBatch struct {
+	Marker PrepareMarker
+	Values []Value
+}
+
+// PrepareProtectedBatch returns the complete batch and its validated response
+// identity. An empty attemptID starts a new attempt. Reusing an attemptID
+// still requires assertions accepted by the owner for this request.
+func PrepareProtectedBatch(ctx context.Context, config Config, ownerOrigin string, roots *x509.CertPool,
+	pod PrepareQuery, attemptID string, profileAssertion, federationAssertion []byte) (ProtectedBatch, error) {
 	if _, err := config.references(); err != nil || !validTrust(roots) || !validProtectedOwnerOrigin(config, ownerOrigin) ||
-		!ValidFederatedAudiences(config.SubjectTokenAudience, config.Issuer, config.VaultAudience) {
-		return nil, ErrConfig
+		!ValidFederatedAudiences(config.SubjectTokenAudience, config.Issuer, config.VaultAudience) ||
+		pod.ProfileID != config.Scope.ProfileID || pod.LaunchPlanDigest != config.Scope.LaunchPlanDigest {
+		return ProtectedBatch{}, ErrConfig
 	}
-	attempt, err := uuid.NewRandom()
-	if err != nil {
-		return nil, ErrVault
+	if attemptID == "" {
+		attempt, err := uuid.NewRandom()
+		if err != nil {
+			return ProtectedBatch{}, ErrVault
+		}
+		attemptID = attempt.String()
 	}
-	request := PrepareRequest{Version: PrepareWireVersion, AttemptID: attempt.String(), Pod: PrepareQuery{
-		PodName: podName, PodUID: podUID, ProfileID: config.Scope.ProfileID,
-		LaunchPlanDigest: config.Scope.LaunchPlanDigest, MaterialDigest: materialDigest,
-	}, ProfileAssertion: profileAssertion, FederationAssertion: federationAssertion}
+	request := PrepareRequest{Version: PrepareWireVersion, AttemptID: attemptID, Pod: pod,
+		ProfileAssertion: profileAssertion, FederationAssertion: federationAssertion}
 	if !request.Valid() {
-		return nil, ErrConfig
+		return ProtectedBatch{}, ErrConfig
 	}
 	wire, err := EncodePrepare(request)
 	defer clear(wire)
 	if err != nil || len(wire) > MaxPrepareRequest {
-		return nil, ErrConfig
+		return ProtectedBatch{}, ErrConfig
 	}
 	ctx, cancel := context.WithTimeout(ctx, MaxPrepareDuration)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ownerOrigin+PreparePath, bytes.NewReader(wire))
 	if err != nil {
-		return nil, ErrConfig
+		return ProtectedBatch{}, ErrConfig
 	}
 	req.GetBody = nil
 	req.Header.Set("Content-Type", "application/json")
@@ -115,7 +174,7 @@ func PrepareProtected(ctx context.Context, config Config, ownerOrigin string, ro
 	defer func() { clear(response.Values) }()
 	if !jwsv1.DecodeCanonical(raw, &response) || response.Version != PrepareWireVersion || response.AttemptID != request.AttemptID ||
 		response.Pod != request.Pod || response.Values == nil || len(response.Values) != len(config.Bindings) || ctx.Err() != nil {
-		return nil, ErrVault
+		return ProtectedBatch{}, ErrVault
 	}
 	expected := make(map[string]string, len(config.Bindings))
 	for _, binding := range config.Bindings {
@@ -127,10 +186,13 @@ func PrepareProtected(ctx context.Context, config Config, ownerOrigin string, ro
 		if want, ok := expected[item.FileName]; err != nil || !ok || want != item.Version ||
 			len(item.Value) > 256<<10 || strings.ContainsRune(item.Value, 0) {
 			clear(values)
-			return nil, ErrVault
+			return ProtectedBatch{}, ErrVault
 		}
 		delete(expected, item.FileName)
 		values = append(values, Value{FileName: item.FileName, Version: version, Value: item.Value})
 	}
-	return values, nil
+	return ProtectedBatch{
+		Marker: PrepareMarker{Version: response.Version, AttemptID: response.AttemptID, Pod: response.Pod},
+		Values: values,
+	}, nil
 }

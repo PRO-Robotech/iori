@@ -115,13 +115,20 @@ func prepareProtectedValueFiles(ctx context.Context, config workloaddelivery.Fil
 		return err
 	}
 	defer clear(federation)
-	values, err := workloaddelivery.PrepareProtected(ctx, config.Delivery, config.Protected.Origin, roots,
-		string(podName), string(podUID), digest, profile, federation)
-	defer clear(values)
+	pod := workloaddelivery.PrepareQuery{PodName: string(podName), PodUID: string(podUID),
+		ProfileID: config.Delivery.Scope.ProfileID, LaunchPlanDigest: config.Delivery.Scope.LaunchPlanDigest,
+		MaterialDigest: digest}
+	attemptID, err := publishedPrepareAttempt(volume, pod)
+	if err != nil {
+		return err
+	}
+	batch, err := workloaddelivery.PrepareProtectedBatch(ctx, config.Delivery, config.Protected.Origin, roots,
+		pod, attemptID, profile, federation)
+	defer clear(batch.Values)
 	if err != nil || ctx.Err() != nil {
 		return errDelivery
 	}
-	return publishPreparedValues(volume, values)
+	return publishPreparedBundle(volume, batch.Values, &batch.Marker)
 }
 
 func readDeliveryInput(path string, limit int) ([]byte, error) {

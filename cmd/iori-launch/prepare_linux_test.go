@@ -235,7 +235,11 @@ func TestPublishExplicitlyEmptyPreparedValues(t *testing.T) {
 func TestStagedPreparationCleansOwnFilesOnFailure(t *testing.T) {
 	root := openDirectory(t, t.TempDir())
 	value := workloaddelivery.Value{FileName: "app.json", Version: 1, Value: "value"}
-	if err := stagePreparedValues(int(root.Fd()), []workloaddelivery.Value{value, value}); err != errPreparedValues {
+	marker, err := workloaddelivery.EncodePrepareMarker(prepareMarkerFixture())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stagePreparedValues(int(root.Fd()), []workloaddelivery.Value{value, value}, marker); err != errPreparedValues {
 		t.Fatalf("second staged file creation should fail: %v", err)
 	}
 	if entries, err := os.ReadDir(root.Name()); err != nil || len(entries) != 0 {
@@ -260,6 +264,94 @@ func TestStagedPreparationCleansOwnFilesOnFailure(t *testing.T) {
 	}
 	if raw, err := os.ReadFile(filepath.Join(root.Name(), "foreign.json")); err != nil || string(raw) != "existing file" {
 		t.Fatalf("prep mutated a foreign file: %v", err)
+	}
+}
+
+func TestProtectedBundlePublishesAndChecksExactAttempt(t *testing.T) {
+	root := openDirectory(t, t.TempDir())
+	prepared := filepath.Join(root.Name(), preparedDirectory)
+	defer os.Chmod(prepared, 0700)
+	marker := prepareMarkerFixture()
+	if got, err := publishedPrepareAttempt(root, marker.Pod); got != "" || err != nil {
+		t.Fatalf("new volume unexpectedly has a prior attempt: %q, %v", got, err)
+	}
+	values := []workloaddelivery.Value{{FileName: "app.json", Version: 1, Value: "sensitive value"}}
+	for range 2 {
+		if err := publishPreparedBundle(root, values, &marker); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(prepared, workloaddelivery.PrepareMarkerFileName)
+	info, err := os.Stat(path)
+	if err != nil || info.Mode() != preparedFileMode {
+		t.Fatalf("marker was not published with immutable value file permissions: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := workloaddelivery.EncodePrepareMarker(marker)
+	if err != nil || string(raw) != string(want) {
+		t.Fatal("published metadata differs from the exact redacted Prepare marker")
+	}
+	if got, err := publishedPrepareAttempt(root, marker.Pod); got != marker.AttemptID || err != nil {
+		t.Fatalf("published attempt cannot be used for another authorization: %q, %v", got, err)
+	}
+	otherPod := marker.Pod
+	otherPod.MaterialDigest = "sha256:" + strings.Repeat("c", 64)
+	if got, err := publishedPrepareAttempt(root, otherPod); got != "" || err != errPreparedConflict {
+		t.Fatalf("foreign material reused the published attempt: %q, %v", got, err)
+	}
+	changed := marker
+	changed.AttemptID = "5effbc4f-c0c1-4637-a8ec-a62ff0614c0f"
+	if err := publishPreparedBundle(root, values, &changed); err != errPreparedConflict {
+		t.Fatalf("a different attempt could replace the mounted marker: %v", err)
+	}
+	if err := publishPreparedValues(root, values); err != errPreparedConflict {
+		t.Fatalf("a values-only batch matched a protected bundle: %v", err)
+	}
+	if got, err := readValue(int(root.Fd()), binding{file: preparedDirectory + "/app.json", name: "VALUE", kvVersion: 1}); err != nil ||
+		got != values[0].Value {
+		t.Fatalf("application could not read the unchanged value path: %v", err)
+	}
+}
+
+func TestProtectedBundleRejectsMalformedPublishedMarker(t *testing.T) {
+	root := openDirectory(t, t.TempDir())
+	prepared := filepath.Join(root.Name(), preparedDirectory)
+	defer os.Chmod(prepared, 0700)
+	marker := prepareMarkerFixture()
+	if err := publishPreparedBundle(root, []workloaddelivery.Value{}, &marker); err != nil {
+		t.Fatal(err)
+	}
+	names, err := os.ReadDir(prepared)
+	if err != nil || len(names) != 1 || names[0].Name() != workloaddelivery.PrepareMarkerFileName {
+		t.Fatalf("explicitly empty protected batch requires exactly one marker: %v", err)
+	}
+	path := filepath.Join(prepared, workloaddelivery.PrepareMarkerFileName)
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"version":1}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, preparedFileMode); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := publishedPrepareAttempt(root, marker.Pod); got != "" || err != errPreparedConflict {
+		t.Fatalf("malformed marker permitted reuse: %q, %v", got, err)
+	}
+	if err := publishPreparedBundle(root, []workloaddelivery.Value{}, &marker); err != errPreparedConflict {
+		t.Fatalf("malformed mounted marker accepted as an exact repeat: %v", err)
+	}
+}
+
+func prepareMarkerFixture() workloaddelivery.PrepareMarker {
+	return workloaddelivery.PrepareMarker{Version: workloaddelivery.PrepareWireVersion,
+		AttemptID: "b4c10313-839c-4da6-9d4a-549205cf952d", Pod: workloaddelivery.PrepareQuery{
+			PodName: "job-worker-pod", PodUID: "8d273553-0c87-4a17-bb5f-256fc7e3342a", ProfileID: "profile",
+			LaunchPlanDigest: "sha256:" + strings.Repeat("a", 64), MaterialDigest: "sha256:" + strings.Repeat("b", 64),
+		},
 	}
 }
 

@@ -35,6 +35,18 @@ var (
 )
 
 func publishPreparedValues(volume *os.File, values []workloaddelivery.Value) error {
+	return publishPreparedBundle(volume, values, nil)
+}
+
+func publishPreparedBundle(volume *os.File, values []workloaddelivery.Value, marker *workloaddelivery.PrepareMarker) error {
+	var markerBytes []byte
+	if marker != nil {
+		var err error
+		markerBytes, err = workloaddelivery.EncodePrepareMarker(*marker)
+		if err != nil {
+			return errPreparedValues
+		}
+	}
 	expected := make(map[string]workloaddelivery.Value, len(values))
 	if values == nil || len(values) > maxBindings {
 		return errPreparedValues
@@ -63,11 +75,33 @@ func publishPreparedValues(volume *os.File, values []workloaddelivery.Value) err
 	if err := checkPreparedVolume(directory); err != nil {
 		return err
 	}
-	exists, err := checkPreparedValues(root, expected)
+	exists, err := checkPreparedValues(root, expected, markerBytes)
 	if err != nil || exists {
 		return err
 	}
-	return stagePreparedValues(root, values)
+	return stagePreparedValues(root, values, markerBytes)
+}
+
+// A restart after the bundle rename can repeat the original attempt only
+// with a fresh owner authorization and an exact match of the complete bundle.
+func publishedPrepareAttempt(volume *os.File, pod workloaddelivery.PrepareQuery) (string, error) {
+	directory, err := openPublishedPreparedDirectory(int(volume.Fd()))
+	if errors.Is(err, unix.ENOENT) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	defer directory.Close()
+	raw, err := readPreparedFile(int(directory.Fd()), workloaddelivery.PrepareMarkerFileName, workloaddelivery.MaxPrepareMarkerBytes)
+	if err != nil {
+		return "", err
+	}
+	marker, err := workloaddelivery.DecodePrepareMarker(raw)
+	if err != nil || marker.Pod != pod {
+		return "", errPreparedConflict
+	}
+	return marker.AttemptID, nil
 }
 
 func openPreparedDirectory(root int, name string) (*os.File, error) {
@@ -99,7 +133,7 @@ func checkPreparedVolume(directory *os.File) error {
 	return nil
 }
 
-func stagePreparedValues(root int, values []workloaddelivery.Value) error {
+func stagePreparedValues(root int, values []workloaddelivery.Value, marker []byte) error {
 	name := preparedStage + rand.Text()
 	if unix.Mkdirat(root, name, 0700) != nil {
 		return errPreparedValues
@@ -125,6 +159,15 @@ func stagePreparedValues(root int, values []workloaddelivery.Value) error {
 	}()
 	if stage.Chmod(0700) != nil {
 		return errPreparedValues
+	}
+	if marker != nil {
+		fileCreated, err := writePreparedFile(fd, workloaddelivery.PrepareMarkerFileName, marker)
+		if fileCreated {
+			created = append(created, workloaddelivery.PrepareMarkerFileName)
+		}
+		if err != nil {
+			return errPreparedValues
+		}
 	}
 	for _, value := range values {
 		fileCreated, err := writePreparedValue(fd, value)
@@ -161,7 +204,11 @@ func writePreparedValue(directory int, value workloaddelivery.Value) (bool, erro
 		return false, err
 	}
 	defer clear(raw)
-	fd, err := unix.Openat(directory, value.FileName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
+	return writePreparedFile(directory, value.FileName, raw)
+}
+
+func writePreparedFile(directory int, name string, raw []byte) (bool, error) {
+	fd, err := unix.Openat(directory, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
 	if err != nil {
 		return false, err
 	}
@@ -173,25 +220,48 @@ func writePreparedValue(directory int, value workloaddelivery.Value) (bool, erro
 	return true, errors.Join(writeErr, chmodErr, syncErr, closeErr)
 }
 
-func checkPreparedValues(root int, expected map[string]workloaddelivery.Value) (bool, error) {
+func openPublishedPreparedDirectory(root int) (*os.File, error) {
 	directory, err := openPreparedDirectory(root, preparedDirectory)
+	if errors.Is(err, unix.ENOENT) {
+		return nil, err
+	}
+	if err != nil {
+		return nil, errPreparedConflict
+	}
+	var stat unix.Stat_t
+	if unix.Fstat(int(directory.Fd()), &stat) != nil || stat.Mode != unix.S_IFDIR|preparedDirMode || int(stat.Uid) != os.Geteuid() {
+		directory.Close()
+		return nil, errPreparedConflict
+	}
+	return directory, nil
+}
+
+func checkPreparedValues(root int, expected map[string]workloaddelivery.Value, marker []byte) (bool, error) {
+	directory, err := openPublishedPreparedDirectory(root)
 	if errors.Is(err, unix.ENOENT) {
 		return false, nil
 	}
 	if err != nil {
-		return false, errPreparedConflict
+		return false, err
 	}
 	defer directory.Close()
 	fd := int(directory.Fd())
-	var stat unix.Stat_t
-	if unix.Fstat(fd, &stat) != nil || stat.Mode != unix.S_IFDIR|preparedDirMode || int(stat.Uid) != os.Geteuid() {
-		return false, errPreparedConflict
+	expectedCount := len(expected)
+	if marker != nil {
+		expectedCount++
+		actual, err := readPreparedFile(fd, workloaddelivery.PrepareMarkerFileName, len(marker))
+		if err != nil || !bytes.Equal(actual, marker) {
+			return false, errPreparedConflict
+		}
 	}
-	names, err := directory.Readdirnames(len(expected) + 1)
-	if (err != nil && err != io.EOF) || len(names) != len(expected) {
+	names, err := directory.Readdirnames(expectedCount + 1)
+	if (err != nil && err != io.EOF) || len(names) != expectedCount {
 		return false, errPreparedConflict
 	}
 	for _, name := range names {
+		if marker != nil && name == workloaddelivery.PrepareMarkerFileName {
+			continue
+		}
 		value, found := expected[name]
 		if !found || !matchesPreparedValue(fd, value) {
 			return false, errPreparedConflict
@@ -201,24 +271,33 @@ func checkPreparedValues(root int, expected map[string]workloaddelivery.Value) (
 }
 
 func matchesPreparedValue(directory int, value workloaddelivery.Value) bool {
-	fd, err := unix.Openat2(directory, value.FileName, &unix.OpenHow{
+	expected, err := encodePreparedValue(value)
+	defer clear(expected)
+	if err != nil {
+		return false
+	}
+	actual, err := readPreparedFile(directory, value.FileName, len(expected))
+	defer clear(actual)
+	return err == nil && bytes.Equal(actual, expected)
+}
+
+func readPreparedFile(directory int, name string, limit int) ([]byte, error) {
+	fd, err := unix.Openat2(directory, name, &unix.OpenHow{
 		Flags:   unix.O_PATH | unix.O_CLOEXEC,
 		Resolve: protectedResolve,
 	})
 	if err != nil {
-		return false
+		return nil, errPreparedConflict
 	}
 	defer unix.Close(fd)
 	var stat unix.Stat_t
-	if unix.Fstat(fd, &stat) != nil || stat.Mode != unix.S_IFREG|preparedFileMode || int(stat.Uid) != os.Geteuid() || stat.Nlink != 1 {
-		return false
+	if unix.Fstat(fd, &stat) != nil || stat.Mode != unix.S_IFREG|preparedFileMode || int(stat.Uid) != os.Geteuid() ||
+		stat.Nlink != 1 || stat.Size > int64(limit) {
+		return nil, errPreparedConflict
 	}
-	expected, err := encodePreparedValue(value)
-	defer clear(expected)
-	if err != nil || stat.Size != int64(len(expected)) {
-		return false
+	raw, err := readPinnedFile(fd, limit)
+	if err != nil {
+		return nil, errPreparedConflict
 	}
-	actual, err := readPinnedFile(fd, len(expected))
-	defer clear(actual)
-	return err == nil && bytes.Equal(actual, expected)
+	return raw, nil
 }
