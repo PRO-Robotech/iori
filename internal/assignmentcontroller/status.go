@@ -164,7 +164,7 @@ func (j *Journal) sendStatus(ctx context.Context, reporter StatusReporter, enrol
 	}
 	// Use the frozen request as the reference even if a reporter reused or
 	// modified the message it was passed.
-	request, err = saved.request()
+	request, err := saved.request()
 	if err != nil {
 		return nil, err
 	}
