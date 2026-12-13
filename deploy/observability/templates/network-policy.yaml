@@ -1,5 +1,5 @@
 {{- $name := include "iori.observability.name" . }}
-{{- range $component, $port := dict "logs" 9428 "metrics" 8428 }}
+{{- range $component, $backend := dict "logs" (dict "name" "vlsingle" "port" 9428) "metrics" (dict "name" "vmsingle" "port" 8428) }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -9,7 +9,12 @@ metadata:
 spec:
   podSelector:
     matchLabels:
-      {{- include "iori.observability.backendLabels" (dict "Release" $.Release "Component" $component) | nindent 6 }}
+      {{- /* VictoriaMetrics Operator v0.76.0 sets the immutable selector labels. */}}
+      app.kubernetes.io/name: {{ $backend.name }}
+      app.kubernetes.io/instance: {{ $name | quote }}
+      app.kubernetes.io/component: monitoring
+      app.kubernetes.io/part-of: iori-observability
+      managed-by: vm-operator
   policyTypes: [Ingress]
   ingress:
     - from:
@@ -23,5 +28,5 @@ spec:
         {{- end }}
       ports:
         - protocol: TCP
-          port: {{ $port }}
+          port: {{ $backend.port }}
 {{- end }}

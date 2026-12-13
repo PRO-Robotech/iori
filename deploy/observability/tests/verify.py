@@ -79,6 +79,41 @@ def verify_crds(objects, schemas, required):
     assert required <= found, (required, found)
 
 
+def verify_backend_network_policies(objects, query_proxy=False):
+    peers = ("collector", "query") if query_proxy else ("collector",)
+    for kind, component, pod_name, port in (
+        ("VLSingle", "logs", "vlsingle", 9428),
+        ("VMSingle", "metrics", "vmsingle", 8428),
+    ):
+        backend = next(obj for obj in objects if obj["kind"] == kind)
+        name = backend["metadata"]["name"]
+        policy = next(obj for obj in objects
+                      if obj["kind"] == "NetworkPolicy" and obj["metadata"]["name"] == f"{name}-{component}")
+        assert policy["metadata"]["namespace"] == backend["metadata"]["namespace"], kind
+
+        # The v0.76.0 PodLabels methods merge PodMetadata first and SelectorLabels last.
+        selector_labels = {
+            "app.kubernetes.io/name": pod_name,
+            "app.kubernetes.io/instance": name,
+            "app.kubernetes.io/component": "monitoring",
+            "managed-by": "vm-operator",
+        }
+        pod_labels = backend["spec"]["podMetadata"]["labels"] | selector_labels
+        policy_spec = policy["spec"]
+        selector = policy_spec["podSelector"]["matchLabels"]
+        assert selector.items() <= pod_labels.items(), f"{kind} policy does not select operator Pods"
+        assert selector == selector_labels | {"app.kubernetes.io/part-of": "iori-observability"}, kind
+        assert policy_spec["policyTypes"] == ["Ingress"], kind
+        assert policy_spec["ingress"] == [{
+            "from": [{"podSelector": {"matchLabels": {
+                "app.kubernetes.io/instance": name,
+                "app.kubernetes.io/part-of": "iori-observability",
+                "app.kubernetes.io/component": peer,
+            }}} for peer in peers],
+            "ports": [{"protocol": "TCP", "port": port}],
+        }], kind
+
+
 def test_vector(vector, conf, edge, temp):
     route = next(obj for obj in edge if obj["kind"] == "HTTPRoute" and obj["metadata"]["name"] == "landing")
     record = {
@@ -205,7 +240,9 @@ def verify_query_tenant_uniqueness(profile_args, temp):
     duplicate["logsTenant"] = front["logsTenant"]
     assert duplicate["environmentId"] != front["environmentId"]
     file.write_text(yaml.safe_dump(values))
-    query = next(obj for obj in documents(render(*args))
+    objects = documents(render(*args))
+    verify_backend_network_policies(objects, query_proxy=True)
+    query = next(obj for obj in objects
                  if obj["kind"] == "ConfigMap" and "envoy.yaml" in obj["data"])
     config = yaml.safe_load(query["data"]["envoy.yaml"])
     listener = config["static_resources"]["listeners"][0]["filter_chains"][0]
@@ -235,13 +272,7 @@ def main():
         for db in clusters:
             assert db["spec"]["replicaCount"] == 1
             assert db["spec"]["serviceSpec"]["spec"]["type"] == "ClusterIP"
-        for policy in (obj for obj in objects if obj["kind"] == "NetworkPolicy"):
-            rule = policy["spec"]["ingress"][0]
-            assert rule["from"] == [{"podSelector": {"matchLabels": {
-                "app.kubernetes.io/instance": "iori-observability",
-                "app.kubernetes.io/part-of": "iori-observability",
-                "app.kubernetes.io/component": "collector",
-            }}}]
+        verify_backend_network_policies(objects)
         admit = next(obj for obj in objects if obj["kind"] == "ValidatingAdmissionPolicy")
         assert admit["spec"]["failurePolicy"] == "Fail"
         assert ANNOTATION in admit["spec"]["matchConditions"][0]["expression"]
@@ -273,6 +304,7 @@ def main():
         render(*profile_args, "-f", str(invalid_file), succeeds=False, error="bound to distinct applications")
 
         verify_query_tenant_uniqueness(profile_args, temp)
+        print("Backend NetworkPolicies select v0.76.0 operator Pods with the exact ingress peers and ports")
 
         vector_text = next(obj["data"]["vector.yaml"] for obj in objects if obj["kind"] == "ConfigMap")
         config_path = temp / "vector.yaml"
