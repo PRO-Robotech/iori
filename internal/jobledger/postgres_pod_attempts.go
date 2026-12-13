@@ -70,13 +70,31 @@ func (s *Postgres) RegisterPodAttempt(ctx context.Context, job PodAdmissionJob, 
 		return ErrUnavailable
 	}
 	return s.transaction(ctx, pgx.ReadWrite, func(tx pgx.Tx) error {
+		if err := lockPostgresScope(ctx, tx, job.Ticket.Scope); err != nil {
+			return err
+		}
+		gate, err := readPostgresGateRecord(ctx, tx, job.Ticket.Scope)
+		if err != nil {
+			return err
+		}
+		if gate == nil || gate.Gate != job.Ticket.openGate() {
+			return ErrStale
+		}
 		lifetime, err := lockPodAdmissionLifetime(ctx, tx, job)
 		if err != nil {
 			return err
 		}
-		if lifetime.closedAt != nil || lifetime.retired ||
+		if lifetime.closedAt != nil || lifetime.retired || lifetime.fenceClaimed ||
 			candidate.CreatorName != lifetime.creatorName || candidate.CreatorUID != lifetime.creatorUID {
 			return ErrDenied
+		}
+		if gate.permit.Admission.ActivationBundleDigest != lifetime.admission.ActivationBundleDigest {
+			return ErrStale
+		}
+		if lifetime.admission.Trusted() {
+			if err := checkPostgresTrustedDeadline(ctx, tx, lifetime.admission.UsableUntil); err != nil {
+				return err
+			}
 		}
 
 		args := postgresRunKeyArgs(job.Ticket.Key)
@@ -167,10 +185,12 @@ type podAdmissionLifetime struct {
 	closedAt                *time.Time
 	creatorName, creatorUID string
 	retired                 bool
+	fenceClaimed            bool
+	admission               PolicyAdmission
 }
 
 func lockPodAdmissionLifetime(ctx context.Context, tx pgx.Tx, job PodAdmissionJob) (podAdmissionLifetime, error) {
-	entry, err := readPostgresEntry(ctx, tx, job.Ticket.Key, false)
+	entry, err := readPostgresEntry(ctx, tx, job.Ticket.Key, true)
 	if err != nil {
 		return podAdmissionLifetime{}, err
 	}
@@ -186,6 +206,7 @@ func lockPodAdmissionLifetime(ctx context.Context, tx pgx.Tx, job PodAdmissionJo
 			AND activation.activation_id = $5::text::uuid AND activation.profile_digest = $6
 		FOR UPDATE OF lifetime`
 	var lifetime podAdmissionLifetime
+	lifetime.fenceClaimed, lifetime.admission = entry.FenceClaimed, entry.Admission
 	args := append(postgresRunKeyArgs(job.Ticket.Key), job.ActivationID, job.ProfileDigest)
 	err = tx.QueryRow(ctx, read, args...).Scan(&lifetime.preregisteredAt, &lifetime.closedAt, &lifetime.creatorName, &lifetime.creatorUID, &lifetime.retired)
 	if errors.Is(err, pgx.ErrNoRows) {

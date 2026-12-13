@@ -87,7 +87,7 @@ func (h *handler) validateCreate(ctx context.Context, req request, job object) (
 			launch.Revision != strconv.FormatInt(entry.Ticket.Pair.Revision, 10) {
 			return nil, forbidden("the Job run requires its active policy admission")
 		}
-		if err := h.verifyPolicyTemplate(ctx, *entry, template); err != nil {
+		if err := verifyPolicyTemplate(ctx, h.cfg.RunTemplates, *entry, template); err != nil {
 			return nil, checkEvidence(err, "the current policy and approved run template")
 		}
 		reader, ok := h.cfg.Reservations.(ActivationReader)
@@ -188,12 +188,12 @@ func (h *handler) fenceCreateAudit(job objectMetadata, marker, retainedRunUID st
 	return string(audit), err
 }
 
-func (h *handler) verifyPolicyTemplate(ctx context.Context, entry jobledger.Entry, template json.RawMessage) error {
+func verifyPolicyTemplate(ctx context.Context, plans RunTemplateVerifier, entry jobledger.Entry, template json.RawMessage) error {
 	if entry.Admission.ActivationBundleDigest != "" {
-		if verifier, ok := h.cfg.RunTemplates.(ActivatedRunTemplateVerifier); ok {
+		if verifier, ok := plans.(ActivatedRunTemplateVerifier); ok {
 			return verifier.VerifyActivatedRunTemplate(ctx, entry, template)
 		}
-	} else if verifier, ok := h.cfg.RunTemplates.(TrustedRunTemplateVerifier); ok {
+	} else if verifier, ok := plans.(TrustedRunTemplateVerifier); ok {
 		return verifier.VerifyTrustedRunTemplate(ctx, entry, template)
 	}
 	return jobledger.ErrDenied

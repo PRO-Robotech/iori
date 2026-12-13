@@ -18,10 +18,12 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jobeffectapi"
 	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/jobplatform"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 type jobEffectConfiguration struct {
@@ -33,6 +35,7 @@ type jobEffectConfiguration struct {
 	Control              ControllerListener   `json:"control"`
 	Reader               jobOwnerListener     `json:"reader"`
 	ActiveRunPeers       []string             `json:"activeRunPeers,omitempty"`
+	PodRegistration      *jobPodRegistration  `json:"podRegistration,omitempty"`
 	Webhook              *jobAdmissionProfile `json:"webhook,omitempty"`
 	Controller           effectController     `json:"controller"`
 	Slot                 jobOwnerSlot         `json:"slot"`
@@ -46,6 +49,12 @@ type jobEffectConfiguration struct {
 	TrustedImageRegistry *RegistryConfig      `json:"trustedImageRegistry,omitempty"`
 	Database             Database             `json:"database"`
 	WAL                  WALConfig            `json:"wal"`
+}
+
+type jobPodRegistration struct {
+	PeerURI                string `json:"peerUri"`
+	ActivationID           string `json:"activationId"`
+	AdmissionProfileDigest string `json:"admissionProfileDigest"`
 }
 
 type jobAdmissionProfile struct {
@@ -111,7 +120,11 @@ func OpenJobEffectOwner(ctx context.Context, path string) (control, reader, webh
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	reader, err = cfg.Reader.open("Job effect readback", min(budget, 3*time.Second), cfg.ActiveRunPeers...)
+	readerPeers := cfg.ActiveRunPeers
+	if cfg.PodRegistration != nil {
+		readerPeers = append(slices.Clone(readerPeers), cfg.PodRegistration.PeerURI)
+	}
+	reader, err = cfg.Reader.open("Job effect readback", min(budget, 3*time.Second), readerPeers...)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -152,8 +165,22 @@ func (cfg jobEffectConfiguration) validate() ([]string, error) {
 	}
 	peers := []string{cfg.Controller.ControlPeerURI, cfg.Reader.PeerURI}
 	peers = append(peers, cfg.ActiveRunPeers...)
+	if registration := cfg.PodRegistration; registration != nil {
+		if !cfg.Authority.ProtectedLaunch || !jwsv1.ValidJTI(registration.ActivationID) ||
+			!workloaddelivery.ValidMaterialDigest(registration.AdmissionProfileDigest) {
+			return nil, errors.New("Job Pod registration requires protected launch and exact admission coverage")
+		}
+		peers = append(peers, registration.PeerURI)
+	}
 	if cfg.Webhook != nil {
 		peers = append(peers, cfg.Webhook.PeerURI)
+		if registration := cfg.PodRegistration; registration != nil {
+			for _, route := range cfg.Webhook.PlanAuthorities {
+				if route.Connection.PeerURI == registration.PeerURI {
+					return nil, errors.New("Job Pod registration requires a dedicated launcher identity")
+				}
+			}
+		}
 	}
 	peers = append(peers, cfg.Controller.Connection.PeerURI, cfg.Authority.PeerURI, cfg.WAL.Owner.PeerURI)
 	if cfg.PlanAuthority != nil {
@@ -184,6 +211,13 @@ func (cfg jobEffectConfiguration) install(ctx context.Context, control, reader, 
 		return nil, err
 	}
 	budget := cfg.Timeout.Value()
+	if cfg.PodRegistration != nil {
+		for _, listener := range []*http.Server{control, reader, webhook} {
+			if listener != nil && ownerhttp.MatchesPeerURI(listener.TLSConfig.Certificates[0].Leaf, cfg.PodRegistration.PeerURI) {
+				return nil, errors.New("Job Pod registration requires an identity separate from each Job listener")
+			}
+		}
+	}
 	targets, platform, plans, wal, err := cfg.authorityClients(min(budget, 3*time.Second), peers)
 	if err != nil {
 		return nil, err
@@ -244,7 +278,11 @@ func (cfg jobEffectConfiguration) install(ctx context.Context, control, reader, 
 	}
 	startup, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	journal, err = jobledger.OpenPostgres(startup, db, wal)
+	if cfg.PodRegistration == nil {
+		journal, err = jobledger.OpenPostgres(startup, db, wal)
+	} else {
+		journal, err = jobledger.OpenPodAdmissionPostgres(startup, db, wal)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -278,6 +316,11 @@ func (cfg jobEffectConfiguration) install(ctx context.Context, control, reader, 
 	reader.Handler, err = cfg.readbackHandler(scope, journal, owner)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.PodRegistration != nil {
+		if err := cfg.installPodRegistration(startup, reader, scope, journal, plans); err != nil {
+			return nil, err
+		}
 	}
 	if webhook != nil {
 		profile := cfg.Webhook

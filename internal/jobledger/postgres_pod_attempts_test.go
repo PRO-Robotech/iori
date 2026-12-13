@@ -44,6 +44,14 @@ func TestPostgresPodAdmissionRequiresPreregistrationAndKeepsTheFirstCut(t *testi
 	if _, err := admin.Exec(ctx, activatePostgresPodAdmission, activationArgs...); err != nil {
 		t.Fatalf("install verified Pod admission profile: %v", err)
 	}
+	if err := first.CheckPodAdmissionActivation(ctx, old.Ticket.Scope, slot, activation, profile); err != nil {
+		t.Fatalf("active coverage was not confirmed: %v", err)
+	}
+	foreignSlot := slot
+	foreignSlot.NamespaceUID = "replaced-namespace"
+	if err := first.CheckPodAdmissionActivation(ctx, old.Ticket.Scope, foreignSlot, activation, profile); !errors.Is(err, ErrDenied) {
+		t.Fatalf("another namespace reused coverage: %v", err)
+	}
 	old.ActivationID, old.ProfileDigest = activation, profile
 	resolvePodAdmissionJob(t, first, old)
 	if cut, err := first.ClosePodAdmission(ctx, old); !cut.ClosedAt.IsZero() || !errors.Is(err, ErrUnavailable) {
@@ -172,6 +180,9 @@ func TestPostgresPodAdmissionRequiresPreregistrationAndKeepsTheFirstCut(t *testi
 	if err := second.RegisterPodAttempt(ctx, retiring, conflict); !errors.Is(err, ErrDenied) {
 		t.Fatalf("retired activation allowed repeat admission: %v", err)
 	}
+	if err := first.CheckPodAdmissionActivation(ctx, old.Ticket.Scope, slot, activation, profile); !errors.Is(err, ErrDenied) {
+		t.Fatalf("retired coverage confirmed at startup: %v", err)
+	}
 	if got, err := first.ClosePodAdmission(ctx, retiring); !got.ClosedAt.IsZero() || !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("a retired activation supplied a first cut: %+v, %v", got, err)
 	}
@@ -264,6 +275,17 @@ func TestPostgresPodAdmissionCapacityPreservesExactReplayAndCut(t *testing.T) {
 	if err != nil || cut.ClosedAt.IsZero() || len(cut.Candidates) != maxPostgresPodAttempts ||
 		!slices.Contains(cut.Candidates, winner.candidate) || slices.Contains(cut.Candidates, rejected.candidate) {
 		t.Fatalf("cut at capacity: %d candidates, close %s, error %v", len(cut.Candidates), cut.ClosedAt, err)
+	}
+	pending := reservePodAdmissionJob(t, first, "pending-after-capacity")
+	pending.ActivationID, pending.ProfileDigest = job.ActivationID, job.ProfileDigest
+	resolvePodAdmissionJob(t, first, pending)
+	closed := pending.Ticket.openGate()
+	closed.Pair.Generation++
+	if _, err := first.Close(ctx, closed); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.RegisterPodAttempt(ctx, pending, rejected.candidate); !errors.Is(err, ErrStale) {
+		t.Fatalf("a Pod attempt crossed the newer closed gate: %v", err)
 	}
 }
 

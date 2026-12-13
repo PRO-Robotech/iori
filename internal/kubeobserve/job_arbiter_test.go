@@ -132,7 +132,7 @@ func TestJobArbiterReadsRunTemplateOnlyForTheBoundNativeJob(t *testing.T) {
 					t.Errorf("unexpected read of %s", r.URL.Path)
 					http.NotFound(w, r)
 				}
-			}, nil)
+			}, func(cfg *JobArbiterConfig) { cfg.MatchLabels = map[string]string{"scope": "migration"} })
 			got, err := arbiter.ReadRunTemplate(t.Context(), claim, test.uid)
 			if !errors.Is(err, test.want) || (err != nil && got != nil) || (err == nil && string(got) != template) || namespaceReads.Load() != 2 {
 				t.Fatalf("template read = %s, %v; Namespace GETs = %d", got, err, namespaceReads.Load())
