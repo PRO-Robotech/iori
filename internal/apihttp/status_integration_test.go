@@ -33,9 +33,10 @@ import (
 const statusPath = environmentPath + "/status"
 
 type statusOwnerFixture struct {
-	expected atomic.Pointer[statusOwnerSnapshot]
-	offline  atomic.Bool
-	calls    atomic.Int64
+	expected  atomic.Pointer[statusOwnerSnapshot]
+	afterRead atomic.Pointer[assignmentGate]
+	offline   atomic.Bool
+	calls     atomic.Int64
 }
 
 type statusOwnerSnapshot struct {
@@ -51,7 +52,7 @@ type statusOwnerSnapshot struct {
 	retiredWorkloadID   string
 }
 
-func (a *statusOwnerFixture) ReadStatusEvidence(_ context.Context, request statusevidence.ReadRequest) (statusevidence.ReadResult, error) {
+func (a *statusOwnerFixture) ReadStatusEvidence(ctx context.Context, request statusevidence.ReadRequest) (statusevidence.ReadResult, error) {
 	a.calls.Add(1)
 	expected := a.expected.Load()
 	if a.offline.Load() || expected == nil || expected.scope != request.Scope {
@@ -88,6 +89,9 @@ func (a *statusOwnerFixture) ReadStatusEvidence(_ context.Context, request statu
 			return statusevidence.ReadResult{}, access.ErrUnavailable
 		}
 		response.Items = append(response.Items, evidence)
+	}
+	if err := a.afterRead.Swap(nil).block(ctx); err != nil {
+		return statusevidence.ReadResult{}, err
 	}
 	return response, nil
 }
@@ -789,6 +793,56 @@ func TestW5StatusLifecycle(t *testing.T) {
 	if persisted != 13 {
 		t.Fatalf("wanted one audit event per accepted status fact, got %d", persisted)
 	}
+	t.Run("sequence_gap_rejects_late_older_commit", func(t *testing.T) {
+		target := getTarget(b, controllerB)
+		oldOwner, older := statusSnapshot(t, target, 13, nextTime())
+		newOwner, newer := statusSnapshot(t, target, 14, nextTime())
+		owners.expected.Store(oldOwner)
+
+		evidenceRead := newAssignmentGate(t, &owners.afterRead)
+		defer func() {
+			select {
+			case <-evidenceRead.release:
+			default:
+				close(evidenceRead.release)
+			}
+		}()
+		result := make(chan error, 1)
+		go func() {
+			_, err := submit(b, controllerB, "w5-delayed-evidence-report", older)
+			result <- err
+		}()
+		evidenceRead.waitForCall(t)
+		beforeCommit := newAssignmentGate(t, &auth.confirmationCheck)
+		defer func() {
+			select {
+			case <-beforeCommit.release:
+			default:
+				close(beforeCommit.release)
+			}
+		}()
+		close(evidenceRead.release)
+		beforeCommit.waitForCall(t)
+
+		owners.expected.Store(newOwner)
+		accepted, err := submit(b, controllerB, "w5-next-sequence-after-gap", newer)
+		checkReceipt(accepted, err, store.ResultAccepted, 2, 4, 14)
+		close(beforeCommit.release)
+		checkBarrierFailure(t, <-result, codes.Aborted, "OBSERVATION_OUT_OF_ORDER")
+
+		view := new(ioriv1.RevisionStatus)
+		request(http.MethodGet, statusPath, "", "").decode(t, view)
+		if view.GetLastObservation().GetReportOperationId() != accepted.GetId() {
+			t.Fatalf("late report displaced the current observation: %v", view)
+		}
+		var acceptedReports, delayedReports int
+		err = admin.QueryRow(t.Context(), `SELECT count(*) FILTER (WHERE sequence = 14),
+			count(*) FILTER (WHERE sequence = 13) FROM iori.status_observations
+			WHERE environment_id = $1 AND generation = 2`, fixtureEnvironment).Scan(&acceptedReports, &delayedReports)
+		if err != nil || acceptedReports != 1 || delayedReports != 0 {
+			t.Fatalf("gap and delayed report left %d current and %d older observations: %v", acceptedReports, delayedReports, err)
+		}
+	})
 	t.Run("status_replay_rechecks_generation_after_registration", func(t *testing.T) {
 		firstConfirmation := newAssignmentGate(t, &auth.confirmationCheck)
 		result := make(chan error, 1)
