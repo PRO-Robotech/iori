@@ -44,73 +44,106 @@ type podTemplate struct {
 	Spec json.RawMessage `json:"spec"`
 }
 
-func (h *handler) validateCreate(ctx context.Context, job object) *status {
+func (h *handler) validateCreate(ctx context.Context, req request, job object) (string, *status) {
 	kind, command, template, ok := h.jobShape(job)
 	if !ok || !emptyObject(job.Status) {
-		return forbidden("the Job must match a retained run or fence")
+		return "", forbidden("the Job must match a retained run or fence")
 	}
 	slot := jobledger.Slot{ClusterID: h.cfg.ClusterID, Namespace: h.cfg.Namespace, NamespaceUID: h.cfg.NamespaceUID, Name: job.Metadata.Name}
 	if err := h.cfg.NamespaceVerifier.VerifyNamespace(ctx, slot); err != nil {
-		return checkEvidence(err, "the active arbitration namespace")
+		return "", checkEvidence(err, "the active arbitration namespace")
 	}
 	entry, err := h.cfg.Reservations.ReadSlot(ctx, slot)
 	if err != nil {
-		return checkEvidence(err, "the exact arbitration reservation")
+		return "", checkEvidence(err, "the exact arbitration reservation")
 	}
 	if entry == nil || entry.State != jobledger.Reserved || entry.Object != (jobledger.Physical{}) ||
 		entry.Ticket.Slot != slot || jobledger.JobName(entry.Ticket.Key) != slot.Name ||
 		entry.Ticket.Key.InstallationID != h.cfg.InstallationID || entry.Ticket.Scope.InstallationID != h.cfg.InstallationID ||
 		entry.Ticket.Key.Address != entry.Ticket.Scope.Address || entry.Ticket.Key.Address.AccountID != slot.Namespace {
-		return forbidden("no exact pending Job reservation")
+		return "", forbidden("no exact pending Job reservation")
 	}
 
 	// Both CREATEs may be in flight while the entry remains Reserved. The
 	// native name selects the winner and remains occupied through drain.
 	if kind == kubeobserve.JobKindFence {
-		if !entry.FenceClaimed || command != entry.Ticket.FenceMarker {
-			return forbidden("the Job fence requires its exact claimed permit")
-		}
-		return nil
+		return h.validateFenceCreate(req, job.Metadata, entry, command)
 	}
 	if command != entry.Ticket.RunMarker {
-		return forbidden("the Job run requires its exact permit and application identity")
+		return "", forbidden("the Job run requires its exact permit and application identity")
 	}
 	if entry.Admission.Trusted() || entry.Admission.ActivationBundleDigest != "" {
 		if !h.cfg.ProtectedLaunch || (!entry.HasTrustedAdmission() && !entry.HasBaseAdmission()) || !entry.Admission.Fresh(time.Now()) {
-			return forbidden("the Job run requires its active policy admission")
+			return "", forbidden("the Job run requires its active policy admission")
 		}
 		launch, ok := ReadProtectedTemplate(template, entry.Ticket.Key.Address.ApplicationID)
 		if !ok || (entry.Admission.Trusted() && launch.Image.Digest != entry.Admission.ManifestDigest) ||
 			launch.Generation != strconv.FormatInt(entry.Ticket.Pair.Generation, 10) ||
 			launch.Revision != strconv.FormatInt(entry.Ticket.Pair.Revision, 10) {
-			return forbidden("the Job run requires its active policy admission")
+			return "", forbidden("the Job run requires its active policy admission")
 		}
 		if err := h.verifyPolicyTemplate(ctx, *entry, template); err != nil {
-			return checkEvidence(err, "the current policy and approved run template")
+			return "", checkEvidence(err, "the current policy and approved run template")
 		}
 		reader, ok := h.cfg.Reservations.(ActivationReader)
 		if !ok {
-			return forbidden("the Job run requires a confirmed open gate")
+			return "", forbidden("the Job run requires a confirmed open gate")
 		}
 		activation, err := reader.ReadOpenActivation(ctx, entry.Admission.Gate)
 		if err != nil {
-			return checkEvidence(err, "the open Job gate")
+			return "", checkEvidence(err, "the open Job gate")
 		}
 		if activation != entry.Admission.ActivationBundleDigest {
-			return forbidden("the Job reservation differs from its accepted activation bundle")
+			return "", forbidden("the Job reservation differs from its accepted activation bundle")
 		}
 		if !entry.Admission.Fresh(time.Now()) {
-			return forbidden("the Job run's trusted image approval expired")
+			return "", forbidden("the Job run's trusted image approval expired")
 		}
-		return nil
+		return "", nil
 	}
 	if !entry.HasBaseAdmission() || !h.matchesRunTemplate(template, entry.Ticket) {
-		return forbidden("the Job run requires its exact permit and application identity")
+		return "", forbidden("the Job run requires its exact permit and application identity")
 	}
 	if err := h.cfg.RunTemplates.VerifyRunTemplate(ctx, entry.Ticket, template); err != nil {
-		return checkEvidence(err, "the approved run template")
+		return "", checkEvidence(err, "the approved run template")
 	}
-	return nil
+	return "", nil
+}
+
+func (h *handler) validateFenceCreate(req request, job objectMetadata, entry *jobledger.Entry, marker string) (string, *status) {
+	if !entry.FenceClaimed || marker != entry.Ticket.FenceMarker {
+		return "", forbidden("the Job fence requires its exact claimed permit")
+	}
+	// A historical claim can still have an in-flight CREATE.
+	if entry.FenceDispatch == (jobledger.FenceDispatch{}) {
+		return "", nil
+	}
+	if !entry.HasAuditableFenceDispatch() {
+		return "", checkEvidence(jobledger.ErrUnavailable, "the exact Job fence dispatch")
+	}
+	if req.Name != job.Name || req.User.UID == "" {
+		return "", nil
+	}
+
+	// The audit observer joins this attestation to the dispatch's Audit-ID
+	// using the authenticated native event. AdmissionReview carries the
+	// candidate UID in the final Job after the API server assigns it.
+	audit, err := json.Marshal(struct {
+		Namespace     string            `json:"namespace"`
+		NamespaceUID  string            `json:"namespaceUID"`
+		Name          string            `json:"name"`
+		FenceMarker   string            `json:"fenceMarker"`
+		CandidateUID  string            `json:"candidateUID"`
+		SentinelImage string            `json:"sentinelImage"`
+		MatchLabels   map[string]string `json:"matchLabels"`
+	}{
+		Namespace: job.Namespace, NamespaceUID: h.cfg.NamespaceUID, Name: job.Name,
+		FenceMarker: marker, CandidateUID: job.UID, SentinelImage: h.cfg.SentinelImage, MatchLabels: h.cfg.MatchLabels,
+	})
+	if err != nil {
+		return "", checkEvidence(err, "the Job fence admission audit")
+	}
+	return string(audit), nil
 }
 
 func (h *handler) verifyPolicyTemplate(ctx context.Context, entry jobledger.Entry, template json.RawMessage) error {

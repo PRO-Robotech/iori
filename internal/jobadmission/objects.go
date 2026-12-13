@@ -128,25 +128,25 @@ func sameNamespaceRetention(old, updated object) bool {
 		reflect.DeepEqual(old.Metadata.Owners, updated.Metadata.Owners)
 }
 
-func (h *handler) validateJob(ctx context.Context, req request) *status {
+func (h *handler) validateJob(ctx context.Context, req request) (string, *status) {
 	if !namespaceName.MatchString(req.Namespace) {
-		return badRequest("invalid Job namespace")
+		return "", badRequest("invalid Job namespace")
 	}
 	switch req.Operation {
 	case "CREATE":
 		if req.SubResource != "" || !absent(req.OldObject) {
-			return badRequest("invalid Job create operation")
+			return "", badRequest("invalid Job create operation")
 		}
 	case "UPDATE":
 		if req.SubResource != "" && req.SubResource != "status" {
-			return badRequest("unsupported Job subresource")
+			return "", badRequest("unsupported Job subresource")
 		}
 	case "DELETE":
 		if req.SubResource != "" || !absent(req.Object) {
-			return badRequest("invalid Job delete operation")
+			return "", badRequest("invalid Job delete operation")
 		}
 	default:
-		return badRequest("unsupported Job admission operation")
+		return "", badRequest("unsupported Job admission operation")
 	}
 
 	// For DELETE collection Kubernetes passes each old object to admission.
@@ -157,35 +157,35 @@ func (h *handler) validateJob(ctx context.Context, req request) *status {
 	}
 	job, ok := decodeObject(raw, "batch/v1", "Job", req.Namespace, req.Name)
 	if !ok {
-		return badRequest("invalid Job object")
+		return "", badRequest("invalid Job object")
 	}
 	if req.Operation == "UPDATE" {
 		if _, ok := decodeObject(req.OldObject, "batch/v1", "Job", req.Namespace, job.Metadata.Name); !ok {
-			return badRequest("invalid old Job")
+			return "", badRequest("invalid old Job")
 		}
 	}
 	if req.Namespace != h.cfg.Namespace || !strings.HasPrefix(job.Metadata.Name, reservedPrefix) {
 		if req.Namespace == h.cfg.Namespace && req.Operation == "CREATE" && req.User.Username == h.cfg.Writer.Username {
-			return forbidden("the Job writer can only create reserved names")
+			return "", forbidden("the Job writer can only create reserved names")
 		}
-		return nil
+		return "", nil
 	}
 
 	switch req.Operation {
 	case "DELETE":
-		return forbidden("a reserved Job name is retained")
+		return "", forbidden("a reserved Job name is retained")
 	case "UPDATE":
 		if req.SubResource != "status" || req.User != h.cfg.StatusWriter {
-			return forbidden("a reserved Job is immutable")
+			return "", forbidden("a reserved Job is immutable")
 		}
 		if !h.validStatusUpdate(req.OldObject, req.Object, job) {
-			return forbidden("the Job status update affects immutable state")
+			return "", forbidden("the Job status update affects immutable state")
 		}
-		return nil
+		return "", nil
 	default:
 		if req.User != h.cfg.Writer || req.DryRun {
-			return forbidden("the reserved Job requires a live request from its writer")
+			return "", forbidden("the reserved Job requires a live request from its writer")
 		}
-		return h.validateCreate(ctx, job)
+		return h.validateCreate(ctx, req, job)
 	}
 }

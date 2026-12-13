@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -18,12 +19,13 @@ import (
 )
 
 const (
-	testNamespace = "account-a"
-	testUID       = "namespace-uid"
-	testJobUID    = "job-uid"
-	testDigest    = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	testImage     = "registry.example.com/iori/fence@" + testDigest
-	testRunImage  = "registry.example.com/app/migration@" + testDigest
+	testNamespace    = "account-a"
+	testUID          = "namespace-uid"
+	testJobUID       = "job-uid"
+	testDigest       = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	testImage        = "registry.example.com/iori/fence@" + testDigest
+	testRunImage     = "registry.example.com/app/migration@" + testDigest
+	testFenceAuditID = "239e6b3d-35c7-42fb-8255-32d17fea9240"
 )
 
 type document = map[string]any
@@ -88,6 +90,16 @@ func startEvidence() *evidence {
 	gate := jobledger.Gate{Scope: ticket.Scope, Pair: ticket.Pair, ControllerID: ticket.ControllerID, Open: true}
 	return &evidence{reservation: &jobledger.Entry{State: jobledger.Reserved, Ticket: ticket,
 		Admission: jobledger.PolicyAdmission{Gate: gate}}}
+}
+
+func startFenceEvidence() *evidence {
+	e := startEvidence()
+	e.reservation.FenceClaimed = true
+	gate := e.reservation.Admission.Gate
+	gate.Open = false
+	gate.Pair.Generation++
+	e.reservation.FenceDispatch = jobledger.FenceDispatch{Gate: gate, AuditID: testFenceAuditID}
+	return e
 }
 
 func testConfig(e *evidence) Config {
@@ -183,7 +195,7 @@ func namespaceRequest(name, operation, sub string, object, old document) documen
 	}
 }
 
-func checkReview(t *testing.T, h http.Handler, req document, allowed bool, status int) {
+func checkReview(t *testing.T, h http.Handler, req document, allowed bool, status int) map[string]string {
 	t.Helper()
 	body, err := json.Marshal(document{"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "request": req})
 	if err != nil {
@@ -197,9 +209,10 @@ func checkReview(t *testing.T, h http.Handler, req document, allowed bool, statu
 		APIVersion string
 		Kind       string
 		Response   struct {
-			UID     string
-			Allowed bool
-			Status  struct{ Code int }
+			UID              string
+			Allowed          bool
+			Status           struct{ Code int }
+			AuditAnnotations map[string]string
 		}
 	}
 	if recorder.Code != http.StatusOK || json.Unmarshal(recorder.Body.Bytes(), &review) != nil ||
@@ -207,6 +220,7 @@ func checkReview(t *testing.T, h http.Handler, req document, allowed bool, statu
 		review.Response.UID != "review-101" || review.Response.Allowed != allowed || review.Response.Status.Code != status {
 		t.Fatalf("want allowed=%v status=%d, HTTP status %d, body %s", allowed, status, recorder.Code, recorder.Body.String())
 	}
+	return review.Response.AuditAnnotations
 }
 
 func objectAt(o document, path ...string) document {
@@ -314,12 +328,14 @@ func TestJobAdmissionPinsInstallationWhileSharingTheNamespace(t *testing.T) {
 	checkReview(t, newTestHandler(t, cfg), request, true, 0)
 }
 
-func TestLegacyReservationCanStillCreateItsFence(t *testing.T) {
+func TestLegacyReservationCanStillCreateItsFenceWithoutAuditProof(t *testing.T) {
 	e := startEvidence()
 	e.reservation.Admission = jobledger.PolicyAdmission{}
 	e.reservation.FenceClaimed = true
 	cfg := testConfig(e)
-	checkReview(t, newTestHandler(t, cfg), jobRequest("CREATE", "", cfg.Writer, nativeJob(true), nil), true, 0)
+	if audit := checkReview(t, newTestHandler(t, cfg), jobRequest("CREATE", "", cfg.Writer, nativeJob(true), nil), true, 0); len(audit) != 0 {
+		t.Fatalf("historical claim produced audit annotations: %v", audit)
+	}
 }
 
 func TestFenceJobCreateAndStatus(t *testing.T) {
@@ -332,6 +348,9 @@ func TestFenceJobCreateAndStatus(t *testing.T) {
 		{"fence claim absent", func(_ document, e *evidence) { e.reservation.FenceClaimed = false }, 403},
 		{"run marker on fence", func(j document, _ *evidence) {
 			objectAt(j, "metadata", "annotations")[kubeobserve.JobCommandAnnotation] = testTicket().RunMarker
+		}, 403},
+		{"fence marker from another ticket", func(j document, _ *evidence) {
+			objectAt(j, "metadata", "annotations")[kubeobserve.JobCommandAnnotation] = "fence-" + strings.Repeat("c", 64)
 		}, 403},
 		{"running sentinel", func(j document, _ *evidence) { objectAt(j, "spec")["suspend"] = false }, 403},
 		{"nonzero sentinel parallelism", func(j document, _ *evidence) { objectAt(j, "spec")["parallelism"] = 1 }, 403},
@@ -355,26 +374,32 @@ func TestFenceJobCreateAndStatus(t *testing.T) {
 		}, 403},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := startEvidence()
-			e.reservation.FenceClaimed = true
+			e := startFenceEvidence()
 			cfg := testConfig(e)
 			fence := nativeJob(true)
 			if tc.alter != nil {
 				tc.alter(fence, e)
 			}
-			checkReview(t, newTestHandler(t, cfg), jobRequest("CREATE", "", cfg.Writer, fence, nil), tc.status == 0, tc.status)
+			audit := checkReview(t, newTestHandler(t, cfg), jobRequest("CREATE", "", cfg.Writer, fence, nil), tc.status == 0, tc.status)
+			if tc.status == 0 {
+				assertFenceAudit(t, audit, e.reservation.Ticket)
+			} else if len(audit) != 0 {
+				t.Fatalf("denied sentinel produced audit annotations: %v", audit)
+			}
 			if e.templates != 0 {
 				t.Fatal("fence must use the fixed sentinel template")
 			}
 		})
 	}
-	e := startEvidence()
+	e := startFenceEvidence()
 	cfg := testConfig(e)
 	h := newTestHandler(t, cfg)
 	fence := nativeJob(true)
 	fence["status"] = document{"ready": 0, "terminating": 0, "uncountedTerminatedPods": document{},
 		"conditions": []any{document{"type": "Suspended", "status": "True", "reason": "JobSuspended"}}}
-	checkReview(t, h, jobRequest("UPDATE", "status", cfg.StatusWriter, fence, nativeJob(true)), true, 0)
+	if audit := checkReview(t, h, jobRequest("UPDATE", "status", cfg.StatusWriter, fence, nativeJob(true)), true, 0); len(audit) != 0 {
+		t.Fatalf("status update produced audit annotations: %v", audit)
+	}
 	status := objectAt(fence, "status")
 	condition := status["conditions"].([]any)[0]
 	status["conditions"] = []any{condition, condition}
@@ -382,6 +407,73 @@ func TestFenceJobCreateAndStatus(t *testing.T) {
 	status["conditions"] = []any{condition}
 	status["active"] = 1
 	checkReview(t, h, jobRequest("UPDATE", "status", cfg.StatusWriter, fence, nativeJob(true)), false, 403)
+}
+
+func assertFenceAudit(t *testing.T, audit map[string]string, ticket jobledger.Ticket) {
+	t.Helper()
+	want := document{
+		"namespace": testNamespace, "namespaceUID": testUID, "name": ticket.Slot.Name,
+		"fenceMarker": ticket.FenceMarker, "candidateUID": testJobUID,
+		"sentinelImage": testImage, "matchLabels": document{"scope": "migration"},
+	}
+	var got document
+	if len(audit) != 1 || json.Unmarshal([]byte(audit[kubeobserve.JobFenceCreateAuditAnnotation]), &got) != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("expected exact sentinel and API server object UID in audit proof, got %v", audit)
+	}
+}
+
+func TestFenceCreateAuditRequiresExactLiveContext(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(document, *Config, *evidence)
+		status int
+	}{
+		{"dry run", func(r document, _ *Config, _ *evidence) { r["dryRun"] = true }, 403},
+		{"writer name differs", func(r document, cfg *Config, _ *evidence) {
+			r["userInfo"] = Identity{Username: "other", UID: cfg.Writer.UID}
+		}, 403},
+		{"writer UID differs", func(r document, cfg *Config, _ *evidence) {
+			r["userInfo"] = Identity{Username: cfg.Writer.Username, UID: "other-uid"}
+		}, 403},
+		{"writer UID not issued by authenticator", func(r document, cfg *Config, _ *evidence) {
+			cfg.Writer.UID = ""
+			r["userInfo"] = cfg.Writer
+		}, 0},
+		{"missing request name", func(r document, _ *Config, _ *evidence) { delete(r, "name") }, 0},
+		{"generated name", func(r document, _ *Config, _ *evidence) {
+			objectAt(r, "object", "metadata")["generateName"] = "iori-job-"
+		}, 403},
+		{"missing candidate UID", func(r document, _ *Config, _ *evidence) {
+			delete(objectAt(r, "object", "metadata"), "uid")
+		}, 403},
+		{"converted resource", func(r document, _ *Config, _ *evidence) {
+			r["requestResource"] = document{"group": "batch", "version": "v1beta1", "resource": "jobs"}
+		}, 400},
+		{"wrong namespace lifetime", func(_ document, _ *Config, e *evidence) { e.namespaceErr = jobledger.ErrDenied }, 403},
+		{"WAL unavailable", func(_ document, _ *Config, e *evidence) { e.ticketErr = jobledger.ErrUnavailable }, 503},
+		{"absent dispatch ID", func(_ document, _ *Config, e *evidence) { e.reservation.FenceDispatch.AuditID = "" }, 503},
+		{"open dispatch gate", func(_ document, _ *Config, e *evidence) { e.reservation.FenceDispatch.Gate.Open = true }, 503},
+		{"foreign dispatch scope", func(_ document, _ *Config, e *evidence) {
+			e.reservation.FenceDispatch.Gate.Scope.OwnerID = "other-owner"
+		}, 503},
+		{"stale dispatch gate", func(_ document, _ *Config, e *evidence) {
+			e.reservation.FenceDispatch.Gate.Pair = e.reservation.Ticket.Pair
+		}, 503},
+		{"reservation already carries a physical object", func(_ document, _ *Config, e *evidence) {
+			e.reservation.Object = jobledger.Physical{UID: "occupied", Kind: jobledger.PhysicalRun}
+		}, 403},
+		{"run CREATE can still win", func(r document, _ *Config, _ *evidence) { r["object"] = nativeJob(false) }, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := startFenceEvidence()
+			cfg := testConfig(e)
+			r := jobRequest("CREATE", "", cfg.Writer, nativeJob(true), nil)
+			tc.change(r, &cfg, e)
+			if audit := checkReview(t, newTestHandler(t, cfg), r, tc.status == 0, tc.status); len(audit) != 0 {
+				t.Fatalf("unexpected audit annotations: %v", audit)
+			}
+		})
+	}
 }
 
 func TestJobRetentionAndNativeStatus(t *testing.T) {

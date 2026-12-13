@@ -191,6 +191,12 @@ func (d FenceDispatch) valid(ticket Ticket) bool {
 		d.Gate.Scope == ticket.Scope && d.Gate.Pair.advances(ticket.Pair)
 }
 
+// HasAuditableFenceDispatch checks the exact closed successor and Audit-ID
+// on a WAL-confirmed entry. Historical claims have no dispatch identity.
+func (e Entry) HasAuditableFenceDispatch() bool {
+	return e.FenceClaimed && e.FenceDispatch.valid(e.Ticket)
+}
+
 // HasBaseAdmission reports the policy admission written with this reservation.
 func (e Entry) HasBaseAdmission() bool {
 	return !e.Admission.Trusted() && e.Admission.matches(e.Ticket.openGate())

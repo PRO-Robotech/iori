@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/jobledger"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/distribution/reference"
 )
@@ -171,9 +172,10 @@ type review struct {
 }
 
 type response struct {
-	UID     string  `json:"uid"`
-	Allowed bool    `json:"allowed"`
-	Status  *status `json:"status,omitempty"`
+	UID              string            `json:"uid"`
+	Allowed          bool              `json:"allowed"`
+	Status           *status           `json:"status,omitempty"`
+	AuditAnnotations map[string]string `json:"auditAnnotations,omitempty"`
 }
 
 type status struct {
@@ -213,30 +215,33 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid admission review", http.StatusBadRequest)
 		return
 	}
-	rejected := h.evaluate(ctx, *in.Request)
+	audit, rejected := h.evaluate(ctx, *in.Request)
 	if ctx.Err() != nil {
 		http.Error(w, "admission request expired", http.StatusRequestTimeout)
 		return
 	}
+	out := response{UID: in.Request.UID, Allowed: rejected == nil, Status: rejected}
+	if out.Allowed && audit != "" {
+		out.AuditAnnotations = map[string]string{kubeobserve.JobFenceCreateAuditAnnotation: audit}
+	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(review{APIVersion: reviewVersion, Kind: "AdmissionReview",
-		Response: &response{UID: in.Request.UID, Allowed: rejected == nil, Status: rejected}})
+	_ = json.NewEncoder(w).Encode(review{APIVersion: reviewVersion, Kind: "AdmissionReview", Response: &out})
 }
 
-func (h *handler) evaluate(ctx context.Context, req request) *status {
+func (h *handler) evaluate(ctx context.Context, req request) (string, *status) {
 	switch {
 	case req.RequestKind != nil && *req.RequestKind != req.Kind,
 		req.RequestRes != nil && *req.RequestRes != req.Resource,
 		req.RequestSub != "" && req.RequestSub != req.SubResource:
-		return badRequest("converted admission operation")
+		return "", badRequest("converted admission operation")
 	case req.Kind == (groupVersionKind{"batch", "v1", "Job"}) &&
 		req.Resource == (groupVersionResource{"batch", "v1", "jobs"}):
 		return h.validateJob(ctx, req)
 	case req.Kind == (groupVersionKind{"", "v1", "Namespace"}) &&
 		req.Resource == (groupVersionResource{"", "v1", "namespaces"}):
-		return h.validateNamespace(req)
+		return "", h.validateNamespace(req)
 	default:
-		return badRequest("unsupported admission resource")
+		return "", badRequest("unsupported admission resource")
 	}
 }
 
