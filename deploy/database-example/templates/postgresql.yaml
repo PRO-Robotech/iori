@@ -8,6 +8,13 @@ spec:
   imageName: {{ include "iori-database-example.postgresImage" .Values.postgres.image | quote }}
   instances: {{ .Values.postgres.instances }}
   enableSuperuserAccess: false
+  {{- with .Values.postgres.certificates }}
+  {{- if or .serverTLSSecret .serverCASecret }}
+  certificates:
+    serverTLSSecret: {{ required "postgres.certificates.serverTLSSecret is required with serverCASecret" .serverTLSSecret | quote }}
+    serverCASecret: {{ include "iori-database-example.postgresCASecret" $ | quote }}
+  {{- end }}
+  {{- end }}
   bootstrap:
     initdb:
       database: bootstrap

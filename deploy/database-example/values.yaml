@@ -4,6 +4,9 @@ postgres:
   instances: 1
   storageClass: ""
   storageSize: 1Gi
+  certificates:
+    serverTLSSecret: "" # Existing Secret with tls.crt and tls.key.
+    serverCASecret: "" # Existing Secret with the public Account CA bundle in ca.crt.
 
 publisher:
   image: "" # Digest of deploy/database-example/publisher, built and published by the operator.

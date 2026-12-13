@@ -81,7 +81,7 @@ spec:
                 path: password
         - name: postgres-ca
           secret:
-            secretName: {{ $cluster }}-ca
+            secretName: {{ include "iori-database-example.postgresCASecret" . | quote }}
             items:
               - key: ca.crt
                 path: ca.crt

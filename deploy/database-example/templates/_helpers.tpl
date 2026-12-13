@@ -17,3 +17,12 @@
 {{- define "iori-database-example.name" -}}
 {{- printf "%s-pg" (trunc 40 .Release.Name | trimSuffix "-") -}}
 {{- end -}}
+
+{{- define "iori-database-example.postgresCASecret" -}}
+{{- $certificates := .Values.postgres.certificates | default dict -}}
+{{- if or $certificates.serverTLSSecret $certificates.serverCASecret -}}
+{{- required "postgres.certificates.serverCASecret is required with serverTLSSecret" $certificates.serverCASecret -}}
+{{- else -}}
+{{- printf "%s-ca" (include "iori-database-example.name" .) -}}
+{{- end -}}
+{{- end -}}

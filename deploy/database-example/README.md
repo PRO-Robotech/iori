@@ -22,6 +22,19 @@
    helm upgrade --install example deploy/database-example --namespace database-infra -f example-values.yaml
    ```
 
+## TLS с корневым CA аккаунта
+
+По умолчанию CNPG выпускает серверный сертификат и создаёт CA для демонстрации. Для установки с CA аккаунта площадка заранее готовит два Secret в namespace инфраструктуры БД и указывает оба имени в values.
+
+```yaml
+postgres:
+  certificates:
+    serverTLSSecret: example-pg-server-tls
+    serverCASecret: example-account-ca
+```
+
+`serverTLSSecret` содержит серверный ключ в `tls.key`, а в `tls.crt` хранит сертификат с промежуточной цепочкой. DNS SAN должен включать точное имя, которое издатель записывает в DSN, например `example-pg-rw.database-infra.svc`. В `serverCASecret` ключ `ca.crt` содержит публичный PEM корня аккаунта или набор доверенных корней при ротации. Издатель монтирует этот файл для чтения, проверяет TLS через `verify-full` и публикует тот же PEM в поле `ca` OpenBao. Выпуск и обновление сертификатов выполняет площадка. [Сертификаты CloudNativePG](https://cloudnative-pg.io/docs/1.31/certificates/)
+
 ## Ограниченный доступ издателя к OpenBao
 
 Для примера задайте KV mount `iori-database`, key `demo/application/r1`, auth mount `kubernetes`, роль `iori-db-example-publisher` и аудиторию `urn:iori:database-publisher`. Политика доступа для этой единственной записи:
@@ -44,7 +57,7 @@ bao write auth/kubernetes/role/iori-db-example-publisher \
   token_ttl=5m
 ```
 
-ServiceAccount использует только проектированный JWT с этой аудиторией. Издателю не требуется Kubernetes Role или RoleBinding. Kubelet монтирует ровно два ключа `username` и `password` из Secret `example-pg-runtime-password` и только публичный `ca.crt` из Secret `example-pg-ca`. CNPG генерирует пароль в инфраструктурном Secret для настройки PostgreSQL. Это явная граница данного демонстрационного профиля. Kubernetes Secret остаётся под управлением оператора в закрытом namespace, а OpenBao служит источником значения для приложения. [Генерация паролей DatabaseRole](https://cloudnative-pg.io/docs/1.31/declarative_role_management/)
+ServiceAccount использует только проектированный JWT с этой аудиторией. Издателю не требуется Kubernetes Role или RoleBinding. Kubelet монтирует ровно два ключа `username` и `password` из Secret `example-pg-runtime-password` и только публичный `ca.crt` из Secret доверия PostgreSQL. По умолчанию это `example-pg-ca`, а при использовании CA аккаунта имя задаётся в `postgres.certificates.serverCASecret`. CNPG генерирует пароль в инфраструктурном Secret для настройки PostgreSQL. Это явная граница данного демонстрационного профиля. Kubernetes Secret остаётся под управлением оператора в закрытом namespace, а OpenBao служит источником значения для приложения. [Генерация паролей DatabaseRole](https://cloudnative-pg.io/docs/1.31/declarative_role_management/)
 
 ## Разделение миграции и runtime
 
