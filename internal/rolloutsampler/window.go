@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
 // WindowLifetime bounds the time between opening an observation bracket and
@@ -71,6 +73,19 @@ func (s *Sampler) BeginSample(ctx context.Context, request Request) (Window, err
 // bracket and an independent runtime snapshot. Every valid finish attempt
 // consumes its window, including attempts whose publication is uncertain.
 func (s *Sampler) FinishSample(ctx context.Context, request Request, windowID string, at time.Time) (Observation, error) {
+	return s.finishSample(ctx, request, windowID, at, "")
+}
+
+// FinishSampleFrom completes the native bracket only if the selected source
+// is the independently published snapshot named by the controller.
+func (s *Sampler) FinishSampleFrom(ctx context.Context, request Request, windowID string, at time.Time, sourceID string) (Observation, error) {
+	if !jwsv1.ValidID(sourceID) {
+		return Observation{}, ErrInvalid
+	}
+	return s.finishSample(ctx, request, windowID, at, sourceID)
+}
+
+func (s *Sampler) finishSample(ctx context.Context, request Request, windowID string, at time.Time, sourceID string) (Observation, error) {
 	request, err := s.validatedRequest(request)
 	if err != nil {
 		return Observation{}, err
@@ -86,7 +101,7 @@ func (s *Sampler) FinishSample(ctx context.Context, request Request, windowID st
 	}
 	ctx, untilExpired := context.WithDeadline(ctx, window.expiresAt)
 	defer untilExpired()
-	return s.finishObservation(ctx, window.bracket, at.UTC(), window.expiresAt)
+	return s.finishObservation(ctx, window.bracket, at.UTC(), window.expiresAt, sourceID)
 }
 
 func (s *Sampler) takeWindow(ctx context.Context, request Request, id string, at time.Time) (samplingWindow, error) {

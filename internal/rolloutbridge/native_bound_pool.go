@@ -19,11 +19,16 @@ import (
 // node-native and applied-slot authorities. Both must cover the same point,
 // and only the slot-bound receipt is used to propose pool publication.
 type NativeBoundPoolSampler struct {
-	bound  StatusSampler
+	bound  nativeSourceBoundSampler
 	native StatusSampler
 }
 
-func NewNativeBoundPoolSampler(bound, native StatusSampler) (*NativeBoundPoolSampler, error) {
+type nativeSourceBoundSampler interface {
+	BeginSample(context.Context, routeledger.Scope, string, rolloutsampler.Request) (rolloutsampler.Window, error)
+	FinishSampleFrom(context.Context, routeledger.Scope, string, rolloutsampler.Request, rolloutsampler.Window, time.Time, string) (rolloutsampler.Observation, error)
+}
+
+func NewNativeBoundPoolSampler(bound nativeSourceBoundSampler, native StatusSampler) (*NativeBoundPoolSampler, error) {
 	if nilOwner(bound) || nilOwner(native) {
 		return nil, routeledger.ErrInvalid
 	}
@@ -80,7 +85,7 @@ func (s *NativeBoundPoolSampler) Sample(ctx context.Context, scope routeledger.S
 	if !validPoolObservation(source, at, request.Replicas) {
 		return rolloutsampler.Observation{}, routeledger.ErrUnavailable
 	}
-	result, err := s.bound.FinishSample(ctx, scope, target, request, bound, at)
+	result, err := s.bound.FinishSampleFrom(ctx, scope, target, request, bound, at, source.SnapshotID)
 	if err != nil {
 		return rolloutsampler.Observation{}, err
 	}

@@ -110,7 +110,7 @@ func (s *Sampler) Sample(ctx context.Context, request Request) (Observation, err
 	if !wait(ctx, time.Until(at)) {
 		return Observation{}, ErrUnavailable
 	}
-	return s.finishObservation(ctx, bracket, at, at.Add(routeledger.PoolObservationLifetime))
+	return s.finishObservation(ctx, bracket, at, at.Add(routeledger.PoolObservationLifetime), "")
 }
 
 func (s *Sampler) validatedRequest(request Request) (Request, error) {
@@ -195,7 +195,7 @@ func (s *Sampler) beginObservation(ctx context.Context, request Request) (observ
 	}, nil
 }
 
-func (s *Sampler) finishObservation(ctx context.Context, bracket observationBracket, at, expiresAt time.Time) (Observation, error) {
+func (s *Sampler) finishObservation(ctx context.Context, bracket observationBracket, at, expiresAt time.Time, sourceID string) (Observation, error) {
 	if at.Before(bracket.notBefore) || at.After(time.Now()) {
 		return Observation{}, ErrUnavailable
 	}
@@ -203,6 +203,9 @@ func (s *Sampler) finishObservation(ctx context.Context, bracket observationBrac
 	source, err := s.readRuntime(ctx, query)
 	if err != nil {
 		return Observation{}, err
+	}
+	if sourceID != "" && source.SnapshotID != sourceID {
+		return Observation{}, ErrUnavailable
 	}
 	last, err := s.deployment.Observe(ctx, bracket.kubeQuery)
 	if err != nil || !reflect.DeepEqual(bracket.first, last) {

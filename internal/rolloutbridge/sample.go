@@ -31,6 +31,10 @@ type slotSampler interface {
 	FinishSample(context.Context, rolloutsampler.Request, string, time.Time) (rolloutsampler.Observation, error)
 }
 
+type exactSourceSlotSampler interface {
+	FinishSampleFrom(context.Context, rolloutsampler.Request, string, time.Time, string) (rolloutsampler.Observation, error)
+}
+
 type sampleRequest struct {
 	Version          int                 `json:"version"`
 	Scope            scopeWire           `json:"scope"`
@@ -41,19 +45,21 @@ type sampleRequest struct {
 	Action           string              `json:"action,omitempty"`
 	WindowID         string              `json:"windowId,omitempty"`
 	ObservedAt       string              `json:"observedAt,omitempty"`
+	SourceSnapshotID string              `json:"sourceSnapshotId,omitempty"`
 }
 
 type sampleResponse struct {
-	Version     int       `json:"version"`
-	Scope       scopeWire `json:"scope"`
-	Fence       fenceWire `json:"fence"`
-	TargetID    string    `json:"targetId"`
-	ObservedAt  string    `json:"observedAt,omitempty"`
-	InstanceIDs []string  `json:"instanceIds,omitempty"`
-	SnapshotID  string    `json:"snapshotId,omitempty"`
-	WindowID    string    `json:"windowId,omitempty"`
-	NotBefore   string    `json:"notBefore,omitempty"`
-	ExpiresAt   string    `json:"expiresAt,omitempty"`
+	Version          int       `json:"version"`
+	Scope            scopeWire `json:"scope"`
+	Fence            fenceWire `json:"fence"`
+	TargetID         string    `json:"targetId"`
+	ObservedAt       string    `json:"observedAt,omitempty"`
+	InstanceIDs      []string  `json:"instanceIds,omitempty"`
+	SnapshotID       string    `json:"snapshotId,omitempty"`
+	WindowID         string    `json:"windowId,omitempty"`
+	NotBefore        string    `json:"notBefore,omitempty"`
+	ExpiresAt        string    `json:"expiresAt,omitempty"`
+	SourceSnapshotID string    `json:"sourceSnapshotId,omitempty"`
 }
 
 func (r sampleRequest) valid() bool {
@@ -64,16 +70,18 @@ func (r sampleRequest) valid() bool {
 	}
 	switch r.Action {
 	case "", beginSample:
-		return r.WindowID == "" && r.ObservedAt == ""
+		return r.WindowID == "" && r.ObservedAt == "" && r.SourceSnapshotID == ""
 	case finishSample:
-		return jwsv1.ValidID(r.WindowID) && wholeMillisecond(parseSampleTime(r.ObservedAt))
+		return jwsv1.ValidID(r.WindowID) && wholeMillisecond(parseSampleTime(r.ObservedAt)) &&
+			(r.SourceSnapshotID == "" || jwsv1.ValidID(r.SourceSnapshotID))
 	default:
 		return false
 	}
 }
 
 func (r sampleRequest) matches(reply sampleResponse) bool {
-	if reply.Version != wireVersion || reply.Scope != r.Scope || reply.Fence != r.Fence || reply.TargetID != r.TargetID {
+	if reply.Version != wireVersion || reply.Scope != r.Scope || reply.Fence != r.Fence || reply.TargetID != r.TargetID ||
+		reply.SourceSnapshotID != r.SourceSnapshotID {
 		return false
 	}
 	now := time.Now()
@@ -150,7 +158,8 @@ func NewSampleHandler(config HandlerConfig, sampler slotSampler) (http.Handler, 
 
 func (r sampleRequest) sample(ctx context.Context, sampler slotSampler) (sampleResponse, error) {
 	request := rolloutsampler.Request{Fence: r.Fence.fence(), ProtectedTargets: r.ProtectedTargets, Replicas: r.Replicas}
-	reply := sampleResponse{Version: wireVersion, Scope: r.Scope, Fence: r.Fence, TargetID: r.TargetID, WindowID: r.WindowID}
+	reply := sampleResponse{Version: wireVersion, Scope: r.Scope, Fence: r.Fence, TargetID: r.TargetID,
+		WindowID: r.WindowID, SourceSnapshotID: r.SourceSnapshotID}
 	if r.Action == beginSample {
 		window, err := sampler.BeginSample(ctx, request)
 		reply.WindowID = window.ID
@@ -160,7 +169,13 @@ func (r sampleRequest) sample(ctx context.Context, sampler slotSampler) (sampleR
 	}
 	var result rolloutsampler.Observation
 	var err error
-	if r.Action == finishSample {
+	if r.Action == finishSample && r.SourceSnapshotID != "" {
+		sourceSampler, ok := sampler.(exactSourceSlotSampler)
+		if !ok {
+			return sampleResponse{}, rolloutsampler.ErrInvalid
+		}
+		result, err = sourceSampler.FinishSampleFrom(ctx, request, r.WindowID, parseSampleTime(r.ObservedAt), r.SourceSnapshotID)
+	} else if r.Action == finishSample {
 		result, err = sampler.FinishSample(ctx, request, r.WindowID, parseSampleTime(r.ObservedAt))
 	} else {
 		result, err = sampler.Sample(ctx, request)
@@ -203,11 +218,25 @@ func (c *SampleClient) BeginSample(ctx context.Context, scope routeledger.Scope,
 // FinishSample asks the observer to prove the selected common millisecond.
 func (c *SampleClient) FinishSample(ctx context.Context, scope routeledger.Scope, targetID string,
 	request rolloutsampler.Request, window rolloutsampler.Window, at time.Time) (rolloutsampler.Observation, error) {
+	return c.finishSample(ctx, scope, targetID, request, window, at, "")
+}
+
+func (c *SampleClient) FinishSampleFrom(ctx context.Context, scope routeledger.Scope, targetID string,
+	request rolloutsampler.Request, window rolloutsampler.Window, at time.Time, sourceID string) (rolloutsampler.Observation, error) {
+	if !jwsv1.ValidID(sourceID) {
+		return rolloutsampler.Observation{}, routeledger.ErrInvalid
+	}
+	return c.finishSample(ctx, scope, targetID, request, window, at, sourceID)
+}
+
+func (c *SampleClient) finishSample(ctx context.Context, scope routeledger.Scope, targetID string,
+	request rolloutsampler.Request, window rolloutsampler.Window, at time.Time, sourceID string) (rolloutsampler.Observation, error) {
 	if !validWindow(window, time.Now()) || at.Before(window.NotBefore) || !at.Before(window.ExpiresAt) {
 		return rolloutsampler.Observation{}, routeledger.ErrInvalid
 	}
 	input := wireSample(scope, targetID, request)
 	input.Action, input.WindowID, input.ObservedAt = finishSample, window.ID, at.UTC().Format(routeledger.ObservationTimeLayout)
+	input.SourceSnapshotID = sourceID
 	reply, err := c.readSample(ctx, input)
 	return reply.observation(), err
 }

@@ -17,6 +17,7 @@ import (
 type nativeBoundPoolTestSampler struct {
 	begin  func(context.Context, routeledger.Scope, string, rolloutsampler.Request) (rolloutsampler.Window, error)
 	finish func(context.Context, routeledger.Scope, string, rolloutsampler.Request, rolloutsampler.Window, time.Time) (rolloutsampler.Observation, error)
+	source string
 }
 
 func (s nativeBoundPoolTestSampler) BeginSample(ctx context.Context, scope routeledger.Scope, target string,
@@ -26,6 +27,14 @@ func (s nativeBoundPoolTestSampler) BeginSample(ctx context.Context, scope route
 
 func (s nativeBoundPoolTestSampler) FinishSample(ctx context.Context, scope routeledger.Scope, target string,
 	request rolloutsampler.Request, window rolloutsampler.Window, at time.Time) (rolloutsampler.Observation, error) {
+	return s.finish(ctx, scope, target, request, window, at)
+}
+
+func (s nativeBoundPoolTestSampler) FinishSampleFrom(ctx context.Context, scope routeledger.Scope, target string,
+	request rolloutsampler.Request, window rolloutsampler.Window, at time.Time, sourceID string) (rolloutsampler.Observation, error) {
+	if sourceID != s.source {
+		return rolloutsampler.Observation{}, routeledger.ErrUnavailable
+	}
 	return s.finish(ctx, scope, target, request, window, at)
 }
 
@@ -94,10 +103,9 @@ func TestNativeBoundPoolSampleRequiresTwoReceiptsForOnePoint(t *testing.T) {
 			if test.duplicate {
 				nativeReceipt = "bound-receipt"
 			}
-			sampler, err := NewNativeBoundPoolSampler(
-				attester("bound", boundWindow, "bound-receipt", ready),
-				attester("native", nativeWindow, nativeReceipt, test.nativeReady),
-			)
+			bound := attester("bound", boundWindow, "bound-receipt", ready)
+			bound.source = nativeReceipt
+			sampler, err := NewNativeBoundPoolSampler(bound, attester("native", nativeWindow, nativeReceipt, test.nativeReady))
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -113,6 +113,37 @@ func TestSamplerWindowProvesTheSelectedPointExactlyOnce(t *testing.T) {
 	}
 }
 
+func TestSamplerWindowRequiresThePublishedNativeSnapshotID(t *testing.T) {
+	fixture, config, request := newSampleFixture(t)
+	sampler, err := New(config, fixture, fixture, fixture, fixture, fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finish := func(source string) (Observation, string, time.Time, error) {
+		window, err := sampler.BeginSample(t.Context(), request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !wait(t.Context(), time.Until(window.NotBefore)) {
+			t.Fatal("could not reach the common observation time")
+		}
+		observation, err := sampler.FinishSampleFrom(t.Context(), request, window.ID, window.NotBefore, source)
+		return observation, window.ID, window.NotBefore, err
+	}
+	observation, windowID, at, err := finish("different-runtime-receipt")
+	if !errors.Is(err, ErrUnavailable) || observation.SnapshotID != "" || fixture.published != nil {
+		t.Fatalf("wrong native receipt was bound to the slot: %+v, %v", observation, err)
+	}
+	if _, err := sampler.FinishSampleFrom(t.Context(), request, windowID, at, "runtime-1"); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("the failed window could be reused: %v", err)
+	}
+	observation, _, at, err = finish("runtime-1")
+	if err != nil || fixture.published == nil || observation.SnapshotID != fixture.published.SnapshotID ||
+		observation.SnapshotID == "runtime-1" || !observation.Selection.ObservedAt.Equal(at) {
+		t.Fatalf("exact native receipt could not be bound: %+v, %v", observation, err)
+	}
+}
+
 func TestSamplerWindowDoesNotPublishAfterTheNativeOrRuntimeProofChanges(t *testing.T) {
 	for _, test := range []struct {
 		name string
