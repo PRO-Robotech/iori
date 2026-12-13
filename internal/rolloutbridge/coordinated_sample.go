@@ -42,17 +42,42 @@ type CoordinatedObservation struct {
 	Route      statusevidence.ReadEvidence
 }
 
+type statusBracket struct {
+	notBefore, expiresAt time.Time
+	finish               func(context.Context, time.Time) (rolloutsampler.Observation, error)
+}
+
 // ObserveRolloutStatus collects workload and HTTPS evidence at one point.
 // Each bracket starts a new, bounded route capture. Every accepting instance
 // must belong to the independently verified Ready set. The complete route
 // snapshot retains destinations with earlier requests still draining.
 func ObserveRolloutStatus(ctx context.Context, sampler StatusSampler, capture ActiveRouteCapturer,
 	request CoordinatedSampleRequest) (CoordinatedObservation, error) {
+	if nilOwner(sampler) {
+		return CoordinatedObservation{}, routeledger.ErrInvalid
+	}
+	return observeRolloutStatus(ctx, capture, request, func(ctx context.Context, request CoordinatedSampleRequest) (statusBracket, error) {
+		window, err := sampler.BeginSample(ctx, request.Scope, request.WorkloadTargetID, request.Sampling)
+		if err != nil {
+			return statusBracket{}, err
+		}
+		if !validWindow(window, time.Now()) {
+			return statusBracket{}, routeledger.ErrUnavailable
+		}
+		return statusBracket{notBefore: window.NotBefore, expiresAt: window.ExpiresAt,
+			finish: func(ctx context.Context, at time.Time) (rolloutsampler.Observation, error) {
+				return sampler.FinishSample(ctx, request.Scope, request.WorkloadTargetID, request.Sampling, window, at)
+			}}, nil
+	})
+}
+
+func observeRolloutStatus(ctx context.Context, capture ActiveRouteCapturer, request CoordinatedSampleRequest,
+	begin func(context.Context, CoordinatedSampleRequest) (statusBracket, error)) (CoordinatedObservation, error) {
 	fence := request.Sampling.Fence
 	query := routeledger.ActiveQuery{Scope: request.Scope, Generation: fence.Generation, Revision: fence.Revision,
 		TargetsDigest: fence.TargetsDigest, ComponentID: request.ComponentID}
 	targets, digest, ok := store.CanonicalFenceTargets(request.Sampling.ProtectedTargets)
-	if nilOwner(sampler) || nilOwner(capture) || !query.Valid() || !jwsv1.ValidID(fence.ControllerID) ||
+	if nilOwner(capture) || !query.Valid() || !jwsv1.ValidID(fence.ControllerID) ||
 		!jwsv1.ValidID(request.WorkloadTargetID) || !ok || digest != fence.TargetsDigest ||
 		request.Sampling.Replicas <= 0 || request.Sampling.Replicas > routeledger.MaxPoolInstances ||
 		!slices.Contains(targets, store.FenceTarget{Kind: "routes", TargetID: request.Scope.TargetID}) ||
@@ -60,16 +85,13 @@ func ObserveRolloutStatus(ctx context.Context, sampler StatusSampler, capture Ac
 		return CoordinatedObservation{}, routeledger.ErrInvalid
 	}
 	request.Sampling.ProtectedTargets = targets
-	window, err := sampler.BeginSample(ctx, request.Scope, request.WorkloadTargetID, request.Sampling)
+	window, err := begin(ctx, request)
 	if err != nil {
 		return CoordinatedObservation{}, err
 	}
-	if !validWindow(window, time.Now()) {
-		return CoordinatedObservation{}, routeledger.ErrUnavailable
-	}
-	ctx, cancel := context.WithDeadline(ctx, window.ExpiresAt)
+	ctx, cancel := context.WithDeadline(ctx, window.expiresAt)
 	defer cancel()
-	if !waitForObservationPoint(ctx, window.NotBefore) {
+	if !waitForObservationPoint(ctx, window.notBefore) {
 		return CoordinatedObservation{}, routeledger.ErrUnavailable
 	}
 	captureID, err := uuid.NewRandom()
@@ -84,7 +106,7 @@ func ObserveRolloutStatus(ctx context.Context, sampler StatusSampler, capture Ac
 	if !ok || len(accepting) > int(request.Sampling.Replicas) || !waitForObservationPoint(ctx, at) {
 		return CoordinatedObservation{}, routeledger.ErrUnavailable
 	}
-	workload, err := sampler.FinishSample(ctx, request.Scope, request.WorkloadTargetID, request.Sampling, window, at)
+	workload, err := window.finish(ctx, at)
 	if err != nil {
 		return CoordinatedObservation{}, err
 	}
@@ -107,7 +129,7 @@ func ObserveRolloutStatus(ctx context.Context, sampler StatusSampler, capture Ac
 	return CoordinatedObservation{ObservedAt: at, Workload: workload, Route: route}, nil
 }
 
-func coordinatedPoint(query routeledger.ActiveQuery, window rolloutsampler.Window,
+func coordinatedPoint(query routeledger.ActiveQuery, window statusBracket,
 	evidence statusevidence.ReadEvidence) (time.Time, []string, bool) {
 	route := evidence.Route
 	target := store.FenceTarget{Kind: "routes", TargetID: query.Scope.TargetID}
@@ -125,11 +147,11 @@ func coordinatedPoint(query routeledger.ActiveQuery, window rolloutsampler.Windo
 		probe.StartedAt.Before(evidence.ValidFrom) || probe.CompletedAt.Before(probe.StartedAt) {
 		return time.Time{}, nil, false
 	}
-	at := maxTime(window.NotBefore, evidence.ValidFrom, probe.CompletedAt).UTC()
+	at := maxTime(window.notBefore, evidence.ValidFrom, probe.CompletedAt).UTC()
 	if !at.Equal(at.Truncate(time.Millisecond)) {
 		at = at.Truncate(time.Millisecond).Add(time.Millisecond)
 	}
-	if at.After(evidence.MeasuredAt) || !at.Before(window.ExpiresAt) {
+	if at.After(evidence.MeasuredAt) || !at.Before(window.expiresAt) {
 		return time.Time{}, nil, false
 	}
 	var accepting []string

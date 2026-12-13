@@ -37,45 +37,79 @@ func NewNativeBoundPoolSampler(bound nativeSourceBoundSampler, native StatusSamp
 
 func (s *NativeBoundPoolSampler) Sample(ctx context.Context, scope routeledger.Scope, target string,
 	request rolloutsampler.Request) (rolloutsampler.Observation, error) {
+	window, err := s.begin(ctx, CoordinatedSampleRequest{Scope: scope, WorkloadTargetID: target, Sampling: request})
+	if err != nil {
+		return rolloutsampler.Observation{}, err
+	}
+	ctx, cancel := context.WithDeadline(ctx, window.expiresAt)
+	defer cancel()
+	at := maxTime(window.notBefore, time.Now().UTC().Truncate(time.Millisecond)).UTC()
+	if !at.Before(window.expiresAt) || !waitForObservationPoint(ctx, at) {
+		return rolloutsampler.Observation{}, routeledger.ErrUnavailable
+	}
+	result, err := window.finish(ctx, at)
+	if err != nil {
+		return rolloutsampler.Observation{}, err
+	}
+	if !time.Now().Before(at.Add(routeledger.PoolObservationLifetime)) {
+		return rolloutsampler.Observation{}, routeledger.ErrUnavailable
+	}
+	return result, nil
+}
+
+// ObserveStatus captures the route during the same native and bound brackets
+// that support pool publication. Both owners consume their own window IDs.
+func (s *NativeBoundPoolSampler) ObserveStatus(ctx context.Context, capture ActiveRouteCapturer,
+	request CoordinatedSampleRequest) (CoordinatedObservation, error) {
+	return observeRolloutStatus(ctx, capture, request, s.begin)
+}
+
+func (s *NativeBoundPoolSampler) begin(ctx context.Context, input CoordinatedSampleRequest) (statusBracket, error) {
+	scope, target, request := input.Scope, input.WorkloadTargetID, input.Sampling
 	targets, digest, ok := store.CanonicalFenceTargets(request.ProtectedTargets)
 	if !wireSample(scope, target, request).valid() || !ok || digest != request.Fence.TargetsDigest ||
 		!slices.Contains(targets, store.FenceTarget{Kind: "routes", TargetID: scope.TargetID}) ||
 		!slices.Contains(targets, store.FenceTarget{Kind: "workloads", TargetID: target}) {
-		return rolloutsampler.Observation{}, routeledger.ErrInvalid
+		return statusBracket{}, routeledger.ErrInvalid
 	}
 	request.ProtectedTargets = targets
 
 	bound, err := s.bound.BeginSample(ctx, scope, target, request)
 	if err != nil {
-		return rolloutsampler.Observation{}, err
+		return statusBracket{}, err
 	}
 	if !validWindow(bound, time.Now()) {
-		return rolloutsampler.Observation{}, routeledger.ErrUnavailable
+		return statusBracket{}, routeledger.ErrUnavailable
 	}
 	ctx, cancel := context.WithDeadline(ctx, bound.ExpiresAt)
 	defer cancel()
 
 	native, err := s.native.BeginSample(ctx, scope, target, request)
 	if err != nil {
-		return rolloutsampler.Observation{}, err
+		return statusBracket{}, err
 	}
 	now := time.Now().UTC()
 	if !jwsv1.ValidID(native.ID) || !wholeMillisecond(native.NotBefore) ||
 		native.NotBefore.After(now.Add(statusevidence.MaxFutureSkew)) ||
 		!native.ExpiresAt.After(now) || native.ExpiresAt.After(native.NotBefore.Add(rolloutsampler.WindowLifetime)) {
-		return rolloutsampler.Observation{}, routeledger.ErrUnavailable
+		return statusBracket{}, routeledger.ErrUnavailable
 	}
 	expires := bound.ExpiresAt
 	if native.ExpiresAt.Before(expires) {
 		expires = native.ExpiresAt
 	}
-	ctx, finish := context.WithDeadline(ctx, expires)
-	defer finish()
-	at := maxTime(bound.NotBefore, native.NotBefore, now.Truncate(time.Millisecond)).UTC()
-	if !at.Before(expires) || !waitForObservationPoint(ctx, at) {
-		return rolloutsampler.Observation{}, routeledger.ErrUnavailable
+	notBefore := maxTime(bound.NotBefore, native.NotBefore).UTC()
+	if !notBefore.Before(expires) || ctx.Err() != nil {
+		return statusBracket{}, routeledger.ErrUnavailable
 	}
+	return statusBracket{notBefore: notBefore, expiresAt: expires,
+		finish: func(ctx context.Context, at time.Time) (rolloutsampler.Observation, error) {
+			return s.finish(ctx, scope, target, request, bound, native, at)
+		}}, nil
+}
 
+func (s *NativeBoundPoolSampler) finish(ctx context.Context, scope routeledger.Scope, target string,
+	request rolloutsampler.Request, bound, native rolloutsampler.Window, at time.Time) (rolloutsampler.Observation, error) {
 	// Finish the native bracket first. The slot-bound observer reads that
 	// published receipt and proves its own physical edit still matches.
 	source, err := s.native.FinishSample(ctx, scope, target, request, native, at)
@@ -89,8 +123,7 @@ func (s *NativeBoundPoolSampler) Sample(ctx context.Context, scope routeledger.S
 	if err != nil {
 		return rolloutsampler.Observation{}, err
 	}
-	if ctx.Err() != nil || !time.Now().Before(at.Add(routeledger.PoolObservationLifetime)) ||
-		!validPoolObservation(result, at, request.Replicas) || source.SnapshotID == result.SnapshotID ||
+	if ctx.Err() != nil || !validPoolObservation(result, at, request.Replicas) || source.SnapshotID == result.SnapshotID ||
 		!slices.Equal(source.Selection.InstanceIDs, result.Selection.InstanceIDs) {
 		return rolloutsampler.Observation{}, routeledger.ErrUnavailable
 	}

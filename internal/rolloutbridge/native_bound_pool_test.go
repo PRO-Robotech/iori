@@ -124,3 +124,65 @@ func TestNativeBoundPoolSampleRequiresTwoReceiptsForOnePoint(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeBoundStatusCapturesHTTPSWithinBothWindows(t *testing.T) {
+	for _, disjoint := range []bool{false, true} {
+		name := "common point"
+		if disjoint {
+			name = "probe before native bracket"
+		}
+		t.Run(name, func(t *testing.T) {
+			fixture, input := newCoordinatedSampleFixture(t)
+			nativeWindow := fixture.window
+			nativeWindow.ID = "native-window"
+			nativeWindow.NotBefore = nativeWindow.NotBefore.Add(time.Millisecond)
+			nativeWindow.ExpiresAt = nativeWindow.ExpiresAt.Add(-time.Millisecond)
+			if disjoint {
+				nativeWindow.NotBefore = fixture.point.Add(time.Millisecond)
+			}
+			makeAttester := func(owner, snapshot string, window rolloutsampler.Window) nativeBoundPoolTestSampler {
+				return nativeBoundPoolTestSampler{
+					begin: func(_ context.Context, scope routeledger.Scope, target string, request rolloutsampler.Request) (rolloutsampler.Window, error) {
+						fixture.checkSample(scope, target, request)
+						fixture.calls = append(fixture.calls, owner+"-begin")
+						return window, nil
+					},
+					finish: func(_ context.Context, scope routeledger.Scope, target string, request rolloutsampler.Request,
+						got rolloutsampler.Window, at time.Time) (rolloutsampler.Observation, error) {
+						fixture.checkSample(scope, target, request)
+						fixture.calls = append(fixture.calls, owner+"-finish")
+						if got != window || !at.Equal(fixture.point) {
+							t.Fatalf("unexpected bracket or point for %s", owner)
+						}
+						return rolloutsampler.Observation{SnapshotID: snapshot,
+							Selection: routeledger.PoolSelection{ObservedAt: at, InstanceIDs: []string{"pod-a", "pod-b"}}}, nil
+					},
+				}
+			}
+			bound := makeAttester("bound", "bound-receipt", fixture.window)
+			bound.source = "native-receipt"
+			sampler, err := NewNativeBoundPoolSampler(bound, makeAttester("native", bound.source, nativeWindow))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := sampler.ObserveStatus(t.Context(), fixture, input)
+			order := []string{"bound-begin", "native-begin", "capture"}
+			if !disjoint {
+				order = append(order, "native-finish", "bound-finish")
+			}
+			if !slices.Equal(fixture.calls, order) {
+				t.Fatalf("observation order = %v", fixture.calls)
+			}
+			if disjoint {
+				if !errors.Is(err, routeledger.ErrUnavailable) || got.Workload.SnapshotID != "" {
+					t.Fatalf("disjoint HTTPS observation was accepted: %+v, %v", got, err)
+				}
+				return
+			}
+			if err != nil || !got.ObservedAt.Equal(fixture.point) || got.Workload.SnapshotID != "bound-receipt" ||
+				got.Route.Route == nil || len(got.Route.Route.Destinations) != 3 {
+				t.Fatalf("observation lost the exact point or draining destinations: %+v, %v", got, err)
+			}
+		})
+	}
+}
