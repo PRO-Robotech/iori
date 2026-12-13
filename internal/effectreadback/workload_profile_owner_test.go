@@ -205,7 +205,9 @@ func TestWorkloadProfileReaderOptInUsesOrderedProfileBatch(t *testing.T) {
 			wantRequests: 2, wantVerify: true, wantPlan: true},
 		{name: "proposal requires signed inventory", proposal: true, wantError: errUnresolvedTarget},
 		{name: "proposal disagrees with signed inventory", proposal: true, expected: payloadTestImage,
-			wantRequests: 1, wantError: errOwnerUnavailable},
+			wantRequests: 2, wantError: ErrWorkloadProfileProposalInventoryMismatch},
+		{name: "proposal needs a stable close to confirm stale inventory", proposal: true, expected: payloadTestImage, changeFence: true,
+			wantRequests: 2, wantError: errOwnerUnavailable},
 		{name: "proposal without federation", proposal: true, expected: payloadTestPlan, unfederated: true,
 			wantRequests: 1, wantError: errOwnerUnavailable},
 		{name: "proposal mismatch still closes", proposal: true, expected: payloadTestPlan, materialDiff: true,
@@ -314,38 +316,46 @@ func TestWorkloadProfileReaderOptInUsesOrderedProfileBatch(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(reply)
 			})
 			verified := false
-			reader, err := NewWorkloadProfileReader(WorkloadPlanConfig{InstallationID: installation, Target: target,
-				OrderedProfileRead: true, ProfileProposal: tc.proposal, Owner: ownerhttp.Config{Origin: owner.Origin, PeerURI: owner.PeerURI,
-					RootCAs: owner.RootCAs, ClientCertificate: credential}},
-				func(_ context.Context, plan *WorkloadPlan) (bool, error) {
-					if verified || calls.Load() != 1 || plan.Scope != query.Scope || plan.Target != target ||
-						plan.ComponentID != query.ComponentID || plan.ProfileID != query.ProfileID {
-						t.Fatalf("native verification received an invalid plan: %+v", plan)
-					}
-					verified = true
-					if tc.cancelInVerify {
-						cancel()
-					}
-					return !tc.materialDiff, nil
-				})
-			if err != nil {
-				t.Fatal(err)
+			cfg := WorkloadPlanConfig{InstallationID: installation, Target: target,
+				OrderedProfileRead: true, Owner: ownerhttp.Config{Origin: owner.Origin, PeerURI: owner.PeerURI,
+					RootCAs: owner.RootCAs, ClientCertificate: credential}}
+			verify := func(_ context.Context, plan *WorkloadPlan) (bool, error) {
+				if verified || calls.Load() != 1 || plan.Scope != query.Scope || plan.Target != target ||
+					plan.ComponentID != query.ComponentID || plan.ProfileID != query.ProfileID {
+					t.Fatalf("native verification received an invalid plan: %+v", plan)
+				}
+				verified = true
+				if tc.cancelInVerify {
+					cancel()
+				}
+				return !tc.materialDiff, nil
 			}
 			var plan *WorkloadPlan
-			if tc.current {
-				if unlike, err := reader.ReadCurrentWorkloadProfile(ctx, profileQuery); unlike != nil || !errors.Is(err, errUnresolvedTarget) {
-					t.Fatal("current profile read accepted an explicit profile selector")
+			var err error
+			if tc.proposal {
+				reader, openErr := NewWorkloadProfileProposalReader(cfg, verify)
+				if openErr != nil {
+					t.Fatal(openErr)
 				}
-				current := profileQuery
-				current.ProfileID = ""
-				if unlike, err := reader.ReadWorkloadProfile(ctx, current); unlike != nil || !errors.Is(err, errUnresolvedTarget) {
-					t.Fatal("explicit profile read selected a current profile")
-				}
-				plan, err = reader.ReadCurrentWorkloadProfile(ctx, current)
+				plan, err = reader.ReadWorkloadProfileProposal(ctx, profileQuery, tc.expected)
 			} else {
-				selection := profileQuery
-				selection.ExpectedFenceInventoryDigest = tc.expected
-				plan, err = reader.ReadWorkloadProfile(ctx, selection)
+				reader, openErr := NewWorkloadProfileReader(cfg, verify)
+				if openErr != nil {
+					t.Fatal(openErr)
+				}
+				if tc.current {
+					if unlike, err := reader.ReadCurrentWorkloadProfile(ctx, profileQuery); unlike != nil || !errors.Is(err, errUnresolvedTarget) {
+						t.Fatal("current profile read accepted an explicit profile selector")
+					}
+					current := profileQuery
+					current.ProfileID = ""
+					if unlike, err := reader.ReadWorkloadProfile(ctx, current); unlike != nil || !errors.Is(err, errUnresolvedTarget) {
+						t.Fatal("explicit profile read selected a current profile")
+					}
+					plan, err = reader.ReadCurrentWorkloadProfile(ctx, current)
+				} else {
+					plan, err = reader.ReadWorkloadProfile(ctx, profileQuery)
+				}
 			}
 			if !errors.Is(err, tc.wantError) || (plan != nil) != tc.wantPlan || verified != tc.wantVerify || calls.Load() != tc.wantRequests {
 				t.Fatalf("plan=%t verify=%t calls=%d error=%v, want plan=%t verify=%t calls=%d error=%v",

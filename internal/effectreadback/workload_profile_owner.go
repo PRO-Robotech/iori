@@ -6,6 +6,7 @@ package effectreadback
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,9 +23,6 @@ type WorkloadProfileQuery struct {
 	Target         store.FenceTarget
 	ComponentID    string
 	ProfileID      string
-	// ExpectedFenceInventoryDigest pins the native Effect inventory in the
-	// independently signed Projection Metadata window.
-	ExpectedFenceInventoryDigest string
 }
 
 // WorkloadProfileReader returns nil only for an authoritative missing or
@@ -39,6 +37,17 @@ type CurrentWorkloadProfileReader interface {
 	WorkloadProfileReader
 	ReadCurrentWorkloadProfile(context.Context, WorkloadProfileQuery) (*WorkloadPlan, error)
 }
+
+// WorkloadProfileProposalReader checks a provisional record against local
+// material and fresh Effect observations for the independently signed inventory.
+type WorkloadProfileProposalReader interface {
+	ReadWorkloadProfileProposal(context.Context, WorkloadProfileQuery, string) (*WorkloadPlan, error)
+}
+
+// ErrWorkloadProfileProposalInventoryMismatch denotes a freshly bracketed
+// inventory different from the signed request. Only the independent signed
+// Plan lane can confirm the absence of material for that request.
+var ErrWorkloadProfileProposalInventoryMismatch = errors.New("signed workload inventory differs from the protected Effect owner")
 
 // WorkloadProfileVerifier compares a sealed plan to the platform's current
 // native identity and Vault metadata. It returns false only on a proven
@@ -55,39 +64,51 @@ type workloadProfileReader struct {
 // NewWorkloadProfileReader pins a separate read-only credential for the
 // platform plan and fence owner. Neither lookup authorizes a write.
 func NewWorkloadProfileReader(config WorkloadPlanConfig, verify WorkloadProfileVerifier) (CurrentWorkloadProfileReader, error) {
-	if verify == nil || (config.ProfileProposal && !config.OrderedProfileRead) {
+	if verify == nil {
 		return nil, errOwnerConfig
 	}
-	path := "/v1/readback"
-	if config.ProfileProposal {
-		path = workloadProfileProposalPath
-	}
-	upstream, err := newWorkloadPlanClient(config, path)
+	upstream, err := NewWorkloadPlanClient(config)
 	if err != nil {
 		return nil, err
 	}
-	return &workloadProfileReader{upstream: upstream, verify: verify,
-		orderedProfileRead: config.OrderedProfileRead, profileProposal: config.ProfileProposal}, nil
+	return &workloadProfileReader{upstream: upstream, verify: verify, orderedProfileRead: config.OrderedProfileRead}, nil
+}
+
+func NewWorkloadProfileProposalReader(config WorkloadPlanConfig, verify WorkloadProfileVerifier) (WorkloadProfileProposalReader, error) {
+	if verify == nil {
+		return nil, errOwnerConfig
+	}
+	upstream, err := newWorkloadPlanClient(config, workloadProfileProposalPath)
+	if err != nil {
+		return nil, err
+	}
+	return &workloadProfileReader{upstream: upstream, verify: verify, orderedProfileRead: true, profileProposal: true}, nil
 }
 
 func (r *workloadProfileReader) ReadWorkloadProfile(ctx context.Context, query WorkloadProfileQuery) (*WorkloadPlan, error) {
-	if !wireIDPattern.MatchString(query.ProfileID) {
+	if r.profileProposal || !wireIDPattern.MatchString(query.ProfileID) {
 		return nil, errUnresolvedTarget
 	}
-	return r.readProfile(ctx, query)
+	return r.readProfile(ctx, query, "")
 }
 
 func (r *workloadProfileReader) ReadCurrentWorkloadProfile(ctx context.Context, query WorkloadProfileQuery) (*WorkloadPlan, error) {
 	if query.ProfileID != "" || r.profileProposal {
 		return nil, errUnresolvedTarget
 	}
-	return r.readProfile(ctx, query)
+	return r.readProfile(ctx, query, "")
 }
 
-func (r *workloadProfileReader) readProfile(ctx context.Context, query WorkloadProfileQuery) (*WorkloadPlan, error) {
+func (r *workloadProfileReader) ReadWorkloadProfileProposal(ctx context.Context, query WorkloadProfileQuery, signedInventory string) (*WorkloadPlan, error) {
+	if !r.profileProposal || !wireIDPattern.MatchString(query.ProfileID) || !wireDigestPattern.MatchString(signedInventory) {
+		return nil, errUnresolvedTarget
+	}
+	return r.readProfile(ctx, query, signedInventory)
+}
+
+func (r *workloadProfileReader) readProfile(ctx context.Context, query WorkloadProfileQuery, signedInventory string) (*WorkloadPlan, error) {
 	if query.InstallationID != r.upstream.installation || query.Target != r.upstream.target ||
-		!componentIDPattern.MatchString(query.ComponentID) ||
-		(r.profileProposal && !wireDigestPattern.MatchString(query.ExpectedFenceInventoryDigest)) {
+		!componentIDPattern.MatchString(query.ComponentID) {
 		return nil, errUnresolvedTarget
 	}
 	scope, err := newWireScope(query.InstallationID, query.Scope)
@@ -113,10 +134,11 @@ func (r *workloadProfileReader) readProfile(ctx context.Context, query WorkloadP
 	if err != nil {
 		return nil, err
 	}
-	if ctx.Err() != nil || (r.profileProposal && before.InventoryDigest != query.ExpectedFenceInventoryDigest) {
+	if ctx.Err() != nil {
 		return nil, errOwnerUnavailable
 	}
-	if plan != nil {
+	inventoryMatches := !r.profileProposal || before.InventoryDigest == signedInventory
+	if plan != nil && inventoryMatches {
 		if r.profileProposal && (plan.DirectDelivery == nil || plan.DirectDelivery.FederationTokenAudience == "") {
 			return nil, errOwnerUnavailable
 		}
@@ -134,6 +156,9 @@ func (r *workloadProfileReader) readProfile(ctx context.Context, query WorkloadP
 	}
 	if r.profileProposal && (after.SnapshotID == before.SnapshotID || !after.ReadAt.After(before.ReadAt)) {
 		return nil, errOwnerUnavailable
+	}
+	if !inventoryMatches {
+		return nil, ErrWorkloadProfileProposalInventoryMismatch
 	}
 	return plan, nil
 }

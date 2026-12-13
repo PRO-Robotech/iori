@@ -48,7 +48,7 @@ type ProjectionMetadataPlanReader interface {
 type projectionMetadataDependencies struct {
 	lifecycle ProjectionMetadataLifecycle
 	plans     ProjectionMetadataPlanReader
-	profiles  effectreadback.WorkloadProfileReader
+	proposal  effectreadback.WorkloadProfileProposalReader
 }
 
 const (
@@ -62,16 +62,13 @@ const (
 // NewWorkloadReaderWithProjectionMetadata enrolls only this Deployment reader.
 // The slot continues to use its independently configured inventory readers.
 func NewWorkloadReaderWithProjectionMetadata(slot *WorkloadSlot, applied *Reader, lifecycle ProjectionMetadataLifecycle,
-	plans ProjectionMetadataPlanReader, corroborator effectreadback.WorkloadProfileReader,
+	plans ProjectionMetadataPlanReader, proposal effectreadback.WorkloadProfileProposalReader,
 ) (*WorkloadReader, error) {
 	reader, err := NewWorkloadReader(slot, applied)
 	if err != nil || slot.deploy == nil || lifecycle == nil || plans == nil {
 		return nil, ErrProjectionUnavailable
 	}
-	if corroborator == nil {
-		corroborator = slot.deploy.profiles
-	}
-	reader.metadata = &projectionMetadataDependencies{lifecycle: lifecycle, plans: plans, profiles: corroborator}
+	reader.metadata = &projectionMetadataDependencies{lifecycle: lifecycle, plans: plans, proposal: proposal}
 	return reader, nil
 }
 
@@ -219,6 +216,7 @@ func (r *WorkloadReader) readProjectionMetadataHalf(ctx context.Context, window 
 	challenge, signed := window.PlanOpenings()
 	var approved *scopedplan.Readback
 	var live *effectreadback.WorkloadPlan
+	var inventoryMismatch bool
 	group, read := errgroup.WithContext(ctx)
 	group.Go(func() error {
 		started := time.Now()
@@ -234,11 +232,21 @@ func (r *WorkloadReader) readProjectionMetadataHalf(ctx context.Context, window 
 	group.Go(func() error {
 		started := time.Now()
 		var err error
-		live, err = r.metadata.profiles.ReadWorkloadProfile(read, effectreadback.WorkloadProfileQuery{
+		profileQuery := effectreadback.WorkloadProfileQuery{
 			InstallationID: slot.key.InstallationID, Scope: target.Scope, Target: store.FenceTarget{Kind: "workloads", TargetID: target.WorkloadTargetID},
-			ComponentID: target.ComponentID, ProfileID: target.ProfileID, ExpectedFenceInventoryDigest: query.FenceInventoryDigest,
-		})
+			ComponentID: target.ComponentID, ProfileID: target.ProfileID,
+		}
+		if r.metadata.proposal != nil {
+			live, err = r.metadata.proposal.ReadWorkloadProfileProposal(read, profileQuery, query.FenceInventoryDigest)
+			inventoryMismatch = err == effectreadback.ErrWorkloadProfileProposalInventoryMismatch
+		} else {
+			live, err = slot.deploy.profiles.ReadWorkloadProfile(read, profileQuery)
+		}
 		profileTime = time.Since(started)
+		if inventoryMismatch {
+			profileOutcome = "inventory_mismatch"
+			return nil
+		}
 		profileOutcome = workloadobservation.ProjectionMetadataTimingOutcome(read.Err(), err)
 		if profileOutcome == "ok" && live == nil {
 			profileOutcome = "missing"
@@ -246,6 +254,9 @@ func (r *WorkloadReader) readProjectionMetadataHalf(ctx context.Context, window 
 		return err
 	})
 	if group.Wait() != nil || ctx.Err() != nil {
+		return nil, nil, ErrProjectionUnavailable
+	}
+	if inventoryMismatch && approved != nil {
 		return nil, nil, ErrProjectionUnavailable
 	}
 	if approved == nil || live == nil {

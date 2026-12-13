@@ -158,9 +158,8 @@ func (c vaultProjectionOwnerConfig) openWorkloadSlot(w projectionWorkloadSlot, b
 	}
 	target := store.FenceTarget{Kind: "workloads", TargetID: pin.TargetID}
 	if metadata != nil && metadata.proposal != nil {
-		metadata.profiles, err = effectreadback.NewWorkloadProfileReader(effectreadback.WorkloadPlanConfig{
+		metadata.corroborator, err = effectreadback.NewWorkloadProfileProposalReader(effectreadback.WorkloadPlanConfig{
 			InstallationID: config.InstallationID, Target: target, Owner: *metadata.proposal,
-			OrderedProfileRead: true, ProfileProposal: true,
 		}, verify)
 		if err != nil {
 			return nil, nil, err
@@ -218,7 +217,7 @@ type installedVaultProjectionMetadata struct {
 	coordinator, plan ownerhttp.Config
 	openings          *workloadobservation.ObservationOpeningVerifier
 	proposal          *ownerhttp.Config
-	profiles          effectreadback.WorkloadProfileReader
+	corroborator      effectreadback.WorkloadProfileProposalReader
 }
 
 func (c vaultProjectionOwnerConfig) loadProjectionMetadataClients(ctx context.Context, w projectionWorkloadSlot) (*installedVaultProjectionMetadata, error) {

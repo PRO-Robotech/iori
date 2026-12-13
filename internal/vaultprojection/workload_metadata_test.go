@@ -15,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/scopedplan"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
@@ -76,6 +77,44 @@ func TestWorkloadProjectionMetadataRequiresItsWholeRequestWindow(t *testing.T) {
 	}
 }
 
+func TestProjectionMetadataProposalInventoryMismatchRequiresSignedAbsence(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		missing bool
+		planErr error
+		want    error
+	}{
+		{name: "independently confirmed absence", missing: true},
+		{name: "signed plan disagrees", want: ErrProjectionUnavailable},
+		{name: "signed read incomplete", planErr: context.DeadlineExceeded, want: ErrProjectionUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWorkloadMetadataFixture(t)
+			f.missingOpeningPlan, f.openingPlanErr = tc.missing, tc.planErr
+			proposal := projectionProfileProposalTestFunc(func(_ context.Context, query effectreadback.WorkloadProfileQuery, digest string) (*effectreadback.WorkloadPlan, error) {
+				if digest != f.query.FenceInventoryDigest || query.Scope != f.approved.Scope || query.ProfileID != f.reader.slot.pin.ProfileID {
+					t.Errorf("proposal escaped the signed Projection Metadata scope")
+				}
+				return nil, effectreadback.ErrWorkloadProfileProposalInventoryMismatch
+			})
+			reader, err := NewWorkloadReaderWithProjectionMetadata(f.reader.slot, f.reader.applied, f, f, proposal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := reader.ReadWorkloadProjection(t.Context(), f.query)
+			if result != nil || !errors.Is(err, tc.want) || !slices.Equal(f.steps, []string{"begin", "plan-1"}) || len(f.profilesRead) != 0 {
+				t.Fatalf("result=%+v error=%v steps=%v ordinary profiles=%d", result, err, f.steps, len(f.profilesRead))
+			}
+		})
+	}
+}
+
+type projectionProfileProposalTestFunc func(context.Context, effectreadback.WorkloadProfileQuery, string) (*effectreadback.WorkloadPlan, error)
+
+func (f projectionProfileProposalTestFunc) ReadWorkloadProfileProposal(ctx context.Context, q effectreadback.WorkloadProfileQuery, digest string) (*effectreadback.WorkloadPlan, error) {
+	return f(ctx, q, digest)
+}
+
 func TestProjectionMetadataHalfTimingSeparatesPlanAndProfile(t *testing.T) {
 	var output bytes.Buffer
 	prior := slog.Default()
@@ -132,6 +171,8 @@ type workloadMetadataFixture struct {
 	applied              workloadobservation.ProjectionMetadataAppliedACL
 	claimErr, advanceErr error
 	closingPlanErr       error
+	openingPlanErr       error
+	missingOpeningPlan   bool
 	onSeal               func()
 	openingHeadObserved  bool
 	openingHead          func(context.Context, ProjectionKey) (Revision, error)
@@ -270,6 +311,9 @@ func (f *workloadMetadataFixture) ReadProjectionMetadata(ctx context.Context, qu
 		f.steps = append(f.steps, "plan-1")
 		if len(predecessors) != 0 {
 			f.t.Error("first Plan unexpectedly has a predecessor")
+		}
+		if f.openingPlanErr != nil || f.missingOpeningPlan {
+			return nil, f.openingPlanErr
 		}
 	case 5:
 		f.steps = append(f.steps, "plan-5")

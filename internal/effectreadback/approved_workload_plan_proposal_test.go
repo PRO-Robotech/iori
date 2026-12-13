@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 const profileProposalTestURI = "spiffe://d6.test/profile-proposal-verifier"
@@ -127,6 +129,13 @@ func TestApprovedPlanOwnerProfileProposalFencesBeforeApproval(t *testing.T) {
 		}, status: http.StatusOK, row: statusevidence.Unavailable, events: []string{"fence", "find"}},
 		{name: "cancelled read", edit: func(f *planProposalFixture) { f.cancel() },
 			status: http.StatusServiceUnavailable},
+		{name: "peer no longer valid after WAL", edit: func(f *planProposalFixture) {
+			f.store.afterFind = func() {
+				leaf := *f.peer.PeerCertificates[0]
+				leaf.NotAfter = time.Now().Add(-time.Second)
+				f.peer.PeerCertificates[0], f.peer.VerifiedChains[0][0] = &leaf, &leaf
+			}
+		}, status: http.StatusServiceUnavailable, events: []string{"fence", "find"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newPlanProposalFixture(t)
@@ -170,6 +179,35 @@ func TestApprovedPlanOwnerProfileProposalFencesBeforeApproval(t *testing.T) {
 				t.Fatalf("closing request did not independently read the fence: %s, events=%v", reply.Body, f.events)
 			}
 		})
+	}
+}
+
+func TestApprovedPlanOwnerProfileProposalPreservesSnapshotIdentity(t *testing.T) {
+	f := newPlanProposalFixture(t)
+	plan := f.store.plan
+	type originalSelection struct {
+		InstallationID string
+		Scope          statusevidence.Scope
+		Target         store.FenceTarget
+		ComponentID    string
+		ProfileID      string
+	}
+	selection := originalSelection{
+		InstallationID: f.selection.InstallationID, Scope: f.selection.Scope, Target: f.selection.Target,
+		ComponentID: f.selection.ComponentID, ProfileID: f.selection.ProfileID,
+	}
+	original := workloadTestBodyJSON(t, struct {
+		Selection  originalSelection
+		Data       json.RawMessage
+		ApprovedAt time.Time
+	}{selection, plan.Data, plan.ApprovedAt.UTC()})
+	originalDigest := sha256.Sum256(original)
+	value := approvedPlanValue(*plan, f.selection)
+	if value == nil || value.SnapshotID != "plan-"+hex.EncodeToString(originalDigest[:]) {
+		t.Fatalf("proposal changed the existing stored plan identity: %+v", value)
+	}
+	if !bytes.Equal(workloadTestBodyJSON(t, selection), workloadTestBodyJSON(t, f.selection)) {
+		t.Fatal("proposal changed the existing Plan selection on the signed wire")
 	}
 }
 
@@ -239,9 +277,10 @@ func TestApprovedPlanOwnerProfileProposalConfiguration(t *testing.T) {
 
 type planProposalTestStore struct {
 	materialPlanTestStore
-	want WorkloadProfileQuery
-	err  error
-	t    *testing.T
+	want      WorkloadProfileQuery
+	err       error
+	t         *testing.T
+	afterFind func()
 }
 
 func (s *planProposalTestStore) FindApprovedWorkloadPlan(ctx context.Context, selection WorkloadProfileQuery) (*ApprovedWorkloadPlan, error) {
@@ -249,6 +288,9 @@ func (s *planProposalTestStore) FindApprovedWorkloadPlan(ctx context.Context, se
 		s.t.Fatalf("WAL selection = %+v, want %+v", selection, s.want)
 	}
 	plan, err := s.materialPlanTestStore.FindApprovedWorkloadPlan(ctx, selection)
+	if s.afterFind != nil {
+		s.afterFind()
+	}
 	if s.err != nil {
 		return nil, s.err
 	}

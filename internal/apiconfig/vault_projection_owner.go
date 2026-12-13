@@ -183,7 +183,7 @@ func (c vaultProjectionOwnerConfig) openProofHandlers(ctx context.Context, reade
 	}
 	var source *vaultprojection.WorkloadReader
 	if metadata != nil {
-		source, err = vaultprojection.NewWorkloadReaderWithProjectionMetadata(slots[0], reader, metadata.lifecycle, metadata.plans, metadata.profiles)
+		source, err = vaultprojection.NewWorkloadReaderWithProjectionMetadata(slots[0], reader, metadata.lifecycle, metadata.plans, metadata.corroborator)
 	} else {
 		source, err = vaultprojection.NewWorkloadReader(slots[0], reader)
 	}

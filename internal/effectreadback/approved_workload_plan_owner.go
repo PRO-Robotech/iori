@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -145,27 +146,49 @@ func NewWorkloadPlanOwner(config WorkloadPlanOwnerConfig, storage ApprovedWorklo
 	if len(proposalReaders) == 0 {
 		return read, publish, nil
 	}
-	proposal := workloadAuthorityRequestHandler(workloadProfileProposalPath, config.Timeout, func(r *http.Request) (WorkloadPlanProfileProposalReader, bool) {
+	proposal := workloadAuthorityRequestHandler(workloadProfileProposalPath, config.Timeout, func(r *http.Request) (profileProposalPeer, bool) {
 		if len(r.Header.Values("Authorization")) != 0 || r.TLS == nil || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) {
-			return WorkloadPlanProfileProposalReader{}, false
+			return profileProposalPeer{}, false
 		}
 		leaf := r.TLS.PeerCertificates[0]
 		if len(leaf.URIs) != 1 || leaf.URIs[0] == nil || len(leaf.RawSubjectPublicKeyInfo) == 0 {
-			return WorkloadPlanProfileProposalReader{}, false
+			return profileProposalPeer{}, false
 		}
 		peer, enrolled := proposalReaders[leaf.URIs[0].String()]
-		return peer, enrolled && matchesOwnerPeer(leaf, peer.PeerURI) &&
+		return profileProposalPeer{grant: peer, connection: r.TLS}, enrolled && matchesOwnerPeer(leaf, peer.PeerURI) &&
 			sha256.Sum256(leaf.RawSubjectPublicKeyInfo) == peer.PeerKeySHA256
-	}, func(ctx context.Context, w http.ResponseWriter, peer WorkloadPlanProfileProposalReader, body []byte) {
+	}, func(ctx context.Context, w http.ResponseWriter, peer profileProposalPeer, body []byte) {
 		owner.readProposal(ctx, w, config.InstallationID, peer, body)
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == workloadProfileProposalPath {
-			proposal.ServeHTTP(w, r)
+			deadline := time.Now().Add(config.Timeout)
+			if r.TLS != nil && len(r.TLS.PeerCertificates) != 0 && r.TLS.PeerCertificates[0] != nil {
+				if expires := r.TLS.PeerCertificates[0].NotAfter; expires.Before(deadline) {
+					deadline = expires
+				}
+			}
+			ctx, cancel := context.WithDeadline(r.Context(), deadline)
+			defer cancel()
+			deadline, _ = ctx.Deadline()
+			controller := http.NewResponseController(w)
+			if controller.SetReadDeadline(deadline) == nil {
+				defer func() { _ = controller.SetReadDeadline(time.Time{}) }()
+			}
+			proposal.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
 		read.ServeHTTP(w, r)
 	}), publish, nil
+}
+
+type profileProposalPeer struct {
+	grant      WorkloadPlanProfileProposalReader
+	connection *tls.ConnectionState
+}
+
+func (p profileProposalPeer) valid() bool {
+	return ownerhttp.PeerValidAt(*p.connection, time.Now())
 }
 
 func workloadAuthorityHandler(path string, budget time.Duration, peers map[string]*workloadAccess,
@@ -362,11 +385,11 @@ func (o *approvedWorkloadPlanOwner) read(ctx context.Context, w http.ResponseWri
 		}
 		response.Results = append(response.Results, row)
 	}
-	writePlanReadback(ctx, w, response)
+	writePlanReadback(ctx, w, response, nil)
 }
 
 func (o *approvedWorkloadPlanOwner) readProposal(ctx context.Context, w http.ResponseWriter, installation string,
-	peer WorkloadPlanProfileProposalReader, body []byte) {
+	peer profileProposalPeer, body []byte) {
 	var packet workloadReadRequest
 	if decodeObject(body, &packet) != nil || packet.Version != 1 || !wireIDPattern.MatchString(packet.RequestID) ||
 		(len(packet.Items) != 1 && len(packet.Items) != 2) || packet.Items[0].Kind != "fence" {
@@ -399,13 +422,14 @@ func (o *approvedWorkloadPlanOwner) readProposal(ctx context.Context, w http.Res
 			return
 		}
 	}
-	address := wireAddress{AccountID: peer.AccountID, ProjectID: peer.ProjectID, ApplicationID: peer.ApplicationID, EnvironmentID: peer.EnvironmentID}
-	if packet.Scope.InstallationID != installation || packet.Scope.Address != address || opening.Target.TargetID != peer.TargetID ||
-		(len(packet.Items) == 2 && (selection.ComponentID != peer.ComponentID || selection.ProfileID != peer.ProfileID)) {
+	grant := peer.grant
+	address := wireAddress{AccountID: grant.AccountID, ProjectID: grant.ProjectID, ApplicationID: grant.ApplicationID, EnvironmentID: grant.EnvironmentID}
+	if packet.Scope.InstallationID != installation || packet.Scope.Address != address || opening.Target.TargetID != grant.TargetID ||
+		(len(packet.Items) == 2 && (selection.ComponentID != grant.ComponentID || selection.ProfileID != grant.ProfileID)) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || !peer.valid() {
 		planOwnerUnavailable(w)
 		return
 	}
@@ -419,7 +443,7 @@ func (o *approvedWorkloadPlanOwner) readProposal(ctx context.Context, w http.Res
 	if len(packet.Items) == 2 {
 		response.Results = append(response.Results, o.readApprovedProfileProposal(ctx, packet.Items[1], selection))
 	}
-	writePlanReadback(ctx, w, response)
+	writePlanReadback(ctx, w, response, peer.valid)
 }
 
 // readApprovedProfileProposal returns immutable evidence to the enrolled
@@ -448,9 +472,9 @@ func (o *approvedWorkloadPlanOwner) readApprovedProfileProposal(ctx context.Cont
 	return row
 }
 
-func writePlanReadback(ctx context.Context, w http.ResponseWriter, response wireResponse) {
+func writePlanReadback(ctx context.Context, w http.ResponseWriter, response wireResponse, authorized func() bool) {
 	encoded, err := json.Marshal(response)
-	if err != nil || ctx.Err() != nil {
+	if err != nil || ctx.Err() != nil || (authorized != nil && !authorized()) {
 		planOwnerUnavailable(w)
 		return
 	}

@@ -40,10 +40,6 @@ type WorkloadPlanConfig struct {
 	// OrderedProfileRead opts into the ordered fence-and-plan request for
 	// a workload profile owner that supports it.
 	OrderedProfileRead bool
-
-	// ProfileProposal is only for a profile verifier that checks the material
-	// itself, closes the fence, and has a separate live Plan observer.
-	ProfileProposal bool
 }
 
 type WorkloadPlanClient struct {
@@ -118,9 +114,6 @@ type workloadPlanData struct {
 }
 
 func NewWorkloadPlanClient(config WorkloadPlanConfig) (*WorkloadPlanClient, error) {
-	if config.ProfileProposal {
-		return nil, errOwnerConfig
-	}
 	return newWorkloadPlanClient(config, "/v1/readback")
 }
 
