@@ -1,0 +1,187 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/pkg/controllerclient"
+)
+
+type assignmentControllerConfig struct {
+	Version        int                               `json:"version"`
+	InstallationID string                            `json:"installationId"`
+	StateDirectory string                            `json:"stateDirectory"`
+	PollInterval   Duration                          `json:"pollInterval"`
+	Timeout        Duration                          `json:"timeout"`
+	Iori           assignmentControllerIori          `json:"iori"`
+	Proofs         AssignmentProof                   `json:"proofs"`
+	Environments   []assignmentControllerEnvironment `json:"environments"`
+}
+
+type assignmentControllerIori struct {
+	ControllerID    string    `json:"controllerId"`
+	AccountID       string    `json:"accountId"`
+	PrivateAudience string    `json:"privateAudience"`
+	BearerFile      string    `json:"bearerFile"`
+	Connection      ReadOwner `json:"connection"`
+}
+
+type assignmentControllerEnvironment struct {
+	Address fenceproof.Address          `json:"address"`
+	Owners  []assignmentControllerOwner `json:"owners"`
+}
+
+type assignmentControllerOwner struct {
+	Kind     string    `json:"kind"`
+	TargetID string    `json:"targetId"`
+	Control  ReadOwner `json:"control"`
+}
+
+type controllerEndpointPin struct {
+	Target    store.FenceTarget `json:"target"`
+	Origin    string            `json:"origin"`
+	PeerURI   string            `json:"peerUri"`
+	ClientURI string            `json:"clientUri"`
+}
+
+// OpenAssignmentController loads the operator's enrollment and starts no
+// reconciliation until the caller polls. The returned function closes both
+// private Iori connections and releases the state directory lock.
+func OpenAssignmentController(path string) (*assignmentcontroller.Controller, time.Duration, func(), error) {
+	raw, err := readMaterial(path, 4<<20, false)
+	if err != nil {
+		return nil, 0, nil, errors.New("could not read trusted assignment controller configuration")
+	}
+	var cfg assignmentControllerConfig
+	if err := decodeStrictJSON(raw, &cfg, "assignment controller configuration"); err != nil {
+		return nil, 0, nil, err
+	}
+	budget := cfg.Timeout.Value()
+	if cfg.Version != 1 || !installationIDPattern.MatchString(cfg.InstallationID) ||
+		!validMaterialPath(cfg.StateDirectory) || !validMaterialPath(cfg.Iori.BearerFile) ||
+		budget <= 0 || budget > 30*time.Second || cfg.PollInterval.Value() < time.Second || cfg.PollInterval.Value() > time.Minute {
+		return nil, 0, nil, errors.New("invalid assignment controller startup configuration")
+	}
+	verifier, err := cfg.Proofs.load()
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	trust, pin, err := loadControllerEndpoint(cfg.Iori.Connection, budget)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	enrollments, err := cfg.loadEnrollments(pin)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	journal, err := assignmentcontroller.OpenJournal(cfg.StateDirectory)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	transport := controllerclient.Config{Origin: trust.Origin, PeerURI: trust.PeerURI,
+		RootCAs: trust.RootCAs, ClientCertificate: trust.ClientCertificate, Timeout: budget,
+		Credential: effectTokenFile(cfg.Iori.BearerFile, false), ControllerID: cfg.Iori.ControllerID,
+		AccountID: cfg.Iori.AccountID, PrivateAudience: cfg.Iori.PrivateAudience}
+	reader, err := controllerclient.OpenReader(transport)
+	if err != nil {
+		_ = journal.Close()
+		return nil, 0, nil, err
+	}
+	reporter, err := controllerclient.OpenReporter(transport)
+	if err != nil {
+		_ = reader.Close()
+		_ = journal.Close()
+		return nil, 0, nil, err
+	}
+	closeAll := func() {
+		_ = reporter.Close()
+		_ = reader.Close()
+		_ = journal.Close()
+	}
+	controller, err := assignmentcontroller.New(reader, reporter, journal, verifier, enrollments)
+	if err != nil {
+		closeAll()
+		return nil, 0, nil, err
+	}
+	return controller, cfg.PollInterval.Value(), closeAll, nil
+}
+
+func (cfg assignmentControllerConfig) loadEnrollments(iori controllerEndpointPin) ([]assignmentcontroller.Enrollment, error) {
+	covered := make(map[store.FenceTarget]bool)
+	for _, key := range cfg.Proofs.Keys {
+		for _, scope := range key.Scopes {
+			if scope.Mechanism == "fenced_at_owner" {
+				covered[store.FenceTarget{Kind: scope.Kind, TargetID: scope.TargetID}] = true
+			}
+		}
+	}
+	identities := map[string]bool{iori.PeerURI: true, iori.ClientURI: true}
+	origins := map[string]bool{iori.Origin: true}
+	result := make([]assignmentcontroller.Enrollment, 0, len(cfg.Environments))
+	for _, env := range cfg.Environments {
+		enrollment := assignmentcontroller.Enrollment{Address: env.Address}
+		pins := make([]controllerEndpointPin, 0, len(env.Owners))
+		for _, owner := range env.Owners {
+			target := store.FenceTarget{Kind: owner.Kind, TargetID: owner.TargetID}
+			if !covered[target] {
+				return nil, errors.New("enrolled target requires a pinned owner proof key")
+			}
+			trust, pin, err := loadControllerEndpoint(owner.Control, cfg.Timeout.Value())
+			if err != nil {
+				return nil, err
+			}
+			if origins[pin.Origin] || identities[pin.PeerURI] || identities[pin.ClientURI] {
+				return nil, errors.New("effect owners require distinct pinned endpoints and mTLS identities")
+			}
+			origins[pin.Origin], identities[pin.PeerURI], identities[pin.ClientURI] = true, true, true
+			trust.Path, trust.RequestLimit, trust.ResponseLimit = "/v1/control", 4<<20, 4<<20
+			client, err := ownerhttp.New(trust)
+			if err != nil {
+				return nil, err
+			}
+			enrollment.Owners = append(enrollment.Owners, assignmentcontroller.Owner{Target: target, Transport: client})
+			pin.Target = target
+			pins = append(pins, pin)
+		}
+		slices.SortFunc(pins, func(a, b controllerEndpointPin) int { return store.CompareFenceTargets(a.Target, b.Target) })
+		binding, err := json.Marshal(struct {
+			InstallationID, ControllerID, AccountID, PrivateAudience string
+			Address                                                  fenceproof.Address
+			Iori                                                     controllerEndpointPin
+			Owners                                                   []controllerEndpointPin
+		}{cfg.InstallationID, cfg.Iori.ControllerID, cfg.Iori.AccountID, cfg.Iori.PrivateAudience, env.Address, iori, pins})
+		if err != nil {
+			return nil, err
+		}
+		enrollment.Binding = fmt.Sprintf("sha256:%x", sha256.Sum256(binding))
+		result = append(result, enrollment)
+	}
+	return result, nil
+}
+
+func loadControllerEndpoint(endpoint ReadOwner, budget time.Duration) (ownerhttp.Config, controllerEndpointPin, error) {
+	trust, err := loadWorkloadOwnerTransport(endpoint, budget, endpoint.PeerURI)
+	if err != nil {
+		return ownerhttp.Config{}, controllerEndpointPin{}, err
+	}
+	origin, err := ioriclient.NormalizeOrigin(trust.Origin)
+	leaf := trust.ClientCertificate.Leaf
+	if err != nil || leaf.IsCA || !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageClientAuth) {
+		return ownerhttp.Config{}, controllerEndpointPin{}, errors.New("invalid assignment controller endpoint or client certificate")
+	}
+	pin := controllerEndpointPin{Origin: origin, PeerURI: trust.PeerURI, ClientURI: leaf.URIs[0].String()}
+	return trust, pin, nil
+}
