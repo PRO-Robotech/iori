@@ -11,7 +11,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 const rolloutTargetFields = `,"targetId":"workload-target"`
@@ -68,6 +71,77 @@ func TestRolloutControlDispatchesExactSlotOperations(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCheckedRolloutControlRequiresExactScopedLayout(t *testing.T) {
+	const slotA = `{"targetId":"slot-a","clusterId":"cluster","namespaceUid":"namespace","deploymentUid":"deployment-a"}`
+	const slotB = `{"targetId":"slot-b","clusterId":"cluster","namespaceUid":"namespace","deploymentUid":"deployment-b"}`
+	const route = `,"routeId":"route-1","routeVersion":"v1"`
+	layout := route + `,"slots":[` + slotA + `,` + slotB + `]`
+	peer := testTLS(t, testPeer)
+	scope := ownercontrol.Scope{InstallationID: testScope.InstallationID, ControllerID: testFence.ControllerID,
+		Address: fenceproof.Address(testScope.Address), Target: store.FenceTarget{Kind: "routes", TargetID: testScope.TargetID}}
+	owner := &checkedRolloutStub{rolloutStub: newRolloutStub()}
+	handler := rolloutHandler(t, owner, true)
+	for _, test := range []struct {
+		name   string
+		fields string
+		scoped bool
+		status int
+	}{
+		{"legacy path", layout, false, http.StatusBadRequest},
+		{"route alias", strings.Replace(layout, `"route-1"`, `"another-route"`, 1), true, http.StatusConflict},
+		{"route version", strings.Replace(layout, `"v1"`, `"v2"`, 1), true, http.StatusConflict},
+		{"missing standby", route + `,"slots":[` + slotA + `]`, true, http.StatusBadRequest},
+		{"duplicate target", route + `,"slots":[` + slotA + `,` + slotA + `]`, true, http.StatusBadRequest},
+		{"noncanonical order", route + `,"slots":[` + slotB + `,` + slotA + `]`, true, http.StatusBadRequest},
+		{"unknown physical field", strings.Replace(layout, `"namespaceUid"`, `"namespaceUID"`, 1), true, http.StatusBadRequest},
+		{"duplicate physical field", strings.Replace(layout, `"deploymentUid":"deployment-a"`, `"deploymentUid":"deployment-a","deploymentU\u0069d":"deployment-a"`, 1), true, http.StatusBadRequest},
+		{"exact", layout, true, http.StatusOK},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			owner.slots = nil
+			body := packet(enableRolloutChecked, test.fields)
+			var mutate func(*http.Request)
+			if test.scoped {
+				wrapped, err := ownercontrol.Wrap(scope, json.RawMessage(body))
+				if err != nil {
+					t.Fatal(err)
+				}
+				body = string(wrapped)
+				mutate = func(r *http.Request) { r.URL.Path = ownercontrol.Path }
+			}
+			w := post(handler, peer, body, mutate)
+			if w.Code != test.status {
+				t.Fatalf("guarded control = %d %s, want %d", w.Code, w.Body, test.status)
+			}
+			if test.status != http.StatusOK {
+				if len(owner.slots) != 0 {
+					t.Fatalf("rejected control dispatched slots %+v", owner.slots)
+				}
+				return
+			}
+			want := []routeledger.DeploymentSlot{
+				{TargetID: "slot-a", ClusterID: "cluster", NamespaceUID: "namespace", DeploymentUID: "deployment-a"},
+				{TargetID: "slot-b", ClusterID: "cluster", NamespaceUID: "namespace", DeploymentUID: "deployment-b"},
+			}
+			if owner.scope != testScope || owner.fence != testFence || !slices.Equal(owner.slots, want) {
+				t.Fatalf("wrong exact guarded layout: %+v", owner)
+			}
+		})
+	}
+}
+
+type checkedRolloutStub struct {
+	*rolloutStub
+	fence routeledger.Fence
+	scope routeledger.Scope
+	slots []routeledger.DeploymentSlot
+}
+
+func (s *checkedRolloutStub) EnableRolloutSlotsChecked(_ context.Context, fence routeledger.Fence, scope routeledger.Scope, slots []routeledger.DeploymentSlot) error {
+	s.fence, s.scope, s.slots = fence, scope, slots
+	return nil
 }
 
 func TestReadSlotReportsDeactivationAsItsOwnOutcome(t *testing.T) {

@@ -86,7 +86,24 @@ type RolloutProgress struct {
 // EnableRolloutSlots opts a virgin route into a fixed two-slot layout. Old
 // publications do not carry trusted slot provenance and cannot be adopted.
 func (o *FenceOwner) EnableRolloutSlots(ctx context.Context, fence Fence) error {
+	return o.enableRolloutSlots(ctx, fence, nil, nil)
+}
+
+// EnableRolloutSlotsChecked verifies the caller's exact installation and
+// physical pins under the open route fence before registering the layout.
+func (o *FenceOwner) EnableRolloutSlotsChecked(ctx context.Context, fence Fence, expectedScope Scope, expectedSlots []DeploymentSlot) error {
+	slots, valid := canonicalRolloutSlots(expectedSlots)
+	if !expectedScope.Valid() || !valid || !slices.Equal(slots, expectedSlots) {
+		return ErrInvalid
+	}
+	return o.enableRolloutSlots(ctx, fence, &expectedScope, slots)
+}
+
+func (o *FenceOwner) enableRolloutSlots(ctx context.Context, fence Fence, expectedScope *Scope, expectedSlots []DeploymentSlot) error {
 	_, err := withOpenFence(ctx, o, fence, func(tx pgx.Tx, key routeKey, state routeState, inventory []store.FenceTarget) (struct{}, error) {
+		if expectedScope != nil && (*expectedScope != o.config.Scope || !slices.Equal(expectedSlots, o.config.RolloutSlots)) {
+			return struct{}{}, ErrConflict
+		}
 		if !o.hasRolloutInventory(inventory) {
 			return struct{}{}, ErrStale
 		}

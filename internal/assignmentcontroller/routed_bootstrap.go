@@ -73,7 +73,9 @@ func (j *Journal) reconcileRoutedBootstrap(ctx context.Context, target *ioriv1.C
 func (j *Journal) advanceRoutedBootstrap(ctx context.Context, enrollment Enrollment, b installedRoutedBootstrap, entry *routedEntry, now func() time.Time) error {
 	p := entry.Intent.Pair
 	if entry.Phase == enableRoutedSlots {
-		if err := b.route.routeAck(ctx, action("enable-rollout", p)); err != nil {
+		request := action("enable-rollout-checked", p)
+		request.RouteID, request.RouteVersion, request.Slots = b.RouteID, b.RouteVersion, b.Slots
+		if err := b.route.routeAck(ctx, request); err != nil {
 			return err
 		}
 	}
@@ -85,8 +87,9 @@ func (j *Journal) advanceRoutedBootstrap(ctx context.Context, enrollment Enrollm
 		if entry.Phase == publishedRoutedPool {
 			return nil
 		}
-		entry.Phase = publishedRoutedPool
-		return j.saveRouted(b, entry)
+		// The readback identifies the current command. An exact replay also
+		// checks its durable receipt against the complete frozen payload.
+		return j.publishRoutedPool(ctx, b, entry)
 	}
 	if entry.Phase == publishedRoutedPool || !b.emptyPool(progress) {
 		return errRoutedState
@@ -184,10 +187,15 @@ func (j *Journal) advanceRoutedBootstrap(ctx context.Context, enrollment Enrollm
 			return err
 		}
 	}
+	return j.publishRoutedPool(ctx, b, entry)
+}
+
+func (j *Journal) publishRoutedPool(ctx context.Context, b installedRoutedBootstrap, entry *routedEntry) error {
+	p := entry.Intent.Pair
 	if err := b.publish(ctx, p, *entry.Pool); err != nil {
 		return errors.Join(errRoutedPoolUnknown, err)
 	}
-	progress, err = b.readRollout(ctx, p)
+	progress, err := b.readRollout(ctx, p)
 	if err != nil {
 		return err
 	}

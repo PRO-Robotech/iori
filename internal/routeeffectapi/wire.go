@@ -23,19 +23,20 @@ const (
 	version    = 1
 	timeLayout = routeledger.ObservationTimeLayout
 
-	closeGate     = "close-gate"
-	measureClosed = "measure-closed"
-	attestClosed  = "attest-closed"
-	openGate      = "open-gate"
-	readOpen      = "read-open"
-	withdraw      = "withdraw"
-	publishPool   = "publish-pool"
-	restorePool   = "restore-pool"
-	enableRollout = "enable-rollout"
-	readRollout   = "read-rollout"
-	readSlot      = "read-slot"
-	reserveSlot   = "reserve-slot"
-	settleSlot    = "settle-slot"
+	closeGate            = "close-gate"
+	measureClosed        = "measure-closed"
+	attestClosed         = "attest-closed"
+	openGate             = "open-gate"
+	readOpen             = "read-open"
+	withdraw             = "withdraw"
+	publishPool          = "publish-pool"
+	restorePool          = "restore-pool"
+	enableRollout        = "enable-rollout"
+	enableRolloutChecked = "enable-rollout-checked"
+	readRollout          = "read-rollout"
+	readSlot             = "read-slot"
+	reserveSlot          = "reserve-slot"
+	settleSlot           = "settle-slot"
 )
 
 var (
@@ -55,6 +56,9 @@ type request struct {
 	targetID            string
 	changeDigest        string
 	slotEpoch           decimal
+	rolloutRouteID      string
+	rolloutRouteVersion string
+	rolloutSlots        []routeledger.DeploymentSlot
 }
 
 func decodeRequest(raw []byte) (request, error) {
@@ -72,6 +76,8 @@ func decodeRequest(raw []byte) (request, error) {
 	switch r.action {
 	case closeGate, measureClosed, readOpen, enableRollout, readRollout:
 		valid = len(fields) == 3
+	case enableRolloutChecked:
+		valid = r.decodeRolloutLayout(fields)
 	case attestClosed, openGate:
 		r.observedAt, valid = decodeObservedAt(fields)
 		if !valid {

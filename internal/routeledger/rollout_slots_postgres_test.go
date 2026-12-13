@@ -39,6 +39,46 @@ func TestRouteRolloutSlotsPostgres(t *testing.T) {
 		f.publish(t, f.poolCommand(t, command.CommandID, 1, 0))
 	})
 
+	t.Run("checked enrollment rejects a miswired physical owner before registration", func(t *testing.T) {
+		f := newRolloutSlotsFixture(t, admin, config, routeLedgerTestScope("rollout-checked-enrollment"))
+		ctx := t.Context()
+		miswiredConfig := f.owner.config
+		miswiredSlots := f.slots
+		miswiredSlots[1].DeploymentUID += "-replacement"
+		miswiredConfig.RolloutSlots = miswiredSlots[:]
+		miswired, err := NewFenceOwner(f.owner.ledger, miswiredConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertSlotCount := func(want int) {
+			t.Helper()
+			var count int
+			if err := admin.QueryRow(ctx, `SELECT count(*) FROM ONLY iori_route.rollout_slots WHERE scope_key = $1`, f.scopeKey).Scan(&count); err != nil || count != want {
+				t.Fatalf("durable slots = %d, %v, want %d", count, err, want)
+			}
+		}
+		if err := miswired.EnableRolloutSlotsChecked(ctx, f.fence, f.scope, f.slots[:]); !errors.Is(err, ErrConflict) {
+			t.Fatalf("accepted different Deployment UID on the same protected target: %v", err)
+		}
+		assertSlotCount(0)
+		wrongRoute := f.scope
+		wrongRoute.RouteVersion += "-wrong"
+		if err := f.owner.EnableRolloutSlotsChecked(ctx, f.fence, wrongRoute, f.slots[:]); !errors.Is(err, ErrConflict) {
+			t.Fatalf("accepted different route version on the same protected target: %v", err)
+		}
+		assertSlotCount(0)
+		for range 2 {
+			if err := f.owner.EnableRolloutSlotsChecked(ctx, f.fence, f.scope, f.slots[:]); err != nil {
+				t.Fatal(err)
+			}
+			assertSlotCount(2)
+		}
+		if err := f.owner.EnableRolloutSlotsChecked(ctx, f.fence, f.scope, miswiredSlots[:]); !errors.Is(err, ErrConflict) {
+			t.Fatalf("idempotent enrollment bypassed the expected pins: %v", err)
+		}
+		assertSlotCount(2)
+	})
+
 	t.Run("deactivation cannot qualify the slot for another publication", func(t *testing.T) {
 		f := fixture(t, "deactivated-slot")
 		version := f.seed(t)

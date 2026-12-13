@@ -28,7 +28,7 @@ import (
 
 func TestRoutedBootstrapConfirmsFirstPoolAfterLostReplies(t *testing.T) {
 	f := newRoutedFixture(t)
-	for _, action := range []string{"enable-rollout", "reserve-slot", "execute"} {
+	for _, action := range []string{"enable-rollout-checked", "reserve-slot", "execute"} {
 		f.lose = action
 		f.restart()
 		f.poll(errTransportLost)
@@ -65,7 +65,7 @@ func TestRoutedBootstrapConfirmsFirstPoolAfterLostReplies(t *testing.T) {
 	f.restart()
 	f.pollQuietly()
 	if f.committedPhase() != publishedRoutedPool || f.dispatches != 1 || f.previews != 1 ||
-		f.sampleCalls != 1 || len(f.publishBodies) != 1 || len(f.reports) != 1 {
+		f.sampleCalls != 1 || len(f.publishBodies) != 2 || !bytes.Equal(f.publishBodies[0], f.publishBodies[1]) || len(f.reports) != 1 {
 		t.Fatal("restart repeated an already confirmed effect or failed to confirm the pool")
 	}
 }
@@ -130,6 +130,33 @@ func TestRoutedBootstrapJournalBindsTheInstalledSampler(t *testing.T) {
 	f.poll(errRecoveryRequired)
 	if len(f.publishBodies) != 1 || f.sampleCalls != 1 || f.dispatches != 1 {
 		t.Fatal("reopening with a different sampler pin replayed or replaced a frozen effect")
+	}
+}
+
+func TestRoutedBootstrapRequiresTheExactPoolReceiptDuringReplay(t *testing.T) {
+	f := newRoutedFixture(t)
+	f.lose = "publish-pool"
+	f.poll(errTransportLost)
+	f.restart()
+	f.skipPublish = true
+	f.poll(errRoutedPoolUnknown)
+	if f.committedPhase() != attemptedRoutedPool || len(f.publishBodies) != 2 || !bytes.Equal(f.publishBodies[0], f.publishBodies[1]) {
+		t.Fatal("the pool ID alone confirmed a publication with an incompatible receipt")
+	}
+}
+
+func TestRoutedBootstrapChecksBothPhysicalPinsBeforeEnabling(t *testing.T) {
+	f := newRoutedFixture(t)
+	f.slots[1].DeploymentUID = "miswired-standby"
+	f.pollGateConflict("test-routes enable-rollout-checked: HTTP 409")
+	if f.registered || f.slot().Epoch != 0 || f.previews != 0 || f.dispatches != 0 || f.sampleCalls != 0 || len(f.publishBodies) != 0 {
+		t.Fatal("a miswired route owner received an unguarded registration or later effect")
+	}
+	f.slots[1].DeploymentUID = f.settings.Slots[1].DeploymentUID
+	f.restart()
+	f.pollQuietly()
+	if !f.registered || f.committedPhase() != publishedRoutedPool {
+		t.Fatal("guarded registration did not recover with the exact pins")
 	}
 }
 
@@ -206,11 +233,15 @@ func (f *routedFixture) routeControl(ctx context.Context, raw []byte) ([]byte, i
 	request := f.request(raw, owner)
 	reply := map[string]any{"version": 1, "action": request.Action}
 	switch request.Action {
-	case "enable-rollout":
+	case "enable-rollout-checked":
 		for _, enrolled := range f.owners {
 			if !enrolled.open {
 				f.t.Fatal("enabled the route before the full gate vector was open")
 			}
+		}
+		if request.RouteID != f.settings.RouteID || request.RouteVersion != f.settings.RouteVersion || len(request.Slots) != 2 ||
+			request.Slots[0] != f.slots[0].RoutedBootstrapSlot || request.Slots[1] != f.slots[1].RoutedBootstrapSlot {
+			return nil, http.StatusConflict, nil
 		}
 		f.registered = true
 	case "read-rollout":

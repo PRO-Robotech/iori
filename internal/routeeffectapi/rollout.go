@@ -18,6 +18,37 @@ type rolloutOwner interface {
 	SettleSlotEdit(context.Context, routeledger.Fence, routeledger.SlotEdit) error
 }
 
+type checkedRolloutOwner interface {
+	EnableRolloutSlotsChecked(context.Context, routeledger.Fence, routeledger.Scope, []routeledger.DeploymentSlot) error
+}
+
+var _ checkedRolloutOwner = (*routeledger.FenceOwner)(nil)
+
+type deploymentSlotWire routeledger.DeploymentSlot
+
+func (slot *deploymentSlotWire) UnmarshalJSON(raw []byte) error {
+	fields := decodeObject(raw, 4)
+	if len(fields) != 4 || !fields.decode("targetId", &slot.TargetID) || !jwsv1.ValidID(slot.TargetID) ||
+		!fields.decode("clusterId", &slot.ClusterID) || !jwsv1.ValidID(slot.ClusterID) ||
+		!fields.decode("namespaceUid", &slot.NamespaceUID) || !jwsv1.ValidID(slot.NamespaceUID) ||
+		!fields.decode("deploymentUid", &slot.DeploymentUID) || !jwsv1.ValidID(slot.DeploymentUID) {
+		return routeledger.ErrInvalid
+	}
+	return nil
+}
+
+func (r *request) decodeRolloutLayout(fields jsonFields) bool {
+	var slots []deploymentSlotWire
+	if len(fields) != 6 || !fields.decode("routeId", &r.rolloutRouteID) || !jwsv1.ValidID(r.rolloutRouteID) ||
+		!fields.decode("routeVersion", &r.rolloutRouteVersion) || !jwsv1.ValidID(r.rolloutRouteVersion) ||
+		!fields.decode("slots", &slots) || len(slots) != 2 || slots[0].TargetID >= slots[1].TargetID ||
+		slots[0].DeploymentUID == slots[1].DeploymentUID {
+		return false
+	}
+	r.rolloutSlots = []routeledger.DeploymentSlot{routeledger.DeploymentSlot(slots[0]), routeledger.DeploymentSlot(slots[1])}
+	return true
+}
+
 type rolloutWire struct {
 	PoolCommandID string            `json:"poolCommandId,omitempty"`
 	Slots         []rolloutSlotWire `json:"slots"`
@@ -93,6 +124,15 @@ func (h *handler) dispatchRollout(ctx context.Context, fence routeledger.Fence, 
 	switch request.action {
 	case enableRollout:
 		return reply, h.rollout.EnableRolloutSlots(ctx, fence)
+	case enableRolloutChecked:
+		owner, ok := h.rollout.(checkedRolloutOwner)
+		if !ok {
+			return response{}, routeledger.ErrInvalid
+		}
+		if h.config.Scope.RouteID != request.rolloutRouteID || h.config.Scope.RouteVersion != request.rolloutRouteVersion {
+			return response{}, routeledger.ErrConflict
+		}
+		return reply, owner.EnableRolloutSlotsChecked(ctx, fence, h.config.Scope, request.rolloutSlots)
 	case readRollout:
 		progress, err := h.rollout.ReadRolloutProgress(ctx, fence)
 		if err != nil {

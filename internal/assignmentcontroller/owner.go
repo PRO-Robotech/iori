@@ -68,24 +68,27 @@ type proof struct {
 func (p proof) domain() fenceproof.Proof { return fenceproof.Proof(p) }
 
 type ownerRequest struct {
-	Version          int                 `json:"version"`
-	Action           string              `json:"action"`
-	Pair             *pair               `json:"pair,omitempty"`
-	ExpectedSequence *int64              `json:"expectedSequence,string,omitempty"`
-	ObservedAt       string              `json:"observedAt,omitempty"`
-	Targets          []store.FenceTarget `json:"targets,omitempty"`
-	Proofs           []proof             `json:"proofs,omitempty"`
-	ComponentID      string              `json:"componentId,omitempty"`
-	CommandID        string              `json:"commandId,omitempty"`
-	ChangeDigest     string              `json:"changeDigest,omitempty"`
-	RunKey           string              `json:"runKey,omitempty"`
-	DefinitionDigest string              `json:"definitionDigest,omitempty"`
-	Open             *bool               `json:"open,omitempty"`
-	TargetID         string              `json:"targetId,omitempty"`
-	PreviousEpoch    *int64              `json:"previousEpoch,string,omitempty"`
-	Epoch            int64               `json:"epoch,string,omitempty"`
-	ExpectedEdge     int64               `json:"expectedEdgeVersion,string,omitempty"`
-	InstanceIDs      []string            `json:"instanceIds,omitempty"`
+	Version          int                   `json:"version"`
+	Action           string                `json:"action"`
+	Pair             *pair                 `json:"pair,omitempty"`
+	ExpectedSequence *int64                `json:"expectedSequence,string,omitempty"`
+	ObservedAt       string                `json:"observedAt,omitempty"`
+	Targets          []store.FenceTarget   `json:"targets,omitempty"`
+	Proofs           []proof               `json:"proofs,omitempty"`
+	ComponentID      string                `json:"componentId,omitempty"`
+	CommandID        string                `json:"commandId,omitempty"`
+	ChangeDigest     string                `json:"changeDigest,omitempty"`
+	RunKey           string                `json:"runKey,omitempty"`
+	DefinitionDigest string                `json:"definitionDigest,omitempty"`
+	Open             *bool                 `json:"open,omitempty"`
+	TargetID         string                `json:"targetId,omitempty"`
+	PreviousEpoch    *int64                `json:"previousEpoch,string,omitempty"`
+	Epoch            int64                 `json:"epoch,string,omitempty"`
+	ExpectedEdge     int64                 `json:"expectedEdgeVersion,string,omitempty"`
+	InstanceIDs      []string              `json:"instanceIds,omitempty"`
+	RouteID          string                `json:"routeId,omitempty"`
+	RouteVersion     string                `json:"routeVersion,omitempty"`
+	Slots            []RoutedBootstrapSlot `json:"slots,omitempty"`
 }
 
 func action(name string, p pair) ownerRequest {
