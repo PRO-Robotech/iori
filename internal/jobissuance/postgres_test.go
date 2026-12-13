@@ -226,6 +226,118 @@ func TestJobIssuancePostgres(t *testing.T) {
 		assertNoIssuance(t, admin, valid.attemptID)
 	})
 
+	assertRejected := func(t *testing.T, config *pgxpool.Config, slot Slot) {
+		t.Helper()
+		if opened, err := OpenPostgres(t.Context(), config, wal, slot); err != ErrUnavailable || opened != nil {
+			if opened != nil {
+				opened.Close()
+			}
+			t.Fatalf("invalid login, slot or policy started the receipt store: %v", err)
+		}
+	}
+
+	t.Run("startup pins both SQL identities to the login", func(t *testing.T) {
+		ctx := t.Context()
+		login := runtime.ConnConfig.User
+		adminConn, err := pgx.ConnectConfig(ctx, admin.Config().ConnConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer adminConn.Close(ctx)
+		if _, err := adminConn.Exec(ctx, "SET SESSION AUTHORIZATION "+pgx.Identifier{login}.Sanitize()); err != nil {
+			t.Fatal(err)
+		}
+		var sessionUser, currentUser string
+		if err := adminConn.QueryRow(ctx, "SELECT session_user, current_user").Scan(&sessionUser, &currentUser); err != nil ||
+			sessionUser != login || currentUser != login {
+			t.Fatalf("fixture did not switch both SQL identities: %v", err)
+		}
+		if err := admitPostgres(ctx, adminConn, attempt.slot); err != ErrUnavailable {
+			t.Fatalf("the original privileged login was admitted after both SQL identities changed: %v", err)
+		}
+
+		options := runtime.Copy()
+		options.ConnConfig.RuntimeParams["options"] = "-c role=iori_job_issuance_runtime"
+		conn, err := pgx.ConnectConfig(ctx, options.ConnConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close(ctx)
+		if err := conn.QueryRow(ctx, "SELECT session_user, current_user").Scan(&sessionUser, &currentUser); err != nil ||
+			sessionUser != login || currentUser != "iori_job_issuance_runtime" {
+			t.Fatalf("fixture startup options did not change the current role: %v", err)
+		}
+		assertRejected(t, options, attempt.slot)
+
+		primary := runtime.Copy()
+		primary.ConnConfig.ValidateConnect = pgconn.ValidateConnectTargetSessionAttrsPrimary
+		primary.ConnConfig.RuntimeParams["options"] = "-c search_path=public"
+		repository := open(t, primary, attempt.slot)
+		var searchPath string
+		if err := repository.pool.QueryRow(ctx, "SHOW search_path").Scan(&searchPath); err != nil || searchPath != receiptSearchPath {
+			t.Fatalf("startup options changed the admitted search path: %v", err)
+		}
+	})
+
+	t.Run("startup rejects caller-supplied session hooks", func(t *testing.T) {
+		var called atomic.Bool
+		poolHook := admin.Config()
+		poolHook.AfterConnect = func(context.Context, *pgx.Conn) error {
+			called.Store(true)
+			return nil
+		}
+		rawHook := admin.Config()
+		rawHook.ConnConfig.AfterConnect = func(context.Context, *pgconn.PgConn) error {
+			called.Store(true)
+			return nil
+		}
+		customValidator := runtime.Copy()
+		customValidator.ConnConfig.ValidateConnect = func(context.Context, *pgconn.PgConn) error {
+			called.Store(true)
+			return nil
+		}
+		for _, config := range []*pgxpool.Config{poolHook, rawHook, customValidator} {
+			assertRejected(t, config, attempt.slot)
+		}
+		if called.Load() {
+			t.Fatal("an unapproved startup callback received a live database connection")
+		}
+	})
+
+	t.Run("startup admits only the dedicated role closure", func(t *testing.T) {
+		ctx := t.Context()
+		writer := pgx.Identifier{runtime.ConnConfig.User}.Sanitize()
+		const extra = "iori_job_issuance_fixture_unrelated"
+		exec := func(sql string) {
+			t.Helper()
+			if _, err := admin.Exec(ctx, sql); err != nil {
+				t.Fatal(err)
+			}
+		}
+		exec("CREATE ROLE " + extra + " NOLOGIN")
+		t.Cleanup(func() {
+			cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if _, err := admin.Exec(cleanup, "DROP ROLE "+extra); err != nil {
+				t.Error(err)
+			}
+		})
+
+		exec("GRANT " + extra + " TO " + writer + " WITH INHERIT FALSE")
+		assertRejected(t, runtime, attempt.slot)
+		exec("REVOKE " + extra + " FROM " + writer)
+
+		exec("GRANT " + extra + " TO iori_job_issuance_runtime WITH INHERIT FALSE")
+		exec("GRANT " + extra + " TO iori_job_issuance_runtime WITH SET FALSE")
+		assertRejected(t, runtime, attempt.slot)
+		exec("REVOKE " + extra + " FROM iori_job_issuance_runtime")
+
+		exec("GRANT iori_job_issuance_runtime TO " + writer + " WITH ADMIN OPTION")
+		assertRejected(t, runtime, attempt.slot)
+		exec("REVOKE ADMIN OPTION FOR iori_job_issuance_runtime FROM " + writer)
+		open(t, runtime, attempt.slot)
+	})
+
 	t.Run("immutable relation and distinct slot login admission", func(t *testing.T) {
 		ctx := t.Context()
 		if _, err := first.pool.Exec(ctx, "DELETE FROM iori_job_issuance.receipts"); issuanceSQLState(err) != "42501" {
@@ -240,16 +352,7 @@ func TestJobIssuancePostgres(t *testing.T) {
 		if _, err := admin.Exec(ctx, "UPDATE iori_job_issuance.receipts SET metadata = metadata"); issuanceSQLState(err) != "23514" {
 			t.Fatalf("administrator data path can change the immutable receipt: %v", err)
 		}
-		assertRejected := func(config *pgxpool.Config, slot Slot) {
-			t.Helper()
-			if opened, err := OpenPostgres(ctx, config, wal, slot); err != ErrUnavailable || opened != nil {
-				if opened != nil {
-					opened.Close()
-				}
-				t.Fatalf("invalid login, slot or policy started the receipt store: %v", err)
-			}
-		}
-		assertRejected(admin.Config(), attempt.slot)
+		assertRejected(t, admin.Config(), attempt.slot)
 		for _, slot := range []Slot{other.slot, otherEnv.slot,
 			{InstallationID: "another-install", AccountID: "account-a", ProjectID: "project-a",
 				ApplicationID: "iap-0123456789abcdefg", EnvironmentID: "ien-0123456789abcdefg", ComponentID: "app"},
@@ -260,20 +363,14 @@ func TestJobIssuancePostgres(t *testing.T) {
 			{InstallationID: "install-a", AccountID: "account-a", ProjectID: "project-a",
 				ApplicationID: "iap-0123456789abcdefg", EnvironmentID: "ien-0123456789abcdefg", ComponentID: "other-component"},
 		} {
-			assertRejected(runtime, slot)
+			assertRejected(t, runtime, slot)
 		}
-		switched := runtime.Copy()
-		switched.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
-			_, err := conn.Exec(ctx, "SET ROLE iori_job_issuance_runtime")
-			return err
-		}
-		assertRejected(switched, attempt.slot)
 
 		if _, err := admin.Exec(ctx, "UPDATE iori_job_issuance.writer_slots SET writer_name = 'other-login' WHERE writer_name = $1",
 			runtime.ConnConfig.User); err != nil {
 			t.Fatal(err)
 		}
-		assertRejected(runtime, attempt.slot)
+		assertRejected(t, runtime, attempt.slot)
 		if _, err := admin.Exec(ctx, "UPDATE iori_job_issuance.writer_slots SET writer_name = $1 WHERE writer_name = 'other-login'",
 			runtime.ConnConfig.User); err != nil {
 			t.Fatal(err)
@@ -282,7 +379,7 @@ func TestJobIssuancePostgres(t *testing.T) {
 		if _, err := admin.Exec(ctx, "ALTER POLICY writer_slot ON iori_job_issuance.receipts USING (true)"); err != nil {
 			t.Fatal(err)
 		}
-		assertRejected(runtime, attempt.slot)
+		assertRejected(t, runtime, attempt.slot)
 	})
 }
 

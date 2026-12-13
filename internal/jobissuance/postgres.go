@@ -6,6 +6,7 @@ package jobissuance
 import (
 	"context"
 	"errors"
+	"reflect"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -23,17 +24,30 @@ type Postgres struct {
 }
 
 func OpenPostgres(ctx context.Context, config *pgxpool.Config, authority store.WALAuthority, slot Slot) (*Postgres, error) {
-	if ctx == nil || config == nil || authority == nil || !slot.valid() {
+	if ctx == nil || config == nil || config.ConnConfig == nil || config.ConnConfig.User == "" ||
+		authority == nil || !slot.valid() {
+		return nil, ErrUnavailable
+	}
+	// The installed DSN can select a libpq target. Application hooks cannot
+	// take control of a connection before admission or change it later.
+	if config.BeforeConnect != nil || config.AfterConnect != nil || config.ConnConfig.AfterConnect != nil ||
+		config.PrepareConn != nil || config.BeforeAcquire != nil || config.AfterRelease != nil || config.BeforeClose != nil ||
+		!installedTargetValidator(config.ConnConfig.ValidateConnect) {
 		return nil, ErrUnavailable
 	}
 	config = config.Copy()
 	if config.ConnConfig.RuntimeParams == nil {
 		config.ConnConfig.RuntimeParams = make(map[string]string)
 	}
-	config.ConnConfig.RuntimeParams["search_path"] = "pg_catalog, pg_temp"
-	validate := config.ConnConfig.ValidateConnect
+	config.ConnConfig.RuntimeParams["search_path"] = receiptSearchPath
+	login, validate := config.ConnConfig.User, config.ConnConfig.ValidateConnect
 	config.ConnConfig.ValidateConnect = func(ctx context.Context, conn *pgconn.PgConn) error {
-		if err := pgconn.ValidateConnectTargetSessionAttrsPrimary(ctx, conn); err != nil {
+		if err := confirmPrimaryLogin(ctx, conn, login); err != nil {
+			return err
+		}
+		// The pinned path also governs driver checks if startup options
+		// supplied a conflicting value.
+		if err := conn.Exec(ctx, "SET search_path TO "+receiptSearchPath).Close(); err != nil {
 			return ErrUnavailable
 		}
 		if validate != nil {
@@ -41,13 +55,7 @@ func OpenPostgres(ctx context.Context, config *pgxpool.Config, authority store.W
 		}
 		return nil
 	}
-	after := config.AfterConnect
 	config.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
-		if after != nil {
-			if err := after(ctx, conn); err != nil {
-				return err
-			}
-		}
 		return admitPostgres(ctx, conn, slot)
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, config)
@@ -59,6 +67,24 @@ func OpenPostgres(ctx context.Context, config *pgxpool.Config, authority store.W
 		return nil, ErrUnavailable
 	}
 	return &Postgres{pool: pool, authority: authority, slot: slot}, nil
+}
+
+// The driver represents target_session_attrs as one of these callbacks.
+// Recognize those functions without executing a caller-supplied validator.
+func installedTargetValidator(validate pgconn.ValidateConnectFunc) bool {
+	if validate == nil {
+		return true
+	}
+	switch reflect.ValueOf(validate).Pointer() {
+	case reflect.ValueOf(pgconn.ValidateConnectTargetSessionAttrsReadWrite).Pointer(),
+		reflect.ValueOf(pgconn.ValidateConnectTargetSessionAttrsReadOnly).Pointer(),
+		reflect.ValueOf(pgconn.ValidateConnectTargetSessionAttrsPrimary).Pointer(),
+		reflect.ValueOf(pgconn.ValidateConnectTargetSessionAttrsStandby).Pointer(),
+		reflect.ValueOf(pgconn.ValidateConnectTargetSessionAttrsPreferStandby).Pointer():
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Postgres) Close() { s.pool.Close() }

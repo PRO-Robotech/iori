@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // SHA-256 of pg_proc.prosrc for the always-enabled immutable receipt guard.
@@ -17,9 +18,34 @@ const receiptGuardSHA256 = "0e817c29ea4eaec81816205227cf2eb67c6d9ed31068c0cfea60
 const permitsSlotSHA256 = "0905b598360d2109882d27c99db28239ecae3d556c0ec0f754d5e0795f7b8bc3"
 const writerSlotPolicy = "iori_job_issuance.permits_slot(installation_id, account_id, project_id, application_id, environment_id, component_id)"
 
+const receiptSearchPath = "pg_catalog, pg_temp"
+
+// A privileged login can change both SQL role names after authentication.
+// Compare them to the configured wire identity before consulting the schema.
+func confirmPrimaryLogin(ctx context.Context, conn *pgconn.PgConn, login string) error {
+	const query = `SELECT session_user, current_user, pg_catalog.pg_is_in_recovery()`
+	results, err := conn.Exec(ctx, query).ReadAll()
+	if err != nil || len(results) != 1 || len(results[0].Rows) != 1 {
+		return ErrUnavailable
+	}
+	row := results[0].Rows[0]
+	if len(row) != 3 || string(row[0]) != login || string(row[1]) != login || string(row[2]) != "f" {
+		return ErrUnavailable
+	}
+	return nil
+}
+
 func admitPostgres(ctx context.Context, conn *pgx.Conn, slot Slot) error {
+	if err := confirmPrimaryLogin(ctx, conn.PgConn(), conn.Config().User); err != nil {
+		return err
+	}
 	const query = `SELECT current_user = session_user AND login.rolcanlogin AND NOT runtime.rolcanlogin
-		AND pg_catalog.pg_has_role(session_user, runtime.oid, 'USAGE')
+		AND pg_catalog.pg_has_role(login.oid, runtime.oid, 'USAGE')
+		AND NOT EXISTS (
+			SELECT FROM pg_catalog.pg_auth_members AS edge
+			WHERE edge.member IN (login.oid, runtime.oid)
+			AND (edge.member <> login.oid OR edge.roleid <> runtime.oid OR edge.admin_option)
+		)
 		AND receipts.relkind = 'r' AND receipts.relpersistence = 'p' AND receipts.relrowsecurity AND receipts.relforcerowsecurity
 		AND slots.relkind = 'r' AND slots.relpersistence = 'p' AND NOT slots.relrowsecurity
 		AND receipts.relowner = schema.nspowner AND slots.relowner = schema.nspowner
@@ -39,7 +65,7 @@ func admitPostgres(ctx context.Context, conn *pgx.Conn, slot Slot) error {
 		)
 		AND NOT EXISTS (
 			SELECT FROM pg_catalog.pg_roles AS role
-			WHERE pg_catalog.pg_has_role(session_user, role.oid, 'MEMBER')
+			WHERE role.oid IN (login.oid, runtime.oid)
 			AND (role.rolsuper OR role.rolbypassrls OR role.rolcreaterole OR role.rolcreatedb OR role.rolreplication
 				OR role.rolname ~ '^pg_'
 				OR role.rolname IN ('iori_runtime', 'iori_resolver', 'iori_owner', 'iori_job_ledger_runtime',
