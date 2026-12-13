@@ -22,7 +22,7 @@ for program in initdb pg_ctl postgres; do
     fi
 done
 
-scratch=$(mktemp -d /tmp/iori-dl01.XXXXXXXX)
+scratch=$(mktemp -d -- "${TMPDIR:-/tmp}/iori-dl01.XXXXXXXX")
 cleanup() {
     if [[ -f $scratch/data/postmaster.pid ]]; then
         "$pg_bindir/pg_ctl" -D "$scratch/data" -m immediate -w stop >/dev/null
