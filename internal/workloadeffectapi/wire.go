@@ -67,6 +67,9 @@ func decodeRequest(raw []byte) (request, error) {
 			fields.decode("proofs", &r.proofs) && len(r.targets) == len(r.proofs)
 	case "execute":
 		valid = r.ordinaryComponent(fields, 5) && r.decodeCommand(fields)
+	case "recover":
+		valid = len(fields) == 6 && fields.decode("componentId", &r.componentID) && componentPattern.MatchString(r.componentID) &&
+			r.decodeCommand(fields) && r.pair.Revision > 0
 	case "retire", "deactivate":
 		valid = len(fields) == 5 && r.decodeCommand(fields)
 	}

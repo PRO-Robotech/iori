@@ -48,6 +48,7 @@ type Owner interface {
 	AttestInstalled(context.Context, workloadfence.Pair, string, time.Time) (fenceproof.Proof, error)
 	BeginOpen(context.Context, int64, string, workloadfence.BarrierSubmission) (workloadfence.Snapshot, error)
 	Execute(context.Context, workloadfence.WorkRequest) (workloadfence.Command, error)
+	RecoverExisting(context.Context, workloadfence.WorkRequest) (*workloadfence.Command, error)
 }
 
 // Previewer checks the current assignment and resolves the approved change.
@@ -244,7 +245,7 @@ func (h *handler) dispatch(ctx context.Context, r request) (response, error) {
 		}
 	case "open":
 		reply.Progress, err = snapshotProgress(h.owner.BeginOpen(ctx, int64(r.sequence), controller, r.barrier()))
-	case "preview", "execute", "preview-retirement", "retire", "measure-retirement", "preview-deactivation", "deactivate":
+	case "preview", "execute", "recover", "preview-retirement", "retire", "measure-retirement", "preview-deactivation", "deactivate":
 		work := workloadfence.WorkRequest{ID: r.commandID, ControllerIdentity: controller, ComponentID: h.config.ComponentID,
 			Pair: pair, ChangeDigest: r.changeDigest, Retire: r.isRetirement(), Deactivate: r.isDeactivation()}
 		switch r.action {
@@ -256,6 +257,12 @@ func (h *handler) dispatch(ctx context.Context, r request) (response, error) {
 			reply.ChangeDigest, err = preview(change, loadErr)
 		case "measure-retirement":
 			reply.Retirement, err = retirement(h.owner.ObserveRetirement(ctx, work))
+		case "recover":
+			var result *workloadfence.Command
+			result, err = h.owner.RecoverExisting(ctx, work)
+			if err == nil {
+				reply.Recovery, err = recoveryStatus(work, result)
+			}
 		default:
 			var result workloadfence.Command
 			result, err = h.owner.Execute(ctx, work)
@@ -281,6 +288,7 @@ type response struct {
 	Proof        *proofWire       `json:"proof,omitempty"`
 	ChangeDigest string           `json:"changeDigest,omitempty"`
 	Command      *commandWire     `json:"command,omitempty"`
+	Recovery     *recoveryWire    `json:"recovery,omitempty"`
 	Retirement   *retirementWire  `json:"retirement,omitempty"`
 }
 
@@ -393,6 +401,26 @@ type commandWire struct {
 	ID           string                     `json:"commandId"`
 	ChangeDigest string                     `json:"changeDigest"`
 	State        workloadfence.CommandState `json:"state"`
+}
+
+type recoveryWire struct {
+	Found   bool         `json:"found"`
+	Command *commandWire `json:"command,omitempty"`
+}
+
+func recoveryStatus(work workloadfence.WorkRequest, command *workloadfence.Command) (*recoveryWire, error) {
+	if command == nil {
+		return &recoveryWire{}, nil
+	}
+	if command.Pair != work.Pair || command.ComponentID != work.ComponentID || command.ControllerIdentity != work.ControllerIdentity ||
+		(command.State != workloadfence.Committed && command.State != workloadfence.Stopped) {
+		return nil, workloadfence.ErrUnavailable
+	}
+	status, err := commandStatus(work, *command)
+	if err != nil {
+		return nil, err
+	}
+	return &recoveryWire{Found: true, Command: status}, nil
 }
 
 func commandStatus(work workloadfence.WorkRequest, command workloadfence.Command) (*commandWire, error) {

@@ -142,14 +142,62 @@ func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, erro
 	return o.replay(ctx, command, request)
 }
 
-func (o *Owner) replay(ctx context.Context, command Command, request WorkRequest) (Command, error) {
+// RecoverExisting resolves an ordinary command from its journal and native
+// outcome evidence. A missing command leaves the journal and workload untouched.
+func (o *Owner) RecoverExisting(ctx context.Context, request WorkRequest) (*Command, error) {
+	if !request.valid() || request.Retire || request.Deactivate {
+		return nil, ErrInvalid
+	}
+	if err := o.authority.AuthorizeGate(ctx, OpenGate, o.key, request.Pair, request.ControllerIdentity); err != nil {
+		return nil, err
+	}
+	current, err := o.read(ctx, request.ID)
+	if err != nil {
+		return nil, err
+	}
+	fence := current.Fence
+	if fence == nil || fence.Pair != request.Pair || fence.ControllerIdentity != request.ControllerIdentity ||
+		fence.State != Open || !fence.hasBarrier() {
+		return nil, ErrStale
+	}
+	if current.Command == nil {
+		if fence.Pending != nil && fence.Pending.ID == request.ID {
+			return nil, ErrUnavailable
+		}
+		return nil, nil
+	}
+	if err := o.validateReplay(*current.Command, request); err != nil {
+		return nil, err
+	}
+	switch current.Command.State {
+	case Committed, Stopped:
+		return current.Command, nil
+	case Reserved:
+		terminal, err := o.settleReservation(ctx, current)
+		if err != nil {
+			return nil, err
+		}
+		return &terminal, nil
+	default:
+		return nil, ErrUnavailable
+	}
+}
+
+func (o *Owner) validateReplay(command Command, request WorkRequest) error {
 	if command.ControllerIdentity != request.ControllerIdentity {
-		return Command{}, ErrDenied
+		return ErrDenied
 	}
 	if command.Pair != request.Pair || command.ComponentID != request.ComponentID || command.ChangeDigest != request.ChangeDigest ||
 		command.Patch.Workload == nil || command.Patch.Workload.Retire != request.Retire || command.Patch.Workload.Deactivate != request.Deactivate ||
 		!validCommandRoute(o.key, o.object, o.routeScope(), command) {
-		return Command{}, ErrConflict
+		return ErrConflict
+	}
+	return nil
+}
+
+func (o *Owner) replay(ctx context.Context, command Command, request WorkRequest) (Command, error) {
+	if err := o.validateReplay(command, request); err != nil {
+		return Command{}, err
 	}
 	if command.State != Reserved {
 		return command, nil
@@ -164,8 +212,12 @@ func (o *Owner) replay(ctx context.Context, command Command, request WorkRequest
 	if current.Command.State != Reserved {
 		return *current.Command, nil
 	}
+	return o.settleReservation(ctx, current)
+}
+
+func (o *Owner) settleReservation(ctx context.Context, current Snapshot) (Command, error) {
 	fence := *current.Fence
-	if fence.Pending == nil || fence.Pending.ID != request.ID || fence.State != Open {
+	if fence.Pending == nil || fence.State != Open || !sameJournalCommand(fence.Pending, current.Command) {
 		return Command{}, ErrUnavailable
 	}
 	observed, err := o.observeObject(ctx)

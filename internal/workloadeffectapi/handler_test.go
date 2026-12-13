@@ -440,6 +440,23 @@ func (f *fakeOwner) Execute(_ context.Context, command workloadfence.WorkRequest
 		Patch: workloadfence.Patch{Gate: "private-marker"}}, nil
 }
 
+func (f *fakeOwner) RecoverExisting(_ context.Context, request workloadfence.WorkRequest) (*workloadfence.Command, error) {
+	f.calls = append(f.calls, "recover")
+	f.binding(request.Pair, request.ControllerIdentity)
+	if request.ComponentID != "bound-component" || request.ChangeDigest != digest || request.Retire || request.Deactivate || request.Retirement != nil {
+		f.t.Fatalf("wrong recovery scope: %+v", request)
+	}
+	if request.ID == "no-match" {
+		return nil, nil
+	}
+	if request.ID != "exact-1" {
+		f.t.Fatalf("wrong recovery command: %+v", request)
+	}
+	return &workloadfence.Command{ID: request.ID, ChangeDigest: request.ChangeDigest, State: workloadfence.Committed,
+		Pair: request.Pair, ComponentID: request.ComponentID, ControllerIdentity: request.ControllerIdentity,
+		Patch: workloadfence.Patch{Gate: "private-marker"}}, nil
+}
+
 func (f *fakeOwner) AuthorizeGate(_ context.Context, action workloadfence.GateAction, scope workloadfence.Key, requested workloadfence.Pair, controller string) error {
 	f.calls = append(f.calls, "authorize")
 	f.binding(requested, controller)
@@ -532,8 +549,14 @@ func TestScopedOrdinaryControlBindsComponentAndPair(t *testing.T) {
 	}{
 		{"exact preview", "preview", fields, "preview", "changeDigest", false, 200},
 		{"exact execute", "execute", executeFields, "execute", "command", false, 200},
+		{"exact recovery", "recover", executeFields, "recover", "recovery", false, 200},
+		{"absent recovery", "recover", strings.Replace(executeFields, "exact-1", "no-match", 1), "recover", "recovery", false, 200},
 		{"wrong preview component", "preview", strings.Replace(fields, config().ComponentID, "other-component", 1), "", "", false, 403},
 		{"wrong execute component", "execute", strings.Replace(executeFields, config().ComponentID, "other-component", 1), "", "", false, 403},
+		{"wrong recovery component", "recover", strings.Replace(executeFields, config().ComponentID, "other-component", 1), "", "", false, 403},
+		{"missing recovery component", "recover", strings.Replace(executeFields, `,"componentId":"`+config().ComponentID+`"`, "", 1), "", "", false, 400},
+		{"legacy recovery path", "recover", executeFields, "", "", true, 400},
+		{"recovery with unassigned revision", "recover", strings.Replace(executeFields, `"specRevision":"7"`, `"specRevision":"0"`, 1), "", "", false, 400},
 		{"component field on legacy path", "preview", fields, "", "", true, 400},
 		{"component field on retirement", "preview-retirement", fields, "", "", false, 400},
 		{"invalid component", "preview", strings.Replace(fields, config().ComponentID, "invalid.component", 1), "", "", false, 400},
@@ -565,6 +588,17 @@ func TestScopedOrdinaryControlBindsComponentAndPair(t *testing.T) {
 				string(payload["componentId"]) != `"`+config().ComponentID+`"` || string(payload["pair"]) != pairJSON ||
 				len(payload[test.responseField]) == 0 || strings.Contains(string(inner), "private-marker") {
 				t.Fatalf("response = %s, unwrap error = %v", response.Body, err)
+			}
+			switch test.name {
+			case "exact recovery":
+				want := `{"found":true,"command":{"commandId":"exact-1","changeDigest":"` + digest + `","state":"committed"}}`
+				if string(payload["recovery"]) != want {
+					t.Fatalf("recovery = %s, want %s", payload["recovery"], want)
+				}
+			case "absent recovery":
+				if got := string(payload["recovery"]); got != `{"found":false}` {
+					t.Fatalf("absent recovery exposed command metadata: %s", got)
+				}
 			}
 		})
 	}

@@ -144,9 +144,35 @@ func TestPostgresWorkloadFenceOwner(t *testing.T) {
 
 	request := WorkRequest{ID: "first", ControllerIdentity: role, ComponentID: "web", Pair: pair, ChangeDigest: digest}
 	backend.loseResponse = true
-	committed, err := one.Execute(ctx, request)
-	if err != nil || committed.State != Committed || committed.Outcome == nil || backend.workloadWrites != 1 || authority.loads != 1 {
-		t.Fatalf("lost native response: %+v, %v, writes %d", committed, err, backend.workloadWrites)
+	interrupted := newOwner(testSettlementJournal{Journal: first})
+	if command, err := interrupted.Execute(ctx, request); !errors.Is(err, ErrUnavailable) || command.ID != "" || backend.workloadWrites != 1 || authority.loads != 1 {
+		t.Fatalf("lost command settlement: %+v, %v, writes %d", command, err, backend.workloadWrites)
+	}
+	if _, err := two.Observe(ctx, pair); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("pending command allowed observation: %v", err)
+	}
+	missing := request
+	missing.ID = "no-match"
+	if command, err := two.RecoverExisting(ctx, missing); err != nil || command != nil {
+		t.Fatalf("missing command recovery: %+v, %v", command, err)
+	}
+	changed := request
+	changed.ChangeDigest = "sha256:" + strings.Repeat("f", 64)
+	if command, err := two.RecoverExisting(ctx, changed); !errors.Is(err, ErrConflict) || command != nil {
+		t.Fatalf("wrong digest recovered a command: %+v, %v", command, err)
+	}
+	authority.deny = true
+	if hidden, err := two.RecoverExisting(ctx, request); !errors.Is(err, ErrDenied) || hidden != nil {
+		t.Fatalf("revoked controller recovery exposed a result: %+v, %v", hidden, err)
+	}
+	authority.deny = false
+	committed, err := two.RecoverExisting(ctx, request)
+	if err != nil || committed == nil || committed.State != Committed || committed.Outcome == nil ||
+		*committed.Outcome != backend.state || backend.workloadAttempts != 1 || backend.workloadWrites != 1 || authority.loads != 1 {
+		t.Fatalf("read-only recovery after a lost native response: %+v, %v, attempts %d, writes %d", committed, err, backend.workloadAttempts, backend.workloadWrites)
+	}
+	if observation, err := two.Observe(ctx, pair); err != nil || observation.State != Open {
+		t.Fatalf("settled command still blocks observation: %+v, %v", observation, err)
 	}
 	authority.deny = true
 	if hidden, err := two.Execute(ctx, request); !errors.Is(err, ErrDenied) || hidden.ID != "" || backend.workloadWrites != 1 {
@@ -157,7 +183,7 @@ func TestPostgresWorkloadFenceOwner(t *testing.T) {
 	if err != nil || replay.IntentDigest != committed.IntentDigest || backend.workloadWrites != 1 {
 		t.Fatalf("exact replay dispatched again: %+v, %v", replay, err)
 	}
-	changed := request
+	changed = request
 	changed.ComponentID = "other"
 	if _, err := two.Execute(ctx, changed); !errors.Is(err, ErrConflict) {
 		t.Fatalf("changed command ID replay: %v", err)
@@ -175,6 +201,11 @@ func TestPostgresWorkloadFenceOwner(t *testing.T) {
 	}
 	if _, err := one.Observe(ctx, pair); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("old fence is still observable: %v", err)
+	}
+	previous := request
+	previous.ID = "first"
+	if command, err := one.RecoverExisting(ctx, previous); !errors.Is(err, ErrStale) || command != nil {
+		t.Fatalf("previous pair recovered a command after handoff: %+v, %v", command, err)
 	}
 	pair, role = successor, "controller-b"
 	current, err := second.Read(ctx, key, "")
@@ -194,6 +225,12 @@ func TestPostgresWorkloadFenceOwner(t *testing.T) {
 	}
 	if _, err := two.Observe(ctx, pair); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("unresolved command was absent from proof: %v", err)
+	}
+	loads := authority.loads
+	attempts := backend.workloadAttempts
+	if command, err := two.RecoverExisting(ctx, blocked); !errors.Is(err, ErrUnavailable) || command != nil ||
+		backend.workloadAttempts != attempts || backend.workloadWrites != 1 || authority.loads != loads {
+		t.Fatalf("same-resourceVersion reservation did not stay closed: %+v, %v, writes %d", command, err, backend.workloadWrites)
 	}
 	if _, err := two.Execute(ctx, blocked); !errors.Is(err, ErrUnavailable) || backend.workloadWrites != 1 {
 		t.Fatalf("an existing reservation was dispatched: %v, writes %d", err, backend.workloadWrites)
@@ -572,6 +609,15 @@ func testBarrierTrust(t *testing.T, targets []store.FenceTarget) BarrierTrust {
 
 type testReservationJournal struct{ Journal }
 
+type testSettlementJournal struct{ Journal }
+
+func (j testSettlementJournal) CompareAndSwap(ctx context.Context, expected int64, next Fence, command *Command) (Snapshot, error) {
+	if command != nil && command.State != Reserved {
+		return Snapshot{}, ErrUnavailable
+	}
+	return j.Journal.CompareAndSwap(ctx, expected, next, command)
+}
+
 func (j testReservationJournal) CompareAndSwap(ctx context.Context, expected int64, next Fence, command *Command) (Snapshot, error) {
 	result, err := j.Journal.CompareAndSwap(ctx, expected, next, command)
 	if err == nil && command != nil && command.State == Reserved {
@@ -616,10 +662,11 @@ func (a *testFenceAuthority) LoadChange(context.Context, Key, WorkRequest) (Work
 }
 
 type testFenceBackend struct {
-	state          ObjectState
-	beforeWorkload func()
-	loseResponse   bool
-	workloadWrites int
+	state            ObjectState
+	beforeWorkload   func()
+	loseResponse     bool
+	workloadAttempts int
+	workloadWrites   int
 }
 
 type testRetirementBackend struct {
@@ -645,6 +692,9 @@ func (b *testRetirementBackend) ReadDrain(_ context.Context, expected ObjectStat
 func (b *testFenceBackend) Read(context.Context) (ObjectState, error) { return b.state, nil }
 
 func (b *testFenceBackend) Apply(_ context.Context, plan Patch) error {
+	if plan.Workload != nil {
+		b.workloadAttempts++
+	}
 	if plan.Workload != nil && b.beforeWorkload != nil {
 		hook := b.beforeWorkload
 		b.beforeWorkload = nil
