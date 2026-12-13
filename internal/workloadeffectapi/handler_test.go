@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/workloadeffectapi"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
@@ -478,4 +479,40 @@ func (f *fakeOwner) snapshot() workloadfence.Snapshot {
 
 func (f *fakeOwner) rendered() workloadfence.WorkloadChange {
 	return workloadfence.WorkloadChange{Replicas: 2, Template: json.RawMessage(`{"labels":{"marker":"private-marker"},"containers":[]}`)}
+}
+
+func TestScopedControlRejectsCrossedWorkloadBeforeReadOrMutation(t *testing.T) {
+	f := &fakeOwner{t: t}
+	handler := testHandler(t, f)
+	peer := verifiedPeer(t, controllerURI)
+	scope := ownercontrol.Scope{InstallationID: key.InstallationID, ControllerID: config().ControllerID,
+		Address: fenceproof.Address(key.Address), Target: store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}}
+	crossed := scope
+	crossed.Address.EnvironmentID = "ien-00000000000000002"
+	scoped := func(scope ownercontrol.Scope, payload string) *httptest.ResponseRecorder {
+		raw, err := ownercontrol.Wrap(scope, json.RawMessage(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return post(handler, peer, string(raw), func(r *http.Request) { r.URL.Path = ownercontrol.Path })
+	}
+	for _, payload := range []string{
+		packet("current", `,"pair":`+pairJSON),
+		packet("prepare", `,"pair":`+pairJSON+`,"expectedSequence":"0"`),
+	} {
+		if w := scoped(crossed, payload); w.Code != http.StatusForbidden || len(f.calls) != 0 {
+			t.Fatalf("crossed scope: status %d, calls %v", w.Code, f.calls)
+		}
+	}
+	payload := packet("prepare", `,"pair":`+pairJSON+`,"expectedSequence":"0"`)
+	if w := post(handler, peer, payload, func(r *http.Request) { r.URL.Path = ownercontrol.Path }); w.Code != http.StatusBadRequest || len(f.calls) != 0 {
+		t.Fatalf("unscoped payload at v2: status %d, calls %v", w.Code, f.calls)
+	}
+	current := scoped(scope, payload)
+	inner, err := ownercontrol.Unwrap(current.Body.Bytes(), scope)
+	legacy := post(handler, peer, payload, nil)
+	if current.Code != http.StatusOK || legacy.Code != http.StatusOK || err != nil ||
+		string(inner) != legacy.Body.String() || strings.Join(f.calls, " ") != "prepare prepare" {
+		t.Fatalf("scoped or legacy request failed: %d %d %v %v", current.Code, legacy.Code, err, f.calls)
+	}
 }

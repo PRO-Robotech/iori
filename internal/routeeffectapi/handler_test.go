@@ -4,6 +4,7 @@
 package routeeffectapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -13,16 +14,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
@@ -514,4 +518,69 @@ func packet(action, fields string) string {
 func equalJSON(actual, expected string) bool {
 	var a, b any
 	return json.Unmarshal([]byte(actual), &a) == nil && json.Unmarshal([]byte(expected), &b) == nil && reflect.DeepEqual(a, b)
+}
+
+func TestScopedControlRejectsCrossedRouteDespiteMutualTLS(t *testing.T) {
+	authority := newCertificate(t, nil)
+	client := newCertificate(t, authority, testPeer)
+	f := &countedCloseOwner{}
+	server := httptest.NewUnstartedServer(testHandler(t, f, 0))
+	clientRoots := x509.NewCertPool()
+	clientRoots.AddCert(authority.Leaf)
+	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: clientRoots}
+	server.StartTLS()
+	defer server.Close()
+	serverRoots := x509.NewCertPool()
+	serverRoots.AddCert(server.Certificate())
+	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: serverRoots,
+		Certificates: []tls.Certificate{*client}}}
+	defer transport.CloseIdleConnections()
+	httpClient := &http.Client{Transport: transport, Timeout: 2 * time.Second}
+
+	scope := ownercontrol.Scope{InstallationID: testScope.InstallationID, ControllerID: testFence.ControllerID,
+		Address: fenceproof.Address(testScope.Address), Target: store.FenceTarget{Kind: "routes", TargetID: testScope.TargetID}}
+	crossed := scope
+	crossed.Address.EnvironmentID = "ien-00000000000000002"
+	if crossed == scope {
+		t.Fatal("test must cross distinct environments")
+	}
+	operation := json.RawMessage(packet("close-gate", ""))
+	post := func(path string, body []byte, want int) []byte {
+		resp, err := httpClient.Post(server.URL+path, "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != want {
+			t.Fatalf("status = %d, error = %v, expected %d: %s", resp.StatusCode, err, want, raw)
+		}
+		return raw
+	}
+	wrapped, err := ownercontrol.Wrap(crossed, operation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post(ownercontrol.Path, wrapped, http.StatusForbidden)
+	if f.closes.Load() != 0 {
+		t.Fatal("authenticated crossed route request reached the owner")
+	}
+	wrapped, err = ownercontrol.Wrap(scope, operation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := ownercontrol.Unwrap(post(ownercontrol.Path, wrapped, http.StatusOK), scope)
+	if err != nil || !bytes.Equal(reply, post(Path, operation, http.StatusOK)) || f.closes.Load() != 2 {
+		t.Fatalf("scoped or legacy route dispatch failed: %v, owner closes %d", err, f.closes.Load())
+	}
+}
+
+type countedCloseOwner struct {
+	ownerStub
+	closes atomic.Int32
+}
+
+func (o *countedCloseOwner) Close(ctx context.Context, fence routeledger.Fence) (routeledger.FenceState, error) {
+	o.closes.Add(1)
+	return o.ownerStub.Close(ctx, fence)
 }

@@ -18,7 +18,9 @@ import (
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/jobledger"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 const (
@@ -54,6 +56,7 @@ type Owner interface {
 var _ Owner = (*jobledger.Owner)(nil)
 
 type handler struct {
+	scope  ownercontrol.Scope
 	config Config
 	owner  Owner
 }
@@ -76,12 +79,16 @@ func New(config Config, owner Owner) (http.Handler, error) {
 	if config.Timeout == 0 {
 		config.Timeout = defaultTimeout
 	}
-	return &handler{config: config, owner: owner}, nil
+	return &handler{config: config, owner: owner, scope: ownercontrol.Scope{InstallationID: scope.InstallationID,
+		ControllerID: config.ControllerID, Address: fenceproof.Address(scope.Address),
+		Target: store.FenceTarget{Kind: "jobs", TargetID: scope.TargetID}}}, nil
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if r.URL.EscapedPath() != Path || r.URL.Opaque != "" {
+	path := r.URL.EscapedPath()
+	scoped := path == ownercontrol.Path
+	if (path != Path && !scoped) || r.URL.Opaque != "" {
 		http.NotFound(w, r)
 		return
 	}
@@ -94,7 +101,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, jobledger.ErrDenied)
 		return
 	}
-	if r.URL.ForceQuery || r.URL.RawQuery != "" || r.URL.Fragment != "" || r.URL.User != nil ||
+	if (scoped && (r.URL.IsAbs() || r.URL.Host != "")) || r.URL.ForceQuery || r.URL.RawQuery != "" || r.URL.Fragment != "" || r.URL.User != nil ||
 		len(r.Header.Values("Authorization")) != 0 || len(r.Header.Values("Proxy-Authorization")) != 0 ||
 		len(r.Header.Values("Cookie")) != 0 || len(r.Header.Values("Content-Encoding")) != 0 || len(r.Trailer) != 0 {
 		fail(w, jobledger.ErrInvalid)
@@ -106,7 +113,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), h.config.Timeout)
 	defer cancel()
-	request, err := readRequest(ctx, w, r)
+	request, err := readRequest(ctx, w, r, h.scope, scoped)
 	if err != nil {
 		fail(w, err)
 		return
@@ -128,7 +135,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	payload, err := json.Marshal(reply)
+	var payload []byte
+	if scoped {
+		payload, err = ownercontrol.Wrap(h.scope, reply)
+	} else {
+		payload, err = json.Marshal(reply)
+	}
 	if err != nil {
 		fail(w, err)
 		return
@@ -151,7 +163,7 @@ func jsonRequest(headers []string) bool {
 		(len(params) == 0 || (len(params) == 1 && strings.EqualFold(params["charset"], "utf-8")))
 }
 
-func readRequest(ctx context.Context, w http.ResponseWriter, r *http.Request) (request, error) {
+func readRequest(ctx context.Context, w http.ResponseWriter, r *http.Request, scope ownercontrol.Scope, scoped bool) (request, error) {
 	if ctx.Err() != nil {
 		return request{}, ctx.Err()
 	}
@@ -172,6 +184,12 @@ func readRequest(ctx context.Context, w http.ResponseWriter, r *http.Request) (r
 	if len(r.Trailer) != 0 {
 		return request{}, jobledger.ErrInvalid
 	}
+	if scoped {
+		body, err = ownercontrol.Unwrap(body, scope)
+		if err != nil {
+			return request{}, err
+		}
+	}
 	return decodeRequest(body)
 }
 
@@ -180,9 +198,9 @@ func fail(w http.ResponseWriter, err error) {
 	switch {
 	case errors.As(err, &limit):
 		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
-	case errors.Is(err, jobledger.ErrInvalid):
+	case errors.Is(err, ownercontrol.ErrInvalid), errors.Is(err, jobledger.ErrInvalid):
 		http.Error(w, "invalid job effect request", http.StatusBadRequest)
-	case errors.Is(err, jobledger.ErrDenied):
+	case errors.Is(err, ownercontrol.ErrScope), errors.Is(err, jobledger.ErrDenied):
 		http.Error(w, "forbidden", http.StatusForbidden)
 	case errors.Is(err, jobledger.ErrStale):
 		http.Error(w, "stale job effect state", http.StatusConflict)
