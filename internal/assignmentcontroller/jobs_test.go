@@ -81,7 +81,7 @@ func TestAssignmentControllerStartsPinnedJobsOnlyAfterFullOpen(t *testing.T) {
 	}
 
 	f.owners[1].open = false
-	f.pollConflict()
+	f.pollGateConflict("test-routes read-open: HTTP 409")
 	if len(jobs.requests) != 3 || len(ordinary.requests) != 3 {
 		t.Fatal("effects continued after a required gate stopped confirming open")
 	}
@@ -217,12 +217,12 @@ func TestAssignmentControllerRejectsDuplicateJobEnrollment(t *testing.T) {
 	}
 }
 
-func (f *fixture) pollConflict() {
+func (f *fixture) pollGateConflict(want string) {
 	f.t.Helper()
 	var events []Event
 	f.controller.Poll(f.t.Context(), func(event Event) { events = append(events, event) })
-	if len(events) != 1 || events[0].Err == nil || events[0].Err.Error() != "test-routes read-open: HTTP 409" {
-		f.t.Fatalf("events = %+v, wanted route gate conflict", events)
+	if len(events) != 1 || events[0].Err == nil || events[0].Err.Error() != want {
+		f.t.Fatalf("events = %+v, wanted gate conflict %q", events, want)
 	}
 }
 

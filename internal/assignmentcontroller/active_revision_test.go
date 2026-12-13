@@ -74,7 +74,7 @@ func TestAssignmentControllerChecksOwnerGatesBeforeEveryEffect(t *testing.T) {
 	}
 
 	f.owners[0].open = false
-	f.poll(errOwnerResponse)
+	f.pollGateConflict("test-jobs read_open: HTTP 409")
 	if effectCalls != 0 || f.owners[0].openWrites != 1 {
 		t.Fatal("read-back failure reached effect application or reopened an owner")
 	}
@@ -141,7 +141,7 @@ func TestAssignmentControllerSettlesPendingOrdinaryEffectBeforeRecheckingGates(t
 	execute := effects.requests[1]
 
 	f.restart()
-	f.poll(errOwnerResponse)
+	f.pollGateConflict("test-routes read-open: HTTP 409")
 	recoverRequest := execute
 	recoverRequest.Action = "recover"
 	if pending || blockedMeasurements != 1 || len(effects.requests) != 3 ||
