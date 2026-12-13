@@ -103,6 +103,34 @@ func TestW4StoreAssignmentBoundaries(t *testing.T) {
 		}
 	}
 
+	t.Run("assignment_batch_drains_after_result_error", func(t *testing.T) {
+		ctx := t.Context()
+		address := target(42)
+		tx, err := runtime.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if err := scopeTransaction(ctx, tx, address); err != nil {
+			t.Fatal(err)
+		}
+
+		// A missing policy yields a client-side result error before the two
+		// retirement results have been read. The batch must release the
+		// transaction and return no partial state.
+		missing := address
+		missing.EnvironmentID = "assignment-env-missing"
+		if state, err := readAssignmentState(ctx, tx, missing); !errors.Is(err, pgx.ErrNoRows) || state.Address != (Address{}) {
+			t.Fatalf("missing policy returned partial state or hid the error: %+v (%v)", state, err)
+		}
+		state, err := readAssignmentState(ctx, tx, address)
+		if err != nil || state.Address != address || state.Current != nil || state.Active != nil || state.Latest != nil ||
+			state.TrustedBuild.Mode != "base" || len(state.RouteRetirements) != 0 || len(state.WorkloadRetirements) != 0 ||
+			state.MoreWorkloadRetirements {
+			t.Fatalf("batch left the transaction unusable or changed the empty snapshot: %+v (%v)", state, err)
+		}
+	})
+
 	t.Run("scoped_cas_replay_and_rollback", func(t *testing.T) {
 		request := assignmentFixtureRequest(legacy, "controller-a", "legacy-assignment", 0)
 		assertRejected(t, request, ErrRevisionConflict)

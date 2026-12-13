@@ -228,13 +228,18 @@ func (c creatorColumns) value() *Creator {
 	return &Creator{SubjectID: *c.id, SubjectKind: *c.kind, ClientID: *c.clientID}
 }
 
-func readCurrent(ctx context.Context, tx pgx.Tx, address Address) (*Snapshot, error) {
-	const query = `SELECT r.revision, r.normalization_version, r.created_at, r.digest, r.spec, r.component_fingerprints
+const currentDeclarationQuery = `SELECT r.revision, r.normalization_version, r.created_at, r.digest, r.spec, r.component_fingerprints
 		FROM iori.spec_heads AS h JOIN iori.spec_revisions AS r
 		USING (account_id, project_id, application_id, environment_id, revision)
 		WHERE (h.account_id, h.project_id, h.application_id, h.environment_id) = ($1, $2, $3, $4)`
+
+func readCurrent(ctx context.Context, tx pgx.Tx, address Address) (*Snapshot, error) {
+	return scanCurrentDeclaration(tx.QueryRow(ctx, currentDeclarationQuery, address.args()...))
+}
+
+func scanCurrentDeclaration(row pgx.Row) (*Snapshot, error) {
 	var current Snapshot
-	err := tx.QueryRow(ctx, query, address.args()...).Scan(&current.Revision, &current.NormalizationVersion,
+	err := row.Scan(&current.Revision, &current.NormalizationVersion,
 		&current.CreatedAt, &current.Digest, &current.Spec, &current.ComponentFingerprints)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil

@@ -174,37 +174,35 @@ func readAssignmentState(ctx context.Context, tx pgx.Tx, address Address) (Assig
 		WHERE (h.account_id, h.project_id, h.application_id, h.environment_id) = ($1, $2, $3, $4)
 		AND g.generation IN (h.latest_generation, h.active_generation)`
 	state := AssignmentState{Address: address}
-	rows, err := tx.Query(ctx, query, address.args()...)
-	if err != nil {
-		return AssignmentState{}, fmt.Errorf("query environment assignment: %w", err)
-	}
-	type generationRow struct {
-		record AssignmentRecord
-		latest bool
-	}
-	generations, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (generationRow, error) {
-		var generation generationRow
-		err := scanAssignmentRecord(row, &generation.record, &generation.latest)
-		return generation, err
+	args := address.args()
+	batch := &pgx.Batch{}
+	batch.Queue(query, args...).Query(func(rows pgx.Rows) error {
+		return collectAssignmentGenerations(rows, &state)
 	})
-	if err != nil {
-		return AssignmentState{}, fmt.Errorf("read environment assignment: %w", err)
-	}
-	for _, generation := range generations {
-		if generation.latest {
-			state.Latest = &generation.record
-		}
-		if generation.record.ActivatedAt != nil {
-			state.Active = &generation.record
-		}
-	}
-	state.Current, err = readCurrent(ctx, tx, address)
-	if err != nil {
-		return AssignmentState{}, err
-	}
-	state.TrustedBuild, err = readTrustedBuildState(ctx, tx, address)
-	if err != nil {
-		return AssignmentState{}, err
+	batch.Queue(currentDeclarationQuery, args...).QueryRow(func(row pgx.Row) error {
+		var err error
+		state.Current, err = scanCurrentDeclaration(row)
+		return err
+	})
+	batch.Queue(trustedBuildStateQuery, args...).QueryRow(func(row pgx.Row) error {
+		var err error
+		state.TrustedBuild, err = scanTrustedBuildState(row)
+		return err
+	})
+	batch.Queue(routeRetirementsQuery, args...).Query(func(rows pgx.Rows) error {
+		var err error
+		state.RouteRetirements, err = collectRouteRetirements(rows)
+		return err
+	})
+	batch.Queue(workloadRetirementsQuery, append(args, MaxWorkloadRetirements+1)...).Query(func(rows pgx.Rows) error {
+		var err error
+		state.WorkloadRetirements, state.MoreWorkloadRetirements, err = collectWorkloadRetirements(rows)
+		return err
+	})
+	// Close consumes the batch results before the dependent policy queries
+	// can use the same scoped transaction.
+	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
+		return AssignmentState{}, fmt.Errorf("read assignment snapshot: %w", err)
 	}
 	policy := &state.TrustedBuild
 	if state.Latest != nil && (policy.TransitionOpen || (policy.Generation > 0 && policy.Mode != "closed")) {
@@ -216,23 +214,43 @@ func readAssignmentState(ctx context.Context, tx pgx.Tx, address Address) (Assig
 		if !policy.TransitionOpen {
 			policyGeneration--
 		}
-		policy.Transition, err = readBoundTrustedBuildTransition(ctx, tx, address, state.Latest, policyGeneration, revision, policy.TransitionOpen)
+		transition, err := readBoundTrustedBuildTransition(ctx, tx, address, state.Latest, policyGeneration, revision, policy.TransitionOpen)
 		if err != nil {
 			return AssignmentState{}, err
 		}
-		if policy.Transition != nil && !policy.TransitionOpen {
+		policy.Transition = transition
+		if transition != nil && !policy.TransitionOpen {
 			policy.Activation, err = readTrustedBuildActivation(ctx, tx, address, state.Latest.Generation)
 			if err != nil {
 				return AssignmentState{}, err
 			}
 		}
 	}
-	state.RouteRetirements, err = readRouteRetirements(ctx, tx, address)
-	if err != nil {
-		return AssignmentState{}, err
+	return state, nil
+}
+
+func collectAssignmentGenerations(rows pgx.Rows, state *AssignmentState) error {
+	type generationRow struct {
+		record AssignmentRecord
+		latest bool
 	}
-	state.WorkloadRetirements, state.MoreWorkloadRetirements, err = readWorkloadRetirements(ctx, tx, address)
-	return state, err
+	generations, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (generationRow, error) {
+		var generation generationRow
+		err := scanAssignmentRecord(row, &generation.record, &generation.latest)
+		return generation, err
+	})
+	if err != nil {
+		return fmt.Errorf("read environment assignment: %w", err)
+	}
+	for _, generation := range generations {
+		if generation.latest {
+			state.Latest = &generation.record
+		}
+		if generation.record.ActivatedAt != nil {
+			state.Active = &generation.record
+		}
+	}
+	return nil
 }
 
 // ListControllerTargets returns current targets in canonical environment-ID order.

@@ -4,7 +4,6 @@
 package store
 
 import (
-	"context"
 	"fmt"
 	"regexp"
 
@@ -39,16 +38,13 @@ func ValidWorkloadRetirements(items []WorkloadRetirement, more bool, desiredRevi
 	return true
 }
 
-func readWorkloadRetirements(ctx context.Context, tx pgx.Tx, address Address) ([]WorkloadRetirement, bool, error) {
-	const query = `SELECT component_id, component_kind, removed_at_revision
+const workloadRetirementsQuery = `SELECT component_id, component_kind, removed_at_revision
 		FROM iori.workload_retirements
 		WHERE (account_id, project_id, application_id, environment_id) = ($1, $2, $3, $4)
 			AND settled_at_revision IS NULL
 		ORDER BY removed_at_revision, component_id LIMIT $5`
-	rows, err := tx.Query(ctx, query, append(address.args(), MaxWorkloadRetirements+1)...)
-	if err != nil {
-		return nil, false, fmt.Errorf("query workload retirements: %w", err)
-	}
+
+func collectWorkloadRetirements(rows pgx.Rows) ([]WorkloadRetirement, bool, error) {
 	retirements, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (WorkloadRetirement, error) {
 		var retirement WorkloadRetirement
 		err := row.Scan(&retirement.ComponentID, &retirement.ComponentKind, &retirement.RemovedAtRevision)
