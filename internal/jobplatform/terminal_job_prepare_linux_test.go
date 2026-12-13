@@ -73,7 +73,12 @@ func TestConfirmTerminalJobPrepareRequiresNodeAndOriginalPlan(t *testing.T) {
 	createdAt := time.Now().UTC().Truncate(time.Millisecond).Add(-time.Minute)
 	native := kubeobserve.TerminalJobRuntimeObservation{Key: key, PodResourceVersion: pod.ResourceVersion,
 		RequestedImage: launch.DirectApproval().ApplicationImage, ConfigDigest: "sha256:" + strings.Repeat("9", 64),
+		SandboxCreatedAt: createdAt.Add(-time.Second), SandboxAttempt: 2,
 		ContainerCreatedAt: createdAt.Add(time.Millisecond), StartedAt: createdAt.Add(2 * time.Second), FinishedAt: createdAt.Add(3 * time.Second)}
+	stopKey := kubeobserve.JobPodCgroupKey{Scope: key.Scope, NamespaceUID: key.NamespaceUID,
+		JobUID: nativeTemplateJobUID, PodUID: key.PodUID, SandboxID: key.SandboxID}
+	stopped := kubeobserve.JobPodCgroupStopSample{Key: stopKey, SandboxCreatedAt: native.SandboxCreatedAt,
+		SandboxAttempt: native.SandboxAttempt, SampledAt: native.FinishedAt.Add(time.Second)}
 	marker := workloaddelivery.PrepareMarker{
 		Version: workloaddelivery.PrepareWireVersion, AttemptID: "9b0a56f1-63a4-4cb1-86f1-51dcbabbbcdd",
 		ReceiptDigest: testManifest,
@@ -82,12 +87,29 @@ func TestConfirmTerminalJobPrepareRequiresNodeAndOriginalPlan(t *testing.T) {
 	}
 	receipt := jobissuance.Receipt{Digest: marker.ReceiptDigest, RecordedAt: time.Now().UTC()}
 	for _, test := range []struct {
-		name         string
-		alter        func(*TerminalJobLineage, *kubeobserve.TerminalContainerExec, *jobissuance.Receipt)
-		alterRuntime func(*kubeobserve.TerminalJobRuntimeObservation)
-		wantRead     bool
+		name            string
+		alter           func(*TerminalJobLineage, *kubeobserve.TerminalContainerExec, *jobissuance.Receipt)
+		alterRuntime    func(*kubeobserve.TerminalJobRuntimeObservation)
+		alterStop       func(*kubeobserve.JobPodCgroupStopSample)
+		stopUnavailable bool
+		withoutStop     bool
+		wantRead        bool
 	}{
 		{name: "verified exact issuance", wantRead: true},
+		{name: "issuance profile without a stop reader", wantRead: true, withoutStop: true},
+		{name: "no recorded stop", wantRead: true, stopUnavailable: true},
+		{name: "stop journal belongs to another node incarnation", wantRead: true, alterStop: func(s *kubeobserve.JobPodCgroupStopSample) {
+			s.Key.Scope.RuntimeIncarnation = "different-incarnation"
+		}},
+		{name: "stop journal belongs to another pod sandbox attempt", wantRead: true, alterStop: func(s *kubeobserve.JobPodCgroupStopSample) {
+			s.SandboxAttempt++
+		}},
+		{name: "stop journal belongs to another sandbox lifetime", wantRead: true, alterStop: func(s *kubeobserve.JobPodCgroupStopSample) {
+			s.SandboxCreatedAt = s.SandboxCreatedAt.Add(time.Second)
+		}},
+		{name: "empty cgroup sampled before this app finished", wantRead: true, alterStop: func(s *kubeobserve.JobPodCgroupStopSample) {
+			s.SampledAt = native.FinishedAt.Add(-time.Nanosecond)
+		}},
 		{name: "receipt belongs to another attempt", alter: func(_ *TerminalJobLineage, _ *kubeobserve.TerminalContainerExec, r *jobissuance.Receipt) {
 			r.Digest = "sha256:" + strings.Repeat("f", 64)
 		}, wantRead: true},
@@ -173,14 +195,37 @@ func TestConfirmTerminalJobPrepareRequiresNodeAndOriginalPlan(t *testing.T) {
 				}
 				return returned, nil
 			})
-			verifier, err := NewTerminalJobPrepareVerifier(runtime, execs, receipts, "site-a")
+			var stopHistory TerminalJobStopHistory
+			if !test.withoutStop {
+				stopHistory = func(_ context.Context, requested kubeobserve.JobPodCgroupKey) (kubeobserve.JobPodCgroupStopSample, error) {
+					if requested != stopKey || test.alter != nil || test.alterRuntime != nil {
+						t.Fatalf("queried the Stop journal without a verified exact attempt: %+v", requested)
+					}
+					if test.stopUnavailable {
+						return kubeobserve.JobPodCgroupStopSample{}, kubeobserve.ErrRuntimeUnavailable
+					}
+					sample := stopped
+					if test.alterStop != nil {
+						test.alterStop(&sample)
+					}
+					return sample, nil
+				}
+			}
+			verifier, err := NewTerminalJobPrepareVerifier(runtime, execs, receipts, "site-a", stopHistory)
 			if err != nil {
 				t.Fatal(err)
 			}
 			got, err := verifier.Confirm(t.Context(), &lineage)
-			if test.alter == nil && test.alterRuntime == nil {
+			if test.alter == nil && test.alterRuntime == nil && test.alterStop == nil && !test.stopUnavailable {
 				if err != nil || got.Receipt != receipt || got.Runtime != native {
 					t.Fatalf("exact node marker and approval did not confirm issuance: %+v, %v", got, err)
+				}
+				if test.withoutStop {
+					if got.Stop != nil {
+						t.Fatalf("returned Stop without a reader: %+v", got.Stop)
+					}
+				} else if got.Stop == nil || *got.Stop != stopped {
+					t.Fatalf("lost the exact Stop sample: %+v", got.Stop)
 				}
 			} else if err != jobledger.ErrUnavailable || got != (TerminalJobPrepareConfirmation{}) {
 				t.Fatalf("altered evidence confirmed issuance: %+v, %v", got, err)

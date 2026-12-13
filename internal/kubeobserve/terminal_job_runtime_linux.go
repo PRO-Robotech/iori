@@ -25,6 +25,7 @@ type TerminalJobRuntimeObservation struct {
 	RequestedImage     string
 	ConfigDigest       string
 	SandboxCreatedAt   time.Time
+	SandboxAttempt     uint32
 	ContainerCreatedAt time.Time
 	StartedAt          time.Time
 	FinishedAt         time.Time
@@ -158,7 +159,8 @@ func (r *TerminalJobRuntimeReader) read(ctx context.Context, pod Pod, namespaceU
 	}
 	return TerminalJobRuntimeObservation{
 		Key: key, PodResourceVersion: pod.ResourceVersion, RequestedImage: image, ConfigDigest: expected.ConfigDigest,
-		SandboxCreatedAt: time.Unix(0, sandbox.GetCreatedAt()).UTC(), ContainerCreatedAt: time.Unix(0, status.GetCreatedAt()).UTC(),
-		StartedAt: started, FinishedAt: finished, ExitCode: status.GetExitCode(),
+		SandboxCreatedAt: time.Unix(0, sandbox.GetCreatedAt()).UTC(), SandboxAttempt: metadata.GetAttempt(),
+		ContainerCreatedAt: time.Unix(0, status.GetCreatedAt()).UTC(),
+		StartedAt:          started, FinishedAt: finished, ExitCode: status.GetExitCode(),
 	}, nil
 }

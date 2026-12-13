@@ -145,6 +145,7 @@ func TestTerminalJobRuntimeReaderCorroboratesExit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture, pod := newTerminalRuntimeFixture(t, tc.phase, tc.reason, tc.exit)
 			fixture.sandbox.State = tc.sandboxState
+			fixture.sandbox.Metadata.Attempt = 2
 			reader, scope := openTerminalRuntimeFixture(t, fixture)
 			got, err := reader.Observe(t.Context(), pod, terminalTestNamespaceID)
 			want := TerminalJobRuntimeObservation{
@@ -153,6 +154,7 @@ func TestTerminalJobRuntimeReaderCorroboratesExit(t *testing.T) {
 				PodResourceVersion: pod.ResourceVersion, RequestedImage: fixture.list.Containers[0].Image.UserSpecifiedImage,
 				ConfigDigest: fixture.list.Containers[0].ImageRef, ExitCode: tc.exit,
 				SandboxCreatedAt:   time.Unix(0, fixture.sandbox.CreatedAt).UTC(),
+				SandboxAttempt:     2,
 				ContainerCreatedAt: time.Unix(0, fixture.container.CreatedAt).UTC(),
 				StartedAt:          time.Unix(0, fixture.container.StartedAt).UTC(),
 				FinishedAt:         time.Unix(0, fixture.container.FinishedAt).UTC(),

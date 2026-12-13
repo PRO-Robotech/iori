@@ -23,6 +23,7 @@ type TerminalJobPrepareVerifier struct {
 	execs          kubeobserve.TerminalContainerExecHistory
 	receipts       IssuanceReceiptConfirmer
 	vaultNamespace string
+	stopHistory    TerminalJobStopHistory
 }
 
 // TerminalJobRuntimeObserver is pinned to the node serving the retained Pod.
@@ -34,20 +35,28 @@ type IssuanceReceiptConfirmer interface {
 	ConfirmReceipt(context.Context, jobissuance.ReceiptLookup) (jobissuance.Receipt, error)
 }
 
+// TerminalJobStopHistory reads the protected Stop journal of the same node
+// whose CRI corroborated the application exit.
+type TerminalJobStopHistory func(context.Context, kubeobserve.JobPodCgroupKey) (kubeobserve.JobPodCgroupStopSample, error)
+
 // TerminalJobPrepareConfirmation is evidence for one observed container
-// attempt and its exact Prepare. The Job may still have other effects.
+// attempt and its exact Prepare. The optional Stop is a historical sample
+// for that sandbox. Complete lifetime inventory and fencing are separate.
 type TerminalJobPrepareConfirmation struct {
 	Runtime kubeobserve.TerminalJobRuntimeObservation
 	Receipt jobissuance.Receipt
+	Stop    *kubeobserve.JobPodCgroupStopSample
 }
 
 func NewTerminalJobPrepareVerifier(runtime TerminalJobRuntimeObserver, execs kubeobserve.TerminalContainerExecHistory,
-	receipts IssuanceReceiptConfirmer, vaultNamespace string,
+	receipts IssuanceReceiptConfirmer, vaultNamespace string, stopHistory TerminalJobStopHistory,
 ) (*TerminalJobPrepareVerifier, error) {
 	if runtime == nil || execs == nil || receipts == nil {
 		return nil, jobledger.ErrInvalid
 	}
-	return &TerminalJobPrepareVerifier{runtime: runtime, execs: execs, receipts: receipts, vaultNamespace: vaultNamespace}, nil
+	return &TerminalJobPrepareVerifier{
+		runtime: runtime, execs: execs, receipts: receipts, vaultNamespace: vaultNamespace, stopHistory: stopHistory,
+	}, nil
 }
 
 // Confirm derives the attempt key from the native runtime before reading the
@@ -101,7 +110,30 @@ func (v *TerminalJobPrepareVerifier) Confirm(ctx context.Context, lineage *Termi
 		receipt.RecordedAt.IsZero() {
 		return TerminalJobPrepareConfirmation{}, jobledger.ErrUnavailable
 	}
-	return TerminalJobPrepareConfirmation{Runtime: native, Receipt: receipt}, nil
+	confirmed := TerminalJobPrepareConfirmation{Runtime: native, Receipt: receipt}
+	if v.stopHistory != nil {
+		stop, err := v.stoppedSandbox(ctx, lineage.Job.UID, native)
+		if err != nil {
+			return TerminalJobPrepareConfirmation{}, err
+		}
+		confirmed.Stop = &stop
+	}
+	return confirmed, nil
+}
+
+func (v *TerminalJobPrepareVerifier) stoppedSandbox(ctx context.Context, jobUID kubeobserve.UID,
+	native kubeobserve.TerminalJobRuntimeObservation,
+) (kubeobserve.JobPodCgroupStopSample, error) {
+	key := kubeobserve.JobPodCgroupKey{Scope: native.Key.Scope, NamespaceUID: native.Key.NamespaceUID,
+		JobUID: jobUID, PodUID: native.Key.PodUID, SandboxID: native.Key.SandboxID}
+	stop, err := v.stopHistory(ctx, key)
+	if err != nil || ctx.Err() != nil || stop.Key != key ||
+		native.SandboxCreatedAt.Unix() <= 0 || !stop.SandboxCreatedAt.Equal(native.SandboxCreatedAt) ||
+		stop.SandboxAttempt != native.SandboxAttempt || native.StartedAt.IsZero() || native.FinishedAt.IsZero() ||
+		stop.SampledAt.Before(native.StartedAt) || stop.SampledAt.Before(native.FinishedAt) {
+		return kubeobserve.JobPodCgroupStopSample{}, jobledger.ErrUnavailable
+	}
+	return stop, nil
 }
 
 func matchesTerminalJobContainer(lineage *TerminalJobLineage, native kubeobserve.TerminalJobRuntimeObservation) bool {
