@@ -41,7 +41,7 @@ func ValidWorkloadRetirements(items []WorkloadRetirement, more bool, desiredRevi
 const workloadRetirementsQuery = `SELECT component_id, component_kind, removed_at_revision
 		FROM iori.workload_retirements
 		WHERE (account_id, project_id, application_id, environment_id) = ($1, $2, $3, $4)
-			AND settled_at_revision IS NULL
+			AND settled_at_revision IS NULL` + confirmedReadEnvironmentPredicate + `
 		ORDER BY removed_at_revision, component_id LIMIT $5`
 
 func collectWorkloadRetirements(rows pgx.Rows) ([]WorkloadRetirement, bool, error) {

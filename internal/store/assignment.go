@@ -150,12 +150,9 @@ const assignmentRecordColumns = `g.generation, g.controller_subject_id, g.reques
 func (s *Store) ReadAssignment(ctx context.Context, address Address) (AssignmentState, error) {
 	var state AssignmentState
 	err := s.protected(ctx, address, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
-		if err := requireConfirmedReadEnvironment(ctx, tx, address); err != nil {
-			return false, err
-		}
 		var err error
 		state, err = readAssignmentState(ctx, tx, address)
-		return true, err
+		return err == nil, err
 	})
 	if err != nil {
 		return AssignmentState{}, err
@@ -172,19 +169,22 @@ func readAssignmentState(ctx context.Context, tx pgx.Tx, address Address) (Assig
 			(g.account_id, g.project_id, g.application_id, g.environment_id, g.generation)
 		AND a.generation = h.active_generation
 		WHERE (h.account_id, h.project_id, h.application_id, h.environment_id) = ($1, $2, $3, $4)
-		AND g.generation IN (h.latest_generation, h.active_generation)`
+		AND g.generation IN (h.latest_generation, h.active_generation)` + confirmedReadEnvironmentPredicate
 	state := AssignmentState{Address: address}
 	args := address.args()
 	batch := &pgx.Batch{}
+	// Сервер получает весь пакет сразу. Предикат ограничивает каждую
+	// выборку снимка подтверждёнными Environment и Application.
+	batch.Queue(readEnvironmentConfirmationQuery, args...).QueryRow(scanConfirmedReadEnvironment)
 	batch.Queue(query, args...).Query(func(rows pgx.Rows) error {
 		return collectAssignmentGenerations(rows, &state)
 	})
-	batch.Queue(currentDeclarationQuery, args...).QueryRow(func(row pgx.Row) error {
+	batch.Queue(currentDeclarationQuery+confirmedReadEnvironmentPredicate, args...).QueryRow(func(row pgx.Row) error {
 		var err error
 		state.Current, err = scanCurrentDeclaration(row)
 		return err
 	})
-	batch.Queue(trustedBuildStateQuery, args...).QueryRow(func(row pgx.Row) error {
+	batch.Queue(trustedBuildStateQuery+confirmedReadEnvironmentPredicate, args...).QueryRow(func(row pgx.Row) error {
 		var err error
 		state.TrustedBuild, err = scanTrustedBuildState(row)
 		return err
@@ -202,6 +202,9 @@ func readAssignmentState(ctx context.Context, tx pgx.Tx, address Address) (Assig
 	// Close consumes the batch results before the dependent policy queries
 	// can use the same scoped transaction.
 	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return AssignmentState{}, ErrNotFound
+		}
 		return AssignmentState{}, fmt.Errorf("read assignment snapshot: %w", err)
 	}
 	policy := &state.TrustedBuild

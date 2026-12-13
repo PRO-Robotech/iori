@@ -20,7 +20,7 @@ type RouteRetirement struct {
 const routeRetirementsQuery = `SELECT route_id, route_version, removed_at_revision
 		FROM iori.route_retirements
 		WHERE (account_id, project_id, application_id, environment_id) = ($1, $2, $3, $4)
-		AND restored_at_revision IS NULL AND settled_at_revision IS NULL
+		AND restored_at_revision IS NULL AND settled_at_revision IS NULL` + confirmedReadEnvironmentPredicate + `
 		ORDER BY route_id, route_version`
 
 func collectRouteRetirements(rows pgx.Rows) ([]RouteRetirement, error) {

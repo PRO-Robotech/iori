@@ -95,12 +95,20 @@ func readSpecRevision(ctx context.Context, tx pgx.Tx, address Address, revision 
 	return &saved, nil
 }
 
+const confirmedReadEnvironmentSource = `
+	FROM iori.environments AS e JOIN iori.applications AS a USING (account_id, project_id, application_id)
+	WHERE (e.account_id, e.project_id, e.application_id, e.environment_id) = ($1, $2, $3, $4)`
+
+const readEnvironmentConfirmationQuery = `SELECT e.confirmed AND a.confirmed` + confirmedReadEnvironmentSource
+const confirmedReadEnvironmentPredicate = ` AND EXISTS (SELECT 1` + confirmedReadEnvironmentSource + ` AND e.confirmed AND a.confirmed)`
+
 func requireConfirmedReadEnvironment(ctx context.Context, tx pgx.Tx, address Address) error {
-	const query = `SELECT e.confirmed AND a.confirmed
-		FROM iori.environments AS e JOIN iori.applications AS a USING (account_id, project_id, application_id)
-		WHERE (e.account_id, e.project_id, e.application_id, e.environment_id) = ($1, $2, $3, $4)`
+	return scanConfirmedReadEnvironment(tx.QueryRow(ctx, readEnvironmentConfirmationQuery, address.args()...))
+}
+
+func scanConfirmedReadEnvironment(row pgx.Row) error {
 	var confirmed bool
-	err := tx.QueryRow(ctx, query, address.args()...).Scan(&confirmed)
+	err := row.Scan(&confirmed)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !confirmed) {
 		return ErrNotFound
 	}

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -64,7 +65,8 @@ func TestW4StoreAssignmentBoundaries(t *testing.T) {
 		FROM generate_series(1, 43) AS n;
 		INSERT INTO iori.environments (account_id, project_id, application_id, environment_id, name, confirmed)
 		VALUES ('other-account','other-project','other-app','other-env','other-env',true),
-		       ('fixture-account','assignment-project','unconfirmed-app','unconfirmed-env','unconfirmed-env',true);
+		       ('fixture-account','assignment-project','unconfirmed-app','unconfirmed-env','unconfirmed-env',true),
+		       ('fixture-account','assignment-project','assignment-app','pending-env','pending-env',false);
 		INSERT INTO iori.spec_heads (account_id, project_id, application_id, environment_id, revision)
 		VALUES ('fixture-account','legacy-project','legacy-app','legacy-environment',1);`)
 	runtime := reservationFixturePool(t, socket, runtimeRole, database)
@@ -115,19 +117,45 @@ func TestW4StoreAssignmentBoundaries(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// A missing policy yields a client-side result error before the two
-		// retirement results have been read. The batch must release the
-		// transaction and return no partial state.
 		missing := address
 		missing.EnvironmentID = "assignment-env-missing"
-		if state, err := readAssignmentState(ctx, tx, missing); !errors.Is(err, pgx.ErrNoRows) || state.Address != (Address{}) {
-			t.Fatalf("missing policy returned partial state or hid the error: %+v (%v)", state, err)
+		rejected := []struct {
+			name    string
+			address Address
+		}{
+			{"missing", missing},
+			{"unconfirmed environment", Address{project.AccountID, project.ProjectID, "assignment-app", "pending-env"}},
+			{"unconfirmed application", Address{project.AccountID, project.ProjectID, "unconfirmed-app", "unconfirmed-env"}},
+		}
+		for _, denied := range rejected {
+			// The confirmation callback must drain the queued payload on denial.
+			if state, err := readAssignmentState(ctx, tx, denied.address); err != ErrNotFound ||
+				!reflect.DeepEqual(state, AssignmentState{}) {
+				t.Errorf("%s returned partial assignment snapshot or lost not-found: %+v (%v)", denied.name, state, err)
+			}
 		}
 		state, err := readAssignmentState(ctx, tx, address)
 		if err != nil || state.Address != address || state.Current != nil || state.Active != nil || state.Latest != nil ||
 			state.TrustedBuild.Mode != "base" || len(state.RouteRetirements) != 0 || len(state.WorkloadRetirements) != 0 ||
 			state.MoreWorkloadRetirements {
 			t.Fatalf("batch left the transaction unusable or changed the empty snapshot: %+v (%v)", state, err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for _, denied := range rejected {
+			if state, err := repo.ReadAssignment(ctx, denied.address); err != ErrNotFound ||
+				!reflect.DeepEqual(state, AssignmentState{}) {
+				t.Errorf("%s returned partial assignment or lost not-found: %+v (%v)", denied.name, state, err)
+			}
+			if state, err := repo.ReadRevisionStatus(ctx, denied.address, 0, time.Now().UTC()); err != ErrNotFound ||
+				!reflect.DeepEqual(state, RevisionStatusState{}) {
+				t.Errorf("%s returned partial revision status or lost not-found: %+v (%v)", denied.name, state, err)
+			}
+		}
+		status, err := repo.ReadRevisionStatus(ctx, address, 0, time.Now().UTC())
+		if err != nil || status.Target != nil || !reflect.DeepEqual(status.Assignment, state) {
+			t.Fatalf("confirmed revision status did not read the same assignment: %+v (%v)", status, err)
 		}
 	})
 

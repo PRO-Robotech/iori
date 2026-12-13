@@ -203,9 +203,6 @@ func statusStoreError(err error) error {
 func (s *Store) ReadRevisionStatus(ctx context.Context, address Address, revision int64, evaluatedAt time.Time) (RevisionStatusState, error) {
 	var state RevisionStatusState
 	err := s.protected(ctx, address, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
-		if err := requireConfirmedReadEnvironment(ctx, tx, address); err != nil {
-			return false, err
-		}
 		var err error
 		state.Assignment, err = readAssignmentState(ctx, tx, address)
 		if err != nil {
