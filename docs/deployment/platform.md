@@ -133,7 +133,9 @@ python3 scripts/open-release-archive.py "$IORI_ARCHIVE" "$IORI_BUNDLE" \
 
 Команда проверяет SHA-256 собственной копии архива до распаковки и проверяет подписанную опись, происхождение и состав компонентов в закрытом временном каталоге. Проверенный пакет появляется на месте `IORI_BUNDLE` одним переименованием. Имеющийся каталог назначения защищён от перезаписи.
 
-Пакет v24 содержит чарты Envoy Gateway и демонстрационной базы CloudNativePG по путям `deploy/envoy-gateway` и `deploy/database-example`, а также `docs/deployment/project-file.md`. Паспорт `release.json` перечисляет каждый файл в `siteAssets`. После проверки подписи указывайте Helm пути к чартам внутри `IORI_BUNDLE` и передавайте значения площадки отдельным файлом. Для пакетов v23 и более ранних форматов берите чарты из checkout точного `IORI_REVISION`. Такой checkout также нужен для сборки образа демонстрационного издателя привязки и для связанных примеров приложения. [Чарт Envoy Gateway](../../deploy/envoy-gateway/README.md) · [Чарт CloudNativePG](../../deploy/database-example/README.md) · [Декларация приложения](project-file.md)
+Начиная с v24 пакет содержит чарты Envoy Gateway и демонстрационной базы CloudNativePG по путям `deploy/envoy-gateway` и `deploy/database-example`, а также `docs/deployment/project-file.md`. Паспорт `release.json` перечисляет каждый файл в `siteAssets`. После проверки подписи указывайте Helm пути к чартам внутри `IORI_BUNDLE` и передавайте значения площадки отдельным файлом. Для пакетов v23 и более ранних форматов берите чарты из checkout точного `IORI_REVISION`. Такой checkout также нужен для сборки образа демонстрационного издателя привязки и для связанных примеров приложения. [Чарт Envoy Gateway](../../deploy/envoy-gateway/README.md) · [Чарт CloudNativePG](../../deploy/database-example/README.md) · [Декларация приложения](project-file.md)
+
+Пакет v25 добавляет OCI `iori-controller` для активации защищённого назначения с политикой `base`. Его SBOM и SLSA Build Provenance относятся к digest собственного OCI-манифеста. [Установка контроллера](#установить-контроллер-базового-назначения)
 
 Начиная с v4 пакеты включают `contracts/kaname-installation.iam.yaml` для начальной доставки и `contracts/kaname-catalog.iam.yaml` для Plan/Apply. Начиная с v5 они включают `contracts/workload-readback.sql` для отдельной базы истории workload, с v7 — `bin/iori-launch`, с v8 — OCI `iori-launch-init`. Проверяющий сверяет байты внутри init-образа с `bin/iori-launch` и точку входа с `/iori-launch --install`. Пакет v9 добавляет OCI `iori-launch-admission`, v10 добавляет OCI `iori-workload-plan-owner` и `contracts/workload-plans.sql`. Для ранее собранного пакета без манифестов Kaname возьмите их из точной исходной редакции и проверьте по паспорту установки. [Манифесты Kaname](../../deploy/kaname/README.md) · [Установка webhook launcher](launcher-admission.md)
 
@@ -640,6 +642,36 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-workload-effect-owne
 Внешний координатор на Go импортирует `github.com/PRO-Robotech/iori/pkg/controllerclient`. `OpenReader` даёт `ListTargets` и `GetTarget`, а `OpenReporter` открывает отдельное соединение для `ReportAssignmentBarrier` и `ReportStatus`. Задайте для каждого соединения точный HTTPS origin приватного gRPC, SPIFFE URI сервера, корневой CA, клиентский сертификат, идентификаторы контроллера и Account, private audience и ограниченный таймаут. `Credential` получает действующий исходный bearer этого контроллера от Kaname при вызове. Координатор сам выбирает время чтения, сохраняет тело отчёта вместе с idempotency key перед отправкой и повторяет эту пару после потери ответа. Клиент сверяет координаты квитанции, включая поколение, а для статуса также ревизию и sequence. Соединения установленных владельцев эффектов сохраняют доступ только к `GetTarget`. [Клиент контроллера](../../pkg/controllerclient/client.go)
 
 При смене сервисного аккаунта контроллера разверните новый экземпляр с отдельным Secret и его `controller`-профилем. Через `--name` задайте этому экземпляру отдельные Service. Сохраните адрес слота, идентичность владельца, назначение подписанта и общий журнал PostgreSQL. Переключите координатор и исходящие вызовы `fenceOwners` на профиль преемника в ходе закрытого перехода. Преемник завершает незаконченный `closing`, затем устанавливает ограждение своего поколения. До открытия по новому барьеру чтение активного fence прежнего поколения закрывается.
+
+### Установить контроллер базового назначения
+
+`iori-controller` читает назначение по приватному gRPC Iori и подтверждает открытие полной группы ограждений у владельцев для политики `base`. Вызовы владельцев используют `POST /v2/control` с точным `installationId`, `controllerId`, адресом Environment и `kind/targetId`. Фактическое применение Deployment и Job, переход trusted-build и подтверждение готовности приложения выполняются отдельными профилями площадки. [Клиенты и область контроллера](../../internal/apiconfig/assignment_controller.go) · [Протокол владельца](../../internal/ownercontrol/protocol.go)
+
+В namespace контроллера подготовьте Secret с `config.json` и плоским набором указанных в нём файлов. Контроллер читает их из `/var/run/iori/controller`. Укажите точные адреса и закреплённые удостоверения установленного Iori и каждого владельца.
+
+| Поля `config.json` | Что указать |
+|---|---|
+| `version`, `installationId`, `pollInterval`, `timeout`, `stateDirectory` | Версия `1`, ID установки, интервал от `1s` до `1m`, положительный таймаут до `30s` и путь `/var/lib/iori-controller`. |
+| `iori` | Точные `controllerId`, `accountId`, `privateAudience`, абсолютный `bearerFile` и `connection` с `origin`, `peerUri` и `tls` с полями `caFile`, `certificateFile` и `keyFile`. |
+| `proofs` | `audience` и `keys` с открытыми ключами Ed25519 в формате `runtime.assignmentProof`. Установите точные области `kind/targetId/fenced_at_owner` по составу ограждений. |
+| `environments` | Для каждого окружения укажите `address` с `accountId`, `projectId`, `applicationId`, `environmentId` и всех `owners` с `kind`, `targetId` и `control` в формате `iori.connection`. Выделите каждому владельцу отдельные origin и серверное и клиентское SPIFFE-удостоверения. |
+
+Обновляйте `bearerFile` короткоживущим токеном того же контроллера Kaname с теми же `controllerId`, Account и private audience. Клиенты перечитывают файл при запросах. Для неизменяемого Secret укажите новую версию через `--secret` и сохраните тот же PVC. Разрешите egress к приватному Iori, управляющим портам владельцев и DNS при использовании имён. В правилах этих сервисов укажите namespace контроллера и метку `app=iori-controller`.
+
+До установки подготовьте отдельный PVC в том же namespace. Его файловая система должна сохранять UID, GID и права файлов, поддерживать эксклюзивный `flock`, атомарный `rename` и `fsync` файла и каталога. Создайте каталог `journal` на томе с владельцем `65532:65532` и режимом `0700`. Для kubelet, который сам применяет `fsGroup`, подготовьте корень тома с GID `65532` и режимом `2770`, чтобы `OnRootMismatch` сохранил права журнала. Если CSI применяет группу тома сам, проверьте права в смонтированном томе на первом старте и после повторного монтирования. Deployment монтирует непосредственно `journal` через `subPath`. Сохраняйте PVC при замене Pod в рамках того же назначения. [Управление правами тома Kubernetes](https://kubernetes.io/docs/tasks/configure-pod-container/security-context/#configure-volume-permission-and-ownership-change-policy-for-pods) · [Проверка журнала](../../internal/assignmentcontroller/journal_unix.go)
+
+```bash
+skopeo copy --preserve-digests \
+  "oci:$IORI_BUNDLE/oci/iori-controller:iori-controller" \
+  "docker://$IORI_CONTROLLER_REPOSITORY:$IORI_RELEASE_TAG"
+python3 scripts/render-release-components.py controller --release "$IORI_BUNDLE/release.json" \
+  --namespace "$IORI_CONTROLLER_NAMESPACE" --image-repository "$IORI_CONTROLLER_REPOSITORY" \
+  --secret "$IORI_CONTROLLER_SECRET" --state-claim "$IORI_CONTROLLER_STATE_CLAIM" \
+  > iori-controller-k8s.json
+kubectl apply -f iori-controller-k8s.json
+```
+
+Рендерер создаёт один Deployment с `Recreate`, исходящими соединениями и заданным Secret. Журнал остаётся на PVC и удерживает блокировку на время работы процесса. Для приёмки снимите состояние назначения в Iori и подтверждения открытого ограждения у владельцев до и после замены Pod с тем же PVC. Используйте `read-open` для маршрута и Deployment и `read_open` для Job.
 
 ### Подписанное чтение ограждения Deployment
 

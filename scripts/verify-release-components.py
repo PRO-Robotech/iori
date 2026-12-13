@@ -24,6 +24,7 @@ LAUNCH_ADMISSION = "iori-launch-admission"
 WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
 WORKLOAD_PROFILE_OWNER = "iori-workload-profile-owner"
 KANAME_HISTORY_OWNER = "iori-kaname-history-owner"
+CONTROLLER = "iori-controller"
 WORKLOAD_EFFECT_OWNER = "iori-workload-effect-owner"
 JOB_EFFECT_OWNER = "iori-job-effect-owner"
 API_COMPONENT = "iori-api"
@@ -72,6 +73,7 @@ IMAGES = {
     22: (*V21_IMAGES, WORKLOAD_PROFILE_OWNER),
     23: V23_IMAGES,
     24: V23_IMAGES,
+    25: (*V23_IMAGES, CONTROLLER),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -81,7 +83,7 @@ NATIVE_COMPONENTS = {
     14: V7_NATIVE_COMPONENTS, 15: V7_NATIVE_COMPONENTS, 16: V7_NATIVE_COMPONENTS,
     17: V17_NATIVE_COMPONENTS, 18: V17_NATIVE_COMPONENTS, 19: V17_NATIVE_COMPONENTS,
     20: V17_NATIVE_COMPONENTS, 21: V17_NATIVE_COMPONENTS, 22: V17_NATIVE_COMPONENTS,
-    23: V17_NATIVE_COMPONENTS, 24: V17_NATIVE_COMPONENTS,
+    23: V17_NATIVE_COMPONENTS, 24: V17_NATIVE_COMPONENTS, 25: V17_NATIVE_COMPONENTS,
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -168,7 +170,7 @@ def verify_image(root, name, component, revision, checksums):
     help_command = name in (
         API_COMPONENT,
         PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER, VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER,
-        VAULT_PROJECTION_OWNER, WORKLOAD_PROFILE_OWNER, KANAME_HISTORY_OWNER,
+        VAULT_PROJECTION_OWNER, WORKLOAD_PROFILE_OWNER, KANAME_HISTORY_OWNER, CONTROLLER,
     )
     strict_image = help_command or name in (
         LAUNCH_INIT, LAUNCH_ADMISSION, WORKLOAD_PLAN_OWNER, WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER,
@@ -364,7 +366,7 @@ def verify(root, revision):
     verify_evidence(release["dependencies"]["goMod"], "evidence/go.mod", checksums)
     verify_evidence(release["dependencies"]["goSum"], "evidence/go.sum", checksums)
     verify_migrations(root, release["migrations"], checksums)
-    if version == 24:
+    if version >= 24:
         verify_site_assets(root, release.get("siteAssets"), checksums)
     return components
 

@@ -33,6 +33,7 @@ LAUNCH_ADMISSION = "iori-launch-admission"
 WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
 WORKLOAD_PROFILE_OWNER = "iori-workload-profile-owner"
 KANAME_HISTORY_OWNER = "iori-kaname-history-owner"
+CONTROLLER = "iori-controller"
 WORKLOAD_EFFECT_OWNER = "iori-workload-effect-owner"
 JOB_EFFECT_OWNER = "iori-job-effect-owner"
 API = "iori-api"
@@ -78,6 +79,7 @@ V19_COMPONENTS = (*V18_COMPONENTS, WORKLOAD_DELIVERY_OWNER)
 V21_COMPONENTS = (*V19_COMPONENTS, VAULT_PROJECTION_OWNER)
 V22_COMPONENTS = (*V21_COMPONENTS, WORKLOAD_PROFILE_OWNER)
 V23_COMPONENTS = (*V22_COMPONENTS, KANAME_HISTORY_OWNER)
+V25_COMPONENTS = (*V23_COMPONENTS, CONTROLLER)
 
 
 class ReleaseComponentsTest(unittest.TestCase):
@@ -92,7 +94,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         (self.bundle / "evidence").mkdir(parents=True)
         (self.bundle / "contracts").mkdir()
         (self.bundle / "contracts/iori.pb").write_bytes(b"fixture descriptor\n")
-        for name in V23_COMPONENTS:
+        for name in V25_COMPONENTS:
             if name == LAUNCH_INIT:
                 continue
             (binaries / name).write_text(f"fixture executable for {name}\n", encoding="ascii")
@@ -138,7 +140,14 @@ class ReleaseComponentsTest(unittest.TestCase):
             contract = self.metadata["contracts"].pop(name)
             (self.bundle / contract["path"]).unlink()
 
+    def downgrade_to_v24(self):
+        self.remove_component(CONTROLLER)
+        self.metadata["version"] = 24
+        self.update_bundle()
+
     def downgrade_to_v23(self):
+        if CONTROLLER in self.metadata["components"]:
+            self.downgrade_to_v24()
         for name in self.metadata.pop("siteAssets"):
             (self.bundle / name).unlink()
         self.metadata["version"] = 23
@@ -571,6 +580,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected release components", self.render(operation, *options).stderr)
 
     def test_v24_includes_verified_site_assets(self):
+        self.downgrade_to_v24()
         self.assertEqual(self.metadata["version"], 24)
         self.assertEqual(set(self.metadata["components"]), set(V23_COMPONENTS))
         assets = self.metadata["siteAssets"]
@@ -589,6 +599,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_v24_requires_site_asset_and_metadata_after_rechecksumming(self):
+        self.downgrade_to_v24()
         name = "deploy/envoy-gateway/templates/gateway.yaml"
         (self.bundle / name).unlink()
         self.update_bundle()
@@ -601,6 +612,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected release site asset inventory", self.verify().stderr)
 
     def test_v24_rejects_tampered_site_asset_after_rechecksumming(self):
+        self.downgrade_to_v24()
         name = "deploy/database-example/templates/postgresql.yaml"
         asset = self.bundle / name
         asset.write_bytes(asset.read_bytes() + b"\n# changed site asset\n")
@@ -608,12 +620,14 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn(f"release evidence does not match bundle: {name}", self.verify().stderr)
 
     def test_v24_rejects_wrong_site_asset_path_after_rechecksumming(self):
+        self.downgrade_to_v24()
         name = "docs/deployment/project-file.md"
         self.metadata["siteAssets"][name]["path"] = "deploy/envoy-gateway/README.md"
         self.update_bundle()
         self.assertIn(f"release evidence does not match bundle: {name}", self.verify().stderr)
 
     def test_v24_rejects_extra_site_asset_paths_after_rechecksumming(self):
+        self.downgrade_to_v24()
         extra_file = self.bundle / "deploy/database-example/templates/unexpected.yaml"
         extra_file.write_bytes(b"extra site asset\n")
         self.update_bundle()
@@ -622,6 +636,82 @@ class ReleaseComponentsTest(unittest.TestCase):
         (self.bundle / "deploy/envoy-gateway/unexpected").mkdir()
         self.update_bundle()
         self.assertIn("unexpected release site asset inventory: deploy/envoy-gateway", self.verify().stderr)
+
+    def test_v25_includes_verified_controller_image(self):
+        self.assert_verified_image_without_native_install(CONTROLLER, 25, V25_COMPONENTS)
+        self.assert_rejects_changed_runtime_after_rehashing_oci_graph(CONTROLLER, invalid_arg="--config")
+
+    def test_v25_requires_controller_and_v24_rejects_it(self):
+        options = ("--secret", "controller-material-v1", "--state-claim", "controller-journal")
+        self.metadata["version"] = 24
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render("controller", *options).stderr)
+        self.downgrade_to_v24()
+        verified = self.verify()
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        self.assertIn(f"{CONTROLLER} is absent from component release metadata version 24",
+                      self.render("controller", *options).stderr)
+        self.metadata["version"] = 25
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render("controller", *options).stderr)
+
+    def test_v25_requires_v24_site_assets(self):
+        self.assertEqual(len(self.metadata["siteAssets"]), 17)
+        name = "docs/deployment/project-file.md"
+        (self.bundle / name).unlink()
+        self.update_bundle()
+        self.assertIn(f"release evidence does not match bundle: {name}", self.verify().stderr)
+
+    def test_v25_controller_renders_one_outbound_deployment_with_private_journal(self):
+        result = self.render("controller", "--secret", "controller-material-v1", "--state-claim", "controller-journal",
+                             "--pull-secret", "registry-auth")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        workload = json.loads(result.stdout)
+        self.assertEqual((workload["apiVersion"], workload["kind"]), ("apps/v1", "Deployment"))
+        self.assertEqual((workload["metadata"]["namespace"], workload["metadata"]["name"]), ("platform", CONTROLLER))
+        spec = workload["spec"]
+        self.assertEqual(spec["replicas"], 1)
+        self.assertEqual(spec["strategy"], {"type": "Recreate"})
+        template = spec["template"]
+        self.assertEqual(template["metadata"]["labels"], {
+            **spec["selector"]["matchLabels"], "app.kubernetes.io/version": REVISION,
+        })
+        self.assertEqual(template["metadata"]["labels"]["app"], CONTROLLER)
+        pod = template["spec"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertFalse(pod["enableServiceLinks"])
+        self.assertEqual(pod["securityContext"], {
+            "runAsNonRoot": True, "runAsUser": 65532, "runAsGroup": 65532, "fsGroup": 65532,
+            "fsGroupChangePolicy": "OnRootMismatch", "seccompProfile": {"type": "RuntimeDefault"},
+        })
+        self.assertNotIn("serviceAccountName", pod)
+        self.assertNotIn("initContainers", pod)
+        self.assertEqual(pod["imagePullSecrets"], [{"name": "registry-auth"}])
+        self.assertEqual(pod["volumes"], [
+            {"name": "material", "secret": {"secretName": "controller-material-v1", "defaultMode": 0o440}},
+            {"name": "state", "persistentVolumeClaim": {"claimName": "controller-journal"}},
+        ])
+        container, = pod["containers"]
+        digest = self.metadata["components"][CONTROLLER]["digest"]
+        self.assertEqual(container["image"], f"registry.example/iori-controller@{digest}")
+        self.assertEqual(container["args"], ["--config", "/var/run/iori/controller/config.json"])
+        self.assertEqual(container["securityContext"], {
+            "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]},
+        })
+        self.assertEqual(container["volumeMounts"], [
+            {"name": "material", "mountPath": "/var/run/iori/controller", "readOnly": True},
+            {"name": "state", "mountPath": "/var/lib/iori-controller", "subPath": "journal"},
+        ])
+        for inbound in ("ports", "readinessProbe", "startupProbe", "livenessProbe"):
+            self.assertNotIn(inbound, container)
+
+    def test_v25_controller_requires_secret_and_preprovisioned_claim(self):
+        for options in ((), ("--secret", "controller-material"), ("--state-claim", "controller-journal"),
+                        ("--secret", "controller-material", "--state-claim", "../journal")):
+            with self.subTest(options=options):
+                self.assertEqual(self.render("controller", *options).returncode, 2)
 
     def test_v14_contains_verified_placement_owner_image_without_native_install(self):
         self.downgrade_to_v14()
@@ -849,7 +939,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 help_images = (
                     API, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER,
                     VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER, VAULT_PROJECTION_OWNER, WORKLOAD_PROFILE_OWNER,
-                    KANAME_HISTORY_OWNER,
+                    KANAME_HISTORY_OWNER, CONTROLLER,
                 )
                 field = "default command" if component in help_images and "Cmd" in changed else "runtime"
                 self.assertIn(f"invalid OCI {field}: {component}", self.verify().stderr)
@@ -1122,7 +1212,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (25, "24", 24.0, True):
+        for version in (26, "25", 25.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -2063,7 +2153,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component(V23_COMPONENTS)
 
     def test_v24_signed_evidence_requires_same_components_as_v23(self):
+        self.downgrade_to_v24()
         self.assert_signed_evidence_requires_component(V23_COMPONENTS)
+
+    def test_v25_signed_evidence_requires_controller_sbom_and_provenance(self):
+        self.assert_signed_evidence_requires_component(V25_COMPONENTS)
 
     def assert_provenance_binds_image_name_and_manifest_digest(self, component, other_name, other_digest):
         verify_statement = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["verify_statement"]
@@ -2125,6 +2219,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.downgrade_to_v13()
         self.assert_provenance_binds_image_name_and_manifest_digest(
             API, "iori", self.metadata["components"]["iori"]["sha256"],
+        )
+
+    def test_v25_provenance_binds_controller_image_name_and_manifest_digest(self):
+        self.assert_provenance_binds_image_name_and_manifest_digest(
+            CONTROLLER, API, self.metadata["components"][API]["digest"].removeprefix("sha256:"),
         )
 
     def test_v14_provenance_binds_placement_owner_image_name_and_manifest_digest(self):
@@ -2226,7 +2325,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_build_scans_every_component(V23_COMPONENTS)
 
     def test_v24_sbom_build_scans_same_components_as_v23(self):
+        self.downgrade_to_v24()
         self.assert_sbom_build_scans_every_component(V23_COMPONENTS)
+
+    def test_v25_sbom_build_scans_controller_and_preexisting_components(self):
+        self.assert_sbom_build_scans_every_component(V25_COMPONENTS)
 
     def assert_sbom_reconciles_go_target_under_image_subject(self, component, command):
         generate = runpy.run_path(str(SCRIPTS / "build-release-sbom.py"))["generate"]
@@ -2292,6 +2395,9 @@ class ReleaseComponentsTest(unittest.TestCase):
 
     def test_v18_sbom_reconciles_vault_route_target_under_image_subject(self):
         self.assert_sbom_reconciles_go_target_under_image_subject(VAULT_ROUTE, VAULT_ROUTE)
+
+    def test_v25_sbom_reconciles_controller_target_under_image_subject(self):
+        self.assert_sbom_reconciles_go_target_under_image_subject(CONTROLLER, CONTROLLER)
 
 
 class SignedArchiveOpenTest(unittest.TestCase):

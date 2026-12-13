@@ -28,6 +28,7 @@ LAUNCH_ADMISSION = "iori-launch-admission"
 WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
 WORKLOAD_PROFILE_OWNER = "iori-workload-profile-owner"
 KANAME_HISTORY_OWNER = "iori-kaname-history-owner"
+CONTROLLER = "iori-controller"
 WORKLOAD_EFFECT_OWNER = "iori-workload-effect-owner"
 JOB_EFFECT_OWNER = "iori-job-effect-owner"
 V5_IMAGES = {
@@ -69,6 +70,7 @@ RENDERABLE_IMAGES = {
     22: V21_IMAGES | {WORKLOAD_PROFILE_OWNER},
     23: V23_IMAGES,
     24: V23_IMAGES,
+    25: V23_IMAGES | {CONTROLLER},
 }
 V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
 V17_NATIVE_COMPONENTS = V7_NATIVE_COMPONENTS | {"iori-runtime-guard"}
@@ -78,7 +80,7 @@ NATIVE_COMPONENTS = {
     14: V7_NATIVE_COMPONENTS, 15: V7_NATIVE_COMPONENTS, 16: V7_NATIVE_COMPONENTS,
     17: V17_NATIVE_COMPONENTS, 18: V17_NATIVE_COMPONENTS, 19: V17_NATIVE_COMPONENTS,
     20: V17_NATIVE_COMPONENTS, 21: V17_NATIVE_COMPONENTS, 22: V17_NATIVE_COMPONENTS,
-    23: V17_NATIVE_COMPONENTS, 24: V17_NATIVE_COMPONENTS,
+    23: V17_NATIVE_COMPONENTS, 24: V17_NATIVE_COMPONENTS, 25: V17_NATIVE_COMPONENTS,
 }
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"
@@ -97,6 +99,8 @@ MIGRATION_MOUNT = "/var/run/iori/migrate"
 REGISTRY_OWNER_MOUNT = "/var/run/iori/registry-owner"
 WAL_OWNER_MOUNT = "/var/run/iori/wal-owner"
 KANAME_HISTORY_OWNER_MOUNT = "/var/run/iori/kaname-history-owner"
+CONTROLLER_MOUNT = "/var/run/iori/controller"
+CONTROLLER_STATE = "/var/lib/iori-controller"
 KANAME_HISTORY_OWNER_MATERIAL = (
     "config.json", "tls.crt", "tls.key", "kaname-client-ca.pem",
     "etcd-ca.pem", "etcd-reader.crt", "etcd-reader.key", "signing.key",
@@ -376,6 +380,36 @@ def private_mtls_service(args, revision, digest, *, config_option="--config", se
 
 def kaname_history_owner(args, revision, digest):
     return private_mtls_service(args, revision, digest, secret_keys=KANAME_HISTORY_OWNER_MATERIAL)
+
+
+def assignment_controller(args, revision, digest):
+    labels = {
+        "app": args.component,
+        "app.kubernetes.io/name": args.component,
+        "app.kubernetes.io/instance": args.name,
+    }
+    pod = pod_spec(args, args.component, digest, CONTROLLER_MOUNT, ["--config", f"{CONTROLLER_MOUNT}/config.json"])
+    pod["enableServiceLinks"] = False
+    # Use fsGroup for the Secret while preserving the private journal directory on the prepared PVC.
+    pod["securityContext"]["fsGroupChangePolicy"] = "OnRootMismatch"
+    pod["volumes"].append({"name": "state", "persistentVolumeClaim": {"claimName": args.state_claim}})
+    pod["containers"][0]["volumeMounts"].append({
+        "name": "state", "mountPath": CONTROLLER_STATE, "subPath": "journal",
+    })
+    return {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": args.name, "namespace": args.namespace, "labels": labels},
+        "spec": {
+            "replicas": 1,
+            "strategy": {"type": "Recreate"},
+            "selector": {"matchLabels": labels},
+            "template": {
+                "metadata": {"labels": {**labels, "app.kubernetes.io/version": revision}},
+                "spec": pod,
+            },
+        },
+    }
 
 
 def vault_projection_proof(args, revision, digest):
@@ -694,6 +728,14 @@ def main():
     kaname_history_parser.add_argument("--peer", type=network_peer, action="append", required=True,
                                        metavar="NAMESPACE:LABEL=VALUE", help="allow the exact Kaname caller pods")
     kaname_history_parser.set_defaults(service_type="ClusterIP", mount=KANAME_HISTORY_OWNER_MOUNT, config_file="config.json")
+    controller_parser = subparsers.add_parser("controller", help="render the outbound-only assignment controller Deployment")
+    controller_parser.add_argument("--name", type=service_name, default=CONTROLLER)
+    controller_parser.add_argument("--secret", type=secret_name, required=True,
+                                   help="operator-created versioned Secret with the controller configuration and trust files")
+    controller_parser.add_argument(
+        "--state-claim", type=lambda value: checked_name(value, DNS_SUBDOMAIN, 253, "a DNS subdomain for the claim name"),
+        required=True, help="existing filesystem claim containing the prepared private journal directory",
+    )
     vault_parser = subparsers.add_parser("vault-role-owner", help="render the private Vault role proof owner")
     vault_parser.add_argument("--name", type=service_name, default="iori-vault-role-owner")
     vault_parser.set_defaults(service_type="ClusterIP", mount=VAULT_ROLE_OWNER_MOUNT, config_file="vault-role-owner.json")
@@ -837,6 +879,7 @@ def main():
         (registry_parser, "iori-registry-owner", https_service),
         (wal_parser, "iori-wal-owner", wal_owner),
         (kaname_history_parser, KANAME_HISTORY_OWNER, kaname_history_owner),
+        (controller_parser, CONTROLLER, assignment_controller),
         (vault_parser, "iori-vault-role-owner", https_service),
         (vault_route_parser, VAULT_ROUTE, private_mtls_service),
         (projection_proof_parser, VAULT_PROJECTION_OWNER, vault_projection_proof),
@@ -857,7 +900,7 @@ def main():
         subparser.add_argument("--image-repository", type=image_repository, required=True, metavar="REGISTRY/PATH")
         if subparser not in (api_parser, placement_parser, retired_route_parser, route_effect_parser, vault_route_parser,
                              projection_proof_parser, projection_reconcile_parser, delivery_parser, workload_vault_parser,
-                             workload_profiles_parser, kaname_history_parser):
+                             workload_profiles_parser, kaname_history_parser, controller_parser):
             subparser.add_argument("--secret", type=secret_name, default=f"{component}-material")
         subparser.add_argument("--pull-secret", type=secret_name, help="Secret for private registry image pulls")
         subparser.set_defaults(component=component, render=render)
