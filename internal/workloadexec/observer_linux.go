@@ -50,6 +50,14 @@ type enrolledTask struct {
 	launcher, application fileIdentity
 	start, ordinal        uint64
 	exec                  kubeobserve.ContainerExec
+	birth                 kubeobserve.ManifestBirth
+	launcherEvent         execEvent
+	applicationEvent      execEvent
+}
+
+type terminalJournal interface {
+	kubeobserve.TerminalContainerExecHistory
+	RecordTerminalContainerExec(context.Context, kubeobserve.TerminalContainerExec) error
 }
 
 type Observer struct {
@@ -58,6 +66,7 @@ type Observer struct {
 	authorize func(context.Context, string, string, kubeobserve.UID) (kubeobserve.ManifestBirth, error)
 	kernel    *kernel
 	listener  *net.UnixListener
+	terminal  terminalJournal
 
 	mu      sync.Mutex
 	conn    *net.UnixConn
@@ -71,11 +80,14 @@ type Observer struct {
 // Open attaches the observer and creates the root-only hook socket. The
 // authorizer must bind registration to the pending managed Start and return its
 // exact CREATE receipt.
-func Open(ctx context.Context, cfg Config, authorize func(context.Context, string, string, kubeobserve.UID) (kubeobserve.ManifestBirth, error)) (*Observer, error) {
+func Open(ctx context.Context, cfg Config,
+	authorize func(context.Context, string, string, kubeobserve.UID) (kubeobserve.ManifestBirth, error),
+	terminal terminalJournal,
+) (*Observer, error) {
 	if runtime.GOARCH != "amd64" {
 		return nil, errors.New("the exec observer requires Linux amd64")
 	}
-	if os.Geteuid() != 0 || authorize == nil || !validSocket(cfg.Socket) ||
+	if os.Geteuid() != 0 || authorize == nil || terminal == nil || !validSocket(cfg.Socket) ||
 		!absolutePath(cfg.BundleRoot) || !hexDigest.MatchString(cfg.LauncherSHA256) || len(cfg.Applications) == 0 {
 		return nil, errors.New("invalid exec observer configuration")
 	}
@@ -111,7 +123,7 @@ func Open(ctx context.Context, cfg Config, authorize func(context.Context, strin
 		_ = kernel.close()
 		return nil, err
 	}
-	return &Observer{config: cfg, bootID: bootID, authorize: authorize, kernel: kernel, listener: listener,
+	return &Observer{config: cfg, bootID: bootID, authorize: authorize, kernel: kernel, listener: listener, terminal: terminal,
 		tasks: make(map[uint32]*enrolledTask), byKey: make(map[kubeobserve.ManifestBirthKey]uint32)}, nil
 }
 
@@ -262,7 +274,7 @@ func (o *Observer) register(ctx context.Context, conn *net.UnixConn) error {
 	if err := o.kernel.watch.Update(pid, watch{Start: start}, ebpf.UpdateNoExist); err != nil {
 		return fmt.Errorf("arm workload exec observation: %w", err)
 	}
-	task := &enrolledTask{files: files, launcher: launcher, application: application, start: start,
+	task := &enrolledTask{files: files, launcher: launcher, application: application, start: start, birth: birth,
 		exec: kubeobserve.ContainerExec{Key: birth.Key, HostPID: pid, BootID: o.bootID,
 			LauncherSHA256: o.config.LauncherSHA256, ApplicationSHA256: app.SHA256, ProcessStartBootNS: int64(start)}}
 	o.tasks[pid] = task
@@ -322,21 +334,27 @@ func (o *Observer) consume(event execEvent) error {
 		o.failure = errors.New("kernel exec watch lost continuity")
 		return o.failure
 	}
+	task.acceptExec(event)
+	return nil
+}
+
+func (task *enrolledTask) acceptExec(event execEvent) {
 	task.ordinal = event.ordinal
 	if event.flags&readOnlyMount == 0 {
-		return nil
+		return
 	}
 	switch event.ordinal {
 	case 1:
 		if event.file == task.launcher {
 			task.exec.LauncherExecBootNS = int64(event.at)
+			task.launcherEvent = event
 		}
 	case 2:
 		if event.file == task.application && task.exec.LauncherExecBootNS > 0 && int64(event.at) > task.exec.LauncherExecBootNS {
 			task.exec.ApplicationExecBootNS = int64(event.at)
+			task.applicationEvent = event
 		}
 	}
-	return nil
 }
 
 // ReadContainerExec reads one completed launch while the exact pidfd is alive
@@ -401,7 +419,7 @@ func (o *Observer) reapExited() error {
 
 func (o *Observer) sweep() error {
 	for pid, task := range o.tasks {
-		live, err := task.files.alive()
+		exited, err := task.files.exited()
 		if err != nil {
 			o.failure = err
 			return err
@@ -413,8 +431,8 @@ func (o *Observer) sweep() error {
 		}
 		// After a group exit, leave its map entry until the ring tail has
 		// been processed. A new lifetime cannot take over this slot early.
-		if !live && status.Ordinal == task.ordinal {
-			if err := o.remove(pid, task); err != nil {
+		if exited && status.Ordinal == task.ordinal {
+			if err := o.finishExited(pid, task, status); err != nil {
 				o.failure = err
 				return err
 			}

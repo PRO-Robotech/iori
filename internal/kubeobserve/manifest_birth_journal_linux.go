@@ -157,10 +157,18 @@ func (j *ManifestBirthJournal) ReadManifestBirth(ctx context.Context, key Manife
 	if !j.current(ctx) {
 		return ManifestBirth{}, ErrRuntimeUnavailable
 	}
+	birth, err := j.readManifestBirthLocked(key)
+	if err != nil || !j.current(ctx) {
+		return ManifestBirth{}, ErrRuntimeUnavailable
+	}
+	return birth, nil
+}
+
+func (j *ManifestBirthJournal) readManifestBirthLocked(key ManifestBirthKey) (ManifestBirth, error) {
 	raw, err := readBirthJournalFile(j.dir, key.ContainerID+".json")
 	var birth ManifestBirth
 	if err != nil || !jwsv1.DecodeCanonical(raw, &birth) || !birth.valid() || birth.Key != key ||
-		birth.RecordedAt.After(time.Now()) || !j.current(ctx) {
+		birth.RecordedAt.After(time.Now()) {
 		return ManifestBirth{}, ErrRuntimeUnavailable
 	}
 	return birth, nil

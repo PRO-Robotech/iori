@@ -109,7 +109,7 @@ func run(ctx context.Context, path string) error {
 	server.Handler = birthReadback
 	var observer *workloadexec.Observer
 	if exec := cfg.ExecObservation; exec != nil {
-		observer, err = workloadexec.Open(ctx, exec.observerConfig(), guard.AuthorizeExecStart)
+		observer, err = workloadexec.Open(ctx, exec.observerConfig(), guard.AuthorizeExecStart, guard)
 		if err != nil {
 			return fmt.Errorf("could not open the node exec observation: %w", err)
 		}
@@ -119,12 +119,19 @@ func run(ctx context.Context, path string) error {
 		if err != nil {
 			return fmt.Errorf("could not configure container exec readback: %w", err)
 		}
+		terminalReadback, err := kubeobserve.NewTerminalContainerExecHandler(scope, cfg.BirthListener.CallerURI, cfg.timeout, observer)
+		if err != nil {
+			return fmt.Errorf("could not configure terminal container exec readback: %w", err)
+		}
 		server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.EscapedPath() == kubeobserve.ContainerExecPath {
+			switch r.URL.EscapedPath() {
+			case kubeobserve.ContainerExecPath:
 				execReadback.ServeHTTP(w, r)
-				return
+			case kubeobserve.TerminalContainerExecPath:
+				terminalReadback.ServeHTTP(w, r)
+			default:
+				birthReadback.ServeHTTP(w, r)
 			}
-			birthReadback.ServeHTTP(w, r)
 		})
 	}
 	if err := publishScope(ctx, cfg.ScopeFile, historyScope); err != nil {

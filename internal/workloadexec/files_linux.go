@@ -111,11 +111,29 @@ func verifyExecutable(file *os.File, expectedSHA256 string, maxBytes int64) erro
 }
 
 func (task pinnedTask) alive() (bool, error) {
+	n, _, err := task.poll()
+	return n == 0 && err == nil, err
+}
+
+func (task pinnedTask) exited() (bool, error) {
+	n, events, err := task.poll()
+	if err != nil || n == 0 {
+		return false, err
+	}
+	// A pidfd opened for the group becomes readable at group exit.
+	// Reject error events, and allow HUP when the group was reaped.
+	if n != 1 || events&unix.POLLIN == 0 || events & ^(unix.POLLIN|unix.POLLHUP) != 0 {
+		return false, errors.New("pidfd did not report init-group exit")
+	}
+	return true, nil
+}
+
+func (task pinnedTask) poll() (int, int16, error) {
 	fds := []unix.PollFd{{Fd: int32(task.pidfd.Fd()), Events: unix.POLLIN}}
 	for {
 		n, err := unix.Poll(fds, 0)
 		if !errors.Is(err, unix.EINTR) {
-			return n == 0 && err == nil, err
+			return n, fds[0].Revents, err
 		}
 	}
 }
