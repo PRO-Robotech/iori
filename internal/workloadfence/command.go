@@ -142,13 +142,14 @@ func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, erro
 	return o.replay(ctx, command, request)
 }
 
-// RecoverExisting resolves an ordinary command from its journal and native
-// outcome evidence. A missing command leaves the journal and workload untouched.
+// RecoverExisting resolves an existing apply command from its journal and
+// native outcome evidence. A pending routed command requires the same route
+// reservation before settlement. Recovery never dispatches a workload patch.
 func (o *Owner) RecoverExisting(ctx context.Context, request WorkRequest) (*Command, error) {
 	if !request.valid() || request.Retire || request.Deactivate {
 		return nil, ErrInvalid
 	}
-	if o.routed != nil {
+	if o.routed != nil && o.routed.ComponentID != request.ComponentID {
 		return nil, ErrDenied
 	}
 	authorize := func() error {
@@ -182,7 +183,20 @@ func (o *Owner) RecoverExisting(ctx context.Context, request WorkRequest) (*Comm
 		}
 		return current.Command, nil
 	case Reserved:
-		terminal, err := o.settleReservation(ctx, current, authorize)
+		confirm := authorize
+		if reservation := current.Command.Rollout; reservation != nil {
+			confirm = func() error {
+				live, err := o.readRouteReservation(ctx, request)
+				if err != nil {
+					return err
+				}
+				if live == nil || *live != *reservation {
+					return ErrConflict
+				}
+				return authorize()
+			}
+		}
+		terminal, err := o.settleReservation(ctx, current, confirm)
 		if err != nil {
 			return nil, err
 		}

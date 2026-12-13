@@ -64,9 +64,9 @@ func TestRoutedWorkloadCommandAdmission(t *testing.T) {
 		t.Fatalf("terminal replay contacted a write or render dependency: state=%s, err=%v", replayed.State, err)
 	}
 	committedSequence := f.journal.head.Sequence
-	if outcome, err := f.owner.RecoverExisting(ctx, f.request); !errors.Is(err, ErrDenied) || outcome != nil ||
-		f.backend.workloadAttempts != 1 || f.journal.head.Sequence != committedSequence {
-		t.Fatalf("ordinary recovery reached an exact routed receipt: %+v, %v", outcome, err)
+	if outcome, err := f.owner.RecoverExisting(ctx, f.request); err != nil || !sameJournalCommand(&committed, outcome) ||
+		f.backend.workloadAttempts != 1 || f.journal.head.Sequence != committedSequence || f.permitReads != reads {
+		t.Fatalf("routed recovery did not read the existing terminal receipt: %+v, %v", outcome, err)
 	}
 
 	f.authority.deny = true
@@ -83,6 +83,44 @@ func TestRoutedWorkloadCommandAdmission(t *testing.T) {
 	wrongScope.RouteVersion = "other-version"
 	if result, err := f.owner.ConfirmSlotSettlement(ctx, wrongScope, f.edit); !errors.Is(err, ErrDenied) || result != "" {
 		t.Fatalf("another route reused the terminal command: %q, %v", result, err)
+	}
+}
+
+func TestRoutedWorkloadRecoveryRequiresExactPendingRouteReservation(t *testing.T) {
+	f := newRoutedWorkloadFixture(t)
+	ctx := t.Context()
+	interrupted := *f.owner
+	interrupted.journal = testSettlementJournal{Journal: f.journal}
+	f.backend.loseResponse = true
+	if _, err := interrupted.Execute(ctx, f.request); !errors.Is(err, ErrUnavailable) || f.backend.workloadAttempts != 1 {
+		t.Fatalf("expected one native PATCH and an interrupted settlement: %v", err)
+	}
+	sequence := f.journal.head.Sequence
+	reject := func(want error) {
+		t.Helper()
+		if command, err := f.owner.RecoverExisting(ctx, f.request); !errors.Is(err, want) || command != nil ||
+			f.journal.head.Sequence != sequence || f.journal.head.Pending == nil || f.backend.workloadAttempts != 1 {
+			t.Fatalf("recovery without the exact live permit changed the effect or its journal: %+v, %v", command, err)
+		}
+	}
+	f.permitErr = routeledger.ErrUnavailable
+	reject(ErrUnavailable)
+	f.permitErr = nil
+	f.permitEdit.Epoch++
+	f.permitEdit.Change.PreviousEpoch++
+	reject(ErrConflict)
+	f.permitEdit = f.edit
+	f.backend.beforeRead = func() { f.authority.deny = true }
+	reject(ErrDenied)
+	f.authority.deny = false
+	command, err := f.owner.RecoverExisting(ctx, f.request)
+	if err != nil || command == nil || command.State != Committed || command.Outcome == nil ||
+		*command.Outcome != f.backend.state || f.journal.head.Pending != nil || f.backend.workloadAttempts != 1 || f.authority.loads != 1 {
+		t.Fatalf("recovery did not settle the exact observed effect without another PATCH: %+v, %v", command, err)
+	}
+	result, err := f.owner.ConfirmSlotSettlement(ctx, f.scope, f.edit)
+	if err != nil || result != routeledger.SlotApplied {
+		t.Fatalf("recovered outcome could not settle the original slot: %s, %v", result, err)
 	}
 }
 
