@@ -77,6 +77,7 @@ IMAGES = {
     25: V25_IMAGES,
     26: V25_IMAGES,
     27: V25_IMAGES,
+    28: V25_IMAGES,
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -88,6 +89,7 @@ NATIVE_COMPONENTS = {
     20: V17_NATIVE_COMPONENTS, 21: V17_NATIVE_COMPONENTS, 22: V17_NATIVE_COMPONENTS,
     23: V17_NATIVE_COMPONENTS, 24: V17_NATIVE_COMPONENTS, 25: V17_NATIVE_COMPONENTS, 26: V17_NATIVE_COMPONENTS,
     27: V17_NATIVE_COMPONENTS,
+    28: V17_NATIVE_COMPONENTS,
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -107,8 +109,8 @@ ROUTE_LEDGER_CONTRACT = "contracts/route-ledger.sql"
 VAULT_ROUTE_ATTEMPTS_CONTRACT = "contracts/vault-route-attempts.sql"
 VAULT_PROJECTION_JOURNAL_CONTRACT = "contracts/vault-projection-journal.sql"
 MIGRATION = r"([0-9]{14})_[a-z0-9_]+\.sql"
-# Keep the v24 bundle paths in sync with build-release-oci.py.
-SITE_ASSETS = {
+# Keep the site asset paths and executable modes in sync with build-release-oci.py.
+V24_SITE_ASSETS = {
     "deploy/database-example/Chart.yaml",
     "deploy/database-example/README.md",
     "deploy/database-example/publisher/Dockerfile",
@@ -126,6 +128,33 @@ SITE_ASSETS = {
     "deploy/envoy-gateway/values.schema.json",
     "deploy/envoy-gateway/values.yaml",
     "docs/deployment/project-file.md",
+}
+V28_OBSERVABILITY_ASSETS = {
+    "deploy/observability/Chart.yaml",
+    "deploy/observability/README.md",
+    "deploy/observability/config/edge.vrl",
+    "deploy/observability/render-envoy.py",
+    "deploy/observability/smoke/fixture.py",
+    "deploy/observability/smoke/run.py",
+    "deploy/observability/templates/_helpers.tpl",
+    "deploy/observability/templates/backends.yaml",
+    "deploy/observability/templates/edge-admission.yaml",
+    "deploy/observability/templates/network-policy.yaml",
+    "deploy/observability/templates/query-config.yaml",
+    "deploy/observability/templates/query.yaml",
+    "deploy/observability/templates/vector-config.yaml",
+    "deploy/observability/templates/vector.yaml",
+    "deploy/observability/tests/verify.py",
+    "deploy/observability/values.example.yaml",
+    "deploy/observability/values.query-proxy.example.yaml",
+    "deploy/observability/values.schema.json",
+    "deploy/observability/values.yaml",
+    "docs/product/production/ingress-logs.md",
+}
+V28_SITE_EXECUTABLES = {
+    "deploy/observability/render-envoy.py",
+    "deploy/observability/smoke/run.py",
+    "deploy/observability/tests/verify.py",
 }
 
 
@@ -250,18 +279,24 @@ def verify_evidence(entry, name, checksums):
             f"release evidence does not match bundle: {name}")
 
 
-def verify_site_assets(root, assets, checksums):
-    require(isinstance(assets, dict) and set(assets) == SITE_ASSETS, "unexpected release site asset inventory")
+def verify_site_assets(root, assets, checksums, version):
+    expected = V24_SITE_ASSETS | V28_OBSERVABILITY_ASSETS if version >= 28 else V24_SITE_ASSETS
+    require(isinstance(assets, dict) and set(assets) == expected, "unexpected release site asset inventory")
     for name, entry in assets.items():
         require(isinstance(entry, dict) and set(entry) == {"path", "sha256"},
                 f"unexpected release site asset metadata: {name}")
         verify_evidence(entry, name, checksums)
+        if name in V28_OBSERVABILITY_ASSETS:
+            mode = 0o755 if name in V28_SITE_EXECUTABLES else 0o644
+            require(stat.S_IMODE((root / name).stat().st_mode) == mode, f"invalid site asset mode: {name}")
 
-    files = {root / name for name in SITE_ASSETS}
+    files = {root / name for name in expected}
     directories = {parent for path in files for parent in path.parents}
-    for chart in ("deploy/database-example", "deploy/envoy-gateway"):
-        require(all(path in files or path in directories for path in (root / chart).rglob("*")),
-                f"unexpected release site asset inventory: {chart}")
+    for chart in ("deploy/database-example", "deploy/envoy-gateway", "deploy/observability"):
+        directory = root / chart
+        require(not directory.exists() or (
+            directory in directories and all(path in files or path in directories for path in directory.rglob("*"))
+        ), f"unexpected release site asset inventory: {chart}")
 
 
 def verify_kaname_contracts(contracts, checksums, version):
@@ -383,7 +418,7 @@ def verify(root, revision):
     verify_evidence(release["dependencies"]["goSum"], "evidence/go.sum", checksums)
     verify_migrations(root, release["migrations"], checksums)
     if version >= 24:
-        verify_site_assets(root, release.get("siteAssets"), checksums)
+        verify_site_assets(root, release.get("siteAssets"), checksums, version)
     return components
 
 

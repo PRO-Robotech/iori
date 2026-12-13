@@ -143,7 +143,21 @@ class ReleaseComponentsTest(unittest.TestCase):
             contract = self.metadata["contracts"].pop(name)
             (self.bundle / contract["path"]).unlink()
 
+    def downgrade_to_v27(self):
+        assets = self.metadata["siteAssets"]
+        for name in list(assets):
+            if name.startswith("deploy/observability/"):
+                del assets[name]
+        shutil.rmtree(self.bundle / "deploy/observability")
+        ingress_docs = "docs/product/production/ingress-logs.md"
+        del assets[ingress_docs]
+        (self.bundle / ingress_docs).unlink()
+        self.metadata["version"] = 27
+        self.update_bundle()
+
     def downgrade_to_v26(self):
+        if self.metadata["version"] == 28:
+            self.downgrade_to_v27()
         del self.metadata["contracts"]["jobPodAttempts"]
         (self.bundle / JOB_POD_ATTEMPTS_CONTRACT).unlink()
         self.metadata["version"] = 26
@@ -703,6 +717,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected release contract", self.verify().stderr)
 
     def test_v27_requires_and_verifies_job_pod_attempts_contract(self):
+        self.downgrade_to_v27()
         self.assertEqual(self.metadata["version"], 27)
         self.assert_verified_image_and_database_contract(
             JOB_EFFECT_OWNER, JOB_POD_ATTEMPTS_CONTRACT,
@@ -711,6 +726,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_requires_and_verifies_contract(JOB_POD_ATTEMPTS_CONTRACT, "jobPodAttempts")
 
     def test_v26_rejects_v27_job_pod_attempts_contract(self):
+        self.downgrade_to_v27()
         self.metadata["version"] = 26
         self.update_bundle()
         self.assertIn("unexpected release contract inventory", self.verify().stderr)
@@ -719,11 +735,62 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected release contract inventory", self.verify().stderr)
 
     def test_v25_requires_v24_site_assets(self):
+        self.downgrade_to_v25()
         self.assertEqual(len(self.metadata["siteAssets"]), 17)
         name = "docs/deployment/project-file.md"
         (self.bundle / name).unlink()
         self.update_bundle()
         self.assertIn(f"release evidence does not match bundle: {name}", self.verify().stderr)
+
+    def test_v28_preserves_observability_assets_and_executable_modes(self):
+        self.assertEqual(self.metadata["version"], 28)
+        self.assertEqual(set(self.metadata["components"]), set(V25_COMPONENTS))
+        assets = self.metadata["siteAssets"]
+        source = SCRIPTS.parent
+        paths = {
+            path.relative_to(source).as_posix() for path in
+            (source / "deploy/observability").rglob("*") if path.is_file()
+        }
+        self.assertEqual({name for name in assets if name.startswith("deploy/observability/")}, paths)
+        paths.add("docs/product/production/ingress-logs.md")
+        for name in paths:
+            with self.subTest(name=name):
+                original = source / name
+                expected = original.read_bytes()
+                artifact = self.bundle / name
+                self.assertEqual(artifact.read_bytes(), expected)
+                self.assertEqual(artifact.stat().st_mode & 0o777, original.stat().st_mode & 0o777)
+                self.assertEqual(assets[name], {"path": name, "sha256": hashlib.sha256(expected).hexdigest()})
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.render("controller", "--secret", "controller-material", "--state-claim", "controller-journal")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_v28_rejects_missing_receipt_changed_bytes_and_nonexecutable_postrenderer(self):
+        name = "deploy/observability/render-envoy.py"
+        renderer = self.bundle / name
+        self.assertEqual(renderer.stat().st_mode & 0o777, 0o755)
+        renderer.chmod(0o644)
+        self.assertIn(f"invalid site asset mode: {name}", self.verify().stderr)
+        renderer.chmod(0o755)
+        original = renderer.read_bytes()
+        renderer.write_bytes(original + b"\n# tampered\n")
+        self.update_bundle()
+        self.assertIn(f"release evidence does not match bundle: {name}", self.verify().stderr)
+        renderer.write_bytes(original)
+        del self.metadata["siteAssets"][name]
+        self.update_bundle()
+        self.assertIn("unexpected release site asset inventory", self.verify().stderr)
+
+    def test_v27_rejects_an_undeclared_observability_chart_even_with_a_checksum(self):
+        self.downgrade_to_v27()
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        injected = self.bundle / "deploy/observability/Chart.yaml"
+        injected.parent.mkdir()
+        injected.write_text("apiVersion: v2\n")
+        self.update_bundle()
+        self.assertIn("unexpected release site asset inventory: deploy/observability", self.verify().stderr)
 
     def test_v25_controller_renders_one_outbound_deployment_with_private_journal(self):
         result = self.render("controller", "--secret", "controller-material-v1", "--state-claim", "controller-journal",
@@ -1273,7 +1340,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (28, "27", 27.0, True):
+        for version in (29, "28", 28.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()

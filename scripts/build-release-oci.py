@@ -35,7 +35,7 @@ IMAGE_COMPONENTS = (
     "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
     "iori-launch-admission", "iori-workload-plan-owner", "iori-workload-effect-owner", "iori-job-effect-owner",
 )
-# Keep the v24 source and bundle paths in sync with verify-release-components.py.
+# Keep the site asset paths and executable modes in sync with verify-release-components.py.
 SITE_ASSETS = (
     "deploy/database-example/Chart.yaml",
     "deploy/database-example/README.md",
@@ -54,6 +54,31 @@ SITE_ASSETS = (
     "deploy/envoy-gateway/values.schema.json",
     "deploy/envoy-gateway/values.yaml",
     "docs/deployment/project-file.md",
+    "deploy/observability/Chart.yaml",
+    "deploy/observability/README.md",
+    "deploy/observability/config/edge.vrl",
+    "deploy/observability/render-envoy.py",
+    "deploy/observability/smoke/fixture.py",
+    "deploy/observability/smoke/run.py",
+    "deploy/observability/templates/_helpers.tpl",
+    "deploy/observability/templates/backends.yaml",
+    "deploy/observability/templates/edge-admission.yaml",
+    "deploy/observability/templates/network-policy.yaml",
+    "deploy/observability/templates/query-config.yaml",
+    "deploy/observability/templates/query.yaml",
+    "deploy/observability/templates/vector-config.yaml",
+    "deploy/observability/templates/vector.yaml",
+    "deploy/observability/tests/verify.py",
+    "deploy/observability/values.example.yaml",
+    "deploy/observability/values.query-proxy.example.yaml",
+    "deploy/observability/values.schema.json",
+    "deploy/observability/values.yaml",
+    "docs/product/production/ingress-logs.md",
+)
+SITE_EXECUTABLES = (
+    "deploy/observability/render-envoy.py",
+    "deploy/observability/smoke/run.py",
+    "deploy/observability/tests/verify.py",
 )
 
 
@@ -178,6 +203,7 @@ def write_checksums(bundle, epoch):
     ]
     checksums.write_bytes("".join(lines).encode("utf-8"))
     executables = {bundle / "bin" / name for name in NATIVE_COMPONENTS}
+    executables.update(bundle / name for name in SITE_EXECUTABLES)
     for path in [bundle, *bundle.rglob("*")]:
         path.chmod(0o755 if path.is_dir() or path in executables else 0o644)
         os.utime(path, (epoch, epoch))
@@ -214,7 +240,7 @@ def main():
     if not protobuf.is_file() or protobuf.stat().st_size == 0:
         raise ValueError("Expected the generated Iori protobuf descriptor")
     write_json(bundle / "release.json", {
-        "version": 27,
+        "version": 28,
         "artifact": "iori-release-components",
         "sourceRevision": revision,
         "goVersion": go_version,
