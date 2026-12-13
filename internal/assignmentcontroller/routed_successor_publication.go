@@ -22,11 +22,15 @@ func (j *Journal) sampleSuccessorPool(ctx context.Context, enrollment Enrollment
 	if _, ok := b.appliedInactiveSuccessor(i, progress); !ok {
 		return errRoutedState
 	}
+	sampler := b.slotSampler(i.TargetID)
+	if sampler == nil {
+		return errRoutedEnrollment
+	}
 	// The slot's paired samplers attest readiness for publication. An HTTPS
 	// observation of this Deployment requires its pool to be accepting first.
 	fence := routeledger.Fence{Generation: i.Pair.Generation, Revision: i.Pair.Revision,
 		TargetsDigest: i.Pair.Digest, ControllerID: b.route.ControllerID}
-	observed, err := b.Successor.Sampler.Sample(ctx, b.scope, i.TargetID,
+	observed, err := sampler.Sample(ctx, b.scope, i.TargetID,
 		rolloutsampler.Request{Fence: fence, ProtectedTargets: targets(enrollment), Replicas: i.Replicas})
 	if err != nil {
 		return fmt.Errorf("sample successor Deployment %s: %w", i.TargetID, errors.Join(errRoutedSample, err))
@@ -61,7 +65,7 @@ func (j *Journal) sampleSuccessorPool(ctx context.Context, enrollment Enrollment
 
 func (b installedRoutedBootstrap) appliedInactiveSuccessor(i routedSuccessorIntent, progress rolloutProgress) (routedSlot, bool) {
 	position, err := i.inactiveSlot(progress)
-	if err != nil || position != 1-b.chosen {
+	if err != nil {
 		return routedSlot{}, false
 	}
 	slot := progress.Slots[position].routedSlot
@@ -164,7 +168,10 @@ func (j *Journal) confirmSuccessorPool(ctx context.Context, b installedRoutedBoo
 }
 
 func (b installedRoutedBootstrap) successorPoolAccepts(entry *routedSuccessorEntry, progress rolloutProgress) bool {
-	position := 1 - b.chosen
+	position := b.slotIndex(entry.Intent.TargetID)
+	if position < 0 {
+		return false
+	}
 	slot := progress.Slots[position]
 	return progress.PoolCommandID == entry.Pool.CommandID && progress.EdgeVersion >= entry.Pool.ExpectedEdge+1 &&
 		*slot.Accepting && slot.Result == routeledger.SlotApplied &&

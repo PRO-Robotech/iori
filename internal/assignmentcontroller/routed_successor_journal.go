@@ -101,8 +101,9 @@ func (i routedSuccessorIntent) poolCommandID(selection routedSelection) string {
 func (e routedSuccessorEntry) valid(b installedRoutedBootstrap) bool {
 	i := e.Intent
 	pool := i.Serving
+	candidate := b.slotIndex(i.TargetID)
 	if b.Successor == nil || i.Version != routedJournalVersion || i.Binding != b.successorBinding ||
-		i.TargetID != b.Successor.TargetID || pool.TargetID != b.BootstrapTargetID ||
+		candidate < 0 || b.Slots[1-candidate].TargetID != pool.TargetID ||
 		!i.Pair.valid() || i.Pair.Revision <= 0 || !digestPattern.MatchString(i.Fingerprint) ||
 		i.Replicas < 1 || i.Replicas > routeledger.MaxPoolInstances ||
 		!jwsv1.ValidID(pool.CommandID) || pool.Edge <= initialEdgeVersion || pool.Epoch < 1 ||

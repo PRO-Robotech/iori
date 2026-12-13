@@ -52,6 +52,76 @@ func TestRoutedSuccessorPublishesFullPoolAndResolvesLostReply(t *testing.T) {
 	}
 }
 
+func TestRoutedSuccessorRollsBackToAWithoutRecreatingJob(t *testing.T) {
+	boot := newRoutedFixture(t)
+	jobs := attachOpenJobs(t, boot.fixture)
+	const runKey = "Rollback.Run.v1"
+	originalWeb := proto.CloneOf(boot.live.Current.Spec.Components[0])
+	setJobDeclaration(t, boot.live, runKey, originalWeb)
+	boot.restart()
+	f := attachPublishingSuccessorFixture(attachRoutedSuccessorFixture(boot))
+	originalJob := jobs.runs[runKey]
+	if originalJob.SourceRevision != 2 || len(jobs.runs) != 1 {
+		t.Fatal("bootstrap did not record the original Job run")
+	}
+	forwardWeb := proto.CloneOf(originalWeb)
+	forwardWeb.Image = "registry.example/workload@" + testWorkloadDigest("b")
+	f.setRevision(3)
+	setJobDeclaration(t, f.live, runKey, forwardWeb)
+	f.restart()
+	f.poll(nil)
+	f.slot().InFlight = 1
+	f.clock = time.Now().UTC().Truncate(time.Millisecond).Add(time.Millisecond)
+	f.pollQuietly()
+	forward := f.entry()
+	if forward.Phase != publishedSuccessorPool || !*f.slots[1].Accepting || f.slot().InFlight != 1 {
+		t.Fatal("forward switch did not leave A's old request draining")
+	}
+	f.selectStandby(0)
+	f.setRevision(4)
+	setJobDeclaration(t, f.live, runKey, originalWeb)
+	f.candidate().DeploymentUID = "foreign-rollback-deployment"
+	f.poll(errOwnerResponse)
+	f.candidate().DeploymentUID = f.settings.Slots[0].DeploymentUID
+	f.pollQuietly()
+	if f.preparations != 1 || f.executions != 1 || f.reservations != 1 || f.pool != forward.Pool.CommandID {
+		t.Fatal("rollback prepared an unpinned or still-draining A")
+	}
+	f.candidate().InFlight = 0
+	f.edge++
+	f.lose = "execute"
+	f.poll(errTransportLost)
+	staging := f.entry()
+	if staging.Phase != executeSuccessor || staging.Intent.TargetID != f.slot().TargetID ||
+		staging.Intent.Serving.TargetID != f.slots[1].TargetID || staging.Intent.PreviousEpoch != 1 || f.pool != forward.Pool.CommandID {
+		t.Fatalf("rollback chose the wrong physical slot, epoch, or serving pool: %+v", staging)
+	}
+	f.restart()
+	f.pollQuietly()
+	if f.entry().Phase != settledSuccessor || f.slot().Epoch != 2 || f.executions != 2 || f.settlements != 2 ||
+		!*f.serving().Accepting || *f.candidate().Accepting || f.pool != forward.Pool.CommandID {
+		t.Fatal("rollback re-executed A or stopped the B pool during effect recovery")
+	}
+	f.clock = time.Now().UTC().Truncate(time.Millisecond).Add(time.Millisecond)
+	f.sampleIDs = []string{"a-pod-1", "a-pod-2"}
+	f.serving().InFlight = 1
+	f.lose = "publish-pool"
+	f.poll(errTransportLost)
+	rollback := f.entry()
+	if rollback.Phase != attemptedSuccessorPool || !slices.Equal(rollback.Pool.InstanceIDs, f.sampleIDs) ||
+		f.pool != rollback.Pool.CommandID || !*f.candidate().Accepting || *f.serving().Accepting || f.serving().InFlight != 1 {
+		t.Fatal("rollback did not publish the exact A sample or dropped B's admitted request")
+	}
+	f.restart()
+	f.pollQuietly()
+	f.pollQuietly()
+	if confirmed := f.entry(); confirmed.Phase != publishedSuccessorPool || !reflect.DeepEqual(confirmed.Pool, rollback.Pool) ||
+		f.successorSamples != 2 || len(f.publications) != 2 || len(f.resolutions) != 1 || f.preparations != 2 ||
+		f.reservations != 2 || f.executions != 2 || f.settlements != 2 || len(jobs.runs) != 1 || jobs.runs[runKey] != originalJob {
+		t.Fatal("reverse receipt recovery replayed the rollout or recreated the original Job")
+	}
+}
+
 func TestRoutedSuccessorReplaysOnlyTheExactFreshPublication(t *testing.T) {
 	f := newPublishingSuccessorFixture(t)
 	f.skipPublication = true
@@ -188,12 +258,22 @@ func TestRoutedSuccessorAppliedBeforeHandoffRemainsHistoricalWhileServing(t *tes
 	// A later B pool is independent of the old receipt as well.
 	f.pool = "later-pool"
 	f.edge++
+	f.selectStandby(0)
+	f.candidate().InFlight = 1
 	f.restart()
-	f.poll(errRoutedState)
+	f.poll(errRoutedStatusEvidence)
 	if after := f.entry(); !reflect.DeepEqual(after, historical) || len(f.priorResolutions) != 1 ||
 		f.preparations != 1 || f.reservations != 1 || f.executions != 1 || f.successorSamples != 1 ||
-		len(f.publications) != 1 || f.pool != "later-pool" || !*f.candidate().Accepting {
-		t.Fatal("historical success authorized an old CAS, a reverse rollout, or adoption of another publication")
+		len(f.publications) != 1 || f.pool != "later-pool" || !*f.serving().Accepting {
+		t.Fatal("historical success authorized an old CAS or edited a slot still draining")
+	}
+	f.candidate().InFlight = 0
+	f.edge++
+	f.poll(errRoutedStatusEvidence)
+	if after := f.entry(); after.Phase != settledSuccessor || after.Intent.Pair != historical.PriorResolution.CurrentPair ||
+		after.Intent.TargetID != f.candidate().TargetID || after.Intent.Serving.CommandID != "later-pool" ||
+		len(f.priorResolutions) != 1 || len(f.publications) != 1 || f.executions != 2 || !*f.serving().Accepting {
+		t.Fatal("drained A did not advance under the new fence while the later B publication serves")
 	}
 }
 
@@ -275,10 +355,7 @@ type publishingSuccessorFixture struct {
 
 func newPublishingSuccessorFixture(t *testing.T) *publishingSuccessorFixture {
 	t.Helper()
-	staging := newRoutedSuccessorFixture(t)
-	f := &publishingSuccessorFixture{routedSuccessorFixture: staging, sampleIDs: []string{"b-pod-1", "b-pod-2"}}
-	f.enrollment.RoutedBootstrap.Successor.Sampler = f
-	f.enrollment.Owners[1].Transport = ordinaryOwnerTransportFunc(f.routeControl)
+	f := attachPublishingSuccessorFixture(newRoutedSuccessorFixture(t))
 	f.setRevision(3)
 	f.restart()
 	f.poll(nil)
@@ -286,6 +363,14 @@ func newPublishingSuccessorFixture(t *testing.T) *publishingSuccessorFixture {
 	if f.entry().Phase != settledSuccessor || f.successorSamples != 0 || f.pool != f.priorPool {
 		t.Fatal("publication sampling started before the separate effect settlement")
 	}
+	return f
+}
+
+func attachPublishingSuccessorFixture(staging *routedSuccessorFixture) *publishingSuccessorFixture {
+	f := &publishingSuccessorFixture{routedSuccessorFixture: staging, sampleIDs: []string{"b-pod-1", "b-pod-2"}}
+	f.enrollment.RoutedBootstrap.Sampler = pinnedPublicationSampler{fixture: f, position: 0}
+	f.enrollment.RoutedBootstrap.Successor.Sampler = pinnedPublicationSampler{fixture: f, position: 1}
+	f.enrollment.Owners[1].Transport = ordinaryOwnerTransportFunc(f.routeControl)
 	return f
 }
 
@@ -299,13 +384,20 @@ func (f *publishingSuccessorFixture) restart() {
 	}
 }
 
-func (f *publishingSuccessorFixture) Sample(_ context.Context, scope routeledger.Scope, target string, request rolloutsampler.Request) (rolloutsampler.Observation, error) {
+type pinnedPublicationSampler struct {
+	fixture  *publishingSuccessorFixture
+	position int
+}
+
+func (s pinnedPublicationSampler) Sample(_ context.Context, scope routeledger.Scope, target string, request rolloutsampler.Request) (rolloutsampler.Observation, error) {
+	f := s.fixture
 	f.t.Helper()
 	f.assertPriorPool()
 	installed, _, err := selectRoutedBootstrap(f.live, f.enrollment)
 	entry := f.entry()
 	i := entry.Intent
-	if err != nil || scope != installed.scope || target != i.TargetID || request.Replicas != i.Replicas ||
+	if err != nil || s.position != f.candidateIndex || scope != installed.scope || target != f.slots[s.position].TargetID ||
+		target != i.TargetID || request.Replicas != i.Replicas ||
 		!slices.Equal(request.ProtectedTargets, targets(f.enrollment)) || f.candidate().Result != routeledger.SlotApplied ||
 		request.Fence != (routeledger.Fence{Generation: i.Pair.Generation, Revision: i.Pair.Revision,
 			ControllerID: f.owners[1].scope.ControllerID, TargetsDigest: i.Pair.Digest}) {
@@ -316,7 +408,7 @@ func (f *publishingSuccessorFixture) Sample(_ context.Context, scope routeledger
 		f.edge++
 		f.advanceDuringSample = false
 	}
-	return rolloutsampler.Observation{SnapshotID: "bound-b-snapshot-" + strconv.Itoa(f.successorSamples),
+	return rolloutsampler.Observation{SnapshotID: "bound-" + target + "-snapshot-" + strconv.Itoa(f.successorSamples),
 		Selection: routeledger.PoolSelection{InstanceIDs: slices.Clone(f.sampleIDs), ObservedAt: f.clock}}, nil
 }
 
@@ -347,7 +439,7 @@ func (f *publishingSuccessorFixture) routeControl(ctx context.Context, raw []byt
 		if !f.skipPublication {
 			f.edge++
 			f.appliedID, f.appliedEdge, f.pool = pool.CommandID, f.edge, pool.CommandID
-			*f.slot().Accepting, *f.candidate().Accepting = false, true
+			*f.serving().Accepting, *f.candidate().Accepting = false, true
 		}
 		reply["edgeVersion"] = strconv.FormatInt(request.ExpectedEdge+1, 10)
 	} else {

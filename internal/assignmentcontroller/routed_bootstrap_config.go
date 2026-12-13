@@ -56,8 +56,8 @@ type RoutedBootstrap struct {
 	Successor      *RoutedSuccessor
 }
 
-// RoutedSuccessor pins the other physical slot's independent native and
-// bound observation path. An installed successor never inherits the bootstrap sampler.
+// RoutedSuccessor pins the second physical slot's independent native and bound
+// observation path. Installing it enables later revisions on either slot.
 type RoutedSuccessor struct {
 	TargetID       string
 	Sampler        routedSampler
@@ -75,6 +75,19 @@ type installedRoutedBootstrap struct {
 	chosen           int
 }
 
+func (b installedRoutedBootstrap) slotIndex(targetID string) int {
+	return slices.IndexFunc(b.Slots, func(slot RoutedBootstrapSlot) bool { return slot.TargetID == targetID })
+}
+
+func (b installedRoutedBootstrap) slotSampler(targetID string) routedSampler {
+	if targetID == b.BootstrapTargetID {
+		return b.Sampler
+	}
+	if b.Successor != nil && targetID == b.Successor.TargetID {
+		return b.Successor.Sampler
+	}
+	return nil
+}
 func (b RoutedBootstrap) installed(enrollment Enrollment) (installedRoutedBootstrap, error) {
 	if !componentPattern.MatchString(b.ComponentID) || b.Sampler == nil || !digestPattern.MatchString(b.SamplerBinding) ||
 		len(b.Slots) != 2 || !b.Slots[0].valid() || !b.Slots[1].valid() ||

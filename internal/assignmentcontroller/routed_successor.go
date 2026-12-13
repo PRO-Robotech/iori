@@ -33,9 +33,8 @@ func (b installedRoutedBootstrap) readInheritedRollout(ctx context.Context, curr
 	return &progress, nil
 }
 
-// prepareRoutedSuccessor advances the configured successor while the bootstrap
-// slot serves. The owner retains that pool through reservation, Kubernetes CAS
-// and settlement.
+// prepareRoutedSuccessor advances the inactive installed slot. The owner
+// retains the accepting pool through reservation, Kubernetes CAS and settlement.
 func (j *Journal) prepareRoutedSuccessor(ctx context.Context, enrollment Enrollment, b installedRoutedBootstrap,
 	desired routedIntent, progress rolloutProgress, now func() time.Time,
 ) error {
@@ -64,10 +63,13 @@ func (j *Journal) prepareRoutedSuccessor(ctx context.Context, enrollment Enrollm
 			return errRecoveryRequired
 		}
 	}
-	next := 1 - b.chosen
-	serving, candidate := progress.Slots[b.chosen], progress.Slots[next]
-	if serving.TargetID != b.BootstrapTargetID || candidate.TargetID != b.Successor.TargetID ||
-		!*serving.Accepting || *candidate.Accepting || progress.PoolCommandID == "" || serving.Edit == nil {
+	active := slices.IndexFunc(progress.Slots, func(slot rolloutSlot) bool { return *slot.Accepting })
+	if active < 0 || progress.PoolCommandID == "" {
+		return errRoutedState
+	}
+	next := 1 - active
+	serving, candidate := progress.Slots[active], progress.Slots[next]
+	if serving.Edit == nil {
 		return errRoutedState
 	}
 	if saved != nil && saved.Intent.Pair == desired.Pair {
@@ -278,7 +280,7 @@ func (j *Journal) recoverRoutedSuccessor(ctx context.Context, b installedRoutedB
 	if i.routedIntent != desired {
 		return false, errRecoveryRequired
 	}
-	position := slices.IndexFunc(b.Slots, func(slot RoutedBootstrapSlot) bool { return slot.TargetID == i.TargetID })
+	position := b.slotIndex(i.TargetID)
 	edit := i.edit(b.route.ControllerID)
 	slot, err := b.readSuccessorSlot(ctx, i, position, edit)
 	if err != nil {

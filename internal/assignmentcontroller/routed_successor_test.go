@@ -167,7 +167,7 @@ func TestRoutedSuccessorInheritsActivePoolWithNewAssignmentJournal(t *testing.T)
 	}
 }
 
-func TestRoutedSuccessorDoesNotPrepareBootstrapSlotWhenSuccessorServes(t *testing.T) {
+func TestRoutedSuccessorPreparesBootstrapSlotWhenNewAssignmentInheritsB(t *testing.T) {
 	f := newRoutedSuccessorFixture(t)
 	standby := f.candidate()
 	edit := *f.slot().Edit
@@ -175,31 +175,59 @@ func TestRoutedSuccessorDoesNotPrepareBootstrapSlotWhenSuccessorServes(t *testin
 	standby.Epoch, standby.Edit, standby.Result, standby.SettledAt = 1, &edit, routeledger.SlotApplied, f.slot().SettledAt
 	*f.slot().Accepting, *standby.Accepting = false, true
 	f.pool, f.edge = "persisted-successor-pool", 3
-	f.enrollment.Owners[2].Transport = ordinaryOwnerTransportFunc(func(ctx context.Context, raw []byte) ([]byte, int, error) {
-		owner := f.owners[2]
-		request := f.request(raw, owner)
-		switch request.Action {
-		case "preview", "execute", "recover":
-			t.Fatalf("inherited accepting successor sent %s to the bootstrap Deployment", request.Action)
-		}
-		return owner.PostStatus(ctx, raw)
-	})
+	f.selectStandby(0)
 	f.startFreshAssignment()
-	f.poll(errRoutedState)
-	f.restart()
-	f.poll(errRoutedState)
-	installed, _, err := selectRoutedBootstrap(f.live, f.enrollment)
-	if err != nil {
-		t.Fatal(err)
-	}
-	entry, err := f.journal.loadRoutedSuccessor(installed)
-	if err != nil || entry != nil || f.preparations != 0 || f.reservations != 0 || f.executions != 0 || f.settlements != 0 ||
+	f.poll(nil)
+	entry := f.entry()
+	if entry.Phase != settledSuccessor || entry.Intent.TargetID != f.slot().TargetID || entry.Intent.Serving.TargetID != standby.TargetID ||
+		entry.Intent.PreviousEpoch != 1 || f.slot().Epoch != 2 || f.preparations != 1 || f.reservations != 1 || f.executions != 1 || f.settlements != 1 ||
 		f.pool != "persisted-successor-pool" || !*standby.Accepting || *f.slot().Accepting {
-		t.Fatalf("unsupported direction wrote state or changed the persisted pool: intent=%+v error=%v", entry, err)
+		t.Fatalf("did not apply the exact inactive A slot while the inherited B pool serves: %+v", entry)
 	}
 }
 
-func TestRoutedSuccessorJournalRejectsReverseDirection(t *testing.T) {
+func TestRoutedSuccessorDoesNotRestageTheCurrentAcceptingPair(t *testing.T) {
+	f := newRoutedSuccessorFixture(t)
+	standby := f.candidate()
+	edit := *f.slot().Edit
+	edit.CommandID, edit.Pair.Revision = "already-applied-b", 3
+	standby.Epoch, standby.Edit, standby.Result, standby.SettledAt = 1, &edit, routeledger.SlotApplied, f.slot().SettledAt
+	*f.slot().Accepting, *standby.Accepting = false, true
+	f.pool, f.edge = "already-published-b", 3
+	f.selectStandby(0)
+	f.setRevision(3)
+	f.poll(nil)
+	f.restart()
+	f.pollQuietly()
+	if f.preparations != 0 || f.reservations != 0 || f.executions != 0 || f.settlements != 0 || f.slot().Epoch != 1 ||
+		f.pool != "already-published-b" || !*standby.Accepting {
+		t.Fatal("a current accepting pair authorized an unnecessary reverse edit")
+	}
+}
+
+func TestRoutedSuccessorRequiresBothSamplerPins(t *testing.T) {
+	f := newRoutedSuccessorFixture(t)
+	for _, tt := range []struct {
+		name  string
+		clear func(*RoutedBootstrap)
+	}{
+		{"bootstrap sampler", func(profile *RoutedBootstrap) { profile.Sampler = nil }},
+		{"second slot sampler", func(profile *RoutedBootstrap) { profile.Successor.Sampler = nil }},
+		{"second slot pin", func(profile *RoutedBootstrap) { profile.Successor.SamplerBinding = "" }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			enrollment := f.enrollment
+			profile, successor := *enrollment.RoutedBootstrap, *enrollment.RoutedBootstrap.Successor
+			profile.Successor, enrollment.RoutedBootstrap = &successor, &profile
+			tt.clear(&profile)
+			if _, err := New(f, f, f.journal, f.verifier, []Enrollment{enrollment}); err != errRoutedEnrollment {
+				t.Fatalf("opened the rollout without its exact slot sampler pin: %v", err)
+			}
+		})
+	}
+}
+
+func TestRoutedSuccessorJournalRequiresComplementaryInstalledSlots(t *testing.T) {
 	f := newRoutedSuccessorFixture(t)
 	f.setRevision(3)
 	f.lose = "reserve-slot"
@@ -210,8 +238,16 @@ func TestRoutedSuccessorJournalRejectsReverseDirection(t *testing.T) {
 		t.Fatal(err)
 	}
 	entry.Intent.TargetID, entry.Intent.Serving.TargetID = entry.Intent.Serving.TargetID, entry.Intent.TargetID
+	if !entry.valid(installed) {
+		t.Fatal("journal rejected a complementary reverse direction under the same pins")
+	}
+	entry.Intent.TargetID = entry.Intent.Serving.TargetID
 	if entry.valid(installed) {
-		t.Fatal("successor pins authenticated a frozen intent for the bootstrap Deployment")
+		t.Fatal("journal allowed the candidate to overlap the serving slot")
+	}
+	entry.Intent.TargetID = "uninstalled-workload"
+	if entry.valid(installed) {
+		t.Fatal("journal allowed a workload outside its installed pins")
 	}
 }
 
@@ -258,6 +294,7 @@ func TestRoutedSuccessorRetainsStoppedEditWithoutChangingPool(t *testing.T) {
 
 type routedSuccessorFixture struct {
 	*routedFixture
+	candidateIndex                            int
 	priorPool                                 string
 	pendingEffect, unknown, stopEffect        bool
 	closeAfterRecovery, replacePoolOnRecovery bool
@@ -268,14 +305,22 @@ type routedSuccessorFixture struct {
 
 func newRoutedSuccessorFixture(t *testing.T) *routedSuccessorFixture {
 	t.Helper()
-	boot := newRoutedFixture(t)
+	return attachRoutedSuccessorFixture(newRoutedFixture(t))
+}
+
+func attachRoutedSuccessorFixture(boot *routedFixture) *routedSuccessorFixture {
+	boot.t.Helper()
 	boot.poll(nil)
-	f := &routedSuccessorFixture{routedFixture: boot, priorPool: boot.pool}
+	f := &routedSuccessorFixture{routedFixture: boot, priorPool: boot.pool, candidateIndex: 1}
 	boot.enrollment.RoutedBootstrap.Successor = &RoutedSuccessor{
 		TargetID: f.candidate().TargetID, Sampler: f, SamplerBinding: testWorkloadDigest("b"),
 	}
 	boot.enrollment.Owners[1].Transport = ordinaryOwnerTransportFunc(f.routeControl)
-	boot.enrollment.Owners[3].Transport = ordinaryOwnerTransportFunc(f.workloadControl)
+	for position := range boot.slots {
+		boot.enrollment.Owners[2+position].Transport = ordinaryOwnerTransportFunc(func(ctx context.Context, raw []byte) ([]byte, int, error) {
+			return f.workloadControl(ctx, raw, position)
+		})
+	}
 	boot.restart()
 	return f
 }
@@ -305,7 +350,13 @@ func (f *routedSuccessorFixture) startFreshAssignment() {
 	f.restart()
 }
 
-func (f *routedSuccessorFixture) candidate() *rolloutSlot { return &f.slots[1] }
+func (f *routedSuccessorFixture) candidate() *rolloutSlot { return &f.slots[f.candidateIndex] }
+
+func (f *routedSuccessorFixture) serving() *rolloutSlot { return &f.slots[1-f.candidateIndex] }
+
+func (f *routedSuccessorFixture) selectStandby(position int) {
+	f.candidateIndex, f.priorPool = position, f.pool
+}
 
 func (f *routedSuccessorFixture) entry() *routedSuccessorEntry {
 	f.t.Helper()
@@ -371,7 +422,7 @@ func (f *routedSuccessorFixture) routeControl(ctx context.Context, raw []byte) (
 		if f.stopEffect {
 			b.Result = routeledger.SlotStopped
 		}
-		b.SettledAt = f.owners[3].now().UTC().Format(ownerTimeLayout)
+		b.SettledAt = f.owners[2+f.candidateIndex].now().UTC().Format(ownerTimeLayout)
 	}
 	if f.lost(request.Action) {
 		return nil, 0, errTransportLost
@@ -380,18 +431,18 @@ func (f *routedSuccessorFixture) routeControl(ctx context.Context, raw []byte) (
 	return response, http.StatusOK, err
 }
 
-func (f *routedSuccessorFixture) workloadControl(ctx context.Context, raw []byte) ([]byte, int, error) {
+func (f *routedSuccessorFixture) workloadControl(ctx context.Context, raw []byte, position int) ([]byte, int, error) {
 	f.t.Helper()
-	owner := f.owners[3]
+	owner := f.owners[2+position]
 	request := f.request(raw, owner)
-	if request.Action == "measure" && f.pendingEffect {
+	if request.Action == "measure" && f.pendingEffect && position == f.candidateIndex {
 		return nil, http.StatusServiceUnavailable, nil
 	}
 	if request.Action != "preview" && request.Action != "execute" && request.Action != "recover" {
 		return owner.PostStatus(ctx, raw)
 	}
 	f.assertPriorPool()
-	if request.Pair == nil || *request.Pair != owner.pair || request.ComponentID != f.settings.ComponentID {
+	if position != f.candidateIndex || request.Pair == nil || *request.Pair != owner.pair || request.ComponentID != f.settings.ComponentID {
 		f.t.Fatalf("wrong standby workload component or fence: %+v", request)
 	}
 	reply := map[string]any{"version": 1, "action": request.Action, "componentId": request.ComponentID, "pair": request.Pair}
@@ -441,7 +492,7 @@ func (f *routedSuccessorFixture) workloadControl(ctx context.Context, raw []byte
 
 func (f *routedSuccessorFixture) assertPriorPool() {
 	f.t.Helper()
-	if f.pool != f.priorPool || !*f.slot().Accepting || *f.candidate().Accepting || f.candidate().InFlight != 0 {
+	if f.pool != f.priorPool || !*f.serving().Accepting || *f.candidate().Accepting || f.candidate().InFlight != 0 {
 		f.t.Fatal("standby preparation overlapped an accepting, draining, or replaced pool")
 	}
 }
