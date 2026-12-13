@@ -2298,6 +2298,10 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component(V25_COMPONENTS)
 
     def test_v27_signed_evidence_requires_controller_sbom_and_provenance(self):
+        self.downgrade_to_v27()
+        self.assert_signed_evidence_requires_component(V25_COMPONENTS)
+
+    def test_v28_signed_evidence_requires_controller_sbom_and_provenance(self):
         self.assert_signed_evidence_requires_component(V25_COMPONENTS)
 
     def assert_provenance_binds_image_name_and_manifest_digest(self, component, other_name, other_digest):
