@@ -1,0 +1,61 @@
+{{- $serviceModes := dict }}
+{{- range .Values.routes }}
+{{- $backend := .backend }}
+{{- $upstream := printf "%s:%d" $backend.serviceName (int $backend.port) }}
+{{- $existingMode := get $serviceModes $upstream }}
+{{- if and $existingMode (ne $existingMode $backend.mode) }}
+{{- fail (printf "conflicting transport modes for Service %s" $upstream) }}
+{{- end }}
+{{- $_ := set $serviceModes $upstream $backend.mode }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ .name }}
+  namespace: {{ $.Release.Namespace }}
+  annotations:
+    iori.pro-robotech.io/application-id: {{ .applicationId | quote }}
+spec:
+  parentRefs:
+    - name: {{ $.Release.Name }}
+      sectionName: {{ .name }}
+  hostnames:
+    - {{ .hostname | quote }}
+  rules:
+    - backendRefs:
+        {{- if eq $backend.mode "http" }}
+        - group: ""
+          kind: Service
+          name: {{ $backend.serviceName }}
+          port: {{ $backend.port }}
+        {{- else }}
+        - group: gateway.envoyproxy.io
+          kind: Backend
+          name: {{ .name }}
+        {{- end }}
+{{- if ne $backend.mode "http" }}
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: {{ .name }}
+  namespace: {{ $.Release.Namespace }}
+spec:
+  type: KubernetesService
+  kubernetesService:
+    name: {{ $backend.serviceName }}
+    port: {{ $backend.port }}
+  tls:
+    sni: {{ $backend.serverName | quote }}
+    caCertificateRefs:
+      - group: ""
+        kind: ConfigMap
+        name: {{ $backend.caConfigMap }}
+    {{- if eq $backend.mode "mtls" }}
+    clientCertificateRef:
+      group: ""
+      kind: Secret
+      name: {{ $backend.clientCertificateSecret }}
+    {{- end }}
+{{- end }}
+{{- end }}

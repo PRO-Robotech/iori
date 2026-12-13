@@ -1,0 +1,6 @@
+# Set to the existing Kubernetes namespace for this Iori Account.
+accountId: ""
+gatewayClassName: eg
+
+# See values.example.yaml for HTTP, TLS, and mutual TLS examples.
+routes: []

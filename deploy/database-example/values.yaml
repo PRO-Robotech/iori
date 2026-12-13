@@ -1,0 +1,22 @@
+# Install into a namespace dedicated to the external database owner.
+postgres:
+  image: "" # PostgreSQL version tag and digest, e.g. registry/repository:18.5@sha256:<64 lowercase hex>
+  instances: 1
+  storageClass: ""
+  storageSize: 1Gi
+  certificates:
+    serverTLSSecret: "" # Existing Secret with tls.crt and tls.key.
+    serverCASecret: "" # Existing Secret with the public Account CA bundle in ca.crt.
+
+publisher:
+  image: "" # Digest of deploy/database-example/publisher, built and published by the operator.
+
+openBao:
+  origin: "" # HTTPS origin of the active OpenBao service, with no path.
+  namespace: ""
+  caConfigMap: "" # Public trust chain in ca.crt in the installation namespace.
+  authMount: kubernetes
+  authRole: iori-db-example-publisher
+  audience: urn:iori:database-publisher
+  kvMount: iori-database
+  key: "" # Unique immutable slot within this mount, e.g. demo/application/r1.

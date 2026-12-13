@@ -16,7 +16,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const maxExecutableBytes = 64 << 20
+const (
+	maxLauncherBytes    = 64 << 20
+	maxApplicationBytes = 128 << 20
+)
 
 type pinnedTask struct {
 	pidfd, launcher, application *os.File
@@ -70,27 +73,29 @@ func openExecutable(root int, path, expectedSHA256 string, imageFile bool) (*os.
 	how := unix.OpenHow{
 		Flags: unix.O_RDONLY | unix.O_NONBLOCK | unix.O_CLOEXEC, Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_SYMLINKS,
 	}
+	maxBytes := int64(maxLauncherBytes)
 	if imageFile {
 		// Image entry points must resolve inside the image mount. In
 		// particular, this excludes the mounts holding injected credentials.
 		how.Resolve |= unix.RESOLVE_NO_XDEV
+		maxBytes = maxApplicationBytes
 	}
 	fd, err := unix.Openat2(root, strings.TrimPrefix(path, "/"), &how)
 	if err != nil {
 		return nil, err
 	}
 	file := os.NewFile(uintptr(fd), "workload executable")
-	if err := verifyExecutable(file, expectedSHA256); err != nil {
+	if err := verifyExecutable(file, expectedSHA256, maxBytes); err != nil {
 		_ = file.Close()
 		return nil, err
 	}
 	return file, nil
 }
 
-func verifyExecutable(file *os.File, expectedSHA256 string) error {
+func verifyExecutable(file *os.File, expectedSHA256 string, maxBytes int64) error {
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() < 4 ||
-		info.Size() > maxExecutableBytes || info.Mode().Perm()&0111 == 0 {
+		info.Size() > maxBytes || info.Mode().Perm()&0111 == 0 {
 		return errors.New("file is outside the pinned executable profile")
 	}
 	var magic [4]byte

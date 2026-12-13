@@ -1,0 +1,72 @@
+{{- if ne .Release.Namespace .Values.accountId }}
+{{- fail "the release namespace must match accountId" }}
+{{- end }}
+{{- $names := dict }}
+{{- $hosts := dict }}
+{{- range .Values.routes }}
+{{- if or (hasKey $names .name) (hasKey $hosts .hostname) }}
+{{- fail (printf "duplicate route name or hostname for %s" .name) }}
+{{- end }}
+{{- $_ := set $names .name true }}
+{{- $_ := set $hosts .hostname true }}
+{{- end }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: {{ .Release.Name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  gatewayClassName: {{ .Values.gatewayClassName }}
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: {{ .Release.Name }}
+  listeners:
+  {{- range .Values.routes }}
+    - name: {{ .name }}
+      hostname: {{ .hostname | quote }}
+      port: 443
+      protocol: HTTPS
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: {{ .publicCertificateSecret }}
+      allowedRoutes:
+        namespaces:
+          from: Same
+        kinds:
+          - group: gateway.networking.k8s.io
+            kind: HTTPRoute
+  {{- end }}
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: {{ .Release.Name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  telemetry:
+    accessLog:
+      settings:
+        - type: Route
+          format:
+            type: JSON
+            json:
+              timestamp: "%START_TIME%"
+              route_resource_count: "%CEL(size(xds.route_metadata.filter_metadata['envoy-gateway']['resources']))%"
+              route_kind: "%CEL(xds.route_metadata.filter_metadata['envoy-gateway']['resources'][0]['kind'])%"
+              route_namespace: "%CEL(xds.route_metadata.filter_metadata['envoy-gateway']['resources'][0]['namespace'])%"
+              route_name: "%CEL(xds.route_metadata.filter_metadata['envoy-gateway']['resources'][0]['name'])%"
+              method: "%REQ(:METHOD)%"
+              protocol: "%PROTOCOL%"
+              status: "%RESPONSE_CODE%"
+              duration_ms: "%DURATION%"
+              bytes_sent: "%BYTES_SENT%"
+              response_flags: "%RESPONSE_FLAGS%"
+          sinks:
+            - type: File
+              file:
+                path: /dev/stdout
