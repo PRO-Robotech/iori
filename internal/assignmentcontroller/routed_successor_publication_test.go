@@ -137,7 +137,7 @@ func TestRoutedSuccessorConfirmsFencedPublicationBeforeStagingNewRevision(t *tes
 	f.pollQuietly()
 	historical := f.entry()
 	if historical.Phase != historicalSuccessorPool || historical.PriorResolution == nil ||
-		historical.PriorResolution.Resolution.State != priorPoolFencedUnapplied ||
+		historical.PriorResolution.Resolution.State != routeledger.PoolFencedUnapplied ||
 		historical.PriorResolution.CurrentPair != f.owners[1].pair || !reflect.DeepEqual(historical.Pool, before.Pool) ||
 		len(f.priorResolutions) != 2 || !bytes.Equal(f.priorResolutions[0], f.priorResolutions[1]) ||
 		f.preparations != 1 || f.reservations != 1 || f.executions != 1 || f.successorSamples != 1 || len(f.publications) != 1 {
@@ -401,7 +401,7 @@ func (f *publishingSuccessorFixture) resolvePriorRoutePublication(raw []byte, re
 		f.t.Fatalf("history request did not carry the exact prior command reauthorized under the current fence: %+v", request)
 	}
 	f.priorResolutions = append(f.priorResolutions, bytes.Clone(raw))
-	reply := routedPoolResolution{State: priorPoolFencedUnapplied, CommandID: pool.CommandID, IntentDigest: digest}
+	reply := routedPoolResolution{State: routeledger.PoolFencedUnapplied, CommandID: pool.CommandID, IntentDigest: digest}
 	if f.appliedID == pool.CommandID {
 		reply.State, reply.EdgeVersion = routeledger.PoolApplied, f.appliedEdge
 	} else if f.expiredID == pool.CommandID {

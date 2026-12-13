@@ -77,7 +77,7 @@ func (w routedPriorPoolWitness) valid(b installedRoutedBootstrap, prior pair, po
 	case routeledger.PoolExpiredUnapplied:
 		expired := expiredRoutedAttempt{CommandID: r.CommandID, ObservedAt: pool.ObservedAt, ConfirmedAt: r.ExpiredAt}
 		return r.EdgeVersion == 0 && expired.valid()
-	case priorPoolFencedUnapplied:
+	case routeledger.PoolFencedUnapplied:
 		return r.EdgeVersion == 0 && r.ExpiredAt == ""
 	default:
 		return false

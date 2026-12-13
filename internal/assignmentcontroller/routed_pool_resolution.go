@@ -23,8 +23,6 @@ type routedPriorPoolFence struct {
 	ControllerID string `json:"controllerId"`
 }
 
-const priorPoolFencedUnapplied routeledger.PoolResolutionState = "fenced-unapplied"
-
 func (b installedRoutedBootstrap) resolvePool(ctx context.Context, p pair, pool routedPool) (routedPoolResolution, error) {
 	return b.requestPoolResolution(ctx, action("resolve-publish-pool", p), p, pool)
 }
