@@ -1,0 +1,68 @@
+if .kubernetes.pod_namespace != "envoy-gateway-system" ||
+    .kubernetes.container_name != "envoy" || .stream != "stdout" ||
+    .kubernetes.pod_labels."app.kubernetes.io/managed-by" != "envoy-gateway" {
+  abort
+}
+
+record = object!(parse_json!(string!(.message)))
+if record.schema != "iori.gateway.access.v1" ||
+    (record.route_resource_count != 1 && record.route_resource_count != "1") ||
+    record.route_kind != "HTTPRoute" {
+  abort
+}
+
+binding_id = string!(record.route_binding)
+scope = object!(get!(bindings, [binding_id]))
+if record.route_namespace != scope.account_id ||
+    record.route_name != scope.route_name ||
+    .kubernetes.pod_labels."gateway.envoyproxy.io/owning-gateway-name" != scope.gateway_name ||
+    .kubernetes.pod_labels."gateway.envoyproxy.io/owning-gateway-namespace" != scope.account_id {
+  abort
+}
+
+status_text = to_string!(record.status)
+duration_text = to_string!(record.duration_ms)
+sent_text = to_string!(record.bytes_sent)
+received_text = to_string!(record.bytes_received)
+if !match(status_text, r'^(0|[1-5][0-9]{2})$') ||
+    !match(duration_text, r'^[0-9]{1,19}$') ||
+    !match(sent_text, r'^[0-9]{1,19}$') || !match(received_text, r'^[0-9]{1,19}$') {
+  abort
+}
+status = to_int!(status_text)
+duration_ms = to_int!(duration_text)
+bytes_sent = to_int!(sent_text)
+bytes_received = to_int!(received_text)
+
+method = "OTHER"
+if includes(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE"], record.method) {
+  method = record.method
+}
+
+status_class = "none"
+if status >= 100 {
+  status_class = slice!(to_string(status), 0, 1) + "xx"
+}
+
+. = {
+  "message": "envoy gateway request",
+  "timestamp": parse_timestamp!(.timestamp, "%+"),
+  "source": "envoy_access",
+  "cluster_id": scope.cluster_id,
+  "account_id": scope.account_id,
+  "project_id": scope.project_id,
+  "application_id": scope.application_id,
+  "environment_id": scope.environment_id,
+  "gateway_name": scope.gateway_name,
+  "route_name": scope.route_name,
+  "route_binding": binding_id,
+  "instance": string!(.kubernetes.pod_uid),
+  "method": method,
+  "status": status,
+  "status_class": status_class,
+  "duration_ms": duration_ms,
+  "duration_seconds": to_float(duration_ms) / 1000.0,
+  "bytes_received": bytes_received,
+  "bytes_sent": bytes_sent,
+  "logs_tenant": scope.tenant
+}

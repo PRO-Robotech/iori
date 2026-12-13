@@ -1,0 +1,95 @@
+{{- $name := include "iori.observability.name" . }}
+{{- if .Values.queryProxy.enabled }}
+{{- $enrollment := include "iori.observability.bindings" . | fromJson }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-query
+  namespace: {{ .Release.Namespace }}
+data:
+  envoy.yaml: |
+    static_resources:
+      listeners:
+        - name: queries
+          address:
+            socket_address: {address: 0.0.0.0, port_value: 8443}
+          filter_chains:
+            - transport_socket:
+                name: envoy.transport_sockets.tls
+                typed_config:
+                  "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+                  require_client_certificate: true
+                  common_tls_context:
+                    tls_params:
+                      tls_minimum_protocol_version: TLSv1_2
+                    tls_certificates:
+                      - certificate_chain: {filename: /etc/iori/tls/tls.crt}
+                        private_key: {filename: /etc/iori/tls/tls.key}
+                    validation_context:
+                      trusted_ca: {filename: /etc/iori/reader/ca.crt}
+                      match_typed_subject_alt_names:
+                        - san_type: URI
+                          matcher: {exact: {{ .Values.queryProxy.clientIdentityURI | quote }}}
+              filters:
+                - name: envoy.filters.network.http_connection_manager
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                    stat_prefix: queries
+                    request_headers_timeout: 3s
+                    request_timeout: 8s
+                    forward_client_cert_details: SANITIZE
+                    route_config:
+                      name: read_only
+                      virtual_hosts:
+                        - name: query_backends
+                          domains: ["*"]
+                          request_headers_to_remove:
+                            - x-iori-account-id
+                            - x-iori-application-id
+                            - authorization
+                            - cookie
+                          routes:
+                            - match:
+                                path: /api/v1/query_range
+                                headers: [{name: ":method", string_match: {exact: POST}}]
+                              request_headers_to_remove: [accountid, projectid]
+                              route: {cluster: metrics, timeout: 5s}
+                            {{- range $tenant, $scope := $enrollment.tenants }}
+                            {{- $identity := splitList "/" $scope }}
+                            {{- $numeric := splitList "_" $tenant }}
+                            - match:
+                                path: /select/logsql/query
+                                headers:
+                                  - {name: ":method", string_match: {exact: POST}}
+                                  - {name: x-iori-account-id, string_match: {exact: {{ index $identity 0 | quote }}}}
+                                  - {name: x-iori-application-id, string_match: {exact: {{ index $identity 2 | quote }}}}
+                              request_headers_to_add:
+                                - header: {key: AccountID, value: {{ index $numeric 0 | quote }}}
+                                  append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                                - header: {key: ProjectID, value: {{ index $numeric 1 | quote }}}
+                                  append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                              route: {cluster: logs, timeout: 5s}
+                            {{- end }}
+                            - match: {prefix: /}
+                              direct_response: {status: 404}
+                    http_filters:
+                      - name: envoy.filters.http.router
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+      clusters:
+      {{- range $kind, $settings := dict "logs" (list "vlsingle" 9428) "metrics" (list "vmsingle" 8428) }}
+        - name: {{ $kind }}
+          type: STRICT_DNS
+          connect_timeout: 2s
+          respect_dns_ttl: true
+          load_assignment:
+            cluster_name: {{ $kind }}
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address:
+                        socket_address:
+                          address: {{ index $settings 0 }}-{{ $name }}.{{ $.Release.Namespace }}.svc
+                          port_value: {{ index $settings 1 }}
+      {{- end }}
+{{- end }}

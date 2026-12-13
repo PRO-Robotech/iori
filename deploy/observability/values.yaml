@@ -1,0 +1,11 @@
+clusterId: ""
+edgeWriterUsernames: []
+routeBindings: []
+
+storage:
+  className: ""
+  logs: 2Gi
+  metrics: 2Gi
+
+queryProxy:
+  enabled: false

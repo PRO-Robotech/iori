@@ -1,0 +1,100 @@
+{{- $name := include "iori.observability.name" . }}
+{{- $enrollment := include "iori.observability.bindings" . | fromJson }}
+{{- if .Values.routeBindings }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-vector
+  namespace: {{ .Release.Namespace }}
+data:
+  vector.yaml: |
+    data_dir: /var/lib/vector
+    schema:
+      log_namespace: false
+    sources:
+      envoy_stdout:
+        type: kubernetes_logs
+        extra_field_selector: metadata.namespace=envoy-gateway-system
+        extra_label_selector: app.kubernetes.io/name=envoy,app.kubernetes.io/component=proxy,app.kubernetes.io/managed-by=envoy-gateway
+        include_paths_glob_patterns: ["/var/log/pods/envoy-gateway-system_*/envoy/*.log*"]
+        insert_namespace_fields: false
+        pod_annotation_fields:
+          pod_annotations: ""
+        node_annotation_fields:
+          node_labels: ""
+    transforms:
+      edge:
+        type: remap
+        inputs: [envoy_stdout]
+        drop_on_abort: true
+        drop_on_error: true
+        source: |
+          bindings = {{ $enrollment.bindings | toJson }}
+          {{- .Files.Get "config/edge.vrl" | nindent 10 }}
+      log_tenant:
+        type: route
+        inputs: [edge]
+        reroute_unmatched: false
+        route:
+        {{- range $tenant, $_ := $enrollment.tenants }}
+          tenant_{{ $tenant }}: '.logs_tenant == "{{ $tenant }}"'
+        {{- end }}
+      edge_metrics:
+        type: log_to_metric
+        inputs: [edge]
+        metrics:
+          - type: counter
+            name: iori_gateway_http_requests_total
+            field: status
+            tags: &scope_tags
+              cluster_id: "{{ `{{ cluster_id }}` }}"
+              account_id: "{{ `{{ account_id }}` }}"
+              project_id: "{{ `{{ project_id }}` }}"
+              application_id: "{{ `{{ application_id }}` }}"
+              environment_id: "{{ `{{ environment_id }}` }}"
+              instance: "{{ `{{ instance }}` }}"
+              status_class: "{{ `{{ status_class }}` }}"
+          - type: histogram
+            name: iori_gateway_http_request_duration_seconds
+            field: duration_seconds
+            tags: *scope_tags
+      metric_batches:
+        type: aggregate
+        inputs: [edge_metrics]
+        interval_ms: 5000
+    sinks:
+      metrics:
+        type: prometheus_remote_write
+        inputs: [metric_batches]
+        endpoint: http://vmsingle-{{ $name }}.{{ .Release.Namespace }}.svc:8428/api/v1/write
+        healthcheck:
+          enabled: false
+        buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10]
+        buffer:
+          type: memory
+          max_events: 1024
+          when_full: drop_newest
+      {{- range $tenant, $_ := $enrollment.tenants }}
+      logs_{{ $tenant }}:
+        type: http
+        inputs: [log_tenant.tenant_{{ $tenant }}]
+        uri: http://vlsingle-{{ $name }}.{{ $.Release.Namespace }}.svc:9428/insert/jsonline?_msg_field=message&_time_field=timestamp&_stream_fields=cluster_id,account_id,project_id,application_id,environment_id,source
+        method: post
+        healthcheck:
+          enabled: false
+        compression: gzip
+        encoding:
+          codec: json
+          except_fields: [logs_tenant, duration_seconds]
+        framing:
+          method: newline_delimited
+        request:
+          headers:
+            AccountID: {{ index (splitList "_" $tenant) 0 | quote }}
+            ProjectID: {{ index (splitList "_" $tenant) 1 | quote }}
+        buffer:
+          type: memory
+          max_events: 512
+          when_full: drop_newest
+      {{- end }}
+{{- end }}

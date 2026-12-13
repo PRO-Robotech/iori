@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["clusterId", "edgeWriterUsernames", "routeBindings", "storage"],
+  "properties": {
+    "clusterId": {"$ref": "#/definitions/name"},
+    "edgeWriterUsernames": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 8,
+      "items": {"type": "string", "maxLength": 255, "pattern": "^system:serviceaccount:[a-z0-9.-]+:[a-z0-9.-]+$"}
+    },
+    "routeBindings": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {"$ref": "#/definitions/routeBinding"}
+    },
+    "queryProxy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "clientNamespace": {"$ref": "#/definitions/name"},
+        "clientAppLabel": {"$ref": "#/definitions/name"},
+        "serverCertificateSecret": {"$ref": "#/definitions/name"},
+        "clientCASecret": {"$ref": "#/definitions/name"},
+        "clientIdentityURI": {
+          "type": "string",
+          "maxLength": 255,
+          "pattern": "^spiffe://[a-z0-9.-]+/[a-zA-Z0-9/._-]+$"
+        }
+      },
+      "if": {"properties": {"enabled": {"const": true}}},
+      "then": {"required": ["clientNamespace", "clientAppLabel", "serverCertificateSecret", "clientCASecret", "clientIdentityURI"]}
+    },
+    "storage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["className", "logs", "metrics"],
+      "properties": {
+        "className": {"type": "string", "pattern": "^([a-z0-9][a-z0-9.-]{0,251}[a-z0-9]|[a-z0-9]|)$"},
+        "logs": {"$ref": "#/definitions/storageSize"},
+        "metrics": {"$ref": "#/definitions/storageSize"}
+      }
+    }
+  },
+  "definitions": {
+    "name": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"},
+    "storageSize": {"type": "string", "pattern": "^[1-9][0-9]{0,3}Gi$"},
+    "routeBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["accountId", "projectId", "applicationId", "environmentId", "gatewayName", "routeName", "routeRevision", "logsTenant"],
+      "properties": {
+        "accountId": {"$ref": "#/definitions/name"},
+        "projectId": {"$ref": "#/definitions/name"},
+        "applicationId": {"$ref": "#/definitions/name"},
+        "environmentId": {"$ref": "#/definitions/name"},
+        "gatewayName": {"$ref": "#/definitions/name"},
+        "routeName": {"$ref": "#/definitions/name"},
+        "routeRevision": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+        "logsTenant": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["accountId", "projectId"],
+          "properties": {
+            "accountId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "projectId": {"type": "integer", "minimum": 1, "maximum": 4294967295}
+          }
+        }
+      }
+    }
+  }
+}

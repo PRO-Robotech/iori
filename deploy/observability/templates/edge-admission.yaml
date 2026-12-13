@@ -1,0 +1,40 @@
+{{- $name := include "iori.observability.name" . }}
+{{- $policy := printf "iori-edge-%s" (sha256sum (printf "%s/%s" .Release.Namespace $name) | trunc 24) }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $policy }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [gateway.networking.k8s.io]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [httproutes, gateways]
+      - apiGroups: [gateway.envoyproxy.io]
+        apiVersions: [v1alpha1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [envoyproxies]
+  matchConditions:
+    - name: operator-enrolled-object
+      expression: >-
+        (object != null && has(object.metadata.annotations) &&
+          'gateway.envoyproxy.io/iori-observability-binding' in object.metadata.annotations) ||
+        (oldObject != null && has(oldObject.metadata.annotations) &&
+          'gateway.envoyproxy.io/iori-observability-binding' in oldObject.metadata.annotations)
+  validations:
+    - expression: >-
+        request.userInfo.groups.exists(group, group == 'system:masters')
+        {{- with .Values.edgeWriterUsernames }}
+        || request.userInfo.username in {{ toJson . }}
+        {{- end }}
+      message: reserved Iori observability binding requires the edge operator
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $policy }}
+spec:
+  policyName: {{ $policy }}
+  validationActions: [Deny]

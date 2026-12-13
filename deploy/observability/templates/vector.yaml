@@ -1,0 +1,98 @@
+{{- $name := include "iori.observability.name" . }}
+{{- if .Values.routeBindings }}
+{{- $roleName := printf "iori-edge-logs-%s" (sha256sum (printf "%s/%s" .Release.Namespace $name) | trunc 24) }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}-vector
+  namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $roleName }}
+rules:
+  - apiGroups: [""]
+    resources: [pods, nodes]
+    verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $roleName }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}-vector
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $roleName }}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ $name }}-vector
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "iori.observability.backendLabels" (dict "Release" .Release "Component" "collector") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "iori.observability.backendLabels" (dict "Release" .Release "Component" "collector") | nindent 8 }}
+        vector.dev/exclude: "true"
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/vector-config.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ $name }}-vector
+      nodeSelector:
+        kubernetes.io/os: linux
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: vector
+          image: docker.io/timberio/vector:0.63.0-debian@sha256:66a72f7c2ba5e0a8a188cf8d5ea50eb7f9802b24150190fed33e577eb60bba54
+          args: ["--config", "/etc/iori/vector.yaml"]
+          env:
+            - name: VECTOR_SELF_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 96Mi
+            limits:
+              cpu: 500m
+              memory: 384Mi
+          volumeMounts:
+            - name: vector-config
+              mountPath: /etc/iori
+              readOnly: true
+            - name: pod-logs
+              mountPath: /var/log/pods
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/vector
+      volumes:
+        - name: vector-config
+          configMap:
+            name: {{ $name }}-vector
+        - name: pod-logs
+          hostPath:
+            path: /var/log/pods
+            type: Directory
+        - name: state
+          hostPath:
+            path: /var/lib/iori-observability/{{ .Release.Namespace }}/{{ $name }}
+            type: DirectoryOrCreate
+{{- end }}

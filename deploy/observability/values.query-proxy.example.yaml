@@ -1,0 +1,7 @@
+queryProxy:
+  enabled: true
+  clientNamespace: iori-system
+  clientAppLabel: iori-api
+  serverCertificateSecret: iori-query-server
+  clientCASecret: iori-query-reader-ca
+  clientIdentityURI: spiffe://iori.example/iori-system/iori-api

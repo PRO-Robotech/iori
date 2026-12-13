@@ -1,0 +1,70 @@
+{{- $name := include "iori.observability.name" . }}
+apiVersion: operator.victoriametrics.com/v1
+kind: VLSingle
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicaCount: 1
+  retentionPeriod: 7d
+  disableSelfServiceScrape: true
+  serviceSpec:
+    useAsDefault: true
+    spec:
+      type: ClusterIP
+  podMetadata:
+    labels:
+      {{- include "iori.observability.backendLabels" (dict "Release" .Release "Component" "logs") | nindent 6 }}
+  image:
+    repository: docker.io/victoriametrics/victoria-logs
+    tag: sha256:66f069eca6c23ac2480e4344df62e70875834d90659d54897ab8ab46380ab673
+  storage:
+    accessModes: [ReadWriteOnce]
+    {{- with .Values.storage.className }}
+    storageClassName: {{ . | quote }}
+    {{- end }}
+    resources:
+      requests:
+        storage: {{ .Values.storage.logs | quote }}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMSingle
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicaCount: 1
+  retentionPeriod: 7d
+  disableSelfServiceScrape: true
+  serviceSpec:
+    useAsDefault: true
+    spec:
+      type: ClusterIP
+  podMetadata:
+    labels:
+      {{- include "iori.observability.backendLabels" (dict "Release" .Release "Component" "metrics") | nindent 6 }}
+  image:
+    repository: docker.io/victoriametrics/victoria-metrics
+    tag: sha256:ba4d76cc1259e3cd11333778b303a9ba3e0929c7d6331888596abb056b31e4af
+  storage:
+    accessModes: [ReadWriteOnce]
+    {{- with .Values.storage.className }}
+    storageClassName: {{ . | quote }}
+    {{- end }}
+    resources:
+      requests:
+        storage: {{ .Values.storage.metrics | quote }}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
