@@ -18,6 +18,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/rolloutbridge"
+	"github.com/PRO-Robotech/iori/internal/routeledger"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/pkg/controllerclient"
 )
@@ -55,6 +56,12 @@ type assignmentControllerRouted struct {
 	Slots             []assignmentcontroller.RoutedBootstrapSlot `json:"slots"`
 	BootstrapTargetID string                                     `json:"bootstrapTargetId"`
 	Sampler           ReadOwner                                  `json:"sampler"`
+	NativeSampler     *assignmentControllerNativeSampler         `json:"nativeSampler,omitempty"`
+}
+
+type assignmentControllerNativeSampler struct {
+	EvidenceTargetID string    `json:"evidenceTargetId"`
+	Connection       ReadOwner `json:"connection"`
 }
 
 type assignmentControllerOwner struct {
@@ -215,12 +222,44 @@ func (cfg assignmentControllerConfig) loadEnrollments(iori controllerEndpointPin
 			if err != nil {
 				return nil, err
 			}
-			enrollment.RoutedBootstrap = &assignmentcontroller.RoutedBootstrap{
+			bootstrap := &assignmentcontroller.RoutedBootstrap{
 				RoutedBootstrapSettings: assignmentcontroller.RoutedBootstrapSettings{ComponentID: routed.ComponentID,
 					RouteTargetID: routed.RouteTargetID, RouteID: routed.RouteID, RouteVersion: routed.RouteVersion,
 					Slots: routed.Slots, BootstrapTargetID: routed.BootstrapTargetID},
 				Sampler: sampler, SamplerBinding: fmt.Sprintf("sha256:%x", sha256.Sum256(encoded)),
 			}
+			if native := routed.NativeSampler; native != nil {
+				nativeTrust, nativePin, err := loadControllerEndpoint(native.Connection, min(cfg.Timeout.Value(), 3*time.Second))
+				if err != nil {
+					return nil, err
+				}
+				if !claimControllerEndpoint(nativePin, origins, identities) {
+					return nil, errors.New("native workload sampler requires a distinct pinned endpoint and mTLS identities")
+				}
+				scope := rolloutbridge.NativeSampleScope{
+					Route: routeledger.Scope{InstallationID: cfg.InstallationID, TargetID: routed.RouteTargetID,
+						RouteID: routed.RouteID, RouteVersion: routed.RouteVersion, Address: store.Address(env.Address)},
+					SlotTargetID: routed.BootstrapTargetID, EvidenceTargetID: native.EvidenceTargetID,
+					ComponentID: routed.ComponentID, ControllerID: cfg.Iori.ControllerID,
+				}
+				nativeSampler, err := rolloutbridge.NewNativeSampleClient(nativeTrust, scope)
+				if err != nil {
+					return nil, err
+				}
+				bootstrap.Sampler, err = rolloutbridge.NewNativeBoundPoolSampler(sampler, nativeSampler)
+				if err != nil {
+					return nil, err
+				}
+				both, err := json.Marshal(struct {
+					Bound, Native    controllerEndpointPin
+					EvidenceTargetID string
+				}{pin, nativePin, native.EvidenceTargetID})
+				if err != nil {
+					return nil, err
+				}
+				bootstrap.SamplerBinding = fmt.Sprintf("sha256:%x", sha256.Sum256(both))
+			}
+			enrollment.RoutedBootstrap = bootstrap
 		}
 		result = append(result, enrollment)
 	}
