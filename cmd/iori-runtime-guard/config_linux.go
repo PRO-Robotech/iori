@@ -59,11 +59,12 @@ type config struct {
 }
 
 type execObservationConfig struct {
-	Socket         string                     `json:"socket"`
-	BundleRoot     string                     `json:"bundleRoot"`
-	RuntimeClass   string                     `json:"runtimeClass"`
-	LauncherSHA256 string                     `json:"launcherSha256"`
-	Applications   map[string]execApplication `json:"applications"`
+	Socket            string                     `json:"socket"`
+	BundleRoot        string                     `json:"bundleRoot"`
+	RuntimeClass      string                     `json:"runtimeClass"`
+	TerminalReaderURI string                     `json:"terminalReaderUri,omitempty"`
+	LauncherSHA256    string                     `json:"launcherSha256"`
+	Applications      map[string]execApplication `json:"applications"`
 }
 
 type execApplication struct {
@@ -166,6 +167,10 @@ func (c *config) validate(path string) error {
 			!executableSHA.MatchString(exec.LauncherSHA256) || len(exec.Applications) == 0 {
 			return errors.New("runtime exec observation requires a dedicated socket, bundle root, class and pinned ELF identities")
 		}
+		if exec.TerminalReaderURI != "" && (!ownerhttp.ValidPeerURI(exec.TerminalReaderURI) ||
+			exec.TerminalReaderURI == c.BirthListener.CallerURI || exec.TerminalReaderURI == c.BirthListener.PeerURI) {
+			return errors.New("terminal Job exec observation requires a separate reader URI")
+		}
 		for image, file := range exec.Applications {
 			if _, err := spec.ParseImage(image); err != nil || !validPath(file.Path) || !executableSHA.MatchString(file.SHA256) {
 				return errors.New("runtime exec observation requires pinned images, absolute application paths and SHA-256 digests")
@@ -191,7 +196,7 @@ func validPath(path string) bool {
 	return filepath.IsAbs(path) && path != "/" && filepath.Clean(path) == path && len(path) <= 4096 && !strings.ContainsAny(path, "\x00\r\n")
 }
 
-func (l birthListenerConfig) server(timeout time.Duration) (*http.Server, error) {
+func (l birthListenerConfig) server(timeout time.Duration, terminalReaderURI string) (*http.Server, error) {
 	host, port, splitErr := net.SplitHostPort(l.Listen.Address)
 	number, portErr := strconv.ParseUint(port, 10, 16)
 	if splitErr != nil || portErr != nil || number == 0 || strings.ContainsAny(host, " \t\r\n/?#@") {
@@ -222,10 +227,15 @@ func (l birthListenerConfig) server(timeout time.Duration) (*http.Server, error)
 		MinVersion: tls.VersionTLS13, SessionTicketsDisabled: true,
 		Certificates: []tls.Certificate{pair}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots,
 		VerifyConnection: func(state tls.ConnectionState) error {
-			if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 || !ownerhttp.MatchesPeerURI(state.PeerCertificates[0], l.CallerURI) {
+			if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 {
 				return errors.New("runtime journal reader SPIFFE identity required")
 			}
-			return nil
+			peer := state.PeerCertificates[0]
+			if ownerhttp.MatchesPeerURI(peer, l.CallerURI) ||
+				(terminalReaderURI != "" && ownerhttp.MatchesPeerURI(peer, terminalReaderURI)) {
+				return nil
+			}
+			return errors.New("runtime journal reader SPIFFE identity required")
 		},
 	}
 	readTimeout := min(timeout, 5*time.Second)
@@ -234,7 +244,7 @@ func (l birthListenerConfig) server(timeout time.Duration) (*http.Server, error)
 		ErrorLog: log.New(io.Discard, "", 0)}, nil
 }
 
-func (k kubernetesPolicyConfig) policy(ctx context.Context, nodeName, nodeUID string, timeout time.Duration) (*criguard.KubernetesPolicy, error) {
+func (k kubernetesPolicyConfig) policy(ctx context.Context, nodeName, nodeUID, terminalJobRuntimeClass string, timeout time.Duration) (*criguard.KubernetesPolicy, error) {
 	roots, err := readRoots(k.CAFile)
 	if err != nil {
 		return nil, errors.New("could not load runtime guard Kubernetes trust roots")
@@ -258,7 +268,7 @@ func (k kubernetesPolicyConfig) policy(ctx context.Context, nodeName, nodeUID st
 		return nil, err
 	}
 	return criguard.NewKubernetesPolicy(criguard.KubernetesPolicyConfig{Origin: k.Origin, RootCAs: roots, Credentials: credentials,
-		Timeout: timeout, NodeName: nodeName, NodeUID: kubeobserve.UID(nodeUID), Namespaces: k.Namespaces})
+		Timeout: timeout, NodeName: nodeName, NodeUID: kubeobserve.UID(nodeUID), Namespaces: k.Namespaces, TerminalJobRuntimeClass: terminalJobRuntimeClass})
 }
 
 func readRoots(path string) (*x509.CertPool, error) {

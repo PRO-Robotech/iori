@@ -32,6 +32,10 @@ type ManifestBirthJournal struct {
 	scope       ManifestBirthScope
 	runtime     RuntimeConfig
 	writeRecord func(*os.File, string, []byte) error
+
+	terminalMu          sync.RWMutex
+	terminalFailed      bool
+	writeTerminalRecord func(*os.File, string, []byte) error
 }
 
 // OpenManifestBirthJournal consumes a new epoch in a private directory on
@@ -54,7 +58,8 @@ func OpenManifestBirthJournal(ctx context.Context, path string, scope ManifestBi
 	if err != nil {
 		return nil, fmt.Errorf("%w: untrusted CREATE journal directory", ErrRuntimeConfig)
 	}
-	journal := &ManifestBirthJournal{dir: dir, scope: scope, runtime: runtime, writeRecord: commitBirthJournalFile}
+	journal := &ManifestBirthJournal{dir: dir, scope: scope, runtime: runtime,
+		writeRecord: commitBirthJournalFile, writeTerminalRecord: commitBirthJournalFile}
 	journal.runtime.Incarnation = scope.RuntimeIncarnation
 	var stat unix.Stat_t
 	if unix.Fstat(int(dir.Fd()), &stat) != nil || stat.Mode != unix.S_IFDIR|0700 || int(stat.Uid) != os.Geteuid() {
@@ -157,15 +162,15 @@ func (j *ManifestBirthJournal) ReadManifestBirth(ctx context.Context, key Manife
 	if !j.current(ctx) {
 		return ManifestBirth{}, ErrRuntimeUnavailable
 	}
-	birth, err := j.readManifestBirthLocked(key)
+	birth, err := readManifestBirthFile(j.dir, key)
 	if err != nil || !j.current(ctx) {
 		return ManifestBirth{}, ErrRuntimeUnavailable
 	}
 	return birth, nil
 }
 
-func (j *ManifestBirthJournal) readManifestBirthLocked(key ManifestBirthKey) (ManifestBirth, error) {
-	raw, err := readBirthJournalFile(j.dir, key.ContainerID+".json")
+func readManifestBirthFile(dir *os.File, key ManifestBirthKey) (ManifestBirth, error) {
+	raw, err := readBirthJournalFile(dir, key.ContainerID+".json")
 	var birth ManifestBirth
 	if err != nil || !jwsv1.DecodeCanonical(raw, &birth) || !birth.valid() || birth.Key != key ||
 		birth.RecordedAt.After(time.Now()) {

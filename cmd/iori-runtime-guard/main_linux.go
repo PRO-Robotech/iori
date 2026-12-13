@@ -54,11 +54,15 @@ func run(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	server, err := cfg.BirthListener.server(cfg.timeout)
+	var terminalReaderURI, terminalJobRuntimeClass string
+	if exec := cfg.ExecObservation; exec != nil && exec.TerminalReaderURI != "" {
+		terminalReaderURI, terminalJobRuntimeClass = exec.TerminalReaderURI, exec.RuntimeClass
+	}
+	server, err := cfg.BirthListener.server(cfg.timeout, terminalReaderURI)
 	if err != nil {
 		return err
 	}
-	policy, err := cfg.Kubernetes.policy(ctx, cfg.Runtime.NodeName, cfg.NodeUID, cfg.timeout)
+	policy, err := cfg.Kubernetes.policy(ctx, cfg.Runtime.NodeName, cfg.NodeUID, terminalJobRuntimeClass, cfg.timeout)
 	if err != nil {
 		return err
 	}
@@ -109,7 +113,11 @@ func run(ctx context.Context, path string) error {
 	server.Handler = birthReadback
 	var observer *workloadexec.Observer
 	if exec := cfg.ExecObservation; exec != nil {
-		observer, err = workloadexec.Open(ctx, exec.observerConfig(), guard.AuthorizeExecStart, guard)
+		var terminal workloadexec.TerminalJournal
+		if terminalReaderURI != "" {
+			terminal = guard
+		}
+		observer, err = workloadexec.Open(ctx, exec.observerConfig(), guard.AuthorizeObservedExecStart, terminal)
 		if err != nil {
 			return fmt.Errorf("could not open the node exec observation: %w", err)
 		}
@@ -119,9 +127,12 @@ func run(ctx context.Context, path string) error {
 		if err != nil {
 			return fmt.Errorf("could not configure container exec readback: %w", err)
 		}
-		terminalReadback, err := kubeobserve.NewTerminalContainerExecHandler(scope, cfg.BirthListener.CallerURI, cfg.timeout, observer)
-		if err != nil {
-			return fmt.Errorf("could not configure terminal container exec readback: %w", err)
+		terminalReadback := http.NotFoundHandler()
+		if terminalReaderURI != "" {
+			terminalReadback, err = kubeobserve.NewTerminalContainerExecHandler(scope, terminalReaderURI, cfg.timeout, observer)
+			if err != nil {
+				return fmt.Errorf("could not configure terminal container exec readback: %w", err)
+			}
 		}
 		server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.EscapedPath() {

@@ -26,6 +26,7 @@ type startGrant struct {
 	sandboxAt        int64
 	started          bool
 	execRequired     bool
+	terminalJobUID   kubeobserve.UID
 	execAuthorizedAt int64 // Also spends the one hook authorization if Start subsequently fails.
 	execCompletedAt  int64
 }
@@ -81,7 +82,7 @@ func (g *Guard) createContainer(ctx context.Context, request *cri.CreateContaine
 		return nil, status.Error(codes.FailedPrecondition, "selected OCI manifest was not confirmed at CREATE")
 	}
 	g.starts[id] = startGrant{identity: identity, expected: decision.Expected, birth: birth,
-		createdAt: seen.GetCreatedAt(), sandboxAt: sandbox.GetCreatedAt(), execRequired: !decision.Exempt &&
+		createdAt: seen.GetCreatedAt(), sandboxAt: sandbox.GetCreatedAt(), terminalJobUID: decision.TerminalJobUID, execRequired: !decision.Exempt &&
 			name == managedContainerName && g.cfg.ExecRuntimeClass != "" && decision.RuntimeClassName == g.cfg.ExecRuntimeClass}
 	return result, nil
 }
@@ -121,7 +122,19 @@ func (g *Guard) startContainer(ctx context.Context, request *cri.StartContainerR
 		native.ManifestSize != birth.ManifestSize || !native.ContainerCreatedAt.Equal(birth.ContainerCreatedAt) {
 		return nil, status.Error(codes.FailedPrecondition, "runtime manifest no longer matches the durable CREATE receipt")
 	}
+	return g.startAuthorizedContainer(ctx, request, grant)
+}
+
+func (g *Guard) startAuthorizedContainer(ctx context.Context, request *cri.StartContainerRequest, grant startGrant) (*cri.StartContainerResponse, error) {
+	id := request.GetContainerId()
 	attempt := g.beginExecStart(ctx, grant)
+	var accepted bool
+	if attempt != nil && attempt.terminalOutcome != nil {
+		defer func() {
+			attempt.terminalOutcome <- accepted
+			close(attempt.terminalOutcome)
+		}()
+	}
 	result, err := mutate(ctx, g, request, g.runtime.StartContainer)
 	grant.execAuthorizedAt = g.finishExecStart(attempt)
 	if err != nil {
@@ -137,6 +150,7 @@ func (g *Guard) startContainer(ctx context.Context, request *cri.StartContainerR
 	}
 	grant.started = true
 	g.starts[id] = grant
+	accepted = true
 	return result, nil
 }
 

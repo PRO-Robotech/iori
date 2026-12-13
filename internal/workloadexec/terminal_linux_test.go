@@ -3,7 +3,13 @@
 
 package workloadexec
 
-import "testing"
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+)
 
 func TestTerminalExecRequiresBothPinnedEventsAndCompleteWatch(t *testing.T) {
 	launcher := execEvent{ordinal: 1, start: 10, at: 11, pid: 41, oldTID: 41,
@@ -29,7 +35,8 @@ func TestTerminalExecRequiresBothPinnedEventsAndCompleteWatch(t *testing.T) {
 		{name: "unordered", mutate: func(launcher, app *execEvent, _ *watch) { app.at = launcher.at }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			task := enrolledTask{start: launcher.start, launcher: launcher.file, application: app.file}
+			task := enrolledTask{start: launcher.start, launcher: launcher.file, application: app.file,
+				authorization: kubeobserve.ExecStartAuthorization{TerminalOutcome: make(chan bool)}}
 			first, second, status := launcher, app, complete
 			if tc.mutate != nil {
 				tc.mutate(&first, &second, &status)
@@ -46,5 +53,82 @@ func TestTerminalExecRequiresBothPinnedEventsAndCompleteWatch(t *testing.T) {
 				t.Fatalf("observer did not retain both full events: %+v, %+v", task.launcherEvent, task.applicationEvent)
 			}
 		})
+	}
+}
+
+type terminalTestJournal struct {
+	record func(context.Context, kubeobserve.TerminalContainerExec) error
+}
+
+func (j terminalTestJournal) RecordTerminalContainerExec(ctx context.Context, fact kubeobserve.TerminalContainerExec) error {
+	return j.record(ctx, fact)
+}
+
+func (j terminalTestJournal) ReadTerminalContainerExec(context.Context, kubeobserve.ManifestBirthKey) (kubeobserve.TerminalContainerExec, error) {
+	return kubeobserve.TerminalContainerExec{}, kubeobserve.ErrRuntimeUnavailable
+}
+
+func TestTerminalExecQueueSeparatesPendingRejectedAndAcceptedStarts(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	writes := make(chan kubeobserve.UID, 4)
+	stream := newTerminalStream(terminalTestJournal{record: func(_ context.Context, fact kubeobserve.TerminalContainerExec) error {
+		writes <- fact.JobUID
+		return nil
+	}})
+	go stream.write(ctx)
+	pending, rejected, accepted := make(chan bool, 1), make(chan bool, 1), make(chan bool, 1)
+	stream.enqueue(ctx, kubeobserve.TerminalContainerExec{JobUID: "pending"}, pending)
+	stream.enqueue(ctx, kubeobserve.TerminalContainerExec{JobUID: "missing"}, nil)
+	stream.enqueue(ctx, kubeobserve.TerminalContainerExec{JobUID: "rejected"}, rejected)
+	stream.enqueue(ctx, kubeobserve.TerminalContainerExec{JobUID: "accepted"}, accepted)
+	rejected <- false
+	accepted <- true
+	require := func(want kubeobserve.UID) {
+		t.Helper()
+		select {
+		case got := <-writes:
+			if got != want {
+				t.Fatalf("recorded %q, wanted %q", got, want)
+			}
+		case <-ctx.Done():
+			t.Fatalf("record %q never reached the journal", want)
+		}
+	}
+	require("accepted")
+	pending <- true
+	require("pending")
+}
+
+func TestTerminalExecJournalFailureRetiresOnlyTerminalObservation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	writing := make(chan struct{})
+	o := &Observer{active: ctx}
+	o.terminal = newTerminalStream(terminalTestJournal{record: func(_ context.Context, _ kubeobserve.TerminalContainerExec) error {
+		if !o.mu.TryLock() {
+			t.Error("terminal disk processing held the live observer lock")
+		} else {
+			o.mu.Unlock()
+		}
+		close(writing)
+		return kubeobserve.ErrRuntimeUnavailable
+	}})
+	go o.terminal.write(ctx)
+	outcome := make(chan bool, 1)
+	outcome <- true
+	o.terminal.enqueue(ctx, kubeobserve.TerminalContainerExec{}, outcome)
+	select {
+	case <-writing:
+	case <-ctx.Done():
+		t.Fatal("terminal write never ran")
+	}
+	select {
+	case <-o.terminal.failed:
+		if o.failure != nil || o.closed || ctx.Err() != nil {
+			t.Fatal("terminal write retired the live observer")
+		}
+	case <-ctx.Done():
+		t.Fatal("terminal stream remained available after the write failed")
 	}
 }

@@ -5,49 +5,145 @@ package workloadexec
 
 import (
 	"context"
+	"log/slog"
+	"sync"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 )
 
-// ReadTerminalContainerExec serves persisted evidence independently of the
-// old task's descriptors, while this observation epoch remains active.
+// terminalStream keeps pending Start verdicts and terminal journal I/O off
+// the hook, the live observer lock and the CRI lifecycle lock.
+type terminalStream struct {
+	journal     TerminalJournal
+	failed      chan struct{}
+	failOnce    sync.Once
+	outstanding chan struct{}
+	ready       chan kubeobserve.TerminalContainerExec
+}
+
+func newTerminalStream(journal TerminalJournal) *terminalStream {
+	if journal == nil {
+		return nil
+	}
+	return &terminalStream{
+		journal: journal, failed: make(chan struct{}),
+		outstanding: make(chan struct{}, maxTasks), ready: make(chan kubeobserve.TerminalContainerExec, maxTasks),
+	}
+}
+
+func (s *terminalStream) retire(ctx context.Context, err error) {
+	s.failOnce.Do(func() {
+		close(s.failed)
+		go slog.WarnContext(ctx, "terminal Job exec observation retired", "error", err)
+	})
+}
+
+func (s *terminalStream) enqueue(ctx context.Context, proof kubeobserve.TerminalContainerExec, outcome <-chan bool) {
+	if !s.available(ctx) || outcome == nil {
+		return
+	}
+	select {
+	case s.outstanding <- struct{}{}:
+	default:
+		s.retire(ctx, kubeobserve.ErrRuntimeUnavailable)
+		return
+	}
+	go func() {
+		select {
+		case accepted := <-outcome:
+			if accepted {
+				select {
+				case s.ready <- proof:
+					return
+				case <-s.failed:
+				case <-ctx.Done():
+				}
+			}
+		case <-s.failed:
+		case <-ctx.Done():
+		}
+		<-s.outstanding
+	}()
+}
+
+func (s *terminalStream) write(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.failed:
+			return
+		case proof := <-s.ready:
+			if !s.available(ctx) {
+				return
+			}
+			err := s.journal.RecordTerminalContainerExec(ctx, proof)
+			<-s.outstanding
+			if err != nil {
+				s.retire(ctx, err)
+				return
+			}
+		}
+	}
+}
+
+func (s *terminalStream) available(ctx context.Context) bool {
+	select {
+	case <-s.failed:
+		return false
+	default:
+		return ctx.Err() == nil
+	}
+}
+
+// ReadTerminalContainerExec serves the persisted evidence independently of
+// the old task's descriptors while both observation streams stay current.
 func (o *Observer) ReadTerminalContainerExec(ctx context.Context, key kubeobserve.ManifestBirthKey) (kubeobserve.TerminalContainerExec, error) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.closed || o.failure != nil || o.active == nil || o.active.Err() != nil || ctx.Err() != nil {
+	if !o.terminalAvailable(ctx) {
 		return kubeobserve.TerminalContainerExec{}, kubeobserve.ErrRuntimeUnavailable
 	}
-	proof, err := o.terminal.ReadTerminalContainerExec(ctx, key)
-	if ctx.Err() != nil || o.active.Err() != nil {
+	proof, err := o.terminal.journal.ReadTerminalContainerExec(ctx, key)
+	if !o.terminalAvailable(ctx) {
 		return kubeobserve.TerminalContainerExec{}, kubeobserve.ErrRuntimeUnavailable
 	}
 	return proof, err
 }
 
-// finishExited is called with the observer lock after pidfd group exit and
-// validation that the kernel watch is complete and its ring tail consumed.
+func (o *Observer) terminalAvailable(ctx context.Context) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.terminal != nil && !o.closed && o.failure == nil && o.active != nil &&
+		o.active.Err() == nil && o.terminal.available(ctx)
+}
+
+// finishExited follows pidfd group exit and a complete, drained kernel watch.
+// Removing the watch before dispatch releases the slot for the next task.
 func (o *Observer) finishExited(pid uint32, task *enrolledTask, status watch) error {
-	if task.completedExec(status) {
-		var observed unix.Timespec
-		if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &observed); err != nil {
-			return err
-		}
-		proof := kubeobserve.TerminalContainerExec{
-			Birth: task.birth, Exec: task.exec, LauncherEvent: task.launcherEvent.proofEvent(),
-			ApplicationEvent: task.applicationEvent.proofEvent(), ExitObservedBootNS: observed.Nano(),
-		}
-		if err := o.terminal.RecordTerminalContainerExec(o.active, proof); err != nil {
-			return err
-		}
-		// Keep the observer write/read gate closed until removal. A changed
-		// watch during the commit retires the observation epoch.
-		if confirmed, err := o.watchStatus(pid, task); err != nil || confirmed != status {
-			return kubeobserve.ErrRuntimeUnavailable
-		}
+	if o.terminal == nil || task.authorization.JobUID == "" || !task.completedExec(status) {
+		return o.remove(pid, task)
 	}
-	return o.remove(pid, task)
+	exited, pollErr := task.files.exited()
+	if err := o.remove(pid, task); err != nil {
+		return err
+	}
+	if pollErr != nil || !exited {
+		o.terminal.retire(o.active, kubeobserve.ErrRuntimeUnavailable)
+		return nil
+	}
+	var observed unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &observed); err != nil {
+		o.terminal.retire(o.active, err)
+		return nil
+	}
+	proof := kubeobserve.TerminalContainerExec{
+		JobUID: task.authorization.JobUID, Birth: task.authorization.Birth, Exec: task.exec,
+		LauncherEvent: task.launcherEvent.proofEvent(), ApplicationEvent: task.applicationEvent.proofEvent(),
+		ExitObservedBootNS: observed.Nano(),
+	}
+	o.terminal.enqueue(o.active, proof, task.authorization.TerminalOutcome)
+	return nil
 }
 
 func (task *enrolledTask) completedExec(status watch) bool {

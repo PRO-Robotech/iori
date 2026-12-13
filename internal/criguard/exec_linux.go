@@ -16,16 +16,21 @@ import (
 )
 
 type pendingExecStart struct {
-	work         context.Context
-	birth        kubeobserve.ManifestBirth
-	authorizedAt int64
+	work            context.Context
+	birth           kubeobserve.ManifestBirth
+	authorizedAt    int64
+	terminalJobUID  kubeobserve.UID
+	terminalOutcome chan bool
 }
 
 func (g *Guard) beginExecStart(ctx context.Context, grant startGrant) *pendingExecStart {
 	if !grant.execRequired {
 		return nil
 	}
-	start := &pendingExecStart{work: ctx, birth: grant.birth}
+	start := &pendingExecStart{work: ctx, birth: grant.birth, terminalJobUID: grant.terminalJobUID}
+	if grant.terminalJobUID != "" {
+		start.terminalOutcome = make(chan bool, 1)
+	}
 	g.execMu.Lock()
 	g.execStart = start
 	g.execMu.Unlock()
@@ -45,8 +50,15 @@ func (g *Guard) finishExecStart(start *pendingExecStart) int64 {
 // AuthorizeExecStart spends the authorization for one physical CREATE. The
 // installed hook calls it synchronously while Start owns the lifecycle lock.
 func (g *Guard) AuthorizeExecStart(ctx context.Context, id, sandbox string, podUID kubeobserve.UID) (kubeobserve.ManifestBirth, error) {
+	auth, err := g.AuthorizeObservedExecStart(ctx, id, sandbox, podUID)
+	return auth.Birth, err
+}
+
+// AuthorizeObservedExecStart also supplies the eventual Start verdict for an
+// eligible Job. The hook can acknowledge enrollment before Start replies.
+func (g *Guard) AuthorizeObservedExecStart(ctx context.Context, id, sandbox string, podUID kubeobserve.UID) (kubeobserve.ExecStartAuthorization, error) {
 	if g == nil || g.cfg.ExecRuntimeClass == "" {
-		return kubeobserve.ManifestBirth{}, kubeobserve.ErrRuntimeUnavailable
+		return kubeobserve.ExecStartAuthorization{}, kubeobserve.ErrRuntimeUnavailable
 	}
 	g.execMu.Lock()
 	start := g.execStart
@@ -54,20 +66,20 @@ func (g *Guard) AuthorizeExecStart(ctx context.Context, id, sandbox string, podU
 		start.birth.Key.ContainerID == id && start.birth.Key.SandboxID == sandbox && start.birth.Key.PodUID == podUID
 	g.execMu.Unlock()
 	if !allowed || ctx.Err() != nil {
-		return kubeobserve.ManifestBirth{}, kubeobserve.ErrRuntimeUnavailable
+		return kubeobserve.ExecStartAuthorization{}, kubeobserve.ErrRuntimeUnavailable
 	}
 	birth, err := g.ReadManifestBirth(ctx, start.birth.Key)
 	if err != nil || birth != start.birth {
-		return kubeobserve.ManifestBirth{}, kubeobserve.ErrRuntimeUnavailable
+		return kubeobserve.ExecStartAuthorization{}, kubeobserve.ErrRuntimeUnavailable
 	}
 	g.execMu.Lock()
 	defer g.execMu.Unlock()
 	if g.execStart != start || start.authorizedAt != 0 || start.work.Err() != nil || ctx.Err() != nil ||
 		g.ctx.Err() != nil || g.failed.Load() || !g.journal.Active() {
-		return kubeobserve.ManifestBirth{}, kubeobserve.ErrRuntimeUnavailable
+		return kubeobserve.ExecStartAuthorization{}, kubeobserve.ErrRuntimeUnavailable
 	}
 	start.authorizedAt = time.Now().UnixNano()
-	return birth, nil
+	return kubeobserve.ExecStartAuthorization{Birth: birth, JobUID: start.terminalJobUID, TerminalOutcome: start.terminalOutcome}, nil
 }
 
 // ReadContainerExec returns producer evidence only while the same authorized

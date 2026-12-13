@@ -62,7 +62,7 @@ func TestTerminalContainerExecJournalRequiresTheExactBirthAndCurrentEpoch(t *tes
 	checkUnavailable(otherEpoch, ErrRuntimeConfig)
 	changed = proof
 	changed.ExitObservedBootNS++
-	if err := journal.RecordTerminalContainerExec(t.Context(), changed); !errors.Is(err, ErrRuntimeUnavailable) || journal.Active() {
+	if err := journal.RecordTerminalContainerExec(t.Context(), changed); !errors.Is(err, ErrRuntimeUnavailable) || !journal.Active() {
 		t.Fatalf("attempted replacement = %v, epoch active = %v", err, journal.Active())
 	}
 	checkUnavailable(birth.Key, ErrRuntimeUnavailable)
@@ -88,7 +88,7 @@ func TestTerminalContainerExecJournalClosesOnAmbiguousFsync(t *testing.T) {
 		t.Fatal(err)
 	}
 	var writes int
-	journal.writeRecord = func(dir *os.File, name string, raw []byte) error {
+	journal.writeTerminalRecord = func(dir *os.File, name string, raw []byte) error {
 		writes++
 		if err := publishBirthJournalFile(dir, name, raw); err != nil {
 			t.Fatalf("could not publish the ambiguous proof: %v", err)
@@ -96,7 +96,7 @@ func TestTerminalContainerExecJournalClosesOnAmbiguousFsync(t *testing.T) {
 		return unix.EIO
 	}
 	proof := newTerminalContainerExecFact(birth)
-	if err := journal.RecordTerminalContainerExec(t.Context(), proof); !errors.Is(err, ErrRuntimeUnavailable) || journal.Active() {
+	if err := journal.RecordTerminalContainerExec(t.Context(), proof); !errors.Is(err, ErrRuntimeUnavailable) || !journal.Active() {
 		t.Fatalf("ambiguous commit = %v, epoch active = %v", err, journal.Active())
 	}
 	if _, err := os.Stat(filepath.Join(path, terminalContainerExecFile(birth.Key))); err != nil {
@@ -105,7 +105,9 @@ func TestTerminalContainerExecJournalClosesOnAmbiguousFsync(t *testing.T) {
 	if got, err := journal.ReadTerminalContainerExec(t.Context(), birth.Key); !errors.Is(err, ErrRuntimeUnavailable) || got != (TerminalContainerExec{}) {
 		t.Fatalf("read an ambiguously committed terminal proof: %+v, %v", got, err)
 	}
-	assertNoBirth(t, journal, birth.Key)
+	if got, err := journal.ReadManifestBirth(t.Context(), birth.Key); err != nil || got != birth {
+		t.Fatalf("CREATE history failed after the ambiguous terminal commit: %+v, %v", got, err)
+	}
 	if err := journal.RecordTerminalContainerExec(t.Context(), proof); !errors.Is(err, ErrRuntimeUnavailable) || writes != 1 {
 		t.Fatalf("retried an ambiguous commit = %v, writes %d", err, writes)
 	}
@@ -116,7 +118,7 @@ func newTerminalContainerExecFact(birth ManifestBirth) TerminalContainerExec {
 	exec.Key = birth.Key
 	exec.BootID, _, _ = strings.Cut(birth.Key.Scope.RuntimeIncarnation, ".")
 	return TerminalContainerExec{
-		Birth: birth, Exec: exec,
+		JobUID: "77777777-aabb-4ccc-9ddd-eeeeeeeeeeee", Birth: birth, Exec: exec,
 		LauncherEvent: ContainerExecEvent{
 			Ordinal: 1, ExecBootNS: exec.LauncherExecBootNS, ProcessStartBootNS: exec.ProcessStartBootNS,
 			HostPID: exec.HostPID, FormerHostTID: exec.HostPID, Inode: 1<<54 + 1, Device: 2,

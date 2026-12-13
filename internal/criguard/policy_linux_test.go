@@ -213,6 +213,8 @@ type policyTestFixture struct {
 	request          *cri.CreateContainerRequest
 	sandbox          *cri.PodSandboxMetadata
 	pod              policyPod
+	jobPath          string
+	job              map[string]any
 	configDigest     string
 	manifestDigest   string
 	nodeUID          kubeobserve.UID
@@ -243,7 +245,7 @@ func newPolicyTestFixture(t *testing.T) *policyTestFixture {
 		},
 	}
 	f.pod.APIVersion, f.pod.Kind = "v1", "Pod"
-	f.pod.Metadata = policyMetadata{Name: "workload-pod", Namespace: "account", UID: "pod-uid", ResourceVersion: "42"}
+	f.pod.Metadata.policyMetadata = policyMetadata{Name: "workload-pod", Namespace: "account", UID: "pod-uid", ResourceVersion: "42"}
 	f.pod.Spec.NodeName, f.pod.Spec.ServiceAccountName = "node-1", "workload-sa"
 	f.pod.Spec.Containers = []policyContainer{{Name: "app", Image: appImage}}
 	f.pod.Spec.InitContainers = []policyContainer{{Name: "vault-agent-init", Image: policyTestAuxImage}}
@@ -307,6 +309,12 @@ func (f *policyTestFixture) serve(w http.ResponseWriter, r *http.Request) {
 		})
 	case policyTestPodPath:
 		_ = json.NewEncoder(w).Encode(f.pod)
+	case f.jobPath:
+		if f.job == nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(f.job)
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}

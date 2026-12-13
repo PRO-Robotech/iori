@@ -45,13 +45,14 @@ var (
 )
 
 type KubernetesPolicyConfig struct {
-	Origin      string
-	RootCAs     *x509.CertPool
-	Credentials kubeobserve.CredentialProvider
-	Timeout     time.Duration
-	NodeName    string
-	NodeUID     kubeobserve.UID
-	Namespaces  map[string]NamespacePolicy
+	Origin                  string
+	RootCAs                 *x509.CertPool
+	Credentials             kubeobserve.CredentialProvider
+	Timeout                 time.Duration
+	NodeName                string
+	NodeUID                 kubeobserve.UID
+	Namespaces              map[string]NamespacePolicy
+	TerminalJobRuntimeClass string
 }
 
 // NamespacePolicy protects every regular app container in a managed Namespace.
@@ -84,23 +85,26 @@ type CreateDecision struct {
 	Expected         kubeobserve.ExpectedImageConfig
 	RuntimeClassName string
 	Exempt           bool
+	TerminalJobUID   kubeobserve.UID
 }
 
 type KubernetesPolicy struct {
-	origin      url.URL
-	http        *http.Client
-	credentials kubeobserve.CredentialProvider
-	timeout     time.Duration
-	nodeName    string
-	nodeUID     kubeobserve.UID
-	namespaces  map[string]NamespacePolicy
+	origin                  url.URL
+	http                    *http.Client
+	credentials             kubeobserve.CredentialProvider
+	timeout                 time.Duration
+	nodeName                string
+	nodeUID                 kubeobserve.UID
+	namespaces              map[string]NamespacePolicy
+	terminalJobRuntimeClass string
 }
 
 func NewKubernetesPolicy(cfg KubernetesPolicyConfig) (*KubernetesPolicy, error) {
 	origin, err := ioriclient.NormalizeOrigin(cfg.Origin)
 	if err != nil || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) || cfg.Credentials == nil ||
 		cfg.Timeout <= 0 || cfg.Timeout > 30*time.Second || !policyDNSName(cfg.NodeName) ||
-		!jwsv1.ValidID(string(cfg.NodeUID)) || len(cfg.Namespaces) == 0 {
+		!jwsv1.ValidID(string(cfg.NodeUID)) || len(cfg.Namespaces) == 0 ||
+		(cfg.TerminalJobRuntimeClass != "" && !policyDNSName(cfg.TerminalJobRuntimeClass)) {
 		return nil, ErrInvalidPolicy
 	}
 	namespaces := make(map[string]NamespacePolicy, len(cfg.Namespaces))
@@ -128,7 +132,7 @@ func NewKubernetesPolicy(cfg KubernetesPolicyConfig) (*KubernetesPolicy, error) 
 	protocols.SetHTTP1(true)
 	return &KubernetesPolicy{
 		origin: *endpoint, credentials: cfg.Credentials, timeout: cfg.Timeout, nodeName: cfg.NodeName, nodeUID: cfg.NodeUID,
-		namespaces: namespaces,
+		namespaces: namespaces, terminalJobRuntimeClass: cfg.TerminalJobRuntimeClass,
 		http: &http.Client{
 			Transport: &http.Transport{
 				DialContext:     (&net.Dialer{Timeout: cfg.Timeout}).DialContext,
@@ -210,6 +214,9 @@ func (p *KubernetesPolicy) ResolveCreate(ctx context.Context, request *cri.Creat
 	if err := p.checkNode(ctx, token); err != nil {
 		return CreateDecision{}, err
 	}
+	if !decision.Exempt {
+		decision.TerminalJobUID = p.terminalJobUID(ctx, token, pod, decision)
+	}
 	return decision, nil
 }
 
@@ -279,13 +286,18 @@ type policyContainer struct {
 }
 
 type policyPod struct {
-	APIVersion string         `json:"apiVersion"`
-	Kind       string         `json:"kind"`
-	Metadata   policyMetadata `json:"metadata"`
-	Spec       struct {
+	APIVersion string `json:"apiVersion"`
+	Kind       string `json:"kind"`
+	Metadata   struct {
+		policyMetadata
+		Annotations     map[string]string      `json:"annotations,omitempty"`
+		OwnerReferences []policyOwnerReference `json:"ownerReferences,omitempty"`
+	} `json:"metadata"`
+	Spec struct {
 		NodeName            string            `json:"nodeName"`
 		ServiceAccountName  string            `json:"serviceAccountName"`
 		RuntimeClassName    string            `json:"runtimeClassName"`
+		RestartPolicy       string            `json:"restartPolicy,omitempty"`
 		HostNetwork         bool              `json:"hostNetwork"`
 		Containers          []policyContainer `json:"containers"`
 		InitContainers      []policyContainer `json:"initContainers"`

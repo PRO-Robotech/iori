@@ -36,7 +36,7 @@ func TestLoadProtectedRuntimeGuardConfig(t *testing.T) {
 		Kubernetes: kubernetesPolicyConfig{Origin: "https://kubernetes.fixture", CAFile: "/etc/iori/kube/ca.pem",
 			TokenFile: "/etc/iori/kube/token", Namespaces: map[string]criguard.NamespacePolicy{"account-a": {UID: "namespace-a", Managed: true}}},
 		ExecObservation: &execObservationConfig{Socket: "/run/iori-exec/hook.sock", BundleRoot: "/run/containerd/private/io.containerd.runtime.v2.task/k8s.io",
-			RuntimeClass: "iori-exec", LauncherSHA256: strings.Repeat("a", 64),
+			RuntimeClass: "iori-exec", TerminalReaderURI: "spiffe://fixture.iori/node/job-exec-reader", LauncherSHA256: strings.Repeat("a", 64),
 			Applications: map[string]execApplication{image: {Path: "/usr/bin/application", SHA256: strings.Repeat("b", 64)}},
 		},
 	}
@@ -53,6 +53,7 @@ func TestLoadProtectedRuntimeGuardConfig(t *testing.T) {
 		t.Fatalf("load protected configuration: %+v, %v", loaded, err)
 	}
 	if loaded.ExecObservation == nil || loaded.ExecObservation.RuntimeClass != cfg.ExecObservation.RuntimeClass ||
+		loaded.ExecObservation.TerminalReaderURI != cfg.ExecObservation.TerminalReaderURI ||
 		loaded.ExecObservation.observerConfig().Applications[image].SHA256 != cfg.ExecObservation.Applications[image].SHA256 {
 		t.Fatalf("load protected exec configuration: %+v", loaded.ExecObservation)
 	}
@@ -68,6 +69,8 @@ func TestLoadProtectedRuntimeGuardConfig(t *testing.T) {
 		{"same socket directory", cfg.Frontend.Socket, "/run/containerd/private/kubelet.sock"},
 		{"exec socket aliases runtime socket", cfg.ExecObservation.Socket, cfg.Runtime.Socket},
 		{"invalid exec digest", cfg.ExecObservation.LauncherSHA256, "sha256:fake"},
+		{"terminal reader aliases live reader", cfg.ExecObservation.TerminalReaderURI, cfg.BirthListener.CallerURI},
+		{"invalid terminal reader URI", cfg.ExecObservation.TerminalReaderURI, "https://fixture.iori/reader"},
 		{"unpinned application", image, "registry.fixture/approved:latest"},
 		{"scope points at config", cfg.ScopeFile, path},
 		{"scope inside journal", cfg.ScopeFile, filepath.Join(cfg.JournalDirectory, "scope.json")},

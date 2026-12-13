@@ -41,11 +41,20 @@ type ContainerExecEvent struct {
 // Job outcome, descendant and pod drain, restarts and input delivery are
 // established separately by their respective authorities.
 type TerminalContainerExec struct {
+	JobUID             UID                `json:"jobUid"`
 	Birth              ManifestBirth      `json:"birth"`
 	Exec               ContainerExec      `json:"exec"`
 	LauncherEvent      ContainerExecEvent `json:"launcherEvent"`
 	ApplicationEvent   ContainerExecEvent `json:"applicationEvent"`
 	ExitObservedBootNS int64              `json:"exitObservedBootNs,string"`
+}
+
+// ExecStartAuthorization carries the spent hook authorization and, for a
+// verified Job, the disposition of the same synchronous CRI Start.
+type ExecStartAuthorization struct {
+	Birth           ManifestBirth
+	JobUID          UID
+	TerminalOutcome <-chan bool
 }
 
 // TerminalContainerExecHistory reads terminal evidence in the current epoch.
@@ -114,7 +123,7 @@ func validTerminalContainerExecKey(key ManifestBirthKey) bool {
 }
 
 func (p TerminalContainerExec) valid() bool {
-	return p.Birth.valid() && validTerminalContainerExecKey(p.Birth.Key) && p.Exec.Key == p.Birth.Key &&
+	return jwsv1.ValidJTI(string(p.JobUID)) && p.JobUID != p.Birth.Key.PodUID && p.Birth.valid() && validTerminalContainerExecKey(p.Birth.Key) && p.Exec.Key == p.Birth.Key &&
 		p.Exec.valid() && p.LauncherEvent.matches(p.Exec, 1, p.Exec.LauncherExecBootNS) &&
 		p.ApplicationEvent.matches(p.Exec, 2, p.Exec.ApplicationExecBootNS) &&
 		p.LauncherEvent.MountID != p.ApplicationEvent.MountID && p.ExitObservedBootNS >= p.ApplicationEvent.ExecBootNS

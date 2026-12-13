@@ -50,12 +50,12 @@ type enrolledTask struct {
 	launcher, application fileIdentity
 	start, ordinal        uint64
 	exec                  kubeobserve.ContainerExec
-	birth                 kubeobserve.ManifestBirth
+	authorization         kubeobserve.ExecStartAuthorization
 	launcherEvent         execEvent
 	applicationEvent      execEvent
 }
 
-type terminalJournal interface {
+type TerminalJournal interface {
 	kubeobserve.TerminalContainerExecHistory
 	RecordTerminalContainerExec(context.Context, kubeobserve.TerminalContainerExec) error
 }
@@ -63,10 +63,10 @@ type terminalJournal interface {
 type Observer struct {
 	config    Config
 	bootID    string
-	authorize func(context.Context, string, string, kubeobserve.UID) (kubeobserve.ManifestBirth, error)
+	authorize func(context.Context, string, string, kubeobserve.UID) (kubeobserve.ExecStartAuthorization, error)
 	kernel    *kernel
 	listener  *net.UnixListener
-	terminal  terminalJournal
+	terminal  *terminalStream
 
 	mu      sync.Mutex
 	conn    *net.UnixConn
@@ -81,13 +81,13 @@ type Observer struct {
 // authorizer must bind registration to the pending managed Start and return its
 // exact CREATE receipt.
 func Open(ctx context.Context, cfg Config,
-	authorize func(context.Context, string, string, kubeobserve.UID) (kubeobserve.ManifestBirth, error),
-	terminal terminalJournal,
+	authorize func(context.Context, string, string, kubeobserve.UID) (kubeobserve.ExecStartAuthorization, error),
+	terminal TerminalJournal,
 ) (*Observer, error) {
 	if runtime.GOARCH != "amd64" {
 		return nil, errors.New("the exec observer requires Linux amd64")
 	}
-	if os.Geteuid() != 0 || authorize == nil || terminal == nil || !validSocket(cfg.Socket) ||
+	if os.Geteuid() != 0 || authorize == nil || !validSocket(cfg.Socket) ||
 		!absolutePath(cfg.BundleRoot) || !hexDigest.MatchString(cfg.LauncherSHA256) || len(cfg.Applications) == 0 {
 		return nil, errors.New("invalid exec observer configuration")
 	}
@@ -123,7 +123,7 @@ func Open(ctx context.Context, cfg Config,
 		_ = kernel.close()
 		return nil, err
 	}
-	return &Observer{config: cfg, bootID: bootID, authorize: authorize, kernel: kernel, listener: listener, terminal: terminal,
+	return &Observer{config: cfg, bootID: bootID, authorize: authorize, kernel: kernel, listener: listener, terminal: newTerminalStream(terminal),
 		tasks: make(map[uint32]*enrolledTask), byKey: make(map[kubeobserve.ManifestBirthKey]uint32)}, nil
 }
 
@@ -142,6 +142,12 @@ func (o *Observer) Serve(ctx context.Context) error {
 	group.Go(func() error { return o.accept(active) })
 	group.Go(o.collect)
 	group.Go(func() error { return o.reap(active) })
+	if o.terminal != nil {
+		group.Go(func() error {
+			o.terminal.write(active)
+			return nil
+		})
+	}
 	group.Go(func() error {
 		<-active.Done()
 		return o.Close()
@@ -219,7 +225,8 @@ func (o *Observer) register(ctx context.Context, conn *net.UnixConn) error {
 		json.Unmarshal(body[:n], &request) != nil || !request.valid() {
 		return errors.New("invalid workload exec registration")
 	}
-	birth, err := o.authorize(ctx, request.ContainerID, request.SandboxID, request.PodUID)
+	authorization, err := o.authorize(ctx, request.ContainerID, request.SandboxID, request.PodUID)
+	birth := authorization.Birth
 	if err != nil || birth.Key.ContainerID != request.ContainerID || birth.Key.SandboxID != request.SandboxID ||
 		birth.Key.PodUID != request.PodUID || birth.Key.ContainerName != "app" {
 		return errors.New("registration lacks an exact pending CREATE")
@@ -274,7 +281,7 @@ func (o *Observer) register(ctx context.Context, conn *net.UnixConn) error {
 	if err := o.kernel.watch.Update(pid, watch{Start: start}, ebpf.UpdateNoExist); err != nil {
 		return fmt.Errorf("arm workload exec observation: %w", err)
 	}
-	task := &enrolledTask{files: files, launcher: launcher, application: application, start: start, birth: birth,
+	task := &enrolledTask{files: files, launcher: launcher, application: application, start: start, authorization: authorization,
 		exec: kubeobserve.ContainerExec{Key: birth.Key, HostPID: pid, BootID: o.bootID,
 			LauncherSHA256: o.config.LauncherSHA256, ApplicationSHA256: app.SHA256, ProcessStartBootNS: int64(start)}}
 	o.tasks[pid] = task
@@ -347,12 +354,16 @@ func (task *enrolledTask) acceptExec(event execEvent) {
 	case 1:
 		if event.file == task.launcher {
 			task.exec.LauncherExecBootNS = int64(event.at)
-			task.launcherEvent = event
+			if task.authorization.TerminalOutcome != nil {
+				task.launcherEvent = event
+			}
 		}
 	case 2:
 		if event.file == task.application && task.exec.LauncherExecBootNS > 0 && int64(event.at) > task.exec.LauncherExecBootNS {
 			task.exec.ApplicationExecBootNS = int64(event.at)
-			task.applicationEvent = event
+			if task.authorization.TerminalOutcome != nil {
+				task.applicationEvent = event
+			}
 		}
 	}
 }
@@ -419,7 +430,7 @@ func (o *Observer) reapExited() error {
 
 func (o *Observer) sweep() error {
 	for pid, task := range o.tasks {
-		exited, err := task.files.exited()
+		live, err := task.files.alive()
 		if err != nil {
 			o.failure = err
 			return err
@@ -431,7 +442,7 @@ func (o *Observer) sweep() error {
 		}
 		// After a group exit, leave its map entry until the ring tail has
 		// been processed. A new lifetime cannot take over this slot early.
-		if exited && status.Ordinal == task.ordinal {
+		if !live && status.Ordinal == task.ordinal {
 			if err := o.finishExited(pid, task, status); err != nil {
 				o.failure = err
 				return err
