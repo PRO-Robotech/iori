@@ -17,7 +17,7 @@ import (
 
 const (
 	maxJournalBytes = 4 << 20
-	journalVersion  = 2
+	journalVersion  = 3
 )
 
 var (
@@ -47,20 +47,21 @@ func OpenJournal(directory string) (*Journal, error) {
 func (j *Journal) Close() error { return j.lock.Close() }
 
 type journalEntry struct {
-	Version      int       `json:"version"`
-	Binding      string    `json:"binding"`
-	Pair         pair      `json:"pair"`
-	PolicyDigest string    `json:"policyDigest"`
-	NeedsReport  bool      `json:"needsReport"`
-	Activated    bool      `json:"activated"`
-	ClosedAt     time.Time `json:"closedAt"`
-	ExpiresAt    time.Time `json:"expiresAt"`
-	ReportBody   []byte    `json:"reportBody,omitempty"`
-	ReportKey    string    `json:"reportKey,omitempty"`
-	Sequences    []int64   `json:"sequences,omitempty"`
-	Next         int       `json:"next"`
-	Attempted    bool      `json:"attempted"`
-	Done         bool      `json:"done"`
+	Version       int       `json:"version"`
+	Binding       string    `json:"binding"`
+	Pair          pair      `json:"pair"`
+	PolicyDigest  string    `json:"policyDigest"`
+	NeedsReport   bool      `json:"needsReport"`
+	ReportStarted bool      `json:"reportStarted"`
+	Activated     bool      `json:"activated"`
+	ClosedAt      time.Time `json:"closedAt"`
+	ExpiresAt     time.Time `json:"expiresAt"`
+	ReportBody    []byte    `json:"reportBody,omitempty"`
+	ReportKey     string    `json:"reportKey,omitempty"`
+	Sequences     []int64   `json:"sequences,omitempty"`
+	Next          int       `json:"next"`
+	Attempted     bool      `json:"attempted"`
+	Done          bool      `json:"done"`
 }
 
 func (entry *journalEntry) valid(enrollment Enrollment) bool {
@@ -68,13 +69,13 @@ func (entry *journalEntry) valid(enrollment Enrollment) bool {
 	if entry.Version != journalVersion || entry.Binding != enrollment.Binding || !entry.Pair.valid() ||
 		!digestPattern.MatchString(entry.PolicyDigest) || entry.Next < 0 || entry.Next > count ||
 		(entry.Attempted && entry.Next == count) || (entry.Done && entry.Next != count) ||
-		(entry.Activated && !entry.NeedsReport) ||
+		(entry.ReportStarted && !entry.NeedsReport) || (entry.Activated && !entry.ReportStarted) ||
 		(entry.NeedsReport && (entry.Next != 0 || entry.Attempted) && !entry.Activated) {
 		return false
 	}
 	if len(entry.ReportBody) == 0 {
 		return entry.ReportKey == "" && entry.ClosedAt.IsZero() && entry.ExpiresAt.IsZero() &&
-			len(entry.Sequences) == 0 && entry.Next == 0 && !entry.Attempted && !entry.Activated && !entry.Done
+			len(entry.Sequences) == 0 && entry.Next == 0 && !entry.Attempted && !entry.ReportStarted && !entry.Activated && !entry.Done
 	}
 	if entry.ClosedAt.IsZero() || !entry.ExpiresAt.After(entry.ClosedAt) || len(entry.Sequences) != count ||
 		(entry.NeedsReport && !reportKeyPattern.MatchString(entry.ReportKey)) || (!entry.NeedsReport && entry.ReportKey != "") {

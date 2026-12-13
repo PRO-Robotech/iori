@@ -172,6 +172,14 @@ type snapshot struct {
 	policy *ioriv1.TrustedBuildState
 }
 
+func (s snapshot) policyDigest() (string, error) {
+	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(s.policy)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("sha256:%x", sha256.Sum256(raw)), nil
+}
+
 func (c *Controller) readTarget(ctx context.Context, enrollment Enrollment) (snapshot, error) {
 	result, err := c.reader.GetTarget(ctx, enrollment.Address.EnvironmentID)
 	if err != nil {
@@ -228,23 +236,16 @@ func (c *Controller) reconcile(ctx context.Context, enrollment Enrollment) (pair
 		return pair{}, false, err
 	}
 	p := current.pair
-	policyRaw, err := proto.MarshalOptions{Deterministic: true}.Marshal(current.policy)
+	policyDigest, err := current.policyDigest()
 	if err != nil {
 		return p, false, err
 	}
-	policyDigest := fmt.Sprintf("sha256:%x", sha256.Sum256(policyRaw))
 	saved, err := c.journal.load(enrollment)
 	if err != nil {
 		return p, false, err
 	}
 	if saved == nil || saved.Pair != p {
-		// Only a pending assignment, or a later revision of a generation that
-		// this journal confirmed open, may start a new owner barrier.
-		// A superseded cycle may be abandoned only before any owner-open intent.
-		if saved != nil && (!p.advances(saved.Pair) || (!saved.Done && (saved.Next != 0 || saved.Attempted))) {
-			return p, false, errRecoveryRequired
-		}
-		if current.mode == activeMode && (saved == nil || !saved.Done || p.Generation != saved.Pair.Generation) {
+		if !mayBeginCycle(current, saved) {
 			return p, false, errRecoveryRequired
 		}
 		saved = &journalEntry{Version: journalVersion, Binding: enrollment.Binding, Pair: p, PolicyDigest: policyDigest, NeedsReport: current.mode == pendingMode}
@@ -255,11 +256,34 @@ func (c *Controller) reconcile(ctx context.Context, enrollment Enrollment) (pair
 	if saved.PolicyDigest != policyDigest {
 		return p, false, errTargetChanged
 	}
+	active := current
+	active.mode = activeMode
 	if saved.Done {
 		if current.mode != activeMode {
 			return p, false, errRecoveryRequired
 		}
 		return p, false, nil
+	}
+	if saved.Next == len(enrollment.Owners) {
+		err := c.confirmOpen(ctx, enrollment, active, saved)
+		return p, err == nil, err
+	}
+	if len(saved.ReportBody) != 0 && !c.now().Before(saved.ExpiresAt) {
+		if saved.ReportStarted || saved.Next != 0 || saved.Attempted {
+			return p, false, errExpired
+		}
+		// No report or owner opening has crossed a transport boundary. Replace
+		// an expired bundle only against a fresh snapshot of the same mode.
+		if (current.mode == pendingMode) != saved.NeedsReport {
+			return p, false, errRecoveryRequired
+		}
+		if err := c.recheck(ctx, enrollment, current); err != nil {
+			return p, false, err
+		}
+		saved = &journalEntry{Version: journalVersion, Binding: enrollment.Binding, Pair: p, PolicyDigest: policyDigest, NeedsReport: saved.NeedsReport}
+		if err := c.journal.save(enrollment, saved); err != nil {
+			return p, false, err
+		}
 	}
 	if len(saved.ReportBody) == 0 {
 		if (current.mode == pendingMode) != saved.NeedsReport {
@@ -275,10 +299,17 @@ func (c *Controller) reconcile(ctx context.Context, enrollment Enrollment) (pair
 	}
 	openCtx, cancel := context.WithDeadline(ctx, bundle.expiresAt)
 	defer cancel()
-	active := current
-	active.mode = activeMode
 	if saved.NeedsReport && !saved.Activated {
 		if err := c.recheck(openCtx, enrollment, current); err != nil {
+			return p, false, err
+		}
+		if !saved.ReportStarted {
+			saved.ReportStarted = true
+			if err := c.journal.save(enrollment, saved); err != nil {
+				return p, false, err
+			}
+		}
+		if err := openCtx.Err(); err != nil {
 			return p, false, err
 		}
 		op, err := c.reporter.ReportAssignmentBarrier(openCtx, bundle.request, saved.ReportKey)
@@ -324,24 +355,52 @@ func (c *Controller) reconcile(ctx context.Context, enrollment Enrollment) (pair
 			return p, false, err
 		}
 	}
-	// Recheck the whole vector after the final owner. Readbacks are separate
-	// from opening and never repeat a physical transition.
+	err = c.confirmOpen(ctx, enrollment, active, saved)
+	return p, err == nil, err
+}
+
+func mayBeginCycle(current snapshot, saved *journalEntry) bool {
+	if saved == nil {
+		return current.mode == pendingMode
+	}
+	if !current.pair.advances(saved.Pair) {
+		return false
+	}
+	if current.mode == activeMode {
+		// An active generation needs this journal's completed predecessor.
+		return saved.Done && current.pair.Generation == saved.Pair.Generation
+	}
+	if current.pair.Generation > saved.Pair.Generation {
+		// Iori authorized a successor generation. Owners close and drain using
+		// that new pair, regardless of the older generation's partial open.
+		return true
+	}
+	// An updated revision can replace a pending cycle before its report or
+	// any owner opening was attempted. Keep unresolved submitted reports.
+	return saved.NeedsReport && !saved.ReportStarted && !saved.Done && saved.Next == 0 && !saved.Attempted
+}
+
+func (c *Controller) confirmOpen(ctx context.Context, enrollment Enrollment, active snapshot, saved *journalEntry) error {
+	if err := c.recheck(ctx, enrollment, active); err != nil {
+		return err
+	}
+	// Confirm the complete vector by exact active-pair readback. These owners
+	// report current open state, and their readbacks do not spend a proof.
+	// In particular, a restart can confirm an already opened vector after
+	// the barrier expired without issuing any new gate transition.
 	for _, owner := range enrollment.Owners {
-		if err := owner.readOpen(openCtx, p); err != nil {
-			return p, false, err
+		if err := owner.readOpen(ctx, active.pair); err != nil {
+			return err
 		}
 	}
-	if err := c.recheck(openCtx, enrollment, active); err != nil {
-		return p, false, err
+	if err := c.recheck(ctx, enrollment, active); err != nil {
+		return err
 	}
-	if openCtx.Err() != nil {
-		return p, false, openCtx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	saved.Done = true
-	if err := c.journal.save(enrollment, saved); err != nil {
-		return p, false, err
-	}
-	return p, true, nil
+	return c.journal.save(enrollment, saved)
 }
 
 func (c *Controller) collect(ctx context.Context, enrollment Enrollment, current snapshot, entry *journalEntry) error {

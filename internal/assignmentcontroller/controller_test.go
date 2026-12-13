@@ -129,18 +129,19 @@ func TestAssignmentControllerRejectsDriftAndExpiredRecovery(t *testing.T) {
 }
 
 type fixture struct {
-	t           *testing.T
-	enrollment  Enrollment
-	verifier    *fenceproof.Verifier
-	controller  *Controller
-	directory   string
-	journal     *Journal
-	live        *ioriv1.ControllerTarget
-	owners      []*fakeOwner
-	reports     [][]byte
-	keys        []string
-	loseReport  bool
-	driftReport bool
+	t                *testing.T
+	enrollment       Enrollment
+	verifier         *fenceproof.Verifier
+	controller       *Controller
+	directory        string
+	journal          *Journal
+	live             *ioriv1.ControllerTarget
+	owners           []*fakeOwner
+	reports          [][]byte
+	keys             []string
+	loseReport       bool
+	loseBeforeCommit bool
+	driftReport      bool
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -167,7 +168,7 @@ func newFixture(t *testing.T) *fixture {
 		}
 		scope := ownercontrol.Scope{InstallationID: "installed", ControllerID: "controller-1", Address: f.enrollment.Address, Target: target}
 		owner := &fakeOwner{t: t, target: target, signer: signer, addr: f.enrollment.Address, scope: scope,
-			ready: time.Now().UTC().Truncate(time.Millisecond).Add(-time.Second)}
+			ready: time.Now().UTC().Truncate(time.Millisecond).Add(-time.Second), now: time.Now}
 		f.owners = append(f.owners, owner)
 		f.enrollment.Owners = append(f.enrollment.Owners, Owner{Scope: scope, Transport: owner})
 		keys = append(keys, fenceproof.TrustedKey{Issuer: target.TargetID, KeyID: "key", Scopes: scopes, PublicKey: pub})
@@ -260,11 +261,15 @@ func (f *fixture) ReportAssignmentBarrier(_ context.Context, request *ioriv1.Rep
 		f.t.Fatalf("report reached transport without durable state: %v", err)
 	}
 	body, err := proto.MarshalOptions{Deterministic: true}.Marshal(request)
-	if err != nil || !bytes.Equal(body, saved.ReportBody) || key != saved.ReportKey || key == "" {
+	if err != nil || !saved.ReportStarted || !bytes.Equal(body, saved.ReportBody) || key != saved.ReportKey || key == "" {
 		f.t.Fatal("report was not persisted exactly before transport")
 	}
 	f.reports = append(f.reports, body)
 	f.keys = append(f.keys, key)
+	if f.loseBeforeCommit {
+		f.loseBeforeCommit = false
+		return nil, errTransportLost
+	}
 	f.live.Target.Mode = activeMode
 	if f.loseReport {
 		f.loseReport = false
@@ -295,6 +300,9 @@ type fakeOwner struct {
 	closeWrites, openWrites int
 	actions                 []string
 	loseOpen                bool
+	now                     func() time.Time
+	readOpens               int
+	failReadOpen            int
 	driftPrepare            bool
 	wrongProofAddress       bool
 }
@@ -359,8 +367,10 @@ func (f *fakeOwner) PostStatus(_ context.Context, raw []byte) ([]byte, int, erro
 		}
 		return progressReply()
 	case "close", "close-gate":
-		f.pair, f.open = *request.Pair, false
-		f.closeWrites++
+		if f.pair != *request.Pair {
+			f.pair, f.open = *request.Pair, false
+			f.closeWrites++
+		}
 		return gateReply()
 	case "pending":
 		if f.closeWrites > 1 {
@@ -386,7 +396,7 @@ func (f *fakeOwner) PostStatus(_ context.Context, raw []byte) ([]byte, int, erro
 		return reply("measurement", routeMeasurement{ClosedAt: stamp, EvidenceRef: ref})
 	case "measure_closed":
 		return reply("measurement", jobMeasurement{ReadyAt: stamp,
-			MeasuredAt: time.Now().UTC().Truncate(time.Millisecond).Format(ownerTimeLayout), EvidenceRef: ref})
+			MeasuredAt: f.now().UTC().Truncate(time.Millisecond).Format(ownerTimeLayout), EvidenceRef: ref})
 	case "attest", "attest-closed", "attest_closed":
 		observed, ok := parseOwnerTime(request.ObservedAt)
 		if !ok || request.Pair == nil || *request.Pair != f.pair {
@@ -396,7 +406,7 @@ func (f *fakeOwner) PostStatus(_ context.Context, raw []byte) ([]byte, int, erro
 		if f.wrongProofAddress {
 			addr.EnvironmentID = "ien-00000000000000002"
 		}
-		signed, err := f.signer.Sign(time.Now(), fenceproof.Attempt{Address: addr, Generation: f.pair.Generation,
+		signed, err := f.signer.Sign(f.now(), fenceproof.Attempt{Address: addr, Generation: f.pair.Generation,
 			Revision: f.pair.Revision, TargetsDigest: f.pair.Digest, RequestedAt: f.ready,
 			ObservedAt: observed, Kind: f.target.Kind, TargetID: f.target.TargetID,
 			Mechanism: "fenced_at_owner", EvidenceRef: ref})
@@ -425,6 +435,10 @@ func (f *fakeOwner) PostStatus(_ context.Context, raw []byte) ([]byte, int, erro
 		}
 		return gateReply()
 	case "read-open", "read_open":
+		f.readOpens++
+		if f.readOpens == f.failReadOpen {
+			return nil, 0, errTransportLost
+		}
 		if !f.open {
 			return nil, http.StatusConflict, nil
 		}
@@ -432,4 +446,108 @@ func (f *fakeOwner) PostStatus(_ context.Context, raw []byte) ([]byte, int, erro
 	default:
 		return nil, 0, fmt.Errorf("unexpected owner action %s", request.Action)
 	}
+}
+
+func TestAssignmentControllerConfirmsCompletedVectorAfterBarrierExpiry(t *testing.T) {
+	f := newFixture(t)
+	// Job reads back once during open. Fail the separate final verification
+	// after all three owners' confirmed openings have been persisted.
+	f.owners[0].failReadOpen = 2
+	f.poll(errTransportLost)
+	saved, err := f.journal.load(f.enrollment)
+	if err != nil || saved == nil || saved.Done || saved.Next != len(f.owners) {
+		t.Fatalf("waiting for durable completion confirmation: %+v, %v", saved, err)
+	}
+	f.restart()
+	f.controller.now = func() time.Time { return time.Now().Add(6 * time.Minute) }
+	f.owners[1].open = false
+	var events []Event
+	f.controller.Poll(t.Context(), func(event Event) { events = append(events, event) })
+	if len(events) != 1 || events[0].Err == nil || !strings.Contains(events[0].Err.Error(), "read-open: HTTP 409") {
+		t.Fatalf("closed gate did not block completion: %+v", events)
+	}
+	saved, err = f.journal.load(f.enrollment)
+	if err != nil || saved == nil || saved.Done {
+		t.Fatalf("closed gate was treated as completion: %+v, %v", saved, err)
+	}
+	f.owners[1].open = true
+	f.poll(nil)
+	for _, owner := range f.owners {
+		if owner.closeWrites != 1 || owner.openWrites != 1 {
+			t.Fatalf("%s mutated after proof expiry", owner.target.Kind)
+		}
+	}
+	if len(f.reports) != 1 {
+		t.Fatal("completed readback repeated assignment activation")
+	}
+}
+
+func TestAssignmentControllerResolvesExpiredPendingAndSupersededIntents(t *testing.T) {
+	t.Run("unsubmitted pending bundle can renew", func(t *testing.T) {
+		f := newFixture(t)
+		historical := time.Now().UTC().Add(-10 * time.Minute)
+		f.controller.now = func() time.Time { return historical }
+		for _, owner := range f.owners {
+			owner.now = f.controller.now
+			owner.ready = historical.Truncate(time.Millisecond).Add(-time.Second)
+		}
+		current, err := f.controller.readTarget(t.Context(), f.enrollment)
+		if err != nil {
+			t.Fatal(err)
+		}
+		digest, err := current.policyDigest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := &journalEntry{Version: journalVersion, Binding: f.enrollment.Binding, Pair: current.pair,
+			PolicyDigest: digest, NeedsReport: true}
+		if err := f.controller.collect(t.Context(), f.enrollment, current, old); err != nil {
+			t.Fatal(err)
+		}
+		f.restart()
+		for _, owner := range f.owners {
+			owner.now = time.Now
+		}
+		f.poll(nil)
+		if len(f.reports) != 1 || bytes.Equal(f.reports[0], old.ReportBody) || f.keys[0] == old.ReportKey {
+			t.Fatal("expired unsubmitted evidence was used")
+		}
+	})
+	t.Run("same-pair attempted report stays immutable", func(t *testing.T) {
+		f := newFixture(t)
+		f.loseBeforeCommit = true
+		f.poll(errTransportLost)
+		f.restart()
+		f.controller.now = func() time.Time { return time.Now().Add(6 * time.Minute) }
+		f.poll(errExpired)
+		saved, err := f.journal.load(f.enrollment)
+		if err != nil || saved == nil || !saved.ReportStarted || len(f.reports) != 1 ||
+			saved.ReportKey != f.keys[0] || !bytes.Equal(saved.ReportBody, f.reports[0]) {
+			t.Fatalf("expired attempt was replaced: %+v, %v", saved, err)
+		}
+		for _, owner := range f.owners {
+			if owner.openWrites != 0 {
+				t.Fatalf("%s opened without confirmed activation", owner.target.Kind)
+			}
+		}
+	})
+	t.Run("fresh greater generation closes and drains the older partial open", func(t *testing.T) {
+		f := newFixture(t)
+		f.owners[1].loseOpen = true
+		f.poll(errTransportLost)
+		f.restart()
+		f.controller.now = func() time.Time { return time.Now().Add(6 * time.Minute) }
+		f.poll(errExpired)
+		f.controller.now = time.Now
+		f.setTarget(pendingMode, 2, 2)
+		f.poll(nil)
+		if len(f.reports) != 2 || f.keys[0] == f.keys[1] {
+			t.Fatal("successor did not submit its own assignment barrier")
+		}
+		for _, owner := range f.owners {
+			if owner.closeWrites != 2 || !owner.open || owner.pair.Generation != 2 {
+				t.Fatalf("%s did not close and open under the successor: %+v", owner.target.Kind, owner)
+			}
+		}
+	})
 }
