@@ -71,12 +71,45 @@ func TestInitialPoolResolutionRequiresScopedExactIntent(t *testing.T) {
 	}
 }
 
+func TestSuccessorPoolResolutionUsesTheOriginalExpectedEdge(t *testing.T) {
+	command := routeledger.VerifiedPoolCommand{CommandID: "successor-attempt", ExpectedEdgeVersion: 9,
+		Selection: routeledger.PoolSelection{ObservedAt: testTime, InstanceIDs: []string{"pod-b"}}}
+	intent, err := routeledger.VerifiedPoolIntentDigest(testScope, testFence, command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := `,"expectedEdgeVersion":"9","commandId":"successor-attempt","observedAt":` + testObservation +
+		`,"instanceIds":["pod-b"],"intentDigest":"` + intent + `"`
+	scope := ownercontrol.Scope{InstallationID: testScope.InstallationID, ControllerID: testFence.ControllerID,
+		Address: fenceproof.Address(testScope.Address), Target: store.FenceTarget{Kind: "routes", TargetID: testScope.TargetID}}
+	body, err := ownercontrol.Wrap(scope, json.RawMessage(packet(resolvePublishPool, fields)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := &poolResolutionStub{rolloutStub: newRolloutStub(),
+		result: routeledger.PoolResolution{State: routeledger.PoolApplied, CommandID: command.CommandID, IntentDigest: intent, EdgeVersion: 10}}
+	handler := rolloutHandler(t, owner, true)
+	setPath := func(r *http.Request) { r.URL.Path = ownercontrol.Path }
+	w := post(handler, testTLS(t, testPeer), string(body), setPath)
+	payload, err := ownercontrol.Unwrap(w.Body.Bytes(), scope)
+	var reply response
+	if w.Code != http.StatusOK || err != nil || json.Unmarshal(payload, &reply) != nil ||
+		reply.Resolution == nil || reply.Resolution.EdgeVersion != 10 || len(owner.calls) != 1 || owner.calls[0].fence != testFence {
+		t.Fatalf("successor resolution = %d %s (%v)", w.Code, w.Body, err)
+	}
+	owner.result.EdgeVersion++
+	w = post(handler, testTLS(t, testPeer), string(body), setPath)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("accepted a receipt at a later live edge: %d %s", w.Code, w.Body)
+	}
+}
+
 type poolResolutionStub struct {
 	*rolloutStub
 	result routeledger.PoolResolution
 }
 
-func (s *poolResolutionStub) ResolveInitialPool(_ context.Context, fence routeledger.Fence, _ routeledger.VerifiedPoolCommand, _ string) (routeledger.PoolResolution, error) {
+func (s *poolResolutionStub) ResolvePoolPublication(_ context.Context, fence routeledger.Fence, _ routeledger.VerifiedPoolCommand, _ string) (routeledger.PoolResolution, error) {
 	s.calls = append(s.calls, rolloutCall{action: resolvePublishPool, fence: fence})
 	return s.result, nil
 }

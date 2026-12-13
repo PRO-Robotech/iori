@@ -9,11 +9,11 @@ import (
 	"github.com/PRO-Robotech/iori/internal/routeledger"
 )
 
-type initialPoolResolver interface {
-	ResolveInitialPool(context.Context, routeledger.Fence, routeledger.VerifiedPoolCommand, string) (routeledger.PoolResolution, error)
+type poolPublicationResolver interface {
+	ResolvePoolPublication(context.Context, routeledger.Fence, routeledger.VerifiedPoolCommand, string) (routeledger.PoolResolution, error)
 }
 
-var _ initialPoolResolver = (*routeledger.FenceOwner)(nil)
+var _ poolPublicationResolver = (*routeledger.FenceOwner)(nil)
 
 type poolResolutionWire struct {
 	State        routeledger.PoolResolutionState `json:"state"`
@@ -23,8 +23,8 @@ type poolResolutionWire struct {
 	ExpiredAt    string                          `json:"expiredUnappliedAt,omitempty"`
 }
 
-func (h *handler) resolveInitialPool(ctx context.Context, fence routeledger.Fence, r request) (*poolResolutionWire, error) {
-	owner, ok := h.rollout.(initialPoolResolver)
+func (h *handler) resolvePoolPublication(ctx context.Context, fence routeledger.Fence, r request) (*poolResolutionWire, error) {
+	owner, ok := h.rollout.(poolPublicationResolver)
 	if !ok {
 		return nil, routeledger.ErrInvalid
 	}
@@ -34,7 +34,7 @@ func (h *handler) resolveInitialPool(ctx context.Context, fence routeledger.Fenc
 	if err != nil || intent != r.intentDigest {
 		return nil, routeledger.ErrConflict
 	}
-	resolution, err := owner.ResolveInitialPool(ctx, fence, command, intent)
+	resolution, err := owner.ResolvePoolPublication(ctx, fence, command, intent)
 	if err != nil {
 		return nil, err
 	}

@@ -145,6 +145,17 @@ func (j *Journal) routedPath(b installedRoutedBootstrap) string {
 }
 
 func (j *Journal) loadRouted(b installedRoutedBootstrap, intent routedIntent) (*routedEntry, error) {
+	entry, err := j.readRouted(b)
+	if err != nil || entry == nil {
+		return entry, err
+	}
+	if entry.Intent != intent {
+		return nil, errRecoveryRequired
+	}
+	return entry, nil
+}
+
+func (j *Journal) readRouted(b installedRoutedBootstrap) (*routedEntry, error) {
 	path := j.routedPath(b)
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -156,7 +167,7 @@ func (j *Journal) loadRouted(b installedRoutedBootstrap, intent routedIntent) (*
 		return nil, errJournal
 	}
 	var entry routedEntry
-	if json.Unmarshal(raw, &entry) != nil || !entry.valid() || entry.Intent != intent {
+	if json.Unmarshal(raw, &entry) != nil || !entry.valid() || entry.Intent.Binding != b.binding {
 		return nil, errRecoveryRequired
 	}
 	encoded, err := json.Marshal(&entry)

@@ -57,9 +57,25 @@ func (j *Journal) reconcileRoutedBootstrap(ctx context.Context, target *ioriv1.C
 	}
 	j.routed.Lock()
 	defer j.routed.Unlock()
-	entry, err := j.loadRouted(b, intent)
+	entry, err := j.readRouted(b)
 	if err != nil {
 		return err
+	}
+	if entry != nil && entry.Intent != intent {
+		if entry.Phase != publishedRoutedPool || !intent.Pair.advances(entry.Intent.Pair) {
+			return errRecoveryRequired
+		}
+		// Bootstrap remains complete after the active assignment advances.
+		// Protected readback is still required. A successor's rollout is
+		// not a retry of the first publication.
+		progress, err := b.readRollout(ctx, intent.Pair)
+		if err != nil {
+			return err
+		}
+		if !b.confirmedServingPool(progress, *entry) {
+			return errRoutedState
+		}
+		return nil
 	}
 	if entry == nil {
 		entry = &routedEntry{Intent: intent, Phase: enableRoutedSlots}
@@ -83,15 +99,18 @@ func (j *Journal) advanceRoutedBootstrap(ctx context.Context, enrollment Enrollm
 	if err != nil {
 		return err
 	}
-	if entry.Phase >= attemptedRoutedPool && b.hasPublished(progress, *entry) {
-		if entry.Phase == publishedRoutedPool {
-			return nil
+	if entry.Phase == publishedRoutedPool {
+		if !b.confirmedServingPool(progress, *entry) {
+			return errRoutedState
 		}
-		// The readback identifies the current command. Resolve checks its
-		// durable receipt against the complete frozen payload.
+		return nil
+	}
+	if entry.Phase == attemptedRoutedPool && b.confirmedServingPool(progress, *entry) {
+		// A live pool can outlast the publisher's response. Independently
+		// resolve the original command, even if a later publication serves.
 		return j.resolveRoutedPool(ctx, b, entry, false)
 	}
-	if entry.Phase == publishedRoutedPool || !b.emptyPool(progress) {
+	if !b.emptyPool(progress) {
 		return errRoutedState
 	}
 	slot := progress.Slots[b.chosen].routedSlot
@@ -209,7 +228,7 @@ func (j *Journal) confirmRoutedPublication(ctx context.Context, b installedRoute
 	if err != nil {
 		return err
 	}
-	if !b.hasPublished(progress, *entry) {
+	if !b.confirmedServingPool(progress, *entry) {
 		return errRoutedState
 	}
 	entry.Phase = publishedRoutedPool
@@ -217,14 +236,24 @@ func (j *Journal) confirmRoutedPublication(ctx context.Context, b installedRoute
 }
 
 func (b installedRoutedBootstrap) emptyPool(progress rolloutProgress) bool {
-	selected := progress.Slots[b.chosen]
-	return progress.EdgeVersion == initialEdgeVersion && progress.PoolCommandID == "" && !*selected.Accepting && selected.InFlight == 0
+	selected, other := progress.Slots[b.chosen], progress.Slots[1-b.chosen]
+	return progress.EdgeVersion == initialEdgeVersion && progress.PoolCommandID == "" &&
+		!*selected.Accepting && selected.InFlight == 0 && other.virgin() && !*other.Accepting && other.InFlight == 0
 }
 
-func (b installedRoutedBootstrap) hasPublished(progress rolloutProgress, entry routedEntry) bool {
+// confirmedServingPool checks current owner state against the first
+// publication. A later command is a distinct pool, not a receipt for this one.
+func (b installedRoutedBootstrap) confirmedServingPool(progress rolloutProgress, entry routedEntry) bool {
+	if entry.Pool == nil || progress.PoolCommandID == "" {
+		return false
+	}
+	publicationEdge := entry.Pool.ExpectedEdge + 1
+	if progress.PoolCommandID != entry.Pool.CommandID {
+		return progress.EdgeVersion > publicationEdge
+	}
 	selected := progress.Slots[b.chosen]
-	return entry.Pool != nil && progress.EdgeVersion == entry.Pool.ExpectedEdge+1 && progress.PoolCommandID == entry.Pool.CommandID &&
-		*selected.Accepting && selected.Result == routeledger.SlotApplied && selected.matches(b.Slots[b.chosen], b.edit(entry))
+	return progress.EdgeVersion >= publicationEdge && *selected.Accepting &&
+		selected.Result == routeledger.SlotApplied && selected.matches(b.Slots[b.chosen], b.edit(entry))
 }
 
 func (b installedRoutedBootstrap) edit(e routedEntry) routedSlotEdit {

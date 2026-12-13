@@ -28,14 +28,14 @@ type PoolResolution struct {
 	ExpiredAt    time.Time
 }
 
-// ResolveInitialPool resolves an exact, potentially submitted first pool.
+// ResolvePoolPublication resolves an exact, potentially submitted pool publication.
 // The route lock serializes this operation with the publisher's final CAS.
 // A negative receipt occupies the same immutable command key as success.
-func (o *FenceOwner) ResolveInitialPool(ctx context.Context, fence Fence, command VerifiedPoolCommand, expectedIntent string) (PoolResolution, error) {
+func (o *FenceOwner) ResolvePoolPublication(ctx context.Context, fence Fence, command VerifiedPoolCommand, expectedIntent string) (PoolResolution, error) {
 	if err := o.validate(fence); err != nil {
 		return PoolResolution{}, err
 	}
-	if command.ExpectedEdgeVersion != 1 || command.RemovedAtRevision != 0 || !digestPattern.MatchString(expectedIntent) {
+	if command.ExpectedEdgeVersion < 1 || command.RemovedAtRevision != 0 || !digestPattern.MatchString(expectedIntent) {
 		return PoolResolution{}, ErrInvalid
 	}
 	selection, _, intent, err := verifiedPoolIntent(o.config.Scope, fence, command)
@@ -72,10 +72,6 @@ func (o *FenceOwner) ResolveInitialPool(ctx context.Context, fence Fence, comman
 			result.State, result.EdgeVersion = PoolApplied, *receipt.version
 			return result, nil
 		}
-		if state.EdgeVersion != command.ExpectedEdgeVersion || len(state.pool) != 0 ||
-			state.poolCommandID != nil || state.RemovedAtRevision != 0 {
-			return PoolResolution{}, ErrStale
-		}
 		result.State = PoolExpiredUnapplied
 		if receipt.expiredAt != nil {
 			if receipt.expiredAt.Before(expires) {
@@ -84,6 +80,21 @@ func (o *FenceOwner) ResolveInitialPool(ctx context.Context, fence Fence, comman
 			result.ExpiredAt = receipt.expiredAt.UTC()
 			return result, nil
 		}
+		if state.RemovedAtRevision != 0 || state.EdgeVersion < command.ExpectedEdgeVersion {
+			return PoolResolution{}, ErrStale
+		}
+		if command.ExpectedEdgeVersion == 1 {
+			// Keep the initial publication's virgin route requirement.
+			if state.EdgeVersion != 1 || len(state.pool) != 0 || state.poolCommandID != nil {
+				return PoolResolution{}, ErrStale
+			}
+		} else if len(state.pool) == 0 || state.poolCommandID == nil {
+			// A successor needs an existing publication in the guarded layout.
+			return PoolResolution{}, ErrStale
+		}
+		// A later edge version can include a drain-only advance. Under this
+		// lock, an absent receipt and expiry exclude a former or future CAS
+		// for this exact key. The serving pool and its version are untouched.
 		const seal = `WITH measured AS MATERIALIZED (SELECT pg_catalog.clock_timestamp() AS at)
 			INSERT INTO iori_route.commands (scope_key, command_id, intent_digest, expired_unapplied_at)
 			SELECT $1, $2, $3, at FROM measured WHERE at >= $4::timestamptz

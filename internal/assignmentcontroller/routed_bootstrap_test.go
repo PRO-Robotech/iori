@@ -178,6 +178,77 @@ func TestRoutedBootstrapRequiresTheExactPoolReceiptDuringReplay(t *testing.T) {
 	}
 }
 
+func TestRoutedBootstrapRecoversOriginalReceiptAfterEdgeAdvance(t *testing.T) {
+	f := newRoutedFixture(t)
+	f.lose = "publish-pool"
+	f.poll(errTransportLost)
+	f.edge++
+	f.restart()
+	f.pollQuietly()
+	if f.committedPhase() != publishedRoutedPool || len(f.publishBodies) != 1 ||
+		len(f.resolveBodies) != 1 || f.sampleCalls != 1 || f.dispatches != 1 {
+		t.Fatal("a newer live edge prevented exact receipt recovery or repeated an effect")
+	}
+}
+
+func TestRoutedBootstrapSeparatesItsReceiptFromTheLiveSuccessor(t *testing.T) {
+	f := newRoutedFixture(t)
+	f.lose = "publish-pool"
+	f.poll(errTransportLost)
+	original := f.pool
+	f.pool, f.edge = "successor-pool-command", 3
+	*f.slot().Accepting = false
+	standby := &f.slots[1]
+	standby.Epoch = 1
+	standby.Edit = &routedSlotEdit{Pair: f.slot().Edit.Pair, ControllerID: f.slot().Edit.ControllerID,
+		CommandID: "successor-workload-command", ChangeDigest: testWorkloadDigest("d")}
+	standby.Result, standby.SettledAt = routeledger.SlotApplied, f.slot().SettledAt
+	*standby.Accepting = true
+
+	// A trusted live successor alone does not prove the original attempt.
+	f.skipPublish = true
+	f.restart()
+	f.poll(errRoutedPoolUnknown)
+	if f.committedPhase() != attemptedRoutedPool || len(f.resolveBodies) != 1 {
+		t.Fatal("adopted the successor as the original receipt")
+	}
+	f.skipPublish = false
+	f.restart()
+	f.pollQuietly()
+	b, _, err := selectRoutedBootstrap(f.live, f.enrollment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := f.journal.readRouted(b)
+	if err != nil || entry == nil || entry.Phase != publishedRoutedPool || entry.Pool.CommandID != original ||
+		f.pool == original || len(f.publishBodies) != 1 || len(f.resolveBodies) != 2 ||
+		f.sampleCalls != 1 || f.dispatches != 1 {
+		t.Fatalf("recovery replaced the original operation or the current pool: %+v (%v)", entry, err)
+	}
+	f.restart()
+	f.pollQuietly()
+	if len(f.publishBodies) != 1 || len(f.resolveBodies) != 2 {
+		t.Fatal("confirmed bootstrap tried to republish over the successor")
+	}
+}
+
+func TestRoutedBootstrapReadsInheritedPoolAfterRevisionAdvances(t *testing.T) {
+	f := newRoutedFixture(t)
+	f.poll(nil)
+	before := f.pool
+	f.live.Target.Revision = proto.Int64(3)
+	f.live.Current.Revision = 3
+	f.restart()
+	f.poll(nil)
+	if f.pool != before || len(f.publishBodies) != 1 || f.sampleCalls != 1 || f.dispatches != 1 ||
+		f.owners[1].pair.Revision != 3 || f.slot().Edit.Pair.Revision != 2 {
+		t.Fatal("a new revision reset the original bootstrap or restaged the serving slot")
+	}
+	f.slot().Edit.ControllerID = "different-controller"
+	f.restart()
+	f.poll(errOwnerResponse)
+}
+
 func TestRoutedBootstrapChecksBothPhysicalPinsBeforeEnabling(t *testing.T) {
 	f := newRoutedFixture(t)
 	f.slots[1].DeploymentUID = "miswired-standby"
@@ -199,6 +270,7 @@ type routedFixture struct {
 	slots             []rolloutSlot
 	edge              int64
 	pool              string
+	appliedPool       string
 	registered        bool
 	lose              string
 	pending           bool
@@ -316,6 +388,7 @@ func (f *routedFixture) routeControl(ctx context.Context, raw []byte) ([]byte, i
 		}
 		if !f.skipPublish {
 			f.pool, f.edge = request.CommandID, 2
+			f.appliedPool = request.CommandID
 			*f.slot().Accepting = true
 		}
 		if f.lose == "" && f.skipPublish {
@@ -333,7 +406,7 @@ func (f *routedFixture) routeControl(ctx context.Context, raw []byte) ([]byte, i
 			f.t.Fatalf("resolution changed its original packet: %+v", request)
 		}
 		resolution := routedPoolResolution{CommandID: request.CommandID, IntentDigest: request.IntentDigest}
-		if f.pool == request.CommandID && !f.skipPublish {
+		if f.appliedPool == request.CommandID && !f.skipPublish {
 			resolution.State, resolution.EdgeVersion = routeledger.PoolApplied, 2
 		} else if f.sealExpired {
 			f.sealedID = request.CommandID

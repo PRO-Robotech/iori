@@ -135,7 +135,7 @@ func (r *request) decodePoolChange(fields jsonFields) bool {
 	if r.action == restorePool || r.action == resolvePublishPool {
 		required++
 	}
-	if r.action == resolvePublishPool && (r.expectedEdgeVersion != 1 || !fields.decode("intentDigest", &r.intentDigest) ||
+	if r.action == resolvePublishPool && (!fields.decode("intentDigest", &r.intentDigest) ||
 		!digestPattern.MatchString(r.intentDigest)) {
 		return false
 	}
