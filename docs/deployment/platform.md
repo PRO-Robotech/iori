@@ -139,6 +139,8 @@ python3 scripts/open-release-archive.py "$IORI_ARCHIVE" "$IORI_BUNDLE" \
 
 Пакет v26 включает `contracts/job-fence-dispatch.sql`. Контракт фиксирует точный `Audit-ID` одноразового запроса Job fence в той же записи PostgreSQL, которая выдаёт право отправки. [Установка и обновление владельца Job](job-effect-owner.md)
 
+Пакет v27 добавляет `contracts/job-pod-attempts.sql`. `release.json` и `SHA256SUMS` закрепляют точные байты SQL в подписанной описи выпуска. Новый контракт входит в пакет с тем же набором исполняемых компонентов. Регистрация попыток Pod включается после согласованной установки webhook и подтверждения активации через WAL. [Активация регистрации попыток Pod](job-effect-owner.md#включить-регистрацию-попыток-pod)
+
 Начиная с v4 пакеты включают `contracts/kaname-installation.iam.yaml` для начальной доставки и `contracts/kaname-catalog.iam.yaml` для Plan/Apply. Начиная с v5 они включают `contracts/workload-readback.sql` для отдельной базы истории workload, с v7 — `bin/iori-launch`, с v8 — OCI `iori-launch-init`. Проверяющий сверяет байты внутри init-образа с `bin/iori-launch` и точку входа с `/iori-launch --install`. Пакет v9 добавляет OCI `iori-launch-admission`, v10 добавляет OCI `iori-workload-plan-owner` и `contracts/workload-plans.sql`. Для ранее собранного пакета без манифестов Kaname возьмите их из точной исходной редакции и проверьте по паспорту установки. [Манифесты Kaname](../../deploy/kaname/README.md) · [Установка webhook launcher](launcher-admission.md)
 
 ### Проверить подписанные материалы выпуска
@@ -1033,7 +1035,7 @@ python3 scripts/render-release-components.py vault-projection-reconcile \
 
 ### Подготовить внешний журнал Job
 
-Начиная с v12 пакет включает `iori-job-effect-owner`, `contracts/job-ledger.sql` и `contracts/job-outcomes.sql`. Для v26 добавляется `contracts/job-fence-dispatch.sql`. Порядок применения контрактов, конфигурация mTLS и регистрация webhook описаны в инструкции. [Установка владельца Job](job-effect-owner.md)
+Начиная с v12 пакет включает `iori-job-effect-owner`, `contracts/job-ledger.sql` и `contracts/job-outcomes.sql`. В v26 добавлен `contracts/job-fence-dispatch.sql`, в v27 добавлен `contracts/job-pod-attempts.sql`. [Порядок применения контрактов, настройка mTLS и регистрация webhook](job-effect-owner.md)
 
 Для изолированной проверки журнала создайте отдельную PostgreSQL-базу UTF-8 с тем же типом подтверждения WAL, который применяет владелец эффектов. Администратор создаёт `iori_job_ledger_runtime` как ограниченную `NOLOGIN`-роль, выдаёт её отдельному login и разрешает вызов `pg_catalog.pg_control_system()` для снятия границы WAL. От имени владельца схемы примените SQL-файлы из проверенного пакета в порядке, указанном в инструкции владельца Job. Исполнитель подключается к primary под runtime-ролью с проверкой TLS. Резерв и закрытие имени между контроллерами должны использовать один этот журнал, включая предыдущие поколения. [Порядок применения SQL](job-effect-owner.md#подготовить-хранение-и-удостоверения)
 

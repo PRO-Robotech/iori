@@ -55,6 +55,7 @@ JOB_CONTRACTS = {
 JOB_PLANS_CONTRACT = "contracts/job-plans.sql"
 JOB_ISSUANCE_CONTRACT = "contracts/job-issuance.sql"
 JOB_FENCE_DISPATCH_CONTRACT = "contracts/job-fence-dispatch.sql"
+JOB_POD_ATTEMPTS_CONTRACT = "contracts/job-pod-attempts.sql"
 WORKLOAD_CONTRACT = "contracts/workload-readback.sql"
 WORKLOAD_PLANS_CONTRACT = "contracts/workload-plans.sql"
 WORKLOAD_FENCE_CONTRACT = "contracts/workload-fence.sql"
@@ -142,7 +143,15 @@ class ReleaseComponentsTest(unittest.TestCase):
             contract = self.metadata["contracts"].pop(name)
             (self.bundle / contract["path"]).unlink()
 
+    def downgrade_to_v26(self):
+        del self.metadata["contracts"]["jobPodAttempts"]
+        (self.bundle / JOB_POD_ATTEMPTS_CONTRACT).unlink()
+        self.metadata["version"] = 26
+        self.update_bundle()
+
     def downgrade_to_v25(self):
+        if "jobPodAttempts" in self.metadata["contracts"]:
+            self.downgrade_to_v26()
         del self.metadata["contracts"]["jobFenceDispatch"]
         (self.bundle / JOB_FENCE_DISPATCH_CONTRACT).unlink()
         self.metadata["version"] = 25
@@ -679,6 +688,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_requires_and_verifies_contract(JOB_ISSUANCE_CONTRACT, "jobIssuance")
 
     def test_v26_requires_and_verifies_job_fence_dispatch_contract(self):
+        self.downgrade_to_v26()
         self.assertEqual(self.metadata["version"], 26)
         self.assert_verified_image_and_database_contract(
             JOB_EFFECT_OWNER, JOB_FENCE_DISPATCH_CONTRACT,
@@ -687,9 +697,26 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_requires_and_verifies_contract(JOB_FENCE_DISPATCH_CONTRACT, "jobFenceDispatch")
 
     def test_v25_rejects_v26_job_fence_dispatch_contract(self):
+        self.downgrade_to_v26()
         self.metadata["version"] = 25
         self.update_bundle()
         self.assertIn("unexpected release contract", self.verify().stderr)
+
+    def test_v27_requires_and_verifies_job_pod_attempts_contract(self):
+        self.assertEqual(self.metadata["version"], 27)
+        self.assert_verified_image_and_database_contract(
+            JOB_EFFECT_OWNER, JOB_POD_ATTEMPTS_CONTRACT,
+            "20261213030000_job_pod_attempts.sql", "jobPodAttempts",
+        )
+        self.assert_requires_and_verifies_contract(JOB_POD_ATTEMPTS_CONTRACT, "jobPodAttempts")
+
+    def test_v26_rejects_v27_job_pod_attempts_contract(self):
+        self.metadata["version"] = 26
+        self.update_bundle()
+        self.assertIn("unexpected release contract inventory", self.verify().stderr)
+        del self.metadata["contracts"]["jobPodAttempts"]
+        self.update_bundle()
+        self.assertIn("unexpected release contract inventory", self.verify().stderr)
 
     def test_v25_requires_v24_site_assets(self):
         self.assertEqual(len(self.metadata["siteAssets"]), 17)
@@ -1246,7 +1273,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (27, "26", 26.0, True):
+        for version in (28, "27", 27.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -2195,6 +2222,10 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component(V25_COMPONENTS)
 
     def test_v26_signed_evidence_requires_controller_sbom_and_provenance(self):
+        self.downgrade_to_v26()
+        self.assert_signed_evidence_requires_component(V25_COMPONENTS)
+
+    def test_v27_signed_evidence_requires_controller_sbom_and_provenance(self):
         self.assert_signed_evidence_requires_component(V25_COMPONENTS)
 
     def assert_provenance_binds_image_name_and_manifest_digest(self, component, other_name, other_digest):
