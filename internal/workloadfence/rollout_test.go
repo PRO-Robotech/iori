@@ -63,6 +63,11 @@ func TestRoutedWorkloadCommandAdmission(t *testing.T) {
 		f.backend.workloadAttempts != 1 || f.permitReads != reads || f.authority.loads != loads {
 		t.Fatalf("terminal replay contacted a write or render dependency: state=%s, err=%v", replayed.State, err)
 	}
+	committedSequence := f.journal.head.Sequence
+	if outcome, err := f.owner.RecoverExisting(ctx, f.request); !errors.Is(err, ErrDenied) || outcome != nil ||
+		f.backend.workloadAttempts != 1 || f.journal.head.Sequence != committedSequence {
+		t.Fatalf("ordinary recovery reached an exact routed receipt: %+v, %v", outcome, err)
+	}
 
 	f.authority.deny = true
 	if result, err := f.owner.ConfirmSlotSettlement(ctx, f.scope, f.edit); err != nil || result != routeledger.SlotApplied {

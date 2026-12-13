@@ -166,11 +166,6 @@ func TestPostgresWorkloadFenceOwner(t *testing.T) {
 		t.Fatalf("revoked controller recovery exposed a result: %+v, %v", hidden, err)
 	}
 	authority.deny = false
-	two.routed = &RoutedSlotConfig{}
-	if hidden, err := two.RecoverExisting(ctx, request); !errors.Is(err, ErrDenied) || hidden != nil {
-		t.Fatalf("ordinary recovery reached a routed workload: %+v, %v", hidden, err)
-	}
-	two.routed = nil
 	backend.beforeRead = func() { authority.deny = true }
 	if hidden, err := two.RecoverExisting(ctx, request); !errors.Is(err, ErrDenied) || hidden != nil {
 		t.Fatalf("revocation after native read exposed an outcome: %+v, %v", hidden, err)
