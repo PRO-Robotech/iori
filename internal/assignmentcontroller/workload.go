@@ -126,11 +126,9 @@ func selectOrdinaryWorkloads(target *ioriv1.ControllerTarget, enrollment Enrollm
 		if component.GetRoute() != nil || (component.GetKind() != "web" && component.GetKind() != "worker") {
 			continue
 		}
-		owner, found := byComponent[id]
-		if !found {
-			return pair{}, nil, fmt.Errorf("%s: %w", id, errWorkloadCapability)
+		if owner, found := byComponent[id]; found {
+			selected = append(selected, ordinaryWorkload{owner: owner, fingerprint: fingerprint})
 		}
-		selected = append(selected, ordinaryWorkload{owner: owner, fingerprint: fingerprint})
 	}
 	return p, selected, nil
 }

@@ -71,9 +71,6 @@ func TestOrdinaryWorkloadRejectsInvalidTargetBeforeOwnerCalls(t *testing.T) {
 		{"owner outside canonical address", func(f *ordinaryWorkloadFixture) { f.enrollment.Owners[0].Address.AccountID = "foreign-account" }},
 		{"wrong inventory target", func(f *ordinaryWorkloadFixture) { f.target.ProtectedTargets[0].TargetId = "foreign-owner" }},
 		{"wrong inventory digest", func(f *ordinaryWorkloadFixture) { f.target.ProtectedTargetsDigest = testWorkloadDigest("d") }},
-		{"wrong component capability", func(f *ordinaryWorkloadFixture) {
-			f.enrollment.Owners[0].OrdinaryWorkloadComponentID = "foreign-component"
-		}},
 		{"wrong declaration fingerprint", func(f *ordinaryWorkloadFixture) {
 			f.target.Current.ComponentFingerprints[0].Fingerprint = testWorkloadDigest("e")
 		}},
@@ -90,6 +87,26 @@ func TestOrdinaryWorkloadRejectsInvalidTargetBeforeOwnerCalls(t *testing.T) {
 				t.Fatalf("invalid target error = %v, calls = %+v", err, f.owner.requests)
 			}
 		})
+	}
+}
+
+func TestOrdinaryWorkloadOnlyDrivesEnrolledComponents(t *testing.T) {
+	f := newOrdinaryWorkloadFixture(t)
+	worker := proto.CloneOf(f.target.GetCurrent().GetSpec().GetComponents()[0])
+	other := proto.CloneOf(worker)
+	other.ComponentId = "unmanaged-worker"
+	f.setDeclaration(&ioriv1.ApplicationSpec{SchemaVersion: "1", Components: []*ioriv1.ComponentSpec{worker, other}})
+	if err := f.reconcile(); err != nil || len(f.owner.requests) != 2 {
+		t.Fatalf("unenrolled component blocked or changed the workload calls: %v, %+v", err, f.owner.requests)
+	}
+	for _, request := range f.owner.requests {
+		if request.ComponentID != worker.GetComponentId() {
+			t.Fatalf("undertook component %q outside the ordinary capability", request.ComponentID)
+		}
+	}
+	f.enrollment.Owners[0].OrdinaryWorkloadComponentID = ""
+	if err := f.reconcile(); err != nil || len(f.owner.requests) != 2 {
+		t.Fatalf("barrier-only enrollment attempted an effect: %v, %+v", err, f.owner.requests)
 	}
 }
 

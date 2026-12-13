@@ -40,9 +40,10 @@ var (
 // Enrollment pins one complete inventory to a single installed environment.
 // Binding identifies the Iori and owner endpoint identities used in this enrollment.
 type Enrollment struct {
-	Address fenceproof.Address
-	Binding string
-	Owners  []Owner
+	Address        fenceproof.Address
+	Binding        string
+	Owners         []Owner
+	ActiveRevision ActiveRevisionReconciler
 }
 
 type Reader interface {
@@ -68,13 +69,12 @@ type Event struct {
 type ActiveRevisionReconciler func(context.Context, *ioriv1.ControllerTarget, Enrollment) error
 
 type Controller struct {
-	reader         Reader
-	reporter       Reporter
-	journal        *Journal
-	verifier       *fenceproof.Verifier
-	enrollments    []Enrollment
-	now            func() time.Time
-	activeRevision ActiveRevisionReconciler
+	reader      Reader
+	reporter    Reporter
+	journal     *Journal
+	verifier    *fenceproof.Verifier
+	enrollments []Enrollment
+	now         func() time.Time
 }
 
 func New(reader Reader, reporter Reporter, journal *Journal, verifier *fenceproof.Verifier, enrollments []Enrollment) (*Controller, error) {
@@ -114,16 +114,6 @@ func New(reader Reader, reporter Reporter, journal *Journal, verifier *fenceproo
 	}
 	return &Controller{reader: reader, reporter: reporter, journal: journal, verifier: verifier,
 		enrollments: config, now: time.Now}, nil
-}
-
-// WithActiveRevisionReconciler attaches effect reconciliation before polling.
-func (c *Controller) WithActiveRevisionReconciler(reconcile ActiveRevisionReconciler) (*Controller, error) {
-	if c == nil || reconcile == nil {
-		return nil, errors.New("active revision reconciliation requires a controller and an effect reconciler")
-	}
-	configured := *c
-	configured.activeRevision = reconcile
-	return &configured, nil
 }
 
 func targets(enrollment Enrollment) []store.FenceTarget {
@@ -287,7 +277,7 @@ func (c *Controller) reconcile(ctx context.Context, enrollment Enrollment) (pair
 		if current.mode != activeMode {
 			return p, false, errRecoveryRequired
 		}
-		if c.activeRevision == nil || p.Revision == 0 {
+		if enrollment.ActiveRevision == nil || p.Revision == 0 {
 			return p, false, nil
 		}
 		fresh, err := c.readOpenTarget(ctx, enrollment, active)
@@ -450,7 +440,7 @@ func (c *Controller) readOpenTarget(ctx context.Context, enrollment Enrollment, 
 }
 
 func (c *Controller) applyActiveRevision(ctx context.Context, enrollment Enrollment, fresh snapshot) error {
-	if c.activeRevision == nil || fresh.pair.Revision == 0 {
+	if enrollment.ActiveRevision == nil || fresh.pair.Revision == 0 {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -460,7 +450,7 @@ func (c *Controller) applyActiveRevision(ctx context.Context, enrollment Enrollm
 		return errTargetChanged
 	}
 	enrollment.Owners = slices.Clone(enrollment.Owners)
-	return c.activeRevision(ctx, proto.CloneOf(fresh.target), enrollment)
+	return enrollment.ActiveRevision(ctx, proto.CloneOf(fresh.target), enrollment)
 }
 
 func (c *Controller) collect(ctx context.Context, enrollment Enrollment, current snapshot, entry *journalEntry) error {

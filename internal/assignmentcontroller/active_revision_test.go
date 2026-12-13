@@ -18,7 +18,7 @@ func TestAssignmentControllerReconcilesAnOpenRevisionAfterRestart(t *testing.T) 
 	effectCalls := 0
 	attach := func() {
 		t.Helper()
-		configured, err := f.controller.WithActiveRevisionReconciler(func(_ context.Context, target *ioriv1.ControllerTarget, enrolled Enrollment) error {
+		f.controller.enrollments[0].ActiveRevision = func(_ context.Context, target *ioriv1.ControllerTarget, enrolled Enrollment) error {
 			effectCalls++
 			if enrolled.Address != f.enrollment.Address || target.GetTarget().GetMode() != activeMode ||
 				target.GetCurrent().GetRevision() != f.live.GetCurrent().GetRevision() {
@@ -40,11 +40,7 @@ func TestAssignmentControllerReconcilesAnOpenRevisionAfterRestart(t *testing.T) 
 				return errTransportLost
 			}
 			return nil
-		})
-		if err != nil {
-			t.Fatal(err)
 		}
-		f.controller = configured
 	}
 	attach()
 	f.poll(errTransportLost)
@@ -67,14 +63,10 @@ func TestAssignmentControllerChecksOwnerGatesBeforeEveryEffect(t *testing.T) {
 	f.live.Current.Spec = &ioriv1.ApplicationSpec{SchemaVersion: "1"}
 	f.poll(nil)
 	effectCalls := 0
-	configured, err := f.controller.WithActiveRevisionReconciler(func(_ context.Context, _ *ioriv1.ControllerTarget, _ Enrollment) error {
+	f.controller.enrollments[0].ActiveRevision = func(_ context.Context, _ *ioriv1.ControllerTarget, _ Enrollment) error {
 		effectCalls++
 		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
-	f.controller = configured
 
 	f.owners[0].open = false
 	f.poll(errOwnerResponse)

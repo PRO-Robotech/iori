@@ -113,22 +113,17 @@ func OpenAssignmentController(path string) (*assignmentcontroller.Controller, ti
 		_ = reader.Close()
 		_ = journal.Close()
 	}
+	for i := range enrollments {
+		if slices.ContainsFunc(enrollments[i].Owners, func(owner assignmentcontroller.Owner) bool {
+			return owner.OrdinaryWorkloadComponentID != ""
+		}) {
+			enrollments[i].ActiveRevision = journal.ReconcileOrdinaryWorkloads
+		}
+	}
 	controller, err := assignmentcontroller.New(reader, reporter, journal, verifier, enrollments)
 	if err != nil {
 		closeAll()
 		return nil, 0, nil, err
-	}
-	for _, enrollment := range enrollments {
-		if slices.ContainsFunc(enrollment.Owners, func(owner assignmentcontroller.Owner) bool {
-			return owner.OrdinaryWorkloadComponentID != ""
-		}) {
-			controller, err = controller.WithActiveRevisionReconciler(journal.ReconcileOrdinaryWorkloads)
-			if err != nil {
-				closeAll()
-				return nil, 0, nil, err
-			}
-			break
-		}
 	}
 	return controller, cfg.PollInterval.Value(), closeAll, nil
 }
