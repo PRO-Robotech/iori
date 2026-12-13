@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/guardtiming"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
@@ -59,6 +60,8 @@ type Config struct {
 	RootCAs   *x509.CertPool
 	Timeout   time.Duration
 	OpenBao   *OpenBaoInline
+	// WorkloadTiming is used only by the workload Guard handler.
+	WorkloadTiming *guardtiming.Sink
 }
 
 type Handler struct {

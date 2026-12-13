@@ -7,11 +7,14 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"log/slog"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/guardtiming"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
@@ -182,7 +185,14 @@ func openVaultWorkloadRoute(ctx context.Context, path string, scoped workloadfed
 		closeObservation()
 		return nil, nil, err
 	}
+	stopTiming := func() {}
+	if os.Getenv("IORI_WORKLOAD_GUARD_TIMING") == "1" {
+		var timingCtx context.Context
+		timingCtx, stopTiming = context.WithCancel(ctx)
+		route.WorkloadTiming = guardtiming.NewSink(timingCtx, slog.Default())
+	}
 	release := sync.OnceFunc(func() {
+		stopTiming()
 		ledger.Close()
 		_ = authority.Close()
 		closeObservation()

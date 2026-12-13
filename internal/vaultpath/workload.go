@@ -19,6 +19,7 @@ import (
 	"github.com/gowebpki/jcs"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/guardtiming"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
@@ -113,45 +114,54 @@ type workloadReceipt struct {
 }
 
 func (h *WorkloadHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	ctx, timing := h.config.WorkloadTiming.Start(r.Context())
+	reject := func(status int) {
+		if timing != nil {
+			timing.Finish(workloadGuardOutcome(status, ctx.Err()))
+		}
+		respondError(w, status)
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if !validCaller(r.TLS, h.config.CallerURI) {
-		respondError(w, http.StatusForbidden)
+		reject(http.StatusForbidden)
 		return
 	}
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
-		respondError(w, http.StatusMethodNotAllowed)
+		reject(http.StatusMethodNotAllowed)
 		return
 	}
 	if !h.validRequest(r) {
-		respondError(w, http.StatusBadRequest)
+		reject(http.StatusBadRequest)
 		return
 	}
 	original, ok := readToken(r.Header)
 	if !ok {
-		respondError(w, http.StatusUnauthorized)
+		reject(http.StatusUnauthorized)
 		return
 	}
 	compact, ok := singleCompact(r.Header.Values(ProofHeader), workloadgrant.MaxProofBytes)
 	if !ok {
-		respondError(w, http.StatusForbidden)
+		reject(http.StatusForbidden)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), h.config.Timeout)
+	ctx, cancel := context.WithTimeout(ctx, h.config.Timeout)
 	defer cancel()
+	guardtiming.Enter(ctx, guardtiming.Authenticate)
 	actor, err := h.authority.Authenticate(ctx, original)
 	if err != nil {
-		respondError(w, failureStatus(err))
+		reject(failureStatus(err))
 		return
 	}
+	guardtiming.Enter(ctx, guardtiming.Proof)
 	digest := sha256.Sum256([]byte(original))
 	req, err := h.verifier.Verify(time.Now(), compact, vaultgrant.ProtectedToken{Actor: actor,
 		Issuer: h.authority.Issuer(), Audience: h.authority.Audience(), Digest: digest})
 	route, allowed := workloadRoute(h.config.Endpoint, req.Reference)
 	if err != nil || req.Endpoint != h.config.Endpoint || !allowed || route.Path != r.URL.Path || route.RawQuery != r.URL.RawQuery ||
 		!jwsv1.ValidJTI(req.AttemptID) || !time.Now().Before(req.Deadline) {
-		respondError(w, http.StatusForbidden)
+		reject(http.StatusForbidden)
 		return
 	}
 	ctx, finish := context.WithDeadline(ctx, req.Deadline)
@@ -159,24 +169,47 @@ func (h *WorkloadHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	values, err := h.read(ctx, r, req, route, compact, actor, digest)
 	defer clear(values)
 	if err != nil || ctx.Err() != nil {
-		respondError(w, failureStatus(err))
+		reject(failureStatus(err))
 		return
 	}
+	guardtiming.Enter(ctx, guardtiming.Response)
 	raw, err := json.Marshal(workloadReceipt{Version: WireVersion, AttemptID: req.AttemptID,
 		VaultVersion: req.Reference.Version, Values: values})
 	defer clear(raw)
 	if err != nil || len(raw) > MaxResponseBytes {
-		respondError(w, http.StatusServiceUnavailable)
+		reject(http.StatusServiceUnavailable)
 		return
 	}
 	encoded, err := jcs.Transform(raw)
 	defer clear(encoded)
 	if err != nil || len(encoded) > MaxResponseBytes || ctx.Err() != nil {
-		respondError(w, http.StatusServiceUnavailable)
+		reject(http.StatusServiceUnavailable)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	timing.Finish(guardtiming.OK)
 	_, _ = w.Write(encoded)
+}
+
+func workloadGuardOutcome(status int, ctxErr error) guardtiming.Outcome {
+	switch status {
+	case http.StatusMethodNotAllowed, http.StatusBadRequest:
+		return guardtiming.InvalidRequest
+	case http.StatusUnauthorized:
+		return guardtiming.Unauthenticated
+	case http.StatusForbidden:
+		return guardtiming.Denied
+	case http.StatusConflict:
+		return guardtiming.Replay
+	}
+	switch ctxErr {
+	case context.DeadlineExceeded:
+		return guardtiming.Deadline
+	case context.Canceled:
+		return guardtiming.Canceled
+	default:
+		return guardtiming.Unavailable
+	}
 }
 
 func (h *WorkloadHandler) validRequest(r *http.Request) bool {
@@ -199,7 +232,9 @@ func workloadRoute(endpoint vaultkv.Endpoint, ref workloaddelivery.Reference) (v
 func (h *WorkloadHandler) read(ctx context.Context, request *http.Request, req workloadgrant.Request,
 	route vaultkv.Route, proof string, actor access.Actor, digest [sha256.Size]byte) ([]string, error) {
 	var values []string
+	guardtiming.Enter(ctx, guardtiming.LiveCredential)
 	err := h.authority.WithOriginalCredential(ctx, actor, digest, func(ctx context.Context) error {
+		guardtiming.Enter(ctx, guardtiming.Observation)
 		allowed, err := h.confirmRead(ctx, req, proof)
 		if err != nil || ctx.Err() != nil || !validCaller(request.TLS, h.config.CallerURI) {
 			return vaultkv.ErrUnavailable
@@ -207,6 +242,7 @@ func (h *WorkloadHandler) read(ctx context.Context, request *http.Request, req w
 		if !allowed {
 			return errIAMDenied
 		}
+		guardtiming.Enter(ctx, guardtiming.Consume)
 		consumed, err := h.attempts.Consume(ctx, req.AttemptID, req.Deadline)
 		if err != nil {
 			return vaultkv.ErrUnavailable
@@ -214,6 +250,7 @@ func (h *WorkloadHandler) read(ctx context.Context, request *http.Request, req w
 		if !consumed {
 			return errReplay
 		}
+		guardtiming.Enter(ctx, guardtiming.CredentialHandoff)
 		return nil
 	}, func(ctx context.Context, original []byte) error {
 		if ctx.Err() != nil || !time.Now().Before(req.Deadline) || !validCaller(request.TLS, h.config.CallerURI) {
@@ -222,6 +259,7 @@ func (h *WorkloadHandler) read(ctx context.Context, request *http.Request, req w
 		if sha256.Sum256(original) != digest {
 			return access.ErrUnauthenticated
 		}
+		guardtiming.Enter(ctx, guardtiming.OpenBao)
 		response, err := requestVault(ctx, h.upstream, h.origin, h.config, route, original, nil)
 		if err != nil {
 			return vaultkv.ErrUnavailable

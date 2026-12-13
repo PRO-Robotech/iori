@@ -8,6 +8,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/guardtiming"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
@@ -66,6 +69,9 @@ func testWorkloadGuardExactVersion(t *testing.T, inline *OpenBaoInline) {
 	t.Helper()
 	const body = `{"data":{"metadata":{"version":17,"destroyed":false,"deletion_time":""},"data":{"password":"selected","user":"","other":"unrelated"}}}`
 	base, trust := newHandlerTestWithOpenBao(t, http.MethodGet, http.StatusOK, body, inline)
+	if inline != nil {
+		base.config.WorkloadTiming = guardtiming.NewSink(t.Context(), slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	}
 	trust.route.RawQuery = "version=17"
 	fixture := &workloadRouteFixture{handlerTrust: trust, allow: true, request: workloadgrant.Request{
 		AttemptID: handlerAttempt, Deadline: trust.deadline, Keys: []string{"password", "user"}, Endpoint: trust.endpoint,

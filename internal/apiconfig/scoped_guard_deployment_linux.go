@@ -8,6 +8,7 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/PRO-Robotech/iori/internal/guardtiming"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/scopedeffect"
 	"github.com/PRO-Robotech/iori/internal/scopedplan"
@@ -91,6 +92,7 @@ func (g *scopedDeploymentReadback) read(ctx context.Context, window workloadobse
 	if !ok {
 		return nil, nil, workloadfederation.ErrApprovalDenied
 	}
+	guardtiming.Enter(ctx, guardtiming.OpeningFence)
 	firstFence, firstFenceOutcome, err := g.effect.Read(ctx, compacts[layout.BeforeFence-1], target,
 		layout.BeforeFence, []workloadobservation.ObservationOutcome{profileOutcome})
 	if err != nil {
@@ -99,6 +101,7 @@ func (g *scopedDeploymentReadback) read(ctx context.Context, window workloadobse
 	if firstFence.InventoryDigest != req.Approval.FenceInventoryDigest {
 		return nil, nil, workloadfederation.ErrApprovalDenied
 	}
+	guardtiming.Enter(ctx, guardtiming.ProjectionBefore)
 	first, err := g.before.Read(ctx, proof, deploymentProjectionOpenings(compacts, layout.BeforeProjection), target,
 		[]workloadobservation.ObservationOutcome{firstFenceOutcome})
 	if err != nil {
@@ -107,6 +110,7 @@ func (g *scopedDeploymentReadback) read(ctx context.Context, window workloadobse
 	if first == nil || first.Projection.Applied != req.Approval.Projection {
 		return nil, nil, workloadfederation.ErrApprovalDenied
 	}
+	guardtiming.Enter(ctx, guardtiming.Pod)
 	pod, err := g.pod.Read(ctx, signed, proof, []workloadobservation.ObservationOutcome{first.Outcome}, plan.Plan)
 	if err != nil {
 		return nil, nil, err
@@ -114,6 +118,7 @@ func (g *scopedDeploymentReadback) read(ctx context.Context, window workloadobse
 	if pod == nil {
 		return nil, nil, workloadfederation.ErrApprovalUnavailable
 	}
+	guardtiming.Enter(ctx, guardtiming.ProjectionAfter)
 	last, err := g.after.Read(ctx, proof, deploymentProjectionOpenings(compacts, layout.AfterProjection), target,
 		[]workloadobservation.ObservationOutcome{pod.Outcome})
 	if err != nil {
@@ -122,6 +127,7 @@ func (g *scopedDeploymentReadback) read(ctx context.Context, window workloadobse
 	if last == nil || last.Projection != first.Projection {
 		return nil, nil, workloadfederation.ErrApprovalDenied
 	}
+	guardtiming.Enter(ctx, guardtiming.ClosingFence)
 	lastFence, lastFenceOutcome, err := g.effect.Read(ctx, compacts[layout.AfterFence-1], target,
 		layout.AfterFence, []workloadobservation.ObservationOutcome{last.Outcome})
 	if err != nil || ctx.Err() != nil {

@@ -14,6 +14,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/apigrpc"
 	"github.com/PRO-Robotech/iori/internal/controllertransport"
+	"github.com/PRO-Robotech/iori/internal/guardtiming"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/scopedplan"
@@ -194,6 +195,7 @@ func (cfg vaultWorkloadRouteConfiguration) openRemoteGuardObservation(guard, obs
 			if int(profileLayout.Profile) > len(compacts) || opening.Target().RenderTargetDigest == "" {
 				return nil, nil, workloadfederation.ErrApprovalUnavailable
 			}
+			guardtiming.Enter(ctx, guardtiming.Plan)
 			planReadback, err := plan.Read(ctx, proof, workloadobservation.PlanOpeningSet{
 				Before: compacts[layout.Before-1], Material: compacts[layout.Material-1], After: compacts[layout.After-1],
 			})
@@ -206,6 +208,7 @@ func (cfg vaultWorkloadRouteConfiguration) openRemoteGuardObservation(guard, obs
 			if len(planReadback.Outcomes) != 3 {
 				return nil, nil, workloadfederation.ErrApprovalUnavailable
 			}
+			guardtiming.Enter(ctx, guardtiming.Profile)
 			profileResult, profileOutcome, err := profile.Read(ctx, proof, workloadobservation.ProfileOpeningSet{
 				After: compacts[profileLayout.After-1], Profile: compacts[profileLayout.Profile-1],
 			}, planReadback.Outcomes[2])

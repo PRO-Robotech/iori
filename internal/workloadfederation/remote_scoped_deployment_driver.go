@@ -10,6 +10,7 @@ import (
 
 	"google.golang.org/grpc/metadata"
 
+	"github.com/PRO-Robotech/iori/internal/guardtiming"
 	"github.com/PRO-Robotech/iori/internal/workloadgrant"
 	"github.com/PRO-Robotech/iori/internal/workloadobservation"
 )
@@ -49,10 +50,12 @@ func NewRemoteScopedDeploymentGuardDriver(coordinator RemoteScopedDeploymentCoor
 			return 0, ErrApprovalUnavailable
 		}
 
+		guardtiming.Enter(ctx, guardtiming.Begin)
 		signed, err := coordinator.Begin(metadata.NewOutgoingContext(ctx, nil), compact)
 		if err != nil || ctx.Err() != nil {
 			return 0, ErrApprovalUnavailable
 		}
+		guardtiming.Enter(ctx, guardtiming.VerifyOpening)
 		signed.Openings = slices.Clone(signed.Openings)
 		signed.RenderTarget = slices.Clone(signed.RenderTarget)
 		opening, err := verifier.VerifyGuardOpeningsForRequest(time.Now(), signed, req, proofDigest)
@@ -80,11 +83,13 @@ func NewRemoteScopedDeploymentGuardDriver(coordinator RemoteScopedDeploymentCoor
 			return 0, ErrApprovalUnavailable
 		}
 
+		guardtiming.Enter(ctx, guardtiming.VerifyOutcomes)
 		outcomes = slices.Clone(outcomes)
 		if opening.VerifyOutcomes(time.Now(), outcomes) != nil || !live() {
 			return 0, ErrApprovalUnavailable
 		}
 		matchesApproval := matchesWorkloadReadApproval(req, current)
+		guardtiming.Enter(ctx, guardtiming.Seal)
 		matchesTarget, err := coordinator.Seal(metadata.NewOutgoingContext(ctx, nil), signed.CloseHandle, outcomes)
 		if err != nil || !live() {
 			return 0, ErrApprovalUnavailable
