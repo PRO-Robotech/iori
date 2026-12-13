@@ -30,9 +30,10 @@ var (
 // process lock. All instances of that enrollment must use the same durable
 // directory. The journal has no volatile fallback.
 type Journal struct {
-	directory string
-	lock      *os.File
-	workloads sync.Mutex
+	directory     string
+	lock          *os.File
+	workloads     sync.Mutex
+	statusReports sync.Mutex
 }
 
 func OpenJournal(directory string) (*Journal, error) {

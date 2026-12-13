@@ -1,0 +1,330 @@
+//go:build unix
+
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package assignmentcontroller
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"testing"
+	"time"
+
+	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/PRO-Robotech/corelib/ids"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/store"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+func TestStatusJournalReplaysExactReportAfterRestart(t *testing.T) {
+	f := newFixture(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	active := prepareStatusFixture(t, f, 1, 2)
+	candidate := statusSample(active, now)
+	var originalBody []byte
+	var originalKey string
+	var reply *operation.Operation
+	calls := 0
+	reporter := statusReportFunc(func(_ context.Context, request *ioriv1.ReportStatusRequest, key string) (*operation.Operation, error) {
+		calls++
+		body, err := proto.MarshalOptions{Deterministic: true}.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if calls == 1 {
+			saved, err := f.journal.loadStatus(f.enrollment)
+			if err != nil || saved == nil || saved.Pending == nil || !bytes.Equal(body, saved.Pending.Body) || key != saved.Pending.Key {
+				t.Fatalf("RPC preceded durable exact intent: %v", err)
+			}
+			originalBody, originalKey = body, key
+			reply = statusReply(t, f, request, now, store.ResultAccepted, nil)
+			return nil, errTransportLost
+		}
+		if calls != 2 || !bytes.Equal(body, originalBody) || key != originalKey {
+			t.Fatal("retry did not use the original frozen report and request key")
+		}
+		return reply, nil
+	})
+	if receipt, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, candidate, now); receipt != nil || !errors.Is(err, errTransportLost) {
+		t.Fatalf("unknown RPC returned receipt %v or wrong error %v", receipt, err)
+	}
+	f.restart()
+	later := now.Add(2 * statusevidence.Freshness)
+	replacement := statusSample(active, later)
+	replacement.Components[0].State = "pending"
+	if receipt, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, replacement, later); err != nil ||
+		receipt.GetSequence() != 1 || receipt.GetResult() != store.ResultAccepted {
+		t.Fatalf("expired sample did not recover original receipt: %v %v", receipt, err)
+	}
+	if calls != 2 {
+		t.Fatalf("unexpected RPC count %d", calls)
+	}
+}
+
+func TestStatusJournalUsesGenerationCursorAcrossRevisions(t *testing.T) {
+	for _, result := range []string{store.ResultAccepted, store.ResultAcceptedHistory} {
+		t.Run(result, func(t *testing.T) {
+			f := newFixture(t)
+			now := time.Now().UTC().Truncate(time.Millisecond)
+			rev2 := prepareStatusFixture(t, f, 1, 2)
+			calls := 0
+			reporter := statusReportFunc(func(_ context.Context, request *ioriv1.ReportStatusRequest, _ string) (*operation.Operation, error) {
+				calls++
+				report := request.GetReport()
+				switch calls {
+				case 1:
+					return nil, errTransportLost
+				case 2:
+					if report.GetSpecRevision() != 2 || report.GetSequence() != 1 {
+						t.Fatal("new revision replaced unresolved older report")
+					}
+					return statusReply(t, f, request, now, result, nil), nil
+				case 3:
+					if report.GetAssignmentGeneration() != 1 || report.GetSpecRevision() != 3 || report.GetSequence() != 2 ||
+						!report.GetObservedAt().AsTime().Equal(now.Add(time.Millisecond)) {
+						t.Fatalf("new revision did not use the same generation high-water: %v", report)
+					}
+					return nil, errTransportLost
+				case 4:
+					if report.GetAssignmentGeneration() != 2 || report.GetSpecRevision() != 3 || report.GetSequence() != 1 {
+						t.Fatalf("fresh generation reused retired frozen report or counter: %v", report)
+					}
+				default:
+					t.Fatalf("unexpected RPC %d", calls)
+				}
+				return statusReply(t, f, request, now, store.ResultAccepted, nil), nil
+			})
+			if _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, rev2, statusSample(rev2, now), now); !errors.Is(err, errTransportLost) {
+				t.Fatal(err)
+			}
+			f.restart()
+			rev3 := statusFixtureSnapshot(t, f, activeMode, 1, 3)
+			if receipt, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, rev3, statusSample(rev3, now), now); err != nil || receipt != nil {
+				t.Fatalf("history reached current caller: %v %v", receipt, err)
+			}
+			if _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, rev3, statusSample(rev3, now), now); !errors.Is(err, errStatusCandidate) {
+				t.Fatalf("same timestamp reused across revisions: %v", err)
+			}
+			if _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, rev3, statusSample(rev3, now.Add(time.Millisecond)), now); !errors.Is(err, errTransportLost) {
+				t.Fatal(err)
+			}
+			newActive := prepareStatusFixture(t, f, 2, 3)
+			if receipt, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, newActive, statusSample(newActive, now), now); err != nil || receipt.GetSequence() != 1 {
+				t.Fatalf("new generation could not start: %v %v", receipt, err)
+			}
+		})
+	}
+}
+
+func TestStatusJournalRejectsMismatchedScopeAndMissingHighWater(t *testing.T) {
+	f := newFixture(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	active := statusFixtureSnapshot(t, f, activeMode, 1, 2)
+	forbidden := statusReportFunc(func(context.Context, *ioriv1.ReportStatusRequest, string) (*operation.Operation, error) {
+		t.Fatal("unfenced report reached Iori")
+		return nil, nil
+	})
+	if _, err := f.journal.reportStatus(t.Context(), forbidden, f.enrollment, active, statusSample(active, now), now); !errors.Is(err, errStatusRecovery) {
+		t.Fatalf("active without initialization: %v", err)
+	}
+	if err := f.journal.prepareStatusGeneration(t.Context(), f.enrollment, active); !errors.Is(err, errTargetChanged) {
+		t.Fatalf("active target initialized status state: %v", err)
+	}
+	active = prepareStatusFixture(t, f, 1, 2)
+	other := f.enrollment
+	other.Address.ProjectID = "different"
+	if _, err := f.journal.reportStatus(t.Context(), forbidden, other, active, statusSample(active, now), now); !errors.Is(err, errTargetChanged) {
+		t.Fatalf("report reached a different enrolled environment: %v", err)
+	}
+	other = f.enrollment
+	other.Binding = testWorkloadDigest("f")
+	if _, err := f.journal.reportStatus(t.Context(), forbidden, other, active, statusSample(active, now), now); !errors.Is(err, errStatusRecovery) {
+		t.Fatalf("different endpoint binding loaded the status journal: %v", err)
+	}
+	for _, mutate := range []func(*ioriv1.StatusReport){
+		func(r *ioriv1.StatusReport) { r.AssignmentGeneration++ },
+		func(r *ioriv1.StatusReport) { r.SpecRevision++ },
+		func(r *ioriv1.StatusReport) { r.Sequence = 12 },
+		func(r *ioriv1.StatusReport) { r.Components[0].ComponentId = "other" },
+		func(r *ioriv1.StatusReport) { r.Components[0].Kind = "job" },
+		func(r *ioriv1.StatusReport) { r.Components[0].ReadyInstances = nil },
+		func(r *ioriv1.StatusReport) { r.ObservedAt = timestamppb.New(now.Add(-statusevidence.Freshness)) },
+	} {
+		candidate := statusSample(active, now)
+		mutate(candidate)
+		if _, err := f.journal.reportStatus(t.Context(), forbidden, f.enrollment, active, candidate, now); !errors.Is(err, errStatusCandidate) {
+			t.Fatalf("different sample reached the reporter: %v", err)
+		}
+	}
+	if err := os.Remove(f.journal.statusPath(f.enrollment)); err != nil {
+		t.Fatal(err)
+	}
+	f.restart()
+	if _, err := f.journal.reportStatus(t.Context(), forbidden, f.enrollment, active, statusSample(active, now), now); !errors.Is(err, errStatusRecovery) {
+		t.Fatalf("lost file restarted active high-water: %v", err)
+	}
+}
+
+func TestStatusJournalDoesNotAdvanceOnForgedReceipt(t *testing.T) {
+	cases := map[string]func(*operation.Operation, *ioriv1.StatusReceipt){
+		"scope":     func(_ *operation.Operation, r *ioriv1.StatusReceipt) { r.Address.ProjectId = "different" },
+		"principal": func(o *operation.Operation, _ *ioriv1.StatusReceipt) { o.PrincipalId = "different" },
+		"done":      func(o *operation.Operation, _ *ioriv1.StatusReceipt) { o.Done = false },
+		"revision":  func(_ *operation.Operation, r *ioriv1.StatusReceipt) { r.SpecRevision++ },
+		"generation": func(_ *operation.Operation, r *ioriv1.StatusReceipt) {
+			r.AssignmentGeneration++
+		},
+		"sequence": func(_ *operation.Operation, r *ioriv1.StatusReceipt) { r.Sequence++ },
+		"result":   func(_ *operation.Operation, r *ioriv1.StatusReceipt) { r.Result = "ready" },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			now := time.Now().UTC().Truncate(time.Millisecond)
+			active := prepareStatusFixture(t, f, 1, 2)
+			calls := 0
+			var original string
+			reporter := statusReportFunc(func(_ context.Context, req *ioriv1.ReportStatusRequest, key string) (*operation.Operation, error) {
+				calls++
+				switch calls {
+				case 1:
+					original = key
+					return statusReply(t, f, req, now, store.ResultAccepted, mutate), nil
+				case 2:
+					if key != original || req.GetReport().GetSequence() != 1 {
+						t.Fatal("journal advanced on a forged receipt")
+					}
+				default:
+					t.Fatal("unexpected status RPC")
+				}
+				return statusReply(t, f, req, now, store.ResultAccepted, nil), nil
+			})
+			if receipt, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, statusSample(active, now), now); receipt != nil ||
+				status.Code(err) != codes.DataLoss {
+				t.Fatalf("forged receipt returned %v %v", receipt, err)
+			}
+			f.restart()
+			if receipt, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, nil, now); err != nil || receipt.GetSequence() != 1 {
+				t.Fatalf("exact valid receipt could not advance after forgery: %v %v", receipt, err)
+			}
+		})
+	}
+}
+
+func TestStatusJournalRetainsAmbiguityAcrossTypedRejection(t *testing.T) {
+	f := newFixture(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	active := prepareStatusFixture(t, f, 1, 2)
+	invalid := apierror.Field(codes.InvalidArgument, "EVIDENCE_INVALID", "/report/components/0", "INVALID_EVIDENCE", "test")
+	calls := 0
+	var rejectedKey, frozenKey string
+	reporter := statusReportFunc(func(_ context.Context, req *ioriv1.ReportStatusRequest, key string) (*operation.Operation, error) {
+		calls++
+		if req.GetReport().GetSequence() != 1 {
+			t.Fatal("a rejection or unavailable request advanced the cursor")
+		}
+		switch calls {
+		case 1:
+			rejectedKey = key
+			return nil, invalid
+		case 2:
+			if key == rejectedKey {
+				t.Fatal("new candidate reused a definitively rejected key")
+			}
+			frozenKey = key
+			return nil, errTransportLost
+		case 3:
+			if key != frozenKey {
+				t.Fatal("recovery lost the unresolved key")
+			}
+			return nil, invalid
+		case 4:
+			if key != frozenKey {
+				t.Fatal("typed rejection replaced potentially committed report")
+			}
+			return statusReply(t, f, req, now, store.ResultAccepted, nil), nil
+		default:
+			t.Fatal("unexpected status RPC")
+			return nil, nil
+		}
+	})
+	for _, want := range []error{invalid, errTransportLost, invalid} {
+		if receipt, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, statusSample(active, now), now); receipt != nil || !errors.Is(err, want) {
+			t.Fatalf("expected original failure %v, got %v %v", want, receipt, err)
+		}
+		f.restart()
+	}
+	if receipt, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, nil, now); err != nil || receipt.GetSequence() != 1 {
+		t.Fatalf("exact retry failed after typed rejection: %v %v", receipt, err)
+	}
+}
+
+func prepareStatusFixture(t *testing.T, f *fixture, generation, revision int64) snapshot {
+	t.Helper()
+	pending := statusFixtureSnapshot(t, f, pendingMode, generation, revision)
+	if err := f.journal.prepareStatusGeneration(t.Context(), f.enrollment, pending); err != nil {
+		t.Fatal(err)
+	}
+	return statusFixtureSnapshot(t, f, activeMode, generation, revision)
+}
+
+func statusFixtureSnapshot(t *testing.T, f *fixture, mode string, generation, revision int64) snapshot {
+	t.Helper()
+	f.setTarget(mode, generation, revision)
+	f.live.Current.Spec = &ioriv1.ApplicationSpec{SchemaVersion: "1", Components: []*ioriv1.ComponentSpec{
+		{ComponentId: "worker", Kind: "worker"},
+	}}
+	fresh, err := f.controller.readTarget(t.Context(), f.enrollment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fresh
+}
+
+func statusSample(active snapshot, observedAt time.Time) *ioriv1.StatusReport {
+	return &ioriv1.StatusReport{
+		AssignmentGeneration: active.pair.Generation, SpecRevision: active.pair.Revision, ObservedAt: timestamppb.New(observedAt),
+		Components: []*ioriv1.ComponentObservation{{ComponentId: "worker", Kind: "worker", State: "ready",
+			ReadyInstances: []*ioriv1.InstanceEvidence{{InstanceId: "pod-1", Revision: active.pair.Revision,
+				ImageDigest: testWorkloadDigest("a"), RuntimeImageDigest: testWorkloadDigest("b"), AppliedFingerprint: testWorkloadDigest("c")}}}},
+	}
+}
+
+type statusReportFunc func(context.Context, *ioriv1.ReportStatusRequest, string) (*operation.Operation, error)
+
+func (f statusReportFunc) ReportStatus(ctx context.Context, request *ioriv1.ReportStatusRequest, key string) (*operation.Operation, error) {
+	return f(ctx, request, key)
+}
+
+func statusReply(t *testing.T, f *fixture, request *ioriv1.ReportStatusRequest, now time.Time, result string,
+	mutate func(*operation.Operation, *ioriv1.StatusReceipt)) *operation.Operation {
+	t.Helper()
+	address := f.live.GetTarget().GetAddress()
+	report := request.GetReport()
+	receipt := &ioriv1.StatusReceipt{Address: proto.CloneOf(address), CommittedAt: timestamppb.New(now),
+		AssignmentGeneration: report.GetAssignmentGeneration(), SpecRevision: report.GetSpecRevision(),
+		Sequence: report.GetSequence(), Result: result}
+	controller := f.enrollment.Owners[0].ControllerID
+	op := &operation.Operation{Id: ids.NewID("ior"), Done: true, PrincipalType: "service_account", PrincipalId: controller,
+		CreatedBy: controller, CreatedAt: receipt.CommittedAt, ModifiedAt: receipt.CommittedAt}
+	if mutate != nil {
+		mutate(op, receipt)
+	}
+	reply, err := anypb.New(receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op.Result = &operation.Operation_Response{Response: reply}
+	return op
+}
