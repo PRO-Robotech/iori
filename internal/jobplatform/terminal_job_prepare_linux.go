@@ -1,0 +1,115 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package jobplatform
+
+import (
+	"context"
+	"strconv"
+
+	"github.com/PRO-Robotech/iori/internal/jobissuance"
+	"github.com/PRO-Robotech/iori/internal/jobledger"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+	"github.com/PRO-Robotech/iori/internal/workloadgrant"
+)
+
+// TerminalJobPrepareVerifier joins one terminal Pod's authenticated node
+// evidence to the exact issuance on the approved PostgreSQL history. Inventory,
+// exit outcome and drain are the responsibility of the terminal owner.
+type TerminalJobPrepareVerifier struct {
+	execs          kubeobserve.TerminalContainerExecHistory
+	receipts       IssuanceReceiptConfirmer
+	vaultNamespace string
+}
+
+type IssuanceReceiptConfirmer interface {
+	ConfirmReceipt(context.Context, jobissuance.ReceiptLookup) (jobissuance.Receipt, error)
+}
+
+func NewTerminalJobPrepareVerifier(execs kubeobserve.TerminalContainerExecHistory,
+	receipts IssuanceReceiptConfirmer, vaultNamespace string,
+) (*TerminalJobPrepareVerifier, error) {
+	if execs == nil || receipts == nil {
+		return nil, jobledger.ErrInvalid
+	}
+	return &TerminalJobPrepareVerifier{execs: execs, receipts: receipts, vaultNamespace: vaultNamespace}, nil
+}
+
+// Confirm binds the retained Kubernetes attempt and sealed plan to the
+// marker observed on its actual mounted volume. key identifies the sandbox
+// and container recorded by the installed runtime authority for that Pod.
+func (v *TerminalJobPrepareVerifier) Confirm(ctx context.Context, lineage *TerminalJobLineage,
+	key kubeobserve.ManifestBirthKey,
+) (jobissuance.Receipt, error) {
+	if v == nil || ctx == nil || ctx.Err() != nil || !matchesTerminalJobContainer(lineage, key) {
+		return jobissuance.Receipt{}, jobledger.ErrUnavailable
+	}
+	ticket, pod, profile := lineage.Ticket, lineage.Birth.Pod, lineage.Profile
+	bindings, ok := profile.DeliveryBindings()
+	if !ok {
+		return jobissuance.Receipt{}, jobledger.ErrUnavailable
+	}
+	proof, err := v.execs.ReadTerminalContainerExec(ctx, key)
+	if err != nil || ctx.Err() != nil || proof.JobUID != lineage.Job.UID ||
+		proof.Birth.Key != key || proof.Exec.Key != key || proof.Birth.ManifestDigest != lineage.Launch.ManifestDigest {
+		return jobissuance.Receipt{}, jobledger.ErrUnavailable
+	}
+
+	address := ticket.Scope.Address
+	scope := workloaddelivery.Scope{InstallationID: ticket.Scope.InstallationID, ClusterID: ticket.Slot.ClusterID,
+		AccountID: address.AccountID, ProjectID: address.ProjectID, ApplicationID: address.ApplicationID,
+		EnvironmentID: address.EnvironmentID, ComponentID: ticket.Key.ComponentID, NamespaceUID: ticket.Slot.NamespaceUID,
+		ServiceAccountUID: profile.ServiceAccountUID, ProfileID: profile.ProfileID, ProfileDigest: profile.ProfileDigest,
+		LaunchPlanDigest: profile.LaunchPlanDigest, VaultNamespace: v.vaultNamespace,
+		AssignmentGeneration: strconv.FormatInt(ticket.Pair.Generation, 10), Revision: strconv.FormatInt(ticket.Pair.Revision, 10)}
+	expectedPod := workloaddelivery.PrepareQuery{PodName: pod.Name, PodUID: string(pod.UID), ProfileID: profile.ProfileID,
+		LaunchPlanDigest: profile.LaunchPlanDigest, MaterialDigest: profile.DirectDelivery.MaterialDigest}
+	marker := proof.Prepare.Marker
+	if !scope.Valid() || marker.Version != workloaddelivery.PrepareWireVersion ||
+		marker.Pod != expectedPod || !workloaddelivery.ValidMaterialDigest(marker.ReceiptDigest) {
+		return jobissuance.Receipt{}, jobledger.ErrUnavailable
+	}
+	receipt, err := v.receipts.ConfirmReceipt(ctx, jobissuance.ReceiptLookup{
+		Scope: scope, Marker: marker, Pod: expectedPod,
+		Job: workloadgrant.JobProvenance{
+			OwnerID: ticket.Scope.OwnerID, TargetID: ticket.Scope.TargetID, ControllerID: ticket.ControllerID,
+			RunKey: ticket.Key.RunKey, DefinitionDigest: ticket.DefinitionDigest, ChangeDigest: ticket.ChangeDigest,
+			Name: ticket.Slot.Name, UID: string(lineage.Job.UID),
+		},
+		AuditID: lineage.Birth.AuditID, ACLDigest: profile.ACLDigest,
+		ProtectedTargetsDigest: ticket.Pair.TargetsDigest, Bindings: bindings,
+	})
+	if err != nil || ctx.Err() != nil || receipt.Digest != marker.ReceiptDigest ||
+		receipt.RecordedAt.IsZero() {
+		return jobissuance.Receipt{}, jobledger.ErrUnavailable
+	}
+	return receipt, nil
+}
+
+func matchesTerminalJobContainer(lineage *TerminalJobLineage, key kubeobserve.ManifestBirthKey) bool {
+	if lineage == nil || lineage.Profile == nil || lineage.Profile.DirectDelivery == nil || lineage.Launch == nil {
+		return false
+	}
+	ticket, pod, profile := lineage.Ticket, lineage.Birth.Pod, lineage.Profile
+	expectedScope := statusevidence.Scope{Address: ticket.Scope.Address, AssignmentGeneration: ticket.Pair.Generation,
+		SpecRevision: ticket.Pair.Revision, ProtectedTargetsDigest: ticket.Pair.TargetsDigest}
+	if !validTicket(ticket) || profile.Scope != expectedScope || profile.ComponentID != ticket.Key.ComponentID ||
+		profile.ClusterID != ticket.Slot.ClusterID || profile.NamespaceUID != ticket.Slot.NamespaceUID ||
+		profile.DirectDelivery.FederationTokenAudience == "" || lineage.Job.UID == "" ||
+		lineage.Job.UID != lineage.Birth.Controller.UID || lineage.Job.Name != ticket.Slot.Name ||
+		lineage.Job.Namespace != ticket.Slot.Namespace || lineage.Job.NamespaceUID != key.NamespaceUID ||
+		lineage.Birth.NamespaceUID != key.NamespaceUID || lineage.Birth.ServiceAccountUID != kubeobserve.UID(profile.ServiceAccountUID) ||
+		pod.Namespace != ticket.Slot.Namespace || pod.ServiceAccountName != ticket.Scope.Address.ApplicationID ||
+		(pod.Phase != kubeobserve.PodSucceeded && pod.Phase != kubeobserve.PodFailed) ||
+		lineage.Launch.ChangeDigest != ticket.ChangeDigest || lineage.Launch.Plan.ImageDigest != ticket.ImageDigest ||
+		key.Scope.InstallationID != ticket.Scope.InstallationID || key.Scope.ClusterID != ticket.Slot.ClusterID ||
+		key.NamespaceUID != kubeobserve.UID(ticket.Slot.NamespaceUID) || key.PodUID != pod.UID || key.ContainerName != "app" ||
+		key.Attempt != 0 || key.ContainerID == "" || len(pod.ContainerStatuses) != 1 {
+		return false
+	}
+	app := pod.ContainerStatuses[0]
+	return app.Name == key.ContainerName && app.State == kubeobserve.ContainerTerminated && app.RestartCount == 0 &&
+		app.ContainerID == "containerd://"+key.ContainerID
+}

@@ -87,7 +87,7 @@ func (g *scopedDeploymentReadback) read(ctx context.Context, window workloadobse
 	if plan == nil || !profile.Matches || int(layout.AfterFence) != len(compacts) || len(compacts) != window.Len() {
 		return nil, nil, workloadfederation.ErrApprovalUnavailable
 	}
-	bindings, ok := workloadfederation.DeliveryBindingsForPlan(plan.Plan)
+	bindings, ok := plan.Plan.DeliveryBindings()
 	if !ok {
 		return nil, nil, workloadfederation.ErrApprovalDenied
 	}

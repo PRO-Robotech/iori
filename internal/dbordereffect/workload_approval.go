@@ -289,7 +289,7 @@ type databaseWorkloadBindings struct {
 
 func approvedDatabaseBindings(plan *effectreadback.WorkloadPlan, vault vaultkv.Endpoint) (databaseWorkloadBindings, error) {
 	var result databaseWorkloadBindings
-	files, ok := workloadfederation.DeliveryBindingsForPlan(plan)
+	files, ok := plan.DeliveryBindings()
 	if !ok {
 		return result, dborderowner.ErrUnavailable
 	}

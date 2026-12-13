@@ -135,7 +135,7 @@ func (o *JobApprovalObserver) ObserveDelivery(ctx context.Context, query Approva
 	if err != nil {
 		return nil, ErrApprovalUnavailable
 	}
-	bindings, ok := DeliveryBindingsForPlan(plan)
+	bindings, ok := plan.DeliveryBindings()
 	if !ok {
 		return nil, ErrApprovalUnavailable
 	}
