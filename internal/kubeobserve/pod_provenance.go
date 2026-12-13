@@ -66,7 +66,10 @@ type PodProvenanceReader struct {
 	deployment *DeploymentProvenancePin
 }
 
-type podController func(Pod) (OwnerReference, bool)
+type podReadCheck struct {
+	controller  func(Pod) (OwnerReference, bool)
+	terminalJob bool
+}
 
 func NewPodProvenanceReader(cfg PodProvenanceConfig) (*PodProvenanceReader, error) {
 	var deployment *DeploymentProvenancePin
@@ -140,7 +143,7 @@ func (r *PodProvenanceReader) get(ctx context.Context, query PodProvenanceQuery,
 	return r.readProvenance(ctx, query, verify, nil)
 }
 
-func (r *PodProvenanceReader) readProvenance(ctx context.Context, query PodProvenanceQuery, verify func(json.RawMessage) error, controller podController) (PodProvenance, error) {
+func (r *PodProvenanceReader) readProvenance(ctx context.Context, query PodProvenanceQuery, verify func(json.RawMessage) error, check *podReadCheck) (PodProvenance, error) {
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
 	credential, err := readCredential(ctx, r.credentials)
@@ -153,7 +156,7 @@ func (r *PodProvenanceReader) readProvenance(ctx context.Context, query PodProve
 
 	var observation PodProvenance
 	if r.deployment == nil {
-		observation, err = r.readPod(ctx, credential, query, verify, controller)
+		observation, err = r.readPod(ctx, credential, query, verify, check)
 	} else {
 		observation, err = r.readDeploymentPod(ctx, credential, query, verify)
 	}
@@ -193,7 +196,7 @@ func (r *PodProvenanceReader) verifyProvenanceScope(ctx context.Context, credent
 	return account(ctx)
 }
 
-func (r *PodProvenanceReader) readPod(ctx context.Context, credential string, query PodProvenanceQuery, verify func(json.RawMessage) error, controller podController) (PodProvenance, error) {
+func (r *PodProvenanceReader) readPod(ctx context.Context, credential string, query PodProvenanceQuery, verify func(json.RawMessage) error, check *podReadCheck) (PodProvenance, error) {
 	raw, err := r.readJSON(ctx, credential, r.coreNamespacePath()+"/pods/"+query.Name)
 	if err != nil {
 		return PodProvenance{}, err
@@ -209,25 +212,20 @@ func (r *PodProvenanceReader) readPod(ctx context.Context, credential string, qu
 		return PodProvenance{}, ErrPodProvenanceMismatch
 	}
 	owner := query.Owner
-	if controller == nil {
+	if check == nil {
 		if !slices.Contains(pod.OwnerReferences, owner) {
 			return PodProvenance{}, ErrPodProvenanceMismatch
 		}
 	} else {
 		var ok bool
-		owner, ok = controller(pod.Pod)
+		owner, ok = check.controller(pod.Pod)
 		if !ok {
 			return PodProvenance{}, ErrPodProvenanceMismatch
 		}
 	}
-	var digest string
 	if query.FinalCreateDigest != "" {
-		digest, err = podshape.Persisted(raw)
-		if err != nil {
-			return PodProvenance{}, ErrInvalidResponse
-		}
-		if digest != query.FinalCreateDigest {
-			return PodProvenance{}, ErrPodShapeMismatch
+		if err := verifyPodShape(raw, query.FinalCreateDigest, check); err != nil {
+			return PodProvenance{}, err
 		}
 	}
 	if verify != nil && verify(raw) != nil {
@@ -236,8 +234,27 @@ func (r *PodProvenanceReader) readPod(ctx context.Context, credential string, qu
 
 	return PodProvenance{
 		Pod: pod.Pod, NamespaceUID: r.namespaceUID, ServiceAccountUID: query.ServiceAccountUID,
-		Controller: owner, TemplateDigest: digest,
+		Controller: owner, TemplateDigest: query.FinalCreateDigest,
 	}, nil
+}
+
+func verifyPodShape(raw []byte, approved string, check *podReadCheck) error {
+	var matched bool
+	var err error
+	if check != nil && check.terminalJob {
+		matched, err = podshape.MatchTerminalJobCreate(raw, approved)
+	} else {
+		var digest string
+		digest, err = podshape.Persisted(raw)
+		matched = digest == approved
+	}
+	if err != nil {
+		return ErrInvalidResponse
+	}
+	if !matched {
+		return ErrPodShapeMismatch
+	}
+	return nil
 }
 
 func (q PodProvenanceQuery) valid() bool {

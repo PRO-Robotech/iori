@@ -22,6 +22,7 @@ const (
 	jobProvenanceOtherUID   = "b4cfba02-2537-4ef4-ad39-ecea0568f5bf"
 	jobProvenanceCreator    = "system:serviceaccount:kube-system:job-controller"
 	jobProvenanceCreatorUID = "job-controller-service-account"
+	jobTrackingMetadata     = `"finalizers":["` + podshape.JobTrackingFinalizer + `"],`
 )
 
 func TestVerifyAdmittedJobLaunchUsesOneBoundPodReadDuringInit(t *testing.T) {
@@ -115,6 +116,7 @@ func TestVerifyAdmittedJobLaunchRejectsIneligibleOrChangedLivePod(t *testing.T) 
 		{name: "changed Pod resource version", old: `"resourceVersion":"40"`, replacement: `"resourceVersion":"41"`, want: ErrPodProvenanceMismatch},
 		{name: "changed ServiceAccount", old: `"serviceAccountName":"app-a"`, replacement: `"serviceAccountName":"app-b"`, want: ErrPodProvenanceMismatch},
 		{name: "changed scope", old: `"worker"`, replacement: `"other"`, want: ErrPodProvenanceMismatch},
+		{name: "tracking finalizer removed while active", old: jobTrackingMetadata, replacement: "", want: ErrPodShapeMismatch},
 		{name: "multiple controllers", old: `"ownerReferences":[`, replacement: `"ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"other","uid":"other-owner","controller":true},`, want: ErrInvalidResponse},
 		{name: "terminating Pod", old: `"deletionTimestamp":null`, replacement: `"deletionTimestamp":"2026-12-05T10:30:00Z"`, want: ErrPodProvenanceMismatch},
 		{name: "succeeded Pod", old: `"Pending"`, replacement: `"Succeeded"`, want: ErrPodProvenanceMismatch},
@@ -243,6 +245,7 @@ func TestVerifyAdmittedTerminalJobLaunchPinsPhaseAndLineage(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			live, responses, event := admittedJobPodFixture(t)
 			query := TerminalJobPodProvenanceQuery{JobPodProvenanceQuery: live, JobUID: jobProvenanceUID}
+			mutateJobFixture(t, &responses[2].body, jobTrackingMetadata, "")
 			if test.phase != PodPending {
 				mutateJobFixture(t, &responses[2].body, `"phase":"Pending"`, fmt.Sprintf(`"phase":%q`, test.phase))
 			}
@@ -264,7 +267,8 @@ func TestVerifyAdmittedTerminalJobLaunchPinsPhaseAndLineage(t *testing.T) {
 			switch test.want {
 			case nil:
 				if verified != 1 || requests.Load() != 5 || got.Pod.Phase != test.phase || got.Pod.UID != query.UID ||
-					got.Pod.ResourceVersion != query.ResourceVersion || got.Controller.UID != query.JobUID || got.AuditID != admittedTestAuditID {
+					got.Pod.ResourceVersion != query.ResourceVersion || got.Controller.UID != query.JobUID || got.AuditID != admittedTestAuditID ||
+					!podShapeDigest.MatchString(got.TemplateDigest) || !strings.Contains(event, got.TemplateDigest) {
 					t.Fatalf("terminal proof = %#v, verification calls=%d API requests=%d", got, verified, requests.Load())
 				}
 			case ErrInvalidPodCreateAudit, ErrInvalidPodProvenanceQuery:
@@ -280,6 +284,45 @@ func TestVerifyAdmittedTerminalJobLaunchPinsPhaseAndLineage(t *testing.T) {
 	}
 }
 
+func TestVerifyAdmittedTerminalJobLaunchRejectsTheWrongTrackingHistory(t *testing.T) {
+	for _, test := range []struct {
+		name, persisted string
+		untrackedCreate bool
+	}{
+		{name: "CREATE without the tracker", untrackedCreate: true},
+		{name: "tracker remains on terminal Pod", persisted: jobTrackingMetadata},
+		{name: "unrelated metadata changed", persisted: `"annotations":{"other.example/key":"changed"},`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			live, responses, event := admittedJobPodFixture(t)
+			query := TerminalJobPodProvenanceQuery{JobPodProvenanceQuery: live, JobUID: jobProvenanceUID}
+			if test.untrackedCreate {
+				bound := responses[2].body
+				mutateJobFixture(t, &bound, jobTrackingMetadata, "")
+				untracked, err := admittedJobCreateDigest(bound)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tracked, err := admittedJobCreateDigest(responses[2].body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mutateJobFixture(t, &event, tracked, untracked)
+			}
+			mutateJobFixture(t, &responses[2].body, `"phase":"Pending"`, `"phase":"Succeeded"`)
+			mutateJobFixture(t, &responses[2].body, jobTrackingMetadata, test.persisted)
+			reader, requests := provenanceReaderFixture(t, responses[:3], nil)
+			got, err := reader.VerifyAdmittedTerminalJobLaunch(t.Context(), query, []byte(event), func(json.RawMessage) error {
+				t.Fatal("invalid recovery reached launch verification")
+				return nil
+			})
+			if !errors.Is(err, ErrPodShapeMismatch) || got.AuditID != "" || requests.Load() != 3 {
+				t.Fatalf("terminal proof = %#v, API calls=%d, error=%v", got, requests.Load(), err)
+			}
+		})
+	}
+}
+
 func admittedJobPodFixture(t *testing.T) (JobPodProvenanceQuery, []provenanceResponse, string) {
 	t.Helper()
 	base, responses, event := admittedPodFixture(t)
@@ -288,8 +331,9 @@ func admittedJobPodFixture(t *testing.T) (JobPodProvenanceQuery, []provenanceRes
 		Creator: jobProvenanceCreator, CreatorUID: jobProvenanceCreatorUID}
 	responses[2].body = strings.NewReplacer(`"apps/v1"`, `"batch/v1"`, `"ReplicaSet"`, `"Job"`,
 		`"owner-a"`, fmt.Sprintf(`%q`, query.JobName), `"owner-uid"`, fmt.Sprintf(`%q`, jobProvenanceUID),
+		`"metadata":{`, `"metadata":{`+jobTrackingMetadata,
 		`"status":{}`, `"status":{"phase":"Pending","initContainerStatuses":[{"name":"iori-delivery","ready":false,"restartCount":0,"state":{"running":{}}}]}`).Replace(responses[2].body)
-	digest, err := podshape.Persisted([]byte(responses[2].body))
+	digest, err := admittedJobCreateDigest(responses[2].body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,6 +342,10 @@ func admittedJobPodFixture(t *testing.T) (JobPodProvenanceQuery, []provenanceRes
 	mutateJobFixture(t, &event, `"annotations":{`, fmt.Sprintf(`"annotations":{%q:%q,`,
 		query.WebhookName+"/"+podshape.AuditAnnotationKeyForPod(string(query.UID)), digest))
 	return query, responses, event
+}
+
+func admittedJobCreateDigest(bound string) (string, error) {
+	return podshape.FinalCreate([]byte(strings.Replace(bound, `"nodeName":"node-a",`, "", 1)))
 }
 
 func mutateJobFixture(t *testing.T, input *string, old, replacement string) {

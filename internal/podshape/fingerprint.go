@@ -20,12 +20,18 @@ const (
 	maxPodBytes = 4 << 20
 	maxDepth    = 32
 	domain      = "iori/kubernetes/v1/unbound-pod-shape\x00"
+
+	// Bound the number of candidate fingerprints for the terminal Job check.
+	maxTerminalJobPositions = 16
 )
 
 var ErrInvalidPod = errors.New("invalid Pod for template fingerprint")
 
 // AuditAnnotationKey identifies the structural evidence in an AdmissionResponse.
 const AuditAnnotationKey = "iori-structural-pod-shape-v1"
+
+// JobTrackingFinalizer is the Kubernetes Job controller's Pod accounting finalizer.
+const JobTrackingFinalizer = "batch.kubernetes.io/job-tracking"
 
 // AuditAnnotationKeyForPod identifies one CREATE attempt within a request.
 // The UID must be the canonical Pod UID used in the fingerprint.
@@ -36,47 +42,104 @@ func AuditAnnotationKeyForPod(uid string) string {
 // FinalCreate fingerprints the unbound Pod seen by final validating admission.
 // An explicitly bound Pod requires a different placement profile.
 func FinalCreate(raw []byte) (string, error) {
-	return fingerprint(raw, true)
+	pod, err := canonicalPod(raw, true)
+	if err != nil {
+		return "", err
+	}
+	return fingerprint(pod)
 }
 
 // Persisted fingerprints the same shape after Kubernetes may have bound it.
 // The caller independently verifies placement and the exact Pod UID.
 func Persisted(raw []byte) (string, error) {
-	return fingerprint(raw, false)
+	pod, err := canonicalPod(raw, false)
+	if err != nil {
+		return "", err
+	}
+	return fingerprint(pod)
 }
 
-func fingerprint(raw []byte, create bool) (string, error) {
+// MatchTerminalJobCreate matches a counted Job Pod against its original CREATE
+// fingerprint by reinserting the one tracking finalizer. The caller verifies
+// the terminal phase, ownership and exact Pod identity before invoking it.
+func MatchTerminalJobCreate(raw []byte, approved string) (bool, error) {
+	pod, err := canonicalPod(raw, false)
+	if err != nil {
+		return false, err
+	}
+	metadata := pod["metadata"].(map[string]any)
+	var finalizers []any
+	if value, exists := metadata["finalizers"]; exists {
+		var ok bool
+		finalizers, ok = value.([]any)
+		if !ok {
+			return false, ErrInvalidPod
+		}
+	}
+	for _, value := range finalizers {
+		if !nonemptyString(value) {
+			return false, ErrInvalidPod
+		}
+		if value == JobTrackingFinalizer {
+			return false, nil
+		}
+	}
+
+	// Kubernetes appends the tracker at CREATE and removes it before counting
+	// the Pod. Mutating admission may put more finalizers after it. Try the
+	// last positions, keeping all other finalizers in order.
+	// https://github.com/kubernetes/kubernetes/blob/v1.34.13/pkg/controller/job/job_controller.go#L1760-L1764
+	// https://github.com/kubernetes/kubernetes/blob/v1.34.13/pkg/controller/job/job_controller.go#L1407-L1439
+	candidate := append(finalizers, JobTrackingFinalizer)
+	metadata["finalizers"] = candidate
+	firstPosition := max(0, len(candidate)-maxTerminalJobPositions)
+	for at := len(candidate) - 1; at >= firstPosition; at-- {
+		digest, err := fingerprint(pod)
+		if err != nil {
+			return false, err
+		}
+		if digest == approved {
+			return true, nil
+		}
+		if at > firstPosition {
+			candidate[at-1], candidate[at] = candidate[at], candidate[at-1]
+		}
+	}
+	return false, nil
+}
+
+func canonicalPod(raw []byte, create bool) (map[string]any, error) {
 	if len(raw) > maxPodBytes || !utf8.Valid(raw) {
-		return "", ErrInvalidPod
+		return nil, ErrInvalidPod
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	value, err := readValue(dec, 1)
 	if err != nil {
-		return "", ErrInvalidPod
+		return nil, ErrInvalidPod
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return "", ErrInvalidPod
+		return nil, ErrInvalidPod
 	}
 	pod, ok := value.(map[string]any)
 	if !ok || pod["apiVersion"] != "v1" || pod["kind"] != "Pod" {
-		return "", ErrInvalidPod
+		return nil, ErrInvalidPod
 	}
 	metadata, ok := pod["metadata"].(map[string]any)
 	spec, specOK := pod["spec"].(map[string]any)
 	if !ok || !specOK || len(spec) == 0 || metadata["deletionTimestamp"] != nil ||
 		!nonemptyString(metadata["name"]) || !nonemptyString(metadata["namespace"]) {
-		return "", ErrInvalidPod
+		return nil, ErrInvalidPod
 	}
 	rawUID, _ := metadata["uid"].(string)
 	objectUID, err := uuid.Parse(rawUID)
 	if err != nil || objectUID == uuid.Nil || objectUID.String() != rawUID {
-		return "", ErrInvalidPod
+		return nil, ErrInvalidPod
 	}
 	if rawNode, exists := spec["nodeName"]; exists {
 		node, ok := rawNode.(string)
 		if !ok || (create && node != "") {
-			return "", ErrInvalidPod
+			return nil, ErrInvalidPod
 		}
 	}
 	delete(spec, "nodeName")
@@ -84,6 +147,10 @@ func fingerprint(raw []byte, create bool) (string, error) {
 	delete(metadata, "managedFields")
 	delete(metadata, "resourceVersion")
 	delete(metadata, "creationTimestamp")
+	return pod, nil
+}
+
+func fingerprint(pod map[string]any) (string, error) {
 	canonical, err := json.Marshal(pod)
 	if err != nil {
 		return "", ErrInvalidPod

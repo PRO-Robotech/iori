@@ -44,18 +44,19 @@ type TerminalJobPodProvenanceQuery struct {
 func (r *PodProvenanceReader) VerifyAdmittedJobLaunch(ctx context.Context, query JobPodProvenanceQuery, trustedEvent []byte,
 	verify func(json.RawMessage) error,
 ) (AdmittedPodProvenance, error) {
-	return r.verifyAdmittedJobPod(ctx, query, trustedEvent, verify, func(pod Pod) (OwnerReference, bool) {
+	return r.verifyAdmittedJobPod(ctx, query, trustedEvent, verify, podReadCheck{controller: func(pod Pod) (OwnerReference, bool) {
 		if pod.Phase != PodPending && pod.Phase != PodRunning {
 			return OwnerReference{}, false
 		}
 		return jobPodController(pod, query.JobName)
-	})
+	}})
 }
 
 // VerifyAdmittedTerminalJobLaunch requires the exact enrolled Job as the
 // direct controller of a Succeeded or Failed Pod. An independently verified
-// Metadata CREATE event must bind the persisted Pod's UID to the final seal.
-// The verifier must not retain the raw Pod.
+// Metadata CREATE event must bind the persisted Pod's UID to the final seal,
+// including the tracking finalizer removed during Job accounting. The verifier
+// must not retain the raw Pod.
 func (r *PodProvenanceReader) VerifyAdmittedTerminalJobLaunch(ctx context.Context, query TerminalJobPodProvenanceQuery, trustedEvent []byte,
 	verify func(json.RawMessage) error,
 ) (AdmittedPodProvenance, error) {
@@ -63,17 +64,20 @@ func (r *PodProvenanceReader) VerifyAdmittedTerminalJobLaunch(ctx context.Contex
 		query.JobUID == query.UID || query.CreatorUID == "" {
 		return AdmittedPodProvenance{}, ErrInvalidPodProvenanceQuery
 	}
-	return r.verifyAdmittedJobPod(ctx, query.JobPodProvenanceQuery, trustedEvent, verify, func(pod Pod) (OwnerReference, bool) {
-		if pod.Phase != PodSucceeded && pod.Phase != PodFailed {
-			return OwnerReference{}, false
-		}
-		owner, ok := jobPodController(pod, query.JobName)
-		return owner, ok && owner.UID == query.JobUID
+	return r.verifyAdmittedJobPod(ctx, query.JobPodProvenanceQuery, trustedEvent, verify, podReadCheck{
+		terminalJob: true,
+		controller: func(pod Pod) (OwnerReference, bool) {
+			if pod.Phase != PodSucceeded && pod.Phase != PodFailed {
+				return OwnerReference{}, false
+			}
+			owner, ok := jobPodController(pod, query.JobName)
+			return owner, ok && owner.UID == query.JobUID
+		},
 	})
 }
 
 func (r *PodProvenanceReader) verifyAdmittedJobPod(ctx context.Context, query JobPodProvenanceQuery, trustedEvent []byte,
-	verify func(json.RawMessage) error, controller podController,
+	verify func(json.RawMessage) error, check podReadCheck,
 ) (AdmittedPodProvenance, error) {
 	if r == nil || r.http == nil {
 		return AdmittedPodProvenance{}, ErrInvalidConfig
@@ -94,7 +98,7 @@ func (r *PodProvenanceReader) verifyAdmittedJobPod(ctx context.Context, query Jo
 		return AdmittedPodProvenance{}, err
 	}
 	pod.FinalCreateDigest = audit.digest
-	provenance, err := r.readProvenance(ctx, pod, verify, controller)
+	provenance, err := r.readProvenance(ctx, pod, verify, &check)
 	if err != nil {
 		return AdmittedPodProvenance{}, err
 	}

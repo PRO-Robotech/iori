@@ -9,6 +9,13 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
+const (
+	jobControllerUIDLabel       = "batch.kubernetes.io/controller-uid"
+	jobNameLabel                = "batch.kubernetes.io/job-name"
+	legacyJobControllerUIDLabel = "controller-uid"
+	legacyJobNameLabel          = "job-name"
+)
+
 // ListJobPods returns the direct children of an exact Job and the collection
 // resource version of a complete current namespace Pod snapshot. The reader
 // needs list access to core Pods in the pinned namespace. It reads without a
@@ -32,17 +39,22 @@ func (r *PodProvenanceReader) ListJobPods(ctx context.Context, name string, uid 
 	}
 	list := Reader{endpoint: r.origin, http: r.http, namespace: r.namespace}
 	list.endpoint.Path = r.coreNamespacePath() + "/pods"
+	var conflicting bool
 	snapshot, err := list.listMatching(ctx, credential, "", func(item podJSON) bool {
-		return possibleJobPod(item, name, uid)
+		if !possibleJobPod(item, name, uid) {
+			return false
+		}
+		owner, ok := jobPodController(item.Pod, name)
+		if !ok || owner.UID != uid || !matchesJobPodLabels(item.labels, name, uid) {
+			conflicting = true
+		}
+		return true
 	})
 	if err != nil {
 		return Snapshot{}, err
 	}
-	for _, pod := range snapshot.Pods {
-		owner, ok := jobPodController(pod, name)
-		if !ok || owner.UID != uid {
-			return Snapshot{}, ErrPodProvenanceMismatch
-		}
+	if conflicting {
+		return Snapshot{}, ErrPodProvenanceMismatch
 	}
 	if err := r.verifyNamespace(ctx, credential); err != nil {
 		return Snapshot{}, err
@@ -56,6 +68,13 @@ func possibleJobPod(pod podJSON, name string, uid UID) bool {
 			return true
 		}
 	}
-	return pod.labels["batch.kubernetes.io/controller-uid"] == string(uid) || pod.labels["controller-uid"] == string(uid) ||
-		pod.labels["batch.kubernetes.io/job-name"] == name || pod.labels["job-name"] == name
+	return pod.labels[jobControllerUIDLabel] == string(uid) || pod.labels[legacyJobControllerUIDLabel] == string(uid) ||
+		pod.labels[jobNameLabel] == name || pod.labels[legacyJobNameLabel] == name
+}
+
+func matchesJobPodLabels(labels podLabels, name string, uid UID) bool {
+	legacyName, hasLegacyName := labels[legacyJobNameLabel]
+	legacyUID, hasLegacyUID := labels[legacyJobControllerUIDLabel]
+	return labels[jobNameLabel] == name && labels[jobControllerUIDLabel] == string(uid) &&
+		(!hasLegacyName || legacyName == name) && (!hasLegacyUID || legacyUID == string(uid))
 }

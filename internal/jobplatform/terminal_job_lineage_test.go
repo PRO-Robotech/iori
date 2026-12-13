@@ -276,7 +276,9 @@ func terminalApprovalFixture(t *testing.T) (jobledger.Ticket, workloadplans.Appr
 	labels := metadata["labels"].(map[string]any)
 	labels["job-name"], labels["batch.kubernetes.io/job-name"] = ticket.Slot.Name, ticket.Slot.Name
 	labels["controller-uid"], labels["batch.kubernetes.io/controller-uid"] = nativeTemplateJobUID, nativeTemplateJobUID
+	metadata["finalizers"] = []string{podshape.JobTrackingFinalizer}
 	injectTerminalDelivery(t, pod, direct, runtime)
+	delete(metadata, "finalizers")
 	pod["status"] = map[string]string{"phase": "Succeeded"}
 	pod["spec"].(map[string]any)["nodeName"] = "node-a"
 	return ticket, record, mustJSON(t, pod), runtime
@@ -339,7 +341,12 @@ func injectTerminalDelivery(t *testing.T, pod map[string]any, approval launchadm
 
 func terminalPodAudit(t *testing.T, pod []byte, creator string, uid kubeobserve.UID, namespace string) []byte {
 	t.Helper()
-	digest, err := podshape.Persisted(pod)
+	create := editInventoryPod(t, pod, func(object, metadata map[string]any) {
+		delete(object, "status")
+		delete(object["spec"].(map[string]any), "nodeName")
+		metadata["finalizers"] = []string{podshape.JobTrackingFinalizer}
+	})
+	digest, err := podshape.FinalCreate(create)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -28,6 +28,11 @@ func TestObserveTerminalJobInventoryBindsBothSnapshotsToExactLineage(t *testing.
 			f, runtime := terminalInventoryFixture(t)
 			f.entry.FenceClaimed = finished
 			if !finished {
+				f.podBody = editInventoryPod(t, f.podBody, func(_, metadata map[string]any) {
+					labels := metadata["labels"].(map[string]any)
+					delete(labels, "job-name")
+					delete(labels, "controller-uid")
+				})
 				f.job.Succeeded, f.job.Failed = 0, 1
 				f.job.Conditions = []kubeobserve.JobCondition{{Type: "Failed", Status: "True", LastTransitionTime: f.job.CompletionTime}}
 				f.job.CompletionTime = nil
@@ -112,6 +117,12 @@ func TestObserveTerminalJobInventoryRejectsUncertainEvidence(t *testing.T) {
 			})
 			return pages
 		}},
+		{"exact owner but conflicting canonical controller UID", changeInventoryLabel(t, "batch.kubernetes.io/controller-uid", otherInventoryPod)},
+		{"exact owner but conflicting canonical Job name", changeInventoryLabel(t, "batch.kubernetes.io/job-name", "other-job")},
+		{"exact owner but missing canonical controller UID", changeInventoryLabel(t, "batch.kubernetes.io/controller-uid", nil)},
+		{"exact owner but missing canonical Job name", changeInventoryLabel(t, "batch.kubernetes.io/job-name", nil)},
+		{"exact owner but conflicting legacy controller UID", changeInventoryLabel(t, "controller-uid", otherInventoryPod)},
+		{"exact owner but empty legacy Job name", changeInventoryLabel(t, "job-name", "")},
 		{"earlier failed attempt absent from current list", func(f *terminalLineageFixture, pages []inventoryPage) []inventoryPage {
 			f.job.Failed = 1
 			return pages
@@ -173,6 +184,21 @@ func TestObserveTerminalJobInventoryRejectsUncertainEvidence(t *testing.T) {
 				t.Fatalf("returned inventory=%t and error=%v, want unavailable evidence", result != nil, err)
 			}
 		})
+	}
+}
+
+func changeInventoryLabel(t *testing.T, key string, value any) func(*terminalLineageFixture, []inventoryPage) []inventoryPage {
+	t.Helper()
+	return func(f *terminalLineageFixture, pages []inventoryPage) []inventoryPage {
+		pages[0].pods[0] = editInventoryPod(t, f.podBody, func(_, metadata map[string]any) {
+			labels := metadata["labels"].(map[string]any)
+			if value == nil {
+				delete(labels, key)
+			} else {
+				labels[key] = value
+			}
+		})
+		return pages
 	}
 }
 
