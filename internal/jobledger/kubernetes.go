@@ -16,6 +16,8 @@ type KubernetesBackend struct {
 	arbiter *kubeobserve.JobArbiter
 }
 
+var _ fenceDispatchBackend = (*KubernetesBackend)(nil)
+
 func NewKubernetesBackend(clusterID string, config kubeobserve.JobArbiterConfig) (*KubernetesBackend, error) {
 	if !referencePattern.MatchString(clusterID) || !namePattern.MatchString(config.Namespace) ||
 		!referencePattern.MatchString(string(config.NamespaceUID)) {
@@ -102,12 +104,12 @@ func (b *KubernetesBackend) Create(ctx context.Context, ticket Ticket, pod json.
 	return b.arbiter.Create(ctx, claim, pod)
 }
 
-func (b *KubernetesBackend) PrepareFence(ctx context.Context, ticket Ticket) (func(context.Context) error, error) {
+func (b *KubernetesBackend) PrepareFenceDispatch(ctx context.Context, ticket Ticket) (func(context.Context, string) error, error) {
 	claim, err := b.claim(ticket)
 	if err != nil {
 		return nil, err
 	}
-	send, err := b.arbiter.PrepareFence(ctx, claim)
+	send, err := b.arbiter.PrepareFenceDispatch(ctx, claim)
 	if errors.Is(err, kubeobserve.ErrJobIdentityMismatch) {
 		return nil, ErrDenied
 	}

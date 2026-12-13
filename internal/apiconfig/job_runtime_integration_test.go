@@ -28,7 +28,7 @@ import (
 func TestOpenJobEffectOwnerIsolatesItsThreeTLSListeners(t *testing.T) {
 	directory := protectedFixtureDir(t)
 	database := effectTestDatabase(t, directory, "iori_job_effect_startup_test", "iori_job_effect_startup_login",
-		"iori_job_ledger_runtime", "20261205130000_job_ledger.sql", "20261205140000_job_outcomes.sql")
+		"iori_job_ledger_runtime", "20261205130000_job_ledger.sql", "20261205140000_job_outcomes.sql", "20261213020000_job_fence_dispatch.sql")
 	caFile, caKey := writeTLSFiles(t, directory)
 	server := effectTestCertificate(t, directory, caFile, caKey, "job-server", effectTestServerURI, x509.ExtKeyUsageServerAuth, 2)
 	issue := func(name, uri string, serial int64) MTLS {

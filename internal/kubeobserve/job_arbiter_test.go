@@ -144,6 +144,41 @@ func TestJobArbiterPreparesFenceWithoutSendingIt(t *testing.T) {
 	}
 }
 
+func TestJobArbiterSendsAuditIDOnOneFenceCreate(t *testing.T) {
+	const auditID = "df9cd543-253b-4b80-aecb-fc72c5156930"
+	var posts atomic.Int32
+	arbiter := newTestJobArbiter(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == jobNamespacePath:
+			if r.Header.Get("Audit-ID") != "" {
+				t.Error("fence Audit-ID reached a Namespace read")
+			}
+			writeJSON(w, arbiterNamespace)
+		case r.Method == http.MethodPost && r.URL.Path == arbiterCollection:
+			posts.Add(1)
+			if values := r.Header.Values("Audit-ID"); len(values) != 1 || values[0] != auditID || r.Header.Get("Idempotency-Key") != "" {
+				t.Errorf("unexpected audit correlation headers: %v", values)
+			}
+			w.WriteHeader(http.StatusConflict)
+		default:
+			t.Errorf("unexpected Kubernetes request: %s %s", r.Method, r.URL)
+		}
+	}, nil)
+	send, err := arbiter.PrepareFenceDispatch(t.Context(), arbiterClaim())
+	if err != nil || send == nil || posts.Load() != 0 {
+		t.Fatalf("preparation sent %d POST(s): %v", posts.Load(), err)
+	}
+	if err := send(t.Context(), ""); !errors.Is(err, ErrInvalidJobQuery) || posts.Load() != 0 {
+		t.Fatalf("missing Audit-ID sent %d POST(s): %v", posts.Load(), err)
+	}
+	if err := send(t.Context(), auditID); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("conflicting CREATE returned %v", err)
+	}
+	if err := send(t.Context(), auditID); !errors.Is(err, ErrInvalidJobQuery) || posts.Load() != 1 {
+		t.Fatalf("prepared fence sent %d POST(s): %v", posts.Load(), err)
+	}
+}
+
 func TestJobArbiterRejectsInvalidInputsAndCredentials(t *testing.T) {
 	handler := func(http.ResponseWriter, *http.Request) { t.Error("invalid data reached Kubernetes") }
 	arbiter := newTestJobArbiter(t, handler, nil)

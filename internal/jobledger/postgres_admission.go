@@ -61,7 +61,7 @@ func (s *Postgres) Shutdown() { s.pool.Close() }
 // evidence and protect opening deadlines and policy admission.
 const (
 	postgresGateGuardSHA256     = "b8d700e02a82d2e2d86b1d8c16adace4f73aebe724a4f8d4f67ef6ed0b6fcfa1"
-	postgresRunGuardSHA256      = "e4079f7bd72fdc56ca448337a76a1e5b7898c7ab84ebb9d066ba32b23bd6f852"
+	postgresRunGuardSHA256      = "c7e6784a5af4d16c95c91b2caf7eb0f3a67525f53805cf75fbbfd10990937c03"
 	postgresOutcomeGuardSHA256  = "860b1bfe840f2a191c7b5ad2b4f015eb72627e4f82620e69ab5ca751c00ca95d"
 	postgresGateBaseGuardSHA256 = "873fc43659b0510cd18ef2e6aef9e20454444aca8f557168119aee10ee3e6535"
 	postgresRunBaseGuardSHA256  = "62890b91e58c2f31bccc57f733618606af3ecc35f4864ba7ee03844510d9b8d4"
@@ -73,7 +73,8 @@ func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
 			CASE c.relname WHEN 'gates' THEN ARRAY['generation','revision','targets_digest','controller_id','is_open',
 				'fence_ready_at','barrier_expires_at','barrier_digest','base_policy_generation',
 				'trusted_policy_generation','trusted_policy_id','trusted_policy_revision','trusted_policy_digest','activation_bundle_digest']
-			WHEN 'runs' THEN ARRAY['state','object_uid','fence_claimed']
+			WHEN 'runs' THEN ARRAY['state','object_uid','fence_claimed','fence_dispatch_audit_id','fence_dispatch_generation',
+				'fence_dispatch_revision','fence_dispatch_targets_digest','fence_dispatch_controller_id']
 			ELSE ARRAY[]::text[] END AS writable
 		FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
 		WHERE n.nspname = 'iori_job_ledger' AND c.relname IN ('gates', 'runs', 'outcomes')
@@ -94,7 +95,12 @@ func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
 		UNION ALL SELECT 'gates', name, datatype, collation_id FROM expected_policy_columns
 		UNION ALL SELECT 'runs', name, datatype, collation_id FROM expected_policy_columns
 		UNION ALL VALUES ('runs', 'trusted_manifest_digest', 'text'::regtype, 'pg_catalog."C"'::regcollation::oid),
-			('runs', 'trusted_usable_until', 'timestamptz'::regtype, 0::oid)
+			('runs', 'trusted_usable_until', 'timestamptz'::regtype, 0::oid),
+			('runs', 'fence_dispatch_audit_id', 'uuid'::regtype, 0::oid),
+			('runs', 'fence_dispatch_generation', 'bigint'::regtype, 0::oid),
+			('runs', 'fence_dispatch_revision', 'bigint'::regtype, 0::oid),
+			('runs', 'fence_dispatch_targets_digest', 'text'::regtype, 'pg_catalog."C"'::regcollation::oid),
+			('runs', 'fence_dispatch_controller_id', 'text'::regtype, 'pg_catalog."C"'::regcollation::oid)
 	), expected_triggers(relation, name, events, body_hash) AS (VALUES
 		('gates', 'guard_gate', 23, $1::text),
 		('runs', 'guard_run', 23, $2::text),
@@ -118,6 +124,7 @@ func checkPostgresAdmission(ctx context.Context, conn *pgx.Conn) error {
 		('gates', 'p'::"char", ARRAY['installation_id','environment_id','target_id']),
 		('runs', 'p', ARRAY['installation_id','environment_id','component_id','run_key']),
 		('runs', 'u', ARRAY['cluster_id','namespace_uid','object_name']),
+		('runs', 'u', ARRAY['fence_dispatch_audit_id']),
 		('outcomes', 'p', ARRAY['installation_id','environment_id','component_id','run_key'])
 	), actual_keys AS (
 		SELECT r.relname::text, c.contype, ARRAY(

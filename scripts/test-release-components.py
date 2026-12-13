@@ -54,6 +54,7 @@ JOB_CONTRACTS = {
 }
 JOB_PLANS_CONTRACT = "contracts/job-plans.sql"
 JOB_ISSUANCE_CONTRACT = "contracts/job-issuance.sql"
+JOB_FENCE_DISPATCH_CONTRACT = "contracts/job-fence-dispatch.sql"
 WORKLOAD_CONTRACT = "contracts/workload-readback.sql"
 WORKLOAD_PLANS_CONTRACT = "contracts/workload-plans.sql"
 WORKLOAD_FENCE_CONTRACT = "contracts/workload-fence.sql"
@@ -141,7 +142,15 @@ class ReleaseComponentsTest(unittest.TestCase):
             contract = self.metadata["contracts"].pop(name)
             (self.bundle / contract["path"]).unlink()
 
+    def downgrade_to_v25(self):
+        del self.metadata["contracts"]["jobFenceDispatch"]
+        (self.bundle / JOB_FENCE_DISPATCH_CONTRACT).unlink()
+        self.metadata["version"] = 25
+        self.update_bundle()
+
     def downgrade_to_v24(self):
+        if "jobFenceDispatch" in self.metadata["contracts"]:
+            self.downgrade_to_v25()
         self.remove_component(CONTROLLER)
         del self.metadata["contracts"]["jobIssuance"]
         (self.bundle / JOB_ISSUANCE_CONTRACT).unlink()
@@ -641,6 +650,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected release site asset inventory: deploy/envoy-gateway", self.verify().stderr)
 
     def test_v25_includes_verified_controller_image(self):
+        self.downgrade_to_v25()
         self.assert_verified_image_without_native_install(CONTROLLER, 25, V25_COMPONENTS)
         self.assert_rejects_changed_runtime_after_rehashing_oci_graph(CONTROLLER, invalid_arg="--config")
 
@@ -661,11 +671,25 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected release components", self.render("controller", *options).stderr)
 
     def test_v25_requires_and_verifies_protected_job_issuance_contract(self):
+        self.downgrade_to_v25()
         self.assert_verified_image_and_database_contract(
             WORKLOAD_DELIVERY_OWNER, JOB_ISSUANCE_CONTRACT,
             "20261213010000_job_issuance.sql", "jobIssuance",
         )
         self.assert_requires_and_verifies_contract(JOB_ISSUANCE_CONTRACT, "jobIssuance")
+
+    def test_v26_requires_and_verifies_job_fence_dispatch_contract(self):
+        self.assertEqual(self.metadata["version"], 26)
+        self.assert_verified_image_and_database_contract(
+            JOB_EFFECT_OWNER, JOB_FENCE_DISPATCH_CONTRACT,
+            "20261213020000_job_fence_dispatch.sql", "jobFenceDispatch",
+        )
+        self.assert_requires_and_verifies_contract(JOB_FENCE_DISPATCH_CONTRACT, "jobFenceDispatch")
+
+    def test_v25_rejects_v26_job_fence_dispatch_contract(self):
+        self.metadata["version"] = 25
+        self.update_bundle()
+        self.assertIn("unexpected release contract", self.verify().stderr)
 
     def test_v25_requires_v24_site_assets(self):
         self.assertEqual(len(self.metadata["siteAssets"]), 17)
@@ -1222,7 +1246,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (26, "25", 25.0, True):
+        for version in (27, "26", 26.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()

@@ -20,7 +20,18 @@ func TestPostgresJobOwnerClosesDelayedLaunchAcrossPools(t *testing.T) {
 	first := openPostgresJobLedger(t, config, wal)
 	second := openPostgresJobLedger(t, config, wal)
 	gate, fixture := postgresJobTestTicket("owner")
-	backend := new(fixtureBackend)
+	next := nextPostgresJobGate(gate)
+	slot := fixture.Slot
+	slot.Name = JobName(fixture.Key)
+	backend := &fixtureFenceDispatchBackend{fixtureBackend: new(fixtureBackend), checkDispatch: func(ctx context.Context, auditID string) error {
+		entry, err := first.ReadSlot(ctx, slot)
+		if err != nil || entry == nil || !entry.FenceClaimed || entry.FenceDispatch.Gate != next ||
+			entry.FenceDispatch.AuditID != auditID || !entry.FenceDispatch.valid(entry.Ticket) {
+			t.Errorf("native send did not receive the WAL-confirmed Audit-ID: %+v, %v", entry, err)
+			return ErrUnavailable
+		}
+		return nil
+	}}
 	before, release := make(chan struct{}), make(chan struct{})
 	backend.beforeCreate = func(ctx context.Context) error {
 		close(before)
@@ -62,8 +73,6 @@ func TestPostgresJobOwnerClosesDelayedLaunchAcrossPools(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	slot := fixture.Slot
-	slot.Name = JobName(fixture.Key)
 	entry, err := second.ReadSlot(ctx, slot)
 	if err != nil || entry == nil || entry.Ticket.Key != fixture.Key || entry.State != Reserved {
 		t.Fatalf("admission could not read the reserved physical slot: %+v, %v", entry, err)
@@ -73,7 +82,6 @@ func TestPostgresJobOwnerClosesDelayedLaunchAcrossPools(t *testing.T) {
 	if entry, err := second.ReadSlot(ctx, wrongNamespace); entry != nil || !errors.Is(err, ErrDenied) {
 		t.Fatalf("mismatched namespace name returned a reserved slot: %+v, %v", entry, err)
 	}
-	next := nextPostgresJobGate(gate)
 	if _, err := newOwner.Close(ctx, next); err != nil {
 		t.Fatal(err)
 	}
@@ -102,6 +110,24 @@ func TestPostgresJobOwnerClosesDelayedLaunchAcrossPools(t *testing.T) {
 	if err != nil || replay != sealed || backend.fences.Load() != 1 || backend.starts.Load() != 1 || wal.confirmed.Load() == 0 {
 		t.Fatalf("successor did not recover the single durable result: %+v %v", replay, err)
 	}
+}
+
+type fixtureFenceDispatchBackend struct {
+	*fixtureBackend
+	checkDispatch func(context.Context, string) error
+}
+
+func (b *fixtureFenceDispatchBackend) PrepareFenceDispatch(ctx context.Context, ticket Ticket) (func(context.Context, string) error, error) {
+	send, err := b.PrepareFence(ctx, ticket)
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context, auditID string) error {
+		if err := b.checkDispatch(ctx, auditID); err != nil {
+			return err
+		}
+		return send(ctx)
+	}, nil
 }
 
 func TestPostgresJobOwnerRecoversActiveRunAfterUnconfirmedRecognition(t *testing.T) {

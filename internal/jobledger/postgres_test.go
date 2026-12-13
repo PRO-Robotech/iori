@@ -230,19 +230,44 @@ func TestPostgresJobLedger(t *testing.T) {
 		if _, err := second.Open(ctx, successor, postgresJobTestOpeningPermit(successor)); !errors.Is(err, ErrDenied) {
 			t.Fatalf("unresolved reservation failed to block opening: %v", err)
 		}
+		const booleanOnly = `UPDATE iori_job_ledger.runs SET fence_claimed = true WHERE ` + runKeyPredicate
+		var rejected *pgconn.PgError
+		if _, err := first.pool.Exec(ctx, booleanOnly, postgresRunKeyArgs(ticket.Key)...); !errors.As(err, &rejected) || rejected.Code != "23514" {
+			t.Fatalf("updated journal accepted a claim with missing Audit-ID: %v", err)
+		}
+		issued := make(chan FenceDispatch, 2)
 		requireOnePostgresJobPermit(t, racePostgresJobPermits(first, second, func(s *Postgres) (bool, error) {
-			return s.ClaimFence(ctx, successor, ticket)
+			dispatch, err := s.ClaimFenceDispatch(ctx, successor, ticket)
+			if dispatch != (FenceDispatch{}) {
+				issued <- dispatch
+			}
+			return dispatch != (FenceDispatch{}), err
 		}))
-		if current, err := first.Read(ctx, ticket.Key); err != nil || current == nil || !current.FenceClaimed || current.State != Reserved {
+		dispatch := <-issued
+		if dispatch.Gate != successor || !dispatch.valid(ticket) {
+			t.Fatalf("dispatch is missing its exact successor or Audit-ID: %+v", dispatch)
+		}
+		if current, err := first.Read(ctx, ticket.Key); err != nil || current == nil || !current.FenceClaimed ||
+			current.State != Reserved || current.FenceDispatch != dispatch {
 			t.Fatalf("claimed dispatch state: %+v %v", current, err)
 		}
+		const replaceAuditID = `UPDATE iori_job_ledger.runs SET fence_dispatch_audit_id = pg_catalog.gen_random_uuid() WHERE ` + runKeyPredicate
+		if _, err := first.pool.Exec(ctx, replaceAuditID, postgresRunKeyArgs(ticket.Key)...); !errors.As(err, &rejected) || rejected.Code != "23514" {
+			t.Fatalf("runtime rewrote a claimed Audit-ID: %v", err)
+		}
 		fence := Physical{UID: "fence-uid", Kind: PhysicalFence}
-		if entry, err := second.Resolve(ctx, ticket, fence); err != nil || entry.State != Fenced || entry.Object != fence {
+		if entry, err := second.Resolve(ctx, ticket, fence); err != nil || entry.State != Fenced || entry.Object != fence || entry.FenceDispatch != dispatch {
 			t.Fatalf("durable fence observation: %+v %v", entry, err)
 		}
 		checkpointPostgresJobGate(t, second, successor)
 		if opened, err := second.Open(ctx, successor, postgresJobTestOpeningPermit(successor)); err != nil || !opened.Open {
 			t.Fatalf("settled successor: %+v %v", opened, err)
+		}
+		if _, err := second.Close(ctx, nextPostgresJobGate(successor)); err != nil {
+			t.Fatal(err)
+		}
+		if current, err := second.ReadSlot(ctx, ticket.Slot); err != nil || current == nil || current.FenceDispatch != dispatch {
+			t.Fatalf("advancing the gate changed the historical dispatch: %+v %v", current, err)
 		}
 	})
 
@@ -266,12 +291,16 @@ func TestPostgresJobLedger(t *testing.T) {
 			t.Fatal(err)
 		}
 		wal.reject.Store(true)
-		if permit, err := first.ClaimFence(ctx, successor, ticket); permit || !errors.Is(err, store.ErrWALUnavailable) {
-			t.Fatalf("unconfirmed fence permit=%t %v", permit, err)
+		if dispatch, err := first.ClaimFenceDispatch(ctx, successor, ticket); dispatch != (FenceDispatch{}) || !errors.Is(err, store.ErrWALUnavailable) {
+			t.Fatalf("unconfirmed fence permit=%+v %v", dispatch, err)
 		}
 		wal.reject.Store(false)
-		if permit, err := second.ClaimFence(ctx, successor, ticket); permit || err != nil {
-			t.Fatalf("release after uncertain claim: permit=%t %v", permit, err)
+		if current, err := second.ReadSlot(ctx, ticket.Slot); err != nil || current == nil || !current.FenceClaimed ||
+			current.FenceDispatch.Gate != successor || !current.FenceDispatch.valid(ticket) {
+			t.Fatalf("ambiguous commit lost its durable identity: %+v %v", current, err)
+		}
+		if dispatch, err := second.ClaimFenceDispatch(ctx, successor, ticket); dispatch != (FenceDispatch{}) || err != nil {
+			t.Fatalf("release after uncertain claim: permit=%+v %v", dispatch, err)
 		}
 		if _, err := second.Open(ctx, successor, postgresJobTestOpeningPermit(successor)); !errors.Is(err, ErrDenied) {
 			t.Fatalf("claimed permission bypassed physical uncertainty: %v", err)
@@ -590,6 +619,51 @@ func TestPostgresJobLedger(t *testing.T) {
 	})
 }
 
+func TestPostgresJobLedgerPreservesHistoricalFenceClaims(t *testing.T) {
+	ctx := t.Context()
+	config, admin := postgresJobLedgerFixture(t,
+		readPostgresJobMigration(t, "20261205130000_job_ledger.sql"),
+		readPostgresJobMigration(t, "20261205140000_job_outcomes.sql"))
+	wal := new(postgresJobLedgerWAL)
+	if ledger, err := OpenPostgres(ctx, config, wal); ledger != nil || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("unmigrated ledger passed PostgreSQL admission: %v", err)
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	legacy := &Postgres{pool: pool, authority: wal}
+	gate, ticket := postgresJobTestTicket("historical")
+	openPostgresJobGate(t, legacy, gate)
+	if _, err := pool.Exec(ctx, insertRun, append(postgresTicketArgs(ticket), int64(0))...); err != nil {
+		t.Fatal(err)
+	}
+	successor := nextPostgresJobGate(gate)
+	if _, err := legacy.Close(ctx, successor); err != nil {
+		t.Fatal(err)
+	}
+	const legacyClaim = `UPDATE iori_job_ledger.runs SET fence_claimed = true WHERE ` + runKeyPredicate
+	if _, err := pool.Exec(ctx, legacyClaim, postgresRunKeyArgs(ticket.Key)...); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"SET ROLE iori_job_ledger_test_owner",
+		readPostgresJobMigration(t, "20261213020000_job_fence_dispatch.sql"), "RESET ROLE"} {
+		if _, err := admin.Exec(ctx, query, pgx.QueryExecModeSimpleProtocol); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ledger := openPostgresJobLedger(t, config, wal)
+	if dispatch, err := ledger.ClaimFenceDispatch(ctx, successor, ticket); dispatch != (FenceDispatch{}) || err != nil {
+		t.Fatalf("historical claim issued a new permit: %+v %v", dispatch, err)
+	}
+	fence := Physical{UID: "historical-fence", Kind: PhysicalFence}
+	if entry, err := ledger.Resolve(ctx, ticket, fence); err != nil || !entry.FenceClaimed || entry.FenceDispatch != (FenceDispatch{}) ||
+		entry.State != Fenced || entry.Object != fence {
+		t.Fatalf("historical claim lost its retained outcome: %+v %v", entry, err)
+	}
+}
+
 func TestPostgresJobLedgerRejectsTrialLayout(t *testing.T) {
 	ctx := t.Context()
 	_, admin := postgresJobLedgerFixture(t)
@@ -767,7 +841,7 @@ func openPostgresJobLedger(t *testing.T, config *pgxpool.Config, authority store
 	return ledger
 }
 
-func postgresJobLedgerFixture(t *testing.T) (*pgxpool.Config, *pgx.Conn) {
+func postgresJobLedgerFixture(t *testing.T, contracts ...string) (*pgxpool.Config, *pgx.Conn) {
 	t.Helper()
 	socket := os.Getenv("IORI_DL01_SOCKET")
 	if socket == "" {
@@ -824,17 +898,18 @@ func postgresJobLedgerFixture(t *testing.T) (*pgxpool.Config, *pgx.Conn) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = admin.Close(context.Background()) })
-	migration := readPostgresJobMigration(t, "20261205130000_job_ledger.sql")
-	outcomes := readPostgresJobMigration(t, "20261205140000_job_outcomes.sql")
-	for _, query := range []string{
-		`SET ROLE iori_job_ledger_test_owner`,
-		migration,
-		migration,
-		outcomes,
-		outcomes,
+	if len(contracts) == 0 {
+		for _, filename := range []string{"20261205130000_job_ledger.sql", "20261205140000_job_outcomes.sql", "20261213020000_job_fence_dispatch.sql"} {
+			contract := readPostgresJobMigration(t, filename)
+			contracts = append(contracts, contract, contract)
+		}
+	}
+	queries := append([]string{`SET ROLE iori_job_ledger_test_owner`}, contracts...)
+	queries = append(queries,
 		`RESET ROLE`,
 		`GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_job_ledger_runtime`,
-	} {
+	)
+	for _, query := range queries {
 		if _, err := admin.Exec(ctx, query, pgx.QueryExecModeSimpleProtocol); err != nil {
 			t.Fatalf("install job ledger schema: %v", err)
 		}

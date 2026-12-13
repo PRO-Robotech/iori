@@ -15,6 +15,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/distribution/reference"
+	"github.com/google/uuid"
 )
 
 const (
@@ -172,6 +173,30 @@ func (a *JobArbiter) InstallFence(ctx context.Context, claim JobClaim) error {
 // PrepareFence checks the credential and exact Namespace before the owner
 // spends its durable permit. The returned function can send at most once.
 func (a *JobArbiter) PrepareFence(ctx context.Context, claim JobClaim) (func(context.Context) error, error) {
+	send, err := a.prepareFence(ctx, claim)
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context) error { return send(ctx, "") }, nil
+}
+
+// PrepareFenceDispatch prepares a fence CREATE whose Audit-ID comes from the
+// originating WAL-confirmed claim. The header is sent on that POST alone.
+func (a *JobArbiter) PrepareFenceDispatch(ctx context.Context, claim JobClaim) (func(context.Context, string) error, error) {
+	send, err := a.prepareFence(ctx, claim)
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context, auditID string) error {
+		id, err := uuid.Parse(auditID)
+		if err != nil || id == uuid.Nil || id.String() != auditID {
+			return ErrInvalidJobQuery
+		}
+		return send(ctx, auditID)
+	}, nil
+}
+
+func (a *JobArbiter) prepareFence(ctx context.Context, claim JobClaim) (func(context.Context, string) error, error) {
 	if err := a.validate(claim); err != nil {
 		return nil, err
 	}
@@ -410,10 +435,10 @@ func (a *JobArbiter) create(ctx context.Context, claim JobClaim, kind string, te
 	if err != nil {
 		return err
 	}
-	return send(ctx)
+	return send(ctx, "")
 }
 
-func (a *JobArbiter) prepareCreate(ctx context.Context, claim JobClaim, kind string, template json.RawMessage) (func(context.Context) error, error) {
+func (a *JobArbiter) prepareCreate(ctx context.Context, claim JobClaim, kind string, template json.RawMessage) (func(context.Context, string) error, error) {
 	marker, parallelism := claim.RunMarker, 1
 	if kind == JobKindFence {
 		marker, parallelism = claim.FenceMarker, 0
@@ -454,9 +479,12 @@ func (a *JobArbiter) prepareCreate(ctx context.Context, claim JobClaim, kind str
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
 	var used atomic.Bool
-	return func(ctx context.Context) error {
+	return func(ctx context.Context, auditID string) error {
 		if !used.CompareAndSwap(false, true) {
 			return ErrInvalidJobQuery
+		}
+		if auditID != "" {
+			req.Header.Set("Audit-ID", auditID)
 		}
 		ctx, cancel := context.WithTimeout(ctx, a.scope.timeout)
 		defer cancel()

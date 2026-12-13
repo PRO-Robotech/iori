@@ -23,6 +23,7 @@ type Postgres struct {
 }
 
 var _ Journal = (*Postgres)(nil)
+var _ fenceDispatchJournal = (*Postgres)(nil)
 
 type postgresGate struct {
 	Gate
@@ -39,7 +40,9 @@ const insertRun = `INSERT INTO iori_job_ledger.runs (` + ticketColumns + `, base
 	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)`
 const insertPolicyRun = `INSERT INTO iori_job_ledger.runs (` + ticketColumns + `, ` + policyColumns + `, trusted_manifest_digest, trusted_usable_until)
 	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)`
-const entryColumns = ticketColumns + `, state, object_uid, fence_claimed, ` + policyColumns + `, trusted_manifest_digest, trusted_usable_until`
+const entryColumns = ticketColumns + `, state, object_uid, fence_claimed, fence_dispatch_audit_id::text,
+	fence_dispatch_generation, fence_dispatch_revision, fence_dispatch_targets_digest, fence_dispatch_controller_id, ` +
+	policyColumns + `, trusted_manifest_digest, trusted_usable_until`
 const gateKeyColumns = `installation_id, environment_id, target_id`
 const gateKeyPredicate = `installation_id = $1 AND environment_id = $2 AND target_id = $3`
 const scopedRunPredicate = gateKeyPredicate + ` AND owner_id = $4 AND account_id = $5 AND project_id = $6 AND application_id = $7`
@@ -238,10 +241,17 @@ func (s *Postgres) Resolve(ctx context.Context, ticket Ticket, claim Physical) (
 // ClaimFence grants a single suspended Job dispatch for an older unresolved
 // ticket while its exact successor is still closed.
 func (s *Postgres) ClaimFence(ctx context.Context, gate Gate, ticket Ticket) (bool, error) {
+	dispatch, err := s.ClaimFenceDispatch(ctx, gate, ticket)
+	return dispatch != (FenceDispatch{}), err
+}
+
+// ClaimFenceDispatch commits the Audit-ID together with the exact successor
+// gate and the one-time claim. No replay receives permission to send again.
+func (s *Postgres) ClaimFenceDispatch(ctx context.Context, gate Gate, ticket Ticket) (FenceDispatch, error) {
 	if !gate.valid() || !ticket.valid() || gate.Open || ticket.Scope != gate.Scope {
-		return false, ErrInvalid
+		return FenceDispatch{}, ErrInvalid
 	}
-	var claimed bool
+	var dispatch FenceDispatch
 	err := s.transaction(ctx, pgx.ReadWrite, func(tx pgx.Tx) error {
 		if err := lockPostgresScope(ctx, tx, gate.Scope); err != nil {
 			return err
@@ -263,19 +273,23 @@ func (s *Postgres) ClaimFence(ctx context.Context, gate Gate, ticket Ticket) (bo
 		if entry.State != Reserved || entry.FenceClaimed {
 			return nil
 		}
-		const query = `UPDATE iori_job_ledger.runs SET fence_claimed = true
-			WHERE ` + runKeyPredicate + ` AND state = 'reserved' AND NOT fence_claimed`
-		row, err := tx.Exec(ctx, query, postgresRunKeyArgs(ticket.Key)...)
-		if err != nil {
+		const query = `UPDATE iori_job_ledger.runs SET fence_claimed = true, fence_dispatch_audit_id = pg_catalog.gen_random_uuid(),
+			fence_dispatch_generation = $5, fence_dispatch_revision = $6, fence_dispatch_targets_digest = $7, fence_dispatch_controller_id = $8
+			WHERE ` + runKeyPredicate + ` AND state = 'reserved' AND NOT fence_claimed RETURNING fence_dispatch_audit_id::text`
+		args := append(postgresRunKeyArgs(ticket.Key), gate.Pair.Generation, gate.Pair.Revision, gate.Pair.TargetsDigest, gate.ControllerID)
+		dispatch.Gate = gate
+		if err := tx.QueryRow(ctx, query, args...).Scan(&dispatch.AuditID); err != nil {
 			return err
 		}
-		if row.RowsAffected() != 1 {
+		if !dispatch.valid(ticket) {
 			return ErrUnavailable
 		}
-		claimed = true
 		return nil
 	})
-	return err == nil && claimed, err
+	if err != nil {
+		return FenceDispatch{}, err
+	}
+	return dispatch, nil
 }
 
 // ReadGate returns the WAL-confirmed current scope floor, including absence.
@@ -552,7 +566,8 @@ func readPostgresGateRecord(ctx context.Context, tx pgx.Tx, scope Scope) (*postg
 
 func scanPostgresEntry(row pgx.Row) (Entry, error) {
 	var entry Entry
-	var uid *string
+	var uid, auditID, fenceTargetsDigest, fenceControllerID *string
+	var fenceGeneration, fenceRevision *int64
 	var policy postgresPolicy
 	ticket := &entry.Ticket
 	key, slot := &ticket.Key, &ticket.Slot
@@ -562,6 +577,7 @@ func scanPostgresEntry(row pgx.Row) (Entry, error) {
 		&ticket.Pair.Generation, &ticket.Pair.Revision, &ticket.Pair.TargetsDigest, &ticket.ControllerID,
 		&ticket.DefinitionDigest, &ticket.ChangeDigest, &ticket.ImageDigest, &slot.ClusterID, &slot.Namespace, &slot.NamespaceUID,
 		&slot.Name, &ticket.RunMarker, &ticket.FenceMarker, &entry.State, &uid, &entry.FenceClaimed,
+		&auditID, &fenceGeneration, &fenceRevision, &fenceTargetsDigest, &fenceControllerID,
 		&policy.base, &policy.trusted, &policy.id, &policy.revision, &policy.digest, &policy.activation, &policy.manifest, &policy.until)
 	if err != nil {
 		return Entry{}, err
@@ -569,6 +585,16 @@ func scanPostgresEntry(row pgx.Row) (Entry, error) {
 	ticket.Scope.InstallationID, ticket.Scope.Address = key.InstallationID, key.Address
 	if !ticket.valid() {
 		return Entry{}, ErrUnavailable
+	}
+	if auditID != nil || fenceGeneration != nil || fenceRevision != nil || fenceTargetsDigest != nil || fenceControllerID != nil {
+		if !entry.FenceClaimed || auditID == nil || fenceGeneration == nil || fenceRevision == nil || fenceTargetsDigest == nil || fenceControllerID == nil {
+			return Entry{}, ErrUnavailable
+		}
+		entry.FenceDispatch = FenceDispatch{AuditID: *auditID, Gate: Gate{Scope: ticket.Scope, ControllerID: *fenceControllerID,
+			Pair: Pair{Generation: *fenceGeneration, Revision: *fenceRevision, TargetsDigest: *fenceTargetsDigest}}}
+		if !entry.FenceDispatch.valid(*ticket) {
+			return Entry{}, ErrUnavailable
+		}
 	}
 	entry.Admission, err = policy.admission(ticket.openGate())
 	if err != nil {

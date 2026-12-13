@@ -211,24 +211,8 @@ func (o *Owner) Seal(ctx context.Context, gate Gate, key Key) (Entry, error) {
 	}
 	actual, err := o.recognize(ctx, *entry)
 	if errors.Is(err, ErrSlotEmpty) && !entry.FenceClaimed {
-		send, prepareErr := o.backend.PrepareFence(ctx, entry.Ticket)
-		if prepareErr != nil {
-			return Entry{}, prepareErr
-		}
-		if send == nil {
-			return Entry{}, ErrUnavailable
-		}
-		if err := o.authority.AuthorizeGate(ctx, SealRun, gate); err != nil {
+		if err := o.dispatchFence(ctx, gate, entry.Ticket); err != nil {
 			return Entry{}, err
-		}
-		// The journal checks the same closed gate when spending the permit.
-		// A later close still has to account for this exact reserved name.
-		claimed, claimErr := o.journal.ClaimFence(ctx, gate, entry.Ticket)
-		if claimErr != nil {
-			return Entry{}, claimErr
-		}
-		if claimed {
-			_ = send(ctx)
 		}
 		actual, err = o.recognize(ctx, *entry)
 	}
@@ -242,6 +226,55 @@ func (o *Owner) Seal(ctx context.Context, gate Gate, key Key) (Entry, error) {
 		return Entry{}, err
 	}
 	return actual, nil
+}
+
+func (o *Owner) dispatchFence(ctx context.Context, gate Gate, ticket Ticket) error {
+	if backend, ok := o.backend.(fenceDispatchBackend); ok {
+		journal, ok := o.journal.(fenceDispatchJournal)
+		if !ok {
+			return ErrUnavailable
+		}
+		send, err := backend.PrepareFenceDispatch(ctx, ticket)
+		if err != nil {
+			return err
+		}
+		if send == nil {
+			return ErrUnavailable
+		}
+		if err := o.authority.AuthorizeGate(ctx, SealRun, gate); err != nil {
+			return err
+		}
+		// The journal checks the same closed gate when spending the permit.
+		// A later close still has to account for this exact reserved name.
+		dispatch, err := journal.ClaimFenceDispatch(ctx, gate, ticket)
+		if err != nil || dispatch == (FenceDispatch{}) {
+			return err
+		}
+		if dispatch.Gate != gate || !dispatch.valid(ticket) {
+			return ErrUnavailable
+		}
+		_ = send(ctx, dispatch.AuditID)
+		return nil
+	}
+	backend, ok := o.backend.(legacyFenceBackend)
+	if !ok {
+		return ErrUnavailable
+	}
+	send, err := backend.PrepareFence(ctx, ticket)
+	if err != nil {
+		return err
+	}
+	if send == nil {
+		return ErrUnavailable
+	}
+	if err := o.authority.AuthorizeGate(ctx, SealRun, gate); err != nil {
+		return err
+	}
+	claimed, err := o.journal.ClaimFence(ctx, gate, ticket)
+	if err == nil && claimed {
+		_ = send(ctx)
+	}
+	return err
 }
 
 func (o *Owner) recognize(ctx context.Context, entry Entry) (Entry, error) {

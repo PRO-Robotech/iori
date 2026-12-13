@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
@@ -167,11 +169,26 @@ const (
 )
 
 type Entry struct {
-	Ticket       Ticket
-	Admission    PolicyAdmission
-	State        State
-	Object       Physical
-	FenceClaimed bool
+	Ticket        Ticket
+	Admission     PolicyAdmission
+	State         State
+	Object        Physical
+	FenceClaimed  bool
+	FenceDispatch FenceDispatch
+}
+
+// FenceDispatch identifies the exact closed gate and Audit-ID used for a
+// single fence CREATE. Historical boolean claims carry the zero value.
+// Only the originating claim transaction can authorize dispatch.
+type FenceDispatch struct {
+	Gate    Gate
+	AuditID string
+}
+
+func (d FenceDispatch) valid(ticket Ticket) bool {
+	id, err := uuid.Parse(d.AuditID)
+	return err == nil && id != uuid.Nil && id.String() == d.AuditID && d.Gate.valid() && !d.Gate.Open &&
+		d.Gate.Scope == ticket.Scope && d.Gate.Pair.advances(ticket.Pair)
 }
 
 // HasBaseAdmission reports the policy admission written with this reservation.
@@ -199,6 +216,12 @@ type Journal interface {
 	ClaimFence(context.Context, Gate, Ticket) (bool, error)
 }
 
+// fenceDispatchJournal returns the identity only to the invocation whose
+// claim was durably confirmed. An already spent claim returns the zero value.
+type fenceDispatchJournal interface {
+	ClaimFenceDispatch(context.Context, Gate, Ticket) (FenceDispatch, error)
+}
+
 // Backend addresses only its installed cluster and Namespace UID. Read may
 // return ErrSlotEmpty only for authoritative absence in that same namespace.
 type Backend interface {
@@ -206,9 +229,16 @@ type Backend interface {
 	ValidateRun(Ticket, json.RawMessage) error
 	Read(context.Context, Ticket) (Physical, error)
 	Create(context.Context, Ticket, json.RawMessage) error
+}
+
+type legacyFenceBackend interface {
 	// PrepareFence validates the destination and prepares a single request.
 	// Its send function is called only after the journal confirms a claim.
 	PrepareFence(context.Context, Ticket) (func(context.Context) error, error)
+}
+
+type fenceDispatchBackend interface {
+	PrepareFenceDispatch(context.Context, Ticket) (func(context.Context, string) error, error)
 }
 
 type Action string
