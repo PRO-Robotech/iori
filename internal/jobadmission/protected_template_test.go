@@ -42,7 +42,6 @@ func TestProtectedJobCreateRequiresFederatedLauncherBeforeVerify(t *testing.T) {
 		workloaddelivery.ModeAnnotation: workloaddelivery.ModeKanameJWT, workloaddelivery.ConfigMapAnnotation: "job-material",
 		workloaddelivery.MaterialDigestAnnotation: testDigest, workloaddelivery.SubjectAudienceAnnotation: "https://owner.example/job-profile",
 		workloaddelivery.FederationAudienceAnnotation: "https://iam.example",
-		workloaddelivery.DurableJobPrepareAnnotation:  workloaddelivery.DurableJobPrepareProfile,
 	}
 	objectAt(template, "metadata")["annotations"] = annotations
 	app := objectAt(template, "spec")["containers"].([]any)[0].(document)
