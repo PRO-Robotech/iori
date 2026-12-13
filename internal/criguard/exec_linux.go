@@ -13,21 +13,25 @@ import (
 	cri "k8s.io/cri-api/pkg/apis/runtime/v1"
 
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 type pendingExecStart struct {
-	work            context.Context
-	birth           kubeobserve.ManifestBirth
-	authorizedAt    int64
-	terminalJobUID  kubeobserve.UID
-	terminalOutcome chan bool
+	work             context.Context
+	birth            kubeobserve.ManifestBirth
+	authorizedAt     int64
+	terminalJobUID   kubeobserve.UID
+	prepareQuery     workloaddelivery.PrepareQuery
+	prepareWriterUID uint32
+	terminalOutcome  chan bool
 }
 
 func (g *Guard) beginExecStart(ctx context.Context, grant startGrant) *pendingExecStart {
 	if !grant.execRequired {
 		return nil
 	}
-	start := &pendingExecStart{work: ctx, birth: grant.birth, terminalJobUID: grant.terminalJobUID}
+	start := &pendingExecStart{work: ctx, birth: grant.birth, terminalJobUID: grant.terminalJobUID,
+		prepareQuery: grant.prepareQuery, prepareWriterUID: grant.prepareWriterUID}
 	if grant.terminalJobUID != "" {
 		start.terminalOutcome = make(chan bool, 1)
 	}
@@ -79,7 +83,8 @@ func (g *Guard) AuthorizeObservedExecStart(ctx context.Context, id, sandbox stri
 		return kubeobserve.ExecStartAuthorization{}, kubeobserve.ErrRuntimeUnavailable
 	}
 	start.authorizedAt = time.Now().UnixNano()
-	return kubeobserve.ExecStartAuthorization{Birth: birth, JobUID: start.terminalJobUID, TerminalOutcome: start.terminalOutcome}, nil
+	return kubeobserve.ExecStartAuthorization{Birth: birth, JobUID: start.terminalJobUID, TerminalOutcome: start.terminalOutcome,
+		PrepareQuery: start.prepareQuery, PrepareWriterUID: start.prepareWriterUID}, nil
 }
 
 // ReadContainerExec returns producer evidence only while the same authorized

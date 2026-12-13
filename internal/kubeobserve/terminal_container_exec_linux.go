@@ -12,6 +12,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 const (
@@ -35,26 +36,39 @@ type ContainerExecEvent struct {
 	MountID            uint64 `json:"mountId,string"`
 }
 
+// ContainerPrepareObservation binds bounded Prepare metadata to the inode
+// observed on the protected app's read-only mount during its OCI hook.
+type ContainerPrepareObservation struct {
+	Marker         workloaddelivery.PrepareMarker `json:"marker"`
+	Inode          uint64                         `json:"inode,string"`
+	Device         uint64                         `json:"device,string"`
+	MountID        uint64                         `json:"mountId,string"`
+	ObservedBootNS int64                          `json:"observedBootNs,string"`
+}
+
 // TerminalContainerExec binds the authorized CREATE to both pinned execs and
 // a later pidfd observation of init-group exit after its kernel watch drained.
 // ExitObservedBootNS records when the observer saw the pidfd report exit.
 // Job outcome, descendant and pod drain, restarts and input delivery are
 // established separately by their respective authorities.
 type TerminalContainerExec struct {
-	JobUID             UID                `json:"jobUid"`
-	Birth              ManifestBirth      `json:"birth"`
-	Exec               ContainerExec      `json:"exec"`
-	LauncherEvent      ContainerExecEvent `json:"launcherEvent"`
-	ApplicationEvent   ContainerExecEvent `json:"applicationEvent"`
-	ExitObservedBootNS int64              `json:"exitObservedBootNs,string"`
+	JobUID             UID                         `json:"jobUid"`
+	Birth              ManifestBirth               `json:"birth"`
+	Exec               ContainerExec               `json:"exec"`
+	Prepare            ContainerPrepareObservation `json:"prepare"`
+	LauncherEvent      ContainerExecEvent          `json:"launcherEvent"`
+	ApplicationEvent   ContainerExecEvent          `json:"applicationEvent"`
+	ExitObservedBootNS int64                       `json:"exitObservedBootNs,string"`
 }
 
 // ExecStartAuthorization carries the spent hook authorization and, for a
 // verified Job, the disposition of the same synchronous CRI Start.
 type ExecStartAuthorization struct {
-	Birth           ManifestBirth
-	JobUID          UID
-	TerminalOutcome <-chan bool
+	Birth            ManifestBirth
+	JobUID           UID
+	TerminalOutcome  <-chan bool
+	PrepareQuery     workloaddelivery.PrepareQuery
+	PrepareWriterUID uint32
 }
 
 // TerminalContainerExecHistory reads terminal evidence in the current epoch.
@@ -124,9 +138,21 @@ func validTerminalContainerExecKey(key ManifestBirthKey) bool {
 
 func (p TerminalContainerExec) valid() bool {
 	return jwsv1.ValidJTI(string(p.JobUID)) && p.JobUID != p.Birth.Key.PodUID && p.Birth.valid() && validTerminalContainerExecKey(p.Birth.Key) && p.Exec.Key == p.Birth.Key &&
-		p.Exec.valid() && p.LauncherEvent.matches(p.Exec, 1, p.Exec.LauncherExecBootNS) &&
+		p.Exec.valid() && p.validPrepare() && p.LauncherEvent.matches(p.Exec, 1, p.Exec.LauncherExecBootNS) &&
 		p.ApplicationEvent.matches(p.Exec, 2, p.Exec.ApplicationExecBootNS) &&
 		p.LauncherEvent.MountID != p.ApplicationEvent.MountID && p.ExitObservedBootNS >= p.ApplicationEvent.ExecBootNS
+}
+
+func (p TerminalContainerExec) validPrepare() bool {
+	prepare := p.Prepare
+	if prepare.Marker.ReceiptDigest == "" || prepare.Marker.Pod.PodUID != string(p.Birth.Key.PodUID) ||
+		prepare.Inode == 0 || prepare.MountID == 0 || prepare.MountID == p.LauncherEvent.MountID ||
+		prepare.MountID == p.ApplicationEvent.MountID || prepare.ObservedBootNS < p.Exec.ProcessStartBootNS ||
+		prepare.ObservedBootNS > p.Exec.LauncherExecBootNS {
+		return false
+	}
+	_, err := workloaddelivery.EncodePrepareMarker(prepare.Marker)
+	return err == nil
 }
 
 func (e ContainerExecEvent) matches(exec ContainerExec, ordinal uint64, at int64) bool {

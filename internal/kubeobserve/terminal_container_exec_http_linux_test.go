@@ -105,6 +105,11 @@ func TestTerminalContainerExecReadbackRejectsWrongAttemptAndIncompleteProof(t *t
 		{"wrong event PID", func(p *TerminalContainerExec) { p.ApplicationEvent.HostPID++ }},
 		{"wrong event birth", func(p *TerminalContainerExec) { p.ApplicationEvent.ProcessStartBootNS++ }},
 		{"nonterminal", func(p *TerminalContainerExec) { p.ExitObservedBootNS = 0 }},
+		{"missing Prepare metadata", func(p *TerminalContainerExec) { p.Prepare = ContainerPrepareObservation{} }},
+		{"Prepare receipt missing", func(p *TerminalContainerExec) { p.Prepare.Marker.ReceiptDigest = "" }},
+		{"Prepare different Pod", func(p *TerminalContainerExec) { p.Prepare.Marker.Pod.PodUID = "77777777-aabb-4ccc-9ddd-eeeeeeeeeeee" }},
+		{"Prepare uses launcher mount", func(p *TerminalContainerExec) { p.Prepare.MountID = p.LauncherEvent.MountID }},
+		{"Prepare after launch", func(p *TerminalContainerExec) { p.Prepare.ObservedBootNS = p.Exec.ApplicationExecBootNS }},
 		{"exit before application", func(p *TerminalContainerExec) { p.ExitObservedBootNS = p.Exec.LauncherExecBootNS }},
 		{"writable mount", func(p *TerminalContainerExec) { p.ApplicationEvent.MountFlags = 0 }},
 	} {

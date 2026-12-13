@@ -11,10 +11,13 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 func TestTerminalContainerExecJournalRequiresTheExactBirthAndCurrentEpoch(t *testing.T) {
 	path, runtime, birth, _ := birthJournalFixture(t)
+	birth.Key.PodUID = "88888888-aabb-4ccc-9ddd-eeeeeeeeeeee"
 	journal, err := OpenManifestBirthJournal(t.Context(), path, birth.Key.Scope, runtime)
 	if err != nil {
 		t.Fatal(err)
@@ -79,6 +82,7 @@ func TestTerminalContainerExecJournalRequiresTheExactBirthAndCurrentEpoch(t *tes
 
 func TestTerminalContainerExecJournalClosesOnAmbiguousFsync(t *testing.T) {
 	path, runtime, birth, _ := birthJournalFixture(t)
+	birth.Key.PodUID = "88888888-aabb-4ccc-9ddd-eeeeeeeeeeee"
 	journal, err := OpenManifestBirthJournal(t.Context(), path, birth.Key.Scope, runtime)
 	if err != nil {
 		t.Fatal(err)
@@ -114,11 +118,21 @@ func TestTerminalContainerExecJournalClosesOnAmbiguousFsync(t *testing.T) {
 }
 
 func newTerminalContainerExecFact(birth ManifestBirth) TerminalContainerExec {
+	birth.Key.PodUID = "88888888-aabb-4ccc-9ddd-eeeeeeeeeeee"
 	exec := newContainerExecFact()
 	exec.Key = birth.Key
 	exec.BootID, _, _ = strings.Cut(birth.Key.Scope.RuntimeIncarnation, ".")
 	return TerminalContainerExec{
 		JobUID: "77777777-aabb-4ccc-9ddd-eeeeeeeeeeee", Birth: birth, Exec: exec,
+		Prepare: ContainerPrepareObservation{
+			Marker: workloaddelivery.PrepareMarker{
+				Version: workloaddelivery.PrepareWireVersion, AttemptID: "99999999-aabb-4ccc-9ddd-eeeeeeeeeeee",
+				Pod: workloaddelivery.PrepareQuery{PodUID: string(birth.Key.PodUID), PodName: "fixture-job-pod", ProfileID: "profile",
+					LaunchPlanDigest: "sha256:" + strings.Repeat("a", 64), MaterialDigest: "sha256:" + strings.Repeat("b", 64)},
+				ReceiptDigest: "sha256:" + strings.Repeat("c", 64),
+			},
+			Inode: 1<<54 + 5, Device: 3, MountID: 1<<54 + 6, ObservedBootNS: exec.LauncherExecBootNS,
+		},
 		LauncherEvent: ContainerExecEvent{
 			Ordinal: 1, ExecBootNS: exec.LauncherExecBootNS, ProcessStartBootNS: exec.ProcessStartBootNS,
 			HostPID: exec.HostPID, FormerHostTID: exec.HostPID, Inode: 1<<54 + 1, Device: 2,

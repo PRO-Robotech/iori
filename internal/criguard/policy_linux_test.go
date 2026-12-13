@@ -215,6 +215,7 @@ type policyTestFixture struct {
 	pod              policyPod
 	jobPath          string
 	job              map[string]any
+	jobStatus        int
 	configDigest     string
 	manifestDigest   string
 	nodeUID          kubeobserve.UID
@@ -310,6 +311,10 @@ func (f *policyTestFixture) serve(w http.ResponseWriter, r *http.Request) {
 	case policyTestPodPath:
 		_ = json.NewEncoder(w).Encode(f.pod)
 	case f.jobPath:
+		if f.jobStatus != 0 {
+			w.WriteHeader(f.jobStatus)
+			return
+		}
 		if f.job == nil {
 			w.WriteHeader(http.StatusNotFound)
 			return

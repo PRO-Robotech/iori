@@ -14,6 +14,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 )
 
 const (
@@ -24,9 +26,12 @@ const (
 type pinnedTask struct {
 	pidfd, launcher, application *os.File
 	rootMountID                  uint64
+	prepare                      kubeobserve.ContainerPrepareObservation
 }
 
-func pinTask(bundleRoot string, request registration, application Application, launcherSHA256 string) (_ pinnedTask, err error) {
+func pinTask(bundleRoot string, request registration, application Application, launcherSHA256 string,
+	authorization kubeobserve.ExecStartAuthorization,
+) (_ pinnedTask, err error) {
 	var task pinnedTask
 	defer func() {
 		if err != nil {
@@ -66,6 +71,7 @@ func pinTask(bundleRoot string, request registration, application Application, l
 	if err != nil {
 		return pinnedTask{}, err
 	}
+	task.prepare = observePrepareMarker(root, task.rootMountID, authorization)
 	return task, nil
 }
 

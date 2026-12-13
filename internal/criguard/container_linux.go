@@ -14,6 +14,7 @@ import (
 	cri "k8s.io/cri-api/pkg/apis/runtime/v1"
 
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 var containerID = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -27,6 +28,8 @@ type startGrant struct {
 	started          bool
 	execRequired     bool
 	terminalJobUID   kubeobserve.UID
+	prepareQuery     workloaddelivery.PrepareQuery
+	prepareWriterUID uint32
 	execAuthorizedAt int64 // Also spends the one hook authorization if Start subsequently fails.
 	execCompletedAt  int64
 }
@@ -82,7 +85,8 @@ func (g *Guard) createContainer(ctx context.Context, request *cri.CreateContaine
 		return nil, status.Error(codes.FailedPrecondition, "selected OCI manifest was not confirmed at CREATE")
 	}
 	g.starts[id] = startGrant{identity: identity, expected: decision.Expected, birth: birth,
-		createdAt: seen.GetCreatedAt(), sandboxAt: sandbox.GetCreatedAt(), terminalJobUID: decision.TerminalJobUID, execRequired: !decision.Exempt &&
+		createdAt: seen.GetCreatedAt(), sandboxAt: sandbox.GetCreatedAt(), terminalJobUID: decision.TerminalJobUID,
+		prepareQuery: decision.PrepareQuery, prepareWriterUID: decision.PrepareWriterUID, execRequired: !decision.Exempt &&
 			name == managedContainerName && g.cfg.ExecRuntimeClass != "" && decision.RuntimeClassName == g.cfg.ExecRuntimeClass}
 	return result, nil
 }

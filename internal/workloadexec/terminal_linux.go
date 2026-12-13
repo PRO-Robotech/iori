@@ -121,7 +121,7 @@ func (o *Observer) terminalAvailable(ctx context.Context) bool {
 // finishExited follows pidfd group exit and a complete, drained kernel watch.
 // Removing the watch before dispatch releases the slot for the next task.
 func (o *Observer) finishExited(pid uint32, task *enrolledTask, status watch) error {
-	if o.terminal == nil || task.authorization.JobUID == "" || !task.completedExec(status) {
+	if o.terminal == nil || task.authorization.JobUID == "" || task.files.prepare.Marker.ReceiptDigest == "" || !task.completedExec(status) {
 		return o.remove(pid, task)
 	}
 	exited, pollErr := task.files.exited()
@@ -138,7 +138,7 @@ func (o *Observer) finishExited(pid uint32, task *enrolledTask, status watch) er
 		return nil
 	}
 	proof := kubeobserve.TerminalContainerExec{
-		JobUID: task.authorization.JobUID, Birth: task.authorization.Birth, Exec: task.exec,
+		JobUID: task.authorization.JobUID, Birth: task.authorization.Birth, Exec: task.exec, Prepare: task.files.prepare,
 		LauncherEvent: task.launcherEvent.proofEvent(), ApplicationEvent: task.applicationEvent.proofEvent(),
 		ExitObservedBootNS: observed.Nano(),
 	}

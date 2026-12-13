@@ -25,6 +25,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/spec"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
 const (
@@ -86,6 +87,8 @@ type CreateDecision struct {
 	RuntimeClassName string
 	Exempt           bool
 	TerminalJobUID   kubeobserve.UID
+	PrepareQuery     workloaddelivery.PrepareQuery
+	PrepareWriterUID uint32
 }
 
 type KubernetesPolicy struct {
@@ -215,7 +218,10 @@ func (p *KubernetesPolicy) ResolveCreate(ctx context.Context, request *cri.Creat
 		return CreateDecision{}, err
 	}
 	if !decision.Exempt {
-		decision.TerminalJobUID = p.terminalJobUID(ctx, token, pod, decision)
+		decision.TerminalJobUID, decision.PrepareQuery, decision.PrepareWriterUID, err = p.terminalJobPrepare(ctx, token, pod, decision)
+		if err != nil {
+			return CreateDecision{}, err
+		}
 	}
 	return decision, nil
 }
@@ -281,8 +287,14 @@ type policyMetadata struct {
 }
 
 type policyContainer struct {
-	Name  string `json:"name"`
-	Image string `json:"image"`
+	Name            string        `json:"name"`
+	Image           string        `json:"image"`
+	Command         []string      `json:"command"`
+	Args            []string      `json:"args"`
+	VolumeMounts    []policyMount `json:"volumeMounts"`
+	SecurityContext struct {
+		RunAsUser int64 `json:"runAsUser"`
+	} `json:"securityContext"`
 }
 
 type policyPod struct {
@@ -302,6 +314,7 @@ type policyPod struct {
 		Containers          []policyContainer `json:"containers"`
 		InitContainers      []policyContainer `json:"initContainers"`
 		EphemeralContainers []policyContainer `json:"ephemeralContainers"`
+		Volumes             []policyVolume    `json:"volumes"`
 	} `json:"spec"`
 }
 

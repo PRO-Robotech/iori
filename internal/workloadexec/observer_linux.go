@@ -235,7 +235,7 @@ func (o *Observer) register(ctx context.Context, conn *net.UnixConn) error {
 	if !ok {
 		return errors.New("registered CREATE has no application executable pin")
 	}
-	files, err := pinTask(o.config.BundleRoot, request, app, o.config.LauncherSHA256)
+	files, err := pinTask(o.config.BundleRoot, request, app, o.config.LauncherSHA256, authorization)
 	if err != nil {
 		return fmt.Errorf("pin workload exec files: %w", err)
 	}
