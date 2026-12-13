@@ -5,6 +5,7 @@ package jobissuance
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -25,17 +26,6 @@ import (
 )
 
 func TestJobIssuancePostgres(t *testing.T) {
-	admin, runtime := issuancePostgresFixture(t)
-	wal := &issuanceFixtureWAL{}
-	open := func(slot Slot) *Postgres {
-		t.Helper()
-		repo, err := OpenPostgres(t.Context(), runtime, wal, slot)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(repo.Close)
-		return repo
-	}
 	approval := receiptApproval("account-a")
 	binding := workloaddelivery.Binding{FileName: "local-db-file", Kind: "database", Key: "private-key",
 		Reference: workloaddelivery.Reference{Path: "database/data/private-name", Version: "314"}}
@@ -51,7 +41,21 @@ func TestJobIssuancePostgres(t *testing.T) {
 		return attempt
 	}
 	attempt := build(issuanceUUID("7"), approval, binding)
-	first, second := open(attempt.slot), open(attempt.slot)
+	other := build(attempt.attemptID, receiptApproval("account-b"), binding)
+	otherEnv := build(attempt.attemptID, receiptApprovalInEnvironment(approval.Scope.AccountID, "ien-0123456789abcdefh"), binding)
+	admin, runtimes := issuancePostgresFixture(t, attempt.slot, other.slot, otherEnv.slot)
+	runtime := runtimes[0]
+	wal := &issuanceFixtureWAL{}
+	open := func(t *testing.T, config *pgxpool.Config, slot Slot) *Postgres {
+		t.Helper()
+		repo, err := OpenPostgres(t.Context(), config, wal, slot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(repo.Close)
+		return repo
+	}
+	first, second := open(t, runtime, attempt.slot), open(t, runtime, attempt.slot)
 
 	t.Run("concurrent replays recover exactly one redacted receipt", func(t *testing.T) {
 		type result struct {
@@ -85,31 +89,66 @@ func TestJobIssuancePostgres(t *testing.T) {
 		}
 	})
 
-	t.Run("mutated replay and cross-account replay expose no receipt", func(t *testing.T) {
+	t.Run("same-slot conflicts expose no receipt", func(t *testing.T) {
 		mutated := binding
 		mutated.Key = "changed-key"
-		other := build(attempt.attemptID, receiptApproval("account-b"), binding)
-		anotherEnvironment := receiptApprovalInEnvironment(approval.Scope.AccountID, "ien-0123456789abcdefh")
-		otherEnv := build(attempt.attemptID, anotherEnvironment, binding)
-		otherRepo, otherEnvRepo := open(other.slot), open(otherEnv.slot)
-		for _, c := range []struct {
-			repository *Postgres
-			attempt    Attempt
-			err        error
-		}{
-			{first, build(attempt.attemptID, approval, mutated), ErrConflict},
-			{first, other, ErrUnavailable},
-			{otherRepo, other, ErrConflict},
-			{otherEnvRepo, otherEnv, ErrConflict},
+		differentPod := approval
+		differentPod.Query.PodUID = issuanceUUID("9")
+		for _, retry := range []Attempt{
+			build(attempt.attemptID, approval, mutated),
+			build(attempt.attemptID, differentPod, binding),
 		} {
-			if got, err := c.repository.Record(t.Context(), c.attempt); err != c.err || got != (Receipt{}) {
-				t.Fatalf("changed receipt escaped the exact store scope: %+v, %v", got, err)
+			if got, err := first.Record(t.Context(), retry); err != ErrConflict || got != (Receipt{}) {
+				t.Fatalf("changed data in the same attempt returned receipt or wrong error: %+v, %v", got, err)
 			}
+		}
+		if got, err := first.Record(t.Context(), other); err != ErrUnavailable || got != (Receipt{}) {
+			t.Fatalf("the original repository accepted a foreign slot: %+v, %v", got, err)
 		}
 		got, err := first.Record(t.Context(), attempt)
 		if err != nil || !got.Matches(attempt) {
 			t.Fatalf("original receipt lost after conflict: %v", err)
 		}
+	})
+
+	t.Run("cross-slot attempt IDs are independent even in the same database", func(t *testing.T) {
+		for i, foreign := range []Attempt{other, otherEnv} {
+			repository := open(t, runtimes[i+1], foreign.slot)
+			got, err := repository.Record(t.Context(), foreign)
+			if err != nil || !got.Matches(foreign) || got.Digest == attempt.Digest() {
+				t.Fatalf("attempt ID was not scoped to the exact slot: %+v, %v", got, err)
+			}
+		}
+	})
+
+	t.Run("direct SQL only sees its slot even after switching to the shared group", func(t *testing.T) {
+		ctx := t.Context()
+		tx, err := first.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		assertSlot := func() {
+			t.Helper()
+			const read = `SELECT count(*), min(receipt_digest) FROM iori_job_issuance.receipts
+				WHERE attempt_id = $1::text::uuid`
+			var count int
+			var digest string
+			if err := tx.QueryRow(ctx, read, attempt.attemptID).Scan(&count, &digest); err != nil ||
+				count != 1 || digest != attempt.Digest() {
+				t.Fatalf("login could not see exactly its own receipt: %d, %v", count, err)
+			}
+		}
+		assertSlot()
+		if _, err := tx.Exec(ctx, "SET LOCAL ROLE iori_job_issuance_runtime"); err != nil {
+			t.Fatal(err)
+		}
+		assertSlot()
+		foreign := build(issuanceUUID("a"), receiptApproval("account-b"), binding)
+		if err := insertIssuanceFixture(ctx, tx.Exec, foreign, []byte(foreign.CanonicalMetadata())); issuanceSQLState(err) != "42501" {
+			t.Fatalf("shared runtime group could write a foreign slot: %v", err)
+		}
+		assertNoIssuance(t, admin, foreign.attemptID)
 	})
 
 	t.Run("a lost WAL confirmation fails closed and recovers the database timestamp", func(t *testing.T) {
@@ -130,26 +169,120 @@ func TestJobIssuancePostgres(t *testing.T) {
 		}
 	})
 
-	t.Run("immutable relation and distinct runtime admission", func(t *testing.T) {
-		code := func(err error) string {
-			var pgErr *pgconn.PgError
-			if errors.As(err, &pgErr) {
-				return pgErr.Code
-			}
-			return ""
+	t.Run("runtime cannot persist overrides, extra fields or noncanonical bytes", func(t *testing.T) {
+		valid := build(issuanceUUID("b"), approval, binding)
+		for _, test := range []struct {
+			name, object, key string
+			value             any
+			remove            bool
+		}{
+			{name: "unknown root field", key: "extra", value: "fixture-only"},
+			{name: "unknown pod field", object: "pod", key: "extra", value: "fixture-only"},
+			{name: "unknown job field", object: "job", key: "extra", value: "fixture-only"},
+			{name: "unknown assignment field", object: "pair", key: "extra", value: "fixture-only"},
+			{name: "unknown binding field", object: "bindings", key: "extra", value: "fixture-only"},
+			{name: "missing digest", key: "acl_digest", remove: true},
+			{name: "number in string revision", object: "pair", key: "revision", value: 1},
+			{name: "invalid typed identifier", object: "pod", key: "audit_id", value: "not-an-id"},
+			{name: "invalid binding digest", object: "bindings", key: "locator_digest", value: "not-a-digest"},
+			{name: "crossed coordinate", object: "slot", key: "account_id", value: "account-b"},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				var metadata map[string]any
+				if err := json.Unmarshal([]byte(valid.CanonicalMetadata()), &metadata); err != nil {
+					t.Fatal(err)
+				}
+				fields := metadata
+				switch test.object {
+				case "":
+				case "bindings":
+					fields = metadata[test.object].([]any)[0].(map[string]any)
+				default:
+					fields = metadata[test.object].(map[string]any)
+				}
+				if test.remove {
+					delete(fields, test.key)
+				} else {
+					fields[test.key] = test.value
+				}
+				body, err := workloaddelivery.EncodePrepare(metadata)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := insertIssuanceFixture(t.Context(), first.pool.Exec, valid, body); issuanceSQLState(err) != "23514" {
+					t.Fatalf("malformed metadata reached storage: %v", err)
+				}
+			})
 		}
-		if _, err := first.pool.Exec(t.Context(), `DELETE FROM iori_job_issuance.receipts`); code(err) != "42501" {
+		for _, body := range []string{
+			" " + valid.CanonicalMetadata(),
+			strings.Replace(valid.CanonicalMetadata(), `"version":1`, `"version":1.0`, 1),
+			`{"version":1,` + valid.CanonicalMetadata()[1:],
+		} {
+			if err := insertIssuanceFixture(t.Context(), first.pool.Exec, valid, []byte(body)); issuanceSQLState(err) != "23514" {
+				t.Fatalf("noncanonical metadata reached storage: %v", err)
+			}
+		}
+		assertNoIssuance(t, admin, valid.attemptID)
+	})
+
+	t.Run("immutable relation and distinct slot login admission", func(t *testing.T) {
+		ctx := t.Context()
+		if _, err := first.pool.Exec(ctx, "DELETE FROM iori_job_issuance.receipts"); issuanceSQLState(err) != "42501" {
 			t.Fatalf("receipt writer can delete rows: %v", err)
 		}
-		if _, err := admin.Exec(t.Context(), `UPDATE iori_job_issuance.receipts SET metadata = metadata`); code(err) != "23514" {
+		if _, err := first.pool.Exec(ctx, "SELECT * FROM iori_job_issuance.writer_slots"); issuanceSQLState(err) != "42501" {
+			t.Fatalf("receipt writer can read login enrollment: %v", err)
+		}
+		if _, err := first.pool.Exec(ctx, "UPDATE iori_job_issuance.writer_slots SET account_id = account_id"); issuanceSQLState(err) != "42501" {
+			t.Fatalf("receipt writer can modify login enrollment: %v", err)
+		}
+		if _, err := admin.Exec(ctx, "UPDATE iori_job_issuance.receipts SET metadata = metadata"); issuanceSQLState(err) != "23514" {
 			t.Fatalf("administrator data path can change the immutable receipt: %v", err)
 		}
-		if opened, err := OpenPostgres(t.Context(), admin.Config(), wal, attempt.slot); err != ErrUnavailable || opened != nil {
-			if opened != nil {
-				opened.Close()
+		assertRejected := func(config *pgxpool.Config, slot Slot) {
+			t.Helper()
+			if opened, err := OpenPostgres(ctx, config, wal, slot); err != ErrUnavailable || opened != nil {
+				if opened != nil {
+					opened.Close()
+				}
+				t.Fatalf("invalid login, slot or policy started the receipt store: %v", err)
 			}
-			t.Fatalf("an unrestricted role could start the receipt store: %v", err)
 		}
+		assertRejected(admin.Config(), attempt.slot)
+		for _, slot := range []Slot{other.slot, otherEnv.slot,
+			{InstallationID: "another-install", AccountID: "account-a", ProjectID: "project-a",
+				ApplicationID: "iap-0123456789abcdefg", EnvironmentID: "ien-0123456789abcdefg", ComponentID: "app"},
+			{InstallationID: "install-a", AccountID: "account-a", ProjectID: "another-project",
+				ApplicationID: "iap-0123456789abcdefg", EnvironmentID: "ien-0123456789abcdefg", ComponentID: "app"},
+			{InstallationID: "install-a", AccountID: "account-a", ProjectID: "project-a",
+				ApplicationID: "iap-0123456789abcdefh", EnvironmentID: "ien-0123456789abcdefg", ComponentID: "app"},
+			{InstallationID: "install-a", AccountID: "account-a", ProjectID: "project-a",
+				ApplicationID: "iap-0123456789abcdefg", EnvironmentID: "ien-0123456789abcdefg", ComponentID: "other-component"},
+		} {
+			assertRejected(runtime, slot)
+		}
+		switched := runtime.Copy()
+		switched.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+			_, err := conn.Exec(ctx, "SET ROLE iori_job_issuance_runtime")
+			return err
+		}
+		assertRejected(switched, attempt.slot)
+
+		if _, err := admin.Exec(ctx, "UPDATE iori_job_issuance.writer_slots SET writer_name = 'other-login' WHERE writer_name = $1",
+			runtime.ConnConfig.User); err != nil {
+			t.Fatal(err)
+		}
+		assertRejected(runtime, attempt.slot)
+		if _, err := admin.Exec(ctx, "UPDATE iori_job_issuance.writer_slots SET writer_name = $1 WHERE writer_name = 'other-login'",
+			runtime.ConnConfig.User); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := admin.Exec(ctx, "ALTER POLICY writer_slot ON iori_job_issuance.receipts USING (true)"); err != nil {
+			t.Fatal(err)
+		}
+		assertRejected(runtime, attempt.slot)
 	})
 }
 
@@ -173,7 +306,35 @@ func (a *issuanceFixtureWAL) Confirm(_ context.Context, approval store.WALApprov
 	return nil
 }
 
-func issuancePostgresFixture(t *testing.T) (*pgxpool.Pool, *pgxpool.Config) {
+func insertIssuanceFixture(ctx context.Context,
+	exec func(context.Context, string, ...any) (pgconn.CommandTag, error), attempt Attempt, body []byte,
+) error {
+	const insert = `INSERT INTO iori_job_issuance.receipts (` + receiptColumns + `)
+		VALUES ($1, $2::text::uuid, $3, $4, $5, $6, $7, $8, $9::text::uuid, $10::text::uuid, $11)`
+	slot := attempt.slot
+	_, err := exec(ctx, insert, slot.InstallationID, attempt.attemptID, slot.AccountID, slot.ProjectID,
+		slot.ApplicationID, slot.EnvironmentID, slot.ComponentID, attempt.runKey, attempt.jobUID, attempt.podUID, body)
+	return err
+}
+
+func issuanceSQLState(err error) string {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code
+	}
+	return ""
+}
+
+func assertNoIssuance(t *testing.T, admin *pgxpool.Pool, attemptID string) {
+	t.Helper()
+	const exists = `SELECT EXISTS (SELECT FROM iori_job_issuance.receipts WHERE attempt_id = $1::text::uuid)`
+	var persisted bool
+	if err := admin.QueryRow(t.Context(), exists, attemptID).Scan(&persisted); err != nil || persisted {
+		t.Fatalf("rejected attempt left a receipt: %v, %v", persisted, err)
+	}
+}
+
+func issuancePostgresFixture(t *testing.T, slots ...Slot) (*pgxpool.Pool, []*pgxpool.Config) {
 	t.Helper()
 	socket := os.Getenv("IORI_DL01_SOCKET")
 	if socket == "" {
@@ -181,7 +342,6 @@ func issuancePostgresFixture(t *testing.T) (*pgxpool.Pool, *pgxpool.Config) {
 	}
 	const database = "iori_job_issuance_test"
 	const admin = "iori_dl01_admin"
-	const writer = "iori_job_issuance_test_login"
 	config := func(user, db string) *pgxpool.Config {
 		t.Helper()
 		cfg, err := pgxpool.ParseConfig(fmt.Sprintf("host=%s port=5432 user=%s dbname=%s sslmode=disable", socket, user, db))
@@ -214,11 +374,19 @@ func issuancePostgresFixture(t *testing.T) (*pgxpool.Pool, *pgxpool.Config) {
 	}
 	exec(cluster, "CREATE DATABASE "+database)
 	exec(cluster, "CREATE ROLE iori_job_issuance_runtime NOLOGIN")
-	exec(cluster, "CREATE ROLE "+writer+" LOGIN IN ROLE iori_job_issuance_runtime")
+	var logins []*pgxpool.Config
+	drop := []string{"DROP DATABASE " + database}
+	for i := range slots {
+		writer := fmt.Sprintf("iori_job_issuance_test_login_%d", i)
+		exec(cluster, "CREATE ROLE "+writer+" LOGIN IN ROLE iori_job_issuance_runtime")
+		logins = append(logins, config(writer, database))
+		drop = append(drop, "DROP ROLE "+writer)
+	}
+	drop = append(drop, "DROP ROLE iori_job_issuance_runtime")
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		for _, query := range []string{"DROP DATABASE " + database, "DROP ROLE " + writer, "DROP ROLE iori_job_issuance_runtime"} {
+		for _, query := range drop {
 			if _, err := cluster.Exec(ctx, query); err != nil {
 				t.Error(err)
 			}
@@ -233,7 +401,17 @@ func issuancePostgresFixture(t *testing.T) (*pgxpool.Pool, *pgxpool.Config) {
 		exec(target, string(contract))
 	}
 	exec(target, "GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_job_issuance_runtime")
-	return target, config(writer, database)
+	const enroll = `INSERT INTO iori_job_issuance.writer_slots (writer_role, writer_name,
+		installation_id, account_id, project_id, application_id, environment_id, component_id)
+		SELECT oid, rolname, $2, $3, $4, $5, $6, $7 FROM pg_catalog.pg_roles WHERE rolname = $1 AND rolcanlogin`
+	for i, slot := range slots {
+		tag, err := target.Exec(t.Context(), enroll, logins[i].ConnConfig.User, slot.InstallationID,
+			slot.AccountID, slot.ProjectID, slot.ApplicationID, slot.EnvironmentID, slot.ComponentID)
+		if err != nil || tag.RowsAffected() != 1 {
+			t.Fatalf("could not enroll the fixture writer: %v", err)
+		}
+	}
+	return target, logins
 }
 
 func issuanceUUID(last string) string { return "00000000-0000-4000-8000-00000000000" + last }

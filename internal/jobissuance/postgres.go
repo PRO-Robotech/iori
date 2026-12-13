@@ -48,7 +48,7 @@ func OpenPostgres(ctx context.Context, config *pgxpool.Config, authority store.W
 				return err
 			}
 		}
-		return admitPostgres(ctx, conn)
+		return admitPostgres(ctx, conn, slot)
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
@@ -79,7 +79,8 @@ func (s *Postgres) Record(ctx context.Context, attempt Attempt) (Receipt, error)
 	err := store.WithWALLocalFlush(ctx, s.pool, s.authority, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
 		const insert = `INSERT INTO iori_job_issuance.receipts (` + receiptColumns + `)
 			VALUES ($1, $2::text::uuid, $3, $4, $5, $6, $7, $8, $9::text::uuid, $10::text::uuid, $11)
-			ON CONFLICT (installation_id, attempt_id) DO NOTHING RETURNING receipt_digest, recorded_at`
+			ON CONFLICT (installation_id, account_id, project_id, application_id, environment_id, component_id, attempt_id)
+			DO NOTHING RETURNING receipt_digest, recorded_at`
 		const readReplay = `SELECT receipt_digest, recorded_at, metadata = $11
 			FROM ONLY iori_job_issuance.receipts WHERE installation_id = $1 AND attempt_id = $2::text::uuid
 			AND account_id = $3 AND project_id = $4 AND application_id = $5 AND environment_id = $6
