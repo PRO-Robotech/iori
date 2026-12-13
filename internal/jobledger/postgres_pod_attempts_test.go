@@ -4,23 +4,21 @@
 package jobledger
 
 import (
+	"context"
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestPostgresPodAdmissionRequiresPreregistrationAndKeepsTheFirstCut(t *testing.T) {
-	var contracts []string
-	for _, name := range []string{"20261205130000_job_ledger.sql", "20261205140000_job_outcomes.sql",
-		"20261213020000_job_fence_dispatch.sql", "20261213030000_job_pod_attempts.sql"} {
-		sql := readPostgresJobMigration(t, name)
-		contracts = append(contracts, sql, sql)
-	}
-	config, admin := postgresJobLedgerFixture(t, contracts...)
+	config, admin := postgresPodAdmissionFixture(t)
 	wal := new(postgresJobLedgerWAL)
-	first, second := openPostgresJobLedger(t, config, wal), openPostgresJobLedger(t, config, wal)
+	first, second := openPostgresPodAdmission(t, config, wal), openPostgresPodAdmission(t, config, wal)
 	ctx := t.Context()
 	old := reservePodAdmissionJob(t, first, "older-pod-attempts")
 	profile := postgresJobTestDigest("1")
@@ -35,6 +33,10 @@ func TestPostgresPodAdmissionRequiresPreregistrationAndKeepsTheFirstCut(t *testi
 		profile, creator, creatorUID}
 	if _, err := first.pool.Exec(ctx, activate, activationArgs...); err == nil {
 		t.Fatal("runtime SQL role installed its own activation")
+	}
+	withoutCreatorUID := append([]any{}, activationArgs[:len(activationArgs)-1]...)
+	if _, err := admin.Exec(ctx, activate, append(withoutCreatorUID, "")...); err == nil {
+		t.Fatal("activation accepted an empty creator UID")
 	}
 	if _, err := admin.Exec(ctx, activate, activationArgs...); err != nil {
 		t.Fatalf("install verified Pod admission profile: %v", err)
@@ -63,6 +65,11 @@ func TestPostgresPodAdmissionRequiresPreregistrationAndKeepsTheFirstCut(t *testi
 	wrong.Ticket.Slot.NamespaceUID = "foreign-namespace-uid"
 	if err := first.RegisterPodAttempt(ctx, wrong, a); !errors.Is(err, ErrDenied) {
 		t.Fatalf("registration for another namespace lifetime: %v", err)
+	}
+	anonymousCreator := a
+	anonymousCreator.CreatorUID = ""
+	if err := first.RegisterPodAttempt(ctx, current, anonymousCreator); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("registration without pinned creator UID: %v", err)
 	}
 	wal.reject.Store(true)
 	if err := first.RegisterPodAttempt(ctx, current, a); !errors.Is(err, ErrUnavailable) {
@@ -135,13 +142,120 @@ func TestPostgresPodAdmissionRequiresPreregistrationAndKeepsTheFirstCut(t *testi
 		t.Fatalf("recover committed cut: %+v, %v", got, err)
 	}
 
-	if _, err := admin.Exec(ctx, `UPDATE iori_job_ledger.pod_admission_activations SET retired_at = pg_catalog.clock_timestamp()
+	retiring := reservePodAdmissionJob(t, first, "retiring-pod-attempts")
+	retiring.ActivationID, retiring.ProfileDigest = activation, profile
+	resolvePodAdmissionJob(t, first, retiring)
+	if err := first.RegisterPodAttempt(ctx, retiring, conflict); err != nil {
+		t.Fatalf("register before retirement: %v", err)
+	}
+	retirement, err := admin.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer retirement.Rollback(context.Background())
+	if _, err := retirement.Exec(ctx, `UPDATE iori_job_ledger.pod_admission_activations SET retired_at = pg_catalog.clock_timestamp()
 		WHERE activation_id = $1::text::uuid`, activation); err != nil {
 		t.Fatalf("retire admission profile: %v", err)
 	}
-	if got, err := first.ClosePodAdmission(ctx, current); !got.ClosedAt.IsZero() || !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("a retired activation supplied an active cut: %+v, %v", got, err)
+	retry := make(chan error, 1)
+	go func() { retry <- second.RegisterPodAttempt(ctx, retiring, conflict) }()
+	awaitPostgresJobLock(t, ctx, admin, admin.PgConn().PID(), time.Now().Add(10*time.Second))
+	if err := retirement.Commit(ctx); err != nil {
+		t.Fatalf("commit retirement: %v", err)
 	}
+	if err := <-retry; !errors.Is(err, ErrUnavailable) && !errors.Is(err, ErrDenied) {
+		t.Fatalf("retirement let an in-flight no-write replay authorize admission: %v", err)
+	}
+	if err := second.RegisterPodAttempt(ctx, retiring, conflict); !errors.Is(err, ErrDenied) {
+		t.Fatalf("retired activation allowed repeat admission: %v", err)
+	}
+	if got, err := first.ClosePodAdmission(ctx, retiring); !got.ClosedAt.IsZero() || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("a retired activation supplied a first cut: %+v, %v", got, err)
+	}
+	if got, err := first.ClosePodAdmission(ctx, current); err != nil || !reflect.DeepEqual(got, cut) {
+		t.Fatalf("retirement changed the already closed cut: %+v, %v, want %+v", got, err, cut)
+	}
+}
+
+func TestPostgresPodAdmissionRejectsPrivilegeAndContractDrift(t *testing.T) {
+	config, admin := postgresPodAdmissionFixture(t)
+	wal := new(postgresJobLedgerWAL)
+	openPostgresPodAdmission(t, config, wal)
+	ctx := t.Context()
+	for _, test := range []struct {
+		name, change, restore string
+	}{
+		{
+			name:    "historical lifetime insert",
+			change:  `GRANT INSERT ON iori_job_ledger.pod_admission_lifetimes TO iori_job_ledger_test_login`,
+			restore: `REVOKE INSERT ON iori_job_ledger.pod_admission_lifetimes FROM iori_job_ledger_test_login`,
+		},
+		{
+			name: "update through membership without automatic inheritance",
+			change: `CREATE ROLE iori_job_pod_attempt_drift NOLOGIN;
+				GRANT UPDATE (creator_uid) ON iori_job_ledger.pod_attempts TO iori_job_pod_attempt_drift;
+				GRANT iori_job_pod_attempt_drift TO iori_job_ledger_test_login WITH INHERIT FALSE`,
+			restore: `REVOKE iori_job_pod_attempt_drift FROM iori_job_ledger_test_login;
+				REVOKE UPDATE (creator_uid) ON iori_job_ledger.pod_attempts FROM iori_job_pod_attempt_drift;
+				DROP ROLE iori_job_pod_attempt_drift`,
+		},
+		{
+			name:    "disabled reservation guard",
+			change:  `ALTER TABLE iori_job_ledger.runs DISABLE TRIGGER preregister_pod_admission`,
+			restore: `ALTER TABLE iori_job_ledger.runs ENABLE ALWAYS TRIGGER preregister_pod_admission`,
+		},
+		{
+			name:    "guard search path",
+			change:  `ALTER FUNCTION iori_job_ledger.guard_pod_attempt() SET search_path = public`,
+			restore: `ALTER FUNCTION iori_job_ledger.guard_pod_attempt() SET search_path = pg_catalog, pg_temp`,
+		},
+		{
+			name:   "active namespace uniqueness",
+			change: `DROP INDEX iori_job_ledger.pod_admission_active_namespace`,
+			restore: `CREATE UNIQUE INDEX pod_admission_active_namespace ON iori_job_ledger.pod_admission_activations
+				(installation_id, cluster_id, namespace_uid) WHERE retired_at IS NULL`,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := admin.Exec(ctx, test.change, pgx.QueryExecModeSimpleProtocol); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if _, err := admin.Exec(ctx, test.restore, pgx.QueryExecModeSimpleProtocol); err != nil {
+					t.Error(err)
+				}
+			})
+			if journal, err := OpenPodAdmissionPostgres(ctx, config, wal); journal != nil || !errors.Is(err, ErrUnavailable) {
+				if journal != nil {
+					journal.Shutdown()
+				}
+				t.Fatalf("opt-in admission ledger accepted catalog drift: %v", err)
+			}
+			openPostgresJobLedger(t, config, wal)
+		})
+	}
+	openPostgresPodAdmission(t, config, wal)
+}
+
+func postgresPodAdmissionFixture(t *testing.T) (*pgxpool.Config, *pgx.Conn) {
+	t.Helper()
+	var contracts []string
+	for _, name := range []string{"20261205130000_job_ledger.sql", "20261205140000_job_outcomes.sql",
+		"20261213020000_job_fence_dispatch.sql", "20261213030000_job_pod_attempts.sql"} {
+		sql := readPostgresJobMigration(t, name)
+		contracts = append(contracts, sql, sql)
+	}
+	return postgresJobLedgerFixture(t, contracts...)
+}
+
+func openPostgresPodAdmission(t *testing.T, config *pgxpool.Config, wal *postgresJobLedgerWAL) *Postgres {
+	t.Helper()
+	journal, err := OpenPodAdmissionPostgres(t.Context(), config, wal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(journal.Shutdown)
+	return journal
 }
 
 func reservePodAdmissionJob(t *testing.T, ledger *Postgres, suffix string) PodAdmissionJob {

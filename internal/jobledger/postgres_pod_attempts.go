@@ -53,8 +53,7 @@ func (j PodAdmissionJob) valid() bool {
 func (p PodAttemptCandidate) valid(jobUID string) bool {
 	return jwsv1.ValidJTI(p.PodUID) && p.PodUID != jobUID && jwsv1.ValidJTI(p.AdmissionUID) &&
 		len(p.PodName) <= 253 && podAttemptName.MatchString(p.PodName) && digestPattern.MatchString(p.ShapeDigest) &&
-		podCreatorName.MatchString(p.CreatorName) && p.CreatorName != "system:anonymous" &&
-		(p.CreatorUID == "" || jwsv1.ValidID(p.CreatorUID))
+		podCreatorName.MatchString(p.CreatorName) && p.CreatorName != "system:anonymous" && jwsv1.ValidID(p.CreatorUID)
 }
 
 // RegisterPodAttempt is for the authenticated, final validating admission
@@ -65,27 +64,22 @@ func (s *Postgres) RegisterPodAttempt(ctx context.Context, job PodAdmissionJob, 
 	if !job.valid() || !candidate.valid(job.JobUID) {
 		return ErrInvalid
 	}
+	if !s.podAdmissionVerified {
+		return ErrUnavailable
+	}
 	return s.transaction(ctx, pgx.ReadWrite, func(tx pgx.Tx) error {
 		lifetime, err := lockPodAdmissionLifetime(ctx, tx, job)
 		if err != nil {
 			return err
 		}
-		if lifetime.closedAt != nil || candidate.CreatorName != lifetime.creatorName || candidate.CreatorUID != lifetime.creatorUID {
+		if lifetime.closedAt != nil || lifetime.retired ||
+			candidate.CreatorName != lifetime.creatorName || candidate.CreatorUID != lifetime.creatorUID {
 			return ErrDenied
 		}
 
 		args := postgresRunKeyArgs(job.Ticket.Key)
-		existing, err := scanPodAttempt(job.JobUID, tx.QueryRow(ctx, `SELECT `+podAttemptColumns+
-			` FROM iori_job_ledger.pod_attempts WHERE `+runKeyPredicate+` AND pod_uid = $5::text::uuid`, append(args, candidate.PodUID)...))
-		switch {
-		case err == nil && existing == candidate:
-			return nil
-		case err == nil:
-			return ErrConflict
-		case !errors.Is(err, pgx.ErrNoRows):
-			return err
-		}
-
+		// Even a duplicate traverses the BEFORE INSERT guard, which locks
+		// the activation FOR SHARE until the end of this transaction.
 		const register = `INSERT INTO iori_job_ledger.pod_attempts (` + runKeyColumns + `,
 			activation_id, job_uid, pod_uid, pod_name, admission_uid, shape_digest, creator_name, creator_uid)
 			VALUES ($1, $2, $3, $4, $5::text::uuid, $6::text::uuid, $7::text::uuid, $8, $9::text::uuid, $10, $11, $12) ON CONFLICT DO NOTHING`
@@ -94,7 +88,15 @@ func (s *Postgres) RegisterPodAttempt(ctx context.Context, job PodAdmissionJob, 
 		if err != nil {
 			return err
 		}
-		if tag.RowsAffected() != 1 {
+		if tag.RowsAffected() == 1 {
+			return nil
+		}
+		existing, err := scanPodAttempt(job.JobUID, tx.QueryRow(ctx, `SELECT `+podAttemptColumns+
+			` FROM iori_job_ledger.pod_attempts WHERE `+runKeyPredicate+` AND pod_uid = $5::text::uuid`, append(args, candidate.PodUID)...))
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if existing != candidate {
 			return ErrConflict
 		}
 		return nil
@@ -105,9 +107,13 @@ func (s *Postgres) RegisterPodAttempt(ctx context.Context, job PodAdmissionJob, 
 // WAL-confirmed transaction. A Job reserved before verified activation has no
 // lifetime row, so an empty journal cannot establish its coverage. The caller
 // supplies settlement authorization for this physical Job independently.
+// Retirement allows replay of an existing cut and prevents its first seal.
 func (s *Postgres) ClosePodAdmission(ctx context.Context, job PodAdmissionJob) (PodAdmissionCut, error) {
 	if !job.valid() {
 		return PodAdmissionCut{}, ErrInvalid
+	}
+	if !s.podAdmissionVerified {
+		return PodAdmissionCut{}, ErrUnavailable
 	}
 	var cut PodAdmissionCut
 	err := s.transaction(ctx, pgx.ReadWrite, func(tx pgx.Tx) error {
@@ -118,6 +124,9 @@ func (s *Postgres) ClosePodAdmission(ctx context.Context, job PodAdmissionJob) (
 		args := postgresRunKeyArgs(job.Ticket.Key)
 		cut = PodAdmissionCut{Job: job, PreregisteredAt: lifetime.preregisteredAt.UTC()}
 		if lifetime.closedAt == nil {
+			if lifetime.retired {
+				return ErrUnavailable
+			}
 			if err := tx.QueryRow(ctx, `UPDATE iori_job_ledger.pod_admission_lifetimes SET closed_at = pg_catalog.clock_timestamp()
 				WHERE `+runKeyPredicate+` RETURNING closed_at`, args...).Scan(&cut.ClosedAt); err != nil {
 				return err
@@ -155,6 +164,7 @@ type podAdmissionLifetime struct {
 	preregisteredAt         time.Time
 	closedAt                *time.Time
 	creatorName, creatorUID string
+	retired                 bool
 }
 
 func lockPodAdmissionLifetime(ctx context.Context, tx pgx.Tx, job PodAdmissionJob) (podAdmissionLifetime, error) {
@@ -166,15 +176,16 @@ func lockPodAdmissionLifetime(ctx context.Context, tx pgx.Tx, job PodAdmissionJo
 		entry.Object != (Physical{UID: job.JobUID, Kind: PhysicalRun}) {
 		return podAdmissionLifetime{}, ErrDenied
 	}
-	const read = `SELECT lifetime.preregistered_at, lifetime.closed_at, activation.creator_name, activation.creator_uid
+	const read = `SELECT lifetime.preregistered_at, lifetime.closed_at, activation.creator_name, activation.creator_uid,
+		activation.retired_at IS NOT NULL
 		FROM iori_job_ledger.pod_admission_lifetimes AS lifetime
 		JOIN iori_job_ledger.pod_admission_activations AS activation USING (activation_id)
 		WHERE (lifetime.installation_id, lifetime.environment_id, lifetime.component_id, lifetime.run_key) = ($1, $2, $3, $4)
-			AND activation.activation_id = $5::text::uuid AND activation.profile_digest = $6 AND activation.retired_at IS NULL
+			AND activation.activation_id = $5::text::uuid AND activation.profile_digest = $6
 		FOR UPDATE OF lifetime`
 	var lifetime podAdmissionLifetime
 	args := append(postgresRunKeyArgs(job.Ticket.Key), job.ActivationID, job.ProfileDigest)
-	err = tx.QueryRow(ctx, read, args...).Scan(&lifetime.preregisteredAt, &lifetime.closedAt, &lifetime.creatorName, &lifetime.creatorUID)
+	err = tx.QueryRow(ctx, read, args...).Scan(&lifetime.preregisteredAt, &lifetime.closedAt, &lifetime.creatorName, &lifetime.creatorUID, &lifetime.retired)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return podAdmissionLifetime{}, ErrUnavailable
 	}

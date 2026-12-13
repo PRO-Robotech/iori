@@ -18,8 +18,9 @@ import (
 
 // Postgres is the Job owner's WAL-protected name ledger.
 type Postgres struct {
-	pool      *pgxpool.Pool
-	authority store.WALAuthority
+	pool                 *pgxpool.Pool
+	authority            store.WALAuthority
+	podAdmissionVerified bool
 }
 
 var _ Journal = (*Postgres)(nil)

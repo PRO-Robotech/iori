@@ -17,7 +17,8 @@ CREATE TABLE IF NOT EXISTS iori_job_ledger.pod_admission_activations (
     namespace_uid text COLLATE "C" NOT NULL CHECK (octet_length(namespace_uid) BETWEEN 1 AND 128),
     profile_digest text COLLATE "C" NOT NULL CHECK (profile_digest ~ '^sha256:[0-9a-f]{64}$'),
     creator_name text COLLATE "C" NOT NULL CHECK (creator_name ~ '^[!-~]{1,253}$' AND creator_name <> 'system:anonymous'),
-    creator_uid text COLLATE "C" NOT NULL CHECK (creator_uid = '' OR creator_uid ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'),
+    creator_uid text COLLATE "C" NOT NULL
+        CONSTRAINT pod_admission_pinned_creator_uid CHECK (creator_uid ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'),
     activated_at timestamptz NOT NULL DEFAULT pg_catalog.clock_timestamp() CHECK (pg_catalog.isfinite(activated_at)),
     retired_at timestamptz CHECK (pg_catalog.isfinite(retired_at) AND retired_at >= activated_at)
 );
