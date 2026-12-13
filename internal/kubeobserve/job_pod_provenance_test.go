@@ -202,6 +202,84 @@ func TestVerifyAdmittedJobLaunchRequiresJobReaderAndPinnedQuery(t *testing.T) {
 	}
 }
 
+func TestVerifyAdmittedTerminalJobLaunchPinsPhaseAndLineage(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		phase PodPhase
+		edit  func(*testing.T, *TerminalJobPodProvenanceQuery, *string)
+		want  error
+	}{
+		{name: "succeeded", phase: PodSucceeded},
+		{name: "failed", phase: PodFailed},
+		{name: "pending", phase: PodPending, want: ErrPodProvenanceMismatch},
+		{name: "running", phase: PodRunning, want: ErrPodProvenanceMismatch},
+		{name: "unknown", phase: PodUnknown, want: ErrPodProvenanceMismatch},
+		{name: "other Job with the same name", phase: PodFailed, want: ErrPodProvenanceMismatch,
+			edit: func(_ *testing.T, q *TerminalJobPodProvenanceQuery, _ *string) { q.JobUID = jobProvenanceOtherUID }},
+		{name: "other Pod version", phase: PodSucceeded, want: ErrPodProvenanceMismatch,
+			edit: func(_ *testing.T, q *TerminalJobPodProvenanceQuery, _ *string) { q.ResourceVersion = "41" }},
+		{name: "missing Pod version", phase: PodFailed, want: ErrInvalidPodProvenanceQuery,
+			edit: func(_ *testing.T, q *TerminalJobPodProvenanceQuery, _ *string) { q.ResourceVersion = "" }},
+		{name: "missing creator UID pin", phase: PodFailed, want: ErrInvalidPodProvenanceQuery,
+			edit: func(_ *testing.T, q *TerminalJobPodProvenanceQuery, _ *string) { q.CreatorUID = "" }},
+		{name: "different authenticated creator UID", phase: PodSucceeded, want: ErrInvalidPodCreateAudit,
+			edit: func(_ *testing.T, q *TerminalJobPodProvenanceQuery, _ *string) {
+				q.CreatorUID = "different-controller-uid"
+			}},
+		{name: "unscoped birth", phase: PodFailed, want: ErrInvalidPodCreateAudit,
+			edit: func(t *testing.T, q *TerminalJobPodProvenanceQuery, event *string) {
+				mutateJobFixture(t, event, podshape.AuditAnnotationKeyForPod(string(q.UID)), podshape.AuditAnnotationKeyForPod(jobProvenanceOtherUID))
+			}},
+		{name: "null scoped digest", phase: PodFailed, want: ErrInvalidPodCreateAudit,
+			edit: func(t *testing.T, q *TerminalJobPodProvenanceQuery, event *string) {
+				var metadata struct{ Annotations map[string]string }
+				if err := json.Unmarshal([]byte(*event), &metadata); err != nil {
+					t.Fatal(err)
+				}
+				key := q.WebhookName + "/" + podshape.AuditAnnotationKeyForPod(string(q.UID))
+				mutateJobFixture(t, event, fmt.Sprintf("%q:%q", key, metadata.Annotations[key]), fmt.Sprintf("%q:null", key))
+			}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			live, responses, event := admittedJobPodFixture(t)
+			query := TerminalJobPodProvenanceQuery{JobPodProvenanceQuery: live, JobUID: jobProvenanceUID}
+			if test.phase != PodPending {
+				mutateJobFixture(t, &responses[2].body, `"phase":"Pending"`, fmt.Sprintf(`"phase":%q`, test.phase))
+			}
+			if test.edit != nil {
+				test.edit(t, &query, &event)
+			}
+			reader, requests := provenanceReaderFixture(t, responses, nil)
+			verified := 0
+			got, err := reader.VerifyAdmittedTerminalJobLaunch(t.Context(), query, []byte(event), func(raw json.RawMessage) error {
+				verified++
+				if string(raw) != responses[2].body || requests.Load() != 3 {
+					t.Error("the verifier did not receive the Pod from the middle of the identity bracket")
+				}
+				return nil
+			})
+			if !errors.Is(err, test.want) {
+				t.Fatalf("terminal Pod error = %v, want %v", err, test.want)
+			}
+			switch test.want {
+			case nil:
+				if verified != 1 || requests.Load() != 5 || got.Pod.Phase != test.phase || got.Pod.UID != query.UID ||
+					got.Pod.ResourceVersion != query.ResourceVersion || got.Controller.UID != query.JobUID || got.AuditID != admittedTestAuditID {
+					t.Fatalf("terminal proof = %#v, verification calls=%d API requests=%d", got, verified, requests.Load())
+				}
+			case ErrInvalidPodCreateAudit, ErrInvalidPodProvenanceQuery:
+				if verified != 0 || requests.Load() != 0 || got.AuditID != "" {
+					t.Fatalf("invalid evidence reached Kubernetes: proof=%#v verifier=%d API=%d", got, verified, requests.Load())
+				}
+			default:
+				if verified != 0 || requests.Load() != 3 || got.AuditID != "" {
+					t.Fatalf("mismatched Pod reached launch verification: proof=%#v verifier=%d API=%d", got, verified, requests.Load())
+				}
+			}
+		})
+	}
+}
+
 func admittedJobPodFixture(t *testing.T) (JobPodProvenanceQuery, []provenanceResponse, string) {
 	t.Helper()
 	base, responses, event := admittedPodFixture(t)

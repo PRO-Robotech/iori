@@ -54,14 +54,14 @@ func (r *PodProvenanceReader) readDeploymentPod(ctx context.Context, credential 
 	if err != nil {
 		return PodProvenance{}, err
 	}
-	observation, err := r.readPod(ctx, credential, query, verify, "")
+	observation, err := r.readPod(ctx, credential, query, verify, nil)
 	if err != nil {
 		return PodProvenance{}, err
 	}
 
 	// Both verified parents enclose the same interval between the Pod reads.
 	query.ResourceVersion = observation.Pod.ResourceVersion
-	if _, err := r.readPod(ctx, credential, query, nil, ""); err != nil {
+	if _, err := r.readPod(ctx, credential, query, nil, nil); err != nil {
 		return PodProvenance{}, err
 	}
 	current, err := r.readDeploymentParents(ctx, credential, deployment, query.Owner, verify != nil)

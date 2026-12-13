@@ -66,6 +66,8 @@ type PodProvenanceReader struct {
 	deployment *DeploymentProvenancePin
 }
 
+type podController func(Pod) (OwnerReference, bool)
+
 func NewPodProvenanceReader(cfg PodProvenanceConfig) (*PodProvenanceReader, error) {
 	var deployment *DeploymentProvenancePin
 	if cfg.Deployment != nil {
@@ -135,10 +137,10 @@ func (r *PodProvenanceReader) get(ctx context.Context, query PodProvenanceQuery,
 	if !r.accepts(query) {
 		return PodProvenance{}, ErrInvalidPodProvenanceQuery
 	}
-	return r.readProvenance(ctx, query, verify, "")
+	return r.readProvenance(ctx, query, verify, nil)
 }
 
-func (r *PodProvenanceReader) readProvenance(ctx context.Context, query PodProvenanceQuery, verify func(json.RawMessage) error, jobName string) (PodProvenance, error) {
+func (r *PodProvenanceReader) readProvenance(ctx context.Context, query PodProvenanceQuery, verify func(json.RawMessage) error, controller podController) (PodProvenance, error) {
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
 	credential, err := readCredential(ctx, r.credentials)
@@ -151,7 +153,7 @@ func (r *PodProvenanceReader) readProvenance(ctx context.Context, query PodProve
 
 	var observation PodProvenance
 	if r.deployment == nil {
-		observation, err = r.readPod(ctx, credential, query, verify, jobName)
+		observation, err = r.readPod(ctx, credential, query, verify, controller)
 	} else {
 		observation, err = r.readDeploymentPod(ctx, credential, query, verify)
 	}
@@ -191,7 +193,7 @@ func (r *PodProvenanceReader) verifyProvenanceScope(ctx context.Context, credent
 	return account(ctx)
 }
 
-func (r *PodProvenanceReader) readPod(ctx context.Context, credential string, query PodProvenanceQuery, verify func(json.RawMessage) error, jobName string) (PodProvenance, error) {
+func (r *PodProvenanceReader) readPod(ctx context.Context, credential string, query PodProvenanceQuery, verify func(json.RawMessage) error, controller podController) (PodProvenance, error) {
 	raw, err := r.readJSON(ctx, credential, r.coreNamespacePath()+"/pods/"+query.Name)
 	if err != nil {
 		return PodProvenance{}, err
@@ -207,13 +209,13 @@ func (r *PodProvenanceReader) readPod(ctx context.Context, credential string, qu
 		return PodProvenance{}, ErrPodProvenanceMismatch
 	}
 	owner := query.Owner
-	if jobName == "" {
+	if controller == nil {
 		if !slices.Contains(pod.OwnerReferences, owner) {
 			return PodProvenance{}, ErrPodProvenanceMismatch
 		}
 	} else {
 		var ok bool
-		owner, ok = liveJobPodController(pod.Pod, jobName)
+		owner, ok = controller(pod.Pod)
 		if !ok {
 			return PodProvenance{}, ErrPodProvenanceMismatch
 		}

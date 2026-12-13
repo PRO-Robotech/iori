@@ -1,0 +1,192 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package jobplatform
+
+import (
+	"context"
+	"maps"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/deploymentrender"
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/jobledger"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/workloadplans"
+)
+
+type terminalJobJournal interface {
+	Read(context.Context, jobledger.Key) (*jobledger.Entry, error)
+}
+
+type terminalJobPlanStore interface {
+	FindApprovedJobPlan(context.Context, workloadplans.JobPlanSelection) (*workloadplans.ApprovedJobPlan, error)
+}
+
+type terminalJobAudit interface {
+	ReadPodCreateAudit(context.Context, kubeobserve.UID) ([]byte, error)
+}
+
+// TerminalJobLineageConfig pins the owner-local sources for one Job component.
+// Runs and Plans are WAL-confirmed reads. Audit reads authenticated Metadata
+// CREATE events from the same pinned API as Kubernetes.
+type TerminalJobLineageConfig struct {
+	Scope                  jobledger.Scope
+	ComponentID, ClusterID string
+	Kubernetes             kubeobserve.PodProvenanceConfig
+	Runtime                deploymentrender.JobPodRuntime
+	AuditWebhook           string
+	Runs                   terminalJobJournal
+	Plans                  terminalJobPlanStore
+	Audit                  terminalJobAudit
+}
+
+type TerminalJobLineageReader struct {
+	scope                  jobledger.Scope
+	componentID, clusterID string
+	namespaceUID           kubeobserve.UID
+	webhook                string
+	creator, creatorUID    string
+	runs                   terminalJobJournal
+	plans                  terminalJobPlanStore
+	audit                  terminalJobAudit
+	jobs                   *kubeobserve.JobReader
+	pods                   *kubeobserve.PodProvenanceReader
+	verifier               *deploymentrender.SealedJobPodVerifier
+}
+
+// TerminalJobPodIdentity selects one exact Pod version from native inventory.
+type TerminalJobPodIdentity struct {
+	Name            string
+	UID             kubeobserve.UID
+	ResourceVersion kubeobserve.ResourceVersion
+}
+
+// TerminalJobLineage pairs the sealed approval with exact observations of the
+// native Job and birth of one terminal Pod. Runtime execution, applied
+// bindings, and complete inventory and drain require independent evidence.
+type TerminalJobLineage struct {
+	Ticket  jobledger.Ticket
+	Job     kubeobserve.JobObservation
+	Birth   kubeobserve.AdmittedPodProvenance
+	Profile *effectreadback.WorkloadPlan
+	Launch  *deploymentrender.ApprovedJobLaunch
+}
+
+func NewTerminalJobLineageReader(cfg TerminalJobLineageConfig) (*TerminalJobLineageReader, error) {
+	scope, kube, runtime := cfg.Scope, cfg.Kubernetes, cfg.Runtime
+	address := scope.Address
+	if !validAddress(address) || !jwsv1.ValidApplicationID(address.ApplicationID) || !jwsv1.ValidEnvironmentID(address.EnvironmentID) ||
+		!jwsv1.ValidID(scope.InstallationID) || !jwsv1.ValidID(scope.OwnerID) || !jwsv1.ValidID(scope.TargetID) ||
+		!dnsLabel.MatchString(cfg.ComponentID) || !jwsv1.ValidID(cfg.ClusterID) || !jwsv1.ValidID(string(kube.NamespaceUID)) ||
+		kube.Namespace != address.AccountID || kube.Deployment != nil || !maps.Equal(kube.MatchLabels, runtime.Labels) ||
+		!jwsv1.ValidID(runtime.PodCreatorUID) || cfg.Runs == nil || cfg.Plans == nil || cfg.Audit == nil {
+		return nil, jobledger.ErrInvalid
+	}
+	if _, err := kubeobserve.NewMetadataPodCreateSelector(cfg.AuditWebhook, address.AccountID, runtime.PodCreator); err != nil {
+		return nil, jobledger.ErrInvalid
+	}
+	verifier, err := deploymentrender.NewSealedJobPodVerifier(runtime)
+	if err != nil {
+		return nil, jobledger.ErrInvalid
+	}
+	pods, err := kubeobserve.NewPodProvenanceReader(kube)
+	if err != nil {
+		return nil, jobledger.ErrInvalid
+	}
+	jobs, err := kubeobserve.NewJobReader(kubeobserve.JobConfig{
+		Config: kube.Config, NamespaceUID: kube.NamespaceUID, CommandMarkerAnnotation: kubeobserve.JobCommandAnnotation,
+	})
+	if err != nil {
+		return nil, jobledger.ErrInvalid
+	}
+	return &TerminalJobLineageReader{
+		scope: scope, componentID: cfg.ComponentID, clusterID: cfg.ClusterID, namespaceUID: kube.NamespaceUID,
+		webhook: cfg.AuditWebhook, creator: runtime.PodCreator, creatorUID: runtime.PodCreatorUID,
+		runs: cfg.Runs, plans: cfg.Plans, audit: cfg.Audit, jobs: jobs, pods: pods, verifier: verifier,
+	}, nil
+}
+
+// Observe verifies terminal Pod lineage after the settlement caller has been
+// authorized. The private approval is selected only after WAL-confirmed
+// enrollment and uses the ticket's original controller and pair. A missing
+// Job, Pod, audit event or approval leaves the lineage unavailable.
+func (r *TerminalJobLineageReader) Observe(ctx context.Context, ticket jobledger.Ticket, physical jobledger.Physical,
+	observation kubeobserve.JobObservation, pod TerminalJobPodIdentity,
+) (*TerminalJobLineage, error) {
+	if r == nil || r.jobs == nil || ctx == nil || ctx.Err() != nil {
+		return nil, jobledger.ErrUnavailable
+	}
+	if !validTicket(ticket) || ticket.Scope != r.scope || ticket.Key.ComponentID != r.componentID ||
+		ticket.Slot.ClusterID != r.clusterID || ticket.Slot.NamespaceUID != string(r.namespaceUID) ||
+		physical.Kind != jobledger.PhysicalRun || !jwsv1.ValidJTI(physical.UID) ||
+		pod.Name == "" || !jwsv1.ValidJTI(string(pod.UID)) || string(pod.UID) == physical.UID ||
+		pod.ResourceVersion == "0" || !nativeToken.MatchString(string(pod.ResourceVersion)) {
+		return nil, jobledger.ErrDenied
+	}
+	if observation.Name != ticket.Slot.Name || observation.Namespace != ticket.Slot.Namespace ||
+		observation.NamespaceUID != r.namespaceUID || string(observation.UID) != physical.UID {
+		return nil, jobledger.ErrUnavailable
+	}
+	state, completedAt, err := jobledger.NativeOutcome(observation)
+	if err != nil || !r.enrolled(ctx, ticket, physical) {
+		return nil, jobledger.ErrUnavailable
+	}
+	query := kubeobserve.JobQuery{Name: ticket.Slot.Name, UID: kubeobserve.UID(physical.UID), CommandMarker: ticket.RunMarker}
+	job, err := r.jobs.Get(ctx, query)
+	if err != nil || !sameTerminalJob(job, observation.ResourceVersion, state, completedAt) {
+		return nil, jobledger.ErrUnavailable
+	}
+
+	gate := jobledger.Gate{Scope: ticket.Scope, Pair: ticket.Pair, ControllerID: ticket.ControllerID, Open: true}
+	selection := workloadplans.JobPlanSelection{Gate: gate, Key: ticket.Key}
+	record, err := r.plans.FindApprovedJobPlan(ctx, selection)
+	if err != nil || record == nil || record.Selection != selection || record.Plan.Slot != ticket.Slot ||
+		record.DefinitionDigest != ticket.DefinitionDigest || record.ChangeDigest != ticket.ChangeDigest ||
+		record.Plan.ImageDigest != ticket.ImageDigest {
+		return nil, jobledger.ErrUnavailable
+	}
+	profile, _, err := record.DecodeDeliveryProfile()
+	if err != nil {
+		return nil, jobledger.ErrUnavailable
+	}
+	run := jobledger.ActiveRunQuery{Gate: gate, Key: ticket.Key, Slot: ticket.Slot, JobUID: physical.UID,
+		DefinitionDigest: ticket.DefinitionDigest, ChangeDigest: ticket.ChangeDigest}
+	launch, err := r.verifier.Open(run, profile, record.Plan.PodTemplate, ticket.ImageDigest, record.ManifestDigest)
+	if err != nil {
+		return nil, jobledger.ErrUnavailable
+	}
+	event, err := r.audit.ReadPodCreateAudit(ctx, pod.UID)
+	defer clear(event)
+	if err != nil || len(event) == 0 || ctx.Err() != nil {
+		return nil, jobledger.ErrUnavailable
+	}
+	birth, err := r.pods.VerifyAdmittedTerminalJobLaunch(ctx, kubeobserve.TerminalJobPodProvenanceQuery{
+		JobPodProvenanceQuery: kubeobserve.JobPodProvenanceQuery{
+			Name: pod.Name, UID: pod.UID, ResourceVersion: pod.ResourceVersion, JobName: ticket.Slot.Name,
+			ServiceAccountName: ticket.Scope.Address.ApplicationID, ServiceAccountUID: kubeobserve.UID(profile.ServiceAccountUID),
+			WebhookName: r.webhook, Creator: r.creator, CreatorUID: r.creatorUID,
+		},
+		JobUID: job.UID,
+	}, event, launch.VerifyPod)
+	if err != nil {
+		return nil, jobledger.ErrUnavailable
+	}
+	latest, err := r.jobs.Get(ctx, query)
+	if err != nil || !sameTerminalJob(latest, job.ResourceVersion, state, completedAt) || !r.enrolled(ctx, ticket, physical) {
+		return nil, jobledger.ErrUnavailable
+	}
+	return &TerminalJobLineage{Ticket: ticket, Job: latest, Birth: birth, Profile: profile, Launch: launch}, nil
+}
+
+func (r *TerminalJobLineageReader) enrolled(ctx context.Context, ticket jobledger.Ticket, physical jobledger.Physical) bool {
+	entry, err := r.runs.Read(ctx, ticket.Key)
+	return err == nil && ctx.Err() == nil && entry != nil && entry.State == jobledger.Created &&
+		entry.Ticket == ticket && entry.Object == physical
+}
+
+func sameTerminalJob(job kubeobserve.JobObservation, version kubeobserve.ResourceVersion, state jobledger.State, completedAt time.Time) bool {
+	gotState, gotCompletedAt, err := jobledger.NativeOutcome(job)
+	return err == nil && job.ResourceVersion == version && gotState == state && gotCompletedAt.Equal(completedAt)
+}
