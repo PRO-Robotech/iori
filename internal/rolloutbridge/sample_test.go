@@ -148,6 +148,22 @@ func TestSamplerTransportExchangesOnlyAnExactWindowAndPoint(t *testing.T) {
 	if begins.Load() != 1 || finishes.Load() != 1 {
 		t.Fatalf("unexpected sampler calls: begins %d, finishes %d", begins.Load(), finishes.Load())
 	}
+	exactSampler := testExactSourceSampler{testWindowSampler: sampler}
+	exactHandler, err := NewSampleHandler(HandlerConfig{Scope: scope, TargetID: edit.Slot.TargetID, PeerURI: controller}, exactSampler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exactServer := material.serve(t, material.observer, exactHandler, 0)
+	exact, err := NewSampleClient(material.config(exactServer, observerPeer, material.controller))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result, err := exact.FinishSampleFrom(t.Context(), scope, edit.Slot.TargetID, request, window, at, "native-snapshot"); err != nil || result.SnapshotID != "bound-snapshot" || finishes.Load() != 2 {
+		t.Fatalf("bound sampler did not receive the exact native ID: %+v, %v", result, err)
+	}
+	if _, err := exact.FinishSampleFrom(t.Context(), scope, edit.Slot.TargetID, request, window, at, "another-snapshot"); err == nil {
+		t.Fatal("bound sampler accepted another native snapshot")
+	}
 
 	reply := sampleResponse{Version: wireVersion, Scope: wireScope(scope), Fence: wireFence(edit.Fence), TargetID: edit.Slot.TargetID,
 		WindowID: window.ID, ObservedAt: before.Format(routeledger.ObservationTimeLayout), InstanceIDs: []string{"pod"}, SnapshotID: "unbound"}
@@ -158,6 +174,16 @@ func TestSamplerTransportExchangesOnlyAnExactWindowAndPoint(t *testing.T) {
 	}
 	if _, err := wrongTime.FinishSample(t.Context(), scope, edit.Slot.TargetID, request, window, at); err == nil {
 		t.Fatal("accepted a different observation point from an authenticated peer")
+	}
+	reply.ObservedAt = at.Format(routeledger.ObservationTimeLayout)
+	reply.SourceSnapshotID = "another-snapshot"
+	wrongSourceServer := material.serve(t, material.observer, jsonReply(t, reply), 0)
+	wrongSource, err := NewSampleClient(material.config(wrongSourceServer, observerPeer, material.controller))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wrongSource.FinishSampleFrom(t.Context(), scope, edit.Slot.TargetID, request, window, at, "native-snapshot"); err == nil {
+		t.Fatal("accepted another source ID from an authenticated peer")
 	}
 }
 
@@ -225,4 +251,14 @@ func (s testWindowSampler) BeginSample(ctx context.Context, request rolloutsampl
 
 func (s testWindowSampler) FinishSample(ctx context.Context, request rolloutsampler.Request, id string, at time.Time) (rolloutsampler.Observation, error) {
 	return s.finish(ctx, request, id, at)
+}
+
+type testExactSourceSampler struct{ testWindowSampler }
+
+func (s testExactSourceSampler) FinishSampleFrom(ctx context.Context, request rolloutsampler.Request, id string,
+	at time.Time, sourceID string) (rolloutsampler.Observation, error) {
+	if sourceID != "native-snapshot" {
+		return rolloutsampler.Observation{}, rolloutsampler.ErrUnavailable
+	}
+	return s.FinishSample(ctx, request, id, at)
 }

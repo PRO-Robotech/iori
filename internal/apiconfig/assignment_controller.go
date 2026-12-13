@@ -229,6 +229,12 @@ func (cfg assignmentControllerConfig) loadEnrollments(iori controllerEndpointPin
 				Sampler: sampler, SamplerBinding: fmt.Sprintf("sha256:%x", sha256.Sum256(encoded)),
 			}
 			if native := routed.NativeSampler; native != nil {
+				evidence := store.FenceTarget{Kind: "workloads", TargetID: native.EvidenceTargetID}
+				if !slices.ContainsFunc(enrollment.Owners, func(owner assignmentcontroller.Owner) bool {
+					return owner.Target == evidence
+				}) {
+					return nil, errors.New("native workload sampler requires its evidence target in the protected owner inventory")
+				}
 				nativeTrust, nativePin, err := loadControllerEndpoint(native.Connection, min(cfg.Timeout.Value(), 3*time.Second))
 				if err != nil {
 					return nil, err
