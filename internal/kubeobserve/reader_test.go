@@ -78,6 +78,7 @@ func TestListPreservesPodProjectionAndSnapshotAcrossEmptyPage(t *testing.T) {
 		t.Fatalf("snapshot=%+v, requests=%d, credential reads=%d", snapshot, calls.Load(), credentials.Load())
 	}
 	started := time.Date(2026, 12, 1, 10, 30, 0, 0, time.UTC)
+	var exitCode int32
 	want := Pod{
 		Name: "worker-a", Namespace: "account-a", UID: "uid-a", ResourceVersion: "pod-004",
 		OwnerReferences: []OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "worker-75d7498d78", UID: "owner-uuid", Controller: true}},
@@ -85,7 +86,7 @@ func TestListPreservesPodProjectionAndSnapshotAcrossEmptyPage(t *testing.T) {
 		ContainerStatuses: []ContainerStatus{{Name: "worker", Image: "registry.example/worker:fixed", ImageID: "registry.example/worker@sha256:config-digest",
 			ContainerID: "containerd://running-id", Ready: true, RestartCount: 2, State: ContainerRunning, RunningSince: &started}},
 		InitContainerStatuses: []ContainerStatus{{Name: "vault-init", Image: "registry.example/vault:fixed", ImageID: "sha256:vault-config",
-			ContainerID: "containerd://init-id", Ready: true, State: ContainerTerminated}},
+			ContainerID: "containerd://init-id", Ready: true, State: ContainerTerminated, Termination: &ContainerTermination{ExitCode: &exitCode}}},
 	}
 	if !reflect.DeepEqual(snapshot.Pods[0], want) {
 		t.Fatalf("Pod = %#v, want %#v", snapshot.Pods[0], want)

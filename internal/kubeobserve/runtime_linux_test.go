@@ -122,7 +122,10 @@ func (f *runtimeFixture) ImageStatus(ctx context.Context, req *cri.ImageStatusRe
 	return f.image, nil
 }
 
-func serveRuntimeFixture(t *testing.T, fixture *runtimeFixture) RuntimeConfig {
+func serveRuntimeFixture(t *testing.T, fixture interface {
+	cri.RuntimeServiceServer
+	cri.ImageServiceServer
+}) RuntimeConfig {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "iori-cri-")
 	if err != nil {

@@ -87,6 +87,17 @@ type ContainerStatus struct {
 	RestartCount int32
 	State        ContainerState
 	RunningSince *time.Time
+	Termination  *ContainerTermination
+}
+
+// ContainerTermination projects the kubelet's terminal observation for the
+// current attempt. An incomplete or synthetic status may lack these fields.
+type ContainerTermination struct {
+	ContainerID string
+	ExitCode    *int32
+	Reason      string
+	StartedAt   *time.Time
+	FinishedAt  *time.Time
 }
 
 type podListJSON struct {
@@ -239,6 +250,14 @@ func (container *ContainerStatus) UnmarshalJSON(raw []byte) error {
 	}
 	if container.State == ContainerRunning {
 		return readObject(running, map[string]any{"startedAt": &container.RunningSince})
+	}
+	if container.State == ContainerTerminated {
+		exit := new(ContainerTermination)
+		container.Termination = exit
+		return readObject(terminated, map[string]any{
+			"containerID": &exit.ContainerID, "exitCode": &exit.ExitCode, "reason": &exit.Reason,
+			"startedAt": &exit.StartedAt, "finishedAt": &exit.FinishedAt,
+		})
 	}
 	return nil
 }
