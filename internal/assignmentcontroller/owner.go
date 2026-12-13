@@ -90,6 +90,7 @@ type ownerRequest struct {
 	RouteVersion     string                `json:"routeVersion,omitempty"`
 	Slots            []RoutedBootstrapSlot `json:"slots,omitempty"`
 	IntentDigest     string                `json:"intentDigest,omitempty"`
+	PriorFence       *routedPriorPoolFence `json:"priorFence,omitempty"`
 }
 
 func action(name string, p pair) ownerRequest {

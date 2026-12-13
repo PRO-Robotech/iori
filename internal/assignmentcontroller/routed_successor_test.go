@@ -263,6 +263,7 @@ type routedSuccessorFixture struct {
 	closeAfterRecovery, replacePoolOnRecovery bool
 	preparations, reservations, executions    int
 	settlements                               int
+	lastExecution                             string
 }
 
 func newRoutedSuccessorFixture(t *testing.T) *routedSuccessorFixture {
@@ -362,7 +363,7 @@ func (f *routedSuccessorFixture) routeControl(ctx context.Context, raw []byte) (
 			wantPhase = executeSuccessor
 		}
 		if b.Edit == nil || *b.Edit != edit || request.Epoch != b.Epoch || entry.Phase != wantPhase ||
-			f.executions != 1 || f.pendingEffect {
+			f.lastExecution != edit.CommandID || f.pendingEffect {
 			f.t.Fatalf("settle lacked precise native terminal evidence: %+v", request)
 		}
 		f.settlements++
@@ -409,6 +410,7 @@ func (f *routedSuccessorFixture) workloadControl(ctx context.Context, raw []byte
 		}
 		if request.Action == "execute" {
 			f.executions++
+			f.lastExecution = request.CommandID
 			if f.lost(request.Action) {
 				f.pendingEffect = true
 				return nil, 0, errTransportLost
@@ -419,7 +421,7 @@ func (f *routedSuccessorFixture) workloadControl(ctx context.Context, raw []byte
 				return nil, 0, errWorkloadUnsettled
 			}
 			f.pendingEffect = false
-			recovery := workloadRecovery{Found: f.executions != 0}
+			recovery := workloadRecovery{Found: f.lastExecution == request.CommandID}
 			if f.replacePoolOnRecovery {
 				f.pool = "competitor-after-recovery"
 				f.edge++

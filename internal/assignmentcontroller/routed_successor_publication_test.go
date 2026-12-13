@@ -15,9 +15,13 @@ import (
 	"testing"
 	"time"
 
+	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"google.golang.org/protobuf/proto"
+
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/rolloutsampler"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 func TestRoutedSuccessorPublishesFullPoolAndResolvesLostReply(t *testing.T) {
@@ -115,18 +119,141 @@ func TestRoutedSuccessorRequiresExactLivePoolAfterAppliedReceipt(t *testing.T) {
 	}
 }
 
-func TestRoutedSuccessorKeepsUnresolvedPublicationAcrossRevisionAdvance(t *testing.T) {
+func TestRoutedSuccessorConfirmsFencedPublicationBeforeStagingNewRevision(t *testing.T) {
 	f := newPublishingSuccessorFixture(t)
 	f.skipPublication = true
 	f.lose = "publish-pool"
 	f.poll(errTransportLost)
 	before := f.entry()
 	f.setRevision(4)
+	f.lose = "resolve-prior-publish-pool"
 	f.restart()
-	f.poll(errRoutedPoolUnknown)
-	if entry := f.entry(); !reflect.DeepEqual(entry, before) || len(f.publications) != 1 || len(f.resolutions) != 0 ||
-		f.executions != 1 || f.successorSamples != 1 || f.pool != f.priorPool {
-		t.Fatal("new fence attempted to supersede an unresolved old publication")
+	f.poll(errTransportLost)
+	if entry := f.entry(); !reflect.DeepEqual(entry, before) || len(f.priorResolutions) != 1 ||
+		len(f.publications) != 1 || len(f.resolutions) != 0 || f.executions != 1 || f.successorSamples != 1 || f.pool != f.priorPool {
+		t.Fatal("new fence superseded an old publication without retaining its terminal receipt")
+	}
+	f.restart()
+	f.pollQuietly()
+	historical := f.entry()
+	if historical.Phase != historicalSuccessorPool || historical.PriorResolution == nil ||
+		historical.PriorResolution.Resolution.State != priorPoolFencedUnapplied ||
+		historical.PriorResolution.CurrentPair != f.owners[1].pair || !reflect.DeepEqual(historical.Pool, before.Pool) ||
+		len(f.priorResolutions) != 2 || !bytes.Equal(f.priorResolutions[0], f.priorResolutions[1]) ||
+		f.preparations != 1 || f.reservations != 1 || f.executions != 1 || f.successorSamples != 1 || len(f.publications) != 1 {
+		t.Fatal("historical acknowledgement changed the command or staged new work in the same poll")
+	}
+	f.restart()
+	f.pollQuietly()
+	after := f.entry()
+	if after.Phase != settledSuccessor || after.Intent.Pair != f.owners[1].pair || after.Intent.Pair.Revision != 4 ||
+		after.Intent.PreviousEpoch != before.Intent.PreviousEpoch+1 || after.PriorResolution != nil ||
+		len(f.priorResolutions) != 2 || f.preparations != 2 || f.reservations != 2 || f.executions != 2 ||
+		f.successorSamples != 1 || len(f.publications) != 1 || f.pool != f.priorPool || !*f.slot().Accepting {
+		t.Fatal("authorized revision did not stage from the settled predecessor epoch")
+	}
+}
+
+func TestRoutedSuccessorAppliedBeforeHandoffRemainsHistoricalWhileServing(t *testing.T) {
+	f := newPublishingSuccessorFixture(t)
+	f.lose = "publish-pool"
+	f.poll(errTransportLost)
+	before := f.entry()
+	if f.pool != before.Pool.CommandID || !*f.candidate().Accepting {
+		t.Fatal("the predecessor publication did not actually switch the live slot")
+	}
+	unusedReadback := &routedStatusFixture{}
+	f.enrollment.RoutedStatus = &RoutedStatusProfile{
+		Endpoint: "https://web.example.test/", EvidenceTargetID: f.settings.BootstrapTargetID,
+		Capture: unusedReadback, Readback: unusedReadback, SuccessorReadback: unusedReadback,
+	}
+	f.enrollment.StatusReporter = statusReportFunc(func(context.Context, *ioriv1.ReportStatusRequest, string) (*operation.Operation, error) {
+		t.Fatal("a historical publication was submitted as current status")
+		return nil, nil
+	})
+	spec := proto.CloneOf(f.live.Current)
+	spec.Revision = 4
+	f.setTarget(pendingMode, 2, 4)
+	f.live.Current = spec
+	f.restart()
+	f.poll(errRoutedStatusEvidence)
+	historical := f.entry()
+	if historical.Phase != historicalSuccessorPool || historical.PriorResolution == nil ||
+		historical.PriorResolution.CurrentPair.Generation != 2 || historical.PriorResolution.CurrentPair.Revision != 4 ||
+		historical.PriorResolution.Resolution.State != routeledger.PoolApplied ||
+		historical.PriorResolution.Resolution.EdgeVersion != before.Pool.ExpectedEdge+1 ||
+		!reflect.DeepEqual(historical.Pool, before.Pool) || f.pool != before.Pool.CommandID || !*f.candidate().Accepting {
+		t.Fatal("handoff treated a historical applied receipt as a current publication")
+	}
+	// A later B pool is independent of the old receipt as well.
+	f.pool = "later-pool"
+	f.edge++
+	f.restart()
+	f.poll(errRoutedState)
+	if after := f.entry(); !reflect.DeepEqual(after, historical) || len(f.priorResolutions) != 1 ||
+		f.preparations != 1 || f.reservations != 1 || f.executions != 1 || f.successorSamples != 1 ||
+		len(f.publications) != 1 || f.pool != "later-pool" || !*f.candidate().Accepting {
+		t.Fatal("historical success authorized an old CAS, a reverse rollout, or adoption of another publication")
+	}
+}
+
+func TestRoutedSuccessorRetainsHistoricalExpiryAndChecksItsWitness(t *testing.T) {
+	f := newPublishingSuccessorFixture(t)
+	f.skipPublication = true
+	f.lose = "publish-pool"
+	f.poll(errTransportLost)
+	previous := f.entry()
+	f.expiredID, f.expiredAt = previous.Pool.CommandID, f.clock.Add(routeledger.PoolObservationLifetime)
+	f.setRevision(4)
+	f.restart()
+	f.poll(nil)
+	historical := f.entry()
+	if historical.Phase != historicalSuccessorPool || historical.PriorResolution == nil ||
+		historical.PriorResolution.Resolution.State != routeledger.PoolExpiredUnapplied ||
+		historical.PriorResolution.Resolution.ExpiredAt != f.expiredAt.Format(ownerTimeLayout) ||
+		f.preparations != 1 || f.executions != 1 || len(f.publications) != 1 {
+		t.Fatal("the exact prior expiry was not recorded independently of current work")
+	}
+	installed, _, err := selectRoutedBootstrap(f.live, f.enrollment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	witness := *historical.PriorResolution
+	witness.CurrentPair = previous.Intent.Pair
+	historical.PriorResolution = &witness
+	if historical.valid(installed) {
+		t.Fatal("journal accepted historical resolution without an advancing current fence")
+	}
+}
+
+func TestRoutedSuccessorRejectsInvalidHistoricalPoolReceipt(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		change func(*routedPoolResolution)
+	}{
+		{"different command", func(r *routedPoolResolution) { r.CommandID = "other-command" }},
+		{"different intent", func(r *routedPoolResolution) { r.IntentDigest = testWorkloadDigest("c") }},
+		{"invalid applied edge", func(r *routedPoolResolution) { r.State, r.EdgeVersion = routeledger.PoolApplied, 1 }},
+		{"timestamp on fenced result", func(r *routedPoolResolution) { r.ExpiredAt = time.Now().UTC().Format(ownerTimeLayout) }},
+		{"missing expiry", func(r *routedPoolResolution) { r.State = routeledger.PoolExpiredUnapplied }},
+		{"unknown state", func(r *routedPoolResolution) { r.State = "unknown" }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newPublishingSuccessorFixture(t)
+			f.skipPublication = true
+			f.lose = "publish-pool"
+			f.poll(errTransportLost)
+			before := f.entry()
+			f.setRevision(4)
+			f.changePriorResolution = tt.change
+			f.restart()
+			f.poll(errOwnerResponse)
+			if entry := f.entry(); !reflect.DeepEqual(entry, before) || len(f.priorResolutions) != 1 ||
+				f.preparations != 1 || f.reservations != 1 || f.executions != 1 || f.successorSamples != 1 ||
+				len(f.publications) != 1 || f.pool != f.priorPool {
+				t.Fatal("invalid history response changed durable state or authorized a new effect")
+			}
+		})
 	}
 }
 
@@ -138,6 +265,8 @@ type publishingSuccessorFixture struct {
 	advanceDuringSample       bool
 	skipPublication           bool
 	publications, resolutions [][]byte
+	priorResolutions          [][]byte
+	changePriorResolution     func(*routedPoolResolution)
 	appliedID                 string
 	appliedEdge               int64
 	expiredID                 string
@@ -195,13 +324,16 @@ func (f *publishingSuccessorFixture) routeControl(ctx context.Context, raw []byt
 	f.t.Helper()
 	owner := f.owners[1]
 	request := f.request(raw, owner)
+	if request.Action == "resolve-prior-publish-pool" {
+		return f.resolvePriorRoutePublication(raw, request, owner)
+	}
 	if request.Action != "publish-pool" && request.Action != "resolve-publish-pool" {
 		return f.routedSuccessorFixture.routeControl(ctx, raw)
 	}
 	entry := f.entry()
 	pool := entry.Pool
 	if entry.Phase != attemptedSuccessorPool || pool == nil || request.Pair == nil || *request.Pair != owner.pair ||
-		*request.Pair != entry.Intent.Pair || request.ExpectedEdge != pool.ExpectedEdge || request.CommandID != pool.CommandID ||
+		*request.Pair != entry.Intent.Pair || request.PriorFence != nil || request.ExpectedEdge != pool.ExpectedEdge || request.CommandID != pool.CommandID ||
 		request.ObservedAt != pool.ObservedAt || !slices.Equal(request.InstanceIDs, pool.InstanceIDs) {
 		f.t.Fatal("pool operation changed the fsynced command, pair, edge, or selection")
 	}
@@ -243,5 +375,44 @@ func (f *publishingSuccessorFixture) routeControl(ctx context.Context, raw []byt
 		return nil, 0, errTransportLost
 	}
 	response, err := ownercontrol.Wrap(owner.scope, reply)
+	return response, http.StatusOK, err
+}
+
+func (f *publishingSuccessorFixture) resolvePriorRoutePublication(raw []byte, request ownerRequest, owner *fakeOwner) ([]byte, int, error) {
+	f.t.Helper()
+	entry := f.entry()
+	installed, _, err := selectRoutedBootstrap(f.live, f.enrollment)
+	if err != nil || entry.Phase != attemptedSuccessorPool || entry.Pool == nil || !owner.pair.advances(entry.Intent.Pair) {
+		f.t.Fatal("queried history without a frozen prior attempt and current later fence")
+	}
+	pool := entry.Pool
+	at, _ := parseOwnerTime(pool.ObservedAt)
+	prior := entry.Intent.Pair
+	fence := routeledger.Fence{Generation: prior.Generation, Revision: prior.Revision,
+		TargetsDigest: prior.Digest, ControllerID: owner.scope.ControllerID}
+	digest, err := routeledger.VerifiedPoolIntentDigest(installed.scope, fence, routeledger.VerifiedPoolCommand{
+		CommandID: pool.CommandID, ExpectedEdgeVersion: pool.ExpectedEdge,
+		Selection: routeledger.PoolSelection{ObservedAt: at, InstanceIDs: pool.InstanceIDs},
+	})
+	want := f.request(f.publications[len(f.publications)-1], owner)
+	want.Action, want.Pair, want.IntentDigest = "resolve-prior-publish-pool", &owner.pair, digest
+	want.PriorFence = &routedPriorPoolFence{Pair: prior, ControllerID: owner.scope.ControllerID}
+	if err != nil || !reflect.DeepEqual(request, want) {
+		f.t.Fatalf("history request did not carry the exact prior command reauthorized under the current fence: %+v", request)
+	}
+	f.priorResolutions = append(f.priorResolutions, bytes.Clone(raw))
+	reply := routedPoolResolution{State: priorPoolFencedUnapplied, CommandID: pool.CommandID, IntentDigest: digest}
+	if f.appliedID == pool.CommandID {
+		reply.State, reply.EdgeVersion = routeledger.PoolApplied, f.appliedEdge
+	} else if f.expiredID == pool.CommandID {
+		reply.State, reply.ExpiredAt = routeledger.PoolExpiredUnapplied, f.expiredAt.Format(ownerTimeLayout)
+	}
+	if f.changePriorResolution != nil {
+		f.changePriorResolution(&reply)
+	}
+	if f.lost(request.Action) {
+		return nil, 0, errTransportLost
+	}
+	response, err := ownercontrol.Wrap(owner.scope, map[string]any{"version": 1, "action": request.Action, "resolution": reply})
 	return response, http.StatusOK, err
 }

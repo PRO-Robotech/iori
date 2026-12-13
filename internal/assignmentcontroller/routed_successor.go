@@ -49,7 +49,7 @@ func (j *Journal) prepareRoutedSuccessor(ctx context.Context, enrollment Enrollm
 	}
 	if saved != nil {
 		if saved.Intent.Pair == desired.Pair {
-			if saved.Intent.routedIntent != desired {
+			if saved.Intent.routedIntent != desired || saved.Phase == historicalSuccessorPool {
 				return errRecoveryRequired
 			}
 			if saved.Phase == attemptedSuccessorPool || saved.Phase == publishedSuccessorPool {
@@ -58,9 +58,10 @@ func (j *Journal) prepareRoutedSuccessor(ctx context.Context, enrollment Enrollm
 		} else if !desired.Pair.advances(saved.Intent.Pair) {
 			return errRecoveryRequired
 		} else if saved.Phase == attemptedSuccessorPool {
-			// The owner resolves a command only under its exact open pair.
-			// Preserve an unresolved attempt across an assignment advance.
-			return errRoutedPoolUnknown
+			return j.resolveHistoricalSuccessorPool(ctx, b, saved, desired.Pair)
+		} else if saved.Phase == historicalSuccessorPool && desired.Pair != saved.PriorResolution.CurrentPair &&
+			!desired.Pair.advances(saved.PriorResolution.CurrentPair) {
+			return errRecoveryRequired
 		}
 	}
 	next := 1 - b.chosen

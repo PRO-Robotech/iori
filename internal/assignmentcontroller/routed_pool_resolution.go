@@ -18,19 +18,40 @@ type routedPoolResolution struct {
 	ExpiredAt    string                          `json:"expiredUnappliedAt,omitempty"`
 }
 
+type routedPriorPoolFence struct {
+	Pair         pair   `json:"pair"`
+	ControllerID string `json:"controllerId"`
+}
+
+const priorPoolFencedUnapplied routeledger.PoolResolutionState = "fenced-unapplied"
+
 func (b installedRoutedBootstrap) resolvePool(ctx context.Context, p pair, pool routedPool) (routedPoolResolution, error) {
+	return b.requestPoolResolution(ctx, action("resolve-publish-pool", p), p, pool)
+}
+
+func (b installedRoutedBootstrap) resolvePriorPool(ctx context.Context, current, prior pair, pool routedPool) (routedPoolResolution, error) {
+	request := action("resolve-prior-publish-pool", current)
+	// The journal's binding includes the installed controller and its credentials.
+	request.PriorFence = &routedPriorPoolFence{Pair: prior, ControllerID: b.route.ControllerID}
+	return b.requestPoolResolution(ctx, request, prior, pool)
+}
+
+func (b installedRoutedBootstrap) poolIntentDigest(p pair, pool routedPool) (string, error) {
 	at, ok := parseOwnerTime(pool.ObservedAt)
 	if !ok {
-		return routedPoolResolution{}, errRecoveryRequired
+		return "", errRecoveryRequired
 	}
 	fence := routeledger.Fence{Generation: p.Generation, Revision: p.Revision, TargetsDigest: p.Digest, ControllerID: b.route.ControllerID}
 	command := routeledger.VerifiedPoolCommand{CommandID: pool.CommandID, ExpectedEdgeVersion: pool.ExpectedEdge,
 		Selection: routeledger.PoolSelection{ObservedAt: at, InstanceIDs: pool.InstanceIDs}}
-	intent, err := routeledger.VerifiedPoolIntentDigest(b.scope, fence, command)
+	return routeledger.VerifiedPoolIntentDigest(b.scope, fence, command)
+}
+
+func (b installedRoutedBootstrap) requestPoolResolution(ctx context.Context, request ownerRequest, original pair, pool routedPool) (routedPoolResolution, error) {
+	intent, err := b.poolIntentDigest(original, pool)
 	if err != nil {
 		return routedPoolResolution{}, err
 	}
-	request := action("resolve-publish-pool", p)
 	request.CommandID, request.ExpectedEdge = pool.CommandID, pool.ExpectedEdge
 	request.ObservedAt, request.InstanceIDs, request.IntentDigest = pool.ObservedAt, pool.InstanceIDs, intent
 	resolution, err := ownerCall[routedPoolResolution](ctx, b.route, request, "resolution")

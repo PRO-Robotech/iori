@@ -130,6 +130,27 @@ func (j *Journal) resolveSuccessorPool(ctx context.Context, b installedRoutedBoo
 	}
 }
 
+func (j *Journal) resolveHistoricalSuccessorPool(ctx context.Context, b installedRoutedBootstrap,
+	entry *routedSuccessorEntry, current pair,
+) error {
+	prior := entry.Intent.Pair
+	resolution, err := b.resolvePriorPool(ctx, current, prior, *entry.Pool)
+	if err != nil {
+		return errors.Join(errRoutedPoolUnknown, err)
+	}
+	witness := &routedPriorPoolWitness{CurrentPair: current, Resolution: resolution}
+	if !witness.valid(b, prior, *entry.Pool) {
+		return errors.Join(errRoutedPoolUnknown, errOwnerResponse)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// An old receipt never describes a current publication. A subsequent poll
+	// must freshly confirm the serving direction before any new staging.
+	entry.Phase, entry.PriorResolution = historicalSuccessorPool, witness
+	return j.saveRoutedSuccessor(b, entry)
+}
+
 func (j *Journal) confirmSuccessorPool(ctx context.Context, b installedRoutedBootstrap, entry *routedSuccessorEntry) error {
 	progress, err := b.readRollout(ctx, entry.Intent.Pair)
 	if err != nil {

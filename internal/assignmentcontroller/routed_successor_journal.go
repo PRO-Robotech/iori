@@ -27,6 +27,7 @@ const (
 	settledSuccessor
 	attemptedSuccessorPool
 	publishedSuccessorPool
+	historicalSuccessorPool
 )
 
 // Keep the accepting publication attached to the inactive-slot intent.
@@ -48,11 +49,39 @@ type routedSuccessorIntent struct {
 }
 
 type routedSuccessorEntry struct {
-	Intent      routedSuccessorIntent      `json:"intent"`
-	Phase       routedSuccessorPhase       `json:"phase"`
-	Result      routeledger.SlotEditResult `json:"result,omitempty"`
-	Pool        *routedPool                `json:"pool,omitempty"`
-	LastExpired *expiredRoutedAttempt      `json:"lastExpired,omitempty"`
+	Intent          routedSuccessorIntent      `json:"intent"`
+	Phase           routedSuccessorPhase       `json:"phase"`
+	Result          routeledger.SlotEditResult `json:"result,omitempty"`
+	Pool            *routedPool                `json:"pool,omitempty"`
+	LastExpired     *expiredRoutedAttempt      `json:"lastExpired,omitempty"`
+	PriorResolution *routedPriorPoolWitness    `json:"priorResolution,omitempty"`
+}
+
+type routedPriorPoolWitness struct {
+	CurrentPair pair                 `json:"currentPair"`
+	Resolution  routedPoolResolution `json:"resolution"`
+}
+
+func (w routedPriorPoolWitness) valid(b installedRoutedBootstrap, prior pair, pool routedPool) bool {
+	if !w.CurrentPair.valid() || !w.CurrentPair.advances(prior) {
+		return false
+	}
+	r := w.Resolution
+	intent, err := b.poolIntentDigest(prior, pool)
+	if err != nil || r.CommandID != pool.CommandID || r.IntentDigest != intent {
+		return false
+	}
+	switch r.State {
+	case routeledger.PoolApplied:
+		return r.EdgeVersion == pool.ExpectedEdge+1 && r.ExpiredAt == ""
+	case routeledger.PoolExpiredUnapplied:
+		expired := expiredRoutedAttempt{CommandID: r.CommandID, ObservedAt: pool.ObservedAt, ConfirmedAt: r.ExpiredAt}
+		return r.EdgeVersion == 0 && expired.valid()
+	case priorPoolFencedUnapplied:
+		return r.EdgeVersion == 0 && r.ExpiredAt == ""
+	default:
+		return false
+	}
 }
 
 func (i routedSuccessorIntent) edit(controller string) routedSlotEdit {
@@ -87,15 +116,19 @@ func (e routedSuccessorEntry) valid(b installedRoutedBootstrap) bool {
 	if e.LastExpired != nil && (e.Phase < settledSuccessor || e.Result != routeledger.SlotApplied || !e.LastExpired.valid()) {
 		return false
 	}
+	if (e.Phase == historicalSuccessorPool) != (e.PriorResolution != nil) {
+		return false
+	}
 	switch e.Phase {
 	case reserveSuccessor, executeSuccessor:
 		return e.Result == "" && e.Pool == nil
 	case settleSuccessor, settledSuccessor:
 		return e.Pool == nil && (e.Result == routeledger.SlotApplied || e.Result == routeledger.SlotStopped)
-	case attemptedSuccessorPool, publishedSuccessorPool:
+	case attemptedSuccessorPool, publishedSuccessorPool, historicalSuccessorPool:
 		return e.Result == routeledger.SlotApplied && e.Pool != nil && e.Pool.ExpectedEdge >= pool.Edge &&
 			e.Pool.ExpectedEdge < math.MaxInt64 && e.Pool.validObservation(i.Replicas) &&
-			e.Pool.CommandID == i.poolCommandID(e.Pool.routedSelection) && (e.LastExpired == nil || e.LastExpired.allows(*e.Pool))
+			e.Pool.CommandID == i.poolCommandID(e.Pool.routedSelection) && (e.LastExpired == nil || e.LastExpired.allows(*e.Pool)) &&
+			(e.PriorResolution == nil || e.PriorResolution.valid(b, i.Pair, *e.Pool))
 	default:
 		return false
 	}
