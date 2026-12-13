@@ -14,6 +14,8 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
+const maxPostgresPodAttempts = 1024
+
 var (
 	podAttemptName = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
 	podCreatorName = regexp.MustCompile(`^[!-~]{1,253}$`)
@@ -137,7 +139,7 @@ func (s *Postgres) ClosePodAdmission(ctx context.Context, job PodAdmissionJob) (
 		cut.ClosedAt = cut.ClosedAt.UTC()
 
 		rows, err := tx.Query(ctx, `SELECT `+podAttemptColumns+` FROM iori_job_ledger.pod_attempts WHERE `+
-			runKeyPredicate+` ORDER BY pod_uid LIMIT $5`, append(args, maxPostgresPending+1)...)
+			runKeyPredicate+` ORDER BY pod_uid LIMIT $5`, append(args, maxPostgresPodAttempts+1)...)
 		if err != nil {
 			return err
 		}
@@ -147,7 +149,7 @@ func (s *Postgres) ClosePodAdmission(ctx context.Context, job PodAdmissionJob) (
 			if err != nil {
 				return err
 			}
-			if len(cut.Candidates) >= maxPostgresPending {
+			if len(cut.Candidates) >= maxPostgresPodAttempts {
 				return ErrUnavailable
 			}
 			cut.Candidates = append(cut.Candidates, candidate)

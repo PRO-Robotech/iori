@@ -7,13 +7,19 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+const activatePostgresPodAdmission = `INSERT INTO iori_job_ledger.pod_admission_activations
+	(activation_id, installation_id, cluster_id, object_namespace, namespace_uid, profile_digest, creator_name, creator_uid)
+	VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, $8)`
 
 func TestPostgresPodAdmissionRequiresPreregistrationAndKeepsTheFirstCut(t *testing.T) {
 	config, admin := postgresPodAdmissionFixture(t)
@@ -26,19 +32,16 @@ func TestPostgresPodAdmissionRequiresPreregistrationAndKeepsTheFirstCut(t *testi
 	const creator = "system:serviceaccount:kube-system:job-controller"
 	const creatorUID = "job-controller-uid"
 	slot := old.Ticket.Slot
-	const activate = `INSERT INTO iori_job_ledger.pod_admission_activations
-		(activation_id, installation_id, cluster_id, object_namespace, namespace_uid, profile_digest, creator_name, creator_uid)
-		VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, $8)`
 	activationArgs := []any{activation, old.Ticket.Scope.InstallationID, slot.ClusterID, slot.Namespace, slot.NamespaceUID,
 		profile, creator, creatorUID}
-	if _, err := first.pool.Exec(ctx, activate, activationArgs...); err == nil {
+	if _, err := first.pool.Exec(ctx, activatePostgresPodAdmission, activationArgs...); err == nil {
 		t.Fatal("runtime SQL role installed its own activation")
 	}
 	withoutCreatorUID := append([]any{}, activationArgs[:len(activationArgs)-1]...)
-	if _, err := admin.Exec(ctx, activate, append(withoutCreatorUID, "")...); err == nil {
+	if _, err := admin.Exec(ctx, activatePostgresPodAdmission, append(withoutCreatorUID, "")...); err == nil {
 		t.Fatal("activation accepted an empty creator UID")
 	}
-	if _, err := admin.Exec(ctx, activate, activationArgs...); err != nil {
+	if _, err := admin.Exec(ctx, activatePostgresPodAdmission, activationArgs...); err != nil {
 		t.Fatalf("install verified Pod admission profile: %v", err)
 	}
 	old.ActivationID, old.ProfileDigest = activation, profile
@@ -177,6 +180,93 @@ func TestPostgresPodAdmissionRequiresPreregistrationAndKeepsTheFirstCut(t *testi
 	}
 }
 
+func TestPostgresPodAdmissionCapacityPreservesExactReplayAndCut(t *testing.T) {
+	ctx := t.Context()
+	config, admin := postgresPodAdmissionFixture(t)
+	wal := new(postgresJobLedgerWAL)
+	first, second := openPostgresPodAdmission(t, config, wal), openPostgresPodAdmission(t, config, wal)
+	const suffix = "pod-attempt-capacity"
+	const creator = "system:serviceaccount:kube-system:job-controller"
+	const creatorUID = "job-controller-uid"
+	profile, activation := postgresJobTestDigest("1"), uuid.NewString()
+	_, ticket := postgresJobTestTicket(suffix)
+	slot := ticket.Slot
+	if _, err := admin.Exec(ctx, activatePostgresPodAdmission, activation, ticket.Scope.InstallationID,
+		slot.ClusterID, slot.Namespace, slot.NamespaceUID, profile, creator, creatorUID); err != nil {
+		t.Fatal(err)
+	}
+	job := reservePodAdmissionJob(t, first, suffix)
+	job.ActivationID, job.ProfileDigest = activation, profile
+	resolvePodAdmissionJob(t, first, job)
+
+	// Fill the lifetime through its restricted role without a WAL authority
+	// round trip for every fixture row. Each row still runs the actual guard.
+	const fill = `INSERT INTO iori_job_ledger.pod_attempts (` + runKeyColumns + `,
+		activation_id, job_uid, pod_uid, pod_name, admission_uid, shape_digest, creator_name, creator_uid)
+		SELECT $1::text, $2::text, $3::text, $4::text, $5::text::uuid, $6::text::uuid,
+			pg_catalog.gen_random_uuid(), 'capacity-pod-' || n, pg_catalog.gen_random_uuid(), $7, $8, $9
+		FROM pg_catalog.generate_series(1, $10::integer) AS fill(n)`
+	shape := postgresJobTestDigest("2")
+	args := append(postgresRunKeyArgs(job.Ticket.Key), activation, job.JobUID, shape, creator, creatorUID)
+	if tag, err := first.pool.Exec(ctx, fill, append(args, maxPostgresPodAttempts-1)...); err != nil ||
+		tag.RowsAffected() != maxPostgresPodAttempts-1 {
+		t.Fatalf("fill all but the final position: %v, %v", tag, err)
+	}
+
+	type result struct {
+		candidate PodAttemptCandidate
+		err       error
+	}
+	start, results := make(chan struct{}), make(chan result, 2)
+	for _, ledger := range []*Postgres{first, second} {
+		candidate := PodAttemptCandidate{PodUID: uuid.NewString(), PodName: "capacity-final-pod", AdmissionUID: uuid.NewString(),
+			ShapeDigest: shape, CreatorName: creator, CreatorUID: creatorUID}
+		go func() {
+			<-start
+			results <- result{candidate, ledger.RegisterPodAttempt(ctx, job, candidate)}
+		}()
+	}
+	close(start)
+	winner, rejected := <-results, <-results
+	if winner.err != nil {
+		winner, rejected = rejected, winner
+	}
+	var capacityErr *pgconn.PgError
+	if winner.err != nil || !errors.Is(rejected.err, ErrUnavailable) ||
+		!errors.As(rejected.err, &capacityErr) || capacityErr.ConstraintName != "pod_attempt_number_bounds" {
+		t.Fatalf("concurrent final registration: winner %v, rejected %v", winner.err, rejected.err)
+	}
+	if _, err := first.pool.Exec(ctx, fill, append(args, 1)...); !errors.As(err, &capacityErr) ||
+		capacityErr.ConstraintName != "pod_attempt_number_bounds" {
+		t.Fatalf("direct runtime INSERT exceeded capacity: %v", err)
+	}
+
+	wal.reject.Store(true)
+	err := second.RegisterPodAttempt(ctx, job, winner.candidate)
+	wal.reject.Store(false)
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("duplicate at capacity bypassed WAL confirmation: %v", err)
+	}
+	if err := second.RegisterPodAttempt(ctx, job, winner.candidate); err != nil {
+		t.Fatalf("exact replay at capacity: %v", err)
+	}
+	conflict := winner.candidate
+	conflict.ShapeDigest = postgresJobTestDigest("3")
+	if err := second.RegisterPodAttempt(ctx, job, conflict); !errors.Is(err, ErrConflict) {
+		t.Fatalf("different shape at capacity: %v", err)
+	}
+	conflict.PodUID = uuid.NewString()
+	if err := second.RegisterPodAttempt(ctx, job, conflict); !errors.Is(err, ErrConflict) {
+		t.Fatalf("different Pod UID reusing the admission UID at capacity: %v", err)
+	}
+
+	cut, err := first.ClosePodAdmission(ctx, job)
+	if err != nil || cut.ClosedAt.IsZero() || len(cut.Candidates) != maxPostgresPodAttempts ||
+		!slices.Contains(cut.Candidates, winner.candidate) || slices.Contains(cut.Candidates, rejected.candidate) {
+		t.Fatalf("cut at capacity: %d candidates, close %s, error %v", len(cut.Candidates), cut.ClosedAt, err)
+	}
+}
+
 func TestPostgresPodAdmissionRejectsPrivilegeAndContractDrift(t *testing.T) {
 	config, admin := postgresPodAdmissionFixture(t)
 	wal := new(postgresJobLedgerWAL)
@@ -189,6 +279,11 @@ func TestPostgresPodAdmissionRejectsPrivilegeAndContractDrift(t *testing.T) {
 			name:    "historical lifetime insert",
 			change:  `GRANT INSERT ON iori_job_ledger.pod_admission_lifetimes TO iori_job_ledger_test_login`,
 			restore: `REVOKE INSERT ON iori_job_ledger.pod_admission_lifetimes FROM iori_job_ledger_test_login`,
+		},
+		{
+			name:    "runtime attempt number insert",
+			change:  `GRANT INSERT (attempt_number) ON iori_job_ledger.pod_attempts TO iori_job_ledger_test_login`,
+			restore: `REVOKE INSERT (attempt_number) ON iori_job_ledger.pod_attempts FROM iori_job_ledger_test_login`,
 		},
 		{
 			name: "update through membership without automatic inheritance",
@@ -208,6 +303,13 @@ func TestPostgresPodAdmissionRejectsPrivilegeAndContractDrift(t *testing.T) {
 			name:    "guard search path",
 			change:  `ALTER FUNCTION iori_job_ledger.guard_pod_attempt() SET search_path = public`,
 			restore: `ALTER FUNCTION iori_job_ledger.guard_pod_attempt() SET search_path = pg_catalog, pg_temp`,
+		},
+		{
+			name: "attempt capacity bound",
+			change: `ALTER TABLE iori_job_ledger.pod_attempts DROP CONSTRAINT pod_attempt_number_bounds;
+				ALTER TABLE iori_job_ledger.pod_attempts ADD CONSTRAINT pod_attempt_number_bounds CHECK (attempt_number BETWEEN 1 AND 2048)`,
+			restore: `ALTER TABLE iori_job_ledger.pod_attempts DROP CONSTRAINT pod_attempt_number_bounds;
+				ALTER TABLE iori_job_ledger.pod_attempts ADD CONSTRAINT pod_attempt_number_bounds CHECK (attempt_number BETWEEN 1 AND 1024)`,
 		},
 		{
 			name:   "active namespace uniqueness",

@@ -43,7 +43,7 @@ func checkPostgresPodAdmission(ctx context.Context, conn *pgx.Conn) error {
 	const activationGuard = "8303f033613bc1af35c616ed0e7d2b824d87a7dcb6e03daa924b8f392ee611c8"
 	const preregistrationGuard = "cc9d725374774e086c62eaa24f0ded0ac21f175260c6f300e02beda4b5cc11df"
 	const closeGuard = "4f4c6635e964fdc2bc0fbb9c964bb4bb86623f8353001cc1591fbf357db31c3f"
-	const attemptGuard = "0d45952481c4984f47beec8940683a42f9a0aae4b1d5cc9b6113120c2eb1d06d"
+	const attemptGuard = "b0a38212f241deba834588e878bb8917165a637c2b98a2c5a0383fe51ebf92aa"
 	const durableGuard = "761c5801c8bfbb50bc496641848a1013d9b33b44ecb1e5665584d7d3255ae3cb"
 	const query = `WITH schema AS (
 		SELECT oid, nspowner FROM pg_catalog.pg_namespace WHERE nspname = 'iori_job_ledger'
@@ -69,6 +69,7 @@ func checkPostgresPodAdmission(ctx context.Context, conn *pgx.Conn) error {
 		('pod_admission_activations', 'uuid'::regtype, true, '', ARRAY['activation_id']),
 		('pod_admission_lifetimes', 'uuid'::regtype, true, '', ARRAY['activation_id']),
 		('pod_attempts', 'uuid'::regtype, true, '', ARRAY['activation_id','job_uid','pod_uid','admission_uid']),
+		('pod_attempts', 'integer'::regtype, true, '', ARRAY['attempt_number']),
 		('pod_admission_activations', 'timestamptz'::regtype, true, 'clock_timestamp()', ARRAY['activated_at']),
 		('pod_admission_lifetimes', 'timestamptz'::regtype, true, 'clock_timestamp()', ARRAY['preregistered_at']),
 		('pod_admission_activations', 'timestamptz'::regtype, false, '', ARRAY['retired_at']),
@@ -88,6 +89,7 @@ func checkPostgresPodAdmission(ctx context.Context, conn *pgx.Conn) error {
 		('pod_admission_activations', false, ARRAY['installation_id','cluster_id','namespace_uid'], 'retired_at IS NULL'),
 		('pod_admission_lifetimes', true, ARRAY['installation_id','environment_id','component_id','run_key'], NULL),
 		('pod_attempts', true, ARRAY['installation_id','environment_id','component_id','run_key','pod_uid'], NULL),
+		('pod_attempts', false, ARRAY['installation_id','environment_id','component_id','run_key','attempt_number'], NULL),
 		('pod_attempts', false, ARRAY['activation_id','pod_uid'], NULL),
 		('pod_attempts', false, ARRAY['activation_id','admission_uid'], NULL)
 	), actual_indexes AS (
@@ -150,6 +152,12 @@ func checkPostgresPodAdmission(ctx context.Context, conn *pgx.Conn) error {
 		AND pg_catalog.btrim(pg_catalog.pg_get_expr(con.conbin, rel.oid), '()') =
 			'creator_uid ~ ''^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$''::text'
 	)
+	AND EXISTS (
+		SELECT FROM relations AS rel JOIN pg_catalog.pg_constraint AS con ON con.conrelid = rel.oid
+		WHERE rel.name = 'pod_attempts' AND con.conname = 'pod_attempt_number_bounds' AND con.contype = 'c'
+		AND pg_catalog.regexp_replace(pg_catalog.pg_get_expr(con.conbin, rel.oid), '[()[:space:]]', '', 'g') =
+			'attempt_number>=1ANDattempt_number<=' || $7::integer::text
+	)
 	AND NOT EXISTS (
 		SELECT FROM guarded_relations AS rel JOIN pg_catalog.pg_inherits AS i ON rel.oid IN (i.inhrelid, i.inhparent)
 	)
@@ -180,7 +188,8 @@ func checkPostgresPodAdmission(ctx context.Context, conn *pgx.Conn) error {
 		SELECT FROM relations AS rel WHERE NOT pg_catalog.has_table_privilege(login.oid, rel.oid, 'SELECT')
 		OR EXISTS (
 			SELECT FROM pg_catalog.pg_attribute AS attr WHERE attr.attrelid = rel.oid AND attr.attnum > 0 AND NOT attr.attisdropped
-			AND (pg_catalog.has_column_privilege(login.oid, rel.oid, attr.attnum, 'INSERT') <> rel.insertable
+			AND (pg_catalog.has_column_privilege(login.oid, rel.oid, attr.attnum, 'INSERT') <>
+					(rel.insertable AND attr.attname <> 'attempt_number')
 				OR pg_catalog.has_column_privilege(login.oid, rel.oid, attr.attnum, 'UPDATE') <>
 					coalesce(attr.attname::text = rel.writable, false))
 		)
@@ -202,6 +211,7 @@ func checkPostgresPodAdmission(ctx context.Context, conn *pgx.Conn) error {
 				SELECT FROM pg_catalog.pg_attribute AS attr WHERE attr.attrelid = rel.oid AND attr.attnum > 0 AND NOT attr.attisdropped
 				AND ((attr.attname::text IS DISTINCT FROM rel.writable
 					AND pg_catalog.has_column_privilege(role.oid, rel.oid, attr.attnum, 'UPDATE'))
+					OR (attr.attname = 'attempt_number' AND pg_catalog.has_column_privilege(role.oid, rel.oid, attr.attnum, 'INSERT'))
 					OR pg_catalog.has_column_privilege(role.oid, rel.oid, attr.attnum, 'REFERENCES'))
 			)
 		)
@@ -209,7 +219,7 @@ func checkPostgresPodAdmission(ctx context.Context, conn *pgx.Conn) error {
 	FROM schema JOIN pg_catalog.pg_roles AS login ON login.rolname = session_user`
 	var allowed bool
 	if err := conn.QueryRow(ctx, query, activationGuard, preregistrationGuard, closeGuard, attemptGuard, durableGuard,
-		conn.Config().User).Scan(&allowed); err != nil {
+		conn.Config().User, maxPostgresPodAttempts).Scan(&allowed); err != nil {
 		return fmt.Errorf("%w: check Pod admission PostgreSQL contract: %w", ErrUnavailable, err)
 	}
 	if !allowed {

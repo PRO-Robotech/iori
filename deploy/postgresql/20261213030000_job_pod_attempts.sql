@@ -53,7 +53,9 @@ CREATE TABLE IF NOT EXISTS iori_job_ledger.pod_attempts (
     shape_digest text COLLATE "C" NOT NULL CHECK (shape_digest ~ '^sha256:[0-9a-f]{64}$'),
     creator_name text COLLATE "C" NOT NULL,
     creator_uid text COLLATE "C" NOT NULL,
+    attempt_number integer NOT NULL CONSTRAINT pod_attempt_number_bounds CHECK (attempt_number BETWEEN 1 AND 1024),
     PRIMARY KEY (installation_id, environment_id, component_id, run_key, pod_uid),
+    UNIQUE (installation_id, environment_id, component_id, run_key, attempt_number),
     UNIQUE (activation_id, admission_uid),
     UNIQUE (activation_id, pod_uid),
     FOREIGN KEY (installation_id, environment_id, component_id, run_key)
@@ -141,6 +143,19 @@ BEGIN
     IF NOT FOUND THEN
         RAISE EXCEPTION 'Job Pod admission requires its active open enrollment and exact bound Job' USING ERRCODE = 'check_violation';
     END IF;
+    -- Existing identities must reach the unique constraints even when the
+    -- lifetime is full. The caller compares the complete candidate on replay.
+    SELECT attempt.attempt_number INTO NEW.attempt_number
+    FROM iori_job_ledger.pod_attempts AS attempt
+    WHERE attempt.activation_id = NEW.activation_id
+      AND (attempt.pod_uid = NEW.pod_uid OR attempt.admission_uid = NEW.admission_uid)
+    LIMIT 1;
+    IF NOT FOUND THEN
+        SELECT coalesce(max(attempt.attempt_number), 0) + 1 INTO NEW.attempt_number
+        FROM iori_job_ledger.pod_attempts AS attempt
+        WHERE (attempt.installation_id, attempt.environment_id, attempt.component_id, attempt.run_key) =
+              (NEW.installation_id, NEW.environment_id, NEW.component_id, NEW.run_key);
+    END IF;
     RETURN NEW;
 END
 $attempt$;
@@ -172,6 +187,7 @@ REVOKE ALL ON FUNCTION iori_job_ledger.guard_pod_admission_activation(), iori_jo
 GRANT SELECT ON iori_job_ledger.pod_admission_activations, iori_job_ledger.pod_admission_lifetimes, iori_job_ledger.pod_attempts
     TO iori_job_ledger_runtime;
 GRANT UPDATE (closed_at) ON iori_job_ledger.pod_admission_lifetimes TO iori_job_ledger_runtime;
-GRANT INSERT ON iori_job_ledger.pod_attempts TO iori_job_ledger_runtime;
+GRANT INSERT (installation_id, environment_id, component_id, run_key, activation_id, job_uid, pod_uid, pod_name,
+    admission_uid, shape_digest, creator_name, creator_uid) ON iori_job_ledger.pod_attempts TO iori_job_ledger_runtime;
 
 COMMIT;
