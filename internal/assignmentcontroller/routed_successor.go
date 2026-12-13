@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/routeledger"
 )
@@ -35,15 +36,11 @@ func (b installedRoutedBootstrap) readInheritedRollout(ctx context.Context, curr
 // prepareRoutedSuccessor advances the configured successor while the bootstrap
 // slot serves. The owner retains that pool through reservation, Kubernetes CAS
 // and settlement.
-func (j *Journal) prepareRoutedSuccessor(ctx context.Context, b installedRoutedBootstrap, desired routedIntent, progress rolloutProgress) error {
+func (j *Journal) prepareRoutedSuccessor(ctx context.Context, enrollment Enrollment, b installedRoutedBootstrap,
+	desired routedIntent, progress rolloutProgress, now func() time.Time,
+) error {
 	if b.Successor == nil {
 		return nil
-	}
-	next := 1 - b.chosen
-	serving, candidate := progress.Slots[b.chosen], progress.Slots[next]
-	if serving.TargetID != b.BootstrapTargetID || candidate.TargetID != b.Successor.TargetID ||
-		!*serving.Accepting || *candidate.Accepting || progress.PoolCommandID == "" || serving.Edit == nil {
-		return errRoutedState
 	}
 	desired.Binding = b.successorBinding
 	saved, err := j.loadRoutedSuccessor(b)
@@ -55,11 +52,28 @@ func (j *Journal) prepareRoutedSuccessor(ctx context.Context, b installedRoutedB
 			if saved.Intent.routedIntent != desired {
 				return errRecoveryRequired
 			}
-			return j.advanceRoutedSuccessor(ctx, b, saved, progress)
-		}
-		if !desired.Pair.advances(saved.Intent.Pair) {
+			if saved.Phase == attemptedSuccessorPool || saved.Phase == publishedSuccessorPool {
+				return j.reconcileSuccessorPool(ctx, b, saved, progress, now)
+			}
+		} else if !desired.Pair.advances(saved.Intent.Pair) {
 			return errRecoveryRequired
+		} else if saved.Phase == attemptedSuccessorPool {
+			// The owner resolves a command only under its exact open pair.
+			// Preserve an unresolved attempt across an assignment advance.
+			return errRoutedPoolUnknown
 		}
+	}
+	next := 1 - b.chosen
+	serving, candidate := progress.Slots[b.chosen], progress.Slots[next]
+	if serving.TargetID != b.BootstrapTargetID || candidate.TargetID != b.Successor.TargetID ||
+		!*serving.Accepting || *candidate.Accepting || progress.PoolCommandID == "" || serving.Edit == nil {
+		return errRoutedState
+	}
+	if saved != nil && saved.Intent.Pair == desired.Pair {
+		if saved.Phase == settledSuccessor && saved.Result == routeledger.SlotApplied {
+			return j.sampleSuccessorPool(ctx, enrollment, b, saved, progress, now)
+		}
+		return j.advanceRoutedSuccessor(ctx, b, saved, progress)
 	}
 	if serving.Edit.Pair == desired.Pair {
 		return nil

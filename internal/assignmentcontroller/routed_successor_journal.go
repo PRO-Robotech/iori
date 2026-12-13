@@ -25,6 +25,8 @@ const (
 	executeSuccessor
 	settleSuccessor
 	settledSuccessor
+	attemptedSuccessorPool
+	publishedSuccessorPool
 )
 
 // Keep the accepting publication attached to the inactive-slot intent.
@@ -46,15 +48,25 @@ type routedSuccessorIntent struct {
 }
 
 type routedSuccessorEntry struct {
-	Intent routedSuccessorIntent      `json:"intent"`
-	Phase  routedSuccessorPhase       `json:"phase"`
-	Result routeledger.SlotEditResult `json:"result,omitempty"`
+	Intent      routedSuccessorIntent      `json:"intent"`
+	Phase       routedSuccessorPhase       `json:"phase"`
+	Result      routeledger.SlotEditResult `json:"result,omitempty"`
+	Pool        *routedPool                `json:"pool,omitempty"`
+	LastExpired *expiredRoutedAttempt      `json:"lastExpired,omitempty"`
 }
 
 func (i routedSuccessorIntent) edit(controller string) routedSlotEdit {
 	body, _ := json.Marshal(i)
 	return routedSlotEdit{Pair: i.Pair, ControllerID: controller, ChangeDigest: i.ChangeDigest,
 		CommandID: fmt.Sprintf("iori-routed-successor-%x", sha256.Sum256(body))}
+}
+
+func (i routedSuccessorIntent) poolCommandID(selection routedSelection) string {
+	body, _ := json.Marshal(struct {
+		Intent    routedSuccessorIntent
+		Selection routedSelection
+	}{i, selection})
+	return fmt.Sprintf("iori-routed-successor-pool-%x", sha256.Sum256(body))
 }
 
 func (e routedSuccessorEntry) valid(b installedRoutedBootstrap) bool {
@@ -72,11 +84,18 @@ func (e routedSuccessorEntry) valid(b installedRoutedBootstrap) bool {
 		i.PreviousEpoch < 0 || i.PreviousEpoch == math.MaxInt64 || !digestPattern.MatchString(i.ChangeDigest) {
 		return false
 	}
+	if e.LastExpired != nil && (e.Phase < settledSuccessor || e.Result != routeledger.SlotApplied || !e.LastExpired.valid()) {
+		return false
+	}
 	switch e.Phase {
 	case reserveSuccessor, executeSuccessor:
-		return e.Result == ""
+		return e.Result == "" && e.Pool == nil
 	case settleSuccessor, settledSuccessor:
-		return e.Result == routeledger.SlotApplied || e.Result == routeledger.SlotStopped
+		return e.Pool == nil && (e.Result == routeledger.SlotApplied || e.Result == routeledger.SlotStopped)
+	case attemptedSuccessorPool, publishedSuccessorPool:
+		return e.Result == routeledger.SlotApplied && e.Pool != nil && e.Pool.ExpectedEdge >= pool.Edge &&
+			e.Pool.ExpectedEdge < math.MaxInt64 && e.Pool.validObservation(i.Replicas) &&
+			e.Pool.CommandID == i.poolCommandID(e.Pool.routedSelection) && (e.LastExpired == nil || e.LastExpired.allows(*e.Pool))
 	default:
 		return false
 	}

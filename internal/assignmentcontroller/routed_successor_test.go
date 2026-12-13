@@ -14,6 +14,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
+	"github.com/PRO-Robotech/iori/internal/rolloutsampler"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
@@ -66,7 +67,7 @@ func TestRoutedSuccessorRecoversSameEditWhilePriorPoolServes(t *testing.T) {
 	}
 	f.restart()
 	f.pollQuietly()
-	f.pollQuietly()
+	f.poll(errRoutedSample)
 	after := f.entry()
 	if after.Intent != before.Intent || after.Phase != settledSuccessor || after.Result != routeledger.SlotApplied ||
 		f.preparations != 1 || f.reservations != 1 || f.executions != 1 || f.settlements != 1 || f.sampleCalls != 1 ||
@@ -270,12 +271,16 @@ func newRoutedSuccessorFixture(t *testing.T) *routedSuccessorFixture {
 	boot.poll(nil)
 	f := &routedSuccessorFixture{routedFixture: boot, priorPool: boot.pool}
 	boot.enrollment.RoutedBootstrap.Successor = &RoutedSuccessor{
-		TargetID: f.candidate().TargetID, Sampler: boot, SamplerBinding: testWorkloadDigest("b"),
+		TargetID: f.candidate().TargetID, Sampler: f, SamplerBinding: testWorkloadDigest("b"),
 	}
 	boot.enrollment.Owners[1].Transport = ordinaryOwnerTransportFunc(f.routeControl)
 	boot.enrollment.Owners[3].Transport = ordinaryOwnerTransportFunc(f.workloadControl)
 	boot.restart()
 	return f
+}
+
+func (f *routedSuccessorFixture) Sample(context.Context, routeledger.Scope, string, rolloutsampler.Request) (rolloutsampler.Observation, error) {
+	return rolloutsampler.Observation{}, rolloutsampler.ErrUnavailable
 }
 
 func (f *routedSuccessorFixture) setRevision(revision int64) {

@@ -117,8 +117,12 @@ func (e routedEntry) valid() bool {
 }
 
 func (s routedSelection) valid(replicas int32) bool {
+	return s.ExpectedEdge == initialEdgeVersion && s.validObservation(replicas)
+}
+
+func (s routedSelection) validObservation(replicas int32) bool {
 	at, ok := parseOwnerTime(s.ObservedAt)
-	if !ok || at.Nanosecond()%int(time.Millisecond) != 0 || s.ExpectedEdge != initialEdgeVersion ||
+	if !ok || at.Nanosecond()%int(time.Millisecond) != 0 ||
 		!jwsv1.ValidID(s.SnapshotID) || len(s.InstanceIDs) != int(replicas) {
 		return false
 	}

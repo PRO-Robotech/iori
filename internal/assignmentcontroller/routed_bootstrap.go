@@ -75,7 +75,7 @@ func (j *Journal) reconcileRoutedBootstrap(ctx context.Context, target *ioriv1.C
 		if !b.confirmedServingPool(progress, *entry) {
 			return errRoutedState
 		}
-		return j.prepareRoutedSuccessor(ctx, b, intent, progress)
+		return j.prepareRoutedSuccessor(ctx, enrollment, b, intent, progress, now)
 	}
 	if entry == nil && b.Successor != nil {
 		// A different controller can own the new fence without the former
@@ -85,7 +85,7 @@ func (j *Journal) reconcileRoutedBootstrap(ctx context.Context, target *ioriv1.C
 			return err
 		}
 		if inherited != nil {
-			return j.prepareRoutedSuccessor(ctx, b, intent, *inherited)
+			return j.prepareRoutedSuccessor(ctx, enrollment, b, intent, *inherited, now)
 		}
 	}
 	if entry == nil {
