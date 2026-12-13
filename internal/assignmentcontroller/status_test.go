@@ -222,36 +222,40 @@ func TestStatusJournalDoesNotAdvanceOnForgedReceipt(t *testing.T) {
 	}
 }
 
-func TestStatusJournalRetainsAmbiguityAcrossTypedRejection(t *testing.T) {
+func TestStatusJournalResamplesWithHigherCoordinatesAfterEvidenceRefusal(t *testing.T) {
 	f := newFixture(t)
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	active := prepareStatusFixture(t, f, 1, 2)
 	invalid := apierror.Field(codes.InvalidArgument, "EVIDENCE_INVALID", "/report/components/0", "INVALID_EVIDENCE", "test")
 	calls := 0
 	var rejectedKey, frozenKey string
+	var frozen *ioriv1.ReportStatusRequest
 	reporter := statusReportFunc(func(_ context.Context, req *ioriv1.ReportStatusRequest, key string) (*operation.Operation, error) {
 		calls++
-		if req.GetReport().GetSequence() != 1 {
-			t.Fatal("a rejection or unavailable request advanced the cursor")
-		}
+		report := req.GetReport()
 		switch calls {
 		case 1:
+			if report.GetSequence() != 1 {
+				t.Fatal("first report did not start the cursor")
+			}
 			rejectedKey = key
 			return nil, invalid
 		case 2:
-			if key == rejectedKey {
-				t.Fatal("new candidate reused a definitively rejected key")
+			if key == rejectedKey || report.GetSequence() != 2 {
+				t.Fatal("new candidate reused a rejected intention")
 			}
 			frozenKey = key
+			frozen = proto.CloneOf(req)
 			return nil, errTransportLost
 		case 3:
-			if key != frozenKey {
+			if key != frozenKey || !proto.Equal(frozen, req) {
 				t.Fatal("recovery lost the unresolved key")
 			}
 			return nil, invalid
 		case 4:
-			if key != frozenKey {
-				t.Fatal("typed rejection replaced potentially committed report")
+			if key == frozenKey || key == rejectedKey || report.GetSequence() != 3 ||
+				!report.GetObservedAt().AsTime().After(frozen.GetReport().GetObservedAt().AsTime()) {
+				t.Fatal("fresh report reused coordinates of a potentially committed attempt")
 			}
 			return statusReply(t, f, req, now, store.ResultAccepted, nil), nil
 		default:
@@ -259,14 +263,21 @@ func TestStatusJournalRetainsAmbiguityAcrossTypedRejection(t *testing.T) {
 			return nil, nil
 		}
 	})
-	for _, want := range []error{invalid, errTransportLost, invalid} {
+	for i, want := range []error{invalid, errTransportLost, invalid} {
+		if i == 1 {
+			now = now.Add(time.Millisecond)
+		}
 		if receipt, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, statusSample(active, now), now); receipt != nil || !errors.Is(err, want) {
 			t.Fatalf("expected original failure %v, got %v %v", want, receipt, err)
 		}
 		f.restart()
 	}
-	if receipt, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, nil, now); err != nil || receipt.GetSequence() != 1 {
-		t.Fatalf("exact retry failed after typed rejection: %v %v", receipt, err)
+	if receipt, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, statusSample(active, now), now); receipt != nil || !errors.Is(err, errStatusCandidate) {
+		t.Fatalf("refused observation time was reused: %v %v", receipt, err)
+	}
+	now = now.Add(time.Millisecond)
+	if receipt, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, statusSample(active, now), now); err != nil || receipt.GetSequence() != 3 {
+		t.Fatalf("fresh sampling did not resume after evidence refusal: %v %v", receipt, err)
 	}
 }
 

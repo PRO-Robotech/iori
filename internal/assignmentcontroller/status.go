@@ -51,9 +51,11 @@ type statusJournal struct {
 	Binding    string             `json:"binding"`
 	Controller string             `json:"controller"`
 	Pair       pair               `json:"pair"`
-	Sequence   int64              `json:"sequence"`
-	ObservedAt time.Time          `json:"observedAt"`
-	Pending    *statusIntent      `json:"pending,omitempty"`
+	// Keep both coordinates of the last accepted or definitively rejected
+	// intent. Iori permits gaps between accepted observations.
+	Sequence   int64         `json:"sequence"`
+	ObservedAt time.Time     `json:"observedAt"`
+	Pending    *statusIntent `json:"pending,omitempty"`
 }
 
 type statusIntent struct {
@@ -126,8 +128,7 @@ func (j *Journal) reportStatus(ctx context.Context, reporter StatusReporter, enr
 		(p != saved.Pair && !p.advances(saved.Pair)) {
 		return nil, errStatusRecovery
 	}
-	firstAttempt := saved.Pending == nil
-	if firstAttempt {
+	if saved.Pending == nil {
 		if candidate == nil {
 			return nil, nil
 		}
@@ -146,28 +147,20 @@ func (j *Journal) reportStatus(ctx context.Context, reporter StatusReporter, enr
 	if err != nil {
 		return nil, err
 	}
-	return j.sendStatus(ctx, reporter, enrollment, p, saved, request, firstAttempt)
+	return j.sendStatus(ctx, reporter, enrollment, p, saved, request)
 }
 
 func (j *Journal) sendStatus(ctx context.Context, reporter StatusReporter, enrollment Enrollment, current pair,
-	saved *statusJournal, request *ioriv1.ReportStatusRequest, firstAttempt bool) (*ioriv1.StatusReceipt, error) {
+	saved *statusJournal, request *ioriv1.ReportStatusRequest) (*ioriv1.StatusReceipt, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	op, err := reporter.ReportStatus(ctx, request, saved.Pending.Key)
+	op, sendErr := reporter.ReportStatus(ctx, request, saved.Pending.Key)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	if err != nil {
-		// A definitive evidence refusal for the only attempt releases the
-		// candidate without consuming the sequence. After recovery, an
-		// earlier request could still commit. Keep its intent even if the
-		// current call rejects the evidence.
-		if firstAttempt && statusEvidenceRejected(err) {
-			saved.Pending = nil
-			return nil, errors.Join(err, j.saveStatus(enrollment, saved))
-		}
-		return nil, err
+	if sendErr != nil && !statusEvidenceRejected(sendErr) {
+		return nil, sendErr
 	}
 	// Use the frozen request as the reference even if a reporter reused or
 	// modified the message it was passed.
@@ -176,15 +169,21 @@ func (j *Journal) sendStatus(ctx context.Context, reporter StatusReporter, enrol
 		return nil, err
 	}
 	report := request.GetReport()
-	receipt, err := verifyStatusReceipt(op, enrollment.Address, saved.Controller, report)
-	if err != nil {
-		return nil, err
+	var receipt *ioriv1.StatusReceipt
+	if sendErr == nil {
+		receipt, err = verifyStatusReceipt(op, enrollment.Address, saved.Controller, report)
+		if err != nil {
+			return nil, err
+		}
 	}
+	// An explicit evidence refusal says to replace the sample. An earlier
+	// attempt may still commit, so never reuse its sequence or observedAt.
+	// Iori's same-generation commit lock enforces strictly increasing order.
 	saved.Sequence = report.GetSequence()
 	saved.ObservedAt = report.GetObservedAt().AsTime()
 	saved.Pending = nil
-	if err := j.saveStatus(enrollment, saved); err != nil {
-		return nil, err
+	if err := j.saveStatus(enrollment, saved); sendErr != nil || err != nil {
+		return nil, errors.Join(sendErr, err)
 	}
 	if saved.Pair != current || receipt.GetResult() == store.ResultAcceptedHistory {
 		return nil, nil
