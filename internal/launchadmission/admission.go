@@ -59,6 +59,9 @@ func New(cfg Config) (http.Handler, error) {
 	if (cfg.VaultAgentImage != "" || len(cfg.DirectApprovals) == 0) && !pinnedImage(cfg.VaultAgentImage) {
 		return nil, errors.New("Vault Agent image must be a canonical sha256-pinned reference")
 	}
+	if cfg.JobPodRegistrar != nil && cfg.VaultAgentImage != "" {
+		return nil, errors.New("Job Pod registration requires a direct-only launch profile")
+	}
 	if len(cfg.Namespaces) == 0 {
 		return nil, errors.New("at least one managed namespace is required")
 	}

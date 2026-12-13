@@ -88,3 +88,15 @@ func TestProtectedJobPodRegistrationRequiresInstalledCreatorUID(t *testing.T) {
 		t.Fatal("an installation without an exact creator UID enabled Job Pod registration")
 	}
 }
+
+func TestProtectedJobPodRegistrationRejectsMixedDelivery(t *testing.T) {
+	approval := testProtectedJobApproval()
+	_, err := New(Config{
+		Namespaces: []string{approval.Namespace}, CarrierImage: testCarrier, VaultAgentImage: testAgent,
+		DirectApprovals: []DirectApproval{approval},
+		JobPodRegistrar: jobPodRegistrarFunc(func(context.Context, JobPodRegistration) error { return nil }),
+	})
+	if err == nil || !strings.Contains(err.Error(), "direct-only launch profile") {
+		t.Fatalf("registration allowed a stock Vault fallback: %v", err)
+	}
+}
