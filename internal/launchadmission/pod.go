@@ -38,6 +38,7 @@ type pod struct {
 	APIVersion string `json:"apiVersion"`
 	Kind       string `json:"kind"`
 	Metadata   struct {
+		Name        string              `json:"name,omitempty"`
 		Namespace   string              `json:"namespace"`
 		UID         string              `json:"uid"`
 		Annotations map[string]string   `json:"annotations"`

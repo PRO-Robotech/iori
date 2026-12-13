@@ -37,6 +37,7 @@ type Config struct {
 	CarrierImage    string
 	VaultAgentImage string
 	DirectApprovals []DirectApproval
+	JobPodRegistrar JobPodRegistrar
 }
 
 type handler struct {
@@ -45,6 +46,7 @@ type handler struct {
 	vaultAgentImage string
 	directApprovals map[directProfileKey]map[directPlanKey]DirectApproval
 	directWorkloads map[directWorkloadKey]struct{}
+	jobPods         JobPodRegistrar
 }
 
 var namespaceName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -70,9 +72,12 @@ func New(cfg Config) (http.Handler, error) {
 	h := &handler{
 		namespaces: namespaces, carrierImage: cfg.CarrierImage, vaultAgentImage: cfg.VaultAgentImage,
 		directApprovals: make(map[directProfileKey]map[directPlanKey]DirectApproval),
-		directWorkloads: make(map[directWorkloadKey]struct{}),
+		directWorkloads: make(map[directWorkloadKey]struct{}), jobPods: cfg.JobPodRegistrar,
 	}
 	for _, approval := range cfg.DirectApprovals {
+		if h.jobPods != nil && approval.Job != nil && approval.Job.CreatorUID == "" {
+			return nil, errors.New("Job Pod registration requires the installed creator UID")
+		}
 		if err := h.addDirectApproval(approval); err != nil {
 			return nil, err
 		}
@@ -141,6 +146,7 @@ type groupVersionResource struct {
 
 type request struct {
 	UID         string                `json:"uid"`
+	Name        string                `json:"name"`
 	Kind        groupVersionKind      `json:"kind"`
 	Resource    groupVersionResource  `json:"resource"`
 	SubResource string                `json:"subResource"`
@@ -245,7 +251,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	out := h.evaluate(*input.Request, mutate)
+	out := h.evaluate(ctx, *input.Request, mutate)
 	if ctx.Err() != nil {
 		http.Error(w, "admission request expired", http.StatusRequestTimeout)
 		return
@@ -254,7 +260,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(review{APIVersion: reviewVersion, Kind: "AdmissionReview", Response: &out})
 }
 
-func (h *handler) evaluate(req request, mutate bool) response {
+func (h *handler) evaluate(ctx context.Context, req request, mutate bool) response {
 	out := response{UID: req.UID}
 	if !req.podOperation(mutate) {
 		out.Status = &status{Code: http.StatusBadRequest, Reason: "BadRequest", Message: "unsupported admission operation"}
@@ -305,6 +311,10 @@ func (h *handler) evaluate(req request, mutate bool) response {
 			return out
 		}
 		if err == nil {
+			if rejected := h.registerJobPod(ctx, req, p, digest); rejected != nil {
+				out.Status = rejected
+				return out
+			}
 			out.AuditAnnotations = map[string]string{
 				podshape.AuditAnnotationKey:                       digest,
 				podshape.AuditAnnotationKeyForPod(p.Metadata.UID): digest,
