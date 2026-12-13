@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -177,6 +178,7 @@ func TestJobIssuancePrepareHTTPSWithholdsBatchOnUnconfirmedReceipt(t *testing.T)
 		{name: "receipt for another issuance", wrongReceipt: true},
 	} {
 		t.Run(attempt.name, func(t *testing.T) {
+			var storedDigest atomic.Value
 			recorder := issuanceRecorderFunc(func(_ context.Context, issued jobissuance.Attempt) (jobissuance.Receipt, error) {
 				if !strings.Contains(issued.CanonicalMetadata(), `"attempt_id":"`+attemptID+`"`) {
 					t.Error("the owner did not record the launcher's exact attempt")
@@ -186,6 +188,7 @@ func TestJobIssuancePrepareHTTPSWithholdsBatchOnUnconfirmedReceipt(t *testing.T)
 					return jobissuance.Receipt{}, attempt.err
 				}
 				digest := issued.Digest()
+				storedDigest.Store(digest)
 				if attempt.wrongReceipt {
 					digest = "sha256:" + strings.Repeat("a", 64)
 				}
@@ -209,7 +212,12 @@ func TestJobIssuancePrepareHTTPSWithholdsBatchOnUnconfirmedReceipt(t *testing.T)
 				}
 				return
 			}
-			want := workloaddelivery.PrepareMarker{Version: workloaddelivery.PrepareWireVersion, AttemptID: attemptID, Pod: approval.Query}
+			digest, recorded := storedDigest.Load().(string)
+			if !recorded {
+				t.Fatal("owner did not record an issuance")
+			}
+			want := workloaddelivery.PrepareMarker{Version: workloaddelivery.PrepareWireVersion,
+				AttemptID: attemptID, Pod: approval.Query, ReceiptDigest: digest}
 			if err != nil || got.Marker != want || got.Values == nil || len(got.Values) != 0 {
 				t.Fatalf("launcher failed to bind the confirmed batch: %v", err)
 			}

@@ -111,6 +111,7 @@ func TestPrepareMarkerRequiresClosedCanonicalBinding(t *testing.T) {
 		strings.Replace(string(raw), `"version":1`, `"version":2`, 1),
 		strings.Replace(string(raw), `"version":1`, `"values":[],"version":1`, 1),
 		strings.Replace(string(raw), `"version":1`, `"version":1,"version":1`, 1),
+		strings.Replace(string(raw), `"version":1`, `"receiptDigest":"invalid","version":1`, 1),
 		strings.Replace(string(raw), testForeignPod, "arbitrary", 1),
 		strings.Replace(string(raw), "job-worker-pod", "../job-worker-pod", 1),
 		strings.Repeat(" ", MaxPrepareMarkerBytes+1),
@@ -185,7 +186,7 @@ func TestPrepareProtectedJobBatchRequiresDurableAcknowledgement(t *testing.T) {
 				}
 				return
 			}
-			wantMarker := PrepareMarker{Version: PrepareWireVersion, AttemptID: testForeignPod, Pod: pod}
+			wantMarker := PrepareMarker{Version: PrepareWireVersion, AttemptID: testForeignPod, Pod: pod, ReceiptDigest: receiptDigest}
 			wantValue := Value{FileName: "first", Version: 1, Value: "selected value"}
 			if err != nil || batch.Marker != wantMarker || len(batch.Values) != 1 || batch.Values[0] != wantValue {
 				t.Fatalf("durable Job acknowledgement did not authorize the exact batch: %v", err)

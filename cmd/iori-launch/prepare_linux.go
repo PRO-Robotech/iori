@@ -122,7 +122,7 @@ func prepareProtectedValueFiles(ctx context.Context, config workloaddelivery.Fil
 	pod := workloaddelivery.PrepareQuery{PodName: string(podName), PodUID: string(podUID),
 		ProfileID: config.Delivery.Scope.ProfileID, LaunchPlanDigest: config.Delivery.Scope.LaunchPlanDigest,
 		MaterialDigest: digest}
-	attemptID, err := publishedPrepareAttempt(volume, pod)
+	attemptID, err := publishedPrepareAttempt(volume, pod, durableJob)
 	if err != nil {
 		return err
 	}

@@ -84,7 +84,7 @@ func publishPreparedBundle(volume *os.File, values []workloaddelivery.Value, mar
 
 // A restart after the bundle rename can repeat the original attempt only
 // with a fresh owner authorization and an exact match of the complete bundle.
-func publishedPrepareAttempt(volume *os.File, pod workloaddelivery.PrepareQuery) (string, error) {
+func publishedPrepareAttempt(volume *os.File, pod workloaddelivery.PrepareQuery, durableJob bool) (string, error) {
 	directory, err := openPublishedPreparedDirectory(int(volume.Fd()))
 	if errors.Is(err, unix.ENOENT) {
 		return "", nil
@@ -98,7 +98,7 @@ func publishedPrepareAttempt(volume *os.File, pod workloaddelivery.PrepareQuery)
 		return "", err
 	}
 	marker, err := workloaddelivery.DecodePrepareMarker(raw)
-	if err != nil || marker.Pod != pod {
+	if err != nil || marker.Pod != pod || (marker.ReceiptDigest != "") != durableJob {
 		return "", errPreparedConflict
 	}
 	return marker.AttemptID, nil

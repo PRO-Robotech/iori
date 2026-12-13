@@ -119,15 +119,18 @@ func (a *JobPrepareAcknowledgement) Matches(scope Scope, pod PrepareQuery, attem
 
 // PrepareMarker binds a batch to its authenticated Prepare response. The
 // digests identify the approved plan and configuration material. The marker
-// carries no value data and does not attest to application execution.
+// carries no value data and does not attest to application execution. A
+// protected Job includes the exact digest acknowledged by the delivery owner.
 type PrepareMarker struct {
-	Version   int          `json:"version"`
-	AttemptID string       `json:"attemptId"`
-	Pod       PrepareQuery `json:"pod"`
+	Version       int          `json:"version"`
+	AttemptID     string       `json:"attemptId"`
+	Pod           PrepareQuery `json:"pod"`
+	ReceiptDigest string       `json:"receiptDigest,omitempty"`
 }
 
 func (m PrepareMarker) valid() bool {
-	return m.Version == PrepareWireVersion && jwsv1.ValidJTI(m.AttemptID) && m.Pod.valid()
+	return m.Version == PrepareWireVersion && jwsv1.ValidJTI(m.AttemptID) && m.Pod.valid() &&
+		(m.ReceiptDigest == "" || ValidMaterialDigest(m.ReceiptDigest))
 }
 
 func EncodePrepareMarker(marker PrepareMarker) ([]byte, error) {
@@ -249,8 +252,9 @@ func prepareProtectedBatch(ctx context.Context, config Config, ownerOrigin strin
 		delete(expected, item.FileName)
 		values = append(values, Value{FileName: item.FileName, Version: version, Value: item.Value})
 	}
-	return ProtectedBatch{
-		Marker: PrepareMarker{Version: response.Version, AttemptID: response.AttemptID, Pod: response.Pod},
-		Values: values,
-	}, nil
+	marker := PrepareMarker{Version: response.Version, AttemptID: response.AttemptID, Pod: response.Pod}
+	if response.JobAcknowledgement != nil {
+		marker.ReceiptDigest = response.JobAcknowledgement.ReceiptDigest
+	}
+	return ProtectedBatch{Marker: marker, Values: values}, nil
 }

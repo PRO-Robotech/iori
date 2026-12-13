@@ -272,7 +272,7 @@ func TestProtectedBundlePublishesAndChecksExactAttempt(t *testing.T) {
 	prepared := filepath.Join(root.Name(), preparedDirectory)
 	defer os.Chmod(prepared, 0700)
 	marker := prepareMarkerFixture()
-	if got, err := publishedPrepareAttempt(root, marker.Pod); got != "" || err != nil {
+	if got, err := publishedPrepareAttempt(root, marker.Pod, false); got != "" || err != nil {
 		t.Fatalf("new volume unexpectedly has a prior attempt: %q, %v", got, err)
 	}
 	values := []workloaddelivery.Value{{FileName: "app.json", Version: 1, Value: "sensitive value"}}
@@ -294,12 +294,15 @@ func TestProtectedBundlePublishesAndChecksExactAttempt(t *testing.T) {
 	if err != nil || string(raw) != string(want) {
 		t.Fatal("published metadata differs from the exact redacted Prepare marker")
 	}
-	if got, err := publishedPrepareAttempt(root, marker.Pod); got != marker.AttemptID || err != nil {
+	if got, err := publishedPrepareAttempt(root, marker.Pod, false); got != marker.AttemptID || err != nil {
 		t.Fatalf("published attempt cannot be used for another authorization: %q, %v", got, err)
+	}
+	if got, err := publishedPrepareAttempt(root, marker.Pod, true); got != "" || err != errPreparedConflict {
+		t.Fatalf("job recovered a marker without a durable receipt: %q, %v", got, err)
 	}
 	otherPod := marker.Pod
 	otherPod.MaterialDigest = "sha256:" + strings.Repeat("c", 64)
-	if got, err := publishedPrepareAttempt(root, otherPod); got != "" || err != errPreparedConflict {
+	if got, err := publishedPrepareAttempt(root, otherPod, false); got != "" || err != errPreparedConflict {
 		t.Fatalf("foreign material reused the published attempt: %q, %v", got, err)
 	}
 	changed := marker
@@ -338,11 +341,38 @@ func TestProtectedBundleRejectsMalformedPublishedMarker(t *testing.T) {
 	if err := os.Chmod(path, preparedFileMode); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := publishedPrepareAttempt(root, marker.Pod); got != "" || err != errPreparedConflict {
+	if got, err := publishedPrepareAttempt(root, marker.Pod, false); got != "" || err != errPreparedConflict {
 		t.Fatalf("malformed marker permitted reuse: %q, %v", got, err)
 	}
 	if err := publishPreparedBundle(root, []workloaddelivery.Value{}, &marker); err != errPreparedConflict {
 		t.Fatalf("malformed mounted marker accepted as an exact repeat: %v", err)
+	}
+}
+
+func TestProtectedJobBundleRequiresTheSameReceiptDigest(t *testing.T) {
+	root := openDirectory(t, t.TempDir())
+	defer os.Chmod(filepath.Join(root.Name(), preparedDirectory), 0700)
+	marker := prepareMarkerFixture()
+	marker.ReceiptDigest = "sha256:" + strings.Repeat("d", 64)
+	values := []workloaddelivery.Value{}
+	if err := publishPreparedBundle(root, values, &marker); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := publishedPrepareAttempt(root, marker.Pod, true); err != nil || got != marker.AttemptID {
+		t.Fatalf("job lost its exact issued attempt: %q, %v", got, err)
+	}
+	if got, err := publishedPrepareAttempt(root, marker.Pod, false); err != errPreparedConflict || got != "" {
+		t.Fatalf("deployment recovered a job-only marker: %q, %v", got, err)
+	}
+	withoutReceipt := marker
+	withoutReceipt.ReceiptDigest = ""
+	if err := publishPreparedBundle(root, values, &withoutReceipt); err != errPreparedConflict {
+		t.Fatalf("publication lost the job receipt: %v", err)
+	}
+	anotherReceipt := marker
+	anotherReceipt.ReceiptDigest = "sha256:" + strings.Repeat("e", 64)
+	if err := publishPreparedBundle(root, values, &anotherReceipt); err != errPreparedConflict {
+		t.Fatalf("another issued receipt replaced the original marker: %v", err)
 	}
 }
 
