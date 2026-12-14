@@ -27,6 +27,7 @@ func TestOnlyOneAdapterModeStarts(t *testing.T) {
 		{"choose a mode", nil, 2, usage},
 		{"help", []string{"--help"}, 0, usage},
 		{"registry", []string{"registry", "--config", cfg}, 1, "registry owner configuration has an unknown JSON property"},
+		{"kubernetes", []string{"kubernetes", "--config", cfg}, 1, "Kubernetes readback configuration has an unknown JSON property"},
 		{"user", []string{"openbao-user", "--config", cfg}, 1, "Vault route configuration has an unknown JSON property"},
 		{"workload", []string{"openbao-workload", "--config", cfg}, 1, "Vault workload route configuration has an unknown JSON property"},
 		{"delivery", []string{"workload-delivery", "--config", cfg}, 1, "workload delivery owner configuration has an unknown JSON property"},

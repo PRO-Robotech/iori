@@ -18,7 +18,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apiserver"
 )
 
-const usage = "usage: iori-adapter <registry|openbao-user|openbao-workload|workload-delivery> --config PATH"
+const usage = "usage: iori-adapter <registry|kubernetes|openbao-user|openbao-workload|workload-delivery> --config PATH"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -43,6 +43,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	switch mode {
 	case "registry":
 		open = openRegistry
+	case "kubernetes":
+		open = apiconfig.OpenKubernetesReadback
 	case "openbao-user":
 		open = apiconfig.OpenVaultRoute
 	case "openbao-workload":

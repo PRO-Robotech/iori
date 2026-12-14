@@ -301,6 +301,8 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-kaname-history-owner
 
 ### Владелец метаданных OCI
 
+Для чтения фактического Deployment предусмотрен режим `iori-adapter kubernetes` с отдельной установкой. [Конфигурация Kubernetes readback](kubernetes-readback.md)
+
 Для базового профиля D4 оператор реестра может запустить `iori-adapter registry`. Сервис отвечает на входящий `/v1/check-manifest` по mTLS. Он сверяет URI сертификата Iori, `installationId`, `registryId`, точные Environment, профиль платформ и разрешённые пути репозиториев. Upstream задаётся одним доверенным HTTPS origin. Сервис запрашивает у него манифесты и связанные image config по SHA-256. За загрузку слоёв и допуск к запуску отвечает отдельный runtime-профиль. [Договор D4](../product/production/platform-adapters.md#d4-checkmanifest-и-runtime)
 
 Для Kubernetes опубликуйте проверенный образ `iori-adapter` в `IORI_ADAPTER_REPOSITORY` с сохранением digest. Тот же образ используется для режимов OpenBao и выдачи значений, каждый в собственном Deployment и ServiceAccount с отдельным Secret. Создайте Secret `iori-registry-owner-material` с ключом `oci-owner.json` и плоскими PEM-файлами, ключом и при необходимости файлом пароля upstream. В `oci-owner.json` задайте адрес `0.0.0.0:8443` и абсолютные пути к файлам под `/var/run/iori/registry-owner`. Сертификат сервера должен покрывать DNS-имя Service, по которому подключается Iori, и точный URI, закреплённый в профиле клиента. Рендерер создаёт Deployment и внутренний Service.

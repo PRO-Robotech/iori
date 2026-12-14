@@ -1,0 +1,109 @@
+//go:build unix
+
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/launchadmission"
+)
+
+type deploymentObserverFunc func(context.Context, kubeobserve.RoutedDeploymentQuery) (kubeobserve.RoutedDeploymentObservation, error)
+
+func (f deploymentObserverFunc) Observe(ctx context.Context, query kubeobserve.RoutedDeploymentQuery) (kubeobserve.RoutedDeploymentObservation, error) {
+	return f(ctx, query)
+}
+
+func TestKubernetesReadbackBindsCallerScopeAndImage(t *testing.T) {
+	const peer = "spiffe://test/iori/api"
+	now := time.Now().UTC()
+	scope := deploymentReadbackScope{
+		InstallationID: "installation", TargetID: "target", AccountID: "account", ProjectID: "project",
+		ApplicationID: "app", EnvironmentID: "environment", ComponentID: "component", ClusterID: "cluster",
+	}
+	digest := "sha256:" + strings.Repeat("a", 64)
+	request := deploymentReadbackRequest{
+		Version: 1, Scope: scope, Generation: 2, Revision: 3, Replicas: 2,
+		CommandMarker: "cmd-" + strings.Repeat("a", 64), ManifestReference: "registry.example/app@" + digest,
+		LaunchPlanDigest: digest, ProfileDigest: "sha256:" + strings.Repeat("b", 64),
+	}
+	api := launchAdmissionTestPeer(t, peer, now.Add(time.Hour))
+	controller := launchAdmissionTestPeer(t, "spiffe://test/iori/controller", now.Add(time.Hour))
+	expired := launchAdmissionTestPeer(t, peer, now.Add(-time.Minute))
+	for _, tc := range []struct {
+		name, method, path string
+		leaf               *x509.Certificate
+		change             func(*deploymentReadbackRequest)
+		want               int
+	}{
+		{"sealed report", http.MethodPost, deploymentReadbackPath, api, nil, 200},
+		{"wrong identity", http.MethodPost, deploymentReadbackPath, controller, nil, 403},
+		{"expired identity", http.MethodPost, deploymentReadbackPath, expired, nil, 403},
+		{"other environment", http.MethodPost, deploymentReadbackPath, api, func(r *deploymentReadbackRequest) { r.Scope.EnvironmentID = "other" }, 403},
+		{"tag instead of manifest", http.MethodPost, deploymentReadbackPath, api, func(r *deploymentReadbackRequest) { r.ManifestReference = "registry.example/app:latest" }, 400},
+		{"get is disabled", http.MethodGet, deploymentReadbackPath, api, nil, 405},
+		{"query is not a selector", http.MethodPost, deploymentReadbackPath + "?namespace=other", api, nil, 404},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			observer := deploymentObserverFunc(func(_ context.Context, q kubeobserve.RoutedDeploymentQuery) (kubeobserve.RoutedDeploymentObservation, error) {
+				called = true
+				if q.CommandMarker != request.CommandMarker || q.ManifestReference != request.ManifestReference ||
+					q.Replicas != 2 || q.Annotations[launchadmission.GenerationAnnotation] != "2" ||
+					q.Annotations[launchadmission.RevisionAnnotation] != "3" ||
+					q.Annotations[launchadmission.ProfileDigestAnnotation] != request.ProfileDigest ||
+					q.Annotations[launchadmission.LaunchPlanAnnotation] != request.LaunchPlanDigest {
+					t.Fatalf("unexpected query: %+v", q)
+				}
+				return kubeobserve.RoutedDeploymentObservation{
+					ObservedAt: now, ClusterID: "cluster", NamespaceUID: "namespace", DeploymentUID: "deployment",
+					DeploymentResourceVersion: "deploy-version", ReplicaSetUID: "set", ReplicaSetResourceVersion: "set-version",
+					Cohort: []kubeobserve.RoutedDeploymentPodVersion{
+						{Name: "private-pod-name", UID: "pod-a", ResourceVersion: "version-a", Ready: true},
+						{UID: "pod-b", ResourceVersion: "version-b"},
+					},
+				}, nil
+			})
+			input := request
+			if tc.change != nil {
+				tc.change(&input)
+			}
+			raw, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(tc.method, tc.path, bytes.NewReader(raw))
+			req.Header.Set("Content-Type", "application/json")
+			req.TLS = &tls.ConnectionState{
+				HandshakeComplete: true, PeerCertificates: []*x509.Certificate{tc.leaf}, VerifiedChains: [][]*x509.Certificate{{tc.leaf}},
+			}
+			res := httptest.NewRecorder()
+			deploymentReadbackHandler(scope, peer, observer).ServeHTTP(res, req)
+			if res.Code != tc.want || called != (tc.want == http.StatusOK) || res.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("response: %d %s, contacted observer: %v", res.Code, res.Body, called)
+			}
+			if called {
+				var reply deploymentReadbackResponse
+				err := json.Unmarshal(res.Body.Bytes(), &reply)
+				if err != nil || reply.Scope != scope || !reply.ObservedAt.Equal(now) || reply.DeploymentUID != "deployment" ||
+					len(reply.Pods) != 2 || !reply.Pods[0].Ready || reply.Pods[1].Ready ||
+					strings.Contains(res.Body.String(), "private-pod-name") {
+					t.Fatalf("invalid deployment observation: %s (%v)", res.Body, err)
+				}
+			}
+		})
+	}
+}

@@ -10,8 +10,11 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/PRO-Robotech/iori/internal/spec"
 )
 
 const podTemplateHashLabel = "pod-template-hash"
@@ -35,6 +38,9 @@ type RoutedDeploymentQuery struct {
 	CommandMarker string
 	Annotations   map[string]string
 	Replicas      int32
+	// ManifestReference opts into the Kubernetes observation profile for a
+	// selected platform manifest verified by the registry authority.
+	ManifestReference string
 }
 
 // RoutedDeploymentObservation contains persisted Kubernetes facts. ClusterID
@@ -50,6 +56,7 @@ type RoutedDeploymentObservation struct {
 	ReplicaSetResourceVersion ResourceVersion
 	Cohort                    []RoutedDeploymentPodVersion
 	Pods                      []RoutedDeploymentPod
+	ObservedAt                time.Time
 }
 
 // RoutedDeploymentPodVersion identifies a live Pod and its observed readiness.
@@ -89,6 +96,10 @@ func NewRoutedDeploymentReader(cfg RoutedDeploymentConfig) (*RoutedDeploymentRea
 	}, nil
 }
 
+func (r *RoutedDeploymentReader) CloseIdleConnections() {
+	r.provenance.http.CloseIdleConnections()
+}
+
 // Observe brackets two complete Most Recent Pod lists with stable ReplicaSet
 // lists and Deployment reads. Only exact object versions enter the result.
 // Namespace and ServiceAccount lifetime checks enclose the entire observation.
@@ -125,6 +136,7 @@ func (r *RoutedDeploymentReader) Observe(ctx context.Context, query RoutedDeploy
 	if err != nil {
 		return RoutedDeploymentObservation{}, err
 	}
+	observedAt := time.Now().UTC()
 	recheckedPods, err := r.readRoutedPods(ctx, credential, query, deployment, replicaSets.current)
 	if err != nil {
 		return RoutedDeploymentObservation{}, err
@@ -159,12 +171,18 @@ func (r *RoutedDeploymentReader) Observe(ctx context.Context, query RoutedDeploy
 		ClusterID: r.clusterID, NamespaceUID: scope.namespaceUID, DeploymentUID: pin.UID,
 		DeploymentResourceVersion: deployment.version, ReplicaSetUID: replicaSets.current.owner.UID,
 		ReplicaSetResourceVersion: replicaSets.versions[replicaSets.current.owner.UID], Cohort: pods.cohort, Pods: pods.ready,
+		ObservedAt: observedAt,
 	}, nil
 }
 
 func (q RoutedDeploymentQuery) valid() bool {
 	if q.Replicas <= 0 || q.Replicas > maxPods || !validWorkloadMarker(q.CommandMarker, "cmd-") || len(q.Annotations) == 0 {
 		return false
+	}
+	if q.ManifestReference != "" {
+		if _, err := spec.ParseImage(q.ManifestReference); err != nil {
+			return false
+		}
 	}
 	var size int
 	for key, value := range q.Annotations {
@@ -229,6 +247,7 @@ func (r *RoutedDeploymentReader) readDeployment(ctx context.Context, credential 
 	}
 	main, ok := shape.main(r.containerName)
 	if !ok || shape.account != pin.ServiceAccountName || !matchesLabels(shape.labels, scope.matchLabels) ||
+		(query.ManifestReference != "" && main.Image != query.ManifestReference) ||
 		!matchesLabels(shape.annotations, query.Annotations) {
 		return routedDeployment{}, ErrPodProvenanceMismatch
 	}
@@ -310,6 +329,10 @@ func (r *RoutedDeploymentReader) readRoutedPods(ctx context.Context, credential 
 			container := pod.ContainerStatuses[index]
 			if !container.Ready || container.State != ContainerRunning || container.RunningSince == nil ||
 				container.RunningSince.IsZero() || !visibleASCII(container.ContainerID, 512) {
+				return "", "", ErrPodProvenanceMismatch
+			}
+			if query.ManifestReference != "" && (container.Image != query.ManifestReference ||
+				strings.TrimPrefix(container.ImageID, "docker-pullable://") != query.ManifestReference) {
 				return "", "", ErrPodProvenanceMismatch
 			}
 			population.ready = append(population.ready, RoutedDeploymentPod{Pod: pod.Pod, Container: container})

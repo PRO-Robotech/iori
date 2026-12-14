@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const (
@@ -60,6 +61,48 @@ func TestRoutedDeploymentObservesStablePartialReadyCohort(t *testing.T) {
 	}
 	if len(got.Pods) != 1 || got.Pods[0].Name != "pod-c" || got.Pods[0].Container.ContainerID != "containerd://pod-c" {
 		t.Fatalf("Ready pods = %+v", got.Pods)
+	}
+}
+
+func TestRoutedDeploymentChecksTheAdmittedRuntimeManifest(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	manifest := "example.com/app@" + digest
+	wrong := "example.com/app@sha256:" + strings.Repeat("b", 64)
+	for _, tt := range []struct {
+		name, podImage, runtimeID string
+		confirmed                 bool
+	}{
+		{"exact repository digest", manifest, manifest, true},
+		{"CRI runtime prefix", manifest, "docker-pullable://" + manifest, true},
+		{"config digest alone", manifest, digest, false},
+		{"different repository for same digest", manifest, "mirror.example.com/app@" + digest, false},
+		{"different manifest", manifest, wrong, false},
+		{"tag in workload template", "example.com/app:stable", manifest, false},
+		{"runtime ID missing", manifest, "", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			replies := routedDeploymentFixture()
+			for i := range replies {
+				body := strings.ReplaceAll(replies[i].body, "example.com/app:stable", tt.podImage)
+				replies[i].body = strings.ReplaceAll(body, `"containerID":`, fmt.Sprintf(`"imageID":%q,"containerID":`, tt.runtimeID))
+			}
+			reader, requests := routedDeploymentTestReader(t, replies)
+			defer reader.CloseIdleConnections()
+			query := routedDeploymentTestQuery()
+			query.ManifestReference = manifest
+			started := time.Now()
+			observation, err := reader.Observe(t.Context(), query)
+			if tt.confirmed {
+				if err != nil || observation.ObservedAt.Before(started) || observation.ObservedAt.After(time.Now()) ||
+					len(observation.Pods) != 2 || int(requests.Load()) != len(replies) {
+					t.Fatalf("observation = %+v, requests = %d, error = %v", observation, requests.Load(), err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrUnavailable) || !reflect.DeepEqual(observation, RoutedDeploymentObservation{}) {
+				t.Fatalf("observation = %+v, error = %v", observation, err)
+			}
+		})
 	}
 }
 
