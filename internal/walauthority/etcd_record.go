@@ -1,0 +1,58 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package walauthority
+
+import (
+	"encoding/json"
+	"unicode/utf8"
+
+	"github.com/PRO-Robotech/iori/internal/store"
+)
+
+type etcdStandby struct {
+	ApplicationName string       `json:"applicationName"`
+	Channel         string       `json:"channel"`
+	PeerIdentity    PeerIdentity `json:"peerIdentity"`
+	Remote          bool         `json:"remote"`
+}
+
+func (s *etcdStandby) UnmarshalJSON(raw []byte) error {
+	type fields etcdStandby
+	return decodeObject(raw, (*fields)(s), "applicationName", "channel", "peerIdentity", "remote")
+}
+
+type etcdAdmissionRecord struct {
+	Version             int          `json:"version"`
+	InstallationID      string       `json:"installationId"`
+	Generation          string       `json:"generation"`
+	Active              bool         `json:"active"`
+	Primary             *wirePrimary `json:"primary,omitempty"`
+	PrimaryPeerIdentity PeerIdentity `json:"primaryPeerIdentity,omitempty"`
+	Standby             *etcdStandby `json:"standby,omitempty"`
+}
+
+func decodeEtcdRecord(raw []byte, installationID string) (Admission, bool) {
+	var envelope struct {
+		Active bool `json:"active"`
+	}
+	if len(raw) > maxEtcdRecordBytes || !utf8.Valid(raw) || json.Unmarshal(raw, &envelope) != nil {
+		return Admission{}, false
+	}
+	keys := []string{"version", "installationId", "generation", "active"}
+	if envelope.Active {
+		keys = append(keys, "primary", "primaryPeerIdentity", "standby")
+	}
+	var record etcdAdmissionRecord
+	if decodeObject(raw, &record, keys...) != nil || record.Version != wireVersion || record.InstallationID != installationID {
+		return Admission{}, false
+	}
+	admission := Admission{InstallationID: installationID, Generation: decimalID(record.Generation), Active: record.Active}
+	if !record.Active {
+		return admission, admission.Generation != 0 || record.Generation == "0"
+	}
+	admission.Primary = store.Primary(*record.Primary)
+	admission.PrimaryPeerIdentity = record.PrimaryPeerIdentity
+	admission.Standby = StandbyAdmission(*record.Standby)
+	return admission, admission.validGrant()
+}

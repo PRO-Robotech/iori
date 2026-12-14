@@ -1,0 +1,8 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package wirejson
+
+// VaultAuthorizationHeader carries the caller's dedicated OAuth bearer on the
+// protected Vault API profile. The HTTP edge consumes it before dispatch.
+const VaultAuthorizationHeader = "X-Iori-Vault-Authorization"

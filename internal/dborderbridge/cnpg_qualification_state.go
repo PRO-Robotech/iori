@@ -1,0 +1,136 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package dborderbridge
+
+import (
+	"context"
+	"slices"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/store"
+)
+
+// ReadCNPGQualificationProfile reads the live, active profile from an
+// independently enrolled native observer. The read takes no order inputs.
+type ReadCNPGQualificationProfile func(context.Context) (dbordereffect.CNPGOrderPlanProfile, error)
+
+type CNPGQualificationStateConfig struct {
+	Namespace              dbordereffect.NamespaceTarget
+	ControllerID           string
+	Targets                TargetReader
+	ReadProfile            ReadCNPGQualificationProfile
+	ReadServerTLSSecretUID func(context.Context, dbordereffect.CNPGOrderPlanProfile, dborderowner.EffectOrder) (string, error)
+}
+
+type CNPGQualificationStateReader struct {
+	config    CNPGQualificationStateConfig
+	readOrder func(context.Context, dborderowner.EffectOrder) (dborderowner.QualificationOrder, error)
+	registry  *dborderowner.QualificationReader
+}
+
+// OpenCNPGQualificationState binds the live controller and native profile to a
+// separately scoped qualification role. It works without a registry writer.
+func OpenCNPGQualificationState(ctx context.Context, database *pgxpool.Config, wal store.WALAuthority,
+	cfg CNPGQualificationStateConfig,
+) (*CNPGQualificationStateReader, error) {
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	registry, err := dborderowner.OpenQualificationReader(ctx, database, cfg.Namespace.Scope, wal)
+	if err != nil {
+		return nil, err
+	}
+	return &CNPGQualificationStateReader{config: cfg, readOrder: registry.Read, registry: registry}, nil
+}
+
+func (r *CNPGQualificationStateReader) Close() { r.registry.Close() }
+
+func (cfg CNPGQualificationStateConfig) validate() error {
+	if cfg.Targets == nil || cfg.ReadProfile == nil || !jwsv1.ValidID(cfg.ControllerID) || !validQualificationNamespace(cfg.Namespace) {
+		return dborderowner.ErrInvalid
+	}
+	controller, account := cfg.Targets.BoundController()
+	if controller != cfg.ControllerID || account != cfg.Namespace.Scope.Address.AccountID {
+		return dborderowner.ErrDenied
+	}
+	return nil
+}
+
+// Read composes fresh, independent facts for the exact effect order. Current
+// derives its subject and spec coordinates from the private controller target.
+// Its attempt and decision IDs come only from the confirmed registry.
+func (r *CNPGQualificationStateReader) Read(ctx context.Context, order dborderowner.EffectOrder) (dbordereffect.CNPGQualificationState, error) {
+	var state dbordereffect.CNPGQualificationState
+	if r == nil || r.readOrder == nil || ctx.Err() != nil {
+		return state, dborderowner.ErrUnavailable
+	}
+	cfg := r.config
+	if order.Key.Scope != cfg.Namespace.Scope || !jwsv1.ValidJTI(order.AttemptID) || !jwsv1.ValidJTI(order.DecisionID) {
+		return state, dborderowner.ErrDenied
+	}
+	if err := cfg.validate(); err != nil {
+		return state, err
+	}
+	orders, err := discoverTarget(ctx, cfg.Targets, cfg.Namespace.Scope, cfg.ControllerID)
+	if err != nil {
+		return state, err
+	}
+	index := slices.IndexFunc(orders, func(source SourceOrder) bool { return source.Key == order.Key })
+	if index < 0 {
+		return state, dborderowner.ErrDenied
+	}
+	profile, err := cfg.ReadProfile(ctx)
+	if err != nil || ctx.Err() != nil {
+		return state, dborderowner.ErrUnavailable
+	}
+	profileDigest, err := dbordereffect.CNPGOrderPlanProfileDigest(profile)
+	if err != nil || profile.Namespace != cfg.Namespace {
+		return state, dborderowner.ErrDenied
+	}
+	latest, err := discoverTarget(ctx, cfg.Targets, cfg.Namespace.Scope, cfg.ControllerID)
+	if err != nil {
+		return state, err
+	}
+	current := orders[index]
+	if !slices.Contains(latest, current) {
+		return state, dborderowner.ErrDenied
+	}
+	qualification, err := r.readOrder(ctx, order)
+	if err != nil {
+		return state, err
+	}
+	if ctx.Err() != nil {
+		return state, dborderowner.ErrUnavailable
+	}
+	accepted := qualification.Accepted
+	if sourceOrder(accepted.Admission) != current || accepted.AttemptID != order.AttemptID || accepted.DecisionID != order.DecisionID {
+		return state, dborderowner.ErrDenied
+	}
+	var tlsSecretUID string
+	if profile.AccountCA != (dbordereffect.CNPGAccountCAEnrollment{}) {
+		if cfg.ReadServerTLSSecretUID == nil {
+			return state, dborderowner.ErrUnavailable
+		}
+		tlsSecretUID, err = cfg.ReadServerTLSSecretUID(ctx, profile, order)
+		if ctx.Err() != nil {
+			return state, dborderowner.ErrUnavailable
+		}
+		if err != nil {
+			return state, safeError(err)
+		}
+		if !jwsv1.ValidJTI(tlsSecretUID) || tlsSecretUID == profile.AccountCA.CASecret.UID || tlsSecretUID == cfg.Namespace.NamespaceUID {
+			return state, dborderowner.ErrDenied
+		}
+	}
+	return dbordereffect.CNPGQualificationState{Accepted: accepted, Current: dborderowner.Admission{
+		Key: current.Key, Class: current.Class, AttemptID: accepted.AttemptID, DecisionID: accepted.DecisionID,
+		ControllerSubjectID: current.ControllerSubjectID, AssignmentGeneration: current.AssignmentGeneration,
+		SpecRevision: current.SpecRevision, SpecDigest: current.SpecDigest, ProtectedTargetsDigest: current.ProtectedTargetsDigest,
+	}, Namespace: profile.Namespace, ProfileDigest: profileDigest, Frozen: qualification.Frozen, Closed: qualification.Closed,
+		TLSSecretUID: tlsSecretUID}, nil
+}

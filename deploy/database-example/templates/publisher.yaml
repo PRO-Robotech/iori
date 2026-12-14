@@ -1,0 +1,101 @@
+{{- $cluster := include "iori-database-example.name" . -}}
+{{- $name := printf "%s-publisher" $cluster -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+automountServiceAccountToken: false
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 600
+  template:
+    spec:
+      automountServiceAccountToken: false
+      serviceAccountName: {{ $name }}
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: publish
+          image: {{ include "iori-database-example.image" .Values.publisher.image | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              memory: 96Mi
+          env:
+            - name: PUBLISH_PG_HOST
+              value: {{ printf "%s-rw.%s.svc" $cluster .Release.Namespace | quote }}
+            - name: PUBLISH_BAO_ORIGIN
+              value: {{ required "openBao.origin is required" .Values.openBao.origin | quote }}
+            - name: PUBLISH_BAO_NAMESPACE
+              value: {{ .Values.openBao.namespace | quote }}
+            - name: PUBLISH_BAO_AUTH_MOUNT
+              value: {{ .Values.openBao.authMount | quote }}
+            - name: PUBLISH_BAO_ROLE
+              value: {{ .Values.openBao.authRole | quote }}
+            - name: PUBLISH_BAO_KV_MOUNT
+              value: {{ .Values.openBao.kvMount | quote }}
+            - name: PUBLISH_BAO_KEY
+              value: {{ required "openBao.key is required" .Values.openBao.key | quote }}
+          volumeMounts:
+            - name: runtime-credential
+              mountPath: /run/postgres-credential
+              readOnly: true
+            - name: postgres-ca
+              mountPath: /run/postgres-ca
+              readOnly: true
+            - name: bao-ca
+              mountPath: /run/bao-ca
+              readOnly: true
+            - name: bao-token
+              mountPath: /run/bao-token
+              readOnly: true
+      volumes:
+        - name: runtime-credential
+          secret:
+            secretName: {{ $cluster }}-runtime-password
+            defaultMode: 0440
+            items:
+              - key: username
+                path: username
+              - key: password
+                path: password
+        - name: postgres-ca
+          secret:
+            secretName: {{ include "iori-database-example.postgresCASecret" . | quote }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+        - name: bao-ca
+          configMap:
+            name: {{ required "openBao.caConfigMap is required" .Values.openBao.caConfigMap }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+        - name: bao-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: {{ .Values.openBao.audience | quote }}
+                  expirationSeconds: 600
+                  path: token

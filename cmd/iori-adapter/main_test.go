@@ -1,0 +1,45 @@
+//go:build linux
+
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestOnlyOneAdapterModeStarts(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfg, []byte(`{"unknown":"forbidden"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+		code int
+		want string
+	}{
+		{"choose a mode", nil, 2, usage},
+		{"help", []string{"--help"}, 0, usage},
+		{"registry", []string{"registry", "--config", cfg}, 1, "registry owner configuration has an unknown JSON property"},
+		{"kubernetes", []string{"kubernetes", "--config", cfg}, 1, "Kubernetes readback configuration has an unknown JSON property"},
+		{"user", []string{"openbao-user", "--config", cfg}, 1, "Vault route configuration has an unknown JSON property"},
+		{"workload", []string{"openbao-workload", "--config", cfg}, 1, "Vault workload route configuration has an unknown JSON property"},
+		{"delivery", []string{"workload-delivery", "--config", cfg}, 1, "workload delivery owner configuration has an unknown JSON property"},
+		{"multiple modes", []string{"registry", "--config", cfg, "openbao-workload"}, 2, "registry --config PATH"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := run(t.Context(), tc.args, &stdout, &stderr)
+			result := stdout.String() + stderr.String()
+			if code != tc.code || !strings.Contains(result, tc.want) {
+				t.Fatalf("run returned %d and %q, want %d and %q", code, result, tc.code, tc.want)
+			}
+		})
+	}
+}

@@ -1,0 +1,104 @@
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+metadata:
+  name: iori-signed-images
+spec:
+  failurePolicy: Fail
+  validationActions: [Deny]
+  evaluation:
+    mode: Kubernetes
+    admission:
+      enabled: true
+    background:
+      enabled: false
+  autogen:
+    podControllers:
+      enabled: false
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: iori-kyverno-fixture
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: [pods]
+        operations: [CREATE, UPDATE]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: [pods/ephemeralcontainers]
+        operations: [UPDATE]
+  validationConfigurations:
+    mutateDigest: false
+    verifyDigest: true
+    required: true
+  credentials:
+    allowInsecureRegistry: false
+  attestors:
+    - name: build
+      cosign:
+        key:
+          data: |
+            -----BEGIN PUBLIC KEY-----
+            MCowBQYDK2VwAyEA8xZYU0EytpIq1Zd0RNChPYLtXJbUuKhqzCc5dwJ5f48=
+            -----END PUBLIC KEY-----
+        ctlog:
+          url: https://rekor.iori.invalid
+          insecureIgnoreTlog: false
+          insecureIgnoreSCT: false
+        tuf:
+          mirror: https://tuf.iori.invalid
+          root:
+            path: /var/run/iori-kyverno-fixture/tuf-root.json
+  attestations:
+    - name: imageSignature
+      intoto:
+        type: https://sigstore.dev/cosign/sign/v1
+    - name: provenance
+      intoto:
+        type: https://slsa.dev/provenance/v1
+  variables:
+    - name: profile
+      expression: '""'
+    - name: approved
+      expression: '{}'
+    - name: podImages
+      expression: >-
+        object.spec.containers.map(c, c.image)
+        + object.spec.?initContainers.orValue([]).map(c, c.image)
+        + object.spec.?ephemeralContainers.orValue([]).map(c, c.image)
+    - name: extractedImages
+      expression: >-
+        images.?containers.orValue([])
+        + images.?initContainers.orValue([])
+        + images.?ephemeralContainers.orValue([])
+  validations:
+    - message: The namespace must select base or trusted-build and every Pod image must match an approved exact reference.
+      expression: >-
+        variables.profile in ['base', 'trusted-build']
+        && variables.podImages.size() > 0
+        && variables.podImages == variables.extractedImages
+        && variables.podImages.all(ref,
+          ref.matches('^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._-]+(/[a-z0-9._-]+)*@sha256:[0-9a-f]{64}$')
+          && ref in variables.approved
+          && (variables.profile == 'base'
+            || (variables.approved[ref].sourceCommit.matches('^([0-9a-f]{40}|[0-9a-f]{64})$')
+              && !variables.approved[ref].sourceCommit.matches('^0+$'))))
+    - message: Every Pod image needs a trusted Cosign signature. The trusted-build profile also needs matching SLSA provenance.
+      expression: >-
+        variables.podImages.all(ref,
+          [variables.approved[ref]].all(expected,
+            verifyAttestationSignatures(ref, attestations.imageSignature, [attestors[expected.attestor]]) > 0
+            && (variables.profile == 'base'
+              || (verifyAttestationSignatures(ref, attestations.provenance, [attestors[expected.attestor]]) > 0
+                && [extractPayload(ref, attestations.provenance)].all(statement,
+                  statement._type == 'https://in-toto.io/Statement/v1'
+                  && statement.predicateType == 'https://slsa.dev/provenance/v1'
+                  && statement.subject.size() == 1
+                  && statement.subject[0].name == ref.split('@sha256:')[0]
+                  && statement.subject[0].digest == {'sha256': ref.split('@sha256:')[1]}
+                  && statement.predicate.runDetails.builder.id == expected.builderID
+                  && statement.predicate.buildDefinition.buildType == expected.buildType
+                  && statement.predicate.buildDefinition.externalParameters == expected.externalParameters
+                  && statement.predicate.buildDefinition.resolvedDependencies
+                    .filter(dep, dep.?uri.orValue('') == expected.sourceURI)
+                    .map(dep, dep.digest) == [{'gitCommit': expected.sourceCommit}])))))

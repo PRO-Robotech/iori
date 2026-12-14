@@ -1,0 +1,35 @@
+# Set image and reference IDs/versions for the selected environment.
+# On the first order, omit the two database bindings until the owner returns a version.
+schemaVersion: "2"
+databaseRequests:
+  - id: notes-db
+    class: postgres-small
+components:
+  - componentId: web
+    kind: web
+    image: "registry.example.com/demo/iori-notes@sha256:REPLACE_WITH_IMAGE_DIGEST"
+    replicas: 1
+    containerPort: 8080
+    readinessProbe:
+      port: 8080
+      path: /readyz
+    route:
+      id: REPLACE_WITH_ROUTE_ID
+      version: "REPLACE_WITH_ROUTE_VERSION"
+    bindings:
+      - kind: config
+        envName: APP_MARKER
+        ref: {id: REPLACE_WITH_CONFIG_ID, version: "REPLACE_WITH_CONFIG_VERSION"}
+        key: marker
+      - kind: secret
+        envName: APP_WRITE_TOKEN
+        ref: {id: REPLACE_WITH_SECRET_ID, version: "REPLACE_WITH_SECRET_VERSION"}
+        key: write_token
+      - kind: database
+        envName: DATABASE_URL
+        ref: {id: REPLACE_WITH_DATABASE_SOURCE_ID, version: "REPLACE_WITH_DATABASE_VERSION"}
+        key: dsn
+      - kind: database
+        envName: DATABASE_CA
+        ref: {id: REPLACE_WITH_DATABASE_SOURCE_ID, version: "REPLACE_WITH_DATABASE_VERSION"}
+        key: ca

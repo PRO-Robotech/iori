@@ -1,0 +1,110 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: iori-project-build
+  namespace: iori-project-build
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 1800
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: iori-project-build
+    spec:
+      serviceAccountName: iori-project-build
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      restartPolicy: Never
+      nodeSelector:
+        kubernetes.io/os: linux
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: build
+          image: registry.invalid/iori-project-build-client:configure
+          command: ["/bin/bash", "/opt/iori-build/run.sh"]
+          args: ["/opt/iori-build/build-project-image.sh", "/source", "/result/bundle", "/buildkit-tls", "/tmp"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          env:
+            - name: IORI_PROJECT_REVISION
+              valueFrom:
+                configMapKeyRef:
+                  name: iori-project-build-input
+                  key: revision
+            - name: IORI_PROJECT_IMAGE
+              valueFrom:
+                configMapKeyRef:
+                  name: iori-project-build-input
+                  key: image
+            - name: IORI_BUILDKIT_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: iori-project-build-input
+                  key: buildkit-endpoint
+            - name: IORI_BUILDKIT_SERVER_NAME
+              valueFrom:
+                configMapKeyRef:
+                  name: iori-project-build-input
+                  key: buildkit-server-name
+            - name: IORI_RAILPACK_NODE_VERSION
+              valueFrom:
+                configMapKeyRef:
+                  name: iori-project-build-input
+                  key: railpack-node-version
+                  optional: true
+          volumeMounts:
+            - name: program
+              mountPath: /opt/iori-build
+              readOnly: true
+            - name: source
+              mountPath: /source
+              readOnly: true
+            - name: result
+              mountPath: /result
+            - name: buildkit-mtls
+              mountPath: /buildkit-tls
+              readOnly: true
+            - name: scratch
+              mountPath: /tmp
+      volumes:
+        - name: program
+          configMap:
+            name: iori-project-build-program
+            defaultMode: 0555
+        - name: source
+          persistentVolumeClaim:
+            claimName: iori-project-build-source
+            readOnly: true
+        - name: result
+          persistentVolumeClaim:
+            claimName: iori-project-build-result
+        - name: buildkit-mtls
+          secret:
+            secretName: iori-project-build-mtls
+            defaultMode: 0440
+            items:
+              - key: ca.crt
+                path: ca.crt
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        - name: scratch
+          emptyDir:
+            sizeLimit: 1Gi

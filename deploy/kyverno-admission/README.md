@@ -1,0 +1,75 @@
+# Допуск подписанных образов Iori
+
+[Политика](policy.yaml) проверяет конечные Pod для web, worker и Job в одном namespace. Она охватывает обычные контейнеры, init-контейнеры, включая native sidecar, и ephemeral-контейнеры. Допуск действует при `CREATE` и `UPDATE` Pod и при `UPDATE` подресурса `pods/ephemeralcontainers`. Политика сверяет исходные ссылки Pod со всеми ссылками, извлечёнными Kyverno. Каждому образу нужны точная ссылка `registry/repository@sha256:…` и отдельная подпись `cosign sign`. В режиме `trusted-build` дополнительно проверяется подписанный SLSA Build Provenance v1. [Извлечение образов](https://github.com/kyverno/kyverno/blob/f666af06e9bd310c7e730f1523c0430e90371a89/pkg/cel/compiler/images.go#L15-L45) · [Матчинг подресурса](https://github.com/kyverno/kyverno/blob/f666af06e9bd310c7e730f1523c0430e90371a89/pkg/controllers/webhook/validating_test.go#L801-L887)
+
+В поставляемой фикстуре namespace закреплён именем `iori-kyverno-fixture`, режим и карта `approved` пусты, а закрытая часть тестового ключа уничтожена. Любой подходящий Pod получает отказ до обращения к реестру. Селектор опирается на стандартную метку имени namespace. Iori использует канонический namespace аккаунта. При настройке для этого namespace соберите инвентарь всех ожидаемых образов, включая образы доставки и инъекций. [Границы namespace и ServiceAccount](../../docs/product/production/platform-adapters.md)
+
+## Закреплённая версия
+
+Kyverno `v1.20.0`, исходная редакция `f666af06e9bd310c7e730f1523c0430e90371a89`, Helm chart `3.10.0`, SHA-256 архива chart `55961392dc0821eb367323f0e9585c061dd4407ef7ada921bd56ea1642c2a301`. Эта линия поддерживает Kubernetes 1.34–1.37. CRD этой редакции обслуживает `policies.kyverno.io/v1`. OCI index для образов из chart сверены с хешем ответа реестра. [Выпуск](https://github.com/kyverno/kyverno/releases/tag/v1.20.0) · [Поддержка версий](https://kyverno.io/docs/installation/releases/) · [CRD](https://github.com/kyverno/kyverno/blob/f666af06e9bd310c7e730f1523c0430e90371a89/config/crds/policies.kyverno.io/policies.kyverno.io_imagevalidatingpolicies.yaml)
+
+Для chart закрепите строку `v1.20.0@sha256:<index digest>` в поле `tag` каждого образа и сверьте итоговые ссылки через `helm template`.
+
+| Образ в `reg.kyverno.io/kyverno` | Поле chart для `tag` | SHA-256 OCI index |
+| --- | --- | --- |
+| `kyverno` | `admissionController.container.image.tag` | `9de49c5416ea536f00a205527197ac048abdf32c5a75d633cd9afff8928f359d` |
+| `kyvernopre` | `admissionController.initContainer.image.tag` | `339067e083430e0c97007541bef9cfdbac89bee13f7228772c77ae8aead14b8b` |
+| `background-controller` | `backgroundController.image.tag` | `c72df38320a48fc9de10f9d23d087a117853bb08207b7f60f6d1e8457fb3ddb7` |
+| `cleanup-controller` | `cleanupController.image.tag` | `0f9ce0c203561c52499e871a987ff987371f57385fcafe7af1a01dfd6db1feee` |
+| `reports-controller` | `reportsController.image.tag` | `f54e3cc106fadb1a615d0ec11c42f741f51d3580a5f70dfbe7bd7ec58864ef03` |
+
+У каждого admission controller этого профиля задайте `--imageVerifyCacheEnabled=false`, чтобы недоступность реестра закрывала запрос и после недавней успешной проверки. В chart `3.10.0` флаг передаётся как `admissionController.container.extraArgs.imageVerifyCacheEnabled: "false"`. У готовой политики сверяйте фактический validating webhook. В нём должны быть нужный namespace, `CREATE/UPDATE pods`, `UPDATE pods/ephemeralcontainers` и `failurePolicy: Fail`. Проверьте, что namespace и политика охвачены конфигурацией Kyverno без исключений. Подписи проверяются в validating webhook, а Pod сохраняет исходную ссылку с digest. [Флаг кеша](https://github.com/kyverno/kyverno/blob/f666af06e9bd310c7e730f1523c0430e90371a89/cmd/internal/flag.go#L169-L172) · [Путь валидации](https://github.com/kyverno/kyverno/blob/f666af06e9bd310c7e730f1523c0430e90371a89/pkg/cel/policies/ivpol/engine/engine.go#L149-L162)
+
+## Доверенные материалы и реальные образы
+
+Владелец площадки задаёт `variables.profile` в самой кластерной политике для закреплённого namespace. Выберите CEL-строку `"base"` для базового допуска или `"trusted-build"` для окружения с обязательным подтверждением происхождения. Пустое и неизвестное значения закрывают запрос. Pod и его метки или аннотации не участвуют в выборе. Для каждой ссылки карта `approved` назначает точный утверждённый `attestor`. В `base` этой записи достаточно, а `trusted-build` дополнительно требует данные доказанной сборки.
+
+1. Подтвердите через D4 разрешённый реестр, репозиторий, точный digest и целевую платформу. Для OCI index сохраните связь с платформенными manifest и отдельные доказательства, если их требует профиль D4. Первый сквозной прогон можно выполнить на закреплённом `linux/amd64` manifest.
+2. На каждую точную ссылку подготовьте запись `approved` из проверенного профиля подписанта и сверьте хеш его открытого ключа. Для `trusted-build` также возьмите `sourceURI`, `builderID`, `buildType` и проверенный по хешу объект `externalParameters` из политики владельца OCI, а `sourceCommit` из доверенной аттестации этой сборки. Представление raw Ed25519 для `attestors[].cosign.key.data` использует тот же публичный ключ в PEM SubjectPublicKeyInfo. Для образов разных производителей выберите их отдельные утверждённые `attestors`. [Действующий профиль владельца OCI](../../docs/deployment/platform.md#владелец-метаданных-oci)
+3. Проверьте, что приватный реестр отдаёт OCI 1.1 referrer с DSSE bundle `cosign sign` v3.1.6. Его Statement v1 содержит тип `https://sigstore.dev/cosign/sign/v1`. Для `trusted-build` второй bundle несёт Statement v1 с типом `https://slsa.dev/provenance/v1`. Скрипт публикации подписывает заранее подготовленный Statement через `cosign attest-blob --statement` и прикрепляет bundle к тому же digest через ORAS. Kyverno проверяет их раздельно. Для provenance имена и digest subject, параметры, единственный ожидаемый Git-источник и точный исходный commit сверяются после проверки подписи. Подписи и аттестации установочного архива Iori проверяются своим процессом. [Выход формата Cosign](https://github.com/sigstore/cosign/blob/v3.1.6/cmd/cosign/cli/sign/sign.go#L158-L228) · [Публикация trusted-build](../../docs/deployment/project-file.md#собрать-приложение-из-git) · [Чтение referrers](https://github.com/kyverno/kyverno/blob/f666af06e9bd310c7e730f1523c0430e90371a89/pkg/image/verifiers/ivpol/cosign/verifier.go#L128-L205) · [Проверка digest в bundle](https://github.com/kyverno/kyverno/blob/f666af06e9bd310c7e730f1523c0430e90371a89/pkg/image/verifiers/ivpol/cosign/verifier.go#L253-L302)
+4. Согласуйте проверенный открытый ключ и Sigstore trusted root с административными `--signing-config` и `--trusted-root` сборщика. Передайте тот же утверждённый JSON в `cosign.trustedRoot.value`. Укажите также приватный `cosign.tuf.mirror` и его закреплённый bootstrap root в `cosign.tuf.root.data` или локальном `root.path`. Kyverno этой версии инициализирует TUF до применения inline trusted root. Оставьте оба флага пропуска проверки журнала и SCT в `false`. Задайте приватный `ctlog.url` и подтвердите ключи Rekor и CT из выбранной TUF-ветки или явно закрепите их в `ctlog.rekorPubKey` и `ctlog.ctLogPubKey`. Для Rekor v2 согласуйте подписываемый origin checkpoint с именем хоста из доверенного `baseUrl`. Порт службы укажите в URL, а в origin передайте имя хоста без порта. Для приватного TLS смонтируйте утверждённый CA bundle в каждый admission controller и задайте путь через `SSL_CERT_FILE`. Подтвердите отдельным холодным прогоном доступ с закрытым публичным egress. При закрытом реестре укажите имя существующего read-only registry Secret в namespace Kyverno через `spec.credentials.secrets`. Узел использует свой допуск к pull. [Порядок выбора trust в Kyverno](https://github.com/kyverno/kyverno/blob/f666af06e9bd310c7e730f1523c0430e90371a89/pkg/image/verifiers/ivpol/cosign/opts.go#L119-L159) · [Приватный TUF](https://github.com/kyverno/kyverno/blob/f666af06e9bd310c7e730f1523c0430e90371a89/pkg/image/verifiers/ivpol/cosign/opts.go#L359-L418) · [Доступ к реестру](https://kyverno.io/docs/policy-types/image-validating-policy/#credentials) · [Проверка origin Rekor v2](https://github.com/sigstore/sigstore-go/blob/v1.3.0/pkg/verify/tlog.go#L123-L139)
+
+В `base` значение каждой записи `approved` имеет форму `{'attestor': 'build'}`. Для `trusted-build` значения полей записи должны иметь общий CEL-тип `dyn`, поскольку запись содержит и строки, и объект параметров. В смешанных списках и вложенных объектах `externalParameters` также оборачивайте значения в `dyn(...)`. Возьмите сами значения из утверждённой карты параметров без преобразования строк, чисел или булевых значений.
+
+```yaml
+- name: approved
+  expression: >-
+    {
+      'registry.example.org/team/catalog@sha256:<64 lowercase hex>': {
+        'attestor': dyn('build'),
+        'sourceURI': dyn('git+https://git.example.org/team/catalog.git'),
+        'builderID': dyn('https://ci.example.org/builders/catalog'),
+        'buildType': dyn('https://ci.example.org/build-types/oci/v1'),
+        'externalParameters': dyn({'target': dyn('linux/amd64'), 'useCache': dyn(false)}),
+        'sourceCommit': dyn('<exact Git commit from verified provenance>')
+      }
+    }
+```
+
+На ревизии Iori `84088b2` в исходниках отсутствуют утверждённый namespace, инвентарь реальных referrers и доверенные ключи для такого допуска. Положительный прогон требует этих входов для образов приложения и доставки. [Доказательства установочного пакета](../../docs/deployment/platform.md)
+
+## Матрица приёмки
+
+Начните с `kubectl apply --dry-run=server -f approved-policy.yaml`. Исполняйте матрицу после подтверждения готовности политики и её webhook на выделенной проверочной площадке. Запросы отказа проводите через серверный dry-run. Для ephemeral используйте `kubectl patch pod … --subresource=ephemeralcontainers --dry-run=server` с подготовленным списком. Для подтверждения готовности web и worker и исхода Job используйте штатный read-back реально созданных экземпляров.
+
+| Запрос или состояние | Ожидаемое наблюдение |
+| --- | --- |
+| Закрытая фикстура, пропущенный или неизвестный режим | Отказ до проверки образа в реестре. |
+| Deployment web, Deployment worker и штатный Job, все образы подтверждены | Admission принимает итоговые Pod. Отдельный read-back подтверждает нужные экземпляры. |
+| Подтверждённый init, native sidecar или ephemeral-контейнер с точным digest | Admission принимает Pod или обновление подресурса. |
+| Неподтверждённая замена обычного образа через `UPDATE pods` | Отказ на обновление. |
+| Неподтверждённый образ в каждом из трёх списков контейнеров | Отказ, в том числе при `UPDATE pods/ephemeralcontainers`. |
+| Тег, другой digest или другой репозиторий при том же digest | Отказ по точной ссылке. |
+| Подписан точный digest с доверенным ключом, provenance отсутствует | Допуск в `base`, отказ в `trusted-build`. |
+| Только provenance без отдельного `cosign sign` | Отказ в обоих режимах. |
+| Непроверенный referrer с подходящими полями рядом с проверенным несовпадающим payload | `trusted-build` сверяет только проверенный payload и отклоняет запрос. |
+| Чужой ключ, иной subject, источник, commit, сборщик, тип или параметры, дубликат ожидаемого источника | Отказ по соответствующему доказательству. |
+| Чужой trust root, неподтверждённая запись журнала или недоступность обязательного реестра после успешного допуска того же digest | Отказ при действующих проверках trust и отключённом кеше. |
+| Validating webhook недоступен или истёк его таймаут | Kubernetes отклоняет запрос. |
+| Admission прошёл, новый Pod не готов, трафик идёт на старый backend или Job ещё выполняется | D6 показывает соответствующий исход. Готовность новой ревизии требует фактического подтверждения. |
+
+## Границы D4 и D6
+
+D4 сохраняет проверку доступа, метаданных и выбранной платформы через `CheckManifest`. Для `trusted-build` владелец также подтверждает происхождение. Kyverno проверяет подпись ссылки в итоговом Pod на границе доверенных kube-apiserver, kubelet и runtime. Для `trusted-build` он сверяет её происхождение. Область этой политики — поля `image` контейнеров. Отдельные OCI-артефакты из `spec.volumes[].image` в неё не входят.
+
+D6 сверяет нужную ревизию, текущее назначение, UID, состояние Pod и наблюдаемый образ. Для web он подтверждает активный маршрут к нужному backend. Для Job он связывает ход или терминальный исход с исходным Job UID и runKey. Ограждение старых записей, доверенная доставка и жёсткий runtime-guard сохраняют свои контракты. [Договоры D4/D6](../../docs/product/production/integration-contracts.md) · [Адаптеры площадки](../../docs/product/production/platform-adapters.md) · [Жёсткий runtime-guard](../../docs/deployment/runtime-guard.md)

@@ -1,0 +1,222 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package vaultgrant
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"sync/atomic"
+
+	"golang.org/x/sync/errgroup"
+
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/vaultinput"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+)
+
+const (
+	// Match the maximum binding count supported by sealed workload delivery.
+	maxRuntimeBindings      = 32
+	runtimeBindingReadLimit = 4
+)
+
+// RuntimeBinding identifies one exact logical binding and its physical KV
+// version. Path contains the KV mount and the data segment.
+type RuntimeBinding struct {
+	Kind            string `json:"kind"`
+	ResourceID      string `json:"resourceId"`
+	Version         string `json:"version"`
+	Key             string `json:"key"`
+	Path            string `json:"path"`
+	PhysicalVersion string `json:"physicalVersion"`
+}
+
+// RuntimeBindingRequest carries the complete binding set selected by a sealed
+// workload plan. The answer is bound to that scope and a fresh challenge.
+type RuntimeBindingRequest struct {
+	InstallationID     string                 `json:"installationId"`
+	VaultProfileDigest string                 `json:"vaultProfileDigest"`
+	AttemptID          string                 `json:"attemptId"`
+	Scope              workloaddelivery.Scope `json:"scope"`
+	SubjectID          string                 `json:"subjectId"`
+	ClientID           string                 `json:"clientId"`
+	Bindings           []RuntimeBinding       `json:"bindings"`
+}
+
+// RuntimeBindingIdentity is the installed workload identity. The external
+// plan owner supplies the current assignment generation and launch digest.
+type RuntimeBindingIdentity struct {
+	AccountID         string `json:"accountId"`
+	ProjectID         string `json:"projectId"`
+	ApplicationID     string `json:"applicationId"`
+	EnvironmentID     string `json:"environmentId"`
+	ClusterID         string `json:"clusterId"`
+	ComponentID       string `json:"componentId"`
+	NamespaceUID      string `json:"namespaceUid"`
+	ServiceAccountUID string `json:"serviceAccountUid"`
+	ProfileID         string `json:"profileId"`
+	ProfileDigest     string `json:"profileDigest"`
+	SubjectID         string `json:"subjectId"`
+	ClientID          string `json:"clientId"`
+}
+
+type RuntimeBindingEnrollment struct {
+	Identity   RuntimeBindingIdentity `json:"identity"`
+	CallerURIs []string               `json:"callerUris"`
+}
+
+func (i RuntimeBindingIdentity) valid() bool {
+	return jwsv1.ValidID(i.AccountID) && jwsv1.ValidID(i.ProjectID) && jwsv1.ValidApplicationID(i.ApplicationID) &&
+		jwsv1.ValidEnvironmentID(i.EnvironmentID) && jwsv1.ValidID(i.ClusterID) && jwsv1.ValidID(i.ComponentID) &&
+		jwsv1.ValidJTI(i.NamespaceUID) && jwsv1.ValidJTI(i.ServiceAccountUID) && jwsv1.ValidID(i.ProfileID) &&
+		workloaddelivery.ValidMaterialDigest(i.ProfileDigest) && workloaddelivery.ValidSubjectID(i.SubjectID) && jwsv1.ValidID(i.ClientID)
+}
+
+func (r RuntimeBindingRequest) identity() RuntimeBindingIdentity {
+	s := r.Scope
+	return RuntimeBindingIdentity{
+		AccountID: s.AccountID, ProjectID: s.ProjectID, ApplicationID: s.ApplicationID, EnvironmentID: s.EnvironmentID,
+		ClusterID: s.ClusterID, ComponentID: s.ComponentID, NamespaceUID: s.NamespaceUID, ServiceAccountUID: s.ServiceAccountUID,
+		ProfileID: s.ProfileID, ProfileDigest: s.ProfileDigest, SubjectID: r.SubjectID, ClientID: r.ClientID,
+	}
+}
+
+func (r RuntimeBindingRequest) valid() bool {
+	if r.InstallationID != r.Scope.InstallationID || !r.Scope.Valid() || !jwsv1.ValidJTI(r.AttemptID) ||
+		!sha256Tag.MatchString(r.VaultProfileDigest) || !workloaddelivery.ValidSubjectID(r.SubjectID) ||
+		!jwsv1.ValidID(r.ClientID) || r.Bindings == nil || len(r.Bindings) > maxRuntimeBindings {
+		return false
+	}
+	for _, binding := range r.Bindings {
+		version, ok := protectedVersion(binding.Version)
+		ref := workloaddelivery.Reference{Path: binding.Path, Version: binding.PhysicalVersion}
+		if !ok || version <= 0 || binding.PhysicalVersion != "1" || !ref.Valid() ||
+			!vaultinput.ValidItemID(binding.Kind, binding.ResourceID) || !vaultinput.ValidKey(binding.Key) {
+			return false
+		}
+	}
+	return true
+}
+
+type runtimeBindingResource struct {
+	kind, id, relativePath string
+	version                int64
+}
+
+func (r RuntimeBindingRequest) resources(mount string) (map[runtimeBindingResource][]string, bool) {
+	resources := make(map[runtimeBindingResource][]string, len(r.Bindings))
+	scope := r.Scope
+	var kv vaultkv.Client
+	for _, binding := range r.Bindings {
+		version, _ := protectedVersion(binding.Version)
+		path, err := kv.Path(vaultkv.Target{AccountID: scope.AccountID, ProjectID: scope.ProjectID, ApplicationID: scope.ApplicationID,
+			EnvironmentID: scope.EnvironmentID, Kind: vaultkv.Kind(binding.Kind), ResourceID: binding.ResourceID, Version: version})
+		if err != nil || binding.Path != mount+"/data/"+path {
+			return nil, false
+		}
+		key := runtimeBindingResource{kind: binding.Kind, id: binding.ResourceID, relativePath: path, version: version}
+		resources[key] = append(resources[key], binding.Key)
+	}
+	return resources, true
+}
+
+func (a *ProjectionAuthority) authorizeRuntimeBindings(ctx context.Context, input RuntimeBindingRequest) (bool, error) {
+	if ctx.Err() != nil {
+		return false, vaultkv.ErrUnavailable
+	}
+	scope := input.Scope
+	if !input.valid() || input.InstallationID != a.profile.InstallationID || input.VaultProfileDigest != a.profile.VaultProfileDigest {
+		return false, vaultkv.ErrInvalid
+	}
+	resources, ok := input.resources(a.profile.KVMount)
+	if !ok {
+		return false, vaultkv.ErrInvalid
+	}
+	address := store.Address{AccountID: scope.AccountID, ProjectID: scope.ProjectID, ApplicationID: scope.ApplicationID, EnvironmentID: scope.EnvironmentID}
+	group, readCtx := errgroup.WithContext(ctx)
+	group.SetLimit(runtimeBindingReadLimit)
+	var denied atomic.Bool
+	for resource, keys := range resources {
+		group.Go(func() error {
+			allowed, err := a.checkRuntimeBindingResource(readCtx, address, resource, keys, input.SubjectID)
+			if err == nil && !allowed {
+				denied.Store(true)
+			}
+			return err
+		})
+	}
+	if group.Wait() != nil || ctx.Err() != nil {
+		return false, vaultkv.ErrUnavailable
+	}
+	return !denied.Load(), nil
+}
+
+func (a *ProjectionAuthority) checkRuntimeBindingResource(ctx context.Context, address store.Address, resource runtimeBindingResource,
+	keys []string, subject string,
+) (bool, error) {
+	source, present, err := a.readRuntimeBindingResource(ctx, address, resource, keys)
+	if err != nil || !present {
+		return false, err
+	}
+	object := "iori_" + resource.kind + ":" + resource.id
+	err = a.checkModel(ctx, Scope{
+		AccountID: address.AccountID, ProjectID: address.ProjectID, ApplicationID: address.ApplicationID, EnvironmentID: address.EnvironmentID,
+		AuthzObject: object, RegistrationSourceVersion: source,
+	})
+	if errors.Is(err, vaultkv.ErrPermissionDenied) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	allowed, err := a.subjects.CheckSubject(ctx, subject, object, "v_use"+resource.kind)
+	if err != nil || ctx.Err() != nil {
+		return false, vaultkv.ErrUnavailable
+	}
+	if !allowed {
+		return false, nil
+	}
+	current, present, err := a.readRuntimeBindingResource(ctx, address, resource, keys)
+	if err != nil || !present {
+		return false, err
+	}
+	if current != source {
+		return false, vaultkv.ErrUnavailable
+	}
+	return true, nil
+}
+
+func (a *ProjectionAuthority) readRuntimeBindingResource(ctx context.Context, address store.Address, resource runtimeBindingResource,
+	keys []string,
+) (string, bool, error) {
+	if ctx.Err() != nil {
+		return "", false, vaultkv.ErrUnavailable
+	}
+	item, err := a.store.ReadVaultGrantItem(ctx, address, resource.kind, resource.id, resource.version)
+	if ctx.Err() != nil {
+		return "", false, vaultkv.ErrUnavailable
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		return "", false, nil
+	}
+	if err != nil || item == nil || item.Address != address || item.Kind != resource.kind ||
+		item.ID != resource.id || item.Version != resource.version || item.Path != resource.relativePath {
+		return "", false, vaultkv.ErrUnavailable
+	}
+	if item.DeletedAt != nil {
+		return "", false, nil
+	}
+	if _, valid := projectionRegistrationSource(item.SourceVersion); !valid {
+		return "", false, vaultkv.ErrUnavailable
+	}
+	for _, key := range keys {
+		if !slices.Contains(item.Keys, key) {
+			return "", false, nil
+		}
+	}
+	return item.SourceVersion, true, nil
+}

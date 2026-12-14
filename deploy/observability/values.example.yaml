@@ -1,0 +1,34 @@
+clusterId: iori-local
+routeBindings:
+  - accountId: acc-example
+    projectId: ipr-example
+    applicationId: iap-landing
+    environmentId: ien-landing-staging
+    gatewayName: account-edge
+    routeName: landing
+    routeRevision: 1
+    logsTenant:
+      accountId: 100
+      projectId: 101
+
+  - accountId: acc-example
+    projectId: ipr-example
+    applicationId: iap-api
+    environmentId: ien-api-staging
+    gatewayName: account-edge
+    routeName: api
+    routeRevision: 1
+    logsTenant:
+      accountId: 100
+      projectId: 102
+
+  - accountId: acc-example
+    projectId: ipr-example
+    applicationId: iap-notes
+    environmentId: ien-notes-staging
+    gatewayName: account-edge
+    routeName: notes
+    routeRevision: 1
+    logsTenant:
+      accountId: 100
+      projectId: 103

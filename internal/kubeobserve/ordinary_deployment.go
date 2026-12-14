@@ -1,0 +1,211 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kubeobserve
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"maps"
+	"reflect"
+	"slices"
+	"strings"
+
+	"github.com/PRO-Robotech/iori/internal/podshape"
+	"github.com/PRO-Robotech/iori/internal/spec"
+)
+
+// OrdinaryDeploymentProof carries the trusted rendering of a route-free
+// Deployment and the verifier of the corresponding post-admission Pod.
+type OrdinaryDeploymentProof struct {
+	RenderedTemplate    json.RawMessage
+	VerifyPod           func(json.RawMessage) error
+	AllowUnprobedWorker bool
+}
+
+// Matches checks the entire installed binding before requesting an observation.
+func (r *RoutedDeploymentReader) Matches(clusterID, namespace string, namespaceUID UID,
+	deployment DeploymentProvenancePin, labels map[string]string,
+) bool {
+	return r != nil && r.provenance != nil && r.provenance.deployment != nil &&
+		r.clusterID == clusterID && r.provenance.namespace == namespace && r.provenance.namespaceUID == namespaceUID &&
+		*r.provenance.deployment == deployment && maps.Equal(r.provenance.matchLabels, labels)
+}
+
+// ProvePodCollectionUnchanged uses the same Kubernetes origin, credential and
+// selection as Observe. Call only with LIST versions from a monotonic API.
+func (r *RoutedDeploymentReader) ProvePodCollectionUnchanged(ctx context.Context, from, through ResourceVersion) error {
+	if r == nil || r.provenance == nil {
+		return ErrInvalidConfig
+	}
+	scope := r.provenance
+	endpoint := scope.origin
+	endpoint.Path = scope.coreNamespacePath() + "/pods"
+	reader := Reader{endpoint: endpoint, http: scope.http, matchLabels: scope.matchLabels, namespace: scope.namespace,
+		selector: r.selector, credentials: scope.credentials, timeout: scope.timeout}
+	return reader.ProvePodCollectionUnchanged(ctx, from, through)
+}
+
+func matchesOrdinaryTemplate(observed, rendered json.RawMessage) bool {
+	actual, err := normalizedOrdinaryTemplate(observed)
+	if err != nil {
+		return false
+	}
+	sealed, err := normalizedOrdinaryTemplate(rendered)
+	return err == nil && reflect.DeepEqual(actual, sealed)
+}
+
+// Ignore only the defaults known to be introduced on a Kubernetes Deployment
+// PodTemplateSpec. Other API or admission mutations must be approved explicitly.
+func normalizedOrdinaryTemplate(raw json.RawMessage) (map[string]any, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var template map[string]any
+	if err := decoder.Decode(&template); err != nil {
+		return nil, err
+	}
+	metadata, _ := template["metadata"].(map[string]any)
+	if metadata["creationTimestamp"] == nil {
+		delete(metadata, "creationTimestamp")
+	}
+	pod, _ := template["spec"].(map[string]any)
+	if account, valid := pod["serviceAccountName"].(string); valid && pod["serviceAccount"] == account {
+		delete(pod, "serviceAccount")
+	}
+	dropOrdinaryDefaults(pod, map[string]any{
+		"dnsPolicy": "ClusterFirst", "restartPolicy": "Always", "schedulerName": "default-scheduler",
+		"terminationGracePeriodSeconds": json.Number("30"),
+	})
+	for _, key := range []string{"containers", "initContainers"} {
+		containers, _ := pod[key].([]any)
+		for _, item := range containers {
+			container, _ := item.(map[string]any)
+			dropOrdinaryDefaults(container, map[string]any{
+				"imagePullPolicy": "IfNotPresent", "resources": map[string]any{},
+				"terminationMessagePath": "/dev/termination-log", "terminationMessagePolicy": "File",
+			})
+			probe, _ := container["readinessProbe"].(map[string]any)
+			dropOrdinaryDefaults(probe, map[string]any{"successThreshold": json.Number("1")})
+		}
+	}
+	volumes, _ := pod["volumes"].([]any)
+	for _, item := range volumes {
+		volume, _ := item.(map[string]any)
+		projected, _ := volume["projected"].(map[string]any)
+		dropOrdinaryDefaults(projected, map[string]any{"defaultMode": json.Number("420")})
+	}
+	return template, nil
+}
+
+func dropOrdinaryDefaults(fields, defaults map[string]any) {
+	for key, value := range defaults {
+		if reflect.DeepEqual(fields[key], value) {
+			delete(fields, key)
+		}
+	}
+}
+
+func (proof OrdinaryDeploymentProof) verifyPod(raw json.RawMessage) (string, error) {
+	// PodList items can elide TypeMeta. The enclosing typed LIST and pod.decode
+	// already established the type and checked any explicit type fields.
+	fields := map[string]json.RawMessage{"kind": json.RawMessage(`"Pod"`), "apiVersion": json.RawMessage(`"v1"`)}
+	if err := readMembers(raw, func(key string, value json.RawMessage) error {
+		if key != "kind" && key != "apiVersion" {
+			// readMembers reuses its decode buffer for the next field.
+			fields[key] = bytes.Clone(value)
+		}
+		return nil
+	}); err != nil {
+		return "", err
+	}
+	pod, err := json.Marshal(fields)
+	if err != nil {
+		return "", ErrInvalidResponse
+	}
+	digest, err := podshape.Persisted(pod)
+	if err != nil || proof.VerifyPod(pod) != nil {
+		return "", ErrPodShapeMismatch
+	}
+	return digest, nil
+}
+
+func (r *RoutedDeploymentReader) readOrdinaryNodes(ctx context.Context, credential string, pods []RoutedDeploymentPod) error {
+	nodes := make(map[string]UID)
+	for i := range pods {
+		pod := &pods[i]
+		if nodes[pod.NodeName] == "" {
+			node, err := r.provenance.readCoreIdentity(ctx, credential, "/api/v1/nodes/"+pod.NodeName, "Node")
+			if err != nil {
+				return err
+			}
+			if node.name != pod.NodeName || node.namespace != "" || node.deletionTimestamp != nil {
+				return ErrPodProvenanceMismatch
+			}
+			nodes[pod.NodeName] = node.uid
+		}
+		pod.NodeUID = nodes[pod.NodeName]
+	}
+	return nil
+}
+
+// VerifyPod checks the probe declaration against the sealed plan. A worker
+// that omitted its probe uses the kubelet's regular Running and Ready
+// semantics. Both forms still require successful sealed init attempts.
+func ordinaryPodReady(raw json.RawMessage, pod Pod, app ContainerStatus, allowUnprobedWorker bool) bool {
+	var persisted struct {
+		Spec struct {
+			RestartPolicy  string
+			InitContainers []routedContainer
+			Containers     []struct {
+				ReadinessProbe *struct {
+					HTTPGet *struct {
+						Path, Scheme string
+						Port         int32
+					}
+				}
+			}
+		}
+	}
+	if json.Unmarshal(raw, &persisted) != nil || len(persisted.Spec.Containers) != 1 ||
+		(persisted.Spec.RestartPolicy != "" && persisted.Spec.RestartPolicy != "Always") ||
+		len(pod.ContainerStatuses) != 1 || len(persisted.Spec.InitContainers) == 0 ||
+		len(persisted.Spec.InitContainers) != len(pod.InitContainerStatuses) ||
+		!validOrdinaryContainerID(app.ContainerID) {
+		return false
+	}
+	readiness := persisted.Spec.Containers[0].ReadinessProbe
+	if readiness == nil && !allowUnprobedWorker {
+		return false
+	}
+	if readiness != nil {
+		probe := readiness.HTTPGet
+		if probe == nil || !strings.HasPrefix(probe.Path, "/") || probe.Port < 1 || probe.Port > 65535 || probe.Scheme != "HTTP" {
+			return false
+		}
+	}
+	for _, init := range persisted.Spec.InitContainers {
+		index := slices.IndexFunc(pod.InitContainerStatuses, func(status ContainerStatus) bool { return status.Name == init.Name })
+		if index == -1 || !ordinaryInitSucceeded(init, pod.InitContainerStatuses[index], app) {
+			return false
+		}
+	}
+	return true
+}
+
+func ordinaryInitSucceeded(init routedContainer, status, app ContainerStatus) bool {
+	if _, err := spec.ParseImage(init.Image); err != nil || status.Image != init.Image ||
+		strings.TrimPrefix(status.ImageID, "docker-pullable://") != init.Image ||
+		status.State != ContainerTerminated || !validOrdinaryContainerID(status.ContainerID) || status.ContainerID == app.ContainerID {
+		return false
+	}
+	exit := status.Termination
+	return exit != nil && exit.ExitCode != nil && *exit.ExitCode == 0 && exit.ContainerID == status.ContainerID &&
+		exit.StartedAt != nil && !exit.StartedAt.IsZero() && exit.FinishedAt != nil &&
+		!exit.FinishedAt.Before(*exit.StartedAt) && !app.RunningSince.Before(*exit.FinishedAt)
+}
+
+func validOrdinaryContainerID(value string) bool {
+	scheme, opaque, found := strings.Cut(value, "://")
+	return found && dnsLabel.MatchString(scheme) && visibleASCII(opaque, 512)
+}

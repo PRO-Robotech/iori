@@ -1,0 +1,116 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package dborderowner
+
+import (
+	"context"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/PRO-Robotech/iori/internal/store"
+)
+
+// QualificationOrder is a single snapshot of admission and both effect fences.
+type QualificationOrder struct {
+	Accepted AcceptedOrder
+	Frozen   bool
+	Closed   bool
+}
+
+// QualificationReader exposes read-only state for a single enrolled Environment.
+type QualificationReader struct{ registry *Store }
+
+func OpenQualificationReader(ctx context.Context, database *pgxpool.Config, scope Scope, wal store.WALAuthority) (*QualificationReader, error) {
+	if !scope.valid() {
+		return nil, ErrInvalid
+	}
+	registry, err := openRegistry(ctx, database, Config{Scope: scope}, wal, func(ctx context.Context, conn *pgx.Conn) error {
+		return checkQualificationRole(ctx, conn, scope)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &QualificationReader{registry: registry}, nil
+}
+
+func (r *QualificationReader) Close() { r.registry.Close() }
+
+// Read confirms a repeatable-read, read-only snapshot against the WAL authority.
+// In particular, an unavailable or misconfigured fence cannot look open.
+func (r *QualificationReader) Read(ctx context.Context, order EffectOrder) (QualificationOrder, error) {
+	if r == nil || r.registry == nil || !order.valid() {
+		return QualificationOrder{}, ErrInvalid
+	}
+	s := r.registry
+	if err := s.authorize(order.Key); err != nil {
+		return QualificationOrder{}, err
+	}
+	return transact(ctx, s, pgx.ReadOnly, func(tx pgx.Tx) (QualificationOrder, error) {
+		if err := checkQualificationRole(ctx, tx, s.config.Scope); err != nil {
+			return QualificationOrder{}, err
+		}
+		accepted, err := findEffectOrder(ctx, tx, order)
+		if err != nil {
+			return QualificationOrder{}, err
+		}
+		const query = `SELECT EXISTS (SELECT FROM iori_db_order.effect_plans WHERE ` + attemptPredicate + `),
+			EXISTS (SELECT FROM iori_db_order.effect_closures WHERE ` + attemptPredicate + `)`
+		result := QualificationOrder{Accepted: accepted}
+		if err := tx.QueryRow(ctx, query, attemptArgs(accepted)...).Scan(&result.Frozen, &result.Closed); err != nil {
+			return QualificationOrder{}, ErrUnavailable
+		}
+		return result, nil
+	})
+}
+
+const qualificationPolicy = `p.polname = 'scoped_qualification' AND p.polcmd = 'r'
+	AND p.polroles = ARRAY[pg_catalog.to_regrole('iori_db_order_qualification')::oid] AND p.polwithcheck IS NULL`
+
+type qualificationQueryer interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func checkQualificationRole(ctx context.Context, db qualificationQueryer, scope Scope) error {
+	const query = `SELECT current_user = session_user
+		AND pg_catalog.pg_has_role(session_user, 'iori_db_order_qualification', 'USAGE')
+		AND pg_catalog.has_schema_privilege(session_user, 'iori_db_order', 'USAGE')
+		AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
+		AND iori_db_order.scope_matches($1,$2,$3,$4,$5)
+		AND NOT EXISTS (SELECT FROM pg_catalog.pg_roles AS role
+			WHERE pg_catalog.pg_has_role(session_user, role.oid, 'MEMBER')
+			AND (role.rolsuper OR role.rolbypassrls OR role.rolcreaterole OR role.rolcreatedb OR role.rolreplication
+				OR role.rolname IN ('pg_database_owner','pg_read_all_data','pg_write_all_data','pg_read_server_files',
+					'pg_write_server_files','pg_execute_server_program','iori_db_order_runtime','iori_db_order_effect_runtime',
+					'iori_db_order_metadata')
+				OR pg_catalog.has_schema_privilege(role.oid, 'iori_db_order', 'CREATE')
+				OR EXISTS (SELECT FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace
+					WHERE ns.nspname = 'iori_db_order' AND rel.relkind IN ('r','p','v','m','f')
+					AND (role.oid = rel.relowner OR pg_catalog.has_table_privilege(role.oid, rel.oid, 'DELETE, TRUNCATE, TRIGGER')
+						OR pg_catalog.has_any_column_privilege(role.oid, rel.oid, 'INSERT, UPDATE')
+						OR (rel.relname NOT IN ('orders','effect_plans','effect_closures')
+							AND pg_catalog.has_any_column_privilege(role.oid, rel.oid, 'SELECT'))
+						OR (rel.relname IN ('effect_plans','effect_closures') AND EXISTS (SELECT FROM pg_catalog.pg_attribute AS a
+							WHERE a.attrelid = rel.oid AND a.attnum > 0 AND NOT a.attisdropped
+							AND a.attname NOT IN ('installation_id','account_id','project_id','application_id','environment_id','attempt_id')
+							AND pg_catalog.has_column_privilege(role.oid, rel.oid, a.attnum, 'SELECT')))))))
+		AND (SELECT count(*) = 3 AND bool_and(r.relkind = 'r' AND r.relpersistence = 'p'
+			AND r.relrowsecurity AND r.relforcerowsecurity
+			AND (SELECT count(*) FILTER (WHERE ` + qualificationPolicy + ` AND p.polpermissive
+				AND pg_catalog.pg_get_expr(p.polqual, p.polrelid) =
+					'iori_db_order.scope_matches(installation_id, account_id, project_id, application_id, environment_id)') = 1
+				FROM pg_catalog.pg_policy AS p WHERE p.polrelid = r.oid)
+			AND NOT EXISTS (SELECT FROM pg_catalog.pg_policy AS p WHERE p.polrelid = r.oid
+				AND NOT (` + qualificationPolicy + `)
+				AND EXISTS (SELECT FROM pg_catalog.unnest(p.polroles) AS policy_role(oid)
+					WHERE CASE WHEN policy_role.oid = 0 THEN true
+						ELSE pg_catalog.pg_has_role(session_user, policy_role.oid, 'USAGE') END)))
+			FROM pg_catalog.pg_class AS r JOIN pg_catalog.pg_namespace AS n ON n.oid = r.relnamespace
+			WHERE n.nspname = 'iori_db_order' AND r.relname IN ('orders','effect_plans','effect_closures'))`
+	var allowed bool
+	if err := db.QueryRow(ctx, query, scopeArgs(scope)...).Scan(&allowed); err != nil || !allowed {
+		return ErrUnavailable
+	}
+	return nil
+}

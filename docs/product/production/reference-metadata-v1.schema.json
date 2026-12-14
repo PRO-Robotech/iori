@@ -1,0 +1,159 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Iori v1 D5 reference metadata packets",
+  "oneOf": [
+    {"$ref": "#/$defs/routeRequest"},
+    {"$ref": "#/$defs/routeResponse"},
+    {"$ref": "#/$defs/databaseRequest"},
+    {"$ref": "#/$defs/databaseResponse"}
+  ],
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$"},
+    "itemId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{43}$"},
+    "componentId": {"type": "string", "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"},
+    "address": {
+      "type": "object",
+      "required": ["accountId", "projectId", "applicationId", "environmentId"],
+      "additionalProperties": false,
+      "properties": {
+        "accountId": {"$ref": "#/$defs/id"},
+        "projectId": {"$ref": "#/$defs/id"},
+        "applicationId": {"type": "string", "pattern": "^iap-[0-9a-hjkmnp-tv-z]{17}$"},
+        "environmentId": {"type": "string", "pattern": "^ien-[0-9a-hjkmnp-tv-z]{17}$"}
+      }
+    },
+    "actor": {
+      "type": "object",
+      "required": ["subjectId", "clientId", "accountId", "acrLevel", "expiresAt"],
+      "additionalProperties": false,
+      "properties": {
+        "subjectId": {"type": "string", "pattern": "^(user|service_account):[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$"},
+        "clientId": {"$ref": "#/$defs/id"},
+        "accountId": {"anyOf": [{"const": ""}, {"$ref": "#/$defs/id"}]},
+        "acrLevel": {"type": "integer"},
+        "expiresAt": {"type": "string", "format": "date-time", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"}
+      },
+      "if": {"properties": {"subjectId": {"pattern": "^service_account:"}}},
+      "then": {"properties": {"accountId": {"$ref": "#/$defs/id"}, "acrLevel": {"const": 0}}},
+      "else": {"properties": {"acrLevel": {"minimum": 1, "maximum": 3}}}
+    },
+    "scope": {
+      "type": "object",
+      "required": ["installationId", "address", "rpc", "actor"],
+      "additionalProperties": false,
+      "properties": {
+        "installationId": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+        "address": {"$ref": "#/$defs/address"},
+        "rpc": {
+          "enum": [
+            "/kacho.cloud.iori.v1.EnvironmentService/ValidateSpec",
+            "/kacho.cloud.iori.v1.EnvironmentService/ReplaceSpec"
+          ]
+        },
+        "actor": {"$ref": "#/$defs/actor"}
+      }
+    },
+    "envelope": {
+      "type": "object",
+      "required": ["version", "requestId", "scope", "items"],
+      "additionalProperties": false,
+      "properties": {
+        "version": {"const": 1},
+        "requestId": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},
+        "scope": {"$ref": "#/$defs/scope"},
+        "items": {"type": "array", "minItems": 1, "maxItems": 1024}
+      }
+    },
+    "routeSelector": {
+      "type": "object",
+      "required": ["componentId", "routeId", "routeVersion"],
+      "additionalProperties": false,
+      "properties": {
+        "componentId": {"$ref": "#/$defs/componentId"},
+        "routeId": {"$ref": "#/$defs/id"},
+        "routeVersion": {"$ref": "#/$defs/id"}
+      }
+    },
+    "databaseSelector": {
+      "type": "object",
+      "required": ["componentId", "kind", "envName", "sourceId", "version", "key"],
+      "additionalProperties": false,
+      "properties": {
+        "componentId": {"$ref": "#/$defs/componentId"},
+        "kind": {"const": "database"},
+        "envName": {"type": "string", "pattern": "^[A-Z_][A-Z0-9_]{0,63}$"},
+        "sourceId": {"$ref": "#/$defs/id"},
+        "version": {"$ref": "#/$defs/id"},
+        "key": {"$ref": "#/$defs/id"}
+      }
+    },
+    "routeItem": {
+      "type": "object",
+      "required": ["itemId", "selector"],
+      "additionalProperties": false,
+      "properties": {
+        "itemId": {"$ref": "#/$defs/itemId"},
+        "selector": {"$ref": "#/$defs/routeSelector"}
+      }
+    },
+    "databaseItem": {
+      "type": "object",
+      "required": ["itemId", "selector"],
+      "additionalProperties": false,
+      "properties": {
+        "itemId": {"$ref": "#/$defs/itemId"},
+        "selector": {"$ref": "#/$defs/databaseSelector"}
+      }
+    },
+    "outcome": {"enum": ["confirmed", "missing_or_mismatch", "actor_unauthenticated", "unavailable"]},
+    "routeResult": {
+      "type": "object",
+      "required": ["itemId", "selector", "result"],
+      "additionalProperties": false,
+      "properties": {
+        "itemId": {"$ref": "#/$defs/itemId"},
+        "selector": {"$ref": "#/$defs/routeSelector"},
+        "result": {"$ref": "#/$defs/outcome"},
+        "https": {"type": "boolean"},
+        "webCompatible": {"type": "boolean"}
+      },
+      "if": {"properties": {"result": {"const": "confirmed"}}},
+      "then": {"required": ["https", "webCompatible"]},
+      "else": {"not": {"anyOf": [{"required": ["https"]}, {"required": ["webCompatible"]}]}}
+    },
+    "databaseResult": {
+      "type": "object",
+      "required": ["itemId", "selector", "result"],
+      "additionalProperties": false,
+      "properties": {
+        "itemId": {"$ref": "#/$defs/itemId"},
+        "selector": {"$ref": "#/$defs/databaseSelector"},
+        "result": {"$ref": "#/$defs/outcome"}
+      }
+    },
+    "routeRequest": {
+      "allOf": [
+        {"$ref": "#/$defs/envelope"},
+        {"properties": {"items": {"maxItems": 32, "items": {"$ref": "#/$defs/routeItem"}}}}
+      ]
+    },
+    "routeResponse": {
+      "allOf": [
+        {"$ref": "#/$defs/envelope"},
+        {"properties": {"items": {"maxItems": 32, "items": {"$ref": "#/$defs/routeResult"}}}}
+      ]
+    },
+    "databaseRequest": {
+      "allOf": [
+        {"$ref": "#/$defs/envelope"},
+        {"properties": {"items": {"items": {"$ref": "#/$defs/databaseItem"}}}}
+      ]
+    },
+    "databaseResponse": {
+      "allOf": [
+        {"$ref": "#/$defs/envelope"},
+        {"properties": {"items": {"items": {"$ref": "#/$defs/databaseResult"}}}}
+      ]
+    }
+  }
+}

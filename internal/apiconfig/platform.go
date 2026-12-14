@@ -1,0 +1,261 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/PRO-Robotech/iori/internal/apiruntime"
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/registry"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/walauthority"
+)
+
+type PlatformConfig struct {
+	WAL        WALConfig       `json:"wal"`
+	Registry   RegistryConfig  `json:"registry"`
+	Evidence   EvidenceConfig  `json:"evidence"`
+	References ReferenceConfig `json:"references"`
+	Vault      VaultConfig     `json:"vault"`
+	Placement  PlacementConfig `json:"placement"`
+}
+
+type ReadOwner struct {
+	Origin  string `json:"origin"`
+	PeerURI string `json:"peerUri"`
+	TLS     MTLS   `json:"tls"`
+}
+
+type WALConfig struct {
+	Owner   ReadOwner `json:"owner"`
+	Timeout Duration  `json:"timeout"`
+}
+
+type ReferenceConfig struct {
+	Routes    ReferenceOwner `json:"routes"`
+	Databases ReferenceOwner `json:"databases"`
+}
+
+type ReferenceOwner struct {
+	Owner   ReadOwner `json:"owner"`
+	Timeout Duration  `json:"timeout"`
+}
+
+func (c Config) loadReferenceOwners() (*apiruntime.ReferenceOwners, error) {
+	routes, err := c.Platform.References.Routes.load()
+	if err != nil {
+		return nil, fmt.Errorf("load route metadata owner TLS: %w", err)
+	}
+	databases, err := c.Platform.References.Databases.load()
+	if err != nil {
+		return nil, fmt.Errorf("load database metadata owner TLS: %w", err)
+	}
+	return &apiruntime.ReferenceOwners{InstallationID: c.InstallationID, Routes: routes, Databases: databases}, nil
+}
+
+func (o ReferenceOwner) load() (ownerhttp.Config, error) {
+	trust, err := o.Owner.TLS.Load()
+	if err != nil {
+		return ownerhttp.Config{}, err
+	}
+	return ownerhttp.Config{Origin: o.Owner.Origin, PeerURI: o.Owner.PeerURI,
+		ClientCertificate: trust.Certificates[0], RootCAs: trust.RootCAs, Timeout: o.Timeout.Value()}, nil
+}
+
+type RegistryConfig struct {
+	Timeout             Duration                   `json:"timeout"`
+	Registries          map[string]RegistryOwner   `json:"registries"`
+	Profiles            map[string]PlatformProfile `json:"profiles"`
+	DefaultProfileID    string                     `json:"defaultProfileId"`
+	EnvironmentProfiles []EnvironmentProfile       `json:"environmentProfiles"`
+}
+
+type RegistryOwner struct {
+	ID       string `json:"id"`
+	Endpoint string `json:"endpoint"`
+	PeerURI  string `json:"peerUri"`
+	TLS      MTLS   `json:"tls"`
+}
+
+type PlatformProfile struct {
+	Platforms          []string            `json:"platforms"`
+	TrustedBuild       *TrustedBuildPolicy `json:"trustedBuild,omitempty"`
+	TrustedBuildDigest string              `json:"trustedBuildDigest,omitempty"`
+}
+
+type TrustedBuildPolicy struct {
+	ID       string `json:"id"`
+	Revision string `json:"revision"`
+}
+
+type EnvironmentProfile struct {
+	AccountID     string `json:"accountId"`
+	ProjectID     string `json:"projectId"`
+	ApplicationID string `json:"applicationId"`
+	EnvironmentID string `json:"environmentId"`
+	ProfileID     string `json:"profileId"`
+}
+
+type EvidenceConfig struct {
+	Owners             map[string]ReadOwner             `json:"owners"`
+	Targets            []EvidenceTarget                 `json:"targets"`
+	Timeout            Duration                         `json:"timeout"`
+	ParallelOwners     int                              `json:"parallelOwners"`
+	KubernetesReadback []kubernetesStatusReadbackConfig `json:"kubernetesReadback,omitempty"`
+}
+
+type PlacementConfig struct {
+	Owner   ReadOwner             `json:"owner"`
+	Timeout Duration              `json:"timeout"`
+	Fixed   *FixedPlacementConfig `json:"fixed,omitempty"`
+}
+
+type EvidenceTarget struct {
+	Kind              string `json:"kind"`
+	TargetID          string `json:"targetId"`
+	OwnerID           string `json:"ownerId"`
+	RetirementOwnerID string `json:"retirementOwnerId,omitempty"`
+}
+
+// LoadWAL constructs the independent WAL authority for this installation.
+func (c Config) LoadWAL() (*walauthority.Client, error) {
+	return c.Platform.WAL.load(c.InstallationID)
+}
+
+func (w WALConfig) load(installationID string) (*walauthority.Client, error) {
+	trust, err := w.Owner.TLS.Load()
+	if err != nil {
+		return nil, fmt.Errorf("load WAL authority TLS: %w", err)
+	}
+	return walauthority.New(walauthority.Config{
+		InstallationID: installationID, Origin: w.Owner.Origin, PeerURI: w.Owner.PeerURI,
+		ClientCertificate: trust.Certificates[0], RootCAs: trust.RootCAs, Timeout: w.Timeout.Value(),
+	})
+}
+
+// LoadRegistry builds the metadata client with the installed environment profiles.
+func (c Config) LoadRegistry() (*registry.Client, error) {
+	r := c.Platform.Registry
+	config := registry.Config{
+		InstallationID: c.InstallationID, Timeout: r.Timeout.Value(), DefaultProfileID: r.DefaultProfileID,
+		Registries:          make(map[string]registry.RegistryConfig, len(r.Registries)),
+		Profiles:            make(map[string]registry.PlatformProfile, len(r.Profiles)),
+		EnvironmentProfiles: make(map[store.Address]string, len(r.EnvironmentProfiles)),
+	}
+	for host, owner := range r.Registries {
+		if !ownerhttp.ValidPeerURI(owner.PeerURI) {
+			return nil, errors.New("registry owner requires a canonical peerUri")
+		}
+		trust, err := owner.TLS.Load()
+		if err != nil {
+			return nil, fmt.Errorf("load registry owner TLS: %w", err)
+		}
+		config.Registries[host] = registry.RegistryConfig{ID: owner.ID, Endpoint: owner.Endpoint, PeerURI: owner.PeerURI, TLSConfig: trust}
+	}
+	for id, profile := range r.Profiles {
+		configured := registry.PlatformProfile{Platforms: profile.Platforms, TrustedBuildDigest: profile.TrustedBuildDigest}
+		if profile.TrustedBuild != nil {
+			policy := registry.TrustedBuildPolicy(*profile.TrustedBuild)
+			configured.TrustedBuild = &policy
+		}
+		config.Profiles[id] = configured
+	}
+	for _, env := range r.EnvironmentProfiles {
+		address := store.Address{AccountID: env.AccountID, ProjectID: env.ProjectID,
+			ApplicationID: env.ApplicationID, EnvironmentID: env.EnvironmentID}
+		if _, exists := config.EnvironmentProfiles[address]; exists {
+			return nil, fmt.Errorf("registry profiles contain a duplicate environment address")
+		}
+		config.EnvironmentProfiles[address] = env.ProfileID
+	}
+	return registry.New(config)
+}
+
+// LoadEffectAuthorities pins placement and planning separately from the
+// catalogue of owners that attest individual effects.
+func (c Config) LoadEffectAuthorities(ctx context.Context) (*effectreadback.Client, *effectreadback.AssignmentPlanner, error) {
+	e := c.Platform.Evidence
+	p := c.Platform.Placement
+	if p.Fixed != nil && p.Owner != (ReadOwner{}) {
+		return nil, nil, errors.New("configure exactly one placement authority")
+	}
+	config := effectreadback.Config{
+		InstallationID: c.InstallationID, Timeout: e.Timeout.Value(), ParallelOwners: e.ParallelOwners,
+		Owners:  make([]effectreadback.OwnerConfig, 0, len(e.Owners)),
+		Targets: make([]effectreadback.TargetBinding, 0, len(e.Targets)),
+	}
+	for id, owner := range e.Owners {
+		trust, err := owner.TLS.Load()
+		if err != nil {
+			return nil, nil, fmt.Errorf("load effect owner TLS: %w", err)
+		}
+		config.Owners = append(config.Owners, effectreadback.OwnerConfig{
+			ID: id, Origin: owner.Origin, PeerURI: owner.PeerURI,
+			ClientCertificate: trust.Certificates[0], RootCAs: trust.RootCAs,
+		})
+	}
+	proofTargets := make(map[store.FenceTarget]struct{})
+	for _, key := range c.Runtime.AssignmentProof.Keys {
+		for _, scope := range key.Scopes {
+			proofTargets[store.FenceTarget{Kind: scope.Kind, TargetID: scope.TargetID}] = struct{}{}
+		}
+	}
+	catalogue := make([]store.FenceTarget, 0, len(e.Targets))
+	for _, entry := range e.Targets {
+		target := store.FenceTarget{Kind: entry.Kind, TargetID: entry.TargetID}
+		config.Targets = append(config.Targets, effectreadback.TargetBinding{
+			Target: target, OwnerID: entry.OwnerID,
+		})
+		if entry.RetirementOwnerID != "" {
+			config.RetirementTargets = append(config.RetirementTargets, effectreadback.TargetBinding{
+				Target: target, OwnerID: entry.RetirementOwnerID,
+			})
+		}
+		if _, hasProof := proofTargets[target]; hasProof {
+			catalogue = append(catalogue, target)
+		}
+	}
+	resolver, planner, err := p.openAuthorities(ctx, c.InstallationID, catalogue, e.Owners)
+	if err != nil {
+		return nil, nil, err
+	}
+	reader, err := effectreadback.New(config, resolver)
+	if err != nil {
+		return nil, nil, err
+	}
+	return reader, planner, nil
+}
+
+func (p PlacementConfig) openAuthorities(ctx context.Context, installation string, catalogue []store.FenceTarget,
+	effectOwners map[string]ReadOwner) (*effectreadback.PlacementClient, *effectreadback.AssignmentPlanner, error) {
+	if p.Fixed != nil {
+		return p.Fixed.open(ctx, installation, p.Timeout.Value(), catalogue)
+	}
+	for _, owner := range effectOwners {
+		if owner.PeerURI == p.Owner.PeerURI {
+			return nil, nil, errors.New("placement and effect read-back require distinct owner identities")
+		}
+	}
+	placementTLS, err := p.Owner.TLS.Load()
+	if err != nil {
+		return nil, nil, fmt.Errorf("load placement owner TLS: %w", err)
+	}
+	placement := ownerhttp.Config{
+		Origin: p.Owner.Origin, PeerURI: p.Owner.PeerURI, Timeout: p.Timeout.Value(),
+		ClientCertificate: placementTLS.Certificates[0], RootCAs: placementTLS.RootCAs,
+	}
+	resolver, err := effectreadback.NewPlacement(installation, placement)
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure placement owner: %w", err)
+	}
+	planner, err := effectreadback.NewAssignmentPlanner(installation, placement, catalogue)
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure assignment planner: %w", err)
+	}
+	return resolver, planner, nil
+}

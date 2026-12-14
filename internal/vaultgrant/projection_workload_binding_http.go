@@ -1,0 +1,138 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package vaultgrant
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"net/http"
+
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+)
+
+// RuntimeBindingPath checks exact workload bindings at the private Iori owner.
+const RuntimeBindingPath = "/v1/check-workload-vault-bindings"
+
+const (
+	maxRuntimeBindingRequest  = 32 << 10
+	maxRuntimeBindingResponse = 2 << 10
+)
+
+type runtimeBindingAccess map[string]map[RuntimeBindingIdentity]struct{}
+
+type runtimeBindingPacket struct {
+	Version int `json:"version"`
+	RuntimeBindingRequest
+}
+
+type runtimeBindingReply struct {
+	Version       int    `json:"version"`
+	AttemptID     string `json:"attemptId"`
+	RequestDigest string `json:"requestDigest"`
+	Result        string `json:"result"`
+}
+
+func configuredRuntimeBindings(peers map[string]struct{}, projects map[RoleProject]struct{}, enrollments []RuntimeBindingEnrollment,
+) (runtimeBindingAccess, bool) {
+	access := make(runtimeBindingAccess)
+	seen := make(map[RuntimeBindingIdentity]struct{}, len(enrollments))
+	for _, enrollment := range enrollments {
+		identity := enrollment.Identity
+		_, allowed := projects[RoleProject{AccountID: identity.AccountID, ProjectID: identity.ProjectID}]
+		if _, duplicate := seen[identity]; duplicate || !allowed || !identity.valid() || len(enrollment.CallerURIs) == 0 {
+			return nil, false
+		}
+		seen[identity] = struct{}{}
+		for _, caller := range enrollment.CallerURIs {
+			if _, allowed := peers[caller]; !allowed {
+				return nil, false
+			}
+			if access[caller] == nil {
+				access[caller] = make(map[RuntimeBindingIdentity]struct{})
+			}
+			if _, duplicate := access[caller][identity]; duplicate {
+				return nil, false
+			}
+			access[caller][identity] = struct{}{}
+		}
+	}
+	return access, true
+}
+
+func (h *projectionAuthorityHandler) serveRuntimeBindings(ctx context.Context, w http.ResponseWriter, state *tls.ConnectionState,
+	peer string, raw []byte,
+) {
+	var packet runtimeBindingPacket
+	if !jwsv1.DecodeCanonical(raw, &packet) || packet.Version != projectionAuthorityVersion || !packet.RuntimeBindingRequest.valid() {
+		projectionAuthorityError(w, http.StatusBadRequest)
+		return
+	}
+	if _, allowed := h.workloads[peer][packet.identity()]; !allowed || packet.InstallationID != h.authority.profile.InstallationID ||
+		packet.VaultProfileDigest != h.authority.profile.VaultProfileDigest || packet.Scope.VaultNamespace != h.workloadVaultNamespace {
+		projectionAuthorityError(w, http.StatusForbidden)
+		return
+	}
+	allowed, err := h.authority.authorizeRuntimeBindings(ctx, packet.RuntimeBindingRequest)
+	if errors.Is(err, vaultkv.ErrInvalid) {
+		projectionAuthorityError(w, http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		projectionAuthorityError(w, http.StatusServiceUnavailable)
+		return
+	}
+	result := projectionAuthorityDenied
+	if allowed {
+		result = projectionAuthorityEligible
+	}
+	h.writeReply(ctx, w, state, runtimeBindingReply{
+		Version: packet.Version, AttemptID: packet.AttemptID, RequestDigest: taggedSHA256(raw), Result: result,
+	}, maxRuntimeBindingResponse)
+}
+
+// RuntimeBindingClient obtains a fresh decision for the entire sealed set over
+// the pinned Iori mTLS endpoint.
+type RuntimeBindingClient struct {
+	client *ownerhttp.Client
+}
+
+func NewRuntimeBindingClient(cfg ownerhttp.Config) (*RuntimeBindingClient, error) {
+	client, err := newProjectionAuthorityTransport(cfg, RuntimeBindingPath, maxRuntimeBindingResponse)
+	if err != nil {
+		return nil, err
+	}
+	return &RuntimeBindingClient{client: client}, nil
+}
+
+// AuthorizeRuntimeBindings returns false without error on a definite denial
+// bound to this exact request. Unverifiable decisions return an error.
+func (c *RuntimeBindingClient) AuthorizeRuntimeBindings(ctx context.Context, input RuntimeBindingRequest) (bool, error) {
+	if c == nil || c.client == nil || ctx.Err() != nil {
+		return false, vaultkv.ErrUnavailable
+	}
+	if !input.valid() {
+		return false, vaultkv.ErrInvalid
+	}
+	body, err := projectionAuthorityJSON(runtimeBindingPacket{Version: projectionAuthorityVersion, RuntimeBindingRequest: input})
+	if err != nil {
+		return false, vaultkv.ErrUnavailable
+	}
+	raw, err := c.client.Post(ctx, body)
+	var reply runtimeBindingReply
+	if err != nil || !jwsv1.DecodeCanonical(raw, &reply) || reply.Version != projectionAuthorityVersion ||
+		reply.AttemptID != input.AttemptID || reply.RequestDigest != taggedSHA256(body) || ctx.Err() != nil {
+		return false, vaultkv.ErrUnavailable
+	}
+	switch reply.Result {
+	case projectionAuthorityEligible:
+		return true, nil
+	case projectionAuthorityDenied:
+		return false, nil
+	default:
+		return false, vaultkv.ErrUnavailable
+	}
+}

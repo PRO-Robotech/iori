@@ -1,0 +1,148 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"bytes"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/cliportal"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/ioricred"
+)
+
+type PortalConfig struct {
+	Version     int           `json:"version"`
+	Origin      string        `json:"origin"`
+	APIOrigin   string        `json:"apiOrigin"`
+	APICAFile   string        `json:"apiCaFile,omitempty"`
+	AllowedACRs []string      `json:"allowedAcrs"`
+	HTTPS       HTTPSListener `json:"https"`
+	Kaname      PortalKaname  `json:"kaname"`
+}
+
+type PortalKaname struct {
+	Origin            string                   `json:"origin"`
+	Issuer            string                   `json:"issuer"`
+	Audience          string                   `json:"audience"`
+	ClientID          string                   `json:"clientId"`
+	ClientSecretFile  string                   `json:"clientSecretFile"`
+	OAuthCAFile       string                   `json:"oauthCaFile"`
+	Keys              []ioricred.KeyConfig     `json:"keys"`
+	IntrospectionURL  string                   `json:"introspectionUrl"`
+	IAMAddress        string                   `json:"iamAddress"`
+	InspectionTLS     MTLS                     `json:"inspectionTls"`
+	SessionRevocation *KanameSessionRevocation `json:"sessionRevocation,omitempty"`
+	Timeout           Duration                 `json:"timeout"`
+}
+
+// OpenPortal prepares a standalone HTTPS bridge. It opens no ports until the
+// caller starts the server and uses only the configured human Kaname client.
+func OpenPortal(path string) (*http.Server, func() error, error) {
+	raw, err := readMaterial(path, maxConfigSize, false)
+	if err != nil {
+		return nil, nil, errors.New("could not read trusted CLI portal configuration")
+	}
+	defer clear(raw)
+	var cfg PortalConfig
+	if err := decodeStrictJSON(raw, &cfg, "CLI portal configuration"); err != nil {
+		return nil, nil, err
+	}
+	if cfg.Version != 1 || !exactHTTPSOrigin(cfg.Origin) || !exactHTTPSOrigin(cfg.APIOrigin) {
+		return nil, nil, errors.New("CLI portal configuration requires version 1 and exact portal and API origins")
+	}
+	host, port, err := net.SplitHostPort(cfg.HTTPS.Address)
+	number, invalidPort := strconv.ParseUint(port, 10, 16)
+	if err != nil || invalidPort != nil || number == 0 || strings.ContainsAny(host, " \t\r\n/?#@") {
+		return nil, nil, errors.New("CLI portal HTTPS requires an explicit TCP address and port")
+	}
+	certificate, err := loadKeyPair(cfg.HTTPS.CertificateFile, cfg.HTTPS.KeyFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	var apiRoots *x509.CertPool
+	if cfg.APICAFile != "" {
+		apiRoots, err = LoadRoots(cfg.APICAFile)
+		if err != nil {
+			return nil, nil, errors.New("could not load trusted Iori API CA bundle")
+		}
+	}
+	store, err := cliportal.NewSessionStore(cliportal.SessionConfig{
+		PortalOrigin: cfg.Origin, APIOrigins: []string{cfg.APIOrigin}, AllowedACRs: cfg.AllowedACRs,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	kaname, err := cfg.Kaname.open(cfg.Origin + cliportal.KanameOAuthCallbackPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	handler, err := cliportal.NewHandler(cfg.Origin, store, kaname, cfg.APIOrigin, apiRoots)
+	if err != nil {
+		_ = kaname.Close()
+		return nil, nil, err
+	}
+	return &http.Server{
+			Addr: cfg.HTTPS.Address, Handler: handler,
+			TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{certificate}},
+			ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 25 * time.Second,
+			IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
+			ErrorLog: log.New(io.Discard, "", 0),
+		}, func() error {
+			handler.CloseIdleConnections()
+			return kaname.Close()
+		}, nil
+}
+
+func (c PortalKaname) open(redirectURI string) (*cliportal.Kaname, error) {
+	secret, err := readMaterial(c.ClientSecretFile, 4<<10, true)
+	if err != nil {
+		return nil, errors.New("could not read trusted Kaname OAuth client secret")
+	}
+	defer clear(secret)
+	value := bytes.TrimSuffix(bytes.TrimSuffix(secret, []byte("\n")), []byte("\r"))
+	if len(value) == 0 || !utf8.Valid(value) || bytes.ContainsAny(value, "\x00\r\n") {
+		return nil, errors.New("Kaname OAuth client secret file must contain one nonempty value")
+	}
+	roots, err := LoadRoots(c.OAuthCAFile)
+	if err != nil {
+		return nil, err
+	}
+	inspectionTLS, err := c.InspectionTLS.Load()
+	if err != nil {
+		return nil, err
+	}
+	admission := access.KanameConfig{
+		IntrospectionURL: c.IntrospectionURL, IAMAddress: c.IAMAddress, Issuer: c.Issuer, Audience: c.Audience,
+		PortalClientID: c.ClientID, Timeout: c.Timeout.Value(), TLSConfig: inspectionTLS,
+	}
+	if err := c.SessionRevocation.configure(&admission); err != nil {
+		return nil, err
+	}
+	return cliportal.NewKaname(cliportal.KanameConfig{
+		Origin: c.Origin, RedirectURI: redirectURI, ClientID: c.ClientID, ClientSecret: string(value),
+		TLSConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}, Timeout: c.Timeout.Value(),
+		TokenProfile: ioricred.Config{
+			Issuer: c.Issuer, Audience: c.Audience, PortalClientID: c.ClientID, Keys: c.Keys,
+			ReadKeyPEM: func(path string, limit int) ([]byte, error) { return readMaterial(path, limit, false) },
+		},
+		LiveAdmission: admission,
+	})
+}
+
+func exactHTTPSOrigin(value string) bool {
+	origin, err := ioriclient.NormalizeOrigin(value)
+	return err == nil && origin == value
+}

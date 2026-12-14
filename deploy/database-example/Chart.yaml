@@ -1,0 +1,6 @@
+apiVersion: v2
+name: iori-database-example
+description: Provision one PostgreSQL database and publish its immutable OpenBao credential outside Iori
+type: application
+version: 0.1.0
+appVersion: "1.31.0"

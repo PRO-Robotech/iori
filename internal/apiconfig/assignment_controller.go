@@ -1,0 +1,444 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/ownercontrol"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/rolloutbridge"
+	"github.com/PRO-Robotech/iori/internal/routeledger"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/pkg/controllerclient"
+)
+
+type assignmentControllerConfig struct {
+	Version        int                               `json:"version"`
+	InstallationID string                            `json:"installationId"`
+	StateDirectory string                            `json:"stateDirectory"`
+	PollInterval   Duration                          `json:"pollInterval"`
+	Timeout        Duration                          `json:"timeout"`
+	Iori           assignmentControllerIori          `json:"iori"`
+	Proofs         AssignmentProof                   `json:"proofs"`
+	Environments   []assignmentControllerEnvironment `json:"environments"`
+}
+
+type assignmentControllerIori struct {
+	ControllerID    string    `json:"controllerId"`
+	AccountID       string    `json:"accountId"`
+	PrivateAudience string    `json:"privateAudience"`
+	BearerFile      string    `json:"bearerFile"`
+	Connection      ReadOwner `json:"connection"`
+}
+
+type assignmentControllerEnvironment struct {
+	Address         fenceproof.Address                   `json:"address"`
+	Owners          []assignmentControllerOwner          `json:"owners"`
+	RoutedBootstrap *assignmentControllerRouted          `json:"routedBootstrap,omitempty"`
+	OrdinaryStatus  []assignmentControllerOrdinaryStatus `json:"ordinaryStatus,omitempty"`
+}
+
+type assignmentControllerOrdinaryStatus struct {
+	ComponentID      string    `json:"componentId"`
+	EvidenceTargetID string    `json:"evidenceTargetId"`
+	ClusterID        string    `json:"clusterId"`
+	NamespaceUID     string    `json:"namespaceUid"`
+	DeploymentUID    string    `json:"deploymentUid"`
+	Observer         ReadOwner `json:"observer"`
+	Readback         ReadOwner `json:"readback"`
+}
+
+type assignmentControllerRouted struct {
+	ComponentID       string                                     `json:"componentId"`
+	RouteTargetID     string                                     `json:"routeTargetId"`
+	RouteID           string                                     `json:"routeId"`
+	RouteVersion      string                                     `json:"routeVersion"`
+	Slots             []assignmentcontroller.RoutedBootstrapSlot `json:"slots"`
+	BootstrapTargetID string                                     `json:"bootstrapTargetId"`
+	Sampler           ReadOwner                                  `json:"sampler"`
+	NativeSampler     *assignmentControllerNativeSampler         `json:"nativeSampler,omitempty"`
+	Status            *assignmentControllerRoutedStatus          `json:"status,omitempty"`
+	Successor         *assignmentControllerRoutedSuccessor       `json:"successor,omitempty"`
+}
+
+type assignmentControllerRoutedSuccessor struct {
+	TargetID      string    `json:"targetId"`
+	Sampler       ReadOwner `json:"sampler"`
+	NativeSampler ReadOwner `json:"nativeSampler"`
+}
+
+type assignmentControllerNativeSampler struct {
+	EvidenceTargetID string    `json:"evidenceTargetId"`
+	Connection       ReadOwner `json:"connection"`
+}
+
+type assignmentControllerRoutedStatus struct {
+	Endpoint          string     `json:"endpoint"`
+	Capture           ReadOwner  `json:"capture"`
+	Readback          ReadOwner  `json:"readback"`
+	SuccessorReadback *ReadOwner `json:"successorReadback,omitempty"`
+}
+
+type assignmentControllerOwner struct {
+	Kind                string    `json:"kind"`
+	TargetID            string    `json:"targetId"`
+	WorkloadComponentID string    `json:"workloadComponentId,omitempty"`
+	JobComponentID      string    `json:"jobComponentId,omitempty"`
+	Control             ReadOwner `json:"control"`
+}
+
+type controllerEndpointPin struct {
+	Target         store.FenceTarget `json:"target"`
+	Origin         string            `json:"origin"`
+	PeerURI        string            `json:"peerUri"`
+	ClientURI      string            `json:"clientUri"`
+	JobComponentID string            `json:"jobComponentId,omitempty"`
+}
+
+// OpenAssignmentController loads the operator's enrollment and starts no
+// reconciliation until the caller polls. The returned function closes both
+// private Iori connections and releases the state directory lock.
+func OpenAssignmentController(path string) (*assignmentcontroller.Controller, time.Duration, func(), error) {
+	raw, err := readMaterial(path, 4<<20, false)
+	if err != nil {
+		return nil, 0, nil, errors.New("could not read trusted assignment controller configuration")
+	}
+	var cfg assignmentControllerConfig
+	if err := decodeStrictJSON(raw, &cfg, "assignment controller configuration"); err != nil {
+		return nil, 0, nil, err
+	}
+	budget := cfg.Timeout.Value()
+	if cfg.Version != 1 || !installationIDPattern.MatchString(cfg.InstallationID) ||
+		!validMaterialPath(cfg.StateDirectory) || !validMaterialPath(cfg.Iori.BearerFile) ||
+		budget <= 0 || budget > 30*time.Second || cfg.PollInterval.Value() < time.Second || cfg.PollInterval.Value() > time.Minute {
+		return nil, 0, nil, errors.New("invalid assignment controller startup configuration")
+	}
+	verifier, err := cfg.Proofs.load()
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	trust, pin, err := loadControllerEndpoint(cfg.Iori.Connection, budget)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	enrollments, err := cfg.loadEnrollments(pin)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	journal, err := assignmentcontroller.OpenJournal(cfg.StateDirectory)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	transport := controllerclient.Config{Origin: trust.Origin, PeerURI: trust.PeerURI,
+		RootCAs: trust.RootCAs, ClientCertificate: trust.ClientCertificate, Timeout: budget,
+		Credential: effectTokenFile(cfg.Iori.BearerFile, false), ControllerID: cfg.Iori.ControllerID,
+		AccountID: cfg.Iori.AccountID, PrivateAudience: cfg.Iori.PrivateAudience}
+	reader, err := controllerclient.OpenReader(transport)
+	if err != nil {
+		_ = journal.Close()
+		return nil, 0, nil, err
+	}
+	reporter, err := controllerclient.OpenReporter(transport)
+	if err != nil {
+		_ = reader.Close()
+		_ = journal.Close()
+		return nil, 0, nil, err
+	}
+	closeAll := func() {
+		_ = reporter.Close()
+		_ = reader.Close()
+		_ = journal.Close()
+	}
+	for i := range enrollments {
+		if enrollments[i].RoutedStatus != nil || len(enrollments[i].OrdinaryStatus) > 0 || slices.ContainsFunc(enrollments[i].Owners, func(owner assignmentcontroller.Owner) bool {
+			return owner.JobComponentID != ""
+		}) {
+			enrollments[i].StatusReporter = reporter
+		}
+		if slices.ContainsFunc(enrollments[i].Owners, func(owner assignmentcontroller.Owner) bool {
+			return owner.OrdinaryWorkloadComponentID != ""
+		}) {
+			enrollments[i].ActiveRevision = journal.ReconcileOrdinaryWorkloads
+			enrollments[i].RecoverWorkloads = journal.RecoverOrdinaryWorkloads
+		}
+	}
+	controller, err := assignmentcontroller.New(reader, reporter, journal, verifier, enrollments)
+	if err != nil {
+		closeAll()
+		return nil, 0, nil, err
+	}
+	return controller, cfg.PollInterval.Value(), closeAll, nil
+}
+
+func (cfg assignmentControllerConfig) loadEnrollments(iori controllerEndpointPin) ([]assignmentcontroller.Enrollment, error) {
+	covered := make(map[store.FenceTarget]bool)
+	for _, key := range cfg.Proofs.Keys {
+		for _, scope := range key.Scopes {
+			if scope.Mechanism == "fenced_at_owner" {
+				covered[store.FenceTarget{Kind: scope.Kind, TargetID: scope.TargetID}] = true
+			}
+		}
+	}
+	identities := map[string]bool{iori.PeerURI: true, iori.ClientURI: true}
+	origins := map[string]bool{iori.Origin: true}
+	result := make([]assignmentcontroller.Enrollment, 0, len(cfg.Environments))
+	for _, env := range cfg.Environments {
+		enrollment := assignmentcontroller.Enrollment{Address: env.Address}
+		pins := make([]controllerEndpointPin, 0, len(env.Owners))
+		for _, owner := range env.Owners {
+			target := store.FenceTarget{Kind: owner.Kind, TargetID: owner.TargetID}
+			if !covered[target] {
+				return nil, errors.New("enrolled target requires a pinned owner proof key")
+			}
+			trust, pin, err := loadControllerEndpoint(owner.Control, cfg.Timeout.Value())
+			if err != nil {
+				return nil, err
+			}
+			if !claimControllerEndpoint(pin, origins, identities) {
+				return nil, errors.New("effect owners require distinct pinned endpoints and mTLS identities")
+			}
+			trust.Path, trust.RequestLimit, trust.ResponseLimit = ownercontrol.Path, 4<<20, 4<<20
+			client, err := ownerhttp.New(trust)
+			if err != nil {
+				return nil, err
+			}
+			scope := ownercontrol.Scope{InstallationID: cfg.InstallationID, ControllerID: cfg.Iori.ControllerID,
+				Address: env.Address, Target: target}
+			enrollment.Owners = append(enrollment.Owners, assignmentcontroller.Owner{Scope: scope, Transport: client,
+				OrdinaryWorkloadComponentID: owner.WorkloadComponentID, JobComponentID: owner.JobComponentID})
+			pin.Target, pin.JobComponentID = target, owner.JobComponentID
+			pins = append(pins, pin)
+		}
+		slices.SortFunc(pins, func(a, b controllerEndpointPin) int { return store.CompareFenceTargets(a.Target, b.Target) })
+		binding, err := json.Marshal(struct {
+			OwnerControlVersion                                      int
+			InstallationID, ControllerID, AccountID, PrivateAudience string
+			Address                                                  fenceproof.Address
+			Iori                                                     controllerEndpointPin
+			Owners                                                   []controllerEndpointPin
+		}{ownercontrol.Version, cfg.InstallationID, cfg.Iori.ControllerID, cfg.Iori.AccountID, cfg.Iori.PrivateAudience, env.Address, iori, pins})
+		if err != nil {
+			return nil, err
+		}
+		enrollment.Binding = fmt.Sprintf("sha256:%x", sha256.Sum256(binding))
+		enrollment.OrdinaryStatus, err = cfg.loadOrdinaryStatus(env, origins, identities)
+		if err != nil {
+			return nil, err
+		}
+		if routed := env.RoutedBootstrap; routed != nil {
+			if (routed.Status != nil || routed.Successor != nil) && routed.NativeSampler == nil {
+				return nil, errors.New("routed status and successor profiles require a pinned native workload sampler")
+			}
+			trust, pin, err := loadControllerEndpoint(routed.Sampler, min(cfg.Timeout.Value(), 3*time.Second))
+			if err != nil {
+				return nil, err
+			}
+			if !claimControllerEndpoint(pin, origins, identities) {
+				return nil, errors.New("routed sampler requires a distinct pinned endpoint and mTLS identities")
+			}
+			sampler, err := rolloutbridge.NewSampleClient(trust)
+			if err != nil {
+				return nil, err
+			}
+			encoded, err := json.Marshal(pin)
+			if err != nil {
+				return nil, err
+			}
+			bootstrap := &assignmentcontroller.RoutedBootstrap{
+				RoutedBootstrapSettings: assignmentcontroller.RoutedBootstrapSettings{ComponentID: routed.ComponentID,
+					RouteTargetID: routed.RouteTargetID, RouteID: routed.RouteID, RouteVersion: routed.RouteVersion,
+					Slots: routed.Slots, BootstrapTargetID: routed.BootstrapTargetID},
+				Sampler: sampler, SamplerBinding: fmt.Sprintf("sha256:%x", sha256.Sum256(encoded)),
+			}
+			if native := routed.NativeSampler; native != nil {
+				evidence := store.FenceTarget{Kind: "workloads", TargetID: native.EvidenceTargetID}
+				if !slices.ContainsFunc(enrollment.Owners, func(owner assignmentcontroller.Owner) bool {
+					return owner.Target == evidence
+				}) {
+					return nil, errors.New("native workload sampler requires its evidence target in the protected owner inventory")
+				}
+				scope := rolloutbridge.NativeSampleScope{
+					Route: routeledger.Scope{InstallationID: cfg.InstallationID, TargetID: routed.RouteTargetID,
+						RouteID: routed.RouteID, RouteVersion: routed.RouteVersion, Address: store.Address(env.Address)},
+					SlotTargetID: routed.BootstrapTargetID, EvidenceTargetID: native.EvidenceTargetID,
+					ComponentID: routed.ComponentID, ControllerID: cfg.Iori.ControllerID,
+				}
+				budget := min(cfg.Timeout.Value(), 3*time.Second)
+				bootstrap.Sampler, bootstrap.SamplerBinding, err = bindControllerNativeSampler(sampler, pin,
+					native.Connection, scope, budget, origins, identities)
+				if err != nil {
+					return nil, err
+				}
+				if next := routed.Successor; next != nil {
+					if next.TargetID == routed.BootstrapTargetID ||
+						!slices.ContainsFunc(routed.Slots, func(slot assignmentcontroller.RoutedBootstrapSlot) bool {
+							return slot.TargetID == next.TargetID
+						}) {
+						return nil, errors.New("routed successor requires the other enrolled physical slot")
+					}
+					boundTrust, boundPin, err := loadControllerEndpoint(next.Sampler, budget)
+					if err != nil {
+						return nil, err
+					}
+					if !claimControllerEndpoint(boundPin, origins, identities) {
+						return nil, errors.New("routed successor requires a distinct bound sampler and mTLS identities")
+					}
+					bound, err := rolloutbridge.NewSampleClient(boundTrust)
+					if err != nil {
+						return nil, err
+					}
+					nextScope := scope
+					nextScope.SlotTargetID = next.TargetID
+					combined, binding, err := bindControllerNativeSampler(bound, boundPin, next.NativeSampler,
+						nextScope, budget, origins, identities)
+					if err != nil {
+						return nil, err
+					}
+					bootstrap.Successor = &assignmentcontroller.RoutedSuccessor{
+						TargetID: next.TargetID, Sampler: combined, SamplerBinding: binding,
+					}
+				}
+				if observed := routed.Status; observed != nil {
+					captureTrust, capturePin, err := loadControllerEndpoint(observed.Capture, min(cfg.Timeout.Value(), 10*time.Second))
+					if err != nil {
+						return nil, err
+					}
+					readbackTrust, readbackPin, err := loadControllerEndpoint(observed.Readback, min(cfg.Timeout.Value(), 3*time.Second))
+					if err != nil {
+						return nil, err
+					}
+					if !claimControllerEndpoint(capturePin, origins, identities) || !claimControllerEndpoint(readbackPin, origins, identities) {
+						return nil, errors.New("routed status requires separate capture and workload readback origins and mTLS identities")
+					}
+					capture, err := effectreadback.NewActiveRouteClient(scope.Route, observed.Endpoint, captureTrust)
+					if err != nil {
+						return nil, err
+					}
+					readback, err := effectreadback.NewWorkloadSnapshotClient(cfg.InstallationID, native.EvidenceTargetID, readbackTrust)
+					if err != nil {
+						return nil, err
+					}
+					enrollment.RoutedStatus = &assignmentcontroller.RoutedStatusProfile{
+						EvidenceTargetID: native.EvidenceTargetID, Endpoint: observed.Endpoint, Capture: capture, Readback: readback,
+					}
+					if observed.SuccessorReadback != nil {
+						if bootstrap.Successor == nil {
+							return nil, errors.New("routed successor readback requires a configured successor slot")
+						}
+						trust, pin, err := loadControllerEndpoint(*observed.SuccessorReadback, min(cfg.Timeout.Value(), 3*time.Second))
+						if err != nil {
+							return nil, err
+						}
+						if !claimControllerEndpoint(pin, origins, identities) {
+							return nil, errors.New("routed successor readback requires a distinct pinned endpoint and mTLS identities")
+						}
+						enrollment.RoutedStatus.SuccessorReadback, err = effectreadback.NewWorkloadSnapshotClient(
+							cfg.InstallationID, native.EvidenceTargetID, trust)
+						if err != nil {
+							return nil, err
+						}
+					}
+				}
+			}
+			enrollment.RoutedBootstrap = bootstrap
+		}
+		result = append(result, enrollment)
+	}
+	return result, nil
+}
+
+func (cfg assignmentControllerConfig) loadOrdinaryStatus(env assignmentControllerEnvironment,
+	origins, identities map[string]bool,
+) ([]assignmentcontroller.OrdinaryStatusProfile, error) {
+	profiles := make([]assignmentcontroller.OrdinaryStatusProfile, 0, len(env.OrdinaryStatus))
+	for _, status := range env.OrdinaryStatus {
+		observerTrust, observerPin, err := loadControllerEndpoint(status.Observer, min(cfg.Timeout.Value(), 15*time.Second))
+		if err != nil {
+			return nil, err
+		}
+		readbackTrust, readbackPin, err := loadControllerEndpoint(status.Readback, min(cfg.Timeout.Value(), 3*time.Second))
+		if err != nil {
+			return nil, err
+		}
+		if !claimControllerEndpoint(observerPin, origins, identities) || !claimControllerEndpoint(readbackPin, origins, identities) {
+			return nil, errors.New("ordinary status requires distinct observer and readback origins and mTLS identities")
+		}
+		observer, err := newOrdinaryStatusObserver(observerTrust, cfg.InstallationID,
+			store.Address(env.Address), status.EvidenceTargetID, status.ComponentID)
+		if err != nil {
+			return nil, err
+		}
+		readback, err := effectreadback.NewWorkloadSnapshotClient(cfg.InstallationID, status.EvidenceTargetID, readbackTrust)
+		if err != nil {
+			return nil, err
+		}
+		profiles = append(profiles, assignmentcontroller.OrdinaryStatusProfile{
+			ComponentID: status.ComponentID, EvidenceTargetID: status.EvidenceTargetID,
+			ClusterID: status.ClusterID, NamespaceUID: status.NamespaceUID, DeploymentUID: status.DeploymentUID,
+			Observer: observer, Readback: readback,
+		})
+	}
+	return profiles, nil
+}
+
+func bindControllerNativeSampler(bound *rolloutbridge.SampleClient, boundPin controllerEndpointPin, native ReadOwner,
+	scope rolloutbridge.NativeSampleScope, budget time.Duration, origins, identities map[string]bool,
+) (*rolloutbridge.NativeBoundPoolSampler, string, error) {
+	trust, pin, err := loadControllerEndpoint(native, budget)
+	if err != nil {
+		return nil, "", err
+	}
+	if !claimControllerEndpoint(pin, origins, identities) {
+		return nil, "", errors.New("native workload sampler requires a distinct pinned endpoint and mTLS identities")
+	}
+	nativeSampler, err := rolloutbridge.NewNativeSampleClient(trust, scope)
+	if err != nil {
+		return nil, "", err
+	}
+	combined, err := rolloutbridge.NewNativeBoundPoolSampler(bound, nativeSampler)
+	if err != nil {
+		return nil, "", err
+	}
+	both, err := json.Marshal(struct {
+		Bound, Native    controllerEndpointPin
+		EvidenceTargetID string
+	}{boundPin, pin, scope.EvidenceTargetID})
+	if err != nil {
+		return nil, "", err
+	}
+	return combined, fmt.Sprintf("sha256:%x", sha256.Sum256(both)), nil
+}
+
+func claimControllerEndpoint(pin controllerEndpointPin, origins, identities map[string]bool) bool {
+	if origins[pin.Origin] || identities[pin.PeerURI] || identities[pin.ClientURI] {
+		return false
+	}
+	origins[pin.Origin], identities[pin.PeerURI], identities[pin.ClientURI] = true, true, true
+	return true
+}
+
+func loadControllerEndpoint(endpoint ReadOwner, budget time.Duration) (ownerhttp.Config, controllerEndpointPin, error) {
+	trust, err := loadWorkloadOwnerTransport(endpoint, budget, endpoint.PeerURI)
+	if err != nil {
+		return ownerhttp.Config{}, controllerEndpointPin{}, err
+	}
+	origin, err := ioriclient.NormalizeOrigin(trust.Origin)
+	leaf := trust.ClientCertificate.Leaf
+	if err != nil || leaf.IsCA || !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageClientAuth) {
+		return ownerhttp.Config{}, controllerEndpointPin{}, errors.New("invalid assignment controller endpoint or client certificate")
+	}
+	pin := controllerEndpointPin{Origin: origin, PeerURI: trust.PeerURI, ClientURI: leaf.URIs[0].String()}
+	return trust, pin, nil
+}

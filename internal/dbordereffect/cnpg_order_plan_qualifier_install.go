@@ -1,0 +1,103 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package dbordereffect
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+
+	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/trustedfile"
+)
+
+// CNPGOrderPlanInstallerConfig enrolls only public keys and fresh readback.
+// The installer needs neither a signing key nor a dry-run credential.
+type CNPGOrderPlanInstallerConfig struct {
+	Renderer   *CNPGOrderPlanRenderer
+	Actor      WriterIdentity
+	CaptureKey ed25519.PublicKey
+	ReadState  ReadCNPGQualificationState
+}
+
+type CNPGOrderPlanInstaller struct{ verifier cnpgQualificationVerifier }
+
+func NewCNPGOrderPlanInstaller(cfg CNPGOrderPlanInstallerConfig) (*CNPGOrderPlanInstaller, error) {
+	verifier, err := newCNPGQualificationVerifier(cfg.Renderer, cfg.Actor, cfg.CaptureKey, cfg.ReadState)
+	if err != nil {
+		return nil, err
+	}
+	return &CNPGOrderPlanInstaller{verifier}, nil
+}
+
+// Install verifies portable signed qualification evidence against an independent
+// current read, publishes the signed evidence, and finally publishes the exact
+// renderer approval. Neither file can overwrite a distinct prior result. A
+// concurrent order fence still controls the later freeze and native admission.
+func (i *CNPGOrderPlanInstaller) Install(ctx context.Context, result CNPGQualifiedOrderApproval) error {
+	if i == nil {
+		return dborderowner.ErrInvalid
+	}
+	draft, err := i.verifier.renderer.Draft(result.Approval.Order)
+	if err != nil {
+		return err
+	}
+	draft, state, err := i.verifier.currentDraft(ctx, draft)
+	if err != nil {
+		return err
+	}
+	if state != result.State {
+		return dborderowner.ErrDenied
+	}
+	derived, err := i.verifier.approvalFromCaptures(draft, result)
+	if err != nil {
+		return err
+	}
+	message, err := CNPGOrderPlanApprovalMessage(derived)
+	if err != nil {
+		return err
+	}
+	presented, err := CNPGOrderPlanApprovalMessage(result.Approval)
+	if err != nil || !bytes.Equal(message, presented) || len(result.ApprovalSignature) != ed25519.SignatureSize ||
+		!ed25519.Verify(i.verifier.renderer.approvalKey, message, result.ApprovalSignature) {
+		return dborderowner.ErrDenied
+	}
+	approval, err := EncodeCNPGOrderPlanApproval(derived, result.ApprovalSignature)
+	if err != nil {
+		return err
+	}
+	evidence, err := encodeCNPGQualification(result, cnpgQualificationEvidenceLimit)
+	if err != nil {
+		return err
+	}
+	directory, err := trustedfile.OpenDirectory(i.verifier.renderer.directory)
+	if err != nil || ctx.Err() != nil {
+		if directory != nil {
+			_ = directory.Close()
+		}
+		return dborderowner.ErrUnavailable
+	}
+	defer directory.Close()
+	if err := publishCNPGQualificationFile(directory, draft.ApprovalFile+".evidence", evidence); err != nil {
+		return err
+	}
+	after, err := i.verifier.currentState(ctx, draft)
+	if err != nil {
+		return err
+	}
+	if after != state {
+		return dborderowner.ErrDenied
+	}
+	if err := publishCNPGQualificationFile(directory, draft.ApprovalFile, approval); err != nil {
+		return err
+	}
+	confirmed, err := i.verifier.currentState(ctx, draft)
+	if err != nil {
+		return err
+	}
+	if confirmed != state {
+		return dborderowner.ErrDenied
+	}
+	return nil
+}

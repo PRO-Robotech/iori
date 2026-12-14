@@ -1,0 +1,51 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apihttp
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"regexp"
+
+	"google.golang.org/grpc/codes"
+
+	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/ingresslogs"
+)
+
+const ingressLogsOperation = "IngressLogs_Read"
+
+var ingressLogsPath = regexp.MustCompile(`^/iori/v1/environments/([^/:]+)/ingressLogs$`)
+
+func (e *edge) serveIngressLogs(w http.ResponseWriter, r *http.Request) {
+	query, ok := parseIngressLogsQuery(r.URL.RawQuery)
+	if !ok {
+		writeError(w, apierror.Detail(codes.InvalidArgument, "BAD_REQUEST",
+			"provide start, end and limit once each", "fix_input", false))
+		return
+	}
+	environmentID := ingressLogsPath.FindStringSubmatch(r.URL.Path)[1]
+	page, err := e.observability.ReadIngressLogs(r.Context(), environmentID, query)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(page)
+}
+
+func parseIngressLogsQuery(raw string) (ingresslogs.Query, bool) {
+	if len(raw) > 256 {
+		return ingresslogs.Query{}, false
+	}
+	params, err := url.ParseQuery(raw)
+	if err != nil || len(params) != 3 {
+		return ingresslogs.Query{}, false
+	}
+	start, startOK := positiveQueryInteger(params["start"])
+	end, endOK := positiveQueryInteger(params["end"])
+	limit, limitOK := positiveQueryInteger(params["limit"])
+	return ingresslogs.Query{Start: start, End: end, Limit: limit}, startOK && endOK && limitOK
+}

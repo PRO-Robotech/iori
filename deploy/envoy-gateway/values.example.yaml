@@ -1,0 +1,32 @@
+accountId: acc-example
+gatewayClassName: eg
+routes:
+  - name: landing
+    applicationId: iap-landing
+    hostname: landing.example.com
+    publicCertificateSecret: landing-public-tls
+    backend:
+      serviceName: landing
+      port: 8080
+      mode: http
+  - name: api
+    applicationId: iap-api
+    hostname: api.example.com
+    publicCertificateSecret: api-public-tls
+    backend:
+      serviceName: api
+      port: 8443
+      mode: tls
+      serverName: api.acc-example.svc.cluster.local
+      caConfigMap: account-ca
+  - name: notes
+    applicationId: iap-notes
+    hostname: notes.example.com
+    publicCertificateSecret: notes-public-tls
+    backend:
+      serviceName: notes
+      port: 8443
+      mode: mtls
+      serverName: notes.acc-example.svc.cluster.local
+      caConfigMap: account-ca
+      clientCertificateSecret: notes-envoy-client

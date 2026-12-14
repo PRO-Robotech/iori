@@ -1,0 +1,63 @@
+{
+  "version": 1,
+  "timeout": "45s",
+  "installationId": "REPLACE_INSTALLATION_ID",
+  "accountId": "REPLACE_ACCOUNT_ID",
+  "projectId": "REPLACE_PROJECT_ID",
+  "applicationId": "REPLACE_APPLICATION_ID",
+  "environmentId": "REPLACE_ENVIRONMENT_ID",
+  "database": {
+    "dsnFile": "/run/iori/qualification/registry-reader.dsn",
+    "caFile": "/etc/iori/qualification/registry-ca.pem"
+  },
+  "wal": {
+    "timeout": "2s",
+    "owner": {
+      "origin": "https://wal-owner.example.org",
+      "peerUri": "spiffe://example.org/iori/wal",
+      "tls": {
+        "certificateFile": "/etc/iori/qualification/wal-client.pem",
+        "keyFile": "/run/iori/qualification/wal-client.key",
+        "caFile": "/etc/iori/qualification/wal-ca.pem"
+      }
+    }
+  },
+  "controller": {
+    "id": "REPLACE_CONTROLLER_ID",
+    "privateAudience": "REPLACE_IORI_PRIVATE_AUDIENCE",
+    "bearerFile": "/run/iori/qualification/controller.access-token",
+    "connection": {
+      "origin": "https://controller-api.example.org",
+      "peerUri": "spiffe://example.org/iori/controller-api",
+      "tls": {
+        "certificateFile": "/etc/iori/qualification/controller-client.pem",
+        "keyFile": "/run/iori/qualification/controller-client.key",
+        "caFile": "/etc/iori/qualification/controller-ca.pem"
+      }
+    }
+  },
+  "kubernetes": {
+    "origin": "https://kubernetes-api.example.org:6443",
+    "caFile": "/etc/iori/qualification/kubernetes-ca.pem",
+    "serverSpkiSha256": "REPLACE_DIRECT_APISERVER_SPKI_SHA256",
+    "timeout": "5s",
+    "readTokenFile": "/run/iori/qualification/kubernetes-reader.token",
+    "clusterId": "REPLACE_CLUSTER_ID",
+    "namespace": "db-infra",
+    "namespaceUid": "REPLACE_NAMESPACE_UID",
+    "qualifierUsername": "system:serviceaccount:db-infra:cnpg-qualifier",
+    "qualifierUid": "REPLACE_QUALIFIER_UID",
+    "profileConfigMap": "iori-cnpg-qualification",
+    "profileConfigMapUid": "REPLACE_PROFILE_CONFIGMAP_UID",
+    "guardName": "REPLACE_GUARD_NAME_FROM_RENDER_NAMES",
+    "liveWebhookConfig": "iori-cnpg-create",
+    "cnpgValidatingWebhookConfig": "REPLACE_CNPG_VALIDATING_CONFIGURATION_NAME",
+    "cnpgMutatingWebhookConfig": "REPLACE_CNPG_MUTATING_CONFIGURATION_NAME",
+    "operatorNamespace": "cnpg-system",
+    "operatorDeployment": "cnpg-controller-manager",
+    "operatorContainer": "manager"
+  },
+  "approvedDirectory": "/var/lib/iori/database-order/approved",
+  "approvalKey": "REPLACE_QUALIFIER_ED25519_PUBLIC_KEY_BASE64URL",
+  "captureKey": "REPLACE_CAPTURE_ED25519_PUBLIC_KEY_BASE64URL"
+}
