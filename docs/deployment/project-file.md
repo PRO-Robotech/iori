@@ -22,14 +22,13 @@ build_dir=$(mktemp -d)
 example_commit=$(git subtree split --prefix examples/config-secret-postgres "$IORI_SOURCE_SHA")
 scripts/build-project-image.sh "$PWD" "$example_commit" \
   "$IMAGE_REPOSITORY:$example_commit" "$build_dir/image"
-skopeo --override-os linux --override-arch amd64 copy --preserve-digests \
-  --digestfile "$build_dir/published.digest" \
-  "oci-archive:$build_dir/image/image.oci.tar" "docker://$IMAGE_REPOSITORY:$example_commit"
-test "$(cat "$build_dir/published.digest")" = "$(jq -er .digest "$build_dir/image/receipt.json")"
-IMAGE_REF="$IMAGE_REPOSITORY@$(cat "$build_dir/published.digest")"
+IMAGE_REF=$(scripts/publish-project-image.sh "$build_dir/image" "$example_commit" \
+  "$IMAGE_REPOSITORY:$example_commit" "$IORI_BUILD_SIGNER" "$IORI_BUILD_PUBLIC_KEY")
 ```
 
-Для CI тот же корень можно выбрать настройкой проекта сборки. Передайте только результат `IMAGE_REF` в декларацию. Токен приложения, пароль PostgreSQL и CA для работы приложения понадобятся при запуске. [Автоопределение Go в Railpack](https://railpack.com/languages/golang)
+Для CI тот же корень можно выбрать настройкой проекта сборки. Публикация использует Skopeo и Cosign. Задайте ссылку на ключ сборщика в `IORI_BUILD_SIGNER` и путь к доверенному открытому ключу в `IORI_BUILD_PUBLIC_KEY`. Ключ сборщика доступен шагу публикации. Публикация сверяет архив с квитанцией сборки, копирует образ с сохранением digest, подписывает точный `repository@digest` и проверяет подпись в реестре. Передайте выданный `IMAGE_REF` в декларацию. Для профиля `trusted-build` дополнительно требуется аттестация происхождения. Токен приложения, пароль PostgreSQL и CA для работы приложения понадобятся при запуске. [Автоопределение Go в Railpack](https://railpack.com/languages/golang) · [Проверка подписи Cosign](https://docs.sigstore.dev/cosign/verifying/verify/)
+
+Для собственного контура Sigstore передайте сборщику `IORI_IMAGE_SIGNING_CONFIG` и `IORI_IMAGE_TRUSTED_ROOT` как пути к закреплённым конфигурации подписи и корню доверия площадки. Пара используется при подписи и повторной проверке. Настройте Kyverno на совместимый корень площадки и тот же ключ издателя. [Настройка собственного контура Sigstore](https://docs.sigstore.dev/cosign/system_config/custom_components/)
 
 ### Клиентские логи сборки образа
 

@@ -177,12 +177,6 @@ func TestInstalledAPIBinary(t *testing.T) {
 	vault["authMode"] = "kaname-jwt"
 	delete(vault, "tokenTtlSeconds")
 	delete(vault, "tokenExplicitMaxTtlSeconds")
-	t.Run("direct-without-issuer-pin", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		process := exec.CommandContext(ctx, binary, "--config", configPath("direct-unpinned.json", profile))
-		installedAPITestRejects(t, process, "vaultIssuerMethod is required")
-	})
 	direct := *profile
 	direct.VaultIssuerMethod = "kaname.cloud.iam.v1.InternalIAMService.IssueScopedCredential"
 	descriptor = installedAPITestDescriptor(t, "IssueScopedCredential")
@@ -196,6 +190,12 @@ func TestInstalledAPIBinary(t *testing.T) {
 		installedAPITestRejects(t, process, "configure Vault profile: configure Vault endpoint")
 	})
 	delete(vault, "jwtMount")
+	t.Run("direct-without-issuer-pin", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		process := exec.CommandContext(ctx, binary, "--config", configPath("direct-unpinned.json", profile))
+		installedAPITestRejects(t, process, "vaultIssuerMethod is required")
+	})
 	t.Run("direct-kaname-jwt", func(t *testing.T) {
 		stopDirect := installedAPITestStart(t, binary, configPath("direct.json", &direct), ops)
 		installedAPITestGET(t, https, "https://"+public+envRoute, http.StatusUnauthorized)

@@ -64,10 +64,11 @@ export GOWORK=off
     umask 077
     printf 'host=%s port=%s user=iori_dl01_admin dbname=postgres\n' "$scratch" "$port" > "$scratch/migration.dsn"
 )
-go run -mod=readonly ./cmd/iori-migrate --dsn-file "$scratch/migration.dsn"
 if [[ -n ${IORI_API_TEST_BINARY:-} ]]; then
+    "$IORI_API_TEST_BINARY" migrate --dsn-file "$scratch/migration.dsn"
     IORI_DL01_SOCKET="$scratch" IORI_EFFECT_OWNER_PG_CA="$scratch/server.crt" IORI_EFFECT_OWNER_PG_PORT="$port" \
         go test -mod=readonly -count=1 -v ./internal/apiconfig -run '^TestInstalledAPIBinary$'
     exit
 fi
+go run -mod=readonly ./cmd/iori-api migrate --dsn-file "$scratch/migration.dsn"
 IORI_DL01_SOCKET="$scratch" go test -mod=readonly -count=1 -v ./internal/apihttp ./internal/apiruntime ./internal/store ./internal/workloadreadback ./internal/workloadplans ./internal/workloadfence ./internal/jobledger ./internal/jobissuance ./internal/placementseal ./internal/routeledger ./internal/vaultgrant ./internal/vaultprojection -run "$pattern"

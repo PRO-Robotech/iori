@@ -14,15 +14,24 @@ import (
 	"syscall"
 
 	"github.com/PRO-Robotech/iori/internal/apiconfig"
+	"github.com/PRO-Robotech/iori/internal/migratecmd"
 )
 
-const usage = "Usage: iori-api --config ABSOLUTE_PATH [--kubernetes]"
+const usage = "Usage: iori-api serve --config ABSOLUTE_PATH [--kubernetes]\n       iori-api migrate --help"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) != 0 {
+		switch args[0] {
+		case "migrate":
+			return migratecmd.Run(args[1:], stdout, stderr)
+		case "serve":
+			args = args[1:]
+		}
+	}
 	flags := flag.NewFlagSet("iori-api", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	path := flags.String("config", "", "path to the protected installation configuration")
