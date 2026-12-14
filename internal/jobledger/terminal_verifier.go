@@ -126,12 +126,9 @@ func (o *Owner) checkSettlement(ctx context.Context, gate Gate) error {
 
 func (o *Owner) verifyTerminal(ctx context.Context, entry Entry) (TerminalOutcome, error) {
 	ticket, job := entry.Ticket, entry.Object
-	observation, err := o.terminal.reader.Get(ctx, kubeobserve.JobQuery{
-		Name: ticket.Slot.Name, UID: kubeobserve.UID(job.UID), CommandMarker: ticket.RunMarker,
-	})
-	if err != nil || observation.Name != ticket.Slot.Name || observation.Namespace != ticket.Slot.Namespace ||
-		string(observation.NamespaceUID) != ticket.Slot.NamespaceUID || string(observation.UID) != job.UID {
-		return TerminalOutcome{}, ErrUnavailable
+	observation, err := o.terminal.readJob(ctx, ticket, job)
+	if err != nil {
+		return TerminalOutcome{}, err
 	}
 	state, completedAt, err := NativeOutcome(observation)
 	if err != nil {
@@ -149,7 +146,23 @@ func (o *Owner) verifyTerminal(ctx context.Context, entry Entry) (TerminalOutcom
 	if err != nil || retained != job {
 		return TerminalOutcome{}, ErrUnavailable
 	}
+	// The authority's proof applies to the opening Kubernetes version.
+	latest, err := o.terminal.readJob(ctx, ticket, job)
+	if err != nil || latest.ResourceVersion != observation.ResourceVersion || ctx.Err() != nil {
+		return TerminalOutcome{}, ErrUnavailable
+	}
 	return outcome, nil
+}
+
+func (v *terminalVerifier) readJob(ctx context.Context, ticket Ticket, job Physical) (kubeobserve.JobObservation, error) {
+	observation, err := v.reader.Get(ctx, kubeobserve.JobQuery{
+		Name: ticket.Slot.Name, UID: kubeobserve.UID(job.UID), CommandMarker: ticket.RunMarker,
+	})
+	if err != nil || observation.Name != ticket.Slot.Name || observation.Namespace != ticket.Slot.Namespace ||
+		string(observation.NamespaceUID) != ticket.Slot.NamespaceUID || string(observation.UID) != job.UID {
+		return kubeobserve.JobObservation{}, ErrUnavailable
+	}
+	return observation, nil
 }
 
 // NativeOutcome validates the terminal condition and time. Runtime lineage,
@@ -173,7 +186,7 @@ func NativeOutcome(job kubeobserve.JobObservation) (State, time.Time, error) {
 			state, completion = Failed, condition.LastTransitionTime
 		}
 	}
-	if state == "" || job.Active != 0 {
+	if state == "" || job.Active != 0 || job.Terminating != 0 || job.UncountedPods != 0 {
 		return "", time.Time{}, ErrOutcomePending
 	}
 	if completion == nil || completion.Unix() <= 0 || completion.After(time.Now()) ||

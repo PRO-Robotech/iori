@@ -38,7 +38,7 @@ func TestOwnerSettlesExactTerminalJobAndRecoversItsRecord(t *testing.T) {
 	}
 	replayed, err := owner.Settle(t.Context(), next, key)
 	if err != nil || replayed.JobUID != first.JobUID || replayed.Outcome.ExecutionEvidenceRef != first.Outcome.ExecutionEvidenceRef ||
-		fixture.reads != 1 || fixture.proofs != 1 || fixture.writes != 1 || backend.starts.Load() != 1 {
+		fixture.reads != 2 || fixture.proofs != 1 || fixture.writes != 1 || backend.starts.Load() != 1 {
 		t.Fatalf("replay = %+v, %v; reads %d proofs %d writes %d starts %d", replayed, err,
 			fixture.reads, fixture.proofs, fixture.writes, backend.starts.Load())
 	}
@@ -51,6 +51,12 @@ func TestOwnerKeepsUnprovenTerminalEffectsPending(t *testing.T) {
 		want   error
 	}{
 		{"native pending", func(f *terminalFixture, _ *fixtureBackend) { f.observation.Conditions = nil }, ErrOutcomePending},
+		{"terminal condition with terminating Pod", func(f *terminalFixture, _ *fixtureBackend) {
+			f.observation.Terminating = 1
+		}, ErrOutcomePending},
+		{"terminal condition with uncounted Pod", func(f *terminalFixture, _ *fixtureBackend) {
+			f.observation.UncountedPods = 1
+		}, ErrOutcomePending},
 		{"different native UID", func(f *terminalFixture, _ *fixtureBackend) { f.observation.UID = "another-job" }, ErrUnavailable},
 		{"different completion time", func(f *terminalFixture, _ *fixtureBackend) {
 			f.outcome.CompletedAt = f.outcome.CompletedAt.Add(time.Second)
@@ -58,6 +64,12 @@ func TestOwnerKeepsUnprovenTerminalEffectsPending(t *testing.T) {
 		{"undrained runtime", func(f *terminalFixture, _ *fixtureBackend) { f.proofErr = ErrUnavailable }, ErrUnavailable},
 		{"claimed fence still unproven", func(f *terminalFixture, _ *fixtureBackend) { f.entry.FenceClaimed = true }, ErrDenied},
 		{"retained name changed", func(_ *terminalFixture, b *fixtureBackend) { b.object.UID = "replacement" }, ErrUnavailable},
+		{"native resource version changed during verification", func(f *terminalFixture, _ *fixtureBackend) {
+			f.beforeProof = func() { f.observation.ResourceVersion = "24" }
+		}, ErrUnavailable},
+		{"native UID changed during verification", func(f *terminalFixture, _ *fixtureBackend) {
+			f.beforeProof = func() { f.observation.UID = "replacement" }
+		}, ErrUnavailable},
 		{"gate superseded during verification", func(f *terminalFixture, _ *fixtureBackend) {
 			f.beforeProof = func() { f.gate = successor(f.gate) }
 		}, ErrStale},
