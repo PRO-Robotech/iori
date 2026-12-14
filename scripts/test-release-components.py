@@ -144,7 +144,8 @@ class ReleaseComponentsTest(unittest.TestCase):
         if type(version) is int and version >= 31 and operation in ("wal-owner", "kaname-history-owner"):
             repository = WAL_OWNER
         if type(version) is int and version >= 32:
-            repository = {"launch-admission": CONTROLLER, "kubernetes-readback": ADAPTER}.get(operation, repository)
+            repository = {"launch-admission": CONTROLLER, "kubernetes-readback": ADAPTER,
+                          "ordinary-workload-sampler": WORKLOAD}.get(operation, repository)
         return self.run_script("render-release-components.py", operation, "--release", self.release,
                                "--namespace", "platform", "--image-repository", f"registry.example/{repository}", *options)
 
@@ -2500,6 +2501,85 @@ class ReleaseComponentsTest(unittest.TestCase):
             {"secret": {"name": "sampler-material"}},
             {"serviceAccountToken": {"audience": "kube-api", "expirationSeconds": 600, "path": "kubernetes-token"}},
         ])
+
+    def test_v33_ordinary_sampler_has_a_separate_read_only_identity_and_exact_upstreams(self):
+        operation = "ordinary-workload-sampler"
+        options = (
+            "--name", "ordinary-web", "--secret", "ordinary-web-v1", "--workload-namespace", "account-a",
+            "--workload-service-account", "application-a", "--workload-deployment", "web-a",
+            "--workload-node", "node-b", "--workload-node", "node-a.example", "--kubernetes-token-audience", "kube-api",
+            "--peer", "platform:app=iori-controller", "--dns-peer", "kube-system:k8s-app=kube-dns",
+        )
+        endpoints = ("--egress-endpoint", "10.43.0.1:443", "--egress-endpoint", "state:app=reader:8443",
+                     "--egress-endpoint", "[fd01::5]:443")
+        result = self.render(operation, *options, *endpoints)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        items = json.loads(result.stdout)["items"]
+        resources = {item["kind"]: item for item in items}
+        self.assertEqual((len(items), set(resources)), (8, {
+            "Deployment", "Service", "ServiceAccount", "NetworkPolicy", "ClusterRole", "ClusterRoleBinding", "Role", "RoleBinding",
+        }))
+        policy = resources["NetworkPolicy"]["spec"]
+        selector = resources["Deployment"]["spec"]["selector"]
+        self.assertEqual(policy["podSelector"], selector)
+        self.assertEqual(resources["Service"]["spec"]["type"], "ClusterIP")
+        self.assertEqual(resources["Service"]["spec"]["selector"], selector["matchLabels"])
+        self.assertEqual(policy["policyTypes"], ["Ingress", "Egress"])
+        self.assertEqual(policy["ingress"], [{"ports": [{"port": 8443, "protocol": "TCP"}], "from": [{
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "platform"}},
+            "podSelector": {"matchLabels": {"app": "iori-controller"}},
+        }]}])
+        self.assertEqual(policy["egress"], [
+            {"to": [{"ipBlock": {"cidr": "10.43.0.1/32"}}], "ports": [{"protocol": "TCP", "port": 443}]},
+            {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "state"}},
+                     "podSelector": {"matchLabels": {"app": "reader"}}}], "ports": [{"protocol": "TCP", "port": 8443}]},
+            {"to": [{"ipBlock": {"cidr": "fd01::5/128"}}], "ports": [{"protocol": "TCP", "port": 443}]},
+            {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                     "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+             "ports": [{"protocol": protocol, "port": 53} for protocol in ("UDP", "TCP")]},
+        ])
+        deployment = resources["Deployment"]["spec"]
+        self.assertEqual(deployment["replicas"], 1)
+        self.assertEqual(deployment["strategy"], {"type": "Recreate"})
+        pod = deployment["template"]["spec"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertFalse(pod["enableServiceLinks"])
+        self.assertFalse(resources["ServiceAccount"]["automountServiceAccountToken"])
+        self.assertEqual(pod["serviceAccountName"], resources["ServiceAccount"]["metadata"]["name"])
+        container, = pod["containers"]
+        self.assertEqual(container["args"], [
+            "--native-sampler-config", "/var/run/iori/workload-readback/sampler.json", "--native-sampler-serve",
+        ])
+        self.assertEqual(container["image"], f"registry.example/{WORKLOAD}@{self.metadata['components'][WORKLOAD]['digest']}")
+        self.assertEqual(container["volumeMounts"][-1]["mountPath"], "/var/run/iori/kubernetes-identity")
+        self.assertEqual(pod["volumes"][-1]["projected"]["sources"], [{
+            "serviceAccountToken": {"audience": "kube-api", "path": "token", "expirationSeconds": 600},
+        }])
+        self.assertEqual(resources["ClusterRole"]["rules"], [
+            {"apiGroups": [""], "resources": ["namespaces"], "verbs": ["get"], "resourceNames": ["account-a"]},
+            {"apiGroups": [""], "resources": ["nodes"], "verbs": ["get"], "resourceNames": ["node-a.example", "node-b"]},
+        ])
+        rules = {rule["resources"][0]: rule for rule in resources["Role"]["rules"]}
+        self.assertEqual(set(rules), {"serviceaccounts", "deployments", "pods", "replicasets"})
+        self.assertEqual(rules["serviceaccounts"]["resourceNames"], ["application-a"])
+        self.assertEqual(rules["deployments"]["resourceNames"], ["web-a"])
+        self.assertEqual(rules["pods"]["verbs"], ["list"])
+        for kind in ("ClusterRoleBinding", "RoleBinding"):
+            self.assertEqual(resources[kind]["subjects"], [
+                {"kind": "ServiceAccount", "name": "ordinary-web", "namespace": "platform"},
+            ])
+        watcher = self.render(operation, *options, *endpoints, "--watch-pods")
+        self.assertEqual(watcher.returncode, 0, watcher.stderr)
+        role = next(item for item in json.loads(watcher.stdout)["items"] if item["kind"] == "Role")
+        pods = next(rule for rule in role["rules"] if rule["resources"] == ["pods"])
+        self.assertEqual(pods["verbs"], ["list", "watch"])
+
+        self.assertEqual(self.render(operation, *options).returncode, 2)
+        self.assertEqual(self.render(operation, *options, "--egress-endpoint", "10.43.0.0/16:443").returncode, 2)
+        self.assertEqual(self.render(operation, *options, *endpoints, "--workload-namespace", "platform").returncode, 2)
+        self.assertEqual(self.render(operation, *options, *endpoints, "--name", "default").returncode, 2)
+        self.downgrade_to_v32()
+        self.assertIn("requires component release metadata version 33", self.render(operation, *options, *endpoints).stderr)
 
     def test_workload_plan_owner_renders_two_private_services_and_protected_material(self):
         pod = self.assert_workload_services("workload-plan-owner", WORKLOAD_PLAN_OWNER)

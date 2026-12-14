@@ -212,6 +212,26 @@ def network_peer(value):
     }
 
 
+def tcp_egress_endpoint(value):
+    destination, separator, port = value.rpartition(":")
+    error = argparse.ArgumentTypeError("expected NAMESPACE:LABEL=VALUE:PORT or a single IP address and TCP port")
+    if not separator or not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+        raise error
+    if "=" in destination:
+        peer = network_peer(destination)
+    else:
+        if destination.startswith("[") and destination.endswith("]"):
+            destination = destination[1:-1]
+        try:
+            address = ipaddress.ip_address(destination)
+        except ValueError:
+            raise error from None
+        if address.is_unspecified or address.is_multicast or "%" in destination:
+            raise error
+        peer = {"ipBlock": {"cidr": f"{address}/{address.max_prefixlen}"}}
+    return {"to": [peer], "ports": [{"protocol": "TCP", "port": int(port)}]}
+
+
 def image_repository(value):
     registry, slash, path = value.partition("/")
     error = argparse.ArgumentTypeError("expected a registry and repository path without a tag or digest")
@@ -448,10 +468,16 @@ def kubernetes_readback(args, revision, digest):
     resources = private_mtls_service(args, revision, digest)
     deployment = next(item for item in resources["items"] if item["kind"] == "Deployment")
     pod = deployment["spec"]["template"]["spec"]
+    project_kubernetes_read_token(pod, args.kubernetes_token_audience)
+    resources["items"].extend(workload_read_rbac(args))
+    return resources
+
+
+def project_kubernetes_read_token(pod, audience):
     pod["volumes"].append({"name": "kubernetes-identity", "projected": {
         "defaultMode": 0o440,
         "sources": [{"serviceAccountToken": {
-            "audience": args.kubernetes_token_audience,
+            "audience": audience,
             "expirationSeconds": 600,
             "path": "token",
         }}],
@@ -460,31 +486,63 @@ def kubernetes_readback(args, revision, digest):
         "name": "kubernetes-identity", "mountPath": KUBERNETES_IDENTITY_MOUNT, "readOnly": True,
     })
 
+
+def workload_read_rbac(args, *, role_suffix="iori-readback", nodes=(), watch_pods=False):
+    resources = []
     api_version = "rbac.authorization.k8s.io/v1"
     subject = {"kind": "ServiceAccount", "name": args.name, "namespace": args.namespace}
     # The delimiter cannot appear in either name, so different installations cannot share a binding.
-    role_name = f"{args.name}.{args.namespace}.iori-readback"
+    role_name = f"{args.name}.{args.namespace}.{role_suffix}"
+    cluster_rules = [
+        {"apiGroups": [""], "resources": ["namespaces"], "verbs": ["get"],
+         "resourceNames": [args.workload_namespace]},
+    ]
+    if nodes:
+        cluster_rules.append({"apiGroups": [""], "resources": ["nodes"], "verbs": ["get"],
+                              "resourceNames": sorted(set(nodes))})
     namespace_rules = [
         {"apiGroups": [""], "resources": ["serviceaccounts"], "verbs": ["get"],
          "resourceNames": [args.workload_service_account]},
         {"apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["get"],
          "resourceNames": [args.workload_deployment]},
-        {"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]},
+        {"apiGroups": [""], "resources": ["pods"], "verbs": ["list", "watch"] if watch_pods else ["list"]},
         {"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["list"]},
     ]
     for scope, role, binding, rules in (
-        ({}, "ClusterRole", "ClusterRoleBinding", [
-            {"apiGroups": [""], "resources": ["namespaces"], "verbs": ["get"],
-             "resourceNames": [args.workload_namespace]},
-        ]),
+        ({}, "ClusterRole", "ClusterRoleBinding", cluster_rules),
         ({"namespace": args.workload_namespace}, "Role", "RoleBinding", namespace_rules),
     ):
         metadata = {"name": role_name, **scope}
-        resources["items"].extend([
+        resources.extend([
             {"apiVersion": api_version, "kind": role, "metadata": metadata, "rules": rules},
             {"apiVersion": api_version, "kind": binding, "metadata": metadata, "subjects": [subject],
              "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": role, "name": role_name}},
         ])
+    return resources
+
+
+def ordinary_workload_sampler(args, revision, digest):
+    resources = private_mtls_service(args, revision, digest, config_option="--native-sampler-config")
+    policy, deployment, _ = resources["items"]
+    pod = deployment["spec"]["template"]["spec"]
+    pod["serviceAccountName"] = args.name
+    pod["containers"][0]["args"].append("--native-sampler-serve")
+    project_kubernetes_read_token(pod, args.kubernetes_token_audience)
+
+    policy["spec"]["policyTypes"].append("Egress")
+    policy["spec"]["egress"] = args.egress_endpoint
+    if args.dns_peer:
+        policy["spec"]["egress"].append({
+            "to": args.dns_peer,
+            "ports": [{"protocol": protocol, "port": 53} for protocol in ("UDP", "TCP")],
+        })
+    resources["items"].append({
+        "apiVersion": "v1", "kind": "ServiceAccount", "metadata": deployment["metadata"],
+        "automountServiceAccountToken": False,
+    })
+    resources["items"].extend(workload_read_rbac(
+        args, role_suffix="iori-ordinary-sampler", nodes=args.workload_node, watch_pods=args.watch_pods,
+    ))
     return resources
 
 
@@ -975,6 +1033,27 @@ def main():
                                 type=lambda value: checked_name(value, r"[\x21-\x7e]+", 1024, "a nonempty token audience without whitespace"),
                                 required=True)
     sampler_parser.set_defaults(service_type="ClusterIP", mount=WORKLOAD_READBACK_MOUNT, config_file="sampler.json")
+    ordinary_sampler_parser = subparsers.add_parser(
+        "ordinary-workload-sampler", help="render the scoped baseline status sampler for a Deployment without a route",
+    )
+    ordinary_sampler_parser.add_argument("--name", type=service_name, required=True)
+    ordinary_sampler_parser.add_argument("--secret", type=secret_name, required=True,
+                                         help="operator-created versioned Secret with sampler.json and mTLS material")
+    ordinary_sampler_parser.add_argument(
+        "--workload-node", type=lambda value: checked_name(value, DNS_SUBDOMAIN, 253, "a fixed Node name"),
+        action="append", required=True, help="allow GET of the named Node hosting this Deployment; repeat as needed",
+    )
+    ordinary_sampler_parser.add_argument("--watch-pods", action="store_true",
+                                         help="allow Pod collection continuity reads on monotonic etcd")
+    ordinary_sampler_parser.add_argument(
+        "--egress-endpoint", type=tcp_egress_endpoint, action="append", required=True,
+        metavar="NAMESPACE:LABEL=VALUE:PORT|IP:PORT", help="allow one upstream endpoint or one labeled group at one TCP port",
+    )
+    ordinary_sampler_parser.add_argument("--dns-peer", type=network_peer, action="append", default=[],
+                                         metavar="NAMESPACE:LABEL=VALUE", help="allow DNS only to selected resolver pods")
+    ordinary_sampler_parser.set_defaults(
+        service_type="ClusterIP", mount=WORKLOAD_READBACK_MOUNT, config_file="sampler.json", minimum_release_version=33,
+    )
     job_effect_parser = subparsers.add_parser(
         "job-effect-owner", help="render the private Job effect owner and optional namespace admission Service",
     )
@@ -1001,11 +1080,12 @@ def main():
     admission_parser.set_defaults(service_type="ClusterIP", mount=LAUNCH_ADMISSION_MOUNT, config_file="launch-admission.json")
     readback_parser = subparsers.add_parser("kubernetes-readback", help="render the slot's read-only Kubernetes adapter and RBAC")
     readback_parser.add_argument("--name", type=service_name, default=KUBERNETES_READBACK)
-    readback_parser.add_argument("--workload-namespace", type=namespace_name, required=True)
-    readback_parser.add_argument("--workload-service-account", type=namespace_name, required=True)
-    readback_parser.add_argument("--workload-deployment", type=namespace_name, required=True)
-    readback_parser.add_argument("--kubernetes-token-audience", type=token_audience, required=True)
-    readback_parser.add_argument("--peer", type=network_peer, action="append", required=True)
+    for slot_reader in (readback_parser, ordinary_sampler_parser):
+        slot_reader.add_argument("--workload-namespace", type=namespace_name, required=True)
+        slot_reader.add_argument("--workload-service-account", type=namespace_name, required=True)
+        slot_reader.add_argument("--workload-deployment", type=namespace_name, required=True)
+        slot_reader.add_argument("--kubernetes-token-audience", type=token_audience, required=True)
+        slot_reader.add_argument("--peer", type=network_peer, action="append", required=True)
     readback_parser.set_defaults(service_type="ClusterIP", mount=KUBERNETES_READBACK_MOUNT,
                                  config_file="config.json", minimum_release_version=32)
     migrate_parser = subparsers.add_parser("migrate", help="render the database migration Job")
@@ -1031,6 +1111,7 @@ def main():
         (workload_profiles_parser, WORKLOAD_PROFILE_OWNER, workload_profile_owner),
         (workload_effect_parser, WORKLOAD_EFFECT_OWNER, workload_effect_owner),
         (sampler_parser, "iori-workload-readback", routed_workload_sampler),
+        (ordinary_sampler_parser, "iori-workload-readback", ordinary_workload_sampler),
         (job_effect_parser, JOB_EFFECT_OWNER, job_effect_owner),
         (admission_parser, LAUNCH_ADMISSION, launch_admission),
         (readback_parser, KUBERNETES_READBACK, kubernetes_readback),
@@ -1041,16 +1122,18 @@ def main():
         subparser.add_argument("--image-repository", type=image_repository, required=True, metavar="REGISTRY/PATH")
         if subparser not in (api_parser, placement_parser, retired_route_parser, route_effect_parser, vault_route_parser,
                              projection_proof_parser, projection_reconcile_parser, delivery_parser, workload_vault_parser,
-                             workload_profiles_parser, kaname_history_parser, controller_parser):
+                             workload_profiles_parser, kaname_history_parser, controller_parser, ordinary_sampler_parser):
             subparser.add_argument("--secret", type=secret_name, default=f"{component}-material")
         subparser.add_argument("--pull-secret", type=secret_name, help="Secret for private registry image pulls")
         subparser.set_defaults(component=component, render=render)
     args = parser.parse_args()
-    if args.operation == "kubernetes-readback":
+    slot_readers = {"kubernetes-readback": readback_parser, "ordinary-workload-sampler": ordinary_sampler_parser}
+    if args.operation in slot_readers:
+        reader_parser = slot_readers[args.operation]
         if args.name == "default":
-            readback_parser.error("--name must identify a dedicated ServiceAccount")
+            reader_parser.error("--name must identify a dedicated ServiceAccount")
         if args.namespace == args.workload_namespace:
-            readback_parser.error("--namespace must be an operator namespace distinct from --workload-namespace")
+            reader_parser.error("--namespace must be an operator namespace distinct from --workload-namespace")
     effect_parsers = {"workload-effect-owner": workload_effect_parser, "job-effect-owner": job_effect_parser}
     if args.operation in effect_parsers and bool(args.service_account) != bool(args.kubernetes_token_audience):
         effect_parsers[args.operation].error("--service-account and --kubernetes-token-audience must be set together")

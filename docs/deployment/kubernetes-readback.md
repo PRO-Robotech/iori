@@ -40,7 +40,28 @@ kubectl -n "$IORI_NAMESPACE" rollout status "deployment/$IORI_READBACK_NAME" --t
 
 Запустите отдельный процесс `iori-workload-readback --native-sampler-config /абсолютный/путь/sampler.json --native-sampler-serve` для каждого физического Deployment. Задайте `installationId`, `workloadOwnerId`, `slotTargetId`, `evidenceTargetId` и `slot` по каталогу и конфигурации писателя Deployment. Используйте ту же конфигурацию рендера, проверенные Registry и `profileAuthority`. В `ordinaryCommandOwner` задайте выделенное mTLS-подключение к читателю установленной команды. Добавьте его URI к `installedDeploymentReaders` владельца workload в точной области этого слота. Поля `managedRoute`, `runtime` и `audit` опустите. Для `listener.callerUri` закрепите отдельное удостоверение контроллера. Для `publisher` выдайте наблюдателю собственное удостоверение на публикацию снимка этой цели.
 
-Для `kubernetes` используйте отдельный токен с аудиторией kube-apiserver. Наблюдателю нужны права чтения Namespace, ServiceAccount, Deployment, ReplicaSet и Pod по тому же слоту, а также `get` для UID разрешённых Node. На площадке с проверенными монотонными числовыми версиями Pod из etcd можно задать `podResourceVersions: "native-etcd-monotonic"`. Небольшой разрыв версий наблюдатель проверяет точными LIST по селектору слота. Для большего разрыва он читает WATCH в пределах namespace и применяет селектор локально. Выдайте право `watch` только на namespace слота. В остальных профилях разные версии одной выборки срывают окно, и контроллер пробует собрать свежий снимок.
+Для установки в Kubernetes используйте рендерер из того же проверенного пакета. Положите `sampler.json` и TLS-материалы в версионированный Secret наблюдателя. В конфигурации задайте `listener.listen.address` как `0.0.0.0:8443`, пути к материалам под `/var/run/iori/workload-readback`, а `kubernetes.tokenFile` и `profileAuthority.kubernetes.readTokenFile` как `/var/run/iori/kubernetes-identity/token`. Сертификат слушателя должен содержать точное имя Service и отдельный URI наблюдателя.
+
+```bash
+python3 "$IORI_BUNDLE/scripts/render-release-components.py" ordinary-workload-sampler \
+  --release "$IORI_BUNDLE/release.json" --image-repository "$IORI_WORKLOAD_READBACK_REPOSITORY" \
+  --namespace "$IORI_NAMESPACE" --name "$IORI_SAMPLER_NAME" --secret "$IORI_SAMPLER_SECRET" \
+  --workload-namespace "$IORI_ACCOUNT_ID" --workload-service-account "$IORI_APPLICATION_ID" \
+  --workload-deployment "$IORI_DEPLOYMENT" --workload-node "$IORI_WORKLOAD_NODE" \
+  --kubernetes-token-audience "$KUBERNETES_TOKEN_AUDIENCE" \
+  --peer "$IORI_NAMESPACE:app=iori-controller" \
+  --egress-endpoint "$KUBERNETES_API_ENDPOINT" --egress-endpoint "$IORI_API_PEER" \
+  --egress-endpoint "$WORKLOAD_COMMAND_READER_PEER" --egress-endpoint "$WORKLOAD_PLAN_READER_PEER" \
+  --egress-endpoint "$WORKLOAD_PROFILE_READER_PEER" --egress-endpoint "$REGISTRY_READER_PEER" \
+  --egress-endpoint "$WORKLOAD_SNAPSHOT_PUBLISHER_PEER" --dns-peer "$CLUSTER_DNS_PEER" \
+  > ordinary-workload-sampler.json
+kubectl apply -f ordinary-workload-sampler.json
+kubectl -n "$IORI_NAMESPACE" rollout status "deployment/$IORI_SAMPLER_NAME" --timeout=2m
+```
+
+Каждое значение `--egress-endpoint` указывает ровно один IP и TCP-порт либо точный селектор `NAMESPACE:LABEL=VALUE:PORT`. Укажите ingress-порт самого upstream Pod, если Service меняет порт через DNAT. Добавьте OpenBao или владельца прямой проекции в соответствии с используемым профилем и проверьте выбор адреса CNI на площадке. Параметр `--dns-peer` открывает UDP и TCP 53 указанным DNS Pod. Доступ контроллера к Service наблюдателя должен также разрешать его исходящий сетевой профиль.
+
+Рендер выдаёт один ServiceAccount, точечные права чтения Namespace, ServiceAccount приложения и Deployment, а также `list` Pod и ReplicaSet в namespace приложения. Параметр `--workload-node` можно повторять для всех узлов, где разрешён этот Deployment. Наблюдатель читает UID только этих узлов. На площадке с проверенными числовыми монотонными версиями Pod из etcd можно задать `podResourceVersions: "native-etcd-monotonic"` и включить `--watch-pods`. Небольшой разрыв версий наблюдатель проверяет точными LIST по селектору слота. Для большего разрыва он читает WATCH в пределах namespace и применяет селектор локально. В остальных профилях разные версии одной выборки срывают окно, и контроллер пробует собрать свежий снимок.
 
 В `environments[].ordinaryStatus[]` контроллера задайте `componentId`, `evidenceTargetId`, `clusterId`, `namespaceUid`, `deploymentUid`, а также отдельные mTLS-подключения `observer` и `readback`. Первое открывает и завершает окно наблюдения. Второе читает опубликованный снимок. Цель снимка входит в защищённую группу `owners` как `kind: workloads`. Для уже активного поколения без журнала отправки статусов откройте новое поколение. Сохраняйте `stateDirectory` контроллера при рестарте.
 
