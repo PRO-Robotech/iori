@@ -7,13 +7,24 @@
 | `cnpg` | `cnpg-system` | `cloudnative-pg` 0.30.0 | CloudNativePG 1.31.0 |
 | `openbao` | `iory-system` | `openbao` 0.30.8 | OpenBao 2.7.3 |
 | `zot` | `iory-system` | `zot` 0.1.124 | Zot v2.1.20 |
-| `eg` | `envoy-gateway-system` | `gateway-helm` v1.10.1 | Envoy Gateway v1.10.1 |
+| `envoy` | `prt-envoy` | `gateway-helm` v1.10.1 | Envoy Gateway v1.10.1 |
 | `iori-victoria-operator` | `iori-observability` | `victoria-metrics-operator` 0.69.0 | VictoriaMetrics Operator v0.76.0 |
 | `iori-kyverno` | `kyverno` | `kyverno` 3.10.0 | Kyverno v1.20.0 |
 
-Zot chart по умолчанию указывает v2.1.21. В профиле закреплён проверенный образ v2.1.20 для Linux amd64. Envoy Gateway использует Gateway API Standard v1.6.1 и собственные CRD релиза v1.10.1. Скрипт устанавливает закреплённые официальные CRD перед Helm-релизом и ждёт принятия `GatewayClass/eg`. OCI manifest чарта Envoy Gateway имеет digest `sha256:5f9c690878489c3560d841a73a9d1228ed6616bbb4e40844aee9a853e0fdee9a`. Скрипт сверяет SHA-256 полученного архивного слоя.
+Zot chart по умолчанию указывает v2.1.21. В профиле закреплён проверенный образ v2.1.20 для Linux amd64. Envoy Gateway использует Gateway API Standard v1.6.1 и собственные CRD релиза v1.10.1. OCI manifest чарта Envoy Gateway имеет digest `sha256:5f9c690878489c3560d841a73a9d1228ed6616bbb4e40844aee9a853e0fdee9a`. Скрипт сверяет SHA-256 полученного архивного слоя.
 
 [CloudNativePG Helm](https://github.com/cloudnative-pg/charts) · [OpenBao Helm](https://openbao.org/docs/platform/k8s/helm/run/) · [Zot Helm](https://github.com/project-zot/helm-charts) · [Envoy Gateway Helm](https://gateway.envoyproxy.io/v1.10/install/install-helm/) · [VictoriaMetrics Operator Helm](https://docs.victoriametrics.com/helm/victoria-metrics-operator/) · [Kyverno Helm](https://github.com/kyverno/kyverno/tree/main/charts/kyverno)
+
+## Envoy через Helm
+
+Для чистого Kind используйте четыре релиза с закреплёнными CRD и штатным чартом контроллера. Укажите `gatewayClassName: envoy` в values прикладных маршрутов. После установки проверьте, что Deployment в `prt-envoy` готов, у `GatewayClass/envoy` есть `Accepted=True`, а опубликованный Gateway принимает маршруты.
+
+```bash
+helm install gateway-api-crds "$prereq/helm/gateway-api-crds-1.6.1.tgz" -n prt-envoy --create-namespace --wait
+helm install envoy-crds "$prereq/helm/envoy-crds-1.10.1.tgz" -n prt-envoy --create-namespace --wait
+helm install envoy "$cache/gateway-helm-v1.10.1.tgz" -n prt-envoy --create-namespace --wait -f "$prereq/envoy-gateway.yaml"
+helm install envoy-class "$prereq/helm/envoy-class" -n prt-envoy --create-namespace --wait
+```
 
 ## Новый Kind
 

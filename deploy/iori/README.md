@@ -17,6 +17,10 @@ kubectl -n iory-system wait --for=condition=Ready --timeout=5m cluster/iori-post
 
 Для конфигурации `wal-owner` в режиме Kubernetes прочитайте UID `waladmission/iori-mvp` после первой установки. Передайте точный UID и имя записи, origin Kubernetes, `/var/run/iori/kubernetes-identity/token` и `/var/run/iori/kubernetes-identity/ca.crt`. Передайте `--kubernetes-token-audience` со штатной аудиторией API кластера. Запись создаётся с `active: false`. [Контракт WALAdmission](../postgresql/wal-admission-mvp.md)
 
+## API через values
+
+Для профиля Kind подайте готовые values поставки прямо в `helm install iori deploy/iori -n prt-iori --create-namespace --wait -f "$IORI_VALUES"`. Укажите `api.enabled: true`, полный OCI reference по digest в `api.image`, исходный Git SHA в `api.sourceRevision` и имена двух Secrets из материалов установки. `api.materialSecret` содержит runtime-конфигурацию. `api.migrationSecret` содержит `dsn` и `ca.crt` для мигратора и монтируется только в init-контейнер. В `api.peers.public`, `api.peers.private` и `api.peers.projection` укажите нужные пары `namespace` и `podLabels`. Пустой список закрывает доступ к этому порту. При заданных peers проекции чарт открывает отдельный Service на 11443.
+
 ## Один релиз для компонентов Iori
 
 Опишите выбранные роли в JSON в виде объекта «роль рендерера → список аргументов». Образы берутся из проверенного паспорта выпуска, параметры площадки задаются отдельно. Ниже пример для API и портала в Kind. Добавьте `controller` и адаптеры с конфигурациями вашей установки по [порядку установки платформы](../../docs/deployment/platform.md). Имя и namespace используемых Secret, PVC, RBAC и сетевых пиров должны совпадать с подготовленными ресурсами.

@@ -9,7 +9,7 @@ readonly -a releases=(
   "cnpg cnpg-system cloudnative-pg-0.30.0.tgz cloudnative-pg.yaml"
   "openbao iory-system openbao-0.30.8.tgz openbao.yaml"
   "zot iory-system zot-0.1.124.tgz zot.yaml"
-  "eg envoy-gateway-system gateway-helm-v1.10.1.tgz envoy-gateway.yaml"
+  "envoy prt-envoy gateway-helm-v1.10.1.tgz envoy-gateway.yaml"
   "iori-victoria-operator iori-observability victoria-metrics-operator-0.69.0.tgz victoria-operator.yaml"
   "iori-kyverno kyverno kyverno-3.10.0.tgz kyverno.yaml"
 )
@@ -31,7 +31,7 @@ release_options() {
   options=()
   case "$1" in
     openbao) options=(--wait=hookOnly) ;;
-    eg) options=(--skip-crds --wait) ;;
+    envoy) options=(--skip-crds --wait) ;;
     iori-kyverno)
       options=(
         --set webhooksCleanup.enabled=false
@@ -140,7 +140,7 @@ check_target() {
   check_owner cnpg-system crd clusters.postgresql.cnpg.io cnpg cnpg-system
   require_absent cnpg-system validatingwebhookconfiguration cnpg-validating-webhook-configuration
   require_absent cnpg-system mutatingwebhookconfiguration cnpg-mutating-webhook-configuration
-  check_owner envoy-gateway-system deployment envoy-gateway eg envoy-gateway-system
+  check_owner prt-envoy deployment envoy-gateway envoy prt-envoy
   check_owner iori-observability deployment "$vm_deployment" iori-victoria-operator iori-observability
   check_owner kyverno deployment kyverno-admission-controller iori-kyverno kyverno
   for entry in "${releases[@]}"; do
@@ -171,32 +171,6 @@ require_secret() {
   done
 }
 
-check_envoy_crds() {
-  local artifact crd current mode name
-  envoy_crds_to_install=()
-  for artifact in gateway-api-standard-v1.6.1.yaml envoy-gateway-crds-v1.10.1.yaml; do
-    crd="$("${kube[@]}" create --dry-run=client --validate=false -f "$cache/$artifact" -o name)"
-    mode=''
-    while IFS= read -r name; do
-      [[ "$name" = customresourcedefinition.apiextensions.k8s.io/* ]] || continue
-      current="$("${kube[@]}" get "$name" --ignore-not-found -o name)"
-      if [[ -z "$current" ]]; then
-        [[ "$mode" != present ]] || die "Partial existing CRD bundle: $artifact"
-        mode=absent
-      else
-        [[ "$mode" != absent ]] || die "Partial existing CRD bundle: $artifact"
-        mode=present
-      fi
-    done <<< "$crd"
-    if [[ "$mode" = absent ]]; then
-      envoy_crds_to_install+=("$artifact")
-    elif [[ "$artifact" = gateway-api-standard-v1.6.1.yaml ]]; then
-      current="$("${kube[@]}" get crd gateways.gateway.networking.k8s.io -o jsonpath='{.metadata.annotations.gateway\.networking\.k8s\.io/bundle-version}{"|"}{.metadata.annotations.gateway\.networking\.k8s\.io/channel}')"
-      [[ "$current" = 'v1.6.1|standard' ]] || die "Existing Gateway API CRDs are not v1.6.1 Standard: $current"
-    fi
-  done
-}
-
 render() {
   local entry release namespace archive values
   local -a options
@@ -209,35 +183,28 @@ render() {
 }
 
 install() {
-  local entry release namespace archive values namespace_name artifact
-  local -a options envoy_crds_to_install
+  local entry release namespace archive values
+  local -a options
   check_target || die 'Existing resource ownership conflicts. Use the retained releases and the migration guidance.'
   require_secret openbao-tls kubernetes.io/tls tls.crt tls.key
   require_secret zot-tls kubernetes.io/tls tls.crt tls.key
   require_secret zot-htpasswd Opaque htpasswd
   "${kube[@]}" get storageclass standard -o name
-  check_envoy_crds
-  for namespace_name in cnpg-system envoy-gateway-system iori-observability kyverno; do
-    if [[ -z "$("${kube[@]}" get namespace "$namespace_name" --ignore-not-found -o name)" ]]; then
-      "${kube[@]}" create namespace "$namespace_name"
-    fi
-  done
   for entry in "${releases[@]}"; do
     read -r release namespace archive values <<< "$entry"
     release_options "$release"
-    if [[ "$release" = eg ]]; then
-      for artifact in "${envoy_crds_to_install[@]}"; do
-        "${kube[@]}" apply --server-side --field-manager=iory-mvp-envoy-crds -f "$cache/$artifact"
-      done
-      "${kube[@]}" wait --for=condition=Established --timeout=90s \
-        crd/gatewayclasses.gateway.networking.k8s.io crd/gateways.gateway.networking.k8s.io \
-        crd/httproutes.gateway.networking.k8s.io crd/backends.gateway.envoyproxy.io crd/envoyproxies.gateway.envoyproxy.io
+    if [[ "$release" = envoy ]]; then
+      "${target_helm[@]}" upgrade --install gateway-api-crds "$dir/helm/gateway-api-crds-1.6.1.tgz" \
+        --namespace "$namespace" --create-namespace --wait --timeout 5m
+      "${target_helm[@]}" upgrade --install envoy-crds "$dir/helm/envoy-crds-1.10.1.tgz" \
+        --namespace "$namespace" --create-namespace --wait --timeout 5m
     fi
     "${target_helm[@]}" upgrade --install "$release" "$cache/$archive" --namespace "$namespace" \
-      --values "$dir/$values" --timeout 5m "${options[@]}"
-    if [[ "$release" = eg ]]; then
-      "${kube[@]}" apply --server-side --field-manager=iory-mvp-gateway-class -f "$dir/envoy-gateway-class.yaml"
-      "${kube[@]}" wait --for=condition=Accepted --timeout=90s gatewayclass/eg
+      --create-namespace --values "$dir/$values" --timeout 5m "${options[@]}"
+    if [[ "$release" = envoy ]]; then
+      "${target_helm[@]}" upgrade --install envoy-class "$dir/helm/envoy-class" \
+        --namespace "$namespace" --create-namespace --wait --timeout 5m
+      "${kube[@]}" wait --for=condition=Accepted --timeout=90s gatewayclass/envoy
     fi
   done
 }

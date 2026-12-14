@@ -9,7 +9,7 @@ global:
 config:
   envoyGateway:
     gateway:
-      controllerName: gateway.envoyproxy.io/gatewayclass-controller
+      controllerName: gateway.envoyproxy.io/prt-envoy
     provider:
       type: Kubernetes
     extensionApis:

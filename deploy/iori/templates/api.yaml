@@ -1,0 +1,171 @@
+{{- if .Values.api.enabled }}
+{{- $api := .Values.api }}
+{{- $image := required "api.image is required" $api.image }}
+{{- if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image) }}
+  {{- fail "api.image must be pinned by SHA-256 digest" }}
+{{- end }}
+{{- if not (regexMatch `^[a-f0-9]{40}$` $api.sourceRevision) }}
+  {{- fail "api.sourceRevision must be the full Git revision of the pinned image" }}
+{{- end }}
+{{- if not (regexMatch `^[1-9]$` (toString $api.replicas)) }}
+  {{- fail "api.replicas must be between 1 and 9" }}
+{{- end }}
+{{- if or (not $api.materialSecret) (not $api.migrationSecret) (eq $api.materialSecret $api.migrationSecret) }}
+  {{- fail "api.materialSecret and api.migrationSecret must name different Secrets" }}
+{{- end }}
+{{- range .Values.components }}
+  {{- if and (has .kind (list "Deployment" "NetworkPolicy" "Service")) (has .metadata.name (list "iori-api" "iori-api-private" "iori-api-projection")) }}
+    {{- fail "native Iori API templates and prepackaged API resources cannot be enabled together" }}
+  {{- end }}
+{{- end }}
+{{- $labels := dict "app.kubernetes.io/name" "iori-api" "app.kubernetes.io/instance" "iori-api" }}
+{{- $security := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) }}
+{{- $lanes := list (dict "name" "public" "service" "iori-api" "port" 8443 "servicePort" 443) (dict "name" "private" "service" "iori-api-private" "port" 9443 "servicePort" 9443) }}
+{{- if $api.peers.projection }}
+  {{- $lanes = append $lanes (dict "name" "projection" "service" "iori-api-projection" "port" 11443 "servicePort" 11443) }}
+{{- end }}
+{{- $ingress := list }}
+{{- range $lanes }}
+  {{- $sources := list }}
+  {{- range (index $api.peers .name) }}
+    {{- if or (not (regexMatch `^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$` (.namespace | default ""))) (not .podLabels) }}
+      {{- fail "each api peer requires an exact namespace and nonempty podLabels" }}
+    {{- end }}
+    {{- $sources = append $sources (dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" .namespace)) "podSelector" (dict "matchLabels" .podLabels)) }}
+  {{- end }}
+  {{- if $sources }}
+    {{- $ingress = append $ingress (dict "ports" (list (dict "port" .port "protocol" "TCP")) "from" $sources) }}
+  {{- end }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: iori-api
+  namespace: {{ .Release.Namespace | quote }}
+  labels: {{ $labels | toYaml | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{ $labels | toYaml | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress: {{ $ingress | toYaml | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: iori-api
+  namespace: {{ .Release.Namespace | quote }}
+  labels: {{ $labels | toYaml | nindent 4 }}
+spec:
+  replicas: {{ $api.replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels: {{ $labels | toYaml | nindent 6 }}
+  template:
+    metadata:
+      labels: {{ $labels | toYaml | nindent 8 }}
+        app.kubernetes.io/version: {{ $api.sourceRevision | quote }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubernetes.io/arch: amd64
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with $api.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        - name: iori-migrate
+          image: {{ $image | quote }}
+          imagePullPolicy: IfNotPresent
+          args: [migrate, --dsn-file, /var/run/iori/migrate/dsn, --ca-file, /var/run/iori/migrate/ca.crt]
+          securityContext: {{ $security | toYaml | nindent 12 }}
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+          volumeMounts:
+            - name: migration-material
+              mountPath: /var/run/iori/migrate
+              readOnly: true
+      containers:
+        - name: iori-api
+          image: {{ $image | quote }}
+          imagePullPolicy: IfNotPresent
+          args: [--config, /var/run/iori/api/config.json, --kubernetes]
+          securityContext: {{ $security | toYaml | nindent 12 }}
+          resources: {{ $api.resources | toYaml | nindent 12 }}
+          volumeMounts:
+            - name: material
+              mountPath: /var/run/iori/api
+              readOnly: true
+          ports:
+            {{- range $lanes }}
+            - name: {{ .name }}
+              containerPort: {{ .port }}
+              protocol: TCP
+            {{- end }}
+            - name: ops
+              containerPort: 8081
+              protocol: TCP
+          startupProbe:
+            httpGet: {port: ops, path: /livez, scheme: HTTP}
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 24
+          livenessProbe:
+            httpGet: {port: ops, path: /livez, scheme: HTTP}
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: {port: ops, path: /readyz, scheme: HTTP}
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+      volumes:
+        - name: material
+          projected:
+            defaultMode: 288
+            sources:
+              - secret:
+                  name: {{ $api.materialSecret | quote }}
+        - name: migration-material
+          secret:
+            secretName: {{ $api.migrationSecret | quote }}
+            defaultMode: 288
+            items:
+              - {key: dsn, path: dsn}
+              - {key: ca.crt, path: ca.crt}
+{{- range $lanes }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .service }}
+  namespace: {{ $.Release.Namespace | quote }}
+  labels: {{ $labels | toYaml | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector: {{ $labels | toYaml | nindent 4 }}
+  ports:
+    - name: {{ .name }}
+      port: {{ .servicePort }}
+      targetPort: {{ .name }}
+      protocol: TCP
+{{- end }}
+{{- end }}

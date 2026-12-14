@@ -18,5 +18,25 @@ postgresql:
       cpu: "1"
       memory: 512Mi
 
-# Set by render-values.py from the verified release and the installation's component profiles.
+api:
+  enabled: false
+  image: ""
+  sourceRevision: ""
+  imagePullSecrets: []
+  replicas: 1
+  materialSecret: iori-api-material
+  migrationSecret: iori-migrate-material
+  peers:
+    public: []
+    private: []
+    projection: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+
+# Optional prepackaged resources for roles without native chart templates.
 components: []
