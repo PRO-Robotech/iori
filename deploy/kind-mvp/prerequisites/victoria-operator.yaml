@@ -1,0 +1,16 @@
+watchNamespaces:
+  - iori-observability
+operator:
+  disable_prometheus_converter: true
+resources:
+  requests:
+    cpu: 80m
+    memory: 120Mi
+  limits:
+    memory: 320Mi
+rbac:
+  aggregatedClusterRoles:
+    enabled: false
+image:
+  repository: victoriametrics/operator
+  tag: v0.76.0@sha256:c0655485e33b4bcac00839f4842778fa807a9344d33729684a14f26e5a1e2755

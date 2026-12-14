@@ -1,0 +1,28 @@
+# Review with openbao.yaml. The retained Service continues to serve the old DNS name.
+fullnameOverride: openbao-pvc
+server:
+  dataStorage:
+    enabled: false
+  service:
+    enabled: false
+  extraLabels:
+    app.kubernetes.io/part-of: iory-demo-foundation
+  volumes:
+    - name: mvp-existing-data
+      persistentVolumeClaim:
+        claimName: openbao-data
+    - name: mvp-tls
+      secret:
+        secretName: openbao-tls
+        defaultMode: 0440
+    - name: mvp-tmp
+      emptyDir:
+        sizeLimit: 64Mi
+  volumeMounts:
+    - name: mvp-existing-data
+      mountPath: /bao/data
+    - name: mvp-tls
+      mountPath: /etc/iory-tls
+      readOnly: true
+    - name: mvp-tmp
+      mountPath: /tmp

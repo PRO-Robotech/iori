@@ -1,0 +1,71 @@
+alertRules:
+  enabled: false
+apiServer:
+  registryToken:
+    issuer: https://kaname-local.iory-system.svc.cluster.local:9096/iam/token
+    service: kaname-registry.iory-system.svc.cluster.local
+authn:
+  accessKeys:
+    origins:
+    - https://kaname-local.iory-system.svc.cluster.local:9096
+    rpId: kaname-local.iory-system.svc.cluster.local
+  clientToken:
+    allowedAudiences: kaname-registry.iory-system.svc.cluster.local,https://kaname-local.iory-system.svc.cluster.local:9096
+    defaultAudience: https://kaname-local.iory-system.svc.cluster.local:9096
+  domain: kaname-local.iory-system.svc.cluster.local
+  login:
+    cookieDomain: none
+  moduleIdentities:
+  - iory-system/kacho-api-gateway=edge@internal
+  - iory-system/kacho-kaname=edge@internal
+  - iory-system/kacho-iori=module-writer@internal
+  - iory-system/kacho-iori-portal=data-plane@internal
+  presentedCredential:
+    audience: https://kaname-local.iory-system.svc.cluster.local:9096
+  tokenSigning:
+    issuer: https://kaname-local.iory-system.svc.cluster.local:9096
+  trustDomain: kaname.local
+  trustedForwarderSANs:
+  - spiffe://kaname.local/ns/iory-system/sa/kacho-api-gateway
+db:
+  host: kaname-cnpg-rw.iory-system.svc
+  migrationDSNSecretKey: dsn
+  migrationDSNSecretName: kaname-cnpg-migration-dsn
+  name: kaname
+  passwordSecretKey: password
+  passwordSecretName: kaname-cnpg-app
+  port: 5432
+  user: kaname_migrator
+env:
+  KANAME_AUTHN__BOOTSTRAP_MINT__ALLOWED_CLIENT_SANS: spiffe://kaname.local/ns/iory-system/sa/kacho-bootstrap-seeder
+  KANAME_BOOTSTRAP_ROOT_EMAIL: local-operator@kaname-local.test
+  KANAME_INTERACTIVE_CLIENT_AUDIENCE: https://iori-api.iory-system.svc.cluster.local
+  KANAME_REPOSITORY__POSTGRES__URL: postgres://kaname_migrator@kaname-cnpg-rw.iory-system.svc:5432/kaname?sslmode=verify-full&sslrootcert=%2Fetc%2Fkaname%2Fpostgres-ca%2Fca.crt
+image: ''
+imagePullPolicy: Never
+inviteMail:
+  caBundleFile: /etc/kaname/tls/server/ca.crt
+  from: kaname@kaname.local
+  loginUrl: https://kaname-local.iory-system.svc.cluster.local:9096/login
+  relay: kaname-mailbox.iory-system.svc.cluster.local:2465
+  tlsMode: implicit
+moduleManifests:
+  configMaps:
+  - keys:
+    - iori-installation.iam.yaml
+    - iori.iam.yaml
+    name: kaname-iori-delivery
+name: kaname-local
+registrationAccountWriters:
+  assignments: []
+  disabled: []
+  retireClusterWriter: true
+replicaCount: 1
+repository:
+  postgres:
+    maxConns: 12
+    sslMode: verify-full
+secrets:
+  KANAME_BOOTSTRAP_SA_PRIVATE_KEY_PEM:
+    secretKey: bootstrap-signer.pem
+    secretName: kaname-authn

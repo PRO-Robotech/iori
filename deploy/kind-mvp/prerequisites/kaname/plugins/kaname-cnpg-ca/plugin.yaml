@@ -1,0 +1,11 @@
+apiVersion: v1
+type: postrenderer/v1
+name: kaname-cnpg-ca
+version: 0.1.0
+runtime: subprocess
+runtimeConfig:
+  platformCommand:
+    - command: python3
+      args:
+        - -IB
+        - ${HELM_PLUGIN_DIR}/mount-ca.py

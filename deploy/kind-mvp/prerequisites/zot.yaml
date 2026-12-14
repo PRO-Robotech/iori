@@ -1,0 +1,99 @@
+fullnameOverride: zot
+replicaCount: 1
+image:
+  repository: ghcr.io/project-zot/zot-linux-amd64
+  tag: v2.1.20@sha256:95a837a0afacf5b7edc0c92493f04beee6891989b8d2fd50a00cf65a1e6d4fd5
+service:
+  type: ClusterIP
+  port: 5000
+serviceHeadless:
+  enabled: true
+  port: 5000
+ingress:
+  enabled: false
+httproute:
+  enabled: false
+listenerset:
+  enabled: false
+persistence: true
+pvc:
+  create: true
+  name: zot-data
+  storageClassName: standard
+  storage: 5Gi
+  accessModes: [ReadWriteOnce]
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+resources:
+  requests:
+    cpu: 25m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+httpGet:
+  scheme: HTTPS
+  port: 5000
+mountSecret: false
+mountConfig: true
+extraVolumes:
+  - name: zot-tls
+    secret:
+      secretName: zot-tls
+      defaultMode: 0440
+  - name: zot-htpasswd
+    secret:
+      secretName: zot-htpasswd
+      defaultMode: 0440
+extraVolumeMounts:
+  - name: zot-tls
+    mountPath: /etc/iory-tls
+    readOnly: true
+  - name: zot-htpasswd
+    mountPath: /etc/iory-auth
+    readOnly: true
+configFiles:
+  config.json: |
+    {
+      "distSpecVersion": "1.1.1",
+      "storage": {
+        "rootDirectory": "/var/lib/registry",
+        "gc": false,
+        "dedupe": false
+      },
+      "http": {
+        "address": "0.0.0.0",
+        "port": "5000",
+        "tls": {
+          "cert": "/etc/iory-tls/tls.crt",
+          "key": "/etc/iory-tls/tls.key"
+        },
+        "auth": {
+          "htpasswd": { "path": "/etc/iory-auth/htpasswd" },
+          "failDelay": 1
+        },
+        "accessControl": {
+          "repositories": {
+            "**": { "defaultPolicy": [] },
+            "iori/**": {
+              "policies": [
+                { "users": ["iori-reader"], "actions": ["read"] },
+                { "users": ["iori-publisher"], "actions": ["read", "create", "update"] }
+              ]
+            }
+          }
+        }
+      },
+      "log": { "level": "info" }
+    }

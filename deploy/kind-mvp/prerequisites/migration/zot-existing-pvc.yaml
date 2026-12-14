@@ -1,0 +1,7 @@
+# Review with zot.yaml. The retained Service must target port 5000 by number.
+fullnameOverride: zot-pvc
+pvc:
+  create: false
+  name: zot-data
+podLabels:
+  app.kubernetes.io/part-of: iory-demo-foundation

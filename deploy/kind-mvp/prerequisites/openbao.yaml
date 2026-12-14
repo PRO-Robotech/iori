@@ -1,0 +1,97 @@
+fullnameOverride: openbao
+global:
+  tlsDisable: false
+injector:
+  enabled: false
+csi:
+  enabled: false
+ui:
+  enabled: false
+server:
+  image:
+    registry: ghcr.io
+    repository: openbao/openbao
+    tag: 2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  authDelegator:
+    enabled: false
+  serviceAccount:
+    serviceDiscovery:
+      enabled: false
+  service:
+    type: ClusterIP
+    # The operator can reach the sealed server to initialize or unseal it.
+    publishNotReadyAddresses: true
+  readinessProbe:
+    path: /v1/sys/health
+  dataStorage:
+    enabled: true
+    size: 2Gi
+    mountPath: /bao/data
+    storageClass: standard
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  dev:
+    enabled: false
+  ha:
+    enabled: false
+    apiAddr: https://openbao.iory-system.svc.cluster.local:8200
+  standalone:
+    enabled: true
+    config: |
+      ui = false
+      log_level = "info"
+      storage "pebbledb" {
+        path = "/bao/data/storage"
+      }
+      listener "tcp" {
+        address = "0.0.0.0:8200"
+        tls_cert_file = "/etc/iory-tls/tls.crt"
+        tls_key_file = "/etc/iory-tls/tls.key"
+        tls_min_version = "tls12"
+      }
+      audit "file" "mvp" {
+        description = "Iori local MVP audit log"
+        options {
+          file_path = "/bao/data/audit.jsonl"
+          mode = "0600"
+          log_raw = "false"
+          hmac_accessor = "true"
+        }
+      }
+  statefulSet:
+    securityContext:
+      pod:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      container:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: [ALL]
+  volumes:
+    - name: mvp-tls
+      secret:
+        secretName: openbao-tls
+        defaultMode: 0440
+    - name: mvp-tmp
+      emptyDir:
+        sizeLimit: 64Mi
+  volumeMounts:
+    - name: mvp-tls
+      mountPath: /etc/iory-tls
+      readOnly: true
+    - name: mvp-tmp
+      mountPath: /tmp
