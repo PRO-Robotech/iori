@@ -30,6 +30,10 @@ IMAGE_REF=$(scripts/publish-project-image.sh "$build_dir/image" "$example_commit
 
 Для собственного контура Sigstore передайте сборщику `IORI_IMAGE_SIGNING_CONFIG` и `IORI_IMAGE_TRUSTED_ROOT` как пути к закреплённым конфигурации подписи и корню доверия площадки. Пара используется при подписи и повторной проверке. Настройте Kyverno на совместимый корень площадки и тот же ключ издателя. [Настройка собственного контура Sigstore](https://docs.sigstore.dev/cosign/system_config/custom_components/)
 
+Для `trusted-build` подготовьте Statement v1 с SLSA provenance v1 в доверенном шаге сборки. Передайте шагу публикации два файла через `IORI_IMAGE_BUILD_STATEMENT` и `IORI_IMAGE_BUILD_POLICY`. В JSON политики укажите `version: 1`, `sourceUri`, `builderId`, `buildType` и утверждённый объект `externalParameters`. Statement должен содержать единственный subject с именем `registry/repository` и SHA-256 образа, а запись этого источника должна содержать точный Git commit сборки. Значения политики владелец площадки задаёт независимо от Statement.
+
+Запустите ту же команду публикации с `IORI_IMAGE_ADMISSION_PROFILE=trusted-build` и обоими путями Sigstore. Установите Cosign `v3.1.6` и ORAS `v1.4.0` в контуре сборки и настройте доступ к реестру с OCI 1.1 Referrers API. После сверки параметров скрипт подписывает подготовленный Statement и прикрепляет один Sigstore bundle к тому же digest. Он выдаёт `IMAGE_REF` после чтения прикреплённого bundle из реестра и проверки его тем же открытым ключом и корнем доверия. Без указания профиля действует базовый режим с подписью точного digest. [Допуск образов в Kyverno](../../deploy/kyverno-admission/README.md) · [ORAS attach](https://oras.land/docs/commands/oras_attach/)
+
 ### Приватный GitHub-репозиторий и запуск по push
 
 Сейчас скрипт собирает точный commit SHA из уже доступной локальной Git-копии. Для ранней проверки приватного репозитория загрузите его в CI клиента штатным способом и выполните те же шаги сборки и публикации. Описанная ниже GitHub App-интеграция нужна для автоматического запуска сборки с площадки.
