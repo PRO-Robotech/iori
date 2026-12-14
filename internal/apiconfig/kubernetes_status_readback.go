@@ -147,6 +147,7 @@ func (r routedDeploymentReadback) verify(ctx context.Context, query statuseviden
 	point, scope := query.Point, query.Scope
 	if scope.Address != r.route.Address || query.ComponentID != r.scope.ComponentID ||
 		query.RouteID != r.route.RouteID || query.RouteVersion != r.route.RouteVersion ||
+		query.RouteTarget != (store.FenceTarget{Kind: "routes", TargetID: r.route.TargetID}) ||
 		!slices.Contains(query.ProtectedTargets, store.FenceTarget{Kind: "routes", TargetID: r.route.TargetID}) ||
 		!slices.Contains(query.ProtectedTargets, store.FenceTarget{Kind: "workloads", TargetID: r.workload.TargetID}) ||
 		point.Kind != statusevidence.KindInstances || point.Result != statusevidence.Confirmed || point.ValidFrom.IsZero() ||
@@ -223,6 +224,12 @@ func (r routedDeploymentReadback) verify(ctx context.Context, query statuseviden
 			return errUnavailableDeploymentObservation
 		}
 		seen[id] = true
+	}
+	// A successor can reserve another edit under the same fence while
+	// Kubernetes still serves the old Deployment and Ready Pods.
+	closing, err := r.applied.ReadAppliedSlot(ctx, r.route, fence, r.workload.TargetID)
+	if err != nil || closing != edit || ctx.Err() != nil {
+		return errUnavailableDeploymentObservation
 	}
 	for _, pod := range response.Pods {
 		if !pod.Ready || !ready[string(pod.UID)] {

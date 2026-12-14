@@ -57,6 +57,7 @@ func TestRoutedReadbackJoinsTheSavedPointWithTheCurrentDeployment(t *testing.T) 
 		Scope: statusevidence.Scope{Address: address, AssignmentGeneration: fence.Generation,
 			SpecRevision: fence.Revision, ProtectedTargetsDigest: fence.TargetsDigest},
 		ProtectedTargets:    []store.FenceTarget{{Kind: "workloads", TargetID: key.TargetID}, {Kind: "routes", TargetID: route.TargetID}},
+		RouteTarget:         store.FenceTarget{Kind: "routes", TargetID: route.TargetID},
 		ControllerSubjectID: fence.ControllerID, ComponentID: "web", RouteID: route.RouteID, RouteVersion: route.RouteVersion,
 		DeclaredImage: "registry.example/app@" + digest, Replicas: 1, ObservedAt: point,
 		Point: statusevidence.ReadEvidence{
@@ -70,17 +71,23 @@ func TestRoutedReadbackJoinsTheSavedPointWithTheCurrentDeployment(t *testing.T) 
 		},
 	}
 	for _, tc := range []struct {
-		name  string
-		edit  func(*routeledger.SlotEdit)
-		point func(*statusevidence.CurrentWorkload)
-		reply func(*deploymentReadbackResponse) error
-		want  error
-		calls [2]int
+		name      string
+		edit      func(*routeledger.SlotEdit)
+		closeEdit func(*routeledger.SlotEdit)
+		point     func(*statusevidence.CurrentWorkload)
+		reply     func(*deploymentReadbackResponse) error
+		want      error
+		calls     [2]int
 	}{
-		{name: "same pod", calls: [2]int{1, 1}},
+		{name: "same pod", calls: [2]int{2, 1}},
 		{name: "current read cannot supply a missing historical point", point: func(q *statusevidence.CurrentWorkload) { q.Point.ValidThrough = point.Add(-time.Second) }, want: errUnavailableDeploymentObservation},
+		{name: "HTTPS evidence selected a different protected route", point: func(q *statusevidence.CurrentWorkload) {
+			q.RouteTarget = store.FenceTarget{Kind: "routes", TargetID: "other-routes"}
+			q.ProtectedTargets = append(q.ProtectedTargets, q.RouteTarget)
+		}, want: errUnavailableDeploymentObservation},
 		{name: "current route edit advanced", edit: func(e *routeledger.SlotEdit) { e.Epoch++ }, want: errUnavailableDeploymentObservation, calls: [2]int{1, 0}},
-		{name: "new ready pod", reply: func(reply *deploymentReadbackResponse) error { reply.Pods[0].UID = "pod-b"; return nil }, want: statusevidence.ErrCurrentWorkloadMismatch, calls: [2]int{1, 1}},
+		{name: "route edit advanced during Kubernetes read", closeEdit: func(e *routeledger.SlotEdit) { e.Epoch++ }, want: errUnavailableDeploymentObservation, calls: [2]int{2, 1}},
+		{name: "new ready pod", reply: func(reply *deploymentReadbackResponse) error { reply.Pods[0].UID = "pod-b"; return nil }, want: statusevidence.ErrCurrentWorkloadMismatch, calls: [2]int{2, 1}},
 		{name: "observation is unavailable", reply: func(_ *deploymentReadbackResponse) error { return errors.New("readback returned 503") }, want: errUnavailableDeploymentObservation, calls: [2]int{1, 1}},
 		{name: "foreign deployment", reply: func(reply *deploymentReadbackResponse) error { reply.DeploymentUID = "foreign"; return nil }, want: errUnavailableDeploymentObservation, calls: [2]int{1, 1}},
 		{name: "wrong applied command", reply: func(reply *deploymentReadbackResponse) error { reply.CommandMarker = "wrong"; return nil }, want: errUnavailableDeploymentObservation, calls: [2]int{1, 1}},
@@ -102,6 +109,9 @@ func TestRoutedReadbackJoinsTheSavedPointWithTheCurrentDeployment(t *testing.T) 
 					response := edit
 					if tc.edit != nil {
 						tc.edit(&response)
+					}
+					if calls[0] == 2 && tc.closeEdit != nil {
+						tc.closeEdit(&response)
 					}
 					return response, nil
 				}),

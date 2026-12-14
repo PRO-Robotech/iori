@@ -47,6 +47,7 @@ type CurrentWorkloadVerifier interface {
 type CurrentWorkload struct {
 	Scope                                                   Scope
 	ProtectedTargets                                        []store.FenceTarget
+	RouteTarget                                             store.FenceTarget
 	ControllerSubjectID, ComponentID, RouteID, RouteVersion string
 	DeclaredImage                                           string
 	Replicas                                                int32

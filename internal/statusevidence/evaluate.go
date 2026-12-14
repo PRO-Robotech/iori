@@ -129,7 +129,7 @@ func Evaluate(ctx context.Context, authority Authority, query Query, report *ior
 			route := refOf(item.spec.spec.GetRoute())
 			err := current.VerifyCurrentWorkload(ctx, CurrentWorkload{
 				Scope: e.request.Scope, ProtectedTargets: e.request.ProtectedTargets, ControllerSubjectID: query.ControllerSubjectID,
-				ComponentID: item.input.GetComponentId(), RouteID: route.id, RouteVersion: route.version,
+				ComponentID: item.input.GetComponentId(), RouteID: route.id, RouteVersion: route.version, RouteTarget: e.rows[item.route].Target,
 				DeclaredImage: item.spec.spec.GetImage(), Replicas: item.spec.spec.GetReplicas(),
 				ObservedAt: e.observedAt, Point: e.rows[item.instances],
 			})

@@ -153,7 +153,7 @@ func TestWebEvidenceRequiresOneAuthoritativeMeasurement(t *testing.T) {
 				calls++
 				if current.DeclaredImage != declared.Image || !current.ObservedAt.Equal(now) ||
 					current.Point.SnapshotID != "instances" || !current.Point.ValidThrough.Equal(now) ||
-					current.RouteID != "route" || current.RouteVersion != "v1" {
+					current.RouteID != "route" || current.RouteVersion != "v1" || current.RouteTarget != protected[1] {
 					t.Fatalf("current readback has the wrong point or declaration: %+v", current)
 				}
 				return tc.liveErr
