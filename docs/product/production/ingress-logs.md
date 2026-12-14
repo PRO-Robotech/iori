@@ -6,6 +6,18 @@ Kaname проверяет отдельное право `readIngressLogs` на �
 
 В установочном пакете схема ответа лежит в `contracts/openapi-v1.yaml`, а глагол и тип субъекта описаны в `contracts/kaname-catalog.iam.yaml`. В исходном дереве рядом с этим руководством лежит `openapi-v1.yaml`, а исходный каталог находится в `deploy/kaname/iori.iam.yaml`.
 
-Для включения ручки опубликуйте каталог Iori ревизии 3 в Kaname, подтвердите активную ревизию модели и обновите установленные пины регистрации Iori на опубликованный каталог и модель. Затем настройте `runtime.ingressLogs` с полями `queryUrl` и `tls`. Нужен полный HTTPS-адрес частного прокси с окончанием `/select/logsql/query`. В `tls` укажите файлы `caFile`, `certificateFile` и `keyFile` выделенной клиентской роли Iori. Параллельно следуют штатные процедуры развёртывания политики без автоматической выдачи права прежним ролям.
+Для включения чтения опубликуйте каталог Iori ревизии 4 в Kaname, подтвердите активную ревизию модели и обновите установленные пины регистрации Iori на опубликованный каталог и модель. Затем настройте `runtime.ingressLogs` с полями `queryUrl` и `tls`. Нужен полный HTTPS-адрес частного прокси с окончанием `/select/logsql/query`. В `tls` укажите файлы `caFile`, `certificateFile` и `keyFile` выделенной клиентской роли Iori. Перед активацией проверьте широкие выдачи с `*`: Kaname распространяет применимые выдачи на новые действия каталога.
 
-Прокси принимает только mTLS-клиента Iori, разрешает проверенные Iori заголовки `X-Iori-Account-Id` и `X-Iori-Application-Id` через свою карту в числовой tenant и сам выставляет backend-заголовки. Прокси отклоняет неизвестную пару и держит VictoriaLogs во внутренней сети. Iori запрашивает записи `source=envoy_access` с точными `account_id`, `project_id`, `application_id` и `environment_id`. Прокси сохраняет этот scope и указанные поля в потоке `application/stream+json`. Iori проверяет их для каждой строки и отдаёт только поля из публичной схемы. [Контракт VictoriaLogs](https://docs.victoriametrics.com/victorialogs/querying/#querying-logs)
+Прокси принимает только mTLS-клиента Iori, разрешает проверенные Iori заголовки `X-Iori-Account-Id` и `X-Iori-Application-Id` через свою карту в числовой tenant и сам выставляет backend-заголовки. Прокси отклоняет неизвестную пару и держит VictoriaLogs во внутренней сети. Iori запрашивает записи `source=envoy_access` с точными `account_id`, `project_id`, `application_id` и `environment_id`. Iori проверяет scope каждой строки потока `application/stream+json` и отдаёт только поля из публичной схемы. [Контракт VictoriaLogs](https://docs.victoriametrics.com/victorialogs/querying/#querying-logs)
+
+## Сборка, приложение и база данных
+
+| Запрос от CLI | Маршрут окружения | Право Kaname |
+| --- | --- | --- |
+| `iori logs build` | `GET /buildLogs` | `readBuildLogs` |
+| `iori logs app` | `GET /applicationLogs` | `readApplicationLogs` |
+| `iori logs db --database NAME` | `GET /databaseLogs?database=NAME` | `readDatabaseLogs` |
+
+Каждый запрос читает отдельный источник по тому же интервалу и пределу. Для базы Iori сверяет ID с заказом в сохранённой декларации окружения до обращения к VictoriaLogs. Отдельное право проверяется на окружении. При наличии права возвращаются строки только выбранного заказа. Для базы доступен stdout/stderr её процесса.
+
+Опубликуйте каталог Iori ревизии 4, обновите пины активной модели и регистрации и явно выдайте нужные права. В `runtime.workloadLogs` задайте `queryUrl` и `tls` в том же формате, что и для ingress. Настройте привязки наблюдаемых Pod в чарте телеметрии. Сам Kubernetes Pod и сообщения его процесса не назначают tenant. Iori проверяет источник, точную область, временное окно и наличие или отсутствие ID базы во всех строках. При ошибке проверки данных вся страница закрывается.

@@ -39,6 +39,10 @@ const usage = `Usage:
   iori spec show --env ID --revision N
   iori operation get --id ID
   iori status --env ID [--revision N] [--watch --timeout 10m]
+  iori logs ingress --env ID [--since 5m | --start UNIX --end UNIX] [--limit N]
+  iori logs build --env ID [--since 5m | --start UNIX --end UNIX] [--limit N]
+  iori logs app --env ID [--since 5m | --start UNIX --end UNIX] [--limit N]
+  iori logs db --env ID --database NAME [--since 5m | --start UNIX --end UNIX] [--limit N]
   iori deploy --env ID --spec FILE [--intent-file PATH] [--write-precondition-file PATH] [--wait --timeout 10m]
   iori rollback --env ID --to N [--intent-file PATH] [--wait --timeout 10m]
   iori promote --from-env SRC --revision R --env DST --spec FILE [--intent-file PATH] [--wait --timeout 10m]
@@ -71,6 +75,7 @@ type command struct {
 	watch, wait, includeValues                                               bool
 	timeout                                                                  time.Duration
 	login                                                                    loginOptions
+	logs                                                                     logOptions
 	profileUpdate                                                            profileOptions
 }
 
@@ -102,6 +107,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runAuthLogin(ctx, cmd, stdout, stderr)
 	case "profile set":
 		return runProfileSet(cmd, stdout, stderr)
+	case "logs ingress", "logs build", "logs app", "logs db":
+		return runLogs(ctx, cmd, stdout, stderr)
 	case "deploy", "rollback", "promote", "resume", "app create", "env create":
 		return runMutation(ctx, cmd, stdout, stderr)
 	case "secret list", "config list", "secret get", "config get", "secret read":
@@ -190,7 +197,7 @@ func parseCommand(args []string) (command, error) {
 	cmd.name = args[0]
 	args = args[1:]
 	switch cmd.name {
-	case "app", "env", "spec", "operation", "secret", "config", "auth", "profile":
+	case "app", "env", "spec", "operation", "secret", "config", "auth", "profile", "logs":
 		if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 			return cmd, flag.ErrHelp
 		}
@@ -207,6 +214,10 @@ func parseCommand(args []string) (command, error) {
 	flags.StringVar(&cmd.output, "output", "json", "output format")
 	if cmd.name == "auth login" || cmd.name == "profile set" {
 		return parseProfileCommand(&cmd, flags, args)
+	}
+	switch cmd.name {
+	case "logs ingress", "logs build", "logs app", "logs db":
+		return parseLogsCommand(&cmd, flags, args)
 	}
 	if kind, action, ok := vaultCommand(cmd.name); ok {
 		return parseVaultCommand(&cmd, flags, args, kind, action)

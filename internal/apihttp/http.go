@@ -190,7 +190,8 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, apierror.InsufficientAuthentication())
 		return
 	}
-	if rpc == applicationMetricsOperation || rpc == ingressLogsOperation {
+	switch rpc {
+	case applicationMetricsOperation, ingressLogsOperation, buildLogsOperation, applicationLogsOperation, databaseLogsOperation:
 		if _, err := readBody(bodyWriter, r, nil); err != nil {
 			writeError(w, err)
 			return
@@ -198,10 +199,13 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		authorized, cancelAuthorization := context.WithDeadline(ctx, actor.ExpiresAt)
 		defer cancelAuthorization()
 		req := r.WithContext(service.WithAttempt(authorized, actor, requestID, "", store.PublicAudience))
-		if rpc == ingressLogsOperation {
-			e.serveIngressLogs(w, req)
-		} else {
+		switch rpc {
+		case applicationMetricsOperation:
 			e.serveApplicationMetrics(w, req)
+		case ingressLogsOperation:
+			e.serveIngressLogs(w, req)
+		default:
+			e.serveWorkloadLogs(w, req, rpc)
 		}
 		return
 	}
@@ -266,6 +270,11 @@ func (e *edge) route(method, path string) (protoreflect.MessageDescriptor, strin
 		}
 		if e.observability.IngressLogsEnabled() && ingressLogsPath.MatchString(path) {
 			return nil, ingressLogsOperation, true
+		}
+		if e.observability.WorkloadLogsEnabled() {
+			if operation := workloadLogsOperation(path); operation != "" {
+				return nil, operation, true
+			}
 		}
 	}
 	if e.vaultEnabled {

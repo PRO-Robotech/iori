@@ -99,8 +99,8 @@ func TestIoriPublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if revision, declared := module.Revision(); !declared || revision != 3 {
-		t.Fatalf("expected Iori action catalog revision 3, got %d", revision)
+	if revision, declared := module.Revision(); !declared || revision != 4 {
+		t.Fatalf("expected Iori action catalog revision 4, got %d", revision)
 	}
 	rowset, err := modulecatalog.RowsOf(module)
 	if err != nil {
@@ -187,8 +187,11 @@ func checkOpenAPI(t *testing.T, policy policyDocument, api openAPIDocument) {
 		}{op, endpoint}
 	}
 	httpOnly := map[string]struct{ permission, action string }{
-		"GET /environments/{environment_id}/metrics":     {"iori.environments.getRevisionStatus", "readRevisionStatus"},
-		"GET /environments/{environment_id}/ingressLogs": {"iori.environments.readIngressLogs", "readIngressLogs"},
+		"GET /environments/{environment_id}/metrics":         {"iori.environments.getRevisionStatus", "readRevisionStatus"},
+		"GET /environments/{environment_id}/ingressLogs":     {"iori.environments.readIngressLogs", "readIngressLogs"},
+		"GET /environments/{environment_id}/buildLogs":       {"iori.environments.readBuildLogs", "readBuildLogs"},
+		"GET /environments/{environment_id}/applicationLogs": {"iori.environments.readApplicationLogs", "readApplicationLogs"},
+		"GET /environments/{environment_id}/databaseLogs":    {"iori.environments.readDatabaseLogs", "readDatabaseLogs"},
 	}
 	for path, methods := range api.Paths {
 		for method, op := range methods {
@@ -331,6 +334,9 @@ func checkContextualTargets(t *testing.T, policy policyDocument) {
 		{"vault_intent_maintenance", "iori_environment", "closeVaultIntent"},
 		{"register_module_footprints", "account", "fga_writer"},
 		{"application_ingress_logs", "iori_environment", "readIngressLogs"},
+		{"application_build_logs", "iori_environment", "readBuildLogs"},
+		{"application_runtime_logs", "iori_environment", "readApplicationLogs"},
+		{"database_runtime_logs", "iori_environment", "readDatabaseLogs"},
 	}
 	if !slices.Equal(policy.Supplemental, supplemental) {
 		t.Errorf("supplemental coordinates = %v, want %v", policy.Supplemental, supplemental)
@@ -407,7 +413,7 @@ func checkCatalog(t *testing.T, module *manifest.Manifest, rows modulecatalog.De
 				subjects = []string{"user", "service_account"}
 			case "readControllerTarget", "reportAssignmentBarrier", "reportStatus":
 				subjects = []string{"service_account"}
-			case "readIngressLogs":
+			case "readIngressLogs", "readBuildLogs", "readApplicationLogs", "readDatabaseLogs":
 				subjects = []string{"user"}
 			}
 			declaredSubjects := verb.Subjects

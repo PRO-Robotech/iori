@@ -32,6 +32,7 @@ type RuntimeConfig struct {
 	DatabaseRequests       []apiruntime.DatabaseRequestOffer `json:"databaseRequests,omitempty"`
 	ApplicationMetrics     *applicationMetricsConfig         `json:"applicationMetrics,omitempty"`
 	IngressLogs            *ingressLogsConfig                `json:"ingressLogs,omitempty"`
+	WorkloadLogs           *ingressLogsConfig                `json:"workloadLogs,omitempty"`
 }
 
 type applicationMetricsConfig struct {
@@ -181,6 +182,15 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 	if runtime.IngressLogs != nil {
 		if result.IngressLogs, err = runtime.IngressLogs.load(); err != nil {
 			return apiruntime.Config{}, fmt.Errorf("load runtime.ingressLogs: %w", err)
+		}
+	}
+	if runtime.WorkloadLogs != nil {
+		credentials, err := runtime.WorkloadLogs.TLS.Load()
+		if err != nil {
+			return apiruntime.Config{}, fmt.Errorf("load runtime.workloadLogs TLS: %w", err)
+		}
+		if result.WorkloadLogs, err = ingresslogs.NewWorkload(runtime.WorkloadLogs.QueryURL, credentials); err != nil {
+			return apiruntime.Config{}, fmt.Errorf("load runtime.workloadLogs: %w", err)
 		}
 	}
 	if runtime.KanameIssuer == "" || runtime.PublicKaname.Audience == "" || runtime.PrivateKaname.Audience == "" ||

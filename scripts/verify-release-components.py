@@ -93,6 +93,7 @@ IMAGES = {
     33: V32_IMAGES,
     34: V32_IMAGES,
     35: V32_IMAGES,
+    36: V32_IMAGES,
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -112,6 +113,7 @@ NATIVE_COMPONENTS = {
     33: ("iori", "iori-launch", "iori-runtime-guard"),
     34: ("iori", "iori-launch", "iori-runtime-guard"),
     35: ("iori", "iori-launch", "iori-runtime-guard"),
+    36: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -188,6 +190,7 @@ V33_PROJECT_BUILD_ASSETS = {
 V34_DEPLOYMENT_EXECUTABLES = {"scripts/render-release-components.py"}
 V35_ADMISSION_EXECUTABLES = {"deploy/kyverno-admission/post-renderer/harden-rbac.py"}
 V35_ADMISSION_ASSETS = {"deploy/kyverno-admission/post-renderer/plugin.yaml"} | V35_ADMISSION_EXECUTABLES
+V36_OBSERVABILITY_ASSETS = {"deploy/observability/config/workload.vrl"}
 
 
 def require(condition, message):
@@ -323,10 +326,12 @@ def verify_site_assets(root, assets, checksums, version):
         expected |= V34_DEPLOYMENT_EXECUTABLES
     if version >= 35:
         expected |= V35_ADMISSION_ASSETS
+    if version >= 36:
+        expected |= V36_OBSERVABILITY_ASSETS
     executables = (V28_SITE_EXECUTABLES | V29_SITE_EXECUTABLES | V33_PROJECT_BUILD_EXECUTABLES
                    | V34_DEPLOYMENT_EXECUTABLES | V35_ADMISSION_EXECUTABLES)
     mode_checked = (V28_OBSERVABILITY_ASSETS | V29_ADMISSION_ASSETS | V32_DEPLOYMENT_ASSETS
-                    | V33_PROJECT_BUILD_ASSETS | V35_ADMISSION_ASSETS | executables)
+                    | V33_PROJECT_BUILD_ASSETS | V35_ADMISSION_ASSETS | V36_OBSERVABILITY_ASSETS | executables)
     require(isinstance(assets, dict) and set(assets) == expected, "unexpected release site asset inventory")
     for name, entry in assets.items():
         require(isinstance(entry, dict) and set(entry) == {"path", "sha256"},

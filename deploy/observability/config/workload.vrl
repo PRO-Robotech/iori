@@ -1,0 +1,53 @@
+namespace = string!(.kubernetes.pod_namespace)
+pod_name = string!(.kubernetes.pod_name)
+pod_uid = string!(.kubernetes.pod_uid)
+container = string!(.kubernetes.container_name)
+stream = string!(.stream)
+
+# Vector annotates the image only for a regular Pod.spec.containers entry.
+# The API UID must also agree with the kubelet log directory, even when a name is reused.
+origin = namespace + "/" + pod_uid + "/" + container
+scope = object!(get!(bindings, [origin]))
+file_prefix = "/var/log/pods/" + namespace + "_" + pod_name + "_" + pod_uid + "/" + container + "/"
+if string!(.kubernetes.container_image) == "" ||
+    scope.pod_name != pod_name ||
+    !includes(["iori_build", "iori_app", "iori_database"], scope.source) ||
+    !starts_with(string!(.file), file_prefix) ||
+    !includes(["stdout", "stderr"], stream) {
+  abort
+}
+
+event_time = if is_timestamp(.timestamp) { .timestamp } else { parse_timestamp!(string!(.timestamp), "%+") }
+message = string!(.message)
+# Normalize invalid UTF-8. The byte length is at least the number of Unicode characters.
+message = truncate(message, length(message))
+# Match the Iori reader's byte limit, keeping the longest complete UTF-8 prefix.
+if length(message) > 4096 {
+  suffix = "…"
+  prefix_limit = 4096 - length(suffix)
+  prefix_chars = strlen(slice!(message, 0, prefix_limit))
+  prefix = truncate(message, prefix_chars)
+  if length(prefix) > prefix_limit {
+    prefix = truncate(prefix, prefix_chars - 1)
+  }
+  message = prefix + suffix
+}
+
+. = {
+  "message": message,
+  "timestamp": event_time,
+  "source": scope.source,
+  "cluster_id": scope.cluster_id,
+  "account_id": scope.account_id,
+  "project_id": scope.project_id,
+  "application_id": scope.application_id,
+  "environment_id": scope.environment_id,
+  "pod_name": pod_name,
+  "container": container,
+  "stream": stream,
+  "logs_tenant": scope.tenant
+}
+
+if scope.source == "iori_database" {
+  .database_id = string!(scope.database_id)
+}

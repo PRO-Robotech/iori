@@ -67,7 +67,7 @@ func TestVaultReadCommands(t *testing.T) {
 				args = append(args, "--out-file", path)
 			}
 			var calls atomic.Int32
-			configureVaultReadFixture(t, directory, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			configureReadCommandFixture(t, directory, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				body, err := io.ReadAll(r.Body)
 				if err != nil || r.Method != tt.method || r.URL.RequestURI() != tt.uri || string(body) != tt.request ||
@@ -107,7 +107,7 @@ func TestVaultReadCommands(t *testing.T) {
 func TestVaultReadRefusesExistingOutputsBeforeRequest(t *testing.T) {
 	directory := protectedFixtureDir(t)
 	var calls atomic.Int32
-	configureVaultReadFixture(t, directory, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	configureReadCommandFixture(t, directory, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
@@ -159,7 +159,7 @@ func TestVaultReadRejectsUnexpectedValuesWithoutDisclosure(t *testing.T) {
 			if tt.secretRead {
 				args = []string{"secret", "read", "--secret", vaultReadTestSecret, "--version", vaultReadTestVersion, "--out-file", path}
 			}
-			configureVaultReadFixture(t, directory, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			configureReadCommandFixture(t, directory, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				fmt.Fprint(w, tt.response)
 			}))
 			var stdout, stderr bytes.Buffer
@@ -181,7 +181,7 @@ func vaultReadFixtureMetadata(kind, id, registration string) string {
 		id, kind, vaultReadTestEnvironment, vaultReadTestVersion, registration)
 }
 
-func configureVaultReadFixture(t *testing.T, directory string, handler http.Handler) {
+func configureReadCommandFixture(t *testing.T, directory string, handler http.Handler) {
 	t.Helper()
 	t.Setenv("XDG_CONFIG_HOME", directory)
 	t.Setenv("IORI_PROFILE", "fixture")

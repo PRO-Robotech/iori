@@ -63,8 +63,12 @@ type Client struct {
 }
 
 func New(queryURL string, credentials *tls.Config) (*Client, error) {
+	return newClient(queryURL, credentials, maxReply)
+}
+
+func newClient(queryURL string, credentials *tls.Config, maxReplyBytes int64) (*Client, error) {
 	transport, err := observabilityhttp.New(observabilityhttp.Config{
-		URL: queryURL, PathSuffix: queryPath, TLS: credentials, ReplyType: "application/stream+json", MaxReplyBytes: maxReply,
+		URL: queryURL, PathSuffix: queryPath, TLS: credentials, ReplyType: "application/stream+json", MaxReplyBytes: maxReplyBytes,
 	})
 	if err != nil {
 		return nil, err
@@ -77,8 +81,16 @@ func (c *Client) Read(ctx context.Context, address store.Address, query Query) (
 		address.ApplicationID == "" || address.EnvironmentID == "" {
 		return nil, ErrUnavailable
 	}
+	raw, err := c.read(ctx, address, query, expression(address))
+	if err != nil {
+		return nil, err
+	}
+	return project(raw, address, query)
+}
+
+func (c *Client) read(ctx context.Context, address store.Address, query Query, expression string) ([]byte, error) {
 	form := url.Values{
-		"query": {expression(address)}, "start": {time.Unix(query.Start, 0).UTC().Format(time.RFC3339)},
+		"query": {expression}, "start": {time.Unix(query.Start, 0).UTC().Format(time.RFC3339)},
 		"end": {time.Unix(query.End, 0).UTC().Format(time.RFC3339)}, "limit": {strconv.FormatInt(query.Limit, 10)},
 		"timeout": {"1s"}, "allow_partial_response": {"false"},
 	}
@@ -88,16 +100,20 @@ func (c *Client) Read(ctx context.Context, address store.Address, query Query) (
 	if err != nil {
 		return nil, ErrUnavailable
 	}
-	return project(raw, address, query)
+	return raw, nil
 }
 
 func expression(address store.Address) string {
-	return "source:=" + strconv.Quote(dataset) +
+	return scopeExpression(dataset, address) +
+		" | fields _time, source, account_id, project_id, application_id, environment_id, method, status, duration_ms, bytes_received, bytes_sent"
+}
+
+func scopeExpression(source string, address store.Address) string {
+	return "source:=" + strconv.Quote(source) +
 		" AND account_id:=" + strconv.Quote(address.AccountID) +
 		" AND project_id:=" + strconv.Quote(address.ProjectID) +
 		" AND application_id:=" + strconv.Quote(address.ApplicationID) +
-		" AND environment_id:=" + strconv.Quote(address.EnvironmentID) +
-		" | fields _time, source, account_id, project_id, application_id, environment_id, method, status, duration_ms, bytes_received, bytes_sent"
+		" AND environment_id:=" + strconv.Quote(address.EnvironmentID)
 }
 
 func project(raw []byte, address store.Address, query Query) ([]Event, error) {

@@ -1,6 +1,6 @@
 apiVersion: v2
 name: iori-observability
-description: Operator-only Iori edge logs and request metrics
+description: Iori edge and enrolled workload logs with request metrics
 type: application
 version: 0.1.0
 kubeVersion: ">=1.34.0-0"

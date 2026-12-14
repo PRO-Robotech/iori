@@ -98,6 +98,7 @@ type Service struct {
 
 	applicationMetrics ApplicationMetricsReader
 	ingressLogs        IngressLogsReader
+	workloadLogs       WorkloadLogsReader
 	vault              *vaultResources
 	requestQuota       RequestQuota
 }

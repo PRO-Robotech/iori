@@ -1,6 +1,6 @@
 # Каталог Iori для Kaname
 
-[`iori.iam.yaml`](iori.iam.yaml) — документ модуля `iori` редакции 3 для Kaname
+[`iori.iam.yaml`](iori.iam.yaml) — документ модуля `iori` редакции 4 для Kaname
 `c6a9a0d513bb9957e395435aa65e965127b4b161`. [`policy-targets.json`](policy-targets.json)
 содержит публичные и приватные RPC, точные типы целей и дополнительные
 проверки по [контракту API](../../docs/product/production/api-contract.md) и
@@ -10,7 +10,9 @@ Kaname обрабатывает каталог Iori, назначения и о�
 Профиль `iori-check` берёт допустимые пообъектные действия из активного каталога,
 а виды их субъектов из модели той же публикации. Вызов проверяет текущую
 регистрацию ресурса и область Account и Project перед решением IAM. Для
-`readIngressLogs` допустим пользовательский субъект.
+`readIngressLogs`, `readBuildLogs`, `readApplicationLogs` и
+`readDatabaseLogs` допустим пользовательский субъект. Права выдаются
+по отдельности на `iori_environment`.
 Внешний провижионер Iori связывает эти решения IAM с политиками Vault.
 Доверие к issuer и JWKS, сопоставление субъектов и управление политиками
 Vault настраиваются в интеграции Iori.

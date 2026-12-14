@@ -1,6 +1,7 @@
 clusterId: ""
 edgeWriterUsernames: []
 routeBindings: []
+workloadBindings: []
 
 storage:
   className: ""

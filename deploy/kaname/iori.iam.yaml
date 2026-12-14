@@ -1,6 +1,6 @@
 apiVersion: iam/v1
 module: iori
-revision: 3
+revision: 4
 resources:
   - name: application
     objectType: iori_application
@@ -27,9 +27,12 @@ resources:
       - {name: createSecret, class: createsecret, from: [parent]}
       - {name: listConfigs, class: listconfigs, from: [parent]}
       - {name: listSecrets, class: listsecrets, from: [parent]}
+      - {name: readApplicationLogs, class: readapplicationlogs, from: [parent], subjects: [user]}
       - {name: readAssignment, class: readassignment, from: [parent]}
       - {name: readAudit, class: readaudit, from: [parent]}
+      - {name: readBuildLogs, class: readbuildlogs, from: [parent], subjects: [user]}
       - {name: readControllerTarget, class: readcontrollertarget, from: [parent], subjects: [service_account]}
+      - {name: readDatabaseLogs, class: readdatabaselogs, from: [parent], subjects: [user]}
       - {name: readEnvironment, class: readenvironment, from: [parent]}
       - {name: readIngressLogs, class: readingresslogs, from: [parent], subjects: [user]}
       - {name: readRevisionStatus, class: readrevisionstatus, from: [parent]}

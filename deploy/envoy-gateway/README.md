@@ -40,4 +40,4 @@ helm upgrade --install account-edge deploy/envoy-gateway -n acc-example \
 
 Для клиентских логов используйте [операторный чарт наблюдаемости](../observability/README.md) и его пострендерер. Пострендерер назначает каноническую область маршрута под правами владельца доставки. Vector принимает структурированные записи только из выделенного контура Envoy и публикует их в tenant приложения. Поля запроса с пользовательскими данными отбрасываются перед отправкой в VictoriaLogs.
 
-Журнал конкретного Environment читает Iori через `GET /iori/v1/environments/{environment_id}/ingressLogs`. Для выдачи нужны штатный mTLS-прокси, опубликованный каталог Iori ревизии 3 и право `readIngressLogs` в Kaname. [Контракт чтения](../../docs/product/production/ingress-logs.md)
+Журнал конкретного Environment читает Iori через `GET /iori/v1/environments/{environment_id}/ingressLogs`. Для выдачи нужны штатный mTLS-прокси, опубликованный каталог Iori ревизии 4 и право `readIngressLogs` в Kaname. [Контракт чтения](../../docs/product/production/ingress-logs.md)

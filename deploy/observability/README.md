@@ -1,6 +1,6 @@
 # Операторская наблюдаемость Iori
 
-Чарт поднимает VictoriaLogs и VictoriaMetrics через VictoriaMetrics Operator. Каждый backend получает одну реплику, свой PVC и ClusterIP. Vector читает access logs Envoy с каждого Linux-узла и из одних и тех же проверенных событий отправляет JSON-строки в VictoriaLogs и метрики в VictoriaMetrics. При включении частного Envoy query-proxy оба API чтения доступны серверу Iori по mTLS. Клиентское приложение обращается к серверу Iori с собственной авторизацией. [VLSingle](https://docs.victoriametrics.com/operator/resources/vlsingle/) · [VMSingle](https://docs.victoriametrics.com/operator/resources/vmsingle/) · [Vector Kubernetes logs](https://vector.dev/docs/reference/configuration/sources/kubernetes_logs/)
+Чарт поднимает VictoriaLogs и VictoriaMetrics через VictoriaMetrics Operator. Каждый backend получает одну реплику, свой PVC и ClusterIP. Vector читает access logs Envoy и CRI-журналы подключённых контейнеров с каждого Linux-узла. Из проверенных событий Envoy он также формирует метрики запросов. При включении частного Envoy query-proxy оба API чтения доступны серверу Iori по mTLS. Пользователь обращается к Iori со своими полномочиями. [VLSingle](https://docs.victoriametrics.com/operator/resources/vlsingle/) · [VMSingle](https://docs.victoriametrics.com/operator/resources/vmsingle/) · [Vector Kubernetes logs](https://vector.dev/docs/reference/configuration/sources/kubernetes_logs/)
 
 ## Компоненты
 
@@ -40,7 +40,7 @@ helm upgrade --install iori-observability deploy/observability -n iori-observabi
 
 ## Данные и чтение
 
-Все события помечаются `source=envoy_access`, `cluster_id`, `account_id`, `project_id`, `application_id` и `environment_id`. VictoriaLogs получает время CRI, ограниченный HTTP-метод, код, длительность в миллисекундах, объёмы запроса и ответа, а также служебную принадлежность маршрута. Метод вне перечня стандартных значений становится `OTHER`. У Envoy нет операторов печати headers, URI, query, тела, адресов или идентификатора клиентского запроса. Vector ещё раз строит закрытый набор полей.
+События ingress помечаются `source=envoy_access`, `cluster_id`, `account_id`, `project_id`, `application_id` и `environment_id`. VictoriaLogs получает время CRI, ограниченный HTTP-метод, код, длительность в миллисекундах, объёмы запроса и ответа, а также служебную принадлежность маршрута. Метод вне перечня стандартных значений становится `OTHER`. У Envoy нет операторов печати headers, URI, query, тела, адресов или идентификатора клиентского запроса. Vector ещё раз строит закрытый набор полей.
 
 `iori_gateway_http_requests_total` имеет метки области, `instance` по UID Pod и `status_class` со значениями `1xx`–`5xx` либо `none`. `iori_gateway_http_request_duration_seconds` даёт histogram с теми же метками. Источник событийный, поэтому интервалы без проб могут не содержать рядов. Для 5xx используйте rate по `status_class="5xx"` и тем же четырём меткам области. [VictoriaLogs input](https://docs.victoriametrics.com/victorialogs/data-ingestion/vector/) · [Prometheus remote write](https://vector.dev/docs/reference/configuration/sinks/prometheus_remote_write/)
 
@@ -49,15 +49,42 @@ helm upgrade --install iori-observability deploy/observability -n iori-observabi
 По mTLS доступны два точных POST пути на `https://iori-observability-query.iori-observability.svc`.
 
 - `/api/v1/query_range` отправляет предопределённый server-side PromQL в VictoriaMetrics. Сервер Iori проверяет допуск к Environment и сам подставляет четыре точные метки области.
-- `/select/logsql/query` выбирает числовой tenant только по паре `X-Iori-Account-Id` и `X-Iori-Application-Id` от удостоверенного Iori. Envoy перезаписывает числовые заголовки назначения и удаляет переданные Iori scope headers. Iori проверяет право на точный Environment, всегда добавляет `source:="envoy_access"` и четыре метки, а при выдаче проверяет каждую строку и убирает служебные поля.
+- `/select/logsql/query` выбирает числовой tenant только по паре `X-Iori-Account-Id` и `X-Iori-Application-Id` от удостоверенного Iori. Пара может быть заведена через `routeBindings` или `workloadBindings`. Envoy перезаписывает числовые заголовки назначения и удаляет переданные Iori scope headers. Iori проверяет право на источник и точную область, строит запрос с фиксированными полями и проверяет строки ответа.
 
-### Runtime и журналы сборки
+### Подключение журналов контейнера
 
-Исполняемое подключение этого чарта ограничено потоком `envoy_access`. Регистрировать будущие источники runtime и build следует через отдельный внутренний writer с собственной workload identity, отдельной аудиторией и короткоживущим удостоверением. Нельзя использовать доступ Iori для чтения как допуск к записи. [Kubernetes ServiceAccount identities](https://kubernetes.io/docs/concepts/security/service-accounts/)
+Владелец запуска или оператор площадки сверяет возвращённый Kubernetes API Pod с записью запуска в защищённом каталоге. Он устанавливает канонические Account, Project, Application и Environment и выбирает один разрешённый контейнер из `spec.containers` для записи. После получения UID конкретного Pod оператор добавляет его namespace, имя, UID, имя контейнера и тип потока в `workloadBindings` и применяет Helm values через доверенный контур доставки. Числовой tenant берётся из того же реестра, что для `routeBindings`. Права на изменение Helm values, ConfigMap и Pod коллектора принадлежат оператору площадки.
 
-- Сборщик runtime подтверждает привязку Kubernetes ServiceAccount в namespace Account, Pod UID и актуальной попытки/ревизии у владельца запуска. По защищённой записи площадки он разрешает ровно `account_id`, `project_id`, `application_id` и `environment_id`. В ACL попадает разрешённый структурированный вывод, а строки workload не определяют scope.
-- Внешний сборщик создаёт уникальный `attempt_id` до Git и сохраняет его с каноническими четырьмя ID, назначенным worker и разрешённой операцией. Writer проверяет его workload identity, актуальный lease и точное соответствие `attempt_id` защищённому назначению. Он выставляет `source=build`, `attempt_id` и scope сам, даёт последовательный номер строки с идемпотентностью на повторе и подбирает числовой tenant по тому же реестру. Вывод этапов Git, registry и служебных шагов проходит отдельный allowlist до записи.
-- Для обоих потоков нужны утверждённые производители, строгий вход writer, read-back идентичности владельца и отрицательные проверки чужого scope, оконченной попытки, утечки токена и подмены номера строки. В chart нет ingest endpoint для workload и учётных данных такой записи. [Контракт сборки Iori](../../docs/deployment/project-file.md#клиентские-логи-сборки-образа)
+| `source` | Что подключает оператор |
+|---|---|
+| `iori_build` | Контейнер `build` конкретного штатного сборочного Job в `iori-project-build` или другом namespace, подтверждённом владельцем запуска. Подключается контейнер, чей вывод предназначен для клиента. Журналы сервиса BuildKit и платформенных вспомогательных процессов остаются у оператора. |
+| `iori_app` | Контейнер приложения из подтверждённого запуска в Environment. Namespace Pod совпадает с ID Account. |
+| `iori_database` | Контейнер процесса СУБД из подтверждённого запуска конкретной базы. Namespace берётся из назначения базы. `databaseId` совпадает с заявкой `databaseRequests[].id`. |
+
+Пример записи для процесса СУБД с UID из Kubernetes API и tenant из каталога площадки.
+
+```yaml
+workloadBindings:
+  - accountId: acc-example
+    projectId: ipr-example
+    applicationId: iap-landing
+    environmentId: ien-landing-staging
+    podNamespace: managed-postgres
+    podName: landing-db-1
+    podUid: 0e8c8d3b-5a8f-456b-8844-70c11ee31aac
+    containerName: postgres
+    source: iori_database
+    databaseId: primary
+    logsTenant:
+      accountId: 100
+      projectId: 101
+```
+
+Vector открывает только пути kubelet для перечисленных UID и контейнеров. Он сверяет путь файла, Pod UID и сведения об обычном контейнере из Kubernetes API. Строка stdout или stderr отправляется как `_msg`, время CRI как `_time`. Метки `source`, `cluster_id`, `account_id`, `project_id`, `application_id`, `environment_id`, `pod_name`, `container` и `stream` собираются из подтверждённого назначения и метаданных источника. `database_id` заполняется только для `iori_database`. Vector оставляет содержимое строки непрозрачным и отбрасывает строки других контейнеров, включая init, инжекторы и неподключённые Pod. [Vector Kubernetes logs](https://vector.dev/docs/reference/configuration/sources/kubernetes_logs/) · [Проверка метаданных Pod и контейнера в Vector v0.63.0](https://github.com/vectordotdev/vector/blob/v0.63.0/src/sources/kubernetes_logs/pod_metadata_annotator.rs#L179-L229) · [Поля VictoriaLogs при записи](https://docs.victoriametrics.com/victorialogs/data-ingestion/#http-query-string-parameters)
+
+Строки длиннее 4096 байт Vector сокращает до целого символа UTF-8 и заканчивает знаком `…`.
+
+При замене Pod оператор получает новый подтверждённый UID и вносит отдельную запись. Предыдущую запись убирает по завершении сбора из старого Pod. Применение новых values обновляет конфигурацию DaemonSet. Сбор возможен, пока Vector видит метаданные Pod и kubelet сохраняет файлы. Для короткоживущих Job оператору нужно успеть включить запись при жизни Pod. Привязка по имени и автоматическое подключение новых UID в этом профиле отсутствуют.
 
 ## Проверка
 

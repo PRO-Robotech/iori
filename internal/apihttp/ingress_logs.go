@@ -44,6 +44,10 @@ func parseIngressLogsQuery(raw string) (ingresslogs.Query, bool) {
 	if err != nil || len(params) != 3 {
 		return ingresslogs.Query{}, false
 	}
+	return parseLogWindow(params)
+}
+
+func parseLogWindow(params url.Values) (ingresslogs.Query, bool) {
 	start, startOK := positiveQueryInteger(params["start"])
 	end, endOK := positiveQueryInteger(params["end"])
 	limit, limitOK := positiveQueryInteger(params["limit"])

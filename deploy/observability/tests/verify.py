@@ -264,6 +264,165 @@ def verify_query_tenant_uniqueness(profile_args, temp):
     print("Cross-Project Account/Application rejected; two Environments share one query matcher")
 
 
+def verify_workload_bindings(profile_args, vector, temp):
+    values = yaml.safe_load(VALUES.read_text())
+    front = values["routeBindings"][0]
+    common = {field: front[field] for field in ("accountId", "projectId", "applicationId", "environmentId", "logsTenant")}
+    build = common | {
+        "podNamespace": "iori-project-build",
+        "podName": "build-job-xcvbm", "podUid": "0e8c8d3b-5a8f-456b-8844-70c11ee31aa1",
+        "containerName": "build", "source": "iori_build",
+    }
+    app = common | {
+        "podNamespace": common["accountId"],
+        "podName": "web-rstuvwxyz-cdefg", "podUid": "0e8c8d3b-5a8f-456b-8844-70c11ee31aa2",
+        "containerName": "web", "source": "iori_app",
+    }
+    db = {
+        "accountId": "acc-db", "projectId": "ipr-db", "applicationId": "iap-db", "environmentId": "ien-db",
+        "podNamespace": "managed-postgres",
+        "podName": "postgres-1.canary", "podUid": "0e8c8d3b-5a8f-456b-8844-70c11ee31aa3",
+        "containerName": "postgres", "source": "iori_database", "databaseId": "primary",
+        "logsTenant": {"accountId": 200, "projectId": 201},
+    }
+    path = temp / "workloads.yaml"
+    query_profile = CHART / "values.query-proxy.example.yaml"
+
+    def render_bindings(bindings, routes=values["routeBindings"], **kwargs):
+        path.write_text(yaml.safe_dump(values | {"routeBindings": routes, "workloadBindings": bindings}))
+        return render(*profile_args, "-f", str(path), "-f", str(query_profile), **kwargs)
+
+    def rendered_config(objects, name):
+        return yaml.safe_load(next(obj["data"][name] for obj in objects
+                                   if obj["kind"] == "ConfigMap" and name in obj["data"]))
+
+    render_bindings([db | {"logsTenant": front["logsTenant"]}], succeeds=False, error="bound to distinct applications")
+    render_bindings([app | {"logsTenant": {"accountId": 100, "projectId": 199}}],
+                    succeeds=False, error="bound to distinct VictoriaLogs tenants")
+    render_bindings([db | {"logsTenant": {"accountId": 100, "projectId": 201}}],
+                    succeeds=False, error="inconsistent Account binding")
+    render_bindings([app, app | {"source": "iori_build"}], succeeds=False, error="duplicate workload log binding")
+    render_bindings([app, app | {"containerName": "other", "environmentId": "ien-other"}],
+                    succeeds=False, error="bound to distinct Pods or scopes")
+    render_bindings([app | {"podNamespace": build["podNamespace"]}],
+                    succeeds=False, error="must match Account")
+    for bad in (app | {"databaseId": "idb-extra"}, app | {"source": "envoy_access"},
+                app | {"podUid": "*"}, app | {"podNamespace": "*"},
+                {k: v for k, v in db.items() if k != "databaseId"}):
+        render_bindings([bad], succeeds=False, error="workloadBindings")
+
+    db_only = documents(render_bindings([db], routes=[]))
+    verify_backend_network_policies(db_only, query_proxy=True)
+    solo_vector = rendered_config(db_only, "vector.yaml")
+    assert set(solo_vector["sources"]) == {"workload_logs"}
+    assert set(solo_vector["sinks"]) == {"logs_200_201"}
+    assert any(obj["kind"] == "DaemonSet" for obj in db_only)
+    proxy = rendered_config(db_only, "envoy.yaml")
+    listener = proxy["static_resources"]["listeners"][0]["filter_chains"][0]
+    tls = listener["transport_socket"]["typed_config"]
+    assert tls["require_client_certificate"] is True
+    routes = listener["filters"][0]["typed_config"]["route_config"]["virtual_hosts"][0]["routes"]
+    log_routes = [route for route in routes if route["match"].get("path") == "/select/logsql/query"]
+    assert len(log_routes) == 1
+    assert {header["name"]: header["string_match"]["exact"] for header in log_routes[0]["match"]["headers"]} == {
+        ":method": "POST", "x-iori-account-id": "acc-db", "x-iori-application-id": "iap-db",
+    }
+    assert {header["header"]["key"]: header["header"]["value"] for header in log_routes[0]["request_headers_to_add"]} == {
+        "AccountID": "200", "ProjectID": "201",
+    }
+    print("Workload-only tenant uses the private mTLS query route and exact numeric headers")
+
+    config = rendered_config(documents(render_bindings([build, app, db])), "vector.yaml")
+
+    def directory(binding):
+        return (f"/var/log/pods/{binding['podNamespace']}_{binding['podName']}_{binding['podUid']}"
+                f"/{binding['containerName']}/")
+
+    assert config["sources"]["workload_logs"]["include_paths_glob_patterns"] == [
+        directory(binding) + "*.log*" for binding in (build, app, db)
+    ]
+    assert config["transforms"]["log_tenant"]["inputs"] == ["edge", "workload"]
+    assert config["transforms"]["edge_metrics"]["inputs"] == ["edge"]
+    for name, sink in config["sinks"].items():
+        if name.startswith("logs_"):
+            assert sink["uri"].endswith(
+                "_msg_field=message&_time_field=timestamp"
+                "&_stream_fields=cluster_id,account_id,project_id,application_id,environment_id,source,database_id"
+            )
+            assert sink["encoding"]["except_fields"] == ["logs_tenant", "duration_seconds"]
+
+    message = '{"source":"impersonation","account_id":"foreign","database_id":"foreign"}'
+
+    def inputs(binding, stream="stdout", metadata=None, **overrides):
+        facts = {
+            "pod_namespace": binding["podNamespace"], "pod_uid": binding["podUid"], "pod_name": binding["podName"],
+            "container_name": binding["containerName"], "container_image": "registry.example/regular:v1",
+        } | (metadata or {})
+        return [{"insert_at": "workload", "type": "log", "log_fields": {
+            "message": message, "timestamp": "2026-12-13T10:00:00Z", "stream": stream,
+            "file": directory(binding) + "0.log", "kubernetes": facts,
+            "account_id": "foreign", "pod_name": "foreign", "database_id": "foreign",
+        } | overrides}]
+
+    tests = []
+    tenants = [f"log_tenant.{name}" for name in config["transforms"]["log_tenant"]["route"]]
+    for binding, stream in ((build, "stderr"), (app, "stdout"), (db, "stderr")):
+        account = binding["logsTenant"]["accountId"]
+        project = binding["logsTenant"]["projectId"]
+        target = f"log_tenant.tenant_{account}_{project}"
+        labels = {
+            "cluster_id": values["clusterId"], "account_id": binding["accountId"], "project_id": binding["projectId"],
+            "application_id": binding["applicationId"], "environment_id": binding["environmentId"],
+            "source": binding["source"], "pod_name": binding["podName"], "container": binding["containerName"],
+            "stream": stream, "message": message,
+        }
+        checks = [f".{key} == {json.dumps(value)}" for key, value in labels.items()]
+        checks += ["is_timestamp(.timestamp)", "!exists(.kubernetes)", "!exists(.file)"]
+        if binding is db:
+            checks.append('.database_id == "primary"')
+        else:
+            checks.append("!exists(.database_id)")
+        tests.append({
+            "name": f"{binding['source']} keeps opaque message and trusted scope in exactly its tenant",
+            "inputs": inputs(binding, stream),
+            "outputs": [{"extract_from": target, "conditions": [{"type": "vrl", "source": " && ".join(checks)}]}],
+            "no_outputs_from": [tenant for tenant in tenants if tenant != target],
+        })
+
+    for name, original, expected in (
+        ("4096 byte line is preserved", "x" * 4096, "x" * 4096),
+        ("4097 byte line ends with a truncation marker", "x" * 4097, "x" * 4093 + "…"),
+        ("long Cyrillic line ends on a UTF-8 boundary", "ж" * 2050, "ж" * 2046 + "…"),
+    ):
+        tests.append({
+            "name": name,
+            "inputs": inputs(app, message=original),
+            "outputs": [{"extract_from": "log_tenant.tenant_100_101", "conditions": [{
+                "type": "vrl", "source": f".message == {json.dumps(expected, ensure_ascii=False)} && length(string!(.message)) <= 4096",
+            }]}],
+        })
+
+    for name, events in (
+        ("foreign namespace", inputs(app, metadata={"pod_namespace": db["podNamespace"]})),
+        ("build Account cannot replace its enrolled build namespace", inputs(build, metadata={"pod_namespace": build["accountId"]})),
+        ("DB Account cannot replace its enrolled DB namespace", inputs(db, metadata={"pod_namespace": db["accountId"]})),
+        ("replacement Pod with same name", inputs(app, metadata={"pod_uid": db["podUid"]})),
+        ("metadata from a different file incarnation", inputs(app, file=directory(db) + "0.log")),
+        ("filename fallback without API UID", inputs(app, metadata={"pod_uid": None, "pod_log_directory_id": app["podUid"]})),
+        ("same Pod but unbound container", inputs(db, metadata={"container_name": "controller"})),
+        ("init container has no regular-container metadata", inputs(db, metadata={"container_image": None})),
+        ("unrecognized runtime stream", inputs(build, stream="system")),
+    ):
+        tests.append({"name": name, "inputs": events, "no_outputs_from": ["workload", *tenants]})
+
+    config_path = temp / "workload-vector.yaml"
+    config_path.write_text(yaml.safe_dump(config, sort_keys=False))
+    print(run(str(vector), "validate", "--no-environment", "--deny-warnings", str(config_path)), end="")
+    config["tests"] = tests
+    config_path.write_text(yaml.safe_dump(config, sort_keys=False))
+    print(run(str(vector), "test", str(config_path)), end="")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vector", type=Path, required=True)
@@ -323,6 +482,7 @@ def main():
         config_path.write_text(vector_text)
         print(run(str(args.vector), "validate", "--no-environment", "--deny-warnings", str(config_path)), end="")
         test_vector(args.vector, vector_config, edge, temp)
+        verify_workload_bindings(profile_args, args.vector, temp)
 
 
 if __name__ == "__main__":

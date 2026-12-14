@@ -867,6 +867,107 @@ paths:
           $ref: '#/components/responses/Status429'
         '503':
           $ref: '#/components/responses/Status503'
+  /environments/{environment_id}/buildLogs:
+    get:
+      operationId: BuildLogs_Read
+      summary: Прочитать журнал сборки приложения
+      description: Iori проверяет право readBuildLogs для зарегистрированного окружения до чтения из VictoriaLogs и перед выдачей. Возвращает ограниченную страницу за полуоткрытый диапазон в пределах последних суток.
+      x-iori-http-only: true
+      x-kaname-action: readBuildLogs
+      x-kaname-permission: iori.environments.readBuildLogs
+      x-kaname-resource: iori_environment
+      x-authz-lane: scope_filtered
+      parameters:
+      - $ref: '#/components/parameters/environment_id'
+      - $ref: '#/components/parameters/log_start'
+      - $ref: '#/components/parameters/log_end'
+      - $ref: '#/components/parameters/log_limit'
+      responses:
+        '200':
+          $ref: '#/components/responses/WorkloadLogPage'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '413':
+          $ref: '#/components/responses/Status413'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /environments/{environment_id}/applicationLogs:
+    get:
+      operationId: ApplicationLogs_Read
+      summary: Прочитать журнал выполнения приложения
+      description: Iori проверяет право readApplicationLogs для зарегистрированного окружения до чтения из VictoriaLogs и перед выдачей. Возвращает ограниченную страницу за полуоткрытый диапазон в пределах последних суток.
+      x-iori-http-only: true
+      x-kaname-action: readApplicationLogs
+      x-kaname-permission: iori.environments.readApplicationLogs
+      x-kaname-resource: iori_environment
+      x-authz-lane: scope_filtered
+      parameters:
+      - $ref: '#/components/parameters/environment_id'
+      - $ref: '#/components/parameters/log_start'
+      - $ref: '#/components/parameters/log_end'
+      - $ref: '#/components/parameters/log_limit'
+      responses:
+        '200':
+          $ref: '#/components/responses/WorkloadLogPage'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '413':
+          $ref: '#/components/responses/Status413'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /environments/{environment_id}/databaseLogs:
+    get:
+      operationId: DatabaseLogs_Read
+      summary: Прочитать журнал выполнения заказанной базы данных
+      description: Iori проверяет право readDatabaseLogs для зарегистрированного окружения до чтения из VictoriaLogs и перед выдачей. Возвращает ограниченную страницу за полуоткрытый диапазон в пределах последних суток.
+      x-iori-http-only: true
+      x-kaname-action: readDatabaseLogs
+      x-kaname-permission: iori.environments.readDatabaseLogs
+      x-kaname-resource: iori_environment
+      x-authz-lane: scope_filtered
+      parameters:
+      - $ref: '#/components/parameters/environment_id'
+      - $ref: '#/components/parameters/log_start'
+      - $ref: '#/components/parameters/log_end'
+      - $ref: '#/components/parameters/log_limit'
+      - name: database
+        in: query
+        required: true
+        description: ID заказа базы из декларации окружения.
+        schema: {type: string, pattern: '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'}
+      responses:
+        '200':
+          $ref: '#/components/responses/WorkloadLogPage'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '413':
+          $ref: '#/components/responses/Status413'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '503':
+          $ref: '#/components/responses/Status503'
   /environments/{environment_id}/auditEvents:
     get:
       operationId: EnvironmentService_ListAuditEvents
@@ -1649,6 +1750,23 @@ components:
       scheme: bearer
       description: Удостоверение Kaname с проверяемой актуальной действительностью и назначением токена. HTTPS обязателен.
   parameters:
+    log_start:
+      name: start
+      in: query
+      required: true
+      description: Начало включительно в секундах Unix UTC. Диапазон не длиннее 15 минут.
+      schema: {type: integer, format: int64, minimum: 1}
+    log_end:
+      name: end
+      in: query
+      required: true
+      description: Конец исключительно в секундах Unix UTC.
+      schema: {type: integer, format: int64, minimum: 1}
+    log_limit:
+      name: limit
+      in: query
+      required: true
+      schema: {type: integer, minimum: 1, maximum: 100}
     VaultBearer:
       in: header
       name: X-Iori-Vault-Authorization
@@ -1782,6 +1900,36 @@ components:
         maximum: 300
       description: Число секунд до рекомендуемого повтора, когда источник его предоставил.
   responses:
+    WorkloadLogPage:
+      description: Журнал из одного источника и одной области доступа.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [start, end, limit, events]
+            properties:
+              start: {type: integer, format: int64}
+              end: {type: integer, format: int64}
+              limit: {type: integer, minimum: 1, maximum: 100}
+              events:
+                type: array
+                maxItems: 100
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [timestamp, podName, container, stream, message]
+                  properties:
+                    timestamp: {type: string, format: date-time}
+                    podName: {type: string, maxLength: 253}
+                    container: {type: string, maxLength: 63}
+                    stream: {type: string, enum: [stdout, stderr]}
+                    message: {type: string, maxLength: 4096}
     Status400:
       description: Ошибка формата запроса, предпосылки, курсора или состояния операции.
       headers:

@@ -16,6 +16,11 @@
       "maxItems": 64,
       "items": {"$ref": "#/definitions/routeBinding"}
     },
+    "workloadBindings": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {"$ref": "#/definitions/workloadBinding"}
+    },
     "queryProxy": {
       "type": "object",
       "additionalProperties": false,
@@ -61,15 +66,37 @@
         "gatewayName": {"$ref": "#/definitions/name"},
         "routeName": {"$ref": "#/definitions/name"},
         "routeRevision": {"type": "integer", "minimum": 1, "maximum": 2147483647},
-        "logsTenant": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["accountId", "projectId"],
-          "properties": {
-            "accountId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-            "projectId": {"type": "integer", "minimum": 1, "maximum": 4294967295}
-          }
-        }
+        "logsTenant": {"$ref": "#/definitions/logsTenant"}
+      }
+    },
+    "workloadBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["accountId", "projectId", "applicationId", "environmentId", "podNamespace", "podName", "podUid", "containerName", "source", "logsTenant"],
+      "properties": {
+        "accountId": {"$ref": "#/definitions/name"},
+        "projectId": {"$ref": "#/definitions/name"},
+        "applicationId": {"$ref": "#/definitions/name"},
+        "environmentId": {"$ref": "#/definitions/name"},
+        "podNamespace": {"$ref": "#/definitions/name"},
+        "podName": {"type": "string", "maxLength": 253, "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$"},
+        "podUid": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
+        "containerName": {"$ref": "#/definitions/name"},
+        "source": {"enum": ["iori_build", "iori_app", "iori_database"]},
+        "databaseId": {"$ref": "#/definitions/name"},
+        "logsTenant": {"$ref": "#/definitions/logsTenant"}
+      },
+      "if": {"properties": {"source": {"const": "iori_database"}}},
+      "then": {"required": ["databaseId"]},
+      "else": {"not": {"required": ["databaseId"]}}
+    },
+    "logsTenant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["accountId", "projectId"],
+      "properties": {
+        "accountId": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+        "projectId": {"type": "integer", "minimum": 1, "maximum": 4294967295}
       }
     }
   }

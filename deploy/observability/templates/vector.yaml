@@ -1,5 +1,5 @@
 {{- $name := include "iori.observability.name" . }}
-{{- if .Values.routeBindings }}
+{{- if or .Values.routeBindings .Values.workloadBindings }}
 {{- $roleName := printf "iori-edge-logs-%s" (sha256sum (printf "%s/%s" .Release.Namespace $name) | trunc 24) }}
 apiVersion: v1
 kind: ServiceAccount

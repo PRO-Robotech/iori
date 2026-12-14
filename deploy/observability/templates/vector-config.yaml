@@ -1,6 +1,11 @@
 {{- $name := include "iori.observability.name" . }}
 {{- $enrollment := include "iori.observability.bindings" . | fromJson }}
-{{- if .Values.routeBindings }}
+{{- $edge := .Values.routeBindings }}
+{{- $workload := .Values.workloadBindings }}
+{{- $inputs := list }}
+{{- if $edge }}{{- $inputs = append $inputs "edge" }}{{- end }}
+{{- if $workload }}{{- $inputs = append $inputs "workload" }}{{- end }}
+{{- if $inputs }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -12,6 +17,7 @@ data:
     schema:
       log_namespace: false
     sources:
+      {{- if $edge }}
       envoy_stdout:
         type: kubernetes_logs
         extra_field_selector: metadata.namespace=envoy-gateway-system
@@ -22,7 +28,23 @@ data:
           pod_annotations: ""
         node_annotation_fields:
           node_labels: ""
+      {{- end }}
+      {{- if $workload }}
+      workload_logs:
+        type: kubernetes_logs
+        include_paths_glob_patterns:
+        {{- range $workload }}
+          - {{ printf "/var/log/pods/%s_%s_%s/%s/*.log*" .podNamespace .podName .podUid .containerName | quote }}
+        {{- end }}
+        insert_namespace_fields: false
+        pod_annotation_fields:
+          pod_annotations: ""
+          pod_labels: ""
+        node_annotation_fields:
+          node_labels: ""
+      {{- end }}
     transforms:
+      {{- if $edge }}
       edge:
         type: remap
         inputs: [envoy_stdout]
@@ -31,14 +53,26 @@ data:
         source: |
           bindings = {{ $enrollment.bindings | toJson }}
           {{- .Files.Get "config/edge.vrl" | nindent 10 }}
+      {{- end }}
+      {{- if $workload }}
+      workload:
+        type: remap
+        inputs: [workload_logs]
+        drop_on_abort: true
+        drop_on_error: true
+        source: |
+          bindings = {{ $enrollment.workloads | toJson }}
+          {{- .Files.Get "config/workload.vrl" | nindent 10 }}
+      {{- end }}
       log_tenant:
         type: route
-        inputs: [edge]
+        inputs: {{ $inputs | toJson }}
         reroute_unmatched: false
         route:
         {{- range $tenant, $_ := $enrollment.tenants }}
           tenant_{{ $tenant }}: '.logs_tenant == "{{ $tenant }}"'
         {{- end }}
+      {{- if $edge }}
       edge_metrics:
         type: log_to_metric
         inputs: [edge]
@@ -62,7 +96,9 @@ data:
         type: aggregate
         inputs: [edge_metrics]
         interval_ms: 5000
+      {{- end }}
     sinks:
+      {{- if $edge }}
       metrics:
         type: prometheus_remote_write
         inputs: [metric_batches]
@@ -74,11 +110,12 @@ data:
           type: memory
           max_events: 1024
           when_full: drop_newest
+      {{- end }}
       {{- range $tenant, $_ := $enrollment.tenants }}
       logs_{{ $tenant }}:
         type: http
         inputs: [log_tenant.tenant_{{ $tenant }}]
-        uri: http://vlsingle-{{ $name }}.{{ $.Release.Namespace }}.svc:9428/insert/jsonline?_msg_field=message&_time_field=timestamp&_stream_fields=cluster_id,account_id,project_id,application_id,environment_id,source
+        uri: http://vlsingle-{{ $name }}.{{ $.Release.Namespace }}.svc:9428/insert/jsonline?_msg_field=message&_time_field=timestamp&_stream_fields=cluster_id,account_id,project_id,application_id,environment_id,source{{ if $workload }},database_id{{ end }}
         method: post
         healthcheck:
           enabled: false

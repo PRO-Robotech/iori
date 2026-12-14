@@ -91,7 +91,13 @@ func assembleService(repo *store.Store, public *access.Kaname, cfg Config, owner
 		}
 	}
 	if cfg.IngressLogs != nil {
-		return svc.WithIngressLogs(cfg.IngressLogs)
+		svc, err = svc.WithIngressLogs(cfg.IngressLogs)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if cfg.WorkloadLogs != nil {
+		return svc.WithWorkloadLogs(cfg.WorkloadLogs)
 	}
 	return svc, nil
 }
