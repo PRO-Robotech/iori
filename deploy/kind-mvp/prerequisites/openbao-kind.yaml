@@ -1,0 +1,68 @@
+# Apply after openbao.yaml for the isolated Kind installation.
+server:
+  ha:
+    apiAddr: https://openbao.prt-openbao.svc.cluster.local:8200
+  extraArgs: "-config=/etc/iori-bootstrap/openbao.hcl"
+  volumes:
+    - name: mvp-tls
+      secret:
+        secretName: openbao-tls
+        defaultMode: 0440
+    - name: mvp-tmp
+      emptyDir:
+        sizeLimit: 64Mi
+    - name: seal-key
+      secret:
+        secretName: openbao-seal
+        defaultMode: 0440
+        items:
+          - {key: key, path: key}
+    - name: bootstrap
+      configMap:
+        name: openbao-kind-bootstrap
+  volumeMounts:
+    - name: mvp-tls
+      mountPath: /etc/iory-tls
+      readOnly: true
+    - name: mvp-tmp
+      mountPath: /tmp
+    - name: seal-key
+      mountPath: /etc/iori-seal
+      readOnly: true
+    - name: bootstrap
+      mountPath: /etc/iori-bootstrap
+      readOnly: true
+
+extraObjects:
+  - apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: openbao-kind-bootstrap
+      namespace: prt-openbao
+    data:
+      openbao.hcl: |
+        seal "static" {
+          current_key_id = "iori-kind-v1"
+          current_key = "file:///etc/iori-seal/key"
+        }
+
+        initialize "iori" {
+          request "kv" {
+            operation = "update"
+            path = "sys/mounts/iori-kv"
+            data = {
+              type = "kv"
+              options = {
+                version = "2"
+              }
+            }
+          }
+
+          request "kaname" {
+            operation = "update"
+            path = "sys/auth/iori-kind"
+            data = {
+              type = "jwt"
+            }
+          }
+        }

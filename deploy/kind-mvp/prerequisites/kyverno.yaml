@@ -1,4 +1,9 @@
 admissionController:
+  # The kyverno-admission-rbac chart owns the admission ServiceAccount and permissions.
+  rbac:
+    create: false
+    serviceAccount:
+      name: kyverno-admission-controller
   container:
     image:
       tag: v1.20.0@sha256:9de49c5416ea536f00a205527197ac048abdf32c5a75d633cd9afff8928f359d
@@ -25,6 +30,7 @@ crds:
     image:
       tag: v1.20.0@sha256:bd2b8b7c9d550ecf04e0bacaf351adce2f82ce67fd3f291075edcee7f8ab4ab4
 webhooksCleanup:
+  enabled: false
   image:
     tag: v1.20.0@sha256:6079a30d75fe7ba868a5a7e5dfa71ee92a3a8bae97adcea1c8cfb1009280ee6c
 test:

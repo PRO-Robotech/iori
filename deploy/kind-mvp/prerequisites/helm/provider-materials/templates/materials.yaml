@@ -1,0 +1,113 @@
+{{- $profile := required "Set profile to openbao or zot." .Values.profile -}}
+{{- if not (has $profile (list "openbao" "zot")) -}}
+{{- fail "Set profile to openbao or zot." -}}
+{{- end -}}
+{{- if ne .Release.Namespace (printf "prt-%s" $profile) -}}
+{{- fail (printf "The %s profile must be installed in prt-%s." $profile $profile) -}}
+{{- end -}}
+{{- if not .Release.IsInstall -}}
+{{- fail "Provider materials are install-only and are generated once per release." -}}
+{{- end -}}
+{{- $tlsName := printf "%s-tls" $profile -}}
+{{- $caName := printf "%s-ca" $profile -}}
+{{- $accounts := dict "zot-iori-reader" "iori-reader" "zot-iori-publisher" "iori-publisher" -}}
+{{- $secrets := dict $tlsName (dict "type" "kubernetes.io/tls" "keys" (list "tls.crt" "tls.key" "ca.crt")) -}}
+{{- if eq $profile "openbao" -}}
+{{- $_ := set $secrets "openbao-seal" (dict "type" "Opaque" "keys" (list "key")) -}}
+{{- else -}}
+{{- $_ := set $secrets "zot-htpasswd" (dict "type" "Opaque" "keys" (list "htpasswd")) -}}
+{{- range $name, $_ := $accounts -}}
+{{- $_ := set $secrets $name (dict "type" "kubernetes.io/basic-auth" "keys" (list "username" "password")) -}}
+{{- end -}}
+{{- end -}}
+{{- $data := dict -}}
+{{- range $name, $spec := $secrets -}}
+{{- with lookup "v1" "Secret" $.Release.Namespace $name -}}
+{{- $annotations := .metadata.annotations | default dict -}}
+{{- $labels := .metadata.labels | default dict -}}
+{{- $owned := and
+  (eq (get $annotations "meta.helm.sh/release-name") $.Release.Name)
+  (eq (get $annotations "meta.helm.sh/release-namespace") $.Release.Namespace)
+  (eq (get $labels "app.kubernetes.io/managed-by") $.Release.Service) -}}
+{{- $stored := .data | default dict -}}
+{{- if not (and $owned .immutable (eq .type $spec.type) (eq (len $stored) (len $spec.keys))) -}}
+{{- fail (printf "Cannot reuse Secret %s: expected immutable material owned by this release." $name) -}}
+{{- end -}}
+{{- range $key := $spec.keys -}}
+{{- if empty (get $stored $key) -}}
+{{- fail (printf "Cannot reuse Secret %s: missing key %s." $name $key) -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set $data $name $stored -}}
+{{- end -}}
+{{- end -}}
+{{- $ca := lookup "v1" "ConfigMap" .Release.Namespace $caName -}}
+{{- $caCertificate := "" -}}
+{{- if or $ca (gt (len $data) 0) -}}
+{{- if not (and $ca (eq (len $data) (len $secrets))) -}}
+{{- fail "Cannot reuse an incomplete set of provider materials." -}}
+{{- end -}}
+{{- $annotations := $ca.metadata.annotations | default dict -}}
+{{- $labels := $ca.metadata.labels | default dict -}}
+{{- $owned := and
+  (eq (get $annotations "meta.helm.sh/release-name") .Release.Name)
+  (eq (get $annotations "meta.helm.sh/release-namespace") .Release.Namespace)
+  (eq (get $labels "app.kubernetes.io/managed-by") .Release.Service) -}}
+{{- $stored := $ca.data | default dict -}}
+{{- if not (and $owned $ca.immutable (eq (len $stored) 1) (empty $ca.binaryData)) -}}
+{{- fail (printf "Cannot reuse ConfigMap %s: expected immutable CA owned by this release." $caName) -}}
+{{- end -}}
+{{- $caCertificate = get $stored "ca.crt" -}}
+{{- if not (and (hasPrefix "-----BEGIN CERTIFICATE-----" $caCertificate) (eq (b64enc $caCertificate) (get (index $data $tlsName) "ca.crt"))) -}}
+{{- fail "Cannot reuse provider materials with mismatched CA certificates." -}}
+{{- end -}}
+{{- if eq $profile "openbao" -}}
+{{- if ne (len (get (index $data "openbao-seal") "key" | b64dec)) 32 -}}
+{{- fail "Cannot reuse openbao-seal: expected a 32-byte key." -}}
+{{- end -}}
+{{- else -}}
+{{- range $name, $account := $accounts -}}
+{{- if ne (get (index $data $name) "username" | b64dec) $account -}}
+{{- fail (printf "Cannot reuse Secret %s: unexpected account." $name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- else -}}
+{{- $shortDNS := printf "%s.%s.svc" $profile .Release.Namespace -}}
+{{- $fqdn := printf "%s.cluster.local" $shortDNS -}}
+{{- $issuer := genCA (printf "%s Kind local CA" $profile) 365 -}}
+{{- $certificate := genSignedCert $fqdn nil (list $profile $shortDNS $fqdn) 365 $issuer -}}
+{{- $caCertificate = $issuer.Cert -}}
+{{- $_ := set $data $tlsName (dict "tls.crt" ($certificate.Cert | b64enc) "tls.key" ($certificate.Key | b64enc) "ca.crt" ($caCertificate | b64enc)) -}}
+{{- if eq $profile "openbao" -}}
+{{- $_ := set $data "openbao-seal" (dict "key" (randBytes 32)) -}}
+{{- else -}}
+{{- $passwords := list -}}
+{{- range $name, $account := $accounts -}}
+{{- $password := randBytes 32 -}}
+{{- $_ := set $data $name (dict "username" ($account | b64enc) "password" ($password | b64enc)) -}}
+{{- $passwords = append $passwords (htpasswd $account $password) -}}
+{{- end -}}
+{{- $_ := set $data "zot-htpasswd" (dict "htpasswd" (printf "%s\n" (join "\n" $passwords) | b64enc)) -}}
+{{- end -}}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $caName }}
+  namespace: {{ .Release.Namespace }}
+immutable: true
+data:
+  ca.crt: {{ $caCertificate | quote }}
+{{ range $name, $spec := $secrets }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+type: {{ $spec.type }}
+immutable: true
+data:
+{{- toYaml (index $data $name) | nindent 2 }}
+{{ end }}

@@ -1,11 +1,14 @@
-fullnameOverride: cnpg-controller-manager
+fullnameOverride: cnpg
 image:
   repository: ghcr.io/cloudnative-pg/cloudnative-pg
   tag: 1.31.0@sha256:6ed63fb1eabc68487e1abdc5ca70973ccb8caced885f887a8953f0260ca9293e
 config:
-  clusterWide: false
+  clusterWide: true
   data:
-    WATCH_NAMESPACE: iory-system
+    WATCH_NAMESPACE: prt-iori,prt-kaname
+additionalEnv:
+  - name: WATCH_NAMESPACE
+    value: prt-iori,prt-kaname
 rbac:
   aggregateClusterRoles: false
 crds:

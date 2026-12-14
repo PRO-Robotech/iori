@@ -1,0 +1,6 @@
+apiVersion: v2
+name: kyverno-admission-rbac
+description: Admission-controller RBAC for the pinned Kyverno chart used by Iori
+type: application
+version: 0.1.0
+appVersion: "1.20.0"

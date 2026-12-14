@@ -1,0 +1,42 @@
+{{- /*
+The pinned upstream chart gates these default user-facing RBAC extensions
+on admissionController.rbac.create as well as the admission-controller roles.
+*/ -}}
+{{- $resources := dict
+    "policies" (list
+      (dict "apiGroup" "kyverno.io" "names" (list
+        "cleanuppolicies" "clustercleanuppolicies" "policies" "clusterpolicies"))
+      (dict "apiGroup" "policies.kyverno.io" "names" (list
+        "deletingpolicies" "generatingpolicies" "imagevalidatingpolicies" "mutatingpolicies"
+        "namespaceddeletingpolicies" "namespacedgeneratingpolicies" "namespacedimagevalidatingpolicies"
+        "namespacedmutatingpolicies" "namespacedvalidatingpolicies" "policyexceptions" "validatingpolicies")))
+    "policyreports" (list
+      (dict "apiGroup" "wgpolicyk8s.io" "names" (list "policyreports" "clusterpolicyreports")))
+    "reports" (list
+      (dict "apiGroup" "reports.kyverno.io" "names" (list "ephemeralreports" "clusterephemeralreports")))
+    "updaterequests" (list
+      (dict "apiGroup" "kyverno.io" "names" (list "updaterequests")))
+-}}
+{{- $permissions := dict
+    "admin" (list "create" "delete" "get" "list" "patch" "update" "watch")
+    "view" (list "get" "list" "watch")
+-}}
+{{- range $name, $rules := $resources }}
+{{- range $builtinRole, $verbs := $permissions }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: iori-kyverno:rbac:{{ $builtinRole }}:{{ $name }}
+  labels:
+    app.kubernetes.io/component: rbac
+    {{- include "iori.kyvernoAdmissionRBAC.commonLabels" $ | nindent 4 }}
+    rbac.authorization.k8s.io/aggregate-to-{{ $builtinRole }}: "true"
+rules:
+  {{- range $rules }}
+  - apiGroups: [{{ .apiGroup }}]
+    resources: {{ .names | toJson }}
+    verbs: {{ $verbs | toJson }}
+  {{- end }}
+{{- end }}
+{{- end }}

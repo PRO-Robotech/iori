@@ -1,5 +1,5 @@
 watchNamespaces:
-  - iori-observability
+  - prt-observability
 operator:
   disable_prometheus_converter: true
 resources:

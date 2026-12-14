@@ -1,0 +1,166 @@
+# Admission RBAC from the pinned upstream Kyverno 3.10.0 chart with webhooksCleanup disabled.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kyverno-admission-controller
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "iori.kyvernoAdmissionRBAC.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: iori-kyverno:admission-controller
+  labels:
+    {{- include "iori.kyvernoAdmissionRBAC.labels" . | nindent 4 }}
+aggregationRule:
+  clusterRoleSelectors:
+    - matchLabels:
+        rbac.kyverno.io/aggregate-to-admission-controller: "true"
+    - matchLabels:
+        app.kubernetes.io/component: admission-controller
+        app.kubernetes.io/instance: iori-kyverno
+        app.kubernetes.io/part-of: iori-kyverno
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: iori-kyverno:admission-controller:core
+  labels:
+    {{- include "iori.kyvernoAdmissionRBAC.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [apiextensions.k8s.io]
+    resources: [customresourcedefinitions]
+    verbs: [get]
+  - apiGroups: [admissionregistration.k8s.io]
+    resources:
+      - mutatingwebhookconfigurations
+      - validatingadmissionpolicies
+      - validatingadmissionpolicybindings
+      - mutatingadmissionpolicies
+      - mutatingadmissionpolicybindings
+    verbs: [create, delete, get, list, patch, update, watch, deletecollection]
+  # Preserve Fail webhooks when the last admission controller shuts down.
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [validatingwebhookconfigurations]
+    verbs: [create, delete, get, list, patch, update, watch]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, clusterroles, rolebindings, clusterrolebindings]
+    verbs: [get, list, watch]
+  - apiGroups: [kyverno.io]
+    resources:
+      - updaterequests
+      - updaterequests/status
+      - globalcontextentries
+      - globalcontextentries/status
+    verbs: [create, delete, get, list, patch, update, watch, deletecollection]
+  # kyverno-init inventories legacy kinds and updates their status only.
+  - apiGroups: [kyverno.io]
+    resources: [clusterpolicies, policies, policyexceptions, cleanuppolicies, clustercleanuppolicies]
+    verbs: [list]
+  - apiGroups: [kyverno.io]
+    resources: [clusterpolicies/status, policies/status, cleanuppolicies/status, clustercleanuppolicies/status]
+    verbs: [list, patch, update]
+  - apiGroups: [policies.kyverno.io]
+    resources:
+      - validatingpolicies
+      - validatingpolicies/status
+      - namespacedvalidatingpolicies
+      - namespacedvalidatingpolicies/status
+      - imagevalidatingpolicies
+      - imagevalidatingpolicies/status
+      - namespacedimagevalidatingpolicies
+      - namespacedimagevalidatingpolicies/status
+      - generatingpolicies
+      - generatingpolicies/status
+      - namespacedgeneratingpolicies
+      - namespacedgeneratingpolicies/status
+      - mutatingpolicies
+      - mutatingpolicies/status
+      - namespacedmutatingpolicies
+      - namespacedmutatingpolicies/status
+    verbs: [create, delete, get, list, patch, update, watch, deletecollection]
+  - apiGroups: [policies.kyverno.io]
+    resources: [policyexceptions]
+    verbs: [create, get, list, patch, update, watch]
+  - apiGroups: [reports.kyverno.io]
+    resources: [ephemeralreports, clusterephemeralreports]
+    verbs: [create, delete, get, list, patch, update, watch, deletecollection]
+  - apiGroups: [wgpolicyk8s.io]
+    resources: [policyreports, policyreports/status, clusterpolicyreports, clusterpolicyreports/status]
+    verbs: [create, delete, get, list, patch, update, watch, deletecollection]
+  - apiGroups: ["", events.k8s.io]
+    resources: [events]
+    verbs: [create, update, patch]
+  - apiGroups: [authorization.k8s.io]
+    resources: [subjectaccessreviews]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [configmaps, namespaces]
+    verbs: [get, list, watch]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create, update, patch, get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: iori-kyverno:admission-controller
+  labels:
+    {{- include "iori.kyvernoAdmissionRBAC.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: iori-kyverno:admission-controller
+subjects:
+  {{- include "iori.kyvernoAdmissionRBAC.subjects" . | nindent 2 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: iori-kyverno:admission-controller:view
+  labels:
+    {{- include "iori.kyvernoAdmissionRBAC.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: view
+subjects:
+  {{- include "iori.kyvernoAdmissionRBAC.subjects" . | nindent 2 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: iori-kyverno:admission-controller
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "iori.kyvernoAdmissionRBAC.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets, serviceaccounts]
+    verbs: [get, list, watch, patch, create, update, delete]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list, watch]
+    resourceNames: [iori-kyverno, iori-kyverno-metrics]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create, delete, get, patch, update]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: iori-kyverno:admission-controller
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "iori.kyvernoAdmissionRBAC.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: iori-kyverno:admission-controller
+subjects:
+  {{- include "iori.kyvernoAdmissionRBAC.subjects" . | nindent 2 }}
