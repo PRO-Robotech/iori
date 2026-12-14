@@ -90,6 +90,7 @@ IMAGES = {
     30: V30_IMAGES,
     31: V31_IMAGES,
     32: V32_IMAGES,
+    33: V32_IMAGES,
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -106,6 +107,7 @@ NATIVE_COMPONENTS = {
     30: ("iori", "iori-launch", "iori-runtime-guard"),
     31: ("iori", "iori-launch", "iori-runtime-guard"),
     32: ("iori", "iori-launch", "iori-runtime-guard"),
+    33: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -175,6 +177,10 @@ V28_SITE_EXECUTABLES = {
 V29_SITE_EXECUTABLES = {"scripts/build-project-image.sh", "scripts/publish-project-image.sh"}
 V29_ADMISSION_ASSETS = {"deploy/kyverno-admission/README.md", "deploy/kyverno-admission/policy.yaml"} | V29_SITE_EXECUTABLES
 V32_DEPLOYMENT_ASSETS = {"docs/deployment/kubernetes-readback.md", "docs/deployment/launcher-admission.md"}
+V33_PROJECT_BUILD_EXECUTABLES = {"deploy/project-build/run.sh"}
+V33_PROJECT_BUILD_ASSETS = {
+    "deploy/project-build/README.md", "deploy/project-build/install.yaml", "deploy/project-build/job.yaml",
+} | V33_PROJECT_BUILD_EXECUTABLES
 
 
 def require(condition, message):
@@ -304,22 +310,29 @@ def verify_site_assets(root, assets, checksums, version):
         expected |= V29_ADMISSION_ASSETS
     if version >= 32:
         expected |= V32_DEPLOYMENT_ASSETS
+    if version >= 33:
+        expected |= V33_PROJECT_BUILD_ASSETS
+    mode_checked = V28_OBSERVABILITY_ASSETS | V29_ADMISSION_ASSETS | V32_DEPLOYMENT_ASSETS | V33_PROJECT_BUILD_ASSETS
+    executables = V28_SITE_EXECUTABLES | V29_SITE_EXECUTABLES | V33_PROJECT_BUILD_EXECUTABLES
     require(isinstance(assets, dict) and set(assets) == expected, "unexpected release site asset inventory")
     for name, entry in assets.items():
         require(isinstance(entry, dict) and set(entry) == {"path", "sha256"},
                 f"unexpected release site asset metadata: {name}")
         verify_evidence(entry, name, checksums)
-        if name in V28_OBSERVABILITY_ASSETS or name in V29_ADMISSION_ASSETS or name in V32_DEPLOYMENT_ASSETS:
-            mode = 0o755 if name in V28_SITE_EXECUTABLES or name in V29_SITE_EXECUTABLES else 0o644
+        if name in mode_checked:
+            mode = 0o755 if name in executables else 0o644
             require(stat.S_IMODE((root / name).stat().st_mode) == mode, f"invalid site asset mode: {name}")
 
     files = {root / name for name in expected}
     directories = {parent for path in files for parent in path.parents}
-    for chart in ("deploy/database-example", "deploy/envoy-gateway", "deploy/observability", "deploy/kyverno-admission"):
-        directory = root / chart
+    for path in (
+        "deploy/database-example", "deploy/envoy-gateway", "deploy/observability", "deploy/kyverno-admission",
+        "deploy/project-build",
+    ):
+        directory = root / path
         require(not directory.exists() or (
             directory in directories and all(path in files or path in directories for path in directory.rglob("*"))
-        ), f"unexpected release site asset inventory: {chart}")
+        ), f"unexpected release site asset inventory: {path}")
 
 
 def verify_kaname_contracts(contracts, checksums, version):

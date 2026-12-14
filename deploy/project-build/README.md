@@ -19,7 +19,7 @@
 Начальный дедлайн Job — 30 минут. Запросы клиента составляют 100m CPU и 128Mi памяти, лимиты — 1 CPU и 512Mi. `emptyDir` до 1Gi служит для состояния Buildx и временных файлов клиента. Распакованный контекст, промежуточный OCI и готовый архив занимают result PVC. Настройте дедлайн и клиентские ресурсы по размерам контекста и замерам площадки. Лимиты исполнителя задаются отдельно у BuildKit.
 
 ```bash
-kubectl create -f deploy/project-build/install.yaml
+kubectl create -f "$IORI_BUNDLE/deploy/project-build/install.yaml"
 
 kubectl -n iori-project-build create configmap iori-project-build-input \
   --from-literal=revision="$PROJECT_SHA" --from-literal=image="$PROJECT_IMAGE" \
@@ -28,7 +28,7 @@ kubectl -n iori-project-build create configmap iori-project-build-input \
   --dry-run=client -o json | jq '.immutable = true' | kubectl create -f -
 
 kubectl -n iori-project-build create configmap iori-project-build-program \
-  --from-file=run.sh=deploy/project-build/run.sh \
+  --from-file=run.sh="$IORI_BUNDLE/deploy/project-build/run.sh" \
   --from-file=build-project-image.sh="$IORI_BUNDLE/scripts/build-project-image.sh" \
   --dry-run=client -o json | jq '.immutable = true' | kubectl create -f -
 
@@ -36,7 +36,7 @@ kubectl -n iori-project-build create secret generic iori-project-build-mtls \
   --from-file=ca.crt="$BUILDKIT_CA" --from-file=tls.crt="$BUILDKIT_CERT" --from-file=tls.key="$BUILDKIT_KEY"
 
 [[ "$IORI_BUILD_CLIENT_IMAGE" =~ @sha256:[0-9a-f]{64}$ ]] &&
-kubectl set image --local -f deploy/project-build/job.yaml build="$IORI_BUILD_CLIENT_IMAGE" -o yaml |
+kubectl set image --local -f "$IORI_BUNDLE/deploy/project-build/job.yaml" build="$IORI_BUILD_CLIENT_IMAGE" -o yaml |
   kubectl create -f -
 ```
 

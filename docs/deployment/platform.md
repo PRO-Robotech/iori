@@ -135,6 +135,8 @@ python3 scripts/open-release-archive.py "$IORI_ARCHIVE" "$IORI_BUNDLE" \
 
 Начиная с v24 пакет содержит чарты Envoy Gateway и демонстрационной базы CloudNativePG по путям `deploy/envoy-gateway` и `deploy/database-example`, а также `docs/deployment/project-file.md`. Паспорт `release.json` перечисляет каждый файл в `siteAssets`. После проверки подписи указывайте Helm пути к чартам внутри `IORI_BUNDLE` и передавайте значения площадки отдельным файлом. Для пакетов v23 и более ранних форматов берите чарты из checkout точного `IORI_REVISION`. Такой checkout также нужен для сборки образа демонстрационного издателя привязки и для связанных примеров приложения. [Чарт Envoy Gateway](../../deploy/envoy-gateway/README.md) · [Чарт CloudNativePG](../../deploy/database-example/README.md) · [Декларация приложения](project-file.md)
 
+Пакет v33 закрепляет манифесты и скрипт запуска сборочного Job в `deploy/project-build`. Установите клиент из проверенного `IORI_BUNDLE` в namespace с `enforce=restricted`. Площадка отдельно предоставляет образ клиента с закреплённым digest, PVC для исходников и результата и BuildKit с mTLS. [Установка сборочного клиента](../../deploy/project-build/README.md)
+
 Пакет v25 добавляет OCI `iori-controller` для активации защищённого назначения с политикой `base`. Его SBOM и SLSA Build Provenance относятся к digest собственного OCI-манифеста. [Установка контроллера](#установить-контроллер-базового-назначения)
 
 Пакет v26 включает `contracts/job-fence-dispatch.sql`. Контракт фиксирует точный `Audit-ID` одноразового запроса Job fence в той же записи PostgreSQL, которая выдаёт право отправки. [Установка и обновление владельца Job](job-effect-owner.md)

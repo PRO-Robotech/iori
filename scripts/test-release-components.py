@@ -91,6 +91,12 @@ V30_COMPONENTS = tuple(name for name in V29_COMPONENTS if name not in LEGACY_ADA
 V31_COMPONENTS = tuple(name for name in V30_COMPONENTS if name != KANAME_HISTORY_OWNER)
 V32_COMPONENTS = tuple(name for name in V31_COMPONENTS if name != LAUNCH_ADMISSION)
 V32_DEPLOYMENT_ASSETS = ("docs/deployment/kubernetes-readback.md", "docs/deployment/launcher-admission.md")
+V33_PROJECT_BUILD_ASSETS = {
+    "deploy/project-build/README.md": 0o644,
+    "deploy/project-build/install.yaml": 0o644,
+    "deploy/project-build/job.yaml": 0o644,
+    "deploy/project-build/run.sh": 0o755,
+}
 V29_SITE_ASSETS = {
     "deploy/kyverno-admission/README.md": 0o644,
     "deploy/kyverno-admission/policy.yaml": 0o644,
@@ -182,7 +188,17 @@ class ReleaseComponentsTest(unittest.TestCase):
         component["buildInfo"] = builder["evidence"](self.bundle, build_info)
         self.metadata["components"][name] = component
 
+    def downgrade_to_v32(self):
+        for name in V33_PROJECT_BUILD_ASSETS:
+            del self.metadata["siteAssets"][name]
+            (self.bundle / name).unlink()
+        (self.bundle / "deploy/project-build").rmdir()
+        self.metadata["version"] = 32
+        self.update_bundle()
+
     def downgrade_to_v31(self):
+        if self.metadata["version"] == 33:
+            self.downgrade_to_v32()
         self.restore_oci_component(LAUNCH_ADMISSION)
         for name in V32_DEPLOYMENT_ASSETS:
             del self.metadata["siteAssets"][name]
@@ -933,6 +949,40 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
         self.assertIn(f"release evidence does not match bundle: {path}", self.verify().stderr)
 
+    def test_v33_verifies_the_restricted_project_build_assets(self):
+        self.assertEqual(self.metadata["version"], 33)
+        self.assertEqual(set(self.metadata["components"]), set(V32_COMPONENTS))
+        for name, mode in V33_PROJECT_BUILD_ASSETS.items():
+            with self.subTest(asset=name):
+                artifact = self.bundle / name
+                original = (SCRIPTS.parent / name).read_bytes()
+                self.assertEqual(artifact.read_bytes(), original)
+                self.assertEqual(artifact.stat().st_mode & 0o777, mode)
+                self.assertEqual(self.metadata["siteAssets"][name], {
+                    "path": name, "sha256": hashlib.sha256(original).hexdigest(),
+                })
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.render("launch-admission")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_v33_rejects_altered_project_build_job_after_rechecksumming(self):
+        path = "deploy/project-build/job.yaml"
+        with (self.bundle / path).open("ab") as job:
+            job.write(b"\n# alternate Job\n")
+        self.update_bundle()
+        self.assertIn(f"release evidence does not match bundle: {path}", self.verify().stderr)
+
+    def test_v33_rejects_unlisted_project_build_files_after_rechecksumming(self):
+        (self.bundle / "deploy/project-build/alternate.yaml").touch()
+        self.update_bundle()
+        self.assertIn("unexpected release site asset inventory: deploy/project-build", self.verify().stderr)
+
+    def test_v33_rejects_non_executable_project_build_runner(self):
+        path = "deploy/project-build/run.sh"
+        (self.bundle / path).chmod(0o644)
+        self.assertIn(f"invalid site asset mode: {path}", self.verify().stderr)
+
     def test_v30_uses_one_adapter_digest_and_separate_mode_material(self):
         self.downgrade_to_v30()
         result = self.verify()
@@ -1611,7 +1661,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (33, "32", 32.0, True):
+        for version in (34, "33", 33.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -2278,6 +2328,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
 
     def test_v32_renders_admission_from_controller_with_separate_runtime_identity(self):
+        self.downgrade_to_v32()
         result = self.verify()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.metadata["version"], 32)
@@ -2749,6 +2800,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component((*components, WAL_OWNER))
 
     def test_v32_signed_evidence_requires_the_shared_controller(self):
+        self.downgrade_to_v32()
         components = tuple(name for name in V32_COMPONENTS if name != CONTROLLER)
         self.assert_signed_evidence_requires_component((*components, CONTROLLER))
 
@@ -2938,6 +2990,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_build_scans_every_component(V31_COMPONENTS)
 
     def test_v32_sbom_build_scans_the_shared_controller(self):
+        self.downgrade_to_v32()
         self.assert_sbom_build_scans_every_component(V32_COMPONENTS)
 
     def assert_sbom_reconciles_go_target_under_image_subject(self, component, command):
