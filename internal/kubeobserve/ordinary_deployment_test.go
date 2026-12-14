@@ -21,11 +21,6 @@ func TestOrdinaryDeploymentVerifiesSealedShapeAndCurrentReadyAttempt(t *testing.
 	)
 	main := strings.Replace(routedMain, "example.com/app:stable", appImage, 1)
 	init := fmt.Sprintf(`,"initContainers":[{"name":"iori-launch-init","image":%q}]`, initImage)
-	appWithProbe := strings.TrimSuffix(main, "}") + probe + "}"
-	applyProbe := func(template string) string {
-		return strings.ReplaceAll(template, main+"]", appWithProbe+"]"+init)
-	}
-	sealed := applyProbe(strings.Replace(routedTemplate("", "plan-a"), "example.com/app:stable", appImage, 1))
 	defaulted := strings.NewReplacer(
 		`"metadata":{"labels"`, `"metadata":{"creationTimestamp":null,"labels"`,
 		`"spec":{"serviceAccountName"`, `"spec":{"dnsPolicy":"ClusterFirst","restartPolicy":"Always","terminationGracePeriodSeconds":30,"serviceAccountName"`,
@@ -42,7 +37,7 @@ func TestOrdinaryDeploymentVerifiesSealedShapeAndCurrentReadyAttempt(t *testing.
 		{name: "exact active attempt", success: true},
 		{name: "modified applied template", field: `"port":8080`, value: `"port":8081`},
 		{name: "missing kubelet HTTP probe", field: probe, podsOnly: true},
-		{name: "sealed worker without probe", field: probe, worker: true, success: true},
+		{name: "sealed worker without probe", worker: true, success: true},
 		{name: "different persisted shape", field: `"injected":"true"`, value: `"injected":"false"`, podsOnly: true},
 		{name: "config-only application image", field: `"imageID":` + strconv.Quote(appImage), value: `"imageID":` + strconv.Quote("sha256:"+strings.Repeat("a", 64)), podsOnly: true},
 		{name: "failed pinned init", field: `"exitCode":0`, value: `"exitCode":1`, podsOnly: true},
@@ -50,9 +45,18 @@ func TestOrdinaryDeploymentVerifiesSealedShapeAndCurrentReadyAttempt(t *testing.
 		{name: "init terminated after application started", field: `"finishedAt":"2026-12-04T23:59:59Z"`, value: `"finishedAt":"2026-12-05T00:00:01Z"`, podsOnly: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			app := main
+			if !tc.worker {
+				app = strings.TrimSuffix(main, "}") + probe + "}"
+			}
+			attachContainers := func(template string) string {
+				pinned := strings.ReplaceAll(template, "example.com/app:stable", appImage)
+				return strings.ReplaceAll(pinned, main+"]", app+"]"+init)
+			}
+			sealed := attachContainers(routedTemplate("", "plan-a"))
 			pods := []string{routedPod("pod-a"), routedPod("pod-b")}
 			for i, pod := range pods {
-				pod = applyProbe(strings.ReplaceAll(pod, "example.com/app:stable", appImage))
+				pod = attachContainers(pod)
 				pod = strings.Replace(pod, fmt.Sprintf(`"uid":"uid-pod-%c"`, 'a'+i),
 					fmt.Sprintf(`"uid":"35fc0342-f568-46e7-81fc-b32fa33e59a%d"`, i), 1)
 				pod = strings.Replace(pod, `"containerID":`, `"imageID":`+strconv.Quote(appImage)+`,"containerID":`, 1)
@@ -60,15 +64,21 @@ func TestOrdinaryDeploymentVerifiesSealedShapeAndCurrentReadyAttempt(t *testing.
 					"image":%q,"imageID":%q,"containerID":"containerd://init","restartCount":0,"ready":true,
 					"state":{"terminated":{"exitCode":0,"containerID":"containerd://init",
 					"startedAt":"2026-12-04T23:59:55Z","finishedAt":"2026-12-04T23:59:59Z"}}}],"containerStatuses":`, initImage, initImage), 1)
-				if tc.podsOnly || tc.worker {
+				if tc.podsOnly {
 					pod = strings.ReplaceAll(pod, tc.field, tc.value)
+				}
+				if tc.success {
+					var facts podJSON
+					if err := facts.decode(json.RawMessage(pod), false); err != nil {
+						t.Fatalf("invalid ready Pod fixture: %v", err)
+					}
 				}
 				pods[i] = pod
 			}
 			replies := routedDeploymentFixtureForPods(2, pods...)
 			for i, reply := range replies {
 				if reply.path == provenanceDeploymentPath || reply.path == routedReplicaSetsPath {
-					body := applyProbe(strings.ReplaceAll(reply.body, "example.com/app:stable", appImage))
+					body := attachContainers(reply.body)
 					if tc.field != "" && !tc.podsOnly {
 						body = strings.ReplaceAll(body, tc.field, tc.value)
 					}
@@ -80,11 +90,7 @@ func TestOrdinaryDeploymentVerifiesSealedShapeAndCurrentReadyAttempt(t *testing.
 			reader, requests := routedDeploymentTestReader(t, replies)
 			query := routedDeploymentTestQuery()
 			query.ManifestReference = appImage
-			template := sealed
-			if tc.worker {
-				template = strings.ReplaceAll(template, probe, "")
-			}
-			query.Ordinary = &OrdinaryDeploymentProof{RenderedTemplate: json.RawMessage(template), AllowUnprobedWorker: tc.worker, VerifyPod: func(raw json.RawMessage) error {
+			query.Ordinary = &OrdinaryDeploymentProof{RenderedTemplate: json.RawMessage(sealed), AllowUnprobedWorker: tc.worker, VerifyPod: func(raw json.RawMessage) error {
 				var pod struct {
 					Kind, APIVersion string
 					Metadata         struct{ Annotations map[string]string }
