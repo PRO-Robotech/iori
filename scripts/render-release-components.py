@@ -136,6 +136,7 @@ POSTGRES_OWNER_MATERIAL = (
     "wal-ca.crt", "wal-client.crt", "wal-client.key",
 )
 MIGRATION_MOUNT = "/var/run/iori/migrate"
+MIGRATION_SECRET = "iori-migrate-material"
 REGISTRY_OWNER_MOUNT = "/var/run/iori/registry-owner"
 WAL_OWNER_MOUNT = "/var/run/iori/wal-owner"
 KANAME_HISTORY_OWNER_MOUNT = "/var/run/iori/kaname-history-owner"
@@ -285,8 +286,6 @@ def release_image(path, component, minimum_version=1):
         expected.add("iori-launch-init")
     if not isinstance(components, dict) or set(components) != expected:
         raise ValueError("unexpected release components")
-    if component == "iori-migrate" and version >= 29:
-        component = API
     if component in ADAPTER_COMPONENTS and version >= 30:
         component = ADAPTER
     if component == KANAME_HISTORY_OWNER and version >= 31:
@@ -310,12 +309,29 @@ def release_image(path, component, minimum_version=1):
     return revision, digest, version
 
 
-def pod_spec(args, component, digest, mount, command_args, secret_keys=()):
+def container_spec(name, image, command_args, *, volume_name, mount):
+    return {
+        "name": name,
+        "image": image,
+        "imagePullPolicy": "IfNotPresent",
+        "args": command_args,
+        "securityContext": {
+            "allowPrivilegeEscalation": False,
+            "readOnlyRootFilesystem": True,
+            "capabilities": {"drop": ["ALL"]},
+        },
+        "resources": {
+            "requests": {"cpu": "50m", "memory": "32Mi"},
+            "limits": {"cpu": "500m", "memory": "128Mi"},
+        },
+        "volumeMounts": [{"name": volume_name, "mountPath": mount, "readOnly": True}],
+    }
+
+
+def pod_spec(args, component, digest, mount, command_args):
     if args.image_mode is not None:
         command_args = [args.image_mode, *command_args]
     secret = {"secretName": args.secret, "defaultMode": 0o440}
-    if secret_keys:
-        secret["items"] = [{"key": key, "path": key} for key in secret_keys]
     pod = {
         "automountServiceAccountToken": False,
         "nodeSelector": {"kubernetes.io/os": "linux", "kubernetes.io/arch": "amd64"},
@@ -326,22 +342,8 @@ def pod_spec(args, component, digest, mount, command_args, secret_keys=()):
             "fsGroup": RUN_AS,
             "seccompProfile": {"type": "RuntimeDefault"},
         },
-        "containers": [{
-            "name": component,
-            "image": f"{args.image_repository}@{digest}",
-            "imagePullPolicy": "IfNotPresent",
-            "args": command_args,
-            "securityContext": {
-                "allowPrivilegeEscalation": False,
-                "readOnlyRootFilesystem": True,
-                "capabilities": {"drop": ["ALL"]},
-            },
-            "resources": {
-                "requests": {"cpu": "50m", "memory": "32Mi"},
-                "limits": {"cpu": "500m", "memory": "128Mi"},
-            },
-            "volumeMounts": [{"name": "material", "mountPath": mount, "readOnly": True}],
-        }],
+        "containers": [container_spec(component, f"{args.image_repository}@{digest}", command_args,
+                                      volume_name="material", mount=mount)],
         "volumes": [{"name": "material", "secret": secret}],
     }
     if args.pull_secret:
@@ -479,14 +481,16 @@ def kubernetes_readback(args, revision, digest):
     return resources
 
 
-def project_kubernetes_read_token(pod, audience):
+def project_kubernetes_read_token(pod, audience, *, include_root_ca=False):
+    sources = [{"serviceAccountToken": {
+        "audience": audience, "expirationSeconds": 600, "path": "token",
+    }}]
+    if include_root_ca:
+        sources.append({"configMap": {
+            "name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}],
+        }})
     pod["volumes"].append({"name": "kubernetes-identity", "projected": {
-        "defaultMode": 0o440,
-        "sources": [{"serviceAccountToken": {
-            "audience": audience,
-            "expirationSeconds": 600,
-            "path": "token",
-        }}],
+        "defaultMode": 0o440, "sources": sources,
     }})
     pod["containers"][0]["volumeMounts"].append({
         "name": "kubernetes-identity", "mountPath": KUBERNETES_IDENTITY_MOUNT, "readOnly": True,
@@ -665,6 +669,17 @@ def api_service(args, revision, digest):
         }}],
     })
     container = pod["containers"][0]
+    migration_volume = "migration-material"
+    pod["volumes"].append({"name": migration_volume, "secret": {
+        "secretName": args.migration_secret,
+        "defaultMode": 0o440,
+        "items": [{"key": key, "path": key} for key in ("dsn", "ca.crt")],
+    }})
+    pod["initContainers"] = [container_spec(
+        "iori-migrate", container["image"],
+        ["migrate", "--dsn-file", f"{MIGRATION_MOUNT}/dsn", "--ca-file", f"{MIGRATION_MOUNT}/ca.crt"],
+        volume_name=migration_volume, mount=MIGRATION_MOUNT,
+    )]
     container["args"].append("--kubernetes")
     if args.profile == "production-ha":
         capacity = {"cpu": "4", "memory": "4Gi"}
@@ -819,6 +834,10 @@ def wal_owner(args, revision, digest):
     resources = https_service(args, revision, digest, replicas=args.replicas, rolling_update=True)
     deployment = resources["items"][0]
     spec = deployment["spec"]
+    if args.kubernetes_token_audience:
+        pod = spec["template"]["spec"]
+        pod["serviceAccountName"] = args.name
+        project_kubernetes_read_token(pod, args.kubernetes_token_audience, include_root_ca=True)
     if args.replicas > 1:
         spec["template"]["spec"]["topologySpreadConstraints"] = [
             topology_spread(spec["selector"], "kubernetes.io/hostname", 2),
@@ -830,35 +849,6 @@ def wal_owner(args, revision, digest):
         "spec": {"minAvailable": 1 if args.replicas > 1 else 0, "selector": spec["selector"]},
     })
     return resources
-
-
-def migrate(args, revision, digest):
-    component = "iori-migrate"
-    name = f"{component}-{digest.removeprefix('sha256:')[:32]}"
-    if args.attempt is not None:
-        name = f"{name}-{args.attempt}"
-    labels = {"app.kubernetes.io/name": component, "app.kubernetes.io/version": revision}
-    command = ["migrate"] if args.release_version >= 29 else []
-    command.extend(["--dsn-file", f"{MIGRATION_MOUNT}/dsn", "--ca-file", f"{MIGRATION_MOUNT}/ca.crt"])
-    pod = pod_spec(
-        args, component, digest, MIGRATION_MOUNT, command,
-        secret_keys=("dsn", "ca.crt"),
-    )
-    pod["restartPolicy"] = "Never"
-    return {
-        "apiVersion": "batch/v1",
-        "kind": "Job",
-        "metadata": {
-            "name": name,
-            "namespace": args.namespace,
-            "labels": labels,
-        },
-        "spec": {
-            "backoffLimit": 0,
-            "activeDeadlineSeconds": 300,
-            "template": {"metadata": {"labels": labels}, "spec": pod},
-        },
-    }
 
 
 def main():
@@ -881,7 +871,10 @@ def main():
                             help="declare the configured loopback maintenance port for pod port-forwarding")
     api_parser.add_argument("--secret", type=secret_name, required=True,
                             help="operator-created versioned Secret containing config.json and referenced files")
-    api_parser.set_defaults(service_type="ClusterIP", mount=API_MOUNT, config_file="config.json")
+    api_parser.add_argument("--migration-secret", type=secret_name, default=MIGRATION_SECRET,
+                            help="separate Secret containing the administrative DSN and PostgreSQL CA (default: %(default)s)")
+    api_parser.set_defaults(service_type="ClusterIP", mount=API_MOUNT, config_file="config.json",
+                            minimum_release_version=29)
     placement_parser = subparsers.add_parser(
         "placement-owner", help="render the private placement policy Deployment, Service and NetworkPolicy",
     )
@@ -913,6 +906,8 @@ def main():
     wal_parser = subparsers.add_parser("wal-owner", help="render the private WAL admission owner")
     wal_parser.add_argument("--name", type=service_name, default=WAL_OWNER)
     wal_parser.add_argument("--replicas", type=replica_count, default=2, help="number of replicas (default: 2)")
+    wal_parser.add_argument("--kubernetes-token-audience", type=token_audience,
+                            help="project an expiring identity token and the cluster CA for reading WALAdmission")
     wal_parser.set_defaults(service_type="ClusterIP", mount=WAL_OWNER_MOUNT, config_file="wal-owner.json")
     kaname_history_parser = subparsers.add_parser(
         "kaname-history-owner", help="render the private Kaname registration history confirmation owner",
@@ -1094,8 +1089,6 @@ def main():
         slot_reader.add_argument("--peer", type=network_peer, action="append", required=True)
     readback_parser.set_defaults(service_type="ClusterIP", mount=KUBERNETES_READBACK_MOUNT,
                                  config_file="config.json", minimum_release_version=32)
-    migrate_parser = subparsers.add_parser("migrate", help="render the database migration Job")
-    migrate_parser.add_argument("--attempt", type=attempt_name, help="name a separate Job for this migration attempt")
     for subparser, component, render in (
         (api_parser, API, api_service),
         (placement_parser, PLACEMENT_OWNER, placement_owner),
@@ -1121,7 +1114,6 @@ def main():
         (job_effect_parser, JOB_EFFECT_OWNER, job_effect_owner),
         (admission_parser, LAUNCH_ADMISSION, launch_admission),
         (readback_parser, KUBERNETES_READBACK, kubernetes_readback),
-        (migrate_parser, "iori-migrate", migrate),
     ):
         subparser.add_argument("--release", type=Path, required=True)
         subparser.add_argument("--namespace", type=namespace_name, required=True)
@@ -1144,6 +1136,8 @@ def main():
     if args.operation in effect_parsers and bool(args.service_account) != bool(args.kubernetes_token_audience):
         effect_parsers[args.operation].error("--service-account and --kubernetes-token-audience must be set together")
     if args.operation == "api":
+        if args.migration_secret == args.secret:
+            api_parser.error("--migration-secret must differ from --secret")
         if args.replicas is None:
             args.replicas = 3 if args.profile == "production-ha" else 2
         if args.profile == "production-ha" and not 3 <= args.replicas <= 9:
@@ -1151,7 +1145,6 @@ def main():
         if args.projection_authority_peer:
             if len(args.name) > 63 - len("-projection"):
                 api_parser.error("--name must fit the projection authority Service name")
-            args.minimum_release_version = 21
     try:
         revision, digest, args.release_version = release_image(
             args.release, args.component, getattr(args, "minimum_release_version", 1),

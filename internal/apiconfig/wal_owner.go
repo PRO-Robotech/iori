@@ -13,17 +13,28 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
 
 type walOwnerConfiguration struct {
-	Version        int                `json:"version"`
-	InstallationID string             `json:"installationId"`
-	CallerURI      string             `json:"callerUri"`
-	Timeout        Duration           `json:"timeout"`
-	Listen         ControllerListener `json:"listen"`
-	Quorum         walOwnerQuorum     `json:"quorum"`
-	Postgres       walOwnerPostgres   `json:"postgres"`
+	Version        int                 `json:"version"`
+	InstallationID string              `json:"installationId"`
+	CallerURI      string              `json:"callerUri"`
+	Timeout        Duration            `json:"timeout"`
+	Listen         ControllerListener  `json:"listen"`
+	Quorum         *walOwnerQuorum     `json:"quorum,omitempty"`
+	Kubernetes     *walOwnerKubernetes `json:"kubernetes,omitempty"`
+	Postgres       walOwnerPostgres    `json:"postgres"`
+}
+
+type walOwnerKubernetes struct {
+	Origin    string `json:"origin"`
+	CAFile    string `json:"caFile"`
+	TokenFile string `json:"tokenFile"`
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	UID       string `json:"uid"`
 }
 
 type walOwnerQuorum struct {
@@ -79,7 +90,7 @@ func OpenWALOwner(ctx context.Context, path string) (*http.Server, func() error,
 	if err != nil {
 		return nil, nil, err
 	}
-	reader, err := cfg.Quorum.open(cfg.InstallationID)
+	reader, err := cfg.openAdmissionReader(timeout)
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure WAL quorum: %w", err)
 	}
@@ -104,6 +115,33 @@ func OpenWALOwner(ctx context.Context, path string) (*http.Server, func() error,
 	}
 	server.Handler = handler
 	return server, closeOwner, nil
+}
+
+type walOwnerAdmissionReader interface {
+	walauthority.AdmissionReader
+	Close() error
+}
+
+func (c walOwnerConfiguration) openAdmissionReader(timeout time.Duration) (walOwnerAdmissionReader, error) {
+	if (c.Quorum == nil) == (c.Kubernetes == nil) {
+		return nil, errors.New("select exactly one WAL admission source")
+	}
+	if c.Quorum != nil {
+		return c.Quorum.open(c.InstallationID)
+	}
+	config := c.Kubernetes
+	if !validMaterialPath(config.TokenFile) {
+		return nil, errors.New("expected an absolute path to the Kubernetes identity token")
+	}
+	roots, err := LoadRoots(config.CAFile)
+	if err != nil {
+		return nil, err
+	}
+	return kubeobserve.NewWALAdmissionReader(kubeobserve.WALAdmissionConfig{
+		Origin: config.Origin, RootCAs: roots, Namespace: config.Namespace, Name: config.Name,
+		UID: config.UID, InstallationID: c.InstallationID, Timeout: timeout,
+		Credentials: effectTokenFile(config.TokenFile, true),
+	})
 }
 
 func (q walOwnerQuorum) open(installationID string) (*walauthority.EtcdAdmissionReader, error) {

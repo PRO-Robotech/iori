@@ -1,0 +1,122 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: waladmissions.iori.pro-robotech.io
+spec:
+  group: iori.pro-robotech.io
+  scope: Namespaced
+  names:
+    plural: waladmissions
+    singular: waladmission
+    kind: WALAdmission
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [version, installationId, generation, active]
+              x-kubernetes-validations:
+                - rule: >-
+                    self.active
+                    ? self.generation != '0' && has(self.primary) && has(self.primaryPeerIdentity)
+                      && has(self.standby) && self.primaryPeerIdentity != self.standby.peerIdentity
+                    : !has(self.primary) && !has(self.primaryPeerIdentity) && !has(self.standby)
+                  message: An open admission requires a nonzero generation and distinct primary and standby identities. A closed admission omits the peers.
+                - rule: >-
+                    self.active == oldSelf.active
+                    ? self == oldSelf
+                    : self.active
+                      ? size(self.generation) > size(oldSelf.generation)
+                        || (size(self.generation) == size(oldSelf.generation) && self.generation > oldSelf.generation)
+                      : self.generation == oldSelf.generation
+                  message: Close before changing the grant, keep the generation on closure, and increase the generation on reopening.
+              properties:
+                version:
+                  type: integer
+                  enum: [1]
+                installationId:
+                  type: string
+                  maxLength: 128
+                  pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+                  x-kubernetes-validations:
+                    - rule: self == oldSelf
+                      message: The installation ID is immutable.
+                generation:
+                  type: string
+                  maxLength: 20
+                  pattern: '^(0|[1-9][0-9]{0,19})$'
+                  x-kubernetes-validations:
+                    - rule: "size(self) < 20 || self <= '18446744073709551615'"
+                      message: The generation must fit an unsigned 64-bit integer.
+                active:
+                  type: boolean
+                primary:
+                  type: object
+                  required: [nodeName, systemIdentifier, timeline, serverAddress, recovery, synchronousStandbyNames, fsync, fullPageWrites]
+                  properties:
+                    nodeName:
+                      type: string
+                      maxLength: 63
+                      pattern: '^[ -~]*[!-~][ -~]*$'
+                    systemIdentifier:
+                      type: string
+                      maxLength: 20
+                      pattern: '^[1-9][0-9]{0,19}$'
+                      x-kubernetes-validations:
+                        - rule: "size(self) < 20 || self <= '18446744073709551615'"
+                          message: The system identifier must fit an unsigned 64-bit integer.
+                    timeline:
+                      type: string
+                      maxLength: 8
+                      pattern: '^[0-9A-F]{8}$'
+                      x-kubernetes-validations:
+                        - rule: "self != '00000000'"
+                          message: The timeline must be nonzero.
+                    serverAddress:
+                      type: string
+                      maxLength: 45
+                      x-kubernetes-validations:
+                        - rule: isIP(self)
+                          message: The server address must be an IP literal.
+                    recovery:
+                      type: boolean
+                      enum: [false]
+                    synchronousStandbyNames:
+                      type: string
+                      minLength: 1
+                      maxLength: 1024
+                    fsync:
+                      type: boolean
+                      enum: [true]
+                    fullPageWrites:
+                      type: boolean
+                      enum: [true]
+                primaryPeerIdentity:
+                  type: string
+                  maxLength: 128
+                  pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+                standby:
+                  type: object
+                  required: [applicationName, channel, peerIdentity, remote]
+                  properties:
+                    applicationName:
+                      type: string
+                      maxLength: 63
+                      pattern: '^[ -~]*[!-~][ -~]*$'
+                    channel:
+                      type: string
+                      maxLength: 128
+                      pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+                    peerIdentity:
+                      type: string
+                      maxLength: 128
+                      pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+                    remote:
+                      type: boolean
+                      enum: [true]

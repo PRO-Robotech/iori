@@ -1,0 +1,38 @@
+# Установка Iori
+
+Сначала установите инфраструктуру штатными Helm-чартами и дождитесь готовности операторов. См. [зависимости стенда Kind](../kind-mvp/prerequisites/). После этого установите Iori в `iory-system`. Этот чарт управляет ресурсами Iori и создаёт PostgreSQL через CloudNativePG.
+
+## База и материалы установки
+
+На чистом стенде примените чарт с пустым списком `components`. Дождитесь `Ready` у `cluster/iori-control-postgres`. CNPG выпускает Secret `iori-control-postgres-app` для владельца `iori_migrate` и `iori-control-postgres-ca` с публичным CA. Подготовьте заранее Secret `iori-db-api-login` типа `kubernetes.io/basic-auth` с `username=iori_api` и отдельным паролем. CNPG назначит этому логину `iori_runtime`.
+
+```bash
+helm upgrade --install iori deploy/iori --namespace iory-system --create-namespace
+kubectl -n iory-system wait --for=condition=Ready --timeout=5m cluster/iori-control-postgres
+```
+
+Соберите материалы под профили площадки. Для базы используйте TLS с `sslmode=verify-full` и DNS-имя её сервиса `-rw`. В `iori-migrate-material` поместите `dsn` для `iori_migrate` и `ca.crt`. В `iori-api-material` поместите конфигурацию из [инструкции API](../../docs/deployment/api.md), его DSN под `iori_api` и публичный CA. Привязки и JWT, ключи, сертификаты и конфигурации владельцев хранятся вне Helm values. Значения чартов содержат имена подготовленных Secrets.
+
+Для конфигурации `wal-owner` в режиме Kubernetes прочитайте UID `waladmission/iori-mvp` после первой установки. Передайте точный UID и имя записи, origin Kubernetes, `/var/run/iori/kubernetes-identity/token` и `/var/run/iori/kubernetes-identity/ca.crt`. Передайте `--kubernetes-token-audience` со штатной аудиторией API кластера. Запись создаётся с `active: false`. [Контракт WALAdmission](../postgresql/wal-admission-mvp.md)
+
+## Один релиз для компонентов Iori
+
+Опишите выбранные роли в JSON в виде объекта «роль рендерера → список аргументов». Образы берутся из проверенного паспорта выпуска, параметры площадки задаются отдельно. Ниже пример для API и портала в Kind. Добавьте `controller` и адаптеры с конфигурациями вашей установки по [порядку установки платформы](../../docs/deployment/platform.md). Имя и namespace используемых Secret, PVC, RBAC и сетевых пиров должны совпадать с подготовленными ресурсами.
+
+```json
+{
+  "api": ["--image-repository", "localhost/iori/iori-api", "--secret", "iori-api-material", "--replicas", "1"],
+  "portal": ["--image-repository", "localhost/iori/iori-portal", "--secret", "iori-portal-material"]
+}
+```
+
+```bash
+python3 deploy/iori/render-values.py --release "$IORI_BUNDLE/release.json" \
+  --namespace iory-system profiles.json > iori-components.json
+helm upgrade --install iori deploy/iori --namespace iory-system --create-namespace \
+  -f iori-components.json --wait --timeout 5m
+kubectl -n iory-system logs deployment/iori-api -c iori-migrate
+kubectl -n iory-system rollout status deployment/iori-api
+```
+
+`iori-migrate` запускается первым в Pod API с тем же образом по digest. Он монтирует отдельный Secret, применяет миграции и завершается. При ошибке миграции Kubernetes повторяет запуск init-контейнера. Основной контейнер подключается к базе только после его успешного завершения.

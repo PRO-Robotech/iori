@@ -1,0 +1,24 @@
+{{- if .Release.IsInstall }}
+{{- $wal := .Values.walAdmission | default dict }}
+{{- $name := $wal.name | default "iori-mvp" }}
+{{- $installation := .Values.installationId | default "iori-mvp" }}
+{{- $existing := lookup "iori.pro-robotech.io/v1alpha1" "WALAdmission" .Release.Namespace $name }}
+{{- if $existing }}
+{{- if ne $existing.spec.installationId $installation }}
+{{- fail (printf "WALAdmission %s/%s belongs to installation %q" .Release.Namespace $name $existing.spec.installationId) }}
+{{- end }}
+{{- else }}
+apiVersion: iori.pro-robotech.io/v1alpha1
+kind: WALAdmission
+metadata:
+  namespace: {{ .Release.Namespace | quote }}
+  name: {{ $name | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  version: 1
+  installationId: {{ $installation | quote }}
+  generation: "0"
+  active: false
+{{- end }}
+{{- end }}

@@ -1,0 +1,17 @@
+{{- $seen := dict }}
+{{- range .Values.components }}
+  {{- $namespace := .metadata.namespace | default "" }}
+  {{- $rbac := and (eq .apiVersion "rbac.authorization.k8s.io/v1") (has .kind (list "Role" "RoleBinding" "ClusterRole" "ClusterRoleBinding")) }}
+  {{- if and (ne $namespace $.Release.Namespace) (not $rbac) }}
+    {{- fail (printf "%s %s must be in namespace %s" .kind .metadata.name $.Release.Namespace) }}
+  {{- end }}
+  {{- $key := printf "%s/%s/%s" $namespace .kind .metadata.name }}
+  {{- if hasKey $seen $key }}
+    {{- fail (printf "duplicate Iori component resource %s" $key) }}
+  {{- end }}
+  {{- $_ := set $seen $key true }}
+  {{- if not (and (eq .kind "ServiceAccount") (eq .metadata.name "iori-wal-owner")) }}
+---
+{{ toYaml . }}
+  {{- end }}
+{{- end }}

@@ -1,0 +1,51 @@
+{{- with .Values.postgresql }}
+{{- if .enabled }}
+{{- if not (regexMatch `^[^@\s]+@sha256:[0-9a-f]{64}$` .image) }}
+{{- fail "postgresql.image must be pinned by SHA-256 digest" }}
+{{- end }}
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ .name | quote }}
+  namespace: {{ $.Release.Namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  instances: {{ .instances }}
+  enableSuperuserAccess: false
+  imageName: {{ .image | quote }}
+  bootstrap:
+    initdb:
+      database: iori
+      owner: iori_migrate
+      dataChecksums: true
+      postInitApplicationSQL:
+        - CREATE ROLE iori_owner NOLOGIN NOBYPASSRLS
+        - CREATE ROLE iori_runtime NOLOGIN NOBYPASSRLS
+        - CREATE ROLE iori_resolver NOLOGIN NOBYPASSRLS
+        - CREATE ROLE iori_barrier_verifier NOLOGIN NOBYPASSRLS
+        - GRANT iori_owner, iori_resolver TO iori_migrate
+        # PostgreSQL requires CREATE for the NOLOGIN role receiving SECURITY DEFINER functions.
+        - ALTER DEFAULT PRIVILEGES FOR ROLE iori_owner GRANT CREATE ON SCHEMAS TO iori_resolver
+        - GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_migrate WITH GRANT OPTION
+        - REVOKE CONNECT, TEMPORARY ON DATABASE iori FROM PUBLIC
+        - GRANT CONNECT ON DATABASE iori TO iori_runtime
+        - REVOKE CREATE ON SCHEMA public FROM PUBLIC
+  managed:
+    roles:
+      - name: iori_api
+        login: true
+        inRoles: [iori_runtime]
+        passwordSecret:
+          name: {{ .runtimePasswordSecret | quote }}
+  storage:
+    {{- with .storageClass }}
+    storageClass: {{ . | quote }}
+    {{- end }}
+    size: {{ .storageSize | quote }}
+  resources: {{ .resources | toYaml | nindent 4 }}
+  postgresql:
+    pg_hba:
+      - hostnossl all all all reject
+{{- end }}
+{{- end }}

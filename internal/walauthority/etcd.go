@@ -273,7 +273,7 @@ func (r *EtcdAdmissionReader) CurrentAdmission(ctx context.Context, installation
 	var admission Admission
 	err := r.readRecord(ctx, installationID, func(value []byte, revision int64) bool {
 		var valid bool
-		admission, valid = decodeEtcdRecord(value, installationID)
+		admission, valid = DecodeAdmissionRecord(value, installationID)
 		admission.Revision = uint64(revision)
 		return valid
 	})

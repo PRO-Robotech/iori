@@ -32,7 +32,8 @@ type etcdAdmissionRecord struct {
 	Standby             *etcdStandby `json:"standby,omitempty"`
 }
 
-func decodeEtcdRecord(raw []byte, installationID string) (Admission, bool) {
+// DecodeAdmissionRecord validates the exact persisted admission wire record.
+func DecodeAdmissionRecord(raw []byte, installationID string) (Admission, bool) {
 	var envelope struct {
 		Active bool `json:"active"`
 	}

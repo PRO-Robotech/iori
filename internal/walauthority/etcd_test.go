@@ -419,12 +419,12 @@ func TestEtcdAdmissionRecordStrictFields(t *testing.T) {
 		{"oversized", raw + strings.Repeat(" ", maxEtcdRecordBytes)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if record, ok := decodeEtcdRecord([]byte(tt.record), testInstallation); ok {
+			if record, ok := DecodeAdmissionRecord([]byte(tt.record), testInstallation); ok {
 				t.Fatalf("invalid record accepted: %+v", record)
 			}
 		})
 	}
-	if never, ok := decodeEtcdRecord([]byte(strings.Replace(closed, `"23"`, `"0"`, 1)), testInstallation); !ok || never.Active || never.Generation != 0 {
+	if never, ok := DecodeAdmissionRecord([]byte(strings.Replace(closed, `"23"`, `"0"`, 1)), testInstallation); !ok || never.Active || never.Generation != 0 {
 		t.Fatalf("initial closure = %+v, valid %v", never, ok)
 	}
 }

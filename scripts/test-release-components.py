@@ -140,8 +140,6 @@ class ReleaseComponentsTest(unittest.TestCase):
         version = self.metadata["version"]
         adapter_profile = type(version) is int and version >= 30
         repository = f"iori-{operation}"
-        if operation == "migrate" and type(version) is int and version >= 29:
-            repository = "iori-api"
         if adapter_profile and operation in (
             "registry-owner", "vault-route", "vault-workload-route", "workload-delivery-owner",
         ):
@@ -937,33 +935,54 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
         self.assertIn("unexpected native binary inventory", self.verify().stderr)
 
-    def test_v29_migration_job_uses_the_api_digest_and_a_separate_database_secret(self):
+    def test_v29_api_migration_init_uses_the_api_digest_and_a_separate_database_secret(self):
         self.downgrade_to_v29()
         self.assertNotIn("iori-migrate", self.metadata["components"])
         self.assertFalse((self.bundle / "oci/iori-migrate").exists())
-        result = self.render("migrate")
+        result = self.render("api", "--secret", "api-material-v7")
         self.assertEqual(result.returncode, 0, result.stderr)
-        job = json.loads(result.stdout)
-        pod = job["spec"]["template"]["spec"]
-        container, = pod["containers"]
+        resources = json.loads(result.stdout)["items"]
+        self.assertNotIn("Job", {resource["kind"] for resource in resources})
+        deployment, = (resource for resource in resources if resource["kind"] == "Deployment")
+        pod = deployment["spec"]["template"]["spec"]
+        api, = pod["containers"]
+        migration, = pod["initContainers"]
         digest = self.metadata["components"][API]["digest"]
-        self.assertEqual(container["image"], f"registry.example/iori-api@{digest}")
-        self.assertEqual(container["args"], [
+        self.assertEqual(migration["name"], "iori-migrate")
+        self.assertEqual(migration["image"], f"registry.example/iori-api@{digest}")
+        self.assertEqual(migration["image"], api["image"])
+        self.assertEqual(migration["securityContext"], api["securityContext"])
+        self.assertNotIn("restartPolicy", migration)
+        self.assertNotIn("env", migration)
+        self.assertEqual(migration["args"], [
             "migrate", "--dsn-file", "/var/run/iori/migrate/dsn", "--ca-file", "/var/run/iori/migrate/ca.crt",
         ])
+        self.assertEqual(migration["volumeMounts"], [{
+            "name": "migration-material", "mountPath": "/var/run/iori/migrate", "readOnly": True,
+        }])
+        self.assertEqual(api["volumeMounts"], [{
+            "name": "material", "mountPath": "/var/run/iori/api", "readOnly": True,
+        }])
         self.assertFalse(pod["automountServiceAccountToken"])
-        secret = pod["volumes"][0]["secret"]
-        self.assertEqual(secret["secretName"], "iori-migrate-material")
-        self.assertEqual({item["key"] for item in secret["items"]}, {"dsn", "ca.crt"})
+        volume, = (volume for volume in pod["volumes"] if volume["name"] == "migration-material")
+        self.assertEqual(volume["secret"], {
+            "secretName": "iori-migrate-material",
+            "defaultMode": 0o440,
+            "items": [{"key": "dsn", "path": "dsn"}, {"key": "ca.crt", "path": "ca.crt"}],
+        })
 
+    def test_v28_api_render_rejects_an_image_without_the_integrated_migrator(self):
         self.downgrade_to_v28()
+        result = self.render("api", "--secret", "api-material-v7")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("requires component release metadata version 29 or later", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_standalone_migration_job_render_is_removed(self):
         result = self.render("migrate")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        job = json.loads(result.stdout)
-        container, = job["spec"]["template"]["spec"]["containers"]
-        digest = self.metadata["components"]["iori-migrate"]["digest"]
-        self.assertEqual(container["image"], f"registry.example/iori-migrate@{digest}")
-        self.assertEqual(container["args"][0], "--dsn-file")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("invalid choice: 'migrate'", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_v29_requires_the_exact_admission_policy_and_signed_image_tools(self):
         self.downgrade_to_v29()
@@ -1880,10 +1899,12 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(container["volumeMounts"], [{
             "name": "material", "mountPath": "/var/run/iori/api", "readOnly": True,
         }])
-        self.assertEqual(pod["volumes"], [{
+        api_volume, migration_volume = pod["volumes"]
+        self.assertEqual(api_volume, {
             "name": "material",
             "projected": {"defaultMode": 0o440, "sources": [{"secret": {"name": "api-material-v7"}}]},
-        }])
+        })
+        self.assertEqual(migration_volume["name"], "migration-material")
         self.assertEqual({port["name"]: port["containerPort"] for port in container["ports"]},
                          {"public": 8443, "private": 9443, "ops": 8081})
         for probe, path in (("startupProbe", "/livez"), ("livenessProbe", "/livez"), ("readinessProbe", "/readyz")):
@@ -1989,6 +2010,36 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(self.render(*options, "--name", "a" * 55).returncode, 0)
         self.assertEqual(self.render(*options, "--name", "a" * 56).returncode, 2)
 
+    def test_api_uses_the_configured_migration_secret_and_api_image(self):
+        result = self.render(
+            "api", "--secret", "api-runtime-v3", "--migration-secret", "database-admin-v2",
+            "--image-repository", "registry.private:5443/platform/api",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deployment, = (item for item in json.loads(result.stdout)["items"] if item["kind"] == "Deployment")
+        pod = deployment["spec"]["template"]["spec"]
+        api, = pod["containers"]
+        migration, = pod["initContainers"]
+        self.assertEqual(migration["image"], api["image"])
+        self.assertEqual(api["image"], f"registry.private:5443/platform/api@{self.metadata['components'][API]['digest']}")
+        self.assertEqual(migration["args"], [
+            "migrate", "--dsn-file", "/var/run/iori/migrate/dsn", "--ca-file", "/var/run/iori/migrate/ca.crt",
+        ])
+        volumes = {volume["name"]: volume for volume in pod["volumes"]}
+        self.assertEqual(volumes["migration-material"]["secret"]["secretName"], "database-admin-v2")
+        self.assertEqual(volumes["material"]["projected"]["sources"], [{"secret": {"name": "api-runtime-v3"}}])
+
+    def test_api_rejects_the_same_secret_for_serve_and_migration(self):
+        for options in (
+            ("--secret", "iori-migrate-material"),
+            ("--secret", "database-admin-v2", "--migration-secret", "database-admin-v2"),
+        ):
+            with self.subTest(options=options):
+                result = self.render("api", *options)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--migration-secret must differ from --secret", result.stderr)
+                self.assertEqual(result.stdout, "")
+
     def test_api_projection_authority_requires_opt_in_and_exact_peer(self):
         options = ("api", "--secret", "api-material-v21")
         default = self.render(*options)
@@ -2014,7 +2065,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                                      "--name", "a" * 53).returncode, 2)
         self.downgrade_to_v20()
         legacy = self.render(*options, "--projection-authority-peer", "control:role=projector")
-        self.assertIn("requires component release metadata version 21 or later", legacy.stderr)
+        self.assertIn("requires component release metadata version 29 or later", legacy.stderr)
 
     def test_retired_route_owner_renders_scoped_private_service_and_pinned_material(self):
         self.assertIn("--secret", self.render("retired-route-owner").stderr)

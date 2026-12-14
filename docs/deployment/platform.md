@@ -182,7 +182,7 @@ python3 scripts/release-evidence.py verify "$IORI_BUNDLE" "$IORI_EVIDENCE" \
 
 ### Подготовить образы и объекты установки
 
-Скопируйте образы из проверенных OCI layout в свои репозитории с сохранением digest. Учётной записи загрузки нужны права push в целевые репозитории. Узлам Kubernetes нужны права pull. `$IORI_PORTAL_REPOSITORY` и `$IORI_API_REPOSITORY` содержат `registry/path` целевого образа. Job использует образ API с командой `migrate`.
+Скопируйте образы из проверенных OCI layout в свои репозитории с сохранением digest. Учётной записи загрузки нужны права push в целевые репозитории. Узлам Kubernetes нужны права pull. `$IORI_PORTAL_REPOSITORY` и `$IORI_API_REPOSITORY` содержат `registry/path` целевого образа. Init-контейнер API использует тот же образ по digest и выполняет команду `migrate`.
 
 До допуска пользовательских нагрузок установите и проверьте политику подписи образов для namespace приложений. Базовый профиль проверяет подпись точного digest. Профиль `trusted-build` дополнительно проверяет происхождение сборки. Манифест политики и инструменты подписанной публикации входят в проверенный пакет. [Установка Kyverno и проверка политики](../../deploy/kyverno-admission/README.md)
 
@@ -194,8 +194,6 @@ skopeo copy --preserve-digests \
   "oci:$IORI_BUNDLE/oci/iori-api:iori-api" \
   "docker://$IORI_API_REPOSITORY:$IORI_REVISION"
 
-python3 scripts/render-release-components.py migrate --release "$IORI_BUNDLE/release.json" \
-  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_API_REPOSITORY" > migration.json
 python3 scripts/render-release-components.py portal --release "$IORI_BUNDLE/release.json" \
   --namespace "$IORI_NAMESPACE" --image-repository "$IORI_PORTAL_REPOSITORY" > portal-k8s.json
 ```
@@ -208,21 +206,19 @@ skopeo copy --preserve-digests \
   "docker://$IORI_LAUNCHER_REPOSITORY:$IORI_REVISION"
 ```
 
-Подготовьте namespace и секреты установки до применения объектов. Для приватного реестра передайте рендереру `--pull-secret` с именем Secret типа `kubernetes.io/dockerconfigjson` в том же namespace. Для миграции создайте Secret `iori-migrate-material` с DSN отдельной административной PostgreSQL-роли в ключе `dsn` и доверенным CA в `ca.crt`. Bootstrap схемы требует права управления владельцами объектов и выдачи доступа к `pg_control_system()`. Используйте `sslmode=verify-full` и DNS-имя PostgreSQL из SAN серверного сертификата. Параметры Job передают путь к смонтированным файлам.
+Подготовьте namespace и секреты установки до применения объектов. Для приватного реестра передайте рендереру `--pull-secret` с именем Secret типа `kubernetes.io/dockerconfigjson` в том же namespace. Для миграции создайте Secret `iori-migrate-material` с DSN отдельной административной PostgreSQL-роли в ключе `dsn` и доверенным CA в `ca.crt`. Bootstrap схемы требует права управления владельцами объектов и выдачи доступа к `pg_control_system()`. Используйте `sslmode=verify-full` и DNS-имя PostgreSQL из SAN серверного сертификата. Миграционный Secret монтируется в init-контейнер `iori-migrate`. Основной контейнер `iori-api` получает отдельный Secret с runtime DSN.
 
 Для портала создайте Secret `iori-portal-material`. Поместите конфигурацию приложения в ключ `portal.json` этого Secret. В конфигурации задайте адрес `0.0.0.0:8443` и абсолютные пути к плоским файлам в `/var/run/iori/portal`. Например, ключи Secret `tls.crt`, `tls.key`, `oauth-client-secret`, `kaname-public-ca.pem`, `kaname-signing.pub`, `inspection.crt`, `inspection.key` и `kaname-internal-ca.pem` соответствуют одноимённым файлам. Дополнительные PEM-пины указывайте в массиве `kaname.keys`. Храните материалы в защищённом контуре площадки. [Пример конфигурации портала](#портал-браузерного-входа)
 
 ```bash
 (
   set -e
-  kubectl apply -f migration.json
-  kubectl wait --for=condition=complete --timeout=5m -f migration.json
   kubectl apply -f portal-k8s.json
   kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-portal --timeout=2m
 )
 ```
 
-Job привязан к digest мигратора. Повторное применение уже завершённого Job сохраняет его результат. Если ожидание завершилось ошибкой, проверьте `kubectl describe -f migration.json` и журнал Job. Для нового прогона того же образа после устранения причины передайте короткий идентификатор `--attempt retry-1` при рендеринге Job. Внешний L4 вход направляет TLS на Service портала. Проверьте сертификат и `Host`, а затем проведите вход из CLI через действующий Kaname. Для ротации файлов доверия и ключей выполните rollout портала. Перед допуском полного кандидата добавьте образы API и внешнего контроллера, подписанное происхождение и SBOM, затем выполните разделы 3–5 на одном стенде.
+Миграции выполняются при запуске каждого нового Pod API. PostgreSQL сериализует их транзакционной блокировкой. Повторный запуск сверяет уже применённые версии и контрольные суммы. При ошибке `kubectl logs deployment/iori-api -c iori-migrate` показывает журнал init-контейнера, а Pod остаётся неготовым до успешного прогона. [Порядок установки API](api.md#манифест-kubernetes) Внешний L4 вход направляет TLS на Service портала. Проверьте сертификат и `Host`, а затем проведите вход из CLI через действующий Kaname. Для ротации файлов доверия и ключей выполните rollout портала. Перед допуском полного кандидата добавьте образы API и внешнего контроллера, подписанное происхождение и SBOM, затем выполните разделы 3–5 на одном стенде.
 
 Версионированная конфигурация транспорта и базы использует `version: 1`, `installationId`, три адреса `public`, `private`, `ops` и `shutdownTimeout`. Укажите абсолютные файловые пути к серверным цепочкам и ключам, CA клиентских сертификатов контроллера, `database.dsnFile` и `database.caFile`. Настройте DSN с `sslmode=verify-full` на каждом адресе. Пул проверяет роль PostgreSQL и исключает узлы в recovery при подключении. Доказательство допуска primary приходит отдельным запросом к операционному владельцу. [Операционный интерфейс допуска](../product/production/postgresql-authority.md)
 
