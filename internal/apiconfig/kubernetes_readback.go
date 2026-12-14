@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"regexp"
@@ -58,7 +59,7 @@ type deploymentReadbackRequest struct {
 	Scope             deploymentReadbackScope `json:"scope"`
 	Generation        int64                   `json:"generation"`
 	Revision          int64                   `json:"revision"`
-	Replicas          int32                   `json:"replicas"`
+	Replicas          int64                   `json:"replicas"`
 	CommandMarker     string                  `json:"commandMarker"`
 	LaunchPlanDigest  string                  `json:"launchPlanDigest"`
 	ProfileDigest     string                  `json:"profileDigest"`
@@ -190,13 +191,14 @@ func deploymentReadbackHandler(scope deploymentReadbackScope, peerURI string, re
 		}
 		if _, err := spec.ParseImage(request.ManifestReference); err != nil ||
 			request.Generation < 1 || request.Revision < 1 ||
+			request.Replicas < 1 || request.Replicas > math.MaxInt32 ||
 			!deploymentReadbackDigest.MatchString(request.LaunchPlanDigest) ||
 			!deploymentReadbackDigest.MatchString(request.ProfileDigest) {
 			http.Error(w, "invalid deployment readback query", http.StatusBadRequest)
 			return
 		}
 		got, err := reader.Observe(r.Context(), kubeobserve.RoutedDeploymentQuery{
-			CommandMarker: request.CommandMarker, Replicas: request.Replicas, ManifestReference: request.ManifestReference,
+			CommandMarker: request.CommandMarker, Replicas: int32(request.Replicas), ManifestReference: request.ManifestReference,
 			Annotations: map[string]string{
 				launchadmission.GenerationAnnotation:    strconv.FormatInt(request.Generation, 10),
 				launchadmission.RevisionAnnotation:      strconv.FormatInt(request.Revision, 10),

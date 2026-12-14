@@ -54,6 +54,7 @@ func TestKubernetesReadbackBindsCallerScopeAndImage(t *testing.T) {
 		{"expired identity", http.MethodPost, deploymentReadbackPath, expired, nil, 403},
 		{"other environment", http.MethodPost, deploymentReadbackPath, api, func(r *deploymentReadbackRequest) { r.Scope.EnvironmentID = "other" }, 403},
 		{"tag instead of manifest", http.MethodPost, deploymentReadbackPath, api, func(r *deploymentReadbackRequest) { r.ManifestReference = "registry.example/app:latest" }, 400},
+		{"replica count cannot wrap", http.MethodPost, deploymentReadbackPath, api, func(r *deploymentReadbackRequest) { r.Replicas = 1<<32 + 2 }, 400},
 		{"get is disabled", http.MethodGet, deploymentReadbackPath, api, nil, 405},
 		{"query is not a selector", http.MethodPost, deploymentReadbackPath + "?namespace=other", api, nil, 404},
 	} {
