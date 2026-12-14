@@ -87,6 +87,9 @@ def verify_backend_network_policies(objects, query_proxy=False):
     ):
         backend = next(obj for obj in objects if obj["kind"] == kind)
         name = backend["metadata"]["name"]
+        if kind == "VMSingle":
+            # The pinned operator uses spec.port for the listener and the Service target.
+            assert backend["spec"].get("port") == str(port), "VMSingle listener must match its ingress policy"
         policy = next(obj for obj in objects
                       if obj["kind"] == "NetworkPolicy" and obj["metadata"]["name"] == f"{name}-{component}")
         assert policy["metadata"]["namespace"] == backend["metadata"]["namespace"], kind
@@ -245,6 +248,11 @@ def verify_query_tenant_uniqueness(profile_args, temp):
     query = next(obj for obj in objects
                  if obj["kind"] == "ConfigMap" and "envoy.yaml" in obj["data"])
     config = yaml.safe_load(query["data"]["envoy.yaml"])
+    metrics = next(cluster for cluster in config["static_resources"]["clusters"] if cluster["name"] == "metrics")
+    endpoint = metrics["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]
+    assert endpoint["address"]["socket_address"] == {
+        "address": "vmsingle-iori-observability.iori-observability.svc", "port_value": 8428,
+    }
     listener = config["static_resources"]["listeners"][0]["filter_chains"][0]
     routes = listener["filters"][0]["typed_config"]["route_config"]["virtual_hosts"][0]["routes"]
     app_match = {"name": "x-iori-application-id", "string_match": {"exact": front["applicationId"]}}
@@ -307,10 +315,14 @@ def main():
         print("Backend NetworkPolicies select v0.76.0 operator Pods with the exact ingress peers and ports")
 
         vector_text = next(obj["data"]["vector.yaml"] for obj in objects if obj["kind"] == "ConfigMap")
+        vector_config = yaml.safe_load(vector_text)
+        assert vector_config["sinks"]["metrics"]["endpoint"] == (
+            "http://vmsingle-iori-observability.iori-observability.svc:8428/api/v1/write"
+        )
         config_path = temp / "vector.yaml"
         config_path.write_text(vector_text)
         print(run(str(args.vector), "validate", "--no-environment", "--deny-warnings", str(config_path)), end="")
-        test_vector(args.vector, yaml.safe_load(vector_text), edge, temp)
+        test_vector(args.vector, vector_config, edge, temp)
 
 
 if __name__ == "__main__":

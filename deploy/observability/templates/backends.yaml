@@ -41,6 +41,8 @@ metadata:
   namespace: {{ .Release.Namespace }}
 spec:
   replicaCount: 1
+  # Match the Pod ingress port with the metrics Service port used by Vector and Envoy.
+  port: "8428"
   retentionPeriod: 7d
   disableSelfServiceScrape: true
   serviceSpec:
