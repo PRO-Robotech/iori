@@ -4,6 +4,17 @@
 
 ## База и материалы установки
 
+В чистом Kind сначала установите базу отдельным Helm-релизом после CNPG Operator.
+
+```bash
+helm install iori-postgres deploy/iori -n prt-iori --create-namespace --wait \
+  -f deploy/kind-mvp/prerequisites/iori-postgres.yaml
+```
+
+Этот профиль создаёт один `Cluster/iori-postgres` с двумя экземплярами и обязательной синхронной репликацией. Он выпускает раздельные учётные данные `iori_migrate` и `iori_api`. Helm хранит установочные Secret в namespace базы. После установки базы значения релиза Iori задают `postgresql.enabled=false`, `api.migrationSecret=iori-db-migration-connection`, `api.database.connectionSecret=iori-db-runtime-connection` и общий публичный CA в `api.migrationCASecret` и `api.database.caSecret` со значением `iori-postgres-ca`. Мигратор и API получают свои подключения через отдельные тома.
+
+### Установка с заранее подготовленными материалами
+
 На чистом стенде примените чарт с пустым списком `components`. Дождитесь `Ready` у `cluster/iori-postgres`. CNPG выпускает Secret `iori-postgres-app` для владельца `iori_migrate` и `iori-postgres-ca` с публичным CA. Подготовьте заранее Secret `iori-db-api-login` типа `kubernetes.io/basic-auth` с `username=iori_api` и отдельным паролем. CNPG назначит этому логину `iori_runtime`.
 
 ```bash

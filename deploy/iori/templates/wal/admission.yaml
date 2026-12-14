@@ -1,4 +1,4 @@
-{{- if .Release.IsInstall }}
+{{- if and .Release.IsInstall .Values.walAdmission.enabled }}
 {{- $wal := .Values.walAdmission | default dict }}
 {{- $name := $wal.name | default "iori-mvp" }}
 {{- $installation := .Values.installationId | default "iori-mvp" }}

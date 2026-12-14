@@ -18,6 +18,10 @@ spec:
     initdb:
       database: iori
       owner: iori_migrate
+      {{- if .bootstrapCredentials }}
+      secret:
+        name: iori-db-migrate-login
+      {{- end }}
       dataChecksums: true
       postInitApplicationSQL:
         - CREATE ROLE iori_owner NOLOGIN NOBYPASSRLS
@@ -47,5 +51,8 @@ spec:
   postgresql:
     pg_hba:
       - hostnossl all all all reject
+    {{- with .synchronous }}
+    synchronous: {{ toYaml . | nindent 6 }}
+    {{- end }}
 {{- end }}
 {{- end }}

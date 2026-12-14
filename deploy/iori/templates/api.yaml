@@ -13,6 +13,12 @@
 {{- if or (not $api.materialSecret) (not $api.migrationSecret) (eq $api.materialSecret $api.migrationSecret) }}
   {{- fail "api.materialSecret and api.migrationSecret must name different Secrets" }}
 {{- end }}
+{{- if ne (empty $api.database.connectionSecret) (empty $api.database.caSecret) }}
+  {{- fail "api.database.connectionSecret and api.database.caSecret are required together" }}
+{{- end }}
+{{- if and $api.database.connectionSecret (has $api.database.connectionSecret (list $api.materialSecret $api.migrationSecret)) }}
+  {{- fail "the runtime database connection must use its own Secret" }}
+{{- end }}
 {{- range .Values.components }}
   {{- if and (has .kind (list "Deployment" "NetworkPolicy" "Service")) (has .metadata.name (list "iori-api" "iori-api-private" "iori-api-projection")) }}
     {{- fail "native Iori API templates and prepackaged API resources cannot be enabled together" }}
@@ -144,13 +150,37 @@ spec:
             sources:
               - secret:
                   name: {{ $api.materialSecret | quote }}
+              {{- if $api.database.connectionSecret }}
+              - secret:
+                  name: {{ $api.database.connectionSecret | quote }}
+                  items:
+                    - {key: runtime.dsn, path: runtime.dsn}
+              - secret:
+                  name: {{ $api.database.caSecret | quote }}
+                  items:
+                    - {key: ca.crt, path: pg-ca.crt}
+              {{- end }}
         - name: migration-material
+          {{- if $api.migrationCASecret }}
+          projected:
+            defaultMode: 288
+            sources:
+              - secret:
+                  name: {{ $api.migrationSecret | quote }}
+                  items:
+                    - {key: dsn, path: dsn}
+              - secret:
+                  name: {{ $api.migrationCASecret | quote }}
+                  items:
+                    - {key: ca.crt, path: ca.crt}
+          {{- else }}
           secret:
             secretName: {{ $api.migrationSecret | quote }}
             defaultMode: 288
             items:
               - {key: dsn, path: dsn}
               - {key: ca.crt, path: ca.crt}
+          {{- end }}
 {{- range $lanes }}
 ---
 apiVersion: v1

@@ -41,7 +41,7 @@ helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --create-na
 
 Укажите `gatewayClassName: envoy` в values прикладных маршрутов. OpenBao на Kind использует ключ автозапечатывания из отдельного Secret и декларативную инициализацию. Для приёмки проверьте `initialized=true` и `sealed=false` по HTTPS с доверенным CA. В Zot анонимный запрос к `/v2/` получает 401. Reader и publisher работают с префиксом `iori/**`. Kyverno использует отдельный [Helm-релиз RBAC](helm/kyverno-admission-rbac/README.md).
 
-После базовых зависимостей устанавливаются PostgreSQL через CNPG, Kaname в `prt-kaname` и Iori в `prt-iori`. Допуск WAL хранится в `WALAdmission`, физической репликацией управляет CNPG. Victoria наблюдает `prt-observability`, там располагаются ресурсы `VLSingle` и `VMSingle`. [Контракт допуска WAL](../../postgresql/wal-admission-mvp.md) · [Установка Iori](../../iori/README.md)
+После базовых зависимостей устанавливаются базы через CNPG, Kaname в `prt-kaname` и Iori в `prt-iori`. База Iori устанавливается отдельным релизом с [iori-postgres.yaml](iori-postgres.yaml). Допуск WAL хранится в `WALAdmission`, физической репликацией управляет CNPG. Victoria наблюдает `prt-observability`, там располагаются ресурсы `VLSingle` и `VMSingle`. [Контракт допуска WAL](../../postgresql/wal-admission-mvp.md) · [Установка Iori](../../iori/README.md)
 
 ## Текущий Kind с действующими провайдерами
 

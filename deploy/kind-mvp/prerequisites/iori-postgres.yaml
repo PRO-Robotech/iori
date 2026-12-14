@@ -1,0 +1,13 @@
+walAdmission:
+  enabled: false
+
+postgresql:
+  enabled: true
+  name: iori-postgres
+  instances: 2
+  bootstrapCredentials: true
+  synchronous:
+    method: first
+    number: 1
+    dataDurability: required
+    maxStandbyNamesFromCluster: 1

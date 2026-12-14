@@ -1,5 +1,6 @@
 installationId: iori-mvp
 walAdmission:
+  enabled: true
   name: iori-mvp
 
 postgresql:
@@ -10,6 +11,8 @@ postgresql:
   storageClass: standard
   storageSize: 2Gi
   runtimePasswordSecret: iori-db-api-login
+  bootstrapCredentials: false
+  synchronous: {}
   resources:
     requests:
       cpu: 100m
@@ -26,6 +29,10 @@ api:
   replicas: 1
   materialSecret: iori-api-material
   migrationSecret: iori-migrate-material
+  migrationCASecret: ""
+  database:
+    connectionSecret: ""
+    caSecret: ""
   peers:
     public: []
     private: []
