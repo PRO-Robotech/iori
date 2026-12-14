@@ -22,21 +22,26 @@ import (
 )
 
 type kubernetesStatusReadbackConfig struct {
-	EvidenceTargetID string     `json:"evidenceTargetId"`
-	WorkloadTargetID string     `json:"workloadTargetId"`
-	WorkloadOwnerID  string     `json:"workloadOwnerId"`
-	RouteTargetID    string     `json:"routeTargetId"`
-	RouteID          string     `json:"routeId"`
-	RouteVersion     string     `json:"routeVersion"`
-	Slot             effectSlot `json:"slot"`
-	KubernetesOwner  ReadOwner  `json:"kubernetesOwner"`
-	RouteOwner       ReadOwner  `json:"routeOwner"`
-	Timeout          Duration   `json:"timeout"`
+	EvidenceTargetID     string     `json:"evidenceTargetId"`
+	WorkloadTargetID     string     `json:"workloadTargetId"`
+	WorkloadOwnerID      string     `json:"workloadOwnerId"`
+	RouteTargetID        string     `json:"routeTargetId,omitempty"`
+	RouteID              string     `json:"routeId,omitempty"`
+	RouteVersion         string     `json:"routeVersion,omitempty"`
+	Slot                 effectSlot `json:"slot"`
+	KubernetesOwner      ReadOwner  `json:"kubernetesOwner"`
+	RouteOwner           ReadOwner  `json:"routeOwner,omitempty"`
+	WorkloadCommandOwner *ReadOwner `json:"workloadCommandOwner,omitempty"`
+	Timeout              Duration   `json:"timeout"`
 }
 
 type kubernetesStatusEvidence struct {
 	statusevidence.Authority
-	slots map[kubernetesStatusSlot]routedDeploymentReadback
+	slots map[kubernetesStatusSlot]deploymentStatusVerifier
+}
+
+type deploymentStatusVerifier interface {
+	verify(context.Context, statusevidence.CurrentWorkload) error
 }
 
 type kubernetesStatusSlot struct {
@@ -79,33 +84,42 @@ func (c Config) loadKubernetesStatusReadback(evidence statusevidence.Authority) 
 		targets[store.FenceTarget{Kind: item.Kind, TargetID: item.TargetID}] = true
 	}
 	verifier := &kubernetesStatusEvidence{
-		Authority: evidence, slots: make(map[kubernetesStatusSlot]routedDeploymentReadback, len(settings.KubernetesReadback)),
+		Authority: evidence, slots: make(map[kubernetesStatusSlot]deploymentStatusVerifier, len(settings.KubernetesReadback)),
 	}
 	for _, cfg := range settings.KubernetesReadback {
 		target := store.FenceTarget{Kind: "workloads", TargetID: cfg.EvidenceTargetID}
 		workload := store.FenceTarget{Kind: "workloads", TargetID: cfg.WorkloadTargetID}
 		route := store.FenceTarget{Kind: "routes", TargetID: cfg.RouteTargetID}
-		if !targets[target] || !targets[workload] || !targets[route] {
-			return nil, errors.New("Kubernetes readback requires installed evidence, workload and route targets")
+		if !targets[target] || !targets[workload] || (cfg.WorkloadCommandOwner == nil && !targets[route]) {
+			return nil, errors.New("Kubernetes readback requires the installed protected targets for its slot")
 		}
-		reader, err := cfg.open(c.InstallationID)
+		scope, key, object, err := cfg.deploymentPin(c.InstallationID)
+		if err != nil {
+			return nil, err
+		}
+		var reader deploymentStatusVerifier
+		if cfg.WorkloadCommandOwner != nil {
+			reader, err = cfg.openOrdinary(scope, key, object)
+		} else {
+			reader, err = cfg.openRouted(scope, key, object)
+		}
 		if err != nil {
 			return nil, err
 		}
 		slot := kubernetesStatusSlot{
-			target: target, address: reader.route.Address, componentID: reader.scope.ComponentID,
-			routeID: reader.route.RouteID, routeVersion: reader.route.RouteVersion,
-			clusterID: reader.object.ClusterID, namespaceUID: reader.object.NamespaceUID, deploymentUID: reader.object.UID,
+			target: target, address: key.Address, componentID: scope.ComponentID,
+			routeID: cfg.RouteID, routeVersion: cfg.RouteVersion,
+			clusterID: object.ClusterID, namespaceUID: object.NamespaceUID, deploymentUID: object.UID,
 		}
 		if _, duplicate := verifier.slots[slot]; duplicate {
-			return nil, errors.New("duplicate Kubernetes readback binding for one routed Deployment")
+			return nil, errors.New("duplicate Kubernetes readback binding for one Deployment")
 		}
 		verifier.slots[slot] = reader
 	}
 	return verifier, nil
 }
 
-func (cfg kubernetesStatusReadbackConfig) open(installation string) (routedDeploymentReadback, error) {
+func (cfg kubernetesStatusReadbackConfig) deploymentPin(installation string) (deploymentReadbackScope, workloadfence.Key, workloadfence.Object, error) {
 	slot := cfg.Slot
 	address := store.Address{AccountID: slot.AccountID, ProjectID: slot.ProjectID, ApplicationID: slot.ApplicationID, EnvironmentID: slot.EnvironmentID}
 	scope := deploymentReadbackScope{
@@ -113,15 +127,26 @@ func (cfg kubernetesStatusReadbackConfig) open(installation string) (routedDeplo
 		AccountID: address.AccountID, ProjectID: address.ProjectID, ApplicationID: address.ApplicationID, EnvironmentID: address.EnvironmentID,
 		ComponentID: slot.ComponentID, ClusterID: slot.ClusterID,
 	}
-	route := routeledger.Scope{
-		InstallationID: installation, TargetID: cfg.RouteTargetID, RouteID: cfg.RouteID, RouteVersion: cfg.RouteVersion, Address: address,
-	}
 	budget := cfg.Timeout.Value()
-	if !scope.valid() || !route.Valid() || !jwsv1.ValidID(cfg.WorkloadOwnerID) || !jwsv1.ValidID(slot.DeploymentUID) ||
-		!jwsv1.ValidID(slot.NamespaceUID) || !jwsv1.ValidID(slot.DeploymentName) || budget <= 0 || budget > 3*time.Second ||
-		cfg.KubernetesOwner.PeerURI == cfg.RouteOwner.PeerURI {
+	if !scope.valid() || !jwsv1.ValidID(cfg.WorkloadOwnerID) || !jwsv1.ValidID(slot.DeploymentUID) ||
+		!jwsv1.ValidID(slot.NamespaceUID) || !jwsv1.ValidID(slot.DeploymentName) || budget <= 0 || budget > 3*time.Second {
+		return deploymentReadbackScope{}, workloadfence.Key{}, workloadfence.Object{},
+			errors.New("Kubernetes status readback requires an exact pinned Deployment slot and timeout up to 3s")
+	}
+	key := workloadfence.Key{InstallationID: installation, OwnerID: cfg.WorkloadOwnerID, TargetID: cfg.WorkloadTargetID, Address: address}
+	object := workloadfence.Object{ClusterID: slot.ClusterID, Namespace: slot.AccountID, NamespaceUID: slot.NamespaceUID,
+		Name: slot.DeploymentName, UID: slot.DeploymentUID}
+	return scope, key, object, nil
+}
+
+func (cfg kubernetesStatusReadbackConfig) openRouted(scope deploymentReadbackScope, key workloadfence.Key,
+	object workloadfence.Object) (routedDeploymentReadback, error) {
+	route := routeledger.Scope{InstallationID: key.InstallationID, TargetID: cfg.RouteTargetID,
+		RouteID: cfg.RouteID, RouteVersion: cfg.RouteVersion, Address: key.Address}
+	if !route.Valid() || cfg.KubernetesOwner.PeerURI == cfg.RouteOwner.PeerURI {
 		return routedDeploymentReadback{}, errors.New("Kubernetes status readback requires a pinned Deployment slot, a route and distinct owner peers")
 	}
+	budget := cfg.Timeout.Value()
 	kubeTransport, err := loadWorkloadOwnerTransport(cfg.KubernetesOwner, budget, cfg.KubernetesOwner.PeerURI, cfg.RouteOwner.PeerURI)
 	if err != nil {
 		return routedDeploymentReadback{}, err
@@ -131,10 +156,7 @@ func (cfg kubernetesStatusReadbackConfig) open(installation string) (routedDeplo
 	if err != nil {
 		return routedDeploymentReadback{}, err
 	}
-	kubeTransport.Path = deploymentReadbackPath
-	kubeTransport.RequestLimit, kubeTransport.ResponseLimit = 8<<10, 64<<10
-	kubeTransport.MinTLSVersion = tls.VersionTLS13
-	kubernetes, err := ownerhttp.New(kubeTransport)
+	kubernetes, err := newDeploymentReadbackClient(kubeTransport)
 	if err != nil {
 		return routedDeploymentReadback{}, err
 	}
@@ -144,16 +166,18 @@ func (cfg kubernetesStatusReadbackConfig) open(installation string) (routedDeplo
 	}
 	return routedDeploymentReadback{
 		scope: scope, route: route, timeout: budget, applied: applied, kubernetes: kubernetes,
-		workload: workloadfence.Key{InstallationID: installation, OwnerID: cfg.WorkloadOwnerID, TargetID: cfg.WorkloadTargetID, Address: address},
-		object: workloadfence.Object{ClusterID: slot.ClusterID, Namespace: slot.AccountID, NamespaceUID: slot.NamespaceUID,
-			Name: slot.DeploymentName, UID: slot.DeploymentUID},
+		workload: key, object: object,
 	}, nil
 }
 
+func newDeploymentReadbackClient(transport ownerhttp.Config) (*ownerhttp.Client, error) {
+	transport.Path = deploymentReadbackPath
+	transport.RequestLimit, transport.ResponseLimit = 8<<10, 64<<10
+	transport.MinTLSVersion = tls.VersionTLS13
+	return ownerhttp.New(transport)
+}
+
 func (e *kubernetesStatusEvidence) VerifyCurrentWorkload(ctx context.Context, query statusevidence.CurrentWorkload) error {
-	if query.RouteID == "" && query.RouteVersion == "" {
-		return nil
-	}
 	if len(query.Point.Instances) == 0 {
 		return errUnavailableDeploymentObservation
 	}
@@ -163,7 +187,7 @@ func (e *kubernetesStatusEvidence) VerifyCurrentWorkload(ctx context.Context, qu
 		routeID: query.RouteID, routeVersion: query.RouteVersion,
 		clusterID: instance.Backend.ClusterID, namespaceUID: instance.Backend.NamespaceUID, deploymentUID: instance.WorkloadUID,
 	}]
-	if !ok {
+	if !ok || reader == nil {
 		return errUnavailableDeploymentObservation
 	}
 	return reader.verify(ctx, query)
@@ -175,39 +199,13 @@ func (r routedDeploymentReadback) verify(ctx context.Context, query statuseviden
 		query.RouteID != r.route.RouteID || query.RouteVersion != r.route.RouteVersion ||
 		query.RouteTarget != (store.FenceTarget{Kind: "routes", TargetID: r.route.TargetID}) ||
 		!slices.Contains(query.ProtectedTargets, store.FenceTarget{Kind: "routes", TargetID: r.route.TargetID}) ||
-		!slices.Contains(query.ProtectedTargets, store.FenceTarget{Kind: "workloads", TargetID: r.workload.TargetID}) ||
-		point.Kind != statusevidence.KindInstances || point.Result != statusevidence.Confirmed || point.ValidFrom.IsZero() ||
-		query.ObservedAt.Before(point.ValidFrom) || query.ObservedAt.After(point.ValidThrough) || point.SlotEpoch < 1 ||
-		query.Replicas < 1 || len(point.Instances) != int(query.Replicas) {
+		!slices.Contains(query.ProtectedTargets, store.FenceTarget{Kind: "workloads", TargetID: r.workload.TargetID}) || point.SlotEpoch < 1 {
 		return errUnavailableDeploymentObservation
 	}
-	image, err := spec.ParseImage(query.DeclaredImage)
+	request, ready, err := prepareDeploymentReadback(query, r.scope, r.object)
 	if err != nil {
-		return errUnavailableDeploymentObservation
+		return err
 	}
-	first := point.Instances[0]
-	request := deploymentReadbackRequest{
-		Version: 1, Scope: r.scope, Generation: scope.AssignmentGeneration, Revision: scope.SpecRevision,
-		Replicas: int64(query.Replicas), LaunchPlanDigest: first.LaunchPlanDigest, ProfileDigest: first.ProfileDigest,
-		ManifestReference: image.Registry + "/" + image.Repository + "@" + first.RuntimeImageDigest,
-	}
-	ready := make(map[string]bool, len(point.Instances))
-	for _, instance := range point.Instances {
-		if !instance.Ready || instance.Generation != request.Generation || instance.Revision != request.Revision ||
-			instance.ImageDigest != image.Digest || instance.RuntimeImageDigest != first.RuntimeImageDigest ||
-			!statusevidence.ValidRuntimeImage(image.Digest, instance.RuntimeImageDigest, instance.RuntimeImageVerified) ||
-			instance.Backend.ClusterID != r.object.ClusterID || instance.Backend.NamespaceUID != r.object.NamespaceUID ||
-			instance.WorkloadUID != r.object.UID || instance.InstanceID != instance.Backend.PodUID ||
-			!jwsv1.ValidID(instance.InstanceID) || ready[instance.InstanceID] ||
-			instance.LaunchPlanDigest != request.LaunchPlanDigest || instance.ProfileDigest != request.ProfileDigest {
-			return errUnavailableDeploymentObservation
-		}
-		ready[instance.InstanceID] = true
-	}
-	if !deploymentReadbackDigest.MatchString(request.LaunchPlanDigest) || !deploymentReadbackDigest.MatchString(request.ProfileDigest) {
-		return errUnavailableDeploymentObservation
-	}
-
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
 	fence := routeledger.Fence{Generation: scope.AssignmentGeneration, Revision: scope.SpecRevision,
@@ -221,15 +219,67 @@ func (r routedDeploymentReadback) verify(ctx context.Context, query statuseviden
 	if err != nil {
 		return errUnavailableDeploymentObservation
 	}
-	rawRequest, err := json.Marshal(request)
+	pods, err := observeDeployment(ctx, r.kubernetes, r.object, request)
 	if err != nil {
+		return err
+	}
+	// A successor can reserve another edit under the same fence while
+	// Kubernetes still serves the old Deployment and Ready Pods.
+	closing, err := r.applied.ReadAppliedSlot(ctx, r.route, fence, r.workload.TargetID)
+	if err != nil || closing != edit || ctx.Err() != nil {
 		return errUnavailableDeploymentObservation
 	}
+	return matchDeploymentReadyPods(pods, ready)
+}
+
+func prepareDeploymentReadback(query statusevidence.CurrentWorkload, scope deploymentReadbackScope, object workloadfence.Object) (
+	deploymentReadbackRequest, map[string]bool, error) {
+	point := query.Point
+	if point.Kind != statusevidence.KindInstances || point.Result != statusevidence.Confirmed || point.ValidFrom.IsZero() ||
+		query.ObservedAt.Before(point.ValidFrom) || query.ObservedAt.After(point.ValidThrough) ||
+		query.Replicas < 1 || len(point.Instances) != int(query.Replicas) {
+		return deploymentReadbackRequest{}, nil, errUnavailableDeploymentObservation
+	}
+	image, err := spec.ParseImage(query.DeclaredImage)
+	if err != nil {
+		return deploymentReadbackRequest{}, nil, errUnavailableDeploymentObservation
+	}
+	first := point.Instances[0]
+	request := deploymentReadbackRequest{
+		Version: 1, Scope: scope, Generation: query.Scope.AssignmentGeneration, Revision: query.Scope.SpecRevision,
+		Replicas: int64(query.Replicas), LaunchPlanDigest: first.LaunchPlanDigest, ProfileDigest: first.ProfileDigest,
+		ManifestReference: image.Registry + "/" + image.Repository + "@" + first.RuntimeImageDigest,
+	}
+	ready := make(map[string]bool, len(point.Instances))
+	for _, instance := range point.Instances {
+		if !instance.Ready || instance.Generation != request.Generation || instance.Revision != request.Revision ||
+			instance.ImageDigest != image.Digest || instance.RuntimeImageDigest != first.RuntimeImageDigest ||
+			!statusevidence.ValidRuntimeImage(image.Digest, instance.RuntimeImageDigest, instance.RuntimeImageVerified) ||
+			instance.Backend.ClusterID != object.ClusterID || instance.Backend.NamespaceUID != object.NamespaceUID ||
+			instance.WorkloadUID != object.UID || instance.InstanceID != instance.Backend.PodUID ||
+			!jwsv1.ValidID(instance.InstanceID) || ready[instance.InstanceID] ||
+			instance.LaunchPlanDigest != request.LaunchPlanDigest || instance.ProfileDigest != request.ProfileDigest {
+			return deploymentReadbackRequest{}, nil, errUnavailableDeploymentObservation
+		}
+		ready[instance.InstanceID] = true
+	}
+	if !deploymentReadbackDigest.MatchString(request.LaunchPlanDigest) || !deploymentReadbackDigest.MatchString(request.ProfileDigest) {
+		return deploymentReadbackRequest{}, nil, errUnavailableDeploymentObservation
+	}
+	return request, ready, nil
+}
+
+func observeDeployment(ctx context.Context, kubernetes deploymentReadbackClient, object workloadfence.Object,
+	request deploymentReadbackRequest) ([]deploymentReadbackPod, error) {
+	rawRequest, err := json.Marshal(request)
+	if err != nil {
+		return nil, errUnavailableDeploymentObservation
+	}
 	started := time.Now()
-	raw, err := r.kubernetes.Post(ctx, rawRequest)
+	raw, err := kubernetes.Post(ctx, rawRequest)
 	var response deploymentReadbackResponse
 	if err != nil || decodeStrictJSON(raw, &response, "deployment readback response") != nil || ctx.Err() != nil {
-		return errUnavailableDeploymentObservation
+		return nil, errUnavailableDeploymentObservation
 	}
 	observedAt, err := time.Parse(time.RFC3339Nano, response.ObservedAt)
 	if err != nil || observedAt.Before(started.Add(-statusevidence.MaxFutureSkew)) ||
@@ -238,26 +288,24 @@ func (r routedDeploymentReadback) verify(ctx context.Context, query statuseviden
 		response.Generation != request.Generation || response.Revision != request.Revision ||
 		response.CommandMarker != request.CommandMarker ||
 		response.ManifestReference != request.ManifestReference || response.LaunchPlanDigest != request.LaunchPlanDigest ||
-		response.ProfileDigest != request.ProfileDigest || string(response.NamespaceUID) != r.object.NamespaceUID ||
-		string(response.DeploymentUID) != r.object.UID || response.DeploymentResourceVersion == "" ||
+		response.ProfileDigest != request.ProfileDigest || string(response.NamespaceUID) != object.NamespaceUID ||
+		string(response.DeploymentUID) != object.UID || response.DeploymentResourceVersion == "" ||
 		response.ReplicaSetUID == "" || response.ReplicaSetResourceVersion == "" || len(response.Pods) != int(request.Replicas) {
-		return errUnavailableDeploymentObservation
+		return nil, errUnavailableDeploymentObservation
 	}
 	seen := make(map[string]bool, len(response.Pods))
 	for _, pod := range response.Pods {
 		id := string(pod.UID)
 		if !jwsv1.ValidID(id) || pod.ResourceVersion == "" || seen[id] {
-			return errUnavailableDeploymentObservation
+			return nil, errUnavailableDeploymentObservation
 		}
 		seen[id] = true
 	}
-	// A successor can reserve another edit under the same fence while
-	// Kubernetes still serves the old Deployment and Ready Pods.
-	closing, err := r.applied.ReadAppliedSlot(ctx, r.route, fence, r.workload.TargetID)
-	if err != nil || closing != edit || ctx.Err() != nil {
-		return errUnavailableDeploymentObservation
-	}
-	for _, pod := range response.Pods {
+	return response.Pods, nil
+}
+
+func matchDeploymentReadyPods(pods []deploymentReadbackPod, ready map[string]bool) error {
+	for _, pod := range pods {
 		if !pod.Ready || !ready[string(pod.UID)] {
 			return statusevidence.ErrCurrentWorkloadMismatch
 		}

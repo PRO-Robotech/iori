@@ -29,32 +29,33 @@ import (
 )
 
 type workloadEffectConfiguration struct {
-	Version                int                               `json:"version"`
-	InstallationID         string                            `json:"installationId"`
-	OwnerID                string                            `json:"ownerId"`
-	TargetID               string                            `json:"targetId"`
-	Timeout                Duration                          `json:"timeout"`
-	Reader                 ControllerListener                `json:"reader"`
-	Readers                []effectreadback.WorkloadPlanPeer `json:"readers"`
-	RetirementReaders      []effectreadback.WorkloadPlanPeer `json:"retirementReaders,omitempty"`
-	RetirementRuntimeOwner *ReadOwner                        `json:"retirementRuntimeOwner,omitempty"`
-	Control                ControllerListener                `json:"control"`
-	Controller             effectController                  `json:"controller"`
-	Slot                   effectSlot                        `json:"slot"`
-	Kubernetes             effectKubernetes                  `json:"kubernetes"`
-	Render                 effectRendering                   `json:"render"`
-	Rollout                *effectRollout                    `json:"rollout,omitempty"`
-	PlanOwner              ReadOwner                         `json:"planOwner"`
-	Registry               registryOwnerUpstream             `json:"registry"`
-	TrustedRegistry        *RegistryConfig                   `json:"trustedRegistry,omitempty"`
-	ScopedObservation      *scopedEffectOwnerConfiguration   `json:"scopedObservation,omitempty"`
-	ProjectionMetadata     *projectionMetadataEffectConfig   `json:"projectionMetadata,omitempty"`
-	Proofs                 AssignmentProof                   `json:"proofs"`
-	TransitionProofs       *AssignmentProof                  `json:"transitionProofs,omitempty"`
-	Signer                 effectSigner                      `json:"signer"`
-	TransitionSigner       *effectSigner                     `json:"transitionSigner,omitempty"`
-	Database               Database                          `json:"database"`
-	WAL                    WALConfig                         `json:"wal"`
+	Version                    int                               `json:"version"`
+	InstallationID             string                            `json:"installationId"`
+	OwnerID                    string                            `json:"ownerId"`
+	TargetID                   string                            `json:"targetId"`
+	Timeout                    Duration                          `json:"timeout"`
+	Reader                     ControllerListener                `json:"reader"`
+	Readers                    []effectreadback.WorkloadPlanPeer `json:"readers"`
+	RetirementReaders          []effectreadback.WorkloadPlanPeer `json:"retirementReaders,omitempty"`
+	InstalledDeploymentReaders []effectreadback.WorkloadPlanPeer `json:"installedDeploymentReaders,omitempty"`
+	RetirementRuntimeOwner     *ReadOwner                        `json:"retirementRuntimeOwner,omitempty"`
+	Control                    ControllerListener                `json:"control"`
+	Controller                 effectController                  `json:"controller"`
+	Slot                       effectSlot                        `json:"slot"`
+	Kubernetes                 effectKubernetes                  `json:"kubernetes"`
+	Render                     effectRendering                   `json:"render"`
+	Rollout                    *effectRollout                    `json:"rollout,omitempty"`
+	PlanOwner                  ReadOwner                         `json:"planOwner"`
+	Registry                   registryOwnerUpstream             `json:"registry"`
+	TrustedRegistry            *RegistryConfig                   `json:"trustedRegistry,omitempty"`
+	ScopedObservation          *scopedEffectOwnerConfiguration   `json:"scopedObservation,omitempty"`
+	ProjectionMetadata         *projectionMetadataEffectConfig   `json:"projectionMetadata,omitempty"`
+	Proofs                     AssignmentProof                   `json:"proofs"`
+	TransitionProofs           *AssignmentProof                  `json:"transitionProofs,omitempty"`
+	Signer                     effectSigner                      `json:"signer"`
+	TransitionSigner           *effectSigner                     `json:"transitionSigner,omitempty"`
+	Database                   Database                          `json:"database"`
+	WAL                        WALConfig                         `json:"wal"`
 }
 
 type effectRollout struct {
@@ -180,6 +181,9 @@ func openWorkloadEffectOwner(ctx context.Context, path string, scoped *WorkloadE
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if managedRoute != nil && len(cfg.InstalledDeploymentReaders) != 0 {
+		return nil, nil, nil, errors.New("installed Deployment command readers require an ordinary workload slot")
+	}
 	var callers []scopedeffect.Caller
 	if scoped != nil {
 		if cfg.ScopedObservation != nil {
@@ -249,7 +253,12 @@ func openWorkloadEffectOwner(ctx context.Context, path string, scoped *WorkloadE
 		retirement = &effectreadback.WorkloadRetirementReadConfig{Readers: cfg.RetirementReaders,
 			ControllerID: cfg.Controller.ID, ComponentID: cfg.Slot.ComponentID, Runtime: clients.runtime}
 	}
-	reader.Handler, err = effectreadback.NewWorkloadFenceOwnerWithRetirements(cfg.Readers, owner, readBudget, retirement)
+	var installed *effectreadback.InstalledDeploymentReadConfig
+	if len(cfg.InstalledDeploymentReaders) != 0 {
+		installed = &effectreadback.InstalledDeploymentReadConfig{Readers: cfg.InstalledDeploymentReaders,
+			ControllerID: cfg.Controller.ID, ComponentID: cfg.Slot.ComponentID}
+	}
+	reader.Handler, err = effectreadback.NewWorkloadFenceOwnerWithReads(cfg.Readers, owner, readBudget, retirement, installed)
 	if err == nil && managedRoute != nil {
 		reader.Handler, err = cfg.rolloutReader(reader.Handler, *managedRoute, owner, readBudget)
 	}
@@ -476,7 +485,13 @@ func (cfg workloadEffectConfiguration) effectClients(budget time.Duration, scope
 		return clients, errors.New("workload controller control peer must have a pinned SPIFFE URI")
 	}
 	reserved := append([]string{controlPeer}, scopedPeers...)
-	for _, peers := range [][]effectreadback.WorkloadPlanPeer{cfg.Readers, cfg.RetirementReaders} {
+	for _, reader := range cfg.InstalledDeploymentReaders {
+		if slices.Contains(reserved, reader.PeerURI) || reader.PeerURI == cfg.Controller.Connection.PeerURI ||
+			reader.PeerURI == cfg.PlanOwner.PeerURI || reader.PeerURI == cfg.WAL.Owner.PeerURI {
+			return clients, errors.New("installed Deployment command readers require dedicated status identities")
+		}
+	}
+	for _, peers := range [][]effectreadback.WorkloadPlanPeer{cfg.Readers, cfg.RetirementReaders, cfg.InstalledDeploymentReaders} {
 		for _, reader := range peers {
 			if reader.PeerURI == controlPeer {
 				return clients, errors.New("workload effect readers and controller need separate identities")

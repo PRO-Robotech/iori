@@ -98,11 +98,11 @@ func TestRoutedReadbackJoinsTheSavedPointWithTheCurrentDeployment(t *testing.T) 
 		{name: "live readiness requires the exact enrolled physical slot", point: func(q *statusevidence.CurrentWorkload) {
 			q.Point.Instances[0].WorkloadUID = "unbound"
 		}, want: errUnavailableDeploymentObservation},
-		{name: "workload without a route uses its own evidence path", point: func(q *statusevidence.CurrentWorkload) {
+		{name: "ordinary workload requires a separate binding", point: func(q *statusevidence.CurrentWorkload) {
 			q.Point.Target = store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}
 			q.RouteID, q.RouteVersion = "", ""
 			q.RouteTarget = store.FenceTarget{}
-		}},
+		}, want: errUnavailableDeploymentObservation},
 		{name: "current read cannot supply a missing historical point", point: func(q *statusevidence.CurrentWorkload) { q.Point.ValidThrough = point.Add(-time.Second) }, want: errUnavailableDeploymentObservation},
 		{name: "HTTPS evidence selected a different protected route", point: func(q *statusevidence.CurrentWorkload) {
 			q.RouteTarget = store.FenceTarget{Kind: "routes", TargetID: "other-routes"}
@@ -191,8 +191,8 @@ func TestRoutedReadbackJoinsTheSavedPointWithTheCurrentDeployment(t *testing.T) 
 			otherComponent, otherDeployment := binding, binding
 			otherComponent.componentID += "-other"
 			otherDeployment.deploymentUID += "-prior"
-			authority := kubernetesStatusEvidence{slots: map[kubernetesStatusSlot]routedDeploymentReadback{
-				binding: reader, otherComponent: {}, otherDeployment: {},
+			authority := kubernetesStatusEvidence{slots: map[kubernetesStatusSlot]deploymentStatusVerifier{
+				binding: reader, otherComponent: nil, otherDeployment: nil,
 			}}
 			err := authority.VerifyCurrentWorkload(t.Context(), input)
 			if !errors.Is(err, tc.want) || calls != tc.calls {

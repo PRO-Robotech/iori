@@ -29,11 +29,26 @@ type WorkloadRetirementReadConfig struct {
 	Runtime      *WorkloadRetirementRuntimeClient
 }
 
+// InstalledDeploymentReadConfig grants one component's ordinary command
+// selector to explicitly listed Iori status reader identities.
+type InstalledDeploymentReadConfig struct {
+	Readers      []WorkloadPlanPeer
+	ControllerID string
+	ComponentID  string
+}
+
 // NewWorkloadFenceOwnerWithRetirements optionally serves retirement evidence
 // for the one pinned Deployment. The same verified mTLS listener serves both
 // kinds, with independently configured reader scopes.
 func NewWorkloadFenceOwnerWithRetirements(readers []WorkloadPlanPeer, owner *workloadfence.Owner,
 	timeout time.Duration, retirement *WorkloadRetirementReadConfig) (http.Handler, error) {
+	return NewWorkloadFenceOwnerWithReads(readers, owner, timeout, retirement, nil)
+}
+
+// NewWorkloadFenceOwnerWithReads adds narrowly authorized read capabilities
+// for the installed workload. Command readers use a distinct mTLS identity.
+func NewWorkloadFenceOwnerWithReads(readers []WorkloadPlanPeer, owner *workloadfence.Owner,
+	timeout time.Duration, retirement *WorkloadRetirementReadConfig, installed *InstalledDeploymentReadConfig) (http.Handler, error) {
 	if owner == nil || len(readers) == 0 {
 		return nil, errOwnerConfig
 	}
@@ -49,7 +64,10 @@ func NewWorkloadFenceOwnerWithRetirements(readers []WorkloadPlanPeer, owner *wor
 		return nil, err
 	}
 	handler := workloadFenceOwner{owner: owner, pinned: scope, fencePeers: fencePeers}
-	peers := fencePeers
+	peers := make(map[string]*workloadAccess, len(fencePeers))
+	for uri, access := range fencePeers {
+		peers[uri] = access
+	}
 	if retirement != nil {
 		if len(retirement.Readers) == 0 || retirement.Runtime == nil || retirement.Runtime.owner == nil ||
 			!componentIDPattern.MatchString(retirement.ComponentID) ||
@@ -60,10 +78,6 @@ func NewWorkloadFenceOwnerWithRetirements(readers []WorkloadPlanPeer, owner *wor
 		if err != nil {
 			return nil, err
 		}
-		peers = make(map[string]*workloadAccess, len(fencePeers)+len(retirementPeers))
-		for uri, access := range fencePeers {
-			peers[uri] = access
-		}
 		for uri, access := range retirementPeers {
 			peers[uri] = access
 		}
@@ -71,6 +85,25 @@ func NewWorkloadFenceOwnerWithRetirements(readers []WorkloadPlanPeer, owner *wor
 		handler.controllerID = retirement.ControllerID
 		handler.componentID = retirement.ComponentID
 		handler.runtime = retirement.Runtime
+	}
+	if installed != nil {
+		if len(installed.Readers) == 0 || !componentIDPattern.MatchString(installed.ComponentID) ||
+			!referencePattern.MatchString(installed.ControllerID) {
+			return nil, errOwnerConfig
+		}
+		installedPeers, err := compileFenceReaders(scope, key.TargetID, timeout, installed.Readers)
+		if err != nil {
+			return nil, err
+		}
+		for uri, access := range installedPeers {
+			if peers[uri] != nil {
+				return nil, errOwnerConfig
+			}
+			peers[uri] = access
+		}
+		handler.installedPeers = installedPeers
+		handler.installedComponent = installed.ComponentID
+		handler.installedController = installed.ControllerID
 	}
 	return workloadAuthorityHandler(workloadReadbackPath, timeout, peers, handler.read), nil
 }
@@ -95,6 +128,9 @@ type workloadFenceOwner struct {
 	retirementPeers           map[string]*workloadAccess
 	controllerID, componentID string
 	runtime                   *WorkloadRetirementRuntimeClient
+	installedPeers            map[string]*workloadAccess
+	installedComponent        string
+	installedController       string
 }
 
 func (o workloadFenceOwner) read(ctx context.Context, w http.ResponseWriter, access *workloadAccess, body []byte) {
@@ -134,6 +170,7 @@ func (o workloadFenceOwner) read(ctx context.Context, w http.ResponseWriter, acc
 		Results: make([]wireResult, 0, len(packet.Items))}
 	ids := make(map[string]struct{}, len(packet.Items))
 	retirements := make([]retiredWorkloadSelector, len(packet.Items))
+	installed := make([]installedDeploymentSelector, len(packet.Items))
 	pinnedTarget := store.FenceTarget{Kind: "workloads", TargetID: o.owner.Key().TargetID}
 	fenceRequested := false
 	for i, item := range packet.Items {
@@ -169,6 +206,17 @@ func (o workloadFenceOwner) read(ctx context.Context, w http.ResponseWriter, acc
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return
 			}
+		case installedDeploymentKind:
+			selector := &installed[i]
+			if decodeObject(item.Selector, selector) != nil || !selector.valid() || report.SpecRevision < 1 {
+				http.Error(w, "invalid deployment command request", http.StatusBadRequest)
+				return
+			}
+			if o.installedPeers[access.callerURI] == nil || selector.ComponentID != o.installedComponent ||
+				selector.ControllerID != o.installedController {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
 		default:
 			http.Error(w, "invalid fence request", http.StatusBadRequest)
 			return
@@ -182,11 +230,21 @@ func (o workloadFenceOwner) read(ctx context.Context, w http.ResponseWriter, acc
 		fenceValue = o.observeFence(ctx, pair)
 	}
 	results := make(map[retiredWorkloadSelector]*wireValue)
+	installedResults := make(map[installedDeploymentSelector]*wireValue)
 	for i, result := range response.Results {
 		var value *wireValue
-		if result.Kind == "fence" {
+		switch result.Kind {
+		case "fence":
 			value = fenceValue
-		} else {
+		case installedDeploymentKind:
+			selector := installed[i]
+			var known bool
+			value, known = installedResults[selector]
+			if !known {
+				value = o.observeInstalledDeployment(ctx, pair, selector)
+				installedResults[selector] = value
+			}
+		case statusevidence.KindRetiredWorkload:
 			selector := retirements[i]
 			var known bool
 			value, known = results[selector]

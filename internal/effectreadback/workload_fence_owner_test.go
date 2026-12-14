@@ -27,6 +27,7 @@ import (
 func TestWorkloadFenceOwnerMTLS(t *testing.T) {
 	const installation = "test-installation"
 	const caller = "spiffe://d6.test/reader/fence"
+	const commandPeer = "spiffe://d6.test/reader/installed-deployment"
 	planQuery, target := workloadPlanTestQuery(t)
 	planQuery.Scope.SpecRevision = 0
 	report := planQuery.Scope
@@ -60,9 +61,12 @@ func TestWorkloadFenceOwnerMTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler, err := NewWorkloadFenceOwner([]WorkloadPlanPeer{{PeerURI: caller,
+	readers := []WorkloadPlanPeer{{PeerURI: caller,
 		Scopes: []WorkloadOwnerScope{{AccountID: key.Address.AccountID, ProjectID: key.Address.ProjectID,
-			TargetIDs: []string{key.TargetID}}}}}, owner, time.Second)
+			TargetIDs: []string{key.TargetID}}}}}
+	commandReads := &InstalledDeploymentReadConfig{ControllerID: "controller", ComponentID: "worker",
+		Readers: []WorkloadPlanPeer{{PeerURI: commandPeer, Scopes: readers[0].Scopes}}}
+	handler, err := NewWorkloadFenceOwnerWithReads(readers, owner, time.Second, nil, commandReads)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,6 +97,15 @@ func TestWorkloadFenceOwnerMTLS(t *testing.T) {
 	envelope := wireRequest{Version: 1, RequestID: "request-1", Scope: scope,
 		Items: []wireItem{{ItemID: "fence-1", Target: target, Kind: "fence", Selector: struct{}{}}}}
 	raw := workloadTestBody(t, envelope)
+	commandEnvelope := envelope
+	commandEnvelope.Scope.SpecRevision = 1
+	digest := report.ProtectedTargetsDigest
+	image := "registry.example/app@" + digest
+	selector := installedDeploymentSelector{OwnerID: key.OwnerID, ControllerID: "controller", ComponentID: "worker", ClusterID: object.ClusterID,
+		NamespaceUID: object.NamespaceUID, DeploymentName: object.Name, DeploymentUID: object.UID, Replicas: 1,
+		LaunchPlanDigest: digest, ProfileDigest: digest, DeclaredImage: image, ManifestReference: image}
+	commandEnvelope.Items = []wireItem{{ItemID: "command-1", Target: target, Kind: installedDeploymentKind, Selector: selector}}
+	commandRaw := workloadTestBody(t, commandEnvelope)
 	for _, tc := range []struct {
 		name string
 		body []byte
@@ -102,6 +115,10 @@ func TestWorkloadFenceOwnerMTLS(t *testing.T) {
 		{"missing explicit zero revision", bytes.Replace(raw, []byte(`,"specRevision":"0"`), nil, 1), caller, http.StatusBadRequest},
 		{"foreign application in same project", bytes.Replace(raw, []byte(key.Address.ApplicationID), []byte("iap-00000000000000002"), 1), caller, http.StatusForbidden},
 		{"other trusted certificate", raw, "spiffe://d6.test/reader/other", http.StatusForbidden},
+		{"command peer cannot read fences", raw, commandPeer, http.StatusForbidden},
+		{"fence peer cannot read commands", commandRaw, caller, http.StatusForbidden},
+		{"command peer can request its exact scope", commandRaw, commandPeer, http.StatusOK},
+		{"command peer cannot name a foreign controller", bytes.Replace(commandRaw, []byte(`"controller"`), []byte(`"foreign"`), 1), commandPeer, http.StatusForbidden},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			request := httptest.NewRequest(http.MethodPost, workloadReadbackPath, bytes.NewReader(tc.body))
