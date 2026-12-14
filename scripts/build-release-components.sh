@@ -66,10 +66,10 @@ fi
 
 (
     cd -- "$source_dir"
-    for component in iori iori-launch iori-portal iori-registry-owner iori-wal-owner \
+    for component in iori iori-launch iori-portal iori-wal-owner \
         iori-vault-role-owner iori-workload-readback iori-launch-admission iori-workload-plan-owner \
         iori-workload-effect-owner iori-job-effect-owner iori-api iori-placement-owner iori-retired-route-owner \
-        iori-route-effect-owner iori-runtime-guard iori-vault-route iori-workload-delivery-owner \
+        iori-route-effect-owner iori-runtime-guard iori-adapter \
         iori-vault-projection-owner iori-workload-profile-owner iori-kaname-history-owner iori-controller; do
         GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -buildvcs=false -mod=readonly -trimpath -ldflags=-buildid= \
             -o "$binaries/$component" "./cmd/$component"

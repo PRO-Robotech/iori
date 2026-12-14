@@ -84,6 +84,9 @@ V22_COMPONENTS = (*V21_COMPONENTS, WORKLOAD_PROFILE_OWNER)
 V23_COMPONENTS = (*V22_COMPONENTS, KANAME_HISTORY_OWNER)
 V25_COMPONENTS = (*V23_COMPONENTS, CONTROLLER)
 V29_COMPONENTS = tuple(name for name in V25_COMPONENTS if name not in {ADMIN, "iori-migrate"})
+ADAPTER = "iori-adapter"
+LEGACY_ADAPTERS = ("iori-registry-owner", VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER)
+V30_COMPONENTS = tuple(name for name in V29_COMPONENTS if name not in LEGACY_ADAPTERS) + (ADAPTER,)
 V29_SITE_ASSETS = {
     "deploy/kyverno-admission/README.md": 0o644,
     "deploy/kyverno-admission/policy.yaml": 0o644,
@@ -104,7 +107,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         (self.bundle / "evidence").mkdir(parents=True)
         (self.bundle / "contracts").mkdir()
         (self.bundle / "contracts/iori.pb").write_bytes(b"fixture descriptor\n")
-        for name in V29_COMPONENTS:
+        for name in V30_COMPONENTS:
             if name == LAUNCH_INIT:
                 continue
             (binaries / name).write_text(f"fixture executable for {name}\n", encoding="ascii")
@@ -119,7 +122,13 @@ class ReleaseComponentsTest(unittest.TestCase):
                               capture_output=True, text=True, check=False)
 
     def render(self, operation="vault-role-owner", *options):
-        repository = "iori-api" if operation == "migrate" and self.metadata["version"] >= 29 else f"iori-{operation}"
+        repository = f"iori-{operation}"
+        if operation == "migrate" and self.metadata["version"] >= 29:
+            repository = "iori-api"
+        if self.metadata["version"] >= 30 and operation in (
+            "registry-owner", "vault-route", "vault-workload-route", "workload-delivery-owner",
+        ):
+            repository = ADAPTER
         return self.run_script("render-release-components.py", operation, "--release", self.release,
                                "--namespace", "platform", "--image-repository", f"registry.example/{repository}", *options)
 
@@ -151,7 +160,29 @@ class ReleaseComponentsTest(unittest.TestCase):
             contract = self.metadata["contracts"].pop(name)
             (self.bundle / contract["path"]).unlink()
 
+    def restore_oci_component(self, name, cmd=()):
+        binary = self.root / "binaries" / name
+        binary.write_text(f"fixture executable for {name}\n", encoding="ascii")
+        builder = runpy.run_path(str(SCRIPTS / "build-release-oci.py"))
+        component = builder["write_image"](
+            self.bundle, name, binary, REVISION, 1796360000, "2026-12-04T04:53:20Z", cmd=cmd,
+        )
+        build_info = self.bundle / f"evidence/{name}.go-version-m.txt"
+        build_info.write_text("fixture build info\n", encoding="ascii")
+        component["buildInfo"] = builder["evidence"](self.bundle, build_info)
+        self.metadata["components"][name] = component
+
+    def downgrade_to_v29(self):
+        self.remove_component(ADAPTER)
+        self.restore_oci_component("iori-registry-owner")
+        self.restore_oci_component(VAULT_ROUTE, ("--help",))
+        self.restore_oci_component(WORKLOAD_DELIVERY_OWNER, ("--help",))
+        self.metadata["version"] = 29
+        self.update_bundle()
+
     def downgrade_to_v28(self):
+        if ADAPTER in self.metadata["components"]:
+            self.downgrade_to_v29()
         admin = self.bundle / ADMIN_PATH
         admin.write_text(f"fixture executable for {ADMIN}\n", encoding="ascii")
         admin.chmod(0o755)
@@ -166,16 +197,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 "sha256": hashlib.sha256(build_info.read_bytes()).hexdigest(),
             },
         }
-        migrator = self.root / "binaries/iori-migrate"
-        migrator.write_text("fixture executable for iori-migrate\n", encoding="ascii")
-        builder = runpy.run_path(str(SCRIPTS / "build-release-oci.py"))
-        component = builder["write_image"](
-            self.bundle, migrator.name, migrator, REVISION, 1796360000, "2026-12-04T04:53:20Z",
-        )
-        build_info = self.bundle / "evidence/iori-migrate.go-version-m.txt"
-        build_info.write_text("fixture build info\n", encoding="ascii")
-        component["buildInfo"] = builder["evidence"](self.bundle, build_info)
-        self.metadata["components"]["iori-migrate"] = component
+        self.restore_oci_component("iori-migrate")
         for name in V29_SITE_ASSETS:
             del self.metadata["siteAssets"][name]
             (self.bundle / name).unlink()
@@ -815,6 +837,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_v29_requires_the_unified_cli_inventory(self):
+        self.downgrade_to_v29()
         self.assertEqual(self.metadata["version"], 29)
         self.assertEqual(set(self.metadata["components"]), set(V29_COMPONENTS))
         self.assertEqual({path.name for path in (self.bundle / "bin").iterdir()}, {"iori", LAUNCH, RUNTIME_GUARD})
@@ -838,6 +861,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected native binary inventory", self.verify().stderr)
 
     def test_v29_migration_job_uses_the_api_digest_and_a_separate_database_secret(self):
+        self.downgrade_to_v29()
         self.assertNotIn("iori-migrate", self.metadata["components"])
         self.assertFalse((self.bundle / "oci/iori-migrate").exists())
         result = self.render("migrate")
@@ -865,6 +889,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(container["args"][0], "--dsn-file")
 
     def test_v29_requires_the_exact_admission_policy_and_signed_image_tools(self):
+        self.downgrade_to_v29()
         for name, mode in V29_SITE_ASSETS.items():
             with self.subTest(asset=name):
                 artifact = self.bundle / name
@@ -880,6 +905,50 @@ class ReleaseComponentsTest(unittest.TestCase):
             policy.write(b"\n# alternate policy\n")
         self.update_bundle()
         self.assertIn(f"release evidence does not match bundle: {path}", self.verify().stderr)
+
+    def test_v30_uses_one_adapter_digest_and_separate_mode_material(self):
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.metadata["version"], 30)
+        self.assertEqual(set(self.metadata["components"]), set(V30_COMPONENTS))
+        self.assertTrue(all(not (self.bundle / "oci" / name).exists() for name in LEGACY_ADAPTERS))
+        digest = self.metadata["components"][ADAPTER]["digest"]
+        for operation, mode, uses_audit in (
+            ("registry-owner", "registry", False),
+            ("vault-route", "openbao-user", False),
+            ("vault-workload-route", "openbao-workload", True),
+            ("workload-delivery-owner", "workload-delivery", True),
+        ):
+            with self.subTest(mode=mode):
+                secret = f"{mode}-material"
+                options = ["--secret", secret]
+                if uses_audit:
+                    options.extend(["--audit-claim", "trusted-audit"])
+                result = self.render(operation, *options)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                resources = json.loads(result.stdout)["items"]
+                deployment, = (item for item in resources if item["kind"] == "Deployment")
+                service_account, = (item for item in resources if item["kind"] == "ServiceAccount")
+                pod = deployment["spec"]["template"]["spec"]
+                container, = pod["containers"]
+                self.assertEqual(container["image"], f"registry.example/{ADAPTER}@{digest}")
+                self.assertEqual(container["args"][:2], [mode, "--config"])
+                self.assertFalse(pod["automountServiceAccountToken"])
+                self.assertFalse(service_account["automountServiceAccountToken"])
+                self.assertEqual(pod["serviceAccountName"], deployment["metadata"]["name"])
+                self.assertEqual(pod["serviceAccountName"], service_account["metadata"]["name"])
+                material = next(volume for volume in pod["volumes"] if volume["name"] == "material")
+                if "secret" in material:
+                    self.assertEqual(material["secret"]["secretName"], secret)
+                else:
+                    self.assertEqual(material["projected"]["sources"], [{"secret": {"name": secret}}])
+                audit = [volume["persistentVolumeClaim"] for volume in pod["volumes"] if volume["name"] == "pod-audit"]
+                self.assertEqual(audit, [{"claimName": "trusted-audit", "readOnly": True}] if uses_audit else [])
+
+        self.metadata["version"] = 29
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render("registry-owner").stderr)
 
     def test_v28_rejects_missing_receipt_changed_bytes_and_nonexecutable_postrenderer(self):
         self.downgrade_to_v28()
@@ -1456,7 +1525,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (30, "29", 29.0, True):
+        for version in (31, "30", 30.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -2465,7 +2534,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component(V25_COMPONENTS)
 
     def test_v29_signed_evidence_requires_the_unified_cli_inventory(self):
+        self.downgrade_to_v29()
         self.assert_signed_evidence_requires_component(V29_COMPONENTS)
+
+    def test_v30_signed_evidence_requires_the_shared_adapter(self):
+        self.assert_signed_evidence_requires_component(V30_COMPONENTS)
 
     def assert_provenance_binds_image_name_and_manifest_digest(self, component, other_name, other_digest):
         verify_statement = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["verify_statement"]
@@ -2641,7 +2714,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_build_scans_every_component(V25_COMPONENTS)
 
     def test_v29_sbom_build_scans_the_unified_cli_inventory(self):
+        self.downgrade_to_v29()
         self.assert_sbom_build_scans_every_component(V29_COMPONENTS)
+
+    def test_v30_sbom_build_scans_the_shared_adapter(self):
+        self.assert_sbom_build_scans_every_component(V30_COMPONENTS)
 
     def assert_sbom_reconciles_go_target_under_image_subject(self, component, command):
         generate = runpy.run_path(str(SCRIPTS / "build-release-sbom.py"))["generate"]

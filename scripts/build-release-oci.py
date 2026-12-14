@@ -25,14 +25,13 @@ API_COMPONENT = "iori-api"
 PLACEMENT_OWNER = "iori-placement-owner"
 RETIRED_ROUTE_OWNER = "iori-retired-route-owner"
 ROUTE_EFFECT_OWNER = "iori-route-effect-owner"
-VAULT_ROUTE = "iori-vault-route"
+ADAPTER = "iori-adapter"
 VAULT_PROJECTION_OWNER = "iori-vault-projection-owner"
-WORKLOAD_DELIVERY_OWNER = "iori-workload-delivery-owner"
 WORKLOAD_PROFILE_OWNER = "iori-workload-profile-owner"
 KANAME_HISTORY_OWNER = "iori-kaname-history-owner"
 CONTROLLER = "iori-controller"
 IMAGE_COMPONENTS = (
-    "iori-portal", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
+    "iori-portal", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
     "iori-launch-admission", "iori-workload-plan-owner", "iori-workload-effect-owner", "iori-job-effect-owner",
 )
 # Keep the site asset paths and executable modes in sync with verify-release-components.py.
@@ -230,8 +229,8 @@ def main():
     for name in IMAGE_COMPONENTS:
         components[name] = write_image(bundle, name, binaries / name, revision, epoch, created)
     for name in (
-        API_COMPONENT, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER, VAULT_ROUTE,
-        WORKLOAD_DELIVERY_OWNER, VAULT_PROJECTION_OWNER, WORKLOAD_PROFILE_OWNER, KANAME_HISTORY_OWNER, CONTROLLER,
+        API_COMPONENT, PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER, ADAPTER,
+        VAULT_PROJECTION_OWNER, WORKLOAD_PROFILE_OWNER, KANAME_HISTORY_OWNER, CONTROLLER,
     ):
         components[name] = write_image(bundle, name, binaries / name, revision, epoch, created, cmd=("--help",))
     # The init image packages the same launcher executable and Go build information.
@@ -246,7 +245,7 @@ def main():
     if not protobuf.is_file() or protobuf.stat().st_size == 0:
         raise ValueError("Expected the generated Iori protobuf descriptor")
     write_json(bundle / "release.json", {
-        "version": 29,
+        "version": 30,
         "artifact": "iori-release-components",
         "sourceRevision": revision,
         "goVersion": go_version,

@@ -28,6 +28,7 @@ CONTROLLER = "iori-controller"
 WORKLOAD_EFFECT_OWNER = "iori-workload-effect-owner"
 JOB_EFFECT_OWNER = "iori-job-effect-owner"
 API_COMPONENT = "iori-api"
+ADAPTER = "iori-adapter"
 PLACEMENT_OWNER = "iori-placement-owner"
 RETIRED_ROUTE_OWNER = "iori-retired-route-owner"
 ROUTE_EFFECT_OWNER = "iori-route-effect-owner"
@@ -49,6 +50,10 @@ V19_IMAGES = (*V16_IMAGES, VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER)
 V21_IMAGES = (*V19_IMAGES, VAULT_PROJECTION_OWNER)
 V23_IMAGES = (*V21_IMAGES, WORKLOAD_PROFILE_OWNER, KANAME_HISTORY_OWNER)
 V25_IMAGES = (*V23_IMAGES, CONTROLLER)
+V29_IMAGES = tuple(name for name in V25_IMAGES if name != "iori-migrate")
+V30_IMAGES = (ADAPTER, *(
+    name for name in V29_IMAGES if name not in {"iori-registry-owner", VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER}
+))
 IMAGES = {
     1: ("iori-portal", "iori-migrate"),
     2: ("iori-portal", "iori-migrate", "iori-registry-owner"),
@@ -78,7 +83,8 @@ IMAGES = {
     26: V25_IMAGES,
     27: V25_IMAGES,
     28: V25_IMAGES,
-    29: tuple(name for name in V25_IMAGES if name != "iori-migrate"),
+    29: V29_IMAGES,
+    30: V30_IMAGES,
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -92,6 +98,7 @@ NATIVE_COMPONENTS = {
     27: V17_NATIVE_COMPONENTS,
     28: V17_NATIVE_COMPONENTS,
     29: ("iori", "iori-launch", "iori-runtime-guard"),
+    30: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -210,7 +217,7 @@ def verify_image(root, name, component, revision, checksums):
     help_command = name in (
         API_COMPONENT,
         PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER, VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER,
-        VAULT_PROJECTION_OWNER, WORKLOAD_PROFILE_OWNER, KANAME_HISTORY_OWNER, CONTROLLER,
+        VAULT_PROJECTION_OWNER, WORKLOAD_PROFILE_OWNER, KANAME_HISTORY_OWNER, CONTROLLER, ADAPTER,
     )
     strict_image = help_command or name in (
         LAUNCH_INIT, LAUNCH_ADMISSION, WORKLOAD_PLAN_OWNER, WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER,

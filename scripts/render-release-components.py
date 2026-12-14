@@ -46,6 +46,15 @@ V19_IMAGES = V16_IMAGES | {VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER}
 V21_IMAGES = V19_IMAGES | {VAULT_PROJECTION_OWNER}
 V23_IMAGES = V21_IMAGES | {WORKLOAD_PROFILE_OWNER, KANAME_HISTORY_OWNER}
 V25_IMAGES = V23_IMAGES | {CONTROLLER}
+V29_IMAGES = V25_IMAGES - {"iori-migrate"}
+ADAPTER = "iori-adapter"
+ADAPTER_COMPONENTS = {"iori-registry-owner", VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER}
+ADAPTER_MODES = {
+    "registry-owner": "registry",
+    "vault-route": "openbao-user",
+    "vault-workload-route": "openbao-workload",
+    "workload-delivery-owner": "workload-delivery",
+}
 RENDERABLE_IMAGES = {
     1: {"iori-portal", "iori-migrate"},
     2: {"iori-portal", "iori-migrate", "iori-registry-owner"},
@@ -75,7 +84,8 @@ RENDERABLE_IMAGES = {
     26: V25_IMAGES,
     27: V25_IMAGES,
     28: V25_IMAGES,
-    29: V25_IMAGES - {"iori-migrate"},
+    29: V29_IMAGES,
+    30: (V29_IMAGES - ADAPTER_COMPONENTS) | {ADAPTER},
 }
 V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
 V17_NATIVE_COMPONENTS = V7_NATIVE_COMPONENTS | {"iori-runtime-guard"}
@@ -89,6 +99,7 @@ NATIVE_COMPONENTS = {
     27: V17_NATIVE_COMPONENTS,
     28: V17_NATIVE_COMPONENTS,
     29: V17_NATIVE_COMPONENTS - {"iori-admin"},
+    30: V17_NATIVE_COMPONENTS - {"iori-admin"},
 }
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"
@@ -229,6 +240,8 @@ def release_image(path, component, minimum_version=1):
         raise ValueError("unexpected release components")
     if component == "iori-migrate" and version >= 29:
         component = API
+    if component in ADAPTER_COMPONENTS and version >= 30:
+        component = ADAPTER
     if component not in images:
         raise ValueError(f"{component} is absent from component release metadata version {version}")
     if version < minimum_version:
@@ -245,6 +258,8 @@ def release_image(path, component, minimum_version=1):
 
 
 def pod_spec(args, component, digest, mount, command_args, secret_keys=()):
+    if args.adapter_mode is not None:
+        command_args = [args.adapter_mode, *command_args]
     secret = {"secretName": args.secret, "defaultMode": 0o440}
     if secret_keys:
         secret["items"] = [{"key": key, "path": key} for key in secret_keys]
@@ -291,6 +306,8 @@ def https_service(args, revision, digest, *, ports=(("https", 8443, 443),), repl
     pod = pod_spec(
         args, args.component, digest, args.mount, [config_option, f"{args.mount}/{args.config_file}"],
     )
+    if args.adapter_mode is not None:
+        pod["serviceAccountName"] = args.name
     primary_port = ports[0][0]
     pod["containers"][0].update({
         "ports": [{"name": name, "containerPort": container_port, "protocol": "TCP"} for name, container_port, _ in ports],
@@ -324,7 +341,15 @@ def https_service(args, revision, digest, *, ports=(("https", 8443, 443),), repl
             "ports": [{"name": name, "port": service_port, "targetPort": name, "protocol": "TCP"}],
         },
     } for name, _, service_port in ports]
-    return {"apiVersion": "v1", "kind": "List", "items": [deployment, *services]}
+    resources = [deployment, *services]
+    if args.adapter_mode is not None:
+        resources.append({
+            "apiVersion": "v1",
+            "kind": "ServiceAccount",
+            "metadata": metadata,
+            "automountServiceAccountToken": False,
+        })
+    return {"apiVersion": "v1", "kind": "List", "items": resources}
 
 
 def workload_service(args, revision, digest):
@@ -953,6 +978,9 @@ def main():
         revision, digest, args.release_version = release_image(
             args.release, args.component, getattr(args, "minimum_release_version", 1),
         )
+        args.adapter_mode = ADAPTER_MODES.get(args.operation) if args.release_version >= 30 else None
+        if args.adapter_mode == "openbao-workload":
+            args.config_option = "--config"
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"invalid release metadata: {error}\n")
     json.dump(args.render(args, revision, digest), sys.stdout, indent=2)

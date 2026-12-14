@@ -114,7 +114,7 @@ GOWORK=off go test -race -mod=readonly -count=1 ./internal/apiconfig ./internal/
 
 Из успешного прогона CI на `main` или pull request из того же репозитория скачайте `iori-components-linux-amd64-<SHA>-attempt-<N>` в разделе **Artifacts**. В браузере GitHub отдаёт ZIP с одним файлом `.tar.gz`. Команда `gh run download <RUN_ID> --repo PRO-Robotech/iori -n <ARTIFACT_NAME>` извлекает этот файл. Возьмите полный SHA Git и SHA-256 файла `.tar.gz` из сводки того же прогона. Для pull request это SHA проверенного GitHub merge commit. Архив CI подтверждает побайтовое совпадение двух сборок. Для установки также нужны подписанные материалы и утверждённая политика выпуска, описанные ниже.
 
-На Linux с Go `1.26.12` возьмите полный SHA исходной ревизии из записи сборки и откройте checkout этой ревизии. Нужны Git, Bash, GNU coreutils, tar и Python 3.11 или новее, а также доступ к тем же закреплённым зависимостям, что и при сборке контракта. Сборщик берёт файлы из Git-объекта. В пакете v29 три исполняемых файла для Linux amd64 (`bin/iori`, `bin/iori-launch`, `bin/iori-runtime-guard`) и OCI layout для сервера `iori-api`, мигратора, портала, установщика launcher, webhook и владельцев эффектов. Пакет также содержит OCI-образ `iori-vault-projection-owner` и SQL-контракт `contracts/vault-projection-journal.sql`. Полный инвентарь перечислен в `release.json`. Укажите ещё не существующий каталог назначения. [Сборка контракта](#1-собрать-и-проверить-контракт-локально) · [Установка узлового CRI guard](runtime-guard.md)
+На Linux с Go `1.26.12` возьмите полный SHA исходной ревизии из записи сборки и откройте checkout этой ревизии. Нужны Git, Bash, GNU coreutils, tar и Python 3.11 или новее, а также доступ к тем же закреплённым зависимостям, что и при сборке контракта. Сборщик берёт файлы из Git-объекта. В пакете v30 три исполняемых файла для Linux amd64 (`bin/iori`, `bin/iori-launch`, `bin/iori-runtime-guard`) и OCI layout для `iori-api` с режимом миграций, общего `iori-adapter`, портала, установщика launcher, webhook и владельцев эффектов. Пакет также содержит OCI-образ `iori-vault-projection-owner` и SQL-контракт `contracts/vault-projection-journal.sql`. Полный инвентарь перечислен в `release.json`. Укажите ещё не существующий каталог назначения. [Сборка контракта](#1-собрать-и-проверить-контракт-локально) · [Установка узлового CRI guard](runtime-guard.md)
 
 ```bash
 ./scripts/build-release-components.sh "$IORI_REVISION" "$IORI_BUNDLE"
@@ -301,16 +301,16 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-kaname-history-owner
 
 ### Владелец метаданных OCI
 
-Для базового профиля D4 оператор реестра может запустить `iori-registry-owner`. Сервис отвечает на входящий `/v1/check-manifest` по mTLS. Он сверяет URI сертификата Iori, `installationId`, `registryId`, точные Environment, профиль платформ и разрешённые пути репозиториев. Upstream задаётся одним доверенным HTTPS origin. Сервис запрашивает у него манифесты и связанные image config по SHA-256. За загрузку слоёв и допуск к запуску отвечает отдельный runtime-профиль. [Договор D4](../product/production/platform-adapters.md#d4-checkmanifest-и-runtime)
+Для базового профиля D4 оператор реестра может запустить `iori-adapter registry`. Сервис отвечает на входящий `/v1/check-manifest` по mTLS. Он сверяет URI сертификата Iori, `installationId`, `registryId`, точные Environment, профиль платформ и разрешённые пути репозиториев. Upstream задаётся одним доверенным HTTPS origin. Сервис запрашивает у него манифесты и связанные image config по SHA-256. За загрузку слоёв и допуск к запуску отвечает отдельный runtime-профиль. [Договор D4](../product/production/platform-adapters.md#d4-checkmanifest-и-runtime)
 
-Для Kubernetes возьмите образ из проверенного пакета, запишите целевой репозиторий в `IORI_REGISTRY_OWNER_REPOSITORY` и опубликуйте образ с сохранением digest. Создайте Secret `iori-registry-owner-material` с ключом `oci-owner.json` и плоскими PEM-файлами, ключом и при необходимости файлом пароля upstream. В `oci-owner.json` задайте адрес `0.0.0.0:8443` и абсолютные пути к файлам под `/var/run/iori/registry-owner`. Сертификат сервера должен покрывать DNS-имя Service, по которому подключается Iori, и точный URI, закреплённый в профиле клиента. Рендерер создаёт Deployment и внутренний Service.
+Для Kubernetes опубликуйте проверенный образ `iori-adapter` в `IORI_ADAPTER_REPOSITORY` с сохранением digest. Тот же образ используется для режимов OpenBao и выдачи значений, каждый в собственном Deployment и ServiceAccount с отдельным Secret. Создайте Secret `iori-registry-owner-material` с ключом `oci-owner.json` и плоскими PEM-файлами, ключом и при необходимости файлом пароля upstream. В `oci-owner.json` задайте адрес `0.0.0.0:8443` и абсолютные пути к файлам под `/var/run/iori/registry-owner`. Сертификат сервера должен покрывать DNS-имя Service, по которому подключается Iori, и точный URI, закреплённый в профиле клиента. Рендерер создаёт Deployment и внутренний Service.
 
 ```bash
 skopeo copy --preserve-digests \
-  "oci:$IORI_BUNDLE/oci/iori-registry-owner:iori-registry-owner" \
-  "docker://$IORI_REGISTRY_OWNER_REPOSITORY:$IORI_REVISION"
+  "oci:$IORI_BUNDLE/oci/iori-adapter:iori-adapter" \
+  "docker://$IORI_ADAPTER_REPOSITORY:$IORI_REVISION"
 python3 scripts/render-release-components.py registry-owner --release "$IORI_BUNDLE/release.json" \
-  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_REGISTRY_OWNER_REPOSITORY" > registry-owner-k8s.json
+  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_ADAPTER_REPOSITORY" > registry-owner-k8s.json
 kubectl apply -f registry-owner-k8s.json
 kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-registry-owner --timeout=2m
 ```
@@ -319,8 +319,8 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-registry-owner --tim
 
 ```bash
 GOWORK=off CGO_ENABLED=0 go build -buildvcs=false -mod=readonly -trimpath \
-  -o iori-registry-owner ./cmd/iori-registry-owner
-./iori-registry-owner --config /etc/iori/oci-owner.json
+  -o iori-adapter ./cmd/iori-adapter
+./iori-adapter registry --config /etc/iori/oci-owner.json
 ```
 
 ```json
@@ -415,7 +415,7 @@ SELECT iori.stage_trusted_build_transition(
 
 ### Защищённый маршрут Vault
 
-`iori-vault-route --config /var/run/iori/vault-route/config.json` запускает отдельный mTLS-слушатель. Используйте один JSON `version=1` с абсолютными путями к материалам. `listen` задаёт адрес, сертификат, ключ и CA клиентов. `callerUri` закрепляет SPIFFE URI сертификата клиента `platform.vault.protected.route.owner` в Iori. Для установки в Kubernetes укажите `:8443` и смонтируйте материалы в `/var/run/iori/vault-route`. [Схема конфигурации маршрута](../../internal/apiconfig/vault_route.go)
+`iori-adapter openbao-user --config /var/run/iori/vault-route/config.json` запускает отдельный mTLS-слушатель. Используйте один JSON `version=1` с абсолютными путями к материалам. `listen` задаёт адрес, сертификат, ключ и CA клиентов. `callerUri` закрепляет SPIFFE URI сертификата клиента `platform.vault.protected.route.owner` в Iori. Для установки в Kubernetes укажите `:8443` и смонтируйте материалы в `/var/run/iori/vault-route`. [Схема конфигурации маршрута](../../internal/apiconfig/vault_route.go)
 
 | Раздел | Что закрепить |
 |---|---|
@@ -430,7 +430,7 @@ SELECT iori.stage_trusted_build_transition(
 ```bash
 python3 scripts/render-release-components.py vault-route \
   --release "$IORI_BUNDLE/release.json" --namespace "$IORI_NAMESPACE" \
-  --image-repository "$IORI_VAULT_ROUTE_IMAGE_REPOSITORY" \
+  --image-repository "$IORI_ADAPTER_REPOSITORY" \
   --secret "$IORI_VAULT_ROUTE_SECRET" --peer "$IORI_NAMESPACE:app.kubernetes.io/name=iori-api" \
   > "$IORI_VAULT_ROUTE_MANIFEST"
 kubectl apply -f "$IORI_VAULT_ROUTE_MANIFEST"
@@ -441,7 +441,7 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-vault-route
 
 ### Защищённая доставка значений в workload
 
-Пакет v19 содержит `iori-workload-delivery-owner --config` для HTTPS-запросов launcher и режим `iori-vault-route --workload-config` для отдельных mTLS-служб доступа к Vault. Слушатели используют TLS 1.3. Launcher предъявляет владельцу доставки две проекции токена конкретного Pod. Маршрут принимает сертификат владельца доставки и отдельное доказательство на каждое чтение. В Kaname зарегистрируйте штатную федеративную идентичность ServiceAccount и аудиторию ресурса. Источник применённой ACL обслуживает отдельный mTLS-протокол проекции. [Контракт доставки](../product/production/vault-contract.md#прямая-доставка-значений-в-pod)
+Образ `iori-adapter` запускает `workload-delivery` для HTTPS-запросов launcher и `openbao-workload` для отдельной mTLS-службы доступа к OpenBao. Оба режима получают свой файл через `--config`. Слушатели используют TLS 1.3. Launcher предъявляет владельцу доставки две проекции токена конкретного Pod. Маршрут принимает сертификат владельца доставки и отдельное доказательство на каждое чтение. В Kaname зарегистрируйте штатную федеративную идентичность ServiceAccount и аудиторию ресурса. Источник применённой ACL обслуживает отдельный mTLS-протокол проекции. [Контракт доставки](../product/production/vault-contract.md#прямая-доставка-значений-в-pod)
 
 | Настройки | Что закрепить |
 |---|---|
@@ -455,13 +455,13 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-vault-route
 ```bash
 python3 scripts/render-release-components.py vault-workload-route \
   --release "$IORI_BUNDLE/release.json" --namespace "$IORI_NAMESPACE" \
-  --image-repository "$IORI_VAULT_ROUTE_IMAGE_REPOSITORY" \
+  --image-repository "$IORI_ADAPTER_REPOSITORY" \
   --secret "$IORI_WORKLOAD_ROUTE_SECRET" --audit-claim "$IORI_WORKLOAD_ROUTE_AUDIT_CLAIM" \
   --peer "$IORI_NAMESPACE:app.kubernetes.io/instance=iori-workload-delivery-owner" \
   > "$IORI_WORKLOAD_ROUTE_MANIFEST"
 python3 scripts/render-release-components.py workload-delivery-owner \
   --release "$IORI_BUNDLE/release.json" --namespace "$IORI_NAMESPACE" \
-  --image-repository "$IORI_WORKLOAD_DELIVERY_IMAGE_REPOSITORY" \
+  --image-repository "$IORI_ADAPTER_REPOSITORY" \
   --secret "$IORI_WORKLOAD_DELIVERY_SECRET" --audit-claim "$IORI_WORKLOAD_DELIVERY_AUDIT_CLAIM" \
   --peer "$IORI_WORKLOAD_PEER" > "$IORI_WORKLOAD_DELIVERY_MANIFEST"
 kubectl apply -f "$IORI_WORKLOAD_ROUTE_MANIFEST" -f "$IORI_WORKLOAD_DELIVERY_MANIFEST"
