@@ -2297,6 +2297,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         pod = deployment["spec"]["template"]["spec"]
         self.assertEqual(pod["serviceAccountName"], LAUNCH_ADMISSION)
         self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertFalse(pod["enableServiceLinks"])
         self.assertEqual(pod["volumes"], [{"name": "material", "secret": {
             "secretName": f"{LAUNCH_ADMISSION}-material", "defaultMode": 0o440,
         }}])
@@ -2379,6 +2380,12 @@ class ReleaseComponentsTest(unittest.TestCase):
             self.assertEqual(binding["roleRef"], {"apiGroup": "rbac.authorization.k8s.io", "kind": role, "name": role_name})
             self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": "readback-a", "namespace": "platform"}])
         self.assertEqual(self.render("kubernetes-readback", *options[:-2]).returncode, 2)
+        default_identity = self.render("kubernetes-readback", *options, "--name", "default")
+        self.assertEqual(default_identity.returncode, 2)
+        self.assertIn("must identify a dedicated ServiceAccount", default_identity.stderr)
+        tenant_identity = self.render("kubernetes-readback", *options, "--namespace", "account-a")
+        self.assertEqual(tenant_identity.returncode, 2)
+        self.assertIn("distinct from --workload-namespace", tenant_identity.stderr)
         self.downgrade_to_v31()
         self.assertIn("requires component release metadata version 32", self.render("kubernetes-readback", *options).stderr)
 

@@ -22,7 +22,7 @@ kubectl apply -f kubernetes-readback-k8s.json
 kubectl -n "$IORI_NAMESPACE" rollout status "deployment/$IORI_READBACK_NAME" --timeout=2m
 ```
 
-Рендерер устанавливает отдельный ServiceAccount, Service, NetworkPolicy, одноимённые Deployment и пары RBAC. В namespace аккаунта RBAC разрешает `list` для Pod и ReplicaSet, а сам адаптер отбирает их по меткам и владельцу. Проверяйте доступ с выданной идентичностью адаптера, включая отказ чтения Secret и доступа к соседнему namespace. При переводе слота в другой аккаунт удалите прежние RoleBinding и Role в старом namespace, чтобы отозвать выданное там право `list`.
+Рендерер устанавливает отдельный ServiceAccount, Service, NetworkPolicy, Deployment и пары RBAC. Используйте операторский namespace, где право создавать Pod принадлежит администрации площадки. Задайте отдельное имя адаптера для каждого физического слота. В namespace аккаунта RBAC разрешает `list` для Pod и ReplicaSet, а сам адаптер отбирает их по меткам и владельцу. Проверяйте доступ с выданной идентичностью адаптера, включая отказ чтения Secret и доступа к соседнему namespace. При переводе слота в другой аккаунт создайте новую установку адаптера. После переключения удалите прежние привязки и ServiceAccount, чтобы отозвать выданные права.
 
 Приватный запрос `POST /v1/kubernetes/deployment:observe` содержит `version: 1`, полную область `scope`, `generation`, `revision`, `replicas`, `commandMarker`, `launchPlanDigest`, `profileDigest` и точную `manifestReference` выбранной платформы OCI. Область равна закреплённой установке, цели, аккаунту, проекту, приложению, окружению, компоненту и кластеру. Адрес кластера и имена читаемых объектов берутся из доверенной конфигурации процесса.
 

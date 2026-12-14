@@ -1044,6 +1044,11 @@ def main():
         subparser.add_argument("--pull-secret", type=secret_name, help="Secret for private registry image pulls")
         subparser.set_defaults(component=component, render=render)
     args = parser.parse_args()
+    if args.operation == "kubernetes-readback":
+        if args.name == "default":
+            readback_parser.error("--name must identify a dedicated ServiceAccount")
+        if args.namespace == args.workload_namespace:
+            readback_parser.error("--namespace must be an operator namespace distinct from --workload-namespace")
     effect_parsers = {"workload-effect-owner": workload_effect_parser, "job-effect-owner": job_effect_parser}
     if args.operation in effect_parsers and bool(args.service_account) != bool(args.kubernetes_token_audience):
         effect_parsers[args.operation].error("--service-account and --kubernetes-token-audience must be set together")
