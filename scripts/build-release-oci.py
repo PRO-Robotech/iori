@@ -82,6 +82,7 @@ SITE_ASSETS = (
     "deploy/project-build/run.sh",
     "scripts/build-project-image.sh",
     "scripts/publish-project-image.sh",
+    "scripts/render-release-components.py",
 )
 SITE_EXECUTABLES = (
     "deploy/observability/render-envoy.py",
@@ -90,6 +91,7 @@ SITE_EXECUTABLES = (
     "deploy/project-build/run.sh",
     "scripts/build-project-image.sh",
     "scripts/publish-project-image.sh",
+    "scripts/render-release-components.py",
 )
 
 
@@ -251,7 +253,7 @@ def main():
     if not protobuf.is_file() or protobuf.stat().st_size == 0:
         raise ValueError("Expected the generated Iori protobuf descriptor")
     write_json(bundle / "release.json", {
-        "version": 33,
+        "version": 34,
         "artifact": "iori-release-components",
         "sourceRevision": revision,
         "goVersion": go_version,

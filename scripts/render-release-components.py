@@ -98,6 +98,7 @@ RENDERABLE_IMAGES = {
     31: V31_IMAGES,
     32: V32_IMAGES,
     33: V32_IMAGES,
+    34: V32_IMAGES,
 }
 V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
 V17_NATIVE_COMPONENTS = V7_NATIVE_COMPONENTS | {"iori-runtime-guard"}
@@ -115,6 +116,7 @@ NATIVE_COMPONENTS = {
     31: V17_NATIVE_COMPONENTS - {"iori-admin"},
     32: V17_NATIVE_COMPONENTS - {"iori-admin"},
     33: V17_NATIVE_COMPONENTS - {"iori-admin"},
+    34: V17_NATIVE_COMPONENTS - {"iori-admin"},
 }
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"
@@ -1052,7 +1054,7 @@ def main():
     ordinary_sampler_parser.add_argument("--dns-peer", type=network_peer, action="append", default=[],
                                          metavar="NAMESPACE:LABEL=VALUE", help="allow DNS only to selected resolver pods")
     ordinary_sampler_parser.set_defaults(
-        service_type="ClusterIP", mount=WORKLOAD_READBACK_MOUNT, config_file="sampler.json", minimum_release_version=33,
+        service_type="ClusterIP", mount=WORKLOAD_READBACK_MOUNT, config_file="sampler.json", minimum_release_version=34,
     )
     job_effect_parser = subparsers.add_parser(
         "job-effect-owner", help="render the private Job effect owner and optional namespace admission Service",

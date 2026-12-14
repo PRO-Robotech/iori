@@ -189,7 +189,16 @@ class ReleaseComponentsTest(unittest.TestCase):
         component["buildInfo"] = builder["evidence"](self.bundle, build_info)
         self.metadata["components"][name] = component
 
+    def downgrade_to_v33(self):
+        path = "scripts/render-release-components.py"
+        del self.metadata["siteAssets"][path]
+        (self.bundle / path).unlink()
+        self.metadata["version"] = 33
+        self.update_bundle()
+
     def downgrade_to_v32(self):
+        if self.metadata["version"] == 34:
+            self.downgrade_to_v33()
         for name in V33_PROJECT_BUILD_ASSETS:
             del self.metadata["siteAssets"][name]
             (self.bundle / name).unlink()
@@ -951,6 +960,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn(f"release evidence does not match bundle: {path}", self.verify().stderr)
 
     def test_v33_verifies_the_restricted_project_build_assets(self):
+        self.downgrade_to_v33()
         self.assertEqual(self.metadata["version"], 33)
         self.assertEqual(set(self.metadata["components"]), set(V32_COMPONENTS))
         for name, mode in V33_PROJECT_BUILD_ASSETS.items():
@@ -1662,7 +1672,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (34, "33", 33.0, True):
+        for version in (35, "34", 34.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -2502,7 +2512,7 @@ class ReleaseComponentsTest(unittest.TestCase):
             {"serviceAccountToken": {"audience": "kube-api", "expirationSeconds": 600, "path": "kubernetes-token"}},
         ])
 
-    def test_v33_ordinary_sampler_has_a_separate_read_only_identity_and_exact_upstreams(self):
+    def test_v34_ordinary_sampler_has_a_separate_read_only_identity_and_exact_upstreams(self):
         operation = "ordinary-workload-sampler"
         options = (
             "--name", "ordinary-web", "--secret", "ordinary-web-v1", "--workload-namespace", "account-a",
@@ -2512,7 +2522,17 @@ class ReleaseComponentsTest(unittest.TestCase):
         )
         endpoints = ("--egress-endpoint", "10.43.0.1:443", "--egress-endpoint", "state:app=reader:8443",
                      "--egress-endpoint", "[fd01::5]:443")
-        result = self.render(operation, *options, *endpoints)
+        package_renderer = self.bundle / "scripts/render-release-components.py"
+        renderer_bytes = (SCRIPTS / package_renderer.name).read_bytes()
+        self.assertEqual(package_renderer.read_bytes(), renderer_bytes)
+        self.assertEqual(package_renderer.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(self.metadata["siteAssets"]["scripts/render-release-components.py"], {
+            "path": "scripts/render-release-components.py", "sha256": hashlib.sha256(renderer_bytes).hexdigest(),
+        })
+        result = subprocess.run([
+            sys.executable, "-IB", package_renderer, operation, "--release", self.release,
+            "--namespace", "platform", "--image-repository", f"registry.example/{WORKLOAD}", *options, *endpoints,
+        ], capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         items = json.loads(result.stdout)["items"]
         resources = {item["kind"]: item for item in items}
@@ -2578,8 +2598,8 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(self.render(operation, *options, "--egress-endpoint", "10.43.0.0/16:443").returncode, 2)
         self.assertEqual(self.render(operation, *options, *endpoints, "--workload-namespace", "platform").returncode, 2)
         self.assertEqual(self.render(operation, *options, *endpoints, "--name", "default").returncode, 2)
-        self.downgrade_to_v32()
-        self.assertIn("requires component release metadata version 33", self.render(operation, *options, *endpoints).stderr)
+        self.downgrade_to_v33()
+        self.assertIn("requires component release metadata version 34", self.render(operation, *options, *endpoints).stderr)
 
     def test_workload_plan_owner_renders_two_private_services_and_protected_material(self):
         pod = self.assert_workload_services("workload-plan-owner", WORKLOAD_PLAN_OWNER)
