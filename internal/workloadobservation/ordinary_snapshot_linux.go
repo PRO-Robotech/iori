@@ -72,8 +72,14 @@ func (s *SnapshotSampler) observeOrdinary(ctx context.Context, target *ioriv1.Co
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
 	component, imageDigest, fingerprint, err := launchComponent(target, s.ComponentID)
-	if err != nil || component.GetRoute() != nil ||
-		(component.GetReadinessProbe() == nil && component.GetKind() != "worker") {
+	if err != nil || component.GetRoute() != nil {
+		return snapshotRead{}, ErrLaunchUnavailable
+	}
+	// Without an app probe the kubelet can mark the launcher Ready before it
+	// loads the selected values. Its Running state suffices only for an
+	// unbound worker whose declaration omits readiness.
+	unprobedWorker := component.GetReadinessProbe() == nil && component.GetKind() == "worker" && len(component.GetBindings()) == 0
+	if component.GetReadinessProbe() == nil && !unprobedWorker {
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
 	change, approved, err := s.Renderer.RenderBaselineLaunch(ctx, s.Key, target, plan)
@@ -117,7 +123,7 @@ func (s *SnapshotSampler) observeOrdinary(ctx context.Context, target *ioriv1.Co
 			deploymentrender.ProfileDigestAnnotation: plan.ProfileDigest,
 		},
 		Ordinary: &kubeobserve.OrdinaryDeploymentProof{RenderedTemplate: change.Template, VerifyPod: approved.VerifyPod,
-			AllowUnprobedWorker: component.GetKind() == "worker" && component.GetReadinessProbe() == nil},
+			AllowUnprobedWorker: unprobedWorker},
 	})
 	if err != nil {
 		return snapshotRead{}, ErrLaunchUnavailable
