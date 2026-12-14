@@ -77,10 +77,11 @@ type deploymentReadbackResponse struct {
 	Scope                     deploymentReadbackScope     `json:"scope"`
 	Generation                int64                       `json:"generation"`
 	Revision                  int64                       `json:"revision"`
+	CommandMarker             string                      `json:"commandMarker"`
 	ManifestReference         string                      `json:"manifestReference"`
 	LaunchPlanDigest          string                      `json:"launchPlanDigest"`
 	ProfileDigest             string                      `json:"profileDigest"`
-	ObservedAt                time.Time                   `json:"observedAt"`
+	ObservedAt                string                      `json:"observedAt"`
 	NamespaceUID              kubeobserve.UID             `json:"namespaceUid"`
 	DeploymentUID             kubeobserve.UID             `json:"deploymentUid"`
 	DeploymentResourceVersion kubeobserve.ResourceVersion `json:"deploymentResourceVersion"`
@@ -221,8 +222,9 @@ func deploymentReadbackHandler(scope deploymentReadbackScope, peerURI string, re
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(deploymentReadbackResponse{
 			Version: 1, Scope: scope, Generation: request.Generation, Revision: request.Revision,
+			CommandMarker:     request.CommandMarker,
 			ManifestReference: request.ManifestReference, LaunchPlanDigest: request.LaunchPlanDigest, ProfileDigest: request.ProfileDigest,
-			ObservedAt: got.ObservedAt, NamespaceUID: got.NamespaceUID, DeploymentUID: got.DeploymentUID,
+			ObservedAt: got.ObservedAt.Format(time.RFC3339Nano), NamespaceUID: got.NamespaceUID, DeploymentUID: got.DeploymentUID,
 			DeploymentResourceVersion: got.DeploymentResourceVersion, ReplicaSetUID: got.ReplicaSetUID,
 			ReplicaSetResourceVersion: got.ReplicaSetResourceVersion, Pods: pods,
 		})

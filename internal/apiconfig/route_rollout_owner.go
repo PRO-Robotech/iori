@@ -26,7 +26,12 @@ type routeRolloutSlotProfile struct {
 	DeploymentUID   string    `json:"deploymentUid"`
 	PermitPeerURI   string    `json:"permitPeerUri"`
 	ObserverPeerURI string    `json:"observerPeerUri,omitempty"`
+	StatusPeerURI   string    `json:"statusPeerUri,omitempty"`
 	SettlementOwner ReadOwner `json:"settlementOwner"`
+}
+
+func (slot routeRolloutSlotProfile) appliedPeers() [2]string {
+	return [2]string{slot.ObserverPeerURI, slot.StatusPeerURI}
 }
 
 type rolloutSettlementReaders map[string]*rolloutbridge.SettlementClient
@@ -65,16 +70,18 @@ func (p routeRolloutProfile) install(config *routeledger.FenceOwnerConfig, timeo
 
 func (p routeRolloutProfile) allowRolloutPeers(server *http.Server) error {
 	for _, slot := range p.Slots {
-		if slot.ObserverPeerURI == "" {
-			continue
-		}
-		for _, certificate := range server.TLSConfig.Certificates {
-			if certificate.Leaf == nil {
-				return errors.New("route rollout requires the route listener certificate identity")
+		for _, peer := range slot.appliedPeers() {
+			if peer == "" {
+				continue
 			}
-			for _, uri := range certificate.Leaf.URIs {
-				if uri.String() == slot.ObserverPeerURI {
-					return errors.New("route rollout requires an observer identity separate from the route listener")
+			for _, certificate := range server.TLSConfig.Certificates {
+				if certificate.Leaf == nil {
+					return errors.New("route rollout requires the route listener certificate identity")
+				}
+				for _, uri := range certificate.Leaf.URIs {
+					if uri.String() == peer {
+						return errors.New("route rollout requires a readback identity separate from the route listener")
+					}
 				}
 			}
 		}
@@ -88,9 +95,13 @@ func (p routeRolloutProfile) allowRolloutPeers(server *http.Server) error {
 		}
 		if len(state.VerifiedChains) > 0 && len(state.PeerCertificates) > 0 {
 			for _, slot := range p.Slots {
-				if ownerhttp.MatchesPeerURI(state.PeerCertificates[0], slot.PermitPeerURI) ||
-					(slot.ObserverPeerURI != "" && ownerhttp.MatchesPeerURI(state.PeerCertificates[0], slot.ObserverPeerURI)) {
+				if ownerhttp.MatchesPeerURI(state.PeerCertificates[0], slot.PermitPeerURI) {
 					return nil
+				}
+				for _, peer := range slot.appliedPeers() {
+					if peer != "" && ownerhttp.MatchesPeerURI(state.PeerCertificates[0], peer) {
+						return nil
+					}
 				}
 			}
 		}
@@ -105,7 +116,7 @@ func (p routeRolloutProfile) withRolloutReaders(control http.Handler, owner inte
 },
 	scope routeledger.Scope, timeout time.Duration) (http.Handler, error) {
 	permitReaders := make(map[string]http.Handler, len(p.Slots))
-	appliedReaders := make(map[string]http.Handler, len(p.Slots))
+	appliedReaders := make(map[string]http.Handler, 2*len(p.Slots))
 	for _, slot := range p.Slots {
 		permit, err := rolloutbridge.NewPermitHandler(rolloutbridge.HandlerConfig{Scope: scope, TargetID: slot.TargetID,
 			PeerURI: slot.PermitPeerURI, Timeout: timeout}, owner)
@@ -113,15 +124,17 @@ func (p routeRolloutProfile) withRolloutReaders(control http.Handler, owner inte
 			return nil, err
 		}
 		permitReaders[slot.PermitPeerURI] = permit
-		if slot.ObserverPeerURI == "" {
-			continue
+		for _, peer := range slot.appliedPeers() {
+			if peer == "" {
+				continue
+			}
+			applied, err := rolloutbridge.NewAppliedHandler(rolloutbridge.HandlerConfig{Scope: scope, TargetID: slot.TargetID,
+				PeerURI: peer, Timeout: timeout}, owner)
+			if err != nil {
+				return nil, err
+			}
+			appliedReaders[peer] = applied
 		}
-		applied, err := rolloutbridge.NewAppliedHandler(rolloutbridge.HandlerConfig{Scope: scope, TargetID: slot.TargetID,
-			PeerURI: slot.ObserverPeerURI, Timeout: timeout}, owner)
-		if err != nil {
-			return nil, err
-		}
-		appliedReaders[slot.ObserverPeerURI] = applied
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var readers map[string]http.Handler

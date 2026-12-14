@@ -6,6 +6,7 @@ package statusevidence
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -35,8 +36,27 @@ type Authority interface {
 	ReadStatusEvidence(context.Context, ReadRequest) (ReadResult, error)
 }
 
+var ErrCurrentWorkloadMismatch = errors.New("the current workload differs from the verified observation")
+
+// CurrentWorkloadVerifier can veto current readiness after the immutable
+// report, route and instance evidence has passed validation.
+type CurrentWorkloadVerifier interface {
+	VerifyCurrentWorkload(context.Context, CurrentWorkload) error
+}
+
+type CurrentWorkload struct {
+	Scope                                                   Scope
+	ProtectedTargets                                        []store.FenceTarget
+	ControllerSubjectID, ComponentID, RouteID, RouteVersion string
+	DeclaredImage                                           string
+	Replicas                                                int32
+	ObservedAt                                              time.Time
+	Point                                                   ReadEvidence
+}
+
 type Query struct {
 	Address                 store.Address
+	ControllerSubjectID     string
 	Spec                    *ioriv1.SpecSnapshot
 	DesiredRevision         int64
 	Retirements             []store.RouteRetirement
@@ -126,10 +146,12 @@ type Binding struct {
 type Instance struct {
 	InstanceID, ImageDigest, RuntimeImageDigest, AppliedFingerprint string
 	ProfileID, LaunchPlanDigest                                     string
-	Generation, Revision                                            int64
-	Ready, RuntimeImageVerified                                     bool
-	Backend                                                         Backend
-	Bindings                                                        []Binding
+	// ProfileDigest is filled only after independent workload profile readback.
+	ProfileDigest               string
+	Generation, Revision        int64
+	Ready, RuntimeImageVerified bool
+	Backend                     Backend
+	Bindings                    []Binding
 	// WorkloadUID is the workload identity attested by the instances owner.
 	WorkloadUID string
 }

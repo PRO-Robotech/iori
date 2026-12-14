@@ -262,7 +262,8 @@ func (s *Service) prepareStatus(ctx context.Context, request *store.StatusReques
 	}
 	result, err := statusevidence.Evaluate(ctx, s.statuses.evidence, statusevidence.Query{
 		Address: address, Spec: specification, DesiredRevision: assignmentRevision(state),
-		Retirements: state.RouteRetirements, ProtectedTargets: record.Targets, ProtectedTargetsDigest: record.TargetsDigest,
+		ControllerSubjectID: request.ControllerSubjectID,
+		Retirements:         state.RouteRetirements, ProtectedTargets: record.Targets, ProtectedTargetsDigest: record.TargetsDigest,
 		WorkloadRetirements: state.WorkloadRetirements, MoreWorkloadRetirements: state.MoreWorkloadRetirements,
 		Now: now, LoadSpec: loadSpec,
 	}, report)

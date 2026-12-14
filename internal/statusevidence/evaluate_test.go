@@ -26,6 +26,15 @@ func (f statusAuthorityFunc) ReadStatusEvidence(ctx context.Context, req ReadReq
 	return f(ctx, req)
 }
 
+type checkedStatusAuthority struct {
+	statusAuthorityFunc
+	verify func(CurrentWorkload) error
+}
+
+func (a checkedStatusAuthority) VerifyCurrentWorkload(_ context.Context, query CurrentWorkload) error {
+	return a.verify(query)
+}
+
 func TestWebEvidenceRequiresOneAuthoritativeMeasurement(t *testing.T) {
 	dig := "sha256:" + strings.Repeat("1", 64)
 	fingerprint := "sha256:" + strings.Repeat("2", 64)
@@ -76,9 +85,12 @@ func TestWebEvidenceRequiresOneAuthoritativeMeasurement(t *testing.T) {
 		complete bool
 		reason   string
 		history  bool
+		liveErr  error
 	}{
 		{name: "all facts cover the reported point", replicas: 1, complete: true},
 		{name: "superseded declaration still reads historical facts", replicas: 1, complete: true, history: true},
+		{name: "changed current pod prevents readiness", replicas: 1, reason: "EVIDENCE_INVALID", liveErr: ErrCurrentWorkloadMismatch},
+		{name: "unavailable current readback is retryable", replicas: 1, reason: "DEPENDENCY_UNAVAILABLE", liveErr: errors.New("private readback error")},
 		{name: "healthy HTTPS with one of three replicas", replicas: 3},
 		{name: "genuine facts have no shared reported point", replicas: 1, mutate: func(_ *ioriv1.StatusReport, reply *ReadResult) error {
 			reply.Items[0].ValidThrough = now.Add(-time.Millisecond)
@@ -136,7 +148,17 @@ func TestWebEvidenceRequiresOneAuthoritativeMeasurement(t *testing.T) {
 				}
 				return reply, nil
 			})
-			result, err := Evaluate(t.Context(), authority, query, input)
+			calls := 0
+			checked := checkedStatusAuthority{statusAuthorityFunc: authority, verify: func(current CurrentWorkload) error {
+				calls++
+				if current.DeclaredImage != declared.Image || !current.ObservedAt.Equal(now) ||
+					current.Point.SnapshotID != "instances" || !current.Point.ValidThrough.Equal(now) ||
+					current.RouteID != "route" || current.RouteVersion != "v1" {
+					t.Fatalf("current readback has the wrong point or declaration: %+v", current)
+				}
+				return tc.liveErr
+			}}
+			result, err := Evaluate(t.Context(), checked, query, input)
 			if got := evidenceReason(err); got != tc.reason {
 				t.Fatalf("wanted reason %q, got %q (%v)", tc.reason, got, err)
 			}
@@ -146,6 +168,9 @@ func TestWebEvidenceRequiresOneAuthoritativeMeasurement(t *testing.T) {
 					(result.Observation.GetComponents()[0].VerifiedEndpoint != nil) != tc.complete {
 					t.Fatalf("unexpected positive facts: %+v; observation=%v", result, result.Observation)
 				}
+			}
+			if want := (tc.complete && !tc.history) || tc.liveErr != nil; (calls == 1) != want || calls > 1 {
+				t.Fatalf("current readback called %d times, expected one: %v", calls, want)
 			}
 		})
 	}

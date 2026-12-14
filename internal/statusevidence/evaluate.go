@@ -113,6 +113,7 @@ func Evaluate(ctx context.Context, authority Authority, query Query, report *ior
 		},
 		Complete: true,
 	}
+	current, _ := authority.(CurrentWorkloadVerifier)
 	for _, item := range components {
 		var status *ioriv1.ComponentStatus
 		var ready, terminal bool
@@ -123,6 +124,21 @@ func Evaluate(ctx context.Context, authority Authority, query Query, report *ior
 		}
 		if err != nil {
 			return Result{}, err
+		}
+		if current != nil && ready && item.spec.spec.GetKind() != "job" && !e.request.Historical {
+			route := refOf(item.spec.spec.GetRoute())
+			err := current.VerifyCurrentWorkload(ctx, CurrentWorkload{
+				Scope: e.request.Scope, ProtectedTargets: e.request.ProtectedTargets, ControllerSubjectID: query.ControllerSubjectID,
+				ComponentID: item.input.GetComponentId(), RouteID: route.id, RouteVersion: route.version,
+				DeclaredImage: item.spec.spec.GetImage(), Replicas: item.spec.spec.GetReplicas(),
+				ObservedAt: e.observedAt, Point: e.rows[item.instances],
+			})
+			if errors.Is(err, ErrCurrentWorkloadMismatch) {
+				return Result{}, invalid(item.field+"/readyInstances", "the live Kubernetes workload changed after observation")
+			}
+			if err != nil || ctx.Err() != nil {
+				return Result{}, apierror.Dependency()
+			}
 		}
 		result.Observation.Components = append(result.Observation.Components, status)
 		if ready {

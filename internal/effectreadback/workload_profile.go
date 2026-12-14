@@ -50,8 +50,8 @@ type directWorkloadProfileData struct {
 }
 
 type workloadProfileEvidence struct {
-	clusterID, namespaceUID, launchPlanDigest string
-	bindings                                  []statusevidence.Binding
+	clusterID, namespaceUID, launchPlanDigest, profileDigest string
+	bindings                                                 []statusevidence.Binding
 }
 
 func corroborateWorkloadProfiles(ctx context.Context, owner *ownerConnection, scope wireScope, items []placedItem, rows []statusevidence.ReadEvidence) error {
@@ -83,14 +83,20 @@ func corroborateWorkloadProfiles(ctx context.Context, owner *ownerConnection, sc
 		if row.Result != statusevidence.Confirmed {
 			continue
 		}
-		for _, instance := range row.Instances {
-			key, required := workloadProfileKeyFor(scope, item, instance)
-			if required && !profiles[key].matches(instance) {
+		for i := range row.Instances {
+			instance := &row.Instances[i]
+			key, required := workloadProfileKeyFor(scope, item, *instance)
+			if !required {
+				continue
+			}
+			profile := profiles[key]
+			if !profile.matches(*instance) {
 				*row = statusevidence.ReadEvidence{
 					ID: row.ID, Kind: row.Kind, Target: row.Target, Result: statusevidence.MissingOrMismatch,
 				}
 				break
 			}
+			instance.ProfileDigest = profile.profileDigest
 		}
 	}
 	return nil
@@ -186,7 +192,8 @@ func decodeWorkloadProfile(value *wireValue, profileID string) (*workloadProfile
 		return nil, errMalformedEvidence
 	}
 	return &workloadProfileEvidence{
-		clusterID: data.ClusterID, namespaceUID: data.NamespaceUID, launchPlanDigest: data.LaunchPlanDigest, bindings: bindings,
+		clusterID: data.ClusterID, namespaceUID: data.NamespaceUID, launchPlanDigest: data.LaunchPlanDigest,
+		profileDigest: data.ProfileDigest, bindings: bindings,
 	}, nil
 }
 

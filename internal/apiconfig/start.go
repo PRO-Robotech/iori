@@ -129,6 +129,10 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure effect evidence: %w", err)
 	}
+	statusEvidence, err := config.loadKubernetesStatusReadback(evidence)
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure Kubernetes status readback: %w", err)
+	}
 	loaded.ReferenceOwners, err = config.loadReferenceOwners()
 	if err != nil {
 		return nil, nil, err
@@ -159,7 +163,7 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 		return nil, nil, fmt.Errorf("configure manifest authority: %w", err)
 	}
 	runtime, err := apiruntime.New(ctx, loaded, apiruntime.Authorities{
-		WAL: wal, Manifests: manifests, StatusEvidence: evidence,
+		WAL: wal, Manifests: manifests, StatusEvidence: statusEvidence,
 		KanameRegistration: owners.KanameRegistration,
 		Registration:       owners.Registration, Reservations: owners.Reservations,
 		RegistrationFacts: owners.RegistrationFacts, VaultRegistration: owners.VaultRegistration,

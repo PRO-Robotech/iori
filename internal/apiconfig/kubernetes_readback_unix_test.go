@@ -99,7 +99,7 @@ func TestKubernetesReadbackBindsCallerScopeAndImage(t *testing.T) {
 			if called {
 				var reply deploymentReadbackResponse
 				err := json.Unmarshal(res.Body.Bytes(), &reply)
-				if err != nil || reply.Scope != scope || !reply.ObservedAt.Equal(now) || reply.DeploymentUID != "deployment" ||
+				if err != nil || reply.Scope != scope || reply.ObservedAt != now.Format(time.RFC3339Nano) || reply.DeploymentUID != "deployment" ||
 					len(reply.Pods) != 2 || !reply.Pods[0].Ready || reply.Pods[1].Ready ||
 					strings.Contains(res.Body.String(), "private-pod-name") {
 					t.Fatalf("invalid deployment observation: %s (%v)", res.Body, err)

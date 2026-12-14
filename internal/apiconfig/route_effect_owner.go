@@ -102,8 +102,10 @@ func (cfg routeEffectConfiguration) validate(kubernetes bool) (routeledger.Scope
 		}
 		for _, slot := range cfg.Rollout.Slots {
 			peers = append(peers, slot.PermitPeerURI, slot.SettlementOwner.PeerURI)
-			if slot.ObserverPeerURI != "" {
-				peers = append(peers, slot.ObserverPeerURI)
+			for _, peer := range slot.appliedPeers() {
+				if peer != "" {
+					peers = append(peers, peer)
+				}
 			}
 		}
 	}

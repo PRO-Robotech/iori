@@ -102,10 +102,11 @@ type EnvironmentProfile struct {
 }
 
 type EvidenceConfig struct {
-	Owners         map[string]ReadOwner `json:"owners"`
-	Targets        []EvidenceTarget     `json:"targets"`
-	Timeout        Duration             `json:"timeout"`
-	ParallelOwners int                  `json:"parallelOwners"`
+	Owners             map[string]ReadOwner             `json:"owners"`
+	Targets            []EvidenceTarget                 `json:"targets"`
+	Timeout            Duration                         `json:"timeout"`
+	ParallelOwners     int                              `json:"parallelOwners"`
+	KubernetesReadback []kubernetesStatusReadbackConfig `json:"kubernetesReadback,omitempty"`
 }
 
 type PlacementConfig struct {

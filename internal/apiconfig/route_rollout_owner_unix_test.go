@@ -28,6 +28,7 @@ func TestRouteRolloutIsolatesObserverPath(t *testing.T) {
 		listenerPeer = "spiffe://fixture.test/route/listener"
 		permitPeer   = "spiffe://fixture.test/slot-a/permit"
 		observerPeer = "spiffe://fixture.test/slot-a/observer"
+		statusPeer   = "spiffe://fixture.test/slot-a/status"
 		slotTarget   = "target-a"
 	)
 	scope := routeledger.Scope{InstallationID: "fixture", TargetID: "route-target", RouteID: "route-a", RouteVersion: "v1",
@@ -75,6 +76,7 @@ func TestRouteRolloutIsolatesObserverPath(t *testing.T) {
 		t.Fatal("the route listener identity was accepted as the observer")
 	}
 	profile.Slots[0].ObserverPeerURI = observerPeer
+	profile.Slots[0].StatusPeerURI = statusPeer
 	if err := profile.allowRolloutPeers(server); err != nil {
 		t.Fatal(err)
 	}
@@ -87,10 +89,13 @@ func TestRouteRolloutIsolatesObserverPath(t *testing.T) {
 		status     int
 	}{
 		{rolloutbridge.AppliedPath, observerPeer, http.StatusBadRequest},
+		{rolloutbridge.AppliedPath, statusPeer, http.StatusBadRequest},
 		{rolloutbridge.AppliedPath, permitPeer, http.StatusForbidden},
 		{rolloutbridge.AppliedPath, controlPeer, http.StatusForbidden},
 		{rolloutbridge.PermitPath, observerPeer, http.StatusForbidden},
+		{rolloutbridge.PermitPath, statusPeer, http.StatusForbidden},
 		{routeeffectapi.Path, observerPeer, http.StatusForbidden},
+		{routeeffectapi.Path, statusPeer, http.StatusForbidden},
 	} {
 		if got := result(handler, test.path, test.peer); got != test.status {
 			t.Errorf("%s as %s returned HTTP %d, want %d", test.path, test.peer, got, test.status)
