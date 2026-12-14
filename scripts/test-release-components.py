@@ -197,7 +197,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v32(self):
-        if self.metadata["version"] == 34:
+        if "scripts/render-release-components.py" in self.metadata["siteAssets"]:
             self.downgrade_to_v33()
         for name in V33_PROJECT_BUILD_ASSETS:
             del self.metadata["siteAssets"][name]
