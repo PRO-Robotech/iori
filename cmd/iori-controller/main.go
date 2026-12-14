@@ -5,8 +5,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -14,25 +16,56 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/apiconfig"
+	"github.com/PRO-Robotech/iori/internal/apiserver"
 	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
 )
 
+const usage = "usage: iori-controller [reconcile|admission] --config PATH"
+
 func main() {
-	path := flag.String("config", "", "path to the protected assignment controller configuration")
-	flag.Parse()
-	if *path == "" || flag.NArg() != 0 {
-		fmt.Fprintln(os.Stderr, "iori-controller requires --config")
-		os.Exit(2)
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if err := run(ctx, *path); err != nil {
-		slog.Error("assignment controller failed", "error", err)
-		os.Exit(1)
-	}
+	code := dispatch(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
 }
 
-func run(ctx context.Context, path string) error {
+func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	start := reconcile
+	if len(args) > 0 {
+		switch args[0] {
+		case "admission":
+			start = serveAdmission
+			args = args[1:]
+		case "reconcile":
+			args = args[1:]
+		}
+	}
+	flags := flag.NewFlagSet("iori-controller", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	path := flags.String("config", "", "path to the protected configuration for this mode")
+	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintln(stdout, usage)
+		return 0
+	} else if err != nil || *path == "" || flags.NArg() != 0 {
+		fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	if err := start(ctx, *path); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func serveAdmission(ctx context.Context, path string) error {
+	server, err := apiconfig.OpenLaunchAdmission(path)
+	if err != nil {
+		return err
+	}
+	return apiserver.ServeOwner(ctx, server, "launcher admission")
+}
+
+func reconcile(ctx context.Context, path string) error {
 	controller, interval, closeAll, err := apiconfig.OpenAssignmentController(path)
 	if err != nil {
 		return err
