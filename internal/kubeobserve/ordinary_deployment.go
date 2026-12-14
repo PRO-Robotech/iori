@@ -112,7 +112,8 @@ func (proof OrdinaryDeploymentProof) verifyPod(raw json.RawMessage) (string, err
 	fields := map[string]json.RawMessage{"kind": json.RawMessage(`"Pod"`), "apiVersion": json.RawMessage(`"v1"`)}
 	if err := readMembers(raw, func(key string, value json.RawMessage) error {
 		if key != "kind" && key != "apiVersion" {
-			fields[key] = value
+			// readMembers reuses its decode buffer for the next field.
+			fields[key] = bytes.Clone(value)
 		}
 		return nil
 	}); err != nil {
