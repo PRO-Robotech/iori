@@ -42,7 +42,11 @@ kubeconfig=/absolute/iori-mvp.kubeconfig
 
 OpenBao устанавливается с TLS и постоянным PebbleDB. Его выпуск использует `--wait=hookOnly`, поскольку OpenBao становится Ready после штатной инициализации и распечатывания оператором. До Iori подтвердите HTTPS `/v1/sys/health` с доверенным CA, статус `initialized=true`, `sealed=false` и Ready pod. Для Zot подтвердите HTTPS `/v2/`: запрос без учётных данных получает 401, запрос с учётной записью читателя получает доступ к разрешённому репозиторию.
 
-Iori создаёт свой `Cluster/iori-control-postgres` через установленный CNPG operator. При подготовке observability применяются ресурсы `VLSingle` и `VMSingle` из профиля Iori. До настройки Канаме сохраните пустые `routeBindings` и `workloadBindings` и `queryProxy.enabled=false`. Оператор Victoria наблюдает только за `iori-observability`. При наличии backend-объектов с этими именами используйте их существующего владельца.
+В базовую установку `iory-system` входят две системные базы с именами `<сервис>-postgres`. Iori использует `iori-postgres-rw`, Kaname использует `kaname-postgres-rw`. Суффиксы сервисов и имена Pod создаёт CloudNativePG. Чарт [демонстрационной базы приложения](../../database-example/README.md) устанавливается отдельно по запросу в выделенный namespace.
+
+За запись допуска Iori отвечает `WALAdmission/iori-mvp`. Она хранит поколение и параметры допуска. Репликация самих данных остаётся задачей PostgreSQL и CNPG. [Контракт WALAdmission](../../postgresql/wal-admission-mvp.md)
+
+При подготовке observability применяются ресурсы `VLSingle` и `VMSingle` из профиля Iori. До настройки Канаме сохраните пустые `routeBindings` и `workloadBindings` и `queryProxy.enabled=false`. Оператор Victoria наблюдает только за `iori-observability`. При наличии backend-объектов с этими именами используйте их существующего владельца.
 
 Kyverno устанавливается с post-renderer из проверенного комплекта Iori и `webhooksCleanup.enabled=false`. До включения блокирующей политики проверьте готовность контроллеров и webhook, effective RBAC admission ServiceAccount, подписи образов, приватные Zot/Rekor и доверенный TUF. Порядок установки и контролируемого вывода описан в [регламенте Kyverno](../../kyverno-admission/README.md).
 

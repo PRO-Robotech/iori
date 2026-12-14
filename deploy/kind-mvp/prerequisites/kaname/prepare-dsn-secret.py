@@ -10,7 +10,7 @@ from urllib.parse import quote, urlencode
 
 
 NAMESPACE = "iory-system"
-CLUSTER = "kaname-cnpg"
+CLUSTER = "kaname-postgres"
 OWNER_SECRET = f"{CLUSTER}-app"
 WRITER_SECRET = f"{CLUSTER}-writer-password"
 
@@ -40,7 +40,7 @@ def credential_url(doc, login):
 
 def manifest(secrets):
     return {"apiVersion": "v1", "kind": "Secret",
-            "metadata": {"name": "kaname-cnpg-migration-dsn", "namespace": NAMESPACE},
+            "metadata": {"name": "kaname-postgres-migration-dsn", "namespace": NAMESPACE},
             "type": "Opaque",
             "data": {"dsn": credential_url(secrets[OWNER_SECRET], "kaname_migrator"),
                      "executor": credential_url(secrets[WRITER_SECRET], "kaname_role_writer")}}

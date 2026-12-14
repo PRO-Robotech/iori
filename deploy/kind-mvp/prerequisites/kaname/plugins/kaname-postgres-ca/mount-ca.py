@@ -8,7 +8,7 @@ import yaml
 VOLUME = {
     "name": "postgres-ca",
     "secret": {
-        "secretName": "kaname-cnpg-ca",
+        "secretName": "kaname-postgres-ca",
         "items": [{"key": "ca.crt", "path": "ca.crt"}],
     },
 }
@@ -32,7 +32,7 @@ def mount_ca(documents):
     runtime, = [container for container in pod["containers"] if container["name"] == "kaname-local"]
     if not any(env.get("name") == "MIGRATOR_DSN" and
                env.get("valueFrom", {}).get("secretKeyRef") ==
-               {"name": "kaname-cnpg-migration-dsn", "key": "dsn"} for env in migrator["env"]):
+               {"name": "kaname-postgres-migration-dsn", "key": "dsn"} for env in migrator["env"]):
         raise ValueError("the migration init container does not use the CNPG DSN Secret")
     add(pod.setdefault("volumes", []), VOLUME, "name")
     for container in (migrator, runtime):

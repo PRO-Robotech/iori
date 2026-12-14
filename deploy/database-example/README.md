@@ -29,11 +29,11 @@
 ```yaml
 postgres:
   certificates:
-    serverTLSSecret: example-pg-server-tls
+    serverTLSSecret: example-postgres-server-tls
     serverCASecret: example-account-ca
 ```
 
-`serverTLSSecret` содержит серверный ключ в `tls.key`, а в `tls.crt` хранит сертификат с промежуточной цепочкой. DNS SAN должен включать точное имя, которое издатель записывает в DSN, например `example-pg-rw.database-infra.svc`. В `serverCASecret` ключ `ca.crt` содержит публичный PEM корня аккаунта или набор доверенных корней при ротации. Издатель монтирует этот файл для чтения, проверяет TLS через `verify-full` и публикует тот же PEM в поле `ca` OpenBao. Выпуск и обновление сертификатов выполняет площадка. [Сертификаты CloudNativePG](https://cloudnative-pg.io/docs/1.31/certificates/)
+`serverTLSSecret` содержит серверный ключ в `tls.key`, а в `tls.crt` хранит сертификат с промежуточной цепочкой. DNS SAN должен включать точное имя, которое издатель записывает в DSN, например `example-postgres-rw.database-infra.svc`. В `serverCASecret` ключ `ca.crt` содержит публичный PEM корня аккаунта или набор доверенных корней при ротации. Издатель монтирует этот файл для чтения, проверяет TLS через `verify-full` и публикует тот же PEM в поле `ca` OpenBao. Выпуск и обновление сертификатов выполняет площадка. [Сертификаты CloudNativePG](https://cloudnative-pg.io/docs/1.31/certificates/)
 
 ## Ограниченный доступ издателя к OpenBao
 
@@ -45,11 +45,11 @@ path "iori-database/data/demo/application/r1" {
 }
 ```
 
-Администратор OpenBao привязывает эту политику к конкретным namespace и ServiceAccount. Helm release `example` создаёт `example-pg-publisher`.
+Администратор OpenBao привязывает эту политику к конкретным namespace и ServiceAccount. Helm release `example` создаёт `example-postgres-publisher`.
 
 ```sh
 bao write auth/kubernetes/role/iori-db-example-publisher \
-  bound_service_account_names=example-pg-publisher \
+  bound_service_account_names=example-postgres-publisher \
   bound_service_account_namespaces=database-infra \
   audience=urn:iori:database-publisher \
   token_policies=iori-db-example-publisher \
@@ -57,17 +57,17 @@ bao write auth/kubernetes/role/iori-db-example-publisher \
   token_ttl=5m
 ```
 
-ServiceAccount использует только проектированный JWT с этой аудиторией. Издателю не требуется Kubernetes Role или RoleBinding. Kubelet монтирует ровно два ключа `username` и `password` из Secret `example-pg-runtime-password` и только публичный `ca.crt` из Secret доверия PostgreSQL. По умолчанию это `example-pg-ca`, а при использовании CA аккаунта имя задаётся в `postgres.certificates.serverCASecret`. CNPG генерирует пароль в инфраструктурном Secret для настройки PostgreSQL. Это явная граница данного демонстрационного профиля. Kubernetes Secret остаётся под управлением оператора в закрытом namespace, а OpenBao служит источником значения для приложения. [Генерация паролей DatabaseRole](https://cloudnative-pg.io/docs/1.31/declarative_role_management/)
+ServiceAccount использует только проектированный JWT с этой аудиторией. Издателю не требуется Kubernetes Role или RoleBinding. Kubelet монтирует ровно два ключа `username` и `password` из Secret `example-postgres-runtime-password` и только публичный `ca.crt` из Secret доверия PostgreSQL. По умолчанию это `example-postgres-ca`, а при использовании CA аккаунта имя задаётся в `postgres.certificates.serverCASecret`. CNPG генерирует пароль в инфраструктурном Secret для настройки PostgreSQL. Это явная граница данного демонстрационного профиля. Kubernetes Secret остаётся под управлением оператора в закрытом namespace, а OpenBao служит источником значения для приложения. [Генерация паролей DatabaseRole](https://cloudnative-pg.io/docs/1.31/declarative_role_management/)
 
 ## Разделение миграции и runtime
 
-`app_migration` владеет БД `application` и схемой `iori_example`. Отдельная система миграций получает его Secret `example-pg-migration-password` через свой инфраструктурный профиль. Изначально `iori_example_app` получает `CONNECT` к БД и `USAGE` схемы. Примените [прикладную миграцию](../../examples/config-secret-postgres/migrations/001_notes.sql) от `app_migration`. Миграция создаёт таблицу `iori_example.notes` и выдаёт право чтения и добавления строк логину `iori_example_app`.
+`app_migration` владеет БД `application` и схемой `iori_example`. Отдельная система миграций получает его Secret `example-postgres-migration-password` через свой инфраструктурный профиль. Изначально `iori_example_app` получает `CONNECT` к БД и `USAGE` схемы. Примените [прикладную миграцию](../../examples/config-secret-postgres/migrations/001_notes.sql) от `app_migration`. Миграция создаёт таблицу `iori_example.notes` и выдаёт право чтения и добавления строк логину `iori_example_app`.
 
 Публикация проверяет TLS с `sslmode=verify-full`, primary, SQL-роль и права схемы. Проверка требует, чтобы у runtime-логина отсутствовали права создания базы, объектов в `iori_example` и `public`, временных таблиц и полномочия администратора. Предметные права DML проверяет владелец миграций для своих таблиц. [Перечень привилегий CNPG](https://cloudnative-pg.io/docs/1.31/declarative_database_management/)
 
 ## Подтверждение и потребитель
 
-Текущее состояние базы принадлежит CNPG. Сверьте готовность `Cluster`, `Database.status.applied` и наблюдение `DatabaseRole.status.password`. Job `example-pg-publisher` завершается успешно после точного чтения двух полей сохранённой KV-версии. Его stdout выдаёт только mount, path, версию и имена ключей. Повтор с теми же значениями идемпотентен. CAS 0 сохраняет ранее опубликованную запись, а конфликт останавливает публикацию. [OpenBao KV v2](https://openbao.org/docs/secrets/kv/kv-v2/)
+Текущее состояние базы принадлежит CNPG. Сверьте готовность `Cluster`, `Database.status.applied` и наблюдение `DatabaseRole.status.password`. Job `example-postgres-publisher` завершается успешно после точного чтения двух полей сохранённой KV-версии. Его stdout выдаёт только mount, path, версию и имена ключей. Повтор с теми же значениями идемпотентен. CAS 0 сохраняет ранее опубликованную запись, а конфликт останавливает публикацию. [OpenBao KV v2](https://openbao.org/docs/secrets/kv/kv-v2/)
 
 Штатный владелец базы публикует логическую версию после подтверждения PostgreSQL, применения миграции, точного чтения KV-версии и проверки актуальных прав. Установите эту версию через API владельца базы, затем передайте её штатному D5/D6-проверяющему Iori. Создайте две привязки `database` с общей логической версией и одной закреплённой физической версией KV. Ключ `dsn` передайте в `DATABASE_URL`, а ключ `ca` в `DATABASE_CA`. Приложение использует `verify-full` и загружает CA из `DATABASE_CA`. Потребитель читает оба значения через штатный OAuth-допуск OpenBao, используя права своего выпуска. Права издателя используются только для публикации.
 

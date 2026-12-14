@@ -4,9 +4,11 @@ Kaname устанавливается отдельным релизом из с�
 
 ## Новая база
 
-После установки CloudNativePG 1.31.0 проверьте его CRD `Cluster`, `DatabaseRole` и `Database`, затем примените [postgresql.yaml](postgresql.yaml) в `iory-system`. Это отдельный PostgreSQL 16.16 из официального каталога CloudNativePG. Имя кластера `kaname-cnpg`, primary Service `kaname-cnpg-rw.iory-system.svc`, хранилище `standard` 2 GiB. CNPG создаёт базу `kaname` с владельцем `kaname_migrator` и отдельные обычные LOGIN `kaname_runtime` и `kaname_role_writer`. Клиенты проверяют DNS и сертификат PostgreSQL через `verify-full`. [Официальный каталог образов](https://raw.githubusercontent.com/cloudnative-pg/artifacts/main/image-catalogs/catalog-standard-trixie.yaml) · [CloudNativePG 1.31](https://cloudnative-pg.io/docs/1.31/release_notes/v1.31/) · [Управление PostgreSQL](https://cloudnative-pg.io/docs/1.31/declarative_database_management/)
+После установки CloudNativePG 1.31.0 проверьте его CRD `Cluster`, `DatabaseRole` и `Database`, затем примените [postgresql.yaml](postgresql.yaml) в `iory-system`. Это отдельный PostgreSQL 16.16 из официального каталога CloudNativePG. Имя кластера `kaname-postgres`, primary Service `kaname-postgres-rw.iory-system.svc`, хранилище `standard` 2 GiB. CNPG создаёт базу `kaname` с владельцем `kaname_migrator` и отдельные обычные LOGIN `kaname_runtime` и `kaname_role_writer`. Клиенты проверяют DNS и сертификат PostgreSQL через `verify-full`. [Официальный каталог образов](https://raw.githubusercontent.com/cloudnative-pg/artifacts/main/image-catalogs/catalog-standard-trixie.yaml) · [CloudNativePG 1.31](https://cloudnative-pg.io/docs/1.31/release_notes/v1.31/) · [Управление PostgreSQL](https://cloudnative-pg.io/docs/1.31/declarative_database_management/)
 
-Когда кластер и роли готовы, создайте `kaname-cnpg-migration-dsn` с помощью [prepare-dsn-secret.py](prepare-dsn-secret.py). Скрипт считывает `kaname-cnpg-app` и `kaname-cnpg-writer-password`, сохраняет строки подключения в новый локальный файл режима 0600. Объект содержит `dsn` для init-контейнера и `executor` для этапа подготовки FULL. Используйте приватный каталог для файла и удалите рабочую копию после применения Secret. PostgreSQL runtime в FULL берёт только `kaname-cnpg-runtime-password/password`. [Пароли DatabaseRole](https://cloudnative-pg.io/docs/1.31/declarative_role_management/#password-authentication) · [Сертификаты CloudNativePG](https://cloudnative-pg.io/docs/1.31/certificates/)
+При переносе действующей базы дождитесь проверенного восстановления, затем переключите DNS в DSN, парольные Secrets и CA одним обновлением Kaname. Сохраните исходные PVC до проверки нового подключения и контрольных данных.
+
+Когда кластер и роли готовы, создайте `kaname-postgres-migration-dsn` с помощью [prepare-dsn-secret.py](prepare-dsn-secret.py). Скрипт считывает `kaname-postgres-app` и `kaname-postgres-writer-password`, сохраняет строки подключения в новый локальный файл режима 0600. Объект содержит `dsn` для init-контейнера и `executor` для этапа подготовки FULL. Используйте приватный каталог для файла и удалите рабочую копию после применения Secret. PostgreSQL runtime в FULL берёт только `kaname-postgres-runtime-password/password`. [Пароли DatabaseRole](https://cloudnative-pg.io/docs/1.31/declarative_role_management/#password-authentication) · [Сертификаты CloudNativePG](https://cloudnative-pg.io/docs/1.31/certificates/)
 
 Профиль получает HTTPS и IAM-материал из объектов площадки.
 
@@ -22,7 +24,7 @@ Kaname устанавливается отдельным релизом из с�
 
 Профиль накладывается поверх `deploy/values.prod.yaml` из чарта Kaname с аннотацией `distribution: standalone`. Укажите digest загруженного на узел образа с бинарями `kaname` и `kaname-migrator`.
 
-Штатный профиль отдельно передаёт мигратору DSN. Postrenderer Helm 4 дополняет Deployment томом с публичным `kaname-cnpg-ca/ca.crt` и монтирует его в `migrate` и `kaname-local`. Путь совпадает с обоими DSN. Переменная `HELM_PLUGINS` ограничивает использование плагина одним вызовом. [Postrenderer API Helm 4](https://helm.sh/docs/plugins/migrate/)
+Штатный профиль отдельно передаёт мигратору DSN. Postrenderer Helm 4 дополняет Deployment томом с публичным `kaname-postgres-ca/ca.crt` и монтирует его в `migrate` и `kaname-local`. Путь совпадает с обоими DSN. Переменная `HELM_PLUGINS` ограничивает использование плагина одним вызовом. [Postrenderer API Helm 4](https://helm.sh/docs/plugins/migrate/)
 
 ```bash
 HELM_PLUGINS="$KANAME_PREREQUISITES/plugins" helm template kaname-local "$KANAME_CHART" \
@@ -30,7 +32,7 @@ HELM_PLUGINS="$KANAME_PREREQUISITES/plugins" helm template kaname-local "$KANAME
   -f "$KANAME_CHART/values.prod.yaml" \
   -f "$KANAME_PREREQUISITES/values-cnpg-bootstrap.yaml" \
   --set-string image="$KANAME_IMAGE" \
-  --post-renderer kaname-cnpg-ca
+  --post-renderer kaname-postgres-ca
 ```
 
 Для чистого стенда используйте эти параметры при установке отдельного Helm-релиза Kaname. Bootstrap использует учётную запись владельца новой базы для первичного включения и регистрации. FULL использует отдельный runtime LOGIN и активную модель. Для FULL передайте [values-cnpg-full.yaml](values-cnpg-full.yaml) последним профилем и добавьте фактический Account нативной регистрации в `registrationAccountWriters.assignments` с полями `assignment_id`, `account_id` и `module: iori`. Перед включением FULL подтвердите публикацию каталога, узкий допуск и роли штатным `authority-bundle verify-full --publication`. Профили CNPG проверены офлайн при рендере. Нативная проверка `CheckRegistration` проходила на отдельном PostgreSQL 16.15.

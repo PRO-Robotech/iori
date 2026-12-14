@@ -4,12 +4,14 @@
 
 ## База и материалы установки
 
-На чистом стенде примените чарт с пустым списком `components`. Дождитесь `Ready` у `cluster/iori-control-postgres`. CNPG выпускает Secret `iori-control-postgres-app` для владельца `iori_migrate` и `iori-control-postgres-ca` с публичным CA. Подготовьте заранее Secret `iori-db-api-login` типа `kubernetes.io/basic-auth` с `username=iori_api` и отдельным паролем. CNPG назначит этому логину `iori_runtime`.
+На чистом стенде примените чарт с пустым списком `components`. Дождитесь `Ready` у `cluster/iori-postgres`. CNPG выпускает Secret `iori-postgres-app` для владельца `iori_migrate` и `iori-postgres-ca` с публичным CA. Подготовьте заранее Secret `iori-db-api-login` типа `kubernetes.io/basic-auth` с `username=iori_api` и отдельным паролем. CNPG назначит этому логину `iori_runtime`.
 
 ```bash
 helm upgrade --install iori deploy/iori --namespace iory-system --create-namespace
-kubectl -n iory-system wait --for=condition=Ready --timeout=5m cluster/iori-control-postgres
+kubectl -n iory-system wait --for=condition=Ready --timeout=5m cluster/iori-postgres
 ```
+
+Имя ресурса CNPG входит в имена его Services и PVC. Для действующего экземпляра с прежним именем сохраняйте текущий `postgresql.name` до переключения на проверенную копию базы. Обновляйте DSN и CA вместе с переключением.
 
 Соберите материалы под профили площадки. Для базы используйте TLS с `sslmode=verify-full` и DNS-имя её сервиса `-rw`. В `iori-migrate-material` поместите `dsn` для `iori_migrate` и `ca.crt`. В `iori-api-material` поместите конфигурацию из [инструкции API](../../docs/deployment/api.md), его DSN под `iori_api` и публичный CA. Привязки и JWT, ключи, сертификаты и конфигурации владельцев хранятся вне Helm values. Значения чартов содержат имена подготовленных Secrets.
 

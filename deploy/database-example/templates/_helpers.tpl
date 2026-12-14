@@ -15,7 +15,7 @@
 {{- end -}}
 
 {{- define "iori-database-example.name" -}}
-{{- printf "%s-pg" (trunc 40 .Release.Name | trimSuffix "-") -}}
+{{- printf "%s-postgres" (trunc 40 .Release.Name | trimSuffix "-") -}}
 {{- end -}}
 
 {{- define "iori-database-example.postgresCASecret" -}}

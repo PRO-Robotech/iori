@@ -28,19 +28,19 @@ authn:
   trustedForwarderSANs:
   - spiffe://kaname.local/ns/iory-system/sa/kacho-api-gateway
 db:
-  host: kaname-cnpg-rw.iory-system.svc
+  host: kaname-postgres-rw.iory-system.svc
   migrationDSNSecretKey: dsn
-  migrationDSNSecretName: kaname-cnpg-migration-dsn
+  migrationDSNSecretName: kaname-postgres-migration-dsn
   name: kaname
   passwordSecretKey: password
-  passwordSecretName: kaname-cnpg-app
+  passwordSecretName: kaname-postgres-app
   port: 5432
   user: kaname_migrator
 env:
   KANAME_AUTHN__BOOTSTRAP_MINT__ALLOWED_CLIENT_SANS: spiffe://kaname.local/ns/iory-system/sa/kacho-bootstrap-seeder
   KANAME_BOOTSTRAP_ROOT_EMAIL: local-operator@kaname-local.test
   KANAME_INTERACTIVE_CLIENT_AUDIENCE: https://iori-api.iory-system.svc.cluster.local
-  KANAME_REPOSITORY__POSTGRES__URL: postgres://kaname_migrator@kaname-cnpg-rw.iory-system.svc:5432/kaname?sslmode=verify-full&sslrootcert=%2Fetc%2Fkaname%2Fpostgres-ca%2Fca.crt
+  KANAME_REPOSITORY__POSTGRES__URL: postgres://kaname_migrator@kaname-postgres-rw.iory-system.svc:5432/kaname?sslmode=verify-full&sslrootcert=%2Fetc%2Fkaname%2Fpostgres-ca%2Fca.crt
 image: ''
 imagePullPolicy: Never
 inviteMail:

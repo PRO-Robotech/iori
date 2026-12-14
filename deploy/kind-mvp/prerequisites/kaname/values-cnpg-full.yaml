@@ -2,7 +2,7 @@ authorityProtocol:
   participation: participant
 db:
   user: kaname_runtime
-  passwordSecretName: kaname-cnpg-runtime-password
+  passwordSecretName: kaname-postgres-runtime-password
 registrationAccountWriters:
   retireClusterWriter: true
   assignments: []
@@ -18,8 +18,8 @@ env:
   KANAME_REPOSITORY__POSTGRES__ROLE_WRITER__MAX_CONNS: '4'
   KANAME_REPOSITORY__POSTGRES__ROLE_WRITER__PASSWORD_FROM_ENV: KANAME_ROLE_WRITER_PASSWORD
   KANAME_REPOSITORY__POSTGRES__ROLE_WRITER__USER: kaname_role_writer
-  KANAME_REPOSITORY__POSTGRES__URL: postgres://kaname_runtime@kaname-cnpg-rw.iory-system.svc:5432/kaname?sslmode=verify-full&sslrootcert=%2Fetc%2Fkaname%2Fpostgres-ca%2Fca.crt
+  KANAME_REPOSITORY__POSTGRES__URL: postgres://kaname_runtime@kaname-postgres-rw.iory-system.svc:5432/kaname?sslmode=verify-full&sslrootcert=%2Fetc%2Fkaname%2Fpostgres-ca%2Fca.crt
 secrets:
   KANAME_ROLE_WRITER_PASSWORD:
     secretKey: password
-    secretName: kaname-cnpg-writer-password
+    secretName: kaname-postgres-writer-password
