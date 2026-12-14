@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protojson"
@@ -53,8 +54,9 @@ const usage = `Usage:
   iori config update --config ID --expected-version N --values-file FILE [--intent-file PATH]
   iori secret delete --secret ID --expected-version N [--intent-file PATH]
   iori config delete --config ID --expected-version N [--intent-file PATH]
+  iori admin --help
 
-Commands accept --profile NAME and --output json.
+Standard commands accept --profile NAME and --output json.
 For protected Vault requests, set IORI_VAULT_TOKEN_FILE and IORI_VAULT_AUDIENCE.
 Set IORI_VAULT_CLIENT_ID if the Vault token uses a separate human OAuth client.`
 
@@ -73,12 +75,19 @@ type command struct {
 }
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	signals := []os.Signal{os.Interrupt}
+	if len(os.Args) > 1 && os.Args[1] == "admin" {
+		signals = append(signals, syscall.SIGTERM)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), signals...)
 	defer stop()
 	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "admin" {
+		return runAdmin(ctx, args[1:], stdout, stderr)
+	}
 	cmd, err := parseCommand(args)
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(stdout, usage)

@@ -49,6 +49,26 @@ const (
 	testReason = "incident_stop"
 )
 
+func TestAdminRoutesBothOperatorCommands(t *testing.T) {
+	for _, args := range [][]string{
+		{"admin", "--help"},
+		{"admin", "vault-intent", "close", "--help"},
+		{"admin", "database-qualification", "install", "--help"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := run(t.Context(), args, &stdout, &stderr); code != 0 || stderr.Len() != 0 ||
+			!strings.Contains(stdout.String(), "iori admin vault-intent close") ||
+			!strings.Contains(stdout.String(), "iori admin database-qualification install") {
+			t.Errorf("run(%v) = %d, stdout %q, stderr %q", args, code, stdout.String(), stderr.String())
+		}
+	}
+	var stderr bytes.Buffer
+	if code := run(t.Context(), []string{"admin", "database-qualification", "install"}, io.Discard, &stderr); code != 2 ||
+		!strings.Contains(stderr.String(), "requires --config and --evidence") {
+		t.Fatalf("missing qualification input = %d, stderr %q", code, stderr.String())
+	}
+}
+
 func TestCloseSendsOriginalCredentialAndReturnsTypedReceipt(t *testing.T) {
 	receipt := closeReceipt(t, testEnv)
 	var calls atomic.Int32
@@ -253,7 +273,7 @@ func closeCommand(t *testing.T, handler http.HandlerFunc) []string {
 		return path
 	}
 	return []string{
-		"vault-intent", "close", "--env", testEnv, "--intent", testIntent, "--reason", testReason,
+		"admin", "vault-intent", "close", "--env", testEnv, "--intent", testIntent, "--reason", testReason,
 		"--ticket", testTicket, "--idempotency-key", testKey, "--api-url", server.URL, "--peer-uri", testPeer,
 		"--ca-file", write("ca.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Certificate[0]})),
 		"--client-cert-file", write("cert.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: client.Certificate[0]})),

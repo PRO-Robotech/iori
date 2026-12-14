@@ -114,7 +114,7 @@ GOWORK=off go test -race -mod=readonly -count=1 ./internal/apiconfig ./internal/
 
 Из успешного прогона CI на `main` или pull request из того же репозитория скачайте `iori-components-linux-amd64-<SHA>-attempt-<N>` в разделе **Artifacts**. В браузере GitHub отдаёт ZIP с одним файлом `.tar.gz`. Команда `gh run download <RUN_ID> --repo PRO-Robotech/iori -n <ARTIFACT_NAME>` извлекает этот файл. Возьмите полный SHA Git и SHA-256 файла `.tar.gz` из сводки того же прогона. Для pull request это SHA проверенного GitHub merge commit. Архив CI подтверждает побайтовое совпадение двух сборок. Для установки также нужны подписанные материалы и утверждённая политика выпуска, описанные ниже.
 
-На Linux с Go `1.26.12` возьмите полный SHA исходной ревизии из записи сборки и откройте checkout этой ревизии. Нужны Git, Bash, GNU coreutils, tar и Python 3.11 или новее, а также доступ к тем же закреплённым зависимостям, что и при сборке контракта. Сборщик берёт файлы из Git-объекта и выдаёт четыре исполняемых файла для Linux amd64 (`bin/iori`, `bin/iori-admin`, `bin/iori-launch`, `bin/iori-runtime-guard`) и OCI layout для сервера `iori-api`, мигратора, портала, установщика launcher, webhook и владельцев эффектов. Пакет v21 также содержит OCI-образ `iori-vault-projection-owner` и SQL-контракт `contracts/vault-projection-journal.sql`. Полный инвентарь перечислен в `release.json`. Укажите ещё не существующий каталог назначения. [Сборка контракта](#1-собрать-и-проверить-контракт-локально) · [Установка узлового CRI guard](runtime-guard.md)
+На Linux с Go `1.26.12` возьмите полный SHA исходной ревизии из записи сборки и откройте checkout этой ревизии. Нужны Git, Bash, GNU coreutils, tar и Python 3.11 или новее, а также доступ к тем же закреплённым зависимостям, что и при сборке контракта. Сборщик берёт файлы из Git-объекта. В пакете v29 три исполняемых файла для Linux amd64 (`bin/iori`, `bin/iori-launch`, `bin/iori-runtime-guard`) и OCI layout для сервера `iori-api`, мигратора, портала, установщика launcher, webhook и владельцев эффектов. Пакет также содержит OCI-образ `iori-vault-projection-owner` и SQL-контракт `contracts/vault-projection-journal.sql`. Полный инвентарь перечислен в `release.json`. Укажите ещё не существующий каталог назначения. [Сборка контракта](#1-собрать-и-проверить-контракт-локально) · [Установка узлового CRI guard](runtime-guard.md)
 
 ```bash
 ./scripts/build-release-components.sh "$IORI_REVISION" "$IORI_BUNDLE"
@@ -1058,7 +1058,7 @@ python3 scripts/render-release-components.py vault-projection-reconcile \
 Запустите команду из закрытого контура. Передайте путь к актуальному access token исходного оператора и защищённый файл его закрытого ключа. `--peer-uri` содержит точный URI из сертификата отдельного слушателя.
 
 ```bash
-"$IORI_BUNDLE/bin/iori-admin" vault-intent close \
+"$IORI_BUNDLE/bin/iori" admin vault-intent close \
   --env "$ENVIRONMENT_ID" --intent "$INTENT_ID" --reason incident_stop \
   --ticket "$INCIDENT_ID" --idempotency-key "$CLOSE_KEY" \
   --api-url "$MAINTENANCE_ORIGIN" --peer-uri "$MAINTENANCE_PEER_URI" \

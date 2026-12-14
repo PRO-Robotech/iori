@@ -122,7 +122,7 @@ encoded as unpadded base64url Ed25519 keys. Run as the owner of the private
 approval directory. The native writer mounts the directory read-only.
 
 ```bash
-iori-admin database-qualification install \
+iori admin database-qualification install \
   --config /etc/iori/qualification/installer.json \
   --evidence /run/iori/qualification/signed-order-approval.json
 ```

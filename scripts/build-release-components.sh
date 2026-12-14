@@ -66,7 +66,7 @@ fi
 
 (
     cd -- "$source_dir"
-    for component in iori iori-admin iori-launch iori-portal iori-migrate iori-registry-owner iori-wal-owner \
+    for component in iori iori-launch iori-portal iori-migrate iori-registry-owner iori-wal-owner \
         iori-vault-role-owner iori-workload-readback iori-launch-admission iori-workload-plan-owner \
         iori-workload-effect-owner iori-job-effect-owner iori-api iori-placement-owner iori-retired-route-owner \
         iori-route-effect-owner iori-runtime-guard iori-vault-route iori-workload-delivery-owner \

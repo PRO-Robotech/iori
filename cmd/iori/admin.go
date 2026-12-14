@@ -13,9 +13,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protojson"
@@ -26,11 +23,11 @@ import (
 )
 
 const (
-	usage = `Usage:
-  iori-admin vault-intent close --env ID --intent ID --reason CODE --ticket ID --idempotency-key KEY
+	adminUsage = `Usage:
+  iori admin vault-intent close --env ID --intent ID --reason CODE --ticket ID --idempotency-key KEY
     --api-url HTTPS_ORIGIN --peer-uri SPIFFE_URI --ca-file PATH
     --client-cert-file PATH --client-key-file PATH --token-file PATH
-  iori-admin database-qualification install --config PATH --evidence PATH
+  iori admin database-qualification install --config PATH --evidence PATH
 
 Reasons: initiator_unavailable, outcome_unverifiable, incident_stop.`
 
@@ -42,24 +39,18 @@ Reasons: initiator_unavailable, outcome_unverifiable, incident_stop.`
 	maxKeyFileSize  = 64 << 10
 )
 
-type options struct {
+type vaultIntentCloseOptions struct {
 	input                                              ioriclient.VaultIntentCloseInput
 	origin, peer, caFile, certFile, keyFile, tokenFile string
 }
 
-func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
-}
-
-func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+func runAdmin(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) != 0 && args[0] == "database-qualification" {
 		return runDatabaseQualification(ctx, args[1:], stdout, stderr)
 	}
-	opts, err := parseOptions(args)
+	opts, err := parseVaultIntentCloseOptions(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(stdout, usage)
+		fmt.Fprintln(stdout, adminUsage)
 		return 0
 	}
 	if err != nil {
@@ -128,13 +119,13 @@ func unknownOutcome(ctx context.Context, stderr io.Writer) int {
 	return 10
 }
 
-func parseOptions(args []string) (options, error) {
-	var opts options
+func parseVaultIntentCloseOptions(args []string) (vaultIntentCloseOptions, error) {
+	var opts vaultIntentCloseOptions
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 		return opts, flag.ErrHelp
 	}
 	if len(args) < 2 || args[0] != "vault-intent" || args[1] != "close" {
-		return opts, errors.New("expected iori-admin vault-intent close")
+		return opts, errors.New("expected iori admin vault-intent close")
 	}
 	flags := flag.NewFlagSet("vault-intent close", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -153,12 +144,12 @@ func parseOptions(args []string) (options, error) {
 		return opts, err
 	} else if err != nil || flags.NArg() != 0 || opts.origin == "" || opts.peer == "" ||
 		opts.caFile == "" || opts.certFile == "" || opts.keyFile == "" || opts.tokenFile == "" {
-		return opts, errors.New("invalid iori-admin arguments. See iori-admin --help.")
+		return opts, errors.New("invalid iori admin arguments. See iori admin --help.")
 	}
 	return opts, nil
 }
 
-func (opts options) client() (*ownerhttp.Client, error) {
+func (opts vaultIntentCloseOptions) client() (*ownerhttp.Client, error) {
 	ca, err := trustedfile.Read(opts.caFile, maxCertFileSize, false)
 	if err != nil {
 		return nil, errors.New("cannot read the trusted Iori maintenance CA file")

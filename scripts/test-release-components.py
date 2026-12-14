@@ -83,6 +83,7 @@ V21_COMPONENTS = (*V19_COMPONENTS, VAULT_PROJECTION_OWNER)
 V22_COMPONENTS = (*V21_COMPONENTS, WORKLOAD_PROFILE_OWNER)
 V23_COMPONENTS = (*V22_COMPONENTS, KANAME_HISTORY_OWNER)
 V25_COMPONENTS = (*V23_COMPONENTS, CONTROLLER)
+V29_COMPONENTS = tuple(name for name in V25_COMPONENTS if name != ADMIN)
 
 
 class ReleaseComponentsTest(unittest.TestCase):
@@ -97,7 +98,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         (self.bundle / "evidence").mkdir(parents=True)
         (self.bundle / "contracts").mkdir()
         (self.bundle / "contracts/iori.pb").write_bytes(b"fixture descriptor\n")
-        for name in V25_COMPONENTS:
+        for name in V29_COMPONENTS:
             if name == LAUNCH_INIT:
                 continue
             (binaries / name).write_text(f"fixture executable for {name}\n", encoding="ascii")
@@ -143,7 +144,27 @@ class ReleaseComponentsTest(unittest.TestCase):
             contract = self.metadata["contracts"].pop(name)
             (self.bundle / contract["path"]).unlink()
 
+    def downgrade_to_v28(self):
+        admin = self.bundle / ADMIN_PATH
+        admin.write_text(f"fixture executable for {ADMIN}\n", encoding="ascii")
+        admin.chmod(0o755)
+        build_info = self.bundle / f"evidence/{ADMIN}.go-version-m.txt"
+        build_info.write_text("fixture build info\n", encoding="ascii")
+        build_info.chmod(0o644)
+        self.metadata["components"][ADMIN] = {
+            "path": ADMIN_PATH,
+            "sha256": hashlib.sha256(admin.read_bytes()).hexdigest(),
+            "buildInfo": {
+                "path": build_info.relative_to(self.bundle).as_posix(),
+                "sha256": hashlib.sha256(build_info.read_bytes()).hexdigest(),
+            },
+        }
+        self.metadata["version"] = 28
+        self.update_bundle()
+
     def downgrade_to_v27(self):
+        if ADMIN not in self.metadata["components"]:
+            self.downgrade_to_v28()
         assets = self.metadata["siteAssets"]
         for name in list(assets):
             if name.startswith("deploy/observability/"):
@@ -743,6 +764,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn(f"release evidence does not match bundle: {name}", self.verify().stderr)
 
     def test_v28_preserves_observability_assets_and_executable_modes(self):
+        self.downgrade_to_v28()
         self.assertEqual(self.metadata["version"], 28)
         self.assertEqual(set(self.metadata["components"]), set(V25_COMPONENTS))
         assets = self.metadata["siteAssets"]
@@ -771,7 +793,30 @@ class ReleaseComponentsTest(unittest.TestCase):
         result = self.render("controller", "--secret", "controller-material", "--state-claim", "controller-journal")
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_v29_requires_the_unified_cli_inventory(self):
+        self.assertEqual(self.metadata["version"], 29)
+        self.assertEqual(set(self.metadata["components"]), set(V29_COMPONENTS))
+        self.assertEqual({path.name for path in (self.bundle / "bin").iterdir()}, {"iori", LAUNCH, RUNTIME_GUARD})
+        self.assertFalse((self.bundle / f"evidence/{ADMIN}.go-version-m.txt").exists())
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.render().returncode, 0)
+
+        self.metadata["version"] = 28
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+
+        self.downgrade_to_v28()
+        self.metadata["version"] = 29
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render().stderr)
+        del self.metadata["components"][ADMIN]
+        self.update_bundle()
+        self.assertIn("unexpected native binary inventory", self.verify().stderr)
+
     def test_v28_rejects_missing_receipt_changed_bytes_and_nonexecutable_postrenderer(self):
+        self.downgrade_to_v28()
         name = "deploy/observability/render-envoy.py"
         renderer = self.bundle / name
         self.assertEqual(renderer.stat().st_mode & 0o777, 0o755)
@@ -1345,7 +1390,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (29, "28", 28.0, True):
+        for version in (30, "29", 29.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -2350,7 +2395,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component(V25_COMPONENTS)
 
     def test_v28_signed_evidence_requires_controller_sbom_and_provenance(self):
+        self.downgrade_to_v28()
         self.assert_signed_evidence_requires_component(V25_COMPONENTS)
+
+    def test_v29_signed_evidence_requires_the_unified_cli_inventory(self):
+        self.assert_signed_evidence_requires_component(V29_COMPONENTS)
 
     def assert_provenance_binds_image_name_and_manifest_digest(self, component, other_name, other_digest):
         verify_statement = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["verify_statement"]
@@ -2522,7 +2571,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_build_scans_every_component(V23_COMPONENTS)
 
     def test_v25_sbom_build_scans_controller_and_preexisting_components(self):
+        self.downgrade_to_v25()
         self.assert_sbom_build_scans_every_component(V25_COMPONENTS)
+
+    def test_v29_sbom_build_scans_the_unified_cli_inventory(self):
+        self.assert_sbom_build_scans_every_component(V29_COMPONENTS)
 
     def assert_sbom_reconciles_go_target_under_image_subject(self, component, command):
         generate = runpy.run_path(str(SCRIPTS / "build-release-sbom.py"))["generate"]

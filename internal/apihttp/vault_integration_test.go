@@ -902,9 +902,12 @@ func TestW3VaultHTTPS(t *testing.T) {
 		}
 		callClose("INC-244").fail(t, http.StatusConflict, codes.Aborted, "IDEMPOTENCY_CONFLICT")
 		t.Run("admin_cli_replay", func(t *testing.T) {
-			binary := os.Getenv("IORI_ADMIN_BIN")
+			binary := os.Getenv("IORI_CLI_BIN")
 			if binary == "" {
-				t.Skip("set IORI_ADMIN_BIN to the built operator CLI")
+				t.Skip("set IORI_CLI_BIN to the absolute path of the compiled Iori CLI")
+			}
+			if !filepath.IsAbs(binary) {
+				t.Fatal("IORI_CLI_BIN must be absolute")
 			}
 			dir, err := os.MkdirTemp("/tmp", "iori-d5-admin-test.")
 			if err != nil {
@@ -927,7 +930,7 @@ func TestW3VaultHTTPS(t *testing.T) {
 			cert := write("operator.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: clientCert.Certificate[0]}))
 			private := write("operator.key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}))
 			token := write("access-token", []byte(fixtureToken+"\n"))
-			command := exec.CommandContext(t.Context(), binary, "vault-intent", "close",
+			command := exec.CommandContext(t.Context(), binary, "admin", "vault-intent", "close",
 				"--env", fixtureEnvironment, "--intent", intentID, "--reason", "incident_stop", "--ticket", "INC-243",
 				"--idempotency-key", "w3-vault-maintenance-close", "--api-url", server.URL,
 				"--peer-uri", "spiffe://fixture.iori/services/maintenance", "--ca-file", ca,

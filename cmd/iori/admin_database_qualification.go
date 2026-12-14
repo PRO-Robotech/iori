@@ -15,7 +15,7 @@ import (
 
 func runDatabaseQualification(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 || args[0] != "install" {
-		fmt.Fprintln(stderr, "expected iori-admin database-qualification install")
+		fmt.Fprintln(stderr, "expected iori admin database-qualification install")
 		return 2
 	}
 	flags := flag.NewFlagSet("database-qualification install", flag.ContinueOnError)
@@ -23,7 +23,7 @@ func runDatabaseQualification(ctx context.Context, args []string, stdout, stderr
 	configPath := flags.String("config", "", "trusted installer configuration")
 	evidencePath := flags.String("evidence", "", "signed qualification artifact")
 	if err := flags.Parse(args[1:]); errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(stdout, usage)
+		fmt.Fprintln(stdout, adminUsage)
 		return 0
 	} else if err != nil || flags.NArg() != 0 || *configPath == "" || *evidencePath == "" {
 		fmt.Fprintln(stderr, "database-qualification install requires --config and --evidence")
