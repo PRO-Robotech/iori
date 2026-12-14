@@ -197,7 +197,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v31(self):
-        if self.metadata["version"] == 33:
+        if "deploy/project-build/job.yaml" in self.metadata["siteAssets"]:
             self.downgrade_to_v32()
         self.restore_oci_component(LAUNCH_ADMISSION)
         for name in V32_DEPLOYMENT_ASSETS:
