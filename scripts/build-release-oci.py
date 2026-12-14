@@ -31,7 +31,7 @@ WORKLOAD_PROFILE_OWNER = "iori-workload-profile-owner"
 CONTROLLER = "iori-controller"
 IMAGE_COMPONENTS = (
     "iori-portal", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
-    "iori-launch-admission", "iori-workload-plan-owner", "iori-workload-effect-owner", "iori-job-effect-owner",
+    "iori-workload-plan-owner", "iori-workload-effect-owner", "iori-job-effect-owner",
 )
 # Keep the site asset paths and executable modes in sync with verify-release-components.py.
 SITE_ASSETS = (
@@ -52,6 +52,8 @@ SITE_ASSETS = (
     "deploy/envoy-gateway/values.schema.json",
     "deploy/envoy-gateway/values.yaml",
     "docs/deployment/project-file.md",
+    "docs/deployment/kubernetes-readback.md",
+    "docs/deployment/launcher-admission.md",
     "deploy/observability/Chart.yaml",
     "deploy/observability/README.md",
     "deploy/observability/config/edge.vrl",
@@ -244,7 +246,7 @@ def main():
     if not protobuf.is_file() or protobuf.stat().st_size == 0:
         raise ValueError("Expected the generated Iori protobuf descriptor")
     write_json(bundle / "release.json", {
-        "version": 31,
+        "version": 32,
         "artifact": "iori-release-components",
         "sourceRevision": revision,
         "goVersion": go_version,

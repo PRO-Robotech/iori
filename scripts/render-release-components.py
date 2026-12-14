@@ -25,6 +25,7 @@ VAULT_ROUTE = "iori-vault-route"
 VAULT_PROJECTION_OWNER = "iori-vault-projection-owner"
 WORKLOAD_DELIVERY_OWNER = "iori-workload-delivery-owner"
 LAUNCH_ADMISSION = "iori-launch-admission"
+KUBERNETES_READBACK = "iori-kubernetes-readback"
 WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
 WORKLOAD_PROFILE_OWNER = "iori-workload-profile-owner"
 WAL_OWNER = "iori-wal-owner"
@@ -61,6 +62,8 @@ AUTHORITY_MODES = {
     "kaname-history-owner": "kaname-history",
 }
 V30_IMAGES = (V29_IMAGES - ADAPTER_COMPONENTS) | {ADAPTER}
+V31_IMAGES = V30_IMAGES - {KANAME_HISTORY_OWNER}
+V32_IMAGES = V31_IMAGES - {LAUNCH_ADMISSION}
 RENDERABLE_IMAGES = {
     1: {"iori-portal", "iori-migrate"},
     2: {"iori-portal", "iori-migrate", "iori-registry-owner"},
@@ -92,7 +95,8 @@ RENDERABLE_IMAGES = {
     28: V25_IMAGES,
     29: V29_IMAGES,
     30: V30_IMAGES,
-    31: V30_IMAGES - {KANAME_HISTORY_OWNER},
+    31: V31_IMAGES,
+    32: V32_IMAGES,
 }
 V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
 V17_NATIVE_COMPONENTS = V7_NATIVE_COMPONENTS | {"iori-runtime-guard"}
@@ -108,6 +112,7 @@ NATIVE_COMPONENTS = {
     29: V17_NATIVE_COMPONENTS - {"iori-admin"},
     30: V17_NATIVE_COMPONENTS - {"iori-admin"},
     31: V17_NATIVE_COMPONENTS - {"iori-admin"},
+    32: V17_NATIVE_COMPONENTS - {"iori-admin"},
 }
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"
@@ -151,6 +156,8 @@ JOB_EFFECT_OWNER_MOUNT = "/var/run/iori/job-effect-owner"
 EFFECT_OWNER_TOKEN = "kubernetes-token"
 EFFECT_OWNER_PORTS = (("reader", 8443, 8443), ("controller", 9443, 9443))
 LAUNCH_ADMISSION_MOUNT = "/var/run/iori/launch-admission"
+KUBERNETES_READBACK_MOUNT = "/var/run/iori/kubernetes"
+KUBERNETES_IDENTITY_MOUNT = "/var/run/iori/kubernetes-identity"
 
 
 def checked_name(value, pattern, maximum, description):
@@ -165,6 +172,10 @@ def namespace_name(value):
 
 def secret_name(value):
     return checked_name(value, DNS_SUBDOMAIN, 253, "a DNS subdomain for the Secret name")
+
+
+def token_audience(value):
+    return checked_name(value, r"[\x21-\x7e]+", 1024, "a nonempty token audience without whitespace")
 
 
 def service_name(value, maximum=63):
@@ -246,16 +257,20 @@ def release_image(path, component, minimum_version=1):
         expected.add("iori-launch-init")
     if not isinstance(components, dict) or set(components) != expected:
         raise ValueError("unexpected release components")
+    if version < minimum_version:
+        raise ValueError(f"service requires component release metadata version {minimum_version} or later")
     if component == "iori-migrate" and version >= 29:
         component = API
     if component in ADAPTER_COMPONENTS and version >= 30:
         component = ADAPTER
     if component == KANAME_HISTORY_OWNER and version >= 31:
         component = WAL_OWNER
+    if component == LAUNCH_ADMISSION and version >= 32:
+        component = CONTROLLER
+    if component == KUBERNETES_READBACK and version >= 32:
+        component = ADAPTER
     if component not in images:
         raise ValueError(f"{component} is absent from component release metadata version {version}")
-    if version < minimum_version:
-        raise ValueError(f"service requires component release metadata version {minimum_version} or later")
 
     revision = release["sourceRevision"]
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
@@ -425,6 +440,50 @@ def private_mtls_service(args, revision, digest, *, config_option="--config", se
 
 def kaname_history_owner(args, revision, digest):
     return private_mtls_service(args, revision, digest, secret_keys=KANAME_HISTORY_OWNER_MATERIAL)
+
+
+def kubernetes_readback(args, revision, digest):
+    resources = private_mtls_service(args, revision, digest)
+    deployment = next(item for item in resources["items"] if item["kind"] == "Deployment")
+    pod = deployment["spec"]["template"]["spec"]
+    pod["volumes"].append({"name": "kubernetes-identity", "projected": {
+        "defaultMode": 0o440,
+        "sources": [{"serviceAccountToken": {
+            "audience": args.kubernetes_token_audience,
+            "expirationSeconds": 600,
+            "path": "token",
+        }}],
+    }})
+    pod["containers"][0]["volumeMounts"].append({
+        "name": "kubernetes-identity", "mountPath": KUBERNETES_IDENTITY_MOUNT, "readOnly": True,
+    })
+
+    api_version = "rbac.authorization.k8s.io/v1"
+    subject = {"kind": "ServiceAccount", "name": args.name, "namespace": args.namespace}
+    # The delimiter cannot appear in either name, so different installations cannot share a binding.
+    role_name = f"{args.name}.{args.namespace}.iori-readback"
+    namespace_rules = [
+        {"apiGroups": [""], "resources": ["serviceaccounts"], "verbs": ["get"],
+         "resourceNames": [args.workload_service_account]},
+        {"apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["get"],
+         "resourceNames": [args.workload_deployment]},
+        {"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]},
+        {"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["list"]},
+    ]
+    for scope, role, binding, rules in (
+        ({}, "ClusterRole", "ClusterRoleBinding", [
+            {"apiGroups": [""], "resources": ["namespaces"], "verbs": ["get"],
+             "resourceNames": [args.workload_namespace]},
+        ]),
+        ({"namespace": args.workload_namespace}, "Role", "RoleBinding", namespace_rules),
+    ):
+        metadata = {"name": role_name, **scope}
+        resources["items"].extend([
+            {"apiVersion": api_version, "kind": role, "metadata": metadata, "rules": rules},
+            {"apiVersion": api_version, "kind": binding, "metadata": metadata, "subjects": [subject],
+             "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": role, "name": role_name}},
+        ])
+    return resources
 
 
 def assignment_controller(args, revision, digest):
@@ -684,7 +743,10 @@ def job_effect_owner(args, revision, digest):
 
 
 def launch_admission(args, revision, digest):
-    return https_service(args, revision, digest, replicas=2, rolling_update=True)
+    resources = https_service(args, revision, digest, replicas=2, rolling_update=True)
+    if args.image_mode == "admission":
+        resources["items"][0]["spec"]["template"]["spec"]["enableServiceLinks"] = False
+    return resources
 
 
 def wal_owner(args, revision, digest):
@@ -935,6 +997,15 @@ def main():
     admission_parser = subparsers.add_parser("launch-admission", help="render the private launcher admission Deployment and Service")
     admission_parser.add_argument("--name", type=service_name, default=LAUNCH_ADMISSION)
     admission_parser.set_defaults(service_type="ClusterIP", mount=LAUNCH_ADMISSION_MOUNT, config_file="launch-admission.json")
+    readback_parser = subparsers.add_parser("kubernetes-readback", help="render the slot's read-only Kubernetes adapter and RBAC")
+    readback_parser.add_argument("--name", type=service_name, default=KUBERNETES_READBACK)
+    readback_parser.add_argument("--workload-namespace", type=namespace_name, required=True)
+    readback_parser.add_argument("--workload-service-account", type=namespace_name, required=True)
+    readback_parser.add_argument("--workload-deployment", type=namespace_name, required=True)
+    readback_parser.add_argument("--kubernetes-token-audience", type=token_audience, required=True)
+    readback_parser.add_argument("--peer", type=network_peer, action="append", required=True)
+    readback_parser.set_defaults(service_type="ClusterIP", mount=KUBERNETES_READBACK_MOUNT,
+                                 config_file="config.json", minimum_release_version=32)
     migrate_parser = subparsers.add_parser("migrate", help="render the database migration Job")
     migrate_parser.add_argument("--attempt", type=attempt_name, help="name a separate Job for this migration attempt")
     for subparser, component, render in (
@@ -960,6 +1031,7 @@ def main():
         (sampler_parser, "iori-workload-readback", routed_workload_sampler),
         (job_effect_parser, JOB_EFFECT_OWNER, job_effect_owner),
         (admission_parser, LAUNCH_ADMISSION, launch_admission),
+        (readback_parser, KUBERNETES_READBACK, kubernetes_readback),
         (migrate_parser, "iori-migrate", migrate),
     ):
         subparser.add_argument("--release", type=Path, required=True)
@@ -991,6 +1063,8 @@ def main():
         args.image_mode = ADAPTER_MODES.get(args.operation) if args.release_version >= 30 else None
         if args.release_version >= 31:
             args.image_mode = AUTHORITY_MODES.get(args.operation, args.image_mode)
+        if args.release_version >= 32 and args.operation in ("launch-admission", "kubernetes-readback"):
+            args.image_mode = {"launch-admission": "admission", "kubernetes-readback": "kubernetes"}[args.operation]
         if args.image_mode == "openbao-workload":
             args.config_option = "--config"
     except (OSError, ValueError, KeyError, TypeError) as error:

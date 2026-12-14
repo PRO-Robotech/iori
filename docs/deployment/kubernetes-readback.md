@@ -4,6 +4,26 @@
 
 Конфигурация версии 1 закрепляет `installationId`, `targetId`, таймаут до `3s`, адрес и TLS-материалы в `listener.listen`, а также `kubernetes.origin`, `caFile` и абсолютный `tokenFile`. В `slot` укажите точные `accountId`, `projectId`, `applicationId`, `environmentId`, `componentId`, `clusterId`, `namespaceUid`, `serviceAccountUid`, `deploymentName`, `deploymentUid` и `selectorLabels`. Имя namespace равно ID аккаунта, имя ServiceAccount приклада равно ID приложения. В качестве Kubernetes-учётных данных адаптера используйте отдельный проецируемый токен с аудиторией kube-apiserver. Выдайте адаптеру `get` для закреплённых Namespace, ServiceAccount и Deployment и `list` для ReplicaSet и Pod в этом namespace.
 
+## Установка из пакета v32
+
+Опубликуйте OCI-образ `iori-adapter` из проверенного пакета с сохранением digest. В `config.json` задайте адрес listener `0.0.0.0:8443`, путь `/var/run/iori/kubernetes-identity/token` для `kubernetes.tokenFile` и пути к доверенным материалам под `/var/run/iori/kubernetes`. Укажите DNS-имя Service в SAN сертификата адаптера. Включите в сертификат отдельный URI удостоверения. Параметр `--peer` указывает точный namespace и метку Pod Iori API для входящей NetworkPolicy. Подставьте те же имена Namespace, ServiceAccount и Deployment, которые закреплены в конфигурации слота.
+
+```bash
+kubectl -n "$IORI_NAMESPACE" create secret generic "$IORI_READBACK_SECRET" \
+  --from-file=config.json --from-file=tls.crt --from-file=tls.key \
+  --from-file=iori-api-ca.crt --from-file=kubernetes-ca.crt
+python3 scripts/render-release-components.py kubernetes-readback --release "$IORI_BUNDLE/release.json" \
+  --namespace "$IORI_NAMESPACE" --name "$IORI_READBACK_NAME" --secret "$IORI_READBACK_SECRET" \
+  --image-repository "$IORI_ADAPTER_REPOSITORY" --peer "$IORI_NAMESPACE:app.kubernetes.io/name=iori-api" \
+  --workload-namespace "$IORI_ACCOUNT_ID" --workload-service-account "$IORI_APPLICATION_ID" \
+  --workload-deployment "$IORI_DEPLOYMENT" --kubernetes-token-audience "$KUBERNETES_TOKEN_AUDIENCE" \
+  > kubernetes-readback-k8s.json
+kubectl apply -f kubernetes-readback-k8s.json
+kubectl -n "$IORI_NAMESPACE" rollout status "deployment/$IORI_READBACK_NAME" --timeout=2m
+```
+
+Рендерер устанавливает отдельный ServiceAccount, Service, NetworkPolicy, одноимённые Deployment и пары RBAC. В namespace аккаунта RBAC разрешает `list` для Pod и ReplicaSet, а сам адаптер отбирает их по меткам и владельцу. Проверяйте доступ с выданной идентичностью адаптера, включая отказ чтения Secret и доступа к соседнему namespace. При переводе слота в другой аккаунт удалите прежние RoleBinding и Role в старом namespace, чтобы отозвать выданное там право `list`.
+
 Приватный запрос `POST /v1/kubernetes/deployment:observe` содержит `version: 1`, полную область `scope`, `generation`, `revision`, `replicas`, `commandMarker`, `launchPlanDigest`, `profileDigest` и точную `manifestReference` выбранной платформы OCI. Область равна закреплённой установке, цели, аккаунту, проекту, приложению, окружению, компоненту и кластеру. Адрес кластера и имена читаемых объектов берутся из доверенной конфигурации процесса.
 
 Адаптер проверяет UID Namespace, ServiceAccount, Deployment и ReplicaSet, актуальность наблюдаемой Kubernetes-генерации, принадлежность Pod и метки утверждённого плана. Для каждого Ready Pod он сверяет образ шаблона, статус контейнера и точную ссылку на манифест в `imageID`. Неоднозначный `imageID`, например одиночный SHA образа из runtime, оставляет наблюдение неподтверждённым. Подпись и происхождение проверяются в Kyverno при admission, а ссылку выбранной платформы подтверждает Registry. Ответ содержит время наблюдения, UID, `resourceVersion` и признаки Ready. Недоступность, несовпадение или изменение когорты при повторном чтении возвращает 503.

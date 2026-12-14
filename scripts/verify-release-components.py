@@ -56,6 +56,7 @@ V30_IMAGES = (ADAPTER, *(
     name for name in V29_IMAGES if name not in {"iori-registry-owner", VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER}
 ))
 V31_IMAGES = tuple(name for name in V30_IMAGES if name != KANAME_HISTORY_OWNER)
+V32_IMAGES = tuple(name for name in V31_IMAGES if name != LAUNCH_ADMISSION)
 IMAGES = {
     1: ("iori-portal", "iori-migrate"),
     2: ("iori-portal", "iori-migrate", "iori-registry-owner"),
@@ -88,6 +89,7 @@ IMAGES = {
     29: V29_IMAGES,
     30: V30_IMAGES,
     31: V31_IMAGES,
+    32: V32_IMAGES,
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -103,6 +105,7 @@ NATIVE_COMPONENTS = {
     29: ("iori", "iori-launch", "iori-runtime-guard"),
     30: ("iori", "iori-launch", "iori-runtime-guard"),
     31: ("iori", "iori-launch", "iori-runtime-guard"),
+    32: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -171,6 +174,7 @@ V28_SITE_EXECUTABLES = {
 }
 V29_SITE_EXECUTABLES = {"scripts/build-project-image.sh", "scripts/publish-project-image.sh"}
 V29_ADMISSION_ASSETS = {"deploy/kyverno-admission/README.md", "deploy/kyverno-admission/policy.yaml"} | V29_SITE_EXECUTABLES
+V32_DEPLOYMENT_ASSETS = {"docs/deployment/kubernetes-readback.md", "docs/deployment/launcher-admission.md"}
 
 
 def require(condition, message):
@@ -298,12 +302,14 @@ def verify_site_assets(root, assets, checksums, version):
     expected = V24_SITE_ASSETS | V28_OBSERVABILITY_ASSETS if version >= 28 else V24_SITE_ASSETS
     if version >= 29:
         expected |= V29_ADMISSION_ASSETS
+    if version >= 32:
+        expected |= V32_DEPLOYMENT_ASSETS
     require(isinstance(assets, dict) and set(assets) == expected, "unexpected release site asset inventory")
     for name, entry in assets.items():
         require(isinstance(entry, dict) and set(entry) == {"path", "sha256"},
                 f"unexpected release site asset metadata: {name}")
         verify_evidence(entry, name, checksums)
-        if name in V28_OBSERVABILITY_ASSETS or name in V29_ADMISSION_ASSETS:
+        if name in V28_OBSERVABILITY_ASSETS or name in V29_ADMISSION_ASSETS or name in V32_DEPLOYMENT_ASSETS:
             mode = 0o755 if name in V28_SITE_EXECUTABLES or name in V29_SITE_EXECUTABLES else 0o644
             require(stat.S_IMODE((root / name).stat().st_mode) == mode, f"invalid site asset mode: {name}")
 

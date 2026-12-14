@@ -1,6 +1,6 @@
 # Допуск запуска и доставки значений
 
-Владелец площадки устанавливает из пакета `iori-launch-admission`. Kubernetes вызывает его по mTLS. Для прямой доставки webhook добавляет init-контейнер по утверждённому профилю и проверяет итоговый Pod. Для лабораторного JWT login он нормализует монтирования после Vault Injector v1.7.6. До включения webhook ограничьте создание и изменение управляемых workload учётными записями внешнего контроллера и настройте независимый допуск D6. Он подтверждает происхождение Pod, активное назначение, профиль ревизии и точный шаблон запуска. [Прямая доставка](../product/production/vault-contract.md#прямая-доставка-значений-в-pod) · [Контракт workload](../product/production/vault-contract.md#план-запуска-процесса)
+Начиная с пакета v32 владелец площадки устанавливает webhook `iori-launch-admission` как отдельный Deployment и ServiceAccount, запуская образ `iori-controller` в режиме `admission`. Kubernetes вызывает его по mTLS. Для прямой доставки webhook добавляет init-контейнер по утверждённому профилю и проверяет итоговый Pod. Для лабораторного JWT login он нормализует монтирования после Vault Injector v1.7.6. До включения webhook ограничьте создание и изменение управляемых workload учётными записями внешнего контроллера и настройте независимый допуск D6. Он подтверждает происхождение Pod, активное назначение, профиль ревизии и точный шаблон запуска. [Прямая доставка](../product/production/vault-contract.md#прямая-доставка-значений-в-pod) · [Контракт workload](../product/production/vault-contract.md#план-запуска-процесса)
 
 ## Установить сервис
 
@@ -28,13 +28,13 @@
 
 ```bash
 skopeo copy --preserve-digests \
-  "oci:$IORI_BUNDLE/oci/iori-launch-admission:iori-launch-admission" \
-  "docker://$IORI_ADMISSION_REPOSITORY:$IORI_REVISION"
+  "oci:$IORI_BUNDLE/oci/iori-controller:iori-controller" \
+  "docker://$IORI_CONTROLLER_REPOSITORY:$IORI_REVISION"
 kubectl -n "$IORI_NAMESPACE" create secret generic iori-launch-admission-material \
   --from-file=launch-admission.json --from-file=tls.crt \
   --from-file=tls.key --from-file=apiserver-ca.crt
 python3 scripts/render-release-components.py launch-admission --release "$IORI_BUNDLE/release.json" \
-  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_ADMISSION_REPOSITORY" > launch-admission-k8s.json
+  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_CONTROLLER_REPOSITORY" > launch-admission-k8s.json
 kubectl apply -f launch-admission-k8s.json
 kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-launch-admission --timeout=2m
 ```

@@ -89,6 +89,8 @@ ADAPTER = "iori-adapter"
 LEGACY_ADAPTERS = ("iori-registry-owner", VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER)
 V30_COMPONENTS = tuple(name for name in V29_COMPONENTS if name not in LEGACY_ADAPTERS) + (ADAPTER,)
 V31_COMPONENTS = tuple(name for name in V30_COMPONENTS if name != KANAME_HISTORY_OWNER)
+V32_COMPONENTS = tuple(name for name in V31_COMPONENTS if name != LAUNCH_ADMISSION)
+V32_DEPLOYMENT_ASSETS = ("docs/deployment/kubernetes-readback.md", "docs/deployment/launcher-admission.md")
 V29_SITE_ASSETS = {
     "deploy/kyverno-admission/README.md": 0o644,
     "deploy/kyverno-admission/policy.yaml": 0o644,
@@ -109,7 +111,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         (self.bundle / "evidence").mkdir(parents=True)
         (self.bundle / "contracts").mkdir()
         (self.bundle / "contracts/iori.pb").write_bytes(b"fixture descriptor\n")
-        for name in V31_COMPONENTS:
+        for name in V32_COMPONENTS:
             if name == LAUNCH_INIT:
                 continue
             (binaries / name).write_text(f"fixture executable for {name}\n", encoding="ascii")
@@ -135,6 +137,8 @@ class ReleaseComponentsTest(unittest.TestCase):
             repository = ADAPTER
         if type(version) is int and version >= 31 and operation in ("wal-owner", "kaname-history-owner"):
             repository = WAL_OWNER
+        if type(version) is int and version >= 32:
+            repository = {"launch-admission": CONTROLLER, "kubernetes-readback": ADAPTER}.get(operation, repository)
         return self.run_script("render-release-components.py", operation, "--release", self.release,
                                "--namespace", "platform", "--image-repository", f"registry.example/{repository}", *options)
 
@@ -178,7 +182,17 @@ class ReleaseComponentsTest(unittest.TestCase):
         component["buildInfo"] = builder["evidence"](self.bundle, build_info)
         self.metadata["components"][name] = component
 
+    def downgrade_to_v31(self):
+        self.restore_oci_component(LAUNCH_ADMISSION)
+        for name in V32_DEPLOYMENT_ASSETS:
+            del self.metadata["siteAssets"][name]
+            (self.bundle / name).unlink()
+        self.metadata["version"] = 31
+        self.update_bundle()
+
     def downgrade_to_v30(self):
+        if self.metadata["version"] >= 32:
+            self.downgrade_to_v31()
         self.restore_oci_component(KANAME_HISTORY_OWNER, ("--help",))
         self.metadata["version"] = 30
         self.update_bundle()
@@ -965,6 +979,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected release components", self.render("registry-owner").stderr)
 
     def test_v31_uses_one_authority_digest_for_two_independent_installations(self):
+        self.downgrade_to_v31()
         result = self.verify()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.metadata["version"], 31)
@@ -1013,6 +1028,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertEqual(rendered[operation], previous)
 
     def test_v31_rejects_the_old_history_image_and_nonstandard_authority_runtime(self):
+        self.downgrade_to_v31()
         self.assert_rejects_changed_runtime_after_rehashing_oci_graph(WAL_OWNER, invalid_arg="kaname-history")
         self.restore_oci_component(KANAME_HISTORY_OWNER, ("--help",))
         self.update_bundle()
@@ -1595,7 +1611,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (32, "31", 31.0, True):
+        for version in (33, "32", 32.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -2232,6 +2248,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
 
     def test_launch_admission_renders_private_digest_pinned_service_and_rolling_deployment(self):
+        self.downgrade_to_v31()
         result = self.render("launch-admission")
         self.assertEqual(result.returncode, 0, result.stderr)
         deployment, service = json.loads(result.stdout)["items"]
@@ -2259,6 +2276,111 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(container["args"], ["--config", f"{mount}/launch-admission.json"])
         self.assertEqual(container["volumeMounts"], [{"name": "material", "mountPath": mount, "readOnly": True}])
         self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
+
+    def test_v32_renders_admission_from_controller_with_separate_runtime_identity(self):
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.metadata["version"], 32)
+        self.assertEqual(set(self.metadata["components"]), set(V32_COMPONENTS))
+        self.assertFalse((self.bundle / "oci" / LAUNCH_ADMISSION).exists())
+        for name in V32_DEPLOYMENT_ASSETS:
+            self.assertEqual((self.bundle / name).read_bytes(), (SCRIPTS.parent / name).read_bytes())
+        result = self.render("launch-admission")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deployment, service, identity = json.loads(result.stdout)["items"]
+        self.assertEqual([value["kind"] for value in (deployment, service, identity)],
+                         ["Deployment", "Service", "ServiceAccount"])
+        self.assertEqual(service["spec"]["type"], "ClusterIP")
+        self.assertEqual(service["spec"]["selector"], deployment["spec"]["selector"]["matchLabels"])
+        self.assertEqual(identity["metadata"]["name"], LAUNCH_ADMISSION)
+        self.assertFalse(identity["automountServiceAccountToken"])
+        pod = deployment["spec"]["template"]["spec"]
+        self.assertEqual(pod["serviceAccountName"], LAUNCH_ADMISSION)
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertEqual(pod["volumes"], [{"name": "material", "secret": {
+            "secretName": f"{LAUNCH_ADMISSION}-material", "defaultMode": 0o440,
+        }}])
+        container, = pod["containers"]
+        digest = self.metadata["components"][CONTROLLER]["digest"]
+        self.assertEqual(container["image"], f"registry.example/{CONTROLLER}@{digest}")
+        self.assertEqual(container["args"], ["admission", "--config", "/var/run/iori/launch-admission/launch-admission.json"])
+
+        result = self.render("controller", "--state-claim", "reconcile-state", "--secret", "reconcile-material")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        controller = json.loads(result.stdout)
+        self.assertEqual(controller["kind"], "Deployment")
+        pod = controller["spec"]["template"]["spec"]
+        container, = pod["containers"]
+        self.assertEqual(container["image"], f"registry.example/{CONTROLLER}@{digest}")
+        self.assertEqual(container["args"], ["--config", "/var/run/iori/controller/config.json"])
+        self.assertNotIn("ports", container)
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertEqual(pod["volumes"][-1]["persistentVolumeClaim"], {"claimName": "reconcile-state"})
+
+    def test_v32_kubernetes_readback_has_private_listener_and_minimal_kubernetes_rbac(self):
+        options = (
+            "--name", "readback-a", "--secret", "readback-a-material", "--workload-namespace", "account-a",
+            "--workload-service-account", "application-a", "--workload-deployment", "web-a",
+            "--kubernetes-token-audience", "kube-api", "--peer", "platform:app=iori-api",
+        )
+        result = self.render("kubernetes-readback", *options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        items = json.loads(result.stdout)["items"]
+        resources = {item["kind"]: item for item in items}
+        self.assertEqual(len(items), 8)
+        self.assertEqual(set(resources), {
+            "Deployment", "Service", "ServiceAccount", "NetworkPolicy", "Role", "RoleBinding",
+            "ClusterRole", "ClusterRoleBinding",
+        })
+        self.assertEqual(resources["Service"]["spec"]["type"], "ClusterIP")
+        policy = resources["NetworkPolicy"]["spec"]
+        self.assertEqual(policy["podSelector"], resources["Deployment"]["spec"]["selector"])
+        self.assertEqual(policy["ingress"], [{"ports": [{"port": 8443, "protocol": "TCP"}], "from": [{
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "platform"}},
+            "podSelector": {"matchLabels": {"app": "iori-api"}},
+        }]}])
+        self.assertEqual(resources["ServiceAccount"]["metadata"]["name"], "readback-a")
+        self.assertFalse(resources["ServiceAccount"]["automountServiceAccountToken"])
+        pod = resources["Deployment"]["spec"]["template"]["spec"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertFalse(pod["enableServiceLinks"])
+        self.assertEqual(pod["serviceAccountName"], "readback-a")
+        self.assertEqual(pod["volumes"], [
+            {"name": "material", "projected": {
+                "defaultMode": 0o440, "sources": [{"secret": {"name": "readback-a-material"}}],
+            }},
+            {"name": "kubernetes-identity", "projected": {"defaultMode": 0o440, "sources": [
+                {"serviceAccountToken": {"audience": "kube-api", "expirationSeconds": 600, "path": "token"}},
+            ]}},
+        ])
+        container, = pod["containers"]
+        digest = self.metadata["components"][ADAPTER]["digest"]
+        self.assertEqual(container["image"], f"registry.example/{ADAPTER}@{digest}")
+        self.assertEqual(container["args"], ["kubernetes", "--config", "/var/run/iori/kubernetes/config.json"])
+        self.assertEqual(container["volumeMounts"][-1], {
+            "name": "kubernetes-identity", "mountPath": "/var/run/iori/kubernetes-identity", "readOnly": True,
+        })
+
+        role_name = "readback-a.platform.iori-readback"
+        self.assertEqual(resources["ClusterRole"]["metadata"], {"name": role_name})
+        self.assertEqual(resources["ClusterRole"]["rules"], [
+            {"apiGroups": [""], "resources": ["namespaces"], "verbs": ["get"], "resourceNames": ["account-a"]},
+        ])
+        self.assertEqual(resources["Role"]["metadata"], {"name": role_name, "namespace": "account-a"})
+        self.assertEqual(resources["Role"]["rules"], [
+            {"apiGroups": [""], "resources": ["serviceaccounts"], "verbs": ["get"], "resourceNames": ["application-a"]},
+            {"apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["get"], "resourceNames": ["web-a"]},
+            {"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]},
+            {"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["list"]},
+        ])
+        for role in ("ClusterRole", "Role"):
+            binding = resources[f"{role}Binding"]
+            self.assertEqual(binding["metadata"], resources[role]["metadata"])
+            self.assertEqual(binding["roleRef"], {"apiGroup": "rbac.authorization.k8s.io", "kind": role, "name": role_name})
+            self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": "readback-a", "namespace": "platform"}])
+        self.assertEqual(self.render("kubernetes-readback", *options[:-2]).returncode, 2)
+        self.downgrade_to_v31()
+        self.assertIn("requires component release metadata version 32", self.render("kubernetes-readback", *options).stderr)
 
     def assert_workload_services(self, operation, component, other_port="publisher"):
         result = self.render(operation)
@@ -2615,8 +2737,13 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component(V30_COMPONENTS)
 
     def test_v31_signed_evidence_requires_the_shared_authority(self):
+        self.downgrade_to_v31()
         components = tuple(name for name in V31_COMPONENTS if name != WAL_OWNER)
         self.assert_signed_evidence_requires_component((*components, WAL_OWNER))
+
+    def test_v32_signed_evidence_requires_the_shared_controller(self):
+        components = tuple(name for name in V32_COMPONENTS if name != CONTROLLER)
+        self.assert_signed_evidence_requires_component((*components, CONTROLLER))
 
     def assert_provenance_binds_image_name_and_manifest_digest(self, component, other_name, other_digest):
         verify_statement = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["verify_statement"]
@@ -2800,7 +2927,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_build_scans_every_component(V30_COMPONENTS)
 
     def test_v31_sbom_build_scans_the_shared_authority(self):
+        self.downgrade_to_v31()
         self.assert_sbom_build_scans_every_component(V31_COMPONENTS)
+
+    def test_v32_sbom_build_scans_the_shared_controller(self):
+        self.assert_sbom_build_scans_every_component(V32_COMPONENTS)
 
     def assert_sbom_reconciles_go_target_under_image_subject(self, component, command):
         generate = runpy.run_path(str(SCRIPTS / "build-release-sbom.py"))["generate"]

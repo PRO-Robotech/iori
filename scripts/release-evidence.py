@@ -49,6 +49,7 @@ V25_COMPONENTS = V23_COMPONENTS | {"iori-controller"}
 V29_COMPONENTS = V25_COMPONENTS - {"iori-admin", "iori-migrate"}
 V30_COMPONENTS = (V29_COMPONENTS - {"iori-registry-owner", "iori-vault-route", "iori-workload-delivery-owner"}) | {"iori-adapter"}
 V31_COMPONENTS = V30_COMPONENTS - {"iori-kaname-history-owner"}
+V32_COMPONENTS = V31_COMPONENTS - {"iori-launch-admission"}
 COMPONENTS = {
     2: V2_COMPONENTS, 3: V3_COMPONENTS, 4: V4_COMPONENTS, 5: V5_COMPONENTS,
     6: V6_COMPONENTS, 7: V7_COMPONENTS, 8: V8_COMPONENTS, 9: V9_COMPONENTS,
@@ -58,6 +59,7 @@ COMPONENTS = {
     21: V21_COMPONENTS, 22: V22_COMPONENTS, 23: V23_COMPONENTS, 24: V23_COMPONENTS, 25: V25_COMPONENTS,
     26: V25_COMPONENTS, 27: V25_COMPONENTS, 28: V25_COMPONENTS, 29: V29_COMPONENTS, 30: V30_COMPONENTS,
     31: V31_COMPONENTS,
+    32: V32_COMPONENTS,
 }
 NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch", "iori-runtime-guard"}
 POLICY_FIELDS = {
