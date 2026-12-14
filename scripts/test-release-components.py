@@ -1917,14 +1917,14 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(json.loads(default.stdout)["items"][0]["spec"]["ingress"], [])
         rendered = self.render(*options, "--peer", "control:app.kubernetes.io/name=iori-api")
         self.assertEqual(rendered.returncode, 0, rendered.stderr)
-        policy, deployment, service = json.loads(rendered.stdout)["items"]
-        self.assertEqual([item["kind"] for item in (policy, deployment, service)],
-                         ["NetworkPolicy", "Deployment", "Service"])
+        policy, deployment, service, service_account = json.loads(rendered.stdout)["items"]
+        self.assertEqual([item["kind"] for item in (policy, deployment, service, service_account)],
+                         ["NetworkPolicy", "Deployment", "Service", "ServiceAccount"])
         pod = deployment["spec"]["template"]["spec"]
         container, = pod["containers"]
-        digest = self.metadata["components"][VAULT_ROUTE]["digest"]
-        self.assertEqual(container["image"], f"registry.example/{VAULT_ROUTE}@{digest}")
-        self.assertEqual(container["args"], ["--config", f"{VAULT_ROUTE_MOUNT}/config.json"])
+        digest = self.metadata["components"][ADAPTER]["digest"]
+        self.assertEqual(container["image"], f"registry.example/{ADAPTER}@{digest}")
+        self.assertEqual(container["args"], ["openbao-user", "--config", f"{VAULT_ROUTE_MOUNT}/config.json"])
         self.assertEqual(container["volumeMounts"], [
             {"name": "material", "mountPath": VAULT_ROUTE_MOUNT, "readOnly": True},
         ])
@@ -1932,6 +1932,8 @@ class ReleaseComponentsTest(unittest.TestCase):
             "defaultMode": 0o440, "sources": [{"secret": {"name": "vault-route-material-v1"}}],
         }}])
         self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertEqual(pod["serviceAccountName"], service_account["metadata"]["name"])
+        self.assertFalse(service_account["automountServiceAccountToken"])
         self.assertFalse(pod["enableServiceLinks"])
         self.assertEqual(container["readinessProbe"]["tcpSocket"], {"port": "https"})
         self.assertEqual(service["spec"]["type"], "ClusterIP")
