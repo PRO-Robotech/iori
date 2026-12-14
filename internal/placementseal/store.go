@@ -33,6 +33,19 @@ type Store struct {
 
 // Open проверяет каждое соединение с выделенной базой владельца размещения.
 func Open(ctx context.Context, db *pgxpool.Config, wal store.WALAuthority) (*Store, error) {
+	return open(ctx, db, wal, "")
+}
+
+// OpenForDatabase also checks the operator-approved logical database on the
+// serving primary. WAL confirmation alone does not identify a logical database.
+func OpenForDatabase(ctx context.Context, db *pgxpool.Config, wal store.WALAuthority, expectedDatabase string) (*Store, error) {
+	if db == nil || db.ConnConfig == nil || expectedDatabase == "" || db.ConnConfig.Database != expectedDatabase {
+		return nil, errPlacementStore
+	}
+	return open(ctx, db, wal, expectedDatabase)
+}
+
+func open(ctx context.Context, db *pgxpool.Config, wal store.WALAuthority, expectedDatabase string) (*Store, error) {
 	if db == nil || wal == nil {
 		return nil, errPlacementStore
 	}
@@ -58,7 +71,7 @@ func Open(ctx context.Context, db *pgxpool.Config, wal store.WALAuthority) (*Sto
 				return err
 			}
 		}
-		return checkAdmission(ctx, conn)
+		return checkAdmission(ctx, conn, expectedDatabase)
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, db)
 	if err != nil {
@@ -73,7 +86,7 @@ func Open(ctx context.Context, db *pgxpool.Config, wal store.WALAuthority) (*Sto
 
 func (s *Store) Close() { s.pool.Close() }
 
-func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
+func checkAdmission(ctx context.Context, conn *pgx.Conn, expectedDatabase string) error {
 	const query = `SELECT current_user = session_user AND login.rolcanlogin
 		AND NOT runtime.rolcanlogin
 		AND pg_catalog.pg_has_role(session_user, runtime.oid, 'USAGE')
@@ -114,9 +127,10 @@ func checkAdmission(ctx context.Context, conn *pgx.Conn) error {
 	JOIN pg_catalog.pg_namespace AS schema ON schema.oid = bindings.relnamespace
 	WHERE login.rolname = session_user AND runtime.rolname = 'iori_placement_runtime'
 		AND database.datname = pg_catalog.current_database()
+		AND ($1::text = '' OR database.datname::text = $1::text)
 		AND schema.nspname = 'iori_placement' AND bindings.relname = 'bindings'`
 	var allowed bool
-	if err := conn.QueryRow(ctx, query).Scan(&allowed); err != nil || !allowed {
+	if err := conn.QueryRow(ctx, query, expectedDatabase).Scan(&allowed); err != nil || !allowed {
 		return errPlacementStore
 	}
 	return nil

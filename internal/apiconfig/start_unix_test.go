@@ -68,18 +68,31 @@ func TestInstalledRuntimeConfiguration(t *testing.T) {
 	if err := decodeStrictJSON([]byte(`{"platforms":["linux/amd64"],"trustedBuild":null}`), &profile, "registry profile"); err == nil {
 		t.Fatal("trustedBuild accepted null")
 	}
-	if evidence, planner, err := config.LoadEffectAuthorities(); err != nil || evidence == nil || planner == nil {
+	if evidence, planner, err := config.LoadEffectAuthorities(t.Context()); err != nil || evidence == nil || planner == nil {
 		t.Fatalf("installed effect authorities = %v", err)
 	}
 	withoutProof := config
 	withoutProof.Runtime.AssignmentProof.Keys = nil
-	if _, _, err := withoutProof.LoadEffectAuthorities(); err == nil || !strings.Contains(err.Error(), "configure assignment planner") {
+	if _, _, err := withoutProof.LoadEffectAuthorities(t.Context()); err == nil || !strings.Contains(err.Error(), "configure assignment planner") {
 		t.Fatalf("startup with no provable planner targets = %v", err)
 	}
 	sharedOwner := config
 	sharedOwner.Platform.Placement.Owner.PeerURI = config.Platform.Evidence.Owners["workloads"].PeerURI
-	if _, _, err := sharedOwner.LoadEffectAuthorities(); err == nil || !strings.Contains(err.Error(), "distinct owner identities") {
+	if _, _, err := sharedOwner.LoadEffectAuthorities(t.Context()); err == nil || !strings.Contains(err.Error(), "distinct owner identities") {
 		t.Fatalf("startup with overlapping placement and effect peers = %v", err)
+	}
+	fixed := config
+	fixed.Platform.Placement.Fixed = &FixedPlacementConfig{ReaderURI: "spiffe://test/iori/placement"}
+	if _, _, err := fixed.LoadEffectAuthorities(t.Context()); err == nil || !strings.Contains(err.Error(), "exactly one placement authority") {
+		t.Fatalf("startup with both fixed and legacy placement = %v", err)
+	}
+	fixed.Platform.Placement.Owner = ReadOwner{}
+	if _, _, err := fixed.LoadEffectAuthorities(t.Context()); err == nil || !strings.Contains(err.Error(), "approved database name") {
+		t.Fatalf("fixed placement started without the API database pin: %v", err)
+	}
+	fixed.Platform.Placement.Fixed.DatabaseName = "iori_placement"
+	if _, _, err := fixed.LoadEffectAuthorities(t.Context()); err == nil || !strings.Contains(err.Error(), "could not read trusted placement policy") {
+		t.Fatalf("fixed placement started without its pinned policy: %v", err)
 	}
 	if _, _, err := OpenRuntime(t.Context(), withoutPlatformField(t, path, "placement"), InstalledAuthorities{}); err == nil || !strings.Contains(err.Error(), "placement owner") {
 		t.Fatalf("startup without a placement authority = %v", err)

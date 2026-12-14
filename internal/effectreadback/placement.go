@@ -19,10 +19,12 @@ import (
 
 const placementPath = "/v1/resolve-read-targets"
 
-// PlacementClient resolves exact status selectors through the installed owner.
+type placementPost func(context.Context, []byte) ([]byte, error)
+
+// PlacementClient resolves exact status selectors through the configured placement authority.
 type PlacementClient struct {
 	installation string
-	owner        *ownerhttp.Client
+	post         placementPost
 }
 
 var _ TargetResolver = (*PlacementClient)(nil)
@@ -75,11 +77,11 @@ func NewPlacement(installation string, config ownerhttp.Config) (*PlacementClien
 	if err != nil {
 		return nil, err
 	}
-	return &PlacementClient{installation: installation, owner: owner}, nil
+	return &PlacementClient{installation: installation, post: owner.Post}, nil
 }
 
 func (c *PlacementClient) ResolveReadTargets(ctx context.Context, request statusevidence.ReadRequest) ([]TargetSelection, error) {
-	if c == nil || c.owner == nil || ctx.Err() != nil {
+	if c == nil || c.post == nil || ctx.Err() != nil {
 		return nil, errUnresolvedTarget
 	}
 	scope, err := newWireScope(c.installation, request.Scope)
@@ -131,7 +133,7 @@ func (c *PlacementClient) ResolveReadTargets(ctx context.Context, request status
 	if err != nil {
 		return nil, errMalformedEvidence
 	}
-	raw, err := c.owner.Post(ctx, payload)
+	raw, err := c.post(ctx, payload)
 	if err != nil {
 		return nil, errUnresolvedTarget
 	}

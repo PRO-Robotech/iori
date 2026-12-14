@@ -59,6 +59,18 @@ func newTestPlacementSealer() testPlacementSealer {
 
 func fixedOwnerFixture(t *testing.T) (ownerhttp.Config, transportTestCA, statusevidence.ReadRequest) {
 	t.Helper()
+	profiles, request := fixedOwnerInputs(t)
+	handler, err := NewPlacementOwner(t.Context(), placementTestInstallation, 0, profiles, newTestPlacementSealer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca := newTransportTestCA(t)
+	config := placementOwnerConfig(t, ca, handler.ServeHTTP)
+	return config, ca, request
+}
+
+func fixedOwnerInputs(t *testing.T) ([]FixedPlacementProfile, statusevidence.ReadRequest) {
+	t.Helper()
 	targets := []store.FenceTarget{{Kind: "workloads", TargetID: "workloads-a"}, {Kind: "workloads", TargetID: "workloads-b"}}
 	scope := testReadScope(t, targets)
 	scope.AssignmentGeneration = 1
@@ -67,7 +79,7 @@ func fixedOwnerFixture(t *testing.T) (ownerhttp.Config, transportTestCA, statuse
 		ApplicationID: scope.Address.ApplicationID, EnvironmentID: scope.Address.EnvironmentID}
 	otherAddress := address
 	otherAddress.EnvironmentID = "ien-00000000000000002"
-	handler, err := NewPlacementOwner(t.Context(), placementTestInstallation, 0, []FixedPlacementProfile{
+	profiles := []FixedPlacementProfile{
 		{Address: address, Readers: []string{fixedOwnerReader}, Controllers: []string{fixedOwnerController},
 			Targets: targets, WorkloadTargetID: "workloads-a", RetiredWorkloads: []FixedPlacementRetiredWorkload{{
 				ComponentID: "worker", ComponentKind: "worker", RemovedAtRevision: "2", SnapshotID: "removed-worker",
@@ -77,17 +89,68 @@ func fixedOwnerFixture(t *testing.T) (ownerhttp.Config, transportTestCA, statuse
 			}}},
 		{Address: otherAddress, Readers: []string{fixedOtherReader}, Controllers: []string{fixedOwnerController},
 			Targets: targets, WorkloadTargetID: "workloads-a"},
-	}, newTestPlacementSealer())
-	if err != nil {
-		t.Fatal(err)
 	}
-	ca := newTransportTestCA(t)
-	config := placementOwnerConfig(t, ca, handler.ServeHTTP)
 	items := []statusevidence.ReadItem{
 		{ID: "item-a", Kind: statusevidence.KindInstances, ComponentID: "web", InstanceIDs: []string{"pod-a"},
 			ObservedAt: time.Date(2026, time.December, 5, 10, 0, 0, 0, time.UTC)},
 	}
-	return config, ca, statusevidence.ReadRequest{Scope: scope, ProtectedTargets: targets, Items: items}
+	return profiles, statusevidence.ReadRequest{Scope: scope, ProtectedTargets: targets, Items: items}
+}
+
+func TestLocalFixedPlacementUsesSealedScope(t *testing.T) {
+	profiles, request := fixedOwnerInputs(t)
+	cfg := LocalPlacementConfig{InstallationID: placementTestInstallation, ReaderURI: fixedOwnerReader,
+		Profiles: profiles, Catalogue: request.ProtectedTargets}
+	ctx := t.Context()
+	seal := newTestPlacementSealer()
+	if resolver, planner, err := NewLocalPlacement(ctx, cfg, nil); err == nil || resolver != nil || planner != nil {
+		t.Fatalf("local placement started without its seal: %v %v %v", resolver, planner, err)
+	}
+	resolver, planner, err := NewLocalPlacement(ctx, cfg, seal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := service.AssignmentPlanQuery{Address: request.Scope.Address, ControllerSubjectID: fixedOwnerController, Generation: 1}
+	plan, err := planner.PlanAssignment(ctx, query)
+	if err != nil || plan.Outdated || !slices.Equal(plan.Targets, request.ProtectedTargets) {
+		t.Fatalf("initial local assignment = %+v, %v", plan, err)
+	}
+	rows, err := resolver.ResolveReadTargets(ctx, request)
+	if err != nil || !slices.Equal(rows, []TargetSelection{{ItemID: request.Items[0].ID, Target: plan.Targets[0]}}) {
+		t.Fatalf("local read targets = %+v, %v", rows, err)
+	}
+	for _, other := range []store.Address{
+		{AccountID: "foreign", ProjectID: query.Address.ProjectID, ApplicationID: query.Address.ApplicationID, EnvironmentID: query.Address.EnvironmentID},
+		{AccountID: query.Address.AccountID, ProjectID: "foreign", ApplicationID: query.Address.ApplicationID, EnvironmentID: query.Address.EnvironmentID},
+		{AccountID: query.Address.AccountID, ProjectID: query.Address.ProjectID, ApplicationID: "iap-00000000000000002", EnvironmentID: query.Address.EnvironmentID},
+		store.Address(profiles[1].Address),
+	} {
+		foreignRead, foreignPlan := request, query
+		foreignRead.Scope.Address, foreignPlan.Address = other, other
+		if rows, err := resolver.ResolveReadTargets(ctx, foreignRead); err == nil || len(rows) != 0 {
+			t.Fatalf("local resolver exposed %v: %+v, %v", other, rows, err)
+		}
+		if _, err := planner.PlanAssignment(ctx, foreignPlan); err == nil {
+			t.Fatalf("local planner exposed %v", other)
+		}
+	}
+	retired := request
+	retired.Items = []statusevidence.ReadItem{{ID: "retired", Kind: statusevidence.KindRetiredWorkload,
+		ComponentID: "worker", ComponentKind: "worker", SnapshotID: "removed-worker", RemovedAtRevision: 2}}
+	if rows, err := resolver.ResolveReadTargets(ctx, retired); err != nil || len(rows) != 1 ||
+		rows[0].Target != plan.Targets[1] || rows[0].CoverageDigest == "" {
+		t.Fatalf("local historical target = %+v, %v", rows, err)
+	}
+	retired.Scope.SpecRevision++
+	if rows, err := resolver.ResolveReadTargets(ctx, retired); err == nil || len(rows) != 0 {
+		t.Fatalf("local history resolved under a different revision: %+v, %v", rows, err)
+	}
+	remapped := cfg
+	remapped.Profiles = slices.Clone(cfg.Profiles)
+	remapped.Profiles[0].WorkloadTargetID = "workloads-b"
+	if resolver, planner, err := NewLocalPlacement(ctx, remapped, seal); err == nil || resolver != nil || planner != nil {
+		t.Fatalf("local placement remapped sealed topology: %v %v %v", resolver, planner, err)
+	}
 }
 
 func TestNewPlacementOwnerRequiresSeal(t *testing.T) {

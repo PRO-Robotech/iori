@@ -33,6 +33,14 @@ type PlacementSealer interface {
 // NewPlacementOwner закрепляет топологию перед запуском планирования и чтения размещения.
 // Слушатель должен требовать и проверять клиентские сертификаты.
 func NewPlacementOwner(ctx context.Context, installation string, timeout time.Duration, profiles []FixedPlacementProfile, seal PlacementSealer) (http.Handler, error) {
+	owner, err := newPlacementOwner(ctx, installation, timeout, profiles, seal)
+	if err != nil {
+		return nil, err
+	}
+	return owner, nil
+}
+
+func newPlacementOwner(ctx context.Context, installation string, timeout time.Duration, profiles []FixedPlacementProfile, seal PlacementSealer) (*placementOwner, error) {
 	if timeout == 0 {
 		timeout = 2 * time.Second
 	}
@@ -97,6 +105,17 @@ func (o *placementOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	encoded, status := o.reply(ctx, path, peer, body)
+	if status != http.StatusOK {
+		writePlacementError(w, status)
+		return
+	}
+	_ = responseControl.SetWriteDeadline(deadline)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_, _ = w.Write(encoded)
+}
+
+func (o *placementOwner) reply(ctx context.Context, path, peer string, body []byte) ([]byte, int) {
 	var reply any
 	var status int
 	if path == assignmentPlanPath {
@@ -105,21 +124,16 @@ func (o *placementOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reply, status = o.resolve(ctx, peer, body)
 	}
 	if status != http.StatusOK {
-		writePlacementError(w, status)
-		return
+		return nil, status
 	}
 	encoded, err := json.Marshal(reply)
 	if err != nil || ctx.Err() != nil {
-		writePlacementError(w, http.StatusServiceUnavailable)
-		return
+		return nil, http.StatusServiceUnavailable
 	}
 	if len(encoded) > maxOwnerBodyBytes {
-		writePlacementError(w, http.StatusRequestEntityTooLarge)
-		return
+		return nil, http.StatusRequestEntityTooLarge
 	}
-	_ = responseControl.SetWriteDeadline(deadline)
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_, _ = w.Write(encoded)
+	return encoded, http.StatusOK
 }
 
 func placementOwnerPeer(r *http.Request) string {

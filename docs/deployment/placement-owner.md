@@ -1,5 +1,43 @@
 # Владелец размещения Iori
 
+## Фиксированная карта в API
+
+Для установки, в которой только Iori API планирует назначения и разрешает цели наблюдения, включите `platform.placement.fixed` и опустите `platform.placement.owner`. Этот режим использует закреплённый `policy.json` из того же контракта размещения. `readerUri` задаёт установленную роль самого API и проверяется по `readers` точного адреса Environment. Клиентские запросы продолжают проходить штатный HTTP или приватный gRPC допуск Iori. API передаёт проверенную цель действующему владельцу наблюдения без дополнительного входящего метода.
+
+```json
+{
+  "timeout": "2s",
+  "fixed": {
+    "policyFile": "/var/run/iori/placement/policy.json",
+    "policySha256": "<sha256 точных байтов policy.json>",
+    "readerUri": "spiffe://site.example/iori/placement",
+    "databaseName": "iori_placement",
+    "database": {
+      "dsnFile": "/var/run/iori/placement/postgres-dsn",
+      "caFile": "/var/run/iori/placement/postgres-ca.crt"
+    },
+    "wal": {
+      "timeout": "2s",
+      "owner": {
+        "origin": "https://placement-wal.example",
+        "peerUri": "spiffe://site.example/placement/wal",
+        "tls": {
+          "certificateFile": "/var/run/iori/placement/wal-client.crt",
+          "keyFile": "/var/run/iori/placement/wal-client.key",
+          "caFile": "/var/run/iori/placement/wal-ca.crt"
+        }
+      }
+    }
+  }
+}
+```
+
+Смонтируйте материалы размещения в отдельный read-only том API. Подключите выделенный PostgreSQL login с `iori_placement_runtime` и отдельным WAL-допуском. Укажите утверждённое имя базы в `databaseName`. При переносе ранее установленной карты загрузите тот же закреплённый файл и ту же базу привязок. Каждая реплика API сверяет `databaseName` с DSN и с фактической базой каждого нового PostgreSQL-сеанса. До обслуживания реплика закрепляет неизменяемые факты и получает подтверждение удалённого WAL. Исторические селекторы сохраняют прежние области и идентификаторы снимков. Переназначение существующей цели требует отдельного перехода с покрытием прежних и новых владельцев.
+
+Если `iori-route-effect-owner` использует `pool.placement`, оставьте для него отдельный слушатель `iori-placement-owner` с прежним mTLS и той же базой привязок. Такой владелец использует собственный клиентский сертификат для точечного read-back. Вывести отдельный процесс можно после перевода этого потребителя на другой проверенный источник точной цели.
+
+## Отдельный mTLS-владелец
+
 `iori-placement-owner` обслуживает два внутренних метода Iori по mTLS. `/v1/plan-assignment` возвращает полный набор защищаемых целей окружения. `/v1/resolve-read-targets` выбирает владельца для каждого наблюдения по точному селектору. Процесс читает закреплённый профиль площадки. Контроллер использует приватное API Iori и применяет изменения через владельцев эффектов. [Контракт размещения](../product/production/platform-adapters.md#d6-пакетный-read-back)
 
 ## Границы фиксированного контура

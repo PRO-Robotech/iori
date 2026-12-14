@@ -125,7 +125,7 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure WAL authority: %w", err)
 	}
-	evidence, planner, err := config.LoadEffectAuthorities()
+	evidence, planner, err := config.LoadEffectAuthorities(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure effect evidence: %w", err)
 	}

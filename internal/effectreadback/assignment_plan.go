@@ -28,10 +28,10 @@ const assignmentPlanPath = "/v1/plan-assignment"
 
 var errAssignmentPlan = errors.New("effect assignment plan is unavailable")
 
-// AssignmentPlanner obtains the inventory from the installed placement owner.
+// AssignmentPlanner checks the inventory from the configured placement authority.
 type AssignmentPlanner struct {
 	installation string
-	owner        *ownerhttp.Client
+	post         placementPost
 	catalogue    map[store.FenceTarget]struct{}
 }
 
@@ -129,10 +129,12 @@ func NewAssignmentPlanner(installation string, config ownerhttp.Config, catalogu
 	if config.Timeout == 0 {
 		config.Timeout = 2 * time.Second
 	}
-	targets, ok := store.SortedFenceTargets(catalogue)
-	if !wireIDPattern.MatchString(installation) || config.Timeout < 0 || config.Timeout > 3*time.Second ||
-		!ok || len(targets) == 0 {
+	if !wireIDPattern.MatchString(installation) || config.Timeout < 0 || config.Timeout > 3*time.Second {
 		return nil, errors.New("invalid effect assignment planner configuration")
+	}
+	installed, err := assignmentTargetCatalogue(catalogue)
+	if err != nil {
+		return nil, err
 	}
 	config.Path = assignmentPlanPath
 	config.RequestLimit, config.ResponseLimit = maxOwnerBodyBytes, maxOwnerBodyBytes
@@ -140,15 +142,23 @@ func NewAssignmentPlanner(installation string, config ownerhttp.Config, catalogu
 	if err != nil {
 		return nil, err
 	}
+	return &AssignmentPlanner{installation: installation, post: owner.Post, catalogue: installed}, nil
+}
+
+func assignmentTargetCatalogue(catalogue []store.FenceTarget) (map[store.FenceTarget]struct{}, error) {
+	targets, ok := store.SortedFenceTargets(catalogue)
+	if !ok || len(targets) == 0 {
+		return nil, errors.New("invalid effect assignment planner configuration")
+	}
 	installed := make(map[store.FenceTarget]struct{}, len(targets))
 	for _, target := range targets {
 		installed[target] = struct{}{}
 	}
-	return &AssignmentPlanner{installation: installation, owner: owner, catalogue: installed}, nil
+	return installed, nil
 }
 
 func (c *AssignmentPlanner) PlanAssignment(ctx context.Context, query service.AssignmentPlanQuery) (service.AssignmentPlan, error) {
-	if c == nil || c.owner == nil || ctx.Err() != nil {
+	if c == nil || c.post == nil || ctx.Err() != nil {
 		return service.AssignmentPlan{}, errAssignmentPlan
 	}
 	scope, ok := assignmentScope(c.installation, query)
@@ -176,7 +186,7 @@ func (c *AssignmentPlanner) PlanAssignment(ctx context.Context, query service.As
 	if err != nil {
 		return service.AssignmentPlan{}, errAssignmentPlan
 	}
-	raw, err := c.owner.Post(ctx, payload)
+	raw, err := c.post(ctx, payload)
 	if err != nil {
 		return service.AssignmentPlan{}, errAssignmentPlan
 	}

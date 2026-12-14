@@ -19,6 +19,26 @@ import (
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
+func TestOpenForDatabaseRejectsAnUnpinnedDSN(t *testing.T) {
+	cfg, err := pgxpool.ParseConfig("host=127.0.0.1 dbname=other sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attempts atomic.Int32
+	cfg.BeforeConnect = func(context.Context, *pgx.ConnConfig) error {
+		attempts.Add(1)
+		return errors.New("unexpected PostgreSQL connection")
+	}
+	for _, expected := range []string{"", "approved"} {
+		if opened, err := OpenForDatabase(t.Context(), cfg, &fixtureWAL{}, expected); err == nil || opened != nil {
+			t.Fatalf("opened a DSN not matching database %q: %v", expected, err)
+		}
+	}
+	if attempts.Load() != 0 {
+		t.Fatal("a foreign placement DSN caused a connection attempt")
+	}
+}
+
 func TestPlacementSealPostgres(t *testing.T) {
 	admin, cfg := placementFixture(t)
 	ctx := t.Context()

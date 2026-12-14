@@ -26,15 +26,27 @@ import (
 )
 
 func TestD6FixedPlacementOwnerHandoff(t *testing.T) {
+	testD6FixedPlacementHandoff(t, false)
+}
+
+func TestD6LocalFixedPlacementHandoff(t *testing.T) {
+	testD6FixedPlacementHandoff(t, true)
+}
+
+func testD6FixedPlacementHandoff(t *testing.T, local bool) {
+	t.Helper()
 	socket := os.Getenv("IORI_DL01_SOCKET")
 	if socket == "" {
 		t.Skip("requires the isolated PostgreSQL fixture (IORI_DL01_SOCKET)")
 	}
 	ctx := t.Context()
-	const database, login = "iori_placement_owner_test", "iori_placement_api_runtime"
+	database, login, plannerLogin := "iori_placement_owner_test", "iori_placement_api_runtime", "iori_placement_planner"
+	if local {
+		database, login, plannerLogin = "iori_placement_local_test", "iori_placement_local_api", "iori_placement_local_planner"
+	}
 	admin := newTestDatabase(t, socket, database)
-	mustExec(t, admin, `CREATE ROLE iori_placement_api_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`)
-	mustExec(t, admin, `GRANT iori_runtime TO iori_placement_api_runtime`)
+	mustExec(t, admin, `CREATE ROLE `+pgx.Identifier{login}.Sanitize()+` LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`)
+	mustExec(t, admin, `GRANT iori_runtime TO `+pgx.Identifier{login}.Sanitize())
 	mustExec(t, admin, `INSERT INTO iori.applications (account_id, project_id, application_id, name, confirmed)
 		VALUES ($1,$2,$3,'placement',true)`, fixtureAccount, fixtureProject, fixtureApplication)
 	mustExec(t, admin, `INSERT INTO iori.environments (account_id, project_id, application_id, environment_id, name, confirmed)
@@ -62,11 +74,24 @@ func TestD6FixedPlacementOwnerHandoff(t *testing.T) {
 			CREATE ROLE iori_placement_runtime NOLOGIN;
 		END IF;
 	END $$`)
-	mustExec(t, admin, `CREATE ROLE iori_placement_planner LOGIN IN ROLE iori_placement_runtime`)
+	mustExec(t, admin, `CREATE ROLE `+pgx.Identifier{plannerLogin}.Sanitize()+` LOGIN IN ROLE iori_placement_runtime`)
 	mustExec(t, admin, `GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_placement_runtime`)
 	mustExec(t, admin, string(sql), pgx.QueryExecModeSimpleProtocol)
 	authorities := &assignmentAuthorities{testAuthorities: new(testAuthorities)}
-	seals, err := placementseal.Open(ctx, testPoolInDB(t, socket, "iori_placement_planner", database).Config(), authorities)
+	plannerDatabase := testPoolInDB(t, socket, plannerLogin, database).Config()
+	var seals *placementseal.Store
+	if local {
+		apiDatabase := testPoolInDB(t, socket, login, database).Config()
+		if rejected, err := placementseal.OpenForDatabase(ctx, apiDatabase, authorities, database); err == nil || rejected != nil {
+			t.Fatal("the Iori API runtime login could open the independent placement ledger")
+		}
+		if rejected, err := placementseal.OpenForDatabase(ctx, plannerDatabase, authorities, "postgres"); err == nil || rejected != nil {
+			t.Fatal("the placement login could use a DSN for a different logical database")
+		}
+		seals, err = placementseal.OpenForDatabase(ctx, plannerDatabase, authorities, database)
+	} else {
+		seals, err = placementseal.Open(ctx, plannerDatabase, authorities)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,26 +100,41 @@ func TestD6FixedPlacementOwnerHandoff(t *testing.T) {
 		Address: effectreadback.FixedPlacementAddress(address), Readers: []string{reader},
 		Controllers: []string{controllerA, controllerB}, Targets: targets, WorkloadTargetID: workload.TargetID,
 	}}
-	handler, err := effectreadback.NewPlacementOwner(ctx, fenceAudience, time.Second, profiles, seals)
-	if err != nil {
-		t.Fatal(err)
-	}
 	remapped := profiles[0]
 	remapped.WorkloadTargetID = previous.TargetID
-	if reopened, err := effectreadback.NewPlacementOwner(ctx, fenceAudience, time.Second,
-		[]effectreadback.FixedPlacementProfile{remapped}, seals); err == nil || reopened != nil {
-		t.Fatal("a restarted placement owner could redirect the same target inventory")
-	}
-	placement, roots, certificate := serveD6MTLSOwner(t, owner, reader, handler.ServeHTTP)
-	connection := ownerhttp.Config{Origin: placement.URL, PeerURI: owner, RootCAs: roots,
-		ClientCertificate: certificate, Timeout: 2 * time.Second}
-	planner, err := effectreadback.NewAssignmentPlanner(fenceAudience, connection, targets)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resolver, err := effectreadback.NewPlacement(fenceAudience, connection)
-	if err != nil {
-		t.Fatal(err)
+	var resolver *effectreadback.PlacementClient
+	var planner *effectreadback.AssignmentPlanner
+	if local {
+		cfg := effectreadback.LocalPlacementConfig{InstallationID: fenceAudience, ReaderURI: reader,
+			Timeout: time.Second, Profiles: profiles, Catalogue: targets}
+		resolver, planner, err = effectreadback.NewLocalPlacement(ctx, cfg, seals)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Profiles = []effectreadback.FixedPlacementProfile{remapped}
+		if resolver, planner, err := effectreadback.NewLocalPlacement(ctx, cfg, seals); err == nil || resolver != nil || planner != nil {
+			t.Fatal("reopening local placement redirected the same target inventory")
+		}
+	} else {
+		handler, err := effectreadback.NewPlacementOwner(ctx, fenceAudience, time.Second, profiles, seals)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reopened, err := effectreadback.NewPlacementOwner(ctx, fenceAudience, time.Second,
+			[]effectreadback.FixedPlacementProfile{remapped}, seals); err == nil || reopened != nil {
+			t.Fatal("a restarted placement owner could redirect the same target inventory")
+		}
+		placement, roots, certificate := serveD6MTLSOwner(t, owner, reader, handler.ServeHTTP)
+		connection := ownerhttp.Config{Origin: placement.URL, PeerURI: owner, RootCAs: roots,
+			ClientCertificate: certificate, Timeout: 2 * time.Second}
+		planner, err = effectreadback.NewAssignmentPlanner(fenceAudience, connection, targets)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resolver, err = effectreadback.NewPlacement(fenceAudience, connection)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	authorities.planner = planner
 	repo, err := store.New(testPoolInDB(t, socket, login, database), authorities)
