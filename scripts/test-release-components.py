@@ -97,6 +97,10 @@ V33_PROJECT_BUILD_ASSETS = {
     "deploy/project-build/job.yaml": 0o644,
     "deploy/project-build/run.sh": 0o755,
 }
+V35_ADMISSION_ASSETS = {
+    "deploy/kyverno-admission/post-renderer/harden-rbac.py": 0o755,
+    "deploy/kyverno-admission/post-renderer/plugin.yaml": 0o644,
+}
 V29_SITE_ASSETS = {
     "deploy/kyverno-admission/README.md": 0o644,
     "deploy/kyverno-admission/policy.yaml": 0o644,
@@ -189,7 +193,17 @@ class ReleaseComponentsTest(unittest.TestCase):
         component["buildInfo"] = builder["evidence"](self.bundle, build_info)
         self.metadata["components"][name] = component
 
+    def downgrade_to_v34(self):
+        for path in V35_ADMISSION_ASSETS:
+            del self.metadata["siteAssets"][path]
+            (self.bundle / path).unlink()
+        (self.bundle / "deploy/kyverno-admission/post-renderer").rmdir()
+        self.metadata["version"] = 34
+        self.update_bundle()
+
     def downgrade_to_v33(self):
+        if "deploy/kyverno-admission/post-renderer/plugin.yaml" in self.metadata["siteAssets"]:
+            self.downgrade_to_v34()
         path = "scripts/render-release-components.py"
         del self.metadata["siteAssets"][path]
         (self.bundle / path).unlink()
@@ -994,6 +1008,26 @@ class ReleaseComponentsTest(unittest.TestCase):
         (self.bundle / path).chmod(0o644)
         self.assertIn(f"invalid site asset mode: {path}", self.verify().stderr)
 
+    def test_v35_requires_the_kyverno_post_renderer_and_its_metadata(self):
+        self.assertEqual(self.metadata["version"], 35)
+        for name, mode in V35_ADMISSION_ASSETS.items():
+            with self.subTest(asset=name):
+                artifact = self.bundle / name
+                original = (SCRIPTS.parent / name).read_bytes()
+                self.assertEqual(artifact.read_bytes(), original)
+                self.assertEqual(artifact.stat().st_mode & 0o777, mode)
+                self.assertEqual(self.metadata["siteAssets"][name], {
+                    "path": name, "sha256": hashlib.sha256(original).hexdigest(),
+                })
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        name = "deploy/kyverno-admission/post-renderer/plugin.yaml"
+        (self.bundle / name).unlink()
+        del self.metadata["siteAssets"][name]
+        self.update_bundle()
+        self.assertIn("unexpected release site asset inventory", self.verify().stderr)
+
     def test_v30_uses_one_adapter_digest_and_separate_mode_material(self):
         self.downgrade_to_v30()
         result = self.verify()
@@ -1672,7 +1706,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (35, "34", 34.0, True):
+        for version in (36, "35", 35.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()

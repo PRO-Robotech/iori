@@ -20,9 +20,50 @@ Kyverno `v1.20.0`, исходная редакция `f666af06e9bd310c7e730f1523
 | `reg.kyverno.io/kyverno/kyverno-cli` | `upgrade.legacyPolicyCheck.image.tag`, `crds.migration.image.tag` | `bd2b8b7c9d550ecf04e0bacaf351adce2f82ce67fd3f291075edcee7f8ab4ab4` |
 | `ghcr.io/kyverno/readiness-checker` | `test.image.tag`, `webhooksCleanup.image.tag` | `6079a30d75fe7ba868a5a7e5dfa71ee92a3a8bae97adcea1c8cfb1009280ee6c` |
 
-Для закрытой площадки заранее подготовьте образы контроллеров и Helm hooks. Проверка legacy-политик запускается при установке и обновлении, миграция CRD после обновления, очистка webhook при удалении, а проверка готовности через `helm test`.
+Для закрытой площадки заранее подготовьте образы контроллеров и Helm hooks. Проверка legacy-политик запускается при установке и обновлении, миграция CRD после обновления, а проверка готовности через `helm test`.
 
 У каждого admission controller этого профиля задайте `--imageVerifyCacheEnabled=false`, чтобы недоступность реестра закрывала запрос и после недавней успешной проверки. В chart `3.10.0` флаг передаётся как `admissionController.container.extraArgs.imageVerifyCacheEnabled: "false"`. У готовой политики сверяйте фактический validating webhook. В нём должны быть нужный namespace, `CREATE/UPDATE pods`, `UPDATE pods/ephemeralcontainers` и `failurePolicy: Fail`. Проверьте, что namespace и политика охвачены конфигурацией Kyverno без исключений. Подписи проверяются в validating webhook, а Pod сохраняет исходную ссылку с digest. [Флаг кеша](https://github.com/kyverno/kyverno/blob/f666af06e9bd310c7e730f1523c0430e90371a89/cmd/internal/flag.go#L169-L172) · [Путь валидации](https://github.com/kyverno/kyverno/blob/f666af06e9bd310c7e730f1523c0430e90371a89/pkg/cel/policies/ivpol/engine/engine.go#L149-L162)
+
+## Установка и обновление
+
+До подключения namespace остановите запись workload в него, включая запись от контроллера. Установите Kyverno с post-renderer из проверенного комплекта Iori. Он снимает одно право admission ServiceAccount, `deletecollection` на `ValidatingWebhookConfiguration`. При остановке последней реплики запрос удаления группы конфигураций получает отказ, а сохранённый webhook с `failurePolicy: Fail` продолжает закрывать допуск. Права обновлять и удалять конфигурации по имени сохраняются. [Остановка Kyverno](https://github.com/kyverno/kyverno/blob/f666af06e9bd310c7e730f1523c0430e90371a89/pkg/webhooks/server.go#L344-L389)
+
+Укажите `bundle_dir` с установленным и проверенным комплектом Iori, `kyverno_chart` с локальным архивом chart и `kyverno_values` с настройками площадки, доверенными материалами и закреплёнными образами. На машине установки нужны Helm 4.2.4 и `/usr/bin/python3` с PyYAML и LibYAML.
+
+```bash
+set -euo pipefail
+printf '%s  %s\n' 55961392dc0821eb367323f0e9585c061dd4407ef7ada921bd56ea1642c2a301 "$kyverno_chart" |
+  sha256sum --check
+export HELM_DATA_HOME HELM_PLUGINS
+HELM_DATA_HOME=$(mktemp -d)
+HELM_PLUGINS="$HELM_DATA_HOME/plugins"
+helm plugin install "$bundle_dir/deploy/kyverno-admission/post-renderer"
+helm upgrade --install iori-kyverno "$kyverno_chart" \
+  --namespace kyverno --create-namespace --values "$kyverno_values" \
+  --set webhooksCleanup.enabled=false \
+  --post-renderer iori-kyverno-harden-rbac \
+  --post-renderer-args=--release=iori-kyverno --post-renderer-args=--namespace=kyverno \
+  --wait
+```
+
+После сходимости агрегированных ClusterRole запросы от admission ServiceAccount должны дать `no` для `deletecollection` и `yes` для удаления по имени. Проверка требует возможности имперсонировать ServiceAccount с его штатными группами.
+
+```bash
+admission_identity=(
+  --as=system:serviceaccount:kyverno:kyverno-admission-controller
+  --as-group=system:authenticated --as-group=system:serviceaccounts
+  --as-group=system:serviceaccounts:kyverno
+)
+webhooks=validatingwebhookconfigurations.admissionregistration.k8s.io
+test "$(kubectl auth can-i deletecollection "$webhooks" "${admission_identity[@]}" || true)" = no
+kubectl auth can-i delete "$webhooks/ivpol.validate.kyverno.svc-fail" "${admission_identity[@]}"
+```
+
+Включайте запись только после чтения фактической конфигурации webhook с `Fail`, селектором нужного namespace, правилами Pod и путём `/ivpol/validate/<имя политики>`. Подтвердите разрешённый и запрещённый запросы через kube-apiserver. В переходе с более ранней установки сверьте `ownerReferences` webhook до удаления её прежних ClusterRole. Для каждого следующего обновления используйте тот же порядок проверки. Пока namespace открыт для записи, разрешён откат на Helm-ревизию, где сохранены исправленный RBAC и действующий допуск.
+
+## Снятие с эксплуатации
+
+Штатная очистка в chart отключена в команде установки. В закреплённой версии pre-delete hook читает конфигурации validating webhook, но вызывает удаление другого типа ресурсов. Сначала передайте допуск замещающей политике или остановите workload writers и закройте им Kubernetes-запись. Затем удалите политики этого релиза и проверьте, какие конфигурации остались. Оператор с отдельным правом удаления снимает по имени лишь оставшиеся конфигурации этого релиза после сверки их UID и целевого сервиса. Проверьте, что после `helm uninstall` в кластере нет конфигураций со ссылкой на снятый сервис и что конфигурации других релизов сохранены. [Обработчик pre-delete](https://github.com/kyverno/kyverno/blob/f666af06e9bd310c7e730f1523c0430e90371a89/cmd/readiness-checker/main.go#L68-L84)
 
 ## Доверенные материалы и реальные образы
 
@@ -54,7 +95,7 @@ Kyverno `v1.20.0`, исходная редакция `f666af06e9bd310c7e730f1523
 
 ## Матрица приёмки
 
-Начните с `kubectl apply --dry-run=server -f approved-policy.yaml`. Исполняйте матрицу после подтверждения готовности политики и её webhook на выделенной проверочной площадке. Запросы отказа проводите через серверный dry-run. Для ephemeral используйте `kubectl patch pod … --subresource=ephemeralcontainers --dry-run=server` с подготовленным списком. Для подтверждения готовности web и worker и исхода Job используйте штатный read-back реально созданных экземпляров.
+Начните с `kubectl apply --dry-run=server -f approved-policy.yaml`. Исполняйте матрицу после подтверждения готовности политики и её webhook на выделенной проверочной площадке. Запросы отказа проводите через серверный dry-run. Для ephemeral используйте `kubectl patch pod … --subresource=ephemeralcontainers --dry-run=server` с подготовленным списком. Проверочной учётной записи нужны `get` и `patch` подресурса на имени контрольного Pod, чтобы запрос дошёл до admission. Для подтверждения готовности web и worker и исхода Job используйте штатный read-back реально созданных экземпляров.
 
 | Запрос или состояние | Ожидаемое наблюдение |
 | --- | --- |
@@ -68,8 +109,9 @@ Kyverno `v1.20.0`, исходная редакция `f666af06e9bd310c7e730f1523
 | Только provenance без отдельного `cosign sign` | Отказ в обоих режимах. |
 | Непроверенный referrer с подходящими полями рядом с проверенным несовпадающим payload | `trusted-build` сверяет только проверенный payload и отклоняет запрос. |
 | Чужой ключ, иной subject, источник, commit, сборщик, тип или параметры, дубликат ожидаемого источника | Отказ по соответствующему доказательству. |
-| Чужой trust root, неподтверждённая запись журнала или недоступность обязательного реестра после успешного допуска того же digest | Отказ при действующих проверках trust и отключённом кеше. |
-| Validating webhook недоступен или истёк его таймаут | Kubernetes отклоняет запрос. |
+| Чужой trust root или неподтверждённая запись журнала | Отказ политики при проверке доверия. |
+| Обязательный реестр недоступен после успешного допуска того же digest | При отключённом кеше API отклоняет запись. Зафиксируйте отказ проверки подписи либо таймаут вызова именованного webhook. |
+| Остановлена последняя admission-реплика или все её endpoint недоступны | Сохраняется тот же validating webhook с нужным селектором и `Fail`. Kubernetes отклоняет защищённые запросы. После восстановления вновь проходят разрешённые запросы и срабатывают запреты политики. |
 | Admission прошёл, новый Pod не готов, трафик идёт на старый backend или Job ещё выполняется | D6 показывает соответствующий исход. Готовность новой ревизии требует фактического подтверждения. |
 
 ## Границы D4 и D6

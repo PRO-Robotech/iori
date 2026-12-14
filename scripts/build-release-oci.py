@@ -76,6 +76,8 @@ SITE_ASSETS = (
     "docs/product/production/ingress-logs.md",
     "deploy/kyverno-admission/README.md",
     "deploy/kyverno-admission/policy.yaml",
+    "deploy/kyverno-admission/post-renderer/harden-rbac.py",
+    "deploy/kyverno-admission/post-renderer/plugin.yaml",
     "deploy/project-build/README.md",
     "deploy/project-build/install.yaml",
     "deploy/project-build/job.yaml",
@@ -85,6 +87,7 @@ SITE_ASSETS = (
     "scripts/render-release-components.py",
 )
 SITE_EXECUTABLES = (
+    "deploy/kyverno-admission/post-renderer/harden-rbac.py",
     "deploy/observability/render-envoy.py",
     "deploy/observability/smoke/run.py",
     "deploy/observability/tests/verify.py",
@@ -253,7 +256,7 @@ def main():
     if not protobuf.is_file() or protobuf.stat().st_size == 0:
         raise ValueError("Expected the generated Iori protobuf descriptor")
     write_json(bundle / "release.json", {
-        "version": 34,
+        "version": 35,
         "artifact": "iori-release-components",
         "sourceRevision": revision,
         "goVersion": go_version,
