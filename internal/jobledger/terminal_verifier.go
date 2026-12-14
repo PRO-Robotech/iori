@@ -29,6 +29,7 @@ type terminalVerifier struct {
 	journal   JobOutcomeJournal
 	reader    JobStatusReader
 	authority TerminalAuthority
+	admission *terminalPodAdmission
 }
 
 // WithTerminal configures outcome verification against the same journal that
@@ -92,7 +93,7 @@ func (o *Owner) Settle(ctx context.Context, gate Gate, key Key) (OutcomeRecord, 
 		}
 		return *prior, nil
 	}
-	outcome, err := o.verifyTerminal(ctx, *entry)
+	outcome, err := o.verifyTerminal(ctx, gate, *entry)
 	if err != nil {
 		return OutcomeRecord{}, err
 	}
@@ -124,7 +125,7 @@ func (o *Owner) checkSettlement(ctx context.Context, gate Gate) error {
 	return o.checkGate(ctx, gate)
 }
 
-func (o *Owner) verifyTerminal(ctx context.Context, entry Entry) (TerminalOutcome, error) {
+func (o *Owner) verifyTerminal(ctx context.Context, gate Gate, entry Entry) (TerminalOutcome, error) {
 	ticket, job := entry.Ticket, entry.Object
 	observation, err := o.terminal.readJob(ctx, ticket, job)
 	if err != nil {
@@ -150,6 +151,18 @@ func (o *Owner) verifyTerminal(ctx context.Context, entry Entry) (TerminalOutcom
 	latest, err := o.terminal.readJob(ctx, ticket, job)
 	if err != nil || latest.ResourceVersion != observation.ResourceVersion || ctx.Err() != nil {
 		return TerminalOutcome{}, ErrUnavailable
+	}
+	if admission := o.terminal.admission; admission != nil {
+		if err := o.checkSettlement(ctx, gate); err != nil {
+			return TerminalOutcome{}, err
+		}
+		if err := admission.verify(ctx, gate, entry, state); err != nil {
+			return TerminalOutcome{}, err
+		}
+		latest, err = o.terminal.readJob(ctx, ticket, job)
+		if err != nil || latest.ResourceVersion != observation.ResourceVersion || ctx.Err() != nil {
+			return TerminalOutcome{}, ErrUnavailable
+		}
 	}
 	return outcome, nil
 }

@@ -54,7 +54,7 @@ func TestPostgresPodAdmissionRequiresPreregistrationAndKeepsTheFirstCut(t *testi
 	}
 	old.ActivationID, old.ProfileDigest = activation, profile
 	resolvePodAdmissionJob(t, first, old)
-	if cut, err := first.ClosePodAdmission(ctx, old); !cut.ClosedAt.IsZero() || !errors.Is(err, ErrUnavailable) {
+	if cut, err := first.ClosePodAdmission(ctx, old.Ticket.openGate(), old); !cut.ClosedAt.IsZero() || !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("old in-flight reservation obtained a cut: %+v, %v", cut, err)
 	}
 
@@ -111,7 +111,7 @@ func TestPostgresPodAdmissionRequiresPreregistrationAndKeepsTheFirstCut(t *testi
 		result <- second.RegisterPodAttempt(ctx, current, b)
 	}()
 	close(start)
-	cut, err := first.ClosePodAdmission(ctx, current)
+	cut, err := first.ClosePodAdmission(ctx, current.Ticket.openGate(), current)
 	appendErr := <-result
 	if err != nil || cut.Job != current || cut.PreregisteredAt.IsZero() || cut.ClosedAt.Before(cut.PreregisteredAt) {
 		t.Fatalf("cut = %+v, %v", cut, err)
@@ -133,7 +133,7 @@ func TestPostgresPodAdmissionRequiresPreregistrationAndKeepsTheFirstCut(t *testi
 	if err := second.RegisterPodAttempt(ctx, current, a); !errors.Is(err, ErrDenied) {
 		t.Fatalf("closed cut allowed an identical admission response: %v", err)
 	}
-	if got, err := second.ClosePodAdmission(ctx, current); err != nil || !reflect.DeepEqual(got, cut) {
+	if got, err := second.ClosePodAdmission(ctx, current.Ticket.openGate(), current); err != nil || !reflect.DeepEqual(got, cut) {
 		t.Fatalf("repeat close = %+v, %v, want %+v", got, err, cut)
 	}
 
@@ -141,7 +141,7 @@ func TestPostgresPodAdmissionRequiresPreregistrationAndKeepsTheFirstCut(t *testi
 	uncertain.ActivationID, uncertain.ProfileDigest = activation, profile
 	resolvePodAdmissionJob(t, first, uncertain)
 	wal.reject.Store(true)
-	if got, err := first.ClosePodAdmission(ctx, uncertain); !got.ClosedAt.IsZero() || !errors.Is(err, ErrUnavailable) {
+	if got, err := first.ClosePodAdmission(ctx, uncertain.Ticket.openGate(), uncertain); !got.ClosedAt.IsZero() || !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("unconfirmed close returned evidence: %+v, %v", got, err)
 	}
 	wal.reject.Store(false)
@@ -149,7 +149,7 @@ func TestPostgresPodAdmissionRequiresPreregistrationAndKeepsTheFirstCut(t *testi
 	if err := second.RegisterPodAttempt(ctx, uncertain, conflict); !errors.Is(err, ErrDenied) {
 		t.Fatalf("registration after the first close acknowledgement was lost: %v", err)
 	}
-	if got, err := second.ClosePodAdmission(ctx, uncertain); got.ClosedAt.IsZero() || len(got.Candidates) != 0 || err != nil {
+	if got, err := second.ClosePodAdmission(ctx, uncertain.Ticket.openGate(), uncertain); got.ClosedAt.IsZero() || len(got.Candidates) != 0 || err != nil {
 		t.Fatalf("recover committed cut: %+v, %v", got, err)
 	}
 
@@ -175,11 +175,85 @@ func TestPostgresPodAdmissionRequiresPreregistrationAndKeepsTheFirstCut(t *testi
 	if err := first.CheckPodAdmissionActivation(ctx, old.Ticket.Scope, slot, activation, profile); !errors.Is(err, ErrDenied) {
 		t.Fatalf("retired coverage confirmed at startup: %v", err)
 	}
-	if got, err := first.ClosePodAdmission(ctx, retiring); !got.ClosedAt.IsZero() || !errors.Is(err, ErrUnavailable) {
+	if got, err := first.ClosePodAdmission(ctx, retiring.Ticket.openGate(), retiring); !got.ClosedAt.IsZero() || !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("a retired activation supplied a first cut: %+v, %v", got, err)
 	}
-	if got, err := first.ClosePodAdmission(ctx, current); err != nil || !reflect.DeepEqual(got, cut) {
+	if got, err := first.ClosePodAdmission(ctx, current.Ticket.openGate(), current); err != nil || !reflect.DeepEqual(got, cut) {
 		t.Fatalf("retirement changed the already closed cut: %+v, %v, want %+v", got, err, cut)
+	}
+}
+
+func TestPostgresPodAdmissionCloseChecksSettlementGateAfterScopeLock(t *testing.T) {
+	config, admin := postgresPodAdmissionFixture(t)
+	wal := new(postgresJobLedgerWAL)
+	first, second := openPostgresPodAdmission(t, config, wal), openPostgresPodAdmission(t, config, wal)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	const suffix = "pod-cut-epoch-race"
+	const creator = "system:serviceaccount:kube-system:job-controller"
+	const creatorUID = "job-controller-uid"
+	profile, activation := postgresJobTestDigest("1"), uuid.NewString()
+	_, ticket := postgresJobTestTicket(suffix)
+	slot := ticket.Slot
+	if _, err := admin.Exec(ctx, activatePostgresPodAdmission, activation, ticket.Scope.InstallationID,
+		slot.ClusterID, slot.Namespace, slot.NamespaceUID, profile, creator, creatorUID); err != nil {
+		t.Fatal(err)
+	}
+	job := reservePodAdmissionJob(t, first, suffix)
+	job.ActivationID, job.ProfileDigest = activation, profile
+	resolvePodAdmissionJob(t, first, job)
+	candidate := PodAttemptCandidate{PodUID: uuid.NewString(), PodName: "protected-pod", AdmissionUID: uuid.NewString(),
+		ShapeDigest: postgresJobTestDigest("2"), CreatorName: creator, CreatorUID: creatorUID}
+	if err := first.RegisterPodAttempt(ctx, job, candidate); err != nil {
+		t.Fatalf("register before advancing settlement gate: %v", err)
+	}
+
+	gate := job.Ticket.openGate()
+	blocker, err := first.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Rollback(context.Background())
+	if err := lockPostgresScope(ctx, blocker, gate.Scope); err != nil {
+		t.Fatal(err)
+	}
+	type closeResult struct {
+		cut PodAdmissionCut
+		err error
+	}
+	result := make(chan closeResult, 1)
+	go func() {
+		cut, err := second.ClosePodAdmission(ctx, gate, job)
+		result <- closeResult{cut, err}
+	}()
+	deadline, _ := ctx.Deadline()
+	awaitPostgresJobLock(t, ctx, admin, blocker.Conn().PgConn().PID(), deadline)
+	next := nextPostgresJobGate(gate)
+	next.Open = false
+	const closeGate = `UPDATE iori_job_ledger.gates SET generation = $4, targets_digest = $5, controller_id = $6,
+		is_open = false, fence_ready_at = NULL, barrier_expires_at = NULL, barrier_digest = NULL
+		WHERE ` + gateKeyPredicate
+	if _, err := blocker.Exec(ctx, closeGate, append(postgresGateKeyArgs(next.Scope), next.Pair.Generation,
+		next.Pair.TargetsDigest, next.ControllerID)...); err != nil {
+		t.Fatal(err)
+	}
+	if err := blocker.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-result; !errors.Is(got.err, ErrStale) || !got.cut.ClosedAt.IsZero() {
+		t.Fatalf("waiting obsolete gate returned a cut: %+v, %v", got.cut, got.err)
+	}
+	var unsealed bool
+	if err := admin.QueryRow(ctx, `SELECT closed_at IS NULL FROM iori_job_ledger.pod_admission_lifetimes WHERE `+
+		runKeyPredicate, postgresRunKeyArgs(job.Ticket.Key)...).Scan(&unsealed); err != nil || !unsealed {
+		t.Fatalf("obsolete gate sealed the first cut: unsealed=%t, %v", unsealed, err)
+	}
+	cut, err := second.ClosePodAdmission(ctx, next, job)
+	if err != nil || cut.Job != job || cut.ClosedAt.IsZero() || !slices.Equal(cut.Candidates, []PodAttemptCandidate{candidate}) {
+		t.Fatalf("closed successor did not make the first cut: %+v, %v", cut, err)
+	}
+	if got, err := first.ClosePodAdmission(ctx, next, job); err != nil || !reflect.DeepEqual(got, cut) {
+		t.Fatalf("closed successor replay = %+v, %v, want %+v", got, err, cut)
 	}
 }
 
@@ -263,7 +337,7 @@ func TestPostgresPodAdmissionCapacityPreservesExactReplayAndCut(t *testing.T) {
 		t.Fatalf("different Pod UID reusing the admission UID at capacity: %v", err)
 	}
 
-	cut, err := first.ClosePodAdmission(ctx, job)
+	cut, err := first.ClosePodAdmission(ctx, job.Ticket.openGate(), job)
 	if err != nil || cut.ClosedAt.IsZero() || len(cut.Candidates) != maxPostgresPodAttempts ||
 		!slices.Contains(cut.Candidates, winner.candidate) || slices.Contains(cut.Candidates, rejected.candidate) {
 		t.Fatalf("cut at capacity: %d candidates, close %s, error %v", len(cut.Candidates), cut.ClosedAt, err)
@@ -352,7 +426,7 @@ func TestPostgresPodAdmissionChecksTrustedDeadlineAfterActivationLock(t *testing
 				expired.Code != "23514" || expired.Message != "Job Pod admission requires fresh trusted proof" {
 				t.Fatalf("expired attempt passed the lock wait: %v", err)
 			}
-			cut, err := journal.ClosePodAdmission(ctx, job)
+			cut, err := journal.ClosePodAdmission(ctx, job.Ticket.openGate(), job)
 			if err != nil || cut.ClosedAt.IsZero() || !slices.Equal(cut.Candidates, want) {
 				t.Fatalf("unexpected candidates after deadline: %+v, %v", cut, err)
 			}

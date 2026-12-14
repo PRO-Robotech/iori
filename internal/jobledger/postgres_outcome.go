@@ -31,23 +31,12 @@ func (s *Postgres) RecordOutcome(ctx context.Context, gate Gate, ticket Ticket, 
 	if err != nil {
 		return OutcomeRecord{}, err
 	}
-	sameOpenEpoch := gate.Open && gate.Pair == ticket.Pair && gate.ControllerID == ticket.ControllerID
-	if !sameOpenEpoch && !gate.Pair.advances(ticket.Pair) {
+	if !settlementEpochAllows(gate, ticket) {
 		return OutcomeRecord{}, ErrStale
 	}
 	var result OutcomeRecord
 	err = s.transaction(ctx, pgx.ReadWrite, func(tx pgx.Tx) error {
-		if err := lockPostgresScope(ctx, tx, gate.Scope); err != nil {
-			return err
-		}
-		const currentGate = `SELECT 1 FROM iori_job_ledger.gates WHERE ` + gateEpochPredicate + `
-			AND is_open = $12 FOR SHARE`
-		var one int
-		err := tx.QueryRow(ctx, currentGate, append(postgresGateEpochArgs(gate), gate.Open)...).Scan(&one)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrStale
-		}
-		if err != nil {
+		if err := lockCurrentSettlementGate(ctx, tx, gate); err != nil {
 			return err
 		}
 		entry, err := readPostgresEntry(ctx, tx, ticket.Key, true)
@@ -86,6 +75,24 @@ func (s *Postgres) RecordOutcome(ctx context.Context, gate Gate, ticket Ticket, 
 		return OutcomeRecord{}, err
 	}
 	return result, nil
+}
+
+func settlementEpochAllows(gate Gate, ticket Ticket) bool {
+	return (gate.Open && gate.Pair == ticket.Pair && gate.ControllerID == ticket.ControllerID) || gate.Pair.advances(ticket.Pair)
+}
+
+func lockCurrentSettlementGate(ctx context.Context, tx pgx.Tx, gate Gate) error {
+	if err := lockPostgresScope(ctx, tx, gate.Scope); err != nil {
+		return err
+	}
+	const currentGate = `SELECT 1 FROM iori_job_ledger.gates WHERE ` + gateEpochPredicate + `
+		AND is_open = $12 FOR SHARE`
+	var one int
+	err := tx.QueryRow(ctx, currentGate, append(postgresGateEpochArgs(gate), gate.Open)...).Scan(&one)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrStale
+	}
+	return err
 }
 
 // ReadOutcome reads the exact logical run's terminal evidence independently of

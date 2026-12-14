@@ -323,6 +323,54 @@ func TestVerifyAdmittedTerminalJobLaunchRejectsTheWrongTrackingHistory(t *testin
 	}
 }
 
+func TestVerifyRegisteredTerminalJobPodPinsPersistedIdentityAndCreateSeal(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		edit  func(*RegisteredTerminalJobPodQuery)
+		old   string
+		value string
+		calls int
+		want  error
+	}{
+		{name: "registered terminal Pod", calls: 3},
+		{name: "same Pod UID at another resource version", old: `"resourceVersion":"40"`, value: `"resourceVersion":"41"`, calls: 2, want: ErrPodProvenanceMismatch},
+		{name: "same name and resource version with another UID", old: admittedTestUID, value: jobProvenanceOtherUID, calls: 2, want: ErrPodProvenanceMismatch},
+		{name: "same Job name with another owner UID", old: jobProvenanceUID, value: jobProvenanceOtherUID, calls: 2, want: ErrPodProvenanceMismatch},
+		{name: "another terminal phase", old: `"phase":"Succeeded"`, value: `"phase":"Failed"`, calls: 2, want: ErrPodProvenanceMismatch},
+		{name: "another application ServiceAccount", old: `"serviceAccountName":"app-a"`, value: `"serviceAccountName":"app-b"`, calls: 2, want: ErrPodProvenanceMismatch},
+		{name: "deleting Pod", old: `"deletionTimestamp":null`, value: `"deletionTimestamp":"2026-12-05T10:30:00Z"`, calls: 2, want: ErrPodProvenanceMismatch},
+		{name: "Pod metadata changed after CREATE", old: `"metadata":{`, value: `"metadata":{"annotations":{"other.example/key":"changed"},`, calls: 2, want: ErrPodShapeMismatch},
+		{name: "missing CREATE seal", edit: func(q *RegisteredTerminalJobPodQuery) { q.FinalCreateDigest = "" }, want: ErrInvalidPodProvenanceQuery},
+		{name: "namespace replaced after Pod read", old: `"uid":"namespace-a"`, value: `"uid":"new-namespace"`, calls: 3, want: ErrPodProvenanceMismatch},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			launch, responses, _ := admittedJobPodFixture(t)
+			seal, err := admittedJobCreateDigest(responses[2].body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			query := RegisteredTerminalJobPodQuery{
+				JobName: launch.JobName, JobUID: jobProvenanceUID, PodName: launch.Name,
+				PodUID: launch.UID, ResourceVersion: launch.ResourceVersion, ServiceAccountName: launch.ServiceAccountName,
+				FinalCreateDigest: seal, Phase: PodSucceeded,
+			}
+			reads := []provenanceResponse{responses[0], responses[2], responses[4]}
+			mutateJobFixture(t, &reads[1].body, jobTrackingMetadata, "")
+			mutateJobFixture(t, &reads[1].body, `"phase":"Pending"`, `"phase":"Succeeded"`)
+			if test.edit != nil {
+				test.edit(&query)
+			}
+			if test.old != "" {
+				mutateJobFixture(t, &reads[test.calls-1].body, test.old, test.value)
+			}
+			reader, requests := provenanceReaderFixture(t, reads[:test.calls], nil)
+			if err := reader.VerifyRegisteredTerminalJobPod(t.Context(), query); !errors.Is(err, test.want) || int(requests.Load()) != test.calls {
+				t.Fatalf("registration check returned %v after %d reads, want %v after %d reads", err, requests.Load(), test.want, test.calls)
+			}
+		})
+	}
+}
+
 func admittedJobPodFixture(t *testing.T) (JobPodProvenanceQuery, []provenanceResponse, string) {
 	t.Helper()
 	base, responses, event := admittedPodFixture(t)

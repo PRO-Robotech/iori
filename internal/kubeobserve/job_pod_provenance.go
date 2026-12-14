@@ -37,6 +37,62 @@ type TerminalJobPodProvenanceQuery struct {
 	JobUID UID
 }
 
+// RegisteredTerminalJobPodQuery joins a trusted CREATE registration with the
+// terminal Pod version selected by the caller.
+type RegisteredTerminalJobPodQuery struct {
+	JobName            string
+	JobUID             UID
+	PodName            string
+	PodUID             UID
+	ResourceVersion    ResourceVersion
+	ServiceAccountName string
+	FinalCreateDigest  string
+	Phase              PodPhase
+}
+
+// VerifyRegisteredTerminalJobPod matches a registered final CREATE seal to a
+// terminal Pod at the exact observed Kubernetes object version. The credential
+// needs GET on the pinned Namespace and the Pod.
+func (r *PodProvenanceReader) VerifyRegisteredTerminalJobPod(ctx context.Context, query RegisteredTerminalJobPodQuery) error {
+	if r == nil || r.http == nil {
+		return ErrInvalidConfig
+	}
+	if r.deployment != nil || !protectedJobPodOwnerName.MatchString(query.JobName) ||
+		!jwsv1.ValidJTI(string(query.JobUID)) || !jwsv1.ValidJTI(string(query.PodUID)) || query.JobUID == query.PodUID ||
+		!dnsSubdomain(query.PodName) || !validVersion(query.ResourceVersion) || !dnsSubdomain(query.ServiceAccountName) ||
+		!podShapeDigest.MatchString(query.FinalCreateDigest) || (query.Phase != PodSucceeded && query.Phase != PodFailed) {
+		return ErrInvalidPodProvenanceQuery
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+	credential, err := readCredential(ctx, r.credentials)
+	if err != nil {
+		return err
+	}
+	if err := r.verifyNamespace(ctx, credential); err != nil {
+		return err
+	}
+	pod := PodProvenanceQuery{
+		Name: query.PodName, UID: query.PodUID, ResourceVersion: query.ResourceVersion,
+		ServiceAccountName: query.ServiceAccountName, FinalCreateDigest: query.FinalCreateDigest,
+	}
+	check := podReadCheck{terminalJob: true, controller: func(pod Pod) (OwnerReference, bool) {
+		owner, ok := jobPodController(pod, query.JobName)
+		return owner, ok && owner.UID == query.JobUID && pod.Phase == query.Phase
+	}}
+	if _, err := r.readPod(ctx, credential, pod, nil, &check); err != nil {
+		return err
+	}
+	if err := r.verifyNamespace(ctx, credential); err != nil {
+		return err
+	}
+	if ctx.Err() != nil {
+		return unavailable(ctx)
+	}
+	return nil
+}
+
 // VerifyAdmittedJobLaunch checks a Metadata CREATE event from the caller's
 // authenticated audit source and verifies the approved launch on the same
 // persisted Pod used to resolve the direct Job controller. The verifier must

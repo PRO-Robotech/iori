@@ -206,7 +206,7 @@ func (cfg jobEffectConfiguration) install(ctx context.Context, control, reader, 
 	if err != nil {
 		return nil, err
 	}
-	backend, jobReader, err := cfg.nativeClients()
+	backend, jobReader, terminalPods, err := cfg.nativeClients()
 	if err != nil {
 		return nil, err
 	}
@@ -306,6 +306,12 @@ func (cfg jobEffectConfiguration) install(ctx context.Context, control, reader, 
 	owner, err = owner.WithTerminal(jobReader, platform)
 	if err != nil {
 		return nil, err
+	}
+	if registration := cfg.PodRegistration; registration != nil {
+		owner, err = owner.WithTerminalPodAdmission(terminalPods, registration.ActivationID, registration.AdmissionProfileDigest)
+		if err != nil {
+			return nil, err
+		}
 	}
 	owner = owner.WithTransitionSigner(transitionSigner)
 	control.Handler, err = jobeffectapi.New(jobeffectapi.Config{Scope: scope, ControllerID: cfg.Controller.ID,
@@ -427,10 +433,10 @@ func loadProtectedJobPlanClient(owner ReadOwner, budget time.Duration, reserved 
 	return jobplatform.New(transport, true)
 }
 
-func (cfg jobEffectConfiguration) nativeClients() (*jobledger.KubernetesBackend, *kubeobserve.JobReader, error) {
+func (cfg jobEffectConfiguration) nativeClients() (*jobledger.KubernetesBackend, *kubeobserve.JobReader, *kubeobserve.PodProvenanceReader, error) {
 	roots, err := LoadRoots(cfg.Kubernetes.CAFile)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	native := kubeobserve.Config{Origin: cfg.Kubernetes.Origin, RootCAs: roots, Namespace: cfg.Slot.AccountID,
 		MatchLabels: cfg.Slot.SelectorLabels, Credentials: effectTokenFile(cfg.Kubernetes.TokenFile, true), Timeout: cfg.Timeout.Value()}
@@ -438,16 +444,23 @@ func (cfg jobEffectConfiguration) nativeClients() (*jobledger.KubernetesBackend,
 	backend, err := jobledger.NewKubernetesBackend(cfg.Slot.ClusterID, kubeobserve.JobArbiterConfig{
 		Config: native, NamespaceUID: namespaceUID, SentinelImage: cfg.Kubernetes.SentinelImage})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	native.Credentials = effectTokenFile(cfg.Kubernetes.ReadTokenFile, true)
 	native.Timeout = min(cfg.Timeout.Value(), 3*time.Second)
 	reader, err := kubeobserve.NewJobReader(kubeobserve.JobConfig{Config: native, NamespaceUID: namespaceUID,
 		CommandMarkerAnnotation: kubeobserve.JobCommandAnnotation})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return backend, reader, nil
+	var terminalPods *kubeobserve.PodProvenanceReader
+	if cfg.PodRegistration != nil {
+		terminalPods, err = kubeobserve.NewPodProvenanceReader(kubeobserve.PodProvenanceConfig{Config: native, NamespaceUID: namespaceUID})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	return backend, reader, terminalPods, nil
 }
 
 func (cfg jobEffectConfiguration) proofTrust() (*fenceproof.Verifier, *fenceproof.Signer, *fenceproof.TransitionSigner, error) {

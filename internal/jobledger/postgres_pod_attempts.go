@@ -126,17 +126,24 @@ func (s *Postgres) RegisterPodAttempt(ctx context.Context, job PodAdmissionJob, 
 // ClosePodAdmission seals registration and reads the candidate set in one
 // WAL-confirmed transaction. A Job reserved before verified activation has no
 // lifetime row, so an empty journal cannot establish its coverage. The caller
-// supplies settlement authorization for this physical Job independently.
+// supplies settlement authorization for this physical Job independently. The
+// exact current settlement gate is locked for the duration of the change.
 // Retirement allows replay of an existing cut and prevents its first seal.
-func (s *Postgres) ClosePodAdmission(ctx context.Context, job PodAdmissionJob) (PodAdmissionCut, error) {
-	if !job.valid() {
+func (s *Postgres) ClosePodAdmission(ctx context.Context, gate Gate, job PodAdmissionJob) (PodAdmissionCut, error) {
+	if !gate.valid() || !job.valid() || gate.Scope != job.Ticket.Scope {
 		return PodAdmissionCut{}, ErrInvalid
+	}
+	if !settlementEpochAllows(gate, job.Ticket) {
+		return PodAdmissionCut{}, ErrStale
 	}
 	if !s.podAdmissionVerified {
 		return PodAdmissionCut{}, ErrUnavailable
 	}
 	var cut PodAdmissionCut
 	err := s.transaction(ctx, pgx.ReadWrite, func(tx pgx.Tx) error {
+		if err := lockCurrentSettlementGate(ctx, tx, gate); err != nil {
+			return err
+		}
 		lifetime, err := lockPodAdmissionLifetime(ctx, tx, job)
 		if err != nil {
 			return err
